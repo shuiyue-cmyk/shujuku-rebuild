@@ -54,6 +54,7 @@ vi.mock('../../../src/service/runtime/message-handler', () => ({
 }));
 vi.mock('../../../src/service/worldbook/pipeline', () => ({ loadAllChatMessages_ACU: m.loadAllChatMessages }));
 vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger', () => ({
+  invalidateAutoUpdateScheduling_ACU: vi.fn(),
   triggerAutomaticUpdateIfNeeded_ACU: (...args: any[]) => m.triggerAutomaticUpdateIfNeeded(...args),
 }));
 vi.mock('../../../src/shared/trigger-diagnostics', () => ({ logAutoFillSkip_ACU: m.logAutoFillSkip }));

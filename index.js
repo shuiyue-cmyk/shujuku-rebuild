@@ -65563,6 +65563,20 @@ function rekeyTemplateForPristineChat_ACU(templateData) {
  * contract and silently bypasses schema migration and destructive-change checks.
  */
 let templateReconciliationSequence_ACU = 0;
+const pendingTemplateReconciliations_ACU = new Map();
+function getPendingChatTemplateReconciliations_ACU() {
+    if (pendingTemplateReconciliations_ACU.size === 0)
+        return [];
+    const { firstMessage, identity } = getChatContextSnapshot_ACU();
+    if (!firstMessage)
+        return [];
+    const isolationKey = getCurrentIsolationKey_ACU();
+    // 与模板提交同口径：宿主加载时可换数组、补聊天 ID，首楼仍是同一条。
+    return Array.from(pendingTemplateReconciliations_ACU)
+        .filter(([, scope]) => scope.firstMessage === firstMessage && scope.isolationKey === isolationKey
+        && (!scope.identity || !identity || scope.identity === identity))
+        .map(([operation]) => operation);
+}
 function createTemplateReconciliationRequestId_ACU() {
     templateReconciliationSequence_ACU += 1;
     return `template-reconcile-${Date.now().toString(36)}-${templateReconciliationSequence_ACU.toString(36)}`;
@@ -65904,7 +65918,16 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
  * 提交事务的版本校验拒绝过期的那份（stale_revision_conflict）。
  */
 async function applyChatTemplateSnapshotWithReconciliation_ACU(templateData, options = {}) {
-    return applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateData, options);
+    const { firstMessage, identity } = getChatContextSnapshot_ACU();
+    const scope = { firstMessage, identity, isolationKey: getCurrentIsolationKey_ACU() };
+    const operation = applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateData, options);
+    pendingTemplateReconciliations_ACU.set(operation, scope);
+    try {
+        return await operation;
+    }
+    finally {
+        pendingTemplateReconciliations_ACU.delete(operation);
+    }
 }
 async function applyTemplatePresetToCurrent_ACU(presetName, { source = 'ui', updateGlobal = true, save = true, persistChatScope = undefined, chatSelectionSource = 'auto', destructiveChangeConfirmed = false, signal = undefined } = {}) {
     const _persistChatScope = persistChatScope ?? !updateGlobal;
@@ -71571,6 +71594,63 @@ function buildSqlSheetBatchOperations_ACU(statements, tableData, options = {}) {
         ambiguousStatements,
     };
 }
+/** 编号列可能有 UNIQUE 和固定格式 CHECK；借用一个空闲的合法编号可解开互换，且不删行。 */
+function planAutoNumberedColumnUpdates_ACU(before, after, column) {
+    const pending = new Map();
+    const occupied = new Map();
+    for (let index = 0; index < after.length; index += 1) {
+        const row = after[index];
+        const rowId = String(row[0]);
+        const currentCode = String(before[index][column] ?? '');
+        const nextCode = String(row[column]);
+        occupied.set(currentCode, (occupied.get(currentCode) ?? 0) + 1);
+        if (currentCode !== nextCode)
+            pending.set(nextCode, { rowId, currentCode });
+    }
+    const updates = [];
+    const finalCodes = new Set(after.map(row => String(row[column])));
+    const ready = [...pending.keys()].filter(code => !occupied.has(code));
+    const move = (row, code) => {
+        updates.push([code, row.rowId]);
+        const remaining = occupied.get(row.currentCode) - 1;
+        if (remaining > 0)
+            occupied.set(row.currentCode, remaining);
+        else {
+            occupied.delete(row.currentCode);
+            if (pending.has(row.currentCode))
+                ready.push(row.currentCode);
+        }
+        occupied.set(code, (occupied.get(code) ?? 0) + 1);
+        row.currentCode = code;
+    };
+    while (pending.size > 0) {
+        const next = ready.pop();
+        if (next !== undefined) {
+            const row = pending.get(next);
+            if (!row)
+                continue;
+            pending.delete(next);
+            move(row, next);
+            continue;
+        }
+        // 无可直接更新的行：从仍占用目标号的行中挪出一个位置。
+        const row = [...pending.values()].find(candidate => pending.has(candidate.currentCode));
+        if (!row)
+            throw new Error('自动编号无法释放目标编号。');
+        let spare = '';
+        for (let index = 9999; index >= 0; index -= 1) {
+            const candidate = 'AM' + String(index).padStart(4, '0');
+            if (!occupied.has(candidate) && !finalCodes.has(candidate)) {
+                spare = candidate;
+                break;
+            }
+        }
+        if (!spare)
+            throw new Error('自动编号没有可用于交换的空闲编号。');
+        move(row, spare);
+    }
+    return updates;
+}
 class SqlTableService {
     constructor(options) {
         this.mode = 'sqlite';
@@ -71817,6 +71897,43 @@ class SqlTableService {
             logError_ACU(`[SqlTableService] 运行时全量替换失败: ${message}`);
             return { success: false, modifiedKeys: [], appliedEdits: 0, error: message };
         }
+    }
+    syncAutoNumberedColumns_ACU(before, after, sheetKeys) {
+        this._ensureInitialized();
+        const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
+        const statements = [];
+        const params = [];
+        for (const sheetKey of sheetKeys) {
+            const original = before[sheetKey];
+            const numbered = after[sheetKey];
+            const schema = runtimeSchemas.get(sheetKey);
+            const tableName = schema && parseDDLTableName(schema.effectiveDDL);
+            const columnIndex = getSummaryIndexColumnIndex_ACU(numbered) + 1;
+            const sqlColumn = schema?.columnMap.mappings.find(column => column.sourceIndex === columnIndex)?.sqlName;
+            if (!original || !numbered || !tableName || !sqlColumn || columnIndex <= 0) {
+                throw new Error(`自动编号无法匹配 ${sheetKey} 的运行时表或编码列。`);
+            }
+            const sql = `UPDATE ${formatSqlMutationIdentifier_ACU(tableName, '"')} SET ${formatSqlMutationIdentifier_ACU(sqlColumn, '"')} = ? WHERE row_id = ?`;
+            for (const update of planAutoNumberedColumnUpdates_ACU(original.content.slice(1), numbered.content.slice(1), columnIndex)) {
+                statements.push(sql);
+                params.push(update);
+            }
+        }
+        if (statements.length === 0)
+            return;
+        const result = this.engine.runBatchWithFinalize(statements, params, () => {
+            const data = this._exportCurrentDataStrict();
+            // 编号不应触发用户模板里的级联修改，或因触发器而被悄悄改回。
+            for (const key of Object.keys(before).filter(key => key.startsWith('sheet_'))) {
+                const expected = (sheetKeys.includes(key) ? after[key] : before[key]);
+                const actual = data[key];
+                if (JSON.stringify(actual?.content) !== JSON.stringify(expected?.content)) {
+                    throw new Error(`自动编号后 ${key} 的运行时行数据与计划不一致。`);
+                }
+            }
+            return data;
+        });
+        this._publishCanonicalView_ACU(result.finalizeResult);
     }
     clearRuntimeData() {
         this.engine.dispose();
@@ -86726,28 +86843,45 @@ function normalizeAiResponseForTableEditParsing_ACU(text) {
     cleaned = mapOutsideJsonStrings_ACU(cleaned, segment => segment.replace(/\\n/g, '\n').replace(/：/g, ':'));
     return cleaned;
 }
+/** 只剥整段协议外壳，保留指令内的引号、转义和用户文本。 */
+function unwrapTableEditContent_ACU(content) {
+    let text = content.trim();
+    for (;;) {
+        if (text.startsWith('<!--') && text.endsWith('-->') && text.length >= 7) {
+            text = text.slice(4, -3).trim();
+            continue;
+        }
+        const fence = text.match(/^```[\w-]*[^\S\r\n]*\r?\n(?:([\s\S]*?)\r?\n)?```$/);
+        if (!fence)
+            return text;
+        text = (fence[1] ?? '').trim();
+    }
+}
+function extractCompleteTableEditBlock_ACU(response, lastPairOnly) {
+    let openEnd = -1;
+    let lastPair = null;
+    for (const tag of response.matchAll(/<\/?tableedit>/gi)) {
+        if (tag[0][1] !== '/') {
+            if (lastPairOnly || openEnd < 0)
+                openEnd = tag.index + tag[0].length;
+        }
+        else if (openEnd >= 0) {
+            lastPair = response.slice(openEnd, tag.index);
+            if (!lastPairOnly)
+                break;
+            openEnd = -1;
+        }
+    }
+    return lastPair === null ? null : unwrapTableEditContent_ACU(lastPair);
+}
 function extractTableEditInner_ACU(text, options = {}) {
     const { allowNoTableEditTags = true, useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false) } = options;
     const cleaned = normalizeAiResponseForTableEditParsing_ACU(text);
     if (!cleaned)
         return null;
-    if (useLastPairOnly) {
-        const fullRe = /<tableEdit>([\s\S]*?)<\/tableEdit>/ig;
-        let lastMatch = null;
-        let m;
-        while ((m = fullRe.exec(cleaned)) !== null) {
-            lastMatch = m;
-        }
-        if (lastMatch && typeof lastMatch[1] === 'string') {
-            return { inner: lastMatch[1], cleaned, mode: 'full_last' };
-        }
-    }
-    else {
-        const fullMatch = cleaned.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i);
-        if (fullMatch && typeof fullMatch[1] === 'string') {
-            return { inner: fullMatch[1], cleaned, mode: 'full' };
-        }
-    }
+    const inner = extractCompleteTableEditBlock_ACU(cleaned, useLastPairOnly);
+    if (inner !== null)
+        return { inner, cleaned, mode: useLastPairOnly ? 'full_last' : 'full' };
     const lowerCleaned = cleaned.toLowerCase();
     const openTag = '<tableedit>';
     const closeTag = '</tableedit>';
@@ -86813,7 +86947,7 @@ function parseAndApplyTableEditsToData_ACU(aiResponse, tableData, updateMode = '
     }
     let responseForParsing = aiResponse;
     const extracted = extractTableEditInner_ACU(responseForParsing, { allowNoTableEditTags: true });
-    if (!extracted || !extracted.inner) {
+    if (!extracted) {
         // 无块 = 零操作提交语义（v9.1.5 行为，勿改回 model 重试）：返回布尔 true，
         // 编排层按 parseSuccess=true 走零修改提交（不烧 AI 重试，也不是 precondition 失败）；
         // logWarn 仅控制台观测。与「块存在但指令全被模式门过滤」的 precondition 分类
@@ -86821,7 +86955,7 @@ function parseAndApplyTableEditsToData_ACU(aiResponse, tableData, updateMode = '
         logWarn_ACU('No recognizable table edit block found (missing <tableEdit> boundary and/or incomplete <!-- --> wrapper).');
         return true;
     }
-    const editsString = extracted.inner.replace(/<!--|-->/g, '').trim();
+    const editsString = unwrapTableEditContent_ACU(extracted.inner);
     if (!editsString) {
         // 空块与无块同语义：零操作提交（true），不烧 AI 重试；warn 级对齐无块路径（不假成功静默）。
         logWarn_ACU('Empty <tableEdit> block. No edits to apply.');
@@ -87343,7 +87477,7 @@ function parseAndApplyTableEdits_ACU(aiResponse, updateMode = 'standard') {
  * 跳过空行和注释行后，检查第一条非空行是否以 SQL 关键字开头
  */
 function isSqlContent(content) {
-    const lines = content.split('\n');
+    const lines = unwrapTableEditContent_ACU(content).split('\n');
     let inBlockComment = false;
     for (const line of lines) {
         let trimmed = line.trim();
@@ -96080,7 +96214,7 @@ async function getAgentGreenlightWorldbookContentForPlot_ACU(apiSettings, agentG
  * shared/build-info.ts — 构建期注入信息的唯一读取口
  *
  * rollup 打包时把版本写进 `"Unbirth A.D. 6386"`（与 manifest.json / source/package.json
- * 同值），构建时间戳写进 `"20261123-1837"`。源码直跑、测试环境或注入失败时读不到，
+ * 同值），构建时间戳写进 `"20261129-0725"`。源码直跑、测试环境或注入失败时读不到，
  * 一律回退到固定字面量（不猜、不抛）。
  *
  * 之所以单独一个模块：此前 useDebugPanel 与 plot-entry 各写了一份同样的 try/catch 读取，
@@ -96099,7 +96233,7 @@ function readAcuBuildVersion_ACU() {
 /** 构建时间戳；读不到返回 'dev'（与构建徽章的既有回退一致）。 */
 function readAcuBuildStamp_ACU() {
     try {
-        const stamp = "20261123-1837";
+        const stamp = "20261129-0725";
         return typeof stamp === 'string' && stamp ? stamp : 'dev';
     }
     catch {
@@ -96933,6 +97067,10 @@ function setRuntimeHealth_ACU(next) {
 /** 只读健康快照；绝不触发 provider 懒初始化。 */
 function getStorageRuntimeHealth_ACU() {
     return { ...runtimeHealth };
+}
+/** 仅加入已在进行的初始化或重载，自动调度不另起一套加载。 */
+function getPendingStorageRuntimeLoad_ACU() {
+    return activeReload_ACU ?? activeInitialization?.promise ?? null;
 }
 /** 同步读路径门禁。模板渲染不能在这里异步 hydrate 或创建裸 SQLite provider。 */
 function isStorageRuntimeReadyForSyncRead_ACU() {
@@ -114073,6 +114211,8 @@ function createTableFillStagingSession_ACU(run) {
                         };
                     }
                     const tableData = parseResult.tableData;
+                    const targetTables = Object.fromEntries(run.targetSheetKeys.map(sheetKey => [sheetKey, tableData[sheetKey]]));
+                    applySpecialIndexSequenceToSummaryTables_ACU(targetTables);
                     run.overlay = mergeTargetOverlayFromBucket_ACU(run.overlay, tableData, input.saveTargetIndex);
                     await releaseDetached();
                     logDebug_ACU(`[TableFillStagingSession] SQLite bucket 已累积 overlay：runId=${run.runId}, target=${input.saveTargetIndex}, sheets=${run.targetSheetKeys.join('、')}`);
@@ -115901,18 +116041,39 @@ function applyAutoNumberingWithinScope_ACU(afterData, scopeKeys) {
         if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_'))
             continue;
         const sheet = afterData[sheetKey];
-        if (!sheet || typeof sheet !== 'object')
+        if (!isSummaryOrOutlineTable_ACU(sheet?.name) || !Array.isArray(sheet?.content))
             continue;
-        view[sheetKey] = sheet;
-        before.set(sheetKey, JSON.stringify(sheet.content ?? null));
+        view[sheetKey] = { ...sheet, content: sheet.content.map((row) => Array.isArray(row) ? [...row] : row) };
+        before.set(sheetKey, JSON.stringify(sheet.content));
     }
     applySpecialIndexSequenceToSummaryTables_ACU(view);
     const renumbered = [];
     for (const [sheetKey, snapshot] of before) {
-        if (JSON.stringify(view[sheetKey]?.content ?? null) !== snapshot)
-            renumbered.push(sheetKey);
+        if (JSON.stringify(view[sheetKey].content) === snapshot)
+            continue;
+        afterData[sheetKey] = view[sheetKey];
+        renumbered.push(sheetKey);
     }
     return renumbered;
+}
+function syncAutoNumberedColumns_ACU(provider, before, after, changedSheetKeys) {
+    const liveSheetKeys = changedSheetKeys.filter(key => Boolean(before[key]));
+    if (liveSheetKeys.length === 0)
+        return null;
+    try {
+        if (!provider.syncAutoNumberedColumns_ACU)
+            throw new Error('当前 SQLite 存储不支持同步编号。');
+        provider.syncAutoNumberedColumns_ACU(before, after, liveSheetKeys);
+        return null;
+    }
+    catch (error) {
+        return {
+            success: false,
+            error: sanitizeRetryFeedback_ACU(`自动编号保存失败：${error instanceof Error ? error.message : String(error)}`),
+            errorCategory: 'infrastructure',
+            runtimeMutated: true,
+        };
+    }
 }
 function getTouchedSheetKeysFromSqlText_ACU(sqlText, tableData) {
     const statements = normalizeSqlStatementsForRuntimeLog_ACU(sqlText);
@@ -116279,30 +116440,6 @@ function buildGroupRetryFeedback_ACU(error, previous) {
 const STALE_FILL_TARGET_ERROR_ACU = '目标楼层已被删除、重新生成或切换了回复版本，已中止本次填表请求，结果不会写入。';
 const FILL_RUN_CHAT_CHANGED_ERROR_ACU = '本轮填表开始后聊天已改动（删楼或切换聊天），已停止剩余批次；下一轮自动填表会补上漏掉的楼层。';
 /**
- * 取回复里 <tableEdit> 块的内容（标签大小写不敏感）；没有完整标签对返回 null，内容为空是合法语义（本轮无需更新）。
- * lastPairOnly（「仅识别最后一对」，默认开）：取最后一个闭标签与它前面最近的开标签——AI 在思考里写过草稿块、
- * 或结尾散文提到 "<tableEdit>" 字样时，取第一对会把草稿 SQL 当真执行（2026-08-16 线上问题，92c558d2 曾回归）。
- * 与解析器 extractTableEditInner_ACU 取同一对，但不做它的文本规整（那会改动 SQL 字符串里的全角冒号等内容）。
- */
-function extractTableEditBlockText_ACU(response, lastPairOnly) {
-    const lower = response.toLowerCase();
-    const openTag = '<tableedit>';
-    const closeTag = '</tableedit>';
-    let openIdx;
-    let closeIdx;
-    if (lastPairOnly) {
-        closeIdx = lower.lastIndexOf(closeTag);
-        openIdx = closeIdx === -1 ? -1 : lower.lastIndexOf(openTag, closeIdx);
-    }
-    else {
-        openIdx = lower.indexOf(openTag);
-        closeIdx = openIdx === -1 ? -1 : lower.indexOf(closeTag, openIdx);
-    }
-    if (openIdx === -1 || closeIdx === -1)
-        return null;
-    return response.substring(openIdx + openTag.length, closeIdx).replace(/^﻿/, '').trim();
-}
-/**
  * 收集一组填表回复。目标楼层守卫判定失效（删楼 / 滑动 / 重新生成）时不发请求；
  * 请求在途期间登记到目标楼层监视，宿主派发删楼 / 滑动事件时当场中止，不等回复回来再在提交阶段被拒。
  */
@@ -116479,7 +116616,7 @@ async function collectGroupFillResponseCore_ACU(job, feedback, effectiveAbortCon
                 diagnoseResponse('response_below_threshold', attempt);
                 throw new ModelOutputRetryError_ACU(`AI回复过短 (${aiResponse.length} 字符)，低于阈值 (${minReplyLength} 字符)`);
             }
-            const tableEditText = extractTableEditBlockText_ACU(aiResponse || '', settings_ACU.tableEditLastPairOnly !== false);
+            const tableEditText = extractCompleteTableEditBlock_ACU(aiResponse || '', settings_ACU.tableEditLastPairOnly !== false);
             if (tableEditText === null) {
                 diagnoseResponse('table_edit_block_missing', attempt);
                 throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
@@ -116922,7 +117059,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(responses, baseSnapshot, o
                     errorCategory: 'model',
                 };
             }
-            const runtimeData = parseResult.tableData;
+            // 自动编号只复制会修改的纪要/大纲表，其余表共享这次执行的只读快照。
+            const runtimeData = { ...parseResult.tableData };
             operations.length = 0;
             const parsedModifiedKeys = Array.isArray(parseResult.modifiedKeys)
                 ? parseResult.modifiedKeys.filter((key) => typeof key === 'string')
@@ -116942,6 +117080,9 @@ async function applyUnifiedGroupFillResponsesCore_ACU(responses, baseSnapshot, o
             const keysToTrack = scopedKeys([...new Set([...modifiedKeys, ...initializedKeys])].sort());
             // 自动编号（live SQL 填表出口）：作用于本次持久化范围内启用锁的总结/大纲表。
             const renumberedSheetKeys = applyAutoNumberingWithinScope_ACU(runtimeData, keysToSave);
+            const numberingFailure = syncAutoNumberedColumns_ACU(provider, parseResult.tableData, runtimeData, renumberedSheetKeys);
+            if (numberingFailure)
+                return numberingFailure;
             // 与快照路径同理：缺少 full checkpoint 锚点时本次写入是初始
             // checkpoint，只接受 afterData，不能附带 sql_sheet_batch operations；但若已存在
             // 可由模板临时基线回放的 orphan artifacts，则必须保留本次 operations，供 persist
@@ -118210,8 +118351,11 @@ async function executeCardUpdateCore_ACU(messagesToUse, saveTargetIndex, isImpor
                         }
                         const operations = stabilizeNondeterministicSqlOperations_ACU(operationBuild.operations, runtimeData);
                         if (isImportMode) {
-                            // import 不写聊天帧、无回放操作，编号可全量应用（无漂移风险）。
-                            applySpecialIndexSequenceToSummaryTables_ACU(runtimeData);
+                            // 导入不写聊天帧，后续仍会从 SQLite 读取本轮编号。
+                            const renumberedKeys = applyAutoNumberingWithinScope_ACU(runtimeData, Object.keys(runtimeData));
+                            const numberingFailure = syncAutoNumberedColumns_ACU(provider, parseResult.tableData, runtimeData, renumberedKeys);
+                            if (numberingFailure)
+                                return numberingFailure;
                             emitProgress({ phase: 'chunk_done' });
                             logDebug_ACU('Import mode: skipping save to chat history for this chunk.');
                             return {
@@ -118269,6 +118413,9 @@ async function executeCardUpdateCore_ACU(messagesToUse, saveTargetIndex, isImpor
                         // 自动编号（卡级 SQL 出口）：只作用于本次持久化范围内的表，并对编号
                         // 变化的表追加 sheet_replace，消除既有的 live/回放编号漂移。
                         const renumberedSheetKeys = applyAutoNumberingWithinScope_ACU(runtimeData, keysToActuallySave);
+                        const numberingFailure = syncAutoNumberedColumns_ACU(provider, parseResult.tableData, runtimeData, renumberedSheetKeys);
+                        if (numberingFailure)
+                            return numberingFailure;
                         operations.push(...buildSheetReplaceOperationsFromData_ACU(runtimeData, renumberedSheetKeys, 'system'));
                         const revisionWriteSet = parsedKeys.map(sheetKey => ({ kind: 'sheet', sheetKey }));
                         return {
@@ -120753,14 +120900,14 @@ function handleProgressEvent(event, isSilentMode, loadingToast) {
  * 执行单次卡片更新：presentation 层负责 toast/停止按钮/状态文本
  * service 层只返回 CardUpdateResult
  */
-async function proceedWithCardUpdate_ACU(messagesToUse, batchToastMessage = '正在填表，请稍候...', saveTargetIndex = -1, isImportMode = false, updateMode = 'standard', isSilentMode = false, targetSheetKeys = null, requestOptions = null, progressContext = null, showFinalErrorToast = true) {
+async function proceedWithCardUpdate_ACU(messagesToUse, batchToastMessage = '正在填表，请稍候...', saveTargetIndex = -1, isImportMode = false, updateMode = 'standard', isSilentMode = false, targetSheetKeys = null, requestOptions = null, progressContext = null, showFinalErrorToast = true, onTableFillStart = notifyTableFillStart) {
     logDebug_ACU(`[更新流程] proceedWithCardUpdate: 消息数=${messagesToUse.length}, 模式=${updateMode}, 静默=${isSilentMode}, 目标表=${targetSheetKeys?.join(',') || '全部'}`);
     const localAbortController = new AbortController();
     let loadingToast = null;
     const stopButtonId = `acu-stop-update-btn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     // UI：通知填表开始
     if (!isSilentMode) {
-        notifyTableFillStart();
+        onTableFillStart();
         // UI：显示加载 toast（带停止按钮）
         const stopButtonHtml = renderStopButton_ACU(stopButtonId, '终止');
         const initialMessage = progressContext
@@ -120817,7 +120964,7 @@ async function processUpdates_ACU(indicesToUpdate, mode = 'auto', options = {}) 
     const result = await processUpdatesBatch_ACU(indicesToUpdate, mode, options, 
     // executeUpdate 回调：创建 AbortController 并调用 presentation 层的 proceedWithCardUpdate
     async (messagesToUse, saveTargetIndex, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext) => {
-        return proceedWithCardUpdate_ACU(messagesToUse, '', saveTargetIndex, false, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, false);
+        return proceedWithCardUpdate_ACU(messagesToUse, '', saveTargetIndex, false, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, false, options.onTableFillStart);
     });
     // UI：根据返回值显示错误 toast
     if (!result.success && result.error) {
@@ -120947,8 +121094,8 @@ async function handleManualUpdate_ACU() {
  * - 恢复点：MESSAGE_DELETED 调度轮开头（冷回放之前）。丢失产物嫁接到其原位置之后
  *   第一个幸存 frame 楼层：帧内 checkpoint 先于 logEntries 回放；过渡根必须从删楼后的
  *   幸存历史重算 data/cutoff 并通过严格回放校验，无法证明安全时拒绝保存。被删楼层自身
- *   的 logEntries 不恢复（删楼 = 撤销该楼编辑）。例外：被删的是回放根时撤销不了——full checkpoint
- *   存的是该楼填表之后的状态（没有填表前的副本），挪到前一楼后该楼填进去的行仍在表里。
+ *   的 logEntries 不恢复（删楼 = 撤销该楼编辑）。向较早楼层兜底时，只保留幸存历史所需的存档；
+ *   首次填表和手动重填的尾楼结果随删除撤回。
  *
  * 残余竞态（接受并记录）：删楼后调度防抖窗口（1.2s）内若插件恰好完成一次保存（或填表批记下改动），
  * post-save 同步会先丢弃待恢复产物。填表在删楼后停掉楼号已对不上的批次，余下的只有删掉楼层之前
@@ -121053,9 +121200,12 @@ function captureCheckpointVaultForCurrentChat_ACU(chatArg) {
     const entriesByIsolationKey = new Map();
     const materialEntries = [];
     const knownMessages = new WeakSet();
-    for (const message of chat) {
-        if (message && typeof message === 'object')
+    const originalMessagePositions = new WeakMap();
+    for (const [index, message] of chat.entries()) {
+        if (message && typeof message === 'object') {
             knownMessages.add(message);
+            originalMessagePositions.set(message, index);
+        }
         if (!message || message.is_user)
             continue;
         // 续写基线与表格产物同轮捕获：无容器的楼层同样可能有续写资料字段。
@@ -121080,7 +121230,7 @@ function captureCheckpointVaultForCurrentChat_ACU(chatArg) {
             entriesByIsolationKey.set(isolationKey, entries);
         }
     }
-    vault_ACU = { chatKey, entriesByIsolationKey, materialEntries, knownMessages };
+    vault_ACU = { chatKey, entriesByIsolationKey, materialEntries, knownMessages, originalMessagePositions };
 }
 /**
  * MESSAGE_DELETED 当刻同步调用：把此刻在场的楼层并入「删楼前就在」的集合。
@@ -121155,6 +121305,17 @@ function findGraftTargetMessage_ACU(chat, presentMessages, entries, lostIndex, i
         return { message, absorbedEarlierFrame: hasEarlierFrame };
     }
     return null;
+}
+function capRecoveredSchedule_ACU(summary, maxAiFloor) {
+    for (const field of ['lastFilledAiFloor', 'lastChangedAiFloor']) {
+        const value = summary[field];
+        if (value === undefined || value <= maxAiFloor)
+            continue;
+        if (maxAiFloor > 0)
+            summary[field] = maxAiFloor;
+        else
+            delete summary[field];
+    }
 }
 /**
  * 过渡根不是普通 frame：它的 data/cutoff 是“截至某个 operation 的完整快照”。
@@ -121267,62 +121428,68 @@ async function recoverLostCheckpointsAfterMessageDeletion_ACU() {
                     logError_ACU(`[删楼守卫] isolationKey=[${isolationKey || '无标签'}] 的丢失 checkpoint 无处嫁接（聊天里没有删楼前就在的非用户楼层），保留保管库等待下次机会。`);
                     continue;
                 }
-                snapshotTarget(target.message);
                 graftTargetByLostMessage.set(entry.messageRef, target.message);
+                const positions = vault_ACU.originalMessagePositions;
+                const isBackwardGraft = (positions.get(target.message) ?? Infinity) < (positions.get(entry.messageRef) ?? Infinity);
+                const existingTag = readIsolatedTagData_ACU(target.message, isolationKey);
+                const existingFrame = isV2TagData_ACU(existingTag) ? existingTag.storageFrame : null;
+                const fullToGraft = existingFrame?.checkpoint?.kind !== 'full'
+                    && !(isBackwardGraft && (entry.fullCheckpoint?.reason === 'init' || entry.fullCheckpoint?.reason === 'manual'))
+                    ? entry.fullCheckpoint : null;
+                const sheetsToGraft = Object.entries(entry.perSheetCheckpoints ?? {}).filter(([sheetKey, checkpoint]) => !existingFrame?.perSheetCheckpoints?.[sheetKey]
+                    && !(isBackwardGraft && (checkpoint.reason === 'manual' || checkpoint.timeline?.kind === 'sheet_rebase')));
+                const vectorToGraft = existingFrame?.summaryVectorIndexFrame?.checkpoint ? null : entry.summaryVectorCheckpoint;
+                if (!fullToGraft && sheetsToGraft.length === 0 && !vectorToGraft
+                    && !entry.spv79TransitionCheckpoint && !entry.compatTransitionCheckpoint)
+                    continue;
+                snapshotTarget(target.message);
                 const frame = ensureTargetFrame_ACU(target.message, isolationKey);
                 const targetIndex = chat.indexOf(target.message);
-                if (target.absorbedEarlierFrame && entry.fullCheckpoint && frame.logEntries.length > 0) {
+                const survivingAiFloor = isBackwardGraft ? countAiFloors_ACU(chat.slice(0, targetIndex + 1)) : 0;
+                if (target.absorbedEarlierFrame && fullToGraft && frame.logEntries.length > 0) {
                     logWarn_ACU(`[删楼守卫] 嫁接楼层 #${targetIndex} 携带更早的增量帧；其 logs 已被恢复的 full checkpoint 吸收，清空以保持回放顺序正确。`);
                     frame.logEntries = [];
                 }
-                if (entry.fullCheckpoint) {
-                    if (frame.checkpoint?.kind === 'full') {
-                        logDebug_ACU(`[删楼守卫] 楼层 #${targetIndex} 已有 full checkpoint，跳过回放根嫁接。`);
+                if (fullToGraft) {
+                    const cloned = deepClone_ACU(fullToGraft);
+                    if (isBackwardGraft) {
+                        for (const summary of Object.values(cloned.scheduleSummary ?? {})) {
+                            capRecoveredSchedule_ACU(summary, survivingAiFloor);
+                        }
                     }
-                    else {
-                        frame.checkpoint = deepClone_ACU(entry.fullCheckpoint);
-                        graftedCount += 1;
-                        logWarn_ACU(`[删楼守卫] 被删楼层携带的回放根（reason=${entry.fullCheckpoint.reason}）已前移嫁接到楼层 #${targetIndex}（isolationKey=[${isolationKey || '无标签'}]）。`);
-                    }
+                    frame.checkpoint = cloned;
+                    graftedCount += 1;
+                    logWarn_ACU(`[删楼守卫] 被删楼层携带的回放根（reason=${fullToGraft.reason}）已嫁接到楼层 #${targetIndex}（isolationKey=[${isolationKey || '无标签'}]）。`);
                 }
-                if (entry.summaryVectorCheckpoint?.checkpoint) {
+                if (vectorToGraft?.checkpoint) {
                     if (!frame.summaryVectorIndexFrame || typeof frame.summaryVectorIndexFrame !== 'object') {
                         frame.summaryVectorIndexFrame = {
                             version: 3,
-                            sourceTableKey: entry.summaryVectorCheckpoint.sourceTableKey,
+                            sourceTableKey: vectorToGraft.sourceTableKey,
                             logEntries: [],
                         };
                     }
-                    if (!frame.summaryVectorIndexFrame.checkpoint) {
-                        // 整体换新向量帧对象（不原地改字段）：保管库记忆化以对象引用作 head 标识。
-                        frame.summaryVectorIndexFrame = {
-                            ...frame.summaryVectorIndexFrame,
-                            sourceTableKey: entry.summaryVectorCheckpoint.sourceTableKey
-                                || frame.summaryVectorIndexFrame.sourceTableKey,
-                            checkpoint: deepClone_ACU(entry.summaryVectorCheckpoint.checkpoint),
-                        };
-                        graftedCount += 1;
-                        logWarn_ACU(`[删楼守卫] 被删楼层携带的向量 checkpoint 已前移嫁接到楼层 #${targetIndex}。`);
-                    }
-                    else {
-                        logDebug_ACU(`[删楼守卫] 楼层 #${targetIndex} 已有向量 checkpoint，跳过嫁接。`);
-                    }
+                    // 整体换新向量帧对象，保持保管库的引用记忆化。
+                    frame.summaryVectorIndexFrame = {
+                        ...frame.summaryVectorIndexFrame,
+                        sourceTableKey: vectorToGraft.sourceTableKey || frame.summaryVectorIndexFrame.sourceTableKey,
+                        checkpoint: deepClone_ACU(vectorToGraft.checkpoint),
+                    };
+                    graftedCount += 1;
+                    logWarn_ACU(`[删楼守卫] 被删楼层携带的向量 checkpoint 已嫁接到楼层 #${targetIndex}。`);
                 }
-                if (hasEntries_ACU(entry.perSheetCheckpoints)) {
-                    for (const [sheetKey, checkpoint] of Object.entries(entry.perSheetCheckpoints)) {
-                        if (frame.perSheetCheckpoints?.[sheetKey]) {
-                            logDebug_ACU(`[删楼守卫] 楼层 #${targetIndex} 已有 ${sheetKey} 的 per-sheet checkpoint（幸存者优先），跳过嫁接。`);
-                            continue;
-                        }
-                        const cloned = deepClone_ACU(checkpoint);
-                        if (cloned.timeline) {
-                            cloned.timeline = { ...cloned.timeline, activateAtMessageIndex: targetIndex, afterSeq: 0 };
-                        }
-                        // 整体换新锚容器（不原地增删 key）：保管库记忆化以对象引用作 head 标识。
-                        frame.perSheetCheckpoints = { ...(frame.perSheetCheckpoints || {}), [sheetKey]: cloned };
-                        graftedCount += 1;
-                        logWarn_ACU(`[删楼守卫] 被删楼层携带的 ${sheetKey} per-sheet checkpoint（timeline=${checkpoint.timeline?.kind || 'legacy'}）已前移嫁接到楼层 #${targetIndex}。`);
+                for (const [sheetKey, checkpoint] of sheetsToGraft) {
+                    const cloned = deepClone_ACU(checkpoint);
+                    if (cloned.timeline) {
+                        cloned.timeline = { ...cloned.timeline, activateAtMessageIndex: targetIndex, afterSeq: 0 };
                     }
+                    if (isBackwardGraft && cloned.scheduleSummary) {
+                        capRecoveredSchedule_ACU(cloned.scheduleSummary, survivingAiFloor);
+                    }
+                    // 整体换新锚容器，保持保管库的引用记忆化。
+                    frame.perSheetCheckpoints = { ...(frame.perSheetCheckpoints || {}), [sheetKey]: cloned };
+                    graftedCount += 1;
+                    logWarn_ACU(`[删楼守卫] 被删楼层携带的 ${sheetKey} per-sheet checkpoint（timeline=${checkpoint.timeline?.kind || 'legacy'}）已嫁接到楼层 #${targetIndex}。`);
                 }
                 if (entry.spv79TransitionCheckpoint || entry.compatTransitionCheckpoint) {
                     // 过渡根的 cutoff/data 必须在删楼后的幸存历史上重算，不能深拷贝旧值。
@@ -123705,10 +123872,48 @@ function handleAutoGroupedProgressEvent_ACU(event) {
         showToastr_ACU('warning', buildAutoUpdateProgressMessage_ACU(event), { timeOut: 5000 });
 }
 let autoUpdateTriggerInFlight_ACU = false;
-let pendingAutoUpdateTrigger_ACU = false;
-let pendingAutoUpdatePerformanceContext_ACU;
-/** R9-18：跟发登记时所在的聊天与隔离域；补跑前比对，切了聊天就作废，不在新聊天上无消息烧一轮填表。 */
-let pendingAutoUpdateScopeKey_ACU = '';
+let pendingAutoUpdateRequest_ACU = null;
+let autoUpdateScheduleEpoch_ACU = 0;
+let autoUpdateReadinessWait_ACU = null;
+function invalidateAutoUpdateScheduling_ACU() {
+    autoUpdateScheduleEpoch_ACU += 1;
+    autoUpdateReadinessWait_ACU?.abort();
+}
+function autoUpdateRequestIsCurrent_ACU(request) {
+    return request.scopeKey === currentAutoUpdateScopeKey_ACU()
+        && request.scheduleEpoch === autoUpdateScheduleEpoch_ACU
+        && request.stopEpoch === getAutoFillStopEpoch_ACU();
+}
+function getPendingAutoUpdateReadiness_ACU() {
+    const pending = getPendingChatTemplateReconciliations_ACU();
+    const storageLoad = getPendingStorageRuntimeLoad_ACU();
+    return storageLoad ? [...pending, storageLoad] : pending;
+}
+async function waitForAutoUpdateReadiness_ACU(request, pending) {
+    const controller = new AbortController();
+    autoUpdateReadinessWait_ACU = controller;
+    let cancelWait;
+    const cancelled = new Promise(resolve => { cancelWait = resolve; });
+    controller.signal.addEventListener('abort', cancelWait, { once: true });
+    try {
+        do {
+            await Promise.race([Promise.allSettled(pending), cancelled]);
+            if (!autoUpdateRequestIsCurrent_ACU(request))
+                return false;
+            pending = getPendingAutoUpdateReadiness_ACU();
+        } while (pending.length > 0);
+        if (isSqliteMode() && !isStorageRuntimeReadyForSyncRead_ACU()) {
+            logAutoFillSkip_ACU('preconditions_failed', { preconditionReason: 'runtime_not_ready' });
+            return false;
+        }
+        return true;
+    }
+    finally {
+        controller.signal.removeEventListener('abort', cancelWait);
+        if (autoUpdateReadinessWait_ACU === controller)
+            autoUpdateReadinessWait_ACU = null;
+    }
+}
 /**
  * 手动填表 / 重填 / 追平占着「正在填表」时被拦下的自动触发（D07-02）：它们不走上面的跟发登记，
  * 放开后也没人补跑，这一楼要等下一条回复才填。登记一次，等那一轮放开「正在填表」再补跑；
@@ -123716,8 +123921,8 @@ let pendingAutoUpdateScopeKey_ACU = '';
  */
 let autoUpdateWaitingForFillRunEnd_ACU = null;
 let fillRunEndSubscribed_ACU = false;
-function waitForFillRunEndThenRetrigger_ACU(context) {
-    autoUpdateWaitingForFillRunEnd_ACU = { scopeKey: currentAutoUpdateScopeKey_ACU(), context };
+function waitForFillRunEndThenRetrigger_ACU(request) {
+    autoUpdateWaitingForFillRunEnd_ACU = request;
     if (fillRunEndSubscribed_ACU)
         return;
     fillRunEndSubscribed_ACU = true;
@@ -123726,9 +123931,10 @@ function waitForFillRunEndThenRetrigger_ACU(context) {
         if (!waiting || autoUpdateTriggerInFlight_ACU)
             return;
         autoUpdateWaitingForFillRunEnd_ACU = null;
-        if (wasStoppedByUser_ACU || waiting.scopeKey !== currentAutoUpdateScopeKey_ACU())
-            return;
-        queueMicrotask(() => { void triggerAutomaticUpdateIfNeeded_ACU(waiting.context); });
+        queueMicrotask(() => {
+            if (!wasStoppedByUser_ACU && autoUpdateRequestIsCurrent_ACU(waiting))
+                void triggerAutomaticUpdateIfNeeded_ACU(waiting.context);
+        });
     });
 }
 function currentAutoUpdateScopeKey_ACU() {
@@ -123736,10 +123942,14 @@ function currentAutoUpdateScopeKey_ACU() {
 }
 async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
     logDebug_ACU('ACU Auto-Trigger: Starting independent check...');
+    const request = {
+        scopeKey: currentAutoUpdateScopeKey_ACU(),
+        scheduleEpoch: autoUpdateScheduleEpoch_ACU,
+        stopEpoch: getAutoFillStopEpoch_ACU(),
+        context: performanceContext,
+    };
     if (autoUpdateTriggerInFlight_ACU) {
-        pendingAutoUpdateTrigger_ACU = true;
-        pendingAutoUpdatePerformanceContext_ACU = performanceContext;
-        pendingAutoUpdateScopeKey_ACU = currentAutoUpdateScopeKey_ACU();
+        pendingAutoUpdateRequest_ACU = request;
         logDebug_ACU('ACU Auto-Trigger: trigger already in flight. Coalescing a follow-up run.');
         logAutoFillSkip_ACU('auto_update_coalesced', {
             inFlight: true,
@@ -123767,11 +123977,20 @@ async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
     });
     try {
         // [重构] 调用 service 层前置检查
-        const preCheck = checkAutoUpdatePreConditions_ACU(settings_ACU, coreApisAreReady_ACU, isAutoUpdatingCard_ACU, currentJsonTableData_ACU, allChatMessages_ACU.length);
+        const checkPreconditions = () => checkAutoUpdatePreConditions_ACU(settings_ACU, coreApisAreReady_ACU, isAutoUpdatingCard_ACU, currentJsonTableData_ACU, allChatMessages_ACU.length);
+        let preCheck = checkPreconditions();
+        if (preCheck.canProceed || preCheck.code === 'runtime_not_ready' || preCheck.code === 'chat_too_short') {
+            const pending = getPendingAutoUpdateReadiness_ACU();
+            if (pending.length > 0) {
+                if (!await waitForAutoUpdateReadiness_ACU(request, pending))
+                    return;
+                preCheck = checkPreconditions();
+            }
+        }
         if (!preCheck.canProceed) {
             logDebug_ACU(`ACU Auto-Trigger: ${preCheck.reason} Skipping.`);
             if (preCheck.code === 'update_in_flight')
-                waitForFillRunEndThenRetrigger_ACU(performanceContext);
+                waitForFillRunEndThenRetrigger_ACU(request);
             logAutoFillSkip_ACU('preconditions_failed', {
                 aiFloorCount: countAiFloors_ACU(allChatMessages_ACU),
                 inFlight: isAutoUpdatingCard_ACU,
@@ -123798,7 +124017,22 @@ async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
             liveChat = delayResult.liveChat;
             totalAiMessages = delayResult.totalAiMessages;
         }
-        // [重构] 调用 service 层构建更新计划
+        // 楼层延迟期间也可能开始切换模板。只有仍是这一轮且数据就绪时才构建计划。
+        if (!autoUpdateRequestIsCurrent_ACU(request))
+            return;
+        const pending = getPendingAutoUpdateReadiness_ACU();
+        if (pending.length > 0) {
+            if (!await waitForAutoUpdateReadiness_ACU(request, pending))
+                return;
+            const recheck = checkPreconditions();
+            if (!recheck.canProceed) {
+                if (recheck.code === 'update_in_flight')
+                    waitForFillRunEndThenRetrigger_ACU(request);
+                return;
+            }
+            liveChat = getChatArray_ACU();
+            totalAiMessages = countAiFloors_ACU(liveChat);
+        }
         const triggerIsolationKey = getCurrentIsolationKey_ACU();
         const plan = buildAutoUpdatePlan_ACU(liveChat, currentJsonTableData_ACU, settings_ACU, triggerIsolationKey, { runId: performanceContext?.runId || performanceSpan.id, parentSpanId: performanceSpan.id });
         if (plan.tablesToUpdate.length === 0) {
@@ -123814,9 +124048,20 @@ async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
         else {
             showToastr_ACU('info', `检测到 ${plan.tablesToUpdate.length} 个表格需要更新，将并发处理 ${totalGroups} 组。`);
         }
+        // 普通组和跨存档点分组共用一次开始通知，供卡片前端协调写入。
+        let fillStartNotified = false;
+        const notifyFillStart = () => {
+            if (fillStartNotified)
+                return;
+            fillStartNotified = true;
+            try {
+                topLevelWindow_ACU.AutoCardUpdaterAPI?._notifyTableFillStart?.();
+            }
+            catch { }
+        };
         // 调用 service 层执行更新计划，传入纯业务操作委托（不含 UI 操作）
         const result = await executeAutoUpdatePlan_ACU(plan, settings_ACU, _set_isAutoUpdatingCard_ACU, {
-            processUpdates: (indices, mode, options) => processUpdates_ACU(indices, mode, options),
+            processUpdates: (indices, mode, options) => processUpdates_ACU(indices, mode, { ...options, onTableFillStart: notifyFillStart }),
             // spv8.9：跨 replay 根（requiresBoundaryStaging）的组必须走 staging runner。
             // normal 组走 processUpdates_ACU，但跨根 staging 组必须有可用的 staging runner，
             // 否则 scheduler 会以 staging_runner_unavailable 稳定失败（不再降级到
@@ -123836,6 +124081,8 @@ async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
                     // 后面本可执行的段一进门就判成已中止（协调者存疑 4）。终止 / 切聊天另有全局停止与本轮楼层锚点拦截。
                     abortController: new AbortController(),
                     onProgress: event => {
+                        if (event.phase === 'calling_ai')
+                            notifyFillStart();
                         upstreamProgress?.(event);
                         handleAutoGroupedProgressEvent_ACU(event);
                     },
@@ -123871,18 +124118,13 @@ async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
             sqlite: isSqliteMode(),
         });
         autoUpdateTriggerInFlight_ACU = false;
-        if (!pendingAutoUpdateTrigger_ACU
-            || wasStoppedByUser_ACU
-            || pendingAutoUpdateScopeKey_ACU !== currentAutoUpdateScopeKey_ACU()) {
-            pendingAutoUpdateTrigger_ACU = false;
-            pendingAutoUpdatePerformanceContext_ACU = undefined;
-            pendingAutoUpdateScopeKey_ACU = '';
-            return;
-        }
-        const followUpContext = pendingAutoUpdatePerformanceContext_ACU;
-        pendingAutoUpdateTrigger_ACU = false;
-        pendingAutoUpdatePerformanceContext_ACU = undefined;
-        queueMicrotask(() => { void triggerAutomaticUpdateIfNeeded_ACU(followUpContext); });
+        const followUp = pendingAutoUpdateRequest_ACU;
+        pendingAutoUpdateRequest_ACU = null;
+        if (followUp)
+            queueMicrotask(() => {
+                if (!wasStoppedByUser_ACU && autoUpdateRequestIsCurrent_ACU(followUp))
+                    void triggerAutomaticUpdateIfNeeded_ACU(followUp.context);
+            });
     }
 }
 
@@ -124711,6 +124953,7 @@ let mvuGateOwnerEventEpoch_ACU = 0;
  */
 function cancelPendingAutoTasks_ACU(reason) {
     autoTaskEventEpoch_ACU += 1;
+    invalidateAutoUpdateScheduling_ACU();
     clearTimeout(autoFillDebounceTimer_ACU);
     _set_autoFillDebounceTimer_ACU(null);
     logDebug_ACU(`[新消息] 排队中的自动任务已作废（${reason}）`);
@@ -153081,6 +153324,7 @@ async function handleChatChangedEvent_ACU(chatFileName) {
         // 它原本只被下一次同类事件覆盖清除，CHAT_CHANGED 链不碰它：切聊天后到期的旧定时器
         // 会在新聊天上跑填表（旧事件缺整数 message_id 时没有 intent 可复检，落到末楼-1 兜底）。
         clearAutoFillDebounce_ACU();
+        cancelPendingAutoTasks_ACU('chat_changed');
         const hasValidChatFileName_ACU = isValidChatFileName_ACU(chatFileName);
         if (!hasValidChatFileName_ACU && !hasActiveChatMessages_ACU()) {
             clearRuntimeForNoActiveChat_ACU(chatFileName);
@@ -158638,7 +158882,7 @@ topLevelWindow_ACU.AutoCardUpdaterAPI = api;
 const BUILD_BADGE_ELEMENT_ID_ACU = 'acu-build-stamp-badge';
 function readBuildStamp_ACU() {
     try {
-        const stamp = "20261123-1837";
+        const stamp = "20261129-0725";
         return typeof stamp === 'string' && stamp ? stamp : 'dev';
     }
     catch {
@@ -179072,7 +179316,17 @@ function useVisualizerConfigEditing() {
             return;
         visualizer.applyLockChangesToDraft([{ sheetKey: key, specialIndexLocked: enabled === true }]);
         if (enabled === true && currentSheet.value && info.index >= 0) {
-            applySummaryIndexSequenceToTable_ACU(currentSheet.value, info.index);
+            const sheet = currentSheet.value;
+            const content = sheet.content;
+            const columnIndex = info.index + 1;
+            const columnName = content[0]?.[columnIndex];
+            const previousCodes = content.slice(1).map(row => row?.[columnIndex]);
+            applySummaryIndexSequenceToTable_ACU(sheet, info.index);
+            content.slice(1).forEach((row, index) => {
+                if (row && row[columnIndex] !== previousCodes[index]) {
+                    recordVisualizerCellUpdate_ACU(visualizer, key, row[0], columnName, row[columnIndex]);
+                }
+            });
         }
     }
     function setTableApiPreset(value) {

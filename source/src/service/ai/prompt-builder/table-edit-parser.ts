@@ -52,27 +52,42 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     return cleaned;
   }
 
+  /** 只剥整段协议外壳，保留指令内的引号、转义和用户文本。 */
+  function unwrapTableEditContent_ACU(content: string): string {
+    let text = content.trim();
+    for (;;) {
+      if (text.startsWith('<!--') && text.endsWith('-->') && text.length >= 7) {
+        text = text.slice(4, -3).trim();
+        continue;
+      }
+      const fence = text.match(/^```[\w-]*[^\S\r\n]*\r?\n(?:([\s\S]*?)\r?\n)?```$/);
+      if (!fence) return text;
+      text = (fence[1] ?? '').trim();
+    }
+  }
+
+  export function extractCompleteTableEditBlock_ACU(response: string, lastPairOnly: boolean): string | null {
+    let openEnd = -1;
+    let lastPair: string | null = null;
+    for (const tag of response.matchAll(/<\/?tableedit>/gi)) {
+      if (tag[0][1] !== '/') {
+        if (lastPairOnly || openEnd < 0) openEnd = tag.index + tag[0].length;
+      } else if (openEnd >= 0) {
+        lastPair = response.slice(openEnd, tag.index);
+        if (!lastPairOnly) break;
+        openEnd = -1;
+      }
+    }
+    return lastPair === null ? null : unwrapTableEditContent_ACU(lastPair);
+  }
+
   export function extractTableEditInner_ACU(text: string, options: any = {}) {
     const { allowNoTableEditTags = true, useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false) } = options;
     const cleaned = normalizeAiResponseForTableEditParsing_ACU(text);
     if (!cleaned) return null;
 
-    if (useLastPairOnly) {
-      const fullRe = /<tableEdit>([\s\S]*?)<\/tableEdit>/ig;
-      let lastMatch = null;
-      let m;
-      while ((m = fullRe.exec(cleaned)) !== null) {
-        lastMatch = m;
-      }
-      if (lastMatch && typeof lastMatch[1] === 'string') {
-        return { inner: lastMatch[1], cleaned, mode: 'full_last' };
-      }
-    } else {
-      const fullMatch = cleaned.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i);
-      if (fullMatch && typeof fullMatch[1] === 'string') {
-        return { inner: fullMatch[1], cleaned, mode: 'full' };
-      }
-    }
+    const inner = extractCompleteTableEditBlock_ACU(cleaned, useLastPairOnly);
+    if (inner !== null) return { inner, cleaned, mode: useLastPairOnly ? 'full_last' : 'full' };
 
     const lowerCleaned = cleaned.toLowerCase();
     const openTag = '<tableedit>';
@@ -135,7 +150,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     let responseForParsing = aiResponse;
 
     const extracted = extractTableEditInner_ACU(responseForParsing, { allowNoTableEditTags: true });
-    if (!extracted || !extracted.inner) {
+    if (!extracted) {
         // 无块 = 零操作提交语义（v9.1.5 行为，勿改回 model 重试）：返回布尔 true，
         // 编排层按 parseSuccess=true 走零修改提交（不烧 AI 重试，也不是 precondition 失败）；
         // logWarn 仅控制台观测。与「块存在但指令全被模式门过滤」的 precondition 分类
@@ -144,7 +159,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         return true;
     }
 
-    const editsString = extracted.inner.replace(/<!--|-->/g, '').trim();
+    const editsString = unwrapTableEditContent_ACU(extracted.inner);
     if (!editsString) {
         // 空块与无块同语义：零操作提交（true），不烧 AI 重试；warn 级对齐无块路径（不假成功静默）。
         logWarn_ACU('Empty <tableEdit> block. No edits to apply.');
@@ -634,7 +649,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
    * 跳过空行和注释行后，检查第一条非空行是否以 SQL 关键字开头
    */
   export function isSqlContent(content: string): boolean {
-    const lines = content.split('\n');
+    const lines = unwrapTableEditContent_ACU(content).split('\n');
     let inBlockComment = false;
     for (const line of lines) {
       let trimmed = line.trim();

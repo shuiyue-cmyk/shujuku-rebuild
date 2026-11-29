@@ -261,6 +261,9 @@ export interface ITableStorageProvider {
     scope?: SqlTableApplyScope_ACU,
   ): ApplyEditsWithRowIdMaterializationResult_ACU;
 
+  /** 将填表后系统重排的编号列同步回活跃 SQLite 引擎。 */
+  syncAutoNumberedColumns_ACU?(before: TableDataObject_ACU, after: TableDataObject_ACU, sheetKeys: readonly string[]): void;
+
   /** 创建运行时快照，用于提交失败或重试前回滚。sqlite 返回二进制 DB 快照；native 可不实现。 */
   createRuntimeSnapshot?(): unknown;
 

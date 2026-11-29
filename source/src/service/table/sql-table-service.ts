@@ -20,7 +20,7 @@ import type {
   ApplyEditsResult,
   SqlQueryExecutionOptions_ACU,
 } from '../../shared/table-storage-provider';
-import type { TableDataObject_ACU, Mate_ACU } from '../../shared/models/table-data';
+import type { TableDataObject_ACU, Mate_ACU, Sheet_ACU } from '../../shared/models/table-data';
 import type { TableMutationOperationV2_ACU, TableSqlBindValueV2_ACU } from './storage-frame-v2-types';
 import { SqliteEngine } from '../../data/sqlite/sqlite-engine';
 import { SyncBridge } from '../../data/sqlite/sync-bridge';
@@ -52,7 +52,7 @@ import { rebindSqlMutationTableReferences_ACU, rebindSqlMutationColumnsByTarget_
 import { buildSheetTableAliasMap_ACU, buildSheetColumnAliasMap_ACU } from '../../shared/sql-read-resolver';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
 import { extractBusinessKeyColumns_ACU } from '../template/template-data-preflight';
-import { getTableLockIdentitiesForSheet_ACU, hasAnyTableLocksInCurrentScope_ACU } from '../runtime/helpers-table-lock';
+import { getSummaryIndexColumnIndex_ACU, getTableLockIdentitiesForSheet_ACU, hasAnyTableLocksInCurrentScope_ACU } from '../runtime/helpers-table-lock';
 import { buildLockRevertPlanForSheet_ACU, formatLockRevertSummary_ACU, formatLockViolationSummary_ACU, type LockRevertItem_ACU } from './table-lock-enforcement';
 import { splitSqlStatements_ACU } from '../../shared/sql-statement-splitter';
 
@@ -1532,6 +1532,59 @@ export function buildSqlSheetBatchOperations_ACU(
   };
 }
 
+/** 编号列可能有 UNIQUE 和固定格式 CHECK；借用一个空闲的合法编号可解开互换，且不删行。 */
+function planAutoNumberedColumnUpdates_ACU(
+  before: readonly (readonly unknown[])[],
+  after: readonly (readonly unknown[])[],
+  column: number,
+): [string, string][] {
+  const pending = new Map<string, { rowId: string; currentCode: string }>();
+  const occupied = new Map<string, number>();
+  for (let index = 0; index < after.length; index += 1) {
+    const row = after[index];
+    const rowId = String(row[0]);
+    const currentCode = String(before[index][column] ?? '');
+    const nextCode = String(row[column]);
+    occupied.set(currentCode, (occupied.get(currentCode) ?? 0) + 1);
+    if (currentCode !== nextCode) pending.set(nextCode, { rowId, currentCode });
+  }
+  const updates: [string, string][] = [];
+  const finalCodes = new Set(after.map(row => String(row[column])));
+  const ready = [...pending.keys()].filter(code => !occupied.has(code));
+  const move = (row: { rowId: string; currentCode: string }, code: string) => {
+    updates.push([code, row.rowId]);
+    const remaining = occupied.get(row.currentCode)! - 1;
+    if (remaining > 0) occupied.set(row.currentCode, remaining);
+    else {
+      occupied.delete(row.currentCode);
+      if (pending.has(row.currentCode)) ready.push(row.currentCode);
+    }
+    occupied.set(code, (occupied.get(code) ?? 0) + 1);
+    row.currentCode = code;
+  };
+  while (pending.size > 0) {
+    const next = ready.pop();
+    if (next !== undefined) {
+      const row = pending.get(next);
+      if (!row) continue;
+      pending.delete(next);
+      move(row, next);
+      continue;
+    }
+    // 无可直接更新的行：从仍占用目标号的行中挪出一个位置。
+    const row = [...pending.values()].find(candidate => pending.has(candidate.currentCode));
+    if (!row) throw new Error('自动编号无法释放目标编号。');
+    let spare = '';
+    for (let index = 9999; index >= 0; index -= 1) {
+      const candidate = 'AM' + String(index).padStart(4, '0');
+      if (!occupied.has(candidate) && !finalCodes.has(candidate)) { spare = candidate; break; }
+    }
+    if (!spare) throw new Error('自动编号没有可用于交换的空闲编号。');
+    move(row, spare);
+  }
+  return updates;
+}
+
 export class SqlTableService implements ITableStorageProvider {
   readonly mode = 'sqlite' as const;
   private engine: SqliteEngine;
@@ -1812,6 +1865,43 @@ export class SqlTableService implements ITableStorageProvider {
       logError_ACU(`[SqlTableService] 运行时全量替换失败: ${message}`);
       return { success: false, modifiedKeys: [], appliedEdits: 0, error: message };
     }
+  }
+
+  syncAutoNumberedColumns_ACU(before: TableDataObject_ACU, after: TableDataObject_ACU, sheetKeys: readonly string[]): void {
+    this._ensureInitialized();
+    const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
+    const statements: string[] = [];
+    const params: [string, string][] = [];
+    for (const sheetKey of sheetKeys) {
+      const original = before[sheetKey] as Sheet_ACU | undefined;
+      const numbered = after[sheetKey] as Sheet_ACU | undefined;
+      const schema = runtimeSchemas.get(sheetKey);
+      const tableName = schema && parseDDLTableName(schema.effectiveDDL);
+      const columnIndex = getSummaryIndexColumnIndex_ACU(numbered) + 1;
+      const sqlColumn = schema?.columnMap.mappings.find(column => column.sourceIndex === columnIndex)?.sqlName;
+      if (!original || !numbered || !tableName || !sqlColumn || columnIndex <= 0) {
+        throw new Error(`自动编号无法匹配 ${sheetKey} 的运行时表或编码列。`);
+      }
+      const sql = `UPDATE ${formatSqlMutationIdentifier_ACU(tableName, '"')} SET ${formatSqlMutationIdentifier_ACU(sqlColumn, '"')} = ? WHERE row_id = ?`;
+      for (const update of planAutoNumberedColumnUpdates_ACU(original.content.slice(1), numbered.content.slice(1), columnIndex)) {
+        statements.push(sql);
+        params.push(update);
+      }
+    }
+    if (statements.length === 0) return;
+    const result = this.engine.runBatchWithFinalize(statements, params, () => {
+      const data = this._exportCurrentDataStrict();
+      // 编号不应触发用户模板里的级联修改，或因触发器而被悄悄改回。
+      for (const key of Object.keys(before).filter(key => key.startsWith('sheet_'))) {
+        const expected = (sheetKeys.includes(key) ? after[key] : before[key]) as Sheet_ACU | undefined;
+        const actual = data[key] as Sheet_ACU | undefined;
+        if (JSON.stringify(actual?.content) !== JSON.stringify(expected?.content)) {
+          throw new Error(`自动编号后 ${key} 的运行时行数据与计划不一致。`);
+        }
+      }
+      return data;
+    });
+    this._publishCanonicalView_ACU(result.finalizeResult!);
   }
 
   clearRuntimeData(): void {

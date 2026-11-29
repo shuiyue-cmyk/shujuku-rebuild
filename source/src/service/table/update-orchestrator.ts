@@ -35,7 +35,7 @@ import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
 import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU } from './manual-fill-planner';
 import type { ManualRefillProgressV2_ACU } from './storage-frame-v2-types';
-import type { SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
+import type { ITableStorageProvider, SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { rebindSheetKeysThroughTableAliases_ACU, resolveHistoricalSheetKeyMigrations_ACU, SheetTableAliasResolutionError_ACU } from '../../shared/sql-read-resolver';
 import { recoverProvisionalBridgeSession_ACU, hasActiveProvisionalBridgeAnywhere_ACU } from './manual-catch-up-provisional-bridge';
@@ -71,7 +71,7 @@ function resolveTableApiPresetOverride_ACU(tableName: any): string {
 import { checkIfFirstTimeInit_ACU, ensureLegacyStorageMigratedBeforeWrite_ACU } from './table-service';
 import { assertSingleActiveFullCheckpointV2_ACU, assertWriteTargetNotBeforeReplayRoot_ACU, hasAnyV2Checkpoint_ACU } from './storage-frame-v2-persist';
 import { parseAndApplyTableEditsToData_ACU, prepareAIInput_ACU } from '../ai/prompt-builder';
-import { isSqlContent } from '../ai/prompt-builder/table-edit-parser';
+import { extractCompleteTableEditBlock_ACU, isSqlContent } from '../ai/prompt-builder/table-edit-parser';
 import { buildGuidedBaseDataFromSheetGuide_ACU, getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
@@ -1029,16 +1029,40 @@ function applyAutoNumberingWithinScope_ACU(afterData: Record<string, any>, scope
     for (const sheetKey of scopeKeys) {
         if (typeof sheetKey !== 'string' || !sheetKey.startsWith('sheet_')) continue;
         const sheet = afterData[sheetKey];
-        if (!sheet || typeof sheet !== 'object') continue;
-        view[sheetKey] = sheet;
-        before.set(sheetKey, JSON.stringify(sheet.content ?? null));
+        if (!isSummaryOrOutlineTable_ACU(sheet?.name) || !Array.isArray(sheet?.content)) continue;
+        view[sheetKey] = { ...sheet, content: sheet.content.map((row: unknown) => Array.isArray(row) ? [...row] : row) };
+        before.set(sheetKey, JSON.stringify(sheet.content));
     }
     applySpecialIndexSequenceToSummaryTables_ACU(view);
     const renumbered: string[] = [];
     for (const [sheetKey, snapshot] of before) {
-        if (JSON.stringify(view[sheetKey]?.content ?? null) !== snapshot) renumbered.push(sheetKey);
+        if (JSON.stringify(view[sheetKey].content) === snapshot) continue;
+        afterData[sheetKey] = view[sheetKey];
+        renumbered.push(sheetKey);
     }
     return renumbered;
+}
+
+function syncAutoNumberedColumns_ACU(
+    provider: ITableStorageProvider,
+    before: TableDataObject_ACU,
+    after: Record<string, any>,
+    changedSheetKeys: readonly string[],
+) {
+    const liveSheetKeys = changedSheetKeys.filter(key => Boolean(before[key]));
+    if (liveSheetKeys.length === 0) return null;
+    try {
+        if (!provider.syncAutoNumberedColumns_ACU) throw new Error('当前 SQLite 存储不支持同步编号。');
+        provider.syncAutoNumberedColumns_ACU(before, after as TableDataObject_ACU, liveSheetKeys);
+        return null;
+    } catch (error) {
+        return {
+            success: false as const,
+            error: sanitizeRetryFeedback_ACU(`自动编号保存失败：${error instanceof Error ? error.message : String(error)}`),
+            errorCategory: 'infrastructure' as const,
+            runtimeMutated: true,
+        };
+    }
 }
 
 function getTouchedSheetKeysFromSqlText_ACU(sqlText: string, tableData: Record<string, any>): string[] {
@@ -1449,29 +1473,6 @@ const STALE_FILL_TARGET_ERROR_ACU = '目标楼层已被删除、重新生成或�
 const FILL_RUN_CHAT_CHANGED_ERROR_ACU = '本轮填表开始后聊天已改动（删楼或切换聊天），已停止剩余批次；下一轮自动填表会补上漏掉的楼层。';
 
 /**
- * 取回复里 <tableEdit> 块的内容（标签大小写不敏感）；没有完整标签对返回 null，内容为空是合法语义（本轮无需更新）。
- * lastPairOnly（「仅识别最后一对」，默认开）：取最后一个闭标签与它前面最近的开标签——AI 在思考里写过草稿块、
- * 或结尾散文提到 "<tableEdit>" 字样时，取第一对会把草稿 SQL 当真执行（2026-08-16 线上问题，92c558d2 曾回归）。
- * 与解析器 extractTableEditInner_ACU 取同一对，但不做它的文本规整（那会改动 SQL 字符串里的全角冒号等内容）。
- */
-function extractTableEditBlockText_ACU(response: string, lastPairOnly: boolean): string | null {
-    const lower = response.toLowerCase();
-    const openTag = '<tableedit>';
-    const closeTag = '</tableedit>';
-    let openIdx: number;
-    let closeIdx: number;
-    if (lastPairOnly) {
-        closeIdx = lower.lastIndexOf(closeTag);
-        openIdx = closeIdx === -1 ? -1 : lower.lastIndexOf(openTag, closeIdx);
-    } else {
-        openIdx = lower.indexOf(openTag);
-        closeIdx = openIdx === -1 ? -1 : lower.indexOf(closeTag, openIdx);
-    }
-    if (openIdx === -1 || closeIdx === -1) return null;
-    return response.substring(openIdx + openTag.length, closeIdx).replace(/^﻿/, '').trim();
-}
-
-/**
  * 收集一组填表回复。目标楼层守卫判定失效（删楼 / 滑动 / 重新生成）时不发请求；
  * 请求在途期间登记到目标楼层监视，宿主派发删楼 / 滑动事件时当场中止，不等回复回来再在提交阶段被拒。
  */
@@ -1657,7 +1658,7 @@ async function collectGroupFillResponseCore_ACU(
                 diagnoseResponse('response_below_threshold', attempt);
                 throw new ModelOutputRetryError_ACU(`AI回复过短 (${aiResponse.length} 字符)，低于阈值 (${minReplyLength} 字符)`);
             }
-            const tableEditText = extractTableEditBlockText_ACU(aiResponse || '', settings_ACU.tableEditLastPairOnly !== false);
+            const tableEditText = extractCompleteTableEditBlock_ACU(aiResponse || '', settings_ACU.tableEditLastPairOnly !== false);
             if (tableEditText === null) {
                 diagnoseResponse('table_edit_block_missing', attempt);
                 throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
@@ -2145,7 +2146,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 };
             }
 
-            const runtimeData = parseResult.tableData;
+            // 自动编号只复制会修改的纪要/大纲表，其余表共享这次执行的只读快照。
+            const runtimeData = { ...parseResult.tableData } as Record<string, any>;
             operations.length = 0;
             const parsedModifiedKeys: string[] = Array.isArray(parseResult.modifiedKeys)
                 ? parseResult.modifiedKeys.filter((key: unknown): key is string => typeof key === 'string')
@@ -2165,6 +2167,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             const keysToTrack = scopedKeys([...new Set([...modifiedKeys, ...initializedKeys])].sort());
             // 自动编号（live SQL 填表出口）：作用于本次持久化范围内启用锁的总结/大纲表。
             const renumberedSheetKeys = applyAutoNumberingWithinScope_ACU(runtimeData, keysToSave);
+            const numberingFailure = syncAutoNumberedColumns_ACU(provider, parseResult.tableData, runtimeData, renumberedSheetKeys);
+            if (numberingFailure) return numberingFailure;
             // 与快照路径同理：缺少 full checkpoint 锚点时本次写入是初始
             // checkpoint，只接受 afterData，不能附带 sql_sheet_batch operations；但若已存在
             // 可由模板临时基线回放的 orphan artifacts，则必须保留本次 operations，供 persist
@@ -3609,8 +3613,10 @@ export async function executeCardUpdateCore_ACU(
                         const operations = stabilizeNondeterministicSqlOperations_ACU(operationBuild.operations, runtimeData);
 
                         if (isImportMode) {
-                            // import 不写聊天帧、无回放操作，编号可全量应用（无漂移风险）。
-                            applySpecialIndexSequenceToSummaryTables_ACU(runtimeData);
+                            // 导入不写聊天帧，后续仍会从 SQLite 读取本轮编号。
+                            const renumberedKeys = applyAutoNumberingWithinScope_ACU(runtimeData, Object.keys(runtimeData));
+                            const numberingFailure = syncAutoNumberedColumns_ACU(provider, parseResult.tableData, runtimeData, renumberedKeys);
+                            if (numberingFailure) return numberingFailure;
                             emitProgress({ phase: 'chunk_done' });
                             logDebug_ACU('Import mode: skipping save to chat history for this chunk.');
                             return {
@@ -3668,6 +3674,8 @@ export async function executeCardUpdateCore_ACU(
                         // 自动编号（卡级 SQL 出口）：只作用于本次持久化范围内的表，并对编号
                         // 变化的表追加 sheet_replace，消除既有的 live/回放编号漂移。
                         const renumberedSheetKeys = applyAutoNumberingWithinScope_ACU(runtimeData, keysToActuallySave);
+                        const numberingFailure = syncAutoNumberedColumns_ACU(provider, parseResult.tableData, runtimeData, renumberedSheetKeys);
+                        if (numberingFailure) return numberingFailure;
                         operations.push(...buildSheetReplaceOperationsFromData_ACU(runtimeData, renumberedSheetKeys, 'system'));
                         const revisionWriteSet = parsedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
 

@@ -12,6 +12,10 @@ const m = vi.hoisted(() => ({
   refreshWb: vi.fn(async () => [] as any[]),
   runEndListeners: new Set<() => void>(),
   runStaging: vi.fn(async () => ({ success: true, failedGroups: [] })),
+  templateOperations: [] as Promise<unknown>[],
+  runtimeLoad: null as Promise<unknown> | null,
+  storageReady: true,
+  notifyFillStart: vi.fn(),
 }));
 
 // 自动填表「已处理集合」的内存替身（真实实现走 window + localStorage，本文件只验接线）
@@ -24,6 +28,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   NEW_MESSAGE_DEBOUNCE_DELAY_ACU: 500, abortAllActiveRequests_ACU: vi.fn(),
   allChatMessages_ACU: [{ is_user: true }, { is_user: false }], coreApisAreReady_ACU: true,
   currentJsonTableData_ACU: { sheet_0: {} }, getCurrentIsolationKey_ACU: vi.fn(() => ''),
+  getAutoFillStopEpoch_ACU: () => 0,
   lastTotalAiMessages_ACU: 1, settings_ACU: { autoUpdateEnabled: true, maxConcurrentGroups: 1, toastMuteEnabled: true },
   get currentChatFileIdentifier_ACU() { return m.chatId; },
   _set_coreApisAreReady_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: vi.fn(),
@@ -44,14 +49,21 @@ vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: vi.fn(
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: vi.fn() }));
 vi.mock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), logWarn_ACU: vi.fn(), isSummaryOrOutlineTable_ACU: vi.fn() }));
 vi.mock('../../../src/service/worldbook/pipeline', () => ({ loadAllChatMessages_ACU: vi.fn(), updateReadableLorebookEntry_ACU: vi.fn() }));
-vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: {} }));
+vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableFillStart: m.notifyFillStart } } }));
 vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-config', () => ({ purgeOldLayerData_ACU: vi.fn() }));
 vi.mock('../../../src/service/table/update-orchestrator', () => ({
   executeAutoFillStagingGroups_ACU: (...args: any[]) => m.runStaging(...args),
   processGroupedRuntimeChunk_ACU: vi.fn(),
   refreshCommittedWorldbook_ACU: (...args: any[]) => m.refreshWb(...args),
 }));
-vi.mock('../../../src/service/table/table-storage-strategy', () => ({ getStorageProvider: vi.fn(() => ({ getCurrentData: vi.fn(() => ({ sheet_0: {} })) })) }));
+vi.mock('../../../src/service/table/table-storage-strategy', () => ({
+  getStorageProvider: vi.fn(() => ({ getCurrentData: vi.fn(() => ({ sheet_0: {} })) })),
+  getPendingStorageRuntimeLoad_ACU: () => m.runtimeLoad,
+  isStorageRuntimeReadyForSyncRead_ACU: () => m.storageReady,
+}));
+vi.mock('../../../src/service/template/template-preset-service', () => ({
+  getPendingChatTemplateReconciliations_ACU: () => m.templateOperations,
+}));
 vi.mock('../../../src/data/storage/optimization-cache-storage', () => ({
   saveOptimizationBaseToCache_ACU: vi.fn(),
   loadOptimizationBaseFromCache_ACU: vi.fn(() => null),
@@ -69,7 +81,18 @@ vi.mock('../../../src/data/storage/optimization-cache-storage', () => ({
 async function settleMicrotasks() { await Promise.resolve(); await Promise.resolve(); }
 
 describe('triggerAutomaticUpdateIfNeeded_ACU 并发补跑', () => {
-  beforeEach(() => { m.wasStopped = false; m.chatId = 'test-chat'; m.executePlan.mockReset(); m.logSkip.mockReset(); m.buildPlan.mockReset(); m.preCheck = { canProceed: true, reason: '' }; });
+  beforeEach(() => {
+    m.wasStopped = false;
+    m.chatId = 'test-chat';
+    m.executePlan.mockReset().mockResolvedValue({ totalGroups: 0, failedGroups: 0, errors: [] });
+    m.logSkip.mockReset();
+    m.buildPlan.mockReset();
+    m.preCheck = { canProceed: true, reason: '' };
+    m.templateOperations = [];
+    m.runtimeLoad = null;
+    m.storageReady = true;
+    m.notifyFillStart.mockClear();
+  });
 
   it('前置检查失败时记录稳定原因码到诊断日志', async () => {
     m.preCheck = { canProceed: false, reason: 'Pre-flight checks failed.', code: 'runtime_not_ready' };
@@ -83,6 +106,75 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 并发补跑', () => {
     expect(m.logSkip).toHaveBeenCalledTimes(1);
     expect(m.buildPlan).not.toHaveBeenCalled();
     expect(m.executePlan).not.toHaveBeenCalled();
+  });
+
+  it.each(['template', 'storage'])('首次自动填表等待 %s 就绪再规划', async pendingKind => {
+    let release!: () => void;
+    const operation = new Promise<void>(resolve => { release = resolve; });
+    const finished = operation.then(() => {
+      m.templateOperations = [];
+      m.runtimeLoad = null;
+      m.preCheck = { canProceed: true, reason: '' };
+    });
+    if (pendingKind === 'template') m.templateOperations = [finished];
+    else m.runtimeLoad = finished;
+    m.preCheck = { canProceed: false, reason: 'Pre-flight checks failed.', code: 'runtime_not_ready' } as any;
+    m.executePlan.mockResolvedValue({ failedGroups: 0, errors: [] });
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+
+    const run = triggerAutomaticUpdateIfNeeded_ACU();
+    await settleMicrotasks();
+    expect(m.buildPlan).not.toHaveBeenCalled();
+    release();
+    await run;
+
+    expect(m.buildPlan).toHaveBeenCalledTimes(1);
+    expect(m.executePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('存储重载失败后不使用旧表构建自动填表计划', async () => {
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    m.runtimeLoad = Promise.resolve().then(() => {
+      m.runtimeLoad = null;
+      m.storageReady = false;
+    });
+    await triggerAutomaticUpdateIfNeeded_ACU();
+
+    expect(m.buildPlan).not.toHaveBeenCalled();
+    expect(m.logSkip).toHaveBeenCalledWith('preconditions_failed', { preconditionReason: 'runtime_not_ready' });
+  });
+
+  it('重新生成时立即作废尚未就绪的自动填表，迟到的模板结果不会启动旧轮', async () => {
+    let release!: () => void;
+    m.templateOperations = [new Promise<void>(resolve => { release = resolve; })];
+    const { invalidateAutoUpdateScheduling_ACU, triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    const outdated = triggerAutomaticUpdateIfNeeded_ACU();
+    await settleMicrotasks();
+
+    invalidateAutoUpdateScheduling_ACU();
+    await outdated;
+    expect(m.buildPlan).not.toHaveBeenCalled();
+
+    m.templateOperations = [];
+    await triggerAutomaticUpdateIfNeeded_ACU();
+    release();
+    expect(m.buildPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('跨存档点的自动填表只向卡片前端发一次开始通知', async () => {
+    m.runStaging.mockImplementationOnce(async (_groups, _mode, options) => {
+      options.onProgress({ phase: 'calling_ai' });
+      options.onProgress({ phase: 'calling_ai' });
+      return { success: true, failedGroups: [] };
+    });
+    m.executePlan.mockImplementationOnce(async (_plan, _settings, _setUpdating, ops) => {
+      await ops.processStagingGroupedUpdates([], 'auto_independent', {});
+      return { totalGroups: 1, failedGroups: 0, errors: [] };
+    });
+    const { triggerAutomaticUpdateIfNeeded_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-trigger');
+    await triggerAutomaticUpdateIfNeeded_ACU();
+
+    expect(m.notifyFillStart).toHaveBeenCalledTimes(1);
   });
 
   it('执行中到达多个触发时合并为一次后续执行', async () => {

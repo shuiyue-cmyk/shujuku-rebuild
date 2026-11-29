@@ -23,6 +23,7 @@ import {
   currentChatFileIdentifier_ACU,
   currentJsonTableData_ACU,
   getCurrentIsolationKey_ACU,
+  getAutoFillStopEpoch_ACU,
   lastTotalAiMessages_ACU,
   settings_ACU,
   _set_lastTotalAiMessages_ACU,
@@ -39,8 +40,11 @@ import {
   loadAllChatMessages_ACU
 } from '../../../service/worldbook/pipeline';
 import {
-  getStorageProvider
+  getPendingStorageRuntimeLoad_ACU,
+  getStorageProvider,
+  isStorageRuntimeReadyForSyncRead_ACU
 } from '../../../service/table/table-storage-strategy';
+import { getPendingChatTemplateReconciliations_ACU } from '../../../service/template/template-preset-service';
 
 import {
   topLevelWindow_ACU
@@ -128,29 +132,76 @@ function handleAutoGroupedProgressEvent_ACU(event: CardUpdateProgressEvent) {
 }
 
 let autoUpdateTriggerInFlight_ACU = false;
-let pendingAutoUpdateTrigger_ACU = false;
-let pendingAutoUpdatePerformanceContext_ACU: { runId?: string; parentSpanId?: string } | undefined;
-/** R9-18：跟发登记时所在的聊天与隔离域；补跑前比对，切了聊天就作废，不在新聊天上无消息烧一轮填表。 */
-let pendingAutoUpdateScopeKey_ACU = '';
+interface AutoUpdateRequest_ACU {
+  scopeKey: string;
+  scheduleEpoch: number;
+  stopEpoch: number;
+  context?: { runId?: string; parentSpanId?: string };
+}
+
+let pendingAutoUpdateRequest_ACU: AutoUpdateRequest_ACU | null = null;
+let autoUpdateScheduleEpoch_ACU = 0;
+let autoUpdateReadinessWait_ACU: AbortController | null = null;
+
+export function invalidateAutoUpdateScheduling_ACU(): void {
+  autoUpdateScheduleEpoch_ACU += 1;
+  autoUpdateReadinessWait_ACU?.abort();
+}
+
+function autoUpdateRequestIsCurrent_ACU(request: AutoUpdateRequest_ACU): boolean {
+  return request.scopeKey === currentAutoUpdateScopeKey_ACU()
+    && request.scheduleEpoch === autoUpdateScheduleEpoch_ACU
+    && request.stopEpoch === getAutoFillStopEpoch_ACU();
+}
+
+function getPendingAutoUpdateReadiness_ACU(): Promise<unknown>[] {
+  const pending = getPendingChatTemplateReconciliations_ACU();
+  const storageLoad = getPendingStorageRuntimeLoad_ACU();
+  return storageLoad ? [...pending, storageLoad] : pending;
+}
+
+async function waitForAutoUpdateReadiness_ACU(request: AutoUpdateRequest_ACU, pending: Promise<unknown>[]): Promise<boolean> {
+  const controller = new AbortController();
+  autoUpdateReadinessWait_ACU = controller;
+  let cancelWait!: () => void;
+  const cancelled = new Promise<void>(resolve => { cancelWait = resolve; });
+  controller.signal.addEventListener('abort', cancelWait, { once: true });
+  try {
+    do {
+      await Promise.race([Promise.allSettled(pending), cancelled]);
+      if (!autoUpdateRequestIsCurrent_ACU(request)) return false;
+      pending = getPendingAutoUpdateReadiness_ACU();
+    } while (pending.length > 0);
+    if (isSqliteMode() && !isStorageRuntimeReadyForSyncRead_ACU()) {
+      logAutoFillSkip_ACU('preconditions_failed', { preconditionReason: 'runtime_not_ready' });
+      return false;
+    }
+    return true;
+  } finally {
+    controller.signal.removeEventListener('abort', cancelWait);
+    if (autoUpdateReadinessWait_ACU === controller) autoUpdateReadinessWait_ACU = null;
+  }
+}
 
 /**
  * 手动填表 / 重填 / 追平占着「正在填表」时被拦下的自动触发（D07-02）：它们不走上面的跟发登记，
  * 放开后也没人补跑，这一楼要等下一条回复才填。登记一次，等那一轮放开「正在填表」再补跑；
  * 届时已换了聊天或用户点过终止就作废。
  */
-let autoUpdateWaitingForFillRunEnd_ACU: { scopeKey: string; context?: { runId?: string; parentSpanId?: string } } | null = null;
+let autoUpdateWaitingForFillRunEnd_ACU: AutoUpdateRequest_ACU | null = null;
 let fillRunEndSubscribed_ACU = false;
 
-function waitForFillRunEndThenRetrigger_ACU(context?: { runId?: string; parentSpanId?: string }): void {
-  autoUpdateWaitingForFillRunEnd_ACU = { scopeKey: currentAutoUpdateScopeKey_ACU(), context };
+function waitForFillRunEndThenRetrigger_ACU(request: AutoUpdateRequest_ACU): void {
+  autoUpdateWaitingForFillRunEnd_ACU = request;
   if (fillRunEndSubscribed_ACU) return;
   fillRunEndSubscribed_ACU = true;
   onTableFillRunEnded_ACU(() => {
     const waiting = autoUpdateWaitingForFillRunEnd_ACU;
     if (!waiting || autoUpdateTriggerInFlight_ACU) return;
     autoUpdateWaitingForFillRunEnd_ACU = null;
-    if (wasStoppedByUser_ACU || waiting.scopeKey !== currentAutoUpdateScopeKey_ACU()) return;
-    queueMicrotask(() => { void triggerAutomaticUpdateIfNeeded_ACU(waiting.context); });
+    queueMicrotask(() => {
+      if (!wasStoppedByUser_ACU && autoUpdateRequestIsCurrent_ACU(waiting)) void triggerAutomaticUpdateIfNeeded_ACU(waiting.context);
+    });
   });
 }
 
@@ -162,10 +213,14 @@ function currentAutoUpdateScopeKey_ACU(): string {
     performanceContext?: { runId?: string; parentSpanId?: string },
   ) {
     logDebug_ACU('ACU Auto-Trigger: Starting independent check...');
+    const request: AutoUpdateRequest_ACU = {
+      scopeKey: currentAutoUpdateScopeKey_ACU(),
+      scheduleEpoch: autoUpdateScheduleEpoch_ACU,
+      stopEpoch: getAutoFillStopEpoch_ACU(),
+      context: performanceContext,
+    };
     if (autoUpdateTriggerInFlight_ACU) {
-      pendingAutoUpdateTrigger_ACU = true;
-      pendingAutoUpdatePerformanceContext_ACU = performanceContext;
-      pendingAutoUpdateScopeKey_ACU = currentAutoUpdateScopeKey_ACU();
+      pendingAutoUpdateRequest_ACU = request;
       logDebug_ACU('ACU Auto-Trigger: trigger already in flight. Coalescing a follow-up run.');
       logAutoFillSkip_ACU('auto_update_coalesced', {
         inFlight: true,
@@ -196,16 +251,24 @@ function currentAutoUpdateScopeKey_ACU(): string {
 
     try {
     // [重构] 调用 service 层前置检查
-    const preCheck = checkAutoUpdatePreConditions_ACU(
+    const checkPreconditions = () => checkAutoUpdatePreConditions_ACU(
         settings_ACU,
         coreApisAreReady_ACU,
         isAutoUpdatingCard_ACU,
         currentJsonTableData_ACU,
         allChatMessages_ACU.length
     );
+    let preCheck = checkPreconditions();
+    if (preCheck.canProceed || preCheck.code === 'runtime_not_ready' || preCheck.code === 'chat_too_short') {
+      const pending = getPendingAutoUpdateReadiness_ACU();
+      if (pending.length > 0) {
+        if (!await waitForAutoUpdateReadiness_ACU(request, pending)) return;
+        preCheck = checkPreconditions();
+      }
+    }
     if (!preCheck.canProceed) {
       logDebug_ACU(`ACU Auto-Trigger: ${preCheck.reason} Skipping.`);
-      if (preCheck.code === 'update_in_flight') waitForFillRunEndThenRetrigger_ACU(performanceContext);
+      if (preCheck.code === 'update_in_flight') waitForFillRunEndThenRetrigger_ACU(request);
       logAutoFillSkip_ACU('preconditions_failed', {
         aiFloorCount: countAiFloors_ACU(allChatMessages_ACU),
         inFlight: isAutoUpdatingCard_ACU,
@@ -242,7 +305,19 @@ function currentAutoUpdateScopeKey_ACU(): string {
         totalAiMessages = delayResult.totalAiMessages;
     }
 
-    // [重构] 调用 service 层构建更新计划
+    // 楼层延迟期间也可能开始切换模板。只有仍是这一轮且数据就绪时才构建计划。
+    if (!autoUpdateRequestIsCurrent_ACU(request)) return;
+    const pending = getPendingAutoUpdateReadiness_ACU();
+    if (pending.length > 0) {
+      if (!await waitForAutoUpdateReadiness_ACU(request, pending)) return;
+      const recheck = checkPreconditions();
+      if (!recheck.canProceed) {
+        if (recheck.code === 'update_in_flight') waitForFillRunEndThenRetrigger_ACU(request);
+        return;
+      }
+      liveChat = getChatArray_ACU();
+      totalAiMessages = countAiFloors_ACU(liveChat);
+    }
     const triggerIsolationKey = getCurrentIsolationKey_ACU();
     const plan = buildAutoUpdatePlan_ACU(
       liveChat,
@@ -265,13 +340,20 @@ function currentAutoUpdateScopeKey_ACU(): string {
         showToastr_ACU('info', `检测到 ${plan.tablesToUpdate.length} 个表格需要更新，将并发处理 ${totalGroups} 组。`);
     }
 
+    // 普通组和跨存档点分组共用一次开始通知，供卡片前端协调写入。
+    let fillStartNotified = false;
+    const notifyFillStart = () => {
+      if (fillStartNotified) return;
+      fillStartNotified = true;
+      try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableFillStart?.(); } catch {}
+    };
     // 调用 service 层执行更新计划，传入纯业务操作委托（不含 UI 操作）
     const result = await executeAutoUpdatePlan_ACU(
         plan,
         settings_ACU,
         _set_isAutoUpdatingCard_ACU,
         {
-            processUpdates: (indices, mode, options) => processUpdates_ACU(indices, mode, options),
+            processUpdates: (indices, mode, options) => processUpdates_ACU(indices, mode, { ...options, onTableFillStart: notifyFillStart }),
             // spv8.9：跨 replay 根（requiresBoundaryStaging）的组必须走 staging runner。
             // normal 组走 processUpdates_ACU，但跨根 staging 组必须有可用的 staging runner，
             // 否则 scheduler 会以 staging_runner_unavailable 稳定失败（不再降级到
@@ -291,6 +373,7 @@ function currentAutoUpdateScopeKey_ACU(): string {
                     // 后面本可执行的段一进门就判成已中止（协调者存疑 4）。终止 / 切聊天另有全局停止与本轮楼层锚点拦截。
                     abortController: new AbortController(),
                     onProgress: event => {
+                        if (event.phase === 'calling_ai') notifyFillStart();
                         upstreamProgress?.(event);
                         handleAutoGroupedProgressEvent_ACU(event);
                     },
@@ -328,20 +411,11 @@ function currentAutoUpdateScopeKey_ACU(): string {
         sqlite: isSqliteMode(),
       });
       autoUpdateTriggerInFlight_ACU = false;
-      if (
-        !pendingAutoUpdateTrigger_ACU
-        || wasStoppedByUser_ACU
-        || pendingAutoUpdateScopeKey_ACU !== currentAutoUpdateScopeKey_ACU()
-      ) {
-        pendingAutoUpdateTrigger_ACU = false;
-        pendingAutoUpdatePerformanceContext_ACU = undefined;
-        pendingAutoUpdateScopeKey_ACU = '';
-        return;
-      }
-      const followUpContext = pendingAutoUpdatePerformanceContext_ACU;
-      pendingAutoUpdateTrigger_ACU = false;
-      pendingAutoUpdatePerformanceContext_ACU = undefined;
-      queueMicrotask(() => { void triggerAutomaticUpdateIfNeeded_ACU(followUpContext); });
+      const followUp = pendingAutoUpdateRequest_ACU;
+      pendingAutoUpdateRequest_ACU = null;
+      if (followUp) queueMicrotask(() => {
+        if (!wasStoppedByUser_ACU && autoUpdateRequestIsCurrent_ACU(followUp)) void triggerAutomaticUpdateIfNeeded_ACU(followUp.context);
+      });
     }
   }
 

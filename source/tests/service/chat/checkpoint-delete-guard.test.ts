@@ -365,6 +365,42 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
   });
 
+  it.each(['init', 'manual'])('删掉承载 %s 存档的尾楼时，不把该楼的表格结果嫁接回旧楼', async reason => {
+    const earlier = aiMsg('旧回复');
+    const deleted = aiMsg('删除这条', {
+      ...logFrame([]),
+      checkpoint: { ...fullCheckpoint(), reason },
+      perSheetCheckpoints: { sheet_9: { ...hideCheckpoint('sheet_9', 1), reason: 'manual', timeline: undefined } },
+    });
+    const chat = [earlier, deleted];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+    chat.pop();
+    noteMessagesPresentAtDeletion_ACU();
+    chat.push(aiMsg('重新生成的新回复'));
+
+    expect(await recoverLostCheckpointsAfterMessageDeletion_ACU()).toEqual({ recovered: false, graftedCount: 0 });
+    expect(earlier.TavernDB_ACU_IsolatedData).toBeUndefined();
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+  });
+
+  it('向较早楼兜底保留压缩存档时，将填表进度限制到幸存楼层', async () => {
+    const earlier = aiMsg('旧回复');
+    const deleted = aiMsg('删掉的回复', {
+      ...logFrame([]),
+      checkpoint: { ...fullCheckpoint(), scheduleSummary: { sheet_0: { lastFilledAiFloor: 2, lastChangedAiFloor: 2 } } },
+    });
+    const chat = [earlier, deleted];
+    mockGetChatArray.mockReturnValue(chat);
+    captureCheckpointVaultForCurrentChat_ACU();
+    chat.pop();
+
+    expect(await recoverLostCheckpointsAfterMessageDeletion_ACU()).toEqual({ recovered: true, graftedCount: 1 });
+    expect(earlier.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.scheduleSummary).toEqual({
+      sheet_0: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 },
+    });
+  });
+
   it('无后继帧时落到最后 AI 楼层并新建 frame', async () => {
     const rootMsg = aiMsg('root', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
     const tailMsg = aiMsg('tail'); // 无 frame

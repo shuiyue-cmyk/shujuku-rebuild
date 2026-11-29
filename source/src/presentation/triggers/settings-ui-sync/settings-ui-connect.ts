@@ -67,6 +67,7 @@ import {
   maybeLiftWorldbookSuppression_ACU
 } from '../../../service/runtime/helpers-remaining';
 import {
+  invalidateAutoUpdateScheduling_ACU,
   triggerAutomaticUpdateIfNeeded_ACU
 } from './settings-ui-trigger';
 import {
@@ -249,6 +250,7 @@ import {
    */
   export function cancelPendingAutoTasks_ACU(reason: string): void {
     autoTaskEventEpoch_ACU += 1;
+    invalidateAutoUpdateScheduling_ACU();
     clearTimeout(autoFillDebounceTimer_ACU as any);
     _set_autoFillDebounceTimer_ACU(null);
     logDebug_ACU(`[新消息] 排队中的自动任务已作废（${reason}）`);

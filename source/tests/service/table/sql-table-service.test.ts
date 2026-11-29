@@ -1644,6 +1644,32 @@ describe('SqlTableService', () => {
   // ═══════════════════════════════════════════════════════════════
   // applyEdits
   // ═══════════════════════════════════════════════════════════════
+  it('同步自动编号时可互换 UNIQUE 编码，保留真实 SQLite 行身份和其他单元格', async () => {
+    const data = {
+      mate: testTableData.mate,
+      sheet_0: {
+        ...testTableData.sheet_0,
+        sourceData: { ddl: `CREATE TABLE inventory (
+          row_id INTEGER PRIMARY KEY,
+          code_index TEXT NOT NULL UNIQUE CHECK(code_index GLOB 'AM[0-9][0-9][0-9][0-9]'), -- 编码索引
+          item_name TEXT NOT NULL
+        );` },
+        content: [['row_id', '编码索引', 'item_name'], ['1', 'AM0002', '铁剑'], ['2', 'AM0001', '药水']],
+      },
+    };
+    expect(await service.loadFromData(data)).toMatchObject({ loaded: true });
+    const before = service.getCurrentData()!;
+    const after = JSON.parse(JSON.stringify(before));
+    after.sheet_0.content[1][1] = 'AM0001';
+    after.sheet_0.content[2][1] = 'AM0002';
+
+    service.syncAutoNumberedColumns_ACU(before, after, ['sheet_0']);
+
+    expect(service.getCurrentData()).toMatchObject({
+      sheet_0: { content: [['row_id', '编码索引', 'item_name'], ['1', 'AM0001', '铁剑'], ['2', 'AM0002', '药水']] },
+    });
+  });
+
   describe('applyEdits', () => {
     beforeEach(async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
