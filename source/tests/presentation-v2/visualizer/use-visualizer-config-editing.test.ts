@@ -242,7 +242,7 @@ describe('useVisualizerConfigEditing', () => {
         uid: 'sheet_summary',
         name: '总结表',
         orderNo: 0,
-        content: [[null, '事件', '编码索引'], [null, '初遇', '手写编号']],
+        content: [[null, '事件', '编码索引'], ['row-1', '初遇', '手写编号']],
         sourceData: {},
         updateConfig: {},
         exportConfig: {},
@@ -261,6 +261,9 @@ describe('useVisualizerConfigEditing', () => {
 
     expect(store.tableLockDrafts.sheet_summary.specialIndexLocked).toBe(true);
     expect(store.currentSheet.content[1][2]).toBe('AM0001');
+    expect(Object.values(store.pendingDataOps.updatesByRow)).toEqual([
+      expect.objectContaining({ sheetKey: 'sheet_summary', rowId: 'row-1', data: { 编码索引: 'AM0001' } }),
+    ]);
     expect(helperMock.applySummaryIndexSequenceToTable_ACU).toHaveBeenCalledWith(store.currentSheet, 1);
     expect(store.dirty).toBe(true);
   });

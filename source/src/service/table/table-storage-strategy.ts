@@ -96,6 +96,11 @@ export function getStorageRuntimeHealth_ACU(): StorageRuntimeHealth_ACU {
   return { ...runtimeHealth };
 }
 
+/** 仅加入已在进行的初始化或重载，自动调度不另起一套加载。 */
+export function getPendingStorageRuntimeLoad_ACU(): Promise<StorageRuntimeLoadResult_ACU> | null {
+  return activeReload_ACU ?? activeInitialization?.promise ?? null;
+}
+
 /** 同步读路径门禁。模板渲染不能在这里异步 hydrate 或创建裸 SQLite provider。 */
 export function isStorageRuntimeReadyForSyncRead_ACU(): boolean {
   const expectedMode = getCurrentStorageMode();

@@ -215,6 +215,7 @@ export async function proceedWithCardUpdate_ACU(
     requestOptions: Record<string, any> | null = null,
     progressContext: BatchUpdateProgressContext | null = null,
     showFinalErrorToast = true,
+    onTableFillStart: () => void = notifyTableFillStart,
 ): Promise<CardUpdateResult> {
     logDebug_ACU(`[更新流程] proceedWithCardUpdate: 消息数=${messagesToUse.length}, 模式=${updateMode}, 静默=${isSilentMode}, 目标表=${targetSheetKeys?.join(',') || '全部'}`);
     const localAbortController = new AbortController();
@@ -223,7 +224,7 @@ export async function proceedWithCardUpdate_ACU(
 
     // UI：通知填表开始
     if (!isSilentMode) {
-        notifyTableFillStart();
+        onTableFillStart();
 
         // UI：显示加载 toast（带停止按钮）
         const stopButtonHtml = renderStopButton_ACU(stopButtonId, '终止');
@@ -305,7 +306,10 @@ export async function processUpdates_ACU(indicesToUpdate: number[], mode = 'auto
             requestOptions: Record<string, any> | null,
             progressContext: BatchUpdateProgressContext
         ): Promise<CardUpdateResult> => {
-            return proceedWithCardUpdate_ACU(messagesToUse, '', saveTargetIndex, false, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, false);
+            return proceedWithCardUpdate_ACU(
+                messagesToUse, '', saveTargetIndex, false, updateMode, isSilentMode,
+                targetSheetKeys, requestOptions, progressContext, false, options.onTableFillStart,
+            );
         }
     );
 

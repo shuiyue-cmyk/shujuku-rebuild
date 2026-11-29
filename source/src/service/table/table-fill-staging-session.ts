@@ -13,6 +13,7 @@ import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { parseAndApplyTableEditsToData_ACU } from '../ai/prompt-builder';
+import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-table-lock';
 import { isSqliteMode } from './storage-mode';
 import { createDetachedSqlTableService_ACU } from './table-storage-strategy';
 import type { SqlTableService } from './sql-table-service';
@@ -114,6 +115,8 @@ export function createTableFillStagingSession_ACU(
             };
           }
           const tableData = parseResult.tableData as Record<string, any>;
+          const targetTables = Object.fromEntries(run.targetSheetKeys.map(sheetKey => [sheetKey, tableData[sheetKey]]));
+          applySpecialIndexSequenceToSummaryTables_ACU(targetTables);
           run.overlay = mergeTargetOverlayFromBucket_ACU(run.overlay, tableData, input.saveTargetIndex);
           await releaseDetached();
           logDebug_ACU(`[TableFillStagingSession] SQLite bucket 已累积 overlay：runId=${run.runId}, target=${input.saveTargetIndex}, sheets=${run.targetSheetKeys.join('、')}`);

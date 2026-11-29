@@ -843,6 +843,23 @@ function rekeyTemplateForPristineChat_ACU(templateData: Record<string, any>): Re
  * contract and silently bypasses schema migration and destructive-change checks.
  */
 let templateReconciliationSequence_ACU = 0;
+const pendingTemplateReconciliations_ACU = new Map<Promise<unknown>, {
+    firstMessage: unknown;
+    identity: string;
+    isolationKey: string;
+}>();
+
+export function getPendingChatTemplateReconciliations_ACU(): Promise<unknown>[] {
+    if (pendingTemplateReconciliations_ACU.size === 0) return [];
+    const { firstMessage, identity } = getChatContextSnapshot_ACU();
+    if (!firstMessage) return [];
+    const isolationKey = getCurrentIsolationKey_ACU();
+    // 与模板提交同口径：宿主加载时可换数组、补聊天 ID，首楼仍是同一条。
+    return Array.from(pendingTemplateReconciliations_ACU)
+        .filter(([, scope]) => scope.firstMessage === firstMessage && scope.isolationKey === isolationKey
+            && (!scope.identity || !identity || scope.identity === identity))
+        .map(([operation]) => operation);
+}
 
 function createTemplateReconciliationRequestId_ACU(): string {
     templateReconciliationSequence_ACU += 1;
@@ -1215,7 +1232,15 @@ export async function applyChatTemplateSnapshotWithReconciliation_ACU(templateDa
     /** 调用方锁定的目标聊天（按首楼对象认定）；当前聊天不是它时 fail-closed，用于异步回滚类调用。 */
     expectedChatContext?: { firstMessage: unknown };
 } = {}) {
-    return applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateData, options);
+    const { firstMessage, identity } = getChatContextSnapshot_ACU();
+    const scope = { firstMessage, identity, isolationKey: getCurrentIsolationKey_ACU() };
+    const operation = applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateData, options);
+    pendingTemplateReconciliations_ACU.set(operation, scope);
+    try {
+        return await operation;
+    } finally {
+        pendingTemplateReconciliations_ACU.delete(operation);
+    }
 }
 
 export async function applyTemplatePresetToCurrent_ACU(presetName: string, { source = 'ui', updateGlobal = true, save = true, persistChatScope = undefined as boolean | undefined, chatSelectionSource = 'auto' as 'auto' | 'snapshot' | 'global', destructiveChangeConfirmed = false, signal = undefined as AbortSignal | undefined } = {}) {

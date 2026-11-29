@@ -29,7 +29,7 @@ import {
   normalizeLorebookPosition_ACU,
   normalizePlacementConfig_ACU,
 } from '../../../service/worldbook/injection-engine';
-import { assertVisualizerDataOpsEditable_ACU } from '../../../service/visualizer/visualizer-data-ops';
+import { assertVisualizerDataOpsEditable_ACU, recordVisualizerCellUpdate_ACU } from '../../../service/visualizer/visualizer-data-ops';
 import { useToastStore } from '../../stores/toast-store';
 import { useVisualizerStore } from '../../stores/visualizer-store';
 import { persistedSheetNameForOverrides_ACU } from './table-api-preset-rename';
@@ -383,7 +383,17 @@ export function useVisualizerConfigEditing() {
     if (!key || !info.enabled) return;
     visualizer.applyLockChangesToDraft([{ sheetKey: key, specialIndexLocked: enabled === true }]);
     if (enabled === true && currentSheet.value && info.index >= 0) {
-      applySummaryIndexSequenceToTable_ACU(currentSheet.value, info.index);
+      const sheet = currentSheet.value;
+      const content: Array<Array<string | null>> = sheet.content;
+      const columnIndex = info.index + 1;
+      const columnName = content[0]?.[columnIndex];
+      const previousCodes = content.slice(1).map(row => row?.[columnIndex]);
+      applySummaryIndexSequenceToTable_ACU(sheet, info.index);
+      content.slice(1).forEach((row, index) => {
+        if (row && row[columnIndex] !== previousCodes[index]) {
+          recordVisualizerCellUpdate_ACU(visualizer, key, row[0], columnName, row[columnIndex]);
+        }
+      });
     }
   }
 

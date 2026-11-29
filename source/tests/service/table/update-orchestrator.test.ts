@@ -5154,6 +5154,20 @@ describe('collectGroupFillResponse_ACU', () => {
     expect(result).toMatchObject({ success: true, tableEditText: 'UPDATE t SET a = 2' });
   });
 
+  it.each([
+    ['HTML 注释', (sql: string) => '<!-- ' + sql + ' -->'],
+    ['Markdown 围栏', (sql: string) => '\x60\x60\x60sql\n' + sql + '\n\x60\x60\x60'],
+    ['嵌套外壳', (sql: string) => '<!--\n\x60\x60\x60sql\n' + sql + '\n\x60\x60\x60\n-->'],
+  ])('剥离%s且保留数据库字符串原文', async (_label, wrap) => {
+    const sql = "UPDATE t SET a = '原文：<!-- 保留 -->\\n'";
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>' + wrap(sql) + '</tableEdit>');
+
+    const result = await collectGroupFillResponse_ACU(createJob());
+
+    expect(result).toMatchObject({ success: true, tableEditText: sql });
+  });
+
   it('关掉「仅识别最后一对」时取第一对', async () => {
     mockSettings = { ...mockSettings, tableEditLastPairOnly: false };
     mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
@@ -6264,6 +6278,8 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
       // 自动编号已应用到 live 出口（编码列按 /编码|索引/ 匹配失败时回退末列）
       const savedData = mockPersistTablesToChatMessage.mock.calls[0][0].tableData;
       expect(savedData.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'AM0001'], ['2', 'AM0002']]);
+      const provider = await mockEnsureStorageProviderReady.mock.results[0].value;
+      expect(provider.getCurrentData().sheet_0.content).toEqual(savedData.sheet_0.content);
       // 回放一致性：sql_sheet_batch 回放不应用编号，必须由末位 sheet_replace 覆盖
       const operations = mockPersistTablesToChatMessage.mock.calls[0][0].operations;
       expect(operations[operations.length - 1]).toEqual({

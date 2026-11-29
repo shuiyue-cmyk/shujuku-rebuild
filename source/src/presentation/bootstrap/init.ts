@@ -564,6 +564,7 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     // 它原本只被下一次同类事件覆盖清除，CHAT_CHANGED 链不碰它：切聊天后到期的旧定时器
     // 会在新聊天上跑填表（旧事件缺整数 message_id 时没有 intent 可复检，落到末楼-1 兜底）。
     clearAutoFillDebounce_ACU();
+    cancelPendingAutoTasks_ACU('chat_changed');
 
     const hasValidChatFileName_ACU = isValidChatFileName_ACU(chatFileName);
     if (!hasValidChatFileName_ACU && !hasActiveChatMessages_ACU()) {
