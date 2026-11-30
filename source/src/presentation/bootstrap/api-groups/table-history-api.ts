@@ -1,3 +1,7 @@
+/**
+ * 对外只读接口：按楼层读取表格历史快照（移植上游 PR #31 / 412182b4 + e445c967）。
+ * 本库没有上游的结构化回放失败点（V2ReplayOperationError），失败只返回 code + error。
+ */
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
 import { SillyTavern_API_ACU } from '../../../shared/host-api';
 import type { TableDataObject_ACU } from '../../../shared/models/table-data';
@@ -5,6 +9,7 @@ import { getCurrentIsolationKey_ACU } from '../../../service/runtime/state-manag
 import { loadTableStatesAtBoundariesFromFramesV2Detailed_ACU } from '../../../service/table/storage-frame-v2-replay';
 import { computeReplayHeadRevisionDigest_ACU } from '../../../service/table/v2-replay-session';
 
+/** 公共历史读取的主线程让步预算（毫秒），与保存链回放同口径。 */
 const PUBLIC_HISTORY_REPLAY_YIELD_BUDGET_MS_ACU = 8;
 
 export type PublicTableHistoryResult_ACU =
@@ -13,6 +18,19 @@ export type PublicTableHistoryResult_ACU =
 
 export function createTableHistoryApi(): Record<string, Function> {
     return {
+        /**
+         * 只读导出当前聊天、当前隔离槽在指定消息处的 V2 完整表格状态。
+         * 索引为从 0 开始的绝对消息索引，包含该消息自身的操作；没有帧的消息
+         * 继承此前状态。重复索引去重，返回顺序保持请求顺序。
+         * 需要正式 full checkpoint；缺失基底、损坏帧或 SQL 失败返回结构化错误，
+         * 不以当前表格或空对象替代。不会保存聊天、通知 UI 或发布回放运行时。
+         * 空数组返回空结果。异步读取期间聊天、swipe 或存储修订变化会拒绝结果。
+         * 返回数据为独立副本；本接口不提供持久缓存。
+         *
+         * @example
+         * const result = await AutoCardUpdaterAPI.exportTableSnapshotsAtMessages([0, 5]);
+         * if (result.success) console.log(result.snapshots[0].data);
+         */
         exportTableSnapshotsAtMessages: async function(messageIndices: unknown): Promise<PublicTableHistoryResult_ACU> {
             if (!Array.isArray(messageIndices) || Array.from(messageIndices).some(index => !Number.isSafeInteger(index) || index < 0)) {
                 return { success: false, code: 'invalid_message_indices', error: 'messageIndices 必须是非负整数消息索引数组。' };
@@ -30,7 +48,7 @@ export function createTableHistoryApi(): Record<string, Function> {
             }
 
             const { chatId, characterId, groupId } = host;
-            const isolationKey = getCurrentIsolationKey_ACU();
+            const isolationKey = getCurrentIsolationKey_ACU(); // 空串是合法的默认槽。
             const owners = chat.map(message => ({
                 message, swipeId: message?.swipe_id,
                 storage: message?.TavernDB_ACU_IsolatedData,
@@ -49,12 +67,16 @@ export function createTableHistoryApi(): Record<string, Function> {
                 success: false, code: 'context_changed', error: '历史读取期间聊天或存储修订已变化，请重新读取。',
             });
             try {
+                // 批量回放只读取到最大请求索引，避免后续损坏帧阻断更早的有效快照。
+                // 原始存储字段比对同时覆盖对象与生产读取口支持的 JSON 字符串格式。
+                // 纯读取：不调度后台固化，免得读历史时隐式改写聊天。
                 const lastIndex = indices.reduce((maximum, index) => Math.max(maximum, index), 0);
                 const states = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(chat.slice(0, lastIndex + 1), isolationKey, indices, {
                     updateRuntimeState: false,
                     compatibilityMode: 'disabled',
                     allowTemporaryTemplateBaseline: false,
                     backgroundFixation: 'skip',
+                    // 长回放按预算让出主线程（与保存链同口径）；无帧楼层并入同一次前向回放（上游 #63）
                     yieldBudgetMs: PUBLIC_HISTORY_REPLAY_YIELD_BUDGET_MS_ACU,
                 }, { inheritFramelessBoundaries: true });
                 if (!isCurrent()) return stale();

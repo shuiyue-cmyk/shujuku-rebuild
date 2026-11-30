@@ -72,6 +72,7 @@ const KIND_LABELS: Record<AgentSessionEntry_ACU['kind'], string> = {
 };
 
 const feedElement = ref<HTMLElement | null>(null);
+/** 用户手动展开/收起的覆盖表；未覆盖时按条目类型取默认。 */
 const expandedOverrides = ref<Record<number, boolean>>({});
 const visibleLimit = ref(FOLD_STEP);
 
@@ -79,6 +80,7 @@ const hiddenCount = computed(() => Math.max(0, props.entries.length - visibleLim
 const visibleEntries = computed(() => (hiddenCount.value > 0 ? props.entries.slice(hiddenCount.value) : props.entries));
 const nextExpandCount = computed(() => Math.min(FOLD_STEP, hiddenCount.value));
 
+/** 展开更早一批：内容插在顶部，用高度差补偿滚动位置，视口不跳。 */
 async function expandOlder(): Promise<void> {
   const element = feedElement.value;
   const beforeHeight = element?.scrollHeight ?? 0;
@@ -92,6 +94,7 @@ function kindLabel(entry: AgentSessionEntry_ACU): string {
   return KIND_LABELS[entry.kind];
 }
 
+/** 失败与终态条目默认展开，过程性条目默认折叠。 */
 function defaultExpanded(entry: AgentSessionEntry_ACU): boolean {
   if (entry.status === 'failed') return true;
   return entry.kind === 'finalize' || entry.kind === 'run_completed' || entry.kind === 'run_failed' || entry.kind === 'block';
@@ -111,6 +114,7 @@ function formatTime(at: number): string {
 }
 
 watch(() => props.entries.length, async (length, previous) => {
+  // 长度骤减＝会话被清空重灌（切聊天 / 一键清空），折叠窗口复位
   if (length < (previous ?? 0)) visibleLimit.value = FOLD_STEP;
   await nextTick();
   const element = feedElement.value;

@@ -1,3 +1,7 @@
+/**
+ * tests/service/vector/summary-vector-index-archive-service.test.ts
+ * 纪要向量索引归档 service 单元测试
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -118,6 +122,7 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
     if (!message || typeof message.TavernDB_ACU_IsolatedData !== 'object' || Array.isArray(message.TavernDB_ACU_IsolatedData)) return null;
     return message.TavernDB_ACU_IsolatedData;
   },
+  // 包 vi.fn 以便用例 mockImplementationOnce 造 changed=false 场景（默认实现与真实守卫行为一致：'' 槽照写）。
   patchIsolatedTagMetadata_ACU: vi.fn((message: any, isolationKey: string, patch: Record<string, any>, options?: { expectedIndexId?: string }) => {
     if (!message) return { changed: false, tagData: null };
     const container = message.TavernDB_ACU_IsolatedData && typeof message.TavernDB_ACU_IsolatedData === 'object'
@@ -268,6 +273,8 @@ describe('summary-vector-index-archive-service pending 归档', () => {
         ],
       },
     };
+    // 用带计数的 mockImplementation（而不是 mockImplementationOnce）：即使补齐逻辑退化、
+    // 本用例只发起一次请求，也不会有 once 响应滞留（vi.clearAllMocks 不清 once 队列）串染后续用例。
     let firstResponse = true;
     mockCreateEmbeddings.mockImplementation(async () => {
       const body = firstResponse
@@ -320,6 +327,8 @@ describe('summary-vector-index-archive-service pending 归档', () => {
         ],
       },
     };
+    // 同上：用计数型 mockImplementation，首次返回部分响应、第二次起抛错，
+    // 不留 once 队列残留。
     let calls = 0;
     mockCreateEmbeddings.mockImplementation(async () => {
       calls += 1;
@@ -369,6 +378,7 @@ describe('summary-vector-index-archive-service pending 归档', () => {
       sourceTableKey: 'sheet_summary',
     }));
     expect(mockReadIsolatedTagData).toHaveBeenCalledWith(mockChat[0], '');
+    // 迁移后 metadata 经 patch 边界写入：断言 message 槽上 manifest 已存在。
     expect(mockChat[0].TavernDB_ACU_IsolatedData[''].summaryVectorIndexManifest).toBeDefined();
   });
 
@@ -400,6 +410,7 @@ describe('summary-vector-index-archive-service pending 归档', () => {
   });
 
   it('commit 返回 false 且指针读回与发布 manifest 不一致时中止发布（防假成功分裂）', async () => {
+    // 捕获本轮发布的 manifest，供读回核对构造「指针未落盘」的不一致态。
     const basePersist = mockPersistSummaryVectorIndexSnapshot.getMockImplementation()!;
     let published: any;
     mockPersistSummaryVectorIndexSnapshot.mockImplementation(async (options: any) => {
@@ -407,12 +418,15 @@ describe('summary-vector-index-archive-service pending 归档', () => {
       published = persisted;
       return persisted;
     });
+    // commit 层拿 changed=false → 返回 false；读回指针恒为别人的 manifest → 真失败。
+    // 持续式（非 Once）：链路中存在第三方 read 调用，Once 队列会错位；末尾恢复无实现默认。
     vi.mocked(patchIsolatedTagMetadata_ACU).mockImplementationOnce(() => ({ changed: false, tagData: null }));
     mockReadIsolatedTagData.mockImplementation(() => ({ summaryVectorIndexManifest: { indexId: 'someone-else' } }));
     let result: any;
     try {
       result = await archiveSummaryVectorIndexNow_ACU({ targetMessageIndex: 0, force: true });
     } finally {
+      // 恢复 hoisted 默认实现（读消息容器）——clearAllMocks 不清 implementation，恢复错会让后续用例连环挂。
       mockReadIsolatedTagData.mockImplementation((message: any, isolationKey: string) => message?.TavernDB_ACU_IsolatedData?.[isolationKey || ''] || null);
     }
 
@@ -431,13 +445,18 @@ describe('summary-vector-index-archive-service pending 归档', () => {
       published = persisted;
       return persisted;
     });
+    // changed=false 的合法场景：指针现值已等于本次发布值（patchedValuesEqual 短路）——
+    // 读回核对必须放行 finalize，否则同内容重复归档被误判失败。
     vi.mocked(patchIsolatedTagMetadata_ACU).mockImplementationOnce(() => ({ changed: false, tagData: null }));
 
+    // 持续式（非 Once）：链路中除 existing 判定与 helper 读回外还有第三方 read 调用，
+    // Once 队列会被消耗错位；恒返回「盘上即发布值」才是幂等语义本身。末尾恢复无实现默认。
     mockReadIsolatedTagData.mockImplementation(() => ({ summaryVectorIndexManifest: published?.manifest ?? null }));
     let result: any;
     try {
       result = await archiveSummaryVectorIndexNow_ACU({ targetMessageIndex: 0, force: true });
     } finally {
+      // 恢复 hoisted 默认实现（读消息容器）——clearAllMocks 不清 implementation，恢复错会让后续用例连环挂。
       mockReadIsolatedTagData.mockImplementation((message: any, isolationKey: string) => message?.TavernDB_ACU_IsolatedData?.[isolationKey || ''] || null);
     }
 
@@ -800,6 +819,8 @@ describe('summary-vector-index-archive-service pending 归档', () => {
   });
 
   it('T0b：超长 isolationKey 不再触发路径 preflight 拦截（scope token 已是定长指纹），归档照常', async () => {
+    // 升级前 scopeToken 是三元组的无损 base64，200 字符 isolationKey 必然把路径顶过 240 而被 preflight 拦下；
+    // 现在 token 定长 43，路径长度与 scope 内容无关，超长 scope 也能正常建索引。
     mockIsolationKeyRef.value = 'x'.repeat(200);
 
     const result = await archiveSummaryVectorIndexNow_ACU({ targetMessageIndex: 0, force: true });
@@ -871,9 +892,11 @@ describe('summary-vector-index-archive-service pending 归档', () => {
       'warn', 'archive', 'embedding_identity_changed_full_rebuild',
       expect.objectContaining({ error: 'model=old-model → test-model' }),
     );
+    // 全量重算：所有 prepared 行都进入 embedding，不因已有快照而减少 embedding 输入。
     expect(mockCreateEmbeddings).toHaveBeenCalled();
     const embeddingInputs = mockCreateEmbeddings.mock.calls.flatMap((call: any) => call[0]?.input || []);
     expect(embeddingInputs.length).toBeGreaterThanOrEqual(1);
+    // 对照组：模型一致（test-model）时不触发该事件。
     mockLogSummaryVectorIndexIdentityEvent.mockClear();
     mockChat[0].TavernDB_ACU_IsolatedData = {
       'runtime-isolation': {
@@ -893,6 +916,7 @@ describe('summary-vector-index-archive-service pending 归档', () => {
 
   });
   it('T4：embedding credential 403 时，归档结果标记 terminal + credentialFingerprint（archive 层真实覆盖）', async () => {
+    // archive 层 T4 分支：仅由 flush-queue 侧 mock archive 间接覆盖过，这里直接打真实 catch 分支。
     mockIsVectorEmbeddingError.mockReturnValue(true);
     mockCreateEmbeddings.mockRejectedValueOnce({
       kind: 'credential',
@@ -910,13 +934,17 @@ describe('summary-vector-index-archive-service pending 归档', () => {
     expect(result.retryability).toBe('terminal');
     expect(typeof result.credentialFingerprint).toBe('string');
     expect(result.credentialFingerprint!.length).toBeGreaterThan(0);
+    // errors 是单元素数组：`Embedding 请求失败（kind, HTTP status）: detail`，detail = providerMessage || message。
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain('Embedding 请求失败（credential, HTTP 403）');
     expect(result.errors[0]).toContain('insufficient balance');
+    // 指纹只应包含哈希，不应泄漏 apiKey 明文。
     expect(result.credentialFingerprint).not.toContain('test-key');
   });
 
   it('跨源被拒（CORS）类 retryable 失败：可行动提示原样进入用户可见 errors', async () => {
+    // 网关在既有分类点把 TypeError: Failed to fetch 归类为 CORS；archive 层必须原样传导，
+    // 否则「立即构建」toast 只剩 kind，用户看不到该改哪里（errors 是 presentation 唯一读取的文案）。
     mockIsVectorEmbeddingError.mockReturnValue(true);
     mockCreateEmbeddings.mockRejectedValueOnce({
       kind: 'retryable',
@@ -931,6 +959,7 @@ describe('summary-vector-index-archive-service pending 归档', () => {
 
     expect(result.success).toBe(false);
     expect(result.reason).toBe('embedding_request_failed');
+    // 分类语义不变：仍按 retryable 走有限重试，不把跨源误判成终态。
     expect(result.retryability).toBe('retryable');
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toContain('Embedding 请求失败（retryable）');
@@ -941,6 +970,7 @@ describe('summary-vector-index-archive-service pending 归档', () => {
 
 
   it('T9：多批次有界并发归档时，最终 chunks 的 sequence 序与串行一致', async () => {
+    // 4 行纪要表，每行 1 chunk；批大小 2 → 2 批；并发度 2 → 两批并行。
     mockCurrentJsonTableDataRef.value = {
       sheet_summary: {
         name: '纪要表',
@@ -955,6 +985,7 @@ describe('summary-vector-index-archive-service pending 归档', () => {
     };
     mockChat.length = 0;
     mockChat.push({ is_user: false, mes: 'AI回复', id: 'msg-1' });
+    // 直接覆盖 config mock 返回值：批大小 2、并发 2。
     mockGetEffectiveSummaryVectorIndexConfig.mockReturnValue({
       embeddingEndpoint: 'https://embedding.test',
       embeddingApiKey: 'test-key',
@@ -978,7 +1009,9 @@ describe('summary-vector-index-archive-service pending 归档', () => {
     const result = await archiveSummaryVectorIndexNow_ACU({ targetMessageIndex: 0, force: true });
 
     expect(result.success).toBe(true);
+    // 2 批 → 2 次 embedding 请求。
     expect(mockCreateEmbeddings).toHaveBeenCalledTimes(2);
+    // 最终 chunks 的 sequence 必须为 0..3（与串行一致），证明 sequence 预分配正确。
     const persistedChunks = Array.from(persistedChunksByIndexId.values()).at(-1) || [];
     expect(persistedChunks.map((chunk: any) => chunk.sequence).sort((a: number, b: number) => a - b))
       .toEqual([0, 1, 2, 3]);

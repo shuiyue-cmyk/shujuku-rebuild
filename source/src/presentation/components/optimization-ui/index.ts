@@ -1,3 +1,6 @@
+/**
+ * presentation/components/optimization-ui/index.ts — 统一 re-export
+ */
 
 export {
   ensureLoopPromptsArray_ACU,

@@ -1,3 +1,7 @@
+/**
+ * tests/shared/json-helpers.test.ts
+ * JSON 安全解析/序列化工具 单元测试
+ */
 import { describe, it, expect } from 'vitest';
 import {
   safeJsonParseWithJsoncComments_ACU,

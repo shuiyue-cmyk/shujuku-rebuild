@@ -305,6 +305,7 @@ describe('切换聊天时收回上一聊天的正文绿灯', () => {
 
   it('剧情推进开头清绿灯也还原类型，并顺带清掉旧版本留下的「已关但仍是常量」', async () => {
     await greenlightInBookA();
+    // 旧版本只关开关：uid 1 已关但类型还是常驻
     mockEntriesByBook.set('角色A世界书', (mockEntriesByBook.get('角色A世界书') || []).map(entry => (
       entry.uid === 1 ? { ...entry, enabled: false } : entry
     )));
@@ -332,6 +333,7 @@ describe('切换聊天时收回上一聊天的正文绿灯', () => {
       { uid: 2, enabled: true, keys: ['钥匙B'], type: 'selective', comment: skillCommentB_ACU, content: '内容B' },
     ]);
     await takeoverWorldbookGreenlights_ACU();
+    // 模拟接管前即为常驻：账本记录的接管前类型为 constant
     const snapshot = getPlotAgentWorldbookSnapshot_ACU();
     snapshot.books['角色A世界书'] = snapshot.books['角色A世界书'].map((entry: any) => (entry.uid === 2 ? { ...entry, previousType: 'constant' } : entry));
     setPlotAgentWorldbookSnapshot_ACU(snapshot);
@@ -813,6 +815,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
 
     expect(resolved.snapshot).toBe(persistedSnapshot);
     expect(resolved.expectedSignature).toBe(selectionSignature);
+    // getter 返回缓存的隔离副本（防外部原地修改污染缓存），断言内容而非对象身份。
     expect(getPlotAgentWorldbookSnapshot_ACU()).toStrictEqual(persistedSnapshot);
   });
 
@@ -911,6 +914,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
     });
 
     await expect(hydrationPromise).resolves.toBe(originalSnapshot);
+    // getter 返回缓存的隔离副本，断言内容而非对象身份。
     expect(getPlotAgentWorldbookSnapshot_ACU()).toStrictEqual(newerSnapshot);
   });
 
@@ -1003,6 +1007,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
 
     const written = await writeFinalGenerationGreenlights_ACU([{ bookName: '角色A世界书', uid: 1, reason: '不得覆盖用户修改' }]);
 
+    // 条目已是放行状态：完整选择本就一致即算成功（1.3.6 口径），关键词不被快照覆盖。
     expect(written).toBe(true);
     expect(mockEntriesByBook.get('角色A世界书')?.find(entry => entry.uid === 1)).toMatchObject({
       enabled: true,
@@ -1017,6 +1022,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
     ]);
     await takeoverWorldbookGreenlights_ACU();
     mockSetLorebookEntries.mockClear();
+    // 完整选择以持久快照为准（1.3.6），改持久快照而不是内存快照
     const snapshot = structuredClone(mockStateSnapshot.current);
     snapshot.books['角色A世界书'][0].commentHash = undefined;
     mockStateSnapshot.current = snapshot;
@@ -1112,6 +1118,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
     mockEntriesByBook.set('角色A世界书', [
       { uid: 1, enabled: true, keys: ['钥匙A'], type: 'selective', comment: skillComment_ACU, content: '内容A' },
     ]);
+    // 预先建立有效书的 active snapshot（绕过 collectTakeoverCandidates 对 not-found 无隔离的既有行为）
     setPlotAgentWorldbookSnapshot_ACU({
       active: true,
       selectionSignature: buildWorldbookSelectionSignature_ACU(['已删除世界书', '角色A世界书']),
@@ -1853,6 +1860,11 @@ describe('agent worldbook takeover native trigger suppression', () => {
     expect(finalGenerationGreenlightEntry()).toBeUndefined();
   });
 
+/**
+ * T1 回归基线：真实 readContext + strict 包装路径。
+ * gateway 对 stale 书抛 Worldbook not found → getAgentRuntimeLorebookEntries_ACU 经 pipeline
+ * 包成 StrictLorebookReadError_ACU → clearFinalGenerationGreenlights_ACU 必须识别 strict 结构。
+ */
 describe('clearFinalGenerationGreenlights_ACU with strict readContext (T1 baseline)', () => {
   function buildReadContext(runId = 'run-strict'): any {
     return {
@@ -1888,6 +1900,7 @@ describe('clearFinalGenerationGreenlights_ACU with strict readContext (T1 baseli
       { uid: 1, enabled: true, keys: ['钥匙A'], type: 'constant', comment: skillComment_ACU, content: '内容A' },
       { uid: 'final-state', enabled: false, type: 'constant', keys: [], comment: AGENT_FINAL_GENERATION_GREENLIGHT_COMMENT_ACU, content: '{}' },
     ]);
+    // 先建立只含有效书的 active snapshot（避免 takeover 读取 stale 书本身失败）
     const selectionSignature = buildWorldbookSelectionSignature_ACU(['已删除世界书', '角色A世界书']);
     const activeSnapshot = {
       active: true,
@@ -1983,7 +1996,9 @@ describe('接管期间条目被删除后的恢复收敛', () => {
   });
 });
 
+// ── 移植上游 1.3.6：完整选择写入与 Agent 失败后的原生恢复 ──
 describe('Agent 世界书失败隔离（1.3.6）', () => {
+  /** 当前亮着的正文绿灯：受控条目里开启且常驻的。 */
   function litGreenlights(bookName = '角色A世界书'): unknown[] {
     const controlled = new Set((mockStateSnapshot.current.books?.[bookName] || []).map((entry: any) => String(entry.uid)));
     return (mockEntriesByBook.get(bookName) || [])
@@ -2179,6 +2194,7 @@ describe('Agent 世界书失败隔离（1.3.6）', () => {
     expect(mockSetLorebookEntries).not.toHaveBeenCalled();
   });
 
+  // 与上游不同：pending 条目（接管尚未改动）只是不在受控集合里，不让整轮选择失败
   it('快照里有 pending 条目时其余受控条目照常写入，pending 条目不动', async () => {
     mockEntriesByBook.get('角色A世界书')!.push({ uid: 2, enabled: true, keys: ['钥匙B'], type: 'selective', comment: skillCommentB_ACU });
     await takeoverWorldbookGreenlights_ACU();

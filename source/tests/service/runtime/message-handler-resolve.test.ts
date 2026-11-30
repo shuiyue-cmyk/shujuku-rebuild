@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/message-handler-resolve.test.ts
+ * resolveGeneratedAiMessageIndex_ACU 纯函数表驱动测试
+ */
 import { describe, expect, it } from 'vitest';
 import {
   resolveGeneratedAiMessageIndex_ACU,
@@ -90,12 +94,14 @@ describe('resolveGeneratedAiMessageIndex_ACU', () => {
   });
 
   it('用户锚点 + 捕获后延迟追加 AI → 从捕获边界解析唯一候选', () => {
+    // 捕获时 chat 为 [user, user]，长度为 2，AI 数 0；防抖后追加了 AI
     const liveChat = chatWith([user, user, ai]);
     const result = resolveGeneratedAiMessageIndex_ACU({ liveChat, intent: makeIntent({ eventMessageId: 1, capturedChatLength: 2, capturedAiFloorCount: 0 }) });
     expect(result).toEqual({ kind: 'resolved', messageIndex: 2 });
   });
 
   it('锚点后区间兜底：捕获长度不可靠但 AI 总数增加时解析', () => {
+    // eventMessageId=0 是用户，捕获长度=1 但 liveChat 更长；AI 总数从 0 增至 1
     const liveChat = chatWith([user, ai]);
     const result = resolveGeneratedAiMessageIndex_ACU({ liveChat, intent: makeIntent({ eventMessageId: 0, capturedChatLength: 0, capturedAiFloorCount: 0 }) });
     expect(result).toEqual({ kind: 'resolved', messageIndex: 1 });
@@ -141,6 +147,7 @@ describe('resolveGeneratedAiMessageIndex_ACU', () => {
       liveChat,
       intent: makeIntent({ eventMessageId: 2, capturedChatLength: 2, capturedAiFloorCount: 0 }),
     });
+    // AI 数增加时应由捕获后/锚点后候选规则处理；此例没有捕获后区间，不能冒充一基尾楼命中。
     expect(result.kind).toBe('pending_materialization');
   });
 

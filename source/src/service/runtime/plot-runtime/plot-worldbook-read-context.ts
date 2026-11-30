@@ -13,6 +13,7 @@ export interface PlotWorldbookReadContext_ACU extends StrictLorebookReadContext_
   readonly initialScope: PlotRuntimeScope_ACU;
   readonly characterLorebookNamesPromise: Promise<string[]>;
   readonly tableWorldbookIndexPromise: Promise<PlotTableWorldbookIndex_ACU>;
+  /** 表名占位符解析观测（T8-2）：index 懒建次数。 */
   readonly tableIndexBuildCount: number;
   getTableWorldbookScopedKeys(tableName: string, tableData: Record<string, any>): Promise<Set<string>>;
   dispose(): void;
@@ -21,6 +22,7 @@ export interface PlotWorldbookReadContext_ACU extends StrictLorebookReadContext_
 export function createPlotWorldbookReadContext_ACU(
   options: {
     resolveCharacterLorebookNames: () => Promise<string[]>;
+    /** 表名占位符候选作用域解析器：返回剧情实际使用的候选书（manual 选择或角色绑定）。 */
     resolveTableCandidates?: () => Promise<string[]>;
     signal?: AbortSignal | null;
   },
@@ -53,6 +55,8 @@ export function createPlotWorldbookReadContext_ACU(
     get tableWorldbookIndexPromise() {
       if (!tableWorldbookIndexPromise) {
         tableIndexBuildCount += 1;
+        // 候选作用域：只读取剧情实际涉及的书（角色绑定 primary/additional），
+        // 不再为表名占位符隐式枚举全部世界书。
         if (!tableCandidateNamesPromise) {
           tableCandidateNamesPromise = options.resolveTableCandidates
             ? Promise.resolve().then(options.resolveTableCandidates)

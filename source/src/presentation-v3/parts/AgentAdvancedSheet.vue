@@ -215,6 +215,7 @@ watch(() => props.open, (open) => {
   if (open && !isPromptDraftDirty.value) syncPromptDraft();
 }, { immediate: true });
 
+// 底层配置变了：草稿干净就同步；有未保存修改则锁定保存，避免把旧角色的草稿写进新世界书
 watch(
   () => [agentControl.agentDecisionPromptSegments.value, agentControl.agentSkillifyPromptSegments.value],
   () => {

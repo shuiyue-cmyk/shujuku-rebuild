@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * ContinuationSessionFeed — 会话流折叠与交接条目渲染
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, describe, expect, it } from 'vitest';
 import { type App, createApp, defineComponent, h, nextTick, ref, type Ref } from 'vue';
 import ContinuationSessionFeed from '../../src/presentation-v3/parts/ContinuationSessionFeed.vue';
@@ -61,12 +65,14 @@ describe('ContinuationSessionFeed', () => {
     await nextTick();
     expect(renderedTitles(el)).toHaveLength(80);
 
+    // 追加一条：展开上限不变，仍显示最近 80 条。
     entries.value = [...entries.value, entry_ACU(101)];
     await nextTick();
     const titles = renderedTitles(el);
     expect(titles).toHaveLength(80);
     expect(titles[titles.length - 1]).toBe('条目 101');
 
+    // 切换聊天重灌成 50 条：折叠窗口复位为 40。
     entries.value = entriesOf_ACU(50);
     await nextTick();
     expect(renderedTitles(el)).toHaveLength(40);

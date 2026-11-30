@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * templateFollowGlobalFlow — 跟随全局共享流程
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({

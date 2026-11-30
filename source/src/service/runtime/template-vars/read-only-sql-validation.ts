@@ -3,12 +3,16 @@ export interface ReadOnlySqlValidationResult_ACU {
   reason?: string;
 }
 
+// END（CASE … END）与 REPLACE（REPLACE() 函数）不在词表：它们在只读查询里很常见；作为语句开头
+// （END TRANSACTION / REPLACE INTO）时过不了下面的首关键字判定，WITH 后的主语句另有顶层判定。
+// 真正的写入兜底在引擎层：executeQuery 以单语句 + query_only 执行。
 const FORBIDDEN_SQL_KEYWORDS_ACU = new Set([
   'ALTER', 'ANALYZE', 'ATTACH', 'BEGIN', 'COMMIT', 'CREATE', 'DELETE', 'DETACH',
   'DROP', 'INSERT', 'REINDEX', 'RELEASE', 'ROLLBACK', 'SAVEPOINT',
   'TRUNCATE', 'UPDATE', 'VACUUM',
 ]);
 
+/** WITH 语句的主语句（括号深度 0 的首个 DML/SELECT 关键字）必须是 SELECT 或 VALUES。 */
 function withMainStatementIsRead_ACU(normalized: string): boolean {
   let depth = 0;
   const tokens = normalized.toUpperCase().match(/[A-Z_]+|[()]/g) || [];
@@ -45,6 +49,7 @@ function stripSqlCommentsAndStrings_ACU(sql: string): string {
       result += ' ';
       continue;
     }
+    // SQLite 的 [方括号] 标识符：内部没有转义，读到 ] 结束；里面的引号不是字符串开头。
     if (char === '[') {
       index++;
       while (index < sql.length && sql[index] !== ']') index++;
@@ -106,6 +111,7 @@ export function validateReadOnlySql_ACU(sql: unknown): ReadOnlySqlValidationResu
   return { valid: false, reason: 'statement_not_read_only' };
 }
 
+/** Shared read-path classifier. Callers that need a diagnostic should use validateReadOnlySql_ACU directly. */
 export function isReadOnlySqlStatement_ACU(sql: unknown): boolean {
   return validateReadOnlySql_ACU(sql).valid;
 }

@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * VectorIndexPage 集成 — 交火模式（向量混合增强）页骨架与立即构建动作
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import { defaultVectorMemoryConfig_ACU } from '../../../src/shared/defaults';
@@ -253,6 +257,17 @@ describe('VectorIndexPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
+  /**
+   * 交火模式必须把「混合召回」暴露成用户可开关的项。
+   *
+   * `hybridRetrievalEnabled` 在配置层一直是通的（vector-memory-config.ts:198/477，
+   * 默认 true），但 UI 此前完全没有它 → 用户无法关闭，也无从判断 BM25 是否在起作用。
+   * 这也是排查「BM25 看起来没效果」时的必要二分手段：关掉若召回质量无变化，
+   * 说明它当前近乎空转（真正该解决的是查询词来源，而非开关）。
+   *
+   * 与「发送前用 AI 补充检索关键词」是两个独立开关：前者管检索方式（纯本地），
+   * 后者补 BM25 的查询词（多一次 AI 调用）。默认都保持上游形态，不改默认值。
+   */
   it('召回参数面板暴露混合召回开关：默认开启，点击可关闭并落盘', async () => {
     const { mount, config, saveSettings } = await mountVectorIndexPage();
 
@@ -264,12 +279,16 @@ describe('VectorIndexPage', () => {
     expect(toggle, '混合召回开关必须渲染为 role=switch 控件').toBeTruthy();
     expect(toggle?.getAttribute('aria-checked'), '默认应开启（上游默认 hybridRetrievalEnabled=true）').toBe('true');
 
+    // 「可关闭」必须验到配置与持久化，否则只锁住了「开关存在」，
+    // 把 @update:model-value 改成 no-op 仍会全绿。
     saveSettings.mockClear();
     toggle!.dispatchEvent(new Event('click', { bubbles: true }));
     await new Promise(r => setTimeout(r, 0));
 
     expect(config.hybridRetrievalEnabled, '关闭后必须写进配置（runtime 据此只用向量召回）').toBe(false);
     expect(saveSettings, '配置变更必须落盘').toHaveBeenCalled();
+    // 关闭后「候选上限」hint 不得再提 BM25：recallCandidateLimit 实际只作用于向量召回
+    // （summary-vector-index-runtime.ts:959 的 slice），旧文案「dense/BM25 各自」是误导。
     const limitHint = Array.from(document.querySelectorAll('[data-ub-main] .ub-row'))
       .find(el => /候选上限/.test(el.textContent || ''))?.textContent || '';
     expect(limitHint).not.toContain('BM25 各自保留');
@@ -537,6 +556,7 @@ describe('VectorIndexPage', () => {
     expect(clearCache).toHaveBeenCalledTimes(1);
     expect(clearFlushQueues).toHaveBeenCalledTimes(1);
     const text = document.body.textContent || '';
+    // 钉住真正的成功文案（含"清理 N 条残留"），不要用 dt 标签或裸数字这种恒真断言。
     expect(text).toContain('交火索引临时缓存与热缓存已清空');
     expect(text).toContain('清理 3 条残留');
 
@@ -564,6 +584,8 @@ describe('VectorIndexPage', () => {
   });
 
   it('没加载聊天导致队列未处理时不得谎报"存储不可用、请重试"', async () => {
+    // 回归锚点：曾经无论原因统一说"部分存储不可用，请重试"，而没加载聊天时
+    // 重试永远不会成功——那是既谎报又给出无效指引。
     const { mount, clearFlushQueues } = await mountVectorIndexPage();
     clearFlushQueues.mockResolvedValueOnce({ clearedCount: 0, currentScopeInvalidated: false, failed: true, reason: 'no_current_scope' });
 

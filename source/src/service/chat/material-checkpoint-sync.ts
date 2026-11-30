@@ -1,7 +1,15 @@
+/**
+ * service/chat/material-checkpoint-sync.ts — 续写基线跟随表格 checkpoint 楼层（TT-only）
+ *
+ * 表格在边界、bridge 落层时通知这里。监听方把自己的基线折到同一楼。
+ * 本模块不读取缓冲层数或 periodic 步长，避免把表格节奏复制成第二份参数。
+ * TT-only：只处理续写资料字段 `_qrf_continuation_agent`，不耦合 simulation。
+ */
 
 import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
 import { logWarn_ACU } from '../../shared/utils';
 
+/** 随迁时需要和表格保存一起回滚的楼层字段（TT-only 只含续写资料帧）。 */
 export const MATERIAL_CHECKPOINT_FIELDS_ACU = [
   '_qrf_continuation_agent',
 ] as const;
@@ -45,6 +53,7 @@ export function registerMaterialCheckpointFloorSync_ACU(listener: MaterialCheckp
   if (!listeners_ACU.includes(listener)) listeners_ACU.push(listener);
 }
 
+/** 当前聊天里最后一个 V2 full checkpoint 的楼层。没有表格基线时返回 null。 */
 export function findLatestTableFullCheckpointIndex_ACU(chat: readonly unknown[]): number | null {
   let latest: number | null = null;
   for (let index = 0; index < chat.length; index += 1) {
@@ -93,6 +102,7 @@ export function notifyMaterialCheckpointFloor_ACU(chat: unknown[], anchorIndex: 
   }
 }
 
+/** 先快照资料字段，再通知随迁。返回的函数把字段还原到通知前。 */
 export function beginMaterialCheckpointSync_ACU(chat: unknown[], anchorIndex: number): () => void {
   const snapshots = snapshotMaterialCheckpointFields_ACU(chat);
   notifyMaterialCheckpointFloor_ACU(chat, anchorIndex);

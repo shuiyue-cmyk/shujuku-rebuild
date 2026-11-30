@@ -1,4 +1,11 @@
-// @vitest-environment jsdom
+/**
+ * tests/presentation/optimization-ui-tt-surface.test.ts
+ * 旧 presentation 层正文优化浮层的 TT Layout ABI 打标验证：
+ * full-bleed 遮罩 = backdrop，居中/顶部小窗 = free-window。
+ * 属性对非 TT 环境完全惰性，这里只断言渲染出的 DOM 携带宿主 taxonomy 声明。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 class MiniJQ_ACU {
@@ -86,6 +93,7 @@ vi.mock('../../src/service/optimization/content-optimization', () => ({
   _set_optimizationProgressToast_ACU: vi.fn(),
 }));
 
+// optimization-ui-diff 顶部循环 import exec；打桩切断 exec 的重依赖链
 vi.mock('../../src/presentation/components/optimization-ui/optimization-ui-exec', () => ({
   getOriginalContent_ACU: vi.fn(() => '原始内容'),
   reoptimizeMessage_ACU: vi.fn(async () => true),
@@ -123,6 +131,7 @@ describe('optimization-ui TT surface 打标', () => {
     document.body.innerHTML = '';
     document.getElementById('acu-host-dialog-styles')?.remove();
     _set_jQuery_API_ACU(miniJQuery_ACU as any);
+    // 结果 toast 出现时会同步捕获楼层身份快照（聊天数组 + 聊天标识），这里备好可读的目标楼
     _set_SillyTavern_API_ACU({ chat: [{}, {}, {}, { is_user: false, mes: '内容', message_id: 9, swipe_id: 0 }] } as any);
     _set_currentChatFileIdentifier_ACU('chat-a');
   });
@@ -149,6 +158,12 @@ describe('optimization-ui TT surface 打标', () => {
     expect(backdrop!.getAttribute('data-tt-mobile-surface')).toBe('backdrop');
   });
 
+  /**
+   * `free-window` 在宿主 geometry firewall 里**零规则**，而且显式打标会让分类器提前 return
+   * （mobile-overlay-compat-controller.js:226-229），连准入时的一次性 nudge 都不会有
+   * ⇒ 顶部偏移必须我们自己吃安全区。硬编码 `top: 10px` 在 Android 非沉浸模式 / iOS 刘海机上
+   * 会顶进状态栏，正是宿主文档 docs/AndroidDevelopment.md:309-318 记录的原始 bug 形态。
+   */
   it('对话框顶部偏移消费宿主安全区变量，不再硬编码', () => {
     showOptimizationDiffDialogForLoop_ACU(3, makeResult(1, 2), vi.fn());
 

@@ -1,3 +1,7 @@
+/**
+ * tests/service/chat/checkpoint-delete-guard.test.ts
+ * S0-4 删楼 checkpoint 保管库与前移恢复 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -28,6 +32,7 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
   readIsolatedDataContainer_ACU: (msg: any) => {
     const container = msg?.TavernDB_ACU_IsolatedData;
     if (container && typeof container === 'object' && !Array.isArray(container)) return container;
+    // 与真实实现同口径：字符串形态解析为对象；解析失败返回 null。
     if (typeof container === 'string' && container) {
       try {
         const parsed = JSON.parse(container);
@@ -45,6 +50,7 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
     const tagData = resolved?.[isolationKey];
     return tagData && typeof tagData === 'object' ? tagData : null;
   },
+  // 与真实实现同口径：对象形态原引用返回；字符串形态解析克隆后按对象形态写回；非法/缺失置 {}。
   ensureWritableIsolatedDataContainer_ACU: (msg: any) => {
     const raw = msg?.TavernDB_ACU_IsolatedData;
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
@@ -179,6 +185,7 @@ describe('captureCheckpointVaultForCurrentChat_ACU · 产物克隆记忆化', ()
     mockGetChatArray.mockReturnValue(chat);
 
     captureCheckpointVaultForCurrentChat_ACU();
+    // 首轮：root 楼的 full 根 + per-sheet 锚各克隆一次，log-only 楼层零克隆。
     expect(mockDeepClone.mock.calls.length).toBe(2);
     mockDeepClone.mockClear();
 
@@ -196,10 +203,12 @@ describe('captureCheckpointVaultForCurrentChat_ACU · 产物克隆记忆化', ()
     chat.push(aiMsg('tail', { version: 2, checkpoint: fullCheckpoint({ sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['2', '盾']] } }), logEntries: [] }));
     captureCheckpointVaultForCurrentChat_ACU();
 
+    // 只为新楼层的 full 根克隆一次；旧楼层的两份产物直接复用。
     expect(mockDeepClone.mock.calls.length).toBe(1);
     expect(__getCheckpointVaultForTests_ACU()?.entryCounts['']).toBe(3);
   });
 
+  // chat 在锁外取得，等锁期间宿主换了聊天数组就必须放弃，不得把旧聊天产物嫁接进新聊天。
   it('等锁期间聊天数组被替换：放弃恢复，旧数组与新数组都不改写', async () => {
     const rootMsg = aiMsg('root', rootFrame());
     const incMsg = aiMsg('inc', logFrame());
@@ -233,7 +242,7 @@ describe('captureCheckpointVaultForCurrentChat_ACU · 产物克隆记忆化', ()
     captureCheckpointVaultForCurrentChat_ACU();
     expect(mockDeepClone.mock.calls.length).toBe(2);
 
-    chat.splice(1, 1);
+    chat.splice(1, 1); // 删根楼层
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
     expect(result.recovered).toBe(true);
     const frame = incMsg.TavernDB_ACU_IsolatedData[''].storageFrame;
@@ -250,6 +259,7 @@ describe('captureCheckpointVaultForCurrentChat_ACU · 产物克隆记忆化', ()
     captureCheckpointVaultForCurrentChat_ACU();
     mockDeepClone.mockClear();
 
+    // 原地删除一张表的锚（container 引用不变，只有内容变了）。
     delete rootMsg.TavernDB_ACU_IsolatedData[''].storageFrame.perSheetCheckpoints.sheet_9;
     captureCheckpointVaultForCurrentChat_ACU();
     expect(mockDeepClone.mock.calls.length).toBe(1);
@@ -269,13 +279,14 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(1, 1);
+    chat.splice(1, 1); // 宿主删根楼层
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
 
     expect(result.recovered).toBe(true);
     expect(result.graftedCount).toBe(1);
     const frame = incMsg.TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(frame.checkpoint).toEqual(fullCheckpoint());
+    // 后继帧自身的增量日志保持不变（帧内 checkpoint 先于 logs 回放）
     expect(frame.logEntries).toEqual([{ seq: 5, operations: [] }]);
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
     expect(mockAssertSingleFull).toHaveBeenCalledWith(chat, '', 'delete_recovery');
@@ -288,7 +299,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(2, 1);
+    chat.splice(2, 1); // 删 hide 楼层
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
 
     expect(result.recovered).toBe(true);
@@ -310,7 +321,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(1, 1);
+    chat.splice(1, 1); // 删增量楼层
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
 
     expect(result.recovered).toBe(false);
@@ -327,7 +338,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(0, 2);
+    chat.splice(0, 2); // 一次删掉 root + hide 两楼
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
 
     expect(result.recovered).toBe(true);
@@ -392,7 +403,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
 
   it('无后继帧时落到最后 AI 楼层并新建 frame', async () => {
     const rootMsg = aiMsg('root', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
-    const tailMsg = aiMsg('tail');
+    const tailMsg = aiMsg('tail'); // 无 frame
     const chat = [rootMsg, tailMsg, userMsg('u-tail')];
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
@@ -409,6 +420,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
 
   it('G05-01：嫁接目标楼是遗留字符串形态容器时先解析再写，其它标签槽原样保留不被置空', async () => {
     const rootMsg = aiMsg('root', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
+    // 旧时代遗留楼层：容器是 JSON 字符串，只有 tagA 槽（没有当前 '' 槽）
     const tailMsg: any = {
       is_user: false,
       mes: 'tail',
@@ -429,6 +441,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
 
     expect(result.recovered).toBe(true);
     const container = tailMsg.TavernDB_ACU_IsolatedData;
+    // 修复前：字符串容器被 ensureTargetFrame 整体置 {}，tagA 槽数据被静默清空并随严格保存落盘。
     expect(typeof container).toBe('object');
     expect(container.tagA.independentData.sheet_9.name).toBe('旧标签表');
     expect(container['']._acu_storage_version).toBe(2);
@@ -444,7 +457,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(1, 1);
+    chat.splice(1, 1); // 删最后的 full 根楼层
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
 
     expect(result.recovered).toBe(true);
@@ -454,6 +467,8 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
   });
 
   it('重新生成：删楼后宿主已追加的新回复（流式占位）不当嫁接目标，产物落到删楼前就在的楼层', async () => {
+    // issue #2：宿主重新生成先删旧回复，流式开始即 push 新回复；删楼调度 1.2s 后才嫁接，
+    // 若落到新回复上，新回复会被当成「已填过表」，自动填表跳过，且带着旧回复的数据。
     const earlierMsg = aiMsg('earlier', logFrame([{ seq: 2, operations: [] }]));
     const oldReply = aiMsg('old-truncated', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
     const chat: any[] = [userMsg('u1'), earlierMsg, userMsg('u2'), oldReply];
@@ -487,6 +502,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
   });
 
   it('保管库过期：上次捕获后宿主追加、插件未保存过的楼，删楼那一刻登记后可作落点', async () => {
+    // 关自动填表 / 频率跳过 / 填表失败时插件不保存，保管库停在旧捕获；删楼那一刻在场的楼都算「删楼前就在」。
     const rootMsg = aiMsg('root', { version: 2, checkpoint: fullCheckpoint(), logEntries: [] });
     const chat: any[] = [userMsg('u1'), rootMsg];
     mockGetChatArray.mockReturnValue(chat);
@@ -577,7 +593,7 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(1, 1);
+    chat.splice(1, 1); // 只剩用户楼层
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
 
     expect(result.recovered).toBe(false);
@@ -633,8 +649,8 @@ describe('recoverLostCheckpointsAfterMessageDeletion_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     captureCheckpointVaultForCurrentChat_ACU();
 
-    chat.splice(0, 1);
-    postSaveListener();
+    chat.splice(0, 1); // 插件自身 purge 删掉根楼层
+    postSaveListener(); // purge 以插件保存收尾 → vault 权威同步
 
     const result = await recoverLostCheckpointsAfterMessageDeletion_ACU();
     expect(result.recovered).toBe(false);

@@ -91,6 +91,7 @@ describe('projectSheetForTemplateScope_ACU', () => {
     const runtimeSheet = makeSheet('CREATE TABLE t (row_id INTEGER PRIMARY KEY, a TEXT, extra TEXT);', ['row_id', 'a', 'extra']);
     const projected = range.projectSheetForTemplateScope_ACU(runtimeSheet as any, scope, 'sheet_t');
     expect(projected.sourceData!.hiddenPhysicalColumns).toEqual(['extra']);
+    // 原对象不被改写。
     expect((runtimeSheet as any).sourceData.hiddenPhysicalColumns).toBeUndefined();
   });
 
@@ -122,13 +123,16 @@ describe('projectSheetForTemplateScope_ACU', () => {
 
     const projected = range.projectSheetForTemplateScope_ACU(runtimeSheet, scope, 'sheet_t') as any;
 
+    // descriptor 被复制且保持 non-enumerable / 与源一致。
     const descriptor = Object.getOwnPropertyDescriptor(projected, '_acu_runtimeEffectiveSchema');
     expect(descriptor).toBeDefined();
     expect(descriptor!.enumerable).toBe(false);
     expect(descriptor!.writable).toBe(false);
     expect(descriptor!.configurable).toBe(false);
     expect(projected._acu_runtimeEffectiveSchema).toBe(runtimeSchema);
+    // JSON 序列化不包含该字段：不进入持久化边界。
     expect(JSON.stringify(projected)).not.toContain('_acu_runtimeEffectiveSchema');
+    // 原对象不被修改。
     expect(runtimeSheet._acu_runtimeEffectiveSchema).toBe(runtimeSchema);
     expect(Object.getOwnPropertyDescriptor(runtimeSheet, '_acu_runtimeEffectiveSchema')!.enumerable).toBe(false);
   });

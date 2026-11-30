@@ -176,6 +176,7 @@ describe('buildStageOutlineFromTags_ACU', () => {
     const outline = buildStageOutlineFromTags_ACU(parsed, allocator_ACU(), { title: '沿用标题', goal: '沿用目标', tempo: 'surge' });
     expect(outline.title).toBe('沿用标题');
     expect(outline.goal).toBe('沿用目标');
+    // 重规划时模型可以不重述阶段字段，此时沿用旧大纲；首次生成缺失则留给严格校验拒绝。
     expect(outline.tempo).toBe('surge');
     expect(outline.nodes[0].title).toBe('节点1');
     expect(buildStageOutlineFromTags_ACU(parsed, allocator_ACU()).tempo).toBeUndefined();
@@ -194,15 +195,18 @@ describe('spliceOutlineWithCompletedPrefix_ACU', () => {
     expect(spliced.nodes).toHaveLength(3);
     expect(spliced.nodes[0]).toMatchObject({ id: 'node-a', suggestedTurns: 2 });
     expect(spliced.nodes[0].turns.map(turn => turn.id)).toEqual(['turn-a1', 'turn-a2']);
+    // 已完成前缀的全部节奏、功能、主线和时间元数据必须原样带过来。
     expect(spliced.nodes[0].turns.map(turn => turn.pacing)).toEqual(['setup', 'pressure']);
     expect(spliced.nodes[0].turns[0]).toMatchObject({ function: 'daily_bond', mainlineDelta: 'hold', timeAdvance: 'same_day' });
     expect(spliced.nodes[1].id).toBe('node-1');
     expect(spliced.totalTurns).toBe(5);
     expect(spliced.title).toBe('初入江南');
+    // 形态属于本次规划的决定，拼接后取新大纲的而不是旧的。
     expect(spliced.tempo).toBe('buildup');
   });
 
   it('keeps previous stage title and goal when the replan omits them', () => {
+    // 重规划链路总是把旧大纲作为 fallback 传入；此时漏写的标题/目标不走节点兜底，交给拼接沿用旧值。
     const previous = previousOutline_ACU();
     const planned = buildStageOutlineFromTags_ACU(parseOutlineTags_ACU('<node><node_goal>目标</node_goal><turn>新的一轮</turn></node>'), allocator_ACU(), { title: previous.title, goal: previous.goal, tempo: previous.tempo, role: previous.role });
     const spliced = spliceOutlineWithCompletedPrefix_ACU(previousOutline_ACU(), 4, planned);

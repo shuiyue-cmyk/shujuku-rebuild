@@ -1,3 +1,24 @@
+/**
+ * shared/host-compat/native-st-backend.ts — SillyTavern 原生后端
+ *
+ * 在无酒馆助手（TavernHelper）的插件独立运行模式下，用 SillyTavern.getContext()
+ * 暴露的原生接口实现代码库依赖的旧版扁平 API 面。
+ *
+ * 能力来源（以 SillyTavern 1.13.x / TauriTavern dev st-context.js 为准）：
+ * - 世界书读写：ctx.loadWorldInfo / ctx.saveWorldInfo
+ * - 世界书名称列表：ctx.getWorldInfoNames()（st-context.js 直接返回 string[]）
+ * - 聊天与角色：ctx.chat / ctx.characters / ctx.characterId
+ * - Slash 命令：ctx.executeSlashCommandsWithOptions
+ * - 角色附加书（charLore）不在 context 中，
+ *   经 POST /api/settings/get 获取（带 TTL 缓存）。
+ *   settings 形状为 { world_info_settings: { world_info: { charLore } } }
+ *   （script.js saveSettingsNow 写 world_info_settings: getWorldInfoSettings()，
+ *    而 getWorldInfoSettings() 返回 { world_info, world_info_depth, ... }）。
+ *
+ * generateRaw 虽在 TT dev 的 getContext() 中存在（st-context.js:211），但本库已剥离酒馆主 API
+ * 直连路径、AI 调用统一走自定义端点（见 data/gateways/ai-gateway.ts），因此本后端刻意不挂载它，
+ * 保持"方法缺失"语义，让调用方既有的可用性检查与降级路径自然生效。
+ */
 
 import { logDebug_ACU, logWarn_ACU } from '../utils';
 import { getVerifiedHostWorldInfoModule_ACU } from './host-world-info-module';
@@ -8,6 +29,7 @@ import {
     type OldFlatLorebookEntry_ACU,
 } from './entry-format';
 
+/** 返回 SillyTavern context 对象（插件模式下为 getContext() 的 Proxy 快照） */
 export type GetStApi_ACU = () => any;
 
 export interface WorldbookContentReplacement_ACU {
@@ -20,6 +42,7 @@ const SETTINGS_SNAPSHOT_TTL_MS_ACU = 8000;
 
 interface StSettingsSnapshot_ACU {
     worldNames: string[];
+    /** charLore: [{ name: 角色头像文件基名, extraBooks: string[] }] */
     charLore: Array<{ name: string; extraBooks: string[] }>;
 }
 
@@ -37,7 +60,9 @@ export interface NativeStBackend_ACU {
     getLastMessageId: () => number;
     triggerSlash: (command: string) => Promise<string>;
     getCharData: (target?: string) => any | null;
+    /** 判定原生后端的最低可用条件（loadWorldInfo/saveWorldInfo/chat 可达） */
     isUsable: () => boolean;
+    /** 供测试与写后失效使用 */
     invalidateSettingsSnapshot: () => void;
 }
 
@@ -105,6 +130,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         }
     }
 
+    // ═══ 世界书条目 CRUD ═══
 
     async function loadBookOrThrow(bookName: string): Promise<any> {
         const api = ctx();
@@ -112,6 +138,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
             throw new Error('SillyTavern loadWorldInfo 接口不可用');
         }
         const data = await api.loadWorldInfo(bookName);
+        // 不存在时的文案必须匹配 classifyLorebookReadError_ACU 的中文 not-found 正则
         if (!data || typeof data !== 'object' || !data.entries) {
             throw new Error(`世界书 "${bookName}" 不存在`);
         }
@@ -126,6 +153,11 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         await api.saveWorldInfo(bookName, data, true);
     }
 
+    /**
+     * 同一本书的「整本读 → 改 → 整本写」串行化：ST 的 loadWorldInfo 返回克隆，
+     * 交错执行的两个写操作各改各的副本，后保存的覆盖先保存的；并发 create 还会拿到同一个 uid。
+     * 前一个写入失败不阻塞后续写入。
+     */
     const bookWriteChains = new Map<string, Promise<unknown>>();
     function withBookWriteLock<T>(bookName: string, task: () => Promise<T>): Promise<T> {
         const previous = bookWriteChains.get(bookName) ?? Promise.resolve();
@@ -185,6 +217,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
             try {
                 await saveBook(bookName, data);
             } catch {
+                // TT 可将同一个工作副本留在待保存队列。还原失败的改动，同时保留期间的新编辑。
                 entries.forEach((entry, index) => {
                     if (entry.content === replacements[index].replacement) entry.content = replacements[index].original;
                 });
@@ -204,6 +237,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         bookName: string,
         entries: Array<Record<string, any>>,
     ): Promise<{ entries: OldFlatLorebookEntry_ACU[]; new_uids: number[] }> {
+        // uid 在临界区内按最新整本重新计算，并发 create 不会撞号。
         const data = await loadBookOrThrow(bookName);
         const existingUids = Object.keys(data.entries).map(Number).filter(Number.isFinite);
         let nextUid = existingUids.length > 0 ? Math.max(...existingUids) + 1 : 0;
@@ -245,8 +279,11 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         return { entries: entriesDictToOldArray(data), delete_occurred: deleteOccurred };
     }
 
+    // ═══ 世界书列表与角色绑定 ═══
 
     async function getLorebooks(): Promise<string[]> {
+        // 优先原生 context.getWorldInfoNames()（st-context.js 直接暴露 world_names 快照，
+        // 返回 string[]，无网络往返）；不可用时才降级到 /api/settings/get 快照。
         const api = ctx();
         if (api && typeof api.getWorldInfoNames === 'function') {
             try {
@@ -267,6 +304,8 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         const characters = api?.characters;
         if (!Array.isArray(characters)) return null;
         if (!characterName || characterName === 'current') {
+            // dev getContext 只导出 characterId（st-context.js:129 `characterId: this_chid`）；
+            // this_chid 仅作 ST 时代扁平环境的次级兜底。
             const chid = api?.characterId ?? api?.this_chid;
             if (chid === undefined || chid === null || chid === '') return null;
             return characters[Number(chid)] ?? null;
@@ -284,6 +323,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         const avatar = typeof character?.avatar === 'string' ? character.avatar : '';
         if (avatar) {
             const avatarBase = avatar.replace(/\.[^.]+$/, '');
+            // 宿主世界书模块已加载（挂载过常用世界书）时读实时 charLore：设置快照带缓存，刚挂上的书会读不到。
             const liveCharLore = getVerifiedHostWorldInfoModule_ACU()?.world_info?.charLore;
             const charLore = Array.isArray(liveCharLore) ? liveCharLore : (await fetchSettingsSnapshot())?.charLore;
             const loreEntry = charLore?.find(item => item?.name === avatarBase);
@@ -306,6 +346,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         return (await getCharWorldbookNames('current')).primary;
     }
 
+    // ═══ 聊天消息 ═══
 
     function getChatArray(): any[] {
         const api = ctx();
@@ -319,6 +360,9 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
     function mapChatMessage(msg: any, index: number, includeSwipes: boolean): any {
         const isUser = msg?.is_user === true;
         const isSystem = msg?.is_system === true;
+        // role 才是类型事实：TT 2.3.0 的一等工具楼默认 is_system:true，但用户 /unhide 会把它清成
+        // false（src/scripts/chats.js:149-159）；此时只看 is_user/is_system 会把工具结果 JSON 映射成
+        // assistant，顺着 getChatMessages({role:'assistant'}) 污染模板与检索语料。判据与 shared/ai-floor.ts 同源。
         const isTool = msg?.role === 'tool';
         const swipeId = typeof msg?.swipe_id === 'number' ? msg.swipe_id : 0;
         const base: Record<string, any> = {
@@ -349,6 +393,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
             return [idx, idx];
         }
         const text = String(range).replace(/\{\{lastMessageId\}\}/gi, String(lastId)).trim();
+        // 允许负数端点：匹配 "a-b"（a、b 可带负号）
         const rangeMatch = text.match(/^(-?\d+)\s*-\s*(-?\d+)$/);
         if (rangeMatch) {
             return [normalize(Number(rangeMatch[1])), normalize(Number(rangeMatch[2]))];
@@ -388,6 +433,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         return result;
     }
 
+    // ═══ 其他 ═══
 
     async function triggerSlash(command: string): Promise<string> {
         const api = ctx();

@@ -1,3 +1,6 @@
+/**
+ * presentation/triggers/settings-ui-sync/settings-ui-connect.ts
+ */
 
 
 
@@ -87,16 +90,25 @@ import {
   waitForMvuAnalysisToSettle_ACU
 } from '../../../service/runtime/mvu-analysis-gate';
 
+  // 每次自动填表事件都有独立 runId；停止代次变化后，旧 run 不得再清标记或排新链。
   let autoFillRunSequence_ACU = 0;
   let latestAutoFillRunId_ACU: string | null = null;
 
   export function attemptToLoadCoreApis_ACU() {
+    // 插件运行在酒馆主窗口中，宿主窗口即自身
     const hostWin: any = getHostWindow();
 
+    // ═══════════════════════════════════════════════════════════════
+    // 主窗口的 window.SillyTavern 只有 {libs, getContext}，所有真正的 API
+    // （chatId/eventSource/eventTypes/chat/saveChat 等）必须通过 SillyTavern.getContext()
+    // 才能拿到，而且 getContext() 返回的是"当前快照"，属性值会随酒馆状态变化。
+    // 所以用 Proxy 包装：每次属性读取都重新调用 getContext() 取最新快照。
+    // ═══════════════════════════════════════════════════════════════
     let stApi: any;
     {
       const rawST = hostWin.SillyTavern || (window as any).SillyTavern;
       if (rawST && typeof rawST.getContext === 'function') {
+        // Proxy：每次属性读取都通过 getContext() 拿当前快照
         stApi = new Proxy({}, {
           get(_target, prop: string | symbol) {
             try {
@@ -104,6 +116,7 @@ import {
               if (!ctx) return undefined;
               return (ctx as any)[prop as any];
             } catch (e) {
+              // getContext 抛异常时静默返回 undefined，让调用方的空值检查生效
               return undefined;
             }
           },
@@ -118,15 +131,23 @@ import {
         });
         logDebug_ACU('[CoreAPI] 插件模式：已用 Proxy 包装 SillyTavern API（每次读取都走 getContext()）');
       } else {
+        // getContext 不存在，降级为直接使用 rawST（避免整个系统崩溃）
         stApi = rawST;
         logWarn_ACU('[CoreAPI] 插件模式：SillyTavern.getContext 不可用，降级为直接访问 SillyTavern 对象');
       }
     }
 
     _set_SillyTavern_API_ACU(stApi);
+    // TavernHelper/jQuery/toastr 同理：优先 iframe 自身，fallback 到 parent
     const iframeTH = typeof (window as any).TavernHelper !== 'undefined' ? (window as any).TavernHelper : undefined;
     const parentTH = typeof hostWin.TavernHelper !== 'undefined' ? hostWin.TavernHelper : undefined;
     const rawTH = iframeTH || parentTH;
+    // [装配] 三级后端兼容适配器：世界书后端按「组」一次性锁定——探测到酒馆助手时整组
+    // 走 passthrough（旧版酒馆助手全量 API）/mapped（新版改名 API），缺失的方法直接 missing，
+    // 绝不回落到 native；完全没有酒馆助手（TT 裸环境）时整组锁 SillyTavern 原生 context 后端。
+    // 聊天/Slash/角色数据仍逐方法按 passthrough → mapped → native 解析。
+    // rawTH 为 undefined 时仍然构建，全库 TavernHelper_API_ACU
+    // 调用点因此获得原生降级；原生后端也不可用时逐方法保持"缺失"语义，与旧行为一致。
     const hostCompat = buildTavernHelperCompat_ACU(rawTH, () => hostWin.SillyTavern?.getContext?.());
     _set_TavernHelper_API_ACU(hostCompat.api);
 
@@ -135,6 +156,9 @@ import {
     _set_jQuery_API_ACU(iframe$ || parent$);
 
     _set_toastr_API_ACU((typeof (window as any).toastr !== 'undefined' ? (window as any).toastr : null) || hostWin.toastr || null);
+    // 核心就绪不再要求酒馆助手（TavernHelper）：它是可选增强层。
+    // 依赖 TavernHelper 的能力（AI 主 API 调用、世界书读写）由各自的可用性
+    // 门控（isGenerateRawAvailable_ACU / isWorldbookApiAvailable_ACU 等）单独判定并优雅降级。
     _set_coreApisAreReady_ACU(!!(
       SillyTavern_API_ACU &&
       jQuery_API_ACU &&
@@ -152,6 +176,12 @@ import {
     return coreApisAreReady_ACU;
   }
 
+  /**
+   * [忽略MVU更新] 早跑：防抖到期即跑一次正文替换，不等 W4 闸门。
+   * 只跑替换分支（填表仍走正常管线等 MVU）；解析/评估失败一律静默放弃，
+   * 交由正常管线兜底。返回 true = 早跑已执行（正常轮不再重复跑替换）；
+   * 用户在早跑中途取消也算已执行，否则正常轮会重跑判定与替换、无视这次取消。
+   */
   async function runIgnoreMvuEarlyReplace_ACU(
     eventType: string,
     intent: AutoFillIntent_ACU | undefined,
@@ -207,9 +237,16 @@ import {
     }
   }
 
+  /** 自动任务事件代次：重新生成 / 删楼 / 切换版本时 +1，排队中的旧任务据此作废。 */
   let autoTaskEventEpoch_ACU = 0;
+  /** 当前 MVU 在飞等待的创建者所属代次：创建者被作废时，由并入的最新一轮接手。 */
   let mvuGateOwnerEventEpoch_ACU = 0;
 
+  /**
+   * 作废排队中的自动填表与正文替换（移植上游 2657754a + f874c888）：取消防抖，
+   * 并让已进入 MVU 等待 / 物化等待的旧任务在下一个检查点退出。已发出的 AI 请求不在此取消：
+   * 填表请求由删楼 / 滑动事件按目标楼层守卫当场中止（table-fill-target-watch），其余由各自的写回守卫兜底。
+   */
   export function cancelPendingAutoTasks_ACU(reason: string): void {
     autoTaskEventEpoch_ACU += 1;
     invalidateAutoUpdateScheduling_ACU();
@@ -218,10 +255,14 @@ import {
     logDebug_ACU(`[新消息] 排队中的自动任务已作废（${reason}）`);
   }
 
+  // [触发修复] GENERATION_ENDED 后 AI 楼层有界物化等待常量
   export async function handleNewMessageDebounced_ACU(eventType = 'unknown_acu', intent?: AutoFillIntent_ACU) {
     logDebug_ACU(
       `New message event (${eventType}) detected for ACU, debouncing for ${NEW_MESSAGE_DEBOUNCE_DELAY_ACU}ms...`,
     );
+    // [跨聊填表守卫] 排程时点记录身份基线：intent 缺失（宿主给的 message_id 不是整数）时
+    // 原先整段 chatKey/isolationKey 复检被跳过，500ms 窗口内切了聊天也会照跑填表。
+    // 这里以排程时点的聊天/隔离为基线，无论有没有 intent 都在回调里复检一次。
     const scheduledChatKey_ACU = intent?.chatKey ?? currentChatFileIdentifier_ACU;
     const scheduledIsolationKey_ACU = intent?.isolationKey ?? getCurrentIsolationKey_ACU();
     const scheduledRunId_ACU = `auto-fill-${++autoFillRunSequence_ACU}`;
@@ -233,10 +274,13 @@ import {
       && getAutoFillStopEpoch_ACU() === scheduledStopEpoch_ACU
     );
     const stopIfAutoFillRunStale_ACU = (stage: string): boolean => {
+      // 停止代次是跨异步阶段的硬闸；runId 只在防抖回调入场时判定，
+      // 不能把已获 MVU 闸门所有权的首个回调误判为旧回调。
       if (getAutoFillStopEpoch_ACU() !== scheduledStopEpoch_ACU) {
         logDebug_ACU(`[新消息] 自动填表 run ${scheduledRunId_ACU} 已因停止代次失效（stage=${stage}），放弃旧回调`);
         return true;
       }
+      // 重新生成 / 删楼 / 切换版本后旧任务的目标楼层已失效；正文还在生成时也不能对没写完的回复动手。
       const reason = autoTaskEventEpoch_ACU !== scheduledEventEpoch_ACU
         ? 'generation_changed'
         : hasActiveForegroundGeneration_ACU() ? 'generation_in_progress' : null;
@@ -264,9 +308,14 @@ import {
       });
       const performanceContext = { runId: scheduledRunId_ACU, parentSpanId: performanceSpan.id };
       try {
+      // 新一轮消息评估：清掉上一轮填表「终止」残留，避免永久 user_aborted。
       _set_wasStoppedByUser_ACU(false);
+      // [健全性] 如果用户已经开始对话，则解除"开场白阶段世界书注入抑制"
       try { maybeLiftWorldbookSuppression_ACU(); } catch (e) {}
 
+      // [忽略MVU更新] 开后正文替换不等 MVU：防抖到期即早跑一次（填表仍走 W4 闸门）；
+      // W5 重跑（MVU_ANALYSIS_ENDED）不再跑替换（见 fork 处 skipReplace_ACU）。
+      // 早跑成功后正常轮跳过替换（结构性防双跑，不依赖 W1 判重）；早跑失败则正常轮兜底。
       const ignoreMvuUpdate_ACU = (settings_ACU as any)?.contentOptimizationSettings?.ignoreMvuUpdate === true;
       const isMvuRerun_ACU = eventType === 'MVU_ANALYSIS_ENDED';
       let earlyReplaceDone_ACU = false;
@@ -276,10 +325,21 @@ import {
       if (stopIfAutoFillRunStale_ACU('after_early_replace')) return;
       const skipReplace_ACU = (ignoreMvuUpdate_ACU && isMvuRerun_ACU) || earlyReplaceDone_ACU;
 
+      // MVU 用「额外模型解析」时，自动填表与正文替换都要等解析结束后再跑。
+      // 消费点选在这里的理由：本函数是两条自动链的唯一入口（正文替换 executeContentOptimization_ACU
+      // 与填表 triggerAutomaticUpdateIfNeeded_ACU 都只在本函数尾部分叉），闸门放在防抖到期后、
+      // 楼层解析与两链分叉之前，一次事件只会延后一次，不会两条链各自挂起；
+      // 放在 loadAllChatMessages / chatKey 复检之前，等待期间切了聊天由既有复检自然丢弃，不新增特判。
+      // MVU 未装 / 未启用 / 开关关闭 → 同步立即放行，与闸门上线前逐字一致。
+      // 「忽略MVU更新」开后替换分支已早跑，此处闸门实际只拦填表（正常轮靠 skipReplace 跳过替换）。
+      // 没有在飞等待 ⇒ 本轮将成为创建者：记下所属代次，供并入方判断创建者是否已被作废。
       if (!getMvuAnalysisGateState_ACU().waiting) mvuGateOwnerEventEpoch_ACU = scheduledEventEpoch_ACU;
       const mvuGate_ACU = await waitForMvuAnalysisToSettle_ACU();
       if (stopIfAutoFillRunStale_ACU('after_mvu_gate')) return;
       if (mvuGate_ACU.mergedIntoExisting) {
+        // [防双跑] 本次触发并入了他人在飞等待：创建者放行后会按最新楼独自处理，
+        // 并入方退出，避免同一楼层重复执行正文替换和填表。
+        // 例外：创建者属于已作废的旧代次（重新生成 / 删楼后它会自行退出），由并入的最新一轮接手。
         const ownerCancelled_ACU = mvuGateOwnerEventEpoch_ACU !== scheduledEventEpoch_ACU;
         if (!ownerCancelled_ACU || latestAutoFillRunId_ACU !== scheduledRunId_ACU) {
           logDebug_ACU('[MVU联动] 本次触发已并入在飞等待，交由创建者继续处理，本轮丢弃（防同楼双跑）');
@@ -304,6 +364,8 @@ import {
       }
       if (stopIfAutoFillRunStale_ACU('after_chat_load')) return;
 
+      // [触发修复] chatKey / isolationKey 校验：防抖期间切聊天或切隔离必须立即丢弃，不污染新会话。
+      // 复检不再以 intent 存在为前提：无 intent 时按排程时点基线比对，同样丢弃跨聊填表。
       {
         if (currentChatFileIdentifier_ACU !== scheduledChatKey_ACU) {
           logAutoFillSkip_ACU('chat_changed', {
@@ -335,12 +397,14 @@ import {
 
       let liveChat = getChatArray_ACU();
 
+      // [触发修复] 解析本轮 AI 楼层；pending 时进行有界物化等待。
       let resolvedMessageIndex: number | undefined;
       if (intent) {
         let resolution = resolveGeneratedAiMessageIndex_ACU({ liveChat, intent });
         let retries = 0;
         while (resolution.kind === 'pending_materialization' && retries < AI_MATERIALIZATION_MAX_RETRIES_ACU) {
           await new Promise(resolve => setTimeout(resolve, AI_MATERIALIZATION_RETRY_DELAY_MS_ACU));
+          // 每次重试前校验 chatKey / isolationKey：等待中切聊天/切隔离立即终止。
           if (currentChatFileIdentifier_ACU !== intent.chatKey || getCurrentIsolationKey_ACU() !== intent.isolationKey) {
             logAutoFillSkip_ACU('chat_changed', {
               eventType,
@@ -401,6 +465,11 @@ import {
         resolvedMessageIndex = resolution.messageIndex;
       }
 
+      // [配对零产出收紧] 查看器 stopGeneration 先 hideStopButton 发 ENDED 后才发 STOPPED：
+      // ENDED 消费到查看器自己的 STARTED 上下文走「配对路径」放行，v9.2.4 的新楼证据检查只在无配对分支。
+      // STARTED 时刻冻结的 AI 楼三元组随 intent.preSignature 携带；防抖到期时三元组完全相同
+      // （含双 null）⇒ 本轮零产出 ⇒ 跳过自动链。无 intent / 无 preSignature（旧上下文、W5 重跑）直接放行。
+      // liveChat 取彩物化等待之后的最新值。
       if (intent?.preSignature) {
         const currentExSignature_ACU = resolveAiFloorSignatureEx_ACU(liveChat);
         const startedExSignature_ACU = intent.preSignature;
@@ -421,6 +490,7 @@ import {
 
       if (stopIfAutoFillRunStale_ACU('before_evaluate')) return;
 
+      // [重构] 调用 service 层的 evaluateNewMessageAction_ACU 进行决策
       const result = evaluateNewMessageAction_ACU(
           liveChat,
           isAutoUpdatingCard_ACU,
@@ -461,6 +531,8 @@ import {
               break;
 
           case 'optimize_manual':
+              // 手动确认模式的填表也由这里负责（与串行模式同口径）：替换流程（含用户确认 / 取消 / 判定跳过）
+              // 结束后再填表；早跑或 W5 重跑跳过替换时，填表在 MVU 解析之后的这一轮跑，不抢在解析前。
               if (skipReplace_ACU) {
                 logDebug_ACU('[MVU联动] 忽略MVU更新已开启，跳过正文替换，只跑填表');
                 if (stopIfAutoFillRunStale_ACU('before_trigger')) break;
@@ -499,3 +571,5 @@ import {
       }
     }, NEW_MESSAGE_DEBOUNCE_DELAY_ACU));
   }
+
+  // [重构] 核心触发逻辑：基于独立表格参数的触发检查

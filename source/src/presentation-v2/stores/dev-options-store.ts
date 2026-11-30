@@ -1,3 +1,23 @@
+/**
+ * dev-options-store — 仪表盘"启用开发者选项"总开关 + 各开发者 gated 字段的共享 store
+ *
+ * 字段：
+ * - developerOptionsEnabled：仪表盘"高级设置"中的总开关。**仅**控制 sidebar 是否显示
+ *   "开发者"一级页（plan §D24）。不联动任何 gated 字段的真假状态。
+ * - plotAdvanced：编辑剧情推进预设抽屉中的"匹配替换"字段（sulv1-4 / zhaohui）
+ *   是否显示。开关 UI 在开发者一级页内；与总开关相互独立。
+ * - warnLogEnabled：WARN 日志是否输出并写入运行日志，默认关闭。
+ *   这是 warn 采集的「常驻来源」，与 Debug 面板的临时采集各占一格（log-buffer 取或），
+ *   所以停止 Debug 不会关掉这里显式打开的常驻采集，本 store 也不会被 Debug 改写。
+ * - apiReconfirm：API 预设变更后，其他使用 API 预设的位置是否标黄提醒二次确认。
+ *   默认打开（保持现有行为）；关闭后全库不再标黄。缺省（老版本存量）视为打开。
+ * - scopeGuardPrompt：「提示词额外要求」总开关（旧名「执行边界提示词」，存储键沿用）。开启后按勾选附加固定提示词，默认关闭。
+ * - extraPrompts：附加哪些提示词（执行边界 / 安全审查，二选一或都选），缺省只勾执行边界。
+ * - scopeGuardTargets：提示词附加到哪些功能，缺省只勾填表。
+ *   服务层启动时自读持久化值（不打开面板也生效），本 store 只在切换 / refresh 时推送变化。
+ *
+ * 新 UI 自有持久化，物理隔离于 settings_ACU。
+ */
 import { defineStore } from 'pinia';
 import { setWarnLogEnabledByDevOption_ACU as applyWarnLogEnabled } from '../../shared/log-buffer';
 import {
@@ -16,12 +36,19 @@ import { readSection, writeSection } from './persistence';
 const SECTION_KEY = 'devOptions';
 
 export interface DevOptionsState {
+  /** 总开关：仅控制 sidebar 是否显示"开发者"一级页（plan §D24）。 */
   developerOptionsEnabled: boolean;
+  /** 编辑剧情推进预设抽屉中的"匹配替换"字段是否显示。与 developerOptionsEnabled 相互独立。 */
   plotAdvanced: boolean;
+  /** WARN 日志是否输出并写入运行日志。默认关闭。 */
   warnLogEnabled: boolean;
+  /** API 二次确认：预设变更后他处是否标黄。默认打开；缺省视为打开。 */
   apiReconfirm: boolean;
+  /** 「提示词额外要求」总开关（旧名「执行边界提示词」）：开启后按勾选附加固定提示词。默认关闭。 */
   scopeGuardPrompt: boolean;
+  /** 附加哪些提示词（执行边界 / 安全审查）；每项都有值，缺省按服务层默认（只勾执行边界）。 */
   extraPrompts: Record<ExtraPromptKind_ACU, boolean>;
+  /** 提示词附加到哪些功能；每项都有值，缺省按服务层默认（只勾填表）。 */
   scopeGuardTargets: Record<ScopeGuardTarget_ACU, boolean>;
 }
 

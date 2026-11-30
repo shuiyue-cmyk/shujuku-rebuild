@@ -1,3 +1,7 @@
+/**
+ * service/template/chat-scope/chat-scope-template.ts
+ * Template Scope 管理 + Global Template（B+C 组）
+ */
 import {
   DEFAULT_TABLE_TEMPLATE_ACU,
   TABLE_TEMPLATE_ACU,
@@ -54,6 +58,7 @@ import {
   normalizeChatScopedConfigSource_ACU,
   normalizeGuideData_ACU
 } from './chat-scope-base';
+// 循环 import — 运行时安全（无模块级立即执行代码）
 import {
   clearChatSheetGuideDataForIsolationKey_ACU,
   getChatSheetGuideDataForIsolationKey_ACU,

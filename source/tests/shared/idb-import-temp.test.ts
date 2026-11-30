@@ -28,6 +28,8 @@ function installFakeIndexedDb(behavior: Behavior) {
               const r: any = {};
               setTimeout(() => {
                 if (behavior.failRequest) {
+                  // request 自身失败（配额满 / 隐私模式 / 被其它页签升级抢占）：
+                  // onerror 先触发 → 调用方 await 抛出；随后事务 abort，done 被拒。
                   tx.error = new Error('IndexedDB transaction aborted');
                   r.error = new Error('IndexedDB request failed');
                   r.onerror?.();
@@ -86,8 +88,10 @@ describe('R7-11：导入暂存 IndexedDB', () => {
     try {
       installFakeIndexedDb({ openFails: 0, abortTx: true, failRequest: true });
       const mod = await import('../../src/shared/idb-import-temp');
+      // request 先 onerror → idbSet 抛出 → importTempSet 捕获并回退内存暂存（语义不变）
       await mod.importTempSet_ACU('k', { v: 1 });
       expect(mod.importTempMem_ACU.get('k')).toEqual({ v: 1 });
+      // 等事务随后 abort：修复前 done 无人挂 handler，会在这里冒出未处理拒绝
       await new Promise(resolve => setTimeout(resolve, 20));
       expect(rejections).toEqual([]);
     } finally {

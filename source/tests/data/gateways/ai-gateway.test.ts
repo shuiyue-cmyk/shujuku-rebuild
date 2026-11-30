@@ -1,3 +1,7 @@
+/**
+ * tests/data/gateways/ai-gateway.test.ts
+ * AI 调用网关 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSillyTavern, mockLogWarn } = vi.hoisted(() => ({

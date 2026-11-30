@@ -1,3 +1,7 @@
+/**
+ * tests/service/template/chat-scope.test.ts
+ * 聊天作用域管理 单元测试（base + plot + sheet）
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -48,6 +52,7 @@ const {
   mockStripPlotTaskRuntimeApiPresetFields: vi.fn((tasks: any[]) => tasks || []),
 }));
 
+// ═══ Mocks ═══
 
 vi.mock('../../../src/shared/defaults-json.js', () => ({
   DEFAULT_TABLE_TEMPLATE_ACU: '{}',
@@ -152,6 +157,7 @@ vi.mock('../../../src/service/plot/plot-logic', () => ({
   stripPlotTaskRuntimeApiPresetFields_ACU: mockStripPlotTaskRuntimeApiPresetFields,
 }));
 
+// mock chat-scope 内部跨文件依赖
 vi.mock('../../../src/service/template/chat-scope/chat-scope-template', () => ({
   getCurrentChatTemplateScopeState_ACU: vi.fn(() => null),
   buildChatTemplateScopeStateFromCurrent_ACU: vi.fn(() => null),
@@ -208,8 +214,10 @@ describe('normalizeGuideData_ACU', () => {
     const result = normalizeGuideData_ACU(input);
     expect(result.sheet_0).toBeDefined();
     expect(result.sheet_0.name).toBe('物品表');
+    // 只保留表头行
     expect(result.sheet_0.content).toEqual([['row_id', '物品名']]);
     expect(result.sheet_0.sourceData).toEqual({ note: '备注' });
+    // customField 不在保留列表中，不应出现
     expect(result.sheet_0.customField).toBeUndefined();
   });
 
@@ -224,10 +232,12 @@ describe('normalizeGuideData_ACU', () => {
     };
     const result = normalizeGuideData_ACU(input);
     expect(result.sheet_0._seedRows).toEqual(seedRows);
+    // 深拷贝验证
     expect(result.sheet_0._seedRows).not.toBe(seedRows);
   });
 });
 
+// ═══ chat-scope-plot ═══
 describe('sanitizePlotSettingsSnapshotForChat_ACU', () => {
 
   it('有效 plotSettings 返回清洗后的快照', () => {
@@ -239,10 +249,13 @@ describe('sanitizePlotSettingsSnapshotForChat_ACU', () => {
     });
     const result = sanitizePlotSettingsSnapshotForChat_ACU({ rateMain: 5 });
     expect(result).toBeDefined();
+    // enabled、promptPresets、lastUsedPresetName 应被删除
     expect(result.enabled).toBeUndefined();
     expect(result.promptPresets).toBeUndefined();
     expect(result.lastUsedPresetName).toBeUndefined();
+    // rateMain 应保留
     expect(result.rateMain).toBe(5);
+    // 确保 plot-logic 的规范化函数被调用
     expect(mockEnsurePlotPromptsArray).toHaveBeenCalled();
     expect(mockEnsureLoopPromptsArray).toHaveBeenCalled();
     expect(mockEnsurePlotTasksCompat).toHaveBeenCalled();
@@ -311,10 +324,15 @@ describe('clearCurrentChatPlotScopeState_ACU', () => {
 
     clearCurrentChatPlotScopeState_ACU();
 
+    // inherit_global 模式下 plot 键应被删除
+    // 由于 getCurrentChatPlotScopeState_ACU 在 mode !== chat_override 时返回 null
+    // 所以 clearCurrentChatPlotScopeState_ACU 的返回值应为 null
+    // 这里主要验证函数不抛错
     expect(mockGetChatFirstLayerMessage).toHaveBeenCalled();
   });
 });
 
+// ═══ chat-scope-sheet ═══
 describe('sanitizeSheetForStorage_ACU', () => {
   it('null 输入原样返回', () => {
     expect(sanitizeSheetForStorage_ACU(null)).toBeNull();
@@ -340,10 +358,12 @@ describe('sanitizeSheetForStorage_ACU', () => {
     expect(result.updateConfig).toEqual({ contextDepth: 5 });
     expect(result.sourceData).toEqual({ note: '', tableAliases: ['物品旧名'] });
     expect(result.orderNo).toBe(1);
+    // 非白名单键不应存在
     expect(result.domain).toBeUndefined();
     expect(result.type).toBeUndefined();
     expect(result.enable).toBeUndefined();
     expect(result.customStyles).toBeUndefined();
+    // exportConfig 应被 ensureExportConfigDefaults 处理
     expect(mockEnsureExportConfigDefaults).toHaveBeenCalled();
   });
 });
@@ -381,7 +401,9 @@ describe('reorderDataBySheetKeys_ACU', () => {
     };
     const result = reorderDataBySheetKeys_ACU(input, ['sheet_1', 'sheet_0', 'sheet_2']);
     const keys = Object.keys(result);
+    // mate 应在最前面
     expect(keys[0]).toBe('mate');
+    // sheet 键按指定顺序
     expect(keys[1]).toBe('sheet_1');
     expect(keys[2]).toBe('sheet_0');
     expect(keys[3]).toBe('sheet_2');
@@ -397,6 +419,7 @@ describe('buildGuidedBaseDataFromSheetGuide_ACU', () => {
     };
     const result = buildGuidedBaseDataFromSheetGuide_ACU(guide);
     expect(result.sheet_0).toBeDefined();
+    // 深拷贝验证
     expect(result.sheet_0).not.toBe(guide.sheet_0);
   });
 

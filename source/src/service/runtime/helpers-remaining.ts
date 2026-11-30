@@ -1,3 +1,15 @@
+/**
+ * service/runtime/helpers-remaining.ts — 辅助函数集入口文件
+ * 原 4,263 行代码已按职责拆分为以下子模块：
+ *   - helpers-context-tags.ts    — 上下文标签提取/过滤
+ *   - helpers-table-lock.ts      — 表格锁定与索引
+ *   - helpers-data-merge.ts      — 数据合并/格式化/首楼初始化/阈值
+ *   - helpers-template-vars.ts   — 模板变量系统（random/calc/max/min/seed/cell/cond/if）
+ *   - helpers-plot-runtime.ts    — 剧情推进运行时（task执行/历史/规划/世界书内容）
+ *
+ * 本文件保留 handleChatCompletionReady_ACU（依赖多个子模块，不适合放入任何单一子模块），
+ * 并 re-export 所有子模块的公开 API。
+ */
 import { currentJsonTableData_ACU, pendingFinalGenerationGreenlights_ACU, settings_ACU } from './state-manager';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { parseRandomTags_ACU, replaceRandomVariables_ACU, parseCalcTags_ACU, parseMaxTags_ACU, parseMinTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, parseIfBlockRecursive_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, replaceDbSqlVariables } from './template-vars';
@@ -5,6 +17,7 @@ import { getPlotFromHistory_ACU, getAgentControlledWorldbookEntriesForFinalPromp
 import { ensurePlotAgentWorldbookSnapshotHydrated_ACU, isWorldbookTakeoverActive_ACU } from '../agent/agent-worldbook-takeover';
 import { isAgentWorldbookNativeFallback_ACU, isAgentWorldbookRuntimeControlLoaded_ACU, isAgentWorldbookRuntimeEnabled_ACU } from '../agent/agent-worldbook-runtime-state';
 
+// ═══ 上下文标签提取/过滤 ═══
 export {
     getDefaultPlotContextExtractRules_ACU,
     getDefaultPlotContextExcludeRules_ACU,
@@ -12,6 +25,7 @@ export {
     applyContextTagFilters_ACU,
 } from './helpers-context-tags';
 
+// ═══ 表格锁定与索引 ═══
 export {
     getTableLocksForSheet_ACU,
     getTableLockIdentitiesForSheet_ACU,
@@ -29,6 +43,7 @@ export {
     applySpecialIndexSequenceToSummaryTables_ACU,
 } from './helpers-table-lock';
 
+// ═══ 数据合并/格式化/首楼初始化/阈值 ═══
 export {
     mergeAllIndependentTables_ACU,
     mergeAllIndependentTablesLegacyV1_ACU,
@@ -49,6 +64,7 @@ export {
     GREETING_LOCAL_BASE_STATE_MARKER_ACU,
 } from './helpers-data-merge';
 
+// ═══ 模板变量系统 ═══
 export {
     parseRandomTags_ACU,
     replaceRandomVariables_ACU,
@@ -65,6 +81,7 @@ export {
     composeSeedMatchContent_ACU,
 } from './template-vars';
 
+// ═══ 剧情推进运行时 ═══
 export {
     formatOutlineTableForPlot_ACU,
     formatSummaryIndexForPlot_ACU,
@@ -74,6 +91,7 @@ export {
     getWorldbookContentForPlot_ACU,
 } from './plot-runtime';
 
+// ═══ 保留在入口文件中的函数（依赖多个子模块） ═══
 
   function escapeAgentWorldbookRegExp_ACU(value: string) {
     return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -198,10 +216,14 @@ export {
       return;
     }
     const finalGenerationGreenlights = Array.isArray(pendingFinalGenerationGreenlights_ACU) ? [...pendingFinalGenerationGreenlights_ACU] : [];
+    // 上游 1.3.6：确认没开 Agent，或本轮 Agent 失败已恢复原生世界书时，不再过滤正文里的原生条目。
+    // 开关还没读到时保持原行为（接管可能仍在生效）。
     const agentWorldbookEnabled = !isAgentWorldbookNativeFallback_ACU()
       && (!isAgentWorldbookRuntimeControlLoaded_ACU() || isAgentWorldbookRuntimeEnabled_ACU());
     let shouldHandleAgentWorldbookFinalPrompt = agentWorldbookEnabled && (isWorldbookTakeoverActive_ACU() || finalGenerationGreenlights.length > 0);
     if (agentWorldbookEnabled && !shouldHandleAgentWorldbookFinalPrompt) {
+      // 页面刷新后内存快照为空，接管可能仍在持久账本中活跃；水合一次后复判，
+      // 否则冷启动首轮生成会跳过接管条目过滤。水合失败按未接管处理（内部已告警）。
       await ensurePlotAgentWorldbookSnapshotHydrated_ACU();
       shouldHandleAgentWorldbookFinalPrompt = isWorldbookTakeoverActive_ACU();
     }
@@ -220,6 +242,7 @@ export {
           logDebug_ACU('[提示词模板] 已过滤酒馆原生正文世界书绿灯片段，数量:', filteredNativeCount);
         }
       } catch (e) {
+        // 过滤失败意味着未放行的接管条目可能残留在最终提示词里，方向与接管语义相反，必须用 error 级可见。
         logError_ACU('[提示词模板] 运行时 Agent 正文世界书绿灯过滤失败，未放行条目可能残留在本轮提示词中:', e);
       }
     }
@@ -244,6 +267,7 @@ export {
       processedContent = replaceCalcVariables_ACU(processedContent);
       processedContent = replaceMaxVariables_ACU(processedContent);
       processedContent = replaceMinVariables_ACU(processedContent);
+      // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
       processedContent = replaceDbSqlVariables(processedContent);
       processedContent = parseIfBlockRecursive_ACU(processedContent, context, 0);
       return processedContent;

@@ -1,3 +1,7 @@
+/**
+ * presentation/bootstrap/api-groups/sql-api.ts
+ * 原生 SQL 对外 API — executeSqlQuery / executeSqlMutation / executeSql
+ */
 
 import { refreshMergedDataAndNotifyWithUI_ACU } from '../../components/pipeline-ui-helpers';
 import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../../../service/runtime/state-manager';
@@ -22,6 +26,8 @@ type SqlMutationOptions_ACU = {
     targetSheetKeys: string[] | null;
     updateGroupKeys: string[] | null;
     trackingSheetKeys: string[] | null | undefined;
+    // fix7 opt-in：仅调用方显式传 strictDml === true 时启用 DML 白名单（INSERT/REPLACE/UPDATE/DELETE）。
+    // 缺省为 false——既定公开面（不设白名单）行为零变化。
     strictDml: boolean;
 };
 
@@ -66,6 +72,10 @@ export const RUNTIME_GATED_SQL_READ_METHODS_ACU = [
     'queryTableRows',
 ] as const;
 
+/**
+ * 全局 SQL 读取能力只在 SQLite runtime 完整发布后可见。
+ * 使用 getter 而不是启动时复制函数，确保聊天切换、重载期间会重新隐藏，ready 后自动恢复。
+ */
 export function installRuntimeGatedSqlReadApi_ACU(
     target: Record<string, any>,
     sqlApi: Record<string, Function>,
@@ -171,6 +181,7 @@ function parseSqlArgs_ACU(sqlOrOptions: any, params?: any, options?: any, method
             optionSource?.trackingSheetKeys,
             optionSource?.trackingKeys,
         ), methodName, 'trackingSheetKeys'),
+        // fix7 opt-in：只有显式 === true 才视为启用；缺省/其它值一律 false，公开面不变。
         strictDml: optionSource?.strictDml === true,
     };
 }
@@ -397,6 +408,13 @@ function withInferredRawSqlTargets_ACU<T extends ParsedSqlArgs_ACU>(args: T): T 
     };
 }
 
+/**
+ * fix7 opt-in DML 白名单（仅 strictDml === true 时启用）：与 AI 填表路径
+ * （sql-table-service assertNoHiddenPhysicalColumnMutations_ACU）同一组动词白名单
+ * ——INSERT / REPLACE / UPDATE / DELETE，禁 CREATE、ALTER、DROP、事务、查询等。
+ * 既定公开面不变：默认（不传 strictDml）不做该检查，历史行为零变化。
+ * 判词取自去注释/去字符串字面量后的首个 token，字符串与注释无法伪装成语句头。
+ */
 const STRICT_DML_ALLOWED_ACTIONS_ACU: ReadonlySet<string> = new Set(['INSERT', 'REPLACE', 'UPDATE', 'DELETE']);
 
 function assertStrictDmlWhitelist_ACU(sql: string, methodName: string): void {
@@ -416,6 +434,10 @@ function buildRawSqlWriteSet_ACU(options: SqlMutationOptions_ACU): TableWriteCon
         : [{ kind: 'all' as const }];
 }
 
+/**
+ * 对外只读 SQL API 仍是同步契约，不能在这里异步 hydrate 并返回半初始化数据库。
+ * 因此只接受已完整发布的 runtime；调用者可显式走重载/诊断入口恢复。
+ */
 function resolveReadSqlForCurrentData_ACU(sql: string): ReadQueryResolveResult_ACU {
     return resolveCurrentRuntimeReadSql_ACU(sql);
 }
@@ -530,6 +552,7 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
         executeSqlMutation: async function(sqlOrOptions: any, params?: any, options?: any): Promise<PublicSqlMutationResult_ACU> {
             try {
                 const args = withInferredRawSqlTargets_ACU(parseSqlArgs_ACU(sqlOrOptions, params, options, 'executeSqlMutation'));
+                // fix7 opt-in：仅 strictDml === true 时收紧到 DML 白名单；缺省（不传）行为零变化。
                 if (args.strictDml === true) assertStrictDmlWhitelist_ACU(args.sql, 'executeSqlMutation');
                 const writeSet = buildRawSqlWriteSet_ACU(args);
                 const commitResult = await runSqliteRuntimeMutationCommit_ACU<null>({
@@ -556,6 +579,8 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     await refreshMergedDataAndNotifyWithUI_ACU({ skipNotify: false });
                     logDebug_ACU('executeSqlMutation: refreshed merged data after raw SQL mutation.');
                 }
+                // 公开面只投影 changes/errors：mutationResult 上的内部复用通道（syncedView）
+                // 属 provider 视图对象，不得进入对外响应结构。
                 const publicMutation = {
                     changes: commitResult.mutationResult.changes,
                     errors: commitResult.mutationResult.errors,
@@ -576,6 +601,7 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                 if (args.params && args.params.length > 0) {
                     throw new Error('executeSqlBatch: params are not supported for batch SQL. Use literal multi-statement SQL or executeSqlMutation for one parameterized statement.');
                 }
+                // fix7 opt-in：与运行时实际执行的语句清单同源（同 <!-- --> 清洗 + splitSqlStatements）。
                 if (args.strictDml === true) assertStrictDmlWhitelist_ACU(String(args.sql || '').replace(/<!--|-->/g, ''), 'executeSqlBatch');
                 const writeSet = buildRawSqlWriteSet_ACU(args);
                 const commitResult = await runTableUpdateCommit_ACU<PublicSqlBatchResult_ACU>({
@@ -600,6 +626,7 @@ export function createSqlApi(ctx: ApiGroupContext): Record<string, Function> {
                     );
                     const batchResult = typeof provider.applyEditsBatch === 'function'
                         ? provider.applyEditsBatch(runtimeStatements, 'raw_sql_api')
+                        // 保留语句边界，避免可选 batch 能力缺失时将多条 SQL 拼成非法单句。
                         : provider.applyEdits(runtimeStatements.join(';\n'), 'raw_sql_api');
                     if (!batchResult.success) {
                         return { success: false, error: batchResult.error || 'executeSqlBatch failed' };

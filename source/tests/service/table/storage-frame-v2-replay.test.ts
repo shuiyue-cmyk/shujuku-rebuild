@@ -381,6 +381,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     ]);
   });
 
+  // 回放对已存储语句再分句；带参数的语句若被（注释里的分号）切成多条，后续参数全部错位。
   function chatWithSqlSheetBatch(statements: string[], params: any[][]) {
     return [{
       is_user: false,
@@ -1051,6 +1052,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
         content: [['row_id', 'name'], ['1', '初始名']],
         sourceData: {
           ddl: 'CREATE TABLE protagonist_info (row_id INTEGER PRIMARY KEY, name TEXT NOT NULL);',
+          // resetCurrentChatTableStateFromTemplate_ACU 保留被稳定 key 替换的 transport identity。
           tableAliases: ['sheet_DpKcVGqg', 'legacy_protagonist_uid', '主角信息'],
         },
         updateConfig: {},
@@ -1504,6 +1506,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const removed = await loadTableStateFromFramesV2_ACU(makeChat([' ', '不会保留']), '');
     expect(removed?.sheet_0.content).toEqual([['row_id', 'name']]);
 
+    // 严格路径拒绝身份漂移，但读取降级链按 spv7.9 宽松语义以 rowId 为准归一（读永不 fail-closed）。
     const tolerated = await loadTableStateFromFramesV2_ACU(makeChat(['2', '冲突身份']), '');
     expect(tolerated?.sheet_0.content).toEqual([['row_id', 'name'], ['1', '冲突身份']]);
   });
@@ -1644,6 +1647,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   });
 
   it('阶段 B1：DML → legacy meta_update(name/tableAliases) → DML：warm 与 cold 结果一致且发生失效', async () => {
+    // 场景：legacy patches 中 meta_update 修改 sheet.name 与 sourceData.tableAliases
+    // （身份证据变化），后续 sql_sheet_batch 必须用新身份重绑，否则旧 registry 会
+    // 错误映射并写错表。
     const makeChat = () => [{
       is_user: false,
       TavernDB_ACU_IsolatedData: {
@@ -1696,9 +1702,11 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const cold = await loadTableStateFromFramesV2Detailed_ACU(makeChat(), '',
       { updateRuntimeState: false, enableAliasContext: false });
 
+    // canonical 数据一致（meta_update 后新表名/别名生效，后续 SQL 命中新身份）。
     expect(warm?.data).toEqual(cold?.data);
     expect(warm?.data.sheet_0.name).toBe('新名称');
     expect(warm?.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '旧名SQL']]);
+    // legacy patches 身份变更触发失效：warm 计数一次（enabled 路径）。
     expect(warm?.metrics?.aliasInvalidateCount).toBeGreaterThanOrEqual(1);
     expect(cold?.metrics?.aliasInvalidateCount).toBeGreaterThanOrEqual(1);
   });
@@ -1814,6 +1822,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
 
     expect(warm?.data).toEqual(cold?.data);
     expect(warm?.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑'], ['2', '改名药水'], ['3', '数据行SQL']]);
+    // row_upsert/row_delete 不改身份：aliasInvalidateCount 不因数据 patch 递增。
     expect(warm?.metrics?.aliasInvalidateCount).toBe(0);
     expect(cold?.metrics?.aliasInvalidateCount).toBe(0);
   });
@@ -2047,6 +2056,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     conflictingOperation.tableName = 'inventory';
     conflictingOperation.statements = ["INSERT INTO inventory (row_id, name) VALUES (2, '不得误写到其他 Sheet')"];
 
+    // 读取主路径不再 fail-closed：降级链按 spv7.9 历史表名别名语义回放，
+    // 这条增量落到占用该历史表名的 sheet_0（忠实还原写入时代的可见结果）。
     const conflictTolerated = await loadTableStateFromFramesV2Detailed_ACU(chatWithConflictingHistoricalTableName, '', {
       updateRuntimeState: false,
     });
@@ -2056,6 +2067,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       ['1', '铁剑'],
       ['2', '不得误写到其他 Sheet'],
     ]);
+    // 写路径校验探针（compatibilityMode:'disabled'）不进入降级链：无临时补锚时
+    // sheet_global 不在 state 中，严格路径经历史别名回退解析（既有行为），
+    // 结果绝不带 compat_tolerant_replay 基。
     const disabledProbe = await loadTableStateFromFramesV2Detailed_ACU(chatWithConflictingHistoricalTableName, '', {
       updateRuntimeState: false,
       compatibilityMode: 'disabled',
@@ -2219,18 +2233,22 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       },
     }];
 
+    // 读取主路径不再 fail-closed：严格路径的 audit gate 失败后，降级链按
+    // spv7.9 兼容语义读出数据（行身份重编号），越界尾格保留。
     const result = await loadTableStateFromFramesV2_ACU(chat, '', { updateRuntimeState: false });
     expect(result?.sheet_0.content).toEqual([
       ['row_id', 'name'],
       ['1', '铁剑'],
       ['2', '不会进入诊断的业务值', '不可确定的额外列'],
     ]);
+    // 严格路径的脱敏审计诊断仍然输出（可定位、不含业务值）。
     const diagnostic = mockLogWarn.mock.calls.map(([message]) => String(message)).find(message => message.includes('gate=audit_gate'));
     expect(diagnostic).toContain('upgrade_duplicate_row_id:1');
     expect(diagnostic).toContain('upgrade_overflow_cells:1');
     expect(diagnostic).toContain('导出原始 frame 后在数据管理执行 V2 恢复');
     expect(diagnostic).not.toContain('不会进入诊断的业务值');
     expect(diagnostic).not.toContain('不可确定的额外列');
+    // 写路径校验探针（compatibilityMode:'disabled'）维持严格失败信号。
     await expect(loadTableStateFromFramesV2_ACU(chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' }))
       .rejects.toThrow(/gate=audit_gate.*upgrade_overflow_cells:1.*upgrade_overflow_cells@sheet_0#2/);
   });
@@ -2372,6 +2390,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
 
     const result = await loadTableStateFromFramesV2_ACU(chat, '', { updateRuntimeState: false });
 
+    // 业务行必须保留，并获得不与既有 ID 冲突的稳定身份。
     const rows = result!.sheet_0.content.slice(1);
     expect(rows).toHaveLength(checkpointData.sheet_0.content.length - 1);
     const restored = rows.find((row: any[]) => row[1] === '无身份行');
@@ -2380,8 +2399,10 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const rowIds = rows.map((row: any[]) => String(row[0]));
     expect(new Set(rowIds).size).toBe(rowIds.length);
 
+    // 只读回放不得改写持久化 frame。
     expect(chat).toEqual(before);
 
+    // 幂等：同一输入重复回放结果一致。
     const again = await loadTableStateFromFramesV2_ACU(chat, '', { updateRuntimeState: false });
     expect(again).toEqual(result);
   });
@@ -3379,12 +3400,15 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const chat = [
       { is_user: false },
       { is_user: true },
+      // 工具楼（is_system + role:'tool'）不算 AI 楼 ⇒ 挂帧那楼是第 2 个 AI 楼
       { role: 'tool', is_system: true, is_user: false, mes: '搜索结果', tool_call_id: 'call_1' },
       framedMessage,
     ];
 
     try {
       const summary = collectScheduleSummaryFromFramesV2_ACU(chat, '');
+      // 编号若按原始「非 user」计数会得 3，与调度侧宽档总数口径不符
+      // ⇒ effectiveUnrecordedFloors 被压到 0 以下 ⇒ 自动填表判定长期不成立。
       expect(summary.sheet_new).toEqual({ lastFilledAiFloor: 2, lastChangedAiFloor: 2 });
     } finally {
       _set_independentTableStates_ACU(previousIndependentStates);
@@ -3491,6 +3515,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(summary.sheet_new).toEqual({ lastFilledAiFloor: 1, lastChangedAiFloor: 1 });
   });
   it('导入恢复帧的 filled 事件烘焙前沿时不得超过声明覆盖楼层（P2a）', () => {
+    // 快照覆盖楼层 1，恢复帧落在楼层 2：烘焙出的 lastFilledAiFloor 必须是 1。
+    // 否则后续 checkpoint 把 2 存进 scheduleSummary，声明丢失后 history 永久误报前沿，
+    // 追平跳过从未填过的楼层（上游 c0237dae 同类问题；本仓用 restoreUpToAiFloor 做同一载体）。
     const rootData = makeCheckpointData();
     const chat = [
       { is_user: true },
@@ -3532,6 +3559,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(summary.sheet_0?.lastFilledAiFloor, '导入帧烘焙前沿必须钳制到声明值 1').toBe(1);
   });
   it('同帧真实 entry 与降级 entry 共存时顺序不得影响前沿（P2d，取 max 与 history 同口径）', () => {
+    // history 侧是跨证据 max()（table-history），烘焙侧若用覆盖+钳制，
+    // 「真实在先、降级在后」会把刚写的前沿拉下来，与 history 读数分叉。
+    // 两种顺序都必须得 2。
     const rootData = makeCheckpointData();
     const realEntry = {
       seq: 1, entryId: 'real-fill', createdAt: 1, source: 'system',
@@ -3586,6 +3616,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     ).toBe(2);
   });
   it('降级 entry 自带的覆盖声明同样钳制烘焙前沿（P2c）', () => {
+    // 边界轮转时降级 entry 会带着原 full checkpoint 的覆盖声明（chat-service 保留），
+    // 烘焙时同样不得超过它。
     const rootData = makeCheckpointData();
     const chat = [
       { is_user: true },
@@ -3631,6 +3663,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   });
   it('rebase 分片在 afterSeq 之后整表替换既有表结构（E3：前置日志先应用）', async () => {
     const rootData = makeCheckpointData();
+    // 边界楼层已有 AI 填表日志（seq=1 追加一行），随后 rebase 在 afterSeq=1 之后整表替换为新结构。
     const rebasedSheet = {
       uid: 'inventory', name: 'inventory',
       content: [['row_id', 'name', 'quality'], ['1', '铁剑', ''], ['2', '木剑', '']],
@@ -3663,6 +3696,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const result = await loadTableStateFromFramesV2_ACU(chat, '');
     const summary = collectScheduleSummaryFromFramesV2_ACU(chat, '');
 
+    // rebase 在 seq=1 日志之后生效：新结构（含 quality 列）+ 两行数据都在。
     expect(result?.sheet_0.content).toEqual([['row_id', 'name', 'quality'], ['1', '铁剑', ''], ['2', '木剑', '']]);
     expect(summary.sheet_0).toEqual({ lastFilledAiFloor: 1, lastChangedAiFloor: 1 });
   });
@@ -3706,6 +3740,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
 
   it('sheet_reveal 分片在 afterSeq 之后整表恢复被隐藏的表（恢复离开时数据）', async () => {
     const rootData = makeCheckpointData();
+    // 根 checkpoint 中不含 sheet_revived（已隐藏）；reveal 分片将其带数据整表恢复。
     const revivedSheet = {
       uid: 'revived', name: '重要NPC表',
       content: [['row_id', 'value'], ['1', '离开时的数据']],
@@ -3742,6 +3777,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
 
   it('sheet_hide 分片在 afterSeq 之后从 replay state 移除该表可见性（数据不参与 active state）', async () => {
     const rootData = makeCheckpointData();
+    // 根 checkpoint 含 sheet_0；hide 分片在 afterSeq=0 之后将其从 active state 移除。
     const chat = [{
       is_user: false,
       TavernDB_ACU_IsolatedData: {
@@ -3771,6 +3807,10 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   });
 
   it('hide 的 afterSeq 晚于同 frame 日志时，先执行针对该表的 operation 再隐藏（切回原模板不再崩溃）', async () => {
+    // 复现真实场景：多表模板下 sheet_extra 已存在于 active state（已被一键补齐填过），
+    // 同 frame 仍有 seq=1 的 sql_sheet_batch 写该表；随后切回默认模板写入 hide。
+    // perSheetCheckpoints 是按 sheetKey 唯一的 map，hide 会覆盖先前的 introduction，
+    // 所以存档里只剩 hide 一条。hide 必须晚于 seq=1 生效，否则表被提前删 → no such table。
     const rootData = makeCheckpointData();
     rootData.sheet_extra = {
       uid: 'extra',
@@ -3788,6 +3828,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
             version: 2,
             checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: rootData },
             perSheetCheckpoints: {
+              // 修复后的值：afterSeq = lastLogSeq + 1 = 2，使 hide 晚于 seq=1 生效。
               sheet_extra: {
                 kind: 'sheet_full', createdAt: 4, reason: 'schema_change', sheetKey: 'sheet_extra',
                 data: rootData.sheet_extra,
@@ -3818,13 +3859,16 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       },
     }] as any[];
 
+    // 不报错（afterSeq=0 的旧行为会抛 no such table），且最终该表被隐藏。
     const result = await loadTableStateFromFramesV2_ACU(chat, '');
     expect(result).not.toBeNull();
     expect(result && Object.prototype.hasOwnProperty.call(result, 'sheet_extra')).toBe(false);
+    // 原有表不受影响。
     expect(result?.sheet_0?.content).toEqual([['row_id', 'name'], ['1', '铁剑']]);
   });
 
   it('hide 的 afterSeq 早于同 frame 日志时复现旧 bug（回归护栏）', async () => {
+    // 锁住因果：afterSeq=0 会让 hide 抢在 seq=1 之前删表，导致 operation 撞上 no such table。
     const rootData = makeCheckpointData();
     rootData.sheet_extra = {
       uid: 'extra',
@@ -3887,6 +3931,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(repaired?.compatibilityRepairs).toEqual([
       expect.objectContaining({ kind: 'temporary_sheet_anchor', sheetKey: 'sheet_extra', seq: 1, operationIndex: 0 }),
     ]);
+    // hide 已在 operation 前生效；后续明确 sql_sheet_batch 是新的写入事实，因此补锚后的表保持 active。
+    // 若业务仍要求最终隐藏，必须存在 operation 之后的 hide timeline，不能让已消费的 hide 再次生效。
     expect(repaired?.data.sheet_extra.content).toEqual([['row_id', 'rule_name'], ['1', '六维属性']]);
     expect(repaired?.requiresCheckpointConvergence).toBe(true);
   });
@@ -4136,6 +4182,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     const rowIds = rows.map((row: any[]) => String(row[0]));
     expect(new Set(rowIds).size).toBe(rowIds.length);
 
+    // operation 载荷本身不得被就地改写。
     expect(legacyData).toEqual(legacyDataBefore);
   });
 
@@ -4180,6 +4227,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   it('data_replace 空 row_id 补 ID 后，后续 row_upsert 仍按既有身份命中原行', async () => {
     const state = makeCheckpointData();
     const legacyData = makeCheckpointData();
+    // '1' 已被占用；无身份行补 ID 时不得抢占既有身份。
     legacyData.sheet_0.content = [['row_id', 'name'], ['1', '原有行'], ['', '无身份行']];
 
     await applyTableOperationV2_ACU(state, {
@@ -4193,6 +4241,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       .find((row: any[]) => row[1] === '无身份行');
     expect(String(synthesized![0])).not.toBe('1');
 
+    // 后续 operation 引用 '1' 必须仍然命中原有行，而不是被合成 ID 顶掉。
     await applyTableOperationV2_ACU(state, {
       kind: 'row_upsert',
       sheetKey: 'sheet_0',
@@ -4221,6 +4270,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(state.sheet_0.content[0][0]).toBe('row_id');
     const rows = state.sheet_0.content.slice(1);
     expect(rows).toHaveLength(2);
+    // 业务列不得因表头改名而错位。
     expect(rows.map((row: any[]) => row[1])).toEqual(['铁剑', '药水']);
     expect(String(rows[1][0]).trim()).not.toBe('');
   });
@@ -4228,6 +4278,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   it('data_replace 完全缺失身份列时前插 row_id 且保留全部业务单元格', async () => {
     const state = makeCheckpointData();
     const legacyData = makeCheckpointData();
+    // header-chinese.json 同型：旧数据没有身份列概念。
     legacyData.sheet_0.content = [['名称', '数量'], ['铁剑', 1], ['药水', 2]];
 
     await applyTableOperationV2_ACU(state, {
@@ -4239,6 +4290,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(state.sheet_0.content[0]).toEqual(['row_id', '名称', '数量']);
     const rows = state.sheet_0.content.slice(1);
     expect(rows).toHaveLength(2);
+    // 每行业务值整体右移一列，不得丢失或截断。
     expect(rows.map((row: any[]) => row.slice(1))).toEqual([['铁剑', 1], ['药水', 2]]);
     const rowIds = rows.map((row: any[]) => String(row[0]));
     expect(rowIds.every(rowId => rowId.trim() !== '')).toBe(true);
@@ -4285,6 +4337,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       reason: 'system',
     } as any, loadedRuntime as any);
 
+    // materialize：SQLite 导出 → state，随后 dispose，runtime 标记未加载。
+    // JS-native 提交不再 hydrate candidate，因此这里不重建 Database。
     expect(oldDispose).toHaveBeenCalledTimes(1);
     expect(loadedRuntime.loaded).toBe(false);
     expect(loadedRuntime.mode).toBe('js_materialized');
@@ -4308,6 +4362,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新行'],
     } as any, loadedRuntime as any)).rejects.toThrow('导出中途失败');
 
+    // 导出失败：state 未被替换，runtime 仍保持 SQLite 权威（loaded/mode 不变），
+    // 且不 dispose（导出失败不应破坏可重试的 SQLite 权威状态）。
     expect(state).toEqual(original);
     expect(loadedRuntime.loaded).toBe(true);
     expect(loadedRuntime.mode).toBe('sqlite_loaded');
@@ -4329,6 +4385,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
       syncBridge: { loadFromTableData, exportToTableData },
     };
 
+    // 第一段：SQL hydrate 一次
     await applyTableOperationV2_ACU(state, {
       kind: 'sql_batch',
       statements: ["UPDATE inventory SET name = '钢剑' WHERE row_id = 1"],
@@ -4337,15 +4394,17 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(loadFromTableData).toHaveBeenCalledTimes(1);
     expect(loadedRuntime.mode).toBe('sqlite_loaded');
 
+    // 第二段：JS-native 操作先 materialize（导出 + dispose），不再 hydrate
     await applyTableOperationV2_ACU(state, {
       kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '2', cells: ['2', '新行'],
     } as any, loadedRuntime as any);
     expect(exportToTableData).toHaveBeenCalledTimes(1);
     expect(dispose).toHaveBeenCalledTimes(1);
-    expect(init).toHaveBeenCalledTimes(1);
+    expect(init).toHaveBeenCalledTimes(1); // 不重建 Database
     expect(loadedRuntime.loaded).toBe(false);
     expect(loadedRuntime.mode).toBe('js_materialized');
 
+    // 第三段：回到 SQL 再次 hydrate（第二次）
     await applyTableOperationV2_ACU(state, {
       kind: 'sql_batch',
       statements: ["UPDATE inventory SET name = '木剑' WHERE row_id = 1"],
@@ -4354,6 +4413,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     expect(loadFromTableData).toHaveBeenCalledTimes(2);
     expect(loadedRuntime.mode).toBe('sqlite_loaded');
 
+    // 峰值不变量：任意时刻最多一个活跃 Database（dispose 后 init，不叠加）
     expect(dispose).toHaveBeenCalledTimes(1);
   });
 
@@ -4384,9 +4444,11 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     }];
 
     try {
+      // 读取降级链（Tier-1）按 spv7.9 语义 Object.assign 应用 legacy ddl，数据可读。
       const result = await loadTableStateFromFramesV2_ACU(chat, '');
       expect(result?.sheet_0.sourceData.ddl).toBe('CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, name TEXT, unsafe TEXT);');
       expect(result?.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑']]);
+      // 原始 checkpoint 对象不被回放修改（回放全程在深拷贝副本上进行）。
       expect(checkpointData.sheet_0.sourceData.ddl).toBe('CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, name TEXT);');
     } finally {
       _set_independentTableStates_ACU(previousIndependentStates);
@@ -4515,12 +4577,14 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     }];
 
     try {
+      // 读取降级链（Tier-1）按 spv7.9 语义跳过未知/畸形 operation，checkpoint 历史照常可读。
       for (const operation of [{ kind: 'future_unknown_operation' }, null, {}]) {
         const result = await loadTableStateFromFramesV2_ACU(makeChat(operation), '');
         expect(result?.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑']]);
       }
       expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('跳过未知 operation kind: future_unknown_operation'));
       expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('跳过缺少有效 kind 的 operation'));
+      // 原始 checkpoint 对象不被回放修改。
       expect(checkpointData.sheet_0.content).toEqual([['row_id', 'name'], ['1', '铁剑']]);
     } finally {
       _set_independentTableStates_ACU(previousIndependentStates);
@@ -4529,6 +4593,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
 
 
   it('V1: 唯一历史英文 SQL 跨改名回放，映射到改名后的当前物理名', async () => {
+    // 显示名决定当前物理名（背包物品表 -> beibaowupinbiao），DDL 英文名 inventory 仍唯一，
+    // 历史 SQL 用英文名 inventory 写入，replay 必须把它重绑到改名后的当前物理名。
     const data = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -4561,6 +4627,8 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   });
 
   it('V2: 当前拼音物理名 SQL 回放定位到正确 sheet，不因英文名冲突污染', async () => {
+    // 两个 sheet 共用英文名 shared_legacy（冲突），但物理名各自唯一（甲表->jiabiao，乙表->yibiao）。
+    // 历史 SQL 用物理名 jiabiao 写入，必须只落到 sheet_0，不得被英文名冲突污染或误路由。
     const data = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -4587,6 +4655,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
             logEntries: [{
               seq: 1, entryId: 'v2-physical-replay', createdAt: 2, source: 'manual_crud', targetMessageIndex: 0, aiFloor: 1,
               filledSheetKeys: [], changedSheetKeys: ['sheet_0'], groupKeys: [],
+              // 物理名 jiabiao 必须正确定位到 sheet_0，即使 shared_legacy 冲突也不受影响。
               operations: [{ kind: 'sql_batch', statements: ["UPDATE jiabiao SET note = '甲更新' WHERE row_id = 1"] }],
             }],
           },
@@ -4600,6 +4669,9 @@ describe('loadTableStateFromFramesV2_ACU', () => {
   });
 
   it('V3: 带稳定 sheetKey 的 sql_sheet_batch 可跨改名回放', async () => {
+    // sql_sheet_batch 带 sheetKey=sheet_0 与历史 tableName=obsolete_legacy；
+    // 当前物理名由显示名决定（背包物品表 -> beibaowupinbiao），与历史物理名不同，
+    // 但稳定 sheetKey 必须保证这条历史增量正确落到 sheet_0。
     const data = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -5122,6 +5194,7 @@ describe('SPv7.9 duplicate row_id transition checkpoint', () => {
 
       const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
 
+      // 首次加载即返回兼容结果（重编号后与将来固化根一致），固化异步进行。
       expect(replay?.baseKind).toBe('compat_tolerant_replay');
       expect(replay?.data.sheet_0.content).toEqual([
         ['row_id', 'name'],
@@ -5139,6 +5212,7 @@ describe('SPv7.9 duplicate row_id transition checkpoint', () => {
       }));
       expect(saveChat).toHaveBeenCalledTimes(1);
 
+      // 固化后二次加载走过渡根严格快路径，数据与首次返回完全一致。
       const second = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
       expect(second?.baseKind).toBe('compat_transition_checkpoint');
       expect(second?.data.sheet_0.content).toEqual(replay?.data.sheet_0.content);
@@ -5185,7 +5259,7 @@ describe('SPv7.9 duplicate row_id transition checkpoint', () => {
       }, async () => { await holderGate; });
       const fixation = createCompatTransitionCheckpointFromTolerantReplay_ACU(chat, '');
       await new Promise((resolve) => setTimeout(resolve, 30));
-      chat.splice(0, 0, { is_user: false, mes: '插入的楼层' });
+      chat.splice(0, 0, { is_user: false, mes: '插入的楼层' }); // 等锁期间在前面插了一层，楼层号整体后移
       releaseHolder();
       await holder;
       expect(await fixation).toBe(false);
@@ -5230,6 +5304,8 @@ describe('SPv7.9 duplicate row_id transition checkpoint', () => {
       const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
 
       expect(replay?.baseKind).toBe('compat_tolerant_replay');
+      // 两个 1 在 DELETE WHERE row_id = 1 里被删，幸存者是 INSERT 的 2；
+      // 去重保留既有 id（上游同断言），重编号会把它错写成 1。
       expect(replay?.data.sheet_0.content).toEqual([
         ['row_id', 'name'],
         ['2', '非 SQL 后缀'],
@@ -5247,6 +5323,16 @@ describe('SPv7.9 duplicate row_id transition checkpoint', () => {
 });
 
 describe('compat 过渡根行身份保持（判别复现，只写测试、不改生产）', () => {
+  /**
+   * 判别目标：`reindexSpv79TransitionState_ACU` 无条件全表重编号（1..N），
+   * 而兼容过渡根可能落在聊天中段、其后仍有严格增量按原 row_id 引用行
+   * （`UPDATE ... WHERE row_id = 7`）。上游终态 `dedupeCompatTransitionRowIdentities_ACU`
+   * 只修空/冲突 id、保留既有 row_id；我方两处复用（回放返回 :2780、固化 :3322）
+   * 若把 5/7 改成 1/2，后续增量会落空或落到别的行。
+   *
+   * 构造：full 基底稀疏 id [5,7] + 一条严格必抛、宽容跳过的未知 kind，
+   * 强制走 Tier-1 兼容路径。本用例按需求断言（修好才绿），当前应取红。
+   */
   it('稀疏 row_id 经兼容固化后必须保留，根之后的增量按原 id 落到同一行', async () => {
     const checkpointData = makeCheckpointData();
     checkpointData.sheet_0.content = [
@@ -5276,17 +5362,20 @@ describe('compat 过渡根行身份保持（判别复现，只写测试、不改
       _set_SillyTavern_API_ACU({ chat, saveChat: vi.fn(async () => undefined) } as any);
 
       const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
+      // 先确认确实走了兼容路径，否则判别前提不成立。
       expect(replay?.baseKind).toBe('compat_tolerant_replay');
 
       await flushPendingCompatTransitionFixations_ACU();
       const root = (chat[0] as any).TavernDB_ACU_IsolatedData[''].compatTransitionCheckpoint;
       expect(root, '兼容过渡根应已固化').toBeDefined();
+      // 判别点：无冲突的稀疏 id 必须原样保留；当前 reindex 会写成 1/2。
       expect(root.data.sheet_0.content).toEqual([
         ['row_id', 'name'],
         ['5', '旧剑'],
         ['7', '旧盾'],
       ]);
 
+      // 影响面：根之后的新增量按原 row_id 引用，必须落到同一行。
       (chat as any[]).push({
         is_user: false,
         TavernDB_ACU_IsolatedData: {
@@ -5307,6 +5396,7 @@ describe('compat 过渡根行身份保持（判别复现，只写测试、不改
         },
       });
       const second = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
+      // 根之后的新增量走根起算的严格快路径（非宽容），否则「落到同一行」无从谈起。
       expect(second?.baseKind).toBe('compat_transition_checkpoint');
       expect(second?.data.sheet_0.content).toEqual([
         ['row_id', 'name'],
@@ -5500,6 +5590,8 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
   });
 
   it('full checkpoint 起算点：更早帧留下的 active 痕迹被该快照清扫（与 replay 基线一致）', () => {
+    // replay 以最后一个 full checkpoint 为基底，帧 0 的 per-sheet checkpoint 根本不参与回放。
+    // lifecycle 若仍累积它，会产出「active 但基线不含该表」的自相矛盾结论。
     const stale = makeSheet('sheet_stale', [['1', '旧模板数据']]);
     const kept = makeSheet('sheet_kept', [['1', 'x']]);
     const chat = makeChat([
@@ -5549,6 +5641,8 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
   });
 
   it('full checkpoint 起算点：基底之前的 hide 证据必须保留（compaction 迁移隐藏表依赖）', () => {
+    // hide 的表按设计不出现在 full checkpoint.data 中，其数据唯一存放处是 hide checkpoint。
+    // 起算点清扫不得把这份 restoreSourceData 一起丢弃，否则边界 checkpoint 写入会失败。
     const hidden = makeSheet('sheet_hidden', [['1', '离开数据']]);
     const kept = makeSheet('sheet_kept', [['1', 'x']]);
     const chat = makeChat([
@@ -5572,6 +5666,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(projection.activeSheetKeys).toEqual(['sheet_kept']);
     expect(projection.hiddenSheetKeys).toEqual(['sheet_hidden']);
     expect(projection.statusBySheetKey.sheet_hidden.restoreSourceData?.content).toEqual(hidden.content);
+    // 休眠溯源：基底前回收的 hide 证据同样附带 createdAt。
     expect(projection.statusBySheetKey.sheet_hidden.lastTimelineCreatedAt).toBe(2);
   });
 
@@ -5645,12 +5740,16 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       tableAliasBuildCount: 1,
       columnAliasBuildCount: 1,
       aliasInvalidateCount: 0,
+      // 单条 sql operation：表/列 registry 均为冷构建，无命中。
       aliasCacheHitCount: 0,
       sqliteHydrateCount: 1,
       sqliteMaterializeCount: 1,
+      // 未传 evidence：既不命中复用，也不计入失配。
       replayReuseCount: 0,
       replayReuseFallbackCount: 0,
+      // 未并发：in-flight 去重未命中。
       replayShareCount: 0,
+      // 未传 yieldBudgetMs：不让出事件循环。
       yieldCount: 0,
     });
   });
@@ -5697,7 +5796,9 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       sqliteMaterializeCount: 0,
       replayReuseCount: 0,
       replayReuseFallbackCount: 0,
+      // 未并发：in-flight 去重未命中。
       replayShareCount: 0,
+      // 未传 yieldBudgetMs：不让出事件循环。
       yieldCount: 0,
     });
   });
@@ -5706,6 +5807,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
   it('阶段 A 基线：17 表/62 帧/约 660 operation 长历史下 alias registry 近似逐 operation 构建', async () => {
     const { chat, totalSqlOperations, frameCount, totalOperations } = buildLongHistoryFixture_ACU();
 
+    // 阶段 B2：alias context 默认开启；冷基线必须显式关闭，保持逐 operation 构建语义。
     const detailed = await loadTableStateFromFramesV2Detailed_ACU(chat, '',
       { updateRuntimeState: false, enableAliasContext: false });
 
@@ -5716,9 +5818,15 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(m.operationCount).toBe(totalOperations);
     expect(m.sqlOperationCount).toBe(totalSqlOperations);
 
+    // 基线裁决：当前实现每个 sql_sheet_batch 都重建表/列 alias registry，
+    // 因此 tableAliasBuildCount / columnAliasBuildCount 约等于 sql operation 数，
+    // 而非每个 state epoch 一次。该断言是阶段 B 的对照基线。
     expect(m.tableAliasBuildCount).toBeGreaterThanOrEqual(totalSqlOperations);
     expect(m.columnAliasBuildCount).toBe(totalSqlOperations);
+    // 每帧末尾 data_replace 触发结构失效：aliasInvalidateCount 应等于非首帧数。
     expect(m.aliasInvalidateCount).toBe(frameCount - 1);
+    // 连续 SQL 段跨 data_replace 时 runtime 反复 hydrate/materialize：
+    // 每帧 row_upsert 与 data_replace 之间各 materialize 一次（2 次/帧，非首帧）。
     expect(m.sqliteHydrateCount).toBeGreaterThanOrEqual(frameCount - 1);
     expect(m.sqliteMaterializeCount).toBe((frameCount - 1) * 2);
   });
@@ -5747,12 +5855,20 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     const coldM = cold!.metrics!;
     const warmM = warm!.metrics!;
 
+    // 基线：每个 sql_sheet_batch 都重建表/列 registry（≥ sql operation 数）。
     expect(coldM.tableAliasBuildCount).toBeGreaterThanOrEqual(totalSqlOperations);
     expect(coldM.columnAliasBuildCount).toBe(totalSqlOperations);
 
+    // 优化（阶段 B）：每帧仅第一个 sql_sheet_batch 冷构建（其后 DML 命中缓存），
+    // data_replace 使 epoch 递增一次 → 表 registry 构建次数 = 非首帧数。
     expect(warmM.tableAliasBuildCount).toBe(frameCount - 1);
+    // 优化（阶段 D）：列 registry 按 physicalName 惰性构建，每 epoch 只构建
+    // 被 sql_sheet_batch 命中的表。fixture 每帧 8 张不同表各一条 sql_sheet_batch
+    // （17 表中 8 张被命中，epoch 每帧失效一次），因此列构建次数 = 总 SQL operation 数。
     expect(warmM.columnAliasBuildCount).toBe(totalSqlOperations);
+    // 结构事件计数语义不变（flag 开/关均由失效点计数一次）。
     expect(warmM.aliasInvalidateCount).toBe(frameCount - 1);
+    // SQL 执行次数不受缓存影响，语义等价。
     expect(warmM.sqlOperationCount).toBe(coldM.sqlOperationCount);
     expect(warmM.sqliteHydrateCount).toBe(coldM.sqliteHydrateCount);
     expect(warmM.sqliteMaterializeCount).toBe(coldM.sqliteMaterializeCount);
@@ -5794,6 +5910,8 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
                 kind: 'sql_sheet_batch',
                 sheetKey: 'sheet_a',
                 tableName: 'a',
+                // 结构 SQL（ALTER）不经过表名重绑（mutationTarget 仅识别 DML），
+                // 必须使用当前物理表名直写；DML 的别名重绑不受影响（见下两条）。
                 statements: ['ALTER TABLE sheeta ADD COLUMN extra TEXT'],
                 params: [],
                 reason: 'system',
@@ -5818,9 +5936,12 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     });
     expect(result).not.toBeNull();
     const m = result!.metrics!;
+    // DML#1 冷构建（epoch 0）→ CREATE 强制冷构建 → DML#2 命中 epoch 0 缓存：共 2 次。
     expect(m.tableAliasBuildCount).toBe(2);
     expect(m.columnAliasBuildCount).toBe(2);
     expect(m.sqlOperationCount).toBe(3);
+    // 结构 SQL 是真实 SQLite 执行、JS state 不随之同步（计划第 6 条已知边界），
+    // 本测试只断言构建次数与计数路径，不把 JS state 当 canonical。
   });
 
   it('阶段 E：同 chat 同 boundary 的重复 replay 复用 evidence，且返回深克隆（不共享引用）', async () => {
@@ -5836,6 +5957,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       },
     }]);
 
+    // 首次冷 replay 写入 evidence。
     const evidence = {
       data: null as any, chatIdentity: null as any, isolationKey: '', maxMessageIndex: undefined,
       baseKind: 'full_checkpoint' as const, compatibilityRepairs: null as any, requiresCheckpointConvergence: false, headRevisionDigest: '', createdAt: 0,
@@ -5847,9 +5969,11 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(first?.data.sheet_a.content).toEqual([['row_id', 'value'], ['1', 'x'], ['2', 'y']]);
     expect(evidence.chatIdentity).toBe(chat);
     expect(evidence.baseKind).toBe('full_checkpoint');
+    // 首次传入的是空 evidence（chatIdentity 未绑定）→ 判定失配、走冷回放并计入 fallback。
     expect(first?.metrics?.replayReuseCount).toBe(0);
     expect(first?.metrics?.replayReuseFallbackCount).toBe(1);
 
+    // 第二次同 chat 同 boundary 调用命中复用：内容一致且返回深克隆。
     const second = await loadTableStateFromFramesV2Detailed_ACU(chat, ISOLATION, {
       updateRuntimeState: false,
       replayEvidence: evidence as any,
@@ -5857,6 +5981,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(second?.data.sheet_a.content).toEqual(first?.data.sheet_a.content);
     expect(second?.data).not.toBe(first?.data);
     expect(second?.data.sheet_a).not.toBe(first?.data.sheet_a);
+    // 命中复用：整轮冷回放被跳过，reuse 计数为 1 且 frame/operation 均未再扫描。
     expect(second?.metrics?.replayReuseCount).toBe(1);
     expect(second?.metrics?.replayReuseFallbackCount).toBe(0);
     expect(second?.metrics?.frameCount).toBe(0);
@@ -5875,6 +6000,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       baseKind: 'full_checkpoint' as const, compatibilityRepairs: null as any, requiresCheckpointConvergence: false, headRevisionDigest: '', createdAt: 0,
     };
 
+    // boundary 不同（evidence 未定义 vs 调用 0）→ 不命中，返回真实 replay 结果。
     const result = await loadTableStateFromFramesV2Detailed_ACU(chat, ISOLATION, {
       updateRuntimeState: false,
       maxMessageIndex: 0,
@@ -5885,6 +6011,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(result?.metrics?.replayReuseCount).toBe(0);
     expect(result?.metrics?.replayReuseFallbackCount).toBe(1);
 
+    // chat 引用不同 → 不命中。
     const otherChat = makeChat([{
       frame: { checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { sheet_a: sheet } }, logEntries: [] },
     }]);
@@ -5912,12 +6039,14 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       baseKind: 'full_checkpoint' as const, compatibilityRepairs: null as any, requiresCheckpointConvergence: false,
       headRevisionDigest: 'rev:old', createdAt: 0,
     };
+    // digest 不匹配（chat 实际无 headRevision → digest 空串）→ 不命中，返回真实 replay 结果。
     const result = await loadTableStateFromFramesV2Detailed_ACU(chat, ISOLATION, {
       updateRuntimeState: false,
       replayEvidence: evidence as any,
     });
     expect(result?.data.sheet_a.name).toBe('sheet_a');
     expect(result?.data.sheet_a.name).not.toBe('stale');
+    // digest 失配必须计入 fallback：这是「快路径是否真的在拦截陈旧证据」的唯一可观测信号。
     expect(result?.metrics?.replayReuseCount).toBe(0);
     expect(result?.metrics?.replayReuseFallbackCount).toBe(1);
   });
@@ -5937,6 +6066,8 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     const controller = new AbortController();
     controller.abort();
 
+    // 专用错误类型而非裸 Error：调用方必须能把「用户取消/切聊天」与「回放真的失败」
+    // 分开，否则取消会被误记为回放故障并可能触发 V2 恢复流程。
     await expect(loadTableStateFromFramesV2Detailed_ACU(chat, ISOLATION, {
       updateRuntimeState: false,
       signal: controller.signal,
@@ -5965,12 +6096,15 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
   });
 
   it('阶段 I：yieldBudgetMs 让出事件循环且结果与基线一致（yieldCount > 0）', async () => {
+    // 长历史 fixture：entry 数量足以在 1ms 预算下触发多次让出。
     const { chat } = buildLongHistoryFixture_ACU();
 
+    // 基线：不让出。
     const baseline = await loadTableStateFromFramesV2Detailed_ACU(chat, '', {
       updateRuntimeState: false,
       enableAliasContext: false,
     });
+    // yield 预算 1ms：只要累计处理超过 1ms 就让出，长 fixture 必然触发。
     const yielded = await loadTableStateFromFramesV2Detailed_ACU(chat, '', {
       updateRuntimeState: false,
       enableAliasContext: false,
@@ -5980,7 +6114,9 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(yielded?.data).toEqual(baseline?.data);
     expect(yielded?.baseKind).toBe(baseline?.baseKind);
     expect(yielded?.metrics?.yieldCount).toBeGreaterThan(0);
+    // 基线不传预算：yieldCount 恒为 0（零开销，不产生额外宏任务）。
     expect(baseline?.metrics?.yieldCount).toBe(0);
+    // 保存链启用让步仍须保留同轮 evidence 复用，不能增加重复冷回放（上游 3cd3824b）。
     const evidence = {} as import('../../../src/service/table/v2-replay-session').V2ReplayEvidence_ACU;
     await loadTableStateFromFramesV2Detailed_ACU(chat, '', {
       updateRuntimeState: false, enableAliasContext: false, yieldBudgetMs: 8, replayEvidence: evidence,
@@ -6001,6 +6137,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       yieldBudgetMs: 1,
     });
 
+    // 副作用路径禁止 yield：中途让出会引入重入窗口，改写全局 schedule state。
     expect(result?.metrics?.yieldCount).toBe(0);
   });
 
@@ -6009,6 +6146,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     const { chat } = buildLongHistoryFixture_ACU();
     const boundaries = [10, 30, 50];
 
+    // 基线：对每个 boundary 分别冷 replay（逐次冷回放，语义权威）。
     const coldByBoundary = new Map<number, any>();
     for (const boundary of boundaries) {
       const cold = await loadTableStateFromFramesV2Detailed_ACU(chat, '', {
@@ -6020,6 +6158,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       coldByBoundary.set(boundary, cold!.data);
     }
 
+    // 前向捕获：单次 replay，captureBoundaries 驱动中间快照。
     const captured = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(chat, '', boundaries, {
       updateRuntimeState: false,
     });
@@ -6030,18 +6169,27 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       expect(snap).toBeDefined();
       expect(snap!.baseKind).toBe('full_checkpoint');
       expect(snap!.capturedBoundary).toBe(boundary);
+      // 核心正确性：前向捕获快照与分别冷 replay 的 canonical data 完全一致。
       expect(snap!.data).toEqual(coldByBoundary.get(boundary));
     }
+    // 快路径可观测性：前向捕获是「单次 SQL 扫描、多快照」——各快照 metrics
+    // 是同一轮累计的递增序列，且起算根是 messageIndex 0（replayStart=0），
+    // 最大 boundary 快照的 frameCount = 0..50 共 51 帧。若悄悄回退逐次冷 replay，
+    // 各快照 frameCount 会等于各自 boundary 的截断值（6/31/51），此处可区分。
     const frameCounts = [...captured.values()].map(snap => snap!.metrics!.frameCount);
     expect(frameCounts[0]).toBeLessThan(frameCounts[1]);
     expect(frameCounts[1]).toBeLessThan(frameCounts[2]);
     expect(frameCounts).toEqual([11, 31, 51]);
+    // key 严格递增。
     expect([...captured.keys()]).toEqual([10, 30, 50]);
   });
 
   it('阶段 H：跨 checkpoint 段（不同起算根）时回退逐次冷 replay，结果仍一致', async () => {
     const { chat } = buildLongHistoryFixture_ACU();
+    // 在第 10 帧后插入第二个 full checkpoint：使 [0..9] 与 [10..61] 起算根不同。
     const secondCheckpointChat = [...chat];
+    // 第二个 checkpoint 必须包含全部 17 张表（后续帧的 sql_sheet_batch 引用
+    // tbl_11 等物理表），因此直接深拷贝初始 checkpoint 数据作为其内容。
     const secondCheckpointData = structuredClone(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data);
     secondCheckpointChat[10] = {
       ...secondCheckpointChat[10],
@@ -6058,6 +6206,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     };
     const boundaries = [5, 12, 20];
 
+    // 分别冷 replay（基线）。
     const coldByBoundary = new Map<number, any>();
     for (const boundary of boundaries) {
       const cold = await loadTableStateFromFramesV2Detailed_ACU(secondCheckpointChat, '', {
@@ -6068,6 +6217,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       coldByBoundary.set(boundary, cold!.data);
     }
 
+    // 跨 checkpoint 段：allShareRoot 应为 false，走回退逐次冷 replay。
     const captured = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(secondCheckpointChat, '', boundaries, {
       updateRuntimeState: false,
     });
@@ -6079,26 +6229,36 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       expect(snap!.data).toEqual(coldByBoundary.get(boundary));
       expect(snap!.capturedBoundary).toBe(boundary);
     }
+    // 回退路径可观测性：逐次冷 replay 时每个快照 frameCount = 该 boundary 的
+    // replayStart 起算帧数。boundary=5 从根 0 起算 → 0..5 共 6 帧；boundary=12/20
+    // 从第二个 checkpoint（messageIndex 10）起算 → 10..12 共 3 帧、10..20 共 11 帧。
     const frameCounts = [...captured.values()].map(snap => snap!.metrics!.frameCount);
     expect(frameCounts).toEqual([6, 3, 11]);
   });
 
   it('阶段 H：boundary 超出 frameRefs 范围时等价于全量上界（与原 maxMessageIndex 语义一致）', async () => {
     const { chat } = buildLongHistoryFixture_ACU();
-    const boundaries = [10, 30, 9999];
+    const boundaries = [10, 30, 9999]; // 9999 超出 frameRefs 范围。
 
+    // maxMessageIndex 是「处理 ≤ boundary 的所有帧」的上界：chat 只有 62 条消息，
+    // 9999 等价于不设上限（处理全量）。capture 对 9999 不会命中（core 只遍历实际
+    // frameRefs）→ sink 缺 key → 回退逐次冷 replay。回退路径 maxMessageIndex=9999
+    // 返回全量末尾态——这正是原 maxMessageIndex 语义，不是错误快照。
     const captured = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(chat, '', boundaries, {
       updateRuntimeState: false,
     });
 
     expect(captured.size).toBe(3);
     expect(captured.get(9999)).toBeDefined();
+    // 9999 的快照 = 全量 replay（无上限），其 frameCount 应为 62（0..61 全部帧）。
     expect(captured.get(9999)!.metrics!.frameCount).toBe(62);
   });
 
   it('阶段 G2：并发同 key 只读 replay 共享一次全量回放（in-flight 去重）', async () => {
     const { chat } = buildLongHistoryFixture_ACU();
 
+    // 两个并发调用，相同 chat + isolationKey + 无 maxMessageIndex（latest）。
+    // 第一个启动全量 replay，第二个应共享同一 promise 而非再跑一次。
     const [first, second] = await Promise.all([
       loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false }),
       loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false }),
@@ -6106,8 +6266,10 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
 
     expect(first?.data).toEqual(second?.data);
     expect(first).not.toBe(second);
+    // 第二个是等待方：replayShareCount=1（共享命中），且不应是 evidence 复用。
     expect(second?.metrics?.replayShareCount).toBe(1);
     expect(second?.metrics?.replayReuseCount).toBe(0);
+    // 第一个是启动方：真实冷 replay，无共享标记（其 frameCount 反映全量扫描）。
     expect(first?.metrics?.replayShareCount).toBe(0);
     expect(first?.metrics?.frameCount).toBe(62);
   });
@@ -6115,6 +6277,9 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
   it('阶段 G2：等长但内容不同的 chat 数组不共享 in-flight 回放（按数组身份，而非长度）', async () => {
     const { chat: chatA } = buildLongHistoryFixture_ACU();
     const { chat: chatB } = buildLongHistoryFixture_ACU();
+    // 同长度、同表结构、不同单元格内容：模拟 TT 同页切聊天（CHAT_CHANGED 同页 emit、无 reload），
+    // A 的冷回放尚未 settle 时 B 的加载合并到达，两者在 in-flight 窗口内重叠。
+    // 改末帧 data_replace 载荷（每帧末尾的 data_replace 会覆盖同帧前面的 row_upsert，改前面无效）。
     chatB[61].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].operations[10].data.sheet_0.content[1][1] = '另一聊天的值';
     const [a, b] = await Promise.all([
       loadTableStateFromFramesV2Detailed_ACU(chatA, '', { updateRuntimeState: false }),
@@ -6145,12 +6310,14 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false, maxMessageIndex: 20 }),
     ]);
 
+    // boundary 不同 → key 不同 → 各自独立 replay。
     expect(bounded?.metrics?.replayShareCount).toBe(0);
-    expect(bounded?.metrics?.frameCount).toBe(21);
+    expect(bounded?.metrics?.frameCount).toBe(21); // 0..20 共 21 帧。
     expect(latest?.metrics?.frameCount).toBe(62);
   });
 
   it('阶段 G2：in-flight 等待方拿到与启动方相同的兼容诊断字段（不得被写门闸当成干净回放）', async () => {
+    // 曾只返回 {data, baseKind, metrics}：等待方丢失 requiresCheckpointConvergence 等字段。
     const data: any = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -6209,6 +6376,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: true }),
     ]);
 
+    // 副作用路径不共享：各自独立执行（不设 replayShareCount）。
     expect(a?.metrics?.replayShareCount).toBe(0);
     expect(b?.metrics?.replayShareCount).toBe(0);
   });
@@ -6216,12 +6384,14 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
   it('阶段 G2：in-flight 去重只在并发窗口内生效，settle 后重新冷 replay', async () => {
     const { chat } = buildLongHistoryFixture_ACU();
 
+    // 第一次并发：共享。
     const [first] = await Promise.all([
       loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false }),
       loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false }),
     ]);
     expect(first?.metrics?.replayShareCount).toBe(0);
 
+    // settle 后再次调用：Map 已清理，重新冷 replay（不再是共享命中）。
     const after = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
     expect(after?.metrics?.replayShareCount).toBe(0);
     expect(after?.metrics?.replayReuseCount).toBe(0);
@@ -6263,6 +6433,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
       },
     ]);
     const projection = deriveSheetLifecycleFromFramesV2_ACU(chat, ISOLATION);
+    // reveal 撤销了更早的 hidden 结论；基底 full 快照含 sheet_a → active，且不残留 hidden。
     expect(projection.activeSheetKeys).toEqual(['sheet_a', 'sheet_kept']);
     expect(projection.hiddenSheetKeys).toEqual([]);
   });
@@ -6356,6 +6527,17 @@ describe('onEntryApplied', () => {
     expect(observed).toEqual([{ entryId: 'add-row', names: ['铁剑', '木盾'] }]);
   });
 
+  /**
+   * 回放必须复现写入时的 runtime schema 加载口径，否则写入基底与回放基底分叉。
+   *
+   * 写入端（sql-table-service.ts 的 loadFromTableData）一律带 allowRuntimeDdlFallback：
+   * 显式 DDL 无法在 SQLite 执行时（典型是尾逗号 `..., )`）首条 CREATE TABLE 回退为
+   * runtime fallback schema 并继续写入。而回放 hydrate 曾只传 { strict: true }，
+   * 于是同一个聊天：写入成功、回放抛 `CREATE TABLE near )` → 基底分叉 → 写入守卫拒绝，
+   * 该聊天永久无法填表（不可自愈）。
+   *
+   * 回退边界不放宽：行数据 / 约束 / 映射错误仍必须 fail-closed，见本用例末尾的反向断言。
+   */
   it('显式 DDL 无法执行时严格回放沿用 runtime fallback 基底，不与写入端分叉', async () => {
     const brokenDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, name TEXT,)';
     const chatWithBrokenDdl_ACU = (statement: string) => [{
@@ -6395,16 +6577,26 @@ describe('onEntryApplied', () => {
       },
     }];
 
+    // 判别点用 compatibilityMode:'disabled' —— 这正是写入路径校验探针的口径
+    // （storage-frame-v2-persist.ts:645 的候选校验、追平锚点预检等）。
+    // 读路径有 Tier-1 兼容回放兜底（见 :2742「读永远宽容，写才严格」），所以只断言
+    // 读路径无法暴露此缺陷；写门闸依赖「严格回放成功」作为可写信号。
+    //
+    // 写入端（sql-table-service.ts:1681/1708/2489）一律带 allowRuntimeDdlFallback：
+    // 首条 CREATE TABLE 失败时回退 runtime fallback schema 并继续写入。回放若拒绝同一
+    // 回退 → 写入基底与回放基底分叉 → 该聊天的写入探针恒失败 → 永久无法继续填表。
     const strictResult = await loadTableStateFromFramesV2_ACU(
       chatWithBrokenDdl_ACU("UPDATE inventory SET name = '钢剑' WHERE row_id = 1"),
       '',
       { compatibilityMode: 'disabled' },
     );
+    // 不仅要不抛，还要断言 fallback 基底上 SQL 真正生效（否则只是绕过了建表失败）。
     expect(strictResult?.sheet_0.content, '坏 DDL 的聊天必须能通过写入路径的严格回放探针，否则永久无法继续填表').toEqual([
       ['row_id', 'name'],
       ['1', '钢剑'],
     ]);
 
+    // 回退只覆盖建表失败：同一份坏 DDL 下，列级错误仍必须 fail-closed 抛出。
     await expect(loadTableStateFromFramesV2_ACU(
       chatWithBrokenDdl_ACU("UPDATE inventory SET no_such_column = 'x' WHERE row_id = 1"),
       '',

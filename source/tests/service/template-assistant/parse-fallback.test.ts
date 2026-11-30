@@ -78,6 +78,7 @@ describe('提示词占位符与默认等价', () => {
     const systemContent = messages[0]?.content || '';
     expect(systemContent).not.toContain(TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU);
     expect(systemContent).toContain('【原文嵌入 / syntax-reference (1).md');
+    // 占位符替换为引用文档全文且未二次追加：以完整引用文本作为整体子串只出现一次
     const referenceText = buildTemplateAssistantEmbeddedReferenceText_ACU();
     expect(systemContent.split(referenceText).length - 1).toBe(1);
     expect(messages[1]?.role).toBe('USER');
@@ -107,10 +108,14 @@ describe('提示词占位符与默认等价', () => {
   });
 
   it('默认回退路径 role 为小写 system，与旧版 buildTemplateAssistantMessages 消息结构字节级一致', () => {
+    // 旧版：messages[0] = { role: 'system', content: buildSystemPrompt_ACU() }（system 小写，内容含引用原文）
+    // 回归点：默认路径必须保留小写 role，避免发送给 AI 的存量消息结构被改变
     const messages = resolveAssistantSystemPrompt_ACU(null);
     expect(messages).toHaveLength(1);
     expect(messages[0]?.role).toBe('system');
+    // 占位符已被替换为引用文档全文，且未残留占位符
     expect(messages[0]?.content).not.toContain(TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU);
+    // 内容以默认提示词开头、以引用文档收尾，与旧版 buildSystemPrompt_ACU 的 join 结构一致
     expect(messages[0]?.content.startsWith('你是 visualizer 内的模板改表助手。')).toBe(true);
     expect(messages[0]?.content.endsWith(
       buildTemplateAssistantEmbeddedReferenceText_ACU(),
@@ -134,12 +139,14 @@ describe('提示词占位符与默认等价', () => {
     ], null, 2);
     expect(messages).toHaveLength(2);
     const systemContent = messages[0]?.content || '';
+    // 核心协议卡被追加（含操作路由标记）
     expect(systemContent).toContain(TEMPLATE_ASSISTANT_CORE_PROTOCOL_MARKER_ACU);
     expect(systemContent).toContain('【操作路由】');
     expect(systemContent).toContain('patch_sheet_update_config');
     expect(systemContent).toContain('patch_sheet_source_data');
     expect(systemContent).toContain('patch_sheet_content');
     expect(systemContent).toContain('patch_sheet_schema');
+    // 不改变用户消息顺序：USER 卡保持原位
     expect(messages[1]?.role).toBe('USER');
     expect(messages[1]?.content).toBe('用户补充规则');
   });
@@ -151,6 +158,7 @@ describe('提示词占位符与默认等价', () => {
     ]);
     expect(messages).toHaveLength(2);
     const systemContent = messages[0]?.content || '';
+    // 标记只出现一次（未重复追加核心协议卡）
     expect(systemContent.split(TEMPLATE_ASSISTANT_CORE_PROTOCOL_MARKER_ACU).length - 1).toBe(1);
   });
 

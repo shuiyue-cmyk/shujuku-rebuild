@@ -1,3 +1,12 @@
+/**
+ * tests/integration/worldbook-unified-host-chain.test.ts
+ * 世界书统一宿主链路集成测试
+ *
+ * 真身链路：buildTavernHelperCompat_ACU（组级后端锁）→ _set_TavernHelper_API_ACU
+ * → worldbook-gateway / character-gateway → pipeline 严格读取。
+ * 只 mock 与被测链无关的重依赖（state-manager / injection-engine / worker 等），
+ * host-compat 与两个 gateway 全部走真实实现。
+ */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -20,6 +29,7 @@ const {
   })),
 }));
 
+// pipeline 的重依赖：与被测链路无关，仅补齐 import 形状
 vi.mock('../../src/service/settings/settings-readers', () => ({
   getCurrentWorldbookConfig_ACU: mockGetCurrentWorldbookConfig,
 }));
@@ -41,6 +51,7 @@ vi.mock('../../src/service/template/chat-scope', () => ({
   reorderDataBySheetKeys_ACU: vi.fn((data: any) => data),
   getChatSheetGuideDataForIsolationKey_ACU: vi.fn(() => null),
 }));
+// shared/constants 无依赖且被真实 utils 读取（DEBUG_MODE_ACU / SCRIPT_ID_PREFIX_ACU），保持真身
 vi.mock('../../src/service/runtime/helpers-remaining', () => ({
   formatJsonToReadable_ACU: vi.fn((v: any) => JSON.stringify(v)),
   maybeLiftWorldbookSuppression_ACU: vi.fn(),

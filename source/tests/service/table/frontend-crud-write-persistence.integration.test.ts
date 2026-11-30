@@ -1,3 +1,7 @@
+/**
+ * 复现：开局前端脚本在只有 AI 首楼的新聊天里通过 CRUD API 写行（SQLite 模式）。
+ * 不 mock persist / replay / SQLite runtime，检查写入后聊天帧与填表基底是否包含这些行。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -131,6 +135,7 @@ async function frontendInsertRow(name: string, affection: string, extra: Record<
 describe('前端 CRUD 写入的真实持久化链路', () => {
   beforeEach(async () => {
     clearRuntimeOnlyPendingSheets_ACU();
+    // src 模块通过 live binding 读取 chatKey；vitest 对 importOriginal 展开后的 let 导出不保证 getter 生效，直接写实际值。
     _set_currentChatFileIdentifier_ACU(mocks.chatIdentifier);
     mocks.chat.length = 0;
     mocks.chat.push({ is_user: false, mes: '开局选择器（首楼）' });
@@ -164,6 +169,7 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
     const second = await frontendInsertRow('星野桃', '20', { skipChatSave: true });
     expect(second.success).toBe(true);
 
+    // 用户看到的现象：数据库里有行、楼层帧里没有对应数据。
     expect(readIsolatedTagData_ACU(mocks.chat[0], '')).toBeNull();
     expect(mocks.provider.getCurrentData().sheet_tong_shi.content).toHaveLength(3);
     expect(readRuntimeOnlyPendingSheets_ACU(pendingScope())).toEqual({ all: false, sheetKeys: ['sheet_tong_shi'] });
@@ -181,6 +187,7 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
       ['2', '星野桃', '20'],
     ]);
 
+    // 再次写回：运行时与聊天一致，不再产生新的帧写入。
     expect(await flushRuntimeOnlyPendingChanges_ACU('again')).toEqual({ flushed: false, sheetKeys: [] });
   });
 
@@ -217,6 +224,7 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
   });
 
   it('skipChatSave 写入后的普通写入会先把之前的运行时行一并落盘（已有 checkpoint 时也成立）', async () => {
+    // 先用一次普通写入建立 init checkpoint，之后的 skipChatSave 行就不能再靠「首次 checkpoint 全量快照」顺带落盘。
     expect((await frontendInsertRow('金城理奈', '10')).success).toBe(true);
     expect((await frontendInsertRow('黑泽刹那', '15', { skipChatSave: true })).success).toBe(true);
     expect(readRuntimeOnlyPendingSheets_ACU(pendingScope())).toEqual({ all: false, sheetKeys: ['sheet_tong_shi'] });
@@ -250,13 +258,16 @@ describe('前端 CRUD 写入的真实持久化链路', () => {
     }
 
     expect(committed.success).toBe(true);
+    // 旧行为：executeMutation 内部已全库导出并发布视图，随后 getCurrentData() 又导一遍。
     expect(exportCount).toBe(1);
+    // 复用不得改变行视图：提交结果与 provider 视图一致（mapValue = content.length - 1）。
     expect(committed.value).toBe(1);
     expect(committed.tableData.sheet_tong_shi.content).toEqual([
       ['row_id', 'name', 'affection'],
       ['1', '导出计数', '30'],
     ]);
     expect(mocks.provider.getCurrentData()!.sheet_tong_shi.content).toEqual(committed.tableData.sheet_tong_shi.content);
+    // 帧落盘与回放语义不变。
     const replay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, '', { maxMessageIndex: 0, updateRuntimeState: false });
     expect(replay?.data?.sheet_tong_shi?.content).toEqual([
       ['row_id', 'name', 'affection'],

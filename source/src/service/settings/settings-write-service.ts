@@ -1,3 +1,10 @@
+// ═══════════════════════════════════════════════════════════
+// service/settings/settings-write-service.ts — 通用重要配置写边界
+//
+// 统一事务式写入原语：校验 → 快照 → 改内存 → saveSettings_ACU → 失败回滚。
+// 按字段簇提供语义 setter（storage/update/prompt/preset-reference）。
+// vector 配置权威在 service/vector/vector-memory-config.ts，此处不重复。
+// ═══════════════════════════════════════════════════════════════
 
 import { settings_ACU } from '../runtime/state-manager';
 import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-service';
@@ -11,6 +18,7 @@ import {
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU } from '../../shared/defaults';
 import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU } from '../../shared/utils';
 
+// ═══ 统一写结果 ═══
 
 export interface SettingsWriteResult_ACU {
   ok: boolean;
@@ -20,9 +28,11 @@ export interface SettingsWriteResult_ACU {
   message?: string;
 }
 
+// ═══ 事务式原语 ═══
 
 export type SettingsSnapshot_ACU = Record<string, unknown>;
 
+/** 读取字段快照（深拷贝） */
 export function snapshotSettingsFields_ACU(fields: string[]): SettingsSnapshot_ACU {
   const snapshot: SettingsSnapshot_ACU = {};
   for (const field of fields) {
@@ -35,6 +45,7 @@ export function snapshotSettingsFields_ACU(fields: string[]): SettingsSnapshot_A
   return snapshot;
 }
 
+/** 恢复字段快照 */
 export function restoreSettingsFields_ACU(snapshot: SettingsSnapshot_ACU): void {
   for (const [field, value] of Object.entries(snapshot)) {
     (settings_ACU as Record<string, unknown>)[field] =
@@ -44,6 +55,7 @@ export function restoreSettingsFields_ACU(snapshot: SettingsSnapshot_ACU): void 
   }
 }
 
+/** 执行写事务：mutate 内直接修改 settings_ACU；保存失败自动回滚 */
 export function withSettingsWrite_ACU(
   fields: string[],
   mutate: () => void,
@@ -63,6 +75,7 @@ export function withSettingsWrite_ACU(
       message: options.message || '设置写入失败：输入无效。',
     };
   }
+  // C3：保存本身也可能抛异常（持久化层失败）——捕获后回滚内存修改，避免「内存已改、落盘失败」的不一致
   let saveResult;
   try {
     saveResult = saveSettings_ACU();
@@ -88,6 +101,7 @@ export function withSettingsWrite_ACU(
   return { ok: true, code: 'ok', changed: mutated, saveResult };
 }
 
+// ═══ update 字段簇 ═══
 
 export type UpdateNumberSettingKey_ACU =
   | 'autoUpdateThreshold'
@@ -125,6 +139,7 @@ function normalizeUpdateNumber_ACU(key: UpdateNumberSettingKey_ACU, value: unkno
   return Math.max(min, normalized);
 }
 
+/** 更新自动更新数值字段（批量原子写） */
 export function setUpdateNumberFields_ACU(
   patch: Partial<Record<UpdateNumberSettingKey_ACU, number | string>>,
 ): SettingsWriteResult_ACU {
@@ -150,12 +165,14 @@ export function setUpdateNumberFields_ACU(
   );
 }
 
+/** 自动更新总开关 */
 export function setAutoUpdateEnabled_ACU(enabled: boolean): SettingsWriteResult_ACU {
   return withSettingsWrite_ACU(['autoUpdateEnabled'], () => {
     settings_ACU.autoUpdateEnabled = !!enabled;
   });
 }
 
+// ═══ prompt 字段簇 ═══
 
 export function setCharCardPrompt_ACU(prompt: unknown): SettingsWriteResult_ACU {
   return withSettingsWrite_ACU(['charCardPrompt'], () => {
@@ -165,10 +182,12 @@ export function setCharCardPrompt_ACU(prompt: unknown): SettingsWriteResult_ACU 
   });
 }
 
+/** 解析当前填表提示词应写入的字段名（严格 JSON 填表已剥离，恒为 charCardPrompt） */
 function resolveCurrentPromptKey_ACU(_mode: 'native' | 'sqlite' = getCurrentStorageMode()): string {
   return 'charCardPrompt';
 }
 
+/** 按当前填表模式保存提示词（V1 语义收敛到 service） */
 export function setCurrentPromptSegments_ACU(prompt: unknown): SettingsWriteResult_ACU {
   const key = resolveCurrentPromptKey_ACU();
   return withSettingsWrite_ACU([key], () => {
@@ -178,6 +197,7 @@ export function setCurrentPromptSegments_ACU(prompt: unknown): SettingsWriteResu
   });
 }
 
+/** 按当前填表模式恢复默认提示词（V1 语义收敛到 service） */
 export function resetCurrentPromptToDefault_ACU(): SettingsWriteResult_ACU {
   const mode = getCurrentStorageMode();
   const key = resolveCurrentPromptKey_ACU(mode);
@@ -187,6 +207,7 @@ export function resetCurrentPromptToDefault_ACU(): SettingsWriteResult_ACU {
   });
 }
 
+/** 按指定模式恢复默认填表提示词（applyModeDefaultCharCardPrompt_ACU 语义收敛） */
 export function applyDefaultCharCardPrompt_ACU(mode: 'native' | 'sqlite'): SettingsWriteResult_ACU {
   const key = resolveCurrentPromptKey_ACU(mode);
   const defaultValue = mode === 'sqlite' ? DEFAULT_CHAR_CARD_PROMPT_SQL_ACU : DEFAULT_CHAR_CARD_PROMPT_ACU;
@@ -195,6 +216,7 @@ export function applyDefaultCharCardPrompt_ACU(mode: 'native' | 'sqlite'): Setti
   });
 }
 
+/** 恢复默认填表提示词（按当前存储模式） */
 export function resetFormFillPromptsToDefault_ACU(): SettingsWriteResult_ACU {
   return withSettingsWrite_ACU(
     ['charCardPrompt'],
@@ -207,6 +229,16 @@ export function resetFormFillPromptsToDefault_ACU(): SettingsWriteResult_ACU {
   );
 }
 
+/**
+ * 一次性恢复默认填表提示词与合并纪要提示词（resetAllToDefaults 语义收敛）。
+ *
+ * 原 V1 行为：无条件写 `charCardPrompt` 与 `mergeSummaryPrompt`（不区分 strictJson 分支），
+ * 按当前存储模式选择 native/sqlite 默认值。此 API 保持该语义，且两字段原子写入：
+ * 任一保存失败则整体回滚。
+ *
+ * `save: false` 供编排场景使用（调用方自行统一保存，例如 V2 resetAllDefaults
+ * 在应用模板后一次性 `saveSettings_ACU()`，避免中间多次保存引入部分失败窗口）。
+ */
 export function resetAllPromptsToDefault_ACU(
   mode: 'native' | 'sqlite' = getCurrentStorageMode(),
   options: { save?: boolean } = {},
@@ -252,6 +284,7 @@ export function resetMergeSummaryPrompt_ACU(mode: 'native' | 'sqlite' = getCurre
   });
 }
 
+/** 表格标签提取/排除规则 */
 export function setTableContextRules_ACU(
   kind: 'extract' | 'exclude',
   rules: Array<{ start: string; end: string }>,

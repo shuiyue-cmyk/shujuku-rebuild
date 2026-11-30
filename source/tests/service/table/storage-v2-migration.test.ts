@@ -298,6 +298,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
   it('破坏保险闸：合并结果 0 行而旧存储源含真实行时拒绝迁移且零写入', async () => {
+    // 合并结果只有表头（例如模板/指导表不匹配导致丢行），但楼层旧字段里有真实行
     const emptyMerged = { sheet_0: sheet('背包', [['row_id', '名称']]) } as any;
     mockChatRef.value = [
       {
@@ -318,6 +319,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
     expect(result.migrated).toBe(false);
     expect(result.error).toContain('拒绝迁移');
     expect(mockSaveChatToHost).not.toHaveBeenCalled();
+    // 旧字段原件必须原样保留
     expect(mockChatRef.value[0].TavernDB_ACU_IndependentData.sheet_0.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
   });
 
@@ -345,6 +347,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
   it('破坏保险闸（逐表）：合并结果缺失旧源中一张带真实行的表时拒绝迁移且零写入（部分丢表场景）', async () => {
+    // 原事故场景：合并把 4 张带行数据的表隔离丢掉，剩余表仍有行 → 旧的"总 0 行"闸放行。
+    // 逐表闸必须按 key/规范名比对每张带真实行的旧表在合并结果中的存在性。
     const partialMerged = {
       sheet_notes: sheet('纪要表', [['row_id', '纪要'], ['1', '第一章']]),
     } as any;
@@ -375,6 +379,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
   it('破坏保险闸（逐表）：旧表按规范名重映射进新 key 时放行迁移（key 迁移不误拦）', async () => {
+    // 合并把历史 key sheet_old 的数据迁入 guide key sheet_new，名字相同 → 规范名通道匹配。
+    // 另有一张同 key 表 sheet_notes 保证迁移证据链（provenance）成立，本用例只验证闸门不误拦。
     const remappedMerged = {
       sheet_new: sheet('背包物品表', [['row_id', '名称'], ['1', '铁剑']]),
       sheet_notes: sheet('纪要表', [['row_id', '纪要'], ['1', '第一章']]),
@@ -403,6 +409,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
   it('破坏保险闸（清单同源）：提供 sourceInventory 时闸门消费清单而非独立扫描（独立扫描会误报的场景放行）', async () => {
+    // 旧源里 sheet_ghost 带行，但合并读取语义下该表不可见（如字段归属/隔离语义差异）。
+    // 独立扫描会把它计入并误报缺失；sourceInventory 与合并同源，只登记 sheet_notes → 放行。
     const merged = {
       sheet_notes: sheet('纪要表', [['row_id', '纪要'], ['1', '第一章']]),
     } as any;
@@ -730,6 +738,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
   it('mixed V2 anchor 晚于 legacy 来源时静默保 V2：legacy 残留备份进 anchor tagData 并清除', async () => {
+    // 方向感知自愈：V2 根写在全部 legacy 源之后 → legacy 是旧版残留，用 legacy 覆盖会
+    // 回滚用户数据。自愈方向 = keep_v2：清理 legacy 残留（原件进 mixedStorageDecisionBackup）。
     const data = { sheet_0: sheet('背包', [['row_id', '名称'], ['1', 'legacy 铁剑']]) } as any;
     mockChatRef.value = [
       {
@@ -759,14 +769,19 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
     expect(result.migrated).toBe(true);
     expect((result.data as any).sheet_0.content[1]).toEqual(['1', 'V2 新数据']);
     expect(mockSaveChatToHost).toHaveBeenCalledTimes(1);
+    // legacy 残留字段已从楼层清除
     expect(mockChatRef.value[0].TavernDB_ACU_IndependentData).toBeUndefined();
+    // 原件备份写在 anchor tagData 上
     const anchorTag = mockChatRef.value[1].TavernDB_ACU_IsolatedData[''];
     expect(anchorTag.mixedStorageDecisionBackup).toEqual(expect.objectContaining({ action: 'keep_v2' }));
     expect(anchorTag.mixedStorageDecisionBackup.legacyData.sheet_0.content[1]).toEqual(['1', 'legacy 铁剑']);
+    // V2 帧原样保留
     expect(anchorTag.storageFrame.headRevision).toBe('checkpoint:newer-v2');
   });
 
   it('V2 anchor 早于 legacy 源且带业务日志时静默采纳合并结果，V2 帧全量归档', async () => {
+    // 方向感知自愈：legacy 源晚于 V2 anchor → legacy 是最近权威（降级版本在 V2 之上又写了
+    // V1）。自愈方向 = 采纳当前合并结果重写迁移根；V2 帧（含业务日志）深拷贝进归档兜底。
     const data = { sheet_0: sheet('背包', [['row_id', '名称'], ['1', 'legacy 铁剑']]) } as any;
     mockChatRef.value = [
       {
@@ -802,6 +817,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
     expect(result.migrated).toBe(true);
     expect((result.data as any).sheet_0.content[1]).toEqual(['1', 'legacy 铁剑']);
     expect(mockSaveChatToHost).toHaveBeenCalledTimes(1);
+    // 新迁移根写在末位 AI 楼层，被替代的 V2 帧（含业务日志）已归档
     const targetTag = mockChatRef.value[1].TavernDB_ACU_IsolatedData[''];
     expect(targetTag.storageFrame.checkpoint.reason).toBe('migration');
     expect(targetTag.migrationAuditBackup.supersededV2Frames).toEqual([
@@ -840,6 +856,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
     const result = await migrateLegacyStorageToV2OnLoad_ACU({ data, isolationKey: '', isolationConfig: { enabled: false, code: '' } });
 
     expect(result.migrated).toBe(true);
+    // legacy 权威方向的采纳合并：V2 独有表补进候选（数据不删除），legacy 表按候选为准
     expect((result.data as any).sheet_v2_only.content[1]).toEqual(['1', '不得静默删除']);
     expect((result.data as any).sheet_0.content[1]).toEqual(['1', 'legacy 铁剑']);
     expect(mockSaveChatToHost).toHaveBeenCalledTimes(1);
@@ -873,6 +890,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
     expect(mockChatRef.value).toEqual(before);
   });
 
+  // logEntries 损坏时日志区域不可枚举：V2 不可严格读出 → 方向不可判定 → 静默自愈采纳
+  // legacy 合并结果重写迁移根；损坏帧原样深拷贝进归档（数据不销毁、可追溯）。
   it('存在畸形 V2 历史标记（logEntries 损坏）时静默自愈：采纳 legacy 合并并归档损坏帧', async () => {
     const data = { sheet_0: sheet('背包', [['row_id', '名称'], ['1', 'legacy 铁剑']]) } as any;
     mockChatRef.value = [
@@ -982,6 +1001,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
 
+  // 迁移只替换表格字段，消息对象身份不变；保存失败回滚还原原字段引用而非克隆。
   it('R2B-08：迁移成功与保存失败回滚都保持消息对象身份', async () => {
     const data = { sheet_0: sheet('背包') } as any;
     const legacyField = { sheet_0: data.sheet_0 };
@@ -1026,6 +1046,12 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
 
 
   describe('V2 不可读时以 legacy 为权威源重建（T8 矩阵）', () => {
+    // 「V2 不可读但表清单可静态枚举」的形态：无 full checkpoint（anchor=null →
+    // replay 不可用 → 走重建分支），perSheetCheckpoints 合法（清单可完整枚举 →
+    // 不触发 fail-closed），logEntries 为空数组。
+    //
+    // 不能用 logEntries:'broken'：日志不可枚举时静态扫描按计划 §3.1/§6/§9
+    // fail-closed，必然继续阻塞（见上方 A2 阻塞用例）。
     const unreadableEnumerableFrame = (v2Data: any) => ({
       version: 2,
       headRevision: 'checkpoint:no-full-anchor',
@@ -1139,6 +1165,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
       const result = await migrateLegacyStorageToV2OnLoad_ACU({ data, isolationKey: '', isolationConfig: { enabled: false, code: '' } });
 
       expect(result.migrated).toBe(true);
+      // sheet_v2_only 与候选 sheet_0 同显示名（背包）→ 规范名判重不补（避免同名双表冲突），
+      // 原帧整体归档兜底。
       expect((result.data as any).sheet_v2_only).toBeUndefined();
       expect(mockSaveChatToHost).toHaveBeenCalledTimes(1);
       const targetTag = mockChatRef.value[1].TavernDB_ACU_IsolatedData[''];
@@ -1174,6 +1202,8 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
     });
 
     it('B5：V2 带 provenance 但源证据不匹配且 legacy 源更晚时静默自愈采纳合并（不再阻塞）', async () => {
+      // provenance 声称源在 #0，实际 legacy 源在 #1（provenance 源证据不匹配 → 不构成
+      // "V2 继承 legacy"的证明）；legacy 源晚于 anchor → legacy 为最近权威，采纳合并。
       const data = { sheet_0: sheet('背包') } as any;
       mockChatRef.value = [
         {
@@ -1296,6 +1326,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
       const backup = mockChatRef.value[2].TavernDB_ACU_IsolatedData[''].migrationAuditBackup;
       expect(backup.supersededV2Frames).toHaveLength(2);
       expect(backup.supersededV2Frames.map((f: any) => f.messageIndex)).toEqual([0, 1]);
+      // 全部被移除的 V2 槽在 backup 中可逐项还原
       for (const frame of backup.supersededV2Frames) {
         expect(frame.storageFrame).toBeDefined();
         expect(frame.isolationKey).toBe('');

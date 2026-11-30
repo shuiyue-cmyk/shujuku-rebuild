@@ -425,6 +425,7 @@ describe('续写固定工作流（TT）', () => {
             unresolvedIssues: [{ module: 'hooks', source: 'contract_rejected', path: 'hooks.H_BAD', message: '缺少回收计划' }],
           };
         }
+        // 第二次按提示改用 write_sql：模拟子代理按帧逐栏提交
         frame = { ...frame, hooks: [...frame.hooks, { ...frame.hooks[0], id: 'H_RUN2', summary: '伏笔H_RUN2' }], revisions: { ...frame.revisions, hooks: frame.revisions.hooks + 1 } };
         return { ok: true, summary: '逐栏补齐', writes: ['hooks'], usedFieldWrites: true };
       },

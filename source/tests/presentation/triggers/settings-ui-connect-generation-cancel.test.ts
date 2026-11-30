@@ -1,4 +1,20 @@
-// @vitest-environment jsdom
+/**
+ * tests/presentation/triggers/settings-ui-connect-generation-cancel.test.ts
+ * 重新生成 / 删楼 / 切换版本时作废排队中的自动任务（移植上游 2657754a + f874c888，按本库单入口管线改写）。
+ *
+ * 以下为沿用的闸门测试脚手架说明：
+ * 消费点集成回归：handleNewMessageDebounced_ACU 在防抖到期后、
+ * 楼层解析与两链分叉之前过闸，因此「自动填表 + 正文替换」被同一次等待一起延后，只延后一次。
+ *
+ * 覆盖：
+ *   · MVU 不在场 → 防抖到期即跑（与闸门上线前逐字一致，无额外定时器）；
+ *   · 解析在飞 → 防抖到期不跑，ended 后放行且两条链各跑一次；
+ *   · 等待期间切聊天 → 放行后由既有 chatKey 复检丢弃，不污染新会话；
+ *   · 开关关闭 → 解析在飞也照常立即执行（现状行为）；
+ *   · 观察窗内 started → 同样挂起（宿主 ENDED→MVU started 的 ≈3s 滞后场景）。
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({

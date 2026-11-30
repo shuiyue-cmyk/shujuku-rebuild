@@ -1,3 +1,7 @@
+/**
+ * tests/data/gateways/worldbook-gateway.test.ts
+ * 世界书 CRUD 操作网关 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockTavernHelper, mockSillyTavern, mockLogWarn } = vi.hoisted(() => ({
@@ -59,6 +63,7 @@ describe('世界书名称匹配', () => {
   });
 
   it('宿主书名带首尾空格时返回原始名（trim 仅用于匹配键），不得返回 trim 结果', () => {
+    // 回归：resolver 返回 trim 后的名字会让后续宿主调用按不存在的名字索引 → not-found。
     expect(resolveLorebookNameFromList_ACU('剧情书', [' 剧情书 '])).toBe(' 剧情书 ');
     expect(resolveLorebookNameFromList_ACU(' 剧情书 ', [' 剧情书 '])).toBe(' 剧情书 ');
     expect(resolveLorebookNameFromList_ACU('剧情书', [{ name: '剧情书\u3000' }])).toBe('剧情书\u3000');
@@ -298,6 +303,7 @@ describe('getWorldBooksWithEntriesViaNative_ACU', () => {
 
     await getWorldBooksWithEntriesViaNative_ACU(['书A', ' 书A ', '', null as any]);
 
+    // 回归：trim 会让带首尾空格的真实书名 loadWorldInfo not-found 静默丢书（:50-57 宿主名契约）
     expect(loadWorldInfo).toHaveBeenCalledTimes(2);
     expect(loadWorldInfo).toHaveBeenCalledWith('书A');
     expect(loadWorldInfo).toHaveBeenCalledWith(' 书A ');
@@ -349,6 +355,7 @@ describe('激活世界书宿主模块通道（TT 裸环境）', () => {
   it('非酒馆宿主下真实动态 import 失败时降级为 null 并允许重试', async () => {
     resetHostWorldInfoModuleCache_ACU();
     await expect(loadHostWorldInfoModule_ACU()).resolves.toBeNull();
+    // 失败不缓存：再次调用会重新尝试（仍失败，但不会把 null 永久钉死）
     await expect(loadHostWorldInfoModule_ACU()).resolves.toBeNull();
     resetHostWorldInfoModuleCache_ACU();
   });

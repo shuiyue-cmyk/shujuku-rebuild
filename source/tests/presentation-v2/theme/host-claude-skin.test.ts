@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * host-claude-skin — Claude 风格下面板外插件弹窗（提示条、确认框、正文替换对话框）的外观开关。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { applyHostClaudeSkin, HOST_CLAUDE_SKIN_STYLE_ID } from '../../../src/presentation-v2/theme/host-claude-skin';
 

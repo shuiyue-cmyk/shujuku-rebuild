@@ -1,4 +1,9 @@
 // @vitest-environment node
+/**
+ * tests/data/sqlite/sqlite-engine-runtime.test.ts
+ * 验证 T5 运行时初始化收敛：单一初始化 Promise、并发去重、失败可重试、
+ * loadFromBinary 不再旁路独立 initSqlJs；T6 验证 base64 内联 wasmBinary。
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -13,6 +18,7 @@ vi.mock('../../../src/shared/utils', () => ({
   logError_ACU: vi.fn(),
 }));
 
+// mock sql.js 引擎：initSqlJs 返回一个带 Database 构造器的运行时
 vi.mock('sql.js/dist/sql-wasm.js', () => ({
   default: h.initSqlJs,
 }));
@@ -38,6 +44,8 @@ beforeEach(() => {
   resetSqliteRuntimeCacheForTests_ACU();
   runtime = fakeRuntime();
   h.initSqlJs.mockResolvedValue(runtime);
+  // 注入构建期常量：真实读取 node_modules wasm 编码为 base64，
+  // 使 buildInitConfig_ACU 走内联 wasmBinary 路径（而非测试环境空兜底）。
   const wasm = readFileSync(join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'));
   (globalThis as any).__ACU_SQLITE_WASM_BASE64__ = wasm.toString('base64');
   (globalThis as any).__ACU_SQLITE_ENGINE__ = 'wasm';
@@ -94,6 +102,7 @@ describe('SqliteEngine T5 运行时初始化收敛', () => {
     await engine.init();
     const config = h.initSqlJs.mock.calls[0][0] as { wasmBinary?: Uint8Array };
     expect(config?.wasmBinary).toBeInstanceOf(Uint8Array);
+    // 内联 wasm 以 magic \0asm 开头，且字节数非空
     expect(config!.wasmBinary!.byteLength).toBeGreaterThan(0);
     expect(Array.from(config!.wasmBinary!.slice(0, 4))).toEqual([0, 97, 115, 109]);
     engine.dispose();
@@ -106,6 +115,7 @@ describe('SqliteEngine T5 运行时初始化收敛', () => {
 
     engine.dispose();
     await engine.init();
+    // 运行时（sqlJs）在 dispose 后保留，不重新初始化
     expect(h.initSqlJs).toHaveBeenCalledTimes(1);
     expect(engine.isReady).toBe(true);
     engine.dispose();
@@ -116,10 +126,11 @@ describe('SqliteEngine T5 运行时初始化收敛', () => {
     await engine.init();
     await engine.init();
     expect(h.initSqlJs).toHaveBeenCalledTimes(1);
-    expect(runtime.dbInstances.length).toBe(2);
+    expect(runtime.dbInstances.length).toBe(2); // 两次 init 各建一个 db
     engine.dispose();
   });
 
+  // 移植上游 a43d0569：每次回放都 new SqliteEngine()，运行时挂在实例上会反复解码内联 wasm
   it('运行时为模块级单例：多个引擎实例只解码 wasm 并初始化 sql.js 一次', async () => {
     const engines = [new SqliteEngine(), new SqliteEngine(), new SqliteEngine()];
     await Promise.all(engines.map(engine => engine.init()));

@@ -268,6 +268,7 @@
 </template>
 
 <script setup lang="ts">
+/** 结构视图：表名、列、自动更新参数、AI 触发提示词、DDL、世界书注入、固定条目、编码编号。 */
 import { computed, ref } from 'vue';
 import { parseDDLColumnNames } from '../../../shared/ddl-utils';
 import { useVisualizerConfigEditing } from '../../../presentation-v2/composables/visualizer/useVisualizerConfigEditing';

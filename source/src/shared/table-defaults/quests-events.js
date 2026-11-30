@@ -1,3 +1,6 @@
+/**
+ * 任务与事件表 — 默认表定义
+ */
 export const questsEventsSheet = {
   uid: "sheet_etak47Ve",
   name: "任务与事件表",

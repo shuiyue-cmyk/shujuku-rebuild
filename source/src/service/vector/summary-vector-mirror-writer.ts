@@ -1,3 +1,10 @@
+/**
+ * service/vector/summary-vector-mirror-writer.ts — 纪要向量镜像 flush runner
+ *
+ * 流程：resolver → rowId 时间线 → 未镜像 entry 集合差分 → 批量 embedding →
+ * 一个 pack（prepared）→ vector_mirror 事务内重读 frame、校验 entryId、写同层 delta →
+ * 一次 strict save → pack 转 published。失败回滚 frame 快照，pack 保持 prepared。
+ */
 
 import { createEmbeddings_ACU, isVectorEmbeddingError_ACU } from '../../data/gateways/vector-embedding-gateway';
 import {
@@ -65,6 +72,7 @@ export interface UnmirroredEntryDeltaPlanV2_ACU {
     commitRevision: string | null;
     added: string[];
     removed: string[];
+    /** 已存在且 rowId 集合未变的行；对应 table entry 可能改了正文，需重新生成向量。 */
     refreshed?: string[];
 }
 
@@ -129,6 +137,9 @@ export function planUnmirroredEntryDeltasV2_ACU(
         if (!mirrored.has(entry.entryId)) {
             const added = [...after].filter((rowId) => !before.has(rowId) && !alreadyInHead.has(rowId)).sort();
             const removed = [...before].filter((rowId) => !after.has(rowId)).sort();
+            // timeline 观察的是稳定 rowId，无法从 rowId 集合本身区分正文是否变化。
+            // 对当前 head 中仍稳定存在的行，在首个未镜像 entry 生成一次 refresh；
+            // 后续 entry 复用同一轮最终实时文本生成的向量，避免同 rowId 永久沿用旧 pack。
             const refresh = [...after].filter((rowId) => (
                 before.has(rowId)
                 && alreadyInHead.has(rowId)
@@ -168,6 +179,11 @@ function generateVectorDeltaEntryId_ACU(): string {
     return `vdelta_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * 当前隔离槽全部镜像 frame 的结构签名（checkpoint 修订号 + 各层 delta entryId）。
+ * writer 与 rebuild 之间没有互斥，派生写入也不 bump 表格修订号：
+ * 提交前比对签名，镜像在 embedding 期间被改写过就放弃本次计划，交回队列按新 head 重放。
+ */
 function computeSummaryVectorMirrorFramesSignature_ACU(chat: any[], isolationKey: string): string {
     return collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)
         .map((ref) => {
@@ -190,6 +206,7 @@ async function collectKnownHeadRowHashes_ACU(
         else unknown.push(rowId);
     }
     if (unknown.length === 0) return known;
+    // 旧 manifest 未记录哈希：回读该行引用的 pack chunk，用写入时的 textHash 判定。读不到按未知处理（照常重嵌）。
     const packRefsByHash = new Map(head.packRefs.map((ref) => [ref.packHash, ref]));
     const packCache = new Map<string, Awaited<ReturnType<typeof loadSummaryVectorMirrorPack_ACU>>>();
     for (const rowId of unknown) {
@@ -381,6 +398,8 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
         { isolationKey },
     );
     const rowsById = new Map(prepared.rows.map((row) => [row.rowId, row]));
+    // 时间线只看 rowId，看不出正文是否变化：refresh 前比对 head 中该行写入时的源文本哈希，
+    // 只重嵌真正变了的行，否则每次 flush 都会把整张表重嵌一遍。
     plans = await dropUnchangedRefreshes_ACU(plans, head, rowsById);
     if (plans.length === 0) {
         return emptyResult_ACU({
@@ -448,6 +467,8 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
         } catch (error: any) {
             const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? (error as any).cause : error;
             const message = error?.message || String(error || 'embedding 失败');
+            // 失败分类与归档路径对齐（archive-service）：凭据/请求/协议契约三类错误重试无意义，
+            // 一律 terminal，避免把必然失败的请求烧满重试额度；其余（网络/限流/5xx）保持可重试。
             const kind = isVectorEmbeddingError_ACU(embeddingError) ? String((embeddingError as any).kind || '') : '';
             const credential = kind === 'credential'
                 || Number((embeddingError as any).httpStatus) === 401 || Number((embeddingError as any).httpStatus) === 403;
@@ -494,6 +515,8 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
         });
     }
 
+    // 只撤销本次亲手写入的镜像字段（在锁内登记），不能整块覆盖楼层数据：
+    // 等锁期间别的写入方可能已向同一楼层提交了表格 entry。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
     let writtenDeltaCount = 0;
     try {
@@ -507,6 +530,7 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
             workingDataMode: 'none',
         }, async (ctx) => {
             ctx.assertFresh?.('vector_mirror:before_delta_write');
+            // 队列墓碑协议：删除索引 / 清空队列后，在飞的 flush 不得再提交。
             if (options.expectedFlushScopeKey && options.expectedFlushGeneration != null) {
                 await assertSummaryVectorFlushGenerationCurrent_ACU(options.expectedFlushScopeKey, options.expectedFlushGeneration);
             }
@@ -520,6 +544,7 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
                         logDebug_ACU(`[向量镜像] 丢弃已失效来源 entry 的 delta：entryId=${plan.entryId}, messageIndex=${plan.messageIndex}`);
                         continue;
                     }
+                    // 浅拷贝后再改，旧镜像对象保持原样以便回滚。
                     const existingMirror = frame.summaryVectorIndexFrame && typeof frame.summaryVectorIndexFrame === 'object'
                         ? frame.summaryVectorIndexFrame
                         : null;
@@ -552,6 +577,9 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
                         writtenDeltaCount += 1;
                     };
 
+                    // refresh 必须拆成同一来源 entry 的 remove/add 两条 delta：
+                    // 既有链校验禁止同一 delta 内重复操作同一 rowId，而两条 delta
+                    // 保持 rowId 身份不变并原子替换其 pack 引用。
                     const refreshesWithChunks = (plan.refreshed || []).filter((rowId) => (
                         (chunkRefsByRowId.get(rowId)?.length || 0) > 0
                     ));
@@ -585,10 +613,13 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
         });
     } catch (error: any) {
         undo.rollback();
+        // 提交失败 → 本次不会再 finalize，prepared pack 永远不会被引用（GC 出于保护 finalize 窗口
+        // 而保留所有 prepared pack），不主动回收就会永久累积。走统一回收（含 ok 检查与 registry 注销）。
         if (packPersist?.file && packPersist.createdNew !== false) {
             await discardSummaryVectorMirrorPreparedFiles_ACU([packPersist.file], 'delta 提交失败');
         }
         if (error instanceof SummaryVectorFlushGenerationInvalidatedError_ACU) {
+            // 与队列墓碑协议一致：任务已被作废，按跳过处理，不记失败、不重试。
             return emptyResult_ACU({ success: true, skipped: true, reason: 'flush_scope_invalidated' });
         }
         return emptyResult_ACU({

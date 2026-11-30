@@ -1,3 +1,12 @@
+/**
+ * theme-store — 新 UI 主题状态
+ *
+ * 设计要点：
+ * - 内置主题 id 不可变，切换主题 = 切 activeId
+ * - 持久化走 acu_v2_ui_state.theme（独立于旧 settings_ACU）
+ * - 切换 / 初始化时通过订阅触发 theme-injector 把 tokens 写到 host document
+ *   的 <style id="acu-v2-theme">；注入逻辑放 theme-injector.ts，store 只发数据
+ */
 import { defineStore } from 'pinia';
 import {
   ACU_V2_BUILTIN_THEMES,
@@ -108,8 +117,11 @@ function isSafeTokenValue(value: unknown): value is string {
   if (!trimmed || trimmed.length > MAX_TOKEN_VALUE_LENGTH) return false;
   if (/[;{}<>!]/.test(trimmed)) return false;
   if (trimmed.includes('/*') || trimmed.includes('*/')) return false;
+  // 反斜杠转义可把 url 写成「\75 rl(」绕过字面匹配，token 里一律不收转义
   if (trimmed.includes('\\')) return false;
+  // 能让界面加载外部资源的函数（含带前缀的 image-set）一律拒绝
   if (/(?:^|[^a-z-])(?:-[a-z]+-)?(?:url|image-set|image|src|cross-fade|element|paint)\s*\(/i.test(trimmed)) return false;
+  // 协议地址或协议相对地址（字体名等正常引号内容不会出现）
   if (/[a-z][a-z0-9+.-]*:\/\/|["']\s*\/\//i.test(trimmed)) return false;
   return true;
 }
@@ -197,6 +209,7 @@ function sanitizePersistedCustomThemes(value: unknown): SanitizedPersistedCustom
       if (index >= 0) themes[index] = normalized;
       else themes.push(normalized);
     } catch {
+      /* 忽略损坏的持久化主题，保留其余可用项。 */
     }
   }
   return { customThemes: themes, builtinOverridesByCustomId };
@@ -209,6 +222,7 @@ function readInitialThemeState(): InitialThemeState {
   return { activeId, customThemes };
 }
 
+/** 不建 store 直接读出已保存的生效主题：启动时给面板外的宿主浮层上色用。 */
 export function readPersistedActiveTheme_ACU(): AcuV2Theme {
   const { activeId, customThemes } = readInitialThemeState();
   return findThemeById(activeId, customThemes) ?? ACU_V2_BUILTIN_THEMES[0];
@@ -248,6 +262,8 @@ export const useThemeStore = defineStore('acu-v2-theme', {
     ],
     activeTheme(state): AcuV2Theme {
       const found = findThemeById(state.activeId, state.customThemes);
+      // 启动时从 localStorage 读到合法 id；不存在的 id 不会被 isValidId 放进 state，
+      // 所以这里走 fallback 仅是兜底（手动篡改 storage 之类）
       return found ?? ACU_V2_BUILTIN_THEMES[0];
     },
   },

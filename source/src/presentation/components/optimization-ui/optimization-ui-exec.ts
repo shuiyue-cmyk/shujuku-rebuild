@@ -1,3 +1,7 @@
+/**
+ * presentation/components/optimization-ui/optimization-ui-exec.ts
+ * 优化执行逻辑
+ */
 
 import {
   showToastr_ACU
@@ -7,6 +11,7 @@ import {
   replaceChatMessage_ACU,
   getOriginalContent_ACU
 } from '../../../service/chat/chat-service';
+// re-export 从 service 层搬迁的业务逻辑函数，保持外部调用方兼容
 export { replaceChatMessage_ACU, getOriginalContent_ACU } from '../../../service/chat/chat-service';
 import {
   CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU,
@@ -60,17 +65,26 @@ import {
   showOptimizationProgressToast_ACU,
   hideOptimizationProgressToast_ACU
 } from './optimization-ui-overlay';
+// 循环 import — 运行时安全
 import {
   showOptimizationDiffDialogForLoop_ACU,
   showOptimizationResultDialog_ACU,
   showOptimizationResultToast_ACU
 } from './optimization-ui-diff';
 
+  // replaceChatMessage_ACU 和 getOriginalContent_ACU 已搬迁到 service/chat/chat-service.ts
+  // 通过文件顶部的 re-export 保持外部调用方兼容
 
+  /**
+   * 重新优化消息
+   * @param {number} messageIndex - 消息索引
+   * @returns {Promise<boolean>} 是否成功
+   */
   export async function reoptimizeMessage_ACU(messageIndex: number) {
     const config = settings_ACU.contentOptimizationSettings || {};
     _set_contentOptimizationAbortRequested_ACU(false);
     
+    // 检查是否启用
     if (!config.enabled) {
       showToastr_ACU('warning', '正文优化功能未启用');
       return false;
@@ -84,12 +98,15 @@ import {
     
     const message = chat[messageIndex];
     
+    // 跳过用户消息
     if (message.is_user) {
       showToastr_ACU('warning', '无法优化用户消息');
       return false;
     }
     
+    // 获取原始内容
     const originalContent = getOriginalContent_ACU(messageIndex) || message.mes;
+    // AI 在途与对话框打开期间楼层可能被滑动、删除或切聊天；应用前按此快照复核。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
     
     if (!originalContent) {
@@ -149,6 +166,12 @@ import {
     }
   }
   
+  /**
+   * 显示重新优化对话框
+   * @param {number} messageIndex - 消息索引
+   * @param {object} result - 优化结果
+   * @param {string} originalContent - 原始内容
+   */
   function showReoptimizationDialog_ACU(messageIndex: number, result: any, originalContent: string, writeTarget: ChatMessageWriteTarget_ACU | null) {
     const dialogHtml = renderOptimizationReviewDialog_ACU({
       title: '重新优化结果',
@@ -165,18 +188,23 @@ import {
     ensureHostDialogStylesInjected_ACU();
     jQuery_API_ACU('body').append(dialogHtml);
     
+    // 绑定取消事件
     jQuery_API_ACU('#acu-opt-cancel, #acu-opt-backdrop').on('click', function() {
       jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
     });
     
+    // 绑定再次优化事件
     jQuery_API_ACU('#acu-opt-reoptimize').on('click', async function() {
       jQuery_API_ACU(this).prop('disabled', true).text('优化中...');
       
+      // 关闭当前对话框
       jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
       
+      // 重新优化（使用原始内容）
       await reoptimizeMessage_ACU(messageIndex);
     });
     
+    // 绑定应用事件
     jQuery_API_ACU('#acu-opt-apply').on('click', async function() {
       jQuery_API_ACU(this).prop('disabled', true).text('应用中...');
       
@@ -198,6 +226,7 @@ import {
     });
   }
   
+  /** 写回被拒或失败时的提示：楼层已变化与写入出错分开说明。 */
   function reportOptimizationWriteBackFailure_ACU(writeTarget: ChatMessageWriteTarget_ACU | null) {
     if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) {
       showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
@@ -206,6 +235,12 @@ import {
     }
   }
 
+  /**
+   * 自动替换成功写回后登记「已处理」指纹，供下一次自动触发判重。
+   * 指纹取写回后聊天数组里该楼的实际正文，避免宿主二次渲染导致内容漂移而漏判。
+   * @param {number} messageIndex - 已写回的消息索引
+   * @param {string} fallbackContent - 读不到实时内容时兜底使用的写回内容
+   */
   function recordAutoProcessedAfterWriteBack_ACU(messageIndex: number, fallbackContent: string) {
     try {
       const liveMessage = getChatArray_ACU()?.[messageIndex];
@@ -223,6 +258,11 @@ import {
     }
   }
   
+  /**
+   * 替换前判定：问决策模型「这篇文章写得好不好」，判「好」才继续替换（性价比模型的 AI 味正合它口味）。
+   * 判「不好」保持原文，并登记本楼已处理，重复的生成结束事件不再重判；判定失败照常替换。填表一律由调度层负责。
+   * 判定请求挂在正文优化的取消机制上：按「取消」会中断请求，之后既不提示也不登记。
+   */
   async function runDecisionGate_ACU(
     messageIndex: number,
     message: any,
@@ -230,6 +270,7 @@ import {
     judgedText: string,
     config: any,
   ): Promise<'continue' | 'skipped' | 'cancelled'> {
+    // 没填 key 时判定不生效（页面有提示），不闪「正在判定」
     if (config.decisionGate?.enabled !== true || !hasActiveDecisionKey_ACU(config.decisionGate)) return 'continue';
     if (config.seamlessMode) {
       showOptimizationOverlay_ACU('正在判定正文...');
@@ -245,6 +286,7 @@ import {
     } finally {
       abort.release();
     }
+    // 以本次请求自己的信号为准：并发的另一轮可能已把全局取消标志复位
     let cancelled = abort.signal.aborted;
     try {
       ensureOptimizationNotCancelled_ACU();
@@ -269,15 +311,24 @@ import {
 
     hideOptimizationOverlay_ACU();
     hideOptimizationProgressToast_ACU();
+    // 登记判定时的正文：判重指纹不含 MVU 变量块，之后 MVU 追加变量块仍能判重命中；续写等改动照常重新处理
     recordAutoContentOptimizationProcessed_ACU({ messageIndex, messageId: message.message_id, content });
     showToastr_ACU('info', `决策模型判定本楼「${outcome.choice}」（好 ${goodPercent}%），不替换`);
     return 'skipped';
   }
 
+  /**
+   * 执行正文优化流程（在GENERATION_ENDED后调用）
+   * @param {number} messageIndex - AI消息索引
+   * @param options.onCancelled - 用户取消（判定或替换途中）时的回调，供 MVU 早跑区分「取消」与「失败」
+   * @returns {Promise<boolean>} 是否成功
+   * 填表不在这里触发：各模式统一由调度层在本函数返回后负责（早跑时要等 MVU 解析结束）。
+   */
   export async function executeContentOptimization_ACU(messageIndex: number, options: { onCancelled?: () => void } = {}) {
     const config = settings_ACU.contentOptimizationSettings || {};
     _set_contentOptimizationAbortRequested_ACU(false);
     
+    // 检查是否启用
     if (!config.enabled) {
       return false;
     }
@@ -289,19 +340,25 @@ import {
     
     const message = chat[messageIndex];
     
+    // 跳过用户消息
     if (message.is_user) {
       return false;
     }
     
     let content = message.mes || '';
     
+    // [自动链判重] 宿主可能对本楼再派发一条无配对上下文的 GENERATION_ENDED（典型来源：外部 MVU
+    // 插件非静默 generate 收尾时 hideStopButton 的第二次 emit）。内容未变说明上一次自动替换已生效，
+    // 直接跳过：不调 AI、不写回，也不覆盖优化基准缓存。手动「重新优化」/测试入口不经过本函数，不受影响。
     if (shouldSkipDuplicateAutoContentOptimization_ACU(message.message_id, content)) {
       logDebug_ACU(`[正文优化] 第 ${messageIndex} 楼内容未变，跳过重复自动替换`);
       return true;
     }
     
+    // AI 在途期间楼层可能被滑动、删除或切聊天；写回前按此快照复核，不按下标盲写。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
 
+    // [新增] 获取用户消息（用于$8占位符）
     let userMessage = '';
     for (let i = messageIndex - 1; i >= 0; i--) {
       if (chat[i] && chat[i].is_user) {
@@ -336,6 +393,7 @@ import {
     }
     if (gate === 'skipped') return true;
 
+    // 真正进入替换才把本楼记为「重新优化」的目标：判「不好」或取消的楼不应顶掉上一次真正替换过的楼
     setLastOptimizationBase_ACU({
       messageIndex,
       messageId: message.message_id,
@@ -450,8 +508,11 @@ import {
           optimizedContent: finalOptimizedContent
         };
         if (config.showDiff && !config.seamlessMode) {
+          // 自动链已写回：用只读结果对话框展示对比（原文/修改方案/优化）。
+          // 对话框是 DOM 覆盖层，不受静默提示框拦截。
           showOptimizationResultDialog_ACU(messageIndex, resultForReview);
         } else if (config.showDiff) {
+          // 无感模式不弹模态框打扰，完成提示带「查看对比」入口；用户开了对比，静默时也照常显示。
           showOptimizationResultToast_ACU(messageIndex, resultForReview, doneText);
         } else {
           showToastr_ACU('success', doneText);
@@ -483,9 +544,24 @@ import {
     }
   }
   
+  /**
+   * 执行正文优化（手动确认模式，逐轮确认）
+   * @param {number} messageIndex - 消息索引
+   * @param {string} content - 原始内容
+   * @param {string} userMessage - 用户消息
+   * @param {number} totalLoops - 总循环次数
+   * @param writeTarget - 读取正文时的楼层快照，写回前复核
+   * @param {number} currentLoop - 当前循环次数（内部使用）
+   * @param {string} currentContent - 当前内容（内部使用）
+   * @param {Array} totalOptimizations - 累计优化项（内部使用）
+   * @returns {Promise<boolean>} 是否成功
+   */
   async function executeContentOptimizationWithConfirm_ACU(messageIndex: number, content: string, userMessage: string, totalLoops: number, writeTarget: ChatMessageWriteTarget_ACU | null, currentLoop = 1, currentContent: string | null = null, totalOptimizations: any[] = []): Promise<boolean> {
+    // 使用传入的当前内容，或者原始内容
     let workingContent = currentContent !== null ? currentContent : content;
 
+    // 前几轮「应用并继续」只把结果交给下一轮，不写回。后续轮次失败、无需优化或跳过时，
+    // 要写回已确认的内容，否则用户确认过的修改会丢失，界面却报成功。填表由调度层在整个流程结束后触发。
     const finishWithConfirmedContent = async (confirmedContent: string, confirmedOptimizations: any[]): Promise<boolean> => {
       if (confirmedOptimizations.length > 0 && confirmedContent !== content) {
         const written = await replaceChatMessage_ACU(messageIndex, confirmedContent, { expected: writeTarget });
@@ -503,6 +579,7 @@ import {
     
     logDebug_ACU(`[正文优化-手动确认] 执行第 ${currentLoop}/${totalLoops} 轮优化`);
     
+    // 执行优化
     const result = await performContentOptimization_ACU(workingContent, {
       currentLoop: currentLoop,
       userMessage: userMessage
@@ -510,24 +587,32 @@ import {
     
     if (!result.success) {
       logDebug_ACU(`[正文优化-手动确认] 第 ${currentLoop} 轮优化失败:`, result.error);
+      // 如果是第一轮就失败，显示错误
       if (currentLoop === 1) {
         showToastr_ACU('error', `正文优化失败: ${result.error}`);
         return false;
       }
+      // 后续轮次失败：写回此前已确认的结果，再触发填表
       return finishWithConfirmedContent(workingContent, totalOptimizations);
     }
     
+    // 检查是否有实际优化
     if (!result.optimizations || result.optimizations.length === 0) {
       logDebug_ACU(`[正文优化-手动确认] 第 ${currentLoop} 轮无需优化，原文已足够好`);
+      // 如果没有优化项，检查是否还有下一轮
       if (currentLoop < totalLoops) {
+        // 继续下一轮（使用当前内容）
         return await executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, totalLoops, writeTarget, currentLoop + 1, workingContent, totalOptimizations);
       } else {
+        // 所有轮次完成：写回此前已确认的结果，再触发填表
         return finishWithConfirmedContent(workingContent, totalOptimizations);
       }
     }
     
+    // 累积优化项
     const newTotalOptimizations = totalOptimizations.concat(result.optimizations);
     
+    // 显示对比对话框
     return new Promise((resolve) => {
       showOptimizationDiffDialogForLoop_ACU(messageIndex, {
         optimizations: result.optimizations,
@@ -539,7 +624,9 @@ import {
         writeTarget
       }, async (action: string) => {
         if (action === 'apply') {
+          // 用户确认应用
           if (currentLoop < totalLoops) {
+            // 还有下一轮，继续优化
             const nextResult = await executeContentOptimizationWithConfirm_ACU(
               messageIndex,
               content,
@@ -552,11 +639,13 @@ import {
             );
             resolve(nextResult);
           } else {
+            // 所有轮次完成：末轮对话框已按快照复核并写回（只写一次），这里登记已处理
             recordAutoProcessedAfterWriteBack_ACU(messageIndex, result.optimizedContent);
             showToastr_ACU('success', `正文优化完成，共 ${totalLoops} 轮优化，累计 ${newTotalOptimizations.length} 处改进`);
             resolve(true);
           }
         } else if (action === 'skip') {
+          // 用户跳过本轮，但继续下一轮
           if (currentLoop < totalLoops) {
             const nextResult = await executeContentOptimizationWithConfirm_ACU(
               messageIndex,
@@ -565,16 +654,22 @@ import {
               totalLoops,
               writeTarget,
               currentLoop + 1,
-              workingContent,
-              totalOptimizations
+              workingContent,  // 使用未优化的内容
+              totalOptimizations  // 不累积本轮优化项
             );
             resolve(nextResult);
           } else {
+            // 最后一轮跳过：写回此前已确认的结果
             resolve(await finishWithConfirmedContent(workingContent, totalOptimizations));
           }
         } else {
+          // 用户取消，结束优化流程（填表照常由调度层触发）
           resolve(true);
         }
       });
     });
   }
+  
+  /**
+   * 显示优化对比对话框（支持循环优化）
+   */

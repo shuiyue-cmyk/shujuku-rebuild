@@ -4,6 +4,7 @@ import { ContinuationValidationError_ACU, type StageOutline_ACU } from '../../..
 import { ContinuationOutlinePlanner_ACU, acceptPlannedStageRevision_ACU, createPlannedStageRevision_ACU, freezePlannedStageRevision_ACU } from '../../../src/service/continuation/outline-planner';
 import { USER_PREFILL_CONTENT_ACU } from '../../../src/shared/user-prefill.js';
 
+/** 每三轮一个低压轮：足以满足 mixed 形态四分之一的低压下限。 */
 function pacingAt_ACU(index: number): 'setup' | 'pressure' {
   return index % 3 === 0 ? 'setup' : 'pressure';
 }
@@ -88,6 +89,15 @@ describe('ContinuationOutlinePlanner_ACU', () => {
     expect(appended).toContain('启用大纲全文标记OUTLINE');
   });
 
+  /**
+   * 补注入的判定必须比对整串，不能只比对前 80 字。
+   *
+   * 旧判据用 `renderedBlob.includes(arc.slice(0, 80))`：当提示词里出现的只是总纲的
+   * **开头片段**（预览、摘要、或被截断的引用）时，判定会误认为「已注入过」而整份不再补，
+   * 于是大纲规划在缺总纲的语境下运行。整串比对后，只要完整总纲没原样出现过就必须补。
+   *
+   * 同时锁「完整总纲已原样在场时不重复追加」——收紧判据不许把已有注入变成双份。
+   */
   it('提示词只含总纲前 80 字预览时仍必须补注入整份总纲', async () => {
     const longArc = `总纲开头标记ARC_HEAD-${('补.'.repeat(200))}`;
     const previewOnly = `已知背景：${longArc.slice(0, 80)}……（节选）`;
@@ -160,11 +170,13 @@ describe('ContinuationOutlinePlanner_ACU', () => {
 
   it('修补轮用尽后接受软字段默认并标记 inferred，pacing 仍缺则整份重来', async () => {
     const softDraft = `<stage_tempo>mixed</stage_tempo><stage_role>development</stage_role><node><node_goal>节点目标</node_goal><turn pacing="setup">日常</turn>${tagTurns_ACU(5, '目标', 1)}</node>`;
+    // 修补回复既无 <fix> 也无整份大纲：不再追问，直接接受默认，省下一次注定无用的调用。
     const { planner, callInternalAi } = createPlanner_ACU([softDraft, '我不知道怎么补']);
     const result = await planner.plan(request_ACU(settings_ACU(0)));
     expect(callInternalAi).toHaveBeenCalledTimes(2);
     expect(result).toMatchObject({ attempts: 1, repairRounds: 1, inferredFields: 3 });
     expect(result.outline.nodes[0].turns[0]).toMatchObject({ function: 'transition', mainlineDelta: 'hold', timeAdvance: 'same_day', inferred: ['function', 'mainlineDelta', 'timeAdvance'] });
+    // 漏写的阶段标题/目标由节点信息兜底，不作为结构错误。
     expect(result.outline.title).toBe('未命名阶段');
     expect(result.outline.goal).toBe('节点目标');
 
@@ -205,6 +217,7 @@ describe('ContinuationOutlinePlanner_ACU', () => {
     await expect(planner.plan(request_ACU(settings_ACU(1)))).resolves.toMatchObject({ attempts: 2, outline: { totalTurns: 6 } });
     const retryContent = lastMessageContent_ACU(callInternalAi, 1);
     expect(retryContent).toContain('CONTINUATION_OUTLINE_TOTAL_TURNS_OUT_OF_RANGE@outline_validate');
+    // 回灌必须带具体数字（min/max/actual），否则模型只能瞎猜再撞一次墙。
     expect(retryContent).toContain('"min":6');
     expect(retryContent).toContain('"max":10');
     expect(retryContent).toContain('"actual":2');
@@ -243,6 +256,7 @@ describe('ContinuationOutlinePlanner_ACU', () => {
   });
 
   it('重规划的节奏校验只作用于剩余轮次：已完成的高压前缀不参与判定', async () => {
+    // 旧大纲前 4 轮全是迁移回填的 pressure，全量校验必挂；只校验新排的 4 轮才排得出来。
     const legacyPrefix: StageOutline_ACU = { ...buildOutline_ACU(6), nodes: [{ id: 'node-1', title: '节点', goal: '节点目标', suggestedTurns: 6, turns: Array.from({ length: 6 }, (_, index) => ({ id: `turn-${index + 1}`, goal: `目标 ${index + 1}`, pacing: 'pressure' as const })) }] };
     const remainingOnly = `<node>\n<node_title>剩余</node_title>\n<node_goal>目标</node_goal>\n${tagTurns_ACU(4, '剩余目标')}\n</node>`;
     const { planner } = createPlanner_ACU([remainingOnly]);
@@ -331,13 +345,16 @@ describe('ContinuationOutlinePlanner_ACU', () => {
       reason: 'manual_replan',
       replanConstraints: { previousOutline: previous, completedTurns: 2, expectedRemainingTurns: 4 },
     }));
+    // 前缀逐字保留：原 node/turn id 与 goal 不变，截断处 suggestedTurns 重算。
     expect(result.outline.nodes[0]).toMatchObject({ id: 'node-1', suggestedTurns: 2 });
     expect(result.outline.nodes[0].turns).toEqual([
       { id: 'turn-1', goal: '目标 1', pacing: 'setup', function: 'transition', mainlineDelta: 'hold', timeAdvance: 'same_day', timeAnchor: undefined },
       { id: 'turn-2', goal: '目标 2', pacing: 'pressure', function: 'conflict', mainlineDelta: 'step', timeAdvance: 'continuous', timeAnchor: undefined },
     ]);
+    // 剩余额度放宽：旧额度 4 轮，模型给了 5 轮，拼接后 7 轮仍在 standard 范围内。
     expect(result.outline.totalTurns).toBe(7);
     expect(result.outline.nodes[1]).toMatchObject({ title: '改写节点', suggestedTurns: 5 });
+    // 模型未重述阶段标题/目标时沿用旧值。
     expect(result.outline).toMatchObject({ title: '阶段标题', goal: '阶段目标' });
   });
 
@@ -402,6 +419,7 @@ describe('大纲 user 预填充恒收尾（TT 移植上游 255dfd62）', () => {
     const tail = messages[messages.length - 1];
     expect(tail.content).toBe(USER_PREFILL_CONTENT_ACU);
     expect(tail.role).toBe('user');
+    // 注入段落在预填充之前，而不是把预填充挤出收尾位。
     const injected = messages[messages.length - 2];
     expect(injected.content).toContain('【当前故事总纲】');
     expect(injected.content).toContain('启用大纲全文标记OUTLINE');
@@ -445,6 +463,7 @@ describe('大纲 user 预填充恒收尾（TT 移植上游 255dfd62）', () => {
     }));
     const messages = callInternalAi.mock.calls[0][0] as Array<{ content: string }>;
     expect(messages[messages.length - 1].content).toBe(USER_PREFILL_CONTENT_ACU);
+    // 默认组已引用 $STORY_ARC/$OUTLINE_WINDOW：不再重复补注入。
     expect(messages.some(message => message.content.includes('【当前故事总纲】\n总纲已在提示词引用'))).toBe(false);
   });
 });

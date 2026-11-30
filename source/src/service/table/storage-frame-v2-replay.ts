@@ -40,6 +40,14 @@ interface V2FrameRef_ACU {
 // 在途共享只合并同时发生的只读请求。带观察回调、取消信号或调度预算的调用各自回放。
 const inflightV2Replays_ACU = new Map<string, Promise<TableReplayResultV2_ACU | null>>();
 
+/**
+ * chat 数组的身份令牌：`String(chat)` 走 `Array.join`，对象楼层只编码长度
+ * （`{…}` 全变成 `[object Object]`），等长的两个不同聊天会算出同一个 key。
+ * TT 切聊天是同页 emit、无 reload，A 的冷回放尚未 settle 时 B 的加载合并到达
+ * 即会命中——B 拿到 A 的表数据当基线。WeakMap 只认数组对象身份：同数组并发
+ * （唯一被测形态）行为不变，跨数组共享被禁。调用方若传 clone（每次新数组）
+ * 即天然退出去重——只是多做一次全量回放的 fail-open，无串味风险。
+ */
 const chatIdentityTokens_ACU = new WeakMap<object, number>();
 let chatIdentitySeq_ACU = 0;
 
@@ -56,8 +64,10 @@ function buildInflightReplayKey_ACU(
   isolationKey: string,
   options: LoadTableStateFromFramesV2Options_ACU,
 ): string | null {
+  // 与 core 口径一致：只有显式 false 才是纯只读；默认（undefined）有副作用，不得去重。
   if (options.updateRuntimeState !== false) return null;
   if (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0) return null;
+  // entry 观察回调是调用方私有副作用：共享 core 只会触发启动方的回调，不得去重。
   if (typeof options.onEntryApplied === 'function') return null;
   if (options.replayEvidence) return null;
   if (options.signal) return null;
@@ -65,6 +75,10 @@ function buildInflightReplayKey_ACU(
   const template = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
   return [
     'chat-ref',
+    // chat 数组对象身份（WeakMap 令牌）。同一数组内容原地变化时令牌仍相同，
+    // 若调用方在两次调用间原地 mutate chat（fill run 每批提交），in-flight
+    // 窗口内令牌相同而内容不同——由调用方保证 fill 提交不在并发 replay 窗口
+    // 内发生（commit lock 内串行），否则此处只合并同一时刻的请求，语义安全。
     chatIdentityToken_ACU(chat),
     // 宿主可能复用聊天数组。首尾消息对象的身份也进入键，隔开切换前后的请求。
     'head', chat.length > 0 && chat[0] && typeof chat[0] === 'object' ? chatIdentityToken_ACU(chat[0]) : 'none',
@@ -79,6 +93,14 @@ function buildInflightReplayKey_ACU(
 
 export type TableScheduleSummaryV2_ACU = NonNullable<TableCheckpointV2_ACU['scheduleSummary']>;
 
+/**
+ * 冷回放入口统一使用的让步预算（毫秒）。
+ *
+ * 长聊天冷 hydrate（切聊加载、可视化器打开）是一次同步密集的全量回放，
+ * 在 frame/entry 边界按预算让出事件循环可避免主线程长冻结。
+ * 取 12ms：落在回放文档建议的 8～16ms 区间内，且远小于用户可感知的交互阈值。
+ * 缺省不传 = 永不让出（既有调用方语义不变）；只有显式传参的冷入口才让出。
+ */
 export const COLD_REPLAY_YIELD_BUDGET_MS_ACU = 12;
 
 export type TableReplayBaseKindV2_ACU =
@@ -86,11 +108,19 @@ export type TableReplayBaseKindV2_ACU =
   | 'replacement_anchor'
   | 'temporary_template_baseline'
   | 'spv79_transition_checkpoint'
+  /** 从持久化的通用兼容过渡根（compatTransitionCheckpoint）起算的严格回放。 */
   | 'compat_transition_checkpoint'
+  /** 严格回放失败后由 Tier-1 宽容回放直接产出的可用结果（未固化）。 */
   | 'compat_tolerant_replay';
 
 export interface TableReplayCompatibilityRepairV2_ACU {
   kind: 'temporary_sheet_anchor';
+  /**
+   * `provisional` means this replay reconstructed a usable state from an
+   * external template and can be converged by a verified checkpoint. Missing
+   * severity is deliberately interpreted as structural by consumers: old
+   * persisted diagnostics must never become less strict merely by upgrading.
+   */
   severity?: 'provisional' | 'structural';
   sheetKey: string;
   messageIndex: number;
@@ -106,9 +136,27 @@ export function hasStructuralReplayCompatibilityRepairs_ACU(
   return Boolean(repairs?.some(repair => repair.severity !== 'provisional'));
 }
 
+/**
+ * 列名重绑由帧和表结构唯一决定，不需要固化。
+ * 诊断仅写日志。若加入 compatibilityRepairs，仍以该数组非空判定只读的调用方会误拦写入或模板切换。
+ */
+/**
+ * Tier-1 兼容宽容回放结果的诊断载体（仅 baseKind='compat_tolerant_replay' 携带）。
+ *
+ * 与 compatibilityRepairs（temporary_sheet_anchor 模型，含 sheetKey/seq/
+ * templateFingerprint 定位）不同，宽容态的容忍项是逐类计数/明细（见
+ * LegacyToleranceReport_ACU），无法映射成单个补锚 repair；刻意不写入
+ * compatibilityRepairs，避免既有 `compatibilityRepairs?.length` 门闸把宽容态
+ * 误判为「可收敛的临时补锚」。
+ */
 export interface LegacyToleranceDiagnosis_ACU {
   tolerances: string[];
   strictError: string;
+  /**
+   * 两代 sheetKey 身份归并明细（fromKey→toKey、覆盖/并入行数）。归并按 key 优先级
+   * 选赢家、不做列身份转换，因此这里是「兼容读副本发生了什么」的证据，供恢复诊断
+   * 与身份归一化恢复消费，不是可直接持久化的映射。
+   */
   identityRemaps: SheetIdentityRemap_ACU[];
 }
 
@@ -117,18 +165,37 @@ export interface TableReplayResultV2_ACU {
   baseKind: TableReplayBaseKindV2_ACU;
   compatibilityRepairs?: TableReplayCompatibilityRepairV2_ACU[];
   requiresCheckpointConvergence?: boolean;
+  /** 阶段 A 观测：单次回放的纯数值安全指标（可选，兼容既有调用方）。 */
   metrics?: TableReplayMetricsV2_ACU;
+  /** 仅 compat_tolerant_replay 携带：容忍项明细与严格失败原因（诊断用，不落盘）。 */
   legacyToleranceDiagnosis?: LegacyToleranceDiagnosis_ACU;
+  /**
+   * 严格回放期间发生的同名 sheetKey 接管（模板演进：同一张表在旧历史与新模板
+   * 中持有不同 key）。这是**严格语义**的一部分——表内容以事件数据为准，旧行
+   * 数记入 supersededRows——结果仍是严格可写历史，不设
+   * requiresCheckpointConvergence；字段仅供诊断/UI 展示接管明细。
+   */
   identityMerges?: SheetIdentityRemap_ACU[];
+  /** 阶段 H：本次调用实际捕获到的 boundary 消息索引（前向捕获命中时设置）。 */
   capturedBoundary?: number;
 }
 
+/**
+ * Tier-1 兼容回放的容忍命中报告。每一项对应 spv7.9 读取器语义中一个与
+ * canonical 严格语义不同的行为；计数供日志与过渡根固化 provenance 使用。
+ */
 export interface LegacyToleranceReport_ACU {
+  /** 帧内 logEntries 按 seq 重排且与物理顺序不同的帧数。 */
   outOfOrderSeqSorted: number;
+  /** legacy meta_update.sourceData.ddl 按 7.9 Object.assign 语义应用的次数。 */
   legacyMetaUpdateDdlApplied: number;
+  /** 被跳过的未知 operation kind（7.9 行为：跳过 + warn）。 */
   unknownOperationKindsSkipped: string[];
+  /** row_upsert 宽松语义（找到即替换、找不到 push）命中的次数。 */
   lenientRowUpserts: number;
+  /** table_edit_dsl insertRow 使用旧行号算法 String(content.length) 的次数。 */
   legacyDslRowIdAllocations: number;
+  /** 两代 sheetKey 身份归并记录。 */
   identityRemaps: SheetIdentityRemap_ACU[];
 }
 
@@ -143,8 +210,21 @@ export function createLegacyToleranceReport_ACU(): LegacyToleranceReport_ACU {
   };
 }
 
+/**
+ * 写路径拒绝「兼容只读态」历史时的统一关键短语。所有写门闸（persist 单写/批量、
+ * merge base、追平预检/终态验证、runtime-only flush、模板提交）的拒绝文案都包含它；
+ * isCompatReadonlyWriteRejection_ACU 据此识别该类失败以触发「先固化、再重试提交」。
+ */
 export const V2_COMPAT_READONLY_MARKER_ACU = '仅可经兼容宽容回放读出';
 
+/**
+ * 兼容只读态的用户指引：按是否含 sheetKey 身份归并分支，
+ * 说明系统的真实行为——不含身份归并的兼容结果由加载路径在后台自动固化为过渡根
+ * （scheduleCompatTransitionFixation_ACU，没有手动固化按钮）；含身份归并的不会
+ * 自动固化，且当前版本没有身份归一化自助修复入口，只能指向真实存在的
+ * 「历史恢复诊断」入口与原始 frame 备份导出。不再指向从未存在过的
+ * 「固化兼容回放为过渡根」按钮或「诊断 V2 数据恢复」分节名。
+ */
 export function buildCompatReadonlyGuidance_ACU(diagnosis?: LegacyToleranceDiagnosis_ACU | null): string {
   return (diagnosis?.identityRemaps?.length || 0) > 0
     ? '该历史含 sheetKey 身份归并，不会自动固化，当前版本无法自助修复：请到「数据管理」→「备份与恢复」→「历史恢复诊断」点「诊断」查看，并导出日志与原始 frame 备份反馈。'
@@ -166,6 +246,10 @@ export function isCompatReadonlyWriteRejection_ACU(error: unknown): boolean {
   return message.includes(V2_COMPAT_READONLY_MARKER_ACU);
 }
 
+/**
+ * 写时严格探针的拒绝标记：本次增量叠加到目标楼层历史上不能严格回放。
+ * 与兼容只读门闸不同，这类拒绝是"这份增量"的问题（历史未被写坏），调用方可按模型错误重试。
+ */
 export const V2_WRITE_GUARD_MARKER_ACU = '写入时基底与回放基底不一致';
 
 export function buildAppendedOperationsWriteRejectionMessage_ACU(detail: string): string {
@@ -177,6 +261,7 @@ export function isAppendedOperationsWriteRejection_ACU(error: unknown): boolean 
   return message.includes(V2_WRITE_GUARD_MARKER_ACU);
 }
 
+/** 报告 → 命中容忍项代码列表（去重），用于日志与 compat 过渡根的 tolerances 字段。 */
 export function summarizeLegacyToleranceReport_ACU(report: LegacyToleranceReport_ACU): string[] {
   const codes: string[] = [];
   if (report.outOfOrderSeqSorted > 0) codes.push(`out_of_order_seq:${report.outOfOrderSeqSorted}`);
@@ -195,27 +280,124 @@ export interface LoadTableStateFromFramesV2Options_ACU {
   maxMessageIndex?: number;
   updateRuntimeState?: boolean;
   throwOnRecoveryRequired?: boolean;
+  /**
+   * 默认关闭，保留无锚点 artifacts 返回 null 的 fail-closed 契约。
+   * 开启后只允许从有效模板建立 header-only 临时基线，且仍拒绝孤立 data_replace。
+   * 写入编排器应同时开启 throwOnRecoveryRequired，避免把待确认恢复误当成空表。
+   */
   allowTemporaryTemplateBaseline?: boolean;
+  /** apply 仅在明确 sql_sheet_batch.sheetKey 缺失时使用同 key 模板表做内存临时补锚。 */
   compatibilityMode?: 'apply' | 'disabled';
+  /**
+   * 兼容宽容回放命中宿主当前聊天时是否调度后台固化（默认 'schedule'）。
+   * 恢复诊断等纯读取诊断用 'skip'：诊断不得隐式改历史，也避免与自己随后生成的固化 plan 竞争。
+   */
   backgroundFixation?: 'schedule' | 'skip';
   performanceRunId?: string;
   performanceParentSpanId?: string;
+  /**
+   * 阶段 B2：单轮 replay alias registry 复用（默认开启；显式 false 关闭，
+   * 供冷基线测试与紧急回滚）。同一 stateEpoch 内的连续 DML SQL 复用表/列
+   * alias registry，结构事件（data_replace / sheet checkpoint / schema migrate /
+   * sheet_replace / meta_update / table_edit_dsl / temporary anchor / legacy patch
+   * 的 sheet_replace/meta_update）使 epoch 递增并失效缓存。
+   */
   enableAliasContext?: boolean;
+  /**
+   * 阶段 E：单次 v2-replay 的仅内存复用证据（可选）。传入时，本调用在满足
+   * validateV2ReplayEvidenceFresh_ACU 全部条件后直接复用上次 replay 结果；
+   * 不满足或未传入 = 照常冷 replay（fail-open）。只有满足严格条件（full_checkpoint
+   * 基、无结构 repair、同 chat 引用、同 boundary、updateRuntimeState:false）的
+   * 成功结果才会写入 evidence。绝不持久化。
+   */
   replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null;
+  /**
+   * 阶段 I：只读 replay 的取消信号（可选）。
+   *
+   * 仅在 `updateRuntimeState === false` 时生效：副作用路径会改写全局 schedule
+   * state，中途抛出会留下半完成的 mutation，因此不接受取消。取消只在 frame/entry
+   * 边界、replay state 完整时检查，绝不在单条 SQLite batch 或事务半执行状态中断。
+   *
+   * 命中取消时抛 V2ReplayAbortedError_ACU，调用方须据此区分「用户取消/切聊天」与
+   * 「回放真的失败」，并且不得让被取消的旧结果覆盖新聊天状态。
+   */
   signal?: AbortSignal;
+  /**
+   * 阶段 I：受控主线程让步预算（毫秒，可选）。
+   *
+   * 仅在 `updateRuntimeState === false` 时生效：副作用路径（replayEventForState_ACU /
+   * replayCheckpointSchedule_ACU）改写全局 schedule state，中途让出会引入重入窗口，
+   * 比不让出更危险，因此不接受 yield。
+   *
+   * 语义：自上次让出起累计处理超过该预算后，在 frame/entry 边界（replay state 完整、
+   * 未处于单条 SQLite batch 或事务半执行状态）让出事件循环一次。建议 8～16ms；
+   * 未传 = 不让出（与基线行为完全一致）。恢复后由同一边界的取消检查复查 signal。
+   */
   yieldBudgetMs?: number;
+  /**
+   * 阶段 H：多 boundary 前向捕获（可选）。
+   *
+   * 传入严格递增的消息索引数组时，本次调用在 frame 循环中按消息顺序推进，
+   * 每当 frameRefs 的消息索引命中该数组就 materialize 并深克隆捕获一次快照，
+   * 返回 Map<boundary, TableReplayResultV2_ACU>。
+   *
+   * 只对「所有 boundary 共享同一起算 full checkpoint」的场景生效：此时从同一
+   * checkpoint 起算、沿 frame 顺序推进到各 boundary，语义与「分别冷 replay 到
+   * 每个 boundary」完全一致（同一 state/aliasContext/runtime 生命周期，alias
+   * registry 推导不丢）。任何 boundary 起算 checkpoint 不同（跨 checkpoint 段）
+   * 时，本选项被忽略，调用方应回退逐次冷 replay。
+   *
+   * 仅在 updateRuntimeState:false（只读路径）生效；副作用路径不得用多 boundary
+   * 捕获（中间 materialize 会破坏 schedule replay 的连续性）。
+   */
   captureBoundaries?: number[];
+  /**
+   * 阶段 H：前向捕获结果写入的目标容器（可选）。
+   *
+   * 与 captureBoundaries 配合：core 在每个命中 boundary 处 materialize 并深克隆
+   * 快照后写入此 Map（key=boundary 消息索引）。仅 updateRuntimeState:false 生效。
+   * 未传入时 core 使用内部临时 Map（快照随调用结束丢弃，等价于无 capture 消费方，
+   * 零额外成本）。外层多 boundary API 必须传入才能读回各 boundary 快照。
+   */
   captureSink?: Map<number, TableReplayResultV2_ACU>;
+  /**
+   * entry 粒度只读观察回调（可选；纪要向量镜像 rowId 时间线用）。
+   *
+   * 每条 table entry 的 operations / patches 应用完毕、replay state 完整（未处于
+   * 单条 SQLite batch 或事务半执行状态）时调用一次。回调通过 context.readSheet
+   * 按 sheetKey 读取当前状态的单表深克隆：读取前 core 会 materialize SQL runtime，
+   * 随后 SQL op 重新 hydrate（与 captureBoundaries 同一代价模型），因此调用方应只对
+   * 真正需要观察的 entry 读取。
+   *
+   * 仅在 updateRuntimeState:false（只读路径）允许；副作用路径传入直接抛错。
+   * 传入回调的调用与 replayEvidence 复用、in-flight 去重严格互斥：命中复用会跳过
+   * core 导致回调一次都不触发；共享 core 只会触发启动方的回调。
+   *
+   * 被 transition cutoff / replacement anchor 整条跳过的 entry 不触发回调。
+   */
   onEntryApplied?: (context: V2ReplayEntryAppliedContext_ACU) => void | Promise<void>;
 }
 
+/** onEntryApplied 回调上下文。 */
 export interface V2ReplayEntryAppliedContext_ACU {
   messageIndex: number;
   aiFloor: number;
   entry: TableMutationLogEntryV2_ACU;
+  /**
+   * 读取当前 replay state 中的单表（经同名 sheetKey 身份重定向），返回深克隆；
+   * 该表不存在返回 null。
+   */
   readSheet: (sheetKey: string) => Promise<Sheet_ACU | null>;
 }
 
+/**
+ * 阶段 I：只读 replay 被 AbortSignal 取消时抛出的专用错误。
+ *
+ * 独立类型而非裸 Error：调用方必须能把取消与真实失败区分开——前者不应触发 V2 恢复
+ * 流程、不应记为回放故障。消息刻意不含 `duplicate_row_id`，因此不会被
+ * loadTableStateFromFramesV2Detailed_ACU 的 SPv7.9 过渡 checkpoint 分支误捕
+ * （那条分支会写持久化数据，绝不能由取消触发）。
+ */
 export class V2ReplayAbortedError_ACU extends Error {
   readonly code = 'v2_replay_aborted';
   constructor(message = '[V2 Replay] 回放已取消。') {
@@ -224,6 +406,13 @@ export class V2ReplayAbortedError_ACU extends Error {
   }
 }
 
+/**
+ * 单次 v2-replay 的纯数值安全指标（阶段 A 观测）。
+ *
+ * 只允许有限整数计数，绝不记录 SQL 文本、表名、角色内容、单元格、DDL 原文或
+ * 聊天标识。仅在同一调用链内存活，由 loadTableStateFromFramesV2DetailedCore_ACU
+ * 创建并在 perf span 结束时上报，不写入模块全局或跨请求复用。
+ */
 export interface TableReplayMetricsV2_ACU {
   frameCount: number;
   logEntryCount: number;
@@ -233,12 +422,17 @@ export interface TableReplayMetricsV2_ACU {
   tableAliasBuildCount: number;
   columnAliasBuildCount: number;
   aliasInvalidateCount: number;
+  /** 表/列 alias registry 命中已缓存 registry 的次数（与 build 次数互补）。 */
   aliasCacheHitCount: number;
   sqliteHydrateCount: number;
   sqliteMaterializeCount: number;
+  /** evidence 复用命中次数（整轮冷回放被跳过）。单次调用最多 1。 */
   replayReuseCount: number;
+  /** 传入了 evidence 但判定失配、回退冷回放的次数。单次调用最多 1。 */
   replayReuseFallbackCount: number;
+  /** 阶段 G2：本次结果与并发/紧邻的同 key 调用共享（in-flight 去重命中）。单次调用最多 1。 */
   replayShareCount: number;
+  /** 阶段 I：本调用实际让出事件循环的次数（时间预算耗尽才 +1）。 */
   yieldCount: number;
 }
 
@@ -262,12 +456,36 @@ export function createReplayMetrics_ACU(): TableReplayMetricsV2_ACU {
   };
 }
 
+/**
+ * 阶段 B：单轮 replay 的 alias registry 复用上下文（纯计算，非缓存）。
+ *
+ * 只在一次 `loadTableStateFromFramesV2DetailedCore_ACU` 调用内存活，绝不写入
+ * 模块全局或跨请求复用。`stateEpoch` 代表 JS authoritative state 的逻辑版本：
+ * 任何会改变结构证据的事件（full/replacement base 切换、sheet checkpoint、
+ * introduction/reveal/rebase/hide、temporary anchor、data_replace、
+ * sheet_schema_migrate、sheet_replace、会改结构的 meta_update/table_edit_dsl、
+ * materialize 后任何 JS state 修改、supplemental template 结构 fingerprint 变化）
+ * 都必须递增 epoch 并清空缓存。
+ *
+ * 基础 Map/Set 视为只读。operation 特有的历史 tableName、short sheetKey 等
+ * 兼容 alias 必须通过派生副本叠加，不能污染后续 operation（计划 3.1）。
+ */
 interface ReplayAliasContext_ACU {
+  /** 当前 JS authoritative state 的逻辑版本。 */
   stateEpoch: number;
+  /** 按 epoch 缓存的基础表 alias（不含 operation 特有的历史 tableName）。 */
   tableAliasRegistry: Map<string, string> | null;
+  /** 按 epoch 缓存的基础表 alias 冲突集。 */
   tableConflictRegistry: Set<string> | null;
+  /**
+   * 按 epoch + supplementalFingerprint 缓存的列身份 registry，按 physicalName
+   * 惰性构建：只包含本 epoch 内被 sql_sheet_batch 实际命中的表（阶段 D）。
+   * 每表构建一次并缓存，结构事件经 invalidateReplayAliasContext_ACU 整体清空。
+   */
   columnAliasRegistry: Map<string, import('../../shared/sql-read-resolver').SheetColumnAliasMapResult_ACU> | null;
+  /** 观测计数引用（与 metrics 同一对象）。 */
   metrics: TableReplayMetricsV2_ACU;
+  /** 测试和回滚开关。 */
   enabled: boolean;
 }
 
@@ -282,6 +500,7 @@ function createReplayAliasContext_ACU(metrics: TableReplayMetricsV2_ACU): Replay
   };
 }
 
+/** 结构事件使 epoch 递增并清空全部 registry 缓存。 */
 function invalidateReplayAliasContext_ACU(context: ReplayAliasContext_ACU): void {
   context.stateEpoch += 1;
   context.tableAliasRegistry = null;
@@ -290,6 +509,17 @@ function invalidateReplayAliasContext_ACU(context: ReplayAliasContext_ACU): void
   if (context.metrics) context.metrics.aliasInvalidateCount += 1;
 }
 
+/**
+ * 阶段 B1：集中失效判定——operation 是否改变表/列身份证据。
+ *
+ * 失效矩阵（与计划 4.1 一致）：
+ * - 必须失效：full/replacement base 切换、per-sheet checkpoint/timeline introduction、
+ *   temporary anchor、data_replace、sheet_schema_migrate、sheet_replace、meta_update、
+ *   table_edit_dsl、legacy patch 中的 sheet_replace/meta_update；
+ * - 不失效：row_upsert、row_delete 及仅数据行变化。
+ *
+ * 禁止继续在各分支散落凭感觉判断；所有调用点必须经此函数判定。
+ */
 function operationInvalidatesReplayAliasContext_ACU(
   operation: Pick<TableMutationOperationV2_ACU, 'kind'>,
 ): boolean {
@@ -306,10 +536,13 @@ function operationInvalidatesReplayAliasContext_ACU(
     case 'sql_sheet_batch':
       return false;
     default:
+      // 未知 kind 由 applyTableOperationV2Core_ACU 末尾 fail closed，
+      // 此处不提前抛错；按最保守语义视为结构事件。
       return true;
   }
 }
 
+/** 阶段 B1：legacy patch 是否改变表/列身份证据（与 operation 矩阵同源）。 */
 function patchInvalidatesReplayAliasContext_ACU(patch: Pick<TablePatchV2_ACU, 'kind'>): boolean {
   return patch.kind === 'sheet_replace' || patch.kind === 'meta_update';
 }
@@ -320,6 +553,9 @@ function isReplayableV2TagData_ACU(tagData: unknown): tagData is { storageFrame:
   const frame = (tagData as { storageFrame?: unknown }).storageFrame;
   if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return false;
   const rawFrame = frame as Record<string, unknown>;
+  // Only the old singleton log encoding is admitted here. Persist/write paths
+  // deliberately keep the canonical-array type guard and will reserialize only
+  // after their own validation succeeds.
   return rawFrame.version === 2
     && rawFrame.logEntries !== null
     && typeof rawFrame.logEntries === 'object'
@@ -333,6 +569,9 @@ function getV2FrameRefs_ACU(chat: any[], isolationKey: string, maxMessageIndex =
   for (let i = 0; i < chat.length && i <= maxMessageIndex; i += 1) {
     const message = chat[i];
     if (!message || message.is_user) continue;
+    // 载体纳入保持宽（隐藏楼仍可能挂帧），但**编号**必须用宽档 AI 楼口径：
+    // 该值经 applyEventToScheduleSummary 写入持久化的 lastFilledAiFloor/lastChangedAiFloor，
+    // 而调度侧拿它与宽档总数（countAiFloors_ACU）比较；口径不一致会让未记录楼层数被压到 0 以下而停更。
     if (isAiFloor_ACU(message)) aiFloor += 1;
 
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
@@ -346,6 +585,19 @@ function getV2FrameRefs_ACU(chat: any[], isolationKey: string, maxMessageIndex =
 
 
 
+/**
+ * 只读派生：表级可见性生命周期（统一事实来源，不落盘）。
+ *
+ * 唯一持久化历史权威是 per-sheet timeline；本函数把各 frame 的 timeline 事件
+ * 按楼层物理位置与 afterSeq 归并成一张表当前的可见性结论：
+ * - active：最后可验证 timeline 是 introduction / rebase / reveal；
+ * - hidden：最后可验证 timeline 是 hide（数据保留在 checkpoint.data）；
+ * - never_seen：历史无目标相关 timeline / checkpoint / log；
+ * - indeterminate：frame 容器、目标 checkpoint 或顺序无法判定。
+ *
+ * 该派生刻意不扫描业务 operation 内容；隐藏/显示状态完全由 timeline 表达，
+ * 避免把普通 SQL 写入的归属歧义再次当作生命周期事实。
+ */
 export function deriveSheetLifecycleFromFramesV2_ACU(
   chatArg: any[] | null | undefined,
   isolationKey: string,
@@ -360,6 +612,8 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   const transitionRef = lifecycleTransitionCandidate && (!lifecycleFullCheckpoint || lifecycleFullCheckpoint.messageIndex <= lifecycleTransitionCandidate.checkpoint.cutoff.messageIndex)
     ? lifecycleTransitionCandidate : null;
 
+  // 私有过渡根的语义是硬截断，而不是又一种可与旧 full checkpoint 合并的补丁。
+  // 因此根之前的所有 lifecycle 证据（包括 hide checkpoint）都必须被忽略。
   if (transitionRef) {
     for (const sheetKey of Object.keys(transitionRef.checkpoint.data)) {
       if (!sheetKey.startsWith('sheet_')) continue;
@@ -371,12 +625,19 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
     }
   }
 
+  // 起算点必须与 replay 对齐：回放以最后一个 full checkpoint 为基底，更早帧的
+  // per-sheet checkpoint 一律不再应用。若这里仍从全历史累积 active，早已被后续 full
+  // 快照淘汰的表会永久停留在 active，与同一时点的 replay 基线互相矛盾，使模板协调层
+  // 拿到「lifecycle=active 但基线不含该表」的不可自救状态。
   const fullCheckpointBaseIndex = findLastFullCheckpointFrameIndex_ACU(frameRefs);
   const transitionBaseIndex = transitionRef
     ? frameRefs.findIndex(ref => ref.messageIndex === transitionRef.messageIndex)
     : -1;
   const baseFrameIndex = transitionBaseIndex >= 0 ? transitionBaseIndex : fullCheckpointBaseIndex;
   if (!transitionRef && baseFrameIndex > 0) {
+    // full 快照对 active 集合权威，对 hidden 集合不权威：hide 的数据按设计只存在于
+    // hide checkpoint，不进 full checkpoint.data。基底之前因此只回收 hide 证据
+    // （含 restoreSourceData，compaction 迁移隐藏表依赖它），其余历史痕迹一律丢弃。
     collectHiddenLifecycleEntriesBeforeBase_ACU(frameRefs, baseFrameIndex, statusBySheetKey);
   }
 
@@ -387,8 +648,12 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
       sawIndeterminateFrame = true;
       continue;
     }
+    // frame/checkpoint/timeline 没有 operationIndex；cutoff 消息及之前的 artifact
+    // 都已被私有根吸收，不能仅跳过承载帧而让中间历史重新改变 lifecycle。
     if (transitionRef && !isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint)) continue;
 
+    // 全量 checkpoint = 该时点完整数据库快照：它列出的表为 active；它未列出的 active 表
+    // 已被该快照淘汰，必须撤销结论（hidden 保留可恢复数据，indeterminate 保留 fail-closed）。
     const frameCheckpoint = frame.checkpoint as any;
     const checkpointData = frameCheckpoint?.data;
     if (checkpointData && typeof checkpointData === 'object' && !Array.isArray(checkpointData)) {
@@ -409,10 +674,12 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
       }
     }
 
+    // per-sheet checkpoint 使用与 replay 相同的校验路径归一化，避免两处语义分叉。
     let validatedCheckpoints: TableSheetCheckpointV2_ACU[];
     try {
       validatedCheckpoints = getValidatedSheetCheckpoints_ACU(frame, ref.messageIndex);
     } catch (error) {
+      // frame 容器或 checkpoint 结构无法判定：该帧涉及的表全部 indeterminate（fail-closed）。
       const perSheetCheckpoints = (frame as any).perSheetCheckpoints;
       if (perSheetCheckpoints !== undefined && perSheetCheckpoints !== null
         && typeof perSheetCheckpoints === 'object' && !Array.isArray(perSheetCheckpoints)) {
@@ -426,6 +693,8 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
       continue;
     }
 
+    // 无 timeline 的 legacy checkpoint 在 replay 中于帧开头写回 active state；
+    // 派生结论与 replay 保持一致：视为 active（保留为恢复候选）。
     for (const checkpoint of validatedCheckpoints) {
       const { sheetKey } = checkpoint;
       if (!sheetKey.startsWith('sheet_')) continue;
@@ -437,6 +706,9 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
       };
     }
 
+    // timeline checkpoint 按 afterSeq 归并：hide → hidden，其余 → active。
+    // 与 replay 的 applyDueIntroductions 一致：afterSeq 在对应 log seq 之后生效；
+    // 同一帧多个 checkpoint 由 getValidatedSheetCheckpoints_ACU 归一并保序。
     const timelineCheckpoints = getValidatedTimelineCheckpointsForFrame_ACU(validatedCheckpoints);
     for (const checkpoint of timelineCheckpoints) {
       const { sheetKey } = checkpoint;
@@ -481,6 +753,11 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
 }
 
 
+/**
+ * 从 hide checkpoint 上附带休眠溯源信息（S3-4 休眠可见性）：
+ * createdAt（休眠时间）与可选的 hideSourcePresetName（休眠前活跃预设名，S3-4 起前向记录）。
+ * 两者均为展示性字段，缺失时不填充、不报错——历史 checkpoint 天然没有它们。
+ */
 function attachHideProvenance_ACU(
   entry: TableSheetLifecycleEntryV2_ACU,
   checkpoint: TableSheetCheckpointV2_ACU,
@@ -495,6 +772,7 @@ function attachHideProvenance_ACU(
   }
 }
 
+/** replay 的回放基底：最后一个 full checkpoint 所在帧在 frameRefs 中的下标（无则 -1）。 */
 function findLastFullCheckpointFrameIndex_ACU(frameRefs: V2FrameRef_ACU[]): number {
   for (let index = frameRefs.length - 1; index >= 0; index -= 1) {
     if ((frameRefs[index].frame as any)?.checkpoint?.kind === 'full') return index;
@@ -502,6 +780,12 @@ function findLastFullCheckpointFrameIndex_ACU(frameRefs: V2FrameRef_ACU[]): numb
   return -1;
 }
 
+/**
+ * 只回收回放基底之前的 hide 证据。hide 的表按设计不出现在 full checkpoint.data 中，
+ * 其数据唯一存放处就是 hide checkpoint；compaction 迁移隐藏表（chat-service）与
+ * reveal 恢复都依赖这份 restoreSourceData，所以它不能随基底之前的历史一起被丢弃。
+ * 其余 timeline（introduction / rebase / reveal）的可见性结论已被基底 full 快照取代。
+ */
 function collectHiddenLifecycleEntriesBeforeBase_ACU(
   frameRefs: V2FrameRef_ACU[],
   baseFrameIndex: number,
@@ -515,6 +799,8 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
     try {
       validatedCheckpoints = getValidatedSheetCheckpoints_ACU(frame, ref.messageIndex);
     } catch {
+      // 基底之前的帧在 replay 中本就不参与回放；结构不可判定时不产出 hide 证据，
+      // 由 compaction / reveal 各自的 fail-closed 路径继续兜底。
       continue;
     }
     for (const checkpoint of getValidatedTimelineCheckpointsForFrame_ACU(validatedCheckpoints)) {
@@ -542,6 +828,21 @@ function collectHiddenLifecycleEntriesBeforeBase_ACU(
 }
 
 
+/**
+ * 判定 frameRefs 中是否存在「无锚点 replay artifacts」——服务于「回放能否开始」。
+ *
+ * **语义差异警告**：本函数与 persist 层的 `frameHasSuffixReplayArtifact_ACU`
+ * （storage-frame-v2-persist.ts，chat-service 追平 preflight 也复用它）判定标准
+ * **刻意不同**，不要把两者「统一」：
+ *
+ * - 本函数问的是「这些帧里有没有任何需要回放的证据」。此处把 intrinsic 证据
+ *   （随根写入、无 timeline 的 per-sheet checkpoint；headRevision）也算作
+ *   artifact 是**正确**的：调用方在没有 full checkpoint 时据此决定是否允许用
+ *   模板临时基线回放，漏判会让本该恢复的历史被直接丢弃。
+ * - `frameHasSuffixReplayArtifact_ACU` 问的是「这个 frame 有没有不属于它自身
+ *   checkpoint 的后续增量」，用于判断某个 root 能否安全降级/前移，因此必须排除
+ *   intrinsic，否则正常的 header-only root 会被误判为携带后缀 artifact。
+ */
 function hasUnanchoredReplayArtifacts_ACU(frameRefs: V2FrameRef_ACU[]): boolean {
   return frameRefs.some(({ frame }) => {
     const persistedFrame = frame as unknown as Record<string, unknown>;
@@ -583,13 +884,31 @@ interface ReplacementAnchor_ACU {
   data: TableDataObject_ACU;
 }
 
+/**
+ * `data_replace` carries a complete post-state, so it is a self-sufficient
+ * replay base: everything logged before it is superseded by definition. Older
+ * histories that lost their full checkpoint can therefore still be replayed
+ * exactly from their last replacement onward.
+ *
+ * Only a structurally complete payload qualifies. A truncated or non-object
+ * `data` cannot be trusted as a base — adopting it would silently drop every
+ * sheet it fails to carry — so such entries are skipped and an earlier
+ * replacement is used instead.
+ */
 function findLastUsableReplacementAnchor_ACU(frameRefs: V2FrameRef_ACU[]): ReplacementAnchor_ACU | null {
   let anchor: ReplacementAnchor_ACU | null = null;
   for (const { messageIndex, frame } of frameRefs) {
+    // Anchor discovery must observe the same ordering the replay loop will use,
+    // otherwise a legacy frame with missing or repeated `seq` yields an anchor
+    // cursor that cannot be matched during replay and the truncation of
+    // superseded operations silently misfires. Warnings are suppressed here
+    // because the replay loop reports the same repair on the same frame.
     let entries: TableMutationLogEntryV2_ACU[];
     try {
       entries = getReplayOrderedFrameLogEntries_ACU(frame, { warnOnRepair: false });
     } catch {
+      // An undecodable frame cannot contribute an anchor. If it is inside the
+      // replayed range the main loop still fails loudly on it.
       continue;
     }
     for (const entry of entries) {
@@ -643,6 +962,14 @@ function applyEventToScheduleSummary_ACU(
   }
 }
 
+/**
+ * 带导入恢复声明的事件应用：changed 沿用覆盖语义；filled 改走 max 合并。
+ *
+ * filled 贡献先按声明钳制（`Math.min(decl, aiFloor)`，与 history 读取侧
+ * v2RestoreUpToAiFloor_ACU 同口径；无合法声明即应用楼层本身），再与既有值取 max——
+ * 同帧多 entry 谁先谁后不得影响前沿（真实 entry 与降级 entry 共存时顺序任意），
+ * 跨帧楼层递增时 max 与原覆盖语义逐字等价。
+ */
 function applyScheduleEventWithRestoreDeclMax_ACU(
   summary: TableScheduleSummaryV2_ACU,
   event: Pick<TableMutationLogEntryV2_ACU, 'filledSheetKeys' | 'changedSheetKeys' | 'groupKeys'> | undefined,
@@ -690,6 +1017,17 @@ function replaceState_ACU(state: TableDataObject_ACU, next: TableDataObject_ACU)
   Object.assign(state, deepClone_ACU(next));
 }
 
+/**
+ * Repairs ordering metadata of a legacy timeline shard for this replay only.
+ *
+ * `activateAtMessageIndex` is no longer an addressing key (the physical frame
+ * position is), so a missing or out-of-range value can be filled from the frame
+ * itself. A missing `afterSeq` has no single safe default: applying a hide too
+ * early makes the frame's own operations hit an already-deleted table, while
+ * applying an introduction/rebase/reveal too late overwrites business writes
+ * those operations performed. The checkpoint map does not record a position
+ * relative to log entries, so that ordering remains fail-closed.
+ */
 function normalizeSheetCheckpointTimelineForReplay_ACU(
   timeline: NonNullable<TableSheetCheckpointV2_ACU['timeline']>,
   context: { recordKey: string; frameMessageIndex: number; sheetKey: string },
@@ -726,6 +1064,17 @@ function normalizeSheetCheckpointTimelineForReplay_ACU(
   return { ...timeline, activateAtMessageIndex, afterSeq } as NonNullable<TableSheetCheckpointV2_ACU['timeline']>;
 }
 
+/**
+ * Normalizes per-sheet checkpoint metadata for replay without mutating the frame.
+ *
+ * Writers derive the map key from `checkpoint.sheetKey`, so both sides agree on
+ * anything written by a current version. Old archives can disagree, and every
+ * other reader in this codebase (purge, table history, mixed-storage evidence,
+ * persist) addresses these records by map key. The map key is therefore the
+ * effective identity when both sides are usable, and the usable side wins when
+ * only one is. Two records collapsing onto the same effective key stays
+ * rejected: adopting either would silently drop one sheet's checkpoint.
+ */
 function getValidatedSheetCheckpoints_ACU(
   frame: TableStorageFrameV2_ACU,
   frameMessageIndex: number,
@@ -783,6 +1132,15 @@ function getValidatedSheetCheckpoints_ACU(
   return normalized;
 }
 
+/**
+ * Normalizes legacy log ordering without mutating the persisted frame.
+ *
+ * Old writers could omit `seq`, or emit repeated / out-of-order values, but
+ * JSON array order still unambiguously preserves the order in which those
+ * entries were persisted. In that case we use the physical ordinal as an
+ * ephemeral sequence for this replay. Both state replay and schedule summary
+ * consume this function, so they cannot diverge on the same history.
+ */
 function getReplayOrderedFrameLogEntries_ACU(
   frame: TableStorageFrameV2_ACU,
   options: { warnOnRepair?: boolean } = {},
@@ -818,15 +1176,21 @@ function getReplayOrderedFrameLogEntries_ACU(
 function getValidatedTimelineCheckpointsForFrame_ACU(
   checkpoints: TableSheetCheckpointV2_ACU[],
 ): TableSheetCheckpointV2_ACU[] {
+  // shard 的物理承载 frame 是跨楼层回放位置；聊天插入、删除或导入会让旧的声明索引漂移。
+  // activateAtMessageIndex 不再作为寻址键，缺失或越界时由 getValidatedSheetCheckpoints_ACU
+  // 按 frame 物理位置补齐。同一 frame 内的真实生效顺序继续由 afterSeq 决定。
   return checkpoints.filter(checkpoint => checkpoint.timeline !== undefined);
 }
 
+// 分句与写入期共用 shared/sql-statement-splitter，写入与回放切分口径一致。
 function normalizeSqlStatementForReplay_ACU(statement: string): string {
   return normalizeStatementValues(normalizeSqlStructure(statement));
 }
 
 function normalizeSqlStatementsForReplay_ACU(statements: string[], options: { alignedParams?: boolean } = {}): string[] {
   if (options.alignedParams) {
+    // 带参数时每条存储语句对应一组参数（写入期按单条语句绑定执行），不能再分句后整体过滤，
+    // 否则后面的参数全部错位。存储语句切出的不是恰好一条时 fail-closed。
     return statements.map((statement, index) => {
       const pieces = splitSqlStatements_ACU(stripHtmlCommentMarkersOutsideSqlLiterals_ACU(String(statement || '')).trim());
       if (pieces.length !== 1) {
@@ -845,6 +1209,15 @@ interface SqlReplayRuntime_ACU {
   engine: SqliteEngine;
   syncBridge: SyncBridge;
   loaded: boolean;
+  /**
+   * replay 状态机当前权威状态：
+   * - `sqlite_loaded`：SQLite 是当前权威状态；离开 SQL 段时须先 materialize 到 `state`。
+   * - `js_materialized`：`state` 是当前权威状态；SQLite 已 dispose/未加载；连续
+   *   JS-native operations 直接修改 candidate，不重复 hydrate。
+   *
+   * 单一转换入口：materializeSqlRuntimeToState_ACU（SQLite → JS）与
+   * ensureSqlReplayRuntime_ACU（仅进入下一 SQL 段时 JS → SQLite）。
+   */
   mode: 'sqlite_loaded' | 'js_materialized';
 }
 
@@ -858,10 +1231,24 @@ function normalizeReplayState_ACU(state: TableDataObject_ACU, context: string): 
   replaceState_ACU(state, candidate);
 }
 
+/**
+ * Normalizes a candidate built from already-persisted history.
+ *
+ * Legacy payloads predate the row_id identity contract, so identity is restored
+ * first and only then handed to the strict canonical normalizer. Without this
+ * order, rows whose identity column was empty or absent are classified as
+ * deleted and the whole replay aborts — which is what made upgraded chats
+ * unreadable even though their data was intact.
+ *
+ * Newly constructed candidates (template baselines, freshly built checkpoints)
+ * must keep using normalizeReplayState_ACU so new writes stay strict.
+ */
 function normalizeHistoricalReplayState_ACU(state: TableDataObject_ACU, context: string): void {
   const candidate = deepClone_ACU(state);
   const identity = restoreLegacyRowIdentity_ACU(candidate);
 
+  // A repair that loses a row or a business cell is an implementation defect,
+  // not a data defect. Fail loudly instead of persisting a lossy candidate.
   const { conservation } = identity;
   if (conservation.rowCountAfter !== conservation.rowCountBefore
     || conservation.businessCellCountAfter !== conservation.businessCellCountBefore) {
@@ -926,6 +1313,9 @@ function summarizeUpgradeIssueLocations_ACU(issues: Array<{ code: string; sheetK
 }
 
 function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU): void {
+  // Restore legacy identity on the live state first: an empty or absent row_id
+  // is a legacy format trait, not a duplicate, and leaving it here would send
+  // the whole checkpoint down the strict reject path below.
   restoreLegacyRowIdentity_ACU(state);
 
   const probe = deepClone_ACU(state);
@@ -945,6 +1335,8 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
     issue.code === 'upgrade_duplicate_row_id'
     || issue.code === 'upgrade_seed_pool_conflict'
   ));
+  // These repair actions preserve every existing row and business cell. New
+  // writes remain strict; this exception is only for persisted legacy frames.
   const losslessIssueCodes = new Set([
     'upgrade_duplicate_row_id',
     'upgrade_seed_pool_conflict',
@@ -987,6 +1379,11 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
   );
 }
 
+/**
+ * 幂等 dispose：统一维护 runtime 生命周期收尾。
+ * 任何路径（materialize 成功后、operation 失败 finally、ownedRuntime 收尾）
+ * 都经此收敛，避免底层 dispose 非幂等时出现双释放；loaded/mode 状态同步。
+ */
 function disposeSqlReplayRuntime_ACU(runtime: SqlReplayRuntime_ACU): void {
   if (!runtime) return;
   try {
@@ -1002,13 +1399,33 @@ async function ensureSqlReplayRuntime_ACU(
   state: TableDataObject_ACU,
   options: { legacyDuplicateRowIds?: boolean; metrics?: TableReplayMetricsV2_ACU } = {},
 ): Promise<void> {
+  // 惰性 hydrate：仅在进入下一 SQL 段时从最新 `state` 加载一次。
+  // SQLite 已是当前权威状态时直接复用，禁止在每 operation 后重建。
   if (runtime.mode === 'sqlite_loaded') return;
   if (runtime.mode === 'js_materialized' && runtime.loaded) {
+    // 状态机不变量：js_materialized 时 SQLite 必须已 dispose（见 materialize），
+    // 因此这里的 loaded 只可能来自未 materialize 的初始构造，按未加载处理。
     disposeSqlReplayRuntime_ACU(runtime);
   }
+  // The snapshot handed to SQLite comes from persisted history, so legacy
+  // identity must be restored before strict hydrate. The export path below
+  // stays strict: by then every row has an identity, and a defect there would
+  // be ours, not the historical data's.
   if (!options.legacyDuplicateRowIds) normalizeHistoricalReplayState_ACU(state, 'snapshot');
   await runtime.engine.init();
   if (options.legacyDuplicateRowIds) runtime.syncBridge.loadSpv79LegacyDuplicateRowIdHistory(state);
+  // 回放必须复现写入时的 runtime schema 加载口径：写入端（sql-table-service.ts）一律带
+  // allowRuntimeDdlFallback。回放若拒绝同一回退，写入基底与回放基底必然分叉，
+  // 触发写入守卫（CREATE TABLE near )）并让该聊天的写入探针恒失败。
+  //
+  // 该 flag 在 sync-bridge 里有**两处**放宽边界，不是只有「首条 CREATE TABLE 失败」：
+  // ① resolve 期（sync-bridge.ts:307）：显式 DDL 缺少可用的 row_id INTEGER PRIMARY KEY
+  //    结构时 resolveEffectiveDDL 直接产出 fallback_invalid（见 schema-mapper.ts:128），
+  //    此时不要求 source==='explicit'、也不要求是第 1 条语句失败；
+  // ② 执行期（sync-bridge.ts:353）：source==='explicit' 且首条语句失败才再回退一次。
+  // 两处都只影响建表 schema：行标识与行宽校验在 DDL 之前跑（sync-bridge.ts:139-157）、
+  // 映射计划与 INSERT 串在 runBatch 之前生成、fallback 的 columnMap 覆盖全部表头，
+  // 故行数据 / 约束 / 映射错误照旧 fail-closed，sourceData.ddl 也不改写。
   else runtime.syncBridge.loadFromTableData(state, { strict: true, allowRuntimeDdlFallback: true });
   if (options.metrics) {
     options.metrics.sqliteHydrateCount += 1;
@@ -1040,6 +1457,11 @@ function exportSqlReplayRuntime_ACU(
   replaceState_ACU(state, getExportedSqlReplayRuntimeState_ACU(runtime, state, options));
 }
 
+/**
+ * 单一转换入口（SQLite → JS）：严格导出 SQLite 到 `state`，成功后 dispose Database
+ * 并将 runtime 标记为未加载。任何离开 SQL 段的路径（JS-native operation、sheet
+ * checkpoint、replay 结束）都必须先经过这里，确保不再出现新旧双 Database 同时存活。
+ */
 async function materializeSqlRuntimeToState_ACU(
   runtime: SqlReplayRuntime_ACU,
   state: TableDataObject_ACU,
@@ -1048,6 +1470,7 @@ async function materializeSqlRuntimeToState_ACU(
   if (runtime.mode !== 'sqlite_loaded' || !runtime.loaded) return;
   const exported = getExportedSqlReplayRuntimeState_ACU(runtime, state, options);
   if (options.metrics) options.metrics.sqliteMaterializeCount += 1;
+  // 先导出成功再 dispose：导出抛错时保持 SQLite 权威状态不变，由上层 finally 清理。
   replaceState_ACU(state, exported);
   disposeSqlReplayRuntime_ACU(runtime);
 }
@@ -1057,15 +1480,25 @@ function buildReplayCandidate_ACU(
   state: TableDataObject_ACU,
   options: { legacyDuplicateRowIds?: boolean } = {},
 ): TableDataObject_ACU {
+  // SQLite 已加载时返回 SQLite 权威状态（不 dispose；dispose 由
+  // materializeSqlRuntimeToState_ACU 在 JS 路径的提交前统一执行）。
   return runtime?.loaded
     ? getExportedSqlReplayRuntimeState_ACU(runtime, state, options)
     : deepClone_ACU(state);
 }
 
+/**
+ * 严格回放的同名身份接管上下文：一次回放调用内共享。
+ * - preferredKeys：当前模板/指导表侧 key，接管时优先保留（null = 无模板，退回历史 key/字典序）。
+ * - merges：本次回放实际发生的接管记录（随结果 identityMerges 带出）。
+ * - loserKeys/重定向：被接管掉的 key，用于阻止后续「目标表缺失 → 从模板临时补锚」把同名表再补回来，
+ *   同时让引用旧 key 的后续 operation 自动改绑到规范 key。
+ */
 interface ReplayIdentityMergeContext_ACU {
   preferredKeys: readonly string[] | null;
   merges: SheetIdentityRemap_ACU[];
   loserKeys: Set<string>;
+  /** 被归并/接管掉的 key → 规范 key：后续 operation / checkpoint 引用旧 key 时自动改绑。 */
   keyRedirects: Map<string, string>;
 }
 
@@ -1084,11 +1517,16 @@ function registerReplayKeyRedirect_ACU(identity: ReplayIdentityMergeContext_ACU,
   if (fromKey === toKey) return;
   identity.loserKeys.add(fromKey);
   identity.keyRedirects.set(fromKey, toKey);
+  // 已指向 fromKey 的旧重定向一并指向新的规范 key（链式接管）。
   for (const [key, target] of identity.keyRedirects) {
     if (target === fromKey) identity.keyRedirects.set(key, toKey);
   }
 }
 
+/**
+ * 回放 SQL 来自历史聊天，INSERT/UPDATE 的 VALUES 是用户剧情数据，不得进入错误文本（日志 / UI）。
+ * 保留「第 N 条语句失败: <语句摘要> → <SQLite 错误>」结构，下游按该格式解析序号与错误的逻辑不受影响（移植上游 132136a6）。
+ */
 function redactReplaySqlFailureMessage_ACU(message: string): string {
   const failure = /^([\s\S]*?第 \d+ 条语句失败:\s*)([\s\S]*)\s→\s([\s\S]+)$/.exec(message);
   if (!failure) return message;
@@ -1100,6 +1538,12 @@ function redactReplaySqlFailureMessage_ACU(message: string): string {
   return `${prefix}${summary} → ${sqliteError}`;
 }
 
+/**
+ * 休眠表（非首列空业务表头）在 SQL 活动路径中不建表，其历史 sql_sheet_batch 写入严格回放必撞
+ * no such table，整段历史因此只能兼容只读、之后写入全被拒；这些写入已无保留价值，跳过（也不补锚）。
+ * 目标表在当前回放状态中休眠，或缺失且当前模板同 key 表休眠时跳过；含结构 SQL 的 operation、
+ * 以及缺失且模板中也无法确认休眠的目标表，仍按原语义执行（fail-closed）。移植上游 132136a6。
+ */
 function shouldSkipDormantSqlSheetBatchForReplay_ACU(
   state: TableDataObject_ACU,
   operation: TableMutationOperationV2_ACU,
@@ -1112,6 +1556,7 @@ function shouldSkipDormantSqlSheetBatchForReplay_ACU(
   const resolvedKey = redirectReplaySheetKey_ACU(identity, operation.sheetKey);
   const sheet = (state as Record<string, unknown>)[resolvedKey] as Sheet_ACU | undefined;
   if (sheet && typeof sheet === 'object' && !Array.isArray(sheet)) return !isSqlActiveTemplateSheet_ACU(sheet);
+  // 被同名归并的 loser key：数据在 winner 表里，按原语义经别名回放。
   if (identity.loserKeys.has(operation.sheetKey)) return false;
   const templateSheet = (template as Record<string, unknown> | null | undefined)?.[operation.sheetKey] as Sheet_ACU | undefined;
   return !!templateSheet
@@ -1120,6 +1565,7 @@ function shouldSkipDormantSqlSheetBatchForReplay_ACU(
     && !isSqlActiveTemplateSheet_ACU(templateSheet);
 }
 
+/** 解析规范 key：沿重定向链到底（链在登记时已压平，最多再跳一次）。 */
 function redirectReplaySheetKey_ACU(identity: ReplayIdentityMergeContext_ACU | null | undefined, sheetKey: string): string {
   if (!identity) return sheetKey;
   let current = sheetKey;
@@ -1131,6 +1577,15 @@ function redirectReplaySheetKey_ACU(identity: ReplayIdentityMergeContext_ACU | n
   return current;
 }
 
+/**
+ * 同名接管（表的身份是表名，key 只是载体）：历史里出现一个 sheetKey 的锚点 / 整表替换，
+ * 而 state 中已有**同名**（显示名或别名重合）的其它 key 时，事件描述的就是「这张表现在
+ * 长这样」——写入时该表确实被重置为事件数据。因此不合并行：删除旧 key 的表，事件数据写入规范 key。
+ *
+ * 规范 key 的选择：模板/指导表侧 key（preferredKeys 命中者）> 已在 state 中的历史 key
+ * > 事件自身 key。被淘汰的 key 全部登记重定向，后续 operation 自动改绑。
+ * 返回事件数据应写入的 key；无同名冲突时原样返回 incomingKey（零改动）。
+ */
 function supersedeSameNameSheetForReplay_ACU(
   candidate: TableDataObject_ACU,
   incomingKey: string,
@@ -1164,6 +1619,7 @@ function supersedeSameNameSheetForReplay_ACU(
     const rows = Array.isArray(sheet?.content) ? Math.max(0, sheet.content.length - 1) : 0;
     delete (candidate as Record<string, unknown>)[key];
     if (key !== canonicalKey) registerReplayKeyRedirect_ACU(identity, key, canonicalKey);
+    // 记录方向恒为「被淘汰的 key → 规范 key」：规范 key 恰是被接管的旧 key 时，被淘汰的是事件 key。
     const remap: SheetIdentityRemap_ACU = {
       fromKey: key === canonicalKey ? incomingKey : key,
       toKey: canonicalKey,
@@ -1201,12 +1657,16 @@ async function applySheetCheckpointsForReplay_ACU(
   if (checkpoints.length === 0) return;
   if (context?.enabled) invalidateReplayAliasContext_ACU(context);
   else if (metrics) metrics.aliasInvalidateCount += checkpoints.length;
+  // sheet checkpoint 属 JS 语义：离开 SQL 段先 materialize（导出并 dispose）。
   await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
   const candidate = deepClone_ACU(state);
   for (const checkpoint of checkpoints) {
     if (checkpoint.timeline?.kind === 'sheet_hide') {
+      // hide：从 active replay state 移除该表的可见性（数据仍留存于 checkpoint.data 供后续 reveal）。
       delete candidate[redirectReplaySheetKey_ACU(identity, checkpoint.sheetKey)];
     } else {
+      // introduction / rebase / reveal：用 checkpoint.data 整表写入 replay state。
+      // 表的身份是表名：同名旧 key 的表被本事件接管（不合并行），写入规范 key。
       const sheet = deepClone_ACU(checkpoint.data);
       const targetKey = supersedeSameNameSheetForReplay_ACU(
         candidate,
@@ -1233,7 +1693,12 @@ function buildReplaySqlTableAliases_ACU(
     typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_$]*$/.test(value)
   );
 
+  // 基础 registry（buildSheetTableAliasMap_ACU + 短 sheetKey 别名）在同一
+  // stateEpoch 内不变，按 epoch 缓存；operation 特有的历史 tableName 是
+  // per-operation 派生叠加（派生副本，不污染缓存）。
   const useCache = Boolean(context?.enabled);
+  // 冷构建路径：整个 state 的物理表名只解析一次（O(S^2) → O(S) 拼音计算），
+  // 短 key 循环与 sql_sheet_batch 分支全部查 Map；缓存命中路径不重解析。
   const resolvedPhysicalNames = useCache && context!.tableAliasRegistry
     ? null
     : resolvePhysicalTableNames_ACU(state);
@@ -1246,9 +1711,11 @@ function buildReplaySqlTableAliases_ACU(
   } else {
     sharedRegistry = buildSheetTableAliasMap_ACU([state], {
       includeExtendedAliases: true,
+      // 冷构建已解析一次：直接复用，避免 buildSheetTableAliasMap_ACU 内重解析。
       preResolvedPhysicalNames: resolvedPhysicalNames ? [resolvedPhysicalNames] : undefined,
     });
     baseConflicts = new Set(sharedRegistry.conflicts);
+    // 短 sheetKey 别名也属基础不变部分，合并进基础 registry。
     const addBaseAlias = (alias: unknown, runtimeName: string): void => {
       const normalized = decodeSqlIdentifier_ACU(alias).normalize('NFKC').trim().toLocaleLowerCase('en-US');
       if (!normalized || baseConflicts.has(normalized) || sharedRegistry.conflicts.has(normalized)) return;
@@ -1275,6 +1742,7 @@ function buildReplaySqlTableAliases_ACU(
     if (metrics) metrics.tableAliasBuildCount += 1;
   }
 
+  // 派生副本：当前 operation 专属的历史 tableName 别名叠加。
   const aliases = new Map(sharedRegistry.aliases);
   const conflicts = new Set(baseConflicts);
   const addAlias = (alias: unknown, runtimeName: string): void => {
@@ -1289,6 +1757,10 @@ function buildReplaySqlTableAliases_ACU(
     aliases.set(normalized, runtimeName);
   };
   if (operation.kind === 'sql_sheet_batch') {
+    // operation.tableName 是写入当时的历史物理表名，属于历史事实。
+    // 表可能已改名（原名/拼音名互换）或该 sheetKey 暂不在当前 replay state 中，
+    // 但只要能确定目标运行时表，就必须为历史名注册别名，否则这条增量会以
+    // no such table 让整次回放失败。
     let target: string | null = null;
     if (state[operation.sheetKey]) {
       target = resolvedPhysicalNames
@@ -1302,6 +1774,7 @@ function buildReplaySqlTableAliases_ACU(
         );
       }
     } else {
+      // sheetKey 不在 state 中时，退而按历史表名在已注册别名里定位目标表。
       const historical = decodeSqlIdentifier_ACU(operation.tableName).trim().toLowerCase();
       target = aliases.get(historical) || null;
     }
@@ -1324,6 +1797,9 @@ async function applySqlBatchOperationV2_ACU(
   if (statements.length === 0) return;
   if (options.metrics) options.metrics.sqlOperationCount += statements.length;
   await ensureSqlReplayRuntime_ACU(runtime, state, options);
+  // 结构 SQL（CREATE/ALTER/DROP/RENAME）改变 runtime schema，无法证明与 JS
+  // state 在连续语句间保持同步；首版对含结构 SQL 的 operation 强制走冷 registry
+  // 路径（本次重建，不读取也不写入缓存），保证后续 DML 仍可用同 epoch 缓存。
   const hasStructuralSql = statements.some(statement => /^\s*(CREATE|ALTER|DROP|RENAME)\b/i.test(statement));
   const effectiveContext = hasStructuralSql ? null : context;
   const { aliases, conflicts, physicalNames } = buildReplaySqlTableAliases_ACU(state, operation, options.metrics, effectiveContext);
@@ -1331,6 +1807,10 @@ async function applySqlBatchOperationV2_ACU(
     lenient: true,
     ambiguousAliases: conflicts,
   });
+  // 列名重绑：仅 sql_sheet_batch 执行。sql_batch 是旧无归属类型，
+  // 不做列重绑（计划 3.2）。表重绑已把目标表改写为当前物理名，故列别名以该
+  // 物理名为 key 查询。列重绑抛错不捕获，让调用点的既有 wrapper 附加
+  // messageIndex / seq / operationIndex 上下文；不提供 lenient（计划 4.1）。
   let columnReboundStatements = replayStatements;
   if (operation.kind === 'sql_sheet_batch'
     && typeof operation.sheetKey === 'string'
@@ -1339,17 +1819,30 @@ async function applySqlBatchOperationV2_ACU(
     const targetTableName = physicalNames
       ? getPhysicalTableNameFromResolvedMap_ACU(physicalNames, sheetKey)
       : getPhysicalTableNameForSheet_ACU(state, sheetKey);
+    // 每个 operation 内构造：补锚经 commitReplayCandidate_ACU 更新 state 后，
+    // 这里天然拿到补锚后的最新 state，无需额外重建（计划 4.3 确认项）。
+    // target-first（计划 5.2）：target=state（checkpoint 权威），
+    // supplemental=当前模板 header-only（只提供别名证据，绝不提供目标列）。
+    // 列 registry 按 stateEpoch + supplementalFingerprint 缓存（阶段 B），
+    // 并按 physicalName 惰性构建（阶段 D）：同一 epoch 内每张被 sql_sheet_batch
+    // 命中的表只构建一次；结构 SQL 操作强制冷构建且不写入缓存（与表 alias 同策略）。
+    // columnAliasBuildCount 语义 = 每 epoch 每命中表一次构建（与既有单表断言一致）。
     const useColumnCache = Boolean(context?.enabled) && !hasStructuralSql;
     const targetTableKey = targetTableName.toLowerCase();
     let columnResult: SheetColumnAliasMapResult_ACU | null = null;
     if (useColumnCache && context!.columnAliasRegistry) {
+      // 命中本表已缓存的 registry（同一 epoch 内第二次及以后的 sql_sheet_batch）。
       columnResult = context!.columnAliasRegistry.get(targetTableKey) || null;
+      // 命中即计数；未命中会走下方冷构建并累加 columnAliasBuildCount。
       if (columnResult && options.metrics) options.metrics.aliasCacheHitCount += 1;
     }
     if (!columnResult) {
       columnResult = buildSheetColumnAliasMap_ACU(state, {
         supplementalSources: [supplementalTemplate],
         skipInvalidSupplementalSources: true,
+        // 惰性：只构建本 operation 命中的单张表（阶段 D）。等价性前提已由
+        // resolvePhysicalTableNames_ACU fail-loud 冲突保证：无物理名冲突时单表
+        // 构建与整库构建对该 physicalName 的 aliases/conflicts/evidence 逐字节一致。
         targetSheetKeys: new Set([sheetKey]),
       });
       if (useColumnCache) {
@@ -1368,11 +1861,14 @@ async function applySqlBatchOperationV2_ACU(
       targetTableName,
       {
         ambiguousColumns: columnConflicts.get(targetTableName),
+        // 歧义拒绝时给出全部候选列与各自证据来源。
         resolveAmbiguity: candidatesByAlias
           ? alias => candidatesByAlias.get(alias.toLowerCase()) || []
           : undefined,
         onRebound: ({ from, to }) => {
           reboundCount += 1;
+          // 阶段 B：列重绑日志聚合。历史长 SQL 段会产生大量重绑，逐条 warn
+          // 会在主线程制造 console 开销并淹没真实告警；仅显式诊断开关下输出明细。
           if (settings_ACU.performanceDiagnosticsEnabled) {
             logWarn_ACU(
               `[V2 Replay][column-rebind] sheetKey=${sheetKey}, from=${from}, to=${to}, `
@@ -1434,6 +1930,7 @@ function applyTablePatchLegacyDuplicateRowIds_ACU(
     const sourceData = patch.meta?.sourceData;
     if (sourceData && typeof sourceData === 'object' && !Array.isArray(sourceData)
       && Object.prototype.hasOwnProperty.call(sourceData, 'ddl')) {
+      // spv7.9 语义：meta_update.sourceData（含 ddl）按 Object.assign 合并应用。
       toleranceReport.legacyMetaUpdateDdlApplied += 1;
       logWarn_ACU(`[V2 Compat Replay] legacy meta_update.sourceData.ddl 按 spv7.9 语义应用：sheetKey=${patch.sheetKey}。`);
     }
@@ -1632,6 +2129,7 @@ function materializeSeedRowsForDslReplay_ACU(sheet: Sheet_ACU): void {
   }
   if (!Array.isArray(seedRows) || seedRows.length === 0) return;
   const headerRow = Array.isArray(sheet.content[0]) ? deepClone_ACU(sheet.content[0]) : ['row_id'];
+  // 与实时 DSL 路径保持同一身份契约：只有明确的 seedRows 新行能在物化时补 row_id。
   sheet.content = [headerRow, ...ensureStableRowIdsForSeedRows_ACU(seedRows)];
 }
 
@@ -1661,6 +2159,7 @@ function applyTableEditDslOperationV2_ACU(
       const headers = Array.isArray(sheet.content[0]) ? sheet.content[0].slice(1) : [];
       let firstCell: string;
       if (toleranceReport) {
+        // spv7.9 行号算法：row_id = 当前物理行数（含表头），与旧版可见状态一致。
         firstCell = String(sheet.content.length);
         toleranceReport.legacyDslRowIdAllocations += 1;
       } else {
@@ -1706,6 +2205,7 @@ async function applyTableOperationV2Core_ACU(
   options: {
     legacyDuplicateRowIds?: boolean;
     legacyTolerances?: LegacyToleranceReport_ACU;
+    /** 同名接管重定向上下文（严格回放主路径传入；其他调用方不传）。 */
     identity?: ReplayIdentityMergeContext_ACU | null;
   } = {},
   metrics?: TableReplayMetricsV2_ACU,
@@ -1719,6 +2219,8 @@ async function applyTableOperationV2Core_ACU(
     }
     throw new Error('[V2 Replay] operation 缺少有效 kind。');
   }
+  // 同名接管 / 归并后的 key 重定向：引用被淘汰 key 的 operation 一律改绑到规范 key
+  // （sheet_replace 自身的同名接管在其分支内再判定一次，这里先把已知重定向套上）。
   if (options.identity && typeof (operation as { sheetKey?: unknown }).sheetKey === 'string') {
     const originalKey = (operation as { sheetKey: string }).sheetKey;
     const redirectedKey = redirectReplaySheetKey_ACU(options.identity, originalKey);
@@ -1733,14 +2235,20 @@ async function applyTableOperationV2Core_ACU(
   const effectiveRuntime = runtime || ownedRuntime || null;
 
   try {
+    // 阶段 B1：集中失效判定。任何改变表/列身份证据的 operation 使 epoch 递增
+    // 并清空 registry 缓存；仅数据行变化（row_upsert/row_delete）不失效。
+    // 结构 SQL（CREATE/ALTER/DROP/RENAME）在 applySqlBatchOperationV2_ACU 内部
+    // 按冷 registry 语义处理，不在此重复失效。
     if (operationInvalidatesReplayAliasContext_ACU(operation)) {
       if (context?.enabled) invalidateReplayAliasContext_ACU(context);
       else if (metrics) metrics.aliasInvalidateCount += 1;
     }
     if (operation.kind === 'data_replace') {
+      // JS-native 提交：先退出 SQL 段（materialize + dispose），再以 JS state 提交全量替换。
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const candidate = deepClone_ACU(operation.data);
       if (options.legacyDuplicateRowIds) {
+        // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize；由上层 finally dispose。
       } else normalizeHistoricalReplayState_ACU(candidate, 'data_replace');
       replaceState_ACU(state, candidate);
       return;
@@ -1756,6 +2264,7 @@ async function applyTableOperationV2Core_ACU(
       const sourceState = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       const candidate = await applySheetSchemaMigrationOperation_ACU(sourceState, operation);
       if (options.legacyDuplicateRowIds) {
+        // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, 'sheet_schema_migrate');
       replaceState_ACU(state, candidate);
       return;
@@ -1764,6 +2273,7 @@ async function applyTableOperationV2Core_ACU(
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const candidate = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       const replacedSheet = deepClone_ACU(operation.sheet);
+      // 整表替换引入同名新 key：接管同名旧表（不合并行），写入规范 key。
       const targetKey = supersedeSameNameSheetForReplay_ACU(
         candidate,
         operation.sheetKey,
@@ -1775,6 +2285,7 @@ async function applyTableOperationV2Core_ACU(
       );
       candidate[targetKey] = replacedSheet;
       if (options.legacyDuplicateRowIds) {
+        // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, 'sheet_replace');
       replaceState_ACU(state, candidate);
       return;
@@ -1788,6 +2299,7 @@ async function applyTableOperationV2Core_ACU(
       if (options.legacyDuplicateRowIds) applyTablePatchLegacyDuplicateRowIds_ACU(candidate, operation, options.legacyTolerances);
       else applyTablePatchV2_ACU(candidate, operation);
       if (options.legacyDuplicateRowIds) {
+        // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, operation.kind);
       replaceState_ACU(state, candidate);
       return;
@@ -1797,12 +2309,14 @@ async function applyTableOperationV2Core_ACU(
       const candidate = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       applyTableEditDslOperationV2_ACU(candidate, operation.text, options.legacyTolerances);
       if (options.legacyDuplicateRowIds) {
+        // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
       } else normalizeHistoricalReplayState_ACU(candidate, 'table_edit_dsl');
       replaceState_ACU(state, candidate);
       return;
     }
 
     if (options.legacyTolerances) {
+      // spv7.9 读取器行为：未知 operation kind 跳过并告警，不使整条历史不可读。
       options.legacyTolerances.unknownOperationKindsSkipped.push(String((operation as any).kind));
       logWarn_ACU(`[V2 Compat Replay] 跳过未知 operation kind: ${String((operation as any).kind)}（spv7.9 兼容语义）。`);
       return;
@@ -1845,6 +2359,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
     if (!transitionRef && checkpointRef && ref.messageIndex < checkpointRef.messageIndex) continue;
     const frameArtifactsAfterCutoff = !transitionRef
       || isFrameArtifactAfterSpv79TransitionCutoff_ACU(ref.messageIndex, transitionRef.checkpoint);
+    // per-sheet artifact 没有 operationIndex；cutoff 消息及之前均由私有根的 summary 覆盖。
     const checkpoints = frameArtifactsAfterCutoff
       ? getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex)
       : [];
@@ -1868,6 +2383,7 @@ export function collectScheduleSummaryFromFramesV2_ACU(
       }
     };
     for (const entry of entries) {
+      // schedule event 是 entry 级事实，没有 operationIndex；cutoff entry 及之前均已吸收。
       if (transitionRef && !isEntryAfterSpv79TransitionCutoff_ACU(
         ref.messageIndex, entry.seq, transitionRef.checkpoint,
       )) continue;
@@ -1914,6 +2430,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     replayStartMessageIndex = transitionRef.messageIndex;
   } else if (!checkpointRef?.frame.checkpoint) {
     if (!hasUnanchoredArtifacts) return null;
+    // A replacement anchor supersedes everything before it, so it is a valid
+    // base on its own and needs no template baseline or user confirmation.
     const replacementAnchor = findLastUsableReplacementAnchor_ACU(frameRefs);
     if (replacementAnchor) {
       state = deepClone_ACU(replacementAnchor.data);
@@ -1960,6 +2478,14 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   let headerOnlyTemplateFingerprint = '';
   runtime.syncBridge = new SyncBridge(runtime.engine);
   const metrics = createReplayMetrics_ACU();
+  // 阶段 H：多 boundary 前向捕获状态。captureBoundarySet 是待捕获的 boundary
+  // 集合（递增），capturedBoundaries 收集已捕获快照。仅当调用方传入
+  // captureBoundaries 且当前是只读路径时才初始化；否则为空 Set/Map，捕获逻辑
+  // 零开销（has/delete 对空 Set 恒 false）。
+  //
+  // 捕获结果写入调用方传入的 captureSink（外层多 boundary API 借此读回各 boundary
+  // 快照）；未传则用内部临时 Map，快照随本次调用结束丢弃（等价于无消费方，零
+  // 额外成本）。主结果不携带捕获 Map，避免在 result 上引入与现有契约不符的新字段。
   const captureBoundarySet = new Set<number>(
     options.updateRuntimeState === false
       ? (Array.isArray(options.captureBoundaries) ? options.captureBoundaries : [])
@@ -1969,16 +2495,37 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     ?? new Map<number, TableReplayResultV2_ACU>();
 
   try {
+    // 阶段 B2：单次回放调用内复用的 alias registry 上下文。仅在此调用内
+    // 存活（不写模块全局/跨请求复用），默认安全启用（options.enableAliasContext
+    // !== false）；显式 false 作为测试与紧急回滚开关，保证关闭时与基线一致。
     const aliasContext = createReplayAliasContext_ACU(metrics);
     aliasContext.enabled = options.enableAliasContext !== false;
+    // 列重绑 supplemental 与补锚共用同一份当前模板 header-only 快照：
+    // 提前解析一次并缓存（惰性），避免每个 operation 重复解析。
+    // 解析失败 → null，列重绑退化为无 supplemental（仍 target-first fail closed）。
     headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
     if (headerOnlyTemplate) headerOnlyTemplateFingerprint = getTableDataFingerprint_ACU(headerOnlyTemplate);
+    // 同名 sheetKey 接管上下文（严格语义）：模板侧 key 优先保留。
     const identity = createReplayIdentityMergeContext_ACU(headerOnlyTemplate);
+    // 阶段 I：只读 replay 的取消检查点。
+    //
+    // 只在 updateRuntimeState===false 时生效：副作用路径（replayEventForState_ACU /
+    // replayCheckpointSchedule_ACU）会改写全局 schedule state，中途抛出会留下半完成
+    // mutation，比让它跑完更危险，因此不接受取消。
+    //
+    // 只在 frame/entry 边界调用（replay state 完整、未处于单条 SQLite batch 或事务
+    // 半执行状态）；runtime 由外层 finally 的 disposeSqlReplayRuntime_ACU 释放，
+    // 因此在这两处抛出不会泄漏 Database。
     const throwIfReplayAborted_ACU = (): void => {
       if (options.updateRuntimeState === false && options.signal?.aborted) {
         throw new V2ReplayAbortedError_ACU();
       }
     };
+    // 阶段 I：受控主线程让步。只在只读路径（updateRuntimeState:false）生效；
+    // 只在 frame/entry 边界调用（replay state 完整、未处于单条 SQLite batch 或
+    // 事务半执行状态）。基于时间预算：自上次让出起累计处理超过 yieldBudgetMs 才
+    // 真正让出一次，未超时零开销（不产生额外宏任务）。metrics.yieldCount 记录
+    // 实际让出次数，供「是否过度调度」观测。
     const yieldBudgetMs = options.updateRuntimeState === false
       ? (Number(options.yieldBudgetMs) > 0 ? Number(options.yieldBudgetMs) : 0)
       : 0;
@@ -1987,6 +2534,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       if (yieldBudgetMs <= 0) return;
       const now = Date.now();
       if (now - lastYieldAt < yieldBudgetMs) return;
+      // 让出事件循环：setTimeout(0) 允许挂起的输入/渲染/其它任务先跑。
+      // 恢复后由调用点（frame/entry 边界）的 throwIfReplayAborted_ACU 复查
+      // signal——取消在 yield 窗口内到达时，下一个边界立即抛出。
       await new Promise<void>(resolve => setTimeout(resolve, 0));
       lastYieldAt = Date.now();
       metrics.yieldCount += 1;
@@ -2004,6 +2554,10 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       const isAnchorFrame = replacementAnchorCursor?.messageIndex === ref.messageIndex;
       await applySheetCheckpointsForReplay_ACU(
         state,
+        // A replacement anchor is a complete state. Untimed checkpoints in
+        // that same frame have no ordering marker proving they occurred after
+        // it, so replaying them would resurrect superseded data. Timeline
+        // checkpoints are retained below and only become due after anchor seq.
         checkpoints.filter(checkpoint => checkpoint.timeline === undefined && !isAnchorFrame),
         runtime,
         metrics,
@@ -2045,7 +2599,11 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       };
       for (const entry of entries) {
         if (isAnchorFrame && entry.seq < replacementAnchorCursor!.seq) continue;
+        // 取消检查放在 try 之前：try 的 catch 会把异常包装成「应用日志失败」并上报
+        // logError_ACU，取消若落进去就会被误判为回放故障。
         throwIfReplayAborted_ACU();
+        // entry 粒度让出：entry 数通常远大于 frame 数，大 fixture 下仅 frame 边界
+        // 让出不足以维持响应性；此处与取消检查同点（state 完整、未在 SQL 半执行态）。
         await yieldIfBudgetExceeded_ACU();
         try {
           await applyDueIntroductions(entry.seq);
@@ -2077,6 +2635,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                   && !Object.prototype.hasOwnProperty.call(state, redirectReplaySheetKey_ACU(identity, operation.sheetKey))) {
                   const templateSheet = headerOnlyTemplate?.[operation.sheetKey];
                   if (templateSheet && typeof templateSheet === 'object' && !Array.isArray(templateSheet)) {
+                    // 补锚是 JS 语义（模板 header-only 快照），先退出 SQL 段再合并。
                     await materializeSqlRuntimeToState_ACU(runtime, state);
                     const candidate = deepClone_ACU(state);
                     candidate[operation.sheetKey] = deepClone_ACU(templateSheet) as Sheet_ACU;
@@ -2117,13 +2676,19 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             if (transitionRef && !isEntryAfterSpv79TransitionCutoff_ACU(
               ref.messageIndex, entry.seq, transitionRef.checkpoint,
             )) continue;
+            // legacy patches 是 JS 语义：先退出 SQL 段再应用补丁。
             await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+            // 阶段 B1：legacy patches 中 sheet_replace/meta_update 会改变表/列身份
+            // 证据（物理表名、tableAliases、columnAliases、name 等），必须先失效
+            // alias registry，否则后续 SQL 会用旧 registry 错误重绑并被持久化。
+            // 同一 entry 多个结构 patch 只失效一次（不重复清空计数）。
             const invalidatesAliasContext = (entry.patches || []).some(patchInvalidatesReplayAliasContext_ACU);
             if (invalidatesAliasContext) {
               if (aliasContext.enabled) invalidateReplayAliasContext_ACU(aliasContext);
               else if (metrics) metrics.aliasInvalidateCount += 1;
             }
             const candidate = deepClone_ACU(state);
+            // 兼容旧版 derived patch log；新 V2 不再写 patches。
             for (const patch of entry.patches || []) {
               applyTablePatchV2_ACU(candidate, patch);
             }
@@ -2145,10 +2710,21 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         }
       }
       await applyDueIntroductions(Number.POSITIVE_INFINITY);
+      // 阶段 H：多 boundary 前向捕获。命中 captureBoundaries 的消息索引在
+      // 该 frame 处理完毕（state 完整、SQLite 已 materialize）后捕获一次快照。
+      // 仅只读路径（updateRuntimeState:false）允许：中间 materialize 不会破坏
+      // schedule replay（只读路径本就不写 schedule），且捕获的是该 boundary 的
+      // canonical 完整状态。同起算 checkpoint 语义下，此快照与「单独 replay 到
+      // 该 boundary」完全一致。
       if (captureBoundarySet.size > 0 && captureBoundarySet.has(ref.messageIndex)) {
         if (options.updateRuntimeState !== false) {
           throw new Error('[V2 Replay] captureBoundaries 仅在 updateRuntimeState:false 的只读路径下允许。');
         }
+        // captureBoundaries 非空时 capturedBoundaries 恒为实际容器（传入的
+        // captureSink 或内部临时 Map），此处直接写入。快照携带该 boundary 的
+        // baseKind 与 repair 状态：外层 API 须据此校验（任一 boundary 依赖 repair
+        // 即整体失败，不得返回不完整快照）。metrics 为该 boundary 捕获时的累计值
+        // 浅拷贝（不共享同一引用，外层可安全持有各快照）。
         await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
         const snapshotBaseKind = baseKind;
         const snapshotRepairs = compatibilityRepairs.length > 0 ? [...compatibilityRepairs] : undefined;
@@ -2165,7 +2741,12 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       }
     }
 
+    // replay 结束：SQLite 仍为权威状态时最后导出一次并 dispose，保持单 Database 峰值。
     await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+    // 阶段 H：捕获全部命中后，主结果 data 以最终 state 为准（与单边界语义一致）；
+    // capturedBoundaries 由调用方通过 loadTableStatesAtBoundariesFromFramesV2Detailed_ACU
+    // 读取。若捕获列表非空（部分 boundary 未命中——例如 boundary 早于起算 checkpoint
+    // 或超出 frameRefs 范围），按失败处理：调用方应回退逐次冷 replay。
     return {
       data: state,
       baseKind,
@@ -2179,6 +2760,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   }
 }
 
+/** Tier-1 兼容结果的 schedule 尽力应用：失败只告警，不阻塞数据可用。 */
 function applyScheduleSummaryBestEffort_ACU(
   chat: any[],
   isolationKey: string,
@@ -2199,6 +2781,12 @@ function applyScheduleSummaryBestEffort_ACU(
   }
 }
 
+/**
+ * C3 自动降级链：严格回放抛出任何回放语义错误（用户取消除外）时，运行
+ * Tier-1 兼容回放。成功 → 本次调用直接返回兼容结果（数据立即可用），
+ * 宿主当前聊天则异步触发过渡根固化；Tier-1 也失败 → 原错误继续抛出
+ * （进入加载失败可见化流程）。
+ */
 async function recoverWithLegacyTolerantReplay_ACU(
   chat: any[],
   isolationKey: string,
@@ -2206,6 +2794,10 @@ async function recoverWithLegacyTolerantReplay_ACU(
   originalError: unknown,
 ): Promise<TableReplayResultV2_ACU> {
   if (originalError instanceof V2ReplayAbortedError_ACU) throw originalError;
+  // compatibilityMode:'disabled' 的调用方全部是写路径校验探针（persist 候选校验、
+  // 收敛/边界升级、恢复候选、追平锚点预检等），它们依赖"严格回放失败=候选不可
+  // 提交"的失败信号。Tier-1 宽容回放也是一种兼容修复，纳入同一开关豁免，
+  // 保证写门闸的失败信号不被降级链吞掉（读永远宽容，写才严格）。
   if (options.compatibilityMode === 'disabled') throw originalError;
   const originalMessage = redactReplaySqlFailureMessage_ACU(originalError instanceof Error ? originalError.message : String(originalError));
   let tolerant: LegacyTolerantReplayResult_ACU;
@@ -2228,9 +2820,14 @@ async function recoverWithLegacyTolerantReplay_ACU(
   if (options.updateRuntimeState !== false) {
     applyScheduleSummaryBestEffort_ACU(chat, isolationKey, options.maxMessageIndex);
   }
+  // 只有宿主当前聊天允许后台固化（候选回放、bounded 验证、导入诊断保持纯函数性质）；
+  // 显式诊断路径以 backgroundFixation:'skip' 关闭它。
   if (chat === getChatArray_ACU() && options.backgroundFixation !== 'skip') {
     scheduleCompatTransitionFixation_ACU(chat, isolationKey);
   }
+  // 返回前尽力把行身份归一为新版契约（与固化根使用同一去重纯函数，保留既有 row_id）：
+  // 成功则首次加载与固化后的后续加载看到完全一致的 row_id；失败则原样返回
+  // 兼容结果（仍可用，只是该历史无法固化）。
   let resultData = tolerant.data;
   try {
     const deduped = dedupeCompatTransitionRowIdentities_ACU(tolerant.data).data;
@@ -2269,6 +2866,7 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   const chat = chatArg || getChatArray_ACU();
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
   const evidence = options.replayEvidence;
+  // 捕获快照和观察回调必须执行回放，不能复用只记录最终结果的证据。
   const captureMode = (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0)
     || typeof options.onEntryApplied === 'function';
   const trackEvidence = !!evidence && !options.updateRuntimeState && !captureMode;
@@ -2285,6 +2883,8 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
     );
   if (evidence && evidenceReusable) {
     const data = deepClone_ACU(evidence.data);
+    // 复用命中同样上报 span：命中路径直接 return，若不上报则「整轮冷回放被跳过」
+    // 在生产中完全不可观测，无法验证快路径是否真的生效，也无法回答收益问题。
     const reuseMetrics = createReplayMetrics_ACU();
     reuseMetrics.replayReuseCount = 1;
     startRuntimePerformanceSpan_ACU('v2-replay', {
@@ -2309,6 +2909,11 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
     };
   }
 
+  // 阶段 G2：in-flight 去重（evidence 未命中后、core 调用前）。
+  // 同 key 的并发/紧邻纯只读调用共享一次全量 replay：第一个调用方启动 core，
+  // 后续调用方 await 同一 promise。共享结果深克隆 data（不共享引用，保持纯函数
+  // 性质），metrics 标记 replayShareCount=1 以区分 evidence 复用（replayReuseCount）。
+  // 仅合并并发窗口内的重复调用：promise settle 后从 Map 删除，不缓存历史。
   const inflightKey = buildInflightReplayKey_ACU(chat, isolationKey, options);
   if (inflightKey) {
     const existing = inflightV2Replays_ACU.get(inflightKey);
@@ -2331,6 +2936,7 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
         sheetCount: Object.keys(shared.data || {}).filter(key => key.startsWith('sheet_')).length,
         replayShareCount: 1,
       });
+      // 保留写入门闸需要的兼容诊断字段。
       const { metrics: _starterMetrics, ...sharedResult } = shared;
       return { ...deepClone_ACU(sharedResult), metrics: sharedMetrics };
     }
@@ -2346,6 +2952,10 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
     },
   });
   try {
+    // 阶段 G2：in-flight 启动方。若 key 存在（且此前未被并发方占用），把 core 调用
+    // 包成共享 promise 存入 Map，让同 key 的并发调用等待同一结果；settle 后清理。
+    // 共享 promise 必须包含 Tier-1 兼容恢复逻辑（等待方不应拿到原始失败），
+    // 因此把「core 调用 + 恢复」整体包入，任何路径 settle 后删除。
     const inflightStarted = inflightKey
       ? (() => {
         const sharedPromise = (async (): Promise<TableReplayResultV2_ACU | null> => {
@@ -2364,6 +2974,8 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
     const result = inflightStarted
       ? await inflightStarted
       : await loadTableStateFromFramesV2DetailedCore_ACU(chatArg, isolationKeyArg, options);
+    // 传入了 evidence 却走到这里 = 判定失配并回退冷回放（fail-open）。
+    // 首次调用（空 evidence 对象）同样计入失配，命中率才有分母意义。
     if (evidence && !evidenceReusable && result?.metrics) {
       result.metrics.replayReuseFallbackCount = 1;
     }
@@ -2390,6 +3002,9 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
         yieldCount: result.metrics.yieldCount,
       } : {}),
     });
+    // 阶段 E：只对满足严格条件的成功结果写 evidence（供后续同边界调用复用）。
+    // 副作用路径（updateRuntimeState:true、mayCreateTransition、结构性 repair、
+    // 非 full_checkpoint 基）一律不写，杜绝把带副作用的中间态当复用证据。
     if (evidence && trackEvidence
       && result
       && result.baseKind === 'full_checkpoint'
@@ -2409,6 +3024,8 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
     }
     return result;
   } catch (error) {
+    // Tier-1 兼容恢复已在共享 promise 内处理（启动方与等待方一致拿到恢复结果）。
+    // 非 in-flight 路径（inflightKey 为 null）的恢复仍由外层处理：保持与既有语义一致。
     if (!inflightKey) {
       try {
         const recovered = await recoverWithLegacyTolerantReplay_ACU(chat, isolationKey, options, error);
@@ -2425,9 +3042,11 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
 }
 
 export interface LoadTableStatesAtBoundariesBatchOptions_ACU {
+  /** 允许无帧消息继承此前最近帧的表格状态。 */
   inheritFramelessBoundaries?: boolean;
 }
 
+/** 同一完整检查点下的多个只读快照可共享一次回放。不同检查点仍须逐个验证。 */
 export async function loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
   chatArg: any[] | null | undefined,
   isolationKeyArg: string,
@@ -2497,6 +3116,7 @@ export async function loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
     }
   }
 
+  // 写入前的验证要求每个快照都能从正式检查点严格回放。
   const results = new Map<number, TableReplayResultV2_ACU>();
   for (const boundary of sortedBoundaries) {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
@@ -2531,6 +3151,11 @@ export interface LegacyTolerantReplayResult_ACU {
   toleranceReport: LegacyToleranceReport_ACU;
 }
 
+/**
+ * Tier-1 兼容回放的帧内日志排序：spv7.9 按 seq 排序回放（稳定排序，
+ * seq 相等/缺失时保持物理顺序），与严格路径的"物理顺序重建临时 seq"不同。
+ * 仅当全部 entry 都带整数 seq 时按 seq 排序；否则退回严格路径的物理顺序修复。
+ */
 function getLegacyTolerantOrderedEntries_ACU(
   frame: TableStorageFrameV2_ACU,
   report: LegacyToleranceReport_ACU,
@@ -2551,6 +3176,14 @@ function getLegacyTolerantOrderedEntries_ACU(
   return sorted as TableMutationLogEntryV2_ACU[];
 }
 
+/**
+ * Tier-1 通用宽容回放器：以 spv7.9 读取器语义全集重建可见状态。
+ *
+ * 容忍集合一次性全开（行为 = spv7.9 读取器）：重复 row_id、乱序/重复 seq、
+ * legacy meta_update（含 sourceData.ddl）、未知 operation kind 跳过、宽松
+ * row_upsert、旧 DSL 行号算法、两代 sheetKey 身份归并。不修改 storageFrame，
+ * 也不会成为新写入路径；返回结果供直接使用与（可选的）过渡根固化。
+ */
 export async function replayWithLegacyTolerances_ACU(
   chatArg: any[] | null | undefined,
   isolationKey: string,
@@ -2566,12 +3199,16 @@ export async function replayWithLegacyTolerances_ACU(
   const baseRef = frameRefs[baseIndex];
   const checkpoint = baseRef.frame.checkpoint;
   if (!checkpoint || checkpoint.kind !== 'full') throw new Error('SPv7.9 兼容回放基底不是有效 full checkpoint。');
+  // 基底结构校验：data 必须是承载表数据的 plain object（含 sheet_* 或 mate）。
+  // 垃圾基底（字符串/数组/空对象等）若不拦截，后续 merge/normalize 对非对象
+  // state 全部静默 no-op，会让 Tier-1"成功"返回不可用状态，绕过上游阻塞防线。
   const baseData = checkpoint.data as unknown;
   const baseDataIsPlainObject = !!baseData && typeof baseData === 'object' && !Array.isArray(baseData);
   const baseDataHasTableShape = baseDataIsPlainObject
     && Object.keys(baseData as Record<string, unknown>).some(key => key.startsWith('sheet_') || key === 'mate');
   if (!baseDataHasTableShape) throw new Error('SPv7.9 兼容回放基底 full checkpoint data 结构非法（非表数据对象）。');
 
+  // 身份归并 hint：当前模板/指导表侧的 key 优先保留。
   let headerOnlyTemplate: TableDataObject_ACU | null = null;
   try {
     headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
@@ -2598,6 +3235,7 @@ export async function replayWithLegacyTolerances_ACU(
   for (let frameIndex = baseIndex; frameIndex < frameRefs.length; frameIndex += 1) {
     const ref = frameRefs[frameIndex];
     const checkpoints = getValidatedSheetCheckpoints_ACU(ref.frame, ref.messageIndex);
+    // 根帧自身的 checkpoint 已作为 base；其余未排序单表快照遵循现有 replay 的帧首语义。
     for (const sheetCheckpoint of checkpoints.filter(item => item.timeline === undefined)) {
       state[sheetCheckpoint.sheetKey] = deepClone_ACU(sheetCheckpoint.data);
     }
@@ -2617,6 +3255,7 @@ export async function replayWithLegacyTolerances_ACU(
       applyDueTimelineCheckpoints(entry.seq);
       if (Array.isArray(entry.operations) && entry.operations.length > 0) {
         for (const [operationIndex, operation] of entry.operations.entries()) {
+          // SQL 段物化前必须先归并身份，否则物理表名解析会因两代 key 同名冲突抛错。
           mergeIdentities(`operation@${ref.messageIndex}/${entry.seq}/${operationIndex}`);
           await applyTableOperationV2Core_ACU(state, operation, undefined, headerOnlyTemplate ?? undefined, {
             legacyDuplicateRowIds: true,
@@ -2638,6 +3277,10 @@ export async function replayWithLegacyTolerances_ACU(
   return { data: state, cutoff, toleranceReport };
 }
 
+/**
+ * SPv7.9 的一次性恢复回放（兼容导出）。现在是 Tier-1 通用宽容回放器的
+ * 薄包装：行为是其超集，仅丢弃 toleranceReport。
+ */
 export async function replaySpv79DuplicateRowIdHistory_ACU(
   chatArg: any[] | null | undefined,
   isolationKey: string,
@@ -2646,6 +3289,13 @@ export async function replaySpv79DuplicateRowIdHistory_ACU(
   return { data: result.data, cutoff: result.cutoff };
 }
 
+/**
+ * 把 Tier-1 兼容回放结果固化为通用兼容过渡根 compatTransitionCheckpoint。
+ *
+ * 固化是尽力而为的后台优化：canonical 校验不过、缺少可写楼层、已有更新
+ * 过渡根时**放弃固化并返回 false，不抛错**——本次兼容读取结果的可用性
+ * 与固化是否成功完全解耦。固化成功后，后续加载从该根起算走严格快路径。
+ */
 export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
   chat: any[],
   isolationKey: string,
@@ -2662,8 +3312,14 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
     return false;
   }
 
+  // 锁外计算 cutoff 与目标楼层：记下当时的聊天形状，锁内复核，变了就放弃固化。
   const chatShapeAtPlan = `${chat.length}|${computeReplayHeadRevisionDigest_ACU(chat, isolationKey)}`;
   const tolerant = await replayWithLegacyTolerances_ACU(chat, isolationKey);
+  // 身份归并不是可自动固化的容忍项：mergeLegacySheetIdentities_ACU 按模板 key /
+  // 稳定 key / 字典序选赢家，同 row_id 直接丢弃 loser 行，不做列身份转换。把这样的
+  // 结果写成过渡根，等于让后续加载走严格快路径、写路径全部放行，用「读兼容」悄悄
+  // 替换掉持久历史的身份权威（前序计划不变量：同名不是历史可合并的充分条件）。
+  // 这类历史必须经数据管理的显式恢复（身份归一化）处理；这里只放弃固化，数据仍可读。
   if (tolerant.toleranceReport.identityRemaps.length > 0) {
     const remapSummary = tolerant.toleranceReport.identityRemaps
       .map(remap => `${remap.fromKey}→${remap.toKey}（覆盖 ${remap.overriddenRows} 行、并入 ${remap.appendedRows} 行）`)
@@ -2678,6 +3334,7 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
   }
   const existing = findLatestTransitionCheckpoint_ACU(chat, isolationKey);
   if (existing && compareTransitionCutoffs_ACU(existing.checkpoint.cutoff, tolerant.cutoff) >= 0) {
+    // 已有过渡根覆盖了同样或更新的历史，无需重复固化。
     return false;
   }
   const data = dedupeCompatTransitionRowIdentities_ACU(tolerant.data).data;
@@ -2708,6 +3365,7 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
     maintenanceMode: 'exclusive',
     workingDataMode: 'none',
   }, async ctx => ctx.runCommit(async () => {
+    // 等锁期间切了聊天、删/插了楼层或帧有新写入：cutoff.messageIndex 与目标楼层可能已错位，放弃固化。
     if (getChatArray_ACU() !== chat
       || `${chat.length}|${computeReplayHeadRevisionDigest_ACU(chat, isolationKey)}` !== chatShapeAtPlan) {
       abandonedForChatChange = true;
@@ -2761,6 +3419,7 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
   return true;
 }
 
+/** 弃固化弹窗去重：同一隔离键同一原因只弹一次（问题持续存在不再刷屏）；固化成功后清零，下次复发再弹。 */
 let lastFixationAbandonToastKey_ACU = '';
 
 function notifyCompatFixationAbandoned_ACU(isolationKey: string, reason: string, text: string): void {
@@ -2768,6 +3427,7 @@ function notifyCompatFixationAbandoned_ACU(isolationKey: string, reason: string,
     const key = `${String(isolationKey ?? '')}\n${reason}`;
     if (key && key === lastFixationAbandonToastKey_ACU) return;
     lastFixationAbandonToastKey_ACU = key;
+    // warning 在静默提示框下照常显示（只有 info/success 被吞）；带 action 跳数据管理。
     showUiSurfaceToast_ACU({
       kind: 'warning',
       text,
@@ -2779,6 +3439,7 @@ function notifyCompatFixationAbandoned_ACU(isolationKey: string, reason: string,
   } catch (_) {}
 }
 
+/** 后台固化的 in-flight 去重（isolationKey 维度）。固化失败只告警，不影响已返回的数据。 */
 const pendingCompatTransitionFixations_ACU = new Map<string, Promise<void>>();
 
 function scheduleCompatTransitionFixation_ACU(chat: any[], isolationKey: string): void {
@@ -2798,6 +3459,7 @@ function scheduleCompatTransitionFixation_ACU(chat: any[], isolationKey: string)
   pendingCompatTransitionFixations_ACU.set(isolationKey, task);
 }
 
+/** 测试辅助：等待所有后台固化任务完成（生产代码不调用）。 */
 export async function flushPendingCompatTransitionFixations_ACU(): Promise<void> {
   while (pendingCompatTransitionFixations_ACU.size > 0) {
     await Promise.all([...pendingCompatTransitionFixations_ACU.values()]);
@@ -2818,6 +3480,9 @@ export async function validateCurrentChatTableRecovery_ACU(
       options.isolationKey ?? getCurrentIsolationKey_ACU(),
       { updateRuntimeState: false },
     );
+    // F2：Tier-1 宽容回放结果不是严格可写历史。它的容忍项不属于
+    // temporary_sheet_anchor 模型，不能沿用下方「临时 Sheet 补锚」消息误导用户；
+    // 单独给出指向恢复收敛的精确诊断。
     if (replay?.baseKind === 'compat_tolerant_replay') {
       return {
         success: false,

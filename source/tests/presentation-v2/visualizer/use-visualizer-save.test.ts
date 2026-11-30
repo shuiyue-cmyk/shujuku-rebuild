@@ -1,4 +1,6 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
@@ -95,6 +97,8 @@ const serviceMock = vi.hoisted(() => ({
   upsertTemplatePreset_ACU: vi.fn(() => true),
   getTemplatePreset_ACU: vi.fn(() => ({ templateStr: '{"mate":{"type":"chatSheets","version":1}}', templateObj: { mate: { type: 'chatSheets', version: 1 } } })),
   getGlobalInjectionConfigFromData_ACU: vi.fn(() => ({})),
+  // 贴近真实的规范化实现：缺失字段补默认值。若用 vi.fn(x => x)，
+  // 「基线缺字段 + 草稿被补齐默认值」的伪变更哨兵测试将失去意义。
   ensureGlobalInjectionConfigDefaults_ACU: vi.fn((rawConfig: any) => {
     const base = {
       readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
@@ -168,6 +172,7 @@ vi.mock('../../../src/service/table/storage-mode', () => ({
 vi.mock('../../../src/service/table/storage-frame-v2-replay', () => ({
   hasStructuralReplayCompatibilityRepairs_ACU: vi.fn(() => false),
   loadTableStateFromFramesV2Detailed_ACU: vi.fn(async () => {
+    // Data-save now uses V2 replay as the write base before persist.
     const data = serviceMock.replayData || runtimeMock.getCurrentData() || {};
     return {
       baseKind: 'full_checkpoint',
@@ -258,6 +263,8 @@ describe('useVisualizerSave', () => {
     vi.clearAllMocks();
     serviceMock.preflightSchemaMigrations_ACU.mockReset();
     serviceMock.preflightSchemaMigrations_ACU.mockResolvedValue({ changedSheetKeys: [], blockers: [], operations: [] });
+    // once 队列跨用例泄漏会污染后续用例（mockReturnValueOnce/mockRejectedValueOnce
+    // 不清除即残留），因此这里重置受影响 mock 并恢复默认实现。
     serviceMock.resolveTemplateSwitchMode_ACU.mockReset();
     serviceMock.resolveTemplateSwitchMode_ACU.mockReturnValue({ mode: 'inherit' });
     serviceMock.purgeSheetKeysFromChatHistoryHard_ACU.mockReset();
@@ -311,6 +318,7 @@ describe('useVisualizerSave', () => {
 
     const saved = await useVisualizerSave().saveToChat();
 
+    // 结构没变的表可以先单独存行数据；改名仍留在草稿里等模板保存，不被当成已保存吞掉
     expect(saved).toBe(true);
     expect(runtimeMock.getCurrentData().sheet_test_vz2.content[1][2]).toBe('数据已改');
     expect(store.dirty).toBe(true);
@@ -454,6 +462,7 @@ describe('useVisualizerSave', () => {
     expect(store.lastSavedTarget).toBe('template-global');
   });
 
+  // 确认覆盖全局预设期间切了聊天，不能把模板切换与旧聊天的锁草稿落到新聊天。
   it('R10A-03：保存到全局确认期间切换聊天时不写预设、不切模板、不写锁', async () => {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
@@ -488,6 +497,8 @@ describe('useVisualizerSave', () => {
     }, ['sheet_test_vz2']);
     store.setDirty(true);
     serviceMock.getTemplatePreset_ACU.mockReturnValueOnce(undefined);
+    // 默认 sanitize mock 固定返回 {"mate":...}，会丢失表内容；
+    // 真实化后才可断言落库内容 = 当前草稿（对比现有用例 L351 的做法）。
     serviceMock.sanitizeTemplateSnapshotForChat_ACU.mockImplementationOnce((value: any) => ({
       templateStr: JSON.stringify(value),
       templateObj: value,
@@ -514,6 +525,8 @@ describe('useVisualizerSave', () => {
       sheet_test_vz2: sheet('一致测试表'),
     }, ['sheet_test_vz2']);
     store.setDirty(true);
+    // 闭包：源码 L314 先 sanitize 得到 preparedSnapshot，L317 才调 getTemplatePreset_ACU。
+    // 让目标预设串 = 当前草稿的真实化串，二者必然相等 → unchanged。
     let presetStr = '';
     serviceMock.sanitizeTemplateSnapshotForChat_ACU.mockImplementationOnce((value: any) => {
       presetStr = JSON.stringify(value);
@@ -1853,6 +1866,7 @@ describe('useVisualizerSave', () => {
     expect(store.dirty).toBe(true);
   });
 
+  // 删表必须和模板一起提交；数据路径只硬删数据会留下模板里的空表，重新载入后表又回来。
   it('R10A-02：只删除整张表时数据保存拒绝并引导改用模板保存，不单独硬删', async () => {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
@@ -1878,6 +1892,7 @@ describe('useVisualizerSave', () => {
     expect(store.dirty).toBe(true);
   });
 
+  // 只有锁改动时也不能把未提交的模板改动（改表名等）吸收进基线。
   it('R10A-02：锁改动混有未提交的模板改名时数据保存拒绝，模板基线不变', async () => {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
@@ -2131,6 +2146,7 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
     expect(serviceMock.demoteTemplateOnlyRootToScopeOnly_ACU).toHaveBeenCalled();
     expect(serviceMock.commitCurrentFloorTemplateScopeOnly_ACU).toHaveBeenCalledTimes(1);
     expect(serviceMock.commitCurrentFloorTemplateScopeOnly_ACU).toHaveBeenCalledWith(expect.objectContaining({
+      // mate-only 不得绕过 Sheet 投影校验（计划 :77 / 风险 R2）。
       pristineOverride: false,
     }));
     expect(serviceMock.commitCurrentFloorTemplateChanges_ACU).not.toHaveBeenCalled();
@@ -2279,7 +2295,9 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
     const store = useVisualizerStore();
+    // 基线 mate 无 globalInjectionConfig 字段。
     store.loadSnapshot({ mate: { type: 'chatSheets', version: 1 }, sheet_test_vz2: sheet() }, ['sheet_test_vz2']);
+    // 草稿被 ensureWriteBack 补齐了默认值，但内容与规范化后的基线一致。
     store.tempData.mate.globalInjectionConfig = {
       readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
       wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },

@@ -5,6 +5,7 @@ import { runContinuationMaterialRepair_ACU } from '../../../src/service/continua
 describe('TT 部分资料完成支持（判别红测）', () => {
   it('material-completion-status 卡片 fail-closed', async () => {
     const mod = await import('../../../src/presentation-v2/material-completion-status');
+    // 未知状态不得误标 complete
     const cards = mod.buildMaterialCompletionCards_ACU({
       overallState: undefined,
       expectedModules: ['hooks'],
@@ -13,6 +14,7 @@ describe('TT 部分资料完成支持（判别红测）', () => {
       loadError: null,
     });
     expect(cards[0].state).toBe('legacy_unknown');
+    // loadError 不得按空资料处理
     const failed = mod.buildMaterialCompletionCards_ACU({
       overallState: 'complete_changed',
       expectedModules: ['hooks'],
@@ -21,6 +23,7 @@ describe('TT 部分资料完成支持（判别红测）', () => {
       loadError: '读取失败',
     });
     expect(failed[0].state).toBe('load_failed');
+    // partial 不得误标 complete
     const partial = mod.buildMaterialCompletionCards_ACU({
       overallState: 'partial',
       expectedModules: ['hooks', 'chronology'],
@@ -50,6 +53,7 @@ describe('TT 部分资料完成支持（判别红测）', () => {
       completedStageNumbers: [],
       runAgent: async () => ({ ok: true, summary: '声称已改', completion: 'complete_changed', moduleCompletion: { hooks: 'complete_changed' } }),
     });
+    // 无候选写入却声称 changed：不得清除 pending，不得误标 complete
     expect(result.snapshot.pendingFixes.map((x: any) => x.module)).toEqual(['hooks']);
     expect(result.snapshot.materialCompletion.modules.hooks).toBe('failed');
     expect(result.failedModules).toEqual(['hooks']);
@@ -108,15 +112,18 @@ describe('TT 部分资料完成支持（判别红测）', () => {
     expect(result.snapshot.settledThroughIndex).toBe(4);
     expect(result.repairedModules).toEqual(['hooks']);
     expect(result.failedModules).toEqual([]);
+    // complete 不得回退为 partial 丢数：已完成模块的 revision 已推进
     expect(result.snapshot.revisions.hooks).toBeGreaterThan(base.revisions.hooks);
   });
 
   it('未知完成态与并发挂账 fail-closed：非法模块态拒绝整份快照', async () => {
     const store = await import('../../../src/service/continuation/agent/agent-module-store');
     const empty = store.buildEmptyAgentModuleSnapshot_ACU();
+    // 未知模块态不得入库
     expect(store.validateAgentModuleSnapshot_ACU({
       ...empty, materialCompletion: { state: 'complete_changed', rangeStartIndex: 0, rangeEndIndex: 0, modules: { hooks: 'not_a_state' }, updatedAt: 1 },
     })).toBeNull();
+    // range 非法不得入库
     expect(store.validateAgentModuleSnapshot_ACU({
       ...empty, materialCompletion: { state: 'partial', rangeStartIndex: 5, rangeEndIndex: 3, modules: {}, updatedAt: 1 },
     })).toBeNull();

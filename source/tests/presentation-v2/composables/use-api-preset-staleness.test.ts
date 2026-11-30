@@ -1,4 +1,11 @@
-// @vitest-environment jsdom
+/**
+ * useApiPresetStaleness — “API二次确认”总闸回归
+ *
+ * 默认打开：预设修订后选择器标黄；关闭 apiReconfirm 后全库不再标黄；
+ * 重开后恢复（底层修订号/确认态未动）。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp, defineComponent, h, nextTick } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';

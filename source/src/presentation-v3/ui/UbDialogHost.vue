@@ -128,6 +128,7 @@ watch(() => dialog.active, (active) => {
   }, LEAVE_MS);
 }, { immediate: true });
 
+/** 输入法组字中的回车只是上屏，不能提交半截输入。 */
 function onPromptEnter(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return;
   event.preventDefault();

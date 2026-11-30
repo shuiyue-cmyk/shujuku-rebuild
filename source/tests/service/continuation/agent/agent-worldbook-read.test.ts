@@ -17,6 +17,7 @@ describe('运行时快照资料边界（TT 移植上游 86be318e）', () => {
     expect(AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU).not.toContain('$TABLE_CATALOG');
     expect(AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU).not.toContain('【表格目录】');
     expect(AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU).toContain('$WORLDBOOK_HITS');
+    // 本地快照口径：世界书目录与读取地址词汇表不受本次收窄影响。
     expect(AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU).toContain('$WORLDBOOK_CATALOG');
     expect(AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU).toContain('$AGENT_READ_CATALOG');
     expect(AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU).toContain('$MODULE_CATALOG');
@@ -91,6 +92,7 @@ describe('世界书迭代触发（与剧情推进/填表注入引擎同一口径
     expect(hits).toContain('晶屑（关键词命中');
     expect(hits).toContain('$WORLDBOOK:设定集:3');
     expect(hits).not.toContain('这条不该被常量正文带出。');
+    // 清单口径不变：全文仍要靠 read 走读取预算门禁，命中提示本身不放大注入。
     expect(hits).not.toContain('守门人世代驻守铁门。');
     expect(hits).not.toContain('禁区入口有守门人。');
   });
@@ -103,6 +105,7 @@ describe('世界书浏览目录（总纲自阅口径，移植上游 6aaa0a2）',
     expect(text).toContain('需要哪一条就按行尾地址 read');
     expect(text).toContain('晶屑设定｜关键词：');
     expect(text).toContain('$WORLDBOOK:设定集:7');
+    // 浏览目录同样只是清单：全文仍要靠 read 走读取预算门禁。
     expect(text).not.toContain('黑色晶屑是禁区核心的碎片。');
   });
 });

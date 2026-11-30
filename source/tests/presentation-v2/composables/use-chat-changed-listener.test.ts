@@ -1,4 +1,6 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, defineComponent, h } from 'vue';
 
@@ -38,6 +40,7 @@ describe('useChatChangedListener · 楼层变动计数', () => {
     const before = tick.value;
     const app = mountListener();
 
+    // 批量删楼会连发多次事件：防抖窗口内只算一次。
     eventSource.emit('message_deleted', 5);
     eventSource.emit('message_deleted', 4);
     eventSource.emit('message_swiped', 3);

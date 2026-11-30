@@ -113,6 +113,8 @@ function findLateCheckpointWithSuffixArtifacts_ACU(
     || !validateCanonicalCheckpoint_ACU(checkpointData).valid
     || hasV2ReplayArtifact_ACU(checkpoint.frame)) return null;
 
+  // 此类诊断只覆盖“较晚 reset 锚点截断了已有历史”的布局。普通 init 后的
+  // 正常增量没有前置 artifact，不能误报为需要人工恢复。
   if (!frames.some(item => item.messageIndex < checkpoint.messageIndex && hasV2ReplayArtifact_ACU(item.frame))) return null;
   const suffix = frames.find(item => item.messageIndex > checkpoint.messageIndex && hasV2ReplayArtifact_ACU(item.frame));
   return suffix ? { checkpointMessageIndex: checkpoint.messageIndex, suffixMessageIndex: suffix.messageIndex } : null;
@@ -205,6 +207,10 @@ function hasSamePlanScope_ACU(left: RecoveryPlan_ACU, right: RecoveryPlan_ACU): 
 function createPlan_ACU(plan: Omit<RecoveryPlan_ACU, 'planId'>): V2RecoverySummary_ACU {
   const next = plan as RecoveryPlan_ACU;
   for (const [existingPlanId, existingPlan] of plans_ACU) {
+    // 同 scope 旧计划：直接替换（原有语义）。
+    // 跨 scope（chat 引用或 chatKey 与当前不符）的旧计划：无条件淘汰。被放弃的诊断计划
+    // 持有整个 chat 数组的强引用与 candidateData 全量克隆，跨聊天来回诊断会累积占用内存
+    // 且永不清理（计划本就要求同 scope 才能提交，跨聊天保留无用途）。
     if (hasSamePlanScope_ACU(existingPlan, next)
       || existingPlan.chat !== next.chat
       || existingPlan.chatKey !== next.chatKey) {
@@ -241,6 +247,8 @@ function getPlanBackupFrame_ACU(plan: RecoveryPlan_ACU): TableStorageFrameV2_ACU
 }
 
 function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null {
+  // 单根收敛会改写多个 full 帧：任一受影响帧在计划创建后变化，计划即失效。
+  // 校验全部冗余 full 帧 + 根帧指纹，缺一即拒绝（P4-5）。
   for (const item of plan.redundantFrameFingerprints || []) {
     const message = plan.chat[item.messageIndex as number];
     const tagData = readIsolatedTagData_ACU(message, plan.isolationKey);
@@ -261,12 +269,17 @@ function planAffectedFramesUnchanged_ACU(plan: RecoveryPlan_ACU): string | null 
   }
   return null;
 }
+/** 恢复候选只改写这些消息的当前隔离槽；提交时据此只回写这些槽，不触碰聊天其余部分。 */
 function getRecoveryTargetMessageIndices_ACU(plan: RecoveryPlan_ACU): number[] {
   return plan.kind === 'redundant_full_checkpoint_convergence'
     ? (plan.redundantFullIndices || []).map(Number)
     : [plan.sourceMessageIndex as number];
 }
 
+/**
+ * 把候选中目标消息的当前隔离槽写回 live 消息（保留消息对象、正文与其他隔离槽）。
+ * 返回逐字段回滚函数：宿主保存失败时只恢复被改写的字段。
+ */
 function applyRecoveredTagDataToLiveChat_ACU(plan: RecoveryPlan_ACU, candidateChat: any[]): () => void {
   const previous = getRecoveryTargetMessageIndices_ACU(plan).map(messageIndex => {
     const message = plan.chat[messageIndex];
@@ -288,6 +301,10 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
   if (!Number.isInteger(sourceMessageIndex)) throw new Error('恢复计划缺少 sourceMessageIndex。');
   const candidateChat = clone_ACU(plan.chat);
   if (plan.kind === 'redundant_full_checkpoint_convergence') {
+    // 多消息降级：保留末位 full（回放根）不动，其余 full 帧无损降级为
+    // data_replace fallback entry，原帧整体入 recoveryBackup。
+    // 根帧 data 已含全部累计状态（convergence full 由该根之上的 replay 构造），
+    // 降级多余 full 后回放输出必须与降级前完全一致（P4-6 强校验）。
     const redundantIndices = plan.redundantFullIndices || [];
     if (redundantIndices.length === 0) throw new Error('单 full 收敛计划缺少冗余 full 帧索引。');
     for (const messageIndex of redundantIndices) {
@@ -298,7 +315,10 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
       const originalFrame = clone_ACU(tagData.storageFrame);
       const originalCheckpoint = originalFrame.checkpoint;
       const originalEntries = originalFrame.logEntries || [];
+      // data_replace 是完整替换语义，必须排在原日志之后且 seq 大于所有原日志，
+      // 否则会被回放当成“替换基底之前的普通日志”而重新应用，破坏替换语义。
       const fallbackSeq = originalEntries.reduce((max, entry) => Math.max(max, entry.seq || 0), 0) + 1;
+      // 导入声明的覆盖楼层必须随降级一起保留（对齐 chat-service 轮转降级与 downgrade 工具，上游 issue #18 第五条）。
       const declaredRestoreFloor = Number((originalCheckpoint as any)?.restoreUpToAiFloor);
       const fallbackEntry = {
         seq: fallbackSeq,
@@ -360,6 +380,8 @@ function buildRecoveredCandidateChat_ACU(plan: RecoveryPlan_ACU): any[] {
     storageFrame: clone_ACU(sourceTagData.storageFrame),
   };
   const isolatedData = cloneIsolatedData_ACU(sourceMessage);
+  // 修复的是已验证的 checkpoint 基底，不是把其后 artifact 一并抹掉。
+  // 只有已被诊断为完整可替换的孤立 frame/临时补锚才收敛为纯 checkpoint。
   const recoveredFrame: TableStorageFrameV2_ACU = plan.kind === 'repaired_full_checkpoint'
     ? { ...clone_ACU(sourceTagData.storageFrame), checkpoint: checkpointBuild.checkpoint }
     : { version: 2, checkpoint: checkpointBuild.checkpoint, logEntries: [] };
@@ -380,6 +402,8 @@ async function validateRecoveredCandidateReplay_ACU(plan: RecoveryPlan_ACU, cand
   });
   if (!replay) throw new Error('恢复候选未产生可回放表数据。');
   if (replay.requiresCheckpointConvergence || replay.compatibilityRepairs?.length) throw new Error('恢复候选仍依赖临时 Sheet 补锚。');
+  // 单 full 收敛：收敛前（原始 chat）必须可完整回放，且收敛前后 replay 指纹必须完全一致，否则拒绝提交。
+  // 在 validate 内重算基线而非依赖诊断期存档，可覆盖 diagnose 与 commit 之间任何帧的外部改动。
   if (plan.kind === 'redundant_full_checkpoint_convergence') {
     const baselineReplay = await loadTableStateFromFramesV2Detailed_ACU(plan.chat, plan.isolationKey, {
       updateRuntimeState: false,
@@ -393,6 +417,7 @@ async function validateRecoveredCandidateReplay_ACU(plan: RecoveryPlan_ACU, cand
       throw new Error('单 full 收敛前后 replay 结果不一致，拒绝提交。');
     }
   }
+  // 基底修复后的 suffix 必须被严格回放；其结果不应再与修复时的基底本身相等。
   if (plan.kind !== 'repaired_full_checkpoint'
     && getTableDataFingerprint_ACU(replay.data) !== getTableDataFingerprint_ACU(plan.candidateData)) {
     throw new Error('恢复候选 replay 结果与修复数据不一致。');
@@ -482,10 +507,16 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
   if (frames.length === 0) return { summary: { status: 'unrecoverable_no_base', isolationKey, requiresConfirmation: false, message: '当前隔离标识不存在 V2 storage frame。' } };
   const latestFull = [...frames].reverse().find(item => item.frame.checkpoint?.kind === 'full');
   if (latestFull?.frame.checkpoint) {
+    // 单根不变量：同一隔离键下同一时刻只能存在一个 full checkpoint。
+    // 双 full（如 convergence 旧缺陷在 (0,10) 落盘）会让 findLateCheckpointWithSuffixArtifacts_ACU
+    // 因 fullCheckpoints.length !== 1 返回 null，导致下方走到「无需恢复」死锁。
+    // 必须在其它判定之前识别并给出可恢复路径：保留末位 full（回放根），其余无损降级。
     const fullCheckpoints = frames.filter(item => item.frame.checkpoint?.kind === 'full');
     if (fullCheckpoints.length >=2) {
       const rootIndex = fullCheckpoints[fullCheckpoints.length - 1].messageIndex;
       const redundantIndices = fullCheckpoints.slice(0, -1).map(item => item.messageIndex);
+      // 末位 full 是回放根；其 data 已含之前全部累计状态（convergence full 由该根之上的 replay 构造）。
+      // 降级多余 full 在数学上不可能改变回放输出 —— 降级前后指纹必须一致，由 P4-6 强校验。
       const rootReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false });
       const rootData = rootReplay?.data || latestFull.frame.checkpoint.data;
       const rootIdentityConflicts = detectPhysicalTableNameCollisions_ACU(rootData);
@@ -516,12 +547,16 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     }
     const repair = repairCandidate_ACU(latestFull.frame.checkpoint.data);
     if (repair.status === 'clean') {
+      // 诊断是纯读取：不调度后台固化（读取不得隐式改历史，也避免与下方生成的固化 plan 竞争）。
       let replay;
       try {
         replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false, backgroundFixation: 'skip' });
       } catch (error) {
         return { summary: { status: 'unrecoverable', isolationKey, sourceMessageIndex: latestFull.messageIndex, requiresConfirmation: false, message: `full checkpoint 虽通过静态审计，但完整回放失败：${getErrorMessage_ACU(error)}` } };
       }
+      // P5：物理表名冲突（同一规范显示名保留为多个 sheetKey，或不同表拼音同名）
+      // 是双身份的直接证据。JS 回放可能“成功”，因为冲突只发生在 SQLite 物理表名
+      // 维度，不能在 clean 分支直接走到“无需恢复”或 integrity_repair 收敛。
       const identityConflicts = detectPhysicalTableNameCollisions_ACU(latestFull.frame.checkpoint.data);
       if (identityConflicts.length > 0) {
         return { summary: buildIdentityConflictSummary_ACU(isolationKey, latestFull.messageIndex, identityConflicts, latestFull.frame.checkpoint.data) };
@@ -543,6 +578,11 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           sourceFrameFingerprint: getFrameFingerprint_ACU(source.frame), candidateData: replay.data,
         } };
       }
+      // F2：Tier-1 宽容回放结果是「兼容只读」诊断，不是 temporary_sheet_anchor 模型
+      //（无 compatibilityRepairs，上方 AND 门不会命中，历史会被「已通过完整性审计，
+      // 无需恢复」误判）。显式返回 recoverable 诊断：数据当前可经宽容回放读取，但
+      // 写入/模板提交/追平已被结果契约拒绝；无身份归并的纯 legacy 容忍项会在加载时
+      // 后台固化为兼容过渡根，含身份归并的历史则拒绝自动固化，持久修复连身份归一化。
       if (replay?.baseKind === 'compat_tolerant_replay') {
         const identityRemaps = replay.legacyToleranceDiagnosis?.identityRemaps || [];
         const remapDetail = identityRemaps.length > 0
@@ -557,6 +597,9 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
           message: `V2 严格回放失败，当前数据经 Tier-1 兼容宽容回放读出（严格错误：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}）。兼容数据仅可读：写入/模板提交/追平会被拒绝，直到恢复收敛完成。tolerances=${(replay.legacyToleranceDiagnosis?.tolerances || []).join(', ') || '无'}；身份归并=${remapDetail}。${identityRemaps.length > 0 ? '含身份归并的兼容结果不会自动固化为过渡根，需要身份归一化恢复。' : '无身份归并的兼容结果会在后台固化为过渡根。'}`,
         } };
       }
+      // 根快照干净不代表整条历史干净：双身份可由 timeline 锚点 / sheet_replace 在根之后
+      // 引入，strict 回放照样成功（SQL 段未触及时物理表名冲突不暴露），双 key 随结果
+      // 静默流出。必须对回放结果也做物理表名冲突审计，否则会落到下方「无需恢复」。
       const replayIdentityConflicts = detectPhysicalTableNameCollisions_ACU(replay?.data || {});
       if (replayIdentityConflicts.length > 0) {
         return { summary: buildIdentityConflictSummary_ACU(isolationKey, latestFull.messageIndex, replayIdentityConflicts, replay?.data) };
@@ -607,6 +650,10 @@ async function diagnoseV2Recovery_ACU(chat: any[], isolationKey: string): Promis
     const summary: V2RecoverySummary_ACU = { status: 'recoverable_orphan_data_replace', isolationKey, sourceMessageIndex: item.messageIndex, requiresConfirmation: true, message: '检测到无锚点 data_replace；必须明确确认后才会提升为 full checkpoint。' };
     return { summary, plan: { ...summary, kind: 'confirmed_orphan_data_replace', chat, chatKey: String(currentChatFileIdentifier_ACU || '').trim(), sourceFrameFingerprint: getFrameFingerprint_ACU(item.frame), candidateData: repair.candidateData || candidateData } };
   }
+  // 空信封无锚点状态（手动重填全范围清理删除唯一 full checkpoint 后遗留）：
+  // 无任何 full checkpoint、无 artifact，但 tagData 上可能保留 recoveryBackup
+  // （demote/清理/恢复动作写入的原帧证据）。若 backup 内 frame 携带合法 full
+  // checkpoint，可用其 data 作为 integrity_repair 根的无损重建基底。
   for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
     const message = chat[messageIndex];
     if (!message || message.is_user) continue;
@@ -717,6 +764,7 @@ export async function commitPreparedV2Recovery_ACU(
           return failure(affectedChanged);
         }
 
+        // 候选克隆于锁外；等锁期间宿主可能追加或编辑消息，只回写目标隔离槽，绝不整体替换聊天。
         const rollback = applyRecoveredTagDataToLiveChat_ACU(plan, candidateChat);
         try {
           await saveChatToHostStrict_ACU();

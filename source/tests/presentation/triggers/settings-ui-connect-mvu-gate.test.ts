@@ -1,4 +1,17 @@
-// @vitest-environment jsdom
+/**
+ * tests/presentation/triggers/settings-ui-connect-mvu-gate.test.ts
+ * 消费点集成回归：handleNewMessageDebounced_ACU 在防抖到期后、
+ * 楼层解析与两链分叉之前过闸，因此「自动填表 + 正文替换」被同一次等待一起延后，只延后一次。
+ *
+ * 覆盖：
+ *   · MVU 不在场 → 防抖到期即跑（与闸门上线前逐字一致，无额外定时器）；
+ *   · 解析在飞 → 防抖到期不跑，ended 后放行且两条链各跑一次；
+ *   · 等待期间切聊天 → 放行后由既有 chatKey 复检丢弃，不污染新会话；
+ *   · 开关关闭 → 解析在飞也照常立即执行（现状行为）；
+ *   · 观察窗内 started → 同样挂起（宿主 ENDED→MVU started 的 ≈3s 滞后场景）。
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({
@@ -143,6 +156,7 @@ describe('解析在飞：填表与正文替换一起延后，只延后一次', (
 
     const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
     await vi.advanceTimersByTimeAsync(500 + MVU_GATE_OBSERVE_WINDOW_MS_ACU);
+    // 已越过防抖 + 观察窗仍在挂起：连聊天加载都没开始
     expect(m.loadAllChatMessages).not.toHaveBeenCalled();
     expect(m.executeContentOptimization).not.toHaveBeenCalled();
     expect(m.triggerAutomaticUpdateIfNeeded).not.toHaveBeenCalled();
@@ -184,7 +198,7 @@ describe('解析在飞：填表与正文替换一起延后，只延后一次', (
 
     const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
     await vi.advanceTimersByTimeAsync(1000);
-    m.chatKey = 'chat-b';
+    m.chatKey = 'chat-b';           // 挂起期间用户切了聊天
     mvu.during = false;
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(0);
@@ -201,10 +215,12 @@ describe('解析在飞：填表与正文替换一起延后，只延后一次', (
     const es = createFakeEventSource();
     attachMvuAnalysisGate_ACU({ eventSource: es });
 
+    // 第一轮：防抖到期后进闸门挂起
     const first = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
     await vi.advanceTimersByTimeAsync(500);
     expect(m.loadAllChatMessages).not.toHaveBeenCalled();
 
+    // 第二轮（日志实证场景：MVU 内部重试 29s 后再发一条 ENDED，防抖早已过期=全新链路）→ 并入同一等待
     const second = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
     await vi.advanceTimersByTimeAsync(500);
     expect(m.loadAllChatMessages).not.toHaveBeenCalled();
@@ -215,6 +231,7 @@ describe('解析在飞：填表与正文替换一起延后，只延后一次', (
     await Promise.all([first, second]);
     await vi.advanceTimersByTimeAsync(0);
 
+    // 只有创建者继续：聊天加载/两链各恰好一次；合并方带丢弃日志不出第二次
     expect(m.loadAllChatMessages).toHaveBeenCalledTimes(1);
     expect(m.executeContentOptimization).toHaveBeenCalledTimes(1);
     expect(m.triggerAutomaticUpdateIfNeeded).toHaveBeenCalledTimes(1);
@@ -231,6 +248,7 @@ describe('忽略MVU更新：替换早跑不等闸门，填表照旧等；W5 重�
     try {
       const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
       await vi.advanceTimersByTimeAsync(500);
+      // 早跑：替换已执行一次，填表仍挂在闸门里
       expect(m.executeContentOptimization).toHaveBeenCalledTimes(1);
       expect(m.triggerAutomaticUpdateIfNeeded).not.toHaveBeenCalled();
 
@@ -240,6 +258,7 @@ describe('忽略MVU更新：替换早跑不等闸门，填表照旧等；W5 重�
       await promise;
 
       expect(m.triggerAutomaticUpdateIfNeeded).toHaveBeenCalledTimes(1);
+      // 早跑成功后正常轮结构性跳过替换：全程只跑一次（不依赖 W1 判重）
       expect(m.executeContentOptimization).toHaveBeenCalledTimes(1);
     } finally {
       m.settings.contentOptimizationSettings = {};
@@ -362,6 +381,8 @@ describe('忽略MVU更新：替换早跑不等闸门，填表照旧等；W5 重�
   });
 });
 
+// 闸门只能挂在两链分叉之前的唯一入口上：下沉到任一条链都会「一条链等、另一条链抢跑」，
+// 或者同一轮里等两次。这里用源码形状断言把消费点钉死（与 exec-auto-dedup 的源码守卫同一手法）。
 describe('闸门消费点形状（源码守卫）', () => {
   it('settings-ui-connect 里闸门调用恰好一处，且早于楼层解析与两链分叉', async () => {
     const { readFileSync } = await import('node:fs');
@@ -373,9 +394,11 @@ describe('闸门消费点形状（源码守卫）', () => {
 
     const gateAt = source.indexOf('await waitForMvuAnalysisToSettle_ACU()');
     expect(gateAt).toBeGreaterThan(-1);
+    // 两条链的分叉调用、以及本轮楼层解析，全部排在闸门之后
     expect(source.indexOf('executeContentOptimization_ACU(result.lastMessageIndex!)')).toBeGreaterThan(gateAt);
     expect(source.indexOf('triggerAutomaticUpdateIfNeeded_ACU(performanceContext)')).toBeGreaterThan(gateAt);
     expect(source.indexOf('resolveGeneratedAiMessageIndex_ACU({ liveChat, intent })')).toBeGreaterThan(gateAt);
+    // 聊天身份复检也在闸门之后：等待期间切聊天由既有复检丢弃（见上方集成用例）
     expect(source.indexOf('currentChatFileIdentifier_ACU !== scheduledChatKey_ACU')).toBeGreaterThan(gateAt);
   });
 });

@@ -1,3 +1,6 @@
+/**
+ * 重建行集合选择：空 C / rowId 错位必须 seed 当前纪要表，空 vector_full 不算已有数据。
+ */
 import { describe, expect, it } from 'vitest';
 
 import {

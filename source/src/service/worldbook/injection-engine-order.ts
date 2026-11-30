@@ -1,3 +1,7 @@
+/**
+ * service/worldbook/injection-engine-order.ts — 注入位置与Order分配工具
+ * 从 injection-engine.ts 拆出
+ */
 import {
   logDebug_ACU,
   logWarn_ACU
@@ -6,7 +10,16 @@ import {
 
 
 
+// [说明] 全局可读数据库条目注入位置
+// 原"@D 系统深度"已移除，改回"角色定义之前"（position: 0）
+// 仅重要人物/总结/大纲/记忆包裹保留 @D 系统层注入
 
+// =========================
+// [世界书] order(插入深度) 分配工具
+// 目标：
+// - 本插件创建的条目之间不重复
+// - 也不与世界书中"任何现有条目"的 order 重复
+// =========================
 export function getEntryOrderNumber_ACU(entry: any) {
     const v = entry?.order;
     const n = typeof v === 'number' ? v : parseInt(String(v ?? ''), 10);

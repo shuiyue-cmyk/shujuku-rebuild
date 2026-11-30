@@ -1,7 +1,17 @@
+/**
+ * service/ai/prompt-builder/json-sanitizer.ts
+ * AI 响应 JSON 清洗管线 + 松散对象解析
+ * 从 prompt-builder.ts 的 parseAndApplyTableEdits_ACU 内部提取的纯函数集合
+ */
 import {
   logDebug_ACU
 } from '../../../shared/utils';
 
+/**
+ * 把被当作 JSON 定界符的全角/中文引号（＂「」『』）统一为标准双引号。
+ * 只改标准双引号字符串之外的部分：字符串里的「」『』是中文对白括号，属于单元格内容，原样保留。
+ * 弯引号 “” 在中文里几乎都是对白内容而不是定界符，不做转换。
+ */
 export function normalizeQuotesLayer_ACU(jsonStr: string) {
     if (typeof jsonStr !== 'string' || !jsonStr) return jsonStr;
     let result = '';
@@ -293,6 +303,7 @@ export function sanitizeJsonPipeline_ACU(jsonStr: string) {
     return { success: true, result: current, layersApplied, error: null };
 }
 
+// ═══ 松散对象解析 ═══
 
 export function splitTopLevelSegments_ACU(text: string, delimiterChar = ',') {
     if (typeof text !== 'string' || !text) return [];

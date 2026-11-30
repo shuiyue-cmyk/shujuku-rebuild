@@ -113,6 +113,7 @@ function blob_ACU(manifest: any): any {
   };
 }
 
+// 与源码 encodeVectorToF32B64_ACU 语义一致：Float32LE -> base64（T15 测试用）
 function encodeF32B64(values: number[]): string {
   const bytes = new Uint8Array(values.length * 4);
   const view = new DataView(bytes.buffer);
@@ -138,9 +139,13 @@ describe('summary-vector-index-storage-service V2 单文件读取', () => {
   });
 
   it('外置索引删除后缓存清理未显式返回 true 时逐处记录警告（失败不再静默）', async () => {
+    // h.remove/h.unregister 已默认成功；两个 by-index 删除 helper 为 vi.fn()（返回 undefined），
+    // 在 fail-closed 判据（!== true）下均告警。
     await deleteSummaryVectorIndexExternal_ACU(manifest_ACU());
 
     const warned = h.logWarn.mock.calls.map(call => String(call[0]));
+    // 「临时缓存清理失败」共 2 条：cleanupManifestFilesExcept_ACU 与 deleteSummaryVectorIndexExternal_ACU
+    // 会对同一 indexId 各清一次（各自告警）；热缓存只在后者清一次。
     expect(warned.filter(text => text.includes('临时缓存清理失败'))).toHaveLength(2);
     expect(warned.filter(text => text.includes('热缓存清理失败'))).toHaveLength(1);
   });
@@ -151,6 +156,7 @@ describe('summary-vector-index-storage-service V2 单文件读取', () => {
 
     await expect(loadSummaryVectorIndexChunksFromManifest_ACU(manifest, { preferExternalFiles: true })).resolves.toMatchObject([{ chunkId: 'chunk-a', vector: [1, 2] }]);
     expect(h.read).toHaveBeenCalledWith(manifest.manifestFile);
+    // V2 不可变快照：不查缓存、不回填缓存
     expect(h.getHot).not.toHaveBeenCalled();
     expect(h.putHot).not.toHaveBeenCalled();
   });
@@ -162,6 +168,7 @@ describe('summary-vector-index-storage-service V2 单文件读取', () => {
 
     await expect(loadSummaryVectorIndexChunksFromManifest_ACU(manifest))
       .resolves.toMatchObject([{ chunkId: 'chunk-a', vector: [1, 2] }]);
+    // 即使缓存有数据，V2 不可变快照也直接回源，不查询缓存
     expect(h.getHot).not.toHaveBeenCalled();
     expect(h.read).toHaveBeenCalledTimes(1);
     expect(h.putHot).not.toHaveBeenCalled();
@@ -632,6 +639,8 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
     expect(whileStrictSavePending.blockedByReachability).toContain(file.path);
     expect(h.remove).not.toHaveBeenCalled();
 
+    // 模拟 strict save 失败：archive 已恢复内存 pointer，并调用 abort 清除 pending 标记。
+    // abort 现在还会注销 prepared registry 条目并 best-effort 删除外置文件。
     h.snapshot.value = null;
     await abortSummaryVectorIndexSnapshotPublication_ACU(persisted.uploadedFiles);
     expect(h.unregister).toHaveBeenCalledWith([file.path]);
@@ -983,6 +992,7 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
       scopeHints: [{ chatKey: 'chat-a', isolationKey: 'iso-a', sourceTableKey: 'summary' }],
     });
 
+    // pending 发布窗口内的对象不能被 GC 删除（prepared 未 finalize）
     expect(result.deletedPaths).toEqual([]);
     expect(result.blockedByReachability).toContain(packPath);
     expect(h.remove).not.toHaveBeenCalled();
@@ -1048,7 +1058,7 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
     const packBlob = {
       version: 1, schema: 'content_addressed_vector_pack', packKey: 'pack_abc', packScope: 'scope:chat-a|iso-a|summary',
       embeddingModel: 'model-a', dimension: 2,
-      chunks: [],
+      chunks: [], // 删掉全部 chunk
     };
     manifest.contentAddressed = {
       version: 1, mode: 'content_addressed_packs', chunkRefs: [],
@@ -1096,6 +1106,8 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
   });
 
   it('T15：legacy pack fixture（VectorIndexPackBlob_ACU 形态）仍走旧分支，不误报 identity_mismatch', async () => {
+    // 旧协议：pack 有 indexId、chunks[].vector 是数组、无 packScope，无 schema 字段。
+    // 新分流只在 schema === 'content_addressed_vector_pack' 时生效（:2720），否则落回 legacy 分支。
     const manifest = manifest_ACU();
     const packPath = 'TavernDB_ACU_vector_v2pack_scope:chat-a|iso-a|summary_pack_abc';
     const legacyPackBlob = {
@@ -1111,6 +1123,7 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
       layers: [{ messageIndex: 0, isolationKey: 'iso-a', summaryVectorIndexState: { manifest }, tagData: {} }],
     };
     h.registry.mockResolvedValue({ files: [{ path: packPath, role: 'vector_pack', checksum: '' }] });
+    // 旧分支按 indexId 判身份，pack 的 indexId 与 manifest 一致，且 chunk vector 是数组 -> 健康
     h.read.mockImplementation(async (path: string) => path === packPath ? { ok: true, data: legacyPackBlob } : { ok: true, data: blob_ACU(manifest) });
 
     const report = await inspectSummaryVectorIndexHealth_ACU();

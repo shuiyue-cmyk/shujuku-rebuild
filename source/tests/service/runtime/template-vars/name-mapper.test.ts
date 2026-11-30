@@ -1,5 +1,10 @@
+/**
+ * tests/service/runtime/template-vars/name-mapper.test.ts
+ * NameMapper 单元测试
+ */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
+// mock log 函数（name-mapper 通过 schema-mapper 间接使用，但自身也 import log）
 vi.mock('../../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
@@ -20,6 +25,9 @@ import {
   releaseGlobalNameMapperForOwner_ACU,
 } from '../../../../src/service/runtime/template-vars/name-mapper';
 
+// ═══════════════════════════════════════════════════════════════
+// 测试用 DDL
+// ═══════════════════════════════════════════════════════════════
 const INVENTORY_DDL = `CREATE TABLE inventory ( -- 背包物品表
   row_id INTEGER PRIMARY KEY, -- 行号
   item_name TEXT NOT NULL, -- 物品名称
@@ -48,6 +56,9 @@ describe('NameMapper', () => {
     mapper = buildTestMapper();
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // fromDDLs
+  // ═══════════════════════════════════════════════════════════════
   describe('fromDDLs', () => {
 
     it('以 runtime physical name map key 而非 DDL 内旧表名建立映射', () => {
@@ -98,6 +109,9 @@ describe('NameMapper', () => {
     });
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // resolveTableName
+  // ═══════════════════════════════════════════════════════════════
   describe('resolveTableName', () => {
 
     it('未知名称原样返回', () => {
@@ -109,6 +123,9 @@ describe('NameMapper', () => {
     });
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // resolveColumnName
+  // ═══════════════════════════════════════════════════════════════
   describe('resolveColumnName', () => {
 
     it('未知列名原样返回', () => {
@@ -116,10 +133,16 @@ describe('NameMapper', () => {
     });
 
     it('row_id 不在映射中（注释为"行号"但不需要映射）', () => {
+      // row_id 在 parseDDLColumnComments 中会被解析，但 NameMapper 跳过 row_id
+      // 所以 resolveColumnName('inventory', '行号') 应该原样返回
+      // 因为 NameMapper.fromDDLs 中 colName !== 'row_id' 的条件过滤了它
       expect(mapper.resolveColumnName('inventory', 'row_id')).toBe('row_id');
     });
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // getChineseTableName / getChineseColumnName
+  // ═══════════════════════════════════════════════════════════════
   describe('反向映射', () => {
 
     it('未知英文表名原样返回', () => {
@@ -127,12 +150,17 @@ describe('NameMapper', () => {
     });
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // translateSql
+  // ═══════════════════════════════════════════════════════════════
   describe('translateSql', () => {
 
     it('跳过字符串值中的中文', () => {
       const sql = "SELECT item_name FROM inventory WHERE item_name = '背包物品表'";
       const translated = mapper.translateSql(sql);
+      // 字符串值中的"背包物品表"不应该被替换
       expect(translated).toContain("'背包物品表'");
+      // 但 FROM 后面的表名不在引号中，应该保持不变（已经是英文）
       expect(translated).toContain('FROM inventory');
     });
 
@@ -146,6 +174,7 @@ describe('NameMapper', () => {
     });
 
     it('长名称优先替换（避免子串误匹配）', () => {
+      // 构造一个有子串关系的映射器
       const ddlMap = new Map<string, string>();
       ddlMap.set('items', `CREATE TABLE items ( -- 物品表
   row_id INTEGER PRIMARY KEY, -- 行号
@@ -157,6 +186,7 @@ describe('NameMapper', () => {
 );`);
       const m = NameMapper.fromDDLs(ddlMap);
 
+      // "特殊物品表" 应该被完整替换，不应该先替换 "物品表" 部分
       const sql = 'SELECT * FROM 特殊物品表';
       const translated = m.translateSql(sql);
       expect(translated).toBe('SELECT * FROM special_items');
@@ -172,6 +202,7 @@ describe('全局 NameMapper 绑定状态', () => {
   it('dispose 后为 unbound，且 getNameMapper 懒建实例不会让其变就绪', () => {
     expect(getGlobalNameMapperStatus_ACU()).toEqual({ ready: false, tableCount: 0, binding: 'unbound' });
 
+    // 懒建的空实例只用于透传，不代表已绑定 runtime schema。
     getNameMapper();
     expect(getGlobalNameMapperStatus_ACU().ready).toBe(false);
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('unbound');
@@ -193,6 +224,7 @@ describe('全局 NameMapper 绑定状态', () => {
     publishGlobalNameMapperEmptySchema_ACU(owner);
     const ddlMap = new Map<string, string>([['inventory', INVENTORY_DDL]]);
 
+    // owned 状态只能由持有凭证的 runtime 自己升级为 bound。
     publishGlobalNameMapperForDDLs_ACU(ddlMap, owner);
 
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
@@ -216,6 +248,7 @@ describe('全局 NameMapper 发布所有权', () => {
     expect(publishGlobalNameMapperForDDLs_ACU(ddlMapB, ownerB)).toBe(true);
     expect(getGlobalNameMapperOwnershipSnapshot_ACU().ownerLabel).toBe('runtime-b');
 
+    // 旧实例的迟到清理绝不能破坏新实例已经发布的映射。
     expect(releaseGlobalNameMapperForOwner_ACU(ownerA)).toBe(false);
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
     expect(getNameMapper().resolveTableName('重要人物表')).toBe('characters');
@@ -265,6 +298,7 @@ describe('全局 NameMapper 发布所有权', () => {
 
     ensureGlobalNameMapperForDDLs_ACU(ddlMapB);
 
+    // owner 说是 A、内容却来自别处，会让 A 的释放清掉不属于它的映射。
     expect(isGlobalNameMapperCurrentForDDLs_ACU(ddlMapA)).toBe(true);
     expect(isGlobalNameMapperCurrentForDDLs_ACU(ddlMapB)).toBe(false);
     expect(getNameMapper().resolveTableName('背包物品表')).toBe('inventory');
@@ -285,6 +319,8 @@ describe('全局 NameMapper 发布所有权', () => {
     const realOwner = createNameMapperOwnerToken_ACU('runtime');
     publishGlobalNameMapperForDDLs_ACU(ddlMapA, realOwner);
 
+    // 反射复制真实凭证上的品牌 Symbol，并刻意抬高 id：
+    // 仅检查属性形状的实现会被这种伪造穿透。
     const brandSymbols = Object.getOwnPropertySymbols(realOwner);
     expect(brandSymbols.length).toBeGreaterThan(0);
     const forged = { id: Number.MAX_SAFE_INTEGER, label: 'forged' } as unknown as typeof realOwner;
@@ -303,9 +339,11 @@ describe('全局 NameMapper 发布所有权', () => {
 
     ensureGlobalNameMapperForDDLs_ACU(ddlMapA);
 
+    // owner 说内容由 A 发布、内容却来自 CRUD 输入，会让 A 的释放清掉别人的映射。
     expect(getGlobalNameMapperOwnershipSnapshot_ACU()).toEqual(ownerBefore);
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('empty_schema');
 
+    // 活跃 runtime 用自己的凭证发布，才能从空 schema 进入 bound。
     expect(publishGlobalNameMapperForDDLs_ACU(ddlMapA, owner)).toBe(true);
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
     expect(getGlobalNameMapperOwnershipSnapshot_ACU().ownerId).toBe(ownerBefore.ownerId);

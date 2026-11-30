@@ -1,3 +1,9 @@
+/**
+ * usePlotTaskEditing — 抽屉 edit 视图内的任务列表 + 当前任务编辑（D23.3）
+ *
+ * 一次只编辑一个 preset 的 plotTasks 数组；操作的是抽屉内的 draft（不是 settings_ACU），
+ * 直到外层的 management 调 savePreset 才落地。
+ */
 import {
   computed,
   ref
@@ -55,6 +61,7 @@ function normalizeRoleString(role: any): string {
 }
 
 function ensureMainSlotIntegrity(segments: PlotPromptSegment[]): PlotPromptSegment[] {
+  // mainSlot 'A' / 'B' 各最多一个；首次 hits-only。多余的转为空 mainSlot。
   const seenA = { v: false };
   const seenB = { v: false };
   for (const seg of segments) {
@@ -140,6 +147,7 @@ function tasksFromRaw(rawList: any[]): PlotTaskDraft[] {
   return normalized.map((t: any, i: number) => taskFromRaw(t, i));
 }
 
+// 同一毫秒连加两个任务时时间戳会相同：追加序号并跳过已存在的 id。
 function makeUniqueTaskId(existing: readonly PlotTaskDraft[]): string {
   const used = new Set(existing.map(t => t.id));
   const base = `plotTask${Date.now()}`;
@@ -210,6 +218,7 @@ export function usePlotTaskEditing() {
     const removedId = tasks.value[idx].id;
     const copy = tasks.value.slice();
     copy.splice(idx, 1);
+    // 其它任务对被删任务的依赖/阻塞引用一并清掉，否则保存后留下指向不存在任务的悬空引用。
     tasks.value = copy.map(t => {
       const { dependsOnTaskIds, blocksTaskIds } = t.agentControl;
       if (!dependsOnTaskIds.includes(removedId) && !blocksTaskIds.includes(removedId)) return t;
@@ -243,6 +252,7 @@ export function usePlotTaskEditing() {
     tasks.value = copy;
   }
 
+  // ── Prompt segments ──
 
   function addSegment(position: 'top' | 'bottom'): void {
     if (!currentTask.value) return;
@@ -282,6 +292,7 @@ export function usePlotTaskEditing() {
     if (index < 0 || index >= segments.length) return;
     segments[index] = { ...segments[index], ...patch };
     if (patch.mainSlot === 'A' || patch.mainSlot === 'B') {
+      // 取消其他段相同 slot
       for (let i = 0; i < segments.length; i++) {
         if (i === index) continue;
         if (segments[i].mainSlot === patch.mainSlot) segments[i] = { ...segments[i], mainSlot: '' };
@@ -290,6 +301,7 @@ export function usePlotTaskEditing() {
     patchCurrent({ promptGroup: ensureMainSlotIntegrity(segments) });
   }
 
+  /** 序列化整套 tasks + finalDirective，写回到 preset.raw 上。 */
   function serializeIntoPresetRaw(rawPreset: Record<string, any>): Record<string, any> {
     const out = { ...rawPreset };
     out.plotTasks = tasks.value.map((t, i) => ({

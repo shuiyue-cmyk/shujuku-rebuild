@@ -1,3 +1,11 @@
+/**
+ * tests/shared/ai-floor.test.ts
+ * 聊天消息三档判定（宽档 AI 楼 / 窄档模型产出楼 / 数据承载档）的判据锁定。
+ *
+ * 背景：TT 2.3.0 把工具调用结果升为一等楼层 `{role:'tool', is_system:true}`；
+ * `is_system` 本义是「隐藏消息」（可被 /unhide 清掉）⇒ 两个位都要看。
+ * 数据承载档刻意**不排除**隐藏楼与工具楼：被隐藏的 AI 楼仍可能挂着本库的表数据。
+ */
 import { describe, expect, it } from 'vitest';
 import {
   isAiFloor_ACU,
@@ -10,8 +18,11 @@ import {
 const user = { is_user: true, mes: '用户' };
 const ai = { is_user: false, mes: 'AI', name: '角色A' };
 const narrator = { is_user: false, mes: '旁白', extra: { type: 'narrator' } };
+// TT 2.3.0 一等工具楼：带 is_system、无 extra
 const toolFloor = { role: 'tool', is_system: true, is_user: false, mes: '搜索结果', tool_call_id: 'call_1' };
+// 被 /unhide 过的工具楼：隐藏位已清、只剩类型位
 const unhiddenToolFloor = { role: 'tool', is_system: false, is_user: false, mes: '搜索结果' };
+// is_system 本义是「隐藏消息」
 const hiddenFloor = { is_user: false, is_system: true, mes: '隐藏楼' };
 
 describe('isAiFloor_ACU（宽档：含 narrator，排除隐藏楼与工具楼）', () => {
@@ -46,10 +57,18 @@ describe('countAiModelOutputFloors_ACU（窄档计数）', () => {
 });
 
 describe('isDataBearingMessage_ACU（数据承载档：任意非 user 消息）', () => {
+  // 这两条是与 AI 楼口径的关键分野：被隐藏的楼/工具楼仍可能挂着本库数据，
+  // 清理与快照必须覆盖它们，否则会漏清（数据留在原地）或让预校验与实际执行分叉。
   it('隐藏楼仍视为可承载数据', () => expect(isDataBearingMessage_ACU(hiddenFloor)).toBe(true));
   it('工具楼仍视为可承载数据', () => expect(isDataBearingMessage_ACU(toolFloor)).toBe(true));
 });
 
+/**
+ * 给整条聊天数组装一个 filter 探针：一旦计数实现改回 `chat.filter(...).length`，
+ * 探针就会记录到一次「为整条数组分配等长拷贝」的调用。
+ * Array.prototype.filter 是普通数据属性，数组实例上的自有属性会先命中，
+ * 因此探针既能观测旧实现，也能要求新实现保持零调用。
+ */
 function withFilterSpy(chat: any[]) {
   const probe = { filterCalls: 0, resultSizes: [] as number[] };
   Object.defineProperty(chat, 'filter', {

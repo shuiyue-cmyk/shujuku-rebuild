@@ -1,3 +1,7 @@
+/**
+ * presentation/bootstrap/api-groups/table-crud-api.ts
+ * 表格 CRUD API — updateCell / updateRow / insertRow / deleteRow
+ */
 
 import { topLevelWindow_ACU } from '../../../shared/env';
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
@@ -22,10 +26,20 @@ import { ensureStorageProviderReady_ACU, getActiveStorageProvider } from '../../
 import { findSummaryTableSelection_ACU } from '../../../service/vector/summary-vector-index-scope-resolver';
 import type { TokenSavingsItem_ACU } from '../../../service/optimization/token-savings';
 
+/**
+ * 从完整表集合分配 runtime 物理表名。collision hash 依赖完整集合，不能从单个
+ * sheet 或其 DDL 文本推导。
+ */
 function getEnglishTableName(tableData: Record<string, any>, sheetKey: string): string {
     return getPhysicalTableNameForSheet_ACU(tableData, sheetKey);
 }
 
+/**
+ * CRUD 开放 API 与 AI 填表/SQL 差异回滚共用同一套身份锁判定：
+ * 锁不再只防 AI，也防外部脚本。返回冲突描述；null 表示无锁冲突。
+ * - update：目标行被行锁锁定、目标列被列锁锁定、或目标格被单元格锁锁定时拒绝；
+ * - delete：目标行被行锁锁定或含任一锁定单元格时拒绝（与 SQL 模式回滚语义一致）。
+ */
 function findTableLockViolationForCrud_ACU(
     sheetKey: string,
     content: any[][],
@@ -34,7 +48,7 @@ function findTableLockViolationForCrud_ACU(
     const identities = getTableLockIdentitiesForSheet_ACU(sheetKey, content);
     if (!identities.hasAny) return null;
     const rowId = String(content?.[check.rowIndex]?.[0] ?? '').trim();
-    if (!rowId) return null;
+    if (!rowId) return null; // 目标行尚不存在（updateRow 扩容路径），无锁可判
     if (identities.rowIds.has(rowId)) return `行（row_id=${rowId}）已被行锁锁定`;
     if (check.kind === 'delete') {
         const lockedCell = identities.cellPairs.find(([cellRowId]) => cellRowId === rowId);
@@ -49,9 +63,22 @@ function findTableLockViolationForCrud_ACU(
     return null;
 }
 
+/**
+ * CRUD 入口需要以本次 canonical JSON 视图为准同步 mapper。
+ * 回滚和 provider 重载可以发生在 SqlTableService 的常规 hydrate 生命周期之外，
+ * 不能让 getNameMapper() 的惰性空实例把中文展示列直接当 SQLite 物理列。
+ *
+ * 映射由活跃 provider 持有发布权。优先请其按本次快照刷新，保证 owner、内容与
+ * schema 出自同一次发布。
+ *
+ * @returns 是否已取得与本次快照一致的可信映射。false 时调用方必须 fail-closed：
+ * 继续解析会把中文展示名当成 SQLite 物理名下发。
+ */
 function ensureNameMapperForTableData_ACU(tableData: Record<string, any>): boolean {
     const activeProvider = getActiveStorageProvider();
     if (activeProvider?.mode === 'sqlite') {
+        // 活跃 SQLite runtime 持有发布权，只能由它刷新。缺少该能力或发布被更新
+        // runtime 拒绝时，都说明拿不到与本次快照同源的映射，必须 fail-closed。
         if (typeof activeProvider.refreshNameMapperForData_ACU !== 'function') {
             logWarn_ACU('[TableCRUD] 活跃 SQLite runtime 不支持 owner-aware 映射刷新，已拒绝本次表名解析。');
             return false;
@@ -62,6 +89,7 @@ function ensureNameMapperForTableData_ACU(tableData: Record<string, any>): boole
         }
         return true;
     }
+    // 无活跃 SQLite runtime 时才需要自行推导 DDL 走兼容刷新。
     const ddlMap = new Map<string, string>();
     for (const [sheetKey, sheet] of Object.entries(tableData || {})) {
         if (!sheetKey.startsWith('sheet_') || !sheet || typeof sheet !== 'object') continue;
@@ -77,6 +105,11 @@ function ensureNameMapperForTableData_ACU(tableData: Record<string, any>): boole
     return true;
 }
 
+/**
+ * 查找指定表格的目标 sheet 和 sheetKey
+ * 支持中文显示名、英文物理表名、中英混用
+ * 返回值包含英文物理表名（用于 SQL 拼接）
+ */
 function findTargetSheetInData_ACU(
     tableData: Record<string, any> | null | undefined,
     tableName: string,
@@ -84,6 +117,7 @@ function findTargetSheetInData_ACU(
     if (!tableData) return null;
     if (!ensureNameMapperForTableData_ACU(tableData)) return null;
 
+    // 路径 1：按 sheet.name（中文显示名）直接匹配
     for (const sheetKey in tableData) {
         if (!sheetKey.startsWith('sheet_')) continue;
         const sheet = tableData[sheetKey];
@@ -96,6 +130,7 @@ function findTargetSheetInData_ACU(
         }
     }
 
+    // 路径 2：用户传的可能是英文物理表名——通过 NameMapper 反查对应的中文名
     const mapper = getNameMapper();
     const maybeChineseName = mapper.getChineseTableName(tableName);
     if (maybeChineseName && maybeChineseName !== tableName) {
@@ -112,6 +147,7 @@ function findTargetSheetInData_ACU(
         }
     }
 
+    // 路径 3：runtime physical name 直接匹配。
     for (const sheetKey in tableData) {
         if (!sheetKey.startsWith('sheet_')) continue;
         const sheet = tableData[sheetKey];
@@ -125,6 +161,7 @@ function findTargetSheetInData_ACU(
         }
     }
 
+    // 路径 4：兼容历史 DDL 名称以定位 sheet；它绝不能成为 SQL 的目标表名。
     const ddlAliasMatches: Array<{ sheet: any; sheetKey: string }> = [];
     for (const sheetKey in tableData) {
         if (!sheetKey.startsWith('sheet_')) continue;
@@ -154,6 +191,12 @@ export function findTargetSheet(
     return findTargetSheetInData_ACU(currentJsonTableData_ACU, tableName);
 }
 
+/**
+ * 公共 CRUD 不能在 SQLite hydrate/reload 尚未发布 runtime 前，用过期快照解析表名。
+ * 写前加入现有 readiness flight，随后重新读取 canonical 数据并以 active provider
+ * 的 owner-aware mapper 解析目标。commit 内仍会再次检查 readiness 和 revision；
+ * 这里仅消除「还没等运行时就先找不到模板表」的时序窗口。
+ */
 async function prepareTableMutationTarget_ACU(
     tableName: string,
 ): Promise<{ sheet: any; sheetKey: string; englishTableName: string } | null> {
@@ -164,6 +207,13 @@ async function prepareTableMutationTarget_ACU(
     return findTargetSheetInData_ACU(latestData, tableName);
 }
 
+/**
+ * 将用户传入的列名（可能是中文、英文、或数字索引得来的中文）
+ * 翻译成英文列名（供 SQL 拼接）和中文列名（供原生模式 headers 匹配）
+ *
+ * 原生模式下 NameMapper 未构建，resolve* 方法会原样返回——
+ * 此时 englishColName === chineseColName === 原始 colName，行为与旧版一致。
+ */
 function resolveColumnForSheet(
     englishTableName: string,
     sheetKey: string,
@@ -255,6 +305,10 @@ function toBooleanOption_ACU(value: any): boolean {
     return value === 1;
 }
 
+/**
+ * 旧调用约定允许把写入选项放在行数据里（如 insertRow('表', { 名称: 'x', isImportMode: true })）。
+ * 读作选项后必须从数据里剔除，否则 SQLite 分支会把它当列名整笔拒绝。
+ */
 const ROW_DATA_OPTION_KEYS_ACU = ['isImportMode', 'skipNotify', 'silent'];
 
 function stripRowDataOptionKeys_ACU(rowData: Record<string, any>): Record<string, any> {
@@ -263,6 +317,7 @@ function stripRowDataOptionKeys_ACU(rowData: Record<string, any>): Record<string
     return data;
 }
 
+/** row_id 是行身份（锁、向量索引都按它挂靠），CRUD 不允许改写。 */
 function isRowIdColumn_ACU(englishColName: string, rawColName: string): boolean {
     return englishColName === 'row_id' || String(rawColName).trim() === 'row_id';
 }
@@ -404,6 +459,10 @@ function assertSqlMutationChanged_ACU(
     return true;
 }
 
+/**
+ * 查找 V2 operation log 的当前有效追加楼层。
+ * 手动 CRUD 必须追加到最新可承载表数据的 AI 楼，不能按单表历史楼层回写。
+ */
 function findTableLatestFloor(_targetSheetKey: string, _tableName: string): number {
     const chat = SillyTavern_API_ACU.chat;
     if (!chat || chat.length === 0) return -1;
@@ -452,6 +511,7 @@ async function finalizeTableEditAfterCommit_ACU(
     options: TableCrudMutationOptions_ACU,
 ): Promise<void> {
     let didNotifyThroughRefresh = false;
+    // skipChatSave 提交只改运行时未写聊天帧，通知回调时以 persisted=false 明示未落盘
     const notifyMeta = { persisted: !options.skipChatSave };
     await refreshMergedDataAndNotifyWithUI_ACU({ skipNotify: options.skipNotify, notifyMeta });
     didNotifyThroughRefresh = !options.skipNotify;
@@ -503,6 +563,7 @@ export function listChronicleCompressionItems_ACU(data = currentJsonTableData_AC
     return { scope: { chatKey, isolationKey: getCurrentIsolationKey_ACU(), sheetKey, column }, items };
 }
 
+/** 一批纪要只提交一次，写入前在表格事务内比对预览所依据的原文。 */
 export async function replaceChronicleContentsIfUnchanged_ACU(
     scope: ChronicleCompressionScope_ACU,
     replacements: readonly { id: string; original: string; replacement: string }[],
@@ -615,6 +676,7 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
                     return false;
                 }
 
+                // 解析列名：先拿到一个「原始列名」（来自用户输入或表头索引）
                 const numericColIdentifier = typeof normalizedColIdentifier === 'number'
                     ? normalizedColIdentifier
                     : (String(normalizedColIdentifier).trim() !== '' && Number.isInteger(Number(normalizedColIdentifier)) ? Number(normalizedColIdentifier) : null);
@@ -625,11 +687,12 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
                         logError_ACU(`updateCell: Column index ${numericColIdentifier} out of bounds in table "${tableName}".`);
                         return false;
                     }
-                    rawColName = headers[numericColIdentifier];
+                    rawColName = headers[numericColIdentifier]; // 中文
                 } else {
-                    rawColName = String(normalizedColIdentifier);
+                    rawColName = String(normalizedColIdentifier); // 可能中文也可能英文
                 }
 
+                // 统一翻译为英文+中文双形态
                 const { englishColName, chineseColName, resolved } = resolveColumnForSheet(englishTableName, targetSheetKey, rawColName);
                 if (numericColIdentifier === 0 || isRowIdColumn_ACU(englishColName, rawColName)) {
                     logError_ACU(`updateCell: row_id 是行身份，不允许改写（table="${tableName}"）。`);
@@ -640,6 +703,8 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
                     return false;
                 }
 
+                // 校验列名：用中文形态和 headers 比对（headers 是中文），
+                // 这样用户传英文列名也能通过校验
                 if (numericColIdentifier === null) {
                     const headers = targetSheet.content[0] || [];
                     if (!headers.includes(chineseColName)) {
@@ -743,6 +808,7 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
                     return false;
                 }
 
+                    // SQLite 模式：统一交给公共提交模型执行运行时 SQL 和持久化。
                     const rowId = targetSheet.content[normalizedRowIndex]?.[0];
                     if (rowId === undefined || rowId === null) {
                         logError_ACU(`updateRow: row_id not found at index ${normalizedRowIndex}`);
@@ -820,11 +886,13 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
                 const { sheet: targetSheet, sheetKey: targetSheetKey, englishTableName } = target;
                 const headers = targetSheet.content[0] || [];
 
+                    // SQLite 模式：统一交给公共提交模型执行运行时 SQL 和持久化。
                     const beforeLength = targetSheet.content.length;
                     const colNames: string[] = [];
                     const params: (string | number | null)[] = [];
                     for (const colName in normalizedData) {
                         const { englishColName, chineseColName, resolved } = resolveColumnForSheet(englishTableName, targetSheetKey, colName);
+                        // 跳过 row_id（自增主键），同时检查英文形态和原始名，防止用户传中文"行号"等变体
                         if (englishColName === 'row_id' || colName === 'row_id') continue;
                         if (!resolved) {
                             logError_ACU(`insertRow: Column mapping is unavailable. sheetKey=${targetSheetKey}, table=${englishTableName}, column=${colName}; SQLite write was rejected.`);
@@ -919,6 +987,7 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
                 }
 
                 const rowId = targetSheet.content[normalizedRowIndex]?.[0];
+                    // SQLite 模式：统一交给公共提交模型执行运行时 SQL 和持久化。
                     if (rowId === undefined || rowId === null) {
                         logError_ACU(`deleteRow: row_id not found at index ${normalizedRowIndex}`);
                         return false;
@@ -957,6 +1026,9 @@ export function createTableCrudApi(ctx: ApiGroupContext): Record<string, Functio
     };
 }
 
+/**
+ * 用反引号包裹标识符（表名/列名），防止中文或特殊字符导致 SQL 语法错误
+ */
 export function quoteIdentifier(name: string): string {
     return `\`${name.replace(/`/g, '``')}\``;
 }

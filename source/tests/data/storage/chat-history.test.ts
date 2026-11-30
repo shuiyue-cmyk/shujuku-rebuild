@@ -1,3 +1,7 @@
+/**
+ * tests/data/storage/chat-history.test.ts
+ * 聊天消息自定义字段读写 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -43,6 +47,7 @@ beforeEach(() => {
   _set_SillyTavern_API_ACU(undefined);
 });
 
+// ═══ 常量验证 ═══
 describe('常量导出', () => {
 
   it('CHAT_SHEET_GUIDE_FIELD_ACU 钉值', () => {
@@ -66,6 +71,7 @@ describe('常量导出', () => {
   });
 });
 
+// ═══ getChatScopedConfigField_ACU ═══
 describe('getChatScopedConfigField_ACU（#68：读小字段不整份深拷贝）', () => {
   it('只复制所需字段：不触碰同容器里的模板归档，返回独立副本', () => {
     let archiveReads = 0;
@@ -101,6 +107,7 @@ describe('getChatScopedConfigField_ACU（#68：读小字段不整份深拷贝）
   });
 });
 
+// ═══ getChatScopedConfigContainer_ACU ═══
 describe('getChatScopedConfigContainer_ACU', () => {
 
   it('ScopedConfig 为 JSON 字符串时正确解析', () => {
@@ -273,6 +280,7 @@ describe('getChatScopedConfigContainer_ACU', () => {
   });
 });
 
+// ═══ normalizeChatScopedConfigContainer_ACU ═══
 describe('normalizeChatScopedConfigContainer_ACU', () => {
 
   it('有效输入保留内容并确保 version', () => {
@@ -296,6 +304,7 @@ describe('normalizeChatScopedConfigContainer_ACU', () => {
   });
 });
 
+// ═══ getChatSheetGuideContainer_ACU ═══
 describe('getChatSheetGuideContainer_ACU', () => {
 
   it('SheetGuide 的 chatMetadata 已有 tag 优先于 chat[0] 旧字段', () => {

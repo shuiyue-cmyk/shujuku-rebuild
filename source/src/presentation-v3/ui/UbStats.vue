@@ -18,7 +18,9 @@
 export interface UbStatsItem {
   label: string;
   value?: string | number | null;
+  /** 具名插槽键，默认用 label。 */
   key?: string;
+  /** 多列时占两格：内容较长的项，或用来让奇数项的网格整行排满。单列时自动退回一格。 */
   wide?: boolean;
 }
 </script>
@@ -29,6 +31,10 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 const props = withDefaults(defineProps<{ items: UbStatsItem[]; mono?: boolean }>(), { mono: false });
 
 const root = ref<HTMLElement | null>(null);
+/**
+ * 网格当前是否多列。列数由 auto-fill 按宽度决定，CSS 无法据此切换 span：
+ * 单列时 span 2 会凭空多出一条隐式列，后面的项被自动放进去。只在有宽项时才观察。
+ */
 const multiColumn = ref(false);
 let observer: ResizeObserver | null = null;
 
@@ -56,6 +62,11 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/*
+ * 分隔线由每格自己在右侧、下方各画 1px（外投影不占布局），网格外缘那一圈被 overflow 裁掉。
+ * 不用「gap + 线色背景」：那样网格末行的空位会露出一整块线色底。
+ * 各格不铺底色，否则后面的格子会盖住前一格画在外侧的分隔线。
+ */
 .ub-stats {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--ub-u) * 180)), 1fr));

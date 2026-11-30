@@ -1,5 +1,14 @@
+/**
+ * tests/service/ai/prompt-prepare-sql-mode.test.ts
+ * prepareAIInput_ACU 在 SQL 模式下的行为测试
+ *
+ * 策略：mock 所有外部依赖，验证 SQL 模式下的表格格式化和 SQL 编辑格式说明追加
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+// ═══════════════════════════════════════════════════════════════
+// Mock 设置
+// ═══════════════════════════════════════════════════════════════
 
 const mockGetEffectiveSeedRows = vi.fn(() => []);
 vi.mock('../../../src/service/template/chat-scope', () => ({
@@ -7,8 +16,11 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   ensureChatSheetGuideSeeded_ACU: vi.fn().mockResolvedValue(null),
   attachSeedRowsToCurrentDataFromGuide_ACU: vi.fn(),
   getSortedSheetKeys_ACU: vi.fn((data: any) => data ? Object.keys(data).filter((k: string) => k.startsWith('sheet_')) : []),
+  // 模板范围默认「未知」，即不过滤，保持既有用例语义。
   resolveTemplateScope_ACU: vi.fn(() => null),
   filterSheetKeysByTemplateScope_ACU: vi.fn((keys: string[], scope: any) => (scope ? keys.filter((k: string) => scope.sheetKeys.has(k)) : [...keys])),
+  // 阶段 C：不再 mock 掉关键投影行为——同步复刻真实投影（隐藏列合并 +
+  // runtime schema descriptor 保留），prompt-prepare 的调用点是同步的。
   projectSheetForTemplateScope_ACU: (sheet: any, scope: any, sheetKey: string) => {
     if (!scope || !scope.sheets?.[sheetKey]) return sheet;
     const scopeSheet = scope.sheets[sheetKey];
@@ -61,6 +73,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get settings_ACU() { return mockSettings; },
 }));
 
+// 请求级读取上下文底层依赖世界书网关；测试统一 mock 网关以隔离宿主 API。
 const mockLorebookList = vi.fn<() => Promise<any[]>>(async () => []);
 const mockLorebookEntries = vi.fn<(...args: any[]) => Promise<any[]>>(async () => []);
 vi.mock('../../../src/data/gateways/worldbook-gateway', async (importOriginal) => {
@@ -125,6 +138,9 @@ import { formatTableForSqliteMode, prepareAIInput_ACU } from '../../../src/servi
 import { SqliteEngine } from '../../../src/data/sqlite/sqlite-engine';
 import { SyncBridge } from '../../../src/data/sqlite/sync-bridge';
 
+// ═══════════════════════════════════════════════════════════════
+// prepareAIInput_ACU — SQL 模式
+// ═══════════════════════════════════════════════════════════════
 describe('prepareAIInput_ACU — SQL 模式', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -281,6 +297,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
         content: [['row_id', 'value'], ['1', '有效数据']],
         updateConfig: {},
       },
+      // 运行时仍保留历史数据，但模板侧因非首列空表头投影为休眠表。
       sheet_dormant: {
         uid: 'dormant_table',
         name: '空表头表',
@@ -303,6 +320,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     } as any;
 
     const result = await prepareAIInput_ACU([], 'standard', null, {
+      // 投影后的模板：只有有效表，休眠表已被剔除（模拟 captureSqlTableApplyScope_ACU）。
       templateScope: {
         sheetKeys: new Set(['sheet_valid']),
         sheets: { sheet_valid: projectedTemplate.sheet_valid },
@@ -345,7 +363,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
 
     const result = await prepareAIInput_ACU([], 'standard', null, {
       templateScope: {
-        sheetKeys: new Set(),
+        sheetKeys: new Set(), // 已知无活动表（空集，不是 null）
         sheets: {},
       },
       sqlApplyScope: {
@@ -358,6 +376,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     expect(result).not.toBeNull();
     expect(result!.tableDataText).not.toContain('CREATE TABLE');
     expect(result!.tableDataText).not.toContain('dormant_a');
+    // 空集不等于 null：不应回退为不过滤导致运行时表重新出现。
     expect(result!.tableDataText).not.toContain('空表头A');
   });
 
@@ -369,6 +388,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
 
     const result = await prepareAIInput_ACU([], 'standard');
     expect(result).not.toBeNull();
+    // 冲突组不再使用冲突英文名，分别使用各自当前拼音物理名。
     expect(result!.tableDataText).not.toContain('CREATE TABLE shared_legacy');
     expect(result!.tableDataText).toContain('CREATE TABLE jiabiao');
     expect(result!.tableDataText).toContain('CREATE TABLE yibiao');
@@ -386,6 +406,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     expect(result!.tableDataText).not.toContain('CREATE TABLE shared_legacy');
     expect(result!.tableDataText).toContain('CREATE TABLE jiabiao');
     expect(result!.tableDataText).toContain('CREATE TABLE yibiao');
+    // 唯一英文名 C 不受冲突组影响，继续使用英文名。
     expect(result!.tableDataText).toContain('CREATE TABLE characters');
     expect(result!.tableDataText).toContain('SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 characters；不得使用其他名称。');
   });
@@ -439,6 +460,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
 
 
   it('r1: 改名后冲突组降级为各自新物理名，不沿用旧物理名', async () => {
+    // 改名前：甲表/乙表 共用英文名 shared_legacy -> 降级为 jiabiao/yibiao。
     mockCurrentJsonTableData = {
       sheet_0: { name: '甲表', sourceData: { ddl: 'CREATE TABLE shared_legacy (row_id INTEGER PRIMARY KEY);' }, content: [['row_id'], ['1']], updateConfig: {} },
       sheet_1: { name: '乙表', sourceData: { ddl: 'CREATE TABLE shared_legacy (row_id INTEGER PRIMARY KEY);' }, content: [['row_id'], ['1']], updateConfig: {} },
@@ -450,6 +472,8 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     expect(before!.tableDataText).toContain('CREATE TABLE yibiao');
     expect(before!.tableDataText).not.toContain('CREATE TABLE shared_legacy');
 
+    // 改名后：sheet_0 显示名改为 背包物品表 -> 新物理名 beibaowupinbiao；英文名仍冲突。
+    // 映射必须按本次 scope 重建，不得继续使用旧拼音物理名 jiabiao 作为新写入目标。
     mockCurrentJsonTableData = {
       sheet_0: { name: '背包物品表', sourceData: { ddl: 'CREATE TABLE shared_legacy (row_id INTEGER PRIMARY KEY);' }, content: [['row_id'], ['1']], updateConfig: {} },
       sheet_1: { name: '乙表', sourceData: { ddl: 'CREATE TABLE shared_legacy (row_id INTEGER PRIMARY KEY);' }, content: [['row_id'], ['1']], updateConfig: {} },
@@ -472,6 +496,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     expect(before).not.toBeNull();
     expect(before!.tableDataText).toContain('CREATE TABLE inventory');
 
+    // 改名：显示名变化（物理名随之变化），英文名 inventory 仍唯一 -> Prompt 继续使用英文名。
     mockCurrentJsonTableData = {
       sheet_0: { name: '角色背包表', sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT);' }, content: [['row_id', 'item_name'], ['1', '铁剑']], updateConfig: {} },
     };
@@ -561,6 +586,11 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
   });
 
   it('test31 无 DDL fallback + scope 隐藏列：Prompt 只出现 runtime actual 列，不出现错误拼写', () => {
+    // 模拟 chat-scope-range.projectSheetForTemplateScope_ACU 投影后的运行时表：
+    // sourceData 无 DDL（fallback），模板只声明了 row_id/时间范围/事件意义，
+    // 其余列（大纲概要/相关人物/相关物品/编码索引）被合并进 hiddenPhysicalColumns。
+    // 注意：无 DDL 表 getSheetColumnProjection_ACU 的 physicalName 回退到中文表头，
+    // 因此 hiddenPhysicalColumns 记录的是中文表头名（与 resolveOutOfScopeColumns_ACU 一致）。
     const table: any = {
       uid: 'gushidagangbiao',
       name: '故事大纲表',
@@ -573,6 +603,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
       ],
       updateConfig: {},
     };
+    // runtime effective schema 来自 SyncBridge 实际建表（拼音物理列）。
     Object.defineProperty(table, '_acu_runtimeEffectiveSchema', {
       enumerable: false,
       value: {
@@ -599,18 +630,24 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
       authoredTableName: 'gushidagangbiao',
     });
 
+    // 表名保留作者表名。
     expect(text).toContain('CREATE TABLE gushidagangbiao');
+    // 只出现 runtime actual 列（可见列）。
     expect(text).toContain('-- | row_id | shi_jian_fan_wei | shi_jian_yi_yi |');
     expect(text).toContain('-- | 1 | 起点 | 相遇 |');
+    // 隐藏列从 DDL 与数据表头中剔除。
     expect(text).not.toContain('da_gang_gai_yao');
     expect(text).not.toContain('xiang_guan_ren_wu');
     expect(text).not.toContain('xiang_guan_wu_pin');
     expect(text).not.toContain('bian_ma_suo_yin');
+    // 错误拼写绝不出现在 Prompt。
     expect(text).not.toContain('xi_xiang_guan_wu_pin');
+    // DDL 中保留列的中文注释（列语义不丢失）。
     expect(text).toContain('shi_jian_fan_wei TEXT, -- 时间范围');
   });
 
   it('test31 组合链路：scope 投影隐藏列 + runtime schema 保留，Prompt 只含 SQLite 实际列', async () => {
+    // 运行时表带 _acu_runtimeEffectiveSchema（SyncBridge 导出，无 DDL fallback）。
     const runtimeTable: any = {
       uid: 'gushidagangbiao',
       name: '故事大纲表',
@@ -642,6 +679,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     });
     mockCurrentJsonTableData = { sheet_gushidagang: runtimeTable };
 
+    // 模板只声明 row_id/时间范围/事件意义 → scope 投影会把其余列并入 hiddenPhysicalColumns。
     const scopeTemplate = {
       mate: { type: 'acu', version: 1 },
       sheet_gushidagang: {
@@ -669,9 +707,12 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
 
     expect(result).not.toBeNull();
     const text = result!.tableDataText;
+    // 表名保留作者表名。
     expect(text).toContain('CREATE TABLE gushidagangbiao');
+    // Prompt 只出现 runtime actual 可见列。
     expect(text).toContain('-- | row_id | shi_jian_fan_wei | shi_jian_yi_yi |');
     expect(text).toContain('-- | 1 | 起点 | 相遇 |');
+    // 隐藏列与错误拼写不出现。
     expect(text).not.toContain('da_gang_gai_yao');
     expect(text).not.toContain('xiang_guan_ren_wu');
     expect(text).not.toContain('xiang_guan_wu_pin');
@@ -800,6 +841,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
         name: '角色表',
         sourceData: {
           note: '角色信息',
+          // 无 DDL
         },
         content: [['row_id', 'name'], ['1', '角色A']],
         updateConfig: {},
@@ -808,7 +850,9 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
 
     const result = await prepareAIInput_ACU([], 'standard');
     expect(result).not.toBeNull();
+    // 有 DDL 的表走 SQL 格式化
     expect(result!.tableDataText).toContain('CREATE TABLE inventory');
+    // 无 DDL 的表也必须走 SQL effective fallback，避免模型收到无法执行的原生 DSL。
     expect(result!.tableDataText).toContain('CREATE TABLE juesebiao');
     expect(result!.tableDataText).toContain('-- | row_id | name |');
   });
@@ -876,10 +920,12 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
     });
 
     expect(result).not.toBeNull();
+    // Prompt 使用冻结数据，而非 live provider 数据。
     expect(result!.tableDataText).toContain('CREATE TABLE frozen_table');
     expect(result!.tableDataText).toContain('冻结值');
     expect(result!.tableDataText).not.toContain('CREATE TABLE live_table');
     expect(result!.tableDataText).not.toContain('live 值');
+    // 关键：不得再次读取 provider（冻结路径直接返回）。
     expect(mockEnsureStorageProviderReady).not.toHaveBeenCalled();
   });
 

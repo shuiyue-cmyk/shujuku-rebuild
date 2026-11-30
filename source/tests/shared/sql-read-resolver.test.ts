@@ -57,6 +57,7 @@ describe('sql read resolver', () => {
 
   it('supplemental 路径对带 runtime descriptor 的 target 不重新 resolve 中文表头 DDL（双权威防漏网）', () => {
     const ddl = 'CREATE TABLE inventory (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  item_name TEXT -- 物品名\n  quantity INTEGER -- 数量\n);';
+    // runtime 导出：中文表头 + descriptor（含 effectiveDDL 与 columnMap）。
     const runtimeData: any = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -83,6 +84,7 @@ describe('sql read resolver', () => {
       },
       enumerable: false,
     });
+    // supplemental：同表名的模板（同样中文表头 + 英文无注释 DDL）。
     const supplement: any = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -100,9 +102,11 @@ describe('sql read resolver', () => {
         skipInvalidSupplementalSources: true,
       });
     }).not.toThrow();
+    // 物理表名由显示名 slug 决定（背包物品表 → beibaowupinbiao），不依赖 uid。
     const physicalNames = Array.from(result.aliases.keys());
     expect(physicalNames.length).toBe(1);
     const tableAliases = result.aliases.get(physicalNames[0]);
+    // 物理列名必须被注册（item_name / quantity / row_id）。
     expect(tableAliases?.get('item_name')).toBe('item_name');
     expect(tableAliases?.get('quantity')).toBe('quantity');
     expect(tableAliases?.get('row_id')).toBe('row_id');
@@ -148,6 +152,10 @@ describe('sql read resolver', () => {
   });
 
   it('fallback 目标中，无效 DDL 列名无证据不注册：SQL 原样放行由 SQLite fail closed', () => {
+    // 目标 DDL 首列不是 row_id INTEGER PRIMARY KEY → resolveEffectiveDDL 判定
+    // fallback_invalid，目标 schema 由表头生成（row_id, ming_cheng）。
+    // old_name_a/old_name_b 只存在于无效 DDL 中，目标 schema 不存在 → 无证据不注册，
+    // 不产生重绑也不产生冲突；SQL 保持原样，由 SQLite 报 no such column（fail closed）。
     const result = resolveReadQuerySql_ACU(
       'SELECT old_name_a, old_name_b FROM legacy',
       {
@@ -323,6 +331,9 @@ describe('sql read resolver', () => {
   });
 
   it('阶段 D：惰性单表构建与整库构建对同一 physicalName 产出逐字节一致', () => {
+    // 多表 target：只有 sheet_a 被 sql_sheet_batch 命中（lazy 只构建它）。
+    // 关键等价性前提：无物理名冲突时，单表构建与整库构建对同一 physicalName
+    // 的 aliases/conflicts/sourceByAlias/conflictCandidates 完全一致。
     const target = {
       mate: { type: 'acu', version: 1 },
       sheet_a: {
@@ -350,10 +361,12 @@ describe('sql read resolver', () => {
       },
     } as any;
 
+    // 整库构建（旧路径，replay 阶段 B 行为）。
     const fullResult = buildSheetColumnAliasMap_ACU(target, {
       supplementalSources: [supplemental],
       skipInvalidSupplementalSources: true,
     });
+    // 惰性单表构建（阶段 D 路径）：只构建 sheet_a。
     const lazyResult = buildSheetColumnAliasMap_ACU(target, {
       supplementalSources: [supplemental],
       skipInvalidSupplementalSources: true,
@@ -361,8 +374,10 @@ describe('sql read resolver', () => {
     });
 
     const physicalName = sheetIdentity.resolvePhysicalTableNames_ACU(target).get('sheet_a')!;
+    // 惰性只包含命中表，整库包含全部表。
     expect(lazyResult.aliases.has(physicalName)).toBe(true);
     expect([...lazyResult.aliases.keys()].sort()).toEqual([physicalName]);
+    // 命中表的结果逐字节一致。
     expect(lazyResult.aliases.get(physicalName)).toEqual(fullResult.aliases.get(physicalName));
     expect([...(lazyResult.conflicts.get(physicalName) || [])].sort())
       .toEqual([...(fullResult.conflicts.get(physicalName) || [])].sort());
@@ -774,6 +789,8 @@ describe('sql read resolver', () => {
 });
 
   it('阶段 C：preResolved 物理名 Map 与旧路径产出逐字节一致，且全表只解析一次', () => {
+    // 场景：多表、中文名、短 key、显示名含空白/大小写差异——覆盖 resolve 的
+    // 排序、拼音 slug、去重、冲突仲裁全路径。
     const data = {
       sheet_bei_bao_wu_pin_biao: {
         name: '背包物品表',
@@ -793,8 +810,10 @@ describe('sql read resolver', () => {
       },
     } as any;
 
+    // 旧路径：逐 sheet 调 getPhysicalTableNameForSheet_ACU（内部每 sheet 全表解析）。
     const oldResult = buildSheetTableAliasMap_ACU([data], { includeExtendedAliases: true });
 
+    // 新路径：一次 resolve 后复用 Map。
     const resolved = sheetIdentity.resolvePhysicalTableNames_ACU(data);
     const newResult = buildSheetTableAliasMap_ACU([data], {
       includeExtendedAliases: true,
@@ -820,6 +839,8 @@ describe('sql read resolver', () => {
     } as any;
     const spy = vi.spyOn(sheetIdentity, 'resolvePhysicalTableNames_ACU');
     try {
+      // 4 张表、两处 per-sheet 循环：旧实现每 sheet 全表重解析（8 次以上），
+      // 单次解析后整个构建只调一次 resolve。
       const result = buildSheetColumnAliasMap_ACU(data);
       expect(result.aliases.size).toBeGreaterThan(0);
       expect(spy).toHaveBeenCalledTimes(1);

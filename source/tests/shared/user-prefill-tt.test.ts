@@ -1,3 +1,12 @@
+/**
+ * TT 移植上游 ce867f86 的 user-prefill 切换批（shared 默认组部分）。
+ *
+ * 上游把「以 assistant 预填充收尾」的默认组尾段换成一条 user 消息（内容为伪 assistant
+ * JSON 块的文本预填充）。本地按实际形状盘点：只切真正以 assistant 预填充收尾的组
+ * （剧情推进 DEFAULT_PLOT_PROMPT_GROUP_ACU、向量关键词 keywordPromptGroup、
+ * 去破限后的填表组 DEFAULT_CHAR_CARD_PROMPT_ACU）；
+ * 时间召回与正文优化尾段是整句应答而非续写前缀，上游同样未切——这些组保持原样并用守卫测试锁死。
+ */
 import { describe, expect, it } from 'vitest';
 import { USER_PREFILL_CONTENT_ACU } from '../../src/shared/user-prefill.js';
 import {
@@ -13,6 +22,7 @@ describe('USER_PREFILL_CONTENT_ACU 公共构造器', () => {
     expect(USER_PREFILL_CONTENT_ACU).toContain('"role": "assistant"');
     expect(USER_PREFILL_CONTENT_ACU).toContain('<thinking>我已经完成了思考。');
     expect(USER_PREFILL_CONTENT_ACU).toContain('<thinking>让我开始我的任务。');
+    // String.raw 语义：\n 保持为字面反斜杠+n，而不是真实换行。
     expect(USER_PREFILL_CONTENT_ACU).toContain('\\n</thinking>');
   });
 });

@@ -1,3 +1,11 @@
+/**
+ * host-claude-skin — Claude 风格下面板外的插件弹窗外观。
+ *
+ * 面板外弹窗（插件提示条、手动填表确认框、正文替换对比 / 结果对话框与进行中遮罩）挂在酒馆页面上，
+ * 不在面板根节点之内，读不到面板的 data-ub-style。它们本就带 .acu-host-surface 并读 --acu-* 令牌，
+ * Claude 风格下令牌已是 Claude 配色；这里再补形状、字阶与动效，同一个样式节点开关：
+ * Claude 风格写入、默认风格清空，不动这些弹窗自己的样式表。
+ */
 import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
 import { getAcuHostDocument } from '../bootstrap/host-document';
 import type { AcuV2ColorScheme } from './theme-types';
@@ -17,7 +25,8 @@ export function buildHostClaudeSkinCss(colorScheme: AcuV2ColorScheme): string {
   const clayInk = dark ? '#e08264' : '#c4532f';
   const claySoft = dark ? 'rgba(217, 119, 87, 0.15)' : '#fbf3ef';
   const focus = `inset 0 0 0 1px var(--acu-bg-0), 0 0 0 1.5px var(--acu-accent), 0 0 6px 1px rgba(217, 119, 87, ${dark ? '0.35' : '0.25'})`;
-  return `:is(${S}.acu-hd-layer, ${S}.acu-hd-scrim) {
+  return `/* UnbirthDB：Claude 风格下的面板外弹窗 */
+:is(${S}.acu-hd-layer, ${S}.acu-hd-scrim) {
   background: ${scrim};
   -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
@@ -252,6 +261,7 @@ ${TOAST} .toast-progress {
 `;
 }
 
+/** colorScheme 为 null 表示不是 Claude 风格：清空样式节点，弹窗回到各自的默认外观。 */
 export function applyHostClaudeSkin(colorScheme: AcuV2ColorScheme | null): void {
   const doc = getAcuHostDocument();
   let style = doc.getElementById(HOST_CLAUDE_SKIN_STYLE_ID) as HTMLStyleElement | null;

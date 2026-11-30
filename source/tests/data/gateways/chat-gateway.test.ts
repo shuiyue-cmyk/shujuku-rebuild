@@ -1,3 +1,7 @@
+/**
+ * tests/data/gateways/chat-gateway.test.ts
+ * 聊天数组访问网关 单元测试
+ */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const { mockSillyTavern, mockLogDebug, mockLogWarn } = vi.hoisted(() => ({
@@ -13,6 +17,8 @@ vi.mock('../../../src/shared/host-api', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: mockLogDebug,
   logWarn_ACU: mockLogWarn,
+  // 真实实现的最小复刻（去路径前缀 + 去 .jsonl/.json 后缀），
+  // 供 listAllHostChatNames_ACU 归一化聊天名使用。
   cleanChatName_ACU: (fileName: string) => {
     if (!fileName || typeof fileName !== 'string') return 'unknown_chat_source';
     const parts = fileName.split(/[\\/]/);
@@ -103,11 +109,14 @@ describe('emitMessageUpdated_ACU', () => {
     const emit = vi.fn();
     mockSillyTavern.eventSource = { emit };
     emitMessageUpdated_ACU(3);
+    // TT 事件字面量为小写 'message_updated'（events.js:12），大写 'MESSAGE_UPDATED'
+    // 从未被注册，emit 等于空放（纯一致性修复，正常路径始终走 eventTypes 常量）。
     expect(emit).toHaveBeenCalledWith('message_updated', 3);
     expect(emit).not.toHaveBeenCalledWith('MESSAGE_UPDATED', 3);
   });
 });
 
+// ═══ listAllHostChatNames_ACU（孤儿判定的存活枚举，fail-safe 契约）═══
 describe('listAllHostChatNames_ACU', () => {
   function stubHost(options: {
     characters?: any[] | null;
@@ -168,6 +177,8 @@ describe('listAllHostChatNames_ACU', () => {
   });
 
   it('groups 字段缺失（老宿主 / 派生 context）时返回 null，不能只交角色枚举', async () => {
+    // 回归：曾经只判 Array.isArray(groups) 而无 else，群组不可用时仍返回非 null 的
+    // 残缺集合 → 聊天删除 GC 把存活群组聊天判为孤儿并误删其向量外置文件。
     stubHost({
       characters: [{ avatar: 'aria.png' }],
       contextGroups: undefined,
@@ -257,6 +268,7 @@ describe('listAllHostChatNames_ACU', () => {
   });
 });
 
+// ═══ 单个角色的聊天读取 / 删除（删除当前聊天后被存盘写回的补删使用）═══
 describe('fetchCharacterChatNames_ACU / deleteCharacterChatFile_ACU', () => {
   afterEach(() => {
     vi.unstubAllGlobals();

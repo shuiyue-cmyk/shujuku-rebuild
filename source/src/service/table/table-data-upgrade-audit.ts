@@ -93,6 +93,7 @@ function resolveRequiredHeaderIndexes_ACU(result: UpgradeAuditResult_ACU, sheetK
     }
     required.set(headerIndex, canonicalName);
   };
+  // 按索引映射只有在每个表头都只命中对应 DDL 列时才算“可证明”；重复中文注释不能靠顺序猜。
   const positionalMappingIsProven = ddlColumns.length === header.length
     && ddlColumns.every((column, index) => {
       if (!headerMatchesColumn_ACU(header[index], column.sqlName, column.comment)) return false;
@@ -100,6 +101,7 @@ function resolveRequiredHeaderIndexes_ACU(result: UpgradeAuditResult_ACU, sheetK
       return matchedDdlColumns.length === 1;
     });
   for (const column of ddlColumns) {
+    // row_id 的空值、重复与跨池冲突由专用身份审计负责，不能再伪装成业务列缺失。
     if (canonicalPhysicalName_ACU(column.sqlName) === 'row_id') continue;
     if (!column.isNotNull || column.hasDefault || column.isPrimaryKey) continue;
     if (positionalMappingIsProven) {
@@ -187,16 +189,24 @@ function inspectRowsWithoutIds_ACU(result: UpgradeAuditResult_ACU, sheetKey: str
 function headerOnlyRowIdNormalizationAction_ACU(sheet: RecordValue): 'rename' | 'insert' | null {
   const content = sheet.content;
   if (!Array.isArray(content) || content.length !== 1 || !Array.isArray(content[0]) || content[0].length === 0) return null;
+  // A business-only header is unambiguous only when no row exists in either pool.
+  // Do not treat malformed seedRows as empty: that would silently shift data later.
   if (sheet.seedRows !== undefined && (!Array.isArray(sheet.seedRows) || sheet.seedRows.length > 0)) return null;
   const header = content[0];
   const firstHeader = String(header[0] ?? '').trim();
   if (canonicalPhysicalName_ACU(firstHeader) === 'row_id') return null;
+  // A misplaced identity column is not an empty-template shortcut. Inserting
+  // another row_id would conceal a malformed schema and create duplicate names.
   if (header.slice(1).some(value => canonicalPhysicalName_ACU(value) === 'row_id')) return null;
   return !firstHeader || /^(id|rowid|row_id)$/i.test(firstHeader) || firstHeader === '行号'
     ? 'rename'
     : 'insert';
 }
 
+/**
+ * Pure, lossless normalization for an externally supplied header-only template.
+ * It deliberately does not touch populated tables or malformed seed pools.
+ */
 export function normalizeHeaderOnlyRowIdColumns_ACU<T>(data: T): T {
   if (!isRecord_ACU(data)) return data;
   let normalized: RecordValue | null = null;
@@ -233,6 +243,7 @@ function determineHeaderRepair_ACU(result: UpgradeAuditResult_ACU, sheetKey: str
   const ddl = isRecord_ACU(sheet.sourceData) ? sheet.sourceData.ddl : undefined;
   const ddlText = typeof ddl === 'string' ? ddl : '';
   const ddlColumns = ddlText ? parseDDLColumnInfos_ACU(ddlText) : [];
+  // 只有 DDL 明确多出首列 row_id，且其余列按顺序与业务表头对应，才允许自动插入身份列。
   const ddlHasLeadingRowId = canonicalPhysicalName_ACU(ddlColumns[0]?.sqlName) === 'row_id' && ddlColumns.length === header.length + 1;
   const headerMatchesDdlWithoutRowId = ddlHasLeadingRowId && header.every((value, index) => {
     const ddlColumn = ddlColumns[index + 1];
@@ -274,6 +285,7 @@ export function auditTableDataForUpgrade_ACU(data: unknown): UpgradeAuditResult_
     const seedRows = Array.isArray(rawSheet.seedRows) ? rawSheet.seedRows : [];
     const ids = new Map<string, { pool: 'content' | 'seedRows'; rowIndex: number }>();
     if (headerState.insertsRowId) {
+      // 此时行内尚无 row_id；宽度与 NOT NULL 业务列必须按原业务表头独立审计。
       const expectedBusinessWidth = headerState.header.length - 1;
       const requiredHeaderIndexes = resolveRequiredHeaderIndexes_ACU(result, sheetKey, rawSheet, headerState.header.slice(1), true);
       inspectRowsWithoutIds_ACU(result, sheetKey, content.slice(1), 'content', expectedBusinessWidth, requiredHeaderIndexes);

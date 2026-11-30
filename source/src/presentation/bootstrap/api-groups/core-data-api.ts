@@ -1,3 +1,7 @@
+/**
+ * presentation/bootstrap/api-groups/core-data-api.ts
+ * 核心数据操作 API — exportTableAsJson / importTableAsJson / triggerUpdate
+ */
 
 import { ACU_TOAST_CATEGORY_ACU } from '../../../shared/constants';
 import { topLevelWindow_ACU } from '../../../shared/env';
@@ -28,10 +32,13 @@ function shouldPersistImportedTableJson_ACU(options: any): boolean {
 
 export function createCoreDataApi(ctx: ApiGroupContext): Record<string, Function> {
     return {
+        // 导出当前表格数据
         exportTableAsJson: function() {
+            // 交出副本，第三方原地修改不得改写运行时 canonical 视图（锁判定、注入都读它）
             return currentJsonTableData_ACU ? JSON.parse(JSON.stringify(currentJsonTableData_ACU)) : {};
         },
 
+        // 导入并覆盖当前表格数据；默认外部导入会持久化，传 { persist:false } / { mode:'restore' } 时仅恢复运行时。
         importTableAsJson: async function(jsonString: any, options?: any) {
             if (typeof jsonString !== 'string' || jsonString.trim() === '') {
                 logError_ACU('importTableAsJson received invalid input.');
@@ -83,10 +90,12 @@ export function createCoreDataApi(ctx: ApiGroupContext): Record<string, Function
             }
         },
 
+        // 删除楼层/备份恢复专用：只恢复运行时数据，不制造新的 V2 data_replace/checkpoint/log。
         restoreTableAsJson: async function(jsonString: any) {
             return this.importTableAsJson(jsonString, { mode: 'restore', persist: false });
         },
 
+        // 外部触发增量更新
         triggerUpdate: async function() {
             logDebug_ACU('External trigger for database update received.');
             if (isAutoUpdatingCard_ACU) {

@@ -58,7 +58,7 @@
           </header>
 
           <main ref="scroller" class="ub-scroll" data-ub-main>
-
+            <!-- Claude 风格：页名只在标题栏出现一次；仪表盘页首换成衬线问候语 -->
             <div v-if="appearanceStore.isClaudeStyle && router.activePageId === 'dashboard'" class="ub-heading">
               <h2 class="ub-heading__greeting">{{ greeting }}</h2>
             </div>
@@ -111,6 +111,12 @@
 </template>
 
 <script setup lang="ts">
+/**
+ * 新版界面外壳（v3）。
+ * 状态全部放在 presentation-v2 的 Pinia store：路由、模式、主题、可视化编辑器、提示框、对话框。
+ * 桌面：左侧导航栏；手机（≤760px）：顶栏＋全屏页面目录。
+ * 界面风格（外观里选「默认 / Claude」）只切根节点的 data-ub-style，样式见 shell/ClaudeStyle.vue。
+ */
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { acuRequestAnimationFrame } from '../presentation-v2/bootstrap/host-env';
 import { useAppearanceStore } from '../presentation-v2/stores/appearance-store';
@@ -136,6 +142,7 @@ import UbButton from './ui/UbButton.vue';
 import UbDialogHost from './ui/UbDialogHost.vue';
 import UbIconButton from './ui/UbIconButton.vue';
 import UbToastHost from './ui/UbToastHost.vue';
+// Claude 风格只是一份全局样式（全部限定在 data-ub-style="claude" 下），随模块加载注入
 import './shell/ClaudeStyle.vue';
 
 const emit = defineEmits<{ (event: 'close'): void }>();
@@ -154,8 +161,10 @@ const appearanceOpen = ref(false);
 const scroller = ref<HTMLElement | null>(null);
 
 const activeEntry = computed(() => ubPageEntry(router.activePageId));
+/** 侧栏收起只在 Claude 风格下生效；切回默认风格时照常展开，偏好保留。 */
 const railCollapsed = computed(() => appearanceStore.isClaudeStyle && appearanceStore.railCollapsed);
 const activeGroupTitle = computed(() => router.groups.find(group => group.id === router.activePage?.group)?.title ?? '');
+/** 问候语按打开面板 / 切页时的本地时段取词，不做定时刷新。 */
 const greeting = computed(() => {
   void rootShell.openRefreshTick;
   void router.activePageId;
@@ -163,12 +172,14 @@ const greeting = computed(() => {
 });
 const modeToggleLabel = computed(() => (uiMode.isBasicMode ? '切换到高手模式' : '返回基础模式'));
 
+/** 手机端没有侧栏，外观入口放在「全部页面」面板里；打开外观时先收起面板。 */
 function openAppearanceFromLauncher(): void {
   launcherOpen.value = false;
   appearanceOpen.value = true;
 }
 
 async function toggleMode(): Promise<void> {
+  // 基础/高手模式的可见页互斥，切模式必然换页：先过守卫
   if (!(await canLeaveCurrentPage())) return;
   uiMode.toggleMode();
   router.ensureActiveVisible();
@@ -193,7 +204,7 @@ function resetScroll(): void {
   if (!el) return;
   try {
     el.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
-  } catch {  }
+  } catch { /* 不支持 instant 的内核走下面的同步复位 */ }
   el.scrollTop = 0;
   el.scrollLeft = 0;
 }
@@ -207,12 +218,14 @@ function resetScrollSettled(): void {
 }
 
 useChatChangedListener();
+// 功能页入口随设置变化：切聊天、重新打开界面时按设置权威源同步一次
 watchChatChanged_ACU(() => router.syncFeatureGatesFromSettings());
 watch(() => rootShell.openRefreshTick, () => router.syncFeatureGatesFromSettings());
 useTemplateRuntimeChangeListener();
 
 onMounted(() => {
   router.ensureActiveVisible();
+  // 这一提示上线前就在默认风格下选好 Claude 主题的用户：打开面板时同样问一次
   void suggestClaudeStyleOnce_UB(useThemeStore().activeId);
 });
 
@@ -230,6 +243,8 @@ watch(() => rootShell.scrollResetTick, resetScroll);
 </script>
 
 <style>
+/* ── 挂载根 ── TT 移动端 geometry firewall 会把 fullscreen-window root（本元素）强制 position:fixed
+   并形成层叠上下文；预置与 shell 同级的 z-index 保持整体层级不回退。非定位元素（桌面/原版 ST）忽略此声明。 */
 #acu-app-v2 {
   z-index: 9000;
   box-sizing: border-box;
@@ -246,6 +261,7 @@ watch(() => rootShell.scrollResetTick, resetScroll);
   box-shadow: none;
 }
 
+/* ── 设计令牌：颜色取自当前主题，尺寸随"界面缩放"等比变化 ── */
 .ub-app {
   --ub-u: calc(1px * var(--acu-ui-scale, 1));
 
@@ -308,6 +324,7 @@ watch(() => rootShell.scrollResetTick, resetScroll);
   --ub-font: var(--acu-font-ui);
   --ub-mono: var(--acu-font-mono);
 
+  /* TT Layout ABI：安全区绑定宿主 --tt-inset-*，底部并入键盘高度；原版宿主回退 0 */
   --ub-safe-top: max(env(safe-area-inset-top, 0px), var(--tt-inset-top, 0px));
   --ub-safe-right: max(env(safe-area-inset-right, 0px), var(--tt-inset-right, 0px));
   --ub-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-inset-bottom, 0px), var(--tt-ime-bottom, 0px));
@@ -340,6 +357,7 @@ watch(() => rootShell.scrollResetTick, resetScroll);
   }
 }
 
+/* 切页：页面按页名重建，新页面进场即轻微上浮淡入（只在进场时生效，结束后不留 transform） */
 .ub-scroll > .ub-page {
   animation: ub-page-in 240ms cubic-bezier(0.165, 0.84, 0.44, 1) backwards;
 }

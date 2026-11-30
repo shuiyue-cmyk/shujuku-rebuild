@@ -47,6 +47,7 @@ function v2Mark_ACU(compactedThroughId = 2): any {
   return { schemaVersion: 2, compactedThroughId, report: 'V2 交接报告', summaryState: { currentGoal: '推进禁区谜团', effectiveConstraints: [], decisions: [], completedItems: [], pendingItems: [], blockers: [], continuityFacts: [], readKeys: [], recentTurns: [] }, at: 1, metrics: { sourceFromId: 1, sourceThroughId: compactedThroughId, beforeTokens: 120, afterTokens: 80, fixedPromptTokens: 20, reportTokens: 10, targetTokens: 96, triggerTokens: 120, droppedMessages: compactedThroughId, droppedTurns: 1, degraded: false } };
 }
 
+// mockReset 而不是 mockClear：once 队列里的失败实现必须一并清掉，否则会泄漏到下一个用例。
 beforeEach(() => { saveChat.mockReset(); saveChat.mockResolvedValue(undefined); });
 
 describe('会话快照校验', () => {
@@ -63,6 +64,7 @@ describe('会话快照校验', () => {
       { id: 7, kind: 'agent', text: '也有效' },
     ]));
     expect(snapshot!.messages.map(message => message.id)).toEqual([1, 7]);
+    // nextId 必须超过已有最大 id，否则追加会撞号。
     expect(snapshot!.nextId).toBe(8);
   });
 });
@@ -78,6 +80,7 @@ describe('会话分段读取', () => {
     expect(full.messages.map(item => item.text)).toEqual(['第一句', '第二句']);
     expect(full.nextId).toBe(3);
 
+    // 末楼被删（Swipe/删楼）后该段消失，会话回退到更早状态。
     const rolledBack = readAgentConversation_ACU(chat.slice(0, 2));
     expect(rolledBack.messages.map(item => item.text)).toEqual(['第一句']);
   });
@@ -113,6 +116,7 @@ describe('会话分段读取', () => {
     expect(projected.messages[0].text).toBe('交接报告内容');
     expect(projected.nextId).toBe(4);
 
+    // 标记只存在于被删掉的楼层上时，原始消息原样回来。
     const restored = readAgentConversation_ACU([early]);
     expect(restored.messages.map(item => item.text)).toEqual(['早期通告', '早期输出']);
   });
@@ -213,6 +217,7 @@ describe('会话时间线（展示通道）', () => {
     ]);
     expect(timeline[2].digest).toBe('早期会话交接报告（此前内容对当前 AI 不可见）');
 
+    // 同一份数据在模型通道里只剩交接报告之后的内容——两个通道语义不同。
     expect(readAgentConversation_ACU(chat).messages.map(item => item.kind)).toEqual(['handoff', 'agent']);
   });
 
@@ -227,6 +232,7 @@ describe('会话时间线（展示通道）', () => {
     expect(timeline[1].digest).toBe('早期会话交接报告（已被更晚的总结取代）');
     expect(timeline[3].digest).toBe('早期会话交接报告（此前内容对当前 AI 不可见）');
 
+    // 删掉承载第二份标记的楼层：时间线退回只有第一份交接，且它重新成为可见性边界。
     const rolledBack = readAgentConversationTimeline_ACU(chat.slice(0, 2));
     expect(rolledBack.map(item => item.text)).toEqual(['第一段', '第一份交接', '第二段']);
     expect(rolledBack[1].digest).toBe('早期会话交接报告（此前内容对当前 AI 不可见）');
@@ -270,6 +276,7 @@ describe('会话落盘', () => {
     expect(chat[1][AGENT_CONVERSATION_FIELD_ACU].segment).toHaveLength(1);
     expect(saveChat).toHaveBeenCalledOnce();
 
+    // 同 id 重复追加不写盘（重复 flush 幂等）。
     expect(await appendPreparedAgentConversationMessages_ACU(chat, [message_ACU(1, 'user', '第一句')])).toBe(false);
     expect(saveChat).toHaveBeenCalledOnce();
 
@@ -316,6 +323,7 @@ describe('会话落盘', () => {
     expect(await clearAgentConversationField_ACU()).toBe(true);
     expect(chat[0]).toEqual({ mes: '正文一', other: 'keep' });
     expect(chat[1]).toEqual({ mes: '正文二' });
+    // 没有字段可删时不写盘。
     saveChat.mockClear();
     expect(await clearAgentConversationField_ACU()).toBe(false);
     expect(saveChat).not.toHaveBeenCalled();

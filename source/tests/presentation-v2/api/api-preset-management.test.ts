@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * API preset draft helpers — 面板内新建/编辑表单的数据转换
+ *
+ * @vitest-environment jsdom
+ */
 import { describe, expect, it } from 'vitest';
 import {
   apiPresetDraftFromPreset,
@@ -70,6 +74,7 @@ describe('api preset draft helpers', () => {
     expect(draft.requestHeaders).toBe('');
   });
 
+  // ═══ A2 护栏：streamingEnabled / reasoningEffort 的 undefined（跟随全局）通道 ═══
   it('旧预设未配置流式/思考强度时 draft 保持 undefined，往返保存不写键（打开即污染回归锁）', () => {
     const legacy = {
       name: 'legacy',
@@ -81,10 +86,12 @@ describe('api preset draft helpers', () => {
     expect(draft.streamingEnabled).toBeUndefined();
     expect(draft.reasoningEffort).toBeUndefined();
 
+    // 用户没碰过这两个控件就保存：键必须缺席，api-call 的「预设优先」判定不会截胡全局回退。
     const preset = apiPresetFromDraft(draft);
     expect('streamingEnabled' in preset.apiConfig).toBe(false);
     expect('reasoningEffort' in preset.apiConfig).toBe(false);
 
+    // 二次往返稳定：不再出现 false/'medium' 固化。
     const round2 = apiPresetFromDraft(apiPresetDraftFromPreset(preset as any));
     expect('streamingEnabled' in round2.apiConfig).toBe(false);
     expect('reasoningEffort' in round2.apiConfig).toBe(false);
@@ -131,6 +138,7 @@ describe('api preset draft helpers', () => {
     expect(invalid.reasoningEffort).toBeUndefined();
   });
 
+  // ═══ 提示词后处理 / 接口协议：与请求体共用归一化 ═══
   it('旧预设缺失 promptPostProcessing / customApiFormat 时草稿归一为运行时默认值，而不是「未选择」', () => {
     const draft = apiPresetDraftFromPreset({
       name: 'legacy',
@@ -144,6 +152,7 @@ describe('api preset draft helpers', () => {
       } as any,
     });
 
+    // 运行时请求体对缺失字段按 strict 发送；草稿若显示「未选择」，用户直接保存就会把行为静默改成透传。
     expect(draft.promptPostProcessing).toBe('strict');
     expect(draft.customApiFormat).toBe('openai_compat');
 

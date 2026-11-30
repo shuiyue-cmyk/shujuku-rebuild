@@ -53,6 +53,7 @@ const emit = defineEmits<{
 
 const displayValue = computed(() => (props.modelValue == null ? '' : String(props.modelValue)));
 
+/** 数字框返回 number，中间态（空串 / 单个负号 / 非法值）原样返回由业务层兜底。 */
 function parseValue(raw: string): string | number {
   if (props.type !== 'number') return raw;
   if (raw === '' || raw === '-') return raw;
@@ -68,6 +69,7 @@ function onChange(ev: Event): void {
   emit('change', parseValue((ev.target as HTMLInputElement | null)?.value ?? ''));
 }
 
+/** 聚焦的数字框上滚轮会偷偷改值：直接失焦，让滚轮去滚页面。 */
 function onWheel(ev: WheelEvent): void {
   if (props.type !== 'number') return;
   const input = ev.currentTarget as HTMLInputElement | null;

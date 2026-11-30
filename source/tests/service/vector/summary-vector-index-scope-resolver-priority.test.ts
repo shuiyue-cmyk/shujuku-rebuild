@@ -1,3 +1,6 @@
+/**
+ * 纪要表选取按「纪要表 > 总结表 > 总体大纲」优先级，不依赖对象键顺序。
+ */
 import { describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({ data: null as any }));

@@ -45,6 +45,7 @@
 </template>
 
 <script setup lang="ts">
+/** 数据库管理：表格排序／新增／删除，以及整套模板的全局注入位置。 */
 import { useVisualizerConfigEditing } from '../../../presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import type { VisualizerSheetItem } from '../../../presentation-v2/stores/visualizer-store';
 import UbButton from '../../ui/UbButton.vue';

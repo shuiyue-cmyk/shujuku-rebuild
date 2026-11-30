@@ -4,6 +4,10 @@ const DB_NAME_ACU = 'TavernDB_ACU_VectorTempCache';
 const DB_VERSION_ACU = 1;
 const STORE_NAME_ACU = 'shards';
 
+/**
+ * P7：临时缓存字节预算。超出预算时按 lastAccessAt 从最旧开始淘汰（LRU），
+ * 防止跨聊天累积导致 IndexedDB 无界增长。缓存 miss 只意味着回源外置权威文件。
+ */
 const VECTOR_TEMP_CACHE_MAX_BYTES_ACU = 64 * 1024 * 1024;
 const VECTOR_TEMP_CACHE_TRIM_THROTTLE_MS_ACU = 60_000;
 let lastTempCacheTrimAt_ACU = 0;
@@ -23,6 +27,7 @@ function isIdbAvailable_ACU(): boolean {
     return typeof indexedDB !== 'undefined';
 }
 
+/** open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
 const IDB_OPEN_TIMEOUT_MS_ACU = 10_000;
 
 function openDb_ACU(): Promise<IDBDatabase> {
@@ -126,9 +131,15 @@ export async function putVectorIndexCachedShard_ACU(
             void trimVectorIndexTempCacheToBudget_ACU().catch((): undefined => undefined);
         }
     } catch {
+        // 临时缓存失败不应影响权威外置文件链路。
     }
 }
 
+/**
+ * 按 lastAccessAt 从最旧开始淘汰，直到总字节数回到预算内。
+ * 实现为两趟 cursor：第一趟只读统计总量，第二趟按时间升序删除到位，
+ * 避免在单个 readwrite 事务里长时间持锁。
+ */
 export async function trimVectorIndexTempCacheToBudget_ACU(
     maxBytes: number = VECTOR_TEMP_CACHE_MAX_BYTES_ACU,
 ): Promise<void> {
@@ -161,9 +172,11 @@ export async function trimVectorIndexTempCacheToBudget_ACU(
             };
         });
     } catch {
+        // 淘汰失败不影响读写链路，下次 put 会再次尝试。
     }
 }
 
+/** 返回值即失败通道：false 表示该 indexId 的临时缓存未清干净，调用方须据此告警。 */
 export async function deleteVectorIndexCacheByIndex_ACU(indexId: string): Promise<boolean> {
     try {
         const db = await openDb_ACU();
@@ -195,8 +208,11 @@ export async function deleteVectorIndexCacheByIndex_ACU(indexId: string): Promis
     }
 }
 
+/** 返回值即失败通道：false 表示整表清空失败，调用方须据此告警。 */
 export async function clearVectorIndexTempCache_ACU(): Promise<boolean> {
     try {
+        // 不用通用 runStore_ACU：它在 request.onsuccess 就 resolve（读操作合适），
+        // 而清空必须等事务提交才算成功，否则事务层 abort 会被已结算的 promise 吞掉。
         const db = await openDb_ACU();
         await new Promise<void>((resolve, reject) => {
             const tx = db.transaction(STORE_NAME_ACU, 'readwrite');

@@ -1,3 +1,12 @@
+/**
+ * theme-injector — 把 theme tokens 翻成 CSS 文本注入 host document
+ *
+ * - 单一 <style id="acu-v2-theme">；切主题 = 替换 textContent，不增删节点
+ * - 作用域 #acu-app-v2，与旧主题节点物理隔离
+ * - 面板外的宿主浮层（插件提示框、确认框、正文替换遮罩/对话框）挂 HOST_SURFACE_CLASS，
+ *   同样拿到主题 token：它们挂在酒馆页面上，不在面板根节点之内
+ * - 同时把 colorScheme 写到根容器的 style.colorScheme，让浏览器原生表单跟随
+ */
 import type { AcuV2Theme } from './theme-types';
 import { TOKEN_VAR_MAP } from './theme-types';
 import { getAcuHostDocument } from '../bootstrap/host-document';
@@ -13,6 +22,9 @@ function buildCss(theme: AcuV2Theme): string {
   for (const key of keys) {
     lines.push(`  ${TOKEN_VAR_MAP[key]}: ${theme.tokens[key]};`);
   }
+  // CSS custom properties inherit from the app root. Avoid a universal
+  // descendant selector here; it expands style recalculation on every UI
+  // state change and is especially expensive on mobile WebViews.
   return `#${APP_ROOT_ID},
 .${HOST_SURFACE_CLASS} {
 ${lines.join('\n')}
@@ -58,6 +70,7 @@ ${lines.join('\n')}
   opacity: 1 !important;
 }
 
+/* Keep Font Awesome icons tied to v2 component colors despite host CSS injection. */
 #${APP_ROOT_ID} :is(.fa, .fas, .far, .fab, .fa-solid, .fa-regular, .fa-brands, [class^="fa-"], [class*=" fa-"]) {
   color: var(--acu-icon-color, currentColor) !important;
 }
@@ -80,6 +93,7 @@ export function applyTheme(theme: AcuV2Theme): void {
   }
 }
 
+/** 仅供测试：清掉注入的样式节点。 */
 export function __resetThemeInjectorForTests(): void {
   const doc = getAcuHostDocument();
   doc.getElementById(THEME_STYLE_NODE_ID)?.remove();

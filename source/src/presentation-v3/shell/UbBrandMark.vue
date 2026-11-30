@@ -1,5 +1,5 @@
 <template>
-
+  <!-- 天球数据库：数据库圆柱外绕一圈星轨，轨道上一颗小行星，右上一颗四芒星（取意天体科） -->
   <span class="ub-brand__mark" aria-hidden="true">
     <svg class="ub-mark" viewBox="0 0 160 160" focusable="false">
       <path class="ub-mark__line" d="M40 52 L40 108 A40 12 0 0 0 120 108 L120 52" />

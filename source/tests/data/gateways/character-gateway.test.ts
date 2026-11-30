@@ -1,3 +1,7 @@
+/**
+ * tests/data/gateways/character-gateway.test.ts
+ * 角色数据读取网关 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockTavernHelper, mockLogWarn } = vi.hoisted(() => ({

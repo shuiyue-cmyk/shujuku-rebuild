@@ -15,6 +15,7 @@ function normalizeText_ACU(value: unknown): string {
   return String(value || '').trim().toLocaleLowerCase();
 }
 
+/** 拆出可比较的词项：拉丁词按整词（长度 ≥2），CJK 按双字滑窗（中文没有词间分隔，双字是稳定的最小语义单元）。 */
 function extractRankingTerms_ACU(value: unknown): Set<string> {
   const text = normalizeText_ACU(value);
   const terms = new Set<string>();
@@ -29,6 +30,7 @@ function extractRankingTerms_ACU(value: unknown): Set<string> {
   return terms;
 }
 
+/** 逐字段比对，绝不把多个字段拼接成一个查询：拼接会让分属不同字段的字凑出词项，产生假命中。 */
 function hasPreparedTermOverlap_ACU(queryTerms: Set<string>, fieldValue: unknown): boolean {
   const fieldTerms = extractRankingTerms_ACU(fieldValue);
   for (const term of fieldTerms) {
@@ -43,6 +45,8 @@ interface PreparedRankingQuery_ACU {
   taskContext: Set<string>;
 }
 
+// 3000+ 候选时 query 文本（尤其最近上下文）若每条候选重复切词，主线程同步冻结数秒：
+// 三个 query 字段的词项集合只提一次，候选字段仍逐条提取（重叠存在性对称，得分与原来逐字一致）。
 function prepareRankingQuery_ACU(query: AgentWorldbookRankingQuery_ACU): PreparedRankingQuery_ACU {
   return {
     userInput: extractRankingTerms_ACU(query.userInput),
@@ -51,6 +55,7 @@ function prepareRankingQuery_ACU(query: AgentWorldbookRankingQuery_ACU): Prepare
   };
 }
 
+/** 确定性打分：用户输入权重最高，其次最近上下文与任务描述；字段越靠近触发判据本体（关键词 > 名称 > 触发时机 > 描述）权重越大。 */
 function scoreCandidate_ACU(candidate: AgentWorldbookRankingCandidate_ACU, query: PreparedRankingQuery_ACU): number {
   const userInput = query.userInput;
   const recentContext = query.recentContext;
@@ -74,6 +79,7 @@ function scoreCandidate_ACU(candidate: AgentWorldbookRankingCandidate_ACU, query
   return score;
 }
 
+/** 相关性排序；同分条目保持输入顺序，保证同一批候选多次排序结果一致（决策分片切分依赖这个稳定性）。 */
 export function rankAgentWorldbookCandidates_ACU<T extends AgentWorldbookRankingCandidate_ACU>(
   candidates: readonly T[],
   query: AgentWorldbookRankingQuery_ACU,

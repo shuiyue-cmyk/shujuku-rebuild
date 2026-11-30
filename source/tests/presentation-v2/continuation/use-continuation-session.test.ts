@@ -1,4 +1,6 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, defineComponent, h } from 'vue';
 
@@ -12,6 +14,7 @@ import { useContinuationSession } from '../../../src/presentation-v2/composables
 import { beginAgentSessionRun_ACU, logAgentSession_ACU, resetAgentSessionLogForTests_ACU } from '../../../src/service/continuation/agent/agent-session-log';
 
 
+/** 组件里挂载 composable：onMounted 回灌与卸载退订都要在真实组件生命周期里跑。 */
 function mountSession_ACU() {
   let session: ReturnType<typeof useContinuationSession> | null = null;
   const host = defineComponent({
@@ -53,6 +56,7 @@ describe('useContinuationSession', () => {
       ['delegation', 'mainline-planner', '子代理回执'],
       ['handoff', '早期会话交接报告（此前内容对当前 AI 不可见）', '早期轮次摘要'],
     ]);
+    // 回灌是历史展示，不能把自己算成"正在运行"。
     expect(session.running.value).toBe(false);
   });
 
@@ -111,6 +115,7 @@ describe('useContinuationSession', () => {
     ]);
     expect(session.running.value).toBe(true);
 
+    // 楼层上已没有任何会话记录时只清空，不追加说明——空会话流有自己的引导文案。
     harness.readTimeline.mockReturnValue([]);
     session.resyncAfterChatMutation();
     expect(session.entries.value).toEqual([]);

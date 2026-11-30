@@ -121,6 +121,7 @@ describe('purgeCurrentChatDatabaseState_ACU', () => {
         },
       },
     }];
+    // helper 内部已把失败降级为返回值（不再抛错），purge 必须查返回值才会告警
     mocks.clearHotCache.mockResolvedValueOnce(undefined);
 
     const result = await purgeCurrentChatDatabaseState_ACU();

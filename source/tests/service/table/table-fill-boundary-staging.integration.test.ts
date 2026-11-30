@@ -1,3 +1,15 @@
+/**
+ * tests/service/table/table-fill-boundary-staging.integration.test.ts
+ *
+ * 跨 full checkpoint 分阶段提交的边界汇合（commitStagedSheetsAtFullBoundaryAtomic_ACU）
+ * 真实集成测试。
+ *
+ * 不用 mock replay / checkpoint builder / write transaction：这三个环节正是
+ * 汇合正确性的核心，mock 掉它们等于自证清白。测试按真实时序走：
+ *   1. 构造 V2 聊天：AI 楼层 0/2/4 携带空 delta 帧，AI 楼层 6 携带正式 full checkpoint；
+ *   2. 调用 boundary commit，把 staging 累计快照折叠为原 full frame 上的 sheet_rebase；
+ *   3. 真实 replay 验证 selected sheet 等于 staging 快照、非目标表等于原正式根语义。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -53,6 +65,8 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => {
   };
 });
 
+// table-write-transaction 是真实实现，但依赖 chat-history 的 storage identity；
+// 这里保留真实 runTableWriteTransaction_ACU，只 stub 掉 chat-history 的 identity 读取。
 vi.mock('../../../src/data/storage/chat-history', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../src/data/storage/chat-history')>();
   return {
@@ -61,6 +75,8 @@ vi.mock('../../../src/data/storage/chat-history', async importOriginal => {
   };
 });
 
+// 真实 replay 仍走真实现，只在每次边界批量 replay 完成后回调钩子：
+// 用于模拟「候选校验期间用户切聊」这一异步边界。
 const replayHooks = vi.hoisted(() => ({ afterBoundaryReplay: null as null | (() => void) }));
 vi.mock('../../../src/service/table/storage-frame-v2-replay', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../src/service/table/storage-frame-v2-replay')>();
@@ -96,6 +112,10 @@ function sheet(name: string, rows: any[][] = [['row_id', '值']]) {
 }
 
 
+/**
+ * 构造 V2 聊天：AI 楼层 0/2/4 携带空 delta 帧，AI 楼层 6 携带正式 full checkpoint。
+ * selected sheet 在 full 之前有 header（楼层 0），追平目标为 0。
+ */
 function buildV2ChatWithFormalFull(): any[] {
   const mate = { type: 'acu' };
   const headerSheet = sheet('表A', [['row_id', '值']]);
@@ -178,6 +198,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const isolationKey = mocks.isolationKey;
     const runId = 'run-boundary-commit-1';
+    // staging 累计快照：selected sheet 在边界前被填到 'a3'，比原根多一行。
     const stagedSnapshot = {
       mate: { type: 'acu' },
       sheet_a: sheet('表A', [['row_id', '值'], ['1', 'a1'], ['2', 'a2'], ['3', 'a3']]),
@@ -198,6 +219,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
       originalFullCheckpointIndex: 6,
     });
 
+    // 原 full frame 上出现了 sheet_rebase，selected sheet 等于 staging 快照。
     const originalTag = mocks.chat[6]?.TavernDB_ACU_IsolatedData?.[isolationKey];
     const rebase = originalTag?.storageFrame?.perSheetCheckpoints?.sheet_a;
     expect(rebase?.kind).toBe('sheet_full');
@@ -205,6 +227,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     expect(rebase?.timeline?.activateAtMessageIndex).toBe(6);
     expect(JSON.stringify(rebase?.data?.content)).toEqual(JSON.stringify(stagedSnapshot.sheet_a.content));
 
+    // 真实 replay 到边界：selected sheet 等于 staging 快照，非目标表等于原根语义。
     const replay = await loadTableStateFromFramesV2Detailed_ACU(mocks.chat, isolationKey, {
       maxMessageIndex: 6,
       updateRuntimeState: false,
@@ -258,6 +281,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
 
   it('多个 full checkpoint 时 fail-closed，不写任何 sheet_rebase', async () => {
     const chat = buildV2ChatWithFormalFull();
+    // 在楼层 0 再放一个 full checkpoint，制造多根。
     const mate = { type: 'acu' };
     const dupFull = buildCanonicalFullCheckpoint_ACU({
       createdAt: 900,
@@ -286,6 +310,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     if (result.ok) return;
     expect(result.diagnosticCode).toBe('multiple_full_checkpoints');
     expect(result.error).toContain('2 个 full checkpoint');
+    // 原 full frame 未被写入任何 rebase。
     const originalTag = mocks.chat[6]?.TavernDB_ACU_IsolatedData?.[isolationKey];
     expect(originalTag?.storageFrame?.perSheetCheckpoints?.sheet_a).toBeUndefined();
   });
@@ -313,6 +338,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     const isolationKey = mocks.isolationKey;
     const before = JSON.parse(JSON.stringify(mocks.chat));
 
+    // run 期间切聊：staging 计划冻结的 chatKey 仍是旧聊天，当前标识已变化。
     const result = await commitStagedSheetsAtFullBoundaryAtomic_ACU('run-cross-chat', {
       originalFullIndex: 6,
       stagedSnapshot: { mate: { type: 'acu' }, sheet_a: sheet('表A', [['row_id', '值'], ['3', 'a3']]) },
@@ -324,7 +350,9 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.diagnosticCode).toBe('staging_scope_changed');
+    // 断言锚定守卫消息的稳定语义（作用域标识已切换），不锚定具体措辞变体。
     expect(result.error).toContain('已切换');
+    // 旧聊天 staging 不得折叠进当前聊天：帧未改写，宿主零保存。
     expect(JSON.stringify(mocks.chat)).toEqual(JSON.stringify(before));
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });
@@ -347,15 +375,18 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     if (result.ok) return;
     expect(result.diagnosticCode).toBe('boundary_strict_save_failed');
     expect(result.error).toContain('严格保存失败');
+    // chat 原位回滚：原 full frame 未被修改。
     expect(JSON.stringify(mocks.chat)).toEqual(JSON.stringify(before));
     const originalTag = mocks.chat[6]?.TavernDB_ACU_IsolatedData?.[isolationKey];
     expect(originalTag?.storageFrame?.perSheetCheckpoints?.sheet_a).toBeUndefined();
   });
 
   it('候选校验期间宿主追加消息或编辑正文：汇合只改原根楼层的隔离槽，不回滚聊天', async () => {
+    // 曾在提交时用旧快照整体替换 chat：校验窗口内的新消息与编辑被静默丢弃并严格落盘。
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const originalRootMessage = mocks.chat[6];
     const editedMessage = mocks.chat[1];
+    // 第 1 次回调是 live replay（快照克隆之前），第 2 次是候选 replay（克隆之后、提交之前）。
     let replayCount = 0;
     replayHooks.afterBoundaryReplay = () => {
       replayCount += 1;
@@ -384,6 +415,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
   it('候选校验期间才切聊时，落盘前二次复检同样 fail-closed（本库 T18 双重复检）', async () => {
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const before = JSON.parse(JSON.stringify(mocks.chat));
+    // live replay 完成后切换聊天标识：事务入口的复检已经放行，只有落盘前的二次复检拦得住。
     replayHooks.afterBoundaryReplay = () => { mocks.chatIdentifier = 'switched-mid-replay'; };
 
     const result = await commitStagedSheetsAtFullBoundaryAtomic_ACU('run-mid-replay-switch', {
@@ -398,6 +430,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     if (result.ok) return;
     expect(result.diagnosticCode).toBe('staging_chat_scope_mismatch');
     expect(result.error).toContain('已切换');
+    // 二次复检必须在任何改写之前：live chat 逐字节不变，宿主零保存。
     expect(JSON.stringify(mocks.chat)).toEqual(JSON.stringify(before));
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });

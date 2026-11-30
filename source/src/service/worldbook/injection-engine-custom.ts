@@ -1,3 +1,7 @@
+/**
+ * service/worldbook/injection-engine-custom.ts — 自定义表格导出
+ * 从 injection-engine.ts 拆出
+ */
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { settings_ACU, currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { isWorldbookApiAvailable_ACU, getLorebookEntries_ACU, setLorebookEntries_ACU, createLorebookEntries_ACU, deleteLorebookEntries_ACU } from '../../data/gateways/worldbook-gateway';
@@ -16,7 +20,11 @@ import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { getCurrentFlightModeState_ACU } from '../flight-mode/flight-mode-state';
 import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-mode-hidden-rows';
 
+// 仅记录当前运行期成功导出的来源行身份，用于区分真实删除与无数据变化的楼层刷新。
+// 世界书正文仍由交火负责；不同聊天、隔离环境和目标世界书不共享删除基线。
 const summaryIndexSourceRowsByScope_ACU = new Map<string, Set<string>>();
+// 最近一次导出按当前纪要表算出的完整纪要索引正文。交火独占期间导出不回写正文，
+// 交火本轮没有接管（门槛未到、镜像缺失等跳过）时由交火用它回填，避免条目停在旧正文。
 const latestFullSummaryIndexByScope_ACU = new Map<string, string>();
 
 function buildSummaryIndexScope_ACU(lorebookName: string): string {
@@ -28,6 +36,7 @@ export function __resetCustomTableExportStateForTests_ACU(): void {
     latestFullSummaryIndexByScope_ACU.clear();
 }
 
+/** 交火本轮未接管纪要索引正文时，把最近一次导出算出的完整正文写回；返回是否写入。 */
 export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean = () => true): Promise<boolean> {
     if (!isWorldbookApiAvailable_ACU()) return false;
     const lorebookName = await getInjectionTargetLorebook_ACU();
@@ -39,6 +48,7 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
     const existing = entries.find((entry: any) => entry?.comment === comment);
     if (existing?.uid == null || existing.content === content) return false;
     if (!isActive()) return false;
+    // 只写正文：enabled 仍归 0TK 控制。
     await setLorebookEntries_ACU(lorebookName, [{ uid: existing.uid, content }]);
     logDebug_ACU('[CustomExport] 交火本轮未接管，纪要索引已回填为完整正文。');
     return true;
@@ -80,6 +90,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               try {
                   mergedData = projectFlightModeHiddenChronicleRows_ACU(mergedData, flightMode);
               } catch (error) {
+                  // 投影失败不得阻断世界书重建，更不能误删运行时数据。
                   logWarn_ACU('[FlightMode] 世界书纪要隐藏行投影失败，已回退为未过滤数据。', error);
               }
           }
@@ -89,7 +100,10 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
 
       const IMPORT_PREFIX = getImportBatchPrefix_ACU();
       const isoPrefix = getIsolationPrefix_ACU();
+      // [修复] 外部导入的自定义导出条目必须加外部导入前缀，避免被当作普通注入条目/或被清理逻辑误删
+      // [修改] 外部导入时只使用"外部导入-"前缀，不再包含"TavernDB-ACU-CustomExport-"
       const exportPrefix = isoPrefix + (isImport ? IMPORT_PREFIX : '');
+      // [修复] 外部导入时的条目命名辅助函数：只使用"外部导入-"前缀
       const getImportEntryName = (name: string, marker?: Omit<ExternalCustomTableExportMarker_ACU, 'version' | 'kind'>) => {
           const comment = isImport ? `${exportPrefix}${name}` : `${exportPrefix}TavernDB-ACU-CustomExport-${name}`;
           if (!isImport || !marker) return comment;
@@ -99,15 +113,19 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               ...marker,
           });
       };
+      // [修改] 定义旧版前缀用于清理（非外部导入模式）
       const baseLegacyPrefix = 'TavernDB-ACU-CustomExport';
       const LEGACY_EXPORT_PREFIX = isoPrefix + baseLegacyPrefix;
       
+      // [修改] 0TK 与交火模式允许同时启用：交火模式可保留/覆盖纪要索引内容，但 0TK 仍持续控制该条目的 enabled 状态。
       const worldbookConfig = getCurrentWorldbookConfig_ACU();
       const zeroTkOccupyMode = worldbookConfig?.zeroTkOccupyMode === true;
       const summaryVectorIndexModeEnabled = worldbookConfig?.summaryVectorIndexModeEnabled === true;
       const extraIndexEntryEnabled = !zeroTkOccupyMode;
       logDebug_ACU(`[CustomExport] 0TK模式=${zeroTkOccupyMode}, 交火纪要索引=${summaryVectorIndexModeEnabled}, 纪要索引条目enabled=${extraIndexEntryEnabled}`);
 
+      // [spv3.6.4 后续] 交火正文独占改为来源行身份判定：门槛与召回状态不可靠，
+      // 普通刷新（删建同行）不得覆盖交火正文，只有来源行真实减少才重建。
       const summaryIndexComment = `${isoPrefix}TavernDB-ACU-CustomExport-纪要索引`;
       const summaryIndexScope = buildSummaryIndexScope_ACU(primaryLorebookName);
       const summaryIndexSourceRows = new Set<string>();
@@ -128,6 +146,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           const uidsToDelete = new Set(managedEntries.map(entry => entry.uid));
           const otherScopeNames = knownNames.filter(name => isoPrefix ? !name.startsWith(isoPrefix) : name.startsWith('ACU-'));
 
+          // [修复] 如果 mergedData 为空，清理完旧条目后直接返回，不再尝试创建新条目
           if (!mergedData) {
               if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
               if (!isImport) {
@@ -138,15 +157,21 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               return;
           }
 
+          // 2. Create new entries
           const entriesToCreate: Record<string, any>[] = [];
           const mergedEntriesMap: Record<string, any> = {};
           
+          // [FIX] 定义 newGeneratedNames 用于收集本次生成的名称
           const newGeneratedNames: string[] = [];
 
+          // [FIX] 重新定义 tableKeys (之前的定义在 if 块内，这里无法访问)
           const tableKeys = getSortedSheetKeys_ACU(mergedData);
           
+          // [新增] 为"自定义导出条目"分配不重叠的 order 段，避免不同表格的包裹/行条目互相穿插
+          // 机制：严格按"用户手动顺序/模板顺序"分配，避免填表/读取后顺序漂移
           const sortedTableKeys = [...tableKeys];
-          let nextCustomExportOrder = 10000;
+          let nextCustomExportOrder = 10000; // 维持原本"自定义导出"大致优先级区间
+          // [优化] 不允许重复 order：为每个条目分配唯一 order，并整体避开世界书现有 order
           const CUSTOM_EXPORT_ORDER_GAP = 1;
           const toIntOrFallback_ACU = (v: any, fb: number): number => {
               const n = parseInt(v, 10);
@@ -157,6 +182,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               return Math.max(1, o - Math.max(0, toIntOrFallback_ACU(leadingSlots, 0)));
           };
           
+          // [新增] 解析注入模板，提取用于前后包裹的常量条目内容
           const parseWrapperTemplate = (templateStr: string | null | undefined): { before: string; after: string } | null => {
               if (!templateStr || typeof templateStr !== 'string') return null;
               const markerIndex = templateStr.indexOf('$1');
@@ -167,12 +193,14 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               return { before, after };
           };
 
+          // [新增] 统一的条目内容生成器，支持在包裹模式下忽略自定义模板
           const buildEntryContent = (entryName: string, tableData: string, template: string | null | undefined, ignoreTemplate = false, fallbackTemplate: string | null = null, isSplitMode = false): string => {
               let finalTemplate = ignoreTemplate ? null : template;
               if (!finalTemplate) {
                   if (fallbackTemplate) {
                       finalTemplate = fallbackTemplate;
                   } else if (isSplitMode) {
+                      // 拆分模式下，不添加条目名称，只保留内容
                       finalTemplate = `$1`;
                   } else if (entryName === '重要人物表' || entryName === '总结表') {
                       finalTemplate = `# ${entryName}\n\n$1`;
@@ -180,6 +208,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                       finalTemplate = `# ${entryName}\n\n$1`;
                   }
               }
+              // 回调形式：单元格里的 $$ / $' / $& 等不能被当作替换模式展开。
               return finalTemplate.replace('$1', () => tableData);
           };
 
@@ -246,6 +275,8 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               const entries = [];
               const fullTable = buildMarkdownTableFromRows_ACU(extraIndexSpec.indexCols, extraIndexSpec.indexRows);
               const fallbackTemplate = `# ${extraIndexSpec.entryName}\n\n$1`;
+              // 自定义表格导出的附加索引条目：在注释名中加入统一标记，便于在世界书 UI 中识别为"数据库生成条目"并默认隐藏
+              // [修复] 外部导入时只使用"外部导入-"前缀
               const mainComment = getImportEntryName(extraIndexSpec.entryName, marker ? { ...marker, role: 'index' } : undefined);
               const isCrossfireSummaryEntry = extraIndexSpec.entryName === '纪要索引';
               if (!isImport && isCrossfireSummaryEntry && marker) {
@@ -291,14 +322,19 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
 
           sortedTableKeys.forEach(sheetKey => {
               const table = mergedData[sheetKey];
+              // Check for exportConfig
+              // [修改] 增加 injectIntoWorldbook === false 的检查，如果被禁用，即使 enabled 为 true 也不导出
               if (!table || !table.exportConfig || !table.exportConfig.enabled) return;
               
+              // [新增] 检查是否只导出索引条目（主条目不注入但索引条目启用）
               const mainEntryDisabled = table.exportConfig.injectIntoWorldbook === false;
               const hasExtraIndexEnabled = table.exportConfig.extraIndexEnabled === true;
               
+              // 如果主条目和索引条目都不导出，则跳过
               if (mainEntryDisabled && !hasExtraIndexEnabled) return;
 
               const config = ensureExportConfigDefaults_ACU(table.exportConfig, table.name || sheetKey);
+              // 表格配置的 keyword 在宿主 API 里叫 selective；只转换导出值，不改模板或配置。
               const entryType = config.entryType === 'keyword' ? 'selective' : (config.entryType || 'constant');
               const tableName = table.name;
               const sqlInjectionTemplate = isSqliteMode() && typeof config.sqlInjectionTemplate === 'string'
@@ -328,14 +364,17 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                   entryName: String(config.entryName || tableName || sheetKey),
               };
               
+              // [新增] 检查是否有有效的索引条目数据
               const hasExtraIndex = hasExtraIndexEnabled && extraIndexSpec && extraIndexSpec.indexCols.length > 0 && extraIndexSpec.indexRows.length > 0;
 
               const wrapperParts = parseWrapperTemplate(config.injectionTemplate);
               const useWrapperEntries = !!wrapperParts;
 
-              if (effectiveRows.length === 0 && !hasExtraIndex && !sqlInjectionTemplate) return;
+              if (effectiveRows.length === 0 && !hasExtraIndex && !sqlInjectionTemplate) return; // 仅存在空白行且无模板时不注入任何表格相关条目
 
+              // [新增] 如果主条目禁用但索引条目启用，只处理索引条目
               if (mainEntryDisabled && hasExtraIndex) {
+                  // 只导出索引条目
                   const extraBlock = buildExtraIndexEntryBlock_ACU({
                       exportPrefix,
                       extraIndexSpec,
@@ -349,7 +388,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                   newGeneratedNames.push(...extraBlock.names);
                   entriesToCreate.push(...extraBlock.entries);
                   nextCustomExportOrder = extraBlock.nextOrder + CUSTOM_EXPORT_ORDER_GAP;
-                  return;
+                  return; // 跳过主条目处理
               }
 
               if (sqlInjectionTemplate) {
@@ -390,13 +429,17 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                   return;
               }
 
+              // 准备表格数据内容 (Common logic)
               let tableContentMarkdown = "";
               if (config.splitByRow) {
+                  // Will be handled inside loop
               } else {
+                  // Whole table content
                   tableContentMarkdown = buildMarkdownTableFromRows_ACU(mainHeaders, mainRows);
               }
 
               if (config.splitByRow) {
+                  // Split export: One entry per row
                   const rowEntries = [];
                   const hasWrapperBefore = !!(wrapperParts && wrapperParts.before);
                   const hasWrapperAfter = !!(wrapperParts && wrapperParts.after);
@@ -410,10 +453,12 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                   const baseOrder = allocConsecutiveOrderBlock_ACU(usedOrders, Math.max(1, blockSpan), preferredBlockStart, 1, 99999);
                   let orderCursor = baseOrder;
                   
+                  // 准备表头markdown
                   const headerMarkdown = mainHeaders.length
                       ? `# ${tableName}\n\n${buildMarkdownTableFromRows_ACU(mainHeaders, [])}`
                       : `# ${tableName}`;
 
+                  // 在拆分模式下，如果存在包裹模板，先追加前置常量条目（包含表头）
                   if (use3DepthWrapperGroup && hasWrapperBefore) {
                       const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-上`, { ...markerBase, role: 'wrapper_before' });
                       newGeneratedNames.push(wrapperName);
@@ -547,11 +592,13 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                       return;
                   }
 
+                  // Whole table export
                   const entryName = config.entryName || tableName;
                   let keys = config.keywords ? splitKeywordsByComma_ACU(config.keywords) : [];
                   
                   if (config.entryType === 'keyword' && keys.length === 0) return;
 
+                  // [合并逻辑] 检查是否可以合并
                   const mergeKey = `${entryName}|${entryType}|${keys.sort().join(',')}${isImport ? `|${sheetKey}` : ''}`;
                   
                   if (!mergedEntriesMap[mergeKey]) {
@@ -587,6 +634,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               }
           });
 
+          // Process Merged Entries
           Object.keys(mergedEntriesMap).forEach(key => {
               const group = mergedEntriesMap[key];
               const combinedTableData = group.tableContents.join('\n\n');
@@ -614,6 +662,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               };
               const getMergedEntryComment_ACU = (name: string, role: ExternalCustomTableExportMarker_ACU['role']) => isImport
                   ? getImportEntryName(name, { ...groupMarker, role })
+                  // 带生成前缀：裸表名会撞上用户/卡作者的同名条目被刷新删掉，也逃过生成条目过滤。
                   : `${exportPrefix}TavernDB-ACU-CustomExport-${name}`;
 
               if (useWrapperEntries && wrapperParts?.before) {
@@ -703,6 +752,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               }
           }
           
+          // [新增] 更新并保存 knownCustomEntryNames（外部导入模式不写入，避免绑定第三方世界书）
           if (!isImport) {
           if (summaryIndexPlan) {
               summaryIndexSourceRowsByScope_ACU.set(summaryIndexScope, summaryIndexSourceRows);
@@ -715,6 +765,8 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           }
 
       } catch (error) {
+          // not-found 属于目标世界书重命名/切换期间的瞬态形态：导出条目下次触发会重建，
+          // 只记 warn；其余失败仍按 error 上报。
           if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {
               logWarn_ACU('Custom table export skipped: target lorebook not found (likely renamed or switching).', error);
           } else {

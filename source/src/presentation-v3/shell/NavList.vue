@@ -2,7 +2,7 @@
   <nav class="ub-nav" :class="[`ub-nav--${variant}`, { 'ub-nav--icon-only': iconOnly }]" aria-label="页面导航">
     <template v-for="group in router.groups" :key="group.id">
       <div v-if="(router.visiblePagesByGroup[group.id] || []).length" class="ub-nav__group">
-
+        <!-- 侧栏收起时标题保留在 DOM 里只加 is-collapsed，Claude 风格据此做高度收起动画（默认风格不会收起侧栏） -->
         <div v-if="showGroupTitles" class="ub-nav__group-title" :class="{ 'is-collapsed': iconOnly }" :aria-hidden="iconOnly ? 'true' : undefined">{{ group.title }}</div>
         <div class="ub-nav__items">
           <button
@@ -36,6 +36,7 @@ import { useUiModeStore } from '../../presentation-v2/stores/ui-mode-store';
 import { ubPageEntry } from '../router/page-catalog';
 import type { AcuV2Page } from '../../presentation-v2/router/page-types';
 
+/** iconOnly：侧栏收起时只显示图标，标题改放悬停提示。 */
 const props = withDefaults(defineProps<{ variant?: 'rail' | 'tiles'; iconOnly?: boolean }>(), { variant: 'rail', iconOnly: false });
 const emit = defineEmits<{ (e: 'navigate', pageId: string): void }>();
 
@@ -51,6 +52,7 @@ function blurbOf(id: string): string {
   return ubPageEntry(id)?.blurb ?? '';
 }
 
+/** 灰显的入口照样能点进去（页内会说明为什么暂停）。 */
 function isDimmed(page: AcuV2Page): boolean {
   return Boolean(page.dimmedByGate && router.featureGates[page.dimmedByGate]);
 }
@@ -143,6 +145,7 @@ async function go(id: string): Promise<void> {
   white-space: nowrap;
 }
 
+/* 平铺（手机目录）：两列卡片，带一句话说明 */
 .ub-nav--tiles .ub-nav__items {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -20,6 +20,7 @@ const chat_ACU = () => ([
   { mes: '鲁迪乌斯推开教室门。', is_user: false },
 ]);
 
+/** 新任务第一次规划：没有任何阶段与大纲。 */
 const preOutlineContext_ACU = () => ({
   envelope: {} as any,
   task: { taskId: 'task-1', originInstruction: '写一篇无职转生同人，主角是鲁迪乌斯', stages: [] } as any,
@@ -174,9 +175,11 @@ describe('开场百科检索', () => {
     const h = harness_ACU({ enabled: true, mainReplies: ['{"action":"block","reason":"测试到此为止"}'], subReplies: RESEARCH_REPLIES_ACU });
     await expect(h.planner.plan(h.request)).rejects.toBeInstanceOf(Error);
 
+    // 子代理三次调用：搜 → 读 → 契约；出网工具走假客户端。
     expect(h.subCalls).toHaveLength(3);
     expect(h.webLog).toEqual(['search:moegirl:鲁迪乌斯·格雷拉特', 'read:鲁迪乌斯·格雷拉特']);
     expect(h.presetRoles).toContain('webResearcher');
+    // 首轮提示词带出网工具说明与开场任务；第二轮工具结果带候选与精读指令；第三轮带页面句柄。
     const first = h.subCalls[0].map(message => message.content).join('\n');
     expect(first).toContain('encyclopedia_search');
     expect(first).toContain('开场检索');
@@ -188,6 +191,7 @@ describe('开场百科检索', () => {
     expect(third).toContain('[页面句柄 P1]');
     expect(third).toContain('泥沼：土系魔术');
 
+    // 资料库落盘：url / 原文由运行时按 pageRef 回填，id 自动分配，不推进结算水位。
     expect(h.written).toHaveLength(1);
     const ref = h.written[0].webRefs[0];
     expect(ref).toMatchObject({ id: 'WR-001', title: '鲁迪乌斯·格雷拉特', brief: '《无职转生》主角，转生的前尼特魔术师。', source: 'moegirl', sourceStatus: 'ok' });
@@ -196,6 +200,7 @@ describe('开场百科检索', () => {
     expect(h.written[0].revisions.webRefs).toBe(1);
     expect(h.written[0].settledThroughIndex).toBe(0);
 
+    // 主 Agent 的第一次调用：运行时快照里有预览行（名称 + 简介），没有详情与原文；目录里出现 web-researcher。
     expect(h.mainCalls).toHaveLength(1);
     const mainText = h.mainCalls[0].map(message => message.content).join('\n');
     expect(mainText).toContain('[WR-001]「鲁迪乌斯·格雷拉特」《无职转生》主角，转生的前尼特魔术师。');
@@ -244,6 +249,7 @@ describe('开场百科检索', () => {
       subReplies: RESEARCH_REPLIES_ACU,
     });
     await h.planner.plan(h.request);
+    // 有阶段 → 没有开场检索；只有主 Agent 那一次派工。
     expect(h.presetRoles.filter(role => role === 'webResearcher')).toHaveLength(1);
     expect(h.subCalls).toHaveLength(3);
     expect(h.written).toHaveLength(1);
@@ -284,11 +290,13 @@ describe('开场百科检索', () => {
     });
     await expect(h.planner.plan(h.request)).rejects.toBeInstanceOf(Error);
 
+    // 第二次调用临时看到 P1 原文；第三次调用只保留 P1 的 notes，同时临时看到 P2 原文。
     const second = h.subCalls[1].map(message => message.content).join('\n');
     expect(second).toContain('鲁迪乌斯·格雷拉特，本作主人公。');
     const third = h.subCalls[2].map(message => message.content).join('\n');
     expect(third).toContain('P1：鲁迪乌斯是《无职转生》主角，擅长土系魔术。');
     expect(third).toContain('【本次临时网页检索结果】');
+    // P1 的网页全文没有进入第三次调用历史；唯一保留的是模型写的 notes。
     expect(third).not.toContain('泥沼：土系魔术，限制敌人行动。');
     expect(h.snapshot().webRefs).toHaveLength(2);
     expect(h.snapshot().webRefs.every(ref => !Object.prototype.hasOwnProperty.call(ref, 'extract'))).toBe(true);
@@ -310,6 +318,9 @@ describe('开场百科检索', () => {
   });
 
   it('开场检索租约失效时不写末楼：落盘跳过（written=0），主循环随后按 STALE 终止', async () => {
+    // 子代理 identity 携带 source='agent_subagent'（在途租约有效），落盘探针与主循环走
+    // createInternalRequestIdentity（source='turn_instruction'）——模拟「用户在子代理在途
+    // 期间停止任务，租约作废」：研究照常完成并留在内存，但末楼扩展字段绝不能照常写入。
     const h = harness_ACU({
       enabled: true,
       mainReplies: ['{"action":"block","reason":"测试到此为止"}'],
@@ -318,9 +329,12 @@ describe('开场百科检索', () => {
     });
     await expect(h.planner.plan(h.request)).rejects.toMatchObject({ error: { code: 'CONTINUATION_INTERNAL_REQUEST_STALE' } });
 
+    // 研究本身照常完成：3 次子代理调用、出网 2 次。
     expect(h.subCalls).toHaveLength(3);
     expect(h.webLog).toEqual(['search:moegirl:鲁迪乌斯·格雷拉特', 'read:鲁迪乌斯·格雷拉特']);
+    // 但不落盘：末楼快照字段零写入。
     expect(h.written).toHaveLength(0);
+    // 主 Agent 未再消耗调用。
     expect(h.mainCalls).toHaveLength(0);
   });
 });

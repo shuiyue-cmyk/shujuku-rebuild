@@ -1,3 +1,8 @@
+/**
+ * agent-web-client — TT 适配通道测试。
+ * MediaWiki 直连与 SearXNG 同源路由一律用 mock fetch 覆盖，不出网；
+ * 真实 TT WebView（tauri://localhost）可达性待真机实测，见移植报告。
+ */
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -88,6 +93,7 @@ describe('AgentWebClient_ACU 百科通道（TT 直连）', () => {
     expect(page.status).toBe('ok');
     expect(page.text).toBe('鲁迪乌斯是主角。\n\n简介\n转生者。');
     expect(page.url).toContain('zh.moegirl.org.cn/');
+    // 直连百科 API 必须带 origin=* 才有 CORS 头。
     expect(String(fetch.mock.calls[0][0])).toContain('origin=*');
   });
 
@@ -153,6 +159,7 @@ describe('AgentWebClient_ACU 通用搜索与网页抓取（TT 路由实态）', 
     const { client, fetch } = client_ACU((url, init) => {
       expect(url).toBe('/api/search/searxng');
       const body = JSON.parse(String(init?.body));
+      // 与 TT tests/search-routes-contract.test.mjs 的请求形状一致。
       expect(body).toEqual({ baseUrl: 'http://localhost:8888', query: 'Tauri' });
       expect((init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('t');
       return textResponse_ACU('<article class="result"><h3><a href="https://a.org/x">A</a></h3><p class="content">s</p></article>');
@@ -166,6 +173,7 @@ describe('AgentWebClient_ACU 通用搜索与网页抓取（TT 路由实态）', 
     const { client, fetch } = client_ACU((url, init) => {
       expect(url).toBe('/api/search/searxng');
       const body = JSON.parse(String(init?.body));
+      // 与 TT tests/search-routes-contract.test.mjs 的三键透传断言一致。
       expect(body).toEqual({ baseUrl: 'http://localhost:8888', query: 'Tauri', preferences: 'lang=en', categories: 'it' });
       return textResponse_ACU('<article class="result"><h3><a href="https://a.org/x">A</a></h3><p class="content">s</p></article>');
     });
@@ -188,9 +196,11 @@ describe('AgentWebClient_ACU 通用搜索与网页抓取（TT 路由实态）', 
   });
 
   it('SearXNG 实例地址闸门：自建 loopback 放行，内网/非法协议不出网', async () => {
+    // 自建实例是文档化用法（含自定义端口），必须放行。
     expect(evaluateSearxngBaseUrlPolicy_ACU('http://localhost:8888')).toBeNull();
     expect(evaluateSearxngBaseUrlPolicy_ACU('http://127.0.0.1:8888')).toBeNull();
     expect(evaluateSearxngBaseUrlPolicy_ACU('https://searx.example.org')).toBeNull();
+    // 内网直连与非法协议必须在客户端拦下，不发请求。
     expect(evaluateSearxngBaseUrlPolicy_ACU('http://192.168.1.10:8888')).not.toBeNull();
     expect(evaluateSearxngBaseUrlPolicy_ACU('http://10.0.0.5/')).not.toBeNull();
     expect(evaluateSearxngBaseUrlPolicy_ACU('file:///etc/passwd')).not.toBeNull();
@@ -256,6 +266,7 @@ describe('URL 策略进制变体与实体解码安全（fix4/fix5）', () => {
   it('越界数字实体（&#1114112; > 0x10FFFF）不再抛 RangeError，按「无法解码」移除', () => {
     expect(() => extractReadableText_ACU('<p>A&#1114112;B</p>')).not.toThrow();
     expect(extractReadableText_ACU('<p>A&#1114112;B</p>').text).toBe('AB');
+    // 十六进制变体同样安全。
     expect(() => extractReadableText_ACU('<p>&#xFFFFFFFF;</p>')).not.toThrow();
     expect(extractReadableText_ACU('<p>&#xFFFFFFFF;</p>').text).toBe('');
   });

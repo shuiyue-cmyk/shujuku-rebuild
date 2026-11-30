@@ -1,4 +1,10 @@
-// @vitest-environment jsdom
+/**
+ * tests/shared/tt-mobile-surface.test.ts
+ * TT Layout ABI 打标工具：属性名/枚举与宿主（TauriTavern dev docs/API/Layout.md §1.2）对齐，
+ * 空元素与非法值静默跳过（不打脏属性）。
+ *
+ * @vitest-environment jsdom
+ */
 import { describe, expect, it } from 'vitest';
 
 import {

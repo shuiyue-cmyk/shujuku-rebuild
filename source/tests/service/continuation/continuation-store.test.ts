@@ -47,6 +47,7 @@ function buildEnvelope_ACU(): ContinuationEnvelope_ACU {
   return { schemaVersion: 1, settings: buildDefaultContinuationSettings_ACU(), activeTask: null };
 }
 
+/** 旧版本迁移用例的底稿：V38 冻结默认（V39 之前的信封就是这套段位）。 */
 function buildV38Envelope_ACU(): any {
   const envelope = buildEnvelope_ACU() as any;
   envelope.settings.agentPrompts = buildV38ContinuationAgentPrompts_ACU();
@@ -54,6 +55,7 @@ function buildV38Envelope_ACU(): any {
   return envelope;
 }
 
+/** 旧链跑到 V38 后的期望再按 V39 规则推一步：整组仍是 V38 冻结默认的换成当前默认，改过的整组保留。 */
 function upgradeUntouchedToV39_ACU<T extends Record<string, unknown>>(prompts: T): T {
   const v38 = buildV38ContinuationAgentPrompts_ACU() as unknown as Record<string, unknown>;
   const current = buildDefaultContinuationAgentPrompts_ACU() as unknown as Record<string, unknown>;
@@ -354,6 +356,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     expect(new FirstFloorContinuationStore_ACU().read()!.settings.minGenerationTokens).toBe(1000);
     expect(buildDefaultContinuationSettings_ACU().minGenerationTokens).toBe(1000);
 
+    // v9.0.3 整链删除期间持久化的「未知键」信封：键回归后不再报 ENVELOPE_INVALID。
     const legacy = buildEnvelope_ACU() as any;
     legacy.settings.minGenerationTokens = 500;
     _set_SillyTavern_API_ACU({ chat: [{ _qrf_continuation: legacy }], chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat: vi.fn() } as any);
@@ -490,6 +493,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     expect(loaded.settings.agentPrompts.main.some(segment => segment.content === V19_DEFAULT_MAIN_AGENT_RUNTIME_SEGMENT_ACU)).toBe(false);
     expect(loaded.settings.agentPrompts.main.filter(segment => segment.role === 'system')).toHaveLength(1);
     expect(loaded.settings.agentPrompts.main[0].role).toBe('system');
+    // 旧链把主组逐字迁到 V38 冻结默认后，V39 整组升级为当前默认；逐段相等即证明旧链落点正确。
     expect(loaded.settings.agentPrompts.main).toEqual(buildDefaultContinuationAgentPrompts_ACU().main);
   });
 
@@ -546,6 +550,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
     expect(loaded.settings.agentPrompts.main.some(segment => segment.content === V19_DEFAULT_MAIN_AGENT_RUNTIME_SEGMENT_ACU)).toBe(false);
+    // 旧链把主组逐字迁到 V38 冻结默认后，V39 整组升级为当前默认；逐段相等即证明旧链落点正确。
     expect(loaded.settings.agentPrompts.main).toEqual(buildDefaultContinuationAgentPrompts_ACU().main);
   });
 
@@ -554,9 +559,12 @@ describe('FirstFloorContinuationStore_ACU', () => {
     v20.settings.agentPrompts = buildV33ContinuationAgentPrompts_ACU();
     v20.settings.promptForceDefaultVersion = 'spv2.8-continuation-runtime-snapshot-v20';
     const expectedMain = buildDefaultContinuationSettings_ACU().agentPrompts.main;
+    // 总纲组带用户定制段，不参与 V39 整组升级，停在 V38 冻结默认形态。
     const expectedArc = buildV38ContinuationAgentPrompts_ACU().arcArchitect;
     const customSegment = { role: 'user', content: '用户定制的总纲补充规则', enabled: true, deletable: true };
     expectedArc.push(customSegment);
+    // 真实 V20 形态：还没有 V25 卷级容量段，任务段紧跟在契约段之后（下标 7）。
+    // 以前这里直接在当前默认组上按下标覆写，容量段留在原位，掩盖了「按 current[7] 取任务段」的错位。
     const arc = v20.settings.agentPrompts.arcArchitect.filter((segment: any) => segment.content !== V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU);
     arc[0].content = V20_DEFAULT_ARC_ARCHITECT_SYSTEM_ACU;
     arc[2].content = V20_DEFAULT_ARC_ARCHITECT_PURPOSE_ACU;
@@ -611,6 +619,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
     expect(loaded.settings.agentPrompts.arcArchitect[6].content).toContain('completionStageNumber');
     expect(loaded.settings.agentPrompts.arcArchitect[6].content).toContain('continuationRationale');
+    // 未改写的整组被旧链逐字迁到 V38 冻结默认，再由 V39 整组升级为当前默认。
     expect(loaded.settings.agentPrompts.main).toEqual(buildDefaultContinuationAgentPrompts_ACU().main);
     expect(loaded.settings.agentPrompts.arcArchitect).toContainEqual(custom);
   });
@@ -637,6 +646,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     expect(loaded.settings.outlinePrompt.some(segment => segment.content === V24_OUTLINE_LONGFORM_PACING_CONTRACT_ACU)).toBe(true);
     expect(loaded.settings.agentPrompts.main.some(segment => segment.content.includes(V24_MAIN_AGENT_PACING_RULE_ACU))).toBe(true);
     expect(loaded.settings.agentPrompts.main.some(segment => segment.content.includes(V23_MAIN_AGENT_PACING_RULE_ACU))).toBe(false);
+    // 未改写的整组被旧链逐字迁到 V38 冻结默认，再由 V39 整组升级为当前默认。
     expect(loaded.settings.agentPrompts.arcArchitect).toEqual(buildDefaultContinuationAgentPrompts_ACU().arcArchitect);
     expect(loaded.settings.agentPrompts.main).toContainEqual(custom);
   });
@@ -644,6 +654,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
   it('把真实 V23 形态的大纲协议段（旧 turn 标签、无 stage_role）精确升级为当前协议，并注入账本占位符', () => {
     const v23 = buildV38Envelope_ACU() as any;
     v23.settings.promptForceDefaultVersion = 'spv3.1-continuation-volume-lifecycle-v23';
+    // 真实 V23 用户的大纲提示词：旧 system / 确认 / 方法论确认三段 + V23 节奏段 + V26 形态的上下文段，没有长篇契约段。
     v23.settings.outlinePrompt = [
       { role: 'system', content: V23_DEFAULT_OUTLINE_SYSTEM_SEGMENT_ACU, enabled: true, deletable: true },
       { role: 'assistant', content: V23_DEFAULT_OUTLINE_ACK_SEGMENT_ACU, enabled: true, deletable: true },
@@ -660,8 +671,10 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const defaults = buildDefaultContinuationSettings_ACU().outlinePrompt.map(segment => segment.content);
 
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
+    // 三段协议段被换成当前默认；旧协议文本一个不剩。
     expect(contents).toEqual(defaults);
     expect(contents.some(content => content.includes('每个 <turn> 都必须带 pacing 属性'))).toBe(false);
+    // 旧链升级到 V38 冻结默认后整组换成 V39 问答版：协议含 stage_role 与四维 turn 属性，资料段带账本占位符，user 预填充收尾。
     expect(contents.some(content => content.includes('<stage_role>') && content.includes('function="daily_bond"'))).toBe(true);
     const contextSegment = contents[contents.length - 2];
     expect(contextSegment).toContain('$HOOKS_LEDGER');
@@ -678,6 +691,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     _set_SillyTavern_API_ACU({ chat: [{ _qrf_continuation: v26 }], chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat: vi.fn() } as any);
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
+    // 未改写的整组被旧链逐字迁到 V38 冻结默认，再由 V39 整组升级为当前默认。
     expect(loaded.settings.outlinePrompt).toEqual(buildDefaultContinuationOutlinePrompt_ACU());
 
     const customized = buildV38Envelope_ACU() as any;
@@ -704,6 +718,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
 
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
+    // 未改写的整组被旧链逐字迁到 V38 冻结默认，再由 V39 整组升级为当前默认。
     expect(loaded.settings.agentPrompts.arcArchitect).toEqual(buildDefaultContinuationAgentPrompts_ACU().arcArchitect);
   });
 
@@ -739,6 +754,8 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
 
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
+    // 年代学段插入位置稍有偏差，整组就到不了 V38 冻结默认，也就不会升级为当前默认。
+    // 迁移结果与当前默认组完全一致：插入位置也必须正确，而不只是“存在”。
     expect(loaded.settings.agentPrompts).toEqual(buildDefaultContinuationSettings_ACU().agentPrompts);
   });
 
@@ -799,6 +816,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const v34 = buildV38Envelope_ACU() as any;
     v34.settings.agentPrompts = buildV34ContinuationAgentPrompts_ACU();
     v34.settings.promptForceDefaultVersion = 'spv4.2-continuation-sql-prompts-v34';
+    // 判别：迁移前的 V34 默认排布问答仍描述「表格目录」，迁移后必须与当前默认组逐段一致。
     const before = String(v34.settings.agentPrompts.main.find((segment: any) =>
       String(segment.content).startsWith('我收到的上下文分三层：'),
     ).content);
@@ -808,6 +826,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
 
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
+    // 未改写的整组被旧链逐字迁到 V38 冻结默认，再由 V39 整组升级为当前默认。
     expect(loaded.settings.agentPrompts).toEqual(buildDefaultContinuationSettings_ACU().agentPrompts);
   });
 
@@ -837,6 +856,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
 
     expect(loaded.settings.promptForceDefaultVersion).toBe('spv5.1-continuation-upstream-qa-prompts-v39');
+    // dispatch 补齐链（派遣策略段只落一次）与 V34→V35 谱系必须逐字落到 V38 冻结默认，整组才会被 V39 升级为当前默认。
     expect(loaded.settings.agentPrompts).toEqual(buildDefaultContinuationSettings_ACU().agentPrompts);
   });
 
@@ -949,6 +969,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
       { id: 'c1', at: 1, kind: 'turn_completed', stageId: 'stage-1', nodeId: 'node-1', turnId: 'turn-1', messageIndex: 2 },
       { id: 'c2', at: 2, kind: 'turn_completed', stageId: 'stage-1', nodeId: 'node-1', turnId: 'turn-2', messageIndex: 4 },
     ];
+    // 退楼到只剩 3 层：下标 4 的确认楼层已不存在，游标必须跟着对话走。
     const chat: any[] = [{ _qrf_continuation: persisted }, {}, {}];
     _set_SillyTavern_API_ACU({ chat, chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat: vi.fn() } as any);
 
@@ -1058,6 +1079,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
 
     expect(restored!.activeTask!.status).toBe('paused');
     expect(restored!.activeTask!.pendingHostTurn).toBeNull();
+    // 持久化快照本身不被读取路径改写。
     expect(chat[0]._qrf_continuation.activeTask.pendingHostTurn.status).toBe('awaiting_generation');
   });
 
@@ -1085,6 +1107,7 @@ describe('FirstFloorContinuationStore_ACU', () => {
     };
     const migration = buildLegacyContinuationMigration_ACU(legacy);
 
+    // contextTurnCount 已随 V17 退役：旧值不再迁入新设置。
     expect(migration.settings).toMatchObject({ loopTags: '<tag>', loopDelaySeconds: 7, retryDelaySeconds: 4, totalDurationMinutes: 9, generationRetryLimit: 5 });
     expect(migration.settings).not.toHaveProperty('contextTurnCount');
     expect(migration.settings).not.toHaveProperty('quickReplyContent');

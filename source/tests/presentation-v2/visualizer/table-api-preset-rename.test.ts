@@ -1,3 +1,6 @@
+/**
+ * 表名改动随模板提交成功后才迁移表级 API 预设覆盖。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({

@@ -118,6 +118,7 @@ describe('S1 判别：逐栏写入与分栏视图（TT 六模块）', () => {
     const record = readAgentModuleFieldSnapshot_ACU(chat).records.hooks?.P1;
     expect(record?.status).toBe('complete');
     expect(record?.missingFields).toEqual([]);
+    // complete 也不投影领域数组：完整条目只由整条 writes 路径产生
     expect(readAgentModuleSnapshot_ACU(chat).hooks).toEqual([]);
   });
 
@@ -129,8 +130,9 @@ describe('S1 判别：逐栏写入与分栏视图（TT 六模块）', () => {
     await writeAgentModuleFields_ACU(chat, 4, { hooks: { P1: { summary: { value: 's' } } } });
     expect(readAgentModuleFieldSnapshot_ACU(chat).records.hooks?.P1?.status).toBe('partial');
 
-    chat.splice(1, 1);
+    chat.splice(1, 1); // 水位前删楼 → 基线指纹失配被拒
     expect(readAgentModuleSnapshot_ACU(chat).hooks).toEqual([]);
+    // 逐栏 delta 是未被删除楼层的本地物理内容，仍正常折叠
     expect(readAgentModuleFieldSnapshot_ACU(chat).records.hooks?.P1?.status).toBe('partial');
   });
 
@@ -141,6 +143,7 @@ describe('S1 判别：逐栏写入与分栏视图（TT 六模块）', () => {
     const before = JSON.stringify(chat[0][AGENT_MODULE_FIELD_ACU]);
 
     expect(await writeAgentModuleFields_ACU(chat, 0, { hooks: { P1: { summary: { value: 's' } } } })).toBe(false);
+    // legacy 全量未被替换为 schema-3 帧：原字段逐字不动，仍可正常折叠
     expect(JSON.stringify(chat[0][AGENT_MODULE_FIELD_ACU])).toBe(before);
     expect(readAgentModuleSnapshot_ACU(chat).hooks.map(item => item.id)).toEqual(['OLD']);
   });
@@ -161,6 +164,7 @@ describe('S1 判别：逐栏写入与分栏视图（TT 六模块）', () => {
 
     expect(await writeAgentModuleFields_ACU(chat, 0, { hooks: { P1: { summary: { value: 's' } } } })).toBe(false);
     expect(JSON.stringify(chat[0][AGENT_MODULE_FIELD_ACU])).toBe(before);
+    // 抢救机会未丧失：宽容路径仍可复活损坏快照
     expect(readAgentModuleSnapshot_ACU(chat).hooks.map(item => item.id)).toEqual(['SALVAGED']);
     expect(readAgentModuleSnapshotDiagnostics_ACU().salvaged).toBe(true);
   });

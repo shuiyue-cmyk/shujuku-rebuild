@@ -81,6 +81,7 @@ function currentVisualizerContextKey(): string {
 function buildLockDrafts(orderedKeys: string[], data: Record<string, any>): Record<string, VisualizerLockDraft> {
   const drafts: Record<string, VisualizerLockDraft> = {};
   orderedKeys.forEach(key => {
+    // 身份锁按载入快照的 content 解析为索引草稿。
     const locks = getTableLocksForSheet_ACU(key, data?.[key]?.content);
     drafts[key] = {
       rows: Array.from(locks.rows || []).map(Number).filter(Number.isFinite),
@@ -116,6 +117,8 @@ export function useVisualizerData() {
       if (!hasSheetData(data)) {
         await loadAllChatMessages_ACU();
         if (currentVisualizerContextKey() !== contextKey) return false;
+        // 冷打开（内存无表数据）：全量冷回放按统一预算让出事件循环，避免长聊天打开时主线程长冻结。
+        // 让出窗口内切聊/切表由紧随其后的 contextKey 校验拦截。
         const merged = await mergeAllIndependentTables_ACU({ yieldBudgetMs: COLD_REPLAY_YIELD_BUDGET_MS_ACU });
         if (currentVisualizerContextKey() !== contextKey) return false;
         if (hasSheetData(merged)) {
@@ -126,6 +129,8 @@ export function useVisualizerData() {
       }
 
       if (!hasSheetData(data)) {
+        // revision 在「数据已就绪」的时点读取：冷加载分支上面刚发布过合并结果，
+        // 此刻的令牌才代表草稿真正读到的那一版。
         visualizer.loadSnapshot({ mate: { type: 'chatSheets', version: 1 } }, [], contextKey, readVisualizerSourceRevision_ACU());
         visualizer.loadLockDrafts({});
         return true;

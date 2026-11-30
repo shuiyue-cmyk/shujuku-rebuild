@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/message-handler.test.ts
+ * 新消息处理核心逻辑 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -26,6 +30,7 @@ beforeEach(() => {
 });
 
 describe('evaluateNewMessageAction_ACU', () => {
+  // ═══ 跳过场景 ═══
   describe('skip 场景', () => {
     it('wasStoppedByUser 时跳过', () => {
       const result = evaluateNewMessageAction_ACU(
@@ -64,6 +69,7 @@ describe('evaluateNewMessageAction_ACU', () => {
     });
   });
 
+  // ═══ update_only 场景 ═══
   describe('update_only 场景', () => {
 
     it('已解析索引仍指向 AI 楼层时，不受随后追加用户楼层影响', () => {
@@ -122,6 +128,8 @@ describe('evaluateNewMessageAction_ACU', () => {
       expect(result).toMatchObject({ action: 'skip', skipReason: 'resolved_message_not_ai' });
     });
 
+    // 两条路径刻意不同口径（勿"统一"）：显式索引是调度层解析出的「本轮模型正文楼」，用窄档
+    // （narrator 不算模型正文）；无 intent 的历史路径保持「最后一条 AI 消息」语义，用宽档。
     it('末楼是 narrator 旁白：显式索引路径拒绝、无 intent 历史路径放行（刻意不对称）', () => {
       const narrator = { is_user: false, mes: '系统旁白', extra: { type: 'narrator' } };
 
@@ -143,6 +151,7 @@ describe('evaluateNewMessageAction_ACU', () => {
     });
   });
 
+  // ═══ optimize 场景 ═══
   describe('optimize 场景', () => {
     it('parallelMode 启用时返回 optimize_parallel', () => {
       const result = evaluateNewMessageAction_ACU(
@@ -173,6 +182,7 @@ describe('evaluateNewMessageAction_ACU', () => {
     });
   });
 
+  // ═══ 优先级验证 ═══
   describe('条件优先级', () => {
     it('wasStoppedByUser 优先于 isAutoUpdating', () => {
       const result = evaluateNewMessageAction_ACU(

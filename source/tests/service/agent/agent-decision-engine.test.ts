@@ -541,6 +541,7 @@ describe('runAgentDecisionForPlot_ACU', () => {
     expect(result.finalGenerationGreenlights.map(ref => ref.uid)).toEqual([1, 3]);
   });
 
+  // 移植上游 1.3.6：剧情推进要求完整决策——部分分片成功的选择会让失败分片那批书的条目继续关着、内容静默缺失
   it('要求完整决策时任一分片失败都拒绝返回部分选择', async () => {
     mockRefreshPlotAgentWorldbookSnapshot.mockResolvedValueOnce({
       active: true, selectionSignature: 'scope', createdAt: 1,
@@ -839,6 +840,7 @@ describe('runAgentDecisionForPlot_ACU', () => {
   });
 
   it('全分片失败回退记 warn 并注明已回退原逻辑，不记 error', async () => {
+    // warn 采集走常驻来源开关；本用例只关心 console.warn 出声，结束就收回自己那一格
     const { setWarnLogEnabledByDevOption_ACU } = await import('../../../src/shared/log-buffer');
     setWarnLogEnabledByDevOption_ACU(true);
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -955,8 +957,10 @@ describe('runAgentDecisionForPlot_ACU', () => {
 
     expect(result.active).toBe(true);
     const promptText = mockCallAIWithPreset.mock.calls[0][0].map((message: any) => String(message.content || '')).join('\n');
+    // 无元数据条目走兜底摘要（此前这条路径只收已有可用 Skill 元数据的条目，未 Skill 化的世界书会整批空候选）
     expect(promptText).toContain('无元数据地点');
     expect(promptText).toContain('关键词：酒馆');
+    // 非 Skillify 候选（禁用条目）仍被硬过滤
     expect(promptText).not.toContain('废弃条目');
     expect(result.finalGenerationGreenlights).toEqual([{ bookName: '剧情书', uid: 1, reason: '兜底候选' }]);
   });
@@ -989,6 +993,7 @@ describe('runAgentDecisionForPlot_ACU', () => {
           agentDecisionPromptSegments: [{ role: 'user', deletable: true, content: 'W={{agent.worldbookEntriesJson}}' }],
         },
       },
+      // 用户输入命中 uid 2 的关键词；uid 1 排在前面但无关，名额只有 1 个时必须留下 uid 2。
       userMessage: '去酒馆喝一杯',
       sharedContext: {},
       enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断', enabled: true, promptGroup: { messages: [] } }],
@@ -1010,6 +1015,7 @@ describe('runAgentDecisionForPlot_ACU', () => {
       enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断', enabled: true, promptGroup: { messages: [] } }],
     });
 
+    // 401 重试多少次都是同样失败，只发一次请求就回退
     expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
     expect(result.active).toBe(false);
   });
@@ -1096,6 +1102,7 @@ describe('runAgentDecisionForPlot_ACU', () => {
       signal: { aborted: true } as AbortSignal,
     });
 
+    // 用户已停止：只发一次，且回退原因保留 aborted 语义（不是 agent_request_error）
     expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ active: false, fallbackReason: 'agent_decision_shard_1_aborted' });
   });

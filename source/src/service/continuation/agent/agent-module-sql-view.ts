@@ -1,3 +1,33 @@
+/**
+ * service/continuation/agent/agent-module-sql-view.ts — 续写资料快照的 SQL 易失视图（TT）
+ *
+ * 把折叠后的楼层快照物化进独立 SqliteEngine 内存库：六个 id 键模块一模块一表，
+ * 条目 id 为主键，模块 revision 入 module_meta 表。行级 upsert/remove 与 revision
+ * 校验在 SQL 层完成，变更行经 module_changes 追踪后可导出为楼层 delta 形态。
+ *
+ * (module,id,field) 逐栏层（复算用）：field_records/field_values
+ * 物化折叠派生的分栏视图；applyFieldBatch 把一次逐栏提交接受的栏目写入作为单批次
+ * 复算——乐观锁、栏名白名单与状态推导（complete/partial/legacy_unknown）与折叠语义
+ * 同序；field_changes 追踪后由 exportDelta 追加导出 fieldUpserts。栏目值比较一律用
+ * 键序无关的规范化 JSON。TT 适配：分栏层只跟踪栏目写集，不做领域提升、不碰领域
+ * 表、不推进模块 revision（partial/complete 均不投影领域数组，完整条目只
+ * 由整条 writes 路径产生）；userRequirements 单例不进分栏矩阵。
+ *
+ * TT 适配（相对上游 0de0352）：
+ * - 仅覆盖六个 id 键模块（hooks/infoGap/constraints/storyArc/chronology/webRefs）；
+ *   userRequirements 字符串单例不进分栏矩阵、不经行视图写旁路（T5：全量替换走快照整写）。
+ *   单例数组与 revision.userRequirements 仍随基线进库/读回，保证快照往返完整，但
+ *   applyRowWrite 拒绝 userRequirements 与一切未知模块（越界 fail-closed）。
+ * - 基线标量按本地快照形状保存：settledThroughIndex / updatedAt / pendingFixes /
+ *   settledPrefixFingerprint（可选）。上游的 materialCompletion 在 TT 快照不存在，不处理。
+ * - 本视图只读复算：生产写一律走既有事务/SQL 链路（agent-transaction ViaSql 先 JSON
+ *   事务、再 SQL 行级复算；SQL 物化或执行失败 fail-closed 回退 JSON 结果，不静默产出
+ *   空资料）。exportDelta 仅供单测/诊断，绝不接入工作流与主循环的持久化路径。
+ *   分栏层同理：applyFieldBatch 只做提交前复算校验，持久化唯一形态仍是帧内
+ *   fieldUpserts delta（planAgentModuleFieldWrite 路径）。
+ * - 知识边界外资料不得经行视图泄漏进提示词：物化仅接受已知模块，未知模块的写与
+ *   导出一律拒绝/跳过；readSnapshot 只返回已知字段。
+ */
 
 import { SqliteEngine } from '../../../data/sqlite/sqlite-engine';
 import {
@@ -32,6 +62,7 @@ function cloneJson_ACU<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+/** 键序无关的 JSON 文本，用于比较栏目值是否真的变化。 */
 function canonicalJson_ACU(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson_ACU).join(',')}]`;
   if (!value || typeof value !== 'object') return JSON.stringify(value);
@@ -52,6 +83,14 @@ function moduleTable_ACU(module: AgentWritableModule_ACU): string {
   return `${MODULE_TABLE_PREFIX_ACU}${module}`;
 }
 
+/* ═══════════════ 物化/释放结构计数（仅测试打开） ═══════════════
+ *
+ * 逐栏提交要求「同一次提交内只物化一次视图、批末做一次完整复算」。
+ * 测试按以下口径记录物化和释放次数：
+ *   materializations：new SqliteEngine + init + 建 schema + 全条目装载的次数
+ *   disposed：对应释放次数（物化失败路径也计入，与旧实现的 dispose 时机一致）
+ * 计数默认关闭（生产路径只有一次布尔判断），仅 __reset…ForTests 打开。
+ */
 interface AgentModuleSqlViewCounters_ACU {
   materializations: number;
   disposed: number;
@@ -60,16 +99,19 @@ interface AgentModuleSqlViewCounters_ACU {
 const sqlViewCounters_ACU: AgentModuleSqlViewCounters_ACU = { materializations: 0, disposed: 0 };
 let sqlViewCountersEnabled_ACU = false;
 
+/** 仅供测试：打开计数并清零。 */
 export function __resetAgentModuleSqlViewCountersForTests_ACU(): void {
   sqlViewCounters_ACU.materializations = 0;
   sqlViewCounters_ACU.disposed = 0;
   sqlViewCountersEnabled_ACU = true;
 }
 
+/** 仅供测试：读取计数快照。 */
 export function __readAgentModuleSqlViewCountersForTests_ACU(): AgentModuleSqlViewCounters_ACU {
   return { ...sqlViewCounters_ACU };
 }
 
+/** SQL 视图层结构化失败：消息含模块与期望/实际 revision，供 fail-closed 诊断。 */
 export class AgentModuleSqlViewError_ACU extends Error {
   readonly module?: string;
   readonly expected?: number;
@@ -83,29 +125,49 @@ export class AgentModuleSqlViewError_ACU extends Error {
   }
 }
 
+/** 一次行级写：按 id upsert/remove；expectedRevision 是模块 revision 乐观锁期望值。 */
 export interface AgentModuleSqlRowWrite_ACU {
   module: AgentWritableModule_ACU;
   upserts?: readonly unknown[];
   removedIds?: readonly string[];
+  /** 模块当前 revision 的乐观锁期望值；不匹配即在 SQL 层拒绝。 */
   expectedRevision: number;
 }
 
+/**
+ * 一次逐栏提交批次（复算用）。
+ * 与折叠语义同序复算：栏目写入落分栏层，再按 required 矩阵推导 complete/partial。
+ * 一批一次乐观锁；分栏层不碰领域表、不推进模块 revision。
+ */
 export interface AgentModuleSqlFieldBatch_ACU {
   module: AgentWritableModule_ACU;
   expectedRevision: number;
+  /** 写进栏目与记录的时间戳。 */
   updatedAt: number;
+  /** 接受的逐栏写入：ID → 栏目 → 写入值。 */
   fieldWrites?: Record<string, Record<string, AgentModuleFieldWrite_ACU>>;
+  /** 丢弃的 partial 草稿 ID；无栏目草稿删除即空操作。 */
   discardPartialIds?: readonly string[];
 }
 
 export interface AgentModuleSqlView_ACU {
   readonly engine: SqliteEngine;
+  /** 是否有尚未导出的变更行（含逐栏变更）。 */
   hasChanges(): boolean;
+  /** 行写并推进模块 revision；冲突或非法输入抛 AgentModuleSqlViewError_ACU。 */
   applyRowWrite(input: AgentModuleSqlRowWrite_ACU): number;
+  /** 逐栏提交批次复算：一批一次乐观锁；非法输入抛 AgentModuleSqlViewError_ACU。 */
   applyFieldBatch(input: AgentModuleSqlFieldBatch_ACU): number;
+  /**
+   * 导出变更行为楼层 delta 输入形态（含逐栏 fieldUpserts）；导出后清空变更追踪。
+   * 仅供单测/诊断：生产持久化绝不经此旁路，一律走既有事务/SQL 链路。
+   */
   exportDelta(): Pick<AgentModuleFloorDelta_ACU, 'writes' | 'removedIds' | 'revisions' | 'fieldUpserts'>;
+  /** 从库读回完整快照（标量字段沿用物化时的基线值）。 */
   readSnapshot(): AgentModuleSnapshot_ACU;
+  /** 读单条分栏记录（partial 的缺栏按模型必填栏推导）；不存在返回 null。 */
   readFieldRecord(module: AgentWritableModule_ACU, id: string): AgentModuleFieldRecord_ACU | null;
+  /** 读全部（或单模块）partial 草稿记录。 */
   readPartialRecords(module?: AgentWritableModule_ACU): AgentModuleFieldRecord_ACU[];
   dispose(): void;
 }
@@ -168,6 +230,11 @@ function recomputeFieldStatus_ACU(module: AgentWritableModule_ACU, fields: Map<s
   return matrix.required.every(field => fields.has(field)) ? 'complete' : 'partial';
 }
 
+/**
+ * 物化分栏视图：提供折叠派生视图（fields）时按原样装载；未提供时只播种空视图
+ * （领域条目不自动播种为 legacy_unknown——legacy_unknown 只由折叠派生，
+ * SQL 视图不自创血统）。栏目 revision 沿用装载值。
+ */
 function loadFieldView_ACU(engine: SqliteEngine, fields: AgentModuleFieldSnapshot_ACU | undefined): void {
   if (!fields) return;
   for (const module of AGENT_WRITABLE_MODULES_ACU) {
@@ -288,7 +355,7 @@ function applyRowWrite_ACU(engine: SqliteEngine, input: AgentModuleSqlRowWrite_A
     engine.run('COMMIT');
     return next;
   } catch (error) {
-    try { engine.run('ROLLBACK'); } catch {  }
+    try { engine.run('ROLLBACK'); } catch { /* 引擎自身已失败，保留原始错误向上抛 */ }
     throw error;
   }
 }
@@ -298,6 +365,12 @@ interface ChangeState_ACU {
   payload: string | null;
 }
 
+/**
+ * 逐栏批次复算（提交前校验用）。
+ * 只写分栏层：乐观锁先行；未知栏目/非法 id/空批次抛错；值未变的栏目不推进栏目
+ * revision；unset 撤销不存在的栏目即空操作；丢弃无栏目的草稿即空操作。
+ * 不碰领域表、不推进模块 revision——生产持久化仍走帧内 fieldUpserts delta。
+ */
 function applyFieldBatch_ACU(engine: SqliteEngine, input: AgentModuleSqlFieldBatch_ACU): number {
   if (!isWritableModule_ACU(input.module)) {
     throw new AgentModuleSqlViewError_ACU(`未知资料模块: ${String((input as { module?: unknown }).module)}`);
@@ -385,7 +458,7 @@ function applyFieldBatch_ACU(engine: SqliteEngine, input: AgentModuleSqlFieldBat
     engine.run('COMMIT');
     return current;
   } catch (error) {
-    try { engine.run('ROLLBACK'); } catch {  }
+    try { engine.run('ROLLBACK'); } catch { /* 引擎自身已失败，保留原始错误向上抛 */ }
     throw error;
   }
 }
@@ -428,6 +501,7 @@ function exportDelta_ACU(engine: SqliteEngine): Pick<AgentModuleFloorDelta_ACU, 
   return delta;
 }
 
+/** 逐栏变更导出：同一 (module,id,field) 多次变更只导出最终状态；已删除的栏目导出 unset。 */
 function exportFieldUpserts_ACU(engine: SqliteEngine): AgentModuleFieldUpserts_ACU | undefined {
   const rows = engine.query(`SELECT module, id, field FROM ${FIELD_CHANGES_TABLE_ACU} ORDER BY seq`).values;
   const seen = new Map<string, { module: string; id: string; field: string }>();
@@ -484,6 +558,11 @@ function readSnapshot_ACU(engine: SqliteEngine): AgentModuleSnapshot_ACU {
   return snapshot;
 }
 
+/**
+ * 把折叠后的快照物化进独立内存库并返回行级视图。
+ * 引擎初始化、建表或条目装载失败抛结构化错误；调用方负责 fail-closed 回退 JSON 校验链。
+ * 第二参兼容两种形态：分栏快照（复算播种）或复用引擎（旧调用）；第三参为引擎。
+ */
 export async function materializeAgentModuleSqlView_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   fieldsOrEngine?: AgentModuleFieldSnapshot_ACU | SqliteEngine,

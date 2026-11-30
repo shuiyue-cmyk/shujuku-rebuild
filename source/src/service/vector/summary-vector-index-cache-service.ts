@@ -31,21 +31,46 @@ export interface SummaryVectorIndexCachePreloadResult_ACU {
     chatStateCleared?: boolean;
 }
 
+/** 返回 false 表示至少一个缓存未清干净（两个 helper 以返回值报失败，不抛错）。 */
 export async function clearAllSummaryVectorIndexCaches_ACU(): Promise<boolean> {
     const [tempCacheCleared, hotCacheCleared] = await Promise.all([
         clearVectorIndexTempCache_ACU(),
         clearSummaryVectorHotCache_ACU(),
     ]);
+    // 严格取 true：两个 helper 的契约是 Promise<boolean>；若写成 `!== false`，
+    // 未来误引入一个 Promise<void> 的 helper（undefined）会被静默当成清理成功（fail-open）。
     return tempCacheCleared === true && hotCacheCleared === true;
 }
 
 export interface ClearAllSummaryVectorIndexFlushQueuesResult_ACU {
+    /** 严格删除成功的其它 scope 残留任务数（当前 scope 的墓碑不计入）。 */
     clearedCount: number;
+    /** 当前 scope 是否已按墓碑协议失效。 */
     currentScopeInvalidated: boolean;
+    /** 任一步骤未能确认完成（未清干净）；调用方必须据此提示重试，不得报成功。 */
     failed: boolean;
+    /**
+     * 未清干净/未处理的原因（供 UI 如实措辞，禁止一律说成"存储不可用"）：
+     * - `no_current_scope`：没加载聊天或找不到纪要表 ⇒ 当前 scope 无法解析，
+     *   按协议不删任何记录（墓碑都写不出来，删了等于放行在飞 runner 复活数据）；
+     *   用户打开聊天后再点即可生效。
+     * - `tombstone_failed`：墓碑写入失败 ⇒ 同样放弃删除。
+     * - `list_failed` / `delete_failed` / `residual_left`：存储层问题或仍有残留。
+     */
     reason?: 'no_current_scope' | 'tombstone_failed' | 'list_failed' | 'delete_failed' | 'residual_left';
 }
 
+/**
+ * 用户显式「清空临时缓存」时一并处理归档队列（flushTasks object store）。
+ *
+ * 协议顺序不可交换：
+ * 1. 先用既有墓碑协议失效**当前 scope**（带单调 generation），使在飞 runner 在发布前
+ *    的代次校验必然失败，无法复活当前 scope 的数据；
+ * 2. 再全量列出并逐条**严格删除**其它 scope 的记录（delete 复读校验，false 即未清干净）；
+ * 3. 当前 scope 的墓碑记录必须保留——删掉它等于放行在飞 runner 复活数据。
+ *
+ * 任何一步失败都不抛给 UI 吞掉，一律在返回值里 `failed: true` 如实上报。
+ */
 export async function clearAllSummaryVectorIndexFlushQueues_ACU(): Promise<ClearAllSummaryVectorIndexFlushQueuesResult_ACU> {
     const sourceTableKey = String(findSummaryTable_ACU()?.summaryKey || '').trim();
     const isolationKey = String(getCurrentIsolationKey_ACU() ?? '');
@@ -54,6 +79,8 @@ export async function clearAllSummaryVectorIndexFlushQueues_ACU(): Promise<Clear
         currentScopeKey = resolveCurrentSummaryVectorFlushScope_ACU({ isolationKey, sourceTableKey }).scopeKey;
         await clearSummaryVectorIndexFlushQueueForCurrentScope_ACU({ isolationKey, sourceTableKey });
     } catch (error) {
+        // 墓碑没写成就不能删：删了等于放行在飞 runner 复活当前 scope 的数据。
+        // 区分"没有当前 scope"与"存储故障"：前者不是存储不可用，重试也不会变好。
         const reason = findSummaryTable_ACU() == null ? 'no_current_scope' : 'tombstone_failed';
         logWarn_ACU(
             `[交火向量索引] 清空归档队列：当前 scope 失效墓碑写入失败（${reason}），已放弃删除残留任务。`,
@@ -64,6 +91,8 @@ export async function clearAllSummaryVectorIndexFlushQueues_ACU(): Promise<Clear
 
     let tasks: Awaited<ReturnType<typeof listSummaryVectorFlushTasks_ACU>> = [];
     try {
+        // 不带 scope 全量列出：scope 过滤对 legacy 空 isolationKey 任务不成立，
+        // 过滤后列出会把这类残留永久藏在 IndexedDB 里。
         tasks = await listSummaryVectorFlushTasks_ACU();
     } catch (error) {
         logWarn_ACU('[交火向量索引] 清空归档队列：列出残留任务失败。', error);
@@ -73,7 +102,9 @@ export async function clearAllSummaryVectorIndexFlushQueues_ACU(): Promise<Clear
     let clearedCount = 0;
     let deleteFailed = false;
     for (const task of tasks) {
+        // 当前 scope 的墓碑必须留下：删掉它等于放行在飞 runner 复活当前 scope 的数据。
         if (task.scopeKey === currentScopeKey) continue;
+        // 严格取 true：delete 的 false 通道表示任务可能残留（后继 replay 会复活已删数据）。
         if ((await deleteSummaryVectorFlushTask_ACU(task.scopeKey)) === true) {
             clearedCount += 1;
             continue;
@@ -82,6 +113,9 @@ export async function clearAllSummaryVectorIndexFlushQueues_ACU(): Promise<Clear
         logWarn_ACU(`[交火向量索引] 清空归档队列：残留任务删除失败：scope=${task.scopeKey}`);
     }
 
+    // 清扫后再列一次做**复读校验**：list 自身把异常兜成 []（hot-cache 层既有契约），
+    // 一次"列出为空"不足以证明真的清干净；这里以"除当前 scope 墓碑外仍有残留"为准，
+    // 同时覆盖清扫期间并发重建任务的情况。
     let residual = 0;
     let residualUnknown = false;
     try {
@@ -148,12 +182,17 @@ async function clearLatestSummaryVectorIndexStateUnderScopeLock_ACU(
         sourceTableKey: params.sourceTableKey,
     });
     return runSummaryVectorIndexArchiveScopeMutationExclusive_ACU(flushScope.scopeKey, async () => {
+        // 先持久化失效墓碑，再删除聊天 pointer。该临界区与归档 publish 共用 scope lock，
+        // 因此 tombstone 不会在 generation 校验和 durable save 之间插入。
         const flushTaskCountCleared = await clearSummaryVectorIndexFlushQueueForCurrentScopeUnlocked_ACU(flushScope);
         const chatStateCleared = await clearSummaryVectorIndexLayerFromChat_ACU({
             messageIndex: params.messageIndex,
             isolationKey: params.isolationKey,
             indexId: params.indexId,
         });
+        // 两个 helper 现已把失败降级为返回值（不再抛错）；同时保留 allSettled 的隔离能力
+        // （helper 未来若抛错仍应被隔离成「未清干净」而不是打穿上层）。两种失败形态都要认，
+        // 否则光看 rejected 会让告警分支与 cacheCleared 恒为真，等于静默吞掉清理失败。
         const cacheResults = await Promise.allSettled([
             deleteVectorIndexCacheByIndex_ACU(params.indexId),
             deleteSummaryVectorHotCacheByIndex_ACU(params.indexId),

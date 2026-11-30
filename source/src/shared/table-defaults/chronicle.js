@@ -1,3 +1,6 @@
+/**
+ * 纪要表 — 默认表定义
+ */
 export const chronicleSheet = {
   uid: "sheet_3NoMc1wI",
   name: "纪要表",

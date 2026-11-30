@@ -1,3 +1,13 @@
+/**
+ * tests/service/runtime/helpers-data-merge-source-inventory.test.ts
+ *
+ * 修复二：源带行表清单（sourceInventory）与错字段宽容收集。
+ * - legacy 合并在每个原始读取点、任何过滤之前登记"源里带真实行的表"（sheetKey → 规范名），
+ *   delta 槽登记增量 key（名留空）；consumeLastMergeSourceInventory_ACU 读取并清空。
+ * - 迁移保险闸消费该清单（见 storage-v2-migration.test.ts），与合并读取严格同源。
+ * - 错字段宽容收集：总结表落进 Data 字段 / 标准表落进 SummaryData 字段时，带真实行的表
+ *   仍按 first-write-wins 收取并记 warning；无行的错字段表维持跳过。
+ */
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../src/shared/env', () => ({
@@ -129,7 +139,7 @@ function sheet(name: string, content: unknown[][]): any {
 describe('源带行表清单登记与消费', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    consumeLastMergeSourceInventory_ACU();
+    consumeLastMergeSourceInventory_ACU(); // 清残留
   });
 
   it('隔离槽/顶层 legacy 源的带行表与 delta 槽增量 key 全部登记；无行表不登记；consume 后清空', async () => {
@@ -169,8 +179,9 @@ describe('源带行表清单登记与消费', () => {
     expect(inventory.has('sheet_top')).toBe(true);
     expect(inventory.has('sheet_std')).toBe(true);
     expect(inventory.has('sheet_sum')).toBe(true);
-    expect(inventory.has('sheet_empty')).toBe(false);
+    expect(inventory.has('sheet_empty')).toBe(false); // 无真实行不登记
 
+    // consume 语义：读取后清空
     expect(consumeLastMergeSourceInventory_ACU().size).toBe(0);
   });
 

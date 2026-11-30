@@ -1,3 +1,9 @@
+/**
+ * presentation/bootstrap/api-registry.ts — AutoCardUpdaterAPI 对外 API 注册
+ *
+ * 从 src/core/03_runtime_api.js 整体迁移，按领域拆分为 9 个分组文件。
+ * 本文件负责：import 所有分组 → 合并方法 → 挂载到全局对象。
+ */
 
 import { topLevelWindow_ACU } from '../../shared/env';
 import { logWarn_ACU } from '../../shared/utils';
@@ -15,9 +21,11 @@ import { createAgentWorldbookApi } from './api-groups/agent-worldbook-api';
 import { createSqlApi, installRuntimeGatedSqlReadApi_ACU } from './api-groups/sql-api';
 import { createPerformanceDiagnosticsApi } from './api-groups/performance-diagnostics-api';
 
+// --- 共享状态（回调数组） ---
 const tableUpdateCallbacks: Function[] = [];
 const tableFillStartCallbacks: Function[] = [];
 
+// --- 共享上下文（延迟引用，解决 this 互调） ---
 let apiRef: any = null;
 const ctx: ApiGroupContext = {
     tableUpdateCallbacks,
@@ -27,6 +35,10 @@ const ctx: ApiGroupContext = {
 
 const sqlApi = createSqlApi(ctx);
 
+// --- 组装所有领域 API ---
+// 逐键合并并检测重名：保持 Object.assign「后注册者胜出」的既有语义，
+// 但对重复键打 warn 指明被覆盖方，避免静默覆盖（openVisualizer 曾在
+// data-admin-api 与 settings-config-api 中重复定义，现只保留 settings-config 一份）。
 const apiGroupEntries: Array<{ name: string; methods: Record<string, Function> }> = [
     { name: 'callback', methods: createCallbackApi(ctx) },
     { name: 'core-data', methods: createCoreDataApi(ctx) },
@@ -53,8 +65,12 @@ for (const { name, methods } of apiGroupEntries) {
     }
 }
 
+// SQL 同步读取只能在 SQLite runtime 完整发布后对外可见。
+// getter 会在聊天切换/重载窗口自动隐藏，避免第三方脚本把“函数存在”误判为“运行时可查询”。
 installRuntimeGatedSqlReadApi_ACU(api, sqlApi);
 
+// 将最终组装的 api 赋给 apiRef，使 ctx.getApi() 返回完整对象
 apiRef = api;
 
+// --- 挂载到全局 ---
 (topLevelWindow_ACU as any).AutoCardUpdaterAPI = api;

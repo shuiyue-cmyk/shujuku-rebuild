@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/template-vars/seed-condition.test.ts
+ * Seed 关键词表达式求值 + 统一条件表达式求值 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../../../src/shared/utils', () => ({
@@ -44,6 +48,9 @@ vi.mock('../../../../src/service/runtime/template-vars/sql-query-var', () => ({
 
 import { evaluateSeedExpression_ACU, evaluateCondExpression_ACU } from '../../../../src/service/runtime/template-vars/seed-condition';
 
+// ═══════════════════════════════════════════════════════════════
+// evaluateSeedExpression_ACU
+// ═══════════════════════════════════════════════════════════════
 describe('evaluateSeedExpression_ACU', () => {
   const content = '勇者拔出了铁剑，向恶龙发起了战斗';
   it('或逻辑（逗号分隔）', () => {
@@ -73,6 +80,9 @@ describe('evaluateSeedExpression_ACU', () => {
   });
 });
 
+// ═══════════════════════════════════════════════════════════════
+// evaluateCondExpression_ACU
+// ═══════════════════════════════════════════════════════════════
 describe('evaluateCondExpression_ACU', () => {
   const context = {
     seedContent: '勇者拔出了铁剑，向恶龙发起了战斗',
@@ -86,6 +96,7 @@ describe('evaluateCondExpression_ACU', () => {
     expect(evaluateCondExpression_ACU('战斗', context)).toBe(true);
   });
 
+  // ═══ db: 前缀 ═══
   describe('db: 前缀', () => {
 
     it('db: 包含复杂括号的 ORM 表达式', async () => {
@@ -105,6 +116,7 @@ describe('evaluateCondExpression_ACU', () => {
     });
   });
 
+  // ═══ max: 前缀 ═══
   describe('max: 前缀', () => {
 
     it('max: 变量不存在时返回 false', async () => {
@@ -114,6 +126,7 @@ describe('evaluateCondExpression_ACU', () => {
     });
   });
 
+  // ═══ min: 前缀 ═══
   describe('min: 前缀', () => {
 
     it('min: 变量不存在时返回 false', async () => {
@@ -123,13 +136,16 @@ describe('evaluateCondExpression_ACU', () => {
     });
   });
 
+  // ═══ !random: 和 !calc: 取反 ═══
   describe('random:/calc: 取反', () => {
 
     it('!calc: 取反（原条件为 true）', () => {
+      // total=15, 15 > 10 = true, 取反 = false
       expect(evaluateCondExpression_ACU('!calc:total > 10', context)).toBe(false);
     });
   });
 
+  // ═══ 混合组合 ═══
   describe('db/sql 与其他前缀混合组合', () => {
 
     it('db: 与 seed: 组合（AND，db 为 false）', async () => {
@@ -141,6 +157,7 @@ describe('evaluateCondExpression_ACU', () => {
     it('sql: 与 random: 组合（OR）', async () => {
       const { evaluateSqlCondition } = await import('../../../../src/service/runtime/template-vars/sql-query-var');
       vi.mocked(evaluateSqlCondition).mockReturnValue(false);
+      // sql: false, random:dice > 3 = true → false OR true = true
       expect(evaluateCondExpression_ACU('sql:SELECT 1 WHERE 1=0, random:dice > 3', context)).toBe(true);
     });
 
@@ -148,6 +165,7 @@ describe('evaluateCondExpression_ACU', () => {
       const { getMaxVariable_ACU, getMinVariable_ACU } = await import('../../../../src/service/runtime/template-vars/var-store-and-tags');
       vi.mocked(getMaxVariable_ACU).mockReturnValue(100);
       vi.mocked(getMinVariable_ACU).mockReturnValue(10);
+      // max:hp > 50 = true, min:hp < 50 = true → true AND true = true
       expect(evaluateCondExpression_ACU('max:hp > 50 & min:hp < 50', context)).toBe(true);
     });
   });

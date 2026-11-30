@@ -1,3 +1,8 @@
+/**
+ * service/runtime/plot-runtime/plot-history-preset.ts
+ * 剧情推进 — 预设加载/迁移 + 历史记录读写
+ * 从 helpers-plot-runtime.ts 拆出（L1024-L1400）
+ */
 import {
   _set_currentPlotTaskEditorId_ACU
 } from '../../plot/plot-state';
@@ -46,6 +51,9 @@ import {
 } from '../../plot/plot-logic';
 import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plot-message-markers';
 
+  /**
+   * 加载上次使用的预设到全局设置，并清除当前角色卡上冲突的陈旧设置。
+   */
   export async function loadPresetAndCleanCharacterData_ACU() {
     const plotSettings = settings_ACU.plotSettings;
     if (!plotSettings) return;
@@ -152,6 +160,14 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
     logDebug_ACU('[剧情推进] Current chat is inheriting the active global plot preset state.');
   }
 
+  // ═══ 历史记录读写 ═══
+  // 身份契约：_qrf_plot_round_id 是推进结果附着到用户楼层后的稳定身份，
+  // 仅供保存侧定位与失败重试使用；输入/最终消息哈希只用于首次认领。
+  //
+  // 注意：历史检索锚点不使用 roundId。本轮 roundId 在任务全部完成后才生成，
+  // 而历史读取发生在任务开始前，此时无 roundId 可用。锚点的职责是定位
+  // “当前用户层”，策略1 下由运行时待处理哈希标记（plot-message-markers）提供，策略2 / hook 下
+  // 当前层尚未入 chat，因此无需锚点。
 
   function findPlotHistoryAnchorIndex_ACU(chat: any[], options: any = {}) {
     if (!Array.isArray(chat) || chat.length === 0) return -1;
@@ -192,6 +208,9 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       return anchorIndex - 1;
     }
 
+    // 调用方明确给了锚点却匹配不上（如 swipe/重试：pending 标记已被消费、
+    // mes 已被 finalMessage 覆盖）。此时末条带 plot 的用户层就是“当前层”，
+    // 不能当作上一轮返回，否则会自读。
     const lastIndex = chat.length - 1;
     const lastMessage = chat[lastIndex];
     if (lastMessage?.is_user && lastMessage.qrf_plot) {
@@ -217,6 +236,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       return '';
     }
 
+    // 如果指定了 taskId，优先从新结构 qrf_plot_tasks 中按任务维度读取
     const targetTaskId = String(options?.taskId || '').trim();
     if (targetTaskId) {
       for (let i = upperBound; i >= 0; i--) {
@@ -233,6 +253,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
           }
         }
       }
+      // 任务级新结构未找到，回退到旧结构
       logDebug_ACU(`[剧情推进] [Plot] 任务 "${targetTaskId}" 在 qrf_plot_tasks 中未找到，回退到旧 qrf_plot 结构。`);
     }
 
@@ -293,12 +314,32 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
     return '';
   }
 
+  /**
+   * Plot 保存结果（如实表达已完成动作，而非“已安排一个回调”）。
+   *
+   * 语义边界（重要）：
+   * - `committed` 仅代表“已写入目标消息字段，且已请求宿主保存且未抛错”。
+   *   宿主 `saveChat()` 不提供真实落盘确认，因此本状态不代表文件已写入磁盘。
+   * - `deferred` 代表目标消息尚未出现在聊天数组中，已转入受管延迟提交（轮询），
+   *   调用方不需要也不应该等待其最终结果（见 P2 时序约束）。
+   * - `superseded` 代表本轮 pending 已被更新一轮或聊天切换取代，放弃本轮写入。
+   * - `failed` 代表本轮内容未提交；pending 保留，供下一轮入口 flush 重试。
+   */
   export type PlotSaveOutcome_ACU =
     | { status: 'committed'; targetIndex: number }
     | { status: 'deferred'; reason: 'target_not_found_yet' }
     | { status: 'superseded'; reason: 'newer_round_pending' | 'chat_changed' }
     | { status: 'failed'; reason: 'host_save_failed' | 'empty_content'; error?: unknown };
 
+  /**
+   * 将 plot 附加到对应的用户消息上，并显式请求一次宿主保存。
+   * roundId 是稳定身份；两类内容哈希仅用于首次认领宿主刚创建的用户楼层。
+   *
+   * 执行语义：
+   * - 入口先做一次同步查找；命中则立即写入并提交，`await` 具备真实语义（策略 1 主路径）。
+   * - 未命中则转入受管延迟提交（轮询），立即返回 `deferred`，不阻塞调用方
+   *   （策略 2 下目标消息要等宿主 Generate 后续步骤才入数组）。
+   */
   export async function savePlotToLatestMessage_ACU(
     force = false,
     options: { syncOnly?: boolean } = {},
@@ -308,6 +349,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
     logDebug_ACU('[剧情推进] [Plot] planningGuard_ACU.ignoreNextGenerationEndedCount:', planningGuard_ACU.ignoreNextGenerationEndedCount);
     logDebug_ACU('[剧情推进] [Plot] tempPlotToSave_ACU:', tempPlotToSave_ACU ? (typeof tempPlotToSave_ACU === 'string' ? `长度=${tempPlotToSave_ACU.length}` : `content长度=${tempPlotToSave_ACU.content?.length}, hash=${tempPlotToSave_ACU.userInputHash}`) : '(空)');
 
+    // GENERATION_ENDED 驱动的调用仍保留门控；force=true 的推进内调用跳过门控。
     if (!force && planningGuard_ACU.inProgress) {
       logDebug_ACU('[剧情推进] [Plot] Planning in progress, ignoring GENERATION_ENDED.');
       return { status: 'deferred', reason: 'target_not_found_yet' };
@@ -323,6 +365,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       return { status: 'deferred', reason: 'target_not_found_yet' };
     }
 
+    // ── P1: 本轮 pending 快照化（对象引用防旧回调 + roundId 持久化身份）──
     const roundRef = tempPlotToSave_ACU;
     const roundChatId = typeof roundRef === 'object' && roundRef !== null
       ? String((roundRef as any).chatId || currentChatFileIdentifier_ACU || '')
@@ -390,6 +433,9 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       return { status: 'failed', reason: 'empty_content' };
     }
 
+    // tryFindTarget 内部策略：
+    // - 新格式：roundId 命中 > 策略1 标记 > 按最终/原始文本哈希首次认领。
+    // - 无 roundId 的旧格式：完整保留原哈希/尾部回退语义。
     const tryFindTarget = () => {
       const chat = getChatArray_ACU();
       if (!chat || chat.length === 0) {
@@ -405,6 +451,9 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
           }
         }
 
+        // 策略1 标记认领：要求未被其他轮次认领，且尚未附着 plot。
+        // 失败重试无需依赖本分支（已写入 roundId，由上一分支精确命中），
+        // 因此这里可以安全地拒绝覆盖任何已有 plot 的楼层：宁可不写，也不错层。
         for (let i = chat.length - 1; i >= 0; i--) {
           const msg = chat[i];
           if (msg?.is_user && !msg._qrf_plot_round_id && !msg.qrf_plot && getPlotPendingHash_ACU(msg) === userInputHash) {
@@ -414,6 +463,8 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
           }
         }
 
+        // 策略2 首次认领：宿主已把 finalMessage 写入 msg.mes，因此同时接受
+        // 最终注入文本哈希与用户原文哈希；只认未认领、未附着 plot 的用户层。
         for (let i = chat.length - 1; i >= 0; i--) {
           const msg = chat[i];
           if (!msg?.is_user || msg._qrf_plot_round_id || msg.qrf_plot) continue;
@@ -427,6 +478,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       }
 
       if (userInputHash) {
+        // 旧对象格式：保留标记身份优先与文本哈希回退。
         for (let i = chat.length - 1; i >= 0; i--) {
           const msg = chat[i];
           if (msg && msg.is_user && getPlotPendingHash_ACU(msg) === userInputHash) {
@@ -434,6 +486,8 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
             return { msg, index: i };
           }
         }
+        // 阶段2：无标记（策略2）时按文本哈希精确匹配，仅接受未写入过的消息，
+        // 避免把同一文本的旧楼层当作目标。
         for (let i = chat.length - 1; i >= 0; i--) {
           const msg = chat[i];
           if (msg && msg.is_user && !msg.qrf_plot && hashUserInput_ACU(msg.mes || '') === userInputHash) {
@@ -442,6 +496,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
           }
         }
       } else {
+        // 无 hash：仅旧字符串格式走回退（最近一条 is_user 且无 qrf_plot）
         for (let i = chat.length - 1; i >= 0; i--) {
           const msg = chat[i];
           if (msg && msg.is_user && !msg.qrf_plot) {
@@ -454,6 +509,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       return null;
     };
 
+    // ── P3: 写入并提交（立即 / 延迟共用）──
     const writeAndCommit = async (found: { msg: any; index: number }): Promise<PlotSaveOutcome_ACU> => {
       const scopeOutcomeBeforeWrite = supersedeIfRoundScopeChanged_ACU();
       if (scopeOutcomeBeforeWrite) return scopeOutcomeBeforeWrite;
@@ -465,6 +521,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       const currentPresetName = getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal: true });
       target.qrf_plot_preset = currentPresetName;
 
+      // 同时写入任务级结果映射 qrf_plot_tasks（使用本轮快照，不重读全局）
       if (Array.isArray(taskResults) && taskResults.length > 0) {
         if (!target.qrf_plot_tasks || typeof target.qrf_plot_tasks !== 'object') {
           target.qrf_plot_tasks = {};
@@ -478,6 +535,8 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
 
       logDebug_ACU('[剧情推进] [Plot] ✓ Plot数据已精确附加到目标用户消息，长度:', plotContent.length, '，预设:', currentPresetName || '(默认预设)');
 
+      // 显式请求宿主保存；失败保留 pending、标记与内存字段，不向上游抛错（D-5）。
+      // 标记只有在宿主保存成功后才删除，否则下一轮 flush 无法重新定位目标（失败重试契约）。
       try {
         await saveChatToHostStrict_ACU();
       } catch (error) {
@@ -485,8 +544,10 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
         return { status: 'failed', reason: 'host_save_failed', error };
       }
 
+      // P5-T5.1: 标记在宿主保存成功后才删除（身份已消费）
       clearPlotPendingHash_ACU(target);
 
+      // 仅当全局 pending 仍是本轮同一对象时才清空
       if (tempPlotToSave_ACU === roundRef) {
         _set_tempPlotToSave_ACU(null);
       } else {
@@ -496,12 +557,15 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       return { status: 'committed', targetIndex: found.index };
     };
 
+    // ── P2-T2.1: 入口先做一次同步查找，命中走立即提交 ──
     const immediate = tryFindTarget();
     if (immediate) {
       return await writeAndCommit(immediate);
     }
 
+    // ── 延迟提交（策略 2：目标消息待宿主加入）──
     if (options.syncOnly) {
+      // flush 场景：只做同步查找 + 写入 + 提交，不注册定时器（P4）
       logDebug_ACU('[剧情推进] [Plot] syncOnly 模式：未同步命中，直接返回 deferred，不启动轮询');
       return { status: 'deferred', reason: 'target_not_found_yet' };
     }
@@ -515,6 +579,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       if (delayedFinished) return;
       pollAttempts++;
 
+      // 被更新轮次取代 → 终止本轮
       const scopeOutcome = supersedeIfRoundScopeChanged_ACU();
       if (scopeOutcome) {
         delayedFinished = true;
@@ -525,6 +590,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
         delayedFinished = true;
         return;
       }
+      // 聊天切换 → 终止本轮
       if (roundChatId && (currentChatFileIdentifier_ACU || '') !== roundChatId) {
         logWarn_ACU(`[剧情推进] [Plot] 聊天已切换（${roundChatId} → ${currentChatFileIdentifier_ACU || '(未知)'}），放弃本轮延迟提交`);
         if (tempPlotToSave_ACU === roundRef) {
@@ -536,6 +602,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
 
       const result = tryFindTarget();
       if (result) {
+        // 抢占 pending：writeAndCommit 执行期间置空，另一并发路径（flush）看到 null 即放弃，避免同值双写
         if (tempPlotToSave_ACU === roundRef) {
           _set_tempPlotToSave_ACU(null);
         }
@@ -557,6 +624,17 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
     return { status: 'deferred', reason: 'target_not_found_yet' };
   }
 
+  /**
+   * 下一轮推进入口 flush：补写上一轮残留的 pending。
+   *
+   * 时机约束（P4）：下一轮 runPlotTasksRuntime_ACU 入口处，上一轮目标用户消息
+   * 必然已在 chat 数组中，因此这里只做一次同步查找 + 写入 + 提交，不起定时器。
+   *
+   * 安全约束（P4-T4.2）：
+   * - pending 绑定的聊天标识与当前不一致 → 丢弃并 warn，禁止跨聊天误写。
+   * - 持 hash 时禁用尾部回退（savePlotToLatestMessage_ACU 内已实现）；此刻聊天尾部
+   *   是新一轮用户消息，回退会直接错层。
+   */
   export async function flushPlotPendingSave_ACU(): Promise<PlotSaveOutcome_ACU | null> {
     if (!tempPlotToSave_ACU) return null;
     const pendingChatId = typeof tempPlotToSave_ACU === 'object' && tempPlotToSave_ACU !== null

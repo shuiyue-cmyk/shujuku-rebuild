@@ -1,3 +1,7 @@
+/**
+ * tests/data/gateways/worldbook-gateway-variation-selector.test.ts
+ * 世界书名称含变体选择器/特殊 Unicode 字符时的归一化与唯一解析。
+ */
 import { describe, expect, it, vi } from 'vitest';
 
 const { mockTavernHelper, mockSillyTavern } = vi.hoisted(() => ({
@@ -12,8 +16,9 @@ vi.mock('../../../src/shared/host-api', () => ({
 
 import { normalizeLorebookNameForMatch_ACU, resolveLorebookNameFromList_ACU } from '../../../src/data/gateways/worldbook-gateway';
 
+// U+FE0F: emoji presentation selector；U+FE0E: text presentation selector；U+E0100–U+E01EF: supplementary variation selectors
 const FE0F = '\uFE0F';
-const FE0E = '\uFE0E';
+const FE0E = '\uFE0E'; // U+E0101
 
 describe('变体选择器名称归一化', () => {
   it('U+FE0F emoji presentation selector 被移除', () => {
@@ -28,7 +33,9 @@ describe('变体选择器名称归一化', () => {
   });
 
   it('归一化后仍存在多个候选时拒绝猜测', () => {
+    // 请求名无变体选择器且列表存在精确匹配时，精确匹配优先（不是多解拒绝）
     expect(resolveLorebookNameFromList_ACU('书⚔', ['书⚔', `书⚔${FE0F}`])).toBe('书⚔');
+    // 请求名带变体选择器、精确匹配不存在且两个列表项归一化后同键时拒绝猜测
     expect(resolveLorebookNameFromList_ACU(`书⚔${FE0E}`, ['书⚔', `书⚔${FE0F}`])).toBeNull();
   });
 

@@ -1,3 +1,7 @@
+/**
+ * tests/shared/host-compat/entry-format.test.ts
+ * 世界书条目三种格式转换 单元测试
+ */
 import { describe, it, expect } from 'vitest';
 
 import {
@@ -188,6 +192,7 @@ describe('往返一致性（旧 patch → 原生 → 旧）', () => {
       logic: 'and_all' as const,
     };
     const defaults = buildNativeEntryDefaults_ACU();
+    // 直接断言默认值输出：原往返断言里各字段都被 patch 覆盖，该函数改坏不会被发现
     expect(defaults).toMatchObject({
       constant: false,
       vectorized: false,

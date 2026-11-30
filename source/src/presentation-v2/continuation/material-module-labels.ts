@@ -1,3 +1,6 @@
+/**
+ * 资料面板、待修复卡片和保存提示共用的模块显示名。
+ */
 export const CONTINUATION_MATERIAL_MODULES_ACU = ['hooks', 'infoGap', 'constraints', 'storyArc', 'chronology', 'webRefs', 'userRequirements'] as const;
 export type ContinuationMaterialModule_ACU = typeof CONTINUATION_MATERIAL_MODULES_ACU[number];
 

@@ -1,4 +1,8 @@
 
+/**
+ * tests/service/worldbook/injection-engine-entries.test.ts
+ * 世界书注入引擎条目管理 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -103,6 +107,7 @@ beforeEach(() => {
   mockGetCurrentWorldbookConfig.mockReturnValue({ zeroTkOccupyMode: false });
 });
 
+// ═══ splitKeywordsByComma_ACU ═══
 describe('splitKeywordsByComma_ACU', () => {
 
   it('中文逗号分割', () => {
@@ -110,6 +115,7 @@ describe('splitKeywordsByComma_ACU', () => {
   });
 });
 
+// ═══ updateOutlineTableEntry_ACU ═══
 describe('updateOutlineTableEntry_ACU', () => {
 
   it('无 lorebook 时直接返回', async () => {
@@ -138,7 +144,7 @@ describe('updateOutlineTableEntry_ACU', () => {
     mockGetLorebookEntries.mockResolvedValue([
       { uid: 1, comment: 'TavernDB-ACU-OutlineTable', content: '旧内容', enabled: true, type: 'constant', prevent_recursion: true },
     ]);
-    mockIsEntryPlacementMatched.mockReturnValue(false);
+    mockIsEntryPlacementMatched.mockReturnValue(false); // 触发更新
     await updateOutlineTableEntry_ACU({ name: '总体大纲', content: [['', '列1'], ['', '值1']] });
     expect(mockSetLorebookEntries).toHaveBeenCalled();
   });
@@ -227,6 +233,7 @@ describe('块 6 复审：纪要索引按当前环境精确匹配', () => {
   });
 });
 
+// ═══ updateSummaryTableEntries_ACU ═══
 describe('updateSummaryTableEntries_ACU', () => {
   const summaryTable = {
     name: '总结表',
@@ -317,6 +324,7 @@ describe('updateSummaryTableEntries_ACU', () => {
   });
 });
 
+// ═══ updateImportantPersonsRelatedEntries_ACU ═══
 describe('updateImportantPersonsRelatedEntries_ACU', () => {
   const personsTable = {
     name: '重要人物表',
@@ -382,7 +390,8 @@ describe('updateImportantPersonsRelatedEntries_ACU', () => {
   it('括号前的名称作为额外关键词', async () => {
     await updateImportantPersonsRelatedEntries_ACU(personsTable);
     const createArgs = mockCreateLorebookEntries.mock.calls[0];
-    const personBEntry = createArgs[1][2];
+    // 角色B(别名) 应该生成 ['角色B(别名)', '角色B'] 两个关键词
+    const personBEntry = createArgs[1][2]; // 第 3 个条目是角色B
     expect(personBEntry.keys).toContain('角色B');
   });
 

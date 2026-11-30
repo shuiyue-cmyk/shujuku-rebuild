@@ -1,3 +1,7 @@
+/**
+ * tests/data/storage/tavern-storage.test.ts
+ * 酒馆设置存储桥接 单元测试
+ */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const {
@@ -50,6 +54,7 @@ import {
   _resetTavernStorageState_ACU,
 } from '../../../src/data/storage/tavern-storage';
 
+// 只剩插件一种运行形态，设置根对象只经 SillyTavern.getContext() 取得。
 async function installTavernSettingsRoot(extensionSettings: any, saveSettingsDebounced?: () => unknown) {
   if (typeof globalThis.window === 'undefined') (globalThis as any).window = globalThis;
   (globalThis as any).SillyTavern = {
@@ -64,9 +69,11 @@ beforeEach(() => {
   configIdbCache_ACU.clear();
   configIdbDeletedKeys_ACU.clear();
   delete (globalThis as any).SillyTavern;
+  // 清理 mockTopLevelWindow 上的属性
   Object.keys(mockTopLevelWindow).forEach(k => delete mockTopLevelWindow[k]);
 });
 
+// ═══ 常量验证 ═══
 describe('常量导出', () => {
   it('USE_TAVERN_SETTINGS_STORAGE_ACU 为 true', () => {
     expect(USE_TAVERN_SETTINGS_STORAGE_ACU).toBe(true);
@@ -85,6 +92,7 @@ describe('常量导出', () => {
   });
 });
 
+// ═══ getTavernSettingsNamespace_ACU ═══
 describe('getTavernSettingsNamespace_ACU', () => {
 
   it('有设置根对象时返回命名空间对象（沿用历史 __userscripts 键位）', async () => {
@@ -97,6 +105,7 @@ describe('getTavernSettingsNamespace_ACU', () => {
   });
 });
 
+// ═══ getConfigStorage_ACU ═══
 describe('getConfigStorage_ACU', () => {
   it('无酒馆设置根对象时回退到 localStorage', () => {
     mockStorage.getItem.mockReturnValue('local_value');
@@ -107,8 +116,10 @@ describe('getConfigStorage_ACU', () => {
   it('有酒馆设置根对象时优先读取 tavern', async () => {
     await installTavernSettingsRoot({});
     const store = getConfigStorage_ACU();
+    // 写入
     expect(store.setItem('test_key', 'test_value')).toBe(true);
     expect(store._lastPersistenceStatus).toBe('memory');
+    // 读取
     expect(store.getItem('test_key')).toBe('test_value');
     expect(store._isTavern).toBe(true);
   });
@@ -116,6 +127,7 @@ describe('getConfigStorage_ACU', () => {
   it('setItem 同时写入 IDB 缓存', () => {
     const store = getConfigStorage_ACU();
     store.setItem('new_key', 'new_value');
+    // IDB 缓存应被更新
     expect(configIdbCache_ACU.get('new_key')).toBe('new_value');
   });
 
@@ -160,14 +172,19 @@ describe('getConfigStorage_ACU', () => {
   });
 });
 
+// ═══ initTavernSettingsBridge_ACU 插件模式分支 ═══
 describe('initTavernSettingsBridge_ACU', () => {
+  // Node 环境下 window 未定义，需要手动提供
   const _origWindow = globalThis.window;
 
   beforeEach(() => {
+    // 在 Node 环境下将 globalThis 作为 window，使 (window as any).xxx 可用
     if (typeof globalThis.window === 'undefined') {
       (globalThis as any).window = globalThis;
     }
+    // 重置模块级状态变量
     _resetTavernStorageState_ACU();
+    // 清理 globalThis 上的酒馆全局对象
     delete (globalThis as any).SillyTavern;
     delete (globalThis as any).saveSettingsDebounced;
     delete (globalThis as any).saveSettings;
@@ -177,6 +194,7 @@ describe('initTavernSettingsBridge_ACU', () => {
     delete (globalThis as any).SillyTavern;
     delete (globalThis as any).saveSettingsDebounced;
     delete (globalThis as any).saveSettings;
+    // 恢复 window
     if (_origWindow === undefined) {
       delete (globalThis as any).window;
     }
@@ -202,6 +220,7 @@ describe('initTavernSettingsBridge_ACU', () => {
     };
 
     await initTavernSettingsBridge_ACU();
+    // tavernSaveSettingsFn_ACU 应该是 mockDebounced 而非 mockSave
     expect(tavernSaveSettingsFn_ACU).toBe(mockDebounced);
   });
 
@@ -215,6 +234,10 @@ describe('initTavernSettingsBridge_ACU', () => {
     };
 
     await initTavernSettingsBridge_ACU();
+    // getContext 不返回 saveSettingsDebounced 时，当前实现不会 fallback 到 saveSettings
+    // 因为代码只检查 ctx.saveSettingsDebounced，所以这里应该是 null
+    // 但如果需要 fallback，需要在代码中添加 saveSettings 的检查
+    // 暂时验证当前行为
     expect(tavernSaveSettingsFn_ACU).toBeNull();
   });
 
@@ -226,9 +249,11 @@ describe('initTavernSettingsBridge_ACU', () => {
       configurable: true,
     });
 
+    // 不应抛出异常
     const result = await initTavernSettingsBridge_ACU();
     expect(result).toBe(false);
 
+    // 清理
     delete (globalThis as any).SillyTavern;
   });
 });

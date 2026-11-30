@@ -1,4 +1,7 @@
-// @vitest-environment jsdom
+/**
+ * 宿主内部世界书模块加载器：只认宿主正在使用的那一份实例，取不到时安全降级为 null。
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/shared/utils', () => ({ logWarn_ACU: vi.fn(), logDebug_ACU: vi.fn() }));

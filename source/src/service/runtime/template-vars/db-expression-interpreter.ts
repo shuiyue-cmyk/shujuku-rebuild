@@ -1,3 +1,17 @@
+/**
+ * ORM 模板表达式解释器。
+ *
+ * {[db....]} / <if db="..."> 的表达式来自聊天正文、世界书等不可信文本；此前用 `new Function`
+ * 执行、只靠正则白名单把关，标签模板 + 计算属性即可绕过并执行任意 JS。这里改为自己解析：
+ * 只认「db 方法链 + 字面量参数 + 可选的末尾比较」，从不把文本交给 JS 引擎执行。
+ *
+ * 语法：
+ *   expr    := chain (compareOp literal)?
+ *   chain   := 'db' ( '.' ident ( '(' args? ')' )? | '[' literal ']' )*
+ *   args    := value (',' value)*
+ *   value   := literal | '[' (literal (',' literal)*)? ']'
+ *   literal := string | number | true | false | null
+ */
 
 type Token_ACU =
   | { kind: 'ident'; text: string }
@@ -173,7 +187,9 @@ function parse_ACU(tokens: Token_ACU[]): ParsedDbExpression_ACU {
 }
 
 export interface DbExpressionEnvironment_ACU {
+  /** db 根对象：取属性得到表查询构建器或静态函数。 */
   root: Record<string, unknown>;
+  /** 判断某对象上的某方法是否允许调用（构建器方法或 db 静态函数）。 */
   isCallable: (target: unknown, name: string) => boolean;
 }
 
@@ -193,6 +209,7 @@ function readMember_ACU(target: unknown, name: string | number, env: DbExpressio
 }
 
 function compare_ACU(left: unknown, operator: CompareOperator_ACU, right: unknown): unknown {
+  /* eslint-disable eqeqeq */
   switch (operator) {
     case '===': return left === right;
     case '!==': return left !== right;
@@ -205,8 +222,15 @@ function compare_ACU(left: unknown, operator: CompareOperator_ACU, right: unknow
     case '&&': return left && right;
     case '||': return left || right;
   }
+  /* eslint-enable eqeqeq */
 }
 
+/**
+ * 解析并求值一条 db 表达式。语法不合法、访问禁止成员或调用未授权方法时抛错。
+ * @param expression 以 db. 开头的表达式（$v: 引用须已替换）
+ * @param env db 根对象与可调用方法判定
+ * @returns 求值结果
+ */
 export function evaluateDbExpression_ACU(expression: string, env: DbExpressionEnvironment_ACU): unknown {
   const parsed = parse_ACU(tokenize_ACU(String(expression ?? '')));
   let current: unknown = env.root;

@@ -65,9 +65,15 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   const error = ref('');
   const selected = ref(new Map<string, AgentWorldbookSkillifySelectedEntry>());
   const batchBusy = ref(false);
+  /** 最近一次批量编辑中写入失败的书（单本失败不能被成功计数掩盖）。 */
   const lastBatchFailedBooks = ref<string[]>([]);
+  /** loadEntries 代际 guard：并发调用时旧响应不覆盖新数据 */
   let loadGeneration = 0;
 
+  /**
+   * 加载条目列表。返回 null 表示本次调用已被更新的调用取代（不写任何状态），
+   * 调用方应忽略结果；返回 string[] 为解析到的世界书名列表（失败时为 []，status='error'）。
+   */
   async function loadEntries(): Promise<string[] | null> {
     const generation = ++loadGeneration;
     const isStale = () => generation !== loadGeneration;
@@ -90,6 +96,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
       if (isStale()) return null;
       const nextGroups: AgentWorldbookEntryGroup[] = [];
       const visibleSelections = new Set<string>();
+      // 刷新后保留用户已展开的分组，避免每次保存/删除 Skill 都把列表全部收起。
       const previousExpandedByBook = new Map(groups.value.map(group => [group.bookName, group.expanded]));
       for (const bookName of uniqueBookNames) {
         const entries = Array.isArray(entriesByBook[bookName]) ? entriesByBook[bookName] : [];
@@ -154,6 +161,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   }
 
   function selectAllForSkillify(scope?: WorldbookEntryScope_ACU): void {
+    // 有筛选范围时只追加范围内条目，范围外的已选保持不变
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const next = scope ? new Map(selected.value) : new Map<string, AgentWorldbookSkillifySelectedEntry>();
     for (const group of groups.value) {
@@ -209,6 +217,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     }
   }
 
+  /** 与 agent-worldbook-skill-meta 的 noop 返回语义对齐：内容未变化/本就没有元数据不算失败。 */
   const SKILL_META_NOOP_REASONS = new Set(['世界书 Skill 元数据未变化', '世界书条目没有 Skill 元数据']);
 
   function throwIfSkillMetaWriteFailed(result: { updated: boolean; reason?: string }): void {
@@ -259,6 +268,10 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     groups.value = groups.value.map(group => group.bookName === bookName ? { ...group, expanded: !group.expanded } : group);
   }
 
+  /**
+   * 收集目标条目（按书分组 uid 列表）。
+   * predicate 逐条判定是否命中；命中条目 uid 按 bookName 归组，供批量读改写回。
+   */
   function collectTargetUidsByBook(predicate: (entry: AgentWorldbookEntryItem) => boolean): Map<string, number[]> {
     const byBook = new Map<string, number[]>();
     for (const group of groups.value) {
@@ -274,6 +287,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     return byBook;
   }
 
+  /** 世界书编辑①：把「skill 化且当前关闭（enabled=false，initial_disabled）」的条目一键启用 */
   async function batchEnableDisabledSkillEntries(): Promise<number> {
     if (batchBusy.value) return 0;
     const byBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.agentTakeoverState === 'initial_disabled');
@@ -285,6 +299,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
         const uidSet = new Set(uids.map(uid => String(uid)));
         try {
           const all = await getLorebookEntries_ACU(bookName);
+          // 只写回改动条目的改动字段（宿主按 uid 合并）；整本写回会用读时快照覆盖并发修改。
           const patches = (Array.isArray(all) ? all : [])
             .filter(entry => uidSet.has(String(entry.uid)) && entry.enabled === false)
             .map(entry => ({ uid: entry.uid, enabled: true }));
@@ -306,6 +321,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     return changed;
   }
 
+  /** 世界书编辑②：把「skill 化且当前为蓝灯（type=constant，恒常注入）」的条目转为绿灯（去掉 constant，改由 agent 放行） */
   async function batchConvertBlueToGreenEntries(): Promise<number> {
     if (batchBusy.value) return 0;
     const byBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.isConstant === true);
@@ -338,6 +354,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     return changed;
   }
 
+  /** 世界书编辑③二合一：skill 化蓝灯变绿灯，然后绿灯全开启（两步合并为一次遍历） */
   async function batchCombinedBlueToGreenAndEnable(): Promise<{ converted: number; enabled: number }> {
     if (batchBusy.value) return { converted: 0, enabled: 0 };
     const blueByBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.isConstant === true);

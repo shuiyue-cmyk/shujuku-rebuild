@@ -24,6 +24,10 @@ function hasNonEmptyStringArray_ACU(value: unknown): boolean {
   return Array.isArray(value) && value.some(item => typeof item === 'string' && item.startsWith('sheet_'));
 }
 
+/**
+ * Detects persisted V2 table evidence, including damaged slots whose version markers were lost.
+ * Vector-index-only metadata is deliberately excluded: it does not establish a sheet identity.
+ */
 export function hasV2TableHistoryEvidence_ACU(tagData: unknown): boolean {
   if (!isObjectRecord_ACU(tagData)) return false;
   if (tagData._acu_storage_version === 2) return true;
@@ -101,6 +105,9 @@ export function resolveTableStorageStrategy_ACU(
 
     const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
     if (tagData) {
+      // A malformed/partial V2 slot is still persisted table-history evidence. Treating it as
+      // empty would allow callers to enter pristine initialization and reassign stable keys.
+      // Downstream replay/commit owns structural validation and must fail closed instead.
       if (hasV2TableHistoryEvidence_ACU(tagData)) hasV2Marker = true;
       if (isV2TagData_ACU(tagData)) {
         hasV2 = true;

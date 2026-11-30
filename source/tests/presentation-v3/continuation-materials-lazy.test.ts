@@ -1,4 +1,4 @@
-// @vitest-environment jsdom
+/** @vitest-environment jsdom */
 import { expect, it } from 'vitest';
 import { createApp, h, nextTick, shallowRef } from 'vue';
 import { createPinia } from 'pinia';

@@ -2,6 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// 「确认期间切聊天」用例需要在确认途中改聊天身份（state-manager 被 mock，经 getter 读取）
 let currentChatIdentity = 'chat-a';
 
 async function importTrigger() {

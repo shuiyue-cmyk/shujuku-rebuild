@@ -1,18 +1,33 @@
+/**
+ * log-error-hints — 把运行日志里的报错翻译成「大概是什么问题 + 可以怎么处理」。
+ *
+ * 规则按顺序匹配：越靠前越具体（明确短语、HTTP 状态码），越靠后越宽泛（按功能模块兜底），
+ * 最后一条是通用兜底，保证每条 error 级日志都有一份处理建议。
+ * 只做字符串匹配，不依赖 DOM 与 Vue，方便单测。
+ */
 import type { LogEntry } from '../../shared/log-buffer';
 
 export interface LogErrorHint {
+  /** 规则 ID，便于测试与后续针对性调整文案。 */
   id: string;
+  /** 一句话说明这条报错大致意味着什么。 */
   summary: string;
+  /** 用户可以直接照做的处理步骤，按先后顺序排列。 */
   steps: string[];
 }
 
 interface HintRule {
   id: string;
+  /** 在小写化后的 `tag + message` 上匹配；函数形式还能拿到识别出的可信 HTTP 状态码（没有为 null）。 */
   test: RegExp | ((haystack: string, status: number | null) => boolean);
   summary: string;
   steps: string[];
 }
 
+/**
+ * 有可信状态码时只按状态码判定；没有时才用关键词兜底（跟上游 0d9cc1a5）。
+ * 此前裸 `\b404\b` 一类正则会把楼层号、行号、条数当成状态码，正文关键词也会把真实状态码盖掉。
+ */
 function httpRule(statusTest: (status: number) => boolean, fallback: RegExp): (haystack: string, status: number | null) => boolean {
   return (haystack, status) => (status !== null ? statusTest(status) : fallback.test(haystack));
 }
@@ -22,6 +37,7 @@ const SEE_PREVIOUS_LOG = '查看紧邻的上一条日志，通常会给出更具
 const EXPORT_LOGS = '如果反复出现，点日志面板的「导出」把日志连同复现步骤反馈给作者。';
 
 const RULES: HintRule[] = [
+  // ─── 主动中止 ───
   {
     id: 'aborted',
     test: /request aborted|aborterror|the user aborted|已中止|已取消|用户取消|用户中止|abort signal|signal is aborted/,
@@ -32,6 +48,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 浏览器存储 ───
   {
     id: 'storage-quota',
     test: /quotaexceeded|exceeded the quota|storage.*full|out of storage|存储空间不足|localstorage/,
@@ -43,6 +60,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 启动 / 宿主 ───
   {
     id: 'startup',
     test: /等待 ?sillytavern|core apis not available|getcontext\(\)|not ready after|jquery|#extensionsmenu|failed to initialize\. core|插件启动|插件无法启动|host doc|failed to load one or more critical apis/,
@@ -63,6 +81,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 宿主侧 API 配置（多为旧版本 / 其他脚本留下的历史报错） ───
   {
     id: 'tavern-profile',
     test: /未选择酒馆连接预设|无法找到id为|没有配置api|没有选择预设|连接预设.*(不存在|无效|失败)|connection profile/,
@@ -94,6 +113,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── HTTP 状态码 ───
   {
     id: 'http-401',
     test: httpRule(status => status === 401, /unauthorized|invalid[ _-]?api[ _-]?key|incorrect api key|invalid x-api-key|authentication[ _-]?error|invalid_api_key|no auth credentials|令牌无效|密钥无效|api key 无效/),
@@ -126,6 +146,8 @@ const RULES: HintRule[] = [
   },
   {
     id: 'http-429',
+    // 裸 `quota` 只在**不**是「字段名带 quota、值为 false」形态时才命中：中转站错误体常把
+    // `quota_error:false` / `"quota_error": false` 原样回显，此前会把 HTTP 400 误报成限流/余额不足。
     test: httpRule(status => status === 429 || status === 402, /rate[ _-]?limit|too many requests|quota(?![\w-]*["']?\s*[:=]\s*false)|insufficient (balance|funds)|exceeded your current|resource[ _-]?exhausted|请求过于频繁|限流|额度不足|余额不足|欠费|配额/),
     summary: '请求过于频繁被限流，或账户额度 / 余额已用完（429）。',
     steps: [
@@ -166,6 +188,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 网络 ───
   {
     id: 'network-cors',
     test: /\bcors\b|cross-origin|access-control-allow-origin|preflight/,
@@ -186,6 +209,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 内容审查 ───
   {
     id: 'content-filter',
     test: /content[ _-]?filter|content_policy|safety (setting|filter|system)|blocked by|flagged|prohibited_content|recitation|内容审查|违规内容|敏感内容|安全策略/,
@@ -197,6 +221,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 模板变量 / 表达式 ───
   {
     id: 'template-vars',
     test: /\[条件模板\]|\[db\.(expr|rand|calc|max|min)\]|\[orm\]|模板变量|evaluatecondexpression|表达式执行失败|随机数生成失败/,
@@ -208,6 +233,9 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── V2 历史回放 / 恢复 ───
+  // 必须排在 sql-constraint 之前：这类错误正文里会原样带着「UNIQUE constraint failed」，
+  // 但根因不是这次 SQL，而是聊天历史只能宽容回放；「重试让模型重新生成」修不好它。
   {
     id: 'v2-write-guard',
     test: /写入时基底与回放基底不一致|不可严格回放的历史/,
@@ -224,12 +252,15 @@ const RULES: HintRule[] = [
     summary: '聊天里的表格历史只能以兼容（宽容）模式读出：某条历史增量在严格回放时失败（常见是重复插入同一 row_id）。读取仍然正常，但写入、追平和模板提交会被拒绝。',
     steps: [
       '这不是本次 AI 输出的问题，重试生成不会修复历史，所以插件不会自动重试。',
+      // 与真实行为对齐——不存在「固化兼容回放为过渡根」按钮；无身份归并的历史
+      // 由加载路径在后台自动固化，含身份归并的当前版本无法自助修复。
       '没有手动固化按钮：不含 sheetKey 身份归并的历史会在重新加载聊天时由后台自动固化为过渡根，之后写入与追平恢复正常；重载聊天或稍候再重试即可。',
       '到「数据管理」→「备份与恢复」，点「历史恢复诊断」下的「诊断」查看收敛状态；自动固化不会改写任何原始 storage frame，如需人工核对，用诊断分节里的「导出已保存的原始 frame 备份」。',
       '若历史含 sheetKey 身份归并则不会自动固化，当前版本无法自助修复：请导出日志与原始 frame 备份反馈作者。',
     ],
   },
 
+  // ─── 表格结构 ───
   {
     id: 'column-not-found',
     test: /column .* not found|no such column|column mapping is unavailable|absent from canonical headers|cannot find .* column|column index .* out of bounds|找不到.*列|列.*不存在|列名.*无效/,
@@ -271,6 +302,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── SQLite ───
   {
     id: 'sqlite-init',
     test: /sql\.js|wasm|sqlite.*(初始化|init|加载|load).*(失败|fail|异常)|sqlite runtime unavailable|fallback 到原生|回退.*原生|sqlite mode expected|exported no table data|sqlite provider|sqlite 不可用/,
@@ -322,6 +354,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 表格数据状态 ───
   {
     id: 'table-data-not-loaded',
     test: /tabledata is not loaded|currentjsontabledata_acu is (null|not (loaded|available))|chat history is empty|表格数据.*(未加载|不可用)|聊天记录为空|获取聊天记录失败|save aborted/,
@@ -342,6 +375,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 设置持久化 ───
   {
     id: 'settings-persist',
     test: /failed to (save|persist|load).*settings|settings.*(save|load|persist).*fail|保存.*(设置|预设|配置|阈值|次数|频率|大小|并发|楼层|保留数).*失败|设置.*(保存|读取).*失败|failed to load or parse settings/,
@@ -353,8 +387,10 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── JSON / 解析 ───
   {
     id: 'json-import',
+    // 第二组限定「文件导入」语境：TemplateAssistant 这类 AI 草稿解析失败不算导入问题。
     test: haystack => /json|parse|解析|unexpected token|unexpected end/.test(haystack)
       && /导入|import|\[模板|模板文件|template (file|json)|预设|preset|主题|theme|合并配置/.test(haystack),
     summary: '导入的文件不是合法 JSON，或结构与本插件要求的不一致。',
@@ -385,6 +421,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 向量 / 存储 / 检查点 ───
   {
     id: 'vector',
     test: /\bembedding\b|\brerank\b|向量|\bvector\b/,
@@ -416,6 +453,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 世界书 ───
   {
     id: 'worldbook',
     test: /world ?book|lorebook|世界书|worldbook/,
@@ -427,6 +465,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 外部脚本调用 ───
   {
     id: 'deprecated-api',
     test: /已弃用|deprecated/,
@@ -466,6 +505,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 按功能模块兜底 ───
   {
     id: 'template',
     test: /模板|template/,
@@ -536,6 +576,7 @@ const RULES: HintRule[] = [
     ],
   },
 
+  // ─── 通用兜底 ───
   {
     id: 'generic',
     test: () => true,
@@ -548,8 +589,21 @@ const RULES: HintRule[] = [
   },
 ];
 
+/**
+ * V8 栈帧行：`    at fn (file:line:col)` / `    at file:line:col` / `    at fn (native)`。
+ * 位置段要求「先有路径样式的 `./\\` 再跟 `:行:列`」，且允许路径含空格/CJK（`at Foo (/x/my app/a.js:1:1)`）：
+ * 收紧过头会让真栈帧漏剥、函数名继续误触发关键词规则；放宽过头则会把 `at 12:34:56` 这类正文行也吃掉。
+ * 已知漏剥（都无插件函数名，不影响本规则要修的那类误报）：`at <anonymous>:1:1`、`at eval (eval:1:1)`、
+ * 以及 Chromium 合并 eval 帧（形如 `at eval (eval at <anonymous> (url:1:1), <anonymous>:1:1)`，括号嵌套）。
+ */
 const STACK_FRAME_LINE_RE = /^\s*at\s+(?:async\s+)?(?:.*?\s+\()?(?:[^()]*[./\\][^()]*:\d+:\d+|native)\)?\s*$/;
 
+/**
+ * 去掉 Error 合并进来的栈帧行（`    at foo (url:1:2)`）。
+ * 日志缓冲会把 Error 的 stack 并进 message（见 shared/log-buffer 的 Error 分支），而栈帧里的
+ * **函数名**会误触发关键词规则：实证一次普通填表失败因栈内 `collectManualRefillSummaryVectorCleanup_ACU`
+ * 命中 `/vector/`，被提示成「交火/Embedding 排查」。只按栈帧形态过滤，不改正文文本。
+ */
 function stripStackFrameLines(message: string): string {
   return String(message ?? '')
     .split('\n')
@@ -557,6 +611,10 @@ function stripStackFrameLines(message: string): string {
     .join('\n');
 }
 
+/**
+ * 从报错文本中取出 HTTP 状态码：只认紧跟在「HTTP / status / 状态码 / 失败 / 错误」之后的 4xx / 5xx
+ * （跟上游 0d9cc1a5；`status` 后的分隔符可省，兼容 `failed with status 502`）。多处命中取最靠前的一个。
+ */
 const HTTP_STATUS_PATTERNS_ACU: readonly RegExp[] = [
   /\bhttp(?:\s*状态码?)?\s*[:：=/]?\s*([1-5]\d\d)\b/g,
   /\bstatus(?:[ _]?code)?["'\s]*[:：=]?\s*([1-5]\d\d)\b/g,
@@ -578,6 +636,9 @@ export function extractLogHttpStatus(text: string): number | null {
   return best ? best.status : null;
 }
 
+/**
+ * 为一条日志匹配处理建议。只对 error 级日志给建议；warn / debug 返回 null。
+ */
 export function resolveLogErrorHint(entry: Pick<LogEntry, 'level' | 'tag' | 'message'>): LogErrorHint | null {
   if (entry.level !== 'error') return null;
   const haystack = `${entry.tag} ${stripStackFrameLines(entry.message)}`.toLowerCase();
@@ -589,4 +650,5 @@ export function resolveLogErrorHint(entry: Pick<LogEntry, 'level' | 'tag' | 'mes
   return null;
 }
 
+/** 供测试与调试使用：规则 ID 列表（按匹配优先级排序）。 */
 export const LOG_ERROR_HINT_RULE_IDS: readonly string[] = RULES.map(rule => rule.id);

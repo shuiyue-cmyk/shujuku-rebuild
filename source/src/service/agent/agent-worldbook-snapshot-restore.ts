@@ -42,6 +42,10 @@ async function readConfirmedPatches_ACU(
   return patches.filter(patch => doesEntryMatchPatch_ACU(entriesByUid.get(String(patch.uid)), patch));
 }
 
+/**
+ * 恢复操作实际改动过的字段在写入前的值。仅保存此次 restore patch 涉及的字段，
+ * 使调用方可在后续 scope 配置持久化失败时将条目恢复为接管中的原始状态。
+ */
 export async function rollbackAgentWorldbookSnapshotRestore_ACU(
   rollbackPatchesByBook: Record<string, Record<string, any>[]>,
   restoredPatchesByBook: Record<string, Record<string, any>[]>,
@@ -89,6 +93,10 @@ export function buildAgentWorldbookSelectionSignature_ACU(bookNames: string[]): 
 }
 
 
+/**
+ * @param options.allowSignatureMismatch 调用方已确认这是本卡自己的账本、只是作用域书单变了
+ *   （例如挂了一本新书），按账本里记下的书和条目恢复，不再要求签名与 expectedBookNames 一致。
+ */
 export async function restoreAgentWorldbookSnapshotEntries_ACU(
   snapshot: AgentWorldbookControlSnapshot_ACU,
   expectedBookNames: string[],
@@ -113,6 +121,8 @@ export async function restoreAgentWorldbookSnapshotEntries_ACU(
   const restoredPatchesByBook: Record<string, Record<string, any>[]> = {};
   for (const [rawBookName, rawSnapshotEntries] of Object.entries(snapshot.books || {})) {
     const bookName = String(rawBookName || '').trim();
+    // 逐条目决策与「已恢复」判定走共用核心，与接管停用同口径：pending 条目不碰；
+    // 注释被改过的条目跳过且保留接管块（不再先剥后靠整体回滚补救）。缺指纹照常恢复、宽松剥离残留接管块是 scope 路径的既定口径。
     const snapshotEntries = selectRestorableSnapshotEntries_ACU(rawSnapshotEntries);
     if (!bookName || snapshotEntries.length === 0) continue;
     try {
@@ -122,6 +132,7 @@ export async function restoreAgentWorldbookSnapshotEntries_ACU(
       const rollbackPatches: Record<string, any>[] = [];
       for (const snapshotEntry of snapshotEntries) {
         const decision = decideAgentWorldbookEntryRestore_ACU(snapshotEntry, currentByUid.get(String(snapshotEntry?.uid)), { missingCommentHash: 'restore', metaStripMode: 'loose' });
+        // 条目已被宿主删除：无可恢复对象，不算 skipped（否则 scope 变更永远被拒）。
         if (decision.kind === 'missing') continue;
         if (decision.kind !== 'restore') {
           skipped += 1;
@@ -131,6 +142,7 @@ export async function restoreAgentWorldbookSnapshotEntries_ACU(
         rollbackPatches.push(decision.preImage);
       }
       if (patches.length > 0) {
+        // 宿主批量写在 reject 前仍可能已应用部分 patch，因此先保留完整 pre-image。
         rollbackPatchesByBook[bookName] = rollbackPatches;
         restoredPatchesByBook[bookName] = patches as Record<string, any>[];
         let writeFailed = false;
@@ -155,6 +167,7 @@ export async function restoreAgentWorldbookSnapshotEntries_ACU(
             restored += patches.length;
           }
         } catch (error) {
+          // 无法读回时不能假定零副作用；保留完整 pre-image 交由上层补偿。
           failed += snapshotEntries.length;
           logWarn_ACU(`[Agent世界书] 恢复世界书条目后确认失败：${bookName}`, error);
         }

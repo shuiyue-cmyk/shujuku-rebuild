@@ -9,6 +9,10 @@ import { buildEmptyAgentConversation_ACU } from '../../../../src/service/continu
 import type { AgentModuleSnapshot_ACU } from '../../../../src/service/continuation/agent/agent-model';
 import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
 
+/**
+ * 主会话纠正 A 块判别（移植上游 365dd863，按本地架构改写）：
+ * commit 沿用 store 逐栏提交（role=main），追溯边界经快照写盘持久化，不推进结算水位。
+ */
 
 function snapshotAt(settledThroughIndex: number, patch: Partial<AgentModuleSnapshot_ACU> = {}): AgentModuleSnapshot_ACU {
   return { ...buildEmptyAgentModuleSnapshot_ACU(), settledThroughIndex, ...patch };

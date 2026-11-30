@@ -1,3 +1,10 @@
+/**
+ * service/continuation/agent/agent-placeholder-resolver.ts — 读写集占位符解析
+ *
+ * 读集 token 只是资料接口标识符，不是提示词 token：解析结果统一汇成一块材料文本，
+ * 通过单个 `$AGENT_READ_MATERIALS` 注入子代理提示词。这样动态表名（$TABLE:xxx）
+ * 不需要扩展提示词渲染器的固定 token 表。
+ */
 
 import type { StageTurn_ACU, StageTurnPacing_ACU } from '../model';
 import { describeStageTempo_ACU } from '../outline-schema';
@@ -33,6 +40,7 @@ export const AGENT_TABLE_TOKEN_PREFIX_ACU = '$TABLE:';
 export const AGENT_STORY_RANGE_TOKEN_PREFIX_ACU = '$STORY_RANGE:';
 export const AGENT_WORLDBOOK_TOKEN_PREFIX_ACU = '$WORLDBOOK:';
 
+/** 每条虚拟/模块/表占位符对应的人类可读标题，进入材料块的分节标题。 */
 const READ_TOKEN_TITLES_ACU: Record<string, string> = {
   $STORY_TEXT: '已经发生的小说正文（只含 AI 楼层）',
   $STORY_CATALOG: '正文楼层索引',
@@ -55,6 +63,7 @@ const READ_TOKEN_TITLES_ACU: Record<string, string> = {
   $TABLE_CHRONICLES: '纪要表',
 };
 
+/** 续写侧的上下文标签提取/排除规则（与剧情推进共用 applyContextTagFilters_ACU 语义）。 */
 export interface AgentContextRules_ACU {
   extractRules: { start: string; end: string }[];
   excludeRules: { start: string; end: string }[];
@@ -66,14 +75,23 @@ export interface AgentResolveContext_ACU {
   settledThroughIndex: number;
   execution: ContinuationAgentExecutionContext_ACU;
   originInstruction: string;
+  /**
+   * Agent 可读/可搜正文窗口：只有最近这么多 AI 楼层可以 read/search，
+   * 更早的剧情脉络经事件概览与 $TABLE:纪要表 回溯。缺省用 AGENT_STORY_WINDOW_DEFAULT_ACU。
+   */
   storyWindowFloors?: number;
+  /** 固定注入全文的末尾 AI 楼层数（$STORY_TAIL）；缺省用 AGENT_STORY_TAIL_FLOORS_DEFAULT_ACU。 */
   storyTailFloors?: number;
   tableData?: unknown;
+  /** 运行起点预取的世界书快照；缺省为不可用空快照（如测试环境）。 */
   worldbook?: AgentWorldbookSnapshot_ACU;
+  /** 上下文提取/排除规则；缺省不做任何过滤。 */
   contextRules?: AgentContextRules_ACU;
+  /** 本轮召回的 AM 码（取自最后一个用户楼层）；缺省为空。 */
   recallCodes?: readonly string[];
 }
 
+/** 正文渲染的最小入参：AgentResolveContext 结构性满足，大纲侧可用轻量对象直接调用。 */
 export interface AgentStoryFloorSource_ACU {
   chat: any[];
   storyWindowFloors?: number;
@@ -86,11 +104,23 @@ function applyAgentContextRules_ACU(text: string, rules?: AgentContextRules_ACU)
   return applyContextTagFilters_ACU(text, { extractTags: '', extractRules: rules.extractRules, excludeTags: '', excludeRules: rules.excludeRules }).trim();
 }
 
+/**
+ * 规则签名。上下文规则是纯数据（applyContextTagFilters 全程不改入参），
+ * 序列化一次的成本相对每楼每规则的整段扫描可忽略；每次现算而不是按规则对象
+ * 记忆化，是为了连「规则数组被原地改内容」这种情况也不串味。
+ */
 function contextRulesSignature_ACU(rules?: AgentContextRules_ACU): string {
   if (!rules || (!rules.extractRules.length && !rules.excludeRules.length)) return '';
   return JSON.stringify([rules.extractRules, rules.excludeRules]);
 }
 
+/**
+ * 目录摘要有界扫描计数（仅测试打开）。生产路径只有一次布尔判断，行为与开销不受影响。
+ * openingScanChars=开头摘要有界扫描实际查看过的输入码元数（朴素压平恒等于全文长度）。
+ */
+/**
+ * 测试统计目录摘要扫描字符数，用于验证单楼层的扫描工作量有上界，与正文长度无关。
+ */
 export interface AgentPlaceholderResolverCounters_ACU {
   openingScanChars: number;
 }
@@ -98,6 +128,7 @@ export interface AgentPlaceholderResolverCounters_ACU {
 const resolverCounters_ACU: AgentPlaceholderResolverCounters_ACU = { openingScanChars: 0 };
 let resolverCountersEnabled_ACU = false;
 
+/** 仅供测试：打开计数并清空全部记忆化（含构造「冷路径」对照）。 */
 export function __resetAgentPlaceholderResolverCachesForTests_ACU(): void {
   resolverCounters_ACU.openingScanChars = 0;
   resolverCountersEnabled_ACU = true;
@@ -105,10 +136,19 @@ export function __resetAgentPlaceholderResolverCachesForTests_ACU(): void {
   storyFloorsMemo_ACU = new WeakMap();
 }
 
+/** 仅供测试：读取计数快照。 */
 export function __readAgentPlaceholderResolverCountersForTests_ACU(): AgentPlaceholderResolverCounters_ACU {
   return { ...resolverCounters_ACU };
 }
 
+/**
+ * 逐楼文本记忆化。键＝楼层对象引用 + mes 字符串引用 + 规则签名。
+ *
+ * 失效不变式：mes 是字符串，JavaScript 字符串不可变——重赋值（正文编辑 / swipe 切换 /
+ * 重生成）必然产生新引用，引用相同即值相同；楼层被整体替换（宿主重新载入聊天）同样换引用。
+ * 因此「引用相同 ⇒ 提取结果相同」成立，不需要版本号。
+ * 规则签名挡在同一个键里，避免同一楼层按两套规则渲染时互相串味。
+ */
 interface MessageTextMemo_ACU { mes: string; rulesKey: string; text: string }
 let messageTextMemo_ACU: WeakMap<object, MessageTextMemo_ACU> = new WeakMap();
 
@@ -133,6 +173,17 @@ interface AgentStoryFloor_ACU {
   text: string;
 }
 
+/**
+ * 正文楼层数组记忆化。键＝聊天数组引用 + 规则签名，值里另存一份逐楼校验指纹。
+ *
+ * 聊天数组本身是原地增长/删减的（chat.push / splice），单靠数组引用当键会漏掉
+ * 「同一数组内容变了」——所以每次命中前先做一遍 O(楼层) 的廉价校验：逐楼比对
+ * 「楼层对象引用 + mes 引用 + AI 楼判定」，全是引用比较与三个属性读取，不做任何
+ * 字符串扫描。任一项不同即整条作废并重建（重建时逐楼文本仍走上面的记忆化，
+ * 于是只有真正改过正文的楼层才重新跑规则）。
+ * 返回的数组与其中的 {index,text} 对象只读共享：全部调用点（窗口切片 / 计数 / 区间过滤）
+ * 都只读不改。
+ */
 interface StoryFloorsMemo_ACU {
   rulesKey: string;
   floors: AgentStoryFloor_ACU[];
@@ -167,6 +218,8 @@ function listAgentStoryFloors_ACU(source: AgentStoryFloorSource_ACU): AgentStory
   const aiFlags: boolean[] = [];
   for (let index = 0; index < chat.length; index += 1) {
     const message = chat[index];
+    // 非 AI 楼不进正文域：旧实现也提取了它们的文本，但那份文本随后被过滤丢弃，
+    // 而提取规则是纯函数，提取与不提取可观察行为一致（少一次无用功）。
     const ai = isAiFloor_ACU(message);
     const text = ai ? messageTextByRulesKey_ACU(message, source.contextRules, rulesKey) : '';
     refs.push(message);
@@ -182,15 +235,24 @@ function agentStoryWindowSize_ACU(source: AgentStoryFloorSource_ACU): number {
   return Math.max(0, source.storyWindowFloors ?? AGENT_STORY_WINDOW_DEFAULT_ACU);
 }
 
+/** Agent 可读/可搜的正文窗口：最近 storyWindowFloors 个 AI 楼层。同时供搜索工具划定 story 域。 */
 export function listAgentStoryWindowFloors_ACU(source: AgentStoryFloorSource_ACU): AgentStoryFloor_ACU[] {
   const window = agentStoryWindowSize_ACU(source);
   return window > 0 ? listAgentStoryFloors_ACU(source).slice(-window) : [];
 }
 
+/** 与正文目录共用的 AI 正文楼层判断；证据校验不受读取窗口限制。 */
 export function agentStoryEvidenceFloorIndexes_ACU(chat: any[]): ReadonlySet<number> {
   return new Set(listAgentStoryFloors_ACU({ chat }).map(floor => floor.index));
 }
 
+/**
+ * 从最后一个用户楼层提取本轮召回的 AM 码。
+ * 剧情推进 AI 的召回结果（<recall>AMxxxx</recall> 等）就落在这层文本里，直接复用即可，
+ * 不需要续写侧再发一次召回调用。取原始文本而非过滤后的文本：召回码可能位于会被规则剥掉的标签内。
+ * @param chat 聊天数组
+ * @returns 去重后的规范化 AM 码列表；没有用户楼层或无命中时为空数组
+ */
 export function extractAgentRecallCodesFromChat_ACU(chat: readonly any[]): string[] {
   const list = Array.isArray(chat) ? chat : [];
   for (let index = list.length - 1; index >= 0; index -= 1) {
@@ -208,6 +270,21 @@ function renderStoryFloors_ACU(floors: readonly AgentStoryFloor_ACU[]): string {
   return floors.map(floor => `【楼层 ${floor.index}】\n${floor.text}`).join('\n\n');
 }
 
+/**
+ * 开头摘要：等价于 `text.replace(/\s+/g,' ').trim()` 的前 40 字（超出补省略号），
+ * 但只扫到第 41 个输出字符就停。
+ *
+ * 等价论证（逐码元对齐，无任何近似）：
+ * - `replace(/\s+/g,' ')` 把每段极大空白游程替换成恰好一个空格，`trim()` 再去首尾空白；
+ *   trim 的空白集合与 `\s` 完全相同（WhiteSpace ∪ LineTerminator）。
+ * - 用 `/[^\s]/g` 定位下一个非空白码元，空白游程由引擎原生跳过，分段与 replace 一致；
+ *   首个非空白码元之前不补空格＝等价 trim 去首，扫描结束时的待补空格不输出＝等价 trim 去尾。
+ * - 输出长度首次超过 40 即等价「压平后长度 > 40」；扫描走完则压平长度 ≤ 40，原样返回不加省略号。
+ * - 全程按 UTF-16 码元处理，与 replace/slice 的码元语义一致（含代理对）。
+ * ⚠️ 任何固定前缀窗口（如先 slice(0,128) 再压平）都**不**等价：单个超长空白游程能把
+ * 第 40 个输出字符推到任意靠后的位置，因此只能按「已产出字符数」提前退出。
+ * 扫描器是模块级单例（每次调用入口重置 lastIndex）；本函数无回调、不可重入。
+ */
 const NON_WHITESPACE_ACU = /[^\s]/g;
 
 function storyOpening_ACU(text: string): string {
@@ -232,11 +309,13 @@ function storyOpening_ACU(text: string): string {
   return opening;
 }
 
+/** 事件概览的最小入参。 */
 export interface AgentStoryOverviewSource_ACU {
   tableData?: unknown;
   recallCodes?: readonly string[];
 }
 
+/** 定位纪要表的一列：按表头包含关系匹配候选名，命中第一个。 */
 function findColumnIndex_ACU(header: readonly string[], candidates: readonly string[]): number {
   for (const candidate of candidates) {
     const index = header.findIndex(cell => cell.includes(candidate));
@@ -245,10 +324,25 @@ function findColumnIndex_ACU(header: readonly string[], candidates: readonly str
   return -1;
 }
 
+/** 事件概览的渲染选项。 */
 export interface AgentStoryOverviewOptions_ACU {
+  /**
+   * 只保留最新的 N 行概览（按纪要表行序取尾部）。窗口外被本轮召回码命中的行不受截断
+   * 影响——它们以纪要全文按行序前置展示，保证召回机制在截断下仍然完整。
+   * 缺省为不限（主会话/大纲子代理/read 工具路径全量注入）。
+   */
   maxRows?: number;
 }
 
+/**
+ * 渲染事件概览：纪要表逐轮的「概览」列注入，命中本轮召回 AM 码的行升级为「纪要」全文。
+ *
+ * 这是主会话与策划类子代理掌握全局剧情脉络的固定来源——概览按剧情轮记录（每轮一行），
+ * 与楼层号没有一一映射，精确正文要走 $STORY_RANGE 或楼层索引。
+ * @param source 表格数据与本轮召回码
+ * @param options 渲染选项；maxRows 见 AgentStoryOverviewOptions_ACU
+ * @returns 概览文本；纪要表缺失/为空时如实说明
+ */
 export function renderAgentStoryOverview_ACU(source: AgentStoryOverviewSource_ACU, options?: AgentStoryOverviewOptions_ACU): string {
   const sheets = findAgentSheetsByAliases_ACU(AGENT_TABLE_ALIASES_ACU.chronicles, source.tableData);
   if (!sheets.length) {
@@ -278,6 +372,7 @@ export function renderAgentStoryOverview_ACU(source: AgentStoryOverviewSource_AC
     const parts: string[] = [];
     if (windowStart > 0) {
       parts.push(`更早的 ${windowStart} 轮概览已省略（对应「${sheet.name}」第 1-${windowStart} 行），需要时用 $TABLE:${sheet.name}:行区间 精读。`);
+      // 窗口外被召回命中的行按行序前置：召回命中说明与本轮直接相关，不能被截断静默丢掉。
       const recalledEarlier = sheet.rows.slice(0, windowStart)
         .map((row, rowIndex) => ({ row, rowIndex }))
         .filter(({ row }) => {
@@ -302,6 +397,12 @@ export function renderAgentStoryOverview_ACU(source: AgentStoryOverviewSource_AC
   ].filter(Boolean).join('\n\n');
 }
 
+/**
+ * 渲染最近正文：末尾 storyTailFloors 个 AI 楼层的全文（已过上下文提取/排除规则）。
+ * 这是承接锚点——续写必须无缝衔接的最新正文。
+ * @param source 正文楼层来源
+ * @returns 逐楼全文；storyTailFloors=0 或无 AI 楼层时如实标注
+ */
 export function renderAgentStoryTail_ACU(source: AgentStoryFloorSource_ACU): string {
   const windowFloors = listAgentStoryWindowFloors_ACU(source);
   if (!windowFloors.length) return '当前没有可注入的正文楼层（聊天里还没有 AI 正文，或可读窗口为 0）。';
@@ -311,6 +412,12 @@ export function renderAgentStoryTail_ACU(source: AgentStoryFloorSource_ACU): str
   return `最近 ${tailFloors.length} 楼全文（续写必须无缝衔接这里的结尾）：\n${renderStoryFloors_ACU(tailFloors)}`;
 }
 
+/**
+ * 渲染正文楼层索引：纯索引，不含任何正文全文（全文见 $STORY_TAIL，脉络见 $STORY_OVERVIEW）。
+ * 每楼一行「楼层号 + 约字数 + 读取地址」；纪要表缺失时退回附带开头摘要的形式以保底可导航。
+ * @param source 正文楼层来源 + 表格数据（用于判断纪要表是否存在）
+ * @returns 索引文本，进入主 Agent 骨架的 $STORY_CATALOG
+ */
 export function renderAgentStoryCatalog_ACU(source: AgentStoryFloorSource_ACU & { tableData?: unknown }): string {
   const allFloors = listAgentStoryFloors_ACU(source);
   if (!allFloors.length) return '当前聊天还没有 AI 产出的正文楼层。';
@@ -332,6 +439,13 @@ export function renderAgentStoryCatalog_ACU(source: AgentStoryFloorSource_ACU & 
   ].join('\n');
 }
 
+/**
+ * 按楼层区间读取窗口内的 AI 正文全文，支撑 `$STORY_RANGE:a-b`。
+ * @param context 解析上下文
+ * @param startRaw 起始楼层号
+ * @param endRaw 结束楼层号
+ * @returns 区间内逐楼全文；区间非法/落在窗口外时回灌可修正的错误文本
+ */
 export function renderAgentStoryRange_ACU(context: AgentResolveContext_ACU, startRaw: string, endRaw: string): string {
   const start = Number.parseInt(startRaw, 10);
   const end = Number.parseInt(endRaw, 10);
@@ -349,6 +463,10 @@ export function renderAgentStoryRange_ACU(context: AgentResolveContext_ACU, star
   return renderStoryFloors_ACU(hit);
 }
 
+/**
+ * 未结算正文与目录、区间读取共用最近 AI 楼层窗口。
+ * 返回实际处理起点，供工作流记录完成范围；窗口外的旧正文并不代表已被资料模块吸收。
+ */
 export function resolveAgentUnsettledStoryWindow_ACU(context: AgentResolveContext_ACU) {
   const allFloors = listAgentStoryFloors_ACU(context);
   const window = agentStoryWindowSize_ACU(context);
@@ -358,6 +476,7 @@ export function resolveAgentUnsettledStoryWindow_ACU(context: AgentResolveContex
     && (completion.state === 'complete_changed' || completion.state === 'complete_no_change')
     && completion.rangeStartIndex >= 0 && completion.rangeEndIndex >= completion.rangeStartIndex
     ? completion : null;
+  // 用户指定的追溯起点：此前历史未结算，不再纳入本次选择。
   const boundary = context.moduleSnapshot.settlementBoundary?.startIndex ?? 0;
   const isUnsettled = (floor: AgentStoryFloor_ACU) => floor.index > context.settledThroughIndex
     && floor.index >= boundary
@@ -368,6 +487,7 @@ export function resolveAgentUnsettledStoryWindow_ACU(context: AgentResolveContex
   let startIndex = hiddenCount > 0
     ? floors[0]?.index ?? context.chat.length
     : Math.max(boundary, context.settledThroughIndex + 1);
+  // 最近窗口已完成后，只处理其后新增的正文；保留连续水位与窗口完成区间的区别。
   if (floors.length && completedRange && windowFloors[0].index >= completedRange.rangeStartIndex
     && windowFloors[0].index <= completedRange.rangeEndIndex
     && floors[0].index > completedRange.rangeEndIndex) {
@@ -389,6 +509,7 @@ function renderUnsettledWindow_ACU(selection: ReturnType<typeof resolveAgentUnse
     : '当前可读窗口内没有待结算正文（窗口为 0 或窗口内正文已处理）；本次不注入或逐楼结算正文。'].filter(Boolean).join('\n\n');
 }
 
+/** 已发生正文只注入可读窗口内的 AI 楼层，已结算与未结算两段共用同一个上限。 */
 export function renderAgentStoryText_ACU(context: AgentResolveContext_ACU): string {
   if (!context.chat.length) return '当前聊天还没有任何楼层，也就没有已经发生的正文。';
   const allFloors = listAgentStoryFloors_ACU(context);
@@ -408,10 +529,19 @@ export function renderAgentStoryText_ACU(context: AgentResolveContext_ACU): stri
   return sections.join('\n\n');
 }
 
+/**
+ * 渲染可读窗口内尚未结算的 AI 正文。冷启动不回灌全部旧楼层；
+ * 省略范围明确说明，结算工作流用同一选择结果记录实际完成范围。
+ */
 export function renderAgentUnsettledHistory_ACU(context: AgentResolveContext_ACU): string {
   return renderUnsettledWindow_ACU(resolveAgentUnsettledStoryWindow_ACU(context));
 }
 
+/**
+ * 世界书触发只扫描最近一个用户楼层与最近一个 AI 楼层；不拼入任务、初始要求或旧历史
+ * （TT 移植上游 ce867f86-B：命中扫描收敛）。文本变短是收敛不是放宽：级联触发、
+ * exclude/prevent-recursion 语义与命中清单口径都由 renderAgentWorldbookHits_ACU 原样承担。
+ */
 export function buildRecentWorldbookScanText_ACU(chat: readonly any[], rules?: AgentContextRules_ACU): string {
   let user = '';
   let assistant = '';
@@ -430,6 +560,7 @@ export function buildAgentWorldbookScanText_ACU(context: AgentResolveContext_ACU
   return buildRecentWorldbookScanText_ACU(context.chat, context.contextRules);
 }
 
+/** 四档节奏标签的语义与写作指导。低压轮的约束写成禁令，否则模型会习惯性地往每一轮里塞冲突。 */
 const TURN_PACING_GUIDANCE_ACU: Record<StageTurnPacing_ACU, string> = {
   setup: '铺垫日常轮：允许主线 hold，通过具体生活动作与人物互动，让关系、习惯、世界理解、资源、身体或认知发生可观察变化；没有必须立即处理的危机时，可隔夜、数日后或更久开始。本轮禁止制造新危机、引入新敌对方或让局势升级，允许安静闭合或留下普通生活期待。',
   pressure: '冲突推进轮：外部压力上升，危机、对抗或追逼向前推进一步。本轮只推进一个冲突，不要同时开新战线。',
@@ -437,6 +568,11 @@ const TURN_PACING_GUIDANCE_ACU: Record<StageTurnPacing_ACU, string> = {
   cooldown: '余波消化轮：允许主线 hold，完整处理上一波的伤势、代价、情绪与关系变化；可让恢复所需的一夜或数日自然流逝。本轮禁止制造新危机，让后果被真正看见，并允许安静闭合。',
 };
 
+/**
+ * 渲染某一轮的节奏指导。
+ * @param pacing 轮次节奏标签；无可执行轮次时传 null
+ * @returns 标签名与对应的写作指导
+ */
 export function renderAgentTurnPacingGuidance_ACU(pacing: StageTurnPacing_ACU | null): string {
   if (!pacing) return '本轮节奏：尚无可执行的大纲轮次，节奏待大纲创建或继续后确定。';
   return `本轮节奏：${pacing}。${TURN_PACING_GUIDANCE_ACU[pacing]}`;
@@ -475,6 +611,12 @@ const TURN_TIME_LABELS_ACU: Record<NonNullable<StageTurn_ACU['timeAdvance']>, st
 
 const LONG_TIME_ADVANCES_ACU: ReadonlySet<string> = new Set(['days', 'weeks', 'months', 'years']);
 
+/**
+ * 渲染本轮的完整四维标记与由此触发的义务：pacing 指导 + 叙事功能 / 主线增量 / 时间关系 / 时间锚。
+ * 时间跨度较大时把 V26 的时间跳跃义务直接写在这里，主 Agent 不必再去大纲窗口的箭头行比对。
+ * 系统补全的字段单独点名，避免把推断值当成作者意图。
+ * @param turn 当前轮次；无可执行轮次时传 null
+ */
 export function renderAgentTurnGuidance_ACU(turn: StageTurn_ACU | null): string {
   if (!turn) return renderAgentTurnPacingGuidance_ACU(null);
   const lines = [renderAgentTurnPacingGuidance_ACU(turn.pacing)];
@@ -496,6 +638,12 @@ export function renderAgentTurnGuidance_ACU(turn: StageTurn_ACU | null): string 
   return lines.join('\n');
 }
 
+/**
+ * 渲染当前大纲窗口：本阶段目标、当前节点与本节点全部轮次目标。
+ * 大纲缺失或当前阶段已完成时如实说明状态，并指出必须先派工大纲子代理。
+ * @param context 解析上下文
+ * @returns 自然语言文本
+ */
 function renderTurnSemanticMeta_ACU(turn: StageTurn_ACU): string {
   const parts = [
     `pacing=${turn.pacing}`,
@@ -540,6 +688,12 @@ export function renderAgentOutlineWindow_ACU(context: AgentResolveContext_ACU): 
   ].join('\n');
 }
 
+/**
+ * 渲染大纲游标的一行状态，进入主 Agent 骨架的 $OUTLINE_STATE。
+ * 完整大纲窗口靠 read $OUTLINE_WINDOW 调阅，骨架只保留「现在在哪」。
+ * @param context 解析上下文
+ * @returns 一行状态文本
+ */
 export function renderAgentOutlineState_ACU(context: AgentResolveContext_ACU): string {
   const { execution } = context;
   if (!execution.stage) return '大纲状态：尚无阶段大纲（open_round 固定工作流先创建，之后才能交付；也可单独 delegate outline-architect 创建）。';
@@ -570,6 +724,7 @@ function splitIdSuffix_ACU(token: string, prefix: string): string[] | null {
 
 function resolveTableToken_ACU(token: string, context: AgentResolveContext_ACU): { title: string; text: string } {
   const body = token.slice(AGENT_TABLE_TOKEN_PREFIX_ACU.length).trim();
+  // 末段若形如 a-b 视为行区间，其余部分是表名——表名本身可能含冒号之外的任意字符。
   const lastColon = body.lastIndexOf(':');
   const rangeCandidate = lastColon >= 0 ? parseRowRange_ACU(body.slice(lastColon + 1)) : null;
   const name = rangeCandidate ? body.slice(0, lastColon).trim() : body;
@@ -589,6 +744,20 @@ function resolveWorldbookToken_ACU(token: string, context: AgentResolveContext_A
   return { title: `世界书「${bookName}」条目 ${uids.join('、')}`, text: renderAgentWorldbookEntries_ACU(worldbook, bookName, uids) };
 }
 
+/**
+ * 解析一个读集 token 的内容。
+ *
+ * 支持的地址体系（与各资料目录里给出的读取地址一一对应）：
+ * - `$STORY_RANGE:a-b` 窗口内正文楼层区间；`$STORY_CATALOG` 楼层索引
+ * - `$STORY_OVERVIEW` 事件概览；`$STORY_TAIL` 尾部全文楼层
+ * - `$TABLE:表名` / `$TABLE:表名:a-b` 整表或行区间
+ * - `$STORY_ARC[:ID,ID]` / `$HOOKS_LEDGER[:ID,ID]` / `$INFO_GAP[:ID,ID]` / `$ACTIVE_CONSTRAINTS[:ID,ID]` 模块全量或按 ID 精读
+ * - `$WORLDBOOK:书名:uid[,uid]` 已启用世界书条目全文
+ * - 旧固定 token（$STORY_TEXT / $OUTLINE_WINDOW 等）保留兼容
+ * @param token 读集标识符
+ * @param context 解析上下文
+ * @returns { title, text } 分节标题与正文；未知 token 的 text 会明确说明不可读
+ */
 export function resolveAgentReadToken_ACU(token: string, context: AgentResolveContext_ACU): { title: string; text: string; status?: 'failed' } {
   const normalized = String(token ?? '').trim();
   if (normalized.startsWith(AGENT_TABLE_TOKEN_PREFIX_ACU)) return resolveTableToken_ACU(normalized, context);
@@ -641,6 +810,7 @@ export function resolveAgentReadToken_ACU(token: string, context: AgentResolveCo
     const match = /^\$FIELD:(storyArc|hooks|infoGap|chronology|webRefs|constraints):([^:]+)(?::([^:]+))?$/.exec(normalized);
     if (!match) return { title: '资料栏目', text: '栏目地址非法：$FIELD:模块:ID[:栏目]。' };
     const [, moduleName, rawId, field] = match;
+    // 模型可控 id 不得命中原型链：空/超长/原型关键名一律按非法地址拒绝，不进入查找。
     const id = String(rawId ?? '').trim();
     if (!id || id.length > 128 || ['__proto__', 'prototype', 'constructor'].includes(id)) {
       return { title: '资料栏目', text: '栏目地址非法：$FIELD:模块:ID[:栏目]。' };
@@ -681,6 +851,12 @@ export function resolveAgentReadToken_ACU(token: string, context: AgentResolveCo
   }
 }
 
+/**
+ * 把一批读集 token 渲染成一整块注入材料。
+ * @param tokens 读集标识符列表
+ * @param context 解析上下文
+ * @returns 分节材料文本；读集为空时如实标注
+ */
 export function renderAgentReadMaterials_ACU(tokens: readonly string[], context: AgentResolveContext_ACU): string {
   const unique = [...new Set(tokens.map(token => String(token ?? '').trim()).filter(Boolean))];
   if (!unique.length) return '本次没有为你注入任何资料。你只能基于任务描述作答，缺少的信息必须标注「信息不足」。';

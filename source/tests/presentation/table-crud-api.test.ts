@@ -1,6 +1,15 @@
+/**
+ * tests/presentation/table-crud-api.test.ts
+ * 表格 CRUD API 单元测试 — SQLite 模式 SQL 生成逻辑
+ *
+ * 策略：mock 全局状态 + mock provider，测试 SQL 生成的正确性和边界条件
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { afterEach } from 'vitest';
 
+// ═══════════════════════════════════════════════════════════════
+// Mock 设置
+// ═══════════════════════════════════════════════════════════════
 
 vi.mock('../../src/shared/env', () => ({
   topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableUpdate: vi.fn() } },
@@ -95,6 +104,8 @@ vi.mock('../../src/service/table/table-storage-strategy', () => ({
     createRuntimeSnapshot: mockCreateRuntimeSnapshot,
     restoreRuntimeSnapshot: mockRestoreRuntimeSnapshot,
   })),
+  // CRUD 的 mapper 同步必须经活跃 provider 的 owner-aware 刷新；
+  // 这里默认无活跃 SQLite provider，走无所有权兼容刷新分支。
   getActiveStorageProvider: vi.fn(() => null),
   ensureStorageProviderReady_ACU: mockEnsureStorageProviderReady,
   reloadStorageProvider: mockReloadStorageProvider,
@@ -113,6 +124,7 @@ vi.mock('../../src/service/table/table-service', () => ({
   saveIndependentTableToChatHistory_ACU: vi.fn().mockResolvedValue({ saved: true }),
 }));
 
+// 保留真实 NameMapper 行为，只监视无所有权兼容入口是否被调用。
 const { mockEnsureGlobalNameMapperForDDLs } = vi.hoisted(() => ({
   mockEnsureGlobalNameMapperForDDLs: vi.fn(),
 }));
@@ -163,6 +175,9 @@ import { resolveTableHistoryStateFromChat_ACU } from '../../src/service/table/ta
 import { SillyTavern_API_ACU } from '../../src/shared/host-api';
 import { getActiveStorageProvider } from '../../src/service/table/table-storage-strategy';
 
+// ═══════════════════════════════════════════════════════════════
+// quoteIdentifier
+// ═══════════════════════════════════════════════════════════════
 describe('quoteIdentifier', () => {
 
   it('包含反引号的标识符（转义）', () => {
@@ -174,6 +189,9 @@ describe('quoteIdentifier', () => {
   });
 });
 
+// ═══════════════════════════════════════════════════════════════
+// findTargetSheet
+// ═══════════════════════════════════════════════════════════════
 describe('findTargetSheet', () => {
   beforeEach(() => {
     mockCurrentJsonTableData = null;
@@ -220,6 +238,9 @@ describe('findTargetSheet', () => {
   });
 });
 
+// ═══════════════════════════════════════════════════════════════
+// createTableCrudApi — SQLite 模式 SQL 生成
+// ═══════════════════════════════════════════════════════════════
 describe('createTableCrudApi — SQLite 模式', () => {
   let api: Record<string, Function>;
   const mockCtx: any = {};
@@ -397,6 +418,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // ─── AI 填表期间外部写入互斥 ───
   describe('isAutoUpdatingCard 填表互斥', () => {
     afterEach(() => {
       mockIsAutoUpdatingCard = false;
@@ -419,7 +441,9 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // ─── 表格锁对开放 API 生效───
   describe('表格锁对 CRUD API 生效', () => {
+    // scopeKey = 'chat-a::'（currentChatFileIdentifier='chat-a'，isolationKey=''）
     function setLocks(bucket: any) {
       mockSettings.tableUpdateLocks = { 'chat-a::': { sheet_0: bucket } };
     }
@@ -434,6 +458,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
       expect(await api.updateRow('背包物品表', 1, { '数量': '10' })).toBe(false);
       expect(await api.deleteRow('背包物品表', 1)).toBe(false);
       expect(mockExecuteRuntimeMutation).not.toHaveBeenCalled();
+      // 未锁定的第 2 行不受影响
       expect(await api.updateCell('背包物品表', 2, '数量', '9')).toBe(true);
       expect(mockExecuteRuntimeMutation).toHaveBeenCalledTimes(1);
     });
@@ -456,9 +481,11 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
 
     it('legacy 索引锁自动按内容迁移后同样生效', async () => {
+      // rows:[0] 指向第一条数据行（row_id=1）
       setLocks({ rows: [0], cols: [], cells: [] });
       expect(await api.updateCell('背包物品表', 1, '数量', '10')).toBe(false);
       expect(mockExecuteRuntimeMutation).not.toHaveBeenCalled();
+      // 迁移后升级为 v2 身份桶
       expect(mockSettings.tableUpdateLocks['chat-a::'].sheet_0.v).toBe(2);
       expect(mockSettings.tableUpdateLocks['chat-a::'].sheet_0.rowIds).toEqual(['1']);
     });
@@ -471,6 +498,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // ─── updateCell ───
   describe('updateCell', () => {
 
     it('SQLite updateCell 在统一事务内执行', async () => {
@@ -555,6 +583,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // ─── updateRow ───
   describe('updateRow', () => {
 
     it('跳过 isImportMode 内部标记', async () => {
@@ -604,6 +633,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // ─── insertRow ───
   describe('insertRow', () => {
 
     it('默认提交的通知契约：notifyMeta.persisted=true（S2-1）', async () => {
@@ -656,6 +686,8 @@ describe('createTableCrudApi — SQLite 模式', () => {
         restoreRuntimeSnapshot: mockRestoreRuntimeSnapshot,
       };
       mockEnsureStorageProviderReady.mockImplementation(async () => {
+        // 模拟 importTemplateFromData 已提交新模板，但 SQLite reload flight 尚未完成。
+        // CRUD 必须在 await 后重新读取 canonical 数据，而不是用调用开始时的旧库存表。
         mockCurrentJsonTableData = {
           sheet_hero: {
             uid: 'hero',
@@ -762,6 +794,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // ─── deleteRow ───
   describe('deleteRow', () => {
     it('生成正确的 DELETE SQL', async () => {
       await api.deleteRow('背包物品表', 1);
@@ -810,6 +843,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // 数据对象里的选项字段（isImportMode / silent / skipNotify）读作选项后不得再当列名。
   describe('R9-06 数据对象里的选项字段', () => {
     it('insertRow 数据里带 isImportMode 时照常写入，选项字段不进 SQL', async () => {
       const result = await api.insertRow('背包物品表', { '物品名': '钢剑', isImportMode: true });
@@ -827,6 +861,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
+  // row_id 是行身份，锁、向量索引都按它挂靠；CRUD 不得改写。
   describe('R9-05 不允许改写 row_id', () => {
     it.each([
       ['列下标 0', 0],

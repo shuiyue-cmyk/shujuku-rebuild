@@ -51,6 +51,7 @@ vi.mock('../../../../src/presentation/components/pipeline-ui-helpers', () => ({ 
 
 import { createPlotPresetApi } from '../../../../src/presentation/bootstrap/api-groups/plot-preset-api';
 import { logWarn_ACU } from '../../../../src/shared/utils';
+// 默认表结构单一来源：断言内置默认模板时直接比对同一份定义，不写第二份表名清单
 import { buildDefaultTableTemplateObject_ACU, optionsSheet } from '../../../../src/shared/table-defaults/index.js';
 
 function createApi() {
@@ -65,6 +66,7 @@ let fetchSpy: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // 宿主端点断链修复后，initGameSession 全程不得再请求任何静态资源
   fetchSpy = vi.fn(() => {
     throw new Error('initGameSession 不应发起任何 fetch 请求');
   });
@@ -176,6 +178,7 @@ describe('initGameSession 内置默认模板（不再请求宿主静态资源）
 
     const injected = mocks.resetFromTemplate.mock.calls[0][0];
     const source = buildDefaultTableTemplateObject_ACU();
+    // 形状正确进入 reset 链：对象（非字符串）+ 与单一来源同表集合 + 每表 row_id 表头 + mate
     expect(typeof injected).toBe('object');
     expect(Array.isArray(injected)).toBe(false);
     expect(sheetKeysOf(injected)).toEqual(sheetKeysOf(source));
@@ -279,6 +282,7 @@ describe('initGameSession options.presetName 弃用提示（fix8）', () => {
 
     expect(vi.mocked(logWarn_ACU)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(logWarn_ACU)).toHaveBeenCalledWith('[游戏初始化] options.presetName 已弃用：本库不读取该参数，剧情引导预设请改用 options.presetData 传入。本次调用将忽略 presetName。');
+    // presetName 仍被忽略，初始化结果不受影响。
     expect(result).toMatchObject({ success: true, templateInjected: true, presetLoaded: false });
   });
 

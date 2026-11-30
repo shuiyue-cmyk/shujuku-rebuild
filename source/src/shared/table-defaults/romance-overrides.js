@@ -1,3 +1,10 @@
+/**
+ * romance-overrides.js — 恋爱特化默认表覆盖片段
+ *
+ * 只包含与原默认模板同名的表。
+ * 组装新默认模板时会保留原默认表的 key/uid/orderNo，
+ * 仅用这里的表结构、提示词、导出配置等内容覆盖。
+ */
 export const romanceDefaultSheetOverrides = {
   "sheet_global_data": {
     "uid": "sheet_global_data",

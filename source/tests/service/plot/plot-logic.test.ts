@@ -1,3 +1,7 @@
+/**
+ * tests/service/plot/plot-logic.test.ts
+ * 剧情推进纯逻辑函数 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings } = vi.hoisted(() => {
@@ -137,6 +141,7 @@ beforeEach(() => {
   mockSettings.plotPresetBindings = {};
 });
 
+// ═══ ensureLoopPromptsArray_ACU ═══
 describe('ensureLoopPromptsArray_ACU', () => {
   it('字符串迁移为数组', () => {
     const ps: any = { loopSettings: { quickReplyContent: '提示词' } };
@@ -156,6 +161,7 @@ describe('ensureLoopPromptsArray_ACU', () => {
   });
 });
 
+// ═══ normalizePlotTask_ACU ═══
 describe('normalizePlotTask_ACU', () => {
   it('id 中的特殊字符被替换', () => {
     const task = normalizePlotTask_ACU({ id: 'task 1!@#' });
@@ -164,6 +170,7 @@ describe('normalizePlotTask_ACU', () => {
   });
 });
 
+// ═══ normalizePlotTasks_ACU ═══
 describe('normalizePlotTasks_ACU', () => {
   it('按 order 排序', () => {
     const source = { plotTasks: [{ id: 'a', order: 2 }, { id: 'b', order: 0 }] };
@@ -172,12 +179,14 @@ describe('normalizePlotTasks_ACU', () => {
   });
 });
 
+// ═══ normalizePlotPresetSelectionValue_ACU ═══
 describe('normalizePlotPresetSelectionValue_ACU', () => {
   it('正常预设名原样返回', () => {
     expect(normalizePlotPresetSelectionValue_ACU('预设A')).toBe('预设A');
   });
 });
 
+// ═══ ensurePlotPromptsArray_ACU ═══
 describe('ensurePlotPromptsArray_ACU', () => {
   it('对象格式迁移为数组', () => {
     const ps: any = { prompts: { mainPrompt: '主', systemPrompt: '系统' } };
@@ -187,6 +196,7 @@ describe('ensurePlotPromptsArray_ACU', () => {
   });
 });
 
+// ═══ normalizePlotPresetExcludeRules_ACU ═══
 describe('normalizePlotPresetExcludeRules_ACU', () => {
   it('删除旧标签字段', () => {
     const preset = { name: 'A', contextExtractTags: 'tag1', contextExcludeTags: 'tag2' };
@@ -196,6 +206,7 @@ describe('normalizePlotPresetExcludeRules_ACU', () => {
   });
 });
 
+// ═══ stripPlotPresetWorldbookEntrySelectionForExport_ACU ═══
 describe('stripPlotPresetWorldbookEntrySelectionForExport_ACU', () => {
   it('移除世界书条目选择', () => {
     const preset = {
@@ -208,6 +219,7 @@ describe('stripPlotPresetWorldbookEntrySelectionForExport_ACU', () => {
   });
 });
 
+// ═══ getLastOptimizedMessageIndex_ACU ═══
 describe('getLastOptimizedMessageIndex_ACU', () => {
 
   it('R8-09：缓存记录的 messageId 已不在聊天里时不按楼号回退到别的楼层', async () => {
@@ -222,6 +234,7 @@ describe('getLastOptimizedMessageIndex_ACU', () => {
   });
 });
 
+// ═══ ensureTagRulesCompat_ACU ═══
 describe('ensureTagRulesCompat_ACU', () => {
   it('R8-06：用户清空的排除规则（空数组）保持为空；字段缺失才补默认规则', () => {
     const cleared: any = { plotSettings: { contextExcludeRules: [], contextExcludeTags: '' } };
@@ -233,6 +246,7 @@ describe('ensureTagRulesCompat_ACU', () => {
   });
 });
 
+// ═══ resolveActivePlotPresetName_ACU ═══
 describe('resolveActivePlotPresetName_ACU', () => {
   it('fallbackToGlobal=false 时不回退到全局', () => {
     mockSettings.plotSettings.lastUsedPresetName = '全局预设';
@@ -240,6 +254,7 @@ describe('resolveActivePlotPresetName_ACU', () => {
   });
 });
 
+// ═══ getActivePlotEditorSettings_ACU ═══
 describe('getActivePlotEditorSettings_ACU', () => {
   it('activePlotEditorSettings 为 null 时回退到 settings.plotSettings', () => {
     const result = getActivePlotEditorSettings_ACU();
@@ -247,6 +262,7 @@ describe('getActivePlotEditorSettings_ACU', () => {
   });
 });
 
+// ═══ setActivePlotEditorSettings_ACU ═══
 describe('setActivePlotEditorSettings_ACU', () => {
   it('设置有效对象时调用兼容性处理', () => {
     const ps: any = { prompts: [], loopSettings: { quickReplyContent: [] } };
@@ -255,6 +271,7 @@ describe('setActivePlotEditorSettings_ACU', () => {
   });
 });
 
+// ═══ applyPlotPresetToSettings_ACU ═══
 describe('applyPlotPresetToSettings_ACU', () => {
   it('预设的 loopSettings 合并到 plotSettings', () => {
     const plotSettings: any = { prompts: [], loopSettings: { maxRetries: 3 } };
@@ -264,6 +281,7 @@ describe('applyPlotPresetToSettings_ACU', () => {
   });
 });
 
+// ═══ resetPlotSettingsToDefault_ACU ═══
 describe('resetPlotSettingsToDefault_ACU', () => {
   it('重置后保留 promptPresets 和 lastUsedPresetName', () => {
     const plotSettings: any = {
@@ -289,6 +307,7 @@ describe('resetPlotSettingsToDefault_ACU', () => {
   });
 });
 
+// ═══ replaceCurrentPlotSettingsWithSnapshot_ACU ═══
 describe('replaceCurrentPlotSettingsWithSnapshot_ACU', () => {
   it('用快照替换当前设置并保留 promptPresets', () => {
     vi.mocked(sanitizePlotSettingsSnapshotForChat_ACU).mockReturnValueOnce({ rateMain: 0.9 } as any);
@@ -319,6 +338,7 @@ describe('replaceCurrentPlotSettingsWithSnapshot_ACU', () => {
   });
 });
 
+// ═══ persistPlotPresetSelectionState_ACU ═══
 describe('persistPlotPresetSelectionState_ACU', () => {
   it('updateGlobal=true 时更新全局 lastUsedPresetName', () => {
     persistPlotPresetSelectionState_ACU('新预设', { updateGlobal: true });
@@ -336,6 +356,7 @@ describe('persistPlotPresetSelectionState_ACU', () => {
   });
 });
 
+// ═══ switchCurrentChatPlotPreset_ACU ═══
 describe('switchCurrentChatPlotPreset_ACU', () => {
   it('切换到默认预设时清除绑定并重置', () => {
     mockSettings.plotSettings.promptPresets = [];
@@ -357,6 +378,7 @@ describe('switchCurrentChatPlotPreset_ACU', () => {
   });
 });
 
+// ═══ clearCurrentChatPlotPresetOverride_ACU ═══
 describe('clearCurrentChatPlotPresetOverride_ACU', () => {
   it('清理当前聊天剧情快照和绑定，并切回跟随全局', async () => {
     vi.mocked(getCurrentChatPlotScopeState_ACU)

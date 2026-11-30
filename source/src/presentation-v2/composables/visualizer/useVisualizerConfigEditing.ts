@@ -93,6 +93,10 @@ function ensureEditableExportConfig(sheet: any): any {
   return target;
 }
 
+/**
+ * 额外索引列按表头名匹配（extraIndexColumns / extraIndexColumnModes），
+ * 改列名时同步过去，否则该列从额外索引里静默消失。
+ */
 function renameExtraIndexColumn(sheet: any, previousName: string, nextName: string): void {
   const config = sheet?.exportConfig;
   if (!config || typeof config !== 'object' || !previousName || previousName === nextName) return;
@@ -169,6 +173,7 @@ export function useVisualizerConfigEditing() {
   ]);
 
   const currentTableApiPreset = computed(() => {
+    // 覆盖按已保存的表名读写，草稿改名在模板保存成功后才迁移
     const sheetName = persistedSheetNameForOverrides_ACU(visualizer.templateBaseData, visualizer.currentSheetKey, currentSheet.value?.name);
     if (!sheetName || !settings_ACU.tableApiPresetOverridesByName) return '';
     return stringValue(settings_ACU.tableApiPresetOverridesByName[sheetName]).trim();
@@ -218,6 +223,7 @@ export function useVisualizerConfigEditing() {
   function renameSheet(value: string | number): void {
     const nextName = stringValue(value).trim();
     if (!nextName) return;
+    // 与新增表同款查重：改成另一张表的现有名会被放行提交，之后协调器按「表名规范化重复」拦死一切模板操作。
     const nextCanonicalForCheck = canonicalizeDisplayName_ACU(nextName);
     const currentKey = visualizer.currentSheetKey;
     const collides = Object.entries(visualizer.tempData || {}).some(([key, other]: [string, any]) => (
@@ -233,6 +239,10 @@ export function useVisualizerConfigEditing() {
     withSheet(sheet => {
       const previousName = stringValue(sheet.name).trim();
       sheet.name = nextName;
+      // 表身份靠规范化显示名 + tableAliases 匹配：改名时自动把旧名累积进
+      // 别名链，后续切模板（含切回仍用原名的模板）能按别名认回同一张表，数据继承。
+      // 规则与协调器 accumulateTableAliases_ACU 一致：canonical 去重、剔除新当前名
+      // （当前名本身参与精确匹配，自指别名无意义）、结果为空则删字段。
       const previousCanonical = canonicalizeDisplayName_ACU(previousName);
       const nextCanonical = canonicalizeDisplayName_ACU(nextName);
       if (previousCanonical && previousCanonical !== nextCanonical) {
@@ -282,6 +292,7 @@ export function useVisualizerConfigEditing() {
     if (!normalizedName) return;
     const sheet = currentSheet.value;
     if (!sheet) return;
+    // 与删除列同规格：有 DDL 时原子追加列定义，DDL 与表头不一致就不能保存模板
     let nextDDL: string | null = null;
     if (String(sheet.sourceData?.ddl || '').trim()) {
       const headers = ensureSheetContent(sheet)[0];
@@ -360,6 +371,8 @@ export function useVisualizerConfigEditing() {
 
   function validateDDL(): { valid: boolean; message: string } {
     const sheet = currentSheet.value;
+    // 统一契约：validator 只接受完整表头（首列为 row_id/行号/null 占位）；
+    // headers.value 是 slice(1) 业务表头，不能直接传入。
     const headerRow = Array.isArray(sheet?.content?.[0]) ? sheet.content[0] : [];
     return validateDDLTextAgainstHeaders_ACU(stringValue(sheet?.sourceData?.ddl), headerRow);
   }

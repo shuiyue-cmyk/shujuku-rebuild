@@ -1,3 +1,12 @@
+/**
+ * service/ai/prompt-builder/table-fill-tools.ts — 填表原生工具调用（可选项，默认关闭）
+ *
+ * 开关开启（settings tableFillNativeToolsEnabled === true）且非流式请求时，填表在
+ * 自定义直连通道挂载 table_sql 工具，主段整体切换为工具版（要求调用工具、正文不再写
+ * SQL）；开关关闭时提示词字节与历史完全一致。切换只改本次请求的内存副本，不写回设置。
+ * - 命中工具调用则参数合成为 <tableEdit> 块走既有解析链；未命中原样走正文提取兜底。
+ * - 流式请求不挂工具（delta 组装 tool_calls 复杂度高，降级为正文路径）。
+ */
 export const TABLE_SQL_TOOL_NAME_ACU = 'table_sql';
 
 export interface TableSqlToolDefinition_ACU {
@@ -32,6 +41,7 @@ const TABLE_SQL_TOOL_ACU: TableSqlToolDefinition_ACU = {
 
 export { TABLE_SQL_TOOL_ACU };
 
+/** SQLite 为唯一存储模式，填表只挂 table_sql 一个工具。 */
 export function buildTableFillNativeTools_ACU(_sqlite: boolean): TableSqlToolDefinition_ACU[] {
   return [TABLE_SQL_TOOL_ACU];
 }
@@ -44,6 +54,7 @@ DELETE FROM table_name WHERE row_id = 2;
 - 本轮没有任何修改时，sql 填空字符串。
 - 表格修改只能通过 table_sql 工具提交，正文中不要再写任何 SQL。`;
 
+/** 取主段 <thought> 内的分析步骤与纪要规则，工具化后原样沿用。 */
 function extractThoughtSteps_ACU(content: string): string | null {
   const start = content.indexOf('<thought>');
   const end = content.indexOf('</thought>', start);
@@ -58,6 +69,11 @@ function replacePromptSection_ACU(content: string, startMarker: string, endMarke
   return `${content.slice(0, start)}${replacement}${content.slice(end)}`;
 }
 
+/**
+ * 开关开启时的工具版主段：输出格式节整体换成工具提交节，结尾句同步切换。
+ * 缺输出格式节或 thought 块时原样返回（fail-closed：提示词保持正文版，
+ * 工具照挂，模型未调用时走正文兜底，不破坏填表）。
+ */
 export function buildTableSqlToolPrompt_ACU(content: unknown): string {
   const text = typeof content === 'string' ? content : String(content ?? '');
   if (!text) return text;
@@ -93,6 +109,13 @@ export type TableFillToolTurnResolution_ACU =
   | { ok: true; text: string; viaTool: boolean }
   | { ok: false; error: string };
 
+/**
+ * 把一次模型回复（正文 + 工具调用）归一为正文提取链可消费的文本。
+ * - 命中 table_sql：参数合成为 <tableEdit> 块；正文残留块剔除，避免下游取块规则
+ *   取到与工具不一致的内容。
+ * - 未调用：原样返回正文，走既有正文提取兜底。
+ * - 参数非 JSON / 缺 sql 字段：ok=false，调用方按可重试模型输出错误处理。
+ */
 export function resolveTableFillToolTurn_ACU(turn: TableFillTurn_ACU | null | undefined): TableFillToolTurnResolution_ACU {
   const content = typeof turn?.content === 'string' ? turn.content : '';
   const calls = (Array.isArray(turn?.toolCalls) ? turn.toolCalls : [])
@@ -114,6 +137,8 @@ export function resolveTableFillToolTurn_ACU(turn: TableFillTurn_ACU | null | un
     }
     if (value.trim()) parts.push(value.trim());
   }
+  // 工具调用全是空 sql、正文却写了块：模型把修改写在了正文里，按正文走；
+  // 照常剔除正文块会把这些修改吞成一次「零操作成功」，该楼还被记成已填。
   if (parts.length === 0 && /<tableEdit>[\s\S]*?<\/tableEdit>/i.test(content)) {
     return { ok: true, text: content, viaTool: false };
   }
@@ -122,6 +147,10 @@ export function resolveTableFillToolTurn_ACU(turn: TableFillTurn_ACU | null | un
   return { ok: true, text: residual ? `${residual}\n${block}` : block, viaTool: true };
 }
 
+/**
+ * 按开关构造「当前生效的默认主段」：供填表设置编辑器展示与「恢复默认」对齐。
+ * 逐段浅拷贝，不就地改写入参——否则默认值本身被工具化，关掉开关也回不去正文版。
+ */
 export function buildTableFillDefaultPromptSegments_ACU(segments: any[], toolEnabled: boolean): any[] {
     if (!Array.isArray(segments)) return segments;
     if (toolEnabled !== true) return segments.map(segment => ({ ...segment }));
@@ -133,10 +162,13 @@ export function buildTableFillDefaultPromptSegments_ACU(segments: any[], toolEna
 }
 
 export interface TableFillNativeToolsGate_ACU {
+  /** 用户可选项总开关（settings tableFillNativeToolsEnabled），默认关闭。 */
   enabled: boolean;
+  /** 本次请求是否为流式（流式 delta 不组装 tool_calls，直接走正文路径）。 */
   streaming: boolean;
 }
 
+/** 工具挂载纯判定：仅开启且非流式时为 true。 */
 export function shouldUseTableFillNativeTools_ACU(gate: TableFillNativeToolsGate_ACU): boolean {
   return !!gate && gate.enabled === true && gate.streaming !== true;
 }

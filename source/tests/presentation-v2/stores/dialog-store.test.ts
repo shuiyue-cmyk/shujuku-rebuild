@@ -1,4 +1,6 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { useDialogStore } from '../../../src/presentation-v2/stores/dialog-store';
@@ -47,6 +49,7 @@ describe('useDialogStore', () => {
     await expect(second).resolves.toBe('默认名称');
   });
 
+  // 确认框绑定弹出时的聊天；切到别的聊天后一律按取消处理，避免在新聊天上执行旧聊天的危险操作。
   it('切换到其他聊天时取消当前与排队中的弹窗，同一聊天不受影响', async () => {
     const { _set_currentChatFileIdentifier_ACU } = await import('../../../src/service/runtime/state-manager');
     _set_currentChatFileIdentifier_ACU('chat-a');

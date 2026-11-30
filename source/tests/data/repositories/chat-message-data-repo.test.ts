@@ -1,3 +1,7 @@
+/**
+ * tests/data/repositories/chat-message-data-repo.test.ts
+ * 消息级表格数据 CRUD 单元测试
+ */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../src/shared/json-helpers', () => ({
@@ -25,6 +29,7 @@ import {
   ISOLATED_TAG_METADATA_PATCH_CONFLICT_ACU,
 } from '../../../src/data/repositories/chat-message-data-repo';
 
+// ═══ 读取类 ═══
 
 describe('readIsolatedDataContainer_ACU', () => {
   it('同时返回全部隔离槽并保留默认空槽键', () => {
@@ -60,6 +65,7 @@ describe('ensureWritableIsolatedDataContainer_ACU（字符串形态容器统一�
     const raw = JSON.stringify({ tagA: { independentData: { sheet_9: { name: '原值' } } } });
     const msg: any = { TavernDB_ACU_IsolatedData: raw };
     const container = ensureWritableIsolatedDataContainer_ACU(msg);
+    // 模拟写入点就地改写（换槽位）后事务回滚还原原字符串的时序
     (container as any).tagA = { independentData: { sheet_9: { name: '被改写' } } };
     msg.TavernDB_ACU_IsolatedData = raw;
     expect(readIsolatedDataContainer_ACU(msg)?.tagA?.independentData?.sheet_9?.name).toBe('原值');
@@ -107,6 +113,7 @@ describe('isLegacyMatchForIsolation_ACU', () => {
   });
 });
 
+// ═══ 写入类 ═══
 
 
 
@@ -124,6 +131,7 @@ describe('writeMessageIdentity_ACU', () => {
   });
 });
 
+// ═══ 删除类 ═══
 
 describe('purgeSheetKeysFromMessage_ACU', () => {
 
@@ -1016,6 +1024,7 @@ describe('purgeManualRefillIncrementalSheetKeysFromMessage_ACU', () => {
         },
       },
     };
+    // SQLite 里反斜杠不是转义符：'C:' || 反斜杠 是完整字符串，之后的 inventory 仍是目标表
     const path = "'C:" + String.fromCharCode(92) + "'";
     msg.TavernDB_ACU_IsolatedData.tag1.storageFrame.logEntries[0].operations = [{
       kind: 'sql_batch',
@@ -1546,9 +1555,11 @@ describe('scanResidualFirstMessageScopeFields_ACU', () => {
   });
 });
 
+// ═══ 辅助类 ═══
 
 describe('hasAnyTableData_ACU', () => {
 
+  // V2 存储帧（storageFrame）也是表格数据，不能只认 V1 independentData。
   it('R1-04：指定 isolationKey 时认 V2 storageFrame', () => {
     const msg = {
       TavernDB_ACU_IsolatedData: {
@@ -1592,6 +1603,7 @@ describe('hasAnyTableData_ACU', () => {
     expect(hasAnyTableData_ACU(msg, undefined, { enabled: true, code: 'code_1' })).toBe(false);
   });
 
+  // `''` 是合法的默认槽键，不得与「未传」混同退化成容器级检查。
   it('G05-08：isolationKey=\'\' 直读默认槽——只有其它标签有数据时返回 false，未传时才做容器级检查', () => {
     const msg = {
       TavernDB_ACU_IsolatedData: {
@@ -1621,6 +1633,7 @@ describe('hasAnyTableData_ACU', () => {
   });
 
   it('G05-08：isolationKey=\'\' 且默认槽无数据时不因旧版字段以外的标签数据误报', () => {
+    // 字符串形态容器同样按 '' 直读（解析后判定）
     const msg = {
       TavernDB_ACU_IsolatedData: JSON.stringify({ tagB: { independentData: { sheet_0: { name: '表' } } } }),
     };
@@ -1648,6 +1661,7 @@ describe('cloneIsolatedData_ACU', () => {
   });
 });
 
+// ═══ metadata patch 边界（P1） ═══
 
 describe('patchIsolatedTagMetadata_ACU', () => {
   const validState = (indexId = 'idx-1') => ({
@@ -1680,6 +1694,8 @@ describe('patchIsolatedTagMetadata_ACU', () => {
 
   it('null msg 返回 no-op；空 isolationKey 是合法默认槽，照常写入', () => {
     expect(patchIsolatedTagMetadata_ACU(null, 'k', {})).toEqual({ changed: false, tagData: null });
+    // '' 是数据隔离关闭时的默认槽（getCurrentIsolationKey_ACU 缺省）：读侧 readIsolatedTagData 对 '' 直读，
+    // 写侧若 no-op 则向量指针永不落盘——每轮楼层更新全量重建 + 删除报「没有可删除的索引」的根因。
     const msg: any = {};
     const result = patchIsolatedTagMetadata_ACU(msg, '', {
       summaryVectorIndexState: validState('idx-default-slot'),
@@ -1826,6 +1842,7 @@ describe('patchIsolatedTagMetadata_ACU', () => {
   });
 });
 
+// 不就地改解析缓存/原容器，整体换字段（与同文件「整体换字段」契约一致）。
 describe('clearTableFieldsForIsolation_ACU', () => {
   it('R1-03：删除隔离槽时整体换字段，不改动原容器对象', () => {
     const originalContainer = { tag1: { independentData: { sheet_0: {} } }, tag2: { independentData: { sheet_1: {} } } };

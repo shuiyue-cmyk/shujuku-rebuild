@@ -1,3 +1,11 @@
+/**
+ * tests/presentation/triggers/settings-ui-connect-materialization.test.ts
+ * handleNewMessageDebounced_ACU 有界物化等待集成测试
+ *
+ * 核心回归场景（计划 T3.1）：GENERATION_ENDED 捕获时 chat 尾部是用户楼层，
+ * 防抖回调执行后 AI 楼层才追加进 chat → 必须解析到 AI 并进入 update_only，
+ * 而不是旧代码的 last_message_not_ai skip。
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => {
@@ -114,12 +122,17 @@ describe('handleNewMessageDebounced_ACU 有界物化等待', () => {
   it('捕获时用户锚点、防抖后追加 AI → 解析唯一候选并触发 update', async () => {
     const { handleNewMessageDebounced_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect');
 
+    // 第一次解析：pending（AI 尚未物化）
     m.resolveGeneratedAiMessageIndex.mockReturnValueOnce({ kind: 'pending_materialization', candidates: [] });
+    // 重试后：AI 已追加，解析成功
     m.resolveGeneratedAiMessageIndex.mockReturnValueOnce({ kind: 'resolved', messageIndex: 2 });
 
+    // 触发防抖，执行回调时 chat 仍为 [user, user]，之后（重试间隙）追加 AI
     const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
 
+    // 防抖 500ms
     await vi.advanceTimersByTimeAsync(500);
+    // 第一次重试等待 100ms 前追加 AI 楼层
     m.setChat([user, user, ai]);
     await vi.advanceTimersByTimeAsync(100);
 
@@ -145,7 +158,7 @@ describe('handleNewMessageDebounced_ACU 有界物化等待', () => {
     await vi.advanceTimersByTimeAsync(500 + 3 * 100);
     await promise;
 
-    expect(m.resolveGeneratedAiMessageIndex).toHaveBeenCalledTimes(4);
+    expect(m.resolveGeneratedAiMessageIndex).toHaveBeenCalledTimes(4); // 1 次初始 + 3 次重试
     expect(m.logAutoFillSkip).toHaveBeenCalledWith(
       'generated_ai_message_not_materialized',
       expect.objectContaining({ eventMessageId: 1 }),
@@ -173,11 +186,14 @@ describe('handleNewMessageDebounced_ACU 有界物化等待', () => {
   it('防抖期间切聊天 → chat_changed，丢弃且不污染新会话', async () => {
     const { handleNewMessageDebounced_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect');
 
+    // 第一次解析 pending，等待中模拟切聊天（currentChatFileIdentifier_ACU 变化）
     m.resolveGeneratedAiMessageIndex.mockReturnValueOnce({ kind: 'pending_materialization', candidates: [] });
 
     const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED', { ...baseIntent });
     await vi.advanceTimersByTimeAsync(500);
 
+    // 修改 state-manager mock 的 currentChatFileIdentifier_ACU 需要重新 import，这里用 chatKey 不匹配验证
+    // 直接模拟：重试前 chatKey 不匹配
     const stateManager = await import('../../../src/service/runtime/state-manager');
     (stateManager as any).currentChatFileIdentifier_ACU = 'chat-b';
     await vi.advanceTimersByTimeAsync(100);

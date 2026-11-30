@@ -358,6 +358,7 @@ describe('schema migration preflight', () => {
 
   it('首次定义防放宽：headers 同时变化时仍走原规划路径（不被首次定义分支放行）', async () => {
     const baseline = state(sheet({ sourceData: {} }));
+    // candidate headers 增加一列 quality，结构确实变化，不能借首次定义绕过
     const candidate = state(sheet({
       content: [['row_id', 'name', 'quality'], ['1', 'iron sword', null]],
       sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, name TEXT, quality TEXT);' },
@@ -376,5 +377,6 @@ describe('schema migration preflight', () => {
 
     const result = await preflightSchemaMigrations_ACU({ baselineData: baseline, candidateData: candidate });
 
+    // baseline 有 DDL 且 candidate 新增列，走原路径（存在可推导 mapping 时要求确认或 rebase），不因新增列被首次定义分支放行为 rebase
     expect(result.blockers).not.toEqual([]);
   });

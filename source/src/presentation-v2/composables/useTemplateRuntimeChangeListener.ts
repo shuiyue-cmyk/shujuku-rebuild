@@ -1,3 +1,7 @@
+/**
+ * 将非 Vue 的模板提交通知转换为 V2 响应式刷新信号。
+ * App 只安装一次监听；页面只观察 tick，因此不会把服务层耦合到 Vue。
+ */
 import { onBeforeUnmount, ref, type Ref } from 'vue';
 import {
   subscribeTemplateRuntimeChanges_ACU,

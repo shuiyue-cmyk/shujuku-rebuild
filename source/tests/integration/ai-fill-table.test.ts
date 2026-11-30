@@ -1,3 +1,8 @@
+/**
+ * tests/integration/ai-fill-table.test.ts
+ * I2 集成测试：AI 填表完整流程
+ * 验证 prompt 构建 → AI 调用 → 解析 → 应用的完整链路
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings, mockCurrentJsonTableDataRef } = vi.hoisted(() => ({
@@ -103,13 +108,14 @@ describe('I2: AI 填表完整流程', () => {
       const aiResponse = '<tableEdit>deleteRow(0, 0)</tableEdit>';
       parseAndApplyTableEdits_ACU(aiResponse, 'standard');
       const table = mockCurrentJsonTableDataRef.value.sheet_0;
+      // 删除后只剩 header
       expect(table.content.length).toBe(1);
     });
 
     it('空 tableEdit 块不修改数据', () => {
       const originalContent = JSON.parse(JSON.stringify(mockCurrentJsonTableDataRef.value.sheet_0.content));
       const result = parseAndApplyTableEdits_ACU('<tableEdit></tableEdit>', 'standard');
-      expect(result).toBe(true);
+      expect(result).toBe(true); // 空块返回 true（无编辑）
       expect(mockCurrentJsonTableDataRef.value.sheet_0.content).toEqual(originalContent);
     });
 

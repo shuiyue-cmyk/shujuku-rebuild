@@ -1,5 +1,18 @@
+/**
+ * service/runtime/template-vars/cell-utils.ts
+ * 表格单元格操作纯函数（getCellValue / normalizeOperators / compareValue / evaluateCellExpression）
+ * 从 helpers-template-vars.ts 拆出
+ */
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
 
+  /**
+   * 获取表格中指定单元格的值
+   * @param allTablesJson - 完整的表格数据对象
+   * @param tableName - 表格名
+   * @param rowName - 行标识（在任意列中匹配）
+   * @param colName - 列名（在表头中匹配）
+   * @returns {{ success: boolean, value: any, rawValue?: string, error?: string }}
+   */
   export function getCellValue_ACU(allTablesJson: any, tableName: string, rowName: string, colName: string) {
     try {
       if (!allTablesJson || typeof allTablesJson !== 'object') {
@@ -53,6 +66,9 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
     }
   }
 
+  /**
+   * 规范化运算符表达式（将全角运算符转换为半角）
+   */
   export function normalizeOperators_ACU(expression: string) {
     if (!expression || typeof expression !== 'string') return expression;
     return expression
@@ -65,6 +81,9 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
       .replace(/≠/g, '!=');
   }
 
+  /**
+   * 执行单个值的比较
+   */
   export function compareValue_ACU(cellValue: any, operator: string, compareValue: any) {
     const numCompareValue = parseFloat(compareValue);
     const isNumericComparison = !isNaN(numCompareValue) && isFinite(numCompareValue);
@@ -94,6 +113,13 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
     }
   }
 
+  /**
+   * 解析数值比较表达式（简化版）
+   * 支持格式：
+   * - 精确匹配：表格名/行标识/列名 > 50
+   * - 模糊匹配（某行）：表格名/行名 > 50
+   * - 模糊匹配（某列）：表格名/列名 > 50
+   */
   export function evaluateCellExpression_ACU(expression: string, allTablesJson: any) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -167,6 +193,7 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
     } else if (parts.length === 2) {
       const targetName = name1;
       let foundAnyCell = false;
+      // 行名在首个业务列：V2 表首列恒为 row_id（或 null 占位），按它认行条件会永远不成立
       const firstHeader = headerRow[0];
       const rowNameIndex = firstHeader === null || firstHeader === undefined || String(firstHeader).trim().toLowerCase() === 'row_id' ? 1 : 0;
       

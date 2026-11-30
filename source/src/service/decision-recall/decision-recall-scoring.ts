@@ -1,8 +1,16 @@
+/**
+ * service/decision-recall/decision-recall-scoring.ts — 决策召回的打分请求与结果解读（纯函数）。
+ *
+ * 一次请求 = 附加的世界书条目、前文与用户输入（state，只放一次）+ 一组纪要（每条一个五档单选题）。
+ * 决策接口的问题键只用于对应答案、不会发给模型，所以纪要的编码与内容都写在题干里。
+ * 得分 = 各档分值按模型给出的概率加权；没给概率时取所选档位的分值。
+ */
 import { readOptionProbability_ACU } from '../optimization/decision-gate';
 import type { DecisionRecallScoringContent_ACU } from '../../shared/decision-recall-defaults';
 
 export interface DecisionRecallRow_ACU {
   rowKey: string;
+  /** 在纪要表里的先后（越大越新），也是最终排列的表号顺序。 */
   rowOrder: number;
   indexCode: string;
   timeSpan: string;
@@ -15,6 +23,7 @@ export interface DecisionRecallScore_ACU {
   score: number;
 }
 
+/** 五档相关性，分值 1–5。顺序即选项顺序，从无关到强相关。 */
 export const DECISION_RECALL_LEVELS_ACU: readonly { label: string; score: number; description: string }[] = [
   { label: '无关', score: 1, description: '这件事与接下来的剧情没有关系' },
   { label: '弱相关', score: 2, description: '只有人物、地点或物品等表面重合，对接下来的剧情几乎没有影响' },
@@ -23,6 +32,10 @@ export const DECISION_RECALL_LEVELS_ACU: readonly { label: string; score: number
   { label: '强相关', score: 5, description: '接下来的剧情直接延续、回应或依赖这件事' },
 ];
 
+/**
+ * 分数 → 最近的档位标签（展示用，如「3.50 分 · 一般相关」）。
+ * 全库唯一出处：runtime 与决策召回页的测试输出都用这一份；平分取较低档。
+ */
 export function decisionRecallLevelLabel_ACU(score: number): string {
   return DECISION_RECALL_LEVELS_ACU.reduce((best, level) => (Math.abs(level.score - score) < Math.abs(best.score - score) ? level : best)).label;
 }
@@ -94,6 +107,7 @@ function readRowScore_ACU(answer: any): DecisionRecallScore_ACU | null {
   return chosen === undefined ? null : { score: chosen };
 }
 
+/** 读出本组每条纪要的得分；漏答或答了不认识档位的纪要不在结果里。 */
 export function interpretDecisionRecallBatchResponse_ACU(
   payload: any,
   rows: readonly DecisionRecallRow_ACU[],

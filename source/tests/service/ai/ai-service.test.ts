@@ -1,3 +1,7 @@
+/**
+ * tests/service/ai/ai-service.test.ts
+ * AI 调用服务 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -13,6 +17,8 @@ vi.mock('../../../src/data/gateways/ai-gateway', () => ({
   getHostRequestHeaders_ACU: mockGetHostRequestHeaders,
 }));
 
+// log 打点 mock 防噪；assertSafeHttpEndpoint_ACU 保留真身——
+// fetchAvailableModels_ACU 直接用传入 apiUrl 过 SSRF 守卫（V4-b：vi.fn() mock 曾让守卫永不生效）。
 vi.mock('../../../src/shared/utils', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/shared/utils')>();
   return {
@@ -23,6 +29,7 @@ vi.mock('../../../src/shared/utils', async (importOriginal) => {
 
 import { fetchAvailableModels_ACU, __clearModelListCacheForTests_ACU } from '../../../src/service/ai/ai-service';
 
+// 模拟 fetch
 const mockFetch = vi.fn();
 globalThis.fetch = mockFetch;
 
@@ -35,6 +42,7 @@ describe('fetchAvailableModels_ACU', () => {
   it('响应头之后正文停滞 ⇒ 探活窗口到点返回结构化超时，不会无限挂起', async () => {
     vi.useFakeTimers();
     try {
+      // 真实语义：signal 被 abort 后，尚未读完的响应体会以 AbortError 拒绝（undici 行为）。
       const abortRejection = (signal: any) => new Promise<any>((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
       });
@@ -46,6 +54,7 @@ describe('fetchAvailableModels_ACU', () => {
         json: () => abortRejection(init.signal),
       }));
       const pending = fetchAvailableModels_ACU('https://stalled.example/v1', 'sk-stalled');
+      // 探活前还有一道 SSRF 守卫的动态 import，需要多刷几个微任务才真正发出请求。
       for (let i = 0; i < 30; i++) await Promise.resolve();
       expect(mockFetch).toHaveBeenCalledTimes(1);
       vi.advanceTimersByTime(15_000);
@@ -125,6 +134,7 @@ describe('fetchAvailableModels_ACU', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('允许连接到自定义端点？');
     expect(result.error).toContain('信任并连接');
+    // 退回通用文案会让用户不知道第一步要去点弹窗
     expect(result.error).not.toContain('列表为空');
   });
 
@@ -182,6 +192,7 @@ describe('fetchAvailableModels_ACU', () => {
     expect(body.custom_include_headers).toBe('');
   });
 
+  // ── custom_api_format 透传（status 探活按接口协议切模型列表来源） ──
 
   function lastStatusBody(): any {
     return JSON.parse(mockFetch.mock.calls[mockFetch.mock.calls.length - 1][1].body);
@@ -194,6 +205,7 @@ describe('fetchAvailableModels_ACU', () => {
       await fetchAvailableModels_ACU('https://api.test', 'key', format);
 
       expect(lastStatusBody().custom_api_format).toBe(format);
+      // 探活仍走自定义源，且 base/密钥解析不受协议字段影响。
       expect(lastStatusBody().chat_completion_source).toBe('custom');
       expect(lastStatusBody().reverse_proxy).toBe('https://api.test');
       expect(lastStatusBody().custom_include_headers).toContain('key');
@@ -211,6 +223,7 @@ describe('fetchAvailableModels_ACU', () => {
     expect(body.reverse_proxy).toBe('https://api.test');
     expect(body.proxy_password).toBe('preset-key');
 
+    // 没填密钥：照旧填 custom_url，让 TT 回退到它「自定义」连接里存的密钥
     await fetchAvailableModels_ACU('https://keyless.test', '', 'openai_compat');
     expect(lastStatusBody().custom_url).toBe('https://keyless.test');
     expect(lastStatusBody().proxy_password).toBe('');
@@ -235,6 +248,7 @@ describe('fetchAvailableModels_ACU', () => {
 
     await fetchAvailableModels_ACU('https://api.test', 'key', undefined as any);
     expect(lastStatusBody().custom_api_format).toBe('');
+    // 同一归一键（缺省/空白/undefined 均归一为 ''）只探活一次
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
@@ -255,9 +269,11 @@ describe('fetchAvailableModels_ACU', () => {
     expect(normalizeStatusCustomApiFormat_ACU({ toString: () => 'openai_responses' })).toBe('openai_responses');
   });
 
+  // ═══ 探活超时（v9.1.8）：15s AbortController，探活请求必须可退出，UI 不停留在"正在检查" ═══
   it('探活 15s 无响应时按超时收敛为结构化失败', async () => {
     vi.useFakeTimers();
     try {
+      // 模拟遵循 signal 的 fetch：abort 触发时以 AbortError 拒绝
       mockFetch.mockImplementation((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
         init.signal!.addEventListener('abort', () => {
           const e = new Error('The operation was aborted');
@@ -267,7 +283,9 @@ describe('fetchAvailableModels_ACU', () => {
       }));
 
       const promise = fetchAvailableModels_ACU('https://api.test', 'key');
+      // fetch 在内部 await import(SSRF 守卫) 之后才发起：先清微任务再断言
       await vi.advanceTimersByTimeAsync(0);
+      // 请求携带 AbortSignal 且探活定时器已挂起
       const init = mockFetch.mock.calls[0][1] as RequestInit;
       expect(init.signal).toBeInstanceOf(AbortSignal);
       expect(vi.getTimerCount()).toBe(1);
@@ -277,7 +295,9 @@ describe('fetchAvailableModels_ACU', () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain('超时');
       expect(result.error).toContain('15');
+      // 授权窗等待也计入这 15s：超时文案须给出「先去点弹窗」的出路，否则用户只会反复重试
       expect(result.error).toContain('信任并连接');
+      // 收敛后清掉探活定时器，不留悬挂句柄
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -290,6 +310,7 @@ describe('fetchAvailableModels_ACU', () => {
       mockFetch.mockResolvedValue({ ok: true, json: async () => ({ models: [{ id: 'm' }] }) });
 
       const promise = fetchAvailableModels_ACU('https://api.test', 'key');
+      // fetch 在内部 await import(SSRF 守卫) 之后才发起：先清微任务再断言
       await vi.advanceTimersByTimeAsync(0);
       expect((mockFetch.mock.calls[0][1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
       const result = await promise;

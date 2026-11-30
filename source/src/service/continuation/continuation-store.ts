@@ -74,6 +74,7 @@ function requireInteger_ACU(value: unknown, path: string, minimum?: number): num
   return value;
 }
 
+/** 校验 0 到 maximum 之间的整数。上界存在的意义是：设得过大等于关闭兜底，应显式选 0 而不是靠大数糊弄。 */
 function requireBoundedInteger_ACU(value: unknown, path: string, maximum: number): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > maximum) {
     fail_ACU('CONTINUATION_ENVELOPE_INVALID', `字段必须是 0 到 ${maximum} 之间的整数：${path}`, { path });
@@ -98,6 +99,11 @@ function validateRules_ACU(value: unknown, path: string): { start: string; end: 
   });
 }
 
+/**
+ * 校验十组 Agent 提示词。
+ * @param raw 持久化里的 agentPrompts 字段
+ * @returns 逐组校验后的提示词集合
+ */
 function validateAgentPrompts_ACU(raw: unknown): ContinuationSettings_ACU['agentPrompts'] {
   if (!isRecord_ACU(raw)) fail_ACU('CONTINUATION_ENVELOPE_INVALID', 'settings.agentPrompts 必须是对象');
   requireKeys_ACU(raw, CONTINUATION_AGENT_PROMPT_KEYS_ACU, 'settings.agentPrompts');
@@ -115,6 +121,10 @@ function validateAgentPrompts_ACU(raw: unknown): ContinuationSettings_ACU['agent
   };
 }
 
+/**
+ * V17 → V18 只迁移已知的默认会话规则句。无法识别的结构或用户文本保持原样，
+ * 随后仍由 validateAgentPrompts_ACU 执行完整持久化校验。
+ */
 function migrateV17AgentPromptsToV18_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const currentMain = raw.main;
@@ -133,6 +143,11 @@ function migrateV17AgentPromptsToV18_ACU(raw: unknown): unknown {
   return changed ? { ...raw, main } : raw;
 }
 
+/**
+ * V18 → V19 converts only unchanged default non-root system segments to user.
+ * Some Codex-compatible gateways consolidate system messages ahead of chat
+ * history; retaining one static root system segment protects the cache prefix.
+ */
 function migrateV18AgentPromptsToV19_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw) || !Array.isArray(raw.main)) return raw;
   let changed = false;
@@ -150,6 +165,10 @@ function migrateV18AgentPromptsToV19_ACU(raw: unknown): unknown {
   return changed ? { ...raw, main } : raw;
 }
 
+/**
+ * V19 → V20 把未改写的运行时骨架段挪出提示词（改由会话追加快照），
+ * 并定向更新未改写的排布问答与历史导语。用户定制正文保持原样。
+ */
 function migrateV19AgentPromptsToV20_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw) || !Array.isArray(raw.main)) return raw;
   let changed = false;
@@ -174,9 +193,15 @@ function migrateV19AgentPromptsToV20_ACU(raw: unknown): unknown {
   return changed ? { ...raw, main } : raw;
 }
 
+/**
+ * V20 → V21 只替换总纲子代理中未改写的五个默认段。
+ * 其他角色、用户新增段与用户定制正文保持原样。
+ */
 function migrateV20AgentPromptsToV21_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw) || !Array.isArray(raw.arcArchitect)) return raw;
   const current = buildDefaultAgentArcArchitectPrompt_ACU();
+  // 目标段一律按语义槽位定位。V25 在契约段之后插入了卷级容量段，若仍按下标取 current[7]，
+  // 拿到的是容量段而不是任务段——V20 用户的总纲任务段会被整段覆盖成没有任何占位符的契约文字。
   const slotContent = (slot: AgentPromptSlotKey_ACU): string | undefined => findAgentPromptSlot_ACU(current, slot)?.content;
   const replacements = new Map<string, string | undefined>([
     [V20_DEFAULT_ARC_ARCHITECT_SYSTEM_ACU, slotContent('system')],
@@ -196,6 +221,7 @@ function migrateV20AgentPromptsToV21_ACU(raw: unknown): unknown {
   return changed ? { ...raw, arcArchitect } : raw;
 }
 
+/** V21 → V22 只替换已知默认段中的卷数规则，保留用户其余提示词定制。 */
 function migrateV21AgentPromptsToV22_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw) || !Array.isArray(raw.arcArchitect)) return raw;
   const replacements = new Map<string, string>([
@@ -214,6 +240,7 @@ function migrateV21AgentPromptsToV22_ACU(raw: unknown): unknown {
   return changed ? { ...raw, arcArchitect } : raw;
 }
 
+/** V22 → V23 对齐卷生命周期契约，只替换未改写的默认规则片段。 */
 function migrateV22AgentPromptsToV23_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const replaceDefaults = (segments: unknown, replacements: ReadonlyMap<string, string>): unknown => {
@@ -264,12 +291,14 @@ const V23_FINAL_INSTRUCTION_TEMPLATE_ACU = [
   '风格（可省略）：视角、节奏、叙述基调等本轮需要的特殊风格要求',
 ].join('\n');
 
+/** V26 追加的三段年代学默认段原文；还原历史默认形态与判断“是否已迁移”都以这份清单为准。 */
 const V26_CHRONOLOGY_SEGMENT_CONTENTS_ACU: readonly string[] = [
   V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU,
   V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU,
   V26_FINAL_REVIEWER_CHRONOLOGY_RULES_ACU,
 ];
 
+/** 从当前默认组剥离 V26 追加段，还原 V25 及更早版本的默认形态（V26 只增段、不改既有段原文）。 */
 function stripV26ChronologySegments_ACU(prompts: ContinuationSettings_ACU['agentPrompts']): ContinuationSettings_ACU['agentPrompts'] {
   for (const key of Object.keys(prompts) as (keyof ContinuationSettings_ACU['agentPrompts'])[]) {
     prompts[key] = prompts[key].filter(segment => !V26_CHRONOLOGY_SEGMENT_CONTENTS_ACU.includes(segment.content));
@@ -277,8 +306,13 @@ function stripV26ChronologySegments_ACU(prompts: ContinuationSettings_ACU['agent
   return prompts;
 }
 
+/**
+ * 从当前 V24 默认组精确还原 V23 默认组，仅用于识别未改写的存量默认段。
+ * 迁移时只有完整段（含角色、启用状态、可删除和 pinned 元数据）与还原结果一致才替换。
+ */
 function buildV23AgentPromptsForMigration_ACU(): ContinuationSettings_ACU['agentPrompts'] {
   const prompts = stripV26ChronologySegments_ACU(buildV33ContinuationAgentPrompts_ACU());
+  // 当前默认已包含 V25 容量段；冻结 V23 形态时必须先移除，否则按索引迁移会把后续段错配。
   prompts.arcArchitect = prompts.arcArchitect.filter(segment => segment.content !== V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU);
   const replacements: readonly (readonly [string, string])[] = [
     [AGENT_FINAL_INSTRUCTION_TEMPLATE_ACU, V23_FINAL_INSTRUCTION_TEMPLATE_ACU],
@@ -306,6 +340,7 @@ function buildV23AgentPromptsForMigration_ACU(): ContinuationSettings_ACU['agent
   return prompts;
 }
 
+/** V24 默认 Agent 形态：已经包含 pacing 改造，但尚未加入 V25 卷级容量段与 V26 年代学段。 */
 function buildV24AgentPromptsForMigration_ACU(): ContinuationSettings_ACU['agentPrompts'] {
   const prompts = stripV26ChronologySegments_ACU(buildV33ContinuationAgentPrompts_ACU());
   prompts.arcArchitect = prompts.arcArchitect.filter(segment => segment.content !== V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU);
@@ -319,6 +354,7 @@ function promptSegmentEquals_ACU(left: unknown, right: unknown): boolean {
   return leftKeys.length === rightKeys.length && leftKeys.every(key => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key]);
 }
 
+/** V23 → V24 仅升级完整未改写的默认 Agent 段，保留插入段与任意用户改写。 */
 function migrateV23AgentPromptsToV24_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const v23Defaults = buildV23AgentPromptsForMigration_ACU();
@@ -339,6 +375,7 @@ function migrateV23AgentPromptsToV24_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/** V24 → V25 只向仍保留默认总纲输出契约的提示词组插入卷级容量契约。 */
 function migrateV24AgentPromptsToV25_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw) || !Array.isArray(raw.arcArchitect)) return raw;
   if (raw.arcArchitect.some(segment => isRecord_ACU(segment) && segment.content === V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU)) return raw;
@@ -360,6 +397,11 @@ function migrateV24AgentPromptsToV25_ACU(raw: unknown): unknown {
   };
 }
 
+/**
+ * V25 → V26 向 main / maintainer / finalReviewer 三组提示词插入年代学默认段。
+ * 只在目标组仍保留紧邻的默认锚段（完整段一致）且尚未包含该段时插入；
+ * 锚段被用户改写时跳过该组，不向自定义提示词注入默认内容。
+ */
 function historicalPromptSlotMatch_ACU(role: 'main' | 'maintainer' | 'finalReviewer', anchor: { role?: string; content?: string }, segment: unknown): boolean {
   if (!isRecord_ACU(segment) || typeof segment.content !== 'string' || typeof anchor.content !== 'string') return false;
   const slots = ['system', 'arcPurpose', 'arcEpistemology', 'capabilityAnswer', 'actionRules', 'textProtocol', 'subagentRules', 'outputContract', 'task'] as const;
@@ -391,8 +433,16 @@ function migrateV25AgentPromptsToV26_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * V23 → V24 大纲提示词迁移：
+ * 1. 在未改写的默认节奏段后追加独立长篇日常契约；
+ * 2. 把未改写的 V23 协议段（system / 首条确认 / 方法论确认）精确替换为 V24 协议——V24 引入了
+ *    stage_role 与 turn 四维属性，不换这三段，老用户的大纲模型会一直按旧协议输出。
+ * 用户改写过的段一律保留原文。
+ */
 function migrateV23OutlinePromptToV24_ACU(raw: unknown): unknown {
   if (!Array.isArray(raw)) return raw;
+  // 旧链目标固定为 V38 冻结默认：当前默认（V39）是问答版，按内容谓词查找会错配。
   const defaults = buildV38DefaultContinuationOutlinePrompt_ACU();
   const findDefault = (predicate: (content: string) => boolean): ContinuationPromptSegment_ACU | undefined => defaults.find(segment => predicate(segment.content));
   const v24System = findDefault(content => content.startsWith('你是专业的小说阶段规划助手') && content.includes('<stage_role>'));
@@ -430,6 +480,11 @@ function migrateV23OutlinePromptToV24_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * V27 → V28 第一步：按历史默认段谱系把仍是旧默认原文的段换成当前默认。
+ * 逐段比对哈希与长度，命中即替换正文并对齐当前默认的角色（V17/V18 的规则段还是 system）；
+ * enabled / deletable / pinned 沿用用户持久化的值。任何不在谱系里的段（含用户改写）原样保留。
+ */
 function replaceAgentPromptsByLineage_ACU(raw: Record<string, unknown>): { next: Record<string, unknown>; changed: boolean } {
   const defaults = buildV33ContinuationAgentPrompts_ACU();
   const next = { ...raw };
@@ -453,6 +508,13 @@ function replaceAgentPromptsByLineage_ACU(raw: Record<string, unknown>): { next:
   return { next, changed };
 }
 
+/**
+ * V27 → V28 第二步：修复已知的结构性损坏。
+ * 子代理的任务段（pinned、不可删）是运行时的数据注入契约（$AGENT_TASK / $AGENT_READ_MATERIALS / 各固定资料）。
+ * V20→V21 曾按下标误迁，把总纲任务段的正文覆盖成 V25 卷级容量契约，但保留了它 pinned / 不可删的元数据——
+ * 于是持久化里出现「不可删的槽位上写着容量契约、整组再无 $AGENT_TASK」这一无法由用户操作产生的形态
+ * （UI 不允许删除该槽位，容量契约又是可删的普通段）。只修这一签名，整组自定义的提示词一律不动。
+ */
 function repairAgentPromptTaskSegments_ACU(raw: Record<string, unknown>): { next: Record<string, unknown>; changed: boolean } {
   const defaults = buildV33ContinuationAgentPrompts_ACU();
   const next = { ...raw };
@@ -471,6 +533,7 @@ function repairAgentPromptTaskSegments_ACU(raw: Record<string, unknown>): { next
     const repaired = [...segments];
     const corrupted = repaired[corruptedIndex] as Record<string, unknown>;
     repaired[corruptedIndex] = { ...corrupted, role: defaultTask.role, content: defaultTask.content };
+    // 容量契约本身随误迁一起丢了，按默认形态补回到任务段之前。
     const capacityElsewhere = repaired.some((segment, index) => index !== corruptedIndex
       && isRecord_ACU(segment) && segment.content === V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU);
     const defaultCapacity = defaults[key].find(segment => segment.content === V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU);
@@ -481,6 +544,10 @@ function repairAgentPromptTaskSegments_ACU(raw: Record<string, unknown>): { next
   return { next, changed };
 }
 
+/**
+ * V27 → V28：谱系替换 + 结构修复，再重跑 V25/V26 的幂等插段——
+ * 谱系替换把锚段对齐到当前默认后，此前因锚段不匹配而没插进去的卷级容量段与年代学段才能补上。
+ */
 function migrateV27AgentPromptsToV28_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const lineage = replaceAgentPromptsByLineage_ACU(raw);
@@ -491,6 +558,10 @@ function migrateV27AgentPromptsToV28_ACU(raw: unknown): unknown {
   return lineage.changed || repaired.changed || next !== repaired.next ? next : raw;
 }
 
+/**
+ * V28 → V29：谱系替换（主会话开局决策段），与上游 V29→V30 同构。
+ * TT 跳过上游 V29 的用户要求分支，本版本直接承载固定工作流。
+ */
 function migrateV28AgentPromptsToV29_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const lineage = replaceAgentPromptsByLineage_ACU(raw);
@@ -510,6 +581,11 @@ function migrateV29AgentPromptsToV30_ACU(raw: unknown): unknown {
   return changed ? { ...raw, main } : raw;
 }
 
+/**
+ * V30 → V31：用户要求资料区。谱系替换把 V30 的 $USER_INTENT 任务段换成
+ * $USER_REQUIREMENTS 累计要求段；大纲上下文段开头两行同步替换；用户定制段保留。
+ * （对标上游 V28→V29 用户要求分支，TT 本树顺延为 V30→V31。）
+ */
 function migrateV30AgentPromptsToV31_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const lineage = replaceAgentPromptsByLineage_ACU(raw);
@@ -522,6 +598,10 @@ function migrateV31AgentPromptsToV32_ACU(raw: unknown): unknown {
   return lineage.changed ? lineage.next : raw;
 }
 
+/**
+ * V32 → V33：信息边界纪律（TT 移植上游 0de0352，上游 V32；本树顺延为 V33）。
+ * 谱系替换把 V32 的任务段换成带【信息边界纪律】的当前默认；用户定制段保留。
+ */
 function migrateV32AgentPromptsToV33_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const lineage = replaceAgentPromptsByLineage_ACU(raw);
@@ -531,6 +611,7 @@ function migrateV32AgentPromptsToV33_ACU(raw: unknown): unknown {
 function migrateV33AgentPromptsToV34_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const previous = buildV33ContinuationAgentPrompts_ACU();
+  // 按段位替换，目标必须是 V38 冻结默认（与 V33 段位对齐），不能随当前默认漂移。
   const current = buildV38ContinuationAgentPrompts_ACU();
   let changed = false;
   const next = { ...raw };
@@ -547,6 +628,9 @@ function migrateV33AgentPromptsToV34_ACU(raw: unknown): unknown {
       return { ...segment, content: current[role][entry.index].content };
     });
   }
+  // 统一派遣策略（TT 移植上游 3ba6460d 子集）：V33→V34  lineage 只覆盖 v34Content 的 SQL 改写，
+  // 调度语句（条件审查/beat 保底/reviewer 移除）与 composer 自查、终审兜底需按本地 V34 槽位幂等补齐，
+  // 否则历史版本迁移后仍停留在旧派遣文本（谱系回归即覆盖此情形）。用户改写段不命中旧原文则原样保留。
   const migrateDispatch_ACU = (role: string, segments: unknown): unknown => {
     if (!Array.isArray(segments)) return segments;
     return segments.map(segment => {
@@ -595,6 +679,12 @@ function migrateV33AgentPromptsToV34_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * V34 → V35（TT 移植上游 86be318e 的快照资料边界）：运行时快照模板删去【表格目录】$TABLE_CATALOG 段，
+ * 排布问答里描述快照内容的枚举按谱系同步收窄。谱系替换只命中与冻结的 V34 默认全文逐字相同的段
+ * （角色 + 长度 + 哈希 + 原文四重校验），用户改写段原样保留；替换后内容等于当前默认，再跑一遍不再命中，天然幂等。
+ * T13 的 dispatch 补齐链冻结在 buildV34ContinuationAgentPrompts_ACU 装配里，本步不触碰、也不可再触碰。
+ */
 function migrateV34AgentPromptsToV35_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const previous = buildV34ContinuationAgentPrompts_ACU();
@@ -617,6 +707,13 @@ function migrateV34AgentPromptsToV35_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * V35 → V36（TT 移植上游 ce867f86 user-prefill 切换批）：尾部 assistant 预填充段换成
+ * user + USER_PREFILL，主文本协议段与子代理 system 段的并发协议追加按谱系同步。谱系替换
+ * 只命中与冻结的 V35 默认全文逐字相同的段（角色 + 长度 + 哈希 + 原文四重校验），命中后
+ * 角色随 V36 形态一起换；用户改写段原样保留，终审任务收尾段等本就非 assistant 的尾段不触碰。
+ * 替换后内容等于当前默认，再跑一遍不再命中，天然幂等。
+ */
 function migrateV35AgentPromptsToV36_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const previous = buildV35ContinuationAgentPrompts_ACU();
@@ -639,6 +736,11 @@ function migrateV35AgentPromptsToV36_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * V36 → V37-agent（TT 移植上游 e35f758d 进度校准批）：主会话动作枚举、我能做的、
+ * 文本协议与规则段追加按谱系同步。只命中与冻结的 V36 默认全文逐字相同的段
+ * （角色 + 长度 + 哈希 + 原文四重校验）；用户改写段原样保留。再跑一遍不再命中，幂等。
+ */
 function migrateV36AgentPromptsToV37_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const previous = buildV36ContinuationAgentPrompts_ACU();
@@ -661,6 +763,11 @@ function migrateV36AgentPromptsToV37_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * V36 → V37（TT 移植上游 255dfd62）：outlinePrompt 独立存放，V36 漏掉了它。
+ * 仅当尾段恰为冻结的 V36 默认上下文注入段（V31 全文逐字）时追加 user 预填充尾段；
+ * 用户定制收尾不强刷。已带预填充尾段的组再跑不命中，幂等。
+ */
 function migrateV36OutlinePromptToV37_ACU(raw: unknown): unknown {
   if (!Array.isArray(raw) || !raw.length) return raw;
   const last = raw[raw.length - 1];
@@ -680,6 +787,7 @@ function migrateV30OutlinePromptToV31_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/** V26 → V27：只在上下文注入段未改写时换成带账本注入的新段。 */
 function migrateV26OutlinePromptToV27_ACU(raw: unknown): unknown {
   if (!Array.isArray(raw)) return raw;
   let changed = false;
@@ -691,8 +799,15 @@ function migrateV26OutlinePromptToV27_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/**
+ * 校验十个角色的 AI 渠道配置。
+ * @param raw 持久化里的 agentApiPresets 字段
+ * @returns 逐角色校验后的渠道配置
+ */
 function validateAgentApiPresets_ACU(raw: unknown): ContinuationSettings_ACU['agentApiPresets'] {
   if (!isRecord_ACU(raw)) fail_ACU('CONTINUATION_ENVELOPE_INVALID', 'settings.agentApiPresets 必须是对象');
+  // 新增渠道角色时存量信封必然缺键。提示词组有版本强刷兜底，渠道配置没有——不在这里补默认
+  // 就会让所有旧信封报「缺少持久化字段」而整体加载失败。缺失即 inherit，与新建默认一致。
   for (const role of CONTINUATION_AGENT_API_PRESET_ROLES_ACU) {
     if (!Object.prototype.hasOwnProperty.call(raw, role)) raw[role] = { mode: 'inherit', presetName: '' };
   }
@@ -708,6 +823,10 @@ function validateAgentApiPresets_ACU(raw: unknown): ContinuationSettings_ACU['ag
   return result;
 }
 
+/**
+ * 校验 read/search 单批次上限配置。接受正整数（固定 token 数）或 "1%"-"100%" 百分比串
+ * （按 agentHistoryTokenBudget 折算）；非法值直接拒绝而不是静默回退，与信封其余字段同构。
+ */
 function validateReadTokenBudget_ACU(raw: unknown): number | string {
   if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) return raw;
   if (typeof raw === 'string') {
@@ -778,6 +897,10 @@ function validateWebResearchSettings_ACU(raw: unknown): ContinuationSettings_ACU
   };
 }
 
+/**
+ * 校验 Agent 运行预算。六项各有边界：上界防止「设个大数等于关闭护栏」，
+ * 下界区分「必须至少一次」（迭代/同代理/并发）与「0 即显式关闭」（派工/读取/工具轮）。
+ */
 function validateAgentRunBudget_ACU(raw: unknown): ContinuationSettings_ACU['agentRunBudget'] {
   if (!isRecord_ACU(raw)) fail_ACU('CONTINUATION_ENVELOPE_INVALID', 'settings.agentRunBudget 必须是对象');
   requireKeys_ACU(raw, ['maxIterations', 'maxDelegations', 'maxSameAgent', 'maxConcurrent', 'maxReads', 'maxExtraReads'], 'settings.agentRunBudget');
@@ -797,6 +920,16 @@ function validateAgentRunBudget_ACU(raw: unknown): ContinuationSettings_ACU['age
   };
 }
 
+/**
+ * 校验一份独立的续写设置（信封之外的来源，如全局设置副本）。
+ * 复用信封同一套校验：含历史字段无感迁移与提示词版本强刷，旧格式副本读出来即是当前版本。
+ * @param raw 待校验的设置对象（会被就地迁移，调用方应传入深拷贝）
+ * @returns 校验通过的完整设置
+ */
+/**
+ * 整组是否仍是某版冻结默认：段数相同，且逐段角色、正文与启用状态都相同。
+ * deletable / pinned 是结构旗标，用户在界面上改不了，不参与判断。
+ */
 function isUntouchedDefaultPromptGroup_ACU(raw: unknown, frozen: readonly ContinuationPromptSegment_ACU[]): boolean {
   if (!Array.isArray(raw) || raw.length !== frozen.length) return false;
   return raw.every((segment, index) => isRecord_ACU(segment)
@@ -805,6 +938,11 @@ function isUntouchedDefaultPromptGroup_ACU(raw: unknown, frozen: readonly Contin
     && (segment.enabled !== false) === (frozen[index].enabled !== false));
 }
 
+/**
+ * V38 → V39（跟进上游问答版默认提示词）：用户选「只升级没动过的默认提示词」。
+ * 按角色整组判断：整组与 V38 冻结默认逐段相同才换成 V39 默认；改过任何一段（正文、启用、增删段）
+ * 的整组原样保留，不做逐段拼接——新旧两版结构不同，拼接只会得到前后矛盾的提示词。
+ */
 function migrateV38AgentPromptsToV39_ACU(raw: unknown): unknown {
   if (!isRecord_ACU(raw)) return raw;
   const previous = buildV38ContinuationAgentPrompts_ACU();
@@ -812,6 +950,7 @@ function migrateV38AgentPromptsToV39_ACU(raw: unknown): unknown {
   let changed = false;
   const next = { ...raw };
   for (const role of Object.keys(current) as Array<keyof ContinuationAgentPrompts_ACU>) {
+    // reviewer 与 requirementsMaintainer 两版相同，无需替换。
     if (JSON.stringify(current[role]) === JSON.stringify(previous[role])) continue;
     if (!isUntouchedDefaultPromptGroup_ACU(raw[role], previous[role])) continue;
     next[role] = current[role];
@@ -820,6 +959,7 @@ function migrateV38AgentPromptsToV39_ACU(raw: unknown): unknown {
   return changed ? next : raw;
 }
 
+/** V38 → V39 阶段大纲：同上，整组与 V38 冻结默认相同才换成 V39 问答版。 */
 function migrateV38OutlinePromptToV39_ACU(raw: unknown): unknown {
   return isUntouchedDefaultPromptGroup_ACU(raw, buildV38DefaultContinuationOutlinePrompt_ACU()) ? buildDefaultContinuationOutlinePrompt_ACU() : raw;
 }
@@ -830,7 +970,11 @@ export function validateContinuationSettings_ACU(raw: unknown): ContinuationSett
 
 function validateSettings_ACU(raw: unknown): ContinuationSettings_ACU {
   if (!isRecord_ACU(raw)) fail_ACU('CONTINUATION_ENVELOPE_INVALID', 'settings 必须是对象');
+  // V7 及更早的信封带 turnInstructionPrompt 且没有 agentPrompts。严格键校验会把它判成未知字段，
+  // 所以先就地迁移：丢掉退役字段、补上 Agent 提示词，再进入正常校验。
   if (Object.prototype.hasOwnProperty.call(raw, 'turnInstructionPrompt')) delete raw.turnInstructionPrompt;
+  // 缺键补的默认要与信封版本对齐：V39 之前的信封补 V38 冻结默认，随后由迁移链统一升级，
+  // 不能直接塞 V39 问答版再让旧链按段位去改它。
   const missingPromptDefaults = (): ContinuationAgentPrompts_ACU => (raw.promptForceDefaultVersion === CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU
     ? buildDefaultContinuationAgentPrompts_ACU()
     : buildV38ContinuationAgentPrompts_ACU());
@@ -838,20 +982,28 @@ function validateSettings_ACU(raw: unknown): ContinuationSettings_ACU {
   if (isRecord_ACU(raw.agentPrompts) && !Object.prototype.hasOwnProperty.call(raw.agentPrompts, 'finalReviewer')) {
     raw.agentPrompts.finalReviewer = missingPromptDefaults().finalReviewer;
   }
+  // 网页检索子代理晚于其余提示词组加入；存量信封缺键即补默认，不必整组重刷（不设 V29）。
   if (isRecord_ACU(raw.agentPrompts) && !Object.prototype.hasOwnProperty.call(raw.agentPrompts, 'webResearcher')) {
     raw.agentPrompts.webResearcher = missingPromptDefaults().webResearcher;
   }
+  // 写作指令编排子代理随固定工作流加入；存量信封缺键即补默认。
   if (isRecord_ACU(raw.agentPrompts) && !Object.prototype.hasOwnProperty.call(raw.agentPrompts, 'instructionComposer')) {
     raw.agentPrompts.instructionComposer = missingPromptDefaults().instructionComposer;
   }
+  // 用户要求维护子代理随 V31 加入；存量信封缺键即补默认，不必整组重刷。
   if (isRecord_ACU(raw.agentPrompts) && !Object.prototype.hasOwnProperty.call(raw.agentPrompts, 'requirementsMaintainer')) {
     raw.agentPrompts.requirementsMaintainer = missingPromptDefaults().requirementsMaintainer;
   }
   if (!Object.prototype.hasOwnProperty.call(raw, 'webResearch')) raw.webResearch = buildDefaultContinuationWebResearchSettings_ACU();
+  // 渠道按角色拆分之前的信封没有 agentApiPresets；就地补默认（全 inherit）即无感迁移。
   if (!Object.prototype.hasOwnProperty.call(raw, 'agentApiPresets')) raw.agentApiPresets = buildDefaultContinuationAgentApiPresets_ACU();
+  // 主 Agent 会话改造之前的信封没有这两项；补默认即无感迁移，不必让用户重建配置。
   if (!Object.prototype.hasOwnProperty.call(raw, 'storyWindowFloors')) raw.storyWindowFloors = AGENT_STORY_WINDOW_DEFAULT_ACU;
   if (!Object.prototype.hasOwnProperty.call(raw, 'agentHistoryTokenBudget')) raw.agentHistoryTokenBudget = AGENT_HISTORY_TOKEN_BUDGET_DEFAULT_ACU;
+  // 旧默认 24000 的统计口径只算会话历史；口径改为「实际读取的完整上下文」后，24000 连提示词
+  // 骨架都容不下，会导致每轮都触发压缩。该值从未是有效的主动选择，无条件迁到新默认。
   if (raw.agentHistoryTokenBudget === 24000) raw.agentHistoryTokenBudget = AGENT_HISTORY_TOKEN_BUDGET_DEFAULT_ACU;
+  // Agent 工具化改造之前的信封没有这三项；补默认即无感迁移。
   if (!Object.prototype.hasOwnProperty.call(raw, 'storyTailFloors')) raw.storyTailFloors = AGENT_STORY_TAIL_FLOORS_DEFAULT_ACU;
   if (!Object.prototype.hasOwnProperty.call(raw, 'agentReadTokenBudget')) raw.agentReadTokenBudget = AGENT_READ_TOKEN_BUDGET_DEFAULT_ACU;
   if (!Object.prototype.hasOwnProperty.call(raw, 'agentReadFallbackTokens')) raw.agentReadFallbackTokens = AGENT_READ_FALLBACK_TOKENS_DEFAULT_ACU;
@@ -859,12 +1011,20 @@ function validateSettings_ACU(raw: unknown): ContinuationSettings_ACU {
     raw.finalReview = { enabled: false, readTokenBudget: CONTINUATION_FINAL_REVIEW_READ_TOKEN_BUDGET_DEFAULT_ACU, maxExtraReads: CONTINUATION_FINAL_REVIEW_MAX_EXTRA_READS_DEFAULT_ACU };
   }
   if (!Object.prototype.hasOwnProperty.call(raw, 'workflow')) raw.workflow = buildDefaultContinuationWorkflowSettings_ACU();
+  // 节奏规则从「每阶段固定低压占比」改为「阶段形态 + 跨阶段连续高压上限」，旧键已无对应语义：
+  // 直接丢掉并补新键的默认值，保留旧值反而会把用户配过的比例误当成新语义使用。
   if (Object.prototype.hasOwnProperty.call(raw, 'downtimeTurnRatio')) delete raw.downtimeTurnRatio;
   if (!Object.prototype.hasOwnProperty.call(raw, 'maxConsecutivePressureTurns')) raw.maxConsecutivePressureTurns = CONTINUATION_MAX_CONSECUTIVE_PRESSURE_TURNS_DEFAULT_ACU;
+  // 缓存前缀优化（V16）之前的信封没有该开关；缺失即默认开启，与新建默认一致。
   if (!Object.prototype.hasOwnProperty.call(raw, 'promptCacheEnabled')) raw.promptCacheEnabled = true;
+  // contextTurnCount 在续写链路里从未被任何渲染消费（V17 起彻底退役）；直接丢掉即无感迁移。
   if (Object.prototype.hasOwnProperty.call(raw, 'contextTurnCount')) delete raw.contextTurnCount;
+  // Agent 运行预算开放为设置（V17）之前的信封没有该字段；补默认即无感迁移。
   if (!Object.prototype.hasOwnProperty.call(raw, 'agentRunBudget')) raw.agentRunBudget = { ...DEFAULT_AGENT_RUN_BUDGET_ACU };
+  // 短正文质量门（V9.0.3 曾整链删除，现恢复）：旧信封没有该键时补默认 1000，
+  // 含该键的旧信封走下面的 keys/requireInteger 正常校验，不再报未知键。
   if (!Object.prototype.hasOwnProperty.call(raw, 'minGenerationTokens')) raw.minGenerationTokens = CONTINUATION_MIN_GENERATION_TOKENS_DEFAULT_ACU;
+  // 总纲卷数与阶段轮次是两条独立的尺度。旧信封没有卷数计划时默认采用中线档。
   if (!Object.prototype.hasOwnProperty.call(raw, 'storyArcVolumePlan')) raw.storyArcVolumePlan = 'medium';
   if (!Object.prototype.hasOwnProperty.call(raw, 'customStoryArcVolumeCount')) raw.customStoryArcVolumeCount = null;
   const keys = ['stageSize', 'customTurnMin', 'customTurnMax', 'storyArcVolumePlan', 'customStoryArcVolumeCount', 'outlinePreview', 'autoNextStage', 'maxAutomaticStages', 'loopTags', 'loopDelaySeconds', 'totalDurationMinutes', 'retryDelaySeconds', 'generationRetryLimit', 'internalAiRetryLimit', 'minGenerationTokens', 'maxConsecutivePressureTurns', 'storyWindowFloors', 'agentHistoryTokenBudget', 'storyTailFloors', 'agentReadTokenBudget', 'agentReadFallbackTokens', 'finalReview', 'workflow', 'webResearch', 'contextExtractRules', 'contextExcludeRules', 'agentRunBudget', 'apiPresetMode', 'fixedApiPresetName', 'promptCacheEnabled', 'agentApiPresets', 'outlinePrompt', 'agentPrompts'];
@@ -938,6 +1098,7 @@ function validateSettings_ACU(raw: unknown): ContinuationSettings_ACU {
     && promptForceDefaultVersion !== CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V37_ACU
     && promptForceDefaultVersion !== CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V38_ACU
     && promptForceDefaultVersion !== CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU) {
+    // 重置到 V38 冻结默认并标为 V28，沿既有链跑到 V38 后再整组升级到 V39（链对冻结默认是恒等的）。
     outlinePrompt = buildV38DefaultContinuationOutlinePrompt_ACU();
     agentPrompts = buildV38ContinuationAgentPrompts_ACU();
     promptForceDefaultVersion = CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V28_ACU;
@@ -956,11 +1117,14 @@ function validateSettings_ACU(raw: unknown): ContinuationSettings_ACU {
     promptForceDefaultVersion = CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V26_ACU;
   }
   if (promptForceDefaultVersion === CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V26_ACU) {
+    // V24 当初漏换的协议段在 V26 用户身上同样存在；这一步对已是 V24 协议的段无效果，可安全重跑。
     outlinePrompt = migrateV23OutlinePromptToV24_ACU(outlinePrompt);
     outlinePrompt = migrateV26OutlinePromptToV27_ACU(outlinePrompt);
     promptForceDefaultVersion = CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V27_ACU;
   }
   if (promptForceDefaultVersion === CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V27_ACU) {
+    // 已经带着 V27 标记的信封里可能存着被误迁的总纲提示词（任务段被覆盖成容量契约），
+    // 谱系替换与结构修复都是幂等的，对健康的 V27 默认组不产生任何改动。
     agentPrompts = migrateV27AgentPromptsToV28_ACU(agentPrompts);
     promptForceDefaultVersion = CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V28_ACU;
   }
@@ -1123,6 +1287,7 @@ function validateTask_ACU(raw: unknown, settings: ContinuationSettings_ACU): Con
   const stages = raw.stages.map((stage, index) => {
     const path = `activeTask.stages[${index}]`;
     if (!isRecord_ACU(stage)) fail_ACU('CONTINUATION_ENVELOPE_INVALID', `阶段必须是对象：${path}`);
+    // 阶段纪要统计链（chronicle*）在 V17 彻底退役；旧信封先就地丢弃再进入严格键校验。
     for (const legacyKey of ['chronicleStartCount', 'chronicleEndCount', 'chronicleAddedCount', 'chronicleRange']) {
       if (Object.prototype.hasOwnProperty.call(stage, legacyKey)) delete stage[legacyKey];
     }
@@ -1145,6 +1310,7 @@ function validateTask_ACU(raw: unknown, settings: ContinuationSettings_ACU): Con
     });
     const activeRevision = requireInteger_ACU(stage.activeRevision, `${path}.activeRevision`, 1);
     if (!revisionNumbers.has(activeRevision)) fail_ACU('CONTINUATION_ENVELOPE_INVALID', `activeRevision 未指向现有 revision：${path}`);
+    // 进度校准基线：引用必须指向现有 revision，总轮不能超纲，时间线偏移不能超出现有长度。
     const timelineLength = Array.isArray(raw.timeline) ? raw.timeline.length : 0;
     const progressAdjustments = (() => {
       if (!('progressAdjustments' in stage)) return {};
@@ -1205,6 +1371,7 @@ function validateTask_ACU(raw: unknown, settings: ContinuationSettings_ACU): Con
   return { taskId: requireString_ACU(raw.taskId, 'activeTask.taskId'), originInstruction: requireString_ACU(raw.originInstruction, 'activeTask.originInstruction'), status, createdAt: requireInteger_ACU(raw.createdAt, 'activeTask.createdAt', 0), updatedAt: requireInteger_ACU(raw.updatedAt, 'activeTask.updatedAt', 0), runStartedAt: raw.runStartedAt === null ? null : requireInteger_ACU(raw.runStartedAt, 'activeTask.runStartedAt', 0), deadlineAt: raw.deadlineAt === null ? null : requireInteger_ACU(raw.deadlineAt, 'activeTask.deadlineAt', 0), runStageCount, stageBudgetBaseCount, activeStageId, stages, timeline: validateTimeline_ACU(raw.timeline), stopReason, lastError: lastError as any, ...progressSelections, ...('pendingHostTurn' in raw ? { pendingHostTurn: validatePendingHostTurn_ACU(raw.pendingHostTurn) } : {}) } as ContinuationEnvelope_ACU['activeTask'];
 }
 
+/** 仅供测试：清空信封深校验记忆化（测试隔离 hygiene，非计数）。 */
 export function __resetContinuationEnvelopeCachesForTests_ACU(): void {
   validatedEnvelopeMemo_ACU = new WeakMap();
 }
@@ -1255,9 +1422,26 @@ function assertChatContext_ACU(context: ReturnType<typeof captureChatContext_ACU
   }
 }
 
+/**
+ * 信封校验结论记忆化：键是首楼 `_qrf_continuation` 字段的 raw 对象引用。
+ *
+ * 缓存失效条件：对 `_qrf_continuation` 的写入只有
+ *   ①replaceWithinQueue_ACU：`firstMessage[FIELD] = validatedCandidate`（整体替换新对象）；
+ *   ②restoreFirstFloorField_ACU：还原 previousValue 或 delete（整体替换/删除）；
+ *   ③宿主重新载入聊天：换新首楼对象与字段对象。
+ * 三条都不是对既有信封对象的原地 mutation，因此「引用相同 ⇒ 内容相同」成立，
+ * 换对象即天然失效，不需要版本号。
+ *
+ * 记忆化的是**校验结论**而不是交给调用方的对象：命中时交出深拷贝，保持
+ * 「每次 read 都拿到一份私有对象图」的既有契约（readPersisted 的返回值会流进
+ * orchestrator 的 mutator 与 reconcile 路径，共享引用被就地改会污染后续每一次读）。
+ * 未命中时把深拷贝留给记忆化、本次直接交出校验产物：每个 raw 仅多一次克隆，之后每次 read 省一整遍深校验。
+ */
 let validatedEnvelopeMemo_ACU: WeakMap<object, ContinuationEnvelope_ACU> = new WeakMap();
 
 function cloneValidatedEnvelope_ACU<T>(envelope: T): T {
+  // 校验产物是纯 JSON 数据（无 Date/Map/类实例），structuredClone 可用；
+  // 万一宿主环境缺失则退回 JSON 往返。
   return typeof structuredClone === 'function' ? structuredClone(envelope) : JSON.parse(JSON.stringify(envelope));
 }
 
@@ -1269,6 +1453,8 @@ function readRawEnvelope_ACU(firstMessage: Record<string, unknown>): Continuatio
   if (memo) {
     return cloneValidatedEnvelope_ACU(memo);
   }
+  // 迁移校验会就地改写候选（删退役字段、补默认、强刷提示词）：只交给副本，读取不得改动首楼原始数据，
+  // 校验中途失败也不能留下半迁移的对象被宿主下次保存聊天写回（上游 bf3bc1dc）。
   const validated = validateContinuationEnvelope_ACU(cloneValidatedEnvelope_ACU(raw));
   validatedEnvelopeMemo_ACU.set(raw, cloneValidatedEnvelope_ACU(validated));
   return validated;
@@ -1279,6 +1465,9 @@ function restoreFirstFloorField_ACU(firstMessage: Record<string, unknown>, hadPr
   else delete firstMessage[CONTINUATION_FIRST_FLOOR_FIELD_ACU];
 }
 
+/**
+ * First-floor-only persistence. This module deliberately does not call any chatMetadata helper.
+ */
 export class FirstFloorContinuationStore_ACU {
   private static writeTailsByChatIdentity_ACU = new Map<string, Promise<void>>();
 
@@ -1292,6 +1481,7 @@ export class FirstFloorContinuationStore_ACU {
     );
   }
 
+  /** Reads the validated persisted snapshot without applying reload recovery. Runtime state machines must use this. */
   readPersisted(): ContinuationEnvelope_ACU | null {
     const context = captureChatContext_ACU();
     return readRawEnvelope_ACU(context.firstMessage);
@@ -1312,6 +1502,7 @@ export class FirstFloorContinuationStore_ACU {
     }, guard);
   }
 
+  /** Updates the persisted snapshot without deriving a reload pause transition. */
   async updatePersistedAtomically(mutator: (current: ContinuationEnvelope_ACU | null) => ContinuationEnvelope_ACU, guard?: ContinuationWriteGuard_ACU): Promise<void> {
     return this.enqueueWrite_ACU(async context => {
       assertChatContext_ACU(context);
@@ -1364,6 +1555,12 @@ export class FirstFloorContinuationStore_ACU {
 }
 
 export function derivePausedContinuationEnvelopeAfterReload_ACU(envelope: ContinuationEnvelope_ACU): ContinuationEnvelope_ACU {
+  // 注意：这里的深校验**不是**对 readRawEnvelope_ACU 结果的冗余重复，删不得。
+  // 大纲校验会按 pacing 给缺失的软字段补默认并打 inferred 标记（outline-schema
+  // reconcileTurnSemantics / TURN_OPTIONAL_KEYS 的 default 策略），而对已补齐的对象
+  // 再校验一次不会重新打标——所以这一遍的效果正是「把 inferred 标记洗掉」。
+  // read 漏斗依赖这个副作用：交给运行时的信封不带 inferred 标记。
+  // 差分测试「read 的 inferred 语义」钉住该行为。
   const validated = validateContinuationEnvelope_ACU(envelope);
   const task = validated.activeTask;
   if (!task) return validated;
@@ -1376,6 +1573,8 @@ export function derivePausedContinuationEnvelopeAfterReload_ACU(envelope: Contin
   const lastError = interruptedPlanning
     ? createContinuationError_ACU('CONTINUATION_TASK_STATE_INVALID', 'load', '重载中断了阶段规划；请手动重新规划剩余阶段', false)
     : task.lastError;
+  // 重载后桥的内存认领已丢失，等待中的宿主生成永远无法再被归属；
+  // 清掉等待轮，让任务回到可以直接点继续的暂停态。
   const pendingHostTurn = task.pendingHostTurn?.status === 'awaiting_generation' ? null : task.pendingHostTurn;
   return { ...validated, activeTask: { ...task, status: 'paused', updatedAt: Date.now(), stages, lastError, ...(pendingHostTurn !== task.pendingHostTurn ? { pendingHostTurn } : {}) } };
 }
@@ -1389,6 +1588,7 @@ function readLegacyRules_ACU(value: unknown): { start: string; end: string }[] {
   return value.filter(isRecord_ACU).flatMap(rule => typeof rule.start === 'string' && typeof rule.end === 'string' ? [{ start: rule.start, end: rule.end }] : []);
 }
 
+/** One-way migration: retained settings only; prompt rotation fields are intentionally excluded. */
 export function buildLegacyContinuationMigration_ACU(legacyPlotSettings: unknown, baseSettings?: ContinuationSettings_ACU): { settings: ContinuationSettings_ACU; didMigrate: boolean } {
   const settings = baseSettings ?? buildDefaultContinuationSettings_ACU();
   if (!isRecord_ACU(legacyPlotSettings)) return { settings, didMigrate: false };
@@ -1403,6 +1603,7 @@ export function buildLegacyContinuationMigration_ACU(legacyPlotSettings: unknown
   return { settings, didMigrate: true };
 }
 
+/** Builds a first-floor candidate from the explicitly supplied legacy plot settings. */
 export function buildMigratedContinuationEnvelope_ACU(legacyPlotSettings: unknown, baseSettings?: ContinuationSettings_ACU): { envelope: ContinuationEnvelope_ACU; didMigrate: boolean } {
   const migration = buildLegacyContinuationMigration_ACU(legacyPlotSettings, baseSettings);
   return {

@@ -1,3 +1,7 @@
+/**
+ * tests/service/table/table-lock-enforcement.test.ts
+ * SQL 模式锁定差异回滚计划 单元测试
+ */
 import { describe, it, expect } from 'vitest';
 import {
   buildLockRevertPlanForSheet_ACU,
@@ -52,7 +56,7 @@ describe('buildLockRevertPlanForSheet_ACU', () => {
 
   it('有锁但目标未被修改时返回空计划', () => {
     const after = beforeContent();
-    after[2][2] = '99';
+    after[2][2] = '99'; // 改的是未锁定的 r2
     const plan = buildLockRevertPlanForSheet_ACU(buildOptions({
       afterContent: after,
       identities: identities({ rowIds: new Set(['r1']) }),
@@ -94,8 +98,8 @@ describe('buildLockRevertPlanForSheet_ACU', () => {
 
   it('锁定列的值被修改：只恢复该列，未锁定列的修改保留', () => {
     const after = beforeContent();
-    after[1][2] = '99';
-    after[1][1] = '长剑';
+    after[1][2] = '99'; // 锁定列「数量」
+    after[1][1] = '长剑'; // 未锁定列「物品名」
     const plan = buildLockRevertPlanForSheet_ACU(buildOptions({
       afterContent: after,
       identities: identities({ colNames: new Set(['数量']) }),
@@ -120,13 +124,14 @@ describe('buildLockRevertPlanForSheet_ACU', () => {
   });
 
   it('锁定列被 DROP：ALTER 补列并恢复所有行的前像值', () => {
-    const after = beforeContent().map(row => row.slice(0, 3));
+    const after = beforeContent().map(row => row.slice(0, 3)); // 删掉「备注」列
     const plan = buildLockRevertPlanForSheet_ACU(buildOptions({
       afterContent: after,
       identities: identities({ colNames: new Set(['备注']) }),
       physicalColTypes: new Map([['note', 'TEXT']]),
     }));
     expect(plan.statements[0]).toBe(`ALTER TABLE "beibao" ADD COLUMN "note" TEXT;`);
+    // r2 的备注前像为空串，跳过无意义 UPDATE
     expect(plan.statements.slice(1)).toEqual([
       `UPDATE "beibao" SET "note" = '开局装备' WHERE "row_id" = 'r1';`,
       `UPDATE "beibao" SET "note" = '恢复用' WHERE "row_id" = 'r3';`,
@@ -138,8 +143,8 @@ describe('buildLockRevertPlanForSheet_ACU', () => {
 
   it('锁定单元格的值被修改：仅恢复该格', () => {
     const after = beforeContent();
-    after[3][2] = '0';
-    after[3][3] = '喝完了';
+    after[3][2] = '0'; // r3.数量（锁定格）
+    after[3][3] = '喝完了'; // r3.备注（未锁定）
     const plan = buildLockRevertPlanForSheet_ACU(buildOptions({
       afterContent: after,
       identities: identities({ cellPairs: [['r3', '数量']] }),
@@ -205,6 +210,7 @@ describe('buildLockRevertPlanForSheet_ACU', () => {
   });
 
   it('行锁 + 列 DROP 组合：恢复行时带上补回的列值', () => {
+    // 「备注」列被 DROP，同时锁定行 r1 被删除
     const after = [
       ['row_id', '物品名', '数量'],
       ['r2', '盾', '2'],
@@ -216,7 +222,9 @@ describe('buildLockRevertPlanForSheet_ACU', () => {
       physicalColTypes: new Map([['note', 'TEXT']]),
     }));
     expect(plan.statements[0]).toBe(`ALTER TABLE "beibao" ADD COLUMN "note" TEXT;`);
+    // 补列后恢复存活行的列值（r2 前像为空串跳过）
     expect(plan.statements).toContain(`UPDATE "beibao" SET "note" = '恢复用' WHERE "row_id" = 'r3';`);
+    // 恢复的行 INSERT 带上被补回的「备注」列
     expect(plan.statements).toContain(
       `INSERT INTO "beibao" ("row_id", "item_name", "quantity", "note") VALUES ('r1', '剑', '1', '开局装备');`,
     );

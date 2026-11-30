@@ -65,7 +65,7 @@ describe('plot-runtime-scope', () => {
 });
 
   it('preflight 阶段错误摘要透传保留 phase/subphase/category 与 strict 白名单字段，不复制宿主正文/堆栈', () => {
-    const sensitiveText = '宿主的真实错误正文、用户输入、提示词、世界书正文';
+    const sensitiveText = '宿主的真实错误正文、用户输入、提示词、世界书正文'; // 不应出现在任何摘要中
     const strictCause = Object.assign(new Error(`StrictLorebookRead:read_failed: ${sensitiveText}`), {
       name: 'StrictLorebookReadError_ACU',
       status: 'read_failed',
@@ -99,6 +99,7 @@ describe('plot-runtime-scope', () => {
         staleBookNames: ['已删除世界书'],
       },
     });
+    // 白名单之外的任何字段（message/stack/宿主正文）一律不进摘要。
     expect(JSON.stringify(summary)).not.toContain(sensitiveText);
     expect(JSON.stringify(summary)).not.toContain('StrictLorebookRead:read_failed');
     expect(JSON.stringify(summary)).not.toContain('stack');

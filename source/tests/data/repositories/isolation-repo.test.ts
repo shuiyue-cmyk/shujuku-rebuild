@@ -1,3 +1,7 @@
+/**
+ * tests/data/repositories/isolation-repo.test.ts
+ * 数据隔离管理 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -61,6 +65,7 @@ beforeEach(() => {
   mockReadProfileTemplate.mockReturnValue(null);
 });
 
+// ═══ addDataIsolationHistory_ACU ═══
 describe('addDataIsolationHistory_ACU', () => {
   it('添加新代码到列表头部', () => {
     mockGlobalMeta.isolationCodeList = ['existing'];

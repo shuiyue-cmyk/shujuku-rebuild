@@ -140,6 +140,7 @@ export interface DashboardPageState {
 
 export interface DashboardFlightModeOptions {
   confirmTemplateScopeChange?: boolean;
+  /** 弹确认框前拍下的所属聊天；确认后聊天已切换就不执行。 */
   scope?: ChatActionScope_ACU | null;
 }
 
@@ -147,6 +148,7 @@ export type DashboardFlightModeResult =
   | FlightModeTransitionResult_ACU
   | { ok: false; reason: 'busy' | 'context_changed'; error: string };
 
+/** 飞行模式切换（关闭时会硬删大总结表）全局只允许一个在途。 */
 let flightModeTransitionInFlight_ACU = false;
 
 interface Snapshot {
@@ -160,6 +162,8 @@ let deferLogRefresh = false;
 const reportedRenderFallbackCounts = new Map<string, number>();
 
 function withRenderFallback<T>(label: string, fallback: T, build: () => T): T {
+  // 同 label 多病因时放行前 3 次：首因必留证据，持续刷屏仍压住；
+  // 成功求值即清零——瞬时抖动自愈后重 arm，长会话不衰减。
   try {
     const value = build();
     reportedRenderFallbackCounts.delete(label);
@@ -170,6 +174,7 @@ function withRenderFallback<T>(label: string, fallback: T, build: () => T): T {
     if (seen <= 3) {
       logError_ACU(`[ACU-V2] dashboard ${label} 计算异常，已降级:`, error);
     } else if (seen === 4) {
+      // 第 4 次起静默=证据缺口：留一条可数上限记录，读者能区分「无降级」与「已封顶」。
       logError_ACU(`[ACU-V2] dashboard ${label} 持续计算异常（已第 ${seen} 次降级），后续同类降级不再逐条记录，恢复成功后重新计数。`, error);
     }
     return fallback;
@@ -402,6 +407,7 @@ function buildTableHealthItem(
     });
   }
   const activeRows = rows.filter((row) => !row.disabled);
+  // 「就绪」也覆盖还没填过的表（下一轮自动填表会把它们一起补上），健康卡仍分开计数，各算一次。
   const dueRows = activeRows.filter((row) => row.ready && row.hasTrackedUpdate);
   const initialDueRows = activeRows.filter((row) => row.ready && !row.hasTrackedUpdate);
   if (dueRows.length || initialDueRows.length) {
@@ -693,6 +699,8 @@ function interpretLogEntry(entry: LogEntry): string {
 }
 
 function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthItem {
+  // 健康卡只要「各级别条数」与「最近一条错误」：用 O(1) 增量计数 + 尾部只读，
+  // 不再整表拷贝 5 万条再过滤两遍（日志持续写入时那是逐条 O(n) 的卡顿源）。
   const counts = getLogCountsByLevel_ACU();
   const errorCount = counts.error || 0;
   const warnCount = counts.warn || 0;
@@ -764,6 +772,7 @@ export function useDashboardPage(): DashboardPageState {
       const chat = getChatArray_ACU();
       const currentIsolationKey = getCurrentIsolationKey_ACU();
 
+      // 批量解析所有表的历史状态（单次扫描 chat），避免每表各自全量逆序扫描
       const historyStates = resolveTableHistoryStatesFromChat_ACU(
         chat,
         sheetKeys.value.map((key) => {
@@ -780,6 +789,7 @@ export function useDashboardPage(): DashboardPageState {
       );
 
       const totalAi = aiMessageCount.value;
+      // 没打开聊天时宿主消息数组里可能只剩欢迎页消息：不能算成待填楼层，不标「就绪」。
       const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
       const globalFrequency = normalizePositiveInteger_ACU(
         settings_ACU.autoUpdateFrequency,
@@ -869,12 +879,14 @@ export function useDashboardPage(): DashboardPageState {
           nextTriggerLabel: found
             ? String(lastFloor + frequency + skip)
             : dashboardCopy.tableStatus.pendingInitial,
+          // 与自动填表的触发判断同口径：还没填过的表，未记录楼数达到频率时这一轮同样会填，一样标「就绪」。
           ready: hasActiveChat && effectiveInitialUnrecorded >= frequency,
           disabled: false,
         };
       });
   }));
 
+  /** 基础设置 — 同一聊天里时不时开关的功能。 */
   const basicToggles = computed<DashboardToggleItem[]>(() => withRenderFallback("基础开关",
     [] as DashboardToggleItem[],
     (): DashboardToggleItem[] => {
@@ -904,6 +916,7 @@ export function useDashboardPage(): DashboardPageState {
       ];
   }));
 
+  /** 高级设置 — 配置后基本不动；动了出问题是正常的。 */
   const advancedToggles = computed<DashboardToggleItem[]>(() => withRenderFallback("高级开关",
     [] as DashboardToggleItem[],
     (): DashboardToggleItem[] => {
@@ -1014,9 +1027,11 @@ export function useDashboardPage(): DashboardPageState {
         });
       }
     });
+    // 清空不产日志条目：健康卡片的「N 个错误」必须跟着清空走，否则会一直显示已清掉的旧计数。
     unsubscribeLogsClear = subscribeToClear(() => {
       logRefreshTick.value++;
     });
+    // 页面开着时一轮填表结束：表格状态当场从「就绪」变成新的上次更新楼层，不用切走再切回来。
     unsubscribeFillRunEnded = onTableFillRunEnded_ACU(() => {
       dataRefreshTick.value++;
     });

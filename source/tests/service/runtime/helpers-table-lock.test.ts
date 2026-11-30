@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/helpers-table-lock.test.ts
+ * 表格锁定与索引 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings, mockSaveSettings } = vi.hoisted(() => {
@@ -44,7 +48,9 @@ beforeEach(() => {
   mockSettings.specialIndexLocks = {};
 });
 
+// scopeKey = "test-chat::iso-key"
 
+/** 身份锁测试用内容：content[0] 为表头（首列 row_id），数据行首列为 row_id。 */
 const lockContent = (): any[][] => ([
   ['row_id', '物品名', '数量', '备注'],
   ['r1', '剑', '1', ''],
@@ -91,7 +97,9 @@ describe('getTableLocksForSheet_ACU', () => {
   });
 
   it('v2 身份锁在插行后仍指向原目标行（锁不随位置漂移）', () => {
+    // 锁定 r3（当前索引 2）
     toggleRowLock_ACU('sheet_0', 2, lockContent());
+    // 在最前面插入一行后 r3 的索引变为 3
     const shifted = [
       ['row_id', '物品名', '数量', '备注'],
       ['r0', '新物品', '9', ''],
@@ -104,7 +112,7 @@ describe('getTableLocksForSheet_ACU', () => {
   });
 
   it('v2 身份锁指向的行已不在当前内容中时不出现在 index 视图', () => {
-    toggleRowLock_ACU('sheet_0', 0, lockContent());
+    toggleRowLock_ACU('sheet_0', 0, lockContent()); // 锁定 r1
     const withoutR1 = [
       ['row_id', '物品名', '数量', '备注'],
       ['r2', '盾', '2', ''],
@@ -192,8 +200,8 @@ describe('toggleRowLock_ACU', () => {
     expect(getTableLocksForSheet_ACU('sheet_0', lockContent()).rows.has(1)).toBe(true);
   });
   it('再次 toggle 解锁', () => {
-    toggleRowLock_ACU('sheet_0', 1, lockContent());
-    toggleRowLock_ACU('sheet_0', 1, lockContent());
+    toggleRowLock_ACU('sheet_0', 1, lockContent()); // 锁定
+    toggleRowLock_ACU('sheet_0', 1, lockContent()); // 解锁
     const saved = mockSettings.tableUpdateLocks['test-chat::iso-key']?.sheet_0;
     expect(saved.rowIds).not.toContain('r2');
   });
@@ -289,6 +297,7 @@ describe('formatSummaryIndexCode_ACU', () => {
   });
 });
 
+// ═══ applySpecialIndexSequenceToSummaryTables_ACU ═══
 describe('applySpecialIndexSequenceToSummaryTables_ACU', () => {
   it('非纪要表被跳过', () => {
     const data = { sheet_0: { name: '背包物品表', content: [['row_id']] } };

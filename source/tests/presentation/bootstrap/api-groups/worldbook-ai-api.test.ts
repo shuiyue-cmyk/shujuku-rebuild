@@ -1,3 +1,7 @@
+/**
+ * tests/presentation/bootstrap/api-groups/worldbook-ai-api.test.ts
+ * worldbook-ai-api callAI 参数透传测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockCallAIWithPreset, mockSettings } = vi.hoisted(() => ({
@@ -7,6 +11,7 @@ const { mockCallAIWithPreset, mockSettings } = vi.hoisted(() => ({
 
 vi.mock('../../../../src/service/ai/api-call', () => ({
   callAIWithPreset_ACU: mockCallAIWithPreset,
+  // 与真实 isRetryableAiRequestError_ACU 同语义，供单发重试包装的 catch 路径使用。
   isRetryableAiRequestError_ACU: (error: any) => {
     const status = Number(error?.status);
     if (String(error?.name || '') === 'AbortError') return false;

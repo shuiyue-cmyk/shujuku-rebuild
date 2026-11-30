@@ -1,3 +1,9 @@
+/**
+ * tests/service/runtime/state-manager-presignature.test.ts
+ * GenerationContext.preSignature（配对零产出证据）与 recordGenerationContext_ACU 第 4 参测试。
+ *
+ * 铁律：旧三参调用形状不变（无 preSignature 键）；显式传入第 4 参才落盘。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({

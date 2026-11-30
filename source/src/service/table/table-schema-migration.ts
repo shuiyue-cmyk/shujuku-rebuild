@@ -209,6 +209,10 @@ function buildMigratedSheet_ACU(currentSheet: Sheet_ACU, target: TableSheetSchem
 }
 
 
+/**
+ * Builds the only schema operation accepted by the P1 reader. Writer use stays
+ * frozen; this constructor exists for tests and future preflight only.
+ */
 export async function buildSheetSchemaMigrationOperation_ACU(
   sheetKey: string,
   beforeSheet: Sheet_ACU,
@@ -375,6 +379,11 @@ function buildMigratedSheetV2_ACU(currentSheet: Sheet_ACU, operation: TableSheet
   return { sheet: { ...deepClone_ACU(currentSheet), uid: operation.targetSchema.uid, content, sourceData }, dryRun: actualDryRun };
 }
 
+/**
+ * P2 reader/preflight constructor. Production writers remain frozen: this
+ * function only creates an in-memory contract after running the same dry-run
+ * checks that replay will later repeat.
+ */
 export async function buildSheetSchemaMigrationOperationV2_ACU(
   sheetKey: string,
   beforeSheet: Sheet_ACU,
@@ -402,6 +411,11 @@ export async function buildSheetSchemaMigrationOperationV2_ACU(
   return operation;
 }
 
+/**
+ * Replays a schema migration onto a cloned complete table state. It validates
+ * the persisted contract and then executes real SQLite DDL plus historical row
+ * insertion before returning the candidate; the caller owns state commit.
+ */
 export async function applySheetSchemaMigrationOperation_ACU(
   currentState: TableDataObject_ACU,
   operation: TableSheetSchemaMigrateOperation_ACU,

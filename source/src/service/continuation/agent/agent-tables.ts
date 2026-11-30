@@ -1,3 +1,10 @@
+/**
+ * service/continuation/agent/agent-tables.ts — 表格系统的只读投影
+ *
+ * 表名由用户模板决定，不能硬编码物理标识。三张保底表按别名列表匹配，
+ * 别名取值与工程既有惯例一致（如纪要表在多处按 name === '纪要表' 取表）。
+ * 命中零张或多张都如实标注，绝不猜测目标表。
+ */
 
 import { currentJsonTableData_ACU } from '../../runtime/state-manager';
 
@@ -44,15 +51,28 @@ function listSheetViews_ACU(tableData?: unknown): AgentSheetView_ACU[] {
     .flatMap(([, sheet]) => { const view = toSheetView_ACU(sheet); return view ? [view] : []; });
 }
 
+/**
+ * 按别名列表查找 sheet。
+ * @param aliases 候选表名
+ * @param tableData 表格数据对象，缺省取运行时快照
+ * @returns 命中的 sheet 视图列表，可能为空或多条
+ */
 export function findAgentSheetsByAliases_ACU(aliases: readonly string[], tableData?: unknown): AgentSheetView_ACU[] {
   return listSheetViews_ACU(tableData).filter(view => aliases.includes(view.name));
 }
 
+/** 行区间，1 基且含两端。 */
 export interface AgentTableRowRange_ACU {
   start: number;
   end: number;
 }
 
+/**
+ * 把一张表渲染成紧凑文本。
+ * @param view sheet 视图
+ * @param range 可选行区间（1 基含两端）；只渲染区间内的行，行号保持全表口径
+ * @returns 形如「表名（共 N 行）\n列: a | b\n1. x | y」的文本
+ */
 export function renderAgentSheet_ACU(view: AgentSheetView_ACU, range?: AgentTableRowRange_ACU): string {
   const lines = [`表名：${view.name}（共 ${view.rows.length} 行）`, `列：${view.header.join(' | ')}`];
   if (!view.rows.length) {
@@ -74,6 +94,12 @@ export function renderAgentSheet_ACU(view: AgentSheetView_ACU, range?: AgentTabl
   return lines.join('\n');
 }
 
+/**
+ * 渲染一张保底表。缺失或同名多张都如实标注。
+ * @param table 保底表标识
+ * @param tableData 表格数据对象，缺省取运行时快照
+ * @returns 自然语言文本
+ */
 export function renderAgentTableByAliases_ACU(table: AgentGuaranteedTable_ACU, tableData?: unknown): string {
   const matched = findAgentSheetsByAliases_ACU(AGENT_TABLE_ALIASES_ACU[table], tableData);
   if (!matched.length) {
@@ -84,6 +110,13 @@ export function renderAgentTableByAliases_ACU(table: AgentGuaranteedTable_ACU, t
   return [header, ...matched.map(view => renderAgentSheet_ACU(view))].join('\n\n');
 }
 
+/**
+ * 按精确表名渲染一张表，支撑 `$TABLE:<表名>` 与 `$TABLE:<表名>:a-b` 形式的读集。
+ * @param name 表名
+ * @param tableData 表格数据对象，缺省取运行时快照
+ * @param range 可选行区间（1 基含两端）
+ * @returns 自然语言文本；不存在时如实标注
+ */
 export function renderAgentTableByName_ACU(name: string, tableData?: unknown, range?: AgentTableRowRange_ACU): string {
   const target = String(name ?? '').trim();
   if (!target) return '读集里的表名为空，无法读取。';
@@ -93,6 +126,11 @@ export function renderAgentTableByName_ACU(name: string, tableData?: unknown, ra
   return [`命中 ${matched.length} 张名为「${target}」的表，全部列出：`, ...matched.map(view => renderAgentSheet_ACU(view, range))].join('\n\n');
 }
 
+/**
+ * 渲染表格目录。目录是权威来源：主 Agent 据此知道当前聊天到底有哪些表可读。
+ * @param tableData 表格数据对象，缺省取运行时快照
+ * @returns 每行一张表的目录文本
+ */
 export function renderAgentTableCatalog_ACU(tableData?: unknown): string {
   const views = listSheetViews_ACU(tableData);
   if (!views.length) return '当前聊天没有任何可读表格。';

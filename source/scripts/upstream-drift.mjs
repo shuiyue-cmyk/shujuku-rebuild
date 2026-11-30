@@ -1,12 +1,28 @@
 #!/usr/bin/env node
+/**
+ * scripts/upstream-drift.mjs — 上游终态符号级漂移比对（发版前置步骤）
+ *
+ * 为什么不用「commit message 里引用的上游 SHA」反查移植覆盖：
+ * 我方大量上游修复是随 perf / review / 发版提交顺手带进来的，message 里没有上游 SHA。
+ * 按 SHA 记账既虚报缺口（上游多轮修补的中途版本我们其实已跳到终态），
+ * 也会漏报真实缺口。唯一可靠的口径是**比对终态**：上游某个导出在我们仓是否存在。
+ *
+ * 输出三类：
+ * - MISSING_FILE：上游有该模块，我方完全没有（多为上游独有功能，如 world simulation）
+ * - MISSING_EXPORTS：文件在、但少了这些导出（最可能是漏跟的修复）
+ * - OURS_ONLY：我方独有（TT 适配），仅作规模参考
+ *
+ * 用法：node scripts/upstream-drift.mjs [--upstream <路径>] [--ref <上游 ref>] [--json] [--top <N>]
+ * 只读：不写文件、不改上游仓状态（只用 git show / ls-tree）。
+ */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SOURCE_ROOT = resolve(HERE, '..');
-const REPO_ROOT = resolve(SOURCE_ROOT, '..');
+const SOURCE_ROOT = resolve(HERE, '..');            // …/shujuku-rebuild/source
+const REPO_ROOT = resolve(SOURCE_ROOT, '..');       // …/shujuku-rebuild
 
 const args = process.argv.slice(2);
 const readFlag = (name, fallback) => {
@@ -34,6 +50,7 @@ try {
   process.exit(2);
 }
 
+/** 抽取一个 TS/JS 模块的导出名。 */
 function exportedNames(code) {
   const names = new Set();
   const patterns = [
@@ -45,6 +62,7 @@ function exportedNames(code) {
   for (const pattern of patterns) {
     for (const match of code.matchAll(pattern)) names.add(match[1]);
   }
+  // export { a, b as c }
   for (const match of code.matchAll(/export\s*(?:\{([^}]*)\}|type\s*\{([^}]*)\})/g)) {
     const body = match[1] ?? match[2] ?? '';
     for (const piece of body.split(',')) {
@@ -58,12 +76,14 @@ function exportedNames(code) {
   return names;
 }
 
+/** 符号是否在我方任意源文件里出现过（含被内部调用的私有实现）。 */
 const ourSourceRoot = join(SOURCE_ROOT, 'src');
 const ourFiles = git(['ls-tree', '-r', '--name-only', ref, '--', 'src'])
   .split('\n')
   .map(line => line.trim())
   .filter(Boolean);
 
+/** 我方全量源码文本一次读入，供「符号是否存在」子串判定，避免逐符号扫盘。 */
 function readOurs(upstreamRelPath) {
   const rel = upstreamRelPath.replace(/^src\//, '');
   for (const candidate of [rel, rel.replace(/\.ts$/, '.js')]) {

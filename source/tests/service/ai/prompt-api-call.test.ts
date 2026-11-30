@@ -1,3 +1,7 @@
+/**
+ * tests/service/ai/prompt-api-call.test.ts
+ * AI API 调用 — prompt 组装 + 流式/非流式响应处理 单元测试
+ */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const {
@@ -111,6 +115,7 @@ vi.stubGlobal('fetch', mockFetch);
 vi.mock('../../../src/service/ai/api-call', () => ({
   getApiConfigByPreset_ACU: mockGetApiConfigByPreset,
   buildCustomApiRequestBody_ACU: mockBuildCustomBody,
+  // 代理到 stubGlobal fetch，保持既有 mockFetch 断言语义
   postChatCompletion_ACU: vi.fn(async (body: any, signal?: any) => {
     const res = await mockFetch('/api/backends/chat-completions/generate', {
       method: 'POST', headers: {}, body: JSON.stringify(body), signal,
@@ -174,6 +179,7 @@ afterEach(() => {
   delete (globalThis as any).EjsTemplate;
 });
 
+// ═══ handleApiResponse_ACU（流式输出开关已剥离，恒非流式） ═══
 describe('handleApiResponse_ACU', () => {
 
   it('非流式模式：解析失败返回 null', async () => {
@@ -200,6 +206,7 @@ describe('handleApiResponse_ACU', () => {
   });
 });
 
+// ═══ callCustomOpenAI_ACU — prompt 组装 ═══
 describe('callCustomOpenAI_ACU — prompt 组装', () => {
   beforeEach(() => {
     mockGetApiConfigByPreset.mockReturnValue({
@@ -212,6 +219,7 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     });
   });
 
+  // 上游 3cd3824b：模板插件未必支持取消，停止填表只停本轮等待，迟到结果不得继续组装或发请求
   it.each(['resolve', 'reject'])('取消挂起的 EJS 等待，迟到 %s 不再发请求', async outcome => {
     const controller = new AbortController();
     let release!: (value: string) => void;
@@ -268,6 +276,7 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     });
 
     expect(result).toBe('AI回复');
+    // 验证 generateRaw 收到的 messages 中占位符已被替换
     const calledMessages = JSON.parse(mockFetch.mock.calls[0][1].body).messages;
     const content = calledMessages[0].content;
     expect(content).toContain('表格:<table_data>\n表格数据\n</table_data>');
@@ -275,6 +284,7 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     expect(content).toContain('世界书数据');
     expect(content).toContain('上轮剧情');
     expect(content).toContain('额外提示');
+    // [边界包裹] $9 与 $1/$4 同类，替换值带 <worldbook_data> 边界标签
     expect(content).toContain('内部已排除世界书:<worldbook_data>\n仅保留非内部条目\n</worldbook_data>/<worldbook_data>\n仅保留非内部条目\n</worldbook_data>');
     expect(content).toContain('用户设定');
     expect(content).toContain('角色描述');
@@ -312,6 +322,7 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     expect(overrides.tools).toEqual([expect.objectContaining({ type: 'function' })]);
     expect(overrides.tools[0].function.name).toBe('table_sql');
     expect(overrides.toolChoice).toBe('auto');
+    // 开关开则主段整体切换为工具版（要求调用工具、正文不再写 SQL）。
     const sentMessages = mockBuildCustomBody.mock.calls[0][0];
     const sentText = sentMessages.map((message: any) => String(message.content)).join('\n');
     expect(sentText).toContain('必须调用 table_sql');
@@ -364,6 +375,8 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     await callCustomOpenAI_ACU({
       tableDataText: '',
       messagesText: '当前最新对话内容:\n(无最新对话内容)',
+      // 新调用方明确传入空字符串：表示本次填表范围内没有可用的 AI 内容，
+      // 必须使用空 seedContent，而不是回退读取聊天最新层。
       conditionalSeedContent: '',
     });
 
@@ -455,6 +468,7 @@ describe('callCustomOpenAI_ACU — 填表纠错回灌', () => {
     expect(sent.map((message: any) => message.role)).toEqual(['system', 'user', 'assistant', 'system']);
     expect(sent[2].content).toBe('<tableEdit>INSERT INTO missing (v) VALUES (1);</tableEdit>');
     expect(sent[3].content).toContain('无法识别的目标表「missing」');
+    // 纠错说明不进表格数据边界：表格数据里不该出现报错。
     expect(sent[0].content).not.toContain('missing');
     expect(result).toBe('新回复');
     expect(onTableFillResponse).toHaveBeenCalledWith('新回复');
@@ -694,6 +708,7 @@ describe('callCustomOpenAI_ACU — 不可信内容模板隔离', () => {
   });
 });
 
+// ═══ callCustomOpenAI_ACU — custom fetch 模式 ═══
 describe('callCustomOpenAI_ACU — custom fetch 模式', () => {
   beforeEach(() => {
     mockGetApiConfigByPreset.mockReturnValue({
@@ -741,6 +756,7 @@ describe('callCustomOpenAI_ACU — custom fetch 模式', () => {
 
 });
 
+// ═══ callCustomOpenAI_ACU — AbortController 管理 ═══
 describe('callCustomOpenAI_ACU — AbortController 管理', () => {
   it('finally 块中 untrack 并重置 currentAbortController', async () => {
     mockGetApiConfigByPreset.mockReturnValue({
@@ -756,6 +772,7 @@ describe('callCustomOpenAI_ACU — AbortController 管理', () => {
 
     expect(mockTrackAbortController).toHaveBeenCalledTimes(1);
     expect(mockUntrackAbortController).toHaveBeenCalledTimes(1);
+    // 传入的 AbortController 应该被 track 和 untrack
     const trackedController = mockTrackAbortController.mock.calls[0][0];
     const untrackedController = mockUntrackAbortController.mock.calls[0][0];
     expect(trackedController).toBe(untrackedController);
@@ -794,6 +811,9 @@ describe('callCustomOpenAI_ACU — AbortController 管理', () => {
     expect(mockUntrackAbortController).toHaveBeenCalledTimes(1);
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // options.tableApiPreset 覆盖
+  // ═══════════════════════════════════════════════════════════════
   it('options.tableApiPreset 覆盖全局 tableApiPreset', async () => {
     mockSettings.tableApiPreset = 'global-preset';
     mockGetApiConfigByPreset.mockReturnValue({
@@ -814,6 +834,7 @@ describe('callCustomOpenAI_ACU — AbortController 管理', () => {
 
     await callCustomOpenAI_ACU(dynamicContent, null, { tableApiPreset: 'override-preset' });
 
+    // getApiConfigByPreset 应被调用时传入 override-preset，而非 global-preset
     expect(mockGetApiConfigByPreset).toHaveBeenCalledWith('override-preset');
   });
 
@@ -864,6 +885,7 @@ describe('callCustomOpenAI_ACU — AbortController 管理', () => {
   });
 });
 
+// ═══ handleApiResponse_ACU — 流式/非流式响应解析 ═══
 describe('handleApiResponse_ACU 响应解析', () => {
   beforeEach(() => {
     mockGetApiConfigByPreset.mockReturnValue({
@@ -897,7 +919,7 @@ describe('handleApiResponse_ACU 响应解析', () => {
   it('R8-02：给了进度回调时逐块读取响应体，每块到达回调一次（含跨块切开的多字节字符）', async () => {
     const encoder = new TextEncoder();
     const full = encoder.encode(['data: {"choices":[{"delta":{"content":"你好"}}]}', 'data: [DONE]', ''].join('\n'));
-    const cut = full.indexOf(0xe4) + 1;
+    const cut = full.indexOf(0xe4) + 1; // 切在「你」的 UTF-8 中间
     const chunks = [full.slice(0, cut), full.slice(cut)];
     const text = vi.fn();
     const onProgress = vi.fn();
@@ -996,6 +1018,8 @@ describe('usage 提取与合并（上游 bb20a45f 移植）', () => {
   it('流式模式：多个 usage 片段只覆盖后续已定义字段，结束后仅回调一次', async () => {
     mockSettings.streamingEnabled = true;
     const onUsage = vi.fn();
+    // 本库流式为 text() 整读形态（上游为 body.getReader 增量），SSE 片段拼接为整段文本验证同一 usage 合并语义。
+    // 第二参传 undefined（非 null）才能落回 settings 判定流式开关；本库语义 null=明确非流式。
     const result = await handleApiResponse_ACU({
       text: async () =>
         [

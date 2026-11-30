@@ -1,3 +1,12 @@
+/**
+ * scripts/smoke-hosted.mjs — 构建产物宿主冒烟测试
+ *
+ * 用 jsdom 模拟 SillyTavern/TauriTavern 宿主环境加载根目录 index.js（构建产物），
+ * 验证：扩展可启动、AutoCardUpdaterAPI/V2API 挂载、事件注册、V2 UI 挂载、零运行时错误。
+ *
+ * 用法（需先 npm run build）：
+ *   cd source && npm run smoke
+ */
 import { JSDOM } from 'jsdom';
 import { createRequire } from 'node:module';
 import { appendFileSync, rmSync } from 'node:fs';
@@ -34,6 +43,7 @@ const { window } = dom;
 const g = globalThis;
 g.window = window;
 g.document = window.document;
+// Node 24 的 globalThis.navigator 是只读 getter；performance 保留 Node 原生（jsdom 的会循环递归）
 g.localStorage = window.localStorage;
 g.sessionStorage = window.sessionStorage;
 g.history = window.history;
@@ -48,6 +58,7 @@ g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListen
 g.AbortController = AbortController;
 log('step1: jsdom+globals ready');
 
+// window 就绪后加载 jquery；require 返回即已绑定 window 的 jQuery 函数
 const $ = require('jquery');
 window.$ = $;
 window.jQuery = $;
@@ -57,6 +68,7 @@ window.toastr = { success() {}, info() {}, warning() {}, error() {}, remove() {}
 g.toastr = window.toastr;
 log('step2: jquery+toastr ready');
 
+// ST 宿主桩
 const listeners = {};
 const emit = (type, data) => { (listeners[type] || []).forEach((cb) => { try { cb(data); } catch (e) { recordError(`listener ${type}`, e); } }); };
 const eventTypes = {
@@ -82,6 +94,7 @@ window.SillyTavern = { getContext: () => ctx, libs: {} };
 g.SillyTavern = window.SillyTavern;
 log('step3: ST stub ready');
 
+// 隐藏 Node 全局，强制 bundle 走浏览器分支（emscripten 用 process 检测 Node 环境）
 const realProcessExit = process.exit.bind(process);
 Object.defineProperty(g, 'process', { value: undefined, writable: true, configurable: true });
 try { delete g.module; } catch {}
@@ -102,6 +115,7 @@ emit('chat', 'smoke-chat');
 await new Promise((r) => setTimeout(r, 3000));
 log('step6b: CHAT_CHANGED processed (SQLite 初始化路径无报错)');
 
+// 触发 V2 UI 挂载
 const menuItem = window.document.querySelector('#acu-v2-menu-item');
 if (menuItem) {
   try { menuItem.click(); } catch (e) { recordError('menu click', e); }
@@ -172,4 +186,6 @@ const ok = report.autoCardUpdaterAPI === 'object'
   && report.savedChatSnapshotsMatch
   && report.errorCount === 0;
 console.log(ok ? 'SMOKE PASS' : 'SMOKE FAIL', JSON.stringify(report, null, 2));
+// 显式退出：插件可能持有常驻定时器（如生理追踪 poll），依赖自然退出会挂死
+// process 全局已被隐藏（step3b），须用保存的真实引用；延迟等 stdout flush
 setTimeout(() => realProcessExit(ok ? 0 : 1), 100);

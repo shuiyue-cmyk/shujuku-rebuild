@@ -98,7 +98,7 @@
           />
           <p v-if="store.modelLoadStatus === 'error'" class="ub-api__error">{{ store.modelLoadError }}</p>
         </UbRow>
-
+        <!-- 按钮放右侧、上下居中（与其它行的控件同位）；结果跟在左侧说明下面，不挤占按钮 -->
         <UbRow label="测试连接">
           <template #hint>
             用上面填写的内容（不用先保存）发一条很短的测试消息，看能不能收到模型回复。会按所选的发送方式、接口协议和请求改写发出，消耗少量额度。
@@ -303,7 +303,9 @@ const draftOriginalName = ref('');
 const draftSnapshot = ref('');
 const draftError = ref('');
 const connectionTesting = ref(false);
+// 测试结果只对应当时填写的内容：切换预设、新建或放弃修改时清掉，避免张冠李戴
 const connectionResult = ref<ApiConnectionTestResult_ACU | null>(null);
+// 每次清掉结果都换一代：在途测试迟到返回时代次已变，就不再显示到别的预设下
 let connectionTestGeneration = 0;
 function clearConnectionResult(): void {
   connectionTestGeneration += 1;
@@ -329,6 +331,7 @@ const modelSelectOptions = computed<UbSelectOption[]>(() => store.modelOptions.m
 const matchedClientPresetId = computed(() => {
   const matched = matchClientHeaderPreset_ACU(draft.requestHeaders);
   if (matched) return matched;
+  // 没有任何受管身份键时显示「不使用预设」；手改过的残留不回显
   return hasManagedClientKeys_ACU(draft.requestHeaders) ? '' : CLIENT_HEADER_PRESET_NONE_ACU;
 });
 
@@ -337,10 +340,12 @@ const savedEndpointOptions = computed<UbSelectOption[]>(() => [
   { value: SAVED_API_ENDPOINT_MANUAL_ACU, label: '手填' },
   ...savedEndpoints.value.map(e => ({ value: e.id, label: e.label })),
 ]);
+// 按当前端点回显；手改过端点即显示「手填」
 const matchedSavedEndpointId = computed(
   () => matchSavedApiEndpoint_ACU(savedEndpoints.value, draft.url)?.id ?? SAVED_API_ENDPOINT_MANUAL_ACU,
 );
 
+/** 只填端点（协议按模型不同，留给用户选）；选「手填」不动已有内容。 */
 function applySavedEndpoint(id: string): void {
   const endpoint = savedEndpoints.value.find(e => e.id === id);
   if (endpoint) draft.url = endpoint.url;
@@ -360,6 +365,7 @@ function applyClientPreset(id: string): void {
   if (preset) draft.requestHeaders = applyClientHeaderPreset_ACU(draft.requestHeaders, preset);
 }
 
+/** 保存流程内的表单重载（含新建 / 改名触发的 activePresetName 变化）不清模型列表。 */
 let savingDraft = false;
 
 function syncActiveDraft(): void {
@@ -376,6 +382,8 @@ function syncActiveDraft(): void {
   draftSnapshot.value = JSON.stringify(draft);
   draftError.value = '';
   clearConnectionResult();
+  // 模型列表只属于加载它时的那份草稿，表单重载（切预设/放弃修改/重新挂载）时一并清掉；
+  // 保存后重载的还是同一份内容，保留列表
   if (!savingDraft) store.resetModelListState();
 }
 
@@ -386,6 +394,7 @@ function startCreateDraft(): void {
   draftSnapshot.value = JSON.stringify(draft);
   draftError.value = '';
   clearConnectionResult();
+  // 新建草稿同样不沿用上一个预设加载出来的模型列表
   store.resetModelListState();
 }
 
@@ -400,6 +409,7 @@ async function selectPreset(name: string): Promise<void> {
     if (!confirmed) return;
   }
   store.setActivePresetForCurrentChat(name);
+  // 选的若正是当前预设（如点「+」新建后又选回它），activePresetName 不变、watch 不触发，这里显式载入表单
   syncActiveDraft();
 }
 
@@ -484,6 +494,7 @@ async function testConnectionForActive(): Promise<void> {
 }
 
 async function loadModelsForActive(): Promise<void> {
+  // 探活必须带接口协议：非 OpenAI 兼容端点的模型列表不同源
   await store.loadModelsForConfig({
     url: draft.url,
     apiKey: draft.apiKey,

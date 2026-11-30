@@ -1,3 +1,8 @@
+/**
+ * service/runtime/plot-runtime/plot-data-format.ts
+ * 剧情推进 — 表格数据格式化（LLM 可读文本 / 大纲表 / 纪要索引）
+ * 从 helpers-plot-runtime.ts 拆出（L26-L219）
+ */
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
 import { getCharLorebooks_ACU } from '../../../data/gateways/character-gateway';
 import { getLorebookEntries_ACU } from '../../../data/gateways/worldbook-gateway';
@@ -41,6 +46,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
     return output;
   }
 
+  /** 从世界书获取"纪要索引"条目内容（用于$5优先替换） */
   export async function getSummaryIndexContentForPlot_ACU(plotSettings: any) {
     try {
       const plotCfg = plotSettings?.plotWorldbookConfig;
@@ -87,6 +93,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
     }
   }
 
+  /** [剧情推进专用] $5 只注入"总体大纲"表（含表头） */
   export function formatOutlineTableForPlot_ACU(allTablesJson: any) {
     try {
       if (!allTablesJson || typeof allTablesJson !== 'object') {
@@ -126,6 +133,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
     }
   }
 
+  /** [剧情推进专用] $5 从纪要表本地数据读取概要和编码索引两列 */
   export function formatSummaryIndexForPlot_ACU(allTablesJson: any) {
     try {
       if (!allTablesJson || typeof allTablesJson !== 'object') {

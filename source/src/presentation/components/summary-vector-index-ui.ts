@@ -1,3 +1,9 @@
+/**
+ * presentation/components/summary-vector-index-ui.ts — 交火模式纪要索引 UI 层封装
+ *
+ * 负责：交火发送前召回过程的进度 toast 与结果提示。
+ * 不负责：关键词生成、向量召回、rerank、世界书覆盖等业务逻辑。
+ */
 import { toastr_API_ACU } from '../../shared/host-api';
 import { ACU_TOAST_CATEGORY_ACU } from '../../shared/constants';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
@@ -14,6 +20,7 @@ import { validateSummaryVectorIndexConfig_ACU } from '../../service/vector/vecto
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
 import { showToastr_ACU } from '../theme/toast';
 import { showCustomConfirm_ACU } from '../theme/custom-confirm';
+// 重建确认是异步弹框，复用 V2 既有的聊天作用域快照守卫，确认后复核聊天身份
 import {
   CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU,
   captureChatActionScope_ACU,
@@ -41,6 +48,7 @@ export function shouldRebuildSummaryVectorIndexWithUI_ACU(reason: string | undef
   return SUMMARY_VECTOR_REBUILD_REQUIRED_REASONS_ACU.has(String(reason || ''));
 }
 
+/** 复用“立即构建交火纪要索引”的普通业务链路，并提供阻塞式进度提示。 */
 export async function rebuildCurrentSummaryVectorIndexWithUI_ACU(): Promise<SummaryVectorIndexArchiveResult_ACU> {
   const $toast = showToastr_ACU('info', '正在重建交火索引快照...', {
     timeOut: 0,
@@ -75,6 +83,13 @@ export async function rebuildCurrentSummaryVectorIndexWithUI_ACU(): Promise<Summ
 
 let backgroundSourceTextRebuildInFlight_ACU = false;
 
+/**
+ * 聊天加载时检查当前索引是否还是旧源文本格式（spv9.2 之前只 embedding 概览）。
+ * 是则在后台静默重建，避免用户更新后第一次发送被全量 embedding 阻塞几十秒。
+ * 发送时的自愈重建仍保留作为兜底（用户在重建完成前就发送时会走那条路径）。
+ *
+ * @returns 是否触发了后台重建
+ */
 export async function rebuildOutdatedSummaryVectorIndexInBackground_ACU(): Promise<boolean> {
   if (backgroundSourceTextRebuildInFlight_ACU) return false;
   if (globalMeta_ACU?.summaryVectorIndexModeGlobal !== true) return false;
@@ -112,12 +127,20 @@ export async function rebuildOutdatedSummaryVectorIndexInBackground_ACU(): Promi
   }
 }
 
+/**
+ * 包装交火发送前处理，显示“正在召回记忆”进度提示。
+ */
 export const SUMMARY_RECALL_FAILED_STOP_NOTICE_ACU = '交火记忆召回失败，本次生成已停止。请检查向量接口后点「重新生成」重试（会重新召回）。';
 
+/** 召回真的失败了（不是关闭、无可召回内容、已去重等跳过）：发送层据此停止这次生成。 */
 export function isSummaryVectorRecallFailure_ACU(result: SummaryVectorIndexRuntimeResult_ACU | null | undefined): boolean {
   return !!result && result.success !== true && result.skipped !== true;
 }
 
+/**
+ * 首轮召回（rebuild_required，属 skipped）已写下 8 秒去重签名：这里合成的失败不经 runtime 的失败释放，
+ * 不放掉签名的话，发送层提示的「点重新生成会重新召回」在 8 秒内会被当成已召回直接放行。
+ */
 function recallFailedAfterRebuild_ACU(reason: string): SummaryVectorIndexRuntimeResult_ACU {
   resetSummaryVectorIndexRuntimeDedupeState_ACU();
   return { success: false, reason };
@@ -161,6 +184,9 @@ export async function processSummaryVectorIndexBeforeGenerationWithUI_ACU(
   }
 
   if (shouldRebuildSummaryVectorIndexWithUI_ACU(result.reason)) {
+    // 不用原生 confirm：TauriTavern 2.3.0 的原生 confirm 返回 Promise，会被当成「确定」直接执行
+    // 确认期间聊天可能被程序化切换；不复核会在另一个聊天上白烧一次 embedding 重建，
+    // 旧聊天下次发送仍会提示重建。进确认框前捕获聊天身份，确认后不一致即放弃（发送层租约随后停发）。
     const chatScope = captureChatActionScope_ACU();
     const confirmed = await showCustomConfirm_ACU('交火索引需要重建', SUMMARY_VECTOR_SCHEME_REBUILD_CONFIRM_ACU, { confirmLabel: '重建' });
     if (!confirmed) return result;
@@ -171,12 +197,14 @@ export async function processSummaryVectorIndexBeforeGenerationWithUI_ACU(
     let rebuilt = false;
     try {
       const rebuildResult = await rebuildCurrentSummaryVectorIndexWithUI_ACU();
+      // 用户已确认重建却没建成：这一轮没有可用记忆，按召回失败处理，由发送层停止这次生成
       if (!rebuildResult.success) return recallFailedAfterRebuild_ACU('rebuild_failed');
       rebuilt = !rebuildResult.skipped;
     } catch (error) {
       logWarn_ACU(`[交火模式纪要索引] 失效索引已删除，但普通重建路径执行失败：${error instanceof Error ? error.message : String(error)}`);
       return recallFailedAfterRebuild_ACU('rebuild_failed');
     }
+    // 重建成功后在同一次发送里补跑一次召回，否则这一轮目录沿用上一轮的内容。
     if (rebuilt) {
       try {
         const retried = await processSummaryVectorIndexBeforeGeneration_ACU({ ...options, bypassDedupe: true });
@@ -191,6 +219,7 @@ export async function processSummaryVectorIndexBeforeGenerationWithUI_ACU(
         }
         return retried;
       } catch (error) {
+        // 索引已重建、补跑召回却失败：按召回失败处理，由发送层停止这次生成
         logWarn_ACU(`[交火模式纪要索引] 自愈重建后补跑召回失败：${error instanceof Error ? error.message : String(error)}`);
         return recallFailedAfterRebuild_ACU('recall_after_rebuild_failed');
       }

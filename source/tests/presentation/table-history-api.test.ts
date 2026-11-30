@@ -1,3 +1,6 @@
+/**
+ * 对外只读接口 exportTableSnapshotsAtMessages（移植上游 PR #31 / 412182b4 + e445c967）。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ host: undefined as any, isolationKey: '', replay: vi.fn() }));

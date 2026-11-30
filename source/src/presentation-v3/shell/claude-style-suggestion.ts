@@ -1,3 +1,8 @@
+/**
+ * 默认界面风格下用的是 Claude 配色主题时，告知还有完整的 Claude 界面风格并询问是否切换。
+ * 两个入口：外观里点选 Claude 主题；打开面板时发现已在用（这一提示上线前就选好的用户）。
+ * 只问一次：弹窗前即记入本机外观设置，不论用户选切换还是保持，之后都不再问。
+ */
 import { useAppearanceStore } from '../../presentation-v2/stores/appearance-store';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 
@@ -17,6 +22,7 @@ export async function suggestClaudeStyleOnce_UB(themeId: unknown): Promise<void>
     cancelLabel: '保持当前',
   });
   if (!confirmed) return;
+  // 明暗跟所选主题一致：Claude → 浅色，Claude 夜 → 深色
   appearanceStore.setClaudeColorMode(themeId === 'claude-night' ? 'dark' : 'light');
   appearanceStore.setUiStyle('claude');
 }

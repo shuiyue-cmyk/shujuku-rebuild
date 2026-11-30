@@ -1,3 +1,13 @@
+/**
+ * tests/presentation/optimization-ui-exec-auto-dedup.test.ts
+ * 自动正文替换「已处理集合」判重入口行为验证
+ *
+ * 覆盖：
+ *   ① 同一楼、内容未变的第二次自动触发 → 跳过，AI mock 零调用、不写回；
+ *   ② 楼层内容变化 → 正常执行并更新记录；
+ *   ③ 手动「重新优化」不受判重影响；
+ *   （记录集合容量裁剪在 tests/data/storage/optimization-cache-storage.test.ts 覆盖）
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -164,6 +174,7 @@ describe('自动正文替换入口判重（executeContentOptimization_ACU）', (
     expect(first).toBe(true);
     expect(h.perform).toHaveBeenCalledTimes(1);
     expect(h.replace).toHaveBeenCalledTimes(1);
+    // 写回成功后登记的是「写回后的消息内容」
     expect(h.processed.get('11')).toBe(h.hash('夜色漫过窗台，她收起最后一封信，站在阶前听雨。'));
 
     const second = await executeContentOptimization_ACU(1);
@@ -186,6 +197,7 @@ describe('自动正文替换入口判重（executeContentOptimization_ACU）', (
     expect(h.perform).toHaveBeenCalledTimes(1);
     const recordedAfterFirst = h.processed.get('11');
 
+    // 宿主又产出一轮内容（同一楼被改写）
     h.chat[1].mes = `新内容：${LONG_ENOUGH}`;
     const second = await executeContentOptimization_ACU(1);
 
@@ -265,6 +277,7 @@ describe('自动正文替换入口判重（executeContentOptimization_ACU）', (
       summary: '一处改进',
       optimizedContent: '夜色漫过窗台。',
     }));
+    // 手动确认模式会弹对比框：末轮「应用并完成」由对话框写回（只写一次），再回放 apply 回调
     h.showDiffDialogForLoop.mockImplementation(async (index: number, result: any, callback: any) => {
       await h.replace(index, result.optimizedContent);
       callback('apply');
@@ -286,12 +299,14 @@ describe('自动正文替换入口判重（executeContentOptimization_ACU）', (
       summary: '一处改进',
       optimizedContent: '夜色漫过窗台。',
     }));
+    // 先让自动链把本楼登记为已处理
     await executeContentOptimization_ACU(1);
     h.chat[1].mes = '夜色漫过窗台。';
     expect(h.shouldSkip(11, '夜色漫过窗台。')).toBe(true);
     h.perform.mockClear();
     h.shouldSkip.mockClear();
 
+    // 手动入口：reoptimizeMessage_ACU 走 getOriginalContent_ACU，需要 extra 里的原文
     h.chat[1].extra = { _acu_original_content: LONG_ENOUGH };
     await reoptimizeMessage_ACU(1);
     await reoptimizeMessage_ACU(1);
@@ -332,6 +347,7 @@ describe('自动正文替换入口判重（executeContentOptimization_ACU）', (
 
     expect(await executeContentOptimization_ACU(1)).toBe(true);
     expect(h.replace).toHaveBeenCalledTimes(1);
+    // 只读结果对话框被调用一次，携带全部优化项；完成 toast 不再承担对比展示
     expect(h.showResultDialog).toHaveBeenCalledTimes(1);
     expect(h.showResultDialog).toHaveBeenCalledWith(1, expect.objectContaining({
       optimizations: [{ type: 'replace', original: '夜色漫过屋檐', optimized: '夜色漫过窗台', plan: '改写' }],

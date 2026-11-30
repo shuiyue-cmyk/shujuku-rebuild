@@ -1,3 +1,10 @@
+/**
+ * tests/presentation-v2/tt-layout-abi.test.ts
+ * TT Layout ABI 接入的源码守卫测试（jsdom 无法解析 CSS 自定义属性级联，
+ * 纯 CSS 变量绑定与难以在测试内渲染的浮层用源文本断言兜底；
+ * 可渲染的 surface 属性打标已在 mount / acu-drawer / acu-toast-viewport /
+ * custom-confirm / optimization-ui-tt-surface 各套件做 DOM 级断言）。
+ */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';

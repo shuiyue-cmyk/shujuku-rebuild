@@ -1,3 +1,11 @@
+/**
+ * tests/service/vector/summary-vector-source-text.test.ts
+ * spv9.2 remainder：向量源文本 = 概览 + 纪要正文（chronicle aliases）。
+ * 说明：指纹哈希化落盘（vectorSourceHash）；旧格式识别 split3 已随
+ * isSummaryVectorIndexSourceTextOutdated_ACU 落盘（archive-service），
+ * 后台静默重建与 UI 自愈链路见 summary-vector-index-ui。
+ * 本地存储格式不变，指纹仍对 vectorSourceText 内容计算。
+ */
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({

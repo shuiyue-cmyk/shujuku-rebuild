@@ -100,6 +100,7 @@ describe('compileTemplateAssistantDraft_ACU', () => {
     expect(result.candidateData[addedKey].sourceData.initNode).toContain('初始化');
     expect(result.candidateData[addedKey].sourceData.insertNode).toContain('新增');
     expect(result.focusSheetKey).toBe(addedKey);
+    // 新建表本地必产 DDL（对齐 v3），中文表头映射为 ASCII 物理列名 + `-- 中文表头` 注释
     const ddl = String(result.candidateData[addedKey].sourceData.ddl || '');
     expect(ddl).toContain('CREATE TABLE');
     expect(ddl).toContain('row_id INTEGER PRIMARY KEY');
@@ -289,6 +290,7 @@ describe('compileTemplateAssistantDraft_ACU', () => {
     expect(result.diff.patchedContentSheets[0]?.changes.join('；')).toContain('新增 1 行');
     const content = result.candidateData.sheet_a.content;
     expect(content[0]).toEqual(['row_id', '姓名', '备注']);
+    // AI 新增行分配编辑器同款临时 row_id（此前写 null，保存链会把空 row_id 行按「已删除」静默移除）
     expect(typeof content[1][0]).toBe('string');
     expect(String(content[1][0])).toMatch(/^__acu_vis_tmp_row_/);
     expect(content[1].slice(1)).toEqual(['乙', '第二行']);
@@ -716,6 +718,7 @@ describe('v3 单表完整替换协议', () => {
 });
 
 
+// 整表替换时，隐藏列集合与列/表别名以本地原表为准，不靠模型回显（模型看不到它们）。
 describe('v3 整表替换保留本地隐藏列与别名', () => {
   it('模型按快照回显 sourceData 后，hiddenPhysicalColumns / tableAliases / columnAliases 仍在', async () => {
     const { getSheetColumnProjection_ACU } = await import('../../../src/shared/ddl-utils');

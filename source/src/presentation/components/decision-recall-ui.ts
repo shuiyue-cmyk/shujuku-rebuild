@@ -1,3 +1,13 @@
+/**
+ * presentation/components/decision-recall-ui.ts — 决策召回「单独召回」在发送前的 UI 封装。
+ *
+ * 与剧情推进共用发送层编排（策略 1 / 策略 2、写回本轮输入、伪装楼层、中止恢复），
+ * 返回值与 runOptimizationLogicWithUI_ACU 同口径：
+ *   - string：写进本轮输入的最终内容
+ *   - { skipped: true }：不改本轮输入，照常发送（纪要表为空 / 读不到、出错、切走聊天、飞行模式、在途去重）
+ *   - { aborted: true, manual: true, restoreText }：用户点了「终止」
+ * 打分失败、没填 Key 都不会停发：只弹提示，按已有结果照常发送。
+ */
 import { showToastr_ACU } from '../theme/toast';
 import { toastr_API_ACU } from '../../shared/host-api';
 import { ACU_TOAST_CATEGORY_ACU } from '../../shared/constants';
@@ -62,10 +72,13 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, _options: an
 
   const chatAtStart = currentChatFileIdentifier_ACU;
   const controller = new AbortController();
+  // 按剧情推进的请求登记：切聊天时一并中止，用户终止填表时不受影响
   trackAbortController_ACU(controller, 'plot');
   let manuallyAborted = false;
   let $toast: any = null;
 
+  // 弹进度提示也放进 try：宿主 / 美化脚本换掉的 toastr 可能同步抛错，在途标记必须由 finally 复位，
+  // 否则此后整场会话的单独召回都按「在途」静默跳过
   try {
     $toast = showProgressToast_ACU(() => {
       manuallyAborted = true;

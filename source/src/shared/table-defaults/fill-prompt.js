@@ -1,3 +1,8 @@
+/**
+ * table-defaults/fill-prompt.js — 默认填表提示词（去破限版，SQL 格式）
+ * 旧模型淘汰后对齐上游 plain 形态：拆掉 Absolute zero / 审查豁免 / <think> starter，
+ * 主段标签回 <thought>；SQL 规则正文与上游逐字一致予以保留。
+ */
 import { USER_PREFILL_CONTENT_ACU } from '../user-prefill.js';
 
 export default [

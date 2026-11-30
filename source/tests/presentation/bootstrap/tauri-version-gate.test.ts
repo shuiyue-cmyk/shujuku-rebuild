@@ -1,3 +1,7 @@
+/**
+ * tests/presentation/bootstrap/tauri-version-gate.test.ts
+ * TT 版本闸门：低于 2.4.0 时弹模态提醒升级（每次启动都提醒；非 TT 宿主与读取失败不打扰）。
+ */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const g = globalThis as any;
@@ -27,6 +31,7 @@ function makeTauriWindow(tauriVersion: string | null, opts: { withPopup?: boolea
   return { win, callGenericPopup, safeInvoke };
 }
 
+/** 闸门模块带「本次页面加载只提醒一次」的模块级状态 ⇒ 每个用例取全新模块实例。 */
 async function loadGate() {
   vi.resetModules();
   return await import('../../../src/presentation/bootstrap/tauri-version-gate');

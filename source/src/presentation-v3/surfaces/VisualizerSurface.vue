@@ -62,7 +62,7 @@
       </div>
 
       <main class="ub-viz__scroll" data-ub-viz-scroll>
-
+        <!-- 保存期间禁用编辑控件，避免界面接受随后会被拒绝的输入。 -->
         <fieldset class="ub-viz__page" :disabled="visualizer.isSaving">
           <p v-if="visualizer.isLoading" class="ub-viz__state">
             <i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i>
@@ -132,6 +132,11 @@
 </template>
 
 <script setup lang="ts">
+/**
+ * 新版数据库编辑器。
+ * 草稿、锁、保存、AI 助手全部走 visualizer store 与 composable：
+ * 桌面左栏列表＋右侧视图；手机顶栏表名点开切换，底部保存栏常驻。
+ */
 import { computed, onMounted, ref, watch } from 'vue';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { useUiCloseGuard } from '../../presentation-v2/composables/useUiCloseGuard';
@@ -298,6 +303,7 @@ async function requestDeleteColumn(index: number): Promise<void> {
 }
 
 useUiCloseGuard(async () => {
+  // 保存在途时不允许关闭（「丢弃」会复位保存状态，在途保存的收尾随后作用到已关闭的编辑器）
   if (visualizer.isActive && visualizer.isSaving) {
     toastStore.warning('正在保存，请等保存完成后再关闭数据库编辑器。', { muteable: false });
     return false;

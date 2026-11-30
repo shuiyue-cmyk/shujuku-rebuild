@@ -1,3 +1,9 @@
+/**
+ * content-replace-store — 正文替换页设置与操作边界
+ *
+ * v2 页面只依赖本 store；旧 settings / chat / optimization service
+ * 调用集中在这里，避免 Vue 组件跨进旧 presentation 层。
+ */
 import { defineStore } from 'pinia';
 import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU, logError_ACU } from '../../shared/utils';
 import { buildDefaultContentOptimizationPromptGroup_ACU } from '../../shared/defaults';
@@ -188,8 +194,10 @@ function clearMessageAndToast(store: ContentReplaceState, kind: 'success' | 'inf
   useToastStore()[kind](text, options);
 }
 
+/** 指纹构建次数（仅供测试观测）。生产路径只多一次整数自增。 */
 let promptFingerprintBuilds_ACU = 0;
 
+/** 仅供测试：读取「提示词指纹」被真实构建的次数（记忆化命中不计数）。 */
 export function __readContentReplacePromptFingerprintCountForTests_ACU(): number {
   return promptFingerprintBuilds_ACU;
 }
@@ -211,9 +219,15 @@ function defaultPromptGroup(): ContentReplacePromptSegment[] {
   return clone(buildDefaultContentOptimizationPromptGroup_ACU());
 }
 
+/**
+ * 默认提示词组是模块常量构造的纯数据（每次调用都返回新副本，不会被调用方就地改写），
+ * 因此它的指纹与段数在模块级算一次即可：四个 UI getter 同帧读取时不必各跑一次
+ * 「深拷贝默认组 + stringify 默认组」。
+ */
 const DEFAULT_PROMPT_FINGERPRINT_ACU = promptFingerprint(buildDefaultContentOptimizationPromptGroup_ACU());
 const DEFAULT_PROMPT_SEGMENT_COUNT_ACU = buildDefaultContentOptimizationPromptGroup_ACU().length;
 
+/** 用已算好的草稿指纹匹配预设名，避免调用方重复构建同一份草稿指纹。 */
 function findMatchingPresetNameByFingerprint_ACU(
   presets: ContentReplacePreset[],
   preferredName: string,
@@ -245,6 +259,10 @@ function uniquePresetName(existing: ContentReplacePreset[], baseName: string): s
   return candidate;
 }
 
+/**
+ * 落盘并核对结果。失败时把正文替换设置原地还原为改动前快照并提示，返回 false，
+ * 调用方据此不报「已保存」。
+ */
 function persist(snapshot: Record<string, any>): boolean {
   const result = saveSettings_ACU();
   if (!result || result.saved !== false) return true;
@@ -315,9 +333,17 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     message: null,
   }),
   getters: {
+    /** 当前所选判定服务的模型列表：OpenRouter 用拉取到的，硅基流动用内置的。 */
     activeDecisionModels(state): readonly DecisionModelOption_ACU[] {
       return state.decisionGate.provider === 'siliconflow' ? SILICONFLOW_DECISION_MODELS_ACU : state.decisionModels;
     },
+    /**
+     * 提示词身份（唯一派生点）：草稿指纹 + 是否等于默认预设 + 命中的预设名。
+     *
+     * hasSelectedPreset / selectedPresetName / activePresetLabel / promptTemplateMode
+     * 四个 getter 在同一帧里都会读它，Pinia getter 是 computed，因此整帧只构建一次指纹；
+     * 草稿或预设变动时 computed 失效，下一帧重算——取值不会陈旧。
+     */
     promptIdentity(state): { fingerprint: string; isDefault: boolean; presetName: string } {
       const fingerprint = promptFingerprint(state.promptGroup);
       return {
@@ -326,6 +352,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         presetName: findMatchingPresetNameByFingerprint_ACU(state.promptPresets, state.activePresetHint, fingerprint),
       };
     },
+    /** 当前提示词既不是默认也不对应任何已存预设——切走就永久丢失。 */
     hasUnsavedCustomPrompt(): boolean {
       return !this.promptIdentity.isDefault && !this.promptIdentity.presetName;
     },
@@ -384,6 +411,10 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         this.activePresetHint = '';
       }
     },
+    /**
+     * 开关/数字/标签只写基础字段。提示词草稿只在显式保存提示词或切换预设时落盘，
+     * 否则编辑器里已放弃（或尚未保存）的半成品会被任意一次开关修改顺带写进设置。
+     */
     saveBasicSettings(): boolean {
       const cfg = ensureSettingsShape();
       const snapshot = clone(cfg);
@@ -397,6 +428,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
       return saved;
     },
+    /** 编辑器确认放弃修改：从设置重新载入提示词组并清脏标记。 */
     discardPromptDraft(): void {
       const cfg = ensureSettingsShape();
       this.promptGroup = clone(cfg.promptGroup || []);
@@ -429,6 +461,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg.promptPresets = normalizePresets(this.promptPresets);
       const saved = persist(snapshot);
       this.refreshFromSettings();
+      // 保存失败：设置已还原，但用户要保存的提示词留在编辑器里作为未保存草稿，便于重试
       if (!saved && JSON.stringify(attemptedPromptGroup) !== JSON.stringify(this.promptGroup)) {
         this.promptGroup = attemptedPromptGroup;
         this.promptDirty = true;
@@ -439,10 +472,12 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this[key] = !!value;
       this.saveBasicSettings();
     },
+    /** 替换前判定的开关 / key / 模型 / 门槛：规整后与其它基础字段一起落盘（门槛清空时回到默认值）。 */
     setDecisionGate(patch: Partial<Record<keyof DecisionGateSettings_ACU, unknown>>): void {
       this.decisionGate = normalizeDecisionGateSettings_ACU({ ...this.decisionGate, ...patch });
       this.saveBasicSettings();
     },
+    /** 拉取 OpenRouter 当前的决策模型列表（公开接口，不需要 key）；硅基流动用内置列表，不拉取。 */
     async loadDecisionModels(): Promise<void> {
       if (this.decisionGate.provider !== 'openrouter' || this.decisionModelsLoading) return;
       this.decisionModelsLoading = true;
@@ -455,6 +490,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         this.decisionModelsLoading = false;
       }
     },
+    /** 用测试文本问一次决策模型，不写回聊天；与自动判定同口径，先按提取/排除标签处理。 */
     async runDecisionTest(): Promise<void> {
       const filtered = applyContextTagFilters_ACU(this.testInput, {
         extractTags: this.extractTags.trim(),
@@ -647,6 +683,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
     },
     async importPresets(file: File): Promise<void> {
+      // 只有一个忙碌槽，在途时拒绝其它耗时操作，避免先结束者提前解锁按钮
       if (this.busyAction) return;
       this.busyAction = 'import-presets';
       try {
@@ -703,6 +740,10 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         this.busyAction = '';
       }
     },
+    /**
+     * 优化当前正文：取最新一条 AI 回复此刻显示的正文（含已替换过的部分）再优化一次，可多次叠加。
+     * 与「重新优化」（从替换前的原文重来）互补；首次替换保存的原文不被覆盖，之后仍可从原文重来。
+     */
     async optimizeCurrentContent(): Promise<void> {
       if (!this.enabled) {
         setMessage(this, 'warning', '正文替换功能未启用。');
@@ -756,6 +797,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         return;
       }
       if (this.busyAction) return;
+      // 请求发出前记录楼层状态。写回时拒绝覆盖切聊、删楼、滑动或编辑后的楼层。
       const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
       this.busyAction = 'reoptimize';
       try {

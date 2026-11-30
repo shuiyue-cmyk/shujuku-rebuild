@@ -1,3 +1,10 @@
+/**
+ * tests/shared/host-bridge-version.test.ts
+ * 宿主版本读取与比较（版本闸门的判据层）。
+ *
+ * 判据要点：`get_client_version` 与 `__TAURITAVERN__.invoke.safeInvoke` 自 TT v1.6.5 起就存在，
+ * 因此「读不到版本」属异常而非「版本过旧」⇒ isAcuTauriVersionOutdated 必须 fail-open。
+ */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ACU_REQUIRED_TAURITAVERN_VERSION,

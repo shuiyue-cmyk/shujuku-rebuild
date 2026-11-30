@@ -118,6 +118,7 @@ export interface VisualizerSchemaMigrationChoiceSummary {
   sheetKey: string;
   message: string;
   choices: Array<{ id: string; label: string }>;
+  /** Rebase keeps the candidate Sheet authoritative when no historical mapping is desired. */
   rebaseChoiceId: string;
 }
 
@@ -149,6 +150,7 @@ function visualizerDraftBelongsToCurrentChat(visualizer: ReturnType<typeof useVi
     || (!visualizer.draftContextInvalid && visualizer.draftContextKey === currentVisualizerContextKey());
 }
 
+// 按编辑器表顺序重排；保留已有 orderNo（允许稀疏），不改写纪要特殊索引列的内容。
 function buildOrderedData(
   tempData: Record<string, any> | null,
   sheetOrder: string[],
@@ -167,6 +169,7 @@ function buildOrderedData(
 function saveLockDrafts(drafts: Record<string, VisualizerLockDraft>, tempData: Record<string, any> | null): void {
   Object.entries(drafts || {}).forEach(([sheetKey, draft]) => {
     if (!sheetKey) return;
+    // 草稿索引指向编辑器工作副本：以它为上下文把索引解析为身份键（row_id/列名）后存储。
     saveTableLocksForSheet_ACU(sheetKey, {
       rows: new Set(draft.rows || []),
       cols: new Set(draft.cols || []),
@@ -216,6 +219,17 @@ function projectSheetPersistentMetadata_ACU(sheet: any): Record<string, any> {
   return metadata;
 }
 
+/**
+ * mate 级持久化投影。
+ * 只纳入「用户可在编辑器中修改」的 mate 字段：
+ * - globalInjectionConfig：全局注入位置配置（唯一 UI 入口）
+ * 刻意排除：
+ * - type / version：结构常量，由 sanitize / ensure 链路补齐，纳入会产生伪变更
+ * - updateConfigUiSentinel：由持久层补齐（storage-frame-v2-persist.ts:3145），
+ *   UI 侧写的是 sheet.updateConfig.uiSentinel，与 mate 无关
+ * 两侧都必须过 ensureGlobalInjectionConfigDefaults_ACU 规范化，
+ * 否则「基线未含该字段 + 草稿已被 ensureWriteBack 写入默认值」会被误判为变更。
+ */
 function projectTemplateMateProjection_ACU(data: Record<string, any> | null): Record<string, any> {
   return {
     globalInjectionConfig: ensureGlobalInjectionConfigDefaults_ACU(
@@ -319,9 +333,12 @@ async function saveGlobalTemplateSnapshot(
     if (!confirmed) return { status: 'cancelled' };
   }
   if (!finalGlobalPresetName) return { status: 'cancelled' };
+  // 命名/覆盖确认期间可能切了聊天；之后的模板切换会作用于「此刻」的聊天。
   if (!contextStillMatches()) return { status: 'context_changed' };
 
   const preparedSnapshot = sanitizeTemplateSnapshotForChat_ACU(templateObj);
+  // 比较对象是「目标预设自身」的 templateStr，而不是全局 profile 串：
+  // 目标预设不存在（新建场景）视为有变化，必须落库。
   const targetPresetStr = getTemplatePreset_ACU(finalGlobalPresetName)?.templateStr || '';
   if (!preparedSnapshot?.templateStr) {
     throw new Error('无法生成模板快照。');
@@ -337,6 +354,8 @@ async function saveGlobalTemplateSnapshot(
     persistChatScope: false,
   });
   if (!applied) throw new Error('模板快照应用失败。');
+  // inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
+  // 全局预设名/生效模板未变，抛错让保存流程按失败收尾。
   if (typeof applied === 'object' && 'saved' in applied && applied.saved === false) {
     throw new Error(typeof (applied as any).error === 'string' && (applied as any).error ? (applied as any).error : '模板快照应用失败。');
   }
@@ -386,6 +405,8 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         toastStore.error('行数据增量与整表删除无法原子提交；请分别保存行数据和删表操作。', { muteable: false });
         return false;
       }
+      // 删表要连同模板一起原子提交。数据路径只硬删数据，模板里的表还在，
+      // 重新载入后会以空表回来；markSaved('data') 还会把删除意图从草稿里抹掉。
       if (deletedSheetKeys.length > 0) {
         toastStore.error('删除整张表需要连同模板一起提交；请使用「保存模板到当前聊天」完成删表。', { muteable: false });
         return false;
@@ -400,6 +421,10 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         || templateChanges.mateChanged
         || JSON.stringify(baseOrderWithoutDeleted) !== JSON.stringify(currentOrderWithoutDeleted);
       const hasLockChanges = visualizer.lockDirty;
+      // markSaved('data') 会把模板基线设成当前草稿，未提交的改表名/改列/调顺序会被当成
+      // 「已保存」吞掉。所以模板改动没保存时，数据路径只单独存行数据（基线只同步这几张表的行），
+      // 锁和结构改动留给模板保存；模板保存又要求先清掉行数据增量，两条路由此分步走通。
+      // 同一张表既改了列又改了行数据，行增量按旧列记录、模板按新列提交，无法分开保存。
       const dataSheetKeys = listVisualizerPendingDataOpSheetKeys_ACU(visualizer);
       if (hasPendingTemplateChanges && hasLockChanges && !hasDataChanges) {
         toastStore.error('锁设置要和未保存的结构改动一起提交；请使用「保存模板到当前聊天」。', { muteable: false });
@@ -423,6 +448,8 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         return false;
       }
       if (!result.changed && !hasLockChanges) {
+        // 数据路径不负责模板层配置。若检测到仅存在 mate 级配置变更（如全局注入配置），
+        // 给出可执行指引，而非误导性的「没有需要保存的」。
         const mateChanged = classifyVisualizerTemplateChanges_ACU(
           visualizer.templateBaseData,
           visualizer.tempData,
@@ -436,6 +463,10 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       }
       if (hasLockChanges && !hasPendingTemplateChanges) saveLockDrafts(visualizer.tableLockDrafts, visualizer.tempData);
       try {
+        // 阶段 E：行数据保存路径复用 applyVisualizerPendingDataOps_ACU 已完成的
+        // post-save canonical replay 结果，避免 merged refresh 内部再整链 replay 一次
+        // （普通保存由四轮收敛为三轮）。删表等结构操作不携带 canonicalData，
+        // 保持冷路径全量刷新。
         await refreshMergedDataAndNotify_ACU({ canonicalData: result.canonicalData || null });
       } catch (error: any) {
         if (visualizer.pendingDataOps?.committed) {
@@ -482,12 +513,15 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       const saveContextKey = currentVisualizerContextKey();
       const commitMateOnlyTemplateChange = async (options: { hasPendingLocks: boolean }): Promise<boolean> => {
         const guideIsolationKey = getCurrentIsolationKey_ACU();
+        // 1. fail-closed 前置：模板基线必须存在且包含 sheet，否则无法证明 sheet 投影一致。
         const hasSheetBaseline = visualizer.templateBaseData
           && Object.keys(visualizer.templateBaseData).some(key => key.startsWith('sheet_'));
         if (!hasSheetBaseline) {
           toastStore.error('模板基线缺失，无法安全保存全局配置；请重新载入当前聊天后重试。', { muteable: false });
           return false;
         }
+        // 2. 构建 guideData（复用现有写法，含 preserveSeedRowsFromGuideData 与 seedRowsFromTemplateObj）。
+        //    跳过 prepareTemplateSheetsForCommit_ACU：mate-only 没有变更 sheet，无需 DDL strict 校验。
         const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(guideIsolationKey);
         const guideData = buildChatSheetGuideDataFromData_ACU(orderedData, {
           preserveSeedRowsFromGuideData: existingGuide,
@@ -497,6 +531,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         if (!guideData || !Object.keys(guideData).some(key => key.startsWith('sheet_'))) {
           throw new Error('无法为当前模板结构生成聊天指导表。');
         }
+        // 3. switchMode 分流。
         if (!saveContextStillMatches(saveContextKey)) return rejectChangedSaveContext();
       const switchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), guideIsolationKey);
         logDebug_ACU(`[ACU-V2 Visualizer] saveTemplateToCurrentChat mate-only 分流: mode=${switchMode.mode}${switchMode.mode === 'blocked' ? `, reason=${switchMode.reason}` : ''}。`);
@@ -506,6 +541,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         }
         let commitResult;
         if (switchMode.mode === 'pristine') {
+          // pristine 会话：与既有 pristine 分支完全一致的三态判定，不得简化为按 reason 文案匹配。
           const demotion = await demoteTemplateOnlyRootToScopeOnly_ACU({
             isolationKey: guideIsolationKey,
             requestId: `visualizer_v2_save:${guideIsolationKey}`,
@@ -516,6 +552,12 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             toastStore.error(`模板保存被降级预检阻止：${demotion.reason || 'template_only_root 降级失败。'}`, { muteable: false });
             return false;
           }
+          // 注意：与既有非-mate pristine 分支不同，此处**不得**传 pristineOverride: true。
+          // 既有 pristine 分支传 true 是因为其基线可能为空对象（无 sheet），投影校验必然失败；
+          // 而 mate-only 的 fail-closed 前置已强制要求基线存在 sheet（hasSheetBaseline），
+          // 因此投影校验可正常执行。传 pristineOverride: true 会掩盖 R2 场景
+          // （摘要索引锁静默改写数据行导致的 sheet 投影漂移），把「无法证明仅 mate 变化」
+          // 的状态伪装成保存成功。计划 :77 与风险 R2 明确禁止此行为。
           if (!saveContextStillMatches(saveContextKey)) return rejectChangedSaveContext();
           commitResult = await commitCurrentFloorTemplateScopeOnly_ACU({
             isolationKey: guideIsolationKey,
@@ -529,6 +571,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             pristineOverride: false,
           });
         } else {
+          // inherit 模式：直接走 scope-only（不得改走结构提交，它会因空 sheetChanges 拒绝）。
           if (!saveContextStillMatches(saveContextKey)) return rejectChangedSaveContext();
           commitResult = await commitCurrentFloorTemplateScopeOnly_ACU({
             isolationKey: guideIsolationKey,
@@ -542,6 +585,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             pristineOverride: false,
           });
         }
+        // 5. 失败处理：投影不一致时追加可执行指引。
         if (!saveContextStillMatches(saveContextKey)) return rejectChangedSaveContext();
         if (!commitResult.saved) {
           const errorText = commitResult.error || '全局配置保存失败。';
@@ -554,6 +598,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           );
           return false;
         }
+        // 6. 成功后置（顺序与既有成功路径一致）。
         try {
           applyTemplateScopeForCurrentChat_ACU();
         } catch (error) {
@@ -593,6 +638,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         try {
           (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
         } catch {}
+        // 模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
         migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
         if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
           visualizer.markTemplateSavedWithPendingLocks();
@@ -631,6 +677,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         && !!orderedData[sheetKey]?.name && isSummaryOrOutlineTable_ACU(String(orderedData[sheetKey].name)));
       if (changedSheetKeys.length === 0 && deletedSheetKeys.length === 0) {
         if (!changes.mateChanged) {
+          // 无 mate 变更时，保持原语义：锁优先，其余提示无变化
           if (visualizer.pendingLockChanges.length > 0 || visualizer.lockDirty) {
             saveLockDrafts(visualizer.tableLockDrafts, visualizer.tempData);
             visualizer.markSaved('template-chat');
@@ -640,6 +687,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           toastStore.info('模板结构没有变化。', { muteable: false });
           return false;
         }
+        // mate-only（可叠加锁变更）→ 走 scope-only 通道。
         return await commitMateOnlyTemplateChange({
           hasPendingLocks: visualizer.lockDirty || visualizer.pendingLockChanges.length > 0,
         });
@@ -760,9 +808,14 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
             return false;
           }
         }
+        // 每个 schema-changed Sheet 必须恰有一个可持久化 action：migration operation 或 rebase。
+        // 不允许“schema 变了但既没有 migration 也没有 rebase”的静默放行。
         const operationKeys = preflight.operations.map(operation => String(operation?.sheetKey || ''));
         const preflightChangedKeys = [...preflight.changedSheetKeys].sort();
         const expectedSchemaKeys = [...changes.schemaChangedSheetKeys].sort();
+        // 兼容旧 preflight 返回值：没有 applyModes 时，operation 自然就是 migration。
+        // 新契约中 applyModes 必须和 operation 的归属一致；不能把 rebase 和 migration
+        // 同时用于一个 Sheet，更不能让未声明的 mode 绕过 action 校验。
         const declaredApplyModes = preflight.applyModes || {};
         const applyModes: Record<string, 'migration' | 'rebase'> = { ...declaredApplyModes };
         for (const sheetKey of operationKeys) {
@@ -819,6 +872,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           return { kind: 'introduction' as const, sheetKey, sheetData: orderedData[sheetKey] };
         }
         if (rebaseSheetKeys.has(sheetKey)) {
+          // rebase 以编辑器候选整表作为新边界快照；不伪造空 migration operation。
           return { kind: 'rebase' as const, sheetKey, sheetData: orderedData[sheetKey] };
         }
         const operations: any[] = [];
@@ -841,6 +895,12 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           operations,
         };
       });
+      // 会话级模板提交分流（与 template-preset-service 的 pristine 策略对齐）：
+      // - pristine / template_only_root：空数据会话，模板结构只落聊天级 guide + scope，
+      //   绝不写 storage frame（零 full checkpoint），避免在聊天末尾立起回放根导致
+      //   后续追平撞 fail-fast。
+      // - inherit：有实质数据，走 commitCurrentFloorTemplateChanges_ACU（原有语义）。
+      // - blocked：状态无法判定或已损坏，fail-closed 阻止。
       if (!saveContextStillMatches(saveContextKey)) return rejectChangedSaveContext();
       const switchMode = resolveTemplateSwitchMode_ACU(getChatArray_ACU(), guideIsolationKey);
       logDebug_ACU(`[ACU-V2 Visualizer] saveTemplateToCurrentChat 分流: mode=${switchMode.mode}${switchMode.mode === 'blocked' ? `, reason=${switchMode.reason}` : ''}, deletedSheetKeys=${deletedSheetKeys.join(',') || 'none'}, changedSheetKeys=${changedSheetKeys.join(',') || 'none'}。`);
@@ -850,6 +910,17 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       }
       let commitResult;
       if (switchMode.mode === 'pristine') {
+        // pristine 会话的模板保存只写聊天级 guide + template scope（见
+        // commitCurrentFloorTemplateScopeOnly_ACU + pristineOverride），不写任何
+        // storage frame。因此这里唯一需要防的是「聊天里残留的回放根会在 replay 中
+        // 重建旧结构、与新模板 scope 冲突」。
+        //
+        // 降级是机会性清理，不是保存的前置条件：
+        // - noReplayRoot: true → 聊天无 full checkpoint，结构零冲突，直接继续 scope-only
+        // - 其余 ok: false → 有根但清不掉，或状态危险，fail-closed 阻止，零写入
+        //
+        // 不得改回按 reason 文案匹配，也不得把「降级没做成」当作「保存不允许」：
+        // 两者任一都会让最正常的 pristine 会话永久无法保存模板（历史缺陷即此）。
         const demotion = await demoteTemplateOnlyRootToScopeOnly_ACU({
           isolationKey: guideIsolationKey,
           requestId: `visualizer_v2_save:${guideIsolationKey}`,
@@ -880,6 +951,9 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           toastStore.error(commitResult.error || '模板/结构保存失败。', { muteable: false });
           return false;
         }
+        // scope-only 不处理 deletedSheetKeys 硬删除：pristine 定义为无实质数据，但可能
+        // 存在空 V2 frame 痕迹。删除后若残留 frame 痕迹，用 purge 清理；失败仅 warning，
+        // 不回滚 scope-only（结构已正确，残留痕迹不影响回放）。
         if (deletedSheetKeys.length > 0) {
           try {
             const purgeResult = await purgeSheetKeysFromChatHistoryHard_ACU(deletedSheetKeys);
@@ -900,6 +974,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           syncTemplateScope: true,
           templateSource: templateScopeSource,
           presetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: guideIsolationKey }),
+          // 休眠溯源：结构编辑在当前模板内进行，被 hide 的表的来源模板即当前活跃预设。
           hideSourcePresetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: guideIsolationKey }) || undefined,
           source: 'visualizer_v2_save',
           reason: 'visualizer_v2_schema_change',
@@ -976,6 +1051,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
       } catch {}
+      // 模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
       migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
       if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
         visualizer.markTemplateSavedWithPendingLocks();
@@ -1017,6 +1093,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       );
       if (globalTemplateResult.status === 'cancelled') return false;
       if (globalTemplateResult.status === 'context_changed') return rejectChangedSaveContext();
+      // 锁草稿按「此刻」的聊天与隔离键解析作用域，写入前再核对一次。
       if (!saveContextStillMatches(saveContextKey)) return rejectChangedSaveContext();
       saveLockDrafts(visualizer.tableLockDrafts, visualizer.tempData);
       if (isSqliteMode()) await reloadStorageProvider();

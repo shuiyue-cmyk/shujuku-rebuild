@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * TableTemplateSection — runtime 导出入口、跟随全局与差异提示
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick, ref } from 'vue';
 

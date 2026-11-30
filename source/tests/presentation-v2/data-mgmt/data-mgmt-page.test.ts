@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * DataMgmtPage 集成 — 数据管理页结构与关键动作
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU } from '../../../src/shared/defaults-json.js';
 
@@ -210,6 +214,7 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     return {
       ...actual,
       getChatArray_ACU: () => chat,
+      // 真实实现保留（resolveDeletionPath 用它做预判）；分派函数用 mock。
       deleteLocalDataWithScope_ACU: deleteLocalDataWithScope,
       overrideLatestLayerWithTemplateCore_ACU: overrideLatest,
     };
@@ -260,6 +265,8 @@ async function mountDataMgmtPage(chatFileIdentifier = 'chat-data', initialMixedD
     scanV2IsolationDiagnostics_ACU: scanV2IsolationDiagnostics,
     commitPreparedV2Recovery_ACU: commitV2Recovery,
   }));
+  // S3-4 休眠数据面板：页面测试只验证面板挂载与布局，清单/唤醒行为由
+  // dormant-data-service 单测与 use-dormant-data 测试直接覆盖。
   vi.doMock('../../../src/service/template/dormant-data-service', () => ({
     listDormantTables_ACU: vi.fn(() => ({ ok: true, entries: [] })),
     listDormantColumns_ACU: vi.fn(() => ({ ok: true, entries: [] })),
@@ -332,6 +339,7 @@ async function clickDialogCheckbox(label: string): Promise<void> {
   await Promise.resolve();
 }
 
+/** 导入 Checkpoint 的可选「覆盖到第几楼」步骤：留空 → 不声明，填值 → 声明该楼层。 */
 async function submitCheckpointFloorPrompt(value: string): Promise<void> {
   await Promise.resolve();
   const layer = document.querySelector<HTMLElement>('.ub-dialog-layer');
@@ -367,6 +375,7 @@ describe('DataMgmtPage', () => {
     expect(text).not.toContain('删除当前交火索引');
     expect(text).not.toContain('清空临时缓存');
 
+    // 无混合存储决议 / 恢复诊断时只有三节，顺序：备份恢复 → 休眠数据 → 删除清理
     const titles = Array.from(page!.querySelectorAll('.ub-section__title')).map(title => title.textContent?.trim());
     expect(titles).toEqual(['备份与恢复', '休眠数据', '删除与清理']);
 
@@ -430,6 +439,7 @@ describe('DataMgmtPage', () => {
     await new Promise(r => setTimeout(r, 0));
     await new Promise(r => setTimeout(r, 0));
 
+    // 页面 refresh() 会把 settings.deleteStartFloor 回退为 1，因此实际 start=1（仍全范围）
     expect(deleteLocalDataWithScope).toHaveBeenCalledWith('all', 1, null, 'purge');
 
     mount.__resetAcuV2MountForTests();
@@ -516,6 +526,7 @@ describe('DataMgmtPage', () => {
       .find(item => item.textContent?.includes('删除所有本地数据'));
     button!.click();
     await clickDialogButton('删除所有本地数据');
+    // 第二级点取消（关闭对话框）
     const layer = document.querySelector<HTMLElement>('.ub-dialog-layer');
     const cancelButton = Array.from(layer!.querySelectorAll<HTMLButtonElement>('button'))
       .find(item => item.textContent?.includes('取消'));
@@ -530,6 +541,7 @@ describe('DataMgmtPage', () => {
 
   it('T11 局部范围（start=2）点删除所有本地数据 → range 分支单级确认，且必须 reload + cleanupWorldbook', async () => {
     const { mount, deleteLocalDataWithScope, loadOrCreate, cleanupWorldbook, reloadStorageProvider, refreshMerged } = await mountDataMgmtPage('chat-data', null, true);
+    // 通过起始楼层输入框驱动 deleteRange.startFloor = 2 → 未覆盖第 1 层 → range
     const startFloorInput = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'))
       .find(input => input.closest('.ub-row')?.textContent?.includes('起始楼层'))!;
     startFloorInput.value = '2';
@@ -539,10 +551,12 @@ describe('DataMgmtPage', () => {
     const button = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
       .find(item => item.textContent?.includes('删除所有本地数据'));
     button!.click();
+    // range 分支是单级确认：点「删除数据」即执行
     await clickDialogButton('删除数据');
     await new Promise(r => setTimeout(r, 0));
     await new Promise(r => setTimeout(r, 0));
 
+    // 预判 path='range'，服务层 mock 默认返回 range 分支
     expect(deleteLocalDataWithScope).toHaveBeenCalledWith('all', 2, null, 'range');
     expect(loadOrCreate).toHaveBeenCalled();
     expect(reloadStorageProvider).toHaveBeenCalled();
@@ -554,6 +568,7 @@ describe('DataMgmtPage', () => {
 
   it('T12 局部范围点 all 时确认弹窗为 range 语义（单级），不出现硬清空两级文案', async () => {
     const { mount } = await mountDataMgmtPage();
+    // 通过起始楼层输入框驱动 deleteRange.startFloor = 2 → 局部范围
     const startFloorInput = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="number"]'))
       .find(input => input.closest('.ub-row')?.textContent?.includes('起始楼层'))!;
     startFloorInput.value = '2';
@@ -565,10 +580,12 @@ describe('DataMgmtPage', () => {
     button!.click();
     await new Promise(r => setTimeout(r, 0));
 
+    // range 分支单级确认弹窗出现（标题「删除指定楼层本地数据」，无「再次确认删除」第二级）
     expect(document.body.textContent || '').toContain('删除指定楼层本地数据');
     expect(document.body.textContent || '').toContain('仅清除该范围内楼层的填表数据');
     expect(document.body.textContent || '').not.toContain('再次确认删除');
 
+    // 关闭弹窗
     const layer = document.querySelector<HTMLElement>('.ub-dialog-layer');
     const cancelButton = Array.from(layer!.querySelectorAll<HTMLButtonElement>('button'))
       .find(item => item.textContent?.includes('取消'));
@@ -580,12 +597,14 @@ describe('DataMgmtPage', () => {
 
   it('T12b 勾选表格后：按钮改为「删除所选 N 张表的数据」，全范围也走 range 单级确认，服务收到第 5 参 sheetKeys', async () => {
     const { mount, deleteLocalDataWithScope, loadOrCreate, reloadStorageProvider, cleanupWorldbook } = await mountDataMgmtPage('chat-data', null, true);
+    // 运行时有 sheet_a(A) / sheet_b(B)：限定表格列表按表名展示。
     const checkbox = document.querySelector<HTMLInputElement>('#dm-cleanup .ub-dm__sheets [data-sheet-key="sheet_a"] input[type="checkbox"]');
     expect(checkbox).toBeTruthy();
     expect(document.body.textContent || '').toContain('限定表格（可选）');
     checkbox!.click();
     await new Promise(r => setTimeout(r, 0));
 
+    // 危险按钮文案随选表变化；范围留空（覆盖全部楼层）也不再是硬清空语义。
     const button = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
       .find(item => item.textContent?.includes('删除所选 1 张表的数据'));
     expect(button).toBeTruthy();
@@ -689,6 +708,7 @@ describe('DataMgmtPage', () => {
     expect(dialogText).toContain('当前聊天表格锁');
     expect(dialogText).not.toContain('表格选择状态');
     expect(dialogText).not.toContain('手动填表选择状态');
+    // 只看恢复默认弹窗里的勾选项：页面「限定表格」勾选框默认未勾选，不属于本弹窗。
     const dialogCheckboxes = Array.from(document.querySelectorAll<HTMLInputElement>('.ub-dialog-layer input[type="checkbox"]'));
     expect(dialogCheckboxes.length).toBeGreaterThan(0);
     expect(dialogCheckboxes.every(item => item.checked)).toBe(true);
@@ -787,6 +807,7 @@ describe('DataMgmtPage', () => {
     expect(buildCheckpoint).toHaveBeenCalledTimes(1);
     expect(capturedDownloads).toEqual(['TavernDB_checkpoint_alpha_beta_gamma_20260712-211841.json']);
     expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+    // revoke 延迟执行，避免 WebView2 取消下载
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1000);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:acu-test');
@@ -812,6 +833,7 @@ describe('DataMgmtPage', () => {
     await new Promise(r => setTimeout(r, 0));
 
     expect(parseCheckpoint).toHaveBeenCalledWith('{}');
+    // 第一步是可选覆盖楼层声明：不留空也可以继续，此阶段绝不触发恢复。
     expect(document.querySelector('.ub-dialog-layer')?.textContent).toContain('这份数据覆盖到第几楼');
     expect(restoreCheckpoint).not.toHaveBeenCalled();
 
@@ -845,11 +867,13 @@ describe('DataMgmtPage', () => {
       await new Promise(r => setTimeout(r, 0));
     };
 
+    // 不填 ⇒ 与旧行为一致：不声明覆盖楼层
     await pickFile();
     await submitCheckpointFloorPrompt('');
     await clickDialogButton('恢复 Checkpoint');
     expect(restoreCheckpoint).toHaveBeenLastCalledWith(expect.anything(), { restoredUpToAiFloor: undefined });
 
+    // 填了 ⇒ 声明该楼层，确认文案同步说明追平起点
     restoreCheckpoint.mockClear();
     await pickFile();
     await submitCheckpointFloorPrompt('91');
@@ -857,6 +881,7 @@ describe('DataMgmtPage', () => {
     await clickDialogButton('恢复 Checkpoint');
     expect(restoreCheckpoint).toHaveBeenLastCalledWith(expect.anything(), { restoredUpToAiFloor: 91 });
 
+    // 非法值 ⇒ 不执行恢复
     restoreCheckpoint.mockClear();
     await pickFile();
     await submitCheckpointFloorPrompt('abc');

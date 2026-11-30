@@ -1,3 +1,12 @@
+/**
+ * service/vector/summary-vector-mirror-fold.ts — compaction 时把 vector head 折到新锚点
+ *
+ * 纯 I/O：resolver(楼层 < anchor) → 合并 pack + 新 manifest → 写 checkpoint@anchor →
+ * 删除旧 checkpoint 与 anchor 前 delta。零 embedding。上传失败抛错，由 compaction 回滚消息字段。
+ *
+ * 镜像本身不可用（head 非 ok、pack/chunk 读不到）时不抛错：派生索引坏了不能挡住主数据
+ * 的 checkpoint 滚动。此时剥掉当前隔离槽的全部镜像 frame，下一次 flush 走 no_mirror → initial 重建。
+ */
 
 import { currentChatFileIdentifier_ACU } from '../runtime/state-manager';
 import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
@@ -75,6 +84,7 @@ export async function foldSummaryVectorMirrorAtBoundary_ACU(params: {
 
     const embedding = head.checkpoint?.embedding || buildCurrentSummaryVectorEmbeddingIdentity_ACU();
     const packByHash = new Map<string, Awaited<ReturnType<typeof loadSummaryVectorMirrorPack_ACU>>>();
+    // 有界并发读取（上游 a43d0569）；失败语义不变：按 packRefs 顺序报告首个读不到的 pack。
     const loadedPacks = await mapWithBoundedConcurrency_ACU(
         head.packRefs, SUMMARY_VECTOR_MIRROR_PACK_READ_CONCURRENCY_ACU, (packRef) => loadSummaryVectorMirrorPack_ACU(packRef),
     );
@@ -145,9 +155,11 @@ export async function foldSummaryVectorMirrorAtBoundary_ACU(params: {
             },
         });
     } catch (error) {
+        // pack 已 prepared、manifest 失败：抛出不回填引用即成孤儿（GC 对 prepared 一律 retain）。
         await discardSummaryVectorMirrorPreparedFiles_ACU(files, '镜像折叠 manifest 上传失败');
         throw error;
     }
+    // 复用的既有 manifest 不进回收/发布列表：失败时不能删，成功时它本来就已发布。
     if (manifestPersist.createdNew !== false) files.push(manifestPersist.file);
 
     const checkpoint: SummaryVectorIndexMirrorCheckpointV2_ACU = {

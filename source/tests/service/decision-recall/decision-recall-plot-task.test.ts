@@ -1,3 +1,7 @@
+/**
+ * tests/service/decision-recall/decision-recall-plot-task.test.ts
+ * 剧情推进任务改由决策召回执行的条件：多任务预设，且任务标签恰好是一个 recall、没有注入专用标签。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const stateMocks = vi.hoisted(() => ({ settings_ACU: { decisionRecallSettings: {} as Record<string, unknown> } }));

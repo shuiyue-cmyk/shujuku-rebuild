@@ -1,3 +1,9 @@
+/**
+ * service/decision-recall/decision-recall-selection.ts — 决策召回选哪些纪要（纯函数）。
+ *
+ * 最新几条固定带上；其余（交火筛过时只看纪要索引里的）超过召回条数才需要打分。
+ * 分数从高到低取满条数（相关的不够就用低分的补），同分优先较新的；最后按表号顺序排列。
+ */
 import { DECISION_RECALL_FIXED_RECENT_COUNT_ACU } from '../../shared/decision-recall-defaults';
 import type { DecisionRecallRow_ACU } from './decision-recall-scoring';
 

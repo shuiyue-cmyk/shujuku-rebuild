@@ -1,3 +1,11 @@
+/**
+ * rollup.config.js - 标准扩展构建（单产物）
+ *
+ * 输入: src/entry-extension.ts（零依赖酒馆助手）
+ * 输出: dist/extension/index.js + manifest.json
+ * 并同步 index.js 到仓库根目录，供 TauriTavern
+ * 扩展面板通过 GitHub 仓库地址直接安装。
+ */
 import typescript from '@rollup/plugin-typescript';
 import commonjs from '@rollup/plugin-commonjs';
 import nodeResolve from '@rollup/plugin-node-resolve';
@@ -16,6 +24,7 @@ const __dirname = dirname(__filename);
 
 const PACKAGE_VERSION = JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version;
 const ACU_BUILD_VERSION = process.env.ACU_BUILD_VERSION || PACKAGE_VERSION;
+// 构建时间戳（UTC，精确到分钟；只到小时时同一小时内的两次发布无法区分）：注入全局水印，用于截图辨别设备实际运行的构建
 const ACU_BUILD_STAMP = new Date().toISOString().replace(/[-:]/g, '').slice(0, 13).replace('T', '-');
 
 const nodeBuiltinsShim = {
@@ -50,6 +59,7 @@ function createVuePlugin() {
 }
 
 function createReplacePlugin() {
+  // wasm 引擎：把 sql-wasm.wasm 的 base64 内联进产物（源码读 globalThis.__ACU_SQLITE_WASM_BASE64__）。
   const sqlWasmBase64Value = SQL_WASM_BASE64
     ? `${SQL_WASM_BASE64_GLOBAL} = ${JSON.stringify(SQL_WASM_BASE64)};`
     : `${SQL_WASM_BASE64_GLOBAL} = '';`;
@@ -102,6 +112,7 @@ const onwarn = (warning, warn) => {
   warn(warning);
 };
 
+/** 仓库根目录（本文件位于 source/ 下） */
 const repoRoot = join(__dirname, '..');
 
 const extensionConfig = {
@@ -143,6 +154,7 @@ const extensionConfig = {
         }
 
         copyFileSync(rootManifest, join(distExtensionDir, 'manifest.json'));
+        // 根目录 index.js 供扩展面板仓库直装
         copyFileSync(distIndex, rootIndex);
       },
     },
