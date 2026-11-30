@@ -82,7 +82,6 @@ function buildInflightReplayKey_ACU(
   chat: any[],
   isolationKey: string,
   options: LoadTableStateFromFramesV2Options_ACU,
-  structureMappingDigest = '',
 ): string | null {
   // 与 core 口径一致：只有显式 false 才是纯只读；默认（undefined）有副作用，不得去重。
   if (options.updateRuntimeState !== false) return null;
@@ -92,6 +91,7 @@ function buildInflightReplayKey_ACU(
   if (options.replayEvidence) return null;
   if (options.signal) return null;
   if (Number(options.yieldBudgetMs) > 0) return null;
+  const template = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
   return [
     'chat-ref',
     // chat 数组对象身份（WeakMap 令牌）。同一数组内容原地变化时令牌仍相同，
@@ -106,10 +106,8 @@ function buildInflightReplayKey_ACU(
     'len', chat.length,
     'iso', isolationKey,
     'max', options.maxMessageIndex ?? 'latest',
-    'struct', structureMappingDigest || '',
-    'tpl', options.allowTemporaryTemplateBaseline ? 1 : 0,
-    'compat', options.compatibilityMode ?? 'default',
-    'alias', options.enableAliasContext === false ? 0 : 1,
+    'struct', template ? getTableDataFingerprint_ACU(template) : '',
+    buildReplayOptionsFingerprint_ACU(options),
   ].join('|');
 }
 
@@ -584,11 +582,11 @@ function isReplayableV2TagData_ACU(tagData: unknown): tagData is { storageFrame:
     && !Array.isArray(rawFrame.logEntries);
 }
 
-function getV2FrameRefs_ACU(chat: any[], isolationKey: string): V2FrameRef_ACU[] {
+function getV2FrameRefs_ACU(chat: any[], isolationKey: string, maxMessageIndex = Infinity): V2FrameRef_ACU[] {
   const refs: V2FrameRef_ACU[] = [];
   let aiFloor = 0;
 
-  for (let i = 0; i < chat.length; i += 1) {
+  for (let i = 0; i < chat.length && i <= maxMessageIndex; i += 1) {
     const message = chat[i];
     if (!message || message.is_user) continue;
     // 载体纳入保持宽（隐藏楼仍可能挂帧），但**编号**必须用宽档 AI 楼口径：
@@ -626,8 +624,7 @@ export function deriveSheetLifecycleFromFramesV2_ACU(
   options: { maxMessageIndex?: number } = {},
 ): TableSheetLifecycleProjectionV2_ACU {
   const chat = Array.isArray(chatArg) ? chatArg : [];
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
+  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex);
   const statusBySheetKey: Record<string, TableSheetLifecycleEntryV2_ACU> = {};
   let sawIndeterminateFrame = false;
   const lifecycleFullCheckpoint = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
@@ -897,9 +894,7 @@ export function hasUnanchoredReplayArtifactsForChatV2_ACU(
   options: { maxMessageIndex?: number } = {},
 ): boolean {
   const chat = Array.isArray(chatArg) ? chatArg : [];
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
-  return hasUnanchoredReplayArtifacts_ACU(frameRefs);
+  return hasUnanchoredReplayArtifacts_ACU(getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex));
 }
 
 interface ReplacementAnchor_ACU {
@@ -2360,9 +2355,8 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   const chat = chatArg || [];
   if (!Array.isArray(chat) || chat.length === 0) return {};
 
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
-  const checkpointRef = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
+  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex);
+  const checkpointRef = frameRefs[findLastFullCheckpointFrameIndex_ACU(frameRefs)];
   const transitionCandidate = findLatestTransitionCheckpoint_ACU(chat, isolationKey, options.maxMessageIndex);
   const transitionRef = transitionCandidate && (!checkpointRef || checkpointRef.messageIndex <= transitionCandidate.checkpoint.cutoff.messageIndex)
     ? transitionCandidate : null;
@@ -2439,9 +2433,8 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return null;
 
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
-  const checkpointRef = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
+  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex);
+  const checkpointRef = frameRefs[findLastFullCheckpointFrameIndex_ACU(frameRefs)];
   const transitionCandidate = findLatestTransitionCheckpoint_ACU(chat, isolationKey, options.maxMessageIndex);
   const transitionRef = transitionCandidate && (!checkpointRef || checkpointRef.messageIndex <= transitionCandidate.checkpoint.cutoff.messageIndex)
     ? transitionCandidate : null;
@@ -2894,31 +2887,16 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   }
   const chat = chatArg || getChatArray_ACU();
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
-  // 阶段 E：仅内存 evidence 复用。同 chat 引用 + 同 isolationKey + 同 boundary +
-  // full_checkpoint 基 + 无结构 repair 时直接复用上次结果（深克隆，不共享引用，
-  // 保持纯函数性质）。不满足一律走冷 replay（fail-open）。
   const evidence = options.replayEvidence;
-  const currentHeadRevisionDigest = computeReplayHeadRevisionDigest_ACU(chat, isolationKey);
-  const currentStructureMappingDigest = (() => {
-    const structureMapping = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
-    return structureMapping ? getTableDataFingerprint_ACU(structureMapping) : '';
-  })();
-  const currentReplayOptionsFingerprint = buildReplayOptionsFingerprint_ACU(options);
-  // updateRuntimeState:true 时不得复用（需副作用）；此处证据仅由 false 路径写入，
-  // 命中必然为 false，但防御性再确认一次。
-  // 阶段 H：captureBoundaries 非空（多 boundary 前向捕获）时禁止 evidence 复用与
-  // 写入——捕获路径必须真实跑完 core 才能把各 boundary 快照写入 captureSink，
-  // 命中 evidence 直接 return 会绕过 core 导致 sink 为空（外层误判全部未命中而
-  // 回退冷 replay）；且 capture 最终态（maxMessageIndex:undefined）若被写成
-  // evidence，会命中普通加载的复用校验、污染语义。捕获路径与 evidence 严格互斥。
-  // onEntryApplied 与 captureBoundaries 同属"必须真实跑完 core"的观察路径：命中 evidence
-  // 直接 return 会让回调一次都不触发；观察路径的结果也不得写成普通加载的复用证据。
+  // 捕获快照和观察回调必须执行回放，不能复用只记录最终结果的证据。
   const captureMode = (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0)
     || typeof options.onEntryApplied === 'function';
-  const evidenceReusable = !!evidence
-  && !options.updateRuntimeState
-    && !captureMode
-    && validateV2ReplayEvidenceFresh_ACU(
+  const trackEvidence = !!evidence && !options.updateRuntimeState && !captureMode;
+  const evidenceTemplate = trackEvidence ? resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey) : null;
+  const currentStructureMappingDigest = evidenceTemplate ? getTableDataFingerprint_ACU(evidenceTemplate) : '';
+  const currentHeadRevisionDigest = trackEvidence ? computeReplayHeadRevisionDigest_ACU(chat, isolationKey) : '';
+  const currentReplayOptionsFingerprint = trackEvidence ? buildReplayOptionsFingerprint_ACU(options) : '';
+  const evidenceReusable = trackEvidence && validateV2ReplayEvidenceFresh_ACU(
       evidence, chat, isolationKey,
       { maxMessageIndex: options.maxMessageIndex },
       currentHeadRevisionDigest,
@@ -2958,38 +2936,31 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   // 后续调用方 await 同一 promise。共享结果深克隆 data（不共享引用，保持纯函数
   // 性质），metrics 标记 replayShareCount=1 以区分 evidence 复用（replayReuseCount）。
   // 仅合并并发窗口内的重复调用：promise settle 后从 Map 删除，不缓存历史。
-  const inflightKey = buildInflightReplayKey_ACU(chat, isolationKey, options, currentStructureMappingDigest);
+  const inflightKey = buildInflightReplayKey_ACU(chat, isolationKey, options);
   if (inflightKey) {
     const existing = inflightV2Replays_ACU.get(inflightKey);
     if (existing) {
-      try {
-        const shared = await existing;
-        if (!shared) return null;
-        const sharedMetrics = createReplayMetrics_ACU();
-        sharedMetrics.replayShareCount = 1;
-        startRuntimePerformanceSpan_ACU('v2-replay', {
-          runId: options.performanceRunId,
-          parentSpanId: options.performanceParentSpanId,
-          settings: settings_ACU,
-          metrics: {
-            messageCount: Array.isArray(chat) ? chat.length : 0,
-            maxMessageIndex: options.maxMessageIndex ?? -1,
-          },
-        }).end({
-          success: true,
-          baseKind: shared.baseKind,
-          sheetCount: Object.keys(shared.data || {}).filter(key => key.startsWith('sheet_')).length,
-          replayShareCount: 1,
-        });
-        // 返回完整结果（兼容诊断字段是写门闸的判断依据，不能只给 data/baseKind）。
-        const { metrics: _starterMetrics, ...sharedResult } = shared;
-        return {
-          ...deepClone_ACU(sharedResult),
-          metrics: sharedMetrics,
-        };
-      } finally {
-        // 等待方不负责清理：清理由启动方在 settle 后执行（见下方 finally）。
-      }
+      const shared = await existing;
+      if (!shared) return null;
+      const sharedMetrics = createReplayMetrics_ACU();
+      sharedMetrics.replayShareCount = 1;
+      startRuntimePerformanceSpan_ACU('v2-replay', {
+        runId: options.performanceRunId,
+        parentSpanId: options.performanceParentSpanId,
+        settings: settings_ACU,
+        metrics: {
+          messageCount: Array.isArray(chat) ? chat.length : 0,
+          maxMessageIndex: options.maxMessageIndex ?? -1,
+        },
+      }).end({
+        success: true,
+        baseKind: shared.baseKind,
+        sheetCount: Object.keys(shared.data || {}).filter(key => key.startsWith('sheet_')).length,
+        replayShareCount: 1,
+      });
+      // 保留写入门闸需要的兼容诊断字段。
+      const { metrics: _starterMetrics, ...sharedResult } = shared;
+      return { ...deepClone_ACU(sharedResult), metrics: sharedMetrics };
     }
   }
 
@@ -3056,10 +3027,8 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
     // 阶段 E：只对满足严格条件的成功结果写 evidence（供后续同边界调用复用）。
     // 副作用路径（updateRuntimeState:true、mayCreateTransition、结构性 repair、
     // 非 full_checkpoint 基）一律不写，杜绝把带副作用的中间态当复用证据。
-    if (evidence
+    if (evidence && trackEvidence
       && result
-      && !options.updateRuntimeState
-      && !captureMode
       && result.baseKind === 'full_checkpoint'
       && !result.compatibilityRepairs?.length
       && !result.requiresCheckpointConvergence) {
@@ -3094,36 +3063,12 @@ export async function loadTableStateFromFramesV2Detailed_ACU(
   }
 }
 
-/**
- * 阶段 H：多 boundary 一次前向 replay（简化版）。
- *
- * 对同一 candidateChat/isolationKey 上的多个递增 boundary 捕获 canonical 快照。
- * 仅当**所有 boundary 共享同一起算 full checkpoint**（从各自 frameRefs 反向查找
- * 的最后一个 full checkpoint 完全相同）时走前向捕获：从该 checkpoint 起算、沿
- * frame 顺序推进，在每个命中 boundary 处 materialize 并深克隆快照。此语义与
- * 「分别冷 replay 到每个 boundary」完全一致（同一 state/aliasContext/runtime
- * 生命周期，alias registry 推导不丢），但 frame 扫描与 SQL 执行只发生一次。
- *
- * 任一起算 checkpoint 不同（跨 checkpoint 段）时回退**逐次冷 replay**（与当前
- * 行为完全一致），不做部分前向捕获——避免在共享前缀不完整时产生错误快照。
- *
- * 仅支持 updateRuntimeState:false（只读路径）；副作用路径拒绝多 boundary 捕获。
- * 任一 boundary 的 replay 失败（baseKind 非 full_checkpoint / 依赖 repair /
- * 抛错）时整体失败并抛出，调用方保持原有逐边界校验语义。
- *
- * @returns Map<boundary, TableReplayResultV2_ACU>，key 严格递增，每个结果的
- *   capturedBoundary 标记对应 boundary。
- */
 export interface LoadTableStatesAtBoundariesBatchOptions_ACU {
-  /**
-   * 无帧 boundary（用户消息、未落帧 AI 层、尾部无帧消息）按「≤ boundary 的最后一个帧」参与前向捕获
-   * （移植上游 bb2f221d / #63）。两者处理的帧集合相同，起算根、repair 与损坏帧语义与冷回放一致；
-   * 结果仍按原 boundary 建 key。boundary 之前没有任何帧时保持原值，照旧回退并报错。
-   * 仅只读读取调用方开启；写路径的候选校验维持逐边界原语义。
-   */
+  /** 允许无帧消息继承此前最近帧的表格状态。 */
   inheritFramelessBoundaries?: boolean;
 }
 
+/** 同一完整检查点下的多个只读快照可共享一次回放。不同检查点仍须逐个验证。 */
 export async function loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
   chatArg: any[] | null | undefined,
   isolationKeyArg: string,
@@ -3139,79 +3084,62 @@ export async function loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
   if (!Array.isArray(boundaries) || boundaries.length === 0) return new Map();
 
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
-  // 注意 boundary 语义：maxMessageIndex 是「处理 messageIndex ≤ boundary 的所有
-  // 帧」的上界，而非「boundary 处必须有帧」。聊天末尾可能是无 storage frame 的
-  // 消息（例如末尾 AI 楼层未落盘），boundary=chat.length-1 依然合法：replay 到
-  // 不晚于它的最后一个帧。因此**不做**越界拒绝——超出最大帧的 boundary 等价于
-  // 不设上限（处理全量），与既有 maxMessageIndex 语义完全一致。
-  const allFrameRefs = getV2FrameRefs_ACU(chat, isolationKey);
-  // 每个 boundary 的捕获目标：默认就是 boundary 本身；开启继承时取 ≤ boundary 的最后一个帧，
-  // 否则无帧 boundary 永远不会被 core 捕获，整批会在一次前向回放后再退回逐次冷回放。
+  const sortedBoundaries = [...boundaries].sort((left, right) => left - right);
+  const lastBoundary = sortedBoundaries[sortedBoundaries.length - 1];
+  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, lastBoundary);
   const captureTargetOf = new Map<number, number>();
-  for (const boundary of boundaries) {
-    let target = boundary;
-    if (batchOptions.inheritFramelessBoundaries === true) {
-      for (const ref of allFrameRefs) {
-        if (ref.messageIndex > boundary) break;
-        target = ref.messageIndex;
-      }
+  let frameIndex = 0;
+  let latestRoot: number | undefined;
+  let sharedRoot: number | undefined;
+  let allShareRoot = true;
+  for (const boundary of sortedBoundaries) {
+    while (frameIndex < frameRefs.length && frameRefs[frameIndex].messageIndex <= boundary) {
+      const { messageIndex, frame } = frameRefs[frameIndex++];
+      if (frame.checkpoint?.kind === 'full') latestRoot = messageIndex;
     }
-    captureTargetOf.set(boundary, target);
+    const latestFrame = frameRefs[frameIndex - 1]?.messageIndex;
+    if (latestFrame === undefined || latestRoot === undefined || (sharedRoot !== undefined && latestRoot !== sharedRoot)
+      || (latestFrame !== boundary && batchOptions.inheritFramelessBoundaries !== true)) {
+      allShareRoot = false;
+      break;
+    }
+    sharedRoot = latestRoot;
+    captureTargetOf.set(boundary, latestFrame);
   }
-  // 每个 boundary 的起算 checkpoint：该 boundary 的 frameRefs 中最后一个 full checkpoint。
-  // 全部相同才允许前向捕获；否则回退逐次冷 replay。
-  const roots = new Map<number, number | null>();
-  for (const boundary of boundaries) {
-    const frameRefs = allFrameRefs
-      .filter(ref => ref.messageIndex <= boundary);
-    const checkpointRef = [...frameRefs].reverse().find(ref => ref.frame.checkpoint?.kind === 'full');
-    roots.set(boundary, checkpointRef?.messageIndex ?? null);
-  }
-  const firstRoot = roots.values().next().value as number | null;
-  const allShareRoot = [...roots.values()].every(root => root === firstRoot && root !== null);
 
   if (allShareRoot) {
-    // 前向捕获：单次 replay，captureBoundaries 驱动中间快照。
-    const sorted = [...new Set(captureTargetOf.values())].sort((a, b) => a - b);
-    // 调用方传入的可写容器：core 在捕获时写入，此处读回各 boundary 快照。
-    // 若不传容器，core 使用内部临时 Map（结果随调用结束丢弃），本函数将读不到
-    // 中间快照——因此必须显式传入，杜绝「静默只返回最终态」的错误语义。
+    const captureBoundaries = [...new Set(captureTargetOf.values())];
     const captureSink = new Map<number, TableReplayResultV2_ACU>();
     const result = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
       ...options,
       updateRuntimeState: false,
-      captureBoundaries: sorted,
+      maxMessageIndex: lastBoundary,
+      captureBoundaries,
       captureSink,
     });
     if (!result || result.baseKind !== 'full_checkpoint') {
       throw new Error('[V2 Replay] 多 boundary 前向捕获未建立正式 full checkpoint 基底。');
     }
-    // 主结果只反映最终 boundary 的 state；各 boundary 快照从 sink 读回。校验：
-    // 1) 每个 boundary 都命中（sink 覆盖全部传入值）——部分未命中说明该 boundary
-    //    早于起算 checkpoint 或超出 frameRefs 范围，返回不完整 Map 会误导调用方；
-    // 2) 任一快照依赖 repair 或非 full_checkpoint 基——拒绝返回不完整快照。
-    // 任一校验失败都回退逐次冷 replay（与既有逐边界语义一致，保证正确性优先）。
-    const missing = sorted.filter(boundary => !captureSink.has(boundary));
-    const invalid = [...captureSink.entries()].filter(
-      ([, snap]) => snap.baseKind !== 'full_checkpoint'
-        || snap.compatibilityRepairs?.length
-        || snap.requiresCheckpointConvergence,
-    );
-    if (missing.length === 0 && invalid.length === 0) {
+    const complete = captureBoundaries.every(boundary => {
+      const snapshot = captureSink.get(boundary);
+      return snapshot?.baseKind === 'full_checkpoint'
+        && !snapshot.compatibilityRepairs?.length
+        && !snapshot.requiresCheckpointConvergence;
+    });
+    if (complete) {
       const results = new Map<number, TableReplayResultV2_ACU>();
-      for (const boundary of [...boundaries].sort((a, b) => a - b)) {
+      for (const boundary of sortedBoundaries) {
         const target = captureTargetOf.get(boundary)!;
         const snapshot = captureSink.get(target)!;
         results.set(boundary, target === boundary ? snapshot : { ...snapshot, capturedBoundary: boundary });
       }
       return results;
     }
-    // 覆盖不全或有 repair：回退逐次冷 replay（下方共用回退路径）。
   }
 
-  // 回退路径：逐次冷 replay（与既有逐边界语义完全一致）。
+  // 写入前的验证要求每个快照都能从正式检查点严格回放。
   const results = new Map<number, TableReplayResultV2_ACU>();
-  for (const boundary of [...boundaries].sort((a, b) => a - b)) {
+  for (const boundary of sortedBoundaries) {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
       ...options,
       updateRuntimeState: false,
@@ -3284,8 +3212,7 @@ export async function replayWithLegacyTolerances_ACU(
 ): Promise<LegacyTolerantReplayResult_ACU> {
   const chat = Array.isArray(chatArg) ? chatArg : [];
   const toleranceReport = createLegacyToleranceReport_ACU();
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey)
-    .filter(ref => options.maxMessageIndex === undefined || ref.messageIndex <= options.maxMessageIndex);
+  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex);
   if (frameRefs.length === 0) throw new Error('SPv7.9 兼容回放缺少 V2 storage frame。');
 
   const baseIndex = findLastFullCheckpointFrameIndex_ACU(frameRefs);
