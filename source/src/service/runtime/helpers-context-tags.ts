@@ -1,7 +1,3 @@
-/**
- * service/runtime/helpers-context-tags.ts — 上下文标签提取/过滤
- * 从 helpers-remaining.ts 拆出
- */
 import {
   DEFAULT_PLOT_SETTINGS_ACU
 } from "../../shared/defaults-json.js";
@@ -25,19 +21,16 @@ function extractContextTags_ACU(
 
   let result = text;
 
-  // 如果排除用户消息，则需要按行处理
   if (excludeUserMessages) {
     const lines = result.split("\n");
     const processedLines = lines.map((line: string) => {
-      // 检查是否是用户消息行（通常以特定格式标识）
       if (
         line.includes("[User]") ||
         line.includes("User:") ||
         line.includes("用户:")
       ) {
-        return line; // 用户消息不处理
+        return line;
       }
-      // 对非用户消息行进行标签提取
       return extractTagsFromLine(line, tagNames);
     });
     result = processedLines.join("\n");
@@ -48,7 +41,6 @@ function extractContextTags_ACU(
   return result;
 }
 
-// 辅助函数：从单行文本中提取标签内容
 function extractTagsFromLine(text: string, tagNames: string[]) {
   if (!text || !tagNames || tagNames.length === 0) {
     return text;
@@ -71,7 +63,6 @@ function extractTagsFromLine(text: string, tagNames: string[]) {
   return result;
 }
 
-// 辅助函数：提取文本中最后一个指定标签的内容
 function extractLastTagContent(text: string, tagName: string) {
   if (!text || !tagName) return null;
   const lower = text.toLowerCase();
@@ -103,8 +94,6 @@ export function getDefaultPlotContextExcludeRules_ACU() {
   );
 }
 
-// 边界区间计算已抽到 shared/boundary-ranges.ts（正文优化写回保护需要同一套语义），
-// 这里只保留「按区间删除」的包装，行为与抽取前逐字一致。
 function removeAllMatchedBoundaries_ACU(
   text: string,
   startBoundary: string,

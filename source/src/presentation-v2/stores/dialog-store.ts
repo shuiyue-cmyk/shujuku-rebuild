@@ -38,9 +38,7 @@ export interface AcuDialogRequest {
     variant?: "neutral" | "accent" | "warning" | "success" | "danger";
   };
   requireNonEmpty?: boolean;
-  /** 确认按钮倒计时秒数：激活后倒数归零前 submitActive 被硬性拒绝，取消不受影响。 */
   confirmCountdownSeconds?: number;
-  /** 弹出时的聊天（enqueue 自动填写）：切到别的聊天后该弹窗按取消处理。 */
   chatKey?: string;
   resolve: (value: string | boolean | string[] | null) => void;
 }
@@ -92,7 +90,6 @@ function makeDialogId(): string {
   return `dialog-${nextDialogId++}`;
 }
 
-// 倒计时定时器放模块级：store state 只存剩余秒数（可序列化），句柄不进 state。
 let confirmCountdownTimer: AcuTimerHandle | null = null;
 
 function clearConfirmCountdownTimer(): void {
@@ -190,11 +187,6 @@ export const useDialogStore = defineStore("acu-v2-dialog", {
         [value]: checked,
       };
     },
-    /**
-     * 切到其他聊天时，把属于旧聊天的当前与排队弹窗全部按取消处理。
-     * 弹窗内容（删除范围、恢复目标、模板覆盖……）都是针对弹出时的聊天写的，
-     * 在新聊天上点确认会把危险操作落到用户从未确认过的聊天。
-     */
     cancelForChatChange(nextChatKey: string): void {
       const stale = (dialog: AcuDialogRequest) => String(dialog.chatKey ?? "") !== String(nextChatKey ?? "");
       const cancelValue = (dialog: AcuDialogRequest) => (dialog.kind === "confirm" ? false : null);
@@ -214,7 +206,6 @@ export const useDialogStore = defineStore("acu-v2-dialog", {
     submitActive(value?: string): void {
       const dialog = this.active;
       if (!dialog) return;
-      // 倒计时未归零时硬性拒绝提交（UI 禁用只是表现层，这里是真正的 guard）。
       if (this.confirmCountdownRemaining > 0) return;
       if (dialog.kind === "prompt") {
         const next = String(this.inputValue || "").trim();

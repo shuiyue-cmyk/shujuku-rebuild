@@ -1,9 +1,4 @@
-/**
- * DecisionRecallPage / PlotPage — 决策召回总开关不动剧情推进开关、侧栏显隐与剧情推进灰显、用法切换与设置保存，
- * 剧情推进页的「由决策召回执行 recall 任务」开关与自动匹配。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { byText, createV3Settings, flush, mountV3 } from './v3-harness';
 
@@ -25,7 +20,6 @@ const switchByToggleKey = (key: string) => document.querySelector<HTMLButtonElem
 const navItem = (pageId: string) => document.querySelector<HTMLElement>(`.ub-nav__item[data-page-id="${pageId}"]`);
 const modeRadio = (label: string) => byText<HTMLButtonElement>('[role="radiogroup"][aria-label="决策召回用法"] [role="radio"]', label);
 const replaceSwitch = () => document.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="由决策召回执行 recall 任务"]');
-/** 召回规则里的「高级设置」默认收起。 */
 async function openAdvancedRules() {
   byText<HTMLButtonElement>('#dr-rule button[aria-expanded]', '高级设置')!.click();
   await flush();
@@ -181,7 +175,6 @@ describe('DecisionRecallPage', () => {
     modelInput().dispatchEvent(new Event('change'));
     await flush();
     expect(settings.decisionRecallSettings.siliconflowModel).toBe('my-custom-model');
-    // 不在常用列表里：下拉显示占位
     expect(document.querySelector<HTMLSelectElement>('select[aria-label="常用决策模型"]')!.value).toBe('__ub_placeholder__');
 
     const preset = document.querySelector<HTMLSelectElement>('select[aria-label="常用决策模型"]')!;
@@ -214,7 +207,6 @@ describe('DecisionRecallPage', () => {
     for (const label of ['召回条数', '参考最近 AI 回复', '每组条数', '判定次数', '并发数']) {
       expect(rule.querySelector(`input[aria-label="${label}"]`)).not.toBeNull();
     }
-    // 不再套带边框的折叠框，各项直接铺在这一节里
     expect(rule.querySelector('.ub-disc')).toBeNull();
 
     const input = rule.querySelector<HTMLInputElement>('input[aria-label="判定次数"]')!;
@@ -260,7 +252,6 @@ describe('DecisionRecallPage', () => {
     await flush();
     expect(settings.decisionRecallSettings).toMatchObject({ batchSize: 10, judgeRuns: 10, concurrency: 64 });
     expect(document.querySelector<HTMLInputElement>('input[aria-label="判定次数"]')!.value).toBe('10');
-    // 总时限按判定次数放宽
     expect(document.body.textContent).toContain('整次召回最多 900 秒');
   });
 

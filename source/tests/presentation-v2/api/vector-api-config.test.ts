@@ -1,8 +1,4 @@
-/**
- * Vector API composable — Embedding / Rerank 校验和保存
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 async function importComposable(config: any, saveResult: any = { saved: true, storageType: "memory" }) {
@@ -10,7 +6,6 @@ async function importComposable(config: any, saveResult: any = { saved: true, st
   const saveSettings = vi.fn(() => saveResult);
   vi.doMock("../../../src/service/vector/vector-memory-config", () => ({
     getCurrentVectorMemoryConfig_ACU: () => config,
-    // 与真实实现同语义：先写活配置再保存，保存失败按快照回滚。
     updateGlobalVectorMemoryConfigFields_ACU: (patch: any) => {
       const snapshot = JSON.parse(JSON.stringify(config));
       Object.assign(config, patch);
@@ -65,7 +60,6 @@ describe("useVectorApiConfig", () => {
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
-  // 校验失败时活配置不能已被改写（否则下一次任何保存都会把非法配置落盘）。
   it("R10A-08：校验失败时不改动当前生效的配置", async () => {
     const config: any = { embeddingEndpoint: "https://embed.test", embeddingModel: "embed-model" };
     const { vector, saveSettings } = await importComposable(config);

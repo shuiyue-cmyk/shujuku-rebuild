@@ -1,8 +1,4 @@
-/**
- * ContinuationPage — 仅验证会话 UI 到 runtime composable 的派发。
- * 宿主发送归属由 useContinuationRuntime 的独立测试覆盖。
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { createApp, nextTick, reactive, ref, watch } from 'vue';
@@ -56,7 +52,6 @@ vi.mock('../../src/presentation-v2/composables/useContinuationRuntime', () => ({
     retryCurrentTurn, acceptOutline, sendAgentMessage, saveActiveOutline, clearData, restorePromptDefault,
     saveSettings, settings, settingsIdentity, statusText, stopTask, task,
   }),
-  // 连续高压轮上限输入框的上界常量：组件从 composable 取，mock 缺了它会整页渲染失败。
   CONTINUATION_MAX_CONSECUTIVE_PRESSURE_TURNS_MAX_UI_ACU: 20,
 }));
 vi.mock('../../src/presentation-v2/composables/useContinuationMaterials', () => ({
@@ -128,7 +123,6 @@ async function mountPage() {
   document.body.appendChild(portal);
   const el = document.createElement('div');
   document.body.appendChild(el);
-  // 与测试代码共享同一个 pinia 实例，测试里 useDialogStore() 拿到的才是页面用的那个 store。
   const pinia = createPinia();
   setActivePinia(pinia);
   const app = createApp(Page);
@@ -153,26 +147,18 @@ function typeInto(textarea: HTMLTextAreaElement, value: string): void {
   textarea.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-/** 设置分组默认折叠且按需挂载：断言折叠区内容前先全部展开。 */
 async function expandAllGroups(el: Element): Promise<void> {
   for (const head of el.querySelectorAll<HTMLButtonElement>('.ub-disc__head[aria-expanded="false"]')) head.click();
   await nextTick();
 }
 
-/** 会话输入框：页面里还有大纲/资料编辑框，按会话自己的类名定位。 */
 function chatInput(el: Element): HTMLTextAreaElement {
   return el.querySelector<HTMLTextAreaElement>('.ub-cchat__input')!;
 }
 
-/**
- * 首次发送（task=null）会先弹高 RPM 风险确认框（5 秒倒计时）。
- * 页面测试不挂 AcuDialogHost，直接驱动 dialog store：推进 5 秒后确认。
- * 需要调用方已开启 fake timers。
- */
 async function passFirstSendRpmConfirm(): Promise<void> {
   const dialog = useDialogStore();
   expect(dialog.active?.kind).toBe('confirm');
-  // 倒计时未归零时提交被 store 硬性拒绝。
   dialog.submitActive();
   expect(dialog.active?.kind).toBe('confirm');
   await vi.advanceTimersByTimeAsync(5000);
@@ -258,7 +244,6 @@ describe('ContinuationPage', () => {
       const { app, el } = await mountPage();
       expect(el.textContent).toContain('Agent 会话');
       expect(initialize).toHaveBeenCalledOnce();
-      // 创建任务不再是一个单独按钮：发送第一句话就是创建。
       expect(buttonByText(el, '创建续写任务')).toBeUndefined();
       expect(el.textContent).not.toContain('循环提示词');
 
@@ -266,7 +251,6 @@ describe('ContinuationPage', () => {
       await nextTick();
       buttonByText(el, '发送')!.click();
       await nextTick();
-      // 首次发送先弹确认框，确认前不派发。
       expect(sendAgentMessage).not.toHaveBeenCalled();
       await passFirstSendRpmConfirm();
       await vi.waitFor(() => {
@@ -290,7 +274,6 @@ describe('ContinuationPage', () => {
 
     const dialog = useDialogStore();
     expect(dialog.active?.kind).toBe('confirm');
-    // 倒计时期间取消随时可点。
     dialog.cancelActive();
     await nextTick();
     expect(sendAgentMessage).not.toHaveBeenCalled();
@@ -333,7 +316,6 @@ describe('ContinuationPage', () => {
       await passFirstSendRpmConfirm();
       await vi.waitFor(() => { expect(sendAgentMessage).toHaveBeenCalledOnce(); });
       await nextTick();
-      // 点发送后同一位置切成停止，避免再点一次发送叠一条。
       expect(buttonByText(el, '发送')).toBeUndefined();
       const stop = buttonByText(el, '停止');
       expect(stop).not.toBeUndefined();
@@ -342,7 +324,6 @@ describe('ContinuationPage', () => {
       await nextTick();
       stop!.click();
       await nextTick();
-      // 发送中：既不弹新确认框，也不重复派发；停止走独立入口。
       expect(useDialogStore().active).toBeNull();
       expect(sendAgentMessage).toHaveBeenCalledOnce();
       expect(stopTask).toHaveBeenCalledOnce();
@@ -390,8 +371,6 @@ describe('ContinuationPage', () => {
     try {
       expect(buttonByText(el, '停止')).toBeUndefined();
 
-      // UI 发起的循环运行期间 envelope 不刷新，task.status 停留在陈旧的 paused；
-      // 会话日志的运行标志才是实时信号，停止按钮必须据它显示。
       sessionLog.beginAgentSessionRun_ACU('第 1 阶段 · 第 1/6 轮');
       await nextTick();
       const stop = buttonByText(el, '停止');
@@ -474,7 +453,6 @@ describe('ContinuationPage', () => {
       schemaVersion: AGENT_CONVERSATION_SEGMENT_SCHEMA_VERSION_ACU, updatedAt: 0,
       segment: [{ id, kind, text, digest: '', turnKey: `k${id}`, at: 0 }],
     });
-    // 第 2 楼承载第 1 轮的规划，第 4 楼承载第 2 轮的规划；用户随后删掉第 3、4 楼。
     const chat: any[] = [
       { mes: '开场' },
       { mes: '指令一', is_user: true },
@@ -486,7 +464,6 @@ describe('ContinuationPage', () => {
     setTask();
     const { app, el } = await mountPage();
     try {
-      // 挂载时从楼层回灌：两轮规划都在；随后 Agent 开始跑并实时追加记录。
       expect(el.textContent).toContain('第一轮的规划');
       expect(el.textContent).toContain('被删楼层上的规划');
       sessionLog.beginAgentSessionRun_ACU('第 1 阶段 · 第 3 轮');
@@ -498,12 +475,10 @@ describe('ContinuationPage', () => {
       chatMutationTick.value += 1;
       await nextTick();
 
-      // 会话流跟着楼层回退：被删楼层上的记录消失，内存里的记录也被现存楼层的持久记录取代，并给出说明。
       expect(el.textContent).toContain('第一轮的规划');
       expect(el.textContent).not.toContain('被删楼层上的规划');
       expect(el.textContent).not.toContain('只存在于内存里的思考');
       expect(el.textContent).toContain('楼层已变化，会话已按现存楼层重新加载');
-      // 任务进度按现存楼层重读；运行标记保留，停止按钮不能因为重灌而消失。
       expect(refresh).toHaveBeenCalledOnce();
       expect(sessionLog.isAgentSessionRunning_ACU()).toBe(true);
       expect(buttonByText(el, '停止')).not.toBeUndefined();
@@ -549,7 +524,6 @@ describe('ContinuationPage', () => {
     await nextTick();
     const outlineTextarea = outlineJson.querySelector<HTMLTextAreaElement>('textarea')!;
     expect(JSON.parse(outlineTextarea.value).title).toBe('逃离计划');
-    // 未改动时保存按钮禁用，避免无意义写盘推进 revision。
     expect(buttonByText(el, '保存大纲')!.disabled).toBe(true);
 
     const editedOutline = JSON.parse(outlineTextarea.value);
@@ -564,10 +538,8 @@ describe('ContinuationPage', () => {
     expect(saveActiveOutline.mock.calls[0][0].nodes[1].turns[0]).toMatchObject({
       function: 'payoff', mainlineDelta: 'step', timeAdvance: 'days', timeAnchor: '第二日清晨',
     });
-    // 保存时带上编辑底稿的 revision
     expect(saveActiveOutline.mock.calls[0][1]).toEqual({ stageId: 'stage-1', revision: 2 });
 
-    // 编辑期间权威大纲换了 revision：保留草稿但标记底稿过期，拒绝保存
     typeInto(outlineTextarea, JSON.stringify({ ...editedOutline, title: '逃离计划 v3' }));
     await nextTick();
     activeRevision.value = { ...activeRevision.value, revision: 3, outline: { ...activeRevision.value.outline, title: '外部 revision' } };
@@ -578,7 +550,6 @@ describe('ContinuationPage', () => {
     await nextTick();
     expect(saveActiveOutline).toHaveBeenCalledOnce();
 
-    // JSON 写坏时就地报错，不派发给领域层。
     typeInto(outlineTextarea, '{不是 JSON');
     await nextTick();
     buttonByText(el, '保存大纲')!.click();
@@ -612,7 +583,6 @@ describe('ContinuationPage', () => {
       expect(saveSettings).toHaveBeenCalledOnce();
       expect(saveSettings.mock.calls[0][0]).toMatchObject({ storyArcVolumePlan: 'long', customStoryArcVolumeCount: null });
 
-      // 切到自定义但卷数仍为空：自动保存被 normalize 拦下，错误文案出现，并渲染出卷数输入框。
       volumeSelect.value = 'custom';
       volumeSelect.dispatchEvent(new Event('change', { bubbles: true }));
       await nextTick();
@@ -648,7 +618,6 @@ describe('ContinuationPage', () => {
       expect(saveSettings).toHaveBeenCalledOnce();
       expect(el.textContent).toContain('将在本轮空档自动保存');
 
-      // 第二次重试默认返回 'saved'：改动落盘，排队提示清除。
       await vi.advanceTimersByTimeAsync(900);
       expect(saveSettings).toHaveBeenCalledTimes(2);
       await nextTick();
@@ -670,7 +639,6 @@ describe('ContinuationPage', () => {
         await vi.advanceTimersByTimeAsync(900);
       };
 
-      // 回退：启用后仍选 DuckDuckGo（需酒馆转发，TT 无路由）→ 保存被拦。
       setSettings();
       setTask();
       settings.value.webResearch.enabled = true;
@@ -681,7 +649,6 @@ describe('ContinuationPage', () => {
       expect(first.el.textContent).toContain('TT 无法出网');
       first.app.unmount();
 
-      // 回退：百度百科勾选（需酒馆转发，TT 无路由）→ 保存被拦。
       setSettings();
       setTask();
       settings.value.webResearch.enabled = true;
@@ -694,7 +661,6 @@ describe('ContinuationPage', () => {
       expect(second.el.textContent).toContain('百度百科需要酒馆服务器转发');
       second.app.unmount();
 
-      // 恢复：SearXNG + 实例地址 → 放行落盘。
       setSettings();
       setTask();
       settings.value.webResearch.enabled = true;
@@ -723,7 +689,6 @@ describe('ContinuationPage', () => {
         await vi.advanceTimersByTimeAsync(900);
       };
 
-      // 回退：负数 → 保存被拦并提示。
       setSettings();
       setTask();
       settings.value.minGenerationTokens = -1;
@@ -736,7 +701,6 @@ describe('ContinuationPage', () => {
       expect(first.el.textContent).toContain('续写设置中的数值不能低于允许范围');
       first.app.unmount();
 
-      // 恢复：0=关闭 → 放行落盘。
       setSettings();
       setTask();
       settings.value.minGenerationTokens = 0;
@@ -778,7 +742,6 @@ describe('ContinuationPage', () => {
     vi.useFakeTimers();
     const intervalSpy = vi.spyOn(globalThis, 'setInterval');
     try {
-      // 无任务（deadlineAt 为 undefined）：整页没有任何依赖时钟的读数，不该有心跳。
       const { app, el } = await mountPage();
       expect(el.textContent).toContain('倒计时 未设置');
 
@@ -811,7 +774,6 @@ describe('ContinuationPage', () => {
       await nextTick();
       expect(el.textContent).toContain('倒计时 00:00:02');
 
-      // 任务被清空（切聊天/结束）后不再有心跳：继续推进时间读数保持不变。
       task.value = null;
       await nextTick();
       await vi.advanceTimersByTimeAsync(3_000);
@@ -819,7 +781,6 @@ describe('ContinuationPage', () => {
       expect(el.textContent).toContain('倒计时 未设置');
       expect(intervalSpy).toHaveBeenCalledTimes(1);
 
-      // 卸载后不留悬挂定时器。
       app.unmount();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
@@ -837,7 +798,6 @@ describe('ContinuationPage 设置自动保存（R10B-01）', () => {
       let release: (() => void) | null = null;
       saveSettings.mockImplementationOnce(async (candidate: any) => {
         await new Promise<void>(resolve => { release = resolve; });
-        // runtime.saveSettings 成功后 refresh()：runtime.settings 换成持久化结果
         settings.value = JSON.parse(JSON.stringify(candidate));
         return 'saved' as const;
       });
@@ -849,7 +809,6 @@ describe('ContinuationPage 设置自动保存（R10B-01）', () => {
       await vi.advanceTimersByTimeAsync(900);
       expect(saveSettings).toHaveBeenCalledTimes(1);
 
-      // 第一次保存还在途：用户继续修改
       selects()[1].value = 'long';
       selects()[1].dispatchEvent(new Event('change', { bubbles: true }));
       await nextTick();

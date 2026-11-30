@@ -1,7 +1,3 @@
-/**
- * tests/data/storage/config-storage.test.ts
- * 统一配置存储门面 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {

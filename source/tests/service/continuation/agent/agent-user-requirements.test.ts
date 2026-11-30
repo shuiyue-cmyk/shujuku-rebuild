@@ -18,14 +18,6 @@ describe('续写用户要求资料区', () => {
     _set_SillyTavern_API_ACU(null as any);
   });
 
-  /**
-   * 折叠读出的快照，水位会被 delta 推高，而前缀指纹仍属于被采纳的那份基线
-   * （applyDelta_ACU 推 settledThroughIndex 却从不改 settledPrefixFingerprint）。
-   * 这种「(水位, 指纹) 不成对」的快照一旦直接回写，就会被写盘门以「资料快照引用的聊天前缀已变化」
-   * 硬拒——聊天其实一个字没变。所有「折叠读出 → 加工 → 回写」的路径都吃这个亏
-   * （播种用户要求、结算 partial/failed 分支、用户要求维护、总纲维护），
-   * 所以修在折叠输出处，而不是逐个调用点打补丁。
-   */
   it('折叠水位被 delta 推高后，播种用户要求不得被前缀指纹门误拒', async () => {
     const chat: any[] = [{ mes: 'a', is_user: false }, { mes: 'b', is_user: false }];
     _set_SillyTavern_API_ACU({ chat, saveChat: vi.fn().mockResolvedValue(undefined) } as any);
@@ -40,7 +32,6 @@ describe('续写用户要求资料区', () => {
     second.revisions = { ...second.revisions, hooks: 1 };
     await writeAgentModuleSnapshot_ACU(chat, 2, second);
 
-    // 前置：水位确实已被 delta 推过基线的水位（否则本用例测不到东西）
     expect(readAgentModuleSnapshot_ACU(chat).settledThroughIndex).toBe(2);
 
     await expect(seedAgentUserRequirementsIfEmpty_ACU('用户要求：主角不能死')).resolves.toBeUndefined();
@@ -91,7 +82,6 @@ describe('续写用户要求资料区', () => {
 
     await seedAgentUserRequirementsIfEmpty_ACU('另一条要求', chat);
     expect(saveChat).toHaveBeenCalledOnce();
-    // T1 帧存储：楼层字段是 checkpoint/delta 帧而非裸快照，经折叠读取验证首条未被覆盖。
     expect(readAgentModuleSnapshot_ACU(chat).userRequirements).toEqual(['推进禁区']);
   });
 });

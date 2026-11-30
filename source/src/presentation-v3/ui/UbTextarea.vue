@@ -53,7 +53,6 @@ function lineHeightOf(node: HTMLTextAreaElement): number {
   return fs > 0 ? fs * 1.5 : 20;
 }
 
-/** 自动增高：最少 rows 行，最多 maxRows 行（未设则不封顶）。 */
 function resize(): void {
   const node = el.value;
   if (!node || !props.autoResize) return;

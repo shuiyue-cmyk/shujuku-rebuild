@@ -1,24 +1,11 @@
-/**
- * service/worldbook/injection-engine-order.ts — 注入位置与Order分配工具
- * 从 injection-engine.ts 拆出
- */
 import {
   logDebug_ACU,
   logWarn_ACU
 } from '../../shared/utils';
 
-// =========================
-// [世界书] 注入位置：强制改为 @D 系统深度（避免默认"角色定义之前"）
-// 说明：
-// - 根据 TavernHelper 的 LorebookEntry 类型定义：
-//   - `position` 使用枚举值（非 @D 符号）
-//   - "@D 系统深度"对应 position='at_depth_as_system' 且 depth 为数字
-// - 仅用于：OutlineTable、总结条目(含外部导入)、MemoryStart/MemoryEnd
-// =========================
 function buildSystemDepthInjection_ACU(depth: any) {
     const d = parseInt(depth, 10);
     return {
-        // @D⚙：系统身份 + 固定深度
         position: 'at_depth_as_system',
         depth: Number.isFinite(d) ? d : 2,
     };
@@ -39,16 +26,7 @@ function isSystemDepthInjected_ACU(entry: any, expectedDepth: any = null) {
     return Number.isFinite(exp) ? d === exp : true;
 }
 
-// [说明] 全局可读数据库条目注入位置
-// 原"@D 系统深度"已移除，改回"角色定义之前"（position: 0）
-// 仅重要人物/总结/大纲/记忆包裹保留 @D 系统层注入
 
-// =========================
-// [世界书] order(插入深度) 分配工具
-// 目标：
-// - 本插件创建的条目之间不重复
-// - 也不与世界书中"任何现有条目"的 order 重复
-// =========================
 export function getEntryOrderNumber_ACU(entry: any) {
     const v = entry?.order;
     const n = typeof v === 'number' ? v : parseInt(String(v ?? ''), 10);

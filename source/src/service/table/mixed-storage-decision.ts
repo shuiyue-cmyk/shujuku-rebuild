@@ -77,7 +77,6 @@ function clone_ACU<T>(value: T): T {
 function deepFreeze_ACU<T>(value: T): T {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
   Object.entries(value as Record<string, unknown>).forEach(([key, item]) => {
-    // scope 只保留 live chat 的引用作失效比对；冻结它会污染调用方状态。
     if (key !== 'chatReference') deepFreeze_ACU(item);
   });
   return Object.freeze(value);
@@ -248,7 +247,6 @@ export async function evaluateMixedStorageDecision_ACU(
   if (staticV2.sheetKeys.some(sheetKey => !legacySheetKeys.has(sheetKey))) {
     diagnostics.push('v2_static_sheets_not_covered_by_legacy');
   }
-  // 细化子因：区分 anchor 缺失形态与 replay 具体失败原因（T7）
   if (evidence.v2.replay.status !== 'success') {
     diagnostics.push('v2_replay_unavailable');
     if (evidence.v2.anchor.status === 'missing_without_artifacts') {

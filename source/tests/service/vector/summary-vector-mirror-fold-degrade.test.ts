@@ -1,6 +1,3 @@
-/**
- * 向量镜像不可用时折叠降级，不阻塞表格 compaction。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({

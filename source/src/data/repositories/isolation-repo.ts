@@ -1,8 +1,3 @@
-/**
- * 数据隔离（Isolation）相关函数
- *
- * 管理数据隔离标识的历史记录（Profile 创建/切换编排已随隔离码 UI 下线删除）。
- */
 
 import { globalMeta_ACU, saveGlobalMeta_ACU } from './profile-repo';
 

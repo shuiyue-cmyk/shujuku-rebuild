@@ -1,42 +1,25 @@
-/**
- * data/storage/chat-history.ts — 聊天消息自定义字段读写
- *
- * 从 src/core/04_shared_helpers.js 迁移而来。
- * 提供对聊天消息 chat[0] 上挂载的 TavernDB_ACU_* 自定义字段的底层 CRUD。
- * 纯数据层：不包含业务逻辑（作用域归一化/快照清洗等在 service/ 层）。
- */
 
-// ── 字段名常量 ──
 
-/** 聊天级作用域配置的字段名（挂载在 chat[0] 上） */
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import { cloneScopedConfigData_ACU } from '../../shared/utils';
 
 export const CHAT_SCOPED_CONFIG_FIELD_ACU = 'TavernDB_ACU_ScopedConfig';
 
-/** 聊天级作用域配置版本号 */
 export const CHAT_SCOPED_CONFIG_VERSION_ACU = 1;
 
-/** Sheet Guide（空白指导表）的字段名 */
 export const CHAT_SHEET_GUIDE_FIELD_ACU = 'TavernDB_ACU_InternalSheetGuide';
 
-/** Sheet Guide 版本号（v2 新增 seedRows） */
 export const CHAT_SHEET_GUIDE_VERSION_ACU = 2;
 
-/** 旧版"表头清单"字段名（兼容迁移用） */
 export const LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU = 'TavernDB_ACU_TableHeaderGuide';
 
-/** Sheet Guide 中 seedRows 子字段名 */
 export const CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU = 'seedRows';
 
-/** 聊天模板归档选项值前缀 */
 export const CHAT_TEMPLATE_ARCHIVE_OPTION_PREFIX_ACU = '__acu_chat_archive__:';
 
-/** 每个隔离标签下最大归档数 */
 export const MAX_CHAT_TEMPLATE_ARCHIVES_PER_TAG_ACU = 8;
 
-// ── 底层容器读取函数 ──
 
 function getChatFirstLayerMessageLocal_ACU(chat: unknown[]): Record<string, unknown> | null {
     return Array.isArray(chat) && chat.length > 0 && chat[0] && typeof chat[0] === 'object'
@@ -107,7 +90,6 @@ function readContainer_ACU(raw: unknown): Record<string, unknown> | null {
     return (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj as Record<string, unknown> : null;
 }
 
-/** 聊天 metadata 字段精确快照（包含 owner 字段），供跨字段严格保存事务回滚使用。 */
 export type ChatMetadataFieldsSnapshot_ACU = {
     metadata: Record<string, unknown> | null;
     fields: Array<{
@@ -120,10 +102,6 @@ export type ChatMetadataFieldsSnapshot_ACU = {
     }>;
 };
 
-/**
- * 精确快照指定 metadata 容器及其 owner 字段；不读写、不触发宿主同步。
- * 空 metadata 也显式记录，避免回滚时凭空创建容器。
- */
 export function snapshotChatMetadataFields_ACU(fields: readonly string[]): ChatMetadataFieldsSnapshot_ACU {
     const metadata = getChatMetadata_ACU();
     return {
@@ -142,10 +120,6 @@ export function snapshotChatMetadataFields_ACU(fields: readonly string[]): ChatM
     };
 }
 
-/**
- * 按精确快照恢复 metadata 容器及 owner 字段，并同步宿主缓存。
- * 仅用于严格保存失败或身份切换中止后的回滚，调用方必须持有对应聊天写事务。
- */
 export function restoreChatMetadataFields_ACU(snapshot: ChatMetadataFieldsSnapshot_ACU): void {
     const metadata = snapshot.metadata;
     if (!metadata) return;
@@ -233,11 +207,6 @@ function mergeLegacyGuideIntoMetadata_ACU(metadataContainer: Record<string, unkn
     return { container: merged, changed: false };
 }
 
-/**
- * 读取作用域配置容器；chat_metadata 为权威源，chat[0] 只补齐 metadata 缺失的旧槽位。
- * @param chat SillyTavern 聊天数组
- * @returns 解析后的配置对象，或 null
- */
 function readChatScopedConfigSources_ACU(chat: unknown[]): { metadataContainer: Record<string, unknown> | null; legacyContainer: Record<string, unknown> | null } | null {
     if (!hasActiveChatContext_ACU(chat)) return null;
     const rawMetadataContainer = readContainer_ACU(getChatMetadata_ACU()?.[CHAT_SCOPED_CONFIG_FIELD_ACU]);
@@ -262,7 +231,6 @@ export function getChatScopedConfigContainer_ACU(chat: unknown[]): Record<string
     return readChatScopedConfigContainer_ACU(chat, true);
 }
 
-/** 事务快照专用纯读取：合并 legacy 槽位但绝不回写 chatMetadata。 */
 export function peekChatScopedConfigContainer_ACU(chat: unknown[]): Record<string, unknown> | null {
     return readChatScopedConfigContainer_ACU(chat, false);
 }
@@ -281,11 +249,6 @@ function hasLegacyScopedConfigAdditions_ACU(metadata: Record<string, unknown> | 
     });
 }
 
-/**
- * 只读作用域配置里的一个字段（移植上游 85ebff04 / #68）：读模式开关这类小字段时，整份深拷贝会把
- * 模板归档（可达数 MB）一并复制，每次发送都要付这份开销。没有待迁移的 legacy 缺项时只复制所需字段；
- * 有缺项时仍走完整容器的迁移回写，语义与 getChatScopedConfigContainer_ACU 一致。返回独立副本。
- */
 export function getChatScopedConfigField_ACU(chat: unknown[], field: string): unknown {
     const sources = readChatScopedConfigSources_ACU(chat);
     if (!sources) return undefined;
@@ -301,11 +264,6 @@ export function getChatScopedConfigField_ACU(chat: unknown[], field: string): un
     return mergeLegacyScopedConfigIntoMetadata_ACU(project(metadataContainer), project(legacyContainer)).container?.[field];
 }
 
-/**
- * 规范化作用域配置容器（确保 version 字段存在且合法）
- * @param container 原始容器对象
- * @returns 规范化后的容器对象
- */
 export function normalizeChatScopedConfigContainer_ACU(container: unknown): Record<string, unknown> {
     const cloned = cloneScopedConfigData_ACU(container, {});
     const normalized: Record<string, unknown> = (cloned && typeof cloned === 'object' && !Array.isArray(cloned))
@@ -318,11 +276,6 @@ export function normalizeChatScopedConfigContainer_ACU(container: unknown): Reco
     return normalized;
 }
 
-/**
- * 读取 Sheet Guide 容器；chat_metadata 为权威源，chat[0] 只补齐 metadata 缺失的旧标签槽位。
- * @param chat SillyTavern 聊天数组
- * @returns 解析后的 guide 对象，或 null
- */
 function readChatSheetGuideContainer_ACU(chat: unknown[], persistLegacyMerge: boolean): Record<string, unknown> | null {
     if (!hasActiveChatContext_ACU(chat)) return null;
     const rawMetadataContainer = readContainer_ACU(getChatMetadata_ACU()?.[CHAT_SHEET_GUIDE_FIELD_ACU]);
@@ -340,7 +293,6 @@ export function getChatSheetGuideContainer_ACU(chat: unknown[]): Record<string, 
     return readChatSheetGuideContainer_ACU(chat, true);
 }
 
-/** 事务快照专用纯读取：合并 legacy 槽位但绝不回写 chatMetadata。 */
 export function peekChatSheetGuideContainer_ACU(chat: unknown[]): Record<string, unknown> | null {
     return readChatSheetGuideContainer_ACU(chat, false);
 }

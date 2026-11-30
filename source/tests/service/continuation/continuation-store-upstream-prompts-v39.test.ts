@@ -1,7 +1,3 @@
-/**
- * V38→V39：跟进上游问答版默认提示词。只升级整组与 V38 冻结默认逐段相同的提示词，
- * 用户改过（正文或启用状态）的整组原样保留；reviewer 与 requirementsMaintainer 不变。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V36_ACU,

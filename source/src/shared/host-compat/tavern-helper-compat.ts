@@ -1,25 +1,3 @@
-/**
- * shared/host-compat/tavern-helper-compat.ts — TavernHelper 兼容适配器
- *
- * 对外暴露代码库消费的旧版扁平方法面（getLorebookEntries 等 13 个方法），
- * 世界书后端按「组」一次性锁定，其余方法逐方法三级择优解析：
- * - 世界书组（getLorebookEntries/setLorebookEntries/createLorebookEntries/
- *   deleteLorebookEntries/getLorebooks/getCharWorldbookNames，并派生
- *   getCurrentCharPrimaryLorebook/getCharLorebooks）：装配期只选一次来源——
- *   宿主存在酒馆助手时整组锁 passthrough/mapped（缺哪个方法哪个就 missing，
- *   绝不回落到 native），完全没有酒馆助手时整组锁 native。读写来源必然同源，
- *   杜绝「写走 A 后端、读走 B 后端」的分裂。
- * - 其余方法（getChatMessages/getLastMessageId/triggerSlash/getCharData/generateRaw）
- *   仍按 passthrough → mapped → native 逐方法解析：
- * - passthrough：宿主对象上存在同名函数（旧版酒馆助手 iframe 全量 API，
- *   或新旧共用名如 getChatMessages/triggerSlash），直接透传——油猴模式行为零变化。
- * - mapped：宿主对象只有新版改名 API（getWorldbook/replaceWorldbook 系），
- *   包装参数与条目格式转换后调用。
- * - native：宿主完全没有酒馆助手，落到 SillyTavern 原生后端。
- *
- * generateRaw 没有原生等价实现：两级不中则不挂载该方法，
- * 保持"方法缺失"语义，让 isGenerateRawAvailable_ACU 等既有检查自然生效。
- */
 
 import { logDebug_ACU } from '../utils';
 import {
@@ -38,14 +16,12 @@ export interface TavernHelperCompatResult_ACU {
     capabilities: HostCapabilityMap_ACU;
 }
 
-/** 最近一次构建的能力表，供初始化失败分支输出诊断 */
 let lastCapabilities_ACU: HostCapabilityMap_ACU | null = null;
 
 export function getLastHostCapabilities_ACU(): HostCapabilityMap_ACU | null {
     return lastCapabilities_ACU;
 }
 
-/** 生成人类可读的能力诊断文本（缺失项排前） */
 export function formatHostCapabilities_ACU(capabilities: HostCapabilityMap_ACU | null): string {
     if (!capabilities) return '（能力表尚未生成）';
     const missing = Object.entries(capabilities).filter(([, backend]) => backend === 'missing').map(([name]) => name);
@@ -62,7 +38,6 @@ function hasFn_ACU(obj: any, name: string): boolean {
     return !!obj && typeof obj[name] === 'function';
 }
 
-/** 把新版嵌套 partial patch 合并进新版完整条目（保持未指定字段不变） */
 function mergeNewEntryPatch_ACU(entry: any, patch: Record<string, any>): any {
     const merged: any = { ...entry };
     for (const [key, value] of Object.entries(patch)) {
@@ -168,23 +143,13 @@ function createRawTavernHelperWorldbookBackend_ACU(rawTH: any): {
     return { backend, capabilities };
 }
 
-/**
- * 构建 TavernHelper 兼容适配器。
- * @param rawTH 宿主环境探测到的原始 TavernHelper 对象（可能为 undefined）
- * @param getStApi 返回 SillyTavern context 的闭包（原生后端使用）
- */
 export function buildTavernHelperCompat_ACU(rawTH: any, getStApi: GetStApi_ACU): TavernHelperCompatResult_ACU {
     const native: NativeStBackend_ACU = createNativeStBackend_ACU(getStApi);
-    // 装配期一次性判定：世界书组锁的后端选择与 resolve() 的挂载/删除决策、capabilities
-    // 告警表同源，全部在构建时定死，运行期不再重新探测。前提是装配点在 ctx 就绪之后
-    // （entry-extension waitForAcuHostReady → mainInitialize 链已保证）。
     const nativeUsable = native.isUsable();
     const capabilities: HostCapabilityMap_ACU = {};
 
-    // 先透传原始对象的全部属性（未在下方显式适配的方法保持原样）
     const api: any = { ...(rawTH && typeof rawTH === 'object' ? rawTH : {}) };
 
-    /** 按 passthrough → mapped → native 择优挂载一个方法 */
     function resolve(
         name: string,
         mappedImpl: (() => (...args: any[]) => any) | null,
@@ -212,7 +177,6 @@ export function buildTavernHelperCompat_ACU(rawTH: any, getStApi: GetStApi_ACU):
         delete api[name];
     }
 
-    // ═══ 世界书后端组：只在初始化时选择一次来源 ═══
     const rawWorldbook = rawTH && typeof rawTH === 'object' ? createRawTavernHelperWorldbookBackend_ACU(rawTH) : null;
     const worldbookBackend: WorldbookHostBackend_ACU | null = rawWorldbook?.backend ?? (nativeUsable ? native : null);
     const worldbookCapabilities = rawWorldbook?.capabilities ?? {};
@@ -243,8 +207,6 @@ export function buildTavernHelperCompat_ACU(rawTH: any, getStApi: GetStApi_ACU):
             if (options.type === 'additional') return { primary: null, additional };
             return { primary, additional };
         };
-        // 派生视图的能力位跟随 getCharWorldbookNames 的实际来源（passthrough/mapped），
-        // 硬标 mapped 会在 rawTH 直通时让诊断表失真。
         capabilities.getCurrentCharPrimaryLorebook = rawWorldbook ? (worldbookCapabilities.getCharWorldbookNames ?? 'missing') : 'native';
         capabilities.getCharLorebooks = rawWorldbook ? (worldbookCapabilities.getCharWorldbookNames ?? 'missing') : 'native';
     } else {
@@ -254,14 +216,12 @@ export function buildTavernHelperCompat_ACU(rawTH: any, getStApi: GetStApi_ACU):
         delete api.getCharLorebooks;
     }
 
-    // ═══ 聊天 / Slash / 角色数据（新旧酒馆助手同名，直接透传或原生兜底） ═══
 
     resolve('getChatMessages', null, (range?: string | number, options?: any) => native.getChatMessages(range, options));
     resolve('getLastMessageId', null, () => native.getLastMessageId());
     resolve('triggerSlash', null, (command: string) => native.triggerSlash(command));
     resolve('getCharData', null, (target?: string) => native.getCharData(target));
 
-    // generateRaw：原生 context 无等价实现，仅透传，缺失时保持缺失语义
     resolve('generateRaw', null, null);
 
     lastCapabilities_ACU = capabilities;

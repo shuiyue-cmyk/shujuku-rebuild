@@ -1,10 +1,3 @@
-/**
- * service/chat/chat-service.ts — 聊天数据服务
- *
- * 中转 data/gateways/chat-gateway 的所有方法。
- * presentation 层通过本模块访问聊天数据，不再直接调用 gateway。
- * 后续可在此层统一添加日志、埋点、缓存等增值逻辑。
- */
 
 export {
     getChatArray_ACU,
@@ -56,7 +49,6 @@ import { purgeCurrentChatDatabaseState_ACU, type ChatDatabasePurgeResult_ACU } f
 import { notifyMaterialCheckpointFloor_ACU, restoreMaterialCheckpointFields_ACU, snapshotMaterialCheckpointFields_ACU } from './material-checkpoint-sync';
 import { isAiFloor_ACU, countAiFloors_ACU } from '../../shared/ai-floor';
 
-// ─── 业务逻辑函数（从 presentation 层搬迁） ───
 
 export const RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU = 20;
 
@@ -106,14 +98,11 @@ export interface ManualRefillSheetBaselineReplaceOptions_ACU {
 
 export interface ManualRefillSheetSnapshotCommitOptions_ACU {
     isolationKey: string;
-    /** 发起重填时的聊天身份：事务按它核对，最后一段等待期间切了聊天就拒绝，不把结果写进新聊天。 */
     chatKey?: string;
     targetMessageIndices: number[];
     targetSheetKeys: string[];
     snapshotData: Record<string, any>;
-    /** 仅供已有正式根的调用方显式指定；缺根 fallback 不依赖它。 */
     targetMessageIndex?: number;
-    /** 当前聊天作用域已冻结的完整模板；只在全局缺少 full checkpoint 时使用。 */
     templateData?: Record<string, any>;
 }
 
@@ -128,10 +117,6 @@ export interface ManualRefillSheetBaselineReplaceResult_ACU {
     error?: string;
 }
 
-/**
- * 单条消息在「手动重填预清理」之前的字段快照（IsolatedData + Identity 深拷 + 原位恢复表）。
- * 不透明：只由 messageFieldSnapshot_ACU 产出、由 restoreMessageFieldSnapshot_ACU 消费。
- */
 export interface ManualRefillMessageFieldSnapshot_ACU {
     hadIsolatedData: boolean;
     originalIsolatedData: any;
@@ -142,31 +127,12 @@ export interface ManualRefillMessageFieldSnapshot_ACU {
     originals: WeakMap<object, any>;
 }
 
-/**
- * 手动重填破坏性清理的可回滚句柄：清理触及消息的清理前快照 + 消息身份指纹 + 清理实际生效的表键。
- * 只在清理成功后交给调用方——清理失败时清理内部已自行原位恢复，不需要也不应再回滚。
- */
 export interface ManualRefillRangeRollbackHandle_ACU {
-    /**
-     * `fingerprint` 是清理前该楼层消息的身份指纹；回滚按它确认「这一楼还是原来那条消息」。
-     * 重填可能耗时数分钟，其间用户可能删除/重掷/滑动消息，届时索引会指向另一条消息——
-     * 那种情况下宁可不恢复该楼，也不能把快照写到别的楼层上。
-     */
     entries: Array<{ index: number; snapshot: ManualRefillMessageFieldSnapshot_ACU; fingerprint: string }>;
-    /** 清理实际生效的表键（含同显示名别名代与 SQL 物理表名），回滚写事务按它声明写集。 */
     sheetKeys: string[];
-    /** 清理所在的聊天：回滚事务按它核对，期间切走就拒绝，绝不把这份快照写进别的聊天。 */
     chatKey: string;
 }
 
-/**
- * 消息身份指纹：优先取不可变标记 `send_date` / `extra.gen_id`，`id` 放最后 —— `id` 有可能只是
- * 按位置生成的（本库 pipeline 的派生视图就按位置复刻 `id: idx`，第三方宿主也可能如此），
- * 那种 id 在删楼后会「同位置不同消息都匹配」，等于没有身份，此时并入正文兜底。
- * `swipe_id` 缺失同理（换 swipe 承载的是另一份数据）。两者都会让指纹变成「宁可少恢复一两条，
- * 也不把快照写到另一条消息上」的保守方向。
- * 已知代价：宿主继续生成（continue/append）会在原位改写 `send_date`，那一层会被判为身份不符而跳过回滚。
- */
 function buildMessageIdentityFingerprint_ACU(msg: any): string {
     const stableId = String(msg?.send_date ?? msg?.extra?.gen_id ?? msg?.id ?? '').trim();
     const positionLikeId = !msg?.send_date && !msg?.extra?.gen_id && /^\d+$/.test(stableId);
@@ -175,16 +141,9 @@ function buildMessageIdentityFingerprint_ACU(msg: any): string {
     return `${stableId}|${hasSwipe ? String(msg.swipe_id) : ''}|${msg?.is_user ? 'user' : 'ai'}${contentFallback}`;
 }
 
-/** 手动重填范围清理的可选出口；不提供时保持「清理即终态」的旧语义。 */
 export interface ClearManualRefillSheetDataInRangeOptions_ACU {
-    /** 发起重填时的聊天身份；不给则取进入清理时的当前聊天。 */
     chatKey?: string;
-    /** 清理成功时回调，交回可回滚句柄，供「零提交失败」整段回滚。 */
     onRollbackSnapshot?: (handle: ManualRefillRangeRollbackHandle_ACU) => void;
-    /**
-     * 提供时不在清理内删除外置向量文件，改为把待删 manifest 交给调用方推迟删除。
-     * 清理与删除同拍时，零提交回滚会把帧修好、外置文件却已经没了（帧与外置文件必须一致）。
-     */
     deferExternalVectorCleanup?: (manifests: any[]) => void;
 }
 
@@ -222,10 +181,6 @@ async function cleanupVectorIndexManifestsAfterCommit_ACU(manifests: any[]): Pro
     return warnings;
 }
 
-/**
- * 仅供已持有独占表写事务的复合恢复流程使用。
- * 调用方必须在一次严格聊天保存成功后，再调用 cleanupCheckpointVectorIndexManifestsAfterCommit_ACU。
- */
 export async function clearAllAiTableDataForCheckpointRestore_ACU(
     isolationKey: string,
     isolationConfig: Readonly<IsolationConfig_ACU>,
@@ -244,8 +199,6 @@ export async function clearAllAiTableDataForCheckpointRestore_ACU(
         if (!msg || msg.is_user) continue;
         let changed = false;
 
-        // top-level legacy 载荷只属于其 Identity 对应的隔离域。Checkpoint 恢复不得
-        // 借当前 beta 恢复之名删除同聊天 alpha/gamma 的旧历史或身份标识。
         if (isLegacyMatchForIsolation_ACU(msg, isolationConfig)) {
             if (msg.TavernDB_ACU_Data) { delete msg.TavernDB_ACU_Data; changed = true; }
             if (msg.TavernDB_ACU_SummaryData) { delete msg.TavernDB_ACU_SummaryData; changed = true; }
@@ -272,7 +225,6 @@ export async function clearAllAiTableDataForCheckpointRestore_ACU(
     return { clearedCount, vectorManifestsToDeleteAfterCommit };
 }
 
-/** 仅供 Checkpoint 严格保存成功后的资源回收调用；失败只返回警告，不撤销已提交聊天数据。 */
 export async function cleanupCheckpointVectorIndexManifestsAfterCommit_ACU(manifests: any[]): Promise<string[]> {
     return cleanupVectorIndexManifestsAfterCommit_ACU(manifests);
 }
@@ -349,7 +301,6 @@ function collectIsolationKeysWithV2Frames_ACU(chat: any[], options: { maxMessage
     return [...keys];
 }
 
-/** 边界 full 判定：compaction（保留层清理前滚）与 periodic（S3-2 距离触发前滚）共享同一套单根滚动语义。 */
 function isV2BoundaryCheckpointReason_ACU(reason: unknown): reason is 'compaction' | 'periodic' {
     return reason === 'compaction' || reason === 'periodic';
 }
@@ -388,8 +339,6 @@ function resolveLatestCompactionTrigger_ACU(
         return { anchorIndex: latest.anchorIndex, triggeredAtAiCount: provenanceCount, usedLegacyFallback: false };
     }
     const anchorAiOrdinal = aiMessageIndices.indexOf(latest.anchorIndex) + 1;
-    // 旧 checkpoint 没有 provenance：当前锚点是触发时第
-    // (aiCount - retainCount + 1) 个 AI 楼层，因此反推当时 aiCount。
     return {
         anchorIndex: latest.anchorIndex,
         triggeredAtAiCount: anchorAiOrdinal + retainCount - 1,
@@ -419,8 +368,6 @@ function resolveRetainedCheckpointBoundary_ACU(chat: any[], retainCount: number)
     const candidateAnchorIndex = candidateRetainedAiStartOrdinal !== undefined
         ? aiMessageIndices[candidateRetainedAiStartOrdinal]
         : undefined;
-    // 仅能以前移到当前候选边界及之前的 compaction 为节流基准。位于候选边界之后的
-    // checkpoint 无法证明保留区之前的数据已折叠，不能阻止本轮建立安全边界。
     const latestCompaction = resolveLatestCompactionTrigger_ACU(chat, aiMessageIndices, retainCount, candidateAnchorIndex);
     const elapsedSinceLastTrigger = latestCompaction
         ? aiMessageIndices.length - latestCompaction.triggeredAtAiCount
@@ -479,23 +426,8 @@ function resolveRetainedCheckpointBoundary_ACU(chat: any[], retainCount: number)
     };
 }
 
-/**
- * periodic 前滚步长：根滚动到尾部缓冲线后，每再累积这么多 AI 楼层就触发下一次前滚。
- * 与 cleanup compaction 的缓冲节流（RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU）保持同一节奏。
- */
 export const PERIODIC_V2_FULL_CHECKPOINT_ROLL_STEP_AI_LAYERS_ACU = 20;
 
-/**
- * S3-2 periodic full checkpoint 冗余：当最陈旧隔离键的 replay 根距聊天尾部过远时，
- * 把单根前滚到尾部缓冲线（reason:'periodic'），消除"根远离尾部 + 超长增量链"的单点。
- *
- * 与 cleanup compaction 的关系：
- * - 复用同一套 core（写锚点 full → 无损降级其余 full → 单根断言），不引入第二基线；
- * - 尾部缓冲取 max(20, retainCount)，保证 periodic 锚点永不越过 cleanup 的未来锚点线
- *   （tail − retainCount），否则 hasAdvancedAnchor 会永久阻塞清理滚动；
- * - 本解析器不清除任何楼层：indicesToPurge 仅表示"锚点前已被新根覆盖的数据帧"，
- *   供 core 准入与诊断，购物式清理仍由 cleanup 流程独立负责。
- */
 function resolvePeriodicCheckpointBoundary_ACU(chat: any[], retainCount: number): RetainedCheckpointBoundary_ACU {
     const aiMessageIndices: number[] = [];
     const dataMessageIndices: number[] = [];
@@ -524,8 +456,6 @@ function resolvePeriodicCheckpointBoundary_ACU(chat: any[], retainCount: number)
         checkpointBufferIndices: [],
     };
 
-    // 最陈旧根：每个 V2 隔离键取最后一个 full checkpoint 的位置；退化历史（有帧无 full）
-    // 取该键首个 V2 帧位置——此时 periodic 写入同时修复该键的根缺失。
     let stalestRootIndex: number | undefined;
     for (const isolationKey of collectIsolationKeysWithV2Frames_ACU(chat)) {
         const fullRefs = collectV2FullCheckpointRefsForIsolation_ACU(chat, isolationKey);
@@ -555,7 +485,6 @@ function resolvePeriodicCheckpointBoundary_ACU(chat: any[], retainCount: number)
     if (distanceLayers < bufferLayers + stepLayers || anchorAiOrdinal < 1) return noRotate;
 
     const anchorIndex = aiMessageIndices[anchorAiOrdinal - 1];
-    // 只进不退：锚点必须严格晚于最陈旧根，否则前滚没有意义。
     if (anchorIndex === undefined || anchorIndex <= stalestRootIndex) return noRotate;
 
     const indicesToPurge = dataMessageIndices.filter(index => index < anchorIndex);
@@ -617,8 +546,6 @@ function downgradeV2FullCheckpointAtIndex_ACU(chat: any[], isolationKey: string,
         source: 'system',
         targetMessageIndex: messageIndex,
         aiFloor: countAiFloorAtMessage_ACU(chat, messageIndex),
-        // 导入声明的覆盖楼层必须随降级一起保留：丢掉它等于把前沿退回该帧楼层，
-        // 「已追平」的误报会在下一次边界轮转后复现（上游 issue #18 第五条）。
         ...(Number.isInteger(declaredRestoreFloor) && declaredRestoreFloor > 0 ? { restoreUpToAiFloor: declaredRestoreFloor } : {}),
         filledSheetKeys: sheetKeys,
         changedSheetKeys: sheetKeys,
@@ -663,13 +590,6 @@ function downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat: any
             const tagData = readIsolatedTagData_ACU(chat[i], isolationKey);
             if (!isV2TagData_ACU(tagData)) continue;
             const checkpoint = tagData.storageFrame.checkpoint;
-            // compaction 已在新边界固化真实 replay 结果。anchor 前的任何旧 full
-            // （init / periodic / manual / schema_change / compaction / import /
-            // migration / integrity_repair / 模板临时根）都必须随之降级，否则同一
-            // isolationKey 会遗留两个 full checkpoint：回放只认最后一个 full，
-            // 之前增量全部失效，后续手动重填也会 fail closed。
-            // 降级是无损的（checkpoint.data → seq ≤ 0 的 data_replace fallback entry），
-            // 数学上不改变回放输出，P5-3 用指纹比对实测举证。
             if (checkpoint?.kind !== 'full') continue;
             if (downgradeV2FullCheckpointAtIndex_ACU(chat, isolationKey, i)) downgradedCount += 1;
         }
@@ -712,7 +632,6 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
         const assertChatUnchanged = () => {
             if (!chatUnchanged()) throw new ChatChangedDuringMaintenanceError_ACU();
         };
-        // 失败回滚按消息对象恢复，不按楼号：等待期间切了聊天，按楼号会把旧快照写进新聊天
         const originalMessages = chat.slice();
         const snapshots = new Map<any, ReturnType<typeof messageFieldSnapshot_ACU>>();
         chat.forEach((message, messageIndex) => {
@@ -745,8 +664,6 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
             assertChatUnchanged();
             downgradedCount = downgradeCoveredV2FullCheckpointsAfterAnchor_ACU(chat, anchorIndex);
             obsoleteInitDowngradedCount = downgradeObsoleteInitialV2FullCheckpointsBeforeCompaction_ACU(chat, anchorIndex);
-            // 单根不变量：降级后同一隔离键必须至多一个 full checkpoint，
-            // 否则写新边界基线前就把历史搞成多根，回放只认最后一个，之前增量全部失效。
             for (const isolationKey of collectIsolationKeysWithV2Frames_ACU(chat)) {
                 const invariantViolation = assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, `${checkpointReason}_boundary`);
                 if (invariantViolation) {
@@ -758,7 +675,6 @@ async function ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(
             }
         } catch (error: any) {
             for (const [message, snapshot] of snapshots) {
-                // 单项还原异常不得中断其余楼层回滚：冻结子对象等个别楼层还原失败时，其余楼层必须回到保存前状态。
                 try {
                     restoreMessageFieldSnapshot_ACU(message, snapshot);
                 } catch (restoreError: any) {
@@ -815,7 +731,6 @@ export function shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU(): boolean
         }
     }
 
-    // cleanup 边界不滚动时，检查 periodic 前滚是否到期（含 retain=0 清理禁用场景）。
     const periodicBoundary = resolvePeriodicCheckpointBoundary_ACU(chat, retainCount);
     return periodicBoundary.shouldRotateCheckpoint && periodicBoundary.anchorIndex !== undefined;
 }
@@ -823,13 +738,6 @@ export function shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU(): boolean
 export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
     options: BoundaryCheckpointEnsureOptions_ACU = {},
 ): Promise<BoundaryCheckpointEnsureResult_ACU> {
-    // provisional bridge 活跃期间禁止 compaction：compaction 会直接改写帧、绕过
-    // persistTableMutationLogV2_ACU 的 bridge 准入，可能把原 full 降级或在新位置写
-    // full checkpoint，破坏"原 full 边界前不得推进锚点"的拓扑冻结约束。
-    // 崩溃残留 bridge（应用重启后触发 auto_update/manual_refill 的 compaction）必须先
-    // 自动恢复（零提交回滚 / 有提交 finalize）；恢复失败则 fail-closed，不进入 compaction。
-    // 注意：recover 自身会开启 exclusive write transaction，必须在 compaction 的
-    // transaction 之外调用，避免嵌套事务死锁。
     const preflightChat = getChatArray_ACU();
     if (hasActiveProvisionalBridgeAnywhere_ACU(preflightChat)) {
         const recovery = await recoverProvisionalBridgeSession_ACU({ isolationKey: getCurrentIsolationKey_ACU() });
@@ -855,7 +763,6 @@ export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
             return { success: true, changed: false, skipped: true };
         }
 
-        // 保留层清理边界优先：cleanup 可滚动时按原语义写 reason:'compaction'。
         if (retainCount > 0) {
             const boundary = resolveRetainedCheckpointBoundary_ACU(chat, retainCount);
             if (boundary.shouldRotateCheckpoint) {
@@ -864,8 +771,6 @@ export async function ensureV2BoundaryCheckpointForRetainedBuffer_ACU(
             logDebug_ACU(`[V2 Compaction] AI 楼层总数(${boundary.aiMessageIndices.length}) < 滚动触发层数(${boundary.effectiveRetainCount}=保留${retainCount}+缓冲${RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU})，检查 periodic 前滚。`);
         }
 
-        // S3-2 periodic 前滚：cleanup 不滚动（含 retain=0 清理禁用）时，若 replay 根距
-        // 尾部超过缓冲+步长阈值，则把单根前滚到尾部缓冲线并写 reason:'periodic' full。
         const periodicBoundary = resolvePeriodicCheckpointBoundary_ACU(chat, retainCount);
         if (periodicBoundary.shouldRotateCheckpoint) {
             logDebug_ACU(`[V2 Compaction] periodic 前滚触发：锚点楼层 #${periodicBoundary.anchorIndex}，尾部缓冲 ${periodicBoundary.bufferLayers} 层。`);
@@ -899,7 +804,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
     chat: any[],
     boundaryAnchorIndex: number,
     checkpointReason: 'compaction' | 'periodic',
-    /** 回放、折叠镜像之后、按楼号写楼层之前调用：等待期间删了楼或切了聊天就抛错放弃。 */
     assertChatUnchanged: () => void,
 ): Promise<{ changed: boolean; foldFiles: SummaryVectorIndexExternalFileRef_ACU[] }> {
     if (boundaryAnchorIndex < 0 || !chat[boundaryAnchorIndex] || chat[boundaryAnchorIndex].is_user) {
@@ -921,8 +825,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
         bufferLayers: RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU,
     };
 
-    // 普通 V2 frame 只需在边界及之前收集；但 SPv7.9 私有过渡根即使位于边界之后，
-    // 也必须纳入检查，否则本轮会在完全不知道该根存在的情况下 purge 它之前的历史。
     const isolationKeys = new Set(collectIsolationKeysWithV2Frames_ACU(chat, { maxMessageIndex: boundaryAnchorIndex }));
     for (const message of chat) {
         if (!message || message.is_user) continue;
@@ -942,9 +844,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
 
         const transitionRef = findLatestTransitionCheckpoint_ACU(chat, isolationKey);
         if (transitionRef && boundaryAnchorIndex < transitionRef.messageIndex) {
-            // 私有根已经是完整 canonical 状态，且位于本轮保留边界之后；旧历史即使被
-            // purge 也不能再反向决定该根是否有效。此轮无需为该隔离域另写更早的 full，
-            // 直接保留私有根，避免把原本可读取的旧聊天挡在 compaction 准入之外。
             logDebug_ACU(`[V2 Compaction] isolationKey=[${isolationKey || '无标签'}] 的 SPv7.9 过渡根位于保留边界之后，跳过本轮边界 full。`);
             continue;
         }
@@ -956,9 +855,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             continue;
         }
 
-        // 已有边界 full 不能让 active transition 直接短路：同一楼层时 transition
-        // 仍优先于 full 作为 replay root；不同楼层时陈旧私有根也可能在后续拓扑变化后复活。
-        // 只有证明现存 full 严格等价于 transition replay，才能在同一次提交中移除私有根。
         if (hasExistingBoundaryCheckpoint && transitionRef) {
             const transitionReplay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
                 maxMessageIndex: boundaryAnchorIndex,
@@ -1018,11 +914,8 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
         }
         const data = replay.data;
 
-        // 下面规范化楼层容器也算写楼层
         assertChatUnchanged();
         const anchorMsg = chat[boundaryAnchorIndex];
-        // 遗留字符串形态容器不得未经解析就置空——那会把该楼全部隔离标签槽的数据
-        // 静默删掉并随 strict save 落盘。统一走 repo 层规范化：先解析保留其他标签槽，按对象形态写回。
         const anchorContainer: Record<string, any> = ensureWritableIsolatedDataContainer_ACU(anchorMsg);
 
         const existingTagData = anchorContainer[isolationKey];
@@ -1049,9 +942,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             throw error;
         }
 
-        // 隐藏表不在 replay state 中（replay 遇 hide checkpoint 会 delete 该表），
-        // 因此 full checkpoint.data 不含它们。若边界 frame 不带上这些 hide checkpoint，
-        // 旧楼层被 purge 后隐藏表数据将永久丢失，后续 reveal 必然 not_found。
         const lifecycle = deriveSheetLifecycleFromFramesV2_ACU(chat, isolationKey, {
             maxMessageIndex: boundaryAnchorIndex,
         });
@@ -1103,8 +993,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
         if (transitionRef || replay.requiresCheckpointConvergence || replay.compatibilityRepairs?.length) {
             const candidateChat = structuredClone(chat);
             const candidateAnchor = candidateChat[boundaryAnchorIndex];
-            // 候选楼的容器可能仍是遗留字符串形态——裸展开会产出字符下标垃圾键
-            // （{0:'{',1:'"',…}）并丢失其他标签槽，先经 repo 层规范化为对象容器再展开。
             const candidateContainer = ensureWritableIsolatedDataContainer_ACU(candidateAnchor);
             const candidateExistingTagData = candidateContainer[isolationKey];
             candidateAnchor.TavernDB_ACU_IsolatedData = {
@@ -1138,7 +1026,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
             }
         }
 
-        // anchorContainer 即规范化后的 anchorMsg.TavernDB_ACU_IsolatedData（同一引用），就地写槽位。
         assertChatUnchanged();
         anchorContainer[isolationKey] = {
             ...(existingTagData || {}),
@@ -1162,11 +1049,6 @@ async function writeV2BoundaryCheckpointBeforePurge_ACU(
     return { changed, foldFiles };
 }
 
-/**
- * 本楼 MVU 变量块以楼层当前内容为准：新正文里的块与本楼一致时原样写回（不挪位置）；
- * 不一致（缺块、带着重新优化基准里的旧块、块数不同）时去掉新正文里的块，接上本楼当前的块，
- * 免得把 MVU 之后重算的新变量改回旧值。本楼没有块时返回 null，新正文原样写回。
- */
 function reconcileMvuBlocksWithFloor_ACU(oldContent: unknown, newContent: unknown): string | null {
     const previous = typeof oldContent === 'string' ? oldContent : '';
     const next = String(newContent ?? '');
@@ -1177,10 +1059,6 @@ function reconcileMvuBlocksWithFloor_ACU(oldContent: unknown, newContent: unknow
     return `${stripMvuUpdateBlocks_ACU(next).trimEnd()}\n\n${liveBlocks.map(block => block.trim()).join('\n\n')}`;
 }
 
-/**
- * 替换聊天消息内容（正文优化核心逻辑）
- * 从 presentation/components/optimization-ui/optimization-ui-exec.ts 搬迁
- */
 export async function replaceChatMessage_ACU(
     messageIndex: number,
     newContent: string,
@@ -1194,8 +1072,6 @@ export async function replaceChatMessage_ACU(
             logError_ACU('[正文优化] 消息不存在, chat存在=', !!chat, 'messageIndex=', messageIndex);
             throw new Error('消息不存在');
         }
-        // 调用方传入读取正文时的快照；楼层被滑动/删除/修改或聊天已切换时拒绝按下标写回。
-        // 例外：期间只是被追加了尾巴（MVU 额外模型解析拼上的变量块），写回优化结果并原样接上尾巴。
         if (options.expected !== undefined && !isChatMessageWriteTargetCurrent_ACU(options.expected)) {
             const appendedTail = findAppendedTailSinceCapture_ACU(options.expected);
             if (appendedTail === null) {
@@ -1207,7 +1083,6 @@ export async function replaceChatMessage_ACU(
         }
 
         const oldContent = chat[messageIndex].mes;
-        // 本楼现有的 MVU 变量块不能被替换抹掉或改回旧版（重新优化的基准可能早于 MVU 追加或重算）
         const reconciledContent = reconcileMvuBlocksWithFloor_ACU(oldContent, newContent);
         if (reconciledContent !== null) {
             logDebug_ACU(`[正文优化] 第 ${messageIndex} 楼的新正文与本楼 MVU 变量块不一致，已换成本楼当前的变量块`);
@@ -1215,8 +1090,6 @@ export async function replaceChatMessage_ACU(
         }
         logDebug_ACU(`[正文优化] 原内容长度: ${oldContent?.length || 0}, 新内容长度: ${newContent?.length || 0}`);
 
-        // 保存原始内容到 extra 字段，用于"重新优化"功能
-        // 只有当 extra._acu_original_content 不存在时才保存（避免覆盖最初的原始内容）
         const extra = chat[messageIndex].extra || {};
         if (!extra._acu_original_content) {
             extra._acu_original_content = options.originalContent ?? oldContent;
@@ -1230,7 +1103,6 @@ export async function replaceChatMessage_ACU(
             baseContent: extra._acu_original_content || options.originalContent || oldContent || ''
         });
 
-        // 使用酒馆的 setChatMessages API 来更新消息内容，确保渲染及时生效
         const success = await setChatMessages_ACU(
             [{ message_id: chat[messageIndex].message_id, mes: newContent, extra: extra }],
             { refresh: 'affected' }
@@ -1238,7 +1110,6 @@ export async function replaceChatMessage_ACU(
         if (success) {
             logDebug_ACU('[正文优化] 消息已通过 setChatMessages API 更新');
         } else {
-            // 降级方案：如果 setChatMessages 不可用，使用原有逻辑
             logDebug_ACU('[正文优化] setChatMessages API 不可用，使用降级方案...');
 
             chat[messageIndex].mes = newContent;
@@ -1251,14 +1122,6 @@ export async function replaceChatMessage_ACU(
             logDebug_ACU('[正文优化] 聊天已保存');
 
             emitMessageUpdated_ACU(messageIndex);
-            // [TT 登记] 不接线宿主 reloadCurrentChat 强制重绘：TauriTavern dev 的
-            // reloadCurrentChat（st-context.js:136 导出 → script.js:2242 reloadCurrentChatUnsafe，TT dev d0801fd 实测）
-            // 语义是 clearChat({clearData:true}) 后 getChat()/getGroupChat() 从磁盘整表重载，
-            // 三个分支收尾均 emit CHAT_CHANGED（script.js:9190 / :2255 / group-chats.js:372，d0801fd 实测）。
-            // 本库 init.ts handleChatChangedEvent_ACU 会把该事件按「会话切换」处理：
-            // 中止在飞填表/依赖楼层调用、清派生缓存、1200ms 后整库重建，且 clearChat 会
-            // cancelDebouncedChatSave() 吞掉他链挂起的防抖保存——重入风险远大于气泡不刷新的收益。
-            // 已知限制：降级路径数据已落盘 + 已发 MESSAGE_UPDATED，但气泡视图在切聊天前不刷新。
         }
 
         logDebug_ACU(`[正文优化] 消息 ${messageIndex} 已更新完成`);
@@ -1270,10 +1133,6 @@ export async function replaceChatMessage_ACU(
     }
 }
 
-/**
- * 获取消息的原始内容（用于重新优化）
- * 从 presentation/components/optimization-ui/optimization-ui-exec.ts 搬迁
- */
 export function getOriginalContent_ACU(messageIndex: number) {
     const cachedBase = getLastOptimizationBase_ACU();
     if (cachedBase?.baseContent) {
@@ -1284,7 +1143,6 @@ export function getOriginalContent_ACU(messageIndex: number) {
                 return cachedBase.baseContent;
             }
         }
-        // 不再按楼号回退：楼号会因删楼整体位移，命中同一楼号不代表同一楼层。
     }
 
     const chat = getChatArray_ACU();
@@ -1295,13 +1153,6 @@ export function getOriginalContent_ACU(messageIndex: number) {
     return extra._acu_original_content || null;
 }
 
-/**
- * 清理超出保留层数的旧本地数据（表格数据 + 剧情推进数据）
- * 从 presentation/triggers/settings-ui-sync/settings-ui-config.ts 搬迁
- * 
- * 按 AI 楼层计数，用户可见语义保留最近 N 个 AI 楼层；额外等待 20 个 AI 楼层缓冲后滚动边界 checkpoint。
- * 仅保护聊天第一层的"空白指导表"（TavernDB_ACU_InternalSheetGuide），不保护整层本地数据。
- */
 async function purgeOldLayerDataCore_ACU() {
     const retainCount = settings_ACU.retainRecentLayers || 0;
     if (retainCount <= 0) {
@@ -1330,31 +1181,25 @@ async function purgeOldLayerDataCore_ACU() {
 
     logDebug_ACU(`[数据清理] 将清理 ${indicesToPurge.length} 层旧消息的本地数据（保留最近 ${retainCount} 个 AI 楼层，缓冲 ${RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU} 个 AI 楼层后滚动 checkpoint）...`);
 
-    // ── [V2 边界 checkpoint] 删除旧 frame 前，确保最新保留 AI 窗口首个 AI 楼层有 full checkpoint ──
     const chatUnchanged = captureChatPositions_ACU(chat);
     const checkpointResult = await ensureV2BoundaryCheckpointForRetainedBufferCore_ACU(chat, boundary, { reason: 'purge', save: true });
     if (!checkpointResult.success) {
         logError_ACU('[V2 Compaction] 写入边界 checkpoint 失败，已中止本次清理以避免恢复链断裂:', checkpointResult.error);
         return;
     }
-    // 下面按上面算好的楼号删字段：边界存盘期间删了楼或切了聊天，楼号已不对应原来的楼层
     if (!chatUnchanged()) {
         logWarn_ACU(`[数据清理] ${new ChatChangedDuringMaintenanceError_ACU().message}`);
         return;
     }
 
-    // ── [兜底快照] 在删除旧楼层之前，迁移冷表数据到边界保留楼层 ──
     const retainedSet = new Set<number>(retainedDataIndices);
 
-    // 确认边界楼层有效。chat[0] 只保护指导表字段，不再整层保护普通本地数据。
     if (anchorIndex !== undefined && anchorIndex >= 0 && chat[anchorIndex]) {
         const dataIsolationEnabled = settings_ACU.dataIsolationEnabled || false;
         const dataIsolationCode = settings_ACU.dataIsolationCode || null;
 
-        // orphanedData: Map<isolationKey, Map<sheetKey, SheetData>>
         const orphanedData = new Map<string, Map<string, any>>();
 
-        // 按索引从小到大遍历待清理楼层（从旧到新，后面的覆盖前面的 → 取最新版本）
         for (const idx of indicesToPurge) {
             const msg = chat[idx];
             if (!msg || msg.is_user) continue;
@@ -1364,12 +1209,10 @@ async function purgeOldLayerDataCore_ACU() {
 
             for (const [isoKey, sheetMap] of sheetDataMap) {
                 for (const [sheetKey, sheetData] of sheetMap) {
-                    // 检查该表是否在任何保留楼层中已有数据
                     if (isSheetRetainedInAnyFloor_ACU(sheetKey, isoKey, retainedSet, chat, dataIsolationEnabled, dataIsolationCode)) {
-                        continue; // 已有保留数据，无需兜底
+                        continue;
                     }
 
-                    // 记录到 orphanedData（后面的覆盖前面的，实现取最新版本）
                     if (!orphanedData.has(isoKey)) {
                         orphanedData.set(isoKey, new Map<string, any>());
                     }
@@ -1378,9 +1221,6 @@ async function purgeOldLayerDataCore_ACU() {
             }
         }
 
-        // ── [兜底快照] 不再把 orphaned 数据复制到边界楼层 ──
-        // Legacy-V1 表数据不得复制到新消息/边界层（禁止新增/复制 V1 payload）。
-        // 任一 isoKey 存在 orphaned Legacy-V1 数据时，fail-closed 中止清理，保留原楼层。
         if (orphanedData.size > 0) {
             for (const [isoKey, sheetMap] of orphanedData) {
                 const strategy = resolveTableStorageStrategy_ACU(chat, isoKey, {
@@ -1422,7 +1262,6 @@ async function purgeOldLayerDataCore_ACU() {
         'qrf_plot_tasks'
     ];
 
-    // 存盘失败的回滚按消息对象恢复：存盘期间切了聊天，按楼号会把旧聊天的字段写进新聊天
     const purgeSnapshots = new Map<any, ReturnType<typeof messageFieldSnapshot_ACU>>();
     const purgedFieldDescriptors = new Map<any, Map<string, PropertyDescriptor | undefined>>();
     const vectorGcScopes = new Map<string, SummaryVectorIndexSafeGcScopeHint_ACU>();
@@ -1438,8 +1277,6 @@ async function purgeOldLayerDataCore_ACU() {
         purgedVectorManifestCount += collectVectorIndexGcScopesFromMessage_ACU(msg, vectorGcScopes);
 
         let modified = false;
-        // 顶层旧版载荷与 Identity 只属于其 Identity 对应的隔离域；上面的孤儿检查只覆盖当前标识，
-        // 其他标识的旧版数据没有经过检查，清理时原样保留，不得静默删除。
         const ownsLegacy = isLegacyMatchForIsolation_ACU(msg, {
             enabled: !!settings_ACU.dataIsolationEnabled,
             code: settings_ACU.dataIsolationCode || '',
@@ -1485,7 +1322,6 @@ async function purgeOldLayerDataCore_ACU() {
                 }
                 logDebug_ACU(`[数据清理] 交火向量 GC 完成：deleted=${gcResult.deletedPaths.length}, retained=${gcResult.retainedPaths.length}, manifests=${purgedVectorManifestCount}`);
             } catch (error) {
-                // 聊天引用已经 durable，不能为 best-effort GC 回滚已提交的删除。
                 logWarn_ACU('[数据清理] 交火向量 GC 执行异常；聊天引用已提交，将在后续清理重试:', error);
             }
         }
@@ -1505,10 +1341,6 @@ export async function purgeOldLayerData_ACU() {
     }, () => purgeOldLayerDataCore_ACU());
 }
 
-/**
- * 检查指定表是否在任何保留楼层中存在数据。
- * 同时检查新版 IsolatedData 路径和旧版兼容路径。
- */
 function isSheetRetainedInAnyFloor_ACU(
     sheetKey: string,
     isolationKey: string,
@@ -1521,21 +1353,17 @@ function isSheetRetainedInAnyFloor_ACU(
         const msg = chat[idx];
         if (!msg || msg.is_user) continue;
 
-        // 新版 IsolatedData 路径
         const tagData = readIsolatedTagData_ACU(msg, isolationKey);
         if (tagData?.independentData?.[sheetKey]) {
             return true;
         }
 
-        // 旧版兼容路径：仅当 isolationKey 与当前隔离配置匹配时检查
         if (!dataIsolationEnabled) {
-            // 无隔离模式：检查旧版字段中是否存在
             const legacyIdentity = msg?.TavernDB_ACU_Identity;
             if (!legacyIdentity && (msg?.TavernDB_ACU_IndependentData?.[sheetKey] || msg?.TavernDB_ACU_Data?.[sheetKey] || msg?.TavernDB_ACU_SummaryData?.[sheetKey])) {
                 return true;
             }
         } else {
-            // 隔离模式：检查 identity 是否匹配
             if (msg?.TavernDB_ACU_Identity === dataIsolationCode) {
                 if (msg?.TavernDB_ACU_IndependentData?.[sheetKey] || msg?.TavernDB_ACU_Data?.[sheetKey] || msg?.TavernDB_ACU_SummaryData?.[sheetKey]) {
                     return true;
@@ -1546,15 +1374,6 @@ function isSheetRetainedInAnyFloor_ACU(
     return false;
 }
 
-/**
- * 从消息中收集所有表数据（新版 IsolatedData + 旧版兼容路径）。
- * 返回按 isolationKey 分组的 Map。
- *
- * @param msg 聊天消息对象
- * @param dataIsolationEnabled 当前隔离配置
- * @param dataIsolationCode 当前隔离码
- * @returns Map<isolationKey, Map<sheetKey, Sheet_ACU>>
- */
 function collectAllSheetDataFromMessage_ACU(
     msg: any,
     dataIsolationEnabled: boolean,
@@ -1562,7 +1381,6 @@ function collectAllSheetDataFromMessage_ACU(
 ): Map<string, Map<string, any>> {
     const result = new Map<string, Map<string, any>>();
 
-    // 新版 IsolatedData 路径：遍历所有 isolationKey
     const isolatedData = msg?.TavernDB_ACU_IsolatedData;
     if (isolatedData && typeof isolatedData === 'object' && !Array.isArray(isolatedData)) {
         for (const [isoKey, tagData] of Object.entries(isolatedData) as [string, any][]) {
@@ -1580,9 +1398,7 @@ function collectAllSheetDataFromMessage_ACU(
         }
     }
 
-    // 旧版兼容路径：归入对应的 isolationKey
     const legacyIsoKey = dataIsolationEnabled ? (dataIsolationCode || '') : '';
-    // 判断该消息的旧版数据是否属于当前隔离上下文
     const msgLegacyIdentity = msg?.TavernDB_ACU_Identity;
     let legacyBelongsHere = false;
     if (!dataIsolationEnabled) {
@@ -1636,15 +1452,6 @@ function collectAllSheetDataFromMessage_ACU(
     return result;
 }
 
-/**
- * 清理旧版“表头清单”（TavernDB_ACU_TableHeaderGuide）。
- *
- * 该字段固定挂在 chat[0]，按隔离键分组存储，与 AI 楼层无关，
- * 因此不会被“按楼层遍历 AI 消息”的删除逻辑覆盖到。
- *
- * mode='all' 整个字段删除；mode='current' 只删当前隔离键，
- * 所有隔离键都清空后再删整个字段。
- */
 function clearLegacyTableHeaderGuide_ACU(chat: any[], mode: 'current' | 'all', isolationKey: string): boolean {
     const first = Array.isArray(chat) && chat.length > 0 ? chat[0] : null;
     if (!first) return false;
@@ -1663,7 +1470,6 @@ function clearLegacyTableHeaderGuide_ACU(chat: any[], mode: 'current' | 'all', i
     } else {
         legacyObj = raw;
     }
-    // 无法解析或不含 tags 分组时不做部分删除，避免误删其他隔离标识的数据。
     if (!legacyObj || typeof legacyObj !== 'object' || Array.isArray(legacyObj)) return false;
     const tags = legacyObj.tags;
     if (!tags || typeof tags !== 'object' || Array.isArray(tags)) return false;
@@ -1693,7 +1499,6 @@ function isSafeHeaderOnlyResetCheckpoint_ACU(frame: any): boolean {
     const checkpoint = frame?.checkpoint;
     if (checkpoint?.kind !== 'full' || !['init', 'migration'].includes(checkpoint.reason)) return false;
     if (!validateCanonicalCheckpoint_ACU(checkpoint).valid) return false;
-    // 只允许 header-only：checkpoint 数据不能携带任何真实行数据（除 header 外的数据行）。
     const data = checkpoint.data;
     if (!data || typeof data !== 'object') return false;
     for (const [key, sheetValue] of Object.entries(data)) {
@@ -1701,42 +1506,16 @@ function isSafeHeaderOnlyResetCheckpoint_ACU(frame: any): boolean {
         if (!sheetValue || typeof sheetValue !== 'object') return false;
         const content = (sheetValue as any).content;
         if (!Array.isArray(content)) return false;
-        // header-only：最多 1 行（header），不允许 seedRows/data 行。
         if (content.length > 1) return false;
     }
     return true;
 }
 
-/**
- * 判定 frame 是否携带「不属于自身 checkpoint」的 replay artifact。
- *
- * 判定标准直接复用 persist 层的 frameHasSuffixReplayArtifact_ACU，不在本文件另写
- * 一份：两层若各自实现，会漂移出「persist 认为该 root 可降级、本 preflight 认为
- * blocked」的分歧。
- *
- * 与旧实现的差异：旧版把「随根写入、无 timeline 的 per-sheet checkpoint」和
- * 「自有 full checkpoint 下的 headRevision」也算作 artifact。这会让一个仅含
- * header-only init root 的正常 frame 被误判为「携带后缀 artifact」而 blocked
- * （1518），即使它没有任何后续增量。新语义只认真实后缀。
- *
- * 对 1526 / 1551 两个调用点结论不变：那两处只检查非 root 帧，而 1503 已保证
- * 全聊天仅存在一个 full checkpoint，故这些帧必然无自有 full checkpoint，其
- * per-sheet checkpoint 与 headRevision 仍被判为真实后缀。
- */
 function hasV2ReplayArtifact_ACU(frame: any): boolean {
     if (!frame || typeof frame !== 'object') return false;
     return frameHasSuffixReplayArtifact_ACU(frame as TableStorageFrameV2_ACU);
 }
 
-/**
- * 兼容旧版“全范围删除后仍把 reset checkpoint 留在较晚楼层”的聊天。
- *
- * 只移动通过 canonical 校验的唯一 init/migration checkpoint。checkpoint 之前的 V2
- * artifacts 已被该 checkpoint 忽略；移动时将其完整备份后清空。checkpoint 本身及其后的
- * artifacts 保持原位语义，且移动前后都做严格 replay 指纹比对。任何未知布局、多 checkpoint
- * 或指纹不一致都 fail-closed。调用方必须在发起 AI 请求前调用，避免付出请求成本后才因
- * checkpoint 位于追平范围之后而失败。
- */
 export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
     targetMessageIndex: number,
     isolationKey = getCurrentIsolationKey_ACU(),
@@ -1784,9 +1563,6 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
             return { status: 'blocked', error: '手动追平目标早于不满足 canonical 契约的 V2 checkpoint；已在调用 AI 前阻止写入，请先执行 V2 恢复诊断。' };
         }
         if (!isSafeHeaderOnlyResetCheckpoint_ACU(sourceTagData.storageFrame)) {
-            // 含真实行数据 / migration / compaction / fallback provenance 的正式 full checkpoint
-            // 不能前移（bounded replay 语义可能被污染）；需要 provisional bridge 在不动原根的
-            //前提下从更早楼层建立临时根，追平后再原子汇合回原根。
             logDebug_ACU(`[追平锚点预检] provisional_bridge_required：checkpoint 非 header-only reset（checkpoint=${checkpointMessageIndex}, target=${targetMessageIndex}）。`);
             return { status: 'provisional_bridge_required', checkpointMessageIndex };
         }
@@ -1905,20 +1681,6 @@ export async function ensureManualCatchUpAnchorBeforeTarget_ACU(
 }
 
 
-/**
- * 判定一次删除请求是否覆盖全部 AI 楼层。
- *
- * 这是「是否触发硬清空」的唯一判定真源：服务层编排入口、v2 UI 预判文案、
- * legacy UI 预判文案三处共用，避免各自实现导致语义漂移。
- *
- * 与 deleteLocalDataInChatCoreInner_ACU 内部原有的 isFullRangeDeletion 表达式
- * 完全等价（该处已改为调用本函数），保证「是否清 guide/scope」与
- * 「是否走 purge」永远基于同一判定。
- *
- * @param startFloor 起始 AI 楼层（1-based）；null 表示从第一层开始
- * @param endFloor   终止 AI 楼层（1-based，含）；null 表示到最后一层
- * @param aiMessageCount 当前聊天的 AI 楼层总数
- */
 export function isFullRangeDeletionRequest_ACU(
     startFloor: number | null,
     endFloor: number | null,
@@ -1928,13 +1690,6 @@ export function isFullRangeDeletionRequest_ACU(
         && (endFloor === null || endFloor >= aiMessageCount);
 }
 
-/**
- * 把 1-based AI 楼层范围换算为聊天数组中的物理消息索引（只含 AI 消息）。
- * startFloor/endFloor 为 null 分别表示从第一层 / 到最后一层；越界自动 clamp。
- * 整楼层删除与按表删除共用此口径，避免两条路径对「第 N 层」的解释漂移。
- * 注意：楼层编号沿用宽档 AI 楼口径，与 UI 的楼层总数（useDataManagement 的 getAiMessageCount）
- * 同源 ⇒ 用户所见楼层与删除范围自洽；隐藏楼/工具楼不占编号，但「完全清空」路径覆盖全部楼层。
- */
 export function resolveAiMessageIndicesInFloorRange_ACU(
     chat: any[] | null | undefined,
     startFloor: number | null,
@@ -1950,20 +1705,6 @@ export function resolveAiMessageIndicesInFloorRange_ACU(
     return aiMessageIndices.slice(startAiIndex, endAiIndex + 1);
 }
 
-/**
- * 删除聊天记录中的本地数据（核心业务逻辑）
- * 从 presentation/triggers/data-admin-ui.ts 的 deleteLocalDataInChat_ACU 中提取
- * 
- * 只负责数据操作（遍历 chat 删除字段 + saveChatToHost），不涉及 UI（toast/status display）。
- * @returns 删除的消息数量
- */
-/**
- * 删除聊天记录中的本地数据（核心业务逻辑）
- * 从 presentation/triggers/data-admin-ui.ts 的 deleteLocalDataInChat_ACU 中提取
- * 
- * 只负责数据操作（遍历 chat 删除字段 + saveChatToHost），不涉及 UI（toast/status display）。
- * @returns 删除的消息数量
- */
 async function deleteLocalDataInChatCoreInner_ACU(
     mode: 'current' | 'all' = 'current',
     startFloor: number | null = null,
@@ -1975,8 +1716,6 @@ async function deleteLocalDataInChatCoreInner_ACU(
     }
 
     let deletedCount = 0;
-    // 外置向量文件删除必须等聊天保存成功后再执行：保存失败时聊天仍指向这些文件，
-    // 提前删除会留下悬空指针、检索永久失败。宁可泄漏，不可误删。
     const vectorManifestsToDeleteAfterCommit: any[] = [];
     const targetIdentity = settings_ACU.dataIsolationEnabled ? settings_ACU.dataIsolationCode : null;
     const currentIsolationKey = getCurrentIsolationKey_ACU();
@@ -1986,7 +1725,6 @@ async function deleteLocalDataInChatCoreInner_ACU(
         return 0;
     }
 
-    // 要处理的 AI 消息的物理索引（1-based 楼层 → 物理索引）
     const targetIndices = resolveAiMessageIndicesInFloorRange_ACU(chat, startFloor, endFloor);
     const isFullRangeDeletion = isFullRangeDeletionRequest_ACU(startFloor, endFloor, aiMessageCount);
 
@@ -2013,8 +1751,6 @@ async function deleteLocalDataInChatCoreInner_ACU(
 
         if (shouldDelete) {
             let modified = false;
-            // 顶层旧版载荷只属于其 Identity 对应的隔离域：「删除当前」不得连带删掉其他标识的旧数据
-            // （与 clearAllAiTableDataForCheckpointRestore_ACU 同口径）。mode=all 才全删。
             const ownsLegacy = mode === 'all' || isLegacyMatchForIsolation_ACU(msg, {
                 enabled: !!settings_ACU.dataIsolationEnabled,
                 code: settings_ACU.dataIsolationCode || '',
@@ -2036,9 +1772,6 @@ async function deleteLocalDataInChatCoreInner_ACU(
                 delete msg.TavernDB_ACU_Identity;
                 modified = true;
             }
-            // 漏删修复（C 方案步骤 1）：这两个字段在 MESSAGE_TABLE_FIELDS_ACU 权威清单中，
-            // 旧路径此前未删。删除后必须回到「从未填表」状态（与 helpers-data-merge.ts:709
-            // 的幂等闸门语义一致），因此与 Identity 同级置 modified=true 保证落盘。
             if (msg.TavernDB_ACU_LocalMessageAnchor !== undefined) {
                 delete msg.TavernDB_ACU_LocalMessageAnchor;
                 modified = true;
@@ -2079,22 +1812,10 @@ async function deleteLocalDataInChatCoreInner_ACU(
         }
     }
 
-    // 删除本地数据后必须回到「从未填表」状态：不再保留 init header-only 锚点，
-    // 也不再向最新楼层写空 frame。保留它们会让 hasV2TableHistoryEvidence_ACU 判定
-    // 该会话仍是 V2（storage-strategy-resolver.ts:33），从而走继承路线并读取残留 guide，
-    // 这正是「删光数据后切模板报 guideData 写入失败」的成因。
-    // sheetKey 由表名拼音确定性派生，重新分配不会造成身份漂移（已与助手确认）。
-    //
-    // 旧版“表头清单”固定挂在 chat[0]，与楼层范围无关，因此只在删除覆盖完整范围时清理，
-    // 避免局部删除误删仍被其他楼层依赖的兼容指导数据。
     if (isFullRangeDeletion && clearLegacyTableHeaderGuide_ACU(chat, mode, currentIsolationKey)) {
         deletedCount++;
     }
 
-    // 4.2 新版 guide 容器 + scope 容器（聊天级配置）随删除一并清空：
-    // - guide 容器是图 2 的污染源，必须清；
-    // - scope 容器（模板来源/presetName）也清（D-A 决策选 A）：删光后与全新会话完全等价，
-    //   模板选择回到 inherit_global（继承全局模板）。
     if (isFullRangeDeletion) {
         const guideBefore = peekChatSheetGuideContainer_ACU(chat);
         const scopeBefore = peekChatScopedConfigContainer_ACU(chat);
@@ -2106,11 +1827,8 @@ async function deleteLocalDataInChatCoreInner_ACU(
     }
 
     if (deletedCount > 0) {
-        // 有外置向量文件待删时必须严格保存：非严格保存在宿主 saveChat 缺失时只告警就返回，
-        // 引用没落盘文件却被删。
         if (vectorManifestsToDeleteAfterCommit.length > 0) await saveChatToHostStrict_ACU();
         else await saveChatToHost_ACU();
-        // 聊天引用已提交后才物理删除外置向量文件；保存抛错时不执行，引用保持原样。
         await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit);
     }
 
@@ -2132,34 +1850,11 @@ export async function deleteLocalDataInChatCore_ACU(
     }, () => deleteLocalDataInChatCoreInner_ACU(mode, startFloor, endFloor));
 }
 
-/** 范围感知删除的分派结果。path 决定调用方必须执行哪套收尾。 */
 export type ScopedDeletionOutcome_ACU =
     | { path: 'purge'; result: ChatDatabasePurgeResult_ACU }
-    /** sheetKeys 存在 = 本次只删了这些表（按表删除），其它表与聊天级 guide/scope 未动。 */
     | { path: 'range'; deletedCount: number; sheetKeys?: string[] }
     | { path: 'aborted'; reason: string };
 
-/**
- * 范围感知的本地数据删除编排入口。
- *
- * 判定规则（唯一真源，见 isFullRangeDeletionRequest_ACU）：
- *   mode === 'all' 且删除范围覆盖全部 AI 楼层 → 硬清空 purgeCurrentChatDatabaseState_ACU；
- *   其余一切情况                              → 范围删除 deleteLocalDataInChatCore_ACU。
- *
- * 【绝不在此包裹事务】purgeCurrentChatDatabaseState_ACU 与
- * deleteLocalDataInChatCore_ACU 各自已用 runTableWriteTransaction_ACU 包裹且
- * maintenanceMode='exclusive'；此处再包一层会造成独占事务嵌套（死锁或断言失败）。
- * 本函数只做「读 chat 算判定 + 分派」，自身不写任何数据。
- *
- * @param expectedPath 可选安全闸门。调用方在弹确认框时已按当时的 AI 楼层数预判过路径；
- *   用户停留期间若聊天新增 AI 楼层，实际判定可能翻转（例如原本只删 1-5 层，
- *   新增第 6 层后仍是 range，但原本 end=5 覆盖全部的场景会变成局部）。
- *   传入预判值后，一旦实际判定与预判不一致即返回 aborted，由调用方提示用户重新确认，
- *   避免「用户以为只删部分，实际被硬清空」这类破坏性误判。
- * @param sheetKeys 可选按表删除：只清除这些表在范围内楼层的数据（full checkpoint /
- *   单表 checkpoint / 过渡根 / 日志增量中属于这些表的部分），其它表、聊天级 guide 与
- *   scope 容器一律不动，且永不触发硬清空（即便范围覆盖全部楼层）。作用于当前隔离键。
- */
 export async function deleteLocalDataWithScope_ACU(
     mode: 'current' | 'all' = 'current',
     startFloor: number | null = null,
@@ -2180,7 +1875,6 @@ export async function deleteLocalDataWithScope_ACU(
         }
         const targetMessageIndices = resolveAiMessageIndicesInFloorRange_ACU(chat, startFloor, endFloor);
         if (targetMessageIndices.length === 0) return { path: 'range', deletedCount: 0, sheetKeys: normalizedSheetKeys };
-        // 复用手动重填的按表范围清理：候选克隆上裁剪 → strict save 成功才落地，失败原位回滚。
         const deletedCount = await clearManualRefillSheetDataInRange_ACU(targetMessageIndices, normalizedSheetKeys);
         if (deletedCount > 0) await dropRootlessEmptyFramesAfterSheetDeletion_ACU();
         return { path: 'range', deletedCount, sheetKeys: normalizedSheetKeys };
@@ -2212,12 +1906,6 @@ function isEmptyStorageFrameV2_ACU(frame: any): boolean {
     return Object.keys(frame).every(key => ['version', 'logEntries', 'headRevision'].includes(key));
 }
 
-/**
- * 按表删除选中全部表并覆盖根楼层后，当前隔离键会只剩没有根的空 V2 信封：存储策略仍判为 v2，
- * 却没有任何整库根，此后一切填表写入都被隐式迁移守卫拒绝。
- * 仅当已无整库根、且剩余帧全部为空信封时，把空信封一并移除，回到「从未填表」状态（与整楼删除同口径）。
- * 帧里还有日志/分表快照时不动——那不是本函数能安全判定的状态。
- */
 async function dropRootlessEmptyFramesAfterSheetDeletion_ACU(): Promise<void> {
     const isolationKey = getCurrentIsolationKey_ACU();
     await runTableWriteTransaction_ACU({
@@ -2261,14 +1949,6 @@ async function dropRootlessEmptyFramesAfterSheetDeletion_ACU(): Promise<void> {
     });
 }
 
-/**
- * 使用模板覆盖最新层的表格数据（核心业务逻辑）
- * 从 presentation/triggers/data-admin-ui.ts 的 overrideLatestLayerWithTemplate_ACU 中提取
- * 
- * 只负责数据操作（遍历 chat 用模板覆盖 + saveChatToHost），不涉及 UI（confirm/toast）。
- * @param templateData 解析后的模板数据
- * @returns 覆盖的表格数量，0 表示没有修改
- */
 export async function overrideLatestLayerWithTemplateCore_ACU(templateData: any): Promise<number> {
     const chat = getChatArray_ACU();
     if (!chat || chat.length === 0) {
@@ -2277,7 +1957,6 @@ export async function overrideLatestLayerWithTemplateCore_ACU(templateData: any)
 
     const currentIsolationKey = getCurrentIsolationKey_ACU();
 
-    // 找到最新的一条AI消息
     let latestAiIndex = -1;
     for (let i = chat.length - 1; i >= 0; i--) {
         if (isAiFloor_ACU(chat[i])) {
@@ -2292,17 +1971,15 @@ export async function overrideLatestLayerWithTemplateCore_ACU(templateData: any)
 
     const overrideSheets: Record<string, any> = {};
 
-    // 遍历模板中的所有表格，使用模板数据覆盖本地数据
     Object.keys(templateData).forEach(sheetKey => {
         if (!sheetKey.startsWith('sheet_')) return;
 
         const templateTable = templateData[sheetKey];
         if (!templateTable || !templateTable.name) return;
 
-        // 创建覆盖数据：保留表头，清空数据行
         const overrideTable = JSON.parse(JSON.stringify(templateTable));
         if (overrideTable.content && overrideTable.content.length > 1) {
-            overrideTable.content = [overrideTable.content[0]]; // 只保留表头
+            overrideTable.content = [overrideTable.content[0]];
         }
 
         overrideSheets[sheetKey] = sanitizeSheetForStorage_ACU(overrideTable);
@@ -2351,8 +2028,6 @@ export async function overrideLatestLayerWithTemplateCore_ACU(templateData: any)
         return 0;
     }
 
-    // sheet_replace 只更新回放帧与 canonical 视图，SQLite 内存库仍持有旧行；
-    // 不重建的话，下一次写入的全量导出会让被清空的行复活，runtime 与回放的 row_id 也会错位。
     if (isSqliteMode()) {
         try {
             await reloadStorageProvider();
@@ -2526,12 +2201,6 @@ function restoreMessageFieldSnapshot_ACU(msg: any, snapshot: ManualRefillMessage
     }
 }
 
-/**
- * 在手动重填全部成功后，用完整目标表快照替换范围内的旧数据。
- *
- * 该提交不裁剪历史操作；data_replace 与混合 SQL 均保持其整库语义，目标表以范围末端
- * sheet_rebase 覆盖。全局缺失 full checkpoint 时，在最早 V2 frame 补模板临时根。
- */
 export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
     options: ManualRefillSheetSnapshotCommitOptions_ACU,
 ): Promise<ManualRefillSheetBaselineReplaceResult_ACU> {
@@ -2600,8 +2269,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
             }
         }
 
-        // strict save 的结果不确定时，宿主可能已经落盘而调用方会重试。相同 runId 与
-        // 相同末端快照必须成为幂等 no-op，不能仅因 createdAt 改变就再次改写根或 rebase。
         const existingRootFrame = getV2FrameForIsolation_ACU(chat[rootMessageIndex], options.isolationKey);
         const existingFinalFrame = getV2FrameForIsolation_ACU(chat[completedMessageIndex], options.isolationKey);
         const existingFallbackRunId = existingRootFrame?.checkpoint?.fallbackProvenance?.runId;
@@ -2624,8 +2291,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         }
 
         const snapshotIndices = [...new Set([rootMessageIndex, completedMessageIndex])];
-        // 回放校验要等一下：期间删楼或切聊天（宿主复用同一个 chat 数组）会让下标错位，
-        // 写回前按消息对象核对，复原也跟着消息对象走。
         const chatUnchanged = captureChatPositions_ACU(chat);
         const snapshots = new Map(snapshotIndices.map(idx => [chat[idx], messageFieldSnapshot_ACU(chat[idx])] as const));
 
@@ -2633,7 +2298,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
             const candidateChat = cloneCandidateChat_ACU(chat);
             const createdAt = Date.now();
             const rootMessage = candidateChat[rootMessageIndex];
-            // 遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
             const rootContainer: Record<string, any> = ensureWritableIsolatedDataContainer_ACU(rootMessage);
             const rootTagData = rootContainer[options.isolationKey];
             const rootFrame: TableStorageFrameV2_ACU = isV2TagData_ACU(rootTagData)
@@ -2665,7 +2329,6 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
             }
 
             const finalMessage = candidateChat[completedMessageIndex];
-            // 同上，字符串形态容器先解析再写，统一按对象形态回写。
             const finalContainer: Record<string, any> = ensureWritableIsolatedDataContainer_ACU(finalMessage);
             const finalTagData = finalContainer[options.isolationKey];
             const finalFrame: TableStorageFrameV2_ACU = isV2TagData_ACU(finalTagData)
@@ -2724,34 +2387,11 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
     });
 }
 
-/**
- * 手动重填清理删除唯一 full checkpoint 后，立即用冻结模板重建模板临时根。
- *
- * 背景：全范围 + 全选表重填会删除范围内唯一整库 full checkpoint（见
- * purgeSheetKeysFromStorageFrameV2_ACU 的删锚逻辑）。此后任何 bucket 写入都会命中
- * persist 层 usesImplicitMigrationCheckpoint 守卫（storage-frame-v2-persist.ts），
- * 因为状态是「有 V2 空信封、无任何 full checkpoint、无 artifact」——清理方承诺的
- * 「由后续写入按初始 checkpoint 重建」与守卫语义直接冲突。
- *
- * 本函数在清理完成后、第一个 bucket 写入前，把末尾 commit 阶段的
- * fallbackRequired 建根动作提前执行：用冻结模板在同一 run 的起始楼层写入
- * reason='manual' + fallbackProvenance 的模板临时根，让后续 bucket 写入有合法锚点。
- * 末尾 commitManualRefillSheetSnapshotInRangeAtomic_ACU 检测到已有唯一根后，
- * fallbackRequired 为 false，走既有 perSheetCheckpoints rebase 路径，不再重复建根。
- *
- * 与 establishProvisionalBridge_ACU（manual-catch-up-provisional-bridge.ts）不同：
- * 该函数要求原 full checkpoint 存在（fail-closed），本场景恰好是它已被删除，
- * 因此不复用其状态机，只复用其「临时根 → 边界折叠」的设计思想。
- */
 export async function establishManualRefillTemplateRoot_ACU(options: {
     isolationKey: string;
     targetSheetKeys: string[];
     targetMessageIndices: number[];
     templateData: Record<string, any> | null;
-    /**
-     * 清理阶段交出的回滚句柄。临时根可能落在重填范围之外（最早的 V2 帧），清理快照里没有这一楼；
-     * 必须把建根前的字段快照并入句柄，零提交回滚时才能一并撤掉临时根，否则留下两个 full checkpoint。
-     */
     rollbackHandle?: ManualRefillRangeRollbackHandle_ACU | null;
 }): Promise<{ success: boolean; changed: boolean; targetMessageIndex: number; error?: string }> {
     const { isolationKey, targetSheetKeys, targetMessageIndices, templateData, rollbackHandle } = options;
@@ -2779,14 +2419,8 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
         return { success: false, changed: false, targetMessageIndex: -1, error: '手动重填临时根建立失败：目标消息范围不含有效楼层。' };
     }
 
-    // 与末尾 commitManualRefillSheetSnapshotInRangeAtomic_ACU 同一口径：
-    // resolveManualRefillReplayAnchor_ACU 的 fullCheckpointIndices（全局唯一 full 根判定）
-    // 与 earliestV2FrameIndex（fallback 根落点）必须在此处复用，避免提前建根与末尾
-    // 校验对「根在哪」产生分歧。
     const anchor = resolveManualRefillReplayAnchor_ACU(chat, isolationKey, normalizedIndices);
     if (anchor.fullCheckpointIndices.length > 0) {
-        // 清理后仍有 full checkpoint（部分选表/范围未覆盖 checkpoint 楼层）：
-        // 不需要建根，直接返回 no-op。
         return { success: true, changed: false, targetMessageIndex: -1 };
     }
     const rootMessageIndex = anchor.fallbackRootIndex;
@@ -2794,8 +2428,6 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
         return { success: false, changed: false, targetMessageIndex: -1, error: `手动重填临时根建立失败：找不到可承载临时根的 AI 楼层（fallbackRootIndex=${rootMessageIndex}）。` };
     }
 
-    // 与末尾 commit 相同的 runId 公式：isolationKey + 范围 + 模板指纹。
-    // 提前建根与末尾核对必须命中同一个 runId，否则幂等判定失效。
     const templateFingerprint = getTableDataFingerprint_ACU(templateData);
     const fallbackRunId = `manual-refill:${isolationKey}:${normalizedIndices.join(',')}:${templateFingerprint}`;
     const createdAt = Date.now();
@@ -2820,13 +2452,11 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
         return { success: false, changed: false, targetMessageIndex: -1, error: `手动重填临时根建立失败：${checkpointBuild.error}` };
     }
 
-    // 候选克隆上写入临时根，strict save 成功后才 apply 到 live chat（与清理同款原子性）。
     const rootMessageBefore = chat[rootMessageIndex];
     const rootSnapshot = messageFieldSnapshot_ACU(rootMessageBefore);
     try {
         const candidateChat = cloneCandidateChat_ACU(chat);
         const rootMessage = candidateChat[rootMessageIndex];
-        // 遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
         const rootContainer: Record<string, any> = ensureWritableIsolatedDataContainer_ACU(rootMessage);
         const rootTagData = rootContainer[isolationKey];
         const rootFrame: TableStorageFrameV2_ACU = isV2TagData_ACU(rootTagData)
@@ -2848,7 +2478,6 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
         logDebug_ACU(`[手动重填临时根] 已在 AI 楼层 #${rootMessageIndex} 为 ${targetSheetKeys.join(', ')} 建立模板临时根（runId=${fallbackRunId}）。`);
         return { success: true, changed: true, targetMessageIndex: rootMessageIndex };
     } catch (error: any) {
-        // 按消息对象复原：strict save 期间删楼时下标已错位。
         restoreMessageFieldSnapshot_ACU(rootMessageBefore, rootSnapshot);
         const failureError = error?.message || String(error || '手动重填临时根建立异常。');
         logError_ACU('[手动重填临时根] 建立 strict save 失败，已原位恢复聊天内存状态:', error);
@@ -2877,7 +2506,6 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     let clearedCount = 0;
 
     const normalizedIndices = targetMessageIndices.filter((idx): idx is number => Number.isInteger(idx) && idx >= 0 && idx < chat.length);
-    // 快照跟着消息对象走：strict save 期间删楼会让下标错位，按下标复原会把快照写到挪上来的另一楼。
     const originalMessages = new Map(normalizedIndices.map(idx => [idx, chat[idx]] as const));
     const snapshots = new Map<number, ManualRefillMessageFieldSnapshot_ACU>();
     const fingerprints = new Map<number, string>();
@@ -2885,8 +2513,6 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
         snapshots.set(idx, messageFieldSnapshot_ACU(chat[idx]));
         fingerprints.set(idx, buildMessageIdentityFingerprint_ACU(chat[idx]));
     });
-    // 候选克隆上执行清理：strict save 失败时 live chat 保持原位，不产生半写清理。
-    // 计划 §5.5：清理自身失败不半写；只有 strict save 成功才把候选改动 apply 到 live。
     const vectorManifestsToDeleteAfterCommit: any[] = [];
 
     try {
@@ -2901,7 +2527,6 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                 const tagData = isolatedData && typeof isolatedData === 'object' && !Array.isArray(isolatedData)
                     ? isolatedData[isolationKey]
                     : null;
-                // 只剥离 tagData 上的引用并收集 manifest，strict save 成功后才删除外置文件。
                 if (tagData && await deleteVectorIndexManifestFromTagData_ACU(tagData, { deleteExternal: false, onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest) })) {
                     logDebug_ACU(`[手动重填预清理] 已标记消息索引 ${idx} 上的交火向量索引外置文件引用待删除。`);
                 }
@@ -2913,19 +2538,13 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
         }
 
         if (clearedCount > 0) {
-            // candidate 改动 apply 到 live 后 strict save；失败时原位回滚并抛错，
-            // 由调用方（orchestrator）把清理视为失败处理（保留删除语义，不恢复已删数据）。
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
-            // 外置向量文件删除时机：调用方要求推迟时不在此删除（它在确定不回滚之后自己删），
-            // 否则同拍删除会让零提交回滚留下「帧恢复了、外置文件没了」的不一致。
             if (options.deferExternalVectorCleanup) {
                 options.deferExternalVectorCleanup(vectorManifestsToDeleteAfterCommit);
             } else {
-                // strict save 成功后才删除外置向量文件；清理失败仅记录警告，不影响已提交清理。
                 await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit);
             }
-            // 成功才交回句柄：清理失败路径内部已原位恢复，交出去只会让调用方多写一次等价的聊天。
             options.onRollbackSnapshot?.({
                 entries: normalizedIndices.map(index => ({ index, snapshot: snapshots.get(index)!, fingerprint: fingerprints.get(index) || '' })),
                 sheetKeys: [...targetAliases.sheetKeys],
@@ -2935,8 +2554,6 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
         }
         return clearedCount;
     } catch (error: any) {
-        // strict save 失败：live chat 原位恢复（候选未 apply 或已 apply 均恢复），
-        // 外置向量文件保持未删除。清理失败由调用方按失败语义处理（不恢复已删业务数据）。
         snapshots.forEach((snapshot, idx) => restoreMessageFieldSnapshot_ACU(originalMessages.get(idx), snapshot));
         logError_ACU('[手动重填预清理] 清理 strict save 失败，已原位恢复聊天内存状态:', error);
         throw error;
@@ -2964,17 +2581,6 @@ export async function clearManualRefillSheetDataInRange_ACU(
     }, () => clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, chatKey, options));
 }
 
-/**
- * 手动重填「零提交失败」后的原子回滚：把清理前的消息字段快照写回聊天并严格保存。
- *
- * 只允许在没有 bucket 提交过时调用：已提交成果必须保留，整段回滚会覆盖它
- * （与 provisional bridge 的零提交回滚语义一致）。
- * 原位恢复而非替换对象：帧对象可能已被其它模块持有引用（与清理自身的失败恢复同策略）。
- * 外置向量文件无需恢复——调用方在清理阶段已把它们的删除推迟到「确定不回滚」之后。
- *
- * 逐条按身份指纹校验后才恢复：聊天在重填期间被改动（删楼/重掷/滑动）时索引会错位，
- * 此时跳过该条并如实报告 partial 失败——成功只在每条都恢复到原消息时才算成立（不得谎报）。
- */
 export async function rollbackManualRefillRangeSnapshotAtomic_ACU(
     handle: ManualRefillRangeRollbackHandle_ACU,
 ): Promise<{ success: boolean; restoredCount: number; skippedIndexes: number[]; error?: string }> {
@@ -3000,7 +2606,6 @@ export async function rollbackManualRefillRangeSnapshotAtomic_ACU(
         const skippedIndexes: number[] = [];
         for (const entry of entries) {
             const message = chat[entry.index];
-            // 清理后外部改楼/截断会让索引失真：身份不符一律不恢复，宁可少恢复也不能写错楼层。
             const fingerprintMatches = !!message
                 && isAiFloor_ACU(message)
                 && buildMessageIdentityFingerprint_ACU(message) === entry.fingerprint;
@@ -3015,7 +2620,6 @@ export async function rollbackManualRefillRangeSnapshotAtomic_ACU(
         try {
             await saveChatToHostStrict_ACU();
             logDebug_ACU(`[手动重填回滚] 已按清理前快照恢复 ${restoredCount} 条消息的选中表数据并严格保存。`);
-            // 回滚后复核单根不变量：任何遗留的临时根都必须如实报失败，不得谎报成功。
             const rootProblem = assertSingleActiveFullCheckpointV2_ACU(chat, getCurrentIsolationKey_ACU(), 'rollbackManualRefillRangeSnapshotAtomic');
             if (rootProblem && allRestored) {
                 return { success: false, restoredCount, skippedIndexes, error: `回滚后整库根状态异常：${rootProblem}` };
@@ -3029,17 +2633,11 @@ export async function rollbackManualRefillRangeSnapshotAtomic_ACU(
                     error: `聊天在重填期间被改动：已恢复 ${restoredCount} 条，跳过 ${skippedIndexes.length} 个楼层（${skippedIndexes.join('、')}）——这些楼层不是清理时的原消息，未恢复以免把快照写到错误楼层上。`,
                 };
         } catch (error: any) {
-            // 保存失败时内存已是恢复态、聊天文件仍是清理态：如实报错，由调用方提示用户按备份恢复，
-            // 绝不在这里二次改写帧（没有清理态快照，改写只会造成更深的偏差）。
             return { success: false, restoredCount, skippedIndexes, error: error?.message || String(error || '手动重填清理回滚保存失败。') };
         }
     });
 }
 
-/**
- * 按表清理前把目标 key 扩展为「同一显示名的全部 key 代 + 全部 SQL 物理表名」。
- * 扩展出别名时写日志，方便排查"删了 A 表为什么 B key 的数据也没了"。
- */
 function resolveSheetIdentityAliasesForClear_ACU(
     chat: any[],
     isolationKey: string,

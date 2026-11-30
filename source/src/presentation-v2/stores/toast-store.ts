@@ -25,7 +25,6 @@ export interface ToastOptions {
   durationMs?: number;
   dismissible?: boolean;
   action?: ToastAction;
-  /** Set false for execution-chain or important results that bypass "静默提示框". */
   muteable?: boolean;
   maxItems?: number;
 }
@@ -155,7 +154,6 @@ export const useToastStore = defineStore("acu-v2-toast", {
   },
 });
 
-/** 仅供测试使用：清理模块级自动关闭定时器，避免 jsdom teardown 后回调访问已销毁的 window。 */
 export function __resetToastStoreForTests(): void {
   for (const timer of dismissTimers.values()) {
     acuClearTimeout(timer);

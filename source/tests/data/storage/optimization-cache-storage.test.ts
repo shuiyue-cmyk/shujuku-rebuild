@@ -1,7 +1,3 @@
-/**
- * tests/data/storage/optimization-cache-storage.test.ts
- * 正文优化基础缓存存储适配器 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -37,7 +33,6 @@ import {
   AUTO_OPTIMIZATION_PROCESSED_LIMIT_ACU,
 } from '../../../src/data/storage/optimization-cache-storage';
 
-// 模拟 localStorage
 const localStorageMock = (() => {
   let store: Record<string, string> = {};
   return {
@@ -45,8 +40,6 @@ const localStorageMock = (() => {
     setItem: vi.fn((key: string, value: string) => { store[key] = value; }),
     removeItem: vi.fn((key: string) => { delete store[key]; }),
     clear: () => { store = {}; },
-    // 直读底层 store：供 beforeEach 恢复默认读取实现
-    // （历史用例用 mockImplementation 抛错后不会自动回滚，会泄漏到后续用例）
     peek: (key: string) => store[key] ?? null,
     _store: store,
   };
@@ -55,11 +48,8 @@ const localStorageMock = (() => {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorageMock.clear();
-  // mockClear 不会回滚 mockImplementation，这里显式恢复默认读取行为，避免用例间串味
   localStorageMock.getItem.mockImplementation((key: string) => localStorageMock.peek(key));
-  // 清理 window 上的缓存键
   delete mockTopLevelWindow.__ACU_LAST_OPTIMIZATION_BASE__;
-  // 挂载 localStorage mock
   Object.defineProperty(globalThis, 'localStorage', {
     value: localStorageMock,
     writable: true,
@@ -67,11 +57,9 @@ beforeEach(() => {
   });
 });
 
-// ═══ saveOptimizationBaseToCache_ACU ═══
 describe('saveOptimizationBaseToCache_ACU', () => {
 
   it('window 写入失败时不影响 localStorage 写入', () => {
-    // 让 window 写入抛错
     const originalWindow = mockTopLevelWindow;
     Object.defineProperty(mockTopLevelWindow, '__ACU_LAST_OPTIMIZATION_BASE__', {
       set() { throw new Error('window write error'); },
@@ -82,11 +70,9 @@ describe('saveOptimizationBaseToCache_ACU', () => {
     const cache = { baseContent: '测试内容' };
     saveOptimizationBaseToCache_ACU(cache);
 
-    // localStorage 仍然应该被写入
     expect(localStorageMock.setItem).toHaveBeenCalled();
     expect(mockLogDebug).toHaveBeenCalled();
 
-    // 恢复
     Object.defineProperty(mockTopLevelWindow, '__ACU_LAST_OPTIMIZATION_BASE__', {
       value: undefined,
       writable: true,
@@ -102,14 +88,11 @@ describe('saveOptimizationBaseToCache_ACU', () => {
     const cache = { baseContent: '测试内容' };
     saveOptimizationBaseToCache_ACU(cache);
 
-    // window 应该成功写入
     expect(mockTopLevelWindow.__ACU_LAST_OPTIMIZATION_BASE__).toEqual(cache);
-    // 日志应该被记录
     expect(mockLogDebug).toHaveBeenCalled();
   });
 });
 
-// ═══ loadOptimizationBaseFromCache_ACU ═══
 describe('loadOptimizationBaseFromCache_ACU', () => {
 
   it('window 缓存无 baseContent 时降级到 localStorage', () => {
@@ -139,7 +122,6 @@ describe('loadOptimizationBaseFromCache_ACU', () => {
   });
 
   it('两层都失败时返回 null', () => {
-    // window 层抛错
     Object.defineProperty(mockTopLevelWindow, '__ACU_LAST_OPTIMIZATION_BASE__', {
       get() { throw new Error('window read error'); },
       configurable: true,
@@ -151,7 +133,6 @@ describe('loadOptimizationBaseFromCache_ACU', () => {
     const result = loadOptimizationBaseFromCache_ACU();
     expect(result).toBeNull();
 
-    // 恢复
     Object.defineProperty(mockTopLevelWindow, '__ACU_LAST_OPTIMIZATION_BASE__', {
       value: undefined,
       writable: true,
@@ -160,7 +141,6 @@ describe('loadOptimizationBaseFromCache_ACU', () => {
   });
 });
 
-// ═══ [自动正文替换] 已处理集合（按 messageId 判重）═══
 describe('自动替换已处理集合（optimization-cache-storage）', () => {
   const WINDOW_KEY = '__ACU_CONTENT_OPTIMIZATION_PROCESSED__';
   const LS_KEY = 'ACU_CONTENT_OPTIMIZATION_PROCESSED';
@@ -200,14 +180,12 @@ describe('自动替换已处理集合（optimization-cache-storage）', () => {
     const entries = loadAutoOptimizationProcessedEntries_ACU();
     expect(entries.length).toBe(AUTO_OPTIMIZATION_PROCESSED_LIMIT_ACU);
     expect(entries.length).toBe(20);
-    // 最新的 5 条一定在，最旧的 5 条一定被裁掉
     expect(entries.some((entry) => entry.messageId === '24')).toBe(true);
     expect(entries.some((entry) => entry.messageId === '20')).toBe(true);
     expect(entries.some((entry) => entry.messageId === '4')).toBe(false);
     expect(entries.some((entry) => entry.messageId === '0')).toBe(false);
     expect(findAutoOptimizationProcessedEntry_ACU(3, 'c')).toBeNull();
     expect(findAutoOptimizationProcessedEntry_ACU(24, 'c')).not.toBeNull();
-    // 落盘集合本身也有界（不会无界写入 localStorage）
     const persisted = JSON.parse(localStorageMock.getItem(LS_KEY)!);
     expect(persisted.entries.length).toBeLessThanOrEqual(20);
   });
@@ -293,10 +271,7 @@ describe('自动替换已处理集合（optimization-cache-storage）', () => {
   });
 });
 
-// ═══ 按 messageId 删除已处理记录（MVU 解析完成联动重跑用）═══
 describe('removeChainProcessedByMessageId_ACU / removeAutoChainProcessedForMessage_ACU', () => {
-  // 文件级 beforeEach 只清基础缓存键；两链的已处理集合键会跨用例残留（window 层不会被 localStorage.clear 带走），
-  // 删除类断言必须自带干净起点，否则测的是上一条用例的遗留集合。
   beforeEach(() => {
     clearAutoOptimizationProcessed_ACU();
     clearAutoTableFillProcessed_ACU();
@@ -310,7 +285,6 @@ describe('removeChainProcessedByMessageId_ACU / removeAutoChainProcessedForMessa
     expect(findAutoOptimizationProcessedEntry_ACU(11, 'chatA')).toBeNull();
     expect(findAutoOptimizationProcessedEntry_ACU(12, 'chatA')).not.toBeNull();
     expect(loadAutoOptimizationProcessedEntries_ACU().map((entry) => entry.messageId)).toEqual(['12']);
-    // window 与 localStorage 都必须是删完后的集合（否则刷新后旧记录复活，重跑又被判重拦掉）
     expect(mockTopLevelWindow.__ACU_CONTENT_OPTIMIZATION_PROCESSED__).toMatchObject({ entries: [{ messageId: '12' }] });
     expect(JSON.parse(localStorageMock.peek('ACU_CONTENT_OPTIMIZATION_PROCESSED')).entries.map((e: any) => e.messageId)).toEqual(['12']);
   });

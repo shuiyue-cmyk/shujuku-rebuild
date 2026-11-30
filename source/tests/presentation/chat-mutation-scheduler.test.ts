@@ -43,10 +43,6 @@ vi.mock('../../src/service/vector/summary-vector-index-flush-queue', () => ({
   enqueueSummaryVectorIndexFlush_ACU: (...args: any[]) => h.enqueueFlush(...args),
 }));
 vi.mock('../../src/service/vector/summary-vector-mirror-rebuild', () => ({
-  // 布尔桩，不复刻生产判据（checkpoint.kind==='vector_full' && rowCount>0，见
-  // summary-vector-mirror-rebuild.ts:400）。谓词自身由两处 owner 边界用例直验：
-  // summary-vector-mirror-rebuild.test.ts 与 summary-vector-mirror-matrix.test.ts。
-  // 本文件只负责一条调度器层契约：入队与否取决于该谓词的布尔结果。
   chatHasSummaryVectorMirror_ACU: () => h.hasMirror,
 }));
 vi.mock('../../src/data/gateways/chat-gateway', () => ({
@@ -109,7 +105,6 @@ describe('chat mutation scheduler', () => {
       scheduleChatMutationRefresh_ACU('chat_modified_swiped');
       await vi.advanceTimersByTimeAsync(1000);
     }
-    // 第 3 次触发时（now=3000）应满足 MAX_WAIT_MS 强制立即执行
     expect(h.refreshUI).toHaveBeenCalledTimes(1);
   });
 
@@ -120,18 +115,14 @@ describe('chat mutation scheduler', () => {
 
     scheduleChatMutationRefresh_ACU('chat_modified_swiped');
     await vi.advanceTimersByTimeAsync(1200);
-    // 第一轮开始执行（refreshUI 挂起中）
     expect(h.refreshUI).toHaveBeenCalledTimes(1);
 
-    // 执行中触发新事件
     scheduleChatMutationRefresh_ACU('chat_modified_deleted');
     await vi.advanceTimersByTimeAsync(1200);
-    // 第二轮还在排队（running 为 true，不并发）
     expect(h.refreshUI).toHaveBeenCalledTimes(1);
 
     resolveRefresh!({ ok: true });
     await vi.advanceTimersByTimeAsync(1300);
-    // 第一轮结束后再跑第二轮
     expect(h.refreshUI).toHaveBeenCalledTimes(2);
   });
 
@@ -207,7 +198,6 @@ describe('chat mutation scheduler', () => {
     expect(h.refreshUI).toHaveBeenCalledTimes(2);
   });
 
-  // 删楼与滑动落在同一防抖窗口时，合并轮仍须先做删楼恢复。
   it('R9-03：删楼后紧接滑动合并成一轮时仍执行删楼恢复，dirty 按删楼标记', async () => {
     scheduleChatMutationRefresh_ACU('chat_modified_deleted');
     await vi.advanceTimersByTimeAsync(300);
@@ -246,12 +236,6 @@ describe('chat mutation scheduler', () => {
   });
 });
 
-/**
- * 上游 #56：重新生成时宿主删掉旧回复后会 await MESSAGE_DELETED，再读世界书组装正文请求。
- * 防抖调度返回 void，宿主等不到 1.2s 后才跑的回滚 ⇒ 新请求带着旧回复的表格结果。
- * 立即刷新入口必须：撤掉待执行的防抖、立刻跑完整一轮（含删楼恢复与世界书刷新）后才 resolve，
- * 并跳过前端回读等待，不把 800ms 加到正文启动时间里。
- */
 describe('立即刷新（重新生成前的必要数据边界）', () => {
   it('删楼后立即刷新：跑完删楼恢复与合并刷新才 resolve，跳过回读等待，之后防抖不再重复跑', async () => {
     let releaseRefresh!: () => void;

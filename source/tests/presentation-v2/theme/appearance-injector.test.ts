@@ -1,9 +1,4 @@
-/**
- * appearance-injector — 外观任一字段变更都会触发 applyAppearance（含 Claude 风格侧栏收起 / 展开）。
- * 缩放没变时不能重写样式表或根节点：同一帧里整段重写样式会让 iPad（WebKit）吞掉侧栏的过渡动画。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ACU_UI_SCALE_OPTIONS } from '../../../src/presentation-v2/stores/appearance-store';
 import { APPEARANCE_STYLE_NODE_ID, applyAppearance } from '../../../src/presentation-v2/theme/appearance-injector';

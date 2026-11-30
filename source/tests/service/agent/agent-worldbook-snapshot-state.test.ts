@@ -45,7 +45,6 @@ describe('agent worldbook snapshot state 引用隔离', () => {
     const revision = getAgentWorldbookSnapshotRevision_ACU();
     expect(setAgentWorldbookSnapshotStateIfRevision_ACU(revision, buildSnapshot())).toBe(true);
     expect(getAgentWorldbookSnapshotState_ACU()).toStrictEqual(buildSnapshot());
-    // 旧 revision 再写必须被拒绝
     expect(setAgentWorldbookSnapshotStateIfRevision_ACU(revision, { active: false, selectionSignature: 'stale', createdAt: 0, books: {} })).toBe(false);
     expect(getAgentWorldbookSnapshotState_ACU()).toStrictEqual(buildSnapshot());
   });

@@ -1,16 +1,4 @@
-/**
- * getSummaryVectorIndexStats_ACU 的「归档队列」统计口径。
- *
- * 用户实测（v9.8.3）：不加载任何聊天、刚启动酒馆，向量索引页就长期显示
- * `0 等待 / 1 失败`，且清空缓存/删除索引都无效。根因是 manifest 为 null 时
- * estimateSummaryVectorFlushTasks_ACU 收到 undefined scope，而 list 在无 scope 时
- * 匹配全部记录 ⇒ 别的 scope 的残留失败任务被算成当前索引的失败。
- *
- * 本文件用最小 IndexedDB stub 驱动**真实** hot-cache 的 list/estimate（不 mock 其自身），
- * 只 mock 无关的重量级依赖，确保复现的是用户实测路径而不是 mock 行为。
- *
- * @vitest-environment node
- */
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Listener = (() => void) | null;
@@ -22,7 +10,6 @@ class FakeRequest {
     onerror: Listener = null;
 
     constructor() {
-        // success 事件延后到 microtask，确保调用方同步挂好 handler 后才触发。
         Promise.resolve().then(() => this.onsuccess?.());
     }
 }
@@ -85,7 +72,6 @@ class FakeTransaction {
     onabort: Listener = null;
 
     constructor(private store: FakeObjectStore) {
-        // oncomplete 走 macrotask：晚于本轮所有 request microtask。
         setTimeout(() => this.oncomplete?.(), 0);
     }
 
@@ -143,7 +129,6 @@ vi.mock('../../../src/service/vector/summary-vector-index-state-service', async 
     ...(await importOriginal<typeof import('../../../src/service/vector/summary-vector-index-state-service')>()),
     getAllSummaryVectorIndexSnapshotLayers_ACU: () => [],
 }));
-// 字节统计与本用例无关，mock 掉以免依赖 fake store 的 index 协议。
 vi.mock('../../../src/data/storage/vector-index-temp-cache', () => ({
     estimateVectorIndexTempCache_ACU: vi.fn(async () => ({ bytes: 0, count: 0 })),
     deleteVectorIndexCacheByIndex_ACU: vi.fn(async () => true),
@@ -232,7 +217,6 @@ describe('getSummaryVectorIndexStats_ACU 归档队列统计口径', () => {
     it('manifest 为 null 时只统计当前 scope：别的 scope 的 failed_terminal 不计入', async () => {
         await seedTerminalFailure_ACU(OTHER_SCOPE);
 
-        // 未修复时这里得到 flushTaskFailedCount=1（无 scope 的 list 匹配全部记录）。
         await expect(getSummaryVectorIndexStats_ACU(null)).resolves.toMatchObject({
             status: 'none',
             flushTaskTotalCount: 0,
@@ -257,17 +241,10 @@ describe('getSummaryVectorIndexStats_ACU 归档队列统计口径', () => {
             flushTaskTotalCount: 0,
             flushTaskFailedCount: 0,
         });
-        // 真实 list 的无 scope 口径仍是全库（健康报告等既有调用方依赖它），此处只约束统计层。
         await expect(estimateSummaryVectorFlushTasks_ACU()).resolves.toMatchObject({ total: 1, failedTerminal: 1 });
     });
 
     it('当前 scope 解析不出来时，别人的 canonical default 隔离任务也不许被算进来', async () => {
-        // 回归锚点：曾经用 `{ chatKey:'', isolationKey:'', sourceTableKey:'' }` 兜底，
-        // 而 list 会把空 isolationKey 归一成 'default'，于是"按 0 报"变成
-        // "匹配所有 default 隔离的记录"（任意聊天、任意纪要表）——用户不加载聊天、
-        // 未开数据隔离时落库的正是 canonical default，于是启动就显示 1 失败。
-        // 这里刻意种一条 isolationKey='default' 的**别的**会话任务：
-        // 用 'iso-other' 那种非 default 的值会被正常过滤掉，绿得不是因为口径正确。
         await seedTerminalFailure_ACU({ chatKey: 'chat-other', isolationKey: 'default', sourceTableKey: 'sheet_other' });
         h.tables = null;
 

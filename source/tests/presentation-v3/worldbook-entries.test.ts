@@ -1,8 +1,4 @@
-/**
- * WorldbookEntries — 世界书条目列表：空状态文案、分组统计、Skill 化勾选、大分组分页、长标题悬浮。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type App, createApp, h, nextTick } from 'vue';
 import WorldbookEntries from '../../src/presentation-v3/parts/WorldbookEntries.vue';

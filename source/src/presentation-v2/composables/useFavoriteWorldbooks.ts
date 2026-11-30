@@ -1,6 +1,3 @@
-/**
- * 常用世界书面板：维护常用名单、显示各本 skill 化进度，把勾选的几本复制并挂到当前角色卡。
- */
 import { computed, ref } from 'vue';
 import {
   mountFavoriteWorldbooksToCurrentCharacter_ACU,
@@ -62,7 +59,6 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
     const result = writeFavoriteWorldbookNames_ACU([...favorites.value, bookName]);
     favorites.value = result.names;
     if (!result.saved) {
-      // 落盘失败如实提示并还原名单，不让面板显示「已加入」而刷新后静默丢失。
       toast.error(`加入常用名单失败：${result.error || '保存设置失败'}`, { muteable: false });
       return;
     }
@@ -143,7 +139,7 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
       }
       try {
         allNames.value = await listWorldbookNamesLive_ACU();
-      } catch { /* 列表刷新失败不影响结果 */ }
+      } catch {  }
       return mounted.length > 0;
     } catch (error: any) {
       toast.error(`挂载常用世界书失败：${error?.message || '未知错误'}`, { muteable: false });

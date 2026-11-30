@@ -50,7 +50,6 @@ function parseSemanticSummary_ACU(raw: string | null): AgentHandoffSummaryStateV
   }
 }
 
-/** 构造只产出结构化交接状态的语义 adapter；调用方负责提供已隔离的内部 AI 通道。 */
 export function createAgentHandoffSemanticSummaryAdapter_ACU(call: AgentHandoffSemanticCall_ACU): AgentHandoffSemanticSummaryAdapter_ACU {
   return {
     async summarize(input) {

@@ -82,13 +82,6 @@ function formatSheetCountMeta(templateSource: unknown): string | undefined {
   return count ? `${count} 张表` : undefined;
 }
 
-/**
- * 预设表数量记忆化：按预设名缓存，命中条件是模板串逐字相同。
- *
- * 之所以比对模板串而不是 updatedAt：表数量是模板串的纯函数，内容相同即结果相同，
- * 这样即便某条写入路径没有 updatedAt 也绝不会返回陈旧计数。缓存跨 refresh 复用
- * （面板每次操作后都会 refresh），条目数上限固定，清空后按需重建。
- */
 const PRESET_SHEET_COUNT_CACHE_LIMIT_ACU = 64;
 const presetSheetCountCache_ACU = new Map<string, { templateStr: string; count: number | null }>();
 
@@ -102,7 +95,6 @@ function cachedPresetSheetCountMeta(name: string, templateStr: string): string |
   return count ? `${count} 张表` : undefined;
 }
 
-/** 预设库读视图：一次 refresh 取一次库快照，之后列表/表数量/偏离判定全部复用它。 */
 interface PresetLibraryView_ACU {
   names: string[];
   templateStrOf(name: string): string | null;
@@ -152,13 +144,6 @@ function formatTemplateOperationError(error: unknown): string {
   return text;
 }
 
-/**
- * S3-8 名称/内容指纹：判断当前聊天快照内容是否偏离库中同名预设。
- *
- * 可比性关键：chat scope 的 templateStr 写入时经过 sanitizeTemplateSnapshotForChat_ACU，
- * 而库 preset 的 templateStr 是保存时的原始串——两侧都先 sanitize 同构化后再比较，
- * 否则序列化差异会造成恒误报。任一侧解析失败时宁可不标记也不误报。
- */
 function computeChatSnapshotDiff(
   snapshotTemplateStr: unknown,
   presetName: string,
@@ -200,7 +185,6 @@ export function useTableTemplatePresets() {
   const runtimeTemplateItem = ref<PresetItem | null>(null);
   const runtimeDiffersFromLibrary = ref(false);
   const runtimeTemplateAvailable = ref(false);
-  /** 当前聊天快照内容是否偏离库中同名预设（仅 chat_override 模式下可能为 true）。 */
   const chatSnapshotDiffersFromLibrary = ref(false);
 
   const isChatOverridden = computed(() => activeTemplateScope.value === 'chat');
@@ -230,14 +214,12 @@ export function useTableTemplatePresets() {
     chatSnapshotDiffersFromLibrary.value = false;
     if (activeMeta.mode === 'chat_override') {
       const currentScope = getCurrentChatTemplateScopeState_ACU();
-      // 空 presetName 是当前聊天选择“默认模板”的有效标识，不能用 || 回退旧全局预设。
       const normalized = normalizeTemplatePresetSelectionValue_ACU(
         currentScope?.presetName ?? activeMeta.presetName,
       );
       const value = encodeChatPresetValue('snapshot', normalized);
       if (!seen.has(value)) {
         seen.add(value);
-        // 快照内容偏离库中同名预设时在标签处明示，避免同名不同内容的静默混淆。
         const diff = computeChatSnapshotDiff(currentScope?.templateStr, normalized, library);
         chatSnapshotDiffersFromLibrary.value = diff.differs;
         const divergenceSuffix = diff.reason === 'diverged' ? '（内容已偏离库预设）' : '';
@@ -283,7 +265,6 @@ export function useTableTemplatePresets() {
   }
 
   function refresh(): void {
-    // 一次 refresh 只取一次库快照：列表名、每个预设的表数量、runtime/快照偏离判定都复用它。
     const library = createPresetLibraryView_ACU();
     const nextChatArchives = listChatTemplateArchiveEntries_ACU();
     const nextSelectedGlobal = normalizeTemplatePresetSelectionValue_ACU(
@@ -318,8 +299,6 @@ export function useTableTemplatePresets() {
   }
 
   async function run<T>(action: () => Promise<T> | T): Promise<T | null> {
-    // busy 以前只用于渲染，重复点击仍会并发进入同一聊天的模板协调窗口。
-    // UI 侧直接拒绝重入；service/transaction 的 revision 校验仍负责兜住其他入口。
     if (busy.value) {
       toast.info('模板切换正在进行中，请等待当前操作完成。');
       return null;
@@ -343,8 +322,6 @@ export function useTableTemplatePresets() {
     const decoded = decodeChatPresetValue(name);
     const normalized = normalizeTemplatePresetSelectionValue_ACU(decoded.name);
     await run(async () => {
-      // 当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
-      // blockers（需确认重试）或 saved:false（fail-closed，全局未变）。
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
         source: 'v2_table_global_select',
         updateGlobal: true,
@@ -361,7 +338,6 @@ export function useTableTemplatePresets() {
         toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
       }
       message.value = null;
-      // 当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
       if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
         await promptFollowGlobalAfterSetDefault_ACU({
           dialogStore,
@@ -373,7 +349,6 @@ export function useTableTemplatePresets() {
     });
   }
 
-  /** 跟随全局（清除聊天覆盖）：协调到当前全局模板并把 scope 置回 inherit_global。 */
   async function followGlobalTemplate(): Promise<void> {
     await run(async () => {
       await runFollowGlobalTemplateFlow_ACU({

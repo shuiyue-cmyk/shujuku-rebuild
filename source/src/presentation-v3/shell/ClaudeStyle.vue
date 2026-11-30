@@ -1,23 +1,8 @@
 <script setup lang="ts">
-/**
- * Claude 风格（外观 → 界面风格 → Claude）。
- *
- * 一份全局样式，全部限定在 .ub-app[data-ub-style="claude"] 之下，不改组件行为。
- * 按公开的 Claude 界面设计规范对齐（品牌标识除外：不含品牌字体、图标、标志）：
- * - 配色：自带浅 / 深两套色板（见 theme/effective-theme.ts），四层表面阶梯，陶土强调色，低透明度墨色边线；
- * - 尺寸（按参考规范的 2.0 版）：控件 32 / 28px，按钮 8px、卡片 12px、弹窗 16px、会话输入框 14px 圆角；
- *   侧栏 288px（平板按屏宽收窄）、行高 28px（触屏 34px），45px 标题栏，正文版心 768px；
- *   高分屏上分隔线用 0.5px 发丝线；
- * - 字阶：说明 11 / 12、正文 13 / 14、小标题 15、页面标题 20、问候语 38（衬线）；
- * - 边界：单闭合边框原则——卡片用 1px 外环投影代替描边，卡片内的次级按钮不再描边；
- * - 动效：60 / 120 / 200 / 300ms 时序，ease-out 与回弹曲线，聚焦用陶土三层光环；
- * - 对话：续写页按会话流排版——中性色用户气泡、无边框紧凑工具行、贴在会话流底部的输入框与方形发送键。
- * 注意：主题注入器用 !important 让 Font Awesome 图标取 --acu-icon-color，图标改色要设这个变量而不是 color。
- */
+void 0;
 </script>
 
 <style>
-/* ═══════════════ 色板（规范令牌） ═══════════════ */
 .ub-app[data-ub-style="claude"][data-ub-color-scheme="light"] {
   --cds-surface-0: #f5f5f3;
   --cds-surface-1: #fcfcfb;
@@ -102,7 +87,6 @@
   --cds-scrim: rgba(0, 0, 0, 0.55);
 }
 
-/* ═══════════════ 令牌映射：外壳与组件只认 --ub-* ═══════════════ */
 .ub-app[data-ub-style="claude"] {
   --cds-dur-fast: 60ms;
   --cds-dur-snap: 120ms;
@@ -114,7 +98,6 @@
   --cds-ease-hover: cubic-bezier(0.16, 1, 0.3, 1);
   --cds-font-serif: ui-serif, Georgia, Cambria, "Times New Roman", "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
 
-  /* 字阶：说明 11 / 12，正文 13 / 14，小标题 15，标题 20 */
   --ub-fs-2xs: calc(var(--ub-u) * 11);
   --ub-fs-xs: calc(var(--ub-u) * 12);
   --ub-fs-sm: calc(var(--ub-u) * 13);
@@ -133,7 +116,6 @@
   --ub-r-panel: 10px;
   --ub-r-composer: 14px;
   --ub-hairline: 1px;
-  /* 分隔线颜色随屏幕密度：1 倍屏 1px 用淡色，高分屏 0.5px 用深一档，看起来同样轻 */
   --ub-divider: var(--cds-alpha-2);
   --ub-divider-soft: var(--cds-alpha-1);
   --ub-row-h: calc(var(--ub-u) * 28);
@@ -177,7 +159,6 @@
   line-height: 1.5;
 }
 
-/* 高分屏发丝线：分隔线 0.5px（卡片外环与输入框仍是 1px 结构线） */
 @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
   .ub-app[data-ub-style="claude"] {
     --ub-hairline: 0.5px;
@@ -186,15 +167,12 @@
   }
 }
 
-/* 触屏：导航行保留足够的点按高度 */
 @media (pointer: coarse) {
   .ub-app[data-ub-style="claude"] {
     --ub-row-h: calc(var(--ub-u) * 34);
   }
 }
 
-/* 平板与窄窗口：侧栏按屏宽收窄（288px 只适合宽屏），页边距随之收紧；
-   iPad 竖屏（约 820px）在 110% 缩放下侧栏约 246px，内容区不被挤成窄条 */
 @media (max-width: 1180px) {
   .ub-app[data-ub-style="claude"] {
     --ub-rail-w: calc(var(--ub-u) * 248);
@@ -220,10 +198,7 @@
   text-wrap: pretty;
 }
 
-/* ═══════════════ 外壳：侧栏 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-rail {
-  /* 收起 / 展开时内容随宽度一起动：文字淡出淡入并被侧栏边缘裁掉，图标靠内边距平移到居中，
-     不再瞬间隐藏或改对齐方式（那两样都不能过渡，内容会先跳完，只剩外框在动）。 */
   --ub-rail-motion: var(--cds-dur-sheet) var(--cds-ease-out);
   overflow: hidden;
   padding: 0 var(--ub-s2) var(--ub-s2);
@@ -255,7 +230,6 @@
   padding: 0;
 }
 
-/* 侧栏里的品牌区随宽度收窄、淡出；收起按钮始终贴右 */
 .ub-app[data-ub-style="claude"] .ub-rail .ub-brand {
   flex: 1 1 auto;
   min-width: 0;
@@ -268,7 +242,6 @@
   flex: 0 0 auto;
 }
 
-/* 品牌图标换陶土底白线；尺寸小，去掉圆柱中间的分层线、线条略收细 */
 .ub-app[data-ub-style="claude"] .ub-brand__mark {
   --ub-mark-line: #ffffff;
   --ub-mark-orbit: rgba(255, 255, 255, 0.92);
@@ -327,7 +300,6 @@
 
 .ub-app[data-ub-style="claude"] .ub-rail__foot-btn i {
   --acu-icon-color: var(--ub-text-3);
-  /* 不让收起后仍占宽的透明文字把图标挤窄（会偏离中心） */
   flex: 0 0 auto;
   width: calc(var(--ub-u) * 18);
   font-size: calc(var(--ub-u) * 13);
@@ -348,9 +320,6 @@
   box-shadow: var(--ub-focus-ring);
 }
 
-/* 侧栏收起：只留图标，页名改悬停提示。
-   图标居中靠左内边距算出来（可过渡）：行宽 = 收起宽度 − 两侧内边距，图标宽 18。
-   文字收起时 100ms 先淡出，展开时等宽度先拉开一段再淡入。 */
 .ub-app[data-ub-style="claude"] .ub-shell.is-rail-collapsed .ub-rail {
   --ub-rail-icon-inset: calc((var(--ub-rail-w-collapsed) - var(--ub-s2) * 2 - var(--ub-u) * 18) / 2);
   flex-basis: var(--ub-rail-w-collapsed);
@@ -358,7 +327,6 @@
 }
 
 .ub-app[data-ub-style="claude"] .ub-shell.is-rail-collapsed .ub-rail__head {
-  /* 品牌区收到 0 宽后只剩间距 s2 + 按钮：左内边距让出这段间距，按钮正好居中 */
   padding: 0 calc((var(--ub-rail-w-collapsed) - var(--ub-control-h-sm)) / 2) 0 calc((var(--ub-rail-w-collapsed) - var(--ub-control-h-sm)) / 2 - var(--ub-s2));
 }
 
@@ -374,7 +342,6 @@
   padding: 0 0 0 var(--ub-rail-icon-inset);
 }
 
-/* ═══════════════ 外壳：导航 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-nav {
   gap: var(--ub-s4);
 }
@@ -388,7 +355,6 @@
   text-transform: uppercase;
 }
 
-/* 侧栏分组标题：收起时高度平滑收到 0，下面的图标跟着平滑上移，而不是整段消失后跳上去 */
 .ub-app[data-ub-style="claude"] .ub-nav--rail .ub-nav__group-title {
   display: block;
   max-height: calc(var(--ub-u) * 24);
@@ -456,7 +422,6 @@
   color: var(--ub-text);
 }
 
-/* 手机目录：平铺卡片 */
 .ub-app[data-ub-style="claude"] .ub-nav--tiles .ub-nav__item {
   gap: var(--ub-s2);
   padding: var(--ub-s3);
@@ -490,7 +455,6 @@
   text-transform: none;
 }
 
-/* ═══════════════ 外壳：标题栏与页首 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-top {
   min-height: var(--ub-titlebar-h);
   height: var(--ub-titlebar-h);
@@ -584,13 +548,11 @@
   }
 }
 
-/* ═══════════════ 页面骨架 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-page {
   gap: var(--ub-s4);
   padding-top: var(--ub-s5);
 }
 
-/* 仪表盘问候语已经留出页首空间，紧随其后的页面不再加上边距 */
 .ub-app[data-ub-style="claude"] .ub-heading + .ub-page {
   padding-top: 0;
 }
@@ -629,7 +591,6 @@
   transform: scale(0.95);
 }
 
-/* 分节：标题在卡片外；卡片用外环投影代替描边 */
 .ub-app[data-ub-style="claude"] .ub-section__head {
   margin: 0 var(--ub-s1) var(--ub-s3);
 }
@@ -642,7 +603,6 @@
   line-height: 1.33;
 }
 
-/* Claude 的设置分节标题不带图标 */
 .ub-app[data-ub-style="claude"] .ub-section__icon {
   display: none;
 }
@@ -697,7 +657,6 @@
   box-shadow: inset 2px 0 0 var(--ub-warn);
 }
 
-/* ═══════════════ 按钮 ═══════════════ */
 .ub-app[data-ub-style="claude"] :is(.ub-btn, .ub-icon-btn) {
   transition: background-color 150ms var(--cds-ease-hover), border-color 150ms ease, color 150ms ease, box-shadow 150ms ease, transform 100ms ease;
 }
@@ -770,7 +729,6 @@
   color: var(--ub-text);
 }
 
-/* 危险按钮：列表与工具栏里用浅红底，悬停才实心；确认对话框里直接实心红 */
 .ub-app[data-ub-style="claude"] .ub-btn--danger {
   background: var(--ub-danger-soft);
   color: var(--ub-danger);
@@ -824,7 +782,6 @@
   background: var(--cds-fill-secondary-hover);
 }
 
-/* ═══════════════ 输入类控件 ═══════════════ */
 .ub-app[data-ub-style="claude"] :is(.ub-field__input, .ub-select__native, .ub-dialog__input, .ub-picker__trigger) {
   height: var(--ub-control-h);
   border: 1px solid var(--cds-alpha-2);
@@ -879,14 +836,12 @@
   font-weight: 500;
 }
 
-/* iOS 内核：输入框字号低于 16px 时聚焦会整页放大 */
 @media (max-width: 760px) {
   .ub-app[data-ub-style="claude"] :is(.ub-field__input, .ub-select__native, .ub-textarea__input, .ub-dialog__input, .ub-cchat__input) {
     font-size: max(16px, var(--ub-fs-md));
   }
 }
 
-/* 分段：全圆角轨道 + 浮起滑块（120ms 咬合） */
 .ub-app[data-ub-style="claude"] .ub-seg {
   gap: 0;
   padding: 2px;
@@ -922,7 +877,6 @@
   box-shadow: var(--ub-focus-ring);
 }
 
-/* 开关 */
 .ub-app[data-ub-style="claude"] .ub-switch {
   width: calc(var(--ub-u) * 36);
   height: calc(var(--ub-u) * 20);
@@ -951,7 +905,6 @@
   transform: translateX(calc(var(--ub-u) * 16));
 }
 
-/* 勾选框 */
 .ub-app[data-ub-style="claude"] .ub-check {
   font-size: var(--ub-fs-md);
 }
@@ -977,7 +930,6 @@
   box-shadow: var(--ub-focus-ring);
 }
 
-/* ═══════════════ 提示、标签、折叠、统计 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-callout {
   gap: var(--ub-s2);
   padding: calc(var(--ub-u) * 10) var(--ub-s3);
@@ -1081,7 +1033,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ═══════════════ 浮层：遮罩 / 抽屉 / 对话框 / 选择面板 / 提示条 ═══════════════ */
 .ub-app[data-ub-style="claude"] :is(.ub-sheet-layer, .ub-dialog-layer, .ub-picker-layer) {
   background: var(--ub-scrim);
 }
@@ -1225,7 +1176,6 @@
   font-size: var(--ub-fs-sm);
 }
 
-/* ═══════════════ 仪表盘 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-health {
   gap: var(--ub-s3);
   padding: calc(var(--ub-u) * 14);
@@ -1257,8 +1207,6 @@
   font-weight: 500;
 }
 
-/* ═══════════════ 续写：会话流 ═══════════════ */
-/* 单闭合边框：会话流与输入框直接放在画布上，不再套一层分节卡片 */
 .ub-app[data-ub-style="claude"] .ub-section__card:has(> .ub-cchat) {
   border: 0;
   background: transparent;
@@ -1295,7 +1243,6 @@
   font-size: var(--ub-fs-sm);
 }
 
-/* 用户消息：中性色气泡 */
 .ub-app[data-ub-style="claude"] .ub-feed__user {
   margin: var(--ub-s2) 0;
   animation: ub-cds-bubble-in 450ms var(--cds-ease-overshoot) both;
@@ -1324,7 +1271,6 @@
   font-size: calc(var(--ub-u) * 10.5);
 }
 
-/* 思考：灰色小字块，不加彩色竖线 */
 .ub-app[data-ub-style="claude"] .ub-feed__thought {
   padding: var(--ub-s1) var(--ub-s2);
   border-left: 0;
@@ -1343,7 +1289,6 @@
   font-size: calc(var(--ub-u) * 11.5);
 }
 
-/* 派工 / 写作等步骤：无边框紧凑行（图标、摘要、展开箭头） */
 .ub-app[data-ub-style="claude"] .ub-feed__card {
   border: 0;
   border-radius: var(--ub-r-control);
@@ -1451,7 +1396,6 @@
   border-radius: var(--ub-r-panel);
 }
 
-/* 输入框：贴在会话流底部，14px 圆角，三档投影（这一块唯一的闭合边框） */
 .ub-app[data-ub-style="claude"] .ub-cchat__composer {
   gap: var(--ub-s2);
   margin: var(--ub-s2) 0 0;
@@ -1492,7 +1436,6 @@
   font-size: var(--ub-fs-2xs);
 }
 
-/* 发送 / 停止：32px 方形图标键（发送 = 陶土色上箭头，停止 = 墨色方块），文字留给读屏 */
 .ub-app[data-ub-style="claude"] .ub-cchat__actions .ub-btn {
   position: relative;
   width: var(--ub-control-h);
@@ -1529,7 +1472,6 @@
   font-size: 0.8em;
 }
 
-/* ═══════════════ 空状态：去掉虚线框，只留弱化文字 ═══════════════ */
 .ub-app[data-ub-style="claude"] :is(.ub-cm__empty, .ub-pte__empty, .ub-segs__empty, .ub-wbe__status:not(.is-error), .ub-vdata__empty, .ub-vai__empty) {
   border: 0;
   border-radius: var(--ub-r-panel);
@@ -1538,10 +1480,8 @@
   font-size: var(--ub-fs-sm);
 }
 
-/* ═══════════════ 数据库编辑器 ═══════════════ */
 .ub-app[data-ub-style="claude"] .ub-viz {
   background: var(--ub-bg);
-  /* 编辑器标题区要放标题与副标题两行，比主界面标题栏高；左侧品牌区与之同高，底线对齐 */
   --ub-viz-head-h: calc(var(--ub-u) * 56);
 }
 
@@ -1735,7 +1675,6 @@
   color: var(--ub-text);
 }
 
-/* 编辑器里的 AI 助手：回复无底色，用户消息中性气泡 */
 .ub-app[data-ub-style="claude"] .ub-vai__turn {
   padding: var(--ub-s2) 0;
   border: 0;
@@ -1768,7 +1707,6 @@
   font-weight: 600;
 }
 
-/* ═══════════════ 动效 ═══════════════ */
 @keyframes ub-cds-fade-up {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }

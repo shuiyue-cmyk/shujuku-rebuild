@@ -1,8 +1,3 @@
-/**
- * tests/integration/settings-migration.test.ts
- * I6 集成测试：设置加载与迁移
- * 验证旧版设置 → profile 迁移的兼容性
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockStore, mockSettings } = vi.hoisted(() => {
@@ -79,7 +74,6 @@ import {
 beforeEach(() => {
   vi.clearAllMocks();
   mockStore._clear();
-  // 重置 globalMeta
   globalMeta_ACU.version = 1;
   globalMeta_ACU.activeIsolationCode = '';
   globalMeta_ACU.isolationCodeList = [];
@@ -139,15 +133,13 @@ describe('I6: 设置加载与迁移', () => {
     it('添加 → 规范化 → 保存 → 重新加载 → 一致', () => {
       addDataIsolationHistory_ACU('code_1');
       addDataIsolationHistory_ACU('code_2');
-      addDataIsolationHistory_ACU('code_1'); // 重复添加，应移到头部
+      addDataIsolationHistory_ACU('code_1');
 
       expect(globalMeta_ACU.isolationCodeList[0]).toBe('code_1');
       expect(globalMeta_ACU.isolationCodeList.filter((x: string) => x === 'code_1').length).toBe(1);
 
-      // 保存
       saveGlobalMeta_ACU();
 
-      // 重新加载
       loadGlobalMeta_ACU();
       expect(globalMeta_ACU.isolationCodeList).toContain('code_1');
       expect(globalMeta_ACU.isolationCodeList).toContain('code_2');
@@ -163,7 +155,6 @@ describe('I6: 设置加载与迁移', () => {
 
   describe('完整迁移链路', () => {
     it('旧版设置 → 创建 Profile → 添加历史 → 保存 → 重新加载 → 一致', () => {
-      // 1. 模拟旧版设置
       const legacySettings = {
         theme: 'dark',
         dataIsolationCode: 'legacy_code',
@@ -171,19 +162,16 @@ describe('I6: 设置加载与迁移', () => {
         dataIsolationEnabled: true,
       };
 
-      // 2. 清洗并写入 Profile
       const sanitized = sanitizeSettingsForProfileSave_ACU(legacySettings);
       sanitized.dataIsolationCode = 'legacy_code';
       writeProfileSettingsToStorage_ACU('legacy_code', sanitized);
 
-      // 3. 迁移隔离历史
       globalMeta_ACU.isolationCodeList = legacySettings.dataIsolationHistory;
       globalMeta_ACU.activeIsolationCode = 'legacy_code';
       normalizeDataIsolationHistory_ACU();
       globalMeta_ACU.migratedLegacySingleStore = true;
       saveGlobalMeta_ACU();
 
-      // 4. 重新加载验证
       loadGlobalMeta_ACU();
       expect(globalMeta_ACU.activeIsolationCode).toBe('legacy_code');
       expect(globalMeta_ACU.isolationCodeList).toContain('legacy_code');
@@ -191,7 +179,7 @@ describe('I6: 设置加载与迁移', () => {
 
       const profileSettings = readProfileSettingsFromStorage_ACU('legacy_code');
       expect(profileSettings.theme).toBe('dark');
-      expect(profileSettings.dataIsolationHistory).toBeUndefined(); // 已清洗
+      expect(profileSettings.dataIsolationHistory).toBeUndefined();
     });
   });
 });

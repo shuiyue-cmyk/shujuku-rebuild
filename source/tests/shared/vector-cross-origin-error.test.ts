@@ -1,7 +1,3 @@
-/**
- * tests/shared/vector-cross-origin-error.test.ts
- * 跨源（CORS）失败识别：向量两个网关共用的分类叶子模块。
- */
 import { describe, expect, it } from 'vitest';
 import {
   isCrossOriginFetchRejection_ACU,

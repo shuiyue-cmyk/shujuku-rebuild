@@ -1,8 +1,4 @@
 
-/**
- * tests/service/worldbook/injection-engine-state.test.ts
- * 世界书注入引擎状态管理 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -215,7 +211,6 @@ beforeEach(() => {
   }));
 });
 
-// ═══ getIsolationPrefix_ACU ═══
 describe('getIsolationPrefix_ACU', () => {
   it('隔离启用且有 code 时返回前缀', () => {
     mockSettings.dataIsolationEnabled = true;
@@ -236,7 +231,6 @@ describe('getIsolationPrefix_ACU', () => {
   });
 });
 
-// ═══ getInjectionTargetLorebook_ACU ═══
 describe('getInjectionTargetLorebook_ACU', () => {
   it('target 为 character 时使用统一 binding resolver 的 primary', async () => {
     mockGetCurrentWorldbookConfig.mockReturnValue({ injectionTarget: 'character' });
@@ -267,7 +261,6 @@ describe('getInjectionTargetLorebook_ACU', () => {
   });
 });
 
-// ═══ resetScriptStateForNewChat_ACU ═══
 describe('resetScriptStateForNewChat_ACU', () => {
 
   it('真实 CHAT_CHANGED 在加载设置后投影当前角色卡的剧情世界书选择（不再强制重置）', async () => {
@@ -355,7 +348,6 @@ describe('resetScriptStateForNewChat_ACU', () => {
   });
 });
 
-// ═══ purgeSheetKeysFromChatHistoryHard_ACU ═══
 describe('purgeSheetKeysFromChatHistoryHard_ACU', () => {
   it('删除指定 sheetKey 的数据', async () => {
     const msg = { is_user: false, someField: 'data' };
@@ -389,7 +381,6 @@ describe('purgeSheetKeysFromChatHistoryHard_ACU', () => {
     mockGetChatArray.mockReturnValue([userMsg, aiMsg]);
     mockPurgeSheetKeysFromMessage.mockReturnValue(true);
     const result = await purgeSheetKeysFromChatHistoryHard_ACU(['sheet_0']);
-    // 只处理 AI 消息
     expect(mockPurgeSheetKeysFromMessage).toHaveBeenCalledTimes(1);
     expect(mockPurgeSheetKeysFromMessage).toHaveBeenCalledWith(aiMsg, ['sheet_0']);
   });
@@ -406,7 +397,6 @@ describe('purgeSheetKeysFromChatHistoryHard_ACU', () => {
     mockGetChatArray.mockReturnValue([{ is_user: false }]);
     mockPurgeSheetKeysFromMessage.mockReturnValue(false);
     await purgeSheetKeysFromChatHistoryHard_ACU(['sheet_0', 'sheet_0', 'sheet_1']);
-    // purgeSheetKeysFromMessage 应该收到去重后的 keys
     const callArgs = mockPurgeSheetKeysFromMessage.mock.calls[0][1];
     expect(new Set(callArgs).size).toBe(callArgs.length);
   });
@@ -426,7 +416,6 @@ describe('purgeSheetKeysFromChatHistoryHard_ACU', () => {
     mockPurgeSheetKeysFromMessage.mockReturnValue(false);
     const result = await purgeSheetKeysFromChatHistoryHard_ACU(['sheet_0']);
     expect(result.changed).toBe(true);
-    // 验证 sheet_0 被删除
     const guide = firstMsg[mockCHAT_SHEET_GUIDE_FIELD];
     expect(guide.tags.tag1.data.sheet_0).toBeUndefined();
     expect(guide.tags.tag1.data.sheet_1).toBeDefined();

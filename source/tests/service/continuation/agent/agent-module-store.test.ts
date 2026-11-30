@@ -68,7 +68,6 @@ describe('Agent 资料快照存储', () => {
     expect(current!.pendingFixes).toEqual([]);
     expect(current!.materialCompletion.state).toBe('legacy_unknown');
     expect(validateAgentModuleSnapshot_ACU({ ...legacy, schemaVersion: AGENT_MODULE_SCHEMA_VERSION_ACU, pendingFixes: '坏掉了' })).toBeNull();
-    // v4 要求结构化缺口字段：旧 5 字段形态在 v4 下非法（fail-closed），v2 下兼容为 transaction_rejected/failed。
     expect(validateAgentModuleSnapshot_ACU({
       ...legacy,
       schemaVersion: AGENT_MODULE_SCHEMA_VERSION_ACU,
@@ -197,14 +196,12 @@ describe('Agent 资料快照存储', () => {
     expect(validated!.chronology[0]).toMatchObject({ id: 'T1', precision: 'approximate', evidenceIndexes: [4, 5], updatedIndex: 5 });
     expect(validated!.revisions.chronology).toBe(2);
 
-    // 字段一旦出现就必须整体合法：坏条目不做静默过滤，而是让读取端回退上一份合法快照。
     expect(validateAgentModuleSnapshot_ACU({ ...base, chronology: '不是数组' })).toBeNull();
     expect(validateAgentModuleSnapshot_ACU({ ...base, chronology: [{ ...entry, precision: '大概' }] })).toBeNull();
     expect(validateAgentModuleSnapshot_ACU({ ...base, chronology: [{ ...entry, evidenceIndexes: [] }] })).toBeNull();
     expect(validateAgentModuleSnapshot_ACU({ ...base, chronology: [{ ...entry, anchor: '' }] })).toBeNull();
     expect(validateAgentModuleSnapshot_ACU({ ...base, chronology: [{ ...entry, retired: true, retiredReason: '' }] })).toBeNull();
 
-    // 读取端行为：末楼快照的 chronology 损坏时回退到更早的合法快照。
     const good = { ...base, settledThroughIndex: 0 };
     const chat: any[] = [
       { mes: 'a', [AGENT_MODULE_FIELD_ACU]: good },
@@ -227,7 +224,6 @@ describe('Agent 资料快照存储', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const snapshot = readAgentModuleSnapshot_ACU(chat);
     warn.mockRestore();
-    // 合法条目保住，坏条目丢弃。
     expect(snapshot.hooks).toHaveLength(1);
     expect(snapshot.chronology.map(item => item.id)).toEqual(['T1']);
     expect(snapshot.storyArc).toEqual([]);
@@ -237,7 +233,6 @@ describe('Agent 资料快照存储', () => {
     expect(diagnostics.candidates[0].problems.join('；')).toContain('storyArc[0]');
     expect(diagnostics.candidates[0].problems.join('；')).toContain('chronology[1]');
 
-    // 有合法快照时诊断记录采用楼层且不标记抢救。
     const chatOk: any[] = [{ mes: 'a', [AGENT_MODULE_FIELD_ACU]: snapshotAt_ACU(0) }];
     readAgentModuleSnapshot_ACU(chatOk);
     expect(readAgentModuleSnapshotDiagnostics_ACU()).toEqual({
@@ -256,14 +251,12 @@ describe('Agent 资料快照存储', () => {
     const saveChat = vi.fn().mockResolvedValue(undefined);
     _set_SillyTavern_API_ACU({ chat, saveChat } as any);
 
-    // 水位只由结算子代理成功交付时显式推进：写盘时快照声明多少就是多少。
     await writeAgentModuleSnapshot_ACU(chat, 1, snapshotAt_ACU(0, { hooks: [hook_ACU('H1') as any] }));
     expect(saveChat).toHaveBeenCalledOnce();
     expect(chat[1][AGENT_MODULE_FIELD_ACU].schemaVersion).toBe(3);
     expect(readAgentModuleSnapshot_ACU(chat).settledThroughIndex).toBe(0);
     expect(readAgentModuleSnapshot_ACU(chat).hooks).toHaveLength(1);
 
-    // 显式声明的水位如实进入折叠；越界声明（超过目标楼层 / 负值）在写入时钳回合法区间。
     await writeAgentModuleSnapshot_ACU(chat, 1, snapshotAt_ACU(1));
     expect(readAgentModuleSnapshot_ACU(chat).settledThroughIndex).toBe(1);
     await writeAgentModuleSnapshot_ACU(chat, 1, snapshotAt_ACU(9));
@@ -374,7 +367,6 @@ describe('Agent 资料热上下文渲染', () => {
     const text = renderAgentChronology_ACU(snapshot);
 
     expect(text.startsWith('当前修订号=3')).toBe(true);
-    // 按结算次序排列后，最新锚是 T2；作废条目不进热上下文但如实标注。
     expect(text).toContain('当前时间锚：入城后的第七天');
     expect(text.indexOf('T1')).toBeLessThan(text.indexOf('[T2]'));
     expect(text).not.toContain('误登记的锚');
@@ -425,7 +417,6 @@ describe('Agent 资料快照落盘修订号复核（用户手动保存防冲）'
     } catch (error) {
       writeError = error;
     } finally {
-      // mockRestore 会清空调用记录：必须在 restore 前快照。
       warnTexts = warn.mock.calls.map(args => args.map(String).join(' '));
       warn.mockRestore();
     }
@@ -434,7 +425,6 @@ describe('Agent 资料快照落盘修订号复核（用户手动保存防冲）'
     expect(warnTexts.some(text => text.includes('放弃本次写入防止整份覆盖'))).toBe(true);
     expect(warnTexts.some(text => text.includes('hooks 楼层=2 写入=1'))).toBe(true);
     expect(saveChat).not.toHaveBeenCalled();
-    // 楼层字段原样保留：用户内容不被旧基准快照整份覆盖。
     expect(chat[1][AGENT_MODULE_FIELD_ACU].hooks[0].id).toBe('用户伏笔');
     expect(chat[1][AGENT_MODULE_FIELD_ACU].revisions.hooks).toBe(2);
   });
@@ -469,7 +459,6 @@ describe('Agent 资料快照落盘修订号复核（用户手动保存防冲）'
     expect(saveChat).toHaveBeenCalledOnce();
     expect(readAgentModuleSnapshot_ACU(chat).hooks[0].id).toBe('H1');
 
-    // 楼层低于写入快照（子代理正常推进修订）同样落盘。
     await writeAgentModuleSnapshot_ACU(chat, 1, snapshotAt_ACU(0, { revisions: { hooks: 2, infoGap: 0, constraints: 0, storyArc: 0, chronology: 0, webRefs: 0 } }));
     expect(saveChat).toHaveBeenCalledTimes(2);
     expect(readAgentModuleSnapshot_ACU(chat).revisions.hooks).toBe(2);
@@ -487,7 +476,6 @@ describe('Agent 资料快照落盘修订号复核（用户手动保存防冲）'
     expect(saveChat).toHaveBeenCalledOnce();
   });
 
-  // 用户编辑期间 Agent 往同一模块写入了新条目时，用陈旧草稿整体替换会把它们抹掉。
   it('R10A-09：带 expectedRevisions 且该模块修订号已推进时拒绝保存，不落盘', async () => {
     const chat: any[] = [{ mes: 'a' }, { mes: 'b', [AGENT_MODULE_FIELD_ACU]: snapshotAt_ACU(0, { revisions: { hooks: 3, infoGap: 1, constraints: 1, storyArc: 1, chronology: 1, webRefs: 1 }, hooks: [hook_ACU('Agent 新增') as any] }) }];
     const saveChat = vi.fn().mockResolvedValue(undefined);
@@ -509,13 +497,6 @@ describe('Agent 资料快照落盘修订号复核（用户手动保存防冲）'
   });
 });
 
-/**
- * 水位对齐 —— 资料补足锚点可以早于物理尾楼（TT 2.3.0 的工具楼尾）时必须先对齐再写。
- *
- * 写入门（writeAgentModuleSnapshot_ACU）把水位钳到 targetIndex，却拿**钳后**水位去校验快照自带的
- * 前缀指纹；主循环已把水位推到工具楼尾时，直接写到最近的 AI 楼会被判「聊天前缀已变化」——
- * 聊天一个字没变，报错还把排障带偏。alignAgentModuleSnapshotToFloor_ACU 负责把水位与指纹一起对齐。
- */
 describe('水位对齐（锚点早于结算水位）', () => {
   it('不对齐会被前缀指纹门以误导性理由拒绝；对齐后写入成功且资料可读回', async () => {
     const chat: any[] = [
@@ -524,14 +505,12 @@ describe('水位对齐（锚点早于结算水位）', () => {
     ];
     _set_SillyTavern_API_ACU({ chat, saveChat: vi.fn().mockResolvedValue(undefined) } as any);
 
-    // 主循环的既有状态：水位推到物理尾楼（工具楼，index 1），并 stamp 了该水位的前缀指纹。
     const settledAtTail = refreshAgentModuleSnapshotChatPrefix_ACU(
       snapshotAt_ACU(1, { hooks: [hook_ACU('H1') as any] }),
       chat,
     );
     expect(settledAtTail.settledPrefixFingerprint).toBeTruthy();
 
-    // 钉住失败面本身：谁把对齐挪走，这条就会红（而不是等到用户资料补足静默失败）。
     await expect(writeAgentModuleSnapshot_ACU(chat, 0, settledAtTail)).rejects.toThrow(/前缀已变化/);
 
     const aligned = alignAgentModuleSnapshotToFloor_ACU(settledAtTail, chat, 0);
@@ -548,10 +527,6 @@ describe('水位对齐（锚点早于结算水位）', () => {
     expect(alignAgentModuleSnapshotToFloor_ACU(snapshot, chat, 3)).toBe(snapshot);
   });
 
-  /**
-   * 钳水位前必须按**原水位**校验旧指纹：否则写入门的指纹比对退化成恒等式，
-   * 前缀守卫的覆盖面会从 0..W 悄悄收窄到 0..承载楼（补足期间改了水位内的正文楼也放过）。
-   */
   it('补足期间 0..W 内的正文楼被改：对齐必须拒，不得重算指纹把失配洗白', () => {
     const chat: any[] = [
       { mes: 'a', is_user: false },
@@ -568,19 +543,11 @@ describe('水位对齐（锚点早于结算水位）', () => {
   });
 });
 
-/**
- * 逐栏提交的「已结算正文楼层」白名单必须与 SQL 事务路径同判据。
- *
- * 整行 writes 路径的证据集用 isAiFloor_ACU（agent-main-loop.ts 的 aiEvidenceIndexes），逐栏提交路径
- * 此前自建 `is_user !== true` ⇒ 同一份意图在两条路上判定相反：TT 2.3.0 的一等工具楼、被 /hide 的
- * 隐藏楼都能被逐栏路径当成伏笔锚点，而整行路径会拒。判据统一走 shared/ai-floor（本库唯一出处）。
- */
 describe('逐栏提交的证据楼白名单（与 SQL 事务路径同判据）', () => {
   function hooksInsert(id: string, plantedIndex: number): string {
     return `INSERT INTO hooks (id, summary, status, importance, planted_index, expected_revision) VALUES ('${id}', '伏笔', 'planted', 'mid', ${plantedIndex}, 0)`;
   }
 
-  /** 每次都用全新聊天：被拒的逐栏提交仍会落一次帧（回执 status 恒 committed），会顶掉后续修订号。 */
   function threeFloorChat(): any[] {
     const chat: any[] = [
       { mes: 'a', is_user: false },
@@ -596,9 +563,6 @@ describe('逐栏提交的证据楼白名单（与 SQL 事务路径同判据）',
     chat[1] = { role: 'tool', name: 'exa_search', is_system: true, is_user: false, mes: '{"result":"x"}', tool_call_id: 'c1' };
     await writeAgentModuleSnapshot_ACU(chat, 2, snapshotAt_ACU(2));
 
-    // 注意：receipt.status 只反映「整批有没有落库」（persist/readback 失败才会是 persist_failed /
-    // readback_failed），逐栏拒绝不影响它；拒绝只体现在 rejected[]，且被拒字段不会进 accepted[]。
-    // 所以断言要看这两个清单，不能看 status。
     const receipt = await commitAgentModuleFieldWrites_ACU({
       chat, targetIndex: 2, role: 'hook-cognition-maintainer', sql: hooksInsert('HF1', 1),
     } as any);
@@ -643,12 +607,6 @@ describe('逐栏提交的证据楼白名单（与 SQL 事务路径同判据）',
   });
 });
 
-/**
- * 用户手动保存与「播种用户要求」同形：读折叠 → 加工 → 直接回写。
- * 折叠水位被 delta 推高之后，若折叠输出的 (水位, 前缀指纹) 不成对，写盘门会以
- * 「资料快照引用的聊天前缀已变化」硬拒——而这是**用户可见**的失败面（报错弹窗、编辑丢失），
- * 聊天其实一个字没变。修在折叠出口后，所有同形路径一起受益，这里锁定用户可见的那一条。
- */
 describe('用户手动保存资料（折叠水位已被 delta 推高）', () => {
   it('不得被前缀指纹门误拒，编辑必须真的落盘', async () => {
     const chat: any[] = [{ mes: 'a', is_user: false }, { mes: 'b', is_user: false }];
@@ -659,7 +617,6 @@ describe('用户手动保存资料（折叠水位已被 delta 推高）', () => 
     const second = snapshotAt_ACU(2, { hooks: [hook_ACU('H1') as any] });
     second.revisions = { ...second.revisions, hooks: 1 };
     await writeAgentModuleSnapshot_ACU(chat, 2, second);
-    // 前置：水位确实已被 delta 推过基线水位（否则本用例测不到东西）
     expect(readAgentModuleSnapshot_ACU(chat).settledThroughIndex).toBe(2);
 
     const saved = await replaceAgentModuleSnapshotByUser_ACU({ hooks: [hook_ACU('USER') as any] }, chat);
@@ -668,15 +625,6 @@ describe('用户手动保存资料（折叠水位已被 delta 推高）', () => 
   });
 });
 
-/**
- * 逐栏提交的**落帧楼层**。
- *
- * 调用方（agent-main-loop 的三处派工）一律传 `chat.length - 1`，而 TT 2.3.0 的物理尾楼可以合法地是
- * 一等工具楼 `{role:'tool', is_system:true}`（tool-calling.js:1058-1089）——它可被用户独立删除、
- * 没有 swipe_id、也不承载剧情正文。逐栏草稿（fieldUpserts）挂在它身上＝用户删掉工具楼就丢草稿。
- * 落帧楼层必须是「≤ targetIndex 的最近 AI 楼」：折叠按楼层序应用 delta，落更早的楼会让新 delta
- * 排在既有 delta 之前被应用。
- */
 describe('逐栏提交的帧落在 AI 楼（工具楼尾）', () => {
   const minimalInsert = (id: string) =>
     `INSERT INTO hooks (id, expected_revision, summary) VALUES ('${id}', 0, '草稿')`;
@@ -693,13 +641,10 @@ describe('逐栏提交的帧落在 AI 楼（工具楼尾）', () => {
       chat, targetIndex: 2, role: 'hook-cognition-maintainer', sql: minimalInsert('HF9'),
     } as any);
 
-    // 回读门必须按「本次规划改写过的楼层」豁免，而不是按调用方给的 targetIndex：
-    // 帧落在 AI 楼（floor 1）而 targetIndex 是工具楼（floor 2）时，旧豁免会把这次合法写入判成 readback_failed。
     expect(receipt.status).toBe('committed');
     expect(receipt.accepted.some((item: { id: string }) => item.id === 'HF9')).toBe(true);
     expect(chat[2][AGENT_MODULE_FIELD_ACU], '工具楼不得承载逐栏 delta').toBeUndefined();
     expect(chat[1][AGENT_MODULE_FIELD_ACU]?.deltas?.some((delta: any) => delta.fieldUpserts)).toBe(true);
-    // 草稿仍读得回来（落点变了，内容不能丢）
     expect(readAgentModuleFieldSnapshot_ACU(chat).records.hooks?.HF9?.fields.summary.value).toBe('草稿');
   });
 
@@ -718,11 +663,6 @@ describe('逐栏提交的帧落在 AI 楼（工具楼尾）', () => {
     expect(chat[1][AGENT_MODULE_FIELD_ACU], '工具楼不得承载帧').toBeUndefined();
   });
 
-  /**
-   * 落点改成 AI 楼之后，折叠顺序（楼层正序）会让「更晚楼层上的遗留帧」覆盖新写入。
-   * 逐栏路径不折叠、无处吸收遗留内容，所以必须先拒一次并说清原因——整条快照写入每轮结算都会跑，
-   * 会把遗留帧吸收进全量基线并摘掉，阻塞窗口只有一轮。
-   */
   it('非 AI 楼上有遗留帧时逐栏提交先拒一次，理由可区分，且不去搅动遗留帧', async () => {
     const chat: any[] = [
       { mes: 'AI 正文', is_user: false },
@@ -746,10 +686,6 @@ describe('逐栏提交的帧落在 AI 楼（工具楼尾）', () => {
   });
 });
 
-/**
- * 用户手动保存资料：没有任何 AI 楼可承载时必须报错，不能弹「已保存」——
- * 那正是本函数自己写下的纪律（「对用户编辑是数据丢失——用户会以为自己保存成功了」）。
- */
 describe('用户手动保存资料的落点门', () => {
   it('聊天里没有 AI 楼时直接拒绝，不谎报已保存', async () => {
     const chat: any[] = [
@@ -765,10 +701,6 @@ describe('用户手动保存资料的落点门', () => {
   });
 });
 
-/**
- * 逐栏写齐的记录必须提升为正式领域条目（走整行事务同一套校验与修订号推进），
- * 否则 $HOOKS_LEDGER 等读口与下游结算永远看不到逐栏结果。
- */
 describe('逐栏写齐的记录提升为正式领域条目', () => {
   function twoFloorChat(): any[] {
     const chat: any[] = [{ mes: 'a', is_user: false }];

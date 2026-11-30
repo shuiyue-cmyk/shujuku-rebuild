@@ -1,7 +1,3 @@
-/**
- * 缓存仅复用信封校验结论。读出的对象可由各调用方独立修改。
- * 字段或首楼对象被替换时必须重新校验；派生校验负责清理 inferred 标记。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -92,8 +88,6 @@ describe('P1-l 信封深校验记忆化：read 漏斗', () => {
   });
 
   it('派生那一遍深校验有真实副作用（洗掉 inferred 标记），不得当成冗余删掉', () => {
-    // 大纲校验对缺失的软字段补默认并打 inferred 标记；对已补齐的对象再校验一次不会重新打标。
-    // read 漏斗正是靠第二遍把 inferred 洗掉，所以记忆化只覆盖 readRawEnvelope 这一遍。
     const envelope = buildRunningEnvelope();
     const once = validateContinuationEnvelope_ACU(envelope);
     const turns = (once.activeTask as any).stages[0].revisions[0].outline.nodes[0].turns as Array<{ inferred?: string[] }>;
@@ -101,7 +95,6 @@ describe('P1-l 信封深校验记忆化：read 漏斗', () => {
     const twice = validateContinuationEnvelope_ACU(once);
     const twiceTurns = (twice.activeTask as any).stages[0].revisions[0].outline.nodes[0].turns as Array<{ inferred?: string[] }>;
     expect(twiceTurns[0].inferred).toBeUndefined();
-    // 记忆化不得把这份差异吞掉：read() 与朴素两遍校验的输出必须逐字段相等。
     const { store } = mountStore(envelope);
     const readTurns = ((store.read()!.activeTask as any).stages[0].revisions[0].outline.nodes[0].turns) as Array<{ inferred?: string[] }>;
     expect(readTurns[0].inferred).toBeUndefined();
@@ -132,7 +125,6 @@ describe('P1-l 信封深校验记忆化：read 漏斗', () => {
     (next.activeTask as any).originInstruction = '改写后的要求';
     await store.replaceAtomically(next);
     expect(chat[0][CONTINUATION_FIRST_FLOOR_FIELD_ACU]).not.toBe(next);
-    // 读到的必须是新值，而不是记忆化里的旧结论（失效与否由值断言证明，不数校验次数）。
     expect((store.readPersisted()!.activeTask as any).originInstruction).toBe('改写后的要求');
   });
 

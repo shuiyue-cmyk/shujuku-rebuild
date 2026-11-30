@@ -47,17 +47,11 @@ export interface AgentSkillifyCursor_ACU {
 }
 
 export interface AgentSkillifyRunResult_ACU {
-  /** 语义保持不变：本批实际处理的条目数，既有调用方仍按它读数。 */
   totalCandidates: number;
-  /** 当前待处理范围（已排除跳过项）的匹配总数，用于「本批 x / 共 y」这类进度展示。 */
   totalMatched: number;
-  /** 本批被选中处理的数量。 */
   selectedForRun: number;
-  /** 匹配总数中还没处理的数量。 */
   remaining: number;
-  /** 是否因为批量上限而截断；true 表示还有下一批可跑。 */
   truncated: boolean;
-  /** 下一批的续跑游标；本批最后一条处理项的位置，按稳定候选序列向后偏移一位续读。 */
   nextCursor?: AgentSkillifyCursor_ACU;
   updated: number;
   skipped: number;
@@ -94,7 +88,6 @@ export interface AgentSkillifyOptions_ACU {
   maxConcurrency?: number;
   maxAiRetries?: number;
   cursor?: AgentSkillifyCursor_ACU;
-  /** 中止信号：透传到 AI 调用，使在途 skill 化请求可被停止中断（此前只读 (options as any).signal，恒 undefined → 中止分支不可达）。 */
   signal?: AbortSignal | null;
   onProgress?: (event: AgentSkillifyProgressEvent_ACU) => void;
 }
@@ -170,8 +163,6 @@ function buildEntrySummary_ACU(
     content,
     keys: getWorldbookEntryKeywordsForSkillify_ACU(entry),
     existingSkillMeta,
-    // tk 一律由本地统计器在选中成批后回填（见 hydrateSkillifyCandidateTokens_ACU）：
-    // 让 AI 输出 tk 只会得到凭空放大的数字，而且它还得先读完整正文才能估，两头都不划算。
     tk: 0,
   };
 }
@@ -223,7 +214,6 @@ function extractJsonObjectText_ACU(text: string): string | null {
 }
 
 
-/** 只取 description / triggerWhen 两个字段；AI 若擅自吐 tk 字段一律丢弃，tk 由本地统计器决定。 */
 export function parseAgentSkillifyResponse_ACU(responseText: string): Pick<WorldbookSkillMeta_ACU, 'description' | 'triggerWhen'> | null {
   const jsonText = extractJsonObjectText_ACU(responseText);
   if (!jsonText) return null;
@@ -264,7 +254,6 @@ async function skillifySingleEntry_ACU(
   let meta: Pick<WorldbookSkillMeta_ACU, 'description' | 'triggerWhen'> | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let retryable = true;
-    // AI 调用异常只作为该条目的失败原因参与重试，不允许穿透 runWithConcurrency 拖垮整批 skillify。
     try {
       const response = await callAIWithPreset_ACU(messages, presetName, undefined, options?.signal ?? null, { needsJsonFormat: true, sessionNamespace: 'agent-skillify' });
       if (!response) {
@@ -275,15 +264,12 @@ async function skillifySingleEntry_ACU(
         lastReason = 'AI 返回不是有效 Skill JSON';
       }
     } catch (error) {
-      // 与 agent-decision-engine 同约定，Abort 先行：用户「停止」触发的 Abort 直接以
-      // aborted 码终止整批，不当成普通失败 break→failed，更不重试。
       if (options?.signal?.aborted || (error as any)?.name === 'AbortError') {
         throw new Error(`agent_skillify_entry_aborted:${summary.bookName}:${String(summary.uid)}`);
       }
       lastReason = `AI 调用异常：${error instanceof Error ? error.message : String(error)}`;
       retryable = isRetryableAiRequestError_ACU(error);
     }
-    // 401/403/4xx 这类配置性失败重试多少次结果都一样，直接跳出，把剩余尝试次数留给真能恢复的瞬时失败。
     if (!retryable) break;
     if (attempt < maxAttempts) {
       options.onProgress?.({
@@ -305,7 +291,6 @@ async function skillifySingleEntry_ACU(
   if (!meta) return { status: 'failed', bookName: summary.bookName, uid: summary.uid, reason: lastReason };
 
   options.onProgress?.({ phase: 'saving', current: progressState?.current ?? 0, total: progressState?.total ?? 0, updated: progressState?.updated ?? 0, skipped: progressState?.skipped ?? 0, failed: progressState?.failed ?? 0, bookName: summary.bookName, uid: summary.uid, maxAttempts });
-  // tk 用本地统计值覆盖：AI 不参与计数，落库的 tk 永远等于宿主分词器（或字符估算）算出来的数。
   const savedMeta = { ...meta, tk: summary.tk };
   const saveResult = await saveWorldbookEntrySkillMeta_ACU(summary.bookName, summary.uid, savedMeta, 'agent-skillify');
   if (!saveResult.updated && saveResult.reason && saveResult.reason !== '世界书 Skill 元数据未变化') {
@@ -326,9 +311,6 @@ async function runWithConcurrency_ACU<T, R>(
 ): Promise<R[]> {
   const results: R[] = [];
   let cursor = 0;
-  // aborted 哨兵收口：任一 worker 捕获 agent_skillify_entry_aborted 哨兵后置共享标志，
-  // 其余 worker 在循环头发现标志即抛同一哨兵收尾，避免用户「停止」后兄弟 worker 继续消费剩余条目。
-  // 普通失败不置标志，保持既有并发语义。
   let abortedSentinel: unknown = null;
   const workerCount = Math.max(1, Math.min(concurrency, items.length || 1));
   await Promise.all(Array.from({ length: workerCount }, async () => {
@@ -396,10 +378,6 @@ function normalizeSelectedSkillifyEntryKeys_ACU(
   return new Set(keys);
 }
 
-/**
- * 候选序列的稳定排序：数字 uid 按数值序，其余按字符串序，同值再按原始出现顺序。
- * 游标分批要求「同一批数据多次排出来的顺序完全一致」，否则 nextCursor 指向的下一条会漂移。
- */
 function compareSkillifyCandidates_ACU(
   left: { summary: AgentSkillifyWorldbookEntrySummary_ACU; index: number },
   right: { summary: AgentSkillifyWorldbookEntrySummary_ACU; index: number },
@@ -412,7 +390,6 @@ function compareSkillifyCandidates_ACU(
   return String(leftUid).localeCompare(String(rightUid)) || left.index - right.index;
 }
 
-/** 本批处理量：调用方显式给的 maxEntries 优先，否则回落到 Agent 上下文设置里的 skillifyMaxEntries。 */
 function resolveSkillifyBatchSize_ACU(options: AgentSkillifyOptions_ACU, control: AgentWorldbookControl_ACU): number {
   const configured = Number(options.maxEntries);
   if (Number.isFinite(configured) && configured > 0) return Math.max(1, Math.trunc(configured));
@@ -442,8 +419,6 @@ async function collectWorldbookSkillifyBatch_ACU(
     candidatesByBook.set(bookName, candidates);
   }
 
-  // 多本世界书按「轮转取一条」合并，而不是首本取完再取次本：
-  // 否则排在后面的世界书在限量批次里永远轮不到，游标推进多少批都吃不到它。
   const allCandidates: AgentSkillifyWorldbookEntrySummary_ACU[] = [];
   for (let round = 0; ; round++) {
     let added = false;
@@ -465,8 +440,6 @@ async function collectWorldbookSkillifyBatch_ACU(
     cursorStart = cursorIndex + 1;
   }
 
-  // 跳过项（已有 Skill 元数据且未开覆盖）在选批之前就剔掉：
-  // 它们不消耗 AI 调用，若还占批次名额，每批都会退化成「若干跳过 + 少量真处理」。
   const allPendingCandidates = allCandidates.slice(cursorStart).filter(candidate => !shouldSkipSkillifyEntry_ACU(candidate, options));
   const selectedCandidates = allPendingCandidates.slice(0, resolveSkillifyBatchSize_ACU(options, control));
   const remaining = allPendingCandidates.length - selectedCandidates.length;
@@ -482,7 +455,6 @@ async function collectWorldbookSkillifyBatch_ACU(
   };
 }
 
-/** 只对最终入选本批的条目算 tk：全量候选可能上千条，逐条走宿主分词器会把一次点击拖成几十秒卡顿。 */
 async function hydrateSkillifyCandidateTokens_ACU(
   candidates: AgentSkillifyWorldbookEntrySummary_ACU[],
 ): Promise<AgentSkillifyWorldbookEntrySummary_ACU[]> {

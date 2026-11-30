@@ -1,9 +1,3 @@
-/**
- * useDataManagement — 数据管理页业务流编排
- *
- * v2 页面只依赖本 composable；旧 settings / chat / worldbook / template service
- * 调用集中在这里，避免 Vue 组件跨进旧 presentation 层。
- */
 import { computed, reactive, ref } from 'vue';
 import { logError_ACU } from '../../shared/utils';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
@@ -234,9 +228,7 @@ export function useDataManagement() {
     return '全部 AI 楼层';
   });
 
-  /** 手动删除的可选表：勾选后只删这些表的数据（含 checkpoint 中的该表），其它表不动。 */
   const deleteSheetKeys = ref<string[]>([]);
-  /** 运行时当前表清单（按 orderNo 排序），供「限定表格」勾选列表使用。 */
   const deletableSheetOptions = ref<Array<{ sheetKey: string; name: string }>>([]);
   const hasDeleteSheetSelection = computed(() => deleteSheetKeys.value.length > 0);
   const selectedDeleteSheetNames = computed(() =>
@@ -277,7 +269,6 @@ export function useDataManagement() {
     retainRecentLayers.value = normalizeRetainRecentLayers(settings_ACU.retainRecentLayers ?? 100);
     aiMessageCount.value = getAiMessageCount();
     mixedStorageDecision.value = getActiveMixedStorageDecisionSummary_ACU();
-    // 聊天/模板切换后运行时表集合可能变化：剔除已不存在的勾选，避免删到看不见的 key。
     deletableSheetOptions.value = collectDeletableSheetOptions();
     const available = new Set(deletableSheetOptions.value.map(option => option.sheetKey));
     deleteSheetKeys.value = deleteSheetKeys.value.filter(sheetKey => available.has(sheetKey));
@@ -456,7 +447,6 @@ export function useDataManagement() {
     }
   }
 
-  /** 危险操作在弹确认框前冻结所属聊天，确认后由执行函数核对。 */
   function captureActionScope(): ChatActionScope_ACU {
     return captureChatActionScope_ACU();
   }
@@ -532,7 +522,6 @@ export function useDataManagement() {
 
     busyAction.value = 'reset-defaults';
     let resetSnapshot: ResetTransactionSnapshot_ACU | null = null;
-    // 每一步都现读「当前聊天」；中途切了聊天就停下，后半程不能落到新聊天。
     const runScope = scope ?? captureActionScope();
     let chatSwitchedMidway = false;
     const assertSameChat = () => {
@@ -547,7 +536,6 @@ export function useDataManagement() {
       if (cleanup.restoreTemplateAndPrompts && !snapshot?.templateStr) throw new Error('无法解析默认模板。');
 
       if (cleanup.restoreTemplateAndPrompts) {
-        // 委托 service 写入默认提示词（save: false，由下方统一 saveSettings_ACU 原子落盘）
         const promptReset = resetAllPromptsToDefault_ACU(undefined, { save: false });
         if (!promptReset.ok) {
           throw new Error(promptReset.message || '恢复默认提示词失败。');
@@ -636,23 +624,14 @@ export function useDataManagement() {
     }
   }
 
-  /**
-   * 预判当前范围输入会走哪条删除路径，供页面生成确认文案。
-   * 与服务层 deleteLocalDataWithScope_ACU 使用同一判定函数，不重复实现规则。
-   */
   function resolveDeletionPath(mode: 'current' | 'all'): 'purge' | 'range' {
     if (mode !== 'all') return 'range';
-    // 按表删除永不硬清空：其它表与聊天级 guide/scope 必须保留。
     if (hasDeleteSheetSelection.value) return 'range';
     const start = normalizeFloorValue(deleteRange.startFloor);
     const end = normalizeFloorValue(deleteRange.endFloor);
     return isFullRangeDeletionRequest_ACU(start, end, getAiMessageCount()) ? 'purge' : 'range';
   }
 
-  /**
-   * frozen：页面在确认框弹出前冻结的删除路径与所属聊天。路径必须用确认时的值交给服务层核对
-   * （此刻重算会与服务层同一时刻得出同一结论，「确认期间范围变化」守卫就失效了）。
-   */
   async function deleteLocalData(
     mode: 'current' | 'all',
     frozen: { expectedPath?: 'purge' | 'range'; scope?: ChatActionScope_ACU } = {},
@@ -670,7 +649,6 @@ export function useDataManagement() {
       settings_ACU.deleteEndFloor = end;
       saveSettings_ACU();
 
-      // 只在选表时传第 5 参：整楼层删除的调用形态保持不变。
       const outcome = sheetKeys
         ? await deleteLocalDataWithScope_ACU(mode, start, end, expectedPath, sheetKeys)
         : await deleteLocalDataWithScope_ACU(mode, start, end, expectedPath);
@@ -681,7 +659,6 @@ export function useDataManagement() {
         return;
       }
       if (outcome.path === 'purge') {
-        // 收尾刷新必须 await，忙碌态等刷新完成才解除，刷新异常才能被提示
         await applyPurgeOutcome(outcome.result);
         return;
       }
@@ -719,20 +696,6 @@ export function useDataManagement() {
     }
   }
 
-  /**
-   * 应用硬清空（purge）结果到 UI（C 方案接线 purge 的收尾）。
-   *
-   * 与 applyRangeDeletionOutcome 的收尾差异：
-   * - 不调用 loadOrCreateJsonTableFromChatHistory_ACU / reloadStorageProvider：
-   *   purgeCurrentChatDatabaseState_ACU 内部已在严格保存后回落为当前全局模板的
-   *   header-only 空结构（S1-1，pristine：不写 frame，首次填表才建根），此处只需刷新展示。
-   * - 不调用 cleanupWorldbookEntriesAfterDataDeletion_ACU（C3）：purge 内部已做
-   *   cleanupDatabaseGeneratedWorldbookEntries_ACU，结果进入 result.cleanupWarnings。
-   * - 调用 refreshMergedDataAndNotify_ACU 让各面板显示回落后的模板空结构（S1-1 语义下
-   *   "从模板重建空结构"是期望行为，不再是需要防御的重新物化）。
-   * - 表格页面（FormFill/Dashboard）的显示由 getCurrentTableDisplayData_ACU 纯读取回退到
-   *   当前全局模板（stripSeedRows），页面 mount/既有 refresh tick 即可展示，无需重新物化 runtime。
-   */
   async function applyPurgeOutcome(result: { saved: boolean; clearedMessageCount: number; removedMetadata: string[]; cleanupWarnings?: string[]; error?: string }): Promise<void> {
     if (!result.saved) {
       message.value = null;

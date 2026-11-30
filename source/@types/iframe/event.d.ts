@@ -1,190 +1,45 @@
-/* eslint-disable @typescript-eslint/no-unsafe-function-type */
-/**
- * 事件可以是
- * - `iframe_events` 中的 iframe 事件
- * - `tavern_events` 中的酒馆事件
- * - 自定义的字符串事件
- */
 type EventType = IframeEventType | TavernEventType | string;
 
 type EventOnReturn = {
-  /** 取消监听 */
   stop: () => void;
 };
 
-/**
- * 让 `listener` 监听 `event_type`, 当事件发生时自动运行 `listener`;
- * 如果 `listener` 已经在监听 `event_type`, 则调用本函数不会有任何效果.
- *
- * 当 `eventOn` 所在的前端界面/脚本关闭时, 监听将会自动卸载.
- *
- * @param event_type 要监听的事件
- * @param listener 要注册的函数
- *
- * @example
- * function hello() { alert("hello"); }
- * eventOn(要监听的事件, hello);
- *
- * @example
- * // 监听消息接收并弹出 `'hello'`
- * eventOn(tavern_events.MESSAGE_RECEIVED, () => alert('hello'));
- *
- * @example
- * // 消息被修改时监听是哪一条消息被修改
- * // 酒馆事件 tavern_events.MESSAGE_UPDATED 会传递被更新的楼层 id
- * eventOn(tavern_events.MESSAGE_UPDATED, message_id => {
- *   alert(`你刚刚更新了第 ${message_id} 条聊天消息对吧😡`);
- * });
- *
- * @returns 后续操作
- *   - `stop`: 取消这个监听
- */
 declare function eventOn<T extends EventType>(event_type: T, listener: ListenerType[T]): EventOnReturn;
 
-/** @deprecated 请使用 `eventOn(getButtonEvent('按钮名称'), 函数)` 代替 */
 declare function eventOnButton<T extends EventType>(event_type: T, listener: ListenerType[T]): void;
 
-/**
- * 让 `listener` 监听 `event_type`, 当事件发生时自动在最后运行 `listener`;
- * 如果 `listener` 已经在监听 `event_type`, 则调用本函数会将 `listener` 调整为最后运行.
- *
- * 当 `eventMakeLast` 所在的前端界面/脚本关闭时, 监听将会自动卸载.
- *
- * @param event_type 要监听的事件
- * @param listener 要注册/调整到最后运行的函数
- *
- * @example
- * eventMakeLast(要监听的事件, 要注册的函数);
- *
- * @returns 后续操作
- *   - `stop`: 取消这个监听
- */
 declare function eventMakeLast<T extends EventType>(event_type: T, listener: ListenerType[T]): EventOnReturn;
 
-/**
- * 让 `listener` 监听 `event_type`, 当事件发生时自动在最先运行 `listener`;
- * 如果 `listener` 已经在监听 `event_type`, 则调用本函数会将 `listener` 调整为最先运行.
- *
- * 当 `eventMakeFirst` 所在的前端界面/脚本关闭时, 监听将会自动卸载.
- *
- * @param event_type 要监听的事件
- * @param listener 要注册/调整为最先运行的函数
- *
- * @example
- * eventMakeFirst(要监听的事件, 要注册的函数);
- *
- * @returns 后续操作
- *   - `stop`: 取消这个监听
- */
 declare function eventMakeFirst<T extends EventType>(event_type: T, listener: ListenerType[T]): EventOnReturn;
 
-/**
- * 让 `listener` 仅监听下一次 `event_type`, 当该次事件发生时运行 `listener`, 此后取消监听;
- * 如果 `listener` 已经在监听 `event_type`, 则调用本函数不会有任何效果.
- *
- * 当 `eventOnce` 所在的前端界面/脚本关闭时, 监听将会自动卸载.
- *
- * @param event_type 要监听的事件
- * @param listener 要注册的函数
- *
- * @example
- * eventOnce(要监听的事件, 要注册的函数);
- *
- * @returns 后续操作
- *   - `stop`: 取消这个监听
- */
 declare function eventOnce<T extends EventType>(event_type: T, listener: ListenerType[T]): EventOnReturn;
 
-/**
- * 发送 `event_type` 事件, 同时可以发送一些数据 `data`.
- *
- * 所有正在监听 `event_type` 消息频道的都会收到该消息并接收到 `data`.
- *
- * @param event_type 要发送的事件
- * @param data 要随着事件发送的数据
- *
- * @example
- * // 发送 "角色阶段更新完成" 事件, 所有监听该事件的 `listener` 都会被运行
- * eventEmit("角色阶段更新完成");
- *
- * @example
- * // 发送 "存档" 事件, 并等待所有 `listener` (也许是负责存档的函数) 执行完毕后才继续
- * await eventEmit("存档");
- *
- * @example
- * // 发送时携带数据 ["你好", 0]
- * eventEmit("事件", "你好", 0);
- */
 declare function eventEmit<T extends EventType>(event_type: T, ...data: Parameters<ListenerType[T]>): Promise<void>;
 
-/**
- * 携带 `data` 而发送 `event_type` 事件并等待事件处理结束.
- *
- * @param event_type 要发送的事件
- * @param data 要随着事件发送的数据
- */
 declare function eventEmitAndWait<T extends EventType>(event_type: T, ...data: Parameters<ListenerType[T]>): void;
 
-/**
- * 让 `listener` 取消对 `event_type` 的监听; 如果 `listener` 没有监听 `event_type`, 则调用本函数不会有任何效果.
- *
- * 前端界面/脚本关闭时会自动卸载所有的事件监听, 你不必手动调用 `eventRemoveListener` 来移除.
- *
- * @param event_type 要监听的事件
- * @param listener 要取消注册的函数
- *
- * @example
- * eventRemoveListener(要监听的事件, 要取消注册的函数);
- */
 declare function eventRemoveListener<T extends EventType>(event_type: T, listener: ListenerType[T]): void;
 
-/**
- * 取消本 iframe 中对 `event_type` 的所有监听
- *
- * 前端界面/脚本关闭时会自动卸载所有的事件监听, 你不必手动调用 `eventClearEvent` 来移除.
- *
- * @param event_type 要取消监听的事件
- */
 declare function eventClearEvent(event_type: EventType): void;
 
-/**
- * 取消本 iframe 中 `listener` 的的所有监听
- *
- * 前端界面/脚本关闭时会自动卸载所有的事件监听, 你不必手动调用 `eventClearListener` 来移除.
- *
- * @param listener 要取消注册的函数
- */
 declare function eventClearListener(listener: Function): void;
 
-/**
- * 取消本 iframe 中对所有事件的所有监听
- *
- * 前端界面/脚本关闭时会自动卸载所有的事件监听, 你不必手动调用 `eventClearAll` 来移除.
- */
 declare function eventClearAll(): void;
 
-//------------------------------------------------------------------------------------------------------------------------
-// 以下是可用的事件, 你可以发送和监听它们
 
 type IframeEventType = (typeof iframe_events)[keyof typeof iframe_events];
 
-// iframe 事件
 declare const iframe_events: {
   MESSAGE_IFRAME_RENDER_STARTED: 'message_iframe_render_started';
   MESSAGE_IFRAME_RENDER_ENDED: 'message_iframe_render_ended';
-  /** `generate` 函数开始生成 */
   GENERATION_STARTED: 'js_generation_started';
-  /** 启用流式传输的 `generate` 函数传输当前完整文本: "这是", "这是一条", "这是一条流式传输" */
   STREAM_TOKEN_RECEIVED_FULLY: 'js_stream_token_received_fully';
-  /** 启用流式传输的 `generate` 函数传输当前增量文本: "这是", "一条", "流式传输" */
   STREAM_TOKEN_RECEIVED_INCREMENTALLY: 'js_stream_token_received_incrementally';
-  /** `generate` 函数完成生成 */
   GENERATION_ENDED: 'js_generation_ended';
 };
 
 type TavernEventType = (typeof tavern_events)[keyof typeof tavern_events];
 
-// 酒馆事件. **不建议自己发送酒馆事件, 因为你并不清楚它需要发送什么数据**
 declare const tavern_events: {
   APP_READY: 'app_ready';
   EXTRAS_CONNECTED: 'extras_connected';
@@ -197,7 +52,6 @@ declare const tavern_events: {
   MESSAGE_FILE_EMBEDDED: 'message_file_embedded';
   MESSAGE_REASONING_EDITED: 'message_reasoning_edited';
   MESSAGE_REASONING_DELETED: 'message_reasoning_deleted';
-  /** since SillyTavern v1.13.5 */
   MESSAGE_SWIPE_DELETED: 'message_swipe_deleted';
   MORE_MESSAGES_LOADED: 'more_messages_loaded';
   IMPERSONATE_READY: 'impersonate_ready';
@@ -222,7 +76,6 @@ declare const tavern_events: {
   OAI_PRESET_IMPORT_READY: 'oai_preset_import_ready';
   WORLDINFO_SETTINGS_UPDATED: 'worldinfo_settings_updated';
   WORLDINFO_UPDATED: 'worldinfo_updated';
-  /** since SillyTavern v1.13.5 */
   CHARACTER_EDITOR_OPENED: 'character_editor_opened';
   CHARACTER_EDITED: 'character_edited';
   CHARACTER_PAGE_LOADED: 'character_page_loaded';
@@ -264,14 +117,11 @@ declare const tavern_events: {
   SECRET_EDITED: 'secret_edited';
   PRESET_CHANGED: 'preset_changed';
   PRESET_DELETED: 'preset_deleted';
-  /** since SillyTavern v1.13.5 */
   PRESET_RENAMED: 'preset_renamed';
-  /** since SillyTavern v1.13.5 */
   PRESET_RENAMED_BEFORE: 'preset_renamed_before';
   MAIN_API_CHANGED: 'main_api_changed';
   WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded';
   WORLDINFO_SCAN_DONE: 'worldinfo_scan_done';
-  /** since SillyTavern v1.14.0 */
   MEDIA_ATTACHMENT_DELETED: 'media_attachment_deleted';
 };
 
@@ -393,7 +243,6 @@ interface ListenerType {
   [tavern_events.CHAT_CREATED]: () => void;
   [tavern_events.GENERATE_BEFORE_COMBINE_PROMPTS]: () => void;
   [tavern_events.GENERATE_AFTER_COMBINE_PROMPTS]: (result: { prompt: string; dryRun: boolean }) => void;
-  /** dry_run 只在 SillyTavern 1.13.15 及以后有 */
   [tavern_events.GENERATE_AFTER_DATA]: (
     generate_data: {
       prompt: SillyTavern.SendingMessage[];

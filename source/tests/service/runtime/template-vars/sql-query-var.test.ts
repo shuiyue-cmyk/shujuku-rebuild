@@ -1,34 +1,20 @@
-/**
- * tests/service/runtime/template-vars/sql-query-var.test.ts
- * ORM 查询构建器 + 值替换 + 条件求值 单元测试
- *
- * 策略：用真实 SqliteEngine 作为后端，mock getStorageProvider 返回一个
- * 包装了真实引擎的 provider，这样 ORM 查询能真正执行 SQL。
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { SqliteEngine } from '../../../../src/data/sqlite/sqlite-engine';
 
-// ═══════════════════════════════════════════════════════════════
-// Mock 设置（必须在 import 被测模块之前）
-// ═══════════════════════════════════════════════════════════════
 
-// mock log 函数
 vi.mock('../../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
   logError_ACU: vi.fn(),
 }));
 
-// 真实引擎实例（在 mock 中使用）
 let _engine: SqliteEngine;
 
-// mock storage-mode
 vi.mock('../../../../src/service/table/storage-mode', () => ({
   isSqliteMode: vi.fn(() => true),
   getCurrentStorageMode: vi.fn(() => 'sqlite'),
 }));
 
-// mock table-storage-strategy
 vi.mock('../../../../src/service/table/table-storage-strategy', () => ({
   isStorageRuntimeReadyForSyncRead_ACU: vi.fn(() => true),
   getStorageRuntimeHealth_ACU: vi.fn(() => ({
@@ -55,7 +41,6 @@ vi.mock('../../../../src/service/table/table-storage-strategy', () => ({
   })),
 }));
 
-// mock name-mapper（使用真实 NameMapper 但通过 mock 控制全局实例）
 import { NameMapper } from '../../../../src/service/runtime/template-vars/name-mapper';
 
 const INVENTORY_DDL = `CREATE TABLE inventory ( -- 背包物品表
@@ -79,8 +64,6 @@ const INVESTIGATOR_DDL = `CREATE TABLE diaochayuanjuesekabiao ( -- 调查员角�
   name TEXT -- 姓名
 );`;
 
-// DDL 原始名、sheet key、uid 与显示名均不同，故意不在 DDL 首行添加显示名注释。
-// 旧 NameMapper 无法识别该表，只有运行时共享 resolver 能安全绑定到 zabiao。
 const MISC_DDL = `CREATE TABLE legacy_misc (
   row_id INTEGER PRIMARY KEY, -- 行号
   old_title TEXT, -- 名称
@@ -113,7 +96,6 @@ vi.mock('../../../../src/service/runtime/template-vars/name-mapper', async (impo
   };
 });
 
-// 现在 import 被测模块
 import {
   TableQueryBuilder,
   evaluateOrmExpression,
@@ -126,9 +108,6 @@ import { _set_currentJsonTableData_ACU } from '../../../../src/service/runtime/s
 import { renderAgentReadOnlyQueryTemplates_ACU } from '../../../../src/service/runtime/template-vars/agent-read-only-template-render';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../../src/shared/utils';
 
-// ═══════════════════════════════════════════════════════════════
-// 测试套件
-// ═══════════════════════════════════════════════════════════════
 describe('sql-query-var', () => {
   beforeEach(() => {
     vi.mocked(logWarn_ACU).mockClear();
@@ -142,17 +121,14 @@ describe('sql-query-var', () => {
   });
 
   beforeAll(async () => {
-    // 初始化真实引擎
     _engine = new SqliteEngine();
     await _engine.init();
 
-    // 建表
     _engine.run(INVENTORY_DDL);
     _engine.run(CHARACTERS_DDL);
     _engine.run(INVESTIGATOR_DDL);
     _engine.run("INSERT INTO diaochayuanjuesekabiao VALUES (1, '65', '70', '阿卡姆');");
 
-    // 灌入测试数据
     _engine.runBatch([
       "INSERT INTO inventory VALUES (1, '铁剑', 3, '武器');",
       "INSERT INTO inventory VALUES (2, '治疗药水', 5, '消耗品');",
@@ -166,7 +142,6 @@ describe('sql-query-var', () => {
     _engine.run('CREATE TABLE zabiao (row_id INTEGER PRIMARY KEY, old_title TEXT, old_description TEXT);');
     _engine.run("INSERT INTO zabiao VALUES (1, '已探索地点概览', '这里是描述');");
 
-    // 构建 NameMapper
     const ddlMap = new Map<string, string>();
     ddlMap.set('inventory', INVENTORY_DDL);
     ddlMap.set('characters', CHARACTERS_DDL);
@@ -179,9 +154,6 @@ describe('sql-query-var', () => {
     _engine.dispose();
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // TableQueryBuilder
-  // ═══════════════════════════════════════════════════════════════
   describe('TableQueryBuilder', () => {
 
     describe('运行时共享别名解析', () => {
@@ -226,8 +198,6 @@ describe('sql-query-var', () => {
         const rowCountBefore = _engine.query('SELECT COUNT(*) FROM inventory;').values[0][0] as number;
         expect(rowCountBefore).toBe(3);
 
-        // 引号内文本在结构白名单判定前被替换为 ""，黑名单与链式正则都看不见其中的 `;`
-        // （H2 加固的已知盲区），因此必须由执行前的多语句门兜住。
         const result = evaluateOrmExpression('db.背包物品表.sum("row_id) FROM inventory; DROP TABLE inventory; --")');
 
         expect(result).toBe('0');
@@ -255,19 +225,16 @@ describe('sql-query-var', () => {
     describe('where 操作符', () => {
 
       it('null 值转为 IS NULL', () => {
-        // 先插入一条 null 数据
         _engine.run("INSERT INTO inventory VALUES (99, 'test_null', 1, NULL);");
         const builder = new TableQueryBuilder('背包物品表');
         const result = builder.where('类别', null).count();
         expect(result).toBe(1);
-        // 清理
         _engine.run('DELETE FROM inventory WHERE row_id = 99;');
       });
 
       it('IS NOT NULL（!= null）', () => {
         _engine.run("INSERT INTO inventory VALUES (98, 'test_not_null', 1, NULL);");
         const builder = new TableQueryBuilder('背包物品表');
-        // 有 category 的行：铁剑(武器)、治疗药水(消耗品)、魔法书(道具) = 3
         const result = builder.where('类别', '!=', null).count();
         expect(result).toBe(3);
         _engine.run('DELETE FROM inventory WHERE row_id = 98;');
@@ -276,14 +243,12 @@ describe('sql-query-var', () => {
 
     describe('escapeParam 单引号转义', () => {
       it('where 值包含单引号时正确转义', () => {
-        // 插入包含单引号的数据
         _engine.run("INSERT INTO characters VALUES (99, 'O''Brien', 35, '存活');");
         const builder = new TableQueryBuilder('重要人物表');
         const result = builder.where('姓名', "O'Brien").first();
         expect(result).not.toBeNull();
         expect(result!.char_name).toBe("O'Brien");
         expect(result!.age).toBe(35);
-        // 清理
         _engine.run('DELETE FROM characters WHERE row_id = 99;');
       });
 
@@ -302,7 +267,6 @@ describe('sql-query-var', () => {
       });
     });
 
-    // ═══ 上一轮新增方法测试 ═══
 
     describe('avg', () => {
 
@@ -361,7 +325,7 @@ describe('sql-query-var', () => {
 
       it('whereNotNull 查询非 NULL 值', () => {
         const builder = new TableQueryBuilder('背包物品表');
-        expect(builder.whereNotNull('类别').count()).toBe(3); // 铁剑、治疗药水、魔法书
+        expect(builder.whereNotNull('类别').count()).toBe(3);
       });
     });
 
@@ -382,7 +346,6 @@ describe('sql-query-var', () => {
 
       it('整词 END 不再被误拒：CASE…END 经完整 ORM 路径可执行', () => {
         const builder = new TableQueryBuilder('背包物品表');
-        // having 片段不过列名翻译，故此处用物理列名 quantity
         const rows = builder.groupBy('类别').having('SUM(CASE WHEN quantity > 0 THEN 1 ELSE 0 END) >= 1').all();
         expect(rows).toHaveLength(3);
       });
@@ -413,18 +376,13 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // evaluateOrmExpression
-  // ═══════════════════════════════════════════════════════════════
   describe('evaluateOrmExpression', () => {
 
     it('无效表达式返回空字符串（不抛出）', () => {
       expect(evaluateOrmExpression('invalid.syntax.here')).toBe('');
     });
 
-    // 表达式来自聊天正文等不可信文本，不得被当作 JS 执行。
     it('计算属性 + 标签模板的绕过载荷不执行任何 JS', () => {
-      // 反斜杠用字符码拼，保证 u0067 转义原样到达白名单（白名单不规范化转义，globalThis 黑名单因此被绕过）。
       const payload = 'db.背包物品表.where(""[`con`+`structor`][`con`+`structor`]`' + String.fromCharCode(92) + 'u0067lobalThis.PWNED_R302=1```)';
       expect(evaluateOrmExpression(payload)).toBe('');
       expect(evaluateDbCondition(payload)).toBe(false);
@@ -447,9 +405,6 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // evaluateRawSqlExpression
-  // ═══════════════════════════════════════════════════════════════
   describe('evaluateRawSqlExpression', () => {
 
     it('支持中文名翻译', () => {
@@ -496,9 +451,6 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // replaceDbSqlVariables
-  // ═══════════════════════════════════════════════════════════════
   describe('replaceDbSqlVariables', () => {
 
     it('混合替换', () => {
@@ -520,26 +472,18 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // evaluateDbCondition
-  // ═══════════════════════════════════════════════════════════════
   describe('evaluateDbCondition', () => {
 
     it('表达式执行抛错时返回 false', () => {
-      // 不存在的表名会导致 Proxy 返回的 SQL 执行失败
       expect(evaluateDbCondition('db.完全不存在的表.count()')).toBe(false);
     });
 
     it('exists() 返回 boolean 直接使用（不经过 isTruthy）', () => {
-      // exists() 返回 true/false，源码中 typeof result === 'boolean' 分支直接返回
       expect(evaluateDbCondition("db.背包物品表.where('物品名称', '铁剑').exists()")).toBe(true);
       expect(evaluateDbCondition("db.背包物品表.where('物品名称', '不存在').exists()")).toBe(false);
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // evaluateSqlCondition
-  // ═══════════════════════════════════════════════════════════════
   describe('evaluateSqlCondition', () => {
 
     it('支持中文名翻译', () => {
@@ -554,7 +498,6 @@ describe('sql-query-var', () => {
       expect(evaluateSqlCondition('')).toBe(false);
     });
 
-    // ═══ isTruthy 边界测试（通过 evaluateSqlCondition 间接测试） ═══
     it('COUNT(*) 为零时返回 false', () => {
       expect(evaluateSqlCondition("SELECT COUNT(*) FROM inventory WHERE item_name = '不存在'")).toBe(false);
     });
@@ -572,9 +515,6 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // db.expr() — 执行任意 SQL 表达式
-  // ═══════════════════════════════════════════════════════════════
   describe('db.expr() — 执行任意 SQL 表达式', () => {
 
     it('中文表名/列名翻译', () => {
@@ -587,21 +527,17 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // db.calc() — 执行含变量引用的算术表达式
-  // ═══════════════════════════════════════════════════════════════
   describe('db.calc() — 执行含变量引用的算术表达式', () => {
     it('纯变量计算', () => {
-      // 先定义变量
       const content = '{[db.背包物品表.where(\'物品名称\', \'铁剑\').get(\'数量\') as sword]}{[db.背包物品表.where(\'物品名称\', \'治疗药水\').get(\'数量\') as potion]}{[db.calc("$v:sword + $v:potion * 2") as total]}总计: $v:total';
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('总计: 13'); // 3 + 5 * 2 = 13
+      expect(result).toBe('总计: 13');
     });
 
     it('带括号的复杂表达式', () => {
       const content = '{[db.背包物品表.where(\'物品名称\', \'铁剑\').get(\'数量\') as a]}{[db.背包物品表.where(\'物品名称\', \'治疗药水\').get(\'数量\') as b]}{[db.calc("($v:a + $v:b) * 3") as result]}结果: $v:result';
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('结果: 24'); // (3 + 5) * 3 = 24
+      expect(result).toBe('结果: 24');
     });
 
     it('变量不存在时返回空字符串', () => {
@@ -614,45 +550,41 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // ORM 独立完成完整场景（纯 db.* 方法，不依赖任何旧标签）
-  // ═══════════════════════════════════════════════════════════════
   describe('ORM 独立完成完整场景', () => {
     it('取值 → 计算 → 输出 全流程', () => {
       const content = "{[db.背包物品表.where('物品名称', '铁剑').get('数量') as sword_count]}{[db.calc(\"$v:sword_count * 10\") as damage]}伤害: $v:damage";
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('伤害: 30'); // 3 * 10 = 30
+      expect(result).toBe('伤害: 30');
     });
 
     it('随机数 → 计算 → 输出 全流程', () => {
       const content = '{[db.rand(10, 10) as dice]}{[db.calc("$v:dice * 3") as result]}结果: $v:result';
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('结果: 30'); // 10 * 3 = 30
+      expect(result).toBe('结果: 30');
     });
 
     it('expr 一步完成跨表计算', () => {
       const content = "{[db.expr(\"(SELECT 数量 FROM 背包物品表 WHERE 物品名称 = '铁剑') + (SELECT 数量 FROM 背包物品表 WHERE 物品名称 = '治疗药水')\") as total]}总数: $v:total";
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('总数: 8'); // 3 + 5
+      expect(result).toBe('总数: 8');
     });
 
     it('value 在查询上下文中做计算', () => {
       const content = "{[db.背包物品表.value('SUM(数量) * 2 + 100')]}";
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('118'); // 9 * 2 + 100
+      expect(result).toBe('118');
     });
 
     it('取值 → max/min → 输出 全流程', () => {
       const content = "{[db.背包物品表.where('物品名称', '铁剑').get('数量') as a]}{[db.背包物品表.where('物品名称', '治疗药水').get('数量') as b]}{[db.背包物品表.where('物品名称', '魔法书').get('数量') as c]}{[db.max($v:a, $v:b, $v:c) as highest]}{[db.min($v:a, $v:b, $v:c) as lowest]}最大: $v:highest, 最小: $v:lowest";
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('最大: 5, 最小: 1'); // max(3,5,1)=5, min(3,5,1)=1
+      expect(result).toBe('最大: 5, 最小: 1');
     });
 
     it('随机数 → max → 输出（完全不依赖旧标签）', () => {
-      // 用固定值测试，避免随机性
       const content = '{[db.rand(5, 5) as d1]}{[db.rand(8, 8) as d2]}{[db.rand(3, 3) as d3]}{[db.max($v:d1, $v:d2, $v:d3) as best]}最佳: $v:best';
       const result = replaceDbSqlVariables(content);
-      expect(result).toBe('最佳: 8'); // max(5, 8, 3) = 8
+      expect(result).toBe('最佳: 8');
     });
   });
 
@@ -767,9 +699,6 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 非 SQLite 模式守卫测试
-  // ═══════════════════════════════════════════════════════════════
   describe('非 SQLite 模式守卫', () => {
     beforeEach(async () => {
       const { isSqliteMode } = await import('../../../../src/service/table/storage-mode');
@@ -795,9 +724,6 @@ describe('sql-query-var', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // NameMapper 就绪门禁
-  // ═══════════════════════════════════════════════════════════════
   describe('NameMapper 就绪门禁', () => {
     it('runtime 尚无表结构时按 debug 记录，不产生 WARN', () => {
       _mapperStatus = { ready: false, tableCount: 0, binding: 'empty_schema' };

@@ -1,12 +1,3 @@
-/**
- * service/continuation/agent/agent-module-store.ts — 楼层锚定的叙事资料存储（帧架构）
- *
- * 存储策略：schema 3 帧 = checkpoint 全量基线 + 楼层 delta。读取从最近基线起按楼层顺序
- * 叠加当前 swipe 的 delta。删楼让该楼 delta 消失，折叠结果回到剩余链。
- * schema 1 全量快照只在读取时当成 swipe 0 的基线，成功写入才升级。
- *
- * 读写约束：前缀指纹兼容门控、修订号乐观锁、宽容抢救诊断。
- */
 
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../../data/gateways/chat-gateway';
 import { isAiFloor_ACU } from '../../../shared/ai-floor';
@@ -83,10 +74,6 @@ function readIndex_ACU(value: unknown): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : -1;
 }
 
-/**
- * 计算结算水位之前聊天前缀的短指纹。优先使用稳定 message_id；没有 ID 时仍把
- * 楼层位置、角色、正文纳入哈希，因此删除或替换水位之前的楼层必然改变指纹。
- */
 function chatPrefixFingerprint_ACU(messages: any[], throughIndex: number): string {
   const end = Math.min(Math.max(throughIndex, -1), messages.length - 1);
   let hash = 2166136261;
@@ -107,7 +94,6 @@ function chatPrefixFingerprint_ACU(messages: any[], throughIndex: number): strin
   return `${end + 1}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-/** 在水位合法推进后刷新前缀指纹；调用方必须在同一轮确认聊天未被替换。 */
 export function refreshAgentModuleSnapshotChatPrefix_ACU(snapshot: AgentModuleSnapshot_ACU, chat: any[]): AgentModuleSnapshot_ACU {
   return {
     ...snapshot,
@@ -115,25 +101,12 @@ export function refreshAgentModuleSnapshotChatPrefix_ACU(snapshot: AgentModuleSn
   };
 }
 
-/**
- * 把快照的结算水位与前缀指纹一起对齐到「实际承载楼」。
- *
- * writeAgentModuleSnapshot_ACU 的写入门会把水位钳到 targetIndex，并**按钳后的水位**校验前缀指纹。
- * 所以拿一份水位更高的快照（例如主循环已把水位推到工具楼尾）写到更早的 AI 楼时，门会以
- * 「资料快照引用的聊天前缀已变化」拒绝——聊天其实一个字没变，报错还会把排障带偏。
- * 对齐后的语义是「本快照只声明结算到承载楼」：承载楼之后的楼层由下一轮结算重新推进水位，
- * 内容不丢（折叠读的是全部楼层，与水位无关）。水位不高于承载楼时原样返回，不做无谓拷贝。
- */
 export function alignAgentModuleSnapshotToFloor_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   chat: any[],
   targetIndex: number,
 ): AgentModuleSnapshot_ACU {
   if (snapshot.settledThroughIndex <= targetIndex) return snapshot;
-  // 钳水位前先按**原水位**校验一次旧前缀指纹。少了这一步，写入门的指纹比对会退化成恒等式
-  // （拿 fingerprint(targetIndex) 比 fingerprint(targetIndex)），等于把 P1 的前缀守卫在这条路径上
-  // 悄悄摘掉：覆盖面从 0..W 收窄到 0..targetIndex。失配说明补足期间 0..W 真的变了，
-  // 按写入门同款理由与错误码拒绝（不做「重算指纹把失配洗白」这种自愈）。
   if (!isChatPrefixCompatible_ACU(snapshot, chat)) {
     throw new ContinuationValidationError_ACU(createContinuationError_ACU(
       'CONTINUATION_AGENT_SNAPSHOT_INVALID',
@@ -173,7 +146,6 @@ export function buildEmptyAgentModuleSnapshot_ACU(): AgentModuleSnapshot_ACU {
   };
 }
 
-/** 证据楼层列表：只接受非负整数，去重后升序。是否越过结算水位由事务层校验。 */
 export function normalizeEvidenceIndexes_ACU(value: unknown): number[] | null {
   if (!Array.isArray(value)) return null;
   const indexes: number[] = [];
@@ -184,7 +156,6 @@ export function normalizeEvidenceIndexes_ACU(value: unknown): number[] | null {
   return [...new Set(indexes)].sort((left, right) => left - right);
 }
 
-/** 阶段编号列表：只接受正整数，去重后升序。乱序或重复是模型回写进度时的常见噪音。 */
 export function normalizeStageNumbers_ACU(value: unknown): number[] {
   if (!Array.isArray(value)) return [];
   const numbers = value.filter((item): item is number => typeof item === 'number' && Number.isInteger(item) && item >= 1);
@@ -228,7 +199,6 @@ function validateInfoGapEntry_ACU(raw: unknown): AgentInfoGapEntry_ACU | null {
       return name ? [{ name, knows: readText_ACU(item.knows) }] : [];
     }),
     revealStatus,
-    // 未揭示的条目不允许携带揭示楼层，这是模型把计划写成事实的典型症状。
     revealIndex: revealStatus === 'unrevealed' || revealIndex < 0 ? null : revealIndex,
     retired: raw.retired === true,
     retiredReason: readText_ACU(raw.retiredReason),
@@ -300,10 +270,6 @@ function validateStoryArcEntry_ACU(raw: unknown): AgentStoryArcEntry_ACU | null 
   };
 }
 
-/**
- * 严格校验一条持久化的年代学记录。chronology 是 P3 才引入的字段：旧快照根本没有它，
- * 因此不存在「宽容旧形态」的需要——字段一旦出现就必须结构完整，坏条目不做静默降级。
- */
 function validateChronologyEntry_ACU(raw: unknown): AgentChronologyEntry_ACU | null {
   if (!isRecord_ACU(raw)) return null;
   const id = readText_ACU(raw.id).trim();
@@ -347,7 +313,6 @@ function validateUserRequirementLine_ACU(raw: unknown): string | null {
   return text ? text : null;
 }
 
-/** 取一段文本的首句，用作旧条目缺失 brief 时的兼容兜底。 */
 export function firstSentence_ACU(text: string): string {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!flat) return '';
@@ -355,10 +320,6 @@ export function firstSentence_ACU(text: string): string {
   return cut.length > 80 ? `${cut.slice(0, 80)}…` : cut;
 }
 
-/**
- * 校验一条资料库记录。固定内容是 title 与 brief；summary 为可空的自由格式详情。
- * TT 不再让网页原文继续扩张聊天快照：旧条目的 extract 字段故意不读取。
- */
 export function validateWebRefEntry_ACU(raw: unknown): AgentWebRefEntry_ACU | null {
   if (!isRecord_ACU(raw)) return null;
   const id = readText_ACU(raw.id).trim();
@@ -384,10 +345,6 @@ export function validateWebRefEntry_ACU(raw: unknown): AgentWebRefEntry_ACU | nu
   };
 }
 
-/**
- * 校验一份持久化快照。非法返回 null 而不抛错，让读取端可以继续向前寻找上一个合法快照，
- * 因为某一楼层的字段可能只是被外部工具污染，不代表整条链路不可用。
- */
 export function validateAgentModuleSnapshot_ACU(raw: unknown): AgentModuleSnapshot_ACU | null {
   if (!isRecord_ACU(raw)) return null;
   if (raw.schemaVersion !== AGENT_MODULE_SCHEMA_VERSION_V1_ACU && raw.schemaVersion !== AGENT_MODULE_SCHEMA_VERSION_V2_ACU && raw.schemaVersion !== AGENT_MODULE_SCHEMA_VERSION_ACU) return null;
@@ -397,29 +354,20 @@ export function validateAgentModuleSnapshot_ACU(raw: unknown): AgentModuleSnapsh
   if (!Array.isArray(raw.hooks) || !Array.isArray(raw.infoGap) || !Array.isArray(raw.constraints)) return null;
   const settledThroughIndex = readIndex_ACU(raw.settledThroughIndex);
   if (settledThroughIndex < 0) return null;
-  // storyArc 晚于前三个模块加入，存量楼层的快照里没有这个键。缺字段兼容为空，
-  // 但字段一旦出现就必须是数组；否则“损坏总纲”会被静默当成空总纲并推进写入。
   if (Object.prototype.hasOwnProperty.call(raw, 'storyArc') && !Array.isArray(raw.storyArc)) return null;
   const storyArc = Array.isArray(raw.storyArc) ? raw.storyArc : [];
   const validatedStoryArc = storyArc.map(validateStoryArcEntry_ACU);
-  // 总纲条目不能像普通搜索命中一样被悄悄过滤；任一结构损坏都应让读取端回退上一份完整快照。
   if (validatedStoryArc.some(entry => entry === null)) return null;
-  // chronology 同样后于早期快照加入：缺字段兼容为空账本；但字段一旦存在就必须整体合法——
-  // 时间事实被静默过滤比暂时回退旧快照更危险（后续结算会基于错误的时间线登记新事实）。
   if (Object.prototype.hasOwnProperty.call(raw, 'chronology') && !Array.isArray(raw.chronology)) return null;
   const chronology = Array.isArray(raw.chronology) ? raw.chronology : [];
   const validatedChronology = chronology.map(validateChronologyEntry_ACU);
   if (validatedChronology.some(entry => entry === null)) return null;
   if (Object.prototype.hasOwnProperty.call(raw, 'webRefs') && !Array.isArray(raw.webRefs)) return null;
   const webRefs = Array.isArray(raw.webRefs) ? raw.webRefs : [];
-  // userRequirements 晚于早期快照加入：缺字段兼容为空清单；字段一旦存在就必须是字符串数组，
-  // 且每条 trim 后非空——静默丢掉用户要求比暂时回退旧快照更危险。
   if (Object.prototype.hasOwnProperty.call(raw, 'userRequirements') && !Array.isArray(raw.userRequirements)) return null;
   const userRequirementsRaw = Array.isArray(raw.userRequirements) ? raw.userRequirements : [];
   const validatedUserRequirements = userRequirementsRaw.map(validateUserRequirementLine_ACU);
   if (validatedUserRequirements.some(entry => entry === null)) return null;
-  // pendingFixes：v1 快照没有该字段，缺字段兼容为空数组；字段一旦出现就必须整体合法，
-  // 否则调用方无法判断哪些模块需要修复，回退上一份完整快照比静默丢弃更安全。
   const pendingPresent = Object.prototype.hasOwnProperty.call(raw, 'pendingFixes');
   const pendingFixes = validatePendingFixes_ACU(raw.pendingFixes, pendingPresent, legacy, updatedAt);
   if (!pendingFixes) return null;
@@ -479,7 +427,6 @@ function validateMaterialCompletion_ACU(raw: unknown, present: boolean, legacy: 
   return { state: raw.state as AgentMaterialCompletionRecord_ACU['state'], rangeStartIndex, rangeEndIndex, modules, updatedAt: raw.updatedAt };
 }
 
-/** 缺字段视为空数组。字段存在但不合法时返回 null，调用方决定拒绝或抢救。 */
 function validatePendingFixes_ACU(raw: unknown, present: boolean, legacy: boolean, fallbackUpdatedAt: number): AgentPendingFix_ACU[] | null {
   if (!present) return [];
   if (!Array.isArray(raw) || raw.length > AGENT_PENDING_FIX_CAP_ACU) return null;
@@ -543,11 +490,6 @@ function validateSettlementBoundary_ACU(raw: unknown): AgentSettlementBoundary_A
   };
 }
 
-/**
- * 宽容解析一份损坏的快照：丢掉单条非法记录、修正非法水位，尽量保住其余数据。
- * 只在严格路径全程无命中时作为兜底使用——静默回退成空快照会让用户误以为数据从未写入。
- * 导出供帧折叠的 salvage 路径复用。
- */
 export function salvageAgentModuleSnapshot_ACU(raw: unknown): { snapshot: AgentModuleSnapshot_ACU; problems: string[] } | null {
   if (!isRecord_ACU(raw)) return null;
   const problems: string[] = [];
@@ -603,17 +545,11 @@ export function salvageAgentModuleSnapshot_ACU(raw: unknown): { snapshot: AgentM
   return { snapshot, problems };
 }
 
-/** 一次读取的诊断：哪些楼层带有资料字段、基线在哪一楼、折叠了多少 delta。 */
 export interface AgentModuleSnapshotReadDiagnostics_ACU {
-  /** 带资料字段的楼层（从头到尾）。 */
   candidates: Array<{ index: number; valid: boolean; problems: string[] }>;
-  /** 当前基线所在楼层；无基线时为 null。 */
   adoptedIndex: number | null;
-  /** 采用的是否为宽容抢救结果。 */
   salvaged: boolean;
-  /** 生效 schema 3 / legacy 基线的楼层。 */
   checkpointIndex: number | null;
-  /** 基线之后实际叠加上的 delta 数。 */
   foldedDeltaCount: number;
 }
 
@@ -625,10 +561,6 @@ let lastReadDiagnostics_ACU: AgentModuleSnapshotReadDiagnostics_ACU = {
   foldedDeltaCount: 0,
 };
 
-/**
- * 帧折叠依赖单例。逐次新建对象会让 parseField 记忆化（外层键是 deps 实例）恒不命中，
- * 四个依赖项都是模块级纯函数、不捕获逐次状态，因此冻结成单例安全。
- */
 const AGENT_MODULE_FRAME_DEPS_ACU: AgentModuleFrameDeps_ACU = Object.freeze({
   validateSnapshot: validateAgentModuleSnapshot_ACU,
   salvageSnapshot: salvageAgentModuleSnapshot_ACU,
@@ -636,14 +568,9 @@ const AGENT_MODULE_FRAME_DEPS_ACU: AgentModuleFrameDeps_ACU = Object.freeze({
   isSnapshotPrefixCompatible: (snapshot: AgentModuleSnapshot_ACU, chat: readonly unknown[]) => isChatPrefixCompatible_ACU(snapshot, chat as any[]),
   alignSnapshotToFloor: (snapshot: AgentModuleSnapshot_ACU, chat: readonly unknown[], floor: number) => {
     if (snapshot.settledThroughIndex <= floor) return snapshot;
-    // 先按**原水位**校验旧指纹：失配说明结算期间聊天真的变了，此时返回 null 让调用方 fail-closed。
-    // 不能直接重算指纹把失配洗白——那等于把 P1 的前缀守卫摘掉（见本文件头部的加固纪律）。
     if (!isChatPrefixCompatible_ACU(snapshot, chat as any[])) return null;
     return refreshAgentModuleSnapshotChatPrefix_ACU({ ...snapshot, settledThroughIndex: floor }, chat as any[]);
   },
-  // 折叠派生的快照（base、relocate 的 folded.snapshot）落盘前按自身水位重盖指纹：折叠只采纳指纹匹配的
-  // 基线，而 applyDelta 会推高水位不改指纹 ⇒ 不重盖就会落一份自相矛盾的基线，下一轮折叠整体拒绝它并
-  // 连带禁用抢救（资料清零）。这里不做「校验旧指纹」，因为出处就是当前聊天本身。
   restampPrefix: (snapshot: AgentModuleSnapshot_ACU, chat: readonly unknown[]) =>
     refreshAgentModuleSnapshotChatPrefix_ACU(snapshot, chat as any[]),
 });
@@ -652,12 +579,10 @@ export function agentModuleFrameDeps_ACU(): AgentModuleFrameDeps_ACU {
   return AGENT_MODULE_FRAME_DEPS_ACU;
 }
 
-/** 最近一次 readAgentModuleSnapshot_ACU 的诊断信息，供面板解释“为什么资料是空的/是旧的”。 */
 export function readAgentModuleSnapshotDiagnostics_ACU(): AgentModuleSnapshotReadDiagnostics_ACU {
   return lastReadDiagnostics_ACU;
 }
 
-/** 折叠并刷新「最近一次读取」诊断（所有读入口与写入前复核共用，保证诊断口径一致）。 */
 function foldAndRecordReadDiagnostics_ACU(messages: any[]): AgentModuleFoldResult_ACU {
   const folded = foldAgentModuleSnapshot_ACU(messages, agentModuleFrameDeps_ACU());
   lastReadDiagnostics_ACU = {
@@ -670,14 +595,6 @@ function foldAndRecordReadDiagnostics_ACU(messages: any[]): AgentModuleFoldResul
   return folded;
 }
 
-/**
- * 读取当前生效的资料快照。
- * 从最近的 checkpoint 起按楼层顺序叠加当前 swipe 的 delta。全程无合法基线但存在损坏快照时，
- * 对最靠近末楼的一份做宽容抢救并记录诊断——数据消失必须可解释。水位不再按数组长度钳制。
- * 前缀指纹门控保留在折叠基线采纳环节（deps 注入）：水位前的删楼/替换使基线失配即跳过。
- * @param chat 聊天数组，缺省取当前聊天
- * @returns 折叠后的快照；没有任何资料时返回 settledThroughIndex = -1 的空快照
- */
 export function readAgentModuleSnapshot_ACU(chat?: any[]): AgentModuleSnapshot_ACU {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   const folded = foldAndRecordReadDiagnostics_ACU(messages);
@@ -685,37 +602,16 @@ export function readAgentModuleSnapshot_ACU(chat?: any[]): AgentModuleSnapshot_A
   return folded.snapshot;
 }
 
-/**
- * 读取当前生效资料的分栏视图（模块 → ID → 栏目）。
- * 与 readAgentModuleSnapshot_ACU 同一次折叠：完整领域数组仍只来自整条 writes；
- * 逐栏 delta 提交的 partial 记录只出现在本视图，不进入领域数组。
- */
 export function readAgentModuleFieldSnapshot_ACU(chat?: any[]): AgentModuleFieldSnapshot_ACU {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   return foldAndRecordReadDiagnostics_ACU(messages).fields;
 }
 
-/**
- * 抢救读的诊断告警：资料快照未通过严格校验、被按宽容模式采纳。
- * 读入口与写路径（乐观锁复核）共用一条——重构折叠链路时写路径最容易静默丢掉这条诊断。
- */
 function warnIfSalvagedRead_ACU(folded: AgentModuleFoldResult_ACU): void {
   if (!folded.salvaged) return;
   console.warn(`[UB·数据库][续写资料] 楼层 ${folded.adoptedIndex} 的资料快照未通过严格校验，已按宽容模式读取：${folded.candidates.find(item => item.index === folded.adoptedIndex)?.problems.join('；') ?? ''}`);
 }
 
-/**
- * 把快照写入指定楼层并真实提交到宿主（帧增量）。
- *
- * 结算水位以快照自带的 settledThroughIndex 为准，只做合法性钳制（0 ≤ 水位 ≤ 承载楼层）：
- * 写盘不推水位——立总纲、用户手动保存都不代表未结算正文被结算过，水位推进只由
- * 结算派工成功后显式设置。P1 两项加固原样保留：前缀指纹失配拒绝写入；修订号乐观锁
- * 复核（任一类楼层比写入新即放弃落盘）。
- * @param chat 聊天数组
- * @param targetIndex 本次结算**截至**哪一楼（通常是当前末楼）。实际承载楼由帧层解析为
- *   「≤ targetIndex 的最近 AI 楼」，工具楼/隐藏楼尾时两者不是同一栋；返回值即实际承载楼。
- * @param snapshot 待写入的全量快照
- */
 export async function writeAgentModuleSnapshot_ACU(chat: any[], targetIndex: number, snapshot: AgentModuleSnapshot_ACU): Promise<number | null> {
   const message = Array.isArray(chat) ? chat[targetIndex] : null;
   if (!message || typeof message !== 'object') {
@@ -731,14 +627,8 @@ export async function writeAgentModuleSnapshot_ACU(chat: any[], targetIndex: num
       { targetIndex, settledThroughIndex },
     ));
   }
-  // 乐观锁复核：在飞 turn 的快照基准是它开始时读到的楼层修订号；期间用户手动保存会把六类
-  // 修订号整体 +1（replaceAgentModuleSnapshotByUser_ACU），旧基准整份写入会静默冲掉用户内容。
-  // 落盘前重读当前生效快照，任一类「楼层比写入快照新」即放弃落盘并记日志；正常路径零影响。
   const revisionDrifts: string[] = [];
-  // 乐观锁复核需要的「当前生效资料」就是规划阶段要的那次折叠：同一次折叠结果贯穿
-  // 复核与规划（两者之间聊天零变更），省掉一次全量折叠。
   const floorState = foldAndRecordReadDiagnostics_ACU(chat);
-  // 写路径的规划基线同样是「宽容模式采纳」的快照，诊断与读路径保持一致。
   warnIfSalvagedRead_ACU(floorState);
   const floorSnapshot = floorState.snapshot;
   const revisionPairs: Array<[string, number, number]> = [
@@ -777,8 +667,6 @@ export async function writeAgentModuleSnapshot_ACU(chat: any[], targetIndex: num
     floorState,
   );
   if (!plan.changed) {
-    // 规划层的 fail-closed 原因此前只有逐栏路径会透传，快照路径直接丢掉 ⇒「整条聊天没有可承载资料的
-    // AI 楼层」这类真异常完全静默（用户只看到资料没更新）。留一条告警便于报障定位。
     if (plan.reason) console.warn(`[UB·数据库][续写资料] 快照未落盘（目标楼层 ${targetIndex}）：${plan.reason}`);
     return null;
   }
@@ -797,16 +685,9 @@ export async function writeAgentModuleSnapshot_ACU(chat: any[], targetIndex: num
     }
     throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_AGENT_SNAPSHOT_INVALID', 'agent_persist', 'Agent 资料快照写盘失败，已还原楼层字段', false, { targetIndex, message: error instanceof Error ? error.message : String(error) }));
   }
-  // 回传**实际承载楼**（≤ targetIndex 的最近 AI 楼）：工具楼/隐藏楼尾时它不是 targetIndex，
-  // 而「资料写到哪一楼」必须让用户看得见，否则"资料突然清零"只能靠猜。null = 本次没有写入。
   return plan.frameFloor ?? null;
 }
 
-/**
- * 把逐栏写集作为一条 fieldUpserts delta 写入目标楼层并真实提交到宿主。
- * 不触碰领域数组：缺栏记录只进入受控分栏视图（readAgentModuleFieldSnapshot_ACU），
- * 完整条目仍由整条 writes 路径投影。宿主保存失败时逐楼还原，不报“已写入”。
- */
 export async function writeAgentModuleFields_ACU(chat: any[], targetIndex: number, fieldUpserts: AgentModuleFieldUpserts_ACU): Promise<boolean> {
   const message = Array.isArray(chat) ? chat[targetIndex] : null;
   if (!message || typeof message !== 'object') {
@@ -832,15 +713,10 @@ export async function writeAgentModuleFields_ACU(chat: any[], targetIndex: numbe
   }
 }
 
-/**
- * 一次性折叠快照与分栏视图，并保留损坏帧的结构化诊断供提交门禁使用。
- * $FIELD 读取与逐栏提交共用同一折叠入口。
- */
 export function readAgentModuleFoldState_ACU(chat: any[]): AgentModuleFoldResult_ACU {
   return foldAgentModuleSnapshot_ACU(chat, agentModuleFrameDeps_ACU());
 }
 
-/** 本次派工抓取成功的网页句柄；不得由模型自行指定来源 URL。 */
 export interface AgentFieldPage_ACU {
   title: string;
   source: AgentWebRefEntry_ACU['source'];
@@ -854,10 +730,8 @@ export interface AgentModuleFieldAccepted_ACU { module: AgentWritableModule_ACU;
 export interface AgentModuleFieldReceipt_ACU {
   status: 'committed' | 'rejected' | 'persist_failed' | 'readback_failed';
   accepted: AgentModuleFieldAccepted_ACU[];
-  /** 从权威基线确认的同值重发；不产生新写入或推进修订号。 */
   alreadySaved?: Array<AgentModuleFieldAccepted_ACU & { value: unknown }>;
   rejected: AgentModuleSqlFieldRejection_ACU[];
-  /** null 表示保存/补偿后的当前状态无法确认；必须重新读取权威帧。 */
   partials: Array<{ module: AgentWritableModule_ACU; id: string; missingFields: string[]; promotionError?: string }> | null;
   revisions: AgentModuleSnapshot_ACU['revisions'] | null;
   constraintProposals: string[];
@@ -866,10 +740,8 @@ export interface AgentModuleFieldReceipt_ACU {
 }
 
 type FieldCommitModule_ACU = 'hooks' | 'infoGap' | 'storyArc' | 'chronology' | 'webRefs';
-/** 本次派工的修订号窗口：base 是子代理读到的版本，head 是本派工最近一次确认的权威版本（上游 5c02f861）。 */
 export type AgentModuleRevisionWindow_ACU = Partial<Record<FieldCommitModule_ACU, { base: number; head: number }>>;
 
-/** 提交结束后维护窗口：状态不明即撤销窗口、退回严格比对；成功提交把 head 推到权威新版。 */
 function syncRevisionWindow_ACU(window: AgentModuleRevisionWindow_ACU | undefined, receipt: AgentModuleFieldReceipt_ACU): void {
   if (!window) return;
   for (const module of Object.keys(window) as FieldCommitModule_ACU[]) {
@@ -892,17 +764,11 @@ function fieldCommitStringArray_ACU(value: unknown): boolean { return Array.isAr
 function fieldCommitRecord_ACU(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function fieldCommitInList_ACU(value: unknown, list: readonly string[]): boolean { return fieldCommitText_ACU(value) && list.includes(value); }
 
-/** 证据楼层纠错后缀：给模型可核对的楼层清单，不让它为通过校验换号。 */
 function fieldCommitEvidenceRepair_ACU(bound: number, evidence: ReadonlySet<number>): string {
   const indexes = [...evidence].filter(item => item <= bound).sort((a, b) => a - b);
   return `；本次引用上限 ${bound}，可核对的 AI 正文楼层号：${indexes.join(', ') || '无'}。使用正文标注的原始楼层号，不要按第几条 AI 回复重新计数；须核对对应正文，不得仅为通过校验换号`;
 }
 
-/**
- * 显式栏目逐栏校验；null、合法空值与缺栏不可混淆。
- * bound 是证据楼层上限＝本次结算目标（当轮末楼），与整行事务路径的 settledIndex 同口径；
- * 不能用旧结算水位，否则本轮要结算的新楼层一律被拒。
- */
 function fieldCommitProblem_ACU(module: FieldCommitModule_ACU, field: string, value: unknown, bound: number, evidence: ReadonlySet<number>): string | null {
   switch (module) {
     case 'hooks':
@@ -945,7 +811,6 @@ function fieldCommitCanonical_ACU(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(fieldCommitCanonical_ACU).join(',')}]`;
   if (value !== null && typeof value === 'object') {
     const row = value as Record<string, unknown>;
-    // JSON 落盘会丢掉 undefined。规划对象里的空可选栏目不能因此把整批更新判成不一致（上游 56540c9）。
     return `{${Object.keys(row).filter(key => row[key] !== undefined).sort().map(key => `${JSON.stringify(key)}:${fieldCommitCanonical_ACU(row[key])}`).join(',')}}`;
   }
   return JSON.stringify(value) ?? 'null';
@@ -971,7 +836,6 @@ function fieldCommitNextWebRefId_ACU(snapshot: AgentModuleSnapshot_ACU, taken: R
   return `WR-${String(max + 1).padStart(3, '0')}`;
 }
 
-/** INSERT 省略 id 时的顺序补号（移植上游 2a8472e）：取同前缀最大号 +1，按宽度零填充。 */
 function nextSequentialId_ACU(prefix: string, width: number, taken: ReadonlySet<string>): string {
   const pattern = new RegExp(`^${prefix}(\\d+)$`);
   let max = 0;
@@ -982,7 +846,6 @@ function nextSequentialId_ACU(prefix: string, width: number, taken: ReadonlySet<
   return `${prefix}${String(max + 1).padStart(width, '0')}`;
 }
 
-/** 本模块全量已占用 id：领域行、逐栏记录、本批已受理逐栏写与预留集。 */
 function fieldCommitModuleTakenIds_ACU(
   module: FieldCommitModule_ACU,
   folded: AgentModuleFoldResult_ACU,
@@ -998,7 +861,6 @@ function fieldCommitModuleTakenIds_ACU(
   return taken;
 }
 
-/** story_arc 既有的 scope/status 视图：领域行 + 逐栏记录 + 本批已受理逐栏写（补号与 active 卷唯一性都看这里）。 */
 function fieldCommitStoryArcMeta_ACU(
   folded: AgentModuleFoldResult_ACU,
   upserts: AgentModuleFieldUpserts_ACU,
@@ -1015,7 +877,6 @@ function emptyPromotionDelta_ACU(): AgentModuleDelta_ACU {
   return { expectedRevisions: {}, hooks: [], hookPatches: [], infoGap: [], infoGapPatches: [], storyArc: [], storyArcPatches: [], chronology: [], chronologyPatches: [], constraintProposals: [] };
 }
 
-/** 把一条写齐的分栏值转成整行 upsert 写集项（栏名与领域字段同名）。 */
 function fieldCommitPromotionItem_ACU(module: FieldCommitModule_ACU, id: string, values: Record<string, unknown>, existing: Record<string, unknown> | null): unknown {
   const value = (field: string): unknown => values[field];
   const has = (field: string): boolean => Object.prototype.hasOwnProperty.call(values, field);
@@ -1062,18 +923,8 @@ function fieldCommitApplyPromotion_ACU(
   return applyAgentModuleDelta_ACU(snapshot, delta, [module], settledIndex, completedStageNumbers, evidence).snapshot;
 }
 
-/**
- * 逐栏写齐（complete）的记录提升为正式领域条目。
- *
- * 帧层仍遵循同一规则：fieldUpserts 本身不投影领域数组。提升在提交层完成——把写齐的记录转成整行
- * upsert，走与整行契约同一个事务（同一套校验、证据门、卷生命周期与修订号推进），再以普通快照写入落盘。
- * 否则 $HOOKS_LEDGER 等读口与下游结算永远看不到逐栏结果，而工作流照样推进结算水位。
- * hooks / infoGap / chronology / webRefs 逐条试提升，单条不合规只留草稿；storyArc 有跨条约束（唯一 active 卷等），整批提升。
- * 提升不改 pendingFixes：缺口清账由工作流/纠正流程按自己的口径处理。
- */
 function fieldCommitPromote_ACU(input: {
   snapshot: AgentModuleSnapshot_ACU;
-  /** 本次写入前的分栏视图：领域行即领域值，草稿即已存栏目。不能用写后视图——折叠对账会让领域值盖掉同批栏目改写。 */
   baseFields: AgentModuleFieldSnapshot_ACU;
   touched: AgentModuleFieldUpserts_ACU;
   settledIndex: number;
@@ -1119,18 +970,6 @@ function fieldCommitPromote_ACU(input: {
   return { snapshot, changed, errors };
 }
 
-/**
- * 融合提交（生产入口）。
- *
- * 上游 agent-module-field-commit.ts 在此拆解并入现有帧/plan 路径，不另起文件、
- * 不另起写旁路：解析走受限 SQL 白名单（protocol），栏目校验走领域规则（本函数内
- * fieldCommitProblem_ACU，与事务层同强度），复算走 SQL 分栏层（只校验不持久化），
- * 持久化唯一形态是帧内 fieldUpserts delta（planAgentModuleFieldWrite_ACU），并受
- * 三门约束——聊天身份/目标楼层门、帧损坏门、保存前后基线/折叠回读门。
- * 有意不移植上游的领域提升（domainUpserts）：partial/complete 均不投影
- * 领域数组，完整条目只由整条 writes 路径产生；删除既有领域条目同样不支持，
- * 请走整行 retire。
- */
 export function commitAgentModuleFieldWrites_ACU(input: {
   chat: any[];
   targetIndex: number;
@@ -1138,9 +977,7 @@ export function commitAgentModuleFieldWrites_ACU(input: {
   role: AgentModuleWriterRole_ACU;
   resolvePage?: (handle: string) => AgentFieldPage_ACU | null;
   isCurrent?: () => boolean;
-  /** 真实完成的阶段号；写齐的卷条目提升为正式条目时按它校验阶段登记。缺省视为没有完成阶段。 */
   completedStageNumbers?: readonly number[];
-  /** 本次派工的修订号窗口；提交口在同一串行队列内维护，调用方只负责派工时初始化。 */
   revisionWindow?: AgentModuleRevisionWindow_ACU;
 }): Promise<AgentModuleFieldReceipt_ACU> {
   const prior = fieldCommitQueue_ACU.get(input.chat) ?? Promise.resolve();
@@ -1155,7 +992,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
     if (input.isCurrent?.() === false || getChatArray_ACU() !== input.chat
       || !input.chat[input.targetIndex] || (input.chat[input.targetIndex] as { is_user?: unknown }).is_user === true
       || input.targetIndex !== input.chat.length - 1) {
-      // 给出具体原因（上游 37948da1）：这不是字段错误，子代理据此按任务失效终止，不重写同一份 SQL 白烧写轮。
       const target = input.chat[input.targetIndex] as { is_user?: unknown } | undefined;
       const cause = input.isCurrent?.() === false ? '派工租约已失效'
         : getChatArray_ACU() !== input.chat ? '活动聊天已切换'
@@ -1169,16 +1005,12 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       receipt.rejected.push({ path: 'frame', reason: '资料帧损坏，拒绝在宽容抢救结果上写入' });
       receipt.partials = null; receipt.revisions = null; return receipt;
     }
-    // 窗口 head 与当前权威修订号不符，说明有本派工之外的写入：基线重置到最新版，之后只认模型重新读到的号。
     if (input.revisionWindow) for (const module of Object.keys(input.revisionWindow) as FieldCommitModule_ACU[]) {
       const current = folded.snapshot.revisions[module];
       if (input.revisionWindow[module]!.head !== current) input.revisionWindow[module] = { base: current, head: current };
     }
     const evidence = new Set<number>();
     input.chat.forEach((message, index) => {
-      // 证据楼白名单必须与 SQL 事务路径同判据（agent-main-loop.ts 的 aiEvidenceIndexes 用 isAiFloor_ACU）：
-      // TT 2.3.0 的一等工具楼与被 /hide 的隐藏楼都不算「已结算正文楼层」。用旧的「非 user 即 AI」
-      // 会让同一份意图在逐栏提交路径能把伏笔锚到工具楼上、在整行 writes 路径被拒——同域不同判。
       if (isAiFloor_ACU(message)) evidence.add(index);
     });
     const now = Date.now();
@@ -1190,7 +1022,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       const module = intent.module as FieldCommitModule_ACU;
       if (!modules.includes(intent.module)) { receipt.rejected.push({ path: `${module}#${intent.id || '(无 ID)'}`, reason: '角色无权写入该模块' }); continue; }
       if (intent.kind === 'delete') { receipt.rejected.push({ path: `${module}#${intent.id || '(无 ID)'}`, reason: 'TT 逐栏路径不支持删除/退役：既有条目请走整行 retire，草稿请逐栏 unset' }); continue; }
-      // INSERT 省略 id 时按模块顺序补号（移植上游 2a8472e）：story_arc 分 STORY-/VOL- 前缀，其余补 H/E/T 或沿用 WR-。
       if (intent.kind === 'insert' && !intent.id) {
         const taken = fieldCommitModuleTakenIds_ACU(module, folded, upserts, reserved);
         if (module === 'storyArc') {
@@ -1222,8 +1053,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       const key = `${module}#${id}`;
       const existing = fieldCommitDomainRow_ACU(folded.snapshot, module, id);
       const record = folded.fields.records[module]?.[id];
-      // 同值重发先认：折叠记录是权威当前值（快照领域行若有该栏也必须一致），
-      // 记 alreadySaved，不写不推修订号，也不卡 revision（数据一致，重发旧号无需模型再 read 一轮）。
       if (intent.kind === 'insert' && !reserved.has(key)) {
         const intentFields = Object.keys(intent.fields);
         const allSame = intentFields.length > 0 && !!record && intentFields.every(field =>
@@ -1241,11 +1070,8 @@ export function commitAgentModuleFieldWrites_ACU(input: {
           continue;
         }
       }
-      // 新行固定 0；省略修订号时按该规则自动补，模块修订号只约束显式写错的已有行（移植上游 56540c9+2a8472e）。
       const newInsert = intent.kind === 'insert' && !existing && !record && !reserved.has(key);
       if (intent.expectedRevision === undefined) intent.expectedRevision = newInsert ? 0 : folded.snapshot.revisions[module];
-      // 派工基线到当前之间的修订号只被本派工自己的提交推进过，模型抄到其中哪一版都指向同一读集，
-      // 由运行时接管为当前号；越过当前或早于基线的号仍按冲突拒绝（上游 5c02f861）。
       const window = input.revisionWindow?.[module];
       if (window && window.head === folded.snapshot.revisions[module]
         && intent.expectedRevision >= window.base && intent.expectedRevision <= window.head) intent.expectedRevision = window.head;
@@ -1265,7 +1091,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
         if ((field === 'plantedIndex' && existing) || (field === 'scope' && existing && existing.scope !== raw)) {
           receipt.rejected.push({ path: fieldPath, reason: '已登记的不可变栏目不能改写' }); continue;
         }
-        // 同值重发记 alreadySaved：折叠记录是权威当前值（快照领域行若有该栏也必须一致）。
         if (record && fieldCommitCanonical_ACU(record?.fields[field]?.value) === fieldCommitCanonical_ACU(raw)
           && (!existing || !Object.prototype.hasOwnProperty.call(existing, field)
             || fieldCommitCanonical_ACU(existing[field]) === fieldCommitCanonical_ACU(raw))) {
@@ -1308,7 +1133,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
             && Object.prototype.hasOwnProperty.call(writable, 'revealStatus')
             && !Object.prototype.hasOwnProperty.call(writable, 'revealIndex')
             && Object.keys(writable).length === 1) {
-            // 明确回退为未揭示时，旧资料残留的揭示楼层是可判定的脏字段；成对补写 null，避免把修复责任推回主会话。
             writable.revealIndex = null;
           } else if ((status === 'unrevealed' && reveal !== null) || (status !== 'unrevealed' && reveal === null)) {
             for (const field of ['revealStatus', 'revealIndex']) if (Object.prototype.hasOwnProperty.call(writable, field)) {
@@ -1318,9 +1142,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
         }
       }
       if (!Object.keys(writable).length) continue;
-      // 行缺 status 时自动补：story 补 active；volume 首条补 active、其余补 planned。
-      // 上游 2a8472e 口径：只要没有领域行、基线（含已有草稿记录）与本批写入都没有 status 就补，
-      // 覆盖“INSERT 未带 scope → UPDATE 才补上 scope”的草稿完成路径；已显式写过 status 的不动。
       if (module === 'storyArc' && !existing && !Object.prototype.hasOwnProperty.call(writable, 'status')) {
         const baseline: Record<string, unknown> = Object.fromEntries(
           Object.entries(record?.fields ?? {}).map(([field, entry]) => [field, entry.value]),
@@ -1341,10 +1162,8 @@ export function commitAgentModuleFieldWrites_ACU(input: {
         cell[field] = { value };
         accepted.push({ module, id, field, revision: 0 });
       }
-      // pageRef 回填的 url 随 title 同批落栏（来源仍以工具回执为准，不信任模型手写）。
       if (typeof (writable as Record<string, unknown>).__pageUrl_ACU === 'string') {
         cell.url = { value: (writable as Record<string, unknown>).__pageUrl_ACU as string };
-        // 来源元数据同批落栏，提升为正式条目时不丢失来源站点与抓取状态。
         const page = (writable as Record<string, unknown>).__page_ACU as AgentFieldPage_ACU;
         cell.source = { value: page.source };
         cell.query = { value: page.query };
@@ -1354,12 +1173,10 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       if (intent.kind === 'insert') reserved.add(key);
     }
     if (!Object.keys(upserts).length) {
-      // 无新写入但有同值确认（或仅剩已成立的删除）：按提交确认，不留待修复缺口。
       if ((receipt.rejected.length || (receipt.alreadySaved?.length ?? 0) > 0)
         && receipt.rejected.every(item => item.reason.startsWith('already_absent'))) receipt.status = 'committed';
       return receipt;
     }
-    // SQL 分栏层复算门：白名单/乐观锁与帧侧同强度；失败即整批拒绝，不落帧。
     let view: Awaited<ReturnType<typeof materializeAgentModuleSqlView_ACU>> | undefined;
     try {
       view = await materializeAgentModuleSqlView_ACU(folded.snapshot, folded.fields);
@@ -1380,7 +1197,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       receipt.sqlDiagnostics = message;
       return receipt;
     } finally { view?.dispose(); }
-    // 帧持久化门：基线快照 + 规划 + 保存 + 折叠回读，三者任一失败即补偿还原。
     const asJson = (value: unknown): string | undefined => JSON.stringify(value);
     const baselineIdentity = getActiveChatStorageIdentity_ACU(input.chat);
     const baselineFloors = input.chat.map(message => ({
@@ -1391,8 +1207,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
     }));
     const plan = planAgentModuleFieldWrite_ACU(input.chat, input.targetIndex, upserts, agentModuleFrameDeps_ACU());
     if (!plan.changed) {
-      // reason 由规划层给出（没有 AI 楼 / 有遗留帧待自愈 / 承载楼是旧式全量或损坏帧），
-      // 否则模型只会看到一句笼统的「未能规划出写入」，白烧写轮去重试同一份 SQL。
       receipt.rejected.push({ path: 'frame', reason: plan.reason ?? '资料帧未能规划出可回读的写入' });
       return receipt;
     }
@@ -1415,11 +1229,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       receipt.rejected.push({ path: 'host', reason: error instanceof Error ? error.message : String(error) });
       return receipt;
     }
-    // 保存后回读门：聊天身份/基线楼层未被顶替，且逐栏记录可读回。
-    // 豁免范围是「本次规划确实改写过的楼层」（plan.assignments），不是调用方给的 targetIndex：
-    // 帧的落点由 agent-module-frame 解析成「≤ targetIndex 的最近 AI 楼」（工具楼/隐藏楼尾时两者不同楼），
-    // 按 targetIndex 豁免会把合法写入判成 readback_failed；反过来，其余楼层一律要求逐字未变，
-    // 比旧写法更严——旧写法会放过「有人动了尾楼帧」这种真竞态。
     const plannedFloorIndexes = new Set(plan.assignments.map(item => item.index));
     const intact = getChatArray_ACU() === input.chat && getActiveChatStorageIdentity_ACU(input.chat) === baselineIdentity
       && input.chat.length === baselineFloors.length && baselineFloors.every((entry, index) => {
@@ -1444,8 +1253,6 @@ export function commitAgentModuleFieldWrites_ACU(input: {
       return receipt;
     }
     receipt.status = 'committed';
-    // 写齐的记录提升为正式领域条目；提升失败只留草稿，原因经 partials[].promotionError 回给模型
-    // （不进 rejected：栏目已保存，进 rejected 会让模型以为没写入而原样重发）。
     let settled = confirmed;
     const promotion = fieldCommitPromote_ACU({
       snapshot: confirmed.snapshot, baseFields: folded.fields, touched: upserts, settledIndex: input.targetIndex,
@@ -1476,18 +1283,6 @@ function rejectSnapshotEdit_ACU(message: string, details?: Record<string, unknow
   throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_AGENT_SNAPSHOT_INVALID', 'agent_persist', message, false, details));
 }
 
-/**
- * 用户手动改写资料快照。
- *
- * 与子代理写入的关键区别是「不容忍静默丢条目」：校验器为了容错会丢掉结构非法的单条记录，
- * 那对模型输出是合理的降级，但对用户编辑是数据丢失——用户会以为自己保存成功了。因此这里
- * 逐类比对条目数，只要有条目被丢弃就整份拒绝并指出是哪一类。
- * @param raw 用户编辑后的快照对象（可只带 hooks / infoGap / constraints / storyArc）
- * @param chat 聊天数组，缺省取当前聊天
- * @param options.expectedRevisions 用户载入草稿时各模块的修订号；与当前不一致说明编辑期间资料已被更新
- *   （通常是续写 Agent 写入），用陈旧草稿整体替换会抹掉那些写入，整份拒绝
- * @returns 落盘后的快照
- */
 export async function replaceAgentModuleSnapshotByUser_ACU(
   raw: unknown,
   chat?: any[],
@@ -1496,9 +1291,6 @@ export async function replaceAgentModuleSnapshotByUser_ACU(
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   const targetIndex = messages.length - 1;
   if (targetIndex < 0) rejectSnapshotEdit_ACU('当前聊天没有可承载资料快照的楼层');
-  // 帧只能落在可见 AI 楼（工具楼可被独立删除、隐藏楼用户看不见）。没有 AI 楼时写入会被规划层
-  // fail-closed 掉，而本函数照样 return validated ⇒ UI 弹「已保存」、重读却是空的，正是本函数
-  // 注释里写的「用户会以为自己保存成功了」。所以在这里就拒绝，并把原因说清楚。
   if (!messages.some(message => isAiFloor_ACU(message))) rejectSnapshotEdit_ACU('当前聊天没有可承载资料快照的 AI 楼层（用户楼、工具楼、隐藏楼都不能承载）');
   if (!isRecord_ACU(raw)) rejectSnapshotEdit_ACU('资料快照必须是 JSON 对象');
   const current = readAgentModuleSnapshot_ACU(messages);
@@ -1512,10 +1304,7 @@ export async function replaceAgentModuleSnapshotByUser_ACU(
     ...current,
     ...raw,
     schemaVersion: AGENT_MODULE_SCHEMA_VERSION_ACU,
-    // 手动保存不推进结算水位：用户改资料不代表未结算正文被结算过。保留现有水位，
-    // 新聊天的 -1 钳制为 0（校验器拒绝负值），上限钳制交给写盘函数。
     settledThroughIndex: Math.max(current.settledThroughIndex, 0),
-    // 手动编辑同样推进修订号：否则携带旧修订号的子代理写集会通过并覆盖用户刚保存的内容。
     revisions: {
       hooks: current.revisions.hooks + 1,
       infoGap: current.revisions.infoGap + 1,
@@ -1547,11 +1336,6 @@ export async function replaceAgentModuleSnapshotByUser_ACU(
   return validated;
 }
 
-/**
- * 从全部楼层清除资料快照字段。用于「一键清空」，只删扩展字段，绝不触碰正文。
- * @param chat 聊天数组，缺省取当前聊天
- * @returns 是否有楼层被改动
- */
 export async function clearAgentModuleField_ACU(chat?: any[]): Promise<boolean> {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   let changed = false;
@@ -1575,13 +1359,7 @@ function compareHooks_ACU(left: AgentHookEntry_ACU, right: AgentHookEntry_ACU): 
   return weight !== 0 ? weight : right.plantedIndex - left.plantedIndex;
 }
 
-/**
- * 渲染伏笔账本的热上下文。
- * @param snapshot 当前快照
- * @returns 自然语言文本；活跃条目超过上限时如实标注未展示数量
- */
 export function renderAgentHooksLedger_ACU(snapshot: AgentModuleSnapshot_ACU): string {
-  // 修订号必须放在首行：材料超长被截断时也不会丢失并发校验依据。
   const head = `当前修订号=${snapshot.revisions.hooks}`;
   const active = snapshot.hooks.filter(hook => !hook.retired);
   if (!active.length) return `${head}\n当前没有活跃伏笔。`;
@@ -1597,11 +1375,6 @@ export function renderAgentHooksLedger_ACU(snapshot: AgentModuleSnapshot_ACU): s
   return truncateAgentBlock_ACU(`${head}\n${lines.join('\n')}${tail}`);
 }
 
-/**
- * 渲染认知与信息差时间线。
- * @param snapshot 当前快照
- * @returns 自然语言文本，包含客观事实、读者已知、各角色知晓与揭示状态
- */
 export function renderAgentInfoGap_ACU(snapshot: AgentModuleSnapshot_ACU): string {
   const head = `当前修订号=${snapshot.revisions.infoGap}`;
   const active = snapshot.infoGap.filter(entry => !entry.retired);
@@ -1615,11 +1388,6 @@ export function renderAgentInfoGap_ACU(snapshot: AgentModuleSnapshot_ACU): strin
   return truncateAgentBlock_ACU(`${head}\n${lines.join('\n')}`);
 }
 
-/**
- * 渲染长期约束清单。
- * @param snapshot 当前快照
- * @returns 自然语言文本，每条包含约束内容与登记理由
- */
 export function renderAgentConstraints_ACU(snapshot: AgentModuleSnapshot_ACU): string {
   const head = `当前修订号=${snapshot.revisions.constraints}`;
   if (!snapshot.constraints.length) return `${head}\n当前没有登记的长期约束。`;
@@ -1627,7 +1395,6 @@ export function renderAgentConstraints_ACU(snapshot: AgentModuleSnapshot_ACU): s
   return truncateAgentBlock_ACU(`${head}\n${lines.join('\n')}`);
 }
 
-/** 总纲条目排序：全书方向永远在最前，其后按卷推进状态（active → planned → done）排列。 */
 const STORY_ARC_STATUS_WEIGHTS_ACU: Record<string, number> = { active: 0, planned: 1, done: 2 };
 
 function compareStoryArc_ACU(left: AgentStoryArcEntry_ACU, right: AgentStoryArcEntry_ACU): number {
@@ -1655,17 +1422,10 @@ function renderStoryArcEntry_ACU(entry: AgentStoryArcEntry_ACU): string {
   ].filter(Boolean).join('\n');
 }
 
-/**
- * 判断总纲是否已经立起来。全部条目退役等价于没有总纲——门禁按活跃条目判定，
- * 否则用户清空总纲后大纲派工会以为总纲还在。
- * @param snapshot 当前快照
- * @returns 存在任一活跃总纲条目时为 true
- */
 export function hasActiveStoryArc_ACU(snapshot: AgentModuleSnapshot_ACU): boolean {
   return snapshot.storyArc.some(entry => !entry.retired);
 }
 
-/** 判断是否存在可承载下一份阶段大纲的活动卷。全书方向本身不是阶段规划目标。 */
 export function hasActiveStoryArcVolume_ACU(snapshot: AgentModuleSnapshot_ACU): boolean {
   return snapshot.storyArc.some(entry => (
     entry.scope === 'volume'
@@ -1674,13 +1434,6 @@ export function hasActiveStoryArcVolume_ACU(snapshot: AgentModuleSnapshot_ACU): 
   ));
 }
 
-/**
- * 找出已完成但没有登记进任何活跃 volume 条目 stageNumbers 的阶段编号。
- * 这些阶段是总纲进度的空洞：卷台阶不知道自己已经被走过，后续判断「本卷该收了没」就没有依据。
- * @param snapshot 当前快照
- * @param completedStageNumbers 已完成的阶段编号
- * @returns 未登记的阶段编号，升序去重
- */
 export function findUnregisteredStageNumbers_ACU(snapshot: AgentModuleSnapshot_ACU, completedStageNumbers: readonly number[]): number[] {
   const registered = new Set<number>();
   for (const entry of snapshot.storyArc) {
@@ -1690,10 +1443,6 @@ export function findUnregisteredStageNumbers_ACU(snapshot: AgentModuleSnapshot_A
   return [...new Set(completedStageNumbers)].filter(stageNumber => !registered.has(stageNumber)).sort((left, right) => left - right);
 }
 
-/**
- * 渲染活动卷给阶段规划与审查使用的集中上下文。
- * 阶段承载与卷收束是两层事实：stageNumbers 是卷已承载的阶段，completedStageNumbers 才是正文已完成的阶段。
- */
 export function renderAgentActiveVolumePlanningContext_ACU(snapshot: AgentModuleSnapshot_ACU, completedStageNumbers: readonly number[]): string {
   const volumes = snapshot.storyArc.filter(entry => entry.scope === 'volume' && !entry.retired);
   const active = volumes.filter(entry => entry.status === 'active');
@@ -1723,12 +1472,6 @@ export function renderAgentActiveVolumePlanningContext_ACU(snapshot: AgentModule
   ].join('\n');
 }
 
-/**
- * 渲染故事总纲的热上下文。
- * @param snapshot 当前快照
- * @param completedStageNumbers 已真实完成的阶段编号
- * @returns 自然语言文本；总纲为空时明确指出由 open_round 固定工作流建立
- */
 export function renderAgentStoryArc_ACU(snapshot: AgentModuleSnapshot_ACU, completedStageNumbers: readonly number[] = []): string {
   const head = `当前修订号=${snapshot.revisions.storyArc}`;
   const active = snapshot.storyArc.filter(entry => !entry.retired);
@@ -1775,7 +1518,6 @@ interface RetirableEntry_ACU {
 function renderModuleEntries_ACU<Entry extends RetirableEntry_ACU>(spec: AgentModuleReadSpec_ACU<Entry>, ids?: readonly string[]): string {
   const head = `当前修订号=${spec.revision}`;
   if (!ids || !ids.length) {
-    // 全量读默认只列活跃条目；退休条目可被搜索命中并按 ID 精读，避免全量视图被历史噪音撑大。
     const active = spec.entries.filter(entry => entry.retired !== true);
     const retiredCount = spec.entries.length - active.length;
     if (!active.length) return `${head}\n${spec.label}当前没有活跃条目。${retiredCount ? `另有 ${retiredCount} 条已退休条目，可用 search 命中后按 ID 精读。` : ''}`;
@@ -1792,30 +1534,18 @@ function renderModuleEntries_ACU<Entry extends RetirableEntry_ACU>(spec: AgentMo
   return lines.join('\n');
 }
 
-/**
- * 按 ID 精读伏笔账本（含退休条目）；不传 ID 则输出全部活跃条目，支撑 `$HOOKS_LEDGER` / `$HOOKS_LEDGER:ID1,ID2`。
- */
 export function renderAgentHooksByIds_ACU(snapshot: AgentModuleSnapshot_ACU, ids?: readonly string[]): string {
   return renderModuleEntries_ACU({ label: '伏笔账本', revision: snapshot.revisions.hooks, entries: snapshot.hooks, render: renderHookFull_ACU }, ids);
 }
 
-/**
- * 按 ID 精读信息差时间线（含退休条目）；不传 ID 则输出全部活跃条目，支撑 `$INFO_GAP` / `$INFO_GAP:ID1,ID2`。
- */
 export function renderAgentInfoGapByIds_ACU(snapshot: AgentModuleSnapshot_ACU, ids?: readonly string[]): string {
   return renderModuleEntries_ACU({ label: '信息差时间线', revision: snapshot.revisions.infoGap, entries: snapshot.infoGap, render: renderInfoGapFull_ACU }, ids);
 }
 
-/**
- * 按 ID 精读长期约束；不传 ID 则输出全量，支撑 `$CONSTRAINTS` / `$CONSTRAINTS:ID1,ID2`。
- */
 export function renderAgentConstraintsByIds_ACU(snapshot: AgentModuleSnapshot_ACU, ids?: readonly string[]): string {
   return renderModuleEntries_ACU({ label: '长期约束清单', revision: snapshot.revisions.constraints, entries: snapshot.constraints, render: renderConstraintFull_ACU }, ids);
 }
 
-/**
- * 按 ID 精读故事总纲（含已废止条目）；不传 ID 则输出全部活跃条目，支撑 `$STORY_ARC` / `$STORY_ARC:ID1,ID2`。
- */
 export function renderAgentStoryArcByIds_ACU(snapshot: AgentModuleSnapshot_ACU, ids?: readonly string[], completedStageNumbers: readonly number[] = []): string {
   const entries = renderModuleEntries_ACU({ label: '故事总纲', revision: snapshot.revisions.storyArc, entries: snapshot.storyArc, render: renderStoryArcEntry_ACU }, ids);
   return ids?.length ? entries : `${entries}\n\n${renderAgentActiveVolumePlanningContext_ACU(snapshot, completedStageNumbers)}`;
@@ -1833,16 +1563,10 @@ function renderChronologyEntry_ACU(entry: AgentChronologyEntry_ACU): string {
   ].filter(Boolean).join('\n');
 }
 
-/** 年代学记录按结算次序展示：updatedIndex 相同（同一次结算多条转换）时保持登记顺序。 */
 function sortChronology_ACU(entries: readonly AgentChronologyEntry_ACU[]): AgentChronologyEntry_ACU[] {
   return [...entries].sort((left, right) => left.updatedIndex - right.updatedIndex);
 }
 
-/**
- * 渲染故事年代学账本的热上下文。
- * @param snapshot 当前快照
- * @returns 自然语言文本；空账本时明确说明时间事实只能由维护代理依据真实正文结算
- */
 export function renderAgentChronology_ACU(snapshot: AgentModuleSnapshot_ACU): string {
   const head = `当前修订号=${snapshot.revisions.chronology}`;
   const active = sortChronology_ACU(snapshot.chronology.filter(entry => !entry.retired));
@@ -1857,9 +1581,6 @@ export function renderAgentChronology_ACU(snapshot: AgentModuleSnapshot_ACU): st
   ].join('\n') + retiredNote);
 }
 
-/**
- * 按 ID 精读故事年代学账本（含已作废条目）；不传 ID 则输出全部活跃条目，支撑 `$CHRONOLOGY` / `$CHRONOLOGY:ID1,ID2`。
- */
 export function renderAgentChronologyByIds_ACU(snapshot: AgentModuleSnapshot_ACU, ids?: readonly string[]): string {
   return renderModuleEntries_ACU({ label: '故事年代学账本', revision: snapshot.revisions.chronology, entries: sortChronology_ACU(snapshot.chronology), render: renderChronologyEntry_ACU }, ids);
 }
@@ -1878,7 +1599,6 @@ const WEB_REF_STATUS_LABELS_ACU: Record<AgentWebRefEntry_ACU['sourceStatus'], st
   blocked: '被拦截',
 };
 
-/** 唯一会进入预览上下文的资料形态：名称 + 一句话简介。 */
 function renderWebRefPreview_ACU(entry: AgentWebRefEntry_ACU): string {
   const flags = [
     entry.tags.length ? entry.tags.join('/') : '',
@@ -1888,7 +1608,6 @@ function renderWebRefPreview_ACU(entry: AgentWebRefEntry_ACU): string {
   return `- [${entry.id}]「${entry.title}」${entry.brief || '（无简介）'}${flags.length ? `（${flags.join('；')}）` : ''}`;
 }
 
-/** 按 ID 查询时才给自由格式详情与来源；网页原文不会被保存。 */
 function renderWebRefFull_ACU(entry: AgentWebRefEntry_ACU): string {
   return [
     `- [${entry.id}]「${entry.title}」来源=${WEB_REF_SOURCE_LABELS_ACU[entry.source]} 状态=${WEB_REF_STATUS_LABELS_ACU[entry.sourceStatus]}${entry.retired ? ' 已退休' : ''}`,
@@ -1901,7 +1620,6 @@ function renderWebRefFull_ACU(entry: AgentWebRefEntry_ACU): string {
   ].filter(Boolean).join('\n');
 }
 
-/** 将所有活跃资料压成预览，供主 Agent 运行时快照注入。 */
 export function renderAgentWebRefsCatalog_ACU(snapshot: AgentModuleSnapshot_ACU, enabled: boolean): string {
   const active = snapshot.webRefs.filter(entry => !entry.retired);
   if (!active.length) {
@@ -1915,7 +1633,6 @@ export function renderAgentWebRefsCatalog_ACU(snapshot: AgentModuleSnapshot_ACU,
   ].join('\n'));
 }
 
-/** 不传 ID 也只返回预览；按 ID 才返回详情。 */
 export function renderAgentWebRefsByIds_ACU(snapshot: AgentModuleSnapshot_ACU, ids?: readonly string[]): string {
   if (!ids || !ids.length) {
     const head = `当前修订号=${snapshot.revisions.webRefs}`;

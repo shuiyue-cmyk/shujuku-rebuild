@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-/**
- * 删除当前聊天后被存盘写回的补删（TT 2.4.0 源码核实的删除顺序：删文件 → 切到别的聊天 → CHAT_DELETED）。
- * 删除事件只带文件名，所以靠「切换时记下刚关掉的聊天」判断删的是不是打开中的那个。
- */
 const m = vi.hoisted(() => ({
   api: {} as any,
   fetchNames: vi.fn(async (_avatar: string): Promise<Set<string> | null> => new Set()),
@@ -33,7 +29,6 @@ function openChat(name: string, avatar = 'aria.png'): void {
 beforeEach(() => {
   vi.clearAllMocks();
   for (const key of Object.keys(m.api)) delete m.api[key];
-  // 清掉上一个用例留下的「刚关掉的聊天」
   takeDeletedOpenChatCandidate_ACU('');
   openChat('起点');
 });

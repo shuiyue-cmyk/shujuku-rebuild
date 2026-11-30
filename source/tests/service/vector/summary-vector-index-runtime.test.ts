@@ -65,7 +65,6 @@ vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
   readVectorIndexJsonFile_ACU: vi.fn(),
 }));
 vi.mock('../../../src/service/ai/api-call', () => ({callAIWithPreset_ACU: (...a: any[]) => h.callAI(...a) }));
-// 宿主头固定注入 CSRF 令牌：rerank 网关一旦混入宿主请求头，下方「不夹带宿主请求头」用例立即变红。
 vi.mock('../../../src/data/gateways/ai-gateway', async (importOriginal) => ({
   ...((await importOriginal<any, { [key: string]: unknown }>()) as Record<string, unknown>),
   getHostRequestHeaders_ACU: () => ({ 'X-CSRF-Token': 'host-csrf-secret' }),
@@ -90,9 +89,6 @@ vi.mock('../../../src/service/vector/vector-memory-config', () => ({
 }));
 vi.mock('../../../src/service/vector/summary-vector-index-archive-service', () => ({
   findSummaryTable_ACU: () => h.summaryTable,
-  // 真实契约返回 { rows, skippedRowCount, error }；此前 mock 直接返回数组导致
-  // buildLiveSummaryVectorRows_ACU 取 prepared.rows 恒为 undefined → live 表恒空 →
-  // 只要 summaryTable 非 null 就恒判 stale，对账分支从未被真实测试。
   buildPreparedRows_ACU: () => ({ rows: h.preparedRows, skippedRowCount: 0, error: '' }),
 }));
 vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
@@ -145,8 +141,6 @@ vi.mock('../../../src/service/vector/summary-vector-mirror-rebuild', () => ({
 vi.mock('../../../src/service/vector/summary-vector-mirror-writer', () => ({
   buildCurrentSummaryVectorEmbeddingIdentity_ACU: () => ({ endpointFingerprint: 'ep', model: 'model', dimension: 2, sourceTextVersion: 2 }),
 }));
-// runtime 去重签名使用 currentChatFileIdentifier_ACU，mock 掉 state-manager
-// 避免加载真实的重量级运行时状态模块。
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentChatFileIdentifier_ACU: 'chat-a',
   getCurrentIsolationKey_ACU: () => 'iso-source',
@@ -454,7 +448,6 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
 
     const second = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'find secret relic', source: 'generation_after_commands' });
     expect(second).toMatchObject({ success: true, skipped: true, reason: 'deduped' });
-    // 完整链路（embedding 请求）没有第二次执行。
     expect(h.createEmbeddings.mock.calls.length).toBe(callsAfterFirst);
   });
 
@@ -480,10 +473,7 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
 
     h.config.rerankEndpoint = 'https://rerank.test';
     h.config.rerankModel = 'rerank-model';
-    // 镜像路径带 skipped_within_topk：默认 topK=10 会跳过 rerank，测试需压低 topK 才能跑到空评分支。
     h.config.topK = 2;
-    // 网关 V1-f 覆盖度守卫要求条数对齐：返回与 documents 等长、但 index 全越界的评分，
-    // 才能穿透到 runtime 空评分支（empty_response），条数不足会先抛错走 failed 分支。
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       const sent = JSON.parse(String(init.body));
       return {
@@ -519,7 +509,6 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
     h.config.rerankModel = 'rerank-model';
     h.config.rerankApiKey = 'sk-rerank';
     h.config.topK = 1;
-    // 本库网关带 V1-f 覆盖度守卫（部分打分即抛错回退），mock 按请求 documents 逐条回填评分。
     const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
       const sent = JSON.parse(String(init.body));
       return {
@@ -562,7 +551,6 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
     h.config.rerankModel = 'rerank-model';
     h.config.topK = 1;
     h.config.rerankBatchSize = 300;
-    // 同一行两个 chunk 都命中：rerank 只应为该行发一条 document。
     h.chunks = [
       ...h.chunks,
       { ...chunk_ACU(h.rows[0], 'secret relic second chunk of old row', [1, 0]), chunkId: 'chunk-old-2', textHash: 'hash-old-2' },
@@ -616,7 +604,6 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
       summary: row.summary,
       chronicleText: '',
     }));
-    // 分数与全局 index 反向：只有跨批合并正确时，最后一批的行才会成为 top。
     const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
       return {
@@ -676,9 +663,6 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
   });
 
   it('T2：chunk 向量维度与 query 不一致时 cosine 返回 0，混维 chunk 不进入 dense 候选', async () => {
-    // query 向量为 2 维（beforeEach: embedding [1, 0]），将 denseRow 的 chunk 改成 3 维。
-    // 改动前 cosineSimilarity_ACU 会 Math.min 截断后照常打分；改动后维度不一致直接返回 0，
-    // 被 summaryIndexMinScore=0.95 过滤，dense 候选只剩维度一致的 chunk。
     h.chunks = h.chunks.map((chunk: any) =>
       chunk.rowKey === 'dense' ? { ...chunk, vector: [1, 0, 0.5] } : chunk,
     );
@@ -687,12 +671,9 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
     const result = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'secret relic', source: 'mixed-dimension' });
 
     expect(result.success).toBe(true);
-    // 混维 chunk 被剔除：dense 候选不包含该行。
-    // （维度一致的 oldRow [0,1] 与 query [1,0] 正交，得分 0 也被 minScore 过滤，故 dense=0）
     expect(result.denseCandidateCount).toBe(0);
     expect(result.sparseCandidateCount).toBeGreaterThanOrEqual(1);
     const content = createdContent_ACU();
-    // 混维 denseRow 不进入内容（余弦 0），BM25 命中的 oldRow 兜底注入。
     expect(content).toContain('old sparse summary');
     expect(content).not.toContain('dense summary');
   });

@@ -113,12 +113,6 @@ function buildDecisionBackup_ACU(
   };
 }
 
-/**
- * Commits only an evaluator-authorized action. Before mutation, source evidence and scope
- * are refreshed to reject stale decisions; a merge candidate is then deterministically
- * constructed from the frozen decision without replaying it as a post-generation proof.
- * The host is called exactly once on a successful commit.
- */
 export async function commitMixedStorageDecision_ACU(options: MixedStorageCommitOptions_ACU): Promise<MixedStorageCommitResult_ACU> {
   const { decision, action, isolationConfig } = options;
   if (!decision.allowedActions.includes(action)) return commitFailure_ACU(decision, 'decision does not authorize this action');
@@ -206,7 +200,6 @@ export async function commitMixedStorageDecision_ACU(options: MixedStorageCommit
   const finalScopeError = scopeError_ACU(decision);
   if (finalScopeError) return commitFailure_ACU(decision, finalScopeError);
 
-  // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
   const rollbackLiveChat = applyCandidateTableFieldsToLiveChat_ACU(chat, candidateChat);
   try {
     await saveChatToHostStrict_ACU();

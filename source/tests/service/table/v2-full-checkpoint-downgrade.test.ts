@@ -1,9 +1,3 @@
-/**
- * v2-full-checkpoint-downgrade — 单根不变量的共用降级工具。
- * 降级 fallback entry 必须把 checkpoint 的 restoreUpToAiFloor 导入声明
- * 原样带过去（对齐 chat-service 轮转降级的双胞胎修复，上游 issue #18 第五条），
- * 否则追平前沿会跳回该帧楼层，「已追平」误报在下一次边界轮转后复现。
- */
 import { describe, expect, it } from 'vitest';
 import { downgradeOtherFullCheckpoints_ACU } from '../../../src/service/table/v2-full-checkpoint-downgrade';
 
@@ -36,7 +30,6 @@ describe('downgradeOtherFullCheckpoints_ACU（G04-04）', () => {
       restoreUpToAiFloor: 7,
       operations: [{ kind: 'data_replace', reason: 'import' }],
     });
-    // keepIndex 的根帧保持不动
     expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint?.kind).toBe('full');
   });
 

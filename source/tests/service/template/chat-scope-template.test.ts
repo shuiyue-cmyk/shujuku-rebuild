@@ -1,7 +1,3 @@
-/**
- * tests/service/template/chat-scope-template.test.ts
- * Template Scope 管理 单元测试（B+C 组）
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -21,13 +17,11 @@ const {
   mockSaveCurrentProfileTemplate,
   mockSetTableTemplate,
   mockReadProfileTemplate,
-  // chat-scope-guide mocks
     mockMigrateLegacyTemplateScope,
     mockClearChatSheetGuideData,
     mockGetChatSheetGuideData,
     mockBuildChatSheetGuideDataFromTemplateObj,
     mockSetChatSheetGuideDataForIsolationKey,
-  // chat-scope-sheet mocks
   mockSanitizeChatSheetsObject,
   mockSetChatScopedConfigContainer,
   mockSetChatSheetGuideContainer,
@@ -76,7 +70,6 @@ const {
   }),
 }));
 
-// ═══ Mocks ═══
 
 vi.mock('../../../src/shared/defaults-json.js', () => ({
   DEFAULT_TABLE_TEMPLATE_ACU: '{}',
@@ -177,7 +170,6 @@ vi.mock('../../../src/shared/data-constants', () => ({
   normalizeIsolationCode_ACU: vi.fn((code: string) => String(code || '').trim()),
 }));
 
-// mock chat-scope-guide（template 的循环依赖）
 vi.mock('../../../src/service/template/chat-scope/chat-scope-guide', () => ({
   migrateLegacyTemplateScopeForCurrentChat_ACU: mockMigrateLegacyTemplateScope,
   clearChatSheetGuideDataForIsolationKey_ACU: mockClearChatSheetGuideData,
@@ -186,7 +178,6 @@ vi.mock('../../../src/service/template/chat-scope/chat-scope-guide', () => ({
   setChatSheetGuideDataForIsolationKey_ACU: mockSetChatSheetGuideDataForIsolationKey,
 }));
 
-// mock chat-scope-sheet
 vi.mock('../../../src/service/template/chat-scope/chat-scope-sheet', () => ({
   sanitizeChatSheetsObject_ACU: mockSanitizeChatSheetsObject,
 }));
@@ -220,14 +211,12 @@ beforeEach(() => {
   Object.keys(mockCurrentJsonTableData).forEach(k => delete mockCurrentJsonTableData[k]);
 });
 
-// ═══ normalizeTemplateScopeIsolationKey_ACU ═══
 describe('normalizeTemplateScopeIsolationKey_ACU', () => {
   it('有效字符串原样返回', () => {
     expect(normalizeTemplateScopeIsolationKey_ACU('tag_1')).toBe('tag_1');
   });
 });
 
-// ═══ sanitizeTemplateSnapshotForChat_ACU ═══
 describe('sanitizeTemplateSnapshotForChat_ACU', () => {
 
   it('按 sheet 键顺序委派 orderNo 补齐', () => {
@@ -250,7 +239,6 @@ describe('sanitizeTemplateSnapshotForChat_ACU', () => {
   });
 });
 
-// ═══ getCurrentChatTemplateScopeState_ACU ═══
 describe('getCurrentChatTemplateScopeState_ACU', () => {
 
   it('preset_link 旧状态读取时物化为 chat_override 快照', () => {
@@ -282,7 +270,6 @@ describe('getCurrentChatTemplateScopeState_ACU', () => {
   });
 });
 
-// ═══ setCurrentChatTemplateScopeState_ACU ═══
 describe('setCurrentChatTemplateScopeState_ACU', () => {
 
   it('preset_link 写入时物化为 chat_override 快照', () => {
@@ -324,9 +311,6 @@ describe('setCurrentChatTemplateScopeState_ACU', () => {
       { reason: 'clear' },
     );
 
-    // inherit_global 应删除 slot
-    // 如果 template 为空则删除 template 键
-    // 如果 container 无 payload 则删除 _acu_scoped_config
     expect(mockGetChatFirstLayerMessage).toHaveBeenCalled();
   });
 
@@ -410,7 +394,6 @@ describe('setCurrentChatTemplateScopeState_ACU', () => {
   });
 });
 
-// ═══ buildChatTemplatePresetLinkState_ACU ═══
 describe('buildChatTemplatePresetLinkState_ACU', () => {
   it('构建 preset_link 状态', () => {
     const result = buildChatTemplatePresetLinkState_ACU({
@@ -422,7 +405,6 @@ describe('buildChatTemplatePresetLinkState_ACU', () => {
   });
 });
 
-// ═══ listChatTemplatePresetEntries_ACU ═══
 describe('listChatTemplatePresetEntries_ACU', () => {
 
   it('有 archive 数据返回排序后的条目', () => {
@@ -450,7 +432,6 @@ describe('listChatTemplatePresetEntries_ACU', () => {
   });
 });
 
-// ═══ upsertChatTemplatePresetEntry_ACU ═══
 describe('upsertChatTemplatePresetEntry_ACU', () => {
 
   it('有效 chat_override 状态插入条目', () => {
@@ -473,7 +454,6 @@ describe('upsertChatTemplatePresetEntry_ACU', () => {
   });
 });
 
-// ═══ clearCurrentChatTemplateSnapshots_ACU ═══
 describe('clearCurrentChatTemplateSnapshots_ACU', () => {
 
   it('清理当前隔离标识的模板覆盖、归档、指导表和旧版表头指导', async () => {
@@ -553,14 +533,11 @@ describe('clearCurrentChatTemplateSnapshots_ACU', () => {
   });
 });
 
-// ═══ getGlobalTemplateSnapshotForCurrentProfile_ACU ═══
 describe('getGlobalTemplateSnapshotForCurrentProfile_ACU', () => {
 
   it('无保存模板时回退到默认', () => {
     mockReadProfileTemplate.mockReturnValue(null);
-    // TABLE_TEMPLATE_ACU 是 '{}'，sanitize 后可能返回 null
     const result = getGlobalTemplateSnapshotForCurrentProfile_ACU();
-    // 验证不抛错
     expect(mockReadProfileTemplate).toHaveBeenCalled();
   });
 });

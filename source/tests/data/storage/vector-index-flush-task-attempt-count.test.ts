@@ -1,13 +1,3 @@
-/**
- * tests/data/storage/vector-index-flush-task-attempt-count.test.ts
- * flush task attemptCount 生命周期验收。
- * claim（status→flushing）逐次自增；markReady 成功写 ready 时必须归零，
- * 否则跨代累计会在 5 次上限处被 flush queue 误判为 failed_terminal。
- *
- * 用最小 IndexedDB stub 驱动真实 hot-cache 代码（不 mock 模块自身），
- * 仅覆盖 flush task 链路用到的行为：open/onupgradeneeded、
- * transaction(store).objectStore().get/put/delete、microtask request → macrotask oncomplete 事件序。
- */
 import { beforeEach, describe, expect, it } from 'vitest';
 
 type Listener = (() => void) | null;
@@ -19,7 +9,6 @@ class FakeRequest {
     onerror: Listener = null;
 
     constructor() {
-        // success 事件延后到 microtask，确保调用方同步挂好 handler 后才触发。
         Promise.resolve().then(() => this.onsuccess?.());
     }
 }
@@ -54,7 +43,6 @@ class FakeTransaction {
     onabort: Listener = null;
 
     constructor(private store: FakeObjectStore) {
-        // oncomplete 走 macrotask：晚于本轮所有 request microtask（含 handler 内的 put）。
         setTimeout(() => this.oncomplete?.(), 0);
     }
 
@@ -136,7 +124,6 @@ describe('V1-a flush task attemptCount 生命周期', () => {
         const nextClaim = await upsertSummaryVectorFlushTask_ACU({
             ...scope, mode: 'sync', status: 'flushing', generation: 2,
         });
-        // 未修复时这里会得到 3（旧 attemptCount 被 ready 记录保留并被下一次 claim 累加）。
         expect(nextClaim?.attemptCount).toBe(1);
     });
 });

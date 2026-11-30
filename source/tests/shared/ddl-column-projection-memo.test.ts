@@ -1,7 +1,3 @@
-/**
- * 列定义解析结果可按 DDL 文本缓存，表头和隐藏列配置每次重新读取。
- * 测试覆盖输入变化、返回值隔离、解析失败及与未缓存实现的等价性。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({ warns: [] as any[][] }));
@@ -48,7 +44,6 @@ function makeSheet(overrides: {
   } as any;
 }
 
-/** 朴素参考：与优化前同形态的独立实现（DDL 每次现解，其余逐元素现读）。 */
 function naiveProjection(sheet: any) {
   const headers = Array.isArray(sheet?.content?.[0]) ? sheet.content[0].map((value: any) => String(value ?? '')) : [];
   const ddlColumns = parseDDLColumnInfos_ACU(String(sheet?.sourceData?.ddl || ''));
@@ -122,7 +117,6 @@ describe('getSheetColumnProjection_ACU DDL 解析记忆化', () => {
 
     const projection = getSheetColumnProjection_ACU(mismatched);
 
-    // DDL 串没变 → 命中缓存（不重解析）；但表头变了，投影必须跟着变。
     expect(projection).toEqual(naiveProjection(mismatched));
     expect(projection.columns.map((column) => column.header)).toEqual(['row_id', '名称', '旧备注']);
     expect(projection.columns.map((column) => column.hidden)).toEqual([false, false, true]);

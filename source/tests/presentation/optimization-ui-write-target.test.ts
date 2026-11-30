@@ -1,12 +1,4 @@
-/**
- * tests/presentation/optimization-ui-write-target.test.ts
- * 正文优化写回前复核楼层身份（滑动 / 删楼 / 切聊天后不写错楼）。
- * 手动确认多轮，末轮「跳过」时写回前几轮已确认的结果，填表交给调度层。
- * 重新优化对话框里 AI 返回的 summary 必须转义。
- * 无感模式「查看对比」toast 的延迟入口按楼层身份快照复核后再「重新优化」。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 class MiniJQ_ACU {
@@ -191,7 +183,6 @@ describe('手动确认模式', () => {
     h.state.settings.contentOptimizationSettings = { enabled: true, autoApply: false, minLength: 1, loopCount: 2 };
   });
 
-  // 末轮对话框没有「跳过」按钮；用户确认过的前几轮结果在末轮「无需优化」或失败时同样会丢。
   it.each([
     ['末轮无需优化', { success: true, optimizations: [], summary: '', optimizedContent: '' }],
     ['末轮请求失败', { success: false, error: 'boom' }],
@@ -208,7 +199,6 @@ describe('手动确认模式', () => {
     expect(h.replace).toHaveBeenCalledTimes(1);
     expect(h.chat[1].mes).toBe('旧回复：夜色漫过窗台');
     expect(h.record).toHaveBeenCalledOnce();
-    // 填表由调度层在本流程结束后统一触发，确认流程自己不再触发（避免早跑时抢在 MVU 解析前填表）
     expect(h.triggerAutoUpdate).not.toHaveBeenCalled();
   });
 
@@ -275,7 +265,6 @@ describe('G01-01 无感模式「查看对比」toast：重新优化前复核楼�
     h.state.settings.contentOptimizationSettings = { enabled: true, autoApply: true, seamlessMode: true, showDiff: true, minLength: 1, loopCount: 1 };
   });
 
-  /** 跑完一次无感自动替换，拿到完成提示里的「查看对比」动作并点开只读结果对话框。 */
   async function openResultDialogFromToast() {
     h.perform.mockImplementationOnce(async (content: string) => optimizeResult(content, '屋檐', '窗台'));
     expect(await executeContentOptimization_ACU(1)).toBe(true);
@@ -315,7 +304,6 @@ describe('G01-01 无感模式「查看对比」toast：重新优化前复核楼�
 
   it('toast 出现后上方删楼导致楼号位移：按 message_id 重定位，重新优化仍作用在原楼层', async () => {
     await openResultDialogFromToast();
-    // 删掉上方的用户楼：目标楼从下标 1 位移到 0
     h.chat.splice(0, 1);
     h.perform.mockClear();
     h.perform.mockImplementationOnce(async (content: string) => optimizeResult(content, '窗台', '屋檐'));
@@ -323,7 +311,6 @@ describe('G01-01 无感模式「查看对比」toast：重新优化前复核楼�
     click('#acu-opt-result-reoptimize');
     await vi.waitFor(() => expect(h.perform).toHaveBeenCalledTimes(1));
 
-    // 重新优化读到的是原楼层写回后的正文（含「窗台」），而不是位移后下标 1 上的别的楼
     expect(String(h.perform.mock.calls[0][0])).toContain('窗台');
   });
 });

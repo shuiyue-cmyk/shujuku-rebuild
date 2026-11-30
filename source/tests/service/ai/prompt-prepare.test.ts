@@ -1,14 +1,5 @@
-/**
- * tests/service/ai/prompt-prepare.test.ts
- * formatTableForSqliteMode 纯函数单元测试
- *
- * 策略：mock getEffectiveSeedRowsForSheet_ACU，直接测试格式化输出
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// ═══════════════════════════════════════════════════════════════
-// Mock 设置
-// ═══════════════════════════════════════════════════════════════
 
 const mockGetEffectiveSeedRows = vi.fn(() => []);
 const mockEnsureChatSheetGuideSeeded = vi.fn().mockResolvedValue(null);
@@ -29,7 +20,6 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   ensureChatSheetGuideSeeded_ACU: (...args: any[]) => mockEnsureChatSheetGuideSeeded(...args),
   attachSeedRowsToCurrentDataFromGuide_ACU: (...args: any[]) => mockAttachSeedRows(...args),
   getSortedSheetKeys_ACU: vi.fn((data: any) => data ? Object.keys(data).filter((k: string) => k.startsWith('sheet_')) : []),
-  // 模板范围默认「未知」，即不过滤，保持既有用例语义。
   resolveTemplateScope_ACU: vi.fn(() => null),
   filterSheetKeysByTemplateScope_ACU: vi.fn((keys: string[]) => [...keys]),
   projectSheetForTemplateScope_ACU: vi.fn((sheet: any) => sheet),
@@ -51,7 +41,6 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get settings_ACU() { return mockSettings; },
 }));
 
-// 请求级读取上下文底层依赖世界书网关；测试统一 mock 网关以隔离宿主 API。
 const mockLorebookList = vi.fn<() => Promise<any[]>>(async () => []);
 const mockLorebookEntries = vi.fn<(...args: any[]) => Promise<any[]>>(async () => []);
 vi.mock('../../../src/data/gateways/worldbook-gateway', async (importOriginal) => {
@@ -299,15 +288,12 @@ describe('formatTableForSqliteMode', () => {
     expect(result).toContain('-- 当前数据 (1 rows)');
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // seedRows
-  // ═══════════════════════════════════════════════════════════════
   it('使用 seedRows 时输出提示', () => {
     mockGetEffectiveSeedRows.mockReturnValue([['1', '铁剑'], ['2', '药水']]);
     const table = {
       name: '背包物品表',
       sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT);' },
-      content: [['row_id', 'item_name']], // 无数据行
+      content: [['row_id', 'item_name']],
       updateConfig: {},
     };
     const result = formatTableForSqliteMode(table, 0, 'sheet_0', null);
@@ -315,9 +301,6 @@ describe('formatTableForSqliteMode', () => {
     expect(result).toContain('-- 当前数据 (2 rows)');
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 行数限制
-  // ═══════════════════════════════════════════════════════════════
   it('总结表超过10行时只显示最后10行', () => {
     const rows: any[][] = [['row_id', 'content']];
     for (let i = 1; i <= 15; i++) {
@@ -429,10 +412,9 @@ describe('prepareAIInput_ACU — 显式 tableData 模式', () => {
         updateConfig: {},
       },
     };
-    // 模拟 extract/exclude 规则：AI 内容中的“被排除关键词”被过滤掉。
     mockApplyContextTagFilters.mockImplementation((content: string) =>
       content.replace(/被排除关键词/g, '').trim());
-    mockSettings.tableContextExtractTags = 'tag'; // 触发过滤分支
+    mockSettings.tableContextExtractTags = 'tag';
     mockSettings.tableContextExtractRules = '';
     mockSettings.tableContextExcludeTags = 'exclude';
     mockSettings.tableContextExcludeRules = '';
@@ -620,8 +602,6 @@ describe('prepareAIInput_ACU — 显式 tableData 模式', () => {
   });
 
   it('返回 $9 世界书内容与请求内表名 resolver', async () => {
-    // 候选作用域契约（§3.2）：生成条目只在候选来源（manualSelection / enabledEntries /
-    // Agent greenlight / 注入目标 / 角色绑定）内的书中可解析。书 A 需显式进入候选。
     mockSettings.characterSettings = {
       default: { worldbookConfig: { source: 'manual', manualSelection: ['书A'], enabledEntries: {}, injectionTarget: '' } },
     };

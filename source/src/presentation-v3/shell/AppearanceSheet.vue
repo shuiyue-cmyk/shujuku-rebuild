@@ -130,14 +130,12 @@ const modeOptions = [
   { value: 'advanced', label: '高手' },
 ];
 
-/** 默认风格下选了 Claude 配色主题：提示还有完整的 Claude 界面风格（只问一次，见 claude-style-suggestion）。 */
 function pickTheme(id: AcuV2ThemeId): void {
   themeStore.setTheme(id);
   void suggestClaudeStyleOnce_UB(id);
 }
 
 async function setMode(value: string): Promise<void> {
-  // 基础/高手模式的可见页互斥，切模式必然换页：与侧栏切模式一样先过守卫，否则页内草稿静默丢失
   if (value === uiMode.mode || !(await canLeaveCurrentPage())) return;
   uiMode.setMode(value as AcuV2UiMode);
   router.ensureActiveVisible();

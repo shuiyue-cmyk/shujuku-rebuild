@@ -36,7 +36,6 @@
 </template>
 
 <script setup lang="ts">
-/** 世界书条目位置：位置＋深度＋顺序三项一行。 */
 import type { VisualizerPlacementDraft } from '../../../presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import UbInput from '../../ui/UbInput.vue';
 import UbRow from '../../ui/UbRow.vue';

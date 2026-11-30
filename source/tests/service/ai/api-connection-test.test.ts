@@ -1,6 +1,3 @@
-/**
- * API 页「测试连接」：用当前填写的配置发一条最短请求，结果结构化返回、从不向界面抛错。
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings } = vi.hoisted(() => ({

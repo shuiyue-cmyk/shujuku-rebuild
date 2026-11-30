@@ -1,11 +1,3 @@
-/**
- * service/vector/summary-vector-mirror-rebuild.ts — 统一重建路径
- *
- * replay/checkpoint.data 取 C 时刻 rowId 集合；与当前纪要表对得上则只索引 C。
- * C 为空或对不上时把当前纪要表写入 vector_full（否则没有 table entry 可挂 delta）。
- * 写 checkpoint@C → 清 C..H 旧 delta → strict save → 立刻 flush 补仍未镜像的 C..H。
- * rebuild_repair 复用当前 head 中读回校验通过的 refs；initial / rebuild_user 全量 embedding。
- */
 
 import { createEmbeddings_ACU, isVectorEmbeddingError_ACU } from '../../data/gateways/vector-embedding-gateway';
 import {
@@ -57,10 +49,6 @@ import { runScopedRetentionGcAfterFlush_ACU } from './summary-vector-index-chat-
 import type { SummaryVectorIndexContentPackChunk_ACU, SummaryVectorIndexExternalFileRef_ACU } from './summary-vector-index-types';
 import { createSummaryVectorMirrorUndoLog_ACU, type SummaryVectorMirrorUndoLog_ACU } from './summary-vector-mirror-undo';
 
-/**
- * 重建 / 修复一律直读盘上文件，不走镜像内存缓存：缓存会让外部删掉的文件在本次会话里看起来仍可读，
- * 修复据此「复用」一个已不存在的 pack，刷新后召回就会缺块。重建是低频操作，正确性优先。
- */
 const FRESH_READ_ACU = { fresh: true } as const;
 
 export type SummaryVectorMirrorRebuildReason_ACU = 'initial' | 'rebuild_user' | 'rebuild_repair';
@@ -72,7 +60,6 @@ export interface SummaryVectorMirrorRebuildResult_ACU {
     skippedRowCount: number;
     chunkCount: number;
     reason?: string;
-    /** 失败可重试性（与归档路径同口径）：凭据/请求/协议契约类错误为 terminal，重试无意义。 */
     retryability?: 'retryable' | 'terminal';
     errors: string[];
 }
@@ -116,11 +103,6 @@ function inspectCheckpointRowIds_ACU(sheet: any): { rowIds: string[]; duplicates
     return { rowIds, duplicates, emptyCount };
 }
 
-/**
- * 重建纳入 vector_full 的 rowId 集合。
- * C 与当前表能对上时只吃 C（V2 不变量）；对不上或 C 为空时，用当前纪要表 seed，
- * 否则空 C + 看不到 table entry 的 H 行会永远变成 0 行索引。
- */
 export function selectRebuildSourceRowIds_ACU(options: {
     checkpointRowIds: string[];
     preparedRowIds: string[];
@@ -145,17 +127,14 @@ export type SummaryVectorMirrorRowRemovalSnapshot_ACU =
     | { kind: 'none' }
     | {
         kind: 'ready';
-        /** 拍快照时的聊天：发布按它定 scope、进事务核对，切了聊天就拒绝，不把这边的剩余行发到别的聊天。 */
         chatKey: string;
         sourceTableKey: string;
         embedding: SummaryVectorEmbeddingIdentity_ACU;
         rows: Array<{ rowId: string; chunks: SummaryVectorChunkRef_ACU[] }>;
         packRefs: SummaryVectorPackRef_ACU[];
-        /** 快照拍摄时源表 full checkpoint 的指纹。derived_metadata 提交不 bump 修订号，发布事务只能用内容指纹检出快照后的并发行写。 */
         expectedBaseFingerprint: string;
     };
 
-/** 从当前 head 去掉清理范围内的 rowId，保留仍有 chunk 的行。 */
 export function selectRetainedVectorMirrorRows_ACU(
     head: Iterable<[string, SummaryVectorChunkRef_ACU[]]>,
     excludedRowIds: Iterable<string>,
@@ -172,9 +151,6 @@ export function selectRetainedVectorMirrorRows_ACU(
         .sort((left, right) => left.rowId.localeCompare(right.rowId));
 }
 
-/**
- * 清表前拍摄 V2 head。reload / 模板临时根之后旧 fingerprint 对不上，不能再 resolve。
- */
 export async function snapshotSummaryVectorMirrorExcludingRows_ACU(options: {
     excludedRowIds: string[];
     sourceTableKey?: string;
@@ -238,10 +214,6 @@ async function stripSummaryVectorMirrorFrames_ACU(
     });
 }
 
-/**
- * reload 之后把清表前拍下的剩余行发布到当前 C。
- * 剩余可以为空，但必须沿用旧 embedding（dimension>0），禁止写出非法空 checkpoint。
- */
 export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
     snapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null | undefined,
 ): Promise<SummaryVectorMirrorRebuildResult_ACU> {
@@ -331,7 +303,6 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         packRefs,
     };
 
-    // 字段级撤销：只回滚本次写过的镜像字段，不覆盖整段聊天。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
 
     try {
@@ -346,7 +317,6 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
             workingDataMode: 'none',
         }, async (ctx) => {
             ctx.assertFresh?.('vector_mirror_row_removal:before_write');
-            // 镜像 flush 走 derived_metadata 不 bump 修订号，assertFresh 看不见快照之后的行写：以快照指纹复核当前 head，失配即放弃发布（交回队列按新头重放）。
             if (snapshot.expectedBaseFingerprint) {
                 const freshBase = locateSummaryVectorMirrorBase_ACU(chat, isolationKey);
                 const freshFingerprint = freshBase?.frame.checkpoint?.kind === 'full'
@@ -544,7 +514,6 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
             embedding.dimension = embeddings[0].length;
         } catch (error: any) {
             const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? (error as any).cause : error;
-            // 与归档路径同口径：凭据/请求/协议契约三类错误重试无意义，标 terminal 早停。
             const kind = isVectorEmbeddingError_ACU(embeddingError) ? String((embeddingError as any).kind || '') : '';
             const credential = kind === 'credential'
                 || Number((embeddingError as any).httpStatus) === 401 || Number((embeddingError as any).httpStatus) === 403;
@@ -556,7 +525,6 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
             });
         }
     } else if (reusable.size > 0 && reusedVectorDimension > 0) {
-        // 全部复用、本轮没有新嵌：维度以复用向量的实际维度为准，不能沿用（可能写错的）配置值。
         embedding.dimension = reusedVectorDimension;
     }
 
@@ -597,7 +565,6 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         });
     }
 
-    // 复用行只在 textHash 与实时哈希一致时复用，新嵌行直接取实时哈希：两者都等于实时行的源文本哈希。
     const rows = source.rowIds.map((rowId) => ({
         rowId,
         chunks: newRefsByRow.get(rowId) || [],
@@ -666,7 +633,6 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
             errors: [error?.message || String(error || '重建 manifest 上传失败')],
         });
     }
-    // 复用的既有 manifest 不进回收/发布列表：失败时不能删，成功时它本来就已发布。
     if (manifestPersist.createdNew !== false) files.push(manifestPersist.file);
 
     const checkpoint: SummaryVectorIndexMirrorCheckpointV2_ACU = {
@@ -682,7 +648,6 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         packRefs,
     };
 
-    // 字段级撤销：只回滚本次写过的镜像/legacy 向量字段，不覆盖整段聊天与其他隔离槽。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
 
     try {
@@ -772,7 +737,6 @@ export function chatHasSummaryVectorMirror_ACU(chat: any[] | null | undefined): 
     });
 }
 
-/** 当前 isolation 槽是否已有带行的 V2 向量 checkpoint。空 vector_full 不算已有数据。 */
 export function currentEnvironmentHasSummaryVectorMirror_ACU(
     chat: any[] | null | undefined,
     isolationKey: string,

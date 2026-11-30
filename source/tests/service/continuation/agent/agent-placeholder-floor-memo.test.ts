@@ -1,7 +1,3 @@
-/**
- * 正文占位符在冷、热路径必须与未缓存的实现逐字一致。
- * 编辑、滑动、重生成、增删楼层、更换规则或重载聊天后，缓存必须反映新值。
- */
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -31,7 +27,6 @@ const OTHER_RULES: AgentContextRules_ACU = {
 };
 const FLOOR_COUNT = 60;
 
-/** 交替用户/AI 楼，每层正文带标签，便于验证规则过滤与窗口语义。 */
 function buildChat(): any[] {
   return Array.from({ length: FLOOR_COUNT }, (_, index) => (index % 2 === 0
     ? { mes: `用户楼层 ${index}`, is_user: true }
@@ -46,7 +41,6 @@ function resolveContext(chat: any[], rules?: AgentContextRules_ACU): any {
   return { ...source(chat, rules), moduleSnapshot: buildEmptyAgentModuleSnapshot_ACU(), settledThroughIndex: 5, execution: {}, originInstruction: '' };
 }
 
-// ── 朴素参考实现（优化前逐字照抄的语义，用来钉死等价） ────────────────────────
 
 function naiveText(message: any, rules?: AgentContextRules_ACU): string {
   const raw = String(message?.mes ?? '').trim();
@@ -61,7 +55,6 @@ function naiveFloors(chat: any[], rules?: AgentContextRules_ACU): Array<{ index:
 }
 
 function naiveWindow(chat: any[], rules: AgentContextRules_ACU | undefined, window = 8): Array<{ index: number; text: string }> {
-  // 与 listAgentStoryWindowFloors_ACU 同口径：窗口 ≤ 0 直接空（注意 slice(-0) 是全量）。
   return window > 0 ? naiveFloors(chat, rules).slice(-window) : [];
 }
 
@@ -106,7 +99,6 @@ function naiveRange(chat: any[], rules: AgentContextRules_ACU | undefined, start
   return hit.map(floor => `【楼层 ${floor.index}】\n${floor.text}`).join('\n\n');
 }
 
-// ── 判别测试 ──────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
   __resetAgentPlaceholderResolverCachesForTests_ACU();
@@ -118,7 +110,6 @@ describe('P0-6 楼层提取记忆化：增量正确性', () => {
     renderEverything(chat, RULES);
     chat.push({ mes: '<keep>新 AI 楼层</keep>', is_user: false });
     const after = renderEverything(chat, RULES);
-    // 若记忆化漏掉数组增长（只比数组引用不比长度），新楼层正文会缺席——这是正确性，不只是开销。
     expect(after.text).toContain('新 AI 楼层');
   });
 });
@@ -137,7 +128,6 @@ describe('P0-6 楼层提取记忆化：输出等价（提示词字节形态）',
     };
     expect(cold).toEqual(hot);
     expect(cold).toEqual(naive);
-    // 窗口切片语义（起点/是否含 AI 楼/文本裁剪）逐条钉住。
     expect(listAgentStoryWindowFloors_ACU(source(chat, RULES))).toEqual(naiveWindow(chat, RULES));
   });
 
@@ -173,13 +163,10 @@ describe('P0-6 楼层提取记忆化：失效路径', () => {
   it('mes 重赋值（编辑 / swipe / 重生成）后必须读到新文本', () => {
     const chat = buildChat();
     renderEverything(chat, RULES);
-    // 编辑正文（45 楼落在 $STORY_RANGE:40-50 区间内）
     chat[45].mes = '<keep>被编辑过的正文</keep>';
     expect(renderEverything(chat, RULES).range).toContain('被编辑过的正文');
-    // swipe 切走再切回：宿主换的是另一个字符串
     chat[45].mes = '<keep>另一 swipe 的正文</keep>';
     expect(renderEverything(chat, RULES).range).toBe(naiveRange(chat, RULES, 40, 50));
-    // 原地赋值成等值字符串不算变更（字符串按值判定）
     const same = chat[45].mes;
     chat[45].mes = `${same}`;
     expect(renderEverything(chat, RULES).range).toBe(naiveRange(chat, RULES, 40, 50));
@@ -194,10 +181,8 @@ describe('P0-6 楼层提取记忆化：失效路径', () => {
     expect(listAgentStoryWindowFloors_ACU(source(chat, RULES)).length).toBe(before.length);
     chat.splice(10, 0, { mes: '<keep>插入的 AI 楼</keep>', is_user: false });
     expect(listAgentStoryWindowFloors_ACU(source(chat, RULES))).toEqual(naiveWindow(chat, RULES));
-    // 楼层对象整体换新（宿主重载聊天 / 撤销恢复）
     chat[5] = { ...chat[5], mes: '<keep>换新的楼层对象</keep>' };
     expect(listAgentStoryWindowFloors_ACU(source(chat, RULES))).toEqual(naiveWindow(chat, RULES));
-    // 用户楼/隐藏楼身份位原地变化也必须立刻生效（校验指纹含 AI 楼判定）
     chat[7].is_user = true;
     expect(listAgentStoryWindowFloors_ACU(source(chat, RULES))).toEqual(naiveWindow(chat, RULES));
   });
@@ -208,7 +193,6 @@ describe('P0-6 楼层提取记忆化：失效路径', () => {
     const other = renderEverything(chat, OTHER_RULES);
     expect(other.range).toBe(naiveRange(chat, OTHER_RULES, 40, 50));
     expect(renderEverything(chat, RULES).range).toBe(naiveRange(chat, RULES, 40, 50));
-    // 规则数组被原地改内容同样不得串味
     RULES.excludeRules.push({ start: '<x>', end: '</x>' });
     expect(renderEverything(chat, RULES).range).toBe(naiveRange(chat, RULES, 40, 50));
     RULES.excludeRules.pop();
@@ -225,9 +209,6 @@ describe('P0-6 开头摘要有界扫描：与朴素压平逐字等价', () => {
     __resetAgentPlaceholderResolverCachesForTests_ACU();
     renderAgentStoryCatalog_ACU({ chat, contextRules: undefined, storyWindowFloors: 8, storyTailFloors: 3 });
     const counters = __readAgentPlaceholderResolverCountersForTests_ACU();
-    // 复杂度合同（非精确值）：朴素压平要扫两层共 8000+ 码元；有界扫描必须远小于正文长度、
-    // 且真的扫过（>0，防计数点被删后空转绿）。
-    // 确切数字（41 码元/层）是实现细节不钉——输出正确性由下条对抗样本与模糊测试锁定。
     expect(counters.openingScanChars).toBeGreaterThan(0);
     expect(counters.openingScanChars).toBeLessThan(long.length);
   });
@@ -369,7 +350,6 @@ describe('未结算窗口选择（移植上游 5f8afe3a）', () => {
     };
     const selection = resolveAgentUnsettledStoryWindow_ACU(context);
     expect(selection.floors.map(floor => floor.index)).toEqual([51, 53, 55, 57, 59]);
-    // 窗口首楼落在已完成区间内、选中首楼在其后：起点顺延到区间之后。
     expect(selection.startIndex).toBe(50);
   });
 

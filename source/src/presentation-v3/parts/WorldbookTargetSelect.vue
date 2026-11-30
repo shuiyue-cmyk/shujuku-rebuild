@@ -46,7 +46,6 @@ const options = computed<UbSelectOption[]>(() => {
     });
   }
   for (const name of names) out.push({ value: name, label: name });
-  // 当前值被筛掉时仍保留一项，避免选择框显示成"未选择"
   if (props.modelValue && !out.some(o => o.value === props.modelValue) && props.names.includes(props.modelValue)) {
     out.push({ value: props.modelValue, label: props.modelValue });
   }

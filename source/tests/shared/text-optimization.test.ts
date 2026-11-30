@@ -1,15 +1,9 @@
-/**
- * tests/shared/text-optimization.test.ts
- * 正文优化纯逻辑函数 单元测试
- */
 import { describe, it, expect, vi } from 'vitest';
 
-// mock 日志函数
 vi.mock('../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logError_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
-  // 与 shared/utils 真实实现同语义：数组规则（对象/竖线字符串）+ 旧标签字符串回退
   normalizeExcludeRules_ACU: (rulesInput: any, legacyTags = '') => {
     const normalized: Array<{ start: string; end: string }> = [];
     const seen = new Set<string>();
@@ -62,9 +56,6 @@ import {
   stripMvuUpdateBlocks_ACU,
 } from '../../src/shared/text-optimization';
 
-// ═══════════════════════════════════════════════════════════════
-// removePunctuation_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('removePunctuation_ACU', () => {
 
   it('保留中文字符', () => {
@@ -76,43 +67,28 @@ describe('removePunctuation_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// mapCleanPositionToOriginal_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('mapCleanPositionToOriginal_ACU', () => {
 
   it('含标点的文本正确映射', () => {
-    // "你，好" → clean: "你好"
-    // clean[0] = '你' → original[0]
-    // clean[1] = '好' → original[2]
     const result = mapCleanPositionToOriginal_ACU('你，好', 0, 2);
     expect(result.start).toBe(0);
     expect(result.end).toBe(3);
   });
 
   it('起始位置在标点之后', () => {
-    // "，你好" → clean: "你好"
-    // clean[0] = '你' → original[1]
     const result = mapCleanPositionToOriginal_ACU('，你好', 0, 1);
     expect(result.start).toBe(1);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// findParagraphMatch_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('findParagraphMatch_ACU', () => {
 
   it('短文本（<10字符去标点后）返回 -1', () => {
     const result = findParagraphMatch_ACU('短', '这是一段包含短的文本');
-    // 精确匹配会成功
     expect(result.start).not.toBe(-1);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// trimPunctuation_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('trimPunctuation_ACU', () => {
 
   it('无标点时原样返回', () => {
@@ -123,9 +99,6 @@ describe('trimPunctuation_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// applyOptimizations_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('applyOptimizations_ACU', () => {
   it('精确替换成功', () => {
     const result = applyOptimizations_ACU('你好世界', [
@@ -167,9 +140,6 @@ describe('applyOptimizations_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// 标签排除规则 · 写回保护（用户拍板 B 语义：命中排除段的建议不写回、不占替换数）
-// ═══════════════════════════════════════════════════════════════
 describe('排除规则写回保护（filterOptimizationsByExcludeRules_ACU + applyOptimizations_ACU）', () => {
   const COMMENT_RULE = { start: '<!--', end: '-->' };
   const BODY_A = '夜色漫过屋檐，她收起最后一封信。';
@@ -194,7 +164,6 @@ describe('排除规则写回保护（filterOptimizationsByExcludeRules_ACU + app
     expect(outcome.dropped[0].index).toBe(1);
     expect(outcome.dropped[0].reason).toContain('命中排除段');
     expect(outcome.kept).toHaveLength(0);
-    // 「共 N 处改进」按 kept 统计 → 被丢弃的建议不占数
     expect(outcome.kept.length).toBe(0);
 
     const result = applyOptimizations_ACU(CONTENT, [opt], { excludeRules: [COMMENT_RULE] });
@@ -245,7 +214,6 @@ describe('排除规则写回保护（filterOptimizationsByExcludeRules_ACU + app
     expect(applyOptimizations_ACU(CONTENT, opts, { excludeRules: [] })).toBe(baseline);
     expect(applyOptimizations_ACU(CONTENT, opts, { excludeRules: [], excludeTags: '' })).toBe(baseline);
 
-    // 未配置规则时维持旧行为：注释段内的建议照样写回（这正是启用规则后要保护的场景）
     expect(baseline).toContain('改写一');
     expect(baseline).not.toContain('这里的伏笔保持原样');
 
@@ -347,8 +315,6 @@ describe('块 7 复审 R7-01：写回不改动引号', () => {
   });
 });
 
-// MVU 把变量更新写成 <UpdateVariable>/<JSONPatch> 块留在正文里，手动重试还会按标签裁掉旧块重解析。
-// 替换模型改了块内文字，变量与正文就对不上，所以无论用户配没配排除规则，块内都不许写回。
 describe('MVU 变量更新块始终受写回保护', () => {
   const BODY = '她推开门，屋里一片寂静。';
   const BLOCK = '<UpdateVariable>\n<JSONPatch>[{"op":"replace","path":"/好感度","value":12}]</JSONPatch>\n</UpdateVariable>';

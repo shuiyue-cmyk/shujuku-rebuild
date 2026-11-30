@@ -1,7 +1,3 @@
-/**
- * tests/service/plot/plot-orchestrator.test.ts
- * 剧情推进编排逻辑 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings, mockIsProcessing, mockSetIsProcessing, mockFlightModeActive } = vi.hoisted(() => ({
@@ -39,7 +35,6 @@ beforeEach(() => {
   mockFlightModeActive.mockReturnValue(false);
 });
 
-// ═══ orchestrateAfterCommandsStrategy1_ACU ═══
 describe('orchestrateAfterCommandsStrategy1_ACU', () => {
   it('规划成功返回 planned', async () => {
     const msg = { is_user: true, mes: '你好' };
@@ -79,7 +74,6 @@ describe('orchestrateAfterCommandsStrategy1_ACU', () => {
   });
 });
 
-// ═══ orchestrateAfterCommandsStrategy2_ACU ═══
 describe('orchestrateAfterCommandsStrategy2_ACU', () => {
   it('规划成功返回 planned', async () => {
     const runPlanning = vi.fn().mockResolvedValue('规划结果');

@@ -45,14 +45,12 @@ const execution_ACU = () => ({
   nodeTurnNumber: 2,
 });
 
-/** 游标已经推进到下一轮：用来构造「上一轮已结束」的轮次边界。 */
 const nextTurnContext_ACU = () => {
   const base = execution_ACU();
   base.node.turns = [...base.node.turns, { id: 'turn-3', goal: '收网' }];
   return { ...base, turn: { id: 'turn-3', goal: '收网' } as any, turnNumber: 3, nodeTurnNumber: 3 };
 };
 
-/** 已立总纲的快照：outline-architect 的派工门禁要求总纲非空，绝大多数用例都处于这个常态。 */
 const snapshotWithArc_ACU = (): AgentModuleSnapshot_ACU => {
   const snapshot = buildEmptyAgentModuleSnapshot_ACU();
   snapshot.storyArc = [
@@ -63,17 +61,8 @@ const snapshotWithArc_ACU = (): AgentModuleSnapshot_ACU => {
   return snapshot;
 };
 
-/**
- * 只统计「守门人」出现次数的确定性计数器（每次出现记 2 tokens）。
- * 阈值口径是完整上下文（提示词骨架也计入），预算用例若走真实估算会依赖默认提示词的长度，
- * 提示词一改测试就碎；用它把开销钉在近似 0，只让填充词决定总量。
- */
 const fillerTokens_ACU = async (text: string): Promise<number> => (text.match(/守门人/g)?.length ?? 0) * 2;
 
-/**
- * 构造一份超出预算的两轮会话：turn-1 是可丢弃的旧轮次，turn-2 是最后通告的轮次。
- * 最近一轮永远完整保留，所以必须有两个轮次分组才谈得上压缩。
- */
 const overBudgetConversation_ACU = (filler: string): AgentConversationSnapshot_ACU => appendAgentConversation_ACU(buildEmptyAgentConversation_ACU(), [
   { kind: 'turn', text: '开始新的一轮规划：第 1 阶段 · 第 1/6 轮', digest: '第 1 阶段 · 第 1/6 轮', turnKey: 'stage-1#0#turn-1' },
   { kind: 'agent', text: filler, digest: '交付写作指导', turnKey: 'stage-1#0#turn-1' },
@@ -90,7 +79,6 @@ interface Harness_ACU {
   outlineCalls: string[];
   presetRoles: string[];
   setContext: (factory: () => any) => void;
-  /** 当前内存态的持久会话，用来断言迭代输出与工具结果是否被真的记进会话。 */
   conversation: () => AgentConversationSnapshot_ACU;
   conversationWrites: AgentConversationSnapshot_ACU[];
 }
@@ -160,7 +148,6 @@ function harness_ACU(options: {
     readModuleSnapshot: () => snapshot,
     writeModuleSnapshot: async (_chat, index, next) => { written.push({ index, snapshot: next }); snapshot = next; },
     readConversation: () => conversation,
-    // 分段落盘的内存替身：把新消息接到会话尾部，与真实实现同样按 id 去重。
     appendConversationMessages: async (_chat, prepared: readonly AgentConversationMessage_ACU[]) => {
       if (options.failToolResultWrite && prepared.some(message => message.kind === 'tool')) {
         throw new Error('simulated tool result persistence failure');
@@ -174,7 +161,6 @@ function harness_ACU(options: {
       return true;
     },
     readCompactionMark: options.readCompactionMark ?? (() => persistedCompactionMark),
-    // 压缩标记的内存替身：保存权威 V2 mark，并应用与 readAgentConversation_ACU 相同的投影。
     writeCompactionMark: async (_chat, mark) => {
       if (options.compactionWrite === 'throw') throw new Error('simulated compaction write failure');
       if (options.compactionWrite === 'false') return false;
@@ -191,7 +177,6 @@ function harness_ACU(options: {
 
   const settings = buildDefaultContinuationSettings_ACU();
   settings.internalAiRetryLimit = 1;
-  // 运行预算已开放为 UI 设置，规划器以 settings.agentRunBudget 为准；测试注入的预算同步到这里。
   settings.agentRunBudget = { maxIterations: 4, maxDelegations: 4, maxSameAgent: 2, maxConcurrent: 2, maxReads: 8, maxExtraReads: 1, ...options.budget };
   settings.apiPresetMode = options.apiPresetMode ?? 'fixed';
   settings.fixedApiPresetName = 'p1';
@@ -241,10 +226,8 @@ describe('小说正文目录', () => {
     await h.planner.plan(h.request);
 
     const joined = h.mainCalls[0].map(message => message.content).join('\n');
-    // 默认尾部全文楼数为 2，两个 AI 楼层都落在尾部全文里。
     expect(joined).toContain('主角推开铁门。');
     expect(joined).toContain('守门人挡在门后，右手藏着黑色晶屑。');
-    // 用户在酒馆里输入的楼层不是小说正文，不该被当成上下文喂回去。
     expect(joined).not.toContain('我要进禁区');
     expect(joined).not.toContain('【楼层 2】');
   });
@@ -270,12 +253,10 @@ describe('主 Agent 会话记录', () => {
     expect(firstAction.digest).toBe('派工 1 项');
     expect(firstAction.text).toContain('mainline-planner');
     expect(toolResult.text).toContain('主线要点');
-    // 每条消息都带上本轮游标，压缩时才能按轮次成组丢弃。
     expect(new Set(h.conversation().messages.map(message => message.turnKey))).toEqual(new Set([h.conversation().messages[0].turnKey]));
     expect(h.conversation().messages[0].turnKey).toBe('stage-1#0#turn-2');
     expect(h.conversationWrites.length).toBeGreaterThan(0);
 
-    // 第二次迭代看到的是自己上一次的原始输出（assistant）与回灌的工具结果（user）。
     const second = h.mainCalls[1];
     const actionIndex = findIndex_ACU(second, '"agentName":"mainline-planner"');
     expect(second[actionIndex].role).toBe('assistant');
@@ -297,14 +278,12 @@ describe('主 Agent 会话记录', () => {
     const userIndex = findIndex_ACU(first, '这一轮别急着揭穿守门人');
     expect(first[userIndex].role).toBe('user');
     expect(first[userIndex].content.startsWith('【用户】')).toBe(true);
-    // 运行时快照追加在会话尾部，用户消息仍按发生顺序排在换轮通告之前。
     expect(userIndex).toBeLessThan(findIndex_ACU(first, '本轮预算状态'));
     expect(userIndex).toBeLessThan(findIndex_ACU(first, '开始新的一轮规划'));
   });
 
   it('新一轮开始时把超出预算的早期轮次浓缩成交接报告', async () => {
     const filler = '守门人'.repeat(400);
-    // 会话最后通告的是 turn-2，本次运行的游标是 turn-3：上一轮已结束，正处在轮次边界。
     const h = harness_ACU({
       conversation: overBudgetConversation_ACU(filler),
       historyTokenBudget: 200,
@@ -321,10 +300,8 @@ describe('主 Agent 会话记录', () => {
     expect(messages[0].text).toContain('第 1 阶段 · 第 1/6 轮');
     expect(messages[0].text).toContain('交付写作指导');
     expect(messages.some(message => message.text === filler)).toBe(false);
-    // 刚结束的那一轮完整保留，主 Agent 不会忘记自己从哪儿接上。
     expect(messages.some(message => message.kind === 'turn' && message.turnKey === 'stage-1#0#turn-2')).toBe(true);
     expect(readAgentSessionLog_ACU().some(entry => entry.title.includes('会话历史已压缩'))).toBe(true);
-    // 交接报告正文作为独立条目插进会话流，用户在界面上直接看到 AI 可见性边界。
     const handoffEntry = readAgentSessionLog_ACU().find(entry => entry.kind === 'handoff');
     expect(handoffEntry?.title).toContain('此前内容对当前 AI 不可见');
     expect(handoffEntry?.detail).toBe(messages[0].text);
@@ -375,9 +352,6 @@ describe('主 Agent 会话记录', () => {
 
   it('同一轮内到达阈值只登记不压缩，留到下一轮开始时再做', async () => {
     const filler = '守门人'.repeat(400);
-    // 最后通告的就是本次运行的游标 turn-2：这一轮还没走完（中断恢复或同游标重跑）。
-    // 填充词计数下总量约 800 tokens（加上正文里的零星出现），预算取 600：超出但没到两倍，
-    // 因此走登记而非越界压缩。
     const h = harness_ACU({
       conversation: overBudgetConversation_ACU(filler),
       historyTokenBudget: 600,
@@ -388,15 +362,12 @@ describe('主 Agent 会话记录', () => {
     expect(h.mainCalls).toHaveLength(0);
 
     const messages = h.conversation().messages;
-    // 历史没有被重塑：既没有交接报告，早期消息也仍在原处。
     expect(messages.some(message => message.kind === 'handoff')).toBe(false);
     expect(messages.some(message => message.text === filler)).toBe(true);
     expect(readAgentSessionLog_ACU().some(entry => entry.title.includes('会话历史已压缩'))).toBe(false);
-    // 阈值到了要如实告诉用户，只是执行时机推迟。
     const deferred = readAgentSessionLog_ACU().find(entry => entry.title.includes('已到 token 阈值'));
     expect(deferred?.detail).toContain('下一轮开始前');
 
-    // 同一份会话在游标推进到 turn-3 后再跑，这时才真正压缩。
     const next = harness_ACU({
       conversation: h.conversation(),
       historyTokenBudget: 600,
@@ -423,14 +394,12 @@ describe('主 Agent 会话记录', () => {
     expect(h.conversation().messages[0].kind).toBe('handoff');
     expect(h.handoffCalls).toHaveLength(2);
     const compacted = readAgentSessionLog_ACU().find(entry => entry.title.includes('会话历史已压缩'));
-    // 越界压缩必须自报原因，不能让用户以为轮次边界规则失效了。
     expect(compacted?.detail).toContain('本轮尚未结束');
   });
 
   it('阈值统计的是实际读取的完整上下文：提示词骨架也计入，会话很小时同样触发压缩', async () => {
     const snapshot = overBudgetConversation_ACU('这一轮只有寥寥数语');
     const known = new Set(snapshot.messages.map(message => message.text));
-    // 会话消息每条记 1 token，其余文本（即渲染出的提示词骨架）按长度计——骨架远超阈值 50。
     const h = harness_ACU({
       conversation: snapshot,
       historyTokenBudget: 50,
@@ -441,8 +410,6 @@ describe('主 Agent 会话记录', () => {
     await expect(h.planner.plan(h.request)).rejects.toMatchObject({ error: { code: 'CONTINUATION_AGENT_SNAPSHOT_INVALID' } });
     expect(h.mainCalls).toHaveLength(0);
 
-    // 会话本身只有 3 tokens，交接报告会更大；压缩无进展时必须保留旧投影，
-    // 由最终完整请求预检阻断，而不是伪造一份更长的 handoff。
     expect(h.conversation().messages[0].kind).toBe('turn');
     expect(readAgentSessionLog_ACU().some(entry => entry.title.includes('会话历史已压缩'))).toBe(false);
   });
@@ -471,8 +438,6 @@ describe('主 Agent 会话记录', () => {
   });
 
   it('压缩范围内有实质用户发言时系统派工 requirements-maintainer，不占主 Agent 派工额度', async () => {
-    // 本地子代理运行时有出站预算检查（字符估算约 800 tokens）：预算取 1500，
-    // 既大于出站上下文，又小于压缩前历史（填充词 2000 tokens），复现上游用例的触发条件。
     const filler = '守门人'.repeat(1000);
     const conversation = appendAgentConversation_ACU(buildEmptyAgentConversation_ACU(), [
       { kind: 'turn', text: '开始新的一轮规划：第 1 阶段 · 第 1/6 轮', digest: '第 1 阶段 · 第 1/6 轮', turnKey: 'stage-1#0#turn-1' },
@@ -537,7 +502,6 @@ describe('主 Agent read/search 工具批次', () => {
     expect(toolMessages[0].text).toContain('伏笔账本');
     expect(toolMessages[1].text).toContain('不再重注');
     expect(toolMessages.every(message => !message.text.includes('最新快照'))).toBe(true);
-    // 第二次迭代读到第一次的调阅内容。
     expect(h.mainCalls[1].some(message => message.content.includes('伏笔账本'))).toBe(true);
   });
 
@@ -639,14 +603,12 @@ describe('主 Agent 提示词装配', () => {
     expect(messages[0].role).toBe('system');
     expect(storyIndex).toBeGreaterThan(0);
     expect(historyIndex).toBeGreaterThan(storyIndex);
-    // 运行时快照是会话消息：排在历史通告之后、预填充之前，骨架本身不再重算这段。
     expect(runtimeIndex).toBeGreaterThan(historyIndex);
     expect(messages[runtimeIndex].content).toContain('【完整当前阶段大纲】');
     expect(messages[runtimeIndex].content).toContain('阶段 2：禁区试探');
     expect(messages[runtimeIndex].content).toContain('大纲是计划，不是已经发生的事实');
     expect(messages[runtimeIndex].content.startsWith('【运行时快照】')).toBe(true);
     expect(lastMessage_ACU(messages).role).toBe('user');
-    // V36（user-prefill 切换批）：预填充以 user + USER_PREFILL 形态收尾，锚定语义「预填充恒最后」不变。
     expect(lastMessage_ACU(messages).content).toBe(USER_PREFILL_CONTENT_ACU);
     expect(messages.some(message => message.content.includes('$HISTORY_ANCHOR'))).toBe(false);
   });
@@ -806,7 +768,6 @@ describe('主 Agent 循环收敛', () => {
     });
     const result = await h.planner.plan(h.request);
     expect(result.instruction).toBe('终局交付');
-    // 登记被跳过：快照未落盘，既有约束原样保留。
     expect(h.written).toHaveLength(0);
   });
 
@@ -823,19 +784,14 @@ describe('主 Agent 循环收敛', () => {
     first.request.createInternalRequestIdentity = identity;
     await expect(first.planner.plan(first.request)).rejects.toMatchObject({ error: { code: 'CONTINUATION_AGENT_PROTOCOL_INVALID' } });
 
-    // 会话是楼层锚定持久化的，第二次运行读到的是同一份；这里显式传入以模拟同一个聊天。
     const second = harness_ACU({ conversation: first.conversation(), mainReplies: ['{"action":"finalize","instruction":"恢复后交付"}'] });
     second.request.createInternalRequestIdentity = identity;
     const result = await second.planner.plan(second.request);
     expect(result.instruction).toBe('恢复后交付');
-    // 派工结论从缓存恢复进账本，不再重跑子代理；结论本身在持久会话里，仍看得见。
     expect(second.subCalls).toHaveLength(0);
     expect(second.mainCalls[0].map(message => message.content).join('\n')).toContain('主线要点');
-    // 同一轮内恢复不重复通告换轮。
     expect(second.conversation().messages.filter(message => message.kind === 'turn')).toHaveLength(1);
-    // 会话续写而非清空：能看到恢复分隔条目。
     expect(readAgentSessionLog_ACU().some(entry => entry.kind === 'run_resumed')).toBe(true);
-    // 成功交付后缓存清除，下一轮全新开始。
     expect(readAgentRunState_ACU('chat-resume', 'task-1', 'stage-1#0#turn-2')).toBeNull();
   });
 
@@ -937,7 +893,6 @@ describe('主 Agent 循环收敛', () => {
     await expect(first.planner.plan(first.request)).rejects.toMatchObject({ error: { code: 'CONTINUATION_AGENT_PROTOCOL_INVALID' } });
     expect(first.subCalls).toHaveLength(1);
 
-    // 模拟页面重载：进程内运行缓存清空，只能依赖聊天会话里的终审状态与反馈恢复。
     resetAgentRunCacheForTests_ACU();
     const second = harness_ACU({ conversation: first.conversation(), mainReplies: ['{"action":"finalize","instruction":"恢复后裁决指导"}'] });
     second.request.settings.finalReview.enabled = true;
@@ -1010,7 +965,6 @@ describe('主 Agent 循环收敛', () => {
     const h = harness_ACU({ mainReplies: ['我不想输出 JSON', '{"action":"write_story"}'] });
     await expect(h.planner.plan(h.request)).rejects.toMatchObject({ error: { code: 'CONTINUATION_AGENT_PROTOCOL_INVALID', retryable: false } });
     expect(h.mainCalls).toHaveLength(2);
-    // 拒绝原因与被拒的原文都进了会话：模型必须看到自己上一次到底写了什么。
     expect(h.mainCalls[1][findIndex_ACU(h.mainCalls[1], '没有被采纳')].content).toContain('不包含带 action 字段的 JSON 对象');
     expect(h.mainCalls[1].some(message => message.role === 'assistant' && message.content.includes('我不想输出 JSON'))).toBe(true);
   });
@@ -1046,12 +1000,10 @@ describe('主 Agent 循环收敛', () => {
     expect(habitual.allowed).toBe(false);
     expect(habitual.reason).toContain('不消耗派工额度');
     expect(evaluateArcArchitectDispatch_ACU(context, '楼层 12-14 主角提前翻出身世，VOL-01 的 withheld 底牌需要更新').allowed).toBe(true);
-    // 结构性事件直接放行：总纲为空 / 有已完成但未登记的阶段 / 当前阶段刚完成。
     expect(evaluateArcArchitectDispatch_ACU({ moduleSnapshot: buildEmptyAgentModuleSnapshot_ACU(), execution: execution_ACU() } as any, '立总纲').allowed).toBe(true);
     const completedContext = { moduleSnapshot: snapshotWithArc_ACU(), execution: { ...execution_ACU(), task: { taskId: 'task-1', originInstruction: '', stages: [{ stageId: 'stage-1', stageNumber: 3, status: 'completed' }] } } } as any;
     expect(evaluateArcArchitectDispatch_ACU(completedContext, '回写').allowed).toBe(true);
 
-    // 走完整主循环：被拒的派工不占派工总数，主 Agent 在下一次迭代仍能正常派工并交付。
     const h = harness_ACU({
       snapshot: snapshotWithArc_ACU(),
       budget: { maxDelegations: 1 },
@@ -1225,7 +1177,6 @@ describe('派工与写集落盘', () => {
     expect(h.written[0].snapshot.infoGap).toHaveLength(1);
     expect(h.written[0].snapshot.revisions).toMatchObject({ hooks: 1, infoGap: 1 });
     expect(h.written[0].snapshot.settledThroughIndex).toBe(3);
-    // B6（移植上游 5f8afe3a）：兼容派工只记录实际结算窗口，不丢完成区间。
     expect(h.written[0].snapshot.materialCompletion).toMatchObject({ state: 'complete_changed', rangeStartIndex: 0, rangeEndIndex: 3 });
 
     const feedback = h.mainCalls[1][findIndex_ACU(h.mainCalls[1], '结果 1')].content;
@@ -1252,7 +1203,6 @@ describe('派工与写集落盘', () => {
     const result = await h.planner.plan(h.request);
     expect(result.instruction).toBe('最终指导');
 
-    // chronology 与 hooks 在同一事务、同一份快照里生效，水位一并推进。
     expect(h.written).toHaveLength(1);
     expect(h.written[0].snapshot.hooks).toHaveLength(1);
     expect(h.written[0].snapshot.chronology).toHaveLength(1);
@@ -1280,7 +1230,6 @@ describe('派工与写集落盘', () => {
 
     const beatPlannerMaterials = h.subCalls[1].map(message => message.content).join('\n');
     expect(beatPlannerMaterials).toContain('黑色晶屑');
-    // 每一批派工结果是一条独立的工具消息，编号在批内从 1 起算。
     const secondBatch = h.mainCalls[2][findIndex_ACU(h.mainCalls[2], 'beat-planner｜成功')].content;
     expect(secondBatch).toContain('保持观察');
     expect(secondBatch).not.toContain('hook-cognition-maintainer');
@@ -1327,7 +1276,6 @@ describe('派工与写集落盘', () => {
       if (input.delegation.prompt === '契约结算') {
         return { ...common, writes: ['hooks'], usedFieldWrites: false, maintainer: { summary: '契约', delta: { ...emptyDelta, hooks: [{ action: 'upsert', id: 'H1', summary: '晶屑', status: 'planted', importance: 'high', plantedIndex: 3, plannedPayoff: '', reason: '' }] } } };
       }
-      // 逐栏保存：write_sql 已把故事时间即时落帧
       const framed = applyAgentModuleDelta_ACU(base, { ...emptyDelta, chronology: [{ action: 'upsert', id: 'T1', anchor: '抵达禁区外围的第三日', elapsed: '自开篇约三日', precision: 'approximate', transition: '主角一行赶路三日抵达禁区外围', evidenceIndexes: [3] }] } as any, ['chronology'], 3).snapshot;
       await writeAgentModuleSnapshot_ACU(chat, chat.length - 1, framed);
       return { ...common, writes: ['chronology'], usedFieldWrites: true, maintainer: { summary: '逐栏', delta: emptyDelta } };
@@ -1395,7 +1343,6 @@ describe('派工与写集落盘', () => {
       ],
       subReplies: ['{"summary":"节拍","recommendation":"三拍推进","mustPreserve":["林瑶有伤"]}'],
     });
-    // 读取预算钉在 1 token：任何非空种子材料都会超预算；空种子派工不受影响。
     (h.request.settings as any).agentReadTokenBudget = 1;
     await h.planner.plan(h.request);
 
@@ -1433,8 +1380,6 @@ describe('派工与写集落盘', () => {
     });
     await h.planner.plan(h.request);
 
-    // 所有渠道（含 current）均经 callAIWithResolvedPreset_ACU 直连自定义 chat-completions、各自独立请求，
-    // 不再有「current 走主 API 归因不支持并发」的串行限制 → 两个派工同波次都执行。
     expect(h.subCalls).toHaveLength(2);
     expect(h.mainCalls[0][findIndex_ACU(h.mainCalls[0], '本轮预算状态')].content).toContain('同一波次最多 3 个子代理');
   });
@@ -1520,13 +1465,11 @@ describe('子代理运行时', () => {
     const result = await runtime.run(input_ACU());
 
     const text = calls[0].map(message => message.content).join('\n');
-    // 正文永不含用户楼层：未结算历史只列 AI 楼层（水位 1 之后即楼层 3），用户插话不进上下文。
     expect(text).toContain('【楼层 3】');
     expect(text).not.toContain('【楼层 2】');
     expect(text).toContain('$HOOKS_LEDGER 伏笔账本');
     expect(text).toContain('结算未处理正文');
     expect(text).not.toContain('【楼层 0】');
-    // 写入范围由职责固定：maintain 类固定写 hooks + infoGap + chronology，不再经派工写集协商。
     expect(result.writes).toEqual(['hooks', 'infoGap', 'chronology']);
     expect(result.maintainer?.delta.hooks).toHaveLength(1);
   });
@@ -1561,7 +1504,6 @@ describe('子代理运行时', () => {
     ];
     const result = await runtime.run(input_ACU());
     expect(calls).toHaveLength(2);
-    // 第二次调用能看到自己上一次的工具请求（assistant）与回灌的工具结果（user）。
     const second = calls[1];
     expect(second.some(message => message.role === 'assistant' && message.content.includes('$TABLE:角色表'))).toBe(true);
     expect(second.some(message => message.role === 'user' && message.content.includes('林瑶'))).toBe(true);
@@ -1596,7 +1538,6 @@ describe('子代理运行时', () => {
     ];
     const settings = buildDefaultContinuationSettings_ACU();
     settings.internalAiRetryLimit = 1;
-    // 结构合法但 H1 非法：进入条目修补轮，模型始终不重发 H1 修正版 → 结构化 failed。
     const result = await runtime.run(input_ACU({ settings } as any));
     expect(calls).toHaveLength(3);
     expect(calls[1].map(message => message.content).join('\n')).toContain('需要修正的条目');
@@ -1715,7 +1656,6 @@ describe('固定工作流开局（open_round）', () => {
     expect(h.written[0].snapshot.settledThroughIndex).toBe(3);
     expect(h.written[0].snapshot.hooks).toHaveLength(1);
     expect(h.written[0].snapshot.pendingFixes).toEqual([]);
-    // 水位推进后要刷新前缀指纹，才能通过落盘校验。
     expect(typeof h.written[0].snapshot.settledPrefixFingerprint).toBe('string');
   });
 
@@ -1756,11 +1696,6 @@ describe('固定工作流开局（open_round）', () => {
   });
 });
 
-/**
- * `$UNSETTLED_RANGE` 的区间判据必须与 `$HISTORY_UNSETTLED`、派工门同口径（都按 isAiFloor_ACU 过滤）。
- * 水位对齐到承载楼之后，(水位, 尾楼] 常常只剩工具楼/隐藏楼：此时若仍报「未结算楼层区间 N 到 M」
- * 并承诺自动派工，就会与同一份运行时快照里的「没有尚未结算的真实历史」自相矛盾。
- */
 describe('未结算区间判据', () => {
   const chat: any[] = [
     { mes: 'u', is_user: true },
@@ -1785,11 +1720,6 @@ describe('未结算区间判据', () => {
   });
 });
 
-/**
- * `$UNSETTLED_RANGE` 的文案本体。修复点在分支判据上，所以两条分支都要钉住：
- * 一是尾部只剩工具楼/隐藏楼时不得再谎报区间并承诺派工；二是正常形态的输出必须与历史版本
- * **逐字节相同**（提示词字节形态不变是本项目的硬约束）。
- */
 describe('未结算区间文案', () => {
   const chat: any[] = [
     { mes: 'u', is_user: true },

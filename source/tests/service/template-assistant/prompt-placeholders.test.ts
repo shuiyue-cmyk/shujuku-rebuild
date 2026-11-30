@@ -32,7 +32,6 @@ const {
 
 vi.mock('../../../src/service/ai/api-call', () => ({
   callAIWithPreset_ACU: mockCallAIWithPreset,
-  // 与真实 isRetryableAiRequestError_ACU 同语义，供单发重试包装的 catch 路径使用。
   isRetryableAiRequestError_ACU: (error: any) => {
     const status = Number(error?.status);
     if (String(error?.name || '') === 'AbortError') return false;
@@ -42,7 +41,6 @@ vi.mock('../../../src/service/ai/api-call', () => ({
   },
 }));
 
-// settings_ACU 为可变对象，方便测试中修改 templateAssistantPromptSegments
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   settings_ACU: { tableApiPreset: 'preset-1', apiPresets: [], tableApiPresetOverridesByName: {}, templateAssistantPromptSegments: [] },
 }));
@@ -67,7 +65,6 @@ vi.mock('../../../src/service/table/schema-migration-preflight', () => ({
   preflightSchemaMigrations_ACU: mockPreflightSchemaMigrations,
 }));
 
-// 测试中执行变更并返回成功，跳过宿主保存。
 vi.mock('../../../src/service/settings/settings-write-service', () => ({
   withSettingsWrite_ACU: (_keys: unknown, mutate: () => void) => {
     try {
@@ -156,7 +153,6 @@ describe('applyTemplateAssistantPlaceholders_ACU 替换安全', () => {
       `${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU} | ${TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU}`,
       valueMap,
     );
-    // $3 在 $1 值内保持字面量，模板中独立的 $3 被替换
     expect(out).toBe(`需要引用 ${TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU} 的数据 | 全局结构`);
   });
 
@@ -185,9 +181,7 @@ describe('payload partition 完备性', () => {
     const payload = buildUserPromptPayload_ACU(buildInput_ACU() as any, 'acu-struct:fp');
     const payloadKeys = Object.keys(payload);
 
-    // 每个 partition 字段都真实存在于 payload
     partitionKeys.forEach((k) => expect(payloadKeys).toContain(k));
-    // payload 每个顶层键都被 partition 覆盖（无遗漏）
     payloadKeys.forEach((k) => expect(partitionKeys.has(k)).toBe(true));
   });
 
@@ -201,7 +195,6 @@ describe('payload partition 完备性', () => {
 describe('buildUserPromptPayload_ACU 字节级兼容', () => {
   it('payload 序列化为紧凑 JSON，且 baseFingerprint / userRequest 参与序列化', () => {
     const payload = buildUserPromptPayload_ACU(buildInput_ACU() as any, 'acu-struct:fp');
-    // buildUserPrompt 是薄封装：safeJsonStringify(payload)，与 JSON.stringify 一致（无 undefined 键）
     expect(JSON.parse(JSON.stringify(payload))).toEqual(payload);
     expect(String(payload.userRequest)).toBe('新增一列 备注');
     expect(payload.baseFingerprint).toBe('acu-struct:fp');
@@ -257,10 +250,8 @@ describe('伪 role 模板结构', () => {
     ];
     whitelist.forEach(op => expect(third.content).toContain(op));
     expect(third.content).toContain('patch_sheet_schema');
-    // 白名单行（操作白名单…）本身不得包含 patch_sheet_ddl（防回归）
     const whitelistLine = third.content.split('\n').find(line => line.includes('操作白名单')) || '';
     expect(whitelistLine).not.toContain('patch_sheet_ddl');
-    // 但整卡必须包含「不存在 patch_sheet_ddl 操作」的教育句（实测踩坑项，不能删）
     expect(third.content).toContain('不存在 patch_sheet_ddl 操作');
     expect(third.content).toContain('add_sheet');
     expect(third.content).toContain('sheetKey');
@@ -287,7 +278,6 @@ describe('伪 role 模板结构', () => {
     expect(last.content).not.toContain('<templateAssistantDraft>');
     expect(last.content).not.toContain('{');
 
-    // role 交替：SYSTEM → assistant → USER → assistant …
     const roles = segments.map((seg) => seg.role);
     expect(roles[0]).toBe('SYSTEM');
     expect(roles[1]).toBe('assistant');
@@ -307,12 +297,10 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
     settings_ACU.templateAssistantPromptSegments = [];
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
     expect(messages[0]?.role).toBe('system');
-    // 中间是 priorTurns（user/assistant 交替）
     expect(messages[1]?.role).toBe('user');
     expect(messages[1]?.content).toBe('帮我看看当前表');
     expect(messages[2]?.role).toBe('assistant');
     expect(messages[2]?.content).toBe('好的，当前表为 A表');
-    // 末尾是完整 payload
     const last = messages[messages.length - 1]!;
     expect(last.role).toBe('user');
     expect(last.content).toContain('"userRequest":"新增一列 备注"');
@@ -325,9 +313,7 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
     ];
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
     expect(messages[0]?.role).toBe('SYSTEM');
-    // 无 referenceDocs 占位符 → T5 防呆在 SYSTEM 卡末尾追加引用文档
     expect(messages[0]?.content).toContain('你是助手');
-    // 无 $1 anchor → priorTurns 追加在 segments 之后
     expect(messages[1]?.role).toBe('user');
     expect(messages[1]?.content).toBe('帮我看看当前表');
     expect(messages[2]?.role).toBe('assistant');
@@ -342,8 +328,6 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
       { role: 'SYSTEM', content: `需求：${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU}`, deletable: false },
     ];
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
-    // 单卡含 $1 → anchorIndex=0，多轮分支：提示词组整体放最顶 + priorTurns + 末尾 USER
-    // messages = [该卡(已替换$1)] + priorTurns(2) + USER(1) = 4 条
     expect(messages).toHaveLength(4);
     expect(messages[0]?.role).toBe('SYSTEM');
     expect(messages[0]?.content).toContain('需求：新增一列 备注');
@@ -353,7 +337,6 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
     expect(messages[2]?.content).toBe('好的，当前表为 A表');
     expect(messages[3]?.role).toBe('USER');
     expect(messages[3]?.content).toBe('新增一列 备注');
-    // SYSTEM 卡无 referenceDocs 占位符 → T5 防呆在末尾追加引用文档
   });
 
   it('多轮：含 $1 模板其提示词组整体放最顶，priorTurns 紧跟其后，本轮需求作为最后 USER（两张含 $1 卡）', () => {
@@ -362,8 +345,6 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
       { role: 'USER', content: `现在执行：${TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU}`, deletable: true },
     ];
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
-    // resolved = [卡0(已替换), 卡1(已替换)]，anchorIndex=1（含 $1）
-    // messages = 提示词组整体(卡0+卡1) + priorTurns(2) + 末尾 USER(1) = 5
     expect(messages).toHaveLength(5);
     expect(messages[0]?.role).toBe('SYSTEM');
     expect(messages[0]?.content).toContain('说明：新增一列 备注');
@@ -382,7 +363,6 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
       { role: 'SYSTEM', content: `当前表：${TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU}`, deletable: false },
     ];
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
-    // anchorIndex=-1，有 $2 → 不追加 payload；priorTurns 追加在 segments 后
     expect(messages).toHaveLength(3);
     expect(messages[0]?.role).toBe('SYSTEM');
     expect(messages[0]?.content).toContain('"selectedSheetKey":"sheet_a"');
@@ -398,19 +378,15 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
       { role: 'USER', content: '用户临时补充卡', deletable: true },
     ];
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
-    // hasPinned → 提示词组整体(2) + 历史(2) + 本轮 USER(1) = 5
     expect(messages).toHaveLength(5);
-    // 带 pinned 的卡放最前
     expect(messages[0]?.role).toBe('SYSTEM');
     expect(messages[0]?.content).toContain('固定规则卡');
     expect(messages[1]?.role).toBe('USER');
     expect(messages[1]?.content).toContain('用户临时补充卡');
-    // 历史紧随其后
     expect(messages[2]?.role).toBe('user');
     expect(messages[2]?.content).toBe('帮我看看当前表');
     expect(messages[3]?.role).toBe('assistant');
     expect(messages[3]?.content).toBe('好的，当前表为 A表');
-    // 本轮用户需求为最后一条
     expect(messages[4]?.role).toBe('USER');
     expect(messages[4]?.content).toBe('新增一列 备注');
   });
@@ -419,22 +395,17 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
   it('伪 role 模板 + priorTurns → 提示词组整体放最前（预填充卡位于词组内），历史与本轮 USER 紧随其后', () => {
     settings_ACU.templateAssistantPromptSegments = buildPseudoRoleTemplateAssistantPromptSegments_ACU(2);
     const messages = buildTemplateAssistantMessages_ACU(buildInput_ACU() as any, 'acu-struct:fp');
-    // 结构：提示词组整体(10) + 历史(2) + 本轮 USER(1) = 13
     expect(messages).toHaveLength(13);
-    // 预填充卡位于提示词组内（下标 9），不再恒在末尾
     const prefill = messages[9]!;
     expect(prefill.role).toBe('assistant');
     expect(prefill.content).toBe('收到，我不会输出解释文本，现在直接输出完整的 draft 标签与 JSON：');
-    // 预填充卡不含 draft 开标签
     expect(prefill.content).not.toContain('<templateAssistantDraft>');
-    // 真实历史跟随提示词组之后（下标 10、11），本轮 USER 为最后一条（下标 12）
     expect(messages[10]?.role).toBe('user');
     expect(messages[10]?.content).toBe('帮我看看当前表');
     expect(messages[11]?.role).toBe('assistant');
     expect(messages[11]?.content).toBe('好的，当前表为 A表');
     expect(messages[12]?.role).toBe('USER');
     expect(messages[12]?.content).toBe('新增一列 备注');
-    // 伪 role 模板含 $1 → 不追加完整 payload user 消息
     const userPayloadCount = messages.filter((m) => m.role === 'user' && m.content.includes('"userRequest"')).length;
     expect(userPayloadCount).toBe(0);
   });
@@ -451,12 +422,9 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
       { ...buildInput_ACU(), priorTurns: [] } as any,
       'acu-struct:fp',
     );
-    // 首轮：完整 10 卡结构，不额外追加 payload
     expect(messages).toHaveLength(10);
-    // 卡 9 包装语只出现一次（$1 替换后是本轮需求）
     const wrapperCount = messages.filter((m) => m.content.includes('现在请按照我的需求立刻开始工作')).length;
     expect(wrapperCount).toBe(1);
-    // 末条为预填充卡
     const last = messages[messages.length - 1]!;
     expect(last.role).toBe('assistant');
     expect(last.content).toBe('收到，我不会输出解释文本，现在直接输出完整的 draft 标签与 JSON：');
@@ -474,21 +442,16 @@ describe('buildTemplateAssistantMessages_ACU 消息组装', () => {
       } as any,
       'acu-struct:fp',
     );
-    // 结构：提示词组整体(10，含卡9包装语与卡10预填充) + 真实历史(2) + 本轮 USER(1) = 13
     expect(messages).toHaveLength(13);
-    // 卡 9 包装语出现在最顶（提示词组内，$1 替换为第二轮需求）
     const wrapperCount = messages.filter((m) => m.content.includes('现在请按照我的需求立刻开始工作')).length;
     expect(wrapperCount).toBe(1);
-    // 提示词组固定在最顶：末位卡 10 预填充位于下标 9
     expect(messages[0]?.role).toBe('SYSTEM');
     expect(messages[9]?.role).toBe('assistant');
     expect(messages[9]?.content).toBe('收到，我不会输出解释文本，现在直接输出完整的 draft 标签与 JSON：');
-    // 真实历史按 user→assistant 顺序紧跟提示词组之后（下标 10、11）
     expect(messages[10]?.role).toBe('user');
     expect(messages[10]?.content).toBe('第一轮需求');
     expect(messages[11]?.role).toBe('assistant');
     expect(messages[11]?.content).toBe('<templateAssistantDraft>{}</templateAssistantDraft>');
-    // 本轮需求作为最后一条独立 USER 消息（下标 12）
     expect(messages[12]?.role).toBe('USER');
     expect(messages[12]?.content).toBe('第二轮需求');
   });
@@ -545,7 +508,6 @@ describe('resolveAssistantSystemPrompt_ACU 核心协议卡按协议版本分支'
     );
     expect(resolved).toHaveLength(1);
     const content = resolved[0]?.content || '';
-    // 标记只出现一次（用户自带，未再追加）
     expect(content.match(/\[ACU 改表助手核心协议\]/g)).toHaveLength(1);
   });
 });
@@ -559,16 +521,12 @@ describe('v2 存量提示词段 + v3 请求（G09-07）', () => {
     const messages = buildTemplateAssistantMessages_ACU({ ...buildInput_ACU(), protocolVersion: 3 } as any, 'acu-struct:fp');
     const joined = messages.map((m) => m.content).join('\n');
 
-    // 矛盾指令消失：整个请求里不再有 v2 协议文案
     expect(joined).not.toContain('protocolVersion=2');
     expect(joined).not.toContain('modify_current_template_incremental');
     expect(joined).not.toContain('操作白名单');
-    // v3 协议文案在场，且结构指纹仍经迁移后协议卡的 $3 占位符注入（未因迁移丢失）
     expect(joined).toContain('protocolVersion=3');
     expect(joined).toContain('acu-struct:fp');
-    // 用户自定义卡原样保留
     expect(joined).toContain('我的自定义要求：语气简洁。');
-    // 其余卡未动：v2 时代的预填充卡仍是原文（迁移只碰协议卡）
     expect(messages.filter((m) => m.content.includes('现在直接输出完整的 draft 标签与 JSON：')).length).toBe(1);
   });
 
@@ -593,14 +551,11 @@ describe('v2 存量提示词段 + v3 请求（G09-07）', () => {
 
     expect(twice).toEqual(once);
     expect(once).toHaveLength(input.length);
-    // 用户自定义卡原样保留
     expect(once[once.length - 1]).toEqual(custom);
-    // v2 信封卡 → v3 信封卡（role/pinned/deletable 与消息顺序不变）
     expect(once[0].role).toBe('SYSTEM');
     expect(once[0].pinned).toBe(true);
     expect(once[0].deletable).toBe(false);
     expect(once[0].content).toContain('protocolVersion=3');
-    // v2 协议规则卡 → v3 协议规则卡（保留 $3/$4 占位符）
     expect(once[2].content).toContain('result.action 只允许 replace / create / delete');
     expect(once[2].content).toContain(TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU);
     expect(once[2].content).toContain(TEMPLATE_ASSISTANT_REFERENCE_DOCS_PLACEHOLDER_ACU);

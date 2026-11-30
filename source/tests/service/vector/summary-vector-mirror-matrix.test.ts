@@ -1,7 +1,3 @@
-/**
- * 纪要向量镜像 17 项集成矩阵（设计文档 371–389）。
- * 覆盖 resolver / 差分规划 / 折叠跳过 / legacy 检测 / dirty 交集 / 可达性收集。
- */
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/service/table/compat-transition-checkpoint', () => ({

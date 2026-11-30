@@ -49,15 +49,7 @@ import {
 export interface SummaryVectorIndexRuntimeOptions_ACU {
     userInput?: string;
     source?: string;
-    /**
-     * 跳过 8s 去重窗口。仅供"索引自愈重建后在同一次发送里补跑召回"使用：
-     * 第一次调用已登记签名，不绕过的话补跑会被当作重复钩子触发直接去重掉。
-     */
     bypassDedupe?: boolean;
-    /**
-     * 发送租约：这次发送是否仍有效（未停止生成、未切走聊天）。返回 false 后迟到的召回结果不再写世界书，
-     * 否则会把上一次发送、甚至另一个聊天的召回结果写进当前世界书。
-     */
     isActive?: () => boolean;
 }
 
@@ -71,12 +63,9 @@ export interface SummaryVectorIndexRuntimeResult_ACU {
     denseCandidateCount?: number;
     sparseCandidateCount?: number;
     fusionCandidateCount?: number;
-    /** rerank 阶段的实际结果：applied 才代表重排序真正参与了本轮选取。 */
     rerankStatus?: SummaryRerankStatus_ACU;
     rerankError?: string;
-    /** 本轮送去 rerank 的 documents 条数（按行去重后）。 */
     rerankDocumentCount?: number;
-    /** 关键词 AI 是否参与了本轮 query 构造。 */
     keywordGenerationEnabled?: boolean;
 }
 
@@ -87,8 +76,6 @@ interface RankedSummaryCandidate_ACU extends SummaryHybridCandidate_ACU {
     rerankScore?: number;
 }
 
-// recent-fixed 注入项与排序候选的判别联合。recent_fixed 项不携带 chunk（无向量，
-// 不参与 rerank / 排序），只提供 row 用于覆盖内容输出；ranked 项来自 dense/sparse/fusion。
 type SummaryIndexSelectedCandidate_ACU =
     | { kind: 'recent_fixed'; row: ChatSummaryVectorIndexRow_ACU }
     | { kind: 'ranked'; chunk: ChatSummaryVectorIndexChunk_ACU; row: ChatSummaryVectorIndexRow_ACU; score: number; rerankScore?: number };
@@ -97,7 +84,6 @@ let lastRuntimeSignature_ACU = '';
 let lastRuntimeAt_ACU = 0;
 const SUMMARY_VECTOR_INDEX_RUNTIME_DEDUPE_MS_ACU = 8000;
 
-/** 重置去重窗口状态（测试隔离用；生产路径依赖签名中的 chatKey 自然区分聊天）。 */
 export function resetSummaryVectorIndexRuntimeDedupeState_ACU(): void {
     lastRuntimeSignature_ACU = '';
     lastRuntimeAt_ACU = 0;
@@ -152,9 +138,7 @@ function stripThinkingBlocks_ACU(text: string): string {
 
 function parseKeywords_ACU(text: string): string[] {
     const normalized = normalizeText_ACU(text);
-    // 优先：从 <keywords> 标签提取
     let keywordContent = extractTaggedContent_ACU(normalized, 'keywords');
-    // 回退：从 "关键词：" 前缀提取（兼容不遵循 XML 标签的 AI 输出）
     if (!keywordContent) {
         const stripped = stripThinkingBlocks_ACU(normalized);
         const fallbackMatch = stripped.match(/关键词[：:]\s*([\s\S]+?)$/i);
@@ -176,7 +160,6 @@ function parseKeywords_ACU(text: string): string[] {
 }
 
 async function generateKeywords_ACU(config: any, userInput: string): Promise<string[]> {
-    // 关键词 AI 默认关闭（TT 保守默认）：query 只用输入本身，省一次 LLM 往返；向量页开关可开。
     if (config.keywordGenerationEnabled !== true) return [];
     const recentContext = buildRecentContext_ACU(config.keywordContextPairCount || 1);
     const messages = renderKeywordPromptMessages_ACU(config.keywordPromptGroup || [], { recentContext, userInput });
@@ -194,8 +177,6 @@ async function generateKeywords_ACU(config: any, userInput: string): Promise<str
     return [];
 }
 
-// T10：query 向量模长预计算。与 cosineSimilarity_ACU 内部的 leftNorm 算法逐位一致，
-// 外提后循环内不再重复累加 query 的平方和。
 function computeVectorNorm_ACU(vector: number[] | Float32Array): number {
     if ((!Array.isArray(vector) && !(vector instanceof Float32Array)) || vector.length <= 0) return 0;
     let norm = 0;
@@ -206,9 +187,6 @@ function computeVectorNorm_ACU(vector: number[] | Float32Array): number {
     return Math.sqrt(norm);
 }
 
-// T10：cosine 相似度，query 模长由调用方预计算传入（循环内只算点积与候选模长）。
-// 维度不一致直接返回 0，不再截断后照常打分——截断会把混维向量静默当成相似，
-// 产生错误召回且难以察觉。维度一致的路径与改动前逐项等价。
 function cosineSimilarity_ACU(left: number[] | Float32Array, right: number[] | Float32Array, leftNorm: number): number {
     if ((!Array.isArray(left) && !(left instanceof Float32Array))
         || (!Array.isArray(right) && !(right instanceof Float32Array))
@@ -228,19 +206,13 @@ function cosineSimilarity_ACU(left: number[] | Float32Array, right: number[] | F
 
 export type SummaryRerankStatus_ACU = 'applied' | 'not_configured' | 'no_candidates' | 'skipped_within_topk' | 'empty_response' | 'failed';
 
-/** Rerank 阶段的结果：candidates 始终可用；未应用时 status 说明原因，供结果对象与日志透出。 */
 interface SummaryRerankOutcome_ACU {
     candidates: RankedSummaryCandidate_ACU[];
     status: SummaryRerankStatus_ACU;
     error?: string;
-    /** 实际送去 rerank 的 documents 条数（按行去重后）。 */
     documentCount?: number;
 }
 
-/**
- * 融合候选按行去重：一行可能有多个 chunk 命中，选取与注入都以行为单位，
- * rerank 也只需要给每行打一次分。保留每行融合分最高（首次出现）的候选。
- */
 function dedupeCandidatesByRow_ACU(candidates: RankedSummaryCandidate_ACU[]): RankedSummaryCandidate_ACU[] {
     const seen = new Set<string>();
     const result: RankedSummaryCandidate_ACU[] = [];
@@ -253,11 +225,6 @@ function dedupeCandidatesByRow_ACU(candidates: RankedSummaryCandidate_ACU[]): Ra
     return result;
 }
 
-/**
- * Rerank 的 document 用实时纪要表的正文（概览 + 纪要）而不是 chunk 文本：
- * 交叉编码器的优势在长文本细粒度匹配，喂它 30 字概览等于把它当 embedding 用。
- * 读不到实时正文（模板无纪要列 / 表未加载）时回退到 chunk 文本。
- */
 function buildRerankDocument_ACU(candidate: RankedSummaryCandidate_ACU, live: LiveSummaryVectorRows_ACU | null): string {
     const liveRow = live?.byRowId.get(candidate.row.rowId);
     const summary = normalizeText_ACU(liveRow?.summary || candidate.row.summary);
@@ -266,9 +233,6 @@ function buildRerankDocument_ACU(candidate: RankedSummaryCandidate_ACU, live: Li
     return combined || normalizeText_ACU(candidate.chunk.text);
 }
 
-// P4：统一走 vector-rerank-gateway 网关（超时可中断、安全 JSON 解析），消除此前内联 fetch 与网关的双实现漂移。
-// 失败时保留既有语义：回退 embedding 排序——但用户明确配置了 rerank 却每次都失败，必须以 error 级别透出，
-// warn 级别默认关闭时会让「rerank 从未生效」完全不可见。
 async function rerankCandidates_ACU(
     config: any,
     query: string,
@@ -281,7 +245,6 @@ async function rerankCandidates_ACU(
     if (candidates.length === 0) return { candidates, status: 'no_candidates' };
     const rowCandidates = dedupeCandidatesByRow_ACU(candidates);
     const topK = Math.max(1, Math.floor(Number(config.topK) || 1));
-    // 池子不比 topK 大，rerank 改变不了"谁进目录"，只是白花一次请求。
     if (rowCandidates.length <= topK) {
         logDebug_ACU(`[交火模式纪要索引] 候选行 ${rowCandidates.length} ≤ topK ${topK}，跳过 rerank。`);
         return { candidates: rowCandidates, status: 'skipped_within_topk', documentCount: 0 };
@@ -349,7 +312,6 @@ function buildSummaryIndexOverwriteContent_ACU(candidates: SummaryIndexSelectedC
     return lines.join('\n');
 }
 
-/** 返回 false 表示这次发送已失效、未写入。 */
 async function upsertOriginalSummaryIndexEntry_ACU(content: string, isActive: () => boolean): Promise<boolean> {
     if (!isWorldbookApiAvailable_ACU()) return true;
     const targetLorebook = await getInjectionTargetLorebook_ACU();
@@ -371,7 +333,6 @@ async function upsertOriginalSummaryIndexEntry_ACU(content: string, isActive: ()
         prevent_recursion: true,
     };
 
-    // 读世界书也要等待：写入前最后再核对一次这次发送仍有效
     if (!isActive()) return false;
     if (existing?.uid != null) {
         await setLorebookEntries_ACU(targetLorebook, [{ ...nextEntry, uid: existing.uid }]);
@@ -456,8 +417,6 @@ async function materializeSummaryVectorMirrorHead_ACU(
     contentMismatchedRowIds: Set<string>;
 }> {
     const packByHash = new Map<string, Awaited<ReturnType<typeof loadSummaryVectorMirrorPack_ACU>>>();
-    // 有界并发读取（上游 a43d0569，内容寻址 pack 另有内存缓存）；失败语义不变：读不到的 pack 跳过。
-    // 耗时计入性能诊断：慢于阈值时总会记一条警告，开启性能诊断后每次都记。
     const cacheHitsBefore = getSummaryVectorMirrorPackCacheHitCount_ACU();
     const packLoadSpan = startRuntimePerformanceSpan_ACU('vector-mirror-pack-load', { settings: settings_ACU });
     const loadedPacks = await mapWithBoundedConcurrency_ACU(
@@ -525,15 +484,10 @@ async function materializeSummaryVectorMirrorHead_ACU(
     return { rows, chunks, incompleteRowIds, contentMismatchedRowIds };
 }
 
-// 交火开着时导出不回写纪要索引正文；本轮没接管（门槛未到、镜像缺失、配置无效等）就回填完整正文，
-// 否则剧情推进 $5 和正文读到的一直是条目第一次创建时的旧内容。
-// 去重：同一次发送的前一次触发已处理；作废：这次发送不再继续；全局关闭：导出本身就会刷新正文；
-// 没检索到 / 没选上：只在纪要已过门槛时出现，回填会把整份大索引塞进去，保留上一轮交火结果。
 const SKIPS_KEEPING_SUMMARY_INDEX_CONTENT_ACU = new Set([
     'deduped', 'send_cancelled', 'summary_vector_index_disabled', 'no_candidates', 'no_selected_rows',
 ]);
 
-/** 发送内容为空时还没走到门槛判断：纪要不到门槛才回填，过了门槛同样保留上一轮结果。 */
 export function shouldRestoreFullSummaryIndexAfterSkip_ACU(reason: string | undefined, isBelowMinRows: () => boolean): boolean {
     const key = String(reason || '');
     if (SKIPS_KEEPING_SUMMARY_INDEX_CONTENT_ACU.has(key)) return false;
@@ -541,7 +495,6 @@ export function shouldRestoreFullSummaryIndexAfterSkip_ACU(reason: string | unde
     return true;
 }
 
-/** 按实时纪要表判断是否不到召回门槛；读不到时按「已过门槛」处理，保留现有正文。 */
 function isLiveSummaryBelowMinRows_ACU(): boolean {
     try {
         const liveRows = buildLiveSummaryVectorRows_ACU();
@@ -561,7 +514,6 @@ async function restoreFullSummaryIndexAfterSkip_ACU(options: SummaryVectorIndexR
     }
 }
 
-// 向量模型上下文较小（如 512 token）时，长消息整段送去会被拒；截短后重试一次。
 const EMBEDDING_QUERY_RETRY_MAX_CHARS_ACU = 300;
 
 export async function processSummaryVectorIndexBeforeGeneration_ACU(
@@ -569,7 +521,6 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
 ): Promise<SummaryVectorIndexRuntimeResult_ACU> {
     try {
         const result = await runSummaryVectorRecall_ACU(options);
-        // 失败或这次发送已作废：放掉 8 秒去重签名，否则马上重发同一句会被当成「已召回过」直接放行
         if ((result.success !== true && result.skipped !== true) || result.reason === 'send_cancelled') {
             resetSummaryVectorIndexRuntimeDedupeState_ACU();
         }
@@ -599,10 +550,6 @@ async function runSummaryVectorRecall_ACU(
     }
     const userInput = normalizeText_ACU(options.userInput);
     if (!userInput) return { success: false, skipped: true, reason: 'empty_user_input' };
-    // 去重签名不含 source——同一次发送会经由 TavernHelper 包装与
-    // GENERATION_AFTER_COMMANDS 两个钩子各触发一次，source 不同导致签名不同、
-    // 完整链路（关键词 AI + embedding + rerank + 世界书写回）跑两遍。
-    // 加入 chatKey 防止切换聊天后相同文本被跨聊天误去重。
     const signature = `${String(currentChatFileIdentifier_ACU || '')}:${userInput}`;
     if (!options.bypassDedupe && signature === lastRuntimeSignature_ACU && Date.now() - lastRuntimeAt_ACU <= SUMMARY_VECTOR_INDEX_RUNTIME_DEDUPE_MS_ACU) {
         logDebug_ACU(`[交火模式纪要索引] 8s 窗口内重复触发已去重：source=${options.source || 'unknown'}`);
@@ -715,7 +662,6 @@ async function runSummaryVectorRecall_ACU(
 
     const rowByKey = new Map(rows.map((row) => [row.rowKey, row]));
 
-    // ── 最近 X 条固定注入：按 rowOrder 降序取最近 X 行 ──
     const recentFixedCount = Math.max(0, Math.min(
         config.summaryIndexRecentFixedInjectCount || 0,
         rows.length,
@@ -725,11 +671,8 @@ async function runSummaryVectorRecall_ACU(
     );
     const recentFixedRows = rowsSortedByOrderDesc.slice(0, recentFixedCount);
     const recentFixedRowKeys = new Set(recentFixedRows.map((row) => row.rowKey));
-    // 较早的行（不参与排序的候选池）
     const olderRows = rows.filter((row) => !recentFixedRowKeys.has(row.rowKey));
 
-    // query embedding（含关键词 AI）失败即本次召回失败，由发送层停止这次生成（移植上游 2adf068b）：
-    // 宁可不发，也不带着残缺的记忆发。不再降级为只注入最近固定行。
     let keywords: string[] = [];
     let queryText = '';
     let queryVector: number[] | Float32Array = [];
@@ -745,10 +688,8 @@ async function runSummaryVectorRecall_ACU(
         try {
             queryVector = await embedQuery(queryText);
         } catch (error) {
-            // 输入本身过长被向量模型拒绝时，同一条长消息每次都会失败、永远发不出去：截短重试一次
             if (queryText.length <= EMBEDDING_QUERY_RETRY_MAX_CHARS_ACU || !isActive()) throw error;
             logWarn_ACU('[交火模式纪要索引] query embedding 失败，截短查询后重试一次:', error);
-            // 整条查询（含 AI 关键词）一起截到上限：只截用户输入时，关键词撑长的查询重试仍与首次逐字相同
             const shortQuery = queryText.slice(0, EMBEDDING_QUERY_RETRY_MAX_CHARS_ACU);
             queryVector = await embedQuery(shortQuery);
         }
@@ -762,7 +703,6 @@ async function runSummaryVectorRecall_ACU(
         return { success: false, reason: 'query_embedding_failed' };
     }
 
-    // 只对较早行的 chunks 做向量匹配
     const olderRowKeys = new Set(olderRows.map((row) => row.rowKey));
     const olderChunks = chunks.filter((chunk) => olderRowKeys.has(chunk.rowKey));
 
@@ -774,7 +714,6 @@ async function runSummaryVectorRecall_ACU(
         })
         .filter((candidate): candidate is RankedSummaryCandidate_ACU => !!candidate);
 
-    // T10：query 模长只算一次，循环内只做点积与候选模长（与原实现逐位等价）。
     const queryNorm = computeVectorNorm_ACU(queryVector);
     const denseCandidates = searchableCandidates
         .map((candidate): RankedSummaryCandidate_ACU | null => {
@@ -788,9 +727,6 @@ async function runSummaryVectorRecall_ACU(
         .sort((left, right) => right.score - left.score)
         .slice(0, config.summaryIndexCandidateLimit);
 
-    // T10：BM25 语料缓存键。候选集（searchableCandidates）的 chunk 集合指纹保证
-    // recentFixedCount / config 变化导致候选集变化时缓存自然失效；V2 快照的
-    // writeGeneration 唯一标识一次归档内容（不可变身份），作为前缀避免跨快照误用。
     const bm25CacheKey = `${head.vectorRevision || 'legacy'}::${state.manifest?.indexId || ''}::${searchableCandidates
         .map((candidate) => candidate.chunk.textHash || candidate.chunk.chunkId || candidate.chunk.text)
         .join('|')}`;
@@ -811,7 +747,6 @@ async function runSummaryVectorRecall_ACU(
         return { success: false, skipped: true, reason: 'no_candidates', keywordCount: keywords.length, denseCandidateCount: denseCandidates.length, sparseCandidateCount: sparseCandidates.length, fusionCandidateCount: candidates.length };
     }
 
-    // Rerank 只处理较早行的候选；document 取实时纪要正文，候选行不多于 topK 时跳过。
     const rerank = await rerankCandidates_ACU(config, queryText, candidates, liveRows);
     const selectedByRow = new Map<string, SummaryIndexSelectedCandidate_ACU>();
     for (const candidate of rerank.candidates) {
@@ -819,7 +754,6 @@ async function runSummaryVectorRecall_ACU(
         if (selectedByRow.size >= config.topK) break;
     }
 
-    // 合并：最近固定行 + TopK 排序行（去重，固定行优先）
     for (const row of recentFixedRows) {
         if (!selectedByRow.has(row.rowKey)) {
             selectedByRow.set(row.rowKey, { kind: 'recent_fixed', row });

@@ -1,11 +1,7 @@
-/**
- * 常用世界书：名单维护、skill 化状态、复制并挂载到当前角色卡。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   settings: {} as Record<string, any>,
-  // 返回形状即 SaveSettingsResult_ACU；测试里按需要 mock 成功 / storage_error / 抛异常三档。
   save: vi.fn((): any => ({ saved: true })),
   character: { name: '艾琳', avatar: 'Erin.png' } as { name: string; avatar: string } | null,
   books: new Map<string, any>(),
@@ -154,7 +150,6 @@ describe('挂载到当前角色卡', () => {
     expect(copied[2].comment).toBe('弓术');
     expect(copied[3]).toMatchObject({ disable: true });
     for (const entry of Object.values<any>(copied)) expect(entry.comment).not.toContain('ACU_AGENT_WORLDBOOK_TAKEOVER_META');
-    // 源书不动
     expect(h.books.get('战斗技能').entries[1].disable).toBe(true);
   });
 

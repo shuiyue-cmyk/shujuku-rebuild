@@ -1,15 +1,4 @@
-/**
- * useFormFillSettings — 填表工具开关与默认主段的同步契约。
- *
- * 三条不变量（均有真实回归风险，故在此锁死）：
- * 1. 开关开启后，设置里存着「工具版默认主段」时不得误判为「已自定义」——
- *    否则每次重载都显示自定义，再切开关也不再跟随默认。
- * 2. 工具版主段不得落进 charCardPrompt：运行时只在开关开启时替换主段，一旦持久化，
- *    关掉开关后提示词仍在要求调用未挂载的工具 → 填表退化。
- * 3. 用户改写过主段时（与两套默认都不同），切换开关必须原样保留。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
@@ -81,8 +70,6 @@ beforeEach(() => {
 
 describe('填表工具开关与默认主段', () => {
     it('开关开启但设置里存着正文版默认主段（关闭时保存的）时，仍判定为「使用默认」', () => {
-        // 真实场景：开关关闭时保存过提示词 → 存的是正文版；随后开启开关，
-        // 基准变成工具版，不归一就会每次重载都误判「已自定义」。
         mockSettings.tableFillNativeToolsEnabled = true;
         mockSettings.charCardPrompt = buildTableFillDefaultPromptSegments_ACU(
             DEFAULT_CHAR_CARD_PROMPT_SQL_ACU as any[],
@@ -108,8 +95,6 @@ describe('填表工具开关与默认主段', () => {
         const written = mockSetCharCardPrompt.mock.calls[0][0];
         expect(mainTextOf(written)).toBe(defaultMainText(false));
         expect(mainTextOf(written)).not.toContain('必须调用 table_sql');
-        // 落盘是正文版，但编辑器缓冲区必须仍是当前开关下真正发出的工具版，
-        // 否则 mode 翻成 custom、切开关不再跟随默认。
         expect(mainTextOf(settings.promptSegments.value)).toContain('必须调用 table_sql');
         expect(settings.promptTemplateMode.value).toBe('default');
     });
@@ -129,15 +114,12 @@ describe('填表工具开关与默认主段', () => {
 
         const written = mockSetCharCardPrompt.mock.calls[0][0];
         expect(written.map((s: any) => String(s.content))).toContain('用户追加段（只改非主段）');
-        // 缓冲区同样必须留着用户的追加段，否则界面与落盘不一致、再存一次就覆盖。
         expect(settings.promptSegments.value.map((s: any) => String(s.content)))
             .toContain('用户追加段（只改非主段）');
         expect(mainTextOf(settings.promptSegments.value)).toContain('必须调用 table_sql');
     });
 
     it('开关关闭时保存：缓冲区带着工具版主段仍须回落正文版（导出→关开关→导入路径）', async () => {
-        // 载入归一只在 useFormFillSettings 构造时跑一次；开关随后被关掉（如从别处改了
-        // 设置、或导出的 JSON 被重新导入）时缓冲区仍是工具版，此时保存不得把它落进设置。
         mockSettings.tableFillNativeToolsEnabled = true;
         mockSettings.charCardPrompt = buildTableFillDefaultPromptSegments_ACU(
             DEFAULT_CHAR_CARD_PROMPT_SQL_ACU as any[],
@@ -164,7 +146,6 @@ describe('填表工具开关与默认主段', () => {
     const settings = useFormFillSettings();
     expect(settings.nativeToolsEnabled.value).toBe(true);
 
-    // 用户在工具版默认基础上改主段并保存
     const index = settings.promptSegments.value.findIndex(s => s.mainSlot === 'A' || s.isMain);
     settings.promptSegments.value[index] = {
         ...settings.promptSegments.value[index],
@@ -172,11 +153,9 @@ describe('填表工具开关与默认主段', () => {
     };
     settings.savePrompt();
 
-    // 保存即自动关闭：用户不必先手动关开关、再发现被灰掉
     expect(settings.nativeToolsEnabled.value, '保存自定义提示词后应自动关闭').toBe(false);
     expect(mockSettings.tableFillNativeToolsEnabled).toBe(false);
     expect(settings.nativeToolsDisabled.value, '关闭后应呈灰态').toBe(true);
-    // 用户的改写必须原样落盘
     expect(mainTextOf(mockSetCharCardPrompt.mock.calls[0][0])).toBe('用户改写的填表主段。');
     expect(settings.promptTemplateMode.value).toBe('custom');
 });
@@ -196,7 +175,6 @@ it('保存的仍是默认提示词时，工具开关保持原状态', () => {
 });
 
 it('锁定文案按开关状态分叉：已开启时说「可关闭」，关闭时说「不可用」', () => {
-        // 单文案会让「已开启」（旧版本落盘）的用户以为自己也被锁死，找不到出路。
         mockSettings.tableFillNativeToolsEnabled = false;
         const stored = buildTableFillDefaultPromptSegments_ACU(
             DEFAULT_CHAR_CARD_PROMPT_SQL_ACU as any[],
@@ -260,7 +238,6 @@ it('锁定文案按开关状态分叉：已开启时说「可关闭」，关闭�
     });
 
     it('提示词编辑器载入默认提示词后，锁定解除、开关可重新开启', () => {
-    // 用户从死角（开着工具 + 改写过提示词）的自救路径必须真的走得通。
     mockSettings.tableFillNativeToolsEnabled = true;
     const stored = buildTableFillDefaultPromptSegments_ACU(
         DEFAULT_CHAR_CARD_PROMPT_SQL_ACU as any[],
@@ -272,7 +249,7 @@ it('锁定文案按开关状态分叉：已开启时说「可关闭」，关闭�
     const settings = useFormFillSettings();
     expect(settings.promptTemplateMode.value).toBe('custom');
 
-    settings.resetPrompt();   // 载入默认（当前开关开着 → 工具版默认）
+    settings.resetPrompt();
     expect(settings.promptTemplateMode.value).toBe('default');
     expect(settings.nativeToolsDisabled.value, '恢复默认后不得再置灰').toBe(false);
 
@@ -283,7 +260,6 @@ it('锁定文案按开关状态分叉：已开启时说「可关闭」，关闭�
 });
 
     it('载入归一只在整份等于另一套默认时生效：用户改过 B 段则整份保留', () => {
-        // 判据只看主段会吞掉用户对 B 段/新增段的改写：主段未动、B 段被改时也会命中。
         mockSettings.tableFillNativeToolsEnabled = true;
         const stored = buildTableFillDefaultPromptSegments_ACU(
             DEFAULT_CHAR_CARD_PROMPT_SQL_ACU as any[],
@@ -330,7 +306,6 @@ it('锁定文案按开关状态分叉：已开启时说「可关闭」，关闭�
         expect(settings.nativeToolsEnabled.value).toBe(true);
         expect(mainTextOf(settings.promptSegments.value)).toContain('必须调用 table_sql');
 
-        // 用户改写过主段后再切开关：不跟随
         const customized = useFormFillSettings();
         const idx = customized.promptSegments.value.findIndex(s => s.mainSlot === 'A' || s.isMain);
         customized.promptSegments.value[idx] = {
@@ -343,7 +318,6 @@ it('锁定文案按开关状态分叉：已开启时说「可关闭」，关闭�
     });
 });
 
-// 填表提示词是全局设置；切聊天触发的页面 refresh 不得把未保存的编辑换回已保存版本。
 describe('R10A-12 refresh 保留未保存的提示词编辑', () => {
     beforeEach(() => {
         setActivePinia(createPinia());

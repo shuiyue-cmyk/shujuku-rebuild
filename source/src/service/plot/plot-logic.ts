@@ -1,8 +1,3 @@
-/**
- * service/plot/plot-logic.ts — 剧情推进纯逻辑函数
- *
- * 纯数据/逻辑函数，不操作 DOM。
- */
 
 import {
   DEFAULT_PLOT_SETTINGS_ACU
@@ -47,7 +42,6 @@ import {
 } from '../optimization/content-optimization';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 
-// ═══ 循环提示词/提示词组兼容 ═══
 
 export function ensureLoopPromptsArray_ACU(plotSettings: Record<string, any>) {
     if (!plotSettings || !plotSettings.loopSettings) return;
@@ -84,8 +78,6 @@ export function ensureTagRulesCompat_ACU(targetSettings: Record<string, any>) {
     const plot = targetSettings.plotSettings;
     if (!plot || typeof plot !== 'object') return;
 
-    // 只在字段缺失时补默认规则：空数组是用户主动删光规则的选择，必须保留，
-    // 否则每次加载设置都会把默认排除规则悄悄补回来，用户无法让剧情推进读到完整上下文。
     const extractRulesMissing = !Array.isArray(plot.contextExtractRules);
     const excludeRulesMissing = !Array.isArray(plot.contextExcludeRules);
     plot.contextExtractRules = normalizeExtractRules_ACU(
@@ -119,7 +111,6 @@ export function ensureTagRulesCompat_ACU(targetSettings: Record<string, any>) {
     }
 }
 
-// ═══ Prompt 辅助 ═══
 
 export function getLegacyPromptFromThree_ACU(prompts: any, id: string) {
     if (!prompts) return '';
@@ -173,7 +164,6 @@ export function getPlotFinalDirectiveFromSource_ACU(source: Record<string, any> 
       || '';
 }
 
-// ═══ 任务规范化 ═══
 
 function hasOwnField_ACU(source: Record<string, any>, key: string) {
     return !!source && Object.prototype.hasOwnProperty.call(source, key);
@@ -351,7 +341,6 @@ export function ensurePlotTasksCompat_ACU(plotSettings: Record<string, any>, { p
     }
 }
 
-// ═══ 预设选择值规范化 ═══
 
 export const DEFAULT_PRESET_OPTION_VALUE_ACU = '__ACU_DEFAULT_PRESET__';
 
@@ -364,7 +353,6 @@ export function isDefaultPlotPresetSelection_ACU(presetName: any) {
     return normalizePlotPresetSelectionValue_ACU(presetName) === '';
 }
 
-// ═══ 预设绑定存储 ═══
 
 export function ensurePlotPresetBindingsStore_ACU() {
     if (!settings_ACU || typeof settings_ACU !== 'object') return {};
@@ -455,7 +443,6 @@ export function getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal = true } 
     return normalizePlotPresetSelectionValue_ACU(resolveActivePlotPresetName_ACU({ fallbackToGlobal }));
 }
 
-// ═══ 编辑器设置 ═══
 
 function normalizePlotEditorScope_ACU(scope = 'resolved') {
     if (scope === 'chat') return 'chat';
@@ -509,7 +496,6 @@ export function getPlotGlobalRevision_ACU() {
     return Number.isFinite(rawRevision) ? Math.max(0, Math.trunc(rawRevision)) : 0;
 }
 
-// ═══ 预设应用/重置 ═══
 
 function cloneDefaultPlotSettingsForPreset_ACU() {
     const defaults = JSON.parse(JSON.stringify(DEFAULT_PLOT_SETTINGS_ACU));
@@ -556,10 +542,6 @@ export function applyPlotPresetToSettings_ACU(plotSettings: Record<string, any>,
     };
 }
 
-/**
- * 剧情世界书选择（plotWorldbookConfig）以角色卡为单位持久化，不属于预设/聊天快照的一部分；
- * 预设重置/快照替换时必须原样保留，否则切聊天走"继承默认预设"路径会把用户的手动选择打回默认。
- */
 function preservePlotWorldbookConfig_ACU(plotSettings: Record<string, any>): Record<string, any> | null {
     const cfg = plotSettings?.plotWorldbookConfig;
     return cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? JSON.parse(JSON.stringify(cfg)) : null;
@@ -619,7 +601,6 @@ export function replaceCurrentPlotSettingsWithSnapshot_ACU(plotSettings: Record<
     return plotSettings;
 }
 
-// ═══ 排除规则 ═══
 
 export function stripPlotTaskRuntimeApiPresetFields_ACU(tasks: any[]) {
     if (!Array.isArray(tasks)) return [];
@@ -656,7 +637,6 @@ export function stripPlotPresetWorldbookEntrySelectionForExport_ACU(preset: Reco
     return exportPreset;
 }
 
-// ═══ Prompt 内容读写 ═══
 
 export function ensurePlotPromptsArray_ACU(plotSettings: Record<string, any>) {
     if (!plotSettings) return;
@@ -698,7 +678,6 @@ export function setPlotPromptContentByIdForSettings_ACU(plotSettings: Record<str
     if (item) item.content = content ?? '';
 }
 
-// ═══ 预设持久化（纯数据操作） ═══
 
 function queueSaveCurrentChatPlotScope_ACU(source = 'ui_plot_scope') {
     Promise.resolve()
@@ -760,7 +739,6 @@ export function persistPlotPresetSelectionState_ACU(presetName: string, options:
     return normalizedPresetName;
 }
 
-// ═══ 预设切换（纯业务逻辑，去掉 refreshUi） ═══
 
 export function switchCurrentChatPlotPreset_ACU(presetName: string, { source = 'ui', save = true } = {}) {
     if (!settings_ACU?.plotSettings) return false;
@@ -906,9 +884,7 @@ export function applyGlobalPlotPresetSelectionForEditor_ACU(presetName: string, 
     };
 }
 
-// ═══ 全局修订 ═══ (resolveActivePlotPresetName_ACU 已在上方定义为内部函数)
 
-// ═══ 优化相关 ═══
 
 export function getLastOptimizedMessageIndex_ACU() {
     const chat = getChatArray_ACU();
@@ -919,8 +895,6 @@ export function getLastOptimizedMessageIndex_ACU() {
       if (runtimeIndex >= 0) return runtimeIndex;
     }
 
-    // 有 messageId 却找不到（楼层已删）时不按楼号回退（与 getOriginalContent_ACU 同口径）：
-    // 楼号此时指向的是另一条楼，「重新优化」会作用在用户没选的那一楼上。下面的标记扫描按楼层自身的原文标记认定，不受影响。
     if (cachedBase?.messageId == null
       && Number.isInteger(cachedBase?.messageIndex) && cachedBase.messageIndex >= 0 && isAiFloor_ACU(chat[cachedBase.messageIndex])) {
       return cachedBase.messageIndex;

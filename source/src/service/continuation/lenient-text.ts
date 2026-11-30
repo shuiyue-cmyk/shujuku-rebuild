@@ -1,19 +1,6 @@
-/**
- * service/continuation/lenient-text.ts — 模型输出的宽容预处理
- *
- * 快速/推理型模型的输出常带三类噪音：把思考写进 content 的 <think> 块、
- * 不严格的 JSON（尾逗号、单引号、无引号键、注释）、以及 Markdown 围栏。
- * 这里只做与语义无关的归一化，不替模型补内容；解析仍由各协议自己的解析器负责。
- */
 
 const REASONING_TAGS_ACU = ['think', 'thinking', 'reasoning', 'thought', 'analysis'] as const;
 
-/**
- * 剥离推理块。闭合的 <think>…</think> 整块删除；只剩未闭合的开标签时只删标签本身，
- * 让后续解析器仍能在剩余文本里寻找标签或 JSON——推理模型常常忘记闭合却已经写出了答案。
- * @param text 模型原文
- * @returns 去掉推理块后的文本
- */
 export function stripReasoningBlocks_ACU(text: string): string {
   if (typeof text !== 'string' || !text) return '';
   let result = text;
@@ -24,11 +11,6 @@ export function stripReasoningBlocks_ACU(text: string): string {
   return result;
 }
 
-/**
- * 把“像 JSON 但不严格”的文本整理成 JSON.parse 能接受的形态：
- * 去注释、单引号字符串转双引号、无引号键补引号、删尾逗号。
- * 只在字符串外做改写，字符串内容逐字保留。
- */
 export function sanitizeLooseJson_ACU(text: string): string {
   const out: string[] = [];
   let index = 0;
@@ -37,7 +19,6 @@ export function sanitizeLooseJson_ACU(text: string): string {
   const isIdent = (ch: string) => /[\w$]/.test(ch);
   while (index < length) {
     const ch = text[index];
-    // 注释
     if (ch === '/' && text[index + 1] === '/') {
       while (index < length && text[index] !== '\n') index += 1;
       continue;
@@ -47,7 +28,6 @@ export function sanitizeLooseJson_ACU(text: string): string {
       index = end < 0 ? length : end + 2;
       continue;
     }
-    // 字符串：双引号原样复制；单引号转双引号并处理内部转义
     if (ch === '"' || ch === "'") {
       const quote = ch;
       let buffer = '"';
@@ -70,7 +50,6 @@ export function sanitizeLooseJson_ACU(text: string): string {
       out.push(`${buffer}"`);
       continue;
     }
-    // 无引号键：标识符后紧跟冒号
     if (isIdentStart(ch)) {
       let end = index;
       while (end < length && isIdent(text[end])) end += 1;
@@ -86,7 +65,6 @@ export function sanitizeLooseJson_ACU(text: string): string {
       index = end;
       continue;
     }
-    // 尾逗号
     if (ch === ',') {
       let probe = index + 1;
       while (probe < length && /\s/.test(text[probe])) probe += 1;
@@ -98,13 +76,6 @@ export function sanitizeLooseJson_ACU(text: string): string {
   return out.join('');
 }
 
-/**
- * 抢救被截断的 JSON：从首个 { 起扫描，记住每个“嵌套容器刚闭合”的位置作为安全切点；
- * 到文末仍未配平时，退回最后一个安全切点，丢掉未写完的尾部元素，再补上未闭合的括号。
- * 适用于 delta 数组这类“元素是对象”的契约——截断只损失最后一个未完成条目，前面的整条保留。
- * @param text 可能被截断的 JSON 文本（允许前后夹杂散文）
- * @returns 补全后的 JSON 与被切掉的字符数；已配平或无法抢救时返回 null
- */
 export function salvageTruncatedJson_ACU(text: string): { json: string; dropped: number } | null {
   if (typeof text !== 'string') return null;
   const start = text.indexOf('{');
@@ -124,7 +95,7 @@ export function salvageTruncatedJson_ACU(text: string): { json: string; dropped:
     if (ch === '}' || ch === ']') {
       if (!stack.length) return null;
       stack.pop();
-      if (!stack.length) return null; // 已配平，不是截断
+      if (!stack.length) return null;
       lastSafeCut = index + 1;
       lastSafeStack = [...stack];
     }
@@ -135,15 +106,10 @@ export function salvageTruncatedJson_ACU(text: string): { json: string; dropped:
   return { json: head, dropped: text.length - lastSafeCut };
 }
 
-/**
- * 先按严格 JSON 解析，失败再按宽松规则整理后重试。
- * @param text 候选 JSON 文本
- * @returns 解析结果；两种方式都失败时返回 undefined
- */
 export function parseJsonLenient_ACU(text: string): unknown {
   try {
     return JSON.parse(text);
-  } catch { /* 严格解析失败，走宽松整理。 */ }
+  } catch {  }
   try {
     return JSON.parse(sanitizeLooseJson_ACU(text));
   } catch {
@@ -151,7 +117,6 @@ export function parseJsonLenient_ACU(text: string): unknown {
   }
 }
 
-/** 正文里几乎不会出现的控制字符（换行、回车除外）：多半是 C:\temp 这类单层转义被多解了一层。 */
 const SUSPICIOUS_CONTROL_CHAR_ACU = /[\u0000-\u0009\u000B\u000C\u000E-\u001F]/;
 
 function containsSuspiciousControlChar_ACU(value: unknown): boolean {
@@ -163,29 +128,24 @@ function containsSuspiciousControlChar_ACU(value: unknown): boolean {
   return false;
 }
 
-/** SQL 字段值的格式归一化：只解码完整 JSON，不补内容；失败保留原值交给领域校验。 */
 export function parseSqlJsonValue_ACU(value: string | number | null): unknown {
   if (typeof value !== 'string') return value;
   let text = value.trim();
-  // 支持多包一层 JSON 字符串；不抢救截断结构，也不猜补正文里的引号。
   for (let depth = 0; depth < 3; depth += 1) {
     const structured = (text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'));
     if (!structured && !(text.startsWith('"') && text.endsWith('"'))) break;
     const parsed = parseJsonLenient_ACU(text);
     if (parsed !== null && typeof parsed === 'object') return parsed;
     if (parsed === undefined && structured) {
-      // SQL 单引号内误保留了一层 JSON 字符串转义。按完整字符串解码，而非逐个删反斜杠，
-      // 再严格解析完整容器，保留正文中的引号、路径、换行等真实转义。
       let escaped = text;
       for (let layer = 0; layer < 3; layer += 1) {
         try {
           escaped = JSON.parse(`"${escaped}"`);
           const decoded: unknown = JSON.parse(escaped);
-          // 引号多转义、路径反斜杠只转义一层时，解码会把 \t、\b 变成控制字符：宁可保留原值，不悄悄改坏正文。
           if (decoded !== null && typeof decoded === 'object') {
             return containsSuspiciousControlChar_ACU(decoded) ? value : decoded;
           }
-        } catch { /* 无法完整解码时不猜测；仍可尝试剩余的完整编码层。 */ }
+        } catch {  }
       }
       break;
     }

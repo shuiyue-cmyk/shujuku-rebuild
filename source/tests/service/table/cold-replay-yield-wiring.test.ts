@@ -1,19 +1,4 @@
-/**
- * tests/service/table/cold-replay-yield-wiring.test.ts
- * 冷回放让步预算接线。
- *
- * 让步机制本身（yieldIfBudgetExceeded_ACU / metrics.yieldCount）已由
- * storage-frame-v2-replay.test.ts 的「阶段 I」用例覆盖；本文件只验证接线：
- * ① 冷加载/可视化器打开走的 merge 入口是否把预算透传到回放核心（长链上真的让出，
- *    且合并结果与基线逐字一致）；
- * ② 两个真实入口确实以仓库统一的 8~16ms 预算调用该入口；
- * ③ 不传预算时既有调用方语义零变化（永不让出、零额外宏任务）。
- *
- * 观测方式：回放让步用 setTimeout(resolve, 0) 让出事件循环，这里对该宏任务计数，
- * 不依赖墙钟时间，也不需要改回放模块的注入点。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildLongHistoryFixture_ACU } from './v2-long-history-fixture';
 
@@ -38,7 +23,6 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => {
   };
 });
 
-/** 统计一次调用期间发生的「让出宏任务」次数（setTimeout(..., 0)）。 */
 async function countYields<T>(action: () => Promise<T>): Promise<{ result: T; yields: number }> {
   const originalSetTimeout = globalThis.setTimeout;
   let yields = 0;
@@ -68,15 +52,12 @@ describe('冷回放让步预算接线 · 回放核心', () => {
     mocks.jsonTableData = null;
     mocks.isolationKey = '';
 
-    // 基线：不传预算 = 既有调用方语义（永不让出，零额外宏任务）。
     const baseline = await countYields(() => mergeAllIndependentTables_ACU());
     expect(baseline.result).toBeTruthy();
     expect(baseline.yields).toBe(0);
 
-    // 接线后：冷回放入口传 1ms 预算 → 长链必然触发让步。
     const yielded = await countYields(() => mergeAllIndependentTables_ACU({ yieldBudgetMs: 1 }));
     expect(yielded.yields).toBeGreaterThan(0);
-    // 让出不得改变回放结果（纯调度语义）。
     expect(yielded.result).toEqual(baseline.result);
   });
 });

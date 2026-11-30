@@ -97,11 +97,6 @@ interface ParsedRuntimeRevisionSnapshot_ACU {
   sheets: Record<string, number>;
 }
 
-/**
- * 解析 captureRuntimeRevisionSnapshotForScope_ACU 产出的版本快照。
- * 非 runtime-v1 格式（哨兵字符串、旧调用方传入的任意值）返回 null——
- * 调用方对不可解析的基线不做冲突校验，保持向后兼容。
- */
 function parseRuntimeRevisionSnapshot_ACU(revision: string | null | undefined): ParsedRuntimeRevisionSnapshot_ACU | null {
   if (typeof revision !== 'string' || !revision.startsWith('runtime-v1:')) return null;
   try {
@@ -289,22 +284,11 @@ export interface RunTableWriteTransactionOptions_ACU {
   chatKey?: string;
   isolationKey?: string;
   writeSet: TableWriteConflictUnitV2_ACU[];
-  /**
-   * source_table advances the runtime baseline observed by assertFresh.
-   * derived_metadata is restricted to artifacts anchored to a table but not table data.
-   */
   revisionImpact?: TableWriteRevisionImpact_ACU;
   maintenanceMode?: TableWriteMaintenanceMode_ACU;
   baseRevision?: string | null;
   initialData?: TableDataObject_ACU | null;
-  /** 已在事务外构建不可变结果、task 不读取 workingData 时跳过完整数据克隆。 */
   workingDataMode?: 'clone' | 'none';
-  /**
-   * 维护类事务：拿到锁后复核当前聊天仍是发起时的聊天，否则拒绝执行。
-   * 锁按发起时刻的聊天取键；等锁期间切换聊天，任务恢复后读到的却是新聊天，
-   * 会把用户在旧聊天里确认过的删除/恢复执行到新聊天上。显式给了 chatKey 时按它核对——调用方
-   * 在操作开始时记下聊天身份传进来，进入事务前就已切走（如重填等 AI 期间切聊天）同样拒绝。
-   */
   guardChatSwitch?: boolean;
 }
 
@@ -452,8 +436,6 @@ export async function runTableWriteTransaction_ACU<T>(
   const transactionId = generateTransactionId_ACU();
   const runtimeScopeKey = getRuntimeScopeKey_ACU({ chatKey, isolationKey });
   const baseRevision = options.baseRevision ?? captureRuntimeRevisionSnapshotForScope_ACU(runtimeScopeKey, writeSet);
-  // 事务内多次 runCommit 会推进自身版本；每次成功提交后刷新有效基线，
-  // 使后续 assertFresh 只检测外部并发写入而不被自己的 bump 误判。
   let effectiveBaseRevision = baseRevision;
 
   try {
@@ -467,7 +449,6 @@ export async function runTableWriteTransaction_ACU<T>(
       writeSet,
       assertFresh: (reason?: string): void => {
         const base = parseRuntimeRevisionSnapshot_ACU(effectiveBaseRevision);
-        // 不可解析的基线（哨兵字符串/旧调用方）没有可比对的版本信息，跳过校验。
         if (!base) return;
         const label = reason || 'unspecified';
         if (base.scopeKey && base.scopeKey !== runtimeScopeKey) {
@@ -477,13 +458,11 @@ export async function runTableWriteTransaction_ACU<T>(
         }
         const state = getRuntimeRevisionState_ACU(runtimeScopeKey);
         if (writeSet.some(unit => unit.kind === 'all')) {
-          // all 写入会覆盖全部表：基线也是 all 捕获时，任何期间写入（global 变化）都构成冲突。
           if (base.all && base.global !== state.global) {
             throw new Error(
               `runtime revision conflict: ${label}: 全表基线已过期（base global=${base.global}, current global=${state.global}），请重新读取当前表格后重试。`,
             );
           }
-          // 基线是具体表捕获：只校验基线覆盖到的表；其余表无基线信息，无从校验。
           if (!base.all) {
             for (const [sheetKey, sheetRevision] of Object.entries(base.sheets)) {
               const baseEffective = Math.max(sheetRevision, base.allRevision);
@@ -500,8 +479,6 @@ export async function runTableWriteTransaction_ACU<T>(
         for (const unit of writeSet) {
           const sheetKey = getConflictSheetKey_ACU(unit);
           if (!sheetKey) continue;
-          // 基线未覆盖该表（例如模板路径用 all 捕获、提交时才确定具体表）：
-          // 无逐表版本可比，保持放行——这是模板切回场景的既有语义（误杀修复）。
           if (!(sheetKey in base.sheets)) continue;
           const baseEffective = Math.max(base.sheets[sheetKey], base.allRevision);
           const currentEffective = Math.max(state.sheets.get(sheetKey) || 0, state.allRevision);

@@ -1,8 +1,4 @@
-/**
- * 新版界面外壳：挂载、逐页渲染无异常、关闭重开保留路由。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createV3Settings, flush, mountV3 } from './v3-harness';
 
@@ -10,7 +6,6 @@ function allFeaturesSettings(): any {
   const settings = createV3Settings();
   settings.summaryVectorIndexModeDefault = true;
   settings.contentOptimizationSettings = { apiPreset: '', enabled: true };
-  // 决策召回页只在总开关开着时出现在侧栏
   settings.decisionRecallSettings = { ...(settings.decisionRecallSettings || {}), enabled: true };
   return settings;
 }
@@ -148,12 +143,10 @@ describe('v3 外壳', () => {
     expect(app.dataset.ubStyle).toBe('default');
     expect(useAppearanceStore().claudeStyleSuggested).toBe(true);
 
-    // 已经问过：再选 Claude 主题不再弹
     pickTheme('Claude');
     await flush();
     expect(dialog.active).toBeNull();
 
-    // 同意分支：重置「问过」后选 Claude 夜并确认 → 切 Claude 风格、深色
     useAppearanceStore().$patch({ claudeStyleSuggested: false });
     pickTheme('Claude 夜');
     await flush();
@@ -225,12 +218,10 @@ describe('v3 外壳', () => {
     expect(app.dataset.ubStyle).toBe('claude');
     const { useThemeStore } = await import('../../src/presentation-v2/stores/theme-store');
     expect(useThemeStore().activeId).toBe('jirai-kei');
-    // 主题网格让位给颜色模式；jsdom 无系统深色 → 跟随系统取浅色
     expect(document.querySelector('[aria-label="颜色模式"]')).not.toBeNull();
     expect(app.dataset.ubColorScheme).toBe('light');
     const themeStyle = document.getElementById('acu-v2-theme')!.textContent!;
     expect(themeStyle.toLowerCase()).toContain('--acu-accent: #d97757');
-    // 面板外的插件弹窗同步换成 Claude 外观
     expect(document.getElementById('acu-v2-host-claude-skin')?.textContent).toContain('.acu-hd-dialog');
     pick('颜色模式', '深色').click();
     await flush();
@@ -240,7 +231,6 @@ describe('v3 外壳', () => {
     expect(document.querySelector('.ub-heading__greeting')?.textContent).toMatch(/好|夜深了/);
     router.setActivePage('api');
     await flush();
-    // 页名只在标题栏出现一次，不在页首重复
     expect(document.querySelector('.ub-heading')).toBeNull();
     expect(document.querySelector('.ub-top__title')?.textContent).toContain('API');
     expect(document.querySelector('.ub-top__crumb')?.textContent).toBe('配置');
@@ -250,12 +240,10 @@ describe('v3 外壳', () => {
     await flush();
     expect(document.querySelector('.ub-shell')?.classList.contains('is-rail-collapsed')).toBe(true);
     expect(document.querySelector('.ub-rail [data-page-id="dashboard"]')?.getAttribute('title')).toBeTruthy();
-    // 分组标题留在 DOM 里只标记收起（Claude 风格据此做高度收起动画）
     const groupTitles = Array.from(document.querySelectorAll('.ub-rail .ub-nav__group-title'));
     expect(groupTitles.length).toBeGreaterThan(0);
     expect(groupTitles.every(title => title.classList.contains('is-collapsed'))).toBe(true);
 
-    // 切回默认风格：所选主题重新生效，侧栏照常展开，页首标题消失
     pick('界面风格', '默认').click();
     await flush();
     expect(app.dataset.ubStyle).toBe('default');

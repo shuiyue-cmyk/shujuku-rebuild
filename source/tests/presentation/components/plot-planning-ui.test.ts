@@ -1,8 +1,4 @@
-/**
- * plot-planning-ui 中断口径 — 普通失败继续发送，仅 API 重试耗尽中断。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const {

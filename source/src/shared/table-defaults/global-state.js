@@ -1,6 +1,3 @@
-/**
- * 全局数据表 — 默认表定义
- */
 export const globalStateSheet = {
   uid: "sheet_dCudvUnH",
   name: "全局数据表",

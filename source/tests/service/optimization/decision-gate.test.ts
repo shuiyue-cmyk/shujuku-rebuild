@@ -1,7 +1,3 @@
-/**
- * tests/service/optimization/decision-gate.test.ts
- * 正文替换「替换前判定」：OpenRouter 决策模型的请求、结果解读与失败兜底。
- */
 import { describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({ settings: { contentOptimizationSettings: {} as any } }));

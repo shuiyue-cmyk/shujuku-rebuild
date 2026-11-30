@@ -1,9 +1,3 @@
-/**
- * data/repositories/target-keys-diagnostics.ts — targetKeys 残留只读诊断
- *
- * 只扫描消息中的 ACU V2 storageFrame，报告指定 target sheet 的结构化残留分布。
- * 本模块不修改 msg、不删除字段、不写回 TavernDB_ACU_IsolatedData。
- */
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { readIsolatedTagData_ACU } from './chat-message-data-repo';
 
@@ -153,11 +147,6 @@ function scanSubstringOnlyPaths_ACU(value: any, targetKeys: Set<string>, path: s
     });
 }
 
-/**
- * 只读扫描指定消息中 targetSheetKeys 的 V2 残留分布。
- *
- * 不修改 msg，不删除字段，不写回 TavernDB_ACU_IsolatedData。
- */
 export function scanTargetKeysResidue_ACU(msg: any, isolationKey: string, targetSheetKeys: string[] | null | undefined, messageIndex = -1): TargetKeysResidueReport_ACU {
     const report = createEmptyReport_ACU();
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) return report;

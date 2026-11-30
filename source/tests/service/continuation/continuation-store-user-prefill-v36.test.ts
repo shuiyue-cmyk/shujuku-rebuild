@@ -1,8 +1,3 @@
-/**
- * TT 移植上游 ce867f86+255dfd62 的续写迁移链本地形状：V35→V36（Agent 尾段 user 预填充、
- * 谱系定向替换、不强刷）与 V36→V37（outlinePrompt 追加 user 预填充尾段，仅未改写的
- * 默认收尾段命中）；校验链白名单收新档位；链幂等。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V35_ACU,
@@ -29,7 +24,6 @@ function buildV35ShapedEnvelope_ACU(): any {
     schemaVersion: 1,
     settings: {
       ...settings,
-      // V36 之前的默认收尾恰是 V31 上下文注入段：去掉当前默认的 user 预填充尾段即旧形状。
       outlinePrompt: buildV38DefaultContinuationOutlinePrompt_ACU().slice(0, -1),
       agentPrompts: buildV35ContinuationAgentPrompts_ACU(),
       promptForceDefaultVersion: CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V35_ACU,
@@ -52,7 +46,6 @@ describe('续写迁移链 V35→V36→V37→V38-agent（user-prefill 切换批�
     const loaded = new FirstFloorContinuationStore_ACU().read()!;
 
     expect(loaded.settings.promptForceDefaultVersion).toBe(CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU);
-    // 旧链必须逐字落到 V38 冻结默认，整组才会被 V39 升级为当前默认。
     expect(loaded.settings.agentPrompts).toEqual(buildDefaultContinuationAgentPrompts_ACU());
     expect(loaded.settings.outlinePrompt).toEqual(buildDefaultContinuationOutlinePrompt_ACU());
   });
@@ -72,9 +65,7 @@ describe('续写迁移链 V35→V36→V37→V38-agent（user-prefill 切换批�
     expect(loaded.settings.promptForceDefaultVersion).toBe(CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU);
     expect(loaded.settings.agentPrompts.main[mainIndex(loaded, customTail)]).toEqual(customTail);
     expect(loaded.settings.agentPrompts.main.some(segment => segment.content === customProtocol.content)).toBe(true);
-    // 定制过的主组不会被 V39 整组替换：仍是 V36→V37 逐段迁移后的形态。
     expect(loaded.settings.agentPrompts.main.some(segment => segment.content.includes('action = adjust_progress'))).toBe(true);
-    // 未改写的其余组（如 beatPlanner）先按谱系到 V38 冻结默认，再整组升级为当前默认。
     expect(loaded.settings.agentPrompts.beatPlanner).toEqual(buildDefaultContinuationAgentPrompts_ACU().beatPlanner);
   });
 

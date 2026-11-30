@@ -41,7 +41,6 @@ describe('reconcileChatTemplate_ACU', () => {
     const baseline = state({ sheet_old: sheet('sheet_old', '旧表', ['row_id', '值'], 'row_id INTEGER PRIMARY KEY, value TEXT -- 值') });
     const template = state({ sheet_new: sheet('sheet_new', '新表', ['row_id', 'value'], 'row_id INTEGER PRIMARY KEY, value TEXT', [['9', '示例']]) });
 
-    // 默认行为（语义1）：切换默认走 hide，不再要求删除确认。
     const defaultPlan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
     expect(defaultPlan.blockers).toEqual([]);
     expect(defaultPlan.hiddenSheetKeys).toEqual(['sheet_old']);
@@ -52,7 +51,6 @@ describe('reconcileChatTemplate_ACU', () => {
       expect.objectContaining({ kind: 'hide', sheetKey: 'sheet_old' }),
     ]));
 
-    // 显式硬删除仍需 destructiveChangeConfirmed 显式确认。
     const rejected = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false, hardDeleteMissingSheets: true });
     expect(rejected.blockers.join('\n')).toContain('删除表');
     expect(rejected.sheetChanges).toEqual([]);
@@ -65,7 +63,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('旧表无数据且新模板同名表有数据时，采用模板数据', async () => {
-    // 与“是否首楼、是否已初始化”无关，只看该表当前有没有数据。
     const baseline = state({
       sheet_rules: sheet('sheet_rules', '系统规则表', ['row_id', '规则名称'],
         'row_id INTEGER PRIMARY KEY,\n  rule_name TEXT -- 规则名称', []),
@@ -126,7 +123,6 @@ describe('reconcileChatTemplate_ACU', () => {
       sheet_g: sheet('sheet_g', '表', ['row_id', '上轮场景时间'],
         'row_id INTEGER PRIMARY KEY,\n  last_round_time TEXT -- 上轮场景时间', [['1', 'T0']]),
     });
-    // 新模板把显示名改成「前一轮时间」，并声明它的旧名。
     const template = state({
       sheet_g2: sheet('sheet_g2', '表', ['row_id', '前一轮时间'],
         'row_id INTEGER PRIMARY KEY,\n  last_round_time TEXT -- 前一轮时间'),
@@ -136,9 +132,7 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 数据跟着新显示名继承过来，没有变成空值。
     expect(plan.candidateData.sheet_g.content).toEqual([['row_id', '前一轮时间'], ['1', 'T0']]);
-    // 旧列没有被降级成隐藏列。
     expect(plan.candidateData.sheet_g.sourceData.hiddenPhysicalColumns || []).toEqual([]);
     expect(plan.audit[0].inheritedColumns).toContain('前一轮时间');
   });
@@ -176,9 +170,6 @@ describe('reconcileChatTemplate_ACU', () => {
       .toEqual(['主角信息', '主角信息表']);
   });
 
-  // Issue #13 Bug 1：旧随机 key → 稳定 key 迁移后，历史 checkpoint 残留的零数据行旧身份
-  // 与被模板认领的新 key 同名/互为别名。它不是「两张表」，而是未收敛的旧 identity，
-  // 协调器应让它走 hide 收敛而不是以「规范化重复」阻断整个工作台。
   it('零数据行的旧随机 key 与模板认领的稳定 key 互为别名时不再 blocker，走 hide 收敛', async () => {
     const baseline = state({
       sheet_lEARaBa8: sheet('sheet_lEARaBa8', '主角技能表', ['row_id', '技能'], 'row_id INTEGER PRIMARY KEY, 技能 TEXT', []),
@@ -237,8 +228,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('身份重合的双方分别被不同模板表认领时不做陈旧收敛，保留 blocker', async () => {
-    // baseline B 曾改名并累积别名「甲表」，而模板同时想要「甲表」（A）与「乙表」（B）：
-    // 这是模板/历史层面的真实身份冲突，不能把零行的 A 当作陈旧旧 key 静默隐藏。
     const baseline = state({
       sheet_jia_biao: sheet('sheet_jia_biao', '甲表', ['row_id', '值'], 'row_id INTEGER PRIMARY KEY, 值 TEXT', []),
       sheet_yi_biao: sheet('sheet_yi_biao', '乙表', ['row_id', '值'], 'row_id INTEGER PRIMARY KEY, 值 TEXT', [['1', '有数据']]),
@@ -257,9 +246,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('认领闸只拦不同模板表各认领一方：零行旧 key 的名被另一模板表认领时仍保留 blocker', async () => {
-    // A（甲表，有数据，key 被模板直接持有）与 B（乙表 + 别名甲表，零行，显示名被另一模板表认领）：
-    // 若只看幸存者优先级，A 在第 1 级胜出、B 零行会被判陈旧而静默隐藏——但模板同时想要甲表与乙表，
-    // 这是真实身份冲突，认领闸必须先于优先级判定保留 blocker。
     const baseline = state({
       sheet_jia_biao: sheet('sheet_jia_biao', '甲表', ['row_id', '值'], 'row_id INTEGER PRIMARY KEY, 值 TEXT', [['1', '有数据']]),
       sheet_other: sheet('sheet_other', '乙表', ['row_id', '值'], 'row_id INTEGER PRIMARY KEY, 值 TEXT', []),
@@ -288,7 +274,6 @@ describe('reconcileChatTemplate_ACU', () => {
     });
     const resolvedPlan = await reconcileChatTemplate_ACU({ baselineData: resolvable, templateData: template, destructiveChangeConfirmed: false, storageMode: 'native' });
     expect(resolvedPlan.blockers).toEqual([]);
-    // 两张都不在模板中：陈旧旧 key 与稳定 key 都被隐藏，但陈旧判定已消除重复身份阻断。
     expect(resolvedPlan.hiddenSheetKeys.sort()).toEqual(['sheet_bei_bao', 'sheet_x9k2f']);
 
     const ambiguous = state({
@@ -329,11 +314,9 @@ describe('reconcileChatTemplate_ACU', () => {
 
     const first = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template1, destructiveChangeConfirmed: false });
     expect(first.blockers).toEqual([]);
-    // 数据已按声明继承，且旧显示名被累积进该物理列的别名。
     expect(first.candidateData.sheet_g.content).toEqual([['row_id', '前一轮时间'], ['1', 'T0']]);
     expect(first.candidateData.sheet_g.sourceData.columnAliases.last_round_time).toContain('上轮场景时间');
 
-    // 第二次改名：无需再次声明，靠累积的别名链认回。
     const template2 = state({
       sheet_g3: sheet('sheet_g3', '表', ['row_id', '上轮场景时间'],
         'row_id INTEGER PRIMARY KEY,\n  last_round_time TEXT -- 上轮场景时间'),
@@ -360,20 +343,16 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 新列为空，旧列作为隐藏列保留原值——不把两列混为一谈。
     expect(plan.candidateData.sheet_g.content).toEqual([['row_id', '无关新列', '上轮场景时间'], ['1', null, 'T0']]);
     expect(plan.candidateData.sheet_g.sourceData.hiddenPhysicalColumns).toEqual(['last_round_time']);
   });
 
 
   it('canonical 相同但模板物理列名不同时，沁用既有物理列名，不随模板改名', async () => {
-    // 列身份由 canonical 显示名判定；物理列名一旦确立就不能变。
-    // 否则历史 log 里按旧物理名书写的 SQL 回放时会撞 "has no column named ..."。
     const baseline = state({
       sheet_g: sheet('sheet_g', '全局数据表', ['row_id', '上轮场景时间', '当前时间'],
         'row_id INTEGER PRIMARY KEY,\n  last_round_time TEXT, -- 上轮场景时间\n  current_time TEXT -- 当前时间', [['1', 'T0', 'T1']]),
     });
-    // 模板用同样的显示名，但物理列名不同。
     const template = state({
       sheet_g2: sheet('sheet_g2', '全局数据表', ['row_id', '上轮场景时间', '当前时间'],
         'row_id INTEGER PRIMARY KEY,\n  prev_scene_time TEXT, -- 上轮场景时间\n  cur_time TEXT -- 当前时间'),
@@ -383,12 +362,10 @@ describe('reconcileChatTemplate_ACU', () => {
 
     expect(plan.blockers).toEqual([]);
     const ddl = plan.candidateData.sheet_g.sourceData.ddl as string;
-    // 沁用旧物理名，不采用模板的新名。
     expect(ddl).toContain('last_round_time');
     expect(ddl).toContain('current_time');
     expect(ddl).not.toContain('prev_scene_time');
     expect(ddl).not.toContain('cur_time');
-    // 数据与显示名不变。
     expect(plan.candidateData.sheet_g.content).toEqual([['row_id', '上轮场景时间', '当前时间'], ['1', 'T0', 'T1']]);
   });
 
@@ -406,7 +383,6 @@ describe('reconcileChatTemplate_ACU', () => {
 
     expect(plan.blockers).toEqual([]);
     const ddl = plan.candidateData.sheet_g.sourceData.ddl as string;
-    // 列名沁用旧名，但类型/约束/DEFAULT 采用模板的。
     expect(ddl).toMatch(/old_qty INTEGER NOT NULL DEFAULT 0/);
     expect(ddl).not.toContain('new_qty');
   });
@@ -442,7 +418,6 @@ describe('reconcileChatTemplate_ACU', () => {
       sheet_new: sheet('sheet_new', '背包', ['row_id', '名称', '品质'], 'row_id INTEGER PRIMARY KEY, item_name TEXT -- 名称, quality TEXT NOT NULL -- 品质'),
     });
     const invalidDefault = await reconcileChatTemplate_ACU({ baselineData: baselineWithoutDrop, templateData: requiredTemplate, destructiveChangeConfirmed: false });
-    // rebase 语义下：新增 NOT NULL 无 DEFAULT 列以空串回填，TEXT NOT NULL 接受 '' → 协调成功。
     expect(invalidDefault.blockers).toEqual([]);
     expect(invalidDefault.candidateData.sheet_legacy.content).toEqual([['row_id', '名称', '品质'], ['1', '铁剑', '']]);
   });
@@ -682,7 +657,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('模板数据行 row_id 为 null（真实模板形态）时仍能带数据引入', async () => {
-    // 真实模板里作者不写 row_id，首列是 null（不是空串）。
     const templateSheet = sheet('sheet_rules', '系统规则表', ['row_id', '规则类别', '规则名称'],
       'row_id INTEGER PRIMARY KEY,\n  rule_category TEXT, -- 规则类别\n  rule_name TEXT -- 规则名称', [
         [null as any, '六维属性', '属性说明'],
@@ -701,8 +675,6 @@ describe('reconcileChatTemplate_ACU', () => {
 
 
   it('新增表 introduction 保留模板自带数据行，content 优先于 seedRows', async () => {
-    // 模板自带数据 = 作者的格式意图，引入时即随 checkpoint 落盘；
-    // seedRows 不再随 sheet 落盘（数据已在 content 中），避免二次注入撞 row_id。
     const templateSheet = sheet('sheet_new', '新表', ['row_id', 'value'], 'row_id INTEGER PRIMARY KEY, value TEXT', [['9', '示例']]);
     templateSheet.seedRows = [['9', 'seed']];
     const plan = await reconcileChatTemplate_ACU({ baselineData: state({}), templateData: state({ sheet_new: templateSheet }), destructiveChangeConfirmed: false });
@@ -723,7 +695,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('模板数据行缺少 row_id 时自动补齐稳定 row_id，不再拒绝引入', async () => {
-    // 模板作者通常不手写 row_id：首列为空串/缺失。引入必须成功并补齐 1..n。
     const templateSheet = sheet('sheet_new', '系统规则表', ['row_id', 'rule_name', 'rule_desc'],
       'row_id INTEGER PRIMARY KEY, rule_name TEXT, rule_desc TEXT', [
         ['', '六维属性', '力量/敏捷/体质'],
@@ -780,7 +751,6 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: state({ sheet_legacy: baselineSheet }), templateData: state({ sheet_imported: templateSheet }), destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 模板 sourceData 不含 note → checkpoint.data 的 sourceData 也不再包含该字段。
     expect(plan.candidateData.sheet_legacy.sourceData.note).toBeUndefined();
   });
 
@@ -876,11 +846,9 @@ describe('reconcileChatTemplate_ACU', () => {
     });
 
     expect(plan.blockers).toEqual([]);
-    // native 对齐 SQLite 列级休眠——旧列数据保留在尾部隐藏列，不再丢弃。
     expect(plan.candidateData.sheet_live.content).toEqual([['row_id', '地点', '新列', '旧列'], ['1', '御苑', null, '历史']]);
     expect(plan.candidateData.sheet_live.sourceData.hiddenPhysicalColumns).toEqual(['旧列']);
     expect(plan.audit[0]).toMatchObject({ inheritedColumns: ['地点'], addedColumns: ['新列'], deletedColumns: [], hiddenColumns: ['旧列'] });
-    // 投影层无 DDL 时按表头名解析隐藏列：可见列不含休眠的「旧列」。
     expect(getSheetColumnProjection_ACU(plan.candidateData.sheet_live).visibleColumns.map(column => column.header))
       .toEqual(['row_id', '地点', '新列']);
   });
@@ -975,10 +943,8 @@ describe('reconcileChatTemplate_ACU', () => {
     expect(plan.candidateData.sheet_g.content).toEqual([['row_id', '前一轮时间'], ['1', 'T0']]);
     expect(plan.candidateData.sheet_g.sourceData.hiddenPhysicalColumns ?? []).toEqual([]);
     expect(plan.audit[0].inheritedColumns).toContain('前一轮时间');
-    // 旧显示名被累积进该列（表头名键）的别名链，后续切换仍能认回。
     expect(plan.candidateData.sheet_g.sourceData.columnAliases['前一轮时间']).toContain('上轮场景时间');
 
-    // 改回旧名：无需再次声明，靠累积别名链反向认回（native 的 physical 随表头变化）。
     const templateBack = state({
       sheet_g3: sheet('sheet_g3', '表', ['row_id', '上轮场景时间'], '', []),
     });
@@ -1017,7 +983,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('native 再协调携带 sqlite 期 physical 名隐藏项的表时，休眠列以表头名身份保留', async () => {
-    // 前表来自 SQLite 期：DDL 合法、隐藏集记 physical 名（note）。
     const baselineSheet = sheet('sheet_bag', '背包', ['row_id', '名称', '备注'],
       'row_id INTEGER PRIMARY KEY,\n  item_name TEXT, -- 名称\n  note TEXT -- 备注', [['1', '铁剑', '旧备注']]);
     baselineSheet.sourceData.hiddenPhysicalColumns = ['note'];
@@ -1034,8 +999,6 @@ describe('reconcileChatTemplate_ACU', () => {
     });
 
     expect(plan.blockers).toEqual([]);
-    // 「备注」列作为未匹配旧列以表头名身份重新入隐藏集，数据不丢；
-    // sqlite 期的 physical 名（note）在候选表头集中不存在，被过滤。
     expect(plan.candidateData.sheet_bag.content).toEqual([['row_id', '名称', '备注'], ['1', '铁剑', '旧备注']]);
     expect(plan.candidateData.sheet_bag.sourceData.hiddenPhysicalColumns).toEqual(['备注']);
     expect(getSheetColumnProjection_ACU(plan.candidateData.sheet_bag).visibleColumns.map(column => column.header))
@@ -1122,7 +1085,6 @@ describe('reconcileChatTemplate_ACU', () => {
     const templateNew = sheet('sheet_new', '新表', ['row_id', 'value'], 'row_id INTEGER PRIMARY KEY, value TEXT', []);
     templateNew.sourceData.ddl = 'CREATE TABLE new_table (row_id INTEGER PRIMARY KEY, value TEXT);';
 
-    // 默认路径（语义1）：缺失表 sheet_old 走 hide，不再产出 delete。
     const defaultPlan = await reconcileChatTemplate_ACU({
       baselineData: state({ sheet_old: baselineSheet, sheet_legacy: matchedBaseline }),
       templateData: state({ sheet_imported: templateMatched, sheet_new: templateNew }),
@@ -1139,7 +1101,6 @@ describe('reconcileChatTemplate_ACU', () => {
     expect(defaultPlan.audit.find(item => item.sheetKey === 'sheet_xin_biao')?.operations).toEqual([{ kind: 'introduction' }]);
     expect(defaultPlan.audit.find(item => item.sheetKey === 'sheet_old')?.operations).toEqual([{ kind: 'hide' }]);
 
-    // 显式硬删除路径：hardDeleteMissingSheets=true + destructiveChangeConfirmed=true，产出 delete。
     const hardDeletePlan = await reconcileChatTemplate_ACU({
       baselineData: state({ sheet_old: baselineSheet, sheet_legacy: matchedBaseline }),
       templateData: state({ sheet_imported: templateMatched, sheet_new: templateNew }),
@@ -1151,9 +1112,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('跨 key 空表按同名 physical 继承列身份，更新显示名且保持聊天 key', async () => {
-    // 计划 6.1-1/5/8：真实样本 global-state.js → romance-overrides.js（表名同为「全局数据表」，
-    // 显示名「主角当前所在地点」→「当前详细地点」，physical 同名 current_location，key 不同）。
-    // 同名 physical 认回同一列，空表更新显示名而不删除列身份。
     const baseline = state({
       sheet_dCudvUnH: sheet('sheet_dCudvUnH', '全局数据表', ['row_id', '主角当前所在地点'],
         'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 主角当前所在地点', []),
@@ -1166,16 +1124,12 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 同名物理列更新显示名：结构 = 模板可见列，无隐藏残留。
     expect(plan.candidateData.sheet_dCudvUnH.content).toEqual([['row_id', '当前详细地点']]);
     expect(plan.candidateData.sheet_dCudvUnH.sourceData.hiddenPhysicalColumns).toBeUndefined();
-    // 不重新分配 key：旧 key 继续使用，模板 key 不出现。
     expect(plan.candidateData.sheet_dCudvUnH.uid).toBe('sheet_dCudvUnH');
     expect(plan.candidateData.sheet_global_data).toBeUndefined();
-    // rebase change 落在旧 key 上。
     expect(plan.sheetChanges).toEqual([expect.objectContaining({ kind: 'rebase', sheetKey: 'sheet_dCudvUnH' })]);
     expect(plan.audit[0]).toMatchObject({ templateSheetKey: 'sheet_global_data', resolvedSheetKey: 'sheet_dCudvUnH' });
-    // audit 如实记录列继承，无新增、删除或隐藏列，零行受影响。
     expect(plan.audit[0]).toMatchObject({
       sheetKey: 'sheet_dCudvUnH',
       inheritedColumns: ['当前详细地点'],
@@ -1187,7 +1141,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('Phase 1：零数据表且模板自带数据行 → 模板行按目标可见列落地', async () => {
-    // 计划 6.1-2：模板自带数据行是模板结构的一部分，旧表无数据时随结构落地。
     const baseline = state({
       sheet_dCudvUnH: sheet('sheet_dCudvUnH', '全局数据表', ['row_id', '主角当前所在地点'],
         'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 主角当前所在地点', []),
@@ -1209,8 +1162,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('Phase 1：零数据 + 旧表带残留 hiddenPhysicalColumns / columnAliases → 幽灵项被容错清除，投影不报指向不存在列', async () => {
-    // 计划 6.1-3/4：旧表残留的幽灵隐藏列与别名不得进入新结构，否则投影预检会因
-    // 「指向不存在的 physical column」失败。S1-6 后零数据表容错读取隐藏集 + live 过滤清除幽灵项。
     const baselineSheet = sheet('sheet_dCudvUnH', '全局数据表', ['row_id', '主角当前所在地点'],
       'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 主角当前所在地点', []);
     baselineSheet.sourceData.hiddenPhysicalColumns = ['ghost_col'];
@@ -1223,17 +1174,14 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: state({ sheet_dCudvUnH: baselineSheet }), templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 幽灵项清除，实际存活列的改名别名保留。
     expect(plan.candidateData.sheet_dCudvUnH.sourceData.hiddenPhysicalColumns ?? []).toHaveLength(0);
     expect(plan.candidateData.sheet_dCudvUnH.sourceData.columnAliases).not.toHaveProperty('ghost_col');
     expect(plan.candidateData.sheet_dCudvUnH.sourceData.columnAliases.current_location).toEqual(expect.arrayContaining(['主角当前所在地点', '当前详细地点']));
-    // 投影可用且只含目标可见列。
     const projection = getSheetColumnProjection_ACU(plan.candidateData.sheet_dCudvUnH);
     expect(projection.visibleColumns.map(column => column.header)).toEqual(['row_id', '当前详细地点']);
   });
 
   it('同一协调中空表与有数据表均按已匹配列继承，数据归属逐表判定', async () => {
-    // 空表只更新结构，有数据表保留旧行，模板 key 不影响列匹配。
     const baseline = state({
       sheet_dCudvUnH: sheet('sheet_dCudvUnH', '全局数据表', ['row_id', '主角当前所在地点'],
         'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 主角当前所在地点', []),
@@ -1250,9 +1198,7 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 空表按同名物理列更新显示名：可见结构 = 模板。
     expect(plan.candidateData.sheet_dCudvUnH.content).toEqual([['row_id', '当前详细地点']]);
-    // 有数据表继承：事件列继承，新增列 null，旧行保留。
     expect(plan.candidateData.sheet_notes.content).toEqual([['row_id', '事件', '结论'], ['1', '旧事件', null]]);
     const globalAudit = plan.audit.find(item => item.sheetKey === 'sheet_dCudvUnH');
     expect(globalAudit).toMatchObject({ inheritedColumns: ['当前详细地点'], addedColumns: [], deletedColumns: [], hiddenColumns: [], affectedRowCount: 0 });
@@ -1262,30 +1208,21 @@ describe('reconcileChatTemplate_ACU', () => {
 
 
   it('Phase 1 证明：删除全部数据后连续切换多个不同 key 预设均成功，切换后 schema 可投影', async () => {
-    // 计划 6.3-1/6.2-1：零数据锚点（删除全部数据后的状态）连续切换 3 个不同 key 的预设，
-    // 每次都是跨 key + physical 同名/不同名混合，全部不应被 blocker 阻断；
-    // candidate 需通过顶层 DDL/表头预检、列投影预检与真实 SQLite hydrate。
-    // S1-6 后零数据表走列级休眠：撞名旧列无损丢弃，非撞名旧列保留为尾部隐藏列
-    //（结构休眠、可唤醒），可见投影恒等于目标模板列集。
     const presets = [
-      // 预设 1：global-state 结构（key sheet_dCudvUnH）
       state({
         sheet_dCudvUnH: sheet('sheet_dCudvUnH', '全局数据表', ['row_id', '主角当前所在地点'],
           'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 主角当前所在地点', []),
       }),
-      // 预设 2：romance-overrides 结构（key sheet_global_data，physical 撞 current_location）
       state({
         sheet_global_data: sheet('sheet_global_data', '全局数据表', ['row_id', '当前详细地点'],
           'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 当前详细地点', []),
       }),
-      // 预设 3：第三个不同 key，完全不同的列结构
       state({
         sheet_world_state: sheet('sheet_world_state', '全局数据表', ['row_id', '世界时间', '季节'],
           'row_id INTEGER PRIMARY KEY,\n  world_clock TEXT, -- 世界时间\n  season TEXT -- 季节', []),
       }),
     ];
 
-    // 初始状态 = 零数据锚点（模拟 deleteLocalDataInChatCore_ACU 全范围删除后的 header-only）。
     let baseline = presets[0];
     for (const preset of presets) {
       const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: preset, destructiveChangeConfirmed: false });
@@ -1293,21 +1230,17 @@ describe('reconcileChatTemplate_ACU', () => {
       const matchedKey = Object.keys(baseline).find(key => key.startsWith('sheet_'))!;
       const templateKey = Object.keys(preset).find(key => key.startsWith('sheet_'))!;
       const targetHeaders = preset[templateKey].content[0];
-      // 可见结构 = 模板可见列在前，休眠旧列（若有）只能出现在尾部。
       expect(plan.candidateData[matchedKey].content[0].slice(0, targetHeaders.length)).toEqual(targetHeaders);
-      // 投影可用，且可见列恒等于目标模板列集（休眠列不参与投影）。
       const projection = getSheetColumnProjection_ACU(plan.candidateData[matchedKey]);
       expect(projection.visibleColumns.map(column => column.header)).toEqual(targetHeaders);
       baseline = plan.candidateData;
     }
-    // 终态验证休眠语义：preset2 的「当前详细地点」未与 preset3 撞名，保留为休眠列。
     const finalSheet = baseline.sheet_dCudvUnH;
     expect(finalSheet.content[0]).toContain('当前详细地点');
     expect(finalSheet.sourceData.hiddenPhysicalColumns).toHaveLength(1);
   });
 
   it('跨 key 更新显示名后 DDL 保留同一物理列且可见投影无重复', async () => {
-    // 目标显示名替换旧显示名，但物理列 current_location 始终保留且只出现一次。
     const baseline = state({
       sheet_dCudvUnH: sheet('sheet_dCudvUnH', '全局数据表', ['row_id', '主角当前所在地点'],
         'row_id INTEGER PRIMARY KEY,\n  current_location TEXT -- 主角当前所在地点', []),
@@ -1320,19 +1253,15 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
     expect(plan.blockers).toEqual([]);
 
-    // DDL 只含 row_id 与同一物理列 current_location。
     const ddl = plan.candidateData.sheet_dCudvUnH.sourceData.ddl as string;
     expect(ddl).toContain('current_location');
     expect(parseDDLColumnInfos_ACU(ddl).map(column => column.sqlName)).toEqual(['row_id', 'current_location']);
-    // 投影只返回目标可见列。
     const projection = getSheetColumnProjection_ACU(plan.candidateData.sheet_dCudvUnH);
     expect(projection.visibleColumns.map(column => column.header)).toEqual(['row_id', '当前详细地点']);
     expect(projection.hiddenPhysicalColumns).toEqual([]);
   });
 
   it('S1-6：零数据表切模板时自定义列进列级休眠而非丢弃，模板复含该列时唤醒', async () => {
-    // 用户在编辑器加列后尚未填数据即切模板：零数据表与有数据表同走列级休眠，
-    // 自定义列保留为尾部隐藏列，模板重新包含该列时唤醒。
     const baseline = state({
       sheet_note: sheet('sheet_note', '备注表', ['row_id', '内容', '备注人'],
         'row_id INTEGER PRIMARY KEY,\n  content TEXT, -- 内容\n  note_by TEXT -- 备注人', []),
@@ -1345,7 +1274,6 @@ describe('reconcileChatTemplate_ACU', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 自定义列保留为尾部隐藏列，不再静默消失。
     expect(plan.candidateData.sheet_note.content).toEqual([['row_id', '内容', '备注人']]);
     expect(plan.candidateData.sheet_note.sourceData.hiddenPhysicalColumns).toEqual(['note_by']);
     expect(plan.audit[0]).toMatchObject({
@@ -1357,7 +1285,6 @@ describe('reconcileChatTemplate_ACU', () => {
     const projection = getSheetColumnProjection_ACU(plan.candidateData.sheet_note);
     expect(projection.visibleColumns.map(column => column.header)).toEqual(['row_id', '内容']);
 
-    // 唤醒：模板重新包含「备注人」时隐藏集清空、列复原为可见。
     const revivalTemplate = state({
       sheet_note: sheet('sheet_note', '备注表', ['row_id', '内容', '备注人'],
         'row_id INTEGER PRIMARY KEY,\n  content TEXT, -- 内容\n  note_by TEXT -- 备注人', []),
@@ -1412,7 +1339,6 @@ describe('reconcileChatTemplate_ACU', () => {
   });
 
   it('跨 key 空表混合列匹配：同名 physical 继承，未匹配旧列进休眠', async () => {
-    // legacy_note 按同名 physical 继承，extra_flag 不在模板中，保留为休眠列。
     const baseline = state({
       sheet_old_key: sheet('sheet_old_key', '事件表', ['row_id', '旧备注', '附加标记'],
         'row_id INTEGER PRIMARY KEY,\n  legacy_note TEXT, -- 旧备注\n  extra_flag TEXT -- 附加标记', []),
@@ -1434,7 +1360,6 @@ describe('reconcileChatTemplate_ACU', () => {
       hiddenColumns: ['附加标记'],
       affectedRowCount: 0,
     });
-    // 同一 physical 只保留一次，DDL 可投影且无重复列。
     const projection = getSheetColumnProjection_ACU(plan.candidateData.sheet_old_key);
     expect(projection.visibleColumns.map(column => column.header)).toEqual(['row_id', '事件备注']);
   });
@@ -1501,15 +1426,11 @@ describe('reconcileChatTemplate_ACU', () => {
       const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false, storageMode: 'sqlite' });
 
       expect(plan.blockers).toEqual([]);
-      // 数据保留：名称列继承，新品质列填 null。
       expect(plan.candidateData.sheet_legacy.content).toEqual([['row_id', '名称', '品质'], ['1', '铁剑', null]]);
-      // 原无 DDL 表获得合法 fallback DDL：首列 row_id INTEGER PRIMARY KEY。
       const ddl = plan.candidateData.sheet_legacy.sourceData.ddl as string;
       expect(ddl).toContain('row_id INTEGER PRIMARY KEY');
       expect(ddl).toContain('TEXT');
-      // 输出为 rebase，而非 introduction / hide。
       expect(plan.sheetChanges).toEqual([expect.objectContaining({ kind: 'rebase', sheetKey: 'sheet_legacy' })]);
-      // 输入不被修改。
       expect({ baseline, template }).toEqual(original);
     });
 
@@ -1551,7 +1472,7 @@ describe('reconcileChatTemplate_ACU', () => {
 
     it('非空非法 DDL 不被覆盖，仍 fail closed', async () => {
       const bad = sheet('sheet_legacy', '背包', ['row_id', '名称'], 'row_id INTEGER PRIMARY KEY, item_name TEXT', [['1', '铁剑']]);
-      bad.sourceData.ddl = 'CREATE TABLE inventory (item_name TEXT);'; // 缺 row_id INTEGER PRIMARY KEY
+      bad.sourceData.ddl = 'CREATE TABLE inventory (item_name TEXT);';
       const template = state({
         sheet_imported: sheet('sheet_imported', '背包', ['row_id', '名称'], 'row_id INTEGER PRIMARY KEY, item_name TEXT', []),
       });
@@ -1561,7 +1482,6 @@ describe('reconcileChatTemplate_ACU', () => {
       expect(plan.blockers).not.toEqual([]);
       expect(plan.blockers.join('\n')).toContain('DDL 与表头列数不一致');
       expect(plan.sheetChanges).toEqual([]);
-      // 原 DDL 未被 fallback 覆盖。
       expect(bad.sourceData.ddl).toBe('CREATE TABLE inventory (item_name TEXT);');
     });
 
@@ -1577,7 +1497,6 @@ describe('reconcileChatTemplate_ACU', () => {
 
       expect(plan.blockers).toEqual([]);
       expect(plan.candidateData.sheet_legacy.content).toEqual([['row_id', '名称', '品质'], ['1', '铁剑', null]]);
-      // native 不写 DDL：sourceData.ddl 保持 undefined（原 helper 只在 sourceData 有 note）。
       expect(plan.candidateData.sheet_legacy.sourceData.ddl).toBeUndefined();
     });
   });
@@ -1602,7 +1521,6 @@ describe('reconcileChatTemplate_ACU 生命周期感知（阶段2）', () => {
     const template = state({
       sheet_bei_bao: sheet('sheet_bei_bao', '背包', ['row_id', '名称'], 'row_id INTEGER PRIMARY KEY,\n  item_name TEXT -- 名称'),
     });
-    // 历史：sheet_bei_bao 曾被 hide（稳定 key 由显示名派生）。
     const lifecycle = makeLifecycle({
       sheet_other: { status: 'active' },
       sheet_bei_bao: { status: 'hidden', lastTimelineKind: 'sheet_hide' },
@@ -1617,7 +1535,6 @@ describe('reconcileChatTemplate_ACU 生命周期感知（阶段2）', () => {
       expect.objectContaining({ kind: 'reveal', sheetKey: 'sheet_bei_bao' }),
     ]));
     expect(plan.sheetChanges.some(change => change.kind === 'introduction' && change.sheetKey === 'sheet_bei_bao')).toBe(false);
-    // 稳定 key 保持：不派生新 key，不伪装新表。
     expect(plan.candidateData.sheet_bei_bao).toBeDefined();
   });
 
@@ -1648,10 +1565,6 @@ describe('reconcileChatTemplate_ACU 生命周期感知（阶段2）', () => {
     const template = state({
       sheet_bei_bao: sheet('sheet_bei_bao', '背包', ['row_id', '名称'], 'row_id INTEGER PRIMARY KEY,\n  item_name TEXT -- 名称'),
     });
-    // lifecycle 是历史 timeline 归并，不是「当前是否活跃」的权威来源。它与同一时点的
-    // replay 基线不一致时，协调层若 fail-closed，用户重新读取表格也无法改变历史事实，
-    // 错误必然复现（不可自救死局）。活数据保护由 persist 端 activeHas /
-    // introductionHistoryEvidence_ACU 用权威事实执行。
     const lifecycle = makeLifecycle({
       sheet_other: { status: 'active' },
       sheet_bei_bao: { status: 'active' },
@@ -1665,7 +1578,6 @@ describe('reconcileChatTemplate_ACU 生命周期感知（阶段2）', () => {
     expect(plan.sheetChanges).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: 'introduction', sheetKey: 'sheet_bei_bao' }),
     ]));
-    // 稳定 key 仍按显示名派生，不新造 key。
     expect(plan.candidateData.sheet_bei_bao).toBeDefined();
   });
 
@@ -1709,7 +1621,6 @@ describe('reconcileChatTemplate_ACU 生命周期感知（阶段2）', () => {
       expect.objectContaining({ kind: 'introduction', sheetKey: 'sheet_xin_biao' }),
     ]));
 
-    // 无 lifecycle：退回既有行为，仍 introduction。
     const withoutLifecycle = await reconcileChatTemplate_ACU({
       baselineData: baseline, templateData: template, destructiveChangeConfirmed: false,
     });
@@ -1732,10 +1643,8 @@ describe('双向表别名认回（S1-5）', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 认回同一张表：保留 baseline key，名字随模板复原，数据继承。
     expect(plan.candidateData.sheet_role.name).toBe('角色表');
     expect(plan.candidateData.sheet_role.content).toEqual([['row_id', '名称'], ['1', '爱丽丝']]);
-    // 改名前的名字进入别名链，后续再切换仍能认回。
     expect(plan.candidateData.sheet_role.sourceData.tableAliases).toContain('我的角色表');
     expect(plan.hiddenSheetKeys).toEqual([]);
     expect(plan.audit.find(item => item.sheetKey === 'sheet_role')?.match).toBe('matched');
@@ -1753,10 +1662,8 @@ describe('双向表别名认回（S1-5）', () => {
     const plan = await reconcileChatTemplate_ACU({ baselineData: baseline, templateData: template, destructiveChangeConfirmed: false });
 
     expect(plan.blockers).toEqual([]);
-    // 「我的角色表」按当前名精确认回原 key，数据保留。
     expect(plan.candidateData.sheet_role.name).toBe('我的角色表');
     expect(plan.candidateData.sheet_role.content).toEqual([['row_id', '名称'], ['1', '爱丽丝']]);
-    // 「角色表」不得按别名撞上已被精确匹配占用的表，作为全新空表引入。
     const introduced = Object.entries(plan.candidateData)
       .find(([key, value]: [string, any]) => key.startsWith('sheet_') && key !== 'sheet_role' && value?.name === '角色表');
     expect(introduced).toBeDefined();
@@ -1793,7 +1700,6 @@ describe('reconcileRevealedSheetWithTemplate_ACU（S1-4 reveal 后列级再协�
     expect(getSheetColumnProjection_ACU(result.sheet).visibleColumns.map((column: any) => column.header))
       .toEqual(['row_id', '标题', '优先级']);
     expect(result.audit).toMatchObject({ inheritedColumns: ['标题'], addedColumns: ['优先级'], hiddenColumns: ['旧备注'] });
-    // 输入不被修改（persist 层复用恢复数据对象做日志/回滚）。
     expect(restored.content).toEqual([['row_id', '标题', '旧备注'], ['1', '找线索', '旧值']]);
   });
 
@@ -1807,7 +1713,6 @@ describe('reconcileRevealedSheetWithTemplate_ACU（S1-4 reveal 后列级再协�
 
     expect(result.sheet.content).toEqual([['row_id', 'title', 'priority', 'legacy'], ['1', '找线索', null, '旧值']]);
     expect(result.sheet.sourceData.hiddenPhysicalColumns).toHaveLength(1);
-    // 隐藏列进入重建 DDL，投影层能按物理名解析出可见列集。
     expect(getSheetColumnProjection_ACU(result.sheet).visibleColumns.map((column: any) => column.header))
       .toEqual(['row_id', 'title', 'priority']);
   });

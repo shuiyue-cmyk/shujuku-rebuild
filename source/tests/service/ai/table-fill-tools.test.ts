@@ -8,13 +8,6 @@ import {
   shouldUseTableFillNativeTools_ACU,
 } from '../../../src/service/ai/prompt-builder/table-fill-tools';
 
-/**
- * 填表原生工具调用（可选项，默认关闭）。
- *
- * 开启后填表请求挂载 table_sql 工具，主段整体切换为工具版（要求调用工具、
- * 正文不再写 SQL）；命中则工具参数合成为 <tableEdit> 块走既有解析链。
- * 模型选择不调用工具时原样走正文提取兜底。开关关闭时行为与历史完全一致。
- */
 describe('填表原生工具（table_sql，可选项）', () => {
   it('工具定义为 OpenAI function 形态，参数只有 sql', () => {
     expect(TABLE_SQL_TOOL_NAME_ACU).toBe('table_sql');
@@ -71,7 +64,6 @@ describe('填表原生工具（table_sql，可选项）', () => {
       content,
       toolCalls: [{ name: 'table_sql', arguments: JSON.stringify({ sql: '  ' }) }],
     })).toEqual({ ok: true, viaTool: false, text: content });
-    // 正文也没有块：空调用仍表示「本轮无改动」，照旧合成空块。
     expect(resolveTableFillToolTurn_ACU({
       content: '无需改动',
       toolCalls: [{ name: 'table_sql', arguments: JSON.stringify({ sql: '' }) }],
@@ -126,7 +118,6 @@ describe('填表原生工具（table_sql，可选项）', () => {
     expect(String(off[0].content)).toContain('<tableEdit>');
     expect(String(off[0].content)).not.toContain('必须调用 table_sql');
     expect(String(on[0].content)).toContain('必须调用 table_sql');
-    // 逐段浅拷贝：不得就地改写入参（否则默认值本身被工具化，关闭开关也回不去）
     expect(String(defaults[0].content)).toContain('<tableEdit>');
     expect(String(defaults[0].content)).not.toContain('必须调用 table_sql');
   });

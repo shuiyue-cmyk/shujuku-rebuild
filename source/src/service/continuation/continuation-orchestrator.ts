@@ -21,20 +21,14 @@ import type { ContinuationPromptPlaceholder_ACU } from './prompt-template';
 export interface SendAgentMessageInput_ACU { text: string; }
 export type SendAgentMessageDisposition_ACU = 'continue_now' | 'queued_after_host' | 'accepted_without_resume';
 export interface SendAgentMessageResult_ACU extends ContinuationOrchestratorResult_ACU {
-  /** 本次发送顺带创建了新任务。 */
   created: boolean;
-  /** 本次发送打断了正在进行的 Agent 循环。 */
   interrupted: boolean;
-  /** 消息接收后的明确后续动作。 */
   disposition: SendAgentMessageDisposition_ACU;
-  /** disposition 为 accepted_without_resume 时提供给 UI 的可展示原因。 */
   detail?: string;
-  /** 仅 continue_now 时为 true，兼容旧调用方。 */
   shouldContinue: boolean;
 }
 export interface ReplaceActiveOutlineInput_ACU {
   outline: StageOutline_ACU;
-  /** 编辑底稿所属阶段与 revision；给出时与当前不一致即拒绝，避免旧底稿覆盖新大纲。 */
   expectedStageId?: string;
   expectedRevision?: number;
 }
@@ -53,12 +47,11 @@ export interface RepairContinuationMaterialsResult_ACU extends ContinuationOrche
 export interface ContinuationOrchestratorResult_ACU { envelope: ContinuationEnvelope_ACU; task: ContinuationTask_ACU; planning?: Pick<ContinuationOutlinePlanningResult_ACU, 'attempts' | 'apiPreset' | 'requiresReview'>; }
 export interface ContinuationHostTurnActionResult_ACU extends ContinuationOrchestratorResult_ACU {
   preparedTurn?: ContinuationPreparedTurnInstruction_ACU;
-  /** 当前轮应走酒馆 regenerate/generate，而不是让 Agent 再造一条指令。 */
   retryHostGeneration?: boolean;
 }
 export interface RecordHostTurnInput_ACU { identity: TurnAttemptIdentity_ACU; capture: ContinuationHostGenerationCapture_ACU; }
 export interface RejectHostTurnInput_ACU { identity: TurnAttemptIdentity_ACU; messageIndex: number; }
-export interface ContinuationPendingHostTurnSnapshot_ACU { settings: ContinuationEnvelope_ACU['settings']; pending: NonNullable<ContinuationTask_ACU['pendingHostTurn']>; /** 任务是否已被停止/失败：自动重试据此拒绝复活。 */ taskStopped: boolean; /** 任务是否已在运行（如用户点「继续」已手动接管重发）：自动重试据此让位，避免双发 regenerate。 */ taskRunning: boolean; }
+export interface ContinuationPendingHostTurnSnapshot_ACU { settings: ContinuationEnvelope_ACU['settings']; pending: NonNullable<ContinuationTask_ACU['pendingHostTurn']>;  taskStopped: boolean;  taskRunning: boolean; }
 
 export interface ContinuationOrchestratorDependencies_ACU {
   store: FirstFloorContinuationStore_ACU;
@@ -68,36 +61,19 @@ export interface ContinuationOrchestratorDependencies_ACU {
   now: () => number;
   allocateId: (prefix: string) => string;
   createOutlineResolvers: (context: ContinuationPlanningContext_ACU) => Partial<Record<ContinuationPromptPlaceholder_ACU, () => string | Promise<string | null | undefined> | null | undefined>>;
-  /** 桥内存中是否持有该聊天的活认领。缺省视为无认领（测试注入场景）。 */
   hasLiveHostClaim?: (chatIdentity: string) => boolean;
-  /**
-   * 作废该聊天在桥内存里的生成开始认领。停止 / 放弃 / 清空之后不会再有归属它的
-   * GENERATION_ENDED，桥里的陈旧条目会让该聊天的续写链永久 BUSY（见
-   * host-generation-bridge.invalidateStartedByChat）。缺省不做任何事（测试注入场景）。
-   */
   invalidateHostClaim?: (chatIdentity: string) => void;
-  /** 取消该聊天当前仍在宿主侧运行的正文生成。 */
   stopHostGeneration?: (chatIdentity: string) => void;
-  /** 把消息追加进主 Agent 的持久会话记录。缺省用楼层锚定存储。 */
   appendAgentConversation?: (appends: readonly AgentConversationAppend_ACU[]) => Promise<boolean>;
-  /** 清除楼层上的资料快照字段。缺省用楼层锚定存储。 */
   clearAgentModules?: () => Promise<boolean>;
-  /** 清除楼层上的会话记录字段。缺省用楼层锚定存储。 */
   clearAgentConversation?: () => Promise<boolean>;
-  /** 无信封聊天的初始设置来源（全局设置副本优先于内置默认）。缺省用内置默认。 */
   buildFallbackSettings?: () => ContinuationSettings_ACU;
-  /** 设置持久化成功后的镜像回调（把设置同步到全局副本）。失败不影响本聊天信封。 */
   onSettingsReplaced?: (settings: ContinuationSettings_ACU) => void;
 }
 
 type Lease_ACU = { id: string; epoch: number };
 const leasesByChat_ACU = new Map<string, Lease_ACU>();
 const epochsByChat_ACU = new Map<string, number>();
-/**
- * 每个聊天在跑的 Agent 循环对应的中断控制器。
- * 租约作废只能让「下一次」身份校验失败，在途的 HTTP 请求还得等它自己返回；
- * 用户点停止或中途插话时要立刻见效，就必须真的 abort 掉在飞的请求。
- */
 const abortControllersByChat_ACU = new Map<string, AbortController>();
 const deadlineTimersByChat_ACU = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -127,11 +103,6 @@ function messageContent_ACU(message: Record<string, unknown>): string {
 }
 
 function resolveContinuationMaterialAnchor_ACU(chat: any[], chatIdentity: string): ContinuationMaterialAnchor_ACU {
-  // 锚点必须落在 AI 楼上，不能无条件取物理尾楼：TT 2.3.0 的工具轮会把一等工具楼
-  // `{role:'tool', is_system:true}` push 成尾楼（src/scripts/tool-calling.js:1058-1089），它是
-  // 「可被用户独立删除、不承载剧情正文、且没有 swipe_id」的真实楼层（docs/CurrentState/ChatPayload.md §4）。
-  // 资料写进去＝挂在随时会消失的楼上（用户一删，下面的 assert 立即拒写迟到结果）；swipe_id 缺失还会让
-  // 锚点回退 '0'，使 swipe 切换后的比对失去意义。判定走 shared/ai-floor（本库唯一出处）。
   let messageIndex = -1;
   for (let index = chat.length - 1; index >= 0; index -= 1) {
     if (isAiFloor_ACU(chat[index])) { messageIndex = index; break; }
@@ -140,7 +111,6 @@ function resolveContinuationMaterialAnchor_ACU(chat: any[], chatIdentity: string
     ? chat[messageIndex] as Record<string, unknown>
     : null;
   if (!chatIdentity || !message) {
-    // 没有 AI 楼（空聊天／全是用户楼与工具楼）时 fail-closed：宁可拒绝补足，也不把资料写进用户楼。
     rejectMaterialRepair_ACU('CONTINUATION_AGENT_SNAPSHOT_INVALID', '当前聊天没有可承载资料补足结果的楼层');
   }
   const rawMessageId = message.message_id;
@@ -159,8 +129,6 @@ function resolveContinuationMaterialAnchor_ACU(chat: any[], chatIdentity: string
 }
 
 function assertContinuationMaterialAnchorCurrent_ACU(anchor: ContinuationMaterialAnchor_ACU, chat: any[], chatIdentity: string): void {
-  // 只比物理长度 + 重新解析出的锚点是否还是同一楼。旧写法额外要求「锚点必须是尾楼」
-  // （chat.length - 1 === messageIndex），在锚点允许落在工具楼/隐藏楼之前后，会把合法锚点误判成迟到写入。
   if (chat.length !== anchor.chatLength) {
     rejectMaterialRepair_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', '资料补足期间聊天楼层已变化，拒绝写入迟到结果');
   }
@@ -172,13 +140,8 @@ function assertContinuationMaterialAnchorCurrent_ACU(anchor: ContinuationMateria
   }
 }
 
-/**
- * 测试钩子：暴露资料补足锚点的解析结果，供判别用例直接钉住「工具楼/隐藏楼不得成为锚点」。
- * 业务路径请走 repairMaterials（锚点在其内部解析并二次校验），不要直接调用本钩子。
- */
 export const __resolveContinuationMaterialAnchorForTests_ACU = resolveContinuationMaterialAnchor_ACU;
 
-/** 测试钩子：暴露锚点时效校验，钉住「锚点不必是物理尾楼」这条不变量（见 assert 内注释）。 */
 export const __assertContinuationMaterialAnchorCurrentForTests_ACU = assertContinuationMaterialAnchorCurrent_ACU;
 
 function materialAuthorityFingerprint_ACU(snapshot: AgentModuleSnapshot_ACU): string {
@@ -228,14 +191,6 @@ function rejectOutlineEdit_ACU(message: string, details?: Record<string, unknown
   throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_AGENT_WRITE_REJECTED', 'agent_loop', message, false, details));
 }
 
-/**
- * 把一批句级编辑应用到大纲副本上，并替模型收尾结构一致性（重算 suggestedTurns 与 totalTurns）。
- * 只做定位与变换，前缀保护、当前轮保护与范围校验由调用方统一执行。
- * @param outline 当前冻结大纲
- * @param edits 编辑操作列表
- * @param allocateId 新增轮次的 ID 分配器
- * @returns 编辑后的新大纲对象
- */
 function applyOutlineEditOps_ACU(outline: StageOutline_ACU, edits: readonly AgentOutlineEditOp_ACU[], allocateId: (prefix: string) => string): StageOutline_ACU {
   const draft = cloneOutline_ACU(outline);
   const applyTurnMetadata = (turn: StageOutline_ACU['nodes'][number]['turns'][number], edit: Extract<AgentOutlineEditOp_ACU, { op: 'set_turn_goal' | 'insert_turn' }>): void => {
@@ -266,8 +221,6 @@ function applyOutlineEditOps_ACU(outline: StageOutline_ACU, edits: readonly Agen
     if (edit.op === 'insert_turn') {
       const node = draft.nodes.find(item => item.id === edit.nodeId);
       if (!node) rejectOutlineEdit_ACU(`insert_turn 找不到节点：${edit.nodeId}`, { nodeId: edit.nodeId });
-      // 旧编辑协议只提供 goal/pacing；新增语义字段使用保守默认，避免构造缺字段的新 revision。
-      // UI 会展示这些默认值并提醒用户确认；严格校验仍负责拒绝与 pacing 不相容的组合。
       const newTurn: StageOutline_ACU['nodes'][number]['turns'][number] = {
         id: allocateId('turn'),
         goal: edit.goal,
@@ -400,10 +353,6 @@ export class ContinuationOrchestrator_ACU {
     return nextTask === task ? envelope : { ...envelope, activeTask: nextTask };
   }
 
-  /**
-   * 创建任务。不再预先规划大纲：大纲由主 Agent 在循环内按需派工大纲子代理创建，
-   * 因此创建是即时操作，任务以「无阶段」状态落盘等待继续。
-   */
   async createTask(input: CreateContinuationTaskInput_ACU): Promise<ContinuationOrchestratorResult_ACU> {
     const originInstruction = normalizeOriginInstruction_ACU(input.originInstruction);
     return this.withLease_ACU(async chatIdentity => {
@@ -444,7 +393,6 @@ export class ContinuationOrchestrator_ACU {
           ? stage.revisions.find(item => item.revision === revision.revision - 1)
           : null;
         const candidateOutline = cloneOutline_ACU(input.outline ?? revision.outline);
-        // 剩余轮数额度已放宽：按候选大纲的实际轮数复核，前缀保护仍以上一 revision 为基准。
         const constraints = previous
           ? { previousOutline: previous.outline, completedTurns: stage.completedTurns, expectedRemainingTurns: candidateOutline.nodes.reduce((sum, node) => sum + node.turns.length, 0) - stage.completedTurns }
           : undefined;
@@ -458,12 +406,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /**
-   * 替换续写设置。任务运行中也允许保存：设置在每轮规划开始时才被重新读取，
-   * 落盘发生在轮与轮之间不会影响在途生成；Agent 正在规划时租约互斥会以
-   * CONTINUATION_OPERATION_BUSY 拒绝，调用方稍后重试即可。与现有任务冲突的
-   * 修改（如阶段规模与已冻结大纲不符）由信封候选校验 fail-closed 拒绝。
-   */
   async replaceSettings(input: ReplaceContinuationSettingsInput_ACU): Promise<ContinuationEnvelope_ACU> {
     return this.withLease_ACU(async chatIdentity => {
       let result: ContinuationEnvelope_ACU | null = null;
@@ -472,16 +414,11 @@ export class ContinuationOrchestrator_ACU {
         result = { ...envelope, settings: input.settings };
         return result;
       }, { chatIdentity });
-      // 镜像到全局副本（尽力而为）：本聊天信封已落盘成功，全局写失败由回调内部处理，不上抛。
       this.dependencies.onSettingsReplaced?.(input.settings);
       return result!;
     });
   }
 
-  /**
-   * 显式补足续写资料。整个调用持有聊天租约，模型结果提交前复核任务、冻结末楼和资料权威指纹；
-   * 仅持久化目标模块候选，不进入 continueTask，也不会铸造或发送宿主正文指令。
-   */
   async repairPendingMaterials(input: RepairContinuationMaterialsInput_ACU): Promise<RepairContinuationMaterialsResult_ACU> {
     return this.withLease_ACU(async (chatIdentity, lease) => {
       const allowed = new Set<AgentWritableModule_ACU>(CONTINUATION_REPAIRABLE_MODULES_ACU);
@@ -539,9 +476,6 @@ export class ContinuationOrchestrator_ACU {
           rejectMaterialRepair_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', '资料补足期间模块 revision、pending 或完成状态已变化，拒绝覆盖更新资料');
         }
         assertContinuationMaterialWriteSet_ACU(baseSnapshot, repair.snapshot, targets);
-        // 锚点可以早于物理尾楼（尾楼是 TT 2.3.0 的工具楼或被 /hide 的隐藏楼时），而写入门会把水位
-        // 钳到承载楼并按钳后水位校验前缀指纹；不先对齐就会以「聊天前缀已变化」误导拒绝（见 align 的注释）。
-        // 必须排在 assertContinuationMaterialWriteSet_ACU 之后：那一步校验的是引擎交回来的原始快照。
         const anchoredSnapshot = alignAgentModuleSnapshotToFloor_ACU(repair.snapshot, currentChat, anchor.messageIndex);
         await writeAgentModuleSnapshot_ACU(currentChat, anchor.messageIndex, anchoredSnapshot);
         logAgentSession_ACU({
@@ -565,8 +499,6 @@ export class ContinuationOrchestrator_ACU {
         const chat = getChatArray_ACU();
         const chatLength = Array.isArray(chat) ? chat.length : 0;
         const task = reconcileTaskCursorFromChat_ACU(this.requireTask_ACU(envelope), chatLength, Array.isArray(chat) ? chat : undefined);
-        // 等待宿主结果时只有"桥内存里仍有本次生成的活认领"才是真在飞；
-        // 重载或事件丢失后的滞留等待轮无法再被归属，丢弃后从当前进度重新继续。
         const staleAwaitingTurn = task.pendingHostTurn?.status === 'awaiting_generation';
         if (staleAwaitingTurn && this.dependencies.hasLiveHostClaim?.(chatIdentity)) {
           fail_ACU('CONTINUATION_OPERATION_BUSY', '当前轮次正在等待宿主生成结果');
@@ -574,20 +506,14 @@ export class ContinuationOrchestrator_ACU {
         if (task.status === 'awaiting_outline_review' || task.status === 'stopping_after_inflight' || task.status === 'abandoned' || task.status === 'completed' || task.status === 'failed') {
           fail_ACU('CONTINUATION_TASK_STATE_INVALID', '当前任务不可继续');
         }
-        // 可恢复的停止（手停、正文归属失败、输入不可用、重试耗尽）允许从当前进度恢复；
-        // 终局停止（时长/阶段上限、completed）仍不可继续——放行只会立刻再次触发停止。
         if (task.stopReason !== null && !CONTINUATION_RECOVERABLE_STOP_REASONS_ACU.includes(task.stopReason)) {
           fail_ACU('CONTINUATION_TASK_STATE_INVALID', '已停止的任务不可继续');
         }
         const pending = task.pendingHostTurn;
-        // 重试轮只在楼层仍是发送时的形状时才提升为宿主重发：用户删掉了指令楼或上一轮正文后，
-        // regenerate 会落错位置甚至误删正文，此时丢弃等待轮、回到 Agent 按现存楼层重新规划。
         const retryFloorsIntact = !!pending && resolveHostRetryMode_ACU(getChatArray_ACU(), pending.capture) !== null;
         const promoteHostRetry = retryFloorsIntact && (pending.status === 'retry_ready'
           || (pending.status === 'exhausted' && task.stopReason === 'generation_retry_exhausted'));
-        // 归属失败/输入不可用留下的 exhausted 仍清掉：那些场景不能安全 regenerate。
         const discardPending = staleAwaitingTurn || (!!pending && pending.status !== 'awaiting_generation' && !promoteHostRetry);
-        // 无阶段（大纲待创建）与已完成阶段（下一阶段待继续）都可以进循环，由主 Agent 派工大纲子代理处理。
         const stage = task.activeStageId ? task.stages.find(item => item.stageId === task.activeStageId) ?? null : null;
         if (stage && stage.status !== 'completed' && (stage.status !== 'running' || !getActiveRevision_ACU(stage).frozen)) {
           fail_ACU('CONTINUATION_TASK_STATE_INVALID', '当前阶段不可继续');
@@ -640,7 +566,6 @@ export class ContinuationOrchestrator_ACU {
         this.assertLeaseCurrent_ACU(chatIdentity, lease, 'turn_call');
         return { ...taskResult_ACU(this.dependencies.store.readPersisted() ?? started!), preparedTurn };
       } catch (error) {
-        // 新大纲已落盘为「等待确认」是正常交接，不是失败：按等待状态返回，界面显示确认面板而不是报错（上游 c9afb631）。
         if (error instanceof ContinuationValidationError_ACU && error.error.code === 'CONTINUATION_AGENT_OUTLINE_REPLANNED'
           && this.isLeaseCurrent_ACU(chatIdentity, lease)) {
           const waiting = this.dependencies.store.readPersisted();
@@ -685,7 +610,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /** Persists the host attribution boundary before the adapter writes the host textarea. */
   async recordHostTurn(input: RecordHostTurnInput_ACU): Promise<ContinuationOrchestratorResult_ACU> {
     const chatIdentity = this.requireChatIdentity_ACU();
     if (input.identity.chatIdentity !== chatIdentity) {
@@ -734,7 +658,6 @@ export class ContinuationOrchestrator_ACU {
     return this.pauseHostTurn_ACU(identity, 'CONTINUATION_HOST_INPUT_UNAVAILABLE', '酒馆输入框或发送按钮不可用', 'host_input_unavailable');
   }
 
-  /** Binds a generation sequence only after the host bridge observed a synchronous send-start event. */
   async bindHostTurnGeneration(identity: TurnAttemptIdentity_ACU, generationSeq: number): Promise<void> {
     const chatIdentity = this.requireChatIdentity_ACU();
     if (identity.chatIdentity !== chatIdentity) throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'host_send', '宿主生成所属聊天已变化', false));
@@ -753,10 +676,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /**
-   * 正文确认成功后，判断当前任务能否延迟触发下一轮自动续写。
-   * 资格和聊天、任务身份一并返回，供延迟执行前复核，防止续写落到切换后的聊天。
-   */
   readAutoContinueState(): { eligible: boolean; delaySeconds: number; chatIdentity: string | undefined; taskId: string | null } {
     const chatIdentity = this.dependencies.getChatIdentity();
     const envelope = this.dependencies.store.readPersisted();
@@ -772,14 +691,11 @@ export class ContinuationOrchestrator_ACU {
     return { eligible, delaySeconds: Math.max(0, envelope.settings.loopDelaySeconds), chatIdentity, taskId: task.taskId };
   }
 
-  /** Read-only bridge input; it never derives reload state or writes the envelope. */
   readPendingHostTurn(): ContinuationPendingHostTurnSnapshot_ACU | null {
     const envelope = this.dependencies.store.readPersisted();
     const task = envelope?.activeTask;
     if (!envelope || !task || !task.pendingHostTurn || task.pendingHostTurn.status === 'exhausted') return null;
     if (task.pendingHostTurn.identity.chatIdentity !== this.dependencies.getChatIdentity()) return null;
-    // 任务被用户停止（或已带错误暂停）时，retry_ready 的待重试轮不得被自动重试复活：
-    // 桥的自动重试只认 pending.status，若不带上这个位，用户在重试等待窗内点停止会被静默撤销。
     const taskStopped = task.stopReason !== null || task.status === 'failed';
     const evaluationSettings = task.pendingHostTurn.evaluationSettings;
     return {
@@ -799,11 +715,6 @@ export class ContinuationOrchestrator_ACU {
     return this.rejectHostTurnAttempt_ACU(input.identity, error, input.messageIndex);
   }
 
-  /**
-   * 宿主正文短于最低 token 数（截断/水文）：与标签缺失同构地消耗一次重试额度并转
-   * retry_ready，由桥按重试延迟自动重发当前轮；额度耗尽落 generation_retry_exhausted
-   *（可手动继续恢复）。短楼由宿主 regenerate 删掉重生成，不会残留重复正文。
-   */
   async rejectHostTurnForShortGeneration(input: RejectHostTurnInput_ACU & { tokenCount: number; threshold: number }): Promise<ContinuationOrchestratorResult_ACU> {
     const error = createContinuationError_ACU(
       'CONTINUATION_GENERATION_TOO_SHORT',
@@ -815,25 +726,11 @@ export class ContinuationOrchestrator_ACU {
     return this.rejectHostTurnAttempt_ACU(input.identity, error, input.messageIndex);
   }
 
-  /**
-   * 宿主生成失败或未产出正文（GENERATION_ENDED 到达但没有可归属的新 AI 楼层，典型如
-   * 后端 API 报错）：与标签缺失同构地消耗一次重试额度并转 retry_ready，由桥按重试
-   * 延迟自动重发当前轮；额度耗尽落 generation_retry_exhausted（可手动继续恢复）。
-   * 没有楼层被写入宿主，重发不会产生重复正文。
-   */
   async rejectHostTurnForFailedGeneration(identity: TurnAttemptIdentity_ACU): Promise<ContinuationOrchestratorResult_ACU> {
     const error = createContinuationError_ACU('CONTINUATION_GENERATION_FAILED', 'generation_evaluate', '宿主生成失败或未产出正文，将自动重试当前轮次', true);
     return this.rejectHostTurnAttempt_ACU(identity, error);
   }
 
-  /**
-   * 登记一次失败的正文尝试（标签缺失 / 生成失败共用的事务核心）：
-   * 未达 generationRetryLimit 时 retryCount+1 并转 retry_ready（桥读到后自动重发）；
-   * 达到上限时落 generation_retry_exhausted + exhausted（可手动继续恢复）。
-   * @param identity 当前轮次尝试身份
-   * @param error 本次失败的错误对象（retryable=true，耗尽时改写为 false）
-   * @param messageIndex 失败正文的楼层号；生成未产出楼层时省略
-   */
   private async rejectHostTurnAttempt_ACU(identity: TurnAttemptIdentity_ACU, error: ContinuationError_ACU, messageIndex?: number): Promise<ContinuationOrchestratorResult_ACU> {
     const chatIdentity = this.requireChatIdentity_ACU();
     if (identity.chatIdentity !== chatIdentity) {
@@ -864,11 +761,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /**
-   * 宿主生成被用户中止（GENERATION_STOPPED）：等待轮转 retry_ready 并暂停任务。
-   * 不消耗重试次数（中止是用户行为，不是模型产出不合格），不设 stopReason，
-   * 用户可以直接重试当前轮次或继续任务。
-   */
   async failHostTurnForStoppedGeneration(identity: TurnAttemptIdentity_ACU): Promise<ContinuationOrchestratorResult_ACU> {
     const chatIdentity = this.requireChatIdentity_ACU();
     if (identity.chatIdentity !== chatIdentity) {
@@ -894,7 +786,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /** T9 calls this only after uniquely attributing a successful host generation to identity. */
   async confirmCurrentTurn(identity: TurnAttemptIdentity_ACU, messageIndex?: number): Promise<ContinuationOrchestratorResult_ACU> {
     const chatIdentity = this.requireChatIdentity_ACU();
     if (identity.chatIdentity !== chatIdentity) {
@@ -931,7 +822,6 @@ export class ContinuationOrchestrator_ACU {
           stopReason: null,
         };
         if (!isLastTurn) {
-          // 轮边界统一落 paused：自动续写从这个可判定状态出发，页面重载后也能手动恢复。
           advanced = { ...envelope, activeTask: { ...completedTurn, status: 'paused', updatedAt: now } };
           return advanced;
         }
@@ -943,7 +833,6 @@ export class ContinuationOrchestrator_ACU {
           advanced = this.stopEnvelope_ACU({ ...envelope, activeTask: completedTurn }, 'stage_limit_reached', now);
           return advanced;
         }
-        // 下一阶段的大纲由主 Agent 在下一次继续时派工大纲子代理创建，这里只落到可继续的暂停态。
         advanced = { ...envelope, activeTask: { ...completedTurn, status: 'paused', updatedAt: now } };
         return advanced;
       }, { chatIdentity });
@@ -960,7 +849,6 @@ export class ContinuationOrchestrator_ACU {
     const task = this.requireTask_ACU(this.requireEnvelope_ACU(this.dependencies.store.readPersisted()));
     const guard = guardForTask_ACU(chatIdentity, task);
     this.invalidateLease_ACU(chatIdentity);
-    // 停止后不会再有归属本轮的 GENERATION_ENDED：桥里的认领必须一起作废。
     this.invalidateHostClaim_ACU(chatIdentity);
     return this.withLease_ACU(async () => {
       let stopped: ContinuationEnvelope_ACU | null = null;
@@ -973,15 +861,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /**
-   * 在 Agent 会话里以用户身份说话。这是「像 coding agent 一样交互」的唯一入口。
-   *
-   * 三种情形：没有任务时等价于创建任务并把这句话作为初始要求；空闲时把消息记进会话记录；
-   * 循环正在跑时先中断在途请求再记消息——中断后主 Agent 下一次迭代会带着这条消息重新开始，
-   * 已完成的派工结论由 run cache 保留，不会白跑。
-   * @param input 用户输入的文本
-   * @returns 任务快照与「调用方是否应接着继续跑循环」的判定
-   */
   async sendAgentMessage(input: SendAgentMessageInput_ACU): Promise<SendAgentMessageResult_ACU> {
     const text = normalizeOriginInstruction_ACU(input.text);
     const chatIdentity = this.requireChatIdentity_ACU();
@@ -1095,14 +974,6 @@ export class ContinuationOrchestrator_ACU {
     };
   }
 
-  /**
-   * 用户在资料界面手动改写当前阶段大纲后保存。
-   *
-   * 走与 Agent 工具编辑完全相同的校验：已完成轮次不可改、当前执行轮不可删、总轮数必须留在
-   * 阶段规模范围内。这样「用户编辑」不会成为绕过大纲一致性约束的后门。
-   * @param input 用户编辑后的完整大纲
-   * @returns 任务快照
-   */
   async replaceActiveOutline(input: ReplaceActiveOutlineInput_ACU): Promise<ContinuationOrchestratorResult_ACU> {
     return this.withLease_ACU(async chatIdentity => {
       const envelope = this.readEnvelopeWithReconciledCursor_ACU();
@@ -1126,17 +997,11 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /**
-   * 一键清空：丢弃当前任务、Agent 会话记录与本地资料快照，回到「可以从当前剧情重新规划」的状态。
-   * 绝不触碰任何正文楼层——清掉的只有本插件写在楼层上的扩展字段与首楼信封里的任务。
-   * @returns 清空后的信封与各项是否真的有内容被清除
-   */
   async clearContinuationData(): Promise<ClearContinuationDataResult_ACU> {
     const chatIdentity = this.requireChatIdentity_ACU();
     this.clearDeadlineTimer_ACU(chatIdentity);
     const existing = this.dependencies.store.readPersisted()?.activeTask ?? null;
     this.invalidateLease_ACU(chatIdentity);
-    // 清空后重建任务时，残留的桥认领会把宽松认领永久挡在外面——必须一起作废。
     this.invalidateHostClaim_ACU(chatIdentity);
     this.stopHostGeneration_ACU(chatIdentity);
     const envelope = await this.withLease_ACU(async () => {
@@ -1161,8 +1026,6 @@ export class ContinuationOrchestrator_ACU {
     this.invalidateLease_ACU(chatIdentity);
     if (replanInstruction) await this.recordUserMessage_ACU(replanInstruction, '要求重新规划大纲');
     return this.withLease_ACU(async (_identity, lease) => {
-      // 与 continueTask 同型登记控制器：否则 UI 重规划路径 planOutline_ACU 取不到 signal，「停止」无法中断这条最长 8192 token 的大纲请求。
-      // 登记放在租约回调内、清理覆盖整个回调：拿租约失败（BUSY）或提前返回时不在表里留下孤儿控制器。
       const controller = new AbortController();
       abortControllersByChat_ACU.set(chatIdentity, controller);
       try {
@@ -1184,7 +1047,6 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  /** 在本轮租约内保存阶段选择、轮次定位及阶段完结状态。 */
   private async adjustAgentProgressWithinLease_ACU(chatIdentity: string, lease: Lease_ACU, taskId: string, action: AgentAdjustProgressAction_ACU): Promise<AgentAdjustProgressReceipt_ACU> {
     this.assertLeaseCurrent_ACU(chatIdentity, lease);
     let receipt: AgentAdjustProgressReceipt_ACU = { status: 'rejected', message: '当前进度不可调整' };
@@ -1231,22 +1093,10 @@ export class ContinuationOrchestrator_ACU {
         : action.completeStage === false ? '阶段已重新开启并设为当前阶段' : '当前阶段与续写轮次已校准', stageId: stage.stageId, completedTurns };
       return { ...envelope, activeTask: nextTask };
     }, { chatIdentity });
-    // 保存失败直接抛出，不能返回候选的 committed 回执。
     this.assertLeaseCurrent_ACU(chatIdentity, lease);
     return receipt;
   }
 
-  /**
-   * 大纲操作事务内核：按 envelope 当前状态推断创建 / 维护 / 继续三种操作。
-   * 主 Agent 循环通过 continueTask 注入的回调调用（endStatus='running'，租约由 continueTask 持有），
-   * UI 的重新规划通过 replanRemaining 调用（endStatus='paused'）。withLease_ACU 不可重入，
-   * 因此这里绝不获取租约，只使用调用方已持有的。
-   * @param chatIdentity 当前聊天身份
-   * @param lease 调用方已持有的租约
-   * @param instruction 主 Agent 或用户给大纲子代理的要求
-   * @param endStatus 操作成功后任务的落点状态；需要预览确认时一律 awaiting_outline_review
-   * @returns 操作结果、最新 envelope 与规划摘要
-   */
   async applyOutlineOpWithinLease_ACU(chatIdentity: string, lease: Lease_ACU, instruction: string, endStatus: 'running' | 'paused'): Promise<{ opResult: AgentOutlineOpResult_ACU; envelope: ContinuationEnvelope_ACU; planning?: ContinuationOrchestratorResult_ACU['planning'] }> {
     const envelope = this.readEnvelopeWithReconciledCursor_ACU();
     const task = this.requireTask_ACU(envelope);
@@ -1258,12 +1108,6 @@ export class ContinuationOrchestrator_ACU {
     fail_ACU('CONTINUATION_TASK_STATE_INVALID', '当前阶段状态不允许大纲操作');
   }
 
-  /**
-   * 大纲句级编辑事务：供 UI 等可信租约内入口直接增删改未完成部分的句子。
-   * 结构一致性由运行时收尾（重算 suggestedTurns/totalTurns），完成前缀与当前轮由校验强制保护，
-   * 编辑结果生成下一个 revision 并立即冻结。校验失败抛 CONTINUATION_AGENT_WRITE_REJECTED，
-   * 主 Agent 文本协议不调用本事务；大纲问题由它委派 outline-architect 处理。
-   */
   async applyOutlineEditsWithinLease_ACU(chatIdentity: string, _lease: Lease_ACU, edits: readonly AgentOutlineEditOp_ACU[], endStatus: 'running' | 'paused'): Promise<{ summary: string }> {
     const envelope = this.readEnvelopeWithReconciledCursor_ACU();
     const task = this.requireTask_ACU(envelope);
@@ -1280,24 +1124,6 @@ export class ContinuationOrchestrator_ACU {
     return this.commitEditedOutline_ACU(chatIdentity, envelope, task, stage, current, edited, `Agent 工具编辑：${edits.length} 处`, `已按工具编辑改写大纲（${edits.length} 处`, endStatus, true);
   }
 
-  /**
-   * 把一份直接改好的大纲提交为下一个已冻结 revision。
-   *
-   * 工具编辑与用户手动编辑共用这条路径：两者的差别只是「怎么得到候选大纲」，
-   * 之后的当前轮保护、前缀保护、轮数范围校验与落盘必须完全一致，否则手动编辑就成了绕过校验的后门。
-   * @param chatIdentity 当前聊天身份
-   * @param envelope 读到候选大纲时的信封
-   * @param task 当时的任务
-   * @param stage 当时的活动阶段
-   * @param current 被替换的 revision
-   * @param candidate 候选大纲
-   * @param reasonNote 写入 revision 的来源说明
-   * @param summaryHead 回执摘要前半段，函数负责补上 revision 与轮数
-   * @param endStatus 落盘后任务状态
-   * @param enforcePacing 是否复核剩余轮次的节奏配比。只对 Agent 工具编辑开启：
-   *   用户手改大纲是最终裁量权，被节奏规则挡住会让人存不下自己的编辑。
-   * @returns 回执摘要
-   */
   private async commitEditedOutline_ACU(
     chatIdentity: string,
     envelope: ContinuationEnvelope_ACU,
@@ -1323,8 +1149,6 @@ export class ContinuationOrchestrator_ACU {
       expectedRemainingTurns: newFlattened.length - stage.completedTurns,
     });
     if (enforcePacing) {
-      // 编辑通道同样要过节奏配比，否则 outline-architect 那边的硬校验可以被 edit_outline 绕开。
-      // 抛出的 outline_validate 错误在主循环里会直接中止本轮，转成写入拒绝才能回灌给主 Agent 自愈。
       const pacingContext = resolveStageOutlinePacingContext_ACU(task.stages, stage.stageId);
       try {
         validateStageOutlinePacing_ACU(listStageOutlineTurns_ACU(validated), {
@@ -1356,7 +1180,6 @@ export class ContinuationOrchestrator_ACU {
     return { summary };
   }
 
-  /** 创建首个阶段大纲。单阶段事务：先规划后一次性落盘，失败不留任何中间状态。 */
   private async createOutlineOp_ACU(chatIdentity: string, lease: Lease_ACU, envelope: ContinuationEnvelope_ACU, task: ContinuationTask_ACU, instruction: string, endStatus: 'running' | 'paused'): Promise<{ opResult: AgentOutlineOpResult_ACU; envelope: ContinuationEnvelope_ACU; planning?: ContinuationOrchestratorResult_ACU['planning'] }> {
     const stageId = this.dependencies.allocateId('stage');
     const context: ContinuationPlanningContext_ACU = { envelope, task, stage: null, reason: 'initial', replanInstruction: instruction };
@@ -1385,7 +1208,6 @@ export class ContinuationOrchestrator_ACU {
     };
   }
 
-  /** 当前阶段已完成时继续下一阶段大纲。先做停止判定，任务被停止时不再规划。 */
   private async continueOutlineOp_ACU(chatIdentity: string, lease: Lease_ACU, envelope: ContinuationEnvelope_ACU, task: ContinuationTask_ACU, stage: ContinuationStage_ACU, instruction: string, endStatus: 'running' | 'paused'): Promise<{ opResult: AgentOutlineOpResult_ACU; envelope: ContinuationEnvelope_ACU; planning?: ContinuationOrchestratorResult_ACU['planning'] }> {
     const now = this.dependencies.now();
     if (task.deadlineAt !== null && now >= task.deadlineAt) {
@@ -1426,7 +1248,6 @@ export class ContinuationOrchestrator_ACU {
     };
   }
 
-  /** 改写当前阶段剩余部分。完成前缀保护由 schema 校验强制：已完成轮次不可被改掉。 */
   private async reviseOutlineOp_ACU(chatIdentity: string, lease: Lease_ACU, envelope: ContinuationEnvelope_ACU, task: ContinuationTask_ACU, stage: ContinuationStage_ACU, instruction: string, endStatus: 'running' | 'paused'): Promise<{ opResult: AgentOutlineOpResult_ACU; envelope: ContinuationEnvelope_ACU; planning?: ContinuationOrchestratorResult_ACU['planning'] }> {
     if (!['running', 'paused', 'failed'].includes(task.status)) {
       fail_ACU('CONTINUATION_TASK_STATE_INVALID', '当前任务状态不可改写大纲');
@@ -1449,7 +1270,6 @@ export class ContinuationOrchestrator_ACU {
       }
       const at = this.dependencies.now();
       const pending = createPlannedStageRevision_ACU(cloneOutline_ACU(planned.outline), nextRevisionNumber, 'manual_replan', instruction, at);
-      // 剩余轮数额度已放宽：复核约束按规划结果的实际轮数重建，前缀保护仍以旧大纲为基准。
       const acceptConstraints: ContinuationReplanConstraints_ACU = { previousOutline: current.outline, completedTurns: stage.completedTurns, expectedRemainingTurns: planned.outline.totalTurns - stage.completedTurns };
       const accepted = planned.requiresReview ? pending : acceptPlannedStageRevision_ACU(pending, env.settings, acceptConstraints);
       const nextStage = { ...activeStage, status: (planned.requiresReview ? 'awaiting_review' : 'running') as ContinuationStage_ACU['status'], activeRevision: nextRevisionNumber, revisions: [...activeStage.revisions, accepted] };
@@ -1472,7 +1292,6 @@ export class ContinuationOrchestrator_ACU {
     const sourceTask = this.requireTask_ACU(this.requireEnvelope_ACU(this.dependencies.store.readPersisted()));
     const sourceGuard = guardForTask_ACU(chatIdentity, sourceTask);
     this.invalidateLease_ACU(chatIdentity);
-    // 被放弃的轮次不会再有归属它的生成结束：清掉桥认领，新任务才能正常宽松认领。
     this.invalidateHostClaim_ACU(chatIdentity);
     this.stopHostGeneration_ACU(chatIdentity);
     await this.withLease_ACU(async () => {
@@ -1491,22 +1310,15 @@ export class ContinuationOrchestrator_ACU {
       reason: context.reason,
       replanInstruction: context.replanInstruction,
       replanConstraints,
-      // 新建阶段时 context.stage 为 null，跨阶段上下文按「追加在末尾的新阶段」推导；
-      // 重规划时传本阶段 id，已完成前缀的连续高压段会被算进来。
       pacingContext: resolveStageOutlinePacingContext_ACU(context.task.stages, context.stage?.stageId ?? null),
       allocateId: this.dependencies.allocateId,
       resolvers: this.dependencies.createOutlineResolvers(context),
       createInternalRequestIdentity: attempt => ({ source: 'outline', requestId: this.dependencies.allocateId('outline-request'), chatIdentity, taskId: context.task.taskId, stageId, revision, attemptId: `outline-${attempt}` }),
       isInternalRequestCurrent: identity => this.isLeaseCurrent_ACU(chatIdentity, lease) && identity.chatIdentity === chatIdentity && identity.taskId === context.task.taskId && identity.stageId === stageId && identity.revision === revision,
-      // 停止/租约失效会 abort 本聊天的控制器：把信号透传给大纲生成，使其可被中断。
       signal: abortControllersByChat_ACU.get(chatIdentity)?.signal ?? null,
     });
   }
 
-  /**
-   * 循环或规划失败后的统一暂停记录。单阶段事务化后失败不留中间状态，
-   * 这里只负责把任务落到 paused 并记录 lastError，让用户可以直接再继续。
-   */
   private async pauseWithError_ACU(chatIdentity: string, taskId: string, error: unknown, phase: 'turn_call' | 'outline_call', fallbackMessage: string, lease?: Lease_ACU): Promise<void> {
     if (error instanceof ContinuationValidationError_ACU && error.error.code === 'CONTINUATION_INTERNAL_REQUEST_STALE') return;
     if (lease && !this.isLeaseCurrent_ACU(chatIdentity, lease)) return;
@@ -1519,16 +1331,9 @@ export class ContinuationOrchestrator_ACU {
         if (task.taskId !== taskId || task.stopReason !== null || !['running', 'paused', 'failed'].includes(task.status)) return envelope;
         return { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: this.dependencies.now(), lastError, timeline: [...task.timeline, this.timeline_ACU('failed', this.dependencies.now(), { errorCode: lastError.code })] } };
       }, { chatIdentity });
-    } catch { /* Preserve the primary error; a later guarded operation exposes persistence failure. */ }
+    } catch {  }
   }
 
-  /**
-   * 把用户消息同时写进持久会话记录与展示用会话流。
-   * 必须持久化的调用不能把未保存消息伪装成已接收。
-   * @param text 用户消息正文
-   * @param digest 短标签，用于压缩交接报告与 UI 标题
-   * @param requirePersistence 是否要求持久会话写入成功
-   */
   private async recordUserMessage_ACU(text: string, digest: string, requirePersistence = false): Promise<void> {
     const append = this.dependencies.appendAgentConversation ?? appendAgentConversationToChat_ACU;
     try {
@@ -1546,7 +1351,6 @@ export class ContinuationOrchestrator_ACU {
         ok: false,
       });
       if (requirePersistence) {
-        // 把底层原因带进提示：只说「保存失败」用户无从判断是楼层、宿主还是数据问题。
         throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_PERSIST_FAILED', 'agent_persist', `用户消息保存失败：${reason}`, false));
       }
     }
@@ -1556,7 +1360,6 @@ export class ContinuationOrchestrator_ACU {
     return { attempts: result.attempts, apiPreset: result.apiPreset, requiresReview: result.requiresReview };
   }
 
-  /** 无信封聊天的初始设置：优先全局设置副本（由运行时装配），缺省内置默认。 */
   private fallbackSettings_ACU(): ContinuationSettings_ACU {
     return this.dependencies.buildFallbackSettings?.() ?? buildDefaultContinuationSettings_ACU();
   }
@@ -1618,7 +1421,7 @@ export class ContinuationOrchestrator_ACU {
       return;
     }
     this.invalidateLease_ACU(chatIdentity);
-    try { this.stopHostGeneration_ACU(chatIdentity); } catch { /* watchdog 仍需落盘停止态 */ }
+    try { this.stopHostGeneration_ACU(chatIdentity); } catch {  }
     try {
       await this.withLease_ACU(async (currentChatIdentity, lease) => {
         await this.dependencies.store.updatePersistedAtomically(currentEnvelope => {
@@ -1631,11 +1434,9 @@ export class ContinuationOrchestrator_ACU {
       });
       this.clearDeadlineTimer_ACU(chatIdentity);
     } catch {
-      // 旧 timer / 被用户操作取消的 watchdog 不得覆盖新运行。
     }
   }
 
-  /** 在任何宿主发送或规划结果交付前再次检查 deadline；返回已停止信封时调用方必须放弃 prepared turn。 */
   private async stopIfDeadlineReached_ACU(chatIdentity: string, taskId: string, lease: Lease_ACU): Promise<ContinuationEnvelope_ACU | null> {
     const now = this.dependencies.now();
     const envelope = this.requireEnvelope_ACU(this.dependencies.store.readPersisted());
@@ -1661,7 +1462,6 @@ export class ContinuationOrchestrator_ACU {
 
   private stopEnvelope_ACU(envelope: ContinuationEnvelope_ACU, reason: 'manual' | 'duration_reached' | 'stage_limit_reached', now: number): ContinuationEnvelope_ACU {
     const task = this.requireTask_ACU(envelope);
-    // 停止即放弃对等待中宿主生成的归属；清掉等待轮，之后继续/恢复不会被它卡死。
     const pendingHostTurn = task.pendingHostTurn?.status === 'awaiting_generation' ? null : task.pendingHostTurn;
     return { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, stopReason: reason, ...(pendingHostTurn !== task.pendingHostTurn ? { pendingHostTurn } : {}), timeline: [...task.timeline, this.timeline_ACU('stopped', now)] } };
   }
@@ -1718,11 +1518,10 @@ export class ContinuationOrchestrator_ACU {
   private invalidateLease_ACU(chatIdentity: string): void {
     epochsByChat_ACU.set(chatIdentity, (epochsByChat_ACU.get(chatIdentity) ?? 0) + 1);
     leasesByChat_ACU.delete(chatIdentity);
-    // 作废租约的同时中断在途请求：两者必须同时发生，否则「停止」在用户看来要等一整个 AI 调用。
     const controller = abortControllersByChat_ACU.get(chatIdentity);
     if (controller) {
       abortControllersByChat_ACU.delete(chatIdentity);
-      try { controller.abort(); } catch { /* 中断失败不影响状态机推进。 */ }
+      try { controller.abort(); } catch {  }
     }
   }
 
@@ -1730,17 +1529,10 @@ export class ContinuationOrchestrator_ACU {
     return this.dependencies.getChatIdentity() === chatIdentity && (epochsByChat_ACU.get(chatIdentity) ?? 0) === lease.epoch && leasesByChat_ACU.get(chatIdentity) === lease;
   }
 
-  /**
-   * 作废桥内存里该聊天的生成开始认领（停止 / 放弃 / 清空三个出口）。
-   * 与 invalidateLease_ACU 分开：租约作废只挡得住本进程内的续写操作，桥的 startedByChat
-   * 认领要等 GENERATION_ENDED / GENERATION_STOPPED 才删，而这三个出口之后再不会有归属它的结束事件。
-   */
   private invalidateHostClaim_ACU(chatIdentity: string): void {
     try {
       this.dependencies.invalidateHostClaim?.(chatIdentity);
     } catch {
-      // 桥清理失败不阻断停止/清空：残留认领最坏是再次 BUSY（刷新页面可解），
-      // 但让停止本身抛错会让用户连「停止」都点不动。
     }
   }
 

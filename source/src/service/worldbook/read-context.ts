@@ -1,17 +1,7 @@
-/**
- * service/worldbook/read-context.ts
- * 请求级世界书读取上下文：catalog 懒解析、requested→host 双身份映射、
- * 物理书名级 Promise 去重、context 级固定并发调度与一次性统计。
- *
- * 生命周期：一个 context 绑定一个逻辑阶段（如一次填表 bucket attempt、一轮剧情 run）。
- * 同一 hostName 无论由哪个 requestedName 或哪条链路触发，只发起一次物理读取。
- * 失败 Promise 在本 context 内保持一致；下一 context 才允许重试。
- */
 import { getLorebookEntries_ACU, listLorebooks_ACU, normalizeLorebookNameForMatch_ACU, resolveLorebookNameFromList_ACU } from '../../data/gateways/worldbook-gateway';
 
 const LOREBOOK_READ_CONCURRENCY_LIMIT_ACU = 4;
 
-/** 逻辑键 → 宿主真实名称。默认退化为自身。 */
 export interface LorebookReadTarget_ACU {
   requestedName: string;
   hostName: string;
@@ -32,9 +22,7 @@ export interface LorebookReadContext_ACU {
   readonly runId: string;
   readonly source: string;
   get availableBookNamesPromise(): Promise<string[]>;
-  /** 按物理 hostName 读取条目；同 context 内同名只发起一次物理读取。 */
   readBookEntries(hostName: string): Promise<any[]>;
-  /** 将逻辑名称解析为宿主真实名称（精确优先、归一化唯一、多解 null）。 */
   resolveBookName(requestedName: string): Promise<string | null>;
   invalidateBook(hostName: string): void;
   isActive(): boolean;
@@ -56,7 +44,6 @@ export interface CreateLorebookReadContextOptions_ACU {
   source: string;
   isActive?: () => boolean;
   isAborted?: () => boolean;
-  /** context 结束时输出结构化观测摘要；不传则不输出（缺省行为完全不变）。 */
   onDisposeSummary?: (stats: LorebookReadContextStats_ACU, meta: { runId: string; source: string }) => void;
 }
 
@@ -135,7 +122,6 @@ export function createLorebookReadContext_ACU(options: CreateLorebookReadContext
       }
       const rawPromise = runPhysicalRead(normalizedHost);
       const promise = rawPromise.catch((err: any) => {
-        // 失败 Promise 不常驻缓存，允许同 context 内重试（否则 cacheHits 直接返回失败）
         bookEntriesPromises.delete(normalizedHost);
         throw err;
       });
@@ -185,9 +171,6 @@ export function createLorebookReadContext_ACU(options: CreateLorebookReadContext
         options.onDisposeSummary(stats, { runId, source: options.source });
       }
       bookEntriesPromises.clear();
-      // 先逐个唤醒排队中的 acquire 等待者再清队列：直接 queue.length=0 会把 resolver
-      // 连同等待方一起悬挂（Promise 永不 settle）。唤醒后 runPhysicalRead 在 acquire 恢复执行处
-      // 命中既有 disposed 检查，按既有路径抛 TaskAbortedByUser。
       while (queue.length > 0) {
         const resolve = queue.shift();
         resolve?.();
@@ -199,10 +182,6 @@ export function createLorebookReadContext_ACU(options: CreateLorebookReadContext
   return context;
 }
 
-/**
- * 表格候选作用域：请求级上下文内共享的 requested→host 目标解析缓存。
- * 候选集合只保留本次逻辑阶段的显式目标，禁止用于全库扫描。
- */
 export function buildLorebookReadScope_ACU(requestedNames: Iterable<string>): string[] {
   const seen = new Set<string>();
   const names: string[] = [];
@@ -216,7 +195,6 @@ export function buildLorebookReadScope_ACU(requestedNames: Iterable<string>): st
   return names;
 }
 
-/** 对宿主真实名称按物理身份去重（hostName 去重；归一化别名视为同一物理书）。 */
 export function dedupeLorebookHostNames_ACU(hostNames: Iterable<string>): string[] {
   const seen = new Set<string>();
   const names: string[] = [];

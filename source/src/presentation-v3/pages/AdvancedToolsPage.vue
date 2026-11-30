@@ -177,7 +177,6 @@ import UbTextarea from '../ui/UbTextarea.vue';
 const sqlFlow = useSqlConsole();
 const logFlow = useLogViewer();
 const debugFlow = useDebugPanel();
-/** 版本号是构建期常量，链接只需算一次。 */
 const debugIssueUrl = buildDebugIssueUrl_ACU();
 const logListRef = ref<HTMLElement | null>(null);
 const historyOpen = ref(false);
@@ -188,7 +187,6 @@ const sections = [
   { id: 'at-debug', label: copy.nav.debug },
 ];
 
-/** 日志条目不可变：按 id 缓存处理建议，避免每次刷新对全部条目重跑规则。 */
 const hintCache = new Map<number, LogErrorHint | null>();
 function hintFor(entry: LogEntry): LogErrorHint | null {
   if (entry.level !== 'error') return null;
@@ -232,7 +230,6 @@ async function scrollLogListToTop(): Promise<void> {
 }
 
 onMounted(sqlFlow.refresh);
-// 换聊天即清空上次结果与历史：旧行属于切换前的聊天，照着点历史会把数据写进新聊天
 watchChatChanged_ACU(() => {
   sqlFlow.clearResult();
   sqlFlow.clearHistory();

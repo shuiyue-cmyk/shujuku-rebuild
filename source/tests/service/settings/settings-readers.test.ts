@@ -1,7 +1,3 @@
-/**
- * tests/service/settings/settings-readers.test.ts
- * 设置读取器 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings } = vi.hoisted(() => {
@@ -20,8 +16,6 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get currentJsonTableData_ACU() { return currentTables; },
 }));
 
-// 默认让角色卡键解析失败 → 退回聊天级键 'test-char'，与既有用例保持一致；
-// 迁移用例里再把它切换成可靠的角色卡键。
 const mockScope = vi.hoisted(() => ({ cardKey: null as string | null }));
 vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
   getCurrentCharacterCardKey_ACU: () => mockScope.cardKey,
@@ -79,10 +73,8 @@ describe('getCurrentCharSettings_ACU', () => {
       worldbookConfig: { enabled: false, customField: 'test' },
     };
     const result = getCurrentCharSettings_ACU();
-    // deepMerge 后：source(existing) 覆盖 target(default)
     expect(result.worldbookConfig.enabled).toBe(false);
     expect(result.worldbookConfig.customField).toBe('test');
-    // 默认值应被补全
     expect(result.worldbookConfig.maxEntries).toBe(10);
   });
   it('角色条目为损坏的原始值时恢复为可用对象', () => {
@@ -197,7 +189,6 @@ describe('hasRuntimeTableData_ACU 执行就绪判据', () => {
     currentTables = { sheet_a: {}, mate: {} };
     parseTableTemplate.mockReturnValue({ sheet_tpl: {} });
     expect(hasRuntimeTableData_ACU()).toBe(true);
-    // 就绪判据不得触发模板解析
     expect(parseTableTemplate).not.toHaveBeenCalled();
   });
 

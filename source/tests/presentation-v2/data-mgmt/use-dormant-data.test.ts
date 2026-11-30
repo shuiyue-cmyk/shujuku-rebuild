@@ -1,9 +1,4 @@
-/**
- * @vitest-environment jsdom
- *
- * useDormantData（S3-4 休眠数据可见性 + 唤醒）composable 测试：
- * 刷新清单（成功/错误态）、唤醒表/列（确认→服务→toast→刷新）、确认取消、失败透传。
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function loadDormant(overrides: {
@@ -105,7 +100,6 @@ describe('useDormantData', () => {
     expect(d.confirm).toHaveBeenCalledOnce();
     expect(d.wakeTable).toHaveBeenCalledWith('sheet_note');
     expect(d.toastSuccess).toHaveBeenCalledOnce();
-    // 动作后刷新清单
     expect(d.listTables).toHaveBeenCalled();
   });
 

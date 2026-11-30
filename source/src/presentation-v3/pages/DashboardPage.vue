@@ -132,11 +132,9 @@ async function refreshAll(): Promise<void> {
   }
 }
 
-/** 飞行模式关闭会永久删除大总结表：必须二次确认；模板被改过时再确认一次覆盖。 */
 let flightModeToggleBusy = false;
 
 async function toggleFlightMode(value: boolean): Promise<void> {
-  // 确认框排队期间连点会排出第二个确认；整段流程只允许一个在途。
   if (flightModeToggleBusy) return;
   flightModeToggleBusy = true;
   try {
@@ -148,7 +146,6 @@ async function toggleFlightMode(value: boolean): Promise<void> {
 
 async function runFlightModeToggle(value: boolean): Promise<void> {
   const copy = dashboardCopy.toggles.flightMode;
-  // 确认框写的是「当前聊天」的大总结表；确认后聊天已切换就不执行。
   const scope = captureChatActionScope_ACU();
   if (!value) {
     const confirmed = await dialogStore.confirm({
@@ -196,7 +193,6 @@ async function handleToggleChange(key: string, value: boolean): Promise<void> {
     plotStore.refreshFromSettings();
     useDecisionRecallStore().refreshFromSettings();
   }
-  // 决策召回页的显隐与剧情推进入口的灰显都随这里的开关
   syncGates();
 }
 

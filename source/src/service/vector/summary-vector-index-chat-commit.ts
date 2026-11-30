@@ -1,14 +1,8 @@
-// ════════════════════════════════════════════════════════════════
-// 向量 metadata 事务提交 helper（统一 patch + rollback + strict save 语义）
-// ════════════════════════════════════════════════════════════════
 
 import { patchIsolatedTagMetadata_ACU } from '../../data/repositories/chat-message-data-repo';
 import { saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import type { IsolationTagData_ACU } from '../../data/models/chat-message-data';
 
-/**
- * 在提交时捕获消息上将被事务修改的字段（存在性 + 原值，保留字符串容器原格式）。
- */
 export function captureVectorCommitMessageState_ACU(
     message: any,
     fields: readonly string[],
@@ -19,9 +13,6 @@ export function captureVectorCommitMessageState_ACU(
     ]));
 }
 
-/**
- * 恢复消息字段到捕获状态；保留原值类型（含字符串形式的 isolated container）。
- */
 export function restoreVectorCommitMessageState_ACU(
     message: any,
     snapshot: Map<string, { exists: boolean; value: unknown }>,
@@ -32,22 +23,6 @@ export function restoreVectorCommitMessageState_ACU(
     });
 }
 
-/**
- * 单消息向量 metadata 事务提交。
- *
- * 语义：
- * - 通过仓储 metadata patch 边界提交，只允许修改批准字段；
- * - 提交时从最新消息重新读取槽，支持 expectedIndexId CAS；
- * - strict save 失败时回滚消息字段（存在性、值、类型）；
- * - 返回 changed/no-op；不吞掉 programmer error。
- *
- * @param message 目标消息
- * @param isolationKey 隔离标签键名
- * @param patch 批准字段增量修改（undefined=不修改，null=删除）
- * @param options.expectedIndexId 可选 CAS 条件
- * @param options.additionalMutate 可选额外消息级 mutation（identity/anchor），在 patch 后、save 前执行，随事务回滚
- * @returns changed 是否发生变化（false 表示 no-op 或消息为空）
- */
 export async function commitVectorMetadataPatch_ACU(
     message: any,
     isolationKey: string,
@@ -83,19 +58,6 @@ export async function commitVectorMetadataPatch_ACU(
     }
 }
 
-/**
- * 批量向量 metadata 事务提交：逐消息执行内存 patch，全部成功后只 strict save 一次。
- *
- * 语义：
- * - 每层通过仓储 metadata patch 边界提交，只允许修改批准字段；
- * - 任一层 patch 失败、CAS 冲突或 strict save 失败时，回滚所有已修改消息的字段
- *   （存在性、值、类型），不留下前半批成功、后半批失败的内存态；
- * - 成功时只调用一次宿主严格保存；保存成功后才可继续外置文件清理。
- *
- * @param entries 待提交的消息列表（含 isolationKey 与 patch）
- * @param options.additionalMutate 可选每层额外 mutation，在 patch 后执行，随事务回滚
- * @returns 是否发生任何变化（false 表示全部 no-op 或空列表）
- */
 export async function commitVectorMetadataPatchesBatch_ACU(
     entries: Array<{
         message: any;
@@ -104,17 +66,11 @@ export async function commitVectorMetadataPatchesBatch_ACU(
         expectedIndexId?: string;
     }>,
     options?: {
-        /**
-         * 每条目在 patch 之后执行的额外 mutation，返回 true 表示「本次确实改动了消息」。
-         * V2 形态的索引数据只存在于 storageFrame 里（V1 patch 因而可能零变化），
-         * 若剥帧不回报变更，整批会被判「无事可做」而不落盘。
-         */
         additionalMutate?: (message: any) => void | boolean;
     },
 ): Promise<boolean> {
     if (!Array.isArray(entries) || entries.length === 0) return false;
 
-    // 先对全部消息捕获快照（batch 开始时）。
     const snapshots = new Map<any, Map<string, { exists: boolean; value: unknown }>>();
     for (const entry of entries) {
         if (!entry.message) continue;

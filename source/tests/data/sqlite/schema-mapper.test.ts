@@ -1,7 +1,3 @@
-/**
- * tests/data/sqlite/schema-mapper.test.ts
- * schema-mapper 纯函数单元测试
- */
 import { describe, it, expect } from 'vitest';
 import {
   generateDDL,
@@ -28,9 +24,6 @@ import {
 import type { Sheet_ACU } from '../../../src/shared/models/table-data';
 import chineseDdlFixture from '../../fixtures/migrations/spv7.9/sql-ddl-chinese-comments.json';
 
-// ═══════════════════════════════════════════════════════════════
-// 辅助：构造最小 Sheet_ACU mock
-// ═══════════════════════════════════════════════════════════════
 function makeSheet(overrides: Partial<Sheet_ACU> = {}): Sheet_ACU {
   return {
     uid: 'test_table',
@@ -48,9 +41,6 @@ function makeSheet(overrides: Partial<Sheet_ACU> = {}): Sheet_ACU {
   };
 }
 
-// ═══════════════════════════════════════════════════════════════
-// parseDDLTableName
-// ═══════════════════════════════════════════════════════════════
 describe('parseDDLTableName', () => {
 
   it('跳过前置注释并保留含括号的 quoted identifier', () => {
@@ -106,14 +96,10 @@ describe('R7-07：列注释解析与改写识别字符串、按列定义归属',
       age INTEGER -- 年龄
     );`;
     expect(parseDDLColumnComments(updateDDLColumnComment(ddl, 'name', '姓名')).get('name')).toBe('姓名');
-    // row_id 不是该行注释的归属列：不改动，避免把注释挂错列。
     expect(updateDDLColumnComment(ddl, 'row_id', '编号')).toBe(ddl);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseDDLColumnInfos_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('parseDDLColumnInfos_ACU', () => {
   it('保留含逗号字符串 DEFAULT 的完整列定义与约束信息', () => {
     const ddl = `CREATE TABLE inventory (
@@ -205,9 +191,6 @@ describe('downgradeRowIdPrimaryKeyForLegacyReplay_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseDDLTableSuffix_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('parseDDLTableSuffix_ACU', () => {
   it.each([
     ['空 suffix', 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY);', ''],
@@ -254,9 +237,6 @@ describe('hiddenPhysicalColumns projection', () => {
     expect(sheet.content[1]).toEqual(['1', '铁剑', '历史秘密', '3']);
   });
   it('隐藏列投影保留剩余列的中文注释', () => {
-    // 注释是中文表头与 SQL 列名的唯一映射依据。投影时丢掉注释会让
-    // resolveInsertColumnMappings 匹配不到任何列，以「表头没有对应的 DDL 列」拒绝写入；
-    // prompt 里的 AI 也会失去列语义。
     const commented = makeSheet({
       sourceData: {
         note: '', initNode: '', deleteNode: '', updateNode: '', insertNode: '',
@@ -298,8 +278,6 @@ describe('hiddenPhysicalColumns projection', () => {
   });
 
   it('DDL 与表头无法完整对齐时按名匹配隐藏列，而不是拒绝投影', () => {
-    // 模板范围投影会构造「模板列少于运行时列」的形态：DDL 列数与 content[0] 不等。
-    // 此时不再抛错，而是按 DDL 物理名 / 表头名匹配隐藏列。
     const projection = getSheetColumnProjection_ACU({
       ...sheet,
       sourceData: {
@@ -307,15 +285,11 @@ describe('hiddenPhysicalColumns projection', () => {
         ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT, legacy_note TEXT);',
       },
     });
-    // legacy_note 在 DDL 里存在，仍应被识别为隐藏列。
     expect(projection.hiddenPhysicalColumns).toEqual(['legacy_note']);
     expect(projection.visibleColumns.some(column => column.header === '旧备注')).toBe(false);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// generateDDL
-// ═══════════════════════════════════════════════════════════════
 describe('generateDDL', () => {
 
   it('空 content 时生成最小 DDL', () => {
@@ -357,9 +331,6 @@ describe('resolveEffectiveDDL', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// generateFallbackDDL
-// ═══════════════════════════════════════════════════════════════
 describe('generateFallbackDDL', () => {
 
   it('ASCII 列名保留为 SQL 标识符', () => {
@@ -404,7 +375,6 @@ describe('generateFallbackDDL', () => {
   it('生成与验证共享同一份表头契约：合法表头生成后验证通过，空列生成失败且验证也失败', () => {
     const ddl = generateFallbackDDL('test_table', ['row_id', '姓名', '状态']);
     expect(validateDDLAgainstHeaders(ddl, ['row_id', '姓名', '状态']).valid).toBe(true);
-    // 表头中间空列：验证侧同样 fail-closed，不再出现“生成 5 列/验证 4 列”的二次错误
     expect(validateDDLAgainstHeaders(ddl, ['row_id', '姓名', '', '状态']).valid).toBe(false);
   });
 
@@ -417,7 +387,6 @@ describe('generateFallbackDDL', () => {
   });
 
   it('规范化不同但物理 slug 相同的列仍用稳定后缀消歧', () => {
-    // 中文同音不同字：canonical 不同（li_xiang_1/li_xiang_2 之类），slug 撞车
     const ddl = generateFallbackDDL('test_table', ['row_id', '理想', '离乡']);
     expect(ddl).toContain('li_xiang TEXT');
     expect(ddl).toContain('li_xiang_2 TEXT');
@@ -437,9 +406,6 @@ describe('generateFallbackDDL', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// generateInserts
-// ═══════════════════════════════════════════════════════════════
 describe('generateInserts', () => {
 
   it('空字符串保持为空字符串字面量而不是 NULL', () => {
@@ -679,9 +645,6 @@ describe('generateInserts', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// resultToContent
-// ═══════════════════════════════════════════════════════════════
 describe('resultToContent', () => {
 
   it('空结果返回只有 row_id 表头的数组', () => {
@@ -697,9 +660,6 @@ describe('resultToContent', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// validateDDLAgainstHeaders
-// ═══════════════════════════════════════════════════════════════
 describe('validateDDLAgainstHeaders', () => {
 
   it('宽松 DDL 不因缺少 NOT NULL/UNIQUE/CHECK 等业务约束而失败', () => {
@@ -813,10 +773,6 @@ describe('removeDDLColumnAtIndex_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// spv7.9 迁移 fixture：中文注释 DDL
-// （自原 tests/integration/sqlite-full-chain.test.ts 并入，断言保持不变）
-// ═══════════════════════════════════════════════════════════════
 describe('合成 spv7.9 中文 DDL fixture', () => {
   it('合成 spv7.9 中文 DDL fixture 保留物理标识符与中文注释', () => {
     const ddl = generateDDL(chineseDdlFixture as any);

@@ -1,8 +1,4 @@
-/**
- * effective-theme — 界面风格决定实际生效的配色：默认风格用所选主题，Claude 风格用自带的 Claude 配色。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { THEME_DEFAULT_DARK, THEME_JIRAI_KEI } from '../../../src/presentation-v2/theme/builtin-themes';
 import {

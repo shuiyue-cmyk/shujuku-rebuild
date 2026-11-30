@@ -1,6 +1,3 @@
-/**
- * mate 元数据 — 默认定义
- */
 export const mateConfig = {
   type: "chatSheets",
   version: 1,

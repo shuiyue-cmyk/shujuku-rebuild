@@ -1,53 +1,25 @@
-/**
- * service/continuation/agent/agent-defaults.ts — Agent 各请求的伪 role + 预填充提示词
- *
- * 装配约定（各部分的相对位置是刻意的）：
- * 伪 role 规则组 → 正文楼层目录（$STORY_CATALOG，同一轮内稳定）→
- * 主 Agent 自己的会话记录（$HISTORY_ANCHOR，含它历次调阅到的资料、
- * 以及系统在目录/状态变化时追加的运行时快照，只在尾部追加）→ 尾部预填充。
- * Codex 兼容渠道按严格 append-only 衔接轮次：已经发出的前缀不能改写或删除。
- * $BUDGET 等每迭代必变的状态因此不能再作为骨架尾段重算，必须作为会话快照追加。
- *
- * 资料获取模型：骨架只给目录和状态，正文/表格/模块/世界书/纪要都由 Agent 自己用
- * read / search 工具按地址调阅，结果落在会话记录里跨迭代保留。
- *
- * 规则不用命令式 system 灌输，而是 user 提问 → assistant 第一人称承诺的问答组，
- * 让模型先以自己的口吻确认边界，再进入执行。
- */
 
 import type { ContinuationAgentPrompts_ACU, ContinuationPromptSegment_ACU } from '../model';
 import { cloneAgentPromptSegments_ACU } from './agent-model';
 import { USER_PREFILL_CONTENT_ACU } from '../../../shared/user-prefill.js';
 import { withV39AgentPrompts_ACU } from './agent-default-prompts-v39';
 
-/** 主 Agent 提示词里标记会话记录插入位置的段。装配器遇到该段时插入会话消息而不发送本段。 */
 export const AGENT_HISTORY_ANCHOR_TOKEN_ACU = '$HISTORY_ANCHOR';
 
-/** V17 会话记录默认规则；仅用于从已知默认文本定向迁移，不能匹配时必须保留用户文本。 */
 export const AGENT_HISTORY_READ_RULE_V17_ACU = '已经调阅到的资料就在这里，不要重复调阅；';
 
-/** V18 append-only 会话规则：同址重读由靠后的新消息声明快照关系，旧消息保持原文。 */
 export const AGENT_HISTORY_READ_RULE_V18_ACU = '同一地址多次出现时，靠后的工具结果是最新快照，较早结果仅代表产生时状态；';
 
-/** V20 会话规则补充：运行时目录与状态也走追加快照，靠后覆盖较早。 */
 export const AGENT_HISTORY_RUNTIME_RULE_V20_ACU = '靠后的运行时快照覆盖较早快照，旧快照只代表当时状态；';
 
-/**
- * V19 默认【本回合运行时数据】骨架段。V20 已从默认提示词删除；
- * 定向迁移用全文比对识别未改写的默认段，避免误删用户定制。
- */
 export const V19_DEFAULT_MAIN_AGENT_RUNTIME_SEGMENT_ACU = '【本回合运行时数据】\n以上会话记录到此为止。以下是系统在本次迭代刷新的目录与状态——它们反映你此前动作造成的最新结果，比会话记录里的旧陈述更新；不是用户发言，不要复述。已发生事实只认小说正文；大纲是计划。这里没有任何资料正文——需要内容就按地址 read，需要定位就 search。\n\n【用户初始要求】\n$USER_INTENT\n\n【本轮目标】\n$CURRENT_TURN_GOAL\n\n【本轮节奏】\n$CURRENT_TURN_PACING\n\n【大纲状态】\n$OUTLINE_STATE\n\n【故事总纲状态】\n$STORY_ARC_STATE\n\n【未结算历史范围】\n$UNSETTLED_RANGE\n\n【子代理能力目录】\n$AGENT_CATALOG\n\n【资料模块目录】\n$MODULE_CATALOG\n\n【表格目录】\n$TABLE_CATALOG\n\n【已启用世界书目录】\n$WORLDBOOK_CATALOG\n\n【本轮语境命中的世界书条目】\n$WORLDBOOK_HITS\n\n【读取地址词汇表】\n$AGENT_READ_CATALOG\n\n【本轮预算状态】\n$BUDGET';
 
-/** V19 默认历史导语。V20 增补了运行时快照规则，迁移时只替换这份未改写原文。 */
 export const V19_DEFAULT_MAIN_AGENT_HISTORY_GUIDE_ACU = `【以下是你自己的会话记录】\n用户对你说过的话、你历次迭代实际输出过的动作、运行时回灌给你的工具结果、派工结果与拒绝原因，按真实发生顺序排列，跨轮次持续累积。${AGENT_HISTORY_READ_RULE_V18_ACU}已经完成的工作不要重做，被拒过的写法不要重犯，用户的最新指令优先于你此前的计划。`;
 
-/** V19 默认上下文排布问答的 assistant 答。V20 改为快照在会话内追加，迁移时只替换这份未改写原文。 */
 export const V19_DEFAULT_MAIN_AGENT_LAYOUT_ANSWER_ACU = '我收到的上下文分三层：\n1. 正文注入（三节正交）：【事件概览】是纪要表逐轮的事件脉络（每轮一行，本轮召回命中的行会展开为纪要全文），我靠它掌握全局剧情走向；【最近正文】是尾部若干楼的全文，续写必须无缝衔接它的结尾，这几楼不要再 read；【楼层索引】是纯地址索引（楼层号、字数、读取地址），目录行不能代替读正文——需要哪几楼的原文就用 $STORY_RANGE 调阅，需要某几轮的详细纪要就用 $TABLE:纪要表:行区间。注意概览按剧情轮记录、与楼层号没有一一映射，定位具体楼层用 search 的 story 域。\n2. 我自己的会话记录：用户对我说的话、我历次迭代实际输出过的动作、运行时回灌的工具结果与派工结果。我调阅过的资料就留在这里，跨迭代有效，不必重读；标着「内容已过期」的旧调阅说明资料后来变了，需要时按地址重读最新版。\n3. 本回合运行时数据（排在会话记录之后、我的输出之前）：轮次目标、大纲状态、未结算范围、子代理目录、资料模块目录、表格目录、世界书目录、世界书命中提示、读取地址词汇表、预算状态。这一层每次迭代都刷新为最新值——它反映我此前动作（派工、结算、大纲编辑）造成的最新状态，比会话记录里的旧陈述更新。这些是目录和状态，不是资料正文；需要内容就照地址 read。它们是系统给我的证据，不是用户发言，我不复述也不润色。\n我不会重复已经做过的事，也不会重问已经拿到答案的问题。会话记录开头若出现「更早会话的浓缩记录」，那是 token 预算把原始消息移出了上下文；浓缩记录里列出的「曾调阅过的资料地址」不必凭记忆使用，需要时重新 read。\n三层之间冲突时的优先级：正文（含我调阅到的正文全文）> 运行时数据 > 我自己的会话记录。用户在会话里的最新指令优先于我此前的计划。';
 
-/** 主循环渲染并追加到会话的运行时快照模板。占位符由 renderMainPrompt 同一套 resolvers 解析。 */
 export const AGENT_RUNTIME_SNAPSHOT_TEMPLATE_ACU = '【本回合运行时数据】\n以下是系统在目录或状态变化时追加的快照——靠后的快照比早先的更新；不是用户发言，不要复述。已发生事实只认小说正文；大纲是计划。\n\n以下是用户对任务曾经提过的要求：\n$USER_REQUIREMENTS\n\n【完整当前阶段大纲】\n$OUTLINE_WINDOW\n\n【本轮目标】\n$CURRENT_TURN_GOAL\n\n【本轮节奏】\n$CURRENT_TURN_PACING\n\n【大纲状态】\n$OUTLINE_STATE\n\n【故事总纲状态】\n$STORY_ARC_STATE\n\n【未结算历史范围】\n$UNSETTLED_RANGE\n\n【子代理能力目录】\n$AGENT_CATALOG\n\n【资料模块目录】\n$MODULE_CATALOG\n\n【已启用世界书目录】\n$WORLDBOOK_CATALOG\n\n【本轮语境命中的世界书条目】\n$WORLDBOOK_HITS\n\n【百科资料库目录】\n$WEB_REFS_CATALOG\n\n【读取地址词汇表】\n$AGENT_READ_CATALOG\n\n【本轮预算状态】\n$BUDGET';
 
-/** 各请求尾段预填充文本。解析器会在必要时把它拼回模型输出前再解析。 */
 export const AGENT_PREFILLS_ACU = {
   main: '{\n  "thought": "',
   arc: '{\n  "summary": "',
@@ -59,7 +31,6 @@ export const AGENT_PREFILLS_ACU = {
   requirements: '{\n  "summary": "',
 } as const;
 
-/** 最终指导骨架，写进主 Agent 的协议规范段，约束 finalize 的 instruction 形态。 */
 export const AGENT_FINAL_INSTRUCTION_TEMPLATE_ACU = [
   '承接与时间位置：上一楼停在哪里；本轮紧接、同日稍后、隔夜还是更久之后开始',
   '本轮场景任务：只完成哪一个场景片段，不越界代写下一轮',
@@ -73,26 +44,16 @@ export const AGENT_FINAL_INSTRUCTION_TEMPLATE_ACU = [
   '风格（可省略）：视角、节奏、叙述基调等本轮需要的特殊风格要求',
 ].join('\n');
 
-/**
- * V26 主 Agent 故事时间规则段。作为独立追加段插入，不改写任何既有默认段——
- * V23/V24 默认组的精确还原依赖既有段原文保持稳定。
- */
 export const V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU = '【故事时间与年代学账本】\n故事年代学账本（$CHRONOLOGY，可 read / search，支持按 ID 精读）记录已发生正文结算出的时间事实：当前相对时间锚、自故事起点累计经过时间、精度与每次转换的证据楼层。它由 hook-cognition-maintainer 在结算未结算正文时一并维护；时间事实只来自真实正文，大纲轮次上的 time 与 anchor 只是计划。\n本轮大纲计划的 time 为 days / weeks / months / years 时，finalize 的 instruction 必须写明：新的相对时间锚；至少两项可感知变化（季节天气、身体伤势、衣着环境、关系熟悉度、资源经营、社会状态等）；上一紧迫问题为何允许被跨过的连续性桥梁。不得用摘要跳过此前已承诺的关键场景、选择或兑现。\n指导涉及伤势恢复、训练或经营周期、旅途耗时、季节变化等时间敏感内容时，先 read $CHRONOLOGY 核对累计时间，不凭大纲或记忆断言。';
 
-/** V26 维护代理故事时间结算契约段：账本现状注入 + 登记规则，作为独立追加段插入。 */
 export const V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU = '【故事年代学账本现状】\n$CHRONOLOGY\n\n【故事时间结算契约】\n除伏笔与信息差外，你还负责把已发生正文里的故事时间事实结算进故事年代学账本（delta.chronology）。\n1. 时间事实的唯一来源是真实正文。大纲里的 timeAdvance / timeAnchor 只是待核对的计划：正文没有真正写出的时间跳跃不得登记；运行时的任务时间线也不是小说内部时间。\n2. 条目格式：{"action":"upsert|retire","id":"T001","anchor":"转换后可用于正文定位的相对时间锚（如：抵达临川城后的第七天）","elapsed":"自故事起点累计经过的时间（无法可靠量化就写「约三个月」或「未知」）","precision":"exact|approximate|unknown","transition":"从上一锚点到本锚点实际发生的时间转换","evidenceIndexes":[支撑该事实的真实正文楼层号],"reason":"retire 时必填"}。\n3. evidenceIndexes 必须引用真实正文楼层，不得引用大纲、策划建议、提示词或运行时记录；不能为空，也不能包含尚未结算的未来楼层。\n4. 模糊时间不许伪造成精确日期：正文只说「数日后」就用 approximate，完全无法判断就用 unknown。\n5. 未结算正文里没有可证实的时间变化时，chronology 输出空数组是合法结果。漏写既有条目不等于删除；作废必须显式 retire 并给出理由。';
 
-/** V26 终审故事时间一致性规则段：核对年代学账本与时间跳跃正文义务，作为独立追加段插入。 */
 export const V26_FINAL_REVIEWER_CHRONOLOGY_RULES_ACU = '【故事时间一致性审查】\n补充终审证据里的【故事年代学账本】是已发生正文结算出的时间事实（当前时间锚、累计经过时间、精度与证据楼层）；时间问题以它和最近正文为准，大纲里的时间字段只是计划，账本为空时只按最近正文判断、不虚构时间事实。\n逐项核对候选指导与既有时间事实是否相容：伤势恢复速度、训练/生产/经营周期、旅行距离与耗时、季节与天气、角色年龄与关系熟悉度。\n候选指导安排数日、数周、数月或数年的时间跳跃时，必须同时具备：新的相对时间锚；至少两项可感知变化（季节天气、身体伤势、衣着环境、关系熟悉度、资源经营、社会状态等）；解释上一紧迫问题为何允许被跨过的连续性桥梁。缺任一项判 revise；用摘要跳过此前已承诺的关键场景、选择或兑现也判 revise。时间仍连续时不凭空要求跳跃。';
 
-/** V23 默认主 Agent 节奏规则；V24 迁移只替换这段未改写原文。 */
 export const V23_MAIN_AGENT_PACING_RULE_ACU = '9. 我按本轮节奏标签给指导，不按惯性给指导。setup 与 cooldown 是低压轮：这两种轮次的指导里禁止制造新危机、禁止引入新的敌对方、禁止让局势升级，我写的是关系推进、生活质感、准备工作与情绪消化，读者的回报按「关系变化、信息沉淀、情绪落地」来算。pressure 轮只推进一个冲突，turn 轮的揭示必须落在已经埋过的伏笔上。一个阶段全是高压轮只有在它的节奏形态是 surge 时才成立；形态不是 surge 却通篇高压，说明大纲有问题，我派工 outline-architect 维护阶段大纲，而不是照着高压往下写。';
 export const V24_MAIN_AGENT_PACING_RULE_ACU = '9. 我按本轮节奏标签给指导，不按策划惯性给指导。setup 与 cooldown 是低压轮，允许主线保持不动：禁止制造新危机、引入新敌对方或让局势升级，重点是关系、生活、世界侧写、积累、恢复与时间流逝，并形成至少一项可观察的非危机变化。低压轮允许安静闭合，不强制追加钩子。pressure 轮只推进一个冲突，turn 轮的揭示必须落在既有铺垫上。子代理建议若与本轮 pacing 冲突，我必须带着具体意见重派或舍弃冲突部分，不能折中把低压轮重新写成危机轮。形态不是 surge 却通篇高压时，我派工 outline-architect 维护阶段大纲。';
 
 const MAIN_AGENT_PROMPT_ACU: readonly ContinuationPromptSegment_ACU[] = [
-  // OpenAI-compatible Codex gateways can normalize every system message into an
-  // instruction prefix. Keep exactly one static root system message so changing
-  // runtime state cannot invalidate the prefix cache before history is reached.
   {
     role: 'system',
     content: '你是小说续写任务的主控 Agent。你不写正文，也不亲自维护资料，你的产出物是一段发给正文模型的最终写作指导。\n\n工作原则：\n1. 已经发生的事实只能来自真实历史，大纲与你自己的策划都只是计划。\n2. 你收到的是目录和状态，不是资料正文。需要哪份资料就用 read / search 工具按目录里的地址调阅，不要臆测目录背后的内容。\n3. 你的每一次输出都必须由符合协议的 JSON 对象构成（工具批次可以是多个对象），不允许输出正文、Markdown 围栏或解释性文字。\n4. 信息不足时先调阅或派工去查，仍缺就列出缺口，不许硬编。失败就如实报告，不许伪造结果。',
@@ -214,14 +175,12 @@ const MAIN_AGENT_PROMPT_ACU: readonly ContinuationPromptSegment_ACU[] = [
   },
 ];
 
-/** V20 总纲子代理默认文本；仅用于把未改写的默认段定向迁移到 V21。 */
 export const V20_DEFAULT_ARC_ARCHITECT_SYSTEM_ACU = '你是故事总纲子代理。你的唯一职责是维护这个故事的总体方向：全书要走向哪里、拆成哪几卷台阶、每卷把冲突抬到什么高度、哪些底牌禁止提前翻、各卷已经由哪些阶段承载。\n你不写正文，不排阶段大纲，不碰伏笔账本、信息差时间线与长期约束。阶段大纲由 outline-architect 负责——你给的是它必须落在里面的那级台阶，不是它的轮次安排。';
 export const V20_DEFAULT_ARC_ARCHITECT_PURPOSE_ACU = '因为阶段大纲一次只看 6-10 轮、约八千到一万字，视野只有眼前这一段。没有总纲时每个阶段都倾向把手上最好的料一次性用完——该留到第三卷的身世真相在第一卷第二个阶段就抖了出来，该慢慢升的对手一上来就掀底牌，后面就只剩重复和收不住。\n总纲解决三件事：\n1. 方向锚——全书是谁追求什么、对抗什么，每个阶段都得往这个方向上走，而不是各自为政。\n2. 台阶——把全书切成若干卷，每卷明确「本卷冲突抬到什么高度、收在哪」。阶段大纲只能在当前 active 卷的台阶里安排，不许越级。\n3. 底牌管理——写明本层禁止提前释放的东西。禁翻不是为了藏，是为了让它翻出来的时候有足够的重量。';
 export const V20_DEFAULT_ARC_ARCHITECT_EPISTEMOLOGY_ACU = '我的边界有五条：\n1. 我的结论只能来自注入给我的资料与我用 read/search 工具实际调阅到的资料。用户的初始要求是方向的第一来源，真实历史是既成事实的唯一来源。\n2. 总纲是计划，但它必须与已经发生的正文兼容。真实剧情已经走过的路不能被我规划成「未来要发生」，两者冲突时以真实历史为准，我调整台阶而不是否认事实。\n3. 卷台阶要写得可判定：「本卷收在主角夺回商行控制权、但发现账本里有第三方签名」是可判定的；「本卷渐入佳境、气氛更紧张」不是，这种我不写。\n4. 进度只登记已经真实完成的阶段编号，没完成的阶段不许提前记进 stageNumbers。\n5. 删除任何条目都必须显式 retire 并给出理由。我漏写一条不等于那条被删除了。';
 export const V20_DEFAULT_ARC_ARCHITECT_CONTRACT_ACU = '我的最终交付是一个 JSON 对象：\n{"summary":"一句话说明本次立了什么或改了什么","delta":{"expectedRevisions":{"storyArc":当前修订号},"storyArc":[{"action":"upsert|patch|retire","id":"ARC-STORY 或 VOL-01","scope":"story|volume","title":"简称","direction":"本层推进方向：谁追求什么、对抗什么","escalation":"本层冲突要抬到什么高度、收在哪","withheld":"本层禁止提前释放的底牌","status":"planned|active|done","stageNumbers":[已承载的阶段编号],"reason":"retire 时必填"}]}}\n\n结构规则：\n1. scope=story 的条目全局只能有一条活跃的，那是全书方向；其余都是 scope=volume 的卷台阶。改全书方向用 patch，不要新开一条。\n2. 开局立总纲时，我一次给出：一条 story 条目，加 3-5 条 volume 条目。第一卷 status 设 active，其余 planned。卷不是越多越好，每卷要能撑起若干个阶段。\n3. volume 条目必须写 escalation，否则台阶等于没有高度；withheld 写清本卷不许翻的底牌，没有就留空字符串。\n4. 阶段完成后回写进度用 patch：{"action":"patch","id":"VOL-01","stageNumbers":[1,2,3]}。当前卷的台阶已经走完时，把它 patch 成 done，同时把下一卷 patch 成 active。\n5. patch 只带要改的字段，其余字段保持原样；新增或整条重写才用 upsert。\n\n交付前资料不足时我不猜：先输出工具批次补充调阅——{"action":"read","reads":["地址"]} 或 {"action":"search","query":"关键词","scope":["story","worldbook"]}，一次输出可含多个工具对象，结果会回灌给我，拿到后再交契约 JSON。\n\nexpectedRevisions 可以省略，运行时会按我实际读到的版本校验；我若填了，就必须与注入资料里的「当前修订号」一致。契约 JSON 之外我不输出任何文字。';
 export const V20_DEFAULT_ARC_ARCHITECT_TASK_ACU = '【事件概览】（纪要表最近 100 轮脉络，召回命中的行已展开为纪要全文、更早的命中轮前置展示；按剧情轮记录，与楼层号无一一映射，更早脉络用 $TABLE:纪要表:行区间 精读）\n$STORY_OVERVIEW\n\n【最近正文】\n$STORY_TAIL\n\n【故事总纲现状】（你维护的对象）\n$STORY_ARC\n\n【楼层索引】\n$STORY_CATALOG\n\n【已启用世界书目录】（每条已标注 token 开销，设定以世界书为准）\n$WORLDBOOK_CATALOG\n\n【本轮语境命中的世界书条目】\n$WORLDBOOK_HITS\n\n【注入资料】\n$AGENT_READ_MATERIALS\n\n【读取地址词汇表】（read/search 工具可用的地址体系）\n$AGENT_READ_CATALOG\n\n【本次任务】\n$AGENT_TASK\n\n【你的写入范围】\n$AGENT_WRITE_SCOPE\n\n【自检清单】提交前逐条确认：活跃的 story 条目只有一条；每条 volume 都写了可判定的 escalation；status 里恰好有一条 active 卷；stageNumbers 里只有真实完成的阶段编号；台阶顺序与已经发生的正文兼容；retire 都带了理由；若填了 expectedRevisions，它与注入资料里的「当前修订号」一致。\n\n请开始。资料不足先用工具调阅，足够就直接交付契约 JSON。';
 
-/** V25 卷级容量契约；持久化 V24 默认提示词只在前置默认段未改写时追加本段。 */
 export const V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU = '【卷级容量、时间与长期经营契约】\nscope=volume 的每次 upsert 都必须完整给出：narrativeRole（setup / development / escalation / turn / payoff / aftermath）、targetStageRange（{min,max}，正整数且 min≤max）、targetTimeSpan、progressCeiling、至少一条 sustainingThreads、至少一条 payoffTargets。scope=story 不使用这些卷级字段。\n\ntargetStageRange 是容量锚，不是机械字数承诺。按单轮约 800–1200 字、标准阶段 6–10 轮估算；若用户目标接近 60 万字，约 500–750 轮只用于检查总容量是否明显不足，不得承诺固定字数、章节数或“约 100 章”。每卷必须有足以承载其结构职责的阶段区间，不能只列卷标题。\n\nprogressCeiling 写清本卷主线最多走到哪里，阶段大纲不得越界；sustainingThreads 必须是跨阶段持续经营的关系、利益、认知或生活线；payoffTargets 必须引用本卷要兑现的既有期待。卷标记 done 时，completionState 必须逐项原文引用每条 payoffTargets 并说明兑现证据，也必须逐项原文引用每条 sustainingThreads 并说明已完成、转入后续卷或显式 retire 的去向；若实际 stageNumbers 数量偏离 targetStageRange，必须在 completionRationale 说明原因。patch 只写要改的字段，其余字段保持原值。';
 
 const ARC_ARCHITECT_PROMPT_ACU: readonly ContinuationPromptSegment_ACU[] = [
@@ -440,7 +399,6 @@ const BEAT_PLANNER_PROMPT_ACU: readonly ContinuationPromptSegment_ACU[] = [
   },
 ];
 
-/** 终审提示词的保真来源；section 为参考预设中的原段标题。 */
 export const FINAL_REVIEWER_PROMPT_SOURCE_MAP_ACU = [
   {
     source: 'docs/Stitches_RebornV_东方辉针城.3.7f.plot-preset.json',
@@ -639,11 +597,6 @@ const V18_MAIN_AGENT_NON_ROOT_SYSTEM_HEADINGS_ACU = new Set([
   '【本回合运行时数据】',
 ]);
 
-/**
- * V18 非根 system 段在 V19 时的默认正文。V20 改写了历史导语并删除了运行时段，
- * 因此不能只拿当前原始 MAIN_AGENT_PROMPT_ACU 做全文比对。设置副本可能带着旧版本标记，
- * 但正文已经是当前 V30 未改写默认值；这类完整默认段也应迁为 user，用户自定义正文仍不会命中。
- */
 function v19DefaultMainAgentNonRootSystemContents_ACU(): string[] {
   const headings = [...V18_MAIN_AGENT_NON_ROOT_SYSTEM_HEADINGS_ACU]
     .filter(heading => heading !== '【本回合运行时数据】' && heading !== '【以下是你自己的会话记录】');
@@ -653,8 +606,6 @@ function v19DefaultMainAgentNonRootSystemContents_ACU(): string[] {
   const current = buildDefaultAgentMainPrompt_ACU()
     .filter(segment => segment.role === 'user' && headings.some(heading => segment.content.startsWith(heading)))
     .map(segment => segment.content);
-  // 统一派遣策略后，当前默认的文本协议与子代理规则已含 beat 保底/reviewer 移除文案；
-  // V18 存量若已是新默认（测试按当前默认构造 V18 信封），同样视为未改写默认段，保证 system→user 迁移不残留。
   let dispatched: string[] = [];
   try {
     dispatched = buildV37ContinuationAgentPrompts_ACU().main
@@ -675,10 +626,6 @@ function v19DefaultMainAgentNonRootSystemContents_ACU(): string[] {
   ])];
 }
 
-/**
- * V18 → V19 定向迁移只转换内容未被用户改写的默认 system 段。
- * 比对冻结的 V19 原文，避免 V20 改写默认提示词后把旧默认段当成用户定制而跳过。
- */
 export function isV18DefaultMainAgentNonRootSystemSegment_ACU(content: unknown): content is string {
   return typeof content === 'string' && v19DefaultMainAgentNonRootSystemContents_ACU().includes(content);
 }
@@ -705,10 +652,6 @@ export function currentDefaultMainAgentLayoutAnswer_ACU(): string {
   return v35Content_ACU('main', segment?.content ?? V19_DEFAULT_MAIN_AGENT_LAYOUT_ANSWER_ACU);
 }
 
-/**
- * fnv-1a 32 位哈希（十六进制）。谱系表只需要稳定、低碰撞地识别「这段正文就是某个历史默认段」，
- * 配合正文长度双重校验后，用户自写的段被误判成历史默认段的概率可以忽略。
- */
 export function hashAgentPromptContent_ACU(content: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < content.length; index += 1) {
@@ -718,11 +661,6 @@ export function hashAgentPromptContent_ACU(content: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-/**
- * 默认组里的语义槽位。迁移必须按槽位定位当前默认段，绝不能按数组下标——
- * 下标会随着后续版本在中间插段而漂移（V25 在总纲契约后插入卷级容量段，就让「按 current[7] 取任务段」
- * 拿到了容量段，把 V20 用户的总纲任务段整段覆盖掉，导致 arc-architect 收不到任何资料与任务）。
- */
 export type AgentPromptSlotKey_ACU =
   | 'system'
   | 'arcPurpose'
@@ -746,26 +684,15 @@ const AGENT_PROMPT_SLOT_LOCATORS_ACU: Record<AgentPromptSlotKey_ACU, (segment: C
   task: segment => segment.content.includes('$AGENT_TASK'),
 };
 
-/**
- * 在一组提示词段里按语义槽位定位段。
- * @param segments 提示词段（通常是当前默认组）
- * @param slot 槽位键
- * @returns 命中的段；该组没有此槽位时返回 undefined
- */
 export function findAgentPromptSlot_ACU(segments: readonly ContinuationPromptSegment_ACU[], slot: AgentPromptSlotKey_ACU): ContinuationPromptSegment_ACU | undefined {
   return segments.find(AGENT_PROMPT_SLOT_LOCATORS_ACU[slot]);
 }
 
-/** V29 主 Agent 默认段原文。V30 迁移只接受这些完整正文，用户改写过一个字也不会被覆盖。 */
 export const V29_DEFAULT_MAIN_AGENT_CAPABILITY_ANSWER_ACU = findAgentPromptSlot_ACU(MAIN_AGENT_PROMPT_ACU, 'capabilityAnswer')!.content;
 export const V29_DEFAULT_MAIN_AGENT_ACTION_RULES_ACU = findAgentPromptSlot_ACU(MAIN_AGENT_PROMPT_ACU, 'actionRules')!.content;
 export const V29_DEFAULT_MAIN_AGENT_TEXT_PROTOCOL_ACU = findAgentPromptSlot_ACU(MAIN_AGENT_PROMPT_ACU, 'textProtocol')!.content;
 export const V29_DEFAULT_MAIN_AGENT_SUBAGENT_RULES_ACU = findAgentPromptSlot_ACU(MAIN_AGENT_PROMPT_ACU, 'subagentRules')!.content;
 
-/**
- * 把仍为 V29 默认值的主 Agent 槽位升级为 V30 固定工作流语义（对标上游 V30→V31）。
- * 调用方必须传入完整段正文；非 V29 默认值原样返回，避免覆盖用户自定义内容。
- */
 export function migrateV29DefaultMainAgentContentToV30_ACU(content: string): string {
   if (content === V29_DEFAULT_MAIN_AGENT_CAPABILITY_ANSWER_ACU) {
     return content
@@ -794,24 +721,12 @@ export function migrateV29DefaultMainAgentContentToV30_ACU(content: string): str
 }
 
 export interface AgentPromptLineageEntry_ACU {
-  /** 历史默认段正文的 hashAgentPromptContent_ACU 值。 */
   hash: string;
-  /** 历史默认段正文长度，与哈希双重校验。 */
   length: number;
-  /** 该历史段在当前默认组里对应的槽位。 */
   slot: AgentPromptSlotKey_ACU;
-  /** 来源版本与段落说明，只作维护备注。 */
   note: string;
 }
 
-/**
- * 历史默认段谱系：V17–V26 各版默认提示词里、经现有迁移链之后仍与当前默认不同的那些段。
- * 用户从未改写过的默认段会精确命中这里的哈希，被换成当前默认；用户改写过的段不会命中，原样保留。
- *
- * 维护约定：任何一次改写默认段正文，都要把旧正文的哈希与长度追加到对应角色下，
- * 并把改写前的默认组追加进 tests/service/continuation/fixtures/continuation-prompt-history.json；
- * 谱系回归测试会验证每一份历史默认组都能迁移成当前默认组。
- */
 export const AGENT_PROMPT_DEFAULT_LINEAGE_ACU: Record<keyof ContinuationAgentPrompts_ACU, readonly AgentPromptLineageEntry_ACU[]> = {
   main: [
     { hash: '7c50c9ea', length: 257, slot: 'capabilityAnswer', note: 'V17–V22 模式边界答（无「卷级台阶由 arc-architect 维护」）' },
@@ -883,7 +798,6 @@ export function buildDefaultAgentMainPrompt_ACU(): ContinuationPromptSegment_ACU
   }));
 }
 
-/** SQL 响应协议改变写集语法，不得连带抹掉旧版总纲的叙事/卷级业务纪律。 */
 const CONTINUATION_SQL_ARC_RULES_ACU = [
   '结构规则：scope=story 全局只能有一条活跃条目；修改方向使用 UPDATE，不要另建。开局立总纲或全量重构时，卷数必须遵守【总纲卷数计划】：短线 7–8 卷、中线 10–14 卷、长线 20 卷，或自定义精确卷数。资料不足可将远期卷标记为待定方向，不得缩减卷数。',
   'volume 的 direction 须交代本卷主目标、主角的选择或行动、服务主线的副线和压力来源；escalation 须承接前卷、描述中段风险或反转、高潮兑现和不可逆的卷末局面。stageNumbers 只记录真实完成的阶段，单个阶段完成不能直接把卷设为 done。',
@@ -903,11 +817,6 @@ function withContinuationSqlContract_ACU<T extends keyof typeof CONTINUATION_SQL
     : segment);
 }
 
-/**
- * V33 信息边界纪律（TT 移植上游 0de0352）：续写链路分别维护 objectiveFact、
- * readerKnown 与 characterKnowledge；角色新增知识必须能追溯到亲历、目击、听闻、
- * 阅读、转述或可验证推断渠道。纪律只约束提示词，不经行视图泄漏任何边界外资料。
- */
 const CONTINUATION_INFORMATION_BOUNDARY_RULES_ACU: Partial<Record<keyof ContinuationAgentPrompts_ACU, string>> = {
   maintainer: '【信息边界纪律】维护 infoGap 时必须分别核对 objectiveFact、readerKnown 与 characterKnowledge：readerKnown 只能写读者已从正文获知的内容；每个角色的 knows 只能写该角色经亲历、目击、听闻、阅读、转述或可验证推断实际获得的内容，并在表述中保留知识渠道。客观事实存在不等于角色知道；渠道不明时保持未知并标注信息不足。',
   mainlinePlanner: '【信息边界纪律】策划任何揭示、误判或角色行动前，先对照 infoGap 的 readerKnown 与逐角色 characterKnowledge。不得让角色使用只对读者可见、只存在于 objectiveFact、或没有亲历/目击/听闻/阅读/转述/可验证推断渠道的信息；若本轮安排角色获知新事实，建议中必须写清获得渠道。',
@@ -965,9 +874,6 @@ export function buildDefaultAgentRequirementsMaintainerPrompt_ACU(): Continuatio
   return cloneAgentPromptSegments_ACU(REQUIREMENTS_MAINTAINER_PROMPT_ACU);
 }
 
-/**
- * V33 默认组保持原文作为迁移来源；当前版本只修改仍是这些完整默认段的内容。
- */
 export function buildV33ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts_ACU {
   return {
     main: buildDefaultAgentMainPrompt_ACU(),
@@ -1003,7 +909,6 @@ function v34Content_ACU(role: keyof ContinuationAgentPrompts_ACU, content: strin
   return content;
 }
 
-/** 冻结 V33 已装配默认组，供 V34 逐段按完整正文、角色和长度迁移；自定义段不匹配。 */
 const V33_AGENT_PROMPTS_ACU = buildV33ContinuationAgentPrompts_ACU();
 export const CONTINUATION_V33_DEFAULT_LINEAGE_ACU = Object.fromEntries(
   (Object.keys(V33_AGENT_PROMPTS_ACU) as Array<keyof ContinuationAgentPrompts_ACU>).map(role => {
@@ -1015,12 +920,6 @@ export const CONTINUATION_V33_DEFAULT_LINEAGE_ACU = Object.fromEntries(
   }),
 ) as Record<keyof ContinuationAgentPrompts_ACU, Array<{ index: number; role: string; hash: string; length: number }>>;
 
-/**
- * V35（TT 移植上游 86be318e 的快照资料边界）：运行时快照模板删去【表格目录】$TABLE_CATALOG 段，
- * 排布问答里描述快照内容的枚举同步去掉「表格目录」；表格的去向指引由读取地址词汇表的
- * $TABLE 地址与「行号见事件概览」承担，不改写词汇表与子代理段。
- * 【子代理使用规则】段与 dispatch 补齐链的替换目标一字不动，T13 链路保持原样。
- */
 function v35Content_ACU(role: keyof ContinuationAgentPrompts_ACU, content: string): string {
   if (role === 'main' && content.startsWith('我收到的上下文分三层：')) {
     return content.replace('资料模块目录、表格目录、世界书目录', '资料模块目录、世界书目录');
@@ -1028,7 +927,6 @@ function v35Content_ACU(role: keyof ContinuationAgentPrompts_ACU, content: strin
   return content;
 }
 
-/** 冻结 V34 已装配默认组（含 T13 dispatch 补齐），供 V35 逐段按完整正文、角色和长度迁移；自定义段不匹配。 */
 export function buildV34ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts_ACU {
   const previous = buildV33ContinuationAgentPrompts_ACU();
   const v34: ContinuationAgentPrompts_ACU = { ...previous };
@@ -1038,12 +936,6 @@ export function buildV34ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts
   return applyCurrentContinuationPromptRules_ACU(v34);
 }
 
-/**
- * 统一资料维护派遣策略（TT 移植上游 3ba6460d 子集，本地 V34 重写）：
- * 砍掉 continuity-reviewer 独立派遣后，大转折/冲突判定由 composer 自查（保守取舍）+ finalReviewer 兜底承接，
- * 不得出现判定真空；beat-planner 第二轮起保底派遣、无真实操作时以 no_change 结束（单次调用，不突破派工预算/轮次上限）。
- * 本地 V34 文本与上游 V36 不同，此处按本地槽位重写，不硬套上游 replace 串。
- */
 export const CONTINUATION_CURRENT_MAIN_WORKFLOW_RULES_ACU = '【当前固定工作流补充】\nopen_round 的固定工作流遵循逻辑递进序：先完成正文资料结算，再让 mainline-planner 与 beat-planner 在同一层并发（两者写集不相交、判定互不依赖）；beat-planner 首轮且无伏笔义务时可以跳过，第二轮起保底派遣，由其以 no_change 结束无真实操作的轮次，不虚构钩子。不要派 continuity-reviewer；策划建议之间的冲突由 instruction-composer 自查并保守取舍，红线、硬事实与最终冲突由 finalReviewer 终审。特别重要的资料是 hooks、infoGap、chronology，不能只看目录摘要。';
 export const CONTINUATION_CURRENT_COMPOSER_RULES_ACU = '【当前冲突自查与资料清单】\n写作指令交付前必须通读并核对 hooks、infoGap、chronology，以及本轮结算和策划回执。检查策划建议之间、建议与本轮 pacing、建议与已结算硬事实或长期约束之间的冲突；冲突时采用更保守的一方，并在 summary 说明取舍，不得拼接互相矛盾的建议。';
 export const CONTINUATION_CURRENT_FINAL_REVIEW_RULES_ACU = '【当前终审补充】\n终审必须核对 hooks、infoGap、chronology 与本轮正文事实，检查红线、已结算硬事实、长期约束和策划冲突；发现冲突时拒绝不合规指导并列出可执行修正，不把 continuity-reviewer 作为独立派工角色。';
@@ -1094,12 +986,6 @@ export function applyCurrentContinuationPromptRules_ACU(prompts: ContinuationAge
   };
 }
 
-/**
- * 冻结 V35 装配结果（本地链：V34 dispatch 补齐在 buildV34 装配里完成；V35 只在未改写的
- * V34 默认段上收窄排布问答的快照枚举）。V36 起当前默认改由 buildV36 承担，本函数保持
- * V35 原形状供迁移链与谱系表比对使用，不可再随默认改动。
- * @returns 十组提示词的深拷贝，可安全写入 settings
- */
 export function buildV35ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts_ACU {
   const previous = buildV34ContinuationAgentPrompts_ACU();
   const v35: ContinuationAgentPrompts_ACU = { ...previous };
@@ -1109,13 +995,6 @@ export function buildV35ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts
   return v35;
 }
 
-/**
- * V36（TT 移植上游 ce867f86 用户预填充切换批）：仅替换每组尾部 assistant 预填充段为
- * user + USER_PREFILL（保留 enabled/deletable/pinned 旗标），并在主 Agent 文本协议段与
- * 子代理 system 段各追加「独立 read/search 同回复并发」协议。本地未移植 native-tool 步，
- * 因此 V36 直接冻结在 V35 之上；尾段本就非 assistant 的组（如终审任务收尾组）原样保留。
- * 上游注释同样成立：任务段连同资料占位符不能被按块删除——只动尾段与协议追加。
- */
 export function buildV36ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts_ACU {
   const previous = buildV35ContinuationAgentPrompts_ACU();
   const current: ContinuationAgentPrompts_ACU = { ...previous };
@@ -1138,12 +1017,6 @@ export function buildV36ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts
   return current;
 }
 
-/**
- * V37（TT 移植上游 e35f758d 进度校准批）：主会话动作枚举加 adjust_progress，
- * 我能做的加校准职责，文本协议段追加 adjust_progress/delegate 写法，
- * 子代理规则段与行动规则段追加剧情衔接规则。只动主 Agent 段；替换全部带
- * 已应用保护（重复跑不再命中），自定义段原样保留。
- */
 const V37_PROGRESS_RULE_ACU = '【剧情衔接与结构维护】用户可能在两次续写之间自行演绎。续写前我先对照真实正文、用户要求、总纲和阶段大纲，重新判断当前阶段与下一轮，不把旧游标或新增楼数当成剧情进度。总纲需要调整时，我可用 correct_materials 的 story_arc SQL 提交最小修正，或 delegate arc-architect，写清依据与修改方向；阶段大纲需要修改时，单独 delegate outline-architect 重规划，保留已发生的事实前缀。总纲与阶段大纲有依赖时先改总纲，收到保存回执后再改阶段大纲。位置或完结状态不符时用 adjust_progress：stageId、revision 从阶段目录复制；nextTurnId 选择该阶段接下来执行的轮次并切换当前阶段，其前面的规划轮次视为完成；或 completeStage=true 标记该阶段完结，false 重新开启该阶段。nextTurnId 与 completeStage 只给一项，reason 写清依据。选择阶段不自动完结其他阶段，进度调整也不等于资料已结算。收到成功保存回执后，我再 open_round，以最新正文与用户意图确定焦点；正文已偏离旧规划时先修改结构或定位，不硬按旧轮目标续写。正文重试保持原轮次身份；证据不足先补读，只有确需用户裁决才 block。';
 
 function v37Content_ACU(role: keyof ContinuationAgentPrompts_ACU, content: string): string {
@@ -1173,10 +1046,6 @@ export function buildV37ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts
   return current;
 }
 
-/**
- * 冻结 V36 装配结果的谱系表（同 V34/V35，模块求值顺序不可调换）。只收录 V37 会改写
- * 的段；迁移替换不同步 role（V37 只改正文不换角色）。
- */
 const V36_FOR_V37_ACU = buildV36ContinuationAgentPrompts_ACU();
 export const CONTINUATION_V36_DEFAULT_LINEAGE_ACU = Object.fromEntries(
   (Object.keys(V36_FOR_V37_ACU) as Array<keyof ContinuationAgentPrompts_ACU>).map(role => {
@@ -1189,24 +1058,14 @@ export const CONTINUATION_V36_DEFAULT_LINEAGE_ACU = Object.fromEntries(
   }),
 ) as Record<keyof ContinuationAgentPrompts_ACU, Array<{ index: number; role: string; hash: string; length: number }>>;
 
-/**
- * V38 版本标记下的默认组（冻结）：即 buildV37ContinuationAgentPrompts_ACU 的装配结果。
- * V38→V39 迁移按整组逐段比对它判断「没动过的默认提示词」；旧版本迁移链里的「当前默认」也固定指向它，
- * 不能随当前默认组漂移，否则老信封会按新版段位错位替换。
- */
 export function buildV38ContinuationAgentPrompts_ACU(): ContinuationAgentPrompts_ACU {
   return buildV37ContinuationAgentPrompts_ACU();
 }
 
-/** 当前默认组：V39（八个角色跟进上游问答版提示词，reviewer 与 requirementsMaintainer 沿用 V38）。 */
 export function buildDefaultContinuationAgentPrompts_ACU(): ContinuationAgentPrompts_ACU {
   return withV39AgentPrompts_ACU(buildV38ContinuationAgentPrompts_ACU());
 }
 
-/**
- * 冻结 V34 装配结果的谱系表（放在装配函数与规则常量之后，模块求值顺序不可调换：
- * buildV34ContinuationAgentPrompts_ACU 依赖 applyCurrentContinuationPromptRules_ACU 与 CONTINUATION_CURRENT_* 常量）。
- */
 const V34_AGENT_PROMPTS_ACU = buildV34ContinuationAgentPrompts_ACU();
 export const CONTINUATION_V34_DEFAULT_LINEAGE_ACU = Object.fromEntries(
   (Object.keys(V34_AGENT_PROMPTS_ACU) as Array<keyof ContinuationAgentPrompts_ACU>).map(role => {
@@ -1218,11 +1077,6 @@ export const CONTINUATION_V34_DEFAULT_LINEAGE_ACU = Object.fromEntries(
   }),
 ) as Record<keyof ContinuationAgentPrompts_ACU, Array<{ index: number; role: string; hash: string; length: number }>>;
 
-/**
- * 冻结 V35 装配结果的谱系表（同上，模块求值顺序不可调换；条目按 V35→V36 逐段 diff
- * 运行时计算，哈希与长度对冻结正文实测，不做手抄常量——T5 教训）。只收录 V36 会改写
- * （正文或角色变化）的段；迁移替换会同步 role，user 预填充尾段才能从 assistant 换过来。
- */
 const V35_AGENT_PROMPTS_ACU = buildV35ContinuationAgentPrompts_ACU();
 const V36_AGENT_PROMPTS_ACU = buildV36ContinuationAgentPrompts_ACU();
 export const CONTINUATION_V35_DEFAULT_LINEAGE_ACU = Object.fromEntries(

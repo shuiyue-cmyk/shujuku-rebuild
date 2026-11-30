@@ -1,10 +1,3 @@
-/**
- * theme-types — 新主题系统类型
- *
- * 与旧 src/presentation/theme/theme-types.ts 互不依赖。新主题不暴露兼容旧
- * inline-style 的兼容变量、不暴露 visualizer / toast / window-chrome 子集，
- * 也不维护 ACUThemeFile 导入导出契约。这些都按 D14 的"丢弃"决策处理。
- */
 
 export type AcuV2BuiltinThemeId =
   | 'default-light'
@@ -22,10 +15,6 @@ export type AcuV2ThemeId = AcuV2BuiltinThemeId | AcuV2CustomThemeId;
 
 export type AcuV2ColorScheme = 'light' | 'dark';
 
-/**
- * 主题 token 表（v2 稳定主题契约）。
- * 按属性分组：背景 / 交互 / 边框 / 文本 / 强调 / 状态 / 字体 / 圆角 / 阴影。
- */
 export interface AcuV2ThemeTokens {
   bg0: string;
   bg1: string;
@@ -73,7 +62,6 @@ export interface AcuV2CustomThemeFile {
   };
 }
 
-/** token key 到 CSS 变量名的映射，集中保存供 store 与注入器共用。 */
 export const TOKEN_VAR_MAP: Record<keyof AcuV2ThemeTokens, string> = {
   bg0: '--acu-bg-0',
   bg1: '--acu-bg-1',

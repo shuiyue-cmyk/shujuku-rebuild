@@ -1,14 +1,3 @@
-/**
- * service/optimization/decision-gate.ts — 正文替换「替换前判定」（OpenRouter / 硅基流动 决策模型）
- *
- * 决策模型给预设选项返回概率。判为「好」时交给替换模型润色，判为「不好」时保留原文。
- * 门控依赖选项概率，切换接口时须保留该能力。
- *
- * 决策接口与聊天接口格式不同，宿主的 chat-completions 转发带不了它；OpenRouter 与硅基流动都对任意来源放行跨域，
- * 插件在 TT WebView 内直连（与向量 embedding / rerank 直连外部接口同一做法）。两家请求与返回格式相同。
- * 阿里百炼的决策接口不放行跨域（预检直接 401），网页内无法直连，故未接入。
- * 判定失败一律返回 error，由调用方照常替换，判定永远不会卡住正文。
- */
 import { settings_ACU } from '../runtime/state-manager';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
 import { stripMvuUpdateBlocks_ACU } from '../../shared/text-optimization';
@@ -35,7 +24,6 @@ export const DECISION_PROVIDER_LABELS_ACU: Record<DecisionProvider_ACU, string> 
   siliconflow: '硅基流动（中国）',
 };
 
-/** 硅基流动的模型列表接口不区分决策模型，按文档内置。Kev-4B 实测单次 10 秒以上，排在最后。 */
 export const SILICONFLOW_DECISION_MODELS_ACU: readonly DecisionModelOption_ACU[] = [
   { id: 'SemIf', name: 'SemIf', free: false },
   { id: 'diffusiongemma', name: 'diffusiongemma', free: false },
@@ -45,13 +33,10 @@ export const SILICONFLOW_DECISION_MODELS_ACU: readonly DecisionModelOption_ACU[]
 export interface DecisionGateSettings_ACU {
   enabled: boolean;
   provider: DecisionProvider_ACU;
-  /** OpenRouter 的 key（沿用老字段名）。 */
   apiKey: string;
-  /** OpenRouter 的模型（沿用老字段名）。 */
   model: string;
   siliconflowApiKey: string;
   siliconflowModel: string;
-  /** 「好」的概率达到多少（百分比）才替换。 */
   threshold: number;
 }
 
@@ -70,13 +55,11 @@ export interface DecisionModelOption_ACU {
 export interface DecisionFetchDeps_ACU {
   fetch?: typeof fetch;
   timeoutMs?: number;
-  /** 外部取消（正文优化的「取消」按钮）。 */
   signal?: AbortSignal;
 }
 
 export function normalizeDecisionGateSettings_ACU(raw: unknown): DecisionGateSettings_ACU {
   const source: Record<string, any> = raw && typeof raw === 'object' ? raw as Record<string, any> : {};
-  // 清空输入框得到 '' / null：Number 会把它们当成 0，门槛 0% 等于判定形同虚设，回到默认值
   const rawThreshold = source.threshold;
   const threshold = rawThreshold === null || rawThreshold === undefined || String(rawThreshold).trim() === ''
     ? NaN
@@ -93,7 +76,6 @@ export function normalizeDecisionGateSettings_ACU(raw: unknown): DecisionGateSet
   };
 }
 
-/** 当前所选服务的接口地址、key 与模型。 */
 export function resolveDecisionEndpoint_ACU(settings: DecisionGateSettings_ACU) {
   if (settings.provider === 'siliconflow') {
     return { label: DECISION_PROVIDER_LABELS_ACU.siliconflow, url: SILICONFLOW_DECISION_API_URL_ACU, apiKey: settings.siliconflowApiKey, model: settings.siliconflowModel };
@@ -101,7 +83,6 @@ export function resolveDecisionEndpoint_ACU(settings: DecisionGateSettings_ACU) 
   return { label: DECISION_PROVIDER_LABELS_ACU.openrouter, url: DECISION_API_URL_ACU, apiKey: settings.apiKey, model: settings.model };
 }
 
-/** 当前所选服务是否已填 key（未规整的原始设置也可传入）。 */
 export function hasActiveDecisionKey_ACU(raw: unknown): boolean {
   return !!resolveDecisionEndpoint_ACU(normalizeDecisionGateSettings_ACU(raw)).apiKey;
 }
@@ -123,7 +104,6 @@ export function buildDecisionRequestBody_ACU(model: string, text: string) {
   };
 }
 
-/** 概率可能是 { 选项: p } 或 [{ choice, probability }]；读不到返回 null。 */
 export function readOptionProbability_ACU(probabilities: unknown, label: string): number | null {
   if (Array.isArray(probabilities)) {
     const entry = probabilities.find((item: any) => (item?.choice ?? item?.label ?? item?.option) === label);
@@ -147,7 +127,6 @@ export function interpretDecisionResponse_ACU(payload: any, threshold: number): 
     ?? (choice === DECISION_GOOD_LABEL_ACU ? 1 : 0);
   return {
     kind: 'decided',
-    // 0.57 * 100 = 56.999…：容差比较，恰好达到门槛也算
     replace: goodProbability * 100 >= threshold - 1e-9,
     choice,
     goodProbability,
@@ -155,10 +134,6 @@ export function interpretDecisionResponse_ACU(payload: any, threshold: number): 
   };
 }
 
-/**
- * 在超时与外部取消约束下跑完整个请求（含读取响应体）；超时与取消各自给出可读原因，供调用方区分。
- * 只约束 fetch 不够：响应头到了、响应体卡住时 response.json() 会一直挂着。
- */
 export async function runWithDeadline_ACU<T>(
   deps: DecisionFetchDeps_ACU,
   work: (signal: AbortSignal) => Promise<T>,
@@ -215,7 +190,6 @@ export async function requestContentDecision_ACU(
     });
     if (!response.ok) {
       const reason = await readErrorMessage_ACU(response);
-      // 服务商可能把收到的 Key 回显进错误体，这条原因会直接进 toast 与判定测试输出
       return { kind: 'error', message: maskSensitiveText_ACU(`HTTP ${response.status}${reason ? `：${reason}` : ''}`) };
     }
     return interpretDecisionResponse_ACU(await response.json(), settings.threshold);
@@ -225,10 +199,6 @@ export async function requestContentDecision_ACU(
   return { kind: 'error', message: maskSensitiveText_ACU(`请求失败：${(outcome.error as any)?.message || outcome.error}`) };
 }
 
-/**
- * 自动替换入口：读设置，去掉 MVU 变量块后送去判定。
- * 开关关闭或还没填 key 时不发请求、视同未开启（页面上会提示缺 key），免得每楼都弹失败提示。
- */
 export async function judgeContentForAutoReplace_ACU(
   text: string,
   deps: DecisionFetchDeps_ACU = {},
@@ -238,7 +208,6 @@ export async function judgeContentForAutoReplace_ACU(
   return requestContentDecision_ACU(stripMvuUpdateBlocks_ACU(text), settings, deps);
 }
 
-/** 价格字段都明确为 0 才算免费；缺失、空值或任何一项非 0（如按次收费）都不算。 */
 function isFreePricing_ACU(pricing: unknown): boolean {
   if (!pricing || typeof pricing !== 'object') return false;
   const record = pricing as Record<string, unknown>;
@@ -246,7 +215,6 @@ function isFreePricing_ACU(pricing: unknown): boolean {
   return isZero(record.prompt) && Object.values(record).every(value => value === null || value === undefined || isZero(value));
 }
 
-/** OpenRouter 上当前可用的决策模型（公开列表，不需要 key）。失败或超时抛错，由调用方提示。 */
 export async function fetchDecisionModels_ACU(deps: DecisionFetchDeps_ACU = {}): Promise<DecisionModelOption_ACU[]> {
   const fetchImpl = deps.fetch ?? globalThis.fetch;
   const outcome = await runWithDeadline_ACU<any>(deps, async signal => {

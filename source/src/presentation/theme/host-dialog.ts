@@ -1,12 +1,3 @@
-/**
- * presentation/theme/host-dialog.ts
- *
- * 面板外插件弹窗（手动填表确认框、正文替换遮罩、正文替换对比/结果对话框）的统一样式与模板。
- * 与新界面的对话框（UbDialogHost / UbButton）同一套设计；颜色取当前主题 token：
- * 主题注入器给 .acu-host-surface 写 --acu-* 变量，未注入时回退默认浅色。
- *
- * 这些弹窗挂在酒馆主窗口的 body 上，样式表也注入主窗口，只注入一次。
- */
 import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { escapeHtml_ACU } from '../../shared/html-helpers';
@@ -35,7 +26,6 @@ const HOST_DIALOG_CSS_ACU = `
     box-sizing: border-box;
   }
 
-  /* 铺满的遮罩层：确认框与优化遮罩把内容放在层内居中 */
   .acu-hd-layer {
     position: fixed;
     inset: 0;
@@ -47,7 +37,6 @@ const HOST_DIALOG_CSS_ACU = `
     background: var(--acu-hd-scrim);
     animation: acu-hd-fade-in 0.15s ease-out both;
   }
-  /* 与对话框同级的遮罩（正文替换对比/结果对话框沿用此结构） */
   .acu-hd-scrim {
     position: fixed;
     inset: 0;
@@ -75,7 +64,6 @@ const HOST_DIALOG_CSS_ACU = `
     overflow: hidden;
     animation: acu-hd-pop-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both;
   }
-  /* 浮在页面顶部的大对话框：free-window 不受宿主几何钳制，安全区自己吃 */
   .acu-hd-dialog--floating {
     position: fixed;
     top: max(16px, env(safe-area-inset-top, 0px), var(--tt-inset-top, 0px));
@@ -139,7 +127,6 @@ const HOST_DIALOG_CSS_ACU = `
     overflow-y: auto;
   }
 
-  /* 正文替换条目 */
   .acu-hd-list {
     display: flex;
     flex-direction: column;
@@ -283,7 +270,6 @@ const HOST_DIALOG_CSS_ACU = `
     color: var(--acu-on-accent, #FFFFFF);
   }
 
-  /* 正文替换进行中的遮罩卡片 */
   .acu-hd-busy {
     display: flex;
     flex-direction: column;
@@ -327,7 +313,6 @@ const HOST_DIALOG_CSS_ACU = `
     to { transform: rotate(360deg); }
   }
 
-  /* 窄屏：按钮纵向铺满，主操作在上，便于触控 */
   @media (max-width: 600px) {
     .acu-hd-dialog {
       padding: 18px 16px 16px;
@@ -359,7 +344,6 @@ function getHostDialogDocument_ACU(): Document {
   return topLevelWindow_ACU?.document || document;
 }
 
-/** 把插件弹窗样式表注入酒馆主窗口（已存在则只同步内容）。 */
 export function ensureHostDialogStylesInjected_ACU(): void {
   try {
     const doc = getHostDialogDocument_ACU();
@@ -371,7 +355,6 @@ export function ensureHostDialogStylesInjected_ACU(): void {
     }
     if (style.textContent !== HOST_DIALOG_CSS_ACU) style.textContent = HOST_DIALOG_CSS_ACU;
   } catch (_) {
-    // 注入失败时弹窗仍可用（只是没有样式），不阻断调用方流程。
   }
 }
 
@@ -381,7 +364,6 @@ export interface HostDialogButton_ACU {
   id: string;
   label: string;
   variant: HostDialogButtonVariant_ACU;
-  /** Font Awesome 图标类，如 'fa-solid fa-rotate-right' */
   icon?: string;
 }
 
@@ -390,7 +372,6 @@ export function renderHostDialogButton_ACU(button: HostDialogButton_ACU): string
   return `<button id="${escapeHtml_ACU(button.id)}" class="acu-hd-btn acu-hd-btn--${button.variant}" type="button">${icon}${escapeHtml_ACU(button.label)}</button>`;
 }
 
-/** 对话框头部：圆形图标 + 标题（+ 可选的进度标签），title/meta 由本函数转义。 */
 export function renderHostDialogHead_ACU(title: string, options: { icon?: string; danger?: boolean; meta?: string } = {}): string {
   const icon = options.icon || (options.danger ? 'fa-solid fa-triangle-exclamation' : 'fa-solid fa-circle-question');
   const meta = options.meta ? `<span class="acu-hd-meta">${escapeHtml_ACU(options.meta)}</span>` : '';
@@ -407,18 +388,12 @@ function truncateForPreview_ACU(value: unknown): string {
 export interface OptimizationReviewDialog_ACU {
   title: string;
   icon?: string;
-  /** 已转义的摘要 HTML */
   summaryHtml: string;
-  /** 进度标签，如「第 1/2 轮」 */
   meta?: string;
   optimizations: any[];
   buttons: HostDialogButton_ACU[];
 }
 
-/**
- * 正文替换对比/结果对话框：对话框 .acu-optimization-dialog（free-window）+ 同级遮罩 #acu-opt-backdrop（backdrop）。
- * 条目里的原文/方案/优化文本全部转义。
- */
 export function renderOptimizationReviewDialog_ACU(dialog: OptimizationReviewDialog_ACU): string {
   const items = (Array.isArray(dialog.optimizations) ? dialog.optimizations : []).map((opt: any) => `
           <div class="acu-hd-item optimization-item">

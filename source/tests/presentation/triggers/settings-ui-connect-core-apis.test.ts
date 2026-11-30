@@ -1,12 +1,4 @@
 // @vitest-environment jsdom
-/**
- * tests/presentation/triggers/settings-ui-connect-core-apis.test.ts
- * attemptToLoadCoreApis_ACU 装配集成测试
- *
- * 核心回归：TT 裸环境（无酒馆助手）下，装配点必须把 TavernHelper_API_ACU 换成
- * buildTavernHelperCompat_ACU 的三级后端产物，让 worldbook-gateway 的世界书链路
- * 落到 SillyTavern 原生 context 而不是塌陷成空数组。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => {
@@ -75,7 +67,6 @@ import {
   getLorebookEntries_ACU,
 } from '../../../src/data/gateways/worldbook-gateway';
 
-/** 与 TT dev getContext() 同形的宿主 context */
 function installTtLikeHost(options: { withTavernHelper?: boolean } = {}) {
   const loadWorldInfo = vi.fn(async (name: string) => ({
     entries: { 1: { uid: 1, comment: `${name}-条目`, content: `${name}-正文` } },
@@ -112,14 +103,12 @@ beforeEach(() => {
 describe('attemptToLoadCoreApis_ACU 装配三级后端', () => {
   it('TT 裸环境（无酒馆助手）下世界书链路经原生 context 恢复', async () => {
     const context = installTtLikeHost();
-    // 油猴模式下 iframe 自身没有 TavernHelper/SillyTavern，插件模式同理走 hostWin
     (window as any).TavernHelper = undefined;
 
     attemptToLoadCoreApis_ACU();
 
     expect(TavernHelper_API_ACU).toBeTruthy();
     expect(typeof TavernHelper_API_ACU!.getLorebookEntries).toBe('function');
-    // 装配生效的直接证据：gateway 的可用性门控从 false 翻成 true
     expect(isWorldbookApiAvailable_ACU()).toBe(true);
     await expect(listLorebooks_ACU()).resolves.toEqual(['剧情书', '设定书']);
     expect(context.getWorldInfoNames).toHaveBeenCalled();
@@ -192,11 +181,9 @@ describe('attemptToLoadCoreApis_ACU 装配三级后端', () => {
     attemptToLoadCoreApis_ACU();
     expect(SillyTavern_API_ACU).toBeTruthy();
     expect((SillyTavern_API_ACU as any).getWorldInfoNames).toBeDefined();
-    // 真实转发：标量属性读取与 'in' 判定均落到 context 真身
     expect((SillyTavern_API_ACU as any).characterId).toBe(0);
     expect((SillyTavern_API_ACU as any).chat).toBe(context.chat);
     expect('getWorldInfoNames' in (SillyTavern_API_ACU as any)).toBe(true);
-    // 方法调用穿透 Proxy 抵达 context 的 spy：返回值与调用记录都来自主体
     expect((SillyTavern_API_ACU as any).getWorldInfoNames()).toEqual(['剧情书', '设定书']);
     expect(context.getWorldInfoNames).toHaveBeenCalledTimes(1);
     await (SillyTavern_API_ACU as any).loadWorldInfo('剧情书');

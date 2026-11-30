@@ -1,9 +1,3 @@
-/**
- * builtin-themes — 内置主题色值
- *
- * 仅保留 v2 稳定主题契约；丢弃旧的兼容变量、子模块变量、customCSS、
- * windowChromeVariables 等。
- */
 import type { AcuV2Theme } from "./theme-types";
 
 export const THEME_DEFAULT_LIGHT: AcuV2Theme = {
@@ -130,7 +124,6 @@ export const THEME_JIRAI_KEI: AcuV2Theme = {
   },
 };
 
-/** 暖象牙底 + 赤陶 accent，取自 Claude 的配色气质。 */
 export const THEME_CLAUDE: AcuV2Theme = {
   id: "claude",
   name: "Claude",

@@ -1,11 +1,3 @@
-/**
- * service/table/compat-transition-checkpoint.ts — 过渡回放根（spv79 专用 + 通用兼容）
- *
- * 由 spv79-transition-checkpoint.ts 迁入并泛化：
- * - spv79TransitionCheckpoint：仅覆盖 duplicate_row_id 的旧版私有过渡根（读取兼容保留）。
- * - compatTransitionCheckpoint：通用兼容过渡根，覆盖 spv7.9 语义全集的固化结果。
- * 两者同时存在时取 cutoff 更新者作为回放基座（findLatestTransitionCheckpoint_ACU）。
- */
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { isEmptyCanonicalRowId_ACU, restoreLegacyRowIdentity_ACU } from '../../shared/canonical-row-normalizer';
@@ -28,7 +20,6 @@ export interface CompatTransitionCheckpointRef_ACU {
 
 export type TransitionCheckpointSource_ACU = 'compat' | 'spv79';
 
-/** 统一过渡根引用：回放基座只依赖 cutoff/data/scheduleSummary，与来源无关。 */
 export interface TransitionCheckpointRef_ACU {
   messageIndex: number;
   aiFloor: number;
@@ -36,7 +27,6 @@ export interface TransitionCheckpointRef_ACU {
   checkpoint: Spv79TransitionCheckpointV1_ACU | CompatTransitionCheckpointV1_ACU;
 }
 
-/** cutoff 判定的最小结构契约：spv79 与 compat 两代根共用同一套判定函数。 */
 export interface TransitionCutoffSource_ACU {
   cutoff: {
     messageIndex: number;
@@ -130,7 +120,6 @@ export function findLatestCompatTransitionCheckpoint_ACU(
   return latest;
 }
 
-/** cutoff 字典序比较：left 在 right 之前（更旧）返回负数，相等返回 0。 */
 export function compareTransitionCutoffs_ACU(
   left: TransitionCutoffSource_ACU['cutoff'],
   right: TransitionCutoffSource_ACU['cutoff'],
@@ -140,10 +129,6 @@ export function compareTransitionCutoffs_ACU(
   return left.operationIndex - right.operationIndex;
 }
 
-/**
- * 统一过渡根查找：两代槽位同时存在时取 cutoff 更新者；cutoff 全等时取
- * createdAt 更新者；再平局取 compat（更泛化的一代）。
- */
 export function findLatestTransitionCheckpoint_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,
@@ -162,11 +147,6 @@ export function findLatestTransitionCheckpoint_ACU(
   return { ...compat, source: 'compat' };
 }
 
-/**
- * Frame-level artifacts (full/per-sheet checkpoints and timelines) have no
- * operation cursor. A transition root therefore owns every such artifact up
- * to and including the cutoff message.
- */
 export function isFrameArtifactAfterSpv79TransitionCutoff_ACU(
   messageIndex: number,
   checkpoint: TransitionCutoffSource_ACU,
@@ -174,7 +154,6 @@ export function isFrameArtifactAfterSpv79TransitionCutoff_ACU(
   return messageIndex > checkpoint.cutoff.messageIndex;
 }
 
-/** Entry-level events have a seq but no operationIndex, so the cutoff entry is absorbed whole. */
 export function isEntryAfterSpv79TransitionCutoff_ACU(
   messageIndex: number,
   seq: number,
@@ -200,10 +179,6 @@ export function cloneSpv79TransitionData_ACU(checkpoint: { data: TableDataObject
   return JSON.parse(JSON.stringify(checkpoint.data)) as TableDataObject_ACU;
 }
 
-/**
- * 将旧回放的最终可见状态转为新版行身份。旧身份不再参与后续普通 V2 增量，
- * 因此按每张表的物理行序统一重编号，而不是猜测 duplicate row_id 的历史归属。
- */
 export function reindexSpv79TransitionState_ACU(source: TableDataObject_ACU): TableDataObject_ACU {
   const data = JSON.parse(JSON.stringify(source)) as TableDataObject_ACU;
   restoreLegacyRowIdentity_ACU(data);
@@ -228,7 +203,6 @@ export function reindexSpv79TransitionState_ACU(source: TableDataObject_ACU): Ta
 
 export interface CompatTransitionRowIdentityRepair_ACU {
   sheetKey: string;
-  /** content 行索引（含表头，从 1 起）；seedRows 用负数表示：-(index+1)。 */
   rowIndex: number;
   previousRowId: string;
   nextRowId: string;
@@ -240,16 +214,6 @@ export interface CompatTransitionRowIdentityResult_ACU {
   repairs: CompatTransitionRowIdentityRepair_ACU[];
 }
 
-/**
- * 把兼容宽容回放的可见状态归一为 canonical 行身份契约，但**保留每一个已有 row_id**。
- *
- * 与 reindexSpv79TransitionState_ACU 的全表重编号不同：兼容过渡根可能落在聊天中段，
- * 其后仍有严格回放的增量按 row_id 引用行（`UPDATE ... WHERE row_id = 5`）。如果固化时把
- * 5 改成 3，后续增量会静默更新到另一行。因此这里只处理会让 canonical 校验失败的行：
- * - 同表内第二次及之后出现的重复 row_id → 分配该表当前最大 id + 1（首次出现保留原 id）；
- * - 空 row_id（restoreLegacyRowIdentity_ACU 之后仍为空的行）→ 同样分配新 id。
- * 所有 id 按 trim 后的字符串比较与写回；表头身份列统一为 'row_id'。
- */
 export function dedupeCompatTransitionRowIdentities_ACU(source: TableDataObject_ACU): CompatTransitionRowIdentityResult_ACU {
   const data = JSON.parse(JSON.stringify(source)) as TableDataObject_ACU;
   restoreLegacyRowIdentity_ACU(data);
@@ -266,7 +230,6 @@ export function dedupeCompatTransitionRowIdentities_ACU(source: TableDataObject_
     const seedRows: unknown[][] = Array.isArray(sheet.seedRows)
       ? (sheet.seedRows as unknown[]).filter((row): row is unknown[] => Array.isArray(row))
       : [];
-    // 先登记全部合法 id，再给冲突行分配，保证新 id 不会撞到后面尚未遍历的行。
     const reserved = new Set<string>();
     const seen = new Set<string>();
     for (const row of [...contentRows, ...seedRows]) {

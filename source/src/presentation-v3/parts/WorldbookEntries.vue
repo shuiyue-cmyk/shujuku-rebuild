@@ -103,10 +103,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * 世界书条目列表（填表 / 剧情推进 / Agent 三页共用）。
- * 大分组分页：一次只渲染 200 条，按需加载更多；只有筛选词变化才重置分页。
- */
 import { computed, reactive, watch } from 'vue';
 import type {
   WorldbookEntryDisplayGroup_ACU,
@@ -188,7 +184,6 @@ const filteredGroups = computed(() => {
     .filter((g): g is WorldbookEntryDisplayGroup_ACU => g !== null);
 });
 
-/** 有搜索词时批量按钮只作用于筛选结果；无搜索词时返回 null 表示全部。 */
 function filterScope(): WorldbookEntryScope_ACU {
   if (!props.filter.trim()) return null;
   return filteredGroups.value.flatMap(group => group.entries.map(entry => ({ bookName: group.bookName, uid: entry.uid })));

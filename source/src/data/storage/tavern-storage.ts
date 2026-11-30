@@ -1,28 +1,16 @@
-/**
- * 酒馆设置存储桥接（Tavern Settings Bridge）
- *
- * 负责在 SillyTavern 的 extensionSettings 中读写脚本设置。
- */
 
 import { topLevelWindow_ACU, FORBID_BROWSER_LOCAL_STORAGE_FOR_CONFIG_ACU, ALLOW_LEGACY_LOCALSTORAGE_MIGRATION_ACU, legacyLocalStorage_ACU, storage_ACU } from '../../shared/env';
 import { SCRIPT_ID_PREFIX_ACU } from '../../shared/constants';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 
-// ── 常量 ──
 import { idbRequestToPromise_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
 
 export const USE_TAVERN_SETTINGS_STORAGE_ACU = true;
-// 命名空间与下方 __userscripts 容器名沿用历史（油猴时代）键名：这是用户已落盘设置的存储位置，不能改。
 export const TAVERN_SETTINGS_NAMESPACE_ACU = `${SCRIPT_ID_PREFIX_ACU}__userscript_settings_v1`;
 export let tavernSaveSettingsFn_ACU: any = null;
 export let tavernExtensionSettingsRoot_ACU: any = null;
-/** 是否已报告过「根对象不可用」（防止重复刷屏） */
 let tavernRootUnavailableWarnReported_ACU = false;
 
-// ── 初始化 ──
-// 插件运行在酒馆主窗口中。主窗口的 window.SillyTavern 只有 {libs, getContext}，
-// 所有真正的 API 都必须通过 SillyTavern.getContext() 这个函数调用来获取。
-// 酒馆源码证实：extensionSettings 和 saveSettingsDebounced 都在 getContext() 返回值中。
 export async function initTavernSettingsBridge_ACU(): Promise<boolean> {
     if (!USE_TAVERN_SETTINGS_STORAGE_ACU) return false;
     logDebug_ACU('[TavernStorage] 通过 SillyTavern.getContext() 获取设置对象...');
@@ -61,14 +49,12 @@ export async function initTavernSettingsBridge_ACU(): Promise<boolean> {
 export function getTavernSettingsNamespace_ACU(): any {
     const root = tavernExtensionSettingsRoot_ACU;
     if (!root) {
-        // 扩展加载时 extensionSettings 已就绪；未拿到则告警一次，调用方走 IndexedDB/localStorage 回退。
         if (!tavernRootUnavailableWarnReported_ACU) {
             tavernRootUnavailableWarnReported_ACU = true;
             logWarn_ACU('[TavernStorage] 酒馆设置根对象不可用, 返回 null');
         }
         return null;
     }
-    // root 可用 → 如果之前标记过不可用，清除标记以便后续状态变化能重新报告
     if (tavernRootUnavailableWarnReported_ACU) {
         tavernRootUnavailableWarnReported_ACU = false;
         logDebug_ACU('[TavernStorage] 酒馆设置根对象已恢复可用');
@@ -80,11 +66,6 @@ export function getTavernSettingsNamespace_ACU(): any {
 
 export type TavernSettingsPersistStatus_ACU = 'saved' | 'memory' | 'failed';
 
-/**
- * 触发酒馆设置保存。同步宿主函数明确返回 false 或抛错时返回 failed；
- * 没有宿主保存函数时保留内存值但返回 memory，调用方不得把它当成已落盘。
- * 宿主异步 debounce 的 Promise 不能同步确认，按已调度保存处理。
- */
 export function persistTavernSettings_ACU(): TavernSettingsPersistStatus_ACU {
     try {
         const hostWindow = typeof window !== 'undefined' ? (window as any) : null;
@@ -111,7 +92,6 @@ export function persistTavernSettings_ACU(): TavernSettingsPersistStatus_ACU {
     }
 }
 
-// ── IndexedDB 配置缓存 ──
 export const CONFIG_IDB_DB_NAME_ACU = `${SCRIPT_ID_PREFIX_ACU}_config_v1`;
 export const CONFIG_IDB_STORE_NAME_ACU = 'kv';
 export let configIdbPromise_ACU: Promise<any> | null = null;
@@ -151,7 +131,6 @@ export function loadConfigIdbCache_ACU(): Promise<void> {
         configIdbCacheLoaded_ACU = true;
         return Promise.resolve();
     }
-    // 不用 new Promise(async …)——执行器里的异常不会进 reject；改为 async IIFE，游标遍历单独包一层 Promise。
     const markLoadFailed = (error: unknown) => {
         logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', error);
         configIdbCacheLoadFailed_ACU = true;
@@ -303,7 +282,7 @@ export function migrateKeyToTavernStorageIfNeeded_ACU(key: string): boolean {
     const legacy = legacyLocalStorage_ACU.getItem(key);
     if (legacy !== null && typeof legacy !== 'undefined') {
         store.setItem(key, legacy);
-        try { legacyLocalStorage_ACU.removeItem(key); } catch (e) { /* ignore */ }
+        try { legacyLocalStorage_ACU.removeItem(key); } catch (e) {  }
         return true;
     }
     return false;
@@ -311,7 +290,6 @@ export function migrateKeyToTavernStorageIfNeeded_ACU(key: string): boolean {
 
 export function _set_pendingSettingsReloadFromIdb_ACU(v: any) { pendingSettingsReloadFromIdb_ACU = v; }
 
-/** 测试用：重置模块级状态变量 */
 export function _resetTavernStorageState_ACU(): void {
     tavernExtensionSettingsRoot_ACU = null;
     tavernSaveSettingsFn_ACU = null;

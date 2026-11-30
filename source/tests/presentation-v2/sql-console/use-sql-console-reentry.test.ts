@@ -1,10 +1,4 @@
-/**
- * SQL 控制台
- * - 执行中再次触发（Ctrl+Enter 连按/按住）不得排进第二次写入；
- * - 提交成功后才发现聊天已切换时，如实说明「已在原聊天提交」，而不是「已拒绝执行」（否则用户回去重做就重复写入）。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({

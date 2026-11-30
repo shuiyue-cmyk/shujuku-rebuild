@@ -1,7 +1,3 @@
-/**
- * tests/shared/log-buffer.test.ts
- * 日志缓冲区单元测试
- */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   pushLog,
@@ -26,15 +22,10 @@ import {
 
 beforeEach(() => {
   _resetForTesting();
-  // 通用测试显式启用可选级别；默认关闭行为由独立用例验证。
-  // warn 走「常驻来源」（dev 选项）当夹具即可，双来源取或的矩阵见 warn-log-capture-sources.test.ts。
   setDebugLogEnabled(true);
   setWarnLogEnabledByDevOption_ACU(true);
 });
 
-// ═══════════════════════════════════════════════════════════════
-// pushLog + getAllLogs
-// ═══════════════════════════════════════════════════════════════
 describe('pushLog + getAllLogs', () => {
 
   it('推送多条日志按顺序排列', () => {
@@ -51,8 +42,8 @@ describe('pushLog + getAllLogs', () => {
   it('getAllLogs 返回副本（不影响内部缓冲区）', () => {
     pushLog('debug', ['[ACU]', 'test']);
     const logs = getAllLogs();
-    logs.length = 0; // 清空副本
-    expect(getLogCount()).toBe(1); // 内部缓冲区不受影响
+    logs.length = 0;
+    expect(getLogCount()).toBe(1);
   });
 });
 
@@ -82,9 +73,6 @@ describe('Warn 日志开关', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// 环形缓冲区上限
-// ═══════════════════════════════════════════════════════════════
 describe('环形缓冲区', () => {
   it('超过 50000 条时丢弃最旧的（环形覆盖）', () => {
     for (let i = 0; i < 50100; i++) {
@@ -92,7 +80,6 @@ describe('环形缓冲区', () => {
     }
     expect(getLogCount()).toBe(50000);
     const logs = getAllLogs();
-    // 最旧的应该是第 100 条（0-99 被覆盖丢弃）
     expect(logs[0].message).toContain('日志 100');
     expect(logs[logs.length - 1].message).toContain('日志 50099');
   });
@@ -117,9 +104,6 @@ describe('环形缓冲区', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// clearLogs
-// ═══════════════════════════════════════════════════════════════
 describe('clearLogs', () => {
 
   it('记录调用方留痕供导出自查', () => {
@@ -141,20 +125,13 @@ describe('getLogCountsByLevel_ACU / getRecentLogs_ACU', () => {
     expect(getRecentLogs_ACU(999)).toHaveLength(10);
   });
 });
-// ═══════════════════════════════════════════════════════════════
-// extractTag
-// ═══════════════════════════════════════════════════════════════
 describe('extractTag', () => {
 
   it('多个参数时从第二个开始查找标签', () => {
-    // extractTag 遍历 args[1] 开始的所有参数，找到第一个含 [xxx] 的
     expect(extractTag(['[ACU]', '无标签', '[SQL] 第三个参数'])).toBe('SQL');
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// subscribe / unsubscribe
-// ═══════════════════════════════════════════════════════════════
 describe('subscribe / unsubscribe', () => {
 
   it('取消订阅后不再收到日志', () => {
@@ -195,9 +172,6 @@ describe('subscribe / unsubscribe', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// 敏感键脱敏（二轮审查 V4-g：此前 0 覆盖）
-// ═══════════════════════════════════════════════════════════════
 describe('敏感键脱敏', () => {
   it('对象整键脱敏：裸键与复合后缀键（embeddingApiKey 等）均打码', () => {
     const out = formatArgs(['[ACU]', {
@@ -216,7 +190,6 @@ describe('敏感键脱敏', () => {
     expect(out).toContain('"accessToken":"***"');
     expect(out).toContain('"password":"***"');
     expect(out).toContain('"username":"visible"');
-    // 非敏感复合词不得误伤：keyboardLayout 不以敏感后缀结尾；authority 尾缀是裸 auth 之外的词。
     expect(out).toContain('"keyboardLayout":"not-masked-should-stay"');
     expect(out).toContain('"authority":"should-stay"');
   });
@@ -251,7 +224,6 @@ describe('敏感键脱敏', () => {
     expect(out).toContain('sk-***');
   });
 
-  // 展示/日志脱敏的形态覆盖补强（?key= 查询参数、裸 AIza、裸 Basic/Bearer 长令牌）
   it('URL 查询参数脱敏：?key=（Gemini 转接密钥形态）与 &api_key= 值打码，普通参数不误伤', () => {
     const out = formatArgs(['请求 https://relay.example.com/v1beta/models?key=AIzaSyD-REAL-LOOKING-SECRET-abcdef&model=m1 失败']);
     expect(out).not.toContain('AIzaSyD-REAL-LOOKING-SECRET-abcdef');
@@ -272,7 +244,6 @@ describe('敏感键脱敏', () => {
     const out = formatArgs(['凭据无效 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0 与 basic authentication 流程']);
     expect(out).not.toContain('eyJhbGciOiJIUzI1NiJ9');
     expect(out).toContain('basic authentication');
-    // Authorization: Basic 头形态整值打码（此前只掩 Basic 一词、凭据残留）
     const basic = maskSensitiveText_ACU('Authorization: Basic dXNlcm5hbWU6cGFzc3dvcmQ=');
     expect(basic).not.toContain('dXNlcm5hbWU6cGFzc3dvcmQ');
   });
@@ -284,9 +255,6 @@ describe('敏感键脱敏', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// subscribeToClear
-// ═══════════════════════════════════════════════════════════════
 describe('subscribeToClear', () => {
   it('清空时通知订阅者，取消后不再通知', () => {
     const seen: string[] = [];

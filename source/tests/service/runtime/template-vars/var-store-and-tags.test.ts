@@ -1,7 +1,3 @@
-/**
- * tests/service/runtime/template-vars/var-store-and-tags.test.ts
- * 模板变量存储管理 + Random/Calc/Max/Min 标签解析 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../../../src/shared/utils', () => ({
@@ -35,9 +31,6 @@ beforeEach(() => {
   setTemplateVariableStores_ACU(null);
 });
 
-// ═══════════════════════════════════════════════════════════════
-// Random 标签
-// ═══════════════════════════════════════════════════════════════
 describe('parseRandomTags_ACU', () => {
   it('生成随机数并替换标签', () => {
     const result = parseRandomTags_ACU('前缀<random min="1" max="6" />后缀');
@@ -67,9 +60,6 @@ describe('replaceRandomVariables_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// Calc 标签
-// ═══════════════════════════════════════════════════════════════
 describe('parseCalcTags_ACU', () => {
   it('引用随机数变量', () => {
     parseRandomTags_ACU('<random id="r" min="10" max="10" />');
@@ -82,7 +72,6 @@ describe('parseCalcTags_ACU', () => {
   });
   it('除零返回失败', () => {
     parseCalcTags_ACU('<calc id="divzero" expr="10/0" />', {});
-    // 除零在 JS 中返回 Infinity，evaluateCalcExpression 会判断 !isFinite
     expect(getCalcVariable_ACU('divzero')).toBeNull();
   });
   it('非法字符表达式失败', () => {
@@ -97,9 +86,6 @@ describe('replaceCalcVariables_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// Max/Min 标签
-// ═══════════════════════════════════════════════════════════════
 describe('parseMaxTags_ACU', () => {
   it('缺少参数不替换', () => {
     const result = parseMaxTags_ACU('<max id="x" />', {});
@@ -107,9 +93,6 @@ describe('parseMaxTags_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseCalcExpressionValue_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('parseCalcExpressionValue_ACU', () => {
   it('$random 引用', () => {
     parseRandomTags_ACU('<random id="r" min="7" max="7" />');
@@ -141,9 +124,6 @@ describe('parseCalcExpressionValue_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// getCalcVariable_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('getCalcVariable_ACU', () => {
   it('值为 0 时正确返回', () => {
     parseCalcTags_ACU('<calc id="zero" expr="5-5" />', {});

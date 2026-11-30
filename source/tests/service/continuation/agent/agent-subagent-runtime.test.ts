@@ -134,7 +134,6 @@ describe('AgentSubagentRuntime_ACU usage 累计', () => {
   it('renders fixed user intent and the complete current-stage outline from one resolve context', async () => {
     const input = input_ACU();
     input.delegation = { agentName: 'arc-architect', prompt: '根据本轮任务校准总纲', reads: [] };
-    // 总纲已建立：本用例只验证渲染，不触发“总纲为空时空写入需补条目”的门禁。
     input.resolveContext.moduleSnapshot = {
       ...input.resolveContext.moduleSnapshot,
       storyArc: [{ id: 'ARC-STORY', scope: 'story', title: '全书', direction: '追查真相', escalation: '', withheld: '', status: 'active', stageNumbers: [], completionStageNumber: null, completionState: '', continuationRationale: '', retired: false, retiredReason: '' }],
@@ -202,17 +201,12 @@ describe('AgentSubagentRuntime_ACU usage 累计', () => {
 
     const messages = calls[0];
     const last = messages[messages.length - 1];
-    // V36（user-prefill 切换批）后尾段预填充形态为 user + USER_PREFILL；锁定的语义不变：
-    // 预填充恒为最后一条消息，运行时注入（卷数计划/预算状态）都落在它之前。
     expect(last.role).toBe('user');
     expect(last.content).toBe(USER_PREFILL_CONTENT_ACU);
-    // 读取预算状态与卷数计划是运行时状态块，走 system 通道（移植上游 e1876435），
-    // 紧贴尾部 user 预填充注入；预填充恒为最后一条消息。
     expect(messages[messages.length - 2].role).toBe('system');
     expect(messages[messages.length - 2].content).toContain('【读取预算状态】');
     expect(messages[messages.length - 3].role).toBe('system');
     expect(messages[messages.length - 3].content).toContain('【总纲卷数计划】');
-    // 任务段（含全部固定资料注入）必须在卷数计划之前、预填充之前完整送达。
     expect(messages[messages.length - 4].content).toContain('【本次任务】\n立总纲');
     expect(messages[messages.length - 4].content).toContain('【故事总纲现状】');
   });
@@ -383,7 +377,6 @@ describe('arc 派工的世界书目录浏览（上游 6aaa0a2 的 TT 子集）',
     const text = await firstCallText_ACU('arc-architect');
     expect(text).toContain('这是全部已启用世界书条目的目录，不是命中清单');
     expect(text).toContain('$WORLDBOOK:设定集:7');
-    // 目录与浏览说明都不注入全文：读取仍走 read 门禁预算。
     expect(text).not.toContain('黑色晶屑是禁区核心的碎片。');
   });
 });

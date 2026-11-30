@@ -1,10 +1,3 @@
-/**
- * decision-recall-store — 「决策召回」页的状态：设置读写、模型列表、测试召回。
- *
- * 设置权威源是 settings_ACU.decisionRecallSettings。总开关在仪表盘进阶开关里（setDecisionRecallEnabled_ACU），
- * 这一页只选用法：「单独召回」时剧情推进暂停，「替换剧情推进的任务」时剧情推进照常运行；
- * 是否真的替换由剧情推进页的「由决策召回执行 recall 任务」开关决定（replacePlotRecallTasks，也存在这里）。
- */
 import { defineStore } from 'pinia';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
@@ -32,12 +25,9 @@ import { AIHUBMIX_DECISION_MODELS_ACU } from '../../shared/decision-recall-defau
 import { logError_ACU } from '../../shared/utils';
 import { useToastStore } from './toast-store';
 
-/** 当前剧情推进预设里能交给决策召回的任务（给用户看替换会落在哪些任务上）。 */
 export interface DecisionRecallPlotTaskStatus_ACU {
   plotEnabled: boolean;
-  /** 启用的任务数（停用的不算）。 */
   taskCount: number;
-  /** 自动匹配到的任务名：启用了多个任务的预设里标签恰好是 recall 的启用任务；只启用一个任务时为空。 */
   matchedTaskNames: string[];
 }
 
@@ -67,7 +57,6 @@ function readSettings_ACU(): DecisionRecallSettings_ACU {
   return normalizeDecisionRecallSettings_ACU(settings_ACU?.decisionRecallSettings);
 }
 
-/** 保存失败时撤销到修改前的设置并提示。 */
 function persistOrRollback_ACU(snapshot: unknown, rollback?: () => void): boolean {
   const result = saveSettings_ACU();
   if (!result || result.saved !== false) return true;
@@ -77,14 +66,12 @@ function persistOrRollback_ACU(snapshot: unknown, rollback?: () => void): boolea
   return false;
 }
 
-/** 测试结果的可读文本：摘要一行，然后列出带上的纪要（固定 / 分数），再列分数最高的几条落选纪要。 */
 export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResult_ACU): string {
   if (result.status !== 'ok') return describeDecisionRecallResult_ACU(result).replace(/^\[决策召回\] /, '');
   const lines: string[] = [];
   const source = result.candidateSource === 'crossfire_index' ? '交火筛过的纪要索引' : '全部纪要';
   const runs = result.judgeRuns > 1 ? `，每组判定 ${result.judgeRuns} 次取平均（失败 ${result.failedRunCount} 次）` : '';
   lines.push(`候选 ${result.candidateCount} 条（来自${source}），分 ${result.batchCount} 组打分${runs}，失败 ${result.failedBatchCount} 组。`);
-  // 打过分才读世界书：纪要不多、全部带上时不提
   if (result.batchCount > 0) {
     lines.push(result.worldbookChars > 0
       ? `打分时附带世界书 ${result.worldbookChars} 字。`
@@ -123,13 +110,9 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
   }),
   getters: {
     endpoint: state => resolveDecisionRecallEndpoint_ACU(state.settings),
-    /** 「单独召回」生效中：剧情推进暂停。 */
     standaloneActive: state => state.settings.enabled && state.settings.mode === 'standalone',
-    /** 「替换剧情推进的任务」用法生效中：剧情推进照常运行，剧情推进页显示替换开关。 */
     taskModeActive: state => state.settings.enabled && state.settings.mode === 'plot_task',
-    /** 剧情推进页的替换开关也开着：标签只有 recall 的任务改由决策召回执行。 */
     replacingPlotTasks: state => state.settings.enabled && state.settings.mode === 'plot_task' && state.settings.replacePlotRecallTasks,
-    /** 替换会不会生效、落在哪些任务上（决策召回页与剧情推进页共用）。 */
     replaceStatus(state): { kind: 'success' | 'info' | 'warning'; text: string } {
       const status = state.plotTaskStatus;
       if (!status.plotEnabled) return { kind: 'warning', text: '剧情推进当前关着：在仪表盘打开剧情推进后才会替换。' };
@@ -152,7 +135,6 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       this.settings = readSettings_ACU();
       this.plotTaskStatus = readPlotTaskStatus_ACU();
     },
-    /** 规整后写回并保存；返回是否保存成功。 */
     patch(patch: Partial<Record<keyof DecisionRecallSettings_ACU, unknown>>): boolean {
       const snapshot = settings_ACU.decisionRecallSettings;
       const next = normalizeDecisionRecallSettings_ACU({ ...this.settings, ...patch });
@@ -161,7 +143,6 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       this.refreshFromSettings();
       return saved;
     },
-    /** OpenRouter 的决策模型列表（公开接口）；硅基流动与 AIHubMix 用内置列表。 */
     async loadModels(): Promise<void> {
       if (this.settings.provider !== 'openrouter' || this.modelsLoading) return;
       this.modelsLoading = true;
@@ -177,7 +158,6 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     setTestInput(value: string): void {
       this.testInput = String(value ?? '');
     },
-    /** 用测试输入和当前聊天的前文跑一次完整选取，只显示结果，不写进聊天。 */
     async runTest(): Promise<void> {
       if (this.testBusy) return;
       const userInput = this.testInput.trim();

@@ -1,13 +1,3 @@
-/**
- * useDormantData — 休眠数据可见性与唤醒的 UI 编排。
- *
- * 职责：为 DormantDataPanel 提供休眠表/休眠列清单状态、刷新与唤醒动作。
- * 清单读取直连 dormant-data-service（presentation-v2 约定：composable 直连 service）；
- * 唤醒动作走 dialogStore.confirm 二次确认 → 服务调用 → toast 反馈 → 重新拉取清单。
- *
- * 错误语义：清单读取失败进入 error 态（区分「无休眠数据」与「历史读不出」）；
- * 唤醒失败 toast 透传服务层错误，不改任何本地状态。
- */
 import { computed, ref } from 'vue';
 import {
   type DormantColumnEntry_ACU,
@@ -29,11 +19,8 @@ export function useDormantData() {
 
   const dormantTables = ref<DormantTableEntry_ACU[]>([]);
   const dormantColumns = ref<DormantColumnEntry_ACU[]>([]);
-  /** S3-3 休眠完整性问题（孤儿表等）；审计失败时置空——派生失败已由 listError 呈现，不重复报。 */
   const integrityIssues = ref<DormantIntegrityIssue_ACU[]>([]);
-  /** 清单读取错误（null 表示读取成功）；表/列两个来源任一失败都会填充。 */
   const listError = ref<string | null>(null);
-  /** 'refresh' | 'wake:<sheetKey>' | 'wake:<sheetKey>:<hiddenName>' | null */
   const busyAction = ref<string | null>(null);
   const loaded = ref(false);
 
@@ -66,7 +53,6 @@ export function useDormantData() {
       toast.error(entry.wakeBlockedReason || '该休眠表当前不可唤醒。');
       return false;
     }
-    // 确认框里的表 / 列属于弹出时的聊天：确认期间切了聊天就不执行（同数据管理页其它危险操作）
     const scope = captureChatActionScope_ACU();
     const confirmed = await dialogStore.confirm({
       title: '唤醒休眠表',
@@ -96,7 +82,6 @@ export function useDormantData() {
 
   async function wakeColumn(entry: DormantColumnEntry_ACU): Promise<boolean> {
     if (busyAction.value) return false;
-    // 确认框里的表 / 列属于弹出时的聊天：确认期间切了聊天就不执行（同数据管理页其它危险操作）
     const scope = captureChatActionScope_ACU();
     const confirmed = await dialogStore.confirm({
       title: '唤醒休眠列',

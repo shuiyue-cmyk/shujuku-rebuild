@@ -17,7 +17,6 @@ describe('Agent 会话日志', () => {
     logAgentSession_ACU({ kind: 'main_action', title: '迭代 1 · 派工 2 项' });
     beginAgentSessionRun_ACU('第 1 阶段 · 第 2/6 轮', '推进');
 
-    // 会话流是滚动累积的：自动续写每轮开新运行，清空会让界面每轮塌缩重来。
     const entries = readAgentSessionLog_ACU();
     expect(entries).toHaveLength(3);
     expect(entries[0]).toMatchObject({ kind: 'run_started', title: '第 1 阶段 · 第 1/6 轮' });

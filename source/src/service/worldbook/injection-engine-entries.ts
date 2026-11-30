@@ -1,7 +1,3 @@
-/**
- * service/worldbook/injection-engine-entries.ts — 大纲表、总结表、重要人物表注入
- * 从 injection-engine.ts 拆出
- */
 import {
   getCurrentWorldbookConfig_ACU
 } from '../settings/settings-readers';
@@ -54,7 +50,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
       return raw.split(/[,，]/).map(k => k.trim()).filter(Boolean);
   }
 
-  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null) {
     if (!isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -62,7 +58,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         return;
     }
 
-    // [修改] 0TK 只控制 OutlineTable 条目；交火模式可独立运行，但不能接管"纪要索引"条目的 enabled 状态。
     const worldbookConfig = getCurrentWorldbookConfig_ACU();
     const zeroTkOccupyMode = worldbookConfig?.zeroTkOccupyMode === true;
     const summaryVectorIndexModeEnabled = worldbookConfig?.summaryVectorIndexModeEnabled === true;
@@ -70,11 +65,9 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     const summaryIndexEntryEnabled = !zeroTkOccupyMode;
 
     const IMPORT_PREFIX = getImportBatchPrefix_ACU();
-    // [修改] 加入隔离标识前缀
     const isoPrefix = getIsolationPrefix_ACU();
     const baseComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-OutlineTable` : 'TavernDB-ACU-OutlineTable';
     const OUTLINE_COMMENT = isoPrefix + baseComment;
-    // 只认当前隔离环境自己的纪要索引（与自定义导出创建时同名），不碰别的环境或外部导入的条目。
     const SUMMARY_INDEX_COMMENT = `${isoPrefix}TavernDB-ACU-CustomExport-纪要索引`;
 
     try {
@@ -82,14 +75,11 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
         const existingEntry = allEntries.find(e => e.comment === OUTLINE_COMMENT);
 
-        // If no outline table data, delete the entry if it exists
         if (!outlineTable || outlineTable.content.length < 2) {
             if (existingEntry) {
                 await deleteLorebookEntries_ACU(primaryLorebookName, [existingEntry.uid]);
                 logDebug_ACU('Deleted outline table entry as there is no data.');
             }
-            // [修复] 即使没有outlineTable数据，也要同步更新"纪要索引"条目的enabled状态。
-            // 0TK 持续控制该条目是否启用；交火模式不应把它重新打开。
             try {
                 const existingIndexEntry = allEntries.find(e => e.comment === SUMMARY_INDEX_COMMENT);
                 if (existingIndexEntry) {
@@ -107,7 +97,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
             return;
         }
 
-        // Format the entire table as markdown
         const { headers, rows } = projectWorldbookTable_ACU(outlineTable);
         let content = `# ${outlineTable.name}\n\n`;
         if (headers.length > 0) {
@@ -153,7 +142,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
                 keys: [OUTLINE_COMMENT + '-Key'],
                 enabled: outlineEntryEnabled,
                 type: 'constant',
-                // [优化] order(插入深度) 避免与任何现有条目重复
                 order: allocOrder_ACU(usedOrders, outlineFixedPlacement.order, 1, 99999),
                 prevent_recursion: true,
             }, outlineFixedPlacement);
@@ -161,8 +149,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
             logDebug_ACU(`Outline table lorebook entry not found. Created a new one. enabled=${outlineEntryEnabled} (0TK占用模式=${zeroTkOccupyMode})`);
         }
 
-        // [新增] 同步更新"纪要索引"条目的enabled状态。
-        // 0TK 持续控制该条目是否启用；交火模式不应把它重新打开。
         try {
             const existingIndexEntry = allEntries.find(e => e.comment === SUMMARY_INDEX_COMMENT);
             if (existingIndexEntry) {
@@ -182,7 +168,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     }
   }
 
-  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null) {
     if (!isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -191,25 +177,21 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     }
 
     const IMPORT_PREFIX = getImportBatchPrefix_ACU();
-    // [修改] 加入隔离标识前缀
     const isoPrefix = getIsolationPrefix_ACU();
     const baseSummaryPrefix = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
     const SUMMARY_ENTRY_PREFIX = isoPrefix + baseSummaryPrefix;
-    // 旧版兼容前缀也要加上隔离判断
     const baseSmallSummaryPrefix = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
     const SMALL_SUMMARY_PREFIX = isoPrefix + baseSmallSummaryPrefix;
 
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
-        // 外部导入允许多批并存；普通刷新记录旧受管条目，但必须等新条目创建成功后再删除。
         const oldManagedEntryUids = isImport
             ? []
             : allEntries
                 .filter(e => e.comment && (e.comment.startsWith(SUMMARY_ENTRY_PREFIX) || e.comment.startsWith(SMALL_SUMMARY_PREFIX)))
                 .map(e => e.uid);
 
-        // --- 1. Re-create entries from the table ---
         const projectedSummary = summaryTable?.content?.length > 0 ? projectWorldbookTable_ACU(summaryTable) : { headers: [], rows: [] };
         const summaryRows = projectedSummary.rows;
         if (summaryRows.length === 0) {
@@ -235,26 +217,22 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         }
 
         const entriesToCreate: any[] = [];
-        // [优化] 总结表"按表占深度"：所有总结行共用同一个 order(深度)，避免 N 行占 N 个深度
-        // 注意：MemoryStart / MemoryEnd 的"3深度成组"会在 updateReadableLorebookEntry_ACU 中统一对齐并保证连续
         const sharedSummaryDataOrder = allocOrder_ACU(usedOrders, summaryFixedPlacement.order, 1, 99999);
         
         summaryRows.forEach((row: any, i: number) => {
             const keywordsRaw = row[keywordColumnIndex];
-            if (!keywordsRaw) return; // Skip if no keywords
+            if (!keywordsRaw) return;
 
             const keywords = splitKeywordsByComma_ACU(keywordsRaw);
             if (keywords.length === 0) return;
 
-            // 行条目只包含行数据，不包含表头
             const content = `| ${row.join(' | ')} |\n`;
             const newEntryData = applyPlacementToEntry_ACU({
                 comment: `${SUMMARY_ENTRY_PREFIX}${i + 1}`,
                 content: content,
                 keys: keywords,
                 enabled: true,
-                type: 'keyword', // Green light entry
-                // [优化] 同表所有行条目共用同一深度
+                type: 'keyword',
                 order: sharedSummaryDataOrder,
                 prevent_recursion: true
             }, summaryFixedPlacement);
@@ -264,8 +242,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         if (entriesToCreate.length > 0) {
             await createLorebookEntries_ACU(primaryLorebookName, entriesToCreate);
             logDebug_ACU(`Successfully created ${entriesToCreate.length} new summary entries.`);
-            // [兜底] 某些实现可能会在创建时自动改写/规范化 order，导致同表行条目仍然各占一个深度。
-            // 这里在创建完成后，强制把"总结条目/小总结条目"统一回写到同一个 order。
             try {
                 const latest = await getLorebookEntries_ACU(primaryLorebookName);
                 const toFix = latest.filter(e => {
@@ -293,7 +269,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     }
   }
 
-  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null) {
     if (!isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -302,7 +278,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     }
 
     const IMPORT_PREFIX = getImportBatchPrefix_ACU();
-    // [修改] 加入隔离标识前缀
     const isoPrefix = getIsolationPrefix_ACU();
     const basePersonEntryPrefix = isImport ? `${IMPORT_PREFIX}重要人物条目` : '重要人物条目';
     const PERSON_ENTRY_PREFIX = isoPrefix + basePersonEntryPrefix;
@@ -323,14 +298,12 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
         
-        // 外部导入允许多批并存；普通刷新必须先创建成功，再删除旧受管条目。
         const oldManagedEntryUids = isImport
             ? []
             : allEntries
                 .filter(e => e.comment && (e.comment.startsWith(PERSON_ENTRY_PREFIX) || e.comment === PERSON_INDEX_COMMENT || e.comment === PERSONS_HEADER_COMMENT))
                 .map(e => e.uid);
 
-        // --- 1. 全量重建 ---
         const projectedPersons = importantPersonsTable?.content?.length > 0 ? projectWorldbookTable_ACU(importantPersonsTable) : { headers: [], rows: [] };
         const personRows = projectedPersons.rows;
         if (personRows.length === 0) {
@@ -353,7 +326,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         const personEntriesToCreate: any[] = [];
         const personNames: string[] = [];
 
-        // 2.1 准备要创建的人物条目
         const buildPersonNameKeywords_ACU = (rawName: string) => {
             const raw = String(rawName || '').trim();
             if (!raw) return [];
@@ -379,7 +351,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
             if (!personName) return;
             personNames.push(personName);
 
-            // [优化] 生成关键词：英文逗号分割为多关键词；每个关键词保留括号前的部分
             const keys = buildPersonNameKeywords_ACU(personName);
 
             const content = `| ${row.join(' | ')} |`
@@ -389,7 +360,6 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
                 keys: keys,
                 enabled: true,
                 type: 'keyword',
-                // [优化] order(插入深度) 避免与任何现有条目重复（人物条目按序分配）
                 order: null,
                 prevent_recursion: true
             }, personsEntryPlacement);
@@ -398,10 +368,8 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
 
 
 
-        // 2.1.5 创建重要人物表表头条目
         const personsHeaderContent = `# ${importantPersonsTable.name}\n\n| ${headers.join(' | ')} |\n|${headers.map(() => '---').join('|')}|`;
         const personsHeaderEntryData = applyPlacementToEntry_ACU({
-            // [修复] 外部导入时 PersonsHeader 也必须带外部导入前缀，避免被清理逻辑误删
             comment: isImport
                 ? isoPrefix + `${IMPORT_PREFIX}TavernDB-ACU-PersonsHeader`
                 : PERSONS_HEADER_COMMENT,
@@ -414,10 +382,8 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         }, personsEntryPlacement);
         personEntriesToCreate.unshift(personsHeaderEntryData);
 
-        // 2.2 准备要创建的索引条目
         let indexContent = "# 以下是之前剧情中登场过的角色\n\n";
         indexContent += `| ${headers[nameColumnIndex]} |\n|---|\n` + personNames.map(name => `| ${name} |`).join('\n');
-        // indexContent 已是纯文本，由 Wrapper 条目包裹
 
         const indexEntryData: Record<string, any> = {
             comment: PERSON_INDEX_COMMENT,
@@ -429,21 +395,16 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
             prevent_recursion: true
         };
         
-        // 3. 执行创建
-        // [优化] 重要人物表 3-depth 成组对齐：
-        // - PersonsHeader / 人物行条目 / PersonsIndex 只占用连续 3 个 order(深度)
-        // - 人物行条目共用同一个深度（不再每人占一个深度）
         const personsOrderBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, Math.max(1, personsEntryPlacement.order - 1), 1, 99999);
-        personEntriesToCreate[0].order = personsOrderBlockBase; // header
+        personEntriesToCreate[0].order = personsOrderBlockBase;
         for (let i = 1; i < personEntriesToCreate.length; i++) {
-            personEntriesToCreate[i].order = personsOrderBlockBase + 1; // all persons share
+            personEntriesToCreate[i].order = personsOrderBlockBase + 1;
         }
-        indexEntryData.order = personsOrderBlockBase + 2; // index/footer
+        indexEntryData.order = personsOrderBlockBase + 2;
         const allCreates = [...personEntriesToCreate, applyPlacementToEntry_ACU(indexEntryData, personsIndexPlacement)];
         if (allCreates.length > 0) {
             await createLorebookEntries_ACU(primaryLorebookName, allCreates);
             logDebug_ACU(`Successfully created ${allCreates.length} new person-related entries.`);
-            // [兜底] 创建完成后强制回写 order，避免创建接口自动改写导致仍然"每人一深度"
             try {
                 const latest = await getLorebookEntries_ACU(primaryLorebookName);
                 const header = latest.find(e => e.comment === personsHeaderEntryData.comment);

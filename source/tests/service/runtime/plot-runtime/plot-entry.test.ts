@@ -1,7 +1,3 @@
-/**
- * tests/service/runtime/plot-runtime/plot-entry.test.ts
- * 剧情推进入口 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings, mockLoopState, mockPlanningGuard, mockRunPlotTasks, mockLogError, mockCaptureScope, mockFlightModeActive, mockTrackAbortController, mockUntrackAbortController } = vi.hoisted(() => ({
@@ -66,7 +62,6 @@ beforeEach(() => {
   mockPlanningGuard.inProgress = false;
   mockCaptureScope.mockReturnValue({ chatId: 'chat-1', characterId: '1', isolationKey: '', reliable: true });
   mockFlightModeActive.mockReturnValue(false);
-  // 重置 __inFlight 标记
   (runOptimizationLogic_ACU as any).__inFlight = false;
   (runOptimizationLogic_ACU as any).__inFlightText = '';
 });

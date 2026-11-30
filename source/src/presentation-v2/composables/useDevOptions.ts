@@ -1,8 +1,3 @@
-/**
- * useDevOptions — 仪表盘 / 剧情推进页 / 未来开发者一级页共享的开发者选项读写入口
- *
- * `.vue` 不直接 import store；此 composable 让多页共用同一逻辑。
- */
 import { storeToRefs } from 'pinia';
 import { useDevOptionsStore } from '../stores/dev-options-store';
 import type { ExtraPromptKind_ACU, ScopeGuardTarget_ACU } from '../../service/ai/scope-guard-prompt';

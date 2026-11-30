@@ -1,17 +1,4 @@
-/**
- * useDebugPanel — Debug 日志采集与导出语义（用户确认的四条语义 + 连带缺陷）
- *
- * 覆盖：
- * ① 不点 Debug 时缓冲区只有 error（warn / debug 采集默认关）。
- * ② 点「开始 Debug」不清空缓冲区，采集前的 error 原样留着。
- * ③ 手动导出与停止自动导出都取「当时缓冲区全量」，不按 debugStartedAt 切片；
- *    meta.debugStartedAt 仍写，只作「本次采集起始」标注。
- * ④ 停止时自动导出成功后才清空缓冲区并留痕；导出失败绝不清空、如实提示手动导出（不许谎报成功）。
- * ⑤ 手动导出与停止自动导出共用同一个 payload builder（不许再复制第二份构造）。
- * ⑥ Debug 面板只动 warn 的临时来源，开发者选项的常驻来源不被开始/停止牵连。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -37,12 +24,10 @@ const {
   setDebugLogEnabled,
 } = logBuffer;
 
-/** 停止 Debug 自动导出成功后清空的 caller 标识（导出里的 clearHistory 靠它自查）。 */
 const AUTO_EXPORT_CALLER = 'debugPanel.stopDebug.autoExport';
 const BASE_MS = Date.UTC(2026, 8, 27, 12, 0, 0);
 
 const mounted: Array<{ app: App<Element>; el: HTMLElement }> = [];
-/** downloadJson 走到 a.click() 才算真交给宿主：在这里收成功落盘的导出件。 */
 const downloads: Array<{ filename: string; payload: any }> = [];
 let lastBlobJson = '';
 let downloadShouldFail = false;
@@ -73,10 +58,6 @@ function unmountAll() {
   document.body.innerHTML = '';
 }
 
-/**
- * 替掉真实下载链路（jsdom 没有 createObjectURL）：Blob 记录序列化结果，a.click() 视为交付成功。
- * failDownload=true 模拟宿主拦下下载（click 抛错），用来验证「导出失败不许洗缓冲区」。
- */
 function installDownloadHarness(options: { failDownload?: boolean } = {}) {
   downloadShouldFail = options.failDownload === true;
   (globalThis as any).Blob = class {
@@ -108,19 +89,15 @@ let errorSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   unmountAll();
-  // 开发者选项是持久化 store：先清掉别的用例留下的 devOptions，再按用例意图设值
   localStorage.clear();
   setActivePinia(createPinia());
   _resetForTesting();
-  // debugStartedAt 是面板模块私有状态：挂一次面板（未采集中会把标注复位成 0），
-  // 保证每个用例都从「没记到采集起始」开始，不吃上个用例的残留。
   const probe = mountPanel();
   if (probe.active.value) probe.toggleDebug();
   unmountAll();
   downloads.length = 0;
   lastBlobJson = '';
   installDownloadHarness();
-  // 只伪造 Date：导出是否被时间切片需要可控的时间差；定时器保持真实，避免牵连 Vue 调度。
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(BASE_MS);
   toastStore = useToastStore();
@@ -133,7 +110,6 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   unmountAll();
-  // 提示条的自动关闭定时器是真的：用例结束先清掉，避免 jsdom 拆除后回调踩空
   __resetToastStoreForTests();
 });
 
@@ -150,7 +126,6 @@ describe('语义②：开始 Debug 不清空缓冲区', () => {
     expect(isDebugLogEnabled()).toBe(true);
     expect(getLogCount()).toBe(1);
     expect(getAllLogs()[0]!.message).toContain('开 Debug 之前就报的错');
-    // 开始 Debug 不再产生清空留痕
     expect(getClearHistory_ACU()).toEqual([]);
   });
 
@@ -232,7 +207,6 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
     panel.toggleDebug();
 
     expect(downloads).toHaveLength(1);
-    // 导出件本身证明「先导出后清空」：交付那一刻缓冲区还是全量
     expect(latestDownload().payload.logs).toHaveLength(2);
     expect(getLogCount()).toBe(0);
     expect(getClearHistory_ACU().map((item) => item.caller)).toEqual([AUTO_EXPORT_CALLER]);
@@ -248,12 +222,10 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
 
     panel.toggleDebug();
 
-    // 旧实现在 catch 里走 toast.success，把失败说成成功 ⇒ 红
     expect(successSpy).not.toHaveBeenCalled();
     const notices = noticeTexts([warningSpy, errorSpy]);
     expect(notices.length).toBeGreaterThan(0);
     expect(notices.some((text) => text.includes('手动导出'))).toBe(true);
-    // 诊断数据不许被洗掉
     expect(downloads).toHaveLength(0);
     expect(getLogCount()).toBe(2);
     expect(getAllLogs().map((entry) => entry.message)).toEqual([
@@ -261,13 +233,11 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
       '[ACU] [调试] 不能被洗掉的 debug',
     ]);
     expect(getClearHistory_ACU()).toEqual([]);
-    // 采集开关照常收回
     expect(isDebugLogEnabled()).toBe(false);
     expect(panel.active.value).toBe(false);
   });
 
   it('失败提示给出的指引必须真的可走通（不能指向被守卫拒绝的按钮）', async () => {
-    // 未开启采集时，导出入口和按钮均不可用。
     installDownloadHarness({ failDownload: true });
     const panel = mountPanel();
     panel.toggleDebug();
@@ -279,7 +249,6 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
     expect(guidance).toBeDefined();
     expect(guidance, '提示必须告知先重新开启采集，否则导出按钮是禁用的').toContain('开始 Debug');
 
-    // 按提示执行：重新开启（新语义不清空）→ 手动导出 → 必须真的拿到含旧 error 的文件
     installDownloadHarness({});
     warningSpy.mockClear();
     panel.toggleDebug();
@@ -301,7 +270,6 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
 
     const text = successSpy.mock.calls.map((call: any[]) => String(call[0])).join('\n');
     expect(text).toContain('交给浏览器下载');
-    // 不允许出现"导出成功/已保存"这类声称落盘的措辞
     expect(text).not.toMatch(/导出成功|已保存/);
   });
 
@@ -350,7 +318,6 @@ describe('语义①＋连带缺陷：warn 采集两个来源取或', () => {
     panel.toggleDebug();
 
     expect(isWarnLogEnabled()).toBe(true);
-    // 改任一 dev 选项 + refresh 会按持久化值回写常驻来源，不能把已开的常驻采集关掉
     devOptions.setPlotAdvanced(true);
     devOptions.refresh();
     expect(isWarnLogEnabled()).toBe(true);
@@ -374,7 +341,6 @@ describe('语义①＋连带缺陷：warn 采集两个来源取或', () => {
 
     panel.toggleDebug();
     expect(isWarnLogEnabled()).toBe(false);
-    // 自动导出成功 ⇒ 缓冲区已清空；此后 warn 不再被采，只有 error 留得下来
     expect(getLogCount()).toBe(0);
     pushLog('warn', ['[ACU]', '[SQL] 停止后不该再采']);
     pushLog('error', ['[ACU]', '[导入] 停止后的 error']);
@@ -408,7 +374,6 @@ describe('语义⑤：两份导出共用同一个 payload builder（P1 脱敏不
       pushLog('error', ['[ACU]', '[导入] 采集前的 error']);
       const panel = mountPanel();
       panel.toggleDebug();
-      // 直接从共享 builder 取一份基线：两条导出路径的产物必须与它逐字相同
       const expected = JSON.parse(JSON.stringify(buildDebugExportPayload_ACU(getAllLogs())));
 
       panel.exportDebugData();
@@ -464,10 +429,8 @@ describe('语义⑤：两份导出共用同一个 payload builder（P1 脱敏不
     );
     const count = (needle: string) => source.split(needle).length - 1;
 
-    // 唯一的 builder 定义 + 两个调用点（手动导出 / 停止自动导出）
     expect(count('function buildDebugExportPayload_ACU(')).toBe(1);
     expect(count('buildDebugExportPayload_ACU(')).toBe(3);
-    // 复制代码的标志物：这些构造片段各自只允许出现在 builder 里
     expect(count('settingsSnapshot = maskSensitiveFields(')).toBe(1);
     expect(count("plugin: 'UnbirthDB'")).toBe(1);
     expect(count('clearHistory: getClearHistory_ACU()')).toBe(1);
@@ -476,11 +439,6 @@ describe('语义⑤：两份导出共用同一个 payload builder（P1 脱敏不
   });
 });
 
-/**
- * T4 版本显式打标：meta 必须同时给出扩展版本与宿主版本（报障时不再混淆“该升宿主还是升插件”）。
- * 宿主版本来自启动时 readAcuTauriVersion 的运行时缓存（globalThis），读不到写 'unavailable'；
- * `version` 旧键保留兼容，`extensionVersion` 为显式新键。
- */
 describe('meta 版本打标', () => {
   it('meta 显式区分扩展版本与宿主版本', () => {
     (globalThis as any).__ACU_TAURI_VERSION__ = '2.3.0';

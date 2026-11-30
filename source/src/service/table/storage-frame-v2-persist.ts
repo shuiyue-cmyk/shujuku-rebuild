@@ -30,8 +30,6 @@ import { isDataBearingMessage_ACU } from '../../shared/ai-floor';
 import { downgradeOtherFullCheckpoints_ACU } from './v2-full-checkpoint-downgrade';
 import { cloneChatWithTableFields_ACU } from './chat-table-field-swap';
 
-// 保存时的只读校验回放按时间预算让出主线程（大表保存不卡界面）；仍持有提交锁，
-// 只在完整 frame/entry 边界让步、不跳过严格校验，同轮 replayEvidence 照常复用。
 const PERSIST_REPLAY_YIELD_BUDGET_MS_ACU = 8;
 
 export interface TableCheckpointGenerationConfig_ACU {
@@ -64,10 +62,6 @@ export interface ReplaceExistingIncrementalOptions_ACU {
 export interface PersistTableMutationV2Options_ACU {
   targetMessageIndex?: number;
   source: TableMutationSourceV2_ACU;
-  /**
-   * 调用方声明的事务后数据。持久化层不再做 replay-vs-afterData 相等性阻断；
-   * 数据正确性由来源链路保证，本层只校验输入合法性、操作可应用性与原子保存。
-   */
   afterData: TableDataObject_ACU;
   operations?: TableMutationOperationV2_ACU[];
   filledSheetKeys?: string[];
@@ -79,23 +73,15 @@ export interface PersistTableMutationV2Options_ACU {
   forceCheckpoint?: boolean;
   checkpointReason?: TableCheckpointV2_ACU['reason'];
   manualRefillProgress?: ManualRefillProgressV2_ACU;
-  /**
-   * 导入恢复声明的数据覆盖楼层；只在本次写入产出 full checkpoint 时落到
-   * checkpoint.restoreUpToAiFloor（见该字段注释）。其他写入路径不传。
-   */
   restoreUpToAiFloor?: number;
   isolationKey?: string;
   baseRevision?: string | null;
   parentRevision?: string | null;
   writeSet?: TableMutationWriteSetV2_ACU;
   revisionWriteSet?: TableMutationWriteSetV2_ACU;
-  /** 在追加本次 entry 前，裁剪指定消息与表的历史手动填表增量。 */
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
-  /** 调用方已处于 transactionContext.runCommit 临界区内时使用，避免嵌套 commit 锁。 */
   assumeCommitLock?: boolean;
-  /** 对破坏性复合写入要求宿主真实保存；默认保持历史宽松保存语义。 */
   strictSave?: boolean;
-  /** manual catch-up provisional bridge run 的 runId；传入时按 bridge 准入规则校验写入。 */
   manualCatchUpRunId?: string;
   performanceRunId?: string;
   performanceParentSpanId?: string;
@@ -108,11 +94,6 @@ export interface PersistTableMutationLogBatchTargetV2_ACU {
   changedSheetKeys: string[];
 }
 
-/**
- * 多消息层 V2 增量提交。所有 target 都在内存 clone 中构造，
- * 确认后一次性写回消息对象并调用严格宿主保存。
- * afterData 正确性由来源链路保证，本层不做 candidate replay 与 afterData 的相等性阻断。
- */
 export interface PersistTableMutationLogBatchV2Options_ACU {
   source: TableMutationSourceV2_ACU;
   afterData: TableDataObject_ACU;
@@ -122,7 +103,6 @@ export interface PersistTableMutationLogBatchV2Options_ACU {
   batchId?: string;
   revisionWriteSet?: TableMutationWriteSetV2_ACU;
   transactionContext?: Pick<TableWriteTransactionContext_ACU, 'runCommit' | 'baseRevision' | 'writeSet' | 'assertFresh'>;
-  /** 调用方已处于 transactionContext.runCommit 临界区内时使用。 */
   assumeCommitLock?: boolean;
 }
 
@@ -136,38 +116,28 @@ export interface PersistTableSheetCheckpointV2Options_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   isolationKey?: string;
   baseRevision?: string | null;
-  /** 调用方已处于 transactionContext.runCommit 临界区内时使用，避免嵌套 commit 锁。 */
   assumeCommitLock?: boolean;
   transactionContext?: Pick<TableWriteTransactionContext_ACU, 'runCommit' | 'baseRevision' | 'writeSet' | 'assertFresh'>;
 }
 
 export interface CommitCurrentFloorTemplateChangesOptions_ACU {
-  /** 未指定时选择当前聊天末尾的最新 AI 楼层。 */
   targetMessageIndex?: number;
   isolationKey?: string;
   sheetChanges: TemplateSheetChange_ACU[];
-  /** 在本次模板提交中从全聊天历史精确硬删除的 Sheet。 */
   deletedSheetKeys?: string[];
   guideData: Record<string, any>;
-  /** 同步当前聊天模板 scope；由 guide setter 生成一致的 chat_override 快照。 */
   syncTemplateScope?: boolean;
   templateSource?: any;
   presetName?: string;
-  /**
-   * 休眠溯源：本次提交中被 hide 的表在休眠前所属的活跃预设名。
-   * 写入各 hide checkpoint 的可选 hideSourcePresetName 字段，供休眠清单展示「来源模板」。
-   */
   hideSourcePresetName?: string;
   source?: string;
   reason?: string;
-  /** Correlates one template reconciliation across planning and atomic persistence logs. */
   requestId?: string;
   createdAt?: number;
   baseRevision?: string | null;
   expectedChatIdentity?: string;
   expectedFirstMessage?: unknown;
   signal?: AbortSignal;
-  /** native 只校验 canonical JSON；sqlite 额外执行 DDL 与 strict hydrate 门禁。 */
   storageMode?: StorageMode;
 }
 
@@ -196,22 +166,10 @@ export interface CommitCurrentFloorTemplateScopeOnlyOptions_ACU {
   expectedChatIdentity?: string;
   expectedFirstMessage?: unknown;
   signal?: AbortSignal;
-  /** 调用方读取基线之前取的版本号；期间有其他写入时以 stale_revision_conflict 拒绝提交。 */
   baseRevision?: string | null;
-  /**
-   * pristine 会话（无任何实质表格数据）专用：允许 baseline 与 candidate 的持久化投影不一致。
-   * 语义是「该会话尚无数据帧，模板结构只需落到聊天级配置层」，
-   * 因此不要求投影匹配，但仍然不写任何 storage frame。
-   * 调用方必须先用 resolveTemplateSwitchMode_ACU 确认为 pristine 才可传 true。
-   */
   pristineOverride?: boolean;
 }
 
-/**
- * 模板提交期间宿主可能切换聊天（宿主复用同一个 chat 数组，旧引用会指向新聊天的楼层）。
- * 只需在「事务开始」与「每次 await 之后、写入聊天或聊天级配置之前」各核对一次；
- * 两次核对之间全是同步计算时不必重复。
- */
 function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown; signal?: AbortSignal }): void {
   if (options.signal?.aborted) throw new Error('模板提交已取消。');
   const activeChat = getChatArray_ACU();
@@ -224,10 +182,6 @@ function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: {
   }
 }
 
-/**
- * 回滚前判断：失败时是否仍在原聊天。已切到别的聊天时，旧聊天的改动只在内存里、盘上没动，
- * 聊天级配置的写入口按「当前聊天」落位——此时回写会把旧聊天的模板配置写进新聊天，必须跳过。
- */
 function templateCommitChatStillCurrent_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown }): boolean {
   try {
     assertTemplateCommitChatContext_ACU(expectedChat, { expectedChatIdentity: options.expectedChatIdentity, expectedFirstMessage: options.expectedFirstMessage });
@@ -317,8 +271,6 @@ function normalizePositiveIntegerSetting_ACU(value: unknown, fallback: number): 
 }
 
 export function resolveCheckpointGenerationConfig_ACU(): TableCheckpointGenerationConfig_ACU {
-  // 单一保留边界 checkpoint 策略下，运行期 full checkpoint 不再由用户阈值触发。
-  // 这里保留 status shape 给旧调用方读取日志统计，但这些值不再参与写入判定。
   const maxOperationKbAfterCheckpoint = Number.MAX_SAFE_INTEGER;
   const cumulativeOperationRatioPercent = 100;
   const singleOperationRatioPercent = 100;
@@ -451,7 +403,6 @@ function buildReplacementPurgedIsolatedDataOverrides_ACU(
   return overrides;
 }
 
-/** 构造 replacement 落盘前的只读候选聊天，供写前门闸与追平预检复用。 */
 export function buildReplacementPurgedCandidateChat_ACU(
   chat: any[],
   isolationKey: string,
@@ -477,13 +428,6 @@ function countAiFloor_ACU(chat: any[], messageIndex: number): number {
   return count;
 }
 
-/**
- * Checkpoint 导入恢复声明的数据覆盖楼层归一化。
- *
- * 只接受正整数且不得超过本次 checkpoint 所在楼层的真实 AI 楼层——声明「覆盖到未来楼层」
- * 会把追平前沿推到不存在的位置，必须按该帧楼层夹取。返回值 undefined 表示不写入该字段
- * （即保持现行行为：前沿 = 该帧楼层）。
- */
 function normalizeRestoreUpToAiFloor_ACU(value: unknown, messageAiFloor: number): number | undefined {
   const floor = Number(value);
   if (!Number.isInteger(floor) || floor <= 0) return undefined;
@@ -491,12 +435,6 @@ function normalizeRestoreUpToAiFloor_ACU(value: unknown, messageAiFloor: number)
   return Math.min(floor, boundedMessageFloor);
 }
 
-/**
- * 判断目标楼层及之前是否存在可作为回放锚点的 full checkpoint。
- *
- * 缺少锚点时本次写入会被 persist 层视为初始 full checkpoint，
- * 调用方必须只提交 afterData 快照、不得附带 operations。
- */
 export function hasAnyV2Checkpoint_ACU(chat: any[], isolationKey: string, maxMessageIndex = chat.length - 1): boolean {
   const hasFullCheckpoint = chat.slice(0, Math.max(0, maxMessageIndex + 1)).some(message => {
     const tagData = readIsolatedTagData_ACU(message, isolationKey);
@@ -521,22 +459,12 @@ function projectReplayComparableData_ACU(data: TableDataObject_ACU): TableDataOb
   return projected;
 }
 
-/**
- * 取 Sheet 表头行（content[0]）并做最小归一：null 统一为空串。
- * 不做别名改写或 trim——任何未归一化的真实差异都应 fail-closed 拒绝降级。
- */
 function projectSheetHeaderCells_ACU(sheet: Sheet_ACU): string[] {
   const content = sheet.content;
   if (!Array.isArray(content) || !Array.isArray(content[0])) return [];
   return content[0].map(cell => (cell === null ? '' : String(cell)));
 }
 
-/**
- * 提取 DDL 的物理列身份，排除显示层注释与 DDL 原文。
- * 只比较 sqlName/类型/主键/NOT NULL/默认值——「只改显示表头同步 DDL 注释」
- * 不构成结构差异，不得触发降级阻断。
- * DDL 缺失或空时返回空数组；两侧 DDL 存在性不同即视为结构差异。
- */
 function projectSheetDDLIdentity_ACU(ddl: unknown): Array<{
   sqlName: string;
   declaredType: string | null;
@@ -557,23 +485,6 @@ function projectSheetDDLIdentity_ACU(ddl: unknown): Array<{
   }));
 }
 
-/**
- * Header-only 回放比较专用结构投影（P0 修复核心）。
- *
- * template_only_root 降级前，候选回放（模板临时基线）与原 checkpoint 比较的是
- * 「表结构」而非「全部持久化字段」：checkpoint 携带旧模板的 updateConfig、
- * exportConfig、sourceData.note 等非结构配置，模板基线携带当前配置，全量指纹
- * 比较必然把「仅改配置」误报为结构不一致。
- *
- * 本投影只保留影响表集合与作用域的结构字段：
- * - mate 仅保留 type/version（格式标识，排除注入配置与 UI sentinel）
- * - 每张表保留 uid/name/orderNo（身份、显示名、顺序）
- * - content[0] 完整表头行（row_id 位置与列顺序）
- * - DDL 物理列身份（见 projectSheetDDLIdentity_ACU）
- *
- * 任何真实结构变化（表增删、表头改名、列增删/位移、row_id 变化、DDL 物理列
- * 变化）都会改变指纹，维持 fail-closed。
- */
 function projectHeaderOnlyReplayComparableData_ACU(data: TableDataObject_ACU): TableDataObject_ACU {
   const projected: Record<string, unknown> = {};
   const mate = (data as Record<string, any>).mate;
@@ -594,10 +505,6 @@ function projectHeaderOnlyReplayComparableData_ACU(data: TableDataObject_ACU): T
   return projected as TableDataObject_ACU;
 }
 
-/**
- * 结构差异诊断：与 projectHeaderOnlyReplayComparableData_ACU 的投影字段一一对应，
- * 保证「指纹不等 ⇒ 本函数至少返回一条差异」。
- */
 function diffHeaderOnlyReplayStructures_ACU(
   checkpointData: TableDataObject_ACU,
   replayData: TableDataObject_ACU,
@@ -693,16 +600,6 @@ async function validateTemporaryBaselineUpgradeCandidate_ACU(
     || await validateReplay('suffix', {});
 }
 
-/**
- * 普通增量追加后的写时严格探针：候选 chat（含本次 entry）在目标楼层边界必须能被严格回放。
- *
- * 追加 entry 的写入方以「写入时基底」（live runtime / 上一批结果）生成 operations，而
- * 回放把它们叠加在「≤ 目标楼层的历史」之上；两者不一致时（典型：追平以 live 快照为
- * prompt 基底却写到早期楼层），INSERT 会在回放里撞 UNIQUE、UPDATE 会落到不存在的行。
- * 这样的 entry 一旦落盘，之后所有加载都只能走兼容宽容回放，全部写路径被门闸拒绝。
- * 因此必须在落盘前用 compatibilityMode:'disabled' 探针拦截：回放抛错即拒绝本次写入。
- * 返回 null 的回放（无 full 根）不在本探针职责内——该形态由 temporaryBaselineUpgrade 路径覆盖。
- */
 async function validateAppendedOperationsReplayCandidate_ACU(
   candidateChat: any[],
   isolationKey: string,
@@ -722,9 +619,6 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   if (replay?.baseKind === 'compat_tolerant_replay') {
     return buildAppendedOperationsWriteRejectionMessage_ACU(replay.legacyToleranceDiagnosis?.strictError || '严格回放失败');
   }
-  // 写到早期楼层时，目标之后的表格帧会叠加在新 entry 之上；只校验到目标楼层，
-  // 后缀里同 row_id 的 INSERT / 依赖旧行的 UPDATE 就可能在头部回放出错，整段聊天随之进入只读兼容态。
-  // 写入前历史本就能严格回放（否则兼容只读门闸已拦下），所以后缀失败必然是本次写入造成的。
   const hasLaterFrame = candidateChat.some((message, index) => (
     index > targetMessageIndex && !!message?.TavernDB_ACU_IsolatedData?.[isolationKey]?.storageFrame
   ));
@@ -748,8 +642,6 @@ async function validateProvisionalConvergenceCandidate_ACU(
   isolationKey: string,
   targetMessageIndex: number,
 ): Promise<string | null> {
-  // 单根不变量显式守护：候选 chat 同一隔离键下至多一个 full checkpoint。
-  // convergence 只允许把临时锚点固化到既有唯一根，绝不允许候选再造出第二个基线。
   const invariantViolation = assertSingleActiveFullCheckpointV2_ACU(candidateChat, isolationKey, 'convergence_candidate');
   if (invariantViolation) return invariantViolation;
   for (const [scope, options] of [
@@ -777,13 +669,6 @@ async function validateProvisionalConvergenceCandidate_ACU(
   return null;
 }
 
-/**
- * 从当前模板重新解析 header-only snapshot，并校验与 replay 当时记录一致。
- *
- * 锚点数据不随 compatibilityRepairs 持久化（replay 只记录了 templateFingerprint），
- * 因此收敛侧必须重新解析模板；用指纹校验可防止模板在两次解析之间被改，
- * 不一致即 fail-closed，绝不基于不可信的模板数据写锚点。
- */
 function resolveConvergenceAnchorSheetData_ACU(
   chat: any[],
   isolationKey: string,
@@ -809,15 +694,6 @@ function resolveConvergenceAnchorSheetData_ACU(
   return { bySheetKey };
 }
 
-/**
- * 把 per-sheet 锚点写入目标帧的 perSheetCheckpoints（untimed）。
- *
- * - timeline 取 untimed（undefined）：回放循环在帧开头对 untimed checkpoint
- *   整表写入 state，无需引入 introduction/rebase 等时序标记；锚点落在 full
- *   根帧时在 state 初始化后立即生效（storage-frame-v2-replay.ts:1349）。
- * - 目标帧若已有同表 log entry，按 logEntryConflictsWithSheetCheckpoint_ACU 语义拒绝
- *   （对齐 persistTableSheetCheckpointV2Core_ACU 的冲突守卫），不新造规则。
- */
 function writeSheetAnchorCheckpointsToFrame_ACU(
   frame: TableStorageFrameV2_ACU,
   bySheetKey: Map<string, Sheet_ACU>,
@@ -898,16 +774,6 @@ export function getLatestTableStorageHeadRevisionV2_ACU(chat: any[] | null | und
 }
 
 
-/**
- * 按楼层正序收集同一隔离键下全部 full checkpoint 的 message index。
- *
- * 同一隔离键下同一时刻只能存在一个 full checkpoint（见 persistTableMutationLogV2Core_ACU
- * 的不变量注释）：回放只认最后一个 full checkpoint，多出来的基线会让它之前的
- * 所有增量失效。本原语用于显式计数与断言该不变量，供 convergence / recovery / compaction
- * 等写入路径共用，避免各路径各自重复扫描。
- *
- * @param maxMessageIndex 只统计该楼层及之前；缺省为聊天末尾。
- */
 export function collectV2FullCheckpointIndices_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,
@@ -927,12 +793,6 @@ export function collectV2FullCheckpointIndices_ACU(
   return indices;
 }
 
-/**
- * 断言同一隔离键下至多存在一个 full checkpoint（单根不变量）。
- *
- * 违反时返回带全部索引与各自 reason 的失败信息，便于事故复盘直接定位是哪些
- * 楼层、以什么理由写了多余基线；命中不变量时返回 null。
- */
 export function assertSingleActiveFullCheckpointV2_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,
@@ -948,17 +808,6 @@ export function assertSingleActiveFullCheckpointV2_ACU(
   return `V2 ${context} 违反单根不变量：同一隔离键下存在 ${indices.length} 个 full checkpoint（${detail}），回放只认最后一个，多余基线会使之前增量失效。`;
 }
 
-/**
- * 初始化（reason:'init'）full checkpoint 的统一写入口。
- *
- * 之前 template-state-reset 在调用方手工拼装 storageFrame 直接赋给消息，
- * frame 协议散落且没有单根断言。此入口把「frame 拼装 + 单根不变量校验」收敛到
- * persist 层：写入后若同一隔离键下存在多个 full checkpoint，立即抛错（调用方
- * 的事务快照回滚会撤销本次赋值），不允许半写状态落盘。
- *
- * 注意：只负责写 frame，不改 TavernDB_ACU_Identity、不保存聊天——这些仍由
- * 调用方在其事务语义内完成。目标楼同一消息上其他隔离键的数据原样保留。
- */
 export function writeInitFullCheckpointFrameV2_ACU(options: {
   chat: any[];
   targetIndex: number;
@@ -973,9 +822,6 @@ export function writeInitFullCheckpointFrameV2_ACU(options: {
   if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'init') {
     throw new Error(`初始化 checkpoint 写入口只接受 reason:'init' 的 full checkpoint（收到 kind=${checkpoint?.kind}, reason=${(checkpoint as any)?.reason}）。`);
   }
-  // 目标楼容器可能是遗留字符串形态——裸展开会产出 {0:'{',1:'"',…} 字符下标
-  // 垃圾键并丢失其他隔离键数据；先经 repo 层解析规范化为对象容器，再换字段写入
-  // （契约见上：「目标楼同一消息上其他隔离键的数据原样保留」）。
   const targetContainer = ensureWritableIsolatedDataContainer_ACU(target);
   target.TavernDB_ACU_IsolatedData = {
     ...targetContainer,
@@ -1007,31 +853,10 @@ function findLatestReplayRootMessageIndex_ACU(
   return fullCheckpoint?.index ?? null;
 }
 
-/**
- * 统一「bounded 与 unbounded」两种视角的写目标回放根准入检查。
- *
- * 背景：persist 层在 `persistTableMutationLogV2Core_ACU`（1908）与 sheet checkpoint
- * 路径（2702）对「写目标早于最新 full checkpoint」fail-fast，但该检查发生在 AI 调用
- * 之后——AI 已消耗 token 才在写入阶段暴露。本函数把同一判定前移到编排层：任何写目标
- * 早于回放根（最新 full checkpoint）的 bucket，在发起 AI 请求前就必须被阻止。
- *
- * 视角说明：
- * - bounded（目标楼层及之前是否存在 anchor）：`hasAnyV2Checkpoint_ACU(chat, key, maxMessageIndex)`
- *   只能回答「有没有」，无法区分「目标自身就是根」与「目标早于根」——对目标=根放行、
- *   对目标<根阻止，必须看 unbounded 的 `findLatestFullCheckpoint_ACU` 才能区分。
- * - unbounded：`findLatestFullCheckpoint_ACU` 给出全局最新 full checkpoint 楼层。
- *
- * 例外：provisional bridge run（manual catch-up 追平场景，写目标可合法早于原 full 根，
- * 见 persist 层 2293-2295 的 bridge 写入准入）——`manualCatchUpRunId` 匹配 active bridge
- * 时放行，避免把 bridge 的合法前移写误判为拓扑越界。
- *
- * @returns 可放行时返回 `{ allow: true }`；否则返回 `{ allow: false, reason, targetMessageIndex, latestFullCheckpointIndex }`
- */
 export function assertWriteTargetNotBeforeReplayRoot_ACU(options: {
   chat: any[];
   isolationKey: string;
   targetMessageIndex: number;
-  /** manual catch-up provisional bridge run 的 runId；匹配 active bridge 时放行。 */
   manualCatchUpRunId?: string;
 }): { allow: true; reason?: never } | { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number } {
   const { chat, isolationKey, targetMessageIndex, manualCatchUpRunId } = options;
@@ -1040,7 +865,6 @@ export function assertWriteTargetNotBeforeReplayRoot_ACU(options: {
   const latestRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
   if (latestRootIndex === null) return { allow: true };
   if (targetMessageIndex >= latestRootIndex) return { allow: true };
-  // provisional bridge 例外：active bridge 且 runId 匹配 → 放行
   if (manualCatchUpRunId && readActiveProvisionalBridge_ACU(chat, isolationKey)?.runId === manualCatchUpRunId) {
     return { allow: true };
   }
@@ -1131,7 +955,6 @@ function collectScopedAfterDataSheetKeys_ACU(options: PersistTableMutationV2Opti
       case 'sql_batch':
       case 'table_edit_dsl':
       default:
-        // 未知 operation 不能因“碰巧带 sheetKey”就被推断为单表语义。
         return null;
     }
   }
@@ -1220,11 +1043,6 @@ type TemplateCommitStorageState_ACU =
     details: string[];
   };
 
-/**
- * 判定单个 Sheet 是否为 header-only（最多表头行，不含数据行）。
- * 与 chat-service 的 isSafeHeaderOnlyResetCheckpoint_ACU 等价判定保持一致，
- * 但这里以 isObjectRecord_ACU 先做结构保护，避免畸形结构被误判为 header-only。
- */
 function sheetIsHeaderOnly_ACU(sheet: unknown): boolean {
   if (!isObjectRecord_ACU(sheet)) return false;
   const content = (sheet as { content?: unknown }).content;
@@ -1232,26 +1050,13 @@ function sheetIsHeaderOnly_ACU(sheet: unknown): boolean {
   return content.length <= 1;
 }
 
-/**
- * 判定 frame 是否携带「真实后缀 replay artifact」。
- *
- * 「真实后缀」= 不属于该 frame 自身 checkpoint 的 replay 证据：
- * - per-sheet checkpoint 带 timeline → 后续补挂的收敛锚点/rebase
- * - per-sheet checkpoint / headRevision 但该 frame 无自有 full checkpoint → 悬空 artifact
- * - intrinsic（随自有 full checkpoint 一起写入、无 timeline 的 per-sheet；
- *   自有 full checkpoint 下的 headRevision）→ 不算
- *
- * 本函数是 persist 层 template_only_root 判定（条件 6/7）与 chat-service 追平
- * preflight（hasV2ReplayArtifact_ACU）的**唯一**判定来源。两层各自实现会漂移出
- * 「persist 认为可降级、preflight 认为 blocked」的夹缝，故此处导出共用。
- */
 export function frameHasSuffixReplayArtifact_ACU(frame: TableStorageFrameV2_ACU): boolean {
   if ((frame.logEntries || []).length > 0) return true;
   if (frame.manualRefillProgress !== undefined) return true;
   const hasOwnFullCheckpoint = frame.checkpoint?.kind === 'full';
   for (const checkpoint of Object.values(frame.perSheetCheckpoints || {})) {
-    if (!hasOwnFullCheckpoint) return true; // 无根却有单表锚点 = 悬空 artifact
-    if ((checkpoint as TableSheetCheckpointV2_ACU)?.timeline !== undefined) return true; // 补挂 = 真实后缀
+    if (!hasOwnFullCheckpoint) return true;
+    if ((checkpoint as TableSheetCheckpointV2_ACU)?.timeline !== undefined) return true;
   }
   const hr = frame.headRevision;
   const hasHeadRevision = hr !== undefined && hr !== null && (typeof hr !== 'string' || hr.length > 0);
@@ -1259,16 +1064,6 @@ export function frameHasSuffixReplayArtifact_ACU(frame: TableStorageFrameV2_ACU)
   return false;
 }
 
-/**
- * template_only_root 七项判定：
- * 1. 全聊天该 isolationKey 下 full checkpoint 数量恰为 1
- * 2. checkpoint.reason ∈ {'init', 'migration'}
- * 3. validateCanonicalCheckpoint_ACU(checkpoint).valid === true
- * 4. header-only：checkpoint.data 中每个 sheet_* 的 content.length <= 1
- * 5. 该 frame logEntries.length === 0
- * 6. 该 frame 的所有 perSheetCheckpoints 均为 intrinsic（无 timeline 且 data.content.length <= 1）
- * 7. 该 checkpoint 之后不存在任何携带真实后缀 artifact 的 frame
- */
 function classifyAsTemplateOnlyRoot_ACU(
   chat: any[],
   isolationKey: string,
@@ -1276,7 +1071,6 @@ function classifyAsTemplateOnlyRoot_ACU(
   frame: TableStorageFrameV2_ACU,
 ): { kind: 'template_only_root'; checkpoint: { message: any; index: number; checkpoint: TableCheckpointV2_ACU }; details: string[] } | null {
   const details: string[] = [];
-  // 条件 1：唯一 full checkpoint
   const fullIndices = collectV2FullCheckpointIndices_ACU(chat, isolationKey);
   if (fullIndices.length !== 1) {
     details.push(`full_checkpoint_count=${fullIndices.length}`);
@@ -1286,17 +1080,14 @@ function classifyAsTemplateOnlyRoot_ACU(
     details.push(`latest_full_checkpoint_index=${fullIndices[0]} !== ${checkpoint.index}`);
     return null;
   }
-  // 条件 2：reason ∈ {init, migration}
   if (!['init', 'migration'].includes(checkpoint.checkpoint.reason)) {
     details.push(`reason=${checkpoint.checkpoint.reason}`);
     return null;
   }
-  // 条件 3：canonical 校验
   if (!validateCanonicalCheckpoint_ACU(checkpoint.checkpoint).valid) {
     details.push('canonical_invalid');
     return null;
   }
-  // 条件 4：checkpoint.data header-only
   const data = checkpoint.checkpoint.data;
   if (!isObjectRecord_ACU(data)) {
     details.push('checkpoint_data_not_object');
@@ -1311,12 +1102,10 @@ function classifyAsTemplateOnlyRoot_ACU(
     details.push('checkpoint_has_data_rows');
     return null;
   }
-  // 条件 5：logEntries 为空
   if (!Array.isArray(frame.logEntries) || frame.logEntries.length > 0) {
     details.push('log_entries_non_empty');
     return null;
   }
-  // 条件 6：perSheetCheckpoints 全部 intrinsic
   const perSheet = frame.perSheetCheckpoints || {};
   if (!isObjectRecord_ACU(perSheet)) {
     details.push('per_sheet_checkpoints_malformed');
@@ -1337,7 +1126,6 @@ function classifyAsTemplateOnlyRoot_ACU(
       return null;
     }
   }
-  // 条件 7：该 checkpoint 之后不存在任何携带真实后缀 artifact 的 frame
   for (let index = checkpoint.index + 1; index < chat.length; index += 1) {
     const message = chat[index];
     if (!message || message.is_user) continue;
@@ -1387,8 +1175,6 @@ function classifyTemplateCommitStorageState_ACU(
 
   if (legacyDetails.length > 0) return { kind: 'legacy_persisted_data', details: legacyDetails };
   if (latestCheckpoint) {
-    // 只保留“最新”的 full checkpoint 作为候选：若存在多个，classifyAsTemplateOnlyRoot_ACU
-    // 会在条件 1（唯一性）拒绝，从而维持 existing_full_checkpoint 语义。
     const isolatedContainer = readIsolatedDataContainer_ACU(latestCheckpoint.message);
     const frame = isolatedContainer?.[isolationKey]?.storageFrame;
     if (isObjectRecord_ACU(frame)) {
@@ -1410,7 +1196,6 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
   deletedSheetKeys: string[],
 ): TemplateCommitStorageState_ACU {
   if (deletedSheetKeys.length === 0) return classifyTemplateCommitStorageState_ACU(chat, isolationKey);
-  // 只深拷贝表格字段：清理只改写表格字段，正文无需 JSON 往返。
   const simulatedChat = cloneChatWithTableFields_ACU(chat);
   for (const message of simulatedChat) {
     if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
@@ -1418,37 +1203,6 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
   return classifyTemplateCommitStorageState_ACU(simulatedChat, isolationKey);
 }
 
-/**
- * 将「template_only_root」降级为 scope-only 状态。
- *
- * 背景：旧版 V2 可视化编辑器在 pristine 会话中无条件写 full checkpoint（header-only），
- * 在聊天末尾立起回放根，导致后续追平撞上「write target precedes the latest full checkpoint」
- * 检查。本函数把可证明安全的 header-only init/migration
- * 根从聊天中移除，恢复为无 checkpoint 的 scope-only 拓扑。
- *
- * 安全性保障：
- * - 仅当 classifyTemplateCommitStorageState_ACU 判定为 template_only_root（7 项条件全满足）才执行
- * - 降级前后做 replay 指纹比对（fail-closed）：降级后每张表的 content 必须与原 checkpoint header-only
- *   content 等价，不等价则拒绝、零写入
- * - 原 frame 完整备份到 recoveryBackup（recoveryKind: 'demoted_template_only_root'）
- * - saveChatToHostStrict_ACU 失败则完整还原内存并返回失败
- *
- * 返回值契约（调用方必须依赖字段，不得匹配 reason 文案）：
- * - { ok: true, demoted: true }
- *     确实存在可降级 root 且已移除并落盘。
- * - { ok: false, demoted: false, noReplayRoot: true }
- *     聊天中不存在 full checkpoint（空聊天 / pristine / 悬空 artifact），
- *     replay 无根，结构零冲突。降级无事可做，**不构成任何写入阻断理由**：
- *     调用方应继续 scope-only 提交（scope-only 本身不写 storage frame）。
- * - { ok: false, demoted: false, noReplayRoot 缺省/false }
- *     聊天中存在回放根但无法安全移除，或状态危险（真实数据根 / legacy 漂移）。
- *     残留根会在 replay 中重建旧结构、与新模板 scope 冲突，
- *     调用方必须 fail-closed 中止，零写入。
- *
- * 注意：本函数是「机会性清理」，不是保存的前置条件。禁止调用方把
- * 「降级没做成」等同于「保存不允许」——那会让最正常的 pristine 会话
- * 永久无法保存模板。
- */
 export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
   isolationKey?: string;
   requestId?: string;
@@ -1464,7 +1218,6 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
     }, async () => {
       const chat = getChatArray_ACU();
       if (!Array.isArray(chat) || chat.length === 0) {
-        // 空聊天没有任何 frame，replay 无根：属「无需清理」，不是失败。
         return {
           ok: false,
           demoted: false,
@@ -1474,14 +1227,9 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
       }
       const storageState = classifyTemplateCommitStorageState_ACU(chat, isolationKey);
       if (storageState.kind !== 'template_only_root') {
-        // 判据是「聊天里有没有 full checkpoint（回放根）」，不是「降级动作是否适用」：
-        // - 无根 → replay 退化为模板临时基线，scope-only 不写 frame，结构零冲突 → 放行
-        // - 有根但不可安全移除 → 残留根会重建旧结构 → fail-closed
         const noReplayRoot = storageState.kind === 'pristine_without_checkpoint'
           || storageState.kind === 'orphan_v2_artifacts';
         if (storageState.kind === 'orphan_v2_artifacts') {
-          // 悬空 artifact 不阻止模板保存（无 full checkpoint，scope-only 不写 frame），
-          // 但会让后续追平 preflight blocked，留痕以便事故复盘。
           logWarn_ACU(`[V2 Persist] 无回放根可降级，但检测到悬空 V2 artifact: isolationKey=${isolationKey}, details=${storageState.details.join(', ')}。`);
         }
         return {
@@ -1505,13 +1253,8 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
       const sourceFrame = tagData.storageFrame as TableStorageFrameV2_ACU;
       const backupFrame = deepClone_ACU(sourceFrame);
 
-      // 构造候选聊天：移除该 frame 的 checkpoint / perSheetCheckpoints / headRevision。
       const candidateChat = cloneChatWithTableFields_ACU(chat);
       const candidateContainer = readIsolatedDataContainer_ACU(candidateChat[rootIndex]) || {};
-      // 写 recoveryBackup 必须放在「整条移除」判空之前：正常路径 frame 降级为
-      // {version:2, logEntries:[]} 标准空帧（tagData 保留，backup 随 tagData 落盘）；
-      // 仅畸形空壳（连 logEntries 都没有）才在下方整条移除 tagData，此时 backup 无处
-      // 安放，fail-closed 拒绝降级。先写 backup 消除对判空顺序的依赖。
       const backupTagData = candidateContainer[isolationKey];
       if (!backupTagData || typeof backupTagData !== 'object' || !isObjectRecord_ACU(backupTagData.storageFrame)) {
         return { ok: false, demoted: false, reason: 'template_only_root 降级候选 tagData 缺失，拒绝写入，零写入。' };
@@ -1542,14 +1285,6 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
         candidateChat[rootIndex].TavernDB_ACU_IsolatedData = candidateContainer;
       }
 
-      // 降级后候选回放结果。
-      // 正常降级形态的候选帧是干净空帧（{version:2, logEntries:[]}）：
-      // hasUnanchoredReplayArtifacts_ACU 判定为 false，replay 引擎在
-      // storage-frame-v2-replay.ts 直接返回 null（连 temporary baseline 分支都到不了）。
-      // 此时回退到 resolveHeaderOnlyTemplateSnapshot_ACU —— 降级后聊天无 full
-      // checkpoint，模板临时基线（scope/全局模板派生）正是其唯一结构来源，
-      // 与计划「候选回放退化为模板临时基线」的口径一致。
-      // 异常候选（replay 实际产出兼容修复）仍 fail-closed，不回退。
       let replayAfter;
       try {
         replayAfter = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
@@ -1570,14 +1305,6 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
         return { ok: false, demoted: false, reason: 'template_only_root 降级后候选 replay 仍依赖兼容修复，拒绝降级，零写入。' };
       }
 
-      // 指纹比对（fail-closed）：候选回放的每张表 content 必须与原 checkpoint 的
-      // header-only content 等价。降级后无 full checkpoint，回放退化为模板临时基线
-      // （resolveHeaderOnlyTemplateSnapshot_ACU 由 guide 派生），因此不能拿“降级前
-      // replay vs 降级后 replay”直接比（两者来源不同）；正确口径是候选回放的 content
-      // 逐表与原 checkpoint 的 header-only 结构投影等价。投影只保留表集合与作用域
-      // 结构字段（uid/name/orderNo/表头行/DDL 物理列），排除 updateConfig、
-      // exportConfig、sourceData.note 等非结构配置——仅改配置不再被误报为结构
-      // 不一致（P0 缺陷修复）。
       const afterFingerprint = getTableDataFingerprint_ACU(projectHeaderOnlyReplayComparableData_ACU(replayAfter.data));
       const expectedFingerprint = getTableDataFingerprint_ACU(projectHeaderOnlyReplayComparableData_ACU(rootCheckpoint.data as TableDataObject_ACU));
       if (afterFingerprint !== expectedFingerprint) {
@@ -1586,11 +1313,7 @@ export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
         return { ok: false, demoted: false, reason: `template_only_root 降级后候选 replay 与原 checkpoint 表结构不一致，已拒绝写入；请先执行 V2 恢复诊断。${detailText}` };
       }
 
-      // 真实写回：直接应用候选的最终容器形态，避免在真实对象上重复判空造成双写不一致。
-      // 正常路径（frame 降级为 {version:2, logEntries:[]} 标准空帧）保留 tagData，
-      // recoveryBackup 随 tagData 一起落盘；仅畸形空壳才整条移除 tagData。
       const candidateFinalContainer = candidateChat[rootIndex].TavernDB_ACU_IsolatedData;
-      // 严格保存失败必须还原根消息（文档契约「失败则完整还原内存」），否则内存里回放根已没、磁盘上还在。
       const hadRootIsolatedData = Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData');
       const previousRootIsolatedData = rootMessage.TavernDB_ACU_IsolatedData;
       const hadRootIdentity = Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_Identity');
@@ -1683,13 +1406,6 @@ function isFiniteNonNegativeInteger_ACU(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) >= 0;
 }
 
-/**
- * 结构性全局 replay operation：按类型定义就没有 sheetKey
- * （TableSqlBatchOperationV2_ACU / TableEditDslOperationV2_ACU）。
- *
- * 它们对"目标表是否存在过"既不能证明也不能证伪，属于归属未知，
- * 必须与"scoped kind 缺 sheetKey"（真结构畸形）区分开。
- */
 const HISTORY_GLOBAL_ARTIFACT_KINDS_ACU = new Set<string>(['sql_batch', 'table_edit_dsl']);
 
 function isStringArray_ACU(value: unknown): value is string[] {
@@ -1817,11 +1533,6 @@ function migrationIsValidForIntroductionHistory_ACU(operation: Record<string, an
 }
 
 function logEntryIsValidForIntroductionHistory_ACU(value: unknown): value is Record<string, any> {
-  // 只校验容器可遍历性。这个判定回答的问题是"能否从这条 entry 读出目标表证据"，
-  // 而 seq / entryId / createdAt / source / aiFloor / revision 等 envelope 字段
-  // 与"目标表是否存在过"无关：用无关字段的畸形去否定目标表的存在性判断，会让
-  // 一条坏 entry 永久污染该 isolationKey 下所有表的 evidence（现场 reason 只是
-  // 换个字符串）。envelope 字段改由诊断日志记录，不参与 fail-closed。
   return isObjectRecord_ACU(value)
     && Array.isArray(value.operations)
     && (value.patches === undefined || Array.isArray(value.patches));
@@ -1890,8 +1601,6 @@ function operationContainsOrCannotDisproveSheet_ACU(operation: unknown, sheetKey
       return typeof operation.sheetKey !== 'string'
         || !isObjectRecord_ACU(operation.meta)
         || operation.sheetKey === sheetKey;
-    // sql_batch and table_edit_dsl are global replay operations; all unknown
-    // kinds are future or malformed persisted contracts and must fail closed.
     default:
       return true;
   }
@@ -1923,20 +1632,7 @@ function patchContainsOrCannotDisproveSheet_ACU(patch: unknown, sheetKey: string
   }
 }
 
-/**
- * Introduction shards can only represent genuinely new tables. This scans the
- * persisted V2 history rather than trusting the final replay state, because a
- * later data_replace may have removed a table that existed earlier.
- */
 type IntroductionHistoryEvidence_ACU = {
-  /**
-   * - present：历史里有归属目标表的可验证证据，表确实存在过。
-   * - absent：历史可完整证伪，目标表从未存在。
-   * - may_exist：仅存在归属未知的全局 artifact（sql_batch / table_edit_dsl），
-   *   既不能证明也不能证伪。调用方须按"可能存在过"处理，不得直接当作全新表。
-   * - indeterminate：归属指向目标表但结构畸形，或未知 kind / 容器不可遍历，
-   *   仍保持 fail-closed。
-   */
   status: 'absent' | 'present' | 'indeterminate' | 'may_exist';
   sheetKey: string;
   messageIndex?: number;
@@ -1959,8 +1655,6 @@ function introductionHistoryEvidence_ACU(
     artifactKind: IntroductionHistoryEvidence_ACU['artifactKind'],
     reason: string,
   ): IntroductionHistoryEvidence_ACU => ({ status: 'indeterminate', sheetKey, messageIndex, artifactKind, reason });
-  // 归属未知的全局 artifact 不再让扫描立即失败：记录首次出现位置后继续向后扫描，
-  // 因为更晚的楼层仍可能给出确定结论（present / absent）。
   let firstUnattributableGlobal: { messageIndex: number; artifactKind: IntroductionHistoryEvidence_ACU['artifactKind'] } | null = null;
   const noteUnattributableGlobal = (
     messageIndex: number,
@@ -2071,14 +1765,6 @@ function scopedHistoryArtifactEvidence_ACU(
     if (!isObjectRecord_ACU(artifact.data)) return indeterminateWithDiagnostics(2, 'data');
     return recordContainsSheet_ACU(artifact.data, sheetKey) ? 'present' : 'absent';
   }
-  // sql_batch / table_edit_dsl 是全局 replay operation，按类型定义就没有 sheetKey
-  // （见 storage-frame-v2-types.ts）。它们既不能证明也不能证伪目标表存在过，
-  // 属于"归属未知"而不是"结构畸形"。原实现把两者混进同一个 indeterminate，
-  // 导致任何一条合法全局 operation 让该 isolationKey 下所有表的 evidence 永久失效。
-  //
-  // 但只有"符合类型定义（不带 sheetKey）"的全局 artifact 才算归属未知。
-  // 全局 kind 却携带 sheetKey 属于伪造归属 / 契约违规：它声称自己定位到某个表，
-  // 而该 kind 的 replay 语义是全局的，两者矛盾且无法判定真实影响面，必须 fail-closed。
   if (HISTORY_GLOBAL_ARTIFACT_KINDS_ACU.has(artifact.kind as string)) {
     if ('sheetKey' in artifact) {
       return indeterminateWithDiagnostics(7, 'global_kind_with_forged_sheetKey');
@@ -2090,16 +1776,7 @@ function scopedHistoryArtifactEvidence_ACU(
   }
   if (typeof artifact.sheetKey !== 'string') return indeterminateWithDiagnostics(3, 'sheetKey');
   if (artifact.sheetKey !== sheetKey) {
-    // 这些 mutation/patch 是严格按 sheetKey 定位的；另一个 sheet 的局部损坏
-    // 不能伪造目标表曾存在的证据。未知 kind 仍保持 fail-closed。
-    // sql_sheet_batch 必须在此列：它是新填表写入的首选形态（见 storage-frame-v2-types.ts:230），
-    // sheetKey 为必填，且 buildSqlSheetBatchOperations_ACU 只在该 statement 只涉及单表时才产出
-    // （多表命中走 ambiguousStatements，见 sql-table-service.ts:773-778），
-    // 即 sheetKey 就是它的完整影响面。漏列会让任意一张表的历史填表写入，
-    // 把同 isolationKey 下其他表的 evidence 永久变成 indeterminate。
     if (artifact.kind === 'sql_sheet_batch') {
-      // 别表 sql_sheet_batch 仍须结构合法才可证伪目标表：畸形结构（statements 非字符串数组等）
-      // 无法判定真实影响面，必须保持 fail-closed（与既有测试契约一致）。
       const structureIsValid = Array.isArray(artifact.statements)
         && artifact.statements.every(statement => typeof statement === 'string');
       if (!structureIsValid) return indeterminateWithDiagnostics(4, 'kind_unknown_or_unscoped');
@@ -2111,10 +1788,6 @@ function scopedHistoryArtifactEvidence_ACU(
     return indeterminateWithDiagnostics(4, 'kind_unknown_or_unscoped');
   }
   if (!containsOrCannotDisprove(artifact, sheetKey)) return 'absent';
-  // 归属明确的 mutation/patch：只要结构可验证（statements/params/tableName 等），
-  // 它就是该表"曾存在"的铁证，reason 等标注字段不参与"能否证伪"判定。
-  // 旧版本手动重填等路径可能写出非当前白名单的 reason（如 manual_refill），
-  // 这些值不影响表是否存在过；只有结构畸形才保持 fail-closed。
   if (artifact.kind === 'sql_sheet_batch') {
     const structureIsValid = typeof artifact.sheetKey === 'string'
       && Array.isArray(artifact.statements)
@@ -2126,21 +1799,10 @@ function scopedHistoryArtifactEvidence_ACU(
       && (artifact.tableName === undefined || typeof artifact.tableName === 'string');
     return structureIsValid ? 'present' : indeterminateWithDiagnostics(5, 'sql_sheet_batch_structure');
   }
-  // 其余归属明确的 kind：用哨兵区分"目标表证据确凿"与"字段无法验证"。
-  // 哨兵只对会随 sheetKey 变化的字段敏感；reason 等标注字段不得让合法
-  // 本表 operation 退化为 indeterminate（否则历史手动填表会被误判为不可验证）。
   return containsOrCannotDisprove(artifact, '__acu_history_evidence_sentinel__')
     ? indeterminateWithDiagnostics(6, 'sentinel_unfalsifiable')
     : 'present';
 }
-/**
- * 定位 reveal 数据来源（语义1：恢复"离开时最新状态"）。
- *
- * 关键数据安全约束：不取任何单一 checkpoint 的静态快照（可能是中间态/过期态），
- * 而是从 target.index 向前逐楼层做 bounded replay，找到该 sheet 仍可见的"最高楼层"，
- * 其 replay 结果即为该表最后一次可见时的完整状态。当前 frame 的精确同 key checkpoint
- * 仅在 bounded replay 找不到来源时作为同楼层回退；调用方必须在收敛重写前传入其副本。
- */
 type RevealSourceResolution_ACU =
   | { status: 'resolved'; sheetData: Sheet_ACU; sourceKind: 'bounded_replay' | 'current_sheet_checkpoint'; messageIndex: number }
   | { status: 'not_found' }
@@ -2154,9 +1816,6 @@ async function resolveRevealSource_ACU(
   preferredHideCheckpoint?: unknown,
   currentSheetCheckpoint?: unknown,
 ): Promise<RevealSourceResolution_ACU> {
-  // 优先使用生命周期派生指向的最后 hide checkpoint：hide 语义保证 checkpoint.data 保留
-  // 离开 active 状态前的完整数据，且当前 frame 的精确同 key checkpoint 已通过 created/seq
-  // 校验。仅在缺少可信 hide checkpoint 时才退回逐边界 bounded replay（兼容旧历史）。
   if (isObjectRecord_ACU(preferredHideCheckpoint)) {
     const timeline = (preferredHideCheckpoint as any).timeline;
     const data = (preferredHideCheckpoint as any).data;
@@ -2168,7 +1827,6 @@ async function resolveRevealSource_ACU(
         messageIndex: maxMessageIndex,
       };
     }
-    // 候选 hide checkpoint 结构非法：不得静默降级，继续走 bounded replay 验证，若仍找不到则 indeterminate。
   }
   let replayFailureCount = 0;
   for (let boundary = maxMessageIndex; boundary >= 0; boundary -= 1) {
@@ -2182,7 +1840,6 @@ async function resolveRevealSource_ACU(
         compatibilityMode: 'disabled',
       });
     } catch {
-      // 该边界 replay 失败不代表更早边界不可用；继续向前寻找可信可见状态。
       replayFailureCount += 1;
       continue;
     }
@@ -2277,10 +1934,6 @@ async function persistTableMutationLogV2Core_ACU(
   }
   const filledSheetKeys = normalizeKeys_ACU(options.filledSheetKeys, afterData);
   const candidateChangedSheetKeys = normalizeKeys_ACU(options.candidateChangedSheetKeys, afterData);
-  // 「本次是否首次初始化」必须看整个聊天，而不是只看目标楼层之前。
-  // 对更早楼层填表（追平/重填）时，锚点可能位于更晚的楼层；
-  // 只看之前会误判为首次初始化，从而又写一个 init full checkpoint，
-  // 于是聊天里出现两个初始基线，回放只认最后一个，前面楼层的数据全部失效。
   const hasExistingV2Frame = hasAnyV2Frame_ACU(chat, isolationKey, target.index);
   const operations = normalizeOperations_ACU(options.operations, afterData, options.source, hasExistingCheckpoint);
   const effectiveChangedSheetKeys = candidateChangedSheetKeys;
@@ -2290,19 +1943,6 @@ async function persistTableMutationLogV2Core_ACU(
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
   const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
   const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasManualRefillProgress || replacement !== null;
-  // 阶段 F：单目标 persist 内部两次同 boundary 冷 replay 的去重证据。
-  // provisional convergence 校验（hasExistingCheckpoint 分支）与 append 前的 active
-  // sheet state 校验都用 maxMessageIndex=target.index + updateRuntimeState:false，
-  // boundary 与选项完全一致；两者之间 chat 只读不改（写入全部落在 cloneIsolatedData_ACU
-  // 派生的候选帧与 replacementIsolatedDataByMessageIndex 上），headRevision digest 不变，
-  // 因此第二次可复用第一次结果，省一整轮冷回放。
-  //
-  // 只在两次调用必定同时触发时才创建证据：hasExistingCheckpoint 为真必然
-  // hasCheckpointAnywhere 为真 → shouldCheckpoint 为假 → 必走 shouldAppendLogEntry 分支。
-  // 只有结果会被二次读取时才创建复用证据，避免多做一次全表深拷贝。
-  //
-  // 语义等价性：evidence 仅在无 compatibilityRepairs 且无 requiresCheckpointConvergence 时
-  // 写入，故命中时第二处的 repairs 判定与冷回放同为空集；有 repair 时不写证据、第二处自然冷回放。
   const bothBoundaryReplaysWillRun = hasExistingCheckpoint
     && writesReplayArtifact
     && operations.some(operation => typeof (operation as any)?.sheetKey === 'string'
@@ -2310,9 +1950,6 @@ async function persistTableMutationLogV2Core_ACU(
   const boundaryReplayEvidence = bothBoundaryReplaysWillRun
     ? ({} as import('./v2-replay-session').V2ReplayEvidence_ACU)
     : null;
-  // V2 replay 只从最后一个 full checkpoint 开始。向该 checkpoint 之前写入任何
-  // operation、填表事件或追平进度都会制造“保存成功但永远无法回放”的伪提交；不能等到
-  // terminal progress-only 写入时才暴露问题。
   if (writesReplayArtifact && latestReplayRootIndex !== null && latestReplayRootIndex > target.index) {
     return {
       saved: false,
@@ -2355,12 +1992,6 @@ async function persistTableMutationLogV2Core_ACU(
   const preWriteChat = replacementIsolatedDataByMessageIndex.size > 0
     ? buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex)
     : chat;
-  // A temporary sheet anchor is derived from the current template, not from
-  // persisted evidence. Before accepting another write, replace that dependency
-  // with the *pre-write* replay state in the same candidate commit. Using
-  // `afterData` here would capture the current operation and then append it a
-  // second time, so the checkpoint must come from the replay before this call
-  // mutates the frame.
   let provisionalConvergenceReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
   if (hasExistingCheckpoint && writesReplayArtifact) {
     let replay;
@@ -2379,9 +2010,6 @@ async function persistTableMutationLogV2Core_ACU(
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
     }
-    // 宽容回放无法提供可固化的临时锚点，
-    // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并指向恢复收敛。
-    // 文案带统一关键短语，供提交层按成因分类（兼容只读 → precondition，不重试 AI）。
     if (replay?.baseKind === 'compat_tolerant_replay') {
       return { saved: false, error: buildCompatReadonlyWriteRejectionMessage_ACU('V2 写入前', replay) };
     }
@@ -2402,15 +2030,6 @@ async function persistTableMutationLogV2Core_ACU(
       error: 'V2 manualRefillProgress-only write requires an existing full checkpoint anchor.',
     };
   }
-  // `hasExistingV2Frame` only proves that a V2 envelope exists; it does not
-  // establish which later write is entitled to choose the one global replay
-  // anchor. In particular, a historical catch-up bucket can otherwise turn an
-  // earlier empty V2 frame into a migration-labelled checkpoint at whichever
-  // bucket happens to commit first.
-  //
-  // Import keeps its established data_replace bootstrap path. A genuine
-  // legacy-to-V2 migration never reaches this function: it writes a checkpoint
-  // together with migrationProvenance in storage-v2-migration.ts.
   const usesImplicitMigrationCheckpoint = !hasCheckpointAnywhere
     && !temporaryBaselineUpgrade
     && options.checkpointReason === undefined
@@ -2422,14 +2041,6 @@ async function persistTableMutationLogV2Core_ACU(
   const initialCheckpointReason: TableCheckpointV2_ACU['reason'] = temporaryBaselineUpgrade
     ? 'integrity_repair'
     : (options.checkpointReason || (hasExistingV2Frame ? 'migration' : 'init'));
-  // 同一隔离键下同一时刻只能存在一个 full checkpoint。
-  //
-  // 只要整个聊天已经有 full checkpoint，本次写入就只能追加增量，
-  // 即使目标楼层在那个 checkpoint 之前也一样。回放只认最后一个 full checkpoint，
-  // 多出来的基线会让它之前的所有增量失效（表现为「只有最后一层有数据」）。
-  //
-  // 这条对所有 source 一致：导入只可能带来「现有没有的表」，
-  // 同一张表的差异只是列，新增列按空处理，不需要另立基线。
   const shouldCheckpoint = !hasCheckpointAnywhere
     && !isManualRefillProgressOnly
     && (temporaryBaselineUpgrade
@@ -2470,18 +2081,10 @@ async function persistTableMutationLogV2Core_ACU(
   if (options.restoreUpToAiFloor !== undefined && normalizedRestoreUpToAiFloor === undefined) {
     logWarn_ACU(`[V2 Persist] 忽略无效的导入覆盖楼层声明: value=${String(options.restoreUpToAiFloor)}`);
   } else if (normalizedRestoreUpToAiFloor !== undefined && !shouldCheckpoint) {
-    // 声明只随 full checkpoint 固化；本次不属于基线写入（既有 checkpoint 已存在）时无法落地。
     logWarn_ACU(`[V2 Persist] 导入覆盖楼层声明未能落地（本次未写 full checkpoint）: restoreUpToAiFloor=${normalizedRestoreUpToAiFloor}`);
   }
   let entry: TableMutationLogEntryV2_ACU | undefined;
 
-  // 临时补锚收敛：把 replay 期间的 compatibility 锚点固化为根帧 per-sheet checkpoint。
-  // 锚点只依赖当前模板（未持久化），所以必须在写入前用同一候选提交里 *写入前* 的
-  // replay state 固化它；afterData 会捕获本次操作并二次追加。
-  //
-  // 不变量：同一隔离键同一时刻只有一个 full checkpoint。既有 full 是回放根，
-  // 这里只能往 latestFullCheckpoint.index 那层写 per-sheet 锚点（untimed），
-  // 绝不写第二个 full —— 否则回放根被抢占，旧根之前的全部增量失效。
   if (provisionalConvergenceReplay) {
     const invariantViolation = assertSingleActiveFullCheckpointV2_ACU(
       chat,
@@ -2513,14 +2116,13 @@ async function persistTableMutationLogV2Core_ACU(
     }
 
     if (latestFullCheckpoint.index !== target.index) {
-      // 既有 full 在更早楼层：锚点必须落在那层（回放根），而不是当前目标层。
       const rootIsolatedData = cloneIsolatedData_ACU(latestFullCheckpoint.message) as Record<string, any>;
       const rootFrame = getOrInitV2Frame_ACU(rootIsolatedData, isolationKey);
       const rootWrite = writeSheetAnchorCheckpointsToFrame_ACU(
         rootFrame,
         anchorData.bySheetKey,
         now,
-        undefined, // 根帧锚点不接续任何 revision；untimed 在 state 初始化后立即生效
+        undefined,
         { messageIndex: latestFullCheckpoint.index, aiFloor: countAiFloor_ACU(chat, latestFullCheckpoint.index), isolationKey },
       );
       if (rootWrite.ok === false) {
@@ -2528,7 +2130,6 @@ async function persistTableMutationLogV2Core_ACU(
       }
       replacementIsolatedDataByMessageIndex.set(latestFullCheckpoint.index, rootIsolatedData);
     } else {
-      // 既有 full 就在当前目标层：直接在本次候选帧上写锚点。
       const write = writeSheetAnchorCheckpointsToFrame_ACU(
         frame,
         anchorData.bySheetKey,
@@ -2559,8 +2160,6 @@ async function persistTableMutationLogV2Core_ACU(
       data: afterData,
       scheduleSummary: collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index }),
       event: checkpointEvent,
-      // 导入恢复声明的覆盖楼层随 baseline 一起固化：帧的 filledSheetKeys 仍是全部表
-      // （不改写既有 filled 语义），前进沿由该进度载体下修，见 table-history 的读取处。
       restoreUpToAiFloor: normalizedRestoreUpToAiFloor,
       context: { messageIndex: target.index, aiFloor, isolationKey },
     });
@@ -2586,9 +2185,6 @@ async function persistTableMutationLogV2Core_ACU(
     }
     logDebug_ACU(`[V2 Persist] 写入 full checkpoint: messageIndex=${target.index}, revision=${checkpointRevision}, sheets=${Object.keys(afterData).filter(k => k.startsWith('sheet_')).length}${normalizedRestoreUpToAiFloor === undefined ? '' : `, restoreUpToAiFloor=${normalizedRestoreUpToAiFloor}`}`);
   } else if (shouldAppendLogEntry) {
-    // 目标表必须在追加 operation 前的 active replay state 中真实存在。仅仅曾在历史
-    // checkpoint 出现过不够：sheet_hide / data_replace 都可能已将它移出 active state；
-    // compatibility temporary anchor 也不是可供新写入依赖的持久化锚点。
     const operationSheetKeys = [...new Set(
       operations
         .map(operation => (operation as any)?.sheetKey)
@@ -2611,9 +2207,6 @@ async function persistTableMutationLogV2Core_ACU(
         const message = error instanceof Error ? error.message : String(error);
         return { saved: false, error: `V2 无法确认 operation 执行前的 active sheet state，已拒绝写入：${message}` };
       }
-      // 已在当前候选 frame 写入 full checkpoint 的 provisional replay 不再是
-      // "compatibility-only"：再追加 header shard 会制造冗余 timeline，且让本次
-      // operation 对不必要的第二个锚点产生依赖。
       const compatibilityOnlySheetKeys = provisionalConvergenceReplay
         ? new Set<string>()
         : new Set((replayBeforeAppend?.compatibilityRepairs || []).map(repair => repair.sheetKey));
@@ -2623,11 +2216,6 @@ async function persistTableMutationLogV2Core_ACU(
             && (!Object.prototype.hasOwnProperty.call(replayBeforeAppend?.data || {}, sheetKey)
               || compatibilityOnlySheetKeys.has(sheetKey)),
         );
-        // 双身份写入口门闸：补写的锚点会以 sheet_introduction/sheet_reveal timeline 把一个
-        // 新 sheetKey 永久引入历史。若它与既有活跃表解析到同一 SQLite 物理表名（同名表换了
-        // key，或不同表拼音同名），后续任何 SQL 段回放都会以「物理表名冲突」失败——这正是
-        // 存量双身份历史的产生方式。同名表必须沿用既有 sheetKey（模板协调保留 previous.key），
-        // 这里 fail-closed，不让写入口再制造新的双身份。
         if (missingSheetKeys.length > 0) {
           const projectedActiveState: Record<string, unknown> = { ...(replayBeforeAppend?.data || {}) };
           for (const sheetKey of missingSheetKeys) projectedActiveState[sheetKey] = (afterData as any)[sheetKey];
@@ -2645,9 +2233,6 @@ async function persistTableMutationLogV2Core_ACU(
         }
         const introduced: TableSheetCheckpointV2_ACU[] = [];
         for (const sheetKey of missingSheetKeys) {
-          // 锚点只提供表结构，必须裁成 header-only：
-          // 本次增量会自行写入数据行，若锚点带上同样的行，回放时会主键冲突
-          // （UNIQUE constraint failed）。
           const anchorSheet = deepClone_ACU((afterData as any)[sheetKey]) as Sheet_ACU;
           if (Array.isArray(anchorSheet?.content) && anchorSheet.content.length > 0) {
             anchorSheet.content = [deepClone_ACU(anchorSheet.content[0])];
@@ -2671,16 +2256,9 @@ async function persistTableMutationLogV2Core_ACU(
               error: `V2 sheet introduction history is indeterminate: sheetKey=${sheetKey}, messageIndex=${historyEvidence.messageIndex ?? 'unknown'}, reason=${historyEvidence.reason || 'unknown'}.`,
             };
           }
-          // 本路径两条分支写的是同一个 header-only 锚点，replay 对
-          // introduction / rebase / reveal 的数据应用完全一致
-          // （storage-frame-v2-replay.ts:837-843），可见性判定也只区分 hide
-          // （同文件 209 行）。因此这里的 kind 只是生命周期标注：
-          // may_exist（仅有归属未知的全局 artifact）按"可能存在过"取 reveal，
-          // 既不阻断写入，也不宣称该表是全新表。
           const timelineKind = historyEvidence.status === 'present' || historyEvidence.status === 'may_exist'
             ? 'sheet_reveal' as const
             : 'sheet_introduction' as const;
-          // timeline 决定回放时该表在本楼何时进入 state：必须早于本次追加的增量。
           introduced.push({
             ...sheetCheckpointResult.checkpoint,
             timeline: {
@@ -2725,10 +2303,6 @@ async function persistTableMutationLogV2Core_ACU(
     logDebug_ACU(`[V2 Persist] 仅更新 manualRefillProgress，不追加 mutation entry: messageIndex=${target.index}`);
   }
 
-  // provisional bridge 提交进度推进：仅当本次是匹配 runId 的 manual catch-up bucket
-  // （准入已放行，目标 < 原 full 边界）时更新 bridge.lastCommittedTargetIndex，并把它
-  // 所在的根消息并入替换集合，与本次 bucket 提交同一次 strict save 原子落盘。
-  // 崩溃后 recover 依赖该进度区分“零提交回滚”与“有提交 finalize”，不能滞后。
   const activeBridge = readActiveProvisionalBridge_ACU(chat, isolationKey);
   if (activeBridge && options.manualCatchUpRunId && activeBridge.runId === options.manualCatchUpRunId
     && target.index < activeBridge.originalFullCheckpointIndex) {
@@ -2736,7 +2310,6 @@ async function persistTableMutationLogV2Core_ACU(
     if (progress.ok && progress.status === 'advanced') {
       replacementIsolatedDataByMessageIndex.set(progress.messageIndex, progress.isolatedData);
     } else if (progress.ok === false) {
-      // 结构性失败（找不到根）才阻断；幂等重试（already_committed）不阻断本次提交。
       if (progress.code === 'root_missing') {
         return { saved: false, error: `provisional bridge 提交进度推进失败：${progress.error}` };
       }
@@ -2762,10 +2335,6 @@ async function persistTableMutationLogV2Core_ACU(
     }
     options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_boundary_checkpoint_save');
   } else if (!shouldCheckpoint && entry && operations.length > 0) {
-    // 写时严格探针：普通增量追加后，候选历史在目标楼层边界必须严格可回放。
-    // 追平 / 早期楼层写入的 operations 由 live 基底生成，回放却叠加在 ≤ 目标楼层的
-    // 历史上；两者不一致的 entry 一旦落盘，整个聊天历史只能走兼容宽容回放，之后
-    // 所有写路径都会被门闸拒绝——必须在这里拦住。
     const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
     const candidateValidationError = await validateAppendedOperationsReplayCandidate_ACU(
       candidateChat,
@@ -2786,7 +2355,6 @@ async function persistTableMutationLogV2Core_ACU(
     );
     if (mirrorViolation) return { saved: false, error: mirrorViolation };
   }
-  // 上面的校验回放是异步的：第一笔聊天帧变更前复核聊天与目标楼层，期间切换了聊天就拒绝旧结果
   if (getChatArray_ACU() !== chat || getActiveChatStorageIdentity_ACU(chat) !== preparationChatIdentity) {
     throw new Error('目标聊天已切换，已拒绝旧的表格保存。');
   }
@@ -2812,11 +2380,9 @@ async function persistTableMutationLogV2Core_ACU(
       enabled: settings_ACU.dataIsolationEnabled,
       code: settings_ACU.dataIsolationCode,
     });
-    // 临时基线升级会替换 orphan frame、清空日志并写 recoveryBackup，必须确认宿主真实落盘。
     if (options.strictSave || replacement || temporaryBaselineUpgrade || provisionalConvergenceReplay) {
       await saveChatToHostStrict_ACU();
     } else {
-      // 填表批的普通存盘走合并调度：填表运行窗口内只记下改动，窗口结束补存一次；窗口外与直接存盘等价。
       await saveChatToHostCoalesced_ACU();
     }
   } catch (error) {
@@ -2852,10 +2418,6 @@ export async function persistTableMutationLogV2_ACU(
     performanceSpan.end({ success: false });
     return result;
   }
-  // manual catch-up provisional bridge 写入准入（t5）：
-  // 存在 active bridge 时，任何 V2 写入都必须携带匹配的 runId 且目标早于原 full 边界，
-  // 否则视为无关写入（自动更新/CRUD/导入/其他 run）直接阻断，不能混入 provisional 时间线。
-  // 不用全局布尔：每次写入都基于 live chat 重新读取 bridge 校验。
   try {
     const chat = getChatArray_ACU();
     const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
@@ -2971,7 +2533,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
   const mergedTargets = mergeBatchTargetsByMessageIndex_ACU(options.targets, options.afterData);
   if ('error' in mergedTargets) return { saved: false, error: mergedTargets.error };
   const targetByIndex = mergedTargets;
-  // 记下各目标楼层的消息对象：校验回放会让出执行权，期间删楼会让同一下标换成另一条消息
   const targetMessageByIndex = new Map([...targetByIndex.keys()].map(index => [index, chat[index]]));
   const latestCheckpointMessage = latestCheckpoint ? chat[latestCheckpoint.index] : undefined;
   const changedSheetKeys = new Set<string>();
@@ -2990,7 +2551,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
       updateRuntimeState: false,
       yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
     });
-    // 批量写入同样要求历史可严格回放。
     if (replay?.baseKind === 'compat_tolerant_replay') {
       return { saved: false, error: buildCompatReadonlyWriteRejectionMessage_ACU('V2 batch 写入前', replay) };
     }
@@ -3006,8 +2566,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
     return { saved: false, error: `V2 batch 写入前无法验证 provisional replay：${message}` };
   }
 
-  // 不整份深克隆聊天（长聊天正文每批一次 stringify+parse）。候选数组浅拷贝，只有要改写的
-  // 消息换成浅拷贝对象；改写只替换顶层字段，isolatedData 本身由 cloneIsolatedData_ACU 深拷贝，原消息不受影响。
   const candidateChat = chat.slice();
   const copiedCandidateIndices = new Set<number>();
   const candidateMessageForWrite = (index: number): any => {
@@ -3030,8 +2588,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
         'persistTableMutationLogBatchV2:convergence',
       );
       if (invariantViolation) return { saved: false, error: invariantViolation };
-      // 同一隔离键同一时刻只有一个 full checkpoint：convergence 只允许在既有 full
-      // 根帧（latestCheckpoint.index）写 per-sheet 锚点，绝不写第二个 full。
       const anchorData = resolveConvergenceAnchorSheetData_ACU(
         chat,
         isolationKey,
@@ -3056,17 +2612,13 @@ async function persistTableMutationLogBatchV2Core_ACU(
       if (rootWrite.ok === false) {
         return { saved: false, error: rootWrite.error };
       }
-      // recoveryBackup 必须备份收敛前的原始帧（不含锚点），证据不掺入本次修改。
       const previousFrame = deepClone_ACU(frame);
       rootMessage.TavernDB_ACU_IsolatedData = rootIsolatedData;
       if (latestCheckpoint.index === targetIndex) {
-        // 根帧就是当前目标：锚点与本次 log entry 必须落在同一 isolatedData 拷贝上，
-        // 否则落盘时 isolatedData 覆盖会把锚点丢弃。
         isolatedData = rootIsolatedData;
         tagData = isolatedData[isolationKey];
         frame = tagData.storageFrame as TableStorageFrameV2_ACU;
       }
-      // 目标帧只保留 recoveryBackup 证据，checkpoint/perSheetCheckpoints 不被改写。
       (tagData as Record<string, any>).recoveryBackup = {
         version: 1,
         createdAt: Date.now(),
@@ -3119,8 +2671,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
     if (candidateValidationError) return { saved: false, error: candidateValidationError };
     options.transactionContext?.assertFresh?.('persistTableMutationLogBatchV2:before_convergence_save');
   } else if (operationCount > 0) {
-    // 写时严格探针（同单写路径）：batch 追加的 entries 在最大目标楼层边界必须严格可回放，
-    // 否则拒绝落盘，避免写出只能兼容读取的历史。
     const candidateValidationError = await validateAppendedOperationsReplayCandidate_ACU(
       candidateChat,
       isolationKey,
@@ -3139,7 +2689,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
     if (mirrorViolation) return { saved: false, error: mirrorViolation };
   }
 
-  // 上面的校验回放是异步的：落盘前复核聊天与各目标楼层，期间切换了聊天就拒绝旧结果
   if (getChatArray_ACU() !== chat || getActiveChatStorageIdentity_ACU(chat) !== preparationChatIdentity) {
     throw new Error('目标聊天已切换，已拒绝旧的批量表格保存。');
   }
@@ -3151,8 +2700,6 @@ async function persistTableMutationLogBatchV2Core_ACU(
   }
   options.transactionContext?.assertFresh?.('persistTableMutationLogBatchV2:after_replay');
 
-  // convergence 会把锚点写入根帧（latestCheckpoint.index）；若根帧不是 batch target，
-  // 必须把根帧一并纳入原子落盘集合，否则锚点只在内存候选里、落盘即丢失。
   const persistIndices = provisionalConvergenceReplay && !targetByIndex.has(latestCheckpoint.index)
     ? [...targetByIndex.keys(), latestCheckpoint.index]
     : [...targetByIndex.keys()];
@@ -3315,11 +2862,6 @@ async function persistTableSheetCheckpointV2Core_ACU(
   return { saved: true, messageIndex: target.index, checkpoint };
 }
 
-/**
- * Persists normalized sheet snapshots after load-time removal of empty row_id rows.
- * This deliberately updates only per-sheet checkpoints: guide, scope, root checkpoint,
- * operation log and independent data outside the target frame remain untouched.
- */
 export async function persistNullRowCleanupShards_ACU(
   options: PersistNullRowCleanupShardsOptions_ACU,
 ): Promise<PersistNullRowCleanupShardsResult_ACU> {
@@ -3484,12 +3026,6 @@ function templatePersistentProjectionMatches_ACU(
   return canonicalJson_ACU(project(baselineData)) === canonicalJson_ACU(project(candidateData));
 }
 
-/**
- * Persists a chat template selection when reconciliation has proved that no
- * sheet-level storage mutation is necessary. This deliberately remains a
- * separate API: the structural commit entry point must keep rejecting empty
- * change sets so accidental lost migrations cannot be reported as success.
- */
 export async function commitCurrentFloorTemplateScopeOnly_ACU(
   options: CommitCurrentFloorTemplateScopeOnlyOptions_ACU,
 ): Promise<CommitCurrentFloorTemplateChangesResult_ACU> {
@@ -3638,15 +3174,6 @@ async function assertValidInitialTemplateSnapshot_ACU(
   }
   if (storageMode === 'sqlite') {
     try {
-      // 持久化契约校验路径：这里刻意保持严格（不传 allowRuntimeDdlFallback）。
-      // 若在此降级，非法显式 DDL 会以全 TEXT fallback schema 进入权威 V2 快照，
-      // 后续读取得到的是与用户编写 DDL 不符的结构，且损坏点离修改点很远。
-      // 运行时注入/协调路径（template-state-reset / chat-template-reconciler /
-      // replaceAllData：整体替换 runtime 数据，不写权威 V2 快照）才允许降级。
-      // 同样刻意保持严格、但不在此列的调用点：table-schema-migration.ts 的
-      // buildSheetSchemaMigrationOperation / 迁移候选 hydrate（改 schema 后必须
-      // 严格验证候选），以及 schema-migration-preflight.ts 的完整 candidate 预检
-      // （须区分「环境类失败」与「语义类失败」，不能被 fallback 掩盖）。
       await hydrateTableDataStrict_ACU(data);
     } catch (error: any) {
       throw new Error(`V2 首次模板提交的完整 templateSource 无法通过 SQLite strict hydrate：${error?.message || String(error)}`);
@@ -3717,8 +3244,6 @@ function assertValidTemplateSheetChanges_ACU(sheetChanges: TemplateSheetChange_A
   if (sheetKeys.some(sheetKey => deletedSheetKeys.includes(sheetKey))) {
     throw new Error('当前楼层模板提交不能同时删除和变更同一 sheetKey。');
   }
-  // 硬删分支以模板重写整库基底且不再保留 per-sheet checkpoint，同批 hide 的退出快照无处安放，只能拒绝；
-  // reveal/rebase 的结果数据在硬删分支里直接并入新基底（飞行模式停用即「删大总结 + 唤醒/重建纪要」同批）。
   if (deletedSheetKeys.length > 0 && sheetChanges.some(change => change.kind === 'hide')) {
     throw new Error('当前楼层模板提交不能同时硬删表和隐藏其他表：硬删会以模板重写整库基底，隐藏快照不会写入。请分两次提交。');
   }
@@ -3753,12 +3278,6 @@ function assertValidTemplateSheetChanges_ACU(sheetChanges: TemplateSheetChange_A
   }
 }
 
-/**
- * 在当前最新 AI 楼层原子写入模板结构变更。
- *
- * 单表 checkpoint API 自带宿主保存，不能用于这里；本函数先完成所有内存写入，
- * 再严格保存一次，失败时恢复 storage frame、guide 与 template scope。
- */
 export async function commitCurrentFloorTemplateChanges_ACU(
   options: CommitCurrentFloorTemplateChangesOptions_ACU,
 ): Promise<CommitCurrentFloorTemplateChangesResult_ACU> {
@@ -3831,9 +3350,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         throw new Error('预填表模板提交必须提供完整有效的 templateSource。');
       }
       const templateSnapshot = deepClone_ACU(options.templateSource);
-      // 这条分支不做增量删除：checkpoint 完全由 templateSource 重建，且此时没有任何
-      // 历史楼层数据需要回溯清理。因此删除只要求「被删表确实已不在新快照里」，
-      // 快照仍保留该表说明调用方状态不一致，必须拒绝而不是静默放行。
       const staleDeletedSheetKeys = deletedSheetKeys.filter(sheetKey => sheetKey in templateSnapshot);
       if (staleDeletedSheetKeys.length > 0) {
         throw new Error(`预填表模板提交的 templateSource 仍包含已删除 Sheet：${staleDeletedSheetKeys.join(', ')}。`);
@@ -3841,8 +3357,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       await assertValidInitialTemplateSnapshot_ACU(templateSnapshot, options.guideData, storageMode);
       assertTemplateCommitChatContext_ACU(chat, options);
       for (const change of requestedChanges) {
-        // hide 的语义就是把该表从活跃模板中移除，因此它不会出现在新的 templateSource
-        // 快照里；这里要求快照包含它会让「隐藏表 + 无 checkpoint」的切换直接失败。
         if (change.kind === 'hide') continue;
         const snapshotSheet: unknown = templateSnapshot[change.sheetKey];
         if (!isObjectRecord_ACU(snapshotSheet) || !Array.isArray(snapshotSheet.content)) {
@@ -3933,10 +3447,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       }
     }
 
-    // 目标楼层缺合法 V2 frame 时按 getOrInitV2Frame_ACU 语义初始化空 frame。
-    // 但必须区分"缺 frame"（可初始化）与"frame 畸形"（必须先修复）：
-    // 有 V2 历史 marker（hasV2TableHistoryEvidence_ACU=true）却非合法 V2，
-    // 说明是损坏的存储痕迹，绝不能当作缺 frame 静默初始化覆盖。
     const targetTagData = readIsolatedTagData_ACU(target.message, isolationKey);
     if (targetTagData !== null
       && !isV2TagData_ACU(targetTagData)
@@ -3965,8 +3475,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         continue;
       }
       const targetSheetData = deepClone_ACU(change.kind === 'operations' ? change.targetSheetData : change.sheetData);
-      // introduction 允许两种形态：header-only 空壳（首次填表前可改结构），
-      // 或模板自带数据的整表（作者已定义初始格式，引入时即落盘）。
       if (change.kind === 'introduction' && !Array.isArray(targetSheetData.content?.[0])) {
         throw new Error(`V2 sheet introduction requires a header row: sheetKey=${change.sheetKey}.`);
       }
@@ -3996,8 +3504,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     }
 
     let isolatedData = cloneIsolatedData_ACU(target.message) as Record<string, any>;
-    // 缺 frame 时由 getOrInitV2Frame_ACU 初始化空 frame（version:2, logEntries:[]），
-    // 保留既有 summaryVectorIndexState / summaryVectorIndexManifest。
     const frame = getOrInitV2Frame_ACU(isolatedData, isolationKey);
     if (!isV2TagData_ACU(isolatedData[isolationKey])) {
       throw new Error('目标 V2 storage frame 在模板提交准备期间发生变化。');
@@ -4007,8 +3513,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     if (!activeReplay) {
       throw new Error('V2 当前楼层模板提交无法解析 active full checkpoint replay state。');
     }
-    // 收敛会清空候选 frame 的 per-sheet checkpoints；先按目标 key 捕获不可变副本，
-    // 仅供同楼层 reveal 在 bounded replay 找不到可见来源时使用。
     const revealCheckpointSources = new Map<string, unknown>();
     for (const change of requestedChanges.filter(item => item.kind === 'introduction')) {
       const checkpoint = frame.perSheetCheckpoints?.[change.sheetKey];
@@ -4039,9 +3543,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       if (anchorData.error) {
         throw new Error(anchorData.error);
       }
-      // 同一隔离键同一时刻只有一个 full checkpoint：convergence 只在既有 full 根帧
-      // 写 per-sheet 锚点（untimed），绝不第二个 full，否则回放根被抢占。
-      // recoveryBackup 必须备份收敛前的原始帧（不含锚点），证据不掺入本次修改。
       const previousFrame = deepClone_ACU(frame);
       const rootIsolatedData = latestFullCheckpoint.index === target.index
         ? isolatedData
@@ -4058,14 +3559,11 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         throw new Error(rootWrite.error);
       }
       if (latestFullCheckpoint.index !== target.index) {
-        // 根帧不在当前目标：把带锚点的 isolatedData 挂回真实根消息，随候选保存落盘。
         const rootMessage = chat[latestFullCheckpoint.index];
         convergenceRootSnapshot = { message: rootMessage, hadIsolatedData: Object.prototype.hasOwnProperty.call(rootMessage, 'TavernDB_ACU_IsolatedData'), isolatedData: rootMessage.TavernDB_ACU_IsolatedData };
         chat[latestFullCheckpoint.index].TavernDB_ACU_IsolatedData = rootIsolatedData;
-        // 根消息已实际修改：若后续（候选验证等）抛错，必须参与回滚还原。
         sharedStateMutated = true;
       } else {
-        // 根帧即目标帧：锚点已写入 frame（isolatedData 同一对象），无需额外挂回。
         isolatedData = rootIsolatedData;
       }
       const tagData = isolatedData[isolationKey];
@@ -4086,21 +3584,12 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     const checkpoints: TableSheetCheckpointV2_ACU[] = [];
     const scheduleSummaryBySheet = collectScheduleSummaryFromFramesV2_ACU(chat, isolationKey, { maxMessageIndex: target.index });
     const targetFrameLastLogSeq = getValidatedFrameLastLogSeq_ACU(frame);
-    // reveal 目标集合：包括显式 reveal change，以及"introduction 但历史存在(active 无)"自动转 reveal 的 sheetKey。
     const revealDataBySheet = new Map<string, Sheet_ACU>();
     for (const change of requestedChanges.filter(item => item.kind === 'introduction')) {
-      // 是否“仍活跃”只由 replay 后的 active state 判定。
-      //
-      // perSheetCheckpoints 只是历史痕迹：表可能经由 hide、data_replace 或早期删除逻辑
-      // 离开 active state，却仍留下一个没有 hide timeline 的 sheet checkpoint。
-      // 把这种痕迹当作“仍活跃”，会让重新切回带该表的模板时走不到下面的唤醒分支，
-      // 被误判成“重复引入”直接拒绝。历史里存在过的表由 history evidence 分支负责唤醒。
       const activeHas = Object.prototype.hasOwnProperty.call(activeReplayState, change.sheetKey);
       const historyEvidence = introductionHistoryEvidence_ACU(chat, isolationKey, target.index, change.sheetKey);
       logDebug_ACU(`[V2 Persist] introduction_lifecycle_decision: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, activeHas=${activeHas}, history=${historyEvidence.status}, historyMessageIndex=${historyEvidence.messageIndex ?? 'none'}, historyArtifact=${historyEvidence.artifactKind || 'none'}。`);
       if (activeHas) {
-        // 仍活跃：既非全新，也非可恢复的隐藏表。绝不能让模板 introduction 覆盖活数据。
-        // 正常的 stale plan 应先被 baseRevision 拦截；保留这里作为跨入口/异常状态的最终保险。
         logDebug_ACU(`[V2 Persist] active_introduction_conflict: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, messageIndex=${target.index}, baseRevision=${options.baseRevision ?? transactionContext.baseRevision ?? 'unknown'}。`);
         throw new Error(
           `V2 active_introduction_conflict: 当前模板计划尝试将仍在使用的表作为新表引入，已拒绝覆盖已有数据：sheetKey=${change.sheetKey}，requestId=${options.requestId || 'unknown'}。请重新读取当前表格后重试。`,
@@ -4114,13 +3603,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         );
       }
       if (historyEvidence.status === 'present' || historyEvidence.status === 'may_exist') {
-        // present：历史确实曾有该表（可恢复的隐藏表）。
-        // may_exist：只有归属未知的全局 artifact（sql_batch / table_edit_dsl），
-        //   无法证明也无法证伪。此时不能直接当作全新表引入（可能覆盖真实历史数据），
-        //   必须先尝试定位可信恢复来源；只有 bounded replay 在全部历史边界都找不到
-        //   该表可见数据时，才可安全回落 introduction。
-        // 优先使用生命周期派生的最后 hide checkpoint（含完整退出数据），仅在缺少可信
-        // hide checkpoint 时才退回逐边界 bounded replay（兼容旧历史）。
         const preferredHideCheckpoint = frame.perSheetCheckpoints?.[change.sheetKey];
         const revealSource = await resolveRevealSource_ACU(
           chat,
@@ -4131,7 +3613,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           revealCheckpointSources.get(change.sheetKey),
         );
         if (revealSource.status === 'resolved') {
-          // 能定位到可信历史可见数据 → 曾被隐藏的表，reveal 恢复"离开时最新状态"（语义1）。
           logDebug_ACU(`[V2 Persist] reveal_source_resolved: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, sourceKind=${revealSource.sourceKind}, sourceMessageIndex=${revealSource.messageIndex}。`);
           revealDataBySheet.set(change.sheetKey, revealSource.sheetData);
           continue;
@@ -4140,18 +3621,12 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           logDebug_ACU(`[V2 Persist] reveal_source_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, historyMessageIndex=${historyEvidence.messageIndex ?? 'unknown'}, reason=${revealSource.reason}。`);
           throw new Error(`V2 reveal_source_indeterminate: sheetKey=${change.sheetKey}, reason=${revealSource.reason}。`);
         }
-        // revealSource.status === 'not_found'
         if (historyEvidence.status === 'present') {
-          // 有确定的历史存在证据却找不到恢复来源：状态不一致，保持 fail-closed。
           logDebug_ACU(`[V2 Persist] reveal_source_missing: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, historyMessageIndex=${historyEvidence.messageIndex ?? 'unknown'}。`);
           throw new Error(`V2 reveal_source_missing: sheetKey=${change.sheetKey} 有历史存在证据但无法定位可信恢复来源，已拒绝写入。`);
         }
-        // may_exist + not_found：bounded replay 已扫过全部历史边界且该表从未可见，
-        // 说明那条全局 artifact 并未真的建立过该表。此时按全新表 introduction 处理
-        // 不会覆盖任何真实数据，落到下面的 introduction 分支。
         logDebug_ACU(`[V2 Persist] may_exist_falls_back_to_introduction: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, historyMessageIndex=${historyEvidence.messageIndex ?? 'unknown'}。`);
       }
-      // 真正全新表：走 introduction。
       const existingCheckpoint = frame.perSheetCheckpoints?.[change.sheetKey];
       if (existingCheckpoint && Number(existingCheckpoint.createdAt) > createdAt) {
         throw new Error(`V2 sheet checkpoint cannot replace a newer checkpoint: sheetKey=${change.sheetKey}, existingCreatedAt=${existingCheckpoint.createdAt}, requestedCreatedAt=${createdAt}.`);
@@ -4174,11 +3649,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       });
     }
 
-    // 显式 reveal change：恢复"离开时最新可信数据"。
-    // 协调器只带模板结构（可能是 header-only 空壳），数据恢复必须以历史为准：
-    // 优先使用生命周期派生的最后 hide checkpoint（data 保留退出前完整数据），
-    // 缺失时退回逐边界 bounded replay（兼容旧历史）；两者都不可信才 fail-closed；
-    // 仅当历史上完全不存在该表（not_found）时才回退 caller 的模板结构（语义同 introduction）。
     for (const change of requestedChanges.filter(item => item.kind === 'reveal')) {
       const preferredHideCheckpoint = frame.perSheetCheckpoints?.[change.sheetKey];
       const revealSource = await resolveRevealSource_ACU(
@@ -4198,13 +3668,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         logDebug_ACU(`[V2 Persist] reveal_source_indeterminate: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, reason=${revealSource.reason}。`);
         throw new Error(`V2 reveal_source_indeterminate: sheetKey=${change.sheetKey}, reason=${revealSource.reason}。`);
       }
-      // not_found：历史上从未见过该表。显式 reveal 通常由协调器在 hidden 生命周期下生成，
-      // 理论上不应走到这里；但为兼容异常/旧历史，回退 caller 模板结构（等价 introduction）。
       logDebug_ACU(`[V2 Persist] reveal_source_missing_fallback: requestId=${options.requestId || 'unknown'}, sheetKey=${change.sheetKey}, 使用 caller 模板结构作为全新表。`);
       revealDataBySheet.set(change.sheetKey, revealSheets.get(change.sheetKey)!);
     }
 
-    // 统一写入 reveal checkpoint（timeline: sheet_reveal，回放语义同 rebase）。
     for (const [sheetKey, revealData] of revealDataBySheet) {
       if (Object.prototype.hasOwnProperty.call(activeReplayState, sheetKey)) {
         throw new Error(`V2 sheet reveal requires a hidden sheet: sheetKey=${sheetKey} 仍存在于 active checkpoint state。`);
@@ -4213,16 +3680,11 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       if (existingCheckpoint && Number(existingCheckpoint.createdAt) > createdAt) {
         throw new Error(`V2 sheet checkpoint cannot replace a newer checkpoint: sheetKey=${sheetKey}, existingCreatedAt=${existingCheckpoint.createdAt}, requestedCreatedAt=${createdAt}.`);
       }
-      // reveal 后列级再协调：恢复的是"离开时最新状态"，休眠期间模板可能已演进
-      // （加列/减列/改名）。落盘前把恢复数据 rebase 到当前模板列集——匹配列继承数据、
-      // 新列按契约填充、模板缺失列进尾部隐藏列（列级休眠，数据不删）。
-      // not_found 回退时 revealData 就是模板结构本身（同一对象引用），无需再协调。
       const revealTemplateStructure = revealSheets.get(sheetKey) ?? introductionSheets.get(sheetKey);
       let effectiveRevealData = revealData;
       if (revealTemplateStructure && revealTemplateStructure !== revealData) {
         const rebase = reconcileRevealedSheetWithTemplate_ACU(revealData, revealTemplateStructure, sheetKey, storageMode);
         effectiveRevealData = rebase.sheet;
-        // 与其他 targetSheetData 同一关卡：协调结果必须能构造合法 hydrate 映射。
         if (storageMode === 'sqlite') createSheetInsertPlan(effectiveRevealData);
         logDebug_ACU(`[V2 Persist] reveal_rebase: requestId=${options.requestId || 'unknown'}, sheetKey=${sheetKey}, inherited=${rebase.audit.inheritedColumns.length}, added=${rebase.audit.addedColumns.length}, hidden=${rebase.audit.hiddenColumns.length}, changed=${rebase.changed}。`);
       }
@@ -4275,14 +3737,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       });
     }
 
-    // hide：将当前可见的表标记隐藏，数据完整保留在 checkpoint.data，不 purge。
     for (const sheetKey of hideSheetKeys) {
       if (deletedSheetKeys.includes(sheetKey)) {
         throw new Error(`V2 sheet hide 不能与删除同一 sheetKey 组合：${sheetKey}。`);
       }
-      // hide 的语义是"当前可见 → 隐藏"：activeReplayState 中的当前数据就是权威来源，
-      // 直接 O(1) 取用，避免对每次 hide 都做逐边界 bounded replay（阶段7：性能收敛）。
-      // 仅当 active 无该表（异常状态）时才退回逐边界查找并验证。
       let hideSource: RevealSourceResolution_ACU;
       const activeSheetData = (activeReplayState as Record<string, unknown>)[sheetKey];
       if (isObjectRecord_ACU(activeSheetData)) {
@@ -4316,18 +3774,11 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         sheetKey,
         data: hideSource.sheetData,
         ...(scheduleSummary ? { scheduleSummary: deepClone_ACU(scheduleSummary) } : {}),
-        // S3-4 休眠溯源：记录休眠前活跃的预设名，供生命周期投影展示「来源模板」。
-        // 可选附加字段，checkpoint 校验与回放对未知字段宽容，历史数据缺失时展示层回退「未记录」。
         ...(hideSourcePresetName ? { hideSourcePresetName } : {}),
         event: { filledSheetKeys: [], changedSheetKeys: [sheetKey] },
         timeline: {
           kind: 'sheet_hide' as const,
           activateAtMessageIndex: target.index,
-          // hide 必须晚于本次提交写入的 log 生效：该 log（seq = targetFrameLastLogSeq + 1）
-          // 可能仍包含针对待隐藏表的合法 operation（例如切模板前刚补齐填表）。
-          // 回放判定是 afterSeq < nextSeq，用 targetFrameLastLogSeq 会让 hide 抢在该 log 之前
-          // 删表，导致后续 operation 撞上 no such table。
-          // introduction / rebase / reveal 相反，必须早于本批 log，故仍用 targetFrameLastLogSeq。
           afterSeq: targetFrameLastLogSeq + 1,
         },
         baseRevision: options.baseRevision !== undefined ? options.baseRevision : transactionContext.baseRevision,
@@ -4359,15 +3810,10 @@ export async function commitCurrentFloorTemplateChanges_ACU(
 
       let persistedCheckpoints = checkpoints;
       if (deletedSheetKeys.length > 0) {
-        // data_replace 是完整历史状态，不能靠从旧 payload 局部删除 key 来伪造历史。
-        // 最新楼层改写为删除后的完整 checkpoint，使更早的整库替换不再参与当前 replay。
         const terminalData = isObjectRecord_ACU(options.templateSource)
           ? deepClone_ACU(options.templateSource as TableDataObject_ACU)
           : deepClone_ACU(activeReplayState);
         deletedSheetKeys.forEach(sheetKey => delete (terminalData as Record<string, unknown>)[sheetKey]);
-        // 模板源对唤醒表只带结构（数据由 persist 层恢复）。新基底必须带上本批 reveal/rebase
-        // checkpoint 的最终数据（唤醒已按当前模板列集协调），否则休眠表在新基底上变成空壳，
-        // 旧数据只剩新基底之前的帧里，compaction 后永久丢失。introduction 命中历史时同样已转成 reveal。
         for (const checkpoint of checkpoints) {
           const timelineKind = (checkpoint as any)?.timeline?.kind;
           if (timelineKind === 'sheet_reveal' || timelineKind === 'sheet_rebase') {
@@ -4405,7 +3851,6 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
         }
         candidateChat[target.index].TavernDB_ACU_IsolatedData = isolatedData;
-        // 终态根写在目标楼层后，同隔离键其余 full 同事务降级，维持单根（候选与下方真实提交同口径）。
         downgradeOtherFullCheckpoints_ACU(candidateChat, isolationKey, target.index);
         const candidateValidationError = await validateHardDeleteCandidate_ACU(
           candidateChat, isolationKey, target.index, deletedSheetKeys, terminalData,
@@ -4431,18 +3876,14 @@ export async function commitCurrentFloorTemplateChanges_ACU(
         if (candidateValidationError) throw new Error(candidateValidationError);
         transactionContext.assertFresh?.('commitCurrentFloorTemplateChanges:before_convergence_save');
       }
-      // 所有异步准备完成后，在第一次写入真实聊天前核对当前活动聊天与取消状态。
       assertTemplateCommitChatContext_ACU(chat, options);
       sharedStateMutated = true;
       purgedMessageCount = deletedSheetKeys.length === 0 ? 0 : messageSnapshots.reduce((count, snapshot) => (
         purgeSheetKeysFromMessage_ACU(snapshot.message, deletedSheetKeys) ? count + 1 : count
       ), 0);
       target.message.TavernDB_ACU_IsolatedData = isolatedData;
-      // isolatedData 在异步准备前已克隆；重新挂回目标消息后必须同步应用删除，
-      // 否则会把刚刚从真实消息清理掉的目标 frame 旧快照覆盖回来。
       if (deletedSheetKeys.length > 0) {
         purgeSheetKeysFromMessage_ACU(target.message, deletedSheetKeys);
-        // 其余 full 降级为帧内 fallback（messageSnapshots 已深拷贝这些字段，失败时随之回滚）。
         downgradeOtherFullCheckpoints_ACU(chat, isolationKey, target.index);
       }
       writeMessageIdentity_ACU(target.message, {

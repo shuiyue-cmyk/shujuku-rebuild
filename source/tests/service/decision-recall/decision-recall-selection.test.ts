@@ -1,8 +1,3 @@
-/**
- * tests/service/decision-recall/decision-recall-selection.test.ts
- * 决策召回选纪要：最新 5 条固定带上；其余按候选范围过滤、超过召回条数才打分；
- * 分数从高到低凑满条数，同分优先较新的；最后按表号顺序排列。
- */
 import { describe, expect, it } from 'vitest';
 import {
   chunkDecisionRecallRows_ACU,

@@ -64,7 +64,6 @@ describe('Agent 目录渲染', () => {
     expect(catalog).not.toContain('continuity-reviewer');
     expect(catalog).toContain('无（只返回建议）');
     expect(catalog).not.toContain('你只输出一个 JSON 对象');
-    // 总纲可由主会话按剧情维护（e35f758d 开口）；大纲走单独委派条目。
     expect(catalog).toContain('arc-architect');
     expect(catalog).toContain('单独 delegate');
     expect(catalog).not.toContain('instruction-composer');
@@ -315,7 +314,6 @@ describe('事件概览渲染与截断', () => {
     expect(text).toContain('- AM0003｜【纪要全文】第三轮纪要全文');
     expect(text.indexOf('AM0001')).toBeLessThan(text.indexOf('AM0003'));
     expect(text.indexOf('AM0003')).toBeLessThan(text.indexOf('AM0005'));
-    // 窗口内的命中行仍是就地展开，不进前置小节。
     expect(text).toContain('- AM0006｜【纪要全文】第六轮纪要全文');
   });
 

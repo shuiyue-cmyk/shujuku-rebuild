@@ -1,21 +1,3 @@
-/**
- * service/continuation/agent/agent-conversation-store.ts — 主 Agent 自身会话记录的楼层分段存储
- *
- * 主 Agent 像标准 coding agent 一样看得到自己的对话：用户的输入、它历次迭代的原始输出、
- * 运行时回灌的工具结果，按真实 role 顺序累积成消息序列。小说正文不在这里。
- *
- * 存储策略（v2）：会话按楼层分段增量存储——每条消息写进它产生时的末楼段（segment），
- * 读取时按楼层顺序把各段拼接成完整会话。删楼、Swipe、编辑替换会让该楼层的段消失，
- * 会话自动回退到更早的状态，与正文回退天然同步。
- *
- * 压缩是非破坏的：token 预算触发压缩时不删除任何消息，只在末楼记录一个
- * compaction 标记（compactedThroughId + 交接报告）。拼接时取标记里最大的
- * compactedThroughId，把 id 不大于它的消息投影掉、报告合成为最前的交接消息。
- * 删掉承载标记的楼层即自动撤销压缩，原始消息原样回来。
- *
- * 兼容：v1 的末楼全量快照在读取时充当「基线段」——遇到 v1 快照就把之前收集的段
- * 全部替换为它的消息，再继续拼接其后楼层的 v2 段。
- */
 
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../../data/gateways/chat-gateway';
 import { ContinuationValidationError_ACU, createContinuationError_ACU } from '../model';
@@ -33,10 +15,8 @@ import {
 } from './agent-model';
 import { isAiFloor_ACU } from '../../../shared/ai-floor';
 
-/** 单条会话消息的字符上限。模型原始输出与工具结果都可能很长，超出即截断并如实标注。 */
 export const AGENT_CONVERSATION_TEXT_LIMIT_ACU = 8000;
 
-/** 各非 assistant 种类在发送给模型时的标题前缀，让模型能区分「谁在说话」。 */
 const KIND_PREFIXES_ACU: Record<AgentConversationMessageKind_ACU, string> = {
   user: '【用户】',
   agent: '',
@@ -82,11 +62,6 @@ function validateMessage_ACU(raw: unknown): AgentConversationMessage_ACU | null 
   return message;
 }
 
-/**
- * 校验一份 v1 全量快照（历史遗留格式）。整体结构非法返回 null；个别条目非法只丢该条。
- * @param raw 楼层字段上的原始值
- * @returns 合法快照或 null
- */
 export function validateAgentConversationSnapshot_ACU(raw: unknown): AgentConversationSnapshot_ACU | null {
   if (!isRecord_ACU(raw)) return null;
   if (raw.schemaVersion !== AGENT_CONVERSATION_SCHEMA_VERSION_ACU) return null;
@@ -96,7 +71,6 @@ export function validateAgentConversationSnapshot_ACU(raw: unknown): AgentConver
   const declaredNextId = typeof raw.nextId === 'number' && Number.isInteger(raw.nextId) && raw.nextId > 0 ? raw.nextId : 1;
   return {
     schemaVersion: AGENT_CONVERSATION_SCHEMA_VERSION_ACU,
-    // nextId 必须严格大于已有最大 id，否则追加会撞号导致 UI 的 key 冲突。
     nextId: Math.max(declaredNextId, highestId + 1),
     updatedAt: typeof raw.updatedAt === 'number' && raw.updatedAt >= 0 ? raw.updatedAt : 0,
     messages,
@@ -124,7 +98,6 @@ function validateCompactionMark_ACU(raw: unknown): AgentConversationCompactionMa
   const at = isNonNegativeInteger_ACU(raw.at) ? raw.at : -1;
   if (!compactedThroughId || !report.trim() || at < 0) return null;
   if (!Object.prototype.hasOwnProperty.call(raw, 'schemaVersion')) {
-    // V1 是已经写入聊天记录的历史格式；兼容读取，直到下一次成功压缩才升级。
     return { compactedThroughId, report, at };
   }
   if (raw.schemaVersion !== 2 || !isRecord_ACU(raw.summaryState) || !isRecord_ACU(raw.metrics)) return null;
@@ -190,11 +163,6 @@ function validateCompactionMark_ACU(raw: unknown): AgentConversationCompactionMa
   };
 }
 
-/**
- * 校验一份 v2 楼层段记录。整体结构非法返回 null；个别消息非法只丢该条。
- * @param raw 楼层字段上的原始值
- * @returns 合法段记录或 null
- */
 export function validateAgentConversationFloorRecord_ACU(raw: unknown): AgentConversationFloorRecord_ACU | null {
   if (!isRecord_ACU(raw)) return null;
   if (raw.schemaVersion !== AGENT_CONVERSATION_SEGMENT_SCHEMA_VERSION_ACU) return null;
@@ -210,7 +178,6 @@ export function validateAgentConversationFloorRecord_ACU(raw: unknown): AgentCon
   return record;
 }
 
-/** 独立校验段头，展示窗口不需要为读取压缩标记而校验整个消息段。 */
 function readFloorCompaction_ACU(raw: Record<string, unknown>): AgentConversationCompactionMark_ACU | null {
   if (Object.prototype.hasOwnProperty.call(raw, 'compaction')) {
     const compaction = validateCompactionMark_ACU(raw.compaction);
@@ -227,7 +194,6 @@ function readFloorCompaction_ACU(raw: Record<string, unknown>): AgentConversatio
   return null;
 }
 
-/** 读取当前生效的压缩标记；与模型投影相同，选择 compactedThroughId 最大的合法标记。 */
 export function readActiveAgentConversationCompactionMark_ACU(chat?: any[]): AgentConversationCompactionMark_ACU | null {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   let active: AgentConversationCompactionMark_ACU | null = null;
@@ -240,8 +206,6 @@ export function readActiveAgentConversationCompactionMark_ACU(chat?: any[]): Age
       if (record.compaction && (!active || record.compaction.compactedThroughId > active.compactedThroughId)) active = record.compaction;
       continue;
     }
-    // v1 全量快照是新的权威基线：它替换此前的段，也必须让旧段的压缩标记失效，
-    // 否则会把已被基线覆盖的消息再次投影成 handoff。
     if (validateAgentConversationSnapshot_ACU(raw)) active = null;
   }
   if (!active) return null;
@@ -263,16 +227,10 @@ export function readActiveAgentConversationCompactionMark_ACU(chat?: any[]): Age
   };
 }
 
-/** 由压缩标记合成的交接消息。id 复用 compactedThroughId（该 id 的原始消息已被投影掉，不会撞号）。 */
 function buildHandoffMessage_ACU(mark: AgentConversationCompactionMark_ACU): AgentConversationMessage_ACU {
   return { id: mark.compactedThroughId, kind: 'handoff', text: mark.report, digest: '早期会话交接报告', turnKey: '', at: mark.at };
 }
 
-/**
- * 读取当前生效的会话视图：按楼层顺序拼接各段，应用最新的压缩标记投影。
- * @param chat 聊天数组，缺省取当前聊天
- * @returns 拼接后的会话；没有任何段时返回空会话
- */
 export function readAgentConversation_ACU(chat?: any[]): AgentConversationSnapshot_ACU {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   const collected: AgentConversationMessage_ACU[] = [];
@@ -284,13 +242,10 @@ export function readAgentConversation_ACU(chat?: any[]): AgentConversationSnapsh
     const raw = (message as Record<string, unknown>)[AGENT_CONVERSATION_FIELD_ACU];
     const record = validateAgentConversationFloorRecord_ACU(raw);
     if (record) {
-      // 逐条 push，不要 collected = [...collected, ...segment]——那是每楼整表复制，
-      // 大量分段会使拼接退化成 O(n²)。
       for (const item of record.segment) collected.push(item);
       updatedAt = Math.max(updatedAt, record.updatedAt);
       continue;
     }
-    // v1 全量快照：它是当时的完整会话，充当基线段——之前收集的段全部被它覆盖。
     const legacy = validateAgentConversationSnapshot_ACU(raw);
     if (legacy) {
       collected.length = 0;
@@ -314,17 +269,6 @@ export function readAgentConversation_ACU(chat?: any[]): AgentConversationSnapsh
   };
 }
 
-/**
- * 读取完整的会话时间线（展示通道专用）：拼接所有楼层段，不做压缩投影，
- * 而是把每一份压缩标记的交接报告合成 handoff 消息插在它的截止位置上。
- *
- * 与 readAgentConversation_ACU（模型通道）的区别：模型通道只保留最新标记之后的内容，
- * 默认保留全部原始消息；展示方可传尾部窗口，窗口不改变持久记录或模型视图。
- * 删除承载标记的楼层后，该标记连同其 handoff 一起消失。
- * @param chat 聊天数组，缺省取当前聊天
- * @param options.maxEntries 尾部窗口：交接报告与普通消息共同计入上限；不改变持久历史。
- * @returns 按时间顺序的消息数组（含合成的 handoff 条目）
- */
 export function readAgentConversationTimeline_ACU(chat?: any[], options?: { maxEntries?: number }): AgentConversationMessage_ACU[] {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   const maxEntries = options?.maxEntries;
@@ -349,12 +293,9 @@ export function readAgentConversationTimeline_ACU(chat?: any[], options?: { maxE
     if (raw.schemaVersion === AGENT_CONVERSATION_SCHEMA_VERSION_ACU && Array.isArray(raw.messages)) {
       segments.length = 0;
       segments.push(raw.messages);
-      // 与模型投影一致：v1 基线替换旧段时，旧段的 compaction marks 一并失效。
       marksById.clear();
     }
   }
-  // 先扫描段头保留 v1 基线/压缩标记语义，再从尾部只物化窗口所需的合法消息。
-  // 仍需 O(楼层数) 扫描，但不再为最近 N 条复制、校验全部历史正文。
   const collected: AgentConversationMessage_ACU[] = [];
   for (let s = segments.length - 1; s >= 0 && collected.length < limit; s -= 1) {
     const segment = segments[s];
@@ -372,15 +313,12 @@ export function readAgentConversationTimeline_ACU(chat?: any[], options?: { maxE
   const timeline: AgentConversationMessage_ACU[] = [];
   let markIndex = 0;
   for (const item of collected) {
-    // 消息 id 在拼接顺序上单调递增，因此「插在 id ≤ 截止值的最后一条之后」等价于
-    // 在第一条 id 超过截止值的消息之前插入。
     while (markIndex < marks.length && item.id > marks[markIndex].compactedThroughId) {
       timeline.push({ ...buildHandoffMessage_ACU(marks[markIndex]), digest: describe(marks[markIndex]) });
       markIndex += 1;
     }
     timeline.push(item);
   }
-  // 截止值不小于全部消息 id 的标记（含消息段所在楼层已被删除、只剩标记的情况）挂在末尾。
   while (markIndex < marks.length) {
     timeline.push({ ...buildHandoffMessage_ACU(marks[markIndex]), digest: describe(marks[markIndex]) });
     markIndex += 1;
@@ -388,7 +326,6 @@ export function readAgentConversationTimeline_ACU(chat?: any[], options?: { maxE
   return applyTimelineWindow_ACU(timeline, options?.maxEntries);
 }
 
-/** 仅限制展示结果，不修改底层段记录；未提供合法正整数时保持完整读取。 */
 function applyTimelineWindow_ACU(timeline: AgentConversationMessage_ACU[], maxEntries?: number): AgentConversationMessage_ACU[] {
   return typeof maxEntries === 'number' && Number.isSafeInteger(maxEntries) && maxEntries > 0
     ? timeline.slice(-maxEntries)
@@ -399,8 +336,6 @@ function floorRecordOf_ACU(container: Record<string, unknown>): AgentConversatio
   const raw = container[AGENT_CONVERSATION_FIELD_ACU];
   const record = validateAgentConversationFloorRecord_ACU(raw);
   if (record) return record;
-  // 该楼层挂着 v1 快照时就地升级为段记录：v1 的消息全部转为本楼的段。
-  // 回退语义不变——v1 本来也是删掉这一楼就整体消失。
   const legacy = validateAgentConversationSnapshot_ACU(raw);
   return {
     schemaVersion: AGENT_CONVERSATION_SEGMENT_SCHEMA_VERSION_ACU,
@@ -427,12 +362,6 @@ async function writeFloorRecord_ACU(chat: any[], targetIndex: number, record: Ag
   }
 }
 
-/**
- * 会话记录的承载楼：与资料帧同口径，取 ≤ 物理末楼的最近 AI 楼。
- * TT 的工具楼 / 隐藏楼可被用户单独删除，会话挂上去会随之丢失。
- * 例外：最近 AI 楼之后已有挂着会话记录的旧楼（旧版本写在物理末楼的遗留），仍写物理末楼，
- * 否则按楼层顺序拼接时新消息会排到旧消息前面。
- */
 function resolveConversationFloor_ACU(chat: any[]): number {
   const tail = chat.length - 1;
   if (tail < 0) return -1;
@@ -448,12 +377,6 @@ function resolveConversationFloor_ACU(chat: any[]): number {
   return aiFloor;
 }
 
-/**
- * 把已分配 id 的消息追加进末楼的段并落盘。
- * @param chat 聊天数组
- * @param prepared 待落盘的消息（id 由调用方从拼接视图的 nextId 起分配）
- * @returns 是否真的写入；没有楼层可承载或列表为空时为 false
- */
 export async function appendPreparedAgentConversationMessages_ACU(chat: any[], prepared: readonly AgentConversationMessage_ACU[]): Promise<boolean> {
   if (!prepared.length) return false;
   const targetIndex = resolveConversationFloor_ACU(chat);
@@ -468,12 +391,6 @@ export async function appendPreparedAgentConversationMessages_ACU(chat: any[], p
   return true;
 }
 
-/**
- * 在末楼记录一个非破坏压缩标记。已有更大的标记时保持不动。
- * @param chat 聊天数组
- * @param mark 压缩标记（截止消息 id + 交接报告）
- * @returns 是否真的写入
- */
 export async function writeAgentConversationCompactionMark_ACU(chat: any[], mark: AgentConversationCompactionMark_ACU): Promise<boolean> {
   const targetIndex = resolveConversationFloor_ACU(chat);
   if (targetIndex < 0) return false;
@@ -485,12 +402,6 @@ export async function writeAgentConversationCompactionMark_ACU(chat: any[], mark
   return true;
 }
 
-/**
- * 在内存会话视图上追加若干条消息（纯函数，不落盘）。
- * @param snapshot 当前会话视图
- * @param appends 待追加的消息；text 为空的条目被忽略
- * @returns 新的会话视图；没有有效条目时原样返回，调用方据此跳过落盘
- */
 export function appendAgentConversation_ACU(snapshot: AgentConversationSnapshot_ACU, appends: readonly AgentConversationAppend_ACU[]): AgentConversationSnapshot_ACU {
   const usable = appends.filter(item => String(item.text ?? '').trim());
   if (!usable.length) return snapshot;
@@ -511,12 +422,6 @@ export function appendAgentConversation_ACU(snapshot: AgentConversationSnapshot_
   return { ...snapshot, nextId, messages: [...snapshot.messages, ...added] };
 }
 
-/**
- * 追加消息到当前聊天的持久会话并落盘。供循环之外的调用方（用户输入、重规划说明）使用。
- * @param appends 待追加的消息
- * @param chat 聊天数组，缺省取当前聊天
- * @returns 是否真的写入；没有楼层可承载或没有有效条目时为 false
- */
 export async function appendAgentConversationToChat_ACU(appends: readonly AgentConversationAppend_ACU[], chat?: any[]): Promise<boolean> {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   const targetIndex = messages.length - 1;
@@ -527,14 +432,6 @@ export async function appendAgentConversationToChat_ACU(appends: readonly AgentC
   return appendPreparedAgentConversationMessages_ACU(messages, next.messages.slice(snapshot.messages.length));
 }
 
-/**
- * 渲染会话消息为发送给模型的消息序列。
- *
- * 渲染严格使用每条消息自身的持久化文本；向尾部追加消息不得反向改写既有渲染前缀。
- * @param snapshot 当前会话视图
- * @returns `{ role, content }` 数组；主 Agent 自己的输出是 assistant，
- *   运行时快照是 system（状态板块，不占对话轮），其余一律 user
- */
 export function renderAgentConversationMessages_ACU(snapshot: AgentConversationSnapshot_ACU): Array<{ role: string; content: string }> {
   return snapshot.messages.map((message) => {
     const prefix = KIND_PREFIXES_ACU[message.kind];
@@ -545,11 +442,6 @@ export function renderAgentConversationMessages_ACU(snapshot: AgentConversationS
   });
 }
 
-/**
- * 找出会话里最后一次轮次通告的游标指纹。
- * @param snapshot 当前会话视图
- * @returns 最后一条 turn 消息的 turnKey；没有通告过则为空串
- */
 export function lastAnnouncedTurnKey_ACU(snapshot: AgentConversationSnapshot_ACU): string {
   for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
     if (snapshot.messages[index].kind === 'turn') return snapshot.messages[index].turnKey;
@@ -557,10 +449,6 @@ export function lastAnnouncedTurnKey_ACU(snapshot: AgentConversationSnapshot_ACU
   return '';
 }
 
-/**
- * 投影视图里最近一条运行时快照的正文。压缩掉旧快照后返回空串，
- * 调用方据此重新追加当前快照，避免模型只剩过期目录。
- */
 export function lastRuntimeSnapshotText_ACU(snapshot: AgentConversationSnapshot_ACU): string {
   for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
     if (snapshot.messages[index].kind === 'runtime') return snapshot.messages[index].text;
@@ -568,11 +456,6 @@ export function lastRuntimeSnapshotText_ACU(snapshot: AgentConversationSnapshot_
   return '';
 }
 
-/**
- * 从全部楼层清除会话字段。用于「一键清空」，只删扩展字段，绝不触碰正文。
- * @param chat 聊天数组，缺省取当前聊天
- * @returns 是否有楼层被改动
- */
 export async function clearAgentConversationField_ACU(chat?: any[]): Promise<boolean> {
   const messages = Array.isArray(chat) ? chat : getChatArray_ACU();
   let changed = false;

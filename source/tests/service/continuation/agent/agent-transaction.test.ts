@@ -77,7 +77,6 @@ describe('Agent 总纲写集事务', () => {
 
   it('对既有卷重复 upsert 时，省略或留空的字段沿用原值，status 未明确写出时不回落成 planned', () => {
     const first = applyAgentModuleDelta_ACU(baseSnapshot_ACU(), delta_ACU({ storyArc: [storyArcItem_ACU()] }), ['storyArc'], 6).snapshot;
-    // 模型按惯性“更新总纲”：只带了 title 与 direction，其余留空、status 省略。
     const habitual = delta_ACU({ storyArc: [storyArcItem_ACU({ direction: '主角夺回商行控制权（措辞微调）', escalation: '', withheld: '', status: 'planned', statusProvided: false })] });
     const second = applyAgentModuleDelta_ACU(first, habitual, ['storyArc'], 7).snapshot;
     const volume = second.storyArc.find(entry => entry.id === 'VOL-01')!;
@@ -85,7 +84,6 @@ describe('Agent 总纲写集事务', () => {
     expect(volume.escalation).toBe('从账目纠纷抬到人身威胁，收在主角拿回印信但发现账本上有第三方签名');
     expect(volume.withheld).toBe('第三方就是主角生父的旧部');
     expect(volume.status).toBe('active');
-    // 明确写了 status 才会进入状态校验：active → planned 是倒退，被生命周期规则拒绝。
     const explicit = delta_ACU({ storyArc: [storyArcItem_ACU({ status: 'planned', statusProvided: true })] });
     expect(() => applyAgentModuleDelta_ACU(second, explicit, ['storyArc'], 8)).toThrowError(/单向推进/);
   });
@@ -312,7 +310,6 @@ describe('Agent 写集事务', () => {
   });
 
   it('信息差的揭示状态与揭示楼层必须自洽', () => {
-    // 适配 f385e0a5：同处未揭示条目的回显残留（E1+非空）已放行并清 null，此处用新建 E2 保留“未揭示不得携楼层”的拒绝语义。
     const fakeReveal = delta_ACU({ expectedRevisions: { infoGap: 3 }, infoGap: [infoGapItem_ACU({ id: 'E2', revealIndex: 6 })] });
     expect(() => applyAgentModuleDelta_ACU(baseSnapshot_ACU(), fakeReveal, ['infoGap'], 6)).toThrowError(/揭示楼层必须为空/);
 
@@ -321,8 +318,6 @@ describe('Agent 写集事务', () => {
   });
 
   it('upsert 回显残留时只清理同处未揭示条目（适配 fold 归一化，上游 f385e0a5）', () => {
-    // 本地 fold 已把持久化 unrevealed 条目的 revealIndex 归一为 null（见 validateInfoGapEntry_ACU），
-    // 上游“楼层号相同”判据恒不命中；此处既有同处 unrevealed 即判回显残留并清 null。
     const foldedNull = baseSnapshot_ACU();
     const repairedFolded = applyAgentModuleDelta_ACU(
       foldedNull,
@@ -431,7 +426,6 @@ describe('Agent 年代学写集事务', () => {
     const snapshot = baseSnapshot_ACU();
     const future = delta_ACU({ chronology: [chronologyItem_ACU({ id: 'T2' }), chronologyItem_ACU({ id: 'T3', evidenceIndexes: [9] })] });
     expect(() => applyAgentModuleDelta_ACU(snapshot, future, ['chronology'], 6)).toThrowError(/未来楼层/);
-    // 整份 delta 拒绝：前一条合法条目也不得落进快照。
     expect(snapshot.chronology).toHaveLength(1);
 
     expect(() => applyAgentModuleDelta_ACU(baseSnapshot_ACU(), delta_ACU({ chronology: [chronologyItem_ACU({ evidenceIndexes: [] })] }), ['chronology'], 6)).toThrowError(/非空的非负整数楼层数组/);

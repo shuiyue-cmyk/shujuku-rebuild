@@ -1,9 +1,3 @@
-/**
- * plot-preset-store — 剧情推进页状态边界
- *
- * Vue 组件只读写本 store；旧 settings_ACU 与 service 调用集中在这里。
- * 与 api-preset-store 一致：单下拉、当前活动 / 全局默认、抽屉里增删改。
- */
 import { defineStore } from 'pinia';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
@@ -25,27 +19,18 @@ import {
   switchCurrentChatPlotPreset_ACU,
 } from '../../service/plot/plot-logic';
 
-/** 剧情推进预设的 v2 视图。绝大多数字段透明转发，仅取一个 name 做唯一键。 */
 export interface AcuV2PlotPreset {
   name: string;
-  /** 完整的 normalized preset 数据，供抽屉编辑 / 导出 / 直接 apply。 */
   raw: Record<string, any>;
 }
 
 interface PlotPresetState {
-  /** 启用开关（绑定 settings_ACU.plotSettings.enabled）。 */
   enabled: boolean;
-  /** 伪装发送楼层可选项（绑定 settings_ACU.plotSettings.pendingDisguiseEnabled，默认关闭）。 */
   pendingDisguiseEnabled: boolean;
-  /** 已注册全局预设。 */
   presets: AcuV2PlotPreset[];
-  /** 全局默认预设名（用于"新聊天默认继承"）。 */
   defaultPresetName: string;
-  /** 当前聊天实际生效的预设名。空串 = 跟随全局。 */
   activePresetName: string;
-  /** 当前页生效的剧情推进 API 预设名（D23.4 第二层）。空串 = 跟随当前活动 API。 */
   pageApiPresetName: string;
-  /** 任务 API 单独选择表：taskId -> presetName。 */
   taskApiOverrides: Record<string, string>;
 }
 
@@ -53,7 +38,6 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value ?? null));
 }
 
-/** 改动前拍下 plotSettings，保存失败时原地还原（运行时可能持有同一个对象引用）。 */
 function snapshotPlotSettings_ACU(): Record<string, any> {
   ensureSettingsShape();
   return clone(settings_ACU.plotSettings as Record<string, any>);
@@ -78,7 +62,6 @@ function ensureSettingsShape(): void {
   if (!Array.isArray(plot.promptPresets)) plot.promptPresets = [];
   if (typeof plot.lastUsedPresetName !== 'string') plot.lastUsedPresetName = '';
   plot.enabled = plot.enabled === true;
-  // 伪装发送楼层可选项：只认显式 true，老设置缺键即关闭，不做迁移。
   plot.pendingDisguiseEnabled = plot.pendingDisguiseEnabled === true;
   ensurePlotTasksCompat_ACU(plot, { syncLegacy: true });
 
@@ -181,7 +164,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const raw = getDefaultPlotPresetRawForV2();
       return Array.isArray(raw.plotTasks) ? raw.plotTasks.length : 0;
     },
-    /** 当前聊天选择是否偏离全局默认（与跟随全局相反）。 */
     isChatOverridden(state): boolean {
       return normalizePlotPresetSelectionValue_ACU(state.activePresetName) !== normalizePlotPresetSelectionValue_ACU(state.defaultPresetName);
     },
@@ -208,7 +190,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       this.taskApiOverrides = cleaned;
     },
 
-    /** 设置伪装发送楼层可选项（默认关闭，需用户显式开启）。 */
     setPendingDisguiseEnabled(enabled: boolean): void {
       const next = enabled === true;
       const snapshot = snapshotPlotSettings_ACU();
@@ -217,7 +198,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       if (!savePlotSettingsOrRollback_ACU(snapshot)) this.pendingDisguiseEnabled = snapshot.pendingDisguiseEnabled === true;
     },
 
-    /** D23.2：切换"当前聊天使用"——即 PresetDropdown 主操作。 */
     setActivePresetForCurrentChat(name: string): boolean {
       const normalized = normalizePlotPresetSelectionValue_ACU(name);
       const result = switchCurrentChatPlotPreset_ACU(normalized, { source: 'ui_v2', save: true });
@@ -226,8 +206,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return true;
     },
 
-    /** 清除当前聊天 binding，回退到跟随全局。 */
-    /** D23.2：标记某预设为全局默认。 */
     setDefaultPreset(name: string): boolean {
       if (isDefaultPlotPresetSelection_ACU(name)) {
         const result = applyGlobalPlotPresetSelectionForEditor_ACU('', {
@@ -249,17 +227,15 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return true;
     },
 
-    /** D23.4 第二层：页面级"剧情推进 API 预设"。空串 = 跟随当前活动 API。 */
     setPageApiPreset(name: string): void {
       const next = String(name || '').trim();
       const result = setFeatureApiPreset_ACU('plot', next);
       if (!result.ok) {
-        return; // 校验失败（预设不存在）或保存失败；store 保持原值
+        return;
       }
       this.pageApiPresetName = next;
     },
 
-    /** D23.4 第一层：任务 API 单独选择。空串清除单独选择。 */
     setTaskApiOverride(taskId: string, presetName: string): void {
       const id = String(taskId || '').trim();
       if (!id) return;
@@ -276,7 +252,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       this.taskApiOverrides = cleaned;
     },
 
-    /** 创建/覆盖一个全局预设。`originalName` 用于重命名场景。 */
     savePreset(preset: AcuV2PlotPreset, originalName = ''): boolean {
       const newName = String(preset.name || '').trim();
       if (!newName) return false;
@@ -288,7 +263,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const oldName = String(originalName || '').trim();
       const idxByNew = list.findIndex((p: any) => p?.name === newName);
       const idxByOld = oldName ? list.findIndex((p: any) => p?.name === oldName) : -1;
-      // 新建或改名撞上另一个已有预设时 fail-closed，不静默覆盖它（改名时还会残留旧预设）。
       if (idxByNew >= 0 && newName !== oldName) return false;
 
       if (oldName && oldName !== newName && idxByOld >= 0 && idxByNew < 0) {
@@ -301,7 +275,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         list.push(normalized);
       }
 
-      // 默认预设 / 当前 binding 的重命名同步
       if (oldName && oldName !== newName) {
         if (plot.lastUsedPresetName === oldName) plot.lastUsedPresetName = newName;
         const binding = getPlotPresetBindingForChat_ACU();
@@ -315,7 +288,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         }
       }
 
-      // 如果当前活动预设就是被改的这个，把改动 apply 到运行时
       const activeName = getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal: true });
       if (activeName === newName || activeName === oldName) {
         applyPlotPresetToSettings_ACU(plot, normalized);
@@ -326,7 +298,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return saved;
     },
 
-    /** 删除指定预设。 */
     deletePreset(name: string): boolean {
       const target = String(name || '').trim();
       if (!target) return false;
@@ -346,7 +317,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return saved;
     },
 
-    /** 导入前列出会被同名覆盖的已有预设；JSON 无效或没有有效预设时返回 null。 */
     listImportConflicts(json: string): string[] | null {
       let parsed: any;
       try {
@@ -361,7 +331,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         .filter(name => name && existing.has(name));
     },
 
-    /** 导入预设 JSON（沿用旧版导出的文件格式，旧文件仍可导入）；同名覆盖。返回第一个有效预设名或 null。 */
     importPresetFromJson(json: string): string | null {
       let parsed: any;
       try {
@@ -391,7 +360,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
 
       if (!firstImportedName) return null;
       plot.promptPresets = list;
-      // 覆盖到当前生效预设时同步应用到运行时，否则运行时仍按旧内容执行
       const activeName = getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal: true });
       const activeImported = activeName ? list.find((preset: any) => preset?.name === activeName) : null;
       if (activeImported && presetPayloads.includes(activeImported)) {
@@ -402,7 +370,6 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return saved ? firstImportedName : null;
     },
 
-    /** 导出指定预设为 JSON。返回 string 或 null（找不到时）。 */
     exportPresetAsJson(name: string): string | null {
       const idx = findPresetIndex(this.presets, name);
       if (idx < 0) return null;

@@ -1,17 +1,3 @@
-/**
- * service/table/runtime-only-pending-state.ts — 运行时未落盘变更登记。
- *
- * 开放 API 的 CRUD/SQL 写入允许 skipChatSave（skipSave / isImportMode）：只改 live runtime，
- * 不写聊天 V2 帧。V2 是 operation log 语义，后续任何普通写入只追加自己的 operation，
- * 不会像旧版那样把整份运行时快照带回聊天。于是这些行只存在于 runtime：
- * 楼层帧里没有对应数据、表格状态显示未初始、填表基底（聊天回放）看不到它们，
- * AI 把已存在的行重新 INSERT，提交时撞 live SQLite 的 UNIQUE 约束或把行数翻倍。
- *
- * 本模块按 (chatKey, isolationKey) 登记「哪些表有未落盘的运行时变更」以及
- * 已被删除但仍需写回聊天的 tombstone；真正的落盘由 runtime-only-pending-flush
- * 在下一次普通持久化写入 / 填表开始前完成。
- * 这里刻意不依赖任何 service 模块，避免与提交模型形成循环导入。
- */
 
 export type RuntimeOnlyPendingScope_ACU = {
   chatKey?: string | null;
@@ -19,10 +5,8 @@ export type RuntimeOnlyPendingScope_ACU = {
 };
 
 export type RuntimeOnlyPendingSnapshot_ACU = {
-  /** true 表示曾有 kind:'all' 的写入，需按当前运行时全部表处理。 */
   all: boolean;
   sheetKeys: string[];
-  /** 已在 runtime 中删除、但仍需写回聊天以阻止旧表复活。 */
   deletedSheetKeys?: string[];
 };
 
@@ -42,7 +26,6 @@ export type RuntimeOnlyPendingFlushResult_ACU = {
 };
 
 const pendingByScope_ACU = new Map<string, PendingState_ACU>();
-// 每次登记加一：锁外比对会让出执行权，比对期间有新登记时不能按旧快照清账
 let pendingMarkSeq_ACU = 0;
 
 export function getRuntimeOnlyPendingMarkSeq_ACU(): number {
@@ -62,10 +45,6 @@ export function buildRuntimeOnlyPendingScopeKey_ACU(scope: RuntimeOnlyPendingSco
   ].join('::');
 }
 
-/**
- * 从写集提取受影响的表。任何 kind:'all' 或缺少 sheetKey 的单元都视为「全部表」，
- * 宁可多登记也不能漏掉 runtime-only 变更。
- */
 export function extractPendingSheetKeysFromWriteSet_ACU(
   writeSet: ReadonlyArray<{ kind: string; sheetKey?: string } | null | undefined> | null | undefined,
 ): { all: boolean; sheetKeys: string[] } {
@@ -119,7 +98,6 @@ export function hasRuntimeOnlyPendingSheets_ACU(scope: RuntimeOnlyPendingScope_A
   return readRuntimeOnlyPendingSheets_ACU(scope) !== null;
 }
 
-/** 不传 scope 时清空全部登记（测试/聊天切换收尾用）。 */
 export function clearRuntimeOnlyPendingSheets_ACU(scope?: RuntimeOnlyPendingScope_ACU): void {
   if (!scope) {
     pendingByScope_ACU.clear();
@@ -128,13 +106,6 @@ export function clearRuntimeOnlyPendingSheets_ACU(scope?: RuntimeOnlyPendingScop
   pendingByScope_ACU.delete(buildRuntimeOnlyPendingScopeKey_ACU(scope));
 }
 
-/**
- * 按表集合条件化清除登记：只移除给定的 sheetKey（以及可选的 all 标记），保留同 scope
- * 下其他并发登记；清除后若无任何残留登记才删除整个 scope 条目。
- *
- * 供 runtime-only-pending-flush 在提交事务内（持锁中）按「本次实际处理集」清账使用，
- * 替代会吞掉并发写者新登记的全量 clearRuntimeOnlyPendingSheets_ACU（原 API 保持兼容）。
- */
 export function clearRuntimeOnlyPendingSheetKeys_ACU(
   scope: RuntimeOnlyPendingScope_ACU,
   sheetKeys: readonly string[],
@@ -155,10 +126,6 @@ export function clearRuntimeOnlyPendingSheetKeys_ACU(
   }
 }
 
-/**
- * 落盘器由 runtime-only-pending-flush 注册；提交模型通过本入口触发，
- * 避免 table-update-commit ↔ flush 之间的直接循环导入。未注册时静默跳过。
- */
 export function registerRuntimeOnlyPendingFlusher_ACU(flusher: PendingFlusher_ACU | null): void {
   registeredFlusher_ACU = flusher;
 }

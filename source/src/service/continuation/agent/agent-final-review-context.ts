@@ -14,7 +14,6 @@ export interface AgentFinalReviewEvidence_ACU {
   supplementalMaterials: string;
   worldbookEvidence: string;
   worldbookSeeds: string[];
-  /** 伏笔账本与信息差时间线全文：终审快照的固定栏目，也计入固定证据门。 */
   hooksLedger: string;
   infoGap: string;
   fixedReadKeys: string[];

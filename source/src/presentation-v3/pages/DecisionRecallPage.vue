@@ -271,7 +271,6 @@ const maxTotal = DECISION_RECALL_MAX_TOTAL_ACU;
 const maxRetries = DECISION_RECALL_MAX_RETRIES_LIMIT_ACU;
 const maxBatchSize = DECISION_RECALL_MAX_BATCH_SIZE_ACU;
 const maxContextFloors = DECISION_RECALL_MAX_CONTEXT_AI_FLOORS_ACU;
-/** 召回规则里不常改的几项收起（同填表工作台的高级参数）；改过任何一项就标为自定义。 */
 const advancedOpen = ref(false);
 const advancedCustomized = computed(() => {
   const value = store.settings;
@@ -283,7 +282,6 @@ const advancedCustomized = computed(() => {
 });
 const maxJudgeRuns = DECISION_RECALL_MAX_JUDGE_RUNS_ACU;
 const maxConcurrency = DECISION_RECALL_MAX_CONCURRENCY_ACU;
-/** 总时限按判定次数放宽。 */
 const totalSeconds = computed(() => Math.round(resolveDecisionRecallTotalTimeoutMs_ACU(store.settings.judgeRuns) / 1000));
 const codesPlaceholder = DECISION_RECALL_CODES_PLACEHOLDER_ACU;
 const contextLabel = computed(() => (store.settings.contextAiFloors > 0
@@ -344,7 +342,6 @@ const MODEL_FIELD_ACU: Record<DecisionRecallProvider_ACU, 'customModel' | 'silic
   aihubmix: 'aihubmixModel',
 };
 
-/** 常用模型列表：只用来快速填入；填的模型名不在列表里时下拉显示占位文字。 */
 const modelOptions = computed(() => store.activeModels.map(model => ({ value: model.id, label: model.free ? `${model.name}（免费）` : model.name })));
 const DEFAULT_MODEL_ACU: Record<DecisionRecallProvider_ACU, string> = {
   custom: '',
@@ -373,13 +370,11 @@ function setKey(value: string | number): void {
 function setModel(value: string): void {
   store.patch({ [MODEL_FIELD_ACU[store.settings.provider]]: value });
 }
-/** 清空时规整回默认模型，与原值相同时输入框不会自己刷新：换 key 重绘。 */
 function setModelText(value: string | number): void {
   setModel(String(value));
   inputKey.value += 1;
 }
 
-/** 清空或填超范围时规整后的值可能与原值相同，输入框不会自己刷新：换个 key 让它按规整后的值重绘。 */
 const inputKey = ref(0);
 function setNumber(key: 'recallCount' | 'maxRetries' | 'contextAiFloors' | 'batchSize' | 'judgeRuns' | 'concurrency', value: string | number): void {
   store.patch({ [key]: value });
@@ -388,7 +383,6 @@ function setNumber(key: 'recallCount' | 'maxRetries' | 'contextAiFloors' | 'batc
 
 function setMode(value: string): void {
   if (!store.patch({ mode: value })) return;
-  // 剧情推进入口随用法灰显 / 恢复
   routerStore.syncFeatureGatesFromSettings();
   toastStore.info(value === 'standalone'
     ? '已改为单独召回：剧情推进暂停。'

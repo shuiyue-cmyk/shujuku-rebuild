@@ -22,7 +22,6 @@ export interface ExistingSheetIdentity_ACU {
 }
 
 export interface StableSheetKeyAllocationOptions_ACU {
-  /** Persisted identities are immutable: allocation may not rewrite their keys. */
   existing?: readonly ExistingSheetIdentity_ACU[];
 }
 
@@ -31,7 +30,6 @@ export interface StableSheetKeyAllocation_ACU {
   diagnostics: SheetNameDiagnostic_ACU[];
 }
 
-/** One physical-table-name collision: distinct sheetKeys resolving to the same slug. */
 export interface PhysicalTableNameCollision_ACU {
   physicalTableName: string;
   sheetKeys: string[];
@@ -39,12 +37,6 @@ export interface PhysicalTableNameCollision_ACU {
   reason: 'identity_merge_failed' | 'homophone_distinct_names';
 }
 
-/**
- * Thrown when two distinct sheets resolve to the same physical table name.
- * This is a fail-loud signal: the user must rename one of the colliding tables.
- * It is never recovered from by silently mutating a name, because that would
- * reintroduce set-dependent drift.
- */
 export class PhysicalTableNameCollisionError_ACU extends Error {
   readonly collisions: PhysicalTableNameCollision_ACU[];
   constructor(collisions: PhysicalTableNameCollision_ACU[]) {
@@ -60,34 +52,23 @@ export class PhysicalTableNameCollisionError_ACU extends Error {
   }
 }
 
-/** Comparison-only normalization. Never write this value back to the display name. */
 export function canonicalizeDisplayName_ACU(value: unknown): string {
   return String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
 }
 
-/*
- * 拼音表名片段缓存只依赖规范化名称和长度限制，结果可跨聊天复用。
- * 按表键缓存会在改名后命中旧结果。超过容量时清空缓存。
- */
 const SLUG_MEMO_LIMIT_ACU = 256;
 const slugMemo_ACU = new Map<string, string>();
 
-/** 拼音与整库解析的结构计数（仅测试打开；不设墙钟阈值）。 */
 export interface SheetPhysicalNameCounters_ACU {
-  /** toAsciiSlug_ACU 的总进入次数（含记忆化命中）。 */
   slugCalls: number;
-  /** 真正跑过 pinyin-pro 的次数（记忆化未命中的键数）。 */
   slugComputes: number;
-  /** 命中记忆化的次数。 */
   slugMemoHits: number;
-  /** resolvePhysicalTableNames_ACU 真正解析整库的次数（O(S) 工作单元）。 */
   physicalResolves: number;
 }
 
 const physicalNameCounters_ACU: SheetPhysicalNameCounters_ACU = { slugCalls: 0, slugComputes: 0, slugMemoHits: 0, physicalResolves: 0 };
 let physicalNameCountersEnabled_ACU = false;
 
-/** 仅供测试：打开计数并清空记忆化。 */
 export function __resetSheetPhysicalNameMemoForTests_ACU(): void {
   physicalNameCounters_ACU.slugCalls = 0;
   physicalNameCounters_ACU.slugComputes = 0;
@@ -97,12 +78,10 @@ export function __resetSheetPhysicalNameMemoForTests_ACU(): void {
   slugMemo_ACU.clear();
 }
 
-/** 仅供测试：读取计数快照。 */
 export function __readSheetPhysicalNameCountersForTests_ACU(): SheetPhysicalNameCounters_ACU {
   return { ...physicalNameCounters_ACU };
 }
 
-/** Converts a display value to an ASCII slug using the locked pinyin-pro dictionary. */
 export function toAsciiSlug_ACU(value: unknown, maxLength = MAX_SHEET_SLUG_LENGTH_ACU): string {
   const canonical = canonicalizeDisplayName_ACU(value);
   if (!canonical) return '';
@@ -133,32 +112,17 @@ export function toAsciiSlug_ACU(value: unknown, maxLength = MAX_SHEET_SLUG_LENGT
   return slug;
 }
 
-/** Returns an unreserved candidate only; callers must allocate before persisting it. */
 export function buildStableSheetKeyCandidate_ACU(displayName: unknown): string | null {
   const slug = toAsciiSlug_ACU(displayName);
   return slug ? `sheet_${slug}` : null;
 }
 
-/**
- * Runtime SQLite names are derived from the display name, not from a legacy
- * CREATE TABLE identifier embedded in user-authored DDL. Each name is a
- * deterministic pure function of the sheet's own display name and is
- * independent of which other sheets are present, so building/filling/exporting
- * always agree. Duplicate slugs are a hard error (see the fail-loud note below).
- */
 export function resolvePhysicalTableNames_ACU(data: TableDataObject_ACU | Record<string, unknown>): Map<string, string> {
   if (physicalNameCountersEnabled_ACU) physicalNameCounters_ACU.physicalResolves += 1;
   const entries = Object.keys(data || {})
     .filter(sheetKey => sheetKey.startsWith('sheet_'))
     .sort()
     .map(sheetKey => ({ sheetKey, sheet: (data as Record<string, Sheet_ACU>)[sheetKey] }));
-  // 物理表名是 sheetKey 的确定性纯函数（仅由该 sheet 的显示名 slug 决定），
-  // 绝不依赖“当前还有哪些别的表在场”。这样建表、填表、导出三处对同一 sheetKey
-  // 永远解析出同一个名字，从根上消除集合漂移导致的 no such table。
-  //
-  // 拼音 slug 相同但 sheetKey 不同 = 真实物理表名冲突。此处 fail-loud 抛出，
-  // 而不是静默追加 hash 令两表分叉——静默重命名会随入参集合变化重新产生漂移。
-  // 冲突应由启动自检提前拦截并提示用户改名（见 assertNoPhysicalTableNameCollision_ACU）。
   const result = new Map<string, string>();
   const ownerBySlug = new Map<string, { sheetKey: string; sheet: Sheet_ACU | null | undefined }>();
   const collisions: PhysicalTableNameCollision_ACU[] = [];
@@ -179,13 +143,6 @@ export function resolvePhysicalTableNames_ACU(data: TableDataObject_ACU | Record
   return result;
 }
 
-/**
- * Reads a sheetKey out of an already-resolved physical-name map (see
- * resolvePhysicalTableNames_ACU). Throws the same error as
- * getPhysicalTableNameForSheet_ACU when the sheetKey is absent.
- * Hot loops that hold a resolved map MUST use this instead of re-resolving
- * the whole table data per sheet (O(S^2) pinyin slug work).
- */
 export function getPhysicalTableNameFromResolvedMap_ACU(
   resolved: ReadonlyMap<string, string>,
   sheetKey: string,
@@ -199,27 +156,8 @@ export function getPhysicalTableNameForSheet_ACU(data: TableDataObject_ACU | Rec
   return getPhysicalTableNameFromResolvedMap_ACU(resolvePhysicalTableNames_ACU(data), sheetKey);
 }
 
-/**
- * 热循环用的惰性物理表名解析器：整库只 resolve 一次，之后全部查表。
- *
- * 等价性（逐字、逐异常、逐抛错时机）：对固定 data，resolvePhysicalTableNames_ACU
- * 是纯函数，于是
- *   getPhysicalTableNameForSheet_ACU(data, k)
- *     ≡ getPhysicalTableNameFromResolvedMap_ACU(resolvePhysicalTableNames_ACU(data), k)
- * 本解析器只做一件事：把右侧那次 resolve **延迟到第一次 get**。
- * - 逐表路径在第 i 次 get 抛错时，本解析器也在第 i 次 get 抛同一个
- *   PhysicalTableNameCollisionError_ACU（同一句话、同一 collisions 明细）；
- * - 逐表路径在整循环都没走到解析点时（休眠表、缺 runtime schema descriptor 等
- *   提前 return/continue）不解析、也就不会抛撞名错，本解析器同样一次都不解析。
- * 因此把循环内的 `getPhysicalTableNameForSheet_ACU(data, k)` 换成
- * `resolver.get(k)`（data 在循环内不变）是纯性能替换，不改任何判定。
- * 碰撞消解规则完全由 resolvePhysicalTableNames_ACU 决定（fail-loud，不追加
- * hash、不按入参集合分叉），两条路径不存在规则差异的可能。
- */
 export interface PhysicalTableNameResolver_ACU {
-  /** 与 getPhysicalTableNameForSheet_ACU(data, sheetKey) 逐字同结果、同异常。 */
   get(sheetKey: string): string;
-  /** 已解析的整库映射；首次 get 之前为 null（用于诊断与测试）。 */
   readonly resolved: ReadonlyMap<string, string> | null;
 }
 
@@ -238,15 +176,12 @@ export function createPhysicalTableNameResolver_ACU(
   };
 }
 
-/** Use resolvePhysicalTableNames_ACU whenever collision arbitration is possible. */
 export function resolvePhysicalTableName_ACU(sheet: Sheet_ACU | null | undefined, sheetKey: string): string {
   return physicalTableNameBase_ACU(sheet, sheetKey);
 }
 
 function physicalTableNameBase_ACU(sheet: Sheet_ACU | null | undefined, sheetKey: string): string {
   const displaySlug = toAsciiSlug_ACU(sheet?.name).replace(/_/g, '');
-  // 显示名 slug 非空时 keySlug 是死值（下面 `displaySlug || keySlug` 必然短路），
-  // 跳过计算只为省掉一次拼音；产出的 candidate 与旧写法逐字相同。
   const keySlug = displaySlug
     ? ''
     : toAsciiSlug_ACU(String(sheetKey || '').replace(/^sheet_/, '')).replace(/_/g, '');
@@ -257,11 +192,6 @@ function physicalTableNameBase_ACU(sheet: Sheet_ACU | null | undefined, sheetKey
   return candidate.slice(0, MAX_PHYSICAL_TABLE_NAME_LENGTH_ACU) || 'table_sheet';
 }
 
-/**
- * Detects physical-table-name collisions without throwing. Startup self-check
- * uses this to fail loud before any DDL runs. Returns [] when every sheet maps
- * to a unique physical name.
- */
 export function detectPhysicalTableNameCollisions_ACU(
   data: TableDataObject_ACU | Record<string, unknown>,
 ): PhysicalTableNameCollision_ACU[] {
@@ -305,7 +235,6 @@ function buildPhysicalTableNameCollision_ACU(
   };
 }
 
-/** Startup guard: throws PhysicalTableNameCollisionError_ACU when any collision exists. */
 export function assertNoPhysicalTableNameCollision_ACU(
   data: TableDataObject_ACU | Record<string, unknown>,
 ): void {
@@ -315,10 +244,6 @@ export function assertNoPhysicalTableNameCollision_ACU(
   }
 }
 
-/**
- * Allocates identities for a new batch while preserving supplied persisted identities verbatim.
- * Colliding slugs receive a canonical-name hash, so new-key selection is input-order independent.
- */
 export function allocateStableSheetKeys_ACU(
   displayNames: readonly unknown[],
   options: StableSheetKeyAllocationOptions_ACU = {},

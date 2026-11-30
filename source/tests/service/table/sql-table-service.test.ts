@@ -1,19 +1,6 @@
-/**
- * tests/service/table/sql-table-service.test.ts
- * SqlTableService 单元测试
- *
- * 策略：
- * - splitSqlStatements / extractTableNamesFromStatements 是纯函数，直接测试
- * - SqlTableService 类方法需要 mock 外部依赖（state-manager/table-service/helpers-data-merge/name-mapper）
- *   但使用真实 SqliteEngine + SyncBridge 作为后端
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 
-// ═══════════════════════════════════════════════════════════════
-// Mock 设置（必须在 import 被测模块之前）
-// ═══════════════════════════════════════════════════════════════
 
-// mock log 函数
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
@@ -33,7 +20,6 @@ vi.mock('../../../src/shared/utils', () => ({
   }),
 }));
 
-// mock state-manager（settings/身份导出供 helpers-table-lock 的锁定差异回滚链使用）
 let mockCurrentJsonTableData: any = null;
 const mockLockSettings = vi.hoisted(() => ({ value: { tableUpdateLocks: {}, specialIndexLocks: {} } as any }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({
@@ -42,22 +28,18 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get settings_ACU() { return mockLockSettings.value; },
   currentChatFileIdentifier_ACU: 'test-chat',
   getCurrentIsolationKey_ACU: () => 'iso-key',
-  // 冷加载接线的取消信号：单测默认没有在飞的聊天变更，返回 null（与生产未中断时同形态）。
   getChatMutationAbortSignal_ACU: () => null,
 }));
 
-// mock settings-service（helpers-table-lock 的持久化依赖）
 vi.mock('../../../src/service/settings/settings-service', () => ({
   saveSettings_ACU: vi.fn(),
 }));
 
-// mock table-service
 const mockSaveIndependentTable = vi.fn().mockResolvedValue({ saved: true, messageIndex: 5 });
 vi.mock('../../../src/service/table/table-service', () => ({
   saveIndependentTableToChatHistory_ACU: (...args: any[]) => mockSaveIndependentTable(...args),
 }));
 
-// mock helpers-data-merge
 const mockMergeAll = vi.fn();
 const mockSeedGreetingLocalData = vi.fn().mockResolvedValue(false);
 vi.mock('../../../src/service/runtime/helpers-data-merge', () => ({
@@ -65,7 +47,6 @@ vi.mock('../../../src/service/runtime/helpers-data-merge', () => ({
   seedGreetingLocalDataFromTemplate_ACU: (...args: any[]) => mockSeedGreetingLocalData(...args),
 }));
 
-// mock name-mapper
 const { mockPublishGlobalNameMapper, mockReleaseGlobalNameMapper, mockPublishGlobalNameMapperEmptySchema, mockCreateNameMapperOwnerToken } = vi.hoisted(() => ({
   mockPublishGlobalNameMapper: vi.fn(() => true),
   mockReleaseGlobalNameMapper: vi.fn(() => true),
@@ -79,7 +60,6 @@ vi.mock('../../../src/service/runtime/template-vars/name-mapper', () => ({
   releaseGlobalNameMapperForOwner_ACU: mockReleaseGlobalNameMapper,
 }));
 
-// mock chat-scope（getEffectiveSeedRowsForSheet_ACU + getCurrentChatTemplateScopeState_ACU）
 const mockGetEffectiveSeedRows = vi.fn().mockReturnValue([]);
 const mockGetCurrentChatTemplateScopeState = vi.fn().mockReturnValue(null);
 const mockShouldUseInitialSeedRows = vi.fn().mockReturnValue(false);
@@ -106,20 +86,17 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   }),
 }));
 
-// mock template-preset-service
 const mockGetTemplatePreset = vi.fn().mockReturnValue(null);
 vi.mock('../../../src/service/template/template-preset-service', () => ({
   getTemplatePreset_ACU: (...args: any[]) => mockGetTemplatePreset(...args),
 }));
 
-// mock json-helpers
 vi.mock('../../../src/shared/json-helpers', () => ({
   safeJsonParse_ACU: vi.fn((str: string, fallback: any) => {
     try { return JSON.parse(str); } catch { return fallback; }
   }),
 }));
 
-// 现在 import 被测模块
 import {
   applyParameterizedSqlMutationToTableDataSnapshot_ACU,
   applySqlEditsToTableDataSnapshot_ACU,
@@ -140,9 +117,6 @@ import {
   extractTableNamesFromStatements,
 } from '../../../src/service/table/sql-table-service';
 import { parseTableTemplateJson_ACU } from '../../../src/shared/utils';
-// ═══════════════════════════════════════════════════════════════
-// 回归：新卡首次填表时 rebind 必须覆盖模板里的表（no such table 修复）
-// ═══════════════════════════════════════════════════════════════
 describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
   const protagonistDdl = `CREATE TABLE protagonist_info ( -- 主角信息表\n  row_id INTEGER PRIMARY KEY, -- 行号\n  name TEXT -- 姓名\n);`;
   const templateData: any = {
@@ -167,7 +141,6 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
       mode: 'chat_override',
       templateStr: JSON.stringify(templateData),
     });
-    // 场景 A：新卡首次填表，baseSnapshot 里还没有这张表。
     const emptySnapshot: any = { mate: {} };
     const [rebound] = rebindSqlMutationTableIdentifiers_ACU(
       ["INSERT INTO protagonist_info (row_id, name) VALUES (1, '阿不思')"],
@@ -247,7 +220,6 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
       ...templateData,
       sheet_duplicate: { ...templateData.sheet_zhujue, uid: 'duplicate', name: '重复表' },
     } as any;
-    // 冲突英文名不再被当作“未知表”：结构化识别为歧义表名，fail-loud。
     expect(() => rebindSqlMutationTableIdentifiers_ACU(
       ['INSERT INTO protagonist_info (row_id, name) VALUES (1, \'不应写入\')'],
       conflictingTemplate,
@@ -257,7 +229,6 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
   });
 
   it('显式传 null 补充源时，列重绑也不读当前聊天模板（调用方完全控制）', () => {
-    // 当前聊天模板：同名表 + 作者 DDL 列名 name（位置对齐“姓名”列）。
     const snapshotTemplateDdl = `CREATE TABLE protagonist_info (\n  row_id INTEGER PRIMARY KEY,\n  name TEXT -- 姓名\n);`;
     mockGetCurrentChatTemplateScopeState.mockReturnValue({
       mode: 'chat_override',
@@ -274,7 +245,6 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
         },
       }),
     });
-    // 历史快照：同名表，但列结构只来自快照自身（无作者 DDL）。
     const snapshotData: any = {
       mate: {},
       sheet_zhujue: {
@@ -291,8 +261,6 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
       snapshotData,
       null,
     );
-    // name 只是当前模板的作者 DDL 列名，不是快照 schema 的列：必须原样保留，
-    // 交给 SQLite 报 no such column，而不是误重绑为快照物理列。
     expect(rebound).toContain('SET name =');
     mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
   });
@@ -300,9 +268,6 @@ describe('rebindSqlMutationTableIdentifiers_ACU · 模板别名补充', () => {
 
 
 
-// ═══════════════════════════════════════════════════════════════
-// 纯函数测试：splitSqlStatements
-// ═══════════════════════════════════════════════════════════════
 describe('splitSqlStatements', () => {
 
   it('跳过字符串内的分号（单引号）', () => {
@@ -336,9 +301,6 @@ describe('splitSqlStatements', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// 纯函数测试：extractTableNamesFromStatements
-// ═══════════════════════════════════════════════════════════════
 describe('normalizeSqlStatementsForRuntimeLog_ACU', () => {
   it('不删除 SQL 字符串字面量中的 HTML 标记', () => {
     const [statement] = normalizeSqlStatementsForRuntimeLog_ACU(
@@ -367,9 +329,6 @@ describe('extractTableNamesFromStatements', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// SqlTableService 类测试
-// ═══════════════════════════════════════════════════════════════
 describe('applySqlEditsToTableDataSnapshot_ACU', () => {
   const TEST_DDL = `CREATE TABLE inventory (
     row_id INTEGER PRIMARY KEY,
@@ -411,18 +370,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     expect(mockCurrentJsonTableData).toBeNull();
   });
 
-  /**
-   * applySqlEditsToTableDataSnapshot_ACU 与 applyParameterizedSqlMutationToTableDataSnapshot
-   * 的 hydrate 必须与写入端/回放端用同一套 runtime DDL 口径（allowRuntimeDdlFallback）。
-   *
-   * 这两个函数是 update-orchestrator AI SQL 执行器（update-orchestrator.ts:2058）的
-   * 唯一入口：hydrate 的输入正是当前 canonical 基底（其 sourceData.ddl 是原串）。
-   * 若 hydrate 拒绝 fallback，同一份坏 DDL 的聊天在 loadFromChat / replaceAllData /
-   * 回放侧都能加载进 runtime，唯独 AI 填表整轮 {success:false} —— 写入端内部仍分叉。
-   *
-   * 列名必须与表头一致，否则命中「表头没有对应的 DDL 列」的列映射守卫（那是本就不该
-   * 放宽的 fail-closed），与本用例无关。
-   */
   it('坏 DDL 快照的 hydrate 沿用 runtime fallback 基底，UPDATE 在其上成功', async () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
     inputSnapshot.sheet_0.sourceData = {
@@ -436,23 +383,15 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
 
     expect(result.success, 'hydrate 必须回退到 fallback 基底，否则 AI 填表整轮失败').toBe(true);
     expect(result.workingData?.sheet_0.content).toEqual([['row_id', 'item_name', 'quantity'], ['1', '铁剑', '9']]);
-    // 坏 DDL 不得被改写：sourceData 保留原串，修复只发生在 runtime 侧
     expect(result.workingData?.sheet_0.sourceData.ddl).toContain('quantity INTEGER,)');
   });
 
-  /**
-   * applyParameterizedSqlMutationToTableDataSnapshot 的 hydrate 必须与
-   * applySqlEditsToTableDataSnapshot_ACU 用同一口径：两者都是 update-orchestrator
-   * AI SQL 执行器的 hydrate 入口（后者在 update-orchestrator.ts:2058），输入都是
-   * 当前 canonical 基底。只修一处，另一处仍会让坏 DDL 的 AI 填表整轮失败。
-   */
   it('坏 DDL 快照的参数化变异 hydrate 同样沿用 runtime fallback 基底', async () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
     inputSnapshot.sheet_0.sourceData = {
       ...inputSnapshot.sheet_0.sourceData,
       ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT, quantity INTEGER,)',
     };
-    // 参数化路径必须用 ? 占位符：hydrate 同样发生在 SQL 执行之前。
     const result = await applyParameterizedSqlMutationToTableDataSnapshot_ACU(
       'UPDATE inventory SET quantity = ? WHERE row_id = ?;',
       [9, 1],
@@ -604,7 +543,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     );
 
     expect(result.success).toBe(true);
-    // 原行（铁剑）保留，SELECT 结果行（支线任务, 7）以系统 row_id 物化插入。
     const rows = (result.workingData as any).sheet_0.content.slice(1);
     expect(rows).toHaveLength(2);
     expect(rows[1].slice(1)).toEqual(['支线任务', '7']);
@@ -626,9 +564,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
   });
 
   it('7.3 双轨：runtime 目标为 fallback 拼音，SQL 用模板 authored 英文列名 → 写入成功', async () => {
-    // 目标 sheet 无显式 DDL（fallback_missing），表头中文 → 物理列是确定性拼音。
-    // SQL 使用作者 DDL 英文名 item_name/quantity，经 supplemental（当前聊天模板）
-    // 的「DDL 列名 ↔ 表头显示名」结构对齐映射到目标拼音列。
     const inputSnapshot: any = {
       mate: { type: 'acu', version: 1 },
       sheet_0: {
@@ -673,9 +608,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
 
   it('7.3 双轨：runtime 目标为 explicit 英文 DDL，SQL 用 fallback 拼音列名 → 写入成功', async () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
-    // mapSqlColumnIdentifiers_ACU(['row_id', 'item_name', 'quantity']) 的确定性拼音为
-    // ['row_id', 'item_name', 'quantity']；为验证异名桥接，目标表头使用中文显示名，
-    // 并由显式 DDL 注释证明其与英文物理列的对应关系。
     inputSnapshot.sheet_0.sourceData.ddl = `CREATE TABLE inventory (
       row_id INTEGER PRIMARY KEY, -- 行号
       item_name TEXT NOT NULL, -- 物品名称
@@ -702,7 +634,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     );
     expect(result.success).toBe(false);
     expect(result.error).toContain('no such column');
-    // 零持久化：输入快照未被修改。
     expect(inputSnapshot.sheet_0.content).toEqual([['row_id', 'item_name', 'quantity'], ['1', '铁剑', '3']]);
   });
 
@@ -742,19 +673,16 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       );
 
       expect(result.success).toBe(true);
-      // 锁定行的修改已回滚
       expect(result.workingData?.sheet_0.content[1]).toEqual(['1', '铁剑', '3']);
       expect(result.revertedByLocks).toEqual([
         { sheetKey: 'sheet_0', tableName: '背包物品表', kind: 'cell_restored', rowId: '1', colName: 'quantity' },
       ]);
-      // 补偿语句必须与原始语句一起持久化（冷回放重放 SQL 时才能得到同样结果）
       const statements = (result.operations?.[0] as any).statements as string[];
       expect(statements).toHaveLength(2);
       expect(statements[0]).toContain('SET quantity = 99');
       expect(statements[1]).toBe(`UPDATE "beibaowupinbiao" SET "quantity" = '3' WHERE "row_id" = '1';`);
     });
 
-    // 锁定比对原先只看语句直接写的表；外键级联改到被锁的子表时锁会被绕过。
     it('R2A-12：外键级联删除波及被锁子表行时不得静默丢失锁定行', async () => {
       mockLockSettings.value.tableUpdateLocks = {
         [LOCK_SCOPE_KEY]: { sheet_child: { v: 2, rowIds: ['1'], colNames: [], cells: [] } },
@@ -779,7 +707,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
         JSON.parse(JSON.stringify(fkSnapshot)),
       );
 
-      // 父行已删，补偿重插子行必然撞外键：整批 fail-closed，而不是成功提交且锁定子行消失。
       expect(result.success).toBe(false);
       expect(result.workingData ?? null).toBeNull();
     });
@@ -819,7 +746,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     });
 
     it('legacy 索引锁自动迁移后同样生效', async () => {
-      // 旧格式：rows:[0] 指向第一条数据行（row_id=1）
       mockLockSettings.value.tableUpdateLocks = {
         [LOCK_SCOPE_KEY]: { sheet_0: { rows: [0], cols: [], cells: [] } },
       };
@@ -831,7 +757,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
 
       expect(result.success).toBe(true);
       expect(result.workingData?.sheet_0.content[1]).toEqual(['1', '铁剑', '3']);
-      // 迁移后存储升级为 v2 身份桶
       expect(mockLockSettings.value.tableUpdateLocks[LOCK_SCOPE_KEY].sheet_0.v).toBe(2);
       expect(mockLockSettings.value.tableUpdateLocks[LOCK_SCOPE_KEY].sheet_0.rowIds).toEqual(['1']);
     });
@@ -970,16 +895,12 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     )).toThrow('必须显式列出业务列');
   });
 
-  // ── 阶段 D：INSERT 列清单 token 级解析（test31 根因 3.3 注释残留）──
-  // tokenizer 天然跳过行注释/块注释/字符串；列间/列后注释不得残留在列项中。
   it('列间行注释与列后块注释不残留，row_id 物化仍按 token 语义工作', () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
-    // 目标物理表名 beibaowupinbiao（inventory 重绑后）；列间 `-- 注释`、列后 `/* */` 都合法。
     const sql = [
       "INSERT INTO beibaowupinbiao (item_name, -- 物品名\n  quantity /* 数量 */) VALUES ('药水', 5)",
     ];
     const result = materializeSystemRowIdsForSqlInserts_ACU(sql, inputSnapshot);
-    // 物化后列名只保留 token 语义，注释已消失；row_id 前置，业务列原文保留。
     expect(result).toEqual([
       "INSERT INTO beibaowupinbiao (row_id, item_name, quantity) VALUES (2, '药水', 5)",
     ]);
@@ -987,7 +908,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
 
   it('字符串字面量中的注释样文本不参与列清单解析', () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
-    // 列名是 item_name、quantity，不是字符串里的 "-- 伪注释"。
     const sql = [
       "INSERT INTO beibaowupinbiao (item_name, quantity) VALUES ('-- 伪注释', 5)",
     ];
@@ -1027,7 +947,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       ['INSERT INTO beibaowupinbiao VALUES (1, \'药水\', 5)'],
       inputSnapshot,
     )).toThrow('必须显式列出业务列');
-    // 带显式列清单但当前路径没有 SELECT 预执行器 → 仍拒绝。
     expect(() => materializeSystemRowIdsForSqlInserts_ACU(
       ['INSERT INTO beibaowupinbiao (item_name, quantity) SELECT item_name, quantity FROM other'],
       inputSnapshot,
@@ -1045,7 +964,6 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
     ]);
   });
 
-  // ── 修复六：AI SQL 语法宽容 ──
 
   it('INSERT OR IGNORE/ABORT/FAIL/ROLLBACK 保留冲突子句前缀并照常物化系统 row_id', () => {
     const inputSnapshot = JSON.parse(JSON.stringify(snapshotTableData));
@@ -1370,13 +1288,9 @@ describe('buildSqlSheetBatchOperations_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// SqlTableService 类测试
-// ═══════════════════════════════════════════════════════════════
 describe('SqlTableService', () => {
   let service: SqlTableService;
 
-  // 构造测试用的 TableDataObject
   const TEST_DDL = `CREATE TABLE inventory (
     row_id INTEGER PRIMARY KEY,
     item_name TEXT NOT NULL,
@@ -1406,7 +1320,6 @@ describe('SqlTableService', () => {
     mockPublishGlobalNameMapper.mockReturnValue(true);
     mockReleaseGlobalNameMapper.mockReturnValue(true);
     mockPublishGlobalNameMapperEmptySchema.mockReturnValue(true);
-    // 重置 mock 返回值，防止测试之间的状态泄漏
     mockGetEffectiveSeedRows.mockReturnValue([]);
     mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
     mockShouldUseInitialSeedRows.mockReturnValue(false);
@@ -1417,13 +1330,9 @@ describe('SqlTableService', () => {
   });
 
   afterAll(() => {
-    // 确保清理
     try { service?.dispose(); } catch (_) {}
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // loadFromChat
-  // ═══════════════════════════════════════════════════════════════
   describe('loadFromChat', () => {
 
     it('无数据且无可解析模板时标记空 schema，不留下未绑定的 mapper', async () => {
@@ -1431,8 +1340,6 @@ describe('SqlTableService', () => {
 
       const result = await service.loadFromChat();
 
-      // runtime 已就绪但没有任何表。必须显式标记空 schema，
-      // 否则同步读门禁会把正常的新聊天误报成 mapper 意外丢失。
       expect(result.source).toBe('empty');
       expect(service.isReady()).toBe(true);
       expect(mockPublishGlobalNameMapperEmptySchema).toHaveBeenCalledTimes(1);
@@ -1482,8 +1389,6 @@ describe('SqlTableService', () => {
     });
 
 
-    // executeQuery 是只读入口（模板变量、SQL 控制台、对外 API 都走它），引擎层必须拒绝写与多语句，
-    // 不能只靠文本校验器——校验器被绕过时，这里是最后一道门。
     it('executeQuery 拒绝写语句与多语句，数据不变', async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
       await service.loadFromChat();
@@ -1618,7 +1523,6 @@ describe('SqlTableService', () => {
 
       expect(result.loaded).toBe(false);
       expect(result.error).toContain('name_mapper_publish_rejected');
-      // 没有可信映射时中文表名/列名会被原样下发给 SQLite，绝不能对外 ready。
       expect(service.isReady()).toBe(false);
     });
 
@@ -1641,9 +1545,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // applyEdits
-  // ═══════════════════════════════════════════════════════════════
   it('同步自动编号时可互换 UNIQUE 编码，保留真实 SQLite 行身份和其他单元格', async () => {
     const data = {
       mate: testTableData.mate,
@@ -1766,7 +1667,6 @@ describe('SqlTableService', () => {
         [1, '玄关重逢'],
       );
 
-      // 返回值带上本次已发布到 canonical 视图的同一份数据（提交链据此免掉第二次全库导出）。
       expect(result).toMatchObject({ changes: 1, errors: [] });
       expect(result.syncedView?.sheet_1?.content).toEqual([['row_id', 'summary'], ['1', '玄关重逢']]);
       expect(service.executeQuery('SELECT summary FROM historysummary WHERE row_id = 1').values).toEqual([['玄关重逢']]);
@@ -1802,10 +1702,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // [阶段 E] AI 写路径不再 reseed：seed 物化由 loadFromData 建表路径完成，
-  // applyEdits 只执行用户 SQL，空表保持空，等待 AI 初始化（避免双写 UNIQUE 业务键）。
-  // ═══════════════════════════════════════════════════════════════
   describe('applyEdits 不再在写路径 reseed', () => {
     beforeEach(async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
@@ -1824,7 +1720,6 @@ describe('SqlTableService', () => {
         ['2', '治疗药水', '5'],
       ]);
 
-      // 表为空，UPDATE 命中 0 行；seedRows 不应被自动回灌
       const result = service.applyEdits("UPDATE inventory SET quantity = 10 WHERE item_name = '铁剑';");
       expect(result.success).toBe(true);
 
@@ -1863,7 +1758,6 @@ describe('SqlTableService', () => {
         ['1', '铁剑', '3'],
       ]);
 
-      // AI 写路径不前置 reseed，INSERT 正常执行（不再与 seedRows 双写）
       const result = service.applyEdits("INSERT INTO inventory (item_name, quantity) VALUES ('新物品', 1);");
       expect(result.success).toBe(true);
 
@@ -1929,7 +1823,7 @@ describe('SqlTableService', () => {
           sourceData: {
             ddl: 'CREATE TABLE dormant_table (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL);',
           },
-          content: [['row_id', '', '']], // 第 2、3 列空业务表头
+          content: [['row_id', '', '']],
           updateConfig: {},
           exportConfig: {},
           orderNo: 2,
@@ -1943,12 +1837,10 @@ describe('SqlTableService', () => {
 
       const capturedScope = captureSqlTableApplyScope_ACU({ chat: originalChat, isolationKey: 'scope-dormant' });
 
-      // 有效表保留，休眠表剔除
       expect(capturedScope.activeSheetKeys).toEqual(['sheet_valid']);
       expect(capturedScope.templateData.sheet_valid).toBeDefined();
       expect(capturedScope.templateData.sheet_dormant).toBeUndefined();
       expect(capturedScope.templateDataWithRows.sheet_dormant).toBeUndefined();
-      // 脱敏诊断：只含 sheetKey / 显示名 / 空列序号
       expect(capturedScope.skippedSheets).toEqual([
         { sheetKey: 'sheet_dormant', name: '空表头表', emptyHeaderIndexes: [2, 3] },
       ]);
@@ -1971,7 +1863,7 @@ describe('SqlTableService', () => {
           uid: 'dormant_b',
           name: '空表头B',
           sourceData: { ddl: 'CREATE TABLE dormant_b (row_id INTEGER PRIMARY KEY, value TEXT);' },
-          content: [['row_id', null]], // 首列占位合法，第 2 列 null
+          content: [['row_id', null]],
           updateConfig: {},
           exportConfig: {},
           orderNo: 2,
@@ -1985,7 +1877,6 @@ describe('SqlTableService', () => {
 
       const capturedScope = captureSqlTableApplyScope_ACU({ chat: originalChat, isolationKey: 'scope-all-dormant' });
 
-      // 空 activeSheetKeys 表示“已知无活动表”，不是 null（null 表示范围未知、不过滤）
       expect(capturedScope.activeSheetKeys).toEqual([]);
       expect(capturedScope.templateData.mate).toEqual({ type: 'acu', version: 1 });
       expect(capturedScope.templateData.sheet_a).toBeUndefined();
@@ -2030,8 +1921,6 @@ describe('SqlTableService', () => {
 
       mockGetEffectiveSeedRows.mockReturnValue([]);
       const capturedScope = captureSqlTableApplyScope_ACU({ chat: originalChat, isolationKey: 'scope-a' });
-      // 模拟 AI await 期间全局聊天已切到 chat-b。若提交仍走隐式全局 fallback，
-      // memory_summary 不会建表，下面的 INSERT 会以 no such table 失败。
       mockGetCurrentChatTemplateScopeState.mockImplementation(() => ({
         mode: 'chat_override',
         templateStr: JSON.stringify(switchedTemplate),
@@ -2085,13 +1974,7 @@ describe('SqlTableService', () => {
       ]);
     });
 
-    // test31 复现矩阵：无 DDL fallback 表写错列。
-    // 阶段 E 修复后：rebind 对 registry 未知 INSERT 列执行前抛
-    // SQL_INSERT_UNKNOWN_COLUMN_ACU（结构化拒绝），错误只含表名/列名/允许列，
-    // 不含 VALUES 与完整 SQL；零 SQLite mutation。
     it('test31 无 DDL fallback 表：未知列必须在 SQLite mutation 前结构化拒绝，数据库内容不变且错误脱敏', () => {
-      // 构造无 DDL 的 inventory（fallback 列：row_id/item_name/quantity），
-      // AI 拼写漂移写 xiang_xiang_guan_wu_pin / di_di_an_lei_xing 属于未知列。
       mockMergeAll.mockResolvedValue({
         mate: { type: 'acu', version: 1 },
         sheet_0: {
@@ -2116,14 +1999,11 @@ describe('SqlTableService', () => {
         caughtError = error;
       }
       expect(caughtError).toBeTruthy();
-      // 阶段 E：执行前结构化拒绝，错误码必须是 SQL_INSERT_UNKNOWN_COLUMN_ACU。
       const message = caughtError instanceof Error ? caughtError.message : String(caughtError);
       expect(message).toContain('SQL_INSERT_UNKNOWN_COLUMN_ACU');
-      // 脱敏：错误不得含 VALUES 里的业务值（'错误列'），也不得含完整 SQL。
       expect(message).not.toContain('错误列');
       expect(message).not.toContain('INSERT INTO');
 
-      // 无论采用哪种拒绝路径，数据库内容必须保持原样：零 mutation。
       const count = service.executeQuery('SELECT COUNT(*) AS cnt FROM inventory').values[0][0];
       expect(count).toBe(0);
       expect(service.getCurrentData()?.sheet_0.content).toEqual([
@@ -2163,8 +2043,6 @@ describe('SqlTableService', () => {
     });
 
     it('AI 等待期间 live SQLite schema 漂移时提交前 fail-closed：抛 SQL_RUNTIME_SCHEMA_STALE_ACU 且零 mutation', async () => {
-      // 顶层 utils mock 把 hashUserInput_ACU 固定成常量 digest，无法区分 schema 差异。
-      // 本测试临时改为基于输入的可变 digest，验证后立即恢复，避免影响其他测试。
       const utilsModule = await import('../../../src/shared/utils');
       const originalHashImpl = (utilsModule as any).hashUserInput_ACU.getMockImplementation();
       (utilsModule as any).hashUserInput_ACU.mockImplementation((text: string) => (text ? `digest:${text}` : ''));
@@ -2190,8 +2068,6 @@ describe('SqlTableService', () => {
       const frozenDigest = scope.runtimeSchema?.digest;
       expect(frozenDigest).toBeTruthy();
 
-      // 模拟 AI 请求等待期间另一实例/用户修改了 live SQLite schema：
-      // 重新 load 一份「DDL 增加新列」的数据，刷新 runtime descriptor → digest 变化。
       const driftedData = JSON.parse(JSON.stringify(await mockMergeAll()));
       driftedData.sheet_0.sourceData.ddl = `CREATE TABLE inventory (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  item_name TEXT, -- 物品名\n  quantity INTEGER, -- 数量\n  extra_col TEXT -- 新增列\n);`;
       driftedData.sheet_0.content = [
@@ -2200,7 +2076,6 @@ describe('SqlTableService', () => {
       ];
       const reload = await service.loadFromData(driftedData);
       expect(reload.loaded).toBe(true);
-      // 诊断：reload 后 live descriptor 的 digest 应与冻结 digest 不同。
       const afterReloadData = service.getCurrentData() as any;
       const afterReloadScope = captureSqlTableApplyScope_ACU({
         chat: [{ mes: 'stale-drift-after' }],
@@ -2217,21 +2092,16 @@ describe('SqlTableService', () => {
       } catch (error: any) {
         caught = error;
       } finally {
-        // 确保无论断言结果如何都恢复 hash mock，避免泄漏到后续测试。
         (utilsModule as any).hashUserInput_ACU.mockImplementation(originalHashImpl);
       }
 
       expect(caught).toBeInstanceOf(SqlRuntimeSchemaStaleError_ACU);
       expect(caught instanceof Error && String((caught as any).code)).toBe('SQL_RUNTIME_SCHEMA_STALE_ACU');
-      // 零 mutation：stale gate 阻止了本轮 AI SQL 写入（reload 自带的数据行不算）。
       expect(service.executeQuery('SELECT COUNT(*) AS cnt FROM inventory WHERE item_name = \'不应写入\'').values[0][0]).toBe(0);
       expect(service.executeQuery('SELECT COUNT(*) AS cnt FROM inventory').values[0][0]).toBe(1);
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // schema 门禁 digest 输入走窄接口（不做全库整行导出）
-  // ═══════════════════════════════════════════════════════════════
   describe('schema 门禁 digest 输入（窄接口路径）', () => {
     const singleSheetTemplate = () => ({
       mate: { type: 'acu', version: 1 },
@@ -2250,7 +2120,6 @@ describe('SqlTableService', () => {
       mockGetEffectiveSeedRows.mockReturnValue([]);
     });
 
-    /** 统计 schema 门禁期间发生的全库整行导出次数（旧实现每次 gate 必导一次）。 */
     function countExportsDuring(fn: () => void): number {
       const bridge = (service as any).syncBridge;
       const original = bridge.exportToTableData.bind(bridge);
@@ -2272,7 +2141,6 @@ describe('SqlTableService', () => {
       });
       expect(scope.runtimeSchema?.digest).toBeTruthy();
 
-      // 钉死新值：门禁零全库导出（同批其余导出为写前像/finalize/lock 差异比对所需）。
       const exportCount = countExportsDuring(() => {
         const result = service.applyEditsWithSystemRowIds([
           "INSERT INTO inventory (row_id, item_name, quantity) VALUES (900, '窄接口写入', 1);",
@@ -2283,8 +2151,6 @@ describe('SqlTableService', () => {
     });
 
     it('窄接口 digest 与旧全量导出算法在固定 fixture 下逐字相等（含 activeSheetKeys 过滤）', async () => {
-      // 顶层 utils mock 把 hashUserInput_ACU 固定成常量，无法比对 digest；
-      // 此处临时换成基于输入的 digest，验证后立即恢复。
       const utilsModule = await import('../../../src/shared/utils');
       const originalHashImpl = (utilsModule as any).hashUserInput_ACU.getMockImplementation();
       (utilsModule as any).hashUserInput_ACU.mockImplementation((text: string) => (text ? `digest:${text}` : ''));
@@ -2308,7 +2174,6 @@ describe('SqlTableService', () => {
           mode: 'chat_override',
           templateStr: JSON.stringify(twoSheetTemplate),
         });
-        // 两表都建进 runtime（不传 activeSheetKeys 过滤，冻结侧覆盖全部表）。
         await service.loadFromData(JSON.parse(JSON.stringify(twoSheetTemplate)) as any);
 
         const liveData = service.getCurrentData() as any;
@@ -2348,13 +2213,11 @@ describe('SqlTableService', () => {
         const frozenDigest = scope.runtimeSchema?.digest;
         expect(frozenDigest).toBeTruthy();
 
-        // 一致路径：正常提交不抛，digest 门禁放行。
         const ok = service.applyEditsWithSystemRowIds([
           "INSERT INTO inventory (row_id, item_name, quantity) VALUES (901, '一致', 1);",
         ], 'auto_standard', scope);
         expect(ok.success).toBe(true);
 
-        // 漂移路径：DDL 变更后 digest 改变，gate fail-closed。
         const driftedData = JSON.parse(JSON.stringify(await mockMergeAll()));
         driftedData.sheet_0.sourceData.ddl = `CREATE TABLE inventory (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  item_name TEXT, -- 物品名\n  quantity INTEGER, -- 数量\n  extra_col TEXT -- 新增列\n);`;
         driftedData.sheet_0.content = [['row_id', '物品名', '数量', '新增列'], ['1', '铁剑', '3', 'x']];
@@ -2380,9 +2243,6 @@ describe('SqlTableService', () => {
       }
     });
   });
-  // ═══════════════════════════════════════════════════════════════
-  // executeQuery
-  // ═══════════════════════════════════════════════════════════════
   describe('executeQuery', () => {
     beforeEach(async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
@@ -2390,46 +2250,34 @@ describe('SqlTableService', () => {
     });
 
     it('已存在空表 + 有 seedRows 时 executeQuery 不触发 reseed', () => {
-      // 先加载有数据的表
       service.applyEdits('DELETE FROM inventory;');
-      // 验证表已空
       const emptyCheck = service.executeQuery('SELECT COUNT(*) AS cnt FROM inventory');
       expect(emptyCheck.values[0][0]).toBe(0);
 
-      // mock seedRows 返回数据（如果 reseed 被错误触发，查询后表会有数据）
       mockGetEffectiveSeedRows.mockReturnValue([
         ['1', '铁剑', '3'],
       ]);
 
-      // 执行查询（不应触发 reseed）
       const queryResult = service.executeQuery('SELECT COUNT(*) AS cnt FROM inventory');
       expect(queryResult.values[0][0]).toBe(0);
 
-      // 再次确认表仍为空（executeQuery 不应有写副作用）
       const finalCheck = service.executeQuery('SELECT * FROM inventory');
       expect(finalCheck.rowCount).toBe(0);
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 新开卡场景：executeQuery 不触发建表
-  // ═══════════════════════════════════════════════════════════════
   describe('新开卡场景下 executeQuery 不触发建表', () => {
     it('新开卡后 executeQuery 查询不存在的表应抛出错误，而非静默建表', async () => {
-      // 模拟新开卡：mergeAll 返回 null
       mockMergeAll.mockResolvedValue(null);
       await service.loadFromChat();
 
-      // executeQuery 不应触发建表，查询不存在的表应抛出错误
       expect(() => service.executeQuery('SELECT * FROM inventory')).toThrow();
     });
 
     it('新开卡后 applyEdits 才触发建表', async () => {
-      // 模拟新开卡
       mockMergeAll.mockResolvedValue(null);
       await service.loadFromChat();
 
-      // 设置模板数据，让 _ensureTablesFromTemplate 能找到模板
       const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
       vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
         mate: { type: 'acu', version: 1 },
@@ -2444,12 +2292,10 @@ describe('SqlTableService', () => {
         },
       } as any);
 
-      // applyEdits 应触发建表并成功执行
       const result = service.applyEdits("INSERT INTO inventory VALUES (1, '铁剑', 3);");
       expect(result.success).toBe(true);
       expect(result.appliedEdits).toBe(1);
 
-      // 建表后 executeQuery 应正常工作
       const queryResult = service.executeQuery('SELECT * FROM inventory');
       expect(queryResult.rowCount).toBe(1);
     });
@@ -2481,9 +2327,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // _ensureTablesFromTemplate + seedRows 写入
-  // ═══════════════════════════════════════════════════════════════
   describe('建表时 seedRows 写入 SQLite', () => {
     const TEST_DDL_WITH_SEED = `CREATE TABLE inventory (
       row_id INTEGER PRIMARY KEY,
@@ -2492,11 +2335,9 @@ describe('SqlTableService', () => {
     );`;
 
     it('有 seedRows 的表建表后数据被写入 SQLite', async () => {
-      // 模拟新开卡
       mockMergeAll.mockResolvedValue(null);
       await service.loadFromChat();
 
-      // 设置模板（stripSeedRows=true 后只有表头）
       const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
       vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
         mate: { type: 'acu', version: 1 },
@@ -2504,28 +2345,24 @@ describe('SqlTableService', () => {
           uid: 'inventory',
           name: 'inventory',
           sourceData: { note: '', initNode: '', deleteNode: '', updateNode: '', insertNode: '', ddl: TEST_DDL_WITH_SEED },
-          content: [['row_id', 'item_name', 'quantity']], // 只有表头
+          content: [['row_id', 'item_name', 'quantity']],
           updateConfig: {},
           exportConfig: {},
           orderNo: 0,
         },
       } as any);
 
-      // mock seedRows 返回初始数据
       mockGetEffectiveSeedRows.mockReturnValue([
         ['1', '铁剑', '3'],
         ['2', '治疗药水', '5'],
       ]);
 
-      // applyEdits 触发建表 + seedRows 写入
       const result = service.applyEdits("UPDATE inventory SET quantity = 10 WHERE item_name = '铁剑';");
       expect(result.success).toBe(true);
 
-      // 验证 seedRows 已写入 SQLite
       const queryResult = service.executeQuery('SELECT * FROM inventory ORDER BY row_id');
       expect(queryResult.rowCount).toBe(2);
       expect(queryResult.values[0]).toContain('铁剑');
-      // 验证 UPDATE 确实生效了（quantity 从 3 变为 10）
       expect(queryResult.values[0]).toContain(10);
       expect(queryResult.values[1]).toContain('治疗药水');
     });
@@ -2563,11 +2400,9 @@ describe('SqlTableService', () => {
     });
 
     it('已存在的表不会被重复写入 seedRows', async () => {
-      // 先加载有数据的表
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
       await service.loadFromChat();
 
-      // 设置 seedRows（即使有也不应写入，因为表已存在）
       mockGetEffectiveSeedRows.mockReturnValue([
         ['99', '不应出现的物品', '999'],
       ]);
@@ -2586,23 +2421,17 @@ describe('SqlTableService', () => {
         },
       } as any);
 
-      // applyEdits 触发 _ensureTablesFromTemplate，但表已存在，不应重建
       const result = service.applyEdits("UPDATE inventory SET quantity = 10 WHERE row_id = 1;");
       expect(result.success).toBe(true);
 
-      // 验证原始数据未被 seedRows 覆盖
       const queryResult = service.executeQuery('SELECT * FROM inventory ORDER BY row_id');
-      expect(queryResult.rowCount).toBe(2); // 原始 2 行
+      expect(queryResult.rowCount).toBe(2);
       expect(queryResult.values[0]).toContain('铁剑');
-      // 不应出现 seedRows 中的数据
       const allItems = queryResult.values.map(r => r[1]);
       expect(allItems).not.toContain('不应出现的物品');
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // _ensureTablesFromTemplate 模板来源优先级
-  // ═══════════════════════════════════════════════════════════════
   describe('建表时只使用当前聊天模板预设', () => {
     const CHAT_TEMPLATE_DDL = `CREATE TABLE chat_table (
       row_id INTEGER PRIMARY KEY,
@@ -2615,11 +2444,9 @@ describe('SqlTableService', () => {
     );`;
 
     it('chat_override 模式下只建聊天级模板中的表，不建全局模板的表', async () => {
-      // 模拟新开卡
       mockMergeAll.mockResolvedValue(null);
       await service.loadFromChat();
 
-      // 设置当前聊天模板为 chat_override（只有 chat_table）
       mockGetCurrentChatTemplateScopeState.mockReturnValue({
         mode: 'chat_override',
         templateStr: JSON.stringify({
@@ -2637,7 +2464,6 @@ describe('SqlTableService', () => {
         presetName: '聊天预设',
       });
 
-      // 全局模板有 global_table（不应该被建出来）
       const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
       vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
         mate: { type: 'acu', version: 1 },
@@ -2652,15 +2478,12 @@ describe('SqlTableService', () => {
         },
       } as any);
 
-      // applyEdits 触发建表
       const result = service.applyEdits("INSERT INTO chattable VALUES (1, '测试');");
       expect(result.success).toBe(true);
 
-      // 验证 chat_table 被建出来了
       const chatQuery = service.executeQuery('SELECT * FROM chattable');
       expect(chatQuery.rowCount).toBe(1);
 
-      // 验证 global_table 没有被建出来
       expect(() => service.executeQuery('SELECT * FROM global_table')).toThrow();
     });
 
@@ -2715,10 +2538,8 @@ describe('SqlTableService', () => {
       mockMergeAll.mockResolvedValue(null);
       await service.loadFromChat();
 
-      // 当前聊天没有聊天级模板（inherit_global）
       mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
 
-      // 全局模板有 inventory 表
       const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
       vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
         mate: { type: 'acu', version: 1 },
@@ -2733,7 +2554,6 @@ describe('SqlTableService', () => {
         },
       } as any);
 
-      // applyEdits 触发建表（应使用全局模板）
       const result = service.applyEdits("INSERT INTO inventory VALUES (1, '铁剑', 3);");
       expect(result.success).toBe(true);
 
@@ -2745,14 +2565,12 @@ describe('SqlTableService', () => {
       mockMergeAll.mockResolvedValue(null);
       await service.loadFromChat();
 
-      // 当前聊天链接了全局预设
       mockGetCurrentChatTemplateScopeState.mockReturnValue({
         mode: 'preset_link',
         presetName: '战斗模板',
         templateStr: '',
       });
 
-      // mock 全局预设返回
       mockGetTemplatePreset.mockReturnValue({
         templateStr: JSON.stringify({
           mate: { type: 'acu', version: 1 },
@@ -2777,9 +2595,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // executeMutation
-  // ═══════════════════════════════════════════════════════════════
   describe('executeMutation', () => {
     beforeEach(async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
@@ -2793,9 +2608,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // [阶段 E] executeMutation 不再在写路径 reseed（同 applyEdits）。
-  // ═══════════════════════════════════════════════════════════════
   describe('executeMutation 不再在写路径 reseed', () => {
     beforeEach(async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
@@ -2856,13 +2668,10 @@ describe('SqlTableService', () => {
 
       const sheetContent = mockCurrentJsonTableData?.sheet_0?.content;
       expect(Array.isArray(sheetContent)).toBe(true);
-      expect(sheetContent.length).toBe(1); // 仅表头，无 reseed 数据行
+      expect(sheetContent.length).toBe(1);
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // _syncToJson 部分视图 merge-back
-  // ═══════════════════════════════════════════════════════════════
   describe('_syncToJson 部分视图 merge-back', () => {
     it('warnings 指明的跳过表回填上份视图；上份无该表保持缺失并 warn', async () => {
       const { logWarn_ACU } = await import('../../../src/shared/utils');
@@ -2872,11 +2681,9 @@ describe('SqlTableService', () => {
       const realExport = bridge.exportToTableData.bind(bridge);
       const restore = () => { bridge.exportToTableData = realExport; };
       try {
-        // 上份 canonical 视图：sheet_0 存在
         const previous = (service as any)._readCanonicalView_ACU() as any;
         expect(previous?.sheet_0).toBeDefined();
 
-        // 1) 导出跳过 sheet_0（warnings + skippedSheetKeys 明确指明）→ 发布前回填上份内容
         bridge.exportToTableData = (mate: any, options: any) => {
           const exported = realExport(mate, options);
           delete exported.sheet_0;
@@ -2890,7 +2697,6 @@ describe('SqlTableService', () => {
         expect(synced.sheet_0.content).toEqual(previous.sheet_0.content);
         expect((service as any)._readCanonicalView_ACU().sheet_0).toBeDefined();
 
-        // 2) 导出跳过 sheet_absent（上份视图无该表）→ 保持缺失 + warn（不盲回填）
         bridge.exportToTableData = (mate: any, options: any) => {
           const exported = realExport(mate, options);
           options?.warnings?.push('[SyncBridge] 导出表 ghost 失败: boom');
@@ -2901,7 +2707,7 @@ describe('SqlTableService', () => {
         expect(synced2).not.toBeNull();
         expect(synced2.sheet_absent).toBeUndefined();
         expect((service as any)._readCanonicalView_ACU().sheet_absent).toBeUndefined();
-        expect(synced2.sheet_0).toBeDefined(); // 上轮回填结果保留
+        expect(synced2.sheet_0).toBeDefined();
         expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('保持缺失'));
       } finally {
         restore();
@@ -2909,9 +2715,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // clearRuntimeData
-  // ═══════════════════════════════════════════════════════════════
   describe('clearRuntimeData', () => {
     it('释放已初始化引擎并清空 JSON 视图', async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
@@ -2928,23 +2731,10 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // saveToChat
-  // ═══════════════════════════════════════════════════════════════
-  /**
-   * replaceAllData 是持久化写入端，必须与 V2 回放 hydrate 用同一套 runtime DDL
-   * 加载口径（allowRuntimeDdlFallback）。
-   *
-   * 同族调用点 loadFromChat（:1681）与合并路径（:1708）都已带该 flag，唯独整体
-   * 替换这条漏了。后果与写入端/回放端口径分叉同源：显式 DDL 无法执行时（典型尾逗号
-   * `..., )`），本路径直接失败，而回放侧按 fallback 基底 hydrate → 两端基底不一致。
-   */
   it('replaceAllData 对无法执行的显式 DDL 沿用 runtime fallback 基底，与回放端口径一致', async () => {
     mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
     await service.loadFromChat();
 
-    // 列名必须与表头一致（row_id/item_name/quantity），否则触发的是列映射守卫
-    // （「表头没有对应的 DDL 列，拒绝丢弃非空数据」）——那是本就不该放宽的 fail-closed。
     const brokenDdl = 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, item_name TEXT, quantity INTEGER,)';
     const payload = JSON.parse(JSON.stringify(testTableData)) as any;
     const sheet = payload.sheet_0 ?? Object.values(payload).find((v: any) => v && Array.isArray(v.content));
@@ -2954,13 +2744,9 @@ describe('SqlTableService', () => {
 
     expect(replaced.success, '整体替换不得因显式 DDL 不可执行而失败').toBe(true);
     expect(service.executeQuery('SELECT * FROM inventory').rowCount).toBe(2);
-    // 坏 DDL 不得被改写：回写的数据里仍是原串，修复只发生在 runtime 侧。
     expect((service.getCurrentData() as any).sheet_0.sourceData.ddl).toBe(brokenDdl);
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // saveToChat
-  // ═══════════════════════════════════════════════════════════════
   describe('saveToChat', () => {
     beforeEach(async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));
@@ -2975,9 +2761,6 @@ describe('SqlTableService', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // isolatedRuntime（run 级 staging 的 detached provider）
-  // ═══════════════════════════════════════════════════════════════
   describe('isolatedRuntime', () => {
     it('loadFromData / apply / dispose 不写全局 JSON，也不发布或释放全局 NameMapper', async () => {
       const { _set_currentJsonTableData_ACU } = await import('../../../src/service/runtime/state-manager');
@@ -3008,7 +2791,7 @@ describe('SqlTableService', () => {
         expect(mockReleaseGlobalNameMapper).not.toHaveBeenCalled();
         expect(mockCurrentJsonTableData.sheet_keep.content[1][1]).toBe('shared');
       } finally {
-        try { isolated.dispose(); } catch (_) { /* already disposed */ }
+        try { isolated.dispose(); } catch (_) {  }
       }
     });
   });

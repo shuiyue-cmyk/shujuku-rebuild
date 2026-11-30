@@ -1,7 +1,3 @@
-/**
- * tests/presentation/sql-api.test.ts
- * 原生 SQL 对外 API 单元测试
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 let mockCurrentJsonTableData: any = { mate: { type: 'acu', version: 1 }, sheet_0: { name: 'T', content: [['row_id'], ['1']] } };
@@ -661,7 +657,6 @@ describe('createSqlApi', () => {
     const ok = await api.executeSqlBatch({ sql: "INSERT INTO T VALUES (1, 'a'); UPDATE T SET name = 'b' WHERE row_id = 1;", strictDml: true });
     expect(ok.success).toBe(true);
 
-    // ok 分支已真实触达 provider：清零后再断言拒绝分支零触达。
     mocks.applyEditsBatch.mockClear();
 
     const bad = await api.executeSqlBatch({ sql: "INSERT INTO T VALUES (1, 'a'); DROP TABLE t;", strictDml: true });

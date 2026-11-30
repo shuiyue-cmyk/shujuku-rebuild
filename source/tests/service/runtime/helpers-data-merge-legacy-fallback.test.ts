@@ -1,10 +1,3 @@
-/**
- * tests/service/runtime/helpers-data-merge-legacy-fallback.test.ts
- *
- * C4 Legacy V1（xing 时代）读取不阻塞：迁移到 V2 失败时降级为直读合并结果，
- * 数据照常可用、不 throw；全程静默（仅 logWarn 后台日志，不弹任何 toast）。
- * 写入门闸（ensureLegacyStorageMigratedBeforeWrite_ACU）独立于读路径，维持严格。
- */
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../src/shared/env', () => ({

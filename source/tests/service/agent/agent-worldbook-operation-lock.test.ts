@@ -27,7 +27,6 @@ describe('runExclusiveAgentWorldbookOperation_ACU', () => {
       return 'second';
     });
 
-    // 给事件循环机会：若锁失效，second 会在 first 释放前启动。
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(events).toEqual(['first:start']);
 
@@ -60,7 +59,6 @@ describe('runExclusiveAgentWorldbookOperation_ACU', () => {
     const operations = [0, 1, 2, 3].map(index =>
       runExclusiveAgentWorldbookOperation_ACU(async () => {
         order.push(index);
-        // 让出事件循环，若无锁则完成顺序会交错。
         await new Promise(resolve => setTimeout(resolve, (3 - index) * 2));
         return index;
       }),

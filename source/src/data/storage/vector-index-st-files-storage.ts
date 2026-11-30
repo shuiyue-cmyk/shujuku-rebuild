@@ -40,14 +40,8 @@ function normalizeError_ACU(error: any): string {
     return String(error?.message || error || '未知错误');
 }
 
-/** 外置文件 fetch 统一超时上界。 */
 const VECTOR_INDEX_FETCH_TIMEOUT_MS_ACU = 30_000;
 
-/**
- * 所有外置文件请求必须可超时中断。采用 setTimeout+AbortController 模式
- * （与 vector-rerank-gateway 既有实践一致；AbortSignal.timeout 依赖较新宿主 API，
- * 本插件目标环境不保证可用）。错误信息区分超时与网络失败。
- */
 async function fetchWithTimeout_ACU(input: string, init: RequestInit, label: string): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), VECTOR_INDEX_FETCH_TIMEOUT_MS_ACU);
@@ -76,13 +70,6 @@ function normalizePathSegment_ACU(value: string): string {
     return normalizeFileNamePart_ACU(value);
 }
 
-/**
- * [spv3.6.12] 角色名路径段规范化
- * SillyTavern 文件上传 API 仅接受 [a-zA-Z0-9_-]，
- * 因此必须使用 ASCII-only 规范化（与 normalizeFileNamePart_ACU 同策略）。
- * 非 ASCII 角色名（中文、日文等）清洗后为空则返回空字符串，
- * 调用方据此降级到无角色名格式（spv3.6.7 格式）。
- */
 function normalizeChatNameSegment_ACU(value: string): string {
     return String(value || '')
         .replace(/[^a-zA-Z0-9_-]+/g, '_')
@@ -158,21 +145,10 @@ export const VECTOR_INDEX_SNAPSHOT_PATH_V2_PREFIX_ACU = 'TavernDB_ACU_vector_v2_
 export const VECTOR_INDEX_CONTENT_PACK_PATH_V2_PREFIX_ACU = 'TavernDB_ACU_vector_v2pack_';
 export const VECTOR_INDEX_MIRROR_MANIFEST_PATH_V2_PREFIX_ACU = 'TavernDB_ACU_vector_v2vcp_';
 
-/** SHA-256 base64url（无 padding）恒为 43 字符；路径解析与预算断言都依赖这个定长。 */
 export const VECTOR_INDEX_SCOPE_FINGERPRINT_LENGTH_ACU = 43;
 
 const scopeFingerprintMemo_ACU = new Map<string, string>();
 
-/**
- * V2 单文件快照必须是 immutable object path。角色名只是展示信息，绝不能参与寻址；
- * 否则改名会把同一逻辑 scope 分裂成不同文件。
- *
- * scope token 是 canonical 三元组 JSON 的 SHA-256（base64url，定长 43 字符）。
- * 它只是定位器：完整三元组同时保存在 registry 条目（`scope`）与 blob 内部
- * （`chatKey / isolationKey / sourceTableKey`），读取与 GC 都以这两处为身份依据，
- * 路径不再需要可逆。之前把三元组无损 base64 进文件名，导致路径长度随聊天名线性增长，
- * 中文聊天名稍长就撞上宿主文件名上限而无法建索引。
- */
 export function buildVectorIndexSingleSnapshotV2ScopeToken_ACU(parts: {
     chatKey: string;
     isolationKey: string;
@@ -186,10 +162,6 @@ export function buildVectorIndexSingleSnapshotV2ScopeToken_ACU(parts: {
     return fingerprint;
 }
 
-/**
- * 旧版（无损）scope token：三元组 JSON 的 UTF-8 base64url。
- * 仅用于识别 / 回收升级前写出的对象，新写入一律走 SHA-256 指纹。
- */
 export function buildLegacyVectorIndexLosslessScopeTokenV2_ACU(parts: {
     chatKey: string;
     isolationKey: string;
@@ -212,7 +184,6 @@ export function buildVectorIndexSingleSnapshotV2FilePath_ACU(parts: {
     sourceTableKey: string;
     indexId: string;
     writeGeneration: string;
-    /** 仅为调用端兼容；V2 path 不使用该字段。 */
     chatName?: string;
 }): string {
     const scopeToken = buildVectorIndexSingleSnapshotV2ScopeToken_ACU(parts);
@@ -220,7 +191,6 @@ export function buildVectorIndexSingleSnapshotV2FilePath_ACU(parts: {
     const writeGeneration = normalizePathSegment_ACU(parts.writeGeneration || 'write');
     const path = `${VECTOR_INDEX_SNAPSHOT_PATH_V2_PREFIX_ACU}${scopeToken}_${indexId}_${writeGeneration}_snapshot`;
     if (path.length > VECTOR_INDEX_OBJECT_PATH_MAX_LENGTH_ACU) {
-        // scopeToken 已定长，只有 indexId / writeGeneration 被放宽才可能触发；这是编程错误而非用户数据问题。
         throw new Error(
             `[纪要向量索引] V2 快照对象路径超长: length=${path.length}, max=${VECTOR_INDEX_OBJECT_PATH_MAX_LENGTH_ACU}，`
             + `scopeToken 占用 ${scopeToken.length} 字符，indexId 占用 ${indexId.length} 字符，writeGeneration 占用 ${writeGeneration.length} 字符。`
@@ -230,13 +200,6 @@ export function buildVectorIndexSingleSnapshotV2FilePath_ACU(parts: {
     return path;
 }
 
-/**
- * P4 内容寻址 pack 路径（T10）。
- * 用 V2 scope 指纹替代 buildVectorPackPath_ACU 走的 buildVectorIndexStableDirectory_ACU
- * —— 后者会把中文 chatKey 清成 default，导致不同聊天共享路径。
- * 路径刻意不含 indexId/revision，这是跨 revision 复用 pack 的前提。
- * 前缀用 v2pack_ 而非 v2_，避免与 snapshot 前缀 TavernDB_ACU_vector_v2_ 互相误判。
- */
 export function buildVectorIndexContentPackPathV2_ACU(parts: {
     chatKey: string;
     isolationKey: string;
@@ -256,7 +219,6 @@ export function buildVectorIndexContentPackPathV2_ACU(parts: {
     return path;
 }
 
-/** 判断路径是否为 P4 内容寻址 pack 路径（前缀判断，不解析内容）。 */
 export function isVectorIndexContentPackPathV2_ACU(path: string): boolean {
     return String(path || '').startsWith(VECTOR_INDEX_CONTENT_PACK_PATH_V2_PREFIX_ACU);
 }
@@ -290,11 +252,6 @@ export interface VectorIndexDecodedScope_ACU {
     sourceTableKey: string;
 }
 
-/**
- * 尝试把旧版无损 base64url token 解码回 [chatKey, isolationKey, sourceTableKey] 三元组。
- * 解码失败或形状不符（非长度 3 的字符串数组）返回 null。
- * SHA-256 指纹的 32 个随机字节不可能解析成 JSON 字符串三元组，因此对新 token 恒为 null。
- */
 function tryDecodeVectorIndexScopeToken_ACU(token: string): VectorIndexDecodedScope_ACU | null {
     if (!token || /[^A-Za-z0-9_-]/.test(token)) return null;
     const base64 = token.replace(/-/g, '+').replace(/_/g, '/');
@@ -308,14 +265,12 @@ function tryDecodeVectorIndexScopeToken_ACU(token: string): VectorIndexDecodedSc
             return { chatKey: parsed[0], isolationKey: parsed[1], sourceTableKey: parsed[2] };
         }
     } catch (_error) {
-        // 候选分割点不是完整 token 时解码/JSON 解析必然失败，继续尝试下一个。
     }
     return null;
 }
 
 function stripVectorIndexV2PathPrefix_ACU(path: string): string | null {
     const normalized = String(path || '');
-    // pack / v2vcp 前缀都是 snapshot 前缀的超集（都以 v2 开头），必须先于 v2_ 判断。
     for (const prefix of [
         VECTOR_INDEX_CONTENT_PACK_PATH_V2_PREFIX_ACU,
         VECTOR_INDEX_MIRROR_MANIFEST_PATH_V2_PREFIX_ACU,
@@ -326,13 +281,6 @@ function stripVectorIndexV2PathPrefix_ACU(path: string): string | null {
     return null;
 }
 
-/**
- * 从 V2 快照 / v2pack 对象路径反解 canonical scope。
- * 只对升级前写出的旧版无损 token 有效；新路径里的 SHA-256 指纹不可逆，恒返回 null，
- * 调用方应改用 resolveVectorIndexRegistryFileScope_ACU 从 registry 条目取身份。
- * 注意：base64url 字母表包含 `_`，不能用"首个下划线"切分；这里逐个 `_` 候选分割点
- * （含全串）尝试解码，只有 JSON 三元组解析成功才算命中。
- */
 export function decodeVectorIndexScopeFromPath_ACU(path: string): VectorIndexDecodedScope_ACU | null {
     const remainder = stripVectorIndexV2PathPrefix_ACU(path);
     if (remainder === null) return null;
@@ -344,15 +292,10 @@ export function decodeVectorIndexScopeFromPath_ACU(path: string): VectorIndexDec
     return null;
 }
 
-/** 路径是否携带升级前的无损 base64 scope token（可反解出三元组）。 */
 export function isLegacyLosslessVectorIndexV2Path_ACU(path: string): boolean {
     return decodeVectorIndexScopeFromPath_ACU(path) !== null;
 }
 
-/**
- * 从 V2 快照 / v2pack 路径提取 scope token（不解码）。
- * 新格式 token 定长 43 且紧跟 `_`；旧格式退回到"能解码出三元组的最短前缀"。
- */
 export function extractVectorIndexV2ScopeTokenFromPath_ACU(path: string): string | null {
     const remainder = stripVectorIndexV2PathPrefix_ACU(path);
     if (remainder === null) return null;
@@ -376,11 +319,6 @@ export function extractVectorIndexContentPackScopeTokenFromPath_ACU(path: string
     return extractVectorIndexV2ScopeTokenFromPath_ACU(path);
 }
 
-/**
- * 解析 registry 条目所属的 canonical scope。
- * 新条目直接携带 `scope`；升级前的旧条目退回到从无损路径 token 反解。
- * 两者都没有（legacy 分片布局等）返回 null，调用方按"身份不可验证"处理。
- */
 export function resolveVectorIndexRegistryFileScope_ACU(
     file: Pick<SummaryVectorIndexExternalFileRef_ACU, 'path' | 'scope'> | null | undefined,
 ): SummaryVectorIndexCanonicalScope_ACU | null {
@@ -399,23 +337,16 @@ export function buildVectorIndexSingleSnapshotFilePath_ACU(parts: {
     chatKey: string;
     isolationKey: string;
     sourceTableKey: string;
-    /** [spv3.6.8] 可选角色名前缀，用于提高文件可读性。为空时降级到 chatKey-only 格式 */
     chatName?: string;
 }): string {
     const chatKey = normalizePathSegment_ACU(parts.chatKey);
-    // [spv3.6.8] 角色名前缀：清洗后非空则加入路径，提高文件可识别性
     const chatName = normalizeChatNameSegment_ACU(parts.chatName || '');
     if (chatName) {
         return `TavernDB_ACU_vector_${chatName}_${chatKey}_snapshot`;
     }
-    // [spv3.6.7] 无角色名时降级到只用 chatKey 的格式
     return `TavernDB_ACU_vector_${chatKey}_snapshot`;
 }
 
-/**
- * [spv3.6.7] 构建旧版外置快照路径（含 isolationKey + sourceTableKey）
- * 仅用于向后兼容：读取旧版文件时回退尝试
- */
 export function buildLegacyVectorIndexSingleSnapshotFilePath_ACU(parts: {
     chatKey: string;
     isolationKey: string;
@@ -476,11 +407,6 @@ export async function sha256Text_ACU(text: string): Promise<string> {
     return `fallback-${Math.abs(hash)}`;
 }
 
-/**
- * fix6：sha256Text_ACU 在 crypto.subtle 缺席环境退化为 32 位弱哈希，返回值形如
- * 'fallback-...'。该形态 checksum 不具备内容寻址效力，不得参与删除判据（弱哈希碰撞
- * 会让 GC 误删真实内容）；判据方（GC 谓词）见到该形态按「无法校验」处理，走保留方向。
- */
 export function isFallbackVectorIndexChecksum_ACU(checksum: unknown): boolean {
     return /^fallback-/.test(String(checksum ?? ''));
 }
@@ -535,8 +461,6 @@ export async function readVectorIndexJsonFile_ACU<T = any>(path: string): Promis
     try {
         const response = await fetchWithTimeout_ACU(getUserFileUrl_ACU(path), { method: 'GET' }, '读取交火向量文件');
         if (!response.ok) {
-            // 404 是唯一能证明「文件不存在」的响应；其余状态码（5xx/403 等）
-            // 只能证明「读取失败」，标记 corrupted 供上层区分，不得被当成空文件吞掉。
             return {
                 ok: false,
                 status: response.status,
@@ -546,8 +470,6 @@ export async function readVectorIndexJsonFile_ACU<T = any>(path: string): Promis
         }
         return { ok: true, data: await response.json() as T };
     } catch (error: any) {
-        // JSON 解析异常/超时/网络失败同样标记 corrupted——读取结果无法证明文件不存在。
-        // 注意 response.json() 抛错发生在 fetchWithTimeout 之外，这里按错误形态细分。
         const message = error?.name === 'SyntaxError'
             ? `JSON 解析失败：${normalizeError_ACU(error)}`
             : normalizeError_ACU(error);
@@ -582,9 +504,6 @@ function buildDeleteRequestCandidates_ACU(path: string): VectorIndexFileDeleteRe
         }
     };
 
-    // SillyTavern exposes uploaded files as /user/files/<name>. Different builds have accepted
-    // different relative roots for /api/files/delete, so keep candidates explicit and verify after
-    // a 404 instead of pretending the delete succeeded. 能跑不等于能删干净。
     addCandidate('path:user-files-prefix', { path: `user/files/${fileName}` });
     addCandidate('path:absolute-user-files-prefix', { path: `/user/files/${fileName}` });
     addCandidate('path:files-prefix', { path: `files/${fileName}` });
@@ -596,14 +515,6 @@ function buildDeleteRequestCandidates_ACU(path: string): VectorIndexFileDeleteRe
     return [preferred, ...candidates.filter((candidate) => candidate.label !== preferredDeletePrefixLabel_ACU)];
 }
 
-/**
- * 删除后存在性探测的三态结果：
- * - 'missing'：明确 404，证明文件已不存在；
- * - 'present'：探测成功，文件确实还在（删除未生效）；
- * - 'unknown'：网络错误 / 超时 / 5xx 等证据不足——**不得**当成「不存在」，
- *   否则删除会被误报成功、registry 条目被摘除，泄漏的文件从此永久失管
- *   （与同文件 readVectorIndexJsonFile_ACU「只有 404 才证明不存在」的口径对齐）。
- */
 type VectorIndexFileProbeResult_ACU = 'missing' | 'present' | 'unknown';
 
 async function probeVectorIndexFile_ACU(path: string): Promise<VectorIndexFileProbeResult_ACU> {
@@ -646,9 +557,6 @@ export async function deleteVectorIndexFile_ACU(path: string): Promise<VectorInd
         }
     }
 
-    // 全部候选 delete 都 404 时，只有探测也明确 404 才能按「文件本就不在」报成功；
-    // 网络错误 / 5xx / 文件仍在一律 ok:false——调用方（deleteRegisteredVectorIndexFilesWhere_ACU）
-    // 据此保留 registry 条目，交下轮 GC 重试，避免泄漏文件被摘除登记后永久失管。
     let probeNote = '';
     if (notFoundSeen) {
         const probe = await probeVectorIndexFile_ACU(normalizedPath);
@@ -670,16 +578,12 @@ export async function deleteVectorIndexFile_ACU(path: string): Promise<VectorInd
 export async function loadVectorIndexRegistry_ACU(): Promise<SummaryVectorIndexRegistryFile_ACU> {
     const loaded = await readVectorIndexJsonFile_ACU<SummaryVectorIndexRegistryFile_ACU>(SUMMARY_VECTOR_INDEX_REGISTRY_PATH_ACU);
     if (!loaded.ok) {
-        // 只有明确 404 才能证明 registry 不存在（真空库 → 返回空 store）。
-        // 其余失败（损坏/非 404/超时/网络）一律抛错中断 load→merge→save，
-        // 防止半截损坏的 registry 被空 store 覆盖写造成不可逆缩库。
         if (loaded.status === 404 && !loaded.corrupted) {
             return { version: 1, updatedAt: new Date().toISOString(), files: [] };
         }
         throw new Error(`[交火向量索引] registry 读取失败且无法证明文件不存在，中断合并写入: ${loaded.error || '未知错误'}`);
     }
     if (!loaded.data || typeof loaded.data !== 'object' || !Array.isArray(loaded.data.files)) {
-        // 能解析但不是合法 registry（缺 files 数组）同样是损坏证据，不能当成空库。
         throw new Error('[交火向量索引] registry 内容不符合 schema（缺 files 数组），中断合并写入防止缩库');
     }
     return {
@@ -708,9 +612,6 @@ export async function saveVectorIndexRegistry_ACU(registry: SummaryVectorIndexRe
     }
 }
 
-// registry 是单文件 read-modify-write：并发 register/unregister 各自 load 旧快照再 save
-// 会互相覆盖（后写者丢掉先写者的条目）。进程内 promise 队列把每次变更串行化；
-// 前序失败不断链（后续变更照常基于最新文件内容执行）。
 let registryMutationQueue_ACU: Promise<unknown> = Promise.resolve();
 
 function runRegistryMutationSerialized_ACU<T>(task: () => Promise<T>): Promise<T> {
@@ -725,8 +626,6 @@ export async function registerVectorIndexFiles_ACU(files: SummaryVectorIndexExte
         const registry = await loadVectorIndexRegistry_ACU();
         const byPath = new Map(registry.files.map((file) => [file.path, file]));
         files.forEach((file) => {
-            // 路径不可逆后 registry 里的 scope 是 GC 唯一的身份来源；
-            // 后续 prepared → published 等状态更新若未带 scope，不能把已有的擦掉。
             const existing = byPath.get(file.path);
             const scope = file.scope ?? existing?.scope;
             byPath.set(file.path, scope ? { ...file, scope } : file);

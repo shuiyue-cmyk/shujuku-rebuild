@@ -1,7 +1,3 @@
-/**
- * service/worldbook/injection-engine-config.ts — 放置配置常量与默认值
- * 从 injection-engine.ts 拆出
- */
 
 export const DEFAULT_ENTRY_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10000 });
 export const DEFAULT_EXTRA_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 });
@@ -11,8 +7,6 @@ const DEFAULT_FIXED_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as
 export function normalizeLorebookPosition_ACU(position: any, fallback = 'at_depth_as_system') {
     const raw = String(position ?? '').trim().toLowerCase();
     if (raw === 'at_depth_as_system' || raw === 'system') return 'at_depth_as_system';
-    // [修复] 返回 API 期望的正确值：before_character_definition / after_character_definition
-    // 而不是内部简写 before_char / after_char
     if (raw === 'before_char' || raw === 'before_character' || raw === 'before_character_definition' || raw === '0') return 'before_character_definition';
     if (raw === 'after_char' || raw === 'after_character' || raw === 'after_character_definition' || raw === '1') return 'after_character_definition';
     return fallback;
@@ -69,7 +63,6 @@ export function getFixedPlacementDefaultsForTable_ACU(tableName: string) {
     }
     if (isGlobalDataTableName_ACU(name)) {
         return {
-            // [修复] 使用 API 期望的正确值 before_character_definition
             entry: { position: 'before_character_definition', depth: 2, order: 99981 },
             index: { position: 'before_character_definition', depth: 2, order: 99982 },
         };
@@ -105,7 +98,6 @@ export function buildDefaultExportConfig_ACU(tableName = '') {
 
 export function buildDefaultGlobalInjectionConfig_ACU() {
     return {
-        // [修复] 使用 API 期望的正确值 before_character_definition
         readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
         wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
     };

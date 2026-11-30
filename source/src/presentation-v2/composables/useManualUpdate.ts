@@ -34,16 +34,9 @@ import { logError_ACU } from '../../shared/utils';
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
 
-/** 宿主世界书 API 挂起时确认弹窗不能被无限期拖住，超过该时长即降级为提示文案。 */
 const INJECTION_TARGET_RESOLVE_TIMEOUT_MS = 1500;
 const RESOLVE_TIMEOUT: unique symbol = Symbol('injection-target-resolve-timeout');
 
-/**
- * 追平收尾文案里的批次计数。
- * committedBucketCount 含「零 operation 的伪提交」（persist 对零 operation + 有填表事件仍返回
- * saved:true，帧里只有进度/事件）：只有 committedDataBucketCount 能证明真的写了表数据，
- * 否则会把伪提交说成「已保留数据」，让用户以为数据已经补上（上游 issue #18 第三条）。
- */
 function describeCommittedBuckets(
   result: { committedBucketCount?: number; committedDataBucketCount?: number },
   completed: boolean,
@@ -62,11 +55,6 @@ function describeCommittedBuckets(
     : `已经写好的 ${dataBuckets} 段保留了${progressOnlySuffix}`;
 }
 
-/**
- * 确认弹窗用的世界书注入目标描述：大规模历史回填会一次生成上百条 TavernDB 条目，
- * 用户必须在确认前看到它们将写入哪本世界书（默认是角色卡绑定的主世界书，而不是
- * 用户新建的外挂数据库世界书）。解析失败或超时不阻断确认流程，只降级为提示文案。
- */
 async function describeInjectionTargetForConfirm(): Promise<string> {
   const target = String(getCurrentWorldbookConfig_ACU()?.injectionTarget || '').trim() || 'character';
   if (target !== 'character') return target;
@@ -96,7 +84,6 @@ export interface ManualUpdateState {
   catchUpBusy: Ref<boolean>;
   sheetKeys: ComputedRef<string[]>;
   sheetNames: ComputedRef<Record<string, string>>;
-  /** runtime 是否已持有真实表格数据；false（如 purge 后）时展示层仅展示模板，选择器应禁用 */
   runtimeReady: ComputedRef<boolean>;
   selectedSheetSummary: ComputedRef<string>;
   checkpointFloorsLabel: ComputedRef<string>;
@@ -133,11 +120,6 @@ function currentSheetKeys(): string[] {
   }
 }
 
-/**
- * 执行用表键：仅 runtime 真实表。
- * runtime 未就绪（purge 后为 null / 空）时返回 []，避免把模板表
- * 当作可执行数据传给 orchestrator。
- */
 function runtimeExecutionSheetKeys(): string[] {
   if (!hasRuntimeTableData_ACU()) return [];
   try {
@@ -147,12 +129,6 @@ function runtimeExecutionSheetKeys(): string[] {
   }
 }
 
-/**
- * TOCTOU 执行边界校验：确认后重新读取 runtime，
- * 要求当前 runtime 表集合与确认前快照完全一致，且快照目标仍全部有效。
- * 任一变化（purge、表删除、新增表、外部直接写 Ref 篡改选择）都会 fail-closed 阻断，
- * 避免在确认文案与最终执行目标不一致的情况下继续破坏性操作。
- */
 function runtimeTargetsStillMatch(
   snapshotKeys: string[],
   requestedKeys: string[],
@@ -176,10 +152,6 @@ function resolveManualSelection(keys: string[]): string[] {
 }
 
 function saveManualSelection(keys: string[]): void {
-  // runtime 未就绪（如 purge 后）时禁止写入手动选表配置：
-  // 此时展示的是模板表，若把空选择写回会永久覆盖用户原有选表偏好
-  // （hasManualSelection=true + manualSelectedTables=[]），待 runtime 恢复后
-  // resolveManualSelection 会错误地继续返回空数组。必须 fail-closed 保持原状态。
   if (!hasRuntimeTableData_ACU()) return;
   const valid = new Set(runtimeExecutionSheetKeys());
   settings_ACU.manualSelectedTables = keys.filter(key => valid.has(key));
@@ -199,8 +171,6 @@ function normalizePositiveInteger(value: unknown, fallback: number): number {
   return Math.floor(n);
 }
 
-// 手动面板的层数/分批参数由 service 层统一解析：手动更新与一键追平都读同一处，
-// 不再在 UI 侧临时改写自动填表的全局设置来“桥接”。
 const resolveManualContextDepth = resolveManualUpdateContextDepth_ACU;
 const resolveManualBatchSize = resolveManualUpdateBatchSize_ACU;
 
@@ -314,10 +284,7 @@ export function useManualUpdate(): ManualUpdateState {
   function requestAbort(): void {
     if (abortRequested) return;
     abortRequested = true;
-    // 终止锁存到本轮结束；只终止填表请求，不连带中止剧情推进规划
     requestTableFillStop_ACU();
-    // 终止后改为一次性提示（移植上游 a21d3269）：常驻提示只能等编排器返回才关闭，收尾慢或卡住时会一直停留。
-    // 最终结果由 finishToast 另发；manualUpdateBusy 仍保持到编排器真正返回。
     const text = '手动填表已终止，正在停止当前任务与后续批次...';
     if (progressToastId && toast.update(progressToastId, 'warning', text, { muteable: false })) {
       progressToastId = null;
@@ -343,7 +310,6 @@ export function useManualUpdate(): ManualUpdateState {
     return currentSheetKeys();
   });
 
-  /** runtime 就绪判据：仅真实表存在时选择器才允许交互 */
   const runtimeReady = computed<boolean>(() => {
     void refreshTick.value;
     return hasRuntimeTableData_ACU();
@@ -477,15 +443,10 @@ export function useManualUpdate(): ManualUpdateState {
 
   async function runManualUpdate(): Promise<void> {
     if (manualUpdateBusy.value || catchUpBusy.value) return;
-    // 空选择优先于 runtime 状态判断：保持原有提示，避免误报“运行时未就绪”。
     if (!selectedManualTableKeys.value.length) {
       toast.warning('未选择需要手动填表的表格。');
       return;
     }
-    // 执行边界校验（确认前）：selected keys 必须仍是当前 runtime 真实表。
-    // 展示层可回退模板，但破坏性重填绝不允许把模板表当作执行目标；
-    // 也防止任何外部直接写 Ref 绕过 setter 隔离后仍被这里放行。
-    // 在弹确认框前建立不可变快照：确认文案与最终执行目标必须来自同一快照。
     const requestedTargetKeys = selectedManualTableKeys.value.slice();
     const snapshotContext = currentManualExecutionContext_ACU();
     const snapshotRuntimeKeys = runtimeExecutionSheetKeys();
@@ -497,7 +458,6 @@ export function useManualUpdate(): ManualUpdateState {
     }
 
     manualUpdateBusy.value = true;
-    // 真正开始执行后才清空额外要求；取消确认或被拦下时保留用户填的内容
     let runStarted = false;
     try {
       const injectionTargetLabel = await describeInjectionTargetForConfirm();
@@ -514,11 +474,7 @@ export function useManualUpdate(): ManualUpdateState {
         confirmVariant: 'danger',
       });
       if (!confirmed) return;
-      // 兼容沿用 clearBeforeUpdate 参数名；service 层实际执行事务式重填，不会预清空聊天记录。
       const clearBeforeUpdate = true;
-      // 确认后 TOCTOU 复检：确认期间 runtime 可能被 purge/表删除/新增表改变。
-      // 若当前 runtime 表集合与确认前快照不一致，或目标已失效，必须 fail-closed 阻断，
-      // 不得静默缩减/替换执行目标后继续破坏性重填。
       if (!runtimeTargetsStillMatch(snapshotRuntimeKeys, requestedTargetKeys, snapshotContext)) {
         const message = currentManualExecutionContext_ACU().key !== snapshotContext.key
           ? '聊天已切换，已取消本次手动填表，请重新确认目标。'
@@ -536,7 +492,6 @@ export function useManualUpdate(): ManualUpdateState {
       const extra = manualExtraHint.value.trim();
       if (extra) _set_manualExtraHint_ACU(`以下为用户的额外填表要求,请严格遵守:\n${extra}`);
       const handleProgress = (event: CardUpdateProgressEvent) => {
-        // 终止后迟到的进度事件不得重建常驻进度提示；结果仍由 finishToast 汇报。
         if (!abortRequested) notifyProgress(progressLabel(event));
         if (event.phase === 'complete') {
           try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.(); } catch (_) {}
@@ -550,7 +505,6 @@ export function useManualUpdate(): ManualUpdateState {
           {
             clearBeforeUpdate,
             onProgress: handleProgress,
-            // 把确认前快照传给 service 层：orchestrator 在破坏性清理前会再次校验 runtime。
             executionSnapshot: {
               sheetKeys: snapshotRuntimeKeys,
               chatIdentity: snapshotContext.chatIdentity,
@@ -558,14 +512,10 @@ export function useManualUpdate(): ManualUpdateState {
             },
           },
         );
-      // 零提交时 service 层已回滚清理（失败路径与「清理了却一条数据都没写」的收尾路径都会置位）：
-      // 必须显式告诉用户数据没有丢，否则提示会被读成「旧数据已被清掉」。
       const rollbackNote = result.rolledBackCleanup ? '（本次未写入任何数据，已回滚清理。）' : '';
-      // 成功+回滚时不能说「完成」：本次一个数据批次都没写进去，只是把删掉的旧数据还回来了。
       const successText = result.rolledBackCleanup
         ? '手动填表未写入任何数据，已回滚清理。'
         : '手动填表完成。';
-      // 表格已提交、只是世界书刷新失败：仍报完成，告警另起一行说明只需重试世界书同步。
       const postCommitWarningText = formatPostCommitWarnings_ACU(result.postCommitWarnings);
       finishToast(
         result.success ? (result.checkpointWarning || result.rolledBackCleanup || postCommitWarningText ? 'warning' : 'success') : (abortRequested || result.error?.includes('终止') ? 'warning' : 'error'),
@@ -573,7 +523,6 @@ export function useManualUpdate(): ManualUpdateState {
           ? `${successText}${result.checkpointWarning
                 ? ` 但 AI 楼层保留边界 checkpoint 建立失败：${result.checkpointWarning}`
                 : ''}${postCommitWarningText ? `\n${postCommitWarningText}` : ''}`
-          // 失败文案里 service 层已带上回滚说明，这里不再追加；终止时换成固定文案，才需要补上。
           : (abortRequested ? `手动填表任务已由用户终止。${rollbackNote}` : (result.error || '手动填表失败。')),
       );
     } catch (error: any) {
@@ -629,13 +578,10 @@ export function useManualUpdate(): ManualUpdateState {
 
   async function runManualCatchUp(): Promise<void> {
     if (manualUpdateBusy.value || catchUpBusy.value) return;
-    // 空选择优先于 runtime 状态判断：保持原有提示，避免误报“运行时未就绪”。
     if (!selectedManualTableKeys.value.length) {
       toast.warning('请先选择要补填的表格。');
       return;
     }
-    // 执行边界校验（确认前）：追平同样绝不允许把模板表当作执行目标。
-    // 弹确认框前建立不可变快照：确认文案与最终执行目标必须来自同一快照。
     const requestedTargetKeys = selectedManualTableKeys.value.slice();
     const snapshotContext = currentManualExecutionContext_ACU();
     const snapshotRuntimeKeys = runtimeExecutionSheetKeys();
@@ -675,9 +621,6 @@ export function useManualUpdate(): ManualUpdateState {
       });
       if (!confirmed) return;
 
-      // 确认后 TOCTOU 复检：确认期间 runtime 可能被 purge/表删除/新增表改变。
-      // 追平计划基于确认前快照生成，若当前 runtime 表集合与快照不一致，
-      // 必须重新规划并要求用户重新确认，避免“确认的计划”与“执行的目标”不一致。
       if (!runtimeTargetsStillMatch(snapshotRuntimeKeys, requestedTargetKeys, snapshotContext)) {
         const message = currentManualExecutionContext_ACU().key !== snapshotContext.key
           ? '聊天已切换，这次追平已取消，请重新确认要补的表。'
@@ -695,8 +638,6 @@ export function useManualUpdate(): ManualUpdateState {
         {
           abortController: catchUpAbortController,
           onProgress: event => notifyProgress(progressLabel(event), requestCatchUpAbort),
-          // 把确认前快照传给 service 层：orchestrator 内部会再次校验 runtime 一致性，
-          // 使 TOCTOU 防护延伸到 UI 复检之后的异步窗口。
           executionSnapshot: {
               sheetKeys: snapshotRuntimeKeys,
               chatIdentity: snapshotContext.chatIdentity,
@@ -704,7 +645,6 @@ export function useManualUpdate(): ManualUpdateState {
             },
         },
       );
-      // 提示里只说通俗结论，具体原因留在运行日志（记 ERROR：WARN 默认不采集，提示里说的「运行日志」会是空的）
       if (result.error) logError_ACU(`[手动追平] ${result.outcome || '未完成'}：${result.error}`);
       if (result.outcome === 'sync_pending') {
         showCatchUpSyncPending();
@@ -721,7 +661,6 @@ export function useManualUpdate(): ManualUpdateState {
       } else if (result.success) {
         finishToast('success', `追平完成，${describeCommittedBuckets(result, true)}。`);
       } else {
-        // 保留编排层的具体原因（如「数据库更新正在进行中」），没有时再给通俗兜底
         finishToast('error', result.error || '追平没有完成，请稍后再试。');
       }
     } catch (error: any) {

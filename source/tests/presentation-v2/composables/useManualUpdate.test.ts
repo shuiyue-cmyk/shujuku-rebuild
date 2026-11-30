@@ -1,6 +1,4 @@
-/**
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 let displayTableData: any = {
@@ -156,11 +154,8 @@ describe('useManualUpdate 表格展示的模板回退', () => {
     const { useManualUpdate } = await importManualUpdate();
     const manual = useManualUpdate();
 
-    // 展示层可见模板表
     expect(manual.sheetKeys.value).toEqual(['sheet_tpl']);
-    // 执行层必须为空：purge 后 runtime 未就绪
     expect(manual.selectedManualTableKeys.value).toEqual([]);
-    // 全选也不能把模板表纳入执行目标
     manual.selectAllManualTables();
     expect(manual.selectedManualTableKeys.value).toEqual([]);
   });
@@ -177,16 +172,11 @@ describe('useManualUpdate destructive refill confirmation', () => {
     expect(dialog.active?.message).toContain('会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志');
     expect(dialog.active?.message).toContain('此前楼层的表格数据将无法恢复');
     expect(dialog.active?.message).toContain('范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除');
-    // 二次确认链路已移除，首次文案不得再承诺它。
     expect(dialog.active?.message).not.toContain('第二次破坏性确认');
-    // Issue #13 + #18 第四条：本次提交过任何批次（含只落进度的伪提交）就不回滚，
-    // 旧数据不会恢复；只有本次一个批次都没提交时 service 才整段回滚清理。
-    // 文案必须与代码门槛（committedBucketCount === 0）逐字对齐，否则就是假承诺。
     expect(dialog.active?.message).toContain('本次只要提交过任何批次（含只落了进度、未写入数据的批次）就不会回滚');
     expect(dialog.active?.message).toContain('已清理的旧数据不会恢复');
     expect(dialog.active?.message).toContain('只有本次一个批次都没提交时，才会自动回滚清理并恢复被删除的旧数据');
     expect(dialog.active?.message).not.toContain('会回滚到本次操作前的状态');
-    // 默认注入目标是角色卡绑定的主世界书：大规模回填前必须让用户看到条目将写去哪里。
     expect(dialog.active?.message).toContain('世界书注入目标：角色卡绑定世界书 · 主世界书');
     expect(dialog.active?.confirmVariant).toBe('danger');
 
@@ -217,7 +207,6 @@ describe('useManualUpdate destructive refill confirmation', () => {
     const manual = useManualUpdate();
 
     const pending = manual.runManualUpdate();
-    // 挂起期间弹窗不出现；推进到超时阈值后降级弹出。
     await vi.advanceTimersByTimeAsync(1400);
     expect(dialog.active?.title).not.toBe('执行手动填表');
     await vi.advanceTimersByTimeAsync(200);
@@ -342,13 +331,10 @@ describe('useManualUpdate destructive refill confirmation', () => {
     __resetToastStoreForTests();
   });
 
-  // 上游 issue #18 第四条：先清后填 + AI 失败时，零提交的结果已由 service 回滚并落盘，
-  // toast 必须如实告知，否则用户会以为旧数据已被清掉且无法恢复。
   it('零提交失败时提示已回滚清理，已提交失败时不提示回滚', async () => {
     const { useManualUpdate, dialog, toast, orchestrateManualUpdate_ACU, __resetToastStoreForTests } = await importManualUpdate();
     const manual = useManualUpdate();
 
-    // service 层失败文案自带回滚说明（与 failManualRefillSession 同形）：UI 只展示一次。
     orchestrateManualUpdate_ACU.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。（本次未写入任何数据，已回滚清理）', rolledBackCleanup: true });
     const rolledBackRun = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
@@ -359,7 +345,6 @@ describe('useManualUpdate destructive refill confirmation', () => {
     expect(toast.items.at(-1)?.text).toContain('模型 404：API 不可用。');
     expect(toast.items.at(-1)?.text.split('已回滚清理')).toHaveLength(2);
 
-    // 已提交过批次时 service 不回滚，UI 不得再声称回滚过。
     orchestrateManualUpdate_ACU.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。' });
     const keptRun = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
@@ -378,18 +363,13 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     templateDisplayData = {
       sheet_tpl: { name: '模板表' },
     };
-    // 模拟用户 purge 前已有显式手动选择
     const { useManualUpdate, __resetToastStoreForTests } = await importManualUpdate();
-    // 修改 mock 设置以带出既有选择：直接通过 saveManualSelection 的守卫语义验证
-    // （displayTableData 为 null 时 hasRuntimeTableData_ACU() 返回 false）
     const manual = useManualUpdate();
 
-    // 展示层仍可见模板表，但执行选择为空
     expect(manual.sheetKeys.value).toEqual(['sheet_tpl']);
     expect(manual.runtimeReady.value).toBe(false);
     expect(manual.selectedManualTableKeys.value).toEqual([]);
 
-    // 尝试选择模板表：因 runtime 未就绪，选择保持为空
     manual.setManualSelectedKeys(['sheet_tpl']);
     expect(manual.selectedManualTableKeys.value).toEqual([]);
     __resetToastStoreForTests();
@@ -406,8 +386,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     const pending = manual.runManualUpdate();
     await pending;
 
-    // 无确认弹窗、无 orchestrator 调用。
-    // runtime 未就绪时选择必为空，先走“未选择”分支提示，而非误报“运行时未就绪”。
     expect(dialog.active).toBeNull();
     expect(orchestrateManualUpdate_ACU).not.toHaveBeenCalled();
     expect(toast.items.some(item => item.kind === 'warning' && item.text.includes('未选择需要手动填表的表格'))).toBe(true);
@@ -422,14 +400,12 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     const { useManualUpdate, dialog, toast, orchestrateManualUpdate_ACU, __resetToastStoreForTests } = await importManualUpdate();
     const manual = useManualUpdate();
 
-    // 外部直接写 Ref 绕过 setter 隔离：把模板表塞进执行选择
     manual.selectedManualTableKeys.value = ['sheet_tpl'];
     expect(manual.selectedManualTableKeys.value).toEqual(['sheet_tpl']);
 
     const pending = manual.runManualUpdate();
     await pending;
 
-    // 运行时未就绪分支：快照为空，阻断且不弹确认框
     expect(dialog.active).toBeNull();
     expect(orchestrateManualUpdate_ACU).not.toHaveBeenCalled();
     expect(toast.items.some(item => item.kind === 'warning' && item.text.includes('运行时未就绪'))).toBe(true);
@@ -439,12 +415,10 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
   it('runtime 就绪时保存选择仍正常持久化', async () => {
     const { useManualUpdate, settings, saveSettings_ACU } = await importManualUpdate();
     const manual = useManualUpdate();
-    // displayTableData 默认含 sheet_0，hasRuntimeTableData_ACU() 为 true
     expect(manual.runtimeReady.value).toBe(true);
     expect(manual.selectedManualTableKeys.value).toEqual(['sheet_0']);
 
     saveSettings_ACU.mockClear();
-    // 选择 sheet_0 时写回持久化，hasManualSelection 置 true
     manual.setManualSelectedKeys(['sheet_0']);
     expect(manual.selectedManualTableKeys.value).toEqual(['sheet_0']);
     expect(settings.manualSelectedTables).toEqual(['sheet_0']);
@@ -452,7 +426,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     expect(saveSettings_ACU).toHaveBeenCalledTimes(1);
 
     saveSettings_ACU.mockClear();
-    // 显式全不选：runtime 就绪时允许持久化空数组（用户明确选择不参与任何表）
     manual.selectNoManualTables();
     expect(manual.selectedManualTableKeys.value).toEqual([]);
     expect(settings.manualSelectedTables).toEqual([]);
@@ -468,14 +441,12 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     const { useManualUpdate, settings, saveSettings_ACU } = await importManualUpdate();
     const manual = useManualUpdate();
 
-    // 展示层可见模板表；执行选择为空；settings  purge 前的既有选择
     expect(manual.sheetKeys.value).toEqual(['sheet_tpl']);
     expect(manual.runtimeReady.value).toBe(false);
     expect(settings.manualSelectedTables).toEqual(['sheet_0']);
     expect(settings.hasManualSelection).toBe(true);
 
     saveSettings_ACU.mockClear();
-    // 尝试选择模板表：因 runtime 未就绪，选择保持为空，且不写 settings、不触发保存
     manual.setManualSelectedKeys(['sheet_tpl']);
     expect(manual.selectedManualTableKeys.value).toEqual([]);
     expect(settings.manualSelectedTables).toEqual(['sheet_0']);
@@ -485,7 +456,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
   it('runtime 未就绪且用户本无既有选择时，选择模板表不写入空配置', async () => {
     const { useManualUpdate, settings, saveSettings_ACU } = await importManualUpdate();
-    // 直接以空配置状态开始：无既有选择、无已确认选择
     settings.manualSelectedTables = [];
     settings.hasManualSelection = false;
     displayTableData = null;
@@ -511,14 +481,12 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
     const pending = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
-    // 用户在确认弹窗停留期间发生 purge：runtime 被清空
     displayTableData = null;
     dialog.submitActive();
     await pending;
 
     expect(orchestrateManualUpdate_ACU).not.toHaveBeenCalled();
     expect(toast.items.some(item => item.kind === 'warning' && item.text.includes('确认期间发生变化'))).toBe(true);
-    // UI 复检失败分支同样经 finally refresh()：purge 后 selection 被清空，不残留失效目标
     expect(manual.selectedManualTableKeys.value).toEqual([]);
     __resetToastStoreForTests();
   });
@@ -551,7 +519,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
     const pending = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
-    // 确认期间新增 sheet_1：runtime 表集合与确认前快照不一致
     displayTableData = {
       sheet_0: { name: '物品表', content: [['row_id', '名称']] },
       sheet_1: { name: '新增表', content: [['row_id', '名称']] },
@@ -571,7 +538,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
     const pending = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
-    // 确认期间 sheet_0 被删除，runtime 只剩 sheet_9
     displayTableData = {
       sheet_9: { name: '另一表', content: [['row_id', '名称']] },
     };
@@ -587,7 +553,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     const { useManualUpdate, dialog, orchestrateManualUpdate_ACU, __resetToastStoreForTests } = await importManualUpdate();
     orchestrateManualUpdate_ACU.mockResolvedValue({ success: true });
     const manual = useManualUpdate();
-    // 建立两个 runtime 表，确认前选择 sheet_0
     displayTableData = {
       sheet_0: { name: '物品表', content: [['row_id', '名称']] },
       sheet_1: { name: '另一表', content: [['row_id', '名称']] },
@@ -597,7 +562,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     const pending = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
     const confirmMessage = dialog.active?.message || '';
-    // 确认期间外部直接改写 selection ref（绕过 setter），把目标换成 sheet_1
     manual.selectedManualTableKeys.value = ['sheet_1'];
     dialog.submitActive();
     await pending;
@@ -645,7 +609,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     expect(orchestrateManualCatchUp_ACU).toHaveBeenCalledTimes(1);
     expect(orchestrateManualCatchUp_ACU.mock.calls[0][2].executionSnapshot.sheetKeys).toEqual(['sheet_0', 'sheet_1']);
     expect(orchestrateManualCatchUp_ACU.mock.calls[0][0]).toEqual(['sheet_0']);
-    // 追平确认文案用表名展示 wave 目标，确认前为 sheet_0（物品表），确认期间被改写的 sheet_1 不应出现
     expect(confirmMessage).toContain('物品表');
     expect(confirmMessage).not.toContain('另一表');
     __resetToastStoreForTests();
@@ -662,7 +625,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     expect(manual.manualUpdateBusy.value).toBe(false);
     expect(orchestrateManualUpdate_ACU).not.toHaveBeenCalled();
     expect(toast.items.some(item => item.kind === 'error' && item.text.includes('dialog store crashed'))).toBe(true);
-    // finally 中 refresh() 会把 selection 恢复为当前 runtime 合法集合（sheet_0）
     expect(manual.selectedManualTableKeys.value).toEqual(['sheet_0']);
     __resetToastStoreForTests();
   });
@@ -692,7 +654,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     expect(manual.catchUpBusy.value).toBe(false);
     expect(orchestrateManualCatchUp_ACU).not.toHaveBeenCalled();
     expect(toast.items.some(item => item.kind === 'error' && item.text.includes('追平过程中出错了'))).toBe(true);
-    // finally 中 refresh() 会把 selection 恢复为当前 runtime 合法集合（sheet_0）
     expect(manual.selectedManualTableKeys.value).toEqual(['sheet_0']);
     __resetToastStoreForTests();
   });
@@ -701,7 +662,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
   it('空选择时不提示运行时未就绪，而是提示未选择表格', async () => {
     const { useManualUpdate, dialog, toast, __resetToastStoreForTests } = await importManualUpdate();
     const manual = useManualUpdate();
-    // runtime 就绪但用户未选择任何表
     manual.setManualSelectedKeys([]);
     expect(manual.runtimeReady.value).toBe(true);
     expect(manual.selectedManualTableKeys.value).toEqual([]);
@@ -728,7 +688,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
   it('追平确认期间 runtime 被 purge：不调用 orchestrator，提示重新确认', async () => {
     const { useManualUpdate, dialog, toast, prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, __resetToastStoreForTests } = await importManualUpdate();
-    // 生成一个非空计划，让流程走到确认弹窗
     prepareManualCatchUpPlan_ACU.mockResolvedValue({
       success: true,
       plan: {
@@ -749,7 +708,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
     const pending = manual.runManualCatchUp();
     await waitForCondition(() => dialog.active?.title === '一键追平还没填的内容', '追平确认弹窗出现');
-    // 用户在确认弹窗停留期间发生 purge
     displayTableData = null;
     dialog.submitActive();
     await pending;
@@ -781,7 +739,6 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
 
     const pending = manual.runManualCatchUp();
     await waitForCondition(() => dialog.active?.title === '一键追平还没填的内容', '追平确认弹窗出现');
-    // 确认期间 runtime 表集合变化（sheet_0 被删、新增 sheet_9）
     displayTableData = {
       sheet_9: { name: '另一表', content: [['row_id', '名称']] },
     };

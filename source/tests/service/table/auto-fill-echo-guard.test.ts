@@ -1,10 +1,3 @@
-/**
- * tests/service/table/auto-fill-echo-guard.test.ts
- * 自动填表回声防重：messageId 级判重 + 与正文替换链分集合互不污染
- *
- * 这里跑的是真实守卫 + 真实浏览器侧缓存适配器（window + localStorage 双层用替身），
- * 因为「两条链不得互相污染」只有在共用载体时才需要被证明。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockTopLevelWindow, mockChatKey } = vi.hoisted(() => ({
@@ -77,7 +70,6 @@ describe('resolveLatestAiFloor_ACU', () => {
   });
 });
 
-// [152 收紧] 无配对 GENERATION_ENDED 的「新 AI 楼证据」签名：门控拿它判「零产出假事件」。
 describe('resolveAiFloorSignature_ACU', () => {
   it('AI 楼数按宽档口径计数（含 narrator、排除隐藏楼与工具楼），末楼身份与 resolveLatestAiFloor_ACU 同源', () => {
     const chat = [
@@ -87,7 +79,6 @@ describe('resolveAiFloorSignature_ACU', () => {
       { is_user: false, message_id: 7 },
     ];
     expect(resolveAiFloorSignature_ACU(chat)).toEqual({ aiFloorCount: 3, latestAiMessageId: 7 });
-    // 同一份聊天里两套口径必须落在同一栋楼上——签名不许自带第二套 AI 楼判定。
     expect(resolveAiFloorSignature_ACU(chat).latestAiMessageId).toBe(resolveLatestAiFloor_ACU(chat)!.messageId);
   });
 
@@ -96,9 +87,7 @@ describe('resolveAiFloorSignature_ACU', () => {
       { is_user: false, message_id: 3 },
       { is_user: true, message_id: 4 },
       { is_user: false, message_id: 7, mes: 'AI 正文' },
-      // 旧工具调用结果的一等角色：is_system 标记、无 extra
       { role: 'tool', is_system: true, is_user: false, message_id: 8, mes: '搜索结果', tool_call_id: 'call_1' },
-      // is_system 在 ST/TT 本义是「隐藏消息」
       { is_user: false, is_system: true, message_id: 9, mes: '隐藏楼' },
     ];
     expect(resolveAiFloorSignature_ACU(chat)).toEqual({ aiFloorCount: 2, latestAiMessageId: 7 });
@@ -116,12 +105,10 @@ describe('resolveAiFloorSignature_ACU', () => {
 
   it('推演⑤⑥：真实产出必然改签名（新 AI 楼缺 message_id 也算；regenerate 同楼数换 message_id）', () => {
     const base = resolveAiFloorSignature_ACU([{ is_user: false, message_id: 5 }]);
-    // 新楼还没拿到 message_id（宿主稍后补）——楼数变化本身就是证据，签名必须与上一轮不同。
     expect(resolveAiFloorSignature_ACU([{ is_user: false, message_id: 5 }, { is_user: false }]))
       .not.toEqual(base);
     expect(resolveAiFloorSignature_ACU([{ is_user: false, message_id: 5 }, { is_user: false }]))
       .toEqual({ aiFloorCount: 2, latestAiMessageId: null });
-    // 同楼数、内容重生成 → message_id 变了就是新楼。
     expect(resolveAiFloorSignature_ACU([{ is_user: false, message_id: 9 }])).toEqual({ aiFloorCount: 1, latestAiMessageId: 9 });
   });
 
@@ -141,7 +128,6 @@ describe('shouldSkipDuplicateAutoTableFill_ACU / recordAutoTableFillProcessedFor
 
   it('②楼层内容变化不影响填表判重（不会被正文替换写回联动误发）', () => {
     recordAutoTableFillProcessedForFloor_ACU({ messageIndex: 4, messageId: 44 });
-    // 填表记录里根本没有内容指纹
     const [entry] = loadAutoTableFillProcessedEntries_ACU();
     expect(entry.contentHash).toBe('');
     expect(entry.chain).toBe('auto_table_fill');

@@ -1,7 +1,3 @@
-/**
- * presentation/components/optimization-ui/optimization-ui-overlay.ts
- * 优化覆盖层和进度 Toast
- */
 
 import {
   showToastr_ACU
@@ -34,9 +30,7 @@ import {
 } from '../../../service/optimization/content-optimization';
 
 
-  // --- [正文优化] 构建默认提示词组 ---
   export function showOptimizationOverlay_ACU(message = '正在优化正文...') {
-    // 移除已存在的遮罩
     hideOptimizationOverlay_ACU();
     
     const overlayHtml = `
@@ -61,10 +55,6 @@ import {
     });
   }
 
-  /**
-   * 显示正文优化进度提示框（无遮罩模式）
-   * @param {string} message - 提示消息
-   */
   export function showOptimizationProgressToast_ACU(message = '正在进行正文优化...') {
     hideOptimizationProgressToast_ACU();
     const stopButtonHtml = renderStopButton_ACU('acu-opt-stop-btn', '取消优化');
@@ -87,9 +77,6 @@ import {
     }));
   }
 
-  /**
-   * 隐藏正文优化进度提示框
-   */
   export function hideOptimizationProgressToast_ACU() {
     if (optimizationProgressToast_ACU && toastr_API_ACU) {
       toastr_API_ACU.clear(optimizationProgressToast_ACU);
@@ -97,15 +84,6 @@ import {
     _set_optimizationProgressToast_ACU(null);
   }
   
-  /**
-   * 隐藏无感替换遮罩
-   */
   export function hideOptimizationOverlay_ACU() {
     jQuery_API_ACU('#acu-optimization-overlay').remove();
   }
-  
-  /**
-   * 替换酒馆消息内容
-   * @param {number} messageIndex - 消息索引
-   * @param {string} newContent - 新内容
-   */

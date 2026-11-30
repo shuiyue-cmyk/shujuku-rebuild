@@ -1,6 +1,3 @@
-// service/ai/preset-rate-limiter.ts — 预设级请求限速（公益站兼容）
-// 每个开启「公益站兼容」的 API 预设独立计数：滑动窗口内最多 maxPerMinute 次请求，
-// 超出时挂起等待最早一条记录滑出窗口，期间响应 abort 信号。
 
 const WINDOW_MS = 60_000;
 const DEFAULT_MAX_PER_MINUTE = 3;
@@ -35,10 +32,6 @@ function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> 
   });
 }
 
-/**
- * 获取一个限速槽位：该 key 在滑动窗口内已有 maxPerMinute 次请求时挂起等待。
- * 中止时抛出 name==='AbortError' 的错误，由调用方既有中止链路处理。
- */
 export async function acquirePresetRateLimitSlot_ACU(
   key: string,
   options: { signal?: AbortSignal | null; maxPerMinute?: number } = {},
@@ -63,7 +56,6 @@ export async function acquirePresetRateLimitSlot_ACU(
   }
 }
 
-/** 测试/调试用：清空全部限速计数 */
 export function resetPresetRateLimiter_ACU(): void {
   windowsByPreset.clear();
 }

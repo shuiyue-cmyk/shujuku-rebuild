@@ -1,13 +1,4 @@
-/**
- * shared/utils.ts — 纯工具函数
- *
- * 零副作用、零全局依赖、零 DOM 操作。
- * 从 src/core/04_shared_helpers.js 迁移而来。
- */
 
-/**
- * 清洗聊天文件名：去除路径前缀和扩展名后缀
- */
 import { TABLE_TEMPLATE_ACU } from './defaults-json.js';
 import { DEBUG_MODE_ACU, SCRIPT_ID_PREFIX_ACU, TABLE_ORDER_FIELD_ACU } from './constants';
 import { safeJsonParseWithJsoncComments_ACU } from './json-helpers';
@@ -23,10 +14,6 @@ export function cleanChatName_ACU(fileName: string): string {
   return cleanedName.replace(/\.jsonl$/, '').replace(/\.json$/, '');
 }
 
-/**
- * 深度合并两个对象（source 覆盖 target）
- * 跳过 __proto__/constructor/prototype 键，防止 JSON 导入原型污染。
- */
 export function deepMerge_ACU(target: any, source: any): any {
   const isObject = (obj: any) => obj && typeof obj === 'object' && !Array.isArray(obj);
   const isSafeKey = (key: string) => key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
@@ -34,7 +21,6 @@ export function deepMerge_ACU(target: any, source: any): any {
   if (isObject(target) && isObject(source)) {
     Object.keys(source).forEach(key => {
       if (!isSafeKey(key)) return;
-      // 两侧都是普通对象才递归；target 侧是 null/字符串/数组时直接取 source（否则 source 被展开成 {} 或下标对象）。
       if (isObject(source[key])) {
         if (!isObject(target[key]))
           Object.assign(output, { [key]: source[key] });
@@ -48,25 +34,14 @@ export function deepMerge_ACU(target: any, source: any): any {
   return output;
 }
 
-/**
- * 转义正则表达式特殊字符
- */
 export function escapeRegExp_ACU(string: string): string {
   return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * JSON 序列化深拷贝（表格/检查点数据形状专用）。
- * null/undefined 原样返回：纯 JSON 往返对 undefined 会因 JSON.stringify 产出 undefined
- * 而在 JSON.parse 处抛 SyntaxError，短路口径让调用方无需自守卫。
- */
 export function deepClone_ACU<T>(value: T): T {
   return value == null ? value : JSON.parse(JSON.stringify(value));
 }
 
-/**
- * 生成用户输入文本的哈希值（FNV-1a 变体）
- */
 export function hashUserInput_ACU(text: string): string {
   if (!text) return '';
   const normalized = String(text).trim().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -78,9 +53,6 @@ export function hashUserInput_ACU(text: string): string {
   return hash.toString(36);
 }
 
-/**
- * 非负整数归一化（fallback 默认 0）
- */
 export function normalizeNonNegativeInteger_ACU(value: any, fallbackValue: number = 0): number {
   const num = Number(value);
   if (Number.isFinite(num) && num >= 0) return Math.floor(num);
@@ -88,9 +60,6 @@ export function normalizeNonNegativeInteger_ACU(value: any, fallbackValue: numbe
   return Number.isFinite(fallback) && fallback >= 0 ? Math.floor(fallback) : 0;
 }
 
-/**
- * 正整数归一化（fallback 默认 1）
- */
 export function normalizePositiveInteger_ACU(value: any, fallbackValue: number = 1): number {
   const num = Math.floor(Number(value));
   if (Number.isFinite(num) && num > 0) return num;
@@ -98,9 +67,6 @@ export function normalizePositiveInteger_ACU(value: any, fallbackValue: number =
   return Number.isFinite(fallback) && fallback > 0 ? fallback : 1;
 }
 
-/**
- * 判断表格是否是总结表、总体大纲表或纪要表
- */
 export function isSummaryOrOutlineTable_ACU(tableName: string): boolean {
   if (!tableName || typeof tableName !== 'string') return false;
   const trimmedName = tableName.trim();
@@ -109,10 +75,6 @@ export function isSummaryOrOutlineTable_ACU(tableName: string): boolean {
 
 const SUMMARY_SHEET_NAME_PRIORITY_ACU = ['纪要表', '总结表', '总体大纲'];
 
-/**
- * 从候选表中选出纪要表：按「纪要表 > 总结表 > 总体大纲」优先级，同级取先出现者。
- * 不能按对象键顺序取第一张——模板同时有大纲和总结表时，选中大纲会因缺概要列让整个向量功能停用。
- */
 export function pickSummarySheetKeyByPriority_ACU(keys: string[], getName: (key: string) => unknown): string | null {
   let best: string | null = null;
   let bestRank = SUMMARY_SHEET_NAME_PRIORITY_ACU.length;
@@ -126,7 +88,6 @@ export function pickSummarySheetKeyByPriority_ACU(keys: string[], getName: (key:
   return best;
 }
 
-// 标签列表解析：支持英文逗号/中文逗号/空格分隔
 function parseTagList_ACU(input: string) {
     if (!input || typeof input !== 'string') return [];
     return input
@@ -136,7 +97,6 @@ function parseTagList_ACU(input: string) {
         .map(t => t.replace(/[<>]/g, ''));
 }
 
-// 兼容旧"标签提取/排除"字符串：tagA,tagB -> [{start:"<tagA", end:"</tagA>"}, ...]
 export function buildBoundaryRulesFromLegacyTags_ACU(tagsText = '') {
     const tags = parseTagList_ACU(tagsText);
     return tags.map(tag => ({ start: `<${tag}`, end: `</${tag}>` }));
@@ -179,7 +139,6 @@ export   function normalizeExcludeRules_ACU(excludeRulesInput: any, legacyExclud
           });
       }
 
-      // 兼容旧配置：若未提供新规则，则回退旧标签字符串
       if (normalized.length === 0) {
           buildBoundaryRulesFromLegacyTags_ACU(legacyExcludeTags).forEach(rule => pushRule(rule.start, rule.end));
       }
@@ -190,7 +149,6 @@ export   function normalizeExcludeRules_ACU(excludeRulesInput: any, legacyExclud
 
 export   function logDebug_ACU(...args: any[]) {
     if (DEBUG_MODE_ACU) console.log(`[${SCRIPT_ID_PREFIX_ACU}]`, ...args);
-    // 仅当 debug 日志启用时才写入缓冲区，避免性能开销
     if (isDebugLogEnabled()) {
       pushLog('debug', [`[${SCRIPT_ID_PREFIX_ACU}]`, ...args]);
     }
@@ -217,14 +175,12 @@ export   function stripSeedRowsFromTemplate_ACU(templateObj: any) {
           const table = templateObj[k];
           if (!table || !Array.isArray(table.content) || table.content.length === 0) return;
           const headerRow = table.content[0];
-          // 仅保留表头行，移除所有数据行（包括模板自带的示例/预置数据）
           table.content = [headerRow];
       });
       return templateObj;
   }
 
 
-// [修复2026-03-06] 处理 DEFAULT_TABLE_TEMPLATE_ACU 的双重 JSON 编码问题
 function escapeStringForJson_ACU(str: string) {
     return str
         .replace(/\\/g, '\\\\')
@@ -234,11 +190,9 @@ function escapeStringForJson_ACU(str: string) {
         .replace(/\t/g, '\\t');
 }
 
-// 双引号包围的模板解析（方案1：直接解析；方案2：转义控制字符后重解析）
 function tryParseQuotedTemplate_ACU(cleanTemplate: string, parseFn: (s: string) => any): any {
     if (!(cleanTemplate.startsWith('"') && cleanTemplate.endsWith('"'))) return null;
     try {
-        // 方案1：尝试直接解析
         try {
             const unquoted = JSON.parse(cleanTemplate);
             if (typeof unquoted === 'string') {
@@ -248,10 +202,8 @@ function tryParseQuotedTemplate_ACU(cleanTemplate: string, parseFn: (s: string) 
                 return unquoted;
             }
         } catch (e1) {
-            // 方案1失败，继续方案2
         }
 
-        // 方案2：转义控制字符后再解析
         const innerContent = cleanTemplate.slice(1, -1);
         const escapedContent = escapeStringForJson_ACU(innerContent);
         const rewrapped = '"' + escapedContent + '"';
@@ -264,10 +216,8 @@ function tryParseQuotedTemplate_ACU(cleanTemplate: string, parseFn: (s: string) 
                 return unquoted;
             }
         } catch (e2) {
-            // 方案2失败
         }
     } catch (e) {
-        // 双引号格式处理失败
     }
     return null;
 }
@@ -280,16 +230,13 @@ export   function parseTableTemplateJson_ACU({ stripSeedRows = false, templateId
           let cleanTemplate = TABLE_TEMPLATE_ACU.trim();
           const parseTemplateJson = (str: string) => safeJsonParseWithJsoncComments_ACU(str, null);
 
-          // 双引号包围分支（方案1/方案2）
           let obj = tryParseQuotedTemplate_ACU(cleanTemplate, parseTemplateJson);
 
-          // 常规解析
           if (!obj) {
               obj = parseTemplateJson(cleanTemplate);
           }
 
           if (!obj) {
-              // 采样：首次与每 N 次记 error（含 templateId/chat 标识），其余降级为 debug，避免坏模板每轮刷屏。
               templateParseFailureCount_ACU++;
               const templateFailureOccurrences = templateParseFailureCount_ACU;
               const shouldSampleTemplateFailure = templateFailureOccurrences === 1 || templateFailureOccurrences % TEMPLATE_PARSE_LOG_SAMPLE_EVERY_ACU === 0;
@@ -331,7 +278,6 @@ export   function ensureSheetOrderNumbers_ACU(dataObj: Record<string, any>, { ba
           : Object.keys(dataObj).filter(k => k.startsWith('sheet_'));
       if (sheetKeys.length === 0) return false;
 
-      // 检查现有编号是否合法且不重复
       const seen = new Set();
       let needRebuild = !!forceRebuild;
       for (const k of sheetKeys) {
@@ -379,22 +325,11 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
   export function isEntryBlocked_ACU(entry: any) {
     if (!entry) return false;
     const name = String(entry.comment || entry.name || '');
-    // 中文关键词按子串；英文关键词按「前后不是英文字母」的整词匹配：
-    // 子串匹配会把 Scott / Escort / cottage / Ruler 这类正常条目一并屏蔽。
     const blockedChineseKeywords = ["规则", "思维链", "变量", "状态", "检定", "判断", "叙事", "文风", "格式"];
     if (blockedChineseKeywords.some(keyword => name.includes(keyword))) return true;
     return /(?<![A-Za-z])(?:cot|mvu|status|rules?|initvar)(?![A-Za-z])/i.test(name);
   }
 
-  /**
-   * SSRF 防护：校验 HTTP 端点（embedding/rerank 等用户可配置的直连端点）。
-   * 仅放行 http(s)；http:// 仅允许 localhost/回环；私网/环回/链路本地/保留 IP 一律拒绝
-   * （云元数据 169.254.169.254、内网 10.x/192.168.x、0.0.0.0 等）。
-   */
-  /**
-   * 按 inet_aton 语义解析非规范 IPv4 文本（1/2/3/4 段十进制与 0x 前缀十六进制），
-   * 还原为标准点分四元组。解析失败（非法字符/数值越界）返回 null，由调用方按域名放行。
-   */
   function canonicalizeNonCanonicalIpv4_ACU(host: string): string | null {
     const parsePartValue_ACU = (part: string): number | null => {
       if (/^0x[0-9a-f]{1,8}$/i.test(part)) return parseInt(part, 16);
@@ -426,10 +361,6 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
     return `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
   }
 
-  /**
-   * 把 IPv6 地址文本展开为 8 组 16bit 数值；支持 :: 压缩（%zone 由调用方先行剥离）。
-   * 无法解析时返回 null，由调用方回退到首段前缀粗判。
-   */
   function expandIpv6Groups_ACU(addr: string): number[] | null {
     if (!addr || /[^0-9a-f:]/i.test(addr)) return null;
     const doubleColonCount = (addr.match(/::/g) || []).length;
@@ -456,30 +387,25 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
 
   function isPrivateNetworkHost_ACU(host: string): boolean {
     const normalized = host.replace(/^::ffff:/, '').toLowerCase();
-    if (!/^[\d.]+$/.test(normalized) && !/^[0-9a-f:]+(%[0-9a-z]+)?$/i.test(normalized)) return false; // 域名放行
+    if (!/^[\d.]+$/.test(normalized) && !/^[0-9a-f:]+(%[0-9a-z]+)?$/i.test(normalized)) return false;
     if (normalized.includes(':')) {
       const bareV6 = normalized.split('%')[0];
-      // 先展开为 8 组再比较：'0:0:0:0:0:0:0:1' 等全展开形此前既不等于 '::1'、
-      // 首段 '0' 也不命中前缀规则，会漏检回环地址。
       const groups = expandIpv6Groups_ACU(bareV6);
       if (groups) {
-        if (groups.every((g) => g === 0)) return true; // '::' 与全零展开形
-        if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true; // 回环 ::1
+        if (groups.every((g) => g === 0)) return true;
+        if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true;
         const hi = groups[0];
-        if (hi >= 0xfe80 && hi <= 0xfebf) return true; // 链路本地 fe80::/10
-        if (hi >= 0xfc00 && hi <= 0xfdff) return true; // ULA fc00::/7
+        if (hi >= 0xfe80 && hi <= 0xfebf) return true;
+        if (hi >= 0xfc00 && hi <= 0xfdff) return true;
         return false;
       }
-      // 无法解析的形态：保留旧的首段前缀粗判兜底
       const first = bareV6.split(':')[0];
-      if (first.startsWith('fe8') || first.startsWith('fe9') || first.startsWith('fea') || first.startsWith('feb')) return true; // 链路本地 fe80::/10
-      if (first.startsWith('fc') || first.startsWith('fd')) return true; // ULA fc00::/7
+      if (first.startsWith('fe8') || first.startsWith('fe9') || first.startsWith('fea') || first.startsWith('feb')) return true;
+      if (first.startsWith('fc') || first.startsWith('fd')) return true;
       return false;
     }
-    // 非规范 IPv4（'127.1' 两段、纯十进制 '2130706433'、十六进制 '0x7f000001' 等）
-    // 此前因分段数≠4 被当域名放行。先按 inet_aton 语义还原四元组再判定；还原失败才视为域名放行。
     const canonicalV4 = canonicalizeNonCanonicalIpv4_ACU(normalized);
-    if (!canonicalV4) return false; // 域名放行
+    if (!canonicalV4) return false;
     const [a, b] = canonicalV4.split('.').map(Number);
     if (a === 10) return true;
     if (a === 127) return true;
@@ -497,7 +423,6 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
     if (raw.includes('\\')) throw new Error('端点不能包含反斜杠，请使用正斜杠。');
     if (raw.startsWith('//') || raw.startsWith('/\\')) throw new Error('端点不能使用协议相对 URL（//host），请使用完整 http(s):// 地址。');
     if (!/^https?:/i.test(raw)) {
-      // 仅放行同源相对路径（/path、./path、无 scheme 纯路径）；任何具名 scheme 一律拒绝
       const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):/i);
       if (schemeMatch) {
         throw new Error(`端点仅支持 http:// 或 https://，检测到不支持的协议「${schemeMatch[1]}」。`);
@@ -514,7 +439,6 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
     if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '::1'].includes(host)) {
       throw new Error('端点使用 http:// 时仅允许 localhost；远程地址请使用 https://。');
     }
-    // 处理 IPv4-mapped IPv6：URL 会把 ::ffff:10.0.0.1 规范化为 ::ffff:a00:1，需还原为点分十进制再判定
     let numericHost = host.replace(/^::ffff:/i, '').toLowerCase();
     if (host.toLowerCase().startsWith('::ffff:')) {
       const hexPart = host.replace(/^::ffff:/i, '').toLowerCase();

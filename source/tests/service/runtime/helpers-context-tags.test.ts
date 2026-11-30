@@ -1,7 +1,3 @@
-/**
- * tests/service/runtime/helpers-context-tags.test.ts
- * 上下文标签提取/过滤 单元测试
- */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../src/shared/defaults-json.js', () => ({

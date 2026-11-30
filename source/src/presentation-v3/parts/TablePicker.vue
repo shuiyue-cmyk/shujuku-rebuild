@@ -29,7 +29,6 @@
 </template>
 
 <script setup lang="ts">
-/** 表格多选：胶囊式开关，比一排复选框更好点（手机上尤其）。保持模板原始顺序。 */
 import { computed } from 'vue';
 import UbButton from '../ui/UbButton.vue';
 

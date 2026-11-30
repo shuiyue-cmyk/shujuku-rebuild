@@ -1,6 +1,3 @@
-/**
- * 主角信息 — 默认表定义
- */
 export const protagonistInfoSheet = {
   uid: "sheet_DpKcVGqg",
   name: "主角信息表",

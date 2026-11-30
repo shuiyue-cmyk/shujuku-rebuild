@@ -1,7 +1,3 @@
-/**
- * 新版界面（v3）测试夹具：最小 settings + 挂载 + 渲染异常收集。
- * 业务层只 mock 运行时状态与保存入口，其余走真实实现，尽量贴近真机。
- */
 import { nextTick } from 'vue';
 import { vi } from 'vitest';
 
@@ -43,7 +39,6 @@ export function createV3Settings(): any {
 export interface V3MountOptions {
   settings?: any;
   uiState?: Record<string, unknown>;
-  /** 当前聊天的表格数据（数据库编辑器载入用）；缺省为空。 */
   tableData?: any;
 }
 
@@ -60,8 +55,6 @@ export async function mountV3(options: V3MountOptions = {}) {
   const saveSettings = vi.fn(() => ({ saved: true, storageType: 'memory' }));
   vi.doMock('../../src/service/runtime/state-manager', async () => {
     const actual = await vi.importActual<any>('../../src/service/runtime/state-manager');
-    // 循环依赖会让部分服务在 mock 生效前绑定到真实模块（如 API 预设服务），
-    // 所以真实模块里的设置与聊天标识也要指向同一份。
     actual._set_settings_ACU(settings);
     actual._set_currentChatFileIdentifier_ACU('chat-v3');
     return {
@@ -75,7 +68,6 @@ export async function mountV3(options: V3MountOptions = {}) {
   });
   vi.doMock('../../src/service/settings/settings-service', async () => {
     const actual = await vi.importActual<any>('../../src/service/settings/settings-service');
-    // 同上：被循环依赖提前绑定到真实保存函数的服务（API 预设）走真实保存，放开"存储未就绪"门控。
     actual._set_settingsStorageReadyForSave_ACU(true);
     return { ...actual, saveSettings_ACU: saveSettings };
   });

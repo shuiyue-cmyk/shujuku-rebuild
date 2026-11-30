@@ -1,12 +1,3 @@
-/**
- * service/table/sql-table-service.ts — SQLite 模式的 ITableStorageProvider 实现
- *
- * 核心职责：
- * - 管理 SqliteEngine 和 SyncBridge 的生命周期
- * - 将 AI 返回的 SQL 语句路由到引擎执行
- * - 维护 currentJsonTableData_ACU 的同步
- * - 提供 SQL 查询和变更的入口
- */
 
 import type {
   ITableStorageProvider,
@@ -60,27 +51,16 @@ export interface SnapshotSqlApplyResult_ACU extends ApplyEditsResult {
   workingData?: TableDataObject_ACU;
   changes?: number;
   operations?: TableMutationOperationV2_ACU[];
-  /** SQL 模式锁定保护回滚的目标清单（空数组/缺省 = 无回滚）。 */
   revertedByLocks?: LockRevertItem_ACU[];
 }
 
-/**
- * JSON 视图同步诊断（V2-d）。
- *
- * _syncToJson 内部吞掉导出异常：SQLite 已提交但共享 JSON 视图停在写入前，
- * 上层若只看 success 会按"视图已刷新"继续消费陈旧数据。这里只追加可观测标记，
- * 不改变 success 语义（SQLite 仍是权威），上层可据此选择重新加载运行时。
- */
 export interface JsonViewSyncDiagnostics_ACU {
-  /** true = 本次提交后共享 JSON 视图未能刷新（陈旧）。 */
   dataStale?: boolean;
-  /** 面向日志与上层提示的陈旧视图警告。 */
   warning?: string;
 }
 
 const JSON_VIEW_STALE_WARNING_ACU = 'SQLite 写入已提交，但共享 JSON 视图同步失败：视图可能停留在写入前状态，请按需重新加载运行时数据。';
 
-/** _syncToJson 返回 null 时的统一诊断：记一次 warn 并产出可并入返回值的标记。 */
 function jsonViewSyncDiagnostics_ACU(
   context: string,
   syncedView: TableDataObject_ACU | null,
@@ -157,7 +137,6 @@ function isSqlMutationIdentifierPart_ACU(char: string): boolean {
   return isSqlMutationIdentifierStart_ACU(char) || char === '$' || (code >= 48 && code <= 57);
 }
 
-/** Tokenizes identifiers while deliberately skipping SQL strings and comments. */
 function tokenizeSqlMutationIdentifiers_ACU(statement: string): SqlMutationIdentifierToken_ACU[] {
   const tokens: SqlMutationIdentifierToken_ACU[] = [];
   let index = 0;
@@ -371,29 +350,15 @@ function formatSqlMutationIdentifier_ACU(value: string, quote: SqlMutationIdenti
   return value;
 }
 
-/**
- * Rebinds mutation table identifiers from unique DDL/runtime aliases to their
- * authoritative runtime physical names for SQL generation.
- *
- * 别名来源必须与建表来源一致。建表走 _ensureTablesFromTemplate（模板权威），
- * 而 tableData 常是运行时/聊天合并快照：新卡首次填表时快照里还没有该表，
- * 只用快照建别名会漏掉 DDL 旧名，导致 rebind 原样放行并撞上 no such table。
- * 因此额外接收 supplementalData（通常为当前聊天模板）参与别名解析。
- */
 export function rebindSqlMutationTableIdentifiers_ACU(
   statements: string[],
   tableData: TableDataObject_ACU,
   supplementalData?: TableDataObject_ACU | Record<string, unknown> | null,
   options: { requireKnownTables?: boolean } = {},
 ): string[] {
-  // 建表权威是模板（_ensureTablesFromTemplate），运行时快照在新卡首次填表时还没有该表。
-  // 未显式传入补充源时默认取当前聊天模板，保证别名覆盖与实际建表一致。
   const templateSource = supplementalData === undefined
     ? resolveCurrentChatTemplateForAliases_ACU()
     : supplementalData;
-  // 生成路径和 Strict JSON/调度使用同一份显式身份别名契约。SQL token 一旦
-  // 被唯一解析，必须立即替换为物理名；不能因 AI 使用显示名或历史名称而
-  // 原样交给 SQLite，再在提交阶段误判为未知/跨表。
   const { aliases, conflicts } = buildSheetTableAliasMap_ACU(
     [templateSource, tableData],
     { includeExtendedAliases: true, skipInvalidSources: true },
@@ -405,31 +370,16 @@ export function rebindSqlMutationTableIdentifiers_ACU(
 }
 
 
-/**
- * 统一表名 + 列名重绑入口（计划 4.1）。顺序固定：
- * 1. 表名重绑到运行时物理表（沿用既有 rebindSqlMutationTableIdentifiers_ACU）；
- * 2. 以 targetData 构建 target-first 列 registry，以当前聊天模板作为 supplemental；
- * 3. 按重绑后的目标表名进行列重绑（按语句 mutation target 自动选列 map）。
- *
- * 返回最终 runtime SQL；日志与持久化 operation 必须使用最终 SQL，
- * 避免每次 replay 重复纠正。
- */
 export function rebindSqlMutationIdentifiers_ACU(
   statements: string[],
   targetData: TableDataObject_ACU,
   supplementalData?: TableDataObject_ACU | Record<string, unknown> | null,
   options: {
     requireKnownTables?: boolean;
-    /** 只构建这些 sheetKey 的列别名 registry（其余表不注册）。缺省 = 全量（旧行为）。 */
     targetSheetKeys?: ReadonlySet<string>;
-    /** 实时 AI 写路径 opt-in：INSERT/REPLACE 显式列清单命中 registry 未知列时抛 SQL_INSERT_UNKNOWN_COLUMN_ACU。 */
     requireKnownInsertColumns?: boolean;
   } = {},
 ): string[] {
-  // 有运行时目标 schema 时，表名只能由它（或调用方显式提供的补充源）判定。
-  // 不能让隐式当前模板参与表重绑：快照级 API 可能在与当前聊天模板无关的历史
-  // 数据上运行，模板恰好含同名作者 DDL 时会制造虚假的表歧义。目标为空时仍保留
-  // 既有模板补充能力，供首次建表等无运行时表场景使用。
   const hasTargetSheets = Object.keys(targetData || {}).some(key => key.startsWith('sheet_'));
   const tableSupplemental = supplementalData === undefined && hasTargetSheets ? null : supplementalData;
   const tableRebound = rebindSqlMutationTableIdentifiers_ACU(statements, targetData, tableSupplemental, options);
@@ -444,7 +394,6 @@ export function rebindSqlMutationIdentifiers_ACU(
       targetSheetKeys: options.targetSheetKeys,
     },
   );
-  // 冲突别名 → 目标表 → 冲突集：命中即结构化拒绝（fail closed），不原样放行。
   const ambiguousByTarget = new Map<string, Set<string>>();
   for (const [tableName, tableConflicts] of columnConflicts) {
     ambiguousByTarget.set(tableName.toLowerCase(), new Set(tableConflicts));
@@ -459,10 +408,6 @@ export function rebindSqlMutationIdentifiers_ACU(
   });
 }
 
-/**
- * 解析当前聊天生效模板，仅用于 rebind 别名补充。
- * 解析失败时返回 null：别名补充是增强项，绝不能因此让 rebind 整体失败。
- */
 function resolveCurrentChatTemplateForAliases_ACU(): TableDataObject_ACU | null {
   try {
     const scopeState = getCurrentChatTemplateScopeState_ACU();
@@ -512,11 +457,9 @@ function resolveChatTemplateData_ACU(
     : null;
 }
 
-/** 在 AI 请求前捕获建表与别名解析所需的不可变模板快照。 */
 export function captureSqlTableApplyScope_ACU(options: {
   chat: any[];
   isolationKey: string;
-  /** 请求前从 live SQLite provider 冻结的完整运行时数据（含 non-enumerable descriptor）。 */
   runtimeData?: TableDataObject_ACU | null;
 }): SqlTableApplyScope_ACU {
   const rawTemplateData = resolveChatTemplateData_ACU({ ...options, stripSeedRows: true });
@@ -525,9 +468,6 @@ export function captureSqlTableApplyScope_ACU(options: {
     throw new Error(`[SqlTableService] 无法捕获提交模板上下文 (isolationKey=${options.isolationKey || 'default'})。`);
   }
 
-  // 非首列空业务表头的模板表在 SQL 活动路径中休眠跳过：
-  // stripped 与 unstripped 两份快照必须共享同一有效 key 集合（带行版本只能多数据行，
-  // 不能多出被跳过的表），使 Prompt、调度与提交使用同一份表集合，避免请求期间模板变化竞态。
   const projected = projectSqlActiveTemplateData_ACU(rawTemplateData);
   const projectedWithRows = projectSqlActiveTemplateData_ACU(rawTemplateDataWithRows);
   const templateData = projected.data;
@@ -538,8 +478,6 @@ export function captureSqlTableApplyScope_ACU(options: {
     ? projected.skippedSheets
     : projectedWithRows.skippedSheets;
   if (skippedSheets.length > 0) {
-    // 脱敏诊断：只记录 sheetKey / 显示名 / 空列序号，不记录数据行、DDL 或聊天正文。
-    // 术语：这是「结构跳过」而非「休眠」——不产生 hide 记录、不进休眠清单，修正表头即自动恢复。
     logWarn_ACU(`[SqlTableService] 模板存在非首列空业务表头的表，SQL 填表中将结构跳过（不产生休眠记录）: ${
       skippedSheets
         .map(skip => `${skip.sheetKey}(${skip.name}) 空列[${skip.emptyHeaderIndexes.join(',')}]`)
@@ -547,14 +485,8 @@ export function captureSqlTableApplyScope_ACU(options: {
     }。修正表头后可在下次请求自动恢复参与。`);
   }
 
-  // 物理表名冲突检查在投影后执行：被判定为不存在的无效表不阻塞有效表；
-  // 但有效表之间的冲突仍 fail-loud。
   assertNoPhysicalTableNameCollision_ACU(templateData);
 
-  // 请求级 runtime schema 冻结：只允许来自调用方显式传入的 live provider 导出数据。
-  // 绝不在这里隐式回退到 baseSnapshot / currentJsonTableData_ACU —— 那会把历史基底
-  // 冒充 live schema 权威（test31 根因）。provider 未 ready 时由调用方（orchestrator）
-  // 决定是返回 infrastructure failure 还是走旧模板捕获路径。
   const runtimeSchema = freezeRuntimeSchemaFromData_ACU(
     options.runtimeData || null,
     new Set(activeSheetKeys),
@@ -633,7 +565,6 @@ function buildRowIdReservationsByRuntimeTable_ACU(
   additionalReservations?: Map<string, Set<string>>,
 ): Map<string, Set<string>> {
   const reservations = new Map<string, Set<string>>();
-  // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
   const physicalNames = createPhysicalTableNameResolver_ACU(tableData);
   for (const [sheetKey, value] of Object.entries(tableData || {})) {
     if (!sheetKey.startsWith('sheet_')) continue;
@@ -664,11 +595,6 @@ export class SqlRuntimeSnapshotError_ACU extends Error {
   }
 }
 
-/**
- * 请求前冻结的 runtime schema 无法建立（provider 未 ready / 导出失败 / schema 解析失败）。
- * 属于本地前置条件失败：模型无法通过重试修复，必须分类为 infrastructure/precondition，
- * 不得进入 UNIFIED_GROUP_ERROR_FEEDBACK 模型重试链。
- */
 export class SqlRuntimeSchemaInvalidError_ACU extends Error {
   constructor(message: string) {
     super(message);
@@ -677,10 +603,6 @@ export class SqlRuntimeSchemaInvalidError_ACU extends Error {
   }
 }
 
-/**
- * 提交时检测到 live SQLite runtime schema 与请求前冻结 schema 不一致。
- * 必须在任何 SQLite mutation 前中止（零写入），并分类为 infrastructure/precondition。
- */
 export class SqlRuntimeSchemaStaleError_ACU extends Error {
   constructor(message: string) {
     super(message);
@@ -689,13 +611,6 @@ export class SqlRuntimeSchemaStaleError_ACU extends Error {
   }
 }
 
-/**
- * 计算请求级 runtime schema 的稳定 digest。
- *
- * 输入只取 effectiveDDL（规范化空白）与 columnMap（稳定排序），不包含业务行、
- * diagnostics、聊天正文或 SQL。返回空串表示无可参与 digest 的表（调用方必须
- * 结合自身状态 fail-closed，不能把空 digest 当作“已一致”）。
- */
 export function computeRuntimeSchemaDigest_ACU(
   bySheetKey: ReadonlyMap<string, { effectiveDDL: string; columnMap: unknown }>,
 ): string {
@@ -715,17 +630,10 @@ export function computeRuntimeSchemaDigest_ACU(
   return hashUserInput_ACU(lines.join('\n'));
 }
 
-/**
- * 冻结视图的表集合过滤谓词（两条构建路径共用，避免过滤语义各自漂移）。
- *
- * 语义与历史导出版本逐字一致：activeSheetKeys 缺省或为空集时不过滤（视为“全部参与”），
- * 只有非空集合才按成员过滤。
- */
 function isFrozenSchemaSheetKey_ACU(sheetKey: string, activeSheetKeys: ReadonlySet<string> | null | undefined): boolean {
   return !(activeSheetKeys && activeSheetKeys.size > 0) || activeSheetKeys.has(sheetKey);
 }
 
-/** 从冻结的完整 runtimeData 中构建窄 schema 视图（只保留 schema 证据，不复制业务行）。 */
 export function freezeRuntimeSchemaFromData_ACU(
   runtimeData: TableDataObject_ACU | null | undefined,
   activeSheetKeys: ReadonlySet<string> | null | undefined,
@@ -733,8 +641,6 @@ export function freezeRuntimeSchemaFromData_ACU(
   if (!runtimeData || typeof runtimeData !== 'object') return null;
   const bySheetKey = new Map<string, FrozenSheetRuntimeSchema_ACU>();
   const activeKeys = activeSheetKeys ? activeSheetKeys : new Set(Object.keys(runtimeData).filter(key => key.startsWith('sheet_')));
-  // 物理表名整库只解析一次（惰性：解析点仍在下方 descriptor 守卫之后，
-  // 守卫命中提前 return 时与逐表形态一样一次都不解析、不抛撞名错）。
   const physicalNames = createPhysicalTableNameResolver_ACU(runtimeData);
   for (const sheetKey of Object.keys(runtimeData).filter(key => key.startsWith('sheet_'))) {
     if (!isFrozenSchemaSheetKey_ACU(sheetKey, activeKeys)) continue;
@@ -744,7 +650,6 @@ export function freezeRuntimeSchemaFromData_ACU(
       effectiveDDL?: string; columnMap?: unknown; source?: string; diagnostics?: readonly string[];
     } | null | undefined;
     if (!descriptor || typeof descriptor !== 'object') {
-      // 运行时表必须携带 descriptor；缺失视为 schema 契约损坏（fail-closed）。
       return null;
     }
     const physicalTableName = physicalNames.get(sheetKey);
@@ -761,17 +666,6 @@ export function freezeRuntimeSchemaFromData_ACU(
   return { bySheetKey, sheetKeys: Array.from(bySheetKey.keys()).sort(), digest: computeRuntimeSchemaDigest_ACU(bySheetKey) };
 }
 
-/**
- * 从 SyncBridge 窄 schema 接口构建冻结视图：只读 runtime effective schema 快照与物理表名表。
- *
- * 与 freezeRuntimeSchemaFromData_ACU 的 digest 输入逐字等价（只取 sheetKey / effectiveDDL /
- * columnMap，业务行不参与），但不需要把每张表整行导出。提交前的 live schema 一致性门禁
- * 每批 AI 填表都要跑一次，用这条路径可去掉与 digest 无关的全库行导出。
- *
- * @param runtimeSchemas SyncBridge 实际执行到 runtime SQLite 的 schema 快照（键即 runtime 表集合）。
- * @param activeSheetKeys 请求级活动表集合；缺省或空集表示不过滤（与导出版本同语义）。
- * @param physicalTableNames 已解析的 sheetKey → 物理表名表；缺失键记空串（digest 不消费该字段）。
- */
 export function freezeRuntimeSchemaFromSchemas_ACU(
   runtimeSchemas: ReadonlyMap<string, { effectiveDDL?: string; columnMap?: unknown; source?: string; diagnostics?: readonly string[] }>,
   activeSheetKeys: ReadonlySet<string> | null | undefined,
@@ -782,12 +676,10 @@ export function freezeRuntimeSchemaFromSchemas_ACU(
   for (const [sheetKey, descriptor] of runtimeSchemas) {
     if (!isFrozenSchemaSheetKey_ACU(sheetKey, activeSheetKeys)) continue;
     if (!descriptor || typeof descriptor !== 'object') {
-      // runtime schema 证据损坏视为契约失败（fail-closed），与导出版本同一处理。
       return null;
     }
     const physicalTableName = physicalTableNames.get(sheetKey) || '';
     if (!physicalTableName) {
-      // 物理表名不参与 digest，仅作可观测提示：JSON 镜像缺该键时不能反向猜测表名。
       logDebug_ACU(`[SqlTableService] schema 门禁：canonical 视图缺少 ${sheetKey} 的物理表名证据（digest 不受影响）。`);
     }
     bySheetKey.set(sheetKey, {
@@ -805,18 +697,14 @@ export function freezeRuntimeSchemaFromSchemas_ACU(
 
 interface SqlInsertColumnToken_ACU {
   token: SqlMutationIdentifierToken_ACU;
-  /** 原始写法（含引号风格原样保留，供重建 SQL 时使用）。 */
   raw: string;
-  /** 大小写不敏感规范化后的列名。 */
   normalized: string;
 }
 
 interface SqlInsertColumnList_ACU {
   columns: SqlInsertColumnToken_ACU[];
-  /** 列清单闭括号在原始语句中的位置（用于定位 VALUES）。 */
   closingParenEnd: number;
 }
-/** INSERT 列清单中不允许出现的 SQL 关键字（fail-closed：宁可拒绝也不猜测）。 */
 const INSERT_COLUMN_KEYWORDS_ACU = new Set([
   'SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'OFFSET',
   'UNION', 'EXCEPT', 'INTERSECT', 'VALUES', 'SET', 'JOIN', 'ON', 'AS',
@@ -829,11 +717,6 @@ const INSERT_COLUMN_KEYWORDS_ACU = new Set([
   'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER',
 ]);
 
-/**
- * 收集 statement[from,to) 区间内除空白与 SQL 注释之外的所有有效字符。
- * 行注释/块注释被完整跳过（注释里的逗号/括号/标识符不作数），
- * 用于校验列清单的合法分隔：首列前只能有一个 `(`，列间只能有一个 `,`。
- */
 function collectSignificantCharsBetween_ACU(
   statement: string,
   from: number,
@@ -867,17 +750,6 @@ function collectSignificantCharsBetween_ACU(
 }
 
 
-/**
- * 基于 tokenizer（天然跳过行注释/块注释/字符串）提取 INSERT 列清单。
- *
- * 只接受普通 `INSERT INTO target (identifier, ...)`：
- * - 逐 token 校验，拒绝表达式、限定名、空项、重复列；
- * - token 间隙必须是合法分隔（逗号或括号），列间缺失逗号即拒绝；
- * - 注释位于列间/列后时被 tokenizer 跳过，不会残留在列项中（test31 根因 3.3）。
- *
- * @returns 规范列名（token 语义）、原始 token 范围、VALUES 起点。
- * @throws 非法列清单（表达式/空项/重复列/未闭合注释）时 fail-closed。
- */
 function extractSqlInsertColumns_ACU(
   statement: string,
   tokens: SqlMutationIdentifierToken_ACU[],
@@ -888,21 +760,18 @@ function extractSqlInsertColumns_ACU(
   if (targetIndex < 0) {
     throw new Error(`${context} 无法定位目标表 token。`);
   }
-  // 目标表后第一个 depth+1 的 token 即列清单首列。
   let openIndex = -1;
   for (let index = targetIndex + 1; index < tokens.length; index += 1) {
     if (tokens[index].depth === target.depth + 1) {
       openIndex = index;
       break;
     }
-    // 目标表后出现 depth 回落或 VALUES/SELECT 等终止词且未进入列清单 → 无显式列。
     if (tokens[index].depth === target.depth) {
       const upper = tokens[index].value.toUpperCase();
       if (upper === 'VALUES' || upper === 'SELECT' || upper === 'DEFAULT') break;
     }
   }
   if (openIndex < 0) {
-    // 无列清单：调用方（materialize）要求显式列，这里抛错保持 fail-closed。
     throw new Error(`${context} 必须显式列出业务列，系统才能分配 row_id。`);
   }
 
@@ -920,7 +789,6 @@ function extractSqlInsertColumns_ACU(
       throw new Error(`${context} 的列清单包含表达式或限定名，无法安全解析。`);
     }
     if (token.depth === target.depth + 1) {
-      // 合法列 token：非关键字、非空、非重复；分隔由 token 间有效字符精确校验。
       const isKeyword = token.quote === null && INSERT_COLUMN_KEYWORDS_ACU.has(token.value.toUpperCase());
       if (isKeyword) {
         throw new Error(`${context} 的列清单包含非法标识符「${token.value}」。`);
@@ -934,14 +802,11 @@ function extractSqlInsertColumns_ACU(
       }
       seen.add(normalized);
       if (previousColumn === null) {
-        // 首列前必须恰好一个 `(`（注释/空白被跳过）。
         const between = collectSignificantCharsBetween_ACU(statement, target.end, token.start, context);
         if (between.length !== 1 || between[0].char !== '(') {
           throw new Error(`${context} 的列清单必须以括号开头，无法安全解析。`);
         }
       } else if (token.commaBefore) {
-        // tokenizer 只记录「此 token 前有逗号」；`a,,b` 的连续逗号会被 Set 去重，
-        // commaBefore 仍为 true，必须用区段扫描确认 token 间恰好一个 `,`（拒绝空项）。
         const between = collectSignificantCharsBetween_ACU(statement, previousColumn.token.end, token.start, context);
         if (between.length !== 1 || between[0].char !== ',') {
           throw new Error(`${context} 的列清单包含空项或多余逗号，无法安全解析。`);
@@ -962,8 +827,6 @@ function extractSqlInsertColumns_ACU(
   if (columns.length === 0) {
     throw new Error(`${context} 的列清单为空，无法安全解析。`);
   }
-  // 闭括号定位：最后一个列 token 之后第一个有效字符必须是 `)`（允许行/块注释与空白），
-  // 尾逗号（第一个有效字符为 `,`）直接拒绝；`--` 行注释会把同一行的 `)` 吞掉 → 抛未闭合。
   const lastColumn = columns[columns.length - 1].token;
   const afterLast = collectSignificantCharsBetween_ACU(statement, lastColumn.end, statement.length, context);
   if (afterLast.length === 0 || afterLast[0].char !== ')') {
@@ -974,15 +837,12 @@ function extractSqlInsertColumns_ACU(
   return { columns, closingParenEnd };
 }
 
-/** INSERT ... SELECT 先执行后物化的结果行数上限：防止 AI 生成笛卡尔积把日志撑爆。 */
 const SQL_INSERT_SELECT_MATERIALIZE_ROW_CAP_ACU = 500;
 
-/** SELECT 预执行器：由持有 SQLite 引擎的调用方注入（live runtime 或快照 hydrate 后的引擎）。 */
 export interface SqlMaterializeSelectQueryRunner_ACU {
   (sql: string): { columns: string[]; values: unknown[][] };
 }
 
-/** 把 SELECT 预执行的结果值转成可回放的 SQL 字面量。物化文本即回放事实来源。 */
 function literalizeSqlValueForMaterialization_ACU(value: unknown, context: string): string {
   if (value === null || value === undefined) return 'NULL';
   if (typeof value === 'number') {
@@ -994,12 +854,6 @@ function literalizeSqlValueForMaterialization_ACU(value: unknown, context: strin
   throw new Error(`${context} 的查询结果包含无法物化的值类型，无法安全转为 SQL 字面量。`);
 }
 
-/**
- * 值数量与列数量不一致的可判定形态自动修复（AI 高频笔误）：
- * - 值比列多 1 且列清单未含 row_id → 视首值为 AI 自带 row_id，剔除（row_id 由系统重分配）；
- * - 值比列少 → 尾部补 NULL（AI 漏写尾部可选列）。
- * 其余形态维持拒绝，交给既有重试反馈机制。
- */
 function repairSqlInsertValueCountMismatch_ACU(
   values: string[],
   columnCount: number,
@@ -1036,19 +890,6 @@ function isInsertSelectStatement_ACU(statement: string): boolean {
   }
 }
 
-/**
- * Makes ordinary AI-authored INSERT statements self-describing before execution and V2 logging.
- * SQLite REPLACE / INSERT OR REPLACE forms retain their native semantics and are persisted unchanged.
- *
- * 宽容形态（全部保持回放确定性——物化后的 VALUES 文本就是回放事实）：
- * - `INSERT OR IGNORE/ABORT/FAIL/ROLLBACK`：保留冲突子句前缀，照常物化系统 row_id
- *   （row_id 由系统新分配不会撞 rowid，业务列冲突语义由前缀原样保留）；
- * - `INSERT ... SELECT` / `WITH ... INSERT ... SELECT`：静态改写无法预知插入行数，
- *   改为先在当前引擎快照上执行 SELECT 取回结果行，再物化成显式 VALUES 插入
- *   （需调用方注入 selectQueryRunner；无引擎的调用方维持拒绝）。结果为空时物化为
- *   空语句（''，调用方过滤），超过行数上限拒绝；
- * - 值数不一致的可判定形态自动修复（见 repairSqlInsertValueCountMismatch_ACU）。
- */
 export function materializeSystemRowIdsForSqlInserts_ACU(
   statements: string[],
   tableData: TableDataObject_ACU,
@@ -1068,7 +909,6 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
     if (isSqlMutationKeyword_ACU(action, 'REPLACE')) return statement;
     if (!isSqlMutationKeyword_ACU(action, 'INSERT')) return statement;
     if (isSqlMutationKeyword_ACU(tokens[actionIndex + 1], 'OR') && isSqlMutationKeyword_ACU(tokens[actionIndex + 2], 'REPLACE')) return statement;
-    // WITH 前缀：只支持"先执行后物化"的 INSERT…SELECT 形态（payload 分支统一处理）。
     const withPrefix = actionIndex !== 0 ? statement.slice(0, action.start) : '';
     const target = getSqlMutationTargetToken_ACU(statement, tokens);
     const reservation = reservations.get(target.value.toLowerCase());
@@ -1077,11 +917,8 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
     }
     const suffix = statement.slice(target.end).trim();
     if (!suffix.startsWith('(')) {
-      // 无显式列清单一律拒绝（含 INSERT SELECT）：系统无法确定 row_id 之外的列对应关系。
       throw new Error(`${context} 必须显式列出业务列，系统才能分配 row_id。`);
     }
-    // [阶段 D] 统一为 token 语义：tokenizer 天然跳过列间/列后注释，杜绝注释残留在
-    // 列项中导致「列名无法安全解析」（test31 根因 3.3）。
     const columnList = extractSqlInsertColumns_ACU(statement, tokens, target, context);
     const normalizedColumns = columnList.columns.map(column => column.normalized);
     const suppliedRowIdIndex = normalizedColumns.indexOf('row_id');
@@ -1092,8 +929,6 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
       throw new Error(`${context} 剔除 row_id 后没有业务列，无法执行插入。`);
     }
     const payloadText = statement.slice(columnList.closingParenEnd).trim();
-    // 重建头部：WITH 前缀不进入物化结果（SELECT 已被预执行消化），冲突子句前缀
-    // （INSERT OR IGNORE 等）位于 action.start..target.end 区间内，天然保留。
     const insertHead = statement.slice(actionIndex === 0 ? 0 : action.start, target.end);
 
     let tuples: string[][];
@@ -1117,8 +952,6 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
       }
       let queryResult: { columns: string[]; values: unknown[][] };
       try {
-        // 预执行发生在本批任何 mutation 之前：SELECT 看到的是批前快照。物化后的
-        // VALUES 文本同时是 live 执行与回放的输入，两侧结果按构造一致。
         queryResult = runner(`${withPrefix}${payloadText}`);
       } catch (error: any) {
         throw new Error(`${context} 的 SELECT 预执行失败：${error?.message || String(error)}`);
@@ -1143,15 +976,10 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
       const businessValues = values.filter((_, index) => index !== suppliedRowIdIndex);
       return `(${allocateStableRowId_ACU(reservation)}, ${businessValues.join(', ')})`;
     });
-    // 重建 SQL：保留业务 VALUES 原文/预执行字面量；显式 row_id 由系统重分配。
     return `${insertHead} (row_id, ${businessColumns.join(', ')}) VALUES ${materializedTuples.join(', ')}`;
   });
 }
 
-/**
- * 外部写入（原生 SQL API、CRUD、SQL 控制台）的隐藏列守卫：
- * 只检查数据变更语句；原生 SQL API 允许的 CREATE/ALTER/DROP 是既定公开面，不在此拒绝。
- */
 function assertExternalWriteSkipsHiddenColumns_ACU(statements: string[], tableData: Record<string, any>): void {
   const dmlStatements = statements.filter(statement => {
     const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
@@ -1162,17 +990,10 @@ function assertExternalWriteSkipsHiddenColumns_ACU(statements: string[], tableDa
   if (dmlStatements.length > 0) assertNoHiddenPhysicalColumnMutations_ACU(dmlStatements, tableData);
 }
 
-/**
- * Rejects AI-authored INSERT/UPDATE assignments that target hidden physical
- * columns. It deliberately reuses the mutation tokenizer so strings and
- * comments cannot masquerade as identifiers.
- */
 export function assertNoHiddenPhysicalColumnMutations_ACU(
   statements: string[],
   tableData: Record<string, any>,
 ): void {
-  // 与 rebind/调度共享同一表身份规范化与冲突结论（canonicalizeDisplayName_ACU），
-  // 避免隐藏列保护与执行层对英文名唯一性的判断不一致。
   const { aliases, conflicts } = buildSheetTableAliasMap_ACU(
     [tableData as TableDataObject_ACU],
     { includeExtendedAliases: false },
@@ -1234,10 +1055,6 @@ export function assertNoHiddenPhysicalColumnMutations_ACU(
   }
 }
 
-/**
- * row_id 由系统分配：AI 用 UPDATE 改行号时，行锁按旧行号把整行补回、新行号那份也留着，
- * 表里就多出一条重复行。只拦 SET 里的赋值目标；拿 row_id 做条件或取值照常放行。
- */
 function assertUpdateDoesNotAssignRowId_ACU(tokens: SqlMutationIdentifierToken_ACU[], actionIndex: number): void {
   const setIndex = tokens.findIndex((token, index) => index > actionIndex
     && token.depth === 0
@@ -1388,7 +1205,6 @@ function extractRowIdsFromSqlMutationStatement_ACU(
   }
 }
 
-/** 从单表 sql_sheet_batch 精确抽出受影响 row_id；解不出则 fail-closed。 */
 export function extractRowIdsFromSqlSheetBatch_ACU(operation: {
   kind?: string;
   statements?: unknown;
@@ -1532,7 +1348,6 @@ export function buildSqlSheetBatchOperations_ACU(
   };
 }
 
-/** 编号列可能有 UNIQUE 和固定格式 CHECK；借用一个空闲的合法编号可解开互换，且不删行。 */
 function planAutoNumberedColumnUpdates_ACU(
   before: readonly (readonly unknown[])[],
   after: readonly (readonly unknown[])[],
@@ -1571,7 +1386,6 @@ function planAutoNumberedColumnUpdates_ACU(
       move(row, next);
       continue;
     }
-    // 无可直接更新的行：从仍占用目标号的行中挪出一个位置。
     const row = [...pending.values()].find(candidate => pending.has(candidate.currentCode));
     if (!row) throw new Error('自动编号无法释放目标编号。');
     let spare = '';
@@ -1591,14 +1405,7 @@ export class SqlTableService implements ITableStorageProvider {
   private syncBridge: SyncBridge;
   private _initialized = false;
   private _existingTableSet?: Set<string>;
-  /**
-   * 本实例的全局 NameMapper 发布凭证。
-   *
-   * 切聊/重载会出现「新实例已发布映射 → 旧实例才 dispose」的置换顺序，
-   * 因此清理必须按所有权判定，否则旧实例会把新 runtime 的映射清成 unbound。
-   */
   private readonly nameMapperOwner_ACU: NameMapperOwnerToken_ACU;
-  /** 隔离 runtime：canonical JSON 视图只存本实例，永不读写全局共享视图。 */
   private readonly isolatedRuntime_ACU: boolean;
   private isolatedJsonView_ACU: TableDataObject_ACU | null = null;
 
@@ -1611,12 +1418,10 @@ export class SqlTableService implements ITableStorageProvider {
     );
   }
 
-  /** 本实例的 canonical JSON 视图：共享 runtime 读全局，隔离 runtime 读私有副本。 */
   private _readCanonicalView_ACU(): TableDataObject_ACU | null {
     return this.isolatedRuntime_ACU ? this.isolatedJsonView_ACU : currentJsonTableData_ACU;
   }
 
-  /** 发布本实例的 canonical JSON 视图；隔离 runtime 只写私有副本。 */
   private _publishCanonicalView_ACU(data: TableDataObject_ACU | null): void {
     if (this.isolatedRuntime_ACU) {
       this.isolatedJsonView_ACU = data;
@@ -1625,7 +1430,6 @@ export class SqlTableService implements ITableStorageProvider {
     _set_currentJsonTableData_ACU(data);
   }
 
-  /** 发布中英文名映射。隔离 runtime 不占用全局映射所有权，直接视为成功。 */
   private _tryPublishNameMapper_ACU(data: TableDataObject_ACU | null): boolean {
     if (this.isolatedRuntime_ACU) return true;
     if (!data) return this._buildNameMapper({ mate: DEFAULT_MATE_ACU } as TableDataObject_ACU);
@@ -1641,11 +1445,6 @@ export class SqlTableService implements ITableStorageProvider {
     return this._initialized && this.engine.isReady;
   }
 
-  /**
-   * 以本实例身份按给定 canonical 快照刷新映射。
-   * 外部 CRUD 与回滚路径不持有发布凭证，必须经活跃 provider 刷新，
-   * 否则会出现「owner 是本实例、内容却由无所有权入口改写」的脱节。
-   */
   refreshNameMapperForData_ACU(data: TableDataObject_ACU): boolean {
     return this._tryPublishNameMapper_ACU(data);
   }
@@ -1657,15 +1456,10 @@ export class SqlTableService implements ITableStorageProvider {
 
   async restoreRuntimeSnapshot(snapshot: unknown): Promise<void> {
     if (!(snapshot instanceof Uint8Array)) throw new Error('SQLite 运行时快照无效，无法恢复。');
-    // 失败时要撤回本实例写入的共享 canonical 视图，避免半成功状态污染其他读者。
     const previousJsonView = this._readCanonicalView_ACU();
     this._releaseNameMapperIfShared_ACU();
     await this.engine.loadFromBinary(snapshot);
     this._existingTableSet = undefined;
-    // 映射必须基于「刚从恢复后 engine 成功导出」的视图构建。
-    // 导出失败时残留的旧 JSON 与新 engine 不同源，绝不能拿它发布映射。
-    // ownView 只能取自本次真实写入的返回值：读取全局值会把其他实例在
-    // loadFromBinary 等待期间发布的视图误认成本实例的写入。
     const restoredView = this._syncToJson();
     if (!restoredView) {
       this._initialized = false;
@@ -1679,15 +1473,6 @@ export class SqlTableService implements ITableStorageProvider {
     this._initialized = true;
   }
 
-  /**
-   * 从聊天消息加载表格数据到 SQLite
-   * 仅保留兼容入口：回放后委托 loadFromData() 初始化 runtime，
-   * 防止聊天回放和 SQLite hydrate 拥有两套不同逻辑。
-   *
-   * 冷入口接线：长聊天的全量回放按统一预算在 frame/entry 边界让出事件循环，
-   * 并接入切聊天取消信号（CHAT_CHANGED）——让出窗口内切聊时回放在边界抛
-   * V2ReplayAbortedError，此处按「回放中止」返回，绝不进入 loadFromData 发布半成品 runtime。
-   */
   async loadFromChat(): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
@@ -1701,7 +1486,6 @@ export class SqlTableService implements ITableStorageProvider {
       return await this.loadFromData(mergedData as TableDataObject_ACU | null);
     } catch (e: any) {
       const errMsg = e?.message || String(e);
-      // 中止与真失败必须可区分：调用方（storage strategy）按前缀决定是否可重试加载。
       if (e instanceof V2ReplayAbortedError_ACU) {
         logDebug_ACU('[SqlTableService] 回放因聊天变更中止，丢弃本次冷加载结果。');
         return { loaded: false, source: 'empty', error: `replay_aborted: ${errMsg}` };
@@ -1711,16 +1495,6 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 从调用方刚刚恢复的当前聊天 JSON 快照初始化 SQLite runtime。
-   * 调用方必须保证 data 与当前聊天/isolationKey 属于同一次回放；本方法绝不自行回放聊天，
-   * 从而避免 legacy→V2 迁移与 SQLite 初始化重复产生副作用。
-   *
-   * 返回契约：`loaded` 表示数据存在性而非 readiness——
-   * `loaded: false, source: 'empty', error: undefined` 是正常空 schema
-   * （引擎已初始化、empty-schema mapper 已发布、`isReady() === true`）；
-   * 仅当 `error` 存在时才表示加载失败，此时 runtime 被重置为 not-ready。
-   */
   async loadFromData(data: TableDataObject_ACU | null): Promise<{
     loaded: boolean;
     source: 'merged' | 'initialized' | 'empty';
@@ -1729,8 +1503,6 @@ export class SqlTableService implements ITableStorageProvider {
     const mergedData = data ? JSON.parse(JSON.stringify(data)) as TableDataObject_ACU : null;
     this._resetRuntimeForLoad_ACU();
 
-    // 启动自检（fail-loud）：拼音物理名冲突必须在建表前拦截，给出可读的改名指引，
-    // 而不是等到 hydrate 时被 generic catch 吞成 sqlite_hydrate_failed。
     if (mergedData) {
       try {
         assertNoPhysicalTableNameCollision_ACU(mergedData);
@@ -1754,7 +1526,6 @@ export class SqlTableService implements ITableStorageProvider {
     }
 
     try {
-      // 判断 mergedData 是否包含真正的用户/AI 写入的数据行，还是仅有模板空壳。
       const hasRealDataRows = mergedData && Object.keys(mergedData)
         .filter(k => k.startsWith('sheet_'))
         .some(k => {
@@ -1783,10 +1554,7 @@ export class SqlTableService implements ITableStorageProvider {
           return { loaded: hasSeedRows, source: hasSeedRows ? 'initialized' : 'empty' };
         }
 
-        // 正常空状态：无 error，loaded=false/source=empty，但 Provider 已 ready。
         logDebug_ACU('[SqlTableService] 没有找到表格数据，引擎已就绪，等待第一次填表时从模板建表');
-        // runtime 没有任何表可映射。显式标记空 schema，避免同步读门禁把它
-        // 误判成「mapper 意外丢失」并按异常反复告警。
         if (!publishGlobalNameMapperEmptySchema_ACU(this.nameMapperOwner_ACU)) {
           throw new Error('name_mapper_publish_rejected: 未能发布空 schema 标记。');
         }
@@ -1813,10 +1581,6 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 禁止 provider 自行把运行时数据写入聊天记录。
-   * 所有写入必须通过 table-update-commit 公共提交模型完成。
-   */
   async saveToChat(
     _targetSheetKeys?: string[] | null,
     _updateGroupKeys?: string[] | null,
@@ -1829,7 +1593,6 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   async replaceAllData(data: TableDataObject_ACU): Promise<ApplyEditsResult> {
-    // 替换失败不得把本实例数据永久留在共享 canonical 视图里。
     const previousJsonView = this._readCanonicalView_ACU();
     let ownJsonView: TableDataObject_ACU | null = null;
     try {
@@ -1839,11 +1602,6 @@ export class SqlTableService implements ITableStorageProvider {
       this.engine = new SqliteEngine();
       this.syncBridge = new SyncBridge(this.engine);
       await this.engine.init();
-      // 与 loadFromChat(:1681) / 合并路径(:1708) 及 V2 回放 hydrate 保持同一套 runtime
-      // DDL 加载口径：显式 DDL 无法执行时（典型尾逗号 `..., )`）首条 CREATE TABLE
-      // 回退 fallback schema 并继续，避免整体替换失败或与回放端产生基底分叉。
-      // 该 flag 只放宽建表 schema；行标识/行宽校验在 DDL 之前跑、映射与 INSERT 在
-      // runBatch 之前生成，行数据/约束/映射错误照旧 fail-closed，sourceData.ddl 不改写。
       this.syncBridge.loadFromTableData(cloned, { strict: true, allowRuntimeDdlFallback: true });
       this._publishCanonicalView_ACU(cloned);
       ownJsonView = cloned;
@@ -1857,7 +1615,6 @@ export class SqlTableService implements ITableStorageProvider {
       return { success: true, modifiedKeys, appliedEdits: modifiedKeys.length };
     } catch (e: any) {
       const message = e?.message || String(e);
-      // 替换失败后本实例没有可信 runtime；不得保留旧的 initialized 标志冒充可用。
       this._initialized = false;
       this._existingTableSet = undefined;
       this._revertOwnJsonView_ACU(ownJsonView, previousJsonView);
@@ -1891,7 +1648,6 @@ export class SqlTableService implements ITableStorageProvider {
     if (statements.length === 0) return;
     const result = this.engine.runBatchWithFinalize(statements, params, () => {
       const data = this._exportCurrentDataStrict();
-      // 编号不应触发用户模板里的级联修改，或因触发器而被悄悄改回。
       for (const key of Object.keys(before).filter(key => key.startsWith('sheet_'))) {
         const expected = (sheetKeys.includes(key) ? after[key] : before[key]) as Sheet_ACU | undefined;
         const actual = data[key] as Sheet_ACU | undefined;
@@ -1914,10 +1670,6 @@ export class SqlTableService implements ITableStorageProvider {
     this._releaseNameMapperIfShared_ACU();
   }
 
-  /**
-   * 获取当前运行时的完整表格数据
-   * 从 SQLite 导出最新状态，同步更新 JSON 视图后返回
-   */
   getCurrentData(): TableDataObject_ACU | null {
     if (!this._initialized || !this.engine.isReady) {
       return this._readCanonicalView_ACU();
@@ -1925,7 +1677,6 @@ export class SqlTableService implements ITableStorageProvider {
 
     try {
       const mate = (this._readCanonicalView_ACU()?.mate as Mate_ACU) || { type: 'acu', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: { readableEntryPlacement: { position: '', depth: 0, order: 0 }, wrapperPlacement: { position: '', depth: 0, order: 0 } } };
-      // 非 strict 导出：收集跳过明细并聚合 warn，调用方可观测（不在此回填）。
       const exportWarnings: string[] = [];
       const exportedData = this.syncBridge.exportToTableData(mate, { warnings: exportWarnings });
       if (exportWarnings.length > 0) {
@@ -1939,20 +1690,12 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 严格导出 live SQLite 当前内容；引擎未就绪或导出失败时返回 null。
-   *
-   * getCurrentData 的兜底路径按既有 dataStale 契约回落到共享 JSON 视图，那份视图可能
-   * 停留在写入前状态。填表基底与 runtime-only 物化都必须读真实引擎内容，宁可让调用方
-   * 回落到聊天回放，也不能把陈旧视图当成 live runtime 写回聊天。
-   */
   exportLiveRuntimeDataStrict_ACU(): TableDataObject_ACU | null {
     if (!this._initialized || !this.engine.isReady) {
       logWarn_ACU(`[SqlTableService] exportLiveRuntimeDataStrict: ${JSON_VIEW_STALE_WARNING_ACU}`);
       return null;
     }
     try {
-      // 非 strict 导出：收集跳过明细并聚合 warn，填表基底/物化调用方可观测。
       const exportWarnings: string[] = [];
       const exported = this.syncBridge.exportToTableData(
         (this._readCanonicalView_ACU()?.mate as Mate_ACU) || DEFAULT_MATE_ACU,
@@ -1968,15 +1711,6 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 应用 AI 返回的 SQL 编辑指令
-   * 1. 拆分多条 SQL 语句
-   * 2. 事务包裹执行（runBatch）
-   * 3. 同步到 JSON 视图
-   * 4. 返回结果
-   *
-   * 失败时抛出包含详细报错的 Error，供上层重试循环捕获
-   */
   applyEdits(sqlStatements: string, _updateMode?: string): ApplyEditsResult {
     return this.applyEditsBatch([sqlStatements], _updateMode);
   }
@@ -2002,8 +1736,6 @@ export class SqlTableService implements ITableStorageProvider {
       return { success: true, modifiedKeys: [], appliedEdits: 0 };
     }
 
-    // [阶段 E] 不再在 AI 写路径前置 reseed：seed 数据已在 loadFromData →
-    // _buildInitialRuntimeTableData_ACU 建表时物化；此处再补种会与 AI INSERT 双写 UNIQUE 业务键。
     const statements = userStatements;
     const statementParams = userParams;
 
@@ -2023,7 +1755,6 @@ export class SqlTableService implements ITableStorageProvider {
         ...jsonViewSyncDiagnostics_ACU('applyEditsBatch', syncedView),
       };
     } catch (e: any) {
-      // 去重：只 throw，由顶层调用链统一记日志，底层不再记 error。
       throw e;
     }
   }
@@ -2033,8 +1764,6 @@ export class SqlTableService implements ITableStorageProvider {
     _updateMode?: string,
     scope?: SqlTableApplyScope_ACU,
   ): ApplyEditsWithRowIdMaterializationResult_ACU {
-    // 请求级冻结 runtime schema 是本轮写路径的 schema 权威；提交前必须确认
-    // live SQLite 与其一致。若 AI 等待期间 schema 漂移，零 mutation 中止。
     this._assertRuntimeSchemaCurrent(scope);
     this._ensureInitialized();
     this._ensureTablesFromTemplate(scope);
@@ -2050,7 +1779,6 @@ export class SqlTableService implements ITableStorageProvider {
       );
     });
     const userStatements = normalizedGroups.flat();
-    // 隐藏列守卫的唯一安全边界：对去 HTML 注释标记、重绑后的最终语句校验（collect 阶段看的是原文，可被绕过）。
     assertNoHiddenPhysicalColumnMutations_ACU(userStatements, lookupData);
     if (userStatements.length === 0) {
       return {
@@ -2062,13 +1790,8 @@ export class SqlTableService implements ITableStorageProvider {
       };
     }
 
-    // [阶段 E] AI 写路径不再 reseed（seed 已在 loadFromData 建表时物化）。
-    // 保留空 row_id 预留 Map：materializeSystemRowIdsForSqlInserts_ACU 仍会从
-    // runtimeData 自身构建预留，此处无新增预留。
     const reseedPlan: { inserts: string[]; rowIdsByTable: Map<string, Set<string>> } = { inserts: [], rowIdsByTable: new Map<string, Set<string>>() };
     const runtimeData = this._exportCurrentDataStrict();
-    // 锁定前像：必须在任何 mutation 之前取，且不能被 rebind/物化写入的 row_id 预留污染，
-    // 因此克隆一份冻结快照作为差异比对基准（与快照路径 applySqlEditsToTableDataSnapshot 同一契约）。
     const lockBeforeData = JSON.parse(JSON.stringify(runtimeData)) as TableDataObject_ACU;
     let materializedStatements: string[];
     try {
@@ -2076,8 +1799,6 @@ export class SqlTableService implements ITableStorageProvider {
         userStatements,
         runtimeData,
         reseedPlan.rowIdsByTable,
-        // INSERT…SELECT/WITH 先执行后物化：SELECT 在当前 live 引擎（本批 mutation
-        // 执行前的快照）上预执行，物化文本即回放事实来源。
         { selectQueryRunner: (sql: string) => this.engine.query(sql) },
       );
     } catch (error: any) {
@@ -2085,21 +1806,16 @@ export class SqlTableService implements ITableStorageProvider {
     }
 
     const materializedSqlTexts: string[] = [];
-    // 与 statements 逐条对齐的分组下标（执行方插入的补种语句为 -1）。引擎报「第 N 条语句失败」
-    // 时按实际执行的语句计数，出错分组只能在这里换算，调用方按原文条数倒推会被物化/过滤/补种打乱。
     const statementGroupIndexes: number[] = reseedPlan.inserts.map(() => -1);
     let cursor = 0;
     normalizedGroups.forEach((group, groupIndex) => {
       const groupStatements = materializedStatements.slice(cursor, cursor + group.length);
-      // 空串 = INSERT SELECT 结果为空被物化成无操作，不进日志文本。
       materializedSqlTexts.push(groupStatements.filter(Boolean).join(';\n'));
       groupStatements.forEach(statement => { if (statement) statementGroupIndexes.push(groupIndex); });
       cursor += group.length;
     });
 
     const statements = [...reseedPlan.inserts, ...materializedStatements.filter(Boolean)];
-    // 运行时 AI 写路径的锁定强制执行必须在 COMMIT 前完成：finalize 回调运行于
-    // runBatchWithFinalize 已开启的事务内，补偿语句与用户语句原子提交/原子回滚。
     let lockEnforcementStatements: string[] = [];
     try {
       const result = this.engine.runBatchWithFinalize(
@@ -2125,9 +1841,6 @@ export class SqlTableService implements ITableStorageProvider {
       const modifiedTables = extractTableNamesFromStatements(statements);
       const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
       if (lockEnforcementStatements.length > 0 && materializedSqlTexts.length > 0) {
-        // 补偿语句必须进持久化语句集：storage frame V2 冷回放重放同一批 SQL，
-        // 缺补偿会让回放结果与运行时（锁定目标已恢复）永久分叉。
-        // 追加到最后一个分组末尾，保持「全部用户语句 → 补偿」的全局执行顺序。
         const lastIndex = materializedSqlTexts.length - 1;
         materializedSqlTexts[lastIndex] = [materializedSqlTexts[lastIndex], ...lockEnforcementStatements]
           .filter(Boolean)
@@ -2142,7 +1855,6 @@ export class SqlTableService implements ITableStorageProvider {
         tableData,
       };
     } catch (e: any) {
-      // 去重：只 throw，由顶层调用链统一记日志，底层不再记 error。
       const failedStatement = /^第 (\d+) 条语句失败/.exec(String(e?.message || ''));
       const failedGroupIndex = failedStatement ? statementGroupIndexes[Number(failedStatement[1]) - 1] : undefined;
       if (e && typeof e === 'object' && typeof failedGroupIndex === 'number' && failedGroupIndex >= 0) {
@@ -2152,20 +1864,12 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 执行 SQL 查询（SELECT）
-   *
-   * 注意：不触发 _ensureTablesFromTemplate()。
-   * 新开卡场景下表尚未创建，查询会抛出 "no such table" 错误——这是预期行为。
-   * 建表只在写操作（applyEdits/executeMutation）时触发，确保用户有机会在首次填表前修改表结构。
-   */
   executeQuery(
     sql: string,
     params?: (string | number | null)[],
     options?: SqlQueryExecutionOptions_ACU,
   ): SqlQueryResult {
     this._ensureInitialized();
-    // 只读入口（模板变量、SQL 控制台、对外 API）：引擎级单语句 + query_only，不只靠文本校验器。
     const result = this.engine.query(sql, params, { ...options, readOnly: true });
     return {
       columns: result.columns,
@@ -2174,16 +1878,10 @@ export class SqlTableService implements ITableStorageProvider {
     };
   }
 
-  /**
-   * 执行 SQL 变更语句（INSERT/UPDATE/DELETE）
-   * 执行后自动同步到 JSON 视图，并把本次已发布的视图随结果带回（syncedView），
-   * 让提交链无需紧接着再导一次全库。同步失败时 syncedView 为 null，调用方回退 getCurrentData()。
-   */
   executeMutation(sql: string, params?: (string | number | null)[]): SqlMutationResultWithView_ACU & JsonViewSyncDiagnostics_ACU {
     this._ensureInitialized();
     this._ensureTablesFromTemplate();
     try {
-      // 对 SQL 做规范化：结构字符兼容化 + 受约束字段值规范化
       const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
       const runtimeSql = rebindSqlMutationIdentifiers_ACU(
         [normalizedSql],
@@ -2193,7 +1891,6 @@ export class SqlTableService implements ITableStorageProvider {
       const syncedView = this._syncToJson();
       return { changes: result.totalChanges, errors: [], syncedView, ...jsonViewSyncDiagnostics_ACU('executeMutation', syncedView) };
     } catch (e: any) {
-      // 同步 JSON 视图避免 SQLite/JSON 状态分裂
       const syncedView = this._syncToJson();
       return {
         changes: 0,
@@ -2204,11 +1901,6 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 外部写入（CRUD、原生 SQL API、SQL 控制台）与 AI 写路径同一套守卫：
-   * 不得写隐藏列；改到已锁定的行/列/单元格（含外键级联改到的别的表）整笔拒绝并回滚。
-   * 与 AI 路径不同，这里不做补偿：补偿语句进不了调用方的持久化语句集，冷回放会分叉。
-   */
   private _runExternalMutationGuarded_ACU(
     statements: string[],
     paramsList?: ((string | number | null)[] | undefined)[],
@@ -2233,29 +1925,15 @@ export class SqlTableService implements ITableStorageProvider {
     });
   }
 
-  /**
-   * 销毁数据库实例，释放内存
-   */
   dispose(): void {
     this.engine.dispose();
-    // 本实例可能已被更新的 runtime 置换。只释放自己发布的映射，
-    // 否则会把新 runtime 刚发布的 schema 映射清成 unbound。
     this._releaseNameMapperIfShared_ACU();
     this._initialized = false;
     this._existingTableSet = undefined;
     logDebug_ACU('[SqlTableService] SQLite 引擎已销毁');
   }
 
-  // ═══════════════════════════════════════════════════════════════
-  // 内部方法
-  // ═══════════════════════════════════════════════════════════════
 
-  /**
-   * 撤回本实例写入共享 canonical 视图的内容。
-   *
-   * 只有当共享视图仍是本实例写入的那一份时才回退：等待期间其他实例可能已经
-   * 合法发布了新视图，无条件写回旧值会把它们的更新覆盖掉。
-   */
   private _revertOwnJsonView_ACU(
     ownView: TableDataObject_ACU | null,
     previousView: TableDataObject_ACU | null,
@@ -2265,11 +1943,7 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
 
-  /** 重置本实例的 SQLite runtime；不触碰调用方持有的 canonical JSON 快照。 */
   private _resetRuntimeForLoad_ACU(): void {
-    // 新 runtime 在成功 hydrate 前没有可证明匹配的 schema；保留旧 mapper
-    // 会让并发/重载后的外部 CRUD 把展示列解析到上一份 SQLite schema。
-    // 只撤销本实例发布的映射：其他实例的映射由其自身生命周期负责。
     this._releaseNameMapperIfShared_ACU();
     this.engine.dispose();
     this.engine = new SqliteEngine();
@@ -2290,8 +1964,6 @@ export class SqlTableService implements ITableStorageProvider {
       for (const key of Object.keys(templateData).filter(k => k.startsWith('sheet_'))) {
         const templateSheet = (templateData as any)[key];
         if (!templateSheet || typeof templateSheet !== 'object') continue;
-        // 非首列空业务表头的模板表在 SQL 活动路径中休眠跳过：不复制进初始运行时数据，
-        // 避免建表/校验阶段对坏表头触发 fallback DDL 报错；既有同 key 运行时数据保留。
         if (!isSqlActiveTemplateSheet_ACU(templateSheet)) continue;
         const targetSheet = (baseData as any)[key];
         if (!targetSheet || typeof targetSheet !== 'object') continue;
@@ -2312,8 +1984,6 @@ export class SqlTableService implements ITableStorageProvider {
     for (const key of Object.keys(baseData).filter(k => k.startsWith('sheet_'))) {
       const sheet = (baseData as any)[key];
       if (!sheet || typeof sheet !== 'object') continue;
-      // 初始运行时数据同样不携带休眠表：坏表头表不进入 runtimeData，
-      // 既不会被 _validateRuntimeSchema_ACU 校验，也不会在 _buildNameMapper 引爆。
       if (!isSqlActiveTemplateSheet_ACU(sheet)) continue;
       hasSheet = true;
       delete sheet._acu_from_base_state;
@@ -2321,9 +1991,6 @@ export class SqlTableService implements ITableStorageProvider {
       const headerRow = Array.isArray(sheet.content?.[0]) ? sheet.content[0] : ['row_id'];
       if (!Array.isArray(sheet.content) || sheet.content.length <= 1) {
         const seedRows = getEffectiveSeedRowsForSheet_ACU(key, { allowTemplateFallback: true });
-        // [阶段 E] seed 物化前唯一键预检：从 DDL 提取业务 UNIQUE 组，剔除与
-        // 既有数据（baseData 已携带的行）重复的 seedRows，避免建表时双写同一业务键。
-        // 不允许依赖 SQLite 失败后再由 AI 猜测。
         let materializedSeedRows = Array.isArray(seedRows) ? seedRows : [];
         const existingContent = Array.isArray(sheet.content) ? sheet.content : [];
         const existingDataRows = existingContent.length > 1 ? existingContent.slice(1) : [];
@@ -2385,21 +2052,13 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
 
-  /**
-   * hydrate 成功不等于 runtime 可用：必须确认当前数据对应的物理表和有效列都已真正落入 SQLite。
-   * 这里不修复、不建表；缺表/缺列说明 hydrate 或模板契约已损坏，应在发布 ready 前 fail-closed。
-   */
   private _validateRuntimeSchema_ACU(data: TableDataObject_ACU): void {
     const actualTables = new Set(this.engine.getTableNames());
     const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
-    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后：
-    // 休眠表被跳过时与逐表形态一样不解析、不抛撞名错）。
     const physicalNames = createPhysicalTableNameResolver_ACU(data);
     for (const key of Object.keys(data).filter(key => key.startsWith('sheet_'))) {
       const sheet = (data as any)[key];
       if (!sheet || typeof sheet !== 'object') continue;
-      // 休眠表（非首列空业务表头）不参与 runtime schema 校验：它们不建表、不进 SQLite，
-      // 校验它们只会误报 schema_missing_table。
       if (!isSqlActiveTemplateSheet_ACU(sheet)) continue;
       const runtimeTableName = physicalNames.get(key);
       if (!actualTables.has(runtimeTableName)) {
@@ -2418,27 +2077,16 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 从 TableDataObject 中提取所有 DDL，以本实例身份发布全局 NameMapper。
-   *
-   * @returns 是否已发布可信映射。false 表示本实例不得对外宣称 ready：
-   * 没有可信映射时中文表名/列名会被原样下发给 SQLite。
-   */
   private _buildNameMapper(data: TableDataObject_ACU): boolean {
     try {
       const ddlMap = new Map<string, string>();
       const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
-      // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
       const physicalNames = createPhysicalTableNameResolver_ACU(data);
       for (const [key, value] of Object.entries(data)) {
         if (!key.startsWith('sheet_')) continue;
         const sheet = value as any;
         if (!sheet || typeof sheet !== 'object') continue;
-        // 休眠表（非首列空业务表头）不参与 NameMapper：它们不在 SQLite runtime 中，
-        // 构建映射会对坏表头触发 fallback DDL 报错。
         if (!isSqlActiveTemplateSheet_ACU(sheet)) continue;
-        // NameMapper 必须和 SQLite 实际采用的 schema 一致。直接读取 sourceData.ddl
-        // 会在 fallback_invalid 场景留下无法映射运行时物理列名的陈旧映射。
         const runtimeTableName = physicalNames.get(key);
         const runtimeSchema = runtimeSchemas.get(key);
         if (!runtimeSchema) {
@@ -2455,27 +2103,15 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 同步 SQLite → JSON 视图。
-   *
-   * @returns 本次实际写入共享视图的对象；导出失败时返回 null。
-   * 多数调用点把它当尽力而为的视图刷新，但快照恢复必须据此判断能否发布映射，
-   * 并据此确认「共享视图是否由本次调用写入」。不能改为读取全局值反推所有权：
-   * 等待期间其他实例可能已经发布了自己的视图。
-   */
   private _syncToJson(): TableDataObject_ACU | null {
     try {
       const mate = (this._readCanonicalView_ACU()?.mate as Mate_ACU) || { type: 'acu', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: { readableEntryPlacement: { position: '', depth: 0, order: 0 }, wrapperPlacement: { position: '', depth: 0, order: 0 } } };
-      // 收集非 strict 导出跳过明细：部分表被跳过时聚合成一条 warn，避免静默丢表。
       const exportWarnings: string[] = [];
       const skippedSheetKeys: string[] = [];
       const exportedData = this.syncBridge.exportToTableData(mate, { warnings: exportWarnings, skippedSheetKeys });
       if (exportWarnings.length > 0) {
         logWarn_ACU(`[SqlTableService] syncToJson 部分表被跳过（${exportWarnings.length}）：${exportWarnings.join('；')}`);
       }
-      // 部分视图 merge-back：跳过的表（仅限 warnings 明确指明 sheetKey 的导出失败）
-      // 用发布前的上份 canonical 视图内容回填，避免一次导出抖动把既有表从共享视图删掉。
-      // 不按「缺失键」盲回填：真正被删除的表同样缺失，盲回填会复活已删表。
       if (skippedSheetKeys.length > 0) {
         const previousView = this._readCanonicalView_ACU();
         for (const sheetKey of skippedSheetKeys) {
@@ -2497,12 +2133,10 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /** 将 SQL 表名映射为 sheetKey */
   private _tableNamesToSheetKeys(tableNames: string[]): string[] {
     const view = this._readCanonicalView_ACU();
     if (!view) return [];
     const keys: string[] = [];
-    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
     const physicalNames = createPhysicalTableNameResolver_ACU(view);
     for (const key of Object.keys(view)) {
       if (!key.startsWith('sheet_')) continue;
@@ -2512,33 +2146,21 @@ export class SqlTableService implements ITableStorageProvider {
     return keys;
   }
 
-  /** 确保引擎已初始化 */
   private _ensureInitialized(): void {
     if (!this._initialized || !this.engine.isReady) {
       throw new Error('[SqlTableService] SQLite 引擎未初始化，请先调用 loadFromChat()');
     }
   }
 
-  /**
-   * 提交前 schema 一致性 gate：live SQLite runtime 与请求前冻结的 runtime schema
-   * 必须一致，否则任何 SQLite mutation 都不得执行（fail-closed，零写入）。
-   *
-   * 比较依据是冻结 digest 与当前 live runtime schema（仅 activeSheetKeys 参与）的 digest。
-   * digest 只由 sheetKey / effectiveDDL / columnMap 决定，因此这里走 SyncBridge 窄 schema
-   * 接口（getRuntimeEffectiveSchemas_ACU）与物理表名解析表即可，不再为算纯 schema 指纹
-   * 把每张表整行导出。无冻结 scope 时跳过（旧调用方/低层工具路径），不收紧 Native 与历史 replay。
-   */
   private _assertRuntimeSchemaCurrent(scope?: SqlTableApplyScope_ACU): void {
     const frozenDigest = scope?.runtimeSchema?.digest;
-    if (!frozenDigest) return; // 无冻结 schema：兼容旧调用方，不做 gate。
+    if (!frozenDigest) return;
     if (!this._initialized || !this.engine.isReady) {
       throw new SqlRuntimeSchemaInvalidError_ACU('SQLite 运行时未就绪，无法验证冻结 schema 一致性，已阻止本轮写入。');
     }
     const activeSheetKeys = scope?.activeSheetKeys ? new Set(scope.activeSheetKeys) : undefined;
     let current: RuntimeSchemaFreeze_ACU | null;
     try {
-      // 物理表名只作冻结视图的证据字段（digest 不消费），从 canonical JSON 镜像解析即可：
-      // 物理名是 sheet 显示名的确定性纯函数，无需重新读 SQLite 整库行数据。
       const physicalTableNames = resolvePhysicalTableNames_ACU(this._readCanonicalView_ACU() || {});
       current = freezeRuntimeSchemaFromSchemas_ACU(
         this.syncBridge.getRuntimeEffectiveSchemas_ACU(),
@@ -2555,56 +2177,26 @@ export class SqlTableService implements ITableStorageProvider {
     }
   }
 
-  /**
-   * 按需建表：在写操作（applyEdits/executeMutation）前，检查当前聊天模板中的表是否都已存在于 SQLite。
-   *
-   * 仅在写操作时调用，不在只读查询（executeQuery）时调用。
-   * 这样新开卡场景下，用户可以在首次填表前自由修改表结构（DDL），
-   * 直到 AI 真正往表里写数据时才锁定表结构并建表。
-   *
-   * 三种场景：
-   * 1. 新卡第一次填表：SQLite 中无任何用户表 → 全量建表
-   * 2. 老卡正常运行：所有表都已存在 → 直接返回（幂等）
-   * 3. 中途加表：模板中新增了一张表，但 SQLite 中没有 → 只建缺失的表
-   *
-    * 模板来源优先级：
-    * 1. 当前聊天的 chat_override 模板快照
-    * 2. 全局模板（inherit_global 或无聊天级模板时的 fallback）
-    *
-    * 旧版 preset_link 会在 getCurrentChatTemplateScopeState_ACU() 读取时物化为 chat_override。
-   *
-   * DDL 来源优先级：
-   * 1. currentJsonTableData_ACU 中的 sourceData.ddl（可能来自指导表，包含用户在可视化编辑器中的修改）
-   * 2. 当前聊天模板中的 sourceData.ddl（fallback）
-   */
   private _ensureTablesFromTemplate(scope?: SqlTableApplyScope_ACU): void {
     const existingTables = new Set(this.engine.getTableNames());
 
-    // [修复] 优先从当前聊天模板预设获取模板，而不是依赖全局变量 TABLE_TEMPLATE_ACU
-    // 这样确保建表时只使用当前聊天模板预设的内容，不会混入全局模板的表
     const templateData = scope?.templateData || this._resolveCurrentChatTemplate();
     if (!templateData) {
       if (existingTables.size > 0) return;
       throw new Error('[SqlTableService] 模板解析失败，无法建表。请检查模板格式。');
     }
 
-    // 建表前自检：模板内拼音物理名冲突直接 fail-loud，避免建表途中报晦涩的 SQL 错误。
     assertNoPhysicalTableNameCollision_ACU(templateData);
 
-    // 收集当前聊天模板中所有有效表的 sheetKey 和表名，找出 SQLite 中缺失的。
-    // 非首列空业务表头的模板表在 SQL 活动路径中休眠跳过：不建表、不注入 seedRows、
-    // 不合并进 currentJsonTableData_ACU；既有同 key 运行时数据保留，修正表头后可恢复。
     const sheetKeys = Object.keys(templateData).filter(k => {
         if (!k.startsWith('sheet_')) return false;
         const sheet = (templateData as any)[k];
         return isSqlActiveTemplateSheet_ACU(sheet);
     });
     const missingSheets: Record<string, any> = {};
-    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
     const physicalNames = createPhysicalTableNameResolver_ACU(templateData);
 
     for (const key of sheetKeys) {
-      // 当前聊天模板是建表结构权威；currentJsonTableData_ACU 可能是旧运行时快照，不能让旧 DDL/CHECK 覆盖模板。
       const liveSheet = (this._readCanonicalView_ACU() as any)?.[key];
       const sheet = (templateData[key] as any) || liveSheet;
       if (!sheet) continue;
@@ -2614,10 +2206,7 @@ export class SqlTableService implements ITableStorageProvider {
       }
     }
 
-    // 所有表都已存在，无需建表
     if (Object.keys(missingSheets).length === 0) {
-      // 不能因物理表已存在就跳过映射同步：删楼回滚/模板切换可重建
-      // SQLite runtime，却不会制造缺表；此时外部 CRUD 仍需当前 schema 的列映射。
       if (!this._tryPublishNameMapper_ACU(this._readCanonicalView_ACU() || templateData)) {
         throw new Error('name_mapper_publish_rejected: 未能发布当前 schema 的中英文名映射，已阻止后续写入。');
       }
@@ -2626,19 +2215,11 @@ export class SqlTableService implements ITableStorageProvider {
 
     logDebug_ACU(`[SqlTableService] 发现 ${Object.keys(missingSheets).length} 张缺失表，按需建表: ${Object.keys(missingSheets).join(', ')}`);
 
-    // 构造只包含缺失表的数据子集，交给 syncBridge 建表
-    // [修复] 同时为缺失表注入 seedRows（初始数据），使建表后 SQLite 中包含初版快照
-    // 设计文档 Q9 确认：seedRows 是初版快照，应写入 SQLite 作为真实数据
     const partialData: TableDataObject_ACU = { mate: templateData.mate };
-    // 建表用的 templateData 已被 stripSeedRows 剥掉数据行，需要一份保留数据行的模板，
-    // 用来还原「模板自带数据」的表。作者在模板里写了数据就代表要保留这个格式，
-    // 不能只在「首次填表」时才生效（shouldUseInitialSeedRows_ACU 的限定）。
     const templateWithRows = scope?.templateDataWithRows || this._resolveCurrentChatTemplate(false);
     for (const [key, sheet] of Object.entries(missingSheets)) {
       const sheetCopy = JSON.parse(JSON.stringify(sheet));
 
-      // content 只有表头时补数据：模板作者自带的数据行优先，其次才是 guide/seedRows。
-      // templateData 已被 stripSeedRows 剥掉数据行，所以必须回到未 strip 的模板取。
       const templateRows = (templateWithRows as any)?.[key]?.content;
       const authoredRows = Array.isArray(templateRows) && templateRows.length > 1
         ? templateRows.slice(1)
@@ -2649,13 +2230,11 @@ export class SqlTableService implements ITableStorageProvider {
           ? authoredRows
           : getEffectiveSeedRowsForSheet_ACU(key, { allowTemplateFallback: true });
         if (Array.isArray(seedRows) && seedRows.length > 0) {
-          // seedRows 是不含表头的纯数据行，拼接到表头后面
           sheetCopy.content = [sheetCopy.content[0] || [], ...seedRows];
           sheetCopy.content = ensureStableRowIdsForSheetContent_ACU(sheetCopy.content);
           logDebug_ACU(`[SqlTableService] 表 ${key} (${sheetCopy.name}) 注入 ${seedRows.length} 行 seedRows 作为初版快照`);
         }
       } else {
-        // content 已带数据行（未被 strip 的路径）：确保 row_id 稳定后直接使用。
         sheetCopy.content = ensureStableRowIdsForSheetContent_ACU(sheetCopy.content);
       }
 
@@ -2663,7 +2242,6 @@ export class SqlTableService implements ITableStorageProvider {
     }
     this.syncBridge.loadFromTableData(partialData, { strict: true, allowRuntimeDdlFallback: true });
 
-    // 合并新建的表到当前 JSON 视图
     const currentView = this._readCanonicalView_ACU();
     if (currentView) {
       for (const [key, sheet] of Object.entries(missingSheets)) {
@@ -2680,16 +2258,6 @@ export class SqlTableService implements ITableStorageProvider {
     logDebug_ACU(`[SqlTableService] 按需建表完成，当前共 ${this.engine.getTableNames().length} 张表`);
   }
 
-  /**
-   * 解析当前聊天模板预设，返回 stripSeedRows 后的模板对象。
-   *
-   * 优先级：
-   * 1. chat_override —— 当前聊天的专属模板快照
-   * 2. inherit_global / 无聊天级模板 —— fallback 到 parseTableTemplateJson_ACU（全局模板）
-   *
-   * 旧版 preset_link 会在 getCurrentChatTemplateScopeState_ACU() 读取时物化为 chat_override；
-   * 这里保留 preset_link 分支只是兼容异常情况下未能写回迁移的旧存档。
-   */
   private _resolveCurrentChatTemplate(stripSeedRows = true): TableDataObject_ACU | null {
     try {
       const scopeState = getCurrentChatTemplateScopeState_ACU();
@@ -2698,10 +2266,8 @@ export class SqlTableService implements ITableStorageProvider {
         let templateStr: string | null = null;
 
         if (scopeState.mode === 'chat_override' && scopeState.templateStr) {
-          // 场景 1：当前聊天有专属模板快照
           templateStr = scopeState.templateStr;
         } else if (scopeState.mode === 'preset_link' && scopeState.presetName) {
-          // 旧版兼容兜底：正常读取时已物化为 chat_override。
           const preset = getTemplatePreset_ACU(scopeState.presetName);
           if (preset?.templateStr) {
             templateStr = preset.templateStr;
@@ -2722,25 +2288,12 @@ export class SqlTableService implements ITableStorageProvider {
       logWarn_ACU(`[SqlTableService] 获取当前聊天模板快照失败，fallback 到全局模板: ${e?.message}`);
     }
 
-    // 场景 3：inherit_global 或无聊天级模板，fallback 到全局模板
     logDebug_ACU('[SqlTableService] 使用全局模板 (inherit_global)');
     return parseTableTemplateJson_ACU({ stripSeedRows }) as TableDataObject_ACU | null;
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// 快照级 SQL 应用（用于 grouped unified commit）
-// ═══════════════════════════════════════════════════════════════
 
-/**
- * SQL 执行后的锁定差异回滚：对比执行前后快照，锁定目标被改则生成补偿 SQL，
- * 在同一引擎会话内执行并返回补偿语句（调用方必须把它们追加进持久化语句集，
- * 否则 storage frame V2 冷回放重放原始 SQL 时锁定目标会再次被改）。
- *
- * options.runStatementsIndividually：调用方已经开启事务（live 统一提交在
- * runBatchWithFinalize 的 COMMIT 前调用本函数）时必须置 true —— 再开一层
- * BEGIN 会直接报错，而 runBatch 的失败路径还会 ROLLBACK 掉外层事务。
- */
 function enforceTableLocksAfterSqlApply_ACU(
   engine: SqliteEngine,
   syncBridge: SyncBridge,
@@ -2752,8 +2305,6 @@ function enforceTableLocksAfterSqlApply_ACU(
   const allStatements: string[] = [];
   const allReverted: LockRevertItem_ACU[] = [];
   let physicalNames: ReadonlyMap<string, string> | null = null;
-  // 不能只比对语句直接写的表——引擎开着外键，作者 DDL 的 ON DELETE CASCADE 等会改到别的表。
-  // 所有表都参与比对；没有锁的表在下面 identities.hasAny 处即跳过，代价只是一次锁查询。
   const candidateSheetKeys = [...new Set([
     ...modifiedKeys,
     ...Object.keys(beforeData || {}).filter(key => key.startsWith('sheet_')),
@@ -2763,7 +2314,6 @@ function enforceTableLocksAfterSqlApply_ACU(
     const beforeSheet = (beforeData as any)?.[sheetKey];
     const beforeContent = beforeSheet?.content;
     if (!Array.isArray(beforeContent) || !Array.isArray(beforeContent[0])) continue;
-    // 身份锁按执行前快照解析：legacy 索引锁在此处按前像内容完成惰性迁移。
     const identities = getTableLockIdentitiesForSheet_ACU(sheetKey, beforeContent);
     if (!identities.hasAny) continue;
 
@@ -2773,8 +2323,6 @@ function enforceTableLocksAfterSqlApply_ACU(
       logWarn_ACU(`[SqlTableService] 锁定回滚跳过表 ${sheetKey}：无法解析物理表名。`);
       continue;
     }
-    // 列映射用执行前快照的 effective DDL 重算（与 hydrate 使用同一函数同一输入），
-    // 被 DROP 的锁定列也能取到物理列名与声明类型。
     const resolvedDdl = resolveEffectiveDDL(beforeSheet, beforeSheet.uid || sheetKey, physicalTableName);
     const { chineseToSql } = buildColumnNameMap(resolvedDdl.effectiveDDL);
     const physicalColTypes = new Map<string, string | null>(
@@ -2798,12 +2346,10 @@ function enforceTableLocksAfterSqlApply_ACU(
   if (allStatements.length === 0) {
     return { workingData: interimData, statements: [], reverted: [] };
   }
-  // 外部写入只判定、不补偿：由调用方整笔回滚。
   if (options.detectOnly) {
     return { workingData: interimData, statements: allStatements, reverted: allReverted };
   }
   if (options.runStatementsIndividually) {
-    // 调用方事务内联执行：补偿语句必须与用户语句同生共死（COMMIT 前生效，失败一起回滚）。
     allStatements.forEach(statement => { engine.run(statement); });
   } else {
     engine.runBatch(allStatements);
@@ -2826,10 +2372,6 @@ export async function applyParameterizedSqlMutationToTableDataSnapshot_ACU(
     const snapshotCopy = JSON.parse(JSON.stringify(tableData || {})) as TableDataObject_ACU;
     const runtimeSql = rebindSqlMutationIdentifiers_ACU([normalizedSql], snapshotCopy)[0];
     await engine.init();
-    // 与写入端（loadFromChat / replaceAllData）及 V2 回放 hydrate 同一口径：
-    // hydrate 的输入是当前 canonical 基底（sourceData.ddl 为原串），坏 DDL 下
-    // 若拒绝 fallback，上层 update-orchestrator 整轮 {success:false} 不可降级。
-    // 该 flag 只放宽建表 schema；列/行/约束错误照旧 fail-closed，ddl 不改写。
     syncBridge.loadFromTableData(snapshotCopy, { strict: true, allowRuntimeDdlFallback: true });
     const result = engine.run(runtimeSql, params);
     const workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
@@ -2889,8 +2431,6 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
       undefined,
       { requireKnownTables, requireKnownInsertColumns: true },
     );
-    // 先 hydrate 再物化：INSERT…SELECT/WITH 的 SELECT 预执行需要一个已载入快照的引擎。
-    // 口径同上（写入端/回放端一致）：坏 DDL 下允许 runtime fallback，列/行/约束照旧拒绝。
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true, allowRuntimeDdlFallback: true });
     const statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy, undefined, {
@@ -2901,8 +2441,6 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
     const interimData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const modifiedTableNames = extractTableNamesFromStatements(statements);
     const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(interimData, modifiedTableNames);
-    // 锁定差异回滚：前像用调用方传入的 tableData（snapshotCopy 在 rebind/物化中可能
-    // 被写入 row_id 预留），补偿语句必须与原始语句一起持久化以保证冷回放一致。
     const lockEnforcement = enforceTableLocksAfterSqlApply_ACU(
       engine,
       syncBridge,
@@ -2940,22 +2478,12 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// 工具函数
-// ═══════════════════════════════════════════════════════════════
 
-/**
- * 按分号拆分 SQL 语句：委托 shared/sql-statement-splitter 的唯一实现（识别引号与注释）。
- */
 export function splitSqlStatements(sql: string): string[] {
   return splitSqlStatements_ACU(sql);
 }
 
 
-/**
- * 从 SQL 语句中提取实际 mutation 目标表。
- * 复用执行边界的 tokenizer，避免字符串、注释或 schema 前缀误导归属。
- */
 export function extractTableNamesFromStatements(statements: string[]): string[] {
   const tableNames = new Set<string>();
 
@@ -2973,7 +2501,6 @@ export function extractTableNamesFromStatements(statements: string[]): string[] 
       const target = getSqlMutationTargetToken_ACU(stmt, tokens);
       tableNames.add(target.value);
     } catch {
-      // 本函数只负责归属提取；非法 SQL 由 collect/执行边界给出确定错误。
     }
   }
 

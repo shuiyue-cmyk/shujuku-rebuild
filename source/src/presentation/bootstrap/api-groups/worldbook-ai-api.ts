@@ -1,7 +1,3 @@
-/**
- * presentation/bootstrap/api-groups/worldbook-ai-api.ts
- * 世界书操作 + 正文优化 + AI 调用 API
- */
 
 import { logDebug_ACU, logError_ACU } from '../../../shared/utils';
 import { callAIWithPreset_ACU, isRetryableAiRequestError_ACU } from '../../../service/ai/api-call';
@@ -24,13 +20,6 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
 
 declare const SillyTavern: any;
 
-/**
- * 单发 AI 调用的统一重试包装（与 service/template-assistant/service.ts 内同构，
- * 两处语义必须一致，改动时请同步：isRetryable 判定 + 指数退避 + Abort 透传）。
- * - Abort（signal 已 abort 或 AbortError 名）：立即透传/抛出，不重试、不进退避等待。
- * - 瞬时失败（isRetryable 为真：408/429/5xx、TimeoutError、网络层抖动）：指数退避后重试。
- * - 终态失败（401/403/404 等）：直接抛出，由调用方按原语义处理。
- */
 const SINGLE_SHOT_AI_MAX_ATTEMPTS_ACU = 3;
 const SINGLE_SHOT_AI_RETRY_BASE_DELAY_MS_ACU = 800;
 const SINGLE_SHOT_AI_RETRY_MAX_DELAY_MS_ACU = 8000;
@@ -55,7 +44,6 @@ async function retrySingleShotAiCall_ACU(
         try {
             return await call();
         } catch (error: any) {
-            // Abort 透传：外部取消或 AbortError 名一律立即停，不重试、不退避。
             if (signal?.aborted) throwSingleShotAiAborted_ACU();
             if (error?.name === 'AbortError') throw error;
             if (!isRetryableAiRequestError_ACU(error) || attempt >= SINGLE_SHOT_AI_MAX_ATTEMPTS_ACU) throw error;
@@ -66,7 +54,6 @@ async function retrySingleShotAiCall_ACU(
 
 export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Function> {
     return {
-        // 即时同步世界书注入条目
         syncWorldbookEntries: async function({ createIfNeeded = true } = {}) {
             try {
                 await updateReadableLorebookEntry_ACU(!!createIfNeeded, false);
@@ -77,7 +64,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
             }
         },
 
-        // 强制刷新数据并重新注入世界书
         refreshDataAndWorldbook: async function() {
             try {
                 await refreshMergedDataAndNotifyWithUI_ACU();
@@ -109,7 +95,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
             }
         },
 
-        // 删除注入条目
         deleteInjectedEntries: async function() {
             try {
                 await deleteAllGeneratedEntries_ACU();
@@ -120,7 +105,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
             }
         },
 
-        // 设置 OutlineTable 条目启用状态（0TK 占用模式恒开启：大纲条目不占用上下文，恒 disabled）
         setOutlineEntryEnabled: async function() {
             try {
                 if (currentJsonTableData_ACU) {
@@ -135,7 +119,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
         },
 
 
-        // 读取指定世界书条目的 Skill 元数据。Skill 存在世界书 comment block 中，外部插件不需要解析内部格式。
         getWorldbookEntrySkillMeta: async function(bookName: any, uid: any) {
             try {
                 const normalizedBookName = String(bookName || '').trim();
@@ -147,7 +130,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
             }
         },
 
-        // 批量列出世界书中已保存的 Skill 元数据，便于用户分享世界书后由插件读取。
         listWorldbookSkillMetas: async function(bookNames: any = []) {
             try {
                 const names = Array.isArray(bookNames)
@@ -163,7 +145,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
             }
         },
 
-        // AI 调用
         callAI: async function(messages: any[], options: any = {}) {
             try {
                 if (!Array.isArray(messages) || messages.length === 0) {
@@ -171,13 +152,11 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
                     return null;
                 }
 
-                // 白名单：仅允许 presetName / max_tokens / maxTokens
                 const presetName = typeof options.presetName === 'string' ? options.presetName.trim() : '';
                 const maxTokensOverride = (options.max_tokens !== undefined || options.maxTokens !== undefined)
                     ? Number(options.max_tokens ?? options.maxTokens)
                     : undefined;
 
-                // 拒绝危险字段：不允许外部传入 apiConfig/apiKey/url/requestHeaders 等
                 const forbiddenKeys = ['apiConfig', 'apiKey', 'url', 'requestHeaders', 'bodyParams', 'excludeBodyParams', 'tavernProfile', 'model', 'temperature', 'stream'];
                 const passedKeys = Object.keys(options).filter(k => k !== 'presetName' && k !== 'max_tokens' && k !== 'maxTokens');
                 const hasForbidden = passedKeys.some(k => forbiddenKeys.includes(k));
@@ -186,18 +165,15 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
                     return null;
                 }
 
-                // 委托给 service 层统一入口；单发无覆盖，瞬时 5xx 等走统一重试包装。
                 return await retrySingleShotAiCall_ACU(
                     () => callAIWithPreset_ACU(messages, presetName, maxTokensOverride, undefined, { sessionNamespace: 'worldbook-ai' }),
                 );
             } catch (e) {
-                // 不打印原始错误对象以避免泄露上游响应正文
                 logError_ACU('[callAI] 调用失败，已返回 null');
                 return null;
             }
         },
 
-        // 获取最近剧情上下文
         getStoryContext: function(maxTurns = 3) {
             try {
                 const chat = getChatArray_ACU();

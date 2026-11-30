@@ -1,8 +1,4 @@
-/**
- * FormFillPage 集成 — 更新参数、规则列表、提示词段、手动填表
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
@@ -51,7 +47,6 @@ async function mountFormFillPage(
   activePageId = 'form-fill',
   checkpointFloors = [
     { messageIndex: 1, aiFloor: 1, reason: 'init', createdAt: 1 },
-    // 历史 fixture：reason:'periodic' 仅表示旧数据兼容，新策略不再生成 periodic full checkpoint。
     { messageIndex: 4, aiFloor: 3, reason: 'periodic', createdAt: 2 },
   ],
 ) {
@@ -279,10 +274,6 @@ beforeEach(() => {
   vi.unstubAllGlobals();
 });
 
-/**
- * 确认弹窗在异步准备（解析世界书注入目标等）之后才出现，不能假设固定的微任务数。
- * 轮询直到弹窗层出现；超过上限则抛错，避免用例在弹窗缺失时静默通过或死循环。
- */
 async function waitForDialogLayer(maxTicks = 50): Promise<HTMLElement> {
   for (let tick = 0; tick < maxTicks; tick += 1) {
     const layer = document.querySelector<HTMLElement>('.ub-dialog-layer');
@@ -401,7 +392,6 @@ describe('FormFillPage', () => {
     expect(settings.maxConcurrentGroups).toBe(4);
     expect(saveSettings).toHaveBeenCalled();
     await new Promise(resolve => setTimeout(resolve, 0));
-    // 并发数改大也算自定义
     expect(Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
       .find(button => (button.textContent || '').includes('高级参数'))!.textContent).toContain('自定义');
 
@@ -409,7 +399,6 @@ describe('FormFillPage', () => {
   });
 
   it('G03-05：高级参数徽标看全部 8 项——改任一项即「自定义」，恢复默认值回「默认」', async () => {
-    // 全部字段取默认值：徽标起步必须是「默认」
     const defaults = {
       ...createSettings(),
       autoUpdateThreshold: 3,
@@ -440,7 +429,6 @@ describe('FormFillPage', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
     };
 
-    // 这三项此前完全不参与判据：改任何一项都应显示「自定义」
     await setField('填表最大重试', '5');
     expect(settings.tableMaxRetries).toBe(5);
     expect(advancedButton().textContent).toContain('自定义');
@@ -459,7 +447,6 @@ describe('FormFillPage', () => {
     await setField('正文回复最小长度', '500');
     expect(advancedButton().textContent).toContain('默认');
 
-    // 保留例外：skipUpdateFloors=1 是本节外「最新层不填表」开关的档位，不算自定义
     const skipRow = Array.from(updatePanel.querySelectorAll<HTMLElement>('.ub-row'))
       .find(row => (row.textContent || '').includes('最新层不填表'))!;
     skipRow.querySelector<HTMLButtonElement>('[role="switch"]')!.click();
@@ -468,18 +455,15 @@ describe('FormFillPage', () => {
     expect(settings.skipUpdateFloors).toBe(1);
     expect(advancedButton().textContent).toContain('默认');
 
-    // 跳过多于 1 层才是自定义
     await setField('跳过最新回复数', '2');
     expect(settings.skipUpdateFloors).toBe(2);
     expect(advancedButton().textContent).toContain('自定义');
     await setField('跳过最新回复数', '1');
 
-    // 自动填表间隔选内置档位（每 3 / 每 5 层）联动改了三项高级参数，但不算自定义；手调成非档位组合才算
     await setField('批处理层数', '5');
     expect(advancedButton().textContent).toContain('自定义');
     await setField('批处理层数', '3');
     expect(advancedButton().textContent).toContain('默认');
-    // 三项凑成「每 3 层」内置档位（上下文 3 / 频率 3 / 批处理 3）：仍是默认
     await setField('自动填表频率', '3');
     expect(settings.autoUpdateFrequency).toBe(3);
     expect(advancedButton().textContent).toContain('默认');
@@ -652,7 +636,6 @@ describe('FormFillPage · 手动填表面板', () => {
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
-    // 自动填表设置在整个执行期间保持原值；service 层通过 manual-update-settings 读取手动参数。
     expect(observedSettings).toEqual([{ threshold: 3, batchSize: 2, manualDepth: 100, manualBatch: 4 }]);
     expect(settings.autoUpdateThreshold).toBe(3);
     expect(settings.updateBatchSize).toBe(2);
@@ -660,10 +643,8 @@ describe('FormFillPage · 手动填表面板', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  // 上游 issue #18 第四条：零提交失败时 service 已回滚清理并落盘，toast 必须如实告知。
   it('手动填表零提交失败时提示已回滚清理', async () => {
     const { mount, orchestrate } = await mountFormFillPage();
-    // service 层失败文案自带回滚说明（与 failManualRefillSession 同形），页面只展示一次。
     orchestrate.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。（本次未写入任何数据，已回滚清理）', rolledBackCleanup: true });
 
     const button = Array.from(document.querySelectorAll('button'))
@@ -680,7 +661,6 @@ describe('FormFillPage · 手动填表面板', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  // 已提交过批次时 service 不回滚（成果必须保留），UI 不得再声称回滚过。
   it('手动填表已提交后失败时不提示回滚', async () => {
     const { mount, orchestrate } = await mountFormFillPage();
     orchestrate.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。' });
@@ -704,7 +684,6 @@ describe('FormFillPage · 手动填表面板', () => {
     settings.manualUpdateContextDepth = 3;
     const { mount } = await mountFormFillPage(settings, 'form-fill', [
       { messageIndex: 1, aiFloor: 1, reason: 'init', createdAt: 1 },
-      // 历史 fixture：reason:'periodic' 仅表示旧数据兼容，新策略不再生成 periodic full checkpoint。
       { messageIndex: 4, aiFloor: 3, reason: 'periodic', createdAt: 2 },
     ]);
 
@@ -829,7 +808,6 @@ describe('FormFillPage · 手动填表面板', () => {
     stopButton!.click();
     await Promise.resolve();
 
-    // 终止走统一的停止入口（锁存终止 + 中止请求），不再当场释放「正在填表」标记
     expect(requestTableFillStop).toHaveBeenCalledTimes(1);
     expect(setIsAutoUpdatingCard).not.toHaveBeenCalledWith(false);
     expect(document.querySelector('.ub-toasts')?.textContent || '').toContain('手动填表已终止');
@@ -988,8 +966,6 @@ describe('FormFillPage · 手动填表面板', () => {
 
     releaseCatchUp();
     await new Promise(r => setTimeout(r, 0));
-    // 契约变更（issue #18 第三条）：committedBucketCount=1 但没有 committedDataBucketCount
-    // 证据时只是「零 operation 伪提交」，文案不得再说「已保留数据」。
     const stoppedToastText = document.querySelector('.ub-toasts')?.textContent || '';
     expect(stoppedToastText).toContain('追平已停止');
     expect(stoppedToastText).toContain('没有写入新内容（只记了进度）');
@@ -998,7 +974,6 @@ describe('FormFillPage · 手动填表面板', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  // 上游 issue #18 第三条：计数文案必须区分「真的写了数据」与「零 operation 伪提交（只落进度）」。
   it('追平完成文案按数据批次计数', async () => {
     const { mount, orchestrateCatchUp } = await mountFormFillPage();
     orchestrateCatchUp.mockResolvedValueOnce({
