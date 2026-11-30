@@ -1,6 +1,7 @@
 import { settings_ACU } from '../runtime/state-manager';
 import { readErrorMessage_ACU, runWithDeadline_ACU } from '../optimization/decision-gate';
 import { abortableDelay } from '../../shared/abortable-delay';
+import { runWithAbortSignal_ACU } from '../../shared/abort-signal';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
 import {
@@ -142,8 +143,16 @@ export async function runDecisionRecall_ACU(
   }
 
   const aiFloors = collectDecisionRecallAiFloors_ACU(sources.loadChat(), settings.contextAiFloors);
-  const worldbook = String(await sources.loadWorldbookContent([...aiFloors, options.userInput].join('\n')) || '').trim();
+  let worldbookContent: string;
+  try {
+    const scanText = [...aiFloors, options.userInput].join('\n');
+    worldbookContent = await runWithAbortSignal_ACU(signal, () => sources.loadWorldbookContent(scanText));
+  } catch (error) {
+    if (isAborted()) return { status: 'aborted' };
+    throw error;
+  }
   if (isAborted()) return { status: 'aborted' };
+  const worldbook = String(worldbookContent || '').trim();
   const state = buildDecisionRecallState_ACU({ aiFloors, userInput: options.userInput, worldbook });
   const groups = chunkDecisionRecallRows_ACU(plan.pool, settings.batchSize);
   const fetchImpl = deps.fetch ?? globalThis.fetch;

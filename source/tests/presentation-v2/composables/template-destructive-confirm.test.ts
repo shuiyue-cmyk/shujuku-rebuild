@@ -24,17 +24,17 @@ describe('applyTemplateWithDestructiveConfirm_ACU（R10A-04 / R10A-23）', () =>
     expect(apply).toHaveBeenCalledTimes(1);
   });
 
-  it('确认后直接带确认标志提交，不再整轮重算核对', async () => {
-    const apply = vi.fn(async (confirmed: boolean) => (confirmed ? { saved: true } : { saved: false, blockers: [DESTRUCTIVE] }));
+  it('确认后只带用户刚刚确认的计划重提', async () => {
+    const apply = vi.fn(async (confirmed: boolean, _confirmation?: string) => (confirmed ? { saved: true } : { saved: false, blockers: [DESTRUCTIVE], destructiveConfirmation: 'confirmed-plan' }));
     const confirm = vi.fn(async () => true);
 
     await expect(applyTemplateWithDestructiveConfirm_ACU(apply, { confirm })).resolves.toEqual({ saved: true });
     expect(confirm).toHaveBeenCalledWith([DESTRUCTIVE]);
-    expect(apply.mock.calls.map(call => call[0])).toEqual([false, true]);
+    expect(apply.mock.calls).toEqual([[false], [true, 'confirmed-plan']]);
   });
 
   it('确认期间切换聊天时不带确认标志重提', async () => {
-    const apply = vi.fn(async (confirmed: boolean) => (confirmed ? { saved: true } : { saved: false, blockers: [DESTRUCTIVE] }));
+    const apply = vi.fn(async (confirmed: boolean) => (confirmed ? { saved: true } : { saved: false, blockers: [DESTRUCTIVE], destructiveConfirmation: 'confirmed-plan' }));
     const confirm = vi.fn(async () => { chatState.id = 'chat-b'; return true; });
 
     const result = await applyTemplateWithDestructiveConfirm_ACU(apply, { confirm });
@@ -45,7 +45,7 @@ describe('applyTemplateWithDestructiveConfirm_ACU（R10A-04 / R10A-23）', () =>
   });
 
   it('用户取消时返回首次的 blockers 结果', async () => {
-    const first = { saved: false, blockers: [DESTRUCTIVE] };
+    const first = { saved: false, blockers: [DESTRUCTIVE], destructiveConfirmation: 'confirmed-plan' };
     const apply = vi.fn(async () => first);
     await expect(applyTemplateWithDestructiveConfirm_ACU(apply, { confirm: vi.fn(async () => false) })).resolves.toBe(first);
     expect(apply).toHaveBeenCalledTimes(1);

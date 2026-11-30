@@ -2,7 +2,6 @@ import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../ru
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import {
     deleteSummaryVectorFlushTask_ACU,
-    deleteSummaryVectorFlushTaskStrict_ACU,
     getSummaryVectorFlushTask_ACU,
     getSummaryVectorFlushTaskStrict_ACU,
     invalidateSummaryVectorFlushTaskStrict_ACU,

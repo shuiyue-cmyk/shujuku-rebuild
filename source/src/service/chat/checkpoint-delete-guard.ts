@@ -21,7 +21,7 @@ import {
 } from './material-checkpoint-sync';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { deepClone_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { deepClone_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import type {
     SummaryVectorIndexMirrorCheckpointV2_ACU,
     TableCheckpointScheduleSummaryV2_ACU,

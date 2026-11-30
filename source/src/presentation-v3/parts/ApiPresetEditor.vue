@@ -82,7 +82,7 @@
         <UbRow label="API 密钥" stack>
           <UbInput v-model="draft.apiKey" type="password" autocomplete="off" aria-label="API 密钥" />
         </UbRow>
-        <OpencodeGoUsage :url="draft.url" :api-key="draft.apiKey" />
+        <OpencodeGoUsage v-if="canQueryGoUsage" :url="draft.url" :api-key="draft.apiKey" />
         <UbRow label="模型名" stack>
           <div class="ub-api__model">
             <UbInput v-model="draft.model" aria-label="模型名" />
@@ -237,6 +237,7 @@ import { useApiPresetStore } from '../../presentation-v2/stores/api-preset-store
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import type { ApiConnectionTestResult_ACU } from '../../service/ai/ai-service';
+import { opencodeGoUsageUrl_ACU } from '../../service/ai/opencode-go-usage';
 import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
@@ -312,6 +313,13 @@ function clearConnectionResult(): void {
 const draftDirty = computed(() => {
   if (formMode.value === 'create') return JSON.stringify(draft) !== draftSnapshot.value;
   return !!store.activePreset && JSON.stringify(draft) !== draftSnapshot.value;
+});
+
+const canQueryGoUsage = computed(() => {
+  const preset = store.activePreset;
+  if (formMode.value !== 'edit' || !preset || preset.name !== draftOriginalName.value) return false;
+  const savedUsageUrl = opencodeGoUsageUrl_ACU(preset.apiConfig.url.trim());
+  return savedUsageUrl !== null && savedUsageUrl === opencodeGoUsageUrl_ACU(draft.url.trim());
 });
 
 const presetItems = computed(() => store.presets.map(p => ({ name: p.name, meta: p.apiConfig.model || '自定义' })));

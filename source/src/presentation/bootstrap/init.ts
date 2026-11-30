@@ -345,13 +345,8 @@ function shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier: string, sc
     return true;
   }
   if (scheduledEpoch !== undefined) {
-    let currentEpoch_ACU: number | undefined;
-    try {
-      currentEpoch_ACU = getRuntimeLifecycleEpoch_ACU();
-    } catch {
-      currentEpoch_ACU = undefined;
-    }
-    if (currentEpoch_ACU !== undefined && currentEpoch_ACU !== scheduledEpoch) {
+    const currentEpoch = readRuntimeLifecycleEpoch_ACU();
+    if (currentEpoch !== undefined && currentEpoch !== scheduledEpoch) {
       logDebug_ACU(`ACU: Skip delayed chat rebuild mid-run at ${stage} because storage lifecycle epoch changed (chat switch/dispose during rebuild).`);
       return true;
     }
@@ -359,16 +354,59 @@ function shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier: string, sc
   return false;
 }
 
+function readRuntimeLifecycleEpoch_ACU(): number | undefined {
+  try {
+    return getRuntimeLifecycleEpoch_ACU();
+  } catch {
+    return undefined;
+  }
+}
+
+async function hydrateRefreshedStorage_ACU(
+  refreshResult: Awaited<ReturnType<typeof refreshMergedDataAndNotifyWithUI_ACU>>,
+  stage: 'CHAT_CHANGED' | 'initWithChatId',
+): Promise<void> {
+  const logPrefix = `[SQLite] ${stage}`;
+  const envelope = refreshResult && !refreshResult.degraded && refreshResult.mergedData
+    ? createCanonicalSnapshotEnvelope_ACU({
+        data: refreshResult.mergedData,
+        chatIdentity: String(currentChatFileIdentifier_ACU || ''),
+        isolationKey: getCurrentIsolationKey_ACU(),
+        storageMode: 'sqlite',
+        lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
+        source: 'merged_refresh',
+      })
+    : null;
+  let reloadError = stage === 'CHAT_CHANGED' ? '数据库重建失败' : '数据库初始化失败';
+  if (envelope) {
+    logDebug_ACU(`${logPrefix}: 用 canonical snapshot hydrate 内存数据库...`);
+    const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
+    if (hydrated.ok) {
+      logDebug_ACU(`${logPrefix}: snapshot hydrate 完成`);
+      return;
+    }
+    if (hydrated.failureCode !== 'stale_load_discarded') {
+      logError_ACU(`${logPrefix}: snapshot hydrate 失败: ${hydrated.failureCode || 'unknown'}${hydrated.error ? `: ${hydrated.error}` : ''}`);
+      return;
+    }
+    const detail = stage === 'CHAT_CHANGED' ? `（${hydrated.failureCode}）` : '';
+    logDebug_ACU(`${logPrefix}: snapshot 身份漂移${detail}，回退冷 reload。`);
+    reloadError = '冷 reload 失败';
+  } else {
+    logDebug_ACU(`${logPrefix}: merged refresh 未产出可用 canonical（degraded/空数据），回退冷 reload。`);
+  }
+  try {
+    await reloadStorageProvider();
+  } catch (error) {
+    logError_ACU(`${logPrefix}: ${reloadError}:`, error);
+  }
+}
+
 async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<void> {
   try {
     lastDelayedRebuildRefreshOk_ACU = false;
     const scheduledChatIdentifier_ACU = cleanChatName_ACU(chatFileName);
-    let scheduledLifecycleEpoch_ACU: number | undefined;
-    try {
-      scheduledLifecycleEpoch_ACU = getRuntimeLifecycleEpoch_ACU();
-    } catch {
-      scheduledLifecycleEpoch_ACU = undefined;
-    }
+    const scheduledLifecycleEpoch_ACU = readRuntimeLifecycleEpoch_ACU();
 
     if (scheduledChatIdentifier_ACU && currentChatFileIdentifier_ACU !== scheduledChatIdentifier_ACU) {
       logDebug_ACU(`ACU: Skip delayed chat refresh because active chat already changed to "${currentChatFileIdentifier_ACU || '未知'}".`);
@@ -387,43 +425,7 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
     const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
     lastDelayedRebuildRefreshOk_ACU = true;
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'merged refresh 后')) return;
-    if (isSqliteMode()) {
-      const envelope = refreshResult
-        && !refreshResult.degraded
-        && refreshResult.mergedData
-        ? createCanonicalSnapshotEnvelope_ACU({
-            data: refreshResult.mergedData,
-            chatIdentity: String(currentChatFileIdentifier_ACU || ''),
-            isolationKey: getCurrentIsolationKey_ACU(),
-            storageMode: 'sqlite',
-            lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
-            source: 'merged_refresh',
-          })
-        : null;
-      if (envelope) {
-        logDebug_ACU('[SQLite] CHAT_CHANGED: 用 canonical snapshot hydrate 内存数据库...');
-        const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
-        if (hydrated.ok) {
-          logDebug_ACU('[SQLite] CHAT_CHANGED: snapshot hydrate 完成');
-        } else if (hydrated.failureCode === 'stale_load_discarded') {
-          logDebug_ACU(`[SQLite] CHAT_CHANGED: snapshot 身份漂移（${hydrated.failureCode}），回退冷 reload。`);
-          try {
-            await reloadStorageProvider();
-          } catch (e: any) {
-            logError_ACU('[SQLite] CHAT_CHANGED: 冷 reload 失败:', e);
-          }
-        } else {
-          logError_ACU(`[SQLite] CHAT_CHANGED: snapshot hydrate 失败: ${hydrated.failureCode || 'unknown'}${hydrated.error ? `: ${hydrated.error}` : ''}`);
-        }
-      } else {
-        logDebug_ACU('[SQLite] CHAT_CHANGED: merged refresh 未产出可用 canonical（degraded/空数据），回退冷 reload。');
-        try {
-          await reloadStorageProvider();
-        } catch (e: any) {
-          logError_ACU('[SQLite] CHAT_CHANGED: 数据库重建失败:', e);
-        }
-      }
-    }
+    if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'CHAT_CHANGED');
 
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'snapshot hydrate 后')) return;
     const vectorCacheResult = await preloadSummaryVectorIndexCacheForCurrentChat_ACU();
@@ -583,12 +585,7 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
     logError_ACU(`[ManualCatchUpBridge] 启动恢复残留 provisional bridge 失败：${(bridgeGate as { ok: false; error: string }).error}`);
   }
   if (abortedMidRun('provisional bridge 恢复后')) return;
-  let scheduledLifecycleEpoch_ACU: number | undefined;
-  try {
-      scheduledLifecycleEpoch_ACU = getRuntimeLifecycleEpoch_ACU();
-  } catch {
-      scheduledLifecycleEpoch_ACU = undefined;
-  }
+  const scheduledLifecycleEpoch_ACU = readRuntimeLifecycleEpoch_ACU();
 
   const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
   lastDelayedRebuildRefreshOk_ACU = true;
@@ -602,43 +599,7 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
 
   runDormantIntegrityAuditQuietly_ACU('initWithChatId');
 
-  if (isSqliteMode()) {
-      const envelope = refreshResult
-          && !refreshResult.degraded
-          && refreshResult.mergedData
-          ? createCanonicalSnapshotEnvelope_ACU({
-              data: refreshResult.mergedData,
-              chatIdentity: String(currentChatFileIdentifier_ACU || ''),
-              isolationKey: getCurrentIsolationKey_ACU(),
-              storageMode: 'sqlite',
-              lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
-              source: 'merged_refresh',
-          })
-          : null;
-      if (envelope) {
-          logDebug_ACU('[SQLite] initWithChatId: 用 canonical snapshot hydrate 内存数据库...');
-          const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
-          if (hydrated.ok) {
-              logDebug_ACU('[SQLite] initWithChatId: snapshot hydrate 完成');
-          } else if (hydrated.failureCode === 'stale_load_discarded') {
-              logDebug_ACU('[SQLite] initWithChatId: snapshot 身份漂移，回退冷 reload。');
-              try {
-                  await reloadStorageProvider();
-              } catch (e: any) {
-                  logError_ACU('[SQLite] initWithChatId: 冷 reload 失败:', e);
-              }
-          } else {
-              logError_ACU(`[SQLite] initWithChatId: snapshot hydrate 失败: ${hydrated.failureCode || 'unknown'}${hydrated.error ? `: ${hydrated.error}` : ''}`);
-          }
-      } else {
-          logDebug_ACU('[SQLite] initWithChatId: merged refresh 未产出可用 canonical（degraded/空数据），回退冷 reload。');
-          try {
-              await reloadStorageProvider();
-          } catch (e: any) {
-              logError_ACU('[SQLite] initWithChatId: 数据库初始化失败:', e);
-          }
-      }
-  }
+  if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'initWithChatId');
 }
 
 export   function mainInitialize_ACU() {

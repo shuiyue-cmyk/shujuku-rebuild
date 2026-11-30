@@ -37,11 +37,6 @@ function textOf_ACU(content: unknown): string {
   return content === undefined || content === null ? '' : String(content);
 }
 
-function argumentsObject_ACU(raw: unknown): unknown {
-  if (typeof raw !== 'string') return raw ?? {};
-  if (!raw.trim()) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
-}
 
 function stripTrailingSlash_ACU(url: string): string {
   return url.trim().replace(/\/+$/, '');

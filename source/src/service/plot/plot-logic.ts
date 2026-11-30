@@ -6,7 +6,6 @@ import {
   activePlotEditorSettings_ACU,
   buildDefaultPlotPromptGroup_ACU,
   currentEditablePlotPresetState_ACU,
-  ensurePlotPromptGroup_ACU,
   _set_currentEditablePlotPresetState_ACU,
   _set_activePlotEditorSettings_ACU,
   _set_currentPlotTaskEditorId_ACU
@@ -303,30 +302,6 @@ export function syncLegacyPlotSettingsFromTask_ACU(plotSettings: Record<string, 
     setPlotPromptContentByIdForSettings_ACU(plotSettings, 'systemPrompt', legacyPromptTexts.systemPrompt || '');
 }
 
-function syncPrimaryPlotTaskFromLegacySettings_ACU(plotSettings: Record<string, any>) {
-    if (!plotSettings || typeof plotSettings !== 'object') return;
-    ensurePlotPromptGroup_ACU(plotSettings);
-    ensurePlotPromptsArray_ACU(plotSettings);
-    const legacyPromptTexts = getLegacyPromptTextsFromPromptGroup_ACU(plotSettings.promptGroup || []);
-    setPlotPromptContentByIdForSettings_ACU(plotSettings, 'mainPrompt', legacyPromptTexts.mainPrompt || '');
-    setPlotPromptContentByIdForSettings_ACU(plotSettings, 'systemPrompt', legacyPromptTexts.systemPrompt || '');
-    const normalizedTasks = normalizePlotTasks_ACU(plotSettings);
-    const primaryTaskIndex = normalizedTasks.findIndex((task: Record<string, any>) => task && task.enabled !== false);
-    const targetIndex = primaryTaskIndex >= 0 ? primaryTaskIndex : 0;
-    const currentTask = normalizedTasks[targetIndex] || buildLegacyWrappedPlotTask_ACU(plotSettings, { order: targetIndex });
-    normalizedTasks[targetIndex] = normalizePlotTask_ACU({
-      ...currentTask,
-      promptGroup: JSON.parse(JSON.stringify(plotSettings.promptGroup || [])),
-      extractTags: plotSettings.extractTags,
-      minLength: plotSettings.minLength,
-      maxRetries: plotSettings.loopSettings?.maxRetries,
-      order: currentTask.order ?? targetIndex,
-    }, {
-      index: targetIndex,
-      fallbackTask: currentTask,
-    });
-    plotSettings.plotTasks = normalizedTasks;
-}
 
 export function ensurePlotTasksCompat_ACU(plotSettings: Record<string, any>, { persist = false, syncLegacy = true } = {}) {
     if (!plotSettings || typeof plotSettings !== 'object') return;
@@ -367,11 +342,6 @@ function normalizePlotPresetBindingChatId_ACU(chatId = currentChatFileIdentifier
     return (normalizedChatId && normalizedChatId !== 'unknown_chat_source') ? normalizedChatId : '';
 }
 
-function hasPlotPresetBindingForChat_ACU(chatId = currentChatFileIdentifier_ACU) {
-    const normalizedChatId = normalizePlotPresetBindingChatId_ACU(chatId);
-    if (!normalizedChatId) return false;
-    return Object.prototype.hasOwnProperty.call(ensurePlotPresetBindingsStore_ACU(), normalizedChatId);
-}
 
 export function getPlotPresetBindingForChat_ACU(chatId = currentChatFileIdentifier_ACU) {
     const normalizedChatId = normalizePlotPresetBindingChatId_ACU(chatId);

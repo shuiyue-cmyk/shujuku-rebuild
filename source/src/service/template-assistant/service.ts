@@ -1798,10 +1798,6 @@ export function buildAssistantPlaceholderContext_ACU(
     };
 }
 
-function buildUserPrompt_ACU(input: TemplateAssistantGenerateInput_ACU, baseFingerprint: string) {
-    const protocolVersion = input.protocolVersion === 3 ? 3 : (input.protocolVersion === 2 ? 2 : 3);
-    return safeJsonStringify_ACU(buildUserPromptPayload_ACU(input, baseFingerprint, protocolVersion), '{}');
-}
 
 function buildSessionRoundUserRequest_ACU(options: {
     userRequest: string;

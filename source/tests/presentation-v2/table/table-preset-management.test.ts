@@ -264,7 +264,7 @@ describe('useTablePresetManagement', () => {
     const { management, applyTemplatePresetToCurrent } = await importManagement();
     const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
     applyTemplatePresetToCurrent
-      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], error: '删除表「旧表」需要显式确认。' })
+      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: '删除表「旧表」需要显式确认。' })
       .mockResolvedValueOnce({ saved: true, mode: 'v2_commit' });
 
     const pending = management.editPreset('global-B');
@@ -280,7 +280,7 @@ describe('useTablePresetManagement', () => {
     const { management, applyTemplatePresetToCurrent } = await importManagement();
     const { useDialogStore } = await import('../../../src/presentation-v2/stores/dialog-store');
     applyTemplatePresetToCurrent
-      .mockResolvedValueOnce({ saved: false, blockers: ['删除列「HP」需要显式确认。'], error: '删除列「HP」需要显式确认。' })
+      .mockResolvedValueOnce({ saved: false, blockers: ['删除列「HP」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: '删除列「HP」需要显式确认。' })
       .mockResolvedValueOnce({ saved: true });
 
     const pending = management.setAsDefault('global-B');

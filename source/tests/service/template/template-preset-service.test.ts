@@ -746,6 +746,34 @@ describe('applyTemplateSnapshotToScope_ACU S1-3 全局切换协调', () => {
     vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockRestore();
   });
 
+  it('确认后目标模板被修改时，原确认不能授权新的计划', async () => {
+    mockSuccessfulReconciliation();
+    const reconcile = vi.mocked(reconcileChatTemplate_ACU);
+    reconcile.mockResolvedValueOnce({
+      candidateData: candidate, sheetChanges: [], deletedSheetKeys: [], audit: [],
+      blockers: ['删除表「旧表」需要显式确认'],
+    } as any);
+    const preview: any = await applyTemplateSnapshotToScope_ACU(candidate, { scope: 'chat' });
+    const changed = { ...candidate, sheet_new: { ...candidate.sheet_0, uid: 'sheet_new', name: '另一张表' } };
+    vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockReturnValue({
+      templateStr: JSON.stringify(changed), templateObj: changed,
+    } as any);
+
+    const result = await applyTemplateSnapshotToScope_ACU(changed, {
+      scope: 'chat', destructiveChangeConfirmed: true, destructiveConfirmation: preview.destructiveConfirmation,
+    } as any);
+
+    expect(result).toMatchObject({ saved: false, error: expect.stringContaining('确认期间') });
+    expect(commitCurrentFloorTemplateScopeOnly_ACU).not.toHaveBeenCalled();
+    expect(commitCurrentFloorTemplateChanges_ACU).not.toHaveBeenCalled();
+
+    mockSuccessfulReconciliation();
+    await expect(applyTemplateSnapshotToScope_ACU(candidate, {
+      scope: 'chat', destructiveChangeConfirmed: true, destructiveConfirmation: preview.destructiveConfirmation,
+    })).resolves.toMatchObject({ saved: true });
+    expect(commitCurrentFloorTemplateScopeOnly_ACU).toHaveBeenCalledOnce();
+  });
+
   it('applyTemplatePresetToCurrent_ACU updateGlobal:true 透传协调失败（saved:false + blockers）', async () => {
     upsertTemplatePreset_ACU('预设A', JSON.stringify(candidate));
     vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockReturnValue({

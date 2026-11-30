@@ -7,7 +7,6 @@ import {
 } from '../../data/storage/chat-history';
 import {
   currentChatFileIdentifier_ACU,
-  currentJsonTableData_ACU,
   generationGate_ACU,
   getCurrentIsolationKey_ACU,
   settings_ACU,
@@ -19,8 +18,6 @@ import {
   _set_pendingFinalGenerationGreenlights_ACU
 } from '../runtime/state-manager';
 import {
-  getLorebookEntries_ACU,
-  deleteLorebookEntries_ACU,
   getCurrentCharacterWorldbookBinding_ACU,
   getCurrentCharPrimaryLorebook_ACU as gwGetCurrentCharPrimaryLorebook_ACU,
   listLorebooks_ACU,
@@ -32,8 +29,7 @@ import {
 } from '../../data/gateways/chat-gateway';
 import {
   applyPlotWorldbookSelectionForCurrentCharacter_ACU,
-  loadSettings_ACU,
-  saveSettings_ACU
+  loadSettings_ACU
 } from '../settings/settings-service';
 import {
   getSortedSheetKeys_ACU
@@ -47,7 +43,6 @@ import {
   cloneScopedConfigData_ACU,
   getChatFirstLayerMessage_ACU,
   logDebug_ACU,
-  logError_ACU,
   logWarn_ACU
 } from '../../shared/utils';
 import {

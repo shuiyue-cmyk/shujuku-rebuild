@@ -3,28 +3,8 @@ import {
   logWarn_ACU
 } from '../../shared/utils';
 
-function buildSystemDepthInjection_ACU(depth: any) {
-    const d = parseInt(depth, 10);
-    return {
-        position: 'at_depth_as_system',
-        depth: Number.isFinite(d) ? d : 2,
-    };
-}
 
-function applySystemDepthInjection_ACU(entry: any, depth: any) {
-    if (!entry || typeof entry !== 'object') return entry;
-    return { ...entry, ...buildSystemDepthInjection_ACU(depth) };
-}
 
-function isSystemDepthInjected_ACU(entry: any, expectedDepth: any = null) {
-    if (!entry || typeof entry !== 'object') return false;
-    if (entry.position !== 'at_depth_as_system') return false;
-    const d = typeof entry.depth === 'number' ? entry.depth : parseInt(String(entry.depth ?? ''), 10);
-    if (!Number.isFinite(d)) return false;
-    if (expectedDepth === null || expectedDepth === undefined) return true;
-    const exp = parseInt(expectedDepth, 10);
-    return Number.isFinite(exp) ? d === exp : true;
-}
 
 
 export function getEntryOrderNumber_ACU(entry: any) {

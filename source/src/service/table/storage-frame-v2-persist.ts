@@ -265,10 +265,6 @@ function countOperationUnits_ACU(operations: unknown[]): number {
   }, 0);
 }
 
-function normalizePositiveIntegerSetting_ACU(value: unknown, fallback: number): number {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 1 ? Math.floor(num) : fallback;
-}
 
 export function resolveCheckpointGenerationConfig_ACU(): TableCheckpointGenerationConfig_ACU {
   const maxOperationKbAfterCheckpoint = Number.MAX_SAFE_INTEGER;

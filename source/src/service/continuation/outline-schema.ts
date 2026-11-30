@@ -15,7 +15,6 @@ import {
   type ContinuationErrorPhase_ACU,
   type ContinuationReplanConstraints_ACU,
   type ContinuationStage_ACU,
-  type ContinuationStageSize_ACU,
   type ContinuationTurnRange_ACU,
   type StageNode_ACU,
   type StageOutline_ACU,
