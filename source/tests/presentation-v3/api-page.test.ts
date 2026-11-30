@@ -47,9 +47,32 @@ afterEach(() => {
   cleanup?.();
   cleanup = null;
   vi.doUnmock('../../src/service/ai/ai-service');
+  vi.doUnmock('../../src/service/ai/opencode-go-usage');
 });
 
 describe('API 页', () => {
+  it('把其他服务的草稿端点改成 OpenCode Go 不会用旧密钥查用量', async () => {
+    const fetchUsage = vi.fn(async () => {
+      const meter = { percent: 5, limited: false, resetsAt: Date.now() };
+      return { rolling: meter, weekly: meter, monthly: meter };
+    });
+    vi.doMock('../../src/service/ai/opencode-go-usage', async importOriginal => ({
+      ...await importOriginal<typeof import('../../src/service/ai/opencode-go-usage')>(),
+      fetchOpencodeGoUsage_ACU: fetchUsage,
+    }));
+    const settings = createSettings();
+    settings.apiPresets[1].apiConfig.apiKey = 'previous-service-test-key';
+    const { input, page } = await mountApiPage(settings);
+    typeValue(input('端点（基础 URL）'), 'https://opencode.ai/zen/go/v1');
+    await flush();
+    await new Promise(resolve => setTimeout(resolve, 550));
+    expect(fetchUsage).not.toHaveBeenCalled();
+
+    typeValue(input('API 密钥'), 'go-test-key');
+    await flush();
+    byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
+    await vi.waitFor(() => expect(fetchUsage).toHaveBeenCalledExactlyOnceWith('https://opencode.ai/zen/go/v1', 'go-test-key'));
+  });
 
   it('改名后保存当前预设，并同步当前聊天绑定', { timeout: 60_000 }, async () => {
     const { page, input, settings } = await mountApiPage();

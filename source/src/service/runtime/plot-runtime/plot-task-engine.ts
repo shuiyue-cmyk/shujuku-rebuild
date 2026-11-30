@@ -42,7 +42,6 @@ import {
   createStrictLorebookReadError_ACU,
   formatCombinedWorldbookEntries_ACU,
   getLorebookEntriesStrict_ACU,
-  isStrictLorebookReadError_ACU,
   summarizeStrictLorebookReadError_ACU
 } from '../../worldbook/pipeline';
 import {

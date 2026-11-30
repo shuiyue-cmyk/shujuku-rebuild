@@ -29,7 +29,7 @@ export function isAiFloor_ACU(message: any): boolean {
     if (!message || typeof message !== 'object') return false;
     if (message.is_user) return false;
     if (message.is_system) return false;
-    // 类型位：TT 2.3.0 的一等工具楼。is_system 可被 /unhide 清掉，故此判据不可省。
+    // 宿主允许取消工具消息的隐藏状态，消息角色仍能识别工具楼。
     if (message.role === 'tool') return false;
     return true;
 }
@@ -53,6 +53,7 @@ export function countAiFloors_ACU(chat: any): number {
 
 /** 判断一个聊天消息是否为「模型产出的 AI 楼」（窄档：宽档再排除 narrator 旁白）。 */
 export function isAiModelOutputFloor_ACU(message: any): boolean {
+    // 旁白占用楼号，但宿主可在一次生成未产生正文时单独追加旁白。
     if (!isAiFloor_ACU(message)) return false;
     return message.extra?.type !== 'narrator';
 }
@@ -72,5 +73,6 @@ export function countAiModelOutputFloors_ACU(chat: any): number {
  * 用于清理/purge、快照、迁移与零根检测这类「宁可多扫不可漏扫」的路径。
  */
 export function isDataBearingMessage_ACU(message: any): boolean {
+    // 隐藏楼和工具楼仍可能承载旧存档。迁移、清理和快照扫描需要覆盖这些消息。
     return !!message && typeof message === 'object' && !message.is_user;
 }

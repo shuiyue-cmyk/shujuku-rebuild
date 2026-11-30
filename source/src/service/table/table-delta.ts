@@ -15,7 +15,6 @@ import type {
 import type {
     TableIncrementalUpdate_ACU,
     TableRowDelta_ACU,
-    TableStorageMode_ACU,
     IsolationTagData_ACU,
 } from '../../data/models/chat-message-data';
 import {

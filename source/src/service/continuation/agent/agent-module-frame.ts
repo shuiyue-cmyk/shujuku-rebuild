@@ -702,12 +702,6 @@ function maxSeq_ACU(chat: readonly unknown[], deps: AgentModuleFrameDeps_ACU): n
   return max;
 }
 
-function hasSchema3Checkpoint_ACU(chat: readonly unknown[], deps: AgentModuleFrameDeps_ACU): boolean {
-  return chat.some(message => {
-    const parsed = parseField_ACU(fieldOf_ACU(message), deps);
-    return parsed.kind === 'frame' && !!parsed.frame.checkpoint;
-  });
-}
 
 /**
  * 可用的 schema 3 基线：存在、与楼层当前 swipe 一致、且通过 前缀指纹兼容。

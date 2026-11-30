@@ -1,15 +1,6 @@
 import type { TableReplayBaseKindV2_ACU, TableReplayCompatibilityRepairV2_ACU, TableReplayResultV2_ACU } from './storage-frame-v2-replay';
 
-/**
- * 阶段 E：单次 v2-replay 的仅内存复用证据。
- *
- * 只在同一宿主进程内存活，绝不写入聊天/存储帧/持久化介质。它记录「上次一次
- * 成功 replay 的完整判定条件」，供同 chat + 同 isolationKey + 同 boundary 的
- * 重复调用直接复用结果，跳过整轮 SQLite 回放。
- *
- * 复用边界刻意最严：只有满足全部条件的成功结果才允许被复用，任何条件不满足
- * 都静默回退冷 replay（fail-open 语义：绝不因 evidence 失效而抛错或返回旧数据）。
- */
+// 复用证据只活在本轮流程内。聊天数组可原地变化，读取时须同时核对修订号、模板结构和回放选项。
 export interface V2ReplayEvidence_ACU {
   /** 绑定 chat 数组身份（引用比较）。 */
   chatIdentity: unknown[];

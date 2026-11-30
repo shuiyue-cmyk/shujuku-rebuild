@@ -21,7 +21,7 @@ import {
 } from './summary-vector-embedding-batches';
 import { buildVectorIndexSingleSnapshotV2FilePath_ACU } from '../../data/storage/vector-index-st-files-storage';
 import { findSummaryTableSelection_ACU } from './summary-vector-index-scope-resolver';
-import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { getLatestAiMessageIndexFromChat_ACU } from '../table/table-history';
 import {
@@ -1187,22 +1187,15 @@ export async function migrateLegacySummaryVectorIndexToContentAddressed_ACU(opti
     });
 }
 
-export async function archiveSummaryVectorIndexNow_ACU(options: SummaryVectorIndexArchiveOptions_ACU = {}): Promise<SummaryVectorIndexArchiveResult_ACU> {
-    if (options.saveChatAfterWrite === false) {
-        return buildResult_ACU({
-            success: false,
-            reason: 'summary_vector_index_delayed_publish_unsupported',
-            errors: ['纪要向量索引不支持延迟保存：没有可跨调用边界确认 durable publish 的安全句柄。'],
-        });
-    }
+function resolveSummaryVectorArchiveTarget_ACU(options: SummaryVectorIndexArchiveOptions_ACU) {
     const config = getEffectiveSummaryVectorIndexConfig_ACU();
     const validation = validateSummaryVectorIndexConfig_ACU(config);
     if (!validation.valid) {
-        return buildResult_ACU({
+        return { failure: buildResult_ACU({
             success: false,
             reason: 'summary_vector_index_config_invalid',
             errors: validation.errors,
-        });
+        }) };
     }
 
     const activeTagIsolationKey = getCurrentIsolationKey_ACU();
@@ -1211,37 +1204,52 @@ export async function archiveSummaryVectorIndexNow_ACU(options: SummaryVectorInd
         ? activeIsolationKey
         : normalizeSummaryVectorIndexScope_ACU({ isolationKey: options.isolationKey }).isolationKey;
     if (requestedIsolationKey !== activeIsolationKey) {
-        return buildResult_ACU({ success: false, reason: 'archive_scope_not_active', errors: ['归档只能处理当前激活的 isolation scope。'] });
+        return { failure: buildResult_ACU({ success: false, reason: 'archive_scope_not_active', errors: ['归档只能处理当前激活的 isolation scope。'] }) };
     }
     const isolationKey = requestedIsolationKey;
     const tagIsolationKey = options.tagIsolationKey ?? activeTagIsolationKey;
     const selectedSummary = findSummaryTable_ACU(options.sourceTableKey);
     if (!selectedSummary) {
-        return buildResult_ACU({
+        return { failure: buildResult_ACU({
             success: true,
             skipped: true,
             reason: 'summary_table_not_found',
-        });
+        }) };
     }
 
     const targetMessageIndex = resolveTargetMessageIndex_ACU(options.targetMessageIndex);
     if (targetMessageIndex < 0) {
-        return buildResult_ACU({
+        return { failure: buildResult_ACU({
             success: false,
             reason: 'target_message_not_found',
             errors: ['未找到可写入纪要向量索引的 AI 楼层。'],
-        });
+        }) };
     }
 
     const chat = getChatArray_ACU();
     const targetMessage = chat[targetMessageIndex];
     if (!targetMessage || targetMessage.is_user) {
-        return buildResult_ACU({
+        return { failure: buildResult_ACU({
             success: false,
             reason: 'target_message_invalid',
             errors: ['目标楼层不是可写入的 AI 消息。'],
+        }) };
+    }
+
+    return { config, selectedSummary, targetMessageIndex, chat, targetMessage, isolationKey, tagIsolationKey };
+}
+
+export async function archiveSummaryVectorIndexNow_ACU(options: SummaryVectorIndexArchiveOptions_ACU = {}): Promise<SummaryVectorIndexArchiveResult_ACU> {
+    if (options.saveChatAfterWrite === false) {
+        return buildResult_ACU({
+            success: false,
+            reason: 'summary_vector_index_delayed_publish_unsupported',
+            errors: ['纪要向量索引不支持延迟保存：没有可跨调用边界确认 durable publish 的安全句柄。'],
         });
     }
+    const target = resolveSummaryVectorArchiveTarget_ACU(options);
+    if ('failure' in target) return target.failure;
+    const { selectedSummary, isolationKey, tagIsolationKey } = target;
 
     const archiveScopeKey = buildSummaryVectorIndexArchiveScopeKey_ACU({
         chatKey: currentChatFileIdentifier_ACU,
@@ -1257,53 +1265,9 @@ export async function archiveSummaryVectorIndexNow_ACU(options: SummaryVectorInd
 }
 
 async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIndexArchiveOptions_ACU = {}): Promise<SummaryVectorIndexArchiveResult_ACU> {
-    const config = getEffectiveSummaryVectorIndexConfig_ACU();
-    const validation = validateSummaryVectorIndexConfig_ACU(config);
-    if (!validation.valid) {
-        return buildResult_ACU({
-            success: false,
-            reason: 'summary_vector_index_config_invalid',
-            errors: validation.errors,
-        });
-    }
-
-    const activeTagIsolationKey = getCurrentIsolationKey_ACU();
-    const activeIsolationKey = normalizeSummaryVectorIndexScope_ACU({ isolationKey: activeTagIsolationKey }).isolationKey;
-    const requestedIsolationKey = options.isolationKey == null
-        ? activeIsolationKey
-        : normalizeSummaryVectorIndexScope_ACU({ isolationKey: options.isolationKey }).isolationKey;
-    if (requestedIsolationKey !== activeIsolationKey) {
-        return buildResult_ACU({ success: false, reason: 'archive_scope_not_active', errors: ['归档只能处理当前激活的 isolation scope。'] });
-    }
-    const isolationKey = requestedIsolationKey;
-    const tagIsolationKey = options.tagIsolationKey ?? activeTagIsolationKey;
-    const selectedSummary = findSummaryTable_ACU(options.sourceTableKey);
-    if (!selectedSummary) {
-        return buildResult_ACU({
-            success: true,
-            skipped: true,
-            reason: 'summary_table_not_found',
-        });
-    }
-
-    const targetMessageIndex = resolveTargetMessageIndex_ACU(options.targetMessageIndex);
-    if (targetMessageIndex < 0) {
-        return buildResult_ACU({
-            success: false,
-            reason: 'target_message_not_found',
-            errors: ['未找到可写入纪要向量索引的 AI 楼层。'],
-        });
-    }
-
-    const chat = getChatArray_ACU();
-    const targetMessage = chat[targetMessageIndex];
-    if (!targetMessage || targetMessage.is_user) {
-        return buildResult_ACU({
-            success: false,
-            reason: 'target_message_invalid',
-            errors: ['目标楼层不是可写入的 AI 消息。'],
-        });
-    }
+    const target = resolveSummaryVectorArchiveTarget_ACU(options);
+    if ('failure' in target) return target.failure;
+    const { config, selectedSummary, targetMessageIndex, chat, targetMessage, isolationKey, tagIsolationKey } = target;
 
     const snapshotAnchor = resolveRemoteMemorySnapshotAnchor_ACU(chat, targetMessageIndex);
     if (!snapshotAnchor?.anchor) {

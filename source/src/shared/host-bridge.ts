@@ -95,6 +95,7 @@ export async function waitForAcuHostReady(maxWaitMs = 15000): Promise<boolean> {
     // 循环外只读一次会把 tauri 固化为 false，导致 TT 下跳过 __TAURITAVERN__.ready 等待。
     const isTauri = isAcuTauriRuntime();
     if (getContextReady()) {
+      // TauriTavern 的上下文可能先于主窗口接桥完成，仍须等宿主就绪信号。
       if (!isTauri) return true;
       // TT：getContext 就绪后再等 TT ABI（helper 内已含超时/拒绝/重读口径）。
       // helper 假 → 本轮不直接判死，照旧 sleep 后下一轮重估（拒绝恢复）。

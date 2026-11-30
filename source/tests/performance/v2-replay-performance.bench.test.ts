@@ -60,4 +60,30 @@ describe('阶段 J：长历史 replay 性能基准（本地可复现）', () => 
       sequential_cold: { elapsedMs: seqElapsed.toFixed(1), boundaryCount: seq.size },
     });
   });
+
+  it('读取长聊天开头的两份快照', async () => {
+    // 计时仅作比较。回归门槛是结果一致，以及下一个用例对实际执行范围的断言。
+    const boundaries = [0, 1];
+    const options = { updateRuntimeState: false, compatibilityMode: 'disabled' } as const;
+    const expected = await Promise.all(boundaries.map(maxMessageIndex =>
+      loadTableStateFromFramesV2Detailed_ACU(chat, '', { ...options, maxMessageIndex }),
+    ));
+    const elapsed = [];
+    for (let run = 0; run < 5; run += 1) {
+      const start = performance.now();
+      const snapshots = await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(chat, '', boundaries, options);
+      elapsed.push(performance.now() - start);
+      expect(boundaries.map(index => snapshots.get(index)?.data)).toEqual(expected.map(result => result?.data));
+    }
+    console.log(`early_snapshots_median_ms=${elapsed.sort((left, right) => left - right)[2].toFixed(3)}`);
+  });
+
+  it('读取早期快照时不执行请求范围之后的历史操作', async () => {
+    const applied: number[] = [];
+    await loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(chat, '', [0, 1], {
+      updateRuntimeState: false,
+      onEntryApplied: ({ messageIndex }) => { applied.push(messageIndex); },
+    });
+    expect(applied).toEqual([1]);
+  });
 });

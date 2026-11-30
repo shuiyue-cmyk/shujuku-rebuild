@@ -7,37 +7,8 @@ import {
   logWarn_ACU
 } from '../../shared/utils';
 
-// =========================
-// [世界书] 注入位置：强制改为 @D 系统深度（避免默认"角色定义之前"）
-// 说明：
-// - 根据 TavernHelper 的 LorebookEntry 类型定义：
-//   - `position` 使用枚举值（非 @D 符号）
-//   - "@D 系统深度"对应 position='at_depth_as_system' 且 depth 为数字
-// - 仅用于：OutlineTable、总结条目(含外部导入)、MemoryStart/MemoryEnd
-// =========================
-function buildSystemDepthInjection_ACU(depth: any) {
-    const d = parseInt(depth, 10);
-    return {
-        // @D⚙：系统身份 + 固定深度
-        position: 'at_depth_as_system',
-        depth: Number.isFinite(d) ? d : 2,
-    };
-}
 
-function applySystemDepthInjection_ACU(entry: any, depth: any) {
-    if (!entry || typeof entry !== 'object') return entry;
-    return { ...entry, ...buildSystemDepthInjection_ACU(depth) };
-}
 
-function isSystemDepthInjected_ACU(entry: any, expectedDepth: any = null) {
-    if (!entry || typeof entry !== 'object') return false;
-    if (entry.position !== 'at_depth_as_system') return false;
-    const d = typeof entry.depth === 'number' ? entry.depth : parseInt(String(entry.depth ?? ''), 10);
-    if (!Number.isFinite(d)) return false;
-    if (expectedDepth === null || expectedDepth === undefined) return true;
-    const exp = parseInt(expectedDepth, 10);
-    return Number.isFinite(exp) ? d === exp : true;
-}
 
 // [说明] 全局可读数据库条目注入位置
 // 原"@D 系统深度"已移除，改回"角色定义之前"（position: 0）

@@ -60,7 +60,7 @@ describe('runFollowGlobalTemplateFlow_ACU', () => {
   it('破坏性 blockers 经确认后以 destructiveChangeConfirmed=true 重试；拒绝则返回 false', async () => {
     const ui = makeUi();
     mocks.follow
-      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], error: '删除表「旧表」需要显式确认。' })
+      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: '删除表「旧表」需要显式确认。' })
       .mockResolvedValueOnce({ saved: true, mode: 'inherit_global', presetName: '' });
     expect(await runFollowGlobalTemplateFlow_ACU(ui)).toBe(true);
     expect(mocks.follow).toHaveBeenNthCalledWith(1, expect.objectContaining({ destructiveChangeConfirmed: false }));
@@ -68,7 +68,7 @@ describe('runFollowGlobalTemplateFlow_ACU', () => {
 
     const ui2 = makeUi();
     ui2.dialogStore.confirm.mockResolvedValueOnce(false);
-    mocks.follow.mockReset().mockResolvedValueOnce({ saved: false, blockers: ['删除列「旧列」需要显式确认。'], error: 'x' });
+    mocks.follow.mockReset().mockResolvedValueOnce({ saved: false, blockers: ['删除列「旧列」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: 'x' });
     expect(await runFollowGlobalTemplateFlow_ACU(ui2)).toBe(false);
     expect(mocks.follow).toHaveBeenCalledTimes(1);
   });

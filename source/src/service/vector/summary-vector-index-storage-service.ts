@@ -18,8 +18,6 @@ import {
     buildVectorIndexContentPackPathV2_ACU,
     buildVectorIndexSingleSnapshotV2ScopeToken_ACU,
     buildVectorIndexSingleSnapshotV2FilePath_ACU,
-    buildVectorIndexStableDirectory_ACU,
-    buildVectorIndexSnapshotFilePath_ACU,
     decodeVectorIndexScopeFromPath_ACU,
     deleteVectorIndexFile_ACU,
     isFallbackVectorIndexChecksum_ACU,
@@ -58,7 +56,6 @@ import type {
     ChatSummaryVectorIndexManifest_ACU,
     ChatSummaryVectorIndexRow_ACU,
     ChatSummaryVectorIndexState_ACU,
-    SummaryVectorIndexBatchRef_ACU,
     SummaryVectorIndexChunkRef_ACU,
     SummaryVectorIndexContentPackBlob_ACU,
     SummaryVectorIndexContentPackChunk_ACU,
@@ -265,21 +262,8 @@ export function buildVectorIndexSnapshotWriteGeneration_ACU(now: number = Date.n
 }
 
 
-function buildVersionedSnapshotScopePrefix_ACU(chatKey: string, isolationKey: string, sourceTableKey: string): string {
-    return `${buildVectorIndexStableDirectory_ACU({ chatKey, isolationKey, sourceTableKey })}_`;
-}
 
-function extractVersionedSnapshotIndexIdFromPath_ACU(path: string, scopePrefix: string): string | null {
-    const normalizedPath = String(path || '');
-    if (!normalizedPath.startsWith(scopePrefix)) return null;
-    const remainder = normalizedPath.slice(scopePrefix.length);
-    const match = remainder.match(/^(snap_[^_]+)_/);
-    return match?.[1] || null;
-}
 
-function getVectorIndexFileTimestamp_ACU(file: SummaryVectorIndexExternalFileRef_ACU | null | undefined): string {
-    return String(file?.updatedAt || file?.createdAt || '');
-}
 
 function sumUniqueVectorIndexFileBytes_ACU(files: Array<SummaryVectorIndexExternalFileRef_ACU | null | undefined>): number {
     const byPath = new Map<string, SummaryVectorIndexExternalFileRef_ACU>();
@@ -323,10 +307,6 @@ type StoredVectorIndexChunk_ACU = Omit<ChatSummaryVectorIndexChunk_ACU, 'vector'
     vectorEncoding?: typeof VECTOR_ENCODING_F32B64_ACU;
 };
 
-type StoredVectorIndexChunkBlob_ACU = Omit<VectorIndexChunkBlob_ACU, 'vector'> & {
-    vector: number[] | string;
-    vectorEncoding?: typeof VECTOR_ENCODING_F32B64_ACU;
-};
 
 function encodeVectorToF32B64_ACU(vector: number[] | Float32Array): string {
     if (!Array.isArray(vector) && !(vector instanceof Float32Array)) return '';
@@ -433,17 +413,6 @@ export interface VectorIndexSingleSnapshotBlob_ACU {
     tombstone: SummaryVectorIndexTombstone_ACU;
 }
 
-interface PreparedVectorChunkBlob_ACU {
-    chunk: ChatSummaryVectorIndexChunk_ACU;
-    blob: VectorIndexChunkBlob_ACU;
-    chunkKey: string;
-    chunkChecksum: string;
-    chunkByteSize: number;
-    rowKey: string;
-    chunkId: string;
-    sourceFingerprint?: string;
-    textHash?: string;
-}
 
 function buildVectorChunkKey_ACU(params: {
     embeddingModel: string;
@@ -461,108 +430,10 @@ function buildVectorChunkKey_ACU(params: {
     ].join('\n'))}`;
 }
 
-function buildVectorChunkPath_ACU(parts: {
-    chatKey: string;
-    isolationKey: string;
-    sourceTableKey: string;
-    chunkKey: string;
-}): string {
-    return buildVectorIndexSnapshotFilePath_ACU({
-        chatKey: parts.chatKey,
-        isolationKey: parts.isolationKey,
-        sourceTableKey: parts.sourceTableKey,
-        indexId: parts.chunkKey,
-        role: 'vector_chunk',
-    });
-}
 
-function buildVectorPackKey_ACU(params: {
-    indexId: string;
-    embeddingModel: string;
-    dimension: number;
-    chunkKeys: string[];
-}): string {
-    return `pack_${hashUserInput_ACU([
-        params.indexId,
-        params.embeddingModel,
-        String(Math.max(0, Math.floor(Number(params.dimension) || 0))),
-        ...params.chunkKeys.slice().sort(),
-    ].join('\n'))}`;
-}
 
-function buildVectorPackPath_ACU(parts: {
-    chatKey: string;
-    isolationKey: string;
-    sourceTableKey: string;
-    indexId: string;
-    packKey: string;
-}): string {
-    return buildVectorIndexSnapshotFilePath_ACU({
-        chatKey: parts.chatKey,
-        isolationKey: parts.isolationKey,
-        sourceTableKey: parts.sourceTableKey,
-        indexId: parts.indexId,
-        role: 'vector_pack',
-        shardId: parts.packKey,
-    });
-}
 
-function buildVectorChunkBlob_ACU(chunk: ChatSummaryVectorIndexChunk_ACU, options: {
-    chunkKey: string;
-    embeddingModel: string;
-    dimension: number;
-    sourceFingerprint?: string;
-}): VectorIndexChunkBlob_ACU {
-    const now = new Date().toISOString();
-    return {
-        version: SUMMARY_VECTOR_INDEX_MANIFEST_VERSION_ACU,
-        chunkKey: options.chunkKey,
-        chunkId: chunk.chunkId,
-        rowKey: chunk.rowKey,
-        rowOrder: Number.isFinite(Number((chunk as any).rowOrder)) ? Number((chunk as any).rowOrder) : 0,
-        text: chunk.text,
-        vector: Array.isArray(chunk.vector) ? chunk.vector.map((item) => Number(item)).filter((item) => Number.isFinite(item)) : [],
-        sequence: Number.isFinite(Number(chunk.sequence)) ? Number(chunk.sequence) : 0,
-        embeddingModel: options.embeddingModel,
-        dimension: Math.max(0, Math.floor(Number(options.dimension) || 0)),
-        sourceFingerprint: options.sourceFingerprint,
-        textHash: hashUserInput_ACU(chunk.text),
-        createdAt: now,
-        updatedAt: now,
-    };
-}
 
-async function prepareVectorChunkBlob_ACU(chunk: ChatSummaryVectorIndexChunk_ACU, options: {
-    embeddingModel: string;
-    dimension: number;
-    sourceFingerprint?: string;
-}): Promise<PreparedVectorChunkBlob_ACU> {
-    const chunkKey = buildVectorChunkKey_ACU({
-        embeddingModel: options.embeddingModel,
-        dimension: options.dimension,
-        rowKey: chunk.rowKey,
-        sourceFingerprint: options.sourceFingerprint,
-        text: chunk.text,
-    });
-    const blob = buildVectorChunkBlob_ACU(chunk, {
-        chunkKey,
-        embeddingModel: options.embeddingModel,
-        dimension: options.dimension,
-        sourceFingerprint: options.sourceFingerprint,
-    });
-    const chunkJson = JSON.stringify(blob);
-    return {
-        chunk,
-        blob,
-        chunkKey,
-        chunkChecksum: await sha256Text_ACU(chunkJson),
-        chunkByteSize: new Blob([chunkJson]).size,
-        rowKey: chunk.rowKey,
-        chunkId: chunk.chunkId,
-        sourceFingerprint: options.sourceFingerprint,
-        textHash: blob.textHash,
-    };
-}
 
 function chunkArray_ACU<T>(items: T[], limit: number): T[][] {
     const size = Math.max(1, Math.floor(Number(limit) || DEFAULT_SHARD_CHUNK_LIMIT_ACU));
@@ -1371,14 +1242,6 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
     };
 }
 
-async function cleanupVersionedSnapshotRetention_ACU(manifest: ChatSummaryVectorIndexManifest_ACU): Promise<number> {
-    const scopePrefix = buildVersionedSnapshotScopePrefix_ACU(manifest.chatKey, manifest.isolationKey, manifest.sourceTableKey);
-    if (SUMMARY_VECTOR_INDEX_SNAPSHOT_RETENTION_LIMIT_ACU <= 0) {
-        logDebug_ACU(`[纪要向量索引] 已跳过版本化快照 retention 清理，保留可回退楼层引用: scope=${scopePrefix}, indexId=${manifest.indexId}`);
-        return 0;
-    }
-    return 0;
-}
 
 export async function deleteSummaryVectorIndexExternalByScope_ACU(options: {
     chatKey?: string;
@@ -1397,32 +1260,6 @@ export async function deleteSummaryVectorIndexExternalByScope_ACU(options: {
     return result.deletedPaths;
 }
 
-function buildBatchRef_ACU(params: {
-    batchId: string;
-    indexId: string;
-    createdAt: string;
-    updatedAt: string;
-    rows: ChatSummaryVectorIndexRow_ACU[];
-    chunks: ChatSummaryVectorIndexChunk_ACU[];
-    files: SummaryVectorIndexExternalFileRef_ACU[];
-    sourceMessageIndex?: number;
-    sourceSnapshotMessageId?: string;
-}): SummaryVectorIndexBatchRef_ACU {
-    return {
-        batchId: params.batchId,
-        indexId: params.indexId,
-        createdAt: params.createdAt,
-        updatedAt: params.updatedAt,
-        rowKeys: Array.from(new Set(params.rows.map((row) => row.rowKey).filter(Boolean))),
-        chunkIds: Array.from(new Set(params.chunks.map((chunk) => chunk.chunkId).filter(Boolean))),
-        files: [...params.files],
-        rowCount: params.rows.length,
-        chunkCount: params.chunks.length,
-        sourceMessageIndex: params.sourceMessageIndex,
-        sourceSnapshotMessageId: params.sourceSnapshotMessageId,
-        status: 'ready',
-    };
-}
 
 async function rollbackUploadedFiles_ACU(files: SummaryVectorIndexExternalFileRef_ACU[]): Promise<SummaryVectorIndexRollbackResult_ACU> {
     const paths = files.map((file) => file.path).filter(Boolean);
@@ -1481,271 +1318,8 @@ function buildRollbackAwareError_ACU(error: unknown, rollback: SummaryVectorInde
     return new Error(`${String((error as Error)?.message || error)}；上传对象回滚不完整，待诊断路径：${failedPaths || '无'}${unregisterFailure}${orphanRegistrationFailure}`);
 }
 
-function getReusableRollingBaseBatch_ACU(manifest: ChatSummaryVectorIndexManifest_ACU | null | undefined): SummaryVectorIndexBatchRef_ACU | null {
-    if (manifest?.snapshot?.mode !== 'base_rolling_delta' || !Array.isArray(manifest.batchRefs)) return null;
-    return manifest.batchRefs.find((batch) => (
-        batch?.role === 'base'
-        && (batch.files || []).some((file) => file.role === 'base_shard')
-        && Array.isArray(batch.chunkIds) && batch.chunkIds.length > 0
-    )) || null;
-}
 
-function collectRollingDeltaChangedRowKeys_ACU(params: {
-    rows: ChatSummaryVectorIndexRow_ACU[];
-    activeRowKeys: string[];
-    removedRowKeys: string[];
-    replacedRowKeys: string[];
-    previousManifest?: ChatSummaryVectorIndexManifest_ACU | null;
-}): Set<string> {
-    const changedRowKeys = new Set<string>([...params.removedRowKeys, ...params.replacedRowKeys].filter(Boolean));
-    const previousActiveRowKeys = new Set(params.previousManifest?.snapshot?.activeRowKeys || []);
-    const previousActiveChunkIds = new Set(params.previousManifest?.snapshot?.activeChunkIds || []);
-    const activeRowKeySet = new Set(params.activeRowKeys);
-    params.rows.forEach((row) => {
-        if (!activeRowKeySet.has(row.rowKey)) return;
-        if (!previousActiveRowKeys.has(row.rowKey)) {
-            changedRowKeys.add(row.rowKey);
-            return;
-        }
-        const rowChunkIds = (row.chunkIds || []).filter(Boolean);
-        if (rowChunkIds.some((chunkId) => !previousActiveChunkIds.has(chunkId))) {
-            changedRowKeys.add(row.rowKey);
-        }
-    });
-    return changedRowKeys;
-}
 
-async function persistSummaryVectorIndexSnapshotAsRollingDelta_ACU(params: {
-    options: PersistSummaryVectorIndexSnapshotOptions_ACU;
-    chatKey: string;
-    isolationKey: string;
-    indexedAt: string;
-    snapshotRevision: number;
-    indexId: string;
-    rows: ChatSummaryVectorIndexRow_ACU[];
-    chunks: ChatSummaryVectorIndexChunk_ACU[];
-    activeRowKeys: string[];
-    activeChunkIds: string[];
-    dimension: number;
-    foldThreshold: number;
-}): Promise<PersistSummaryVectorIndexExternalResult_ACU> {
-    const { options, chatKey, isolationKey, indexedAt, snapshotRevision, indexId, rows, chunks, activeRowKeys, activeChunkIds, dimension } = params;
-    const uploadedFiles: SummaryVectorIndexExternalFileRef_ACU[] = [];
-    try {
-        const rowsByKey = new Map(rows.map((row) => [row.rowKey, row]));
-        const chunkKeysByChunkId = new Map<string, string>();
-        for (const chunk of chunks) {
-            const row = rowsByKey.get(chunk.rowKey);
-            const prepared = await prepareVectorChunkBlob_ACU(chunk, {
-                embeddingModel: options.embeddingModel,
-                dimension,
-                sourceFingerprint: row?.sourceFingerprint,
-            });
-            chunkKeysByChunkId.set(chunk.chunkId, prepared.chunkKey);
-        }
-
-        const removedRowKeys = Array.from(new Set(options.removedRowKeys || []));
-        const replacedRowKeys = Array.from(new Set(options.replacedRowKeys || []));
-        const reusableBaseBatch = getReusableRollingBaseBatch_ACU(options.previousManifest);
-        const changedRowKeys = collectRollingDeltaChangedRowKeys_ACU({
-            rows,
-            activeRowKeys,
-            removedRowKeys,
-            replacedRowKeys,
-            previousManifest: options.previousManifest,
-        });
-        const reusableBaseChunkIds = new Set(reusableBaseBatch?.chunkIds || []);
-        const foldThreshold = Math.max(1, Math.floor(Number(params.foldThreshold) || 1));
-        const shouldFold = !reusableBaseBatch || reusableBaseChunkIds.size === 0 || changedRowKeys.size >= foldThreshold;
-        const activeRowKeySet = new Set(activeRowKeys);
-        const changedActiveRowKeys = new Set(Array.from(changedRowKeys).filter((rowKey) => activeRowKeySet.has(rowKey)));
-        const baseChunks = shouldFold ? chunks : [];
-        const deltaChunks = shouldFold ? [] : chunks.filter((chunk) => !reusableBaseChunkIds.has(chunk.chunkId) || changedActiveRowKeys.has(chunk.rowKey));
-        const baseRows = shouldFold ? rows.filter((row) => activeRowKeySet.has(row.rowKey)) : [];
-        const deltaRowKeys = new Set(deltaChunks.map((chunk) => chunk.rowKey).filter(Boolean));
-        changedActiveRowKeys.forEach((rowKey) => deltaRowKeys.add(rowKey));
-        const deltaRows = shouldFold ? [] : rows.filter((row) => activeRowKeySet.has(row.rowKey) && deltaRowKeys.has(row.rowKey));
-        const shardIdsByChunkId = new Map<string, string>();
-
-        const writeShard = async (role: 'base' | 'delta', shardId: string, shardChunks: ChatSummaryVectorIndexChunk_ACU[]): Promise<SummaryVectorIndexExternalFileRef_ACU | null> => {
-            if (shardChunks.length === 0) return null;
-            const chunksWithShard = shardChunks.map((chunk) => ({
-                ...chunk,
-                shardId,
-                shardRole: role,
-                chunkKeys: chunkKeysByChunkId.get(chunk.chunkId) ? [chunkKeysByChunkId.get(chunk.chunkId)!] : chunk.chunkKeys,
-            }));
-            chunksWithShard.forEach((chunk) => shardIdsByChunkId.set(chunk.chunkId, shardId));
-            const cacheShard: SummaryVectorIndexShard_ACU = {
-                version: SUMMARY_VECTOR_INDEX_MANIFEST_VERSION_ACU,
-                indexId,
-                shardId,
-                role,
-                createdAt: indexedAt,
-                updatedAt: indexedAt,
-                chunks: chunksWithShard,
-            };
-            const storedShard = {
-                ...cacheShard,
-                chunks: chunksWithShard.map((chunk) => encodeChunkVectorForStorage_ACU({ ...chunk })),
-            };
-            const path = buildVectorIndexFileName_ACU({ chatKey, isolationKey, indexId, role: role === 'base' ? 'base_shard' : 'delta_shard', shardId });
-            const written = await uploadVectorIndexJsonFile_ACU({
-                path,
-                role: role === 'base' ? 'base_shard' : 'delta_shard',
-                shardId,
-                data: storedShard,
-                chunkCount: chunksWithShard.length,
-                status: 'ready',
-            });
-            if (!written.ok || !written.ref) throw new Error(written.error || `${role === 'base' ? 'base' : 'delta'} 分片 ${shardId} 上传失败`);
-            uploadedFiles.push(written.ref);
-            await putVectorIndexCachedShard_ACU(indexId, shardId, cacheShard, written.ref.checksum);
-            return written.ref;
-        };
-
-        const baseShardRef = shouldFold ? await writeShard('base', 'base_0001', baseChunks) : null;
-        const deltaShardRef = await writeShard('delta', 'delta_0001', deltaChunks);
-        const baseBatch: SummaryVectorIndexBatchRef_ACU = shouldFold
-            ? {
-                ...buildBatchRef_ACU({
-                    batchId: `base_${snapshotRevision}`,
-                    indexId,
-                    createdAt: indexedAt,
-                    updatedAt: indexedAt,
-                    rows: baseRows,
-                    chunks: baseChunks,
-                    files: baseShardRef ? [baseShardRef] : [],
-                    sourceMessageIndex: options.sourceMessageIndex,
-                    sourceSnapshotMessageId: options.snapshotMessageId,
-                }),
-                role: 'base',
-            }
-            : { ...reusableBaseBatch!, role: 'base' };
-        const deltaBatch: SummaryVectorIndexBatchRef_ACU = {
-            ...buildBatchRef_ACU({
-                batchId: `delta_${snapshotRevision}`,
-                indexId,
-                createdAt: indexedAt,
-                updatedAt: indexedAt,
-                rows: deltaRows,
-                chunks: deltaChunks,
-                files: deltaShardRef ? [deltaShardRef] : [],
-                sourceMessageIndex: options.sourceMessageIndex,
-                sourceSnapshotMessageId: options.snapshotMessageId,
-            }),
-            role: 'delta',
-            baseChunkIds: [...baseBatch.chunkIds],
-        };
-        const batchRefs = deltaBatch.files.length > 0 || removedRowKeys.length > 0 || replacedRowKeys.length > 0
-            ? [baseBatch, deltaBatch]
-            : [baseBatch];
-        const parentIndexIds = Array.from(new Set([...(options.parentIndexIds || []), ...(options.previousManifest?.indexId ? [options.previousManifest.indexId] : [])].filter(Boolean)));
-        const tombstone = buildTombstone_ACU(indexId, options.previousManifest, indexedAt);
-        removedRowKeys.forEach((rowKey) => {
-            tombstone.removedRows[rowKey] = { rowKey, chunkIds: [], reason: 'row_deleted', removedAt: indexedAt };
-        });
-        const manifestPath = buildVectorIndexFileName_ACU({ chatKey, isolationKey, indexId, role: 'manifest' });
-        const baseShardIdsByChunkId = new Map<string, string[]>();
-        if (!shouldFold && reusableBaseBatch) {
-            const baseShardIds = Array.from(new Set((reusableBaseBatch.files || []).map((file) => file.shardId).filter((value): value is string => !!value)));
-            reusableBaseChunkIds.forEach((chunkId) => baseShardIdsByChunkId.set(chunkId, baseShardIds));
-        }
-        const rowsWithShardIds = rows.map((row) => ({
-            ...row,
-            shardIds: Array.from(new Set(row.chunkIds.flatMap((chunkId) => [
-                ...(baseShardIdsByChunkId.get(chunkId) || []),
-                ...(shardIdsByChunkId.get(chunkId) ? [shardIdsByChunkId.get(chunkId)!] : []),
-            ]))),
-            chunkKeys: Array.from(new Set(row.chunkIds.map((chunkId) => chunkKeysByChunkId.get(chunkId)).filter((value): value is string => !!value))),
-        }));
-        const checkpoint = {
-            version: SUMMARY_VECTOR_INDEX_MANIFEST_VERSION_ACU,
-            checkpointId: `checkpoint_${hashUserInput_ACU(`${indexId}\n${options.snapshotMessageId}\n${indexedAt}`)}`,
-            manifestKey: indexId,
-            sourceTableKey: options.sourceTableKey,
-            snapshotMessageId: options.snapshotMessageId,
-            rowCount: rowsWithShardIds.length,
-            chunkCount: chunks.length,
-            activeRowKeys,
-            createdAt: indexedAt,
-        };
-        const manifestDraft: ChatSummaryVectorIndexManifest_ACU = {
-            version: SUMMARY_VECTOR_INDEX_MANIFEST_VERSION_ACU,
-            backend: 'st-files',
-            status: 'ready',
-            indexId,
-            chatKey,
-            isolationKey,
-            snapshotMessageId: options.snapshotMessageId,
-            sourceTableKey: options.sourceTableKey,
-            sourceTableName: options.sourceTableName,
-            indexedAt,
-            updatedAt: indexedAt,
-            rowCount: rowsWithShardIds.length,
-            chunkCount: chunks.length,
-            skippedRowCount: Math.max(0, Math.floor(Number(options.skippedRowCount) || 0)),
-            embeddingModel: options.embeddingModel,
-            dimension,
-            rowsFile: manifestPath,
-            tombstoneFile: manifestPath,
-            manifestFile: manifestPath,
-            files: [],
-            baseShardCount: baseBatch.files.filter((file) => file.role === 'base_shard').length,
-            deltaShardCount: deltaBatch.files.filter((file) => file.role === 'delta_shard').length,
-            tombstoneRowCount: removedRowKeys.length,
-            tombstoneChunkCount: 0,
-            externalTotalBytes: uploadedFiles.reduce((sum, file) => sum + Math.max(0, Number(file.byteSize) || 0), 0),
-            snapshot: {
-                revision: snapshotRevision,
-                mode: 'base_rolling_delta',
-                parentIndexIds,
-                activeRowKeys,
-                activeChunkIds: chunks.map((chunk) => chunk.chunkId),
-                removedRowKeys,
-                replacedRowKeys,
-                batchIds: batchRefs.map((batch) => batch.batchId),
-            },
-            batchRefs,
-            checkpoint,
-        };
-        const manifestWritten = await uploadVectorIndexJsonFile_ACU({ path: manifestPath, role: 'manifest', data: manifestDraft, rowCount: rowsWithShardIds.length, chunkCount: chunks.length, status: 'ready' });
-        if (!manifestWritten.ok || !manifestWritten.ref) throw new Error(manifestWritten.error || 'rolling delta manifest 上传失败');
-        uploadedFiles.push(manifestWritten.ref);
-        const finalManifest: ChatSummaryVectorIndexManifest_ACU = {
-            ...manifestDraft,
-            files: [manifestWritten.ref, ...uploadedFiles.filter((file) => file.path !== manifestWritten.ref!.path)],
-            externalTotalBytes: sumUniqueVectorIndexFileBytes_ACU([
-                manifestWritten.ref,
-                ...batchRefs.flatMap((batch) => batch.files || []),
-            ]),
-        };
-        const state: ChatSummaryVectorIndexState_ACU = {
-            version: SUMMARY_VECTOR_INDEX_MANIFEST_VERSION_ACU,
-            backend: 'st-files',
-            status: 'ready',
-            indexId,
-            snapshotMessageId: options.snapshotMessageId,
-            sourceTableKey: options.sourceTableKey,
-            sourceTableName: options.sourceTableName,
-            indexedAt,
-            rowCount: rowsWithShardIds.length,
-            chunkCount: chunks.length,
-            skippedRowCount: Math.max(0, Math.floor(Number(options.skippedRowCount) || 0)),
-            rows: rowsWithShardIds,
-            manifest: finalManifest,
-        };
-        await putSummaryVectorHotCacheChunks_ACU({ manifest: finalManifest, chunks });
-        markSummaryVectorIndexSnapshotPrepared_ACU(uploadedFiles);
-        await registerVectorIndexFiles_ACU(uploadedFiles);
-        // 聊天 pointer 由 archive service 在本函数返回后才持久化。此处若清理 previousManifest，
-        // 宿主保存失败会让旧 pointer 指向已删除对象；历史快照改由显式删除和安全 GC 回收。
-        logDebug_ACU(`[交火向量索引] 已写入 rolling delta 快照：operation=write_rolling_delta, indexId=${finalManifest?.indexId || ''}, revision=${finalManifest?.storageIdentity?.revision ?? finalManifest?.snapshot?.revision ?? ''}, fold=${shouldFold ? 'yes' : 'no'}, changed=true`);
-        return { state, manifest: finalManifest, uploadedFiles };
-    } catch (error) {
-        throw buildRollbackAwareError_ACU(error, await rollbackUploadedFiles_ACU(uploadedFiles));
-    }
-}
 
 export async function persistSummaryVectorIndexExternal_ACU(
     options: PersistSummaryVectorIndexExternalOptions_ACU,
@@ -2321,6 +1895,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
     // isImmutableV2SnapshotManifest_ACU），此处保持统一调用即可，避免各调用方
     // 各自复制 V2 判定逻辑导致判定漂移。
     await putSummaryVectorHotCacheChunks_ACU({ manifest: finalManifest, chunks });
+    // 文件已上传，聊天中的索引引用随后才落盘。登记为待发布可以防止清理误删仍在提交中的文件。
     markSummaryVectorIndexSnapshotPrepared_ACU(publicationFiles);
     try {
         await registerVectorIndexFiles_ACU(publicationFiles.map((file) => ({ ...file, publicationState: 'prepared' })));
@@ -2892,16 +2467,6 @@ export async function deleteSummaryVectorIndexExternal_ACU(manifest: ChatSummary
     }
 }
 
-function collectManifestRowsForRepair_ACU(manifest: ChatSummaryVectorIndexManifest_ACU): Map<string, string[]> {
-    const rowsByChunkKey = new Map<string, string[]>();
-    (manifest.contentAddressed?.chunkRefs || []).forEach((ref) => {
-        if (!ref.chunkKey || !ref.rowKey) return;
-        const rowKeys = rowsByChunkKey.get(ref.chunkKey) || [];
-        rowKeys.push(ref.rowKey);
-        rowsByChunkKey.set(ref.chunkKey, rowKeys);
-    });
-    return rowsByChunkKey;
-}
 
 export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVectorIndexHealthReport_ACU> {
     const checkedAt = new Date().toISOString();

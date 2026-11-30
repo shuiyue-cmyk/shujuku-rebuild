@@ -159,7 +159,6 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
 
           // 2. Create new entries
           const entriesToCreate: Record<string, any>[] = [];
-          // [新增] 用于合并同名条目的分组对象
           const mergedEntriesMap: Record<string, any> = {};
           
           // [FIX] 定义 newGeneratedNames 用于收集本次生成的名称
@@ -301,7 +300,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               );
               names.push(mainComment);
               const normalizedPlacement = normalizePlacementConfig_ACU(placement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
-              // [修复] 0TK 模式仍持续控制"纪要索引"条目的 enabled；交火模式只控制内容保护，不接管 enabled。
+              // 纪要索引启用状态仍由零 Token 模式控制。交火模式只保护条目正文。
               const finalEnabled = extraIndexSpec.entryName === '纪要索引' ? enabled : true;
               entries.push(applyPlacementToEntry_ACU({
                   comment: mainComment,

@@ -73,7 +73,7 @@ function notifyPostChatSaveListeners_ACU(): void {
  * （不会留下半截数据：盘上仍是上一次完整存盘）。不可逆外置副作用一律在 strict 存盘之后，而 strict 会一并写盘暂缓的改动。
  */
 
-/** 窗口持续超过这个时长没有真存盘时，兜底定时器强制补存一次。 */
+// 填表批次共用一次宿主全量存盘。删除外置文件之类的不可逆操作仍须等严格保存成功。
 export const CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU = 120_000;
 
 let chatSaveCoalesceDepth_ACU = 0;
@@ -120,6 +120,7 @@ function markChatSaveDirty_ACU(): void {
 
 /** 待存改动仍属当前聊天则返回 true；已切到别的聊天就作废旧改动并返回 false。 */
 function keepChatSaveDirtyIfSameChat_ACU(scene: string): boolean {
+    // 宿主只能保存当前聊天，切换后旧聊天的待存改动只能作废。
     if (chatSaveDirtyChatKey_ACU === null) return true;
     const key = currentChatSaveKey_ACU();
     if (key === null || key === chatSaveDirtyChatKey_ACU) return true;
@@ -133,6 +134,7 @@ function keepChatSaveDirtyIfSameChat_ACU(scene: string): boolean {
  * 存的是当前聊天：待存改动属于别的聊天时不算覆盖（交给冲洗点作废）。
  */
 async function runTrackedFullChatSave_ACU(save: () => Promise<void>): Promise<void> {
+    // 本次保存只覆盖开始前记下的改动。在途新增改动留待下一次补存。
     const coveredSeq = chatSaveDirtySeq_ACU;
     const sameChat = chatSaveDirtyChatKey_ACU === null || currentChatSaveKey_ACU() === null
         || currentChatSaveKey_ACU() === chatSaveDirtyChatKey_ACU;

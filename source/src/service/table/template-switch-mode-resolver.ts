@@ -149,9 +149,7 @@ function scanFramesForSubstantialContent_ACU(
   return { substantial, corrupt: false };
 }
 
-/**
- * 会话级 pristine 判定：确定该 isolationKey 下切换模板应采取的模式。
- */
+// 隐藏表仍含可恢复数据，旧格式也可能没有新版帧。只有确认没有实质存档时才能重建初始表身份。
 export function resolveTemplateSwitchMode_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,

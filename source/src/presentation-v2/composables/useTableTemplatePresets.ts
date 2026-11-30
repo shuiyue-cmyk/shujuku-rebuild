@@ -345,12 +345,13 @@ export function useTableTemplatePresets() {
     await run(async () => {
       // 当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
       // blockers（需确认重试）或 saved:false（fail-closed，全局未变）。
-      const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
+      const result = await applyChatTemplateWithDestructiveConfirmation((destructiveChangeConfirmed, destructiveConfirmation) => applyTemplatePresetToCurrent_ACU(normalized, {
         source: 'v2_table_global_select',
         updateGlobal: true,
         save: true,
         persistChatScope: false,
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal: templateOperationController.signal,
       }));
       if (!result) throw new Error('全局模板预设切换失败。');
@@ -391,7 +392,7 @@ export function useTableTemplatePresets() {
   }
 
   async function applyChatTemplateWithDestructiveConfirmation(
-    apply: (destructiveChangeConfirmed: boolean) => Promise<any>,
+    apply: (destructiveChangeConfirmed: boolean, destructiveConfirmation?: string) => Promise<any>,
   ): Promise<any> {
     return applyTemplateWithDestructiveConfirm_ACU(apply, {
       signal: templateOperationController.signal,
@@ -413,13 +414,14 @@ export function useTableTemplatePresets() {
     await run(async () => {
       const canProceed = await ensureTemplateSwitchCanProceed();
       if (!canProceed) return;
-      const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
+      const result = await applyChatTemplateWithDestructiveConfirmation((destructiveChangeConfirmed, destructiveConfirmation) => applyTemplatePresetToCurrent_ACU(normalized, {
         source: selection.kind === 'snapshot' ? 'v2_table_chat_select_snapshot' : 'v2_table_chat_select_global',
         updateGlobal: false,
         save: true,
         persistChatScope: true,
         chatSelectionSource: selection.kind === 'snapshot' ? 'snapshot' : 'global',
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal: templateOperationController.signal,
       }));
       if (!result) throw new Error('当前聊天模板预设切换失败。');
@@ -453,7 +455,7 @@ export function useTableTemplatePresets() {
       if (!archive) throw new Error('找不到选择的历史模板归档。');
       const canProceed = await ensureTemplateSwitchCanProceed();
       if (!canProceed) return;
-      const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplateSnapshotToScope_ACU(archive.templateStr, {
+      const result = await applyChatTemplateWithDestructiveConfirmation((destructiveChangeConfirmed, destructiveConfirmation) => applyTemplateSnapshotToScope_ACU(archive.templateStr, {
         scope: 'chat',
         source: 'v2_table_chat_archive_restore',
         presetName: String(archive.presetName || '').trim(),
@@ -461,6 +463,7 @@ export function useTableTemplatePresets() {
         persistChatScope: true,
         registerChatPresetEntry: false,
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal: templateOperationController.signal,
       }));
       if (!result) throw new Error('历史模板归档恢复失败。');
@@ -486,7 +489,7 @@ export function useTableTemplatePresets() {
       const finalName = ensureUniqueTemplatePresetName_ACU(baseName);
       const canProceed = await ensureTemplateSwitchCanProceed();
       if (!canProceed) return;
-      const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplateSnapshotToScope_ACU(prepared.templateStr, {
+      const result = await applyChatTemplateWithDestructiveConfirmation((destructiveChangeConfirmed, destructiveConfirmation) => applyTemplateSnapshotToScope_ACU(prepared.templateStr, {
         scope: 'chat',
         source: 'v2_table_import_current',
         save: true,
@@ -494,6 +497,7 @@ export function useTableTemplatePresets() {
         presetName: finalName,
         registerChatPresetEntry: false,
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal: templateOperationController.signal,
       }));
       if (!result) throw new Error('导入模板切换到当前聊天失败。');
