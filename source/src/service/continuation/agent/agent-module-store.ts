@@ -14,7 +14,6 @@ import {
 import { materializeAgentModuleSqlView_ACU } from './agent-module-sql-view';
 import {
   parseAgentModuleSqlFieldWrites_ACU,
-  type AgentModuleSqlFieldIntent_ACU,
   type AgentModuleSqlFieldRejection_ACU,
 } from './agent-protocol';
 import { ContinuationValidationError_ACU, createContinuationError_ACU } from '../model';
@@ -54,7 +53,6 @@ import {
   type AgentWebRefResolvedItem_ACU,
   type AgentSettlementBoundary_ACU,
   type AgentStoryArcEntry_ACU,
-  type AgentSubagentName_ACU,
   type AgentWebRefEntry_ACU,
   type AgentWritableModule_ACU,
   isAgentWritableModule_ACU,

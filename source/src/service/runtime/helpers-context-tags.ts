@@ -10,58 +10,7 @@ import {
   removeBoundaryRangesFromText_ACU,
 } from "../../shared/boundary-ranges";
 
-function extractContextTags_ACU(
-  text: string,
-  tagNames: string[],
-  excludeUserMessages = false,
-) {
-  if (!text || !tagNames || tagNames.length === 0) {
-    return text;
-  }
 
-  let result = text;
-
-  if (excludeUserMessages) {
-    const lines = result.split("\n");
-    const processedLines = lines.map((line: string) => {
-      if (
-        line.includes("[User]") ||
-        line.includes("User:") ||
-        line.includes("用户:")
-      ) {
-        return line;
-      }
-      return extractTagsFromLine(line, tagNames);
-    });
-    result = processedLines.join("\n");
-  } else {
-    result = extractTagsFromLine(result, tagNames);
-  }
-
-  return result;
-}
-
-function extractTagsFromLine(text: string, tagNames: string[]) {
-  if (!text || !tagNames || tagNames.length === 0) {
-    return text;
-  }
-
-  let result = text;
-  const extractedParts: string[] = [];
-
-  tagNames.forEach((tagName: string) => {
-    const content = extractLastTagContent(text, tagName);
-    if (content !== null) {
-      extractedParts.push(`<${tagName}>${content}</${tagName}>`);
-    }
-  });
-
-  if (extractedParts.length > 0) {
-    result = extractedParts.join("\n\n");
-  }
-
-  return result;
-}
 
 function extractLastTagContent(text: string, tagName: string) {
   if (!text || !tagName) return null;

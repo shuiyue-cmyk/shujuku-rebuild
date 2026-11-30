@@ -5,7 +5,6 @@ import type {
   RuntimeSchemaFreeze_ACU,
   FrozenSheetRuntimeSchema_ACU,
   SqlQueryResult,
-  SqlMutationResult,
   SqlMutationResultWithView_ACU,
   ApplyEditsWithRowIdMaterializationResult_ACU,
   ApplyEditsResult,
@@ -30,10 +29,10 @@ import {
   releaseGlobalNameMapperForOwner_ACU,
   type NameMapperOwnerToken_ACU,
 } from '../runtime/template-vars/name-mapper';
-import { parseDDLTableName, generateDDL, generateInserts, resolveEffectiveDDL } from '../../data/sqlite/schema-mapper';
+import { parseDDLTableName, resolveEffectiveDDL } from '../../data/sqlite/schema-mapper';
 import { normalizeSqlStructure, normalizeStatementValues } from '../../data/sqlite/sql-normalizer';
 import { stripHtmlCommentMarkersOutsideSqlLiterals_ACU } from './sql-protocol-markers';
-import { ensureStableRowIdsForSheetContent_ACU, getEffectiveSeedRowsForSheet_ACU, getCurrentChatTemplateScopeState_ACU, sanitizeTemplateSnapshotForChat_ACU, shouldUseInitialSeedRows_ACU } from '../template/chat-scope';
+import { ensureStableRowIdsForSheetContent_ACU, getEffectiveSeedRowsForSheet_ACU, getCurrentChatTemplateScopeState_ACU, shouldUseInitialSeedRows_ACU } from '../template/chat-scope';
 import { isSqlActiveTemplateSheet_ACU, projectSqlActiveTemplateData_ACU } from '../../shared/sql-active-template';
 import { getTemplatePreset_ACU } from '../template/template-preset-service';
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
@@ -296,52 +295,7 @@ function getSqlMutationTargetToken_ACU(statement: string, tokens: SqlMutationIde
   throw new Error(`SQLite 填表仅允许 INSERT、REPLACE、UPDATE、DELETE 数据变更语句，收到：${action?.value || 'empty'}。禁止输出 CREATE、ALTER、DROP、事务或查询语句。`);
 }
 
-function collectSqlMutationTableReferenceTokens_ACU(
-  statement: string,
-  tokens: SqlMutationIdentifierToken_ACU[],
-  mutationTarget: SqlMutationIdentifierToken_ACU,
-): SqlMutationIdentifierToken_ACU[] {
-  const fromClauseTerminators = new Set([
-    'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'UNION', 'EXCEPT', 'INTERSECT', 'WINDOW', 'RETURNING', 'VALUES', 'SET',
-  ]);
-  const references = new Map<number, SqlMutationIdentifierToken_ACU>([[mutationTarget.start, mutationTarget]]);
-  const cteNames = new Set<string>();
-  for (let index = 0; index + 2 < tokens.length; index += 1) {
-    if (isSqlMutationKeyword_ACU(tokens[index], 'WITH') && isSqlMutationKeyword_ACU(tokens[index + 2], 'AS')) {
-      cteNames.add(tokens[index + 1].value.toLowerCase());
-    }
-  }
-  const activeFromDepths = new Set<number>();
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    const keyword = token.quote === null ? token.value.toUpperCase() : '';
-    if (fromClauseTerminators.has(keyword)) activeFromDepths.delete(token.depth);
-    if (keyword === 'FROM') activeFromDepths.add(token.depth);
 
-    if (keyword === 'FROM' || keyword === 'JOIN') {
-      const reference = getQualifiedSqlIdentifierTail_ACU(statement, tokens, index + 1);
-      if (reference && reference.depth === token.depth && !cteNames.has(reference.value.toLowerCase())) {
-        references.set(reference.start, reference);
-      }
-      continue;
-    }
-    if (token.commaBefore && activeFromDepths.has(token.depth) && !cteNames.has(token.value.toLowerCase())) {
-      references.set(token.start, token);
-    }
-  }
-  return [...references.values()];
-}
-
-function applySqlMutationIdentifierReplacements_ACU(
-  statement: string,
-  replacements: Array<{ token: SqlMutationIdentifierToken_ACU; physicalName: string }>,
-): string {
-  let result = statement;
-  for (const { token, physicalName } of [...replacements].sort((a, b) => b.token.start - a.token.start)) {
-    result = `${result.slice(0, token.start)}${formatSqlMutationIdentifier_ACU(physicalName, token.quote)}${result.slice(token.end)}`;
-  }
-  return result;
-}
 
 function formatSqlMutationIdentifier_ACU(value: string, quote: SqlMutationIdentifierToken_ACU['quote']): string {
   if (quote === '"') return `"${value.replace(/"/g, '""')}"`;

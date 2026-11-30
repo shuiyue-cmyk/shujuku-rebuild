@@ -327,7 +327,7 @@ describe('useTableTemplatePresets', () => {
     const { useTableTemplatePresets, dialog, applyTemplatePresetToCurrent_ACU } = await importComposable();
     const presets = useTableTemplatePresets();
     applyTemplatePresetToCurrent_ACU
-      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], error: '删除表「旧表」需要显式确认。' })
+      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: '删除表「旧表」需要显式确认。' })
       .mockResolvedValueOnce({ saved: true, mode: 'v2_commit' });
 
     const pending = presets.selectChatPreset('chat-A');
@@ -350,7 +350,7 @@ describe('useTableTemplatePresets', () => {
   it('拒绝破坏性变更确认时不重试模板切换', async () => {
     const { useTableTemplatePresets, dialog, applyTemplatePresetToCurrent_ACU } = await importComposable();
     const presets = useTableTemplatePresets();
-    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({ saved: false, blockers: ['删除列「旧列」需要显式确认。'], error: '删除列「旧列」需要显式确认。' });
+    applyTemplatePresetToCurrent_ACU.mockResolvedValueOnce({ saved: false, blockers: ['删除列「旧列」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: '删除列「旧列」需要显式确认。' });
 
     const pending = presets.selectChatPreset('chat-A');
     await vi.waitFor(() => expect(dialog.active?.kind).toBe('confirm'));
@@ -558,7 +558,7 @@ describe('useTableTemplatePresets · runtime 视图', () => {
     const { useTableTemplatePresets, dialog, applyTemplatePresetToCurrent_ACU } = await importComposable();
     const presets = useTableTemplatePresets();
     applyTemplatePresetToCurrent_ACU
-      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], error: '删除表「旧表」需要显式确认。' } as any)
+      .mockResolvedValueOnce({ saved: false, blockers: ['删除表「旧表」需要显式确认。'], destructiveConfirmation: 'confirmed-plan', error: '删除表「旧表」需要显式确认。' } as any)
       .mockResolvedValueOnce({ saved: true, presetName: 'global-B' } as any);
 
     const pending = presets.selectGlobalPreset('global:global-B');

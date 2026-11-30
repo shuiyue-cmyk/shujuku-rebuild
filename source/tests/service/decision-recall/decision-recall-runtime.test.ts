@@ -102,6 +102,28 @@ describe('runDecisionRecall_ACU', () => {
     expect(result.status === 'ok' && result.worldbookChars).toBe(0);
   });
 
+  it('世界书读取挂起时停止本轮，迟到结果也不会触发评分', async () => {
+    const controller = new AbortController();
+    let completeWorldbook!: (content: string) => void;
+    const loadWorldbook = vi.fn(() => new Promise<string>(resolve => { completeWorldbook = resolve; }));
+    const fetch = scoringFetch(() => 3);
+    const run = runDecisionRecall_ACU(
+      { userInput: '旧宅', settings: settings(), signal: controller.signal },
+      { sources: makeSources(makeRows(10), null, [], loadWorldbook), fetch, sleep: noSleep },
+    );
+    await vi.waitFor(() => expect(loadWorldbook).toHaveBeenCalledOnce());
+    controller.abort();
+    const settled = vi.fn();
+    void run.then(settled);
+    try {
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledExactlyOnceWith({ status: 'aborted' }), { timeout: 250 });
+    } finally {
+      completeWorldbook('迟到的设定');
+      await run;
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('不需要打分（候选不超过召回条数）或接口没填好时不读世界书', async () => {
     const loadWorldbook = vi.fn(async (_scanText: string) => '设定');
     const fetch = scoringFetch(() => 3);

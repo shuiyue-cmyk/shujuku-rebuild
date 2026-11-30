@@ -42,7 +42,6 @@ import {
   planTableFillBoundaryStaging_ACU,
   publishVerifiedBoundaryHead_ACU,
   readOriginalFullFrameFingerprint_ACU,
-  splitMessageIndicesAtBoundary_ACU,
   splitMessageIndicesAtSchemaBoundaries_ACU,
   type BoundarySegment_ACU,
   type TableFillBoundaryDiagnosticCode_ACU,
@@ -792,9 +791,6 @@ function buildFlightModeHiddenRowsBeforePersist_ACU(
 }
 
 
-function hasSheetContentRows_ACU(sheet: any): boolean {
-    return Array.isArray(sheet?.content) && sheet.content.length > 1;
-}
 
 
 function buildSqlSheetBatchOperationsFromText_ACU(

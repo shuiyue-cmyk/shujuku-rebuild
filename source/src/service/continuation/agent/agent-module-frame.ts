@@ -566,12 +566,6 @@ function maxSeq_ACU(chat: readonly unknown[], deps: AgentModuleFrameDeps_ACU): n
   return max;
 }
 
-function hasSchema3Checkpoint_ACU(chat: readonly unknown[], deps: AgentModuleFrameDeps_ACU): boolean {
-  return chat.some(message => {
-    const parsed = parseField_ACU(fieldOf_ACU(message), deps);
-    return parsed.kind === 'frame' && !!parsed.frame.checkpoint;
-  });
-}
 
 function hasUsableSchema3Checkpoint_ACU(chat: readonly unknown[], deps: AgentModuleFrameDeps_ACU): boolean {
   return chat.some(message => {
