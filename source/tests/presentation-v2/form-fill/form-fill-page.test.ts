@@ -49,6 +49,7 @@ async function mountFormFillPage(
     { messageIndex: 1, aiFloor: 1, reason: 'init', createdAt: 1 },
     { messageIndex: 4, aiFloor: 3, reason: 'periodic', createdAt: 2 },
   ],
+  savedRefill: any = null,
 ) {
   vi.resetModules();
   document.body.innerHTML = '';
@@ -119,6 +120,7 @@ async function mountFormFillPage(
     _set_wasStoppedByUser_ACU: setWasStoppedByUser,
     _set_isAutoUpdatingCard_ACU: setIsAutoUpdatingCard,
     requestTableFillStop_ACU: requestTableFillStop,
+    onTableFillRunEnded_ACU: () => () => {},
   }));
   vi.doMock('../../../src/service/settings/settings-service', () => ({
     saveSettings_ACU: saveSettings,
@@ -195,6 +197,9 @@ async function mountFormFillPage(
   }));
   vi.doMock('../../../src/service/template/template-preset-service', () => ({
     getActiveTemplatePresetMeta_ACU: () => ({ displayName: '默认预设', scopeLabel: '全局' }),
+  }));
+  vi.doMock('../../../src/service/table/manual-refill-session', () => ({
+    readManualRefillSession_ACU: vi.fn(() => savedRefill),
   }));
   vi.doMock('../../../src/service/table/table-history', () => ({
     collectV2CheckpointFloorsFromChat_ACU: () => checkpointFloors,
@@ -610,6 +615,19 @@ describe('FormFillPage · 手动填表面板', () => {
     expect(saveSettings).toHaveBeenCalled();
 
     mount.__resetAcuV2MountForTests();
+  });
+
+  it('有已保存的重填进度时显示继续入口，使用原目标表并跳过清理确认', async () => {
+    const { orchestrate } = await mountFormFillPage(createSettings(), 'form-fill', undefined, {
+      runId: 'previous-refill', sheetKeys: ['sheet_b'], rangeEnd: 4, completedThroughBySheet: { sheet_b: 1 },
+    });
+    const resume = [...document.querySelectorAll('button')]
+      .find(button => button.textContent?.trim() === '继续上次重填');
+    expect(resume).toBeDefined();
+    resume!.click();
+    await vi.waitFor(() => expect(orchestrate).toHaveBeenCalledWith(
+      ['sheet_b'], expect.any(Function), expect.objectContaining({ clearBeforeUpdate: true, resumeRunId: 'previous-refill' }),
+    ));
   });
 
   it('执行手动填表不再改写自动更新设置：手动参数由 service 层独立解析', async () => {

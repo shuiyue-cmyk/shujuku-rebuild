@@ -45,6 +45,7 @@ import type {
 import {
   getTableDataFingerprint_ACU
 } from './table-data-upgrade-audit';
+import { getManualRefillChatFingerprint_ACU, getManualRefillDataFingerprint_ACU, type ManualRefillSession_ACU } from './manual-refill-session';
 import {
   getRuntimeLifecycleEpoch_ACU,
   hydrateStorageProviderFromSnapshot_ACU
@@ -623,6 +624,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     templateFingerprint?: string;
     stagedSnapshot: Record<string, any>;
     targetSheetKeys: readonly string[];
+    manualRefillSession?: ManualRefillSession_ACU;
   },
 ): Promise<TableFillBoundaryCommitResult_ACU> {
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
@@ -867,6 +869,15 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
         const previousIsolatedField = liveRootMessage.TavernDB_ACU_IsolatedData;
         const hadIdentityField = Object.prototype.hasOwnProperty.call(liveRootMessage, 'TavernDB_ACU_Identity');
         const previousIdentityField = liveRootMessage.TavernDB_ACU_Identity;
+        const session = options.manualRefillSession;
+        if (session) {
+          if (getManualRefillChatFingerprint_ACU(chat, session.rangeEnd) !== session.chatFingerprint) {
+            throw new Error('跨存档点重填期间聊天内容已变化。');
+          }
+          originalTagData.manualRefillSessionV1 = {
+            ...session, dataFingerprint: getManualRefillDataFingerprint_ACU(candidateHeadData!, session.sheetKeys),
+          };
+        }
         try {
           liveRootMessage.TavernDB_ACU_IsolatedData = {
             ...(readIsolatedDataContainer_ACU(liveRootMessage) || {}),

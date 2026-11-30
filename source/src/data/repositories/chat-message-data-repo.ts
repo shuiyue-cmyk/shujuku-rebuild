@@ -619,6 +619,32 @@ function purgeOrphanSummaryVectorDeltasV2_ACU(frame: any): boolean {
     return changed;
 }
 
+export function isEmptyV2StorageFrameShell_ACU(frame: unknown): boolean {
+    if (!isObjectRecord_ACU(frame) || frame.version !== 2
+        || !Array.isArray(frame.logEntries) || frame.logEntries.length !== 0) return false;
+    return Object.entries(frame).every(([key, value]) => {
+        if (key === 'version' || key === 'logEntries') return true;
+        if (key === 'headRevision') return value === undefined || value === null || value === '';
+        if (key === 'perSheetCheckpoints') return value === undefined
+            || (isObjectRecord_ACU(value) && Object.keys(value).length === 0);
+        if (key === 'checkpoint' || key === 'manualRefillProgress' || key === 'summaryVectorIndexFrame' || key === 'event') {
+            return value === undefined;
+        }
+        return false;
+    });
+}
+
+function pruneEmptyV2StorageFrame_ACU(isolated: Record<string, any>, tagKey: string): void {
+    const tag = isolated[tagKey];
+    if (!isEmptyV2StorageFrameShell_ACU(tag.storageFrame)) return;
+    delete tag.storageFrame;
+    if (tag._acu_storage_version === 2) delete tag._acu_storage_version;
+    if (Object.entries(tag).every(([key, value]) => {
+        if (key === 'independentData') return isObjectRecord_ACU(value) && Object.keys(value).length === 0;
+        return (key === 'modifiedKeys' || key === 'updateGroupKeys') && Array.isArray(value) && value.length === 0;
+    })) delete isolated[tagKey];
+}
+
 function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>, knownSqlTableNames?: Iterable<string>): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
     let changed = false;
@@ -632,11 +658,13 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
     if (isObjectRecord_ACU(checkpoint)) {
         const isImportCheckpoint = (checkpoint as any).reason === 'import';
         if (!isImportCheckpoint) {
-            if (deleteSheetKeysFromRecord_ACU(checkpoint.data, sheetKeys)) changed = true;
+            const checkpointDataChanged = deleteSheetKeysFromRecord_ACU(checkpoint.data, sheetKeys);
+            if (checkpointDataChanged) changed = true;
             if (deleteSheetKeysFromRecord_ACU(checkpoint.scheduleSummary, sheetKeys)) changed = true;
             if (purgeEventSheetKeysV2_ACU(checkpoint.event, sheetKeys)) changed = true;
             if (purgeManualRefillProgressV2_ACU(checkpoint.manualRefillProgress, sheetKeys)) changed = true;
-            if (!hasSheetKeyInRecord_ACU(checkpoint.data) && checkpoint.manualRefillProgress === undefined) {
+            // 仅移除因本次删除而变空的根。已有的空根或仍承载进度的根可能是合法基线。
+            if (checkpointDataChanged && !hasSheetKeyInRecord_ACU(checkpoint.data) && checkpoint.manualRefillProgress === undefined) {
                 delete frame.checkpoint;
                 changed = true;
                 if (purgeSummaryVectorCheckpointWithoutTableCheckpointV2_ACU(frame)) changed = true;
@@ -858,9 +886,15 @@ export function purgeSheetKeysFromMessageForIsolation_ACU(
     if (purgeSpv79TransitionCheckpointSheetKeys_ACU(tagData, sheetKeySet)) {
         msgChanged = true;
     }
-    if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames)) msgChanged = true;
+    if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownSqlTableNames)) {
+        pruneEmptyV2StorageFrame_ACU(nextIsolated, tagKey);
+        msgChanged = true;
+    }
 
-    if (msgChanged) msg.TavernDB_ACU_IsolatedData = nextIsolated;
+    if (msgChanged) {
+        if (Object.keys(nextIsolated).length) msg.TavernDB_ACU_IsolatedData = nextIsolated;
+        else delete msg.TavernDB_ACU_IsolatedData;
+    }
     return msgChanged;
 }
 
@@ -1096,10 +1130,14 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
             if (purgeSpv79TransitionCheckpointSheetKeys_ACU(tagData, sheetKeySet)) {
                 msgChanged = true;
             }
-            if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet)) msgChanged = true;
+            if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet)) {
+                pruneEmptyV2StorageFrame_ACU(nextIsolated, tagKey);
+                msgChanged = true;
+            }
         });
         if (msgChanged) {
-            msg.TavernDB_ACU_IsolatedData = nextIsolated;
+            if (Object.keys(nextIsolated).length) msg.TavernDB_ACU_IsolatedData = nextIsolated;
+            else delete msg.TavernDB_ACU_IsolatedData;
         }
     }
 

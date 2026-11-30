@@ -17,6 +17,7 @@ import {
 } from '../../service/settings/settings-readers';
 import { getSortedSheetKeys_ACU } from '../../service/template/chat-scope';
 import { collectV2CheckpointFloorsFromChat_ACU } from '../../service/table/table-history';
+import { readManualRefillSession_ACU } from '../../service/table/manual-refill-session';
 import {
   orchestrateManualCatchUp_ACU,
   orchestrateManualUpdate_ACU,
@@ -97,6 +98,8 @@ export interface ManualUpdateState {
   selectAllManualTables: () => void;
   selectNoManualTables: () => void;
   runManualUpdate: () => Promise<void>;
+  runManualRefillResume: () => Promise<void>;
+  manualRefillResumeLabel: ComputedRef<string>;
   runManualCatchUp: () => Promise<void>;
 }
 
@@ -404,6 +407,22 @@ export function useManualUpdate(): ManualUpdateState {
     }
   });
 
+  const resumableRefill = computed(() => {
+    void refreshTick.value;
+    const session = readManualRefillSession_ACU(
+      getChatArray_ACU(), String(currentChatFileIdentifier_ACU || 'current-chat'), getCurrentIsolationKey_ACU(),
+    );
+    return session && !session.complete ? session : null;
+  });
+
+  const manualRefillResumeLabel = computed(() => {
+    const session = resumableRefill.value;
+    if (!session) return '';
+    const remaining = session.sheetKeys.filter(key =>
+      (session.completedThroughBySheet[key] ?? -1) < session.rangeEnd);
+    return remaining.length ? `有未完成的重填，剩余批次涉及 ${remaining.length} 张表。` : '重填批次已保存，还需完成最终存档。';
+  });
+
   function refresh(): void {
     selectedManualTableKeys.value = resolveManualSelection(runtimeExecutionSheetKeys());
     manualContextDepth.value = resolveManualContextDepth();
@@ -441,13 +460,26 @@ export function useManualUpdate(): ManualUpdateState {
     setManualSelectedKeys([]);
   }
 
-  async function runManualUpdate(): Promise<void> {
+  async function runManualRefillResume(): Promise<void> {
+    const session = resumableRefill.value;
+    if (!session) return;
+    await runManualUpdate(session.runId);
+  }
+
+  async function runManualUpdate(resumeRunId?: string): Promise<void> {
     if (manualUpdateBusy.value || catchUpBusy.value) return;
-    if (!selectedManualTableKeys.value.length) {
+    const resumeSession = resumeRunId ? resumableRefill.value : null;
+    if (resumeRunId && resumeSession?.runId !== resumeRunId) return;
+    // 空选择优先于 runtime 状态判断：保持原有提示，避免误报“运行时未就绪”。
+    if (!resumeSession && !selectedManualTableKeys.value.length) {
       toast.warning('未选择需要手动填表的表格。');
       return;
     }
-    const requestedTargetKeys = selectedManualTableKeys.value.slice();
+    // 执行边界校验（确认前）：selected keys 必须仍是当前 runtime 真实表。
+    // 展示层可回退模板，但破坏性重填绝不允许把模板表当作执行目标；
+    // 也防止任何外部直接写 Ref 绕过 setter 隔离后仍被这里放行。
+    // 在弹确认框前建立不可变快照：确认文案与最终执行目标必须来自同一快照。
+    const requestedTargetKeys = (resumeSession?.sheetKeys ?? selectedManualTableKeys.value).slice();
     const snapshotContext = currentManualExecutionContext_ACU();
     const snapshotRuntimeKeys = runtimeExecutionSheetKeys();
     const runtimeKeys = new Set(snapshotRuntimeKeys);
@@ -460,21 +492,25 @@ export function useManualUpdate(): ManualUpdateState {
     manualUpdateBusy.value = true;
     let runStarted = false;
     try {
-      const injectionTargetLabel = await describeInjectionTargetForConfirm();
-      if (currentManualExecutionContext_ACU().key !== snapshotContext.key) {
-        toast.warning('聊天已切换，已取消本次手动填表，请重新确认目标。');
-        return;
+      if (!resumeSession) {
+        const injectionTargetLabel = await describeInjectionTargetForConfirm();
+        if (currentManualExecutionContext_ACU().key !== snapshotContext.key) {
+          toast.warning('聊天已切换，已取消本次手动填表，请重新确认目标。');
+          return;
+        }
+        const confirmed = await dialogStore.confirm({
+          title: '执行手动填表',
+          message: `即将执行手动填表。\n\n完整存档位置：${checkpointFloorsLabel.value}\n本次重填范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n世界书注入目标：${injectionTargetLabel}（填表结果会写入该世界书的 TavernDB 条目）\n\n高风险操作：系统会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后写入新的单表 checkpoint。\n如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n\n范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或中途终止时：本次只要提交过任何批次（含只落了进度、未写入数据的批次）就不会回滚——已清理的旧数据不会恢复，运行时会按聊天记录中的已提交结果重新对齐；只有本次一个批次都没提交时，才会自动回滚清理并恢复被删除的旧数据。`,
+          dangerMessage: checkpointRiskMessage.value || undefined,
+          confirmLabel: '确认并继续',
+          cancelLabel: '取消',
+          confirmVariant: 'danger',
+        });
+        if (!confirmed) return;
       }
-      const confirmed = await dialogStore.confirm({
-        title: '执行手动填表',
-        message: `即将执行手动填表。\n\n完整存档位置：${checkpointFloorsLabel.value}\n本次重填范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n世界书注入目标：${injectionTargetLabel}（填表结果会写入该世界书的 TavernDB 条目）\n\n高风险操作：系统会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后写入新的单表 checkpoint。\n如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n\n范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或中途终止时：本次只要提交过任何批次（含只落了进度、未写入数据的批次）就不会回滚——已清理的旧数据不会恢复，运行时会按聊天记录中的已提交结果重新对齐；只有本次一个批次都没提交时，才会自动回滚清理并恢复被删除的旧数据。`,
-        dangerMessage: checkpointRiskMessage.value || undefined,
-        confirmLabel: '确认并继续',
-        cancelLabel: '取消',
-        confirmVariant: 'danger',
-      });
-      if (!confirmed) return;
-      const clearBeforeUpdate = true;
+      // 确认后 TOCTOU 复检：确认期间 runtime 可能被 purge/表删除/新增表改变。
+      // 若当前 runtime 表集合与确认前快照不一致，或目标已失效，必须 fail-closed 阻断，
+      // 不得静默缩减/替换执行目标后继续破坏性重填。
       if (!runtimeTargetsStillMatch(snapshotRuntimeKeys, requestedTargetKeys, snapshotContext)) {
         const message = currentManualExecutionContext_ACU().key !== snapshotContext.key
           ? '聊天已切换，已取消本次手动填表，请重新确认目标。'
@@ -487,9 +523,9 @@ export function useManualUpdate(): ManualUpdateState {
       progressToastId = null;
       abortRequested = false;
       _set_wasStoppedByUser_ACU(false);
-      notifyProgress('手动填表开始。');
+      notifyProgress(resumeSession ? '继续上次重填。' : '手动填表开始。');
       runStarted = true;
-      const extra = manualExtraHint.value.trim();
+      const extra = resumeSession ? '' : manualExtraHint.value.trim();
       if (extra) _set_manualExtraHint_ACU(`以下为用户的额外填表要求,请严格遵守:\n${extra}`);
       const handleProgress = (event: CardUpdateProgressEvent) => {
         if (!abortRequested) notifyProgress(progressLabel(event));
@@ -503,7 +539,8 @@ export function useManualUpdate(): ManualUpdateState {
           targetManualTableKeys,
           async () => { await refreshMergedDataAndNotify_ACU(); },
           {
-            clearBeforeUpdate,
+            clearBeforeUpdate: true,
+            ...(resumeRunId ? { resumeRunId } : {}),
             onProgress: handleProgress,
             executionSnapshot: {
               sheetKeys: snapshotRuntimeKeys,
@@ -694,7 +731,9 @@ export function useManualUpdate(): ManualUpdateState {
     setManualSelectedKeys,
     selectAllManualTables,
     selectNoManualTables,
-    runManualUpdate,
+    runManualUpdate: () => runManualUpdate(),
+    runManualRefillResume,
+    manualRefillResumeLabel,
     runManualCatchUp,
   };
 }

@@ -19,7 +19,7 @@ import { collectMvuUpdateBlockRanges_ACU, stripMvuUpdateBlocks_ACU } from '../..
 import { getLastOptimizationBase_ACU, setLastOptimizationBase_ACU } from '../optimization/content-optimization';
 import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { sanitizeSheetForStorage_ACU } from '../template/chat-scope';
-import { collectSheetIdentityAliasesForPurge_ACU, ensureWritableIsolatedDataContainer_ACU, isLegacyMatchForIsolation_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
+import { collectSheetIdentityAliasesForPurge_ACU, ensureWritableIsolatedDataContainer_ACU, isEmptyV2StorageFrameShell_ACU, isLegacyMatchForIsolation_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { MAX_CHECKPOINT_RISK_DETAILS_ACU } from '../../data/repositories/target-keys-diagnostics';
 import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU } from '../../data/storage/chat-history';
 import { peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
@@ -40,6 +40,7 @@ import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_AC
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { findLatestTransitionCheckpoint_ACU } from '../table/compat-transition-checkpoint';
 import { hasActiveProvisionalBridgeAnywhere_ACU, recoverProvisionalBridgeSession_ACU } from '../table/manual-catch-up-provisional-bridge';
+import { getManualRefillChatFingerprint_ACU, type ManualRefillSession_ACU } from '../table/manual-refill-session';
 import type { TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../table/storage-frame-v2-types';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
@@ -102,6 +103,8 @@ export interface ManualRefillSheetSnapshotCommitOptions_ACU {
     targetMessageIndices: number[];
     targetSheetKeys: string[];
     snapshotData: Record<string, any>;
+    manualRefillSession?: ManualRefillSession_ACU;
+    /** 仅供已有正式根的调用方显式指定；缺根 fallback 不依赖它。 */
     targetMessageIndex?: number;
     templateData?: Record<string, any>;
 }
@@ -142,6 +145,8 @@ function buildMessageIdentityFingerprint_ACU(msg: any): string {
 }
 
 export interface ClearManualRefillSheetDataInRangeOptions_ACU {
+    manualRefillSession?: ManualRefillSession_ACU;
+    /** 发起重填时的聊天身份；不给则取进入清理时的当前聊天。 */
     chatKey?: string;
     onRollbackSnapshot?: (handle: ManualRefillRangeRollbackHandle_ACU) => void;
     deferExternalVectorCleanup?: (manifests: any[]) => void;
@@ -2101,7 +2106,7 @@ function resolveManualRefillReplayAnchor_ACU(chat: any[], isolationKey: string, 
         if (!message || message.is_user) continue;
         const frame = getV2FrameForIsolation_ACU(message, isolationKey);
         if (!frame) continue;
-        if (earliestV2FrameIndex < 0) earliestV2FrameIndex = index;
+        if (earliestV2FrameIndex < 0 && !isEmptyV2StorageFrameShell_ACU(frame)) earliestV2FrameIndex = index;
         if (frame.checkpoint?.kind === 'full') fullCheckpointIndices.push(index);
     }
 
@@ -2357,6 +2362,9 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
                 };
             }
             finalFrame.perSheetCheckpoints = perSheetCheckpoints;
+            if (options.manualRefillSession) {
+                finalContainer[options.isolationKey].manualRefillSessionV1 = options.manualRefillSession;
+            }
             writeMessageIdentity_ACU(rootMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
             writeMessageIdentity_ACU(finalMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
 
@@ -2373,8 +2381,10 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
                     throw new Error(`手动重填最终快照提交失败：候选回放后的目标表 ${sheetKey} 与最终快照不一致。`);
                 }
             }
-            if (!chatUnchanged()) {
-                throw new Error('手动重填最终快照提交失败：提交期间聊天被改动（删楼或切换聊天），已放弃写入。');
+            if (!chatUnchanged() || (options.manualRefillSession && getManualRefillChatFingerprint_ACU(
+                chat, options.manualRefillSession.rangeEnd,
+            ) !== options.manualRefillSession.chatFingerprint)) {
+                throw new Error('手动重填最终快照提交失败：提交期间聊天被改动，已放弃写入。');
             }
             snapshotIndices.forEach(index => applyCandidateMessageFields_ACU(chat[index], candidateChat[index]));
             await saveChatToHostStrict_ACU();
@@ -2537,7 +2547,18 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
             }
         }
 
-        if (clearedCount > 0) {
+        const session = options.manualRefillSession;
+        if (session) {
+            const end = session.rangeEnd;
+            if (session.chatKey !== chatKey || session.isolationKey !== isolationKey || !normalizedIndices.includes(end)
+                || getManualRefillChatFingerprint_ACU(chat, end) !== session.chatFingerprint) {
+                throw new Error('聊天内容已变化，已取消本次重填。');
+            }
+            const container = ensureWritableIsolatedDataContainer_ACU(candidateChat[end]);
+            container[isolationKey] = { ...container[isolationKey], manualRefillSessionV1: session };
+        }
+        if (clearedCount > 0 || session) {
+            // 清理和续跑记录须同时落盘。宿主保存失败时恢复原消息字段。
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
             await saveChatToHostStrict_ACU();
             if (options.deferExternalVectorCleanup) {

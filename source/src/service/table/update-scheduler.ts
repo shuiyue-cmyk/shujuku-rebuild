@@ -312,6 +312,7 @@ export async function executeAutoUpdatePlan_ACU(
                 const success = await ops.processUpdates(group.indices, 'auto_independent', {
                     targetSheetKeys: group.sheetKeys,
                     batchSize: group.batchSize,
+                    planOwnsHistoryCleanup: true,
                     requestOptions: null
                 });
 
