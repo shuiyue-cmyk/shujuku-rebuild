@@ -3,6 +3,7 @@ import {
   CLIENT_HEADER_PRESETS_ACU,
   applyClientHeaderPreset_ACU,
   matchClientHeaderPreset_ACU,
+  stripManagedClientHeaders_ACU,
 } from '../../../src/presentation-v2/composables/client-header-presets';
 
 const claudePreset = CLIENT_HEADER_PRESETS_ACU.find((p) => p.id === 'claude-code')!;
@@ -19,7 +20,7 @@ describe('client-header-presets · 客户端伪装头预设', () => {
     expect(lines).toContain('Authorization: Bearer sk-xxx');
     expect(lines).toContain('X-Custom: keep-me');
     expect(lines.filter((l) => /^user-agent:/i.test(l)).length).toBe(1);
-    expect(lines.find((l) => /^user-agent:/i.test(l))).toBe('User-Agent: claude-cli/2.1.283 (external, cli)');
+    expect(lines.find((l) => /^user-agent:/i.test(l))).toMatch(/^User-Agent: claude-cli\/\d+\.\d+\.\d+ \(external, cli\)$/);
     expect(lines.filter((l) => /^x-app:/i.test(l)).length).toBe(1);
   });
 
@@ -32,13 +33,7 @@ describe('client-header-presets · 客户端伪装头预设', () => {
   it('切换预设：旧预设的独有受管键被清除，不留残留', () => {
     const withZcode = applyClientHeaderPreset_ACU('', zcodePreset);
     const switched = applyClientHeaderPreset_ACU(withZcode, claudePreset);
-    // zcode 独有的 HTTP-Referer/X-Title 属受管键，切到 claude 时被移除
-    expect(switched).not.toContain('HTTP-Referer');
-    expect(switched).not.toContain('X-Title');
-    expect(switched).toContain('x-app: cli');
-    const uaLines = switched.split('\n').filter((l) => /^user-agent:/i.test(l));
-    expect(uaLines.length).toBe(1);
-    expect(uaLines[0]).toBe('User-Agent: claude-cli/2.1.283 (external, cli)');
+    expect(switched.split('\n')).toEqual(claudePreset.headers);
   });
 
   it('matchClientHeaderPreset：键+值双匹配，值不同不回显', () => {
@@ -57,10 +52,17 @@ describe('client-header-presets · 客户端伪装头预设', () => {
     const withOpenCode = applyClientHeaderPreset_ACU('', opencodePreset);
     expect(matchClientHeaderPreset_ACU(withOpenCode)).toBe('opencode');
   });
+
+  it('重新选择已保存的旧版预设时，只刷新客户端身份键', () => {
+    const saved = 'Authorization: Bearer sk-xxx\nX-Custom: keep-me\nx-app: cli\nUser-Agent: claude-cli/2.1.283 (external, cli)';
+    const refreshed = applyClientHeaderPreset_ACU(saved, claudePreset);
+    expect(refreshed).not.toContain('2.1.283');
+    expect(matchClientHeaderPreset_ACU(refreshed)).toBe('claude-code');
+    expect(stripManagedClientHeaders_ACU(refreshed)).toBe('Authorization: Bearer sk-xxx\nX-Custom: keep-me');
+  });
 });
 
-// 版本刷新与新预设判别：查证于 2026-09-27，证据见数据文件头注释
-describe('client-header-presets · 版本刷新与新预设（2026-09-27 查证）', () => {
+describe('client-header-presets · 版本刷新与预设回显', () => {
 
   it('被刷新的旧版本串不再残留于任何预设', () => {
     const stale = ['2.1.207', 'ZCode/3.7.7', 'codex_cli_rs/0.46.0', 'GeminiCLI/v0.8.1',
@@ -70,15 +72,15 @@ describe('client-header-presets · 版本刷新与新预设（2026-09-27 查证�
     for (const s of stale) expect(all).not.toContain(s);
   });
 
-  const newPresetHeaders: Record<string, string[]> = {
-    'cline': ['HTTP-Referer: https://cline.bot', 'X-Title: Cline', 'User-Agent: Cline/3.0.65'],
+  const expectedPresetHeaders: Record<string, string[]> = {
+    'cline': ['HTTP-Referer: https://cline.bot', 'X-Title: Cline', 'User-Agent: Cline/3.0.76'],
     'iflow': ['User-Agent: iFlowCLI/0.5.19 (win32; x64)'],
     'cherry-studio': ['HTTP-Referer: https://cherry-ai.com', 'X-Title: Cherry Studio'],
-    'lobehub': ['HTTP-Referer: https://lobehub.com', 'X-Title: LobeHub'],
+    'lobehub': ['HTTP-Referer: https://lobehub.com', 'X-OpenRouter-Title: LobeHub'],
   };
 
-  it('新增预设存在、头与查证值一致、应用→回显闭环成立', () => {
-    for (const [id, headers] of Object.entries(newPresetHeaders)) {
+  it('预设头与查证值一致且可回显', () => {
+    for (const [id, headers] of Object.entries(expectedPresetHeaders)) {
       const preset = CLIENT_HEADER_PRESETS_ACU.find((p) => p.id === id);
       expect(preset, id).toBeDefined();
       expect(preset!.headers, id).toEqual(headers);
@@ -87,14 +89,33 @@ describe('client-header-presets · 版本刷新与新预设（2026-09-27 查证�
     }
   });
 
-  it('新预设受管键被切换统一接管：切到 Claude Code 后无残留', () => {
-    const clinePreset = CLIENT_HEADER_PRESETS_ACU.find((p) => p.id === 'cline')!;
-    const switched = applyClientHeaderPreset_ACU(applyClientHeaderPreset_ACU('', clinePreset), claudePreset);
-    expect(switched).toBe('x-app: cli\nUser-Agent: claude-cli/2.1.283 (external, cli)');
+  it('切换后清除原预设专用的标题键', () => {
+    const lobeHubPreset = CLIENT_HEADER_PRESETS_ACU.find((p) => p.id === 'lobehub')!;
+    const switched = applyClientHeaderPreset_ACU(applyClientHeaderPreset_ACU('', lobeHubPreset), claudePreset);
+    expect(switched.split('\n')).toEqual(claudePreset.headers);
   });
 
   it('预设 id 全局唯一', () => {
     const ids = CLIENT_HEADER_PRESETS_ACU.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe('client-header-presets · 新增开源客户端', () => {
+  it.each([
+    ['goose', ['HTTP-Referer: https://goose-docs.ai', 'X-Title: goose']],
+    ['continue', ['HTTP-Referer: https://www.continue.dev/', 'X-OpenRouter-Title: Continue']],
+    ['librechat', ['HTTP-Referer: https://librechat.ai', 'X-Title: LibreChat', 'X-OpenRouter-Title: LibreChat']],
+    ['hermes-agent', ['HTTP-Referer: https://hermes-agent.nousresearch.com', 'X-Title: Hermes Agent']],
+  ])('%s 可应用、回显、切换及清除', (id, headers) => {
+    const preset = CLIENT_HEADER_PRESETS_ACU.find((p) => p.id === id);
+    expect(preset).toBeDefined();
+    expect(preset!.headers).toEqual(headers);
+    const custom = 'Authorization: Bearer sk-xxx\nX-Custom: keep-me';
+    const applied = applyClientHeaderPreset_ACU(applyClientHeaderPreset_ACU(custom, zcodePreset), preset!);
+    expect(applied).toBe([custom, ...headers].join('\n'));
+    expect(matchClientHeaderPreset_ACU(applied)).toBe(id);
+    expect(applyClientHeaderPreset_ACU(applied, claudePreset)).toBe([custom, ...claudePreset.headers].join('\n'));
+    expect(stripManagedClientHeaders_ACU(applied)).toBe(custom);
   });
 });

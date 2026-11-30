@@ -1,38 +1,17 @@
-// presentation-v2/composables/client-header-presets.ts — API 预设「客户端伪装」可选预设
-// 把常见模型 CLI/GUI 客户端的身份请求头（User-Agent / HTTP-Referer / X-Title / x-app /
-// originator 等）做成可选预设。受管身份键由预设统一接管：应用预设时先移除全部受管键
-// 旧行再追加新预设行（切换不残留）；无关行（如 Authorization）原样保留。
-
 export interface ClientHeaderPreset_ACU {
   id: string;
   label: string;
-  /** 该客户端的身份头键值对（版本号字段随客户端更新，取当前常见值） */
   headers: string[];
 }
 
-/**
- * 客户端身份头预设清单（键值对经源码/文档查证；版本号随上游更新会过期，
- * 仅作为「像该客户端」的伪装基线，用户可在文本框中手动改版本号）。
- * 查证结论（2026-08-26 建档；2026-09-27 全量刷新）：
- * - 版本号取 npm/GitHub/官网 changelog 的当前 latest；UA 模板以客户端发行包源码 grep 为准。
- * - 本轮模板级修正：Gemini CLI 现行 UA 为 `GeminiCLI/<ver>/<model> (<platform>; <arch>; <surface>)`
- *   （发行包与官方遥测文档实证，旧「v 前缀/windows/cli」形态作废）；Qwen Code 为
- *   `QwenCode/<ver> (<platform>; <arch>)` 无 v 前缀（发行包模板实证，旧 v3.1.0 系错误资料）。
- * - 新增：Cline/iFlow CLI/Cherry Studio/LobeHub（发行包或仓库源码头实证）。
- * - 未实证：Trae 闭源不收录。MiMo Code 现行模板源码实证为 `mimocode/<channel>/<ver>/<client>`
- *   （channel=latest 为正式 npm 渠道，旧「stable/1.0.0」系建档期错误；referer/X-Title 亦源码核对）；
- *   DeepSeek Harness UA=`product/version (+url)`、版本取包自身 package.json（源码 attribution.ts 实证；
- *   0.1.7-rc.2 为仓库现行 tag，npm 挂 next 预发布渠道）。
- *   OpenCode/Kilo Code/OpenDesign 预设头不含版本字段，不涉及刷新。
- *   注：Gemini UA 的 gemini-pro 为遥测文档示例模型段，真实值随所配模型变化。
- */
+// 2026-12-01 核对。版本优先取官方默认发行渠道，身份键值以对应源码或发行包为准。
 export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
   {
     id: 'claude-code',
     label: 'Claude Code CLI',
     headers: [
       'x-app: cli',
-      'User-Agent: claude-cli/2.1.283 (external, cli)',
+      'User-Agent: claude-cli/2.1.332 (external, cli)',
     ],
   },
   {
@@ -41,7 +20,7 @@ export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
     headers: [
       'HTTP-Referer: https://zcode.z.ai/',
       'X-Title: Z Code@electron',
-      'User-Agent: ZCode/3.14.3',
+      'User-Agent: ZCode/4.0.0',
     ],
   },
   {
@@ -49,21 +28,22 @@ export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
     label: 'OpenAI Codex CLI',
     headers: [
       'originator: codex_cli_rs',
-      'User-Agent: codex_cli_rs/0.157.1 (Windows 10.0; x86_64) WindowsTerminal',
+      'User-Agent: codex_cli_rs/0.172.0 (Windows 10.0; x86_64) WindowsTerminal',
     ],
   },
   {
     id: 'gemini-cli',
     label: 'Gemini CLI',
     headers: [
-      'User-Agent: GeminiCLI/0.61.0/gemini-pro (win32; x64; terminal)',
+      // 上游标识包含所选模型，这里用默认 Pro 模型作为示例。
+      'User-Agent: GeminiCLI/0.71.1/gemini-2.5-pro (win32; x64; terminal)',
     ],
   },
   {
     id: 'qwen-code',
     label: 'Qwen Code',
     headers: [
-      'User-Agent: QwenCode/0.24.6 (win32; x64)',
+      'User-Agent: QwenCode/0.29.1 (win32; x64)',
     ],
   },
   {
@@ -95,14 +75,14 @@ export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
     id: 'grok-build',
     label: 'Grok Build',
     headers: [
-      'User-Agent: grok-shell/1.0.41 (windows; x86_64)',
+      'User-Agent: grok-shell/1.0.92 (windows; x86_64)',
     ],
   },
   {
     id: 'mimo-code',
     label: 'MiMo Code',
     headers: [
-      'User-Agent: mimocode/latest/0.1.15/cli',
+      'User-Agent: mimocode/latest/0.1.18/cli',
       'HTTP-Referer: https://mimo.xiaomi.com/coder/',
       'X-Title: mimocode',
     ],
@@ -111,14 +91,14 @@ export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
     id: 'deepseek-harness',
     label: 'DeepSeek Harness',
     headers: [
-      'User-Agent: deepseek-harness/0.1.7-rc.2 (+https://github.com/deepseek-ai/deepseek-harness)',
+      'User-Agent: deepseek-harness/0.2.2-rc.5 (+https://github.com/deepseek-ai/deepseek-harness)',
     ],
   },
   {
     id: 'openclaw',
     label: 'OpenClaw',
     headers: [
-      'User-Agent: openclaw/2026.9.6',
+      'User-Agent: openclaw/2026.11.12',
       'HTTP-Referer: https://openclaw.ai',
       'X-OpenRouter-Title: OpenClaw',
     ],
@@ -136,7 +116,7 @@ export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
     headers: [
       'HTTP-Referer: https://cline.bot',
       'X-Title: Cline',
-      'User-Agent: Cline/3.0.65',
+      'User-Agent: Cline/3.0.76',
     ],
   },
   {
@@ -159,7 +139,40 @@ export const CLIENT_HEADER_PRESETS_ACU: ClientHeaderPreset_ACU[] = [
     label: 'LobeHub',
     headers: [
       'HTTP-Referer: https://lobehub.com',
-      'X-Title: LobeHub',
+      'X-OpenRouter-Title: LobeHub',
+    ],
+  },
+  {
+    id: 'goose',
+    label: 'Goose',
+    headers: [
+      'HTTP-Referer: https://goose-docs.ai',
+      'X-Title: goose',
+    ],
+  },
+  {
+    id: 'continue',
+    label: 'Continue',
+    headers: [
+      'HTTP-Referer: https://www.continue.dev/',
+      'X-OpenRouter-Title: Continue',
+    ],
+  },
+  {
+    id: 'librechat',
+    label: 'LibreChat',
+    headers: [
+      'HTTP-Referer: https://librechat.ai',
+      'X-Title: LibreChat',
+      'X-OpenRouter-Title: LibreChat',
+    ],
+  },
+  {
+    id: 'hermes-agent',
+    label: 'Hermes Agent',
+    headers: [
+      'HTTP-Referer: https://hermes-agent.nousresearch.com',
+      'X-Title: Hermes Agent',
     ],
   },
 ];
