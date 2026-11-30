@@ -924,6 +924,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     }
 
     const storageMode = getCurrentStorageMode();
+    // 删除确认绑定当时的目标模板和聊天表格基线。冲突重试也只接受原确认的那份状态。
     const describeDestructiveChange = () => JSON.stringify([
         targetChatIdentity, isolationKey, baseRevision, storageMode, effectiveDataMode, conflictPolicy,
         hardDeleteMissingSheets, snapshot.templateStr,

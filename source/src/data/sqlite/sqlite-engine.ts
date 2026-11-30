@@ -45,6 +45,7 @@ export class SqliteRuntimeUnavailableError_ACU extends Error {
   }
 }
 
+// 数据库实例隔离存放数据，SQLite 运行时可以共用，避免每次回放都解码和初始化引擎。
 let sharedSqlJsRuntime_ACU: SqlJsStatic | null = null;
 let sharedSqlJsInitPromise_ACU: Promise<SqlJsStatic> | null = null;
 

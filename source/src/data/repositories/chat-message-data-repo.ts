@@ -974,6 +974,7 @@ export function readIsolatedDataContainer_ACU(msg: any): IsolatedDataContainer_A
     return parseIsolatedDataField(msg);
 }
 
+// 旧楼层的隔离数据可能以字符串存放。写入时须完整保留其他隔离槽，遇到损坏原串应停止。
 export function ensureWritableIsolatedDataContainer_ACU(msg: any): IsolatedDataContainer_ACU {
     const raw = msg?.TavernDB_ACU_IsolatedData;
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {

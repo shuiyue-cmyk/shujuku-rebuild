@@ -17,6 +17,7 @@ export const SQL_WASM_IMPORT_ID =
     ? 'sql.js/dist/sql-wasm.js'
     : 'sql.js/dist/sql-asm-memory-growth.js';
 
+// 单文件分发依赖内联的 SQLite 二进制。跨站脚本入口也必须能在原地址缺少独立资源时启动。
 export const SQL_WASM_BASE64 =
   ACU_SQLITE_ENGINE === 'wasm'
     ? readFileSync(new URL('../node_modules/sql.js/dist/sql-wasm.wasm', import.meta.url), 'base64')

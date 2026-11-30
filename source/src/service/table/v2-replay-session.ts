@@ -1,5 +1,6 @@
 import type { TableReplayBaseKindV2_ACU, TableReplayCompatibilityRepairV2_ACU, TableReplayResultV2_ACU } from './storage-frame-v2-replay';
 
+// 复用证据只活在本轮流程内。聊天数组可原地变化，读取时须同时核对修订号、模板结构和回放选项。
 export interface V2ReplayEvidence_ACU {
   chatIdentity: unknown[];
   isolationKey: string;

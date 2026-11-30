@@ -4,6 +4,7 @@ import { USER_PREFILL_CONTENT_ACU } from '../../../shared/user-prefill.js';
 
 type V39AgentRole_ACU = 'main' | 'arcArchitect' | 'maintainer' | 'mainlinePlanner' | 'beatPlanner' | 'finalReviewer' | 'webResearcher' | 'instructionComposer';
 
+// 这些文本也用于识别旧版默认提示词。后续版本应另建迁移，保留本版文本的原始字节。
 const FORMAT_QUESTION_ACU = '你的具体动作与最终交付采用什么格式？请说明字段、示例和提交约束。';
 
 function identity_ACU(content: string): ContinuationPromptSegment_ACU {

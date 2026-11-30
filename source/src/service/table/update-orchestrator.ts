@@ -506,6 +506,7 @@ async function captureFillExecutionScope_ACU(
     const chatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
     const isolationKey = getCurrentIsolationKey_ACU();
     const liveChat = getChatArray_ACU() || [];
+    // 提示词和写回目标须在同一次读取中冻结。等待期间滑动回复后，重新取目标会把旧输入的结果写到新楼。
     const promptMessages = capturePromptMessageSnapshot_ACU(liveChat);
     const targetGuard = captureTableFillTargetGuard_ACU(liveChat, () => getChatArray_ACU() || []);
     let sqlApplyScope: SqlTableApplyScope_ACU | undefined;

@@ -315,6 +315,7 @@ const draftDirty = computed(() => {
   return !!store.activePreset && JSON.stringify(draft) !== draftSnapshot.value;
 });
 
+// 编辑端点会暂时沿用旧密钥。自动查询只允许发往已保存的 Go 用量地址。
 const canQueryGoUsage = computed(() => {
   const preset = store.activePreset;
   if (formMode.value !== 'edit' || !preset || preset.name !== draftOriginalName.value) return false;

@@ -1795,6 +1795,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
         manifest: finalManifest,
     };
     await putSummaryVectorHotCacheChunks_ACU({ manifest: finalManifest, chunks });
+    // 文件已上传，聊天中的索引引用随后才落盘。登记为待发布可以防止清理误删仍在提交中的文件。
     markSummaryVectorIndexSnapshotPrepared_ACU(publicationFiles);
     try {
         await registerVectorIndexFiles_ACU(publicationFiles.map((file) => ({ ...file, publicationState: 'prepared' })));

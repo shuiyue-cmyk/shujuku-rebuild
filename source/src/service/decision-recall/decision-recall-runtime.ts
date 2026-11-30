@@ -146,6 +146,7 @@ export async function runDecisionRecall_ACU(
   let worldbookContent: string;
   try {
     const scanText = [...aiFloors, options.userInput].join('\n');
+    // 宿主的世界书读取可能一直等待。终止只结束本轮的等待，迟到结果由本轮丢弃。
     worldbookContent = await runWithAbortSignal_ACU(signal, () => sources.loadWorldbookContent(scanText));
   } catch (error) {
     if (isAborted()) return { status: 'aborted' };

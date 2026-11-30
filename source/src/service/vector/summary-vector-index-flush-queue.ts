@@ -428,6 +428,7 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
         return { success: false, reason: 'summary_table_not_found_for_flush', error: message };
     }
 
+    // 领取任务与入队须共用同一把锁，避免中间插入的写入被上一轮归档吞掉。
     const claimedTask = await runSummaryVectorIndexArchiveScopeMutationExclusive_ACU(task.scopeKey, async () => {
         const current = await getSummaryVectorFlushTaskStrict_ACU(task.scopeKey);
         const currentGeneration = Math.max(0, Number(current?.generation) || 0);

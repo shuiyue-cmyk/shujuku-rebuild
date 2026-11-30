@@ -198,6 +198,7 @@ export function captureCheckpointVaultForCurrentChat_ACU(chatArg?: any[]): void 
     vault_ACU = { chatKey, entriesByIsolationKey, materialEntries, knownMessages, originalMessagePositions };
 }
 
+// 记录删楼当刻仍在的消息。之后可能已有新回复，重挂检查点时须排除这些后来追加的楼层。
 export function noteMessagesPresentAtDeletion_ACU(): void {
     if (!vault_ACU || vault_ACU.chatKey !== String(currentChatFileIdentifier_ACU || '')) return;
     const chat = getChatArray_ACU();

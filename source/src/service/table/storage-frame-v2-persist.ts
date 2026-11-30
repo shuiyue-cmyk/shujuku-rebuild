@@ -170,6 +170,7 @@ export interface CommitCurrentFloorTemplateScopeOnlyOptions_ACU {
   pristineOverride?: boolean;
 }
 
+// 宿主可能原地更换聊天数组中的消息，提交前还要复核聊天身份和首条消息。
 function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown; signal?: AbortSignal }): void {
   if (options.signal?.aborted) throw new Error('模板提交已取消。');
   const activeChat = getChatArray_ACU();
@@ -182,6 +183,7 @@ function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: {
   }
 }
 
+// 聊天级配置总是写给当前聊天。切换后须跳过原聊天配置的回滚写入。
 function templateCommitChatStillCurrent_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown }): boolean {
   try {
     assertTemplateCommitChatContext_ACU(expectedChat, { expectedChatIdentity: options.expectedChatIdentity, expectedFirstMessage: options.expectedFirstMessage });
@@ -620,6 +622,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   ));
   if (!hasLaterFrame) return null;
   try {
+    // 改写早期快照后，后续增量仍会引用原有行身份。保存前也要验证后缀能严格回放。
     const suffixReplay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
       updateRuntimeState: false,
       compatibilityMode: 'disabled',

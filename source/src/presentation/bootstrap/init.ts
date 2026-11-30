@@ -171,6 +171,7 @@ import {
   isSamePlotRuntimeScope_ACU,
 } from '../../service/runtime/plot-runtime/plot-runtime-scope';
 
+// 启动和切聊共用一条重建链。运行期间来了新请求时只补跑最新一轮，避免旧结果覆盖新聊天。
 let initChainGeneration_ACU = 0;
 let initChainRunning_ACU = false;
 let initChainPendingRerun_ACU: { generation: number; label: string; body: () => Promise<void> } | null = null;
@@ -325,6 +326,7 @@ function installSendIntentCaptureHooks_ACU() {
     doc.addEventListener('keydown', (event: KeyboardEvent) => {
       try {
         if (!isWithin(event, '#send_textarea')) return;
+        // 旧版 WebKit 的输入法上屏事件可能只提供 229，仍须排除在发送动作之外。
         if (event.isComposing || event.keyCode === 229) return;
         const key = event.key || event.code;
         if ((key === 'Enter' || key === 'NumpadEnter') && !event.shiftKey) {
@@ -428,6 +430,7 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
     if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'CHAT_CHANGED');
 
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'snapshot hydrate 后')) return;
+    // 向量缓存依赖前一步读出的聊天索引引用，提前预热可能读到上一聊天的索引。
     const vectorCacheResult = await preloadSummaryVectorIndexCacheForCurrentChat_ACU();
     logDebug_ACU(`[交火向量索引] CHAT_CHANGED 缓存预热结果：success=${vectorCacheResult.success}, skipped=${vectorCacheResult.skipped === true}, reason=${vectorCacheResult.reason || 'none'}, chunks=${vectorCacheResult.chunkCount}, indexId=${vectorCacheResult.indexId || 'none'}`);
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, '向量缓存预热后')) return;
@@ -1058,6 +1061,7 @@ export   function mainInitialize_ACU() {
                     }
                     scheduleChatMutationRefresh_ACU(evName === 'MESSAGE_DELETED' ? 'chat_modified_deleted' : 'chat_modified_swiped');
                     if (evName === 'MESSAGE_DELETED' && regenerateAwaitingDeletion_ACU) {
+                        // 宿主等删楼回调返回后才重新生成，需要在此之前撤回旧回复的表格与世界书数据。
                         regenerateAwaitingDeletion_ACU = false;
                         const startedAt = Date.now();
                         await flushChatMutationRefreshNow_ACU();

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// 此组件通过导入加载全局样式。构建器要求样式组件具备非空的脚本或模板。
 void 0;
 </script>
 
