@@ -348,7 +348,7 @@ describe('useManualUpdate destructive refill confirmation', () => {
     const { useManualUpdate, dialog, toast, orchestrateManualUpdate_ACU, __resetToastStoreForTests } = await importManualUpdate();
     const manual = useManualUpdate();
 
-    // service 层失败文案自带回滚说明（与 failManualRefillSession 同形）：UI 只展示一次（D03-05）。
+    // service 层失败文案自带回滚说明（与 failManualRefillSession 同形）：UI 只展示一次。
     orchestrateManualUpdate_ACU.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。（本次未写入任何数据，已回滚清理）', rolledBackCleanup: true });
     const rolledBackRun = manual.runManualUpdate();
     await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');

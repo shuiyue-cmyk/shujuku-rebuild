@@ -106,7 +106,7 @@ import {
     
     // 获取原始内容
     const originalContent = getOriginalContent_ACU(messageIndex) || message.mes;
-    // R9-01：AI 在途与对话框打开期间楼层可能被滑动、删除或切聊天；应用前按此快照复核。
+    // AI 在途与对话框打开期间楼层可能被滑动、删除或切聊天；应用前按此快照复核。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
     
     if (!originalContent) {
@@ -226,7 +226,7 @@ import {
     });
   }
   
-  /** 写回被拒或失败时的提示：楼层已变化与写入出错分开说明（R9-01）。 */
+  /** 写回被拒或失败时的提示：楼层已变化与写入出错分开说明。 */
   function reportOptimizationWriteBackFailure_ACU(writeTarget: ChatMessageWriteTarget_ACU | null) {
     if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) {
       showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
@@ -355,7 +355,7 @@ import {
       return true;
     }
     
-    // R9-01：AI 在途期间楼层可能被滑动、删除或切聊天；写回前按此快照复核，不按下标盲写。
+    // AI 在途期间楼层可能被滑动、删除或切聊天；写回前按此快照复核，不按下标盲写。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
 
     // [新增] 获取用户消息（用于$8占位符）
@@ -550,7 +550,7 @@ import {
    * @param {string} content - 原始内容
    * @param {string} userMessage - 用户消息
    * @param {number} totalLoops - 总循环次数
-   * @param writeTarget - 读取正文时的楼层快照，写回前复核（R9-01）
+   * @param writeTarget - 读取正文时的楼层快照，写回前复核
    * @param {number} currentLoop - 当前循环次数（内部使用）
    * @param {string} currentContent - 当前内容（内部使用）
    * @param {Array} totalOptimizations - 累计优化项（内部使用）
@@ -560,7 +560,7 @@ import {
     // 使用传入的当前内容，或者原始内容
     let workingContent = currentContent !== null ? currentContent : content;
 
-    // R9-08：前几轮「应用并继续」只把结果交给下一轮，不写回。后续轮次失败、无需优化或跳过时，
+    // 前几轮「应用并继续」只把结果交给下一轮，不写回。后续轮次失败、无需优化或跳过时，
     // 要写回已确认的内容，否则用户确认过的修改会丢失，界面却报成功。填表由调度层在整个流程结束后触发。
     const finishWithConfirmedContent = async (confirmedContent: string, confirmedOptimizations: any[]): Promise<boolean> => {
       if (confirmedOptimizations.length > 0 && confirmedContent !== content) {

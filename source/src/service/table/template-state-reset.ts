@@ -148,7 +148,7 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
             delete isolated[isolationKey];
             if (Object.keys(isolated).length === 0) delete message.TavernDB_ACU_IsolatedData;
           } else if (typeof isolated === 'string') {
-            // G14-04 同源加固：遗留字符串形态容器同样要清掉当前隔离键的旧槽，否则「游戏初始化」
+            // 遗留字符串形态容器同样要清掉当前隔离键的旧槽，否则「游戏初始化」
             // 后该楼层仍带着本标签的旧数据（与对象形态口径不一致）。解析成功才改写并按对象形态
             // 回写（repo 层既有约定）；解析失败的损坏串原样保留，不静默销毁。
             const parsedContainer = readIsolatedDataContainer_ACU(message);
@@ -176,7 +176,7 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
           context: { messageIndex: targetIndex, aiFloor: countAiFloors_ACU(chat.slice(0, targetIndex + 1)), isolationKey },
         });
         if (!checkpoint.checkpoint) throw new Error(checkpoint.error);
-        // S2-4：frame 拼装 + 单根断言收敛到 persist 层统一入口，违例抛错走下方快照回滚
+        // frame 拼装 + 单根断言收敛到 persist 层统一入口，违例抛错走下方快照回滚
         writeInitFullCheckpointFrameV2_ACU({ chat, targetIndex, isolationKey, checkpoint: checkpoint.checkpoint });
         const target = chat[targetIndex];
         if (settings_ACU.dataIsolationEnabled) target.TavernDB_ACU_Identity = settings_ACU.dataIsolationCode;

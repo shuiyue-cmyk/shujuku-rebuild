@@ -94,7 +94,7 @@ function ensureEditableExportConfig(sheet: any): any {
 }
 
 /**
- * R10A-15：额外索引列按表头名匹配（extraIndexColumns / extraIndexColumnModes），
+ * 额外索引列按表头名匹配（extraIndexColumns / extraIndexColumnModes），
  * 改列名时同步过去，否则该列从额外索引里静默消失。
  */
 function renameExtraIndexColumn(sheet: any, previousName: string, nextName: string): void {
@@ -173,7 +173,7 @@ export function useVisualizerConfigEditing() {
   ]);
 
   const currentTableApiPreset = computed(() => {
-    // R10A-14：覆盖按已保存的表名读写，草稿改名在模板保存成功后才迁移
+    // 覆盖按已保存的表名读写，草稿改名在模板保存成功后才迁移
     const sheetName = persistedSheetNameForOverrides_ACU(visualizer.templateBaseData, visualizer.currentSheetKey, currentSheet.value?.name);
     if (!sheetName || !settings_ACU.tableApiPresetOverridesByName) return '';
     return stringValue(settings_ACU.tableApiPresetOverridesByName[sheetName]).trim();
@@ -239,7 +239,7 @@ export function useVisualizerConfigEditing() {
     withSheet(sheet => {
       const previousName = stringValue(sheet.name).trim();
       sheet.name = nextName;
-      // 表身份靠规范化显示名 + tableAliases 匹配（S1-5）：改名时自动把旧名累积进
+      // 表身份靠规范化显示名 + tableAliases 匹配：改名时自动把旧名累积进
       // 别名链，后续切模板（含切回仍用原名的模板）能按别名认回同一张表，数据继承。
       // 规则与协调器 accumulateTableAliases_ACU 一致：canonical 去重、剔除新当前名
       // （当前名本身参与精确匹配，自指别名无意义）、结果为空则删字段。

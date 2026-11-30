@@ -876,7 +876,7 @@ describe('reconcileChatTemplate_ACU', () => {
     });
 
     expect(plan.blockers).toEqual([]);
-    // S0-3：native 对齐 SQLite 列级休眠——旧列数据保留在尾部隐藏列，不再丢弃。
+    // native 对齐 SQLite 列级休眠——旧列数据保留在尾部隐藏列，不再丢弃。
     expect(plan.candidateData.sheet_live.content).toEqual([['row_id', '地点', '新列', '旧列'], ['1', '御苑', null, '历史']]);
     expect(plan.candidateData.sheet_live.sourceData.hiddenPhysicalColumns).toEqual(['旧列']);
     expect(plan.audit[0]).toMatchObject({ inheritedColumns: ['地点'], addedColumns: ['新列'], deletedColumns: [], hiddenColumns: ['旧列'] });

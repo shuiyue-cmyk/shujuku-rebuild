@@ -79,7 +79,7 @@ async function loadFlow() {
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('useDataManagement', () => {
-  // R10A-01：危险操作的路径与聊天在确认前冻结，执行时核对；切了聊天就不执行，路径以确认时为准。
+  // 危险操作的路径与聊天在确认前冻结，执行时核对；切了聊天就不执行，路径以确认时为准。
   it('R10A-01：确认期间切换聊天时删除不执行并提示', async () => {
     const d = await loadFlow();
     const scope = d.flow.captureActionScope();
@@ -128,7 +128,7 @@ describe('useDataManagement', () => {
     expect(d.commit).toHaveBeenCalledWith('plan-1', { confirmOrphanDataReplace: true });
   });
 
-  // R10A-04：恢复默认是多步 await 序列，每一步都现读当前聊天；切了聊天必须停在原地。
+  // 恢复默认是多步 await 序列，每一步都现读当前聊天；切了聊天必须停在原地。
   it('R10A-04：确认期间切换聊天时恢复默认不执行任何步骤', async () => {
     const d = await loadFlow();
     const scope = d.flow.captureActionScope();
@@ -189,7 +189,7 @@ describe('useDataManagement', () => {
 
     await d.flow.deleteLocalData('all');
 
-    // S1-1：runtime 回落由 purge 服务内部完成，UI 层不再 loadOrCreate/reloadProvider；
+    // runtime 回落由 purge 服务内部完成，UI 层不再 loadOrCreate/reloadProvider；
     // 世界书清理也由 purge 内部完成。UI 层只刷新合并视图让面板展示模板空结构。
     expect(d.loadOrCreate).not.toHaveBeenCalled();
     expect(d.reloadProvider).not.toHaveBeenCalled();

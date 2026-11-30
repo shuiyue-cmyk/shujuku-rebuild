@@ -1,5 +1,5 @@
 /**
- * content-replace-store — 提示词身份派生收敛（P2-5）
+ * content-replace-store — 提示词身份派生收敛
  *
  * 旧实现里 hasSelectedPreset / selectedPresetName / activePresetLabel / promptTemplateMode
  * 四个 getter 各自独立跑「当前草稿 stringify + 默认组深拷贝与 stringify + 逐预设 stringify」，

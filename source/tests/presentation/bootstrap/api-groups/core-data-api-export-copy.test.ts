@@ -1,5 +1,5 @@
 /**
- * R9-17：exportTableAsJson / 表格更新回调交出的是副本，第三方原地修改不得改写运行时 canonical 视图。
+ * exportTableAsJson / 表格更新回调交出的是副本，第三方原地修改不得改写运行时 canonical 视图。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 

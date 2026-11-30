@@ -34,7 +34,7 @@ export function createCoreDataApi(ctx: ApiGroupContext): Record<string, Function
     return {
         // 导出当前表格数据
         exportTableAsJson: function() {
-            // R9-17：交出副本，第三方原地修改不得改写运行时 canonical 视图（锁判定、注入都读它）
+            // 交出副本，第三方原地修改不得改写运行时 canonical 视图（锁判定、注入都读它）
             return currentJsonTableData_ACU ? JSON.parse(JSON.stringify(currentJsonTableData_ACU)) : {};
         },
 

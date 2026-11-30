@@ -592,7 +592,7 @@ export class ContinuationAgentTurnPlanner_ACU {
           isCurrent: identity => request.isInternalRequestCurrent(identity),
           signal: request.signal,
           // 不开放 write_sql：补足只返回候选，由持租约的编排器复核锚点与资料指纹后统一提交。
-          // 逐栏写会在子代理运行中直接落盘，绕过复核并改变指纹，补足必然判 STALE 失败（R4-03）。
+          // 逐栏写会在子代理运行中直接落盘，绕过复核并改变指纹，补足必然判 STALE 失败。
         });
         return mapPayload(result);
       },
@@ -1659,7 +1659,7 @@ export class ContinuationAgentTurnPlanner_ACU {
     apiDependencies?: ContinuationApiPresetDependencies_ACU,
   ): Promise<ContinuationWorkflowResult_ACU> {
     await this.prepareFixedWorkflowStructure_ACU(action, request, context, budget, chat, apiDependencies);
-    // R4-06：工作流可能持续数分钟。原地编辑或 swipe 末楼不会改变楼层引用，租约也看不见；
+    // 工作流可能持续数分钟。原地编辑或 swipe 末楼不会改变楼层引用，租约也看不见；
     // 记下每楼的引用、swipe 与正文，落盘前复核，变了就按 STALE 拒绝，不把旧结算挂到新内容上。
     const chatAnchor = chat.map(message => ({ message, swipeId: message?.swipe_id, mes: message?.mes }));
     const assertChatUnchangedForWorkflow_ACU = (): void => {
@@ -1705,7 +1705,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       settledIndex: Math.max(0, chat.length - 1),
       completedStageNumbers: context.execution.task.stages.filter(stage => stage.status === 'completed').map(stage => stage.stageNumber),
       allowedEvidenceIndexes: aiEvidenceIndexes,
-      // S11-TT：工作流内已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
+      // 工作流内已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
       readCommittedSnapshot: () => readAgentModuleSnapshot_ACU(chat),
       // 派工前把本地契约结算的资料先落帧（水位与挂账不变）；落盘前同样复核楼层与租约。
       syncSnapshot: async snapshot => {
@@ -1741,7 +1741,7 @@ export class ContinuationAgentTurnPlanner_ACU {
           createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
           isCurrent: identity => request.isInternalRequestCurrent(identity),
           signal: request.signal,
-          // S11-TT Mode F：固定工作流内的可写子代理同样经受控端口逐栏即时保存。
+          // 固定工作流内的可写子代理同样经受控端口逐栏即时保存。
           writeSql: async write => commitAgentModuleFieldWrites_ACU({
             chat, targetIndex: chat.length - 1, sql: write.sql, role: write.role,
             resolvePage: write.resolvePage, isCurrent: write.isCurrent, revisionWindow: write.revisionWindow,
@@ -1786,7 +1786,7 @@ export class ContinuationAgentTurnPlanner_ACU {
         return review.output;
       },
     });
-    // P1 与派工结算路径同强度：水位推进后刷新前缀指纹，否则写盘被指纹门拒绝；
+    // 与派工结算路径同强度：水位推进后刷新前缀指纹，否则写盘被指纹门拒绝；
     // 落盘前复核租约，在途停止时楼层扩展字段绝不能照常写入。
     // 先复核楼层与正文未变，再刷新前缀指纹：此时按当前聊天算出的指纹就是工作流开始时的值，不会把在途编辑「洗白」。
     assertChatUnchangedForWorkflow_ACU();
@@ -2096,7 +2096,7 @@ export class ContinuationAgentTurnPlanner_ACU {
           createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
           isCurrent: identity => request.isInternalRequestCurrent(identity),
           signal: request.signal,
-          // S11-TT Mode F：按需单独派工的可写子代理同样经受控端口逐栏即时保存。
+          // 按需单独派工的可写子代理同样经受控端口逐栏即时保存。
           writeSql: async write => commitAgentModuleFieldWrites_ACU({
             chat, targetIndex: chat.length - 1, sql: write.sql, role: write.role,
             resolvePage: write.resolvePage, isCurrent: write.isCurrent, revisionWindow: write.revisionWindow,
@@ -2139,7 +2139,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       const result = item.result;
       if (result.maintainer) {
         try {
-          // S11-TT：已即时保存的栏目在批前读过的帧基线里，不再走旧最终写集覆盖。
+          // 已即时保存的栏目在批前读过的帧基线里，不再走旧最终写集覆盖。
           // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
           assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: continuationWorkflowContractTouched_ACU(result.maintainer.delta), researcherTouched: false });
           const committed = result.usedFieldWrites ? nextSnapshot : null;
@@ -2212,7 +2212,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       }
       if (result.arc) {
         try {
-          // S11-TT：已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
+          // 已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
           // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
           assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: continuationWorkflowContractTouched_ACU(result.arc.delta), researcherTouched: false });
           const committed = result.usedFieldWrites ? nextSnapshot : null;
@@ -2272,7 +2272,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       }
       if (result.researcher) {
         // 与总纲分支同理：只换快照，不推进结算水位——百科条目不是正文事实。
-        // S11-TT：已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
+        // 已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
         // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
         assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: false, researcherTouched: result.researcher.items.length > 0 || (result.researcher.patches?.length ?? 0) > 0 });
         const settled = result.usedFieldWrites

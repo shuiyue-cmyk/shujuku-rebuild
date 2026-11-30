@@ -20,7 +20,6 @@ export let tavernExtensionSettingsRoot_ACU: any = null;
 let tavernRootUnavailableWarnReported_ACU = false;
 
 // ── 初始化 ──
-// 只有酒馆插件一种运行形态（入口恒为插件模式，R1-06 已删除油猴 iframe 桥接的死代码）。
 // 插件运行在酒馆主窗口中。主窗口的 window.SillyTavern 只有 {libs, getContext}，
 // 所有真正的 API 都必须通过 SillyTavern.getContext() 这个函数调用来获取。
 // 酒馆源码证实：extensionSettings 和 saveSettingsDebounced 都在 getContext() 返回值中。
@@ -152,7 +151,7 @@ export function loadConfigIdbCache_ACU(): Promise<void> {
         configIdbCacheLoaded_ACU = true;
         return Promise.resolve();
     }
-    // R1-07：不用 new Promise(async …)——执行器里的异常不会进 reject；改为 async IIFE，游标遍历单独包一层 Promise。
+    // 不用 new Promise(async …)——执行器里的异常不会进 reject；改为 async IIFE，游标遍历单独包一层 Promise。
     const markLoadFailed = (error: unknown) => {
         logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', error);
         configIdbCacheLoadFailed_ACU = true;

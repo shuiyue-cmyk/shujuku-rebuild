@@ -1,6 +1,6 @@
 /**
  * tests/service/template/dormant-data-service.test.ts
- * 休眠数据可见性与唤醒服务（S3-4）单元测试
+ * 休眠数据可见性与唤醒服务单元测试
  *
  * 覆盖：
  * - listDormantTables_ACU：生命周期映射（楼层/时间/来源模板）、四类唤醒守卫、派生失败错误态

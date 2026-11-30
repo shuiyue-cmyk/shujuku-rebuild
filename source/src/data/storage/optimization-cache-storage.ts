@@ -314,7 +314,7 @@ export function clearChainProcessed_ACU(chain: AutoChainProcessedKind_ACU): void
 }
 
 /**
- * 按 messageId 删除某条链的已处理记录（[W5] MVU 手动重试 / 解析完成联动重跑用）。
+ * 按 messageId 删除某条链的已处理记录（供 MVU 手动重试和解析结束后的重跑使用）。
  * 只删记录，不改判重语义：命中规则、容量裁剪、window+localStorage 双层写入全部复用既有实现，
  * 删除后该楼在这条链上回到「没跑过」状态，允许自动链再跑一轮。
  * chatKey 兜底规则与 findChainProcessedEntry_ACU 一致：两侧都有值且不同 → 不删（跨聊天重号保护）。
@@ -342,7 +342,7 @@ export function removeChainProcessedByMessageId_ACU(
 }
 
 /**
- * [W5] 一次清掉某楼在两条自动链（正文替换 + 自动填表）上的已处理记录，各删各的集合。
+ * 一次清掉某楼在两条自动链（正文替换 + 自动填表）上的已处理记录，各删各的集合。
  * 两链分键分集合，这里只是并列调用，不做跨链合并；返回各链实际删除条数供调用方记日志。
  */
 export function removeAutoChainProcessedForMessage_ACU(

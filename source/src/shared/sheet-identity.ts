@@ -65,22 +65,9 @@ export function canonicalizeDisplayName_ACU(value: unknown): string {
   return String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
 }
 
-/* ═══════════════════════ 拼音 slug 记忆化（P1-7） ═══════════════════════
- *
- * toAsciiSlug_ACU 是 (规范化名, maxLength) 的纯函数，代价全在 pinyin-pro 上。
- * 它原本每次现算，而物理表名解析链（resolvePhysicalTableNames_ACU 每张表两次
- * slug）被冻结循环、hydrate 校验、写批表名映射等热循环逐表重复调用，实测
- * S=60 时一次冻结循环要跑 2S² = 7200 次拼音（S 20→60 耗时倍率 8.99，O(S²)）。
- *
- * 记忆化口径（与 shared/ddl-utils 的 DDL 解析记忆化同构）：
- * - 键＝规范化名 + 截断长度，即该纯函数的**全部**入参；不含 sheetKey、聊天、
- *   隔离键等任何作用域信息：slug 只由入参决定，跨作用域复用同一结果不会串味，
- *   反而不带作用域才允许跨聊天命中。
- * - 键不含 sheetKey 是刻意的：表改名后规范化名随之改变，旧条目自然失效，
- *   不会像 sheetKey 键那样命中陈旧物理名。
- * - 缓存条目数上限固定，超限整表清空（表名集合是有限集）；失败/异常路径不存在
- *   （本函数不会抛），因此无需「失败不记忆化」分支。
- * - 计数钩子仅测试打开（生产路径只有一次 Map 查找 + 一次布尔判断）。
+/*
+ * 拼音表名片段缓存只依赖规范化名称和长度限制，结果可跨聊天复用。
+ * 按表键缓存会在改名后命中旧结果。超过容量时清空缓存。
  */
 const SLUG_MEMO_LIMIT_ACU = 256;
 const slugMemo_ACU = new Map<string, string>();

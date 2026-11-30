@@ -317,7 +317,7 @@ async function runClearSkillMeta(): Promise<void> {
   if (await agentControl.clearSkillMeta()) await refreshAll();
 }
 
-/** R10A-07：有书写入失败时如实提示（成功部分一并说明），返回 true 表示已提示。 */
+/** 有书写入失败时如实提示（成功部分一并说明），返回 true 表示已提示。 */
 function reportBatchFailedBooks(donePart: string): boolean {
   const failed = entries.lastBatchFailedBooks.value;
   if (!failed.length) return false;

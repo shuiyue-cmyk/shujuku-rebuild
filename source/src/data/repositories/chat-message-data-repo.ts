@@ -708,7 +708,7 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
             if (deleteSheetKeysFromRecord_ACU(checkpoint.scheduleSummary, sheetKeys)) changed = true;
             if (purgeEventSheetKeysV2_ACU(checkpoint.event, sheetKeys)) changed = true;
             if (purgeManualRefillProgressV2_ACU(checkpoint.manualRefillProgress, sheetKeys)) changed = true;
-            // Task 5：checkpoint.data 已无任何 sheet_ 键时，该 checkpoint 失去全部表内容，
+            // checkpoint.data 已无任何 sheet_ 键时，该 checkpoint 失去全部表内容，
             // 保留只会让 replay 以空根继续（并诱发“写目标早于回放根”类伪拓扑）。直接移除，
             // 让 frame 退回“无锚点 + logEntries”形态，由后续写入按初始 checkpoint 重建。
             // 例外：checkpoint 仍携带 manualRefillProgress 时保留——那是进度的合法载体，
@@ -778,7 +778,7 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
         if (nextEntries.length !== frame.logEntries.length) changed = true;
         frame.logEntries = nextEntries;
         if (changed) normalizeManualRefillFrameHeadRevisionV2_ACU(frame, previousHeadRevision, previousEntryRevisions);
-        // Task 5：logEntries 清空后 headRevision 失去语义（它指向日志头），必须一并清掉，
+        // logEntries 清空后 headRevision 失去语义（它指向日志头），必须一并清掉，
         // 否则空 frame 仍带 headRevision 会被 hasUnanchoredReplayArtifacts 类判定误认为 artifact。
         if (frame.logEntries.length === 0 && frame.headRevision !== undefined && frame.headRevision !== null) {
             frame.headRevision = null;
@@ -1493,7 +1493,7 @@ export function clearTableFieldsForIsolation_ACU(
     // ── 新版：删除指定隔离标签的槽 ──
     const container = parseIsolatedDataField(msg);
     if (container && container[isolationKey]) {
-        // R1-03：不就地 delete——container 可能是解析缓存或消息原对象；浅拷贝后整体换字段。
+        // 不就地 delete——container 可能是解析缓存或消息原对象；浅拷贝后整体换字段。
         const nextContainer = { ...container };
         delete nextContainer[isolationKey];
         changed = true;
@@ -1567,7 +1567,7 @@ export function hasAnyTableData_ACU(
         if (tagData?.independentData && Object.keys(tagData.independentData).some(k => k.startsWith('sheet_'))) {
             return true;
         }
-        // R1-04：V2 存储帧同样是表格数据（判据与 storage-strategy-resolver 的 isV2TagData_ACU 一致）。
+        // V2 存储帧同样是表格数据（判据与 storage-strategy-resolver 的 isV2TagData_ACU 一致）。
         const frame = (tagData as any)?.storageFrame;
         if (frame && typeof frame === 'object' && frame.version === 2 && Array.isArray(frame.logEntries)) {
             return true;

@@ -540,7 +540,7 @@ export function usePlotWorldbookAgentControl() {
     optionsPatch: { selectedEntries?: AgentSkillifySelectedEntry_ACU[] } = {},
     bookNames?: string[],
   ): Promise<boolean> {
-    // R10A-17：busy 要到 refresh + 确认之后才置位，确认阶段用独立标志挡住连点；确认后再查一次 busy。
+    // busy 要到 refresh + 确认之后才置位，确认阶段用独立标志挡住连点；确认后再查一次 busy。
     if (busy.value || skillifyConfirmPending) return false;
     skillifyConfirmPending = true;
     let confirmed = false;

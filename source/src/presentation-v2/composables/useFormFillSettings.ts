@@ -416,7 +416,7 @@ export function useFormFillSettings(): FormFillSettingsState {
       settings_ACU.tableContextExcludeTags || "",
       "exclude",
     );
-    // R10A-12：提示词是全局设置；切聊天等页面级 refresh 不得把未保存的编辑换回已保存版本
+    // 提示词是全局设置；切聊天等页面级 refresh 不得把未保存的编辑换回已保存版本
     // （dirty 被清零后关闭守卫也会失效）。放弃编辑走 resetPrompt / 关闭页面。
     if (!promptDirty.value) {
       promptSegments.value = normalizePromptSegments(currentPromptSource());

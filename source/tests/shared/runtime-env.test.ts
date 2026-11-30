@@ -3,7 +3,7 @@
  * 运行时环境检测 单元测试
  *
  * 每个测试用例通过 vi.resetModules() + 动态 import 获取干净的模块实例。
- * （R1-06：油猴 iframe 形态已移除，不再有运行模式探测。）
+ * （油猴 iframe 形态已移除，不再有运行模式探测。）
  *
  * @vitest-environment jsdom
  */

@@ -157,7 +157,7 @@ function isSameFlightModeChat_ACU(anchor: FlightModeChatAnchor_ACU): boolean {
 const FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU = '操作期间已切换聊天，未在当前聊天上做任何模板回滚。原聊天的模板可能已改动但飞行模式状态未保存，请回到原聊天检查后重试。';
 
 /**
- * 补偿只能作用在发起操作的那个聊天上（R8-01）：补偿内部按「当前聊天」解析目标，
+ * 补偿只能作用在发起操作的那个聊天上：补偿内部按「当前聊天」解析目标，
  * 切聊天后会把原聊天的模板（可能带硬删）提交到新聊天。身份不一致直接放弃补偿。
  */
 async function compensateTemplateCommit_ACU(

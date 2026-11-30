@@ -1,6 +1,6 @@
 /**
  * 表级 API 预设覆盖按表名存储（settings_ACU.tableApiPresetOverridesByName）。
- * R10A-14：可视化器里的改名只是草稿，覆盖不能在改名那一刻迁移；
+ * 可视化器里的改名只是草稿，覆盖不能在改名那一刻迁移；
  * 模板提交成功后再按「已保存的旧名 → 新名」统一迁移。
  */
 import { settings_ACU } from '../../../service/runtime/state-manager';

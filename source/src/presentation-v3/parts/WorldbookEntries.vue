@@ -188,7 +188,7 @@ const filteredGroups = computed(() => {
     .filter((g): g is WorldbookEntryDisplayGroup_ACU => g !== null);
 });
 
-/** R10B-05：有搜索词时批量按钮只作用于筛选结果；无搜索词时返回 null 表示全部。 */
+/** 有搜索词时批量按钮只作用于筛选结果；无搜索词时返回 null 表示全部。 */
 function filterScope(): WorldbookEntryScope_ACU {
   if (!props.filter.trim()) return null;
   return filteredGroups.value.flatMap(group => group.entries.map(entry => ({ bookName: group.bookName, uid: entry.uid })));

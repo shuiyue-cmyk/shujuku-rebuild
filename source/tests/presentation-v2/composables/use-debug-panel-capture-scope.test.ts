@@ -267,9 +267,7 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
   });
 
   it('失败提示给出的指引必须真的可走通（不能指向被守卫拒绝的按钮）', async () => {
-    // 复审抓到的坑：未开启采集时 exportDebugData 有 `!active` 守卫、按钮也是禁用态，
-    // 所以"请点导出"这类指引单独出现就是必然失败的假出路。
-    // 本用例照提示的措辞把路径走一遍，走不通即红。
+    // 未开启采集时，导出入口和按钮均不可用。
     installDownloadHarness({ failDownload: true });
     const panel = mountPanel();
     panel.toggleDebug();

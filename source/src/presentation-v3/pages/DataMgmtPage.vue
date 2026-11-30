@@ -198,7 +198,7 @@ const RESET_DEFAULTS_OPTIONS: Array<{ value: ResetDefaultsCleanupKey; label: str
 const dialogStore = useDialogStore();
 const toast = useToastStore();
 const flow = useDataManagement();
-/** R10B-08：任一数据操作在途时其它危险操作一律禁用；确认框关闭后再查同一条件。 */
+/** 任一数据操作在途时其它危险操作一律禁用；确认框关闭后再查同一条件。 */
 const busy = computed(() => !!flow.busyAction.value);
 
 const sections = computed(() => [
@@ -214,7 +214,7 @@ function runtimeBusy(): boolean {
   return busy.value;
 }
 
-/** R10A-20：只读诊断当前聊天的 V2 历史；有可恢复问题时下方出现恢复分节。 */
+/** 只读诊断当前聊天的 V2 历史；有可恢复问题时下方出现恢复分节。 */
 async function onDiagnoseV2Recovery(): Promise<void> {
   if (runtimeBusy()) return;
   await flow.scanV2IsolationDiagnostics();
@@ -271,7 +271,7 @@ ${floorNote}确认继续？`,
 
 async function onDeleteLocalData(): Promise<void> {
   if (runtimeBusy()) return;
-  // 删除路径与所属聊天在确认前冻结，执行时交给 composable/服务层核对（R10A-01）。
+  // 删除路径与所属聊天在确认前冻结，执行时交给 composable/服务层核对。
   const path = flow.resolveDeletionPath('all');
   const scope = flow.captureActionScope();
   if (flow.hasDeleteSheetSelection.value) {

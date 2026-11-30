@@ -251,7 +251,7 @@ describe('敏感键脱敏', () => {
     expect(out).toContain('sk-***');
   });
 
-  // G02-02：展示/日志脱敏的形态覆盖补强（?key= 查询参数、裸 AIza、裸 Basic/Bearer 长令牌）
+  // 展示/日志脱敏的形态覆盖补强（?key= 查询参数、裸 AIza、裸 Basic/Bearer 长令牌）
   it('URL 查询参数脱敏：?key=（Gemini 转接密钥形态）与 &api_key= 值打码，普通参数不误伤', () => {
     const out = formatArgs(['请求 https://relay.example.com/v1beta/models?key=AIzaSyD-REAL-LOOKING-SECRET-abcdef&model=m1 失败']);
     expect(out).not.toContain('AIzaSyD-REAL-LOOKING-SECRET-abcdef');

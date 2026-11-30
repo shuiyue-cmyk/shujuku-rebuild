@@ -134,7 +134,7 @@ export function useContinuationMaterials() {
     state.saving = true;
     try {
       // 只提交本模块：写入侧按 merge 语义保留其余模块的磁盘值，不会覆盖别的模块。
-      // R10A-09：带上载入时该模块的修订号；编辑期间 Agent 写过同一模块时服务层拒绝，不用陈旧草稿覆盖。
+      // 带上载入时该模块的修订号；编辑期间 Agent 写过同一模块时服务层拒绝，不用陈旧草稿覆盖。
       const loadedRevision = (snapshot.value?.revisions as Record<string, number> | undefined)?.[module];
       const saved = await replaceAgentModuleSnapshotByUser_ACU(
         { [module]: parsed },

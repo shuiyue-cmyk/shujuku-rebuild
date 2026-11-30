@@ -603,7 +603,7 @@ describe('table-v2-recovery-service', () => {
       changedSheetKeys: [],
       groupKeys: [],
     });
-    // 反向对照（G04-04）：checkpoint 没有声明时，降级 entry 不得凭空长出 restoreUpToAiFloor。
+    // 反向对照：checkpoint 没有声明时，降级 entry 不得凭空长出 restoreUpToAiFloor。
     expect(degradedTag.storageFrame.logEntries[1]).not.toHaveProperty('restoreUpToAiFloor');
     expect(degradedTag.storageFrame.perSheetCheckpoints.sheet_0.timeline.kind).toBe('sheet_rebase');
     expect(degradedTag.storageFrame.manualRefillProgress).toMatchObject({ status: 'in_progress', targetMessageIndex: 2 });

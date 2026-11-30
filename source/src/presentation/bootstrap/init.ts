@@ -227,14 +227,14 @@ async function runInitChainRound_ACU(scheduledGeneration: number, label: string,
   }
 }
 
-// [M3] 最近一轮延迟重建中 merged refresh 是否已成功过；异常恢复时避免对同一轮重复刷新
+// 最近一轮延迟重建中 merged refresh 是否已成功过；异常恢复时避免对同一轮重复刷新
 let lastDelayedRebuildRefreshOk_ACU = false;
 
 function describeError_ACU(error: unknown): string {
   return error instanceof Error ? (error.stack || error.message) : String(error);
 }
 
-/** [M3] 延迟重建/事件处理失败后的兜底：logError 并尽力补调一次已有的轻量恢复（merged refresh）。 */
+/** 延迟重建/事件处理失败后的兜底：logError 并尽力补调一次已有的轻量恢复（merged refresh）。 */
 async function recoverDelayedRebuildFailure_ACU(scope: string, error: unknown): Promise<void> {
   logError_ACU(`${scope} 失败: ${describeError_ACU(error)}`);
   if (lastDelayedRebuildRefreshOk_ACU) return; // 本轮刷新已成功过，无需补救
@@ -268,7 +268,7 @@ async function ensureInitialSeedCheckpointBeforeGeneration_ACU(reason: string, {
   }
 }
 
-/** S3-3：休眠数据完整性自检（只读），发现问题经 ui-surface 警告并可跳转数据管理页。 */
+/** 休眠数据完整性自检（只读），发现问题经 ui-surface 警告并可跳转数据管理页。 */
 function runDormantIntegrityAuditQuietly_ACU(stage: string): void {
   try {
     const audit = auditDormantDataIntegrity_ACU();
@@ -307,7 +307,7 @@ function notifyRuntimeTableCleared_ACU(): void {
   } catch (_) {}
 }
 
-// [L9] 此处字段集与 service/worldbook/injection-engine-state.ts resetScriptStateForNewChat_ACU（无效聊天名分支）的手写清空保持同步；
+// 此处字段集与 service/worldbook/injection-engine-state.ts resetScriptStateForNewChat_ACU（无效聊天名分支）的手写清空保持同步；
 // 差异：本 presentation 层版本额外 disposeStorageProvider()，clearRuntimeForNoActiveChat_ACU 还会 notifyRuntimeTableCleared_ACU()。字段变动需两边同步。
 function clearDerivedRuntimeState_ACU(): void {
   disposeStorageProvider();
@@ -408,13 +408,13 @@ function shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier: string, sc
 }
 
 /**
- * [H2/M3] CHAT_CHANGED 延迟重建链执行体（原 1200ms setTimeout 体迁入）：
+ * CHAT_CHANGED 的延迟重建顺序：
  * 持久化消息读取 → 模板应用 → merged refresh → SQLite snapshot hydrate → 向量索引预热/队列恢复。
  * 整体包一层 try/catch：缓存已清后的任何 await 抛错都记录并尽力轻量恢复，不产生未处理 rejection。
  */
 async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<void> {
   try {
-    lastDelayedRebuildRefreshOk_ACU = false; // [M3]
+    lastDelayedRebuildRefreshOk_ACU = false;
     const scheduledChatIdentifier_ACU = cleanChatName_ACU(chatFileName);
     // epoch 读取包 try/catch：单测 mock 未提供该导出（vitest 对其求值即抛错），降级为仅比对聊天身份
     let scheduledLifecycleEpoch_ACU: number | undefined;
@@ -446,7 +446,7 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
     // reloadStorageProvider（保持既有两轮链路的完整语义与 fallback 状态机）。
     // UI 通知由 refreshMergedDataAndNotifyWithUI_ACU 内部完成。
     const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
-    lastDelayedRebuildRefreshOk_ACU = true; // [M3] 本轮合并刷新已成功
+    lastDelayedRebuildRefreshOk_ACU = true; // 本轮合并刷新已成功
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'merged refresh 后')) return;
     if (isSqliteMode()) {
       const envelope = refreshResult
@@ -521,31 +521,31 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
       logWarn_ACU('[交火向量索引] CHAT_CHANGED 恢复防抖归档队列失败:', restoreFlushError);
     }
 
-    // S0-4：聊天切换加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
+    // 聊天切换加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
     try {
       captureCheckpointVaultForCurrentChat_ACU();
     } catch (vaultError: any) {
       logWarn_ACU(`[删楼守卫] CHAT_CHANGED 保管库捕获失败: ${vaultError?.message}`);
     }
 
-    // S3-3：加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
+    // 加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
     runDormantIntegrityAuditQuietly_ACU('CHAT_CHANGED');
 
     logDebug_ACU('ACU: Chat data reload and UI refresh triggered after chat change (Delayed).');
   } catch (error) {
-    // [M3] 同步段已清派生缓存，此处任何失败都要兜底恢复，避免停留空白态
+    // 同步段已清派生缓存，此处任何失败都要兜底恢复，避免停留空白态
     await recoverDelayedRebuildFailure_ACU('CHAT_CHANGED 延迟重建', error);
   }
 }
 
 /**
- * [H2/M3] CHAT_CHANGED 处理体（原内联匿名回调迁出）：
+ * CHAT_CHANGED 分两个阶段处理：
  * - 同步段：中止在飞调用 → 无活动聊天早退 → 立即清派生缓存 → 重置脚本状态 → 重装意图钩子 → 加载预设；
  * - 延迟段：经 scheduleInitChainRun_ACU 互斥守卫入口排程（代次号 + running 标志，参照 chat-mutation-scheduler）。
  * 整体 try/catch 兜底，确保不再产生未处理 rejection。
  */
 // 每次 CHAT_CHANGED 处理开始时递增：处理过程中有 await，期间又切了聊天时，旧处理器回来后
-// 不得再排程——排程会推高代次，把新聊天已排好的重建判成过期（D01-02）。
+// 不得再排程——排程会推高代次，把新聊天已排好的重建判成过期。
 let chatChangedHandlerSeq_ACU = 0;
 
 async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
@@ -557,7 +557,7 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     //（表格填表/生理追踪等），避免用旧上下文的结果写入当前状态。
     abortOnChatMutation_ACU();
     // 还在组装提示词的填表请求没登记进上面的全局中止表；它们的目标楼层已换成新聊天的楼层，按目标守卫当场中止，
-    // 免得拿新聊天的世界书 / 角色数据拼进旧聊天的请求白花一次调用（D04-02）。
+    // 免得拿新聊天的世界书 / 角色数据拼进旧聊天的请求白花一次调用。
     abortTableFillRequestsWithStaleTarget_ACU();
 
     // [跨聊填表守卫] 清掉上一聊天遗留的自动填表防抖定时器（500ms 窗口）。
@@ -602,11 +602,11 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     // [新增] 切换角色卡（聊天）时，强制从新聊天记录的本地数据读取最新的表格并刷新UI
     logDebug_ACU('ACU: Chat changed, forcing reload of table data from new chat history.');
 
-    // [H2/M4] 排程 1200ms 延迟重建链：排程即递增代次号；同名聊天连续两次事件时，
+    // 排程 1200ms 延迟重建链：排程即递增代次号；同名聊天连续两次事件时，
     // 后排程者的代次更新，先到的定时器因代次不等被放弃，两个定时器不会并发重建。
     scheduleInitChainRun_ACU(1200, 'CHAT_CHANGED', () => runChatChangedDelayedRebuild_ACU(chatFileName));
   } catch (error) {
-    // [M3] 同步段在清缓存后任一 await 抛错：logError + 尽力一次轻量恢复
+    // 同步段在清缓存后任一 await 抛错：logError + 尽力一次轻量恢复
     await recoverDelayedRebuildFailure_ACU('CHAT_CHANGED 处理', error);
   }
 }
@@ -687,11 +687,11 @@ function stopHostGeneration_ACU(): void {
  * 经 scheduleInitChainRun_ACU 与 CHAT_CHANGED 延迟链共用互斥守卫。
  */
 export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
-  lastDelayedRebuildRefreshOk_ACU = false; // [M3]
+  lastDelayedRebuildRefreshOk_ACU = false;
   logDebug_ACU(`ACU: Initializing with current chat on load: ${chatId}`);
   await resetScriptStateForNewChat_ACU(chatId, { reason: 'startup_restore' });
   const agentRuntimeRevision_ACU = getAgentWorldbookRuntimeRevision_ACU();
-  // R9-10：与 CHAT_CHANGED 链一致，每个 await 之后复核聊天身份；切了聊天就停下，
+  // 与 CHAT_CHANGED 链一致，每个 await 之后复核聊天身份；切了聊天就停下，
   // 交给随后补跑的 CHAT_CHANGED 链，避免把旧聊天的表以新聊天身份 hydrate / 发布。
   const scheduledChatIdentifier_ACU = String(currentChatFileIdentifier_ACU || '');
   const abortedMidRun = (stage: string, epoch?: number) => shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, epoch, `initWithChatId ${stage}`);
@@ -724,17 +724,17 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
   // 老卡（有聊天历史）从聊天记录合并数据建表；新卡（无数据）由 refresh
   // 走 guide/模板基底，hydrate 失败或 degraded 时回退冷 reload。
   const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
-  lastDelayedRebuildRefreshOk_ACU = true; // [M3]
+  lastDelayedRebuildRefreshOk_ACU = true;
   if (abortedMidRun('merged refresh 后', scheduledLifecycleEpoch_ACU)) return;
 
-  // S0-4：初始加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
+  // 初始加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
   try {
       captureCheckpointVaultForCurrentChat_ACU();
   } catch (e: any) {
       logWarn_ACU(`[删楼守卫] initWithChatId 保管库捕获失败: ${e?.message}`);
   }
 
-  // S3-3：初始加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
+  // 初始加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
   runDormantIntegrityAuditQuietly_ACU('initWithChatId');
 
   if (isSqliteMode()) {
@@ -793,7 +793,7 @@ export   function mainInitialize_ACU() {
 
       loadSettings_ACU();
       installChronicleAutoCompression_ACU();
-      // S0-4：注册插件保存后的 checkpoint 保管库同步（删楼恢复的影子基线）。
+      // 注册插件保存后的 checkpoint 保管库同步（删楼恢复的影子基线）。
       installCheckpointDeleteGuard_ACU();
       // TT 帧架构：续写基线跟随表格 checkpoint 落层 + 删楼恢复适配（与删楼守卫并列，函数幂等）。
       installMaterialCheckpointScheduler_ACU();
@@ -830,8 +830,7 @@ export   function mainInitialize_ACU() {
           }
         }
         
-        // [L4] 与其余注册一致的 eventTypes 存在性守卫（eventSource/eventTypes 整体缺失已有外层守卫）。
-        // [H2/M3] 处理体抽至模块级 handleChatChangedEvent_ACU：整体 try/catch，延迟链走互斥守卫入口。
+        // 与其余注册一致的 eventTypes 存在性守卫（eventSource/eventTypes 整体缺失已有外层守卫）。
         if (SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) {
           // 删除当前聊天的补删要知道「切换前开着的是哪个聊天」：先记下插件加载时已打开的那个。
           noteChatSwitchForDeletionGuard_ACU();
@@ -1085,7 +1084,7 @@ export   function mainInitialize_ACU() {
             }
         }
 
-        // [W4/W5 MVU 联动] 额外模型解析事件接线：
+        // 接入 MVU 的额外模型解析事件：
         // · started/ended 喂给延后闸门，本库自动填表 + 正文替换要等解析结束后再跑（见 service/runtime/mvu-analysis-gate）；
         // · 解析结束时若本楼已被本库处理过（MVU 手动重试场景），清掉该楼 W1/W3 判重记录并再跑一轮——
         //   重跑走的就是 handleNewMessageDebounced_ACU 这个统一入口，因此同样受闸门约束（又有解析在飞则再等）。
@@ -1149,7 +1148,7 @@ export   function mainInitialize_ACU() {
             try {
             if (shouldProcessSummaryVectorIndex) {
               try {
-                // G14-10：「继续」类发送末楼是 AI 楼且发送框为空时兜底取宿主 params.prompt——它可能是
+                // 「继续」类发送末楼是 AI 楼且发送框为空时兜底取宿主 params.prompt——它可能是
                 // 整段格式化提示词（文本补全后端可达数万字符）甚至非字符串，直接当用户输入向量化会
                 // 失真并白烧 token。只接受字符串形态并截尾 500 字符，否则视为无用户输入（走 empty_user_input 跳过）。
                 const promptFallbackText = typeof params?.prompt === 'string' ? params.prompt.slice(-500) : '';
@@ -1252,7 +1251,7 @@ export   function mainInitialize_ACU() {
                   // 写回 params 和消息对象
                   params.prompt = s1.finalMessage;
                   lastMessage.mes = s1.finalMessage;
-                  // [L6] 裸 emit 改走 chat-gateway 的统一出口（含 eventTypes 缺失降级与空值防御）
+                  // 由聊天网关处理宿主事件缺失时的回退。
                   emitMessageUpdated_ACU(lastMessageIndex);
                   // 伪装激活时发送框已清空且由 release 交还：仅当原文仍是交还文本时才清（与无伪装语义一致）。
                   if (disguise) {
@@ -1303,8 +1302,7 @@ export   function mainInitialize_ACU() {
               case 'failed':
               case 'aborted': {
                 // 规划失败（重试耗尽或其它失败）与手动中止同口径：停掉本轮生成（S2 楼层未建，输入框原文保留供重试）。
-                // 注：此处只能截停已起的生成，拦不住宿主续发（无发送门控）；真中断要改 params.prompt，
-                // 超出本批口径，保持现状。
+                // 停止信号只截停已开始的生成。宿主仍可能按输入框内容发送。
                 if (s2.manual || s2.apiRetriesExhausted === true || s2.blocked === true) {
                   stopHostGeneration_ACU();
                   // 宿主随后仍会按输入框入楼（无发送门控）：标记给「重新生成」补跑规划

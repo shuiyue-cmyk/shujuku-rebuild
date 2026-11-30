@@ -21,11 +21,11 @@
  *
  * 【特征化断言】标记的用例记录的是当前实际行为（含已知缺陷），
  * 修复对应 todo 时必须翻转断言——这是本矩阵作为回归护栏的工作方式：
- *   - native 列级休眠缺失 → unify-reconciler（S0-3+S3-1）【已修复，断言已翻转为双模式统一】
- *   - reveal 不做列级再协调 → reveal-rebase（S1-4）【已修复，断言已翻转为 rebase 语义】
- *   - 删楼丢 checkpoint → delete-migration（S0-4）【事件驱动的 checkpoint vault 已实装；
+ *   - native 列级休眠缺失 → unify-reconciler【已修复，断言已翻转为双模式统一】
+ *   - reveal 不做列级再协调 → reveal-rebase【已修复，断言已翻转为 rebase 语义】
+ *   - 删楼丢 checkpoint → delete-migration【事件驱动的 checkpoint vault 已实装；
  *     本用例直接 splice chat 数组模拟无事件删楼，vault 不触发，断言保持】
- *   - 零数据表覆盖 → zero-data-guard（S1-6）【已修复，断言已翻转：零数据表统一走
+ *   - 零数据表覆盖 → zero-data-guard【已修复，断言已翻转：零数据表统一走
  *     列级休眠，撞名旧列因零单元格无损丢弃，覆盖特例已删除】
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -412,7 +412,7 @@ describe.each(['native', 'sqlite'] as const)('端到端切模板矩阵（storage
     const taskRevealed = sheetByName(data, '任务表');
     expect(dataRows(taskRevealed)).toHaveLength(1);
     expect(dataRows(taskRevealed)[0][headerIndex(taskRevealed, '标题')]).toBe('找线索');
-    // reveal 后列级再协调（S1-4）：休眠期演进出的「优先级」列补上（空值），
+    // reveal 后列级再协调：休眠期演进出的「优先级」列补上（空值），
     // 既有列数据完整继承，且无列被休眠（旧列集是新列集的子集）。
     expect(headerIndex(taskRevealed, '优先级')).toBeGreaterThan(0);
     expect(dataRows(taskRevealed)[0][headerIndex(taskRevealed, '优先级')] ?? null).toBeNull();
@@ -466,7 +466,7 @@ describe.each(['native', 'sqlite'] as const)('端到端切模板矩阵（storage
     // 模拟宿主删楼：直接从 chat 数组移除携带 checkpoint 的楼层
     mocks.chat.splice(checkpointIndices[checkpointIndices.length - 1], 1);
     const data = await replayData();
-    // 【特征化断言 · 将随 delete-migration（S0-4）翻转】
+    // 【特征化断言 · 将随 delete-migration翻转】
     // 当前没有删楼前 checkpoint 前移迁移：唯一回放根随楼层一起消失，数据永久丢失。
     expect(data).toBeNull();
   }, 60000);

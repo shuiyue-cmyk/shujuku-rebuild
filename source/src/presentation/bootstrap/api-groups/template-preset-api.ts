@@ -50,7 +50,7 @@ export function createTemplatePresetApi(ctx: ApiGroupContext): Record<string, Fu
                     updateGlobal: normalizedScope === 'global',
                     save: true,
                     persistChatScope: normalizedScope === 'chat',
-                    // S1-3：全局切换影响 inherit_global 聊天时经协调器，可能返回
+                    // 全局切换影响 inherit_global 聊天时经协调器，可能返回
                     // 破坏性 blockers；调用方确认后带 destructiveChangeConfirmed 重试。
                     destructiveChangeConfirmed: destructiveChangeConfirmed === true,
                 });

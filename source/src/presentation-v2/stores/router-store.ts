@@ -1,10 +1,10 @@
 /**
- * router-store — 一级页路由（D18 / P0-3 / P0-6）
+ * router-store — 一级页路由
  *
  * 设计要点：
  * - 不引 vue-router；activePageId 直接驱动主区 <component :is>
  * - sidebar 数据驱动：`visiblePages` 按可见性过滤注册表
- * - P0-6：activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
+ * - activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
  *   抽屉 / 滚动是页面内部状态，不在路由层处理（关闭/重开不持久化）
  */
 import { defineStore } from 'pinia';
@@ -152,7 +152,7 @@ export const useRouterStore = defineStore('acu-v2-router', {
       this.ensureActiveVisible();
     },
     /**
-     * R10B-20：按设置权威源整体刷新功能页入口。导入设置、恢复默认、切聊天、重新打开界面等
+     * 按设置权威源整体刷新功能页入口。导入设置、恢复默认、切聊天、重新打开界面等
      * 非仪表盘途径改了开关后调用，入口隐藏时一并收回当前页。
      */
     syncFeatureGatesFromSettings(): void {

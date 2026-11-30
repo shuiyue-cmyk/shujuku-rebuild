@@ -40,11 +40,11 @@ function normalizeError_ACU(error: any): string {
     return String(error?.message || error || '未知错误');
 }
 
-/** V1-h：外置文件 fetch 统一超时上界。 */
+/** 外置文件 fetch 统一超时上界。 */
 const VECTOR_INDEX_FETCH_TIMEOUT_MS_ACU = 30_000;
 
 /**
- * V1-h：所有外置文件请求必须可超时中断。采用 setTimeout+AbortController 模式
+ * 所有外置文件请求必须可超时中断。采用 setTimeout+AbortController 模式
  * （与 vector-rerank-gateway 既有实践一致；AbortSignal.timeout 依赖较新宿主 API，
  * 本插件目标环境不保证可用）。错误信息区分超时与网络失败。
  */
@@ -535,7 +535,7 @@ export async function readVectorIndexJsonFile_ACU<T = any>(path: string): Promis
     try {
         const response = await fetchWithTimeout_ACU(getUserFileUrl_ACU(path), { method: 'GET' }, '读取交火向量文件');
         if (!response.ok) {
-            // V1-d：404 是唯一能证明「文件不存在」的响应；其余状态码（5xx/403 等）
+            // 404 是唯一能证明「文件不存在」的响应；其余状态码（5xx/403 等）
             // 只能证明「读取失败」，标记 corrupted 供上层区分，不得被当成空文件吞掉。
             return {
                 ok: false,
@@ -546,7 +546,7 @@ export async function readVectorIndexJsonFile_ACU<T = any>(path: string): Promis
         }
         return { ok: true, data: await response.json() as T };
     } catch (error: any) {
-        // V1-d：JSON 解析异常/超时/网络失败同样标记 corrupted——读取结果无法证明文件不存在。
+        // JSON 解析异常/超时/网络失败同样标记 corrupted——读取结果无法证明文件不存在。
         // 注意 response.json() 抛错发生在 fetchWithTimeout 之外，这里按错误形态细分。
         const message = error?.name === 'SyntaxError'
             ? `JSON 解析失败：${normalizeError_ACU(error)}`
@@ -597,7 +597,7 @@ function buildDeleteRequestCandidates_ACU(path: string): VectorIndexFileDeleteRe
 }
 
 /**
- * 删除后存在性探测的三态结果（G05-05）：
+ * 删除后存在性探测的三态结果：
  * - 'missing'：明确 404，证明文件已不存在；
  * - 'present'：探测成功，文件确实还在（删除未生效）；
  * - 'unknown'：网络错误 / 超时 / 5xx 等证据不足——**不得**当成「不存在」，
@@ -646,7 +646,7 @@ export async function deleteVectorIndexFile_ACU(path: string): Promise<VectorInd
         }
     }
 
-    // G05-05：全部候选 delete 都 404 时，只有探测也明确 404 才能按「文件本就不在」报成功；
+    // 全部候选 delete 都 404 时，只有探测也明确 404 才能按「文件本就不在」报成功；
     // 网络错误 / 5xx / 文件仍在一律 ok:false——调用方（deleteRegisteredVectorIndexFilesWhere_ACU）
     // 据此保留 registry 条目，交下轮 GC 重试，避免泄漏文件被摘除登记后永久失管。
     let probeNote = '';
@@ -670,7 +670,7 @@ export async function deleteVectorIndexFile_ACU(path: string): Promise<VectorInd
 export async function loadVectorIndexRegistry_ACU(): Promise<SummaryVectorIndexRegistryFile_ACU> {
     const loaded = await readVectorIndexJsonFile_ACU<SummaryVectorIndexRegistryFile_ACU>(SUMMARY_VECTOR_INDEX_REGISTRY_PATH_ACU);
     if (!loaded.ok) {
-        // V1-d：只有明确 404 才能证明 registry 不存在（真空库 → 返回空 store）。
+        // 只有明确 404 才能证明 registry 不存在（真空库 → 返回空 store）。
         // 其余失败（损坏/非 404/超时/网络）一律抛错中断 load→merge→save，
         // 防止半截损坏的 registry 被空 store 覆盖写造成不可逆缩库。
         if (loaded.status === 404 && !loaded.corrupted) {

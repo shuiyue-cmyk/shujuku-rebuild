@@ -170,7 +170,7 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
                     return false;
                 }
 
-                // [V1 收敛] 委托 service 事务式批量写入（含归一化与保存失败回滚）
+                // 委托 service 事务式批量写入（含归一化与保存失败回滚）
                 const patch: Partial<Record<UpdateNumberSettingKey_ACU, number>> = {};
                 if (typeof params.autoUpdateThreshold === 'number' && params.autoUpdateThreshold >= 0) {
                     patch.autoUpdateThreshold = Math.floor(params.autoUpdateThreshold);
@@ -228,7 +228,7 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
                 const availableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
                 const validKeys = sheetKeys.filter(key => availableKeys.includes(key));
 
-                // R9-16：保存失败时回滚内存并如实返回 false
+                // 保存失败时回滚内存并如实返回 false
                 const previous = { tables: settings_ACU.manualSelectedTables, has: settings_ACU.hasManualSelection };
                 settings_ACU.manualSelectedTables = validKeys;
                 settings_ACU.hasManualSelection = true;

@@ -109,7 +109,7 @@ describe('menu-button 事件驱动注入', () => {
     expect(container).not.toBeNull();
     expect(menu.contains(container)).toBe(true);
     expect(mockLogDebug).toHaveBeenCalledWith(expect.stringContaining('menu button registered'));
-    // T2：注册成功时顺带打一条面板运行时只读快照（解释 park 导致的菜单缺失报障），不分支行为。
+    // 注册成功时顺带打一条面板运行时只读快照（解释 park 导致的菜单缺失报障），不分支行为。
     expect(mockLogDebug).toHaveBeenCalledWith(expect.stringContaining('面板运行时'));
   });
 

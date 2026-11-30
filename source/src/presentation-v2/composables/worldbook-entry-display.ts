@@ -22,7 +22,7 @@ export interface WorldbookEntryDisplayItem_ACU {
   skillifySelectable: boolean;
   isConstant?: boolean;
   disabled: boolean;
-  /** 命中屏蔽词：默认不发送，只能逐条显式勾选（全选不连带勾上，R7-03）。 */
+  /** 命中屏蔽词：默认不发送，只能逐条显式勾选（全选不连带勾上）。 */
   blockedByDefault?: boolean;
 }
 
@@ -106,11 +106,11 @@ export function isWorldbookEntryVisibleForPageUI_ACU(
       || normalized.startsWith('总结条目')
       || normalized.startsWith('小总结条目')) return false;
   }
-  // 命中屏蔽词的条目也要列出来（R7-03）：默认不发送，但用户能看到并勾选回来。
+  // 命中屏蔽词的条目也要列出来：默认不发送，但用户能看到并勾选回来。
   return true;
 }
 
-/** 条目名命中屏蔽词：默认不发送，仅在用户显式勾选后参与（R7-03）。 */
+/** 条目名命中屏蔽词：默认不发送，仅在用户显式勾选后参与。 */
 export function isWorldbookEntryBlockedByDefault_ACU(entry: any): boolean {
   return isEntryBlocked_ACU({ comment: String(entry?.comment || entry?.name || '') });
 }

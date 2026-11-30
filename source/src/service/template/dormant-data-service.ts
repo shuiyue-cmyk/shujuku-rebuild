@@ -1,5 +1,5 @@
 /**
- * service/template/dormant-data-service.ts — 休眠数据可见性与唤醒（S3-4）
+ * service/template/dormant-data-service.ts — 休眠数据可见性与唤醒
  *
  * 职责：
  * 1. listDormantTables_ACU：从 V2 生命周期投影列出当前聊天的休眠表（含休眠楼层/时间/来源模板）。
@@ -69,7 +69,7 @@ export interface DormantWakeResult_ACU {
   error?: string;
 }
 
-/** 休眠完整性问题条目（S3-3）。 */
+/** 休眠完整性问题条目。 */
 export interface DormantIntegrityIssue_ACU {
   sheetKey: string;
   /** 可读表名；恢复快照不可用时回退 sheetKey。 */
@@ -223,7 +223,7 @@ export function listDormantColumns_ACU(): DormantListResult_ACU<DormantColumnEnt
 }
 
 /**
- * 休眠完整性自检（S3-3）：校验每个 hidden 表的恢复来源可达，发现孤儿即报告。
+ * 休眠完整性自检：校验每个 hidden 表的恢复来源可达，发现孤儿即报告。
  *
  * 纯只读，不做任何修复或写入。判定语义与唤醒守卫（evaluateWakeGuards_ACU 首条）
  * 及 compaction 前滚的 fail-closed 条件（隐藏表缺 restoreSourceData 时拒绝写边界）

@@ -1,5 +1,5 @@
 /**
- * templateFollowGlobalFlow — "跟随全局（清除聊天覆盖）"的共享 UI 流程（S1-2）。
+ * templateFollowGlobalFlow — "跟随全局（清除聊天覆盖）"的共享 UI 流程。
  *
  * 三个消费口复用同一流程，避免破坏性确认/stale 重试逻辑出现第三份复制：
  * 1. 模板面板的"跟随全局"按钮（useTableTemplatePresets.followGlobalTemplate）

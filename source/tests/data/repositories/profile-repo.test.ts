@@ -136,7 +136,7 @@ describe('readProfileSettingsFromStorage_ACU', () => {
   });
 });
 
-// R3-08：模板读不出来、即将被默认模板覆盖前，原始串先备份到旁路键。
+// 模板读不出来、即将被默认模板覆盖前，原始串先备份到旁路键。
 describe('backupProfileTemplateRawBeforeDegradation_ACU', () => {
   it('把原始模板串复制到 .bak 旁路键', () => {
     mockStore._store.set('acu_template_code_1', '{坏掉的模板');

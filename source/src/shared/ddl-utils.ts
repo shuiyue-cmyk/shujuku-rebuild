@@ -96,7 +96,7 @@ export function parseDDLColumnComments(ddl: string): Map<string, string> {
 
   const body = getCreateTableDefinitionBody_ACU(ddl);
   if (body === null) return comments;
-  // 注释是行级概念（`-- 注释` 到行尾），归属该行最后一个开始的列定义（R7-07）：
+  // 注释是行级概念（`-- 注释` 到行尾），归属该行最后一个开始的列定义：
   // 约定写法 `col TEXT, -- 注释` 里逗号在注释之前；一行多列时注释属于最后一列。
   // 引号内的 `--`（DEFAULT '--'）不是注释起点。
   for (const line of scanDdlBodyLines_ACU(body)) {
@@ -365,7 +365,7 @@ export function getSheetColumnProjection_ACU(sheet: Sheet_ACU): {
   if (hiddenCanonical.includes('row_id')) throw new Error('row_id 不允许隐藏。');
   // DDL 与 content[0] 列数不一致时无法按下标推出物理列名，只能退化为按表头名判定隐藏。
   // 这不是错误：模板范围投影会在「模板列少于运行时列」时构造这种形态；
-  // native 模式（无 DDL）的隐藏列本就以表头名为身份（S0-3），属契约行为，静默处理。
+  // native 模式（无 DDL）的隐藏列本就以表头名为身份，属契约行为，静默处理。
   const canMapByIndex = ddlColumns.length === headers.length;
   if (hidden.length > 0 && !canMapByIndex && ddlColumns.length > 0) {
     logWarn_ACU('[SheetProjection] DDL 与 content[0] 列数不一致，隐藏列按表头名匹配。');
@@ -1074,7 +1074,7 @@ export function updateDDLColumnComment(ddl: string, columnName: string, newComme
   }
   const bodyOffset = bounds.openingIndex + 1;
   const body = ddl.slice(bodyOffset, bounds.closingIndex);
-  // 与 parseDDLColumnComments 同一扫描器（R7-07）：只改注释归属该列的那一行；
+  // 与 parseDDLColumnComments 同一扫描器：只改注释归属该列的那一行；
   // 列与别的列同行且不是行内最后一列时，注释无处安放，原样返回而不是挂到错列上。
   const line = scanDdlBodyLines_ACU(body).find(item => item.owner === columnName);
   if (!line) {

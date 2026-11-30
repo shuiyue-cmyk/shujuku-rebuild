@@ -34,7 +34,7 @@ export interface SendAgentMessageResult_ACU extends ContinuationOrchestratorResu
 }
 export interface ReplaceActiveOutlineInput_ACU {
   outline: StageOutline_ACU;
-  /** R10B-07：编辑底稿所属阶段与 revision；给出时与当前不一致即拒绝，避免旧底稿覆盖新大纲。 */
+  /** 编辑底稿所属阶段与 revision；给出时与当前不一致即拒绝，避免旧底稿覆盖新大纲。 */
   expectedStageId?: string;
   expectedRevision?: number;
 }
@@ -754,15 +754,8 @@ export class ContinuationOrchestrator_ACU {
   }
 
   /**
-   * 自动续写资格（只读）：一轮正文确认成功后，桥据此决定是否延迟触发下一轮。
-   * 只有「暂停且无停止原因、无待处理正文、无遗留错误、阶段可继续」的任务才有资格；
-   * 用户停止、时长/阶段数上限、大纲预览待确认、循环失败都会让资格消失。
-   *
-   * 输出必须同时交出资格与这份资格的归属（chatIdentity + taskId）：本方法读的是
-   * 「调用那一刻的当前聊天」，延迟链若只比 eligible，切聊天（导入/恢复走不重载的
-   * 同页换聊天）就会把 A 的延迟续写落到 B 的合格任务上。对照 retry 链——它的
-   * retryHostGenerationInner 与 getMatchingLocalRetryClaim 都核过聊天身份，
-   * 此前只有本链没核。（用函数名而非行号引用，行号会漂移。）
+   * 正文确认成功后，判断当前任务能否延迟触发下一轮自动续写。
+   * 资格和聊天、任务身份一并返回，供延迟执行前复核，防止续写落到切换后的聊天。
    */
   readAutoContinueState(): { eligible: boolean; delaySeconds: number; chatIdentity: string | undefined; taskId: string | null } {
     const chatIdentity = this.dependencies.getChatIdentity();
@@ -1169,7 +1162,7 @@ export class ContinuationOrchestrator_ACU {
     if (replanInstruction) await this.recordUserMessage_ACU(replanInstruction, '要求重新规划大纲');
     return this.withLease_ACU(async (_identity, lease) => {
       // 与 continueTask 同型登记控制器：否则 UI 重规划路径 planOutline_ACU 取不到 signal，「停止」无法中断这条最长 8192 token 的大纲请求。
-      // 登记放在租约回调内、清理覆盖整个回调（R4-11）：拿租约失败（BUSY）或提前返回时不在表里留下孤儿控制器。
+      // 登记放在租约回调内、清理覆盖整个回调：拿租约失败（BUSY）或提前返回时不在表里留下孤儿控制器。
       const controller = new AbortController();
       abortControllersByChat_ACU.set(chatIdentity, controller);
       try {

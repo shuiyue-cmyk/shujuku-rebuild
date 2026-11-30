@@ -314,7 +314,7 @@ export function useManualUpdate(): ManualUpdateState {
   function requestAbort(): void {
     if (abortRequested) return;
     abortRequested = true;
-    // 终止锁存到本轮结束；只终止填表请求，不连带中止剧情推进规划（R10A-19）
+    // 终止锁存到本轮结束；只终止填表请求，不连带中止剧情推进规划
     requestTableFillStop_ACU();
     // 终止后改为一次性提示（移植上游 a21d3269）：常驻提示只能等编排器返回才关闭，收尾慢或卡住时会一直停留。
     // 最终结果由 finishToast 另发；manualUpdateBusy 仍保持到编排器真正返回。
@@ -497,7 +497,7 @@ export function useManualUpdate(): ManualUpdateState {
     }
 
     manualUpdateBusy.value = true;
-    // R10A-19：真正开始执行后才清空额外要求；取消确认或被拦下时保留用户填的内容
+    // 真正开始执行后才清空额外要求；取消确认或被拦下时保留用户填的内容
     let runStarted = false;
     try {
       const injectionTargetLabel = await describeInjectionTargetForConfirm();
@@ -573,7 +573,7 @@ export function useManualUpdate(): ManualUpdateState {
           ? `${successText}${result.checkpointWarning
                 ? ` 但 AI 楼层保留边界 checkpoint 建立失败：${result.checkpointWarning}`
                 : ''}${postCommitWarningText ? `\n${postCommitWarningText}` : ''}`
-          // 失败文案里 service 层已带上回滚说明，这里不再追加（D03-05）；终止时换成固定文案，才需要补上。
+          // 失败文案里 service 层已带上回滚说明，这里不再追加；终止时换成固定文案，才需要补上。
           : (abortRequested ? `手动填表任务已由用户终止。${rollbackNote}` : (result.error || '手动填表失败。')),
       );
     } catch (error: any) {

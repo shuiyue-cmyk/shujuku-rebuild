@@ -564,10 +564,10 @@ describe('ContinuationPage', () => {
     expect(saveActiveOutline.mock.calls[0][0].nodes[1].turns[0]).toMatchObject({
       function: 'payoff', mainlineDelta: 'step', timeAdvance: 'days', timeAnchor: '第二日清晨',
     });
-    // R10B-07：保存时带上编辑底稿的 revision
+    // 保存时带上编辑底稿的 revision
     expect(saveActiveOutline.mock.calls[0][1]).toEqual({ stageId: 'stage-1', revision: 2 });
 
-    // R10B-07：编辑期间权威大纲换了 revision：保留草稿但标记底稿过期，拒绝保存
+    // 编辑期间权威大纲换了 revision：保留草稿但标记底稿过期，拒绝保存
     typeInto(outlineTextarea, JSON.stringify({ ...editedOutline, title: '逃离计划 v3' }));
     await nextTick();
     activeRevision.value = { ...activeRevision.value, revision: 3, outline: { ...activeRevision.value.outline, title: '外部 revision' } };

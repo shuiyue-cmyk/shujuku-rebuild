@@ -1,6 +1,6 @@
 /**
  * tests/data/gateways/vector-embedding-gateway.test.ts
- * T3：embedding 错误结构化分类验收
+ * embedding 错误结构化分类验收
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {

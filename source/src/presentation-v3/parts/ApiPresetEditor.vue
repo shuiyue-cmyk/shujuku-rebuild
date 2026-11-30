@@ -373,7 +373,7 @@ function syncActiveDraft(): void {
   draftSnapshot.value = JSON.stringify(draft);
   draftError.value = '';
   clearConnectionResult();
-  // G02-03：模型列表只属于加载它时的那份草稿，表单重载（切预设/放弃修改/重新挂载）时一并清掉；
+  // 模型列表只属于加载它时的那份草稿，表单重载（切预设/放弃修改/重新挂载）时一并清掉；
   // 保存后重载的还是同一份内容，保留列表
   if (!savingDraft) store.resetModelListState();
 }
@@ -385,7 +385,7 @@ function startCreateDraft(): void {
   draftSnapshot.value = JSON.stringify(draft);
   draftError.value = '';
   clearConnectionResult();
-  // G02-03：新建草稿同样不沿用上一个预设加载出来的模型列表
+  // 新建草稿同样不沿用上一个预设加载出来的模型列表
   store.resetModelListState();
 }
 

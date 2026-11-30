@@ -1,6 +1,6 @@
 /**
  * tests/service/continuation/agent/agent-module-sql-view-materialization-once.test.ts
- * P1-m：同一次提交只物化一次视图 + 损坏必须仍然被拒。
+ * 同一次提交只物化一次视图 + 损坏必须仍然被拒。
  *
  * 背景（2026-09-27 实测）：8 表×400 行时单次物化 89ms（其中引擎 init 仅 0.14ms），
  * 物化 = new SqliteEngine + init + 建 schema + 全条目装载。因此「同一次提交被物化
@@ -102,7 +102,7 @@ beforeEach(() => {
 });
 
 describe('P1-m 同一次提交只物化一次视图（结构不变量）', () => {
-  // R4-09：整行事务 / webRefs / 约束登记之后的 SQL 复算失败一律被吞、对结果毫无影响，已移除——
+  // 整行事务 / webRefs / 约束登记之后的 SQL 复算失败一律被吞、对结果毫无影响，已移除——
   // 这几种提交不再物化视图，结果与 JSON 事务链逐字相同。逐栏提交的 SQL 分栏门（真正会拒收）不受影响。
   it('R4-09：整行事务提交不再物化视图，结果与 JSON 事务链逐字相同', async () => {
     const base = snapshot_ACU();

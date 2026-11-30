@@ -34,7 +34,7 @@ export function deepMerge_ACU(target: any, source: any): any {
   if (isObject(target) && isObject(source)) {
     Object.keys(source).forEach(key => {
       if (!isSafeKey(key)) return;
-      // 两侧都是普通对象才递归；target 侧是 null/字符串/数组时直接取 source（R7-06：否则 source 被展开成 {} 或下标对象）。
+      // 两侧都是普通对象才递归；target 侧是 null/字符串/数组时直接取 source（否则 source 被展开成 {} 或下标对象）。
       if (isObject(source[key])) {
         if (!isObject(target[key]))
           Object.assign(output, { [key]: source[key] });
@@ -379,7 +379,7 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
   export function isEntryBlocked_ACU(entry: any) {
     if (!entry) return false;
     const name = String(entry.comment || entry.name || '');
-    // 中文关键词按子串；英文关键词按「前后不是英文字母」的整词匹配（R7-03）：
+    // 中文关键词按子串；英文关键词按「前后不是英文字母」的整词匹配：
     // 子串匹配会把 Scott / Escort / cottage / Ruler 这类正常条目一并屏蔽。
     const blockedChineseKeywords = ["规则", "思维链", "变量", "状态", "检定", "判断", "叙事", "文风", "格式"];
     if (blockedChineseKeywords.some(keyword => name.includes(keyword))) return true;
@@ -392,7 +392,7 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
    * （云元数据 169.254.169.254、内网 10.x/192.168.x、0.0.0.0 等）。
    */
   /**
-   * [L2] 按 inet_aton 语义解析非规范 IPv4 文本（1/2/3/4 段十进制与 0x 前缀十六进制），
+   * 按 inet_aton 语义解析非规范 IPv4 文本（1/2/3/4 段十进制与 0x 前缀十六进制），
    * 还原为标准点分四元组。解析失败（非法字符/数值越界）返回 null，由调用方按域名放行。
    */
   function canonicalizeNonCanonicalIpv4_ACU(host: string): string | null {
@@ -427,7 +427,7 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
   }
 
   /**
-   * [L7] 把 IPv6 地址文本展开为 8 组 16bit 数值；支持 :: 压缩（%zone 由调用方先行剥离）。
+   * 把 IPv6 地址文本展开为 8 组 16bit 数值；支持 :: 压缩（%zone 由调用方先行剥离）。
    * 无法解析时返回 null，由调用方回退到首段前缀粗判。
    */
   function expandIpv6Groups_ACU(addr: string): number[] | null {
@@ -459,7 +459,7 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
     if (!/^[\d.]+$/.test(normalized) && !/^[0-9a-f:]+(%[0-9a-z]+)?$/i.test(normalized)) return false; // 域名放行
     if (normalized.includes(':')) {
       const bareV6 = normalized.split('%')[0];
-      // [L7] 先展开为 8 组再比较：'0:0:0:0:0:0:0:1' 等全展开形此前既不等于 '::1'、
+      // 先展开为 8 组再比较：'0:0:0:0:0:0:0:1' 等全展开形此前既不等于 '::1'、
       // 首段 '0' 也不命中前缀规则，会漏检回环地址。
       const groups = expandIpv6Groups_ACU(bareV6);
       if (groups) {
@@ -476,7 +476,7 @@ export   function cloneScopedConfigData_ACU(value: any, fallback: any = null) {
       if (first.startsWith('fc') || first.startsWith('fd')) return true; // ULA fc00::/7
       return false;
     }
-    // [L2] 非规范 IPv4（'127.1' 两段、纯十进制 '2130706433'、十六进制 '0x7f000001' 等）
+    // 非规范 IPv4（'127.1' 两段、纯十进制 '2130706433'、十六进制 '0x7f000001' 等）
     // 此前因分段数≠4 被当域名放行。先按 inet_aton 语义还原四元组再判定；还原失败才视为域名放行。
     const canonicalV4 = canonicalizeNonCanonicalIpv4_ACU(normalized);
     if (!canonicalV4) return false; // 域名放行

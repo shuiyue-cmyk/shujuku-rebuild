@@ -239,7 +239,7 @@ export function scanSeedPollution_ACU(): SeedPollutionScanResult_ACU {
   }
 
   // B) global preset 库（只读 getTemplatePreset_ACU；预设名用 listTemplatePresetNames_ACU 枚举真实预设库）。
-  // G09-05：此前读一个从未挂载的 globalThis.__templatePresetsStoreForDiagnostics_ACU，恒回退到探测
+  // 此前读一个从未挂载的 globalThis.__templatePresetsStoreForDiagnostics_ACU，恒回退到探测
   // 「默认模板/标准模板」两个固定名——内置默认模板不在预设库里，这一节实际从不生效。
   // 现在直接枚举预设库；库为空时本节扫描 0 个预设（如实反映），不再猜测固定名。
   const candidates = (() => {

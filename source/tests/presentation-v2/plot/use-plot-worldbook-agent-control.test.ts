@@ -289,7 +289,7 @@ describe('usePlotWorldbookAgentControl', () => {
 
     expect(result).toBe(true);
     expect(dialog.confirm).toHaveBeenCalledTimes(1);
-    // R10B-05：确认框写明将处理的条目数
+    // 确认框写明将处理的条目数
     expect(JSON.stringify(dialog.confirm.mock.calls[0][0])).toContain('1 条');
     expect(mockSkillify).toHaveBeenCalledWith(expect.objectContaining({
       selectedEntries: [{ bookName: '角色A世界书', uid: 2 }],

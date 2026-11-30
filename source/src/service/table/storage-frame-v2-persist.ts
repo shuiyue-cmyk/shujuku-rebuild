@@ -154,7 +154,7 @@ export interface CommitCurrentFloorTemplateChangesOptions_ACU {
   templateSource?: any;
   presetName?: string;
   /**
-   * 休眠溯源（S3-4）：本次提交中被 hide 的表在休眠前所属的活跃预设名。
+   * 休眠溯源：本次提交中被 hide 的表在休眠前所属的活跃预设名。
    * 写入各 hide checkpoint 的可选 hideSourcePresetName 字段，供休眠清单展示「来源模板」。
    */
   hideSourcePresetName?: string;
@@ -722,7 +722,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   if (replay?.baseKind === 'compat_tolerant_replay') {
     return buildAppendedOperationsWriteRejectionMessage_ACU(replay.legacyToleranceDiagnosis?.strictError || '严格回放失败');
   }
-  // R2B-05：写到早期楼层时，目标之后的表格帧会叠加在新 entry 之上；只校验到目标楼层，
+  // 写到早期楼层时，目标之后的表格帧会叠加在新 entry 之上；只校验到目标楼层，
   // 后缀里同 row_id 的 INSERT / 依赖旧行的 UPDATE 就可能在头部回放出错，整段聊天随之进入只读兼容态。
   // 写入前历史本就能严格回放（否则兼容只读门闸已拦下），所以后缀失败必然是本次写入造成的。
   const hasLaterFrame = candidateChat.some((message, index) => (
@@ -949,7 +949,7 @@ export function assertSingleActiveFullCheckpointV2_ACU(
 }
 
 /**
- * S2-4：初始化（reason:'init'）full checkpoint 的统一写入口。
+ * 初始化（reason:'init'）full checkpoint 的统一写入口。
  *
  * 之前 template-state-reset 在调用方手工拼装 storageFrame 直接赋给消息，
  * frame 协议散落且没有单根断言。此入口把「frame 拼装 + 单根不变量校验」收敛到
@@ -973,7 +973,7 @@ export function writeInitFullCheckpointFrameV2_ACU(options: {
   if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'init') {
     throw new Error(`初始化 checkpoint 写入口只接受 reason:'init' 的 full checkpoint（收到 kind=${checkpoint?.kind}, reason=${(checkpoint as any)?.reason}）。`);
   }
-  // G14-04：目标楼容器可能是遗留字符串形态——裸展开会产出 {0:'{',1:'"',…} 字符下标
+  // 目标楼容器可能是遗留字符串形态——裸展开会产出 {0:'{',1:'"',…} 字符下标
   // 垃圾键并丢失其他隔离键数据；先经 repo 层解析规范化为对象容器，再换字段写入
   // （契约见上：「目标楼同一消息上其他隔离键的数据原样保留」）。
   const targetContainer = ensureWritableIsolatedDataContainer_ACU(target);
@@ -1410,7 +1410,7 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
   deletedSheetKeys: string[],
 ): TemplateCommitStorageState_ACU {
   if (deletedSheetKeys.length === 0) return classifyTemplateCommitStorageState_ACU(chat, isolationKey);
-  // 只深拷贝表格字段（R2B-09）：清理只改写表格字段，正文无需 JSON 往返。
+  // 只深拷贝表格字段：清理只改写表格字段，正文无需 JSON 往返。
   const simulatedChat = cloneChatWithTableFields_ACU(chat);
   for (const message of simulatedChat) {
     if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
@@ -1423,7 +1423,7 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
  *
  * 背景：旧版 V2 可视化编辑器在 pristine 会话中无条件写 full checkpoint（header-only），
  * 在聊天末尾立起回放根，导致后续追平撞上「write target precedes the latest full checkpoint」
- * fail-fast（F2）。Task 1 只防新增，本函数修复既存：把这种可证明安全的 header-only init/migration
+ * 检查。本函数把可证明安全的 header-only init/migration
  * 根从聊天中移除，恢复为无 checkpoint 的 scope-only 拓扑。
  *
  * 安全性保障：
@@ -1447,7 +1447,7 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
  *
  * 注意：本函数是「机会性清理」，不是保存的前置条件。禁止调用方把
  * 「降级没做成」等同于「保存不允许」——那会让最正常的 pristine 会话
- * 永久无法保存模板（历史缺陷即此）。
+ * 永久无法保存模板。
  */
 export async function demoteTemplateOnlyRootToScopeOnly_ACU(options: {
   isolationKey?: string;
@@ -2299,7 +2299,7 @@ async function persistTableMutationLogV2Core_ACU(
   //
   // 只在两次调用必定同时触发时才创建证据：hasExistingCheckpoint 为真必然
   // hasCheckpointAnywhere 为真 → shouldCheckpoint 为假 → 必走 shouldAppendLogEntry 分支。
-  // 否则传 null：只写不读时 replay 仍会为写回付一次全表 deepClone —— 纯亏（阶段 G1 已实证）。
+  // 只有结果会被二次读取时才创建复用证据，避免多做一次全表深拷贝。
   //
   // 语义等价性：evidence 仅在无 compatibilityRepairs 且无 requiresCheckpointConvergence 时
   // 写入，故命中时第二处的 repairs 判定与冷回放同为空集；有 repair 时不写证据、第二处自然冷回放。
@@ -2379,7 +2379,7 @@ async function persistTableMutationLogV2Core_ACU(
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
     }
-    // F2/写严：Tier-1 宽容回放结果不是严格可写历史，没有可收敛的 temporary_sheet_anchor
+    // 宽容回放无法提供可固化的临时锚点，
     // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并指向恢复收敛。
     // 文案带统一关键短语，供提交层按成因分类（兼容只读 → precondition，不重试 AI）。
     if (replay?.baseKind === 'compat_tolerant_replay') {
@@ -2990,7 +2990,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
       updateRuntimeState: false,
       yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
     });
-    // F2/写严（同单写路径）：宽容回放结果不是严格可写历史，直接拒绝 batch 写入。
+    // 批量写入同样要求历史可严格回放。
     if (replay?.baseKind === 'compat_tolerant_replay') {
       return { saved: false, error: buildCompatReadonlyWriteRejectionMessage_ACU('V2 batch 写入前', replay) };
     }
@@ -3006,7 +3006,7 @@ async function persistTableMutationLogBatchV2Core_ACU(
     return { saved: false, error: `V2 batch 写入前无法验证 provisional replay：${message}` };
   }
 
-  // R2B-09：不整份深克隆聊天（长聊天正文每批一次 stringify+parse）。候选数组浅拷贝，只有要改写的
+  // 不整份深克隆聊天（长聊天正文每批一次 stringify+parse）。候选数组浅拷贝，只有要改写的
   // 消息换成浅拷贝对象；改写只替换顶层字段，isolatedData 本身由 cloneIsolatedData_ACU 深拷贝，原消息不受影响。
   const candidateChat = chat.slice();
   const copiedCandidateIndices = new Set<number>();
@@ -3717,7 +3717,7 @@ function assertValidTemplateSheetChanges_ACU(sheetChanges: TemplateSheetChange_A
   if (sheetKeys.some(sheetKey => deletedSheetKeys.includes(sheetKey))) {
     throw new Error('当前楼层模板提交不能同时删除和变更同一 sheetKey。');
   }
-  // R2B-04：硬删分支以模板重写整库基底且不再保留 per-sheet checkpoint，同批 hide 的退出快照无处安放，只能拒绝；
+  // 硬删分支以模板重写整库基底且不再保留 per-sheet checkpoint，同批 hide 的退出快照无处安放，只能拒绝；
   // reveal/rebase 的结果数据在硬删分支里直接并入新基底（飞行模式停用即「删大总结 + 唤醒/重建纪要」同批）。
   if (deletedSheetKeys.length > 0 && sheetChanges.some(change => change.kind === 'hide')) {
     throw new Error('当前楼层模板提交不能同时硬删表和隐藏其他表：硬删会以模板重写整库基底，隐藏快照不会写入。请分两次提交。');
@@ -4213,7 +4213,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       if (existingCheckpoint && Number(existingCheckpoint.createdAt) > createdAt) {
         throw new Error(`V2 sheet checkpoint cannot replace a newer checkpoint: sheetKey=${sheetKey}, existingCreatedAt=${existingCheckpoint.createdAt}, requestedCreatedAt=${createdAt}.`);
       }
-      // reveal 后列级再协调（S1-4）：恢复的是"离开时最新状态"，休眠期间模板可能已演进
+      // reveal 后列级再协调：恢复的是"离开时最新状态"，休眠期间模板可能已演进
       // （加列/减列/改名）。落盘前把恢复数据 rebase 到当前模板列集——匹配列继承数据、
       // 新列按契约填充、模板缺失列进尾部隐藏列（列级休眠，数据不删）。
       // not_found 回退时 revealData 就是模板结构本身（同一对象引用），无需再协调。
@@ -4365,7 +4365,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           ? deepClone_ACU(options.templateSource as TableDataObject_ACU)
           : deepClone_ACU(activeReplayState);
         deletedSheetKeys.forEach(sheetKey => delete (terminalData as Record<string, unknown>)[sheetKey]);
-        // R2B-04：模板源对唤醒表只带结构（数据由 persist 层恢复）。新基底必须带上本批 reveal/rebase
+        // 模板源对唤醒表只带结构（数据由 persist 层恢复）。新基底必须带上本批 reveal/rebase
         // checkpoint 的最终数据（唤醒已按当前模板列集协调），否则休眠表在新基底上变成空壳，
         // 旧数据只剩新基底之前的帧里，compaction 后永久丢失。introduction 命中历史时同样已转成 reveal。
         for (const checkpoint of checkpoints) {
@@ -4405,7 +4405,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
           if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
         }
         candidateChat[target.index].TavernDB_ACU_IsolatedData = isolatedData;
-        // R2B-07：终态根写在目标楼层后，同隔离键其余 full 同事务降级，维持单根（候选与下方真实提交同口径）。
+        // 终态根写在目标楼层后，同隔离键其余 full 同事务降级，维持单根（候选与下方真实提交同口径）。
         downgradeOtherFullCheckpoints_ACU(candidateChat, isolationKey, target.index);
         const candidateValidationError = await validateHardDeleteCandidate_ACU(
           candidateChat, isolationKey, target.index, deletedSheetKeys, terminalData,
@@ -4442,7 +4442,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       // 否则会把刚刚从真实消息清理掉的目标 frame 旧快照覆盖回来。
       if (deletedSheetKeys.length > 0) {
         purgeSheetKeysFromMessage_ACU(target.message, deletedSheetKeys);
-        // R2B-07：其余 full 降级为帧内 fallback（messageSnapshots 已深拷贝这些字段，失败时随之回滚）。
+        // 其余 full 降级为帧内 fallback（messageSnapshots 已深拷贝这些字段，失败时随之回滚）。
         downgradeOtherFullCheckpoints_ACU(chat, isolationKey, target.index);
       }
       writeMessageIdentity_ACU(target.message, {

@@ -365,7 +365,7 @@ function addRow(): void {
   });
 }
 
-/** R10B-14：点删除时记下目标行本身，确认后按它重新定位；草稿在确认期间被重载就找不回，宁可放弃。 */
+/** 点删除时记下目标行本身，确认后按它重新定位；草稿在确认期间被重载就找不回，宁可放弃。 */
 function locateRow(sheetKey: string | null, rowId: string, rowRef: unknown): number {
   if (sheetKey !== visualizer.currentSheetKey) return -1;
   const content = visualizer.currentSheet?.content;

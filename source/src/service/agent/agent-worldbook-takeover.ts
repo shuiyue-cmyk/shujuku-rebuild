@@ -973,7 +973,7 @@ async function restoreSnapshotEntries_ACU(
 
   for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
     const normalizedBookName = String(bookName || '').trim();
-    // 逐条目决策与「已恢复」判定走共用核心（R4-07），与 scope 变更路径同口径。
+    // 逐条目决策与「已恢复」判定走共用核心，与 scope 变更路径同口径。
     const entriesToRestore = selectRestorableSnapshotEntries_ACU(snapshotEntries);
     if (!normalizedBookName || entriesToRestore.length === 0) continue;
     const patches: AgentWorldbookRestorePatch_ACU[] = [];
@@ -1638,7 +1638,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
       logWarn_ACU('[Agent世界书] 标记接管恢复待处理状态失败，未恢复条目以保留可重试状态。', error);
     }
   }
-  // [M4] let：清理阶段失败会计入 failed（见下方 deleteInternalEntriesByComment 的 try/catch）。
+  // let：清理阶段失败会计入 failed（见下方 deleteInternalEntriesByComment 的 try/catch）。
   let restoreResult = shouldRestoreSnapshot && (cleanupMode !== 'full' || restoreUpdates.length === 0 || pendingSnapshotPersisted)
     ? await restoreSnapshotEntries_ACU(snapshot)
     : { restored: 0, skipped: 0, failed: 0, report: { applied: [], failed: [] }, missing: [] };
@@ -1676,7 +1676,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     && shouldRestoreSnapshot
     && stateWriteFailed === 0
     && finalizedSnapshot.active !== true;
-  // [M4] 内部条目清理失败不得中断收敛：此前裸奔抛错会跳过下方 setPlotAgentWorldbookSnapshot
+  // 内部条目清理失败不得中断收敛：此前裸奔抛错会跳过下方 setPlotAgentWorldbookSnapshot
   // 快照更新。失败归入 restoreResult.failed 分类并告警后继续，保证收敛写盘与快照更新必然执行。
   let deletedFinalGreenlights = 0;
   try {

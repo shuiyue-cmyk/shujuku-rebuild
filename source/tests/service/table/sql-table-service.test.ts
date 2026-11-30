@@ -754,7 +754,7 @@ describe('applySqlEditsToTableDataSnapshot_ACU', () => {
       expect(statements[1]).toBe(`UPDATE "beibaowupinbiao" SET "quantity" = '3' WHERE "row_id" = '1';`);
     });
 
-    // R2A-12：锁定比对原先只看语句直接写的表；外键级联改到被锁的子表时锁会被绕过。
+    // 锁定比对原先只看语句直接写的表；外键级联改到被锁的子表时锁会被绕过。
     it('R2A-12：外键级联删除波及被锁子表行时不得静默丢失锁定行', async () => {
       mockLockSettings.value.tableUpdateLocks = {
         [LOCK_SCOPE_KEY]: { sheet_child: { v: 2, rowIds: ['1'], colNames: [], cells: [] } },
@@ -1482,7 +1482,7 @@ describe('SqlTableService', () => {
     });
 
 
-    // R3-01：executeQuery 是只读入口（模板变量、SQL 控制台、对外 API 都走它），引擎层必须拒绝写与多语句，
+    // executeQuery 是只读入口（模板变量、SQL 控制台、对外 API 都走它），引擎层必须拒绝写与多语句，
     // 不能只靠文本校验器——校验器被绕过时，这里是最后一道门。
     it('executeQuery 拒绝写语句与多语句，数据不变', async () => {
       mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(testTableData)));

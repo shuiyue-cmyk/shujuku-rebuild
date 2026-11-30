@@ -458,7 +458,7 @@ const clearPending = ref(false);
 const outlineDraft = ref('');
 const outlineError = ref('');
 const outlineDirty = ref(false);
-/** R10B-07：草稿所基于的阶段与 revision；权威大纲换代后草稿即过期，不得再保存。 */
+/** 草稿所基于的阶段与 revision；权威大纲换代后草稿即过期，不得再保存。 */
 const outlineBase = ref<{ stageId: string; revision: number } | null>(null);
 const OUTLINE_STALE_MESSAGE = '底稿已过期：编辑期间大纲已被更新，保存会覆盖新大纲。请放弃草稿后基于最新大纲重新编辑。';
 const outlineStale = computed(() => {

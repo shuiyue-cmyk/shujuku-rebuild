@@ -293,7 +293,7 @@ describe('自动替换已处理集合（optimization-cache-storage）', () => {
   });
 });
 
-// ═══ [W5] 按 messageId 删除已处理记录（MVU 解析完成联动重跑用）═══
+// ═══ 按 messageId 删除已处理记录（MVU 解析完成联动重跑用）═══
 describe('removeChainProcessedByMessageId_ACU / removeAutoChainProcessedForMessage_ACU', () => {
   // 文件级 beforeEach 只清基础缓存键；两链的已处理集合键会跨用例残留（window 层不会被 localStorage.clear 带走），
   // 删除类断言必须自带干净起点，否则测的是上一条用例的遗留集合。

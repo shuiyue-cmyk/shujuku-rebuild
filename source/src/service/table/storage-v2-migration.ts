@@ -685,7 +685,7 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
           cleanupLegacyFieldsAfterV2Write_ACU(keepV2Chat, options.isolationKey, options.isolationConfig);
           const keepV2ScopeError = getLegacyMigrationScopeChangeError_ACU(scopeSnapshot);
           if (keepV2ScopeError) return { migrated: false, mixedDecision, error: keepV2ScopeError };
-          // R2B-08：只写回表格字段，保持消息对象身份；失败时还原原字段引用。
+          // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
           const rollbackKeepV2 = applyCandidateTableFieldsToLiveChat_ACU(chat, keepV2Chat);
           try {
             await saveChatToHostStrict_ACU();
@@ -849,7 +849,7 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
     return { migrated: false, error: scopeChangeError };
   }
 
-  // R2B-08：只写回表格字段，保持消息对象身份；失败时还原原字段引用。
+  // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
   const rollbackMigration = applyCandidateTableFieldsToLiveChat_ACU(chat, candidateChat);
   try {
     await saveChatToHostStrict_ACU();

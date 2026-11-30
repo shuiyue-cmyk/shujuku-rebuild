@@ -54,7 +54,7 @@ import {
   _resetTavernStorageState_ACU,
 } from '../../../src/data/storage/tavern-storage';
 
-// R1-06：只剩插件一种运行形态，设置根对象只经 SillyTavern.getContext() 取得。
+// 只剩插件一种运行形态，设置根对象只经 SillyTavern.getContext() 取得。
 async function installTavernSettingsRoot(extensionSettings: any, saveSettingsDebounced?: () => unknown) {
   if (typeof globalThis.window === 'undefined') (globalThis as any).window = globalThis;
   (globalThis as any).SillyTavern = {

@@ -1,5 +1,5 @@
 /**
- * persistence — 新 UI 自己的 localStorage 持久化层（D14 / P0-4）
+ * persistence — 新 UI 自己的 localStorage 持久化层
  *
  * - 不复用旧 settings_ACU + saveSettingsAndNotify_ACU；新 UI 状态走独立 key
  * - 单一根 key：acu_v2_ui_state，值是 JSON。各 store 通过 sectionKey 读写自己的子节

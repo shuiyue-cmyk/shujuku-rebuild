@@ -156,7 +156,7 @@ export function __getAcuV2AppForTests(): VueApp | null {
 }
 
 /**
- * 关闭新 UI：保留根 DOM 与 Pinia 状态，仅隐藏容器并请求滚动重置（P0-6 修订）。
+ * 关闭新 UI：保留根 DOM 与 Pinia 状态，仅隐藏容器并请求滚动重置。
  * - 路由：activePageId 留在 store + localStorage，重开后回到原页
  * - 页面：重开后当前页面 remount；用户明确编辑过且需要保留的草稿必须进入 store / settings
  * - 滚动：通过 scrollResetTick 通知 MainArea / 各页 scroll 容器

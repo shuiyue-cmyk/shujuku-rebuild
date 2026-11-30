@@ -1974,7 +1974,7 @@ describe('executeCardUpdateCore_ACU', () => {
     expect(result.postCommitWarnings![0].message).toContain('表格已保存');
     expect(result.postCommitWarnings![0].message).toContain('世界书写入超时');
     expect(result.postCommitWarnings![0].message).toContain('无需重新填表');
-    // G14-09：与统一路径同口径——世界书刷新失败时 legacy 路径同样跳过向量收尾
+    // 与统一路径同口径——世界书刷新失败时 legacy 路径同样跳过向量收尾
     // （fire-and-forget 的调用点是同步发起的，无需额外 flush）。
     expect(mockEnsureSummaryVectorMirrorAfterTableFill).not.toHaveBeenCalled();
   });
@@ -1990,7 +1990,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(result.postCommitWarnings).toBeUndefined();
-    // G14-09 对照组：世界书刷新正常时向量收尾照常执行，对齐不改变成功路径。
+    // 世界书刷新正常时向量收尾照常执行，对齐不改变成功路径。
     expect(mockEnsureSummaryVectorMirrorAfterTableFill).toHaveBeenCalledTimes(1);
   });
 
@@ -5915,7 +5915,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(mockSaveIndependentTable).not.toHaveBeenCalled();
     expect(mockRunTableUpdateApplyWithScopeLock).not.toHaveBeenCalled();
     expect(mockEnqueueSummaryVectorIndexFlush).not.toHaveBeenCalled();
-    // G14-09 对照组：世界书刷新正常时统一路径的向量收尾照常执行（非纪要表只到 ensure，不入队 flush）。
+    // 世界书刷新正常时统一路径的向量收尾照常执行（非纪要表只到 ensure，不入队 flush）。
     expect(mockEnsureSummaryVectorMirrorAfterTableFill).toHaveBeenCalledTimes(1);
     expect(mockUpdateReadableLorebookEntry).toHaveBeenCalledTimes(1);
     expect(baseSnapshot.sheet_0.content).toEqual([['row_id', '值'], ['1', 'base-a']]);
@@ -5938,7 +5938,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
     expect(result.postCommitWarnings).toEqual([expect.objectContaining({ code: 'worldbook_sync_failed' })]);
     expect(result.postCommitWarnings![0].message).toContain('宿主世界书不可用');
-    // G14-09：统一路径世界书刷新失败时跳过向量收尾（legacy 路径已对齐同一条件）。
+    // 统一路径世界书刷新失败时跳过向量收尾（legacy 路径已对齐同一条件）。
     expect(mockEnsureSummaryVectorMirrorAfterTableFill).not.toHaveBeenCalled();
   });
 
@@ -6383,7 +6383,7 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });
 
-  // R2A-10：出错分组以执行方标出的 failedGroupIndex 为准（它按实际执行的语句计），
+  // 出错分组以执行方标出的 failedGroupIndex 为准（它按实际执行的语句计），
   // 不再由编排层按原文条数倒推（物化/补种/过滤会让两边条数对不上）。
   it('R2A-10：provider 标出 failedGroupIndex 时，SQL 失败归到该分组而非按原文条数倒推', async () => {
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
@@ -8827,7 +8827,7 @@ describe('orchestrateManualCatchUp_ACU', () => {
   });
 
   // 只验证追平开 / 收存盘合并窗口：persist 在这里换成直接走普通存盘。真实的追平 bucket 带「替换旧增量」，
-  // persist 会 strict 直存、不进合并（D03-07），不要把本用例读成「生产里每轮只存一次」。
+  // persist 会 strict 直存、不进合并，不要把本用例读成「生产里每轮只存一次」。
   it('手动追平期间开存盘合并窗口：窗口内的普通存盘合并到收尾真存一次', async () => {
     mockGetChatArray_ACU.mockReturnValue(createCatchUpChat(1, 2) as any);
     const gateway = await import('../../../src/data/gateways/chat-gateway');
@@ -9160,7 +9160,6 @@ describe('executeAutoFillStagingGroups_ACU', () => {
     indices,
     batchSize: 2,
     sheetKeys: ['sheet_0'],
-    // G02-04：原 { skipProfileSwitch, forceDirectApi } 死参数已随调用方一并清除。
     requestOptions: null,
   });
 
@@ -9175,7 +9174,7 @@ describe('executeAutoFillStagingGroups_ACU', () => {
     expect(mockPersistTablesToChatMessage).toHaveBeenCalled();
   });
 
-  // G03-06：返回类型声明的 postCommitWarnings 必须是真契约——退化普通执行分支
+  // 返回类型声明的 postCommitWarnings 必须是真契约——退化普通执行分支
   // 透传 processGroupedRuntimeChunkCore 收集的告警，调度层按有值消费。
   it('退化普通执行分支把段级 postCommitWarnings 按契约带回给调度层', async () => {
     const { executeAutoFillStagingGroups_ACU } = await import('../../../src/service/table/update-orchestrator');

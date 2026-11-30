@@ -288,7 +288,7 @@ describe('子代理输出解析', () => {
 
   it('年代学写集的非法 action、precision、空证据与非整数证据全部拒绝', () => {
     const item = { action: 'upsert', id: 'T1', anchor: '入城后的第七天', elapsed: '约十七日', precision: 'approximate', transition: '休整七日', evidenceIndexes: [4] };
-    // S11-TT：patch 已是合法栏级动作（至少带一栏，否则拒绝）；未知 action 仍整条拒绝。
+    // patch 已是合法栏级动作（至少带一栏，否则拒绝）；未知 action 仍整条拒绝。
     expect(() => parseAgentMaintainerOutput_ACU({ delta: { chronology: [{ ...item, action: 'delete' }] } })).toThrowError(/action 必须是 upsert \/ patch \/ retire/);
     expect(() => parseAgentMaintainerOutput_ACU({ delta: { chronology: [{ action: 'patch', id: 'T1' }] } })).toThrowError(/至少要带一个/);
     expect(() => parseAgentMaintainerOutput_ACU({ delta: { chronology: [{ ...item, precision: '大概吧' }] } })).toThrowError(/precision 必须是 exact \/ approximate \/ unknown/);

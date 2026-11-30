@@ -1,9 +1,6 @@
 /**
- * 模板变更的「破坏性确认后重提」唯一实现（R10A-04 / R10A-23；原先三处复制）。
- *
- * 流程：不带确认标志提交（单次 stale 重试）→ 若被「删除表/列需要显式确认」拦下则弹确认 →
- * 确认后核对所属聊天未切换，即带 destructiveChangeConfirmed 提交。
- * 不再为「确认弹窗期间删除清单被别处改了」整轮重算：弹窗是模态的，模板结构只由用户操作改动。
+ * 模板提交被要求确认删除表或列时，等待用户确认。
+ * 重提前核对聊天身份，并带上删除确认标志。
  */
 import { CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, captureChatActionScope_ACU, isChatActionScopeCurrent_ACU } from './chat-action-scope';
 

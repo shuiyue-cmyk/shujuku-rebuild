@@ -281,7 +281,7 @@ export function useVectorIndexConfig() {
     form.keywordGenerationEnabled = config.keywordGenerationEnabled === true;
     form.keywordContextPairCount = config.keywordContextPairCount;
     form.keywordGenerationMaxAttempts = config.keywordGenerationMaxAttempts;
-    // R10A-12：关键词提示词是全局设置；保存向量 API、切聊天触发的 refresh 不得重置未保存的编辑。
+    // 关键词提示词是全局设置；保存向量 API、切聊天触发的 refresh 不得重置未保存的编辑。
     if (!promptDirty.value) {
       promptSegments.value = cloneSegments(config.keywordPromptGroup);
     }
@@ -542,7 +542,7 @@ export function useVectorIndexConfig() {
 
   async function deleteCurrentIndex(scope?: ChatActionScope_ACU | null): Promise<void> {
     if (maintenanceBusy.value) return;
-    // R10A-04：确认的是弹窗时那个聊天的索引；确认期间切了聊天就不删。
+    // 确认的是弹窗时那个聊天的索引；确认期间切了聊天就不删。
     if (!isChatActionScopeCurrent_ACU(scope)) {
       notify('warning', CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, { muteable: false, durationMs: 6000 });
       return;

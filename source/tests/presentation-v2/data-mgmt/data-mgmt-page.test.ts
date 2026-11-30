@@ -807,7 +807,7 @@ describe('DataMgmtPage', () => {
     expect(buildCheckpoint).toHaveBeenCalledTimes(1);
     expect(capturedDownloads).toEqual(['TavernDB_checkpoint_alpha_beta_gamma_20260712-211841.json']);
     expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
-    // R10A-13：revoke 延迟执行，避免 WebView2 取消下载
+    // revoke 延迟执行，避免 WebView2 取消下载
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1000);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:acu-test');

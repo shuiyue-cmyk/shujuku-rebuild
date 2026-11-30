@@ -1,15 +1,6 @@
 /**
- * tests/service/continuation/continuation-envelope-validation-memo.test.ts
- *
- * 性能优化第二批 · P1-l「read 漏斗：信封深校验记忆化」判别测试。
- *
- * test-audit 2026-09-29 之后，计数器断言（深校验次数钉死）已按 junk patterns 删除：
- * 它们把夹具算术写成契约。剩下的 keeper 只锁正确性：
- * 1. 记忆化的是「校验结论」，交给调用方的永远是私有对象图——外部就地改返回值不得污染后续读；
- * 2. 写路径/首楼换新后必须读到新值（引用键天然失效），损坏信封照常抛出；
- * 3. 派生那一遍深校验有真实副作用（洗 inferred 标记），不得当成冗余删掉；
- * 4. read 输出与朴素两遍校验参考实现逐字段相等。
- * 性能回退不再由 CI 捕获（有意取舍）；绝对数字见 git 历史。
+ * 缓存仅复用信封校验结论。读出的对象可由各调用方独立修改。
+ * 字段或首楼对象被替换时必须重新校验；派生校验负责清理 inferred 标记。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -89,9 +80,6 @@ beforeEach(() => {
 });
 
 describe('P1-l 信封深校验记忆化：read 漏斗', () => {
-  // NOTE(test-audit 2026-09-29)：此处曾有「连续两次 read：深校验 4→3」与
-  // 「readPersisted 连续两次只深校验一次」两个纯计数用例（断言旧实现实测的 4/2/1/0）。
-  // 输出正确性由差分 keeper 与隔离性用例锁定，计数断言整条删除。
   it('read 输出与朴素两遍校验参考实现逐字段相等（差分）', () => {
     const envelope = buildRunningEnvelope();
     const { store, chat } = mountStore(envelope);

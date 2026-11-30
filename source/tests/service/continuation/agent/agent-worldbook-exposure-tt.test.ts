@@ -79,7 +79,7 @@ describe('Agent 世界书快照暴露范围收窄（TT）', () => {
     hostDoubles.readConfig.mockReturnValue({
       source: 'manual',
       manualSelection: ['设定集'],
-      // 12 命中屏蔽名单且未被显式勾选（R7-03：显式勾选才可越过屏蔽词）。
+      // 12 命中屏蔽名单且未被显式勾选（显式勾选才可越过屏蔽词）。
       enabledEntries: { '设定集': ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11'] },
     });
     seedEntries_ACU();

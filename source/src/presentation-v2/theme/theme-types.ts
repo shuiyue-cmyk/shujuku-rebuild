@@ -1,5 +1,5 @@
 /**
- * theme-types — 新主题系统类型（D14）
+ * theme-types — 新主题系统类型
  *
  * 与旧 src/presentation/theme/theme-types.ts 互不依赖。新主题不暴露兼容旧
  * inline-style 的兼容变量、不暴露 visualizer / toast / window-chrome 子集，

@@ -462,7 +462,7 @@ describe('useVisualizerSave', () => {
     expect(store.lastSavedTarget).toBe('template-global');
   });
 
-  // R10A-03：确认覆盖全局预设期间切了聊天，不能把模板切换与旧聊天的锁草稿落到新聊天。
+  // 确认覆盖全局预设期间切了聊天，不能把模板切换与旧聊天的锁草稿落到新聊天。
   it('R10A-03：保存到全局确认期间切换聊天时不写预设、不切模板、不写锁', async () => {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
@@ -1866,7 +1866,7 @@ describe('useVisualizerSave', () => {
     expect(store.dirty).toBe(true);
   });
 
-  // R10A-02：删表必须和模板一起提交；数据路径只硬删数据会留下模板里的空表，重新载入后表又回来。
+  // 删表必须和模板一起提交；数据路径只硬删数据会留下模板里的空表，重新载入后表又回来。
   it('R10A-02：只删除整张表时数据保存拒绝并引导改用模板保存，不单独硬删', async () => {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
@@ -1892,7 +1892,7 @@ describe('useVisualizerSave', () => {
     expect(store.dirty).toBe(true);
   });
 
-  // R10A-02：只有锁改动时也不能把未提交的模板改动（改表名等）吸收进基线。
+  // 只有锁改动时也不能把未提交的模板改动（改表名等）吸收进基线。
   it('R10A-02：锁改动混有未提交的模板改名时数据保存拒绝，模板基线不变', async () => {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');

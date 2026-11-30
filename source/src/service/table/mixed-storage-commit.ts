@@ -206,7 +206,7 @@ export async function commitMixedStorageDecision_ACU(options: MixedStorageCommit
   const finalScopeError = scopeError_ACU(decision);
   if (finalScopeError) return commitFailure_ACU(decision, finalScopeError);
 
-  // R2B-08：只写回表格字段，保持消息对象身份；失败时还原原字段引用。
+  // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
   const rollbackLiveChat = applyCandidateTableFieldsToLiveChat_ACU(chat, candidateChat);
   try {
     await saveChatToHostStrict_ACU();

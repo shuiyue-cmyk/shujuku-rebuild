@@ -134,7 +134,6 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
             }
         },
 
-        // 设置 0TK占用模式（开关已剥离，恒开启，API 移除）
 
         // 读取指定世界书条目的 Skill 元数据。Skill 存在世界书 comment block 中，外部插件不需要解析内部格式。
         getWorldbookEntrySkillMeta: async function(bookName: any, uid: any) {

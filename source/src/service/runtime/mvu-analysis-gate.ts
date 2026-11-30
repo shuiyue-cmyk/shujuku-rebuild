@@ -1,65 +1,17 @@
 /**
- * service/runtime/mvu-analysis-gate.ts — [W4] MVU「额外模型解析」延后闸门 + [W5] 解析完成联动重跑
+ * MVU 启用额外模型解析时，自动填表和正文替换等待解析结束。手动重试解析后，可对同一楼层重跑。
+ * 未安装 MVU 时同步放行。正文替换的「忽略 MVU 更新」只跳过替换分支的等待和重跑。
  *
- * 需求（用户拍板）：
- *   1. MVU 用「额外模型解析」时，本库的自动填表 + 自动正文替换要等 MVU 解析完成后再跑；
- *   2. MVU 手动重试解析成功后，本库要再跑一轮填表 + 正文替换。
+ * 宿主兼容性基于 MVU 提交 61010da：每次判定读取 window.Mvu，取不到时回退到父窗口；
+ * started/ended 通过宿主事件总线发送。解析早退可能两者都不发，并发被拒的请求也不发事件。
+ * ended 到达时正文已稳定，可以开始填表或替换。
  *
- * 铁律：MVU 未装时，本模块对既有链路**零行为差**——
- * 判定同步立即返回，不建定时器、不挂监听、不读缓存集合，也就不存在任何新增失败面。
- * 联动恒开启（无总开关）：正文替换页「忽略MVU更新」开后，替换分支退出联动
- *（不等 MVU、MVU 结束后也不重跑），填表分支不受影响、照旧等待与重跑。
- * 本闸门位于 v9.1.10 已上线的 W1（正文替换 messageId+内容指纹判重）/ W3（填表 messageId+chatKey 判重）
- * 的**上游**：它只推迟自动链的开跑时点，不改动任何判重语义。
- *
- * ── MVU 协议实据（MVU@61010da 已核查，本模块据此实现，勿再考证）──
- * · 挂载：window.Mvu（global/index.ts:172，多实例优先；卸载时 unset）。TT 下也可能挂在 window.parent，
- *   因此解析顺序 = 自身 window 优先 → parent 兜底（全程 try/catch，取不到就当 MVU 不在场）。
- * · 状态：isDuringExtraAnalysis(): boolean —— 布尔非计数；置位在解析请求发起处
- *   （invoke_extra_model.ts:184），复位在 finally（:202）；并发第二发立即 return null 且**不产 started/ended**，
- *   所以「started 深度计数」只可能来自真实的多轮交叉，不会因并发第二发少一次 ended 而挂死。
- * · 事件：mag_variable_update_started / mag_variable_update_ended（variable_def.ts:180/235/238），
- *   通道 = 宿主 eventSource（与 SillyTavern_API_ACU.eventSource 同一总线，TT 下与宿主同 window）。
- *   started/ended 只包 updateVariables 解析段（update_variables.ts:699→1472）；
- *   ended 成功/失败/异常都会发（on_message_received.ts:73 无条件）；
- *   早退路径（自动请求关 / 首楼 / 非 name2 / 内容<5 / 无 stat_data）连 started 都不发——
- *   这正是「观察窗窗满无 started → 放行」必须存在的理由。
- * · ended 时剧情正文已写入稳定（解析结果在 started 之前就已写，on_message_received.ts:56-66）→ 放行即读到最终正文。
- * · 手动重试（button.ts:434-527）：裁旧块 + 回滚变量后 onMessageReceived(force) —— 同路径、同事件，不经 3s 节流；
- *   「随 AI 输出」模式下按钮守卫直接 return，零事件（本模块因此不会误重跑）。
- * · 就绪事件 global_Mvu_initialized 无需订阅：本模块每次判定都惰性读 window.Mvu，挂载/卸载自然跟随。
- *
- * ── 为什么观察窗 5000ms、兜底超时 240000ms ──
- * 宿主 GENERATION_ENDED → MVU 真正 started 之间最长滞后 ≈3s（_.throttle(3000, {trailing}) + await），
- * 所以闸门不能只等 started，必须先开 5000ms 观察窗；单轮解析内部是串行重试、无总时长上限，
- * 所以挂起等待必须有 240s 兜底：超时强制放行 + logWarn，绝不把自动链永久挂死。
- *
- * ── 为什么 ended 之外还要 2s 轮询 ──
- * 宿主 eventSource 会吞监听器异常（不能假设 ended 必达），所以等待期间每 2s 轮询一次
- * isDuringExtraAnalysis 作第二把钥匙：已进入挂起态（started 至少见过一次 / flag 曾为 true）且此刻
- * flag 已 false → 同样放行，并把残留的 started 深度归零，避免丢失的 ended 留下幽灵深度把下一轮永远挂在等待里。
- *
- * ── 自适应降窗（免交「装了 MVU 但根本不用额外解析」那部分人的每轮 5s 观察税）──
- * 同一聊天连续 MVU_GATE_OBSERVE_MISS_LIMIT_ACU 轮观察窗窗满、从未见过一次 started
- * （典型即「随 AI 输出」模式：零 started/ended、flag 恒 false）→ 该聊天的后续触发跳过观察窗
- * （reason=observation_bypassed，同步放行、零定时器）。安全性：
- *   · 判定序①（flag true → 挂起）排在降窗之前：真有解析在飞时照样等，降窗只免掉「等 started」这一段；
- *   · 极小竞态窗（降窗放行后 MVU 才在毫秒级发起 started）→ 本库这一轮与解析并发，但该楼跑完会登记，
- *     解析 ended 时 [W5] 联动按「已登记 → 清记录 → 重跑」补一轮权威轮，正确性靠 W5 闭环兜底，不靠观察窗；
- *   · 一旦再见到 started，统计立即清零并恢复开窗（用户把模式切回「额外模型解析」时联动自动重新生效）；
- *   · 切聊天重置统计（单槽按 chatKey 匹配）：新聊天先走满 3 轮观察期再降窗，不继承旧聊天的结论。
- * 不做「读 MVU 设置项」来探测模式：角色卡 effective_settings 可以覆盖更新方式，探测误判的代价是直接抢跑；
- * 数据驱动降窗的最坏代价只是「新聊天头 3 轮各多等 5s」，宁保守勿抢跑。
- *
- * ── [W5] 无死循环自证 ──
- * 重跑只是再走一次既有自动链入口（填表 + 正文替换）。写作回路径有两态，均不产生「新消息」：
- * ① 宿主未提供 setChatMessages（未观察到，见 shared/host-api.ts 注释）→ 走降级路径：
- *    原地改 chat[i].mes 后 saveChat + emit MESSAGE_UPDATED（chat-gateway.ts 的 emitMessageUpdated_ACU）；
- * ② 宿主若提供 setChatMessages，则由 options.refresh 控制刷新范围。
- * 因此本库侧证据只能保证：写回不是「新增消息」形态。至于宿主侧 MVU 究竟监听哪个事件、
- * 会不会被这次写回拉起重新解析，属宿主内部行为，本注释不作断言。
- * 第二重保险（与宿主行为无关，仅凭本库自身记账）：W5 的触发判据是「收到 ended 时本楼已在 W1/W3 登记」，
- * 而自动轮的登记发生在 ended 之后（挂起中放行的那轮还没跑完/没登记），天然区分、不会自激。
+ * MVU 的节流可使 started 晚约 3 秒，先留出观察窗口。等待有超时上界，
+ * 并轮询 isDuringExtraAnalysis，避免丢失 ended 后一直挂起。
+ * 同一聊天连续未观察到解析时可跳过等待 started。已在途的解析仍要等。
+ * 新 started 或切聊会重置记录。观察实际事件能涵盖角色卡对解析模式的覆盖。
+ * 若跳过观察后才开始解析，ended 可以清除同楼的已处理记录并重跑。
+ * 只对解析结束时已经登记的楼层安排重跑；刚因该事件放行的自动任务还未登记。
  */
 
 import {
@@ -91,7 +43,7 @@ export const MVU_GATE_POLL_INTERVAL_MS_ACU = 2000;
 export const MVU_GATE_MAX_WAIT_MS_ACU = 240000;
 /** ended 早于 flag 复位（flag 在 finally 才 false）时的短复检，避免白等一个 2s 轮询。 */
 export const MVU_GATE_ENDED_SETTLE_MS_ACU = 250;
-/** [W5] 同楼重复 ended 的合并窗口。 */
+/** 同楼重复 ended 的合并窗口。 */
 export const MVU_RERUN_DEBOUNCE_MS_ACU = 3000;
 /** 自适应降窗：同一聊天连续 N 轮观察窗窗满未见 started 后跳过观察窗。 */
 export const MVU_GATE_OBSERVE_MISS_LIMIT_ACU = 3;
@@ -120,7 +72,7 @@ export interface MvuGateResult_ACU {
   /**
    * 本次调用是否「并入了别人创建的在飞等待」。合并调用方放行后必须**放弃本轮链路**：
    * 创建者同样在放行后才做楼层解析、会按届时最新状态处理，合并方继续跑就是同楼双跑
-   * （正文替换非幂等，两次并发各自读原文各烧一次 AI——2026-09-05 日志实证）。
+   * （并发正文替换会分别读取原文并发出请求）。
    */
   mergedIntoExisting: boolean;
 }
@@ -134,7 +86,7 @@ export interface MvuEventSourceLike_ACU {
 export interface MvuGateAttachOptions_ACU {
   /** 宿主 eventSource；缺失时闸门退化为 flag + 轮询判定（观察窗失去 started 捕获，仍安全放行）。 */
   eventSource?: MvuEventSourceLike_ACU | null;
-  /** [W5] 重跑入口：装配方注入「走既有自动链统一入口再跑一轮」的调用（避免 service 反向依赖 presentation）。 */
+  /** 重跑入口：装配方注入「走既有自动链统一入口再跑一轮」的调用（避免 service 反向依赖 presentation）。 */
   requestRerun?: (() => void | Promise<void>) | null;
 }
 
@@ -249,7 +201,7 @@ function resetObservationStats_ACU(): void {
   observeStats_ACU.missCount = 0;
 }
 
-// ═══ [W4] 闸门 ═══
+// ═══ 闸门 ═══
 
 function buildGateResult(
   wait: MvuGateWait_ACU | null,
@@ -340,7 +292,7 @@ function schedulePollTick(wait: MvuGateWait_ACU, delay: number): void {
 }
 
 /**
- * [W4] 自动链统一入口前的延后闸门。
+ * 自动链统一入口前的延后闸门。
  *
  * 判定序（与需求一致）：
  *   ① isDuringExtraAnalysis() === true → 直接挂起等待（优先于降窗：真在飞绝不抢跑）；
@@ -388,7 +340,7 @@ export function waitForMvuAnalysisToSettle_ACU(): Promise<MvuGateResult_ACU> {
       enterSuspendPhase_ACU(wait);
     } else if (isObservationBypassed_ACU()) {
       // ②降窗：本聊天连续窗满未见 started → 不开窗、不建定时器，同步放行。
-      // 竞态兜底：放行后若 MVU 才起解析，其 ended 会经 [W5]「已登记→清记录→重跑」补权威轮。
+      // 放行后才开始解析时，ended 可以清除该楼的处理记录并重跑。
       if (pendingGateWait_ACU === wait) pendingGateWait_ACU = null;
       return Promise.resolve(buildGateResult(null, 'observation_bypassed', false, false));
     } else {
@@ -415,7 +367,7 @@ export function notifyMvuAnalysisStarted_ACU(): void {
   if (wait && !wait.settled && wait.phase === 'observe') enterSuspendPhase_ACU(wait);
 }
 
-/** MVU ended 事件入口：深度 -1（不低于 0）→ 收口判定；随后走 [W5] 联动重跑判定。 */
+/** 收到 ended 时减少解析深度，随后检查能否放行等待或补跑。 */
 export function notifyMvuAnalysisEnded_ACU(): void {
   mvuAnalysisDepth_ACU = Math.max(0, mvuAnalysisDepth_ACU - 1);
   const wait = pendingGateWait_ACU;
@@ -443,7 +395,7 @@ export function isIgnoreMvuUpdateEnabled_ACU(): boolean {
   }
 }
 
-// ═══ [W5] 解析完成 / 手动重试联动 ═══
+// ═══ 解析完成 / 手动重试联动 ═══
 
 /**
  * 收到 ended 后判断要不要再跑一轮自动链。
@@ -512,7 +464,7 @@ async function runMvuRerun_ACU(
 // ═══ 装配 / 卸载 ═══
 
 /**
- * 装配 MVU 联动：注册 started/ended 监听，并注入 [W5] 的重跑入口。
+ * 注册 MVU 的 started/ended 监听，并注入重跑入口。
  * 由 presentation/bootstrap/init.ts 在宿主 eventSource 就绪后调用一次；重复调用先卸后装（幂等）。
  * @returns 注销函数
  */

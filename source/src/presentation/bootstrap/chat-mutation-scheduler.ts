@@ -35,7 +35,7 @@ let pendingAfterRun_ACU = false;
 /** 最近一次调度原因；事件流里取最新一条标记 dirty，避免旧原因覆盖新原因。 */
 let latestReason_ACU: 'chat_modified_deleted' | 'chat_modified_swiped' = 'chat_modified_swiped';
 /**
- * R9-03：本轮是否含删楼（粘性）。删楼后 1.2s 内再滑动，最新原因会变成「滑动」，
+ * 本轮是否含删楼（粘性）。删楼后 1.2s 内再滑动，最新原因会变成「滑动」，
  * 但被删楼层携带的 checkpoint 仍需先前移恢复，否则冷回放会把丢失固化。
  * 执行时读取并清零；执行中到达的删楼留给补跑轮。
  */
@@ -115,7 +115,7 @@ async function executeMutationRound_ACU(urgent: boolean): Promise<void> {
   pendingDeletion_ACU = false;
 
   try {
-    // S0-4：删楼轮次先做 checkpoint 前移恢复，再进入冷回放——被删楼层携带的
+    // 删楼轮次先做 checkpoint 前移恢复，再进入冷回放——被删楼层携带的
     // 回放根 / 休眠表 checkpoint 若不先嫁接到幸存楼层，冷回放会把丢失固化。
     // 失败隔离：恢复失败（守卫内部已回滚）不阻断后续冷回放。
     if (roundHasDeletion) {

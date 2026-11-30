@@ -794,7 +794,7 @@ function normalizeSettingsDraft(): ContinuationSettings_ACU {
 /** 最近一次从权威状态装载/保存成功的草稿快照：跳过无变化的自动保存，切断"保存→刷新→重建草稿"循环。 */
 let lastPersistedSettingsJson = '';
 /**
- * R10B-01：本页自动保存在途时提交的草稿 JSON。保存成功后 runtime.settings 会被刷新成持久化结果；
+ * 本页自动保存在途时提交的草稿 JSON。保存成功后 runtime.settings 会被刷新成持久化结果；
  * 若期间用户又改了草稿，这次刷新只是自己保存的回声，不得用它重建草稿冲掉新输入。
  */
 let inFlightSubmittedDraftJson: string | null = null;

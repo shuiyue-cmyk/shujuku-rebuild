@@ -487,7 +487,7 @@ describe('Agent 资料快照落盘修订号复核（用户手动保存防冲）'
     expect(saveChat).toHaveBeenCalledOnce();
   });
 
-  // R10A-09：用户编辑期间 Agent 往同一模块写入了新条目时，用陈旧草稿整体替换会把它们抹掉。
+  // 用户编辑期间 Agent 往同一模块写入了新条目时，用陈旧草稿整体替换会把它们抹掉。
   it('R10A-09：带 expectedRevisions 且该模块修订号已推进时拒绝保存，不落盘', async () => {
     const chat: any[] = [{ mes: 'a' }, { mes: 'b', [AGENT_MODULE_FIELD_ACU]: snapshotAt_ACU(0, { revisions: { hooks: 3, infoGap: 1, constraints: 1, storyArc: 1, chronology: 1, webRefs: 1 }, hooks: [hook_ACU('Agent 新增') as any] }) }];
     const saveChat = vi.fn().mockResolvedValue(undefined);
@@ -550,7 +550,7 @@ describe('水位对齐（锚点早于结算水位）', () => {
 
   /**
    * 钳水位前必须按**原水位**校验旧指纹：否则写入门的指纹比对退化成恒等式，
-   * P1 前缀守卫的覆盖面会从 0..W 悄悄收窄到 0..承载楼（补足期间改了水位内的正文楼也放过）。
+   * 前缀守卫的覆盖面会从 0..W 悄悄收窄到 0..承载楼（补足期间改了水位内的正文楼也放过）。
    */
   it('补足期间 0..W 内的正文楼被改：对齐必须拒，不得重算指纹把失配洗白', () => {
     const chat: any[] = [
@@ -766,7 +766,7 @@ describe('用户手动保存资料的落点门', () => {
 });
 
 /**
- * R4-02：逐栏写齐的记录必须提升为正式领域条目（走整行事务同一套校验与修订号推进），
+ * 逐栏写齐的记录必须提升为正式领域条目（走整行事务同一套校验与修订号推进），
  * 否则 $HOOKS_LEDGER 等读口与下游结算永远看不到逐栏结果。
  */
 describe('逐栏写齐的记录提升为正式领域条目', () => {

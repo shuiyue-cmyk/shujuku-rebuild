@@ -218,7 +218,7 @@ function resetScrollSettled(): void {
 }
 
 useChatChangedListener();
-// R10B-20：功能页入口随设置变化：切聊天、重新打开界面时按设置权威源同步一次
+// 功能页入口随设置变化：切聊天、重新打开界面时按设置权威源同步一次
 watchChatChanged_ACU(() => router.syncFeatureGatesFromSettings());
 watch(() => rootShell.openRefreshTick, () => router.syncFeatureGatesFromSettings());
 useTemplateRuntimeChangeListener();

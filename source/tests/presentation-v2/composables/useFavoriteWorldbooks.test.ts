@@ -11,7 +11,7 @@ const h = vi.hoisted(() => ({
   status: vi.fn(async (bookName: string) => ({ bookName, exists: true, candidateCount: 3, skilledCount: 3 })),
   choose: vi.fn(),
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
-  /** 非 null 时名单写入按此结果失败：模拟 saveSettings 落盘失败（G08-04）。 */
+  /** 非 null 时名单写入按此结果失败：模拟 saveSettings 落盘失败。 */
   writeFailure: null as { error?: string } | null,
 }));
 

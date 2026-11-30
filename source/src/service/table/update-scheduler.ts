@@ -168,7 +168,7 @@ export function buildAutoUpdatePlan_ACU(
     // 分组：将待更新的表按 (groupId + indices + batchSize + staging 归属 + 表级 API 预设) 进行分组。
     // 同组混合正常表与跨根表必须拆开（计划 §5.6）：staging 表走隔离提交，
     // 普通表走常规提交，两者不能混在一次统一提交中。
-    // 组内按第一张表解析 API 预设，预设不同的表必须拆组，否则后面的表会被静默改用第一张表的预设（D02-05）。
+    // 组内按第一张表解析 API 预设，预设不同的表必须拆组，否则后面的表会被静默改用第一张表的预设。
     const updateGroups: Record<string, UpdateGroup> = {};
 
     tablesToUpdate.forEach(item => {
@@ -343,8 +343,6 @@ export async function executeAutoUpdatePlan_ACU(
                 indices: group.indices,
                 batchSize: group.batchSize,
                 sheetKeys: group.sheetKeys,
-                // G02-04：原 { skipProfileSwitch, forceDirectApi } 是死参数——酒馆主 API / tavern profile
-                // 通路剥离后 callCustomOpenAI_ACU 不再消费这两个开关，调用方不再制造「需要传标志」的假象。
                 requestOptions: null as Record<string, any> | null,
             };
         });
@@ -386,7 +384,6 @@ export async function executeAutoUpdatePlan_ACU(
                 const success = await ops.processUpdates(group.indices, 'auto_independent', {
                     targetSheetKeys: group.sheetKeys,
                     batchSize: group.batchSize,
-                    // G02-04：死参数 skipProfileSwitch/forceDirectApi 已随酒馆主 API 通路剥离一并清除。
                     requestOptions: null
                 });
 

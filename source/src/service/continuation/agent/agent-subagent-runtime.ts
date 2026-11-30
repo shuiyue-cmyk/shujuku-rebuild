@@ -175,7 +175,7 @@ export interface AgentSubagentRunInput_ACU {
   signal?: AbortSignal | null;
   /** 修正轮只允许维护员触碰仍待修复的模块；首轮不传则使用职责固定写集。 */
   targetModules?: readonly AgentWritableModule_ACU[];
-  /** 受控逐栏即时保存端口（S11-TT Mode F）；不传时子代理只有只读工具。 */
+  /** 受控逐栏即时保存端口；不传时子代理只有只读工具。 */
   writeSql?: (input: { role: AgentSubagentName_ACU; sql: string; resolvePage: (handle: string) => AgentFieldPage_ACU | null; isCurrent?: () => boolean; revisionWindow?: AgentModuleRevisionWindow_ACU }) => Promise<AgentModuleFieldReceipt_ACU>;
 }
 
@@ -630,7 +630,7 @@ export class AgentSubagentRuntime_ACU {
       : rendered.messages;
     // 预算状态同样是运行时信息；首轮先给上限，之后随每个工具批次刷新剩余轮次与遥测。
     const baseMessages = insertBeforeTrailingPrefill_ACU(baseMessagesInitial, { role: 'system', content: renderReadBudgetNote(0) });
-    // S11-TT Mode F：可写角色经受控端口逐栏即时提交；只读角色与终审不提示该工具。
+    // 可写角色经受控端口逐栏即时提交；只读角色与终审不提示该工具。
     const fieldWritable = !!input.writeSql && writes.length > 0 && !isRequirementsMaintainer;
     const baseMessagesWithFieldHint = fieldWritable
       ? insertBeforeTrailingPrefill_ACU(baseMessages, { role: 'system', content: '可调用 {"action":"write_sql","sql":"受限 INSERT/UPDATE/DELETE SQL"} 逐栏即时提交。一次调用的 sql 可以包含多条语句，用分号隔开，不要拆成多次调用。id 和 expected_revision 可以不写：新行按 STORY-01、VOL-01、H001、E001、T001 顺序补号，修订号由系统按当前模块补上；显式写 expected_revision 时新行固定写 0，补已有行用回执 revisions 里的模块修订号。volume 没写 status 时第一条补 active、其余补 planned，同一时刻只能有一条 volume status 为 active；scope=story 不要写卷级栏目。sustaining_threads 与 payoff_targets 写成 \'["条目"]\'，target_stage_range 写成 \'{"min":6,"max":10}\'，字符串里的单引号写成两个单引号。只写职责模块，用回执中的实际 revision 与 $FIELD:模块:ID[:栏目] 补缺栏；仅 status=committed 的 accepted 已保存；partials/revisions=null 表示恢复状态不确定，先重新读权威帧，不得按旧 revision 补写。写齐全部栏目的条目会在提交时自动提升为正式条目（以回执 revisions 推进为准），不需要也不得在最终契约里整条重写；用过 write_sql 后最终契约必须交空 delta，不得重复提交已写栏目。' })
@@ -645,7 +645,7 @@ export class AgentSubagentRuntime_ACU {
     let pendingResearchEvidence = '';
     const expandedReads: string[] = [];
     let toolRoundsUsed = 0;
-    // S11-TT Mode F 写轮状态：与 read/search 轮次独立预算，当次派工内即时保存。
+    // 写轮状态：与 read/search 轮次独立预算，当次派工内即时保存。
     let writeRoundsUsed = 0;
     const maxWriteRounds = fieldWritable ? Math.max(1, input.budget.maxIterations) : 0;
     let usedFieldWrites = false;
@@ -710,7 +710,7 @@ export class AgentSubagentRuntime_ACU {
     // 跨轮未清偿的被拒条目：模型在续写里没有重发修正版就不能算完成，否则条目会被静默丢掉。
     let outstanding: AgentContractRejection_ACU[] = [];
     /**
-     * S11-TT 交付门（选a）：已即时保存又带非空最终余量时，不交付余量——
+     * 交付门：已即时保存又带非空最终余量时，不交付余量——
      * 按协议纠错要求模型把余量移入 write_sql（或打回重写）。余量非空不清零丢弃；
      * 预算耗尽仍有余量时由外层 maxCalls 兜底失败，不静默流入结算。
      * 弹回的余量不合入 accumulated（否则纠错不可满足）；弃置拦截位 remainderBounced
@@ -853,7 +853,7 @@ export class AgentSubagentRuntime_ACU {
           pendingResearchEvidence = '';
         }
         transcript.push({ role: 'assistant', content: rawText || '(空输出)' });
-        // S11-TT Mode F：write_sql 与 read/search 同批出现时先执行即时写，再走读取流。
+        // write_sql 与 read/search 同批出现时先执行即时写，再走读取流。
         const writeCalls = fieldWritable ? toolCalls.filter((item): item is { kind: 'write_sql'; sql: string } => (item as { kind?: string }).kind === 'write_sql') : [];
         const readCalls = toolCalls.filter(item => (item as { kind?: string }).kind !== 'write_sql') as Array<AgentToolCall_ACU | AgentWebToolCall_ACU>;
         if (writeCalls.length) {

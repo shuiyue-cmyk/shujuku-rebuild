@@ -13,7 +13,6 @@ import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
  * dual-mode 在 TT 下的含义——Mode R 整条领域行提交（既有 ViaSql 整行事务）与
  * Mode F 逐栏即时提交（write_sql 受控端口 → 帧内 fieldUpserts 增量，不做领域提升）。
  * 两种模式共用同一帧/指纹/乐观锁/证据门持久化路径，不另起写旁路。
- * 先全部判红，再逐项落码。
  */
 
 function snapshotAt(settledThroughIndex: number, patch: Partial<AgentModuleSnapshot_ACU> = {}): AgentModuleSnapshot_ACU {

@@ -145,7 +145,7 @@ export type SummaryVectorMirrorRowRemovalSnapshot_ACU =
     | { kind: 'none' }
     | {
         kind: 'ready';
-        /** 拍快照时的聊天：发布按它定 scope、进事务核对，切了聊天就拒绝，不把这边的剩余行发到别的聊天（D06-01）。 */
+        /** 拍快照时的聊天：发布按它定 scope、进事务核对，切了聊天就拒绝，不把这边的剩余行发到别的聊天。 */
         chatKey: string;
         sourceTableKey: string;
         embedding: SummaryVectorEmbeddingIdentity_ACU;
@@ -331,7 +331,7 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         packRefs,
     };
 
-    // 字段级撤销（R5-01）：只回滚本次写过的镜像字段，不覆盖整段聊天。
+    // 字段级撤销：只回滚本次写过的镜像字段，不覆盖整段聊天。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
 
     try {
@@ -556,7 +556,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
             });
         }
     } else if (reusable.size > 0 && reusedVectorDimension > 0) {
-        // 全部复用、本轮没有新嵌：维度以复用向量的实际维度为准，不能沿用（可能写错的）配置值（R5-09）。
+        // 全部复用、本轮没有新嵌：维度以复用向量的实际维度为准，不能沿用（可能写错的）配置值。
         embedding.dimension = reusedVectorDimension;
     }
 
@@ -682,7 +682,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         packRefs,
     };
 
-    // 字段级撤销（R5-01）：只回滚本次写过的镜像/legacy 向量字段，不覆盖整段聊天与其他隔离槽。
+    // 字段级撤销：只回滚本次写过的镜像/legacy 向量字段，不覆盖整段聊天与其他隔离槽。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
 
     try {

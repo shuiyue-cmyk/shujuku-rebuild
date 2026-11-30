@@ -45,16 +45,16 @@ export function isSettingsStorageReadyForSave_ACU(): boolean {
 }
 export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
   settingsStorageReadyForSave_ACU = val;
-  // [M5] 存储就绪翻转点：补存此前被门控拒绝的挂起保存，避免静默丢失
+  // 存储就绪翻转点：补存此前被门控拒绝的挂起保存，避免静默丢失
   if (val) flushPendingSaveAfterStorageReady_ACU();
 };
 let settingsReloadAfterIdbScheduled_ACU = false;
 
-// [M5] 门控拒绝期间的挂起保存标志：settings_loading 拒绝不再静默丢弃，
+// 门控拒绝期间的挂起保存标志：settings_loading 拒绝不再静默丢弃，
 // 就绪翻转为 true 时（loadSettings 内两处 + 导出 setter）触发一次补存。
 let pendingSaveAfterStorageReady_ACU = false;
 
-/** [M5] 存储就绪后补存一次挂起保存；失败仅告警，不无限重试 */
+/** 存储就绪后补存一次挂起保存；失败仅告警，不无限重试 */
 function flushPendingSaveAfterStorageReady_ACU(): void {
   if (!pendingSaveAfterStorageReady_ACU || !settingsStorageReadyForSave_ACU) return;
   pendingSaveAfterStorageReady_ACU = false;
@@ -416,7 +416,7 @@ export const _reset_projectedPlotWorldbookScopeKey_ACU = () => { projectedPlotWo
 
 export function saveSettings_ACU(): SaveSettingsResult_ACU {
   if (!settingsStorageReadyForSave_ACU) {
-      // [M5] 记录挂起保存：存储就绪翻转点会补存一次，避免门控拒绝导致静默丢失。
+      // 记录挂起保存：存储就绪翻转点会补存一次，避免门控拒绝导致静默丢失。
       // fire-and-forget 调用方无需感知；重试仍失败时由常规保存路径兜底。
       pendingSaveAfterStorageReady_ACU = true;
       if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU) {
@@ -606,7 +606,7 @@ export   function loadSettings_ACU() {
                   settings_ACU.plotSettings.lastUsedPresetName = '';
               }
               // 条件模板恒开启（界面已无开关）：旧设置里的 false 在加载时归一，
-              // 不再由总览页每次刷新时隐式改写并保存（R10A-23）。
+              // 不再由总览页每次刷新时隐式改写并保存。
               if (!settings_ACU.promptTemplateSettings || typeof settings_ACU.promptTemplateSettings !== 'object' || Array.isArray(settings_ACU.promptTemplateSettings)) {
                   settings_ACU.promptTemplateSettings = {};
               }
@@ -664,7 +664,7 @@ export   function loadSettings_ACU() {
           }
       } catch (error) {
           logError_ACU('Failed to load or parse settings, using defaults:', error);
-          // [H1] 加载处理异常同样视为不可信读取：先把存储中的原始串备份到旁路键再降级默认配置，
+          // 加载处理异常同样视为不可信读取：先把存储中的原始串备份到旁路键再降级默认配置，
           // 防止下方 shouldPersist=true 的默认值补齐覆盖写回同一分桶键导致真实配置永久丢失。
           try { backupProfileSettingsRawBeforeDegradation_ACU?.(activeCode, 'load_exception'); } catch (backupError) { /* ignore */ }
           _set_settings_ACU(buildDefaultSettings_ACU());
@@ -701,7 +701,7 @@ export   function loadSettings_ACU() {
       }
 
       settingsStorageReadyForSave_ACU = true;
-      // [M5] 就绪翻转点：补存门控拒绝期间登记的挂起保存
+      // 就绪翻转点：补存门控拒绝期间登记的挂起保存
       flushPendingSaveAfterStorageReady_ACU();
 
       // [交火模式配置] 权威配置存放在 globalMeta.vectorMemoryConfigGlobal（跨 profile 全局）。
@@ -863,7 +863,7 @@ export   function loadSettings_ACU() {
       settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
 
       settingsStorageReadyForSave_ACU = true;
-      // [M5] 就绪翻转点：补存门控拒绝期间登记的挂起保存（若前一个翻转点已消费则为空操作）
+      // 就绪翻转点：补存门控拒绝期间登记的挂起保存（若前一个翻转点已消费则为空操作）
       flushPendingSaveAfterStorageReady_ACU();
       refreshDefaultTableTemplateOnce_ACU(activeCode);
       forceDefaultTableFillPromptsOnce_ACU();
@@ -1278,9 +1278,6 @@ export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurre
       };
   }
 
-// switchIsolationProfile_ACU（切换隔离 Profile 的业务编排）已删除：隔离码切换 UI 已从
-// useDataManagement 移除，全库无任何调用方（G11 跨组线索 1 坐实的死代码）。
-// 隔离标识保留名守卫（isReservedIsolationCode_ACU）仍保留在 shared/data-constants.ts。
 
 // [从 data/repositories/template-preset-repo.ts 移入] 修改当前模板预设名 + 可选持久化
 export function persistCurrentTemplatePresetName_ACU(settingsObj: any, presetName: any, { save = true } = {}): string {
@@ -1427,7 +1424,7 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
         settings_ACU.mergeEndIndex = combinedData.mergeEndIndex || null;
         modifiedFields.push('mergeTargetCount', 'mergeBatchSize', 'mergeStartIndex', 'mergeEndIndex');
 
-        // 自动合并设置：自动合并功能已停用并移除触发链（R8-03），开关恒为关；阈值类字段照常导入以便往返导出。
+        // 自动合并设置：自动合并功能已停用并移除触发链，开关恒为关；阈值类字段照常导入以便往返导出。
         settings_ACU.autoMergeEnabled = false;
         settings_ACU.autoMergeThreshold = combinedData.autoMergeThreshold || 20;
         settings_ACU.autoMergeReserve = combinedData.autoMergeReserve || 0;

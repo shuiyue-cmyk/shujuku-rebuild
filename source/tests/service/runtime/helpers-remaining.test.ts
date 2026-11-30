@@ -441,7 +441,7 @@ describe('handleChatCompletionReady_ACU', () => {
     mockReplaceMinVariables.mockImplementation((s: string) => { callOrder.push('replaceMin'); return s; });
     // 生产 processPromptTemplateContent_ACU 在 replaceMin 之后、parseIf 之前调
     // replaceDbSqlVariables（SQLite 模式的 {[db]/[sql]} 值替换）；顺序用例必须覆盖它，
-    // 否则该步骤被删/错位也绿（preservation review M3）。
+    // 移除或调换这一步时，顺序断言必须失败。
     mockReplaceDbSqlVariables.mockImplementation((s: string) => { callOrder.push('replaceDbSql'); return s; });
     mockParseIfBlockRecursive.mockImplementation((s: string) => { callOrder.push('parseIf'); return s; });
 

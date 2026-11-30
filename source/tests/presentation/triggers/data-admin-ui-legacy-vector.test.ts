@@ -1,5 +1,5 @@
 /**
- * 块 5 复审 R5-06：「迁移旧交火索引」必须产出召回链路实际读取的新版镜像。
+ * 「迁移旧交火索引」必须产出召回链路实际读取的新版镜像。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 

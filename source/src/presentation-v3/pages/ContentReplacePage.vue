@@ -418,7 +418,7 @@ async function onRenamePreset(name: string): Promise<void> {
   if (next) store.renamePreset(name, next);
 }
 
-/** R10B-13：从未存为预设的自定义提示词切走前确认，它切走后无法找回。 */
+/** 从未存为预设的自定义提示词切走前确认，它切走后无法找回。 */
 async function confirmLeaveCustomPrompt(nextName: string): Promise<boolean> {
   if (!store.hasUnsavedCustomPrompt || nextName === store.selectedPresetName) return true;
   return dialogStore.confirm({
@@ -448,7 +448,7 @@ function openPromptSheetForCurrent(): void {
 }
 
 function closePromptSheet(): void {
-  // 面板只在无改动或用户确认放弃后才 emit close：丢掉草稿，避免之后被别的保存顺带写入（R10B-03）
+  // 面板只在无改动或用户确认放弃后才 emit close：丢掉草稿，避免之后被别的保存顺带写入
   store.discardPromptDraft();
   promptSheetOpen.value = false;
   editingPresetName.value = '';

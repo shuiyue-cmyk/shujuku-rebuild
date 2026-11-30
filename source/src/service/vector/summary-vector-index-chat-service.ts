@@ -275,7 +275,7 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
             const container = readIsolatedDataContainer_ACU(message);
             const tagData = container?.[isolationKey];
             if (!tagData?.storageFrame?.summaryVectorIndexFrame) return false;
-            // 写时复制后整体赋值（R5-11）：纯 V2 楼层上 metadata patch 是 no-op、不会换新容器，
+            // 写时复制后整体赋值：纯 V2 楼层上 metadata patch 是 no-op、不会换新容器，
             // 原地删除会连带改掉事务快照引用的同一对象，严格保存失败时回滚就成了空操作。
             const { summaryVectorIndexFrame: _removed, ...restFrame } = tagData.storageFrame;
             const nextContainer = { ...container, [isolationKey]: { ...tagData, storageFrame: restFrame } };

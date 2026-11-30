@@ -1,5 +1,5 @@
 /**
- * R10A-13：新版界面的下载不得在 click 后同步 revoke（WebView2 会取消下载，界面却已提示导出成功）。
+ * 新版界面的下载不得在 click 后同步 revoke（WebView2 会取消下载，界面却已提示导出成功）。
  * 统一走 downloadJsonToHost_ACU：挂在 host document、延迟 revoke。
  *
  * @vitest-environment jsdom

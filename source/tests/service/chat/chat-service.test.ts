@@ -258,7 +258,7 @@ describe('replaceChatMessage_ACU', () => {
     expect(result).toBe(false);
   });
 
-  // R9-01：写回前核对优化开始时的楼层身份；滑动/删楼/切聊天后不得按下标写到别的正文上。
+  // 写回前核对优化开始时的楼层身份；滑动/删楼/切聊天后不得按下标写到别的正文上。
   it('R9-01：带 expected 时楼层正文已变（滑动）则拒绝写回', async () => {
     const { captureChatMessageWriteTarget_ACU } = await import('../../../src/service/chat/chat-message-write-target');
     const chat = [{ is_user: false, mes: '旧 swipe', message_id: 'msg1', extra: {} }];
@@ -2254,7 +2254,7 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     }));
   });
 
-  // ═══ G05-01 / G14-08：遗留字符串形态隔离容器的统一加固 ═══
+  // 遗留字符串形态的隔离数据。
 
   /** 25 个 AI 楼：#0 带 init full；#23（锚点）是旧时代遗留的字符串形态容器（只有 tagA 槽）。 */
   function buildStringContainerBoundaryChat() {
@@ -3013,7 +3013,7 @@ describe('overrideLatestLayerWithTemplateCore_ACU', () => {
     expect(chat[0].TavernDB_ACU_IsolatedData).toBeUndefined();
   });
 
-  // R9-02：sheet_replace 只写回放帧和 canonical 视图；SQLite 内存库仍持有旧行，
+  // sheet_replace 只写回放帧和 canonical 视图；SQLite 内存库仍持有旧行，
   // 下一次写入的全量导出会让旧行复活，且 runtime 与回放的 row_id 错位。
   it('R9-02：SQLite 模式提交成功后重建内存数据库', async () => {
     mockGetChatArray.mockReturnValue([{ is_user: false }]);
@@ -3785,7 +3785,7 @@ describe('向量外置文件删除必须晚于聊天保存', () => {
     expect(mockDeleteSummaryVectorIndexExternal).not.toHaveBeenCalled();
   });
 
-  // R3-11：要删外置向量文件时必须严格保存——非严格保存在宿主 saveChat 缺失时只告警就返回，
+  // 要删外置向量文件时必须严格保存——非严格保存在宿主 saveChat 缺失时只告警就返回，
   // 聊天引用其实没落盘，文件却被删了。
   it('deleteLocalDataInChat：有外置向量文件待删时走严格保存', async () => {
     const manifest = makeVectorManifest('idx-local-delete-strict');

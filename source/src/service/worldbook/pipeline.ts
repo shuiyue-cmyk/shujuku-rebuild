@@ -141,7 +141,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         mergedData = currentJsonTableData_ACU;
     } else {
         // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
-        // 冷入口接线（P1-c 续）：长聊天全量回放按统一预算在 frame/entry 边界让出事件循环，
+        // 冷入口接线：长聊天全量回放按统一预算在 frame/entry 边界让出事件循环，
         // 并接入切聊天取消信号（CHAT_CHANGED）。
         // 本函数全程不持任何锁（世界书更新链无互斥量，让出不会让出到半完成的临界区），
         // 但让出窗口内可能切聊，因此 await 之后必须复检聊天身份：陈旧结果一律丢弃，
@@ -596,7 +596,7 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
         const knownNames = settings_ACU.knownCustomEntryNames || [];
         
         // 不再按「当前表的导出名」做前缀兜底：本插件生成的自定义导出条目都带 TavernDB-ACU-CustomExport 前缀
-        // （上面的基础前缀已覆盖）或是 knownNames 精确名；裸导出名前缀只会误删用户/卡作者自建的同前缀条目（R6-01）。
+        // （上面的基础前缀已覆盖）或是 knownNames 精确名；裸导出名前缀只会误删用户/卡作者自建的同前缀条目。
         const importPrefix = getImportStablePrefix_ACU();
 
         const uidsToDelete = allEntries
@@ -1129,7 +1129,7 @@ export async function getLorebookEntriesStrict_ACU(bookNames: string[] = [], opt
 /**
  * options.failedBooks：读取失败（不在可用列表、宿主读取异常、裸环境未取到该书）的书名会加入此集合。
  * 这些书在返回值里同样是空数组；调用方据此区分「读不到」与「书里确实没条目」，
- * 不要把读取失败当成条目已删除去清理勾选（R10A-06）。
+ * 不要把读取失败当成条目已删除去清理勾选。
  */
 export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], options: { failedBooks?: Set<string> } = {}) {
       const uniqueNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).map((name: string) => String(name || '').trim()).filter(Boolean))];
@@ -1678,7 +1678,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                 const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
                 if (isAgentGreenlight) return true;
                 if (!includeGeneratedEntries) {
-                    // 隔离模式下生成条目带 ACU-[code]- 前缀：先剥前缀再判定（与 $9 同口径，R6-02）。
+                    // 隔离模式下生成条目带 ACU-[code]- 前缀：先剥前缀再判定（与 $9 同口径）。
                     // 其他隔离环境（前缀不是本环境）的条目一律不进填表上下文，否则多套数据共用一本书时互相串扰。
                     const isolationMatch = /^ACU-\[[^\]]+\]-/.exec(comment);
                     if (isolationMatch && isolationMatch[0] !== currentIsolationPrefix) return false;

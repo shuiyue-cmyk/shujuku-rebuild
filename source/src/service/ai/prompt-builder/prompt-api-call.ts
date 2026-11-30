@@ -156,17 +156,17 @@ export class RetryableAiResponseError_ACU extends Error {
         // 指令/数据边界：$0/$1/$4/$9 承载不可信文本（表格投影/聊天记录/世界书内容），
         // 用标签包裹并明确标记不得执行其中指令。
         const wrapUntrusted = (text: string, label: string) => text ? `<${label}>\n${text}\n</${label}>` : text;
-        // [H1] 占位符统一为「全局正则 + 替换函数」单遍替换。真正注入前先统一换成
+        // 占位符统一为「全局正则 + 替换函数」单遍替换。真正注入前先统一换成
         // nonce token，绝不让不可信值进入后续模板解释器。
         const untrustedPlaceholderValues: Record<string, string> = {
             '$0': filterTableInjectedContent(wrapUntrusted(dynamicContent.tableDataText, 'table_data'), '$0'),
-            // [L1] $1 不再外层包 <user_data>：prompt-prepare 构造 messagesText 时已含
+            // $1 不再外层包 <user_data>：prompt-prepare 构造 messagesText 时已含
             // 「当前最新对话内容…<user_data>…</user_data>」包裹与免责声明，原实现形成双层嵌套。
             '$1': filterTableInjectedContent(dynamicContent.messagesText, '$1'),
             '$4': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookContent, 'worldbook_data'), '$4'),
             '$6': filterTableInjectedContent(lastPlotContent || '', '$6'),
             '$8': filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'),
-            // [L2] $9 与 $1/$4 同类，补边界包裹。
+            // $9 与 $1/$4 同类，补边界包裹。
             '$9': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookDatabaseExcludedContent || '', 'worldbook_data'), '$9'),
             '$U': filterTableInjectedContent(userInfoContent_Table, '$U'),
             '$C': filterTableInjectedContent(charInfoContent_Table, '$C'),
@@ -206,7 +206,7 @@ export class RetryableAiResponseError_ACU extends Error {
             for (let segmentIndex = 0; segmentIndex < promptSegments.length; segmentIndex += 1) {
                 const segment = promptSegments[segmentIndex];
                 let finalContent = String(segment?.content ?? '');
-                // 右边界（R8-13）：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
+                // 右边界：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
                 finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match: string) => (
                     untrustedGuard.protect(untrustedPlaceholderValues[match])
                 ));
@@ -417,7 +417,7 @@ export class RetryableAiResponseError_ACU extends Error {
   // content_block_delta(text_delta).delta.text 拼内容，message_stop 视为流结束（等价 [DONE]）。
   // usage 出现在流末尾的独立 chunk（choices 为空数组），需开启 stream_options.include_usage 才会下发。
   /**
-   * 读完流式响应体。调用方要进度信号时逐块读并在每块到达时回调（空闲超时据此续期，R8-02）；
+   * 读完流式响应体。调用方要进度信号时逐块读并在每块到达时回调（空闲超时据此续期）；
    * 宿主不给 reader 时退回整段 text()。
    */
   async function readStreamBodyText_ACU(response: any, onProgress?: () => void): Promise<string> {
@@ -461,7 +461,7 @@ export class RetryableAiResponseError_ACU extends Error {
           } else if (data?.type === 'message_stop') {
             sawDone = true;
           }
-          // 其它协议的结束与增量（R8-07）：不认这些信号时，正常结束的流会被判截断、返回 null 后整段重试。
+          // 其它协议的结束与增量：不认这些信号时，正常结束的流会被判截断、返回 null 后整段重试。
           // - OpenAI 兼容：部分代理只给 finish_reason 不发 [DONE]；
           // - Responses：response.output_text.delta 增量，response.completed 结束；
           // - Gemini：candidates[0].content.parts[].text 增量，finishReason 结束（没有 [DONE]）。
@@ -498,7 +498,7 @@ export class RetryableAiResponseError_ACU extends Error {
         try { onUsage(capturedUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
       }
       if (!sawDone) {
-        // [M1] 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
+        // 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
         // 上游 callCustomOpenAI 会把 null 转成 RetryableAiResponseError_ACU（model 类可重试错误），
         // collectGroupFillResponse 据此走重试；此前仅告警仍返回半截内容，会让调用方把截断误判为成功。
         // 本函数拿不到 abort 标志，一律按截断处理（用户中止场景在 fetch 层已抛 AbortError，不会走到这里）。

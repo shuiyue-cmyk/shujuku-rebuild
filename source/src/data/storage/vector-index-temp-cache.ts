@@ -27,7 +27,7 @@ function isIdbAvailable_ACU(): boolean {
     return typeof indexedDB !== 'undefined';
 }
 
-/** V1-g：open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
+/** open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
 const IDB_OPEN_TIMEOUT_MS_ACU = 10_000;
 
 function openDb_ACU(): Promise<IDBDatabase> {

@@ -1,5 +1,5 @@
 /**
- * templateFollowGlobalFlow — 跟随全局共享流程（S1-2）
+ * templateFollowGlobalFlow — 跟随全局共享流程
  *
  * @vitest-environment jsdom
  */

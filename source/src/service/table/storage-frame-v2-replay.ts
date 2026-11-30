@@ -100,7 +100,7 @@ function buildInflightReplayKey_ACU(
     // 内发生（commit lock 内串行），否则此处只合并同一时刻的请求，语义安全。
     chatIdentityToken_ACU(chat),
     // 宿主切聊天会原地复用同一个 chat 数组，数组令牌不变；楼层对象却全换了新的。
-    // 首尾楼层的对象身份 + 长度区分「同一个数组装着另一个聊天」，免得新聊天拿到上一个聊天的回放（D05-07）。
+    // 首尾楼层的对象身份 + 长度区分「同一个数组装着另一个聊天」，免得新聊天拿到上一个聊天的回放。
     'head', chat.length > 0 && chat[0] && typeof chat[0] === 'object' ? chatIdentityToken_ACU(chat[0]) : 'none',
     'tail', chat.length > 0 && chat[chat.length - 1] && typeof chat[chat.length - 1] === 'object' ? chatIdentityToken_ACU(chat[chat.length - 1]) : 'none',
     'len', chat.length,
@@ -116,7 +116,7 @@ function buildInflightReplayKey_ACU(
 export type TableScheduleSummaryV2_ACU = NonNullable<TableCheckpointV2_ACU['scheduleSummary']>;
 
 /**
- * P1-c：冷回放入口统一使用的让步预算（毫秒）。
+ * 冷回放入口统一使用的让步预算（毫秒）。
  *
  * 长聊天冷 hydrate（切聊加载、可视化器打开）是一次同步密集的全量回放，
  * 在 frame/entry 边界按预算让出事件循环可避免主线程长冻结。
@@ -159,20 +159,8 @@ export function hasStructuralReplayCompatibilityRepairs_ACU(
 }
 
 /**
- * 列身份重绑诊断（Phase 4b）。
- *
- * 刻意**不进** `compatibilityRepairs`：全仓约 18 处直接用
- * `compatibilityRepairs?.length` 作为「拒绝写入 / 拒绝切模板 / 拒绝追平锚点 /
- * blocked_checkpoint_convergence」的硬阻塞条件（storage-frame-v2-persist.ts:492、
- * :529、:634、:1277、:2011、:2041、:2590、:3535、:3914；chat-service.ts:886、:905、
- * :1572、:1625、:2542；mixed-storage-decision.ts:238、:247；
- * manual-catch-up-provisional-bridge.ts:566、:682、:768），这些点绕过了
- * `hasStructuralReplayCompatibilityRepairs_ACU` 的 provisional 过滤，因此
- * `severity: 'provisional'` 在那里不起作用。
- *
- * 列重绑同样是确定性映射：同一份 frame + 同一份 schema 每次回放结果相同，不依赖
- * 任何临时构造，也没有需要 checkpoint 固化的状态。它只写稳定日志，不驱动收敛，
- * 更不向 replay 结果暴露会被调用方误当作持久化状态的诊断字段。
+ * 列名重绑由帧和表结构唯一决定，不需要固化。
+ * 诊断仅写日志。若加入 compatibilityRepairs，仍以该数组非空判定只读的调用方会误拦写入或模板切换。
  */
 /**
  * Tier-1 兼容宽容回放结果的诊断载体（仅 baseKind='compat_tolerant_replay' 携带）。
@@ -252,7 +240,7 @@ export function createLegacyToleranceReport_ACU(): LegacyToleranceReport_ACU {
 export const V2_COMPAT_READONLY_MARKER_ACU = '仅可经兼容宽容回放读出';
 
 /**
- * 兼容只读态的用户指引（G13-02 统一口径）：按是否含 sheetKey 身份归并分支，
+ * 兼容只读态的用户指引：按是否含 sheetKey 身份归并分支，
  * 说明系统的真实行为——不含身份归并的兼容结果由加载路径在后台自动固化为过渡根
  * （scheduleCompatTransitionFixation_ACU，没有手动固化按钮）；含身份归并的不会
  * 自动固化，且当前版本没有身份归一化自助修复入口，只能指向真实存在的
@@ -1219,14 +1207,14 @@ function getValidatedTimelineCheckpointsForFrame_ACU(
   return checkpoints.filter(checkpoint => checkpoint.timeline !== undefined);
 }
 
-// 分句与写入期共用 shared/sql-statement-splitter（R1-05），写入与回放切分口径一致。
+// 分句与写入期共用 shared/sql-statement-splitter，写入与回放切分口径一致。
 function normalizeSqlStatementForReplay_ACU(statement: string): string {
   return normalizeStatementValues(normalizeSqlStructure(statement));
 }
 
 function normalizeSqlStatementsForReplay_ACU(statements: string[], options: { alignedParams?: boolean } = {}): string[] {
   if (options.alignedParams) {
-    // R2B-10：带参数时每条存储语句对应一组参数（写入期按单条语句绑定执行），不能再分句后整体过滤，
+    // 带参数时每条存储语句对应一组参数（写入期按单条语句绑定执行），不能再分句后整体过滤，
     // 否则后面的参数全部错位。存储语句切出的不是恰好一条时 fail-closed。
     return statements.map((statement, index) => {
       const pieces = splitSqlStatements_ACU(stripHtmlCommentMarkersOutsideSqlLiterals_ACU(String(statement || '')).trim());
@@ -1844,7 +1832,7 @@ async function applySqlBatchOperationV2_ACU(
     lenient: true,
     ambiguousAliases: conflicts,
   });
-  // 列名重绑（计划 Phase 4）：仅 sql_sheet_batch 执行。sql_batch 是旧无归属类型，
+  // 列名重绑：仅 sql_sheet_batch 执行。sql_batch 是旧无归属类型，
   // 不做列重绑（计划 3.2）。表重绑已把目标表改写为当前物理名，故列别名以该
   // 物理名为 key 查询。列重绑抛错不捕获，让调用点的既有 wrapper 附加
   // messageIndex / seq / operationIndex 上下文；不提供 lenient（计划 4.1）。
@@ -1898,7 +1886,7 @@ async function applySqlBatchOperationV2_ACU(
       targetTableName,
       {
         ambiguousColumns: columnConflicts.get(targetTableName),
-        // Phase 6：歧义拒绝时给出全部候选列与各自证据来源。
+        // 歧义拒绝时给出全部候选列与各自证据来源。
         resolveAmbiguity: candidatesByAlias
           ? alias => candidatesByAlias.get(alias.toLowerCase()) || []
           : undefined,
@@ -3418,7 +3406,7 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
     return false;
   }
 
-  // 锁外计算 cutoff 与目标楼层（R2B-06）：记下当时的聊天形状，锁内复核，变了就放弃固化。
+  // 锁外计算 cutoff 与目标楼层：记下当时的聊天形状，锁内复核，变了就放弃固化。
   const chatShapeAtPlan = `${chat.length}|${computeReplayHeadRevisionDigest_ACU(chat, isolationKey)}`;
   const tolerant = await replayWithLegacyTolerances_ACU(chat, isolationKey);
   // 身份归并不是可自动固化的容忍项：mergeLegacySheetIdentities_ACU 按模板 key /

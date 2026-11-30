@@ -311,7 +311,7 @@ function buildNewSheet_ACU(op: any, newKey: string, orderNo: number) {
     const updateConfig = { ...updateConfigRaw, uiSentinel: -1 };
     const exportConfig = sanitizeAddSheetConfig_ACU(op?.exportConfig, buildDefaultExportConfig_ACU(sheetName), 'exportConfig');
 
-    // G09-06：新建表本地必产 DDL（对齐 v3 的「DDL 必须非空且与表头逐列匹配」口径）。
+    // 新建表本地必产 DDL（对齐 v3 的「DDL 必须非空且与表头逐列匹配」口径）。
     // 此前 v2 add_sheet 不产 DDL，与 v3/保存链语义分叉；生成走与 fallback schema 同一份
     // 列身份契约（英文/ASCII 物理列名 + `-- 中文表头` 注释，首列 row_id INTEGER PRIMARY KEY）。
     const ddlHeaderRow = ['row_id', ...headers];
@@ -497,7 +497,7 @@ function applySheetContentPatch_ACU(sheet: any, sheetKey: string, rawPatch: any)
             }
         });
         const newRow = new Array(headerRow.length).fill('');
-        // G09-06：新增行分配与编辑器 addRow 同款的临时 row_id（此前写 null——空 row_id 的行
+        // 新增行分配与编辑器 addRow 同款的临时 row_id（此前写 null——空 row_id 的行
         // 不进数据增量，模板保存时会被 normalizeCanonicalTableRows_ACU 按「该行已被删除」静默移除）。
         newRow[0] = createVisualizerTempRowId_ACU();
         headers.forEach((header, headerIndex) => {
@@ -750,12 +750,8 @@ export function compileTemplateAssistantDraft_ACU(input: {
         throw new Error('缺少合法 draft.operations');
     }
 
-    // G09-06【生产不可达，保留原因】：以下 v1/v2 增量协议编译路径在生产中不可达——
-    // 请求侧协议门禁恒为 v3（service.ts：UI 不传 protocolVersion，v3 请求下一律拒绝 v1/v2 输出）。
-    // 未删除的原因：v3 与 v1/v2 复用同一套解析/信封校验/提示词组装入口与大量辅助函数，
-    // 且 service 层众多共享基础设施测试以 v2 draft 作轻量夹具，整体删除波及面过大（见第二轮复审台账 G09-06）。
-    // 为防止未来重新接回 v2 时与 v3/保存链语义分叉：addRows 已分配编辑器同款临时 row_id
-    // （createVisualizerTempRowId_ACU），buildNewSheet_ACU 已本地必产 DDL（对齐 v3 硬性要求）。
+    // 生产请求仅使用 v3。以下 v1/v2 编译路径仍供共享的校验、提示词组装和测试使用。
+    // 旧协议的新增行也要分配可视化编辑器使用的临时 row_id，新表必须带 DDL。
     const protocolVersion = draft?.protocolVersion === 1 ? 1 : 2;
     const candidateData = clone_ACU(tempData);
     const orderedSheetKeys = getBaseOrderedSheetKeys_ACU(candidateData, input.sheetOrder);
@@ -1080,7 +1076,7 @@ function compileTemplateAssistantDraftV3_ACU(
         const beforeName = String(sheet.name || targetSheetKey);
         const normalized = normalizeV3FullSheet_ACU(result.sheet, targetSheetKey);
         // 隐藏列集合与列/表别名存在 sourceData 里，模型看到的快照不含它们，回显自然会丢：
-        // 以本地原表为准合并回去，否则休眠列被唤醒、改名继承链断开（R6-05）。
+        // 以本地原表为准合并回去，否则休眠列被唤醒、改名继承链断开。
         const localSourceData = isObject_ACU(sheet?.sourceData) ? sheet.sourceData : {};
         TEMPLATE_ASSISTANT_V3_AUX_KEYS_ACU.forEach((key) => {
             if (Object.prototype.hasOwnProperty.call(localSourceData, key) && localSourceData[key] !== undefined) {

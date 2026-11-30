@@ -207,7 +207,7 @@ describe('chat mutation scheduler', () => {
     expect(h.refreshUI).toHaveBeenCalledTimes(2);
   });
 
-  // R9-03：删楼与滑动落在同一防抖窗口时，合并轮仍须先做删楼恢复。
+  // 删楼与滑动落在同一防抖窗口时，合并轮仍须先做删楼恢复。
   it('R9-03：删楼后紧接滑动合并成一轮时仍执行删楼恢复，dirty 按删楼标记', async () => {
     scheduleChatMutationRefresh_ACU('chat_modified_deleted');
     await vi.advanceTimersByTimeAsync(300);

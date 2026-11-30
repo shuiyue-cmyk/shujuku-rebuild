@@ -5,7 +5,7 @@
  * 叠加当前 swipe 的 delta。删楼让该楼 delta 消失，折叠结果回到剩余链。
  * schema 1 全量快照只在读取时当成 swipe 0 的基线，成功写入才升级。
  *
- * P1 加固保留：前缀指纹兼容门控、修订号乐观锁、宽容抢救诊断，一行不弱化。
+ * 读写约束：前缀指纹兼容门控、修订号乐观锁、宽容抢救诊断。
  */
 
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../../data/gateways/chat-gateway';
@@ -674,7 +674,7 @@ function foldAndRecordReadDiagnostics_ACU(messages: any[]): AgentModuleFoldResul
  * 读取当前生效的资料快照。
  * 从最近的 checkpoint 起按楼层顺序叠加当前 swipe 的 delta。全程无合法基线但存在损坏快照时，
  * 对最靠近末楼的一份做宽容抢救并记录诊断——数据消失必须可解释。水位不再按数组长度钳制。
- * P1 前缀指纹门控保留在折叠基线采纳环节（deps 注入）：水位前的删楼/替换使基线失配即跳过。
+ * 前缀指纹门控保留在折叠基线采纳环节（deps 注入）：水位前的删楼/替换使基线失配即跳过。
  * @param chat 聊天数组，缺省取当前聊天
  * @returns 折叠后的快照；没有任何资料时返回 settledThroughIndex = -1 的空快照
  */
@@ -834,7 +834,7 @@ export async function writeAgentModuleFields_ACU(chat: any[], targetIndex: numbe
 
 /**
  * 一次性折叠快照与分栏视图，并保留损坏帧的结构化诊断供提交门禁使用。
- * （S11-TT：$FIELD 权威读取与融合提交共用同一折叠入口。）
+ * $FIELD 读取与逐栏提交共用同一折叠入口。
  */
 export function readAgentModuleFoldState_ACU(chat: any[]): AgentModuleFoldResult_ACU {
   return foldAgentModuleSnapshot_ACU(chat, agentModuleFrameDeps_ACU());
@@ -1063,9 +1063,9 @@ function fieldCommitApplyPromotion_ACU(
 }
 
 /**
- * 逐栏写齐（complete）的记录提升为正式领域条目（R4-02）。
+ * 逐栏写齐（complete）的记录提升为正式领域条目。
  *
- * 帧层仍按 T2 锁定：fieldUpserts 本身不投影领域数组。提升在提交层完成——把写齐的记录转成整行
+ * 帧层仍遵循同一规则：fieldUpserts 本身不投影领域数组。提升在提交层完成——把写齐的记录转成整行
  * upsert，走与整行契约同一个事务（同一套校验、证据门、卷生命周期与修订号推进），再以普通快照写入落盘。
  * 否则 $HOOKS_LEDGER 等读口与下游结算永远看不到逐栏结果，而工作流照样推进结算水位。
  * hooks / infoGap / chronology / webRefs 逐条试提升，单条不合规只留草稿；storyArc 有跨条约束（唯一 active 卷等），整批提升。
@@ -1120,14 +1120,14 @@ function fieldCommitPromote_ACU(input: {
 }
 
 /**
- * 融合提交（S11-TT 双模 Mode F 生产入口）。
+ * 融合提交（生产入口）。
  *
  * 上游 agent-module-field-commit.ts 在此拆解并入现有帧/plan 路径，不另起文件、
  * 不另起写旁路：解析走受限 SQL 白名单（protocol），栏目校验走领域规则（本函数内
  * fieldCommitProblem_ACU，与事务层同强度），复算走 SQL 分栏层（只校验不持久化），
  * 持久化唯一形态是帧内 fieldUpserts delta（planAgentModuleFieldWrite_ACU），并受
- * P1 三门约束——聊天身份/目标楼层门、帧损坏门、保存前后基线/折叠回读门。
- * 有意不移植上游的领域提升（domainUpserts）：T2 锁定 partial/complete 均不投影
+ * 三门约束——聊天身份/目标楼层门、帧损坏门、保存前后基线/折叠回读门。
+ * 有意不移植上游的领域提升（domainUpserts）：partial/complete 均不投影
  * 领域数组，完整条目只由整条 writes 路径产生；删除既有领域条目同样不支持，
  * 请走整行 retire。
  */
@@ -1485,7 +1485,7 @@ function rejectSnapshotEdit_ACU(message: string, details?: Record<string, unknow
  * @param raw 用户编辑后的快照对象（可只带 hooks / infoGap / constraints / storyArc）
  * @param chat 聊天数组，缺省取当前聊天
  * @param options.expectedRevisions 用户载入草稿时各模块的修订号；与当前不一致说明编辑期间资料已被更新
- *   （通常是续写 Agent 写入），用陈旧草稿整体替换会抹掉那些写入，整份拒绝（R10A-09）
+ *   （通常是续写 Agent 写入），用陈旧草稿整体替换会抹掉那些写入，整份拒绝
  * @returns 落盘后的快照
  */
 export async function replaceAgentModuleSnapshotByUser_ACU(

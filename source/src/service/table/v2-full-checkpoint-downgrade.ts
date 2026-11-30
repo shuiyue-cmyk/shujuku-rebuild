@@ -1,6 +1,6 @@
 /**
  * V2 单根不变量的共用工具：同一隔离键同一时刻只允许一个 full checkpoint。
- * 由混合存储提交（mixed-storage-commit）抽出，硬删表的终态根也复用（R2B-07）。
+ * 由混合存储提交（mixed-storage-commit）抽出，硬删表的终态根也复用。
  */
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { countAiFloors_ACU } from '../../shared/ai-floor';

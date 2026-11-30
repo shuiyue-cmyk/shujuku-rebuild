@@ -1,5 +1,5 @@
 /**
- * service/chat/checkpoint-delete-guard.ts — 删楼 checkpoint 保管库与前移恢复（S0-4）
+ * service/chat/checkpoint-delete-guard.ts — 删楼 checkpoint 保管库与前移恢复
  *
  * 背景：宿主的 MESSAGE_DELETED 在消息已从 chat 数组 splice 并保存之后才触发。
  * 被删楼层携带的 full checkpoint（回放根）、perSheetCheckpoints（休眠表恢复数据 /
@@ -297,7 +297,7 @@ export function installCheckpointDeleteGuard_ACU(): void {
 }
 
 function ensureTargetFrame_ACU(message: any, isolationKey: string): TableStorageFrameV2_ACU {
-    // G05-01：嫁接目标楼的容器可能是遗留字符串形态——直接置 {} 会把该楼全部隔离标签槽的
+    // 嫁接目标楼的容器可能是遗留字符串形态——直接置 {} 会把该楼全部隔离标签槽的
     // 数据静默清空并随严格保存落盘。统一走 repo 层规范化：先解析保留其他标签槽，按对象形态写回。
     const container: Record<string, any> = ensureWritableIsolatedDataContainer_ACU(message);
     if (!container[isolationKey] || typeof container[isolationKey] !== 'object') {
@@ -441,7 +441,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         maintenanceMode: 'exclusive',
         guardChatSwitch: true,
     }, async (): Promise<CheckpointDeleteRecoveryResult_ACU> => {
-        // chat 在锁外取得：等锁期间宿主换了聊天数组就放弃，不得把旧聊天的产物嫁接进新聊天（R3-09）。
+        // chat 在锁外取得：等锁期间宿主换了聊天数组就放弃，不得把旧聊天的产物嫁接进新聊天。
         if (getChatArray_ACU() !== chat || String(currentChatFileIdentifier_ACU || '') !== chatKey) {
             return { recovered: false, graftedCount: 0 };
         }

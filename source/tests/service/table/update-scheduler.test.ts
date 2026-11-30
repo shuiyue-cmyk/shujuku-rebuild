@@ -570,7 +570,6 @@ describe('executeAutoUpdatePlan_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(mockGrouped).toHaveBeenCalledTimes(1);
-    // G02-04：skipProfileSwitch/forceDirectApi 死参数已删，调度层不再向 runner 传假象标志。
     expect(mockGrouped).toHaveBeenCalledWith([
       expect.objectContaining({ key: 'group_a', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_0'], requestOptions: null }),
       expect.objectContaining({ key: 'group_b', groupId: 1, indices: [2], batchSize: 2, sheetKeys: ['sheet_1'], requestOptions: null }),
@@ -615,7 +614,7 @@ describe('executeAutoUpdatePlan_ACU', () => {
     expect(clean.postCommitWarnings).toBeUndefined();
   });
 
-  // G03-06：staging runner（executeAutoFillStagingGroups_ACU）的返回类型声明了
+  // staging runner（executeAutoFillStagingGroups_ACU）的返回类型声明了
   // postCommitWarnings，调度层按有值消费——锁定这条契约两端的接线。
   it('staging runner 带回的 postCommitWarnings 同样汇总到结果里', async () => {
     const plan = {

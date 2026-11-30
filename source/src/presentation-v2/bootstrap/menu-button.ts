@@ -1,5 +1,5 @@
 /**
- * menu-button — 在 host document 的 #extensionsMenu 中挂 UI v2 按钮（D15）
+ * menu-button — 在 host document 的 #extensionsMenu 中挂 UI v2 按钮
  *
  * 依赖 host document 解析（D15.1），因此也只在 host document 上注册按钮。
  *

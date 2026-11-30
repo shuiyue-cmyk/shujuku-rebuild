@@ -556,7 +556,7 @@ export async function resolveSummaryVectorMirrorHead_ACU(
         checkpoint,
         head,
         vectorRevision: computeSummaryVectorMirrorHeadRevision_ACU(checkpoint.vectorRevision, appliedDeltaEntryIds),
-        // 只列 head 行实际引用的 pack：被 refresh 取代的旧 pack 召回时不必再下载（R5-02）。
+        // 只列 head 行实际引用的 pack：被 refresh 取代的旧 pack 召回时不必再下载。
         // GC 可达性另按原始 frame 收集，不受此处影响。
         packRefs: Array.from(packRefsByHash.values()).filter((ref) => usedPackHashes.has(ref.packHash)),
         rowSourceHashes,

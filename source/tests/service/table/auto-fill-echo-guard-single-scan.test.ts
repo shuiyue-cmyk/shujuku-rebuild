@@ -1,6 +1,6 @@
 /**
  * tests/service/table/auto-fill-echo-guard-single-scan.test.ts
- * P2-2：GENERATION_ENDED 的多趟全量扫描收敛成开头一次。
+ * GENERATION_ENDED 的多趟全量扫描收敛成开头一次。
  *
  * 旧实现对同一条 chat 数组重复扫描：宽档签名（正序计数 + 一次逆扫找末楼 + 再一次逆扫取 mes）
  * ＋窄档 AI 楼数（两次 filter 拷贝）＋同步 sha256，合计 4~5 趟。

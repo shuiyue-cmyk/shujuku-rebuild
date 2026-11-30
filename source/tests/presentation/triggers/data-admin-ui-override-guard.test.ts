@@ -1,6 +1,6 @@
 /**
  * tests/presentation/triggers/data-admin-ui-override-guard.test.ts
- * G12-02：「用模板覆盖最新一层」的破坏性确认改异步弹框后，确认期间聊天被程序化切换时必须放弃，
+ * 「用模板覆盖最新一层」的破坏性确认改异步弹框后，确认期间聊天被程序化切换时必须放弃，
  * 不能把覆盖落到用户没确认过的聊天上（执行核心按执行时刻的聊天定位最新层）。
  *
  * @vitest-environment jsdom

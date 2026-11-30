@@ -440,7 +440,7 @@ describe('FormFillPage', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
     };
 
-    // 这三项此前完全不参与判据（G03-05）：改任何一项都应显示「自定义」
+    // 这三项此前完全不参与判据：改任何一项都应显示「自定义」
     await setField('填表最大重试', '5');
     expect(settings.tableMaxRetries).toBe(5);
     expect(advancedButton().textContent).toContain('自定义');
@@ -663,7 +663,7 @@ describe('FormFillPage · 手动填表面板', () => {
   // 上游 issue #18 第四条：零提交失败时 service 已回滚清理并落盘，toast 必须如实告知。
   it('手动填表零提交失败时提示已回滚清理', async () => {
     const { mount, orchestrate } = await mountFormFillPage();
-    // service 层失败文案自带回滚说明（与 failManualRefillSession 同形），页面只展示一次（D03-05）。
+    // service 层失败文案自带回滚说明（与 failManualRefillSession 同形），页面只展示一次。
     orchestrate.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。（本次未写入任何数据，已回滚清理）', rolledBackCleanup: true });
 
     const button = Array.from(document.querySelectorAll('button'))

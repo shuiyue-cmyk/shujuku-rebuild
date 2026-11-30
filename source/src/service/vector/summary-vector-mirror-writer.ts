@@ -181,7 +181,7 @@ function generateVectorDeltaEntryId_ACU(): string {
 
 /**
  * 当前隔离槽全部镜像 frame 的结构签名（checkpoint 修订号 + 各层 delta entryId）。
- * writer 与 rebuild 之间没有互斥，派生写入也不 bump 表格修订号（R5-07）：
+ * writer 与 rebuild 之间没有互斥，派生写入也不 bump 表格修订号：
  * 提交前比对签名，镜像在 embedding 期间被改写过就放弃本次计划，交回队列按新 head 重放。
  */
 function computeSummaryVectorMirrorFramesSignature_ACU(chat: any[], isolationKey: string): string {
@@ -399,7 +399,7 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
     );
     const rowsById = new Map(prepared.rows.map((row) => [row.rowId, row]));
     // 时间线只看 rowId，看不出正文是否变化：refresh 前比对 head 中该行写入时的源文本哈希，
-    // 只重嵌真正变了的行（R5-02），否则每次 flush 都会把整张表重嵌一遍。
+    // 只重嵌真正变了的行，否则每次 flush 都会把整张表重嵌一遍。
     plans = await dropUnchangedRefreshes_ACU(plans, head, rowsById);
     if (plans.length === 0) {
         return emptyResult_ACU({
@@ -530,7 +530,7 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
             workingDataMode: 'none',
         }, async (ctx) => {
             ctx.assertFresh?.('vector_mirror:before_delta_write');
-            // 队列墓碑协议（R5-10）：删除索引 / 清空队列后，在飞的 flush 不得再提交。
+            // 队列墓碑协议：删除索引 / 清空队列后，在飞的 flush 不得再提交。
             if (options.expectedFlushScopeKey && options.expectedFlushGeneration != null) {
                 await assertSummaryVectorFlushGenerationCurrent_ACU(options.expectedFlushScopeKey, options.expectedFlushGeneration);
             }

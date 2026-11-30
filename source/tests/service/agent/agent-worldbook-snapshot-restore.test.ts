@@ -76,7 +76,7 @@ describe('restoreAgentWorldbookSnapshotEntries_ACU', () => {
     expect(mockSetEntries).not.toHaveBeenCalled();
   });
 
-  // R4-07：与接管停用同口径——用户改过注释的条目整条跳过，连接管块也不剥（块里是之后恢复的依据），
+  // 与接管停用同口径——用户改过注释的条目整条跳过，连接管块也不剥（块里是之后恢复的依据），
   // 不再「先剥再靠整体回滚补救」。
   it('does not touch a user-edited entry at all (keeps takeover metadata, counts as skipped)', async () => {
     const comment = '用户修改后的正文\n<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';

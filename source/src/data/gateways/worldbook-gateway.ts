@@ -406,9 +406,8 @@ const WORLD_INFO_MODULE_URL_ACU = '/scripts/' + 'world-info.js';
 let worldInfoModulePromise_ACU: Promise<any> | null = null;
 
 /**
- * 动态 import 宿主 world-info 模块（带缓存）。
- * 失败时清空缓存，让宿主尚未加载完的早期调用有机会重试。
- * 插件运行在宿主主窗口，与宿主共享同一模块实例（油猴 iframe 形态已移除，R1-06）。
+ * 动态导入宿主的 world-info 模块并共享同一实例。
+ * 导入失败时清空缓存，以便宿主加载完毕后重试。
  */
 export function loadHostWorldInfoModule_ACU(): Promise<any> {
   if (!worldInfoModulePromise_ACU) {

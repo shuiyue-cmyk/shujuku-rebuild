@@ -67,7 +67,7 @@ vi.mock('../../../src/service/table/schema-migration-preflight', () => ({
   preflightSchemaMigrations_ACU: mockPreflightSchemaMigrations,
 }));
 
-// G09-07 保存路径测试用：直接执行变更并返回成功（不触真实宿主保存）
+// 测试中执行变更并返回成功，跳过宿主保存。
 vi.mock('../../../src/service/settings/settings-write-service', () => ({
   withSettingsWrite_ACU: (_keys: unknown, mutate: () => void) => {
     try {

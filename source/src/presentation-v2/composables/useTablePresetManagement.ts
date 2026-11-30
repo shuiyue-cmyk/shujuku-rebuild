@@ -115,7 +115,7 @@ export function useTablePresetManagement() {
   }
 
   async function run<T>(action: () => Promise<T> | T): Promise<T | null> {
-    // R10A-23：在途时拒绝重入，避免连点并发切两次预设/删两次。
+    // 在途时拒绝重入，避免连点并发切两次预设/删两次。
     if (busy.value) return null;
     busy.value = true;
     message.value = null;
@@ -132,7 +132,7 @@ export function useTablePresetManagement() {
 
   /**
    * 带破坏性确认与单次 stale 重试的预设应用（editPreset / setAsDefault /
-   * deletePreset 默认回退共用）。updateGlobal:true 时（S1-3）全局切换会经协调器，
+   * deletePreset 默认回退共用）。updateGlobal:true 时全局切换会经协调器，
    * 与 chat 路径一样可能返回破坏性 blockers。
    */
   async function applyPresetWithDestructiveConfirmAndRetry(
@@ -164,7 +164,7 @@ export function useTablePresetManagement() {
 
   /** 打开可视化表格编辑器；编辑当前生效的模板。 */
   async function openVisualizer(): Promise<void> {
-    // R10B-06：进入编辑器会卸载当前页，先过页内未保存修改的守卫
+    // 进入编辑器会卸载当前页，先过页内未保存修改的守卫
     if (!(await canLeaveCurrentPage())) return;
     await run(async () => {
       const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
@@ -184,7 +184,7 @@ export function useTablePresetManagement() {
       toast.warning('默认预设不能直接编辑，请从默认新建后修改。');
       return;
     }
-    // R10B-06：先过页面守卫，再切预设，避免用户取消后预设已被切走
+    // 先过页面守卫，再切预设，避免用户取消后预设已被切走
     if (!(await canLeaveCurrentPage())) return;
     await run(async () => {
       const preset = getTemplatePreset_ACU(normalized);
@@ -216,7 +216,7 @@ export function useTablePresetManagement() {
     }
     const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
     await run(async () => {
-      // S1-3：当前聊天 inherit_global 时设默认会经协调器切换生效模板，
+      // 当前聊天 inherit_global 时设默认会经协调器切换生效模板，
       // 破坏性 blockers 需确认重试；失败则全局默认不变（fail-closed）。
       const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
         source: 'v2_table_drawer_set_default',
@@ -228,7 +228,7 @@ export function useTablePresetManagement() {
       const applyWarning = getTemplateApplyWarning_ACU(result);
       if (applyWarning) toast.warning(applyWarning, { muteable: false, durationMs: 6000 });
       toast.success(`「${normalized || '默认预设'}」已设为全局默认。`);
-      // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
+      // 当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
       if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
         await promptFollowGlobalAfterSetDefault_ACU({
           dialogStore,
@@ -261,7 +261,7 @@ export function useTablePresetManagement() {
       const wasGlobalDefault = defaultPresetName.value === normalized;
       const wasActive = normalizeTemplatePresetSelectionValue_ACU(resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true })) === normalized;
       if (wasGlobalDefault) {
-        // S1-3：回退到内置默认模板同样经协调器（inherit_global 聊天生效模板会变），
+        // 回退到内置默认模板同样经协调器（inherit_global 聊天生效模板会变），
         // 破坏性 blockers 需确认重试；失败则中止删除（fail-closed）。
         const globalResult = await applyPresetWithDestructiveConfirmAndRetry('', {
           source: 'v2_table_drawer_delete_default_fallback',

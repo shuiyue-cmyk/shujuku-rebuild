@@ -75,5 +75,3 @@ describe('addDataIsolationHistory_ACU', () => {
     expect(mockSaveGlobalMeta).toHaveBeenCalled();
   });
 });
-
-// ensureProfileExists_ACU 已随隔离码切换死代码群删除（G11-02 关联清理），其专属用例一并移除。

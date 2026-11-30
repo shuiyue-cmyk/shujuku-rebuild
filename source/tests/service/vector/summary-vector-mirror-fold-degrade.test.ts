@@ -1,5 +1,5 @@
 /**
- * 块 5 复审 R5-05：向量镜像不可用时折叠降级，不阻塞表格 compaction。
+ * 向量镜像不可用时折叠降级，不阻塞表格 compaction。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 

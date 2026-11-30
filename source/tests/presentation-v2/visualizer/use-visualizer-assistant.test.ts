@@ -849,7 +849,7 @@ describe('useVisualizerAssistant', () => {
     expect(assistant.isTurnAllHighRiskConfirmed(otherTurn as any)).toBe(false);
   });
 
-  // R10A-05：同一张表既改结构又改行数据时，模板保存只迁移结构、数据保存拒绝混入模板改动，两条路都存不了；
+  // 同一张表既改结构又改行数据时，模板保存只迁移结构、数据保存拒绝混入模板改动，两条路都存不了；
   // 在应用前拦下并引导分两步。行级对比改为按列名，列重排不再记出一批伪更新。
   async function applyCandidate(candidate: any) {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');

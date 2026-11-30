@@ -597,7 +597,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
   /**
    * 合并全聊天表格数据（V2 路径走冷回放）。
    *
-   * @param options.yieldBudgetMs 冷回放让步预算（P1-c）。缺省/非正数 = 永不让出，
+   * @param options.yieldBudgetMs 冷回放让步预算。缺省/非正数 = 永不让出，
    *   既有调用方行为完全不变；显式传入时按 COLD_REPLAY_YIELD_BUDGET_MS_ACU 让出事件循环，
    *   并显式声明只读路径（updateRuntimeState:false）——回放核心仅在该路径接受让步。
    * @param options.signal 聊天变更取消信号（取自 getChatMutationAbortSignal_ACU）。

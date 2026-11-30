@@ -2,7 +2,6 @@ import { getCurrentWorldbookConfig_ACU } from '../../service/settings/settings-r
 import { jQuery_API_ACU } from '../dom-utils';
 
 // status-display.ts — 手动更新的交火索引提示 + 填表停止按钮绑定
-// （旧弹窗的「立即手动更新」按钮已不存在，按钮状态同步随旧弹窗一并删除，R9-11）
 
   export function shouldShowVectorMemoryManualUpdateWarning_ACU() {
     try {
@@ -12,7 +11,6 @@ import { jQuery_API_ACU } from '../dom-utils';
     }
   }
 
-  // [T173] 填表停止按钮绑定
   export function bindTableFillStopButton_ACU(buttonId: string, onStop: any) {
     const $stopButton = jQuery_API_ACU(`#${buttonId}`);
     if ($stopButton.length) {

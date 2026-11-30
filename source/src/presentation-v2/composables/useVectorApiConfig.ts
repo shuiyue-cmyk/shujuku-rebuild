@@ -62,7 +62,7 @@ export function useVectorApiConfig() {
   }
 
   function save(): boolean {
-    // R10A-08：先在副本上组装并校验；通过后经带回滚的事务式更新写入活配置。
+    // 先在副本上组装并校验；通过后经带回滚的事务式更新写入活配置。
     // 原先先改活引用再校验，校验失败时非法配置已生效，下一次任何保存都会把它落盘。
     const batchSize = normalizeRerankBatchSize_ACU(form.rerankBatchSize);
     form.rerankBatchSize = batchSize;

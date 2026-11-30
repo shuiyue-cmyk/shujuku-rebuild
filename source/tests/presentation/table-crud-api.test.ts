@@ -441,7 +441,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
-  // ─── 表格锁对开放 API 生效（S2-2）───
+  // ─── 表格锁对开放 API 生效───
   describe('表格锁对 CRUD API 生效', () => {
     // scopeKey = 'chat-a::'（currentChatFileIdentifier='chat-a'，isolationKey=''）
     function setLocks(bucket: any) {
@@ -843,7 +843,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
-  // R9-06：数据对象里的选项字段（isImportMode / silent / skipNotify）读作选项后不得再当列名。
+  // 数据对象里的选项字段（isImportMode / silent / skipNotify）读作选项后不得再当列名。
   describe('R9-06 数据对象里的选项字段', () => {
     it('insertRow 数据里带 isImportMode 时照常写入，选项字段不进 SQL', async () => {
       const result = await api.insertRow('背包物品表', { '物品名': '钢剑', isImportMode: true });
@@ -861,7 +861,7 @@ describe('createTableCrudApi — SQLite 模式', () => {
     });
   });
 
-  // R9-05：row_id 是行身份，锁、向量索引都按它挂靠；CRUD 不得改写。
+  // row_id 是行身份，锁、向量索引都按它挂靠；CRUD 不得改写。
   describe('R9-05 不允许改写 row_id', () => {
     it.each([
       ['列下标 0', 0],

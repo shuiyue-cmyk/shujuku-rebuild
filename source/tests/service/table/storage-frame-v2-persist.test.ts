@@ -3893,7 +3893,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
       expect(tagData.independentData?.sheet_b).toBeUndefined();
       expect(tagData.storageFrame.perSheetCheckpoints.sheet_b).toBeUndefined();
     }
-    // R2B-07：同隔离键只留目标楼层这一个 full 根；历史根同事务降级为帧内 data_replace fallback（不含已删表）。
+    // 同隔离键只留目标楼层这一个 full 根；历史根同事务降级为帧内 data_replace fallback（不含已删表）。
     const historicalFrame = historical.TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(historicalFrame.checkpoint).toBeUndefined();
     expect(historicalFrame.logEntries[0]).toMatchObject({
@@ -4299,7 +4299,7 @@ describe('persistTableMutationLogBatchV2_ACU', () => {
     expect(mocks.saveChatStrict).not.toHaveBeenCalled();
   });
 
-  // R2B-09：候选聊天不再整份深克隆（长聊天正文每批 stringify+parse）；非目标消息直接复用原对象。
+  // 候选聊天不再整份深克隆（长聊天正文每批 stringify+parse）；非目标消息直接复用原对象。
   it('R2B-09：batch 候选只替换目标消息，非目标消息复用原对象且原消息在保存前不被改动', async () => {
     const checkpointMessage = seedFrame({ logEntries: [] });
     const userMessage = { is_user: true, mes: '很长的正文'.repeat(100) };

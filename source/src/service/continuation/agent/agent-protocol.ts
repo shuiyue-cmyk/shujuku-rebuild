@@ -410,7 +410,7 @@ export function parseAgentResearcherToolCalls_ACU(raw: string | null | undefined
 }
 
 /**
- * 普通可写子代理的即时写工具解析（S11-TT 双模 Mode F）。
+ * 普通可写子代理的即时写工具解析。
  * write_sql 只在普通可写子代理的运行时提取；主 Agent 和终审仍用只读解析器。
  * 非工具输出返回 null（调用方按最终契约解析）；write_sql 形态非法时抛出协议错误。
  */
@@ -1380,7 +1380,7 @@ export function compactAgentProtocolError_ACU(error: unknown): string {
 }
 
 /**
- * write_sql 的逐栏意图（S11-TT 双模 Mode F）。
+ * write_sql 的逐栏意图。
  * 不经过最终契约的 upsert 缺省值；不合法栏目逐栏拒绝，由提交入口做独立领域校验。
  */
 export interface AgentModuleSqlFieldIntent_ACU {

@@ -87,7 +87,7 @@ interface RankedSummaryCandidate_ACU extends SummaryHybridCandidate_ACU {
     rerankScore?: number;
 }
 
-// T12：recent-fixed 注入项与排序候选的判别联合。recent_fixed 项不携带 chunk（无向量，
+// recent-fixed 注入项与排序候选的判别联合。recent_fixed 项不携带 chunk（无向量，
 // 不参与 rerank / 排序），只提供 row 用于覆盖内容输出；ranked 项来自 dense/sparse/fusion。
 type SummaryIndexSelectedCandidate_ACU =
     | { kind: 'recent_fixed'; row: ChatSummaryVectorIndexRow_ACU }
@@ -207,7 +207,7 @@ function computeVectorNorm_ACU(vector: number[] | Float32Array): number {
 }
 
 // T10：cosine 相似度，query 模长由调用方预计算传入（循环内只算点积与候选模长）。
-// T2：维度不一致直接返回 0，不再截断后照常打分——截断会把混维向量静默当成相似，
+// 维度不一致直接返回 0，不再截断后照常打分——截断会把混维向量静默当成相似，
 // 产生错误召回且难以察觉。维度一致的路径与改动前逐项等价。
 function cosineSimilarity_ACU(left: number[] | Float32Array, right: number[] | Float32Array, leftNorm: number): number {
     if ((!Array.isArray(left) && !(left instanceof Float32Array))
@@ -599,7 +599,7 @@ async function runSummaryVectorRecall_ACU(
     }
     const userInput = normalizeText_ACU(options.userInput);
     if (!userInput) return { success: false, skipped: true, reason: 'empty_user_input' };
-    // P3：去重签名不含 source——同一次发送会经由 TavernHelper 包装与
+    // 去重签名不含 source——同一次发送会经由 TavernHelper 包装与
     // GENERATION_AFTER_COMMANDS 两个钩子各触发一次，source 不同导致签名不同、
     // 完整链路（关键词 AI + embedding + rerank + 世界书写回）跑两遍。
     // 加入 chatKey 防止切换聊天后相同文本被跨聊天误去重。

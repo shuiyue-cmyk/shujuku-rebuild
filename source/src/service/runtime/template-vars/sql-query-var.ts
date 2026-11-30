@@ -617,7 +617,7 @@ const TABLE_QUERY_BUILDER_METHODS_ACU = new Set([
 ]);
 
 /**
- * 求值 db 表达式：自带解释器只认方法链 + 字面量参数 + 末尾比较，不把文本交给 JS 引擎（R3-02）。
+ * 求值 db 表达式：自带解释器只认方法链 + 字面量参数 + 末尾比较，不把文本交给 JS 引擎。
  * 只能调用 db 静态函数与表查询构建器的公开方法。
  */
 function evaluateDbExpressionText_ACU(fullExpr: string): unknown {
@@ -672,7 +672,7 @@ function execExpr(expression: string): string | number | null {
       logWarn_ACU('[db.expr] 空表达式');
       return null;
     }
-    // H1 加固：db.expr 以 SELECT 包裹，故只须拦多语句（单条 SELECT 无写副作用）；
+    // db.expr 以 SELECT 包裹，故只须拦多语句（单条 SELECT 无写副作用）；
     // 套用整条语句的关键词词表会把 CASE … END / REPLACE(...) 误拒成 null。
     if (isMultiStatementSql_ACU(`SELECT ${expression.trim()}`)) {
       logWarn_ACU(`[db.expr] 拒绝执行多语句表达式: ${expression.trim().slice(0, 120)}`);
@@ -750,7 +750,7 @@ function execCalc(expression: string): number | null {
       logWarn_ACU(`[db.calc] 表达式包含未定义变量: ${expression}`);
       return null;
     }
-    // H1 加固：算术表达式以 SELECT 包裹，故只须拦多语句（原因同 db.expr）
+    // 算术表达式以 SELECT 包裹，故只须拦多语句（原因同 db.expr）
     if (isMultiStatementSql_ACU(`SELECT ${processed}`)) {
       logWarn_ACU(`[db.calc] 拒绝执行多语句表达式: ${String(processed).slice(0, 120)}`);
       return null;
@@ -847,7 +847,7 @@ export function evaluateOrmExpression(expr: string): string {
     // 确保表达式以 db. 开头
     const fullExpr = trimmed.startsWith('db.') ? trimmed : 'db.' + trimmed;
 
-    // H2 加固：仅允许白名单方法链结构，拒绝任意 JS 表达式执行
+    // 仅允许白名单方法链结构，拒绝任意 JS 表达式执行
     if (!isSafeDbExpression_ACU(fullExpr)) {
       logWarn_ACU(`[ORM] 拒绝执行非白名单表达式: ${fullExpr.slice(0, 120)}`);
       return '';
@@ -895,7 +895,7 @@ export function evaluateRawSqlExpression(expr: string, options: RawSqlEvaluation
       return '';
     }
 
-    // H1 加固：翻译前只读校验（翻译后二次校验在下方执行前）
+    // 翻译前只读校验（翻译后二次校验在下方执行前）
     if (!isTemplateSqlReadOnly_ACU(trimmed)) {
       if (options.throwOnError === true) throw new Error('sql_not_read_only');
       return '';
@@ -904,7 +904,7 @@ export function evaluateRawSqlExpression(expr: string, options: RawSqlEvaluation
     // 通过 NameMapper 翻译中文名
     const translatedSql = resolveTemplateReadSql_ACU(trimmed);
 
-    // H1 加固：翻译后二次校验（防中文表/列名翻译引入写语句）
+    // 翻译后二次校验（防中文表/列名翻译引入写语句）
     if (!isTemplateSqlReadOnly_ACU(translatedSql)) {
       if (options.throwOnError === true) throw new Error('sql_not_read_only');
       return '';
@@ -993,7 +993,7 @@ export function evaluateDbCondition(expression: string): boolean {
 
     const fullExpr = trimmed.startsWith('db.') ? trimmed : 'db.' + trimmed;
 
-    // H2 加固：仅允许白名单方法链/比较结构
+    // 仅允许白名单方法链/比较结构
     if (!isSafeDbExpression_ACU(fullExpr)) {
       logWarn_ACU(`[<if db>] 拒绝执行非白名单表达式: ${fullExpr.slice(0, 120)}`);
       return false;
@@ -1024,10 +1024,10 @@ export function evaluateSqlCondition(expression: string): boolean {
     // evaluateRawSqlExpression 内部会处理 "sql " 前缀和引号剥离
     // 但这里的 expression 来自 <if sql="...">，本身就是纯 SQL，直接执行即可
     const rawSql = expression.trim();
-    // H1 加固：翻译前只读校验
+    // 翻译前只读校验
     if (!isTemplateSqlReadOnly_ACU(rawSql)) return false;
     const translatedSql = resolveTemplateReadSql_ACU(rawSql);
-    // H1 加固：翻译后二次校验
+    // 翻译后二次校验
     if (!isTemplateSqlReadOnly_ACU(translatedSql)) return false;
     const provider = getStorageProvider();
     const result = provider.executeQuery(translatedSql);

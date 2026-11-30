@@ -9,7 +9,7 @@
  * 源文本进入哈希的方式是原文本身；行落盘时不再保存原文，只保存哈希，
  * 调用方可以只给 vectorSourceText（现算哈希）或只给 vectorSourceHash（已落盘的行）。
  *
- * 历史注记（G10-02）：本模块曾额外导出一个「行指纹」公式（rowId/timeSpan/location/
+ * 历史注记：本模块曾额外导出一个「行指纹」公式（rowId/timeSpan/location/
  * summary/indexCode + 版本标签 + 源文本哈希），意图收编 legacy 归档链的行复用判定，
  * 但 legacy 链从未接入（其私有公式已把指纹值持久化进 manifest，换公式会让存量行
  * 全部误判为已变更），该导出零调用方，已删除。legacy 归档链现存两套自洽公式：

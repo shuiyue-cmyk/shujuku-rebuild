@@ -434,7 +434,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.setDirty(true);
     },
     /**
-     * R10B-02：锁草稿按数据行/列下标记录，删行（删列）后必须同步平移；
+     * 锁草稿按数据行/列下标记录，删行（删列）后必须同步平移；
      * 否则保存时下标被解析到另一条 row_id / 另一列，原本锁住的行失去保护。
      */
     shiftLockDraftAfterDelete(sheetKey: string | null | undefined, axis: 'row' | 'col', index: number): void {

@@ -260,7 +260,7 @@ function uniquePresetName(existing: ContentReplacePreset[], baseName: string): s
 }
 
 /**
- * R10B-12：落盘并核对结果。失败时把正文替换设置原地还原为改动前快照并提示，返回 false，
+ * 落盘并核对结果。失败时把正文替换设置原地还原为改动前快照并提示，返回 false，
  * 调用方据此不报「已保存」。
  */
 function persist(snapshot: Record<string, any>): boolean {
@@ -352,7 +352,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         presetName: findMatchingPresetNameByFingerprint_ACU(state.promptPresets, state.activePresetHint, fingerprint),
       };
     },
-    /** R10B-13：当前提示词既不是默认也不对应任何已存预设——切走就永久丢失。 */
+    /** 当前提示词既不是默认也不对应任何已存预设——切走就永久丢失。 */
     hasUnsavedCustomPrompt(): boolean {
       return !this.promptIdentity.isDefault && !this.promptIdentity.presetName;
     },
@@ -412,7 +412,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
     },
     /**
-     * R10B-03：开关/数字/标签只写基础字段。提示词草稿只在显式保存提示词或切换预设时落盘，
+     * 开关/数字/标签只写基础字段。提示词草稿只在显式保存提示词或切换预设时落盘，
      * 否则编辑器里已放弃（或尚未保存）的半成品会被任意一次开关修改顺带写进设置。
      */
     saveBasicSettings(): boolean {
@@ -683,7 +683,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
     },
     async importPresets(file: File): Promise<void> {
-      // R10B-13：只有一个忙碌槽，在途时拒绝其它耗时操作，避免先结束者提前解锁按钮
+      // 只有一个忙碌槽，在途时拒绝其它耗时操作，避免先结束者提前解锁按钮
       if (this.busyAction) return;
       this.busyAction = 'import-presets';
       try {
@@ -797,7 +797,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         return;
       }
       if (this.busyAction) return;
-      // R9-01 同款写回快照：AI 在途期间切聊天、删楼、滑动或就地改了这楼正文，都不能覆盖
+      // 请求发出前记录楼层状态。写回时拒绝覆盖切聊、删楼、滑动或编辑后的楼层。
       const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
       this.busyAction = 'reoptimize';
       try {

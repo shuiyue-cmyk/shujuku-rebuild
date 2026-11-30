@@ -144,7 +144,7 @@ const selectedUpdateEvery = computed<UpdateEveryId>(() => {
 });
 
 const isCustomSkip = computed(() => numberValue('skipUpdateFloors') > 1);
-// G03-05：徽标判据与决策召回页「改任一项即自定义」同口径：高级参数 8 项里任何一项 ≠ 默认值即「自定义」。
+// 徽标判据与决策召回页「改任一项即自定义」同口径：高级参数 8 项里任何一项 ≠ 默认值即「自定义」。
 // 默认值表与 useFormFillSettings 的 FALLBACKS 对齐（该文件只读引用不改）。
 const ADVANCED_DEFAULTS: Partial<Record<NumberSettingKey, number>> = {
   autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,

@@ -1,5 +1,5 @@
 /**
- * Agent 世界书接管恢复的共用核心（R4-07）。
+ * Agent 世界书接管恢复的共用核心。
  * 接管停用（agent-worldbook-takeover）与 scope 变更（agent-worldbook-snapshot-restore）原先各写一份恢复逻辑，
  * pending 条目、注释被改过的条目、剥离口径、「已恢复」判定都已分叉。现在逐条目的决策、patch 构造与
  * 恢复判定只在这里实现；两个调用方只各自负责批量写入与（scope 路径的）回滚记账。

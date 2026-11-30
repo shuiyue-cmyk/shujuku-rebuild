@@ -154,7 +154,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
     }
 
     /**
-     * 同一本书的「整本读 → 改 → 整本写」串行化（R7-02）：ST 的 loadWorldInfo 返回克隆，
+     * 同一本书的「整本读 → 改 → 整本写」串行化：ST 的 loadWorldInfo 返回克隆，
      * 交错执行的两个写操作各改各的副本，后保存的覆盖先保存的；并发 create 还会拿到同一个 uid。
      * 前一个写入失败不阻塞后续写入。
      */

@@ -65,7 +65,7 @@ describe("useVectorApiConfig", () => {
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
-  // R10A-08：校验失败时活配置不能已被改写（否则下一次任何保存都会把非法配置落盘）。
+  // 校验失败时活配置不能已被改写（否则下一次任何保存都会把非法配置落盘）。
   it("R10A-08：校验失败时不改动当前生效的配置", async () => {
     const config: any = { embeddingEndpoint: "https://embed.test", embeddingModel: "embed-model" };
     const { vector, saveSettings } = await importComposable(config);

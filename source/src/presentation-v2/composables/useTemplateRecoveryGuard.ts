@@ -15,9 +15,7 @@ function buildTemplateRecoveryConfirmMessage_ACU(action: TemplateRecoveryGuardAc
 }
 
 /**
- * 模板保存/切换前确认当前聊天历史可以安全恢复；失败时只提示，不删除任何数据
- * （R10A-23：旧名 ensureTemplateRecoveryOrDeleteCurrentIsolationData 与已不删数据的行为不符，
- * 调用方为它构建的 guide 数据也从未被使用）。
+ * 保存或切换模板前检查当前聊天历史能否安全恢复。失败时仅提示。
  */
 export async function ensureTemplateRecoveryReady_ACU(
   action: TemplateRecoveryGuardAction_ACU,

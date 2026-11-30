@@ -991,7 +991,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     // ── P4-T4.1: 入口 flush 上一轮残留 pending ──
     // 下一轮开始意味着用户已发送新消息，上一轮目标用户消息必然已在 chat 中，
     // 因此这里只做一次同步查找 + 写入 + 提交，不起定时器。
-    // flush 失败不阻断本轮推进（T4.2）。
+    // flush 失败不阻断本轮推进。
     if (tempPlotToSave_ACU) {
       try {
         const flushOutcome = await flushPlotPendingSave_ACU();
@@ -1332,7 +1332,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       finalMessageHash,
       roundId,
       taskResults: successfulResults,
-      // P1-T1.1: 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
+      // 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
       chatId,
       runtimeScope: initialScope,
     });

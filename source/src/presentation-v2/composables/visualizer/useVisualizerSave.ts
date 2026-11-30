@@ -333,7 +333,7 @@ async function saveGlobalTemplateSnapshot(
     if (!confirmed) return { status: 'cancelled' };
   }
   if (!finalGlobalPresetName) return { status: 'cancelled' };
-  // R10A-03：命名/覆盖确认期间可能切了聊天；之后的模板切换会作用于「此刻」的聊天。
+  // 命名/覆盖确认期间可能切了聊天；之后的模板切换会作用于「此刻」的聊天。
   if (!contextStillMatches()) return { status: 'context_changed' };
 
   const preparedSnapshot = sanitizeTemplateSnapshotForChat_ACU(templateObj);
@@ -354,7 +354,7 @@ async function saveGlobalTemplateSnapshot(
     persistChatScope: false,
   });
   if (!applied) throw new Error('模板快照应用失败。');
-  // S1-3：inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
+  // inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
   // 全局预设名/生效模板未变，抛错让保存流程按失败收尾。
   if (typeof applied === 'object' && 'saved' in applied && applied.saved === false) {
     throw new Error(typeof (applied as any).error === 'string' && (applied as any).error ? (applied as any).error : '模板快照应用失败。');
@@ -405,7 +405,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         toastStore.error('行数据增量与整表删除无法原子提交；请分别保存行数据和删表操作。', { muteable: false });
         return false;
       }
-      // R10A-02：删表要连同模板一起原子提交。数据路径只硬删数据，模板里的表还在，
+      // 删表要连同模板一起原子提交。数据路径只硬删数据，模板里的表还在，
       // 重新载入后会以空表回来；markSaved('data') 还会把删除意图从草稿里抹掉。
       if (deletedSheetKeys.length > 0) {
         toastStore.error('删除整张表需要连同模板一起提交；请使用「保存模板到当前聊天」完成删表。', { muteable: false });
@@ -421,7 +421,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         || templateChanges.mateChanged
         || JSON.stringify(baseOrderWithoutDeleted) !== JSON.stringify(currentOrderWithoutDeleted);
       const hasLockChanges = visualizer.lockDirty;
-      // R10A-02：markSaved('data') 会把模板基线设成当前草稿，未提交的改表名/改列/调顺序会被当成
+      // markSaved('data') 会把模板基线设成当前草稿，未提交的改表名/改列/调顺序会被当成
       // 「已保存」吞掉。所以模板改动没保存时，数据路径只单独存行数据（基线只同步这几张表的行），
       // 锁和结构改动留给模板保存；模板保存又要求先清掉行数据增量，两条路由此分步走通。
       // 同一张表既改了列又改了行数据，行增量按旧列记录、模板按新列提交，无法分开保存。
@@ -638,7 +638,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         try {
           (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
         } catch {}
-        // R10A-14：模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
+        // 模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
         migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
         if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
           visualizer.markTemplateSavedWithPendingLocks();
@@ -974,7 +974,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
           syncTemplateScope: true,
           templateSource: templateScopeSource,
           presetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: guideIsolationKey }),
-          // 休眠溯源（S3-4）：结构编辑在当前模板内进行，被 hide 的表的来源模板即当前活跃预设。
+          // 休眠溯源：结构编辑在当前模板内进行，被 hide 的表的来源模板即当前活跃预设。
           hideSourcePresetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: guideIsolationKey }) || undefined,
           source: 'visualizer_v2_save',
           reason: 'visualizer_v2_schema_change',
@@ -1051,7 +1051,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();
       } catch {}
-      // R10A-14：模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
+      // 模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
       migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
       if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
         visualizer.markTemplateSavedWithPendingLocks();

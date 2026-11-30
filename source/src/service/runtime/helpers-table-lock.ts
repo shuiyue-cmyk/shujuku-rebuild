@@ -180,7 +180,7 @@ export interface TableLockIdentities_ACU {
 
   /**
    * 当前聊天 + 隔离键下是否存有任何锁（不解析身份，只做廉价判空）。
-   * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照（R9-04）；宁可多报：有桶就算有锁。
+   * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照；宁可多报：有桶就算有锁。
    */
   export function hasAnyTableLocksInCurrentScope_ACU(): boolean {
       const scoped = settings_ACU?.tableUpdateLocks?.[getTableLockScopeKey_ACU()];

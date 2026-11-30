@@ -1149,7 +1149,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             syncTemplateScope: true,
             templateSource: plan.candidateData,
             presetName: normalizeTemplatePresetSelectionValue_ACU(presetName),
-            // 休眠溯源（S3-4）：此刻 scope 尚未被本次提交改写，取到的是切换前的活跃预设名，
+            // 休眠溯源：此刻 scope 尚未被本次提交改写，取到的是切换前的活跃预设名，
             // 即本次被 hide 的表在休眠前所属的模板。
             hideSourcePresetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey }) || undefined,
             source,
@@ -1298,7 +1298,7 @@ export async function applyTemplatePresetToCurrent_ACU(presetName: string, { sou
     });
     if (!applied) return false;
 
-    // S1-3：全局切换经协调器失败时（saved:false，含 blockers/error），原样透传给
+    // 全局切换经协调器失败时（saved:false，含 blockers/error），原样透传给
     // 调用方做破坏性确认重试或错误展示，不得伪装成成功。
     if (typeof applied === 'object' && 'saved' in applied && applied.saved === false) return applied;
 
@@ -1306,7 +1306,7 @@ export async function applyTemplatePresetToCurrent_ACU(presetName: string, { sou
 }
 
 /**
- * 跟随全局：清除当前聊天的模板覆盖，让当前聊天回到 inherit_global（S1-2）。
+ * 跟随全局：清除当前聊天的模板覆盖，让当前聊天回到 inherit_global。
  *
  * 语义：先经协调器把当前聊天切到当前全局模板（保留休眠/隐藏语义、破坏性确认、
  * V2 原子提交），提交成功后再把 scope 翻成 {mode:'inherit_global'}。协调提交

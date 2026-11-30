@@ -56,7 +56,7 @@ import { importCombinedSettingsWithRollback_ACU } from '../../service/settings/c
 import { chatHasLegacySummaryVectorFields_ACU } from '../../service/vector/summary-vector-mirror-rebuild';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 import { showCustomConfirm_ACU } from '../theme/custom-confirm';
-// G12-02：legacy 破坏性确认改异步弹框后存在「确认期间切聊天」窗口，复用 V2 既有的聊天作用域快照守卫（R10A-01 同款）
+// legacy 破坏性确认改异步弹框后存在「确认期间切聊天」窗口，复用 V2 既有的聊天作用域快照守卫
 import {
   CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU,
   captureChatActionScope_ACU,
@@ -89,7 +89,7 @@ import {
             }
             
             try {
-                // R9-07：设置与模板一起导入，模板失败时整体回滚设置（与 V2 数据管理页共用实现）。
+                // 设置与模板一起导入，模板失败时整体回滚设置（与 V2 数据管理页共用实现）。
                 // 旧版这里会先报「提示词已导入」，再去同步已停用弹窗的控件而抛错，留下半截导入。
                 await importCombinedSettingsWithRollback_ACU(combinedData, {
                     source: 'import_combined',
@@ -112,7 +112,7 @@ import {
     input.click();
   }
 
-  // 召回链路只读新版镜像（R5-06）：旧版指针迁移写出的仍是旧字段，召回照样要求重建。
+  // 召回链路只读新版镜像：旧版指针迁移写出的仍是旧字段，召回照样要求重建。
   // 因此「迁移」直接按当前纪要表重建新版镜像，重建会顺带清掉旧版向量字段。
   export async function migrateLegacySummaryVectorIndex_ACU() {
     try {
@@ -222,7 +222,7 @@ import {
       }
 
       try {
-          // [V1 收敛] 委托 service 事务式恢复默认提示词（含保存失败回滚），不再直写 settings_ACU。
+          // 委托 service 事务式恢复默认提示词（含保存失败回滚），不再直写 settings_ACU。
           const promptResetResult = resetAllPromptsToDefault_ACU();
           if (!promptResetResult.ok) {
               showToastr_ACU('error', promptResetResult.message || '恢复默认提示词失败，已回滚。');
@@ -253,7 +253,7 @@ import {
 
   // [新增] 使用通用模板覆盖最新层所有表格数据的函数
   export async function overrideLatestLayerWithTemplate_ACU() {
-      // G12-02：确认框是异步全屏弹框，期间聊天可能被程序化切换；覆盖核心按「执行时刻」的聊天定位最新层，
+      // 确认框是异步全屏弹框，期间聊天可能被程序化切换；覆盖核心按「执行时刻」的聊天定位最新层，
       // 不复核会把破坏性覆盖落到用户没确认过的聊天上。进确认框前捕获聊天身份，确认后比对。
       const chatScope = captureChatActionScope_ACU();
       if (!(await showCustomConfirm_ACU('用模板覆盖最新一层', '此操作将使用当前通用模板覆盖聊天记录中最新一层的所有表格数据！\n\n' +

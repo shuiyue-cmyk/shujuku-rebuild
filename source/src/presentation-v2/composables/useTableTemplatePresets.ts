@@ -200,7 +200,7 @@ export function useTableTemplatePresets() {
   const runtimeTemplateItem = ref<PresetItem | null>(null);
   const runtimeDiffersFromLibrary = ref(false);
   const runtimeTemplateAvailable = ref(false);
-  /** S3-8：当前聊天快照内容是否偏离库中同名预设（仅 chat_override 模式下可能为 true）。 */
+  /** 当前聊天快照内容是否偏离库中同名预设（仅 chat_override 模式下可能为 true）。 */
   const chatSnapshotDiffersFromLibrary = ref(false);
 
   const isChatOverridden = computed(() => activeTemplateScope.value === 'chat');
@@ -237,7 +237,7 @@ export function useTableTemplatePresets() {
       const value = encodeChatPresetValue('snapshot', normalized);
       if (!seen.has(value)) {
         seen.add(value);
-        // S3-8：快照内容偏离库中同名预设时在标签处明示，避免同名不同内容的静默混淆。
+        // 快照内容偏离库中同名预设时在标签处明示，避免同名不同内容的静默混淆。
         const diff = computeChatSnapshotDiff(currentScope?.templateStr, normalized, library);
         chatSnapshotDiffersFromLibrary.value = diff.differs;
         const divergenceSuffix = diff.reason === 'diverged' ? '（内容已偏离库预设）' : '';
@@ -343,7 +343,7 @@ export function useTableTemplatePresets() {
     const decoded = decodeChatPresetValue(name);
     const normalized = normalizeTemplatePresetSelectionValue_ACU(decoded.name);
     await run(async () => {
-      // S1-3：当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
+      // 当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
       // blockers（需确认重试）或 saved:false（fail-closed，全局未变）。
       const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
         source: 'v2_table_global_select',
@@ -361,7 +361,7 @@ export function useTableTemplatePresets() {
         toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
       }
       message.value = null;
-      // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
+      // 当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
       if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
         await promptFollowGlobalAfterSetDefault_ACU({
           dialogStore,
@@ -373,7 +373,7 @@ export function useTableTemplatePresets() {
     });
   }
 
-  /** 跟随全局（清除聊天覆盖）：协调到当前全局模板并把 scope 置回 inherit_global（S1-2）。 */
+  /** 跟随全局（清除聊天覆盖）：协调到当前全局模板并把 scope 置回 inherit_global。 */
   async function followGlobalTemplate(): Promise<void> {
     await run(async () => {
       await runFollowGlobalTemplateFlow_ACU({

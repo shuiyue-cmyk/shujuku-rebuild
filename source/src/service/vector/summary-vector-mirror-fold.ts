@@ -4,7 +4,7 @@
  * 纯 I/O：resolver(楼层 < anchor) → 合并 pack + 新 manifest → 写 checkpoint@anchor →
  * 删除旧 checkpoint 与 anchor 前 delta。零 embedding。上传失败抛错，由 compaction 回滚消息字段。
  *
- * 镜像本身不可用（head 非 ok、pack/chunk 读不到）时不抛错（R5-05）：派生索引坏了不能挡住主数据
+ * 镜像本身不可用（head 非 ok、pack/chunk 读不到）时不抛错：派生索引坏了不能挡住主数据
  * 的 checkpoint 滚动。此时剥掉当前隔离槽的全部镜像 frame，下一次 flush 走 no_mirror → initial 重建。
  */
 

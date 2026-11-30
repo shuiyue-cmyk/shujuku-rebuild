@@ -121,7 +121,7 @@ export async function restoreAgentWorldbookSnapshotEntries_ACU(
   const restoredPatchesByBook: Record<string, Record<string, any>[]> = {};
   for (const [rawBookName, rawSnapshotEntries] of Object.entries(snapshot.books || {})) {
     const bookName = String(rawBookName || '').trim();
-    // 逐条目决策与「已恢复」判定走共用核心（R4-07），与接管停用同口径：pending 条目不碰；
+    // 逐条目决策与「已恢复」判定走共用核心，与接管停用同口径：pending 条目不碰；
     // 注释被改过的条目跳过且保留接管块（不再先剥后靠整体回滚补救）。缺指纹照常恢复、宽松剥离残留接管块是 scope 路径的既定口径。
     const snapshotEntries = selectRestorableSnapshotEntries_ACU(rawSnapshotEntries);
     if (!bookName || snapshotEntries.length === 0) continue;

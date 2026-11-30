@@ -126,7 +126,7 @@ async function refreshRuntimeDataAndNotifyAfterAutoUpdate_ACU(): Promise<{ postC
     return postCommitWarnings.length ? { postCommitWarnings } : {};
 }
 
-// 存储模式恒为 SQLite：自动填表不再弹常驻进度框（原非 SQLite 分组路径已删除，R9-12），只提示重试。
+// 存储模式恒为 SQLite：自动填表不再弹常驻进度框（原非 SQLite 分组路径已删除），只提示重试。
 function handleAutoGroupedProgressEvent_ACU(event: CardUpdateProgressEvent) {
     if (event.phase === 'retry') showToastr_ACU('warning', buildAutoUpdateProgressMessage_ACU(event), { timeOut: 5000 });
 }
@@ -184,7 +184,7 @@ async function waitForAutoUpdateReadiness_ACU(request: AutoUpdateRequest_ACU, pe
 }
 
 /**
- * 手动填表 / 重填 / 追平占着「正在填表」时被拦下的自动触发（D07-02）：它们不走上面的跟发登记，
+ * 手动填表 / 重填 / 追平占着「正在填表」时被拦下的自动触发：它们不走上面的跟发登记，
  * 放开后也没人补跑，这一楼要等下一条回复才填。登记一次，等那一轮放开「正在填表」再补跑；
  * 届时已换了聊天或用户点过终止就作废。
  */
@@ -370,7 +370,7 @@ function currentAutoUpdateScopeKey_ACU(): string {
                         requiresBoundaryStaging: plan.boundary?.requiresBoundaryStaging || false,
                     },
                     // 每段一个中止信号：调度层在前一段失败后会接着跑下一段，共用一个信号时，前一段因目标失效被中止，
-                    // 后面本可执行的段一进门就判成已中止（协调者存疑 4）。终止 / 切聊天另有全局停止与本轮楼层锚点拦截。
+                    // 后续段也会被判成已中止。整轮终止和切换聊天由全局停止状态与楼层锚点拦截。
                     abortController: new AbortController(),
                     onProgress: event => {
                         if (event.phase === 'calling_ai') notifyFillStart();

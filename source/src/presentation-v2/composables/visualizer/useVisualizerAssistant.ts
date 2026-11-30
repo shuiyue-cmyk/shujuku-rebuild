@@ -55,7 +55,7 @@ export interface VisualizerAssistantRiskItem {
 
 let guardController = createTemplateAssistantSessionGuard_ACU();
 /**
- * R10A-16：当前有效会话的编号。切表/重载会作废在飞会话（编号前进），
+ * 当前有效会话的编号。切表/重载会作废在飞会话（编号前进），
  * 被作废的旧会话结束时不得再改写共享状态（运行标志、错误信息、会话记录）。
  */
 let activeAssistantRunId = 0;
@@ -82,7 +82,7 @@ function joinChanges(changes: unknown): string {
 
 function resolveEffectiveTableApiPreset(visualizer = useVisualizerStore()): string {
   const currentSheet = visualizer.currentSheet;
-  // G09-04：与结构页面板（R10A-14 修复后）同一口径——表级覆盖按「已保存表名」查，
+  // 与结构页面板使用同一口径——表级覆盖按「已保存表名」查，
   // 草稿改名未提交的窗口内，助手与面板命中同一份覆盖，不再按草稿名查空后静默回落到整体配置。
   // 新建未保存的表（templateBaseData 里没有）才回退草稿名。
   const currentTableName = persistedSheetNameForOverrides_ACU(
@@ -324,7 +324,7 @@ function headerNamesOf(sheet: any): string[] {
 }
 
 /**
- * 草稿与编辑器当前内容的行级差异。R10A-05：按列名对比（原先按位置，列删除/重排后会记出一批错位的伪更新）；
+ * 草稿与编辑器当前内容的行级差异。按列名对比，避免列删除或重排时误报更新；
  * 新增列在旧行里视为空值。
  */
 function diffAssistantCandidateRows(previousSheet: any, candidateSheet: any): AssistantCandidateRowOp[] {
@@ -370,7 +370,7 @@ function diffAssistantCandidateRows(previousSheet: any, candidateSheet: any): As
 }
 
 /**
- * R10A-05：同一张表既改了列结构又改了行数据的草稿无路可存——模板保存只迁移结构、拒绝带数据增量，
+ * 同一张表既改了列结构又改了行数据的草稿无路可存——模板保存只迁移结构、拒绝带数据增量，
  * 数据保存拒绝混入模板改动。返回这类表的显示名，供应用前拦截。
  */
 function findSheetsMixingSchemaAndRowChanges(previousData: Record<string, any>, candidateData: Record<string, any>): string[] {
@@ -484,7 +484,7 @@ export function useVisualizerAssistant() {
     ),
   );
 
-  // T12：风险确认键改为 turn 级（turnId:index）。allHighRiskConfirmed 保留导出但语义
+  // 风险确认键改为 turn 级（turnId:index）。allHighRiskConfirmed 保留导出但语义
   // 委托到「最后一张可应用 final turn」的 turn 级确认，与 applyLatestDraft 的委托目标一致。
   const allHighRiskConfirmed = computed(() => {
     const result = latestResult.value;
@@ -538,7 +538,7 @@ export function useVisualizerAssistant() {
   function loadPromptSegments(): void {
     const saved = settings_ACU.templateAssistantPromptSegments;
     if (Array.isArray(saved) && saved.length > 0) {
-      // G09-07：v2 时代保存的存量段先做协议卡迁移再展示——编辑器里不再显示过期的
+      // v2 时代保存的存量段先做协议卡迁移再展示——编辑器里不再显示过期的
       // 「严格使用 protocolVersion=2」文案；用户自定义卡原样保留。
       promptSegments.value = migrateLegacyV2ProtocolSegments_ACU(saved.map((seg: any) => ({
         role: String(seg?.role || 'SYSTEM'),
@@ -711,7 +711,7 @@ export function useVisualizerAssistant() {
     try {
       const result = await runTemplateAssistantSession_ACU({
         tempData: cloneData(visualizer.tempData),
-        // G09-04：把已保存基线一并传给 service，端上兜底解析表级覆盖时与助手同口径（按已保存表名）。
+        // 把已保存基线一并传给 service，端上兜底解析表级覆盖时与助手同口径（按已保存表名）。
         templateBaseData: visualizer.templateBaseData,
         currentSheetKey: visualizer.currentSheetKey,
         sheetOrder: [...visualizer.sheetOrder],
