@@ -19,6 +19,7 @@ import { createSheetInsertPlan, generateDDL, validateDDLTextAgainstHeaders_ACU }
 import { hydrateTableDataStrict_ACU } from './sqlite-template-validation';
 import { buildCanonicalFullCheckpoint_ACU, buildCanonicalSheetCheckpoint_ACU } from './canonical-checkpoint-builder';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
+import { getManualRefillChatFingerprint_ACU, getManualRefillDataFingerprint_ACU, type ManualRefillSession_ACU } from './manual-refill-session';
 import { parseDDLColumnInfos_ACU } from '../../shared/ddl-utils';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
 import { findLatestTransitionCheckpoint_ACU } from './compat-transition-checkpoint';
@@ -79,6 +80,7 @@ export interface PersistTableMutationV2Options_ACU {
   forceCheckpoint?: boolean;
   checkpointReason?: TableCheckpointV2_ACU['reason'];
   manualRefillProgress?: ManualRefillProgressV2_ACU;
+  manualRefillSession?: ManualRefillSession_ACU;
   /**
    * 导入恢复声明的数据覆盖楼层；只在本次写入产出 full checkpoint 时落到
    * checkpoint.restoreUpToAiFloor（见该字段注释）。其他写入路径不传。
@@ -2285,7 +2287,7 @@ async function persistTableMutationLogV2Core_ACU(
   const operations = normalizeOperations_ACU(options.operations, afterData, options.source, hasExistingCheckpoint);
   const effectiveChangedSheetKeys = candidateChangedSheetKeys;
   const hasMetadataOnlyFillEvent = filledSheetKeys.length > 0 || (Array.isArray(options.groupKeys) && options.groupKeys.length > 0);
-  const hasManualRefillProgress = !!options.manualRefillProgress;
+  const hasManualRefillProgress = Boolean(options.manualRefillProgress || options.manualRefillSession);
   const isManualRefillProgressOnly = operations.length === 0 && !hasMetadataOnlyFillEvent && hasManualRefillProgress;
   const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
   const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
@@ -2462,6 +2464,17 @@ async function persistTableMutationLogV2Core_ACU(
 
   if (options.manualRefillProgress) {
     frame.manualRefillProgress = deepClone_ACU(options.manualRefillProgress);
+  }
+  if (options.manualRefillSession) {
+    const session = options.manualRefillSession;
+    if (session.isolationKey !== isolationKey
+        || getManualRefillChatFingerprint_ACU(chat, session.rangeEnd) !== session.chatFingerprint) {
+      return { saved: false, error: '手动重填期间聊天内容已变化，已拒绝写入。' };
+    }
+    isolatedData[isolationKey].manualRefillSessionV1 = {
+      ...session,
+      dataFingerprint: getManualRefillDataFingerprint_ACU(options.afterData, session.sheetKeys),
+    };
   }
   const shouldAppendLogEntry = operations.length > 0 || hasMetadataOnlyFillEvent;
   const now = Date.now();
@@ -2813,7 +2826,7 @@ async function persistTableMutationLogV2Core_ACU(
       code: settings_ACU.dataIsolationCode,
     });
     // 临时基线升级会替换 orphan frame、清空日志并写 recoveryBackup，必须确认宿主真实落盘。
-    if (options.strictSave || replacement || temporaryBaselineUpgrade || provisionalConvergenceReplay) {
+    if (options.strictSave || options.manualRefillSession || replacement || temporaryBaselineUpgrade || provisionalConvergenceReplay) {
       await saveChatToHostStrict_ACU();
     } else {
       // 填表批的普通存盘走合并调度：填表运行窗口内只记下改动，窗口结束补存一次；窗口外与直接存盘等价。

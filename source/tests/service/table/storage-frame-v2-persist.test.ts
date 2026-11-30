@@ -313,6 +313,34 @@ describe('manualRefillProgress V2 validation', () => {
     expect(mocks.saveChat).not.toHaveBeenCalled();
   });
 
+  it('重填断点严格保存失败时不留下已完成标记，重试成功才持久化', async () => {
+    const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
+    const { getManualRefillChatFingerprint_ACU, readManualRefillSession_ACU } =
+      await import('../../../src/service/table/manual-refill-session');
+    const message = seedFrame();
+    const before = JSON.parse(JSON.stringify(message.TavernDB_ACU_IsolatedData));
+    const session = {
+      version: 1 as const, runId: 'refill-1', chatKey: 'chat-1', isolationKey: '',
+      rangeStart: 0, rangeEnd: 0, sheetKeys: ['sheet_a'], batchSize: 1, updatedAt: 2,
+      chatFingerprint: getManualRefillChatFingerprint_ACU(mocks.chat, 0),
+      templateFingerprint: 'template', completedThroughBySheet: { sheet_a: 0 },
+    };
+    const persist = () => persistTableMutationLogV2_ACU({
+      targetMessageIndex: 0, source: 'group_fill', afterData: before[''].storageFrame.checkpoint.data,
+      filledSheetKeys: [], candidateChangedSheetKeys: [], operations: [], manualRefillSession: session,
+      transactionContext: makeTransaction(), assumeCommitLock: true,
+    });
+    mocks.saveChatStrict.mockRejectedValueOnce(new Error('strict save failed'));
+
+    await expect(persist()).rejects.toThrow('strict save failed');
+    expect(message.TavernDB_ACU_IsolatedData).toEqual(before);
+    expect(readManualRefillSession_ACU(mocks.chat, 'chat-1', '')).toBeNull();
+    expect(mocks.saveChat).not.toHaveBeenCalled();
+
+    await expect(persist()).resolves.toMatchObject({ saved: true });
+    expect(readManualRefillSession_ACU(mocks.chat, 'chat-1', '')).toMatchObject(session);
+  });
+
   it('progress-only 严格保存失败时恢复 frame metadata、headRevision 与 identity', async () => {
     mocks.saveChat.mockClear();
     mocks.saveChatStrict.mockReset().mockRejectedValueOnce(new Error('strict save failed'));

@@ -5,6 +5,7 @@
  * 这些类型描述了每条消息上存储的表格数据结构。
  */
 
+import type { ManualRefillSession_ACU } from '../../service/table/manual-refill-session';
 import type { Sheet_ACU } from '../../shared/models/table-data';
 import type { CompatTransitionCheckpointV1_ACU, MixedStorageDecisionBackupV1_ACU, Spv79TransitionCheckpointV1_ACU, TableMigrationAuditBackupV1_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../../service/table/storage-frame-v2-types';
 import type {
@@ -16,6 +17,7 @@ import type {
 
 /** 单个隔离标签下的数据槽 */
 export interface IsolationTagData_ACU {
+    manualRefillSessionV1?: ManualRefillSession_ACU;
     independentData: Record<string, Sheet_ACU>;
     modifiedKeys: string[];
     updateGroupKeys: string[];

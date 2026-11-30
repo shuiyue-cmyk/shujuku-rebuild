@@ -118,6 +118,7 @@ vi.mock('../../../src/service/worldbook/injection-engine-config', () => ({
   DEFAULT_EXTRA_INDEX_PLACEMENT_ACU: Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 }),
   ensureExportConfigDefaults_ACU: mockEnsureExportConfigDefaults,
   normalizePlacementConfig_ACU: mockNormalizePlacementConfig,
+  normalizeLorebookPosition_ACU: (position: unknown, fallback: string) => position || fallback,
   applyPlacementToEntry_ACU: mockApplyPlacementToEntry,
 }));
 
@@ -199,7 +200,7 @@ describe('updateCustomTableExports_ACU', () => {
       await expect(updateCustomTableExports_ACU(null)).resolves.toBeUndefined();
 
       expect(mockDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [2]);
-      expect(mockSaveSettings).toHaveBeenCalled();
+      expect(mockSaveSettings).not.toHaveBeenCalled();
       expect(mockLogError).not.toHaveBeenCalled();
     });
 
@@ -225,6 +226,34 @@ describe('updateCustomTableExports_ACU', () => {
 
   // ═══ 整表导出 ═══
   describe('整表导出', () => {
+
+    it('重复刷新跳过世界书写入，正文变化时保留条目及原顺序', async () => {
+      const data = {
+        sheet_0: { name: '持有物品', content: [['row_id', '名称'], ['1', '铁剑']],
+          exportConfig: { enabled: true, entryName: '持有物品' } },
+      };
+      mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
+      await updateCustomTableExports_ACU(data);
+
+      const created = mockCreateLorebookEntries.mock.calls[0][1];
+      const existing = created.map((entry: any, index: number) => ({ ...entry, uid: 13 + index, order: 235 + index }));
+      mockGetLorebookEntries.mockResolvedValue(existing);
+      vi.clearAllMocks();
+
+      await updateCustomTableExports_ACU(data);
+      expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
+      expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
+      expect(mockSetLorebookEntries).not.toHaveBeenCalled();
+      expect(mockSaveSettings).not.toHaveBeenCalled();
+
+      data.sheet_0.content[1][1] = '银剑';
+      await updateCustomTableExports_ACU(data);
+      expect(mockSetLorebookEntries).toHaveBeenCalledWith('test-lorebook', [
+        { uid: existing.find((entry: any) => entry.content.includes('铁剑')).uid, content: expect.stringContaining('银剑') },
+      ]);
+      expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
+      expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
+    });
 
     it('整表导出隐藏 physical column 且保持右侧可见列对齐', async () => {
       const mergedData: any = {
@@ -553,14 +582,10 @@ describe('updateCustomTableExports_ACU', () => {
         },
       });
 
-      expect(mockDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [101, 102]);
-      const recreated = mockCreateLorebookEntries.mock.calls[0][1];
-      expect(recreated).toEqual(expect.arrayContaining([
-        expect.objectContaining({ comment: 'TavernDB-ACU-CustomExport-纪要表' }),
-      ]));
-      expect(recreated).not.toEqual(expect.arrayContaining([
-        expect.objectContaining({ comment: 'TavernDB-ACU-CustomExport-飞行模式前的自定义纪要索引' }),
-      ]));
+      expect(mockDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [102]);
+      expect(mockCreateLorebookEntries).toHaveBeenCalledWith('test-lorebook', [
+        expect.objectContaining({ comment: 'TavernDB-ACU-CustomExport-纪要表-表头' }),
+      ]);
     });
   });
 
@@ -697,8 +722,7 @@ describe('交火纪要索引正文独占', () => {
     const created: any[] = mockCreateLorebookEntries.mock.calls.flatMap(call => call[1] || []);
     expect(created.some(entry => entry.comment === 'TavernDB-ACU-CustomExport-纪要索引')).toBe(false);
     const updated: any[] = mockSetLorebookEntries.mock.calls.flatMap(call => call[1] || []);
-    expect(updated.some(entry => entry.uid === firstUid)).toBe(true);
-    expect(updated.filter(entry => entry.uid === firstUid).every(entry => !('content' in entry))).toBe(true);
+    expect(updated.some(entry => entry.uid === firstUid)).toBe(false);
   });
 
   it('来源行真实删除后清理旧索引并按剩余数据重建（移植上游 2b4ea865）', async () => {

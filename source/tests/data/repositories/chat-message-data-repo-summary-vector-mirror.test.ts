@@ -141,7 +141,7 @@ describe('purgeSheetKeysFromMessage_ACU 与纪要向量镜像', () => {
     expect(frame.summaryVectorIndexFrame.checkpoint).toBeDefined();
   });
 
-  it('镜像既无 checkpoint 又无剩余 delta 时整个 summaryVectorIndexFrame 被删除', () => {
+  it('最后一条纪要镜像增量随表被删除后，移除整个空存档槽', () => {
     const msg = messageWithFrame({
       version: 2,
       logEntries: [tableEntry('drop', OTHER, 1)],
@@ -153,7 +153,7 @@ describe('purgeSheetKeysFromMessage_ACU 与纪要向量镜像', () => {
     });
 
     expect(purgeSheetKeysFromMessage_ACU(msg, [OTHER])).toBe(true);
-    expect(frameOf(msg).summaryVectorIndexFrame).toBeUndefined();
+    expect(msg.TavernDB_ACU_IsolatedData).toBeUndefined();
   });
 
   it('没有镜像的 frame 不因镜像逻辑产生变更', () => {

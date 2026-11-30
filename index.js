@@ -1,8 +1,5 @@
 /**
- * shared/runtime-env.ts — 运行时环境
- *
- * 本项目只以酒馆插件形态运行（入口在酒馆主窗口中加载）。早期的油猴脚本（iframe）形态
- * 已移除（R1-06）：其模式探测与各处分支都是永不执行的死代码。
+ * 扩展运行在酒馆宿主主窗口中。
  */
 /** 互斥检测全局标记键名 */
 const ACU_INSTANCE_FLAG = '__ACU_STAR_DB_III_LOADED__';
@@ -18,7 +15,7 @@ function getHostWindow() {
  * 如果已有实例，返回 true（应跳过初始化）。
  * 如果没有，标记当前实例并返回 false。
  *
- * [M2] 接管判定：命中已有标记时，检测旧实例的 V2 UI DOM 根（#acu-app-v2）是否仍存在于
+ * 接管判定：命中已有标记时，检测旧实例的 V2 UI DOM 根（#acu-app-v2）是否仍存在于
  * 宿主文档中——扩展「禁用再启用」等场景下旧实例已被卸载（其挂载的 UI 根随之移除），
  * 但 window 上的布尔标记只写不清会永久占位；此时视为旧实例已死，允许新实例接管并 logWarn 说明。
  * 旧实例 DOM 根仍在则认为它确实在运行，维持拦截。
@@ -38,7 +35,7 @@ function checkAndMarkInstance() {
     return false; // 首个实例
 }
 /**
- * [M2] 旧实例 DOM 根是否仍存活：在宿主窗口文档里找 #acu-app-v2（presentation-v2 的应用根 id，
+ * 旧实例 DOM 根是否仍存活：在宿主窗口文档里找 #acu-app-v2（presentation-v2 的应用根 id，
  * 与 presentation-v2/bootstrap/mount.ts、theme/theme-injector.ts 的 APP_ROOT_ID 保持一致）。
  * 探测失败（跨域等）一律按「仍在」处理，保守维持拦截。
  */
@@ -54,7 +51,7 @@ function isPreviousInstanceDomRootAlive() {
     }
 }
 /**
- * [M5] 释放互斥标记。仅供启动早期（waitForHostApi 超时中止、尚未做任何实质初始化）
+ * 释放互斥标记。仅供启动早期（waitForHostApi 超时中止、尚未做任何实质初始化）
  * 回滚 checkAndMarkInstance 的置位使用，避免超时后标记永久占位拦死后续启动。
  */
 function releaseInstanceMark() {
@@ -2005,32 +2002,32 @@ function isSensitiveLogKey(key) {
     return LOG_SENSITIVE_KEYS.test(key) || LOG_SENSITIVE_SUFFIX.test(key);
 }
 /**
- * 文本级敏感形态脱敏的唯一实现（G02-02 收敛）：日志写入（normalizeLogArg_ACU /
+ * 文本级敏感形态脱敏的唯一实现：日志写入（normalizeLogArg_ACU /
  * maskSensitiveInLogValue）、展示侧 maskSensitiveText_ACU、上游错误体展示脱敏
  * （service/ai/api-call）与填表重试反馈脱敏（service/table/update-orchestrator）
  * 共用这一份规则，不再各维护一份覆盖互有长短的清单。
  */
 function maskSensitiveStringPatterns_ACU(text) {
     return text
-        // [L1] Authorization 头（Bearer / Basic）；proxy-authorization 等复合头名按子串同样命中
+        // Authorization 头（Bearer / Basic）；proxy-authorization 等复合头名按子串同样命中
         .replace(/(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"',}\n]+)/gi, '$1***')
-        // [L2] Bearer + sk- 形态密钥
+        // Bearer + sk- 形态密钥
         .replace(/(Bearer\s+)(sk-[A-Za-z0-9-_]+)/g, '$1***')
-        // [L3] 裸 bearer/basic + 长令牌（JWT、base64 凭据等，无头名前缀）；
+        // 裸 bearer/basic + 长令牌（JWT、base64 凭据等，无头名前缀）；
         // 16 位阈值避免误伤英文词（如 "basic authentication"）
         .replace(/\b(bearer|basic)\s+[a-z0-9._~+/=-]{16,}/gi, '$1 ***')
         // [L3b] JSON 引号键名形态："apiKey":"xxx" 等
         .replace(/("[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie)"\s*:\s*")([^"]+)(")/gi, '$1***$3')
-        // [L4] 裸形态脱敏：apiKey=xxx / token: xxx / embeddingApiKey=xxx / cookie=xxx（日志形态），
+        // 裸形态脱敏：apiKey=xxx / token: xxx / embeddingApiKey=xxx / cookie=xxx（日志形态），
         // 值支持带引号（api_key="SECRET"）与不带引号两种；值以 bearer/basic 开头的
         // （如 Authorization: Bearer xxx）交由上方既有规则处理，避免双重掩码。
         .replace(/\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie))\b(\s*[:=]\s*)("[^"]*"|'[^']*|(?!bearer\b|basic\b)[^\s"',;}\n]+)/gi, '$1$2***')
-        // [L5] URL 查询参数形态：Gemini 转接以 ?key= 发出密钥，上游/中转可能把请求 URL 回显进错误体。
+        // URL 查询参数形态：Gemini 转接以 ?key= 发出密钥，上游/中转可能把请求 URL 回显进错误体。
         // 只认紧跟 ? 或 & 的参数名，避免误伤裸 key/auth 词（keyboard、authority 之类）。
         .replace(/([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)\s*=\s*)([^&#\s"',;}<>\\]+)/gi, '$1***')
-        // [L6] 无前缀独立出现的 sk- 开头密钥串（长度阈值避免误伤普通词）
+        // 无前缀独立出现的 sk- 开头密钥串（长度阈值避免误伤普通词）
         .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-***')
-        // [L7] Gemini 密钥裸回显（AIza 前缀 + 长随机串），与裸 sk- 同阈值口径
+        // Gemini 密钥裸回显（AIza 前缀 + 长随机串），与裸 sk- 同阈值口径
         .replace(/\bAIza[A-Za-z0-9_-]{16,}/g, 'AIza***');
 }
 function maskSensitiveInLogValue(value, depth = 0, seen = new WeakSet()) {
@@ -2067,7 +2064,7 @@ function normalizeLogArg_ACU(arg) {
     if (arg === undefined)
         return 'undefined';
     if (typeof arg === 'string') {
-        // 与 maskSensitiveInLogValue / maskSensitiveText_ACU 共用同一份脱敏规则（G02-02 收敛）
+        // 与 maskSensitiveInLogValue / maskSensitiveText_ACU 共用同一份脱敏规则
         return maskSensitiveStringPatterns_ACU(arg);
     }
     if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint')
@@ -2128,7 +2125,7 @@ function formatArgs(args) {
  * 对一段面向用户可见面的文本做敏感信息脱敏（toast、错误提示、诊断文案）。
  * 与日志写入侧同规则：日志缓冲的 Error 分支已掩码，但 toast/上游回显原文是旁路，
  * 上游把请求头回显进错误体时会绕过日志脱敏直达 UI，故展示前必须过这一层。
- * G02-02：本函数是全库文本脱敏的唯一规则源（maskSensitiveStringPatterns_ACU），
+ * 本函数是全库文本脱敏的唯一规则源（maskSensitiveStringPatterns_ACU），
  * 上游错误体展示（api-call）与填表重试反馈（update-orchestrator）都在此基础上
  * 叠加各自的专用处理，不再各自维护平行的密钥形态清单。
  */
@@ -2360,7 +2357,7 @@ function deepMerge_ACU(target, source) {
         Object.keys(source).forEach(key => {
             if (!isSafeKey(key))
                 return;
-            // 两侧都是普通对象才递归；target 侧是 null/字符串/数组时直接取 source（R7-06：否则 source 被展开成 {} 或下标对象）。
+            // 两侧都是普通对象才递归；target 侧是 null/字符串/数组时直接取 source（否则 source 被展开成 {} 或下标对象）。
             if (isObject(source[key])) {
                 if (!isObject(target[key]))
                     Object.assign(output, { [key]: source[key] });
@@ -2696,7 +2693,7 @@ function isEntryBlocked_ACU(entry) {
     if (!entry)
         return false;
     const name = String(entry.comment || entry.name || '');
-    // 中文关键词按子串；英文关键词按「前后不是英文字母」的整词匹配（R7-03）：
+    // 中文关键词按子串；英文关键词按「前后不是英文字母」的整词匹配：
     // 子串匹配会把 Scott / Escort / cottage / Ruler 这类正常条目一并屏蔽。
     const blockedChineseKeywords = ["规则", "思维链", "变量", "状态", "检定", "判断", "叙事", "文风", "格式"];
     if (blockedChineseKeywords.some(keyword => name.includes(keyword)))
@@ -2709,7 +2706,7 @@ function isEntryBlocked_ACU(entry) {
  * （云元数据 169.254.169.254、内网 10.x/192.168.x、0.0.0.0 等）。
  */
 /**
- * [L2] 按 inet_aton 语义解析非规范 IPv4 文本（1/2/3/4 段十进制与 0x 前缀十六进制），
+ * 按 inet_aton 语义解析非规范 IPv4 文本（1/2/3/4 段十进制与 0x 前缀十六进制），
  * 还原为标准点分四元组。解析失败（非法字符/数值越界）返回 null，由调用方按域名放行。
  */
 function canonicalizeNonCanonicalIpv4_ACU(host) {
@@ -2754,7 +2751,7 @@ function canonicalizeNonCanonicalIpv4_ACU(host) {
     return `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
 }
 /**
- * [L7] 把 IPv6 地址文本展开为 8 组 16bit 数值；支持 :: 压缩（%zone 由调用方先行剥离）。
+ * 把 IPv6 地址文本展开为 8 组 16bit 数值；支持 :: 压缩（%zone 由调用方先行剥离）。
  * 无法解析时返回 null，由调用方回退到首段前缀粗判。
  */
 function expandIpv6Groups_ACU(addr) {
@@ -2791,7 +2788,7 @@ function isPrivateNetworkHost_ACU(host) {
         return false; // 域名放行
     if (normalized.includes(':')) {
         const bareV6 = normalized.split('%')[0];
-        // [L7] 先展开为 8 组再比较：'0:0:0:0:0:0:0:1' 等全展开形此前既不等于 '::1'、
+        // 先展开为 8 组再比较：'0:0:0:0:0:0:0:1' 等全展开形此前既不等于 '::1'、
         // 首段 '0' 也不命中前缀规则，会漏检回环地址。
         const groups = expandIpv6Groups_ACU(bareV6);
         if (groups) {
@@ -2814,7 +2811,7 @@ function isPrivateNetworkHost_ACU(host) {
             return true; // ULA fc00::/7
         return false;
     }
-    // [L2] 非规范 IPv4（'127.1' 两段、纯十进制 '2130706433'、十六进制 '0x7f000001' 等）
+    // 非规范 IPv4（'127.1' 两段、纯十进制 '2130706433'、十六进制 '0x7f000001' 等）
     // 此前因分段数≠4 被当域名放行。先按 inet_aton 语义还原四元组再判定；还原失败才视为域名放行。
     const canonicalV4 = canonicalizeNonCanonicalIpv4_ACU(normalized);
     if (!canonicalV4)
@@ -3373,7 +3370,7 @@ function applyOptimizationsWithStats_ACU(originalContent, optimizations, options
                 const matchedText = result.substring(match.start, match.end);
                 const originalPunct = trimPunctuation_ACU(matchedText);
                 const optimizedPunct = trimPunctuation_ACU(opt.optimized);
-                // 优化后的正文原样写回（R7-01）：过去这里会把单引号对改成双引号，段末嵌套引用会丢闭合引号、
+                // 优化后的正文原样写回：过去这里会把单引号对改成双引号，段末嵌套引用会丢闭合引号、
                 // 英文撇号会被改成弯引号，直接改坏用户正文。引号风格交给提示词约束。
                 const finalContent = originalPunct.prefix + optimizedPunct.trimmed + originalPunct.suffix;
                 result = result.substring(0, match.start) + finalContent + result.substring(match.end);
@@ -3438,7 +3435,7 @@ function normalizeIsolationCode_ACU(code) {
     return (typeof code === 'string') ? code.trim() : '';
 }
 /**
- * 隔离标识保留名（R7-05 + G11-02）：
+ * 隔离标识保留名：
  * - `default`：默认槽（空标识）在向量索引 scope 里归一成 `default`，用户自建同名标识
  *   会和默认槽共用一个 scope，热缓存、manifest 比对与回收会互相误伤。
  * - 槽键产物撞上存储哨兵 `__default__` 的输入（如字面 `__default__`）：自建槽会和默认槽
@@ -3532,7 +3529,7 @@ async function idbSet_ACU(key, value) {
     const tx = db.transaction(IMPORT_TEMP_STORE_NAME_ACU, 'readwrite');
     const done = idbTransactionDone_ACU(tx);
     // 预挂空 handler：request 自身失败时函数体会提前抛出返回，done 无人再 await；
-    // 随后事务 abort 会让 done 拒绝，若不预挂就成了未处理拒绝（被全局错误捕获误记一条）。G11-01。
+    // 随后事务 abort 会让 done 拒绝，若不预挂就成了未处理拒绝（被全局错误捕获误记一条）。
     done.catch(() => { });
     const store = tx.objectStore(IMPORT_TEMP_STORE_NAME_ACU);
     await idbRequestToPromise_ACU(store.put(value, key));
@@ -3544,7 +3541,7 @@ async function idbDel_ACU(key) {
         return;
     const tx = db.transaction(IMPORT_TEMP_STORE_NAME_ACU, 'readwrite');
     const done = idbTransactionDone_ACU(tx);
-    // 预挂空 handler：见 idbSet_ACU，防止 request 失败时 done 成为未处理拒绝。G11-01。
+    // 预挂空 handler：见 idbSet_ACU，防止 request 失败时 done 成为未处理拒绝。
     done.catch(() => { });
     const store = tx.objectStore(IMPORT_TEMP_STORE_NAME_ACU);
     await idbRequestToPromise_ACU(store.delete(key));
@@ -3600,7 +3597,6 @@ let tavernExtensionSettingsRoot_ACU = null;
 /** 是否已报告过「根对象不可用」（防止重复刷屏） */
 let tavernRootUnavailableWarnReported_ACU = false;
 // ── 初始化 ──
-// 只有酒馆插件一种运行形态（入口恒为插件模式，R1-06 已删除油猴 iframe 桥接的死代码）。
 // 插件运行在酒馆主窗口中。主窗口的 window.SillyTavern 只有 {libs, getContext}，
 // 所有真正的 API 都必须通过 SillyTavern.getContext() 这个函数调用来获取。
 // 酒馆源码证实：extensionSettings 和 saveSettingsDebounced 都在 getContext() 返回值中。
@@ -3737,7 +3733,7 @@ function loadConfigIdbCache_ACU() {
         configIdbCacheLoaded_ACU = true;
         return Promise.resolve();
     }
-    // R1-07：不用 new Promise(async …)——执行器里的异常不会进 reject；改为 async IIFE，游标遍历单独包一层 Promise。
+    // 不用 new Promise(async …)——执行器里的异常不会进 reject；改为 async IIFE，游标遍历单独包一层 Promise。
     const markLoadFailed = (error) => {
         logWarn_ACU('[TavernStorage] IndexedDB 配置缓存加载失败:', error);
         configIdbCacheLoadFailed_ACU = true;
@@ -4716,9 +4712,7 @@ const defaultWorldbookConfig_ACU = {
 /** 构建默认正文优化提示词组（纯数据构造，无运行时依赖）。 */
 function buildDefaultContentOptimizationPromptGroup_ACU() {
     const src = DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
-    // 只返回深拷贝的默认提示词组。历史上此函数曾接受 mainContent 参数并把 $CONTENT 占位符
-    // 用字符串替换展开，但字符串替换会解释 `$&`/`$'`/`$`` 等特殊模式（R8-05 已在服务层改成
-    // 函数替换修掉），且该参数全库无调用方——占位符替换是运行时职责，不属于「构造默认值」。G11-03。
+    // 返回默认提示词的副本，留待运行时展开占位符。
     return Array.isArray(src) ? JSON.parse(JSON.stringify(src)) : [];
 }
 /** 只比角色与内容：存量提示词经过规整，其它标记字段不可靠。 */
@@ -4828,17 +4822,17 @@ function readProfileSettingsFromStorage_ACU(code) {
     const parsed = safeJsonParse_ACU(raw, null);
     if (parsed && typeof parsed === 'object')
         return parsed;
-    // [H1] 原始串存在但解析失败：先把原串备份到旁路键，再返回 null 走默认值分支。
+    // 原始串存在但解析失败：先把原串备份到旁路键，再返回 null 走默认值分支。
     // 否则后续加载期默认配置补齐会覆盖写回同一分桶键，且无任何备份，配置永久丢失。
     backupProfileSettingsRawBeforeDegradation_ACU(code, 'json_parse_failed');
     return null;
 }
-/** [H1] Profile 设置原始串旁路备份键（仅降级路径写入，正常保存路径不写备份以避免写放大） */
+/** Profile 设置原始串旁路备份键（仅降级路径写入，正常保存路径不写备份以避免写放大） */
 function getProfileSettingsBackupKey_ACU(code) {
     return `${getProfileSettingsKey_ACU(code)}.bak`;
 }
 /**
- * [H1] 配置损坏防丢备份：把当前 profile settings 的原始存储串复制到旁路 .bak 键。
+ * 配置损坏防丢备份：把当前 profile settings 的原始存储串复制到旁路 .bak 键。
  * 仅在「原串存在但解析失败 / 加载处理异常」、即将降级为默认配置并可能覆盖写回同一分桶键之前调用；
  * 内容相同时跳过重复写（避免每次重载都触发持久化）。不做自动恢复 UI，加载成功时忽略 .bak。
  */
@@ -4869,7 +4863,7 @@ function readProfileTemplateFromStorage_ACU(code) {
     return (typeof raw === 'string' && raw.trim()) ? raw : null;
 }
 /**
- * 模板损坏防丢备份（R3-08，与设置的 H1 旁路备份同款）：模板原串存在但读不出来、即将用默认模板
+ * 模板损坏防丢备份：模板原串存在但读不出来、即将用默认模板
  * 覆盖写回同一键之前，把原串复制到 `.bak` 旁路键。内容相同时跳过重复写。
  */
 function backupProfileTemplateRawBeforeDegradation_ACU(code, reason) {
@@ -4977,9 +4971,6 @@ function addDataIsolationHistory_ACU(code, { save = true } = {}) {
     if (save)
         saveGlobalMeta_ACU();
 }
-// ensureProfileExists_ACU、switchIsolationProfile_ACU（业务编排）与只供隔离码管理 UI 用的
-// getDataIsolationHistory_ACU / removeDataIsolationHistory_ACU 已一并删除：隔离码切换 UI 已下线，
-// 全库无任何调用方（第二轮复审 G11 跨组线索 1）。历史列表仍由设置加载时 add/normalize 维护。
 
 /**
  * shared/decision-gate-defaults.ts — 正文替换「替换前判定」的默认值（叶子模块，无依赖）。
@@ -5530,7 +5521,7 @@ function currentChatSaveKey_ACU() {
     try {
         const viaGetter = typeof api?.getCurrentChatId === 'function' ? api.getCurrentChatId() : undefined;
         // 空串不算有效 id、继续往下取：宿主切聊天的过渡期 getter 可能返回空串，按「同一聊天」处理会把
-        // 上一聊天的待存改动补存进新聊天（此刻数组可能还是空的，等于把新聊天存空）（D05-03）
+        // 上一聊天的待存改动补存进新聊天（此刻数组可能还是空的，等于把新聊天存空）
         const key = [viaGetter, api?.chatId, api?.this_chid].find(value => value !== undefined && value !== null && String(value) !== '');
         return key === undefined ? null : String(key);
     }
@@ -5661,7 +5652,7 @@ async function saveChatToHostCoalesced_ACU() {
     if (chatSaveCoalesceDepth_ACU > 0 && Date.now() - chatSaveLastRealSaveAt_ACU < CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU) {
         armChatSaveDeferTimer_ACU();
         // 暂缓存盘也要同步删楼守卫的保管库：宿主删楼时连同内存里这些改动一起存盘，
-        // 不按此刻的 checkpoint 备份，删掉承载新 checkpoint 的楼层就恢复不了（D05-04）
+        // 不按此刻的 checkpoint 备份，删掉承载新 checkpoint 的楼层就恢复不了
         notifyPostChatSaveListeners_ACU();
         return;
     }
@@ -7528,9 +7519,8 @@ const WORLD_INFO_MODULE_URL_ACU = '/scripts/' + 'world-info.js';
 /** 已解析的宿主 world-info 模块命名空间；模块内 selected_world_info 是 live binding，缓存模块本身即可读到最新值 */
 let worldInfoModulePromise_ACU = null;
 /**
- * 动态 import 宿主 world-info 模块（带缓存）。
- * 失败时清空缓存，让宿主尚未加载完的早期调用有机会重试。
- * 插件运行在宿主主窗口，与宿主共享同一模块实例（油猴 iframe 形态已移除，R1-06）。
+ * 动态导入宿主的 world-info 模块并共享同一实例。
+ * 导入失败时清空缓存，以便宿主加载完毕后重试。
  */
 function loadHostWorldInfoModule_ACU() {
     if (!worldInfoModulePromise_ACU) {
@@ -8189,7 +8179,7 @@ async function restoreAgentWorldbookSnapshotEntries_ACU(snapshot, expectedBookNa
     const restoredPatchesByBook = {};
     for (const [rawBookName, rawSnapshotEntries] of Object.entries(snapshot.books || {})) {
         const bookName = String(rawBookName || '').trim();
-        // 逐条目决策与「已恢复」判定走共用核心（R4-07），与接管停用同口径：pending 条目不碰；
+        // 逐条目决策与「已恢复」判定走共用核心，与接管停用同口径：pending 条目不碰；
         // 注释被改过的条目跳过且保留接管块（不再先剥后靠整体回滚补救）。缺指纹照常恢复、宽松剥离残留接管块是 scope 路径的既定口径。
         const snapshotEntries = selectRestorableSnapshotEntries_ACU(rawSnapshotEntries);
         if (!bookName || snapshotEntries.length === 0)
@@ -9122,7 +9112,7 @@ class SqliteEngine {
         // 统一走单一运行时初始化入口（T5：消除 loadFromBinary 独立 initSqlJs 旁路，
         // 确保与 init() 共用同一运行时与失败重试语义）
         this.sqlJs = await this.initializeRuntime();
-        // R1-07：先用新数据建库，成功后再释放旧库——坏数据抛错时旧库仍可用。
+        // 先用新数据建库，成功后再释放旧库——坏数据抛错时旧库仍可用。
         const nextDb = new this.sqlJs.Database(data);
         try {
             nextDb.run('PRAGMA foreign_keys = ON;');
@@ -34427,22 +34417,9 @@ class PhysicalTableNameCollisionError_ACU extends Error {
 function canonicalizeDisplayName_ACU(value) {
     return String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
 }
-/* ═══════════════════════ 拼音 slug 记忆化（P1-7） ═══════════════════════
- *
- * toAsciiSlug_ACU 是 (规范化名, maxLength) 的纯函数，代价全在 pinyin-pro 上。
- * 它原本每次现算，而物理表名解析链（resolvePhysicalTableNames_ACU 每张表两次
- * slug）被冻结循环、hydrate 校验、写批表名映射等热循环逐表重复调用，实测
- * S=60 时一次冻结循环要跑 2S² = 7200 次拼音（S 20→60 耗时倍率 8.99，O(S²)）。
- *
- * 记忆化口径（与 shared/ddl-utils 的 DDL 解析记忆化同构）：
- * - 键＝规范化名 + 截断长度，即该纯函数的**全部**入参；不含 sheetKey、聊天、
- *   隔离键等任何作用域信息：slug 只由入参决定，跨作用域复用同一结果不会串味，
- *   反而不带作用域才允许跨聊天命中。
- * - 键不含 sheetKey 是刻意的：表改名后规范化名随之改变，旧条目自然失效，
- *   不会像 sheetKey 键那样命中陈旧物理名。
- * - 缓存条目数上限固定，超限整表清空（表名集合是有限集）；失败/异常路径不存在
- *   （本函数不会抛），因此无需「失败不记忆化」分支。
- * - 计数钩子仅测试打开（生产路径只有一次 Map 查找 + 一次布尔判断）。
+/*
+ * 拼音表名片段缓存只依赖规范化名称和长度限制，结果可跨聊天复用。
+ * 按表键缓存会在改名后命中旧结果。超过容量时清空缓存。
  */
 const SLUG_MEMO_LIMIT_ACU = 256;
 const slugMemo_ACU = new Map();
@@ -35301,7 +35278,7 @@ function parseDDLColumnComments(ddl) {
     const body = getCreateTableDefinitionBody_ACU(ddl);
     if (body === null)
         return comments;
-    // 注释是行级概念（`-- 注释` 到行尾），归属该行最后一个开始的列定义（R7-07）：
+    // 注释是行级概念（`-- 注释` 到行尾），归属该行最后一个开始的列定义：
     // 约定写法 `col TEXT, -- 注释` 里逗号在注释之前；一行多列时注释属于最后一列。
     // 引号内的 `--`（DEFAULT '--'）不是注释起点。
     for (const line of scanDdlBodyLines_ACU(body)) {
@@ -35535,7 +35512,7 @@ function getSheetColumnProjection_ACU(sheet) {
         throw new Error('row_id 不允许隐藏。');
     // DDL 与 content[0] 列数不一致时无法按下标推出物理列名，只能退化为按表头名判定隐藏。
     // 这不是错误：模板范围投影会在「模板列少于运行时列」时构造这种形态；
-    // native 模式（无 DDL）的隐藏列本就以表头名为身份（S0-3），属契约行为，静默处理。
+    // native 模式（无 DDL）的隐藏列本就以表头名为身份，属契约行为，静默处理。
     const canMapByIndex = ddlColumns.length === headers.length;
     if (hidden.length > 0 && !canMapByIndex && ddlColumns.length > 0) {
         logWarn_ACU('[SheetProjection] DDL 与 content[0] 列数不一致，隐藏列按表头名匹配。');
@@ -36259,7 +36236,7 @@ function updateDDLColumnComment(ddl, columnName, newComment) {
     }
     const bodyOffset = bounds.openingIndex + 1;
     const body = ddl.slice(bodyOffset, bounds.closingIndex);
-    // 与 parseDDLColumnComments 同一扫描器（R7-07）：只改注释归属该列的那一行；
+    // 与 parseDDLColumnComments 同一扫描器：只改注释归属该列的那一行；
     // 列与别的列同行且不是行内最后一列时，注释无处安放，原样返回而不是挂到错列上。
     const line = scanDdlBodyLines_ACU(body).find(item => item.owner === columnName);
     if (!line) {
@@ -37056,7 +37033,7 @@ function restoreLegacyRowIdentity_ACU(data) {
         // place instead — inserting there would create an orphan empty column and
         // shift every business value one column left of its label.
         // 「id」既是历史身份列别名，也是常见的业务表头（物品编号等）。只有该列的值全为空或纯数字
-        // （行号/稳定 row_id 形态）时才当身份列；出现业务编号（A-01）就按缺身份列处理（R7-10）。
+        // （行号/稳定 row_id 形态）时才当身份列；出现业务编号（A-01）就按缺身份列处理。
         const headerIsAmbiguousId = typeof header[0] === 'string' && header[0].trim().toLowerCase() === 'id';
         const idColumnLooksLikeIdentity = !headerIsAmbiguousId
             || [...dataRows, ...seedRows].every(row => isEmptyCanonicalRowId_ACU(row[0]) || looksLikeRowIdValue_ACU(row[0]));
@@ -37768,7 +37745,7 @@ class SyncBridge {
                 return meta;
         }
         // 路径 2：当前算法重算。拼音冲突会抛错，此处降级为不命中，交由其它路径兜底。
-        // P1-7：整库重算结果按 metaMap 身份缓存（metaMap 每次导出新建，WeakMap 不留引用），
+        // 整库重算结果按 metaMap 身份缓存（metaMap 每次导出新建，WeakMap 不留引用），
         // 旧形态是「每张用户表重建 metadataData + 重解析整库」= O(T²) 次拼音。
         // 缓存只放「重算结果 / 首次冲突异常」：命中冲突时仍按旧口径**每张表各发一条**
         // 同样的 warn（可观测性不变），只是不再重算。回填 physicalTableName 不会让缓存失效，
@@ -37847,7 +37824,7 @@ const metaPhysicalNameIndexCache_ACU = new WeakMap();
  * 保留批量写入的可行动诊断，但绝不把 INSERT 的 VALUES（用户业务数据）传播到日志或 UI。
  */
 function formatSqliteLoadFailure_ACU(errorMessage) {
-    // R1-07：按最后一个「→」切分（贪婪匹配）——用户数据本身可能含「→」，按第一个切会把后半段 VALUES 带进诊断。
+    // 按最后一个「→」切分（贪婪匹配）——用户数据本身可能含「→」，按第一个切会把后半段 VALUES 带进诊断。
     const batchFailure = /^第 (\d+) 条语句失败:\s*([\s\S]*)\s*→\s*([\s\S]+)$/.exec(errorMessage);
     if (!batchFailure)
         return errorMessage;
@@ -38696,7 +38673,7 @@ async function reconcileChatTemplate_ACU(input) {
             }
         }
     }
-    // 列投影预检双模式执行（S0-3）：native 的 hiddenPhysicalColumns 以表头名为身份，
+    // 列投影预检双模式执行：native 的 hiddenPhysicalColumns 以表头名为身份，
     // 与 SQLite 的 physical 名一样必须能被 getSheetColumnProjection_ACU 解析。
     // 非法隐藏集在协调期变 blocker（fail-closed），而不是留到运行时投影抛错。
     for (const [key, sheet] of listSheets_ACU(candidateData)) {
@@ -38890,7 +38867,7 @@ function resolveStaleLegacyBaselineSheetKeys_ACU(baselineData, templateData) {
     return stale;
 }
 /**
- * 双向显式身份交集匹配（S1-5）：模板身份集（当前名 + 声明别名）与 baseline 身份集
+ * 双向显式身份交集匹配：模板身份集（当前名 + 声明别名）与 baseline 身份集
  * （当前名 + 累积别名）有交集即认回。覆盖两个方向：
  * - 模板改名并声明旧名别名（既有语义，矩阵③b）；
  * - 用户在可视化编辑器改了聊天表名（renameSheet 自动累积旧名别名），模板仍用原名。
@@ -39043,7 +39020,7 @@ function validateBaselineSheetRows_ACU(sheet) {
     }
 }
 /**
- * reveal 恢复数据与当前模板结构的列级再协调（S1-4）。
+ * reveal 恢复数据与当前模板结构的列级再协调。
  *
  * reveal 的数据由 persist 层从历史恢复（"离开时最新状态"），协调层只产出模板结构壳；
  * 若休眠期间模板演进（加列/减列/改名），恢复数据的列集会落后于当前模板。本函数在
@@ -39085,7 +39062,7 @@ function reconcileRevealedSheetWithTemplate_ACU(restoredSheet, templateSheet, sh
     return { sheet: reconciled.sheet, audit: reconciled.audit, changed: reconciled.changed };
 }
 /**
- * matched 表的统一列级协调（S0-3+S3-1：单函数双契约）。
+ * matched 表的统一列级协调（单函数双契约）。
  *
  * 列身份（canonical 显示名）、匹配链（canonical → 同 key physical 复用 → columnAliases）、
  * 列级休眠（未匹配旧列保留为尾部隐藏列，数据不删；零数据表同走休眠，S1-6，
@@ -39126,7 +39103,7 @@ function reconcileMatchedSheet_ACU(before, template, sheetKey, templateSheetKey,
     const targetByPhysical = new Map(targetEntries.map(column => [column.physical.toLowerCase(), column]));
     if (beforeByPhysical.size !== beforeEntries.length || targetByPhysical.size !== targetEntries.length)
         throw new Error(`表「${before.name || sheetKey}」(${sheetKey}) → 模板表「${template.name || templateSheetKey}」(${templateSheetKey}) ${sqlite ? 'DDL 存在重复 physical column' : '存在大小写不敏感的重复表头'}。`);
-    // === 零数据表语义（S1-6：统一走列级休眠，撞名列无损丢弃）===
+    // === 零数据表语义（统一走列级休眠，撞名列无损丢弃）===
     // 逐表判定：before.content.length > 1 才认为有数据行。零数据表不再走整表覆盖特例
     //（原计划 3.1/3.2 的覆盖语义已删除）：sheet key 在 introduction 时按表名派生，
     // 与模板作者键几乎恒不相等，key 无法区分「用户结构演化」与「预设替换」；而覆盖
@@ -39346,7 +39323,7 @@ function reconcileMatchedSheet_ACU(before, template, sheetKey, templateSheetKey,
     }
     const activePhysical = new Set(activePhysicalNames.map(name => name.toLowerCase()));
     // 有数据表：投影 fail-loud 校验 baseline 隐藏集一致性（幽灵项属数据损坏，必须暴露）。
-    // 零数据表：容错读取（S1-6）——幽灵隐藏项不指向任何单元格，丢弃无损；
+    // 零数据表：容错读取——幽灵隐藏项不指向任何单元格，丢弃无损；
     // 下方 candidatePhysical live 过滤会把不在候选结构中的项清掉，不残留幽灵投影。
     const previousHidden = hasBaselineRows
         ? getSheetColumnProjection_ACU(before).hiddenPhysicalColumns
@@ -40222,6 +40199,38 @@ function purgeOrphanSummaryVectorDeltasV2_ACU(frame) {
     }
     return changed;
 }
+function isEmptyV2StorageFrameShell_ACU(frame) {
+    if (!isObjectRecord_ACU$4(frame) || frame.version !== 2
+        || !Array.isArray(frame.logEntries) || frame.logEntries.length !== 0)
+        return false;
+    return Object.entries(frame).every(([key, value]) => {
+        if (key === 'version' || key === 'logEntries')
+            return true;
+        if (key === 'headRevision')
+            return value === undefined || value === null || value === '';
+        if (key === 'perSheetCheckpoints')
+            return value === undefined
+                || (isObjectRecord_ACU$4(value) && Object.keys(value).length === 0);
+        if (key === 'checkpoint' || key === 'manualRefillProgress' || key === 'summaryVectorIndexFrame' || key === 'event') {
+            return value === undefined;
+        }
+        return false;
+    });
+}
+function pruneEmptyV2StorageFrame_ACU(isolated, tagKey) {
+    const tag = isolated[tagKey];
+    if (!isEmptyV2StorageFrameShell_ACU(tag.storageFrame))
+        return;
+    delete tag.storageFrame;
+    if (tag._acu_storage_version === 2)
+        delete tag._acu_storage_version;
+    if (Object.entries(tag).every(([key, value]) => {
+        if (key === 'independentData')
+            return isObjectRecord_ACU$4(value) && Object.keys(value).length === 0;
+        return (key === 'modifiedKeys' || key === 'updateGroupKeys') && Array.isArray(value) && value.length === 0;
+    }))
+        delete isolated[tagKey];
+}
 function purgeSheetKeysFromStorageFrameV2_ACU(frame, sheetKeys, knownSqlTableNames) {
     if (!isObjectRecord_ACU$4(frame))
         return false;
@@ -40239,7 +40248,8 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame, sheetKeys, knownSqlTableNam
         // 手动重填的范围清理不得删除或裁剪它，避免“导入后手动填表覆盖导入”静默丢失。
         const isImportCheckpoint = checkpoint.reason === 'import';
         if (!isImportCheckpoint) {
-            if (deleteSheetKeysFromRecord_ACU(checkpoint.data, sheetKeys))
+            const checkpointDataChanged = deleteSheetKeysFromRecord_ACU(checkpoint.data, sheetKeys);
+            if (checkpointDataChanged)
                 changed = true;
             if (deleteSheetKeysFromRecord_ACU(checkpoint.scheduleSummary, sheetKeys))
                 changed = true;
@@ -40247,12 +40257,8 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame, sheetKeys, knownSqlTableNam
                 changed = true;
             if (purgeManualRefillProgressV2_ACU(checkpoint.manualRefillProgress, sheetKeys))
                 changed = true;
-            // Task 5：checkpoint.data 已无任何 sheet_ 键时，该 checkpoint 失去全部表内容，
-            // 保留只会让 replay 以空根继续（并诱发“写目标早于回放根”类伪拓扑）。直接移除，
-            // 让 frame 退回“无锚点 + logEntries”形态，由后续写入按初始 checkpoint 重建。
-            // 例外：checkpoint 仍携带 manualRefillProgress 时保留——那是进度的合法载体，
-            // 删除会丢失重填进度（既有测试「从 V2 manualRefillProgress 中移除目标 sheet」依赖此行为）。
-            if (!hasSheetKeyInRecord_ACU(checkpoint.data) && checkpoint.manualRefillProgress === undefined) {
+            // 仅移除因本次删除而变空的根。已有的空根或仍承载进度的根可能是合法基线。
+            if (checkpointDataChanged && !hasSheetKeyInRecord_ACU(checkpoint.data) && checkpoint.manualRefillProgress === undefined) {
                 delete frame.checkpoint;
                 changed = true;
                 // 表格 full checkpoint 消失后 vector checkpoint 失去锚点，同步删除。
@@ -40323,7 +40329,7 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame, sheetKeys, knownSqlTableNam
         frame.logEntries = nextEntries;
         if (changed)
             normalizeManualRefillFrameHeadRevisionV2_ACU(frame, previousHeadRevision, previousEntryRevisions);
-        // Task 5：logEntries 清空后 headRevision 失去语义（它指向日志头），必须一并清掉，
+        // logEntries 清空后 headRevision 失去语义（它指向日志头），必须一并清掉，
         // 否则空 frame 仍带 headRevision 会被 hasUnanchoredReplayArtifacts 类判定误认为 artifact。
         if (frame.logEntries.length === 0 && frame.headRevision !== undefined && frame.headRevision !== null) {
             frame.headRevision = null;
@@ -40479,10 +40485,16 @@ function purgeSheetKeysFromMessageForIsolation_ACU(msg, isolationKey, sheetKeys,
     if (purgeSpv79TransitionCheckpointSheetKeys_ACU(tagData, sheetKeySet)) {
         msgChanged = true;
     }
-    if (purgeSheetKeysFromStorageFrameV2_ACU(tagData.storageFrame, sheetKeySet, knownSqlTableNames))
+    if (purgeSheetKeysFromStorageFrameV2_ACU(tagData.storageFrame, sheetKeySet, knownSqlTableNames)) {
+        pruneEmptyV2StorageFrame_ACU(nextIsolated, tagKey);
         msgChanged = true;
-    if (msgChanged)
-        msg.TavernDB_ACU_IsolatedData = nextIsolated;
+    }
+    if (msgChanged) {
+        if (Object.keys(nextIsolated).length)
+            msg.TavernDB_ACU_IsolatedData = nextIsolated;
+        else
+            delete msg.TavernDB_ACU_IsolatedData;
+    }
     return msgChanged;
 }
 function forEachSheetDefinitionInTagData_ACU(tagData, visit) {
@@ -40830,11 +40842,16 @@ function purgeSheetKeysFromMessage_ACU(msg, sheetKeys) {
             if (purgeSpv79TransitionCheckpointSheetKeys_ACU(tagData, sheetKeySet)) {
                 msgChanged = true;
             }
-            if (purgeSheetKeysFromStorageFrameV2_ACU(tagData.storageFrame, sheetKeySet))
+            if (purgeSheetKeysFromStorageFrameV2_ACU(tagData.storageFrame, sheetKeySet)) {
+                pruneEmptyV2StorageFrame_ACU(nextIsolated, tagKey);
                 msgChanged = true;
+            }
         });
         if (msgChanged) {
-            msg.TavernDB_ACU_IsolatedData = nextIsolated;
+            if (Object.keys(nextIsolated).length)
+                msg.TavernDB_ACU_IsolatedData = nextIsolated;
+            else
+                delete msg.TavernDB_ACU_IsolatedData;
         }
     }
     // ── 旧版：独立数据 ──
@@ -41030,7 +41047,7 @@ function clearTableFieldsForIsolation_ACU(msg, isolationKey, isolationConfig) {
     // ── 新版：删除指定隔离标签的槽 ──
     const container = parseIsolatedDataField(msg);
     if (container && container[isolationKey]) {
-        // R1-03：不就地 delete——container 可能是解析缓存或消息原对象；浅拷贝后整体换字段。
+        // 不就地 delete——container 可能是解析缓存或消息原对象；浅拷贝后整体换字段。
         const nextContainer = { ...container };
         delete nextContainer[isolationKey];
         changed = true;
@@ -41097,7 +41114,7 @@ function hasAnyTableData_ACU(msg, isolationKey, isolationConfig) {
         if (tagData?.independentData && Object.keys(tagData.independentData).some(k => k.startsWith('sheet_'))) {
             return true;
         }
-        // R1-04：V2 存储帧同样是表格数据（判据与 storage-strategy-resolver 的 isV2TagData_ACU 一致）。
+        // V2 存储帧同样是表格数据（判据与 storage-strategy-resolver 的 isV2TagData_ACU 一致）。
         const frame = tagData?.storageFrame;
         if (frame && typeof frame === 'object' && frame.version === 2 && Array.isArray(frame.logEntries)) {
             return true;
@@ -42741,7 +42758,7 @@ targetTableName) {
     }
     else if (actionValue === 'INSERT' || actionValue === 'REPLACE') {
         // 列清单：只认「目标表名后紧跟 (」的括号（tokenizer 不产出括号 token）。无列清单的
-        // INSERT … VALUES (NULL, datetime('now')) 里第一个 depth+1 token 落在 VALUES 内，不是列（R7-09）。
+        // INSERT … VALUES (NULL, datetime('now')) 里第一个 depth+1 token 落在 VALUES 内，不是列。
         const columnListIndex = targetRange ? targetRange.tail + 1 : -1;
         const columnListToken = values[columnListIndex];
         const openIndex = targetRange && columnListToken && columnListToken.depth === actionDepth + 1
@@ -42774,7 +42791,7 @@ targetTableName) {
     // 排除函数调用、AS 后别名、限定符点号左侧、关键字。已处理的 token 用 start 去重。
     for (let index = 0; index < values.length; index += 1) {
         const token = values[index];
-        // 目标表名本身（及其限定链）不是列：列别名恰好与表名同名时不能把表名改成列名（R7-09）。
+        // 目标表名本身（及其限定链）不是列：列别名恰好与表名同名时不能把表名改成列名。
         if (targetRange && index >= targetRange.head && index <= targetRange.tail)
             continue;
         if (valuesClause && index >= valuesClause.start && index < valuesClause.end)
@@ -45594,7 +45611,7 @@ function buildInflightReplayKey_ACU(chat, isolationKey, options, structureMappin
         // 内发生（commit lock 内串行），否则此处只合并同一时刻的请求，语义安全。
         chatIdentityToken_ACU(chat),
         // 宿主切聊天会原地复用同一个 chat 数组，数组令牌不变；楼层对象却全换了新的。
-        // 首尾楼层的对象身份 + 长度区分「同一个数组装着另一个聊天」，免得新聊天拿到上一个聊天的回放（D05-07）。
+        // 首尾楼层的对象身份 + 长度区分「同一个数组装着另一个聊天」，免得新聊天拿到上一个聊天的回放。
         'head', chat.length > 0 && chat[0] && typeof chat[0] === 'object' ? chatIdentityToken_ACU(chat[0]) : 'none',
         'tail', chat.length > 0 && chat[chat.length - 1] && typeof chat[chat.length - 1] === 'object' ? chatIdentityToken_ACU(chat[chat.length - 1]) : 'none',
         'len', chat.length,
@@ -45607,7 +45624,7 @@ function buildInflightReplayKey_ACU(chat, isolationKey, options, structureMappin
     ].join('|');
 }
 /**
- * P1-c：冷回放入口统一使用的让步预算（毫秒）。
+ * 冷回放入口统一使用的让步预算（毫秒）。
  *
  * 长聊天冷 hydrate（切聊加载、可视化器打开）是一次同步密集的全量回放，
  * 在 frame/entry 边界按预算让出事件循环可避免主线程长冻结。
@@ -45635,7 +45652,7 @@ function createLegacyToleranceReport_ACU() {
  */
 const V2_COMPAT_READONLY_MARKER_ACU = '仅可经兼容宽容回放读出';
 /**
- * 兼容只读态的用户指引（G13-02 统一口径）：按是否含 sheetKey 身份归并分支，
+ * 兼容只读态的用户指引：按是否含 sheetKey 身份归并分支，
  * 说明系统的真实行为——不含身份归并的兼容结果由加载路径在后台自动固化为过渡根
  * （scheduleCompatTransitionFixation_ACU，没有手动固化按钮）；含身份归并的不会
  * 自动固化，且当前版本没有身份归一化自助修复入口，只能指向真实存在的
@@ -46360,13 +46377,13 @@ function getValidatedTimelineCheckpointsForFrame_ACU(checkpoints) {
     // 按 frame 物理位置补齐。同一 frame 内的真实生效顺序继续由 afterSeq 决定。
     return checkpoints.filter(checkpoint => checkpoint.timeline !== undefined);
 }
-// 分句与写入期共用 shared/sql-statement-splitter（R1-05），写入与回放切分口径一致。
+// 分句与写入期共用 shared/sql-statement-splitter，写入与回放切分口径一致。
 function normalizeSqlStatementForReplay_ACU(statement) {
     return normalizeStatementValues(normalizeSqlStructure(statement));
 }
 function normalizeSqlStatementsForReplay_ACU(statements, options = {}) {
     if (options.alignedParams) {
-        // R2B-10：带参数时每条存储语句对应一组参数（写入期按单条语句绑定执行），不能再分句后整体过滤，
+        // 带参数时每条存储语句对应一组参数（写入期按单条语句绑定执行），不能再分句后整体过滤，
         // 否则后面的参数全部错位。存储语句切出的不是恰好一条时 fail-closed。
         return statements.map((statement, index) => {
             const pieces = splitSqlStatements_ACU(stripHtmlCommentMarkersOutsideSqlLiterals_ACU(String(statement || '')).trim());
@@ -46891,7 +46908,7 @@ async function applySqlBatchOperationV2_ACU(state, operation, runtime, supplemen
         lenient: true,
         ambiguousAliases: conflicts,
     });
-    // 列名重绑（计划 Phase 4）：仅 sql_sheet_batch 执行。sql_batch 是旧无归属类型，
+    // 列名重绑：仅 sql_sheet_batch 执行。sql_batch 是旧无归属类型，
     // 不做列重绑（计划 3.2）。表重绑已把目标表改写为当前物理名，故列别名以该
     // 物理名为 key 查询。列重绑抛错不捕获，让调用点的既有 wrapper 附加
     // messageIndex / seq / operationIndex 上下文；不提供 lenient（计划 4.1）。
@@ -46944,7 +46961,7 @@ async function applySqlBatchOperationV2_ACU(state, operation, runtime, supplemen
         let reboundCount = 0;
         columnReboundStatements = rebindSqlMutationColumnReferences_ACU(replayStatements, columnAliases, targetTableName, {
             ambiguousColumns: columnConflicts.get(targetTableName),
-            // Phase 6：歧义拒绝时给出全部候选列与各自证据来源。
+            // 歧义拒绝时给出全部候选列与各自证据来源。
             resolveAmbiguity: candidatesByAlias
                 ? alias => candidatesByAlias.get(alias.toLowerCase()) || []
                 : undefined,
@@ -48346,7 +48363,7 @@ async function createCompatTransitionCheckpointFromTolerantReplay_ACU(chat, isol
         notifyCompatFixationAbandoned_ACU(isolationKey, 'no_writable_floor', '兼容过渡根未固化：当前聊天没有可写入的 AI 楼层，数据仍按兼容读取结果可用。');
         return false;
     }
-    // 锁外计算 cutoff 与目标楼层（R2B-06）：记下当时的聊天形状，锁内复核，变了就放弃固化。
+    // 锁外计算 cutoff 与目标楼层：记下当时的聊天形状，锁内复核，变了就放弃固化。
     const chatShapeAtPlan = `${chat.length}|${computeReplayHeadRevisionDigest_ACU(chat, isolationKey)}`;
     const tolerant = await replayWithLegacyTolerances_ACU(chat, isolationKey);
     // 身份归并不是可自动固化的容忍项：mergeLegacySheetIdentities_ACU 按模板 key /
@@ -48630,7 +48647,7 @@ function normalizeKeyPart_ACU(value) {
 function buildRecordKey_ACU(indexId, chunkId, chunkKey) {
     return `${normalizeKeyPart_ACU(indexId)}::${normalizeKeyPart_ACU(chunkId)}::${normalizeKeyPart_ACU(chunkKey)}`;
 }
-/** V1-g：open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
+/** open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
 const IDB_OPEN_TIMEOUT_MS_ACU$1 = 10000;
 function openDb_ACU$1() {
     return new Promise((resolve, reject) => {
@@ -49000,7 +49017,7 @@ async function getSummaryVectorHotCacheChunks_ACU(options) {
             });
             if (records.length === 0)
                 return null;
-            // V1-b：单文件快照分支没有 chunkRefs 可对照（内容寻址分支按 refs.length 校验），
+            // 单文件快照分支没有 chunkRefs 可对照（内容寻址分支按 refs.length 校验），
             // 改用 manifest.chunkCount 作为期望 chunk 数：写入端每个 chunk 恰好落一条记录，
             // 数量不符意味着 IDB 淘汰/损坏/写入跳过，返回 null 回源外置权威文件。
             // chunkCount 缺失或为 0 的旧 manifest 无法校验，维持原行为。
@@ -49606,7 +49623,7 @@ async function markSummaryVectorFlushTaskReadyIfGenerationMatchesStrict_ACU(scop
                 store.put({
                     ...current,
                     status: 'ready',
-                    // V1-a：flush 成功即本轮代次终结，attemptCount 必须归零。
+                    // flush 成功即本轮代次终结，attemptCount 必须归零。
                     // 保留旧值会让跨代累计 claim 次数虚高，在 5 次上限处被误判为 terminal。
                     attemptCount: 0,
                     lastSuccessAt: now,
@@ -50200,10 +50217,10 @@ function getRequestHeaders_ACU() {
 function normalizeError_ACU(error) {
     return String(error?.message || error || '未知错误');
 }
-/** V1-h：外置文件 fetch 统一超时上界。 */
+/** 外置文件 fetch 统一超时上界。 */
 const VECTOR_INDEX_FETCH_TIMEOUT_MS_ACU = 30000;
 /**
- * V1-h：所有外置文件请求必须可超时中断。采用 setTimeout+AbortController 模式
+ * 所有外置文件请求必须可超时中断。采用 setTimeout+AbortController 模式
  * （与 vector-rerank-gateway 既有实践一致；AbortSignal.timeout 依赖较新宿主 API，
  * 本插件目标环境不保证可用）。错误信息区分超时与网络失败。
  */
@@ -50594,7 +50611,7 @@ async function readVectorIndexJsonFile_ACU(path) {
     try {
         const response = await fetchWithTimeout_ACU(getUserFileUrl_ACU(path), { method: 'GET' }, '读取交火向量文件');
         if (!response.ok) {
-            // V1-d：404 是唯一能证明「文件不存在」的响应；其余状态码（5xx/403 等）
+            // 404 是唯一能证明「文件不存在」的响应；其余状态码（5xx/403 等）
             // 只能证明「读取失败」，标记 corrupted 供上层区分，不得被当成空文件吞掉。
             return {
                 ok: false,
@@ -50606,7 +50623,7 @@ async function readVectorIndexJsonFile_ACU(path) {
         return { ok: true, data: await response.json() };
     }
     catch (error) {
-        // V1-d：JSON 解析异常/超时/网络失败同样标记 corrupted——读取结果无法证明文件不存在。
+        // JSON 解析异常/超时/网络失败同样标记 corrupted——读取结果无法证明文件不存在。
         // 注意 response.json() 抛错发生在 fetchWithTimeout 之外，这里按错误形态细分。
         const message = error?.name === 'SyntaxError'
             ? `JSON 解析失败：${normalizeError_ACU(error)}`
@@ -50688,7 +50705,7 @@ async function deleteVectorIndexFile_ACU(path) {
             attempts.push(`${candidate.label} -> ${normalizeError_ACU(error)}`);
         }
     }
-    // G05-05：全部候选 delete 都 404 时，只有探测也明确 404 才能按「文件本就不在」报成功；
+    // 全部候选 delete 都 404 时，只有探测也明确 404 才能按「文件本就不在」报成功；
     // 网络错误 / 5xx / 文件仍在一律 ok:false——调用方（deleteRegisteredVectorIndexFilesWhere_ACU）
     // 据此保留 registry 条目，交下轮 GC 重试，避免泄漏文件被摘除登记后永久失管。
     let probeNote = '';
@@ -50710,7 +50727,7 @@ async function deleteVectorIndexFile_ACU(path) {
 async function loadVectorIndexRegistry_ACU() {
     const loaded = await readVectorIndexJsonFile_ACU(SUMMARY_VECTOR_INDEX_REGISTRY_PATH_ACU);
     if (!loaded.ok) {
-        // V1-d：只有明确 404 才能证明 registry 不存在（真空库 → 返回空 store）。
+        // 只有明确 404 才能证明 registry 不存在（真空库 → 返回空 store）。
         // 其余失败（损坏/非 404/超时/网络）一律抛错中断 load→merge→save，
         // 防止半截损坏的 registry 被空 store 覆盖写造成不可逆缩库。
         if (loaded.status === 404 && !loaded.corrupted) {
@@ -51041,7 +51058,7 @@ function hasAppendableTableDataFrame_ACU(msg, isolationKey, settings) {
     if (isV2TagData_ACU(tagData) && tagData.storageFrame)
         return true;
     // isolationKey 原样显式传入：`''`（隔离关闭时的默认槽）按 container[''] 直读，
-    // 不得退化成「任意标签有数据即真」的容器级检查（G05-08）。
+    // 不得退化成「任意标签有数据即真」的容器级检查。
     return hasAnyTableData_ACU(msg, isolationKey, {
         enabled: !!settings?.dataIsolationEnabled,
         code: String(settings?.dataIsolationCode || ''),
@@ -51601,7 +51618,7 @@ let lastTempCacheTrimAt_ACU = 0;
 function isIdbAvailable_ACU() {
     return typeof indexedDB !== 'undefined';
 }
-/** V1-g：open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
+/** open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
 const IDB_OPEN_TIMEOUT_MS_ACU = 10000;
 function openDb_ACU() {
     return new Promise((resolve, reject) => {
@@ -52316,7 +52333,7 @@ async function resolveSummaryVectorMirrorHead_ACU(options) {
         checkpoint,
         head,
         vectorRevision: computeSummaryVectorMirrorHeadRevision_ACU(checkpoint.vectorRevision, appliedDeltaEntryIds),
-        // 只列 head 行实际引用的 pack：被 refresh 取代的旧 pack 召回时不必再下载（R5-02）。
+        // 只列 head 行实际引用的 pack：被 refresh 取代的旧 pack 召回时不必再下载。
         // GC 可达性另按原始 frame 收集，不受此处影响。
         packRefs: Array.from(packRefsByHash.values()).filter((ref) => usedPackHashes.has(ref.packHash)),
         rowSourceHashes,
@@ -52503,7 +52520,7 @@ async function persistSummaryVectorMirrorManifestPrepared_ACU(params) {
         ...scope,
         manifestHash,
     });
-    // 与 pack 同口径：内容寻址路径已存在且内容一致时复用既有对象（R5-03）。
+    // 与 pack 同口径：内容寻址路径已存在且内容一致时复用既有对象。
     // 不得重新上传并降级成 prepared，失败回收也不能删除它——旧 checkpoint 可能正引用这份 manifest。
     const existing = await readVectorIndexJsonFile_ACU(path);
     if (existing.ok && existing.data) {
@@ -52771,7 +52788,7 @@ async function finalizeSummaryVectorIndexSnapshotPublication_ACU(files) {
 }
 /**
  * 已确认聊天 pointer 未持久化且已恢复运行时状态时调用。
- * V1-i：仅清内存 pending 会让 registry 里的 prepared 条目永久滞留——GC 对 prepared
+ * 仅清内存 pending 会让 registry 里的 prepared 条目永久滞留——GC 对 prepared
  * pack 无条件 retain，外置对象随代次泄漏。abort 即发布终止，finalized 永不会来，
  * 故复用回滚链路：删除外置文件、注销已删对象的 registry 条目；删除失败的对象以
  * 不带 publicationState 的孤儿形态显式登记，交由后续安全 GC 处置（可见垃圾优于隐形垃圾）。
@@ -52804,7 +52821,7 @@ function buildVersionedSnapshotIndexId_ACU(params) {
     return `snap_${hashUserInput_ACU(`${params.chatKey}\n${params.isolationKey}\n${params.sourceTableKey}\n${revision}`)}`;
 }
 /**
- * [T0a] 生成 V2 单文件快照的 writeGeneration（紧凑格式）。
+ * 生成 V2 单文件快照的 writeGeneration（紧凑格式）。
  * 格式：时间戳base36 + 2×Uint32 定宽 base36（无分隔符）。
  * - 时间戳 base36 通常 8 字符（毫秒级），2×Uint32 定宽各 7 字符 → 总长约 22，上限 24。
  * - 字符集 [a-zA-Z0-9]，不会被 normalizeFileNamePart_ACU 改写。
@@ -53052,7 +53069,7 @@ function buildRowIndex_ACU(indexId, rows, shardIdsByChunkId, updatedAt) {
             rowId: row.rowId,
             rowOrder: row.rowOrder,
             summaryKey: row.rowKey,
-            // 兜底指纹（G10-02）：仅在落盘行自带 sourceFingerprint 缺失时补写 legacy manifest 的 rowIndex，
+            // 兜底指纹：仅在落盘行自带 sourceFingerprint 缺失时补写 legacy manifest 的 rowIndex，
             // 全仓没有等值比较消费它。公式与 archive-service 私有版不同（多 rowOrder 字段），
             // 两者只在各自链内自洽、不可互换；镜像 V2 主链路的内容变化判定走 vectorSourceHash，与此无关。
             sourceFingerprint: row.sourceFingerprint || hashUserInput_ACU([row.rowId, row.rowOrder, row.timeSpan, row.location, row.summary, row.indexCode, row.vectorSourceText].join('\n')),
@@ -54307,7 +54324,7 @@ async function persistSummaryVectorIndexSnapshot_ACU(options) {
     if (dimension <= 0) {
         throw new Error('交火向量快照索引缺少有效向量维度。');
     }
-    // T2：收紧——校验全部 chunk 的向量维度与首 chunk 一致，拒绝混维写入。
+    // 收紧——校验全部 chunk 的向量维度与首 chunk 一致，拒绝混维写入。
     // 混维快照在召回时会被 cosineSimilarity_ACU 判 0 分（静默召回失败），必须在写入前拦住。
     const mixedDimensionChunk = chunks.find((chunk) => (chunk.vector?.length || 0) !== dimension);
     if (mixedDimensionChunk) {
@@ -54333,7 +54350,7 @@ async function persistSummaryVectorIndexSnapshot_ACU(options) {
             rowKey: chunk.rowKey,
             text: chunk.text,
         });
-        // T12：唯一性校验——同 chunkKey 对应不同 chunkId、或 chunkId 重复，直接拒绝。
+        // 唯一性校验——同 chunkKey 对应不同 chunkId、或 chunkId 重复，直接拒绝。
         // 旧代码用 chunkKeysByChunkId 单向映射，重复不会被发现，pack 复用时会读到歧义内容。
         const existingChunkId = chunkKeyToChunkId.get(chunkKey);
         if (existingChunkId !== undefined && existingChunkId !== chunk.chunkId) {
@@ -55816,7 +55833,7 @@ async function getSummaryVectorIndexStats_ACU(manifest) {
  * 源文本进入哈希的方式是原文本身；行落盘时不再保存原文，只保存哈希，
  * 调用方可以只给 vectorSourceText（现算哈希）或只给 vectorSourceHash（已落盘的行）。
  *
- * 历史注记（G10-02）：本模块曾额外导出一个「行指纹」公式（rowId/timeSpan/location/
+ * 历史注记：本模块曾额外导出一个「行指纹」公式（rowId/timeSpan/location/
  * summary/indexCode + 版本标签 + 源文本哈希），意图收编 legacy 归档链的行复用判定，
  * 但 legacy 链从未接入（其私有公式已把指纹值持久化进 manifest，换公式会让存量行
  * 全部误判为已变更），该导出零调用方，已删除。legacy 归档链现存两套自洽公式：
@@ -56039,7 +56056,7 @@ function buildStableSummaryRowKey_ACU(summaryKey, rowId, indexCode) {
  * 原文直拼、无版本标签，且不含 rowOrder）。仅在本 legacy 归档链内自洽——行复用比较
  * （existingFingerprint vs prepared.sourceFingerprint）两侧都用这一份，故不改行为。
  * 注意：本公式产出的 sourceFingerprint 会被持久化进 legacy manifest，镜像 V2 主链路的
- * 内容变化判定走的是 vectorSourceHash（hashSummaryVectorSourceText_ACU），二者不可混用。G10-02。
+ * 内容变化判定走的是 vectorSourceHash（hashSummaryVectorSourceText_ACU），二者不可混用。
  * 输入字段顺序与 join 分隔符与历史实现逐字符一致（T1，零行为变化）。
  */
 function buildSummaryRowFingerprint_ACU(source) {
@@ -56932,7 +56949,7 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options = {}) {
         logDebug_ACU(`[纪要向量索引] 本次归档模式: ${archiveMode}`);
         const aggregatedSnapshot = await hydrateAggregatedSummaryVectorIndexSnapshot_ACU(getAggregatedSummaryVectorIndexSnapshot_ACU());
         const existingState = cloneSummaryVectorIndexState_ACU(aggregatedSnapshot?.summaryVectorIndexState);
-        // T2：embedding 模型失效闸门。
+        // embedding 模型失效闸门。
         // 指纹公式不含模型身份（D1），若模型已变而静默复用旧行，召回会用旧模型向量打分。
         // 比对 existingState.manifest.embeddingModel 与当前 config；不一致则整个 scope 判不可复用、全量重算。
         // 旧 manifest 缺 embeddingModel 字段时视为相同，避免历史索引误判全量重算。
@@ -57100,7 +57117,7 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options = {}) {
                 errors: [],
             });
         }
-        // T4：识别结构化 embedding 错误，把 terminal / retryable 分类传导给 flush runner。
+        // 识别结构化 embedding 错误，把 terminal / retryable 分类传导给 flush runner。
         // terminal（credential / request / provider-contract）→ 停止重排；retryable → 继续有限重试。
         const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? error.cause : error;
         if (isVectorEmbeddingError_ACU(embeddingError)) {
@@ -57291,7 +57308,7 @@ async function collectSummarySheetRowIdTimelineV2_ACU(options) {
 }
 
 /**
- * 向量镜像写入的字段级撤销日志（R5-01）。
+ * 向量镜像写入的字段级撤销日志。
  *
  * 镜像 flush / 重建失败时，过去在事务外深拷贝整个 TavernDB_ACU_IsolatedData，失败后整块覆盖回去，
  * 会把等锁期间并发写入方已提交的表格 entry（以及其他隔离槽的写入）一起抹掉。
@@ -57428,7 +57445,7 @@ function generateVectorDeltaEntryId_ACU() {
 }
 /**
  * 当前隔离槽全部镜像 frame 的结构签名（checkpoint 修订号 + 各层 delta entryId）。
- * writer 与 rebuild 之间没有互斥，派生写入也不 bump 表格修订号（R5-07）：
+ * writer 与 rebuild 之间没有互斥，派生写入也不 bump 表格修订号：
  * 提交前比对签名，镜像在 embedding 期间被改写过就放弃本次计划，交回队列按新 head 重放。
  */
 function computeSummaryVectorMirrorFramesSignature_ACU(chat, isolationKey) {
@@ -57618,7 +57635,7 @@ async function flushSummaryVectorMirrorNow_ACU(options = {}) {
     const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU([{ kind: 'sheet', sheetKey: selected.summaryKey }], { isolationKey });
     const rowsById = new Map(prepared.rows.map((row) => [row.rowId, row]));
     // 时间线只看 rowId，看不出正文是否变化：refresh 前比对 head 中该行写入时的源文本哈希，
-    // 只重嵌真正变了的行（R5-02），否则每次 flush 都会把整张表重嵌一遍。
+    // 只重嵌真正变了的行，否则每次 flush 都会把整张表重嵌一遍。
     plans = await dropUnchangedRefreshes_ACU(plans, head, rowsById);
     if (plans.length === 0) {
         return emptyResult_ACU$1({
@@ -57747,7 +57764,7 @@ async function flushSummaryVectorMirrorNow_ACU(options = {}) {
             workingDataMode: 'none',
         }, async (ctx) => {
             ctx.assertFresh?.('vector_mirror:before_delta_write');
-            // 队列墓碑协议（R5-10）：删除索引 / 清空队列后，在飞的 flush 不得再提交。
+            // 队列墓碑协议：删除索引 / 清空队列后，在飞的 flush 不得再提交。
             if (options.expectedFlushScopeKey && options.expectedFlushGeneration != null) {
                 await assertSummaryVectorFlushGenerationCurrent_ACU(options.expectedFlushScopeKey, options.expectedFlushGeneration);
             }
@@ -58229,7 +58246,7 @@ async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(snapshot) {
         manifestRef: manifestPersist.ref,
         packRefs,
     };
-    // 字段级撤销（R5-01）：只回滚本次写过的镜像字段，不覆盖整段聊天。
+    // 字段级撤销：只回滚本次写过的镜像字段，不覆盖整段聊天。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
     try {
         await runTableWriteTransaction_ACU({
@@ -58444,7 +58461,7 @@ async function rebuildSummaryVectorMirror_ACU(options) {
         }
     }
     else if (reusable.size > 0 && reusedVectorDimension > 0) {
-        // 全部复用、本轮没有新嵌：维度以复用向量的实际维度为准，不能沿用（可能写错的）配置值（R5-09）。
+        // 全部复用、本轮没有新嵌：维度以复用向量的实际维度为准，不能沿用（可能写错的）配置值。
         embedding.dimension = reusedVectorDimension;
     }
     const scope = normalizeSummaryVectorIndexScope_ACU({
@@ -58567,7 +58584,7 @@ async function rebuildSummaryVectorMirror_ACU(options) {
         manifestRef: manifestPersist.ref,
         packRefs,
     };
-    // 字段级撤销（R5-01）：只回滚本次写过的镜像/legacy 向量字段，不覆盖整段聊天与其他隔离槽。
+    // 字段级撤销：只回滚本次写过的镜像/legacy 向量字段，不覆盖整段聊天与其他隔离槽。
     const undo = createSummaryVectorMirrorUndoLog_ACU();
     try {
         await runTableWriteTransaction_ACU({
@@ -58722,11 +58739,11 @@ function computeFlushRetryBackoffMs_ACU(attemptCount) {
     const backoff = SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU * Math.pow(2, attempts - 1);
     return Math.min(backoff, SUMMARY_VECTOR_INDEX_FLUSH_RETRY_BACKOFF_MAX_MS_ACU);
 }
-/** T4：credential cooldown 默认时长（毫秒）。403/401 后同凭据在其他 scope 也停止重试。 */
+/** credential cooldown 默认时长（毫秒）。403/401 后同凭据在其他 scope 也停止重试。 */
 const SUMMARY_VECTOR_INDEX_CREDENTIAL_COOLDOWN_MS_ACU = 30 * 60000;
 const summaryVectorFlushTimers_ACU = new Map();
 const summaryVectorFlushRunning_ACU = new Set();
-/** T4：credential 指纹 → cooldown 截止时间。仅存哈希不存明文 apiKey。 */
+/** credential 指纹 → cooldown 截止时间。仅存哈希不存明文 apiKey。 */
 const summaryVectorCredentialCooldowns_ACU = new Map();
 function scheduleSummaryVectorMirrorFlushAfterPersist_ACU(options) {
     try {
@@ -58882,7 +58899,7 @@ function scheduleFlushTaskTimer_ACU(task) {
     }, delay);
     summaryVectorFlushTimers_ACU.set(task.scopeKey, timer);
 }
-/** T4：查询 credential cooldown 是否仍生效。命中返回 reason，否则返回 null。 */
+/** 查询 credential cooldown 是否仍生效。命中返回 reason，否则返回 null。 */
 function getActiveCredentialCooldown_ACU(credentialFingerprint) {
     if (!credentialFingerprint)
         return null;
@@ -58895,7 +58912,7 @@ function getActiveCredentialCooldown_ACU(credentialFingerprint) {
     }
     return entry;
 }
-/** T4：记录 credential cooldown（仅存指纹，不存明文）。换 key（指纹变化）自动失效。 */
+/** 记录 credential cooldown（仅存指纹，不存明文）。换 key（指纹变化）自动失效。 */
 function recordCredentialCooldown_ACU(credentialFingerprint, reason) {
     if (!credentialFingerprint)
         return;
@@ -58908,7 +58925,7 @@ function recordCredentialCooldown_ACU(credentialFingerprint, reason) {
         error: reason,
     });
 }
-/** T4：显式解除全部 credential cooldown（手动重建成功 / 用户换 key 后）。 */
+/** 显式解除全部 credential cooldown（手动重建成功 / 用户换 key 后）。 */
 function clearSummaryVectorIndexCredentialCooldowns_ACU() {
     summaryVectorCredentialCooldowns_ACU.clear();
     logSummaryVectorIndexIdentityEvent_ACU('debug', 'flush', 'credential_cooldown_cleared', {
@@ -59079,7 +59096,7 @@ async function flushSummaryVectorIndexTaskNow_ACU(scopeKey) {
     summaryVectorFlushRunning_ACU.add(task.scopeKey);
     clearFlushTimer_ACU(task.scopeKey);
     try {
-        // T4：credential cooldown 检查——同一凭据（endpoint+model+apiKey 指纹）近期
+        // credential cooldown 检查——同一凭据（endpoint+model+apiKey 指纹）近期
         // 401/403 后，其他 scope 的 flush 也不再发起 embedding 请求，避免重复扣费。
         try {
             const cooldownConfig = getEffectiveSummaryVectorIndexConfig_ACU();
@@ -59200,7 +59217,7 @@ async function flushSummaryVectorIndexTaskNow_ACU(scopeKey) {
             return { success: true, skipped: result.skipped, reason: result.reason, result };
         }
         const error = result.errors?.join('; ') || result.reason || 'summary_vector_index_flush_failed';
-        // T4：credential 类失败（401/403）记录跨 scope cooldown，
+        // credential 类失败（401/403）记录跨 scope cooldown，
         // 同一凭据在其他聊天（scope）也停止立即重试，避免重复扣费。
         if (result.credentialFingerprint) {
             recordCredentialCooldown_ACU(result.credentialFingerprint, error);
@@ -59737,7 +59754,7 @@ function authorizeManualCatchUpBucketWrite_ACU(bridge, runId, saveTargetIndex, c
  *
  * 关键限制：建立后稳定持久化态仍只有一个 active full；原 full 只存在于 recovery backup。
  *
- * 现状（D03-06）：手动追平已改用跨根 staging，生产代码不再调用本函数。旧版本建过的桥接仍可能留在
+ * 生产路径只负责读取和恢复历史桥接。手动追平使用跨根 staging。旧版本建过的桥接仍可能留在
  * 用户聊天里，由本模块的恢复 / 授权路径处理；本函数留作这类持久化态的权威构造器，供那些路径的集成测试造数据。
  * 不要在新代码里调用它。
  */
@@ -60317,9 +60334,52 @@ async function recoverProvisionalBridgeSession_ACU(options = {}) {
     return { ok: true, action: 'finalized' };
 }
 
+function isManualRefillSession_ACU(value) {
+    return value?.version === 1 && typeof value.runId === 'string'
+        && typeof value.chatKey === 'string' && typeof value.isolationKey === 'string'
+        && typeof value.chatFingerprint === 'string' && typeof value.templateFingerprint === 'string'
+        && Number.isFinite(value.updatedAt) && Number.isInteger(value.batchSize) && value.batchSize > 0
+        && Number.isInteger(value.rangeStart) && value.rangeStart >= 0
+        && Number.isInteger(value.rangeEnd) && value.rangeEnd >= value.rangeStart
+        && Array.isArray(value.sheetKeys) && value.sheetKeys.length > 0
+        && value.sheetKeys.every((key) => typeof key === 'string' && key.startsWith('sheet_'))
+        && value.completedThroughBySheet && typeof value.completedThroughBySheet === 'object'
+        && !Array.isArray(value.completedThroughBySheet)
+        && Object.entries(value.completedThroughBySheet).every(([key, index]) => value.sheetKeys.includes(key)
+            && typeof index === 'number' && Number.isInteger(index) && index >= value.rangeStart && index <= value.rangeEnd)
+        && (value.dataFingerprint === undefined || typeof value.dataFingerprint === 'string')
+        && (value.extraHint === undefined || typeof value.extraHint === 'string');
+}
+function readManualRefillSession_ACU(chat, chatKey, isolationKey) {
+    let latest = null;
+    for (const message of chat) {
+        const session = readIsolatedTagData_ACU(message, isolationKey)?.manualRefillSessionV1;
+        if (isManualRefillSession_ACU(session) && session.chatKey === chatKey && session.isolationKey === isolationKey
+            && (!latest || session.updatedAt >= latest.updatedAt))
+            latest = session;
+    }
+    return latest;
+}
+function getManualRefillChatFingerprint_ACU(chat, endIndex) {
+    return getTableDataFingerprint_ACU(chat.slice(0, endIndex + 1).map(message => [
+        message?.is_user === true, message?.is_system === true, message?.swipe_id ?? 0,
+        message?.send_date ?? null, message?.mes ?? '',
+    ]));
+}
+function getManualRefillDataFingerprint_ACU(data, sheetKeys) {
+    return getTableDataFingerprint_ACU(sheetKeys.map(key => [key, data[key]?.content ?? null]));
+}
+function advanceManualRefillSession_ACU(session, bucket) {
+    const completedThroughBySheet = { ...session.completedThroughBySheet };
+    for (const key of bucket.sheetKeys) {
+        completedThroughBySheet[key] = Math.max(completedThroughBySheet[key] ?? -1, bucket.saveTargetIndex);
+    }
+    return { ...session, completedThroughBySheet, updatedAt: Math.max(Date.now(), session.updatedAt + 1) };
+}
+
 /**
  * V2 单根不变量的共用工具：同一隔离键同一时刻只允许一个 full checkpoint。
- * 由混合存储提交（mixed-storage-commit）抽出，硬删表的终态根也复用（R2B-07）。
+ * 由混合存储提交（mixed-storage-commit）抽出，硬删表的终态根也复用。
  */
 function clone_ACU$7(value) { return JSON.parse(JSON.stringify(value)); }
 function aiFloor_ACU$1(chat, index) { return countAiFloors_ACU(chat.slice(0, index + 1)); }
@@ -60394,7 +60454,7 @@ function downgradeOtherFullCheckpoints_ACU(chat, isolationKey, keepIndex) {
 }
 
 /**
- * 把「由 live chat 同步克隆并改写」的候选聊天写回 live chat（R2B-08）。
+ * 把「由 live chat 同步克隆并改写」的候选聊天写回 live chat。
  * 只逐条替换表格相关字段，不整体 splice：宿主/插件持有的消息对象引用（删楼保管库按对象引用判定楼层
  * 是否幸存）保持有效；返回的回滚函数还原原字段引用，而不是再换一批克隆。
  */
@@ -60409,7 +60469,7 @@ const CHAT_TABLE_MESSAGE_FIELDS_ACU = [
 ];
 /**
  * 构造可安全改写表格字段的候选聊天：每条消息浅拷贝，只深拷贝表格字段。
- * 用于「先在候选上清理/改写，再校验或写回」的路径，避免把整段聊天正文做一次 JSON 往返（R2B-09）。
+ * 用于「先在候选上清理/改写，再校验或写回」的路径，避免把整段聊天正文做一次 JSON 往返。
  * 候选只能改写表格字段；其他字段与原消息共享引用。
  */
 function cloneChatWithTableFields_ACU(chat) {
@@ -60866,7 +60926,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(candidateChat, isol
     if (replay?.baseKind === 'compat_tolerant_replay') {
         return buildAppendedOperationsWriteRejectionMessage_ACU(replay.legacyToleranceDiagnosis?.strictError || '严格回放失败');
     }
-    // R2B-05：写到早期楼层时，目标之后的表格帧会叠加在新 entry 之上；只校验到目标楼层，
+    // 写到早期楼层时，目标之后的表格帧会叠加在新 entry 之上；只校验到目标楼层，
     // 后缀里同 row_id 的 INSERT / 依赖旧行的 UPDATE 就可能在头部回放出错，整段聊天随之进入只读兼容态。
     // 写入前历史本就能严格回放（否则兼容只读门闸已拦下），所以后缀失败必然是本次写入造成的。
     const hasLaterFrame = candidateChat.some((message, index) => (index > targetMessageIndex && !!message?.TavernDB_ACU_IsolatedData?.[isolationKey]?.storageFrame));
@@ -61061,7 +61121,7 @@ function assertSingleActiveFullCheckpointV2_ACU(chat, isolationKey, context) {
     return `V2 ${context} 违反单根不变量：同一隔离键下存在 ${indices.length} 个 full checkpoint（${detail}），回放只认最后一个，多余基线会使之前增量失效。`;
 }
 /**
- * S2-4：初始化（reason:'init'）full checkpoint 的统一写入口。
+ * 初始化（reason:'init'）full checkpoint 的统一写入口。
  *
  * 之前 template-state-reset 在调用方手工拼装 storageFrame 直接赋给消息，
  * frame 协议散落且没有单根断言。此入口把「frame 拼装 + 单根不变量校验」收敛到
@@ -61080,7 +61140,7 @@ function writeInitFullCheckpointFrameV2_ACU(options) {
     if (checkpoint?.kind !== 'full' || checkpoint.reason !== 'init') {
         throw new Error(`初始化 checkpoint 写入口只接受 reason:'init' 的 full checkpoint（收到 kind=${checkpoint?.kind}, reason=${checkpoint?.reason}）。`);
     }
-    // G14-04：目标楼容器可能是遗留字符串形态——裸展开会产出 {0:'{',1:'"',…} 字符下标
+    // 目标楼容器可能是遗留字符串形态——裸展开会产出 {0:'{',1:'"',…} 字符下标
     // 垃圾键并丢失其他隔离键数据；先经 repo 层解析规范化为对象容器，再换字段写入
     // （契约见上：「目标楼同一消息上其他隔离键的数据原样保留」）。
     const targetContainer = ensureWritableIsolatedDataContainer_ACU(target);
@@ -61476,7 +61536,7 @@ function classifyTemplateCommitStorageState_ACU(chat, isolationKey) {
 function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(chat, isolationKey, deletedSheetKeys) {
     if (deletedSheetKeys.length === 0)
         return classifyTemplateCommitStorageState_ACU(chat, isolationKey);
-    // 只深拷贝表格字段（R2B-09）：清理只改写表格字段，正文无需 JSON 往返。
+    // 只深拷贝表格字段：清理只改写表格字段，正文无需 JSON 往返。
     const simulatedChat = cloneChatWithTableFields_ACU(chat);
     for (const message of simulatedChat) {
         if (isDataBearingMessage_ACU(message))
@@ -61489,7 +61549,7 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(chat, isolatio
  *
  * 背景：旧版 V2 可视化编辑器在 pristine 会话中无条件写 full checkpoint（header-only），
  * 在聊天末尾立起回放根，导致后续追平撞上「write target precedes the latest full checkpoint」
- * fail-fast（F2）。Task 1 只防新增，本函数修复既存：把这种可证明安全的 header-only init/migration
+ * 检查。本函数把可证明安全的 header-only init/migration
  * 根从聊天中移除，恢复为无 checkpoint 的 scope-only 拓扑。
  *
  * 安全性保障：
@@ -61513,7 +61573,7 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(chat, isolatio
  *
  * 注意：本函数是「机会性清理」，不是保存的前置条件。禁止调用方把
  * 「降级没做成」等同于「保存不允许」——那会让最正常的 pristine 会话
- * 永久无法保存模板（历史缺陷即此）。
+ * 永久无法保存模板。
  */
 async function demoteTemplateOnlyRootToScopeOnly_ACU(options = {}) {
     const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
@@ -62254,7 +62314,7 @@ async function persistTableMutationLogV2Core_ACU(options) {
     const operations = normalizeOperations_ACU(options.operations, afterData, options.source, hasExistingCheckpoint);
     const effectiveChangedSheetKeys = candidateChangedSheetKeys;
     const hasMetadataOnlyFillEvent = filledSheetKeys.length > 0 || (Array.isArray(options.groupKeys) && options.groupKeys.length > 0);
-    const hasManualRefillProgress = !!options.manualRefillProgress;
+    const hasManualRefillProgress = Boolean(options.manualRefillProgress || options.manualRefillSession);
     const isManualRefillProgressOnly = operations.length === 0 && !hasMetadataOnlyFillEvent && hasManualRefillProgress;
     const latestFullCheckpoint = findLatestFullCheckpoint_ACU(chat, isolationKey);
     const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
@@ -62268,7 +62328,7 @@ async function persistTableMutationLogV2Core_ACU(options) {
     //
     // 只在两次调用必定同时触发时才创建证据：hasExistingCheckpoint 为真必然
     // hasCheckpointAnywhere 为真 → shouldCheckpoint 为假 → 必走 shouldAppendLogEntry 分支。
-    // 否则传 null：只写不读时 replay 仍会为写回付一次全表 deepClone —— 纯亏（阶段 G1 已实证）。
+    // 只有结果会被二次读取时才创建复用证据，避免多做一次全表深拷贝。
     //
     // 语义等价性：evidence 仅在无 compatibilityRepairs 且无 requiresCheckpointConvergence 时
     // 写入，故命中时第二处的 repairs 判定与冷回放同为空集；有 repair 时不写证据、第二处自然冷回放。
@@ -62343,7 +62403,7 @@ async function persistTableMutationLogV2Core_ACU(options) {
             const message = error instanceof Error ? error.message : String(error);
             return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
         }
-        // F2/写严：Tier-1 宽容回放结果不是严格可写历史，没有可收敛的 temporary_sheet_anchor
+        // 宽容回放无法提供可固化的临时锚点，
         // 模型（provisional 收敛依赖 repairs 定位锚点数据），必须拒绝写入并指向恢复收敛。
         // 文案带统一关键短语，供提交层按成因分类（兼容只读 → precondition，不重试 AI）。
         if (replay?.baseKind === 'compat_tolerant_replay') {
@@ -62422,6 +62482,17 @@ async function persistTableMutationLogV2Core_ACU(options) {
     }
     if (options.manualRefillProgress) {
         frame.manualRefillProgress = deepClone_ACU(options.manualRefillProgress);
+    }
+    if (options.manualRefillSession) {
+        const session = options.manualRefillSession;
+        if (session.isolationKey !== isolationKey
+            || getManualRefillChatFingerprint_ACU(chat, session.rangeEnd) !== session.chatFingerprint) {
+            return { saved: false, error: '手动重填期间聊天内容已变化，已拒绝写入。' };
+        }
+        isolatedData[isolationKey].manualRefillSessionV1 = {
+            ...session,
+            dataFingerprint: getManualRefillDataFingerprint_ACU(options.afterData, session.sheetKeys),
+        };
     }
     const shouldAppendLogEntry = operations.length > 0 || hasMetadataOnlyFillEvent;
     const now = Date.now();
@@ -62736,7 +62807,7 @@ async function persistTableMutationLogV2Core_ACU(options) {
             code: settings_ACU.dataIsolationCode,
         });
         // 临时基线升级会替换 orphan frame、清空日志并写 recoveryBackup，必须确认宿主真实落盘。
-        if (options.strictSave || replacement || temporaryBaselineUpgrade || provisionalConvergenceReplay) {
+        if (options.strictSave || options.manualRefillSession || replacement || temporaryBaselineUpgrade || provisionalConvergenceReplay) {
             await saveChatToHostStrict_ACU();
         }
         else {
@@ -62903,7 +62974,7 @@ async function persistTableMutationLogBatchV2Core_ACU(options) {
             updateRuntimeState: false,
             yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
         });
-        // F2/写严（同单写路径）：宽容回放结果不是严格可写历史，直接拒绝 batch 写入。
+        // 批量写入同样要求历史可严格回放。
         if (replay?.baseKind === 'compat_tolerant_replay') {
             return { saved: false, error: buildCompatReadonlyWriteRejectionMessage_ACU('V2 batch 写入前', replay) };
         }
@@ -62919,7 +62990,7 @@ async function persistTableMutationLogBatchV2Core_ACU(options) {
         const message = error instanceof Error ? error.message : String(error);
         return { saved: false, error: `V2 batch 写入前无法验证 provisional replay：${message}` };
     }
-    // R2B-09：不整份深克隆聊天（长聊天正文每批一次 stringify+parse）。候选数组浅拷贝，只有要改写的
+    // 不整份深克隆聊天（长聊天正文每批一次 stringify+parse）。候选数组浅拷贝，只有要改写的
     // 消息换成浅拷贝对象；改写只替换顶层字段，isolatedData 本身由 cloneIsolatedData_ACU 深拷贝，原消息不受影响。
     const candidateChat = chat.slice();
     const copiedCandidateIndices = new Set();
@@ -63584,7 +63655,7 @@ function assertValidTemplateSheetChanges_ACU(sheetChanges, deletedSheetKeys) {
     if (sheetKeys.some(sheetKey => deletedSheetKeys.includes(sheetKey))) {
         throw new Error('当前楼层模板提交不能同时删除和变更同一 sheetKey。');
     }
-    // R2B-04：硬删分支以模板重写整库基底且不再保留 per-sheet checkpoint，同批 hide 的退出快照无处安放，只能拒绝；
+    // 硬删分支以模板重写整库基底且不再保留 per-sheet checkpoint，同批 hide 的退出快照无处安放，只能拒绝；
     // reveal/rebase 的结果数据在硬删分支里直接并入新基底（飞行模式停用即「删大总结 + 唤醒/重建纪要」同批）。
     if (deletedSheetKeys.length > 0 && sheetChanges.some(change => change.kind === 'hide')) {
         throw new Error('当前楼层模板提交不能同时硬删表和隐藏其他表：硬删会以模板重写整库基底，隐藏快照不会写入。请分两次提交。');
@@ -64046,7 +64117,7 @@ async function commitCurrentFloorTemplateChanges_ACU(options) {
                     if (existingCheckpoint && Number(existingCheckpoint.createdAt) > createdAt) {
                         throw new Error(`V2 sheet checkpoint cannot replace a newer checkpoint: sheetKey=${sheetKey}, existingCreatedAt=${existingCheckpoint.createdAt}, requestedCreatedAt=${createdAt}.`);
                     }
-                    // reveal 后列级再协调（S1-4）：恢复的是"离开时最新状态"，休眠期间模板可能已演进
+                    // reveal 后列级再协调：恢复的是"离开时最新状态"，休眠期间模板可能已演进
                     // （加列/减列/改名）。落盘前把恢复数据 rebase 到当前模板列集——匹配列继承数据、
                     // 新列按契约填充、模板缺失列进尾部隐藏列（列级休眠，数据不删）。
                     // not_found 回退时 revealData 就是模板结构本身（同一对象引用），无需再协调。
@@ -64192,7 +64263,7 @@ async function commitCurrentFloorTemplateChanges_ACU(options) {
                         ? deepClone_ACU(options.templateSource)
                         : deepClone_ACU(activeReplayState);
                     deletedSheetKeys.forEach(sheetKey => delete terminalData[sheetKey]);
-                    // R2B-04：模板源对唤醒表只带结构（数据由 persist 层恢复）。新基底必须带上本批 reveal/rebase
+                    // 模板源对唤醒表只带结构（数据由 persist 层恢复）。新基底必须带上本批 reveal/rebase
                     // checkpoint 的最终数据（唤醒已按当前模板列集协调），否则休眠表在新基底上变成空壳，
                     // 旧数据只剩新基底之前的帧里，compaction 后永久丢失。introduction 命中历史时同样已转成 reveal。
                     for (const checkpoint of checkpoints) {
@@ -64231,7 +64302,7 @@ async function commitCurrentFloorTemplateChanges_ACU(options) {
                             purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
                     }
                     candidateChat[target.index].TavernDB_ACU_IsolatedData = isolatedData;
-                    // R2B-07：终态根写在目标楼层后，同隔离键其余 full 同事务降级，维持单根（候选与下方真实提交同口径）。
+                    // 终态根写在目标楼层后，同隔离键其余 full 同事务降级，维持单根（候选与下方真实提交同口径）。
                     downgradeOtherFullCheckpoints_ACU(candidateChat, isolationKey, target.index);
                     const candidateValidationError = await validateHardDeleteCandidate_ACU(candidateChat, isolationKey, target.index, deletedSheetKeys, terminalData);
                     if (candidateValidationError)
@@ -64261,7 +64332,7 @@ async function commitCurrentFloorTemplateChanges_ACU(options) {
                 // 否则会把刚刚从真实消息清理掉的目标 frame 旧快照覆盖回来。
                 if (deletedSheetKeys.length > 0) {
                     purgeSheetKeysFromMessage_ACU(target.message, deletedSheetKeys);
-                    // R2B-07：其余 full 降级为帧内 fallback（messageSnapshots 已深拷贝这些字段，失败时随之回滚）。
+                    // 其余 full 降级为帧内 fallback（messageSnapshots 已深拷贝这些字段，失败时随之回滚）。
                     downgradeOtherFullCheckpoints_ACU(chat, isolationKey, target.index);
                 }
                 writeMessageIdentity_ACU(target.message, {
@@ -65848,7 +65919,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
             syncTemplateScope: true,
             templateSource: plan.candidateData,
             presetName: normalizeTemplatePresetSelectionValue_ACU(presetName),
-            // 休眠溯源（S3-4）：此刻 scope 尚未被本次提交改写，取到的是切换前的活跃预设名，
+            // 休眠溯源：此刻 scope 尚未被本次提交改写，取到的是切换前的活跃预设名，
             // 即本次被 hide 的表在休眠前所属的模板。
             hideSourcePresetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey }) || undefined,
             source,
@@ -65985,14 +66056,14 @@ async function applyTemplatePresetToCurrent_ACU(presetName, { source = 'ui', upd
     });
     if (!applied)
         return false;
-    // S1-3：全局切换经协调器失败时（saved:false，含 blockers/error），原样透传给
+    // 全局切换经协调器失败时（saved:false，含 blockers/error），原样透传给
     // 调用方做破坏性确认重试或错误展示，不得伪装成成功。
     if (typeof applied === 'object' && 'saved' in applied && applied.saved === false)
         return applied;
     return { ...applied, isDefault: isDefaultPreset };
 }
 /**
- * 跟随全局：清除当前聊天的模板覆盖，让当前聊天回到 inherit_global（S1-2）。
+ * 跟随全局：清除当前聊天的模板覆盖，让当前聊天回到 inherit_global。
  *
  * 语义：先经协调器把当前聊天切到当前全局模板（保留休眠/隐藏语义、破坏性确认、
  * V2 原子提交），提交成功后再把 scope 翻成 {mode:'inherit_global'}。协调提交
@@ -67021,7 +67092,7 @@ async function commitMixedStorageDecision_ACU(options) {
     const finalScopeError = scopeError_ACU(decision);
     if (finalScopeError)
         return commitFailure_ACU(decision, finalScopeError);
-    // R2B-08：只写回表格字段，保持消息对象身份；失败时还原原字段引用。
+    // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
     const rollbackLiveChat = applyCandidateTableFieldsToLiveChat_ACU(chat, candidateChat);
     try {
         await saveChatToHostStrict_ACU();
@@ -67899,7 +67970,7 @@ async function migrateLegacyStorageToV2OnLoad_ACU(options) {
                     const keepV2ScopeError = getLegacyMigrationScopeChangeError_ACU(scopeSnapshot);
                     if (keepV2ScopeError)
                         return { migrated: false, mixedDecision, error: keepV2ScopeError };
-                    // R2B-08：只写回表格字段，保持消息对象身份；失败时还原原字段引用。
+                    // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
                     const rollbackKeepV2 = applyCandidateTableFieldsToLiveChat_ACU(chat, keepV2Chat);
                     try {
                         await saveChatToHostStrict_ACU();
@@ -68057,7 +68128,7 @@ async function migrateLegacyStorageToV2OnLoad_ACU(options) {
     if (scopeChangeError) {
         return { migrated: false, error: scopeChangeError };
     }
-    // R2B-08：只写回表格字段，保持消息对象身份；失败时还原原字段引用。
+    // 只写回表格字段，保持消息对象身份；失败时还原原字段引用。
     const rollbackMigration = applyCandidateTableFieldsToLiveChat_ACU(chat, candidateChat);
     try {
         await saveChatToHostStrict_ACU();
@@ -68746,7 +68817,7 @@ function consumeLastMergeSourceInventory_ACU() {
 /**
  * 合并全聊天表格数据（V2 路径走冷回放）。
  *
- * @param options.yieldBudgetMs 冷回放让步预算（P1-c）。缺省/非正数 = 永不让出，
+ * @param options.yieldBudgetMs 冷回放让步预算。缺省/非正数 = 永不让出，
  *   既有调用方行为完全不变；显式传入时按 COLD_REPLAY_YIELD_BUDGET_MS_ACU 让出事件循环，
  *   并显式声明只读路径（updateRuntimeState:false）——回放核心仅在该路径接受让步。
  * @param options.signal 聊天变更取消信号（取自 getChatMutationAbortSignal_ACU）。
@@ -69785,7 +69856,7 @@ function readIdentityBucket_ACU(sheetKey, content) {
 }
 /**
  * 当前聊天 + 隔离键下是否存有任何锁（不解析身份，只做廉价判空）。
- * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照（R9-04）；宁可多报：有桶就算有锁。
+ * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照；宁可多报：有桶就算有锁。
  */
 function hasAnyTableLocksInCurrentScope_ACU() {
     const scoped = settings_ACU?.tableUpdateLocks?.[getTableLockScopeKey_ACU()];
@@ -70675,7 +70746,7 @@ function captureSqlTableApplyScope_ACU(options) {
         : projectedWithRows.skippedSheets;
     if (skippedSheets.length > 0) {
         // 脱敏诊断：只记录 sheetKey / 显示名 / 空列序号，不记录数据行、DDL 或聊天正文。
-        // 术语（S3-7）：这是「结构跳过」而非「休眠」——不产生 hide 记录、不进休眠清单，修正表头即自动恢复。
+        // 术语：这是「结构跳过」而非「休眠」——不产生 hide 记录、不进休眠清单，修正表头即自动恢复。
         logWarn_ACU(`[SqlTableService] 模板存在非首列空业务表头的表，SQL 填表中将结构跳过（不产生休眠记录）: ${skippedSheets
             .map(skip => `${skip.sheetKey}(${skip.name}) 空列[${skip.emptyHeaderIndexes.join(',')}]`)
             .join('；')}。修正表头后可在下次请求自动恢复参与。`);
@@ -70771,7 +70842,7 @@ function findSqlClosingParen_ACU(value, openingIndex, context) {
 }
 function buildRowIdReservationsByRuntimeTable_ACU(tableData, additionalReservations) {
     const reservations = new Map();
-    // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
     const physicalNames = createPhysicalTableNameResolver_ACU(tableData);
     for (const [sheetKey, value] of Object.entries(tableData || {})) {
         if (!sheetKey.startsWith('sheet_'))
@@ -70858,7 +70929,7 @@ function freezeRuntimeSchemaFromData_ACU(runtimeData, activeSheetKeys) {
         return null;
     const bySheetKey = new Map();
     const activeKeys = activeSheetKeys ? activeSheetKeys : new Set(Object.keys(runtimeData).filter(key => key.startsWith('sheet_')));
-    // P1-7：物理表名整库只解析一次（惰性：解析点仍在下方 descriptor 守卫之后，
+    // 物理表名整库只解析一次（惰性：解析点仍在下方 descriptor 守卫之后，
     // 守卫命中提前 return 时与逐表形态一样一次都不解析、不抛撞名错）。
     const physicalNames = createPhysicalTableNameResolver_ACU(runtimeData);
     for (const sheetKey of Object.keys(runtimeData).filter(key => key.startsWith('sheet_'))) {
@@ -71239,7 +71310,7 @@ function materializeSystemRowIdsForSqlInserts_ACU(statements, tableData, additio
     });
 }
 /**
- * 外部写入（原生 SQL API、CRUD、SQL 控制台）的隐藏列守卫（R9-04）：
+ * 外部写入（原生 SQL API、CRUD、SQL 控制台）的隐藏列守卫：
  * 只检查数据变更语句；原生 SQL API 允许的 CREATE/ALTER/DROP 是既定公开面，不在此拒绝。
  */
 function assertExternalWriteSkipsHiddenColumns_ACU(statements, tableData) {
@@ -71321,7 +71392,7 @@ function assertNoHiddenPhysicalColumnMutations_ACU(statements, tableData) {
 }
 /**
  * row_id 由系统分配：AI 用 UPDATE 改行号时，行锁按旧行号把整行补回、新行号那份也留着，
- * 表里就多出一条重复行（D04-01）。只拦 SET 里的赋值目标；拿 row_id 做条件或取值照常放行。
+ * 表里就多出一条重复行。只拦 SET 里的赋值目标；拿 row_id 做条件或取值照常放行。
  */
 function assertUpdateDoesNotAssignRowId_ACU(tokens, actionIndex) {
     const setIndex = tokens.findIndex((token, index) => index > actionIndex
@@ -71731,7 +71802,7 @@ class SqlTableService {
      * 仅保留兼容入口：回放后委托 loadFromData() 初始化 runtime，
      * 防止聊天回放和 SQLite hydrate 拥有两套不同逻辑。
      *
-     * 冷入口接线（P1-c 续）：长聊天的全量回放按统一预算在 frame/entry 边界让出事件循环，
+     * 冷入口接线：长聊天的全量回放按统一预算在 frame/entry 边界让出事件循环，
      * 并接入切聊天取消信号（CHAT_CHANGED）——让出窗口内切聊时回放在边界抛
      * V2ReplayAbortedError，此处按「回放中止」返回，绝不进入 loadFromData 发布半成品 runtime。
      */
@@ -72086,7 +72157,7 @@ class SqlTableService {
             throw new SqlRowIdMaterializationError_ACU(error?.message || String(error));
         }
         const materializedSqlTexts = [];
-        // R2A-10：与 statements 逐条对齐的分组下标（执行方插入的补种语句为 -1）。引擎报「第 N 条语句失败」
+        // 与 statements 逐条对齐的分组下标（执行方插入的补种语句为 -1）。引擎报「第 N 条语句失败」
         // 时按实际执行的语句计数，出错分组只能在这里换算，调用方按原文条数倒推会被物化/过滤/补种打乱。
         const statementGroupIndexes = reseedPlan.inserts.map(() => -1);
         let cursor = 0;
@@ -72187,7 +72258,7 @@ class SqlTableService {
         }
     }
     /**
-     * 外部写入（CRUD、原生 SQL API、SQL 控制台）与 AI 写路径同一套守卫（R9-04）：
+     * 外部写入（CRUD、原生 SQL API、SQL 控制台）与 AI 写路径同一套守卫：
      * 不得写隐藏列；改到已锁定的行/列/单元格（含外键级联改到的别的表）整笔拒绝并回滚。
      * 与 AI 路径不同，这里不做补偿：补偿语句进不了调用方的持久化语句集，冷回放会分叉。
      */
@@ -72369,7 +72440,7 @@ class SqlTableService {
     _validateRuntimeSchema_ACU(data) {
         const actualTables = new Set(this.engine.getTableNames());
         const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
-        // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后：
+        // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后：
         // 休眠表被跳过时与逐表形态一样不解析、不抛撞名错）。
         const physicalNames = createPhysicalTableNameResolver_ACU(data);
         for (const key of Object.keys(data).filter(key => key.startsWith('sheet_'))) {
@@ -72406,7 +72477,7 @@ class SqlTableService {
         try {
             const ddlMap = new Map();
             const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
-            // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+            // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
             const physicalNames = createPhysicalTableNameResolver_ACU(data);
             for (const [key, value] of Object.entries(data)) {
                 if (!key.startsWith('sheet_'))
@@ -72485,7 +72556,7 @@ class SqlTableService {
         if (!view)
             return [];
         const keys = [];
-        // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+        // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
         const physicalNames = createPhysicalTableNameResolver_ACU(view);
         for (const key of Object.keys(view)) {
             if (!key.startsWith('sheet_'))
@@ -72577,7 +72648,7 @@ class SqlTableService {
             return isSqlActiveTemplateSheet_ACU(sheet);
         });
         const missingSheets = {};
-        // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+        // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
         const physicalNames = createPhysicalTableNameResolver_ACU(templateData);
         for (const key of sheetKeys) {
             // 当前聊天模板是建表结构权威；currentJsonTableData_ACU 可能是旧运行时快照，不能让旧 DDL/CHECK 覆盖模板。
@@ -72713,7 +72784,7 @@ function enforceTableLocksAfterSqlApply_ACU(engine, syncBridge, beforeData, inte
     const allStatements = [];
     const allReverted = [];
     let physicalNames = null;
-    // R2A-12：不能只比对语句直接写的表——引擎开着外键，作者 DDL 的 ON DELETE CASCADE 等会改到别的表。
+    // 不能只比对语句直接写的表——引擎开着外键，作者 DDL 的 ON DELETE CASCADE 等会改到别的表。
     // 所有表都参与比对；没有锁的表在下面 identities.hasAny 处即跳过，代价只是一次锁查询。
     const candidateSheetKeys = [...new Set([
             ...modifiedKeys,
@@ -72757,7 +72828,7 @@ function enforceTableLocksAfterSqlApply_ACU(engine, syncBridge, beforeData, inte
     if (allStatements.length === 0) {
         return { workingData: interimData, statements: [], reverted: [] };
     }
-    // 外部写入只判定、不补偿：由调用方整笔回滚（R9-04）。
+    // 外部写入只判定、不补偿：由调用方整笔回滚。
     if (options.detectOnly) {
         return { workingData: interimData, statements: allStatements, reverted: allReverted };
     }
@@ -72878,7 +72949,7 @@ async function applySqlEditsToTableDataSnapshot_ACU(sqlStatements, tableData, _u
 // 工具函数
 // ═══════════════════════════════════════════════════════════════
 /**
- * 按分号拆分 SQL 语句：委托 shared/sql-statement-splitter 的唯一实现（R1-05，识别引号与注释）。
+ * 按分号拆分 SQL 语句：委托 shared/sql-statement-splitter 的唯一实现（识别引号与注释）。
  */
 function splitSqlStatements(sql) {
     return splitSqlStatements_ACU(sql);
@@ -82682,7 +82753,7 @@ function createLorebookReadContext_ACU(options) {
                 options.onDisposeSummary(stats, { runId, source: options.source });
             }
             bookEntriesPromises.clear();
-            // [M3] 先逐个唤醒排队中的 acquire 等待者再清队列：直接 queue.length=0 会把 resolver
+            // 先逐个唤醒排队中的 acquire 等待者再清队列：直接 queue.length=0 会把 resolver
             // 连同等待方一起悬挂（Promise 永不 settle）。唤醒后 runPhysicalRead 在 acquire 恢复执行处
             // 命中既有 disposed 检查，按既有路径抛 TaskAbortedByUser。
             while (queue.length > 0) {
@@ -84089,7 +84160,7 @@ async function restoreSnapshotEntries_ACU(snapshot, options = {}) {
     };
     for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
         const normalizedBookName = String(bookName || '').trim();
-        // 逐条目决策与「已恢复」判定走共用核心（R4-07），与 scope 变更路径同口径。
+        // 逐条目决策与「已恢复」判定走共用核心，与 scope 变更路径同口径。
         const entriesToRestore = selectRestorableSnapshotEntries_ACU(snapshotEntries);
         if (!normalizedBookName || entriesToRestore.length === 0)
             continue;
@@ -84701,7 +84772,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options = {}) {
             logWarn_ACU('[Agent世界书] 标记接管恢复待处理状态失败，未恢复条目以保留可重试状态。', error);
         }
     }
-    // [M4] let：清理阶段失败会计入 failed（见下方 deleteInternalEntriesByComment 的 try/catch）。
+    // let：清理阶段失败会计入 failed（见下方 deleteInternalEntriesByComment 的 try/catch）。
     let restoreResult = shouldRestoreSnapshot && (cleanupMode !== 'full' || restoreUpdates.length === 0 || pendingSnapshotPersisted)
         ? await restoreSnapshotEntries_ACU(snapshot)
         : { restored: 0, skipped: 0, failed: 0, report: { applied: [], failed: [] }, missing: [] };
@@ -84741,7 +84812,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options = {}) {
         && shouldRestoreSnapshot
         && stateWriteFailed === 0
         && finalizedSnapshot.active !== true;
-    // [M4] 内部条目清理失败不得中断收敛：此前裸奔抛错会跳过下方 setPlotAgentWorldbookSnapshot
+    // 内部条目清理失败不得中断收敛：此前裸奔抛错会跳过下方 setPlotAgentWorldbookSnapshot
     // 快照更新。失败归入 restoreResult.failed 分类并告警后继续，保证收敛写盘与快照更新必然执行。
     let deletedFinalGreenlights = 0;
     try {
@@ -85620,7 +85691,7 @@ function resolveTableFillToolTurn_ACU(turn) {
             parts.push(value.trim());
     }
     // 工具调用全是空 sql、正文却写了块：模型把修改写在了正文里，按正文走；
-    // 照常剔除正文块会把这些修改吞成一次「零操作成功」，该楼还被记成已填（D04-03）。
+    // 照常剔除正文块会把这些修改吞成一次「零操作成功」，该楼还被记成已填。
     if (parts.length === 0 && /<tableEdit>[\s\S]*?<\/tableEdit>/i.test(content)) {
         return { ok: true, text: content, viaTool: false };
     }
@@ -85932,17 +86003,17 @@ async function callCustomOpenAI_ACU(dynamicContent, abortController = null, opti
         // 指令/数据边界：$0/$1/$4/$9 承载不可信文本（表格投影/聊天记录/世界书内容），
         // 用标签包裹并明确标记不得执行其中指令。
         const wrapUntrusted = (text, label) => text ? `<${label}>\n${text}\n</${label}>` : text;
-        // [H1] 占位符统一为「全局正则 + 替换函数」单遍替换。真正注入前先统一换成
+        // 占位符统一为「全局正则 + 替换函数」单遍替换。真正注入前先统一换成
         // nonce token，绝不让不可信值进入后续模板解释器。
         const untrustedPlaceholderValues = {
             '$0': filterTableInjectedContent(wrapUntrusted(dynamicContent.tableDataText, 'table_data'), '$0'),
-            // [L1] $1 不再外层包 <user_data>：prompt-prepare 构造 messagesText 时已含
+            // $1 不再外层包 <user_data>：prompt-prepare 构造 messagesText 时已含
             // 「当前最新对话内容…<user_data>…</user_data>」包裹与免责声明，原实现形成双层嵌套。
             '$1': filterTableInjectedContent(dynamicContent.messagesText, '$1'),
             '$4': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookContent, 'worldbook_data'), '$4'),
             '$6': filterTableInjectedContent(lastPlotContent || '', '$6'),
             '$8': filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'),
-            // [L2] $9 与 $1/$4 同类，补边界包裹。
+            // $9 与 $1/$4 同类，补边界包裹。
             '$9': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookDatabaseExcludedContent || '', 'worldbook_data'), '$9'),
             '$U': filterTableInjectedContent(userInfoContent_Table, '$U'),
             '$C': filterTableInjectedContent(charInfoContent_Table, '$C'),
@@ -85983,7 +86054,7 @@ async function callCustomOpenAI_ACU(dynamicContent, abortController = null, opti
             for (let segmentIndex = 0; segmentIndex < promptSegments.length; segmentIndex += 1) {
                 const segment = promptSegments[segmentIndex];
                 let finalContent = String(segment?.content ?? '');
-                // 右边界（R8-13）：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
+                // 右边界：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
                 finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match) => (untrustedGuard.protect(untrustedPlaceholderValues[match])));
                 for (const token of resolvedTableTokensBySegment[segmentIndex] || []) {
                     finalContent = finalContent.split(token.raw).join(untrustedGuard.protect(token.value));
@@ -86170,7 +86241,7 @@ async function parseNonStreamResponse_ACU(response, onUsage) {
 // content_block_delta(text_delta).delta.text 拼内容，message_stop 视为流结束（等价 [DONE]）。
 // usage 出现在流末尾的独立 chunk（choices 为空数组），需开启 stream_options.include_usage 才会下发。
 /**
- * 读完流式响应体。调用方要进度信号时逐块读并在每块到达时回调（空闲超时据此续期，R8-02）；
+ * 读完流式响应体。调用方要进度信号时逐块读并在每块到达时回调（空闲超时据此续期）；
  * 宿主不给 reader 时退回整段 text()。
  */
 async function readStreamBodyText_ACU(response, onProgress) {
@@ -86223,7 +86294,7 @@ async function parseStreamResponse_ACU(response, onUsage, onProgress) {
                 else if (data?.type === 'message_stop') {
                     sawDone = true;
                 }
-                // 其它协议的结束与增量（R8-07）：不认这些信号时，正常结束的流会被判截断、返回 null 后整段重试。
+                // 其它协议的结束与增量：不认这些信号时，正常结束的流会被判截断、返回 null 后整段重试。
                 // - OpenAI 兼容：部分代理只给 finish_reason 不发 [DONE]；
                 // - Responses：response.output_text.delta 增量，response.completed 结束；
                 // - Gemini：candidates[0].content.parts[].text 增量，finishReason 结束（没有 [DONE]）。
@@ -86271,7 +86342,7 @@ async function parseStreamResponse_ACU(response, onUsage, onProgress) {
             catch { /* 用量回调异常不允许影响响应主流程。 */ }
         }
         if (!sawDone) {
-            // [M1] 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
+            // 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
             // 上游 callCustomOpenAI 会把 null 转成 RetryableAiResponseError_ACU（model 类可重试错误），
             // collectGroupFillResponse 据此走重试；此前仅告警仍返回半截内容，会让调用方把截断误判为成功。
             // 本函数拿不到 abort 标志，一律按截断处理（用户中止场景在 fetch 层已抛 AbortError，不会走到这里）。
@@ -86313,7 +86384,7 @@ async function handleApiResponse_ACU(response, requestWantsStream, onUsage, opti
  * 从 prompt-builder.ts 的 parseAndApplyTableEdits_ACU 内部提取的纯函数集合
  */
 /**
- * 把被当作 JSON 定界符的全角/中文引号（＂「」『』）统一为标准双引号（R8-10）。
+ * 把被当作 JSON 定界符的全角/中文引号（＂「」『』）统一为标准双引号。
  * 只改标准双引号字符串之外的部分：字符串里的「」『』是中文对白括号，属于单元格内容，原样保留。
  * 弯引号 “” 在中文里几乎都是对白内容而不是定界符，不做转换。
  */
@@ -86802,7 +86873,7 @@ function coerceLooseRowObject_ACU(jsonStr) {
  * JSON 清洗管线已提取到 json-sanitizer.ts
  */
 /**
- * 只对 JSON 双引号字符串之外的结构文本做容错（R8-04）：字符串内的全角冒号、`\n` 转义、`'+'`
+ * 只对 JSON 双引号字符串之外的结构文本做容错：字符串内的全角冒号、`\n` 转义、`'+'`
  * 都是单元格内容，必须原样交给 JSON.parse（`\n` 由它解码成真换行）。
  */
 function mapOutsideJsonStrings_ACU(text, mapOutside) {
@@ -86972,7 +87043,7 @@ function parseAndApplyTableEditsToData_ACU(aiResponse, tableData, updateMode = '
     const commandLines = [];
     let commandReconstructor = '';
     let isInJsonBlock = false;
-    // 上一行停在 JSON 字符串内部：这次换行是单元格内容，拼接时写成 \n 转义而不是空格（R8-04）。
+    // 上一行停在 JSON 字符串内部：这次换行是单元格内容，拼接时写成 \n 转义而不是空格。
     let endsInsideJsonString = false;
     originalLines.forEach(line => {
         const trimmedLine = line.trim();
@@ -89063,7 +89134,7 @@ const MAX_UPSTREAM_ERROR_BODY_LENGTH_ACU = 2048;
 /**
  * 上游错误体可能回显请求头、Cookie 或 API key；它在错误消息里会继续进入日志/UI，
  * 因而必须先脱敏再限长。无敏感信息的短错误体保持逐字不变。
- * G02-02 收敛：密钥形态基底（Authorization 头、Bearer/Basic 长令牌、裸 key=value、
+ * 密钥形态基底（Authorization 头、Bearer/Basic 长令牌、裸 key=value、
  * ?key=/api_key= 等 URL 查询参数、裸 sk-/AIza 前缀）统一复用 shared 的
  * maskSensitiveText_ACU——此前本函数自带一份清单，漏掉了 Gemini 转接的 ?key=
  * 查询参数与裸密钥回显形态。这里只补展示侧专用规则：短 Basic/Bearer 令牌
@@ -89633,7 +89704,7 @@ function assertNotAborted_ACU(signal) {
  * 内部 AI（续写规划 / 主 Agent / 子代理）单次请求的传输超时兜底。
  * 背景：本入口跑在续写租约内，transport hang（后端代理挂起、半开连接）时 fetch 永不返回
  * → 租约被无限占用 → 一切续写操作以 CONTINUATION_OPERATION_BUSY 死锁，只能手动 stop。
- * 它只兜「永远等不到结果」的挂死，不兜「慢但有结果」（R8-02）：
+ * 它只兜「永远等不到结果」的挂死，不兜「慢但有结果」：
  * - 流式：120s 是空闲超时——等响应头、以及响应体相邻两块数据之间各最多 120s，持续出字就一直续期；
  * - 非流式：没有进度信号，整段生成完才返回，上限按输出 token 上限放宽（按 20 tok/s 估），不低于 120s。
  */
@@ -89753,7 +89824,7 @@ async function callAIWithResolvedPreset_ACU(messages, resolved, signal, lifecycl
         try {
             if (!response.ok) {
                 const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await response.text());
-                // 带 status 抛出（R8-08）：重试方据此区分 401/403/404 这类必然失败的配置错误。
+                // 带 status 抛出：重试方据此区分 401/403/404 这类必然失败的配置错误。
                 throw new AgentApiHttpError_ACU(response.status, `API 请求失败: ${response.status} ${errTxt}`);
             }
             assertNotAborted_ACU(signal);
@@ -90032,7 +90103,7 @@ function clearChainProcessed_ACU(chain) {
     }
 }
 /**
- * 按 messageId 删除某条链的已处理记录（[W5] MVU 手动重试 / 解析完成联动重跑用）。
+ * 按 messageId 删除某条链的已处理记录（供 MVU 手动重试和解析结束后的重跑使用）。
  * 只删记录，不改判重语义：命中规则、容量裁剪、window+localStorage 双层写入全部复用既有实现，
  * 删除后该楼在这条链上回到「没跑过」状态，允许自动链再跑一轮。
  * chatKey 兜底规则与 findChainProcessedEntry_ACU 一致：两侧都有值且不同 → 不删（跨聊天重号保护）。
@@ -90058,7 +90129,7 @@ function removeChainProcessedByMessageId_ACU(chain, messageId, chatKey = '') {
     return removed;
 }
 /**
- * [W5] 一次清掉某楼在两条自动链（正文替换 + 自动填表）上的已处理记录，各删各的集合。
+ * 一次清掉某楼在两条自动链（正文替换 + 自动填表）上的已处理记录，各删各的集合。
  * 两链分键分集合，这里只是并列调用，不做跨链合并；返回各链实际删除条数供调用方记日志。
  */
 function removeAutoChainProcessedForMessage_ACU(messageId, chatKey = '') {
@@ -90220,7 +90291,7 @@ async function performContentOptimization_ACU(content, options = {}) {
         : DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
     // 替换占位符并转换role为小写（某些API如豆包只接受小写role）
     const messages = JSON.parse(JSON.stringify(promptGroup));
-    // 不可信内容（正文与 $1/$5/$6/$7/$8/$U/$C 的值）先换成 nonce token，模板解释器跑完再一次性还原（R8-05）：
+    // 不可信内容（正文与 $1/$5/$6/$7/$8/$U/$C 的值）先换成 nonce token，模板解释器跑完再一次性还原：
     // 原先先插入正文再逐个替换占位符，正文里的「$5」「$C级」被换成纪要/角色描述，`$&` `$'` 被展开，
     // 正文里的 <if>/随机数/{[sql…]} 标签还会被当成模板执行。占位符只在可信模板本身里扫描、单遍替换。
     // MVU 变量块不送给替换模型：省字数和替换项名额，模型也就不会去改变量（写回时块另有保护）
@@ -90278,7 +90349,7 @@ async function performContentOptimization_ACU(content, options = {}) {
     // 3. 调用AI API（带自动重试）
     const apiPreset = config.apiPreset || '';
     logDebug_ACU(`[正文优化] 使用API预设: ${apiPreset || '当前配置'}`);
-    // 取消（R8-11）：本轮登记一个 AbortController，取消时中断在途请求；每次请求与退避前后复核取消代次，
+    // 取消：本轮登记一个 AbortController，取消时中断在途请求；每次请求与退避前后复核取消代次，
     // 已排队的重试不再发出。代次而非全局布尔：旧取消残留的标志不能误伤之后新发起的优化。
     const cancelGeneration = contentOptimizationCancelGeneration_ACU;
     const abortController = new AbortController();
@@ -90651,7 +90722,7 @@ function parseOptimizationResponse_ACU(responseContent, maxOptimizations = 10) {
     }
 }
 let contentOptimizationAbortRequested_ACU = false;
-/** 每次取消递增；运行中的优化据此判断自己是否已被取消（R8-11）。 */
+/** 每次取消递增；运行中的优化据此判断自己是否已被取消。 */
 let contentOptimizationCancelGeneration_ACU = 0;
 const activeContentOptimizationAbortControllers_ACU = new Set();
 let optimizationProgressToast_ACU = null;
@@ -90826,7 +90897,7 @@ function ensureTagRulesCompat_ACU(targetSettings) {
     const plot = targetSettings.plotSettings;
     if (!plot || typeof plot !== 'object')
         return;
-    // 只在字段缺失时补默认规则（R8-06）：空数组是用户主动删光规则的选择，必须保留，
+    // 只在字段缺失时补默认规则：空数组是用户主动删光规则的选择，必须保留，
     // 否则每次加载设置都会把默认排除规则悄悄补回来，用户无法让剧情推进读到完整上下文。
     const extractRulesMissing = !Array.isArray(plot.contextExtractRules);
     const excludeRulesMissing = !Array.isArray(plot.contextExcludeRules);
@@ -91613,7 +91684,7 @@ function getLastOptimizedMessageIndex_ACU() {
         if (runtimeIndex >= 0)
             return runtimeIndex;
     }
-    // 有 messageId 却找不到（楼层已删）时不按楼号回退（R8-09，与 getOriginalContent_ACU 同口径）：
+    // 有 messageId 却找不到（楼层已删）时不按楼号回退（与 getOriginalContent_ACU 同口径）：
     // 楼号此时指向的是另一条楼，「重新优化」会作用在用户没选的那一楼上。下面的标记扫描按楼层自身的原文标记认定，不受影响。
     if (cachedBase?.messageId == null
         && Number.isInteger(cachedBase?.messageIndex) && cachedBase.messageIndex >= 0 && isAiFloor_ACU(chat[cachedBase.messageIndex])) {
@@ -91645,10 +91716,8 @@ function getLastOptimizedMessageIndex_ACU() {
 }
 
 /**
- * 剧情推进挂在聊天消息上的运行时标记（R8-12）。
- * 原先直接写成消息对象上的 `_plot_processed` / `_qrf_plot_pending_hash` 字段，会随聊天文件落盘，
- * 异常路径还只清掉其中一个。这些标记只在本次生成流程内有意义，改为按消息对象登记在 WeakMap 里，
- * 重载聊天（消息对象换新）即自然失效。写入时顺手清掉旧版残留在消息上的同名字段。
+ * 剧情推进的消息标记按消息对象暂存在内存，换载聊天后自然失效。
+ * 写入时清理旧版本保存在消息对象上的同名字段。
  */
 const processedMessages = new WeakSet();
 const pendingHashes = new WeakMap();
@@ -92125,7 +92194,7 @@ async function savePlotToLatestMessage_ACU(force = false, options = {}) {
             }
         }
         logDebug_ACU('[剧情推进] [Plot] ✓ Plot数据已精确附加到目标用户消息，长度:', plotContent.length, '，预设:', currentPresetName || '(默认预设)');
-        // P3-T3.1: 显式请求宿主保存；失败保留 pending、标记与内存字段，不向上游抛错（D-5）。
+        // 显式请求宿主保存；失败保留 pending、标记与内存字段，不向上游抛错（D-5）。
         // 标记只有在宿主保存成功后才删除，否则下一轮 flush 无法重新定位目标（失败重试契约）。
         try {
             await saveChatToHostStrict_ACU();
@@ -92136,7 +92205,7 @@ async function savePlotToLatestMessage_ACU(force = false, options = {}) {
         }
         // P5-T5.1: 标记在宿主保存成功后才删除（身份已消费）
         clearPlotPendingHash_ACU(target);
-        // T1.2: 仅当全局 pending 仍是本轮同一对象时才清空
+        // 仅当全局 pending 仍是本轮同一对象时才清空
         if (tempPlotToSave_ACU === roundRef) {
             _set_tempPlotToSave_ACU(null);
         }
@@ -92164,7 +92233,7 @@ async function savePlotToLatestMessage_ACU(force = false, options = {}) {
         if (delayedFinished)
             return;
         pollAttempts++;
-        // T1.3: 被更新轮次取代 → 终止本轮
+        // 被更新轮次取代 → 终止本轮
         const scopeOutcome = supersedeIfRoundScopeChanged_ACU();
         if (scopeOutcome) {
             delayedFinished = true;
@@ -92175,7 +92244,7 @@ async function savePlotToLatestMessage_ACU(force = false, options = {}) {
             delayedFinished = true;
             return;
         }
-        // T1.4: 聊天切换 → 终止本轮
+        // 聊天切换 → 终止本轮
         if (roundChatId && (currentChatFileIdentifier_ACU || '') !== roundChatId) {
             logWarn_ACU(`[剧情推进] [Plot] 聊天已切换（${roundChatId} → ${currentChatFileIdentifier_ACU || '(未知)'}），放弃本轮延迟提交`);
             if (tempPlotToSave_ACU === roundRef) {
@@ -92341,9 +92410,8 @@ function createPlotWorldbookReadContext_ACU(options) {
 /**
  * service/optimization/decision-gate.ts — 正文替换「替换前判定」（OpenRouter / 硅基流动 决策模型）
  *
- * 思路（用户拍板）：RP 常用的性价比模型 AI 味重，而决策模型恰好偏爱这种写法。
- * 所以正文出来后先问决策模型「这篇文章写得好不好」，判为「好」的才交给替换模型润色，
- * 判为「不好」的保持原文。决策模型只回答预设选项并附概率，不生成文字，单次花费可忽略。
+ * 决策模型给预设选项返回概率。判为「好」时交给替换模型润色，判为「不好」时保留原文。
+ * 门控依赖选项概率，切换接口时须保留该能力。
  *
  * 决策接口与聊天接口格式不同，宿主的 chat-completions 转发带不了它；OpenRouter 与硅基流动都对任意来源放行跨域，
  * 插件在 TT WebView 内直连（与向量 embedding / rerank 直连外部接口同一做法）。两家请求与返回格式相同。
@@ -92642,7 +92710,7 @@ const DECISION_RECALL_LEVELS_ACU = [
 ];
 /**
  * 分数 → 最近的档位标签（展示用，如「3.50 分 · 一般相关」）。
- * 全库唯一出处（G01-03）：runtime 与决策召回页的测试输出都用这一份；平分取较低档。
+ * 全库唯一出处：runtime 与决策召回页的测试输出都用这一份；平分取较低档。
  */
 function decisionRecallLevelLabel_ACU(score) {
     return DECISION_RECALL_LEVELS_ACU.reduce((best, level) => (Math.abs(level.score - score) < Math.abs(best.score - score) ? level : best)).label;
@@ -94630,7 +94698,7 @@ async function runAgentDecisionForPlot_ACU(params) {
 }
 
 /**
- * 用户是否在条目勾选列表里显式勾选了这条世界书条目（R7-03）。
+ * 用户是否在条目勾选列表里显式勾选了这条世界书条目。
  * 屏蔽词（isEntryBlocked_ACU）只决定「默认不发送」；用户亲手勾选的条目优先于屏蔽词。
  * 「未配置勾选 = 全部发送」这类默认放行不算显式勾选。
  */
@@ -95421,7 +95489,7 @@ async function runPlotTasksRuntime_ACU(plotSettings, userMessage, runtimeOptions
     // ── P4-T4.1: 入口 flush 上一轮残留 pending ──
     // 下一轮开始意味着用户已发送新消息，上一轮目标用户消息必然已在 chat 中，
     // 因此这里只做一次同步查找 + 写入 + 提交，不起定时器。
-    // flush 失败不阻断本轮推进（T4.2）。
+    // flush 失败不阻断本轮推进。
     if (tempPlotToSave_ACU) {
         try {
             const flushOutcome = await flushPlotPendingSave_ACU();
@@ -95748,7 +95816,7 @@ async function runPlotTasksRuntime_ACU(plotSettings, userMessage, runtimeOptions
             finalMessageHash,
             roundId,
             taskResults: successfulResults,
-            // P1-T1.1: 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
+            // 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
             chatId,
             runtimeScope: initialScope,
         });
@@ -96214,7 +96282,7 @@ async function getAgentGreenlightWorldbookContentForPlot_ACU(apiSettings, agentG
  * shared/build-info.ts — 构建期注入信息的唯一读取口
  *
  * rollup 打包时把版本写进 `"Unbirth A.D. 6386"`（与 manifest.json / source/package.json
- * 同值），构建时间戳写进 `"20261129-0725"`。源码直跑、测试环境或注入失败时读不到，
+ * 同值），构建时间戳写进 `"20261130-1024"`。源码直跑、测试环境或注入失败时读不到，
  * 一律回退到固定字面量（不猜、不抛）。
  *
  * 之所以单独一个模块：此前 useDebugPanel 与 plot-entry 各写了一份同样的 try/catch 读取，
@@ -96233,7 +96301,7 @@ function readAcuBuildVersion_ACU() {
 /** 构建时间戳；读不到返回 'dev'（与构建徽章的既有回退一致）。 */
 function readAcuBuildStamp_ACU() {
     try {
-        const stamp = "20261129-0725";
+        const stamp = "20261130-1024";
         return typeof stamp === 'string' && stamp ? stamp : 'dev';
     }
     catch {
@@ -96696,7 +96764,7 @@ async function persistTablesToChatMessage_ACU(options = {}) {
     return persistTablesToChatMessageWithLockOption_ACU(options);
 }
 async function persistTablesToChatMessageWithLockOption_ACU(options = {}) {
-    const { targetMessageIndex = -1, targetSheetKeys = null, updateGroupKeys = null, trackingSheetKeys, filledSheetKeys: explicitFilledSheetKeys, tableData: explicitTableData, trackAsUpdate = true, source, requestId, batchId, operations, revisionWriteSet, forceCheckpoint, checkpointReason, manualRefillProgress, restoreUpToAiFloor, replaceExistingIncremental, assumeCommitLock, strictSave, manualCatchUpRunId, performanceRunId, performanceParentSpanId, transactionContext, } = options;
+    const { targetMessageIndex = -1, targetSheetKeys = null, updateGroupKeys = null, trackingSheetKeys, filledSheetKeys: explicitFilledSheetKeys, tableData: explicitTableData, trackAsUpdate = true, source, requestId, batchId, operations, revisionWriteSet, forceCheckpoint, checkpointReason, manualRefillProgress, manualRefillSession, restoreUpToAiFloor, replaceExistingIncremental, assumeCommitLock, strictSave, manualCatchUpRunId, performanceRunId, performanceParentSpanId, transactionContext, } = options;
     const effectiveTableData = explicitTableData !== undefined ? explicitTableData : currentJsonTableData_ACU;
     if (!effectiveTableData) {
         logWarn_ACU('Save aborted: currentJsonTableData_ACU is null.');
@@ -96776,6 +96844,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(options = {}) {
                 forceCheckpoint: forceCheckpoint === true || strategy.mode === 'empty',
                 checkpointReason: checkpointReason || (strategy.mode === 'empty' ? 'init' : undefined),
                 manualRefillProgress,
+                ...(manualRefillSession ? { manualRefillSession } : {}),
                 restoreUpToAiFloor,
                 replaceExistingIncremental,
                 isolationKey: currentIsolationKey,
@@ -97572,7 +97641,7 @@ function isReadOnlySqlStatement_ACU(sql) {
 }
 
 /**
- * ORM 模板表达式解释器（R3-02）。
+ * ORM 模板表达式解释器。
  *
  * {[db....]} / <if db="..."> 的表达式来自聊天正文、世界书等不可信文本；此前用 `new Function`
  * 执行、只靠正则白名单把关，标签模板 + 计算属性即可绕过并执行任意 JS。这里改为自己解析：
@@ -98388,7 +98457,7 @@ const TABLE_QUERY_BUILDER_METHODS_ACU = new Set([
     'min', 'value', 'exists', 'toSQL',
 ]);
 /**
- * 求值 db 表达式：自带解释器只认方法链 + 字面量参数 + 末尾比较，不把文本交给 JS 引擎（R3-02）。
+ * 求值 db 表达式：自带解释器只认方法链 + 字面量参数 + 末尾比较，不把文本交给 JS 引擎。
  * 只能调用 db 静态函数与表查询构建器的公开方法。
  */
 function evaluateDbExpressionText_ACU(fullExpr) {
@@ -98445,7 +98514,7 @@ function execExpr(expression) {
             logWarn_ACU('[db.expr] 空表达式');
             return null;
         }
-        // H1 加固：db.expr 以 SELECT 包裹，故只须拦多语句（单条 SELECT 无写副作用）；
+        // db.expr 以 SELECT 包裹，故只须拦多语句（单条 SELECT 无写副作用）；
         // 套用整条语句的关键词词表会把 CASE … END / REPLACE(...) 误拒成 null。
         if (isMultiStatementSql_ACU(`SELECT ${expression.trim()}`)) {
             logWarn_ACU(`[db.expr] 拒绝执行多语句表达式: ${expression.trim().slice(0, 120)}`);
@@ -98533,7 +98602,7 @@ function execCalc(expression) {
             logWarn_ACU(`[db.calc] 表达式包含未定义变量: ${expression}`);
             return null;
         }
-        // H1 加固：算术表达式以 SELECT 包裹，故只须拦多语句（原因同 db.expr）
+        // 算术表达式以 SELECT 包裹，故只须拦多语句（原因同 db.expr）
         if (isMultiStatementSql_ACU(`SELECT ${processed}`)) {
             logWarn_ACU(`[db.calc] 拒绝执行多语句表达式: ${String(processed).slice(0, 120)}`);
             return null;
@@ -98634,7 +98703,7 @@ function evaluateOrmExpression(expr) {
             return '';
         // 确保表达式以 db. 开头
         const fullExpr = trimmed.startsWith('db.') ? trimmed : 'db.' + trimmed;
-        // H2 加固：仅允许白名单方法链结构，拒绝任意 JS 表达式执行
+        // 仅允许白名单方法链结构，拒绝任意 JS 表达式执行
         if (!isSafeDbExpression_ACU(fullExpr)) {
             logWarn_ACU(`[ORM] 拒绝执行非白名单表达式: ${fullExpr.slice(0, 120)}`);
             return '';
@@ -98668,7 +98737,7 @@ function evaluateRawSqlExpression(expr, options = {}) {
                 throw new Error('sql_runtime_not_ready');
             return '';
         }
-        // H1 加固：翻译前只读校验（翻译后二次校验在下方执行前）
+        // 翻译前只读校验（翻译后二次校验在下方执行前）
         if (!isTemplateSqlReadOnly_ACU(trimmed)) {
             if (options.throwOnError === true)
                 throw new Error('sql_not_read_only');
@@ -98676,7 +98745,7 @@ function evaluateRawSqlExpression(expr, options = {}) {
         }
         // 通过 NameMapper 翻译中文名
         const translatedSql = resolveTemplateReadSql_ACU(trimmed);
-        // H1 加固：翻译后二次校验（防中文表/列名翻译引入写语句）
+        // 翻译后二次校验（防中文表/列名翻译引入写语句）
         if (!isTemplateSqlReadOnly_ACU(translatedSql)) {
             if (options.throwOnError === true)
                 throw new Error('sql_not_read_only');
@@ -98760,7 +98829,7 @@ function evaluateDbCondition(expression) {
         if (!trimmed)
             return false;
         const fullExpr = trimmed.startsWith('db.') ? trimmed : 'db.' + trimmed;
-        // H2 加固：仅允许白名单方法链/比较结构
+        // 仅允许白名单方法链/比较结构
         if (!isSafeDbExpression_ACU(fullExpr)) {
             logWarn_ACU(`[<if db>] 拒绝执行非白名单表达式: ${fullExpr.slice(0, 120)}`);
             return false;
@@ -98791,11 +98860,11 @@ function evaluateSqlCondition(expression) {
         // evaluateRawSqlExpression 内部会处理 "sql " 前缀和引号剥离
         // 但这里的 expression 来自 <if sql="...">，本身就是纯 SQL，直接执行即可
         const rawSql = expression.trim();
-        // H1 加固：翻译前只读校验
+        // 翻译前只读校验
         if (!isTemplateSqlReadOnly_ACU(rawSql))
             return false;
         const translatedSql = resolveTemplateReadSql_ACU(rawSql);
-        // H1 加固：翻译后二次校验
+        // 翻译后二次校验
         if (!isTemplateSqlReadOnly_ACU(translatedSql))
             return false;
         const provider = getStorageProvider();
@@ -100391,7 +100460,7 @@ async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport 
     }
     else {
         // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
-        // 冷入口接线（P1-c 续）：长聊天全量回放按统一预算在 frame/entry 边界让出事件循环，
+        // 冷入口接线：长聊天全量回放按统一预算在 frame/entry 边界让出事件循环，
         // 并接入切聊天取消信号（CHAT_CHANGED）。
         // 本函数全程不持任何锁（世界书更新链无互斥量，让出不会让出到半完成的临界区），
         // 但让出窗口内可能切聊，因此 await 之后必须复检聊天身份：陈旧结果一律丢弃，
@@ -100838,7 +100907,7 @@ async function deleteAllGeneratedEntries_ACU(targetLorebook = null) {
         // [修改] 使用 knownCustomEntryNames 增强删除逻辑
         const knownNames = settings_ACU.knownCustomEntryNames || [];
         // 不再按「当前表的导出名」做前缀兜底：本插件生成的自定义导出条目都带 TavernDB-ACU-CustomExport 前缀
-        // （上面的基础前缀已覆盖）或是 knownNames 精确名；裸导出名前缀只会误删用户/卡作者自建的同前缀条目（R6-01）。
+        // （上面的基础前缀已覆盖）或是 knownNames 精确名；裸导出名前缀只会误删用户/卡作者自建的同前缀条目。
         const importPrefix = getImportStablePrefix_ACU();
         const uidsToDelete = allEntries
             .filter(entry => {
@@ -101325,7 +101394,7 @@ async function getLorebookEntriesStrict_ACU(bookNames = [], options) {
 /**
  * options.failedBooks：读取失败（不在可用列表、宿主读取异常、裸环境未取到该书）的书名会加入此集合。
  * 这些书在返回值里同样是空数组；调用方据此区分「读不到」与「书里确实没条目」，
- * 不要把读取失败当成条目已删除去清理勾选（R10A-06）。
+ * 不要把读取失败当成条目已删除去清理勾选。
  */
 async function getLorebookEntriesByNames_ACU(bookNames = [], options = {}) {
     const uniqueNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).map((name) => String(name || '').trim()).filter(Boolean))];
@@ -101855,7 +101924,7 @@ async function getCombinedWorldbookContent_ACU(initialScanTextOverride = '', opt
                 if (isAgentGreenlight)
                     return true;
                 if (!includeGeneratedEntries) {
-                    // 隔离模式下生成条目带 ACU-[code]- 前缀：先剥前缀再判定（与 $9 同口径，R6-02）。
+                    // 隔离模式下生成条目带 ACU-[code]- 前缀：先剥前缀再判定（与 $9 同口径）。
                     // 其他隔离环境（前缀不是本环境）的条目一律不进填表上下文，否则多套数据共用一本书时互相串扰。
                     const isolationMatch = /^ACU-\[[^\]]+\]-/.exec(comment);
                     if (isolationMatch && isolationMatch[0] !== currentIsolationPrefix)
@@ -101969,7 +102038,7 @@ async function resetScriptStateForNewChat_ACU(chatFileName, { reason = 'startup_
     // 以保留当前的数据库状态，等待一个有效的 CHAT_CHANGED 事件。
     if (!chatFileName || typeof chatFileName !== 'string' || chatFileName.trim() === '' || chatFileName.trim() === 'null') {
         if (!Array.isArray(getChatArray_ACU()) || getChatArray_ACU().length === 0) {
-            // [L9] 此处手写清空与 presentation/bootstrap/init.ts 的 clearDerivedRuntimeState_ACU / clearRuntimeForNoActiveChat_ACU 保持同步；
+            // 此处手写清空与 presentation/bootstrap/init.ts 的 clearDerivedRuntimeState_ACU / clearRuntimeForNoActiveChat_ACU 保持同步；
             // 差异：init.ts 是 presentation 层，额外 disposeStorageProvider() 并 notifyRuntimeTableCleared_ACU()；本 service 层刻意不触碰 UI/storage 生命周期。字段变动需两边同步。
             logDebug_ACU(`ACU: Received invalid chat file name "${chatFileName}" with no active chat. Clearing runtime state.`);
             releaseAgentGreenlightsOfPreviousChat_ACU(false);
@@ -101999,7 +102068,7 @@ async function resetScriptStateForNewChat_ACU(chatFileName, { reason = 'startup_
     // 同一聊天重复 CHAT_CHANGED、启动恢复不算离开：保留本聊天上一轮的放行，重新生成还要用。
     // identifier 为空串 = 本会话还没确立过任何聊天（启动阶段宿主在 startup_restore 之前补发
     // CHAT_CHANGED，或无聊天清空后首开）：不存在「上一聊天」可收回，同样不算切换，
-    // 否则会把刷新前物理保留的上一轮绿灯误清掉（G08-06）。
+    // 否则会把刷新前物理保留的上一轮绿灯误清掉。
     const switchedToAnotherChat_ACU = reason === 'chat_changed'
         && previousChatFileIdentifier_ACU !== ''
         && previousChatFileIdentifier_ACU !== cleanChatName_ACU(chatFileName);
@@ -102016,7 +102085,7 @@ async function resetScriptStateForNewChat_ACU(chatFileName, { reason = 'startup_
         releaseAgentGreenlightsOfPreviousChat_ACU(true);
     resetPlotAgentWorldbookSessionSnapshot_ACU();
     _set_currentJsonTableData_ACU(null);
-    // 只写进运行时、还没落盘的外部写入登记随运行时一起作废（D05-08）
+    // 只写进运行时、还没落盘的外部写入登记随运行时一起作废
     clearRuntimeOnlyPendingSheets_ACU();
     _set_independentTableStates_ACU({});
     _set_allChatMessages_ACU([]);
@@ -102029,7 +102098,7 @@ async function resetScriptStateForNewChat_ACU(chatFileName, { reason = 'startup_
     generationGate_ACU.lastGeneration = null;
     generationGate_ACU.generationSeq = 0;
     generationGate_ACU.activeGenerations = [];
-    // 配对歧义隔离只对上一聊天的那批上下文有意义；带过来会把新聊天 60 秒内的生成结束全拦下（D01-04）。
+    // 配对歧义隔离只对上一聊天的那批上下文有意义；带过来会把新聊天 60 秒内的生成结束全拦下。
     generationGate_ACU.generationEndMatchQuarantineUntil_ACU = 0;
     logDebug_ACU(`ACU: currentChatFileIdentifier FINAL set to: "${currentChatFileIdentifier_ACU}" (Source: CHAT_CHANGED event)`);
     // 持久化聊天数据读取由 presentation/bootstrap/init.ts 的延迟 CHAT_CHANGED 阶段统一执行。
@@ -102091,7 +102160,7 @@ function getIsolationPrefix_ACU() {
     }
     return '';
 }
-// deleteAllGeneratedEntries_ACU 统一用 pipeline 的实现（此前两份逐字复制，修一处漏一处，R6-12）。
+// deleteAllGeneratedEntries_ACU 统一用 pipeline 的实现（此前两份逐字复制，修一处漏一处）。
 // =========================
 // [可视化删表-硬删除] 追溯整个聊天记录，删除指定 sheetKey 的所有本地表格数据（新版+旧版）
 // 设计目标：即使后续有"按原楼层写回"的流程，也不会把旧表复活
@@ -102617,9 +102686,39 @@ async function restoreFullSummaryIndexContent_ACU(isActive = () => true) {
     logDebug_ACU('[CustomExport] 交火本轮未接管，纪要索引已回填为完整正文。');
     return true;
 }
-// [新增] 处理自定义表格导出逻辑
-// [修复] 当 mergedData 为空/null 时，仍需执行"清理旧自定义导出条目"逻辑，
-// 避免删除楼层回溯到空数据时旧条目残留在世界书中。
+function saveKnownCustomEntryNames_ACU(names) {
+    const previous = settings_ACU.knownCustomEntryNames;
+    if (Array.isArray(previous) && previous.length === names.length
+        && previous.every((name, index) => name === names[index]))
+        return;
+    settings_ACU.knownCustomEntryNames = names;
+    saveSettings_ACU();
+}
+function buildCustomEntryPatch_ACU(existing, desired, preserveContent) {
+    const patch = {};
+    for (const key of ['content', 'enabled', 'prevent_recursion']) {
+        if (key === 'content' && preserveContent)
+            continue;
+        if (existing[key] !== desired[key])
+            patch[key] = desired[key];
+    }
+    const canonicalType = (type) => type === 'keyword' ? 'selective' : type;
+    if (canonicalType(existing.type) !== canonicalType(desired.type))
+        patch.type = desired.type;
+    const existingKeys = Array.isArray(existing.keys) ? existing.keys : existing.key;
+    if (Array.isArray(desired.keys) && (!Array.isArray(existingKeys)
+        || existingKeys.length !== desired.keys.length
+        || existingKeys.some((key, index) => String(key) !== String(desired.keys[index])))) {
+        patch.keys = desired.keys;
+    }
+    if (normalizeLorebookPosition_ACU(existing.position, '') !== desired.position)
+        patch.position = desired.position;
+    if (desired.depth !== undefined && (existing.depth == null || Number(existing.depth) !== desired.depth))
+        patch.depth = desired.depth;
+    if (existing.order == null || !Number.isFinite(Number(existing.order)))
+        patch.order = desired.order;
+    return Object.keys(patch).length ? { uid: existing.uid, ...patch } : null;
+}
 async function updateCustomTableExports_ACU(mergedData, isImport = false, targetLorebookOverride = null) {
     if (!isWorldbookApiAvailable_ACU())
         return;
@@ -102671,66 +102770,32 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
-        // 1. Delete entries
-        // [修改] 使用 knownCustomEntryNames 和 LEGACY_PREFIX 进行全面清理
-        // 即使是回退或改名，只要曾经记录在 knownCustomEntryNames 中，并且符合当前隔离前缀，就会被清理
-        // 加载已知条目列表（外部导入模式不使用 knownNames，以避免把第三方世界书纳入"本插件管理范围"）
-        let knownNames = settings_ACU.knownCustomEntryNames || [];
-        if (!Array.isArray(knownNames))
-            knownNames = [];
-        let uidsToDelete = allEntries
-            .filter(e => {
-            const comment = typeof e?.comment === 'string' ? e.comment : '';
-            if (!comment)
+        const knownNames = Array.isArray(settings_ACU.knownCustomEntryNames) ? settings_ACU.knownCustomEntryNames : [];
+        const knownNameSet = new Set(knownNames);
+        const managedEntries = isImport ? [] : allEntries.filter(entry => {
+            const comment = entry?.comment;
+            if (entry?.uid == null || typeof comment !== 'string' || !comment)
                 return false;
-            // 用户要求：外部导入每次导入前不清理（允许多批并存）
-            if (isImport)
-                return false;
-            // 非隔离模式（isoPrefix 为空，startsWith('') 恒真）不得碰其他隔离环境的条目（R6-03）。
             if (!isoPrefix && comment.startsWith('ACU-['))
                 return false;
-            // 1. 检查旧版前缀 (兼容性)
-            // LEGACY_EXPORT_PREFIX 已经包含了 isoPrefix
-            if (comment.startsWith(LEGACY_EXPORT_PREFIX))
-                return true;
-            // 2. 检查是否在已知列表中（仅非外部导入模式）
-            // 只有当条目属于当前隔离环境时才删除
-            if (comment.startsWith(isoPrefix)) {
-                if (knownNames.includes(comment))
-                    return true;
-            }
-            return false;
-        })
-            .map(e => e.uid);
-        // 先计算目标条目，再执行清理，避免普通刷新通过删建绕过交火正文独占。
-        // 每次更新时，我们重置 knownNames 列表（仅非外部导入模式）
-        // 外部导入模式不维护 knownNames，避免影响第三方世界书
-        if (!isImport) {
-            if (isoPrefix)
-                knownNames = knownNames.filter((name) => !name.startsWith(isoPrefix));
-            else
-                knownNames = knownNames.filter((name) => name.startsWith('ACU-'));
-        }
+            return comment.startsWith(LEGACY_EXPORT_PREFIX)
+                || (comment.startsWith(isoPrefix) && knownNameSet.has(comment));
+        });
+        const uidsToDelete = new Set(managedEntries.map(entry => entry.uid));
+        const otherScopeNames = knownNames.filter(name => isoPrefix ? !name.startsWith(isoPrefix) : name.startsWith('ACU-'));
         // [修复] 如果 mergedData 为空，清理完旧条目后直接返回，不再尝试创建新条目
         if (!mergedData) {
-            if (uidsToDelete.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-            }
-            logDebug_ACU('[CustomExport] mergedData 为空，已清理旧条目，跳过创建。');
-            // 保存清理后的 knownNames
+            if (uidsToDelete.size > 0)
+                await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
             if (!isImport) {
                 summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
                 latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
-                settings_ACU.knownCustomEntryNames = knownNames;
-                saveSettings_ACU();
+                saveKnownCustomEntryNames_ACU(otherScopeNames);
             }
             return;
         }
         // 2. Create new entries
         const entriesToCreate = [];
-        // [新增] 创建后 order 强制回写计划（按 comment 匹配 uid 再 setLorebookEntries）
-        // 目的：防止创建接口把重复 order 自动改写，导致"同表行条目仍然各占一个深度"
-        const postCreateOrderFixPlan = [];
         // [新增] 用于合并同名条目的分组对象
         const mergedEntriesMap = {};
         // [FIX] 定义 newGeneratedNames 用于收集本次生成的名称
@@ -102782,7 +102847,7 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                     finalTemplate = `# ${entryName}\n\n$1`;
                 }
             }
-            // 回调形式：单元格里的 $$ / $' / $& 等不能被当作替换模式展开（R6-04）。
+            // 回调形式：单元格里的 $$ / $' / $& 等不能被当作替换模式展开。
             return finalTemplate.replace('$1', () => tableData);
         };
         const buildMarkdownTableFromRows_ACU = (headerList, rowList) => {
@@ -102843,10 +102908,9 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
         };
         const buildExtraIndexEntryBlock_ACU = ({ exportPrefix, extraIndexSpec, templateStr, startOrder, placement, usedOrderSet, enabled = true, marker }) => {
             if (!extraIndexSpec)
-                return { entries: [], names: [], plans: [], nextOrder: startOrder, span: 0 };
+                return { entries: [], names: [], nextOrder: startOrder, span: 0 };
             const cursor = allocOrder_ACU(usedOrderSet || usedOrders, startOrder, 1, 99999);
             const names = [];
-            const plans = [];
             const entries = [];
             const fullTable = buildMarkdownTableFromRows_ACU(extraIndexSpec.indexCols, extraIndexSpec.indexRows);
             const fallbackTemplate = `# ${extraIndexSpec.entryName}\n\n$1`;
@@ -102869,7 +102933,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
             const mainContent = buildEntryContent(extraIndexSpec.entryName, fullTable, templateStr, false, fallbackTemplate);
             names.push(mainComment);
             const normalizedPlacement = normalizePlacementConfig_ACU(placement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
-            plans.push({ comment: mainComment, order: cursor, placement: normalizedPlacement });
             // [修复] 0TK 模式仍持续控制"纪要索引"条目的 enabled；交火模式只控制内容保护，不接管 enabled。
             const finalEnabled = extraIndexSpec.entryName === '纪要索引' ? enabled : true;
             entries.push(applyPlacementToEntry_ACU({
@@ -102884,7 +102947,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
             return {
                 entries,
                 names,
-                plans,
                 nextOrder: cursor + 1,
                 span: entries.length,
             };
@@ -102946,7 +103008,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                     marker: markerBase,
                 });
                 newGeneratedNames.push(...extraBlock.names);
-                postCreateOrderFixPlan.push(...extraBlock.plans);
                 entriesToCreate.push(...extraBlock.entries);
                 nextCustomExportOrder = extraBlock.nextOrder + CUSTOM_EXPORT_ORDER_GAP;
                 return; // 跳过主条目处理
@@ -102959,7 +103020,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                 const mainOrder = allocOrder_ACU(usedOrders, toIntOrFallback_ACU(entryPlacement.order, nextCustomExportOrder), 1, 99999);
                 const fullComment = getImportEntryName(entryName, { ...markerBase, entryName, role: 'main' });
                 newGeneratedNames.push(fullComment);
-                postCreateOrderFixPlan.push({ comment: fullComment, order: mainOrder, placement: entryPlacement });
                 entriesToCreate.push(applyPlacementToEntry_ACU({
                     comment: fullComment,
                     content: sqlInjectionTemplate,
@@ -102982,7 +103042,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                         marker: markerBase,
                     });
                     newGeneratedNames.push(...extraBlock.names);
-                    postCreateOrderFixPlan.push(...extraBlock.plans);
                     entriesToCreate.push(...extraBlock.entries);
                     nextOrder = extraBlock.nextOrder;
                 }
@@ -103020,7 +103079,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                 if (use3DepthWrapperGroup && hasWrapperBefore) {
                     const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-上`, { ...markerBase, role: 'wrapper_before' });
                     newGeneratedNames.push(wrapperName);
-                    postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                     const wrapperContent = [wrapperParts.before, headerMarkdown].filter(Boolean).join('\n\n').trim();
                     rowEntries.push(applyPlacementToEntry_ACU({
                         comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
@@ -103029,7 +103087,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                 else if (!useWrapperEntries && mainHeaders.length > 0) {
                     const headerName = getImportEntryName(`${(config.entryName || tableName)}-表头`, { ...markerBase, role: 'header' });
                     newGeneratedNames.push(headerName);
-                    postCreateOrderFixPlan.push({ comment: headerName, order: orderCursor, placement: entryPlacement });
                     rowEntries.push(applyPlacementToEntry_ACU({
                         comment: headerName, content: headerMarkdown, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
                     }, entryPlacement));
@@ -103060,7 +103117,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                     const finalContent = buildEntryContent(entryName, rowTableMarkdown, config.injectionTemplate, useWrapperEntries, null, true);
                     const fullComment = getImportEntryName(entryName, { ...markerBase, role: 'row', rowIndex: i + 1 });
                     newGeneratedNames.push(fullComment);
-                    postCreateOrderFixPlan.push({ comment: fullComment, order: dataOrder, placement: entryPlacement });
                     rowEntries.push(applyPlacementToEntry_ACU({
                         comment: fullComment, content: finalContent, keys: keys, enabled: true,
                         type: entryType, prevent_recursion: config.preventRecursion !== false, order: dataOrder
@@ -103069,7 +103125,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                 if (use3DepthWrapperGroup && hasWrapperAfter) {
                     const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-下`, { ...markerBase, role: 'wrapper_after' });
                     newGeneratedNames.push(wrapperName);
-                    postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                     rowEntries.push(applyPlacementToEntry_ACU({
                         comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
                     }, entryPlacement));
@@ -103082,7 +103137,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                         marker: markerBase,
                     });
                     newGeneratedNames.push(...extraBlock.names);
-                    postCreateOrderFixPlan.push(...extraBlock.plans);
                     rowEntries.push(...extraBlock.entries);
                     orderCursor = extraBlock.nextOrder;
                 }
@@ -103113,7 +103167,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                         const wrapperName = getImportEntryName(`${entryName}-包裹-上`, { ...markerBase, entryName, role: 'wrapper_before' });
                         const wrapperContent = [wrapperParts.before, tableHeader].filter(Boolean).join('\n\n').trim();
                         newGeneratedNames.push(wrapperName);
-                        postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: entryPlacement });
                         blockEntries.push(applyPlacementToEntry_ACU({
                             comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                         }, entryPlacement));
@@ -103121,7 +103174,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                     else if (!useWrapperEntries && mainHeaders.length > 0) {
                         const headerName = getImportEntryName(`${entryName}-表头`, { ...markerBase, entryName, role: 'header' });
                         newGeneratedNames.push(headerName);
-                        postCreateOrderFixPlan.push({ comment: headerName, order: cursor, placement: entryPlacement });
                         blockEntries.push(applyPlacementToEntry_ACU({
                             comment: headerName, content: tableHeader, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                         }, entryPlacement));
@@ -103130,7 +103182,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                     const mainContent = buildEntryContent(entryName, mainBody, config.injectionTemplate, useWrapperBlock, '$1');
                     const fullComment = getImportEntryName(entryName, { ...markerBase, entryName, role: 'main' });
                     newGeneratedNames.push(fullComment);
-                    postCreateOrderFixPlan.push({ comment: fullComment, order: cursor, placement: entryPlacement });
                     blockEntries.push(applyPlacementToEntry_ACU({
                         comment: fullComment, content: mainContent, keys: keys, enabled: true,
                         type: entryType, prevent_recursion: config.preventRecursion !== false, order: cursor++
@@ -103138,7 +103189,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                     if (useWrapperBlock && hasWrapperAfter) {
                         const wrapperName = getImportEntryName(`${entryName}-包裹-下`, { ...markerBase, entryName, role: 'wrapper_after' });
                         newGeneratedNames.push(wrapperName);
-                        postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: entryPlacement });
                         blockEntries.push(applyPlacementToEntry_ACU({
                             comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                         }, entryPlacement));
@@ -103150,7 +103200,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                         marker: markerBase,
                     });
                     newGeneratedNames.push(...extraBlock.names);
-                    postCreateOrderFixPlan.push(...extraBlock.plans);
                     blockEntries.push(...extraBlock.entries);
                     cursor = extraBlock.nextOrder;
                     entriesToCreate.push(...blockEntries);
@@ -103219,13 +103268,12 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
             };
             const getMergedEntryComment_ACU = (name, role) => isImport
                 ? getImportEntryName(name, { ...groupMarker, role })
-                // 带生成前缀：裸表名会撞上用户/卡作者的同名条目被刷新删掉，也逃过生成条目过滤（R6-03）。
+                // 带生成前缀：裸表名会撞上用户/卡作者的同名条目被刷新删掉，也逃过生成条目过滤。
                 : `${exportPrefix}TavernDB-ACU-CustomExport-${name}`;
             if (useWrapperEntries && wrapperParts?.before) {
                 const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-上`, 'wrapper_before');
                 newGeneratedNames.push(wrapperName);
                 const wrapperContent = [wrapperParts.before, allHeadersContent].filter(Boolean).join('\n\n').trim();
-                postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: groupPlacement });
                 blockEntries.push(applyPlacementToEntry_ACU({
                     comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                 }, groupPlacement));
@@ -103233,7 +103281,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
             else if (!useWrapperEntries && allHeadersContent) {
                 const headerName = getMergedEntryComment_ACU(`${group.entryName}-表头`, 'header');
                 newGeneratedNames.push(headerName);
-                postCreateOrderFixPlan.push({ comment: headerName, order: cursor, placement: groupPlacement });
                 blockEntries.push(applyPlacementToEntry_ACU({
                     comment: headerName, content: allHeadersContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                 }, groupPlacement));
@@ -103241,7 +103288,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
             const finalContent = buildEntryContent(group.entryName, combinedTableData, group.injectionTemplate, useWrapperEntries, '$1');
             const fullComment = getMergedEntryComment_ACU(group.entryName, 'main');
             newGeneratedNames.push(fullComment);
-            postCreateOrderFixPlan.push({ comment: fullComment, order: cursor, placement: groupPlacement });
             blockEntries.push(applyPlacementToEntry_ACU({
                 comment: fullComment, content: finalContent, keys: group.keywords, enabled: true,
                 type: group.entryType, prevent_recursion: group.preventRecursion, order: cursor++
@@ -103249,7 +103295,6 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
             if (useWrapperEntries && wrapperParts?.after) {
                 const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-下`, 'wrapper_after');
                 newGeneratedNames.push(wrapperName);
-                postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: groupPlacement });
                 blockEntries.push(applyPlacementToEntry_ACU({
                     comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                 }, groupPlacement));
@@ -103261,51 +103306,56 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
         const previousSourceRows = summaryIndexSourceRowsByScope_ACU.get(summaryIndexScope);
         const sourceRowsRemoved = !!previousSourceRows
             && [...previousSourceRows].some(rowId => !summaryIndexSourceRows.has(rowId));
-        const existingSummaryIndex = allEntries.find(entry => entry.comment === summaryIndexComment);
-        const protectSummaryIndex = !isImport && summaryVectorIndexModeEnabled && !!summaryIndexPlan
-            && existingSummaryIndex?.uid != null && !sourceRowsRemoved;
-        if (protectSummaryIndex) {
-            uidsToDelete = uidsToDelete.filter(uid => uid !== existingSummaryIndex.uid);
-            entriesToCreate.splice(entriesToCreate.indexOf(summaryIndexPlan), 1);
+        const existingByComment = new Map();
+        for (const entry of managedEntries) {
+            if (!existingByComment.has(entry.comment))
+                existingByComment.set(entry.comment, entry);
         }
-        if (uidsToDelete.length > 0) {
-            await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-            logDebug_ACU(`Deleted ${uidsToDelete.length} custom export entries (Legacy + Known).`);
+        const preservedGroupOrders = new Map();
+        const groupOrderKey = (entry) => JSON.stringify([entry.position, entry.depth, entry.order]);
+        const creates = [];
+        const updates = [];
+        for (const entry of entriesToCreate) {
+            const existing = existingByComment.get(entry.comment);
+            const isCrossfireIndex = summaryVectorIndexModeEnabled && entry === summaryIndexPlan;
+            if (!existing || (isCrossfireIndex && sourceRowsRemoved)) {
+                // 来源行真的删除时换掉交火条目，作废仍握有旧条目身份的写入。
+                const formerOrder = existing?.order == null ? NaN : Number(existing.order);
+                creates.push(Number.isFinite(formerOrder) ? { ...entry, order: formerOrder } : entry);
+                continue;
+            }
+            existingByComment.delete(entry.comment);
+            uidsToDelete.delete(existing.uid);
+            const patch = buildCustomEntryPatch_ACU(existing, entry, isCrossfireIndex);
+            if (patch)
+                updates.push(patch);
+            if (existing.order != null && Number.isFinite(Number(existing.order))) {
+                preservedGroupOrders.set(groupOrderKey(entry), Number(existing.order));
+            }
         }
-        if (protectSummaryIndex) {
-            // 只同步配置属性，不回写旧正文，避免覆盖交火在读取后产生的新结果。
-            const { content: _content, ...attributes } = summaryIndexPlan;
-            await setLorebookEntries_ACU(primaryLorebookName, [{ ...attributes, uid: existingSummaryIndex.uid }]);
-            logDebug_ACU('[CustomExport] 交火独占纪要索引正文，保留现有条目，仅同步配置属性。');
-        }
-        else if (!isImport && sourceRowsRemoved && summaryIndexPlan) {
-            logDebug_ACU('[CustomExport] 纪要来源行已删除或回溯，清理旧索引并按剩余数据创建。');
-        }
-        if (entriesToCreate.length > 0) {
-            await createLorebookEntries_ACU(primaryLorebookName, entriesToCreate);
-            logDebug_ACU(`Successfully created ${entriesToCreate.length} new custom export entries.`);
-            // [兜底] 创建完成后强制回写 order（通过 comment 找 uid）
-            if (postCreateOrderFixPlan.length > 0) {
-                try {
-                    const latest = await getLorebookEntries_ACU(primaryLorebookName);
-                    const byComment = new Map();
-                    latest.forEach((e) => { if (e?.comment)
-                        byComment.set(e.comment, e); });
-                    const updates = [];
-                    postCreateOrderFixPlan.forEach((p) => {
-                        const e = byComment.get(p.comment);
-                        if (e?.uid != null && Number.isFinite(p.order)) {
-                            const fixed = applyPlacementToEntry_ACU({ uid: e.uid, order: p.order }, p.placement || DEFAULT_ENTRY_PLACEMENT_ACU);
-                            updates.push(fixed);
-                        }
-                    });
-                    if (updates.length > 0) {
-                        await setLorebookEntries_ACU(primaryLorebookName, updates);
-                    }
-                }
-                catch (e) {
-                    logWarn_ACU('[CustomExportOrderFix] Failed to enforce grouped orders for split exports:', e);
-                }
+        if (uidsToDelete.size > 0)
+            await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
+        if (updates.length > 0)
+            await setLorebookEntries_ACU(primaryLorebookName, updates);
+        if (creates.length > 0) {
+            for (const entry of creates) {
+                entry.order = preservedGroupOrders.get(groupOrderKey(entry)) ?? entry.order;
+            }
+            await createLorebookEntries_ACU(primaryLorebookName, creates);
+            try {
+                const latest = await getLorebookEntries_ACU(primaryLorebookName);
+                const previousUids = new Set(allEntries.map(entry => entry?.uid));
+                const createdByComment = new Map(latest.filter(entry => !previousUids.has(entry?.uid)).map(entry => [entry?.comment, entry]));
+                const orderFixes = creates.flatMap(desired => {
+                    const existing = createdByComment.get(desired.comment);
+                    return existing?.uid != null && Number(existing.order) !== desired.order
+                        ? [{ uid: existing.uid, order: desired.order }] : [];
+                });
+                if (orderFixes.length > 0)
+                    await setLorebookEntries_ACU(primaryLorebookName, orderFixes);
+            }
+            catch (error) {
+                logWarn_ACU('[CustomExportOrderFix] Failed to enforce new entry orders:', error);
             }
         }
         // [新增] 更新并保存 knownCustomEntryNames（外部导入模式不写入，避免绑定第三方世界书）
@@ -103318,10 +103368,7 @@ async function updateCustomTableExports_ACU(mergedData, isImport = false, target
                 summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
                 latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
             }
-            settings_ACU.knownCustomEntryNames = [...knownNames, ...newGeneratedNames];
-            settings_ACU.knownCustomEntryNames = [...new Set(settings_ACU.knownCustomEntryNames)];
-            saveSettings_ACU();
-            logDebug_ACU(`Updated knownCustomEntryNames. Count: ${settings_ACU.knownCustomEntryNames.length}`);
+            saveKnownCustomEntryNames_ACU([...new Set([...otherScopeNames, ...newGeneratedNames])]);
         }
     }
     catch (error) {
@@ -105503,7 +105550,6 @@ function hasRuntimeTableData_ACU() {
  * service/runtime/state-manager.ts — 业务运行态 + 门控逻辑（settings、generationGate 等）
  *
  * 宿主 API 引用在 shared/host-api.ts，消费方直接从那里导入。
- * （旧弹窗的 jQuery 元素引用 presentation/state/ui-refs.ts 已随旧弹窗删除，R9-11。）
  */
 // ═══ 业务状态 + 门控逻辑（保留在本文件） ═══
 const NEW_MESSAGE_DEBOUNCE_DELAY_ACU = 500;
@@ -106019,7 +106065,7 @@ let chatMutationDebounceTimer_ACU = null;
 let currentAbortController_ACU = null;
 let activeAbortControllers_ACU = new Set();
 let manualExtraHint_ACU = '';
-/** R10A-19：剧情推进登记的请求；终止填表时不应连带中止它们。 */
+/** 剧情推进登记的请求；终止填表时不应连带中止它们。 */
 const plotOwnedAbortControllers_ACU = new WeakSet();
 function trackAbortController_ACU(controller, owner) {
     if (!controller)
@@ -106127,7 +106173,7 @@ function requestTableFillStop_ACU() {
     _set_wasStoppedByUser_ACU(true);
     if (isAutoUpdatingCard_ACU)
         tableFillStopLatched_ACU = true;
-    // R10A-19：只终止填表请求，不连带中止正在进行的剧情推进规划
+    // 只终止填表请求，不连带中止正在进行的剧情推进规划
     abortAllActiveRequests_ACU({ keepPlot: true });
     // 兜底：请求不响应中止时，过一段时间仍是同一轮就强制放开，避免填表永久锁死直到刷新页面
     const runSeqAtStop = fillRunSeq_ACU;
@@ -106669,15 +106715,15 @@ function isSettingsStorageReadyForSave_ACU() {
 }
 const _set_settingsStorageReadyForSave_ACU = (val) => {
     settingsStorageReadyForSave_ACU = val;
-    // [M5] 存储就绪翻转点：补存此前被门控拒绝的挂起保存，避免静默丢失
+    // 存储就绪翻转点：补存此前被门控拒绝的挂起保存，避免静默丢失
     if (val)
         flushPendingSaveAfterStorageReady_ACU();
 };
 let settingsReloadAfterIdbScheduled_ACU = false;
-// [M5] 门控拒绝期间的挂起保存标志：settings_loading 拒绝不再静默丢弃，
+// 门控拒绝期间的挂起保存标志：settings_loading 拒绝不再静默丢弃，
 // 就绪翻转为 true 时（loadSettings 内两处 + 导出 setter）触发一次补存。
 let pendingSaveAfterStorageReady_ACU = false;
-/** [M5] 存储就绪后补存一次挂起保存；失败仅告警，不无限重试 */
+/** 存储就绪后补存一次挂起保存；失败仅告警，不无限重试 */
 function flushPendingSaveAfterStorageReady_ACU() {
     if (!pendingSaveAfterStorageReady_ACU || !settingsStorageReadyForSave_ACU)
         return;
@@ -106999,7 +107045,7 @@ function syncPlotWorldbookSelectionToCharacterStore_ACU() {
 const _reset_projectedPlotWorldbookScopeKey_ACU = () => { projectedPlotWorldbookScopeKey_ACU = ''; };
 function saveSettings_ACU() {
     if (!settingsStorageReadyForSave_ACU) {
-        // [M5] 记录挂起保存：存储就绪翻转点会补存一次，避免门控拒绝导致静默丢失。
+        // 记录挂起保存：存储就绪翻转点会补存一次，避免门控拒绝导致静默丢失。
         // fire-and-forget 调用方无需感知；重试仍失败时由常规保存路径兜底。
         pendingSaveAfterStorageReady_ACU = true;
         if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU) {
@@ -107184,7 +107230,7 @@ function loadSettings_ACU() {
                 settings_ACU.plotSettings.lastUsedPresetName = '';
             }
             // 条件模板恒开启（界面已无开关）：旧设置里的 false 在加载时归一，
-            // 不再由总览页每次刷新时隐式改写并保存（R10A-23）。
+            // 不再由总览页每次刷新时隐式改写并保存。
             if (!settings_ACU.promptTemplateSettings || typeof settings_ACU.promptTemplateSettings !== 'object' || Array.isArray(settings_ACU.promptTemplateSettings)) {
                 settings_ACU.promptTemplateSettings = {};
             }
@@ -107240,7 +107286,7 @@ function loadSettings_ACU() {
     }
     catch (error) {
         logError_ACU('Failed to load or parse settings, using defaults:', error);
-        // [H1] 加载处理异常同样视为不可信读取：先把存储中的原始串备份到旁路键再降级默认配置，
+        // 加载处理异常同样视为不可信读取：先把存储中的原始串备份到旁路键再降级默认配置，
         // 防止下方 shouldPersist=true 的默认值补齐覆盖写回同一分桶键导致真实配置永久丢失。
         try {
             backupProfileSettingsRawBeforeDegradation_ACU?.(activeCode, 'load_exception');
@@ -107277,7 +107323,7 @@ function loadSettings_ACU() {
         logDebug_ACU('[正文替换] 默认提示词已更新：去掉末尾的审核要求段');
     }
     settingsStorageReadyForSave_ACU = true;
-    // [M5] 就绪翻转点：补存门控拒绝期间登记的挂起保存
+    // 就绪翻转点：补存门控拒绝期间登记的挂起保存
     flushPendingSaveAfterStorageReady_ACU();
     // [交火模式配置] 权威配置存放在 globalMeta.vectorMemoryConfigGlobal（跨 profile 全局）。
     // settings_ACU.vectorMemoryConfig 只保留为运行时投影，兼容旧调用方。
@@ -107437,7 +107483,7 @@ function loadSettings_ACU() {
     }
     settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
     settingsStorageReadyForSave_ACU = true;
-    // [M5] 就绪翻转点：补存门控拒绝期间登记的挂起保存（若前一个翻转点已消费则为空操作）
+    // 就绪翻转点：补存门控拒绝期间登记的挂起保存（若前一个翻转点已消费则为空操作）
     flushPendingSaveAfterStorageReady_ACU();
     refreshDefaultTableTemplateOnce_ACU(activeCode);
     forceDefaultTableFillPromptsOnce_ACU();
@@ -107855,9 +107901,6 @@ function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurrentIsolati
         presetName: getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false }),
     };
 }
-// switchIsolationProfile_ACU（切换隔离 Profile 的业务编排）已删除：隔离码切换 UI 已从
-// useDataManagement 移除，全库无任何调用方（G11 跨组线索 1 坐实的死代码）。
-// 隔离标识保留名守卫（isReservedIsolationCode_ACU）仍保留在 shared/data-constants.ts。
 // [从 data/repositories/template-preset-repo.ts 移入] 修改当前模板预设名 + 可选持久化
 function persistCurrentTemplatePresetName_ACU(settingsObj, presetName, { save = true } = {}) {
     if (!settingsObj || typeof settingsObj !== 'object')
@@ -107993,7 +108036,7 @@ function applyCombinedSettingsImport_ACU(combinedData) {
         settings_ACU.mergeStartIndex = combinedData.mergeStartIndex || 1;
         settings_ACU.mergeEndIndex = combinedData.mergeEndIndex || null;
         modifiedFields.push('mergeTargetCount', 'mergeBatchSize', 'mergeStartIndex', 'mergeEndIndex');
-        // 自动合并设置：自动合并功能已停用并移除触发链（R8-03），开关恒为关；阈值类字段照常导入以便往返导出。
+        // 自动合并设置：自动合并功能已停用并移除触发链，开关恒为关；阈值类字段照常导入以便往返导出。
         settings_ACU.autoMergeEnabled = false;
         settings_ACU.autoMergeThreshold = combinedData.autoMergeThreshold || 20;
         settings_ACU.autoMergeReserve = combinedData.autoMergeReserve || 0;
@@ -108041,7 +108084,7 @@ function formatPostCommitWarnings_ACU(warnings) {
  *
  * 职责：清除当前聊天在数据库中的全部本地持久化痕迹（消息字段、chatMetadata
  * scope/Guide 容器、旧版表头清单镜像）。成功后运行时回落为当前全局模板的
- * header-only 空结构（S1-1：pristine 语义——重建的是空结构不是旧数据，
+ * header-only 空结构（pristine 语义——重建的是空结构不是旧数据，
  * 不写任何 checkpoint/frame/锚点，首次填表提交才建回放根），避免清空后
  * UI 显示"无可用表格"且填表判定失效。
  *
@@ -108329,7 +108372,7 @@ function isImportProtectedComment_ACU$1(comment, importPrefix) {
  * init/boundary frame；保留 qrf_plot* 与受 import stable prefix 保护的条目。
  */
 /**
- * purge 成功后的回落：runtime 从当前全局模板重建 header-only 空结构（S1-1）。
+ * purge 成功后的回落：runtime 从当前全局模板重建 header-only 空结构。
  *
  * - 必须在 purge 独占事务之外执行：loadOrCreate/reloadStorageProvider 链路
  *   自带事务与 Guide 保存，事务内调用会嵌套死锁。
@@ -108348,7 +108391,7 @@ async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU() {
             return [`硬清空已完成，但回落全局模板空结构失败：${loadResult.error || '模板初始化未完成'}。`];
         }
         logDebug_ACU('[硬清空] 运行时已回落为当前全局模板的 header-only 空结构（pristine）。');
-        // S1-2：回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。
+        // 回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。
         notifyTemplateRuntimeCommitted_ACU();
         return [];
     }
@@ -108847,7 +108890,7 @@ async function flushRuntimeOnlyPendingBeforeCommit_ACU(options) {
     }
 }
 /**
- * 提交失败后的运行时收敛（R2A-04）：整体重载会从聊天重放，把只存在于运行时、尚未写回聊天的
+ * 提交失败后的运行时收敛：整体重载会从聊天重放，把只存在于运行时、尚未写回聊天的
  * 脚本写入（runtime-only 登记）一起冲掉。有这类登记时改为用本次提交前的快照恢复运行时——
  * 这份快照恰好是「撤销本次提交、保留未落盘写入」的状态。恢复不了（无快照、换了聊天、重建失败）
  * 才退回整体重载。
@@ -108907,7 +108950,7 @@ function assertExpectedCommitScope_ACU(options, phase, targetMessageIndex = opti
 }
 async function runTableUpdateCommit_ACU(options, apply) {
     // 调用方没给聊天身份（外部 SQL / CRUD 等）时按提交开始那一刻的聊天钉住：后面每道 scope 复检
-    // 都拿它比对，迁移、等锁等 await 期间切了聊天就拒绝，而不是把旧聊天算出的结果写进新聊天（D05-05）。
+    // 都拿它比对，迁移、等锁等 await 期间切了聊天就拒绝，而不是把旧聊天算出的结果写进新聊天。
     options = { ...options, ...resolveCommitScope_ACU(options) };
     let requiresRuntimeReload = false;
     let preApplySnapshotForRollback = null;
@@ -109039,6 +109082,7 @@ async function runTableUpdateCommit_ACU(options, apply) {
                             forceCheckpoint: persistOptions.forceCheckpoint,
                             checkpointReason: persistOptions.checkpointReason,
                             manualRefillProgress: persistOptions.manualRefillProgress ?? options.manualRefillProgress,
+                            ...(options.manualRefillSession ? { manualRefillSession: options.manualRefillSession } : {}),
                             replaceExistingIncremental: persistOptions.replaceExistingIncremental ?? options.replaceExistingIncremental,
                             strictSave: persistOptions.strictSave ?? options.strictSave,
                             manualCatchUpRunId: options.manualCatchUpRunId,
@@ -109055,7 +109099,7 @@ async function runTableUpdateCommit_ACU(options, apply) {
                         }
                         if (!commitScopeIsCurrent_ACU(options)) {
                             // 结果已落进原聊天；存盘等待期间切了聊天，运行时已归新聊天：不写回、不报成功，
-                            // 免得上层拿这份旧表刷新新聊天的运行时和世界书（D05-06 / D06-02）。回到原聊天会按文件重建。
+                            // 免得上层拿这份旧表刷新新聊天的运行时和世界书。回到原聊天会按文件重建。
                             const message = `[TableUpdateCommit] ${options.reason}: 已写进原聊天，但存盘期间切换了聊天，没有带进当前聊天的表格。`;
                             logWarn_ACU(message);
                             return { success: false, error: message, errorCategory: 'precondition' };
@@ -109154,7 +109198,7 @@ async function runSqliteRuntimeMutationCommit_ACU(options) {
 }
 
 /**
- * 正文写回目标的身份快照（R9-01）。
+ * 正文写回目标的身份快照。
  *
  * 正文优化要等 AI 十几秒到一分钟；这期间用户可以滑动（同一楼对象换成新 swipe 的正文）、
  * 删楼（下标 n 变成另一条消息）或切聊天（下标 n 是另一个聊天的楼）。按下标写回会写错楼
@@ -109237,7 +109281,7 @@ async function mapWithBoundedConcurrency_ACU(items, limit, task) {
  * 纯 I/O：resolver(楼层 < anchor) → 合并 pack + 新 manifest → 写 checkpoint@anchor →
  * 删除旧 checkpoint 与 anchor 前 delta。零 embedding。上传失败抛错，由 compaction 回滚消息字段。
  *
- * 镜像本身不可用（head 非 ok、pack/chunk 读不到）时不抛错（R5-05）：派生索引坏了不能挡住主数据
+ * 镜像本身不可用（head 非 ok、pack/chunk 读不到）时不抛错：派生索引坏了不能挡住主数据
  * 的 checkpoint 滚动。此时剥掉当前隔离槽的全部镜像 frame，下一次 flush 走 no_mirror → initial 重建。
  */
 function findSummarySheetKeyInCheckpoint_ACU(data) {
@@ -109717,7 +109761,7 @@ function resolveRetainedCheckpointBoundary_ACU(chat, retainCount) {
     };
 }
 /**
- * periodic 前滚步长（S3-2）：根滚动到尾部缓冲线后，每再累积这么多 AI 楼层就触发下一次前滚。
+ * periodic 前滚步长：根滚动到尾部缓冲线后，每再累积这么多 AI 楼层就触发下一次前滚。
  * 与 cleanup compaction 的缓冲节流（RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS_ACU）保持同一节奏。
  */
 const PERIODIC_V2_FULL_CHECKPOINT_ROLL_STEP_AI_LAYERS_ACU = 20;
@@ -110043,7 +110087,7 @@ function shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU() {
             return true;
         }
     }
-    // S3-2：cleanup 边界不滚动时，检查 periodic 前滚是否到期（含 retain=0 清理禁用场景）。
+    // cleanup 边界不滚动时，检查 periodic 前滚是否到期（含 retain=0 清理禁用场景）。
     const periodicBoundary = resolvePeriodicCheckpointBoundary_ACU(chat, retainCount);
     return periodicBoundary.shouldRotateCheckpoint && periodicBoundary.anchorIndex !== undefined;
 }
@@ -110228,7 +110272,7 @@ assertChatUnchanged) {
         // 下面规范化楼层容器也算写楼层
         assertChatUnchanged();
         const anchorMsg = chat[boundaryAnchorIndex];
-        // G05-01：遗留字符串形态容器不得未经解析就置空——那会把该楼全部隔离标签槽的数据
+        // 遗留字符串形态容器不得未经解析就置空——那会把该楼全部隔离标签槽的数据
         // 静默删掉并随 strict save 落盘。统一走 repo 层规范化：先解析保留其他标签槽，按对象形态写回。
         const anchorContainer = ensureWritableIsolatedDataContainer_ACU(anchorMsg);
         const existingTagData = anchorContainer[isolationKey];
@@ -110302,7 +110346,7 @@ assertChatUnchanged) {
         if (transitionRef || replay.requiresCheckpointConvergence || replay.compatibilityRepairs?.length) {
             const candidateChat = structuredClone(chat);
             const candidateAnchor = candidateChat[boundaryAnchorIndex];
-            // G14-08：候选楼的容器可能仍是遗留字符串形态——裸展开会产出字符下标垃圾键
+            // 候选楼的容器可能仍是遗留字符串形态——裸展开会产出字符下标垃圾键
             // （{0:'{',1:'"',…}）并丢失其他标签槽，先经 repo 层规范化为对象容器再展开。
             const candidateContainer = ensureWritableIsolatedDataContainer_ACU(candidateAnchor);
             const candidateExistingTagData = candidateContainer[isolationKey];
@@ -110387,7 +110431,7 @@ async function replaceChatMessage_ACU(messageIndex, newContent, options = {}) {
             logError_ACU('[正文优化] 消息不存在, chat存在=', !!chat, 'messageIndex=', messageIndex);
             throw new Error('消息不存在');
         }
-        // R9-01：调用方传入读取正文时的快照；楼层被滑动/删除/修改或聊天已切换时拒绝按下标写回。
+        // 调用方传入读取正文时的快照；楼层被滑动/删除/修改或聊天已切换时拒绝按下标写回。
         // 例外：期间只是被追加了尾巴（MVU 额外模型解析拼上的变量块），写回优化结果并原样接上尾巴。
         if (options.expected !== undefined && !isChatMessageWriteTargetCurrent_ACU(options.expected)) {
             const appendedTail = findAppendedTailSinceCapture_ACU(options.expected);
@@ -110606,7 +110650,7 @@ async function purgeOldLayerDataCore_ACU() {
         purgedVectorManifestCount += collectVectorIndexGcScopesFromMessage_ACU(msg, vectorGcScopes);
         let modified = false;
         // 顶层旧版载荷与 Identity 只属于其 Identity 对应的隔离域；上面的孤儿检查只覆盖当前标识，
-        // 其他标识的旧版数据没有经过检查，清理时原样保留，不得静默删除（R3-05）。
+        // 其他标识的旧版数据没有经过检查，清理时原样保留，不得静默删除。
         const ownsLegacy = isLegacyMatchForIsolation_ACU(msg, {
             enabled: !!settings_ACU.dataIsolationEnabled,
             code: settings_ACU.dataIsolationCode || '',
@@ -110869,7 +110913,7 @@ function isSafeHeaderOnlyResetCheckpoint_ACU(frame) {
  *
  * 判定标准直接复用 persist 层的 frameHasSuffixReplayArtifact_ACU，不在本文件另写
  * 一份：两层若各自实现，会漂移出「persist 认为该 root 可降级、本 preflight 认为
- * blocked」的夹缝，正是本次要修的 F7 同类问题。
+ * blocked」的分歧。
  *
  * 与旧实现的差异：旧版把「随根写入、无 timeline 的 per-sheet checkpoint」和
  * 「自有 full checkpoint 下的 headRevision」也算作 artifact。这会让一个仅含
@@ -111245,7 +111289,7 @@ async function deleteLocalDataInChatCoreInner_ACU(mode = 'current', startFloor =
     }
     if (deletedCount > 0) {
         // 有外置向量文件待删时必须严格保存：非严格保存在宿主 saveChat 缺失时只告警就返回，
-        // 引用没落盘文件却被删（R3-11）。
+        // 引用没落盘文件却被删。
         if (vectorManifestsToDeleteAfterCommit.length > 0)
             await saveChatToHostStrict_ACU();
         else
@@ -111335,7 +111379,7 @@ function isEmptyStorageFrameV2_ACU(frame) {
 }
 /**
  * 按表删除选中全部表并覆盖根楼层后，当前隔离键会只剩没有根的空 V2 信封：存储策略仍判为 v2，
- * 却没有任何整库根，此后一切填表写入都被隐式迁移守卫拒绝（R3-07）。
+ * 却没有任何整库根，此后一切填表写入都被隐式迁移守卫拒绝。
  * 仅当已无整库根、且剩余帧全部为空信封时，把空信封一并移除，回到「从未填表」状态（与整楼删除同口径）。
  * 帧里还有日志/分表快照时不动——那不是本函数能安全判定的状态。
  */
@@ -111470,7 +111514,7 @@ async function overrideLatestLayerWithTemplateCore_ACU(templateData) {
         logWarn_ACU(`[模板覆盖] 公共提交失败：${commitResult.error || 'unknown error'}`);
         return 0;
     }
-    // R9-02：sheet_replace 只更新回放帧与 canonical 视图，SQLite 内存库仍持有旧行；
+    // sheet_replace 只更新回放帧与 canonical 视图，SQLite 内存库仍持有旧行；
     // 不重建的话，下一次写入的全量导出会让被清空的行复活，runtime 与回放的 row_id 也会错位。
     if (isSqliteMode()) {
         try {
@@ -111541,7 +111585,7 @@ function resolveManualRefillReplayAnchor_ACU(chat, isolationKey, targetMessageIn
         const frame = getV2FrameForIsolation_ACU(message, isolationKey);
         if (!frame)
             continue;
-        if (earliestV2FrameIndex < 0)
+        if (earliestV2FrameIndex < 0 && !isEmptyV2StorageFrameShell_ACU(frame))
             earliestV2FrameIndex = index;
         if (frame.checkpoint?.kind === 'full')
             fullCheckpointIndices.push(index);
@@ -111735,14 +111779,14 @@ async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(options) {
         }
         const snapshotIndices = [...new Set([rootMessageIndex, completedMessageIndex])];
         // 回放校验要等一下：期间删楼或切聊天（宿主复用同一个 chat 数组）会让下标错位，
-        // 写回前按消息对象核对，复原也跟着消息对象走（D03-04 / D07-03）。
+        // 写回前按消息对象核对，复原也跟着消息对象走。
         const chatUnchanged = captureChatPositions_ACU(chat);
         const snapshots = new Map(snapshotIndices.map(idx => [chat[idx], messageFieldSnapshot_ACU(chat[idx])]));
         try {
             const candidateChat = cloneCandidateChat_ACU(chat);
             const createdAt = Date.now();
             const rootMessage = candidateChat[rootMessageIndex];
-            // G05-01：遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
+            // 遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
             const rootContainer = ensureWritableIsolatedDataContainer_ACU(rootMessage);
             const rootTagData = rootContainer[options.isolationKey];
             const rootFrame = isV2TagData_ACU(rootTagData)
@@ -111774,7 +111818,7 @@ async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(options) {
                 rootFrame.checkpoint = checkpointBuild.checkpoint;
             }
             const finalMessage = candidateChat[completedMessageIndex];
-            // G05-01：同上，字符串形态容器先解析再写，统一按对象形态回写。
+            // 同上，字符串形态容器先解析再写，统一按对象形态回写。
             const finalContainer = ensureWritableIsolatedDataContainer_ACU(finalMessage);
             const finalTagData = finalContainer[options.isolationKey];
             const finalFrame = isV2TagData_ACU(finalTagData)
@@ -111803,6 +111847,9 @@ async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(options) {
                 };
             }
             finalFrame.perSheetCheckpoints = perSheetCheckpoints;
+            if (options.manualRefillSession) {
+                finalContainer[options.isolationKey].manualRefillSessionV1 = options.manualRefillSession;
+            }
             writeMessageIdentity_ACU(rootMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
             writeMessageIdentity_ACU(finalMessage, { enabled: settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode });
             const replayed = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, options.isolationKey, {
@@ -111819,8 +111866,8 @@ async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(options) {
                     throw new Error(`手动重填最终快照提交失败：候选回放后的目标表 ${sheetKey} 与最终快照不一致。`);
                 }
             }
-            if (!chatUnchanged()) {
-                throw new Error('手动重填最终快照提交失败：提交期间聊天被改动（删楼或切换聊天），已放弃写入。');
+            if (!chatUnchanged() || (options.manualRefillSession && getManualRefillChatFingerprint_ACU(chat, options.manualRefillSession.rangeEnd) !== options.manualRefillSession.chatFingerprint)) {
+                throw new Error('手动重填最终快照提交失败：提交期间聊天被改动，已放弃写入。');
             }
             snapshotIndices.forEach(index => applyCandidateMessageFields_ACU(chat[index], candidateChat[index]));
             await saveChatToHostStrict_ACU();
@@ -111920,7 +111967,7 @@ async function establishManualRefillTemplateRoot_ACU(options) {
     try {
         const candidateChat = cloneCandidateChat_ACU(chat);
         const rootMessage = candidateChat[rootMessageIndex];
-        // G05-01：遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
+        // 遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
         const rootContainer = ensureWritableIsolatedDataContainer_ACU(rootMessage);
         const rootTagData = rootContainer[isolationKey];
         const rootFrame = isV2TagData_ACU(rootTagData)
@@ -111942,7 +111989,7 @@ async function establishManualRefillTemplateRoot_ACU(options) {
         return { success: true, changed: true, targetMessageIndex: rootMessageIndex };
     }
     catch (error) {
-        // 按消息对象复原：strict save 期间删楼时下标已错位（D07-03）。
+        // 按消息对象复原：strict save 期间删楼时下标已错位。
         restoreMessageFieldSnapshot_ACU(rootMessageBefore, rootSnapshot);
         const failureError = error?.message || String(error || '手动重填临时根建立异常。');
         logError_ACU('[手动重填临时根] 建立 strict save 失败，已原位恢复聊天内存状态:', error);
@@ -111963,7 +112010,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, t
     const clearsSummaryOrOutline = tableListContainsSummaryOrOutline_ACU(targetAliases.sheetKeys);
     let clearedCount = 0;
     const normalizedIndices = targetMessageIndices.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < chat.length);
-    // 快照跟着消息对象走：strict save 期间删楼会让下标错位，按下标复原会把快照写到挪上来的另一楼（D07-03）。
+    // 快照跟着消息对象走：strict save 期间删楼会让下标错位，按下标复原会把快照写到挪上来的另一楼。
     const originalMessages = new Map(normalizedIndices.map(idx => [idx, chat[idx]]));
     const snapshots = new Map();
     const fingerprints = new Map();
@@ -111996,7 +112043,17 @@ async function clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, t
                 logDebug_ACU(`[手动重填预清理] 已清理消息索引 ${idx} 上选中表的范围内旧数据 (标签: ${isolationKey || '无'})`);
             }
         }
-        if (clearedCount > 0) {
+        const session = options.manualRefillSession;
+        if (session) {
+            const end = session.rangeEnd;
+            if (session.chatKey !== chatKey || session.isolationKey !== isolationKey || !normalizedIndices.includes(end)
+                || getManualRefillChatFingerprint_ACU(chat, end) !== session.chatFingerprint) {
+                throw new Error('聊天内容已变化，已取消本次重填。');
+            }
+            const container = ensureWritableIsolatedDataContainer_ACU(candidateChat[end]);
+            container[isolationKey] = { ...container[isolationKey], manualRefillSessionV1: session };
+        }
+        if (clearedCount > 0 || session) {
             // candidate 改动 apply 到 live 后 strict save；失败时原位回滚并抛错，
             // 由调用方（orchestrator）把清理视为失败处理（保留删除语义，不恢复已删数据）。
             normalizedIndices.forEach(idx => applyCandidateMessageFields_ACU(chat[idx], candidateChat[idx]));
@@ -112094,7 +112151,7 @@ async function rollbackManualRefillRangeSnapshotAtomic_ACU(handle) {
         try {
             await saveChatToHostStrict_ACU();
             logDebug_ACU(`[手动重填回滚] 已按清理前快照恢复 ${restoredCount} 条消息的选中表数据并严格保存。`);
-            // 回滚后复核单根不变量：任何遗留的临时根都必须如实报失败，不得谎报成功（R3-06）。
+            // 回滚后复核单根不变量：任何遗留的临时根都必须如实报失败，不得谎报成功。
             const rootProblem = assertSingleActiveFullCheckpointV2_ACU(chat, getCurrentIsolationKey_ACU(), 'rollbackManualRefillRangeSnapshotAtomic');
             if (rootProblem && allRestored) {
                 return { success: false, restoredCount, skippedIndexes, error: `回滚后整库根状态异常：${rootProblem}` };
@@ -113011,7 +113068,7 @@ function renderOptimizationReviewDialog_ACU(dialog) {
 function getTargetDoc() {
     return (topLevelWindow_ACU || window).document;
 }
-/** 当前确认框的 resolve：被新弹框顶掉时以「取消」结束，避免旧的 await 永久挂起（R9-13）。 */
+/** 当前确认框的 resolve：被新弹框顶掉时以「取消」结束，避免旧的 await 永久挂起。 */
 let pendingConfirmResolve_ACU = null;
 /**
  * 弹出自定义确认框，返回 Promise<boolean>。
@@ -113086,7 +113143,7 @@ function removeExistingConfirm() {
 }
 
 /**
- * 危险操作的「所属聊天」快照（R10A-01 / R10A-03 / R10A-04）。
+ * 危险操作的「所属聊天」快照。
  * 页面在弹确认框之前拍下快照，确认后执行前核对：聊天已经切换就不执行。
  * 确认框里写的范围、目标都是针对弹出时那个聊天的，不能落到用户没确认过的聊天上。
  */
@@ -113114,7 +113171,6 @@ function isChatActionScopeCurrent_ACU(scope) {
 // ─── jQuery 引入（唯一入口）─────────────────────────────
 
 // status-display.ts — 手动更新的交火索引提示 + 填表停止按钮绑定
-// （旧弹窗的「立即手动更新」按钮已不存在，按钮状态同步随旧弹窗一并删除，R9-11）
 function shouldShowVectorMemoryManualUpdateWarning_ACU() {
     try {
         return getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled === true;
@@ -113123,7 +113179,6 @@ function shouldShowVectorMemoryManualUpdateWarning_ACU() {
         return false;
     }
 }
-// [T173] 填表停止按钮绑定
 function bindTableFillStopButton_ACU(buttonId, onStop) {
     const $stopButton = jQuery_API_ACU(`#${buttonId}`);
     if ($stopButton.length) {
@@ -113152,7 +113207,7 @@ function bindTableFillStopButton_ACU(buttonId, onStop) {
 const FRONTEND_READBACK_WAIT_MS_ACU = 800;
 async function refreshMergedDataAndNotifyWithUI_ACU({ skipNotify = false, notifyMeta, skipReadbackWait = false } = {}) {
     const result = await refreshMergedDataAndNotify_ACU();
-    // 1. 通知前端 (iframe context)；notifyMeta.persisted=false 表示本次更新未写入聊天持久化（S2-1）
+    // 1. 通知前端 (iframe context)；notifyMeta.persisted=false 表示本次更新未写入聊天持久化
     let didNotifyFrontend = false;
     try {
         if (!skipNotify && topLevelWindow_ACU.AutoCardUpdaterAPI) {
@@ -113193,7 +113248,7 @@ async function refreshMergedDataAndNotifyWithUI_ACU({ skipNotify = false, notify
     return result;
 }
 /**
- * 预设切换后刷新已打开的 V2 数据库编辑器（旧弹窗的预设下拉与状态卡片已随旧弹窗删除，R9-11）。
+ * 预设切换后刷新已打开的 V2 数据库编辑器（旧弹窗的预设下拉与状态卡片已随旧弹窗删除）。
  */
 function refreshPresetUIAfterSwitch_ACU() {
     try {
@@ -113720,7 +113775,7 @@ function collectV2SchemaBoundaryIndices_ACU(chat, isolationKey) {
         .map(([index, kind]) => ({ index, kind }));
 }
 /**
- * P3: split a message-index batch at both the formal full checkpoint root and any
+ * split a message-index batch at both the formal full checkpoint root and any
  * schema timeline boundary. The legacy splitMessageIndicesAtBoundary_ACU is kept
  * for callers that do not yet supply schema boundaries; this function is the
  * boundary-aware variant used by catch-up planning.
@@ -113778,7 +113833,7 @@ function splitMessageIndicesAtSchemaBoundaries_ACU(messageIndices, originalFullI
                 mergeBaseMax = Math.max(mergeBaseMax, originalFullIndex);
             }
             const boundaryKind = normalizedBoundaries.find(boundary => boundary.index === cut)?.kind;
-            // P3: schema timeline 的生效帧本身就是该段的结构源（introduction/rebase/reveal/hide
+            // schema timeline 的生效帧本身就是该段的结构源（introduction/rebase/reveal/hide
             // 均在对应楼层的 afterSeq 后改写 active state）。若填充段从边界帧开始，基底必须回放到
             // 该帧，才能带出当时结构，而不是用边界前的旧结构生成增量。
             if (boundaryKind && first === cut) {
@@ -114064,6 +114119,15 @@ async function commitStagedSheetsAtFullBoundaryAtomic_ACU(runId, options) {
                 const previousIsolatedField = liveRootMessage.TavernDB_ACU_IsolatedData;
                 const hadIdentityField = Object.prototype.hasOwnProperty.call(liveRootMessage, 'TavernDB_ACU_Identity');
                 const previousIdentityField = liveRootMessage.TavernDB_ACU_Identity;
+                const session = options.manualRefillSession;
+                if (session) {
+                    if (getManualRefillChatFingerprint_ACU(chat, session.rangeEnd) !== session.chatFingerprint) {
+                        throw new Error('跨存档点重填期间聊天内容已变化。');
+                    }
+                    originalTagData.manualRefillSessionV1 = {
+                        ...session, dataFingerprint: getManualRefillDataFingerprint_ACU(candidateHeadData, session.sheetKeys),
+                    };
+                }
                 try {
                     liveRootMessage.TavernDB_ACU_IsolatedData = {
                         ...(readIsolatedDataContainer_ACU(liveRootMessage) || {}),
@@ -114669,7 +114733,7 @@ function createPlan_ACU(plan) {
         // 同 scope 旧计划：直接替换（原有语义）。
         // 跨 scope（chat 引用或 chatKey 与当前不符）的旧计划：无条件淘汰。被放弃的诊断计划
         // 持有整个 chat 数组的强引用与 candidateData 全量克隆，跨聊天来回诊断会累积占用内存
-        // 且永不清理（计划本就要求同 scope 才能提交，跨聊天保留无用途）。G04-05。
+        // 且永不清理（计划本就要求同 scope 才能提交，跨聊天保留无用途）。
         if (hasSamePlanScope_ACU(existingPlan, next)
             || existingPlan.chat !== next.chat
             || existingPlan.chatKey !== next.chatKey) {
@@ -115499,10 +115563,8 @@ function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices, targe
     });
 }
 function collectManualRefillExcludedSummaryRowIds_ACU(cleanups) {
-    // 已知边界（改造前既有行为，本批未动）：排除集在这里被扁平成「按 rowId 全局匹配」的一个数组，
-    // 而快照只服务 cleanups[0] 那张表的镜像 ⇒ 多纪要表场景下，另一张表「定向枚举」出的 rowId 仍可能
-    // 命中这张表镜像里的同号活行。整表行号已被上游闸门挡在门外（见 collectManualRefillSummaryVectorCleanup_ACU），
-    // 枚举集这条路径要彻底修需把排除集改成按表传递（要动镜像选择 API），留待专门批次。
+    // 排除行按 rowId 合并，镜像快照只使用第一张纪要表。
+    // 若两张纪要表有相同 rowId，另一张表的排除项也会匹配当前镜像。
     return [...new Set(cleanups.flatMap((cleanup) => cleanup.removedRowIds.map((rowId) => String(rowId || '').trim()).filter(Boolean)))].sort();
 }
 async function snapshotManualRefillSummaryVectors_ACU(cleanups) {
@@ -115600,7 +115662,7 @@ async function refreshCommittedWorldbook_ACU(tableData) {
  * 再把候选 replay 验证过的 head 快照发布到 runtime，最后释放 detached staging 会话。
  * 汇合失败同样要释放会话（detached SQLite 不能泄漏），只是不发布 runtime。
  */
-async function settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex, session) {
+async function settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex, session, manualRefillSession) {
     const before = currentJsonTableData_ACU;
     const commitResult = await commitStagedSheetsAtFullBoundaryAtomic_ACU(stagingRun.runId, {
         chatKey: stagingRun.chatKey,
@@ -115610,6 +115672,7 @@ async function settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex,
         templateFingerprint: stagingRun.templateFingerprint,
         stagedSnapshot: stagingRun.overlay.sheets,
         targetSheetKeys: stagingRun.targetSheetKeys,
+        ...(manualRefillSession ? { manualRefillSession } : {}),
     });
     if (commitResult.ok === false) {
         await session?.discard();
@@ -115628,8 +115691,8 @@ async function settleStagedBoundaryAndPublish_ACU(stagingRun, originalFullIndex,
         notifyTableFillCommitted_ACU({ before, after: currentJsonTableData_ACU, sheetKeys: stagingRun.targetSheetKeys });
     }
     await session?.discard();
-    if (!published.ok)
-        return published;
+    if (published.ok === false)
+        return { ...published, committed: true };
     return { ok: true };
 }
 function buildTemplateScopeFromData_ACU(data) {
@@ -115739,7 +115802,7 @@ class UpdateAttemptError_ACU extends Error {
 }
 /**
  * 填表重试反馈脱敏 + 限长。
- * G02-02 收敛：密钥形态（Authorization 头、Bearer/Basic 长令牌、api_key=/cookie= 等
+ * 密钥形态（Authorization 头、Bearer/Basic 长令牌、api_key=/cookie= 等
  * 裸键值、?key= 查询参数、裸 sk-/AIza）统一走 shared 的 maskSensitiveText_ACU——
  * 此前本函数自带一份平行清单（漏裸 sk-，?key= 只认 api_key= 变体）。
  * 这里只保留重试反馈专用处理：协议标记剥离、URL 整体抹除（比 shared 更严的口径，
@@ -116221,7 +116284,6 @@ async function loadV2ReplayMergeBase_ACU(batchNumber, options = {}, replayEviden
         // 历史修复走数据管理的显式恢复，不在写路径里隐式改历史。
         if (replayResult?.baseKind === 'compat_tolerant_replay') {
             throw new Error(`V2 replay 仅可经兼容宽容回放读出（严格回放失败：${replayResult.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能作为填表基底；`
-                // G13-02：指引与真实 UI 对齐（后台自动固化 / 历史恢复诊断入口），不再指向不存在的按钮。
                 + buildCompatReadonlyGuidance_ACU(replayResult.legacyToleranceDiagnosis));
         }
         if (hasStructuralReplayCompatibilityRepairs_ACU(replayResult?.compatibilityRepairs)) {
@@ -116251,7 +116313,7 @@ async function loadV2ReplayMergeBase_ACU(batchNumber, options = {}, replayEviden
 const EMPTY_BASE_FALLBACK_TOAST_THROTTLE_MS_ACU = 30000;
 let lastEmptyBaseFallbackToastAt_ACU = 0;
 /**
- * S2-3：有界填表在目标楼层前找不到任何可回放表格基底时，会从空指导表/模板结构起底填表。
+ * 有界填表在目标楼层前找不到任何可回放表格基底时，会从空指导表/模板结构起底填表。
  * 该退化语义上是安全的（避免把边界后的未来状态喂给本批次），但必须让用户知道
  * 「本次填表不含任何历史数据」，否则会误以为历史数据参与了填表。提示绝不抛错，且做节流去重。
  */
@@ -117016,6 +117078,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(responses, baseSnapshot, o
             trackAsUpdate: true,
             replaceExistingIncremental: options.replaceExistingIncremental,
             manualRefillProgress: options.manualRefillProgress,
+            ...(options.manualRefillSession ? { manualRefillSession: options.manualRefillSession } : {}),
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
             skipChatSave: options.isImportMode,
@@ -117038,7 +117101,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(responses, baseSnapshot, o
                 const isInfrastructureError = error instanceof SqlRuntimeSnapshotError_ACU
                     || error instanceof SqlRuntimeSchemaInvalidError_ACU
                     || error instanceof SqlRuntimeSchemaStaleError_ACU;
-                // R2A-10：优先用执行方按实际执行语句换算出的分组下标；倒推只作为兜底。
+                // 优先用执行方按实际执行语句换算出的分组下标；倒推只作为兜底。
                 const failedGroupIndex = typeof error?.failedGroupIndex === 'number' ? error.failedGroupIndex : -1;
                 const failedGroupKey = (failedGroupIndex >= 0 ? sqlResponses[failedGroupIndex]?.job?.groupKey : null)
                     || findSqlFailureGroupKey_ACU(sqlTexts, sqlResponses, rawErrorMessage);
@@ -117315,6 +117378,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(responses, baseSnapshot, o
             operations: effectiveOperations,
             replaceExistingIncremental: options.replaceExistingIncremental,
             manualRefillProgress: options.manualRefillProgress,
+            ...(options.manualRefillSession ? { manualRefillSession: options.manualRefillSession } : {}),
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
         }, () => ({
@@ -117695,7 +117759,7 @@ async function processGroupedRuntimeChunkCore_ACU(groups, mode, options = {}) {
                     performanceParentSpanId: options.performanceParentSpanId,
                 });
             }
-            // 回放根准入（Task 4）：任何写目标早于最新 full checkpoint 的 bucket 必须在
+            // 回放根准入：任何写目标早于最新 full checkpoint 的 bucket 必须在
             // AI 调用（collectGroupFillResponse_ACU → callCustomOpenAI_ACU）之前被阻止。
             // 否则 AI 先消耗 token，写入阶段才被 persist 层 fail-fast（persist.ts:1908）。
             // provisional bridge run（manual catch-up 追平）跳过此处：其写入安全由
@@ -117834,6 +117898,10 @@ async function processGroupedRuntimeChunkCore_ACU(groups, mode, options = {}) {
                             committedBucketCount,
                         }),
                     } : {}),
+                    manualRefillSession: options.buildManualRefillSession?.({
+                        saveTargetIndex: bucket.saveTargetIndex,
+                        sheetKeys: replacementSheetKeys,
+                    }),
                     syncAfterCommit: options.syncAfterCommit,
                     baseRevision,
                     chatKey: executionScope.chatKey,
@@ -117957,7 +118025,7 @@ async function executeAutoFillStagingGroups_ACU(groups, mode, options = {}) {
     const failedGroups = new Set();
     let firstError;
     let committedBucketCount = 0;
-    // G03-06：返回类型声明了 postCommitWarnings，staging 各段的结果就必须真正收集进来
+    // 返回类型声明了 postCommitWarnings，staging 各段的结果就必须真正收集进来
     // （与 processGroupedRuntimeChunkCore_ACU 同形）。当前 pre/post 段都传 syncAfterCommit:false，
     // 段级告警恒为空、行为无变化；接上之后未来打开提交后同步或新增告警来源时不再静默丢告警。
     const postCommitWarnings = [];
@@ -118043,11 +118111,11 @@ async function executeAutoFillStagingGroups_ACU(groups, mode, options = {}) {
         stagingSession = null;
         return { ok: true };
     };
-    // P3: 冻结本次 auto_fill 的 schema timeline；组内索引同时按 full 根与
+    // 冻结本次 auto_fill 的 schema timeline；组内索引同时按 full 根与
     // schema introduction/rebase/reveal/hide 边界拆段，避免跨结构切换的补写在
     // 单一批次内用错误旧结构生成增量。
     const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
-    // 三阶段（R2A-07）：先跑完所有组的边界前段（全部进 staging），再统一汇合一次，最后跑所有组的边界后段。
+    // 三阶段：先跑完所有组的边界前段（全部进 staging），再统一汇合一次，最后跑所有组的边界后段。
     // 逐组「pre → 汇合 → post」时，第一组汇合后 session 已清空，后续组的边界前结果会被静默丢弃。
     const abortedResult = () => ({ success: false, failedGroups: [...failedGroups, ...normalizedGroups.map(g => g.key)], error: '自动填表已终止。', aborted: true, committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) });
     const plannedGroups = normalizedGroups.map((group) => {
@@ -118631,7 +118699,7 @@ async function executeCardUpdateCore_ACU(messagesToUse, saveTargetIndex, isImpor
         }
         if (success) {
             emitProgress({ phase: 'complete' });
-            if (!isImportMode) {
+            if (!isImportMode && !(progressContext?.planOwnsHistoryCleanup && settings_ACU.retainRecentLayers > 0)) {
                 try {
                     await loadAllChatMessages_ACU();
                     const boundaryCheckpoint = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
@@ -118645,7 +118713,7 @@ async function executeCardUpdateCore_ACU(messagesToUse, saveTargetIndex, isImpor
             }
             // 填表完成后异步收尾：当前环境无交火向量数据则立刻重建，
             // 已有镜像再入队防抖增量 flush。不阻塞 complete 提示。
-            // G14-09 短期对齐：世界书刷新失败（postCommitWarnings 非空）时跳过向量收尾，
+            // 世界书刷新失败（postCommitWarnings 非空）时跳过向量收尾，
             // 与统一路径 applyUnifiedGroupFillResponsesCore_ACU 同口径——派生刷新半失败时
             // 不再继续做派生收尾；镜像陈旧由下次发送的 stale 检测自愈。
             if (!isImportMode && success && postCommitWarnings.length === 0) {
@@ -118794,6 +118862,7 @@ async function processUpdatesBatch_ACU(indicesToUpdate, mode, options, executeUp
             const result = await executeUpdate(messagesForContext, finalSaveTargetIndex, updateMode, isSilentMode, effectiveTargetSheetKeys, effectiveRequestOptions, {
                 currentBatch: batchNumber,
                 totalBatches: batches.length,
+                ...(options.planOwnsHistoryCleanup === true ? { planOwnsHistoryCleanup: true } : {}),
                 batchBaseSnapshot: JSON.parse(JSON.stringify(mergedBatchData)),
             });
             postCommitWarnings.push(...(result.postCommitWarnings || []));
@@ -118977,7 +119046,6 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(targetMessageIndex)
             return {
                 ok: false,
                 error: `追平前检测到聊天历史（${bound.label}）仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），`
-                    // G13-02：指引与真实 UI 对齐（后台自动固化 / 历史恢复诊断入口），不再指向不存在的按钮。
                     + `不能继续写入；${buildCompatReadonlyGuidance_ACU(replay.legacyToleranceDiagnosis)}`,
             };
         }
@@ -119130,7 +119198,7 @@ async function orchestrateManualCatchUp_ACU(targetKeys, refreshData, options = {
     // runId 必须在 preflight 之前创建：staging run 与 bucket 提交共用同一个 runId，
     // 保证 run-scoped 隔离（staging 只认本 run 授权的目标表）。
     const runId = createManualCatchUpRunId_ACU();
-    // 追平所在的聊天：收尾的终态进度带着它提交，途中切了聊天由提交层拒绝，不把这一轮的进度写进新聊天（D03-02）。
+    // 追平所在的聊天：收尾的终态进度带着它提交，途中切了聊天由提交层拒绝，不把这一轮的进度写进新聊天。
     const catchUpChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
     const catchUpIsolationKey = getCurrentIsolationKey_ACU();
     // 跨 full checkpoint staging run 状态：冻结 scope 后在 bucket 循环内累积目标表
@@ -119457,12 +119525,12 @@ async function orchestrateManualCatchUp_ACU(targetKeys, refreshData, options = {
         }
     };
     _set_isAutoUpdatingCard_ACU(true);
-    // P3: capture schema timeline boundaries once after runtime admission. These are
+    // capture schema timeline boundaries once after runtime admission. These are
     // structural switch points (introduction/rebase/reveal/hide) that a catch-up wave
     // must not silently cross inside a single persisted batch.
     const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
     // 手动追平同样开存盘合并窗口、finally 收口补存。注意追平的 bucket 会替换旧增量，persist 对替换一律 strict 直存
-    // （要确认宿主真落盘，失败才能原位回滚），所以 bucket 自身不进合并；窗口只合并本轮期间其他走普通存盘的写入（D03-07）。
+    // （要确认宿主真落盘，失败才能原位回滚），所以 bucket 自身不进合并；窗口只合并本轮期间其他走普通存盘的写入。
     beginChatSaveCoalescing_ACU();
     try {
         for (let waveIndex = 0; waveIndex < plan.waves.length; waveIndex += 1) {
@@ -119857,10 +119925,23 @@ async function ensureManualRefillAnchorHealth_ACU(liveChat, isolationKey, option
  * @param options 可选参数：
  *   - clearBeforeUpdate: 兼容旧调用名；启用事务式手动重填。普通可回放路径按 bucket 原子替换历史增量；仅跨 checkpoint 特例会预清理并等待最终 snapshot。
  */
+let manualUpdateInFlight_ACU = false;
 async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}) {
-    // 从这里起点的「终止」都算本轮：清理阶段「正在填表」还没置位，置位后补锁存
+    if (manualUpdateInFlight_ACU)
+        return { success: false, error: '手动填表正在进行中，请稍候。' };
+    manualUpdateInFlight_ACU = true;
+    // 清理阶段还没置位「正在填表」，同样要记住终止信号。
     const stopSeqAtStart = getTableFillStopSeq_ACU();
     let committedBucketCount = 0;
+    let refillSession = null;
+    let nextRefillSession = null;
+    const durableRefillProgress = {
+        buildManualRefillSession: (bucket) => {
+            nextRefillSession = advanceManualRefillSession_ACU(refillSession, bucket);
+            return nextRefillSession;
+        },
+        onBucketCommitted: () => { refillSession = nextRefillSession; },
+    };
     // 与 committedBucketCount 分开计数：伪提交（帧只落进度/事件，modifiedKeys 为空）推前者不推后者。
     const postCommitWarnings = [];
     let committedDataBucketCount = 0;
@@ -119871,6 +119952,9 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
     let stagingRun = null;
     let stagingSession = null;
     let boundaryCommitted = false;
+    let stagedRefillProgress = null;
+    let stagedBucketCount = 0;
+    let stagedDataBucketCount = 0;
     // 破坏性清理是否已开始：清理一旦开始，后续任何失败都必须走 failManualRefillSession
     // 对齐运行时（或整段回滚），而不是裸抛。
     let refillCleanupStarted = false;
@@ -119989,12 +120073,18 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
             await stagingSession?.discard();
             return { ok: true };
         }
-        const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession);
-        if (!settleResult.ok)
-            return settleResult;
-        boundaryCommitted = true;
-        stagingSession = null;
-        return { ok: true };
+        const progress = stagedRefillProgress ? { ...stagedRefillProgress, boundarySaved: true } : undefined;
+        const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession, progress);
+        if (settleResult.ok === true || settleResult.committed) {
+            committedBucketCount += stagedBucketCount;
+            committedDataBucketCount += stagedDataBucketCount;
+            if (progress)
+                refillSession = progress;
+            boundaryCommitted = true;
+            stagingSession = null;
+            await flushDeferredRefillVectorCleanup();
+        }
+        return settleResult;
     };
     // 手动填表 / 重填同样逐组逐批全量存盘：开存盘合并窗口，finally 收口补存（破坏性清理与回滚走 strict，照旧直存）。
     beginChatSaveCoalescing_ACU();
@@ -120027,6 +120117,15 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
         if (!liveChat || liveChat.length === 0) {
             return { success: false, error: '聊天记录为空，无法更新。' };
         }
+        const manualRefillEnabled = options.clearBeforeUpdate === true;
+        const refillChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
+        const refillIsolationKey = getCurrentIsolationKey_ACU();
+        const previousSession = manualRefillEnabled ? readManualRefillSession_ACU(liveChat, refillChatKey, refillIsolationKey) : null;
+        const resumedSession = options.resumeRunId && previousSession?.runId === options.resumeRunId
+            && !previousSession.complete ? previousSession : null;
+        if (options.resumeRunId && !resumedSession) {
+            return { success: false, error: '原重填进度已变化或已经完成，请重新打开手动填表面板。' };
+        }
         const allAiMessageIndices = liveChat
             .map((msg, index) => isAiFloor_ACU(msg) ? index : -1)
             .filter((index) => index !== -1);
@@ -120055,17 +120154,59 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
         }
         // 手动更新读手动面板自己的层数与分批参数；自动填表的阈值/批大小不进入手动路径。
         const uiThreshold = resolveManualUpdateContextDepth_ACU();
-        const uiBatchSize = resolveManualUpdateBatchSize_ACU();
+        const uiBatchSize = resumedSession?.batchSize ?? resolveManualUpdateBatchSize_ACU();
         const uiSkip = settings_ACU.skipUpdateFloors || 0;
         const effectiveAiIndices = uiSkip > 0 ? allAiMessageIndices.slice(0, -uiSkip) : allAiMessageIndices.slice();
-        const contextScopeIndices = uiThreshold > 0 ? effectiveAiIndices.slice(-uiThreshold) : effectiveAiIndices;
+        const contextScopeIndices = resumedSession
+            ? allAiMessageIndices.filter(index => index >= resumedSession.rangeStart && index <= resumedSession.rangeEnd)
+            : (uiThreshold > 0 ? effectiveAiIndices.slice(-uiThreshold) : effectiveAiIndices);
         if (!contextScopeIndices.length) {
             return { success: false, error: '未找到可用的上下文进行手动更新，请检查阈值或跳过楼层设置。' };
+        }
+        const frozenManualRefillTemplateData = manualRefillEnabled
+            ? resolveManualRefillTemplateData_ACU(liveChat, refillIsolationKey)
+            : null;
+        if (manualRefillEnabled) {
+            const endIndex = contextScopeIndices[contextScopeIndices.length - 1];
+            const chatFingerprint = getManualRefillChatFingerprint_ACU(liveChat, endIndex);
+            const templateFingerprint = getTableDataFingerprint_ACU(frozenManualRefillTemplateData);
+            if (resumedSession) {
+                if (endIndex !== resumedSession.rangeEnd || contextScopeIndices[0] !== resumedSession.rangeStart
+                    || chatFingerprint !== resumedSession.chatFingerprint
+                    || templateFingerprint !== resumedSession.templateFingerprint
+                    || targetKeys.length !== resumedSession.sheetKeys.length
+                    || !targetKeys.every(key => resumedSession.sheetKeys.includes(key) && currentJsonTableData_ACU?.[key])) {
+                    return { success: false, error: '聊天楼层、模板或目标表已变化，无法安全继续原重填。' };
+                }
+                if (resumedSession.dataFingerprint
+                    && getManualRefillDataFingerprint_ACU(currentJsonTableData_ACU, resumedSession.sheetKeys) !== resumedSession.dataFingerprint) {
+                    return { success: false, error: '目标表在暂停后已发生变化，无法安全继续原重填。' };
+                }
+                refillSession = resumedSession;
+                _set_manualExtraHint_ACU(resumedSession.extraHint || '');
+                manualRefillSummarySourceTableKeys = targetKeys.filter(key => isSummaryOrOutlineTable_ACU(currentJsonTableData_ACU?.[key]?.name));
+            }
+            else {
+                const updatedAt = Math.max(Date.now(), (previousSession?.updatedAt ?? 0) + 1);
+                refillSession = {
+                    version: 1,
+                    runId: `manual-refill-${updatedAt}-${Math.random().toString(36).slice(2)}`,
+                    chatKey: refillChatKey, isolationKey: refillIsolationKey,
+                    rangeStart: contextScopeIndices[0], rangeEnd: endIndex, sheetKeys: [...targetKeys],
+                    batchSize: uiBatchSize, chatFingerprint, templateFingerprint,
+                    completedThroughBySheet: {}, updatedAt,
+                    ...(manualExtraHint_ACU ? { extraHint: manualExtraHint_ACU } : {}),
+                };
+            }
         }
         const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }) || {};
         const updateGroups = {};
         const presetGroupSlots = new Map();
         targetKeys.forEach((sheetKey) => {
+            const completedThrough = resumedSession?.completedThroughBySheet[sheetKey] ?? -1;
+            const remainingIndices = contextScopeIndices.filter(index => index > completedThrough);
+            if (remainingIndices.length === 0)
+                return;
             const tableConfig = templateData?.[sheetKey]?.updateConfig || {};
             const tableName = templateData?.[sheetKey]?.name || currentJsonTableData_ACU?.[sheetKey]?.name || '';
             const resolvedPreset = resolveTableApiPresetOverride_ACU(tableName);
@@ -120080,10 +120221,10 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
             const presetGroupSlot = presetGroupSlots.get(presetKey);
             // updateFrequency/contextDepth/skipFloors 属于自动更新调度参数，不进入手动路径；
             // API preset 属于请求执行契约，不同 preset 必须拆组，禁止静默采用第一张表配置。
-            const groupKey = `${tableGroupId}|${contextScopeIndices.join(',')}|${uiBatchSize}|presetSlot:${presetGroupSlot}`;
+            const groupKey = `${tableGroupId}|${remainingIndices.join(',')}|${uiBatchSize}|presetSlot:${presetGroupSlot}`;
             if (!updateGroups[groupKey]) {
                 updateGroups[groupKey] = {
-                    indices: contextScopeIndices,
+                    indices: remainingIndices,
                     batchSize: uiBatchSize,
                     groupId: tableGroupId,
                     sheetKeys: [],
@@ -120093,7 +120234,6 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
             updateGroups[groupKey].sheetKeys.push(sheetKey);
         });
         const groupKeys = Object.keys(updateGroups);
-        const manualRefillEnabled = options.clearBeforeUpdate === true;
         // 破坏性/普通手动更新前 TOCTOU 复检（service 层最终准入，与 clearBeforeUpdate 无关）：
         // UI 层在调用前已复检一次，但 orchestrator 内部已跨越 loadAllChatMessages/refreshData
         // 等异步边界；runtime 可能在此间被 purge 或表集合变化。显式提供 executionSnapshot
@@ -120113,14 +120253,6 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
                 return { success: false, error: '表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。' };
             }
         }
-        // 重填所在的聊天：清理、零提交回滚、最终提交都带着它进事务，等 AI 期间切了聊天由事务拒绝，
-        // 不会把这边的清理快照或重填结果写进新聊天（D03-01 / D03-04）。
-        const refillChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
-        // 最终 commit 只能消费本次会话开始时解析出的模板，不能在 bucket 已写入后重新读取
-        // chat override / profile 全局模板；后者在长事务期间变化会让 fallback 根与本次重填依据脱节。
-        const frozenManualRefillTemplateData = manualRefillEnabled
-            ? resolveManualRefillTemplateData_ACU(liveChat, getCurrentIsolationKey_ACU())
-            : null;
         // 手动填表先无条件清空本次范围内选中表的 checkpoint 与增量，再完全沿用自动填表语义
         // （逐 bucket 取 bucketFirstMessageIndex - 1）解析基底。初始基线保持原位，不做前移。
         if (manualRefillEnabled) {
@@ -120157,7 +120289,7 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
             // commitManualRefillSheetSnapshotInRangeAtomic_ACU 以既有 fallbackRequired 分支重建根。
             const originalFullIndex = getLatestV2FullCheckpointMessageIndex_ACU(liveChat, currentIsolationKey);
             let requiresBoundaryStaging = originalFullIndex >= 0 && contextScopeIndices.length > 0 && contextScopeIndices[0] < originalFullIndex;
-            if (requiresBoundaryStaging && contextScopeIndices.includes(originalFullIndex)) {
+            if (!resumedSession && requiresBoundaryStaging && contextScopeIndices.includes(originalFullIndex)) {
                 // 原 checkpoint 在重填范围内：检查清理是否会删除它（checkpoint.data 的
                 // sheet 键集合是否被 targetKeys 全量覆盖）。空 data 的 full 同样会被
                 // purgeSheetKeysFromStorageFrameV2_ACU 整体删除，必须一并视为「将被清理」。
@@ -120291,31 +120423,35 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
                 logWarn_ACU('[Manual Refill] 检测到重填范围内存在导入检查点（reason=import）且与目标表重叠，已阻断本次重填以避免覆盖导入。');
                 return { success: false, error: '检测到本次重填范围内存在“导入检查点”（通过导入/恢复写入的权威快照），为避免覆盖导入，已阻止本次手动填表。如需重填该范围，请先确认是否需要保留导入数据，或选择不含导入楼层的范围/表。' };
             }
-            let summaryVectorCleanups = [];
             let summaryVectorRemovalSnapshot = null;
-            try {
-                summaryVectorCleanups = collectManualRefillSummaryVectorCleanup_ACU(contextScopeIndices, targetKeys);
-                manualRefillSummarySourceTableKeys = summaryVectorCleanups.map((cleanup) => cleanup.sourceTableKey);
-                // 必须在 clear 之前拍摄 head：范围内 purge 会删掉镜像，模板根会改 C 指纹。
-                summaryVectorRemovalSnapshot = await snapshotManualRefillSummaryVectors_ACU(summaryVectorCleanups);
-                // 清理成功时 chat-service 把「清理前消息字段快照」交回：零提交失败要用它整段回滚。
-                // 外置向量文件删除同样被推迟——帧回滚后旧 manifest 必须仍能解析到文件。
+            if (!resumedSession) {
+                try {
+                    const summaryVectorCleanups = collectManualRefillSummaryVectorCleanup_ACU(contextScopeIndices, targetKeys);
+                    manualRefillSummarySourceTableKeys = summaryVectorCleanups.map((cleanup) => cleanup.sourceTableKey);
+                    // 必须在 clear 之前拍摄 head：范围内 purge 会删掉镜像，模板根会改 C 指纹。
+                    summaryVectorRemovalSnapshot = await snapshotManualRefillSummaryVectors_ACU(summaryVectorCleanups);
+                    // 清理成功时 chat-service 把「清理前消息字段快照」交回：零提交失败要用它整段回滚。
+                    // 外置向量文件删除同样被推迟——帧回滚后旧 manifest 必须仍能解析到文件。
+                    refillCleanupStarted = true;
+                    await clearManualRefillSheetDataInRange_ACU(contextScopeIndices, targetKeys, {
+                        chatKey: refillChatKey,
+                        ...(refillSession ? { manualRefillSession: refillSession } : {}),
+                        onRollbackSnapshot: (handle) => { refillRollbackHandle = handle; },
+                        deferExternalVectorCleanup: (manifests) => { deferredRefillVectorManifests = manifests; },
+                    });
+                }
+                catch (error) {
+                    logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
+                    const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
+                    // 清理自身失败时 chat-service 已原位恢复 live chat（快照句柄未交回、也不会落盘），
+                    // 因此这里没有可回滚的对象；但仍必须走 failManualRefillSession 对齐运行时快照
+                    // （:4192 契约），否则 SQLite runtime 停在清理中间态。
+                    return await failManualRefillSession(failureError);
+                }
+            }
+            else {
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(contextScopeIndices, targetKeys, {
-                    chatKey: refillChatKey,
-                    onRollbackSnapshot: (handle) => { refillRollbackHandle = handle; },
-                    deferExternalVectorCleanup: (manifests) => { deferredRefillVectorManifests = manifests; },
-                });
             }
-            catch (error) {
-                logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
-                const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
-                // 清理自身失败时 chat-service 已原位恢复 live chat（快照句柄未交回、也不会落盘），
-                // 因此这里没有可回滚的对象；但仍必须走 failManualRefillSession 对齐运行时快照
-                // （:4192 契约），否则 SQLite runtime 停在清理中间态。
-                return await failManualRefillSession(failureError);
-            }
-            logDebug_ACU(`[Manual Refill] 已清理 AI 楼层 ${contextScopeIndices.join('、')} 上选中表的 checkpoint 与增量；将在全部重填成功后提交完整单表 checkpoint。`);
             // 手动重填临时根前置：全范围 + 全选表清理会删除范围内唯一整库 full checkpoint，
             // 此后任何 bucket 写入都会命中 persist 层 usesImplicitMigrationCheckpoint 守卫
             // （storage-frame-v2-persist.ts:2208-2215），导致重填永久失败。
@@ -120365,7 +120501,9 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
             // 之后建立：此时冻结的原 full 根指纹才等于边界汇合时 live frame 应有的指纹，
             // 后续任何不匹配都只能来自外部改写。清理后原 full 根若已消失或位移，
             // 边界汇合必然失败，必须在任何 AI 调用前 fail-closed（清理已发生，按已提交事实对齐运行时）。
-            if (boundaryPlan) {
+            if (resumedSession?.boundarySaved)
+                boundaryCommitted = true;
+            if (boundaryPlan && !boundaryCommitted) {
                 const liveChatAfterCleanup = getChatArray_ACU();
                 const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
                 if (fullIndexAfterCleanup !== originalFullIndex) {
@@ -120417,6 +120555,41 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
         const maxConcurrentGroups = Math.max(1, Number(settings_ACU.maxConcurrentGroups) || 1);
         const totalChunks = Math.max(1, Math.ceil(groupKeys.length / maxConcurrentGroups));
         const failedGroups = [];
+        if (boundaryPlan && stagingSession && !boundaryCommitted) {
+            const { originalFullIndex, isolationKey } = boundaryPlan.scope;
+            const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), isolationKey);
+            stagedRefillProgress = refillSession;
+            for (const key of groupKeys) {
+                const group = updateGroups[key];
+                const segments = splitMessageIndicesAtSchemaBoundaries_ACU(group.indices, originalFullIndex, schemaBoundaries);
+                for (const segment of segments) {
+                    if (segment.indices[0] >= originalFullIndex)
+                        continue;
+                    if (isTableFillStopRequested_ACU())
+                        return await failManualRefillSession('手动重填已终止。');
+                    const result = await processGroupedRuntimeChunk_ACU([{
+                            ...group, key, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex,
+                        }], 'manual_independent', {
+                        onProgress: options.onProgress,
+                        skipWriteTargetAdmission: true,
+                        commitMode: 'stage_only',
+                        stagingSession,
+                        syncAfterCommit: false,
+                        onBucketCommitted: bucket => {
+                            if (stagedRefillProgress)
+                                stagedRefillProgress = advanceManualRefillSession_ACU(stagedRefillProgress, bucket);
+                        },
+                    });
+                    if (!result.success)
+                        return await failManualRefillSession(result.error || '跨存档点重填失败。');
+                    stagedBucketCount += result.committedBucketCount;
+                    stagedDataBucketCount += result.committedDataBucketCount;
+                }
+            }
+            const settled = await settleStagingBoundary();
+            if (settled.ok === false)
+                return await failManualRefillSession(settled.error);
+        }
         logDebug_ACU(`[Manual Update] 分组计划：选中 ${targetKeys.length} 张表，生成 ${groupKeys.length} 个组，最大并发组数 ${maxConcurrentGroups}。`);
         for (let start = 0; start < groupKeys.length; start += maxConcurrentGroups) {
             if (isTableFillStopRequested_ACU())
@@ -120523,12 +120696,13 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
             try {
                 const failedGroupCountBeforeChunk = failedGroups.length;
                 // 非跨根或未启用 staging：普通逐组执行（与旧路径完全一致）。
-                if (!manualRefillEnabled || !boundaryPlan || !stagingRun) {
+                if (!boundaryPlan) {
                     const chunkResult = await processGroupedRuntimeChunk_ACU(groupedChunk, 'manual_independent', {
                         onProgress: options.onProgress,
                         // 重填路径：中间 bucket 目标早于清理后保留的旧 full checkpoint 是预期，
                         // 由清理前 refillAdmission 与末尾原子完整 checkpoint 契约保证安全。
                         skipWriteTargetAdmission: manualRefillEnabled,
+                        ...(refillSession ? durableRefillProgress : {}),
                         // 范围内旧增量已在预清理中删除，提交时无需再做增量替换。
                         replaceExistingIncremental: false,
                     });
@@ -120547,69 +120721,26 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
                     }
                 }
                 else {
-                    // 跨根 staging：组内索引按原 full 边界与 schema 边界拆段，
-                    // pre 段 stage_only、边界汇合、post 段 persist。schema 边界段同样携带
-                    // boundaryKind，供逐段冻结目标结构并在对应楼层使用当时结构补写。
-                    // 注意：此处已离开 manualRefillEnabled 的 currentIsolationKey 词法作用域；
-                    // 必须使用 boundaryPlan.scope.isolationKey（冻结自 planning 阶段）。
-                    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), boundaryPlan.scope.isolationKey);
+                    const { originalFullIndex, isolationKey } = boundaryPlan.scope;
+                    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), isolationKey);
                     for (const group of groupedChunk) {
-                        let groupFailed = false;
-                        const groupIndices = [...(group.indices || [])].sort((a, b) => a - b);
-                        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, boundaryPlan.scope.originalFullIndex, schemaBoundaries);
-                        const preSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] < boundaryPlan.scope.originalFullIndex);
-                        const postSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= boundaryPlan.scope.originalFullIndex);
-                        for (const preSegment of preSegments) {
-                            const preGroups = [{
-                                    ...group,
-                                    indices: [...preSegment.indices],
-                                    mergeBaseMaxMessageIndex: preSegment.mergeBaseMaxMessageIndex,
-                                }];
-                            const preResult = await processGroupedRuntimeChunk_ACU(preGroups, 'manual_independent', {
+                        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(group.indices, originalFullIndex, schemaBoundaries);
+                        for (const segment of segments) {
+                            if (segment.indices[0] < originalFullIndex)
+                                continue;
+                            const result = await processGroupedRuntimeChunk_ACU([{
+                                    ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex,
+                                }], 'manual_independent', {
                                 onProgress: options.onProgress,
                                 skipWriteTargetAdmission: true,
-                                replaceExistingIncremental: false,
-                                commitMode: 'stage_only',
-                                stagingSession: stagingSession || undefined,
-                                syncAfterCommit: false,
+                                ...(refillSession ? durableRefillProgress : {}),
                             });
-                            committedBucketCount += preResult.committedBucketCount;
-                            postCommitWarnings.push(...(preResult.postCommitWarnings || []));
-                            committedDataBucketCount += preResult.committedDataBucketCount;
+                            committedBucketCount += result.committedBucketCount;
+                            committedDataBucketCount += result.committedDataBucketCount;
+                            postCommitWarnings.push(...(result.postCommitWarnings || []));
                             await flushDeferredRefillVectorCleanup();
-                            if (!preResult.success) {
-                                failedGroups.push({ key: group.key, error: preResult.error || '边界前 staging 提交失败。' });
-                                groupFailed = true;
-                                break;
-                            }
-                        }
-                        // 首个 post 段提交前收敛 staging：边界前累计快照原子折叠回原根。
-                        // pre 段已失败时不得继续 settle 或写入 post 段（该组整体失败）。
-                        if (!groupFailed && postSegments.length > 0) {
-                            const settleResult = await settleStagingBoundary();
-                            if (!settleResult.ok) {
-                                failedGroups.push({ key: group.key, error: `跨根 staging 汇合失败：${settleResult.error}` });
-                                groupFailed = true;
-                                break;
-                            }
-                        }
-                        for (const postSegment of groupFailed ? [] : postSegments) {
-                            const postGroups = [{
-                                    ...group,
-                                    indices: [...postSegment.indices],
-                                    mergeBaseMaxMessageIndex: postSegment.mergeBaseMaxMessageIndex,
-                                }];
-                            const postResult = await processGroupedRuntimeChunk_ACU(postGroups, 'manual_independent', {
-                                onProgress: options.onProgress,
-                                skipWriteTargetAdmission: true,
-                                replaceExistingIncremental: false,
-                            });
-                            committedBucketCount += postResult.committedBucketCount;
-                            postCommitWarnings.push(...(postResult.postCommitWarnings || []));
-                            committedDataBucketCount += postResult.committedDataBucketCount;
-                            await flushDeferredRefillVectorCleanup();
-                            if (!postResult.success) {
-                                failedGroups.push({ key: group.key, error: postResult.error || '边界后提交失败。' });
+                            if (!result.success) {
+                                failedGroups.push({ key: group.key, error: result.error || '跨存档点后的重填批次失败。' });
                                 break;
                             }
                         }
@@ -120680,6 +120811,10 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
                     targetSheetKeys: targetKeys,
                     snapshotData: completedData,
                     templateData: frozenManualRefillTemplateData || undefined,
+                    ...(refillSession ? { manualRefillSession: {
+                            ...refillSession, complete: true, extraHint: undefined,
+                            updatedAt: Math.max(Date.now(), refillSession.updatedAt + 1),
+                        } } : {}),
                 });
                 if (!snapshotResult.success) {
                     logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 失败:', snapshotResult.error);
@@ -120753,7 +120888,12 @@ async function orchestrateManualUpdate_ACU(targetKeys, refreshData, options = {}
         return await failManualRefillSession(failureError);
     }
     finally {
-        await endChatSaveCoalescing_ACU();
+        try {
+            await endChatSaveCoalescing_ACU();
+        }
+        finally {
+            manualUpdateInFlight_ACU = false;
+        }
         _set_manualExtraHint_ACU('');
         _set_isAutoUpdatingCard_ACU(false);
         // 失败/异常路径 stagingSession 未走 settle 收尾：这里幂等释放（discard 内部
@@ -120985,7 +121125,7 @@ async function handleManualUpdate_ACU() {
                 acuToastCategory: ACU_TOAST_CATEGORY_ACU.MANUAL_TABLE,
             });
         }
-        // 旧弹窗的「额外提示」复选框已不存在：每次手动更新都从空提示开始，不沿用上一次的残留（R9-11）。
+        // 旧弹窗的「额外提示」复选框已不存在：每次手动更新都从空提示开始，不沿用上一次的残留。
         _set_manualExtraHint_ACU('');
         // 从持久化设置读取表格选择，不能依赖已移除的 V1 checkbox DOM。
         const targetKeys = getSelectedManualTableKeys_ACU();
@@ -120998,7 +121138,7 @@ async function handleManualUpdate_ACU() {
         const selectedSheetSummary = buildLegacySelectedSheetSummary_ACU(targetKeys);
         const checkpointFloorsLabel = buildLegacyCheckpointFloorsLabel_ACU();
         const manualRefillRangeLabel = buildLegacyManualRefillRangeLabel_ACU();
-        // G12-02：确认框是异步弹框，期间聊天可能被程序化切换；确认文案里的 checkpoint/重填范围
+        // 确认框是异步弹框，期间聊天可能被程序化切换；确认文案里的 checkpoint/重填范围
         // 都是按弹出时的聊天算的，确认后不一致即放弃这次破坏性重填。
         const chatScope = captureChatActionScope_ACU();
         // 弹出确认框：手动填表会先删除范围内选中表的 checkpoint 与增量，再重新填写
@@ -121075,7 +121215,7 @@ async function handleManualUpdate_ACU() {
 // 通过文件顶部的 re-export 保持外部调用方兼容
 
 /**
- * service/chat/checkpoint-delete-guard.ts — 删楼 checkpoint 保管库与前移恢复（S0-4）
+ * service/chat/checkpoint-delete-guard.ts — 删楼 checkpoint 保管库与前移恢复
  *
  * 背景：宿主的 MESSAGE_DELETED 在消息已从 chat 数组 splice 并保存之后才触发。
  * 被删楼层携带的 full checkpoint（回放根）、perSheetCheckpoints（休眠表恢复数据 /
@@ -121267,7 +121407,7 @@ function installCheckpointDeleteGuard_ACU() {
     });
 }
 function ensureTargetFrame_ACU(message, isolationKey) {
-    // G05-01：嫁接目标楼的容器可能是遗留字符串形态——直接置 {} 会把该楼全部隔离标签槽的
+    // 嫁接目标楼的容器可能是遗留字符串形态——直接置 {} 会把该楼全部隔离标签槽的
     // 数据静默清空并随严格保存落盘。统一走 repo 层规范化：先解析保留其他标签槽，按对象形态写回。
     const container = ensureWritableIsolatedDataContainer_ACU(message);
     if (!container[isolationKey] || typeof container[isolationKey] !== 'object') {
@@ -121388,7 +121528,7 @@ async function recoverLostCheckpointsAfterMessageDeletion_ACU() {
         maintenanceMode: 'exclusive',
         guardChatSwitch: true,
     }, async () => {
-        // chat 在锁外取得：等锁期间宿主换了聊天数组就放弃，不得把旧聊天的产物嫁接进新聊天（R3-09）。
+        // chat 在锁外取得：等锁期间宿主换了聊天数组就放弃，不得把旧聊天的产物嫁接进新聊天。
         if (getChatArray_ACU() !== chat || String(currentChatFileIdentifier_ACU || '') !== chatKey) {
             return { recovered: false, graftedCount: 0 };
         }
@@ -121626,7 +121766,7 @@ let pendingAfterRun_ACU = false;
 /** 最近一次调度原因；事件流里取最新一条标记 dirty，避免旧原因覆盖新原因。 */
 let latestReason_ACU = 'chat_modified_swiped';
 /**
- * R9-03：本轮是否含删楼（粘性）。删楼后 1.2s 内再滑动，最新原因会变成「滑动」，
+ * 本轮是否含删楼（粘性）。删楼后 1.2s 内再滑动，最新原因会变成「滑动」，
  * 但被删楼层携带的 checkpoint 仍需先前移恢复，否则冷回放会把丢失固化。
  * 执行时读取并清零；执行中到达的删楼留给补跑轮。
  */
@@ -121701,7 +121841,7 @@ async function executeMutationRound_ACU(urgent) {
     const roundHasDeletion = pendingDeletion_ACU;
     pendingDeletion_ACU = false;
     try {
-        // S0-4：删楼轮次先做 checkpoint 前移恢复，再进入冷回放——被删楼层携带的
+        // 删楼轮次先做 checkpoint 前移恢复，再进入冷回放——被删楼层携带的
         // 回放根 / 休眠表 checkpoint 若不先嫁接到幸存楼层，冷回放会把丢失固化。
         // 失败隔离：恢复失败（守卫内部已回滚）不阻断后续冷回放。
         if (roundHasDeletion) {
@@ -121986,7 +122126,7 @@ function createNativeStBackend_ACU(getStApi) {
         await api.saveWorldInfo(bookName, data, true);
     }
     /**
-     * 同一本书的「整本读 → 改 → 整本写」串行化（R7-02）：ST 的 loadWorldInfo 返回克隆，
+     * 同一本书的「整本读 → 改 → 整本写」串行化：ST 的 loadWorldInfo 返回克隆，
      * 交错执行的两个写操作各改各的副本，后保存的覆盖先保存的；并发 create 还会拿到同一个 uid。
      * 前一个写入失败不阻塞后续写入。
      */
@@ -122648,7 +122788,7 @@ function showOptimizationDiffDialogForLoop_ACU(messageIndex, result, callback) {
                 expected: result.writeTarget,
             });
             logDebug_ACU(`[正文优化] replaceChatMessage_ACU 返回: ${success}`);
-            // R9-01：对话框打开期间楼层被滑动/删除或聊天已切换：结果作废，关闭对话框并结束本次优化。
+            // 对话框打开期间楼层被滑动/删除或聊天已切换：结果作废，关闭对话框并结束本次优化。
             if (!success && result.writeTarget !== undefined && !isChatMessageWriteTargetCurrent_ACU(result.writeTarget)) {
                 jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
                 showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
@@ -122673,7 +122813,7 @@ function showOptimizationDiffDialogForLoop_ACU(messageIndex, result, callback) {
  * 不提供「应用」按钮。用于 showDiff 开启 + 非无感模式的自动替换收尾；
  * DOM 对话框不受静默提示框拦截。
  *
- * G01-01：writeTarget 仅由「查看对比」toast 的延迟入口传入（toast 出现时同步捕获的楼层身份快照）；
+ * writeTarget 仅由「查看对比」toast 的延迟入口传入（toast 出现时同步捕获的楼层身份快照）；
  * 非无感模式的同步入口不传——模态遮罩挡住聊天操作，楼号无法位移。「重新优化」前按快照复核身份。
  */
 function showOptimizationResultDialog_ACU(messageIndex, result, writeTarget) {
@@ -122696,7 +122836,7 @@ function showOptimizationResultDialog_ACU(messageIndex, result, writeTarget) {
     });
     jQuery_API_ACU('#acu-opt-result-reoptimize').on('click', async function () {
         let targetIndex = messageIndex;
-        // G01-01：toast 是 8 秒非模态提示，「查看对比」点开本框期间可能已删楼/切聊天，裸楼号会指错楼层
+        // toast 是 8 秒非模态提示，「查看对比」点开本框期间可能已删楼/切聊天，裸楼号会指错楼层
         // 甚至指到另一个聊天。按快照的 message_id 重定位并复核聊天身份；找不到或不一致即放弃重新优化。
         if (writeTarget) {
             targetIndex = relocateResultDialogTargetIndex_ACU(writeTarget);
@@ -122712,10 +122852,10 @@ function showOptimizationResultDialog_ACU(messageIndex, result, writeTarget) {
         await reoptimizeMessage_ACU(targetIndex);
     });
 }
-/** 「重新优化」前目标楼层身份复核不通过时的提示（G01-01）。 */
+/** 「重新优化」前目标楼层身份复核不通过时的提示。 */
 const OPTIMIZATION_RESULT_TARGET_CHANGED_MESSAGE_ACU = '楼层已变化（被删除或已切换聊天），本次「重新优化」已取消。';
 /**
- * G01-01：按 toast 出现时捕获的快照重定位目标楼层（同 getLastOptimizedMessageIndex_ACU 的思路）：
+ * 按 toast 出现时捕获的快照重定位目标楼层（同 getLastOptimizedMessageIndex_ACU 的思路）：
  * 聊天已切换直接拒绝；有 message_id 按 id 找当前位置（上方删楼导致位移时仍能找对）；
  * 找不到（楼层已删）或没有 id 且原对象已不在原下标时返回 -1，由调用方提示「楼层已变化」并放弃。
  */
@@ -122736,7 +122876,7 @@ function relocateResultDialogTargetIndex_ACU(target) {
  * 点开即只读结果对话框。用户主动开了对比，所以不受静默提示框拦截。
  */
 function showOptimizationResultToast_ACU(messageIndex, result, text) {
-    // G01-01：提示出现的此刻（写回刚收尾）同步捕获楼层身份快照，随「查看对比」交给结果对话框复核；
+    // 提示出现的此刻（写回刚收尾）同步捕获楼层身份快照，随「查看对比」交给结果对话框复核；
     // 捕获不到说明楼层已不在（理论不可达），退回普通完成提示，不给无法复核的延迟入口。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
     if (!writeTarget) {
@@ -122789,7 +122929,7 @@ async function reoptimizeMessage_ACU(messageIndex) {
     }
     // 获取原始内容
     const originalContent = getOriginalContent_ACU(messageIndex) || message.mes;
-    // R9-01：AI 在途与对话框打开期间楼层可能被滑动、删除或切聊天；应用前按此快照复核。
+    // AI 在途与对话框打开期间楼层可能被滑动、删除或切聊天；应用前按此快照复核。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
     if (!originalContent) {
         showToastr_ACU('error', '无法获取消息内容');
@@ -122894,7 +123034,7 @@ function showReoptimizationDialog_ACU(messageIndex, result, originalContent, wri
         }
     });
 }
-/** 写回被拒或失败时的提示：楼层已变化与写入出错分开说明（R9-01）。 */
+/** 写回被拒或失败时的提示：楼层已变化与写入出错分开说明。 */
 function reportOptimizationWriteBackFailure_ACU(writeTarget) {
     if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) {
         showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
@@ -123015,7 +123155,7 @@ async function executeContentOptimization_ACU(messageIndex, options = {}) {
         logDebug_ACU(`[正文优化] 第 ${messageIndex} 楼内容未变，跳过重复自动替换`);
         return true;
     }
-    // R9-01：AI 在途期间楼层可能被滑动、删除或切聊天；写回前按此快照复核，不按下标盲写。
+    // AI 在途期间楼层可能被滑动、删除或切聊天；写回前按此快照复核，不按下标盲写。
     const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
     // [新增] 获取用户消息（用于$8占位符）
     let userMessage = '';
@@ -123200,7 +123340,7 @@ async function executeContentOptimization_ACU(messageIndex, options = {}) {
  * @param {string} content - 原始内容
  * @param {string} userMessage - 用户消息
  * @param {number} totalLoops - 总循环次数
- * @param writeTarget - 读取正文时的楼层快照，写回前复核（R9-01）
+ * @param writeTarget - 读取正文时的楼层快照，写回前复核
  * @param {number} currentLoop - 当前循环次数（内部使用）
  * @param {string} currentContent - 当前内容（内部使用）
  * @param {Array} totalOptimizations - 累计优化项（内部使用）
@@ -123209,7 +123349,7 @@ async function executeContentOptimization_ACU(messageIndex, options = {}) {
 async function executeContentOptimizationWithConfirm_ACU(messageIndex, content, userMessage, totalLoops, writeTarget, currentLoop = 1, currentContent = null, totalOptimizations = []) {
     // 使用传入的当前内容，或者原始内容
     let workingContent = currentContent !== null ? currentContent : content;
-    // R9-08：前几轮「应用并继续」只把结果交给下一轮，不写回。后续轮次失败、无需优化或跳过时，
+    // 前几轮「应用并继续」只把结果交给下一轮，不写回。后续轮次失败、无需优化或跳过时，
     // 要写回已确认的内容，否则用户确认过的修改会丢失，界面却报成功。填表由调度层在整个流程结束后触发。
     const finishWithConfirmedContent = async (confirmedContent, confirmedOptimizations) => {
         if (confirmedOptimizations.length > 0 && confirmedContent !== content) {
@@ -123413,7 +123553,7 @@ function buildAutoUpdatePlan_ACU(liveChat, tableData, settings, isolationKey, pe
     // 分组：将待更新的表按 (groupId + indices + batchSize + staging 归属 + 表级 API 预设) 进行分组。
     // 同组混合正常表与跨根表必须拆开（计划 §5.6）：staging 表走隔离提交，
     // 普通表走常规提交，两者不能混在一次统一提交中。
-    // 组内按第一张表解析 API 预设，预设不同的表必须拆组，否则后面的表会被静默改用第一张表的预设（D02-05）。
+    // 组内按第一张表解析 API 预设，预设不同的表必须拆组，否则后面的表会被静默改用第一张表的预设。
     const updateGroups = {};
     tablesToUpdate.forEach(item => {
         const key = item.scheduleSignature + '|' + item.indices.join(',') + '|' + item.batchSize + '|' + (item.requiresBoundaryStaging ? 'staging' : 'normal') + '|preset:' + item.apiPreset;
@@ -123516,8 +123656,6 @@ async function executeAutoUpdatePlan_ACU(plan, settings, setAutoUpdating, ops, p
                 indices: group.indices,
                 batchSize: group.batchSize,
                 sheetKeys: group.sheetKeys,
-                // G02-04：原 { skipProfileSwitch, forceDirectApi } 是死参数——酒馆主 API / tavern profile
-                // 通路剥离后 callCustomOpenAI_ACU 不再消费这两个开关，调用方不再制造「需要传标志」的假象。
                 requestOptions: null,
             };
         });
@@ -123557,7 +123695,7 @@ async function executeAutoUpdatePlan_ACU(plan, settings, setAutoUpdating, ops, p
                     const success = await ops.processUpdates(group.indices, 'auto_independent', {
                         targetSheetKeys: group.sheetKeys,
                         batchSize: group.batchSize,
-                        // G02-04：死参数 skipProfileSwitch/forceDirectApi 已随酒馆主 API 通路剥离一并清除。
+                        planOwnsHistoryCleanup: true,
                         requestOptions: null
                     });
                     return { key, success, sheetNames: group.sheetNames };
@@ -123805,7 +123943,7 @@ function shouldSkipDuplicateAutoTableFill_ACU(floor) {
  * 自动填表成功提交后登记该 messageId「已自动填表」。
  * @returns 登记的条目；拿不到 messageId 时返回 null（不登记）。
  */
-/** chatKey：填表开始时的聊天；收尾时可能已切走，按当前聊天登记会把旧楼号记到新聊天名下（D02-04）。 */
+/** chatKey：填表开始时的聊天；收尾时可能已切走，按当前聊天登记会把旧楼号记到新聊天名下。 */
 function recordAutoTableFillProcessedForFloor_ACU(floor, chatKey) {
     const messageId = floor?.messageId;
     if (messageId === null || messageId === undefined)
@@ -123866,7 +124004,7 @@ async function refreshRuntimeDataAndNotifyAfterAutoUpdate_ACU() {
     catch (_) { }
     return postCommitWarnings.length ? { postCommitWarnings } : {};
 }
-// 存储模式恒为 SQLite：自动填表不再弹常驻进度框（原非 SQLite 分组路径已删除，R9-12），只提示重试。
+// 存储模式恒为 SQLite：自动填表不再弹常驻进度框（原非 SQLite 分组路径已删除），只提示重试。
 function handleAutoGroupedProgressEvent_ACU(event) {
     if (event.phase === 'retry')
         showToastr_ACU('warning', buildAutoUpdateProgressMessage_ACU(event), { timeOut: 5000 });
@@ -123915,7 +124053,7 @@ async function waitForAutoUpdateReadiness_ACU(request, pending) {
     }
 }
 /**
- * 手动填表 / 重填 / 追平占着「正在填表」时被拦下的自动触发（D07-02）：它们不走上面的跟发登记，
+ * 手动填表 / 重填 / 追平占着「正在填表」时被拦下的自动触发：它们不走上面的跟发登记，
  * 放开后也没人补跑，这一楼要等下一条回复才填。登记一次，等那一轮放开「正在填表」再补跑；
  * 届时已换了聊天或用户点过终止就作废。
  */
@@ -124078,7 +124216,7 @@ async function triggerAutomaticUpdateIfNeeded_ACU(performanceContext) {
                         requiresBoundaryStaging: plan.boundary?.requiresBoundaryStaging || false,
                     },
                     // 每段一个中止信号：调度层在前一段失败后会接着跑下一段，共用一个信号时，前一段因目标失效被中止，
-                    // 后面本可执行的段一进门就判成已中止（协调者存疑 4）。终止 / 切聊天另有全局停止与本轮楼层锚点拦截。
+                    // 后续段也会被判成已中止。整轮终止和切换聊天由全局停止状态与楼层锚点拦截。
                     abortController: new AbortController(),
                     onProgress: event => {
                         if (event.phase === 'calling_ai')
@@ -124285,67 +124423,19 @@ function evaluateNewMessageAction_ACU(liveChat, isAutoUpdating, coreApisReady, w
 }
 
 /**
- * service/runtime/mvu-analysis-gate.ts — [W4] MVU「额外模型解析」延后闸门 + [W5] 解析完成联动重跑
+ * MVU 启用额外模型解析时，自动填表和正文替换等待解析结束。手动重试解析后，可对同一楼层重跑。
+ * 未安装 MVU 时同步放行。正文替换的「忽略 MVU 更新」只跳过替换分支的等待和重跑。
  *
- * 需求（用户拍板）：
- *   1. MVU 用「额外模型解析」时，本库的自动填表 + 自动正文替换要等 MVU 解析完成后再跑；
- *   2. MVU 手动重试解析成功后，本库要再跑一轮填表 + 正文替换。
+ * 宿主兼容性基于 MVU 提交 61010da：每次判定读取 window.Mvu，取不到时回退到父窗口；
+ * started/ended 通过宿主事件总线发送。解析早退可能两者都不发，并发被拒的请求也不发事件。
+ * ended 到达时正文已稳定，可以开始填表或替换。
  *
- * 铁律：MVU 未装时，本模块对既有链路**零行为差**——
- * 判定同步立即返回，不建定时器、不挂监听、不读缓存集合，也就不存在任何新增失败面。
- * 联动恒开启（无总开关）：正文替换页「忽略MVU更新」开后，替换分支退出联动
- *（不等 MVU、MVU 结束后也不重跑），填表分支不受影响、照旧等待与重跑。
- * 本闸门位于 v9.1.10 已上线的 W1（正文替换 messageId+内容指纹判重）/ W3（填表 messageId+chatKey 判重）
- * 的**上游**：它只推迟自动链的开跑时点，不改动任何判重语义。
- *
- * ── MVU 协议实据（MVU@61010da 已核查，本模块据此实现，勿再考证）──
- * · 挂载：window.Mvu（global/index.ts:172，多实例优先；卸载时 unset）。TT 下也可能挂在 window.parent，
- *   因此解析顺序 = 自身 window 优先 → parent 兜底（全程 try/catch，取不到就当 MVU 不在场）。
- * · 状态：isDuringExtraAnalysis(): boolean —— 布尔非计数；置位在解析请求发起处
- *   （invoke_extra_model.ts:184），复位在 finally（:202）；并发第二发立即 return null 且**不产 started/ended**，
- *   所以「started 深度计数」只可能来自真实的多轮交叉，不会因并发第二发少一次 ended 而挂死。
- * · 事件：mag_variable_update_started / mag_variable_update_ended（variable_def.ts:180/235/238），
- *   通道 = 宿主 eventSource（与 SillyTavern_API_ACU.eventSource 同一总线，TT 下与宿主同 window）。
- *   started/ended 只包 updateVariables 解析段（update_variables.ts:699→1472）；
- *   ended 成功/失败/异常都会发（on_message_received.ts:73 无条件）；
- *   早退路径（自动请求关 / 首楼 / 非 name2 / 内容<5 / 无 stat_data）连 started 都不发——
- *   这正是「观察窗窗满无 started → 放行」必须存在的理由。
- * · ended 时剧情正文已写入稳定（解析结果在 started 之前就已写，on_message_received.ts:56-66）→ 放行即读到最终正文。
- * · 手动重试（button.ts:434-527）：裁旧块 + 回滚变量后 onMessageReceived(force) —— 同路径、同事件，不经 3s 节流；
- *   「随 AI 输出」模式下按钮守卫直接 return，零事件（本模块因此不会误重跑）。
- * · 就绪事件 global_Mvu_initialized 无需订阅：本模块每次判定都惰性读 window.Mvu，挂载/卸载自然跟随。
- *
- * ── 为什么观察窗 5000ms、兜底超时 240000ms ──
- * 宿主 GENERATION_ENDED → MVU 真正 started 之间最长滞后 ≈3s（_.throttle(3000, {trailing}) + await），
- * 所以闸门不能只等 started，必须先开 5000ms 观察窗；单轮解析内部是串行重试、无总时长上限，
- * 所以挂起等待必须有 240s 兜底：超时强制放行 + logWarn，绝不把自动链永久挂死。
- *
- * ── 为什么 ended 之外还要 2s 轮询 ──
- * 宿主 eventSource 会吞监听器异常（不能假设 ended 必达），所以等待期间每 2s 轮询一次
- * isDuringExtraAnalysis 作第二把钥匙：已进入挂起态（started 至少见过一次 / flag 曾为 true）且此刻
- * flag 已 false → 同样放行，并把残留的 started 深度归零，避免丢失的 ended 留下幽灵深度把下一轮永远挂在等待里。
- *
- * ── 自适应降窗（免交「装了 MVU 但根本不用额外解析」那部分人的每轮 5s 观察税）──
- * 同一聊天连续 MVU_GATE_OBSERVE_MISS_LIMIT_ACU 轮观察窗窗满、从未见过一次 started
- * （典型即「随 AI 输出」模式：零 started/ended、flag 恒 false）→ 该聊天的后续触发跳过观察窗
- * （reason=observation_bypassed，同步放行、零定时器）。安全性：
- *   · 判定序①（flag true → 挂起）排在降窗之前：真有解析在飞时照样等，降窗只免掉「等 started」这一段；
- *   · 极小竞态窗（降窗放行后 MVU 才在毫秒级发起 started）→ 本库这一轮与解析并发，但该楼跑完会登记，
- *     解析 ended 时 [W5] 联动按「已登记 → 清记录 → 重跑」补一轮权威轮，正确性靠 W5 闭环兜底，不靠观察窗；
- *   · 一旦再见到 started，统计立即清零并恢复开窗（用户把模式切回「额外模型解析」时联动自动重新生效）；
- *   · 切聊天重置统计（单槽按 chatKey 匹配）：新聊天先走满 3 轮观察期再降窗，不继承旧聊天的结论。
- * 不做「读 MVU 设置项」来探测模式：角色卡 effective_settings 可以覆盖更新方式，探测误判的代价是直接抢跑；
- * 数据驱动降窗的最坏代价只是「新聊天头 3 轮各多等 5s」，宁保守勿抢跑。
- *
- * ── [W5] 无死循环自证 ──
- * 重跑只是再走一次既有自动链入口（填表 + 正文替换）。写作回路径有两态，均不产生「新消息」：
- * ① 宿主未提供 setChatMessages（未观察到，见 shared/host-api.ts 注释）→ 走降级路径：
- *    原地改 chat[i].mes 后 saveChat + emit MESSAGE_UPDATED（chat-gateway.ts 的 emitMessageUpdated_ACU）；
- * ② 宿主若提供 setChatMessages，则由 options.refresh 控制刷新范围。
- * 因此本库侧证据只能保证：写回不是「新增消息」形态。至于宿主侧 MVU 究竟监听哪个事件、
- * 会不会被这次写回拉起重新解析，属宿主内部行为，本注释不作断言。
- * 第二重保险（与宿主行为无关，仅凭本库自身记账）：W5 的触发判据是「收到 ended 时本楼已在 W1/W3 登记」，
- * 而自动轮的登记发生在 ended 之后（挂起中放行的那轮还没跑完/没登记），天然区分、不会自激。
+ * MVU 的节流可使 started 晚约 3 秒，先留出观察窗口。等待有超时上界，
+ * 并轮询 isDuringExtraAnalysis，避免丢失 ended 后一直挂起。
+ * 同一聊天连续未观察到解析时可跳过等待 started。已在途的解析仍要等。
+ * 新 started 或切聊会重置记录。观察实际事件能涵盖角色卡对解析模式的覆盖。
+ * 若跳过观察后才开始解析，ended 可以清除同楼的已处理记录并重跑。
+ * 只对解析结束时已经登记的楼层安排重跑；刚因该事件放行的自动任务还未登记。
  */
 // ═══ 协议常量 ═══
 /** MVU 解析开始事件名（variable_def.ts:180）。 */
@@ -124360,7 +124450,7 @@ const MVU_GATE_POLL_INTERVAL_MS_ACU = 2000;
 const MVU_GATE_MAX_WAIT_MS_ACU = 240000;
 /** ended 早于 flag 复位（flag 在 finally 才 false）时的短复检，避免白等一个 2s 轮询。 */
 const MVU_GATE_ENDED_SETTLE_MS_ACU = 250;
-/** [W5] 同楼重复 ended 的合并窗口。 */
+/** 同楼重复 ended 的合并窗口。 */
 const MVU_RERUN_DEBOUNCE_MS_ACU = 3000;
 /** 自适应降窗：同一聊天连续 N 轮观察窗窗满未见 started 后跳过观察窗。 */
 const MVU_GATE_OBSERVE_MISS_LIMIT_ACU = 3;
@@ -124457,7 +124547,7 @@ function resetObservationStats_ACU() {
     observeStats_ACU.chatKey = '';
     observeStats_ACU.missCount = 0;
 }
-// ═══ [W4] 闸门 ═══
+// ═══ 闸门 ═══
 function buildGateResult(wait, reason, delayed, suspended) {
     return {
         reason,
@@ -124560,7 +124650,7 @@ function schedulePollTick(wait, delay) {
     }, delay);
 }
 /**
- * [W4] 自动链统一入口前的延后闸门。
+ * 自动链统一入口前的延后闸门。
  *
  * 判定序（与需求一致）：
  *   ① isDuringExtraAnalysis() === true → 直接挂起等待（优先于降窗：真在飞绝不抢跑）；
@@ -124608,7 +124698,7 @@ function waitForMvuAnalysisToSettle_ACU() {
         }
         else if (isObservationBypassed_ACU()) {
             // ②降窗：本聊天连续窗满未见 started → 不开窗、不建定时器，同步放行。
-            // 竞态兜底：放行后若 MVU 才起解析，其 ended 会经 [W5]「已登记→清记录→重跑」补权威轮。
+            // 放行后才开始解析时，ended 可以清除该楼的处理记录并重跑。
             if (pendingGateWait_ACU === wait)
                 pendingGateWait_ACU = null;
             return Promise.resolve(buildGateResult(null, 'observation_bypassed', false, false));
@@ -124638,7 +124728,7 @@ function notifyMvuAnalysisStarted_ACU() {
     if (wait && !wait.settled && wait.phase === 'observe')
         enterSuspendPhase_ACU(wait);
 }
-/** MVU ended 事件入口：深度 -1（不低于 0）→ 收口判定；随后走 [W5] 联动重跑判定。 */
+/** 收到 ended 时减少解析深度，随后检查能否放行等待或补跑。 */
 function notifyMvuAnalysisEnded_ACU() {
     mvuAnalysisDepth_ACU = Math.max(0, mvuAnalysisDepth_ACU - 1);
     const wait = pendingGateWait_ACU;
@@ -124665,7 +124755,7 @@ function isIgnoreMvuUpdateEnabled_ACU() {
         return false;
     }
 }
-// ═══ [W5] 解析完成 / 手动重试联动 ═══
+// ═══ 解析完成 / 手动重试联动 ═══
 /**
  * 收到 ended 后判断要不要再跑一轮自动链。
  *
@@ -124729,7 +124819,7 @@ async function runMvuRerun_ACU(messageId, chatKey, hasReplacement, hasTableFill)
 }
 // ═══ 装配 / 卸载 ═══
 /**
- * 装配 MVU 联动：注册 started/ended 监听，并注入 [W5] 的重跑入口。
+ * 注册 MVU 的 started/ended 监听，并注入重跑入口。
  * 由 presentation/bootstrap/init.ts 在宿主 eventSource 就绪后调用一次；重复调用先卸后装（幂等）。
  * @returns 注销函数
  */
@@ -124815,7 +124905,6 @@ function attemptToLoadCoreApis_ACU() {
     // （chatId/eventSource/eventTypes/chat/saveChat 等）必须通过 SillyTavern.getContext()
     // 才能拿到，而且 getContext() 返回的是"当前快照"，属性值会随酒馆状态变化。
     // 所以用 Proxy 包装：每次属性读取都重新调用 getContext() 取最新快照。
-    // （R1-06：油猴 iframe 模式已不存在，删除其扁平 API 分支。）
     // ═══════════════════════════════════════════════════════════════
     let stApi;
     {
@@ -125028,7 +125117,7 @@ async function handleNewMessageDebounced_ACU(eventType = 'unknown_acu', intent) 
             if (stopIfAutoFillRunStale_ACU('after_early_replace'))
                 return;
             const skipReplace_ACU = (ignoreMvuUpdate_ACU && isMvuRerun_ACU) || earlyReplaceDone_ACU;
-            // [W4 延后闸门] MVU 用「额外模型解析」时，自动填表与正文替换都要等解析结束后再跑。
+            // MVU 用「额外模型解析」时，自动填表与正文替换都要等解析结束后再跑。
             // 消费点选在这里的理由：本函数是两条自动链的唯一入口（正文替换 executeContentOptimization_ACU
             // 与填表 triggerAutomaticUpdateIfNeeded_ACU 都只在本函数尾部分叉），闸门放在防抖到期后、
             // 楼层解析与两链分叉之前，一次事件只会延后一次，不会两条链各自挂起；
@@ -125043,7 +125132,7 @@ async function handleNewMessageDebounced_ACU(eventType = 'unknown_acu', intent) 
                 return;
             if (mvuGate_ACU.mergedIntoExisting) {
                 // [防双跑] 本次触发并入了他人在飞等待：创建者放行后会按最新楼独自处理，
-                // 合并方继续跑=同楼正文替换/填表双跑各烧一次 AI（2026-09-05 日志实证），直接放弃本轮。
+                // 并入方退出，避免同一楼层重复执行正文替换和填表。
                 // 例外：创建者属于已作废的旧代次（重新生成 / 删楼后它会自行退出），由并入的最新一轮接手。
                 const ownerCancelled_ACU = mvuGateOwnerEventEpoch_ACU !== scheduledEventEpoch_ACU;
                 if (!ownerCancelled_ACU || latestAutoFillRunId_ACU !== scheduledRunId_ACU) {
@@ -125375,7 +125464,7 @@ const AGENT_WRITABLE_MODULES_ACU = ['hooks', 'infoGap', 'constraints', 'storyArc
  * required，由提升时的领域事务补齐），consistencyGroups 是不可拆开校验的跨字段
  * 一致性组（组内任一栏被写时，按合并后的有效值整体校验）。
  * S1 只做声明与缺栏计算，不在折叠/写入路径强制拒绝——partial 记录只进入受控分栏视图，
- * 不投影领域数组（T2 锁定：complete 同样不投影，完整条目只由整条 writes 路径产生）。
+ * 不投影领域数组（complete 同样不投影，完整条目只由整条 writes 路径产生）。
  */
 const AGENT_MODULE_FIELD_MATRIX_ACU = {
     hooks: {
@@ -125455,16 +125544,11 @@ function cloneAgentPromptSegments_ACU(segments) {
  *   pendingFixes 随快照携带并参与折叠/差分，
  *   与上游 pendingFixes 语义对齐（TT 六模块子集 + 单例）；
  * - 不耦合 simulation（scheduler/ledger 引用全部剥离）；
- * - P1 前缀指纹语义由 deps.isSnapshotPrefixCompatible 注入：legacy 与 checkpoint
+ * - 前缀指纹语义由 deps.isSnapshotPrefixCompatible 注入：legacy 与 checkpoint
  *   基线在采纳前必须通过指纹兼容检查，否则跳过（删楼/替换后拒绝复用旧基线）。
  */
 /**
- * parseField 记忆化：外层键是 deps 实例（不同校验器口径互不串味），内层键是每楼
- * 原始帧对象引用。写路径一律整体替换该字段对象（writeFrame_ACU 与
- * agent-module-store 的 assignment 提交都是 `message[FIELD] = 新对象`），
- * 因此换对象即天然失效，无需版本号。
- * test-audit 2026-09-29 移除了配套的调用计数器（folds/fieldParses/fieldMemoHits）：
- * 计数断言把夹具算术写成契约，正确性由逐字等价 keeper 锁定，性能回退不再由 CI 捕获。
+ * 帧解析缓存按校验器实例和原始帧对象引用分区。写入时整体替换帧对象，缓存随引用变化失效。
  */
 let fieldParseMemo_ACU = new WeakMap();
 function isRecord_ACU$a(value) {
@@ -125484,7 +125568,7 @@ function isFieldWrite_ACU(value) {
     return isRecord_ACU$a(value) && (value.unset === true || Object.prototype.hasOwnProperty.call(value, 'value'));
 }
 /**
- * 解析逐栏写集（S11-TT 融合提交的帧侧严格门）。
+ * 解析逐栏写集（融合提交的帧侧严格门）。
  * 结构损坏——模块/ID/栏目层不是对象、写入值既无 value 也非 unset、ID 为空——返回
  * null，由调用方把整条记录判为不可折叠并留下诊断；未知模块或栏目名只忽略，
  * 给后续版本新增栏目留余地。TT 六模块子集：userRequirements 单例不进分栏矩阵。
@@ -126081,7 +126165,7 @@ function hasSchema3Checkpoint_ACU(chat, deps) {
     });
 }
 /**
- * 可用的 schema 3 基线：存在、与楼层当前 swipe 一致、且通过 P1 前缀指纹兼容。
+ * 可用的 schema 3 基线：存在、与楼层当前 swipe 一致、且通过 前缀指纹兼容。
  * 只判存在会在基线失配时继续追 delta（空基线上的增量链退化）；
  * 注意不能用 fold 的 checkpointIndex 代替——它同样计入 legacy 基线，
  * 而 legacy 楼层上追 delta 会整体替换掉 legacy 全量（数据丢失）。
@@ -126211,7 +126295,7 @@ function foldAgentModuleSnapshot_ACU(chat, deps, throughIndex = chat.length - 1)
     // 结算 partial/failed 分支、用户要求维护、总纲维护），所以在折叠出口一次性重盖，
     // 而不是逐个调用点打补丁。
     // 只在「确实带了指纹、且水位被 delta 推过了基线水位」时才重算：无指纹的夹具与水位未推进的
-    // 常见路径零额外开销。这**不削弱** P1 前缀守卫——重盖记录的是「此刻这次折叠所依据的聊天前缀」，
+    // 常见路径零额外开销。这**不削弱** 前缀守卫——重盖记录的是「此刻这次折叠所依据的聊天前缀」，
     // 之后聊天真的变了（删楼/替换正文）照样会在下一次校验时失配被拒。
     if (contributed
         && typeof snapshot.settledPrefixFingerprint === 'string' && snapshot.settledPrefixFingerprint
@@ -126581,12 +126665,12 @@ function chatHasContinuationMaterial_ACU(chat) {
  * 条目 id 为主键，模块 revision 入 module_meta 表。行级 upsert/remove 与 revision
  * 校验在 SQL 层完成，变更行经 module_changes 追踪后可导出为楼层 delta 形态。
  *
- * (module,id,field) 逐栏层（S11-TT 双模 Mode F 复算用）：field_records/field_values
+ * (module,id,field) 逐栏层（复算用）：field_records/field_values
  * 物化折叠派生的分栏视图；applyFieldBatch 把一次逐栏提交接受的栏目写入作为单批次
  * 复算——乐观锁、栏名白名单与状态推导（complete/partial/legacy_unknown）与折叠语义
  * 同序；field_changes 追踪后由 exportDelta 追加导出 fieldUpserts。栏目值比较一律用
  * 键序无关的规范化 JSON。TT 适配：分栏层只跟踪栏目写集，不做领域提升、不碰领域
- * 表、不推进模块 revision（T2 锁定：partial/complete 均不投影领域数组，完整条目只
+ * 表、不推进模块 revision（partial/complete 均不投影领域数组，完整条目只
  * 由整条 writes 路径产生）；userRequirements 单例不进分栏矩阵。
  *
  * TT 适配（相对上游 0de0352）：
@@ -126703,7 +126787,7 @@ function recomputeFieldStatus_ACU(module, fields) {
 }
 /**
  * 物化分栏视图：提供折叠派生视图（fields）时按原样装载；未提供时只播种空视图
- * （T2 锁定：领域条目不自动播种为 legacy_unknown——legacy_unknown 只由折叠派生，
+ * （领域条目不自动播种为 legacy_unknown——legacy_unknown 只由折叠派生，
  * SQL 视图不自创血统）。栏目 revision 沿用装载值。
  */
 function loadFieldView_ACU(engine, fields) {
@@ -126835,7 +126919,7 @@ function applyRowWrite_ACU(engine, input) {
     }
 }
 /**
- * 逐栏批次复算（S11-TT Mode F 提交前校验用）。
+ * 逐栏批次复算（提交前校验用）。
  * 只写分栏层：乐观锁先行；未知栏目/非法 id/空批次抛错；值未变的栏目不推进栏目
  * revision；unset 撤销不存在的栏目即空操作；丢弃无栏目的草稿即空操作。
  * 不碰领域表、不推进模块 revision——生产持久化仍走帧内 fieldUpserts delta。
@@ -127038,7 +127122,7 @@ function readSnapshot_ACU(engine) {
 /**
  * 把折叠后的快照物化进独立内存库并返回行级视图。
  * 引擎初始化、建表或条目装载失败抛结构化错误；调用方负责 fail-closed 回退 JSON 校验链。
- * 第二参兼容两种形态：分栏快照（S11-TT 复算播种）或复用引擎（旧调用）；第三参为引擎。
+ * 第二参兼容两种形态：分栏快照（复算播种）或复用引擎（旧调用）；第三参为引擎。
  */
 async function materializeAgentModuleSqlView_ACU(snapshot, fieldsOrEngine, maybeEngine) {
     if (sqlViewCountersEnabled_ACU)
@@ -127466,7 +127550,7 @@ function parseAssignments_ACU(raw, mode) {
     return result;
 }
 /**
- * 把 UPDATE 拆成表名 / SET 段 / WHERE 段。WHERE 关键字只认字符串外的第一个（R7-04）：
+ * 把 UPDATE 拆成表名 / SET 段 / WHERE 段。WHERE 关键字只认字符串外的第一个：
  * 正则的非贪婪 SET…WHERE 会停在 'go where you want' 里的 where，把合法语句切坏。
  */
 function matchRestrictedUpdate_ACU(statement) {
@@ -127499,7 +127583,7 @@ function matchRestrictedUpdate_ACU(statement) {
     return null;
 }
 function splitStatements_ACU(sql) {
-    // 与写入期/回放期共用唯一分句实现（R1-05）；受限 DML 要求字符串必须闭合。
+    // 与写入期/回放期共用唯一分句实现；受限 DML 要求字符串必须闭合。
     return splitSqlStatements_ACU(sql, { strictQuotes: true });
 }
 function parseRestrictedSqlDml_ACU(sql) {
@@ -128155,7 +128239,7 @@ function parseAgentResearcherToolCalls_ACU(raw, prefill) {
     return null;
 }
 /**
- * 普通可写子代理的即时写工具解析（S11-TT 双模 Mode F）。
+ * 普通可写子代理的即时写工具解析。
  * write_sql 只在普通可写子代理的运行时提取；主 Agent 和终审仍用只读解析器。
  * 非工具输出返回 null（调用方按最终契约解析）；write_sql 形态非法时抛出协议错误。
  */
@@ -129817,7 +129901,7 @@ function applyChronologyDelta_ACU(existing, items, settledIndex, allowedEvidence
     return [...byId.values()];
 }
 /**
- * 应用年代学栏级修补（S11-TT Mode R patch 通道）。
+ * 应用年代学栏级修补（patch 通道）。
  * 只有显式出现的字段被修改；证据补丁仍按结算水位 + AI 楼层门校验；防线与 upsert 同强度。
  */
 function applyChronologyPatches_ACU(existing, patches, settledIndex, allowedEvidenceIndexes) {
@@ -130234,7 +130318,7 @@ function applyAgentConstraintRegistration_ACU(snapshot, add, retire, settledInde
 }
 /* ===================== *ViaSql 兼容入口 =====================
  * 原先在 JSON 事务链之后再物化一份 sql.js 易失视图复算校验，但失败一律被 catch 吞掉、
- * 照常返回 JSON 链结果——这层校验对结果没有任何影响，只是每次结算/修复/约束登记都多建一个库（R4-09）。
+ * 照常返回 JSON 链结果——这层校验对结果没有任何影响，只是每次结算/修复/约束登记都多建一个库。
  * 已移除复算；保留异步签名，调用方不变。业务校验、证据门与 pendingFixes 语义全部在 JSON 事务链里。
  */
 /** applyAgentModuleDelta_ACU 的兼容入口（异步签名保留）。 */
@@ -130259,7 +130343,7 @@ async function applyAgentConstraintRegistrationViaSql_ACU(snapshot, add, retire,
  * 叠加当前 swipe 的 delta。删楼让该楼 delta 消失，折叠结果回到剩余链。
  * schema 1 全量快照只在读取时当成 swipe 0 的基线，成功写入才升级。
  *
- * P1 加固保留：前缀指纹兼容门控、修订号乐观锁、宽容抢救诊断，一行不弱化。
+ * 读写约束：前缀指纹兼容门控、修订号乐观锁、宽容抢救诊断。
  */
 const IMPORTANCE_WEIGHTS_ACU = { high: 3, mid: 2, low: 1 };
 function isRecord_ACU$7(value) {
@@ -130886,7 +130970,7 @@ function foldAndRecordReadDiagnostics_ACU(messages) {
  * 读取当前生效的资料快照。
  * 从最近的 checkpoint 起按楼层顺序叠加当前 swipe 的 delta。全程无合法基线但存在损坏快照时，
  * 对最靠近末楼的一份做宽容抢救并记录诊断——数据消失必须可解释。水位不再按数组长度钳制。
- * P1 前缀指纹门控保留在折叠基线采纳环节（deps 注入）：水位前的删楼/替换使基线失配即跳过。
+ * 前缀指纹门控保留在折叠基线采纳环节（deps 注入）：水位前的删楼/替换使基线失配即跳过。
  * @param chat 聊天数组，缺省取当前聊天
  * @returns 折叠后的快照；没有任何资料时返回 settledThroughIndex = -1 的空快照
  */
@@ -131036,7 +131120,7 @@ async function writeAgentModuleFields_ACU(chat, targetIndex, fieldUpserts) {
 }
 /**
  * 一次性折叠快照与分栏视图，并保留损坏帧的结构化诊断供提交门禁使用。
- * （S11-TT：$FIELD 权威读取与融合提交共用同一折叠入口。）
+ * $FIELD 读取与逐栏提交共用同一折叠入口。
  */
 function readAgentModuleFoldState_ACU(chat) {
     return foldAgentModuleSnapshot_ACU(chat, agentModuleFrameDeps_ACU());
@@ -131234,9 +131318,9 @@ function fieldCommitApplyPromotion_ACU(snapshot, module, items, settledIndex, co
     return applyAgentModuleDelta_ACU(snapshot, delta, [module], settledIndex, completedStageNumbers, evidence).snapshot;
 }
 /**
- * 逐栏写齐（complete）的记录提升为正式领域条目（R4-02）。
+ * 逐栏写齐（complete）的记录提升为正式领域条目。
  *
- * 帧层仍按 T2 锁定：fieldUpserts 本身不投影领域数组。提升在提交层完成——把写齐的记录转成整行
+ * 帧层仍遵循同一规则：fieldUpserts 本身不投影领域数组。提升在提交层完成——把写齐的记录转成整行
  * upsert，走与整行契约同一个事务（同一套校验、证据门、卷生命周期与修订号推进），再以普通快照写入落盘。
  * 否则 $HOOKS_LEDGER 等读口与下游结算永远看不到逐栏结果，而工作流照样推进结算水位。
  * hooks / infoGap / chronology / webRefs 逐条试提升，单条不合规只留草稿；storyArc 有跨条约束（唯一 active 卷等），整批提升。
@@ -131293,14 +131377,14 @@ function fieldCommitPromote_ACU(input) {
     return { snapshot, changed, errors };
 }
 /**
- * 融合提交（S11-TT 双模 Mode F 生产入口）。
+ * 融合提交（生产入口）。
  *
  * 上游 agent-module-field-commit.ts 在此拆解并入现有帧/plan 路径，不另起文件、
  * 不另起写旁路：解析走受限 SQL 白名单（protocol），栏目校验走领域规则（本函数内
  * fieldCommitProblem_ACU，与事务层同强度），复算走 SQL 分栏层（只校验不持久化），
  * 持久化唯一形态是帧内 fieldUpserts delta（planAgentModuleFieldWrite_ACU），并受
- * P1 三门约束——聊天身份/目标楼层门、帧损坏门、保存前后基线/折叠回读门。
- * 有意不移植上游的领域提升（domainUpserts）：T2 锁定 partial/complete 均不投影
+ * 三门约束——聊天身份/目标楼层门、帧损坏门、保存前后基线/折叠回读门。
+ * 有意不移植上游的领域提升（domainUpserts）：partial/complete 均不投影
  * 领域数组，完整条目只由整条 writes 路径产生；删除既有领域条目同样不支持，
  * 请走整行 retire。
  */
@@ -131709,7 +131793,7 @@ function rejectSnapshotEdit_ACU(message, details) {
  * @param raw 用户编辑后的快照对象（可只带 hooks / infoGap / constraints / storyArc）
  * @param chat 聊天数组，缺省取当前聊天
  * @param options.expectedRevisions 用户载入草稿时各模块的修订号；与当前不一致说明编辑期间资料已被更新
- *   （通常是续写 Agent 写入），用陈旧草稿整体替换会抹掉那些写入，整份拒绝（R10A-09）
+ *   （通常是续写 Agent 写入），用陈旧草稿整体替换会抹掉那些写入，整份拒绝
  * @returns 落盘后的快照
  */
 async function replaceAgentModuleSnapshotByUser_ACU(raw, chat, options = {}) {
@@ -132343,7 +132427,7 @@ function getEnglishTableName(tableData, sheetKey) {
     return getPhysicalTableNameForSheet_ACU(tableData, sheetKey);
 }
 /**
- * CRUD 开放 API 与 AI 填表/SQL 差异回滚共用同一套身份锁判定（S2-2）：
+ * CRUD 开放 API 与 AI 填表/SQL 差异回滚共用同一套身份锁判定：
  * 锁不再只防 AI，也防外部脚本。返回冲突描述；null 表示无锁冲突。
  * - update：目标行被行锁锁定、目标列被列锁锁定、或目标格被单元格锁锁定时拒绝；
  * - delete：目标行被行锁锁定或含任一锁定单元格时拒绝（与 SQL 模式回滚语义一致）。
@@ -132566,7 +132650,7 @@ function toBooleanOption_ACU$1(value) {
 }
 /**
  * 旧调用约定允许把写入选项放在行数据里（如 insertRow('表', { 名称: 'x', isImportMode: true })）。
- * 读作选项后必须从数据里剔除，否则 SQLite 分支会把它当列名整笔拒绝（R9-06）。
+ * 读作选项后必须从数据里剔除，否则 SQLite 分支会把它当列名整笔拒绝。
  */
 const ROW_DATA_OPTION_KEYS_ACU = ['isImportMode', 'skipNotify', 'silent'];
 function stripRowDataOptionKeys_ACU(rowData) {
@@ -132575,7 +132659,7 @@ function stripRowDataOptionKeys_ACU(rowData) {
         delete data[key];
     return data;
 }
-/** row_id 是行身份（锁、向量索引都按它挂靠），CRUD 不允许改写（R9-05）。 */
+/** row_id 是行身份（锁、向量索引都按它挂靠），CRUD 不允许改写。 */
 function isRowIdColumn_ACU(englishColName, rawColName) {
     return englishColName === 'row_id' || String(rawColName).trim() === 'row_id';
 }
@@ -132699,7 +132783,7 @@ async function syncSummaryVectorIndexAfterTableEdit_ACU(tableName, sourceTableKe
 }
 async function finalizeTableEditAfterCommit_ACU(tableName, sourceTableKey, methodName, tableLatestFloorIndex, options) {
     let didNotifyThroughRefresh = false;
-    // S2-1：skipChatSave 提交只改运行时未写聊天帧，通知回调时以 persisted=false 明示未落盘
+    // skipChatSave 提交只改运行时未写聊天帧，通知回调时以 persisted=false 明示未落盘
     const notifyMeta = { persisted: !options.skipChatSave };
     await refreshMergedDataAndNotifyWithUI_ACU({ skipNotify: options.skipNotify, notifyMeta });
     didNotifyThroughRefresh = !options.skipNotify;
@@ -133299,7 +133383,7 @@ function installChronicleAutoCompression_ACU() {
 }
 
 /**
- * service/template/dormant-data-service.ts — 休眠数据可见性与唤醒（S3-4）
+ * service/template/dormant-data-service.ts — 休眠数据可见性与唤醒
  *
  * 职责：
  * 1. listDormantTables_ACU：从 V2 生命周期投影列出当前聊天的休眠表（含休眠楼层/时间/来源模板）。
@@ -133442,7 +133526,7 @@ function listDormantColumns_ACU() {
     return { ok: true, entries };
 }
 /**
- * 休眠完整性自检（S3-3）：校验每个 hidden 表的恢复来源可达，发现孤儿即报告。
+ * 休眠完整性自检：校验每个 hidden 表的恢复来源可达，发现孤儿即报告。
  *
  * 纯只读，不做任何修复或写入。判定语义与唤醒守卫（evaluateWakeGuards_ACU 首条）
  * 及 compaction 前滚的 fail-closed 条件（隐藏表缺 restoreSourceData 时拒绝写边界）
@@ -133619,7 +133703,7 @@ function getAcuTauriReady() {
     if (ready && typeof ready.then === 'function') {
         return { ready: false, promise: ready };
     }
-    // [L1] 宽容处理：TT ABI 的 ready 除布尔/Promise 外还可能是真值对象（如完成标记对象），
+    // 宽容处理：TT ABI 的 ready 除布尔/Promise 外还可能是真值对象（如完成标记对象），
     // 一律按真值视为就绪；仅 promise-like 走上面的等待分支。
     return { ready: Boolean(ready), promise: null };
 }
@@ -133671,7 +133755,7 @@ async function waitForAcuHostReady(maxWaitMs = 15000) {
         }
     };
     while (Date.now() - start < maxWaitMs) {
-        // [H1] 每轮重估宿主类型：TT 的 __TAURITAVERN__ ABI 可能晚于扩展注入，
+        // 每轮重估宿主类型：TT 的 __TAURITAVERN__ ABI 可能晚于扩展注入，
         // 循环外只读一次会把 tauri 固化为 false，导致 TT 下跳过 __TAURITAVERN__.ready 等待。
         const isTauri = isAcuTauriRuntime();
         if (getContextReady()) {
@@ -133684,7 +133768,7 @@ async function waitForAcuHostReady(maxWaitMs = 15000) {
         }
         await new Promise((r) => setTimeout(r, 100));
     }
-    // [H1] 终判同样用当轮重估值，不用循环外的固化快照
+    // 终判同样用当轮重估值，不用循环外的固化快照
     const finalIsTauri = isAcuTauriRuntime();
     return finalIsTauri ? (getAcuTauriReady().ready && getContextReady()) : getContextReady();
 }
@@ -134938,7 +135022,7 @@ function computeVectorNorm_ACU(vector) {
     return Math.sqrt(norm);
 }
 // T10：cosine 相似度，query 模长由调用方预计算传入（循环内只算点积与候选模长）。
-// T2：维度不一致直接返回 0，不再截断后照常打分——截断会把混维向量静默当成相似，
+// 维度不一致直接返回 0，不再截断后照常打分——截断会把混维向量静默当成相似，
 // 产生错误召回且难以察觉。维度一致的路径与改动前逐项等价。
 function cosineSimilarity_ACU(left, right, leftNorm) {
     if ((!Array.isArray(left) && !(left instanceof Float32Array))
@@ -135289,7 +135373,7 @@ async function runSummaryVectorRecall_ACU(options) {
     const userInput = normalizeText_ACU(options.userInput);
     if (!userInput)
         return { success: false, skipped: true, reason: 'empty_user_input' };
-    // P3：去重签名不含 source——同一次发送会经由 TavernHelper 包装与
+    // 去重签名不含 source——同一次发送会经由 TavernHelper 包装与
     // GENERATION_AFTER_COMMANDS 两个钩子各触发一次，source 不同导致签名不同、
     // 完整链路（关键词 AI + embedding + rerank + 世界书写回）跑两遍。
     // 加入 chatKey 防止切换聊天后相同文本被跨聊天误去重。
@@ -135669,7 +135753,7 @@ async function processSummaryVectorIndexBeforeGenerationWithUI_ACU(options = {})
     }
     if (shouldRebuildSummaryVectorIndexWithUI_ACU(result.reason)) {
         // 不用原生 confirm：TauriTavern 2.3.0 的原生 confirm 返回 Promise，会被当成「确定」直接执行
-        // G12-02：确认期间聊天可能被程序化切换；不复核会在另一个聊天上白烧一次 embedding 重建，
+        // 确认期间聊天可能被程序化切换；不复核会在另一个聊天上白烧一次 embedding 重建，
         // 旧聊天下次发送仍会提示重建。进确认框前捕获聊天身份，确认后不一致即放弃（发送层租约随后停发）。
         const chatScope = captureChatActionScope_ACU();
         const confirmed = await showCustomConfirm_ACU('交火索引需要重建', SUMMARY_VECTOR_SCHEME_REBUILD_CONFIRM_ACU, { confirmLabel: '重建' });
@@ -135952,7 +136036,7 @@ async function deleteCurrentSummaryVectorIndexFromChat_ACU() {
             const tagData = container?.[isolationKey];
             if (!tagData?.storageFrame?.summaryVectorIndexFrame)
                 return false;
-            // 写时复制后整体赋值（R5-11）：纯 V2 楼层上 metadata patch 是 no-op、不会换新容器，
+            // 写时复制后整体赋值：纯 V2 楼层上 metadata patch 是 no-op、不会换新容器，
             // 原地删除会连带改掉事务快照引用的同一对象，严格保存失败时回滚就成了空操作。
             const { summaryVectorIndexFrame: _removed, ...restFrame } = tagData.storageFrame;
             const nextContainer = { ...container, [isolationKey]: { ...tagData, storageFrame: restFrame } };
@@ -141046,7 +141130,7 @@ function assertChatContext_ACU(context) {
 /**
  * 信封校验结论记忆化：键是首楼 `_qrf_continuation` 字段的 raw 对象引用。
  *
- * 失效不变式（全仓 grep 实证，2026-09-27）：对 `_qrf_continuation` 的写入只有
+ * 缓存失效条件：对 `_qrf_continuation` 的写入只有
  *   ①replaceWithinQueue_ACU：`firstMessage[FIELD] = validatedCandidate`（整体替换新对象）；
  *   ②restoreFirstFloorField_ACU：还原 previousValue 或 delete（整体替换/删除）；
  *   ③宿主重新载入聊天：换新首楼对象与字段对象。
@@ -141435,7 +141519,7 @@ function isRetryableContinuationTransportError_ACU(error) {
     // 自造的类，instanceof 判定安全，保留。
     if (error?.name === 'AbortError')
         return false;
-    // 带 HTTP 状态码的错误按状态判定（R8-08）：401/403/404 这类配置错误重打只会按次数加延时空转，
+    // 带 HTTP 状态码的错误按状态判定：401/403/404 这类配置错误重打只会按次数加延时空转，
     // 408/429/5xx 才是瞬时失败。没有状态码的错误维持原先的宽松重试。
     const status = Number(error?.status);
     if (Number.isFinite(status) && status > 0)
@@ -142392,14 +142476,14 @@ function deltaTouched_ACU(delta) {
         || delta.storyArc.length || delta.storyArcPatches.length || delta.chronology.length || (delta.chronologyPatches ?? []).length);
 }
 /**
- * S11-TT 交付/结算门：最终契约是否带非空余量（含 patch 通道）。
+ * 交付/结算门：最终契约是否带非空余量（含 patch 通道）。
  * 运行时交付前与各结算重读点共用同一口径。
  */
 function continuationWorkflowContractTouched_ACU(delta) {
     return deltaTouched_ACU(delta);
 }
 /**
- * S11-TT 结算门：已即时保存又带非空余量的契约不得流入结算。
+ * 结算门：已即时保存又带非空余量的契约不得流入结算。
  * 余量非空不清零丢弃——直接 fail-closed 拒绝，由调用方按协议纠错处理。
  */
 function assertFieldWriteSettleable_ACU(input) {
@@ -142851,7 +142935,7 @@ async function runContinuationAgentWorkflow_ACU(input) {
             let modules = completionModules_ACU(maintainer, writes, completion);
             let appliedModules = [];
             if (maintainer.ok && maintainer.usedFieldWrites) {
-                // S11-TT：结算已逐栏即时保存，直接读回提交后快照，不再走旧最终写集覆盖。
+                // 结算已逐栏即时保存，直接读回提交后快照，不再走旧最终写集覆盖。
                 // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
                 assertFieldWriteSettleable_ACU({ agentName: MAINTAINER_NAME_ACU, usedFieldWrites: maintainer.usedFieldWrites, contractTouched: deltaTouched_ACU(maintainer.maintainer?.delta), researcherTouched: false });
                 if (input.readCommittedSnapshot) {
@@ -143597,7 +143681,7 @@ async function writeFloorRecord_ACU(chat, targetIndex, record) {
     }
 }
 /**
- * 会话记录的承载楼（R4-08）：与资料帧同口径，取 ≤ 物理末楼的最近 AI 楼。
+ * 会话记录的承载楼：与资料帧同口径，取 ≤ 物理末楼的最近 AI 楼。
  * TT 的工具楼 / 隐藏楼可被用户单独删除，会话挂上去会随之丢失。
  * 例外：最近 AI 楼之后已有挂着会话记录的旧楼（旧版本写在物理末楼的遗留），仍写物理末楼，
  * 否则按楼层顺序拼接时新消息会排到旧消息前面。
@@ -144647,15 +144731,8 @@ class ContinuationOrchestrator_ACU {
         });
     }
     /**
-     * 自动续写资格（只读）：一轮正文确认成功后，桥据此决定是否延迟触发下一轮。
-     * 只有「暂停且无停止原因、无待处理正文、无遗留错误、阶段可继续」的任务才有资格；
-     * 用户停止、时长/阶段数上限、大纲预览待确认、循环失败都会让资格消失。
-     *
-     * 输出必须同时交出资格与这份资格的归属（chatIdentity + taskId）：本方法读的是
-     * 「调用那一刻的当前聊天」，延迟链若只比 eligible，切聊天（导入/恢复走不重载的
-     * 同页换聊天）就会把 A 的延迟续写落到 B 的合格任务上。对照 retry 链——它的
-     * retryHostGenerationInner 与 getMatchingLocalRetryClaim 都核过聊天身份，
-     * 此前只有本链没核。（用函数名而非行号引用，行号会漂移。）
+     * 正文确认成功后，判断当前任务能否延迟触发下一轮自动续写。
+     * 资格和聊天、任务身份一并返回，供延迟执行前复核，防止续写落到切换后的聊天。
      */
     readAutoContinueState() {
         const chatIdentity = this.dependencies.getChatIdentity();
@@ -145046,7 +145123,7 @@ class ContinuationOrchestrator_ACU {
             await this.recordUserMessage_ACU(replanInstruction, '要求重新规划大纲');
         return this.withLease_ACU(async (_identity, lease) => {
             // 与 continueTask 同型登记控制器：否则 UI 重规划路径 planOutline_ACU 取不到 signal，「停止」无法中断这条最长 8192 token 的大纲请求。
-            // 登记放在租约回调内、清理覆盖整个回调（R4-11）：拿租约失败（BUSY）或提前返回时不在表里留下孤儿控制器。
+            // 登记放在租约回调内、清理覆盖整个回调：拿租约失败（BUSY）或提前返回时不在表里留下孤儿控制器。
             const controller = new AbortController();
             abortControllersByChat_ACU.set(chatIdentity, controller);
             try {
@@ -146724,8 +146801,7 @@ async function loadAgentWorldbookSnapshot_ACU() {
                 const title = normalizeGeneratedComment_ACU(raw, isolationPrefix);
                 // 正文逐字保留宿主原文（含首尾空白）：它会被精读回灌和终审证据原样引用，
                 // 裁掉就等于让模型读到的设定与用户写的不是同一份。判空才用 trim 后的结果。
-                // 类型口径与主注入管线一致（pipeline 的 entry.content || ''）：非字符串照常强转，
-                // 不在本次「不 trim」范围内顺手改成丢弃整条。
+                // 非字符串仍转成字符串，以便按正文处理。
                 const content = String(raw.content ?? '');
                 // 纪要另由事件概览/快照呈现，不在世界书资料域重复暴露。
                 if (isSummaryEntryComment_ACU(title))
@@ -149123,7 +149199,7 @@ class AgentSubagentRuntime_ACU {
             : rendered.messages;
         // 预算状态同样是运行时信息；首轮先给上限，之后随每个工具批次刷新剩余轮次与遥测。
         const baseMessages = insertBeforeTrailingPrefill_ACU(baseMessagesInitial, { role: 'system', content: renderReadBudgetNote(0) });
-        // S11-TT Mode F：可写角色经受控端口逐栏即时提交；只读角色与终审不提示该工具。
+        // 可写角色经受控端口逐栏即时提交；只读角色与终审不提示该工具。
         const fieldWritable = !!input.writeSql && writes.length > 0 && !isRequirementsMaintainer;
         const baseMessagesWithFieldHint = fieldWritable
             ? insertBeforeTrailingPrefill_ACU(baseMessages, { role: 'system', content: '可调用 {"action":"write_sql","sql":"受限 INSERT/UPDATE/DELETE SQL"} 逐栏即时提交。一次调用的 sql 可以包含多条语句，用分号隔开，不要拆成多次调用。id 和 expected_revision 可以不写：新行按 STORY-01、VOL-01、H001、E001、T001 顺序补号，修订号由系统按当前模块补上；显式写 expected_revision 时新行固定写 0，补已有行用回执 revisions 里的模块修订号。volume 没写 status 时第一条补 active、其余补 planned，同一时刻只能有一条 volume status 为 active；scope=story 不要写卷级栏目。sustaining_threads 与 payoff_targets 写成 \'["条目"]\'，target_stage_range 写成 \'{"min":6,"max":10}\'，字符串里的单引号写成两个单引号。只写职责模块，用回执中的实际 revision 与 $FIELD:模块:ID[:栏目] 补缺栏；仅 status=committed 的 accepted 已保存；partials/revisions=null 表示恢复状态不确定，先重新读权威帧，不得按旧 revision 补写。写齐全部栏目的条目会在提交时自动提升为正式条目（以回执 revisions 推进为准），不需要也不得在最终契约里整条重写；用过 write_sql 后最终契约必须交空 delta，不得重复提交已写栏目。' })
@@ -149138,7 +149214,7 @@ class AgentSubagentRuntime_ACU {
         let pendingResearchEvidence = '';
         const expandedReads = [];
         let toolRoundsUsed = 0;
-        // S11-TT Mode F 写轮状态：与 read/search 轮次独立预算，当次派工内即时保存。
+        // 写轮状态：与 read/search 轮次独立预算，当次派工内即时保存。
         let writeRoundsUsed = 0;
         const maxWriteRounds = fieldWritable ? Math.max(1, input.budget.maxIterations) : 0;
         let usedFieldWrites = false;
@@ -149202,7 +149278,7 @@ class AgentSubagentRuntime_ACU {
         // 跨轮未清偿的被拒条目：模型在续写里没有重发修正版就不能算完成，否则条目会被静默丢掉。
         let outstanding = [];
         /**
-         * S11-TT 交付门（选a）：已即时保存又带非空最终余量时，不交付余量——
+         * 交付门：已即时保存又带非空最终余量时，不交付余量——
          * 按协议纠错要求模型把余量移入 write_sql（或打回重写）。余量非空不清零丢弃；
          * 预算耗尽仍有余量时由外层 maxCalls 兜底失败，不静默流入结算。
          * 弹回的余量不合入 accumulated（否则纠错不可满足）；弃置拦截位 remainderBounced
@@ -149333,7 +149409,7 @@ class AgentSubagentRuntime_ACU {
                     pendingResearchEvidence = '';
                 }
                 transcript.push({ role: 'assistant', content: rawText || '(空输出)' });
-                // S11-TT Mode F：write_sql 与 read/search 同批出现时先执行即时写，再走读取流。
+                // write_sql 与 read/search 同批出现时先执行即时写，再走读取流。
                 const writeCalls = fieldWritable ? toolCalls.filter((item) => item.kind === 'write_sql') : [];
                 const readCalls = toolCalls.filter(item => item.kind !== 'write_sql');
                 if (writeCalls.length) {
@@ -150438,7 +150514,7 @@ class ContinuationAgentTurnPlanner_ACU {
                     isCurrent: identity => request.isInternalRequestCurrent(identity),
                     signal: request.signal,
                     // 不开放 write_sql：补足只返回候选，由持租约的编排器复核锚点与资料指纹后统一提交。
-                    // 逐栏写会在子代理运行中直接落盘，绕过复核并改变指纹，补足必然判 STALE 失败（R4-03）。
+                    // 逐栏写会在子代理运行中直接落盘，绕过复核并改变指纹，补足必然判 STALE 失败。
                 });
                 return mapPayload(result);
             },
@@ -151385,7 +151461,7 @@ class ContinuationAgentTurnPlanner_ACU {
     }
     async runFixedWorkflow_ACU(action, request, context, ledger, budget, chat, apiDependencies) {
         await this.prepareFixedWorkflowStructure_ACU(action, request, context, budget, chat, apiDependencies);
-        // R4-06：工作流可能持续数分钟。原地编辑或 swipe 末楼不会改变楼层引用，租约也看不见；
+        // 工作流可能持续数分钟。原地编辑或 swipe 末楼不会改变楼层引用，租约也看不见；
         // 记下每楼的引用、swipe 与正文，落盘前复核，变了就按 STALE 拒绝，不把旧结算挂到新内容上。
         const chatAnchor = chat.map(message => ({ message, swipeId: message?.swipe_id, mes: message?.mes }));
         const assertChatUnchangedForWorkflow_ACU = () => {
@@ -151430,7 +151506,7 @@ class ContinuationAgentTurnPlanner_ACU {
             settledIndex: Math.max(0, chat.length - 1),
             completedStageNumbers: context.execution.task.stages.filter(stage => stage.status === 'completed').map(stage => stage.stageNumber),
             allowedEvidenceIndexes: aiEvidenceIndexes,
-            // S11-TT：工作流内已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
+            // 工作流内已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
             readCommittedSnapshot: () => readAgentModuleSnapshot_ACU(chat),
             // 派工前把本地契约结算的资料先落帧（水位与挂账不变）；落盘前同样复核楼层与租约。
             syncSnapshot: async (snapshot) => {
@@ -151466,7 +151542,7 @@ class ContinuationAgentTurnPlanner_ACU {
                     createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
                     isCurrent: identity => request.isInternalRequestCurrent(identity),
                     signal: request.signal,
-                    // S11-TT Mode F：固定工作流内的可写子代理同样经受控端口逐栏即时保存。
+                    // 固定工作流内的可写子代理同样经受控端口逐栏即时保存。
                     writeSql: async (write) => commitAgentModuleFieldWrites_ACU({
                         chat, targetIndex: chat.length - 1, sql: write.sql, role: write.role,
                         resolvePage: write.resolvePage, isCurrent: write.isCurrent, revisionWindow: write.revisionWindow,
@@ -151511,7 +151587,7 @@ class ContinuationAgentTurnPlanner_ACU {
                 return review.output;
             },
         });
-        // P1 与派工结算路径同强度：水位推进后刷新前缀指纹，否则写盘被指纹门拒绝；
+        // 与派工结算路径同强度：水位推进后刷新前缀指纹，否则写盘被指纹门拒绝；
         // 落盘前复核租约，在途停止时楼层扩展字段绝不能照常写入。
         // 先复核楼层与正文未变，再刷新前缀指纹：此时按当前聊天算出的指纹就是工作流开始时的值，不会把在途编辑「洗白」。
         assertChatUnchangedForWorkflow_ACU();
@@ -151800,7 +151876,7 @@ class ContinuationAgentTurnPlanner_ACU {
                     createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
                     isCurrent: identity => request.isInternalRequestCurrent(identity),
                     signal: request.signal,
-                    // S11-TT Mode F：按需单独派工的可写子代理同样经受控端口逐栏即时保存。
+                    // 按需单独派工的可写子代理同样经受控端口逐栏即时保存。
                     writeSql: async (write) => commitAgentModuleFieldWrites_ACU({
                         chat, targetIndex: chat.length - 1, sql: write.sql, role: write.role,
                         resolvePage: write.resolvePage, isCurrent: write.isCurrent, revisionWindow: write.revisionWindow,
@@ -151841,7 +151917,7 @@ class ContinuationAgentTurnPlanner_ACU {
             const result = item.result;
             if (result.maintainer) {
                 try {
-                    // S11-TT：已即时保存的栏目在批前读过的帧基线里，不再走旧最终写集覆盖。
+                    // 已即时保存的栏目在批前读过的帧基线里，不再走旧最终写集覆盖。
                     // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
                     assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: continuationWorkflowContractTouched_ACU(result.maintainer.delta), researcherTouched: false });
                     const committed = result.usedFieldWrites ? nextSnapshot : null;
@@ -151913,7 +151989,7 @@ class ContinuationAgentTurnPlanner_ACU {
             }
             if (result.arc) {
                 try {
-                    // S11-TT：已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
+                    // 已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
                     // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
                     assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: continuationWorkflowContractTouched_ACU(result.arc.delta), researcherTouched: false });
                     const committed = result.usedFieldWrites ? nextSnapshot : null;
@@ -151977,7 +152053,7 @@ class ContinuationAgentTurnPlanner_ACU {
             }
             if (result.researcher) {
                 // 与总纲分支同理：只换快照，不推进结算水位——百科条目不是正文事实。
-                // S11-TT：已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
+                // 已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
                 // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
                 assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: false, researcherTouched: result.researcher.items.length > 0 || (result.researcher.patches?.length ?? 0) > 0 });
                 const settled = result.usedFieldWrites
@@ -152985,12 +153061,12 @@ async function runInitChainRound_ACU(scheduledGeneration, label, body) {
         }
     }
 }
-// [M3] 最近一轮延迟重建中 merged refresh 是否已成功过；异常恢复时避免对同一轮重复刷新
+// 最近一轮延迟重建中 merged refresh 是否已成功过；异常恢复时避免对同一轮重复刷新
 let lastDelayedRebuildRefreshOk_ACU = false;
 function describeError_ACU(error) {
     return error instanceof Error ? (error.stack || error.message) : String(error);
 }
-/** [M3] 延迟重建/事件处理失败后的兜底：logError 并尽力补调一次已有的轻量恢复（merged refresh）。 */
+/** 延迟重建/事件处理失败后的兜底：logError 并尽力补调一次已有的轻量恢复（merged refresh）。 */
 async function recoverDelayedRebuildFailure_ACU(scope, error) {
     logError_ACU(`${scope} 失败: ${describeError_ACU(error)}`);
     if (lastDelayedRebuildRefreshOk_ACU)
@@ -153026,7 +153102,7 @@ async function ensureInitialSeedCheckpointBeforeGeneration_ACU(reason, { allowPe
         return false;
     }
 }
-/** S3-3：休眠数据完整性自检（只读），发现问题经 ui-surface 警告并可跳转数据管理页。 */
+/** 休眠数据完整性自检（只读），发现问题经 ui-surface 警告并可跳转数据管理页。 */
 function runDormantIntegrityAuditQuietly_ACU(stage) {
     try {
         const audit = auditDormantDataIntegrity_ACU();
@@ -153064,7 +153140,7 @@ function notifyRuntimeTableCleared_ACU() {
     }
     catch (_) { }
 }
-// [L9] 此处字段集与 service/worldbook/injection-engine-state.ts resetScriptStateForNewChat_ACU（无效聊天名分支）的手写清空保持同步；
+// 此处字段集与 service/worldbook/injection-engine-state.ts resetScriptStateForNewChat_ACU（无效聊天名分支）的手写清空保持同步；
 // 差异：本 presentation 层版本额外 disposeStorageProvider()，clearRuntimeForNoActiveChat_ACU 还会 notifyRuntimeTableCleared_ACU()。字段变动需两边同步。
 function clearDerivedRuntimeState_ACU() {
     disposeStorageProvider();
@@ -153166,13 +153242,13 @@ function shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier, scheduledE
     return false;
 }
 /**
- * [H2/M3] CHAT_CHANGED 延迟重建链执行体（原 1200ms setTimeout 体迁入）：
+ * CHAT_CHANGED 的延迟重建顺序：
  * 持久化消息读取 → 模板应用 → merged refresh → SQLite snapshot hydrate → 向量索引预热/队列恢复。
  * 整体包一层 try/catch：缓存已清后的任何 await 抛错都记录并尽力轻量恢复，不产生未处理 rejection。
  */
 async function runChatChangedDelayedRebuild_ACU(chatFileName) {
     try {
-        lastDelayedRebuildRefreshOk_ACU = false; // [M3]
+        lastDelayedRebuildRefreshOk_ACU = false;
         const scheduledChatIdentifier_ACU = cleanChatName_ACU(chatFileName);
         // epoch 读取包 try/catch：单测 mock 未提供该导出（vitest 对其求值即抛错），降级为仅比对聊天身份
         let scheduledLifecycleEpoch_ACU;
@@ -153202,7 +153278,7 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName) {
         // reloadStorageProvider（保持既有两轮链路的完整语义与 fallback 状态机）。
         // UI 通知由 refreshMergedDataAndNotifyWithUI_ACU 内部完成。
         const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
-        lastDelayedRebuildRefreshOk_ACU = true; // [M3] 本轮合并刷新已成功
+        lastDelayedRebuildRefreshOk_ACU = true; // 本轮合并刷新已成功
         if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'merged refresh 后'))
             return;
         if (isSqliteMode()) {
@@ -153285,30 +153361,30 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName) {
             catch (restoreFlushError) {
                 logWarn_ACU('[交火向量索引] CHAT_CHANGED 恢复防抖归档队列失败:', restoreFlushError);
             }
-        // S0-4：聊天切换加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
+        // 聊天切换加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
         try {
             captureCheckpointVaultForCurrentChat_ACU();
         }
         catch (vaultError) {
             logWarn_ACU(`[删楼守卫] CHAT_CHANGED 保管库捕获失败: ${vaultError?.message}`);
         }
-        // S3-3：加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
+        // 加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
         runDormantIntegrityAuditQuietly_ACU('CHAT_CHANGED');
         logDebug_ACU('ACU: Chat data reload and UI refresh triggered after chat change (Delayed).');
     }
     catch (error) {
-        // [M3] 同步段已清派生缓存，此处任何失败都要兜底恢复，避免停留空白态
+        // 同步段已清派生缓存，此处任何失败都要兜底恢复，避免停留空白态
         await recoverDelayedRebuildFailure_ACU('CHAT_CHANGED 延迟重建', error);
     }
 }
 /**
- * [H2/M3] CHAT_CHANGED 处理体（原内联匿名回调迁出）：
+ * CHAT_CHANGED 分两个阶段处理：
  * - 同步段：中止在飞调用 → 无活动聊天早退 → 立即清派生缓存 → 重置脚本状态 → 重装意图钩子 → 加载预设；
  * - 延迟段：经 scheduleInitChainRun_ACU 互斥守卫入口排程（代次号 + running 标志，参照 chat-mutation-scheduler）。
  * 整体 try/catch 兜底，确保不再产生未处理 rejection。
  */
 // 每次 CHAT_CHANGED 处理开始时递增：处理过程中有 await，期间又切了聊天时，旧处理器回来后
-// 不得再排程——排程会推高代次，把新聊天已排好的重建判成过期（D01-02）。
+// 不得再排程——排程会推高代次，把新聊天已排好的重建判成过期。
 let chatChangedHandlerSeq_ACU = 0;
 async function handleChatChangedEvent_ACU(chatFileName) {
     const handlerSeq = ++chatChangedHandlerSeq_ACU;
@@ -153318,7 +153394,7 @@ async function handleChatChangedEvent_ACU(chatFileName) {
         //（表格填表/生理追踪等），避免用旧上下文的结果写入当前状态。
         abortOnChatMutation_ACU();
         // 还在组装提示词的填表请求没登记进上面的全局中止表；它们的目标楼层已换成新聊天的楼层，按目标守卫当场中止，
-        // 免得拿新聊天的世界书 / 角色数据拼进旧聊天的请求白花一次调用（D04-02）。
+        // 免得拿新聊天的世界书 / 角色数据拼进旧聊天的请求白花一次调用。
         abortTableFillRequestsWithStaleTarget_ACU();
         // [跨聊填表守卫] 清掉上一聊天遗留的自动填表防抖定时器（500ms 窗口）。
         // 它原本只被下一次同类事件覆盖清除，CHAT_CHANGED 链不碰它：切聊天后到期的旧定时器
@@ -153355,12 +153431,12 @@ async function handleChatChangedEvent_ACU(chatFileName) {
         void loadAgentWorldbookRuntimeControl_ACU(agentRuntimeRevision_ACU);
         // [新增] 切换角色卡（聊天）时，强制从新聊天记录的本地数据读取最新的表格并刷新UI
         logDebug_ACU('ACU: Chat changed, forcing reload of table data from new chat history.');
-        // [H2/M4] 排程 1200ms 延迟重建链：排程即递增代次号；同名聊天连续两次事件时，
+        // 排程 1200ms 延迟重建链：排程即递增代次号；同名聊天连续两次事件时，
         // 后排程者的代次更新，先到的定时器因代次不等被放弃，两个定时器不会并发重建。
         scheduleInitChainRun_ACU(1200, 'CHAT_CHANGED', () => runChatChangedDelayedRebuild_ACU(chatFileName));
     }
     catch (error) {
-        // [M3] 同步段在清缓存后任一 await 抛错：logError + 尽力一次轻量恢复
+        // 同步段在清缓存后任一 await 抛错：logError + 尽力一次轻量恢复
         await recoverDelayedRebuildFailure_ACU('CHAT_CHANGED 处理', error);
     }
 }
@@ -153429,11 +153505,11 @@ function stopHostGeneration_ACU() {
  * 经 scheduleInitChainRun_ACU 与 CHAT_CHANGED 延迟链共用互斥守卫。
  */
 async function runStartupChatInit_ACU(chatId) {
-    lastDelayedRebuildRefreshOk_ACU = false; // [M3]
+    lastDelayedRebuildRefreshOk_ACU = false;
     logDebug_ACU(`ACU: Initializing with current chat on load: ${chatId}`);
     await resetScriptStateForNewChat_ACU(chatId, { reason: 'startup_restore' });
     const agentRuntimeRevision_ACU = getAgentWorldbookRuntimeRevision_ACU();
-    // R9-10：与 CHAT_CHANGED 链一致，每个 await 之后复核聊天身份；切了聊天就停下，
+    // 与 CHAT_CHANGED 链一致，每个 await 之后复核聊天身份；切了聊天就停下，
     // 交给随后补跑的 CHAT_CHANGED 链，避免把旧聊天的表以新聊天身份 hydrate / 发布。
     const scheduledChatIdentifier_ACU = String(currentChatFileIdentifier_ACU || '');
     const abortedMidRun = (stage, epoch) => shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, epoch, `initWithChatId ${stage}`);
@@ -153467,17 +153543,17 @@ async function runStartupChatInit_ACU(chatId) {
     // 老卡（有聊天历史）从聊天记录合并数据建表；新卡（无数据）由 refresh
     // 走 guide/模板基底，hydrate 失败或 degraded 时回退冷 reload。
     const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
-    lastDelayedRebuildRefreshOk_ACU = true; // [M3]
+    lastDelayedRebuildRefreshOk_ACU = true;
     if (abortedMidRun('merged refresh 后', scheduledLifecycleEpoch_ACU))
         return;
-    // S0-4：初始加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
+    // 初始加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
     try {
         captureCheckpointVaultForCurrentChat_ACU();
     }
     catch (e) {
         logWarn_ACU(`[删楼守卫] initWithChatId 保管库捕获失败: ${e?.message}`);
     }
-    // S3-3：初始加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
+    // 初始加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
     runDormantIntegrityAuditQuietly_ACU('initWithChatId');
     if (isSqliteMode()) {
         const envelope = refreshResult
@@ -153537,7 +153613,7 @@ function mainInitialize_ACU() {
         void notifyAcuTauriVersionIfOutdated_ACU();
         loadSettings_ACU();
         installChronicleAutoCompression_ACU();
-        // S0-4：注册插件保存后的 checkpoint 保管库同步（删楼恢复的影子基线）。
+        // 注册插件保存后的 checkpoint 保管库同步（删楼恢复的影子基线）。
         installCheckpointDeleteGuard_ACU();
         // TT 帧架构：续写基线跟随表格 checkpoint 落层 + 删楼恢复适配（与删楼守卫并列，函数幂等）。
         installMaterialCheckpointScheduler_ACU();
@@ -153565,8 +153641,7 @@ function mainInitialize_ACU() {
                     logDebug_ACU('[提示词模板] 已注册 CHAT_COMPLETION_SETTINGS_READY 事件监听（on）');
                 }
             }
-            // [L4] 与其余注册一致的 eventTypes 存在性守卫（eventSource/eventTypes 整体缺失已有外层守卫）。
-            // [H2/M3] 处理体抽至模块级 handleChatChangedEvent_ACU：整体 try/catch，延迟链走互斥守卫入口。
+            // 与其余注册一致的 eventTypes 存在性守卫（eventSource/eventTypes 整体缺失已有外层守卫）。
             if (SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) {
                 // 删除当前聊天的补删要知道「切换前开着的是哪个聊天」：先记下插件加载时已打开的那个。
                 noteChatSwitchForDeletionGuard_ACU();
@@ -153825,7 +153900,7 @@ function mainInitialize_ACU() {
                     SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_ENDED, onGenerationEnded);
                 }
             }
-            // [W4/W5 MVU 联动] 额外模型解析事件接线：
+            // 接入 MVU 的额外模型解析事件：
             // · started/ended 喂给延后闸门，本库自动填表 + 正文替换要等解析结束后再跑（见 service/runtime/mvu-analysis-gate）；
             // · 解析结束时若本楼已被本库处理过（MVU 手动重试场景），清掉该楼 W1/W3 判重记录并再跑一轮——
             //   重跑走的就是 handleNewMessageDebounced_ACU 这个统一入口，因此同样受闸门约束（又有解析在飞则再等）。
@@ -153891,7 +153966,7 @@ function mainInitialize_ACU() {
                         try {
                             if (shouldProcessSummaryVectorIndex) {
                                 try {
-                                    // G14-10：「继续」类发送末楼是 AI 楼且发送框为空时兜底取宿主 params.prompt——它可能是
+                                    // 「继续」类发送末楼是 AI 楼且发送框为空时兜底取宿主 params.prompt——它可能是
                                     // 整段格式化提示词（文本补全后端可达数万字符）甚至非字符串，直接当用户输入向量化会
                                     // 失真并白烧 token。只接受字符串形态并截尾 500 字符，否则视为无用户输入（走 empty_user_input 跳过）。
                                     const promptFallbackText = typeof params?.prompt === 'string' ? params.prompt.slice(-500) : '';
@@ -153994,7 +154069,7 @@ function mainInitialize_ACU() {
                                         // 写回 params 和消息对象
                                         params.prompt = s1.finalMessage;
                                         lastMessage.mes = s1.finalMessage;
-                                        // [L6] 裸 emit 改走 chat-gateway 的统一出口（含 eventTypes 缺失降级与空值防御）
+                                        // 由聊天网关处理宿主事件缺失时的回退。
                                         emitMessageUpdated_ACU(lastMessageIndex);
                                         // 伪装激活时发送框已清空且由 release 交还：仅当原文仍是交还文本时才清（与无伪装语义一致）。
                                         if (disguise) {
@@ -154041,8 +154116,7 @@ function mainInitialize_ACU() {
                                 case 'failed':
                                 case 'aborted': {
                                     // 规划失败（重试耗尽或其它失败）与手动中止同口径：停掉本轮生成（S2 楼层未建，输入框原文保留供重试）。
-                                    // 注：此处只能截停已起的生成，拦不住宿主续发（无发送门控）；真中断要改 params.prompt，
-                                    // 超出本批口径，保持现状。
+                                    // 停止信号只截停已开始的生成。宿主仍可能按输入框内容发送。
                                     if (s2.manual || s2.apiRetriesExhausted === true || s2.blocked === true) {
                                         stopHostGeneration_ACU();
                                         // 宿主随后仍会按输入框入楼（无发送门控）：标记给「重新生成」补跑规划
@@ -154173,7 +154247,7 @@ function notifyTableUpdateCallbacksOnce_ACU(ctx, meta) {
     if (callbackCount === 0)
         return;
     // 修复：确保回调函数永远不会收到 null，而是收到一个空对象，增加稳健性。
-    // R9-17：每轮通知克隆一次交给回调，第三方原地修改不得改写运行时 canonical 视图。
+    // 每轮通知克隆一次交给回调，第三方原地修改不得改写运行时 canonical 视图。
     const dataToSend = currentJsonTableData_ACU ? JSON.parse(JSON.stringify(currentJsonTableData_ACU)) : {};
     callbacksSnapshot.forEach((callback, callbackIndex) => {
         try {
@@ -154564,7 +154638,7 @@ function createCoreDataApi(ctx) {
     return {
         // 导出当前表格数据
         exportTableAsJson: function () {
-            // R9-17：交出副本，第三方原地修改不得改写运行时 canonical 视图（锁判定、注入都读它）
+            // 交出副本，第三方原地修改不得改写运行时 canonical 视图（锁判定、注入都读它）
             return currentJsonTableData_ACU ? JSON.parse(JSON.stringify(currentJsonTableData_ACU)) : {};
         },
         // 导入并覆盖当前表格数据；默认外部导入会持久化，传 { persist:false } / { mode:'restore' } 时仅恢复运行时。
@@ -154761,7 +154835,7 @@ function createTableHistoryApi() {
  * presentation/bootstrap/api-groups/table-lock-api.ts
  * 表格锁定 API — 行/列/单元格锁定与特殊索引锁定
  *
- * 口径说明（R9-14）：
+ * 口径说明：
  * - 表用 sheetKey（如 sheet_xxx）寻址，不是表名；
  * - rowIndex / colIndex 是 0 基的「数据行 / 数据列」下标（不含表头行与 row_id 列），
  *   与 CRUD API（updateCell / updateRow 等）里 1 表示第一个数据行的行号口径不同；
@@ -154990,7 +155064,7 @@ function createTemplatePresetApi(ctx) {
                     updateGlobal: normalizedScope === 'global',
                     save: true,
                     persistChatScope: normalizedScope === 'chat',
-                    // S1-3：全局切换影响 inherit_global 聊天时经协调器，可能返回
+                    // 全局切换影响 inherit_global 聊天时经协调器，可能返回
                     // 破坏性 blockers；调用方确认后带 destructiveChangeConfirmed 重试。
                     destructiveChangeConfirmed: destructiveChangeConfirmed === true,
                 });
@@ -155309,7 +155383,7 @@ async function resetCurrentChatTableStateFromTemplate_ACU(templateData, options 
                             delete message.TavernDB_ACU_IsolatedData;
                     }
                     else if (typeof isolated === 'string') {
-                        // G14-04 同源加固：遗留字符串形态容器同样要清掉当前隔离键的旧槽，否则「游戏初始化」
+                        // 遗留字符串形态容器同样要清掉当前隔离键的旧槽，否则「游戏初始化」
                         // 后该楼层仍带着本标签的旧数据（与对象形态口径不一致）。解析成功才改写并按对象形态
                         // 回写（repo 层既有约定）；解析失败的损坏串原样保留，不静默销毁。
                         const parsedContainer = readIsolatedDataContainer_ACU(message);
@@ -155340,7 +155414,7 @@ async function resetCurrentChatTableStateFromTemplate_ACU(templateData, options 
                 });
                 if (!checkpoint.checkpoint)
                     throw new Error(checkpoint.error);
-                // S2-4：frame 拼装 + 单根断言收敛到 persist 层统一入口，违例抛错走下方快照回滚
+                // frame 拼装 + 单根断言收敛到 persist 层统一入口，违例抛错走下方快照回滚
                 writeInitFullCheckpointFrameV2_ACU({ chat, targetIndex, isolationKey, checkpoint: checkpoint.checkpoint });
                 const target = chat[targetIndex];
                 if (settings_ACU.dataIsolationEnabled)
@@ -155556,7 +155630,7 @@ function createPlotPresetApi(ctx) {
                     logDebug_ACU(`[API] importPlotPresetFromData: 新增预设 "${presetName}"`);
                 }
                 settings_ACU.plotSettings.promptPresets = presets;
-                // R9-16：保存失败时回滚预设库，不报「已成功导入」
+                // 保存失败时回滚预设库，不报「已成功导入」
                 const saveResult = saveSettingsAndNotify_ACU();
                 if (saveResult?.saved !== true) {
                     settings_ACU.plotSettings.promptPresets = previousPresets;
@@ -156001,8 +156075,8 @@ function setTableContextRules_ACU(kind, rules) {
 }
 
 /**
- * 合并配置（提示词 + 全局模板 + 删除范围）的导出与原子导入（R9-07）。
- * 合并总结已停用：导出不再写 merge / autoMerge 字段（R9-12）；导入仍接受旧文件里的这些字段。
+ * 合并配置（提示词 + 全局模板 + 删除范围）的导出与原子导入。
+ * 合并总结已停用：导出不再写 merge / autoMerge 字段；导入仍接受旧文件里的这些字段。
  *
  * 旧公开 API 与 V2 数据管理页共用这一份实现：
  * - 导出读设置里的提示词（旧实现读已停用弹窗的 DOM，恒为空）；
@@ -156127,7 +156201,7 @@ function importCombinedSettings_ACU() {
                 return;
             }
             try {
-                // R9-07：设置与模板一起导入，模板失败时整体回滚设置（与 V2 数据管理页共用实现）。
+                // 设置与模板一起导入，模板失败时整体回滚设置（与 V2 数据管理页共用实现）。
                 // 旧版这里会先报「提示词已导入」，再去同步已停用弹窗的控件而抛错，留下半截导入。
                 await importCombinedSettingsWithRollback_ACU(combinedData, {
                     source: 'import_combined',
@@ -156147,7 +156221,7 @@ function importCombinedSettings_ACU() {
     };
     input.click();
 }
-// 召回链路只读新版镜像（R5-06）：旧版指针迁移写出的仍是旧字段，召回照样要求重建。
+// 召回链路只读新版镜像：旧版指针迁移写出的仍是旧字段，召回照样要求重建。
 // 因此「迁移」直接按当前纪要表重建新版镜像，重建会顺带清掉旧版向量字段。
 async function migrateLegacySummaryVectorIndex_ACU() {
     try {
@@ -156255,7 +156329,7 @@ async function resetAllToDefaults_ACU() {
         return false;
     }
     try {
-        // [V1 收敛] 委托 service 事务式恢复默认提示词（含保存失败回滚），不再直写 settings_ACU。
+        // 委托 service 事务式恢复默认提示词（含保存失败回滚），不再直写 settings_ACU。
         const promptResetResult = resetAllPromptsToDefault_ACU();
         if (!promptResetResult.ok) {
             showToastr_ACU('error', promptResetResult.message || '恢复默认提示词失败，已回滚。');
@@ -156284,7 +156358,7 @@ async function resetAllToDefaults_ACU() {
 }
 // [新增] 使用通用模板覆盖最新层所有表格数据的函数
 async function overrideLatestLayerWithTemplate_ACU() {
-    // G12-02：确认框是异步全屏弹框，期间聊天可能被程序化切换；覆盖核心按「执行时刻」的聊天定位最新层，
+    // 确认框是异步全屏弹框，期间聊天可能被程序化切换；覆盖核心按「执行时刻」的聊天定位最新层，
     // 不复核会把破坏性覆盖落到用户没确认过的聊天上。进确认框前捕获聊天身份，确认后比对。
     const chatScope = captureChatActionScope_ACU();
     if (!(await showCustomConfirm_ACU('用模板覆盖最新一层', '此操作将使用当前通用模板覆盖聊天记录中最新一层的所有表格数据！\n\n' +
@@ -156473,7 +156547,7 @@ async function handleManualMergeSummary_ACU() {
 }
 function exportCombinedSettings_ACU() {
     try {
-        // R9-07：提示词读设置（旧实现读已停用弹窗的 DOM，恒为空，导出永远失败）；与 V2 共用导出内容。
+        // 提示词读设置（旧实现读已停用弹窗的 DOM，恒为空，导出永远失败）；与 V2 共用导出内容。
         const combinedData = buildCombinedSettingsExportPayload_ACU();
         if (!Array.isArray(combinedData.prompt) || combinedData.prompt.length === 0) {
             showToastr_ACU('warning', '没有可导出的提示词。');
@@ -156690,7 +156764,7 @@ function scanSeedPollution_ACU() {
         }
     }
     // B) global preset 库（只读 getTemplatePreset_ACU；预设名用 listTemplatePresetNames_ACU 枚举真实预设库）。
-    // G09-05：此前读一个从未挂载的 globalThis.__templatePresetsStoreForDiagnostics_ACU，恒回退到探测
+    // 此前读一个从未挂载的 globalThis.__templatePresetsStoreForDiagnostics_ACU，恒回退到探测
     // 「默认模板/标准模板」两个固定名——内置默认模板不在预设库里，这一节实际从不生效。
     // 现在直接枚举预设库；库为空时本节扫描 0 个预设（如实反映），不再猜测固定名。
     const candidates = (() => {
@@ -157222,7 +157296,6 @@ function createDataAdminApi(_ctx) {
             logError_ACU('migrateLegacyVectorIndex failed:', e);
             return recordDataAdminFailure_ACU('migrateLegacyVectorIndex', e);
         } },
-        // openVisualizer 由 settings-config 分组统一提供（R9-16：曾在此重复定义，启动时打重名告警）
         // 导入TXT链路（外部导入功能已剥离，保留占位注释说明 API 已移除）
         scanSeedPollution: async function () { try {
             return scanSeedPollution_ACU();
@@ -157416,7 +157489,7 @@ function createSettingsConfigApi(_ctx) {
                     logError_ACU('setUpdateConfigParams: Invalid params');
                     return false;
                 }
-                // [V1 收敛] 委托 service 事务式批量写入（含归一化与保存失败回滚）
+                // 委托 service 事务式批量写入（含归一化与保存失败回滚）
                 const patch = {};
                 if (typeof params.autoUpdateThreshold === 'number' && params.autoUpdateThreshold >= 0) {
                     patch.autoUpdateThreshold = Math.floor(params.autoUpdateThreshold);
@@ -157471,7 +157544,7 @@ function createSettingsConfigApi(_ctx) {
                 }
                 const availableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
                 const validKeys = sheetKeys.filter(key => availableKeys.includes(key));
-                // R9-16：保存失败时回滚内存并如实返回 false
+                // 保存失败时回滚内存并如实返回 false
                 const previous = { tables: settings_ACU.manualSelectedTables, has: settings_ACU.hasManualSelection };
                 settings_ACU.manualSelectedTables = validKeys;
                 settings_ACU.hasManualSelection = true;
@@ -157921,7 +157994,6 @@ function createWorldbookAiApi(_ctx) {
                 return false;
             }
         },
-        // 设置 0TK占用模式（开关已剥离，恒开启，API 移除）
         // 读取指定世界书条目的 Skill 元数据。Skill 存在世界书 comment block 中，外部插件不需要解析内部格式。
         getWorldbookEntrySkillMeta: async function (bookName, uid) {
             try {
@@ -158833,7 +158905,7 @@ const ctx = {
 };
 const sqlApi = createSqlApi(ctx);
 // --- 组装所有领域 API ---
-// [M7] 逐键合并并检测重名：保持 Object.assign「后注册者胜出」的既有语义，
+// 逐键合并并检测重名：保持 Object.assign「后注册者胜出」的既有语义，
 // 但对重复键打 warn 指明被覆盖方，避免静默覆盖（openVisualizer 曾在
 // data-admin-api 与 settings-config-api 中重复定义，现只保留 settings-config 一份）。
 const apiGroupEntries = [
@@ -158873,16 +158945,13 @@ topLevelWindow_ACU.AutoCardUpdaterAPI = api;
  */
 
 /**
- * 全局构建水印（右下角固定小字）：任何截图都能辨别设备实际运行的构建。
- * 角标缺失 = 设备没有加载本插件代码（缓存/CDN 旧版本）；角标时间戳旧 = 加载了旧构建。
- * 曾随 biotracker 面板实现（af269aa），biotracker 整层删除时被连带移除，此处以独立模块还回。
- * 构建时间戳由 rollup 注入 globalThis.__ACU_BUILD_STAMP__（每次 build 唯一，免手动维护）。
- * 只在数据库界面打开时显示（mount.ts 开关界面时切换）：常驻右下角会压在聊天页的发送键上。
+ * 构建水印显示打包时注入的时间戳，用于确认设备加载的版本。
+ * 仅在数据库面板打开时显示，避免遮挡聊天发送键。
  */
 const BUILD_BADGE_ELEMENT_ID_ACU = 'acu-build-stamp-badge';
 function readBuildStamp_ACU() {
     try {
-        const stamp = "20261129-0725";
+        const stamp = "20261130-1024";
         return typeof stamp === 'string' && stamp ? stamp : 'dev';
     }
     catch {
@@ -174817,7 +174886,7 @@ function acuCancelAnimationFrame(handle) {
 }
 
 /**
- * persistence — 新 UI 自己的 localStorage 持久化层（D14 / P0-4）
+ * persistence — 新 UI 自己的 localStorage 持久化层
  *
  * - 不复用旧 settings_ACU + saveSettingsAndNotify_ACU；新 UI 状态走独立 key
  * - 单一根 key：acu_v2_ui_state，值是 JSON。各 store 通过 sectionKey 读写自己的子节
@@ -175274,7 +175343,7 @@ const ACU_V2_BUILTIN_THEMES = [
 const ACU_V2_DEFAULT_THEME_ID = THEME_DEFAULT_DARK.id;
 
 /**
- * theme-types — 新主题系统类型（D14）
+ * theme-types — 新主题系统类型
  *
  * 与旧 src/presentation/theme/theme-types.ts 互不依赖。新主题不暴露兼容旧
  * inline-style 的兼容变量、不暴露 visualizer / toast / window-chrome 子集，
@@ -175310,7 +175379,7 @@ const TOKEN_VAR_MAP = {
 };
 
 /**
- * theme-store — 新 UI 主题状态（D14 / D16 / P0-4）
+ * theme-store — 新 UI 主题状态
  *
  * 设计要点：
  * - 内置主题 id 不可变，切换主题 = 切 activeId
@@ -175374,7 +175443,7 @@ function isSafeTokenValue(value) {
         return false;
     if (trimmed.includes('/*') || trimmed.includes('*/'))
         return false;
-    // R10B-16：反斜杠转义可把 url 写成「\75 rl(」绕过字面匹配，token 里一律不收转义
+    // 反斜杠转义可把 url 写成「\75 rl(」绕过字面匹配，token 里一律不收转义
     if (trimmed.includes('\\'))
         return false;
     // 能让界面加载外部资源的函数（含带前缀的 image-set）一律拒绝
@@ -175822,7 +175891,7 @@ const useDialogStore = defineStore("acu-v2-dialog", {
             };
         },
         /**
-         * R10A-01：切到其他聊天时，把属于旧聊天的当前与排队弹窗全部按取消处理。
+         * 切到其他聊天时，把属于旧聊天的当前与排队弹窗全部按取消处理。
          * 弹窗内容（删除范围、恢复目标、模板覆盖……）都是针对弹出时的聊天写的，
          * 在新聊天上点确认会把危险操作落到用户从未确认过的聊天。
          */
@@ -176257,7 +176326,7 @@ const useApiPresetStore = defineStore('acu-v2-api-presets', {
             return testApiConnection_ACU(apiConfig, options);
         },
         /**
-         * G02-03：模型列表只属于加载它时的那份草稿。切换预设 / 新建草稿 / 放弃修改 / 表单重载时
+         * 模型列表只属于加载它时的那份草稿。切换预设 / 新建草稿 / 放弃修改 / 表单重载时
          * 整份清空并换代，避免 alpha 端点的模型下拉与报错文案挂在 beta 表单下、误选写错模型名。
          */
         resetModelListState() {
@@ -176274,7 +176343,7 @@ const useApiPresetStore = defineStore('acu-v2-api-presets', {
             // 「拉取模型列表」是用户的显式刷新动作：跳过探活缓存读，避免 5 分钟 TTL 吞掉新配置。
             // 数据库直接发送的预设同样直接向端点要模型列表。
             { force: true, ...(apiConfig.sendChannel === 'direct' ? { sendChannel: 'direct' } : {}) });
-            // G02-03：加载期间切了预设/新建/放弃修改：迟到的结果已不属于当前表单，整份丢弃
+            // 加载期间切了预设/新建/放弃修改：迟到的结果已不属于当前表单，整份丢弃
             if (generation !== this.modelListGeneration)
                 return false;
             if (!result.success) {
@@ -176534,7 +176603,7 @@ function setFeatureApiPreset_ACU(target, presetName, options = {}) {
 }
 
 /**
- * plot-preset-store — 剧情推进页状态边界（D23）
+ * plot-preset-store — 剧情推进页状态边界
  *
  * Vue 组件只读写本 store；旧 settings_ACU 与 service 调用集中在这里。
  * 与 api-preset-store 一致：单下拉、当前活动 / 全局默认、抽屉里增删改。
@@ -176542,7 +176611,7 @@ function setFeatureApiPreset_ACU(target, presetName, options = {}) {
 function clone$2(value) {
     return JSON.parse(JSON.stringify(value ?? null));
 }
-/** R10B-12：改动前拍下 plotSettings，保存失败时原地还原（运行时可能持有同一个对象引用）。 */
+/** 改动前拍下 plotSettings，保存失败时原地还原（运行时可能持有同一个对象引用）。 */
 function snapshotPlotSettings_ACU() {
     ensureSettingsShape$1();
     return clone$2(settings_ACU.plotSettings);
@@ -176781,7 +176850,7 @@ const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
             const oldName = String(originalName || '').trim();
             const idxByNew = list.findIndex((p) => p?.name === newName);
             const idxByOld = oldName ? list.findIndex((p) => p?.name === oldName) : -1;
-            // R10A-10：新建或改名撞上另一个已有预设时 fail-closed，不静默覆盖它（改名时还会残留旧预设）。
+            // 新建或改名撞上另一个已有预设时 fail-closed，不静默覆盖它（改名时还会残留旧预设）。
             if (idxByNew >= 0 && newName !== oldName)
                 return false;
             if (oldName && oldName !== newName && idxByOld >= 0 && idxByNew < 0) {
@@ -176841,7 +176910,7 @@ const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
             this.refreshFromSettings();
             return saved;
         },
-        /** R10B-04：导入前列出会被同名覆盖的已有预设；JSON 无效或没有有效预设时返回 null。 */
+        /** 导入前列出会被同名覆盖的已有预设；JSON 无效或没有有效预设时返回 null。 */
         listImportConflicts(json) {
             let parsed;
             try {
@@ -176890,7 +176959,7 @@ const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
             if (!firstImportedName)
                 return null;
             plot.promptPresets = list;
-            // R10B-04：覆盖到当前生效预设时同步应用到运行时，否则运行时仍按旧内容执行
+            // 覆盖到当前生效预设时同步应用到运行时，否则运行时仍按旧内容执行
             const activeName = getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal: true });
             const activeImported = activeName ? list.find((preset) => preset?.name === activeName) : null;
             if (activeImported && presetPayloads.includes(activeImported)) {
@@ -177186,7 +177255,7 @@ async function canCloseUi() {
     return true;
 }
 /**
- * R10B-06：切页、切基础/高手模式、打开可视化编辑器同样会卸载当前页，
+ * 切页、切基础/高手模式、打开可视化编辑器同样会卸载当前页，
  * 页内未保存的草稿与关闭 UI 时面临同样的丢失，因此共用同一组守卫。
  */
 function canLeaveCurrentPage() {
@@ -177209,7 +177278,7 @@ const useRootShellStore = defineStore('acu-v2-root-shell', {
         isOpen: false,
         /** 后续打开 UI 时递增；MainArea 用它 remount 当前页，首次打开由页面 onMounted 自己刷新。 */
         openRefreshTick: 0,
-        /** 计数器形式的滚动重置信号；MainArea / 各页 scroll 容器订阅它在关闭后重置滚动位置（P0-6）。 */
+        /** 计数器形式的滚动重置信号；MainArea / 各页 scroll 容器订阅它在关闭后重置滚动位置。 */
         scrollResetTick: 0,
     }),
     actions: {
@@ -177568,12 +177637,12 @@ function syncContentReplaceAvailability() {
 }
 
 /**
- * router-store — 一级页路由（D18 / P0-3 / P0-6）
+ * router-store — 一级页路由
  *
  * 设计要点：
  * - 不引 vue-router；activePageId 直接驱动主区 <component :is>
  * - sidebar 数据驱动：`visiblePages` 按可见性过滤注册表
- * - P0-6：activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
+ * - activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
  *   抽屉 / 滚动是页面内部状态，不在路由层处理（关闭/重开不持久化）
  */
 const SECTION_KEY = 'router';
@@ -177692,7 +177761,7 @@ const useRouterStore = defineStore('acu-v2-router', {
             this.ensureActiveVisible();
         },
         /**
-         * R10B-20：按设置权威源整体刷新功能页入口。导入设置、恢复默认、切聊天、重新打开界面等
+         * 按设置权威源整体刷新功能页入口。导入设置、恢复默认、切聊天、重新打开界面等
          * 非仪表盘途径改了开关后调用，入口隐藏时一并收回当前页。
          */
         syncFeatureGatesFromSettings() {
@@ -178492,7 +178561,7 @@ const useVisualizerStore = defineStore('acu-v2-visualizer', {
             this.setDirty(true);
         },
         /**
-         * R10B-02：锁草稿按数据行/列下标记录，删行（删列）后必须同步平移；
+         * 锁草稿按数据行/列下标记录，删行（删列）后必须同步平移；
          * 否则保存时下标被解析到另一条 row_id / 另一列，原本锁住的行失去保护。
          */
         shiftLockDraftAfterDelete(sheetKey, axis, index) {
@@ -178855,7 +178924,7 @@ async function openVisualizerSurface_ACU(options = {}) {
         const previousPageId = existingPinia
             ? useRouterStore(existingPinia).activePageId
             : null;
-        // R10B-06：面板开着时进入编辑器会卸载当前页，页内未保存修改要先过守卫。
+        // 面板开着时进入编辑器会卸载当前页，页内未保存修改要先过守卫。
         // 新版界面内的入口（v2-shell）在切预设等前置动作之前自行检查，这里只拦外部调用。
         const visualizerAlreadyActive = existingPinia ? useVisualizerStore(existingPinia).isActive : false;
         if ((options.source ?? 'external-api') === 'external-api'
@@ -178956,7 +179025,7 @@ function useTemplateRuntimeChangeListener() {
 
 /**
  * 表级 API 预设覆盖按表名存储（settings_ACU.tableApiPresetOverridesByName）。
- * R10A-14：可视化器里的改名只是草稿，覆盖不能在改名那一刻迁移；
+ * 可视化器里的改名只是草稿，覆盖不能在改名那一刻迁移；
  * 模板提交成功后再按「已保存的旧名 → 新名」统一迁移。
  */
 function migrateTableApiPresetOverridesForRenames_ACU(base, next) {
@@ -179039,7 +179108,7 @@ function ensureEditableExportConfig(sheet) {
     return target;
 }
 /**
- * R10A-15：额外索引列按表头名匹配（extraIndexColumns / extraIndexColumnModes），
+ * 额外索引列按表头名匹配（extraIndexColumns / extraIndexColumnModes），
  * 改列名时同步过去，否则该列从额外索引里静默消失。
  */
 function renameExtraIndexColumn(sheet, previousName, nextName) {
@@ -179106,7 +179175,7 @@ function useVisualizerConfigEditing() {
             .map((name) => ({ value: name, label: name })),
     ]);
     const currentTableApiPreset = computed(() => {
-        // R10A-14：覆盖按已保存的表名读写，草稿改名在模板保存成功后才迁移
+        // 覆盖按已保存的表名读写，草稿改名在模板保存成功后才迁移
         const sheetName = persistedSheetNameForOverrides_ACU(visualizer.templateBaseData, visualizer.currentSheetKey, currentSheet.value?.name);
         if (!sheetName || !settings_ACU.tableApiPresetOverridesByName)
             return '';
@@ -179163,7 +179232,7 @@ function useVisualizerConfigEditing() {
         withSheet(sheet => {
             const previousName = stringValue(sheet.name).trim();
             sheet.name = nextName;
-            // 表身份靠规范化显示名 + tableAliases 匹配（S1-5）：改名时自动把旧名累积进
+            // 表身份靠规范化显示名 + tableAliases 匹配：改名时自动把旧名累积进
             // 别名链，后续切模板（含切回仍用原名的模板）能按别名认回同一张表，数据继承。
             // 规则与协调器 accumulateTableAliases_ACU 一致：canonical 去重、剔除新当前名
             // （当前名本身参与精确匹配，自指别名无意义）、结果为空则删字段。
@@ -180176,7 +180245,7 @@ async function saveGlobalTemplateSnapshot(orderedData, interactions, contextStil
     }
     if (!finalGlobalPresetName)
         return { status: 'cancelled' };
-    // R10A-03：命名/覆盖确认期间可能切了聊天；之后的模板切换会作用于「此刻」的聊天。
+    // 命名/覆盖确认期间可能切了聊天；之后的模板切换会作用于「此刻」的聊天。
     if (!contextStillMatches())
         return { status: 'context_changed' };
     const preparedSnapshot = sanitizeTemplateSnapshotForChat_ACU(templateObj);
@@ -180199,7 +180268,7 @@ async function saveGlobalTemplateSnapshot(orderedData, interactions, contextStil
     });
     if (!applied)
         throw new Error('模板快照应用失败。');
-    // S1-3：inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
+    // inherit_global 聊天下全局切换经协调器，失败（含破坏性 blockers）时
     // 全局预设名/生效模板未变，抛错让保存流程按失败收尾。
     if (typeof applied === 'object' && 'saved' in applied && applied.saved === false) {
         throw new Error(typeof applied.error === 'string' && applied.error ? applied.error : '模板快照应用失败。');
@@ -180247,7 +180316,7 @@ function useVisualizerSave(interactions = {}) {
                 toastStore.error('行数据增量与整表删除无法原子提交；请分别保存行数据和删表操作。', { muteable: false });
                 return false;
             }
-            // R10A-02：删表要连同模板一起原子提交。数据路径只硬删数据，模板里的表还在，
+            // 删表要连同模板一起原子提交。数据路径只硬删数据，模板里的表还在，
             // 重新载入后会以空表回来；markSaved('data') 还会把删除意图从草稿里抹掉。
             if (deletedSheetKeys.length > 0) {
                 toastStore.error('删除整张表需要连同模板一起提交；请使用「保存模板到当前聊天」完成删表。', { muteable: false });
@@ -180263,7 +180332,7 @@ function useVisualizerSave(interactions = {}) {
                 || templateChanges.mateChanged
                 || JSON.stringify(baseOrderWithoutDeleted) !== JSON.stringify(currentOrderWithoutDeleted);
             const hasLockChanges = visualizer.lockDirty;
-            // R10A-02：markSaved('data') 会把模板基线设成当前草稿，未提交的改表名/改列/调顺序会被当成
+            // markSaved('data') 会把模板基线设成当前草稿，未提交的改表名/改列/调顺序会被当成
             // 「已保存」吞掉。所以模板改动没保存时，数据路径只单独存行数据（基线只同步这几张表的行），
             // 锁和结构改动留给模板保存；模板保存又要求先清掉行数据增量，两条路由此分步走通。
             // 同一张表既改了列又改了行数据，行增量按旧列记录、模板按新列提交，无法分开保存。
@@ -180483,7 +180552,7 @@ function useVisualizerSave(interactions = {}) {
                     topLevelWindow_ACU.AutoCardUpdaterAPI?._notifyTableUpdate?.();
                 }
                 catch { }
-                // R10A-14：模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
+                // 模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
                 migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
                 if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
                     visualizer.markTemplateSavedWithPendingLocks();
@@ -180822,7 +180891,7 @@ function useVisualizerSave(interactions = {}) {
                     syncTemplateScope: true,
                     templateSource: templateScopeSource,
                     presetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: guideIsolationKey }),
-                    // 休眠溯源（S3-4）：结构编辑在当前模板内进行，被 hide 的表的来源模板即当前活跃预设。
+                    // 休眠溯源：结构编辑在当前模板内进行，被 hide 的表的来源模板即当前活跃预设。
                     hideSourcePresetName: resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true, isolationKey: guideIsolationKey }) || undefined,
                     source: 'visualizer_v2_save',
                     reason: 'visualizer_v2_schema_change',
@@ -180911,7 +180980,7 @@ function useVisualizerSave(interactions = {}) {
                 topLevelWindow_ACU.AutoCardUpdaterAPI?._notifyTableUpdate?.();
             }
             catch { }
-            // R10A-14：模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
+            // 模板提交成功后才把表级 API 预设覆盖从旧表名迁到新表名
             migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
             if (lockSaveFailed && (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0)) {
                 visualizer.markTemplateSavedWithPendingLocks();
@@ -181611,7 +181680,7 @@ function buildNewSheet_ACU(op, newKey, orderNo) {
     const updateConfigRaw = sanitizeAddSheetConfig_ACU(op?.updateConfig, buildDefaultUpdateConfig_ACU(), 'updateConfig');
     const updateConfig = { ...updateConfigRaw, uiSentinel: -1 };
     const exportConfig = sanitizeAddSheetConfig_ACU(op?.exportConfig, buildDefaultExportConfig_ACU(sheetName), 'exportConfig');
-    // G09-06：新建表本地必产 DDL（对齐 v3 的「DDL 必须非空且与表头逐列匹配」口径）。
+    // 新建表本地必产 DDL（对齐 v3 的「DDL 必须非空且与表头逐列匹配」口径）。
     // 此前 v2 add_sheet 不产 DDL，与 v3/保存链语义分叉；生成走与 fallback schema 同一份
     // 列身份契约（英文/ASCII 物理列名 + `-- 中文表头` 注释，首列 row_id INTEGER PRIMARY KEY）。
     const ddlHeaderRow = ['row_id', ...headers];
@@ -181783,7 +181852,7 @@ function applySheetContentPatch_ACU(sheet, sheetKey, rawPatch) {
             }
         });
         const newRow = new Array(headerRow.length).fill('');
-        // G09-06：新增行分配与编辑器 addRow 同款的临时 row_id（此前写 null——空 row_id 的行
+        // 新增行分配与编辑器 addRow 同款的临时 row_id（此前写 null——空 row_id 的行
         // 不进数据增量，模板保存时会被 normalizeCanonicalTableRows_ACU 按「该行已被删除」静默移除）。
         newRow[0] = createVisualizerTempRowId_ACU();
         headers.forEach((header, headerIndex) => {
@@ -182015,12 +182084,8 @@ function compileTemplateAssistantDraft_ACU(input) {
         }
         throw new Error('缺少合法 draft.operations');
     }
-    // G09-06【生产不可达，保留原因】：以下 v1/v2 增量协议编译路径在生产中不可达——
-    // 请求侧协议门禁恒为 v3（service.ts：UI 不传 protocolVersion，v3 请求下一律拒绝 v1/v2 输出）。
-    // 未删除的原因：v3 与 v1/v2 复用同一套解析/信封校验/提示词组装入口与大量辅助函数，
-    // 且 service 层众多共享基础设施测试以 v2 draft 作轻量夹具，整体删除波及面过大（见第二轮复审台账 G09-06）。
-    // 为防止未来重新接回 v2 时与 v3/保存链语义分叉：addRows 已分配编辑器同款临时 row_id
-    // （createVisualizerTempRowId_ACU），buildNewSheet_ACU 已本地必产 DDL（对齐 v3 硬性要求）。
+    // 生产请求仅使用 v3。以下 v1/v2 编译路径仍供共享的校验、提示词组装和测试使用。
+    // 旧协议的新增行也要分配可视化编辑器使用的临时 row_id，新表必须带 DDL。
     const protocolVersion = draft?.protocolVersion === 1 ? 1 : 2;
     const candidateData = clone_ACU$1(tempData);
     const orderedSheetKeys = getBaseOrderedSheetKeys_ACU(candidateData, input.sheetOrder);
@@ -182310,7 +182375,7 @@ function compileTemplateAssistantDraftV3_ACU(tempData, sheetOrder, currentSheetK
         const beforeName = String(sheet.name || targetSheetKey);
         const normalized = normalizeV3FullSheet_ACU(result.sheet, targetSheetKey);
         // 隐藏列集合与列/表别名存在 sourceData 里，模型看到的快照不含它们，回显自然会丢：
-        // 以本地原表为准合并回去，否则休眠列被唤醒、改名继承链断开（R6-05）。
+        // 以本地原表为准合并回去，否则休眠列被唤醒、改名继承链断开。
         const localSourceData = isObject_ACU(sheet?.sourceData) ? sheet.sourceData : {};
         TEMPLATE_ASSISTANT_V3_AUX_KEYS_ACU.forEach((key) => {
             if (Object.prototype.hasOwnProperty.call(localSourceData, key) && localSourceData[key] !== undefined) {
@@ -182704,9 +182769,7 @@ function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersion = 3)
     if (protocolVersion === 3) {
         return buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU();
     }
-    // G09-06【生产不可达，保留原因】：v2 分支生产零调用（UI 恒走默认 v3，协议门禁也拒绝 v2 输出）。
-    // 保留是因为 v2 存量提示词段迁移（G09-07）与部分测试以 v2 卡为夹具；如需彻底删除，
-    // 须先收敛 v2/v3 共享的解析/组装入口并重写以 v2 draft 为夹具的共享基础设施测试。
+    // v2 提示词仍供存量提示词迁移和测试使用。
     return [
         {
             role: 'SYSTEM',
@@ -183016,7 +183079,7 @@ function assertV3ContextBudget_ACU(payloadText) {
 function buildTemplateAssistantMessages_ACU(input, baseFingerprint) {
     const protocolVersion = input.protocolVersion === 3 ? 3 : (input.protocolVersion === 2 ? 2 : 3);
     const payload = buildUserPromptPayload_ACU(input, baseFingerprint, protocolVersion);
-    // G09-07：v3 请求下先迁移存量 v2 协议卡再组包，避免「严格使用 protocolVersion=2」旧卡与 v3 路由卡自相矛盾。
+    // v3 请求下先迁移存量 v2 协议卡再组包，避免「严格使用 protocolVersion=2」旧卡与 v3 路由卡自相矛盾。
     const normalized = migrateLegacyV2ProtocolSegmentsForRequest_ACU(normalizeAssistantPromptSegments_ACU(settings_ACU.templateAssistantPromptSegments), protocolVersion);
     const referenceText = buildTemplateAssistantEmbeddedReferenceText_ACU();
     const valueMap = buildAssistantPlaceholderContext_ACU(payload, referenceText);
@@ -183098,7 +183161,7 @@ function buildTemplateAssistantMessages_ACU(input, baseFingerprint) {
     return messages;
 }
 function setTemplateAssistantPrompt_ACU(segments) {
-    // G09-07：保存即迁移——存量 v2 协议卡在写回设置时替换为 v3 文案（一次性持久迁移），用户自定义卡原样保留。
+    // 保存即迁移——存量 v2 协议卡在写回设置时替换为 v3 文案（一次性持久迁移），用户自定义卡原样保留。
     const normalized = migrateLegacyV2ProtocolSegments_ACU(normalizeAssistantPromptSegments_ACU(segments));
     const result = withSettingsWrite_ACU(['templateAssistantPromptSegments'], () => {
         settings_ACU.templateAssistantPromptSegments = normalized;
@@ -183917,7 +183980,7 @@ function buildCoreProtocolCardV3_ACU() {
  * 保留原 token 字面量（不替换为空串），用户可从提示词直观看到「这个占位符没生效」。
  */
 function resolveAssistantSystemPrompt_ACU(segments, valueMap, protocolVersion = 3) {
-    // G09-07：v3 请求下先迁移存量 v2 协议卡，避免旧协议文案与 v3 核心协议卡自相矛盾（幂等）。
+    // v3 请求下先迁移存量 v2 协议卡，避免旧协议文案与 v3 核心协议卡自相矛盾（幂等）。
     const normalized = migrateLegacyV2ProtocolSegmentsForRequest_ACU(normalizeAssistantPromptSegments_ACU(segments), protocolVersion);
     if (normalized.length === 0) {
         const referenceText = buildTemplateAssistantEmbeddedReferenceText_ACU();
@@ -184254,7 +184317,7 @@ async function generateTemplateAssistantDraft_ACU(input) {
     let effectivePreset = overridePreset;
     if (!effectivePreset) {
         effectivePreset = settings_ACU.tableApiPreset || '';
-        // G09-04：兜底解析与面板/助手同口径——覆盖按「已保存表名」查（templateBaseData 优先），
+        // 兜底解析与面板/助手同口径——覆盖按「已保存表名」查（templateBaseData 优先），
         // 草稿改名未提交时不再按草稿名命中错的覆盖（或查空后静默回落整体配置）。
         const baseData = asObject_ACU(input?.templateBaseData);
         const persistedName = input.currentSheetKey ? String(baseData[input.currentSheetKey]?.name ?? '').trim() : '';
@@ -184522,9 +184585,9 @@ async function runTemplateAssistantSession_ACU(input) {
 }
 
 /**
- * 新版界面统一的下载入口（R10A-13 / R10B-18：v2 与 v3 只保留这一份实现）。
- * - 下载节点挂在 host document 上：扩展可能跑在 iframe 里，挂在当前 document 下载可能不触发；
- * - 延迟 revoke：WebView2/部分内核在 click 后立即 revoke 会取消下载，界面却已提示「已导出」。
+ * 新版界面共用的下载入口。
+ * 下载节点挂到宿主文档，确保嵌入环境能启动下载。
+ * 延迟释放对象地址，避免 WebView2 等内核取消刚开始的下载。
  */
 const DOWNLOAD_REVOKE_DELAY_MS_ACU = 1000;
 function downloadTextToHost_ACU(filename, text, type = 'application/json') {
@@ -184545,7 +184608,7 @@ function downloadJsonToHost_ACU(filename, data) {
 
 let guardController = createTemplateAssistantSessionGuard_ACU();
 /**
- * R10A-16：当前有效会话的编号。切表/重载会作废在飞会话（编号前进），
+ * 当前有效会话的编号。切表/重载会作废在飞会话（编号前进），
  * 被作废的旧会话结束时不得再改写共享状态（运行标志、错误信息、会话记录）。
  */
 let activeAssistantRunId = 0;
@@ -184566,7 +184629,7 @@ function joinChanges(changes) {
 }
 function resolveEffectiveTableApiPreset(visualizer = useVisualizerStore()) {
     const currentSheet = visualizer.currentSheet;
-    // G09-04：与结构页面板（R10A-14 修复后）同一口径——表级覆盖按「已保存表名」查，
+    // 与结构页面板使用同一口径——表级覆盖按「已保存表名」查，
     // 草稿改名未提交的窗口内，助手与面板命中同一份覆盖，不再按草稿名查空后静默回落到整体配置。
     // 新建未保存的表（templateBaseData 里没有）才回退草稿名。
     const currentTableName = persistedSheetNameForOverrides_ACU(visualizer.templateBaseData, visualizer.currentSheetKey, currentSheet?.name);
@@ -184766,7 +184829,7 @@ function headerNamesOf(sheet) {
     return headers.map((header) => String(header ?? '').trim());
 }
 /**
- * 草稿与编辑器当前内容的行级差异。R10A-05：按列名对比（原先按位置，列删除/重排后会记出一批错位的伪更新）；
+ * 草稿与编辑器当前内容的行级差异。按列名对比，避免列删除或重排时误报更新；
  * 新增列在旧行里视为空值。
  */
 function diffAssistantCandidateRows(previousSheet, candidateSheet) {
@@ -184815,7 +184878,7 @@ function diffAssistantCandidateRows(previousSheet, candidateSheet) {
     return ops;
 }
 /**
- * R10A-05：同一张表既改了列结构又改了行数据的草稿无路可存——模板保存只迁移结构、拒绝带数据增量，
+ * 同一张表既改了列结构又改了行数据的草稿无路可存——模板保存只迁移结构、拒绝带数据增量，
  * 数据保存拒绝混入模板改动。返回这类表的显示名，供应用前拦截。
  */
 function findSheetsMixingSchemaAndRowChanges(previousData, candidateData) {
@@ -184906,7 +184969,7 @@ function useVisualizerAssistant() {
     });
     const diffGroups = computed(() => buildVisualizerAssistantDiffGroups(latestResult.value, getResultAnchorSheetKey(latestResult.value) || visualizer.currentSheetKey));
     const highRiskItems = computed(() => buildVisualizerAssistantHighRiskItems(latestResult.value, getResultAnchorSheetKey(latestResult.value) || visualizer.currentSheetKey));
-    // T12：风险确认键改为 turn 级（turnId:index）。allHighRiskConfirmed 保留导出但语义
+    // 风险确认键改为 turn 级（turnId:index）。allHighRiskConfirmed 保留导出但语义
     // 委托到「最后一张可应用 final turn」的 turn 级确认，与 applyLatestDraft 的委托目标一致。
     const allHighRiskConfirmed = computed(() => {
         const result = latestResult.value;
@@ -184955,7 +185018,7 @@ function useVisualizerAssistant() {
     function loadPromptSegments() {
         const saved = settings_ACU.templateAssistantPromptSegments;
         if (Array.isArray(saved) && saved.length > 0) {
-            // G09-07：v2 时代保存的存量段先做协议卡迁移再展示——编辑器里不再显示过期的
+            // v2 时代保存的存量段先做协议卡迁移再展示——编辑器里不再显示过期的
             // 「严格使用 protocolVersion=2」文案；用户自定义卡原样保留。
             promptSegments.value = migrateLegacyV2ProtocolSegments_ACU(saved.map((seg) => ({
                 role: String(seg?.role || 'SYSTEM'),
@@ -185123,7 +185186,7 @@ function useVisualizerAssistant() {
         try {
             const result = await runTemplateAssistantSession_ACU({
                 tempData: cloneData(visualizer.tempData),
-                // G09-04：把已保存基线一并传给 service，端上兜底解析表级覆盖时与助手同口径（按已保存表名）。
+                // 把已保存基线一并传给 service，端上兜底解析表级覆盖时与助手同口径（按已保存表名）。
                 templateBaseData: visualizer.templateBaseData,
                 currentSheetKey: visualizer.currentSheetKey,
                 sheetOrder: [...visualizer.sheetOrder],
@@ -188006,7 +188069,7 @@ var _sfc_main$M = /*@__PURE__*/ defineComponent({
                 cards?.[cards.length - 1]?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
             });
         }
-        /** R10B-14：点删除时记下目标行本身，确认后按它重新定位；草稿在确认期间被重载就找不回，宁可放弃。 */
+        /** 点删除时记下目标行本身，确认后按它重新定位；草稿在确认期间被重载就找不回，宁可放弃。 */
         function locateRow(sheetKey, rowId, rowRef) {
             if (sheetKey !== visualizer.currentSheetKey)
                 return -1;
@@ -188058,8 +188121,8 @@ var _sfc_main$M = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-vdata[data-v-2b80fc88] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  min-width: 0;\n}\n.ub-vdata__bar[data-v-2b80fc88] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: var(--ub-s2) var(--ub-s3);\n  min-height: var(--ub-control-h-sm);\n}\n.ub-vdata__range[data-v-2b80fc88] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n}\n.ub-vdata__pager[data-v-2b80fc88] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s1);\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n}\n.ub-vdata__pager-input[data-v-2b80fc88] {\n  width: calc(var(--ub-u) * 64);\n}\n.ub-vdata__pager-text[data-v-2b80fc88] {\n  white-space: nowrap;\n}\n.ub-vdata__empty[data-v-2b80fc88] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s5) var(--ub-s4);\n  border: 1px dashed var(--ub-line);\n  border-radius: var(--ub-r-card);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-sm);\n}\n.ub-vdata__cards[data-v-2b80fc88] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  margin: 0;\n  padding: 0;\n  list-style: none;\n}\n.ub-vcard[data-v-2b80fc88] {\n  min-width: 0;\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-card);\n  background: var(--ub-panel);\n  box-shadow: var(--ub-card-shadow);\n  scroll-margin: var(--ub-s4);\n}\n.ub-vcard.is-locked[data-v-2b80fc88] {\n  border-color: color-mix(in srgb, var(--ub-accent) 45%, var(--ub-line-soft));\n}\n.ub-vcard__head[data-v-2b80fc88] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);\n  border-bottom: 1px solid var(--ub-line-soft);\n}\n.ub-vcard__no[data-v-2b80fc88] {\n  color: var(--ub-text);\n  font-family: var(--ub-mono);\n  font-size: var(--ub-fs-sm);\n  font-weight: 700;\n}\n.ub-vcard__spacer[data-v-2b80fc88] {\n  flex: 1 1 auto;\n}\n.ub-vcard__fields[data-v-2b80fc88] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\n}\n.ub-vcard__line[data-v-2b80fc88] {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: var(--ub-s3);\n}\n.ub-vcard__line.is-wide[data-v-2b80fc88] {\n  grid-template-columns: minmax(0, 1fr);\n}\n.ub-vfield[data-v-2b80fc88] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  min-width: 0;\n}\n.ub-vfield__label[data-v-2b80fc88] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n  min-height: var(--ub-control-h-sm);\n}\n.ub-vfield__name[data-v-2b80fc88] {\n  flex: 1 1 auto;\n  min-width: 0;\n  overflow: hidden;\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  font-weight: 700;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-vfield.is-locked .ub-vfield__name[data-v-2b80fc88] {\n  color: var(--ub-accent-ink);\n}\n.ub-vfield__locks[data-v-2b80fc88] {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n}\n.ub-vfield__value[data-v-2b80fc88],\n.ub-vfield__editor[data-v-2b80fc88] {\n  width: 100%;\n  min-height: var(--ub-control-h);\n  padding: calc(var(--ub-u) * 7) var(--ub-s3);\n  border: 1px solid transparent;\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n  color: var(--ub-text);\n  font: inherit;\n  font-size: var(--ub-fs-sm);\n  line-height: 1.6;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n}\n.ub-vfield__value[data-v-2b80fc88] {\n  cursor: text;\n  transition: border-color 0.14s ease, background 0.14s ease;\n}\n.ub-vfield__value[data-v-2b80fc88]:hover {\n  border-color: var(--ub-line);\n}\n.ub-vfield__value[data-v-2b80fc88]:focus-visible {\n  border-color: var(--ub-accent);\n  outline: none;\n}\n.ub-vfield__value.is-empty[data-v-2b80fc88] {\n  color: var(--ub-text-3);\n  font-style: italic;\n}\n.ub-vfield__editor[data-v-2b80fc88] {\n  display: block;\n  resize: none;\n  overflow: hidden;\n  border-color: var(--ub-accent);\n  background: var(--ub-input-bg);\n  box-shadow: 0 0 0 3px var(--ub-accent-soft);\n  outline: none;\n}\n.ub-vdata__add[data-v-2b80fc88] {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: var(--ub-s2);\n  width: 100%;\n  min-height: calc(var(--ub-u) * 48);\n  border: 1.5px dashed var(--ub-line);\n  border-radius: var(--ub-r-card);\n  background: transparent;\n  color: var(--ub-text-2);\n  font: inherit;\n  font-size: var(--ub-fs-sm);\n  font-weight: 650;\n  cursor: pointer;\n  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;\n}\n.ub-vdata__add[data-v-2b80fc88]:hover {\n  border-color: var(--ub-accent);\n  background: var(--ub-accent-soft);\n  color: var(--ub-accent-ink);\n}\n@media (max-width: 560px) {\n.ub-vcard__fields[data-v-2b80fc88] {\n    padding: var(--ub-s3);\n}\n}\n", "src/presentation-v3/surfaces/visualizer/VizDataView.vue#style-0-2b80fc88");
-var VizDataView_vue_vue_type_style_index_0_scoped_2b80fc88_lang = null;
+injectSfcStyle("\n.ub-vdata[data-v-81ce3e7c] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  min-width: 0;\n}\n.ub-vdata__bar[data-v-81ce3e7c] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: var(--ub-s2) var(--ub-s3);\n  min-height: var(--ub-control-h-sm);\n}\n.ub-vdata__range[data-v-81ce3e7c] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n}\n.ub-vdata__pager[data-v-81ce3e7c] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s1);\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n}\n.ub-vdata__pager-input[data-v-81ce3e7c] {\n  width: calc(var(--ub-u) * 64);\n}\n.ub-vdata__pager-text[data-v-81ce3e7c] {\n  white-space: nowrap;\n}\n.ub-vdata__empty[data-v-81ce3e7c] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s5) var(--ub-s4);\n  border: 1px dashed var(--ub-line);\n  border-radius: var(--ub-r-card);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-sm);\n}\n.ub-vdata__cards[data-v-81ce3e7c] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  margin: 0;\n  padding: 0;\n  list-style: none;\n}\n.ub-vcard[data-v-81ce3e7c] {\n  min-width: 0;\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-card);\n  background: var(--ub-panel);\n  box-shadow: var(--ub-card-shadow);\n  scroll-margin: var(--ub-s4);\n}\n.ub-vcard.is-locked[data-v-81ce3e7c] {\n  border-color: color-mix(in srgb, var(--ub-accent) 45%, var(--ub-line-soft));\n}\n.ub-vcard__head[data-v-81ce3e7c] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);\n  border-bottom: 1px solid var(--ub-line-soft);\n}\n.ub-vcard__no[data-v-81ce3e7c] {\n  color: var(--ub-text);\n  font-family: var(--ub-mono);\n  font-size: var(--ub-fs-sm);\n  font-weight: 700;\n}\n.ub-vcard__spacer[data-v-81ce3e7c] {\n  flex: 1 1 auto;\n}\n.ub-vcard__fields[data-v-81ce3e7c] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\n}\n.ub-vcard__line[data-v-81ce3e7c] {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: var(--ub-s3);\n}\n.ub-vcard__line.is-wide[data-v-81ce3e7c] {\n  grid-template-columns: minmax(0, 1fr);\n}\n.ub-vfield[data-v-81ce3e7c] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  min-width: 0;\n}\n.ub-vfield__label[data-v-81ce3e7c] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n  min-height: var(--ub-control-h-sm);\n}\n.ub-vfield__name[data-v-81ce3e7c] {\n  flex: 1 1 auto;\n  min-width: 0;\n  overflow: hidden;\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  font-weight: 700;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-vfield.is-locked .ub-vfield__name[data-v-81ce3e7c] {\n  color: var(--ub-accent-ink);\n}\n.ub-vfield__locks[data-v-81ce3e7c] {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  flex: 0 0 auto;\n}\n.ub-vfield__value[data-v-81ce3e7c],\n.ub-vfield__editor[data-v-81ce3e7c] {\n  width: 100%;\n  min-height: var(--ub-control-h);\n  padding: calc(var(--ub-u) * 7) var(--ub-s3);\n  border: 1px solid transparent;\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n  color: var(--ub-text);\n  font: inherit;\n  font-size: var(--ub-fs-sm);\n  line-height: 1.6;\n  overflow-wrap: anywhere;\n  white-space: pre-wrap;\n}\n.ub-vfield__value[data-v-81ce3e7c] {\n  cursor: text;\n  transition: border-color 0.14s ease, background 0.14s ease;\n}\n.ub-vfield__value[data-v-81ce3e7c]:hover {\n  border-color: var(--ub-line);\n}\n.ub-vfield__value[data-v-81ce3e7c]:focus-visible {\n  border-color: var(--ub-accent);\n  outline: none;\n}\n.ub-vfield__value.is-empty[data-v-81ce3e7c] {\n  color: var(--ub-text-3);\n  font-style: italic;\n}\n.ub-vfield__editor[data-v-81ce3e7c] {\n  display: block;\n  resize: none;\n  overflow: hidden;\n  border-color: var(--ub-accent);\n  background: var(--ub-input-bg);\n  box-shadow: 0 0 0 3px var(--ub-accent-soft);\n  outline: none;\n}\n.ub-vdata__add[data-v-81ce3e7c] {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: var(--ub-s2);\n  width: 100%;\n  min-height: calc(var(--ub-u) * 48);\n  border: 1.5px dashed var(--ub-line);\n  border-radius: var(--ub-r-card);\n  background: transparent;\n  color: var(--ub-text-2);\n  font: inherit;\n  font-size: var(--ub-fs-sm);\n  font-weight: 650;\n  cursor: pointer;\n  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;\n}\n.ub-vdata__add[data-v-81ce3e7c]:hover {\n  border-color: var(--ub-accent);\n  background: var(--ub-accent-soft);\n  color: var(--ub-accent-ink);\n}\n@media (max-width: 560px) {\n.ub-vcard__fields[data-v-81ce3e7c] {\n    padding: var(--ub-s3);\n}\n}\n", "src/presentation-v3/surfaces/visualizer/VizDataView.vue#style-0-81ce3e7c");
+var VizDataView_vue_vue_type_style_index_0_scoped_81ce3e7c_lang = null;
 
 const _hoisted_1$I = { class: "ub-vdata__bar" };
 const _hoisted_2$E = { class: "ub-vdata__range" };
@@ -188359,7 +188422,7 @@ function _sfc_render$L(_ctx, _cache, $props, $setup, $data, $options) {
 		/* NEED_HYDRATION, NEED_PATCH */
 	);
 }
-var VizDataView = /* @__PURE__ */ _export_sfc(_sfc_main$M, [["render", _sfc_render$L], ["__scopeId", "data-v-2b80fc88"]]);
+var VizDataView = /* @__PURE__ */ _export_sfc(_sfc_main$M, [["render", _sfc_render$L], ["__scopeId", "data-v-81ce3e7c"]]);
 
 var _sfc_main$L = /*@__PURE__*/ defineComponent({
     __name: 'VizManageView',
@@ -188805,7 +188868,7 @@ var _sfc_main$J = /*@__PURE__*/ defineComponent({
                 config.deleteColumn(index);
         }
         useUiCloseGuard(async () => {
-            // R10B-15：保存在途时不允许关闭（「丢弃」会复位保存状态，在途保存的收尾随后作用到已关闭的编辑器）
+            // 保存在途时不允许关闭（「丢弃」会复位保存状态，在途保存的收尾随后作用到已关闭的编辑器）
             if (visualizer.isActive && visualizer.isSaving) {
                 toastStore.warning('正在保存，请等保存完成后再关闭数据库编辑器。', { muteable: false });
                 return false;
@@ -188849,8 +188912,8 @@ var _sfc_main$J = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-viz[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\n}\n.ub-viz__rail[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 0 0 var(--ub-rail-w);\r\n  width: var(--ub-rail-w);\r\n  min-height: 0;\r\n  padding: var(--ub-s5) var(--ub-s3) var(--ub-s3);\r\n  border-right: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-nav-bg);\n}\n.ub-viz__brand[data-v-e4f3077e] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\r\n  padding: 0 var(--ub-s2);\n}\n.ub-viz__mark[data-v-e4f3077e] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  flex: 0 0 auto;\r\n  width: calc(var(--ub-u) * 36);\r\n  height: calc(var(--ub-u) * 36);\r\n  border-radius: 11px;\r\n  background: linear-gradient(140deg, var(--ub-accent), color-mix(in srgb, var(--ub-accent) 55%, var(--ub-text)));\r\n  color: var(--ub-on-accent);\r\n  font-size: var(--ub-fs-sm);\n}\n.ub-viz__brand-text[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  min-width: 0;\n}\n.ub-viz__brand-name[data-v-e4f3077e] {\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-md);\r\n  font-weight: 800;\n}\n.ub-viz__brand-tag[data-v-e4f3077e] {\r\n  overflow: hidden;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-2xs);\r\n  font-weight: 600;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-viz__rail-nav[data-v-e4f3077e] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  margin: var(--ub-s5) calc(var(--ub-s1) * -1) 0;\r\n  padding: 0 var(--ub-s1);\r\n  overflow-y: auto;\n}\n.ub-viz__main[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\n}\n.ub-viz__head[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: var(--ub-s2) var(--ub-s3);\r\n  flex: 0 0 auto;\r\n  min-height: calc(var(--ub-u) * 64);\r\n  padding: var(--ub-s2) var(--ub-s3) var(--ub-s2) var(--ub-page-pad);\n}\n.ub-viz__switcher[data-v-e4f3077e] {\r\n  display: none;\n}\n.ub-viz__titles[data-v-e4f3077e] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\n}\n.ub-viz__title[data-v-e4f3077e] {\r\n  overflow: hidden;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-xl);\r\n  font-weight: 800;\r\n  letter-spacing: -0.02em;\r\n  line-height: 1.25;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-viz__sub[data-v-e4f3077e] {\r\n  overflow: hidden;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-viz__conflict[data-v-e4f3077e] {\r\n  flex: 0 0 auto;\r\n  padding: 0 var(--ub-page-pad) var(--ub-s3);\n}\n.ub-viz__conflict-actions[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: var(--ub-s2);\r\n  margin-top: var(--ub-s2);\n}\n.ub-viz__scroll[data-v-e4f3077e] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  overflow-x: hidden;\r\n  overflow-y: auto;\r\n  overscroll-behavior: contain;\r\n  scrollbar-gutter: stable;\n}\n.ub-viz__page[data-v-e4f3077e] {\r\n  border: 0;\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  min-height: 100%;\r\n  max-width: calc(var(--ub-page-max) + var(--ub-page-pad) * 2);\r\n  margin: 0 auto;\r\n  padding: var(--ub-s2) var(--ub-page-pad) var(--ub-s8);\n}\n.ub-viz__state[data-v-e4f3077e] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s6) 0;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-sm);\n}\n.ub-viz__state--error[data-v-e4f3077e] {\r\n  flex-direction: column;\r\n  align-items: flex-start;\r\n  gap: var(--ub-s3);\n}\n.ub-viz__footer[data-v-e4f3077e] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  flex: 0 0 auto;\r\n  padding: var(--ub-s3) var(--ub-page-pad);\r\n  border-top: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-panel);\n}\n.ub-viz__status[data-v-e4f3077e] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-viz__status > i[data-v-e4f3077e] {\r\n  font-size: 0.85em;\r\n  color: var(--ub-ok);\n}\n.ub-viz__status.is-dirty[data-v-e4f3077e] {\r\n  color: var(--ub-text);\n}\n.ub-viz__status.is-dirty > i[data-v-e4f3077e] {\r\n  font-size: 0.6em;\r\n  color: var(--ub-warn);\n}\n.ub-viz__save[data-v-e4f3077e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  justify-content: flex-end;\r\n  gap: var(--ub-s2);\n}\n@media (max-width: 760px) {\n.ub-viz__rail[data-v-e4f3077e] {\r\n    display: none;\n}\n.ub-viz__head[data-v-e4f3077e] {\r\n    min-height: 0;\r\n    padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s3);\n}\n.ub-viz__titles[data-v-e4f3077e] {\r\n    display: none;\n}\n.ub-viz__switcher[data-v-e4f3077e] {\r\n    display: inline-flex;\r\n    align-items: center;\r\n    gap: var(--ub-s2);\r\n    flex: 1 1 auto;\r\n    min-width: 0;\r\n    min-height: calc(var(--ub-u) * 40);\r\n    padding: 0 var(--ub-s3);\r\n    border: 1px solid var(--ub-line-soft);\r\n    border-radius: var(--ub-r-control);\r\n    background: var(--ub-panel);\r\n    color: var(--ub-text);\r\n    font: inherit;\r\n    font-size: var(--ub-fs-md);\r\n    font-weight: 700;\r\n    text-align: left;\r\n    cursor: pointer;\n}\n.ub-viz__switcher > i[data-v-e4f3077e]:first-child {\r\n    color: var(--ub-accent-ink);\r\n    font-size: var(--ub-fs-sm);\n}\n.ub-viz__switcher-name[data-v-e4f3077e] {\r\n    flex: 1 1 auto;\r\n    min-width: 0;\r\n    overflow: hidden;\r\n    text-overflow: ellipsis;\r\n    white-space: nowrap;\n}\n.ub-viz__switcher-chev[data-v-e4f3077e] {\r\n    color: var(--ub-text-3);\r\n    font-size: var(--ub-fs-xs);\n}\n.ub-viz__modes[data-v-e4f3077e] {\r\n    order: 10;\r\n    flex: 1 1 100%;\n}\n.ub-viz__modes[data-v-e4f3077e] .ub-seg__item {\r\n    flex: 1 1 0;\n}\n.ub-viz__footer[data-v-e4f3077e] {\r\n    flex-direction: column;\r\n    align-items: stretch;\r\n    gap: var(--ub-s2);\r\n    padding: var(--ub-s2) var(--ub-s3);\n}\n.ub-viz__status[data-v-e4f3077e] {\r\n    display: none;\n}\n.ub-viz__save[data-v-e4f3077e] {\r\n    display: grid;\r\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n}\n.ub-viz__save-main[data-v-e4f3077e] {\r\n    grid-column: 1 / -1;\n}\n.ub-viz__save[data-v-e4f3077e] .ub-btn__label {\r\n    overflow: hidden;\r\n    text-overflow: ellipsis;\n}\n}\r\n", "src/presentation-v3/surfaces/VisualizerSurface.vue#style-0-e4f3077e");
-var VisualizerSurface_vue_vue_type_style_index_0_scoped_e4f3077e_lang = null;
+injectSfcStyle("\n.ub-viz[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\n}\n.ub-viz__rail[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 0 0 var(--ub-rail-w);\r\n  width: var(--ub-rail-w);\r\n  min-height: 0;\r\n  padding: var(--ub-s5) var(--ub-s3) var(--ub-s3);\r\n  border-right: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-nav-bg);\n}\n.ub-viz__brand[data-v-b1cac4a4] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\r\n  padding: 0 var(--ub-s2);\n}\n.ub-viz__mark[data-v-b1cac4a4] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  flex: 0 0 auto;\r\n  width: calc(var(--ub-u) * 36);\r\n  height: calc(var(--ub-u) * 36);\r\n  border-radius: 11px;\r\n  background: linear-gradient(140deg, var(--ub-accent), color-mix(in srgb, var(--ub-accent) 55%, var(--ub-text)));\r\n  color: var(--ub-on-accent);\r\n  font-size: var(--ub-fs-sm);\n}\n.ub-viz__brand-text[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  min-width: 0;\n}\n.ub-viz__brand-name[data-v-b1cac4a4] {\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-md);\r\n  font-weight: 800;\n}\n.ub-viz__brand-tag[data-v-b1cac4a4] {\r\n  overflow: hidden;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-2xs);\r\n  font-weight: 600;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-viz__rail-nav[data-v-b1cac4a4] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  margin: var(--ub-s5) calc(var(--ub-s1) * -1) 0;\r\n  padding: 0 var(--ub-s1);\r\n  overflow-y: auto;\n}\n.ub-viz__main[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\n}\n.ub-viz__head[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: var(--ub-s2) var(--ub-s3);\r\n  flex: 0 0 auto;\r\n  min-height: calc(var(--ub-u) * 64);\r\n  padding: var(--ub-s2) var(--ub-s3) var(--ub-s2) var(--ub-page-pad);\n}\n.ub-viz__switcher[data-v-b1cac4a4] {\r\n  display: none;\n}\n.ub-viz__titles[data-v-b1cac4a4] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\n}\n.ub-viz__title[data-v-b1cac4a4] {\r\n  overflow: hidden;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-xl);\r\n  font-weight: 800;\r\n  letter-spacing: -0.02em;\r\n  line-height: 1.25;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-viz__sub[data-v-b1cac4a4] {\r\n  overflow: hidden;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-viz__conflict[data-v-b1cac4a4] {\r\n  flex: 0 0 auto;\r\n  padding: 0 var(--ub-page-pad) var(--ub-s3);\n}\n.ub-viz__conflict-actions[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: var(--ub-s2);\r\n  margin-top: var(--ub-s2);\n}\n.ub-viz__scroll[data-v-b1cac4a4] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  overflow-x: hidden;\r\n  overflow-y: auto;\r\n  overscroll-behavior: contain;\r\n  scrollbar-gutter: stable;\n}\n.ub-viz__page[data-v-b1cac4a4] {\r\n  border: 0;\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  min-height: 100%;\r\n  max-width: calc(var(--ub-page-max) + var(--ub-page-pad) * 2);\r\n  margin: 0 auto;\r\n  padding: var(--ub-s2) var(--ub-page-pad) var(--ub-s8);\n}\n.ub-viz__state[data-v-b1cac4a4] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s6) 0;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-sm);\n}\n.ub-viz__state--error[data-v-b1cac4a4] {\r\n  flex-direction: column;\r\n  align-items: flex-start;\r\n  gap: var(--ub-s3);\n}\n.ub-viz__footer[data-v-b1cac4a4] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  flex: 0 0 auto;\r\n  padding: var(--ub-s3) var(--ub-page-pad);\r\n  border-top: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-panel);\n}\n.ub-viz__status[data-v-b1cac4a4] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-viz__status > i[data-v-b1cac4a4] {\r\n  font-size: 0.85em;\r\n  color: var(--ub-ok);\n}\n.ub-viz__status.is-dirty[data-v-b1cac4a4] {\r\n  color: var(--ub-text);\n}\n.ub-viz__status.is-dirty > i[data-v-b1cac4a4] {\r\n  font-size: 0.6em;\r\n  color: var(--ub-warn);\n}\n.ub-viz__save[data-v-b1cac4a4] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  justify-content: flex-end;\r\n  gap: var(--ub-s2);\n}\n@media (max-width: 760px) {\n.ub-viz__rail[data-v-b1cac4a4] {\r\n    display: none;\n}\n.ub-viz__head[data-v-b1cac4a4] {\r\n    min-height: 0;\r\n    padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s3);\n}\n.ub-viz__titles[data-v-b1cac4a4] {\r\n    display: none;\n}\n.ub-viz__switcher[data-v-b1cac4a4] {\r\n    display: inline-flex;\r\n    align-items: center;\r\n    gap: var(--ub-s2);\r\n    flex: 1 1 auto;\r\n    min-width: 0;\r\n    min-height: calc(var(--ub-u) * 40);\r\n    padding: 0 var(--ub-s3);\r\n    border: 1px solid var(--ub-line-soft);\r\n    border-radius: var(--ub-r-control);\r\n    background: var(--ub-panel);\r\n    color: var(--ub-text);\r\n    font: inherit;\r\n    font-size: var(--ub-fs-md);\r\n    font-weight: 700;\r\n    text-align: left;\r\n    cursor: pointer;\n}\n.ub-viz__switcher > i[data-v-b1cac4a4]:first-child {\r\n    color: var(--ub-accent-ink);\r\n    font-size: var(--ub-fs-sm);\n}\n.ub-viz__switcher-name[data-v-b1cac4a4] {\r\n    flex: 1 1 auto;\r\n    min-width: 0;\r\n    overflow: hidden;\r\n    text-overflow: ellipsis;\r\n    white-space: nowrap;\n}\n.ub-viz__switcher-chev[data-v-b1cac4a4] {\r\n    color: var(--ub-text-3);\r\n    font-size: var(--ub-fs-xs);\n}\n.ub-viz__modes[data-v-b1cac4a4] {\r\n    order: 10;\r\n    flex: 1 1 100%;\n}\n.ub-viz__modes[data-v-b1cac4a4] .ub-seg__item {\r\n    flex: 1 1 0;\n}\n.ub-viz__footer[data-v-b1cac4a4] {\r\n    flex-direction: column;\r\n    align-items: stretch;\r\n    gap: var(--ub-s2);\r\n    padding: var(--ub-s2) var(--ub-s3);\n}\n.ub-viz__status[data-v-b1cac4a4] {\r\n    display: none;\n}\n.ub-viz__save[data-v-b1cac4a4] {\r\n    display: grid;\r\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n}\n.ub-viz__save-main[data-v-b1cac4a4] {\r\n    grid-column: 1 / -1;\n}\n.ub-viz__save[data-v-b1cac4a4] .ub-btn__label {\r\n    overflow: hidden;\r\n    text-overflow: ellipsis;\n}\n}\r\n", "src/presentation-v3/surfaces/VisualizerSurface.vue#style-0-b1cac4a4");
+var VisualizerSurface_vue_vue_type_style_index_0_scoped_b1cac4a4_lang = null;
 
 const _hoisted_1$F = {
 	class: "ub-viz",
@@ -189059,7 +189122,7 @@ function _sfc_render$I(_ctx, _cache, $props, $setup, $data, $options) {
 				}, 8, ["onClick"])])]),
 				_: 1
 			})])) : createCommentVNode("v-if", true),
-			createBaseVNode("main", _hoisted_16$4, [createCommentVNode(" R10B-15：保存进行中整页编辑控件禁用，避免输入被 store 拒绝后静默丢失 "), createBaseVNode("fieldset", {
+			createBaseVNode("main", _hoisted_16$4, [createCommentVNode(" 保存期间禁用编辑控件，避免界面接受随后会被拒绝的输入。 "), createBaseVNode("fieldset", {
 				class: "ub-viz__page",
 				disabled: $setup.visualizer.isSaving
 			}, [$setup.visualizer.isLoading ? (openBlock(), createElementBlock("p", _hoisted_18$4, [..._cache[12] || (_cache[12] = [createBaseVNode(
@@ -189226,7 +189289,7 @@ function _sfc_render$I(_ctx, _cache, $props, $setup, $data, $options) {
 		}, 8, ["is-open", "subtitle"])
 	]);
 }
-var VisualizerSurface = /* @__PURE__ */ _export_sfc(_sfc_main$J, [["render", _sfc_render$I], ["__scopeId", "data-v-e4f3077e"]]);
+var VisualizerSurface = /* @__PURE__ */ _export_sfc(_sfc_main$J, [["render", _sfc_render$I], ["__scopeId", "data-v-b1cac4a4"]]);
 
 /**
  * presentation-v2/composables/debug-issue-link.ts — Debug 面板「前往 GitHub 提交 issue」链接
@@ -189512,7 +189575,7 @@ const RULES = [
         summary: '聊天里的表格历史只能以兼容（宽容）模式读出：某条历史增量在严格回放时失败（常见是重复插入同一 row_id）。读取仍然正常，但写入、追平和模板提交会被拒绝。',
         steps: [
             '这不是本次 AI 输出的问题，重试生成不会修复历史，所以插件不会自动重试。',
-            // G13-02：与真实行为对齐——不存在「固化兼容回放为过渡根」按钮；无身份归并的历史
+            // 与真实行为对齐——不存在「固化兼容回放为过渡根」按钮；无身份归并的历史
             // 由加载路径在后台自动固化，含身份归并的当前版本无法自助修复。
             '没有手动固化按钮：不含 sheetKey 身份归并的历史会在重新加载聊天时由后台自动固化为过渡根，之后写入与追平恢复正常；重载聊天或稍候再重试即可。',
             '到「数据管理」→「备份与恢复」，点「历史恢复诊断」下的「诊断」查看收敛状态；自动固化不会改写任何原始 storage frame，如需人工核对，用诊断分节里的「导出已保存的原始 frame 备份」。',
@@ -190526,7 +190589,7 @@ function useSqlConsole() {
         toast.info('已把历史 SQL 填入编辑器。');
     }
     async function executeCurrent() {
-        // R10A-11：快捷键（Ctrl+Enter 连按/按住）绕过按钮忙碌态；执行中再触发会排进第二次写入。
+        // 快捷键（Ctrl+Enter 连按/按住）绕过按钮忙碌态；执行中再触发会排进第二次写入。
         if (busyAction.value)
             return;
         const sql = sqlText.value.trim();
@@ -190582,7 +190645,7 @@ function useSqlConsole() {
                 mapValue: () => null,
             });
             if (currentSqlConsoleContext().key !== executionContext.key) {
-                // R10A-11：提交已成功时如实说明，否则用户回到原聊天重做会重复写入。
+                // 提交已成功时如实说明，否则用户回到原聊天重做会重复写入。
                 const committed = commitResult.success && !(commitResult.mutationResult?.errors?.length);
                 const error = committed
                     ? `聊天已切换；这条 SQL 已在原聊天提交（${commitResult.mutationResult?.changes ?? 0} 行受影响），请勿在原聊天重复执行。`
@@ -191446,10 +191509,10 @@ function isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryInde
             || normalized.startsWith('小总结条目'))
             return false;
     }
-    // 命中屏蔽词的条目也要列出来（R7-03）：默认不发送，但用户能看到并勾选回来。
+    // 命中屏蔽词的条目也要列出来：默认不发送，但用户能看到并勾选回来。
     return true;
 }
-/** 条目名命中屏蔽词：默认不发送，仅在用户显式勾选后参与（R7-03）。 */
+/** 条目名命中屏蔽词：默认不发送，仅在用户显式勾选后参与。 */
 function isWorldbookEntryBlockedByDefault_ACU(entry) {
     return isEntryBlocked_ACU({ comment: String(entry?.comment || entry?.name || '') });
 }
@@ -191489,7 +191552,7 @@ function useAgentWorldbookEntries(options = {}) {
     const error = ref('');
     const selected = ref(new Map());
     const batchBusy = ref(false);
-    /** 最近一次批量编辑中写入失败的书（R10A-07：单本失败不能被成功计数掩盖）。 */
+    /** 最近一次批量编辑中写入失败的书（单本失败不能被成功计数掩盖）。 */
     const lastBatchFailedBooks = ref([]);
     /** loadEntries 代际 guard：并发调用时旧响应不覆盖新数据 */
     let loadGeneration = 0;
@@ -191588,7 +191651,7 @@ function useAgentWorldbookEntries(options = {}) {
         syncSelection();
     }
     function selectAllForSkillify(scope) {
-        // R10B-05：有筛选范围时只追加范围内条目，范围外的已选保持不变
+        // 有筛选范围时只追加范围内条目，范围外的已选保持不变
         const inScope = createWorldbookEntryScopePredicate_ACU(scope);
         const next = scope ? new Map(selected.value) : new Map();
         for (const group of groups.value) {
@@ -191723,7 +191786,7 @@ function useAgentWorldbookEntries(options = {}) {
                 const uidSet = new Set(uids.map(uid => String(uid)));
                 try {
                     const all = await getLorebookEntries_ACU(bookName);
-                    // R10A-07：只写回改动条目的改动字段（宿主按 uid 合并）；整本写回会用读时快照覆盖并发修改。
+                    // 只写回改动条目的改动字段（宿主按 uid 合并）；整本写回会用读时快照覆盖并发修改。
                     const patches = (Array.isArray(all) ? all : [])
                         .filter(entry => uidSet.has(String(entry.uid)) && entry.enabled === false)
                         .map(entry => ({ uid: entry.uid, enabled: true }));
@@ -191988,7 +192051,7 @@ async function saveWorldbookFile_ACU(name, data) {
 async function addAuxWorldbookToCurrentCharacter_ACU(character, bookName) {
     const helper = getHostWindow()?.TavernHelper;
     if (helper && typeof helper.rebindCharWorldbooks === 'function' && typeof helper.getCharWorldbookNames === 'function') {
-        // G05-06：TavernHelper 的 'current' 绑定的是「执行时刻」的角色卡，而 character 是
+        // TavernHelper 的 'current' 绑定的是「执行时刻」的角色卡，而 character 是
         // 挂载流程入口捕获的——期间用户切换角色卡后确认，副本会被静默挂到另一张卡上。
         // 绑定前核对当前角色身份（avatar 与 name 都必须一致；当前为群聊/未选角色同样视为不一致），
         // 不一致返回 'unavailable'，由调用方的「手动挂载」兜底文案接管。
@@ -192999,7 +193062,7 @@ function usePlotWorldbookAgentControl() {
     }
     /** bookNames：只处理这几本（常用世界书用），不读当前 Agent 范围，也不沿用整库续跑游标。 */
     async function runSkillifyWithOptions_ACU(optionsPatch = {}, bookNames) {
-        // R10A-17：busy 要到 refresh + 确认之后才置位，确认阶段用独立标志挡住连点；确认后再查一次 busy。
+        // busy 要到 refresh + 确认之后才置位，确认阶段用独立标志挡住连点；确认后再查一次 busy。
         if (busy.value || skillifyConfirmPending)
             return false;
         skillifyConfirmPending = true;
@@ -193264,7 +193327,7 @@ function useWorldbookSelector() {
         status.value = 'loading';
         error.value = '';
         try {
-            // R10A-21：列表读取失败要进 error 状态，不能伪装成「没有世界书」；主世界书读不到只降级为 null
+            // 列表读取失败要进 error 状态，不能伪装成「没有世界书」；主世界书读不到只降级为 null
             const [list, primary] = await Promise.all([
                 getWorldbookNames_ACU(),
                 getCurrentCharPrimaryLorebook_ACU().catch(() => null),
@@ -193777,7 +193840,7 @@ var _sfc_main$F = /*@__PURE__*/ defineComponent({
             })
                 .filter((g) => g !== null);
         });
-        /** R10B-05：有搜索词时批量按钮只作用于筛选结果；无搜索词时返回 null 表示全部。 */
+        /** 有搜索词时批量按钮只作用于筛选结果；无搜索词时返回 null 表示全部。 */
         function filterScope() {
             if (!props.filter.trim())
                 return null;
@@ -193870,8 +193933,8 @@ var _sfc_main$F = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-wbe[data-v-63ba3c51] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  min-width: 0;\n}\n.ub-wbe__toolbar[data-v-63ba3c51] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2);\n}\n.ub-wbe__search[data-v-63ba3c51] {\n  flex: 1 1 calc(var(--ub-u) * 200);\n}\n.ub-wbe__actions[data-v-63ba3c51] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s1);\n}\n.ub-wbe__status[data-v-63ba3c51] {\n  padding: var(--ub-s4);\n  border: 1px dashed var(--ub-line);\n  border-radius: var(--ub-r-control);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-sm);\n  text-align: center;\n}\n.ub-wbe__status.is-error[data-v-63ba3c51] {\n  border-color: var(--ub-danger);\n  color: var(--ub-danger);\n}\n.ub-wbe__groups[data-v-63ba3c51] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n}\n.ub-wbe__entry[data-v-63ba3c51] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  padding: var(--ub-s1) 0;\n}\n.ub-wbe__entry + .ub-wbe__entry[data-v-63ba3c51] {\n  border-top: 1px dashed var(--ub-line-soft);\n  padding-top: var(--ub-s2);\n}\n.ub-wbe__entry.is-disabled[data-v-63ba3c51] {\n  opacity: 0.6;\n}\n.ub-wbe__entry-main[data-v-63ba3c51] {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: var(--ub-s2);\n}\n.ub-wbe__label[data-v-63ba3c51] {\n  min-width: 0;\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n  overflow-wrap: anywhere;\n}\n.ub-wbe__tags[data-v-63ba3c51] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s1);\n  flex: 0 0 auto;\n}\n.ub-wbe__skill-row[data-v-63ba3c51] {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: var(--ub-s2);\n  padding-left: calc(var(--ub-u) * 26);\n}\n.ub-wbe__skill[data-v-63ba3c51] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  margin-left: calc(var(--ub-u) * 26);\n  padding: var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n}\n.ub-wbe__skill-actions[data-v-63ba3c51] {\n  display: flex;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n}\n", "src/presentation-v3/parts/WorldbookEntries.vue#style-0-63ba3c51");
-var WorldbookEntries_vue_vue_type_style_index_0_scoped_63ba3c51_lang = null;
+injectSfcStyle("\n.ub-wbe[data-v-27e4e5ed] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  min-width: 0;\n}\n.ub-wbe__toolbar[data-v-27e4e5ed] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2);\n}\n.ub-wbe__search[data-v-27e4e5ed] {\n  flex: 1 1 calc(var(--ub-u) * 200);\n}\n.ub-wbe__actions[data-v-27e4e5ed] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s1);\n}\n.ub-wbe__status[data-v-27e4e5ed] {\n  padding: var(--ub-s4);\n  border: 1px dashed var(--ub-line);\n  border-radius: var(--ub-r-control);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-sm);\n  text-align: center;\n}\n.ub-wbe__status.is-error[data-v-27e4e5ed] {\n  border-color: var(--ub-danger);\n  color: var(--ub-danger);\n}\n.ub-wbe__groups[data-v-27e4e5ed] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n}\n.ub-wbe__entry[data-v-27e4e5ed] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  padding: var(--ub-s1) 0;\n}\n.ub-wbe__entry + .ub-wbe__entry[data-v-27e4e5ed] {\n  border-top: 1px dashed var(--ub-line-soft);\n  padding-top: var(--ub-s2);\n}\n.ub-wbe__entry.is-disabled[data-v-27e4e5ed] {\n  opacity: 0.6;\n}\n.ub-wbe__entry-main[data-v-27e4e5ed] {\n  display: flex;\n  align-items: flex-start;\n  justify-content: space-between;\n  gap: var(--ub-s2);\n}\n.ub-wbe__label[data-v-27e4e5ed] {\n  min-width: 0;\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n  overflow-wrap: anywhere;\n}\n.ub-wbe__tags[data-v-27e4e5ed] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s1);\n  flex: 0 0 auto;\n}\n.ub-wbe__skill-row[data-v-27e4e5ed] {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: var(--ub-s2);\n  padding-left: calc(var(--ub-u) * 26);\n}\n.ub-wbe__skill[data-v-27e4e5ed] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  margin-left: calc(var(--ub-u) * 26);\n  padding: var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n}\n.ub-wbe__skill-actions[data-v-27e4e5ed] {\n  display: flex;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n}\n", "src/presentation-v3/parts/WorldbookEntries.vue#style-0-27e4e5ed");
+var WorldbookEntries_vue_vue_type_style_index_0_scoped_27e4e5ed_lang = null;
 
 const _hoisted_1$B = { class: "ub-wbe" };
 const _hoisted_2$y = { class: "ub-wbe__toolbar" };
@@ -194168,7 +194231,7 @@ function _sfc_render$E(_ctx, _cache, $props, $setup, $data, $options) {
 		/* KEYED_FRAGMENT */
 	))]))]);
 }
-var WorldbookEntries = /* @__PURE__ */ _export_sfc(_sfc_main$F, [["render", _sfc_render$E], ["__scopeId", "data-v-63ba3c51"]]);
+var WorldbookEntries = /* @__PURE__ */ _export_sfc(_sfc_main$F, [["render", _sfc_render$E], ["__scopeId", "data-v-27e4e5ed"]]);
 
 var _sfc_main$E = /*@__PURE__*/ defineComponent({
     __name: 'WorldbookSourcePicker',
@@ -194397,7 +194460,7 @@ var _sfc_main$D = /*@__PURE__*/ defineComponent({
             if (await agentControl.clearSkillMeta())
                 await refreshAll();
         }
-        /** R10A-07：有书写入失败时如实提示（成功部分一并说明），返回 true 表示已提示。 */
+        /** 有书写入失败时如实提示（成功部分一并说明），返回 true 表示已提示。 */
         function reportBatchFailedBooks(donePart) {
             const failed = entries.lastBatchFailedBooks.value;
             if (!failed.length)
@@ -194542,8 +194605,8 @@ var _sfc_main$D = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-agent__mode[data-v-53850e9e] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4);\r\n  border-bottom: 1px solid var(--ub-line-soft);\n}\n.ub-agent__config[data-v-53850e9e] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-agent__actions[data-v-53850e9e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4);\r\n  border-top: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-sunken);\n}\n.ub-agent__current[data-v-53850e9e] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  overflow-wrap: anywhere;\n}\n.ub-agent__current strong[data-v-53850e9e] {\r\n  color: var(--ub-text);\n}\n.ub-agent-fav[data-v-53850e9e] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\n}\n.ub-agent-fav__list[data-v-53850e9e] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  padding: var(--ub-s1);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: var(--ub-r-control);\r\n  background: var(--ub-input-bg);\n}\n.ub-agent-fav__item[data-v-53850e9e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s1) 0;\n}\n.ub-agent-fav__item + .ub-agent-fav__item[data-v-53850e9e] {\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-agent-fav__check[data-v-53850e9e] {\r\n  display: flex;\r\n  flex: 1 1 calc(var(--ub-u) * 120);\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  min-width: 0;\r\n  min-height: var(--ub-control-h-sm);\r\n  padding: var(--ub-s1) var(--ub-s2);\r\n  border: 0;\r\n  border-radius: calc(var(--ub-r-control) - 3px);\r\n  background: transparent;\r\n  color: var(--ub-text-2);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-sm);\r\n  text-align: left;\r\n  cursor: pointer;\r\n  overflow-wrap: anywhere;\n}\n.ub-agent-fav__check[data-v-53850e9e]:hover:not(:disabled) {\r\n  background: var(--ub-hover);\n}\n.ub-agent-fav__check[data-v-53850e9e]:disabled {\r\n  cursor: not-allowed;\r\n  opacity: 0.6;\n}\n.ub-agent-fav__check.is-on[data-v-53850e9e] {\r\n  color: var(--ub-text);\r\n  font-weight: 600;\n}\n.ub-agent-fav__check.is-on i[data-v-53850e9e] {\r\n  color: var(--ub-accent-ink);\n}\n.ub-agent-fav__add[data-v-53850e9e],\r\n.ub-agent-fav__mount[data-v-53850e9e],\r\n.ub-agent-fav__mount-actions[data-v-53850e9e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\n}\n.ub-agent-fav__add[data-v-53850e9e] > :first-child {\r\n  flex: 1 1 calc(var(--ub-u) * 140);\r\n  min-width: 0;\n}\n.ub-agent-fav__mount .ub-agent__current[data-v-53850e9e] {\r\n  flex: 1 1 auto;\n}\n.ub-agent-fav__mount-actions[data-v-53850e9e] {\r\n  max-width: 100%;\n}\n.ub-agent-fav__takeover[data-v-53850e9e] {\r\n  max-width: 100%;\r\n  min-height: var(--ub-control-h);\r\n  height: auto;\r\n  padding-block: var(--ub-s2);\r\n  line-height: 1.25;\r\n  white-space: normal;\n}\r\n", "src/presentation-v3/pages/AgentPage.vue#style-0-53850e9e");
-var AgentPage_vue_vue_type_style_index_0_scoped_53850e9e_lang = null;
+injectSfcStyle("\n.ub-agent__mode[data-v-98f6067f] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4);\r\n  border-bottom: 1px solid var(--ub-line-soft);\n}\n.ub-agent__config[data-v-98f6067f] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-agent__actions[data-v-98f6067f] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4);\r\n  border-top: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-sunken);\n}\n.ub-agent__current[data-v-98f6067f] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  overflow-wrap: anywhere;\n}\n.ub-agent__current strong[data-v-98f6067f] {\r\n  color: var(--ub-text);\n}\n.ub-agent-fav[data-v-98f6067f] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\n}\n.ub-agent-fav__list[data-v-98f6067f] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  padding: var(--ub-s1);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: var(--ub-r-control);\r\n  background: var(--ub-input-bg);\n}\n.ub-agent-fav__item[data-v-98f6067f] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s1) 0;\n}\n.ub-agent-fav__item + .ub-agent-fav__item[data-v-98f6067f] {\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-agent-fav__check[data-v-98f6067f] {\r\n  display: flex;\r\n  flex: 1 1 calc(var(--ub-u) * 120);\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  min-width: 0;\r\n  min-height: var(--ub-control-h-sm);\r\n  padding: var(--ub-s1) var(--ub-s2);\r\n  border: 0;\r\n  border-radius: calc(var(--ub-r-control) - 3px);\r\n  background: transparent;\r\n  color: var(--ub-text-2);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-sm);\r\n  text-align: left;\r\n  cursor: pointer;\r\n  overflow-wrap: anywhere;\n}\n.ub-agent-fav__check[data-v-98f6067f]:hover:not(:disabled) {\r\n  background: var(--ub-hover);\n}\n.ub-agent-fav__check[data-v-98f6067f]:disabled {\r\n  cursor: not-allowed;\r\n  opacity: 0.6;\n}\n.ub-agent-fav__check.is-on[data-v-98f6067f] {\r\n  color: var(--ub-text);\r\n  font-weight: 600;\n}\n.ub-agent-fav__check.is-on i[data-v-98f6067f] {\r\n  color: var(--ub-accent-ink);\n}\n.ub-agent-fav__add[data-v-98f6067f],\r\n.ub-agent-fav__mount[data-v-98f6067f],\r\n.ub-agent-fav__mount-actions[data-v-98f6067f] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\n}\n.ub-agent-fav__add[data-v-98f6067f] > :first-child {\r\n  flex: 1 1 calc(var(--ub-u) * 140);\r\n  min-width: 0;\n}\n.ub-agent-fav__mount .ub-agent__current[data-v-98f6067f] {\r\n  flex: 1 1 auto;\n}\n.ub-agent-fav__mount-actions[data-v-98f6067f] {\r\n  max-width: 100%;\n}\n.ub-agent-fav__takeover[data-v-98f6067f] {\r\n  max-width: 100%;\r\n  min-height: var(--ub-control-h);\r\n  height: auto;\r\n  padding-block: var(--ub-s2);\r\n  line-height: 1.25;\r\n  white-space: normal;\n}\r\n", "src/presentation-v3/pages/AgentPage.vue#style-0-98f6067f");
+var AgentPage_vue_vue_type_style_index_0_scoped_98f6067f_lang = null;
 
 const _hoisted_1$z = { class: "ub-agent__mode" };
 const _hoisted_2$w = { class: "ub-agent__config" };
@@ -195017,7 +195080,7 @@ function _sfc_render$C(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	});
 }
-var AgentPage = /* @__PURE__ */ _export_sfc(_sfc_main$D, [["render", _sfc_render$C], ["__scopeId", "data-v-53850e9e"]]);
+var AgentPage = /* @__PURE__ */ _export_sfc(_sfc_main$D, [["render", _sfc_render$C], ["__scopeId", "data-v-98f6067f"]]);
 
 const apiCopy = {
     panels: {
@@ -195934,7 +195997,7 @@ var _sfc_main$A = /*@__PURE__*/ defineComponent({
             draftSnapshot.value = JSON.stringify(draft);
             draftError.value = '';
             clearConnectionResult();
-            // G02-03：模型列表只属于加载它时的那份草稿，表单重载（切预设/放弃修改/重新挂载）时一并清掉；
+            // 模型列表只属于加载它时的那份草稿，表单重载（切预设/放弃修改/重新挂载）时一并清掉；
             // 保存后重载的还是同一份内容，保留列表
             if (!savingDraft)
                 store.resetModelListState();
@@ -195946,7 +196009,7 @@ var _sfc_main$A = /*@__PURE__*/ defineComponent({
             draftSnapshot.value = JSON.stringify(draft);
             draftError.value = '';
             clearConnectionResult();
-            // G02-03：新建草稿同样不沿用上一个预设加载出来的模型列表
+            // 新建草稿同样不沿用上一个预设加载出来的模型列表
             store.resetModelListState();
         }
         async function selectPreset(name) {
@@ -196074,8 +196137,8 @@ var _sfc_main$A = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-api[data-v-b64f6b1b],\r\n.ub-api__form[data-v-b64f6b1b] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s6);\r\n  min-width: 0;\n}\n.ub-api__picker[data-v-b64f6b1b] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4);\n}\n.ub-api__empty[data-v-b64f6b1b] {\r\n  padding: 0 var(--ub-s4) var(--ub-s3);\n}\n.ub-api__model[data-v-b64f6b1b] {\r\n  display: flex;\r\n  gap: var(--ub-s2);\r\n  width: 100%;\n}\n.ub-api__model[data-v-b64f6b1b] > :first-child {\r\n  flex: 1 1 auto;\n}\n.ub-api__error[data-v-b64f6b1b] {\r\n  color: var(--ub-danger);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-api__test-result[data-v-b64f6b1b] {\r\n  display: block;\r\n  margin-top: var(--ub-s2);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 500;\r\n  overflow-wrap: anywhere;\n}\n.ub-api__test-result.is-ok[data-v-b64f6b1b] {\r\n  color: var(--ub-ok);\n}\n.ub-api__test-result.is-error[data-v-b64f6b1b] {\r\n  color: var(--ub-danger);\n}\n.ub-api__test-note[data-v-b64f6b1b] {\r\n  display: block;\r\n  color: var(--ub-text-2);\n}\n.ub-api__danger-hint[data-v-b64f6b1b] {\r\n  color: var(--ub-danger);\r\n  font-weight: 600;\n}\n.ub-api__savebar[data-v-b64f6b1b] {\r\n  position: sticky;\r\n  bottom: var(--ub-s3);\r\n  z-index: 4;\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: 999px;\r\n  background: var(--ub-toast-bg);\r\n  box-shadow: var(--ub-overlay-shadow);\r\n  backdrop-filter: blur(12px);\r\n  -webkit-backdrop-filter: blur(12px);\n}\n.ub-api__savebar[data-v-b64f6b1b]:not(.is-dirty) {\r\n  box-shadow: none;\n}\n.ub-api__savebar-text[data-v-b64f6b1b] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-api__savebar.is-dirty .ub-api__savebar-text[data-v-b64f6b1b] {\r\n  color: var(--ub-warn);\n}\n.ub-api__savebar-text.is-error[data-v-b64f6b1b] {\r\n  color: var(--ub-danger) !important;\n}\n@media (max-width: 560px) {\n.ub-api__savebar[data-v-b64f6b1b] {\r\n    flex-wrap: wrap;\r\n    border-radius: var(--ub-r-card);\n}\n.ub-api__savebar-text[data-v-b64f6b1b] {\r\n    flex-basis: 100%;\n}\n}\r\n", "src/presentation-v3/parts/ApiPresetEditor.vue#style-0-b64f6b1b");
-var ApiPresetEditor_vue_vue_type_style_index_0_scoped_b64f6b1b_lang = null;
+injectSfcStyle("\n.ub-api[data-v-8c18f3ed],\r\n.ub-api__form[data-v-8c18f3ed] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s6);\r\n  min-width: 0;\n}\n.ub-api__picker[data-v-8c18f3ed] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4);\n}\n.ub-api__empty[data-v-8c18f3ed] {\r\n  padding: 0 var(--ub-s4) var(--ub-s3);\n}\n.ub-api__model[data-v-8c18f3ed] {\r\n  display: flex;\r\n  gap: var(--ub-s2);\r\n  width: 100%;\n}\n.ub-api__model[data-v-8c18f3ed] > :first-child {\r\n  flex: 1 1 auto;\n}\n.ub-api__error[data-v-8c18f3ed] {\r\n  color: var(--ub-danger);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-api__test-result[data-v-8c18f3ed] {\r\n  display: block;\r\n  margin-top: var(--ub-s2);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 500;\r\n  overflow-wrap: anywhere;\n}\n.ub-api__test-result.is-ok[data-v-8c18f3ed] {\r\n  color: var(--ub-ok);\n}\n.ub-api__test-result.is-error[data-v-8c18f3ed] {\r\n  color: var(--ub-danger);\n}\n.ub-api__test-note[data-v-8c18f3ed] {\r\n  display: block;\r\n  color: var(--ub-text-2);\n}\n.ub-api__danger-hint[data-v-8c18f3ed] {\r\n  color: var(--ub-danger);\r\n  font-weight: 600;\n}\n.ub-api__savebar[data-v-8c18f3ed] {\r\n  position: sticky;\r\n  bottom: var(--ub-s3);\r\n  z-index: 4;\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: 999px;\r\n  background: var(--ub-toast-bg);\r\n  box-shadow: var(--ub-overlay-shadow);\r\n  backdrop-filter: blur(12px);\r\n  -webkit-backdrop-filter: blur(12px);\n}\n.ub-api__savebar[data-v-8c18f3ed]:not(.is-dirty) {\r\n  box-shadow: none;\n}\n.ub-api__savebar-text[data-v-8c18f3ed] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-api__savebar.is-dirty .ub-api__savebar-text[data-v-8c18f3ed] {\r\n  color: var(--ub-warn);\n}\n.ub-api__savebar-text.is-error[data-v-8c18f3ed] {\r\n  color: var(--ub-danger) !important;\n}\n@media (max-width: 560px) {\n.ub-api__savebar[data-v-8c18f3ed] {\r\n    flex-wrap: wrap;\r\n    border-radius: var(--ub-r-card);\n}\n.ub-api__savebar-text[data-v-8c18f3ed] {\r\n    flex-basis: 100%;\n}\n}\r\n", "src/presentation-v3/parts/ApiPresetEditor.vue#style-0-8c18f3ed");
+var ApiPresetEditor_vue_vue_type_style_index_0_scoped_8c18f3ed_lang = null;
 
 const _hoisted_1$w = { class: "ub-api" };
 const _hoisted_2$t = { class: "ub-api__picker" };
@@ -196652,7 +196715,7 @@ function _sfc_render$z(_ctx, _cache, $props, $setup, $data, $options) {
 		/* NEED_HYDRATION */
 	)) : createCommentVNode("v-if", true)]);
 }
-var ApiPresetEditor = /* @__PURE__ */ _export_sfc(_sfc_main$A, [["render", _sfc_render$z], ["__scopeId", "data-v-b64f6b1b"]]);
+var ApiPresetEditor = /* @__PURE__ */ _export_sfc(_sfc_main$A, [["render", _sfc_render$z], ["__scopeId", "data-v-8c18f3ed"]]);
 
 var _sfc_main$z = /*@__PURE__*/ defineComponent({
     __name: 'ApiPage',
@@ -196786,7 +196849,7 @@ function tasksFromRaw(rawList) {
     const normalized = normalizePlotTasks_ACU({ plotTasks: rawList });
     return normalized.map((t, i) => taskFromRaw(t, i));
 }
-// 同一毫秒连加两个任务时时间戳会相同：追加序号并跳过已存在的 id（R10A-23）。
+// 同一毫秒连加两个任务时时间戳会相同：追加序号并跳过已存在的 id。
 function makeUniqueTaskId(existing) {
     const used = new Set(existing.map(t => t.id));
     const base = `plotTask${Date.now()}`;
@@ -196853,7 +196916,7 @@ function usePlotTaskEditing() {
         const removedId = tasks.value[idx].id;
         const copy = tasks.value.slice();
         copy.splice(idx, 1);
-        // 其它任务对被删任务的依赖/阻塞引用一并清掉，否则保存后留下指向不存在任务的悬空引用（R10A-23）。
+        // 其它任务对被删任务的依赖/阻塞引用一并清掉，否则保存后留下指向不存在任务的悬空引用。
         tasks.value = copy.map(t => {
             const { dependsOnTaskIds, blocksTaskIds } = t.agentControl;
             if (!dependsOnTaskIds.includes(removedId) && !blocksTaskIds.includes(removedId))
@@ -197198,7 +197261,7 @@ function usePlotPresetManagement() {
             error.value = '至少需要一个任务。';
             return false;
         }
-        // R10A-10：新建或改名与另一个已有预设重名时拒绝，不覆盖它。
+        // 新建或改名与另一个已有预设重名时拒绝，不覆盖它。
         if (name !== String(originalName.value || '').trim() && store.presets.some(preset => preset.name === name)) {
             error.value = `已有名为「${name}」的预设，请换一个名字。`;
             return false;
@@ -197239,7 +197302,7 @@ function usePlotPresetManagement() {
         return store.deletePreset(name);
     }
     async function importFromJsonText(text) {
-        // R10B-04：同名预设会被整份覆盖，先让用户确认
+        // 同名预设会被整份覆盖，先让用户确认
         const conflicts = store.listImportConflicts(text) || [];
         if (conflicts.length > 0) {
             const confirmed = await dialogStore.confirm({
@@ -197298,7 +197361,7 @@ function usePlotPresetManagement() {
 
 /**
  * file-helpers — 新版界面里"读本地文件 / 文件名清洗"的小工具。
- * 下载统一走 presentation-v2/bootstrap/host-download（R10B-18）。
+ * 下载统一走 presentation-v2/bootstrap/host-download。
  */
 function readFileText_UB(file) {
     return new Promise((resolve, reject) => {
@@ -198429,9 +198492,7 @@ function buildTemplateRecoveryConfirmMessage_ACU(action, error) {
     return `无法确认当前聊天历史可以安全恢复；已保留当前标识本地数据，${actionText}已取消。请先在数据管理中诊断并完成恢复收敛，或备份/导出聊天后排查恢复错误。${detail}`;
 }
 /**
- * 模板保存/切换前确认当前聊天历史可以安全恢复；失败时只提示，不删除任何数据
- * （R10A-23：旧名 ensureTemplateRecoveryOrDeleteCurrentIsolationData 与已不删数据的行为不符，
- * 调用方为它构建的 guide 数据也从未被使用）。
+ * 保存或切换模板前检查当前聊天历史能否安全恢复。失败时仅提示。
  */
 async function ensureTemplateRecoveryReady_ACU(action) {
     const validation = await validateCurrentChatTableRecovery_ACU();
@@ -198451,11 +198512,8 @@ async function ensureTemplateRecoveryReady_ACU(action) {
 }
 
 /**
- * 模板变更的「破坏性确认后重提」唯一实现（R10A-04 / R10A-23；原先三处复制）。
- *
- * 流程：不带确认标志提交（单次 stale 重试）→ 若被「删除表/列需要显式确认」拦下则弹确认 →
- * 确认后核对所属聊天未切换，即带 destructiveChangeConfirmed 提交。
- * 不再为「确认弹窗期间删除清单被别处改了」整轮重算：弹窗是模态的，模板结构只由用户操作改动。
+ * 模板提交被要求确认删除表或列时，等待用户确认。
+ * 重提前核对聊天身份，并带上删除确认标志。
  */
 function isStaleRevisionConflict_ACU(result) {
     return !!result
@@ -198495,7 +198553,7 @@ async function applyTemplateWithDestructiveConfirm_ACU(apply, options) {
 }
 
 /**
- * templateFollowGlobalFlow — "跟随全局（清除聊天覆盖）"的共享 UI 流程（S1-2）。
+ * templateFollowGlobalFlow — "跟随全局（清除聊天覆盖）"的共享 UI 流程。
  *
  * 三个消费口复用同一流程，避免破坏性确认/stale 重试逻辑出现第三份复制：
  * 1. 模板面板的"跟随全局"按钮（useTableTemplatePresets.followGlobalTemplate）
@@ -198632,7 +198690,7 @@ function useTablePresetManagement() {
         drawerView.value = 'closed';
     }
     async function run(action) {
-        // R10A-23：在途时拒绝重入，避免连点并发切两次预设/删两次。
+        // 在途时拒绝重入，避免连点并发切两次预设/删两次。
         if (busy.value)
             return null;
         busy.value = true;
@@ -198651,7 +198709,7 @@ function useTablePresetManagement() {
     }
     /**
      * 带破坏性确认与单次 stale 重试的预设应用（editPreset / setAsDefault /
-     * deletePreset 默认回退共用）。updateGlobal:true 时（S1-3）全局切换会经协调器，
+     * deletePreset 默认回退共用）。updateGlobal:true 时全局切换会经协调器，
      * 与 chat 路径一样可能返回破坏性 blockers。
      */
     async function applyPresetWithDestructiveConfirmAndRetry(presetName, options) {
@@ -198676,7 +198734,7 @@ function useTablePresetManagement() {
     }
     /** 打开可视化表格编辑器；编辑当前生效的模板。 */
     async function openVisualizer() {
-        // R10B-06：进入编辑器会卸载当前页，先过页内未保存修改的守卫
+        // 进入编辑器会卸载当前页，先过页内未保存修改的守卫
         if (!(await canLeaveCurrentPage()))
             return;
         await run(async () => {
@@ -198697,7 +198755,7 @@ function useTablePresetManagement() {
             toast.warning('默认预设不能直接编辑，请从默认新建后修改。');
             return;
         }
-        // R10B-06：先过页面守卫，再切预设，避免用户取消后预设已被切走
+        // 先过页面守卫，再切预设，避免用户取消后预设已被切走
         if (!(await canLeaveCurrentPage()))
             return;
         await run(async () => {
@@ -198733,7 +198791,7 @@ function useTablePresetManagement() {
         }
         const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
         await run(async () => {
-            // S1-3：当前聊天 inherit_global 时设默认会经协调器切换生效模板，
+            // 当前聊天 inherit_global 时设默认会经协调器切换生效模板，
             // 破坏性 blockers 需确认重试；失败则全局默认不变（fail-closed）。
             const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
                 source: 'v2_table_drawer_set_default',
@@ -198747,7 +198805,7 @@ function useTablePresetManagement() {
             if (applyWarning)
                 toast.warning(applyWarning, { muteable: false, durationMs: 6000 });
             toast.success(`「${normalized || '默认预设'}」已设为全局默认。`);
-            // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
+            // 当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
             if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
                 await promptFollowGlobalAfterSetDefault_ACU({
                     dialogStore,
@@ -198780,7 +198838,7 @@ function useTablePresetManagement() {
             const wasGlobalDefault = defaultPresetName.value === normalized;
             const wasActive = normalizeTemplatePresetSelectionValue_ACU(resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true })) === normalized;
             if (wasGlobalDefault) {
-                // S1-3：回退到内置默认模板同样经协调器（inherit_global 聊天生效模板会变），
+                // 回退到内置默认模板同样经协调器（inherit_global 聊天生效模板会变），
                 // 破坏性 blockers 需确认重试；失败则中止删除（fail-closed）。
                 const globalResult = await applyPresetWithDestructiveConfirmAndRetry('', {
                     source: 'v2_table_drawer_delete_default_fallback',
@@ -199076,7 +199134,7 @@ function useTableTemplatePresets() {
     const runtimeTemplateItem = ref(null);
     const runtimeDiffersFromLibrary = ref(false);
     const runtimeTemplateAvailable = ref(false);
-    /** S3-8：当前聊天快照内容是否偏离库中同名预设（仅 chat_override 模式下可能为 true）。 */
+    /** 当前聊天快照内容是否偏离库中同名预设（仅 chat_override 模式下可能为 true）。 */
     const chatSnapshotDiffersFromLibrary = ref(false);
     const isChatOverridden = computed(() => activeTemplateScope.value === 'chat');
     function buildChatPresetItems(library, _currentGlobalPreset, activeMeta, runtimeItem) {
@@ -199106,7 +199164,7 @@ function useTableTemplatePresets() {
             const value = encodeChatPresetValue('snapshot', normalized);
             if (!seen.has(value)) {
                 seen.add(value);
-                // S3-8：快照内容偏离库中同名预设时在标签处明示，避免同名不同内容的静默混淆。
+                // 快照内容偏离库中同名预设时在标签处明示，避免同名不同内容的静默混淆。
                 const diff = computeChatSnapshotDiff(currentScope?.templateStr, normalized, library);
                 chatSnapshotDiffersFromLibrary.value = diff.differs;
                 const divergenceSuffix = diff.reason === 'diverged' ? '（内容已偏离库预设）' : '';
@@ -199200,7 +199258,7 @@ function useTableTemplatePresets() {
         const decoded = decodeChatPresetValue(name);
         const normalized = normalizeTemplatePresetSelectionValue_ACU(decoded.name);
         await run(async () => {
-            // S1-3：当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
+            // 当前聊天 inherit_global 时全局切换会经协调器提交，可能返回破坏性
             // blockers（需确认重试）或 saved:false（fail-closed，全局未变）。
             const result = await applyChatTemplateWithDestructiveConfirmation(destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(normalized, {
                 source: 'v2_table_global_select',
@@ -199219,7 +199277,7 @@ function useTableTemplatePresets() {
                 toast.warning(result.postCommitWarning, { muteable: false, durationMs: 6000 });
             }
             message.value = null;
-            // S1-2：当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
+            // 当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
             if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
                 await promptFollowGlobalAfterSetDefault_ACU({
                     dialogStore,
@@ -199230,7 +199288,7 @@ function useTableTemplatePresets() {
             }
         });
     }
-    /** 跟随全局（清除聊天覆盖）：协调到当前全局模板并把 scope 置回 inherit_global（S1-2）。 */
+    /** 跟随全局（清除聊天覆盖）：协调到当前全局模板并把 scope 置回 inherit_global。 */
     async function followGlobalTemplate() {
         await run(async () => {
             await runFollowGlobalTemplateFlow_ACU({
@@ -200105,7 +200163,7 @@ function useFormFillSettings() {
         nativeToolsEnabled.value = settings_ACU.tableFillNativeToolsEnabled === true;
         extractRules.value = normalizeRules(settings_ACU.tableContextExtractRules, settings_ACU.tableContextExtractTags || "", "extract");
         excludeRules.value = normalizeRules(settings_ACU.tableContextExcludeRules, settings_ACU.tableContextExcludeTags || "", "exclude");
-        // R10A-12：提示词是全局设置；切聊天等页面级 refresh 不得把未保存的编辑换回已保存版本
+        // 提示词是全局设置；切聊天等页面级 refresh 不得把未保存的编辑换回已保存版本
         // （dirty 被清零后关闭守卫也会失效）。放弃编辑走 resetPrompt / 关闭页面。
         if (!promptDirty.value) {
             promptSegments.value = normalizePromptSegments(currentPromptSource());
@@ -200460,7 +200518,7 @@ var _sfc_main$s = /*@__PURE__*/ defineComponent({
             return 'custom';
         });
         const isCustomSkip = computed(() => numberValue('skipUpdateFloors') > 1);
-        // G03-05：徽标判据与决策召回页「改任一项即自定义」同口径：高级参数 8 项里任何一项 ≠ 默认值即「自定义」。
+        // 徽标判据与决策召回页「改任一项即自定义」同口径：高级参数 8 项里任何一项 ≠ 默认值即「自定义」。
         // 默认值表与 useFormFillSettings 的 FALLBACKS 对齐（该文件只读引用不改）。
         const ADVANCED_DEFAULTS = {
             autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
@@ -200526,8 +200584,8 @@ var _sfc_main$s = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-upd__more[data-v-0e2c9095] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  width: 100%;\r\n  padding: var(--ub-s3) var(--ub-s4);\r\n  border: 0;\r\n  border-top: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-sunken);\r\n  color: var(--ub-text-2);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-sm);\r\n  font-weight: 600;\r\n  text-align: left;\r\n  cursor: pointer;\n}\n.ub-upd__more[data-v-0e2c9095]:hover {\r\n  color: var(--ub-text);\n}\n.ub-upd__chevron[data-v-0e2c9095] {\r\n  font-size: 0.75em;\r\n  transition: transform 0.16s ease;\n}\n.ub-upd__chevron.is-open[data-v-0e2c9095] {\r\n  transform: rotate(90deg);\n}\n.ub-upd__more + .ub-row[data-v-0e2c9095],\r\n.ub-upd__more ~ .ub-row[data-v-0e2c9095] {\r\n  background: color-mix(in srgb, var(--ub-sunken) 50%, transparent);\n}\r\n", "src/presentation-v3/parts/UpdateSettingsSection.vue#style-0-0e2c9095");
-var UpdateSettingsSection_vue_vue_type_style_index_0_scoped_0e2c9095_lang = null;
+injectSfcStyle("\n.ub-upd__more[data-v-5147bec5] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s2);\r\n  width: 100%;\r\n  padding: var(--ub-s3) var(--ub-s4);\r\n  border: 0;\r\n  border-top: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-sunken);\r\n  color: var(--ub-text-2);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-sm);\r\n  font-weight: 600;\r\n  text-align: left;\r\n  cursor: pointer;\n}\n.ub-upd__more[data-v-5147bec5]:hover {\r\n  color: var(--ub-text);\n}\n.ub-upd__chevron[data-v-5147bec5] {\r\n  font-size: 0.75em;\r\n  transition: transform 0.16s ease;\n}\n.ub-upd__chevron.is-open[data-v-5147bec5] {\r\n  transform: rotate(90deg);\n}\n.ub-upd__more + .ub-row[data-v-5147bec5],\r\n.ub-upd__more ~ .ub-row[data-v-5147bec5] {\r\n  background: color-mix(in srgb, var(--ub-sunken) 50%, transparent);\n}\r\n", "src/presentation-v3/parts/UpdateSettingsSection.vue#style-0-5147bec5");
+var UpdateSettingsSection_vue_vue_type_style_index_0_scoped_5147bec5_lang = null;
 
 const _hoisted_1$p = ["aria-expanded"];
 function _sfc_render$r(_ctx, _cache, $props, $setup, $data, $options) {
@@ -200664,7 +200722,7 @@ function _sfc_render$r(_ctx, _cache, $props, $setup, $data, $options) {
 		"description"
 	]);
 }
-var UpdateSettingsSection = /* @__PURE__ */ _export_sfc(_sfc_main$s, [["render", _sfc_render$r], ["__scopeId", "data-v-0e2c9095"]]);
+var UpdateSettingsSection = /* @__PURE__ */ _export_sfc(_sfc_main$s, [["render", _sfc_render$r], ["__scopeId", "data-v-5147bec5"]]);
 
 var _sfc_main$r = /*@__PURE__*/ defineComponent({
     __name: 'BasicConfigPage',
@@ -200886,7 +200944,7 @@ function uniquePresetName(existing, baseName) {
     return candidate;
 }
 /**
- * R10B-12：落盘并核对结果。失败时把正文替换设置原地还原为改动前快照并提示，返回 false，
+ * 落盘并核对结果。失败时把正文替换设置原地还原为改动前快照并提示，返回 false，
  * 调用方据此不报「已保存」。
  */
 function persist(snapshot) {
@@ -200978,7 +201036,7 @@ const useContentReplaceStore = defineStore('acu-v2-content-replace', {
                 presetName: findMatchingPresetNameByFingerprint_ACU(state.promptPresets, state.activePresetHint, fingerprint),
             };
         },
-        /** R10B-13：当前提示词既不是默认也不对应任何已存预设——切走就永久丢失。 */
+        /** 当前提示词既不是默认也不对应任何已存预设——切走就永久丢失。 */
         hasUnsavedCustomPrompt() {
             return !this.promptIdentity.isDefault && !this.promptIdentity.presetName;
         },
@@ -201040,7 +201098,7 @@ const useContentReplaceStore = defineStore('acu-v2-content-replace', {
             }
         },
         /**
-         * R10B-03：开关/数字/标签只写基础字段。提示词草稿只在显式保存提示词或切换预设时落盘，
+         * 开关/数字/标签只写基础字段。提示词草稿只在显式保存提示词或切换预设时落盘，
          * 否则编辑器里已放弃（或尚未保存）的半成品会被任意一次开关修改顺带写进设置。
          */
         saveBasicSettings() {
@@ -201332,7 +201390,7 @@ const useContentReplaceStore = defineStore('acu-v2-content-replace', {
             }
         },
         async importPresets(file) {
-            // R10B-13：只有一个忙碌槽，在途时拒绝其它耗时操作，避免先结束者提前解锁按钮
+            // 只有一个忙碌槽，在途时拒绝其它耗时操作，避免先结束者提前解锁按钮
             if (this.busyAction)
                 return;
             this.busyAction = 'import-presets';
@@ -201466,7 +201524,7 @@ const useContentReplaceStore = defineStore('acu-v2-content-replace', {
             }
             if (this.busyAction)
                 return;
-            // R9-01 同款写回快照：AI 在途期间切聊天、删楼、滑动或就地改了这楼正文，都不能覆盖
+            // 请求发出前记录楼层状态。写回时拒绝覆盖切聊、删楼、滑动或编辑后的楼层。
             const writeTarget = captureChatMessageWriteTarget_ACU(messageIndex);
             this.busyAction = 'reoptimize';
             try {
@@ -201642,7 +201700,7 @@ var _sfc_main$q = /*@__PURE__*/ defineComponent({
             if (next)
                 store.renamePreset(name, next);
         }
-        /** R10B-13：从未存为预设的自定义提示词切走前确认，它切走后无法找回。 */
+        /** 从未存为预设的自定义提示词切走前确认，它切走后无法找回。 */
         async function confirmLeaveCustomPrompt(nextName) {
             if (!store.hasUnsavedCustomPrompt || nextName === store.selectedPresetName)
                 return true;
@@ -201671,7 +201729,7 @@ var _sfc_main$q = /*@__PURE__*/ defineComponent({
             promptSheetOpen.value = true;
         }
         function closePromptSheet() {
-            // 面板只在无改动或用户确认放弃后才 emit close：丢掉草稿，避免之后被别的保存顺带写入（R10B-03）
+            // 面板只在无改动或用户确认放弃后才 emit close：丢掉草稿，避免之后被别的保存顺带写入
             store.discardPromptDraft();
             promptSheetOpen.value = false;
             editingPresetName.value = '';
@@ -201721,8 +201779,8 @@ var _sfc_main$q = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-cr__preset[data-v-5e9dccf5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s4);\n}\n.ub-cr__meta[data-v-5e9dccf5] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cr__meta strong[data-v-5e9dccf5] {\n  color: var(--ub-text);\n}\n.ub-cr__picker[data-v-5e9dccf5] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n}\n.ub-cr__test-actions[data-v-5e9dccf5] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n}\n.ub-cr__output[data-v-5e9dccf5] {\n  max-height: calc(var(--ub-u) * 360);\n  margin: 0;\n  padding: var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n  color: var(--ub-text);\n  font-family: var(--ub-mono);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n  white-space: pre-wrap;\n  overflow: auto;\n}\n.ub-cr__list[data-v-5e9dccf5] {\n  margin: 0;\n  padding: 0;\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-card);\n  background: var(--ub-panel);\n  list-style: none;\n  overflow: hidden;\n}\n.ub-cr__list-item[data-v-5e9dccf5] {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);\n}\n.ub-cr__list-item + .ub-cr__list-item[data-v-5e9dccf5] {\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cr__list-info[data-v-5e9dccf5] {\n  display: flex;\n  flex-direction: column;\n  flex: 1 1 auto;\n  min-width: 0;\n}\n.ub-cr__list-name[data-v-5e9dccf5] {\n  overflow: hidden;\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n  font-weight: 600;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-cr__list-meta[data-v-5e9dccf5] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cr__placeholders[data-v-5e9dccf5] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s1);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cr__placeholders code[data-v-5e9dccf5] {\n  padding: 1px 6px;\n  border-radius: 6px;\n  background: var(--ub-sunken);\n  color: var(--ub-accent-ink);\n  font-family: var(--ub-mono);\n}\n", "src/presentation-v3/pages/ContentReplacePage.vue#style-0-5e9dccf5");
-var ContentReplacePage_vue_vue_type_style_index_0_scoped_5e9dccf5_lang = null;
+injectSfcStyle("\n.ub-cr__preset[data-v-3844f64a] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s4);\n}\n.ub-cr__meta[data-v-3844f64a] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cr__meta strong[data-v-3844f64a] {\n  color: var(--ub-text);\n}\n.ub-cr__picker[data-v-3844f64a] {\n  display: flex;\n  align-items: center;\n  gap: var(--ub-s2);\n}\n.ub-cr__test-actions[data-v-3844f64a] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n}\n.ub-cr__output[data-v-3844f64a] {\n  max-height: calc(var(--ub-u) * 360);\n  margin: 0;\n  padding: var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n  color: var(--ub-text);\n  font-family: var(--ub-mono);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n  white-space: pre-wrap;\n  overflow: auto;\n}\n.ub-cr__list[data-v-3844f64a] {\n  margin: 0;\n  padding: 0;\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-card);\n  background: var(--ub-panel);\n  list-style: none;\n  overflow: hidden;\n}\n.ub-cr__list-item[data-v-3844f64a] {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);\n}\n.ub-cr__list-item + .ub-cr__list-item[data-v-3844f64a] {\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cr__list-info[data-v-3844f64a] {\n  display: flex;\n  flex-direction: column;\n  flex: 1 1 auto;\n  min-width: 0;\n}\n.ub-cr__list-name[data-v-3844f64a] {\n  overflow: hidden;\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n  font-weight: 600;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-cr__list-meta[data-v-3844f64a] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cr__placeholders[data-v-3844f64a] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s1);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cr__placeholders code[data-v-3844f64a] {\n  padding: 1px 6px;\n  border-radius: 6px;\n  background: var(--ub-sunken);\n  color: var(--ub-accent-ink);\n  font-family: var(--ub-mono);\n}\n", "src/presentation-v3/pages/ContentReplacePage.vue#style-0-3844f64a");
+var ContentReplacePage_vue_vue_type_style_index_0_scoped_3844f64a_lang = null;
 
 const _hoisted_1$o = { class: "ub-cr__picker" };
 const _hoisted_2$m = { class: "ub-cr__preset" };
@@ -202345,7 +202403,7 @@ function _sfc_render$p(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	});
 }
-var ContentReplacePage = /* @__PURE__ */ _export_sfc(_sfc_main$q, [["render", _sfc_render$p], ["__scopeId", "data-v-5e9dccf5"]]);
+var ContentReplacePage = /* @__PURE__ */ _export_sfc(_sfc_main$q, [["render", _sfc_render$p], ["__scopeId", "data-v-3844f64a"]]);
 
 /** 连续高压轮上限的可配置上界。页面是 .vue，不能直接 import 服务层常量，由本组合式函数中转。 */
 const CONTINUATION_MAX_CONSECUTIVE_PRESSURE_TURNS_MAX_UI_ACU = CONTINUATION_MAX_CONSECUTIVE_PRESSURE_TURNS_MAX_ACU;
@@ -202821,7 +202879,7 @@ function useContinuationRuntime() {
             throw new Error(`提示词校验失败：${errorMessage_ACU$1(error)}`);
         }
     }
-    /** base：编辑底稿所属阶段与 revision（R10B-07），由编排器校验未被更新过。 */
+    /** base：编辑底稿所属阶段与 revision，由编排器校验未被更新过。 */
     async function saveActiveOutline(outline, base) {
         return run_ACU(() => runtime.orchestrator.replaceActiveOutline(base
             ? { outline, expectedStageId: base.stageId, expectedRevision: base.revision }
@@ -203491,8 +203549,7 @@ function _sfc_render$n(_ctx, _cache, $props, $setup, $data, $options) {
 var ContinuationChat = /* @__PURE__ */ _export_sfc(_sfc_main$o, [["render", _sfc_render$n], ["__scopeId", "data-v-acb581a2"]]);
 
 /**
- * 续写资料模块的显示名：资料面板、待修复卡片、保存提示共用这一份（R10B-18：曾有三份映射，
- * 同一模块分别显示为「信息差」/「认知与信息差」、「故事年代学」/「故事年代学账本」）。
+ * 资料面板、待修复卡片和保存提示共用的模块显示名。
  */
 const CONTINUATION_MATERIAL_MODULES_ACU = ['hooks', 'infoGap', 'constraints', 'storyArc', 'chronology', 'webRefs', 'userRequirements'];
 const CONTINUATION_MATERIAL_MODULE_LABELS_ACU = {
@@ -203608,7 +203665,7 @@ function useContinuationMaterials() {
         state.saving = true;
         try {
             // 只提交本模块：写入侧按 merge 语义保留其余模块的磁盘值，不会覆盖别的模块。
-            // R10A-09：带上载入时该模块的修订号；编辑期间 Agent 写过同一模块时服务层拒绝，不用陈旧草稿覆盖。
+            // 带上载入时该模块的修订号；编辑期间 Agent 写过同一模块时服务层拒绝，不用陈旧草稿覆盖。
             const loadedRevision = snapshot.value?.revisions?.[module];
             const saved = await replaceAgentModuleSnapshotByUser_ACU({ [module]: parsed }, loadedChat, typeof loadedRevision === 'number' ? { expectedRevisions: { [module]: loadedRevision } } : {});
             if (String(currentChatFileIdentifier_ACU || '') !== loadedChatIdentity || getChatArray_ACU() !== loadedChat) {
@@ -203872,7 +203929,7 @@ var _sfc_main$m = /*@__PURE__*/ defineComponent({
         const outlineDraft = ref('');
         const outlineError = ref('');
         const outlineDirty = ref(false);
-        /** R10B-07：草稿所基于的阶段与 revision；权威大纲换代后草稿即过期，不得再保存。 */
+        /** 草稿所基于的阶段与 revision；权威大纲换代后草稿即过期，不得再保存。 */
         const outlineBase = ref(null);
         const outlineStale = computed(() => {
             const base = outlineBase.value;
@@ -204088,8 +204145,8 @@ var _sfc_main$m = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-cm[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n}\n.ub-cm__bar[data-v-72041ca5] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3) var(--ub-s4);\n  border-bottom: 1px solid var(--ub-line-soft);\n}\n.ub-cm__spacer[data-v-72041ca5] {\n  flex: 1 1 auto;\n}\n.ub-cm__confirm[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  margin: var(--ub-s3) var(--ub-s4) 0;\n  padding: var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-danger-soft);\n  color: var(--ub-text);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n}\n.ub-cm__pane[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s4);\n}\n.ub-cm__actions[data-v-72041ca5] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n}\n.ub-cm__empty[data-v-72041ca5] {\n  padding: var(--ub-s4);\n  border: 1px dashed var(--ub-line);\n  border-radius: var(--ub-r-control);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-sm);\n  text-align: center;\n}\n.ub-cm__meta[data-v-72041ca5] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n  overflow-wrap: anywhere;\n}\n.ub-cm__body[data-v-72041ca5] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n  line-height: 1.6;\n  overflow-wrap: anywhere;\n}\n.ub-cm__error[data-v-72041ca5] {\n  color: var(--ub-danger);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cm__tags[data-v-72041ca5] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s1);\n}\n.ub-cm__hero[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s4);\n  border-radius: var(--ub-r-card);\n  background: linear-gradient(140deg, var(--ub-accent-soft), transparent 70%), var(--ub-sunken);\n}\n.ub-cm__hero-title[data-v-72041ca5] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-lg);\n  font-weight: 800;\n}\n.ub-cm__progress[data-v-72041ca5] {\n  height: 6px;\n  border-radius: 999px;\n  background: var(--ub-line-soft);\n  overflow: hidden;\n}\n.ub-cm__progress span[data-v-72041ca5] {\n  display: block;\n  height: 100%;\n  border-radius: inherit;\n  background: var(--ub-accent);\n}\n.ub-cm__node[data-v-72041ca5] {\n  padding: var(--ub-s3);\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n}\n.ub-cm__node-head[data-v-72041ca5] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2);\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n}\n.ub-cm__turns[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  margin: var(--ub-s2) 0 0;\n  padding: 0;\n  list-style: none;\n}\n.ub-cm__turns li[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  padding: var(--ub-s2) var(--ub-s3);\n  border-left: 3px solid var(--ub-line);\n  border-radius: 0 6px 6px 0;\n  background: var(--ub-input-bg);\n}\n.ub-cm__turns li.is-done[data-v-72041ca5] {\n  border-left-color: var(--ub-ok);\n  opacity: 0.6;\n}\n.ub-cm__turns li.is-current[data-v-72041ca5] {\n  border-left-color: var(--ub-accent);\n  background: var(--ub-accent-soft);\n}\n.ub-cm__turn-goal[data-v-72041ca5] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n}\n.ub-cm__history[data-v-72041ca5] {\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n  padding: var(--ub-s2) var(--ub-s3);\n}\n.ub-cm__history > summary[data-v-72041ca5] {\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  font-weight: 700;\n  cursor: pointer;\n}\n.ub-cm__history--inner[data-v-72041ca5] {\n  margin-top: var(--ub-s2);\n}\n.ub-cm__history-body[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  margin-top: var(--ub-s2);\n}\n.ub-cm__list[data-v-72041ca5] {\n  margin: 0;\n  padding-left: 1.4em;\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n}\n.ub-cm__status-grid[data-v-72041ca5] {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));\n  gap: var(--ub-s2);\n}\n.ub-cm__status[data-v-72041ca5] {\n  padding: var(--ub-s2) var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n}\n.ub-cm__status.is-bad[data-v-72041ca5] {\n  background: var(--ub-danger-soft);\n}\n.ub-cm__box[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3);\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n}\n.ub-cm__box.is-warn[data-v-72041ca5] {\n  border-color: color-mix(in srgb, var(--ub-warn) 45%, var(--ub-line-soft));\n  background: var(--ub-warn-soft);\n}\n.ub-cm__box-title[data-v-72041ca5],\n.ub-cm__module-head[data-v-72041ca5] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-md);\n  font-weight: 800;\n}\n.ub-cm__module-head span[data-v-72041ca5] {\n  margin-left: var(--ub-s1);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  font-weight: 600;\n}\n.ub-cm__checks[data-v-72041ca5] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s2) var(--ub-s4);\n}\n.ub-cm__fix + .ub-cm__fix[data-v-72041ca5] {\n  padding-top: var(--ub-s2);\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cm__module[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding-top: var(--ub-s3);\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cm__cards[data-v-72041ca5] {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));\n  gap: var(--ub-s2);\n}\n.ub-cm__card[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  min-width: 0;\n  padding: var(--ub-s3);\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-panel);\n}\n.ub-cm__card.is-retired[data-v-72041ca5] {\n  opacity: 0.55;\n}\ndetails.ub-cm__card > summary[data-v-72041ca5] {\n  cursor: pointer;\n}\n.ub-cm__reqs[data-v-72041ca5] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n}\n.ub-cm__req[data-v-72041ca5] {\n  display: flex;\n  align-items: flex-start;\n  gap: var(--ub-s2);\n}\n.ub-cm__req-index[data-v-72041ca5] {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex: 0 0 auto;\n  width: 1.8em;\n  height: 1.8em;\n  margin-top: 6px;\n  border-radius: 50%;\n  background: var(--ub-accent-soft);\n  color: var(--ub-accent-ink);\n  font-size: var(--ub-fs-xs);\n  font-weight: 800;\n}\n", "src/presentation-v3/parts/ContinuationMaterials.vue#style-0-72041ca5");
-var ContinuationMaterials_vue_vue_type_style_index_0_scoped_72041ca5_lang = null;
+injectSfcStyle("\n.ub-cm[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n}\n.ub-cm__bar[data-v-bbea9b40] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3) var(--ub-s4);\n  border-bottom: 1px solid var(--ub-line-soft);\n}\n.ub-cm__spacer[data-v-bbea9b40] {\n  flex: 1 1 auto;\n}\n.ub-cm__confirm[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  margin: var(--ub-s3) var(--ub-s4) 0;\n  padding: var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-danger-soft);\n  color: var(--ub-text);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n}\n.ub-cm__pane[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s4);\n}\n.ub-cm__actions[data-v-bbea9b40] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n}\n.ub-cm__empty[data-v-bbea9b40] {\n  padding: var(--ub-s4);\n  border: 1px dashed var(--ub-line);\n  border-radius: var(--ub-r-control);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-sm);\n  text-align: center;\n}\n.ub-cm__meta[data-v-bbea9b40] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n  overflow-wrap: anywhere;\n}\n.ub-cm__body[data-v-bbea9b40] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n  line-height: 1.6;\n  overflow-wrap: anywhere;\n}\n.ub-cm__error[data-v-bbea9b40] {\n  color: var(--ub-danger);\n  font-size: var(--ub-fs-xs);\n}\n.ub-cm__tags[data-v-bbea9b40] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s1);\n}\n.ub-cm__hero[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s4);\n  border-radius: var(--ub-r-card);\n  background: linear-gradient(140deg, var(--ub-accent-soft), transparent 70%), var(--ub-sunken);\n}\n.ub-cm__hero-title[data-v-bbea9b40] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-lg);\n  font-weight: 800;\n}\n.ub-cm__progress[data-v-bbea9b40] {\n  height: 6px;\n  border-radius: 999px;\n  background: var(--ub-line-soft);\n  overflow: hidden;\n}\n.ub-cm__progress span[data-v-bbea9b40] {\n  display: block;\n  height: 100%;\n  border-radius: inherit;\n  background: var(--ub-accent);\n}\n.ub-cm__node[data-v-bbea9b40] {\n  padding: var(--ub-s3);\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n}\n.ub-cm__node-head[data-v-bbea9b40] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2);\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n}\n.ub-cm__turns[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  margin: var(--ub-s2) 0 0;\n  padding: 0;\n  list-style: none;\n}\n.ub-cm__turns li[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  padding: var(--ub-s2) var(--ub-s3);\n  border-left: 3px solid var(--ub-line);\n  border-radius: 0 6px 6px 0;\n  background: var(--ub-input-bg);\n}\n.ub-cm__turns li.is-done[data-v-bbea9b40] {\n  border-left-color: var(--ub-ok);\n  opacity: 0.6;\n}\n.ub-cm__turns li.is-current[data-v-bbea9b40] {\n  border-left-color: var(--ub-accent);\n  background: var(--ub-accent-soft);\n}\n.ub-cm__turn-goal[data-v-bbea9b40] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-sm);\n}\n.ub-cm__history[data-v-bbea9b40] {\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n  padding: var(--ub-s2) var(--ub-s3);\n}\n.ub-cm__history > summary[data-v-bbea9b40] {\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  font-weight: 700;\n  cursor: pointer;\n}\n.ub-cm__history--inner[data-v-bbea9b40] {\n  margin-top: var(--ub-s2);\n}\n.ub-cm__history-body[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  margin-top: var(--ub-s2);\n}\n.ub-cm__list[data-v-bbea9b40] {\n  margin: 0;\n  padding-left: 1.4em;\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n}\n.ub-cm__status-grid[data-v-bbea9b40] {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));\n  gap: var(--ub-s2);\n}\n.ub-cm__status[data-v-bbea9b40] {\n  padding: var(--ub-s2) var(--ub-s3);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-sunken);\n}\n.ub-cm__status.is-bad[data-v-bbea9b40] {\n  background: var(--ub-danger-soft);\n}\n.ub-cm__box[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3);\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n}\n.ub-cm__box.is-warn[data-v-bbea9b40] {\n  border-color: color-mix(in srgb, var(--ub-warn) 45%, var(--ub-line-soft));\n  background: var(--ub-warn-soft);\n}\n.ub-cm__box-title[data-v-bbea9b40],\n.ub-cm__module-head[data-v-bbea9b40] {\n  color: var(--ub-text);\n  font-size: var(--ub-fs-md);\n  font-weight: 800;\n}\n.ub-cm__module-head span[data-v-bbea9b40] {\n  margin-left: var(--ub-s1);\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-xs);\n  font-weight: 600;\n}\n.ub-cm__checks[data-v-bbea9b40] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s2) var(--ub-s4);\n}\n.ub-cm__fix + .ub-cm__fix[data-v-bbea9b40] {\n  padding-top: var(--ub-s2);\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cm__module[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding-top: var(--ub-s3);\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cm__cards[data-v-bbea9b40] {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));\n  gap: var(--ub-s2);\n}\n.ub-cm__card[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s1);\n  min-width: 0;\n  padding: var(--ub-s3);\n  border: 1px solid var(--ub-line-soft);\n  border-radius: var(--ub-r-control);\n  background: var(--ub-panel);\n}\n.ub-cm__card.is-retired[data-v-bbea9b40] {\n  opacity: 0.55;\n}\ndetails.ub-cm__card > summary[data-v-bbea9b40] {\n  cursor: pointer;\n}\n.ub-cm__reqs[data-v-bbea9b40] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n}\n.ub-cm__req[data-v-bbea9b40] {\n  display: flex;\n  align-items: flex-start;\n  gap: var(--ub-s2);\n}\n.ub-cm__req-index[data-v-bbea9b40] {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  flex: 0 0 auto;\n  width: 1.8em;\n  height: 1.8em;\n  margin-top: 6px;\n  border-radius: 50%;\n  background: var(--ub-accent-soft);\n  color: var(--ub-accent-ink);\n  font-size: var(--ub-fs-xs);\n  font-weight: 800;\n}\n", "src/presentation-v3/parts/ContinuationMaterials.vue#style-0-bbea9b40");
+var ContinuationMaterials_vue_vue_type_style_index_0_scoped_bbea9b40_lang = null;
 
 const _hoisted_1$k = { class: "ub-cm" };
 const _hoisted_2$i = { class: "ub-cm__bar" };
@@ -206043,7 +206100,7 @@ function _sfc_render$l(_ctx, _cache, $props, $setup, $data, $options) {
 		)) : createCommentVNode("v-if", true)
 	]);
 }
-var ContinuationMaterials = /* @__PURE__ */ _export_sfc(_sfc_main$m, [["render", _sfc_render$l], ["__scopeId", "data-v-72041ca5"]]);
+var ContinuationMaterials = /* @__PURE__ */ _export_sfc(_sfc_main$m, [["render", _sfc_render$l], ["__scopeId", "data-v-bbea9b40"]]);
 
 const INHERIT_CHANNEL_VALUE = '__inherit__';
 var _sfc_main$l = /*@__PURE__*/ defineComponent({
@@ -206498,7 +206555,7 @@ var _sfc_main$l = /*@__PURE__*/ defineComponent({
         /** 最近一次从权威状态装载/保存成功的草稿快照：跳过无变化的自动保存，切断"保存→刷新→重建草稿"循环。 */
         let lastPersistedSettingsJson = '';
         /**
-         * R10B-01：本页自动保存在途时提交的草稿 JSON。保存成功后 runtime.settings 会被刷新成持久化结果；
+         * 本页自动保存在途时提交的草稿 JSON。保存成功后 runtime.settings 会被刷新成持久化结果；
          * 若期间用户又改了草稿，这次刷新只是自己保存的回声，不得用它重建草稿冲掉新输入。
          */
         let inFlightSubmittedDraftJson = null;
@@ -206722,8 +206779,8 @@ var _sfc_main$l = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-cont__actions[data-v-57f4a57a] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: var(--ub-s2);\n}\n.ub-cont__error[data-v-57f4a57a] {\r\n  color: var(--ub-danger);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-cont__notice[data-v-57f4a57a] {\r\n  color: var(--ub-warn);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-cont__pad[data-v-57f4a57a] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4) 0;\n}\n.ub-cont__groups[data-v-57f4a57a] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cont__groups[data-v-57f4a57a] .ub-row {\r\n  padding-left: 0;\r\n  padding-right: 0;\n}\n.ub-cont__meta[data-v-57f4a57a] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  line-height: 1.6;\n}\n.ub-cont__checks[data-v-57f4a57a] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s2) 0;\n}\n.ub-cont__subhead[data-v-57f4a57a] {\r\n  margin: var(--ub-s2) 0 0;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-sm);\r\n  font-weight: 700;\n}\r\n", "src/presentation-v3/pages/ContinuationPage.vue#style-0-57f4a57a");
-var ContinuationPage_vue_vue_type_style_index_0_scoped_57f4a57a_lang = null;
+injectSfcStyle("\n.ub-cont__actions[data-v-8aa8e819] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: var(--ub-s2);\n}\n.ub-cont__error[data-v-8aa8e819] {\r\n  color: var(--ub-danger);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-cont__notice[data-v-8aa8e819] {\r\n  color: var(--ub-warn);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-cont__pad[data-v-8aa8e819] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4) 0;\n}\n.ub-cont__groups[data-v-8aa8e819] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-cont__groups[data-v-8aa8e819] .ub-row {\r\n  padding-left: 0;\r\n  padding-right: 0;\n}\n.ub-cont__meta[data-v-8aa8e819] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  line-height: 1.6;\n}\n.ub-cont__checks[data-v-8aa8e819] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s2) 0;\n}\n.ub-cont__subhead[data-v-8aa8e819] {\r\n  margin: var(--ub-s2) 0 0;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-sm);\r\n  font-weight: 700;\n}\r\n", "src/presentation-v3/pages/ContinuationPage.vue#style-0-8aa8e819");
+var ContinuationPage_vue_vue_type_style_index_0_scoped_8aa8e819_lang = null;
 
 const _hoisted_1$j = {
 	key: 0,
@@ -207792,7 +207849,7 @@ function _sfc_render$k(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	}, 8, ["sections"]);
 }
-var ContinuationPage = /* @__PURE__ */ _export_sfc(_sfc_main$l, [["render", _sfc_render$k], ["__scopeId", "data-v-57f4a57a"]]);
+var ContinuationPage = /* @__PURE__ */ _export_sfc(_sfc_main$l, [["render", _sfc_render$k], ["__scopeId", "data-v-8aa8e819"]]);
 
 const FLIGHT_MODE_BIG_SUMMARY_ENTRY_PLACEMENT_ACU = {
     position: 'at_depth_as_system',
@@ -207960,7 +208017,7 @@ function isSameFlightModeChat_ACU(anchor) {
 }
 const FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU = '操作期间已切换聊天，未在当前聊天上做任何模板回滚。原聊天的模板可能已改动但飞行模式状态未保存，请回到原聊天检查后重试。';
 /**
- * 补偿只能作用在发起操作的那个聊天上（R8-01）：补偿内部按「当前聊天」解析目标，
+ * 补偿只能作用在发起操作的那个聊天上：补偿内部按「当前聊天」解析目标，
  * 切聊天后会把原聊天的模板（可能带硬删）提交到新聊天。身份不一致直接放弃补偿。
  */
 async function compensateTemplateCommit_ACU(originalTemplate, options) {
@@ -209200,7 +209257,7 @@ var _sfc_main$k = /*@__PURE__*/ defineComponent({
         /** 飞行模式关闭会永久删除大总结表：必须二次确认；模板被改过时再确认一次覆盖。 */
         let flightModeToggleBusy = false;
         async function toggleFlightMode(value) {
-            // R10A-04：确认框排队期间连点会排出第二个确认；整段流程只允许一个在途。
+            // 确认框排队期间连点会排出第二个确认；整段流程只允许一个在途。
             if (flightModeToggleBusy)
                 return;
             flightModeToggleBusy = true;
@@ -209276,8 +209333,8 @@ var _sfc_main$k = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-dash-health[data-v-2d3e2f9d] {\r\n  display: grid;\r\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--ub-u) * 340)), 1fr));\r\n  gap: var(--ub-s3);\n}\n.ub-health[data-v-2d3e2f9d] {\r\n  --ub-health-tone: var(--ub-text-3);\r\n  display: flex;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\r\n  padding: var(--ub-s4);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: var(--ub-r-card);\r\n  background: var(--ub-panel);\r\n  box-shadow: var(--ub-card-shadow);\n}\n.ub-health.is-ok[data-v-2d3e2f9d] {\r\n  --ub-health-tone: var(--ub-ok);\n}\n.ub-health.is-info[data-v-2d3e2f9d] {\r\n  --ub-health-tone: var(--ub-accent-ink);\n}\n.ub-health.is-warning[data-v-2d3e2f9d] {\r\n  --ub-health-tone: var(--ub-warn);\n}\n.ub-health.is-error[data-v-2d3e2f9d] {\r\n  --ub-health-tone: var(--ub-danger);\r\n  border-color: color-mix(in srgb, var(--ub-danger) 40%, var(--ub-line-soft));\n}\n.ub-health__icon[data-v-2d3e2f9d] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  flex: 0 0 auto;\r\n  width: calc(var(--ub-u) * 36);\r\n  height: calc(var(--ub-u) * 36);\r\n  border-radius: 11px;\r\n  background: color-mix(in srgb, var(--ub-health-tone) 15%, transparent);\r\n  color: var(--ub-health-tone);\n}\n.ub-health__body[data-v-2d3e2f9d] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s1);\r\n  flex: 1 1 auto;\r\n  min-width: 0;\n}\n.ub-health__head[data-v-2d3e2f9d] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: var(--ub-s2);\n}\n.ub-health__title[data-v-2d3e2f9d] {\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-md);\n}\n.ub-health__summary[data-v-2d3e2f9d] {\r\n  color: var(--ub-text-2);\r\n  font-size: var(--ub-fs-xs);\r\n  line-height: 1.6;\n}\n.ub-health__action[data-v-2d3e2f9d] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  gap: var(--ub-s1);\r\n  align-self: flex-start;\r\n  margin-top: var(--ub-s1);\r\n  padding: 0;\r\n  border: 0;\r\n  background: transparent;\r\n  color: var(--ub-accent-ink);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 700;\r\n  cursor: pointer;\n}\n.ub-health__action[data-v-2d3e2f9d]:hover {\r\n  text-decoration: underline;\n}\r\n", "src/presentation-v3/pages/DashboardPage.vue#style-0-2d3e2f9d");
-var DashboardPage_vue_vue_type_style_index_0_scoped_2d3e2f9d_lang = null;
+injectSfcStyle("\n.ub-dash-health[data-v-78b4c146] {\r\n  display: grid;\r\n  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--ub-u) * 340)), 1fr));\r\n  gap: var(--ub-s3);\n}\n.ub-health[data-v-78b4c146] {\r\n  --ub-health-tone: var(--ub-text-3);\r\n  display: flex;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\r\n  padding: var(--ub-s4);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: var(--ub-r-card);\r\n  background: var(--ub-panel);\r\n  box-shadow: var(--ub-card-shadow);\n}\n.ub-health.is-ok[data-v-78b4c146] {\r\n  --ub-health-tone: var(--ub-ok);\n}\n.ub-health.is-info[data-v-78b4c146] {\r\n  --ub-health-tone: var(--ub-accent-ink);\n}\n.ub-health.is-warning[data-v-78b4c146] {\r\n  --ub-health-tone: var(--ub-warn);\n}\n.ub-health.is-error[data-v-78b4c146] {\r\n  --ub-health-tone: var(--ub-danger);\r\n  border-color: color-mix(in srgb, var(--ub-danger) 40%, var(--ub-line-soft));\n}\n.ub-health__icon[data-v-78b4c146] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  flex: 0 0 auto;\r\n  width: calc(var(--ub-u) * 36);\r\n  height: calc(var(--ub-u) * 36);\r\n  border-radius: 11px;\r\n  background: color-mix(in srgb, var(--ub-health-tone) 15%, transparent);\r\n  color: var(--ub-health-tone);\n}\n.ub-health__body[data-v-78b4c146] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s1);\r\n  flex: 1 1 auto;\r\n  min-width: 0;\n}\n.ub-health__head[data-v-78b4c146] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: var(--ub-s2);\n}\n.ub-health__title[data-v-78b4c146] {\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-md);\n}\n.ub-health__summary[data-v-78b4c146] {\r\n  color: var(--ub-text-2);\r\n  font-size: var(--ub-fs-xs);\r\n  line-height: 1.6;\n}\n.ub-health__action[data-v-78b4c146] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  gap: var(--ub-s1);\r\n  align-self: flex-start;\r\n  margin-top: var(--ub-s1);\r\n  padding: 0;\r\n  border: 0;\r\n  background: transparent;\r\n  color: var(--ub-accent-ink);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 700;\r\n  cursor: pointer;\n}\n.ub-health__action[data-v-78b4c146]:hover {\r\n  text-decoration: underline;\n}\r\n", "src/presentation-v3/pages/DashboardPage.vue#style-0-78b4c146");
+var DashboardPage_vue_vue_type_style_index_0_scoped_78b4c146_lang = null;
 
 const _hoisted_1$i = {
 	class: "ub-dash-health",
@@ -209443,7 +209500,7 @@ function _sfc_render$j(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	}, 8, ["lead"]);
 }
-var DashboardPage = /* @__PURE__ */ _export_sfc(_sfc_main$k, [["render", _sfc_render$j], ["__scopeId", "data-v-2d3e2f9d"]]);
+var DashboardPage = /* @__PURE__ */ _export_sfc(_sfc_main$k, [["render", _sfc_render$j], ["__scopeId", "data-v-78b4c146"]]);
 
 /**
  * service/worldbook/worldbook-cleanup.ts — 世界书条目清理（service 层：纯业务逻辑）
@@ -210467,7 +210524,7 @@ function useDataManagement() {
             busyAction.value = '';
         }
     }
-    /** 危险操作在弹确认框前冻结所属聊天，确认后由执行函数核对（R10A-01）。 */
+    /** 危险操作在弹确认框前冻结所属聊天，确认后由执行函数核对。 */
     function captureActionScope() {
         return captureChatActionScope_ACU();
     }
@@ -210541,7 +210598,7 @@ function useDataManagement() {
             return;
         busyAction.value = 'reset-defaults';
         let resetSnapshot = null;
-        // R10A-04：每一步都现读「当前聊天」；中途切了聊天就停下，后半程不能落到新聊天。
+        // 每一步都现读「当前聊天」；中途切了聊天就停下，后半程不能落到新聊天。
         const runScope = scope ?? captureActionScope();
         let chatSwitchedMidway = false;
         const assertSameChat = () => {
@@ -210558,7 +210615,7 @@ function useDataManagement() {
             if (cleanup.restoreTemplateAndPrompts && !snapshot?.templateStr)
                 throw new Error('无法解析默认模板。');
             if (cleanup.restoreTemplateAndPrompts) {
-                // [V1 收敛] 委托 service 写入默认提示词（save: false，由下方统一 saveSettings_ACU 原子落盘）
+                // 委托 service 写入默认提示词（save: false，由下方统一 saveSettings_ACU 原子落盘）
                 const promptReset = resetAllPromptsToDefault_ACU(undefined, { save: false });
                 if (!promptReset.ok) {
                     throw new Error(promptReset.message || '恢复默认提示词失败。');
@@ -210660,7 +210717,7 @@ function useDataManagement() {
     }
     /**
      * frozen：页面在确认框弹出前冻结的删除路径与所属聊天。路径必须用确认时的值交给服务层核对
-     * （此刻重算会与服务层同一时刻得出同一结论，「确认期间范围变化」守卫就失效了，R10B-09）。
+     * （此刻重算会与服务层同一时刻得出同一结论，「确认期间范围变化」守卫就失效了）。
      */
     async function deleteLocalData(mode, frozen = {}) {
         if (rejectStaleActionScope(frozen.scope))
@@ -210686,7 +210743,7 @@ function useDataManagement() {
                 return;
             }
             if (outcome.path === 'purge') {
-                // R10A-18：收尾刷新必须 await，忙碌态等刷新完成才解除，刷新异常才能被提示
+                // 收尾刷新必须 await，忙碌态等刷新完成才解除，刷新异常才能被提示
                 await applyPurgeOutcome(outcome.result);
                 return;
             }
@@ -210812,7 +210869,7 @@ const dataMgmtCopy = {
 };
 
 /**
- * useDormantData — 休眠数据可见性与唤醒（S3-4）的 UI 编排。
+ * useDormantData — 休眠数据可见性与唤醒的 UI 编排。
  *
  * 职责：为 DormantDataPanel 提供休眠表/休眠列清单状态、刷新与唤醒动作。
  * 清单读取直连 dormant-data-service（presentation-v2 约定：composable 直连 service）；
@@ -211176,7 +211233,7 @@ var _sfc_main$i = /*@__PURE__*/ defineComponent({
         const dialogStore = useDialogStore();
         const toast = useToastStore();
         const flow = useDataManagement();
-        /** R10B-08：任一数据操作在途时其它危险操作一律禁用；确认框关闭后再查同一条件。 */
+        /** 任一数据操作在途时其它危险操作一律禁用；确认框关闭后再查同一条件。 */
         const busy = computed(() => !!flow.busyAction.value);
         const sections = computed(() => [
             { id: 'dm-checkpoint', label: '备份与恢复' },
@@ -211189,7 +211246,7 @@ var _sfc_main$i = /*@__PURE__*/ defineComponent({
         function runtimeBusy() {
             return busy.value;
         }
-        /** R10A-20：只读诊断当前聊天的 V2 历史；有可恢复问题时下方出现恢复分节。 */
+        /** 只读诊断当前聊天的 V2 历史；有可恢复问题时下方出现恢复分节。 */
         async function onDiagnoseV2Recovery() {
             if (runtimeBusy())
                 return;
@@ -211249,7 +211306,7 @@ ${floorNote}确认继续？`,
         async function onDeleteLocalData() {
             if (runtimeBusy())
                 return;
-            // 删除路径与所属聊天在确认前冻结，执行时交给 composable/服务层核对（R10A-01）。
+            // 删除路径与所属聊天在确认前冻结，执行时交给 composable/服务层核对。
             const path = flow.resolveDeletionPath('all');
             const scope = flow.captureActionScope();
             if (flow.hasDeleteSheetSelection.value) {
@@ -211398,8 +211455,8 @@ ${floorNote}确认继续？`,
     }
 });
 
-injectSfcStyle("\n.ub-dm__text[data-v-847ff87c] {\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n}\n.ub-dm__strong[data-v-847ff87c] {\n  color: var(--ub-text);\n}\n.ub-dm__block[data-v-847ff87c] {\n  display: block;\n  margin-top: 2px;\n}\n.ub-dm__buttons[data-v-847ff87c] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s2);\n}\n.ub-dm__group[data-v-847ff87c] {\n  padding: var(--ub-s2) var(--ub-s4);\n  border-top: 1px solid var(--ub-line-soft);\n  background: var(--ub-sunken);\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  font-weight: 700;\n}\n.ub-dm__sheets[data-v-847ff87c] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2) var(--ub-s4);\n}\n.ub-dm__danger[data-v-847ff87c] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s4);\n  border-top: 1px solid var(--ub-line-soft);\n  background: color-mix(in srgb, var(--ub-danger-soft) 40%, transparent);\n}\n", "src/presentation-v3/pages/DataMgmtPage.vue#style-0-847ff87c");
-var DataMgmtPage_vue_vue_type_style_index_0_scoped_847ff87c_lang = null;
+injectSfcStyle("\n.ub-dm__text[data-v-48c1190b] {\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  line-height: 1.6;\n}\n.ub-dm__strong[data-v-48c1190b] {\n  color: var(--ub-text);\n}\n.ub-dm__block[data-v-48c1190b] {\n  display: block;\n  margin-top: 2px;\n}\n.ub-dm__buttons[data-v-48c1190b] {\n  display: flex;\n  flex-wrap: wrap;\n  gap: var(--ub-s2);\n}\n.ub-dm__group[data-v-48c1190b] {\n  padding: var(--ub-s2) var(--ub-s4);\n  border-top: 1px solid var(--ub-line-soft);\n  background: var(--ub-sunken);\n  color: var(--ub-text-2);\n  font-size: var(--ub-fs-xs);\n  font-weight: 700;\n}\n.ub-dm__sheets[data-v-48c1190b] {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: var(--ub-s2) var(--ub-s4);\n}\n.ub-dm__danger[data-v-48c1190b] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s3);\n  padding: var(--ub-s4);\n  border-top: 1px solid var(--ub-line-soft);\n  background: color-mix(in srgb, var(--ub-danger-soft) 40%, transparent);\n}\n", "src/presentation-v3/pages/DataMgmtPage.vue#style-0-48c1190b");
+var DataMgmtPage_vue_vue_type_style_index_0_scoped_48c1190b_lang = null;
 
 const _hoisted_1$g = { class: "ub-dm__text" };
 const _hoisted_2$e = { class: "ub-dm__buttons" };
@@ -211828,7 +211885,7 @@ function _sfc_render$h(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	}, 8, ["sections"]);
 }
-var DataMgmtPage = /* @__PURE__ */ _export_sfc(_sfc_main$i, [["render", _sfc_render$h], ["__scopeId", "data-v-847ff87c"]]);
+var DataMgmtPage = /* @__PURE__ */ _export_sfc(_sfc_main$i, [["render", _sfc_render$h], ["__scopeId", "data-v-48c1190b"]]);
 
 /**
  * useFormFillWorldbookConfig — 填表"附加世界书条目"来源（Component B，§4.2）
@@ -211945,7 +212002,7 @@ function useFormFillWorldbookEntries(getConfig = getCurrentWorldbookConfig_ACU) 
     const groups = shallowRef([]);
     const status = ref('idle');
     const error = ref('');
-    /** R10B-17：只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
+    /** 只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
     let loadSeq = 0;
     async function loadEntries(bookNames) {
         const seq = ++loadSeq;
@@ -211971,7 +212028,7 @@ function useFormFillWorldbookEntries(getConfig = getCurrentWorldbookConfig_ACU) 
                 const bookEntries = Array.isArray(entriesMap[bookName]) ? entriesMap[bookName] : [];
                 const visibleBookEntries = bookEntries.filter((entry) => isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook));
                 const visibleUidSet = new Set(visibleBookEntries.map((entry) => String(entry?.uid)));
-                // R10A-06：读取失败（服务层同样返回空数组）或读到空书时不动勾选——无法区分「条目已删」与「暂时读不到」，
+                // 读取失败（服务层同样返回空数组）或读到空书时不动勾选——无法区分「条目已删」与「暂时读不到」，
                 // 清理会把用户的勾选永久抹掉。
                 const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
                 if (readUnreliable) {
@@ -212001,7 +212058,7 @@ function useFormFillWorldbookEntries(getConfig = getCurrentWorldbookConfig_ACU) 
                     const displayView = buildWorldbookEntryDisplayView_ACU(entry, snapshotEntry);
                     const agentState = resolveWorldbookEntryTakeoverState_ACU(entry, !!skillMeta, snapshotEntry);
                     const blockedByDefault = isWorldbookEntryBlockedByDefault_ACU(entry);
-                    // 命中屏蔽词的条目不属于「默认已发送」，只能靠显式勾选参与（R7-03）。
+                    // 命中屏蔽词的条目不属于「默认已发送」，只能靠显式勾选参与。
                     const isDefaultActive = cfgSource === 'active'
                         && !blockedByDefault
                         && !displayView.disabled
@@ -212070,7 +212127,7 @@ function useFormFillWorldbookEntries(getConfig = getCurrentWorldbookConfig_ACU) 
             };
         });
     }
-    /** 批量改勾选：只动 scope 内条目（R10B-05），再按展示状态回写涉及的书。 */
+    /** 批量改勾选：只动 scope 内条目，再按展示状态回写涉及的书。 */
     function applyBulkSelection(scope, nextChecked) {
         const inScope = createWorldbookEntryScopePredicate_ACU(scope);
         const touchedBooks = new Set();
@@ -213270,7 +213327,7 @@ function useManualUpdate() {
         if (abortRequested)
             return;
         abortRequested = true;
-        // 终止锁存到本轮结束；只终止填表请求，不连带中止剧情推进规划（R10A-19）
+        // 终止锁存到本轮结束；只终止填表请求，不连带中止剧情推进规划
         requestTableFillStop_ACU();
         // 终止后改为一次性提示（移植上游 a21d3269）：常驻提示只能等编排器返回才关闭，收尾慢或卡住时会一直停留。
         // 最终结果由 finishToast 另发；manualUpdateBusy 仍保持到编排器真正返回。
@@ -213389,6 +213446,18 @@ function useManualUpdate() {
             return false;
         }
     });
+    const resumableRefill = computed(() => {
+        void refreshTick.value;
+        const session = readManualRefillSession_ACU(getChatArray_ACU(), String(currentChatFileIdentifier_ACU || 'current-chat'), getCurrentIsolationKey_ACU());
+        return session && !session.complete ? session : null;
+    });
+    const manualRefillResumeLabel = computed(() => {
+        const session = resumableRefill.value;
+        if (!session)
+            return '';
+        const remaining = session.sheetKeys.filter(key => (session.completedThroughBySheet[key] ?? -1) < session.rangeEnd);
+        return remaining.length ? `有未完成的重填，剩余批次涉及 ${remaining.length} 张表。` : '重填批次已保存，还需完成最终存档。';
+    });
     function refresh() {
         selectedManualTableKeys.value = resolveManualSelection(runtimeExecutionSheetKeys());
         manualContextDepth.value = resolveManualContextDepth();
@@ -213420,11 +213489,20 @@ function useManualUpdate() {
     function selectNoManualTables() {
         setManualSelectedKeys([]);
     }
-    async function runManualUpdate() {
+    async function runManualRefillResume() {
+        const session = resumableRefill.value;
+        if (!session)
+            return;
+        await runManualUpdate(session.runId);
+    }
+    async function runManualUpdate(resumeRunId) {
         if (manualUpdateBusy.value || catchUpBusy.value)
             return;
+        const resumeSession = resumeRunId ? resumableRefill.value : null;
+        if (resumeRunId && resumeSession?.runId !== resumeRunId)
+            return;
         // 空选择优先于 runtime 状态判断：保持原有提示，避免误报“运行时未就绪”。
-        if (!selectedManualTableKeys.value.length) {
+        if (!resumeSession && !selectedManualTableKeys.value.length) {
             toast.warning('未选择需要手动填表的表格。');
             return;
         }
@@ -213432,7 +213510,7 @@ function useManualUpdate() {
         // 展示层可回退模板，但破坏性重填绝不允许把模板表当作执行目标；
         // 也防止任何外部直接写 Ref 绕过 setter 隔离后仍被这里放行。
         // 在弹确认框前建立不可变快照：确认文案与最终执行目标必须来自同一快照。
-        const requestedTargetKeys = selectedManualTableKeys.value.slice();
+        const requestedTargetKeys = (resumeSession?.sheetKeys ?? selectedManualTableKeys.value).slice();
         const snapshotContext = currentManualExecutionContext_ACU();
         const snapshotRuntimeKeys = runtimeExecutionSheetKeys();
         const runtimeKeys = new Set(snapshotRuntimeKeys);
@@ -213442,26 +213520,26 @@ function useManualUpdate() {
             return;
         }
         manualUpdateBusy.value = true;
-        // R10A-19：真正开始执行后才清空额外要求；取消确认或被拦下时保留用户填的内容
+        // 真正开始执行后才清空额外要求；取消确认或被拦下时保留用户填的内容
         let runStarted = false;
         try {
-            const injectionTargetLabel = await describeInjectionTargetForConfirm();
-            if (currentManualExecutionContext_ACU().key !== snapshotContext.key) {
-                toast.warning('聊天已切换，已取消本次手动填表，请重新确认目标。');
-                return;
+            if (!resumeSession) {
+                const injectionTargetLabel = await describeInjectionTargetForConfirm();
+                if (currentManualExecutionContext_ACU().key !== snapshotContext.key) {
+                    toast.warning('聊天已切换，已取消本次手动填表，请重新确认目标。');
+                    return;
+                }
+                const confirmed = await dialogStore.confirm({
+                    title: '执行手动填表',
+                    message: `即将执行手动填表。\n\n完整存档位置：${checkpointFloorsLabel.value}\n本次重填范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n世界书注入目标：${injectionTargetLabel}（填表结果会写入该世界书的 TavernDB 条目）\n\n高风险操作：系统会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后写入新的单表 checkpoint。\n如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n\n范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或中途终止时：本次只要提交过任何批次（含只落了进度、未写入数据的批次）就不会回滚——已清理的旧数据不会恢复，运行时会按聊天记录中的已提交结果重新对齐；只有本次一个批次都没提交时，才会自动回滚清理并恢复被删除的旧数据。`,
+                    dangerMessage: checkpointRiskMessage.value || undefined,
+                    confirmLabel: '确认并继续',
+                    cancelLabel: '取消',
+                    confirmVariant: 'danger',
+                });
+                if (!confirmed)
+                    return;
             }
-            const confirmed = await dialogStore.confirm({
-                title: '执行手动填表',
-                message: `即将执行手动填表。\n\n完整存档位置：${checkpointFloorsLabel.value}\n本次重填范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n世界书注入目标：${injectionTargetLabel}（填表结果会写入该世界书的 TavernDB 条目）\n\n高风险操作：系统会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后写入新的单表 checkpoint。\n如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n\n范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或中途终止时：本次只要提交过任何批次（含只落了进度、未写入数据的批次）就不会回滚——已清理的旧数据不会恢复，运行时会按聊天记录中的已提交结果重新对齐；只有本次一个批次都没提交时，才会自动回滚清理并恢复被删除的旧数据。`,
-                dangerMessage: checkpointRiskMessage.value || undefined,
-                confirmLabel: '确认并继续',
-                cancelLabel: '取消',
-                confirmVariant: 'danger',
-            });
-            if (!confirmed)
-                return;
-            // 兼容沿用 clearBeforeUpdate 参数名；service 层实际执行事务式重填，不会预清空聊天记录。
-            const clearBeforeUpdate = true;
             // 确认后 TOCTOU 复检：确认期间 runtime 可能被 purge/表删除/新增表改变。
             // 若当前 runtime 表集合与确认前快照不一致，或目标已失效，必须 fail-closed 阻断，
             // 不得静默缩减/替换执行目标后继续破坏性重填。
@@ -213476,9 +213554,9 @@ function useManualUpdate() {
             progressToastId = null;
             abortRequested = false;
             _set_wasStoppedByUser_ACU(false);
-            notifyProgress('手动填表开始。');
+            notifyProgress(resumeSession ? '继续上次重填。' : '手动填表开始。');
             runStarted = true;
-            const extra = manualExtraHint.value.trim();
+            const extra = resumeSession ? '' : manualExtraHint.value.trim();
             if (extra)
                 _set_manualExtraHint_ACU(`以下为用户的额外填表要求,请严格遵守:\n${extra}`);
             const handleProgress = (event) => {
@@ -213494,7 +213572,8 @@ function useManualUpdate() {
                 }
             };
             const result = await orchestrateManualUpdate_ACU(targetManualTableKeys, async () => { await refreshMergedDataAndNotify_ACU(); }, {
-                clearBeforeUpdate,
+                clearBeforeUpdate: true,
+                ...(resumeRunId ? { resumeRunId } : {}),
                 onProgress: handleProgress,
                 // 把确认前快照传给 service 层：orchestrator 在破坏性清理前会再次校验 runtime。
                 executionSnapshot: {
@@ -213516,7 +213595,7 @@ function useManualUpdate() {
                 ? `${successText}${result.checkpointWarning
                     ? ` 但 AI 楼层保留边界 checkpoint 建立失败：${result.checkpointWarning}`
                     : ''}${postCommitWarningText ? `\n${postCommitWarningText}` : ''}`
-                // 失败文案里 service 层已带上回滚说明，这里不再追加（D03-05）；终止时换成固定文案，才需要补上。
+                // 失败文案里 service 层已带上回滚说明，这里不再追加；终止时换成固定文案，才需要补上。
                 : (abortRequested ? `手动填表任务已由用户终止。${rollbackNote}` : (result.error || '手动填表失败。')));
         }
         catch (error) {
@@ -213704,7 +213783,9 @@ function useManualUpdate() {
         setManualSelectedKeys,
         selectAllManualTables,
         selectNoManualTables,
-        runManualUpdate,
+        runManualUpdate: () => runManualUpdate(),
+        runManualRefillResume,
+        manualRefillResumeLabel,
         runManualCatchUp,
     };
 }
@@ -213888,8 +213969,8 @@ var _sfc_main$d = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-ff-facts[data-v-a2298782] {\n  display: grid;\n  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));\n  gap: 1px;\n  border-bottom: 1px solid var(--ub-line-soft);\n  background: var(--ub-line-soft);\n}\n.ub-ff-fact[data-v-a2298782] {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 0;\n  padding: var(--ub-s3) var(--ub-s4);\n  background: var(--ub-panel);\n}\n.ub-ff-fact span[data-v-a2298782] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-2xs);\n  font-weight: 700;\n}\n.ub-ff-fact strong[data-v-a2298782] {\n  overflow: hidden;\n  color: var(--ub-text);\n  font-size: var(--ub-fs-md);\n  font-variant-numeric: tabular-nums;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-ff-notes[data-v-a2298782] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3) var(--ub-s4) 0;\n}\n.ub-ff-table[data-v-a2298782] {\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s3);\n  font-size: var(--ub-fs-sm);\n}\n.ub-ff-table__row[data-v-a2298782] {\n  display: grid;\n  grid-template-columns: minmax(0, 1.8fr) repeat(4, minmax(0, 1fr));\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s2);\n  border-radius: var(--ub-r-control);\n  color: var(--ub-text-2);\n  font-variant-numeric: tabular-nums;\n}\n.ub-ff-table__row--head[data-v-a2298782] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-2xs);\n  font-weight: 700;\n}\n.ub-ff-table__row[data-v-a2298782]:not(.ub-ff-table__row--head):hover {\n  background: var(--ub-hover);\n}\n.ub-ff-table__row.is-ready[data-v-a2298782] {\n  background: var(--ub-ok-soft);\n}\n.ub-ff-table__row.is-off[data-v-a2298782] {\n  opacity: 0.6;\n}\n.ub-ff-table__name[data-v-a2298782] {\n  overflow: hidden;\n  color: var(--ub-text);\n  font-weight: 600;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-ff-table__empty[data-v-a2298782] {\n  padding: var(--ub-s4);\n  color: var(--ub-text-3);\n  text-align: center;\n}\n.ub-ff-run[data-v-a2298782] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-ff-run__buttons[data-v-a2298782] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n  margin-top: var(--ub-s1);\n}\n@media (max-width: 600px) {\n.ub-ff-facts[data-v-a2298782] {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n}\n.ub-ff-fact--wide[data-v-a2298782] {\n    grid-column: 1 / -1;\n}\n.ub-ff-table__row--head[data-v-a2298782] {\n    display: none;\n}\n.ub-ff-table__row[data-v-a2298782] {\n    grid-template-columns: repeat(4, minmax(0, 1fr));\n    row-gap: var(--ub-s1);\n    padding: var(--ub-s3) var(--ub-s2);\n}\n.ub-ff-table__row + .ub-ff-table__row[data-v-a2298782] {\n    border-top: 1px solid var(--ub-line-soft);\n    border-radius: 0;\n}\n.ub-ff-table__name[data-v-a2298782] {\n    grid-column: 1 / -1;\n}\n.ub-ff-table__row [data-label][data-v-a2298782]::before {\n    content: attr(data-label);\n    display: block;\n    color: var(--ub-text-3);\n    font-size: var(--ub-fs-2xs);\n    font-weight: 700;\n}\n.ub-ff-run__buttons[data-v-a2298782] > * {\n    flex: 1 1 100%;\n}\n}\n", "src/presentation-v3/pages/FormFillPage.vue#style-0-a2298782");
-var FormFillPage_vue_vue_type_style_index_0_scoped_a2298782_lang = null;
+injectSfcStyle("\n.ub-ff-facts[data-v-4e569825] {\n  display: grid;\n  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));\n  gap: 1px;\n  border-bottom: 1px solid var(--ub-line-soft);\n  background: var(--ub-line-soft);\n}\n.ub-ff-fact[data-v-4e569825] {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 0;\n  padding: var(--ub-s3) var(--ub-s4);\n  background: var(--ub-panel);\n}\n.ub-ff-fact span[data-v-4e569825] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-2xs);\n  font-weight: 700;\n}\n.ub-ff-fact strong[data-v-4e569825] {\n  overflow: hidden;\n  color: var(--ub-text);\n  font-size: var(--ub-fs-md);\n  font-variant-numeric: tabular-nums;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-ff-notes[data-v-4e569825] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3) var(--ub-s4) 0;\n}\n.ub-ff-table[data-v-4e569825] {\n  padding: var(--ub-s2) var(--ub-s2) var(--ub-s3);\n  font-size: var(--ub-fs-sm);\n}\n.ub-ff-table__row[data-v-4e569825] {\n  display: grid;\n  grid-template-columns: minmax(0, 1.8fr) repeat(4, minmax(0, 1fr));\n  align-items: center;\n  gap: var(--ub-s2);\n  padding: var(--ub-s2);\n  border-radius: var(--ub-r-control);\n  color: var(--ub-text-2);\n  font-variant-numeric: tabular-nums;\n}\n.ub-ff-table__row--head[data-v-4e569825] {\n  color: var(--ub-text-3);\n  font-size: var(--ub-fs-2xs);\n  font-weight: 700;\n}\n.ub-ff-table__row[data-v-4e569825]:not(.ub-ff-table__row--head):hover {\n  background: var(--ub-hover);\n}\n.ub-ff-table__row.is-ready[data-v-4e569825] {\n  background: var(--ub-ok-soft);\n}\n.ub-ff-table__row.is-off[data-v-4e569825] {\n  opacity: 0.6;\n}\n.ub-ff-table__name[data-v-4e569825] {\n  overflow: hidden;\n  color: var(--ub-text);\n  font-weight: 600;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.ub-ff-table__empty[data-v-4e569825] {\n  padding: var(--ub-s4);\n  color: var(--ub-text-3);\n  text-align: center;\n}\n.ub-ff-run[data-v-4e569825] {\n  display: flex;\n  flex-direction: column;\n  gap: var(--ub-s2);\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-ff-run__buttons[data-v-4e569825] {\n  display: flex;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n  gap: var(--ub-s2);\n  margin-top: var(--ub-s1);\n}\n@media (max-width: 600px) {\n.ub-ff-facts[data-v-4e569825] {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n}\n.ub-ff-fact--wide[data-v-4e569825] {\n    grid-column: 1 / -1;\n}\n.ub-ff-table__row--head[data-v-4e569825] {\n    display: none;\n}\n.ub-ff-table__row[data-v-4e569825] {\n    grid-template-columns: repeat(4, minmax(0, 1fr));\n    row-gap: var(--ub-s1);\n    padding: var(--ub-s3) var(--ub-s2);\n}\n.ub-ff-table__row + .ub-ff-table__row[data-v-4e569825] {\n    border-top: 1px solid var(--ub-line-soft);\n    border-radius: 0;\n}\n.ub-ff-table__name[data-v-4e569825] {\n    grid-column: 1 / -1;\n}\n.ub-ff-table__row [data-label][data-v-4e569825]::before {\n    content: attr(data-label);\n    display: block;\n    color: var(--ub-text-3);\n    font-size: var(--ub-fs-2xs);\n    font-weight: 700;\n}\n.ub-ff-run__buttons[data-v-4e569825] > * {\n    flex: 1 1 100%;\n}\n}\n", "src/presentation-v3/pages/FormFillPage.vue#style-0-4e569825");
+var FormFillPage_vue_vue_type_style_index_0_scoped_4e569825_lang = null;
 
 const _hoisted_1$b = {
 	class: "ub-ff-facts",
@@ -214182,6 +214263,17 @@ function _sfc_render$c(_ctx, _cache, $props, $setup, $data, $options) {
 							)])]),
 							_: 1
 						})) : createCommentVNode("v-if", true),
+						$setup.manualUpdate.manualRefillResumeLabel.value ? (openBlock(), createBlock($setup["UbCallout"], {
+							key: 1,
+							kind: "info"
+						}, {
+							default: withCtx(() => [createTextVNode(
+								toDisplayString($setup.manualUpdate.manualRefillResumeLabel.value),
+								1
+								/* TEXT */
+							)]),
+							_: 1
+						})) : createCommentVNode("v-if", true),
 						createVNode($setup["UbCallout"], { kind: "info" }, {
 							default: withCtx(() => [createTextVNode(
 								toDisplayString($setup.formFillCopy.panels.manual.catchUpBoundary),
@@ -214190,40 +214282,57 @@ function _sfc_render$c(_ctx, _cache, $props, $setup, $data, $options) {
 							)]),
 							_: 1
 						}),
-						createBaseVNode("div", _hoisted_15$1, [createVNode($setup["UbButton"], {
-							icon: "fa-solid fa-forward-fast",
-							busy: $setup.manualUpdate.catchUpBusy.value,
-							disabled: $setup.runDisabled,
-							onClick: $setup.manualUpdate.runManualCatchUp
-						}, {
-							default: withCtx(() => [createTextVNode(
-								toDisplayString($setup.manualUpdate.catchUpBusy.value ? $setup.formFillCopy.panels.manual.catchUpBusyLabel : $setup.formFillCopy.panels.manual.catchUpLabel),
-								1
-								/* TEXT */
-							)]),
-							_: 1
-						}, 8, [
-							"busy",
-							"disabled",
-							"onClick"
-						]), createVNode($setup["UbButton"], {
-							variant: "primary",
-							icon: "fa-solid fa-play",
-							busy: $setup.manualUpdate.manualUpdateBusy.value,
-							disabled: $setup.runDisabled,
-							onClick: $setup.manualUpdate.runManualUpdate
-						}, {
-							default: withCtx(() => [createTextVNode(
-								toDisplayString($setup.manualUpdate.manualUpdateBusy.value ? "填表中..." : $setup.manualUpdate.vectorIndexWarning.value ? "交火索引已启用" : $setup.formFillCopy.panels.manual.runLabel),
-								1
-								/* TEXT */
-							)]),
-							_: 1
-						}, 8, [
-							"busy",
-							"disabled",
-							"onClick"
-						])])
+						createBaseVNode("div", _hoisted_15$1, [
+							$setup.manualUpdate.manualRefillResumeLabel.value ? (openBlock(), createBlock($setup["UbButton"], {
+								key: 0,
+								variant: "primary",
+								icon: "fa-solid fa-play",
+								disabled: $setup.manualUpdate.manualUpdateBusy.value || $setup.manualUpdate.catchUpBusy.value || !$setup.manualUpdate.runtimeReady.value,
+								onClick: $setup.manualUpdate.runManualRefillResume
+							}, {
+								default: withCtx(() => [..._cache[11] || (_cache[11] = [createTextVNode(
+									" 继续上次重填 ",
+									-1
+									/* CACHED */
+								)])]),
+								_: 1
+							}, 8, ["disabled", "onClick"])) : createCommentVNode("v-if", true),
+							createVNode($setup["UbButton"], {
+								icon: "fa-solid fa-forward-fast",
+								busy: $setup.manualUpdate.catchUpBusy.value,
+								disabled: $setup.runDisabled,
+								onClick: $setup.manualUpdate.runManualCatchUp
+							}, {
+								default: withCtx(() => [createTextVNode(
+									toDisplayString($setup.manualUpdate.catchUpBusy.value ? $setup.formFillCopy.panels.manual.catchUpBusyLabel : $setup.formFillCopy.panels.manual.catchUpLabel),
+									1
+									/* TEXT */
+								)]),
+								_: 1
+							}, 8, [
+								"busy",
+								"disabled",
+								"onClick"
+							]),
+							createVNode($setup["UbButton"], {
+								variant: "primary",
+								icon: "fa-solid fa-play",
+								busy: $setup.manualUpdate.manualUpdateBusy.value,
+								disabled: $setup.runDisabled,
+								onClick: $setup.manualUpdate.runManualUpdate
+							}, {
+								default: withCtx(() => [createTextVNode(
+									toDisplayString($setup.manualUpdate.manualUpdateBusy.value ? "填表中..." : $setup.manualUpdate.vectorIndexWarning.value ? "交火索引已启用" : $setup.formFillCopy.panels.manual.runLabel),
+									1
+									/* TEXT */
+								)]),
+								_: 1
+							}, 8, [
+								"busy",
+								"disabled",
+								"onClick"
+							])
+						])
 					])
 				]),
 				_: 1
@@ -214233,7 +214342,7 @@ function _sfc_render$c(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	});
 }
-var FormFillPage = /* @__PURE__ */ _export_sfc(_sfc_main$d, [["render", _sfc_render$c], ["__scopeId", "data-v-a2298782"]]);
+var FormFillPage = /* @__PURE__ */ _export_sfc(_sfc_main$d, [["render", _sfc_render$c], ["__scopeId", "data-v-4e569825"]]);
 
 /**
  * usePlotWorldbookConfig — 剧情推进世界书配置（D23.1）
@@ -214356,7 +214465,7 @@ function usePlotWorldbookEntries() {
     const groups = shallowRef([]);
     const status = ref('idle');
     const error = ref('');
-    /** R10B-17：只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
+    /** 只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
     let loadSeq = 0;
     async function loadEntries(bookNames) {
         const seq = ++loadSeq;
@@ -214382,14 +214491,14 @@ function usePlotWorldbookEntries() {
                 const bookEntries = Array.isArray(entriesMap[bookName]) ? entriesMap[bookName] : [];
                 const visibleBookEntries = bookEntries.filter((entry) => isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook));
                 const visibleUidSet = new Set(visibleBookEntries.map((entry) => String(entry?.uid)));
-                // R10A-06：读取失败（服务层同样返回空数组）或读到空书时不动勾选——清理会永久抹掉勾选，
+                // 读取失败（服务层同样返回空数组）或读到空书时不动勾选——清理会永久抹掉勾选，
                 // 首次默认若写成空数组则以后再也不会走首次默认，剧情推进从此不用这本书。
                 const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
                 if (readUnreliable) {
                     // 保持原样
                 }
                 else if (typeof cfg.enabledEntries[bookName] === 'undefined') {
-                    // 首次默认勾选全部启用条目，但命中屏蔽词的条目不自动勾选（默认不发送，R7-03）。
+                    // 首次默认勾选全部启用条目，但命中屏蔽词的条目不自动勾选（默认不发送）。
                     cfg.enabledEntries[bookName] = visibleBookEntries
                         .filter((entry) => !isWorldbookEntryBlockedByDefault_ACU(entry))
                         .filter((entry) => buildWorldbookEntryDisplayView_ACU(entry, getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry)).enabled)
@@ -214471,7 +214580,7 @@ function usePlotWorldbookEntries() {
             };
         });
     }
-    /** 批量改勾选：只动 scope 内条目（R10B-05），再按展示状态回写涉及的书。 */
+    /** 批量改勾选：只动 scope 内条目，再按展示状态回写涉及的书。 */
     function applyBulkSelection(scope, nextChecked) {
         const inScope = createWorldbookEntryScopePredicate_ACU(scope);
         const touchedBooks = new Set();
@@ -214559,7 +214668,7 @@ var _sfc_main$c = /*@__PURE__*/ defineComponent({
         }
         let entriesRefreshSeq = 0;
         async function refreshWorldbookEntries() {
-            // R10B-17：快速切换来源/勾选世界书时，晚到的旧解析结果不得覆盖新列表
+            // 快速切换来源/勾选世界书时，晚到的旧解析结果不得覆盖新列表
             const seq = ++entriesRefreshSeq;
             let names;
             try {
@@ -214600,8 +214709,8 @@ var _sfc_main$c = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-plot__body[data-v-8e22c815] {\r\n  display: contents;\n}\n.ub-plot__body.is-paused[data-v-8e22c815] {\r\n  display: block;\r\n  opacity: 0.45;\r\n  filter: grayscale(1);\r\n  pointer-events: none;\r\n  user-select: none;\n}\n.ub-plot__current[data-v-8e22c815] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  overflow-wrap: anywhere;\n}\n.ub-plot__current strong[data-v-8e22c815] {\r\n  color: var(--ub-text);\n}\r\n", "src/presentation-v3/pages/PlotPage.vue#style-0-8e22c815");
-var PlotPage_vue_vue_type_style_index_0_scoped_8e22c815_lang = null;
+injectSfcStyle("\n.ub-plot__body[data-v-96bd0a0c] {\r\n  display: contents;\n}\n.ub-plot__body.is-paused[data-v-96bd0a0c] {\r\n  display: block;\r\n  opacity: 0.45;\r\n  filter: grayscale(1);\r\n  pointer-events: none;\r\n  user-select: none;\n}\n.ub-plot__current[data-v-96bd0a0c] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\r\n  overflow-wrap: anywhere;\n}\n.ub-plot__current strong[data-v-96bd0a0c] {\r\n  color: var(--ub-text);\n}\r\n", "src/presentation-v3/pages/PlotPage.vue#style-0-96bd0a0c");
+var PlotPage_vue_vue_type_style_index_0_scoped_96bd0a0c_lang = null;
 
 const _hoisted_1$a = ["inert"];
 const _hoisted_2$9 = ["inert"];
@@ -214760,7 +214869,7 @@ function _sfc_render$b(_ctx, _cache, $props, $setup, $data, $options) {
 		_: 1
 	}, 8, ["sections"]);
 }
-var PlotPage = /* @__PURE__ */ _export_sfc(_sfc_main$c, [["render", _sfc_render$b], ["__scopeId", "data-v-8e22c815"]]);
+var PlotPage = /* @__PURE__ */ _export_sfc(_sfc_main$c, [["render", _sfc_render$b], ["__scopeId", "data-v-96bd0a0c"]]);
 
 /**
  * useFormFillInjectionTarget — 填表"注入目标世界书"（Component A，§4.2）
@@ -214809,7 +214918,7 @@ function useFormFillInjectionTarget() {
         switching.value = true;
         try {
             const oldLorebookName = await resolveLorebookName(oldTargetSetting);
-            // R10A-21：旧书清理失败不阻断切换，但必须如实告知旧条目可能残留
+            // 旧书清理失败不阻断切换，但必须如实告知旧条目可能残留
             let cleanupFailedBook = '';
             if (oldLorebookName) {
                 toast.info(`正在从旧目标 [${oldLorebookName}] 中清除条目...`, { muteable: false });
@@ -215994,7 +216103,7 @@ function useVectorApiConfig() {
         errors.value = [];
     }
     function save() {
-        // R10A-08：先在副本上组装并校验；通过后经带回滚的事务式更新写入活配置。
+        // 先在副本上组装并校验；通过后经带回滚的事务式更新写入活配置。
         // 原先先改活引用再校验，校验失败时非法配置已生效，下一次任何保存都会把它落盘。
         const batchSize = normalizeRerankBatchSize_ACU(form.rerankBatchSize);
         form.rerankBatchSize = batchSize;
@@ -216218,7 +216327,7 @@ function useVectorIndexConfig() {
         form.keywordGenerationEnabled = config.keywordGenerationEnabled === true;
         form.keywordContextPairCount = config.keywordContextPairCount;
         form.keywordGenerationMaxAttempts = config.keywordGenerationMaxAttempts;
-        // R10A-12：关键词提示词是全局设置；保存向量 API、切聊天触发的 refresh 不得重置未保存的编辑。
+        // 关键词提示词是全局设置；保存向量 API、切聊天触发的 refresh 不得重置未保存的编辑。
         if (!promptDirty.value) {
             promptSegments.value = cloneSegments(config.keywordPromptGroup);
         }
@@ -216464,7 +216573,7 @@ function useVectorIndexConfig() {
     async function deleteCurrentIndex(scope) {
         if (maintenanceBusy.value)
             return;
-        // R10A-04：确认的是弹窗时那个聊天的索引；确认期间切了聊天就不删。
+        // 确认的是弹窗时那个聊天的索引；确认期间切了聊天就不删。
         if (!isChatActionScopeCurrent_ACU(scope)) {
             notify('warning', CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, { muteable: false, durationMs: 6000 });
             return;
@@ -218021,7 +218130,7 @@ var _sfc_main$3 = /*@__PURE__*/ defineComponent({
                 closing.value = false;
             }, LEAVE_MS);
         }, { immediate: true });
-        /** R10B-11：输入法组字中的回车只是上屏，不能提交半截输入。 */
+        /** 输入法组字中的回车只是上屏，不能提交半截输入。 */
         function onPromptEnter(event) {
             if (event.isComposing || event.keyCode === 229)
                 return;
@@ -218035,8 +218144,8 @@ var _sfc_main$3 = /*@__PURE__*/ defineComponent({
     }
 });
 
-injectSfcStyle("\n.ub-dialog-layer[data-v-485a1d99] {\r\n  --ub-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-inset-bottom, 0px), var(--tt-ime-bottom, 0px));\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9400;\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  padding: max(var(--ub-safe-top), 16px) 16px max(var(--ub-safe-bottom), 16px);\r\n  background: var(--ub-scrim);\r\n  animation: ub-fade-in 0.15s ease-out both;\n}\n.ub-dialog-layer.is-closing[data-v-485a1d99] {\r\n  animation: ub-fade-out 0.15s ease-in both;\n}\n.ub-dialog[data-v-485a1d99] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s3);\r\n  width: min(440px, 100%);\r\n  max-height: 100%;\r\n  padding: var(--ub-s5);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: var(--ub-r-card);\r\n  background: var(--ub-panel);\r\n  box-shadow: var(--ub-overlay-shadow);\r\n  overflow-y: auto;\r\n  animation: ub-pop-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both;\n}\n.ub-dialog__head[data-v-485a1d99] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\n}\n.ub-dialog__glyph[data-v-485a1d99] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  flex: 0 0 auto;\r\n  width: calc(var(--ub-u) * 34);\r\n  height: calc(var(--ub-u) * 34);\r\n  border-radius: 50%;\r\n  background: var(--ub-accent-soft);\r\n  color: var(--ub-accent-ink);\n}\n.ub-dialog__glyph.is-danger[data-v-485a1d99] {\r\n  background: var(--ub-danger-soft);\r\n  color: var(--ub-danger);\n}\n.ub-dialog__title[data-v-485a1d99] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  margin: 0;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-lg);\r\n  font-weight: 700;\n}\n.ub-dialog__message[data-v-485a1d99] {\r\n  margin: 0;\r\n  color: var(--ub-text-2);\r\n  font-size: var(--ub-fs-sm);\r\n  line-height: 1.65;\r\n  white-space: pre-wrap;\n}\n.ub-dialog__danger[data-v-485a1d99] {\r\n  display: flex;\r\n  gap: var(--ub-s2);\r\n  margin: 0;\r\n  padding: var(--ub-s2) var(--ub-s3);\r\n  border-radius: var(--ub-r-control);\r\n  background: var(--ub-danger-soft);\r\n  color: var(--ub-danger);\r\n  font-size: var(--ub-fs-sm);\r\n  font-weight: 600;\r\n  line-height: 1.55;\n}\n.ub-dialog__field[data-v-485a1d99] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s1);\n}\n.ub-dialog__field-label[data-v-485a1d99] {\r\n  color: var(--ub-text-2);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-dialog__input[data-v-485a1d99] {\r\n  height: var(--ub-control-h);\r\n  padding: 0 var(--ub-s3);\r\n  border: 1px solid var(--ub-line);\r\n  border-radius: var(--ub-r-control);\r\n  background: var(--ub-input-bg);\r\n  color: var(--ub-text);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-sm);\r\n  outline: none;\n}\n.ub-dialog__input[data-v-485a1d99]:focus {\r\n  border-color: var(--ub-accent);\r\n  box-shadow: 0 0 0 3px var(--ub-accent-soft);\n}\n.ub-dialog__checks[data-v-485a1d99] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  max-height: 320px;\r\n  overflow-y: auto;\n}\n.ub-dialog__check-label[data-v-485a1d99] {\r\n  display: block;\r\n  font-weight: 600;\n}\n.ub-dialog__check-desc[data-v-485a1d99] {\r\n  display: block;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-dialog__actions[data-v-485a1d99] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: var(--ub-s2);\r\n  margin-top: var(--ub-s1);\n}\n.ub-dialog__actions.is-stacked[data-v-485a1d99] {\r\n  flex-direction: column;\n}\r\n", "src/presentation-v3/ui/UbDialogHost.vue#style-0-485a1d99");
-var UbDialogHost_vue_vue_type_style_index_0_scoped_485a1d99_lang = null;
+injectSfcStyle("\n.ub-dialog-layer[data-v-4285f470] {\r\n  --ub-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-inset-bottom, 0px), var(--tt-ime-bottom, 0px));\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9400;\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  padding: max(var(--ub-safe-top), 16px) 16px max(var(--ub-safe-bottom), 16px);\r\n  background: var(--ub-scrim);\r\n  animation: ub-fade-in 0.15s ease-out both;\n}\n.ub-dialog-layer.is-closing[data-v-4285f470] {\r\n  animation: ub-fade-out 0.15s ease-in both;\n}\n.ub-dialog[data-v-4285f470] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s3);\r\n  width: min(440px, 100%);\r\n  max-height: 100%;\r\n  padding: var(--ub-s5);\r\n  border: 1px solid var(--ub-line-soft);\r\n  border-radius: var(--ub-r-card);\r\n  background: var(--ub-panel);\r\n  box-shadow: var(--ub-overlay-shadow);\r\n  overflow-y: auto;\r\n  animation: ub-pop-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both;\n}\n.ub-dialog__head[data-v-4285f470] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\n}\n.ub-dialog__glyph[data-v-4285f470] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  flex: 0 0 auto;\r\n  width: calc(var(--ub-u) * 34);\r\n  height: calc(var(--ub-u) * 34);\r\n  border-radius: 50%;\r\n  background: var(--ub-accent-soft);\r\n  color: var(--ub-accent-ink);\n}\n.ub-dialog__glyph.is-danger[data-v-4285f470] {\r\n  background: var(--ub-danger-soft);\r\n  color: var(--ub-danger);\n}\n.ub-dialog__title[data-v-4285f470] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  margin: 0;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-lg);\r\n  font-weight: 700;\n}\n.ub-dialog__message[data-v-4285f470] {\r\n  margin: 0;\r\n  color: var(--ub-text-2);\r\n  font-size: var(--ub-fs-sm);\r\n  line-height: 1.65;\r\n  white-space: pre-wrap;\n}\n.ub-dialog__danger[data-v-4285f470] {\r\n  display: flex;\r\n  gap: var(--ub-s2);\r\n  margin: 0;\r\n  padding: var(--ub-s2) var(--ub-s3);\r\n  border-radius: var(--ub-r-control);\r\n  background: var(--ub-danger-soft);\r\n  color: var(--ub-danger);\r\n  font-size: var(--ub-fs-sm);\r\n  font-weight: 600;\r\n  line-height: 1.55;\n}\n.ub-dialog__field[data-v-4285f470] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s1);\n}\n.ub-dialog__field-label[data-v-4285f470] {\r\n  color: var(--ub-text-2);\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\n}\n.ub-dialog__input[data-v-4285f470] {\r\n  height: var(--ub-control-h);\r\n  padding: 0 var(--ub-s3);\r\n  border: 1px solid var(--ub-line);\r\n  border-radius: var(--ub-r-control);\r\n  background: var(--ub-input-bg);\r\n  color: var(--ub-text);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-sm);\r\n  outline: none;\n}\n.ub-dialog__input[data-v-4285f470]:focus {\r\n  border-color: var(--ub-accent);\r\n  box-shadow: 0 0 0 3px var(--ub-accent-soft);\n}\n.ub-dialog__checks[data-v-4285f470] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  max-height: 320px;\r\n  overflow-y: auto;\n}\n.ub-dialog__check-label[data-v-4285f470] {\r\n  display: block;\r\n  font-weight: 600;\n}\n.ub-dialog__check-desc[data-v-4285f470] {\r\n  display: block;\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-xs);\n}\n.ub-dialog__actions[data-v-4285f470] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: var(--ub-s2);\r\n  margin-top: var(--ub-s1);\n}\n.ub-dialog__actions.is-stacked[data-v-4285f470] {\r\n  flex-direction: column;\n}\r\n", "src/presentation-v3/ui/UbDialogHost.vue#style-0-4285f470");
+var UbDialogHost_vue_vue_type_style_index_0_scoped_4285f470_lang = null;
 
 const _hoisted_1$2 = { class: "ub-dialog__head" };
 const _hoisted_2$2 = { class: "ub-dialog__message" };
@@ -218262,7 +218371,7 @@ function _sfc_render$2(_ctx, _cache, $props, $setup, $data, $options) {
 		/* CLASS */
 	)) : createCommentVNode("v-if", true)]);
 }
-var UbDialogHost = /* @__PURE__ */ _export_sfc(_sfc_main$3, [["render", _sfc_render$2], ["__scopeId", "data-v-485a1d99"]]);
+var UbDialogHost = /* @__PURE__ */ _export_sfc(_sfc_main$3, [["render", _sfc_render$2], ["__scopeId", "data-v-4285f470"]]);
 
 var _sfc_main$2 = /*@__PURE__*/ defineComponent({
     __name: 'UbToastHost',
@@ -218478,7 +218587,7 @@ var _sfc_main = /*@__PURE__*/ defineComponent({
             });
         }
         useChatChangedListener();
-        // R10B-20：功能页入口随设置变化：切聊天、重新打开界面时按设置权威源同步一次
+        // 功能页入口随设置变化：切聊天、重新打开界面时按设置权威源同步一次
         watchChatChanged_ACU(() => router.syncFeatureGatesFromSettings());
         watch(() => rootShell.openRefreshTick, () => router.syncFeatureGatesFromSettings());
         useTemplateRuntimeChangeListener();
@@ -218507,8 +218616,8 @@ var _sfc_main = /*@__PURE__*/ defineComponent({
 injectSfcStyle("\r\n/* ── 挂载根 ── TT 移动端 geometry firewall 会把 fullscreen-window root（本元素）强制 position:fixed\r\n   并形成层叠上下文；预置与 shell 同级的 z-index 保持整体层级不回退。非定位元素（桌面/原版 ST）忽略此声明。 */\n#acu-app-v2 {\r\n  z-index: 9000;\r\n  box-sizing: border-box;\n}\n#acu-app-v2 button {\r\n  appearance: none;\r\n  -webkit-appearance: none;\r\n  -webkit-tap-highlight-color: transparent;\n}\n#acu-app-v2 button:focus:not(:focus-visible) {\r\n  outline: none;\r\n  box-shadow: none;\n}\r\n\r\n/* ── 设计令牌：颜色取自当前主题，尺寸随\"界面缩放\"等比变化 ── */\n.ub-app {\r\n  --ub-u: calc(1px * var(--acu-ui-scale, 1));\r\n\r\n  --ub-fs-2xs: calc(var(--ub-u) * 11);\r\n  --ub-fs-xs: calc(var(--ub-u) * 12);\r\n  --ub-fs-sm: calc(var(--ub-u) * 13.5);\r\n  --ub-fs-md: calc(var(--ub-u) * 14.5);\r\n  --ub-fs-lg: calc(var(--ub-u) * 16.5);\r\n  --ub-fs-xl: calc(var(--ub-u) * 20);\r\n  --ub-fs-2xl: calc(var(--ub-u) * 26);\r\n\r\n  --ub-s1: calc(var(--ub-u) * 4);\r\n  --ub-s2: calc(var(--ub-u) * 8);\r\n  --ub-s3: calc(var(--ub-u) * 12);\r\n  --ub-s4: calc(var(--ub-u) * 16);\r\n  --ub-s5: calc(var(--ub-u) * 20);\r\n  --ub-s6: calc(var(--ub-u) * 28);\r\n  --ub-s8: calc(var(--ub-u) * 40);\r\n\r\n  --ub-control-h: calc(var(--ub-u) * 36);\r\n  --ub-control-h-sm: calc(var(--ub-u) * 28);\r\n  --ub-rail-w: calc(var(--ub-u) * 244);\r\n  --ub-page-pad: calc(var(--ub-u) * 28);\r\n  --ub-page-max: calc(var(--ub-u) * 800);\r\n  --ub-page-max-wide: calc(var(--ub-u) * 1180);\r\n\r\n  --ub-r-card: max(var(--acu-radius-lg, 0px), 14px);\r\n  --ub-r-control: max(var(--acu-radius-sm, 0px), 9px);\r\n\r\n  --ub-bg: var(--acu-bg-0);\r\n  --ub-panel: var(--acu-bg-1);\r\n  --ub-sunken: color-mix(in srgb, var(--acu-bg-2) 70%, var(--acu-bg-0));\r\n  --ub-nav-bg: var(--acu-sidebar-bg);\r\n  --ub-input-bg: color-mix(in srgb, var(--acu-bg-0) 55%, var(--acu-bg-1));\r\n  --ub-hover: var(--acu-hover-overlay);\r\n  --ub-hover-strong: color-mix(in srgb, var(--acu-text-1) 7%, var(--acu-bg-1));\r\n  --ub-line: var(--acu-border-2);\r\n  --ub-line-soft: var(--acu-border);\r\n  --ub-line-strong: color-mix(in srgb, var(--acu-text-3) 55%, transparent);\r\n  --ub-text: var(--acu-text-1);\r\n  --ub-text-2: var(--acu-text-2);\r\n  --ub-text-3: var(--acu-text-3);\r\n  --ub-accent: var(--acu-accent);\r\n  --ub-accent-2: var(--acu-accent-2);\r\n  --ub-accent-ink: color-mix(in srgb, var(--acu-accent) 82%, var(--acu-text-1));\r\n  --ub-on-accent: var(--acu-on-accent);\r\n  --ub-accent-soft: color-mix(in srgb, var(--acu-accent) 14%, transparent);\r\n  --ub-accent-soft-2: color-mix(in srgb, var(--acu-accent) 24%, transparent);\r\n  --ub-ok: var(--acu-success);\r\n  --ub-ok-soft: color-mix(in srgb, var(--acu-success) 15%, transparent);\r\n  --ub-warn: var(--acu-warning);\r\n  --ub-warn-soft: color-mix(in srgb, var(--acu-warning) 16%, transparent);\r\n  --ub-danger: var(--acu-danger);\r\n  --ub-danger-soft: color-mix(in srgb, var(--acu-danger) 14%, transparent);\r\n  --ub-switch-off: color-mix(in srgb, var(--acu-text-3) 42%, transparent);\r\n  --ub-scrim: rgba(6, 8, 12, 0.52);\r\n  --ub-toast-bg: color-mix(in srgb, var(--acu-bg-1) 94%, transparent);\r\n  --ub-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);\r\n  --ub-overlay-shadow: var(--acu-shadow);\r\n  --ub-font: var(--acu-font-ui);\r\n  --ub-mono: var(--acu-font-mono);\r\n\r\n  /* TT Layout ABI：安全区绑定宿主 --tt-inset-*，底部并入键盘高度；原版宿主回退 0 */\r\n  --ub-safe-top: max(env(safe-area-inset-top, 0px), var(--tt-inset-top, 0px));\r\n  --ub-safe-right: max(env(safe-area-inset-right, 0px), var(--tt-inset-right, 0px));\r\n  --ub-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-inset-bottom, 0px), var(--tt-ime-bottom, 0px));\r\n  --ub-safe-left: max(env(safe-area-inset-left, 0px), var(--tt-inset-left, 0px));\r\n\r\n  color: var(--ub-text);\r\n  font-family: var(--ub-font);\r\n  font-size: var(--ub-fs-md);\r\n  line-height: 1.5;\r\n  -webkit-font-smoothing: antialiased;\n}\n.ub-app *,\r\n.ub-app *::before,\r\n.ub-app *::after {\r\n  box-sizing: border-box;\n}\n.ub-app button {\r\n  -webkit-tap-highlight-color: transparent;\n}\n.ub-app :where(h1, h2, h3, h4, p) {\r\n  margin: 0;\n}\n@media (max-width: 760px) {\n.ub-app {\r\n    --ub-page-pad: calc(var(--ub-u) * 16);\n}\n}\r\n\r\n/* 切页：页面按页名重建，新页面进场即轻微上浮淡入（只在进场时生效，结束后不留 transform） */\n.ub-scroll > .ub-page {\r\n  animation: ub-page-in 240ms cubic-bezier(0.165, 0.84, 0.44, 1) backwards;\n}\n@media (prefers-reduced-motion: reduce) {\n.ub-scroll > .ub-page {\r\n    animation: none;\n}\n}\n@keyframes ub-page-in {\nfrom { opacity: 0; transform: translateY(8px);\n}\nto { opacity: 1; transform: none;\n}\n}\n@keyframes ub-fade-in {\nfrom { opacity: 0;\n}\nto { opacity: 1;\n}\n}\n@keyframes ub-fade-out {\nfrom { opacity: 1;\n}\nto { opacity: 0;\n}\n}\n@keyframes ub-pop-in {\nfrom { opacity: 0; transform: translateY(6px) scale(0.98);\n}\nto { opacity: 1; transform: none;\n}\n}\n@keyframes ub-sheet-in-right {\nfrom { transform: translateX(100%);\n}\nto { transform: none;\n}\n}\n@keyframes ub-sheet-out-right {\nfrom { transform: none;\n}\nto { transform: translateX(100%);\n}\n}\n@keyframes ub-sheet-in-up {\nfrom { transform: translateY(100%);\n}\nto { transform: none;\n}\n}\n@keyframes ub-sheet-out-down {\nfrom { transform: none;\n}\nto { transform: translateY(100%);\n}\n}\r\n", "src/presentation-v3/App.vue#style-0");
 var App_vue_vue_type_style_index_0_lang = null;
 
-injectSfcStyle("\n.ub-shell[data-v-2cf20c14] {\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9000;\r\n  display: flex;\r\n  width: 100%;\r\n  width: 100dvw;\r\n  height: 100%;\r\n  height: var(--tt-base-viewport-height, 100dvh);\r\n  padding: var(--ub-safe-top) var(--ub-safe-right) var(--ub-safe-bottom) var(--ub-safe-left);\r\n  overflow: hidden;\r\n  background: var(--ub-bg);\n}\n.ub-rail[data-v-2cf20c14] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 0 0 var(--ub-rail-w);\r\n  width: var(--ub-rail-w);\r\n  min-height: 0;\r\n  padding: var(--ub-s5) var(--ub-s3) var(--ub-s3);\r\n  border-right: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-nav-bg);\n}\n.ub-rail__head[data-v-2cf20c14] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: var(--ub-s2);\r\n  min-width: 0;\n}\n.ub-rail__nav[data-v-2cf20c14] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  margin: var(--ub-s5) calc(var(--ub-s1) * -1) 0;\r\n  padding: 0 var(--ub-s1);\r\n  overflow-y: auto;\n}\n.ub-rail__foot[data-v-2cf20c14] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 2px;\r\n  margin-top: var(--ub-s3);\r\n  padding-top: var(--ub-s3);\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-rail__foot-btn[data-v-2cf20c14] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  width: 100%;\r\n  min-height: calc(var(--ub-u) * 34);\r\n  padding: 0 var(--ub-s3);\r\n  border: 0;\r\n  border-radius: var(--ub-r-control);\r\n  background: transparent;\r\n  color: var(--ub-text-3);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\r\n  text-align: left;\r\n  cursor: pointer;\n}\n.ub-rail__foot-btn[data-v-2cf20c14]:hover {\r\n  background: var(--ub-hover);\r\n  color: var(--ub-text);\n}\n.ub-brand[data-v-2cf20c14] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\r\n  padding: 0 var(--ub-s2);\n}\n.ub-brand__text[data-v-2cf20c14] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  min-width: 0;\n}\n.ub-brand__name[data-v-2cf20c14] {\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-md);\r\n  font-weight: 800;\r\n  letter-spacing: -0.01em;\n}\n.ub-brand__tag[data-v-2cf20c14] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-2xs);\r\n  font-weight: 600;\n}\n.ub-main[data-v-2cf20c14] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\n}\n.ub-top[data-v-2cf20c14] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s1);\r\n  flex: 0 0 auto;\r\n  min-height: calc(var(--ub-u) * 60);\r\n  padding: var(--ub-s2) var(--ub-s3) var(--ub-s2) var(--ub-page-pad);\n}\n.ub-top__menu[data-v-2cf20c14] {\r\n  display: none;\n}\n.ub-top__titles[data-v-2cf20c14] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\n}\n.ub-top__title[data-v-2cf20c14] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  overflow: hidden;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-2xl);\r\n  font-weight: 800;\r\n  letter-spacing: -0.02em;\r\n  line-height: 1.2;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-top__icon[data-v-2cf20c14] {\r\n  color: var(--ub-accent-ink);\r\n  font-size: 0.72em;\n}\n.ub-scroll[data-v-2cf20c14] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  overflow-y: auto;\r\n  overflow-x: hidden;\r\n  scrollbar-gutter: stable;\r\n  overscroll-behavior: contain;\n}\n.ub-scroll__empty[data-v-2cf20c14] {\r\n  padding: var(--ub-s6);\r\n  color: var(--ub-text-3);\n}\n.ub-launcher[data-v-2cf20c14] {\r\n  --ub-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-inset-bottom, 0px), var(--tt-ime-bottom, 0px));\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9200;\r\n  display: flex;\r\n  padding: var(--ub-safe-top) var(--ub-safe-right) var(--ub-safe-bottom) var(--ub-safe-left);\r\n  background: var(--ub-scrim);\r\n  animation: ub-fade-in 0.16s ease-out both;\n}\n.ub-launcher__panel[data-v-2cf20c14] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  width: 100%;\r\n  height: 100%;\r\n  background: var(--ub-bg);\r\n  animation: ub-sheet-in-up 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;\n}\n.ub-launcher__head[data-v-2cf20c14] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  padding: var(--ub-s4) var(--ub-s3) var(--ub-s3) var(--ub-s3);\n}\n.ub-launcher__body[data-v-2cf20c14] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  padding: var(--ub-s2) var(--ub-s4) var(--ub-s4);\r\n  overflow-y: auto;\n}\n.ub-launcher__foot[data-v-2cf20c14] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n@media (max-width: 760px) {\n.ub-rail[data-v-2cf20c14] {\r\n    display: none;\n}\n.ub-top[data-v-2cf20c14] {\r\n    min-height: calc(var(--ub-u) * 52);\r\n    padding: var(--ub-s1) var(--ub-s2);\n}\n.ub-top__menu[data-v-2cf20c14] {\r\n    display: inline-flex;\n}\n.ub-top__title[data-v-2cf20c14] {\r\n    gap: var(--ub-s2);\r\n    font-size: var(--ub-fs-xl);\n}\n}\r\n", "src/presentation-v3/App.vue#style-1-2cf20c14");
-var App_vue_vue_type_style_index_1_scoped_2cf20c14_lang = null;
+injectSfcStyle("\n.ub-shell[data-v-bb2260f3] {\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9000;\r\n  display: flex;\r\n  width: 100%;\r\n  width: 100dvw;\r\n  height: 100%;\r\n  height: var(--tt-base-viewport-height, 100dvh);\r\n  padding: var(--ub-safe-top) var(--ub-safe-right) var(--ub-safe-bottom) var(--ub-safe-left);\r\n  overflow: hidden;\r\n  background: var(--ub-bg);\n}\n.ub-rail[data-v-bb2260f3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 0 0 var(--ub-rail-w);\r\n  width: var(--ub-rail-w);\r\n  min-height: 0;\r\n  padding: var(--ub-s5) var(--ub-s3) var(--ub-s3);\r\n  border-right: 1px solid var(--ub-line-soft);\r\n  background: var(--ub-nav-bg);\n}\n.ub-rail__head[data-v-bb2260f3] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: var(--ub-s2);\r\n  min-width: 0;\n}\n.ub-rail__nav[data-v-bb2260f3] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  margin: var(--ub-s5) calc(var(--ub-s1) * -1) 0;\r\n  padding: 0 var(--ub-s1);\r\n  overflow-y: auto;\n}\n.ub-rail__foot[data-v-bb2260f3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 2px;\r\n  margin-top: var(--ub-s3);\r\n  padding-top: var(--ub-s3);\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n.ub-rail__foot-btn[data-v-bb2260f3] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  width: 100%;\r\n  min-height: calc(var(--ub-u) * 34);\r\n  padding: 0 var(--ub-s3);\r\n  border: 0;\r\n  border-radius: var(--ub-r-control);\r\n  background: transparent;\r\n  color: var(--ub-text-3);\r\n  font: inherit;\r\n  font-size: var(--ub-fs-xs);\r\n  font-weight: 600;\r\n  text-align: left;\r\n  cursor: pointer;\n}\n.ub-rail__foot-btn[data-v-bb2260f3]:hover {\r\n  background: var(--ub-hover);\r\n  color: var(--ub-text);\n}\n.ub-brand[data-v-bb2260f3] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  min-width: 0;\r\n  padding: 0 var(--ub-s2);\n}\n.ub-brand__text[data-v-bb2260f3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  min-width: 0;\n}\n.ub-brand__name[data-v-bb2260f3] {\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-md);\r\n  font-weight: 800;\r\n  letter-spacing: -0.01em;\n}\n.ub-brand__tag[data-v-bb2260f3] {\r\n  color: var(--ub-text-3);\r\n  font-size: var(--ub-fs-2xs);\r\n  font-weight: 600;\n}\n.ub-main[data-v-bb2260f3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\n}\n.ub-top[data-v-bb2260f3] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s1);\r\n  flex: 0 0 auto;\r\n  min-height: calc(var(--ub-u) * 60);\r\n  padding: var(--ub-s2) var(--ub-s3) var(--ub-s2) var(--ub-page-pad);\n}\n.ub-top__menu[data-v-bb2260f3] {\r\n  display: none;\n}\n.ub-top__titles[data-v-bb2260f3] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\n}\n.ub-top__title[data-v-bb2260f3] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--ub-s3);\r\n  overflow: hidden;\r\n  color: var(--ub-text);\r\n  font-size: var(--ub-fs-2xl);\r\n  font-weight: 800;\r\n  letter-spacing: -0.02em;\r\n  line-height: 1.2;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.ub-top__icon[data-v-bb2260f3] {\r\n  color: var(--ub-accent-ink);\r\n  font-size: 0.72em;\n}\n.ub-scroll[data-v-bb2260f3] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  overflow-y: auto;\r\n  overflow-x: hidden;\r\n  scrollbar-gutter: stable;\r\n  overscroll-behavior: contain;\n}\n.ub-scroll__empty[data-v-bb2260f3] {\r\n  padding: var(--ub-s6);\r\n  color: var(--ub-text-3);\n}\n.ub-launcher[data-v-bb2260f3] {\r\n  --ub-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tt-inset-bottom, 0px), var(--tt-ime-bottom, 0px));\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9200;\r\n  display: flex;\r\n  padding: var(--ub-safe-top) var(--ub-safe-right) var(--ub-safe-bottom) var(--ub-safe-left);\r\n  background: var(--ub-scrim);\r\n  animation: ub-fade-in 0.16s ease-out both;\n}\n.ub-launcher__panel[data-v-bb2260f3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  width: 100%;\r\n  height: 100%;\r\n  background: var(--ub-bg);\r\n  animation: ub-sheet-in-up 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;\n}\n.ub-launcher__head[data-v-bb2260f3] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  padding: var(--ub-s4) var(--ub-s3) var(--ub-s3) var(--ub-s3);\n}\n.ub-launcher__body[data-v-bb2260f3] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\r\n  padding: var(--ub-s2) var(--ub-s4) var(--ub-s4);\r\n  overflow-y: auto;\n}\n.ub-launcher__foot[data-v-bb2260f3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--ub-s2);\r\n  padding: var(--ub-s3) var(--ub-s4) var(--ub-s4);\r\n  border-top: 1px solid var(--ub-line-soft);\n}\n@media (max-width: 760px) {\n.ub-rail[data-v-bb2260f3] {\r\n    display: none;\n}\n.ub-top[data-v-bb2260f3] {\r\n    min-height: calc(var(--ub-u) * 52);\r\n    padding: var(--ub-s1) var(--ub-s2);\n}\n.ub-top__menu[data-v-bb2260f3] {\r\n    display: inline-flex;\n}\n.ub-top__title[data-v-bb2260f3] {\r\n    gap: var(--ub-s2);\r\n    font-size: var(--ub-fs-xl);\n}\n}\r\n", "src/presentation-v3/App.vue#style-1-bb2260f3");
+var App_vue_vue_type_style_index_1_scoped_bb2260f3_lang = null;
 
 const _hoisted_1 = ["data-ub-color-scheme", "data-ub-style"];
 const _hoisted_2 = { class: "ub-rail" };
@@ -218764,7 +218873,7 @@ function _sfc_render(_ctx, _cache, $props, $setup, $data, $options) {
 		/* CLASS */
 	), [[vShow, $setup.rootShell.isOpen]])], 8, _hoisted_1);
 }
-var App = /* @__PURE__ */ _export_sfc(_sfc_main, [["render", _sfc_render], ["__scopeId", "data-v-2cf20c14"]]);
+var App = /* @__PURE__ */ _export_sfc(_sfc_main, [["render", _sfc_render], ["__scopeId", "data-v-bb2260f3"]]);
 
 const THEME_STYLE_NODE_ID = 'acu-v2-theme';
 const APP_ROOT_ID = 'acu-app-v2';
@@ -219475,7 +219584,7 @@ function __getAcuV2AppForTests() {
     return state?.vueApp ?? null;
 }
 /**
- * 关闭新 UI：保留根 DOM 与 Pinia 状态，仅隐藏容器并请求滚动重置（P0-6 修订）。
+ * 关闭新 UI：保留根 DOM 与 Pinia 状态，仅隐藏容器并请求滚动重置。
  * - 路由：activePageId 留在 store + localStorage，重开后回到原页
  * - 页面：重开后当前页面 remount；用户明确编辑过且需要保留的草稿必须进入 store / settings
  * - 滚动：通过 scrollResetTick 通知 MainArea / 各页 scroll 容器
@@ -219510,7 +219619,7 @@ function __resetAcuV2MountForTests() {
 }
 
 /**
- * menu-button — 在 host document 的 #extensionsMenu 中挂 UI v2 按钮（D15）
+ * menu-button — 在 host document 的 #extensionsMenu 中挂 UI v2 按钮
  *
  * 依赖 host document 解析（D15.1），因此也只在 host document 上注册按钮。
  *
@@ -219943,7 +220052,7 @@ async function extensionMain() {
     }
     const ready = await waitForHostApi();
     if (!ready) {
-        // [M5] 超时中止时尚未做任何实质初始化（事件监听/UI 挂载都未开始），
+        // 超时中止时尚未做任何实质初始化（事件监听/UI 挂载都未开始），
         // 回滚 checkAndMarkInstance 的置位，避免标记永久占位拦死后续启动
         //（配合 runtime-env.checkAndMarkInstance 的旧实例 DOM 根接管判定双保险）。
         releaseInstanceMark();
