@@ -55,6 +55,7 @@ export async function waitForAcuHostReady(maxWaitMs = 15000): Promise<boolean> {
   while (Date.now() - start < maxWaitMs) {
     const isTauri = isAcuTauriRuntime();
     if (getContextReady()) {
+      // TauriTavern 的上下文可能先于主窗口接桥完成，仍须等宿主就绪信号。
       if (!isTauri) return true;
       if (await awaitAcuTauriReady_ACU(Math.max(0, maxWaitMs - (Date.now() - start)))) return true;
     }

@@ -144,6 +144,7 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     }
   }
 
+  // 已保存的模板依赖这个运算符优先顺序。按符号在表达式中的位置选择会改变旧表达式的求值。
   const COMPARISON_OPERATORS = ['>=', '<=', '!=', '==', '>', '<'] as const;
 
   function splitComparison_ACU(expression: string) {

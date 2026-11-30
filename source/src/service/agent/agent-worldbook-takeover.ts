@@ -1519,6 +1519,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     : snapshot;
   let stateWriteFailed = 0;
   let pendingSnapshotPersisted = false;
+  // 先持久化待恢复快照，再修改宿主条目，宕机后才能继续恢复尚未完成的条目。
   if (restoreUpdates.length > 0) {
     try {
       const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({ snapshot: restorePendingSnapshot });

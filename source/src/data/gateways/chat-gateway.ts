@@ -32,6 +32,7 @@ function notifyPostChatSaveListeners_ACU(): void {
 }
 
 
+// 填表批次共用一次宿主全量存盘。删除外置文件之类的不可逆操作仍须等严格保存成功。
 export const CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU = 120_000;
 
 let chatSaveCoalesceDepth_ACU = 0;
@@ -73,6 +74,7 @@ function markChatSaveDirty_ACU(): void {
 }
 
 function keepChatSaveDirtyIfSameChat_ACU(scene: string): boolean {
+    // 宿主只能保存当前聊天，切换后旧聊天的待存改动只能作废。
     if (chatSaveDirtyChatKey_ACU === null) return true;
     const key = currentChatSaveKey_ACU();
     if (key === null || key === chatSaveDirtyChatKey_ACU) return true;
@@ -82,6 +84,7 @@ function keepChatSaveDirtyIfSameChat_ACU(scene: string): boolean {
 }
 
 async function runTrackedFullChatSave_ACU(save: () => Promise<void>): Promise<void> {
+    // 本次保存只覆盖开始前记下的改动。在途新增改动留待下一次补存。
     const coveredSeq = chatSaveDirtySeq_ACU;
     const sameChat = chatSaveDirtyChatKey_ACU === null || currentChatSaveKey_ACU() === null
         || currentChatSaveKey_ACU() === chatSaveDirtyChatKey_ACU;

@@ -37,6 +37,7 @@ interface V2FrameRef_ACU {
 }
 
 
+// 在途共享只合并同时发生的只读请求。带观察回调、取消信号或调度预算的调用各自回放。
 const inflightV2Replays_ACU = new Map<string, Promise<TableReplayResultV2_ACU | null>>();
 
 const chatIdentityTokens_ACU = new WeakMap<object, number>();
@@ -65,6 +66,7 @@ function buildInflightReplayKey_ACU(
   return [
     'chat-ref',
     chatIdentityToken_ACU(chat),
+    // 宿主可能复用聊天数组。首尾消息对象的身份也进入键，隔开切换前后的请求。
     'head', chat.length > 0 && chat[0] && typeof chat[0] === 'object' ? chatIdentityToken_ACU(chat[0]) : 'none',
     'tail', chat.length > 0 && chat[chat.length - 1] && typeof chat[chat.length - 1] === 'object' ? chatIdentityToken_ACU(chat[chat.length - 1]) : 'none',
     'len', chat.length,
@@ -2245,6 +2247,7 @@ async function recoverWithLegacyTolerantReplay_ACU(
   return {
     data: resultData,
     baseKind: 'compat_tolerant_replay',
+    // 宽容回放的结果可供读取，写入前须先固化为可以严格回放的检查点。
     requiresCheckpointConvergence: true,
     legacyToleranceDiagnosis: {
       tolerances: toleranceSummary,
@@ -2442,6 +2445,7 @@ export async function loadTableStatesAtBoundariesFromFramesV2Detailed_ACU(
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
   const sortedBoundaries = [...boundaries].sort((left, right) => left - right);
   const lastBoundary = sortedBoundaries[sortedBoundaries.length - 1];
+  // 只看请求上界以内的历史。后续检查点或损坏记录不应影响更早的快照。
   const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, lastBoundary);
   const captureTargetOf = new Map<number, number>();
   let frameIndex = 0;

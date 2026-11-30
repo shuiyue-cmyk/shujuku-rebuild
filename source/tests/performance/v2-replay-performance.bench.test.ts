@@ -43,6 +43,7 @@ describe('阶段 J：长历史 replay 性能基准（本地可复现）', () => 
   });
 
   it('读取长聊天开头的两份快照', async () => {
+    // 计时仅作比较。回归门槛是结果一致，以及下一个用例对实际执行范围的断言。
     const boundaries = [0, 1];
     const options = { updateRuntimeState: false, compatibilityMode: 'disabled' } as const;
     const expected = await Promise.all(boundaries.map(maxMessageIndex =>

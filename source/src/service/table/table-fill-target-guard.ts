@@ -32,6 +32,7 @@ function fingerprint_ACU(message: any): string {
 }
 
 function isSameReply_ACU(captured: FloorSnapshot_ACU, live: any): boolean {
+  // 正文替换和续写会原地改写同一条回复，续写还会更新生成时间。消息对象相同时以滑动页码判定。
   if (!live || typeof live !== 'object') return false;
   if (live === captured.message) return swipeId_ACU(live) === captured.swipeId;
   return fingerprint_ACU(live) === captured.fingerprint;
@@ -60,6 +61,7 @@ export function captureTableFillTargetGuard_ACU(
       const live = Array.isArray(liveChat) ? liveChat : [];
       let index = typeof targetIndex === 'number' ? targetIndex : -1;
       if (!Number.isInteger(index) || index < 0) {
+        // 自动选末楼时须使用捕获时的楼层，避免把迟到结果写进新回复。
         if (findLastAiIndex_ACU(live) !== capturedLastAiIndex) return false;
         index = capturedLastAiIndex;
       }
