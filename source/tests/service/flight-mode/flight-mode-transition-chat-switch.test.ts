@@ -1,6 +1,3 @@
-/**
- * 飞行模式启用/停用失败后的模板补偿不得落到切换后的聊天上。
- */
 import { describe, it, expect, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -21,7 +18,6 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: () => h.chat,
   saveChatToHost_ACU: vi.fn(async () => {
     h.saveCount += 1;
-    // 用户在飞行模式状态保存期间切到聊天 B
     if (h.saveCount === 1) { h.chat = h.chatB; h.chatId = 'chat-B'; }
   }),
 }));

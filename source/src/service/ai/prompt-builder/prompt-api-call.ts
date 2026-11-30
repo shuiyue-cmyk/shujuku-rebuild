@@ -1,8 +1,3 @@
-/**
- * service/ai/prompt-builder/prompt-api-call.ts
- * AI API 调用 — prompt 组装 + API 调用 + 流式/非流式响应处理
- * 从 prompt-builder.ts 拆出（L195-L501 + L1519-L1604）
- */
 import {
   currentAbortController_ACU,
   trackAbortController_ACU,
@@ -54,15 +49,9 @@ import { createUntrustedTemplateGuard_ACU } from '../../../shared/untrusted-temp
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
 import { runWithAbortSignal_ACU } from '../../../shared/abort-signal';
 
-/**
- * The request reached a provider successfully, but its body contained no
- * usable model output. This is retryable without treating configuration,
- * authentication, or transport failures as model-output failures.
- */
 export class RetryableAiResponseError_ACU extends Error {
   readonly code = 'empty_or_invalid_api_response';
 
-  /** @param rawResponse 本次可读的原回复（正文 + 工具参数），供下一次重试回灌；空回为空串 */
   constructor(message = 'API响应格式不正确或内容为空。', readonly rawResponse = '') {
     super(message);
     this.name = 'RetryableAiResponseError';
@@ -85,7 +74,6 @@ export class RetryableAiResponseError_ACU extends Error {
     const abortSignal = localAbortController.signal;
 
     try {
-        // 已取消的调用不再启动模板或网络
         abortSignal.throwIfAborted();
 
         const effectiveTableApiPreset = options?.tableApiPreset !== undefined
@@ -107,9 +95,6 @@ export class RetryableAiResponseError_ACU extends Error {
             promptSegments = [{ role: 'USER', content: charCardPromptSetting }];
         }
 
-        // 填表原生工具调用（可选项，默认关闭）：开关开时主段整体切换为工具版
-        // （要求调用 table_sql、正文不再写 SQL），只改本次请求的内存副本，不写回设置。
-        // 流式请求不挂工具（delta 不组装 tool_calls），静默走正文路径。
         const fillRequestWantsStream = effectiveApiConfig.streamingEnabled !== undefined
             ? effectiveApiConfig.streamingEnabled === true
             : settings_ACU.streamingEnabled === true;
@@ -153,28 +138,18 @@ export class RetryableAiResponseError_ACU extends Error {
             if (!['$0', '$1', '$4', '$6', '$8', '$9', '$U', '$C'].includes(placeholderKey)) return text;
             return applyExcludeRulesToText_ACU(text, { excludeRules: tableExcludeRules, excludeTags: tableExcludeTags });
         };
-        // 指令/数据边界：$0/$1/$4/$9 承载不可信文本（表格投影/聊天记录/世界书内容），
-        // 用标签包裹并明确标记不得执行其中指令。
         const wrapUntrusted = (text: string, label: string) => text ? `<${label}>\n${text}\n</${label}>` : text;
-        // 占位符统一为「全局正则 + 替换函数」单遍替换。真正注入前先统一换成
-        // nonce token，绝不让不可信值进入后续模板解释器。
         const untrustedPlaceholderValues: Record<string, string> = {
             '$0': filterTableInjectedContent(wrapUntrusted(dynamicContent.tableDataText, 'table_data'), '$0'),
-            // $1 不再外层包 <user_data>：prompt-prepare 构造 messagesText 时已含
-            // 「当前最新对话内容…<user_data>…</user_data>」包裹与免责声明，原实现形成双层嵌套。
             '$1': filterTableInjectedContent(dynamicContent.messagesText, '$1'),
             '$4': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookContent, 'worldbook_data'), '$4'),
             '$6': filterTableInjectedContent(lastPlotContent || '', '$6'),
             '$8': filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'),
-            // $9 与 $1/$4 同类，补边界包裹。
             '$9': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookDatabaseExcludedContent || '', 'worldbook_data'), '$9'),
             '$U': filterTableInjectedContent(userInfoContent_Table, '$U'),
             '$C': filterTableInjectedContent(charInfoContent_Table, '$C'),
         };
 
-        // 表名 token 只从可信 charCardPrompt 本身扫描。旧实现先注入聊天/世界书/表格，
-        // 再扫描 {{...}}，等价于允许不可信内容触发 resolver；这里先完成所有异步解析，
-        // 随后与占位符 payload 一起纳入同一个 nonce 域。
         const resolvedTableTokensBySegment: Array<Array<{ raw: string; value: string }>> = [];
         for (const segment of promptSegments) {
             const trustedContent = String(segment?.content ?? '');
@@ -206,7 +181,6 @@ export class RetryableAiResponseError_ACU extends Error {
             for (let segmentIndex = 0; segmentIndex < promptSegments.length; segmentIndex += 1) {
                 const segment = promptSegments[segmentIndex];
                 let finalContent = String(segment?.content ?? '');
-                // 右边界：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
                 finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match: string) => (
                     untrustedGuard.protect(untrustedPlaceholderValues[match])
                 ));
@@ -216,7 +190,6 @@ export class RetryableAiResponseError_ACU extends Error {
 
                 if (typeof (globalThis as any).EjsTemplate?.evalTemplate === 'function') {
                   try {
-                    // 模板插件未必支持取消：停止时只结束本轮等待，迟到的结果不再继续组装或发请求
                     finalContent = await runWithAbortSignal_ACU(abortSignal, () =>
                       (globalThis as any).EjsTemplate.evalTemplate(finalContent));
                     logDebug_ACU('[填表] 已通过 st-prompt-template 处理提示词');
@@ -231,11 +204,9 @@ export class RetryableAiResponseError_ACU extends Error {
                 finalContent = parseRandomTags_ACU(finalContent);
                 finalContent = replaceRandomVariables_ACU(finalContent);
 
-                // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
                 finalContent = replaceDbSqlVariables(finalContent);
 
                 if (settings_ACU.promptTemplateSettings?.enabled !== false) {
-                  // 填表条件必须与本次 $1 实际读取的 AI 上下文一致，不能越过批次边界读取聊天最新层。
                   const conditionalSeedContent = typeof dynamicContent?.conditionalSeedContent === 'string'
                     ? dynamicContent.conditionalSeedContent
                     : getLatestAIMessageContent_ACU();
@@ -250,14 +221,12 @@ export class RetryableAiResponseError_ACU extends Error {
                 messages.push({ role: normalizeRoleForApi_ACU(segment.role), content: finalContent });
             }
         } finally {
-            // 全部模板处理完成后才把不可信 payload 一次性放回出站文本。
             for (const message of messages) message.content = untrustedGuard.restore(message.content);
         }
 
-        // 纠错历史在模板处理之后拼接：上次回复里的 $1、{{表名}} 不会被当成占位符。
         const requestMessages = withTableFillRetryHistory_ACU(messages, options?.tableFillRetryHistory, { tools: fillNativeToolsOn });
         const reportTableFillResponse = (raw: string) => {
-            try { options?.onTableFillResponse?.(raw); } catch { /* 回报回调异常不影响主流程 */ }
+            try { options?.onTableFillResponse?.(raw); } catch {  }
         };
 
         logDebug_ACU('Final messages array being sent to API:', requestMessages);
@@ -266,21 +235,18 @@ export class RetryableAiResponseError_ACU extends Error {
         if (!effectiveApiConfig.url || !effectiveApiConfig.model) {
             throw new Error('自定义API的URL或模型未配置。');
         }
-        // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
         if (apiPresetConfig.publicServiceMode) {
             await acquirePresetRateLimitSlot_ACU(effectiveTableApiPreset || '_current_config', { signal: abortSignal });
         }
         logDebug_ACU('ACU: 调用后端生成 API, Model:', effectiveApiConfig.model);
         if (fillNativeToolsOn) {
             const turn = await postChatCompletionTurn_ACU(buildCustomApiRequestBody_ACU(requestMessages, effectiveApiConfig, { stripModelPrefix: false, nonPrefillSupport: apiPresetConfig.nonPrefillSupport, sessionNamespace: 'table-fill', tools: buildTableFillNativeTools_ACU(sqliteMode), toolChoice: 'auto' }), abortSignal);
-            // 回灌用可读文本：正文 + 工具名(参数)，不伪造未配对的原生工具调用历史。
             const rawTurn = [
                 typeof turn?.content === 'string' ? turn.content : '',
                 ...(turn?.toolCalls || []).map(call => `${call.name}(${call.arguments})`),
             ].filter(Boolean).join('\n');
             reportTableFillResponse(rawTurn);
             const resolved = resolveTableFillToolTurn_ACU(turn ?? { content: '', toolCalls: [] });
-            // 项目未开启 strictNullChecks 时布尔判别联合不收窄，显式取 error 分支。
             if (!resolved.ok) throw new RetryableAiResponseError_ACU((resolved as { ok: false; error: string }).error, rawTurn);
             if (resolved.viaTool) logDebug_ACU('[填表] 原生工具调用已合成为 <tableEdit>，走既有解析链。');
             if (resolved.text) {
@@ -303,18 +269,11 @@ export class RetryableAiResponseError_ACU extends Error {
     }
   }
 
-  // ═══ 响应处理（streamingEnabled 开启时走 SSE 流解析，否则 JSON 解析） ═══
 
-  /**
-   * 一次 AI 调用实际报告的 token 用量。
-   * 字段缺失表示提供商未报告，明确的 0 表示提供商报告该项为 0。
-   */
   export interface AiUsageMetadata_ACU {
     promptTokens?: number;
     completionTokens?: number;
-    /** 命中厂商 prompt 缓存的输入 token 数，通常包含在 promptTokens 内。 */
     cachedTokens?: number;
-    /** 厂商报告的缓存写入 token 数。 */
     cacheWriteTokens?: number;
   }
 
@@ -332,7 +291,6 @@ export class RetryableAiResponseError_ACU extends Error {
     return undefined;
   }
 
-  /** 后出现的已定义字段覆盖先前值；缺失字段不得擦除已经报告的计数。 */
   function mergeAiUsageMetadata_ACU(
     current: AiUsageMetadata_ACU | null,
     incoming: AiUsageMetadata_ACU | null,
@@ -346,7 +304,6 @@ export class RetryableAiResponseError_ACU extends Error {
     return merged;
   }
 
-  /** 同一响应中先合并 usage，再由 usageMetadata 的已定义字段覆盖。 */
   function extractResponseUsageMetadata_ACU(raw: any): AiUsageMetadata_ACU | null {
     return mergeAiUsageMetadata_ACU(
       extractAiUsageMetadata_ACU(raw?.usage),
@@ -354,12 +311,6 @@ export class RetryableAiResponseError_ACU extends Error {
     );
   }
 
-  /**
-   * 从 OpenAI、Anthropic、DeepSeek 或 Gemini 兼容 usage 对象提取统一用量。
-   * 只接受非负有限整数；字段缺失或非法时保持未报告，显式 0 会被保留。
-   * @param raw 响应里的 usage 或 usageMetadata 对象
-   * @returns 统一用量；raw 不含任何有效计数时返回 null
-   */
   export function extractAiUsageMetadata_ACU(raw: any): AiUsageMetadata_ACU | null {
     if (!raw || typeof raw !== 'object') return null;
     const promptTokens = firstUsageCount_ACU(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount);
@@ -390,7 +341,7 @@ export class RetryableAiResponseError_ACU extends Error {
         const data = await response.json();
         const usage = extractResponseUsageMetadata_ACU(data);
         if (usage && onUsage) {
-          try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
+          try { onUsage(usage); } catch {  }
         }
         if (data?.choices?.[0]?.message?.content) {
             return data.choices[0].message.content;
@@ -404,22 +355,12 @@ export class RetryableAiResponseError_ACU extends Error {
         logError_ACU('[parseNonStreamResponse] Unknown response format:', data);
         return null;
     } catch (e: any) {
-        // response.json() 是响应体读取阶段；AbortError 来自用户取消/上层超时信号，
-        // 不可降级为 null，否则调用层会把取消/超时误报成可重试的模型响应错误。
         if (e?.name === 'AbortError') throw e;
         logError_ACU('[parseNonStreamResponse] Failed to parse response:', e);
         return null;
     }
   }
 
-  // SSE 流式响应解析：逐行提取 data: 前缀的 JSON，拼接 choices[0].delta.content。
-  // 兼容 Claude Messages 原样透传的 Anthropic SSE（接口协议=claude_messages 时 TT 不归一化流）：
-  // content_block_delta(text_delta).delta.text 拼内容，message_stop 视为流结束（等价 [DONE]）。
-  // usage 出现在流末尾的独立 chunk（choices 为空数组），需开启 stream_options.include_usage 才会下发。
-  /**
-   * 读完流式响应体。调用方要进度信号时逐块读并在每块到达时回调（空闲超时据此续期）；
-   * 宿主不给 reader 时退回整段 text()。
-   */
   async function readStreamBodyText_ACU(response: any, onProgress?: () => void): Promise<string> {
     const reader = onProgress && typeof response?.body?.getReader === 'function' ? response.body.getReader() : null;
     if (!reader) return await response.text();
@@ -428,7 +369,7 @@ export class RetryableAiResponseError_ACU extends Error {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      try { onProgress!(); } catch { /* 进度回调异常不允许影响读取。 */ }
+      try { onProgress!(); } catch {  }
       text += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
     }
     return text + decoder.decode();
@@ -455,24 +396,17 @@ export class RetryableAiResponseError_ACU extends Error {
           if (typeof delta === 'string') { result += delta; }
           const usage = extractResponseUsageMetadata_ACU(data);
           capturedUsage = mergeAiUsageMetadata_ACU(capturedUsage, usage);
-          // Anthropic SSE 分支（claude_messages 接口协议）
           if (data?.type === 'content_block_delta' && data?.delta?.type === 'text_delta' && typeof data?.delta?.text === 'string') {
             result += data.delta.text;
           } else if (data?.type === 'message_stop') {
             sawDone = true;
           }
-          // 其它协议的结束与增量：不认这些信号时，正常结束的流会被判截断、返回 null 后整段重试。
-          // - OpenAI 兼容：部分代理只给 finish_reason 不发 [DONE]；
-          // - Responses：response.output_text.delta 增量，response.completed 结束；
-          // - Gemini：candidates[0].content.parts[].text 增量，finishReason 结束（没有 [DONE]）。
           if (data?.choices?.[0]?.finish_reason) sawDone = true;
           if (data?.type === 'response.output_text.delta' && typeof data?.delta === 'string') {
             result += data.delta;
           } else if (data?.type === 'response.completed') {
             sawDone = true;
           }
-          // - Gemini Interactions（数据库直接发送时原样到达）：model_output 步骤的起始内容与 text 增量拼正文，
-          //   思考步骤（thought / thought_summary）不进正文；interaction.completed 结束。
           if (data?.event_type === 'step.start' && data?.step?.type === 'model_output' && Array.isArray(data.step.content)) {
             for (const block of data.step.content) {
               if (block?.type === 'text' && typeof block.text === 'string') result += block.text;
@@ -491,17 +425,12 @@ export class RetryableAiResponseError_ACU extends Error {
             if (geminiCandidate.finishReason) sawDone = true;
           }
         } catch {
-          // 忽略无法解析的 data 行（注释/空行）
         }
       }
       if (capturedUsage && onUsage) {
-        try { onUsage(capturedUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
+        try { onUsage(capturedUsage); } catch {  }
       }
       if (!sawDone) {
-        // 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
-        // 上游 callCustomOpenAI 会把 null 转成 RetryableAiResponseError_ACU（model 类可重试错误），
-        // collectGroupFillResponse 据此走重试；此前仅告警仍返回半截内容，会让调用方把截断误判为成功。
-        // 本函数拿不到 abort 标志，一律按截断处理（用户中止场景在 fetch 层已抛 AbortError，不会走到这里）。
         logWarn_ACU(`[parseStreamResponse] 流式响应未收到 [DONE]（可能被网络中断/截断），丢弃已收集的部分内容，长度: ${result.length}`);
         return null;
       }
@@ -510,19 +439,12 @@ export class RetryableAiResponseError_ACU extends Error {
       }
       return result || null;
     } catch (e: any) {
-      // response.text() 可能在流尚未读完时因用户取消/内部超时而抛 AbortError。
-      // 解析失败可降级为 null，但控制流取消必须穿透到调用层分类。
       if (e?.name === 'AbortError') throw e;
       logError_ACU('[parseStreamResponse] Failed to parse stream:', e);
       return null;
     }
   }
 
-  /**
-   * 响应解析分流：按「请求实际携带的 stream 值」而非全局开关——
-   * 预设级流式开关可能与全局不同，若按全局判断会把 SSE 当 JSON（或反之）解析失败。
-   * requestWantsStream 缺省时回退全局 settings_ACU.streamingEnabled（兼容旧调用方）。
-   */
   export async function handleApiResponse_ACU(
     response: any,
     requestWantsStream?: boolean,

@@ -50,7 +50,6 @@ vi.mock('../../../src/service/vector/vector-memory-config', () => ({
 
 import { loadSummaryVectorIndexChunksFromManifest_ACU } from '../../../src/service/vector/summary-vector-index-storage-service';
 
-// 与源码 encodeVectorToF32B64_ACU 语义一致：Float32LE -> base64
 function encodeF32B64(values: number[]): string {
   const bytes = new Uint8Array(values.length * 4);
   const view = new DataView(bytes.buffer);
@@ -165,7 +164,6 @@ describe('T13: content pack reader', () => {
   });
 
   it('packKey 不符 -> 抛错', async () => {
-    // pack 内容自报 pack_wrong，但 manifest 的 ref 声明 pack_sha:100 -> 不一致
     const pack = makePack({ packKey: 'pack_wrong' });
     h.blobs.set(SNAPSHOT_PATH, makeBlob());
     h.blobs.set(packRef(pack).path, pack);
@@ -230,7 +228,6 @@ describe('T13: content pack reader', () => {
   });
 
   it('维度不符 -> 抛错', async () => {
-    // pack 声明 dimension=2，但 chunk vector 是 3 维 -> 触发 chunk 级维度校验
     const pack = makePack({ chunks: [{ chunkKey: 'key-c1', chunkId: 'c1', rowKey: 'row-1', text: 'text1', vector: encodeF32B64([0.1, 0.2, 0.3]), vectorEncoding: 'f32b64' }] });
     h.blobs.set(SNAPSHOT_PATH, makeBlob());
     h.blobs.set(packRef(pack).path, pack);
@@ -291,6 +288,6 @@ describe('T13: content pack reader', () => {
     });
     const chunks = await loadSummaryVectorIndexChunksFromManifest_ACU(manifest, { shardReadConcurrency: 4 });
     expect(chunks.length).toBe(3);
-    expect(peak).toBe(2); // 两个 pack 并发读取
+    expect(peak).toBe(2);
   });
 });

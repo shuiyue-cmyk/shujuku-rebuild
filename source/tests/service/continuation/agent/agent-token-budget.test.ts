@@ -11,7 +11,6 @@ import {
 import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
 import type { AgentConversationAppend_ACU, AgentConversationSnapshot_ACU } from '../../../../src/service/continuation/agent/agent-model';
 
-/** 每字 1 token 的计数器，让预算断言可以直接用字符数推算。 */
 const countByChar = async (text: string): Promise<number> => text.length;
 
 function build(appends: AgentConversationAppend_ACU[]): AgentConversationSnapshot_ACU {
@@ -62,7 +61,6 @@ describe('交接报告', () => {
 
     expect(report.startsWith('更早的交接报告正文')).toBe(true);
     expect(report).toContain('轮次：第 1 轮');
-    // 用户原话的空白被压平，便于在报告里逐条列出。
     expect(report).toContain('用户要求：别 揭穿 守门人');
     expect(report).toContain('我的动作：派工 2 项 → 交付写作指导');
     expect(report).toContain('运行时结果：mainline-planner成功');
@@ -96,7 +94,6 @@ describe('压缩时机', () => {
 
   it('同一轮内涨到预算两倍时越界压缩：此时不压缩等于请求必然超长失败', async () => {
     const total = await measureAgentConversationTokens_ACU(threeTurns(), countByChar);
-    // 恰好两倍仍然只登记，严格超过两倍才越界。
     expect(await resolveAgentCompactionTiming_ACU(threeTurns(), total / 2, true, countByChar)).toMatchObject({ action: 'defer' });
     expect(await resolveAgentCompactionTiming_ACU(threeTurns(), total / 2 - 1, true, countByChar)).toMatchObject({ action: 'compact', emergency: true });
   });
@@ -112,7 +109,6 @@ describe('上下文开销计入', () => {
     const triggered = await resolveAgentCompactionTiming_ACU(snapshot, budget, false, countByChar, 100);
     expect(triggered).toMatchObject({ action: 'compact', emergency: false });
     expect(triggered.totalTokens).toBe(conversationTokens + 100);
-    // 会话为空时无可压缩：开销再大也只能 skip，压缩改变不了任何东西。
     expect(await resolveAgentCompactionTiming_ACU(buildEmptyAgentConversation_ACU(), 10, false, countByChar, 999)).toMatchObject({ action: 'skip' });
   });
 });

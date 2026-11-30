@@ -41,12 +41,6 @@ function getCurrentSummaryVectorIndexSourceTableKey_ACU(): string {
     }) || 'summary';
 }
 
-/**
- * 当聊天 tag data 缺少索引指针时，从唯一可证明属于当前 canonical scope 的外部快照恢复。
- *
- * 这是聊天/向量持久化逻辑，不属于任何 UI。V2 只接受 registry 中已 durable-published 的
- * 快照；legacy 格式没有可靠的修订序，只接受唯一可信候选，避免用文件名顺序猜测数据新旧。
- */
 function getUniqueSummaryVectorIndexSourceTableKeyForRecovery_ACU(): string {
     const tables = currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object'
         ? currentJsonTableData_ACU
@@ -62,10 +56,7 @@ function getUniqueSummaryVectorIndexSourceTableKeyForRecovery_ACU(): string {
 
 export async function tryRecoverSummaryVectorIndexFromExternalSnapshot_ACU(): Promise<boolean> {
     const chatKey = String(currentChatFileIdentifier_ACU || '').trim();
-    // 标签隔离已退役：未开启时 isolationKey 为 ''，空串是合法默认槽，不能当缺失。
     const isolationKey = String(getCurrentIsolationKey_ACU() ?? '');
-    // 聊天槽位键与外置快照身份是两套口径：默认槽 '' 在 manifest 里存的是 canonical 'default'。
-    // 身份比较必须 canonical 对 canonical，否则 '' 槽的候选会被全部拒掉，恢复闸等于没修。
     const canonicalIsolationKey = normalizeSummaryVectorIsolationKey_ACU(isolationKey);
     const sourceTableKey = getUniqueSummaryVectorIndexSourceTableKeyForRecovery_ACU();
     if (!chatKey || !sourceTableKey) return false;
@@ -113,7 +104,6 @@ export async function tryRecoverSummaryVectorIndexFromExternalSnapshot_ACU(): Pr
             manifest: JSON.parse(JSON.stringify(manifest)),
         };
         try {
-            // CAS：目标槽当前必须不存在有效 indexId，防止外部读取期间已有新 pointer。
             return await commitVectorMetadataPatch_ACU(message, isolationKey, {
                 summaryVectorIndexState: nextState,
                 summaryVectorIndexManifest: JSON.parse(JSON.stringify(manifest)),
@@ -140,7 +130,7 @@ export async function tryRecoverSummaryVectorIndexFromExternalSnapshot_ACU(): Pr
             validateSingleFileSnapshotIdentity_ACU(manifest, blob, path);
             const revision = Number(manifest.storageIdentity?.revision ?? manifest.snapshot?.revision);
             if (Number.isInteger(revision) && revision >= 1) v2Candidates.push({ path, blob, manifest, revision });
-        } catch { /* 单个 registry 对象不可信时继续审阅同 scope 的其他 published 候选。 */ }
+        } catch {  }
     }
     if (v2Candidates.length > 0) {
         const newestRevision = Math.max(...v2Candidates.map((candidate) => candidate.revision));
@@ -169,7 +159,7 @@ export async function tryRecoverSummaryVectorIndexFromExternalSnapshot_ACU(): Pr
             if (String(manifest.chatKey || '') !== chatKey || normalizeSummaryVectorIsolationKey_ACU(manifest.isolationKey) !== canonicalIsolationKey || String(manifest.sourceTableKey || '') !== sourceTableKey) continue;
             validateSingleFileSnapshotIdentity_ACU(manifest, blob, path);
             legacyCandidates.push({ path, blob, manifest });
-        } catch { /* 当前候选不可信，继续同 scope 的下一个候选。 */ }
+        } catch {  }
     }
     if (legacyCandidates.length !== 1) {
         if (legacyCandidates.length > 1) {
@@ -219,7 +209,6 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
         patch: { summaryVectorIndexState: null; summaryVectorIndexManifest: null };
         expectedIndexId?: string;
     }> = [];
-    // 同一楼层会同时出现在 V1 索引层和 V2 镜像帧引用里；按消息去重，避免重复 patch 与重复落盘。
     const seenMessages = new Set<any>();
     const pushEntry_ACU = (message: any, slotKey: string, expectedIndexId?: string): void => {
         if (!message || seenMessages.has(message)) return;
@@ -251,8 +240,6 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
         }
     }
 
-    // V2 形态：索引只活在 storageFrame.summaryVectorIndexFrame 里，必须一并剥掉，
-    // 否则删除后召回仍直读镜像 head、delta 仍继续增长，且重建门因检出既有向量数据而永不首建。
     for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
         const frame = ref.frame.summaryVectorIndexFrame;
         if (!frame) continue;
@@ -275,8 +262,6 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
             const container = readIsolatedDataContainer_ACU(message);
             const tagData = container?.[isolationKey];
             if (!tagData?.storageFrame?.summaryVectorIndexFrame) return false;
-            // 写时复制后整体赋值：纯 V2 楼层上 metadata patch 是 no-op、不会换新容器，
-            // 原地删除会连带改掉事务快照引用的同一对象，严格保存失败时回滚就成了空操作。
             const { summaryVectorIndexFrame: _removed, ...restFrame } = tagData.storageFrame;
             const nextContainer = { ...container, [isolationKey]: { ...tagData, storageFrame: restFrame } };
             message.TavernDB_ACU_IsolatedData = typeof message.TavernDB_ACU_IsolatedData === 'string'
@@ -288,7 +273,6 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
 
     const scopeHintList = Array.from(scopeHints.values());
     for (const hint of scopeHintList) {
-        // 两个 helper 以返回值报失败（不抛错）；此处为尽力清理，失败仅记录，不改变本函数返回值语义。
         const hintLabel = `${hint.isolationKey}/${hint.sourceTableKey}`;
         if ((await deleteSummaryVectorHotCacheByScope_ACU(hint)) !== true) {
             logWarn_ACU(`[交火向量索引] 热缓存清理失败（${hintLabel}），残留将在后续读取时自愈。`);
@@ -297,8 +281,6 @@ export async function deleteCurrentSummaryVectorIndexFromChat_ACU(): Promise<boo
             logWarn_ACU(`[交火向量索引] flush 任务清理失败（${hintLabel}），残留将在后续读取时自愈。`);
         }
     }
-    // 无聊天/无 manifest ⇒ scopeHints 为空，上面一条都没清。此处用当前 scope 兜底写墓碑：
-    // 只失效不删除，使在飞 runner 无法复活当前 scope 的归档队列。失败仅记录。
     if (!scopeHintList.length) {
         const currentScope = resolveCurrentSummaryVectorScopeParts_ACU();
         if (currentScope) {

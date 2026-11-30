@@ -71,8 +71,6 @@ vi.mock('../../src/service/template/chat-scope', () => ({
   buildChatSheetGuideDataFromData_ACU: (data: any) => clone(data),
   getChatSheetGuideDataForIsolationKey_ACU: () => h.guide,
   getCurrentChatTemplateScopeState_ACU: () => h.scopeTemplate || null,
-  // S3-4 休眠溯源：协调提交前会解析切换前活跃预设名（resolveActiveTemplatePresetName_ACU），
-  // 该解析依赖以下两个 chat-scope 导出。
   migrateLegacyTemplateScopeForCurrentChat_ACU: () => null,
   normalizeTemplateScopeMode_ACU: (mode: string) => (['chat_override', 'preset_link'].includes(mode) ? mode : 'inherit_global'),
   setChatSheetGuideDataForIsolationKey_ACU: (_key: string, guideData: any, options: any) => {
@@ -187,7 +185,6 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
 
     const replayed = await loadTableStateFromFramesV2_ACU(h.chat, '');
     expect(replayed?.sheet_chronicle.content).toEqual(afterWrite.sheet_chronicle.content);
-    // 投影只摘掉被本次大总结归纳的写入前纪要（'1'、'2'），同批新增的 '3' 仍在可见集合里。
     expect(projectFlightModeHiddenChronicleRows_ACU(replayed!, getCurrentFlightModeState_ACU()).sheet_chronicle.content)
       .toEqual([['row_id', '事件'], ['3', '同批新增纪要']]);
 
@@ -200,7 +197,6 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
     expect(terminalFrame.checkpoint).toMatchObject({ kind: 'full', reason: 'schema_change' });
     expect(terminalFrame.logEntries).toEqual([]);
     expect(terminalFrame.perSheetCheckpoints).toBeUndefined();
-    // 硬删后只留最新楼层这一个 full 根，其余根降级为帧内 data_replace fallback（降级前已清掉大总结）。
     expect(h.chat.filter((message: any) => message.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint?.kind === 'full')).toHaveLength(1);
     for (const message of h.chat) {
       const frame = message.TavernDB_ACU_IsolatedData[''].storageFrame;
@@ -208,7 +204,6 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
       expect(frame.perSheetCheckpoints?.[summaryKey]).toBeUndefined();
     }
 
-    // data_replace 保持整库语义，硬删除不能只清 checkpoint/单表日志而让它在下一次 replay 复活。
     const afterDeleteReplay = await loadTableStateFromFramesV2_ACU(h.chat, '');
     expect(afterDeleteReplay?.[summaryKey]).toBeUndefined();
 
@@ -265,14 +260,11 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
       expect(h.data[summaryKey]).toMatchObject({ name: '大总结' });
       expect(h.data.sheet_chronicle.exportConfig).toMatchObject({ entryType: 'constant', extraIndexEnabled: false });
 
-      // 原无 DDL 表在提交后的权威状态中获得合法 fallback DDL，数据保留。
       expect(h.data.sheet_chronicle.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
       expect(h.data.sheet_quan_ju.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
       expect(h.data.sheet_chronicle.content).toEqual([['row_id', '事件'], ['1', '第一段纪要'], ['2', '第二段纪要']]);
       expect(h.data.sheet_quan_ju.content).toEqual([['row_id', '总结'], ['1', '御苑']]);
 
-      // 写入大总结并执行隐藏纪要逻辑，确认无回归。
-      // 隐藏范围只含写入前可见的 '1'、'2'；同批新增的 '3' 没被本次大总结归纳，保持可见。
       const beforeWrite = clone(h.data);
       const afterWrite = clone(h.data);
       afterWrite.sheet_chronicle.content.push(['3', '同批新增纪要']);
@@ -307,10 +299,8 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
 
       expect(getCurrentFlightModeState_ACU()).toMatchObject({ enabled: false, hiddenRowIds: [] });
       expect(h.data.sheet_chronicle.exportConfig).toMatchObject({ entryType: 'keyword', extraIndexEnabled: true });
-      // 停用后原表仍有效：fallback DDL 保留、数据不变。
       expect(h.data.sheet_chronicle.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
       expect(h.data.sheet_quan_ju.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
-      // 硬删后只留最新楼层这一个 full 根，其余根降级为帧内 data_replace fallback（降级前已清掉大总结）。
       expect(h.chat.filter((message: any) => message.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint?.kind === 'full')).toHaveLength(1);
       for (const message of h.chat) {
         const frame = message.TavernDB_ACU_IsolatedData[''].storageFrame;

@@ -1,4 +1,3 @@
-/** Legacy quick-reply loop fields are retired and must not be persisted again. */
 
 function isRecord_ACU(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);

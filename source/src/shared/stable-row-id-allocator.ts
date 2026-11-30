@@ -14,13 +14,6 @@ export function createStableRowIdReservation_ACU(rows: unknown[] | null | undefi
   return reserved;
 }
 
-/**
- * Allocates an ID greater than every already-reserved positive integer and
- * reserves it immediately. Decimal spellings such as `01` remain untouched in
- * `reserved`, but contribute their SQLite INTEGER value to the maximum so a
- * newly allocated canonical ID cannot collide with them. Unsafe integers fail
- * closed instead of being silently ignored.
- */
 export function allocateStableRowId_ACU(reserved: Set<string>): string {
   const maxSafeInteger = BigInt(Number.MAX_SAFE_INTEGER);
   let maxRowId = 0n;

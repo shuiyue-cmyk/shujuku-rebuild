@@ -1,11 +1,3 @@
-/**
- * service/continuation/agent/agent-catalog.ts — 子代理能力目录与资料模块目录
- *
- * 主 Agent 只看到摘要：代理能做什么、何时该用、职责固定写什么。
- * 读集不再有授权概念——所有资料域对主/子代理开放，读多少由 token 门禁管，
- * 因此定义里没有 allowedReads/allowedWrites；写入范围由职责（kind）固定推得。
- * 子代理的完整系统提示词不暴露给主 Agent，避免主 Agent 被无关细节淹没。
- */
 
 import { AGENT_FINAL_REVIEWER_NAME_ACU, AGENT_INSTRUCTION_COMPOSER_NAME_ACU, AGENT_OUTLINE_AGENT_NAME_ACU, AGENT_REQUIREMENTS_MAINTAINER_NAME_ACU, AGENT_WEB_RESEARCHER_NAME_ACU, type AgentSubagentKind_ACU, type AgentSubagentName_ACU } from './agent-model';
 
@@ -17,7 +9,6 @@ export interface AgentSubagentDefinition_ACU {
   promptKey: 'arcArchitect' | 'maintainer' | 'mainlinePlanner' | 'beatPlanner' | 'reviewer' | 'webResearcher' | 'instructionComposer' | 'requirementsMaintainer';
 }
 
-/** 目录渲染的可选开关：网页检索关闭时，web-researcher 及其资料模块不进主 Agent 视野。 */
 export interface AgentCatalogOptions_ACU {
   webResearchEnabled?: boolean;
 }
@@ -29,9 +20,6 @@ export interface AgentModuleDefinition_ACU {
   writableBy: AgentSubagentName_ACU[];
 }
 
-/**
- * 终审只允许由 finalize 前的受控运行时入口调用，绝不能出现在主 Agent 的 delegate 目录中。
- */
 export const AGENT_FINAL_REVIEWER_DEFINITION_ACU = {
   name: AGENT_FINAL_REVIEWER_NAME_ACU,
   kind: 'review' as const,
@@ -136,7 +124,6 @@ export const AGENT_MODULE_DEFINITIONS_ACU: readonly AgentModuleDefinition_ACU[] 
   },
 ];
 
-/** 子代理目录里的类型中文名。 */
 const KIND_DISPLAY_LABELS_ACU: Record<AgentSubagentKind_ACU, string> = {
   arc: '总纲',
   maintain: '结算维护',
@@ -146,7 +133,6 @@ const KIND_DISPLAY_LABELS_ACU: Record<AgentSubagentKind_ACU, string> = {
   compose: '写作指令',
 };
 
-/** 按职责固定的写入说明，进子代理目录的「写入」行。 */
 const KIND_WRITE_LABELS_ACU: Record<AgentSubagentKind_ACU, string> = {
   arc: '$STORY_ARC（职责固定；不碰伏笔、信息差与约束）',
   maintain: '$HOOKS_LEDGER、$INFO_GAP、$CHRONOLOGY（职责固定；约束只能提议，由主 Agent 裁决登记）',
@@ -157,17 +143,11 @@ const KIND_WRITE_LABELS_ACU: Record<AgentSubagentKind_ACU, string> = {
 };
 
 function isDefinitionVisible_ACU(name: AgentSubagentName_ACU, options?: AgentCatalogOptions_ACU): boolean {
-  // 写作指令与用户要求维护由固定工作流或压缩后系统派工内部调度，不向主 Agent 暴露直接派工入口；
-  // 总纲可由主会话按剧情变化要求维护。
   if (name === AGENT_INSTRUCTION_COMPOSER_NAME_ACU || name === AGENT_REQUIREMENTS_MAINTAINER_NAME_ACU) return false;
   if (name === AGENT_WEB_RESEARCHER_NAME_ACU) return options?.webResearchEnabled === true;
   return true;
 }
 
-/**
- * 渲染子代理能力目录。
- * @returns 主 Agent 可见的摘要文本，不含子代理内部提示词
- */
 export function renderAgentSubagentCatalog_ACU(options?: AgentCatalogOptions_ACU): string {
   const blocks = AGENT_SUBAGENT_DEFINITIONS_ACU
     .filter(definition => isDefinitionVisible_ACU(definition.name, options))
@@ -184,11 +164,6 @@ export function renderAgentSubagentCatalog_ACU(options?: AgentCatalogOptions_ACU
   return [...blocks, `- name: ${AGENT_OUTLINE_AGENT_NAME_ACU}\n  类型: 阶段大纲\n  职责: 按主会话给出的剧情依据创建、继续或重规划当前阶段大纲\n  写入: 当前阶段的新修订；保留已发生的完成前缀\n  调用: 单独 delegate，prompt 写清修改方向；总纲修改完成后再派阶段大纲`].join('\n');
 }
 
-/**
- * 渲染资料模块目录。
- * @param options 网页检索关闭且资料库为空时不列 $WEB_REFS，避免主 Agent 去读一个不存在的库
- * @returns 主 Agent 可见的模块摘要文本，只说模块是什么、何时用、谁能写
- */
 export function renderAgentModuleCatalog_ACU(options?: AgentCatalogOptions_ACU & { webRefsPresent?: boolean }): string {
   const blocks = AGENT_MODULE_DEFINITIONS_ACU
     .filter(definition => definition.token !== '$WEB_REFS' || options?.webResearchEnabled === true || options?.webRefsPresent === true)
@@ -201,12 +176,6 @@ export function renderAgentModuleCatalog_ACU(options?: AgentCatalogOptions_ACU &
   return blocks.join('\n');
 }
 
-/**
- * 渲染读集地址词汇表：read / search 工具能用的全部地址体系。
- * 主 Agent 与子代理共用同一份（$AGENT_READ_CATALOG），保证派工 reads 里写的地址
- * 子代理一定解析得了。各资料的具体可用地址以对应目录（正文/表格/世界书）为准。
- * @returns 词汇表文本
- */
 export function renderAgentReadCatalog_ACU(): string {
   return [
     'read 工具的地址体系（reads 数组里可混用多种地址，一次批量取数）：',
@@ -227,20 +196,10 @@ export function renderAgentReadCatalog_ACU(): string {
   ].join('\n');
 }
 
-/**
- * 按名称查子代理定义。
- * @param name 代理名
- * @returns 命中的定义；未知代理返回 null
- */
 export function findAgentSubagentDefinition_ACU(name: string): AgentSubagentDefinition_ACU | null {
   return AGENT_SUBAGENT_DEFINITIONS_ACU.find(definition => definition.name === name) ?? null;
 }
 
-/**
- * 渲染 web-researcher 的出网工具说明：按设置列出启用的百科来源、搜索提供方与页数上限。
- * 只注入该子代理，主 Agent 与其它子代理看不到这些动作名。
- * TT 语境：百度百科与任意网页抓取（web_read）不可用，如实告知以免模型反复重试。
- */
 export function renderAgentWebToolCatalog_ACU(input: { sources: string[]; provider: string; maxPages: number; pageCharLimit: number; pagesUsed: number }): string {
   const sourceText = input.sources.length ? input.sources.join('、') : '（全部百科来源已关闭，只能用 web_search）';
   return [

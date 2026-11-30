@@ -1,7 +1,3 @@
-/**
- * tests/service/decision-recall/decision-recall-settings.test.ts
- * 决策召回设置的规整：默认值、条数与重试上限的夹取、服务商与注入指令回退。
- */
 import { describe, expect, it } from 'vitest';
 import {
   isDecisionRecallReplacingPlotTasks_ACU,
@@ -128,7 +124,6 @@ describe('决策召回用法', () => {
     expect(isDecisionRecallTaskModeActive_ACU({ enabled: true, mode: 'standalone' })).toBe(false);
     expect(isDecisionRecallStandaloneActive_ACU({ enabled: true, mode: 'plot_task' })).toBe(false);
     expect(isDecisionRecallTaskModeActive_ACU({ enabled: true, mode: 'plot_task' })).toBe(true);
-    // 旧设置没有用法字段：按单独召回
     expect(isDecisionRecallStandaloneActive_ACU({ enabled: true })).toBe(true);
   });
 

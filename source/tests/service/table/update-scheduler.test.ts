@@ -1,12 +1,3 @@
-/**
- * tests/service/table/update-scheduler.test.ts
- * 自动更新调度器单元测试
- *
- * 策略：
- * - buildAutoUpdatePlan_ACU 通过构造 mock 聊天记录和表格数据直接测试
- * - checkAutoUpdatePreConditions_ACU 是纯函数，直接测试
- * - handleFloorIncreaseDelay_ACU 通过 mock 回调测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockLogDebug, mockLogWarn, mockLogError } = vi.hoisted(() => ({
@@ -26,9 +17,6 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   getSortedSheetKeys_ACU: vi.fn((data: any) => data ? Object.keys(data).filter((k: string) => k.startsWith('sheet_')) : []),
 }));
 
-// 部分 mock table-history：保留 resolveTableHistoryStatesFromChat_ACU 真实实现
-// （buildAutoUpdatePlan_ACU 依赖它从聊天算出 lastTrackedUpdateAiFloor），
-// 仅覆盖 full checkpoint 检测为可配置，供跨根 staging 场景使用。
 vi.mock('../../../src/service/table/table-history', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/service/table/table-history')>();
   return {
@@ -50,9 +38,6 @@ import {
   executeAutoUpdatePlan_ACU,
 } from '../../../src/service/table/update-scheduler';
 
-// ═══════════════════════════════════════════════════════════════
-// checkAutoUpdatePreConditions_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('checkAutoUpdatePreConditions_ACU', () => {
   const baseSettings = {
     autoUpdateEnabled: true,
@@ -74,8 +59,6 @@ describe('checkAutoUpdatePreConditions_ACU', () => {
     expect(result.code).toBe('update_in_flight');
   });
 
-  // 原因码优先级契约：disabled → core APIs → in-flight → API config → runtime → chat length。
-  // 多个条件同时失败时，必须返回优先级最高的原因码，保证同一现场状态下的诊断码稳定。
   it.each([
     {
       name: 'disabled 优先于 core APIs',
@@ -138,9 +121,6 @@ describe('checkAutoUpdatePreConditions_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// buildAutoUpdatePlan_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('buildAutoUpdatePlan_ACU', () => {
   const baseSettings = {
     autoUpdateFrequency: 1,
@@ -192,20 +172,17 @@ describe('buildAutoUpdatePlan_ACU', () => {
   it('skipFloors 跳过最近的楼层', () => {
     const liveChat = [
       { is_user: true },
-      { is_user: false }, // AI 1
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 2
+      { is_user: false },
     ];
     const tableData = {
       sheet_0: { name: '测试表', updateConfig: {} },
     };
-    // skipFloors=1 跳过最后一个 AI 楼层
     const settings = { ...baseSettings, skipUpdateFloors: 1 };
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, settings, '');
-    // 只有 AI 1 在范围内
     if (plan.tablesToUpdate.length > 0) {
       const indices = plan.tablesToUpdate[0].indices;
-      // 不应该包含最后一个 AI 消息的索引
       expect(indices).not.toContain(3);
     }
   });
@@ -294,13 +271,12 @@ describe('buildAutoUpdatePlan_ACU', () => {
         TavernDB_ACU_UpdateGroupKeys: ['sheet_0'],
       },
       { is_user: true },
-      { is_user: false }, // 新的未更新消息
+      { is_user: false },
     ];
     const tableData = {
       sheet_0: { name: '测试表', updateConfig: {} },
     };
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, baseSettings, '');
-    // sheet_0 在索引1已更新，索引3未更新，应该生成更新计划
     expect(plan.tablesToUpdate.length).toBeGreaterThanOrEqual(0);
   });
 
@@ -358,19 +334,17 @@ describe('buildAutoUpdatePlan_ACU', () => {
   it('contextDepth 不再裁剪历史补填范围（完整缺口优先，计划 §5.6）', () => {
     const liveChat = [
       { is_user: true },
-      { is_user: false }, // AI 1
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 2
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 3
+      { is_user: false },
     ];
     const tableData = {
       sheet_0: { name: '测试表', updateConfig: { contextDepth: 1 } },
     };
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, baseSettings, '');
     expect(plan.tablesToUpdate).toHaveLength(1);
-    // contextDepth 是 AI prompt 上下文窗口，不是历史补填范围：
-    // 完整待填缺口应为全部未更新 AI 楼层，即使 contextDepth=1 也不裁剪。
     expect(plan.tablesToUpdate[0].indices).toEqual([1, 3, 5]);
     expect(plan.tablesToUpdate[0].allIndices).toEqual([1, 3, 5]);
     expect(plan.tablesToUpdate[0].requiresBoundaryStaging).toBe(false);
@@ -380,16 +354,15 @@ describe('buildAutoUpdatePlan_ACU', () => {
   it('跨 full checkpoint：待填范围早于原 full 的表标记 requiresBoundaryStaging=true', () => {
     const liveChat = [
       { is_user: true },
-      { is_user: false }, // AI 1
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 2
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 3
+      { is_user: false },
     ];
     const tableData = {
       sheet_0: { name: '测试表', updateConfig: {} },
     };
-    // 原 full 在 AI 2（消息索引 3）：待填 [1,3,5] 中 1 < 3，跨根成立。
     vi.mocked(getLatestV2FullCheckpointMessageIndex_ACU).mockReturnValue(3);
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, baseSettings, '');
     expect(plan.tablesToUpdate).toHaveLength(1);
@@ -400,16 +373,15 @@ describe('buildAutoUpdatePlan_ACU', () => {
   it('跨 full checkpoint：待填范围全在边界后不标记 staging', () => {
     const liveChat = [
       { is_user: true },
-      { is_user: false }, // AI 1
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 2
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 3
+      { is_user: false },
     ];
     const tableData = {
       sheet_0: { name: '测试表', updateConfig: {} },
     };
-    // 原 full 在 AI 1（消息索引 1）：待填 [1,3,5] 中 1 >= 1，不跨根。
     vi.mocked(getLatestV2FullCheckpointMessageIndex_ACU).mockReturnValue(1);
     const plan = buildAutoUpdatePlan_ACU(liveChat, tableData, baseSettings, '');
     expect(plan.tablesToUpdate).toHaveLength(1);
@@ -422,13 +394,12 @@ describe('buildAutoUpdatePlan_ACU', () => {
       { is_user: true },
       {
         is_user: false,
-        // AI 1：sheet_a 在该楼已 tracking（updateGroupKeys），lastTrackedUpdateAiFloor=1
         TavernDB_ACU_IsolatedData: { 'test-iso': { updateGroupKeys: ['sheet_a'] } },
       },
       { is_user: true },
-      { is_user: false }, // AI 2
+      { is_user: false },
       { is_user: true },
-      { is_user: false }, // AI 3
+      { is_user: false },
     ];
     const tableData = {
       sheet_a: { name: '正常表', updateConfig: { groupId: 1 } },
@@ -442,7 +413,6 @@ describe('buildAutoUpdatePlan_ACU', () => {
     }, 'test-iso');
     expect(plan.tablesToUpdate).toHaveLength(2);
     const groupKeys = Object.keys(plan.updateGroups);
-    // 同 groupId 但 staging 归属不同 → 拆成两个组，防止提交语义混在一次统一提交。
     expect(groupKeys.length).toBe(2);
     const stagingGroup = groupKeys.find(key => plan.updateGroups[key].requiresBoundaryStaging === true);
     const normalGroup = groupKeys.find(key => plan.updateGroups[key].requiresBoundaryStaging !== true);
@@ -481,9 +451,6 @@ describe('buildAutoUpdatePlan_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// handleFloorIncreaseDelay_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('handleFloorIncreaseDelay_ACU', () => {
   it('AI 消息数增加时等待并返回新数据', async () => {
     const mockGetChat = vi.fn().mockReturnValue([
@@ -495,9 +462,9 @@ describe('handleFloorIncreaseDelay_ACU', () => {
     const mockSetLast = vi.fn();
 
     const result = await handleFloorIncreaseDelay_ACU(
-      3, // totalAiMessages（新）
-      2, // lastTotalAiMessages（旧）
-      10, // delayMs（短延迟用于测试）
+      3,
+      2,
+      10,
       mockGetChat,
       mockSetLast,
     );
@@ -523,9 +490,6 @@ describe('handleFloorIncreaseDelay_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// executeAutoUpdatePlan_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('executeAutoUpdatePlan_ACU', () => {
   const baseSettings = {
     maxConcurrentGroups: 2,
@@ -614,8 +578,6 @@ describe('executeAutoUpdatePlan_ACU', () => {
     expect(clean.postCommitWarnings).toBeUndefined();
   });
 
-  // staging runner（executeAutoFillStagingGroups_ACU）的返回类型声明了
-  // postCommitWarnings，调度层按有值消费——锁定这条契约两端的接线。
   it('staging runner 带回的 postCommitWarnings 同样汇总到结果里', async () => {
     const plan = {
       tablesToUpdate: [],
@@ -666,7 +628,6 @@ describe('executeAutoUpdatePlan_ACU', () => {
     const ops = makeOps({ processGroupedUpdates: mockGrouped });
     const result = await executeAutoUpdatePlan_ACU(plan, baseSettings, mockSetAutoUpdating, ops, { runId: 'run-1' });
     expect(result.success).toBe(false);
-    // 失败原因必须进日志，且是默认就采集的 ERROR：否则 Debug 导出里只有「1 组失败」，看不出为什么。
     expect(mockLogError).toHaveBeenCalledWith(expect.stringContaining('统一提交失败：示例原因'));
     expect(mockLogDebug).toHaveBeenCalledWith(
       '[AutoFill] Trigger skipped',
@@ -693,8 +654,8 @@ describe('executeAutoUpdatePlan_ACU', () => {
       },
     };
     const mockProcess = vi.fn()
-      .mockResolvedValueOnce(true)   // group_a 成功
-      .mockResolvedValueOnce(false); // group_b 失败
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
 
     const ops = makeOps({ processUpdates: mockProcess });
     const result = await executeAutoUpdatePlan_ACU(plan, baseSettings, mockSetAutoUpdating, ops);
@@ -763,7 +724,6 @@ describe('executeAutoUpdatePlan_ACU', () => {
 
     const result = await executeAutoUpdatePlan_ACU(plan, baseSettings, mockSetAutoUpdating, ops);
 
-    // normal 组走 legacy processUpdates；staging 组不降级，整体失败
     expect(mockProcess).toHaveBeenCalledTimes(1);
     expect(result.success).toBe(false);
     expect(result.failedGroups).toBe(1);
@@ -792,7 +752,7 @@ describe('executeAutoUpdatePlan_ACU', () => {
       purgeOldLayerData: vi.fn().mockRejectedValue(new Error('清理失败')),
     });
     const result = await executeAutoUpdatePlan_ACU(plan, baseSettings, mockSetAutoUpdating, ops);
-    expect(result.success).toBe(true); // 清理失败不影响整体
+    expect(result.success).toBe(true);
   });
 
   it('执行链异常退出时仍关闭性能 span 并记录失败', async () => {

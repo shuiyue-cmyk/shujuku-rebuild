@@ -1,11 +1,6 @@
 
-/**
- * tests/service/worldbook/pipeline.test.ts
- * 世界书数据管线 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// ═══ hoisted mocks ═══
 const {
   mockSettings, mockCurrentJsonTableData, mockAllChatMessages,
   mockCoreApisAreReady, mockCurrentChatFileIdentifier,
@@ -143,7 +138,6 @@ const {
   };
 });
 
-// ═══ vi.mock ═══
 vi.mock('../../../src/service/settings/settings-readers', () => ({
   getCurrentWorldbookConfig_ACU: mockGetCurrentWorldbookConfig,
 }));
@@ -155,7 +149,6 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get coreApisAreReady_ACU() { return mockCoreApisAreReady.value; },
   get currentChatFileIdentifier_ACU() { return mockCurrentChatFileIdentifier.value; },
   getCurrentIsolationKey_ACU: mockGetCurrentIsolationKey,
-  // 冷回放接线的取消信号：单测默认没有在飞的聊天变更，返回 null（与生产未中断时同形态）。
   getChatMutationAbortSignal_ACU: () => null,
   _set_currentJsonTableData_ACU: mockSetCurrentJsonTableData,
   _set_allChatMessages_ACU: mockSetAllChatMessages,
@@ -293,9 +286,6 @@ beforeEach(() => {
   mockPersistNullRowCleanupShards.mockResolvedValue({ status: 'persisted', messageIndex: 3 });
 });
 
-// ═══════════════════════════════════════════════════
-// 纯函数测试
-// ═══════════════════════════════════════════════════
 
 describe('isImportTaggedLorebookEntry_ACU', () => {
 
@@ -442,7 +432,6 @@ describe('getLorebookEntriesByNames_ACU', () => {
     ]);
     const result = await getLorebookEntriesByNames_ACU(['书A']);
     expect(result['书A']).toHaveLength(1);
-    // 兜底通道必须按解析后的宿主书名取真实 {name, entries}，不再消费只含名称的 getWorldBooks
     expect(mockGwGetWorldBooksWithEntriesViaNative).toHaveBeenCalledWith(['书A']);
     expect(mockGwGetWorldBooks).not.toHaveBeenCalled();
   });
@@ -483,8 +472,6 @@ describe('getLorebookEntriesByNames_ACU', () => {
   });
 
   it('fallback 路径不消费 getWorldBooks 的名称列表形状', async () => {
-    // 回归：旧实现把 gwGetWorldBooks_ACU() 的 string[] 当 {name,entries}[] 用，
-    // find(book => book.name) 永远命中不了 → 无酒馆助手时世界书条目恒为空。
     mockIsWorldbookApiAvailable.mockReturnValue(false);
     mockListLorebooks.mockResolvedValue(['书A']);
     mockGwGetWorldBooks.mockResolvedValue(['书A']);
@@ -911,7 +898,6 @@ describe('getLorebookEntriesStrict_ACU', () => {
     expect(context.tableIndexBuildCount).toBe(1);
     await context.getTableWorldbookScopedKeys('关系档案', tableData);
     await context.getTableWorldbookScopedKeys('道具档案', tableData);
-    // 懒建语义：index 只构建一次，多个 token 复用；物理读取仍只发生一次/书。
     expect(context.tableIndexBuildCount).toBe(1);
     expect(mockGwGetLorebookEntries).toHaveBeenCalledTimes(2);
   });
@@ -1329,12 +1315,10 @@ describe('refreshMergedDataAndNotify_ACU', () => {
 
     const result = await refreshMergedDataAndNotify_ACU({ canonicalData });
 
-    // canonical 路径不得再从聊天完整 replay（mergeAllIndependentTables 内部会 loadTableStateFromFramesV2_ACU）
     expect(mockMergeAllIndependentTables).not.toHaveBeenCalled();
     expect(mockSetCurrentJsonTableData).toHaveBeenCalledWith(
       expect.objectContaining({ sheet_0: expect.objectContaining({ name: '测试表' }) })
     );
-    // 规范化/排序/世界书副作用仍执行
     expect(mockGetSortedSheetKeys).toHaveBeenCalled();
     expect(result?.mergedData).toEqual(expect.objectContaining({ sheet_0: expect.objectContaining({ name: '测试表' }) }));
   });
@@ -1391,7 +1375,6 @@ describe('updateReadableLorebookEntry_ACU', () => {
       outlineTable: null,
     });
     await updateReadableLorebookEntry_ACU(false, true);
-    // 外部导入模式应该继续执行
     expect(mockFormatJsonToReadable).toHaveBeenCalled();
   });
 

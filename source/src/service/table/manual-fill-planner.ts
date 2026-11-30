@@ -82,12 +82,6 @@ function buildGroup_ACU(key: string, inputs: ManualCatchUpSheetPlanInput_ACU[]):
   };
 }
 
-/**
- * 为“追平已选表”生成后缀缺口计划。
- *
- * lastCompletedAiFloor 是已提交的最高连续前沿，不用于推断此前是否存在内部空洞；
- * 这种事实当前没有持久化表示，不能伪装成 planner 已经检查过。
- */
 export function planManualCatchUpWaves_ACU(
   aiMessageIndices: number[],
   inputs: ManualCatchUpSheetPlanInput_ACU[],

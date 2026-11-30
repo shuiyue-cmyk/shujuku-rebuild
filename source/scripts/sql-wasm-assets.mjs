@@ -17,7 +17,6 @@ export const SQL_WASM_IMPORT_ID =
     ? 'sql.js/dist/sql-wasm.js'
     : 'sql.js/dist/sql-asm-memory-growth.js';
 
-// 单文件扩展直接初始化内联的 SQLite 引擎，无需从宿主或 CDN 请求二进制文件。
 export const SQL_WASM_BASE64 =
   ACU_SQLITE_ENGINE === 'wasm'
     ? readFileSync(new URL('../node_modules/sql.js/dist/sql-wasm.wasm', import.meta.url), 'base64')

@@ -42,26 +42,17 @@ import { hashUserInput_ACU } from '../../shared/utils';
 
 const SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU = 2500;
 const SUMMARY_VECTOR_INDEX_FLUSHING_STALE_MS_ACU = 60_000;
-/**
- * P1：claim 后可重试失败的自动重排上限与退避上界。
- * attemptCount 在 claim（status→flushing）时由 hot-cache 层自增，因此只有真正
- * 走到归档执行的失败才会消耗尝试次数；claim 前失败（上下文不匹配等）不重排，
- * 由 CHAT_CHANGED restore 兜底，避免 attemptCount 不增导致的无限重试循环。
- */
 const SUMMARY_VECTOR_INDEX_FLUSH_MAX_ATTEMPTS_ACU = 5;
 const SUMMARY_VECTOR_INDEX_FLUSH_RETRY_BACKOFF_MAX_MS_ACU = 5 * 60_000;
 
-/** attemptCount=1 → 2.5s，2 → 5s，3 → 10s…上限 5 分钟。 */
 function computeFlushRetryBackoffMs_ACU(attemptCount: number): number {
     const attempts = Math.max(1, Math.floor(Number(attemptCount) || 1));
     const backoff = SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU * Math.pow(2, attempts - 1);
     return Math.min(backoff, SUMMARY_VECTOR_INDEX_FLUSH_RETRY_BACKOFF_MAX_MS_ACU);
 }
-/** credential cooldown 默认时长（毫秒）。403/401 后同凭据在其他 scope 也停止重试。 */
 const SUMMARY_VECTOR_INDEX_CREDENTIAL_COOLDOWN_MS_ACU = 30 * 60_000;
 const summaryVectorFlushTimers_ACU = new Map<string, ReturnType<typeof setTimeout>>();
 const summaryVectorFlushRunning_ACU = new Set<string>();
-/** credential 指纹 → cooldown 截止时间。仅存哈希不存明文 apiKey。 */
 const summaryVectorCredentialCooldowns_ACU = new Map<string, { until: number; reason: string }>();
 
 export interface SummaryVectorIndexFlushQueueOptions_ACU {
@@ -113,7 +104,6 @@ export function scheduleSummaryVectorMirrorFlushAfterPersist_ACU(options: {
     }
 }
 
-/** 与 archive lock、realign state 复用同一三元 canonical scope。 */
 export function buildSummaryVectorIndexFlushScopeKey_ACU(
     chatKey: string,
     isolationKey: string,
@@ -179,11 +169,6 @@ function shouldClearSummaryVectorIndexDirtyAfterFlush_ACU(
     return true;
 }
 
-/**
- * writer 把「还没有镜像 / 链已损坏」标成 needsRebuild 后直接返回。
- * 填表完成后的自动归档必须在这里补首次建库，否则新聊天永远停在 blocked。
- * embedding 身份变化与换表仍留给确认 UI，不在 flush 里偷偷全量重嵌。
- */
 function resolveAutomaticMirrorRebuildReason_ACU(
     writerReason: string | undefined,
 ): SummaryVectorMirrorRebuildReason_ACU | null {
@@ -218,8 +203,6 @@ async function markFlushTaskFailure_ACU(
     terminal = false,
     options: { scheduleRetry?: boolean } = {},
 ): Promise<void> {
-    // P1：claim 后失败（attemptCount 已自增）达到上限时升级为 terminal，
-    // 防止确定性失败（如坏文本导致 provider 持续缺向量）无限扣费。
     const attemptCount = Math.max(0, Number(task.attemptCount) || 0);
     const attemptsExhausted = !terminal
         && options.scheduleRetry === true
@@ -248,8 +231,6 @@ async function markFlushTaskFailure_ACU(
         scopeFingerprint: task.scopeKey,
         error: finalError,
     });
-    // P1：只有 claim 后失败才自动重排定时器。upsert 可能因新代次入队而返回更高
-    // generation 的记录，此时不重排（新代次已有自己的定时器/接力）。
     if (!finalTerminal
         && options.scheduleRetry === true
         && updated
@@ -269,8 +250,6 @@ function scheduleFlushTaskTimer_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU)
     const timer = setTimeout(() => {
         logDebug_ACU(`[交火向量索引] 防抖定时器触发：scope=${task.scopeKey}, 开始执行 flush`);
         summaryVectorFlushTimers_ACU.delete(task.scopeKey);
-        // timer 触发前 chatKey 快检（低成本）：无当前聊天或已切聊时直接跳票并报告，
-        // task 保留原状态，切回后由 restore 重排；执行体内的完整 scope 复检保持不变。
         const liveChatKey = String(currentChatFileIdentifier_ACU || '').trim();
         if (!liveChatKey || liveChatKey !== String(task.chatKey || '').trim()) {
             logDebug_ACU(`[交火向量索引] 防抖定时器跳票：scope=${task.scopeKey}, task=${String(task.chatKey || '')}, live=${liveChatKey || '(空)'}`);
@@ -281,7 +260,6 @@ function scheduleFlushTaskTimer_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU)
     summaryVectorFlushTimers_ACU.set(task.scopeKey, timer);
 }
 
-/** 查询 credential cooldown 是否仍生效。命中返回 reason，否则返回 null。 */
 function getActiveCredentialCooldown_ACU(credentialFingerprint: string): { until: number; reason: string } | null {
     if (!credentialFingerprint) return null;
     const entry = summaryVectorCredentialCooldowns_ACU.get(credentialFingerprint);
@@ -293,7 +271,6 @@ function getActiveCredentialCooldown_ACU(credentialFingerprint: string): { until
     return entry;
 }
 
-/** 记录 credential cooldown（仅存指纹，不存明文）。换 key（指纹变化）自动失效。 */
 function recordCredentialCooldown_ACU(credentialFingerprint: string, reason: string): void {
     if (!credentialFingerprint) return;
     summaryVectorCredentialCooldowns_ACU.set(credentialFingerprint, {
@@ -306,7 +283,6 @@ function recordCredentialCooldown_ACU(credentialFingerprint: string, reason: str
     });
 }
 
-/** 显式解除全部 credential cooldown（手动重建成功 / 用户换 key 后）。 */
 export function clearSummaryVectorIndexCredentialCooldowns_ACU(): void {
     summaryVectorCredentialCooldowns_ACU.clear();
     logSummaryVectorIndexIdentityEvent_ACU('debug', 'flush', 'credential_cooldown_cleared', {
@@ -366,8 +342,6 @@ export async function enqueueSummaryVectorIndexFlush_ACU(options: SummaryVectorI
     const scopeKey = buildSummaryVectorIndexFlushScopeKey_ACU(chatKey, isolationKey, sourceTableKey);
     return runSummaryVectorIndexArchiveScopeMutationExclusive_ACU(scopeKey, async () => {
         const existingTask = await getSummaryVectorFlushTaskStrict_ACU(scopeKey);
-        // flushing 表示旧 runner 已捕获当前 generation。新的写入必须进入下一代，
-        // 否则旧 runner 成功收尾会与新任务共享 generation，无法安全区分归属。
         const generation = existingTask?.status === 'invalidated' || existingTask?.status === 'flushing'
             ? existingTask.generation + 1
             : existingTask?.generation;
@@ -430,10 +404,8 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
         || task.isolationKey !== taskScope.isolationKey
         || task.sourceTableKey !== taskScope.sourceTableKey
         || task.scopeKey !== expectedScopeKey) {
-        // 除了可安全派生的默认空槽 task 外，其他旧格式没有足够身份字段可证明归属。
         const message = `旧版 flush task 缺少可验证三元 scope，已从队列中清理：task=${task.scopeKey}`;
         clearFlushTimer_ACU(task.scopeKey);
-        // 刻意忽略返回值：此处已发出 legacy_scope_purged 事件留痕，失败也会在下一轮 restore 重试。
         await deleteSummaryVectorFlushTask_ACU(task.scopeKey);
         logSummaryVectorIndexIdentityEvent_ACU('debug', 'flush', 'legacy_scope_purged', {
             scopeFingerprint: task.scopeKey,
@@ -457,8 +429,6 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
         return { success: false, reason: 'summary_table_not_found_for_flush', error: message };
     }
 
-    // claim 必须和 enqueue 使用同一 scope 边界；否则 enqueue 可在读取 queued 和
-    // durable 写入 flushing 之间插入，两个请求共享 generation 后旧 runner 会吞掉新写入。
     const claimedTask = await runSummaryVectorIndexArchiveScopeMutationExclusive_ACU(task.scopeKey, async () => {
         const current = await getSummaryVectorFlushTaskStrict_ACU(task.scopeKey);
         const currentGeneration = Math.max(0, Number(current?.generation) || 0);
@@ -486,8 +456,6 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
     summaryVectorFlushRunning_ACU.add(task.scopeKey);
     clearFlushTimer_ACU(task.scopeKey);
     try {
-        // credential cooldown 检查——同一凭据（endpoint+model+apiKey 指纹）近期
-        // 401/403 后，其他 scope 的 flush 也不再发起 embedding 请求，避免重复扣费。
         try {
             const cooldownConfig = getEffectiveSummaryVectorIndexConfig_ACU();
             const cooldownFingerprint = hashUserInput_ACU([
@@ -503,7 +471,6 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
                 return { success: false, reason: 'credential_cooldown', result: undefined, error: cooldownError };
             }
         } catch (_cooldownConfigError) {
-            // config 不可用时不做 cooldown 检查，退回原路径（cooldown 是防重复扣费的增强，不阻断正常 flush）。
         }
         if (hasActiveProvisionalBridgeAnywhere_ACU(getChatArray_ACU())) {
             await upsertSummaryVectorFlushTask_ACU({
@@ -519,7 +486,6 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
             });
             return { success: true, skipped: true, reason: 'bridge_active' };
         }
-        // 镜像 flush 以 rowId 增减差分决定是否写入 delta（逐 entry 派生，无需 force 语义）。
         const result = await flushSummaryVectorMirrorNow_ACU({
             isolationKey: task.isolationKey,
             sourceTableKey: task.sourceTableKey,
@@ -593,8 +559,6 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
             if (completed && shouldClearSummaryVectorIndexDirtyAfterFlush_ACU(result)) {
                 clearSummaryVectorIndexDirtyForRealign_ACU(task.scopeKey);
             }
-            // P7：归档成功后按 scope 节流回收无楼层引用且过 grace 的旧代快照，
-            // 防止活跃聊天的外置存档随归档次数无界增长。fire-and-forget，失败不影响 flush 结果。
             void runScopedRetentionGcAfterFlush_ACU({
                 chatKey: task.chatKey,
                 isolationKey: task.isolationKey,
@@ -606,13 +570,9 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
             return { success: true, skipped: result.skipped, reason: result.reason, result };
         }
         const error = result.errors?.join('; ') || result.reason || 'summary_vector_index_flush_failed';
-        // credential 类失败（401/403）记录跨 scope cooldown，
-        // 同一凭据在其他聊天（scope）也停止立即重试，避免重复扣费。
         if (result.credentialFingerprint) {
             recordCredentialCooldown_ACU(result.credentialFingerprint, error);
         }
-        // T0c：优先采用 archive 返回的结构化重试性分类（如路径超长 → terminal），
-        // 保留既有 reason 硬编码作为兜底，避免 T4 结构化失败落地前遗漏。
         const isTerminalFailure = result.retryability === 'terminal'
             || result.reason === 'summary_vector_index_config_invalid'
             || result.reason === 'target_message_invalid'
@@ -632,11 +592,6 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
     }
 }
 
-/**
- * 持久化失效当前 scope 的 flush task，并同步取消内存定时器。公开入口自行获取
- * scope mutation lock，避免未来调用方绕过 publish/invalidation 串行协议。
- * 墓碑携带单调 generation；旧 runner 在真正发布聊天 pointer 前必须校验代次。
- */
 export async function clearSummaryVectorIndexFlushQueueForCurrentScope_ACU(params: {
     isolationKey: string;
     sourceTableKey: string;
@@ -648,7 +603,6 @@ export async function clearSummaryVectorIndexFlushQueueForCurrentScope_ACU(param
     );
 }
 
-/** 仅供已持有同一 scope mutation lock 的恢复路径调用。 */
 export async function clearSummaryVectorIndexFlushQueueForCurrentScopeUnlocked_ACU(scope: {
     scopeKey: string;
     chatKey: string;
@@ -720,10 +674,8 @@ export async function restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU(): P
             restored += 1;
             continue;
         }
-        // isolationKey==='' 是未开隔离的合法默认槽；不能用真值判断当 legacy 清掉。
         if (typeof task.isolationKey !== 'string' || task.scopeKey !== activeScopeKey) {
             clearFlushTimer_ACU(task.scopeKey);
-            // 刻意忽略返回值：此处已发出 legacy_scope_purged 事件留痕，失败也会在下一轮 restore 重试。
             await deleteSummaryVectorFlushTask_ACU(task.scopeKey);
             logSummaryVectorIndexIdentityEvent_ACU('debug', 'flush', 'legacy_scope_purged', {
                 scopeFingerprint: task.scopeKey,
@@ -733,8 +685,6 @@ export async function restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU(): P
             continue;
         }
         if (task.status === 'ready' || task.status === 'failed_terminal') continue;
-        // stale 豁免：在飞 flush（运行集合命中）不算超时——restore 与长耗时 flush 并发时
-        // 不能把活任务误判为 failed_retryable；真正的执行中断由下次 restore 兜底。
         if (task.status === 'flushing' && !summaryVectorFlushRunning_ACU.has(task.scopeKey) && now - task.updatedAt > SUMMARY_VECTOR_INDEX_FLUSHING_STALE_MS_ACU) {
             await markFlushTaskFailure_ACU(task, '上次 flush 在执行中断后超时，已重新排队。', false);
             const refreshed = await getSummaryVectorFlushTask_ACU(task.scopeKey);

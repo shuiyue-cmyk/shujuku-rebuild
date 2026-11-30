@@ -1,7 +1,3 @@
-/**
- * presentation/bootstrap/api-groups/settings-config-api.ts
- * 设置与配置 API — 设置面板 + 更新配置参数 + 手动更新表选择 + API 预设管理
- */
 
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
 import { getUiSurface_ACU } from '../../../shared/ui-surface-registry';
@@ -10,8 +6,6 @@ import { getSortedSheetKeys_ACU } from '../../../service/template/chat-scope';
 import { handleManualUpdate_ACU } from '../../triggers/update-process';
 import { saveSettingsAndNotify_ACU } from '../../components/settings-ui-helpers';
 import { setUpdateNumberFields_ACU, type UpdateNumberSettingKey_ACU } from '../../../service/settings/settings-write-service';
-// deleteApiPreset_ACU / loadApiPreset_ACU 不再从公开 API 层直接导入；
-// 内部 UI 仍通过 settings-ui-sync 独立使用，不受公开 API 收敛影响。
 import type { ApiGroupContext } from './callback-api';
 import {
     clonePromptSegments_ACU,
@@ -98,7 +92,6 @@ async function writeAgentWorldbookControlPatchForSettingsApi_ACU(
 
 export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, Function> {
     return {
-        // 打开 V2 可视化编辑器
         openVisualizer: async function() {
             const surface = getUiSurface_ACU();
             if (!surface) {
@@ -113,7 +106,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
             }
         },
 
-        // 打开 V2 设置面板
         openSettings: async function() {
             const surface = getUiSurface_ACU();
             if (!surface) {
@@ -128,7 +120,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
             }
         },
 
-        // 立即手动更新
         manualUpdate: async function() {
             try {
                 return await handleManualUpdate_ACU();
@@ -138,9 +129,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
             }
         },
 
-        // =========================
-        // 更新配置参数读写 API
-        // =========================
 
         getUpdateConfigParams: function() {
             try {
@@ -170,7 +158,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
                     return false;
                 }
 
-                // 委托 service 事务式批量写入（含归一化与保存失败回滚）
                 const patch: Partial<Record<UpdateNumberSettingKey_ACU, number>> = {};
                 if (typeof params.autoUpdateThreshold === 'number' && params.autoUpdateThreshold >= 0) {
                     patch.autoUpdateThreshold = Math.floor(params.autoUpdateThreshold);
@@ -200,9 +187,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
             }
         },
 
-        // =========================
-        // 手动更新表选择读写 API
-        // =========================
 
         getManualSelectedTables: function() {
             try {
@@ -228,7 +212,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
                 const availableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
                 const validKeys = sheetKeys.filter(key => availableKeys.includes(key));
 
-                // 保存失败时回滚内存并如实返回 false
                 const previous = { tables: settings_ACU.manualSelectedTables, has: settings_ACU.hasManualSelection };
                 settings_ACU.manualSelectedTables = validKeys;
                 settings_ACU.hasManualSelection = true;
@@ -266,13 +249,9 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
             }
         },
 
-        // =========================
-        // API 预设管理 API
-        // =========================
 
         getApiPresets: function(): any[] {
             try {
-                // 已弃用：公开 API 不再返回预设内容，请使用 callAI 受限代理接口发起 AI 请求。
                 logWarn_ACU('getApiPresets: 已弃用，公开 API 不再暴露预设内容，请使用 callAI');
                 return [];
             } catch (e) {
@@ -283,7 +262,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         getTableApiPreset: function(): string {
             try {
-                // 已弃用：公开 API 不再暴露内部预设选择状态，请使用 callAI 受限代理接口并在 options 中指定 presetName。
                 logWarn_ACU('getTableApiPreset: 已弃用，公开 API 不再暴露内部配置状态');
                 return '';
             } catch (e) {
@@ -294,7 +272,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         setTableApiPreset: function(presetName: string): boolean {
             try {
-                // 已弃用：公开 API 不再允许外部切换内部预设选择，请使用 callAI 受限代理接口并在 options 中指定 presetName。
                 logWarn_ACU('setTableApiPreset: 已弃用，公开 API 不再允许外部修改内部配置');
                 return false;
             } catch (e) {
@@ -305,7 +282,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         getPlotApiPreset: function(): string {
             try {
-                // 已弃用：公开 API 不再暴露内部预设选择状态，请使用 callAI 受限代理接口并在 options 中指定 presetName。
                 logWarn_ACU('getPlotApiPreset: 已弃用，公开 API 不再暴露内部配置状态');
                 return '';
             } catch (e) {
@@ -316,7 +292,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         setPlotApiPreset: function(presetName: string): boolean {
             try {
-                // 已弃用：公开 API 不再允许外部切换内部预设选择，请使用 callAI 受限代理接口并在 options 中指定 presetName。
                 logWarn_ACU('setPlotApiPreset: 已弃用，公开 API 不再允许外部修改内部配置');
                 return false;
             } catch (e) {
@@ -327,7 +302,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         saveApiPreset: function(presetData: any): boolean {
             try {
-                // 已弃用：公开 API 不再允许外部保存完整 API 预设（含 apiKey/settings/tavernProfile），请通过插件内部 UI 管理预设，通过 callAI 受限代理接口发起请求。
                 logWarn_ACU('saveApiPreset: 已弃用，公开 API 不再允许外部保存 API 预设，请使用内部 UI 管理预设');
                 return false;
             } catch (e) {
@@ -338,7 +312,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         loadApiPreset: function(presetName: string): boolean {
             try {
-                // 已弃用：公开 API 不再允许外部加载完整 API 预设（含 apiKey/settings/tavernProfile），请通过插件内部 UI 管理预设。
                 logWarn_ACU('loadApiPreset: 已弃用，公开 API 不再允许外部加载 API 预设');
                 return false;
             } catch (e) {
@@ -347,9 +320,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
             }
         },
 
-        // =========================
-        // Agent 世界书提示词与上下文参数 API
-        // =========================
 
         getAgentPromptConfig: async function() {
             try {
@@ -556,7 +526,6 @@ export function createSettingsConfigApi(_ctx: ApiGroupContext): Record<string, F
 
         deleteApiPreset: function(presetName: string): boolean {
             try {
-                // 已弃用：公开 API 不再允许外部删除 API 预设，请通过插件内部 UI 管理预设。
                 logError_ACU('deleteApiPreset: 已弃用，公开 API 不再允许外部删除 API 预设');
                 return false;
             } catch (e) {

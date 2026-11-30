@@ -1,7 +1,3 @@
-/**
- * tests/service/table/table-service.test.ts
- * 表格数据操作 service 层 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { logWarn_ACU } from '../../../src/shared/utils';
 
@@ -142,7 +138,6 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
   isLegacyMatchForIsolation_ACU: mockIsLegacyMatchForIsolation,
 }));
 
-// V2 标签判定用真实实现：checkIfFirstTimeInit_ACU 的 V2 checkpoint 分支要真正走到
 vi.mock('../../../src/service/table/storage-strategy-resolver', async (importOriginal) => ({
   isV2TagData_ACU: (await importOriginal<typeof import('../../../src/service/table/storage-strategy-resolver')>()).isV2TagData_ACU,
   resolveTableStorageStrategy_ACU: mockResolveTableStorageStrategy,
@@ -293,7 +288,6 @@ describe('ensureLegacyStorageMigratedBeforeWrite_ACU', () => {
   });
 });
 
-// ═══ checkIfFirstTimeInit_ACU ═══
 describe('checkIfFirstTimeInit_ACU', () => {
 
   it('有隔离数据的 AI 消息返回 false', async () => {
@@ -337,17 +331,12 @@ describe('checkIfFirstTimeInit_ACU', () => {
   });
 });
 
-// ═══ loadOrCreateJsonTableFromChatHistory_ACU ═══
 describe('loadOrCreateJsonTableFromChatHistory_ACU', () => {
   it('空聊天记录时触发初始化，返回 source=initialized', async () => {
     mockGetChatArray.mockReturnValue([]);
     mockParseTableTemplateJson.mockReturnValue({
       sheet_0: { name: '默认表', content: [['row_id', '列1']] },
     });
-    // initializeJsonTableInChatHistory 内部会调用 _set_currentJsonTableData_ACU
-    // 然后检查 currentJsonTableData_ACU 是否为 null
-    // 由于 mockSetCurrentJsonTableData 会更新 mockCurrentJsonTableDataRef.value
-    // 所以 parseTableTemplateJson 返回非 null 时，initialized=true
 
     const result = await loadOrCreateJsonTableFromChatHistory_ACU();
 

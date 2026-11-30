@@ -1,9 +1,3 @@
-/**
- * tests/service/table/table-fill-staging-session.test.ts
- *
- * 跨 full checkpoint staging 会话：bucket 结果只能收口进目标表 overlay，
- * 非目标表不得进入 staging；SQLite bucket 必须跑在 detached provider 上。
- */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const mocks = vi.hoisted(() => ({

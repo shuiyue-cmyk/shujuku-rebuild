@@ -1,7 +1,3 @@
-/**
- * tests/service/settings/settings-write-service.test.ts
- * settings-write-service 事务写原语与提示词默认值恢复测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSaveSettings, mockSettings } = vi.hoisted(() => {
@@ -30,7 +26,6 @@ vi.mock('../../../src/service/table/storage-mode', () => ({
   isSqliteMode: () => mockSettings.storageMode === 'sqlite',
 }));
 
-// defaults-json 保持真实常量（不 mock），用于断言默认值内容
 import {
   resetAllPromptsToDefault_ACU,
   resetMergeSummaryPrompt_ACU,
@@ -86,7 +81,6 @@ describe('resetAllPromptsToDefault_ACU', () => {
 
     expect(result.ok).toBe(false);
     expect(result.code).toBe('settings_loading');
-    // 回滚：保持导入前自定义值
     expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: 'custom-prompt', mainSlot: 'A' }]);
     expect(mockSettings.mergeSummaryPrompt).toBe('custom-merge-prompt');
   });

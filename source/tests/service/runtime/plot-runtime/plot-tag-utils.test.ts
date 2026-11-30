@@ -1,7 +1,3 @@
-/**
- * tests/service/runtime/plot-runtime/plot-tag-utils.test.ts
- * 剧情标签工具纯函数 单元测试
- */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../../src/shared/utils', () => ({
@@ -147,7 +143,6 @@ describe('extractPlotTagsFromResponse_ACU', () => {
   });
 });
 
-// ═══ tryRenderPlotTemplateWithEjs_ACU ═══
 describe('tryRenderPlotTemplateWithEjs_ACU', () => {
   it('EjsTemplate 渲染失败时返回原始内容', async () => {
     (globalThis as any).window = {
@@ -160,7 +155,6 @@ describe('tryRenderPlotTemplateWithEjs_ACU', () => {
   });
 });
 
-// ═══ buildFinalPlotInjectionMessage_ACU ═══
 describe('buildFinalPlotInjectionMessage_ACU', () => {
   it('无标签无占位符时拼接指令和原始文本', () => {
     const result = buildFinalPlotInjectionMessage_ACU('指令', [{ rawText: '内容' }], new Map());

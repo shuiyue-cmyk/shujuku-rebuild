@@ -1,7 +1,3 @@
-/**
- * service/worldbook/worldbook-cleanup.ts — 世界书条目清理（service 层：纯业务逻辑）
- * 从 presentation/triggers/data-admin-ui.ts 提取。
- */
 
 import { getLorebookEntries_ACU, deleteLorebookEntries_ACU, isWorldbookApiAvailable_ACU } from './worldbook-service';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine';
@@ -17,15 +13,9 @@ function isImportProtectedComment_ACU(comment: unknown, isolationPrefix: string)
     return normalized.startsWith(importPrefix);
 }
 
-/**
- * 删除聊天数据后清理世界书中的 Wrapper、PersonsHeader、Memory 条目
- * 纯业务逻辑，不涉及任何 UI 操作
- * @returns 删除的条目总数
- */
 export async function cleanupWorldbookEntriesAfterDataDeletion_ACU(): Promise<number> {
     let totalDeleted = 0;
 
-    // 删除 Wrapper 条目
     try {
         const primaryLorebookName = await getInjectionTargetLorebook_ACU();
         if (primaryLorebookName && isWorldbookApiAvailable_ACU()) {
@@ -51,7 +41,6 @@ export async function cleanupWorldbookEntriesAfterDataDeletion_ACU(): Promise<nu
         logError_ACU('Failed to delete Wrapper entries:', wrapperError);
     }
 
-    // 删除 PersonsHeader 和 Memory wrapper 条目
     try {
         const primaryLorebookName2 = await getInjectionTargetLorebook_ACU();
         if (primaryLorebookName2 && isWorldbookApiAvailable_ACU()) {

@@ -104,13 +104,10 @@ describe('固定工作流定向修正（上游 333cae77 TT 子集）', () => {
     });
     const failedResult = await failed.run();
     const failedMaintainerCalls = failedCalls.filter(call => call.agentName === 'hook-cognition-maintainer');
-    // 默认 reviseLimit=3：首派 + 3 次定向重派 = 4 次，且全部在结算块内（billing 保持 pipeline）
     expect(failedMaintainerCalls).toHaveLength(4);
     expect(failedCalls.every(call => call.billing !== 'repair')).toBe(true);
-    // 首派不带 targetModules，重派必须定向到违规模块
     expect(failedMaintainerCalls[0].targetModules).toBeUndefined();
     expect(failedMaintainerCalls.slice(1).every(call => call.targetModules?.includes('hooks'))).toBe(true);
-    // 重派 prompt 必须带 path 级违规明细（path: message），否则模型无法定位缺栏
     expect(failedMaintainerCalls[1].prompt).toContain('hooks#H1.status: 缺栏');
     expect(failedMaintainerCalls[1].prompt).toContain('定向修正');
     expect(failedResult).toMatchObject({ outcome: 'escalate', escalationKind: 'pending_fix' });
@@ -130,7 +127,6 @@ describe('固定工作流定向修正（上游 333cae77 TT 子集）', () => {
     const calls0: ContinuationWorkflowAgentCall_ACU[] = [];
     const h0 = harness_ACU({ settings: settings0, runAgent: call => alwaysFail(call, calls0) });
     await h0.run();
-    // 有界对象是结算块内重派（billing pipeline）；残余由旧并行 repair 通道收尾，故总数含 1 次 repair
     expect(calls0.filter(call => call.agentName === 'hook-cognition-maintainer' && call.billing === 'pipeline')).toHaveLength(1);
 
     const settings1 = buildDefaultContinuationSettings_ACU();
@@ -166,7 +162,6 @@ describe('固定工作流定向修正（上游 333cae77 TT 子集）', () => {
     });
     const result = await h.run();
     expect(calls.filter(call => call.agentName === 'hook-cognition-maintainer')).toHaveLength(2);
-    // 必须走结算块内定向重派（billing pipeline + targetModules），而非旧并行 repair 通道
     expect(calls[1].billing).toBe('pipeline');
     expect(calls[1].targetModules).toContain('hooks');
     expect(calls[1].prompt).toContain('hooks#H1.status: 缺栏');
@@ -203,9 +198,7 @@ describe('固定工作流定向修正（上游 333cae77 TT 子集）', () => {
     });
     await h.run();
     const maintainerPipelineCalls = calls.filter(call => call.agentName === 'hook-cognition-maintainer' && call.billing === 'pipeline');
-    // truncated 不进结算块内重派：pipeline 维持首派一次
     expect(maintainerPipelineCalls).toHaveLength(1);
-    // 旧并行 repair 通道保留：残余 truncated 仍走 billing=repair 收尾
     expect(calls.some(call => call.billing === 'repair' && call.agentName === 'hook-cognition-maintainer')).toBe(true);
   });
 
@@ -217,20 +210,15 @@ describe('固定工作流定向修正（上游 333cae77 TT 子集）', () => {
       });
       return runtime.run(subagentInput_ACU(agentName, extra));
     };
-    // 定向到 hooks：只保留 hooks（收窄生效）
     const narrowed = await runOnce('hook-cognition-maintainer', { targetModules: ['hooks'] });
     expect(narrowed.writes).toEqual(['hooks']);
-    // 混入职责外模块 storyArc：交集裁掉非法项，不得扩张到 storyArc（裁剪错误即丢修的反例）
     const mixed = await runOnce('hook-cognition-maintainer', { targetModules: ['hooks', 'storyArc'] as any });
     expect(mixed.writes).toEqual(['hooks']);
     expect(mixed.writes).not.toContain('storyArc');
-    // 不传 targetModules：回退职责全集（合法模块不得被裁掉）
     const full = await runOnce('hook-cognition-maintainer', {});
     expect(full.writes).toEqual(['hooks', 'infoGap', 'chronology']);
-    // 空数组同样回退全集
     const empty = await runOnce('hook-cognition-maintainer', { targetModules: [] });
     expect(empty.writes).toEqual(['hooks', 'infoGap', 'chronology']);
-    // 非 maintain 职责不受 targetModules 影响（arc 仍只写 storyArc）
     const arcInput = subagentInput_ACU('arc-architect', { targetModules: ['hooks'] });
     arcInput.resolveContext.moduleSnapshot = {
       ...arcInput.resolveContext.moduleSnapshot,

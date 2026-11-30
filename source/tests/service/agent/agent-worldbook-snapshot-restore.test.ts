@@ -56,7 +56,6 @@ describe('restoreAgentWorldbookSnapshotEntries_ACU', () => {
     expect(mockSetEntries).not.toHaveBeenCalled();
   });
 
-  // 已删除条目没有可恢复对象，不计 skipped，否则 scope 变更会永远被拒绝；无效 uid 仍计 skipped。
   it('skips invalid snapshot entries, ignores deleted ones, and patches nothing unrelated', async () => {
     entriesByBook.set('世界书', [{ uid: 'present', comment: '普通条目', enabled: false }]);
 
@@ -76,8 +75,6 @@ describe('restoreAgentWorldbookSnapshotEntries_ACU', () => {
     expect(mockSetEntries).not.toHaveBeenCalled();
   });
 
-  // 与接管停用同口径——用户改过注释的条目整条跳过，连接管块也不剥（块里是之后恢复的依据），
-  // 不再「先剥再靠整体回滚补救」。
   it('does not touch a user-edited entry at all (keeps takeover metadata, counts as skipped)', async () => {
     const comment = '用户修改后的正文\n<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';
     entriesByBook.set('世界书', [{ uid: 'entry-1', comment, enabled: false, keys: [] }]);

@@ -17,12 +17,6 @@ function findChronicleSheet_ACU(tableData: Record<string, any> | null | undefine
   return Object.values(tableData).find((sheet: any) => sheet?.name === '纪要表') || null;
 }
 
-/**
- * 大总结新增行会消耗写入前已可见的纪要。同一轮新写入的纪要没有被本次大总结归纳，保持可见
- * （否则它既没被归纳、又从可见集合消失，等于被吞掉）。
- * 返回 null 表示本次无需改 flightMode；
- * 返回数组则是应与本次表格快照一并持久化的完整 hiddenRowIds。
- */
 export function getHiddenChronicleRowIdsAfterBigSummaryInsert_ACU(
   beforeData: Record<string, any> | null | undefined,
   afterData: Record<string, any> | null | undefined,
@@ -45,9 +39,6 @@ export function getHiddenChronicleRowIdsAfterBigSummaryInsert_ACU(
   if (!afterChronicle) return null;
   const afterChronicleIds = collectRowIds_ACU(afterChronicle);
 
-  // 只隐藏「写入前已可见、且写入后仍在」的纪要行：
-  // - 同批新写入的纪要没有被本次大总结归纳，隐藏即丢数据；
-  // - 写入后已不存在的行隐藏它没有意义（它本来就不在可见集合里）。
   const hidden = new Set(state.hiddenRowIds.map(id => String(id).trim()).filter(Boolean));
   for (const id of collectRowIds_ACU(findChronicleSheet_ACU(beforeData))) {
     if (afterChronicleIds.has(id)) hidden.add(id);
@@ -55,10 +46,6 @@ export function getHiddenChronicleRowIdsAfterBigSummaryInsert_ACU(
   return [...hidden].sort();
 }
 
-/**
- * 仅为 prompt / 世界书 / 条件表达式创建纪要行可见性投影；绝不修改原始表数据。
- * 调用方负责在关闭态短路，并在异常时记录告警后回退到原数据。
- */
 export function projectFlightModeHiddenChronicleRows_ACU<T extends Record<string, any>>(
   tableData: T,
   state: FlightModeState_ACU,

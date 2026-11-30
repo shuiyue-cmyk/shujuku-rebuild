@@ -1,8 +1,4 @@
-/**
- * DashboardPage 集成 — 基础/高级开关、SQL 存储模式选择、开发者总开关
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const STORAGE_KEY = "acu_v2_ui_state";
@@ -133,7 +129,6 @@ async function mountDashboardPage(
   document.head.innerHTML = "";
   m.parseTableTemplateJson_ACU.mockReset();
   m.parseTableTemplateJson_ACU.mockImplementation(() => {
-    // 默认注入可被 Dashboard 展示的确定性模板 fixture（含 seed row）
     return {
       sheet_purge: {
         name: "PurgeFallbackTable",
@@ -302,14 +297,11 @@ describe("DashboardPage", () => {
     const rows = dashboard.tableRows.value;
     expect(rows.length).toBe(1);
     expect(rows[0].name).toBe("PurgeFallbackTable");
-    // updateConfig 来自模板 fixture（updateFrequency=7, skipFloors=2），
-    // 且模板 fixture 内含 seed row，不得被当作已初始化的聊天数据。
     expect(rows[0].frequency).toBe(7);
     expect(rows[0].skip).toBe(2);
     expect(rows[0].hasTrackedUpdate).toBe(false);
     expect(rows[0].hasAnyData).toBe(false);
     expect(rows[0].lastUpdatedLabel).toBe("未初始");
-    // 3 条 AI 回复跳过 2 条只剩 1 条，没到频率 7：不标就绪，下次触发仍显示「待初始」。
     expect(rows[0].unrecordedLabel).toBe("3");
     expect(rows[0].ready).toBe(false);
     expect(rows[0].nextTriggerLabel).toBe("待初始");
@@ -363,7 +355,6 @@ describe("DashboardPage", () => {
 
   it("页面开着时一轮填表结束会重算表格状态，不用切走再切回来", async () => {
     m.fillRunEndedListeners.clear();
-    // 订阅的是挂载出来的仪表盘页面（组件内 onMounted 注册），它在下一次渲染时重算。
     const { mount } = await mountDashboardPage();
     const before = m.historyResolveCount;
     expect(m.fillRunEndedListeners.size).toBeGreaterThan(0);
@@ -382,7 +373,6 @@ describe("DashboardPage", () => {
     expect(page).not.toBeNull();
     const text = page!.textContent || "";
 
-    // 配置状态面板已移除，新的运行概览面板保留概览提醒
     expect(text).not.toContain("配置状态");
     expect(text).not.toContain("当前使用 table-fast");
     expect(text).not.toContain("默认预设（全局）");
@@ -410,13 +400,12 @@ describe("DashboardPage", () => {
     ).toBe(true);
     expect(vectorHealth!.querySelector(".ub-badge--neutral")).not.toBeNull();
 
-    // 常用开关与功能进阶两节常显
     expect(text).toContain("常用开关");
     expect(text).not.toContain("功能开关");
     expect(text).toContain("功能与进阶");
     expect(text).toContain("自动更新");
     expect(text).toContain("静默提示框");
-    expect(text).not.toContain("开启流式输出"); // 已移至 API 页
+    expect(text).not.toContain("开启流式输出");
 
     const visibleToggleKeys = Array.from(
       document.querySelectorAll<HTMLButtonElement>(
@@ -429,7 +418,6 @@ describe("DashboardPage", () => {
       "toastMuteEnabled",
     ]);
 
-    // 高级字段在「功能与进阶」节，不混进常用开关
     expect(
       document.querySelector('#dash-basic-toggles button[data-acu-toggle-key="plotEnabled"]'),
     ).toBeNull();
@@ -438,7 +426,6 @@ describe("DashboardPage", () => {
     ).not.toBeNull();
     expect(text).not.toContain("启用条件模板功能");
     expect(text).not.toContain("启用SQL存储");
-    // 旧存储模式 radio 不再由配置状态面板承载
     expect(text).not.toContain("决定表格数据如何持久化");
     expect(
       document.querySelector('div[role="radiogroup"][aria-label="存储模式"]'),
@@ -446,7 +433,6 @@ describe("DashboardPage", () => {
     expect(text).not.toContain("原生 JSON");
     expect(text).not.toContain("SQLite 模式 (SQL)");
 
-    // 旧设计已删除：subtitle / 刷新按钮 / API 三件套面板 / 规范填表 toggle
     expect(text).not.toContain("数据库运行态");
     expect(text).not.toContain("当前 API");
     expect(text).not.toContain("规范填表");
@@ -594,7 +580,6 @@ describe("DashboardPage", () => {
     const { pushLog } = await import("../../../src/shared/log-buffer");
     pushLog("error", ["[ACU]", "API请求失败: 500"]);
     await Promise.resolve();
-    // 挂载页面的日志卡已更新（订阅生效），其余四卡不受影响
     const text = document.querySelector("[data-ub-main]")?.textContent || "";
     expect(text).toContain("最近日志指向 API 配置或连接问题");
     expect(document.querySelectorAll(".ub-health").length).toBe(5);
@@ -666,7 +651,6 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  // 关闭飞行模式会硬删大总结表；确认针对的是弹窗时的聊天，且执行期间不能重复触发。
   it("R10A-04：飞行模式切换进行中再次触发不会重复执行", async () => {
     const { mount, dashboard, disableFlightMode } = await mountDashboardPage();
     let release!: () => void;
@@ -717,7 +701,6 @@ describe("DashboardPage", () => {
   it("功能与进阶节显示高级开关与开发者总开关，不再有存储模式开关（SQLite 固定）", async () => {
     const { mount } = await mountDashboardPage();
 
-    // 找到 segmented control 的"高级设置"按钮
 
     const text =
       document.querySelector("[data-ub-main]")?.textContent || "";
@@ -907,7 +890,6 @@ describe("DashboardPage", () => {
     pushLog("error", ["[ACU]", "API请求失败: 500 bad gateway"]);
     await Promise.resolve();
 
-    // 装配错落在独立的 logHealthItem：其余四卡正常，日志卡降级
     expect(dashboard.healthItems.value.length).toBe(4);
     expect(dashboard.logHealthItem.value.key).toBe("dashboard-log-fallback");
     const text = document.querySelector("[data-ub-main]")?.textContent || "";

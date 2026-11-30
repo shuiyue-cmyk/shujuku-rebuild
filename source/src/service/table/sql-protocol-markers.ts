@@ -1,9 +1,3 @@
-/**
- * SQL/DSL 协议标记清理。
- *
- * `<tableEdit>` 允许使用 HTML 注释包裹正文，但 SQL 字符串字面量、注释和
- * quoted identifier 中的同名文本属于用户数据，不能用全局正则删除。
- */
 export function stripHtmlCommentMarkersOutsideSqlLiterals_ACU(input: string): string {
   const text = String(input ?? '');
   let output = '';
@@ -85,8 +79,6 @@ export function stripHtmlCommentMarkersOutsideSqlLiterals_ACU(input: string): st
       continue;
     }
 
-    // SQL quoted strings/identifiers use doubled closing characters. Copy
-    // them verbatim and only leave the quote state on an unescaped terminator.
     if (state === 'bracket' && char === ']' && next === ']') {
       output += char;
       output += next;

@@ -28,13 +28,11 @@ export type FlightModeTransitionResult_ACU = {
   ok: boolean;
   reason?: 'already_enabled' | 'already_disabled' | 'chronicle_not_found' | 'too_many_visible_chronicle_rows' | 'template_unavailable' | 'big_summary_sheet_key_conflict' | 'restore_archive_missing' | 'template_scope_changed' | 'commit_failed' | 'big_summary_sheet_key_unresolved' | 'state_persist_failed';
   visibleChronicleRowCount?: number;
-  /** 提交层的原始拒绝原因，直接透传给 UI，不改写不省略。 */
   error?: string;
   blockers?: string[];
 };
 
 export interface DisableFlightModeOptions_ACU {
-  /** 用户已明确确认：停用将按 archive 恢复模板，并覆盖启用后对该会话模板的修改。 */
   confirmTemplateScopeChange?: boolean;
 }
 
@@ -95,11 +93,6 @@ function getCurrentEffectiveTemplateText_ACU(): string | null {
   return getEffectiveTemplateScope_ACU()?.templateStr || null;
 }
 
-/**
- * flightMode 与模板 scope 是同一个 scoped container 的兄弟键，而模板提交在内部
- * peek 一份 container 作为回滚快照。因此状态只能在提交成功后单独写入：反序会让
- * 提交失败的回滚还原模板、却保留 flightMode 状态，产生开关与模板不一致的脏态。
- */
 async function persistFlightModeState_ACU(next: FlightModeState_ACU): Promise<void> {
   const chat = getChatArray_ACU();
   const chatIdentity = String(currentChatFileIdentifier_ACU || '');
@@ -121,13 +114,11 @@ async function persistFlightModeState_ACU(next: FlightModeState_ACU): Promise<vo
       throw new Error('聊天已在飞行模式状态保存期间切换。');
     }
   } catch (error) {
-    // 状态写入必须与模板提交形成同一失败边界：先恢复内存容器，再尽力把回滚写回宿主。
     if (getChatArray_ACU() === chat && String(currentChatFileIdentifier_ACU || '') === chatIdentity) {
       try {
         setChatScopedConfigContainer_ACU(chat, originalContainer);
         await saveChatToHost_ACU();
       } catch (_) {
-        // 保留原始失败原因；补偿失败会在调用方的模板补偿结果中报告。
       }
     }
     throw error;
@@ -156,10 +147,6 @@ function isSameFlightModeChat_ACU(anchor: FlightModeChatAnchor_ACU): boolean {
 
 const FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU = '操作期间已切换聊天，未在当前聊天上做任何模板回滚。原聊天的模板可能已改动但飞行模式状态未保存，请回到原聊天检查后重试。';
 
-/**
- * 补偿只能作用在发起操作的那个聊天上：补偿内部按「当前聊天」解析目标，
- * 切聊天后会把原聊天的模板（可能带硬删）提交到新聊天。身份不一致直接放弃补偿。
- */
 async function compensateTemplateCommit_ACU(
   originalTemplate: Record<string, any> | null,
   options: { source: string; presetName?: string; hardDeleteMissingSheets?: boolean; anchor: FlightModeChatAnchor_ACU },
@@ -204,7 +191,6 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
     return { ok: false, reason: 'big_summary_sheet_key_conflict', visibleChronicleRowCount: check.visibleChronicleRowCount };
   }
 
-  // 目标模板：改写纪要表导出配置 + 追加大总结表。key 只是占位，协调层会按显示名重派生。
   const nextTemplate = cloneValue_ACU(template);
   const nextChronicle = findSheetByName_ACU(nextTemplate, '纪要表')!.sheet;
   const originalExportConfig = cloneValue_ACU(nextChronicle.exportConfig);
@@ -231,8 +217,6 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
     };
   }
 
-  // 协调层按显示名派生真实 key（大总结 → sheet_da_zong_jie），提交后必须重新解析。
-  // 切了聊天时 currentJsonTableData 已是新聊天的数据，找不到大总结并不代表原聊天提交有问题。
   const resolved = isSameFlightModeChat_ACU(chatAnchor)
     ? findSheetByName_ACU(currentJsonTableData_ACU, FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME_ACU)
     : null;
@@ -261,7 +245,6 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
         chronicleExportConfig: originalExportConfig,
         templateScope: effectiveScopeBeforeEnable === null ? undefined : cloneValue_ACU(effectiveScopeBeforeEnable),
         templateScopeWasAbsent: scopeBeforeEnable === null,
-        // 必须记录正式提交后的作用域文本，而不是 nextTemplate：协调层会重派 key 并规范化结构。
         enabledTemplateStr: getCurrentEffectiveTemplateText_ACU() || undefined,
       },
     });
@@ -295,8 +278,6 @@ export async function disableFlightMode_ACU(options: DisableFlightModeOptions_AC
   let restoreTemplate = parseTemplateScope_ACU(archivedScope);
   let restorePresetName = String(archivedScope?.presetName || '');
   if (!restoreTemplate) {
-    // 旧版本在启用前没有聊天级 scope 时只记录了 templateScopeWasAbsent，遗漏了实际生效的全局模板。
-    // 此时从当前启用态模板中精确移除大总结，并恢复已归档的纪要导出配置，避免用户永久无法关闭。
     const recovered = recoverRestoreTemplateFromEnabledScope_ACU(currentState);
     restoreTemplate = recovered?.template || null;
     restorePresetName = recovered?.presetName || '';
@@ -318,8 +299,6 @@ export async function disableFlightMode_ACU(options: DisableFlightModeOptions_AC
 
   const bigSummaryKey = currentState.bigSummarySheetKey;
   const chatAnchor = captureFlightModeChatAnchor_ACU();
-  // 大总结内容只是被隐藏纪要行的摘要。停用会把那些纪要行全部恢复可见，摘要随即失去意义，
-  // 因此这里显式硬删而非隐藏保留；hardDeleteMissingSheets 必须与破坏性确认成对出现。
   const committed: any = await applyChatTemplateSnapshotWithReconciliation_ACU(restoreTemplate, {
     source: 'flight_mode_disable',
     presetName: restorePresetName,

@@ -1,7 +1,3 @@
-/**
- * tests/data/sqlite/sqlite-engine.test.ts
- * SqliteEngine 单元测试 — 使用真实 sql.js 实例
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 vi.mock('../../../src/shared/utils', () => ({
@@ -26,9 +22,6 @@ describe('SqliteEngine', () => {
     engine.dispose();
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 初始化与生命周期
-  // ═══════════════════════════════════════════════════════════════
   describe('初始化与生命周期', () => {
 
     it('未初始化时调用 query 抛出错误', () => {
@@ -37,9 +30,6 @@ describe('SqliteEngine', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // query
-  // ═══════════════════════════════════════════════════════════════
   describe('query', () => {
     it('readOnly：拒绝多语句与写语句，结束后恢复可写', () => {
       engine.run('CREATE TABLE test (id INTEGER);');
@@ -56,28 +46,22 @@ describe('SqliteEngine', () => {
       const sql = 'SELEC sensitive_default_log FROM nonexistent;';
       expect(() => engine.query(sql)).toThrow();
 
-      // 底层只 throw：同一次失败不在引擎层刷 ERROR，避免与顶层重复。
       expect(logError_ACU).not.toHaveBeenCalled();
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // runBatch
-  // ═══════════════════════════════════════════════════════════════
   describe('runBatch', () => {
 
     it('中间语句失败时 ROLLBACK 整个事务', () => {
       engine.run('CREATE TABLE test (id INTEGER PRIMARY KEY, name TEXT);');
       engine.run("INSERT INTO test VALUES (1, '张三');");
 
-      // 第二条 INSERT 会因为主键冲突失败
       expect(() => engine.runBatch([
         "INSERT INTO test VALUES (2, '李四');",
-        "INSERT INTO test VALUES (1, '重复');",  // 主键冲突
+        "INSERT INTO test VALUES (1, '重复');",
         "INSERT INTO test VALUES (3, '王五');",
       ])).toThrow('第 2 条语句失败');
 
-      // 事务回滚，只有最初的张三
       const query = engine.query('SELECT COUNT(*) FROM test;');
       expect(query.values[0][0]).toBe(1);
     });
@@ -126,9 +110,6 @@ describe('SqliteEngine', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // getAllTableNames
-  // ═══════════════════════════════════════════════════════════════
   describe('getAllTableNames', () => {
     it('包含 _acu_ 前缀的系统表', () => {
       engine.run('CREATE TABLE user_table (id INTEGER);');
@@ -139,9 +120,6 @@ describe('SqliteEngine', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // getTableInfo
-  // ═══════════════════════════════════════════════════════════════
   describe('getTableInfo', () => {
 
     it('非法表名抛出错误', () => {
@@ -149,9 +127,6 @@ describe('SqliteEngine', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // getTableDDL
-  // ═══════════════════════════════════════════════════════════════
   describe('getTableDDL', () => {
 
     it('非法表名抛出错误', () => {
@@ -159,9 +134,6 @@ describe('SqliteEngine', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // exportBinary / loadFromBinary
-  // ═══════════════════════════════════════════════════════════════
   describe('exportBinary / loadFromBinary', () => {
     it('导出并恢复数据库', async () => {
       engine.run('CREATE TABLE test (id INTEGER, name TEXT);');
@@ -171,7 +143,6 @@ describe('SqliteEngine', () => {
       expect(binary).toBeInstanceOf(Uint8Array);
       expect(binary.length).toBeGreaterThan(0);
 
-      // 恢复到新引擎
       const engine2 = new SqliteEngine();
       await engine2.loadFromBinary(binary);
       const result = engine2.query('SELECT * FROM test;');
@@ -179,7 +150,6 @@ describe('SqliteEngine', () => {
       engine2.dispose();
     });
 
-    // 坏数据恢复失败时旧库不能先被丢掉。
     it('R1-07：二进制数据损坏时 loadFromBinary 抛错且原库保持可用', async () => {
       engine.run('CREATE TABLE keep_me (id INTEGER);');
       engine.run('INSERT INTO keep_me VALUES (7);');

@@ -1,7 +1,3 @@
-/**
- * tests/shared/template-preset-utils.test.ts
- * 模板预设纯工具函数 单元测试
- */
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   normalizeTemplatePresetSelectionValue_ACU,
@@ -55,7 +51,6 @@ describe('deriveTemplatePresetNameForImport_ACU', () => {
   });
 });
 
-// ═══ getCurrentCharacterCardName_ACU ═══
 describe('getCurrentCharacterCardName_ACU', () => {
   it('有 SillyTavern context 时返回 name2', () => {
     (globalThis as any).window = {

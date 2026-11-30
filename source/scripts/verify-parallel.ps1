@@ -1,7 +1,3 @@
-# scripts/verify-parallel.ps1 — 三线并行验证链：tsc + 全量 vitest(8 并行) + build
-# 用法（workdir=source）：powershell -File scripts\verify-parallel.ps1
-# 单项耗时上限 ≈ max(tsc, vitest)；串行需 ~12 分钟，并行实测 ~2 分钟（6907 用例 8 worker 稳定）。
-# 环境变量 ACU_VITEST_WORKERS 可临时调整 vitest 并行度（回退单线程=设 1）。
 param([switch]$SkipTests)
 $ErrorActionPreference = 'Continue'
 Set-Location (Join-Path $PSScriptRoot '..')

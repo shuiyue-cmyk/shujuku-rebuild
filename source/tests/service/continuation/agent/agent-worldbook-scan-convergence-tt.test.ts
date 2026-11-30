@@ -1,11 +1,3 @@
-/**
- * TT 移植上游 ce867f86-B：$WORLDBOOK_HITS 的触发扫描文本收敛。
- *
- * buildAgentWorldbookScanText_ACU 从「初始要求 + 本轮目标 + 未结算正文 + 尾楼」改为
- * 「仅最近一个用户楼 + 最近一个 AI 楼」。扫描文本变短是收敛不是放宽：T11 级联触发、
- * excludeRecursion/preventRecursion 语义与命中清单口径保持不变；命中只给目录行提示，
- * 注入面不因收敛放大（read-gate 不因此放宽）。
- */
 import { describe, expect, it } from 'vitest';
 import {
   buildAgentWorldbookScanText_ACU,
@@ -83,7 +75,6 @@ describe('世界书命中扫描收敛（ce867f86-B）', () => {
     expect(hits).toContain('靠最近用户楼命中');
     expect(hits).toContain('级联命中');
     expect(hits).not.toContain('靠初始要求命中');
-    // 命中清单仍只给目录行提示（标题/地址），不注入条目全文——注入面不因收敛放大。
     expect(hits).not.toContain('正文含 CASCADE_FROM_2 标记');
     expect(hits).toContain('$WORLDBOOK:B:2');
   });

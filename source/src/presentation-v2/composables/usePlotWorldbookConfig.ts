@@ -1,11 +1,3 @@
-/**
- * usePlotWorldbookConfig — 剧情推进世界书配置（D23.1）
- *
- * settings_ACU.plotSettings.plotWorldbookConfig 形如：
- *   { source: 'character'|'manual', manualSelection: string[], enabledEntries: {...} }
- *
- * 手动模式支持多本世界书，按 manualSelection 的数组顺序持久化。
- */
 import { computed, ref } from 'vue';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
@@ -45,7 +37,6 @@ function normalizeSelection(names: unknown): string[] {
 }
 
 export function usePlotWorldbookConfig() {
-  // 用 ref 复制响应式快照（settings_ACU 不是 Vue reactive）
   const source = ref<PlotWorldbookSource>('character');
   const manualSelection = ref<string[]>([]);
   const manualBook = computed<string>(() => manualSelection.value[0] || '');

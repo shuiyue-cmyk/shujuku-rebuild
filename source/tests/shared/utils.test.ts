@@ -1,10 +1,5 @@
-/**
- * tests/shared/utils.test.ts
- * 通用工具函数 单元测试
- */
 import { describe, it, expect, vi } from 'vitest';
 
-// mock defaults-json.js（TABLE_TEMPLATE_ACU）
 vi.mock('../../src/shared/defaults-json.js', () => ({
   TABLE_TEMPLATE_ACU: JSON.stringify({
     sheet_0: {
@@ -14,14 +9,12 @@ vi.mock('../../src/shared/defaults-json.js', () => ({
   }),
 }));
 
-// mock constants
 vi.mock('../../src/shared/constants', () => ({
   DEBUG_MODE_ACU: false,
   SCRIPT_ID_PREFIX_ACU: 'ACU',
   TABLE_ORDER_FIELD_ACU: '_acu_order_',
 }));
 
-// mock json-helpers
 vi.mock('../../src/shared/json-helpers', () => ({
   safeJsonParse_ACU: (str: string, fallback: any = null) => {
     try { return JSON.parse(str); } catch { return fallback; }
@@ -57,9 +50,6 @@ import {
   subscribe,
 } from '../../src/shared/log-buffer';
 
-// ═══════════════════════════════════════════════════════════════
-// cleanChatName_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('cleanChatName_ACU', () => {
 
   it('Windows 路径', () => {
@@ -71,9 +61,6 @@ describe('cleanChatName_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// deepMerge_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('deepMerge_ACU', () => {
 
   it('数组不合并，直接覆盖', () => {
@@ -88,9 +75,6 @@ describe('deepMerge_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// escapeRegExp_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('escapeRegExp_ACU', () => {
   it('转义正则特殊字符', () => {
     expect(escapeRegExp_ACU('a.b*c?d')).toBe('a\\.b\\*c\\?d');
@@ -99,9 +83,7 @@ describe('escapeRegExp_ACU', () => {
   it('转义所有特殊字符', () => {
     const special = '.*+?^${}()|[]\\';
     const escaped = escapeRegExp_ACU(special);
-    // 每个特殊字符前都应该有反斜杠
     expect(escaped).not.toBe(special);
-    // 转义后的字符串可以安全用于 RegExp
     expect(() => new RegExp(escaped)).not.toThrow();
   });
 
@@ -110,9 +92,6 @@ describe('escapeRegExp_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// hashUserInput_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('hashUserInput_ACU', () => {
   it('相同输入产生相同哈希', () => {
     expect(hashUserInput_ACU('hello')).toBe(hashUserInput_ACU('hello'));
@@ -130,16 +109,10 @@ describe('hashUserInput_ACU', () => {
     expect(hashUserInput_ACU('a\r\nb')).toBe(hashUserInput_ACU('a\nb'));
   });
 
-  // T0b 依赖：preflight 的 indexId 占位 13 = 'snap_'(5) + 本函数输出上界(8)。
-  // 本函数末轮不再 `^=` 截回 32 位，返回值可能为负，toString(36) 会带 `-` 号，
-  // 因此上界是 8 而不是 7。若此不变量被破坏（输出更长），
-  // preflightVectorIndexSnapshotPath_ACU 的占位将不再是上界，
-  // 临界 scope 会通过 preflight 后在 persist 抛错（先烧 embedding 再失败）。
   it('输出长度不超过 8 字符（含负号），保证 V2 路径 preflight 占位为真实上界', () => {
     let maxLength = 0;
     let longestSample = '';
     for (let index = 0; index < 20000; index += 1) {
-      // 覆盖真实 indexId 输入形状：chatKey\nisolationKey\nsourceTableKey\nrevision
       const hash = hashUserInput_ACU(`chat-${index}-中文名字\niso-${index % 7}\nsheet_summary\n${(index % 50) + 1}`);
       if (hash.length > maxLength) {
         maxLength = hash.length;
@@ -153,27 +126,18 @@ describe('hashUserInput_ACU', () => {
 
 });
 
-// ═══════════════════════════════════════════════════════════════
-// normalizeNonNegativeInteger_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('normalizeNonNegativeInteger_ACU', () => {
   it('正整数原样返回', () => {
     expect(normalizeNonNegativeInteger_ACU(5)).toBe(5);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// normalizePositiveInteger_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('normalizePositiveInteger_ACU', () => {
   it('正整数原样返回', () => {
     expect(normalizePositiveInteger_ACU(5)).toBe(5);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// normalizeExcludeRules_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('normalizeExcludeRules_ACU', () => {
 
   it('空数组回退到旧标签', () => {
@@ -188,9 +152,6 @@ describe('normalizeExcludeRules_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// stripSeedRowsFromTemplate_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('stripSeedRowsFromTemplate_ACU', () => {
   it('保留表头行，移除数据行', () => {
     const template = {
@@ -204,9 +165,6 @@ describe('stripSeedRowsFromTemplate_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// cloneScopedConfigData_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('cloneScopedConfigData_ACU', () => {
   it('深拷贝对象', () => {
     const obj = { a: { b: 1 } };
@@ -223,9 +181,6 @@ describe('cloneScopedConfigData_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// isEntryBlocked_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('isEntryBlocked_ACU', () => {
   it('包含"规则"关键词返回 true', () => {
     expect(isEntryBlocked_ACU({ comment: '系统规则' })).toBe(true);
@@ -249,9 +204,6 @@ describe('isEntryBlocked_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// applySheetOrderNumbers_ACU / ensureSheetOrderNumbers_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('applySheetOrderNumbers_ACU', () => {
   it('按顺序赋值 order 编号', () => {
     const data: any = {
@@ -284,9 +236,6 @@ describe('ensureSheetOrderNumbers_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// logDebug_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('logDebug_ACU', () => {
   it('DEBUG_MODE_ACU 为 false 时不调用 console.log', () => {
     const spy = vi.spyOn(console, 'log');
@@ -296,9 +245,6 @@ describe('logDebug_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// logWarn_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('logWarn_ACU', () => {
   it('默认关闭时不调用 console.warn、不写缓冲且不通知订阅者', () => {
     resetLogBufferForTesting();
@@ -332,9 +278,6 @@ describe('logWarn_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// logError_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('logError_ACU', () => {
   it('Warn 关闭时仍调用 console.error、写缓冲并通知订阅者', () => {
     resetLogBufferForTesting();
@@ -354,9 +297,6 @@ describe('logError_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// normalizeExtractRules_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('normalizeExtractRules_ACU', () => {
   it('传入字符串数组时按 | 分割', () => {
     const rules = ['<plot>|</plot>'];
@@ -365,14 +305,11 @@ describe('normalizeExtractRules_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseTableTemplateJson_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('parseTableTemplateJson_ACU', () => {
   it('stripSeedRows=true 时种子行被移除，只保留表头', () => {
     const result = parseTableTemplateJson_ACU({ stripSeedRows: true });
     expect(result).not.toBeNull();
-    expect(result.sheet_0.content.length).toBe(1); // 只有表头行
+    expect(result.sheet_0.content.length).toBe(1);
     expect(result.sheet_0.content[0]).toEqual(['row_id', '列A']);
   });
   it('字符串值中的 URL 和注释标记不会被模板解析截断', () => {

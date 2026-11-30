@@ -5,7 +5,7 @@
       <template v-else-if="!usage">查询中…</template>
       <template v-else>OpenCode Go 订阅已用的比例，每轮填表结束后刷新。</template>
     </template>
-    <!-- 上一行并排 5 小时 / 本周，下一行通栏本月总额度 -->
+
     <div v-if="usage" class="ub-go-usage">
       <div
         v-for="item in meters"
@@ -36,10 +36,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * OpenCode Go 用量：端点是 Go 且填了密钥时显示 5 小时 / 本周 / 本月三个周期。
- * 地址或密钥改动后停手片刻再查（逐字输入密钥不连发请求）；一轮填表结束时刷新一次。
- */
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   fetchOpencodeGoUsage_ACU,
@@ -62,14 +58,12 @@ const meters: Array<{ key: keyof OpencodeGoUsage_ACU; label: string; wide?: bool
 const usage = ref<OpencodeGoUsage_ACU | null>(null);
 const error = ref('');
 
-/** 查询对象（用量地址 + 密钥）；非 Go 端点或没填密钥时为空，不显示也不查。 */
 const queryKey = computed(() => {
   const usageUrl = opencodeGoUsageUrl_ACU(props.url.trim());
   const key = props.apiKey.trim();
   return usageUrl && key ? `${usageUrl}\n${key}` : '';
 });
 
-// 每次发起查询换一代：迟到的旧结果（旧密钥、已卸载）不再落到界面上
 let generation = 0;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -118,7 +112,6 @@ function formatResetAt(ms: number): string {
   );
   if (dayDiff === 0) return `今天 ${hm}`;
   if (dayDiff === 1) return `明天 ${hm}`;
-  // 短格式：手机宽度下半宽一格也放得下「已限流，11/16 08:00 重置」
   return `${at.getMonth() + 1}/${at.getDate()} ${hm}`;
 }
 </script>

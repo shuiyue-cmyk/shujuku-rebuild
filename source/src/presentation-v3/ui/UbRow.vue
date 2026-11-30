@@ -15,10 +15,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * 设置行：左侧标题＋说明，右侧控件；stack 时控件换到下方占满整行（长输入框、多行文本）。
- * flagged 用于"需要用户再确认一次"的高亮（如 API 预设被别处修改后的防呆提示）。
- */
 withDefaults(defineProps<{
   label?: string;
   hint?: string;
@@ -79,7 +75,6 @@ withDefaults(defineProps<{
   align-items: center;
   justify-content: flex-end;
   gap: var(--ub-s2);
-  /* 控件区不随长说明按比例收缩（否则说明越长按钮越窄、只剩图标）；宽度上限交给 max-width */
   flex: 0 0 auto;
   min-width: 0;
   max-width: 62%;

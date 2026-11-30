@@ -19,7 +19,6 @@ interface OpenVisualizerSurfaceOptions {
 
 interface AutoCardUpdaterV2Api {
   open: () => Promise<boolean>;
-  /** 第三方前端（如 st-yuzi-phone）探测的打开别名，语义同 open */
   openApp: () => Promise<boolean>;
   openShell: () => Promise<boolean>;
   openVisualizer: () => Promise<boolean>;
@@ -47,8 +46,6 @@ export async function openVisualizerSurface_ACU(
     const previousPageId = existingPinia
       ? useRouterStore(existingPinia).activePageId
       : null;
-    // 面板开着时进入编辑器会卸载当前页，页内未保存修改要先过守卫。
-    // 新版界面内的入口（v2-shell）在切预设等前置动作之前自行检查，这里只拦外部调用。
     const visualizerAlreadyActive = existingPinia ? useVisualizerStore(existingPinia).isActive : false;
     if (
       (options.source ?? 'external-api') === 'external-api'
@@ -81,17 +78,9 @@ export async function openVisualizerSurface_ACU(
 export async function requestVisualizerExternalRefresh_ACU(): Promise<void> {
   const pinia = getAcuV2PiniaForBridge();
   if (!pinia) return;
-  // 带上当前数据源 revision：store 据此把同一轮的重复请求合并成一次重载，
-  // 并在数据源没变时直接跳过（省掉整表重载与两次全库克隆）。
   useVisualizerStore(pinia).requestExternalRefresh(readVisualizerSourceRevision_ACU());
 }
 
-/**
- * 返回 V2 可视化表面当前是否处于激活（打开）状态。
- * 供 presentation 层在数据合并后决定是否需要刷新可视化编辑器，
- * 避免面板未打开时仍触发 200ms 延迟刷新与 800ms 前端读取等待。
- * 无 pinia（应用未挂载）时视为未激活。
- */
 export function isVisualizerSurfaceActive_ACU(): boolean {
   const pinia = getAcuV2PiniaForBridge();
   if (!pinia) return false;

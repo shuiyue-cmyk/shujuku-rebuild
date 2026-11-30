@@ -18,10 +18,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * 页面分节：标题在卡片外，卡片里放设置行（UbRow）或自由内容（padded）。
- * bare 时不画卡片底色，用于本身就是卡片列表的内容。
- */
 withDefaults(defineProps<{
   id?: string;
   title?: string;

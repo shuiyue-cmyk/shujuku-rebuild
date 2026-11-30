@@ -1,6 +1,3 @@
-/**
- * 背包物品表 — 默认表定义
- */
 export const inventorySheet = {
   uid: "sheet_in05z9vz",
   name: "背包物品表",

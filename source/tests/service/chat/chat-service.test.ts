@@ -1,7 +1,3 @@
-/**
- * tests/service/chat/chat-service.test.ts
- * 聊天数据服务 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings, mockCurrentJsonTableData, mockGetChatArray, mockSaveChatToHost, mockSaveChatToHostStrict, mockSetChatMessages, mockEmitMessageUpdated, mockLogDebug, mockGetCurrentIsolationKey, mockGetLastOptimizationBase, mockSetLastOptimizationBase, mockSanitizeSheet, mockPersistTablesToChatMessage, mockRunTableUpdateCommit, mockRunTableWriteTransaction, mockLoadTableStateFromFramesV2, mockLoadTableStateFromFramesV2Detailed, mockCollectScheduleSummaryFromFramesV2, mockDeleteSummaryVectorIndexExternal, mockCleanupUnreachable, mockDeriveSheetLifecycleFromFramesV2, mockFoldVectorMirror, mockFinalizeFoldedVectorMirror } = vi.hoisted(() => ({
@@ -75,8 +71,6 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentJsonTableData_ACU: mockCurrentJsonTableData,
   currentChatFileIdentifier_ACU: 'chat-test',
   getCurrentIsolationKey_ACU: mockGetCurrentIsolationKey,
-  // purgeCurrentChatDatabaseState_ACU 经 clearTableRuntimeWithoutReload_ACU 依赖这些 setter；
-  // 不补则真实 purge 在单测基建下无法运行。
   _set_currentJsonTableData_ACU: vi.fn(),
   _set_independentTableStates_ACU: vi.fn(),
   disposeStorageProvider: vi.fn(),
@@ -249,7 +243,6 @@ describe('clearAllAiTableDataForCheckpointRestore_ACU', () => {
   });
 });
 
-// ═══ replaceChatMessage_ACU ═══
 describe('replaceChatMessage_ACU', () => {
 
   it('消息不存在返回 false', async () => {
@@ -258,7 +251,6 @@ describe('replaceChatMessage_ACU', () => {
     expect(result).toBe(false);
   });
 
-  // 写回前核对优化开始时的楼层身份；滑动/删楼/切聊天后不得按下标写到别的正文上。
   it('R9-01：带 expected 时楼层正文已变（滑动）则拒绝写回', async () => {
     const { captureChatMessageWriteTarget_ACU } = await import('../../../src/service/chat/chat-message-write-target');
     const chat = [{ is_user: false, mes: '旧 swipe', message_id: 'msg1', extra: {} }];
@@ -296,8 +288,6 @@ describe('replaceChatMessage_ACU', () => {
     expect(await replaceChatMessage_ACU(0, 'A 的优化版', { expected })).toBe(true);
   });
 
-  // MVU「额外模型解析」在替换途中把变量块追加到本楼末尾（重读最新正文 + '\n\n' + 块）。
-  // 这不是滑动/删楼：替换结果写回原文部分，追加的尾巴原样保留，不再整轮作废。
   it('优化期间本楼只是被追加了尾巴（MVU 变量块）时，写回优化结果并保留尾巴', async () => {
     const { captureChatMessageWriteTarget_ACU } = await import('../../../src/service/chat/chat-message-write-target');
     const chat = [{ is_user: false, mes: '她推开门。\n', message_id: 'msg1', swipe_id: 0, extra: {} }];
@@ -412,7 +402,6 @@ describe('replaceChatMessage_ACU', () => {
   });
 });
 
-// ═══ getOriginalContent_ACU ═══
 describe('getOriginalContent_ACU', () => {
 
   it('缓存楼号相同但 message_id 已换楼时不得取外来原文（删楼位移）', () => {
@@ -425,8 +414,6 @@ describe('getOriginalContent_ACU', () => {
       { is_user: true },
       { is_user: false, message_id: 'msgB', extra: { _acu_original_content: 'B 楼自己的原文' } },
     ]);
-    // 宿主 MESSAGE_DELETED 在 splice 之后才派发且不携带被删标识：删楼后楼号整体位移，
-    // 继续按楼号命中＝把别楼正文当本楼原文，并被永久钉进该楼 extra。
     expect(getOriginalContent_ACU(1)).toBe('B 楼自己的原文');
   });
 
@@ -444,7 +431,6 @@ describe('getOriginalContent_ACU', () => {
   });
 });
 
-// ═══ purgeOldLayerData_ACU ═══
 describe('purgeOldLayerData_ACU', () => {
   it('清理超出保留层数的旧数据', async () => {
     mockSettings.retainRecentLayers = 2;
@@ -589,7 +575,6 @@ describe('purgeOldLayerData_ACU', () => {
 
       expect(chat).toEqual(chatBBefore);
       expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
-      // 旧聊天的消息对象也回到原样（失败回滚按消息对象恢复，不按楼号）
       expect(chatA[23].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
     });
 
@@ -597,7 +582,6 @@ describe('purgeOldLayerData_ACU', () => {
       mockSettings.retainRecentLayers = 2;
       const chat = buildV2Chat(25, 'A');
       const chatB = buildV2Chat(26, 'B');
-      // 新聊天边界之后也有一个 full：若按旧楼号降级，它会被改掉
       chatB[24].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint = { kind: 'full', createdAt: 2, reason: 'compaction', data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', 'B']] } } };
       const chatBBefore = structuredClone(chatB);
       mockGetChatArray.mockReturnValue(chat);
@@ -894,7 +878,6 @@ describe('purgeOldLayerData_ACU', () => {
   });
 });
 
-// ═══ ensureV2BoundaryCheckpointForRetainedBuffer_ACU ═══
 describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
   it('手动入口在最新保留 AI 窗口首个 AI 楼层写入 full boundary checkpoint，且不删除旧楼层数据', async () => {
     mockSettings.retainRecentLayers = 2;
@@ -1945,7 +1928,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
 
   it('无隐藏表时边界 frame 不含 perSheetCheckpoints 字段', async () => {
     mockSettings.retainRecentLayers = 2;
-    // 默认 mockDeriveSheetLifecycleFromFramesV2 返回空 lifecycle（无隐藏表）。
     const chat = Array.from({ length: 25 }, (_, index) => ({
       is_user: false,
       TavernDB_ACU_IsolatedData: {
@@ -2042,7 +2024,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     const result = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'manual_refill', save: true });
 
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 23 }));
-    // anchor 前唯一 full 被无损降级为 data_replace fallback，同帧不再保留 full checkpoint。
     const formerRoot = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(formerRoot.checkpoint).toBeUndefined();
     expect(formerRoot.logEntries[0]).toEqual(expect.objectContaining({
@@ -2054,13 +2035,9 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
         reason: 'checkpoint_fallback',
       }],
     }));
-    // 指纹一致：降级 entry 的 data 与降级前 checkpoint.data 指纹完全相同，证明无损。
     expect(getTableDataFingerprint_ACU(formerRoot.logEntries[0].operations[0].data))
       .toBe(getTableDataFingerprint_ACU(preAnchorData));
-    // 导入声明的覆盖楼层必须随降级一起保留：丢了它前沿会退回该 entry 楼层，
-    // 「已追平」的误报会在下一次边界轮转后复现（上游 issue #18 第五条）。
     expect(formerRoot.logEntries[0].restoreUpToAiFloor).toBe(2);
-    // 单根不变量：降级后全局只剩 anchor 的 compaction full。
     expect(chat[23].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(expect.objectContaining({
       kind: 'full',
       reason: 'compaction',
@@ -2097,15 +2074,11 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     const formerRoot = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(formerRoot.checkpoint).toBeUndefined();
     expect(formerRoot.logEntries[0].operations[0]).toMatchObject({ kind: 'data_replace', reason: 'checkpoint_fallback' });
-    // 降级前后全链数据指纹一致：
-    // - 降级前：pre-anchor full 的 checkpoint.data（before[0]）
-    // - 降级后：同楼层 data_replace fallback entry 的 data（chat[0]）
     const beforeFingerprint = getTableDataFingerprint_ACU(before[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data);
     const afterFingerprint = getTableDataFingerprint_ACU(formerRoot.logEntries[0].operations[0].data);
     expect(afterFingerprint).toBe(beforeFingerprint);
   });
 
-  // ═══ S3-2 periodic full checkpoint 前滚 ═══
 
   const createPeriodicFrame = (withInitRoot: boolean) => ({
     is_user: false,
@@ -2136,19 +2109,16 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     expect(shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU()).toBe(true);
     const result = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
 
-    // 锚点 = 倒数第 21 个 AI 楼层（尾部缓冲 20 层）：45 层全 AI → index 24。
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 24 }));
     expect(chat[24].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(expect.objectContaining({
       kind: 'full',
       reason: 'periodic',
       compactionProvenance: { version: 1, triggeredAtAiCount: 45, retainCount: 0, bufferLayers: 20 },
     }));
-    // 旧 init 根被无损降级为 data_replace fallback entry，单根不变量保持。
     const formerRoot = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(formerRoot.checkpoint).toBeUndefined();
     expect(formerRoot.logEntries[0].operations[0]).toMatchObject({ kind: 'data_replace', reason: 'checkpoint_fallback' });
     expect(assertSingleActiveFullCheckpointV2_ACU(chat, '', 'test:s3-2')).toBeNull();
-    // periodic 只前滚基线，不清除任何楼层。
     expect(chat).toHaveLength(45);
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
   });
@@ -2164,7 +2134,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(expect.objectContaining({ kind: 'full', reason: 'init' }));
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
 
-    // 无任何 V2 帧：没有可前滚的根，不触发。
     mockGetChatArray.mockReturnValue(Array.from({ length: 60 }, () => ({ is_user: false })));
     expect(shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU()).toBe(false);
   });
@@ -2177,11 +2146,9 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     const first = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
     expect(first).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 24 }));
 
-    // 新根在第 25 个 AI 楼层；到 64 层时距离 39 < 40，不触发。
     while (chat.length < 64) chat.push(createPeriodicFrame(false));
     expect(shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU()).toBe(false);
 
-    // 65 层时距离 40，再次前滚到倒数第 21 层（index 44），上一个 periodic 根被降级。
     chat.push(createPeriodicFrame(false));
     expect(shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU()).toBe(true);
     const second = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
@@ -2216,7 +2183,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
       indeterminateSheetKeys: [],
       neverSeenSheetKeys: [],
     } as any);
-    // 90 条消息交替 user/AI：AI 楼层位于奇数 index，共 45 层；根在首个 AI 楼层（index 1）。
     const chat = Array.from({ length: 90 }, (_, index) => (
       index % 2 === 0
         ? { is_user: true }
@@ -2226,7 +2192,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
 
     const result = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
 
-    // 锚点 = 第 25 个 AI 楼层 = chat index 49。
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 49 }));
     const boundaryFrame = chat[49].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(boundaryFrame.checkpoint).toEqual(expect.objectContaining({ kind: 'full', reason: 'periodic' }));
@@ -2254,9 +2219,7 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     }));
   });
 
-  // 遗留字符串形态的隔离数据。
 
-  /** 25 个 AI 楼：#0 带 init full；#23（锚点）是旧时代遗留的字符串形态容器（只有 tagA 槽）。 */
   function buildStringContainerBoundaryChat() {
     return Array.from({ length: 25 }, (_, index) => {
       if (index === 23) {
@@ -2305,10 +2268,8 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
 
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 23 }));
     const container = chat[23].TavernDB_ACU_IsolatedData;
-    // 修复前：字符串容器被整体置 {}，tagA 槽（该楼其它标签的全部数据）被静默删除并落盘。
     expect(typeof container).toBe('object');
     expect(container.tagA.independentData.sheet_9.name).toBe('旧标签表');
-    // 当前隔离键照常拿到边界 full checkpoint
     expect(container[''].storageFrame.checkpoint).toEqual(expect.objectContaining({
       kind: 'full',
       reason: 'compaction',
@@ -2320,7 +2281,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     mockSettings.retainRecentLayers = 2;
     const chat = buildStringContainerBoundaryChat();
     mockGetChatArray.mockReturnValue(chat);
-    // 首次 replay 报「需要收敛」→ 走候选克隆验证分支；候选的严格回放落回默认收敛结果（指纹一致）。
     mockLoadTableStateFromFramesV2Detailed.mockResolvedValueOnce({
       baseKind: 'full_checkpoint',
       data: { sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '剑']] } },
@@ -2330,18 +2290,15 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     const result = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'manual_refill', save: true });
 
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 23 }));
-    // 候选验证收到的是 structuredClone 的聊天（非 live 引用），从中取候选锚点楼
     const candidateCall = mockLoadTableStateFromFramesV2Detailed.mock.calls
       .find(call => Array.isArray(call[0]) && call[0] !== chat && call[0][23]);
     expect(candidateCall).toBeDefined();
     const candidateContainer = candidateCall![0][23].TavernDB_ACU_IsolatedData;
     expect(typeof candidateContainer).toBe('object');
-    // 修复前：字符串被裸展开成 {0:'{',1:'"',…} 字符下标垃圾键；规范化后不得有任何数字键
     expect(Object.keys(candidateContainer).filter(key => /^\d+$/.test(key))).toEqual([]);
     expect(candidateContainer.tagA.independentData.sheet_9.name).toBe('旧标签表');
     expect(candidateContainer['']._acu_storage_version).toBe(2);
     expect(candidateContainer[''].storageFrame.version).toBe(2);
-    // live 回写走同一规范化口径
     expect(chat[23].TavernDB_ACU_IsolatedData.tagA.independentData.sheet_9.name).toBe('旧标签表');
     expect(chat[23].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(expect.objectContaining({
       kind: 'full',
@@ -2353,7 +2310,6 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
 
 
 
-// ═══ deleteLocalDataInChatCore_ACU ═══
 describe('deleteLocalDataInChatCore_ACU', () => {
   it('mode=all 删除所有数据', async () => {
     const chat = [
@@ -2417,7 +2373,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
     const count = await deleteLocalDataInChatCore_ACU('all');
 
 
-    // 删光后回到「从未填表」状态：不再写回锚点 frame、不再保留空边界 frame。
     expect(count).toBe(2);
     expect(chat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
     expect(chat[2].TavernDB_ACU_IsolatedData).toBeUndefined();
@@ -2427,9 +2382,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
 
 
   it('全范围清空后不残留旧 DDL/隐藏列：V2 frame 整体清除，会话回到 pristine', async () => {
-    // 阶段 4 语义：删光数据后必须回到「从未填表」状态。旧实现会保留 header-only
-    // init 锚点（含 sourceData 里的旧 DDL 与 hiddenPhysicalColumns），使存储策略仍判 v2，
-    // 导致后续切模板走继承路径并读取残留 guide，这正是「删光数据后切模板报错」的成因。
     const initialSheet = {
       uid: 'sheet_dCudvUnH',
       name: '全局数据表',
@@ -2464,10 +2416,8 @@ describe('deleteLocalDataInChatCore_ACU', () => {
 
     await deleteLocalDataInChatCore_ACU('all');
 
-    // 不再写回锚点 frame：旧 DDL 与隐藏列随数据一并清除。
     expect(chat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
     expect(chat[2].TavernDB_ACU_IsolatedData).toBeUndefined();
-    // 存储策略不再因残留 V2 痕迹而判 v2。
     expect(resolveTableStorageStrategy_ACU(chat, '')!.mode).toBe('empty');
   });
 
@@ -2522,8 +2472,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
 
     const result = await ensureManualCatchUpAnchorBeforeTarget_ACU(0, '');
 
-    // 含真实行数据的正式 full checkpoint 不能前移（bounded replay 语义会被污染），
-    // 必须走 provisional bridge：不动原根、零写入。
     expect(result).toEqual({ status: 'provisional_bridge_required', checkpointMessageIndex: 1 });
     expect(chat).toEqual(before);
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
@@ -2671,7 +2619,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
     mockGetChatArray.mockReturnValue(chat);
     const count = await deleteLocalDataInChatCore_ACU('all');
     expect(count).toBeGreaterThan(0);
-    // 旧版表头清单与 AI 楼层无关，不会被按楼层删除覆盖到，必须显式清理。
     expect(chat[0].TavernDB_ACU_TableHeaderGuide).toBeUndefined();
   });
 
@@ -2699,7 +2646,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
     ];
     mockGetChatArray.mockReturnValue(chat);
     await deleteLocalDataInChatCore_ACU('all', 1, 2);
-    // 局部删除不得误删仍被范围外楼层依赖的兼容指导数据。
     expect(chat[0].TavernDB_ACU_TableHeaderGuide).toBe(guide);
   });
 
@@ -2714,7 +2660,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
       '_acu_local_template_base_state_seeded',
       'TavernDB_ACU_IsolatedData',
     ]);
-    // ModifiedKeys/UpdateGroupKeys 是更新追踪元数据，非数据本体，刻意不置 modified；此处只断言数据字段差集。
     const dataFields = new Set(MESSAGE_TABLE_FIELDS_ACU.filter(field => !['TavernDB_ACU_ModifiedKeys', 'TavernDB_ACU_UpdateGroupKeys'].includes(field)));
     const missing = [...dataFields].filter(field => !handled.has(field));
     expect(missing).toEqual([]);
@@ -2768,7 +2713,6 @@ describe('deleteLocalDataInChatCore_ACU', () => {
   });
 
 
-// ═══ deleteLocalDataWithScope_ACU（范围感知分派） ═══
 describe('deleteLocalDataWithScope_ACU', () => {
   it('S1 all + (null, null) 全范围留空 → purge 分支（真实 purge 清空 chat）', async () => {
     const chat: any[] = [
@@ -2825,7 +2769,6 @@ describe('deleteLocalDataWithScope_ACU', () => {
       expect(outcome.deletedCount).toBe(2);
     }
     expect(mockRunTableWriteTransaction).toHaveBeenCalled();
-    // 第 3 层不在范围内，数据保留
     expect(chat[2].TavernDB_ACU_Data).toBeDefined();
   });
 
@@ -2871,16 +2814,13 @@ describe('deleteLocalDataWithScope_ACU', () => {
       { is_user: false, TavernDB_ACU_Data: {} },
     ];
     mockGetChatArray.mockReturnValue(chat);
-    // 实际判定是 purge，但调用方预判为 range
     const outcome = await deleteLocalDataWithScope_ACU('all', null, null, 'range');
     expect(outcome.path).toBe('aborted');
     expect(mockRunTableWriteTransaction).not.toHaveBeenCalled();
-    // purge 也不应执行：aborted 时 chat 保持原样
     expect(chat[0].TavernDB_ACU_Data).toBeDefined();
   });
 
   it('S9 isFullRangeDeletionRequest_ACU 纯函数判定表全覆盖', () => {
-    // aiMessageCount = 5
     expect(isFullRangeDeletionRequest_ACU(null, null, 5)).toBe(true);
     expect(isFullRangeDeletionRequest_ACU(1, null, 5)).toBe(true);
     expect(isFullRangeDeletionRequest_ACU(1, 5, 5)).toBe(true);
@@ -2888,7 +2828,6 @@ describe('deleteLocalDataWithScope_ACU', () => {
     expect(isFullRangeDeletionRequest_ACU(1, 4, 5)).toBe(false);
     expect(isFullRangeDeletionRequest_ACU(2, null, 5)).toBe(false);
     expect(isFullRangeDeletionRequest_ACU(3, 5, 5)).toBe(false);
-    // aiCount = 0（只有用户消息）：空范围视为覆盖全部
     expect(isFullRangeDeletionRequest_ACU(null, null, 0)).toBe(true);
   });
 
@@ -2938,16 +2877,13 @@ describe('deleteLocalDataWithScope_ACU', () => {
     if (outcome.path !== 'range') throw new Error('unreachable');
     expect(outcome.sheetKeys).toEqual(['sheet_0']);
     expect(outcome.deletedCount).toBe(2);
-    // full checkpoint：sheet_0 被移除，sheet_1 完整保留。
     const rootData = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data;
     expect(rootData.sheet_0).toBeUndefined();
     expect(rootData.sheet_1.content).toEqual([['row_id', '地点'], ['1', '城']]);
-    // 日志增量：sheet_0 的 op 与填表标记被裁掉，sheet_1 的保留。
     const entry = chat[2].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0];
     expect(entry.operations).toEqual([{ kind: 'row_upsert', sheetKey: 'sheet_1', rowId: '2', cells: ['2', '村'], reason: 'system' }]);
     expect(entry.filledSheetKeys).toEqual(['sheet_1']);
     expect(entry.changedSheetKeys).toEqual(['sheet_1']);
-    // 按表删除经 strict save 落地；写事务的 writeSet 限定为所选表。
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
     expect(mockRunTableWriteTransaction.mock.calls[0][0].writeSet).toEqual([{ kind: 'sheet', sheetKey: 'sheet_0' }]);
   });
@@ -2958,7 +2894,6 @@ describe('deleteLocalDataWithScope_ACU', () => {
     const chat = buildSheetScopedChat();
     mockGetChatArray.mockReturnValue(chat);
 
-    // 只删第 2 个 AI 楼层（chat[2]）：根帧（第 1 个 AI 楼层）里的 sheet_0 必须保留。
     const outcome = await deleteLocalDataWithScope_ACU('all', 2, 2, 'range', ['sheet_0']);
 
     expect(outcome.path).toBe('range');
@@ -2986,10 +2921,8 @@ describe('deleteLocalDataWithScope_ACU', () => {
     mockRunTableWriteTransaction.mockClear();
     const chat: any[] = [{ is_user: false, TavernDB_ACU_Data: {} }];
     mockGetChatArray.mockReturnValue(chat);
-    // purge 分支：真实 purge 内部会调 runTableWriteTransaction（1 次），但编排入口本身不应再包一层
     const outcome = await deleteLocalDataWithScope_ACU('all', null, null);
     expect(outcome.path).toBe('purge');
-    // 编排入口自身的判定/分派不应直接调用事务包装；真实 purge 内部调用恰好 1 次
     expect(mockRunTableWriteTransaction.mock.calls.length).toBeLessThanOrEqual(1);
   });
 });
@@ -2997,7 +2930,6 @@ describe('deleteLocalDataWithScope_ACU', () => {
 });
 
 
-// ═══ overrideLatestLayerWithTemplateCore_ACU ═══
 describe('overrideLatestLayerWithTemplateCore_ACU', () => {
 
   it('覆盖后只保留表头', async () => {
@@ -3009,12 +2941,10 @@ describe('overrideLatestLayerWithTemplateCore_ACU', () => {
     await overrideLatestLayerWithTemplateCore_ACU(templateData);
     const call = mockPersistTablesToChatMessage.mock.calls[0]?.[0];
     expect(call.operations[0].kind).toBe('sheet_replace');
-    expect(call.operations[0].sheet.content.length).toBe(1); // 只有表头
+    expect(call.operations[0].sheet.content.length).toBe(1);
     expect(chat[0].TavernDB_ACU_IsolatedData).toBeUndefined();
   });
 
-  // sheet_replace 只写回放帧和 canonical 视图；SQLite 内存库仍持有旧行，
-  // 下一次写入的全量导出会让旧行复活，且 runtime 与回放的 row_id 错位。
   it('R9-02：SQLite 模式提交成功后重建内存数据库', async () => {
     mockGetChatArray.mockReturnValue([{ is_user: false }]);
     mockIsSqliteMode.mockReturnValue(true);
@@ -3158,7 +3088,6 @@ describe('commitManualRefillSheetSnapshotInRangeAtomic_ACU', () => {
       { is_user: true },
       {
         is_user: false,
-        // 旧时代遗留楼层：容器是 JSON 字符串，只有 tagA 槽、没有当前 '' 槽
         TavernDB_ACU_IsolatedData: JSON.stringify({
           tagA: {
             independentData: { sheet_9: { name: '旧标签表', content: [['row_id', '值'], ['1', 'x']] } },
@@ -3183,7 +3112,6 @@ describe('commitManualRefillSheetSnapshotInRangeAtomic_ACU', () => {
     });
 
     expect(result).toEqual(expect.objectContaining({ success: true, targetMessageIndex: 0, checkpointCount: 1 }));
-    // 修复前：字符串容器被三目整体置 {}，tagA 槽被静默删除并随 apply+strict save 落到 live。
     const finalContainer = chat[2].TavernDB_ACU_IsolatedData;
     expect(typeof finalContainer).toBe('object');
     expect(finalContainer.tagA.independentData.sheet_9.name).toBe('旧标签表');
@@ -3563,7 +3491,6 @@ describe('establishManualRefillTemplateRoot_ACU', () => {
     expect(rootFrame.checkpoint.fallbackProvenance.rangeEndMessageIndex).toBe(1);
     expect(rootFrame.checkpoint.fallbackProvenance.targetSheetKeys).toEqual(['sheet_0']);
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
-    // 落点：earliestV2FrameIndex（与末尾 commit 同口径）
     expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
   });
 
@@ -3687,7 +3614,6 @@ describe('establishManualRefillTemplateRoot_ACU', () => {
   });
 });
 
-// ═══ 外置向量文件删除时序：聊天保存成功后才物理删除（保存失败宁可泄漏不误删）═══
 describe('向量外置文件删除必须晚于聊天保存', () => {
   function makeVectorManifest(indexId: string): any {
     return { indexId, files: [{ path: `${indexId}.snapshot`, role: 'snapshot' }] };
@@ -3733,7 +3659,6 @@ describe('向量外置文件删除必须晚于聊天保存', () => {
     };
   }
 
-  // 目标表被清、同层其他表仍在 → tagData 容器存活，向量 manifest 才会被真正剥离并排队删除。
   function makeMessageWithVectorManifestAndKeptSheet(manifest: any): any {
     return {
       is_user: false,
@@ -3785,8 +3710,6 @@ describe('向量外置文件删除必须晚于聊天保存', () => {
     expect(mockDeleteSummaryVectorIndexExternal).not.toHaveBeenCalled();
   });
 
-  // 要删外置向量文件时必须严格保存——非严格保存在宿主 saveChat 缺失时只告警就返回，
-  // 聊天引用其实没落盘，文件却被删了。
   it('deleteLocalDataInChat：有外置向量文件待删时走严格保存', async () => {
     const manifest = makeVectorManifest('idx-local-delete-strict');
     mockGetChatArray.mockReturnValue([makeMessageWithVectorManifest(manifest)]);
@@ -3824,7 +3747,6 @@ describe('向量外置文件删除必须晚于聊天保存', () => {
   });
 });
 
-// ═══ 手动重填范围清理的可回滚句柄（上游 issue #18 第四条：零提交失败必须能回滚）═══
 describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向量清理推迟', () => {
   function makeRollbackTargetMessage(manifest: any, messageId?: string, mes = 'AI目标层'): any {
     return {
@@ -3878,11 +3800,9 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
 
     expect(clearedCount).toBe(1);
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
-    // 帧里的数据确实被清了，否则本用例没有证明力。
     const purgedFrame = chat[0].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(purgedFrame.checkpoint.data.sheet_1).toBeUndefined();
     expect(purgedFrame.logEntries[0].operations).toEqual([]);
-    // 推迟删除：清理阶段绝不删外置文件，否则零提交回滚会留下「帧回来了、外置文件没了」。
     expect(deferred).toEqual([manifest]);
     expect(mockDeleteSummaryVectorIndexExternal).not.toHaveBeenCalled();
     expect(handles).toHaveLength(1);
@@ -3891,7 +3811,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     const rollback = await rollbackManualRefillRangeSnapshotAtomic_ACU(handles[0]);
 
     expect(rollback).toEqual({ success: true, restoredCount: 1, skippedIndexes: [] });
-    // 回滚必须落盘：内存修好、聊天文件还是清理态等于没回滚。
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(2);
     const restoredTagData = chat[0].TavernDB_ACU_IsolatedData[''];
     expect(restoredTagData.storageFrame.checkpoint.data.sheet_1).toEqual({ name: '纪要表', content: [['row_id'], ['old']] });
@@ -3950,7 +3869,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     await clearManualRefillSheetDataInRange_ACU([0, 1, 2], ['sheet_1'], {
       onRollbackSnapshot: (handle: any) => handles.push(handle),
     });
-    // 重填期间用户删掉了中间一楼：索引 1 现在指向原来的 m2。
     chat.splice(1, 1);
 
     const rollback = await rollbackManualRefillRangeSnapshotAtomic_ACU(handles[0]);
@@ -3959,7 +3877,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     expect(rollback.restoredCount).toBe(1);
     expect(rollback.skippedIndexes).toEqual([1, 2]);
     expect(rollback.error).toContain('不是清理时的原消息');
-    // 身份仍匹配的 m0 恢复；错位的 m2 必须保持清理态——把 m1 的快照写进去比不恢复更糟。
     expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1)
       .toEqual({ name: '纪要表', content: [['row_id'], ['old']] });
     expect(chat[1].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1).toBeUndefined();
@@ -3968,7 +3885,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
 
   it('宿主不给任何稳定 id 时用正文兜底：楼层错位同样跳过（不靠「还是 AI 楼」放行）', async () => {
     const manifest = { indexId: 'idx-refill-rollback-mes', files: [] };
-    // 三个 id 字段全缺（含本库 loadAllChatMessages 会复刻的位置派生 id），只有正文可区分。
     const chat = [
       makeRollbackTargetMessage(manifest, undefined, '目标层A'),
       makeRollbackTargetMessage(manifest, undefined, '目标层B'),
@@ -3978,20 +3894,17 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     await clearManualRefillSheetDataInRange_ACU([0, 1], ['sheet_1'], {
       onRollbackSnapshot: (handle: any) => handles.push(handle),
     });
-    // 删掉第一楼：索引 0 现在指向原来的「目标层B」。
     chat.shift();
 
     const rollback = await rollbackManualRefillRangeSnapshotAtomic_ACU(handles[0]);
 
     expect(rollback.success).toBe(false);
     expect(rollback.skippedIndexes).toEqual([0, 1]);
-    // 指纹若退化成「只要还是 AI 楼就恢复」，这里会把 A 的快照写进 B。
     expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1).toBeUndefined();
   });
 
   it('纯数字 id（按位置派生）不算可靠身份：删楼后同号楼层必须跳过', async () => {
     const manifest = { indexId: 'idx-refill-rollback-positional-id', files: [] };
-    // 宿主/派生视图可能给出「按位置生成」的 id：删楼后同位置仍是同一个号，但已经是另一条消息。
     const chat = [
       { is_user: false, mes: '目标层A', id: '0', swipe_id: 0, TavernDB_ACU_Identity: { enabled: false, code: '' }, TavernDB_ACU_IsolatedData: makeRollbackTargetMessage(manifest).TavernDB_ACU_IsolatedData },
       { is_user: false, mes: '目标层B', id: '1', swipe_id: 0, TavernDB_ACU_Identity: { enabled: false, code: '' }, TavernDB_ACU_IsolatedData: makeRollbackTargetMessage(manifest).TavernDB_ACU_IsolatedData },
@@ -4001,7 +3914,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     await clearManualRefillSheetDataInRange_ACU([0, 1], ['sheet_1'], {
       onRollbackSnapshot: (handle: any) => handles.push(handle),
     });
-    // 删掉第一楼并按位置重新编号：索引 0 的 id 又是 '0'，但消息已是原来的 B。
     chat.splice(0, 1);
     chat[0].id = '0';
 
@@ -4009,7 +3921,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
 
     expect(rollback.success).toBe(false);
     expect(rollback.skippedIndexes).toEqual([0, 1]);
-    // 位置号相同也必须靠正文判出「不是原消息」，否则会把 A 的快照写进 B。
     expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1).toBeUndefined();
   });
 
@@ -4022,7 +3933,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     await clearManualRefillSheetDataInRange_ACU([0], ['sheet_1'], {
       onRollbackSnapshot: (handle: any) => handles.push(handle),
     });
-    // 用户在该楼重掷 / 切换 swipe：这一楼承载的数据已不是清理时那一份。
     chat[0].swipe_id = 1;
 
     const rollback = await rollbackManualRefillRangeSnapshotAtomic_ACU(handles[0]);
@@ -4030,7 +3940,6 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
     expect(rollback.success).toBe(false);
     expect(rollback.skippedIndexes).toEqual([0]);
     expect(rollback.error).toContain('已恢复 0 条');
-    // 必须保持清理态：把旧 swipe 的快照写进新 swipe 等于污染另一份数据。
     expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1).toBeUndefined();
   });
 

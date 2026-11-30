@@ -7,12 +7,6 @@ import { buildDefaultContinuationSettings_ACU } from '../../../../src/service/co
 import { runContinuationAgentWorkflow_ACU } from '../../../../src/service/continuation/agent/agent-workflow';
 import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
 
-/**
- * 验证逐栏写入的三项约束：
- * 1. 已逐栏写入的派工不得再把未保存的最终余量交给结算。
- * 2. 写轮计入调用预算和迭代次数。
- * 3. 模型提供的 $FIELD 标识只能读取自有属性。
- */
 
 const preset_ACU = { presetName: 'p1', source: 'settings', reason: 'test' } as any;
 
@@ -107,13 +101,11 @@ describe('必须修1：余量不得静默丢弃', () => {
         calls.push(messages);
         if (calls.length === 1) return writeSqlReply_ACU;
         if (calls.length === 2) return remainderContractReply_ACU;
-        // 合规模型：把余量移入 write_sql 后再交空契约。
         if (calls.length === 3) return writeSqlReply_ACU;
         return emptyContractReply_ACU;
       },
     } as any);
     const result = await runtime.run(runtimeInput_ACU({ writeSql: async () => committedReceipt_ACU }));
-    // 余量必须被纠错轮消化：多两次模型调用（纠错 + 移入写轮），且交付的最终余量为空。
     expect(calls.length).toBe(4);
     expect(result.usedFieldWrites).toBe(true);
     expect(result.maintainer?.delta.hooks).toEqual([]);
@@ -127,7 +119,6 @@ describe('必须修1：余量不得静默丢弃', () => {
         calls.push(messages);
         if (calls.length === 1) return writeSqlReply_ACU;
         if (calls.length === 2) return remainderContractReply_ACU;
-        // 非合规模型：空契约蒙混，余量从未移入写轮。
         return emptyContractReply_ACU;
       },
     } as any);

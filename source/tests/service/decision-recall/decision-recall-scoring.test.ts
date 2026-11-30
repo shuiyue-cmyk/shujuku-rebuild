@@ -1,7 +1,3 @@
-/**
- * tests/service/decision-recall/decision-recall-scoring.test.ts
- * 决策召回打分：前文与输入只放一次，一组纪要每条一个五档单选题；按各档概率加权得分。
- */
 import { describe, expect, it } from 'vitest';
 import {
   DECISION_RECALL_LEVELS_ACU,

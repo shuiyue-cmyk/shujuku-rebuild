@@ -1,8 +1,4 @@
-/**
- * useTableTemplatePresets — 表格模板预设状态语义
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function importComposable() {
@@ -13,7 +9,6 @@ async function importComposable() {
   let activeMode = 'inherit_global';
   let archiveEntries: any[] = [];
   let runtimeSnapshot: any = { templateStr: '{"sheet_1":{"name":"运行时"}}', templateObj: { sheet_1: { name: '运行时' } } };
-  // 聊天快照串与库预设串默认一致（无偏离标记），各用例可通过 setter 制造偏离。
   let chatSnapshotStr = '{"sheet_1":{}}';
   let libraryPresetStr: string | null = '{"sheet_1":{}}';
   const applyTemplateSnapshotToScope_ACU = vi.fn(async () => ({ saved: true, presetName: selectedChat }));
@@ -49,7 +44,6 @@ async function importComposable() {
       : null,
     listChatTemplateArchiveEntries_ACU: () => archiveEntries,
     sanitizeChatSheetsObject_ACU: (value: any) => value,
-    // 忠实复刻同构化语义：解析后重新序列化，两侧串在内容相同时必然相等。
     sanitizeTemplateSnapshotForChat_ACU: (value: any) => {
       if (!value) return null;
       try {
@@ -66,7 +60,6 @@ async function importComposable() {
     sanitizeFilenameComponent_ACU: (value: string) => String(value || '').trim(),
     deriveTemplatePresetNameForImport_ACU: () => '导入模板',
   }));
-  // 预设库读取入口计数：三种入口都会读+parse 整个预设库，refresh 内只允许命中一次。
   const libraryReads = { snapshot: 0, names: 0, get: 0 };
   const buildLibrarySnapshot = () => new Map(
     (libraryPresetStr == null ? [] : [
@@ -88,7 +81,6 @@ async function importComposable() {
     }),
     readTemplatePresetLibrarySnapshot_ACU: vi.fn(() => {
       libraryReads.snapshot += 1;
-      // names 顺序与 listTemplatePresetNames_ACU 的 mock 保持一致，便于逐项比对展示结果。
       return { names: ['global-A', 'chat-A'], byName: buildLibrarySnapshot() };
     }),
     listTemplatePresetNames_ACU: vi.fn(() => {
@@ -130,7 +122,6 @@ async function importComposable() {
     setRuntimeAvailable: (available: boolean) => { runtimeSnapshot = available ? { templateStr: '{"sheet_1":{"name":"运行时"}}', templateObj: { sheet_1: { name: '运行时' } } } : null; },
     setChatSnapshotStr: (value: string) => { chatSnapshotStr = value; },
     setLibraryPresetStr: (value: string | null) => { libraryPresetStr = value; },
-    /** 一次 refresh 内预设库被读取+parse 的次数（三类读取入口之和）。 */
     libraryReadCount: () => libraryReads.snapshot + libraryReads.names + libraryReads.get,
   };
 }
@@ -152,11 +143,9 @@ describe('useTableTemplatePresets', () => {
     setChatSnapshotStr('{"sheet_1":{"name":"用户改过的结构"}}');
 
     const presets = useTableTemplatePresets();
-    // 旧行为：listTemplatePresetNames 1 次 + 每个预设名一次 getTemplatePreset + runtime/偏离各一次。
     expect(libraryReadCount()).toBe(1);
 
     const items = presets.chatPresetItems.value;
-    // 展示语义不变：默认项 → 运行时项 → 全局预设（按名）→ 当前聊天快照，偏离标记与 meta 拼接保持原样。
     expect(items.map(item => item.label)).toEqual([
       '默认预设（全局）',
       '当前生效模板（内存）',
@@ -173,7 +162,6 @@ describe('useTableTemplatePresets', () => {
     expect(presets.runtimeDiffersFromLibrary.value).toBe(true);
     expect(presets.chatArchiveItems.value).toEqual([]);
 
-    // 反复 refresh 不再叠加库读取。
     presets.refresh();
     presets.refresh();
     expect(libraryReadCount()).toBe(3);
@@ -505,7 +493,6 @@ describe('useTableTemplatePresets · runtime 视图', () => {
     expect(labels).toContain('当前生效模板（内存）');
     expect(labels).toContain('global-A（全局预设）');
     expect(labels).toContain('global-A（当前聊天快照）');
-    // 默认项 → runtime → 全局预设 → 聊天快照，顺序稳定
     expect(labels.indexOf('默认预设（全局）')).toBeLessThan(labels.indexOf('当前生效模板（内存）'));
     expect(labels.indexOf('当前生效模板（内存）')).toBeLessThan(labels.indexOf('global-A（全局预设）'));
     expect(labels.indexOf('global-A（全局预设）')).toBeLessThan(labels.indexOf('global-A（当前聊天快照）'));

@@ -152,12 +152,6 @@ export function readSummaryVectorIndexStateFromTagData_ACU(tagData: IsolationTag
     return state;
 }
 
-/**
- * 枚举聊天中全部 tag slot 的向量索引层。
- *
- * 这里返回的是聊天槽位 isolationKey（默认槽可能是空字符串），而 manifest 内
- * isolationKey 是外置存储 canonical scope（默认值为 default）。两者不得混用。
- */
 export function getAllSummaryVectorIndexSnapshotLayers_ACU(): SummaryVectorIndexSnapshotLayer_ACU[] {
     const chat = getChatArray_ACU();
     if (!Array.isArray(chat) || chat.length === 0) return [];

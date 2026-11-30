@@ -7,7 +7,6 @@ import { AgentSubagentRuntime_ACU } from '../../../../src/service/continuation/a
 import { buildEmptyAgentModuleSnapshot_ACU } from '../../../../src/service/continuation/agent/agent-module-store';
 import { buildDefaultContinuationSettings_ACU } from '../../../../src/service/continuation/defaults';
 
-/** TT 判别测试：受限 SQL DML 写集映射为维护事务（移植上游 3fbc17f TT 子集，按本地脚手架重写）。 */
 describe('受限 SQL 写集映射', () => {
   it('SQL 写集映射为维护事务，保留修订号、信息边界与显式退役', () => {
     const parsed = parseAgentMaintainerOutput_ACU({
@@ -106,7 +105,6 @@ describe('SQL 写集运行时修订守卫', () => {
       resolveApiPreset: (() => preset_ACU) as any,
       callInternalAi: async () => sql,
     } as any);
-    // 空快照 webRefs revision 为 0，声明 999 必须被守卫拦下（经重试耗尽后抛子代理失败，原因进 lastReason）。
     const error = await runtime.run(baseInput_ACU('web-researcher')).then(() => null, (e: any) => e);
     expect(error).toBeTruthy();
     const lastReason = (error as any)?.error?.details?.lastReason as string;
@@ -133,7 +131,6 @@ describe('SQL 提示词与版本迁移', () => {
     const settings = buildDefaultContinuationSettings_ACU();
     expect(settings.promptForceDefaultVersion).toBe(CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU);
     const prompts = buildDefaultContinuationAgentPrompts_ACU();
-    // V39 问答版的输出契约是「具体格式输出」那一答。
     const formatAnswer = (segments: Array<{ content: string }>) => segments.find(segment => segment.content.startsWith('【具体格式输出】'))?.content ?? '';
     for (const role of ['arcArchitect', 'maintainer', 'webResearcher'] as const) {
       const contract = formatAnswer((prompts as any)[role]);
@@ -141,7 +138,6 @@ describe('SQL 提示词与版本迁移', () => {
       expect(contract).toContain('expected_revision');
       expect(contract).toContain('不输出 delta');
     }
-    // 终审 JSON 契约不变：finalReviewer 仍用 delta/verdict，不出现 sql 写集。
     const reviewer = formatAnswer((prompts as any).finalReviewer);
     expect(reviewer).toContain('"verdict"');
     expect(reviewer).not.toContain('INSERT INTO');

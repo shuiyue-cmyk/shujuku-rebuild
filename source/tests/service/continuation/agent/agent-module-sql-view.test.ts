@@ -17,11 +17,6 @@ import type {
   AgentModuleSnapshot_ACU,
 } from '../../../../src/service/continuation/agent/agent-model';
 
-/**
- * TT 判别测试（移植上游 0de0352 TT 子集，按本地脚手架重写）：
- * SQL 行视图只做只读复算（写走既有事务链），知识边界外资料不得泄漏进提示词（越界 fail-closed）。
- * T1–T6 语义锁定：帧/字段增量/工作流/用户要求区/受限 SQL 白名单/证据门/pendingFixes/SQL 重绑守卫保持。
- */
 
 function baseSnapshot_ACU(): AgentModuleSnapshot_ACU {
   return {

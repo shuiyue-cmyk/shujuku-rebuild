@@ -11,11 +11,8 @@ export interface MixedStorageDecisionSummary_ACU {
   diagnosticCodes: readonly MixedStorageDecisionDiagnosticCode_ACU[];
   allowedActions: readonly MixedStorageDecisionAction_ACU[];
   createdAt: number;
-  /** anchor 状态：anchored / missing_with_artifacts / missing_without_artifacts。 */
   anchorStatus: 'anchored' | 'missing_with_artifacts' | 'missing_without_artifacts';
-  /** replay 状态：not_present / unavailable / success / failed。 */
   replayStatus: 'not_present' | 'unavailable' | 'success' | 'failed';
-  /** V2 静态可见的 sheet key 数量（仅诊断透出，不含业务数据）。 */
   staticSheetKeyCount: number;
 }
 
@@ -30,7 +27,6 @@ let activeDecisionId_ACU: string | null = null;
 function deepFreeze_ACU<T>(value: T): T {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
   Object.entries(value as Record<string, unknown>).forEach(([key, item]) => {
-    // chatReference 是 live chat 的 identity guard；不可 clone 或冻结它。
     if (key !== 'chatReference') deepFreeze_ACU(item);
   });
   return Object.freeze(value);
@@ -61,7 +57,6 @@ function summaryOf_ACU(decision: MixedStorageDecision_ACU): MixedStorageDecision
     createdAt: decision.createdAt,
     anchorStatus: decision.evidence?.v2?.anchor?.status ?? 'missing_without_artifacts',
     replayStatus: decision.evidence?.v2?.replay?.status ?? 'unavailable',
-    // 决策层不透出静态扫描结果（evidence 不含）；由注册方补充。
     staticSheetKeyCount: 0,
   });
 }

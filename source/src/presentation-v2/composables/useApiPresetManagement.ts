@@ -17,31 +17,17 @@ export interface ApiPresetDraft {
   bodyParams: string;
   excludeBodyParams: string;
   requestHeaders: string;
-  /** 非预填充支持（预设级）：assistant 消息改写为 user +「助手：」前缀 */
   nonPrefillSupport: boolean;
-  /** 流式输出（预设级）：undefined=未配置（跟随全局），保存时不写键 */
   streamingEnabled?: boolean;
-  /** 思考强度（预设级）：minimal / low / medium / high / xhigh / max / ultra / false / auto；undefined=未配置（跟随全局），保存时不写键 */
   reasoningEffort?: string;
-  /** 公益站兼容（预设级）：限速每分钟最多 3 次请求（各预设独立计数） */
   publicServiceMode: boolean;
-  /** JSON 格式化输出（预设级）：开启后，需要明确返回 JSON 的调用会在请求体附加 response_format json_object */
   jsonFormatOutput: boolean;
-  /** 接口协议（预设级）：openai_compat / openai_responses / claude_messages / gemini_interactions */
   customApiFormat: string;
-  /**
-   * 提示词后处理（预设级）：strict（默认）/ merge / semi / single / *_tools；
-   * 显式 '' = 未选择（请求体省略该字段）。旧预设缺失时归一为 strict（与运行时发送一致），
-   * 草稿若回显「未选择」，用户直接保存会把行为静默改成透传，故缺失必须回 strict。
-   */
   promptPostProcessing: string;
-  /** 保留多个 system（预设级）：默认开启；严格/半严格后处理也不把中部 system 降级为 user */
   preserveMultipleSystem: boolean;
-  /** 发送方式（预设级）：tavern = 经酒馆转接发送（默认）；direct = 数据库直接发送 */
   sendChannel: ApiSendChannel_ACU;
 }
 
-/** 连接模式（酒馆主 API / 酒馆预设已剥离，恒为自定义 API） */
 export type ConnectionMode = 'custom';
 
 export function createEmptyApiPresetDraft(): ApiPresetDraft {
@@ -82,13 +68,10 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     requestHeaders: preset.apiConfig.requestHeaders || '',
     nonPrefillSupport: preset.nonPrefillSupport === true,
     jsonFormatOutput: preset.jsonFormatOutput === true,
-    // A2 修复：undefined 必须原样保留（=跟随全局）。旧版把 undefined 读成 false/'medium'
-    // 再恒写具体值，旧预设只要「打开面板并保存」一次就被固化为显式配置，永久失去全局回退。
     streamingEnabled: typeof preset.apiConfig.streamingEnabled === 'boolean' ? preset.apiConfig.streamingEnabled : undefined,
     reasoningEffort: typeof preset.apiConfig.reasoningEffort === 'string' && preset.apiConfig.reasoningEffort ? preset.apiConfig.reasoningEffort : undefined,
     publicServiceMode: preset.publicServiceMode === true,
     customApiFormat: preset.apiConfig.customApiFormat || 'openai_compat',
-    // 与请求体共用同一归一化：缺失 → strict；显式 ''（未选择）保留；非法 → strict。
     promptPostProcessing: normalizePromptPostProcessing_ACU(preset.apiConfig.promptPostProcessing),
     preserveMultipleSystem: preset.apiConfig.preserveMultipleSystem !== false,
     sendChannel: normalizeApiSendChannel_ACU(preset.apiConfig.sendChannel),
@@ -108,7 +91,6 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       bodyParams: draft.bodyParams || '',
       excludeBodyParams: draft.excludeBodyParams || '',
       requestHeaders: draft.requestHeaders || '',
-      // undefined = 用户未显式配置 → 整个键不写，保持「跟随全局」语义（A2 修复）。
       ...(draft.streamingEnabled === true || draft.streamingEnabled === false
         ? { streamingEnabled: draft.streamingEnabled }
         : {}),
@@ -118,7 +100,6 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       customApiFormat: (['openai_compat', 'openai_responses', 'claude_messages', 'gemini_interactions', 'gemini_generate_content'] as const).includes(draft.customApiFormat as any)
         ? (draft.customApiFormat as 'openai_compat' | 'openai_responses' | 'claude_messages' | 'gemini_interactions' | 'gemini_generate_content')
         : 'openai_compat',
-      // 白名单校验仿 customApiFormat：显式 ''（未选择）保留，非法值降级 strict，不写入预设。
       promptPostProcessing: normalizePromptPostProcessing_ACU(draft.promptPostProcessing),
       preserveMultipleSystem: draft.preserveMultipleSystem !== false,
       sendChannel: normalizeApiSendChannel_ACU(draft.sendChannel),

@@ -362,7 +362,6 @@ const CONTINUATION_ROLE_OPTIONS = [
   { value: 'assistant', label: 'ASSISTANT' },
 ];
 
-/** 渠道下拉里「跟随全局默认」的哨兵值：空串已被「跟随当前活动 API」占用。 */
 const INHERIT_CHANNEL_VALUE = '__inherit__';
 
 const agentChannelRoles = [
@@ -422,7 +421,6 @@ const promptIoError = ref('');
 const promptIoNotice = ref('');
 const materialsPanel = ref<InstanceType<typeof ContinuationMaterials> | null>(null);
 const clock = ref(Date.now());
-/** 折叠分组展开状态：默认全收起，只在本次打开期间记忆。 */
 const expandedGroups = reactive<Record<string, boolean>>({});
 
 const sections = computed(() => [
@@ -440,7 +438,6 @@ function stopCountdownTimer(): void {
   countdownTimer = undefined;
 }
 
-/** 倒计时心跳按需启停：只有任务带截止时间才每秒推进，避免空页面每秒整页重渲染。 */
 function syncCountdownTimer(deadlineAt: number | null | undefined): void {
   if (deadlineAt === null || deadlineAt === undefined) {
     stopCountdownTimer();
@@ -481,7 +478,6 @@ function applyContinuationApiPreset(value: string): void {
     settingsDraft.value.apiPresetMode = 'current';
     settingsDraft.value.fixedApiPresetName = '';
   }
-  // 渠道选择即保存，不等防抖窗口，避免离开页面时丢失
   saveSettingsImmediately();
 }
 
@@ -493,7 +489,6 @@ function toggleGroup(key: string): void {
   expandedGroups[key] = !isGroupExpanded(key);
 }
 
-/** 折叠态的一行摘要：不展开也能看到关键取值。 */
 const runGroupMeta = computed(() => {
   const s = settingsDraft.value;
   return s ? `阶段上限 ${s.maxAutomaticStages} · 正文重试 ${s.generationRetryLimit} 次` : '';
@@ -610,7 +605,6 @@ async function acceptOutlineDraft(): Promise<void> {
   if (await runtime.acceptOutline(outline)) syncOutlineDraft();
 }
 
-/** 首次发送（即将创建任务）前的高 RPM 风险确认：5 秒倒计时结束前只能取消。 */
 async function confirmFirstSendRpmWarning(): Promise<boolean> {
   return dialog.confirm({
     title: '开始智能续写前请确认',
@@ -637,7 +631,6 @@ function ensureCurrentDraftChat(): boolean {
   return false;
 }
 
-/** 会话发送：没有任务时创建任务；运行中会打断当前迭代并带着这句话重新开始。 */
 async function sendMessage(text: string): Promise<void> {
   if (!ensureCurrentDraftChat()) return;
   if (messageSending.value) return;
@@ -656,7 +649,6 @@ async function repairMaterials(modules: readonly AgentWritableModule_ACU[]): Pro
   if (await runtime.repairPendingMaterials(modules)) materialsPanel.value?.reload();
 }
 
-/** 手动改写的大纲保存成功后刷新资料面板，读到新的 revision。 */
 async function saveOutline(outline: StageOutline_ACU, base: { stageId: string; revision: number } | null): Promise<void> {
   if (await runtime.saveActiveOutline(outline, base)) materialsPanel.value?.reload();
 }
@@ -671,14 +663,12 @@ function requiredInteger(value: unknown, label: string): number {
   return numeric;
 }
 
-/** 上下界俱全的整数设置；空串与 NaN 在这里先拦成可读提示。 */
 function requiredRangeInteger(value: unknown, label: string, minimum: number, maximum: number): number {
   const numeric = typeof value === 'number' ? value : Number(String(value ?? '').trim());
   if (!Number.isInteger(numeric) || numeric < minimum || numeric > maximum) throw new Error(`${label} 必须是 ${minimum} 到 ${maximum} 之间的整数`);
   return numeric;
 }
 
-/** 读取预算接受两种形态：正整数（固定 token 数）或 1%-100% 的百分比串（按总结阈值折算）。 */
 function normalizedReadBudget(value: unknown): number | string {
   const raw = String(value ?? '').trim();
   if (!raw) throw new Error('读取上限不能为空');
@@ -766,7 +756,6 @@ function normalizeSettingsDraft(): ContinuationSettings_ACU {
   ) {
     throw new Error('续写设置中的数值不能低于允许范围');
   }
-  // TT 通道守卫：启用网页检索时只允许 TT 真实可行的通道组合
   if (normalized.webResearch.enabled && normalized.webResearch.searchProvider !== 'searxng') {
     throw new Error(`搜索引擎选择 ${normalized.webResearch.searchProvider} 时 TT 无法出网：TT 仅提供 /api/search/searxng，请切换为 SearXNG（自建或公共实例）或关闭开场百科检索`);
   }
@@ -791,22 +780,15 @@ function normalizeSettingsDraft(): ContinuationSettings_ACU {
   return normalized;
 }
 
-/** 最近一次从权威状态装载/保存成功的草稿快照：跳过无变化的自动保存，切断"保存→刷新→重建草稿"循环。 */
 let lastPersistedSettingsJson = '';
-/**
- * 本页自动保存在途时提交的草稿 JSON。保存成功后 runtime.settings 会被刷新成持久化结果；
- * 若期间用户又改了草稿，这次刷新只是自己保存的回声，不得用它重建草稿冲掉新输入。
- */
 let inFlightSubmittedDraftJson: string | null = null;
 let settingsSaveTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** 设置修改后自动保存（防抖 800ms）。 */
 function scheduleSettingsSave(): void {
   if (settingsSaveTimer !== undefined) clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => { void saveSettingsNow(); }, 800);
 }
 
-/** 立即保存：先取消挂起的防抖计时器。 */
 function saveSettingsImmediately(): void {
   if (settingsSaveTimer !== undefined) {
     clearTimeout(settingsSaveTimer);
@@ -821,7 +803,6 @@ async function saveSettingsNow(): Promise<void> {
   const saveChatIdentity = currentDraftChatIdentity();
   if (JSON.stringify(settingsDraft.value) === lastPersistedSettingsJson) return;
   if (runtime.busy.value) {
-    // 有续写操作在执行时不抢租约，稍后重试
     scheduleSettingsSave();
     return;
   }
@@ -837,7 +818,6 @@ async function saveSettingsNow(): Promise<void> {
   let outcome: Awaited<ReturnType<typeof runtime.saveSettings>>;
   try {
     outcome = await runtime.saveSettings(candidate);
-    // 等保存引起的 runtime.settings 刷新 watch 先跑完，再撤掉在途标记
     await nextTick();
   } finally {
     inFlightSubmittedDraftJson = null;
@@ -851,7 +831,6 @@ async function saveSettingsNow(): Promise<void> {
   if (outcome === 'saved') {
     settingsError.value = '';
     settingsNotice.value = '';
-    // 保存在途期间的新修改：草稿已被保留，补排一次保存
     if (settingsDraft.value && JSON.stringify(settingsDraft.value) !== lastPersistedSettingsJson) scheduleSettingsSave();
   } else if (outcome === 'busy') {
     settingsNotice.value = '设置已修改：Agent 正在运行，将在本轮空档自动保存并于下一轮生效。';
@@ -865,7 +844,6 @@ function promptList(key: PromptKey): ContinuationPromptSegment_ACU[] | null {
   return settingsDraft.value.agentPrompts[key];
 }
 
-/** 折叠态摘要：启用段数 / 总段数。 */
 function promptGroupMeta(key: PromptKey): string {
   const prompts = promptList(key);
   if (!prompts) return '';
@@ -904,7 +882,6 @@ function restorePrompt(kind: ContinuationPromptKind_ACU): void {
   settingsDraft.value = runtime.restorePromptDefault(settingsDraft.value, kind);
 }
 
-/** 导出全部提示词（大纲组 + 各 Agent）为 JSON 文件。 */
 function exportPrompts(): void {
   if (!settingsDraft.value) return;
   promptIoError.value = '';
@@ -921,7 +898,6 @@ function exportPrompts(): void {
   }
 }
 
-/** 导入提示词 JSON：逐组校验通过后整体写入草稿并立即保存；任一组失败即整体拒绝。 */
 async function onImportPromptsFile(file: File): Promise<void> {
   if (!settingsDraft.value) return;
   promptIoError.value = '';
@@ -940,11 +916,9 @@ async function onImportPromptsFile(file: File): Promise<void> {
 function refreshAll(): void {
   apiStore.refreshFromSettings();
   runtime.refresh();
-  // 会话流是全局内存：切聊天必须清空并从新聊天的持久会话回灌
   session.rehydrate();
 }
 
-/** 楼层被删除 / swipe 后：任务游标、会话与资料都锚定在楼层上，必须重读。 */
 function refreshAfterChatMutation(): void {
   runtime.refresh();
   session.resyncAfterChatMutation();
@@ -958,7 +932,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopCountdownTimer();
-  // 防抖窗口内离开页面时冲刷一次未落盘的改动
   if (settingsSaveTimer !== undefined) {
     clearTimeout(settingsSaveTimer);
     settingsSaveTimer = undefined;
@@ -983,10 +956,8 @@ watchChatChanged_ACU(() => {
 watch(useChatMutationTick(), refreshAfterChatMutation);
 
 watch([runtimeSettingsIdentity, runtime.settings], ([sourceIdentity, settings]) => {
-  // settings 与聊天身份一起提交：迟到的 A 结果不得重建 B 的草稿
   const identity = String(sourceIdentity ?? currentDraftChatIdentity());
   if (identity !== currentDraftChatIdentity() || identity !== draftChatIdentity.value) return;
-  // 只有持久化内容真的变了才重建草稿，否则运行期间的刷新会冲掉未保存的改动
   const persistedJson = settings ? JSON.stringify(cloneSettings(settings)) : '';
   if (persistedJson === lastPersistedSettingsJson && settingsDraft.value) return;
   if (

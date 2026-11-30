@@ -1,4 +1,3 @@
-// 跨页面共享的文案片段（多页使用的相同文案在此定义一份，页面 copy 引用之）
 
 export const worldbookEntriesCopy = {
   emptyDefault: "所选世界书中无可显示的条目。",

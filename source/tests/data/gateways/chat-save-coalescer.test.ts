@@ -1,12 +1,6 @@
-/**
- * tests/data/gateways/chat-save-coalescer.test.ts
- * 填表运行期的宿主全量存盘合并（参考上游 PR #70，按我方口径重写）。
- * 只 mock 宿主 API 与日志，直测 chat-gateway 的调度本体。
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockSillyTavern, mockLogWarn, saveChat, mockHost } = vi.hoisted(() => {
-  // currentChatId=null：宿主不暴露聊天 id，按同一聊天处理
   const mockHost = { currentChatId: null as string | null };
   return {
     mockHost,
@@ -47,7 +41,6 @@ import {
   saveChatToHostStrict_ACU,
 } from '../../../src/data/gateways/chat-gateway';
 
-/** 每次调用都挂起的 saveChat；release() 放行最早的一次。 */
 function installGatedSaveChat() {
   const gates: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
   saveChat.mockImplementation(() => new Promise<void>((resolve, reject) => { gates.push({ resolve, reject }); }));
@@ -270,7 +263,6 @@ describe('聊天归属与页面隐藏', () => {
     await saveChatToHostCoalesced_ACU();
     await flushChatSaveOnPageHidden_ACU('visibilitychange');
     expect(saveChat).toHaveBeenCalledTimes(1);
-    // 运行还没结束：之后的批次照样合并
     await saveChatToHostCoalesced_ACU();
     expect(saveChat).toHaveBeenCalledTimes(1);
     await endChatSaveCoalescing_ACU();

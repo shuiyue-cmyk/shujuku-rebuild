@@ -1,8 +1,3 @@
-/**
- * tests/service/table/storage-frame-v2-write-guard.test.ts
- * 写时严格探针 / 兼容只读门闸的消息构造与识别谓词 + validateCurrentChatTableRecovery
- * 的兼容只读分支（真实回放：未知 operation kind 使严格回放失败、宽容回放通过）。
- */
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
@@ -42,9 +37,6 @@ describe('写拒绝消息构造与识别', () => {
     expect(isCompatReadonlyWriteRejection_ACU(message)).toBe(true);
   });
 
-  // 指引与真实 UI/行为对齐——不存在「固化兼容回放为过渡根」按钮；
-  // 无身份归并 → 后台自动固化（重载聊天后重试）；含身份归并 → 指向真实的
-  // 「历史恢复诊断」入口并说明当前版本无法自助修复。
   it('兼容只读拒绝的指引按是否含身份归并分支，不再指向不存在的按钮', () => {
     const plain = buildCompatReadonlyWriteRejectionMessage_ACU('V2 写入前', {
       legacyToleranceDiagnosis: { tolerances: [], strictError: 'boom', identityRemaps: [] },
@@ -73,7 +65,6 @@ describe('写拒绝消息构造与识别', () => {
     expect(isAppendedOperationsWriteRejection_ACU(message)).toBe(true);
     expect(isAppendedOperationsWriteRejection_ACU(new Error(message))).toBe(true);
     expect(isAppendedOperationsWriteRejection_ACU('V2 写入前检测到结构性 replay repair')).toBe(false);
-    // 两类标记互不串扰：分类顺序（先探针后兼容）稳定。
     expect(isCompatReadonlyWriteRejection_ACU(message)).toBe(false);
     expect(isAppendedOperationsWriteRejection_ACU(
       buildCompatReadonlyWriteRejectionMessage_ACU('V2 写入前', null),
@@ -83,7 +74,6 @@ describe('写拒绝消息构造与识别', () => {
 
 describe('validateCurrentChatTableRecovery_ACU 兼容只读分支', () => {
   it('宽容回放态返回恢复收敛诊断，不走临时补锚消息', async () => {
-    // 真实回放：未知 operation kind 使严格回放失败、Tier-1 宽容回放通过。
     const chat = [{
       is_user: false,
       TavernDB_ACU_IsolatedData: {

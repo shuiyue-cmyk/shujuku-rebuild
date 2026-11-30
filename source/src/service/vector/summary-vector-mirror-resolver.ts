@@ -1,23 +1,3 @@
-/**
- * service/vector/summary-vector-mirror-resolver.ts — 纪要向量镜像的唯一读取入口
- *
- * 向量镜像与表格 V2 使用相同的楼层语义：
- *   vector head = Vector checkpoint @ C（表格 full checkpoint 楼层，表示 C 层 logEntries 之前的状态）
- *              + 按楼层序、frame 内按 seq 应用 C..H 全部 Vector delta（row_add / row_remove）
- *
- * 基底判定必须与 storage-frame-v2-replay.ts 的 replay 基底选择完全一致（含过渡根优先级），
- * 否则 resolver 认为 C 在某层而 replay 用另一层做基底，vector head 与表格 head 静默错位。
- *
- * 一致性规则（设计文档 R2 / R6 / D17）：
- * - delta 与来源 table entry 同生共死：sourceTableEntry.entryId 不在同 frame logEntries 中的 delta 是
- *   orphan，直接丢弃并标记 stale；
- * - delta 之间不维护 revision 链：删中间楼层会合法地移除一条 delta；
- * - row_add 的 rowId 已在 head、或 row_remove 的 rowId 不在 head → 链冲突，整条 delta 丢弃，
- *   由 rebuild_repair 修复；
- * - resolver 不读实时纪要表；dirty 判定（head rowId 集合 vs 实时表 rowId 集合）由调用方完成。
- *
- * 外置 manifest 的读取通过 loadManifest 注入，本模块不依赖存储层。
- */
 
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { sha256Base64UrlSync_ACU } from '../../shared/sha256-sync';
@@ -59,15 +39,11 @@ export interface ResolveSummaryVectorMirrorHeadOptions_ACU {
     isolationKey: string;
     sourceTableKey: string;
     loadManifest: SummaryVectorMirrorManifestLoader_ACU;
-    /** 当前 embedding 配置身份；传入时与 checkpoint 不一致返回 embedding_identity_changed。 */
     embedding?: SummaryVectorEmbeddingIdentity_ACU;
-    /** 只应用楼层 < 该值的 frame（compaction fold 用：新锚点自身的 delta 属于新 checkpoint 之后）。 */
     maxMessageIndexExclusive?: number;
 }
 
-// ─── frame 枚举与基底定位 ────────────────────────────────────────────────
 
-/** 与 replay 的 getV2FrameRefs_ACU 一致：只看 AI 消息、按 chat 数组位置枚举。 */
 export function collectSummaryVectorMirrorFrameRefs_ACU(
     chat: any[] | null | undefined,
     isolationKey: string,
@@ -90,12 +66,6 @@ export function collectSummaryVectorMirrorFrameRefs_ACU(
     return refs;
 }
 
-/**
- * 定位表格 replay 的 full checkpoint 基底。返回 null 表示基底不是 full checkpoint
- * （过渡根接管 / 无 full → replacement anchor 或 temporary baseline），镜像不支持。
- *
- * 表达式与 storage-frame-v2-replay.ts:2375-2380 保持一致。
- */
 export function locateSummaryVectorMirrorBase_ACU(
     chat: any[] | null | undefined,
     isolationKey: string,
@@ -112,13 +82,11 @@ export function locateSummaryVectorMirrorBase_ACU(
     return checkpointRef;
 }
 
-// ─── revision 计算（writer 与 resolver 共用同一公式）───────────────────────
 
 function serializeChunkRefs_ACU(chunks: SummaryVectorChunkRef_ACU[]): string {
     return chunks.map((chunk) => `${chunk.packHash}#${chunk.chunkIndex}`).join(',');
 }
 
-/** checkpoint.vectorRevision：对 rowId 排序后连同 chunk 引用做 sha256。 */
 export function computeSummaryVectorMirrorCheckpointRevision_ACU(
     rows: Iterable<{ rowId: string; chunks: SummaryVectorChunkRef_ACU[] }>,
 ): string {
@@ -128,7 +96,6 @@ export function computeSummaryVectorMirrorCheckpointRevision_ACU(
     return sha256Base64UrlSync_ACU(lines.join('\n'));
 }
 
-/** head vectorRevision：只由 checkpoint revision 与按序 applied delta entryId 决定，对 messageIndex 位移不敏感。 */
 export function computeSummaryVectorMirrorHeadRevision_ACU(
     checkpointRevision: string,
     appliedDeltaEntryIds: readonly string[],
@@ -136,7 +103,6 @@ export function computeSummaryVectorMirrorHeadRevision_ACU(
     return sha256Base64UrlSync_ACU([checkpointRevision, ...appliedDeltaEntryIds].join('\n'));
 }
 
-// ─── 结构校验 ────────────────────────────────────────────────────────────
 
 function isNonEmptyString_ACU(value: unknown): value is string {
     return typeof value === 'string' && value.length > 0;
@@ -163,8 +129,6 @@ export function summaryVectorEmbeddingIdentityEquals_ACU(
         || left.sourceTextVersion !== right.sourceTextVersion) {
         return false;
     }
-    // dimension=0 表示配置尚未观测到向量长度（settings 没有 embeddingDimension）。
-    // 落盘 checkpoint/delta 要求 dimension>0；发送前用 0 去比真实维度会把每次归档后的楼层误判成换模型。
     if (left.dimension > 0 && right.dimension > 0 && left.dimension !== right.dimension) {
         return false;
     }
@@ -206,11 +170,6 @@ export function isSummaryVectorMirrorCheckpoint_ACU(value: unknown): value is Su
         && Array.isArray(value.packRefs) && value.packRefs.every(isPackRef_ACU);
 }
 
-/**
- * delta 结构校验：operations 非空；row_add 必须带非空 chunks，且引用的 packHash 全部出现在
- * 本 delta 的 packRefs 中（每条 delta 对 GC 自包含）。
- * 返回 null 表示合法，否则返回原因。
- */
 export function validateSummaryVectorMirrorDelta_ACU(value: unknown): string | null {
     if (!isPlainObject_ACU(value)) return 'delta 不是对象';
     if (!Number.isFinite(value.seq)) return 'seq 不是有限数';
@@ -248,14 +207,6 @@ export function isSummaryVectorMirrorFrame_ACU(value: unknown): value is Summary
         && (value.checkpoint === undefined || isSummaryVectorMirrorCheckpoint_ACU(value.checkpoint));
 }
 
-/**
- * frame 级不变量断言（写入方在 strict save 前调用；与 assertSingleActiveFullCheckpointV2_ACU 同风格）：
- * - 镜像 frame 结构合法；
- * - vector checkpoint 只允许出现在表格 full checkpoint 所在 frame；
- * - 同一隔离键至多一个 vector checkpoint；
- * - 每条 delta 结构合法，同 frame 内 delta entryId 唯一。
- * 命中不变量返回 null，否则返回可直接写入日志的违规描述。
- */
 export function assertSummaryVectorMirrorFrameInvariantsV2_ACU(
     chat: any[] | null | undefined,
     isolationKey: string,
@@ -293,7 +244,6 @@ export function assertSummaryVectorMirrorFrameInvariantsV2_ACU(
     return null;
 }
 
-// ─── head 解析 ───────────────────────────────────────────────────────────
 
 function buildEmptyResult_ACU(
     status: SummaryVectorMirrorHeadStatus_ACU,
@@ -346,12 +296,6 @@ function sortDeltasBySeq_ACU(
     return indexed.map((item) => item.delta);
 }
 
-/**
- * 对单条 delta 做链一致性预检（R6）：
- * - 同一 delta 内同 rowId 不得出现两次；
- * - row_add 的 rowId 不得已在 head；row_remove 的 rowId 必须在 head。
- * 返回 null 表示可应用，否则返回冲突描述与 rowId。
- */
 function checkDeltaChainConsistency_ACU(
     operations: SummaryVectorIndexMirrorOperationV2_ACU[],
     head: ReadonlyMap<string, SummaryVectorChunkRef_ACU[]>,
@@ -459,8 +403,6 @@ export async function resolveSummaryVectorMirrorHead_ACU(
             stale = true;
             continue;
         }
-        // 基底是最后一个 full checkpoint，之后的 frame 不可能再有 full checkpoint，
-        // 因此这里出现的 vector checkpoint 一定缺少表格锚点。
         if (ref.messageIndex !== base.messageIndex && mirror.checkpoint) {
             diagnostics.push({
                 code: 'misplaced_checkpoint',
@@ -556,8 +498,6 @@ export async function resolveSummaryVectorMirrorHead_ACU(
         checkpoint,
         head,
         vectorRevision: computeSummaryVectorMirrorHeadRevision_ACU(checkpoint.vectorRevision, appliedDeltaEntryIds),
-        // 只列 head 行实际引用的 pack：被 refresh 取代的旧 pack 召回时不必再下载。
-        // GC 可达性另按原始 frame 收集，不受此处影响。
         packRefs: Array.from(packRefsByHash.values()).filter((ref) => usedPackHashes.has(ref.packHash)),
         rowSourceHashes,
         appliedDeltaEntryIds,

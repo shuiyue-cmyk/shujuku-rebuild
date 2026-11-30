@@ -1,15 +1,5 @@
-/**
- * tests/service/runtime/template-vars/if-block-and-condition.test.ts
- * if 块解析器 db/sql 条件类型 + evaluateCondExpression_ACU db:/sql: 前缀 单元测试
- *
- * 策略：mock evaluateDbCondition/evaluateSqlCondition，验证 if 块解析器和条件求值器
- * 对新增 db/sql 类型的正确路由
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// ═══════════════════════════════════════════════════════════════
-// Mock 设置
-// ═══════════════════════════════════════════════════════════════
 
 vi.mock('../../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
@@ -29,14 +19,12 @@ vi.mock('../../../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: vi.fn(() => mockChat),
 }));
 
-// mock cell-utils
 vi.mock('../../../../src/service/runtime/template-vars/cell-utils', () => ({
   evaluateCellExpression_ACU: vi.fn(() => false),
   normalizeOperators_ACU: vi.fn((s: string) => s),
   compareValue_ACU: vi.fn(() => false),
 }));
 
-// mock var-store-and-tags
 vi.mock('../../../../src/service/runtime/template-vars/var-store-and-tags', () => ({
   getRandomVariable_ACU: vi.fn(() => null),
   getCalcVariable_ACU: vi.fn(() => null),
@@ -44,7 +32,6 @@ vi.mock('../../../../src/service/runtime/template-vars/var-store-and-tags', () =
   getMinVariable_ACU: vi.fn(() => null),
 }));
 
-// mock sql-query-var 的 evaluateDbCondition 和 evaluateSqlCondition
 const mockEvaluateDbCondition = vi.fn(() => false);
 const mockEvaluateSqlCondition = vi.fn(() => false);
 const mockGetCurrentFlightModeState = vi.fn(() => ({ enabled: false, hiddenRowIds: [], bigSummarySheetKey: '' }));
@@ -65,9 +52,6 @@ vi.mock('../../../../src/service/flight-mode/flight-mode-hidden-rows', async () 
 import { parseIfBlockRecursive_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU } from '../../../../src/service/runtime/template-vars/if-block-parser';
 import { evaluateCondExpression_ACU } from '../../../../src/service/runtime/template-vars/seed-condition';
 
-// ═══════════════════════════════════════════════════════════════
-// parseIfBlockRecursive_ACU — db/sql 条件类型
-// ═══════════════════════════════════════════════════════════════
 describe('parseIfBlockRecursive_ACU — db/sql 条件类型', () => {
   const context = { seedContent: '', plotContent: '', allTablesJson: {} };
 
@@ -134,11 +118,8 @@ describe('parseIfBlockRecursive_ACU — db/sql 条件类型', () => {
   });
 
   it('db 条件嵌套在 sql 条件中（验证实际解析行为）', () => {
-    // 注意：解析器的嵌套 if 在处理不同类型时，内层 </if> 可能被外层消耗
-    // 这里验证的是解析器的实际行为，而非理想行为
     mockEvaluateSqlCondition.mockReturnValue(true);
     mockEvaluateDbCondition.mockReturnValue(true);
-    // 非嵌套的连续 if 块可以正常工作
     const content = '<if sql="outer">外层</if><if db="inner">内层</if>';
     const result = parseIfBlockRecursive_ACU(content, context);
     expect(result).toBe('外层内层');
@@ -171,9 +152,6 @@ describe('parseIfBlockRecursive_ACU — db/sql 条件类型', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// evaluateCondExpression_ACU — db:/sql: 前缀
-// ═══════════════════════════════════════════════════════════════
 describe('evaluateCondExpression_ACU — db:/sql: 前缀', () => {
   const context = { seedContent: '', plotContent: '', allTablesJson: {} };
 

@@ -1,8 +1,3 @@
-/**
- * worker-pool.ts — 主线程 Worker 池与回退
- * 单例 Blob Worker，处理 worldbookScan / mergeTables / formatTables
- * 失败或 CSP 拦截时回退主线程同步执行
- */
 
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 

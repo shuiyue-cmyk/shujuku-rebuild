@@ -65,7 +65,6 @@ describe('importTableJsonThroughCommit_ACU', () => {
     vi.clearAllMocks();
     mocks.isSqliteMode.mockReturnValue(false);
     mocks.chatIdentifier = 'chat-a';
-    // clearAllMocks 不会清空上个用例未消费的 mockResolvedValueOnce 队列。
     mocks.validateSqliteTemplateDataStrict.mockReset().mockResolvedValue({ success: true });
     mocks.getChatArray.mockReturnValue([{ is_user: true }, { is_user: false, mes: 'AI回复' }]);
     mocks.getCurrentData.mockReturnValue(null);

@@ -1,6 +1,4 @@
-/**
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
@@ -328,7 +326,6 @@ describe('useVisualizerConfigEditing', () => {
     config.renameSheet('背包表');
 
     expect(store.tempData.sheet_a.name).toBe('背包表');
-    // '背包表' 回到当前名（被剔除），'我的背包表' 作为历史名保留。
     expect(store.tempData.sheet_a.sourceData.tableAliases).toEqual(['我的背包表']);
   });
 

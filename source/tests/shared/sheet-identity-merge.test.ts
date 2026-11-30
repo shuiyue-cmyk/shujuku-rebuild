@@ -1,7 +1,3 @@
-/**
- * tests/shared/sheet-identity-merge.test.ts
- * 两代 sheetKey 身份归并纯函数单元测试（零 mock，直接测输入输出）
- */
 import { describe, expect, it } from 'vitest';
 import { mergeLegacySheetIdentities_ACU } from '../../src/shared/sheet-identity-merge';
 import { buildStableSheetKeyCandidate_ACU } from '../../src/shared/sheet-identity';
@@ -45,7 +41,6 @@ describe('mergeLegacySheetIdentities_ACU', () => {
     const result = mergeLegacySheetIdentities_ACU(state);
 
     expect(result.changed).toBe(true);
-    // row_id=1 两侧都有不同的值：winner 行保留，冲突 id 记录、不静默。
     expect(result.remaps).toEqual([{
       fromKey: 'sheet_x9k2f',
       toKey: NEW_KEY,
@@ -143,9 +138,7 @@ describe('mergeLegacySheetIdentities_ACU', () => {
 
   it('同名异构：loser 行按表头名映射到 winner 列（重排/新增列补空），不按位置拼接', () => {
     const state = {
-      // 旧结构：name, state
       sheet_old_hash: { ...makeSheet('主角信息表', []), content: [['row_id', 'name', 'state'], ['1', '名字0', '状态=旧A1']] },
-      // 新结构：state 前移、中间新增 pos 列
       sheet_zhu_jue_xin_xi_biao: { ...makeSheet('主角信息表', []), content: [['row_id', 'state', 'pos', 'name']] },
     } as any;
 
@@ -172,7 +165,6 @@ describe('mergeLegacySheetIdentities_ACU', () => {
       ['1', '名字0'],
       ['2', '名字2'],
     ]);
-    // 只有 row 1 的 legacy_only 有值，才算丢弃了该列的数据；row 2 该列为空不计。
     expect(result.remaps).toEqual([expect.objectContaining({ overriddenRows: 1, appendedRows: 1, conflictingRowIds: [], droppedColumns: ['legacy_only'] })]);
   });
 
@@ -188,8 +180,6 @@ describe('mergeLegacySheetIdentities_ACU', () => {
     expect([...rowIds].sort()).toEqual(['1', '2', '3', '5']);
   });
 
-  // Issue #13 Bug 1：旧随机 key 的显示名恰好是新稳定 key 声明的历史别名（改名后累积），
-  // 两者是同一逻辑表，必须按身份集合（显示名 ∪ tableAliases）归并，而不是只比显示名。
   it('旧 key 显示名与新 key 的显式 tableAliases 重合时归并到新 key，并保留别名身份', () => {
     const SKILL_KEY = buildStableSheetKeyCandidate_ACU('主角技能')!;
     const state = {
@@ -211,7 +201,6 @@ describe('mergeLegacySheetIdentities_ACU', () => {
     }]);
     expect(state.sheet_lEARaBa8).toBeUndefined();
     expect(state[SKILL_KEY].content).toEqual([['row_id', 'name'], ['1', '火球']]);
-    // 旧名已是 winner 的别名，不重复追加。
     expect(state[SKILL_KEY].sourceData.tableAliases).toEqual(['主角技能表']);
   });
 
@@ -258,7 +247,6 @@ describe('mergeLegacySheetIdentities_ACU', () => {
     const result = mergeLegacySheetIdentities_ACU(state);
 
     expect(result.remaps[0]).toEqual(expect.objectContaining({ fromKey: 'sheet_legacy', toKey: INFO_KEY }));
-    // loser 的 sourceData 先按既有语义整体继承，再累积 loser 的显示名；winner 自身名不进别名。
     expect(state[INFO_KEY].sourceData.tableAliases).toEqual(['主角信息表']);
   });
 

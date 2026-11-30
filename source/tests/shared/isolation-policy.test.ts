@@ -15,7 +15,6 @@ describe('isolation-policy（标签隔离退役后的槽位键口径）', () => 
     });
 
     it('聊天槽位键与外置存储 canonical 身份是两套口径：空槽 canonicalize 为 default', () => {
-        // 读写门禁按槽位键判定（'' 合法），身份比较按 canonical 判定（'' -> 'default'）。
         expect(isUsableIsolationSlotKey_ACU('')).toBe(true);
         expect(normalizeSummaryVectorIsolationKey_ACU('')).toBe('default');
         expect(normalizeSummaryVectorIsolationKey_ACU('  Profile-A  ')).toBe('Profile-A');

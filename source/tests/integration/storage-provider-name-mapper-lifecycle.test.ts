@@ -1,13 +1,3 @@
-/**
- * tests/integration/storage-provider-name-mapper-lifecycle.test.ts
- *
- * 覆盖 Provider 置换期间全局 NameMapper 的所有权语义。
- *
- * 这里必须使用真实 name-mapper 与真实 SqlTableService.dispose()：
- * tests/service/table/sql-table-service.test.ts 把 name-mapper 整体 mock 掉，
- * 只能断言调用次数，无法证明 binding 最终是 bound 还是 unbound，
- * 而本次事故的坏态恰好只体现在 binding 上。
- */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('../../src/shared/utils', () => ({
@@ -96,7 +86,6 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     expect(loadA.loaded).toBe(true);
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
 
-    // CHAT_CHANGED 延迟任务重载：新实例完成 hydrate 并发布映射。
     const providerB = new SqlTableService();
     const loadB = await providerB.loadFromData(buildTableData_ACU([['1', '治疗药水', '5']]));
     expect(loadB.loaded).toBe(true);
@@ -105,12 +94,10 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     const ownerAfterB = getGlobalNameMapperOwnershipSnapshot_ACU();
     expect(boundStatusAfterB.binding).toBe('bound');
 
-    // replaceActiveProvider_ACU 先切换 active 引用，再销毁旧实例。
     providerA.dispose();
 
     expect(getGlobalNameMapperStatus_ACU()).toEqual(boundStatusAfterB);
     expect(getGlobalNameMapperOwnershipSnapshot_ACU()).toEqual(ownerAfterB);
-    // 映射仍可用：物理表名与中文列名解析不受旧实例销毁影响。
     expect(getNameMapper().resolveTableName('inventory')).toBe('inventory');
     expect(getNameMapper().resolveColumnName('inventory', '物品名称')).toBe('item_name');
 
@@ -126,7 +113,6 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     const winnerOwner = getGlobalNameMapperOwnershipSnapshot_ACU();
     expect(winnerOwner.binding).toBe('bound');
 
-    // 更早创建的候选晚到完成：不能覆盖更新发布者。
     await staleCandidate.loadFromData(buildTableData_ACU([['1', '铁剑', '3']]));
     expect(getGlobalNameMapperOwnershipSnapshot_ACU()).toEqual(winnerOwner);
 
@@ -174,7 +160,6 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
     expect(getNameMapper().resolveColumnName('inventory', '物品名称')).toBe('item_name');
 
-    // 非法行结构导致替换失败：必须真的失败，且不得保留可信映射或 ready 假象。
     const brokenData = buildTableData_ACU([]);
     brokenData.sheet_0.content = [['row_id', 'item_name', 'quantity'], 'not-an-array'];
     const failed = await provider.replaceAllData(brokenData);
@@ -195,7 +180,6 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     await provider.restoreRuntimeSnapshot(snapshot as Uint8Array);
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
 
-    // stalePeer 从未发布过映射，它的销毁不得影响当前 runtime。
     stalePeer.dispose();
     expect(getGlobalNameMapperStatus_ACU().binding).toBe('bound');
   });
@@ -205,7 +189,6 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     await provider.loadFromData(buildTableData_ACU([['1', '铁剑', '3']]));
     const snapshot = provider.createRuntimeSnapshot() as Uint8Array;
 
-    // 更新的 runtime 接管发布权后，旧实例的恢复不再拥有发布资格。
     const newer = new SqlTableService();
     await newer.loadFromData(buildTableData_ACU([['1', '治疗药水', '5']]));
     const ownerAfterNewer = getGlobalNameMapperOwnershipSnapshot_ACU();
@@ -221,7 +204,6 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     const snapshot = provider.createRuntimeSnapshot() as Uint8Array;
     const viewBefore = mockCurrentJsonTableData;
 
-    // 导出失败时残留的旧 JSON 与恢复后的 engine 不同源，不能拿它发布映射。
     const syncBridge = (provider as any).syncBridge;
     const exportSpy = vi.spyOn(syncBridge, 'exportToTableData').mockImplementation(() => {
       throw new Error('export failed');
@@ -239,14 +221,11 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     await provider.loadFromData(buildTableData_ACU([['1', '铁剑', '3']]));
     const snapshot = provider.createRuntimeSnapshot() as Uint8Array;
 
-    // 第三方视图必须在 await 期间产生，且与本实例进入恢复时捕获的旧值不同，
-    // 否则「无条件写回旧值」这一回归无法被区分出来。
     const thirdPartyView = buildTableData_ACU([['1', '第三方', '9']]);
     const engine = (provider as any).engine;
     const loadSpy = vi.spyOn(engine, 'loadFromBinary').mockImplementation(async () => {
       mockCurrentJsonTableData = thirdPartyView;
     });
-    // 本实例导出失败：它没有成功写入共享视图，因此没有回退资格。
     const exportSpy = vi.spyOn((provider as any).syncBridge, 'exportToTableData').mockImplementation(() => {
       throw new Error('export failed');
     });
@@ -266,15 +245,12 @@ describe('Provider 置换期间的 NameMapper 所有权', () => {
     expect(ownerBefore.binding).toBe('bound');
 
     const failing = new SqlTableService();
-    // 必须构造真正会在 hydrate 阶段失败的输入：存在真实数据行，但行结构非法。
-    // 若只把 content 写成非数组，会被判定为「无数据行」而走合法的空 schema 分支。
     const brokenData = buildTableData_ACU([]);
     brokenData.sheet_0.content = [['row_id', 'item_name', 'quantity'], 'not-an-array'];
     const result = await failing.loadFromData(brokenData);
 
     expect(result.loaded).toBe(false);
     expect(result.error).toContain('sqlite_hydrate_failed');
-    // 旧 runtime 仍活着并合法持有映射，失败候选既不得夺权也不得清空它。
     expect(getGlobalNameMapperOwnershipSnapshot_ACU()).toEqual(ownerBefore);
     expect(getNameMapper().resolveColumnName('inventory', '物品名称')).toBe('item_name');
 

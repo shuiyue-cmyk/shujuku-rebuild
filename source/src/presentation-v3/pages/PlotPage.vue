@@ -113,9 +113,7 @@ type WorldbookSource = 'character' | 'manual';
 const plotPresetStore = usePlotPresetStore();
 const routerStore = useRouterStore();
 const decisionRecallStore = useDecisionRecallStore();
-/** 决策召回「单独召回」生效中：剧情推进暂停，整页灰掉不可编辑。 */
 const paused = computed(() => routerStore.featureGates[FEATURE_FLAG_PLOT_PAUSED] === true);
-/** 确实有任务交给决策召回：提醒这里选的世界书不用于这些任务。 */
 const decisionRecallReplacing = computed(() => decisionRecallStore.replacingPlotTasks
   && decisionRecallStore.plotTaskStatus.matchedTaskNames.length > 0);
 const worldbook = useWorldbookSelector();
@@ -147,7 +145,6 @@ function resolveEntryEmptyText(names: string[]): string {
 
 let entriesRefreshSeq = 0;
 async function refreshWorldbookEntries(): Promise<void> {
-  // 快速切换来源/勾选世界书时，晚到的旧解析结果不得覆盖新列表
   const seq = ++entriesRefreshSeq;
   let names: string[];
   try {
@@ -180,7 +177,6 @@ async function refreshAll(): Promise<void> {
 }
 
 onMounted(() => void refreshAll());
-// 换预设或保存预设后，重新匹配交给决策召回的任务
 watch(() => [plotPresetStore.activePresetName, plotPresetStore.presets], () => decisionRecallStore.refreshFromSettings());
 watchChatChanged_ACU(() => void refreshAll());
 </script>

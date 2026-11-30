@@ -1,7 +1,3 @@
-/**
- * 有界并发映射（移植上游 a43d0569）：结果按输入顺序返回，同时最多运行 limit 个任务。
- * 任一任务抛错时整体 reject（与串行 for-await 的失败语义一致），调用方自行决定如何处理。
- */
 export async function mapWithBoundedConcurrency_ACU<T, R>(
   items: readonly T[],
   limit: number,

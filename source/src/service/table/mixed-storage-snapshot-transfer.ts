@@ -106,7 +106,6 @@ function filename_ACU(storage: 'legacy' | 'v2', decision: MixedStorageDecision_A
   return `TavernDB_mixed_${storage}_${chat}_${isolation}_${decisionId}_${decision.createdAt}.json`;
 }
 
-/** Builds detached, JSON-safe evidence exports. It never reads the live chat reference. */
 export function buildMixedStorageSnapshotTransfer_ACU(decision: MixedStorageDecision_ACU): MixedStorageSnapshotTransfer_ACU {
   const scope = snapshotScope_ACU(decision);
   const legacyPayload: MixedStorageLegacySnapshotPayload_ACU = {

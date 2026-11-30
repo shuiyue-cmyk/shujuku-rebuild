@@ -1,7 +1,3 @@
-/**
- * service/template/chat-scope/chat-scope-plot.ts — Plot Scope 管理
- * 从 chat-scope.ts 拆出的 A 组：剧情作用域的读取、构建、设置、清除
- */
 import { cloneScopedConfigData_ACU, getChatFirstLayerMessage_ACU } from '../../../shared/utils';
 import { ensurePlotPromptsArray_ACU, ensureLoopPromptsArray_ACU, ensurePlotTasksCompat_ACU, getPlotFinalDirectiveFromSource_ACU, normalizePlotPresetSelectionValue_ACU, setPlotPromptContentByIdForSettings_ACU, stripPlotTaskRuntimeApiPresetFields_ACU } from '../../plot/plot-logic';
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
@@ -20,7 +16,6 @@ import { normalizeChatScopedConfigSource_ACU } from './chat-scope-base';
       delete snapshot.promptPresets;
       delete snapshot.lastUsedPresetName;
       delete snapshot.enabled;
-      // 剧情世界书选择以角色卡为单位持久化（plotWorldbookConfigByCharacter），不进聊天快照。
       delete snapshot.plotWorldbookConfig;
 
       ensurePlotPromptsArray_ACU(snapshot);

@@ -249,7 +249,6 @@ describe('块 5 复审 R5-07 / R5-10：flush 提交前复核镜像与代次', ()
     h.embeddingGate = { started, wait };
     const flushP = flushSummaryVectorMirrorNow_ACU({ isolationKey: 'iso', sourceTableKey: 'sheet_summary' });
     await startedP;
-    // 模拟并发 rebuild：checkpoint 被替换（新 vectorRevision），旧计划已基于过期 head。
     const frame = h.chat[0].TavernDB_ACU_IsolatedData.iso.storageFrame;
     frame.summaryVectorIndexFrame = { ...frame.summaryVectorIndexFrame, checkpoint: { ...frame.summaryVectorIndexFrame.checkpoint, vectorRevision: 'rev-rebuilt' } };
     release();

@@ -1,23 +1,4 @@
-/**
- * tests/service/runtime/mvu-analysis-gate.test.ts
- * MVU「额外模型解析」延后闸门 + 解析完成联动重跑 行为契约
- *
- * 覆盖（与需求逐条对应）：
- *   ① MVU 不在场 → 同步放行、零定时器、零行为差；
- *   ② isDuringExtraAnalysis()===true → 挂起，ended 后放行且只放行一次（重复触发并入同一次等待）；
- *   ③ 观察窗内收到 started → 转入挂起等待；
- *   ④ 观察窗窗满仍无 started → 放行；
- *   ⑤ 挂起满 240s → 强制放行 + logWarn；
- *   ⑥ 并发深度交叉：started×2 → ended×1 不放行，ended×2 才放行；
- *   ⑦ 已登记楼收到 ended → 两个集合记录被清 + 重跑一轮；未登记楼 ended → 不重跑；
- *   ⑧ 开关关闭 → 全部现状行为（不等待、不清记录、不重跑）；
- *   ⑨ ended 丢失（事件被吞）→ 2s 轮询见 flag false 放行。
- *
- * W1/W3 判重集合走真实 optimization-cache-storage（jsdom 下 window + localStorage 双层），
- * 因此 ⑦ 同时是「按 messageId 删除 API」与自动链判重语义的联合回归。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -63,14 +44,12 @@ import {
   recordAutoTableFillProcessed_ACU,
 } from '../../../src/data/storage/optimization-cache-storage';
 
-/** 假 window.Mvu：只暴露本模块用到的 isDuringExtraAnalysis。 */
 function installFakeMvu(during = false): { during: boolean } {
   const state = { during };
   (window as any).Mvu = { isDuringExtraAnalysis: () => state.during };
   return state;
 }
 
-/** 假宿主 eventSource：与 SillyTavern_API_ACU.eventSource 同形状（on/off/手工 emit）。 */
 function createFakeEventSource() {
   const handlers = new Map<string, Array<(...args: any[]) => void>>();
   return {
@@ -90,7 +69,6 @@ function createFakeEventSource() {
   };
 }
 
-/** 记录 promise 落定值而不 await 它（配合 fake timers 检查「是否还挂着」）。 */
 function track(promise: Promise<MvuGateResult_ACU>) {
   const box: { value: MvuGateResult_ACU | null } = { value: null };
   let resolveCount = 0;
@@ -125,7 +103,6 @@ describe('① MVU 不在场：闸门零开销放行，与上线前逐字一致',
   it('无 window.Mvu → 同步放行（reason=mvu_absent），不建任何定时器', async () => {
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
 
-    // 只让微任务跑完，不推进任何定时器
     await vi.advanceTimersByTimeAsync(0);
 
     expect(waiter.box.value).not.toBeNull();
@@ -175,7 +152,7 @@ describe('① MVU 不在场：闸门零开销放行，与上线前逐字一致',
     try {
       const waiter = track(waitForMvuAnalysisToSettle_ACU());
       await vi.advanceTimersByTimeAsync(0);
-      expect(waiter.box.value).toBeNull(); // 挂起了，说明 parent 上的实例被认出来了
+      expect(waiter.box.value).toBeNull();
       expect(getMvuAnalysisGateState_ACU().phase).toBe('suspend');
     } finally {
       Object.defineProperty(window, 'parent', { value: window, configurable: true, writable: true });
@@ -215,7 +192,6 @@ describe('② 解析在飞：挂起等待，ended 后放行且只放行一次', 
     await vi.advanceTimersByTimeAsync(1000);
     expect(first.box.value).toBeNull();
     expect(second.box.value).toBeNull();
-    // 只有一处在飞（复用同一个等待），因此只登记了一次挂起日志
     expect(getMvuAnalysisGateState_ACU().waiting).toBe(true);
 
     mvu.during = false;
@@ -226,7 +202,6 @@ describe('② 解析在飞：挂起等待，ended 后放行且只放行一次', 
     expect(second.resolved).toBe(1);
     expect(first.box.value!.reason).toBe('analysis_ended');
     expect(second.box.value!.reason).toBe('analysis_ended');
-    // 创建者继续跑；合并方必须被标记丢弃（正文替换非幂等，两边都跑=同楼双烧 AI）
     expect(first.box.value!.mergedIntoExisting).toBe(false);
     expect(second.box.value!.mergedIntoExisting).toBe(true);
   });
@@ -256,12 +231,11 @@ describe('③④ 观察窗：窗内 started 挂起，窗满无 started 放行', 
 
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(3000);
-    expect(waiter.box.value).toBeNull(); // 窗未满，继续等
+    expect(waiter.box.value).toBeNull();
 
     mvu.during = true;
     es.emit(MVU_ANALYSIS_STARTED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU);
-    // 已转入挂起态：观察窗到期不再放行
     expect(waiter.box.value).toBeNull();
     expect(getMvuAnalysisGateState_ACU().phase).toBe('suspend');
 
@@ -293,7 +267,7 @@ describe('③④ 观察窗：窗内 started 挂起，窗满无 started 放行', 
     attachMvuAnalysisGate_ACU({ eventSource: es });
 
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
-    mvu.during = true;              // 没有 started 事件，只翻旗标
+    mvu.during = true;
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU);
     expect(waiter.box.value).toBeNull();
     expect(getMvuAnalysisGateState_ACU().phase).toBe('suspend');
@@ -338,12 +312,11 @@ describe('⑥ 并发深度交叉：started×2 → ended×1 不放行，ended×2 
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(0);
     expect(getMvuAnalysisGateState_ACU().depth).toBe(1);
-    expect(waiter.box.value).toBeNull(); // 还有一轮在飞，不放行
+    expect(waiter.box.value).toBeNull();
 
     mvu.during = true;
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(0);
-    // 本轮 ended 早于 flag 复位（flag 在 finally 才 false）→ 250ms 复检收口
     expect(waiter.box.value).toBeNull();
     mvu.during = false;
     await vi.advanceTimersByTimeAsync(250);
@@ -372,7 +345,7 @@ describe('⑨ ended 丢失：2s 轮询第二把钥匙放行', () => {
     await vi.advanceTimersByTimeAsync(MVU_GATE_POLL_INTERVAL_MS_ACU - 1);
     expect(waiter.box.value).toBeNull();
 
-    mvu.during = false;   // 解析真的结束了，但 ended 事件没送达
+    mvu.during = false;
     await vi.advanceTimersByTimeAsync(MVU_GATE_POLL_INTERVAL_MS_ACU);
     expect(waiter.box.value!.reason).toBe('poll_fallback');
     expect(waiter.box.value!.suspended).toBe(true);
@@ -387,16 +360,15 @@ describe('⑨ ended 丢失：2s 轮询第二把钥匙放行', () => {
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     mvu.during = true;
     es.emit(MVU_ANALYSIS_STARTED_EVENT_ACU);
-    es.emit(MVU_ANALYSIS_STARTED_EVENT_ACU);   // 两轮 started，只有一轮 ended 会来
+    es.emit(MVU_ANALYSIS_STARTED_EVENT_ACU);
     mvu.during = false;
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(0);
-    expect(waiter.box.value).toBeNull();       // 深度仍为 1，ended 钥匙不放行
+    expect(waiter.box.value).toBeNull();
     expect(getMvuAnalysisGateState_ACU().depth).toBe(1);
 
     await vi.advanceTimersByTimeAsync(MVU_GATE_POLL_INTERVAL_MS_ACU);
     expect(waiter.box.value!.reason).toBe('poll_fallback');
-    // 幽灵深度已清零，不会把下一次判定永远挂起
     expect(getMvuAnalysisGateState_ACU().depth).toBe(0);
   });
 });
@@ -427,7 +399,7 @@ describe('⑦ [W5] 解析完成 / 手动重试联动重跑', () => {
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
 
     await vi.advanceTimersByTimeAsync(MVU_RERUN_DEBOUNCE_MS_ACU - 1);
-    expect(rerun).not.toHaveBeenCalled(); // 3s 防抖窗口内还没重跑
+    expect(rerun).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
 
     expect(rerun).toHaveBeenCalledTimes(1);
@@ -459,9 +431,9 @@ describe('⑦ [W5] 解析完成 / 手动重试联动重跑', () => {
 
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(1000);
-    es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);   // 同楼第二次 ended（重试连点）
+    es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(1000);
-    es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);   // 第三次
+    es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(MVU_RERUN_DEBOUNCE_MS_ACU + 1000);
 
     expect(rerun).toHaveBeenCalledTimes(1);
@@ -528,8 +500,6 @@ describe('⑦ [W5] 解析完成 / 手动重试联动重跑', () => {
       await vi.advanceTimersByTimeAsync(MVU_RERUN_DEBOUNCE_MS_ACU + 1);
 
       expect(rerun).toHaveBeenCalledTimes(1);
-      // 忽略模式下填表触发的重跑不得捎带清掉替换凭证，否则后续正常事件会在
-      // MVU 改过的楼上重跑正文替换（设置承诺「MVU 结束后也不重跑」替换）。
       expect(findAutoTableFillProcessedEntry_ACU(11, 'chat-a')).toBeNull();
       expect(findAutoOptimizationProcessedEntry_ACU(11, 'chat-a')).not.toBeNull();
     } finally {
@@ -559,7 +529,7 @@ describe('事件接线与卸载', () => {
 
     const es2 = createFakeEventSource();
     attachMvuAnalysisGate_ACU({ eventSource: es2 });
-    expect(es.handlerCount(MVU_ANALYSIS_ENDED_EVENT_ACU)).toBe(0); // 旧监听已注销
+    expect(es.handlerCount(MVU_ANALYSIS_ENDED_EVENT_ACU)).toBe(0);
     expect(es2.handlerCount(MVU_ANALYSIS_ENDED_EVENT_ACU)).toBe(1);
   });
 
@@ -569,7 +539,6 @@ describe('事件接线与卸载', () => {
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU);
     expect(waiter.box.value!.reason).toBe('observation_window_elapsed');
-    // 没有事件通道时，入场 flag true 仍走判定序①挂起（不依赖 started 事件）
     mvu.during = true;
     const second = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU);
@@ -579,7 +548,6 @@ describe('事件接线与卸载', () => {
 });
 
 describe('⑩ 自适应降窗：连续未见 started 的聊天免交每轮 5s 观察税', () => {
-  /** 跑满一轮「窗满放行」（=一次 miss）。 */
   async function runWindowElapsedRound() {
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU);
@@ -592,12 +560,12 @@ describe('⑩ 自适应降窗：连续未见 started 的聊天免交每轮 5s �
 
     await runWindowElapsedRound();
     await runWindowElapsedRound();
-    expect(getMvuAnalysisGateState_ACU().observeBypassed).toBe(false); // 2 轮还不够
+    expect(getMvuAnalysisGateState_ACU().observeBypassed).toBe(false);
     await runWindowElapsedRound();
     expect(getMvuAnalysisGateState_ACU().observeBypassed).toBe(true);
 
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
-    await vi.advanceTimersByTimeAsync(0); // 不推进任何定时器即放行
+    await vi.advanceTimersByTimeAsync(0);
     expect(waiter.box.value!.reason).toBe('observation_bypassed');
     expect(waiter.box.value!.delayed).toBe(false);
     expect(waiter.box.value!.suspended).toBe(false);
@@ -620,7 +588,6 @@ describe('⑩ 自适应降窗：连续未见 started 的聊天免交每轮 5s �
     expect(getMvuAnalysisGateState_ACU().observeBypassed).toBe(false);
     expect(getMvuAnalysisGateState_ACU().observeMissCount).toBe(0);
 
-    // 下一轮重新开观察窗（不再同步放行）
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU - 1);
     expect(waiter.box.value).toBeNull();
@@ -655,7 +622,7 @@ describe('⑩ 自适应降窗：连续未见 started 的聊天免交每轮 5s �
     h.chatKey = 'chat-b';
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU - 1);
-    expect(waiter.box.value).toBeNull(); // 新聊天重新开窗
+    expect(waiter.box.value).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
     expect(waiter.box.value!.reason).toBe('observation_window_elapsed');
   });
@@ -667,7 +634,6 @@ describe('⑩ 自适应降窗：连续未见 started 的聊天免交每轮 5s �
     await runWindowElapsedRound();
     await runWindowElapsedRound();
 
-    // 第 3 轮窗内真解析来了：started→ended 正常挂起放行（非窗满，不记 miss）
     const waiter = track(waitForMvuAnalysisToSettle_ACU());
     mvu.during = true;
     es.emit(MVU_ANALYSIS_STARTED_EVENT_ACU);
@@ -675,9 +641,8 @@ describe('⑩ 自适应降窗：连续未见 started 的聊天免交每轮 5s �
     es.emit(MVU_ANALYSIS_ENDED_EVENT_ACU);
     await vi.advanceTimersByTimeAsync(0);
     expect(waiter.box.value!.reason).toBe('analysis_ended');
-    expect(getMvuAnalysisGateState_ACU().observeMissCount).toBe(0); // started 已清零
+    expect(getMvuAnalysisGateState_ACU().observeMissCount).toBe(0);
 
-    // 下一轮仍开观察窗（没被 2+1 轮误降）
     const next = track(waitForMvuAnalysisToSettle_ACU());
     await vi.advanceTimersByTimeAsync(MVU_GATE_OBSERVE_WINDOW_MS_ACU - 1);
     expect(next.box.value).toBeNull();

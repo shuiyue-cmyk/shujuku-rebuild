@@ -1,9 +1,3 @@
-/**
- * tests/data/gateways/vector-rerank-gateway.test.ts
- * Rerank 条数守卫。provider 按 top_n 截断（返回条数 < documents.length）
- * 或索引重复未全覆盖时，网关必须显式抛错，让调用方（runtime rerankCandidates_ACU）
- * 整批回退 embedding 排序，杜绝 rerankScore 与 embedding score 混排。
- */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createRerankScores_ACU,
@@ -79,7 +73,6 @@ describe('跨源（CORS）失败归类', () => {
         expect(message).toContain('API 提供商未允许跨源访问（CORS）');
         expect(message).toContain('Access-Control-Allow-Origin');
         expect(message).toContain('中转地址');
-        // 原始错误保留：真断网与跨源被拒同形，排查时不能丢。
         expect(message).toContain('Failed to fetch');
     });
 
@@ -181,7 +174,6 @@ describe('createRerankScores_ACU 分批', () => {
     expect(byIndex.get(0)).toBeCloseTo(0);
     expect(byIndex.get(10)).toBeCloseTo(0.1);
     expect(byIndex.get(24)).toBeCloseTo(0.24);
-    // 每批请求都带同一个 query 与 model。
     fetchMock.mock.calls.forEach((call: any) => {
       const body = JSON.parse(String(call[1].body));
       expect(body.query).toBe('q');
@@ -190,8 +182,6 @@ describe('createRerankScores_ACU 分批', () => {
   });
 
   it('批内返回越界 index 被丢弃后触发 V1-f 条数守卫（整体抛错，不混排）', async () => {
-    // TT 适配：上游该用例期望返回 2 条部分结果；本库 V1-f 覆盖度守卫要求整批回退，
-    // 合并后 2/20 条即抛「条数不完整」，由调用方回退 embedding 排序。
     const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
       const documents = JSON.parse(String(init.body)).documents as string[];
       return jsonResponse(200, { results: [{ index: 0, relevance_score: 0.5 }, { index: documents.length + 3, relevance_score: 0.99 }] });

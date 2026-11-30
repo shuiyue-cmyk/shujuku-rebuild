@@ -83,7 +83,6 @@ export interface UbPromptSegment {
   mainSlot?: 'A' | 'B' | '';
   isMain?: boolean;
   isMain2?: boolean;
-  /** 段启用开关（仅 showEnabled 时可编辑）；undefined 视为启用。 */
   enabled?: boolean;
 }
 

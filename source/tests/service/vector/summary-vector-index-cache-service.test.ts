@@ -137,8 +137,6 @@ describe('summary vector missing external file recovery helpers', () => {
   });
 
   it('缓存清理 helper 未显式返回 true 时逐处记录警告且不报告清理干净', async () => {
-    // 喂 undefined（而非显式 false）：`undefined === false` 为假，故若告警判据被改回 `=== false`
-    // 则本用例的告警断言失败；同时锚定 cacheCleared 的严格 `=== true` 聚合（undefined 不算成功）。
     h.deleteTemp.mockResolvedValue(undefined);
     h.deleteHot.mockResolvedValue(undefined);
 
@@ -254,8 +252,6 @@ describe('clearAllSummaryVectorIndexFlushQueues_ACU', () => {
     h.chatKey = 'chat-a';
     h.isolationKey = 'iso-a';
     h.tables = { sheet_summary: { name: '纪要表', content: [['id'], ['r1']] } };
-    // 复刻真实 resolveCurrentSummaryVectorFlushScope_ACU 的契约：scope 不完整即抛错。
-    // 生产代码正是靠这个抛出走 fail-closed（不做任何删除），mock 若不抛该用例就失去判别力。
     h.resolveScope.mockImplementation((params: any) => {
       if (!String(h.chatKey || '').trim()) throw new Error('清理交火向量 flush 队列失败：当前聊天标识为空');
       if (!String(params.sourceTableKey || '').trim()) throw new Error('清理交火向量 flush 队列失败：纪要表标识为空');
@@ -271,11 +267,6 @@ describe('clearAllSummaryVectorIndexFlushQueues_ACU', () => {
     h.deleteFlushTask.mockResolvedValue(true);
   });
 
-  /**
-   * 按真实存储语义安装 flush 任务 fake：严格删除返回 true 即从后续 list 中消失。
-   * 生产实现在清扫后会**复读一次**列表确认没留下残留，因此固定数组 mock（删除后仍返回同一条）
-   * 会把"清干净"误判成"有残留"——那正是这条 fake 要挡住的假保证。
-   */
   function seedFlushTasks_ACU(
     records: any[],
     options: { deleteResult?: (scopeKey: string) => any } = {},
@@ -304,16 +295,13 @@ describe('clearAllSummaryVectorIndexFlushQueues_ACU', () => {
       failed: false,
     });
 
-    // 顺序即协议：墓碑必须先于删除落地，否则在飞 runner 可能复活当前 scope 数据。
     expect(h.clearFlushCurrentScope).toHaveBeenCalledWith({ isolationKey: 'iso-a', sourceTableKey: 'sheet_summary' });
     expect(h.clearFlushCurrentScope.mock.invocationCallOrder[0]).toBeLessThan(h.deleteFlushTask.mock.invocationCallOrder[0]);
-    // 当前 scope 的墓碑必须保留：删掉它等于放行在飞 runner 复活数据。
     expect(h.deleteFlushTask).not.toHaveBeenCalledWith(CURRENT_SCOPE_KEY);
     expect(h.deleteFlushTask).toHaveBeenCalledWith('scope-other');
   });
 
   it('清扫后复读仍有残留（并发重建/删除未生效）时不得谎报已清空', async () => {
-    // 删除返回 true 但记录仍在（复读能看到）——只有复读校验能抓住这种"假清空"。
     const records = [task('scope-other')];
     h.listFlushTasks.mockImplementation(async () => records.map(record => ({ ...record })));
     h.deleteFlushTask.mockResolvedValue(true);
@@ -339,9 +327,6 @@ describe('clearAllSummaryVectorIndexFlushQueues_ACU', () => {
   });
 
   it('严格删除返回 undefined 时同样按未清干净上报（不得写成 !== false 的 fail-open）', async () => {
-    // 喂 undefined 而非 false：`undefined === false` 为假，故若判据被改成 `!== false`
-    // 则 undefined 会被当成清理成功，本用例即红。契约是 Promise<boolean>，无 undefined 出口，
-    // 但正是这条判据防住未来误引入 Promise<void> helper 时的静默 fail-open。
     seedFlushTasks_ACU([task('scope-other')], { deleteResult: () => undefined });
 
     await expect(clearAllSummaryVectorIndexFlushQueues_ACU()).resolves.toEqual({

@@ -1,6 +1,4 @@
-/**
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const chatState = { id: 'chat', fullRange: false };
@@ -79,7 +77,6 @@ async function loadFlow() {
 beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('useDataManagement', () => {
-  // 危险操作的路径与聊天在确认前冻结，执行时核对；切了聊天就不执行，路径以确认时为准。
   it('R10A-01：确认期间切换聊天时删除不执行并提示', async () => {
     const d = await loadFlow();
     const scope = d.flow.captureActionScope();
@@ -97,7 +94,7 @@ describe('useDataManagement', () => {
     const scope = d.flow.captureActionScope();
     const expectedPath = d.flow.resolveDeletionPath('all');
     expect(expectedPath).toBe('range');
-    chatState.fullRange = true; // 确认期间楼层变化：此刻重算会变成硬清空
+    chatState.fullRange = true;
 
     await d.flow.deleteLocalData('all', { expectedPath, scope });
 
@@ -128,7 +125,6 @@ describe('useDataManagement', () => {
     expect(d.commit).toHaveBeenCalledWith('plan-1', { confirmOrphanDataReplace: true });
   });
 
-  // 恢复默认是多步 await 序列，每一步都现读当前聊天；切了聊天必须停在原地。
   it('R10A-04：确认期间切换聊天时恢复默认不执行任何步骤', async () => {
     const d = await loadFlow();
     const scope = d.flow.captureActionScope();
@@ -189,14 +185,11 @@ describe('useDataManagement', () => {
 
     await d.flow.deleteLocalData('all');
 
-    // runtime 回落由 purge 服务内部完成，UI 层不再 loadOrCreate/reloadProvider；
-    // 世界书清理也由 purge 内部完成。UI 层只刷新合并视图让面板展示模板空结构。
     expect(d.loadOrCreate).not.toHaveBeenCalled();
     expect(d.reloadProvider).not.toHaveBeenCalled();
     expect(d.refreshMerged).toHaveBeenCalledOnce();
     expect(d.cleanupWorldbook).not.toHaveBeenCalled();
     expect(d.deleteGenerated).not.toHaveBeenCalled();
-    // 本页 refresh 与成功 toast 保留。
     expect(d.toastSuccess).toHaveBeenCalled();
   });
 

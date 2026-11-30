@@ -61,8 +61,6 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   setChatSheetGuideDataForIsolationKey_ACU: mocks.setGuide,
 }));
 vi.mock('../../../src/shared/utils', () => ({ logWarn_ACU: vi.fn() }));
-// init frame 写入已收敛到 persist 层入口；此处 mock 忠实复刻其 frame 拼装行为，
-// 入口自身的单根断言与参数校验在 storage-frame-v2-persist.test.ts 中直接单测。
 vi.mock('../../../src/service/table/storage-frame-v2-persist', () => ({
   writeInitFullCheckpointFrameV2_ACU: mocks.writeInitFrame,
 }));
@@ -120,7 +118,6 @@ describe('resetCurrentChatTableStateFromTemplate_ACU', () => {
       {
         is_user: false,
         mes: 'ai-1',
-        // 旧时代遗留楼层：容器是 JSON 字符串，既有当前 '' 槽的旧数据，也有别的标签槽
         TavernDB_ACU_IsolatedData: JSON.stringify({
           '': { independentData: { sheet_old: { name: '旧默认槽表' } }, modifiedKeys: [], updateGroupKeys: [] },
           tagA: { independentData: { sheet_a: { name: '别的标签表' } }, modifiedKeys: [], updateGroupKeys: [] },
@@ -136,14 +133,10 @@ describe('resetCurrentChatTableStateFromTemplate_ACU', () => {
 
     expect(result).toMatchObject({ saved: true, messageIndex: 1 });
     const floor1 = mocks.chat[1].TavernDB_ACU_IsolatedData;
-    // 修复前：reset 循环只处理对象形态，字符串容器整个逃过清理——当前标签的旧槽数据在「游戏初始化」后原样残留。
     expect(typeof floor1).toBe('object');
-    // 当前隔离键的旧槽已清掉，init frame 由 persist 写入口落到 '' 槽
     expect(floor1[''].independentData).toBeUndefined();
     expect(floor1[''].storageFrame.checkpoint).toBeDefined();
-    // 其他标签槽原样保留
     expect(floor1.tagA.independentData.sheet_a.name).toBe('别的标签表');
-    // 解析失败的损坏串不静默销毁，原样保留
     expect(mocks.chat[2].TavernDB_ACU_IsolatedData).toBe(corruptedRaw);
   });
 
@@ -347,7 +340,6 @@ describe('resetCurrentChatTableStateFromTemplate_ACU', () => {
     });
 
     expect(result).toMatchObject({ saved: true });
-    // 无 DDL 表在 sqlite 模式必须走 hydrate，且授权 runtime fallback（与 table-import-service 语义一致）。
     expect(mocks.hydrateStrict).toHaveBeenCalledTimes(1);
     expect(mocks.hydrateStrict).toHaveBeenCalledWith(
       expect.any(Object),

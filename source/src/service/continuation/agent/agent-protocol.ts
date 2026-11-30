@@ -1,11 +1,3 @@
-/**
- * service/continuation/agent/agent-protocol.ts — Agent 文本协议解析
- *
- * 内部 AI 没有原生工具调用能力，所有动作都通过模型输出的 JSON 块表达。
- * 项目里既有的大纲链路证明：尾部 assistant 段在实际后端只起格式示范作用，
- * 模型常常重新完整输出而不是续写。所以解析必须同时容忍两种返回形态：
- * 直接输出完整 JSON，或只续写预填充之后的部分。
- */
 
 import { ContinuationValidationError_ACU, createContinuationError_ACU } from '../model';
 import { parseJsonLenient_ACU, parseSqlJsonValue_ACU, salvageTruncatedJson_ACU, stripReasoningBlocks_ACU } from '../lenient-text';
@@ -65,7 +57,6 @@ function readTextList_ACU(value: unknown): string[] {
   return value.map(readText_ACU).filter(Boolean);
 }
 
-/** 单次解析里最多扫描的顶层配平对象数，防止超长返回里的花括号碎片拖垮解析。 */
 const JSON_OBJECT_SCAN_LIMIT_ACU = 6;
 
 function balancedObjectFrom_ACU(text: string, start: number): { json: string; end: number } | null {
@@ -87,11 +78,6 @@ function balancedObjectFrom_ACU(text: string, start: number): { json: string; en
   return null;
 }
 
-/**
- * 从任意文本里提取首个配平的 JSON 对象。
- * @param text 模型返回的原始文本，可能带 Markdown 围栏或前后解释
- * @returns 提取到的 JSON 子串；找不到返回 null
- */
 export function extractFirstJsonObject_ACU(text: string): string | null {
   if (typeof text !== 'string') return null;
   const start = text.indexOf('{');
@@ -99,11 +85,6 @@ export function extractFirstJsonObject_ACU(text: string): string | null {
   return balancedObjectFrom_ACU(text, start)?.json ?? null;
 }
 
-/**
- * 从任意文本里依次提取多个顶层配平 JSON 对象（已消费区间内的嵌套对象不重复提取）。
- * @param text 模型返回的原始文本
- * @returns 提取到的 JSON 子串列表，最多 6 个
- */
 export function extractJsonObjects_ACU(text: string): string[] {
   if (typeof text !== 'string') return [];
   const objects: string[] = [];
@@ -113,7 +94,6 @@ export function extractJsonObjects_ACU(text: string): string[] {
     if (start < 0) break;
     const balanced = balancedObjectFrom_ACU(text, start);
     if (!balanced) {
-      // 从该花括号起无法配平（多半是散文里的孤立花括号），跳过它继续找。
       cursor = start + 1;
       continue;
     }
@@ -127,12 +107,10 @@ function stripMarkdownFences_ACU(text: string): string {
   return text.replace(/```[a-zA-Z]*\n?/g, '').trim();
 }
 
-/** 统一的原文预处理：剥推理块。围栏由花括号扫描天然跳过，不在这里处理。 */
 function normalizeModelText_ACU(raw: string | null | undefined): string {
   return typeof raw === 'string' ? stripReasoningBlocks_ACU(raw) : '';
 }
 
-/** 在候选文本里按优先级提取全部可解析的顶层对象（严格失败时走宽松 JSON）。 */
 function parseObjectsFrom_ACU(candidate: string): Record<string, unknown>[] {
   const records: Record<string, unknown>[] = [];
   for (const extracted of extractJsonObjects_ACU(candidate)) {
@@ -142,18 +120,9 @@ function parseObjectsFrom_ACU(candidate: string): Record<string, unknown>[] {
   return records;
 }
 
-/**
- * 解析一份 Agent 协议载荷。对返回形态宽容：模型可以完整重输 JSON、只续写预填充、
- * 或在 JSON 前后写自然语言——运行时按判别键从全文中挑出正确的动作对象。
- * @param raw 模型返回的原始文本
- * @param prefill 该请求尾段预填充文本，可为空
- * @param requiredKeys 协议对象的判别键，含任意一个即视为目标对象；缺省不判别
- * @returns 解析出的对象
- */
 export function parseAgentJsonPayload_ACU(raw: string | null | undefined, prefill = '', requiredKeys: readonly string[] = []): Record<string, unknown> {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) failProtocol_ACU('内部 AI 返回为空');
-  // 剥掉围栏后以 { 开头视为完整重输，原文优先；否则视为续写预填充，拼接候选优先。
   const looksComplete = stripMarkdownFences_ACU(text).startsWith('{');
   const candidates = looksComplete || !prefill ? [text, `${prefill}${text}`] : [`${prefill}${text}`, text];
   let firstParsed: Record<string, unknown> | null = null;
@@ -163,24 +132,15 @@ export function parseAgentJsonPayload_ACU(raw: string | null | undefined, prefil
       if (!firstParsed) firstParsed = parsed;
     }
   }
-  // 没有对象命中判别键时退回首个可解析对象，让上层契约校验给出准确的字段级报错。
   if (firstParsed) return firstParsed;
   failProtocol_ACU(`返回内容不包含可解析的 JSON 对象。模型返回片段：${text.trim().slice(0, 300)}`);
 }
 
 export interface AgentJsonPayloadDraft_ACU {
   payload: Record<string, unknown>;
-  /** 输出在 JSON 中途被截断，payload 只含抢救出的完整条目。 */
   truncated: boolean;
 }
 
-/**
- * 契约载荷的草稿解析：完整 JSON 直接返回；配平失败时尝试抢救截断的 JSON——保留已写完的
- * 条目、丢掉未完成的尾部，并标记 truncated，让调用方向模型索要“剩余条目”而不是整份重来。
- * @param raw 模型返回的原始文本
- * @param prefill 尾段预填充
- * @param requiredKeys 契约对象判别键
- */
 export function parseAgentJsonPayloadDraft_ACU(raw: string | null | undefined, prefill = '', requiredKeys: readonly string[] = []): AgentJsonPayloadDraft_ACU {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) failProtocol_ACU('内部 AI 返回为空');
@@ -191,9 +151,6 @@ export function parseAgentJsonPayloadDraft_ACU(raw: string | null | undefined, p
     const stripped = stripMarkdownFences_ACU(candidate);
     const start = stripped.indexOf('{');
     if (start < 0) continue;
-    // 逐个候选判定：首个 { 能配平就按完整对象解析；配不平才视为截断去抢救。
-    // 决不能对已经完整的原文再去试“预填充 + 原文”的拼接——预填充以未闭合引号结尾，拼上完整 JSON
-    // 后必然配不平，会被当成截断抢救出一份没有 delta 的假载荷，让子代理“成功”却什么都没写。
     if (balancedObjectFrom_ACU(stripped, start)) {
       for (const parsed of parseObjectsFrom_ACU(stripped)) {
         if (!requiredKeys.length || requiredKeys.some(key => key in parsed)) return { payload: parsed, truncated: false };
@@ -220,15 +177,12 @@ function parseDelegations_ACU(value: unknown): AgentDelegation_ACU[] {
     const prompt = readText_ACU(raw.prompt);
     if (!agentName) failProtocol_ACU(`delegations[${index}].agentName 不能为空`);
     if (!prompt) failProtocol_ACU(`delegations[${index}].prompt 不能为空`);
-    // 旧协议的 writes 字段静默忽略：写入范围由子代理职责固定决定，不再由主 Agent 授权。
     return { agentName, prompt, reads: readTextList_ACU(raw.reads) };
   });
 }
 
-/** 单次 read 调用最多允许的地址数，防止一口气抄全目录。 */
 const READ_ADDRESS_LIMIT_ACU = 8;
 
-/** search 单次调用默认与上限的返回条数。 */
 export const AGENT_SEARCH_DEFAULT_MAX_RESULTS_ACU = 30;
 export const AGENT_SEARCH_MAX_RESULTS_CAP_ACU = 100;
 
@@ -247,11 +201,6 @@ function parseSearchScope_ACU(value: unknown): AgentSearchScope_ACU[] {
   return scopes.length ? scopes : [...AGENT_SEARCH_SCOPES_ACU];
 }
 
-/**
- * 把一个 JSON 载荷解析成工具调用。
- * @param payload 已解析且 action 为 read / search 的载荷
- * @returns 工具调用对象；字段非法时抛可回灌的协议错误
- */
 export function parseAgentToolCall_ACU(payload: Record<string, unknown>): AgentToolCall_ACU {
   const action = readText_ACU(payload.action);
   if (action === 'read') {
@@ -275,14 +224,12 @@ export function parseAgentToolCall_ACU(payload: Record<string, unknown>): AgentT
   failProtocol_ACU(`工具动作必须是 read / search，实际收到：${action || '(空)'}`);
 }
 
-/** 一次输出里最多接受的工具调用数（与 JSON 扫描上限一致）。 */
 export const AGENT_TOOL_BATCH_LIMIT_ACU = JSON_OBJECT_SCAN_LIMIT_ACU;
 
 interface ParsedActionObjects_ACU {
   records: Record<string, unknown>[];
 }
 
-/** 按 parseAgentJsonPayload 的候选优先级提取全部带 action 键的顶层对象。 */
 function collectActionObjects_ACU(raw: string | null | undefined, prefill: string): ParsedActionObjects_ACU {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) failProtocol_ACU('内部 AI 返回为空（或只有推理文字，没有任何动作 JSON）');
@@ -295,16 +242,6 @@ function collectActionObjects_ACU(raw: string | null | undefined, prefill: strin
   failProtocol_ACU(`返回内容不包含带 action 字段的 JSON 对象。模型返回片段：${text.trim().slice(0, 300)}`);
 }
 
-/**
- * 解析主 Agent 的一次完整输出。
- *
- * 输出里出现任意 read / search 对象时，本次视为工具并发批次：收集全部工具调用同时执行，
- * 混入的决策动作被忽略（决策必须在拿到工具结果后单独输出）。否则按单动作解析。
- * @param raw 模型返回的原始文本
- * @param prefill 尾段预填充
- * @param allowDelegate 本轮是否仍允许派工
- * @returns 判别联合形式的动作对象（可能是 tools 批次）
- */
 export function parseAgentMainOutput_ACU(raw: string | null | undefined, prefill: string, allowDelegate: boolean): AgentMainAction_ACU {
   const { records } = collectActionObjects_ACU(raw, prefill);
   const toolRecords = records.filter(record => { const action = readText_ACU(record.action); return action === 'read' || action === 'search'; });
@@ -315,12 +252,6 @@ export function parseAgentMainOutput_ACU(raw: string | null | undefined, prefill
   return parseAgentMainAction_ACU(records[0], allowDelegate);
 }
 
-/**
- * 从子代理输出里提取工具并发批次。
- * @param raw 模型返回的原始文本
- * @param prefill 尾段预填充
- * @returns 工具调用列表；输出里没有任何 read / search 对象时返回 null（应按契约解析）
- */
 export function parseAgentSubagentToolCalls_ACU(raw: string | null | undefined, prefill: string): AgentToolCall_ACU[] | null {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) return null;
@@ -349,10 +280,6 @@ function parseEncyclopediaSource_ACU(value: unknown, path: string): Exclude<Agen
   return source;
 }
 
-/**
- * 把一个 JSON 载荷解析成 web-researcher 的出网工具调用。
- * @param payload 已解析且 action 为四种出网动作之一的载荷
- */
 export function parseAgentWebToolCall_ACU(payload: Record<string, unknown>): AgentWebToolCall_ACU {
   const action = readText_ACU(payload.action);
   if (action === 'encyclopedia_search') {
@@ -384,10 +311,6 @@ function isWebToolAction_ACU(action: string): boolean {
   return (AGENT_WEB_TOOL_ACTIONS_ACU as readonly string[]).includes(action);
 }
 
-/**
- * 从 web-researcher 输出里提取工具并发批次：本地 read/search 与四种出网工具混排。
- * @returns 工具调用列表；输出里没有任何工具对象时返回 null（应按契约解析）
- */
 export function parseAgentResearcherToolCalls_ACU(raw: string | null | undefined, prefill: string): Array<AgentToolCall_ACU | AgentWebToolCall_ACU> | null {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) return null;
@@ -409,11 +332,6 @@ export function parseAgentResearcherToolCalls_ACU(raw: string | null | undefined
   return null;
 }
 
-/**
- * 普通可写子代理的即时写工具解析。
- * write_sql 只在普通可写子代理的运行时提取；主 Agent 和终审仍用只读解析器。
- * 非工具输出返回 null（调用方按最终契约解析）；write_sql 形态非法时抛出协议错误。
- */
 export function parseAgentWritableToolCalls_ACU(raw: string | null | undefined, prefill: string, allowWeb = false): Array<AgentToolCall_ACU | AgentWebToolCall_ACU | { kind: 'write_sql'; sql: string }> | null {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) return null;
@@ -439,10 +357,6 @@ export function parseAgentWritableToolCalls_ACU(raw: string | null | undefined, 
   return null;
 }
 
-/**
- * 提取 web-researcher 为已读网页写下的精炼工作笔记。网页正文不进子代理历史；
- * 下一次工具动作须把从上一批网页获得的事实写入 notes，运行时仅保留这部分。
- */
 export function parseAgentResearcherWorkingNotes_ACU(raw: string | null | undefined, prefill: string): string[] {
   const text = normalizeModelText_ACU(raw);
   if (!text.trim()) return [];
@@ -466,7 +380,6 @@ export function parseAgentResearcherWorkingNotes_ACU(raw: string | null | undefi
   return [];
 }
 
-/** web-researcher 契约里的单条写集（pageRef 尚未回填）。 */
 export interface AgentResearcherDraftItem_ACU {
   action: 'upsert' | 'retire';
   id: string;
@@ -482,16 +395,9 @@ export interface AgentResearcherDraft_ACU {
   summary: string;
   expectedRevision: number | undefined;
   items: AgentResearcherDraftItem_ACU[];
-  /** 栏级修补（pageRef 可选，给了才回填来源字段）。 */
   patches: AgentWebRefPatch_ACU[];
 }
 
-/**
- * 解析 web-researcher 的契约输出（回填前）。每条资料以一个实体分份，固定字段只有
- * name（名称）与 brief（一句话简介）；detail 自由发挥。upsert 必须带 pageRef、name、brief；
- * patch 至少带一个要改的字段，pageRef 只在需要换来源时给；retire 必须带 id 与 reason。
- * @param payload 已解析的 JSON 载荷
- */
 export function parseAgentResearcherOutput_ACU(payload: Record<string, unknown>): AgentResearcherDraft_ACU {
   const normalizedPayload = normalizeResearcherSqlPayload_ACU(payload);
   const rawDelta = isRecord_ACU(normalizedPayload.delta) ? normalizedPayload.delta : normalizedPayload;
@@ -551,12 +457,6 @@ function parseWebRefsExpectedRevision_ACU(value: unknown): number | undefined {
   return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
 }
 
-/**
- * 解析主 Agent 的一次协议动作。
- * @param payload 已解析的 JSON 载荷
- * @param allowDelegate 本轮是否仍允许派工（预算最后一轮为 false）
- * @returns 判别联合形式的动作对象
- */
 export function parseAgentMainAction_ACU(payload: Record<string, unknown>, allowDelegate: boolean): AgentMainAction_ACU {
   const action = readText_ACU(payload.action);
   const thought = readText_ACU(payload.thought);
@@ -581,7 +481,6 @@ export function parseAgentMainAction_ACU(payload: Record<string, unknown>, allow
     const rawConstraints = payload.constraints;
     let constraints: { add: string[]; retire: string[] } | null = null;
     if (isRecord_ACU(rawConstraints)) {
-      // 兼容旧全量形态：current 视为「确保存在」（已存在的条目由事务层幂等跳过），retired 同 retire。
       const add = [...new Set([...readTextList_ACU(rawConstraints.add), ...readTextList_ACU(rawConstraints.current)])];
       const retire = [...new Set([...readTextList_ACU(rawConstraints.retire), ...readTextList_ACU(rawConstraints.retired)])];
       if (add.length || retire.length) constraints = { add, retire };
@@ -601,7 +500,6 @@ export function parseAgentMainAction_ACU(payload: Record<string, unknown>, allow
     const start = payload.settlementStartIndex;
     const user = payload.userMessageId;
     if (!reason || (!sql && start === undefined)) {
-      // 报出各字段实际状态：模型常把 SQL 写进 thought 或给空串，只说「必须提供」它看不出错在哪（上游 231a5f80）。
       const state = (value: unknown): string => value === undefined ? 'missing'
         : value === null ? 'null' : typeof value !== 'string' ? `type:${typeof value}`
           : value.trim() ? 'nonempty' : 'empty';
@@ -705,7 +603,6 @@ function parseInfoGapPatch_ACU(raw: Record<string, unknown>, index: number): Age
   return patch;
 }
 
-/** 契约里单条被拒的条目：合法条目已收下，只有这些需要模型重发。 */
 export interface AgentContractRejection_ACU {
   module: 'hooks' | 'infoGap' | 'storyArc' | 'chronology';
   index: number;
@@ -715,10 +612,6 @@ export interface AgentContractRejection_ACU {
 
 type RejectionSink_ACU = AgentContractRejection_ACU[] | undefined;
 
-/**
- * 逐条解析时的收集包装：给了 sink 就把单条协议错误记下并跳过该条，没给就按原样抛出。
- * 数组本身不是数组这类结构错误不在此范围，始终抛出。
- */
 function collectItem_ACU(sink: RejectionSink_ACU, module: AgentContractRejection_ACU['module'], index: number, raw: unknown, parse: () => void): void {
   try {
     parse();
@@ -862,7 +755,6 @@ function parseStoryArcItems_ACU(value: unknown, rejected?: RejectionSink_ACU): {
     if (action === 'patch') { patches.push(parseStoryArcPatch_ACU(raw, index)); return; }
     if (action !== 'upsert' && action !== 'retire') failProtocol_ACU(`delta.storyArc[${index}].action 必须是 upsert / patch / retire`);
     const scope = readText_ACU(raw.scope);
-    // scope 决定这条是全书方向还是卷台阶，写错会让唯一性约束落在错误的层级上，不能静默回落。
     if (action === 'upsert' && !(AGENT_STORY_ARC_SCOPES_ACU as readonly string[]).includes(scope)) {
       failProtocol_ACU(`delta.storyArc[${index}].scope 必须是 ${AGENT_STORY_ARC_SCOPES_ACU.join(' / ')}，实际收到：${scope || '(空)'}`);
     }
@@ -922,7 +814,6 @@ function parseChronologyEvidenceIndexes_ACU(value: unknown, path: string): numbe
   return [...new Set(evidenceIndexes)].sort((left, right) => left - right);
 }
 
-/** 年代学栏级修补：只带要改的字段，至少一栏；precision 与证据的合法性与 upsert 同一标准。 */
 function parseChronologyPatch_ACU(raw: Record<string, unknown>, index: number): AgentChronologyPatch_ACU {
   const id = readText_ACU(raw.id);
   if (!id) failProtocol_ACU(`delta.chronology[${index}] 的 patch 需要 id`);
@@ -942,11 +833,6 @@ function parseChronologyPatch_ACU(raw: Record<string, unknown>, index: number): 
   return patch;
 }
 
-/**
- * 解析年代学写集。时间事实的登记契约是硬边界：非法 action、非法 precision、非空必填
- * 文本缺失、证据数组为空或含非整数楼层都必须拒绝——把坏时间记录静默降级会污染后续
- * 每一次时间一致性审查的基准。
- */
 function parseChronologyItems_ACU(value: unknown, rejected?: RejectionSink_ACU): { items: AgentChronologyDeltaItem_ACU[]; patches: AgentChronologyPatch_ACU[] } {
   if (value === undefined || value === null) return { items: [], patches: [] };
   if (!Array.isArray(value)) failProtocol_ACU('delta.chronology 必须是数组');
@@ -1032,7 +918,6 @@ function sqlColumnName_ACU(value: string): string {
   return value.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase());
 }
 
-/** 只将已声明的 SQL 列或领域字段名归一化，未知列仍由原白名单拒绝。 */
 function canonicalSqlColumn_ACU(table: string, column: string): string {
   const allowed = CONTINUATION_SQL_COLUMNS_ACU[table];
   if (!allowed || allowed.has(column)) return column;
@@ -1117,9 +1002,6 @@ function continuationSqlDelta_ACU(statements: readonly RestrictedSqlStatement_AC
     if (statement.kind === 'insert') {
       list.push({ action: 'upsert', ...sqlRecord_ACU(statement.values, ['expected_revision']) });
     } else if (statement.kind === 'update') {
-      // T6 锁定：SQL UPDATE 保持整行语义（web_refs/chronology 要求完整字段→upsert，
-      // 其余表→patch）。S11 的栏级 patch 只走 JSON 契约通道（action:'patch'），
-      // 与逐栏 write_sql 路径；终审 JSON 契约不变。
       if (statement.table === 'web_refs' || statement.table === 'chronology') {
         const required = statement.table === 'web_refs' ? ['page_ref', 'name', 'brief'] : ['anchor', 'elapsed', 'precision', 'transition', 'evidence_indexes'];
         for (const field of required) if (!(field in statement.values)) failProtocol_ACU(`UPDATE ${statement.table} 需要完整字段 ${field}`);
@@ -1166,11 +1048,6 @@ function normalizeResearcherSqlPayload_ACU(payload: Record<string, unknown>): Re
   }
 }
 
-/**
- * 解析维护类子代理的输出。
- * @param payload 已解析的 JSON 载荷
- * @returns 摘要 + 写集事务 + 追加读取请求
- */
 export function parseAgentMaintainerOutput_ACU(payload: Record<string, unknown>): AgentMaintainerOutput_ACU {
   const draft = parseAgentMaintainerOutputDraft_ACU(payload);
   if (draft.rejected.length) failProtocol_ACU(draft.rejected[0].reason, { rejected: draft.rejected.length });
@@ -1182,15 +1059,6 @@ export interface AgentMaintainerOutputDraft_ACU {
   rejected: AgentContractRejection_ACU[];
 }
 
-/**
- * 维护/总纲契约的草稿解析：合法条目收进 output，单条非法的记进 rejected 而不是整份拒绝，
- * 让运行时只向模型索要需要修正的那几条。数组结构本身非法仍然抛出。
- * @param payload 已解析的 JSON 载荷
- */
-/**
- * 把模型常写的错位形状归一化到 delta.storyArc：顶层 storyArc / volumes、delta.volumes、
- * 以 id 为键的对象。这些以前会被静默忽略成“0 条写入”，让一份写满卷台阶的输出白白作废。
- */
 function normalizeStoryArcShape_ACU(payload: Record<string, unknown>, rawDelta: Record<string, unknown>): unknown {
   const candidates = [rawDelta.storyArc, rawDelta.volumes, rawDelta.story_arc, payload.storyArc, payload.volumes, payload.story_arc];
   const merged: unknown[] = [];
@@ -1204,7 +1072,6 @@ function normalizeStoryArcShape_ACU(payload: Record<string, unknown>, rawDelta: 
       merged.push(...Object.entries(candidate).map(([id, value]) => (isRecord_ACU(value) ? { id, action: 'upsert', ...value } : value)));
     }
   });
-  // 只有标准位置且为空/缺失时保持原值，让“未提供”与“提供了空数组”的语义与其他模块一致。
   if (!sawAlternative && !merged.length) return rawDelta.storyArc;
   return merged;
 }
@@ -1240,12 +1107,6 @@ export function parseAgentMaintainerOutputDraft_ACU(payload: Record<string, unkn
   };
 }
 
-/**
- * 按 (模块, id) 把后一份契约草稿合并进前一份：同 id 后者覆盖，新 id 追加，约束提议取并集，
- * 摘要与 expectedRevisions 以首次非空为准。用于截断续写与条目修补的多轮累积。
- * @param base 已累积的输出
- * @param incoming 本轮新收到的输出
- */
 export function mergeAgentMaintainerOutputs_ACU(base: AgentMaintainerOutput_ACU, incoming: AgentMaintainerOutput_ACU): AgentMaintainerOutput_ACU {
   const mergeById = <T extends { id: string }>(left: readonly T[], right: readonly T[]): T[] => {
     const byId = new Map<string, T>();
@@ -1276,10 +1137,6 @@ export function mergeAgentMaintainerOutputs_ACU(base: AgentMaintainerOutput_ACU,
   };
 }
 
-/**
- * 渲染截断/条目修补的续写请求：告诉模型哪些条目已收下（不要重发）、哪些条目要修正、
- * 以及输出是否在中途被截断需要从下一条继续。回复只需含剩余/修正条目。
- */
 export function renderAgentContractContinuationRequest_ACU(accepted: AgentMaintainerOutput_ACU, rejected: readonly AgentContractRejection_ACU[], truncated: boolean): string {
   const acceptedIds: string[] = [];
   for (const [label, list] of [
@@ -1306,11 +1163,6 @@ export function renderAgentContractContinuationRequest_ACU(accepted: AgentMainta
   return lines.join('\n');
 }
 
-/**
- * 解析策划类子代理的输出。外层字段结构化，创作内容保持自然语言。
- * @param payload 已解析的 JSON 载荷
- * @returns 摘要、建议正文、必须保留项与风险项
- */
 export function parseAgentPlannerOutput_ACU(payload: Record<string, unknown>): AgentPlannerOutput_ACU {
   const recommendation = readText_ACU(payload.recommendation);
   if (!recommendation) failProtocol_ACU('策划子代理必须给出 recommendation；资料不足时应先输出 read / search 工具调用补齐资料');
@@ -1322,11 +1174,6 @@ export function parseAgentPlannerOutput_ACU(payload: Record<string, unknown>): A
   };
 }
 
-/**
- * 解析审查类子代理的输出。
- * @param payload 已解析的 JSON 载荷
- * @returns 判词、理由与修正建议
- */
 export function parseAgentReviewerOutput_ACU(payload: Record<string, unknown>): AgentReviewerOutput_ACU {
   const verdict = readText_ACU(payload.verdict);
   if (!(AGENT_REVIEW_VERDICTS_ACU as readonly string[]).includes(verdict)) {
@@ -1339,7 +1186,6 @@ export function parseAgentReviewerOutput_ACU(payload: Record<string, unknown>): 
   };
 }
 
-/** 解析发送前最终审查的结构化只读反馈。 */
 export function parseAgentFinalReviewerOutput_ACU(payload: Record<string, unknown>): AgentFinalReviewerOutput_ACU {
   const verdict = readText_ACU(payload.verdict);
   if (!(AGENT_REVIEW_VERDICTS_ACU as readonly string[]).includes(verdict)) {
@@ -1361,10 +1207,6 @@ export interface AgentRequirementsMaintainerOutput_ACU {
   requirements: string[];
 }
 
-/**
- * 解析用户要求维护子代理的全量替换契约。requirements 必须是字符串数组；
- * 任一条空串或非字符串则整份拒绝，由调用方 fail-closed 保留旧快照。
- */
 export function parseAgentRequirementsMaintainerOutput_ACU(payload: Record<string, unknown>): AgentRequirementsMaintainerOutput_ACU {
   const summary = readText_ACU(payload.summary);
   if (!summary) failProtocol_ACU('用户要求维护子代理必须给出非空 summary');
@@ -1373,32 +1215,24 @@ export function parseAgentRequirementsMaintainerOutput_ACU(payload: Record<strin
   return { summary, requirements: requirements as string[] };
 }
 
-/** 把协议错误压成可回喂给模型的紧凑单行原因串。 */
 export function compactAgentProtocolError_ACU(error: unknown): string {
   if (error instanceof ContinuationValidationError_ACU) return `${error.error.code}: ${error.error.message}`;
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * write_sql 的逐栏意图。
- * 不经过最终契约的 upsert 缺省值；不合法栏目逐栏拒绝，由提交入口做独立领域校验。
- */
 export interface AgentModuleSqlFieldIntent_ACU {
   kind: 'insert' | 'update' | 'delete';
   module: AgentWritableModule_ACU;
   id: string;
   fields: Record<string, unknown>;
-  /** 省略时由逐栏提交入口按当前模块修订号补上。新行 INSERT 会补 0。 */
   expectedRevision?: number;
   reason?: string;
-  /** 只能由本次 web-researcher 已抓取的页面句柄回填，不允许模型手写来源。 */
   pageRef?: string;
 }
 
 export interface AgentModuleSqlFieldRejection_ACU {
   path: string;
   reason: string;
-  /** 只关联后续纠错，不参与写入；目标必须唯一匹配且所有对应栏目均有确认回执。 */
   repairTarget?: { module: AgentWritableModule_ACU; column: string; value: RestrictedSqlValue_ACU; fields: string[] };
 }
 
@@ -1422,11 +1256,6 @@ const FIELD_SQL_COLUMNS_ACU: Readonly<Record<string, Readonly<Record<string, str
   web_refs: { name: 'title', brief: 'brief', tags: 'tags', detail: 'summary', page_ref: 'pageRef' },
 };
 
-/**
- * 逐栏 SQL 的角色写权限（TT：只有三个资料维护角色可即时写；constraints 整表模块
- * 与 constraint_proposals 提案表不在逐栏路径——前者只走整行事务，后者 TT 未建表，
- * 命中即逐条拒绝并说明改走整行/提案通道）。
- */
 const FIELD_SQL_ROLE_TABLES_ACU: Readonly<Partial<Record<AgentModuleWriterRole_ACU, readonly string[]>>> = {
   'arc-architect': ['story_arc'],
   'hook-cognition-maintainer': ['hooks', 'info_gap', 'chronology'],
@@ -1434,7 +1263,6 @@ const FIELD_SQL_ROLE_TABLES_ACU: Readonly<Partial<Record<AgentModuleWriterRole_A
   main: ['hooks', 'info_gap', 'chronology', 'story_arc'],
 };
 
-/** 一次性解析语法；语句/栏目错误归入拒绝清单，合法栏保留供提交入口独立领域校验。 */
 export function parseAgentModuleSqlFieldWrites_ACU(sql: string, role: AgentModuleWriterRole_ACU): AgentModuleSqlFieldParseResult_ACU {
   const parsed = parseRestrictedSqlDmlTolerant_ACU(sql);
   if (!parsed.statements.length && !parsed.rejected.length) failProtocol_ACU('受限 SQL 不允许空写集');

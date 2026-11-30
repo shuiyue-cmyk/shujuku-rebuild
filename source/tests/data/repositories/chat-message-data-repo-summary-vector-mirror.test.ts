@@ -100,7 +100,6 @@ describe('purgeSheetKeysFromMessage_ACU 与纪要向量镜像', () => {
   });
 
   it('checkpoint.data 被清空导致表格 checkpoint 删除时同步删除 vector checkpoint，保留仍有来源 entry 的 delta', () => {
-    // 镜像的 sourceTableKey 指向一个已不存在于 sheetKeys 的键，确保走的是"锚点消失"而非"删纪要表"分支。
     const msg = messageWithFrame({
       version: 2,
       checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: { [OTHER]: { name: '其他表' } } },

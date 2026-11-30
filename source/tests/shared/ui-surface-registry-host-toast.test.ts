@@ -1,6 +1,3 @@
-/**
- * 面板未打开时的提示走插件自己的提示框（与新界面同一设计），不再直接调宿主 toastr 的默认样式。
- */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   registerHostToastRenderer_ACU,

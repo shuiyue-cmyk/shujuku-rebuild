@@ -1,8 +1,3 @@
-/**
- * service/runtime/template-vars/var-store-and-tags.ts
- * 模板变量存储管理 + Random/Calc/Max/Min 标签解析与替换
- * 从 helpers-template-vars.ts 拆出
- */
 import { logDebug_ACU, logWarn_ACU } from '../../../shared/utils';
 import { getCellValue_ACU } from './cell-utils';
 
@@ -11,12 +6,10 @@ import { getCellValue_ACU } from './cell-utils';
   let maxVariables_ACU: Record<string, any> = {};
   let minVariables_ACU: Record<string, any> = {};
 
-  /** 获取模板变量存储的当前快照（供 plot-runtime 跨模块读取） */
   export function getTemplateVariableStores_ACU() {
       return { randomVariables_ACU, calcVariables_ACU, maxVariables_ACU, minVariables_ACU };
   }
 
-  /** 批量设置模板变量存储（供 plot-runtime 跨模块恢复/重置） */
   export function setTemplateVariableStores_ACU(stores: {
       randomVariables_ACU?: Record<string, any>;
       calcVariables_ACU?: Record<string, any>;
@@ -29,12 +22,6 @@ import { getCellValue_ACU } from './cell-utils';
       minVariables_ACU = (stores && typeof stores.minVariables_ACU === 'object') ? { ...stores.minVariables_ACU } : {};
   }
 
-  /**
-   * 解析随机数标签，生成随机整数
-   * 语法：
-   * - <random min="1" max="100" /> - 生成随机数并替换标签
-   * - <random id="dice" min="1" max="6" /> - 生成随机数并存储为变量
-   */
   export function parseRandomTags_ACU(content: string) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -82,9 +69,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /**
-   * 替换随机数变量引用 $random:id
-   */
   export function replaceRandomVariables_ACU(content: string) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -99,9 +83,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /**
-   * 获取随机数变量值（用于条件判断）
-   */
   export function getRandomVariable_ACU(id: string) {
     if (randomVariables_ACU.hasOwnProperty(id)) {
       return randomVariables_ACU[id];
@@ -109,14 +90,7 @@ import { getCellValue_ACU } from './cell-utils';
     return null;
   }
 
-  // =========================
-  // [剧情推进] 计算变量功能
-  // =========================
 
-  /**
-   * 解析表达式中的变量引用，返回数值
-   * 支持：cell:表名/行名/列名、$random:id、$calc:id、$max:id、$min:id
-   */
   export function parseCalcExpressionValue_ACU(expr: string, context: Record<string, any>) {
     if (!expr || typeof expr !== 'string') {
       return { success: false, value: null as number | null, error: '表达式为空' };
@@ -185,9 +159,6 @@ import { getCellValue_ACU } from './cell-utils';
     return { success: false, value: null, error: `无法解析表达式: ${trimmed}` };
   }
 
-  /**
-   * 计算表达式（支持四则运算和括号）
-   */
   function evaluateCalcExpression_ACU(expr: string, context: Record<string, any>) {
     if (!expr || typeof expr !== 'string') {
       return { success: false, value: null as number | null, error: '表达式为空' };
@@ -261,9 +232,6 @@ import { getCellValue_ACU } from './cell-utils';
     }
   }
 
-  /**
-   * 解析计算变量标签 <calc id="xxx" expr="表达式" />
-   */
   export function parseCalcTags_ACU(content: string, context: Record<string, any>) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -298,9 +266,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /**
-   * 解析最大值变量标签 <max id="xxx" values="值1, 值2, ..." />
-   */
   export function parseMaxTags_ACU(content: string, context: Record<string, any>) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -345,9 +310,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /**
-   * 解析最小值变量标签 <min id="xxx" values="值1, 值2, ..." />
-   */
   export function parseMinTags_ACU(content: string, context: Record<string, any>) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -392,7 +354,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /** 替换计算变量引用 $calc:id */
   export function replaceCalcVariables_ACU(content: string) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -407,7 +368,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /** 替换最大值变量引用 $max:id */
   export function replaceMaxVariables_ACU(content: string) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -422,7 +382,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /** 替换最小值变量引用 $min:id */
   export function replaceMinVariables_ACU(content: string) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -437,7 +396,6 @@ import { getCellValue_ACU } from './cell-utils';
     });
   }
 
-  /** 获取计算变量值（用于条件判断） */
   export function getCalcVariable_ACU(id: string) {
     if (calcVariables_ACU.hasOwnProperty(id)) {
       return calcVariables_ACU[id];
@@ -445,7 +403,6 @@ import { getCellValue_ACU } from './cell-utils';
     return null;
   }
 
-  /** 获取最大值变量值（用于条件判断） */
   export function getMaxVariable_ACU(id: string) {
     if (maxVariables_ACU.hasOwnProperty(id)) {
       return maxVariables_ACU[id];
@@ -453,7 +410,6 @@ import { getCellValue_ACU } from './cell-utils';
     return null;
   }
 
-  /** 获取最小值变量值（用于条件判断） */
   export function getMinVariable_ACU(id: string) {
     if (minVariables_ACU.hasOwnProperty(id)) {
       return minVariables_ACU[id];

@@ -54,10 +54,6 @@ export interface VisualizerAssistantRiskItem {
 }
 
 let guardController = createTemplateAssistantSessionGuard_ACU();
-/**
- * 当前有效会话的编号。切表/重载会作废在飞会话（编号前进），
- * 被作废的旧会话结束时不得再改写共享状态（运行标志、错误信息、会话记录）。
- */
 let activeAssistantRunId = 0;
 
 function cloneData<T>(value: T): T {
@@ -82,9 +78,6 @@ function joinChanges(changes: unknown): string {
 
 function resolveEffectiveTableApiPreset(visualizer = useVisualizerStore()): string {
   const currentSheet = visualizer.currentSheet;
-  // 与结构页面板使用同一口径——表级覆盖按「已保存表名」查，
-  // 草稿改名未提交的窗口内，助手与面板命中同一份覆盖，不再按草稿名查空后静默回落到整体配置。
-  // 新建未保存的表（templateBaseData 里没有）才回退草稿名。
   const currentTableName = persistedSheetNameForOverrides_ACU(
     visualizer.templateBaseData,
     visualizer.currentSheetKey,
@@ -181,8 +174,6 @@ export function buildVisualizerAssistantHighRiskItems(
     add(String(item?.type || 'service_high_risk'), String(item?.label || ''), `service:${index}:${item?.type}:${item?.label}`);
   });
 
-  // v3 row_id 集合守卫：replace 目标表出现「AI 未请求删行但 row_id 集合缩减」时，
-  // 必须作为高风险项要求用户显式确认，未确认前不得应用（见 getTurnApplyBlockReason）。
   asList(result?.session?.v3RowIdGuardFindings).forEach((finding, index) => {
     const sheetKey = String(finding?.sheetKey || '').trim();
     const beforeCount = Number(finding?.beforeRowCount ?? -1);
@@ -255,16 +246,6 @@ export interface VisualizerAssistantTurnApplyPayload {
   baselineFingerprint: string;
 }
 
-/**
- * 把一张 turn 提炼成「可应用到编辑器的载荷」。
- *
- * - round：取 `perRoundCompileResult`（累计候选：原始 + 前 N 轮），anchor 用 round draft 的 selectedSheetKey，
- *   baseline 用会话落盘时记录的 `turn.baselineFingerprint`（T10）。
- * - final：取 `compileResult`，baseline 优先 `getTemplateAssistantApplyBaselineFingerprint_ACU(result)`，
- *   为空时回退 `turn.baselineFingerprint`（与 applyLatestDraft 语义一致）。
- * - user / error：无载荷，返回 null。
- * - draft.operations 为空的 turn 返回 null（没有可应用的变更）。
- */
 export function getTurnApplyPayload(turn: VisualizerAssistantTurn): VisualizerAssistantTurnApplyPayload | null {
   const anchorSheetKey = turn.anchorSheetKey;
   if (turn.type === 'round') {
@@ -323,10 +304,6 @@ function headerNamesOf(sheet: any): string[] {
   return headers.map((header: unknown) => String(header ?? '').trim());
 }
 
-/**
- * 草稿与编辑器当前内容的行级差异。按列名对比，避免列删除或重排时误报更新；
- * 新增列在旧行里视为空值。
- */
 function diffAssistantCandidateRows(previousSheet: any, candidateSheet: any): AssistantCandidateRowOp[] {
   const ops: AssistantCandidateRowOp[] = [];
   const previousRows = Array.isArray(previousSheet?.content) ? previousSheet.content.slice(1) : [];
@@ -369,10 +346,6 @@ function diffAssistantCandidateRows(previousSheet: any, candidateSheet: any): As
   return ops;
 }
 
-/**
- * 同一张表既改了列结构又改了行数据的草稿无路可存——模板保存只迁移结构、拒绝带数据增量，
- * 数据保存拒绝混入模板改动。返回这类表的显示名，供应用前拦截。
- */
 function findSheetsMixingSchemaAndRowChanges(previousData: Record<string, any>, candidateData: Record<string, any>): string[] {
   const names: string[] = [];
   for (const [sheetKey, candidateSheet] of Object.entries(candidateData || {})) {
@@ -404,17 +377,6 @@ function recordAssistantCandidateDataOps(
   }
 }
 
-/**
- * 草稿指纹 memo：把「全 sheet 全 content 的结构指纹」收敛为每次 tempData 变化只算一次，
- * 面板上所有卡片（canApplyTurn / getTurnApplyBlockReason）共用同一份结果。
- *
- * 必须挂 Vue 响应式而不是对象引用缓存：tempData 是 Pinia 深响应式对象，编辑器存在
- * 原地改行（单元格编辑、增删行/表）的路径，按引用缓存会在原地编辑后返回陈旧指纹，
- * 让「当前结构已变化，草稿已失效」这道门禁失效。
- *
- * @param readTempData 响应式草稿读取器（读 tempData 本身，触发引用级依赖）。
- * @param builder 指纹构造器（会遍历全部内容，依赖收集覆盖每个单元格）。
- */
 export function createDraftFingerprintMemo_ACU(
   readTempData: () => Record<string, any> | null | undefined,
   builder: (tempData: Record<string, any>) => string,
@@ -448,7 +410,6 @@ export function useVisualizerAssistant() {
   const latestResult = computed(() => visualizer.assistantLatestResult as TemplateAssistantSessionResult_ACU | null);
   const turns = computed(() => visualizer.assistantTurns as VisualizerAssistantTurn[]);
   const riskConfirmations = computed(() => visualizer.assistantRiskConfirmations);
-  // 一次 tempData 变化只算一次结构指纹，全部卡片共用（见 createDraftFingerprintMemo_ACU）。
   const currentDraftFingerprint = createDraftFingerprintMemo_ACU(
     () => visualizer.tempData,
     buildTemplateAssistantFingerprint_ACU,
@@ -484,8 +445,6 @@ export function useVisualizerAssistant() {
     ),
   );
 
-  // 风险确认键改为 turn 级（turnId:index）。allHighRiskConfirmed 保留导出但语义
-  // 委托到「最后一张可应用 final turn」的 turn 级确认，与 applyLatestDraft 的委托目标一致。
   const allHighRiskConfirmed = computed(() => {
     const result = latestResult.value;
     if (!result) return false;
@@ -538,8 +497,6 @@ export function useVisualizerAssistant() {
   function loadPromptSegments(): void {
     const saved = settings_ACU.templateAssistantPromptSegments;
     if (Array.isArray(saved) && saved.length > 0) {
-      // v2 时代保存的存量段先做协议卡迁移再展示——编辑器里不再显示过期的
-      // 「严格使用 protocolVersion=2」文案；用户自定义卡原样保留。
       promptSegments.value = migrateLegacyV2ProtocolSegments_ACU(saved.map((seg: any) => ({
         role: String(seg?.role || 'SYSTEM'),
         content: String(seg?.content ?? ''),
@@ -675,7 +632,6 @@ export function useVisualizerAssistant() {
   }
 
   async function run(): Promise<boolean> {
-    // 防并行门：在飞会话未结束时拒绝重复 run，避免中途覆盖共享 guardController 与会话状态。
     if (visualizer.assistantIsRunning) return false;
     const request = String(userRequest.value || '').trim();
     if (!request) {
@@ -693,7 +649,6 @@ export function useVisualizerAssistant() {
     const createdAt = Date.now();
     const sessionBaselineFingerprint = buildTemplateAssistantFingerprint_ACU(visualizer.tempData || {});
     guardController = createTemplateAssistantSessionGuard_ACU();
-    // 初始化 AbortController，使本会话的 runGuard.signal 持有可中断的 signal
     guardController.getSignal();
     visualizer.assistantIsRunning = true;
     visualizer.assistantErrorMessage = '';
@@ -711,7 +666,6 @@ export function useVisualizerAssistant() {
     try {
       const result = await runTemplateAssistantSession_ACU({
         tempData: cloneData(visualizer.tempData),
-        // 把已保存基线一并传给 service，端上兜底解析表级覆盖时与助手同口径（按已保存表名）。
         templateBaseData: visualizer.templateBaseData,
         currentSheetKey: visualizer.currentSheetKey,
         sheetOrder: [...visualizer.sheetOrder],
@@ -721,8 +675,6 @@ export function useVisualizerAssistant() {
         guard: guardController.createRunGuard(),
         onRoundComplete(progress) {
           if (!isCurrentRun() || requestSheetKey !== visualizer.currentSheetKey) return;
-          // 一问一答：单轮即最终，round 与 final 是同一份成功结果。
-          // 不创建独立 round turn（避免一条请求出现两条 AI 消息），仅同步轮次状态供摘要使用。
           visualizer.assistantRounds = [...progress.rounds];
         },
       });
@@ -770,7 +722,6 @@ export function useVisualizerAssistant() {
     }
   }
 
-  /** 删除一条会话记录。运行中禁止删除，避免与 in-flight 会话写入竞争。 */
   function deleteTurn(turnId: string): boolean {
     if (isRunning.value) {
       toastStore.warning('会话运行中，暂不能删除记录。', { muteable: false });
@@ -780,10 +731,6 @@ export function useVisualizerAssistant() {
     return true;
   }
 
-  /**
-   * 从某条用户需求重新生成：丢弃该条及其后的全部记录，用原需求重新发起会话。
-   * 复用 run() 的全部前置校验与闸门，不新增旁路。
-   */
   async function regenerateFromUserTurn(turn: VisualizerAssistantTurn): Promise<boolean> {
     if (isRunning.value) {
       toastStore.warning('会话运行中，暂不能重新生成。', { muteable: false });
@@ -884,9 +831,6 @@ export function useVisualizerAssistant() {
   function applyTurnDraft(turn: VisualizerAssistantTurn): boolean {
     const blockReason = getTurnApplyBlockReason(turn);
     if (blockReason) {
-      // saving 是数据写保护硬闸门：与 applyCompileResultToVisualizer 内
-      // assertVisualizerDataOpsEditable_ACU 的 throw 语义保持一致（既有测试断言 throw），
-      // 其余原因走 toast 返回 false。
       if (visualizer.isSaving) {
         assertVisualizerDataOpsEditable_ACU(visualizer);
       }
@@ -908,7 +852,6 @@ export function useVisualizerAssistant() {
     const finalTurns = turns.value
       .filter((turn): turn is Extract<VisualizerAssistantTurn, { type: 'final' }> => turn.type === 'final')
       .filter(turn =>
-        // 优先按对象引用（同一次 run() 内）；反序列化/重建后用 requestId 内容匹配
         turn.result === result
         || (latestRequestId && String((turn.result.draft as any)?.requestId || '').trim() === latestRequestId),
       );
@@ -928,7 +871,6 @@ export function useVisualizerAssistant() {
     return turn.result.draft.summary || '无摘要';
   }
 
-  /** 对 final turn 生成会话摘要（读 turn.result.session，而非 latestResult）。 */
   function getTurnSessionSummary(turn: VisualizerAssistantTurn): string {
     if (turn.type !== 'final') return '';
     const session = turn.result.session;
@@ -970,7 +912,6 @@ export function useVisualizerAssistant() {
     () => {
       guardController.invalidate();
       if (isRunning.value) {
-        // 作废在飞会话：它之后的 catch/finally 不再改写共享状态
         activeAssistantRunId += 1;
         visualizer.assistantIsRunning = false;
         visualizer.assistantErrorMessage = '会话已失效（结构变化或切表）。';

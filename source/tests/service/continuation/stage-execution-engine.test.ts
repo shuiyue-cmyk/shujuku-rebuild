@@ -59,11 +59,9 @@ describe('StageExecutionEngine_ACU', () => {
       const identity = request.createInternalRequestIdentity(0);
       expect(identity.stageId).toBe('pre-outline');
       expect(request.isInternalRequestCurrent(identity)).toBe(true);
-      // 模拟大纲子代理创建大纲后游标出现。
       const created = await request.applyOutline('创建首个阶段');
       expect(created.op).toBe('create');
       expect(request.readContext().turn.goal).toBe('轮次 1');
-      // 循环内旧身份仍然有效：isCurrent 不绑 revision。
       expect(request.isInternalRequestCurrent(identity)).toBe(true);
       return { instruction: '最终文本', attempts: 1, apiPreset: { presetName: '', source: 'current', reason: 'current_configuration' } };
     }) };

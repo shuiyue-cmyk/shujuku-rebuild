@@ -1,24 +1,13 @@
-/**
- * tests/shared/runtime-env.test.ts
- * 运行时环境检测 单元测试
- *
- * 每个测试用例通过 vi.resetModules() + 动态 import 获取干净的模块实例。
- * （油猴 iframe 形态已移除，不再有运行模式探测。）
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-/** 动态导入 runtime-env 模块的类型 */
 type RuntimeEnvModule = typeof import('../../src/shared/runtime-env');
 
-/** 辅助函数：获取干净的 runtime-env 模块实例 */
 async function freshImport(): Promise<RuntimeEnvModule> {
     vi.resetModules();
     return await import('../../src/shared/runtime-env');
 }
 
-// ═══ ACU_INSTANCE_FLAG 常量 ═══
 describe('ACU_INSTANCE_FLAG', () => {
 
     it('值为 __ACU_STAR_DB_III_LOADED__', async () => {
@@ -27,7 +16,6 @@ describe('ACU_INSTANCE_FLAG', () => {
     });
 });
 
-// ═══ checkAndMarkInstance ═══
 describe('checkAndMarkInstance', () => {
     afterEach(() => {
         delete (window as any).__ACU_STAR_DB_III_LOADED__;

@@ -1,9 +1,3 @@
-/**
- * tests/shared/default-game-template.test.ts
- * 第三方游戏初始化内置默认模板构造（shared/default-game-template）
- *
- * 断言全部对照 defaults 单一来源（shared/table-defaults），不写第二份表名清单。
- */
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -38,14 +32,12 @@ describe('buildDefaultGameTemplate_ACU', () => {
     const built = buildDefaultGameTemplate_ACU();
     const source = buildDefaultTableTemplateObject_ACU();
 
-    // 同一来源比对：不硬编码第二份表名清单
     expect(sheetKeysOf(built)).toEqual(sheetKeysOf(source));
     expect(sheetKeysOf(built)).toEqual(sheetKeysOf(buildOriginalDefaultTableTemplateObject_ACU()));
     expect(sheetKeysOf(built)).toHaveLength(8);
     expect(sheetKeysOf(built)).toContain(optionsSheet.uid);
     expect(optionsSheet.uid).toBe('sheet_OptionsNew');
 
-    // 每张默认表都在场（逐表定义来自同一模块）
     const expectedSheets = [
       globalStateSheet, protagonistInfoSheet, importantCharsSheet, protagonistSkillsSheet,
       inventorySheet, questsEventsSheet, chronicleSheet, optionsSheet,
@@ -56,7 +48,6 @@ describe('buildDefaultGameTemplate_ACU', () => {
   });
 
   it('输出等于运行时全局默认模板常量 DEFAULT_TABLE_TEMPLATE_ACU 的解析结果', () => {
-    // DEFAULT_TABLE_TEMPLATE_ACU 是双重编码字符串（外层引号包裹内层 JSON），与消费端 parseTableTemplateJson 一致
     const inner = JSON.parse(DEFAULT_TABLE_TEMPLATE_ACU);
     const parsed = typeof inner === 'string' ? JSON.parse(inner) : inner;
     expect(buildDefaultGameTemplate_ACU()).toEqual(parsed);
@@ -72,10 +63,8 @@ describe('buildDefaultGameTemplate_ACU', () => {
       expect(typeof sheet.name, `${key} 缺少表名`).toBe('string');
       expect(sheet.name.length).toBeGreaterThan(0);
       expect(Array.isArray(sheet.content), `${key} content 不是数组`).toBe(true);
-      // prepareTemplate 硬要求：首列 row_id 表头
       expect(Array.isArray(sheet.content[0]), `${key} 表头不是数组`).toBe(true);
       expect(sheet.content[0][0], `${key} 表头首列不是 row_id`).toBe('row_id');
-      // SQL 模式取 sourceData.ddl
       expect(typeof sheet.sourceData?.ddl, `${key} 缺少 DDL`).toBe('string');
       expect(sheet.sourceData.ddl).toMatch(/^CREATE TABLE/i);
       expect(sheet.sourceData.ddl).toMatch(/row_id\s+INTEGER\s+PRIMARY KEY/i);
@@ -93,8 +82,6 @@ describe('buildDefaultGameTemplate_ACU', () => {
   });
 
   it('通过模板重置链 prepareTemplate 的全部结构闸口（稳定 key / canonical 行 / 物理表名 / 别名）', () => {
-    // 复刻 service/table/template-state-reset.ts prepareTemplate 的校验序列，
-    // 证明内置默认模板确实能进入 initGameSession 的重置链，而不只是形状像。
     const normalization = normalizeTemplateRowIds_ACU(buildDefaultGameTemplate_ACU(), { syncDdl: true });
     expect(normalization.blockers).toEqual([]);
 
@@ -107,10 +94,8 @@ describe('buildDefaultGameTemplate_ACU', () => {
 
     const rekeyed: Record<string, any> = {};
     entries.forEach(([oldKey, source], index) => {
-      // 复刻 prepareTemplate :48 行型闸口：数据行必须全为数组
       const rows = (source as any).content.slice(1);
       expect(rows.every((row: unknown) => Array.isArray(row))).toBe(true);
-      // 复刻 prepareTemplate :49-58：稳定 key 替换后，被挤掉的旧身份进 tableAliases
       const sheet = { ...(source as any), uid: allocation.keys[index] };
       const declaredAliases = Array.isArray(sheet.sourceData?.tableAliases) ? sheet.sourceData.tableAliases : [];
       const previousUid = String((source as any).uid || '').trim();

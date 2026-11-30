@@ -1,14 +1,3 @@
-/**
- * useFormFillWorldbookConfig — 填表"附加世界书条目"来源（Component B，§4.2）
- *
- * 操作 worldbookConfig.source / worldbookConfig.manualSelection。
- * 决定填表 AI 提示词附带的条目从哪本书来。
- *   - source='character'：跟随角色卡的所有世界书（primary + additional）
- *   - source='manual'：手动指定多本世界书（manualSelection）
- *
- * 与 useFormFillInjectionTarget（写入侧）相互独立。
- * 决策召回页的「附加世界书条目」复用这一套，只是换成它自己那份配置（getConfig）。
- */
 import { computed, ref } from 'vue';
 import { getCurrentWorldbookConfig_ACU } from '../../service/settings/settings-readers';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
@@ -26,7 +15,6 @@ function normalizeSelection(names: unknown): string[] {
   return result;
 }
 
-/** 来源与手动选择所在的配置对象（原地读写后保存设置）。 */
 export type WorldbookSourceConfigReader = () => Record<string, any>;
 
 export function useFormFillWorldbookConfig(getConfig: WorldbookSourceConfigReader = getCurrentWorldbookConfig_ACU) {
@@ -74,10 +62,9 @@ export function useFormFillWorldbookConfig(getConfig: WorldbookSourceConfigReade
       return normalizeSelection(cfg.manualSelection);
     }
     if (cfg.source === 'active') {
-      // 正文接收：激活全局书 + 角色卡绑定书（agent 绿灯书由运行时按 options.agentGreenlights 并入）
       try {
         return await getActiveWorldbookNamesForFill_ACU();
-      } catch { /* empty */ }
+      } catch {  }
       return [];
     }
     const names: string[] = [];
@@ -85,7 +72,7 @@ export function useFormFillWorldbookConfig(getConfig: WorldbookSourceConfigReade
       const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
       if (charLorebooks.primary) names.push(charLorebooks.primary);
       if (charLorebooks.additional?.length) names.push(...charLorebooks.additional);
-    } catch { /* empty */ }
+    } catch {  }
     return [...new Set(names.filter(Boolean))];
   }
 

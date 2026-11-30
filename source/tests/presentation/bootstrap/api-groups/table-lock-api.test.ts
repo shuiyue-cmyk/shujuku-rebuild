@@ -1,6 +1,3 @@
-/**
- * 锁 API 支持按 row_id 寻址（与 CRUD 的行号口径无关），旧下标方法为 0 基数据行。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({

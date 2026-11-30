@@ -165,13 +165,11 @@ describe('向量索引 V2 物理路径', () => {
   });
 
   it('报障场景：scopeToken 228 字符的中文聊天名现在可以正常建路径', () => {
-    // 升级前该 scope 的无损 token 长达 228，整条路径 299 > 240 被拒绝写入。
     const scope = {
       chatKey: '这是一个非常非常长的中文角色名字用来复现用户报障时四十多个汉字的聊天文件名 - 2025-11-5@14h30m12s345ms',
       isolationKey: 'default',
       sourceTableKey: 'summary',
     };
-    // 旧无损 token 约 228 字符，叠加固定段后 > 240。
     expect(buildLegacyVectorIndexLosslessScopeTokenV2_ACU(scope).length).toBeGreaterThan(200);
     const path = buildVectorIndexSingleSnapshotV2FilePath_ACU({
       ...scope,
@@ -251,7 +249,6 @@ describe('T0a writeGeneration 紧凑化', () => {
     const gen = buildVectorIndexSnapshotWriteGeneration_ACU(1234567890123, entropy);
     expect(gen.length).toBeLessThanOrEqual(24);
     expect(gen).toMatch(/^[a-zA-Z0-9]+$/);
-    // 与路径规范化一致：不含下划线/连字符外的非法字符，且 round-trip 后不变
     const normalized = gen.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
     expect(normalized).toBe(gen);
   });
@@ -259,7 +256,6 @@ describe('T0a writeGeneration 紧凑化', () => {
   it('同一毫秒内连续生成 1000 次无重复（64 位熵 + 时间戳兜底）', () => {
     const now = 1700000000000;
     const seen = new Set<string>();
-    // 模拟 1000 个不同熵值：前 1000 个 Uint32 组合
     for (let i = 0; i < 1000; i += 1) {
       const entropy = new Uint32Array([i, i * 2654435761]);
       const gen = buildVectorIndexSnapshotWriteGeneration_ACU(now, entropy);
@@ -272,12 +268,10 @@ describe('T0a writeGeneration 紧凑化', () => {
   it('熵值定宽 7 位，无分隔符也可无歧义解析', () => {
     const entropy = new Uint32Array([1, 2]);
     const gen = buildVectorIndexSnapshotWriteGeneration_ACU(1700000000000, entropy);
-    // 时间戳 1700000000000 的 base36 为 8 位 + 7 + 7 = 22
     expect(gen).toMatch(/^[a-z0-9]{8}[a-z0-9]{7}[a-z0-9]{7}$/);
   });
 
   it('旧格式 writeGeneration 的路径构造不受影响（旧快照兼容）', () => {
-    // 旧格式：时间戳base36-4×Uint32base36（连字符分隔），~40 字符
     const legacyWriteGeneration = 'm3o6k5a1-2gk3-4m5o-6p7q-8r9s';
     const path = buildVectorIndexSingleSnapshotV2FilePath_ACU({
       ...base,
@@ -293,8 +287,6 @@ describe('T0a writeGeneration 紧凑化', () => {
     const longSourceTable = 'source-'.repeat(3);
     const indexId = 'snap_zzzzzzz';
 
-    // 升级前：40 字符旧格式 writeGeneration 叠加 160 字符无损 token → 246 > 240 被拒。
-    // 现在 scopeToken 定长 43，旧格式 generation 也不再是问题。
     const legacyGeneration = 'm3o6k5a1-2gk3abc-4m5odef-6p7qghi-8r9sjkl';
     const legacyGenPath = buildVectorIndexSingleSnapshotV2FilePath_ACU({
       chatKey: longChatKey,
@@ -316,14 +308,11 @@ describe('T0a writeGeneration 紧凑化', () => {
     expect(path.length).toBeLessThanOrEqual(240);
   });
 
-  // 路径 = 前缀(23) + scopeToken(43) + '_' + indexId + '_' + writeGeneration + '_snapshot'(9)。
-  // scopeToken 已定长，路径长度只由 indexId / writeGeneration 两个上界决定，与用户数据无关。
-  // 若未来有人动前缀/后缀/分隔符，或放宽 indexId / writeGeneration 长度，本用例先失败。
   it('路径长度恒定：任意 scope 下 = 23 + 43 + 1 + indexId + 1 + writeGeneration + 9，上界 114', () => {
     const FIXED_PREFIX = 'TavernDB_ACU_vector_v2_';
     const FIXED_SUFFIX = '_snapshot';
-    const MAX_INDEX_ID = 13; // 'snap_'(5) + hashUserInput_ACU 上界 8（含负号）
-    const MAX_WRITE_GENERATION = 24; // T0a 格式：时间戳 base36 8 + 7 + 7 = 22，留2 字符余量
+    const MAX_INDEX_ID = 13;
+    const MAX_WRITE_GENERATION = 24;
 
     expect(FIXED_PREFIX.length).toBe(23);
     expect(FIXED_SUFFIX.length).toBe(9);
@@ -350,14 +339,12 @@ describe('T0a writeGeneration 紧凑化', () => {
 });
 
 describe('P7 旧版无损 scopeToken 路径反解（decodeVectorIndexScopeFromPath_ACU）', () => {
-  // 升级前写出的路径：TavernDB_ACU_vector_v2_<base64url(JSON 三元组)>_...；GC 仍要能认出并回收它们。
   const legacySnapshotPath = (scope: { chatKey: string; isolationKey: string; sourceTableKey: string }, indexId: string, writeGeneration: string) =>
     `TavernDB_ACU_vector_v2_${buildLegacyVectorIndexLosslessScopeTokenV2_ACU(scope)}_${indexId}_${writeGeneration}_snapshot`;
   const legacyPackPath = (scope: { chatKey: string; isolationKey: string; sourceTableKey: string }, packKey: string) =>
     `TavernDB_ACU_vector_v2pack_${buildLegacyVectorIndexLosslessScopeTokenV2_ACU(scope)}_${packKey}`;
 
   it('token 含 base64url 下划线（base64 `/` 替换而来）的旧 snapshot 路径正确反解', () => {
-    // 该 chatKey 的旧 token 确定含 `_`，验证"首个下划线切分"会失配的场景被逐分割点解码正确处理。
     const scope = { chatKey: '聊天10o号', isolationKey: 'profile-a', sourceTableKey: '纪要表' };
     expect(buildLegacyVectorIndexLosslessScopeTokenV2_ACU(scope)).toContain('_');
     const path = legacySnapshotPath(scope, 'snap_abc123', 'wg_0001');
@@ -489,7 +476,6 @@ describe('V1-d registry 损坏守卫', () => {
     const fetchMock = vi.fn(async () => new Response('null', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     await expect(unregisterVectorIndexFiles_ACU(['some/registered/path'])).rejects.toThrow(/registry/);
-    // 只发生一次 registry 读取；load→merge→save 在 load 处中断，绝不以空 store 覆盖写。
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
@@ -513,7 +499,6 @@ describe('registry 并发串行化（register/unregister 不丢条目）', () =>
     }] };
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: any) => {
       if (String(url).startsWith('/user/files/')) {
-        // 放大 read-modify-write 竞态窗口：未串行化时两操作都读到同一份旧 registry。
         await new Promise((resolve) => setTimeout(resolve, 5));
         return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(store)) };
       }
@@ -529,7 +514,6 @@ describe('registry 并发串行化（register/unregister 不丢条目）', () =>
       unregisterVectorIndexFiles_ACU(['p1']),
     ]);
 
-    // 两种执行顺序下终态一致：p2 必在，p1 必删（未串行化时后写者会整体覆盖前者）。
     expect(store.files.map((file: any) => file.path).sort()).toEqual(['p2']);
   });
 });
@@ -629,7 +613,6 @@ describe('G05-05 外置文件删除的存在性探测（只有明确 404 才视�
 
     const deleted = await deleteRegisteredVectorIndexFilesWhere_ACU(file => file.path === targetPath);
 
-    // 修复前：探测 5xx 被当「不存在」→ ok:true → 条目被注销 → 泄漏文件从此永久失管。
     expect(deleted).toEqual([]);
     const uploadCalls = fetchMock.mock.calls.filter(call => String(call[0]).startsWith('/api/files/upload'));
     expect(uploadCalls).toEqual([]);
@@ -665,7 +648,6 @@ describe('G05-05 外置文件删除的存在性探测（只有明确 404 才视�
     const deleted = await deleteRegisteredVectorIndexFilesWhere_ACU(file => file.path === targetPath);
 
     expect(deleted).toEqual([targetPath]);
-    // 注销写回 registry：恰好一次上传
     const uploadCalls = fetchMock.mock.calls.filter(call => String(call[0]).startsWith('/api/files/upload'));
     expect(uploadCalls.length).toBe(1);
   });

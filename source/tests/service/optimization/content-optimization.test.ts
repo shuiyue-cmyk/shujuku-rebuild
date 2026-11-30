@@ -1,7 +1,3 @@
-/**
- * tests/service/optimization/content-optimization.test.ts
- * 正文优化服务 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -19,16 +15,13 @@ const {
   } as any,
   mockSaveCache: vi.fn(),
   mockLoadCache: vi.fn(() => null),
-  // 自动替换「已处理集合」存储适配器桩
   mockFindProcessed: vi.fn(() => null),
   mockRecordProcessed: vi.fn(() => null),
-  // 写回保护桩：默认全部保留（等价于未配置排除规则）
   mockFilterExclusions: vi.fn((content: string, optimizations: any[]) => ({
     kept: optimizations,
     dropped: [],
     ranges: [],
   })),
-  // 聊天作用域可拨：正文优化基准按 chatKey 隔离，用例里靠它模拟「切聊天」。
   mockChatKey: { value: 'test-chat' },
 }));
 
@@ -152,12 +145,10 @@ beforeEach(() => {
   mockLoadCache.mockReturnValue(null);
 });
 
-// ═══ getLastOptimizationBase_ACU ═══
 describe('getLastOptimizationBase_ACU', () => {
 
   it('无内存缓存时从持久化缓存加载', () => {
     mockLoadCache.mockReturnValue({ messageIndex: 2, baseContent: '持久化内容' });
-    // 先清除内存缓存
     setLastOptimizationBase_ACU({ baseContent: '' });
     const result = getLastOptimizationBase_ACU();
     expect(result).not.toBeNull();
@@ -178,7 +169,6 @@ describe('getLastOptimizationBase_ACU', () => {
     mockLoadCache.mockReturnValue(null);
     expect(getLastOptimizationBase_ACU()).toBeNull();
 
-    // 持久层里带着上一个聊天章的条目同样不得回放给当前聊天。
     mockLoadCache.mockReturnValue({ messageIndex: 2, messageId: 'm2', baseContent: '甲楼原文', chatKey: 'chat-a' });
     expect(getLastOptimizationBase_ACU()).toBeNull();
 
@@ -194,7 +184,6 @@ describe('getLastOptimizationBase_ACU', () => {
   });
 });
 
-// ═══ cancelContentOptimization_ACU ═══
 describe('cancelContentOptimization_ACU', () => {
   it('取消优化', () => {
     const result = cancelContentOptimization_ACU();
@@ -208,7 +197,6 @@ describe('cancelContentOptimization_ACU', () => {
   });
 });
 
-// ═══ ensureOptimizationNotCancelled_ACU ═══
 describe('ensureOptimizationNotCancelled_ACU', () => {
   it('未取消时不抛错', () => {
     _set_contentOptimizationAbortRequested_ACU(false);
@@ -221,7 +209,6 @@ describe('ensureOptimizationNotCancelled_ACU', () => {
   });
 });
 
-// ═══ _set_contentOptimizationAbortRequested_ACU ═══
 describe('_set_contentOptimizationAbortRequested_ACU', () => {
   it('设置为 true 后 ensureOptimizationNotCancelled 抛错', () => {
     _set_contentOptimizationAbortRequested_ACU(true);
@@ -233,7 +220,6 @@ describe('_set_contentOptimizationAbortRequested_ACU', () => {
   });
 });
 
-// ═══ _set_optimizationProgressToast_ACU ═══
 describe('_set_optimizationProgressToast_ACU', () => {
   it('设置 toast 值后变量更新为该值', () => {
     const toast = { message: '优化中...' };
@@ -243,7 +229,6 @@ describe('_set_optimizationProgressToast_ACU', () => {
   });
 });
 
-// ═══ performContentOptimization_ACU ═══
 describe('performContentOptimization_ACU', () => {
 
   it('所有建议都未匹配时返回 no-op 失败，不生成可写回正文', async () => {
@@ -368,7 +353,6 @@ describe('performContentOptimization_ACU', () => {
     vi.mocked(applyOptimizations_ACU).mockReturnValue('优化后的内容');
     vi.mocked(helpers.getLatestUserMessageContent_ACU).mockReturnValue('玩家：发动突袭');
     vi.mocked(helpers.getLatestAIMessageContent_ACU).mockReturnValue('AI：战况推进');
-    // 提示词必须非空，否则 messages.forEach 不执行，条件模板分支根本走不到。
     mockSettings.contentOptimizationSettings = {
       maxOptimizations: 10, loopCount: 1, retryCount: 1,
       promptGroup: [{ role: 'user', content: '<seed:突袭>请优化正文</seed>' }],
@@ -378,8 +362,6 @@ describe('performContentOptimization_ACU', () => {
     const result = await performContentOptimization_ACU('原始内容', { currentLoop: 1 });
     expect(result.success).toBe(true);
 
-    // context.seedContent 必须含用户楼内容（mock compose=user\nAI join）；
-    // 调用点回退成 AI-only（content-optimization.ts 的 composeSeedMatchContent_ACU 少传实参）即红。
     const call = vi.mocked(helpers.parseIfBlockRecursive_ACU).mock.calls
       .find(c => c.some(a => a && typeof a === 'object' && 'seedContent' in (a as any)));
     expect(call).toBeTruthy();
@@ -389,12 +371,10 @@ describe('performContentOptimization_ACU', () => {
   });
 });
 
-// ═══ [W2] 标签排除规则 · 写回保护接线（performContentOptimization_ACU）═══
 describe('标签排除规则写回保护接线（performContentOptimization_ACU）', () => {
   const COMMENT_RULES = [{ start: '<!--', end: '-->' }];
 
   beforeEach(() => {
-    // 上游用例用 mockReturnValue 覆盖过实现，这里显式恢复默认「全部保留」实现
     mockFilterExclusions.mockImplementation((content: string, optimizations: any[]) => ({
       kept: optimizations,
       dropped: [],
@@ -426,16 +406,13 @@ describe('标签排除规则写回保护接线（performContentOptimization_ACU�
     const result = await performContentOptimization_ACU(content, { currentLoop: 1 });
 
     expect(result.success).toBe(true);
-    // 计数口径：调用方按 result.optimizations.length 统计「共 N 处改进」→ 丢弃项不占数
     expect(result.optimizations).toHaveLength(1);
     expect(result.optimizations[0].original).toBe('夜色漫过屋檐');
-    // 排除规则确实透传到了写回保护
     expect(mockFilterExclusions).toHaveBeenCalledWith(
       content,
       expect.any(Array),
       { excludeRules: COMMENT_RULES, excludeTags: '' },
     );
-    // 写回只喂保留下来的建议，并带上排除规则（标明已预过滤）：前面的建议改过正文后仍要按当前正文复核排除段
     expect(vi.mocked(applyOptimizationsWithStats_ACU).mock.calls.some(call => call[1] === kept
       && (call[2] as any)?.excludeRules === COMMENT_RULES && (call[2] as any)?.alreadyFiltered === true)).toBe(true);
   });
@@ -479,7 +456,6 @@ describe('标签排除规则写回保护接线（performContentOptimization_ACU�
   });
 });
 
-// ═══ [W1] 自动正文替换 · 已处理集合判重（service 层入口）═══
 describe('自动替换判重 service 入口', () => {
   beforeEach(() => {
     mockFindProcessed.mockReturnValue(null);

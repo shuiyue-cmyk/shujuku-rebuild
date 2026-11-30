@@ -1,7 +1,3 @@
-/**
- * tests/shared/lorebook-read-error.test.ts
- * 共享世界书读取错误分类器：统一 gateway / strict pipeline / plot runtime 的宿主错误分类。
- */
 import { describe, expect, it } from 'vitest';
 import {
   classifyLorebookReadError_ACU,
@@ -83,10 +79,6 @@ describe('classifyLorebookReadError_ACU', () => {
 });
 
 
-/**
- * strict-wrapped 错误分类：真实 readContext 路径的 StrictLorebookReadError 是唯一真实载体，
- * 顶层分类器必须直接识别 strict 结构，而不是退回 message 匹配。
- */
 describe('classifyLorebookReadError_ACU with strict-wrapped errors', () => {
   function strictError(failedBooks: Array<{ bookName: string; errorCategory: string }>, status = 'read_failed'): Error {
     return Object.assign(new Error(`StrictLorebookRead:${status}`), {

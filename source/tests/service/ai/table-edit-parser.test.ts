@@ -1,17 +1,5 @@
-/**
- * tests/service/ai/table-edit-parser.test.ts
- * AI 响应表格编辑解析器单元测试
- *
- * 策略：
- * - extractTableEditInner_ACU 是纯函数（只依赖 settings_ACU），mock settings 后直接测试
- * - isSqlContent 是纯函数，直接测试
- * - parseAndApplyTableEdits_ACU 的 SQL 分支通过 mock isSqliteMode + getStorageProvider 测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// ═══════════════════════════════════════════════════════════════
-// Mock 设置
-// ═══════════════════════════════════════════════════════════════
 
 let mockSettings: any = { tableEditLastPairOnly: false };
 let mockCurrentJsonTableData: any = null;
@@ -77,12 +65,8 @@ import {
   parseAndApplyTableEditsToData_ACU,
   isSqlContent,
 } from '../../../src/service/ai/prompt-builder/table-edit-parser';
-// mock 后的 log 打点：无块/空块语义测试断言 warn 可观测
 import { logWarn_ACU } from '../../../src/shared/utils';
 
-// ═══════════════════════════════════════════════════════════════
-// isSqlContent
-// ═══════════════════════════════════════════════════════════════
 describe('isSqlContent', () => {
 
   it('跳过 SQL 注释行后检测', () => {
@@ -94,9 +78,6 @@ describe('isSqlContent', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// extractTableEditInner_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('extractTableEditInner_ACU', () => {
   beforeEach(() => {
     mockSettings = { tableEditLastPairOnly: false };
@@ -172,9 +153,7 @@ describe('parseAndApplyTableEdits_ACU — SQL 分支', () => {
     mockApplyEdits.mockClear();
 
     const result = parseAndApplyTableEdits_ACU(aiResponse, 'standard');
-    // 非 SQL 内容不应调用 provider.applyEdits
     expect(mockApplyEdits).not.toHaveBeenCalled();
-    // 应该走原生解析路径
     expect(result).toHaveProperty('success');
   });
 
@@ -209,9 +188,6 @@ describe('parseAndApplyTableEdits_ACU — SQL 分支', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseAndApplyTableEdits_ACU — DSL 分支（insertRow/updateRow/deleteRow）
-// ═══════════════════════════════════════════════════════════════
 describe('parseAndApplyTableEdits_ACU — DSL 分支', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -279,7 +255,6 @@ describe('parseAndApplyTableEdits_ACU — DSL 分支', () => {
     parseAndApplyTableEdits_ACU('<tableEdit>deleteRow(0, 1)</tableEdit>', 'standard');
 
     expect(mockCurrentJsonTableData.sheet_0.content).toEqual(before);
-    // 查锁时必须传入工作副本 content，身份锁才能按当前副本解析索引
     expect(vi.mocked(getTableLocksForSheet_ACU)).toHaveBeenCalledWith('sheet_0', mockCurrentJsonTableData.sheet_0.content);
   });
 
@@ -297,13 +272,12 @@ describe('parseAndApplyTableEdits_ACU — DSL 分支', () => {
     const result = parseAndApplyTableEdits_ACU(aiResponse, 'standard');
     expect(result).toHaveProperty('success');
     const content = mockCurrentJsonTableData.sheet_0.content;
-    expect(content.length).toBe(5); // 表头 + 原2行 + 新2行
+    expect(content.length).toBe(5);
   });
 
   it('无法识别的指令不报错', () => {
     const aiResponse = '<tableEdit>unknownCommand(0, 1)</tableEdit>';
     const result = parseAndApplyTableEdits_ACU(aiResponse, 'standard');
-    // 无法识别的指令应被跳过，不影响整体结果
     expect(result).toHaveProperty('success');
   });
 
@@ -378,12 +352,6 @@ describe('parseAndApplyTableEdits_ACU — DSL 分支', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// 无块/空块零操作提交语义锁定（= v9.1.5 行为，v9.1.6 的 model 重试已废弃，勿回退）
-// 编排层契约：布尔 true → parseSuccess=true → 零修改提交（不烧 AI 重试，也不是
-// precondition 失败）；对象 + appliedEdits=0 + failedEdits=0 → 编排层 zeroOpRejection
-// → errorCategory 'precondition'（同样不烧重试）。两者是不同场景但同属零操作语义。
-// ═══════════════════════════════════════════════════════════════
 describe('parseAndApplyTableEdits_ACU — 无块/空块零操作提交语义', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -400,7 +368,6 @@ describe('parseAndApplyTableEdits_ACU — 无块/空块零操作提交语义', (
 
   it('无 <tableEdit> 块：返回布尔 true（零操作提交，非 model 重试），warn 可观测', () => {
     const result = parseAndApplyTableEdits_ACU('这轮没有表格更新，直接回复玩家。', 'standard');
-    // 布尔 true：编排层 parseResultObject=null → parseSuccess=true → 零修改提交
     expect(result).toBe(true);
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('No recognizable table edit block found'));
   });

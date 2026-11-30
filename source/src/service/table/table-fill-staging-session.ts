@@ -1,13 +1,3 @@
-/**
- * service/table/table-fill-staging-session.ts — 跨 full checkpoint staging 的 run 级执行会话
- *
- * 边界前 bucket 既不能写聊天 V2 frame，也不能污染全局 runtime：本会话把每个 bucket 的
- * AI 结果只收口进「目标表 overlay」，非目标表与 mate 一律留在历史基底里。
- *
- * SQLite 模式下 bucket 的 SQL 跑在一个 detached provider 上：它有自己的 canonical
- * 视图与映射所有权，不读写共享 runtime，也不发布全局 NameMapper，因此 staging 期间
- * 用户切到可视化面板看到的仍是持久化态。会话结束（汇合 / 丢弃 / 失败）必须释放它。
- */
 import type { SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
@@ -30,7 +20,6 @@ export interface StagingBucketInput_ACU {
   updateMode: string;
   sqlTexts?: string[];
   dslResponses?: Array<{ aiResponse: string; targetSheetKeys: readonly string[] }>;
-  /** 调用方已在隔离副本上应用 DSL 时，直接收口 overlay，不再二次应用。 */
   appliedTableData?: Record<string, any>;
   sqlApplyScope?: SqlTableApplyScope_ACU;
 }

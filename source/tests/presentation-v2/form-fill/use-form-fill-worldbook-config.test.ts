@@ -1,8 +1,4 @@
-/**
- * useFormFillWorldbookConfig — 附加世界书条目来源多选配置
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createWorldbookConfig() {

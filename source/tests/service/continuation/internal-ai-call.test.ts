@@ -157,21 +157,9 @@ describe('callContinuationInternalAi_ACU prompt cache key', () => {
   });
 });
 
-/**
- * 中止判定必须 duck typing，不能用裸 instanceof。
- *
- * 油猴模式运行在酒馆助手创建的 iframe 中（shared/runtime-env.ts:5,18-19），TT 会给**同源子窗口**
- * 打 fetch 补丁（src/tauri/main/bootstrap.js:236-258 的 patchWindow(openedWindow)），中止错误由
- * **宿主 realm** 的 `new DOMException(text, 'AbortError')` 构造（src/tauri/main/kernel/abort-error.js:4-5）。
- * 跨 realm 时本窗口的 `instanceof DOMException` / `instanceof Error` 双双落空 ⇒ 用户已停止的调用
- * 被判成「可重试」并延时重打。宿主自己的判据 likewise 只看 name（同文件 isAbortError），
- * 本库 api-call.ts:106-111 也早就是 duck typing，只有这一处漏了。
- */
 describe('isRetryableContinuationTransportError_ACU', () => {
   it('用户中止一律不可重试：跨 realm 形状（instanceof 认不出）也必须判出', () => {
-    // 同 realm 的 DOMException（回归护栏）
     expect(isRetryableContinuationTransportError_ACU(new DOMException('The operation was aborted.', 'AbortError'))).toBe(false);
-    // 跨 realm：形状对得上但原型链不是本窗口的 DOMException / Error
     expect(isRetryableContinuationTransportError_ACU({ name: 'AbortError', message: 'The operation was aborted.' })).toBe(false);
     expect(isRetryableContinuationTransportError_ACU(Object.assign(Object.create(null), { name: 'AbortError' }))).toBe(false);
   });

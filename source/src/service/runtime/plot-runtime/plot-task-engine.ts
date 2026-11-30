@@ -1,8 +1,3 @@
-/**
- * service/runtime/plot-runtime/plot-task-engine.ts
- * 剧情推进 — Task 执行引擎（排序/分组/上下文构建/单任务执行/运行时调度）+ 世界书内容获取
- * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
- */
 import {
   DEFAULT_PLOT_SETTINGS_ACU
 } from '../../../shared/defaults-json.js';
@@ -170,13 +165,10 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     includeGeneratedEntries?: boolean;
     readContext?: PlotWorldbookReadContext_ACU;
     entriesByBook?: Record<string, any[]>;
-    /** 本轮 Agent 已失败并恢复原生状态：直接读 live，不再读接管快照。 */
     nativeWorldbookState?: boolean;
-    /** 接管快照读取失败时交给剧情推进按 Agent 失败处理（恢复原生状态）。 */
     onAgentFailure?: (error: unknown) => Promise<void>;
   };
 
-  /** Agent 处理期间剧情作用域已变化（切换聊天 / 角色）：放弃本轮，不再读写世界书。 */
   class PlotAgentScopeChangedSignal_ACU extends Error {
     constructor() {
       super('PlotAgentScopeChanged');
@@ -228,10 +220,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     }
   }
 
-  /**
-   * 只有本次用户中止信号或明确的用户取消错误才是手动取消。
-   * 宿主 AbortError、超时和世界书取消分类不能自动中断发送（调用方按普通失败继续）。
-   */
   function isManualPlotAbort_ACU(error: any): boolean {
     return abortController_ACU?.signal.aborted === true || error?.message === 'TaskAbortedByUser';
   }
@@ -281,18 +269,11 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     );
   }
 
-  // [幂等闸]（移植上游 a49259f5 / 3c4cc0b2）剧情推进把用户输入包进注入外壳（默认 finalSystemDirective：
-  // 「以下是用户的本轮输入：\n<本轮用户输入>$8</本轮用户输入>」）后送生成；输入框 / 楼层里滞留的包装产物
-  // 被下一轮当作原文再包一层，历史楼层就会出现多层嵌套。剥壳条件从严：只剥完整包住整段输入的外壳。
   const PLOT_USER_INPUT_HEADER_ACU = '以下是用户的本轮输入：';
   const PLOT_USER_INPUT_OPEN_ACU = '<本轮用户输入>';
   const PLOT_USER_INPUT_CLOSE_ACU = '</本轮用户输入>';
   const PLOT_USER_INPUT_UNWRAP_MAX_ACU = 10;
 
-  /**
-   * 只剥掉完整包住输入的外壳；嵌套按配对标签识别。
-   * 外壳前后有额外输入、标签不完整或内容为空时保留原文，避免丢失用户追加内容。
-   */
   function unwrapPlotUserInputShell_ACU(value: any): string {
     let current = String(value ?? '');
     for (let k = 0; k < PLOT_USER_INPUT_UNWRAP_MAX_ACU; k++) {
@@ -365,8 +346,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     const lastPlotContent = getPlotFromHistory_ACU(historyLookupOptions);
     logDebug_ACU('[剧情推进] $6 上轮规划数据:', lastPlotContent ? `长度=${lastPlotContent.length}` : '(空)');
 
-    // 世界书内容不再在此处用整段 lastPlotContent 预计算，
-    // 而是延迟到 executeSinglePlotTask_ACU 中按任务实际 {{tag}} 注入内容按需计算。
     let worldbookContent = '';
     logDebug_ACU('[剧情推进] $1 世界书内容: 延迟到任务级计算');
 
@@ -546,7 +525,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       if (!text) return '';
       let processed = text;
 
-      // 任务级世界书内容优先；若未提供则使用共享预计算值（当前为空）
       const effectiveWorldbookContent = taskOverrides.$1 !== undefined
         ? String(taskOverrides.$1)
         : worldbookContent;
@@ -561,7 +539,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         if (key === '$9') continue;
         const value = taskOverrides[key] !== undefined ? taskOverrides[key] : replacements[key];
         const regex = new RegExp(escapeRegExp_ACU(key), 'g');
-        // $8 是注入外壳的内插位：先剥掉滞留的旧壳，防止旧壳连同原文被再包一层；其余槽位行为不变。
         const gatedValue = key === '$8' ? unwrapPlotUserInputShell_ACU(value) : value;
         const filteredValue = filterPlotInjectedContent(gatedValue, key);
         processed = processed.replace(regex, () => filteredValue);
@@ -569,7 +546,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       return processed;
     };
 
-    // 世界书后处理已在任务级逻辑中完成；共享阶段不再做后处理
 
     const defaultDirective = '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
     let finalSystemDirectiveContent = defaultDirective;
@@ -581,7 +557,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     const plotFinalDirective = performReplacements(rawFinal);
     let finalWithRandom = parseRandomTags_ACU(plotFinalDirective);
     finalWithRandom = replaceRandomVariables_ACU(finalWithRandom);
-    // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下）
     finalWithRandom = replaceDbSqlVariables(finalWithRandom);
     if (finalWithRandom && finalWithRandom.trim()) {
       finalSystemDirectiveContent = finalWithRandom.trim();
@@ -605,7 +580,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       performReplacements,
       resolveTableWorldbookTokens,
       finalSystemDirectiveContent,
-      // UI 侧告警通道（planning-ui 透传）：任务级 warn-继续可直接提示用户。
       reportWarning: runtimeOptions.reportWarning,
       seedContentForConditional,
       recentContextMessages: Array.isArray(agentContextMessages) ? agentContextMessages : [],
@@ -621,7 +595,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       : buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent, null);
     const relayTagMap = runtimeOptions.relayTagMap instanceof Map ? runtimeOptions.relayTagMap : new Map();
 
-    // 构建 $1 的任务级覆盖值（任务级世界书内容）
     const replacementOverrides: Record<string, any> = {};
     if (sharedContext.taskWorldbookContent !== undefined) {
       replacementOverrides.$1 = sharedContext.taskWorldbookContent;
@@ -678,11 +651,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     });
   }
 
-  /**
-   * 改由决策召回执行的任务：不调模型、不读世界书，产出与模型回复同形的 recall 标签块。
-   * 打分失败、没填 Key、意外出错都只提示不算任务失败（出错时产出空的 recall 块，按已有结果继续，与单独召回一样不停发送）；
-   * 用户终止照常抛出。
-   */
   async function executeDecisionRecallPlotTask_ACU(normalizedTask: Record<string, any>, sharedContext: Record<string, any>, taskLabel: string, taskStage: number) {
     checkPlotAbortRequested_ACU();
     let rawResponse: string;
@@ -736,11 +704,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     );
     const minLength = normalizeNonNegativeInteger_ACU(normalizedTask.minLength, 0);
 
-    // 任务级世界书计算：基于当前任务实际使用的 {{tag}} 注入内容 + 本轮上下文触发，
-    // 而不是固定使用整段上一轮剧情内容。
-    // 标签来源与 renderPlotTaskMessages_ACU 一致：
-    // - 若本轮已完成任务产出目标标签：优先用本轮 relayTagMap
-    // - 否则回退到 historyTagMap / lastPlotContent（上一轮历史）
     let taskWorldbookContent = '';
     let taskWorldbookDatabaseExcludedContent = '';
     let resolveTaskTableWorldbookTokens: ((text: string) => Promise<string>) | undefined;
@@ -749,7 +712,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       const effectiveRelayTagMap = runtimeOptions.relayTagMap instanceof Map
         ? runtimeOptions.relayTagMap
         : undefined;
-      // 从任务 prompt 中提取 {{tag}}，按实际标签来源取对应内容，构造触发文本
       const triggerPromptGroup = getPlotPromptGroupForWorldbookTrigger_ACU(normalizedTask.promptGroup);
       const worldbookTriggerText = buildTaskWorldbookTriggerText_ACU(triggerPromptGroup, taskPlotContent, effectiveRelayTagMap, runtimeOptions.historyTagMap);
       if (worldbookTriggerText) {
@@ -782,7 +744,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       ]);
       [taskWorldbookContent, taskWorldbookDatabaseExcludedContent] = worldbookContents;
       if (taskWorldbookContent) {
-        // 对任务级世界书内容执行与共享管线相同的后处理
         taskWorldbookContent = await tryRenderPlotTemplateWithEjs_ACU(taskWorldbookContent);
         taskWorldbookContent = parseRandomTags_ACU(taskWorldbookContent);
         taskWorldbookContent = replaceRandomVariables_ACU(taskWorldbookContent);
@@ -813,7 +774,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       });
     }
 
-    // 构建任务级共享上下文：覆盖 $1/$9 替换值，并在 EJS 前解析表名占位符。
     const taskSharedContext = {
       ...sharedContext,
       taskWorldbookContent,
@@ -849,8 +809,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       let lastInjectOnlyFragments: string[] = [];
       let lastInjectOnlyTagNames: string[] = [];
 
-      // 任务配置了 extractTags / extractInjectTags 时，要求至少摘到 1 个标签才算成功。
-      // 否则（如 API 返回 200 但内容是错误文本）会被误判成功、不重试、不阻断后续阶段。
       const requiredTagNames = String(normalizedTask.extractTags || '').split(',').map((s: string) => s.trim()).filter(Boolean)
         .concat(String(normalizedTask.extractInjectTags || '').split(',').map((s: string) => s.trim()).filter(Boolean));
       const requiresTags = requiredTagNames.length > 0;
@@ -884,7 +842,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
           } else {
             const tagResult = extractPlotTagsFromResponse_ACU(tempMessage, normalizedTask.extractTags, normalizedTask.extractInjectTags);
             if (requiresTags && tagResult.tagNames.length > 0 && Object.keys(tagResult.extractedTags).length === 0) {
-              // API 返回了内容但配置的标签一个都没摘到（常见于 200+错误文本）→ 视为失败进重试
               lastErrorMessage = `未摘到任何 extractTags 标签（${tagResult.tagNames.join(', ')}）`;
               logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次尝试 API 返回内容长度 ${tempMessage.length} 但未摘到任何 extractTags 标签，按失败重试`);
             } else {
@@ -901,7 +858,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         }
 
         if (attemptIndex < maxRetries - 1) {
-          // 可被 abort 信号中断的等待，避免用户点中止后还要等 5 秒
           await abortableDelay(5000, abortController_ACU?.signal);
         }
       }
@@ -915,7 +871,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
           extractedTags: {},
           injectedFragments: [] as any[],
           error: lastErrorMessage || '任务在最大重试次数后仍未返回有效结果。',
-          // API 侧失败耗尽重试才标记：模型有回但过短/未摘到标签属于内容不合格，不触发发送中断。
           ...(apiErrorSeen ? { apiRetriesExhausted: true } : {}),
           attempts: maxRetries,
           stage: taskStage,
@@ -988,10 +943,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       errorMessage: '剧情规划作用域已变化，已放弃本轮写回。',
     });
 
-    // ── P4-T4.1: 入口 flush 上一轮残留 pending ──
-    // 下一轮开始意味着用户已发送新消息，上一轮目标用户消息必然已在 chat 中，
-    // 因此这里只做一次同步查找 + 写入 + 提交，不起定时器。
-    // flush 失败不阻断本轮推进。
     if (tempPlotToSave_ACU) {
       try {
         const flushOutcome = await flushPlotPendingSave_ACU();
@@ -1010,8 +961,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     const worldbookReadContext = createPlotWorldbookReadContext_ACU(
       {
         resolveCharacterLorebookNames: () => resolveCharacterLorebookNamesStable_ACU(),
-        // 表名占位符候选作用域：与剧情世界书实际来源一致（manual 选择或角色绑定），
-        // 避免为解析 {{表名}} 隐式枚举全部世界书。
         resolveTableCandidates: async () => {
           const plotCfg = plotSettings?.plotWorldbookConfig;
           const worldbookSource = plotCfg?.source || plotSettings?.worldbookSource || 'character';
@@ -1025,8 +974,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     );
     let agentDecisionPromise: Promise<AgentDecisionResult_ACU> | null = null;
     try {
-      // [Agent 隔离]（上游 1.3.6）每轮开头不再单独清一遍正文绿灯：完整选择写入会一次写到位并收回上一轮放行；
-      // 清理本身失败曾让整轮剧情推进失败。本轮未应用选择前，正文过滤按空放行处理（见 helpers-remaining）。
       _set_pendingFinalGenerationGreenlights_ACU([]);
 
       ensurePlotTasksCompat_ACU(plotSettings, { syncLegacy: true });
@@ -1052,11 +999,9 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       sharedContext.worldbookReadContext = worldbookReadContext;
     checkPlotAbortRequested_ACU();
 
-    // Agent 空回只收回正文放行。其他 Agent 世界书错误沿用按持久快照恢复的逻辑。
     const reportWarning = (text: string): void => {
-      try { runtimeOptions.reportWarning?.(text); } catch { /* 通知失败不影响剧情。 */ }
+      try { runtimeOptions.reportWarning?.(text); } catch {  }
     };
-    // 我方增补：启动 / 切换聊天时的开关预加载失败过，这里补读一次，避免整个会话 Agent 静默关闭。
     if (!isAgentWorldbookRuntimeControlLoaded_ACU()) {
       await loadAgentWorldbookRuntimeControl_ACU();
       checkPlotAbortRequested_ACU();
@@ -1112,7 +1057,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       const emptyResponse = agentDecision.active === false && agentDecision.fallbackReason === 'empty_agent_response';
       if (!emptyResponse && (agentDecision.active !== true || !Array.isArray(agentDecision.finalGenerationGreenlights))) {
         agentActive = false;
-        // 本轮没有可用决策（如范围里没有候选条目）不是出错：照样回到原生世界书，但不刷提示。
         if (!agentFailureRecovered) {
           await recoverAgentFailure_ACU('agent_decision', { category: 'decision_incomplete', reason: agentDecision.fallbackReason }, true);
         }
@@ -1175,7 +1119,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     if (agentWorldbookControl && agentExecutionMode === 'concurrent') {
       sharedContext.forceNormalWorldbook = true;
       agentDecisionPromise = resolveAgentDecision_ACU(false);
-      // 立即观察拒绝，最终仍由本轮等待并处理，不让提前失败成为未处理 rejection。
       void agentDecisionPromise.catch((): undefined => undefined);
     } else if (agentWorldbookControl) {
       const agentDecision = await resolveAgentDecision_ACU(true);
@@ -1203,7 +1146,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     const stageGroups = groupPlotTasksByStage_ACU(enabledTasks);
     const historyTagMap = buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent || '', null);
 
-    // 构建历史检索选项，供任务级历史回溯使用
     const historyAnchorText = String(inputForHash ?? userMessage ?? '');
     const historyLookupOptions = hasExistingUserMessage && historyAnchorText.trim()
       ? {
@@ -1260,7 +1202,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
             `[剧情推进] [阶段:${result.stage ?? stageGroup.stage}] [任务:${result.taskName || result.taskId || '未命名任务'}] 未产出有效结果: ${result.error || '未知错误'}`,
           );
         });
-        // 上游 #54：整轮因此失败是终态，Warn 采集默认关闭时原因会丢；这里记一次 Error 摘要（不含模型回复正文）。
         logError_ACU('[剧情推进] 剧情任务重试耗尽或执行失败，本轮剧情推进失败。', {
           stage: stageGroup.stage,
           tasks: stageFailedResults.map((result: any) => ({
@@ -1296,7 +1237,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         failedResults,
         aggregatedTags: new Map(),
         enabledTaskCount: enabledTasks.length,
-        // 任一任务 API 耗尽即透出：发送层据此中断，不继续宿主发送。
         ...(failedResults.some((result: any) => result?.apiRetriesExhausted === true) ? { apiRetriesExhausted: true } : {}),
       };
     }
@@ -1332,11 +1272,9 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       finalMessageHash,
       roundId,
       taskResults: successfulResults,
-      // 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
       chatId,
       runtimeScope: initialScope,
     });
-    // 对象引用仅用于识别旧延迟回调是否被新 pending 取代；roundId 才是消息持久化身份。
     logDebug_ACU('[剧情推进] [Plot] 已暂存plot数据，roundId:', roundId, '，用户输入哈希:', userInputHash, '，原始文本长度:', inputForHash?.length || 0);
 
     const saveOutcome = await savePlotToLatestMessage_ACU(true);
@@ -1361,13 +1299,11 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       if (error instanceof PlotAgentScopeChangedSignal_ACU) return scopeChangedResult_ACU();
       throw error;
     } finally {
-      // 本轮 Agent 必须先收尾再释放读取上下文（并发模式下阶段失败提前返回时决策可能仍在跑）。
       if (agentDecisionPromise) await Promise.allSettled([agentDecisionPromise]);
       worldbookReadContext.dispose();
     }
   }
 
-  // ═══ 世界书内容获取 ═══
 
   export async function resolveCharacterLorebookNamesStable_ACU(): Promise<string[]> {
     const initialScope = capturePlotRuntimeScope_ACU();
@@ -1444,7 +1380,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     }
   }
 
-  /** 获取剧情推进功能的世界书内容（默认开启，无需检查 worldbookEnabled） */
   export async function getWorldbookContentForPlot_ACU(apiSettings: Record<string, any>, userMessage: string, extraBaseText: string = '', options: PlotWorldbookContentOptions_ACU = []) {
     if (!apiSettings) {
       logWarn_ACU('[剧情推进] apiSettings 为空，无法获取世界书');
@@ -1536,8 +1471,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         .map(ref => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
         .filter(key => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
       const isAgentControlledWorldbook = worldbookOptions.agentMode === 'agent-controlled';
-      // 1.3.6：本轮 Agent 已回退原生、本会话已按快照恢复，或确认没开 Agent 时，条目就是原生状态，
-      // 直接读 live、不再读接管快照。开关还没读到时保持读快照（接管可能仍在生效）。
       const useNativeState = worldbookOptions.nativeWorldbookState === true
         || isAgentWorldbookNativeFallback_ACU()
         || (isAgentWorldbookRuntimeControlLoaded_ACU() && !isAgentWorldbookRuntimeEnabled_ACU());
@@ -1553,7 +1486,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
           if (isManualPlotAbort_ACU(error) || error instanceof PlotAgentScopeChangedSignal_ACU
             || ['aborted', 'scope_changed'].includes(classifyLorebookReadError_ACU(error))) throw error;
           if (worldbookOptions.onAgentFailure) {
-            // 接管仍在生效时 live 状态缺着被关掉的条目：先按 Agent 失败恢复原生状态，再按原生状态重读。
             await worldbookOptions.onAgentFailure(error);
             entryStateView = 'live';
             if (worldbookOptions.readContext) {
@@ -1660,15 +1592,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     return [...new Set((Array.isArray(bookNames) ? bookNames : []).filter(Boolean).map(name => String(name).trim()).filter(Boolean))];
   }
 
-  /**
-   * 获取 Agent 正文生成接管范围内的所有结构化世界书 skill 条目。
-   *
-   * 这个入口服务最终正文 hook 的原生世界书残留过滤：
-   * - 返回 Agent 控制范围内所有可 skillify 的世界书条目；
-   * - 不依赖本轮 finalGenerationGreenlights allowlist；
-   * - 不依赖关键词触发，避免漏掉“未放行但被 SillyTavern 原生触发”的条目；
-   * - 保留 content/comment/position/depth/role/order，供过滤阶段构造删除候选。
-   */
   export async function getAgentControlledWorldbookEntriesForFinalPrompt_ACU(apiSettings: Record<string, any>) {
     if (!apiSettings) {
       logWarn_ACU('[剧情推进] apiSettings 为空，无法获取 Agent 控制范围正文世界书条目');
@@ -1712,15 +1635,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     }
   }
 
-  /**
-   * 获取 Agent 正文生成放行的结构化世界书条目。
-   *
-   * 这个入口只服务 finalGenerationGreenlights：
-   * - 不修改酒馆世界书条目状态；
-   * - 不依赖关键词触发；
-   * - 不混入未被 Agent 放行的普通世界书条目；
-   * - 保留 position/depth/role/order，用于正文生成时按原世界书位置注入。
-   */
   export async function getAgentGreenlightWorldbookEntriesForPlot_ACU(apiSettings: Record<string, any>, agentGreenlights: AgentWorldbookRef_ACU[] = []) {
     if (!apiSettings) {
       logWarn_ACU('[剧情推进] apiSettings 为空，无法获取 Agent 正文世界书绿灯');
@@ -1778,12 +1692,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     }
   }
 
-  /**
-   * 获取 Agent 正文生成放行的世界书内容。
-   *
-   * 保留字符串入口用于既有调用方；正文生成位置敏感场景应优先使用
-   * getAgentGreenlightWorldbookEntriesForPlot_ACU 以保留 depth/order/role。
-   */
   export async function getAgentGreenlightWorldbookContentForPlot_ACU(apiSettings: Record<string, any>, agentGreenlights: AgentWorldbookRef_ACU[] = []) {
     const finalEntries = await getAgentGreenlightWorldbookEntriesForPlot_ACU(apiSettings, agentGreenlights);
     const combinedContent = formatCombinedWorldbookEntries_ACU(finalEntries, (entry: any) => String(entry?.content || '').trim());

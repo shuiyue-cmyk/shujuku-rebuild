@@ -1,7 +1,3 @@
-/**
- * tests/data/gateways/host-state-gateway.test.ts
- * 宿主运行时状态访问网关 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSillyTavern, mockTopLevelWindow, mockGetCurrentCharData } = vi.hoisted(() => ({
@@ -85,7 +81,6 @@ describe('getCharDescription_ACU', () => {
   });
 
   it('优先使用原生 getCharacterCardFields().description，压过 name2_description', () => {
-    // TT dev 的 getContext() 不导出 name2_description；卡片字段是裸环境唯一有效来源。
     mockGetCurrentCharData.mockReturnValue(null);
     const getCharacterCardFields = vi.fn(() => ({ description: '原生卡面描述', personality: '冷淡' }));
     mockTopLevelWindow.SillyTavern = {

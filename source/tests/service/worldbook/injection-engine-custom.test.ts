@@ -1,8 +1,4 @@
 
-/**
- * tests/service/worldbook/injection-engine-custom.test.ts
- * 世界书自定义表格导出 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -163,7 +159,6 @@ beforeEach(() => {
 });
 
 describe('updateCustomTableExports_ACU', () => {
-  // ═══ 基础守卫 ═══
   describe('基础守卫', () => {
     it('API 不可用时直接返回', async () => {
       mockIsWorldbookApiAvailable.mockReturnValue(false);
@@ -178,7 +173,6 @@ describe('updateCustomTableExports_ACU', () => {
     });
   });
 
-  // ═══ 清理模式（mergedData 为 null） ═══
   describe('清理模式', () => {
     it('mergedData 为 null 时只清理旧条目', async () => {
       mockGetLorebookEntries.mockResolvedValue([
@@ -223,7 +217,6 @@ describe('updateCustomTableExports_ACU', () => {
     });
   });
 
-  // ═══ 整表导出 ═══
   describe('整表导出', () => {
 
     it('整表导出隐藏 physical column 且保持右侧可见列对齐', async () => {
@@ -297,7 +290,6 @@ describe('updateCustomTableExports_ACU', () => {
     });
   });
 
-  // ═══ 按行拆分导出 ═══
   describe('按行拆分导出', () => {
 
     it('表名与 entryName 不同时，按行条目仍以 entryName 生成 comment 并从配置列提取关键词', async () => {
@@ -370,7 +362,6 @@ describe('updateCustomTableExports_ACU', () => {
     });
   });
 
-  // ═══ 隔离模式 ═══
   describe('隔离模式', () => {
     it('条目名称带隔离前缀', async () => {
       mockGetIsolationPrefix.mockReturnValue('ACU-[test]-');
@@ -398,13 +389,11 @@ describe('updateCustomTableExports_ACU', () => {
       });
       await updateCustomTableExports_ACU(mergedData);
       const createArgs = mockCreateLorebookEntries.mock.calls[0];
-      // 条目名称应包含隔离前缀
       const hasIsoPrefix = createArgs[1].some((e: any) => e.comment && e.comment.startsWith('ACU-[test]-'));
       expect(hasIsoPrefix).toBe(true);
     });
   });
 
-  // ═══ 外部导入模式 ═══
   describe('外部导入模式', () => {
     it('不更新 knownCustomEntryNames', async () => {
       const mergedData: any = {
@@ -430,7 +419,6 @@ describe('updateCustomTableExports_ACU', () => {
         extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
       });
       await updateCustomTableExports_ACU(mergedData, true);
-      // 外部导入模式不应保存 knownNames
       expect(mockSaveSettings).not.toHaveBeenCalled();
     });
 
@@ -500,7 +488,6 @@ describe('updateCustomTableExports_ACU', () => {
     });
   });
 
-  // ═══ 异常处理 ═══
   describe('异常处理', () => {
     it('异常时记录错误', async () => {
       mockGetLorebookEntries.mockRejectedValue(new Error('网络错误'));
@@ -565,7 +552,6 @@ describe('updateCustomTableExports_ACU', () => {
   });
 
 
-  // ═══ 主条目禁用但索引启用 ═══
   describe('主条目禁用但索引启用', () => {
     it('只导出索引条目', async () => {
       const mergedData: any = {
@@ -603,12 +589,9 @@ describe('updateCustomTableExports_ACU', () => {
         extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
       });
       await updateCustomTableExports_ACU(mergedData);
-      // 应该创建了索引条目
       if (mockCreateLorebookEntries.mock.calls.length > 0) {
         const createArgs = mockCreateLorebookEntries.mock.calls[0];
-        // 只有索引条目，没有主条目
         const hasMainEntry = createArgs[1].some((e: any) => e.comment && !e.comment.includes('索引'));
-        // 索引条目应该存在
         const hasIndexEntry = createArgs[1].some((e: any) => e.comment && e.comment.includes('索引'));
         expect(hasIndexEntry).toBe(true);
       }
@@ -616,7 +599,6 @@ describe('updateCustomTableExports_ACU', () => {
   });
 });
 
-// ═══ 交火纪要索引正文独占（移植上游 2b4ea865）═══
 describe('交火纪要索引正文独占', () => {
   const summaryData = () => ({
     sheet_chronicle: {
@@ -636,7 +618,6 @@ describe('交火纪要索引正文独占', () => {
   const useCrossfire = () => {
     mockGetCurrentWorldbookConfig.mockReturnValue({ zeroTkOccupyMode: false, summaryVectorIndexModeEnabled: true });
     mockGetSortedSheetKeys.mockReturnValue(['sheet_chronicle']);
-    // 恢复默认合并语义，避免此前用例的 mockReturnValue 残留污染。
     mockEnsureExportConfigDefaults.mockImplementation((cfg: any, name: string) => ({
       enabled: false,
       splitByRow: false,
@@ -655,7 +636,6 @@ describe('交火纪要索引正文独占', () => {
       ...cfg,
     }));
   };
-  // 内存世界书：create 分配 uid，delete 按 uid 删，set 按 uid 更新。
   const memoryBook = () => {
     const entries: any[] = [];
     let uid = 1;
@@ -685,7 +665,6 @@ describe('交火纪要索引正文独占', () => {
     await updateCustomTableExports_ACU(summaryData());
     expect(readIndex(entries)).toBeDefined();
     const firstUid = readIndex(entries).uid;
-    // 模拟交火在读取后写入筛选正文。
     readIndex(entries).content = '交火筛选正文';
     mockDeleteLorebookEntries.mockClear();
     mockCreateLorebookEntries.mockClear();
@@ -724,7 +703,6 @@ describe('交火纪要索引正文独占', () => {
     await updateCustomTableExports_ACU(oneRow);
     const uid = readIndex(entries).uid;
     expect(readIndex(entries).content).not.toContain('纪要B');
-    // 新增一行后导出仍保护正文，条目停在只有纪要A的旧内容。
     await updateCustomTableExports_ACU(summaryData());
     expect(readIndex(entries).content).not.toContain('纪要B');
 
@@ -733,11 +711,9 @@ describe('交火纪要索引正文独占', () => {
     expect(readIndex(entries)).toMatchObject({ uid });
     expect(readIndex(entries).content).toContain('纪要A');
     expect(readIndex(entries).content).toContain('纪要B');
-    // 只写正文，不碰 enabled 等属性（0TK 仍控制启用状态）。
     expect(mockSetLorebookEntries.mock.calls.flatMap(call => call[1] || [])).toEqual([
       { uid, content: readIndex(entries).content },
     ]);
-    // 正文已是最新时不重复写。
     await expect(restoreFullSummaryIndexContent_ACU()).resolves.toBe(false);
   });
 

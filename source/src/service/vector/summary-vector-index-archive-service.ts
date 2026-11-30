@@ -55,25 +55,13 @@ type SummaryVectorIndexArchiveMode_ACU = 'append' | 'sync';
 export type SummaryVectorIndexArchiveOptions_ACU = {
     targetMessageIndex?: number;
     mode?: SummaryVectorIndexArchiveMode_ACU;
-    /** 仅允许 durable publish；延迟保存没有 publication handle，不能安全暴露。 */
     saveChatAfterWrite?: boolean;
-    /** 为 true 时跳过 "无变更" 检测，强制执行归档写入（含外置文件上传） */
     force?: boolean;
-    /**
-     * 为 true 时只执行向量化阶段（embedding），不立即写入外置文件。
-     * 向量化结果存入 pending state，由防抖定时器触发归档。
-     * 这实现了"纪要表变动→增量向量化→向量数据变动→防抖→本地归档"的正确触发链。
-     */
     vectorizeOnly?: boolean;
-    /** Flush 恢复时必须使用入队时捕获的 scope，不能在执行时静默漂移到当前 isolation。 */
     isolationKey?: string;
-    /** 聊天隔离容器的真实槽位；它与 V2 持久化 identity 的 canonical isolationKey 不同。 */
     tagIsolationKey?: string;
-    /** Flush 恢复时必须使用入队时捕获的纪要表。 */
     sourceTableKey?: string;
-    /** Flush runner 捕获的 canonical scope；仅 flush 队列路径传入。 */
     expectedFlushScopeKey?: string;
-    /** Flush runner 捕获的持久化代次；发布聊天 pointer 前必须严格校验。 */
     expectedFlushGeneration?: number;
 };
 
@@ -86,15 +74,7 @@ export interface SummaryVectorIndexArchiveResult_ACU {
     messageIndex?: number;
     summaryKey?: string;
     reason?: string;
-    /**
-     * T0c：结构化重试性分类。'terminal' 表示重试不可能成功（如路径超长），
-     * 调用方（flush runner）必须停止重排并标记 failed_terminal，不再重复扣费。
-     */
     retryability?: 'retryable' | 'terminal';
-    /**
-     * credential 类失败（401/403）时，按 endpoint + model + apiKey 计算的哈希指纹。
-     * 仅存哈希不存明文，供 flush runner 做跨 scope cooldown（同一凭据在其他聊天也停止重试）。
-     */
     credentialFingerprint?: string;
     errors: string[];
 }
@@ -112,26 +92,16 @@ export interface SummaryVectorArchivePreparedRow_ACU {
     location: string;
     summary: string;
     indexCode: string;
-    /** 纪要正文列原文（可为空：模板没有该列时）。发送前 rerank 用它作 document。 */
     chronicleText: string;
-    /** 参与 embedding/BM25 的源文本：概览 + 纪要正文（截断到上限）。 */
     vectorSourceText: string;
-    /** 源文本哈希（与 summary-vector-row-fingerprint 同公式）：镜像 delta 只记 rowId 增减时用它作诊断，不回读原文。 */
     vectorSourceHash: string;
     sourceFingerprint: string;
 }
 
-/**
- * 源文本字符上限。默认模板纪要 300–400 字，自定义模板可能更长；主流 embedding 模型 8k token
- * 窗口远够，这里的上限只是防止极端长文本把单行 embedding/rerank 成本拉爆。
- */
 export const SUMMARY_VECTOR_SOURCE_TEXT_MAX_CHARS_ACU = 1600;
 
 const SUMMARY_CHRONICLE_COLUMN_ALIASES_ACU = ['纪要', '纪要内容', '纪要正文', '事件纪要', '详细纪要', '正文'];
 
-/**
- * 概览在前保住高密度摘要信号，纪要正文补充实体与细节；两者都为空的行由调用方跳过。
- */
 export function buildSummaryVectorSourceText_ACU(summary: string, chronicleText: string): string {
     const parts = [normalizeText_ACU(summary), normalizeText_ACU(chronicleText)].filter(Boolean);
     const combined = parts.join('\n');
@@ -140,10 +110,6 @@ export function buildSummaryVectorSourceText_ACU(summary: string, chronicleText:
         : combined;
 }
 
-/**
- * 判断已落盘索引是否仍是 spv9.2 之前的源文本格式（只用概览、行内无 vectorSourceHash）。
- * 旧格式索引在下一次发送/填表时会因指纹全量 mismatch 自动重建；聊天加载时提前发现可以后台先建。
- */
 export function isSummaryVectorIndexSourceTextOutdated_ACU(state: ChatSummaryVectorIndexState_ACU | null | undefined): boolean {
     if (!state || !Array.isArray(state.rows)) return false;
     const activeRows = state.rows.filter((row) => row && row.status !== 'removed');
@@ -153,10 +119,6 @@ export function isSummaryVectorIndexSourceTextOutdated_ACU(state: ChatSummaryVec
 
 const summaryVectorIndexArchiveLocks_ACU = new Map<string, Promise<void>>();
 
-// ============================================================
-// 向量化→防抖归档 pipeline（参考 Engram 数据层 hook 触发模式）
-// 向量化阶段立即执行，归档阶段由向量数据变更触发防抖
-// ============================================================
 
 const VECTOR_INDEX_PERSIST_DEBOUNCE_MS_ACU = 2500;
 
@@ -188,14 +150,12 @@ function scheduleDebouncedVectorIndexPersist_ACU(scopeKey: string): void {
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
         vectorIndexPersistTimers_ACU.delete(scopeKey);
-        // 与 flush 队列同理的 timer 触发前 chatKey 快检：scopeKey 为 [chatKey, isolationKey,
-        // sourceTableKey] JSON 串行；无当前聊天或已切聊时跳票并报告（pending 保留，执行体仍以 pending 为准）。
         const liveChatKey = String(currentChatFileIdentifier_ACU || '').trim();
         let scopedChatKey = '';
         try {
             const parsed = JSON.parse(scopeKey);
             if (Array.isArray(parsed)) scopedChatKey = String(parsed[0] || '').trim();
-        } catch { /* 解析失败走原路径，不因快检阻断归档 */ }
+        } catch {  }
         if (!liveChatKey || (scopedChatKey && liveChatKey !== scopedChatKey)) {
             logDebug_ACU(`[纪要向量索引] 防抖归档跳票：scope=${scopeKey}, live=${liveChatKey || '(空)'}`);
             return;
@@ -274,7 +234,6 @@ function runSummaryVectorIndexScopeExclusive_ACU<T>(scopeKey: string, task: () =
     const current = new Promise<void>((resolve) => {
         releaseLock = resolve;
     });
-    // 必须在 await previous 前登记 current，才能形成不可穿透的 FIFO 链。
     summaryVectorIndexArchiveLocks_ACU.set(scopeKey, current);
     return (async () => {
         await previous.catch((error) => {
@@ -291,10 +250,6 @@ function runSummaryVectorIndexScopeExclusive_ACU<T>(scopeKey: string, task: () =
     })();
 }
 
-/**
- * 为非归档 mutation 保留同一 scope 的串行边界。
- * 与归档入口的“合并补跑”不同，清理/失效操作绝不能被合并为一次归档。
- */
 export async function runSummaryVectorIndexArchiveScopeMutationExclusive_ACU<T>(
     scopeKey: string,
     task: () => Promise<T>,
@@ -315,23 +270,6 @@ function buildResult_ACU(partial: Partial<SummaryVectorIndexArchiveResult_ACU> =
     };
 }
 
-/**
- * T0b：归档入口路径 preflight。
- * 在发起任何 embedding 请求之前，用长度上界占位值试算 V2 快照对象路径的可构造性。
- * 真实 indexId / writeGeneration 在 persist 内部生成，这里无法取得，因此占位必须取上界：
- *   - indexId：`snap_`(5) + hashUserInput_ACU 输出最长 8 字符 = 13。
- *     hashUserInput_ACU（utils.ts:91）末轮不再 `^=` 截回 32 位，返回值可能为负，
- *     `toString(36)` 会带 `-` 号（实测 20 万样本：50.3% 为负、21.1% 长度为 8，最坏如 `-10tp0s0`）。
- *     而 normalizeFileNamePart_ACU 的字符集 [a-zA-Z0-9_-] 保留 `-`，不会被吃掉。
- *     取 12 会让临界 scope 通过 preflight 后在 persist 抛错（先烧 embedding 再失败），故必须取 13。
- *   - writeGeneration：T0a 后最大长度 24（时间戳 base36 8 + 7 + 7 = 22，留 2 字符余量）
- * preflight 通过 ⇒ 真实构造必通过（不允许 preflight 放过、persist 再抛）。
- * 返回 { ok: true } 或 { ok: false, error }，不 throw。
- *
- * 注：scope token 已改为定长 SHA-256 指纹，路径长度不再随聊天名/隔离码变化，
- * 正常情况下本 preflight 不会再拦截用户数据；保留它是为了在有人放宽 indexId /
- * writeGeneration 上界时仍能在烧 embedding 之前失败。
- */
 function preflightVectorIndexSnapshotPath_ACU(parts: {
     chatKey: string;
     isolationKey: string;
@@ -368,14 +306,6 @@ function buildStableSummaryRowKey_ACU(summaryKey: string, rowId: string, indexCo
     return `summary-row:${hashUserInput_ACU(source)}`;
 }
 
-/**
- * legacy 归档链私有的行复用指纹公式（与 summary-vector-row-fingerprint 模块不同：
- * 原文直拼、无版本标签，且不含 rowOrder）。仅在本 legacy 归档链内自洽——行复用比较
- * （existingFingerprint vs prepared.sourceFingerprint）两侧都用这一份，故不改行为。
- * 注意：本公式产出的 sourceFingerprint 会被持久化进 legacy manifest，镜像 V2 主链路的
- * 内容变化判定走的是 vectorSourceHash（hashSummaryVectorSourceText_ACU），二者不可混用。
- * 输入字段顺序与 join 分隔符与历史实现逐字符一致（T1，零行为变化）。
- */
 function buildSummaryRowFingerprint_ACU(source: {
     rowId: string;
     timeSpan: string;
@@ -399,8 +329,6 @@ function buildPreparedRowFingerprint_ACU(row: SummaryVectorArchivePreparedRow_AC
 }
 
 export function findSummaryTable_ACU(sourceTableKey?: string): SummaryTableSelection_ACU | null {
-    // 委托给叶模块：纪要表判定必须全仓单一实现，否则 flush 队列的 scopeKey 会与
-    // 状态面板/清理路径解析出的 scope 漂移。
     return findSummaryTableSelection_ACU(sourceTableKey);
 }
 
@@ -425,11 +353,6 @@ function chunkTextBySentenceCount_ACU(text: string, sentenceCount: number): stri
     return chunks;
 }
 
-/**
- * 一行源文本 → 待 embedding 的 chunk 文本。
- * 默认整行一个 chunk（向量数 = 行数，索引体积不随正文长度膨胀）；
- * 只有显式开启按句切分时才用 sentenceCount 切纪要正文。
- */
 export function buildRowChunkTexts_ACU(
     vectorSourceText: string,
     options: { sentenceCount: number; chunkBySentence: boolean },
@@ -469,9 +392,6 @@ export function buildPreparedRows_ACU(table: any, summaryKey: string): {
         const indexCode = normalizeText_ACU(row?.[indexColIdx]);
         const chronicleText = chronicleColIdx >= 0 && chronicleColIdx !== summaryColIdx ? normalizeText_ACU(row?.[chronicleColIdx]) : '';
         const vectorSourceText = buildSummaryVectorSourceText_ACU(summary, chronicleText);
-        // SQL 表物理 [0] 是 row_id；个别路径清空了 row_id 时用编码索引保住身份，避免 3 行全被 skip。
-        // 与 inspectCheckpointRowIds_ACU / resolver head 的 rowId 口径一致（physicalId || indexCode），
-        // 否则重建无法复用保留行 refs，每次全量重嵌。禁止用行号回退：行号随增删位移，不稳定。
         const rowId = normalizeText_ACU(row?.[0]) || indexCode;
         if (!rowId || !summary || !indexCode || !vectorSourceText) {
             skippedRowCount += 1;
@@ -940,7 +860,6 @@ async function writeSummaryVectorIndexCheckpoint_ACU(options: {
         patchState = { summaryVectorIndexState: null, summaryVectorIndexManifest: null };
     }
     try {
-        // generation fence 必须在最终 metadata mutation 前再次检查。
         if (options.expectedFlushScopeKey && options.expectedFlushGeneration != null) {
             await assertSummaryVectorFlushGenerationCurrent_ACU(
                 options.expectedFlushScopeKey,
@@ -976,12 +895,6 @@ async function writeSummaryVectorIndexCheckpoint_ACU(options: {
     }
 }
 
-/**
- * commit 返回 false 时区分幂等重放与真失败：changed=false 的合法场景是
- * 指针现值已等于本次发布值（patchIsolatedTagMetadata 的 patchedValuesEqual 短路）。
- * 读回核对 manifest 指针，与发布值不一致=指针未落盘，必须中止 finalize——
- * 否则快照已上传、注册表无指针，下轮判无索引又全量重建（假成功分裂）。
- */
 function assertVectorMetadataPointerSettled_ACU(message: any, isolationKey: string, expectedManifest: unknown): void {
     const settledTag = readIsolatedTagData_ACU(message, isolationKey);
     const settledManifest = settledTag?.summaryVectorIndexManifest ?? null;
@@ -1006,7 +919,6 @@ async function clearSummaryVectorIndexCheckpoint_ACU(params: {
     if (!existingTagData?.summaryVectorIndexState && !existingTagData?.summaryVectorIndexManifest) return !!manifest;
 
     try {
-        // generation fence 必须在最终 metadata mutation 前再次检查。
         if (params.expectedFlushScopeKey && params.expectedFlushGeneration != null) {
             await assertSummaryVectorFlushGenerationCurrent_ACU(
                 params.expectedFlushScopeKey,
@@ -1027,7 +939,6 @@ async function clearSummaryVectorIndexCheckpoint_ACU(params: {
     } catch (error) {
         throw error;
     }
-    // strict save 成功后才删除旧外置文件；失败时旧 pointer 与文件保持可达。
     if (manifest) {
         try {
             await deleteSummaryVectorIndexExternal_ACU(manifest);
@@ -1119,8 +1030,6 @@ export async function migrateLegacySummaryVectorIndexToContentAddressed_ACU(opti
         });
     }
 
-    // 聊天容器槽与 V2 持久化 identity 不是同一个概念：空槽必须保留，
-    // 但新 V2 对象必须使用 canonical default identity。
     const tagIsolationKey = latestLayer.isolationKey;
     const isolationKey = normalizeSummaryVectorIndexScope_ACU({ isolationKey: tagIsolationKey }).isolationKey;
     const existingTagData = readIsolatedTagData_ACU(message, tagIsolationKey) || {
@@ -1151,7 +1060,6 @@ export async function migrateLegacySummaryVectorIndexToContentAddressed_ACU(opti
     });
 
     try {
-        // CAS：expected indexId 必须仍为旧 manifest 的 indexId；CAS 冲突不得覆盖较新的 pointer。
         const committed = await commitVectorMetadataPatch_ACU(message, tagIsolationKey, {
             summaryVectorIndexState: persisted.state,
             summaryVectorIndexManifest: persisted.manifest,
@@ -1372,11 +1280,6 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
         logDebug_ACU(`[纪要向量索引] 本次归档模式: ${archiveMode}`);
         const aggregatedSnapshot = await hydrateAggregatedSummaryVectorIndexSnapshot_ACU(getAggregatedSummaryVectorIndexSnapshot_ACU());
         const existingState = cloneSummaryVectorIndexState_ACU(aggregatedSnapshot?.summaryVectorIndexState);
-        // embedding 模型失效闸门。
-        // 指纹公式不含模型身份（D1），若模型已变而静默复用旧行，召回会用旧模型向量打分。
-        // 比对 existingState.manifest.embeddingModel 与当前 config；不一致则整个 scope 判不可复用、全量重算。
-        // 旧 manifest 缺 embeddingModel 字段时视为相同，避免历史索引误判全量重算。
-        // 维度一致性由 persist 在写入前收紧校验（混维拒绝写入）。
         const existingManifestModel = existingState?.manifest?.embeddingModel;
         const embeddingIdentityChanged = existingManifestModel != null
             && String(existingManifestModel).trim() !== String(config.embeddingModel).trim();
@@ -1414,8 +1317,6 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
         const indexedAt = new Date().toISOString();
         const sourceTableName = normalizeText_ACU(selectedSummary.table?.name) || '纪要表';
         const maxRowsPerBatch = Math.max(1, Math.floor(Number(config.summaryIndexArchiveMaxConcurrency) || 30));
-        // T0b：在任何 embedding 请求之前做路径 preflight，用长度上界占位值试算。
-        // 若失败（scope 本身超长），立即返回结构化失败，不发起任何 embedding 请求。
         const pathPreflight = preflightVectorIndexSnapshotPath_ACU({
             chatKey: currentChatFileIdentifier_ACU,
             isolationKey,
@@ -1463,7 +1364,6 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
             });
         }
 
-        // ── vectorizeOnly 模式：只向量化，归档由防抖触发 ──
         if (options.vectorizeOnly) {
             const scopeKey = buildSummaryVectorIndexArchiveScopeKey_ACU({
                 chatKey: currentChatFileIdentifier_ACU,
@@ -1503,7 +1403,6 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
             });
         }
 
-        // ── 立即归档模式：向量化后直接写入外置文件 ──
         await writeSummaryVectorIndexCheckpoint_ACU({
             chat,
             aggregatedSnapshot,
@@ -1547,8 +1446,6 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
                 errors: [],
             });
         }
-        // 识别结构化 embedding 错误，把 terminal / retryable 分类传导给 flush runner。
-        // terminal（credential / request / provider-contract）→ 停止重排；retryable → 继续有限重试。
         const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? (error as any).cause : error;
         if (isVectorEmbeddingError_ACU(embeddingError)) {
             const error = embeddingError;

@@ -1,12 +1,3 @@
-/**
- * service/continuation/agent/agent-worldbook-read.ts — Agent 的世界书只读接入
- *
- * 运行起点一次性预取启用条目做运行内快照，之后目录 / 精读 / 命中提示 / 搜索都基于
- * 同一份快照（世界书读取是异步宿主调用，预取后地址在一次运行内不漂移）。
- *
- * 暴露范围：已启用集合内除纪要与纪要索引外的条目全部可读可搜；
- * 未启用条目不进目录、不进搜索、不可读。
- */
 
 import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine-state';
 import { getLorebookEntriesByNames_ACU, getWorldbookEntryKeywords_ACU } from '../../worldbook/pipeline';
@@ -21,26 +12,20 @@ import {
 } from '../worldbook-context';
 import { countAgentTokens_ACU } from './agent-token-budget';
 
-/** 一条已启用的普通世界书条目。 */
 export interface AgentWorldbookEntryView_ACU {
   bookName: string;
   uid: string;
   title: string;
   keys: string[];
   constant: boolean;
-  /** 为真时，本条目正文不参与后续关键词迭代。对应世界书 prevent_recursion。 */
   preventRecursion?: boolean;
-  /** 为真时，只对照最初扫描文本，不看后触发条目的正文。对应世界书 exclude_recursion。 */
   excludeRecursion?: boolean;
   content: string;
-  /** 条目全文的 token 估算，供 AI 判断读取预算。 */
   tokens: number;
 }
 
-/** 一次 Agent 运行内的世界书快照。 */
 export interface AgentWorldbookSnapshot_ACU {
   entries: AgentWorldbookEntryView_ACU[];
-  /** 读取宿主失败时为 false；目录会如实标注，不当成「没有条目」。 */
   available: boolean;
 }
 
@@ -56,7 +41,6 @@ function readEntryKeys_ACU(entry: Record<string, unknown>): string[] {
   return getWorldbookEntryKeywords_ACU(entry);
 }
 
-/** 与 pipeline 的 isSelected 语义一致：插件侧勾选表缺书/缺列表都视为全选。 */
 function isEntrySelected_ACU(bookName: string, uid: string, enabledEntriesMap: unknown): boolean {
   if (!isRecord_ACU(enabledEntriesMap) || !Object.keys(enabledEntriesMap).length) return true;
   const list = enabledEntriesMap[bookName];
@@ -64,20 +48,10 @@ function isEntrySelected_ACU(bookName: string, uid: string, enabledEntriesMap: u
   return list.some(item => String(item) === uid);
 }
 
-/**
- * 条目 token 数的跨运行缓存。键是「书名 + uid」，值里带正文用于判等：
- * 只有正文逐字相同才复用。原先键里带 `content.length`，等长改写（『原文内容』→『改写内容』）
- * 会命中旧值，让目录里的「约 N token」停留在旧正文上。
- *
- * 判等就必须留住正文字符串，而世界书正文可能很大、且切角色/切世界书会不断攒下旧副本，
- * 所以这里给缓存加驻留预算：越界即整表清空（与 shared/sheet-identity、shared/ddl-utils
- * 的 memo 同一约定）。清空只让下次多算一遍分词，不影响正确性。
- */
 const entryTokenCache_ACU = new Map<string, { content: string; tokens: number }>();
 const ENTRY_TOKEN_CACHE_BUDGET_CHARS_ACU = 512 * 1024;
 let entryTokenCacheChars_ACU = 0;
 
-/** 缓存驻留观测面（只读，供测试与排查用；不参与任何业务判定）。 */
 export function readEntryTokenCacheStats_ACU(): { entries: number; retainedChars: number; maxRetainedChars: number } {
   return {
     entries: entryTokenCache_ACU.size,
@@ -91,13 +65,11 @@ async function countEntryTokens_ACU(bookName: string, uid: string, content: stri
   const cached = entryTokenCache_ACU.get(key);
   if (cached?.content === content) return cached.tokens;
   const counted = await countAgentTokens_ACU(content);
-  // 先按预算决定留不留：本条正文自己就超预算时直接不缓存（否则清完又被同一条撑爆）。
   if (content.length > ENTRY_TOKEN_CACHE_BUDGET_CHARS_ACU) return counted;
   if (entryTokenCacheChars_ACU + content.length > ENTRY_TOKEN_CACHE_BUDGET_CHARS_ACU) {
     entryTokenCache_ACU.clear();
     entryTokenCacheChars_ACU = 0;
   }
-  // 同键覆盖时要先把旧正文的驻留量扣掉，否则计数会单调爬升、预算形同虚设。
   const stale = entryTokenCache_ACU.get(key);
   if (stale) entryTokenCacheChars_ACU -= stale.content.length;
   entryTokenCache_ACU.set(key, { content, tokens: counted });
@@ -105,16 +77,6 @@ async function countEntryTokens_ACU(bookName: string, uid: string, content: stri
   return counted;
 }
 
-/**
- * 预取当前已启用的世界书条目为运行内快照。
- *
- * 启用判定与提示词注入管线一致：条目自身 enabled 为真、且通过插件侧 enabledEntries
- * 勾选表、且不属于屏蔽名单（当前屏蔽词为空，逻辑保留备用）。纪要与纪要索引直接跳过。
- * 其余已启用条目按正常世界书资料域暴露，不按插件前缀额外屏蔽（TT 移植上游 86be318e：
- * CustomExport 表格导出等载体条目与重要人物条目一样属于可读资料域）。
- * 每条条目在预取时统计 token 数（结果缓存跨运行复用），供目录标注读取预算。
- * @returns 快照；宿主读取失败时返回 available=false 的空快照
- */
 export async function loadAgentWorldbookSnapshot_ACU(): Promise<AgentWorldbookSnapshot_ACU> {
   try {
     const bookNames = await resolveRelevantBookNames_ACU();
@@ -131,17 +93,11 @@ export async function loadAgentWorldbookSnapshot_ACU(): Promise<AgentWorldbookSn
         if (raw.enabled !== true) continue;
         const uid = String(raw.uid ?? '').trim();
         const title = normalizeGeneratedComment_ACU(raw, isolationPrefix);
-        // 正文逐字保留宿主原文（含首尾空白）：它会被精读回灌和终审证据原样引用，
-        // 裁掉就等于让模型读到的设定与用户写的不是同一份。判空才用 trim 后的结果。
-        // 非字符串仍转成字符串，以便按正文处理。
         const content = String(raw.content ?? '');
-        // 纪要另由事件概览/快照呈现，不在世界书资料域重复暴露。
         if (isSummaryEntryComment_ACU(title)) continue;
         if (!uid || !content.trim()) continue;
         if (!isEntrySelected_ACU(bookName, uid, enabledEntriesMap)) continue;
         if (isEntryBlocked_ACU(raw) && !isEntryExplicitlySelected_ACU(enabledEntriesMap, bookName, uid)) continue;
-        // 纪要索引及其数字分片由快照单独呈现；其余已启用条目交由正常世界书读取方案处理，
-        // 不按插件前缀额外屏蔽（TT 移植上游 86be318e，CustomExport 表格导出放行）。
         if (isSummaryIndexEntryComment_ACU(title)) continue;
         pendingTokens.push({ index: entries.length, bookName, uid, content });
         entries.push({
@@ -170,18 +126,11 @@ export async function loadAgentWorldbookSnapshot_ACU(): Promise<AgentWorldbookSn
   }
 }
 
-/** 目录行里的内容摘要：压平空白后取前 10 个字符。 */
 function entryExcerpt_ACU(content: string): string {
   const flat = content.replace(/\s+/g, ' ').trim();
   return flat.length <= 10 ? flat : `${flat.slice(0, 10)}…`;
 }
 
-/**
- * 渲染世界书目录：每条一行「标题｜关键词｜10 字摘要｜token 估算 → 精读地址」。
- * token 标注让 AI 在动手读之前就能对照读取预算分配额度。
- * @param snapshot 运行内快照
- * @returns 目录文本，进入主 Agent 骨架的 $WORLDBOOK_CATALOG
- */
 export function renderAgentWorldbookCatalog_ACU(snapshot: AgentWorldbookSnapshot_ACU): string {
   if (!snapshot.available) return '本轮世界书读取失败，目录不可用；请勿臆测世界书内容，可照常使用其他资料域。';
   if (!snapshot.entries.length) return '当前没有已启用的世界书条目。';
@@ -192,11 +141,6 @@ export function renderAgentWorldbookCatalog_ACU(snapshot: AgentWorldbookSnapshot
   return `## 已启用的世界书条目（共 ${snapshot.entries.length} 条，只有这里列出的可读；行尾 token 数用于估算读取预算）\n${lines.join('\n')}`;
 }
 
-/**
- * 与剧情推进、填表共用的触发规则（对齐 pipeline 的关键词迭代语义）。
- * 常量条目直接纳入；关键词条目最多迭代 10 轮，已触发且允许递归的正文会继续触发别的条目。
- * includeConstantContentInBaseScan 与剧情推进一致：常量正文也进入最初扫描文本，供排除递归的条目使用。
- */
 export function selectTriggeredWorldbookEntries_ACU(
   entries: readonly AgentWorldbookEntryView_ACU[],
   scanText: string,
@@ -240,14 +184,6 @@ export function selectTriggeredWorldbookEntries_ACU(
   return entries.filter(entry => triggered.has(entry));
 }
 
-/**
- * 渲染本轮语境命中的世界书条目提示：常开条目始终列出，关键词条目按与剧情推进、
- * 填表相同的级联规则触发。这是「该读哪些设定」的直接信号——命中条目与本轮剧情
- * 高度相关，应优先精读。注意：这里仍然只列清单不注入全文，读取由 read 门禁按 token 预算放行。
- * @param snapshot 运行内快照
- * @param scanText 扫描文本（本轮目标 + 未结算正文 + 尾部楼层 + 用户初始要求）
- * @returns 命中提示文本；无命中/世界书不可用时如实说明
- */
 export function renderAgentWorldbookHits_ACU(snapshot: AgentWorldbookSnapshot_ACU, scanText: string): string {
   if (!snapshot.available) return '本轮世界书读取失败，无法给出命中提示；请勿臆测世界书内容。';
   if (!snapshot.entries.length) return '当前没有已启用的世界书条目，无命中提示。';
@@ -258,21 +194,12 @@ export function renderAgentWorldbookHits_ACU(snapshot: AgentWorldbookSnapshot_AC
   return `以下条目与本轮语境直接相关（常开条目 + 按级联规则触发关键词的条目，规则与剧情推进、填表相同），本轮涉及对应设定时应精读：\n${lines.join('\n')}`;
 }
 
-/** 总纲与大纲看到的是目录，由它们自己决定读哪一条。 */
 export const WORLDBOOK_BROWSE_NOTE_ACU = '这是全部已启用世界书条目的目录，不是命中清单，没有注入条目全文。需要哪一条就按行尾地址 read。也可以用 search，scope 设为 ["worldbook"]，按关键词在世界书域里检索。';
 
-/** 总纲、大纲使用的已启用目录。不附带命中条目全文。 */
 export function renderAgentWorldbookBrowseCatalog_ACU(snapshot: AgentWorldbookSnapshot_ACU): string {
   return `${WORLDBOOK_BROWSE_NOTE_ACU}\n${renderAgentWorldbookCatalog_ACU(snapshot)}`;
 }
 
-/**
- * 按书名 + uid 列表精读世界书条目全文，支撑 `$WORLDBOOK:书名:uid1,uid2`。
- * @param snapshot 运行内快照
- * @param bookName 世界书名
- * @param uids 条目 uid 列表
- * @returns 条目全文；未知书名/uid 或条目未启用时回灌可修正的错误文本
- */
 export function renderAgentWorldbookEntries_ACU(snapshot: AgentWorldbookSnapshot_ACU, bookName: string, uids: readonly string[]): string {
   if (!snapshot.available) return '本轮世界书读取失败，无法精读条目。';
   const book = String(bookName ?? '').trim();

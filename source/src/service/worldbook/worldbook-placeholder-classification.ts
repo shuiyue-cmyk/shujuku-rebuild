@@ -79,11 +79,6 @@ export interface TableExportIdentity_ACU {
   extraIndexEnabled: boolean;
 }
 
-/**
- * 解析表导出唯一身份：唯一 table name、唯一 entryName、sheetKey 与 marker 所需身份一次解析。
- * tableName 在 tableData 中必须唯一；entryName 在全部表中必须唯一，否则拒绝（无法证明唯一所有权）。
- * 供剧情与填表在任何世界书条目 I/O 前调用，避免为无效/歧义表名触发读取。
- */
 export function resolveUniqueTableExportIdentity_ACU(tableName: string, tableData: Record<string, any>): TableExportIdentity_ACU | null {
   const normalizedTableName = String(tableName || '').trim();
   if (!normalizedTableName || !tableData || typeof tableData !== 'object') return null;

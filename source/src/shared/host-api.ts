@@ -1,13 +1,4 @@
-/**
- * shared/host-api.ts — 宿主平台 API 引用
- * SillyTavern、TavernHelper、jQuery、toastr 的运行时引用。
- * 属于 shared 层，任何层均可 import。
- */
 
-/**
- * toastr 通知库的类型定义
- * 实际使用的方法：info/success/warning/error（通过动态 key 调用）和 clear
- */
 export interface IToastrAPI_ACU {
     info(message: string, title?: string, options?: Record<string, unknown>): JQuery<HTMLElement> | null;
     success(message: string, title?: string, options?: Record<string, unknown>): JQuery<HTMLElement> | null;
@@ -16,72 +7,28 @@ export interface IToastrAPI_ACU {
     clear(toast?: JQuery<HTMLElement> | null, options?: Record<string, unknown>): void;
 }
 
-/**
- * SillyTavern 全局常量的 ACU 扩展属性
- * 补充 @types/iframe/exported.sillytavern.d.ts 中未声明的、ACU 项目依赖的属性
- *
- * 注意：TS 不支持对 `declare const` 做 declaration merging，
- * 因此用独立 interface + 交叉类型的方式扩展 SillyTavern 的类型。
- */
 export interface SillyTavernACUExtensions {
-    /** SillyTavern 的 Chat 数组（大写 C，某些版本的 API 使用） */
     readonly Chat?: SillyTavern.ChatMessage[];
-    /**
-     * 设置聊天消息。⚠️ `SillyTavern_API_ACU`（即宿主 `getContext()` 暴露的对象）**未观察到**提供此 API，
-     * 声明仅用于兼容可能存在的旧宿主/未来宿主。注意它与 `window.TavernHelper.setChatMessages`
-     * （酒馆助手注入，见 @types/function/index.d.ts）**不是同一个对象**，勿混用。
-     * 调用点一律先做 `typeof === 'function'` 守卫，不可用时降级为
-     * 「原地改 chat[i].mes + saveChat + emit MESSAGE_UPDATED」（见 chat-gateway.ts / chat-service.ts）。
-     * `options.refresh` 的语义借用酒馆助手 `setChatMessages` 的同名选项
-     * （`@types/function/chat_message.d.ts` 声明 `refresh?: 'none' | 'affected' | 'all'`）；
-     * 宿主 `getContext()` 对象本身无此契约。
-     */
     readonly setChatMessages?: (messages: SillyTavern.ChatMessage[], options?: { refresh?: string; [key: string]: any }) => Promise<void>;
-    /**
-     * 获取世界书列表。⚠️ `SillyTavern_API_ACU` 同样**未观察到**提供此 API
-     * （仓内 @types 对 getWorldBooks/getWorldInfoNames 均无声明，运行时靠可选链探测）；
-     * 调用点在 worldbook-gateway.ts 中按 getWorldBooks → getWorldInfoNames 顺序降级，
-     * TT 裸环境下 getWorldBooks 恒为空。
-     */
     readonly getWorldBooks?: () => Promise<string[]>;
-    /** 当前角色 ID（数字索引） */
     readonly this_chid?: number;
 }
 
-/**
- * SillyTavern.ChatMessage 的 ACU 扩展属性
- *
- * 注意：iframe 中 ChatMessage 是 `type`（type alias），不是 `interface`，无法通过 declaration merging 扩展。
- * 使用时通过交叉类型 `SillyTavern.ChatMessage & ChatMessageACUExtensions` 获得完整类型。
- */
 export interface ChatMessageACUExtensions {
-    /** ACU 隔离数据（按标签分组） */
     TavernDB_ACU_IsolatedData?: Record<string, any>;
-    /** ACU 身份标识 */
     TavernDB_ACU_Identity?: string | Record<string, unknown>;
-    /** ACU 独立数据 */
     TavernDB_ACU_IndependentData?: Record<string, any>;
-    /** ACU 摘要数据 */
     TavernDB_ACU_SummaryData?: Record<string, unknown>;
-    /** ACU 数据 */
     TavernDB_ACU_Data?: Record<string, unknown>;
-    /** ACU 修改的 key 列表 */
     TavernDB_ACU_ModifiedKeys?: string[];
-    /** ACU 更新组 key 列表 */
     TavernDB_ACU_UpdateGroupKeys?: string[];
-    /** QRF 来自规划标记 */
     _qrf_from_planning?: boolean;
-    /** QRF 剧情推进轮次身份；用于精确定位与失败重试。 */
     _qrf_plot_round_id?: string;
-    /** QRF 剧情推进任务级结果映射（key=taskId, value=该任务的推进内容） */
     qrf_plot_tasks?: Record<string, string>;
 }
 
-/** SillyTavern 主 API — 类型来自 @types/iframe/exported.sillytavern.d.ts + ACU 扩展 */
 export type SillyTavernAPI_Type = typeof SillyTavern & SillyTavernACUExtensions;
-/** TavernHelper 辅助 API — 类型来自 @types/function/index.d.ts (Window['TavernHelper']) */
 export type TavernHelperAPI_Type = Window['TavernHelper'];
-/** ACU 扩展后的 ChatMessage 类型 — 包含 TavernDB_ACU_* 等自定义属性 */
 export type ACUMessage = SillyTavern.ChatMessage & ChatMessageACUExtensions;
 
 export let SillyTavern_API_ACU: SillyTavernAPI_Type | undefined;

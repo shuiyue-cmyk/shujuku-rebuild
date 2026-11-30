@@ -1,16 +1,9 @@
-/**
- * tests/data/sqlite/sync-bridge.test.ts
- * SyncBridge 组合测试 — 使用真实 SqliteEngine + schema-mapper
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { SqliteEngine } from '../../../src/data/sqlite/sqlite-engine';
 import { SyncBridge } from '../../../src/data/sqlite/sync-bridge';
 import { getPhysicalTableNameForSheet_ACU } from '../../../src/shared/sheet-identity';
 import type { TableDataObject_ACU, Sheet_ACU, Mate_ACU } from '../../../src/shared/models/table-data';
 
-// ═══════════════════════════════════════════════════════════════
-// 辅助：构造测试数据
-// ═══════════════════════════════════════════════════════════════
 function makeMate(): Mate_ACU {
   return {
     type: 'acu_table_data',
@@ -74,9 +67,6 @@ describe('SyncBridge', () => {
     engine.dispose();
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // loadFromTableData
-  // ═══════════════════════════════════════════════════════════════
   describe('loadFromTableData', () => {
 
     it('非首列空业务表头的表跳过建表，有效表照常建表（SQL 活动路径休眠）', () => {
@@ -84,7 +74,7 @@ describe('SyncBridge', () => {
         uid: 'dormant',
         name: '空表头表',
         sourceData: { ddl: 'CREATE TABLE dormant (row_id INTEGER PRIMARY KEY, value TEXT);' },
-        content: [['row_id', '', '']], // 第 2、3 列空业务表头
+        content: [['row_id', '', '']],
       });
       const validSheet = makeSheet({
         uid: 'inventory',
@@ -95,10 +85,8 @@ describe('SyncBridge', () => {
       bridge.loadFromTableData(data, { strict: true });
 
       const tableNames = engine.getTableNames();
-      // 休眠表不建表
       expect(tableNames).not.toContain('dormant');
       expect(tableNames).not.toContain(getRuntimeTableName(data, 'sheet_dormant'));
-      // 有效表照常建表
       expect(tableNames).toContain(getRuntimeTableName(data, 'sheet_0'));
     });
 
@@ -218,7 +206,6 @@ describe('SyncBridge', () => {
       expect(engine.query("SELECT sheet_key FROM _acu_sheet_meta WHERE sheet_key = 'sheet_invalid';").values).toEqual([]);
       expect(engine.getTableNames()).toContain(validTableName);
 
-      // 新行为：非 strict 跳过明细写入 warnings 通道
       const warnings: string[] = [];
       bridge.loadFromTableData(data, { warnings });
       expect(warnings.length).toBeGreaterThan(0);
@@ -259,7 +246,6 @@ describe('SyncBridge', () => {
       ]);
     });
 
-    // 脱敏按最后一个「→」切分；用户数据里自带「→」时不能把后半段 VALUES 漏进诊断。
     it('R1-07：用户数据含「→」时诊断仍不泄露 VALUES 内容', () => {
       const invalidSheet = makeSheet({
         uid: 'checked_value',
@@ -318,7 +304,6 @@ describe('SyncBridge', () => {
     });
 
     it('单张表加载失败不影响其他表', () => {
-      // 第一张表 DDL 有语法错误
       const badSheet = makeSheet({
         uid: 'bad_table',
         name: '坏表',
@@ -334,10 +319,8 @@ describe('SyncBridge', () => {
       });
       const validTableName = getRuntimeTableName(data, 'sheet_1');
 
-      // 不应该抛出错误（内部 try-catch 隔离）
       expect(() => bridge.loadFromTableData(data)).not.toThrow();
 
-      // 好的表应该正常加载
       expect(engine.getTableNames()).toContain(validTableName);
     });
 
@@ -520,9 +503,6 @@ describe('SyncBridge', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // exportToTableData
-  // ═══════════════════════════════════════════════════════════════
   describe('exportToTableData', () => {
 
     it('导出后数据与原始数据一致', () => {
@@ -533,9 +513,7 @@ describe('SyncBridge', () => {
       const sheetKeys = Object.keys(exported).filter(k => k.startsWith('sheet_'));
       const sheet = exported[sheetKeys[0]] as Sheet_ACU;
 
-      // 数据行数一致
       expect(sheet.content.length).toBe(3);
-      // 第一行数据的物品名称
       expect(sheet.content[1]).toContain('铁剑');
       expect(sheet.content[2]).toContain('治疗药水');
     });
@@ -618,7 +596,6 @@ describe('SyncBridge', () => {
       const originalData = makeTableData({ sheet_0: makeSheet() });
       const tableName = getRuntimeTableName(originalData, 'sheet_0');
       bridge.loadFromTableData(originalData);
-      // 直接建一张 meta 三路识别都不命中的孤表（无 meta 行、无 physical 名、DDL 别名）
       engine.run('CREATE TABLE orphan_table (row_id INTEGER PRIMARY KEY, value TEXT);');
       const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -626,14 +603,11 @@ describe('SyncBridge', () => {
       const skippedSheetKeys: string[] = [];
       const exported = bridge.exportToTableData(makeMate(), { warnings, skippedSheetKeys });
 
-      // warnings 通道仍携带明细（调用方聚合一条 warn 的既有契约不变）
       expect(warnings.join('')).toContain('orphan_table');
       expect(warnings.join('')).toContain('缺少可识别的元数据');
-      // 身份不可识别：绝不能入 skippedSheetKeys（错误回填会拿 sheet_0 的内容填错表）
       expect(skippedSheetKeys).toEqual([]);
       expect(exported.sheet_0).toBeDefined();
 
-      // 日志从 warn 升级为 error 级，并携带表位置信息（索引/总数/物理表名）
       const errText = errSpy.mock.calls.map(c => c.map(String).join(' ')).join('\n');
       expect(errText).toContain('orphan_table');
       const expectedOrder = [tableName, 'orphan_table'].sort();
@@ -645,14 +619,7 @@ describe('SyncBridge', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // syncToJson
-  // ═══════════════════════════════════════════════════════════════
   describe('数字样文本往返', () => {
-    /**
-     * hydrate 曾把纯数字文本拼成裸数字字面量：TEXT 列存的是数字的规范文本，
-     * "08"→"8"、"007"→"7"、"1.50"→"1.5"，下一次导出落盘即永久改写用户数据。
-     */
     it('TEXT 列与无类型列的数字样文本载入再导出逐字不变；INTEGER 列仍按数值比较', () => {
       const values = ['08', '007', '1.50', '-0', '12345678901234567890', '0.30000000000000004', '5', '-12'];
       const sheet = makeSheet({
@@ -689,26 +656,18 @@ describe('SyncBridge', () => {
       const tableName = getRuntimeTableName(originalData, 'sheet_0');
       bridge.loadFromTableData(originalData);
 
-      // 在 SQLite 中修改数据
       engine.run(`UPDATE ${tableName} SET quantity = 10 WHERE item_name = '铁剑';`);
 
-      // 同步到 JSON
       const synced = bridge.syncToJson(originalData);
       const sheetKeys = Object.keys(synced).filter(k => k.startsWith('sheet_'));
       const sheet = synced[sheetKeys[0]] as Sheet_ACU;
 
-      // 验证修改已同步
-      // 找到铁剑那行，检查数量
       const ironSwordRow = sheet.content.find(row => row.includes('铁剑'));
       expect(ironSwordRow).toBeDefined();
-      // quantity 列的值应该是 '10'（content 中全是 string）
       expect(ironSwordRow).toContain('10');
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 元数据保存与恢复
-  // ═══════════════════════════════════════════════════════════════
   describe('元数据保存与恢复', () => {
     it('sourceData 在导出后保留', () => {
       const originalData = makeTableData({ sheet_0: makeSheet() });
@@ -735,13 +694,9 @@ describe('SyncBridge', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // meta 物理名列 + 多路识别（健全化读取）
-  // ═══════════════════════════════════════════════════════════════
   describe('meta 多路识别', () => {
 
     it('路径1：meta 存储物理名可反查导出，即使实际表名是历史 hash 形态', () => {
-      // 模拟老库：物理表名带历史 hash 后缀，且 meta 里存的就是这个历史名。
       const legacyTable = 'beibaowupinbiao_deadbeef01';
       engine.run(`CREATE TABLE ${legacyTable} ( -- 背包物品表\n  row_id INTEGER PRIMARY KEY, -- 行号\n  item_name TEXT -- 物品名称\n);`);
       engine.run(`INSERT INTO ${legacyTable} (row_id, item_name) VALUES (1, '铁剑');`);
@@ -760,17 +715,14 @@ describe('SyncBridge', () => {
     });
 
     it('路径3：老库 meta 无 physical_table_name 且新算法算不出时，靠 DDL 内旧表名唯一命中导出', () => {
-      // 老库：物理表名 = 用户 DDL 里写死的英文名，与显示名拼音不一致；meta 无物理名列。
       const legacyTable = 'legacy_chronicle';
       engine.run(`CREATE TABLE ${legacyTable} ( -- 纪要表\n  row_id INTEGER PRIMARY KEY, -- 行号\n  summary TEXT -- 概览\n);`);
       engine.run(`INSERT INTO ${legacyTable} (row_id, summary) VALUES (1, '摘要');`);
-      // 仅建老结构（无 physical_table_name 列），模拟未迁移库。
       engine.run(`CREATE TABLE IF NOT EXISTS _acu_sheet_meta (
         sheet_key TEXT PRIMARY KEY, uid TEXT NOT NULL, name TEXT NOT NULL, order_no INTEGER DEFAULT 0,
         source_data_json TEXT, update_config_json TEXT, export_config_json TEXT
       );`);
       const ddl = `CREATE TABLE ${legacyTable} ( -- 纪要表\n  row_id INTEGER PRIMARY KEY, -- 行号\n  summary TEXT -- 概览\n);`;
-      // 显示名故意留空，逼新算法路径失效，仅剩 DDL 别名路径。
       engine.run(
      'INSERT INTO _acu_sheet_meta (sheet_key, uid, name, order_no, source_data_json, update_config_json, export_config_json) VALUES (?, ?, ?, ?, ?, ?, ?);',
         ['sheet_chronicle', 'chronicle', 'X', 0, JSON.stringify({ ddl }), '{}', '{}'],
@@ -785,9 +737,6 @@ describe('SyncBridge', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 无 DDL 的 fallback 模式
-  // ═══════════════════════════════════════════════════════════════
   describe('无 DDL 的 fallback 模式', () => {
 
     it('中文表名+中文表头端到端 hydrate：物理名为拼音 slug，列全 TEXT，数据可读回（T4.2）', () => {
@@ -804,14 +753,11 @@ describe('SyncBridge', () => {
       const data = makeTableData({ sheet_tianqi: sheet });
       bridge.loadFromTableData(data);
 
-      // 物理表名来自中文表名的拼音 slug（toAsciiSlug_ACU），且去除下划线
-      // （见 sheet-identity.ts:145 physicalTableNameBase_ACU 的 .replace(/_/g, '')）。
       const tableNames = engine.getTableNames();
       expect(tableNames).toContain('tianqibiao');
       const ddl = engine.getTableDDL('tianqibiao');
       expect(ddl).toContain('CREATE TABLE tianqibiao');
       expect(ddl).toContain('row_id INTEGER PRIMARY KEY');
-      // 其余列全 TEXT，物理列名保留 slug 下划线（列名不经过表名的去下划线规则）
       expect(ddl).toContain('tian_qi_zhuang_kuang TEXT');
       expect(ddl).toContain('wen_du TEXT');
 
@@ -847,17 +793,14 @@ describe('SyncBridge', () => {
       const expectedStory = ['row_id', 'shi_jian_fan_wei', 'da_gang_gai_yao', 'shi_jian_yi_yi', 'xiang_guan_ren_wu', 'xiang_guan_wu_pin', 'bian_ma_suo_yin'];
       const expectedPlace = ['row_id', 'di_dian_ming_cheng', 'di_dian_lei_xing', 'di_dian_miao_shu', 'suo_shu_qu_yu', 'guan_lian_shi_jian', 'ju_qing_yi_yi'];
 
-      // runtime effective schema 的 columnMap 就是 SQLite 实际列序。
       expect(gushidagang._acu_runtimeEffectiveSchema.columnMap.mappings.map((m: any) => m.sqlName)).toEqual(expectedStory);
       expect(zhongyaodidian._acu_runtimeEffectiveSchema.columnMap.mappings.map((m: any) => m.sqlName)).toEqual(expectedPlace);
 
-      // PRAGMA table_info 列序与 columnMap 完全一致：SQLite 实际 schema 是唯一权威。
       for (const [tableName, expected] of [['gushidagangbiao', expectedStory], ['zhongyaodidianbiao', expectedPlace]] as const) {
         const tableInfo = engine.getTableInfo(tableName);
         expect(tableInfo.map(column => column.name)).toEqual(expected);
       }
 
-      // 错误拼写绝不出现在 runtime schema 中。
       expect(expectedStory).not.toContain('xi_xiang_guan_wu_pin');
       expect(expectedPlace).not.toContain('di_di_an_lei_xing');
     });

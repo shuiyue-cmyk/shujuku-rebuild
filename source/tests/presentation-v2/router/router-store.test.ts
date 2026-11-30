@@ -1,8 +1,4 @@
-/**
- * router-store.test — pageRegistry 行为、可见性过滤、持久化、close 行为
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
@@ -98,7 +94,6 @@ describe('router-store · 高手模式可见性', () => {
     const r = m.router.useRouterStore();
     expect(r.activePageId).toBe('plot');
 
-    // 别的途径（导入设置 / 恢复默认 / 外部 API）把剧情推进关了
     state.settings_ACU.plotSettings.enabled = false;
     r.syncFeatureGatesFromSettings();
 
@@ -124,7 +119,6 @@ describe('router-store · 高手模式可见性', () => {
     state.settings_ACU.decisionRecallSettings.enabled = true;
     r.syncFeatureGatesFromSettings();
     expect(r.visiblePages.map(p => p.id)).toContain('decision-recall');
-    // 剧情推进入口仍在，只是灰显
     expect(r.visiblePages.map(p => p.id)).toContain('plot');
     expect(r.featureGates[pausedFlag]).toBe(true);
 
@@ -308,7 +302,7 @@ describe('router-store · 切页 + 持久化', () => {
     r.setActivePage('advanced-tools');
     expect(r.activePageId).toBe('advanced-tools');
     r.setActivePage('sql-console');
-    expect(r.activePageId).toBe('advanced-tools'); // 旧 id 兼容迁移
+    expect(r.activePageId).toBe('advanced-tools');
   });
 
 });

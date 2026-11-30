@@ -37,10 +37,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * 侧滑面板：桌面从右侧滑入，手机占满全屏自下而上。
- * beforeClose 返回 false 可拦截关闭（未保存修改确认）。
- */
 import { onBeforeUnmount, ref, watch } from 'vue';
 import { acuClearTimeout, acuSetTimeout, type AcuTimerHandle } from '../../presentation-v2/bootstrap/host-env';
 import UbIconButton from './UbIconButton.vue';

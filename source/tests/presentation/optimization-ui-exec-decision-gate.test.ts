@@ -1,7 +1,3 @@
-/**
- * tests/presentation/optimization-ui-exec-decision-gate.test.ts
- * 正文替换「替换前判定」接线：决策模型判「好」才替换，判「不好」保持原文；判定失败照常替换。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -183,7 +179,6 @@ describe('替换前判定（executeContentOptimization_ACU）', () => {
     expect(h.perform).not.toHaveBeenCalled();
     expect(h.replace).not.toHaveBeenCalled();
     expect(h.chat[1].mes).toBe(ORIGINAL);
-    // 同一楼再收到重复的生成结束事件时不再重复判定
     expect(h.record).toHaveBeenCalledWith(expect.objectContaining({ messageId: 11, content: ORIGINAL }));
     expect(h.toast).toHaveBeenCalledWith('info', expect.stringContaining('不替换'));
   });

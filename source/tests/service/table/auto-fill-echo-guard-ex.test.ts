@@ -1,11 +1,3 @@
-/**
- * tests/service/table/auto-fill-echo-guard-ex.test.ts
- * resolveAiFloorSignatureEx_ACU（配对零产出证据）单元测试。
- *
- * 约束：前两字段必须与既有 resolveAiFloorSignature_ACU 同口径（复用 isAiFloor_ACU 谓词，
- * AI 楼 = !is_user，含 narrator）；latestContentHash 为最新 AI 楼 mes 的同步 sha256，
- * mes 缺失/非字符串时为 null。纯函数。
- */
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({

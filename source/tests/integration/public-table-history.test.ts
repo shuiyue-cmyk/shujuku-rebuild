@@ -1,6 +1,3 @@
-/**
- * 对外只读接口走真实 SQLite 回放（移植上游 PR #31 / 412182b4 + e445c967）。
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTableHistoryApi } from '../../src/presentation/bootstrap/api-groups/table-history-api';
 import { _set_SillyTavern_API_ACU, SillyTavern_API_ACU } from '../../src/shared/host-api';

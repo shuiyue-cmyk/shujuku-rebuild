@@ -1,6 +1,4 @@
-/**
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
@@ -35,7 +33,6 @@ vi.mock('../../../src/service/template-assistant/service', () => ({
   ],
   createTemplateAssistantSessionGuard_ACU: mockCreateGuard,
   getTemplateAssistantApplyBaselineFingerprint_ACU: mockGetBaselineFingerprint,
-  // 迁移逻辑本体在 prompt-placeholders.test.ts 用真实现覆盖；这里保持透传，只验证 UI 接线不报错。
   migrateLegacyV2ProtocolSegments_ACU: (segments: any[]) => (Array.isArray(segments) ? segments : []),
   hasTemplateAssistantApplicableDraft_ACU: (draft: any) =>
     Array.isArray(draft?.operations) && draft.operations.length > 0 || draft?.protocolVersion === 3 && ['replace', 'create', 'delete'].includes(draft?.result?.action),
@@ -100,8 +97,6 @@ function buildResult(input: any, overrides: any = {}) {
       lockChanges: [],
       ...overrides.compileResult,
     },
-    // 顶层标量字段兜底（aiRawText / messages / rounds / originalBaseFingerprint 等），
-    // 不覆盖已展开的 draft / session / compileResult 对象，避免意外替换破坏结构。
     ...(Object.fromEntries(Object.entries(overrides).filter(([key]) => !['draft', 'session', 'compileResult'].includes(key)))),
   };
 }
@@ -227,7 +222,6 @@ describe('useVisualizerAssistant', () => {
     const { settings_ACU } = await import('../../../src/service/runtime/state-manager');
     settings_ACU.apiPresets = [{ name: 'preset-beta' }] as any;
     settings_ACU.tableApiPreset = 'preset-alpha';
-    // 覆盖挂在已保存名「背包表」上；「行囊表」是尚未提交的草稿改名，不该命中它上面的覆盖
     settings_ACU.tableApiPresetOverridesByName = { 背包表: 'preset-beta', 行囊表: 'preset-wrong' };
 
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
@@ -242,7 +236,6 @@ describe('useVisualizerAssistant', () => {
         content: [['row_id', '物品'], ['1', '干粮']],
       },
     }, ['sheet_a']);
-    // 草稿改名（未提交模板保存）：草稿名「行囊表」，已保存名仍是「背包表」
     (visualizer.tempData as any).sheet_a.name = '行囊表';
 
     mockRunSession.mockImplementation(async (input: any) => buildResult(input));
@@ -601,7 +594,6 @@ describe('useVisualizerAssistant', () => {
     expect(assistant.lastFailure.value?.kind).toBe('parse');
     expect(assistant.lastFailure.value?.message).toContain('templateAssistantDraft');
     expect(assistant.lastFailure.value?.rawText).toBe('这只是一段解释文字');
-    // 失败时无合法草稿 → 不可应用
     expect(assistant.canApply.value).toBe(false);
   });
 
@@ -615,8 +607,6 @@ describe('useVisualizerAssistant', () => {
     }, ['sheet_a']);
 
     const { TemplateAssistantSessionStoppedError_ACU } = await import('../../../src/service/template-assistant/service');
-    // 真实时序：AI 返回 → onRoundComplete 已触发（service 会先写状态）→ 回调后 service 因
-    // guard.cancel 抛出 StoppedError → UI catch。模拟 service 的这一行为。
     mockRunSession.mockImplementation(async (input: any) => {
       const round = {
         round: 1,
@@ -635,8 +625,6 @@ describe('useVisualizerAssistant', () => {
     assistant.userRequest.value = '生成草稿';
     await assistant.run();
 
-    // 真实取消时序下：round 状态可能已同步（assistantRounds），但绝不产生 final turn，
-    // latestResult 保持 null，只追加错误 turn。
     expect(assistant.turns.value.map(turn => turn.type)).toEqual(['user', 'error']);
     expect(assistant.latestResult.value).toBeNull();
     expect(assistant.isRunning.value).toBe(false);
@@ -757,21 +745,17 @@ describe('useVisualizerAssistant', () => {
     const finalTurn = turns.find(turn => turn.type === 'final') as any;
     assistant.setRiskConfirmation(finalTurn.id, 0, true);
 
-    // 面板每张卡片每次渲染调 canApplyTurn + getTurnApplyBlockReason 多次。
     mockFingerprint.mockClear();
     for (const turn of turns) {
       assistant.getTurnApplyBlockReason(turn);
       assistant.canApplyTurn(turn);
     }
-    // 旧行为：每张可应用卡片各算一次全草稿指纹。
     expect(mockFingerprint).toHaveBeenCalledTimes(1);
 
-    // 幂等：状态未变时重复取同一结果不再计算。
     expect(assistant.getTurnApplyBlockReason(finalTurn)).toBe('');
     expect(assistant.canApplyTurn(finalTurn)).toBe(true);
     expect(mockFingerprint).toHaveBeenCalledTimes(1);
 
-    // 原地改一行（Pinia 深响应式，tempData 引用不变）：必须重算并判定结构已变化。
     visualizer.tempData!.sheet_a.content[1][1] = '改名';
     expect(assistant.getTurnApplyBlockReason(finalTurn)).toContain('结构已变化');
     expect(assistant.canApplyTurn(finalTurn)).toBe(false);
@@ -803,13 +787,12 @@ describe('useVisualizerAssistant', () => {
     await assistant.run();
 
     const finalTurn = assistant.turns.value.find(turn => turn.type === 'final') as any;
-    expect(assistant.canApplyTurn(finalTurn)).toBe(false); // 高风险未确认
+    expect(assistant.canApplyTurn(finalTurn)).toBe(false);
     expect(assistant.getTurnApplyBlockReason(finalTurn)).toContain('高风险');
 
     assistant.setRiskConfirmation(finalTurn.id, 0, true);
     expect(assistant.canApplyTurn(finalTurn)).toBe(true);
 
-    // 指纹不一致 → false
     visualizer.tempData = {
       mate: { type: 'chatSheets', version: 1 },
       sheet_a: { uid: 'sheet_a', name: 'A表', orderNo: 0, content: [[null, '姓名'], [null, 'B']] },
@@ -849,8 +832,6 @@ describe('useVisualizerAssistant', () => {
     expect(assistant.isTurnAllHighRiskConfirmed(otherTurn as any)).toBe(false);
   });
 
-  // 同一张表既改结构又改行数据时，模板保存只迁移结构、数据保存拒绝混入模板改动，两条路都存不了；
-  // 在应用前拦下并引导分两步。行级对比改为按列名，列重排不再记出一批伪更新。
   async function applyCandidate(candidate: any) {
     const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
     const { useVisualizerAssistant } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerAssistant');
@@ -942,7 +923,6 @@ describe('useVisualizerAssistant', () => {
     await assistant.run();
     const firstFinal = assistant.turns.value.find(turn => turn.type === 'final') as any;
 
-    // 第二次会话（不同 requestId）
     mockRunSession.mockImplementation(async (input: any) => buildResult(input, {
       draft: { requestId: 'req-v2-second' },
       compileResult: { candidateData: candidateB, orderedSheetKeys: ['sheet_a'] },
@@ -953,7 +933,6 @@ describe('useVisualizerAssistant', () => {
     const secondFinal = assistant.turns.value.filter(turn => turn.type === 'final').pop() as any;
     expect(secondFinal.result.draft.requestId).toBe('req-v2-second');
 
-    // 应用较早那张
     expect(assistant.applyTurnDraft(firstFinal)).toBe(true);
     expect(visualizer.tempData.sheet_a.content[1][2]).toBe('a1');
   });
@@ -1032,7 +1011,6 @@ describe('useVisualizerAssistant', () => {
     const firstFinal = finals[0];
     expect(assistant.deleteTurn(firstFinal.id)).toBe(true);
     expect(assistant.turns.value.find(turn => turn.id === firstFinal.id)).toBeUndefined();
-    // latestResult 回退到第二张 final（仍存活）
     expect((visualizer.assistantLatestResult as any)?.draft?.summary).toBe('草稿-第二轮');
   });
 
@@ -1099,16 +1077,13 @@ describe('useVisualizerAssistant', () => {
     await assistant.run();
     const beforeCount = assistant.turns.value.length;
     const secondUser = assistant.turns.value.find(turn => turn.type === 'user') as any;
-    // 该 user turn 是唯一 user turn；截断后 turns 清空，再以原需求重跑
     mockRunSession.mockClear();
 
     const ok = await assistant.regenerateFromUserTurn(secondUser);
     expect(ok).toBe(true);
-    // 截断后原 turn 全部移除，重新发起一次会话
     expect(assistant.turns.value.find(turn => turn.id === secondUser.id)).toBeUndefined();
     expect(mockRunSession).toHaveBeenCalledTimes(1);
     expect(mockRunSession).toHaveBeenCalledWith(expect.objectContaining({ userRequest: '第二轮' }));
-    // 重新生成后产生新的 user + final
     expect(assistant.turns.value.filter(turn => turn.type === 'user')).toHaveLength(1);
   });
 
@@ -1128,7 +1103,6 @@ describe('useVisualizerAssistant', () => {
     const before = assistant.turns.value.length;
     const userTurn = assistant.turns.value.find(turn => turn.type === 'user') as any;
     const finalTurn = assistant.turns.value.find(turn => turn.type === 'final') as any;
-    // 模拟运行中
     visualizer.assistantIsRunning = true;
 
     expect(assistant.deleteTurn(finalTurn.id)).toBe(false);
@@ -1193,7 +1167,6 @@ describe('useVisualizerAssistant', () => {
     expect(release).toBeTypeOf('function');
     expect(assistant.isRunning.value).toBe(true);
 
-    // 在飞再调 run：被防并行门直接拒绝，不再消耗 runner（面板 disabled 绑定的行为面）。
     expect(await assistant.run()).toBe(false);
     expect(mockRunSession).toHaveBeenCalledTimes(1);
 
@@ -1201,7 +1174,6 @@ describe('useVisualizerAssistant', () => {
     expect(await firstRun).toBe(true);
     expect(assistant.isRunning.value).toBe(false);
 
-    // 会话结束后防并行门放行
     mockRunSession.mockImplementation(async (input: any) => buildResult(input));
     assistant.userRequest.value = '再来一次';
     expect(await assistant.run()).toBe(true);

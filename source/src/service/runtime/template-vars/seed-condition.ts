@@ -1,26 +1,8 @@
-/**
- * service/runtime/template-vars/seed-condition.ts
- * Seed 关键词表达式求值 + 统一条件表达式求值 + 条件模板解析
- * 从 helpers-template-vars.ts 拆出
- */
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
 import { evaluateCellExpression_ACU, normalizeOperators_ACU, compareValue_ACU } from './cell-utils';
 import { getRandomVariable_ACU, getCalcVariable_ACU, getMaxVariable_ACU, getMinVariable_ACU } from './var-store-and-tags';
 import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './sql-query-var';
 
-  /**
-   * 解析关键词表达式并判断是否匹配
-   * 支持的语法：
-   * - 简单匹配：战斗
-   * - 或逻辑：战斗,打架
-   * - 与逻辑：战斗&主角
-   * - 非逻辑：!战斗
-   * - 组合逻辑：(战斗&主角),感情
-   * @param expression - 关键词表达式
-   * @param content - 待检测的内容（最新用户输入 + 最新 AI 回复）
-   * @param plotContent - 最新一层的推进数据（$6），可选
-   * @returns 是否匹配
-   */
   export function evaluateSeedExpression_ACU(expression: string, content: string, plotContent: string = '') {
     if (!expression || typeof expression !== 'string') return false;
     const contentText = typeof content === 'string' ? content : '';
@@ -95,13 +77,7 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     return processExpression(expr);
   }
 
-  // =========================
-  // 条件表达式求值
-  // =========================
 
-  /**
-   * 解析单个子条件（seed:、cell:、random:、calc:、max:、min:）
-   */
   function evaluateSubCondition_ACU(subCondition: string, context: Record<string, any>) {
     if (!subCondition || typeof subCondition !== 'string') return false;
     
@@ -157,7 +133,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
       return isNegated ? !result : result;
       
     } else if (actualCondition.startsWith('v:')) {
-      // 变量条件：v:变量名 运算符 值
       const varExpr = actualCondition.slice(2).trim();
       let result = evaluateVarCondition_ACU(varExpr);
       return isNegated ? !result : result;
@@ -169,7 +144,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     }
   }
 
-  /** 解析计算变量条件表达式 */
   function evaluateCalcCondition_ACU(expression: string) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -212,7 +186,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     return compareValue_ACU(calcValue, matchedOperator, numCompareValue);
   }
 
-  /** 解析最大值变量条件表达式 */
   function evaluateMaxCondition_ACU(expression: string) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -255,7 +228,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     return compareValue_ACU(maxValue, matchedOperator, numCompareValue);
   }
 
-  /** 解析最小值变量条件表达式 */
   function evaluateMinCondition_ACU(expression: string) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -298,7 +270,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     return compareValue_ACU(minValue, matchedOperator, numCompareValue);
   }
 
-  /** 解析随机数条件表达式 */
   function evaluateRandomExpression_ACU(expression: string) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -353,10 +324,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     return compareValue_ACU(randomValue, matchedOperator, numCompareValue);
   }
 
-  /**
-   * 解析统一条件表达式（支持括号分组、& 和 , 运算符）
-   * 运算优先级：括号 > & (AND) > , (OR)
-   */
   export function evaluateCondExpression_ACU(expression: string, context: Record<string, any>) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -446,11 +413,9 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
             subCond += ch;
             pos++;
           } else {
-            // 深度为 0 的 ) 是外层分组括号的闭合，终止提取
             break;
           }
         } else if ((ch === '&' || ch === ',') && parenDepth === 0) {
-          // 只有在括号深度为 0 时，& 和 , 才是逻辑运算符
           break;
         } else {
           subCond += ch;
@@ -472,12 +437,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     }
   }
 
-  /**
-   * 解析变量条件表达式
-   * 语法：v:变量名 运算符 值
-   * 示例：v:sword_count > 3、v:total == 100
-   * 无运算符时做 truthy 判断
-   */
   function evaluateVarCondition_ACU(expression: string) {
     if (!expression || typeof expression !== 'string') return false;
     
@@ -501,13 +460,11 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     }
     
     if (!matchedOperator) {
-      // 无运算符：做 truthy 判断
       const value = getDbSqlVariable(expr.trim());
       if (value === null) {
         logWarn_ACU('[条件模板] evaluateVarCondition_ACU: 未找到变量:', expr);
         return false;
       }
-      // 非零/非空/非false = true
       if (typeof value === 'number') return value !== 0;
       if (typeof value === 'string') return value !== '' && value !== '0' && value !== 'false';
       return !!value;
@@ -524,7 +481,6 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
       return compareValue_ACU(varValue, matchedOperator, numCompareValue);
     }
     
-    // 字符串比较
     return compareValue_ACU(varValue, matchedOperator, compareVal);
   }
 

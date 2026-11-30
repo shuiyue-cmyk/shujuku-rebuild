@@ -1,21 +1,9 @@
-// service/ai/opencode-go-usage.ts — OpenCode Go 订阅用量（5 小时 / 本周 / 本月）
-//
-// 接口即 OpenCode 官方客户端读取 Go 额度用的那个（anomalyco/opencode PR #16513，
-// 官方文档未列出），Bearer 用同一把 API 密钥，不消耗额度。
-// 返回 { usage: { rolling|weekly|monthly: { status: 'ok'|'rate-limited', percent, resetsAt } } }，
-// 只有百分比，没有美元数；未订阅 Go 回 403。
-// 必须走 /inference/go/v1/usage：带 Authorization 头的跨域请求先发 OPTIONS 预检，旧路径
-// /zen/go/v1/usage 对预检回 404，浏览器（WebKit 报 "Load failed"）直接拦下；官方客户端不走
-// 浏览器所以不受影响。新路径正常应答预检（2026-11-09 实测），酒馆后端又没有可借的通用代发通道。
 
 import { isOpencodeGoEndpoint_ACU } from './api-call';
 
 export interface OpencodeGoUsageMeter_ACU {
-    /** 本周期已用百分比（0–100）。 */
     percent: number;
-    /** 已用满，Go 在重置前拒绝请求。 */
     limited: boolean;
-    /** 重置时间（毫秒时间戳）。 */
     resetsAt: number;
 }
 
@@ -25,10 +13,6 @@ export interface OpencodeGoUsage_ACU {
     monthly: OpencodeGoUsageMeter_ACU;
 }
 
-/**
- * Go 端点对应的用量接口地址；非 Go 端点返回 null（不查）。
- * 只认 https：用量查询在未保存的草稿上就会发，不经保存时的端点安全校验，http 会把密钥明文发出去。
- */
 export function opencodeGoUsageUrl_ACU(endpointUrl: unknown): string | null {
     if (!isOpencodeGoEndpoint_ACU(endpointUrl)) return null;
     const parsed = new URL(String(endpointUrl));

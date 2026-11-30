@@ -72,7 +72,6 @@ describe('applySavedThemeToHostSurfaces_ACU 跟随系统', () => {
     expect(document.getElementById('acu-v2-theme')?.textContent).toContain('color-scheme: dark;');
     expect(document.getElementById('acu-v2-host-claude-skin')?.textContent).toContain('rgba(0, 0, 0, 0.55)');
 
-    // 重复调用不重复挂监听
     applySavedThemeToHostSurfaces_ACU();
     expect(listeners).toHaveLength(1);
     delete (window as any).matchMedia;

@@ -1,8 +1,4 @@
-/**
- * AdvancedToolsPage SQL 面板集成 — SQL 控制台布局、执行与历史
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';

@@ -223,10 +223,6 @@ export interface TemplateAssistantDraftV2_ACU extends TemplateAssistantBaseDraft
 export type TemplateAssistantDraft_ACU = TemplateAssistantDraftV1_ACU | TemplateAssistantDraftV2_ACU | TemplateAssistantDraftV3_ACU;
 
 
-/**
- * v3 完整 Sheet 契约（单表完整输出）。
- * 模型必须返回目标表修改后的完整对象；本地严格校验后整体替换。
- */
 export interface TemplateAssistantFullSheetV3_ACU {
     name: string;
     domain: string;
@@ -242,12 +238,6 @@ export interface TemplateAssistantFullSheetV3_ACU {
     columnAliases?: unknown;
 }
 
-/**
- * v3 单动作结果信封：每轮只能有一个 result、一个目标表。
- * - replace：完整替换一张已存在表（继承本地身份/顺序）。
- * - create：完整新增一张表（本地分配身份）。
- * - delete：显式删除一张已存在表（唯一不返回完整 Sheet 的动作）。
- */
 export type TemplateAssistantV3Result_ACU =
     | { action: 'replace'; sheetKey: string; sheet: TemplateAssistantFullSheetV3_ACU }
     | { action: 'create'; insertAfterSheetKey?: string; sheet: TemplateAssistantFullSheetV3_ACU }
@@ -276,10 +266,6 @@ export interface TemplateAssistantPriorTurn_ACU {
 
 export interface TemplateAssistantGenerateInput_ACU {
     tempData: AnyRecord;
-    /**
-     * 已保存的模板基线：tableApiPreset 为空时，兜底解析表级 API 预设覆盖
-     * 按其中的「已保存表名」查；缺省才退回 tempData 草稿名。
-     */
     templateBaseData?: AnyRecord | null;
     currentSheetKey: string | null;
     sheetOrder?: string[] | null;
@@ -323,23 +309,12 @@ export interface TemplateAssistantSessionMeta_ACU {
     originalBaseFingerprint: string;
     finalWorkingFingerprint: string;
     stopReason: TemplateAssistantSessionStopReason_ACU;
-    /**
-     * 会话的最终失败信息。
-     * - 会话最终成功（单轮产出可应用 draft）时为 null；
-     * - 仅当会话以失败告终（如 repair_retry_capped 或最终 preflight 失败）时携带失败详情。
-     * 面板据此决定是否展示失败横幅与「携带修改意见重试」入口。
-     */
     lastFailure: TemplateAssistantFailureInfo_ACU | null;
     roundsExecuted: number;
-    /** 固定为 1：改表助手是一问一答，不再自动多轮。 */
     maxRounds: number;
     repairRetriesUsed: number;
     maxRepairRetries: number;
     lastErrorMessage: string;
-    /**
-     * v3 row_id 集合守卫：仅当 replace 目标表出现「AI 未请求删行但 row_id 集合缩减」时非空。
-     * 供 UI 展示确认；未确认前不得应用候选。
-     */
     v3RowIdGuardFindings?: Array<{
         code: 'row_id_set_reduction';
         sheetKey: string;
@@ -380,9 +355,6 @@ export interface TemplateAssistantSessionGuardController_ACU {
 }
 
 export interface TemplateAssistantSessionRunInput_ACU extends TemplateAssistantGenerateInput_ACU {
-    /**
-     * @deprecated 改表助手已固定为一问一答（恒 1 轮），此参数被接收但忽略，仅为兼容旧调用方保留。
-     */
     maxRounds?: number;
     maxRepairRetries?: number;
     onRoundComplete?: (progress: TemplateAssistantSessionProgress_ACU) => void;
@@ -401,19 +373,10 @@ export class TemplateAssistantSessionStoppedError_ACU extends Error {
 
 const DEFAULT_TEMPLATE_ASSISTANT_MAX_REPAIR_RETRIES_ACU = 1;
 
-/**
- * 可编辑提示词卡片段（设置键 templateAssistantPromptSegments 的元素）。
- * role 支持 SYSTEM / USER / assistant（复用 normalizeRole 规则）。
- */
 export interface TemplateAssistantPromptSegment_ACU {
     role: string;
     content: string;
     deletable?: boolean;
-    /**
-     * 伪 role 提示词组标记。为 true 表示该卡属于「提前准备好的提示词组」。
-     * 仅供代码识别（判定是否整体前置到真实历史之前），不会进入发送给 AI 的提示词内容。
-     * 默认模板的卡全部为 true；用户新增卡片默认不带该标记。
-     */
     pinned?: boolean;
 }
 
@@ -439,27 +402,15 @@ export const TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU = '$2';
 export const TEMPLATE_ASSISTANT_PLACEHOLDER_ALL_SHEETS_ACU = '$3';
 export const TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU = '$4';
 
-/**
- * 改表助手占位符扫描正则。
- *
- * **注意**：本常量带 `g` 标志，拥有 `lastIndex` 状态。
- * 仅允许通过 `String.prototype.replace` 使用（replace 内部会重置 lastIndex）；
- * **禁止**对本常量调用 `.test()` / `.exec()`，否则会因 lastIndex 泄漏产生非确定性结果。
- */
 export const TEMPLATE_ASSISTANT_PLACEHOLDER_PATTERN_ACU = /\$[1-4]|\{\{assistant\.referenceDocs\}\}/g;
 
 export interface TemplateAssistantPlaceholderDoc_ACU {
     token: string;
     label: string;
     description: string;
-    /** data = 表格数据载荷；reference = 语法文档 */
     kind: 'data' | 'reference';
 }
 
-/**
- * 占位符元数据（单一事实来源，UI 清单据此渲染，不得在组件内硬编码占位符字面量）。
- * 顺序：$1 → $4 → referenceDocs。
- */
 export const TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS_ACU: TemplateAssistantPlaceholderDoc_ACU[] = [
     {
         token: TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU,
@@ -499,13 +450,6 @@ function clone_ACU<T>(value: T): T {
     return JSON.parse(JSON.stringify(value));
 }
 
-/**
- * 归一 AI 改表助手提示词段的 role：
- * - SYSTEM / USER 保持大写（与 AcuPromptSegments 的 roleOptions 及 FormFill 体系一致）；
- * - assistant 返回小写（酒馆 API / Chat Completions 对 assistant role 的大小写约定不统一，
- *   此处沿用 AcuPromptSegments DEFAULT_ROLE_OPTIONS 的 'assistant' 小写值）；
- * - 其余非法值一律归一为 SYSTEM。
- */
 function normalizeAssistantPromptRole_ACU(raw: unknown) {
     const role = String(raw || 'SYSTEM').trim();
     if (role === 'assistant') return 'assistant';
@@ -527,28 +471,10 @@ function normalizeAssistantPromptSegments_ACU(input: unknown): TemplateAssistant
         .filter((seg) => !!seg.content.trim());
 }
 
-/**
- * 伪 role 对话式默认模板（10 卡）。
- *
- * 结构：SYSTEM 指令 / 协议卡 / 全局结构卡 / 当前表卡 + assistant 应答示范，
- * 第 9 张是唯一含 `$1` 的卡（构成 priorTurns 插入锚点），第 10 张是 AI 应答预填充卡（必须为最后一条）。
- *
- * **标签字面量约束的位置区分（重要，勿再误扩大）**：
- * - 第 1 张 SYSTEM 指令卡：**允许且必须**包含 `<templateAssistantDraft>` 字面量。它只是格式规范告知，
- *   不构成预填充；缺失字面量会让 AI 自行猜测标签名（实测曾输出 `<draft>`，导致解析链兜底截取错误片段，
- *   误报「protocolVersion 必须为 1 或 2」假错误）。
- * - 第 10 张预填充卡：**禁止**包含 `<templateAssistantDraft>` 字面量（含尖括号）——否则 AI 以为标签已开，
- *   只补闭合部分，响应无开标签，解析链击穿（extractFallbackDraftJson 会拿内部嵌套 `{` 瞎截取）；
- * - 预填充卡同时禁止包含未闭合的 `{`——同理破坏配对逻辑。
- * 预填充卡表述上用「draft 标签」而非字面量，以冒号结尾不换行，引导 AI 直接输出完整标签对。
- *
- * 全模板不含世界书占位符。
- */
 export function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersion: 2 | 3 = 3): TemplateAssistantPromptSegment_ACU[] {
     if (protocolVersion === 3) {
         return buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU();
     }
-    // v2 提示词仍供存量提示词迁移和测试使用。
     return [
         {
             role: 'SYSTEM',
@@ -631,10 +557,6 @@ export function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersi
 }
 
 
-/**
- * v3 伪 role 默认模板（10 卡结构不变，协议内容切到 v3）。
- * 与 v2 版本保持相同消息顺序/锚点/预填充约束，仅协议描述与输出信封不同。
- */
 function buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU(): TemplateAssistantPromptSegment_ACU[] {
     return [
         {
@@ -725,45 +647,21 @@ function buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU(): TemplateAssista
     ];
 }
 
-/**
- * v2 时代存量提示词段的一次性迁移。
- *
- * 背景：`settings_ACU.templateAssistantPromptSegments` 无版本标记，v2 为默认协议时期
- * 保存过提示词的用户，升级后每次 v3 请求都会同时注入「严格使用 protocolVersion=2」
- * 旧协议卡与 v3 路由卡，指令自相矛盾（模型照 v2 输出即被协议门禁拒绝，白烧修复重试）。
- *
- * 策略（最小安全修复）：按旧默认卡的文案指纹识别存量段里的 v2 协议卡，原位替换为
- * 当前 v3 对应卡（保留原卡的 role/pinned/deletable 与消息顺序）；同类旧协议卡多于
- * 一张时只保留替换后的第一张，其余剔除。不含指纹的卡一律视为用户自定义卡，原样保留。
- * 替换是幂等的：v3 卡文案不含任何 v2 指纹。
- *
- * 指纹唯一性说明：'protocolVersion=2' / 'modify_current_template_incremental' /
- * 「操作白名单 + add_sheet + patch_sheet_」组合只出现在 v2 默认协议卡文案里；
- * 用户自写卡命中这些指纹的概率极低，且命中即意味着与 v3 请求矛盾、本就应剔除。
- */
 type LegacyV2SegmentKind_ACU = 'core' | 'envelope' | 'whitelist';
 
 function classifyLegacyV2ProtocolSegment_ACU(content: string): LegacyV2SegmentKind_ACU | null {
     const text = String(content || '');
     if (!text.trim()) return null;
-    // v2 核心协议卡（老版本 resolve 时追加、被用户复制保存的场景）：带核心协议标记且路由表是 patch_sheet_* 术语
     if (text.includes(TEMPLATE_ASSISTANT_CORE_PROTOCOL_MARKER_ACU) && text.includes('patch_sheet_')) return 'core';
-    // v2 信封指令卡（旧默认模板第 1 张 SYSTEM 卡 / 旧单条默认系统提示词）
     if (text.includes('protocolVersion=2') || text.includes('modify_current_template_incremental')) return 'envelope';
-    // v2 协议规则卡（旧默认模板第 3 张 USER 卡，含 $3/$4 占位符）
     if (text.includes('操作白名单') && text.includes('add_sheet') && text.includes('patch_sheet_')) return 'whitelist';
     return null;
 }
 
-/** 存量段是否为 v2 时代协议卡（按旧卡文案特征识别；用户自定义卡不命中）。 */
 export function isLegacyV2ProtocolSegment_ACU(segment: TemplateAssistantPromptSegment_ACU | null | undefined): boolean {
     return classifyLegacyV2ProtocolSegment_ACU(String(segment?.content ?? '')) !== null;
 }
 
-/**
- * 把存量段中的 v2 协议卡替换为当前 v3 对应卡；其余卡（用户自定义卡）原样保留。
- * 无 v2 协议卡时原样返回（不复制数组），保证幂等与零开销。
- */
 export function migrateLegacyV2ProtocolSegments_ACU(
     segments: TemplateAssistantPromptSegment_ACU[],
 ): TemplateAssistantPromptSegment_ACU[] {
@@ -773,8 +671,6 @@ export function migrateLegacyV2ProtocolSegments_ACU(
     }
     const v3Cards = buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU();
     const replacementByKind: Record<LegacyV2SegmentKind_ACU, string> = {
-        // v2 信封卡 → v3 SYSTEM 信封卡；v2 协议规则卡 → v3 USER 协议卡（保留 $3/$4 占位符，
-        // 结构指纹与语法文档仍由它们注入）；v2 核心协议卡 → v3 核心协议卡（保留核心协议标记）。
         envelope: String(v3Cards[0]?.content || ''),
         whitelist: String(v3Cards[2]?.content || ''),
         core: buildCoreProtocolCardV3_ACU(),
@@ -794,7 +690,6 @@ export function migrateLegacyV2ProtocolSegments_ACU(
     return out;
 }
 
-/** 组包口径：仅 v3 请求迁移（显式 v2 请求——现存只有测试在用——保持 v2 卡自洽，不注入 v3 文案）。 */
 function migrateLegacyV2ProtocolSegmentsForRequest_ACU(
     segments: TemplateAssistantPromptSegment_ACU[],
     protocolVersion: 2 | 3,
@@ -803,33 +698,12 @@ function migrateLegacyV2ProtocolSegmentsForRequest_ACU(
 }
 
 
-/**
- * 将占位符值序列化为字符串，供替换进提示词。
- * - string 原样返回；
- * - number / boolean 走 String()；
- * - 其余（对象/数组等）走 safeJsonStringify，失败回退 '{}'。
- */
 export function stringifyPlaceholderValue_ACU(value: unknown): string {
     if (typeof value === 'string') return value;
     if (typeof value === 'number' || typeof value === 'boolean') return String(value);
     return safeJsonStringify_ACU(value, '{}');
 }
 
-/**
- * 单次扫描替换占位符。
- *
- * **禁止**改回以下两种写法：
- * 1. `content.replace('$1', value)` —— value 含 `$&` / `` $` `` / `$'` / `$1` / `$<name>` 时会被当替换模式展开；
- * 2. 逐 token 顺序替换（无论 replace 还是 split/join）—— 前一个 token 的值里若含后一个 token 字面量，会被二次替换（跨 token 污染）。
- *
- * 反面参照：`src/service/ai/prompt-builder/prompt-api-call.ts:125-132` 的顺序 replace 缺陷。
- *
- * 两个安全性质：
- * - 回调形式的 replace 不解释返回值中的 `$` 序列（ECMAScript 规范：仅当 replacement 为字符串时才执行 GetSubstitution）；
- * - 单次扫描：正则 lastIndex 持续前进，已替换内容不再被扫描，值内 token 不会被误替换。
- *
- * valueMap 中不存在的 key 保留原 token 字面量，不替换为空串——用户能从提示词直观看到「这个占位符没生效」。
- */
 export function applyTemplateAssistantPlaceholders_ACU(
     content: string,
     valueMap: Record<string, string>,
@@ -873,12 +747,6 @@ function normalizePriorTurns_ACU(priorTurns: TemplateAssistantPriorTurn_ACU[] | 
         .filter((turn) => !!turn.user || !!turn.assistant);
 }
 
-/**
- * v3 上下文预算守卫：v3 全表 DDL 全量注入可能让 payload 极大。
- * 超过预算必须**阻止请求**（fail-closed），绝不静默截断——截断会让 AI 拿到
- * 不完整的表结构，反而制造不一致的 replace 结果。
- * 阈值按字符近似 token（中文 1 字符 ≈ 1 token，保守取 2 字符/token）。
- */
 const TEMPLATE_ASSISTANT_V3_CONTEXT_BUDGET_CHARS_ACU = 40_000;
 
 function assertV3ContextBudget_ACU(payloadText: string) {
@@ -897,7 +765,6 @@ function assertV3ContextBudget_ACU(payloadText: string) {
 export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGenerateInput_ACU, baseFingerprint: string) {
     const protocolVersion = input.protocolVersion === 3 ? 3 : (input.protocolVersion === 2 ? 2 : 3);
     const payload = buildUserPromptPayload_ACU(input, baseFingerprint, protocolVersion);
-    // v3 请求下先迁移存量 v2 协议卡再组包，避免「严格使用 protocolVersion=2」旧卡与 v3 路由卡自相矛盾。
     const normalized = migrateLegacyV2ProtocolSegmentsForRequest_ACU(
         normalizeAssistantPromptSegments_ACU(settings_ACU.templateAssistantPromptSegments),
         protocolVersion,
@@ -913,7 +780,6 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
     const messages: Array<{ role: string; content: string }> = [];
 
     if (normalized.length === 0) {
-        // 存量路径：与旧版字节级一致（role 小写 system 单条 + priorTurns + 完整 payload）。
         messages.push(...resolved);
         normalizePriorTurns_ACU(input.priorTurns).forEach((turn) => {
             if (turn.user) messages.push({ role: 'user', content: turn.user });
@@ -923,17 +789,12 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
         return messages;
     }
 
-    // 伪 role 提示词组标记：存在任意 pinned 卡即视为「提前准备好的提示词组」。
-    // 判定在 resolved 之前用 normalized 完成；pinned 仅用于消息排序，不进入发送给 AI 的内容。
     const hasPinned = normalized.some((seg) => seg.pinned === true);
-    // 锚点：最后一张「含 $1 的卡」。必须在替换前（normalized）判定，
-    // 因为 resolved 中的 $1 已被替换成 userRequest 值，若该值本身含 "$1" 会污染判定。
     const anchorIndex = normalized.reduce<number>(
         (last, seg, i) =>
             String(seg.content || '').includes(TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU) ? i : last,
         -1,
     );
-    // 是否出现任一数据占位符（$1-$4）；出现任一即视为用户接管数据注入，不再自动追加 payload。
     const hasAnyDataToken = normalized.some((seg) => /\$[1-4]/.test(String(seg.content || '')));
 
     const pushPriorTurns = () => {
@@ -944,8 +805,6 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
     };
 
     if (hasPinned) {
-        // 伪 role 提示词组：整体（含卡9 包装语与卡10 预填充）固定放最前，
-        // 首轮无历史时即完整提示词组；后续轮真实历史与本轮需求紧随其后。
         messages.push(...resolved);
         const priorTurns = normalizePriorTurns_ACU(input.priorTurns);
         priorTurns.forEach((turn) => {
@@ -957,11 +816,9 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
         }
     } else if (anchorIndex >= 0) {
         const priorTurns = normalizePriorTurns_ACU(input.priorTurns);
-        // 存量路径（无 pinned 标记）：首轮完整伪 role 结构。
         if (priorTurns.length === 0) {
             messages.push(...resolved);
         } else {
-            // 存量后续轮：含 $1 模板整体前置，历史与本轮需求紧随其后。
             messages.push(...resolved);
             priorTurns.forEach((turn) => {
                 if (turn.user) messages.push({ role: 'user', content: turn.user });
@@ -972,7 +829,6 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
     } else {
         messages.push(...resolved);
         pushPriorTurns();
-        // 无任何数据占位符 → 追加完整 payload user 消息，与现状等价。
         if (!hasAnyDataToken) {
             messages.push({ role: 'user', content: fullPayloadText });
         }
@@ -983,7 +839,6 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
 export function setTemplateAssistantPrompt_ACU(
     segments: TemplateAssistantPromptSegment_ACU[],
 ): { ok: boolean; message?: string } {
-    // 保存即迁移——存量 v2 协议卡在写回设置时替换为 v3 文案（一次性持久迁移），用户自定义卡原样保留。
     const normalized = migrateLegacyV2ProtocolSegments_ACU(normalizeAssistantPromptSegments_ACU(segments));
     const result = withSettingsWrite_ACU(['templateAssistantPromptSegments'], () => {
         settings_ACU.templateAssistantPromptSegments = normalized;
@@ -1108,12 +963,6 @@ export function buildTemplateAssistantFingerprint_ACU(tempData: AnyRecord) {
     return `acu-struct:${hashUserInput_ACU(safeJsonStringify_ACU(snapshot, '{}'))}`;
 }
 
-/**
- * 取 AI 文本中最后一个 <templateAssistantDraft> 标签对内的内容。
- * 注意：若最后一个标签对内的 JSON 本身损坏，不会向前回退到更早的标签对——
- * 由调用方（parseTemplateAssistantDraft_ACU）走 stripCodeFences / 兜底大括号截取链处理。
- * @throws 未找到任何标签对时抛出定位错误
- */
 function getLastTaggedDraftText_ACU(aiText: string) {
     const tagPattern = /<templateAssistantDraft>([\s\S]*?)<\/templateAssistantDraft>/g;
     const matches = Array.from(String(aiText || '').matchAll(tagPattern));
@@ -1124,18 +973,11 @@ function getLastTaggedDraftText_ACU(aiText: string) {
 }
 
 function stripCodeFences_ACU(aiText: string) {
-    // 剥离 ```json / ``` 围栏（含开头 ```json 行与结尾 ``` 行），仅用于标签与兜底 JSON 提取
     return String(aiText || '')
         .replace(/^[\s\S]*?```(?:json)?\s*/i, '')
         .replace(/\s*```[\s\S]*$/i, '');
 }
 
-/**
- * 容错兜底：从 AI 文本中截取"最后一个 { 到与之配对的最后一个 }"之间的子串尝试解析。
- * 仅作 JSON.parse 的兜底输入；解析成功仍须通过 validateTemplateAssistantDraft_ACU 的完整协议校验，
- * 不放宽任何协议闸门。为避免"最后一个 {" 落在字符串字面量内部导致误切，
- * 从后往前枚举所有候选起始点，取第一个能配对闭合且 JSON.parse 成功的子串。
- */
 function extractFallbackDraftJson_ACU(aiText: string) {
     const text = String(aiText || '');
     const candidates: number[] = [];
@@ -1167,7 +1009,7 @@ function extractFallbackDraftJson_ACU(aiText: string) {
                         JSON.parse(candidate);
                         return candidate;
                     } catch {
-                        break; // 该候选解析失败，尝试更早的 {
+                        break;
                     }
                 }
             }
@@ -1181,8 +1023,6 @@ export function parseTemplateAssistantDraft_ACU(aiText: string): TemplateAssista
     try {
         jsonText = getLastTaggedDraftText_ACU(aiText);
     } catch (tagError: any) {
-        // 容错链：先剥离 ```json 围栏再找标签；仍未找到则尝试截取首尾大括号 JSON。
-        // 无论哪条路径成功，后续仍走 validateTemplateAssistantDraft_ACU 完整协议校验。
         try {
             jsonText = getLastTaggedDraftText_ACU(stripCodeFences_ACU(aiText));
         } catch (fenceError: any) {
@@ -1644,10 +1484,6 @@ export function validateTemplateAssistantDraft_ACU(draft: any): TemplateAssistan
 }
 
 
-/**
- * v3 draft 校验：单结果信封，禁止 operations[]、禁止多 action、禁止混用协议字段。
- * 只校验信封结构与字段类型；完整 Sheet 归一（content/DDL/row_id/行宽等）由 compiler 执行。
- */
 function validateTemplateAssistantDraftV3_ACU(draft: any): TemplateAssistantDraftV3_ACU {
     if (draft.atomic !== true) {
         throw new Error('assistant draft.atomic 目前必须为 true');
@@ -1779,18 +1615,6 @@ function buildDefaultSystemPromptV3_ACU() {
     ].join('\n');
 }
 
-/**
- * AI 改表助手「核心协议卡」：短路由表 + 防误操作边界。
- *
- * 与 buildDefaultSystemPrompt_ACU 的区别：默认提示词面向「无自定义 segments」
- * 的存量路径（字节级兼容），核心协议卡面向「已保存自定义提示词」的兼容注入——
- * 旧自定义提示词缺新协议规则时，由 resolveAssistantSystemPrompt_ACU 自动追加，
- * 不覆盖用户内容、不改变 pinned 消息顺序。
- *
- * 能力标记：以固定文本指纹 `[ACU 改表助手核心协议]` 判定是否已注入，
- * 已注入则跳过追加（幂等）。该标记不进入 AI 上下文（追加时保留在内容中，
- * 作为可读锚点，模型可据此理解协议边界）。
- */
 export const TEMPLATE_ASSISTANT_CORE_PROTOCOL_MARKER_ACU = '[ACU 改表助手核心协议]';
 
 export function buildCoreProtocolCard_ACU(): string {
@@ -1830,25 +1654,11 @@ export function buildCoreProtocolCardV3_ACU(): string {
 }
 
 
-/**
- * 解析 assistant 系统提示词：
- * - segments 为空（settings 无自定义或全空）→ 使用默认提示词（与旧硬编码一致，含占位符）。
- * - 每个卡片按 {role, content} 生成消息；content 中的占位符在运行时替换为签名映射的值。
- * - 若没有任何卡片包含占位符，则在最后一个 SYSTEM 卡末尾自动追加引用文档（防呆，避免用户删掉占位符后引用静默丢失）。
- * - 默认回退路径的 role 输出小写 'system'，与旧版 buildTemplateAssistantMessages_ACU 的消息结构字节级一致，
- *   保证存量用户（settings 无 templateAssistantPromptSegments）发送给 AI 的 messages 完全不变。
- *   自定义 segments 路径保留用户选择的 role 大小写（SYSTEM/USER/assistant），
- *   该路径仅被主动编辑过提示词的用户触发，不涉及存量兼容。
- *
- * 占位符 `$1`-`$4` 语义见 TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS_ACU。valueMap 缺失的 key
- * 保留原 token 字面量（不替换为空串），用户可从提示词直观看到「这个占位符没生效」。
- */
 export function resolveAssistantSystemPrompt_ACU(
     segments?: TemplateAssistantPromptSegment_ACU[] | null,
     valueMap?: Record<string, string> | null,
     protocolVersion: 2 | 3 = 3,
 ): Array<{ role: string; content: string }> {
-    // v3 请求下先迁移存量 v2 协议卡，避免旧协议文案与 v3 核心协议卡自相矛盾（幂等）。
     const normalized = migrateLegacyV2ProtocolSegmentsForRequest_ACU(
         normalizeAssistantPromptSegments_ACU(segments),
         protocolVersion,
@@ -1883,11 +1693,6 @@ export function resolveAssistantSystemPrompt_ACU(
             content: `${resolved[targetIndex].content}\n\n${referenceText}`,
         };
     }
-    // 核心协议卡自动追加（兼容旧自定义提示词）：任何自定义 segments 若未包含
-    // 核心协议标记，则把路由表追加到最后一个 SYSTEM 卡末尾。不改变用户消息顺序
-    // （仅追加到 SYSTEM 卡内容），不覆盖用户编辑内容，幂等（已含标记则跳过）。
-    // v2（含 v1 存量）追加 v2 路由卡；v3 追加 v3 单表完整替换卡。
-    // 绝不能把 v2 的 patch_sheet_*/operations 术语注入 v3 上下文，反之亦然。
     if (resolved.length > 0) {
         const hasCoreProtocol = cards.some((seg) =>
             String(seg.content || '').includes(TEMPLATE_ASSISTANT_CORE_PROTOCOL_MARKER_ACU),
@@ -1907,10 +1712,6 @@ export function resolveAssistantSystemPrompt_ACU(
     return resolved;
 }
 
-/**
- * 产出改表助手 user payload 对象（8 个顶层键，constraints 内容冻结）。
- * 占位符 `$1`-`$4` 是这 8 个键的完备划分（见 TEMPLATE_ASSISTANT_PAYLOAD_PARTITION_ACU）。
- */
 export function buildUserPromptPayload_ACU(
     input: TemplateAssistantGenerateInput_ACU,
     baseFingerprint: string,
@@ -1967,10 +1768,6 @@ export function buildUserPromptPayload_ACU(
     };
 }
 
-/**
- * 占位符 → payload 键的完备划分（无重复、无遗漏）。
- * 测试据此断言四组字段名并集 === payload 键集，防止未来 payload 新增字段静默丢失。
- */
 export const TEMPLATE_ASSISTANT_PAYLOAD_PARTITION_ACU = {
     [TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU]: ['userRequest'],
     [TEMPLATE_ASSISTANT_PLACEHOLDER_CURRENT_SHEET_ACU]: ['selectedSheetKey', 'selectedSheet'],
@@ -1978,10 +1775,6 @@ export const TEMPLATE_ASSISTANT_PAYLOAD_PARTITION_ACU = {
     [TEMPLATE_ASSISTANT_PLACEHOLDER_PROTOCOL_ACU]: ['baseFingerprint', 'constraints'],
 } as const;
 
-/**
- * 由 payload 与语法参考文本构建占位符 valueMap。
- * 键为占位符 token，值为待替换进提示词的字符串。
- */
 export function buildAssistantPlaceholderContext_ACU(
     payload: AnyRecord,
     referenceText: string,
@@ -2098,10 +1891,6 @@ function buildTemplateAssistantNoopDraft_ACU(baseFingerprint: string, selectedSh
     };
 }
 
-/**
- * v3 noop draft：与 v3 信封协议一致的空结果（无 result 时表示「无可应用变更」）。
- * 仅在 v3 会话全部失败、回退到空 diff 时使用，保证 finalDraft 的协议版本与输入一致。
- */
 function buildTemplateAssistantNoopDraftV3_ACU(baseFingerprint: string, selectedSheetKey: string | null, summary = '', warnings: string[] = []): TemplateAssistantDraft_ACU {
     return {
         protocolVersion: 3,
@@ -2112,18 +1901,10 @@ function buildTemplateAssistantNoopDraftV3_ACU(baseFingerprint: string, selected
         selectedSheetKey: String(selectedSheetKey || ''),
         summary,
         warnings: warnings.map((item) => String(item ?? '')),
-        // v3「无可应用变更」= 不携带 result；hasTemplateAssistantApplicableDraft_ACU 据此判定不可应用。
-        // 该 draft 不会进入 validator（validator 只作用于 AI 输出），类型按信封宽限处理。
         result: undefined as unknown as TemplateAssistantV3Result_ACU,
     } as TemplateAssistantDraft_ACU;
 }
 
-/**
- * 判断 draft 是否包含「可应用的变更」，兼容 v1/v2 的 operations 与 v3 的 result 信封。
- * - v1/v2：operations 非空即视为有变更（与既有语义一致）。
- * - v3：必须有对象 result，且 action 是 replace/create/delete 之一；delete 是显式动作，同样视为可应用。
- * 供 generate/session/apply 链路统一使用，避免各调用点直接读 draft.operations 而破坏 v3。
- */
 export function hasTemplateAssistantApplicableDraft_ACU(draft: any): boolean {
     if (!draft || typeof draft !== 'object') return false;
     if (draft.protocolVersion === 3) {
@@ -2172,13 +1953,6 @@ function emitTemplateAssistantRoundComplete_ACU(
     }
 }
 
-/**
- * 单发 AI 调用的统一重试包装（与 presentation/bootstrap/api-groups/worldbook-ai-api.ts 内同构，
- * 两处语义必须一致，改动时请同步：isRetryable 判定 + 指数退避 + Abort 透传）。
- * - Abort（signal 已 abort 或 AbortError 名）：立即透传/抛出，不重试、不进退避等待。
- * - 瞬时失败（isRetryable 为真：408/429/5xx、TimeoutError、网络层抖动）：指数退避后重试。
- * - 终态失败（401/403/404 等）：直接抛出，由调用方按原语义处理。
- */
 const SINGLE_SHOT_AI_MAX_ATTEMPTS_ACU = 3;
 const SINGLE_SHOT_AI_RETRY_BASE_DELAY_MS_ACU = 800;
 const SINGLE_SHOT_AI_RETRY_MAX_DELAY_MS_ACU = 8000;
@@ -2203,7 +1977,6 @@ async function retrySingleShotAiCall_ACU(
         try {
             return await call();
         } catch (error: any) {
-            // Abort 透传：外部取消或 AbortError 名一律立即停，不重试、不退避。
             if (signal?.aborted) throwSingleShotAiAborted_ACU();
             if (error?.name === 'AbortError') throw error;
             if (!isRetryableAiRequestError_ACU(error) || attempt >= SINGLE_SHOT_AI_MAX_ATTEMPTS_ACU) throw error;
@@ -2228,8 +2001,6 @@ export async function generateTemplateAssistantDraft_ACU(input: TemplateAssistan
     let effectivePreset = overridePreset;
     if (!effectivePreset) {
         effectivePreset = settings_ACU.tableApiPreset || '';
-        // 兜底解析与面板/助手同口径——覆盖按「已保存表名」查（templateBaseData 优先），
-        // 草稿改名未提交时不再按草稿名命中错的覆盖（或查空后静默回落整体配置）。
         const baseData = asObject_ACU(input?.templateBaseData);
         const persistedName = input.currentSheetKey ? String(baseData[input.currentSheetKey]?.name ?? '').trim() : '';
         const currentSheet = input.currentSheetKey ? tempData[input.currentSheetKey] : null;
@@ -2242,8 +2013,6 @@ export async function generateTemplateAssistantDraft_ACU(input: TemplateAssistan
         }
     }
 
-    // 单发无覆盖：瞬时 5xx 等走统一重试包装（isRetryable + 指数退避 + Abort 透传），
-    // 调用形状保持与原来一致（无 guard 时 3 参、有 guard 时 4 参透 signal）。
     const guardSignal = input.guard?.signal ?? null;
     const aiRawText = await retrySingleShotAiCall_ACU(() => (
         guardSignal
@@ -2266,17 +2035,12 @@ export async function generateTemplateAssistantDraft_ACU(input: TemplateAssistan
             aiRawText,
         });
         const wrapped = new Error(error?.message || 'assistant draft 解析失败');
-        // 转发内部已有的分类（validate 在 parseTemplateAssistantDraft_ACU 内部抛出），未标记则按 parse
         (wrapped as any).failureKind = error?.failureKind === 'validate' ? 'validate' : 'parse';
         (wrapped as any).failureRawText = aiRawText;
         throw wrapped;
     }
 
-    // 协议一致性门禁：请求协议与 AI 输出协议必须一致。
-    // 默认新会话为 v3；若 AI 在 v3 请求下返回 v2 草稿（或反之），说明提示词/模型未遵守信封，
-    // 直接拒绝并归类为 validate，绝不静默混用两种协议的语义。
     const requestedProtocolVersion = input.protocolVersion === 2 ? 2 : 3;
-    // 存量兼容：显式 v2 请求允许 v1 输出（v1/v2 共用 operations 语义），v3 请求只接受 v3。
     const protocolAccepted = requestedProtocolVersion === 3
         ? draft.protocolVersion === 3
         : draft.protocolVersion === 1 || draft.protocolVersion === 2;
@@ -2296,7 +2060,6 @@ export async function generateTemplateAssistantDraft_ACU(input: TemplateAssistan
         throw wrapped;
     }
     if (isTemplateAssistantV3Draft_ACU(draft)) {
-        // v3 信封必须携带可应用的 result；validator 已保证 action 为 replace/create/delete 之一，这里兜底防御。
         assertTemplateAssistantDraftApplicable_ACU(draft);
     } else {
         draft.operations.forEach((op) => {
@@ -2304,7 +2067,6 @@ export async function generateTemplateAssistantDraft_ACU(input: TemplateAssistan
                 validatePatchSheetBoundary_ACU(op, draft.selectedSheetKey, input.currentSheetKey, draft.protocolVersion);
             }
         });
-        // v1/v2 空 operations 是合法结论（empty_operations），不在此抛错。
     }
 
     const compileResult = compileTemplateAssistantDraft_ACU({
@@ -2345,8 +2107,6 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
     }
 
     const basePriorTurns = normalizePriorTurns_ACU(input?.priorTurns);
-    // 改表助手是一问一答：无论有无历史，固定只跑 1 轮，不自动多轮续跑。
-    // 用户每次提交需求只触发一次 AI 生成；AI 输出解析/校验失败时由 repairRetries 修正重试。
     const maxRounds = 1;
     const maxRepairRetries = normalizeNonNegativeInteger_ACU(input?.maxRepairRetries, DEFAULT_TEMPLATE_ASSISTANT_MAX_REPAIR_RETRIES_ACU);
     const originalTempData = clone_ACU(tempData);
@@ -2362,7 +2122,6 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
     let lastResult: TemplateAssistantGenerateResult_ACU | null = null;
     let lastFailure: TemplateAssistantFailureInfo_ACU | null = null;
 
-    // 单轮执行：最多 maxRepairRetries 次「解析/校验失败 → 携带错误信息重试」。
     let repairReason = '';
     while (true) {
         assertTemplateAssistantSessionActive_ACU(input.guard);
@@ -2404,12 +2163,8 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
             };
             rounds.push(roundRecord);
             emitTemplateAssistantRoundComplete_ACU(onRoundComplete, roundRecord, rounds, maxRounds);
-            // 单轮没有下一轮检查点：onRoundComplete 回调期间可能触发 cancel/stale，
-            // 必须在收尾前显式确认会话仍然活动，否则停止按钮语义会退化。
             assertTemplateAssistantSessionActive_ACU(input.guard);
 
-            // 单轮成功（无论是否产出可应用 operations）：一问一答结束。
-            // 空 operations 表示 AI 认为无需修改，同样视为成功结论。
             lastFailure = null;
             lastErrorMessage = '';
             stopReason = hasTemplateAssistantApplicableDraft_ACU(result.draft) ? 'success' : 'empty_operations';
@@ -2417,9 +2172,6 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
         } catch (error: any) {
             assertTemplateAssistantSessionActive_ACU(input.guard);
             lastErrorMessage = error?.message || '未知错误';
-            // 环境失败（sql.js/wasm 引擎不可用，SqliteRuntimeUnavailableError_ACU）由
-            // preflight/hydrate 直接上抛（见 schema-migration-preflight.ts T5）。
-            // 它不是 AI 输出问题：重试不会改善、回喂 AI 无意义，必须单独分类并终止。
             const isEnvironmentFailure =
                 error instanceof SqliteRuntimeUnavailableError_ACU
                 || error?.failureKind === 'environment';
@@ -2436,14 +2188,11 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
                         : 'unknown';
             lastFailure = { kind: failureKind, message: lastErrorMessage, rawText: error?.failureRawText };
             if (isEnvironmentFailure) {
-                // 环境失败：不可重试、不消耗 repairRetriesUsed、不把 sql.js 错误当修复上下文回喂 AI。
                 stopReason = 'environment_failure';
                 repairReason = '';
                 break;
             }
             if (isContextBudgetFailure) {
-                // 上下文预算超限：payload 本身超出协议上限，属于输入侧问题。
-                // 重试只会再次超限、回喂 AI 无意义，必须不可重试、不消耗 repairRetriesUsed。
                 stopReason = 'context_budget_failure';
                 repairReason = '';
                 break;
@@ -2457,9 +2206,6 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
         }
     }
 
-    // 单轮会话：rounds 恒为 0 或 1。
-    // - 成功（rounds=1）：compileResult 直接取该轮结果，与 generateTemplateAssistantDraft_ACU 的语义一致。
-    // - 全部失败（rounds=0）：无可用候选，回退到原始数据的空 diff。
     const compileResult = lastResult?.compileResult
         || buildTemplateAssistantCumulativeCompileResult_ACU({
             baselineData: originalTempData,
@@ -2473,7 +2219,6 @@ export async function runTemplateAssistantSession_ACU(input: TemplateAssistantSe
         candidateData: compileResult.candidateData as any,
         intents: compileResult.schemaMigrationIntents,
     });
-    // 最终 preflight 为异步操作，返回后同样需要再次确认会话未被取消，才能提交成功结果。
     assertTemplateAssistantSessionActive_ACU(input.guard);
     if (finalPreflight.blockers.length > 0) throw new Error(`schema migration 最终 preflight 失败：${finalPreflight.blockers.join('；')}`);
     const lastV3Draft = lastResult?.draft && isTemplateAssistantV3Draft_ACU(lastResult.draft)

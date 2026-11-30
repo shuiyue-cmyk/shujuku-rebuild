@@ -18,7 +18,6 @@ const m = vi.hoisted(() => ({
   notifyFillStart: vi.fn(),
 }));
 
-// 自动填表「已处理集合」的内存替身（真实实现走 window + localStorage，本文件只验接线）
 const guardStore = vi.hoisted(() => ({ fill: new Map<string, any>() }));
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
@@ -102,7 +101,6 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 并发补跑', () => {
     expect(m.logSkip).toHaveBeenCalledWith('preconditions_failed', expect.objectContaining({
       preconditionReason: 'runtime_not_ready',
     }));
-    // fail-closed：前置检查失败时只记录一次 skip，不构建也不执行更新计划。
     expect(m.logSkip).toHaveBeenCalledTimes(1);
     expect(m.buildPlan).not.toHaveBeenCalled();
     expect(m.executePlan).not.toHaveBeenCalled();
@@ -286,12 +284,10 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 并发补跑', () => {
     const { _set_wasStoppedByUser_ACU } = await import('../../../src/service/runtime/state-manager');
     await triggerAutomaticUpdateIfNeeded_ACU();
     await settleMicrotasks();
-    // 本文件唯一 setter 调用点=入口复位行；删源码该行此断言即红。
     expect(_set_wasStoppedByUser_ACU).toHaveBeenCalledWith(false);
   });
 });
 
-// ═══ [W3] 自动填表回声防重：同一楼第二条 GENERATION_ENDED 不再拉起填表 ═══
 describe('triggerAutomaticUpdateIfNeeded_ACU 回声防重', () => {
   const okResult = { success: true, totalGroups: 1, failedGroups: 0, errors: [] };
 
@@ -321,7 +317,6 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 回声防重', () => {
     expect(m.executePlan).toHaveBeenCalledTimes(1);
     expect(guardStore.fill.has('11')).toBe(true);
 
-    // 宿主对本楼再派发一条 GENERATION_ENDED（无配对上下文 → 门控放行）
     await triggerAutomaticUpdateIfNeeded_ACU();
     await settleMicrotasks();
     expect(m.executePlan).toHaveBeenCalledTimes(1);
@@ -340,7 +335,6 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 回声防重', () => {
     await settleMicrotasks();
     expect(m.executePlan).toHaveBeenCalledTimes(1);
 
-    // 模拟正文自动替换把同一 messageId 的楼层内容改掉（内容基准会把它骗成「新内容」）
     m.getChat.mockImplementation(() => [
       { is_user: true, message_id: 10, mes: '玩家行动' },
       { is_user: false, message_id: 11, mes: '★正文替换链改写后的新内容★' },
@@ -460,7 +454,6 @@ describe('triggerAutomaticUpdateIfNeeded_ACU 回声防重', () => {
     const triggerSource = readFileSync('src/presentation/triggers/settings-ui-sync/settings-ui-trigger.ts', 'utf8');
     const manualSource = readFileSync('src/presentation/triggers/update-process.ts', 'utf8');
 
-    // 判重调用点在自动入口里恰好一次；手动/补填实现文件完全不引用守卫
     expect(triggerSource.match(/shouldSkipDuplicateAutoTableFill_ACU\(/g) || []).toHaveLength(1);
     expect(manualSource).not.toContain('auto-fill-echo-guard');
     expect(manualSource).not.toContain('shouldSkipDuplicateAutoTableFill_ACU');

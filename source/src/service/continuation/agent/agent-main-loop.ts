@@ -1,19 +1,3 @@
-/**
- * service/continuation/agent/agent-main-loop.ts — 主 Agent 文本协议循环
- *
- * 主 Agent 每次迭代只做一件事：读证据、输出一个协议动作。运行时执行该动作后把结果
- * 回灌成新的证据，再进入下一次迭代，直到 finalize / block / 预算耗尽。
- *
- * 装配顺序：伪 role 提示词 → Agent 自己的会话记录（含运行时快照）→ 尾部预填充。
- * 会话记录插在 `$HISTORY_ANCHOR` 段的位置上，该段本身不发送。
- * 目录与预算不再作为骨架尾段重算，只在内容变化时追加为 runtime 会话消息，
- * 保证相邻请求对 Codex 兼容渠道是严格的前缀延伸。
- *
- * 正文经三个正交占位符注入骨架：`$STORY_OVERVIEW`（纪要表事件概览，召回行升级纪要全文）、
- * `$STORY_TAIL`（尾部若干 AI 楼层全文）、`$STORY_CATALOG`（纯楼层索引）；`$HISTORY_ANCHOR`
- * 承载主 Agent 自己的对话——用户输入、它历次迭代的原始输出、运行时回灌的工具结果与
- * 运行时快照，按真实 role 跨轮持久累积。这样它才看得见自己走到哪了。
- */
 
 import { getChatArray_ACU } from '../../../data/gateways/chat-gateway';
 import { isAiFloor_ACU } from '../../../shared/ai-floor';
@@ -124,7 +108,6 @@ import {
   type ContinuationAgentTurnPlanResult_ACU,
 } from './agent-model';
 
-/** 会话记录插入位置的内部哨兵。用不可见字符避免与提示词正文撞车。 */
 const HISTORY_SENTINEL_ACU = '\u0000__QRF_AGENT_HISTORY__\u0000';
 
 export interface ContinuationAgentTurnPlannerDependencies_ACU {
@@ -141,16 +124,11 @@ export interface ContinuationAgentTurnPlannerDependencies_ACU {
   readModuleSnapshot: (chat: any[]) => AgentModuleSnapshot_ACU;
   writeModuleSnapshot: (chat: any[], targetIndex: number, snapshot: AgentModuleSnapshot_ACU) => Promise<number | null | void>;
   readConversation: (chat: any[]) => AgentConversationSnapshot_ACU;
-  /** 读取当前持久化的压缩标记；候选提交必须以该权威回读为准。 */
   readCompactionMark: typeof readActiveAgentConversationCompactionMark_ACU;
-  /** 把新产生的会话消息作为段追加到末楼。分段存储下不再整体重写快照。 */
   appendConversationMessages: typeof appendPreparedAgentConversationMessages_ACU;
-  /** 在末楼记录非破坏压缩标记。 */
   writeCompactionMark: typeof writeAgentConversationCompactionMark_ACU;
-  /** 运行起点预取已启用世界书快照。测试注入空快照以摆脱宿主依赖。 */
   loadWorldbook: () => Promise<AgentWorldbookSnapshot_ACU>;
   budget: AgentRunBudget_ACU;
-  /** token 统计函数。缺省走宿主分词器；测试注入确定性计数以摆脱对默认提示词长度的依赖。 */
   countTokens?: TokenCounter_ACU;
 }
 
@@ -179,13 +157,10 @@ const defaultDependencies_ACU: ContinuationAgentTurnPlannerDependencies_ACU = {
   budget: DEFAULT_AGENT_RUN_BUDGET_ACU,
 };
 
-/** 一次运行内的会话读写句柄。把「历史怎么来、消息往哪追加、什么时候落盘」收在一处。 */
 interface AgentConversationHandle_ACU {
   snapshot: () => AgentConversationSnapshot_ACU;
-  /** 当前会话渲染成的消息序列，每次迭代重新取（会话在迭代间会增长）。 */
   history: () => Array<{ role: string; content: string }>;
   record: (appends: readonly AgentConversationAppend_ACU[]) => void;
-  /** 有未落盘变更时写入末楼；无楼层可承载时保持内存态。 */
   flush: () => Promise<void>;
   turnKey: string;
 }
@@ -196,16 +171,10 @@ interface AgentRunLedger_ACU {
   outcomes: AgentDelegationOutcome_ACU[];
 }
 
-/** 一次运行内 read/search 工具的累计状态：批次计数、门禁账本、放行地址与失效地址集合。 */
 interface AgentToolUsage_ACU {
   batchesUsed: number;
   gateState: AgentReadGateState_ACU;
-  /**
-   * 本次运行已放行的读取地址（read token 或 search 指纹）。重复调阅返回一行提示而不重注内容、
-   * 不计门禁账。资料可能变化的节点（派工结算、大纲变更）整体清空，允许重读最新版。
-   */
   granted: Set<string>;
-  /** 已放行但随后可能因资料变化而失效的地址；成功重读时消费并在新消息自身标记最新快照。 */
   invalidated: Set<string>;
 }
 
@@ -220,13 +189,6 @@ function failLoop_ACU(
 const ARC_MAINTENANCE_TRIGGER_PATTERN_ACU = /(偏离|越出|偏差|脱节|底牌|提前(翻|释放|揭)|收束|完结|收尾|done|续卷|扩充|新卷|追加.*卷|切卷|台阶|patch|回写|登记|进度)/i;
 const ARC_EVIDENCE_PATTERN_ACU = /(楼层\s*\d+|第\s*\d+\s*楼|\$STORY_RANGE:\d+|第\s*\d+\s*阶段|阶段\s*\d+|stage\s*\d+|VOL-\d+)/i;
 
-/**
- * arc-architect 派工门禁。总纲一旦建立，每轮都派它“更新总纲”只会让卷台阶被反复重写、派工额度被白白吃掉。
- * 结构性事件（总纲为空、没有 active 卷、已完成阶段未登记、当前阶段刚完成）直接放行；
- * 其余维护必须在 prompt 里写明触发事由并引用依据（楼层 / 阶段 / 卷号），否则拒绝且不消耗派工额度。
- * @param context 解析上下文
- * @param prompt 主 Agent 给 arc-architect 的任务描述
- */
 export function evaluateArcArchitectDispatch_ACU(context: AgentResolveContext_ACU, prompt: string): { allowed: boolean; reason: string } {
   if (!hasActiveStoryArc_ACU(context.moduleSnapshot)) return { allowed: true, reason: '' };
   if (!hasActiveStoryArcVolume_ACU(context.moduleSnapshot)) return { allowed: true, reason: '' };
@@ -241,23 +203,17 @@ export function evaluateArcArchitectDispatch_ACU(context: AgentResolveContext_AC
   };
 }
 
-/**
- * 主 Agent 输出被协议层拒绝时的回灌文本：错误原因 + 按当前状态给出的最可能合法动作样例。
- * 快速模型对“照这个样子写”远比对“请修正”服从；样例按状态选择，避免把不合时宜的动作推给它。
- */
 export function renderMainProtocolRejection_ACU(reason: string, execution: ContinuationAgentExecutionContext_ACU, allowDelegate: boolean): string {
   const lines = [
     `你上一次的输出没有被采纳。原因：${reason}`,
     '重新输出一个完整动作 JSON 对象（可在前面写少量思路，但不要 <think> 块、不要 Markdown 围栏），不续写被拒残片、不输出裸 SQL。',
   ];
-  // 资料纠正被拒时只给纠正结构：样例混入续写动作会诱导模型用空 SQL 或伪造起点凑格式（上游 37948da1）。
   if (reason.includes('correct_materials') || reason.includes('settlementStartIndex')) {
     lines.push('reason 是非空纠正依据；sql 是非空受限 INSERT/UPDATE/DELETE。两者写在同一个动作里，不能把 SQL 放在 thought 或动作外。只有用户明确要求改变追溯起点时才用 settlementStartIndex，并同时给最新真实用户消息 userMessageId；不要为修复格式错误跳过历史。hooks 只写 summary、status、importance、planted_index、planned_payoff；expected_revision 只放 WHERE，不自行递增。');
     lines.push(JSON.stringify({ action: 'correct_materials', reason: '已核实的纠正依据', sql: '<依据真实正文、真实 ID 与当前模块修订号的非空受限 SQL>' }));
     lines.push('示例内容不可原样提交；没有实际纠正时改用 open_round，不用空 SQL 或伪造起点满足校验。');
     return lines.join('\n');
   }
-  // 正常续写由 open_round 启动固定工作流（总纲、大纲、维护、策划、终审都在里面），不再示范手动委派维护或策划。
   lines.push('{"action":"open_round","focus":"依据本轮目标与真实正文确定的场景焦点"}');
   lines.push('正常续写由 open_round 启动固定工作流，自动准备总纲、大纲并完成维护、策划和终审，不要再手动委派维护或策划。');
   lines.push('需要核对具体缺口时输出 {"action":"read","reads":["真实授权地址"]} 或 {"action":"search","query":"具体缺口"}，不要重复已完整注入的资料。');
@@ -269,11 +225,6 @@ export function renderMainProtocolRejection_ACU(reason: string, execution: Conti
   return lines.join('\n');
 }
 
-/**
- * 生成本次运行的会话标题。
- * @param context 解析上下文
- * @returns 形如「第 2 阶段 · 第 3/6 轮」或「大纲待创建」的标题
- */
 function describeRunLabel_ACU(context: AgentResolveContext_ACU): string {
   const execution = context.execution;
   if (!execution.stage) return '大纲待创建';
@@ -282,11 +233,6 @@ function describeRunLabel_ACU(context: AgentResolveContext_ACU): string {
   return `第 ${execution.stage.stageNumber} 阶段 · 第 ${execution.turnNumber}/${execution.revision.outline.totalTurns} 轮`;
 }
 
-/**
- * 描述一个协议动作，用作会话流标题与会话记录的 digest。
- * @param action 已解析的主 Agent 动作
- * @returns 一句话动作标签
- */
 export function describeAgentActionLabel_ACU(action: AgentMainAction_ACU): string {
   if (action.kind === 'tools') return `调用 ${action.calls.length} 个 read/search 工具`;
   if (action.kind === 'delegate') return `派工 ${action.delegations.length} 项`;
@@ -297,11 +243,6 @@ export function describeAgentActionLabel_ACU(action: AgentMainAction_ACU): strin
   return '阻断本轮';
 }
 
-/**
- * 生成新轮次的开场通告。相当于人类在会话里下发一个新任务，让主 Agent 明确知道换轮了。
- * @param context 解析上下文
- * @returns 通告正文
- */
 export function buildAgentTurnAnnouncement_ACU(context: AgentResolveContext_ACU): string {
   return [
     `开始新的一轮规划：${describeRunLabel_ACU(context)}`,
@@ -310,24 +251,6 @@ export function buildAgentTurnAnnouncement_ACU(context: AgentResolveContext_ACU)
   ].join('\n');
 }
 
-/**
- * 渲染本轮预算状态。
- * @param budget 预算配置
- * @param iteration 当前迭代序号，从 1 开始
- * @param ledger 运行账本
- * @param waveLimit 本轮实际可用的同波次并发上限
- * @param tool 可选的 read/search 用量（批次数、累计遥测、单批次上限 M）
- * @returns 自然语言文本；进入最后一轮时明确禁止继续派工
- */
-/**
- * 未结算区间 `(start, last]` 内是否真有 AI 楼。
- *
- * `$UNSETTLED_RANGE` 必须与 `$HISTORY_UNSETTLED`、以及固定工作流的派工门同口径：后两者都按
- * `isAiFloor_ACU` 过滤（agent-placeholder-resolver 的 renderAgentUnsettledHistory_ACU、
- * hasUnsettledHistory），只按物理下标算区间会在「水位对齐到承载楼之后尾部只剩工具楼/隐藏楼」时
- * 声称还有待结算楼层并承诺派工，而同一份运行时快照的另一句却说「没有尚未结算的真实历史」——
- * 自相矛盾会诱导主 Agent 违规 delegate 结算。
- */
 export function rangeHasAiFloor_ACU(chat: readonly unknown[], start: number, last: number): boolean {
   for (let index = Math.max(start, 0); index <= last && index < chat.length; index += 1) {
     if (isAiFloor_ACU(chat[index])) return true;
@@ -335,24 +258,12 @@ export function rangeHasAiFloor_ACU(chat: readonly unknown[], start: number, las
   return false;
 }
 
-/**
- * 渲染 `$UNSETTLED_RANGE` 的文案（纯函数，供 renderUnsettledRange_ACU 与测试共用）。
- *
- * 区间里没有 AI 楼就等于没有待结算的真实历史：工具楼/隐藏楼不承载剧情正文，
- * 派工也只会得到 no_change（agent-workflow 的出口）。若仍报「未结算楼层区间 N 到 M」并承诺自动派工，
- * 就会与同一份运行时快照里的 $HISTORY_UNSETTLED（renderAgentUnsettledHistory_ACU 按 isAiFloor_ACU 过滤）
- * 自相矛盾，可能诱导主 Agent 违规 delegate 结算。
- *
- * 两条模板串是既有提示词的一部分，**逐字不得改动**：对「区间内确有 AI 楼」的聊天
- * （即水位对齐到承载楼之前的全部形态）输出与历史版本字节相同。
- */
 export function renderUnsettledRangeText_ACU(
   chat: readonly unknown[],
   settledThroughIndex: number,
   selection?: { floors: ReadonlyArray<{ index: number }>; hiddenCount: number; startIndex: number },
 ): string {
   const last = chat.length - 1;
-  // 窗口选择已知时按窗口口径报：窗口外未结算不承诺逐楼结算（移植上游 5f8afe3a）。
   if (selection) {
     const hiddenNote = selection.hiddenCount > 0
       ? `更早的 ${selection.hiddenCount} 个未结算 AI 楼层在正文可读窗口外，本轮不逐楼结算，也不推进连续结算水位；早期剧情经事件概览与纪要回溯。` : '';
@@ -400,11 +311,6 @@ export function renderAgentBudget_ACU(
   return lines.join('\n');
 }
 
-/**
- * 渲染一批工具结果。作为工具消息追加进会话记录，也用于兼容自定义提示词里的 `$TOOL_RESULTS`。
- * @param outcomes 待渲染的派工结论
- * @returns 自然语言文本；列表为空时如实标注
- */
 export function renderAgentToolResults_ACU(outcomes: readonly AgentDelegationOutcome_ACU[]): string {
   if (!outcomes.length) return '本轮尚未派工，还没有任何子代理结果。';
   return outcomes
@@ -418,10 +324,6 @@ export function renderAgentToolResults_ACU(outcomes: readonly AgentDelegationOut
     .join('\n\n');
 }
 
-/**
- * 开场检索的派工文案：只在任务刚创建、资料库为空时由运行时自动发起。
- * 检索清单的来源（用户初始要求、世界书目录、角色表）已固定注入子代理提示词，这里只交代范围与边界。
- */
 function buildOpeningResearchPrompt_ACU(originInstruction: string): string {
   return [
     '开场检索：这是一个新续写任务的第一次规划，百科资料库还是空的。',
@@ -432,14 +334,6 @@ function buildOpeningResearchPrompt_ACU(originInstruction: string): string {
   ].filter(Boolean).join('\n');
 }
 
-/**
- * 计算同波次实际可用的并发上限。
- * @param settings 续写设置
- * @param budget 预算配置
- * @returns 并发上限。本库已剥离酒馆主 API（generateRaw/tavern 通路），所有渠道（含「跟随当前活动 API」）
- *          均经 callAIWithResolvedPreset_ACU 直连自定义 chat-completions、各自独立请求，不存在主 API
- *          归因不支持并发的约束，故直接取预算上限。
- */
 function resolveWaveLimit_ACU(settings: ContinuationSettings_ACU, budget: AgentRunBudget_ACU): number {
   return Math.max(1, budget.maxConcurrent);
 }
@@ -510,20 +404,14 @@ function readFinalReviewStateFromConversation_ACU(snapshot: AgentConversationSna
       const state = normalizeFinalReviewState_ACU(raw);
       if (state) return state;
     } catch {
-      // 损坏的历史状态记录不能阻断新轮次；继续寻找更早的合法记录。
     }
   }
   return null;
 }
 
-/** 主 Agent 轮次规划器。替代 V7 的一次性指令生成器，对外只暴露 plan 一个入口。 */
 export class ContinuationAgentTurnPlanner_ACU {
   constructor(private readonly dependencies: ContinuationAgentTurnPlannerDependencies_ACU = defaultDependencies_ACU) {}
 
-  /**
-   * 显式资料补足入口。只调用目标模块对应的维护子代理并返回候选快照；不运行主 Agent、
-   * 策划、指令编排或终审，也不会生成宿主正文指令。持久化由持有租约与冻结锚点的编排器完成。
-   */
   async repairMaterials(
     request: ContinuationMaterialRepairPlanRequest_ACU,
     apiDependencies?: ContinuationApiPresetDependencies_ACU,
@@ -591,23 +479,14 @@ export class ContinuationAgentTurnPlanner_ACU {
           createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
           isCurrent: identity => request.isInternalRequestCurrent(identity),
           signal: request.signal,
-          // 不开放 write_sql：补足只返回候选，由持租约的编排器复核锚点与资料指纹后统一提交。
-          // 逐栏写会在子代理运行中直接落盘，绕过复核并改变指纹，补足必然判 STALE 失败。
         });
         return mapPayload(result);
       },
     });
   }
 
-  /**
-   * 跑完一轮 Agent 循环，产出最终写作指导。
-   * @param request 设置、执行快照、身份工厂与大纲改写回调
-   * @param apiDependencies 可选的 API 预设依赖，用于测试注入
-   * @returns 最终指导与本轮使用的 API 预设信息
-   */
   async plan(request: ContinuationAgentTurnPlanRequest_ACU, apiDependencies?: ContinuationApiPresetDependencies_ACU): Promise<ContinuationAgentTurnPlanResult_ACU> {
     const preset = this.dependencies.resolveApiPreset(request.settings, 'main', 'turn_call', apiDependencies);
-    // 运行预算优先取用户设置（UI 可调），测试注入的 dependencies.budget 与旧信封回落默认值。
     const budget: AgentRunBudget_ACU = request.settings.agentRunBudget ?? this.dependencies.budget;
     const chat = this.dependencies.readChat();
     let snapshot = this.dependencies.readModuleSnapshot(chat);
@@ -619,14 +498,10 @@ export class ContinuationAgentTurnPlanner_ACU {
       originInstruction: '',
       storyWindowFloors: request.settings.storyWindowFloors,
       storyTailFloors: request.settings.storyTailFloors,
-      // 提取/排除规则在运行起点归一化一次，所有正文出口（目录/区间/尾楼/未结算/搜索源）统一应用。
       contextRules: { extractRules: request.settings.contextExtractRules, excludeRules: request.settings.contextExcludeRules },
-      // 剧情推进 AI 的召回结果落在最后一个用户楼层里，直接抽 AM 码复用，零额外 AI 调用。
       recallCodes: extractAgentRecallCodesFromChat_ACU(chat),
     };
     context.originInstruction = context.execution.task.originInstruction;
-    // 世界书快照在运行起点预取一次：read/search 是同步寻址，而宿主世界书接口是异步的。
-    // 预取失败降级为「目录不可用」快照，绝不让世界书问题掐断整轮规划。
     try {
       context.worldbook = await this.dependencies.loadWorldbook();
     } catch {
@@ -637,8 +512,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       readTokenBudget: request.settings.agentReadTokenBudget,
       fallbackTokens: request.settings.agentReadFallbackTokens,
     };
-    // 中断恢复不复播门禁账本：工具结果已持久在会话里，恢复后重读同一地址会被去重挡下，
-    // 账本从零起算只是给恢复后的运行一份完整的读取额度。
     const toolUsage: AgentToolUsage_ACU = {
       batchesUsed: 0,
       gateState: createAgentReadGateState_ACU(),
@@ -655,8 +528,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       const execution = request.readContext();
       return `${execution.stage?.stageId ?? 'pre-outline'}#${execution.revision?.revision ?? 0}#${execution.turn?.id ?? ''}`;
     };
-    // 中断恢复：上次运行在同任务同游标下失败时，带着已获得的证据从中断迭代继续，
-    // 而不是丢掉全部派工结论从头重跑。游标或任务变了的旧状态由缓存层作废。
     const resumedState = readAgentRunState_ACU(identitySeed.chatIdentity, identitySeed.taskId, cursorKeyOf());
     const ledger: AgentRunLedger_ACU = resumedState
       ? { delegationsUsed: resumedState.ledger.delegationsUsed, perAgent: new Map(Object.entries(resumedState.ledger.perAgent)), outcomes: resumedState.ledger.outcomes }
@@ -666,10 +537,7 @@ export class ContinuationAgentTurnPlanner_ACU {
     let postReviewDecisionAvailable = false;
     let outlineMaintenanceReserveUsed = false;
     let maintenanceConvergenceAvailable = false;
-    // 上次迭代耗尽后恢复时收敛到最后一次迭代：派工被禁用，主 Agent 必须基于已有证据交付或阻断。
     const iterationStart = resumedState ? Math.min(Math.max(1, resumedState.nextIteration), budget.maxIterations) : 1;
-    // 只有已经成功追加到持久会话的 outcome 才能进入恢复账本。会话提交失败时，
-    // ledger 仍可能有本轮新结果，但它们不能被下一次运行当成已读证据。
     let committedOutcomeCount = resumedState ? ledger.outcomes.length : 0;
     type LedgerCheckpoint_ACU = { delegationsUsed: number; perAgent: Map<string, number>; outcomesLength: number };
     let activeLedgerCheckpoint: LedgerCheckpoint_ACU | null = null;
@@ -716,9 +584,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       resumedState !== null,
     );
     try {
-    // 阈值统计的是主 Agent 实际读取的完整上下文，而不只是会话历史。开销部分（提示词骨架、
-    // 正文摘取、资料目录等）按首次迭代的真实渲染结果实测并记忆化；历史哨兵那条不发送，不计入。
-    // 压缩判定与读取门禁共用这一口径，量到的就是发出去的。
     const counter = createAgentTokenCounter_ACU(this.dependencies.countTokens ?? countAgentTokens_ACU);
     let overheadTokensCache: number | null = null;
     const measureOverhead = async (): Promise<number> => {
@@ -728,8 +593,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       }
       return overheadTokensCache;
     };
-    // 会话在 beginAgentSessionRun_ACU 之后打开：压缩/阈值通知按时间顺序
-    // 落在本次运行的分隔条之后，用户能看出它属于哪一次运行。
     const handoffSemanticAdapter = createAgentHandoffSemanticSummaryAdapter_ACU(async messages => {
       const base = request.createInternalRequestIdentity(0);
       if (!request.isInternalRequestCurrent(base)) throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '交接摘要请求已失效', false));
@@ -758,16 +621,13 @@ export class ContinuationAgentTurnPlanner_ACU {
       }]);
       await session.flush();
     };
-    /** 门禁的 H：主 Agent 当前实际读取的完整上下文（骨架开销 + 实时会话历史）。 */
     const measureContextTokens = async (): Promise<number> =>
       (await measureOverhead()) + await measureAgentPromptTokens_ACU(session.history(), counter);
-    // 换轮通告只在游标真的变了时追加：同一轮内的中断恢复不重复通告，否则模型会以为又开了一轮。
     if (session.turnKey && lastAnnouncedTurnKey_ACU(session.snapshot()) !== session.turnKey) {
       session.record([{ kind: 'turn', text: buildAgentTurnAnnouncement_ACU(context), digest: describeRunLabel_ACU(context), turnKey: session.turnKey }]);
       await session.flush();
     }
 
-    // 缓存写入 reviewing 后进程若中断，不能重复付费审查。改为可诊断的反馈，让主 Agent 明确裁决。
     if (request.settings.finalReview.enabled && finalReview.status === 'reviewing') {
       finalReview = {
         ...finalReview,
@@ -781,7 +641,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       postReviewDecisionAvailable = true;
     }
 
-    /** 把本次动作新产生的运行时结论作为工具消息追加进会话，让下一次迭代按真实 role 读到它。 */
     const commitOutcomes = async (before: number): Promise<void> => {
       const fresh = ledger.outcomes.slice(before);
       if (fresh.length) {
@@ -797,16 +656,12 @@ export class ContinuationAgentTurnPlanner_ACU {
       activeLedgerCheckpoint = null;
     };
 
-      // 开场检索：新任务第一次规划、资料库为空时，先把原作设定查进百科资料库再让主 Agent 开跑。
-      // 受控入口，不消耗主 Agent 的派工额度；失败只记结果不掐断规划。
       if (this.shouldRunOpeningResearch_ACU(request, context, resumedState !== null)) {
         activeLedgerCheckpoint = captureLedgerCheckpoint_ACU();
         const outcomesBefore = ledger.outcomes.length;
         snapshot = await this.runOpeningResearch_ACU(request, context, ledger, budget, chat, snapshot, apiDependencies);
         await commitOutcomes(outcomesBefore);
       }
-      // 工具批次（read/search）不消耗决策迭代：读资料是正常成本，不该挤压派工与交付的空间。
-      // totalCalls 是防死循环的硬上限——模型反复发工具批次时由 maxReads 与它双重兜底。
       const totalCallLimit = budget.maxIterations + budget.maxReads + 4;
       let totalCalls = 0;
       let iteration = iterationStart;
@@ -818,7 +673,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         if (totalCalls > totalCallLimit) {
           failLoop_ACU('CONTINUATION_AGENT_ITERATIONS_EXHAUSTED', `主 Agent 总调用数已达硬上限 ${totalCallLimit}（决策迭代 + 工具批次），仍未交付最终指导`, { delegationsUsed: ledger.delegationsUsed, totalCalls });
         }
-        // 大纲操作会改变游标，每次迭代都从权威状态重读执行上下文。
         context.execution = request.readContext();
         resetLedgerForAuthorityChange();
         currentIteration = iteration;
@@ -865,7 +719,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         }
 
         if (action.kind === 'tools') {
-          // 不推进 iteration：工具批次不占决策迭代额度。
           await this.runToolBatch_ACU(action.calls, session, context, toolUsage, gateConfig, budget, counter, measureContextTokens, iteration);
           continue;
         }
@@ -874,7 +727,6 @@ export class ContinuationAgentTurnPlanner_ACU {
           const workflowEntry = logAgentSession_ACU({ kind: 'delegation', title: '固定工作流正在执行', detail: action.focus, status: 'running' });
           let workflow: ContinuationWorkflowResult_ACU;
           try {
-            // 开始任何付费派工前落盘；重载后不能把已启动的工作流当成未执行的新轮。
             if (request.signal?.aborted || !request.isInternalRequestCurrent(identitySeed)) {
               throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '工作流启动身份已失效', false));
             }
@@ -979,9 +831,6 @@ export class ContinuationAgentTurnPlanner_ACU {
           continue;
         }
           if (action.constraints) {
-            // 约束登记校验失败不终止本轮：把拒绝原因（含活跃约束清单回显）回灌，让主 Agent
-            // 在剩余迭代内修正登记，与大纲工具编辑、子代理写集失败的处理同构。只有非校验类异常才上抛。
-            // 最后一轮例外：此时回灌已无修正机会，登记降级为警告并照常交付，绝不让约束问题烧掉唯一的交付机会。
             let constraintsApplied = true;
             try {
               snapshot = (await applyAgentConstraintRegistrationViaSql_ACU(snapshot, action.constraints.add, action.constraints.retire, chat.length - 1)).snapshot;
@@ -1014,7 +863,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         if (action.kind === 'block') {
           logAgentSession_ACU({ kind: 'block', title: '主 Agent 阻断本轮', detail: [action.reason, ...action.unresolved].filter(Boolean).join('\n'), ok: false });
           terminalLogged = true;
-          // block 是明确的终局判断：重跑应给全新预算重新收集证据，而不是复播旧账本再次阻断。
           clearAgentRunState_ACU(identitySeed.chatIdentity);
           await session.flush();
           failLoop_ACU('CONTINUATION_AGENT_BLOCKED', `主 Agent 阻断本轮：${action.reason}`, { unresolved: action.unresolved });
@@ -1067,7 +915,6 @@ export class ContinuationAgentTurnPlanner_ACU {
           outlineMaintenanceReserveUsed = true;
           maintenanceConvergenceAvailable = true;
         }
-        // 派工可能结算模块或改写大纲：记录既有读取地址后允许重读最新版。
         for (const key of toolUsage.granted) toolUsage.invalidated.add(key);
         toolUsage.granted.clear();
         await commitOutcomes(outcomesBefore);
@@ -1082,8 +929,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         { delegationsUsed: ledger.delegationsUsed },
       );
     } catch (error) {
-      // 中断即存档（block 除外，其缓存已清）：迭代中途的失败保留已完成的派工结论，
-      // 用户再发送时据此从当前迭代恢复而不是从头重跑。
       if (!(error instanceof ContinuationValidationError_ACU && error.error.code === 'CONTINUATION_AGENT_BLOCKED')) {
         rollbackUncommittedLedger_ACU();
         persistRunState(Math.min(currentIteration, budget.maxIterations));
@@ -1091,7 +936,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       if (!terminalLogged) {
         const message = error instanceof ContinuationValidationError_ACU ? error.error.message : error instanceof Error ? error.message : String(error);
         if (error instanceof ContinuationValidationError_ACU && error.error.code === 'CONTINUATION_AGENT_OUTLINE_REPLANNED') {
-          // 新大纲等待人工确认是正常交接，不记成本轮失败（上游 c9afb631）。
           logAgentSession_ACU({ kind: 'block', title: '等待大纲确认', detail: message });
         } else {
           logAgentSession_ACU({ kind: 'run_failed', title: '本轮已终止', detail: `${message}\n（进度已保留，输入新指令后发送即可继续）`, ok: false });
@@ -1101,15 +945,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     }
   }
 
-  /**
-   * 打开本次运行的会话句柄：拼接分段持久会话、按 token 阈值做非破坏压缩、提供段追加落盘能力。
-   * @param chat 聊天数组
-   * @param request 本轮请求（取设置里的 token 阈值）
-   * @param turnKey 本次运行的大纲游标指纹
-   * @param counter 记忆化 token 计数器（与压缩判定、读取门禁共用）
-   * @param measureOverhead 测量会话之外的上下文开销（即将发送的提示词实测值，记忆化）
-   * @returns 会话句柄
-   */
   private async openConversation_ACU(
     chat: any[],
     request: ContinuationAgentTurnPlanRequest_ACU,
@@ -1121,14 +956,10 @@ export class ContinuationAgentTurnPlanner_ACU {
     apiDependencies?: ContinuationApiPresetDependencies_ACU,
   ): Promise<AgentConversationHandle_ACU> {
     let snapshot = this.dependencies.readConversation(chat);
-    // 分段存储下落盘只追加新消息。打开时拼出来的所有消息都已持久，
-    // 包括压缩标记合成的 handoff（其 id 等于被浓缩的最大消息 id，不会超过此水位）。
     let persistedThroughId = snapshot.nextId - 1;
     const flush = async (): Promise<void> => {
       const pending = snapshot.messages.filter(message => message.id > persistedThroughId);
       if (!pending.length) return;
-      // 没有任何楼层时无处锚定；保持内存态而不是让整轮规划失败——空聊天本身已是退化场景。
-      // 末楼由追加函数现取现用，运行中楼层增删后段仍落在真实末楼。
       if (!Array.isArray(chat) || !chat.length) return;
       if (await this.dependencies.appendConversationMessages(chat, pending)) {
         persistedThroughId = pending.reduce((max, message) => Math.max(max, message.id), persistedThroughId);
@@ -1136,9 +967,7 @@ export class ContinuationAgentTurnPlanner_ACU {
     };
 
     const budgetTokens = request.settings.agentHistoryTokenBudget;
-    // 本次运行是否仍在会话里最后通告的那一轮内。中断恢复、同一游标重跑都算「同一轮内」。
     const continuingSameTurn = !!turnKey && lastAnnouncedTurnKey_ACU(snapshot) === turnKey;
-    // 会话为空时压缩无意义，开销也就不必测——省一次完整的提示词渲染与逐条分词。
     const overheadTokens = budgetTokens > 0 && snapshot.messages.length ? await measureOverhead() : 0;
     const timing = await resolveAgentCompactionTiming_ACU(snapshot, budgetTokens, continuingSameTurn, counter, overheadTokens);
     if (timing.action === 'defer') {
@@ -1191,8 +1020,6 @@ export class ContinuationAgentTurnPlanner_ACU {
               compaction.status === 'compacted_above_target' ? '压缩后仍高于内部低水位：提示词骨架与最近一轮的内容本身较大，最近一轮已完整保留。' : '',
             ].filter(Boolean).join(''),
           });
-          // 交接报告正文单独作为一条会话条目插进会话流：用户在界面上直接看到
-          // 「AI 的可见历史从这份交接文件开始」，而不是只看到一条统计说明。
           logAgentSession_ACU({ kind: 'handoff', title: '早期会话交接报告（此前内容对当前 AI 不可见）', detail: compaction.mark.report });
           if (context) {
             await this.dispatchRequirementsMaintainerAfterCompaction_ACU(
@@ -1224,12 +1051,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     };
   }
 
-  /**
-   * 压缩提交后的系统派工：被浓缩范围内仍有实质用户发言时，让 requirements-maintainer
-   * 全量替换 $USER_REQUIREMENTS。不计入主 Agent 派工预算；失败只记日志，不阻断压缩。
-   * 合法通道说明：与开场检索同构的系统受控入口（直接调 subagentRuntime，不经
-   * delegate 直派、不占派工额度），满足 T4 隐藏角色禁令。
-   */
   private async dispatchRequirementsMaintainerAfterCompaction_ACU(
     chat: any[],
     preCompactSnapshot: AgentConversationSnapshot_ACU,
@@ -1307,20 +1128,15 @@ export class ContinuationAgentTurnPlanner_ACU {
   ) {
     const retries = normalizeContinuationInternalAiRetryLimit_ACU(request.settings.internalAiRetryLimit);
     let lastReason = '';
-    // 每次调用的用量由回调覆盖写入：协议重试时展示的是最终被采纳那次调用的用量。
     let callUsage: AiUsageMetadata_ACU | null = null;
     const callOptions: ContinuationInternalAiCallOptions_ACU = {
       promptCacheEnabled: request.settings.promptCacheEnabled,
       cacheScope: 'agent-main',
       minOutputTokens: CONTINUATION_ROLE_OUTPUT_TOKEN_FLOORS_ACU.main,
-      // 主 Agent 输出走 agent-protocol JSON 解析：开关开启时附加 response_format json_object。
       needsJsonFormat: true,
       onUsage: usage => { callUsage = usage; },
     };
 
-    // 跨层总调用预算：外层对话级尝试 × 内层传输重试原本是乘积（默认 3 → 最多 16 次请求），
-    // 把「重试次数」当上限的用户会得到远超预期的调用量。这里给整轮主循环一个总预算
-    // （基础尝试各一次 + 全局传输重试 retries 次），耗尽即停，不再新增请求。
     const transportBudget = { remaining: Math.max(1, (retries + 1) + retries) };
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       const base = request.createInternalRequestIdentity(attempt);
@@ -1329,20 +1145,12 @@ export class ContinuationAgentTurnPlanner_ACU {
         throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '主 Agent 请求已失效', false));
       }
       const rendered = await this.renderMainPrompt_ACU(request, context, ledger, budget, iteration, toolUsage, gateConfig, lifecycle);
-      // 尾部预填充被用户删掉时补上，否则续写引导失效（移植上游 e1876435）。
       const messages = ensureTrailingUserPrefill_ACU(this.spliceHistory_ACU(rendered, session.history()));
-      // 最终完整请求预检：压缩候选未提交（写入失败/回读不一致）或压缩后仍超限时，
-      // 绝不能把未经确认的超长上下文发出去——那只会换来一次网关侧的截断或报错。
       if (request.settings.agentHistoryTokenBudget > 0 && await measureAgentPromptTokens_ACU(messages, counter) > request.settings.agentHistoryTokenBudget) {
         throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_AGENT_SNAPSHOT_INVALID', 'agent_loop', '主 Agent 最终请求超过会话 token 阈值，拒绝发送未经确认的上下文', false));
       }
-      // 缓存前缀诊断：主 Agent 相邻请求应共享大前缀，服务商缓存 0 命中时用这行定位分歧点。
-      // 上游为无条件 console.info；本库改走 logDebug_ACU（调试日志开关打开时输出到控制台与日志缓冲区）。
       logDebug_ACU('[缓存诊断][agent-main]', trackAgentPromptDrift_ACU('agent-main', messages));
-      // 显式擦除上一次尝试的用量，防止回调未触发时把旧值当成本次调用的用量。
       callUsage = null as AiUsageMetadata_ACU | null;
-      // 传输错误（502/网络抖动）按设置延时重试，不再一次失败就停整条自动链；
-      // 协议解析失败仍走外层对话级重试（立即回灌修正，非网络问题不加延时）。
       const raw = await callContinuationInternalAiWithRetry_ACU(
         () => this.dependencies.callInternalAi(messages, preset, identity, request.signal, callOptions),
         {
@@ -1357,9 +1165,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       }
       const rawText = String(raw ?? '').trim();
       try {
-        // 统一入口：输出里出现任意 read/search 对象即视为工具并发批次，否则按单动作解析。
         const action = parseAgentMainOutput_ACU(raw, AGENT_PREFILLS_ACU.main, allowDelegate);
-        // 没有可执行的大纲轮次就不存在「本轮」，finalize 无从谈起；拒绝并回灌，让主 Agent 先走大纲子代理。
         if (action.kind === 'finalize' && !request.readContext().turn) {
           throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_AGENT_PROTOCOL_INVALID', 'agent_loop', '当前没有可执行的大纲轮次，不能 finalize；请先派工 outline-architect 创建或继续大纲', false));
         }
@@ -1368,13 +1174,11 @@ export class ContinuationAgentTurnPlanner_ACU {
         return { action, attempts: attempt + 1, usage: callUsage };
       } catch (error) {
         lastReason = compactAgentProtocolError_ACU(error);
-        // 被拒绝的原文也要留在会话里：模型必须看到自己上一次到底写了什么才能真正修正。
         session.record([
           { kind: 'agent', text: rawText || '(空输出)', digest: '输出被协议层拒绝', turnKey: session.turnKey },
           { kind: 'tool', text: renderMainProtocolRejection_ACU(lastReason, request.readContext(), allowDelegate), digest: `协议拒绝：${lastReason}`, turnKey: session.turnKey },
         ]);
         await session.flush();
-        // 会话流必须展示模型原文片段：解析被拒不等于模型没输出，用户要能看到它实际返回了什么。
         logAgentSession_ACU({ kind: 'protocol_retry', title: `迭代 ${iteration} · 输出被拒绝`, detail: `${lastReason}\n模型返回片段：${rawText.slice(0, 300) || '(空)'}`, ok: false });
       }
     }
@@ -1382,9 +1186,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     failLoop_ACU('CONTINUATION_AGENT_PROTOCOL_INVALID', `主 Agent 连续 ${retries + 1} 次返回不符合协议：${lastReason}`, { lastReason });
   }
 
-  /**
-   * 主 Agent 骨架与运行时快照共用同一套占位符解析，避免两边目录/预算各算各的。
-   */
   private buildMainPromptResolvers_ACU(
     request: ContinuationAgentTurnPlanRequest_ACU,
     context: AgentResolveContext_ACU,
@@ -1397,13 +1198,11 @@ export class ContinuationAgentTurnPlanner_ACU {
   ) {
     return {
       $HISTORY_ANCHOR: () => HISTORY_SENTINEL_ACU,
-      // 三层正文注入（轮内稳定段）：事件概览（召回行升级纪要全文）、尾部全文楼层、纯楼层索引。
       $STORY_OVERVIEW: () => renderAgentStoryOverview_ACU({ tableData: context.tableData, recallCodes: context.recallCodes }),
       $STORY_TAIL: () => renderAgentStoryTail_ACU(context),
       $STORY_CATALOG: () => renderAgentStoryCatalog_ACU(context),
       $OUTLINE_STATE: () => renderAgentOutlineState_ACU(context),
       $WORLDBOOK_CATALOG: () => renderAgentWorldbookCatalog_ACU(context.worldbook ?? buildEmptyAgentWorldbookSnapshot_ACU(false)),
-      // 本轮语境命中的世界书条目：常开条目全列 + 关键词命中（扫描本轮目标/未结算正文/尾楼/初始要求）。
       $WORLDBOOK_HITS: () => renderAgentWorldbookHits_ACU(context.worldbook ?? buildEmptyAgentWorldbookSnapshot_ACU(false), buildAgentWorldbookScanText_ACU(context)),
       $HISTORY_UNSETTLED: () => renderAgentUnsettledHistory_ACU(context),
       $USER_INTENT: () => context.originInstruction || '（用户未提供初始要求）',
@@ -1425,8 +1224,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         grantedTokens: toolUsage.gateState.grantedTokens,
         maxReadTokens: resolveAgentReadBudget_ACU(gateConfig).effectiveMaxReadTokens,
       }, lifecycle),
-      // 以下占位符默认提示词已不再使用（正文全文改目录、大纲改状态行、结果改走会话消息、
-      // 约束改 read 按需调阅）；保留解析以兼容旧的自定义提示词。
       $STORY_TEXT: () => renderAgentStoryText_ACU(context),
       $OUTLINE_WINDOW: () => renderAgentOutlineWindow_ACU(context),
       $ACTIVE_CONSTRAINTS: () => renderAgentConstraints_ACU(context.moduleSnapshot),
@@ -1434,10 +1231,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     };
   }
 
-  /**
-   * 渲染主 Agent 的提示词消息序列（历史锚点仍是哨兵，尚未拼入会话历史）。
-   * 每次迭代的实际请求与运行开始时的上下文开销测量共用此路径，保证量到的就是发出去的。
-   */
   private async renderMainPrompt_ACU(
     request: ContinuationAgentTurnPlanRequest_ACU,
     context: AgentResolveContext_ACU,
@@ -1456,10 +1249,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     return rendered.messages;
   }
 
-  /**
-   * 把当前目录与预算渲染成一条运行时快照。内容相对上一条快照未变则不追加，
-   * 保证会话只在尾部增长，已发出的前缀字节级不变。
-   */
   private async ensureRuntimeSnapshot_ACU(
     request: ContinuationAgentTurnPlanRequest_ACU,
     session: AgentConversationHandle_ACU,
@@ -1483,14 +1272,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     await session.flush();
   }
 
-  /**
-   * 执行一个 read/search 工具并发批次。
-   *
-   * 流程：批内去重与已放行地址拆分（重复项返回一行提示、不重注内容、不计门禁账）→
-   * 解析全部新材料 → 整批过门禁 → 放行则逐条作为带 readKey 的工具消息落会话
-   * （之后重读同址时，旧消息由渲染层按 readKey 投影成过期占位），打回则回灌结构化拒绝报告。
-   * 任何一步都不中断循环——工具问题让模型看着报告自己纠正。
-   */
   private async runToolBatch_ACU(
     calls: readonly AgentToolCall_ACU[],
     session: AgentConversationHandle_ACU,
@@ -1527,7 +1308,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         }
         continue;
       }
-      // search 指纹含全部参数：同参重搜必然同结果（资料修订节点会整体清空放行集合）。
       const key = `search|${call.isRegex ? 're' : 'kw'}|${[...call.scope].sort().join('+')}|${call.maxResults}|${call.query}`;
       if (seenInBatch.has(key)) continue;
       seenInBatch.add(key);
@@ -1571,10 +1351,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     await session.flush();
   }
 
-  /**
-   * 固定工作流的结构前置阶段：程序先维护总纲，再确保存在可执行的阶段大纲。
-   * 主 Agent 只负责给出 open_round 的焦点，不再直接派工 arc/outline 角色。
-   */
   private async prepareFixedWorkflowStructure_ACU(
     action: AgentOpenRoundAction_ACU,
     request: ContinuationAgentTurnPlanRequest_ACU,
@@ -1659,8 +1435,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     apiDependencies?: ContinuationApiPresetDependencies_ACU,
   ): Promise<ContinuationWorkflowResult_ACU> {
     await this.prepareFixedWorkflowStructure_ACU(action, request, context, budget, chat, apiDependencies);
-    // 工作流可能持续数分钟。原地编辑或 swipe 末楼不会改变楼层引用，租约也看不见；
-    // 记下每楼的引用、swipe 与正文，落盘前复核，变了就按 STALE 拒绝，不把旧结算挂到新内容上。
     const chatAnchor = chat.map(message => ({ message, swipeId: message?.swipe_id, mes: message?.mes }));
     const assertChatUnchangedForWorkflow_ACU = (): void => {
       if (chat.length !== chatAnchor.length || chatAnchor.some((anchor, index) => (
@@ -1688,7 +1462,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       usedFieldWrites: result.usedFieldWrites,
     });
     const incomingWaterline = context.moduleSnapshot.settledThroughIndex;
-    // 年代学证据门与派工结算路径同式：只允许引用 AI 正文楼层。
     const aiEvidenceIndexes = new Set<number>();
     chat.forEach((message, index) => { if (isAiFloor_ACU(message)) aiEvidenceIndexes.add(index); });
     const workflow = await runContinuationAgentWorkflow_ACU({
@@ -1705,9 +1478,7 @@ export class ContinuationAgentTurnPlanner_ACU {
       settledIndex: Math.max(0, chat.length - 1),
       completedStageNumbers: context.execution.task.stages.filter(stage => stage.status === 'completed').map(stage => stage.stageNumber),
       allowedEvidenceIndexes: aiEvidenceIndexes,
-      // 工作流内已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
       readCommittedSnapshot: () => readAgentModuleSnapshot_ACU(chat),
-      // 派工前把本地契约结算的资料先落帧（水位与挂账不变）；落盘前同样复核楼层与租约。
       syncSnapshot: async snapshot => {
         assertChatUnchangedForWorkflow_ACU();
         const syncProbe = request.createInternalRequestIdentity(0);
@@ -1717,7 +1488,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         context.moduleSnapshot = snapshot;
         await this.persistSnapshot_ACU(chat, snapshot);
       },
-      // 窗口外仍有未处理正文、或已登记追溯边界时，不得推进连续结算水位。
       canAdvanceSettlement: unsettledSelection.hiddenCount === 0 && !context.moduleSnapshot.settlementBoundary,
       runAgent: async call => {
         if (call.billing === 'opening') {
@@ -1734,14 +1504,12 @@ export class ContinuationAgentTurnPlanner_ACU {
           delegation: { agentName: call.agentName, prompt: call.prompt, reads: [] },
           targetModules: call.targetModules,
           settings: request.settings,
-          // 工作流此刻的资料（含本轮结算）：策划与补足不能按结算前的旧账本工作。
           resolveContext: call.snapshot ? { ...context, moduleSnapshot: call.snapshot } : context,
           budget: call.billing === 'repair' ? { ...budget, maxExtraReads: repairReads } : budget,
           preset,
           createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
           isCurrent: identity => request.isInternalRequestCurrent(identity),
           signal: request.signal,
-          // 固定工作流内的可写子代理同样经受控端口逐栏即时保存。
           writeSql: async write => commitAgentModuleFieldWrites_ACU({
             chat, targetIndex: chat.length - 1, sql: write.sql, role: write.role,
             resolvePage: write.resolvePage, isCurrent: write.isCurrent, revisionWindow: write.revisionWindow,
@@ -1786,9 +1554,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         return review.output;
       },
     });
-    // 与派工结算路径同强度：水位推进后刷新前缀指纹，否则写盘被指纹门拒绝；
-    // 落盘前复核租约，在途停止时楼层扩展字段绝不能照常写入。
-    // 先复核楼层与正文未变，再刷新前缀指纹：此时按当前聊天算出的指纹就是工作流开始时的值，不会把在途编辑「洗白」。
     assertChatUnchangedForWorkflow_ACU();
     let nextSnapshot = workflow.snapshot;
     if (nextSnapshot.settledThroughIndex !== incomingWaterline) {
@@ -1803,18 +1568,10 @@ export class ContinuationAgentTurnPlanner_ACU {
     return { ...workflow, snapshot: nextSnapshot };
   }
 
-  /**
-   * 渲染未结算楼层区间。只报区间不带正文：未结算正文默认没有注入骨架（尾部全文楼层除外），
-   * 主 Agent 要看必须自己 read $HISTORY_UNSETTLED。
-   */
   private renderUnsettledRange_ACU(context: AgentResolveContext_ACU): string {
     return renderUnsettledRangeText_ACU(context.chat, context.settledThroughIndex, resolveAgentUnsettledStoryWindow_ACU(context));
   }
 
-  /**
-   * 渲染总纲状态证据。只报「有没有、进度登记齐不齐」，总纲正文由 $STORY_ARC 按需调阅——
-   * 状态段每轮都发，把整份总纲塞进来是纯浪费。
-   */
   private renderStoryArcState_ACU(context: AgentResolveContext_ACU): string {
     if (!hasActiveStoryArc_ACU(context.moduleSnapshot)) {
       return '故事总纲：尚未建立。可 delegate arc-architect 建立全书方向与卷台阶，再单独 delegate outline-architect 准备阶段大纲；也可用 open_round 固定工作流准备。';
@@ -1840,25 +1597,16 @@ export class ContinuationAgentTurnPlanner_ACU {
       }
       result.push({ ...message });
     }
-    // 提示词被用户删掉锚点段时历史无处可插，此时把历史接在最前面而不是静默丢弃。
     if (!inserted && history.length) return [...history.map(item => ({ ...item })), ...result];
     return result;
   }
 
-  /**
-   * 开场检索的触发条件：功能开启、任务尚无任何阶段（第一次规划）、资料库没有活跃条目，
-   * 且不是中断恢复（恢复运行的证据已在会话里，重跑只会白烧一次）。
-   */
   private shouldRunOpeningResearch_ACU(request: ContinuationAgentTurnPlanRequest_ACU, context: AgentResolveContext_ACU, resumed: boolean): boolean {
     if (!request.settings.webResearch.enabled || resumed) return false;
     if (context.execution.task.stages.length > 0) return false;
     return !context.moduleSnapshot.webRefs.some(entry => !entry.retired);
   }
 
-  /**
-   * 受控地跑一次 web-researcher 并把结果写进资料快照。与普通派工的区别：不占派工额度、
-   * 不受波次并发限制、失败不抛——开场检索是锦上添花，网络不通不该让整轮规划失败。
-   */
   private async runOpeningResearch_ACU(
     request: ContinuationAgentTurnPlanRequest_ACU,
     context: AgentResolveContext_ACU,
@@ -1891,14 +1639,10 @@ export class ContinuationAgentTurnPlanner_ACU {
       assertChatUnchanged_ACU();
       const settled = await this.settleResearcherResult_ACU(result, snapshot);
       if (settled.snapshot !== snapshot) {
-        // 落盘守卫与 runParallelDelegations 的信封写同强度：子代理在途期间用户可能已停止任务
-        // （signal abort / 租约作废），此时楼层扩展字段绝不能照常写入末楼。
         const leaseProbe = request.createInternalRequestIdentity(0);
         if (request.signal?.aborted || !request.isInternalRequestCurrent(leaseProbe)) {
           throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '开场百科检索完成时租约已失效', false));
         }
-        // 先提交快照，再改内存投影、记成功 outcome；写盘失败时 catch 只能记录失败，
-        // 不能让 ledger 声称正文/百科结果已经与快照一起提交。
         await this.persistSnapshot_ACU(chat, settled.snapshot);
         context.moduleSnapshot = settled.snapshot;
       }
@@ -1919,10 +1663,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     }
   }
 
-  /**
-   * 把 web-researcher 的输出落到快照：pageRef 已由子代理运行时回填，这里只做事务校验与修订号并发校验。
-   * 不推进结算水位。
-   */
   private async settleResearcherResult_ACU(result: AgentSubagentRunResult_ACU, snapshot: AgentModuleSnapshot_ACU): Promise<{ snapshot: AgentModuleSnapshot_ACU; outcome: AgentDelegationOutcome_ACU }> {
     const researcher = result.researcher;
     if (!researcher) {
@@ -1976,7 +1716,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     const outlineDelegations = action.delegations.filter(item => item.agentName === AGENT_OUTLINE_AGENT_NAME_ACU);
     const normalDelegations = action.delegations.filter(item => item.agentName !== AGENT_OUTLINE_AGENT_NAME_ACU);
     let usedOutlineMaintenanceReserve = false;
-    // 未通过预算/波次校验的派工立即记失败条目：这些拒绝是即时判定，没有 running 阶段。
     const rejectImmediately = (agentName: string, reason: string): void => {
       ledger.outcomes.push({ agentName, ok: false, summary: '', detail: '', rejectedReason: reason });
       logAgentSession_ACU({
@@ -1988,7 +1727,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       });
     };
 
-    // 总纲写入与阶段重规划有数据依赖，不能在同一波并发修改。
     for (const delegation of outlineDelegations) {
       if (action.delegations.length !== 1) {
         rejectImmediately(delegation.agentName, '阶段大纲必须单独委派；先完成总纲或资料维护，收到回执后再重规划。');
@@ -2032,7 +1770,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         rejectImmediately(delegation.agentName, '该角色由固定工作流调用，主 Agent 不能 delegate。请输出 open_round。本次未消耗派工额度。');
         continue;
       }
-      // 总纲直接派工保留惯性门禁：无结构事件的重复维护拒绝，不消耗额度（e35f758d 只开了入口，门禁仍有效）。
       if (delegation.agentName === 'arc-architect') {
         const gate = evaluateArcArchitectDispatch_ACU(context, delegation.prompt);
         if (!gate.allowed) {
@@ -2064,7 +1801,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       accepted.push(delegation);
     }
 
-    // 派工发出即记 running 条目，结果回来后原地更新——用户能实时看到哪些子代理在跑。
     const runningEntries = new Map<AgentDelegation_ACU, number>();
     for (const delegation of accepted) {
       runningEntries.set(delegation, logAgentSession_ACU({ kind: 'delegation', agentName: delegation.agentName, title: `${delegation.agentName} 执行中`, detail: delegation.prompt, status: 'running' }));
@@ -2083,7 +1819,6 @@ export class ContinuationAgentTurnPlanner_ACU {
 
     const settled = await Promise.all(accepted.map(async (delegation): Promise<{ delegation: AgentDelegation_ACU; result: AgentSubagentRunResult_ACU | null; error: unknown }> => {
       try {
-        // 每个子代理按自己的渠道角色解析；渠道解析失败会成为该派工的拒绝结果回喂给主 Agent。
         const definition = findAgentSubagentDefinition_ACU(delegation.agentName);
         const delegationPreset = this.dependencies.resolveApiPreset(request.settings, definition?.promptKey ?? 'main', 'agent_delegate', apiDependencies);
         const result = await this.dependencies.subagentRuntime.run({
@@ -2092,11 +1827,9 @@ export class ContinuationAgentTurnPlanner_ACU {
           resolveContext: context,
           budget,
           preset: delegationPreset,
-          // attemptId 必须原样保留：轮次一致性校验按它比对，改写会让所有子代理请求被判失效。
           createIdentity: (_agentName, attempt) => ({ ...request.createInternalRequestIdentity(attempt), source: 'agent_subagent' }),
           isCurrent: identity => request.isInternalRequestCurrent(identity),
           signal: request.signal,
-          // 按需单独派工的可写子代理同样经受控端口逐栏即时保存。
           writeSql: async write => commitAgentModuleFieldWrites_ACU({
             chat, targetIndex: chat.length - 1, sql: write.sql, role: write.role,
             resolvePage: write.resolvePage, isCurrent: write.isCurrent, revisionWindow: write.revisionWindow,
@@ -2110,8 +1843,6 @@ export class ContinuationAgentTurnPlanner_ACU {
     }));
     assertChatUnchanged_ACU();
 
-    // 任一子代理判定任务已失效（停止、换轮、聊天变化），整批作废：先给每个派工落一条未采用记录，
-    // 再按失效终止，不把它当成普通失败回喂、也不结算同批其它结果（上游 37948da1）。
     const stale = settled.find(item => item.error instanceof ContinuationValidationError_ACU
       && item.error.error.code === 'CONTINUATION_INTERNAL_REQUEST_STALE');
     if (stale) {
@@ -2122,9 +1853,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       throw stale.error;
     }
 
-    // 同批里有逐栏即时保存的派工时，帧上已经是本批全部 write_sql 的结果：先读一次作为结算基线，
-    // 契约派工的 delta 再叠在它上面。逐条结算时各自重读帧、整份替换，会把先结算的契约条目顶掉
-    // （或让后结算的契约撞上被帧推进的修订号），结果取决于派工排列顺序。
     const batchUsedFieldWrites = settled.some(item => item.result?.usedFieldWrites);
     let nextSnapshot = batchUsedFieldWrites ? readAgentModuleSnapshot_ACU(chat) : snapshot;
     let snapshotChanged = batchUsedFieldWrites;
@@ -2139,14 +1867,10 @@ export class ContinuationAgentTurnPlanner_ACU {
       const result = item.result;
       if (result.maintainer) {
         try {
-          // 已即时保存的栏目在批前读过的帧基线里，不再走旧最终写集覆盖。
-          // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
           assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: continuationWorkflowContractTouched_ACU(result.maintainer.delta), researcherTouched: false });
           const committed = result.usedFieldWrites ? nextSnapshot : null;
           const delta = mergeAgentDeltaRevisions_ACU(result.maintainer.delta, result.readRevisions);
           const applied = committed ?? (await applyAgentModuleDeltaViaSql_ACU(nextSnapshot, delta, result.writes, chat.length - 1, [], aiEvidenceIndexes)).snapshot;
-          // T9 部分完成口径：子代理返回 ok:true + partial + unresolvedIssues 时，
-          // 容错提交成功只代表合法条目已入库，被拒条目必须挂账 pendingFixes。
           const manualIssues = (result.unresolvedIssues ?? []).filter(issue => result.writes.includes(issue.module));
           let working = applied;
           if (manualIssues.length) {
@@ -2155,17 +1879,11 @@ export class ContinuationAgentTurnPlanner_ACU {
             const manualRawStart = manualStarts.length ? Math.min(...manualStarts) : Math.max(0, working.settledThroughIndex + 1);
             working = recordWorkflowIssues_ACU(working, manualIssues, result.agentName, Math.min(manualRawStart, manualEnd), manualEnd, result.acceptedKeys);
           }
-          // 未清偿（本派工写集仍有 pending）不得推水位：推水位会让同一缺口被视为已处理、
-          // 后续不再补足。只有完成态且本写集无 pending 才推进到当轮末楼。
           const manualPending = working.pendingFixes.some(item => result.writes.includes(item.module));
           const manualCompletion = result.completion;
           const manualComplete = manualCompletion === 'complete_changed' || manualCompletion === 'complete_no_change';
-          // 兼容派工也只记录实际窗口；旧正文未处理时保留连续结算水位（移植上游 5f8afe3a）。
           const selection = resolveAgentUnsettledStoryWindow_ACU(context);
           const settledTarget = chat.length - 1;
-          // 结算派工成功交付契约即推进水位到当轮末楼：空 delta（这段楼层没有新增伏笔/信息差）
-          // 同样代表已被处理过，不推水位会让同一区间每轮重复要求结算、白烧派工。
-          // （completion 缺省的旧结果沿用该口径；partial/failed 或仍有 pending 时不推。）
           if (!manualPending && (manualComplete || manualCompletion === undefined) && selection.floors.length) {
             const previous = context.moduleSnapshot.materialCompletion;
             const mergePrevious = previous && (previous.state === 'complete_changed' || previous.state === 'complete_no_change')
@@ -2212,8 +1930,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       }
       if (result.arc) {
         try {
-          // 已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
-          // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
           assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: continuationWorkflowContractTouched_ACU(result.arc.delta), researcherTouched: false });
           const committed = result.usedFieldWrites ? nextSnapshot : null;
           const delta = mergeAgentDeltaRevisions_ACU(result.arc.delta, result.readRevisions);
@@ -2221,9 +1937,6 @@ export class ContinuationAgentTurnPlanner_ACU {
             .filter(stage => stage.status === 'completed')
             .map(stage => stage.stageNumber);
           const applied = committed ?? (await applyAgentModuleDeltaViaSql_ACU(nextSnapshot, delta, result.writes, chat.length - 1, completedStageNumbers)).snapshot;
-          // 与维护分支同口径：被拒条目挂账 pendingFixes，避免合法条目入库即丢失缺口。
-          // 与结算分支的区别：只换快照，不推进 settledThroughIndex。
-          // 立总纲不等于把未结算正文结算掉，推水位会让伏笔账本永久落后于剧情。
           const arcIssues = (result.unresolvedIssues ?? []).filter(issue => result.writes.includes(issue.module));
           let working = applied;
           if (arcIssues.length) {
@@ -2271,9 +1984,6 @@ export class ContinuationAgentTurnPlanner_ACU {
         continue;
       }
       if (result.researcher) {
-        // 与总纲分支同理：只换快照，不推进结算水位——百科条目不是正文事实。
-        // 已即时保存的栏目从帧重读，不再走旧最终写集覆盖。
-        // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
         assertFieldWriteSettleable_ACU({ agentName: result.agentName, usedFieldWrites: result.usedFieldWrites, contractTouched: false, researcherTouched: result.researcher.items.length > 0 || (result.researcher.patches?.length ?? 0) > 0 });
         const settled = result.usedFieldWrites
           ? { snapshot: nextSnapshot, outcome: { agentName: result.agentName, ok: true, summary: result.researcher.summary || '百科资料库已逐栏保存', detail: `百科资料库已逐栏即时保存${result.expandedReads.length ? `；补充读取：${result.expandedReads.join('、')}` : ''}`, rejectedReason: '' } }
@@ -2291,9 +2001,6 @@ export class ContinuationAgentTurnPlanner_ACU {
 
     if (snapshotChanged) {
       assertChatUnchanged_ACU();
-      // 落盘守卫与信封写同强度：子代理在途期间用户可能已停止任务（signal abort / 租约作废），
-      // 此时楼层扩展字段绝不能照常写入——信封写有 withLease + assertLeaseCurrent，
-      // 而 agent-module-store 的写只校验目标楼层存在，守卫必须在这一层补上。
       const leaseProbe = request.createInternalRequestIdentity(0);
       if (request.signal?.aborted || !request.isInternalRequestCurrent(leaseProbe)) {
         throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'agent_loop', '资料快照落盘前租约已失效', false));
@@ -2311,10 +2018,6 @@ export class ContinuationAgentTurnPlanner_ACU {
       throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_AGENT_SNAPSHOT_INVALID', 'agent_persist', '当前聊天没有可承载资料快照的楼层', false));
     }
     const landedFloor = await this.dependencies.writeModuleSnapshot(chat, targetIndex, snapshot);
-    // 快照跟着楼层走：该楼被删除、重新生成或 swipe 时资料会随之回退。写到哪一楼必须让用户看得见，
-    // 否则“资料突然清零”只能靠猜。承载楼是「≤ targetIndex 的最近 AI 楼」——TT 2.3.0 的工具楼/隐藏楼尾
-    // 时它不是末楼，报 targetIndex 会把排障指到一栋根本不承载资料的楼上；null = 本次没有写入
-    // （资料与折叠结果语义相同，或整条聊天没有可承载的 AI 楼层）。
     const landed = typeof landedFloor === 'number' ? landedFloor : null;
     const active = (list: ReadonlyArray<{ retired: boolean }>) => list.filter(item => !item.retired).length;
     logAgentSession_ACU({

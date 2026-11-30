@@ -1,14 +1,3 @@
-// service/ai/direct-send.ts — 自定义 API 的两种发送方式
-//
-// 经酒馆转接发送（默认）：请求体按 TT 自定义连接的契约交给 /api/backends/chat-completions/generate，
-// 由酒馆后端按接口协议改写并转发。
-// 数据库直接发送：插件在浏览器里直接请求预设端点，按接口协议自己组装上游请求体，
-// 非流式回复归一成 OpenAI 形态，流式回复原样交给既有 SSE 解析（各协议的增量事件已识别）。
-// 改写口径对照 TT dev 的自定义连接（payload/custom.rs 及各协议 builder）：
-// 附加主体参数在协议转换后浅合并、排除主体参数最后删除；Gemini 关闭安全过滤。
-// 与转接的有意差别：开头连续的 system 进协议的系统提示字段（TT 自定义连接默认把 system 当 user 发），
-// 中部 system 按 user 发；不做提示词后处理，消息按原顺序发出。
-// 直接发送不带宿主请求头（CSRF 令牌只给酒馆后端），也不带 Cookie。
 
 import { parse as parseYaml_ACU } from 'yaml';
 import { getHostRequestHeaders_ACU } from '../../data/gateways/ai-gateway';
@@ -17,7 +6,6 @@ const TAVERN_GENERATE_URL_ACU = '/api/backends/chat-completions/generate';
 const ANTHROPIC_VERSION_ACU = '2023-06-01';
 const GEMINI_API_VERSION_ACU = 'v1beta';
 
-/** 走直接发送的请求体登记表：请求体对象本身不带任何额外字段，转接时逐字不变。 */
 const directSendBodies_ACU = new WeakSet<object>();
 
 export function markDirectSendBody_ACU(body: object): void {
@@ -91,11 +79,10 @@ function parseExcludeKeys_ACU(raw: unknown): string[] {
     const parsed = parseYaml_ACU(text);
     if (Array.isArray(parsed)) return parsed.map(key => String(key).trim()).filter(Boolean);
     if (isRecord_ACU(parsed)) return Object.keys(parsed);
-  } catch { /* 按逗号分隔兜底 */ }
+  } catch {  }
   return text.split(/[,\n]/).map(key => key.replace(/^-\s*/, '').trim()).filter(Boolean);
 }
 
-/** 附加请求标头逐行 `Name: Value`；后写的同名标头覆盖先写的（用户行在密钥行之后）。 */
 function parseHeaderLines_ACU(raw: unknown): Array<[string, string]> {
   const text = typeof raw === 'string' ? raw : '';
   const headers: Array<[string, string]> = [];
@@ -108,7 +95,6 @@ function parseHeaderLines_ACU(raw: unknown): Array<[string, string]> {
   return headers;
 }
 
-/** 开头连续的 system 拆出来；其余消息里的 system 按 user 发。 */
 function splitLeadingSystem_ACU(messages: AnyRecord_ACU[]): { system: string[]; rest: AnyRecord_ACU[] } {
   const system: string[] = [];
   let index = 0;
@@ -200,7 +186,6 @@ function buildClaude_ACU(bridge: AnyRecord_ACU): AnyRecord_ACU {
     stream: bridge.stream === true,
     messages: messages.length ? messages : [{ role: 'user', content: [{ type: 'text', text: '' }] }],
   };
-  // 与 TT 同口径：采样参数只在偏离默认值 1 时发送（新 Claude 模型拒收 temperature 与 top_p 同时出现）。
   if (typeof bridge.temperature === 'number' && bridge.temperature !== 1) body.temperature = bridge.temperature;
   if (typeof bridge.top_p === 'number' && bridge.top_p !== 1) body.top_p = bridge.top_p;
   if (system.length) body.system = system.map(text => ({ type: 'text', text }));
@@ -259,7 +244,6 @@ function buildGeminiGenerateContent_ACU(bridge: AnyRecord_ACU): AnyRecord_ACU {
   if (bridge.max_tokens !== undefined && bridge.max_tokens !== null) generationConfig.maxOutputTokens = bridge.max_tokens;
   if (bridge.temperature !== undefined && bridge.temperature !== null) generationConfig.temperature = bridge.temperature;
   if (bridge.top_p !== undefined && bridge.top_p !== null) generationConfig.topP = bridge.top_p;
-  // Gemini 3 起用 thinkingLevel；2.x 只认 thinkingBudget，不猜预算，交给模型默认。
   const major = geminiMajorVersion_ACU(String(bridge.model || ''));
   if (typeof bridge.reasoning_effort === 'string' && (major === null || major >= 3)) {
     generationConfig.thinkingConfig = { thinkingLevel: bridge.reasoning_effort, includeThoughts: false };
@@ -290,7 +274,6 @@ export interface DirectProviderRequest_ACU {
   stream: boolean;
 }
 
-/** 由 TT 契约请求体（buildCustomApiRequestBody_ACU 的产物）组装直接发送的上游请求。 */
 export function buildDirectProviderRequest_ACU(bridge: AnyRecord_ACU): DirectProviderRequest_ACU {
   const base = String(bridge.reverse_proxy || '').trim();
   if (!base) throw new Error('数据库直接发送需要填写端点地址。');
@@ -337,7 +320,6 @@ export function buildDirectProviderRequest_ACU(bridge: AnyRecord_ACU): DirectPro
     headers.push(['x-goog-api-key', apiKey]);
   }
   headers.push(...parseHeaderLines_ACU(bridge.custom_include_headers));
-  // 同名标头（不分大小写）后写的覆盖先写的，不叠加成逗号拼接的多值。
   const deduped = new Map<string, [string, string]>();
   for (const header of headers) {
     deduped.delete(header[0].toLowerCase());
@@ -346,7 +328,6 @@ export function buildDirectProviderRequest_ACU(bridge: AnyRecord_ACU): DirectPro
   return { url, headers: [...deduped.values()], body, format, stream };
 }
 
-/** 「加载模型」的直接发送请求：与生成请求同一鉴权口径（Claude x-api-key、Gemini x-goog-api-key 并带 Bearer，同 TT）。 */
 export function buildDirectModelListRequest_ACU(apiUrl: string, apiKey: string, format: unknown, extraHeaders = ''): { url: string; headers: Array<[string, string]> } {
   const kind = directFormat_ACU(format);
   const url = kind === 'gemini_interactions' || kind === 'gemini_generate_content'
@@ -363,10 +344,9 @@ export function buildDirectModelListRequest_ACU(apiUrl: string, apiKey: string, 
   return { url, headers };
 }
 
-/** 直接发送连不上时给用户的统一说明（生成与加载模型共用）。 */
 export function directUnreachableHint_ACU(url: string, reason: string): string {
   let host = url;
-  try { host = new URL(url).host; } catch { /* 保留原地址 */ }
+  try { host = new URL(url).host; } catch {  }
   return `数据库直接发送连不上 ${host}：${reason || '网络错误'}。多半是该服务商不允许网页直接访问（跨域），可在 API 预设里改回「经酒馆转接发送」。`;
 }
 
@@ -381,7 +361,6 @@ function toolCall_ACU(id: unknown, name: unknown, args: unknown): AnyRecord_ACU 
   return { id: typeof id === 'string' ? id : undefined, type: 'function', function: { name: String(name || ''), arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) } };
 }
 
-/** 各协议的非流式回复归一到 OpenAI Chat Completion 形态（正文、原生工具调用、用量）。 */
 export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFormat_ACU): unknown {
   if (format === 'openai_compat' || !isRecord_ACU(data) || Array.isArray(data.choices)) return data;
   let content = '';
@@ -426,21 +405,16 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
   return { choices: [{ index: 0, message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }], ...(usage ? { usage } : {}) };
 }
 
-/** 直接发送的连接层失败（多为服务商不允许网页跨域访问）：保留 TypeError 以沿用网络错误的重试判定。 */
 function directNetworkError_ACU(error: unknown, url: string): unknown {
   if (!(error instanceof TypeError)) return error;
   return new TypeError(directUnreachableHint_ACU(url, error.message));
 }
 
-/**
- * 自定义 API 统一发送口：按请求体登记的发送方式走酒馆转接或直接发送。
- * 直接发送的非流式成功回复归一成 OpenAI 形态 JSON；流式与失败回复原样返回（失败体由调用方脱敏展示）。
- */
 export async function sendChatCompletionBody_ACU(body: unknown, signal?: AbortSignal | null): Promise<Response> {
   if (!isDirectSendBody_ACU(body)) {
     return fetch(TAVERN_GENERATE_URL_ACU, {
       method: 'POST',
-      redirect: 'error', // 307/308 会把 POST 原样重放到重定向目标：SSRF 守卫只校发起前 URL，禁止重定向
+      redirect: 'error',
       headers: { ...getHostRequestHeaders_ACU(), 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: signal || undefined,

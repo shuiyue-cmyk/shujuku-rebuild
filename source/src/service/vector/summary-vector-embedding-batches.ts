@@ -27,7 +27,6 @@ export interface EmbeddingBatchStats_ACU {
     totalRows: number;
     totalChunks: number;
     maxInputChars: number;
-    /** 单行即超字符预算的批次数（这类批次只能单独发送，上游可能拒绝或截断）。 */
     overBudgetBatchCount: number;
     elapsedMs: number;
 }

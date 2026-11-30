@@ -34,11 +34,6 @@ export function getStableMessageIdentity_ACU(message: unknown): { messageId?: st
   return { ...(messageId === undefined ? {} : { messageId }), messageFingerprint: messageFingerprintText_ACU(message) };
 }
 
-/**
- * 一次调和内的逐楼身份条目。指纹按需计算并就地缓存：
- * 完成记录带 messageId 且与本楼相等时，判定已经成立，指纹一个字节都不必算。
- * 身份表是单次调和的局部量，不跨调用复用，因此不存在陈旧值问题。
- */
 interface FloorIdentity_ACU {
   message: unknown;
   messageId: string | number | undefined;
@@ -88,25 +83,17 @@ function completionSurvives_ACU(
   return false;
 }
 
-/**
- * 按聊天实际楼层重算阶段硬游标。
- * 新写入的完成记录带稳定 message identity；旧记录没有 identity 时才回退到旧下标兼容。
- */
 export function reconcileTaskCursorFromChat_ACU(task: ContinuationTask_ACU, chatLength: number, chat?: readonly unknown[]): ContinuationTask_ACU {
   const effectiveLength = Array.isArray(chat) ? chat.length : chatLength;
   if (!Number.isInteger(effectiveLength) || effectiveLength < 0) return task;
-  // 阶段交接随新阶段一起保存选择；恢复时只采用仍有聊天依据的最新选择。
   const selection = [...(task.progressSelections ?? [])].reverse().find(item => item.messageIndex < effectiveLength);
   const selectedStageId = selection?.stageId ?? null;
-  // 各阶段校准基线：退到依据楼层之前时不再采用。
   const adjustmentByStage = new Map<string, { completedTurns: number; timelineOffset: number }>();
   for (const stage of task.stages) {
     const adjustment = [...(stage.progressAdjustments ?? [])].reverse().find(item => item.messageIndex < effectiveLength);
     if (adjustment) adjustmentByStage.set(stage.stageId, { completedTurns: adjustment.completedTurns, timelineOffset: adjustment.timelineOffset });
   }
   const completions = task.timeline.filter(entry => entry.kind === 'turn_completed' && entry.stageId);
-  // 逐楼身份只建一次：旧实现是「每条完成记录从 0 楼扫全聊天、每楼每条都重算整段 mes 指纹」，
-  // 成本 O(完成数×楼层)。这里预计算一遍身份表（O(楼层)），指纹按需算、messageId 命中即短路。
   const identities = chat ? buildFloorIdentities_ACU(chat) : [];
   const survivingByStage = new Map<string, number>();
   const hasAnchorByStage = new Map<string, boolean>();
@@ -116,17 +103,14 @@ export function reconcileTaskCursorFromChat_ACU(task: ContinuationTask_ACU, chat
     const surviving = survivingByStage.get(stageId) ?? 0;
     survivingByStage.set(stageId, surviving + (completionSurvives_ACU(entry, chat, effectiveLength, identities, new Set()) ? 1 : 0));
   }
-  // 从前往后扫：一旦某阶段因楼层消失而未完成，其后没有任何存活完成的阶段应废弃。
   let firstOpenIndex = -1;
   let changed = false;
   const stages = task.stages.map((stage, index) => {
     const revision = stage.revisions.find(item => item.revision === stage.activeRevision) ?? null;
     const totalTurns = revision?.outline.totalTurns ?? 0;
-    // 大纲重规划保护已完成前缀，校准基线在后续修订中仍然有效。
     const adjustment = adjustmentByStage.get(stage.stageId);
     const stageCompletions = task.timeline.slice(adjustment?.timelineOffset ?? 0)
       .filter(entry => entry.kind === 'turn_completed' && entry.stageId === stage.stageId);
-    // 校准是进度基线，不是伪造的宿主完成记录；基线之后仍按真实楼层恢复。
     const hasAnchor = hasAnchorByStage.get(stage.stageId) === true || adjustment !== undefined;
     if (hasAnchor) hasAnchorByStage.set(stage.stageId, true);
     if (!hasAnchor) {
@@ -182,7 +166,6 @@ export function reconcileTaskCursorFromChat_ACU(task: ContinuationTask_ACU, chat
   return { ...task, activeStageId, stages };
 }
 
-/** 把信封里的任务游标按聊天楼层对齐。 */
 export function reconcileContinuationEnvelopeCursor_ACU(envelope: ContinuationEnvelope_ACU, chatLength: number, chat?: readonly unknown[]): ContinuationEnvelope_ACU {
   const task = envelope.activeTask;
   if (!task) return envelope;
@@ -190,9 +173,6 @@ export function reconcileContinuationEnvelopeCursor_ACU(envelope: ContinuationEn
   return next === task ? envelope : { ...envelope, activeTask: next };
 }
 
-/**
- * 由已完成轮数还原节点/轮次下标。全部完成时停在最后一轮，与 advanceConfirmedTurn 终局写法一致。
- */
 export function cursorFromCompletedTurns_ACU(revision: StageRevision_ACU | null, completedTurns: number): { nodeIndex: number; turnIndex: number } {
   if (!revision || completedTurns <= 0) return { nodeIndex: 0, turnIndex: 0 };
   let remaining = completedTurns;

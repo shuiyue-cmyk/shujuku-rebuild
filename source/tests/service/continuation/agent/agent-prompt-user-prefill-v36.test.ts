@@ -1,12 +1,3 @@
-/**
- * TT 移植上游 ce867f86 的 continuation Agent 提示词 V36（user-prefill 切换批）。
- *
- * V36 = 在冻结的本地 V35 默认组上：把每组尾部 assistant 预填充段换成 user + USER_PREFILL
- * （保留 enabled/deletable/pinned 旗标）；主 Agent 文本协议段与子代理 system 段各追加
- * 「独立 read/search 同回复并发」协议。上游 native-tool V35→V36 不在移植清单。
- * 锁定语义：终审/契约 JSON 解析走 AGENT_PREFILLS_ACU 静态拼接，不受尾段形态影响；
- * T13 dispatch 补齐与 T15 排布问答段不得因 V36 回退。
- */
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_PREFILLS_ACU,
@@ -64,7 +55,6 @@ describe('V36 构建：尾段 user-prefill 切换 + 协议段并发追加', () =
       if (role === 'main') continue;
       const systemSegment = current[role].find(segment => segment.role === 'system');
       expect(systemSegment?.content.endsWith(SUBAGENT_ADDENDUM_ACU), role).toBe(true);
-      // 原正文只增不减：协议追加是尾附，不删块、不改写既有纪律。
       const oldSystem = buildV35ContinuationAgentPrompts_ACU()[role].find(segment => segment.role === 'system');
       expect(systemSegment?.content.startsWith(oldSystem!.content), role).toBe(true);
     }
@@ -112,7 +102,6 @@ describe('V35 默认谱系表（运行时计算，T5 教训：哈希实测核验
         expect(segment.role).toBe(entry.role);
         expect(hashAgentPromptContent_ACU(segment.content)).toBe(entry.hash);
         expect(segment.content.length).toBe(entry.length);
-        // 谱系条目必须指向会被 V36 改写的段，且不与 V36 当前正文重合。
         expect(current[role][entry.index].content).not.toBe(segment.content);
       }
     }

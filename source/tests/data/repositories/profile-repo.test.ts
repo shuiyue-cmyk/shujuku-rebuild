@@ -1,7 +1,3 @@
-/**
- * tests/data/repositories/profile-repo.test.ts
- * Profile 与 GlobalMeta 管理 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -58,7 +54,6 @@ beforeEach(() => {
   mockStore._clear();
 });
 
-// ═══ buildDefaultGlobalMeta_ACU ═══
 describe('buildDefaultGlobalMeta_ACU', () => {
 
   it('每次调用返回新对象', () => {
@@ -68,7 +63,6 @@ describe('buildDefaultGlobalMeta_ACU', () => {
   });
 });
 
-// ═══ loadGlobalMeta_ACU ═══
 describe('loadGlobalMeta_ACU', () => {
 
   it('存储有损坏数据时返回默认值', () => {
@@ -111,7 +105,6 @@ describe('loadGlobalMeta_ACU', () => {
   });
 });
 
-// ═══ saveGlobalMeta_ACU ═══
 describe('saveGlobalMeta_ACU', () => {
 
   it('存储抛错返回 false', () => {
@@ -127,7 +120,6 @@ describe('saveGlobalMeta_ACU', () => {
   });
 });
 
-// ═══ readProfileSettingsFromStorage_ACU ═══
 describe('readProfileSettingsFromStorage_ACU', () => {
 
   it('无效 JSON 返回 null', () => {
@@ -136,7 +128,6 @@ describe('readProfileSettingsFromStorage_ACU', () => {
   });
 });
 
-// 模板读不出来、即将被默认模板覆盖前，原始串先备份到旁路键。
 describe('backupProfileTemplateRawBeforeDegradation_ACU', () => {
   it('把原始模板串复制到 .bak 旁路键', () => {
     mockStore._store.set('acu_template_code_1', '{坏掉的模板');
@@ -150,7 +141,6 @@ describe('backupProfileTemplateRawBeforeDegradation_ACU', () => {
   });
 });
 
-// ═══ sanitizeSettingsForProfileSave_ACU ═══
 describe('sanitizeSettingsForProfileSave_ACU', () => {
   it('删除 dataIsolationHistory 和 dataIsolationEnabled', () => {
     const input = {

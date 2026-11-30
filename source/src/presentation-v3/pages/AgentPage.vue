@@ -220,11 +220,9 @@ const toast = useToastStore();
 const entries = useAgentWorldbookEntries({
   onSkillMetaChanged: agentControl.syncAgentWorldbookTakeoverAfterSkillChange,
 });
-// 「跟随当前」项显示当前活动预设名，与其它页面的 API 预设下拉同一口径
 const { apiStore, followActiveApiLabel } = useApiPresetSelectOptions();
 const apiPresetOptions = computed(() => agentControl.apiPresetOptions.value.map(option =>
   option.value === '' ? { ...option, label: followActiveApiLabel.value } : option));
-// 防呆：API 预设在别处被改过时标黄，重选决策或 Skill 任一即确认
 const { isStale: agentStale, markConfirmed: markAgentConfirmed } = useApiPresetStaleness('agent-wb-control');
 
 const favorites = useFavoriteWorldbooks({ skillifyBooks: agentControl.skillifyBooks });
@@ -262,7 +260,6 @@ const editingEnabled = computed(() =>
   && !entries.batchBusy.value,
 );
 
-// 三个计数一次遍历：条目可能上千
 const entryStats = computed(() => {
   let disabled = 0;
   let blue = 0;
@@ -317,7 +314,6 @@ async function runClearSkillMeta(): Promise<void> {
   if (await agentControl.clearSkillMeta()) await refreshAll();
 }
 
-/** 有书写入失败时如实提示（成功部分一并说明），返回 true 表示已提示。 */
 function reportBatchFailedBooks(donePart: string): boolean {
   const failed = entries.lastBatchFailedBooks.value;
   if (!failed.length) return false;
@@ -351,7 +347,7 @@ async function onCombined(): Promise<void> {
 
 async function refreshEntries(): Promise<void> {
   const names = await entries.loadEntries();
-  if (names === null) return; // 已被更新的加载取代
+  if (names === null) return;
   entryEmptyText.value = names.length === 0
     ? (agentControl.worldbookScope.value.source === 'manual' ? '尚未选择 Agent 世界书。' : '未解析到角色卡世界书。')
     : '当前 Agent 世界书范围内无可 Skill 化的条目。';

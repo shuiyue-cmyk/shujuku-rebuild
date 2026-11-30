@@ -39,30 +39,15 @@ export interface SchemaMigrationPreflightDecision_ACU {
   choices?: SchemaMigrationPlannerChoice_ACU[];
 }
 
-/**
- * 每个 schema-changed Sheet 的可持久化执行模式。
- * `migration`：生成精确的 sheet_schema_migrate operation，保留历史列值。
- * `rebase`：候选本身合法，但无法安全构造精确 migration 时，以编辑器候选整表作为新边界快照。
- */
 export type SchemaMigrationApplyMode_ACU = 'migration' | 'rebase';
 
 export interface SchemaMigrationPreflightResult_ACU {
   changedSheetKeys: string[];
   blockers: string[];
-  /**
-   * 非阻断性诊断（可选，旧调用方可忽略）。
-   * 例如：hydrate 过程中记录到运行时 fallback 时用于说明降级原因。
-   * 兼容范式参考 useVisualizerSave.ts:823-827（旧返回值缺字段仍可工作）。
-   */
   warnings?: string[];
   issues: SchemaMigrationPreflightIssue_ACU[];
   operations: TableSheetSchemaMigrateOperation_ACU[];
   decisions: SchemaMigrationPreflightDecision_ACU[];
-  /**
-   * 逐 Sheet 执行模式；只有 status 为 auto_apply 的 Sheet 才有对应 action。
-   * migration 的 action 在 operations 中按 sheetKey 一一对应；
-   * rebase 的 action 由调用方以候选 Sheet 整表构造，不伪造空 migration operation。
-   */
   applyModes?: Record<string, SchemaMigrationApplyMode_ACU>;
 }
 
@@ -101,25 +86,11 @@ function getDestructiveDropIssue_ACU(sheetKey: string, before: Sheet_ACU, after:
   };
 }
 
-/**
- * Read-only validation for editor candidates. It never creates frame entry or
- * mutates either input.
- *
- * 每个 schema-changed Sheet 只允许三种结局：
- *  1. migration：V1/V2 精确迁移 operation（保留历史列值）。
- *  2. rebase：候选本身合法， planner 无法或无需构造精确 migration 时，
- *     以编辑器候选整表作为新边界快照（不伪造空 migration operation）。
- *  3. invalid：候选不合法、身份协议损坏、strict hydrate 失败或提交上下文已陈旧。
- *
- * `UNSUPPORTED_SCHEMA_CHANGE` 不再是最终 blocker；它只作为选择 rebase 的原因。
- */
 export async function preflightSchemaMigrations_ACU(input: {
   baselineData: TableDataObject_ACU;
   candidateData: TableDataObject_ACU;
   intents?: Record<string, SchemaMigrationPreflightIntent_ACU | undefined>;
-  /** Sheets explicitly selected by the user for candidate-authoritative full rebase. */
   rebaseSheetKeys?: readonly string[];
-  /** Authorizes only this preflight invocation to construct destructive drop operations. */
   destructiveChangeConfirmed?: boolean;
 }): Promise<SchemaMigrationPreflightResult_ACU> {
   const changedSheetKeys = Object.keys(input.candidateData || {}).filter(sheetKey => {
@@ -147,8 +118,6 @@ export async function preflightSchemaMigrations_ACU(input: {
       applyModes[sheetKey] = 'migration';
       continue;
     } catch (v1Error: any) {
-      // 运行时不可用不是 schema 语义问题：不得降级为 planner/rebase，
-      // 否则环境故障会伪装成「schema 不支持」并污染 applyMode 决策。
       if (v1Error instanceof SqliteRuntimeUnavailableError_ACU) throw v1Error;
       const explicitIntent = input.intents?.[sheetKey];
       const planned = explicitIntent ? null : planSheetSchemaMigration_ACU(before, after);
@@ -156,7 +125,6 @@ export async function preflightSchemaMigrations_ACU(input: {
       const inferredReason = planned && planned.status !== 'auto_apply' ? planned.message : undefined;
       const intent = explicitIntent || inferredIntent;
       if (!intent) {
-        // 真实 schema 无效（DDL/表头/身份）是最终 blocker，不得降级为删列确认或 rebase。
         if (planned?.status === 'invalid') {
           decisions.push({
             sheetKey,
@@ -171,7 +139,6 @@ export async function preflightSchemaMigrations_ACU(input: {
         const isNeedsChoice = planned?.status === 'needs_choice';
         if (requestedRebaseSheetKeys.has(sheetKey)) {
           if (issue) {
-            // 存在实际删除列：即使用户明确选择 rebase，也必须先确认数据丢弃。
             issues.push(issue);
             decisions.push({ sheetKey, status: 'needs_confirmation', code: issue.code, message: issue.message });
             blockers.push(`${sheetKey}: ${issue.message}`);
@@ -182,8 +149,6 @@ export async function preflightSchemaMigrations_ACU(input: {
           continue;
         }
         if (isNeedsChoice && Array.isArray(planned.choices) && planned.choices.length > 0) {
-          // 可精确保留历史值的 mapping 仍交由用户确认；若不存在候选 mapping，
-          // 也可由调用方显式要求按候选整表 rebase，而不是永久阻断模板保存。
           decisions.push({
             sheetKey,
             status: 'needs_choice',
@@ -195,14 +160,12 @@ export async function preflightSchemaMigrations_ACU(input: {
           continue;
         }
         if (issue) {
-          // 不存在可选 mapping 时，删除列仍必须显式确认。
           issues.push(issue);
           decisions.push({ sheetKey, status: 'needs_confirmation', code: issue.code, message: issue.message });
           blockers.push(`${sheetKey}: ${issue.message}`);
           continue;
         }
         if (planned?.status === 'rebase_available' || isNeedsChoice) {
-          // 无可选 mapping 时，候选 Sheet 本身就是用户明确给出的新边界，按整表 rebase。
           decisions.push({ sheetKey, status: 'auto_apply', code: 'REBASE_AVAILABLE', message: planned?.message });
           applyModes[sheetKey] = 'rebase';
         } else {
@@ -231,7 +194,6 @@ export async function preflightSchemaMigrations_ACU(input: {
         decisions.push({ sheetKey, status: 'auto_apply', code: explicitIntent ? 'EXPLICIT_V2_INTENT' : 'UNIQUE_V2_INTENT' });
         applyModes[sheetKey] = 'migration';
       } catch (v2Error: any) {
-        // 同上：运行时不可用直接上抛，绝不降级为 V2_CONTRACT_INVALID 之类的语义判定。
         if (v2Error instanceof SqliteRuntimeUnavailableError_ACU) throw v2Error;
         const issue = input.destructiveChangeConfirmed === true ? null : getDestructiveDropIssue_ACU(sheetKey, before, after);
         if (issue) {
@@ -247,13 +209,9 @@ export async function preflightSchemaMigrations_ACU(input: {
   }
   if (blockers.length > 0) return { changedSheetKeys, blockers, issues, operations: [], decisions, applyModes };
 
-  // 先严格校验完整 candidate，再决定 migration/rebase，避免用“无法规划”掩盖真实 SQLite 错误。
   try {
     await hydrateTableDataStrict_ACU(input.candidateData);
   } catch (error: any) {
-    // 完整 candidate hydrate 失败需区分环境类与语义类：
-    // 环境类（引擎起不来）→ 独立 code，不得伪装成「candidate schema 不支持」；
-    // 语义类（DDL/数据非法）→ 既有 CANDIDATE_SQLITE_HYDRATE_FAILED。
     if (error instanceof SqliteRuntimeUnavailableError_ACU) {
       throw error;
     }

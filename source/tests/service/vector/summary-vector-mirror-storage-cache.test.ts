@@ -1,9 +1,4 @@
 // @vitest-environment node
-/**
- * 镜像 pack / checkpoint manifest 的内存缓存（移植上游 a43d0569，不含向量解码缓存）。
- * 路径主体即内容 sha256，命中无需失效；只缓存校验通过的结果；fresh 读取绕过缓存，
- * 供重建修复与状态展示如实反映盘上文件。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -73,7 +68,7 @@ describe('镜像 pack 内存缓存', () => {
     putPack('pack/A', 'A');
     const first = await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
     first!.chunks.length = 0;
-    const second = await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A')); // 缓存命中
+    const second = await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
     expect(second!.chunks).toHaveLength(1);
     second!.chunks.length = 0;
     const third = await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
@@ -122,7 +117,6 @@ describe('镜像 pack 内存缓存', () => {
     await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
     h.disk.delete('pack/A');
     expect(await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'), { fresh: true })).toBeNull();
-    // 之后的普通读取不能再从缓存拿到已不存在的文件
     expect(await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'))).toBeNull();
     expect(h.reads).toHaveLength(3);
   });
@@ -134,8 +128,8 @@ describe('镜像 pack 内存缓存', () => {
     putPack('pack/C', 'C', big);
     await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
     await loadSummaryVectorMirrorPack_ACU(packRef('pack/B', 'B'));
-    await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A')); // A 变为最近使用
-    await loadSummaryVectorMirrorPack_ACU(packRef('pack/C', 'C')); // 超限，淘汰 B
+    await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
+    await loadSummaryVectorMirrorPack_ACU(packRef('pack/C', 'C'));
     h.reads = [];
     await loadSummaryVectorMirrorPack_ACU(packRef('pack/A', 'A'));
     await loadSummaryVectorMirrorPack_ACU(packRef('pack/C', 'C'));

@@ -8,12 +8,6 @@ import { AGENT_MODULE_FIELD_ACU } from '../../../../src/service/continuation/age
 import type { AgentModuleSnapshot_ACU } from '../../../../src/service/continuation/agent/agent-model';
 import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
 
-/**
- * S11 双模生命周期 TT 判别测试（移植上游 fe3f7bc TT 子集，按本地脚手架重写）：
- * dual-mode 在 TT 下的含义——Mode R 整条领域行提交（既有 ViaSql 整行事务）与
- * Mode F 逐栏即时提交（write_sql 受控端口 → 帧内 fieldUpserts 增量，不做领域提升）。
- * 两种模式共用同一帧/指纹/乐观锁/证据门持久化路径，不另起写旁路。
- */
 
 function snapshotAt(settledThroughIndex: number, patch: Partial<AgentModuleSnapshot_ACU> = {}): AgentModuleSnapshot_ACU {
   return { ...buildEmptyAgentModuleSnapshot_ACU(), settledThroughIndex, ...patch };
@@ -118,7 +112,6 @@ describe('S11-TT 判别：SQL 分栏层复算', () => {
       db.applyFieldBatch({ module: 'hooks', expectedRevision: 0, updatedAt: 2000, fieldWrites: { H9: { summary: { value: 's' } } } });
       expect(db.readFieldRecord('hooks', 'H9')?.fields.summary.value).toBe('s');
       expect(db.readPartialRecords('hooks').map(item => item.id)).toContain('H9');
-      // 深比较锁：逐栏批次必须原样导出 模块→ID→栏目 写集（toBeDefined 曾放行任何非空对象）。
       expect(db.exportDelta().fieldUpserts).toEqual({ hooks: { H9: { summary: { value: 's' } } } });
     } finally {
       db.dispose();
@@ -260,7 +253,6 @@ describe('S11-TT 判别：逐栏顺序补号 / 修订号自动分配 / 批量新
     const hooks = await commit({ chat, targetIndex: 1, sql: "INSERT INTO hooks (summary) VALUES ('信件')", role: 'hook-cognition-maintainer' });
     expect(hooks.status).toBe('committed');
     expect(Object.keys(readAgentModuleFieldSnapshot_ACU(chat).records.hooks ?? {})).toContain('H001');
-    // 省略 expected_revision 的 UPDATE 用当前模块修订号自动补上，能改已有行。
     const renamed = await commit({ chat, targetIndex: 1, sql: "UPDATE story_arc SET title = '新全书' WHERE id = 'STORY-01'", role: 'arc-architect' });
     expect(renamed.rejected.map(item => `${item.path}:${item.reason}`)).toEqual([]);
     expect(readAgentModuleFieldSnapshot_ACU(chat).records.storyArc?.['STORY-01']?.fields.title.value).toBe('新全书');
@@ -314,7 +306,6 @@ describe('S11-TT 判别：逐栏顺序补号 / 修订号自动分配 / 批量新
     expect(withWindow.rejected).toEqual([]);
     expect(withWindow.status).toBe('committed');
 
-    // 本派工之外有人写过（head 与当前不符）：窗口重置到最新版，旧号重新按冲突拒绝。
     const outsider = await commit({ chat, targetIndex: 1, role,
       sql: "INSERT INTO hooks (id, summary, status, importance, planted_index, planned_payoff) VALUES ('H002', '钥匙', 'planted', 'mid', 1, '后文')" });
     expect(outsider.status).toBe('committed');
@@ -450,7 +441,6 @@ describe('infoGap 回退自动修复（移植上游 a830de93 前半 TT 子集）
       role: 'hook-cognition-maintainer',
     });
     expect(conflict.status).toBe('rejected');
-    // 已是 unrevealed 的栏记 alreadySaved（不再判它），显式冲突的栏仍拒绝。
     expect((conflict as any).alreadySaved).toMatchObject([{ module: 'infoGap', id: 'G2', field: 'revealStatus' }]);
     expect(conflict.rejected).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'infoGap#G2.revealIndex' })]));
   });

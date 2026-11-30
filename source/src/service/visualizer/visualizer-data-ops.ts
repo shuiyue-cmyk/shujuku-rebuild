@@ -189,7 +189,6 @@ export function hasVisualizerPendingDataOps_ACU(state: any): boolean {
         || Object.keys(pending.insertsByClientRowId).length > 0;
 }
 
-/** 待保存的行数据增量涉及哪些表。 */
 export function listVisualizerPendingDataOpSheetKeys_ACU(state: any): string[] {
     const pending = ensurePendingOps_ACU(state);
     return [...new Set([
@@ -291,8 +290,6 @@ async function refreshVisualizerRuntimeFromReplay_ACU(isolationKey: string): Pro
     if (!replay) throw new Error('V2 replay 未产生表格数据，已阻止刷新运行时。');
     _set_currentJsonTableData_ACU(replay.data);
     if (isSqliteMode()) {
-        // 阶段 E：post-save replay 的 canonical 直接 hydrate provider，避免
-        // reloadStorageProvider 内部再从聊天 replay 一次（普通路径 -1 轮）。
         const envelope = createCanonicalSnapshotEnvelope_ACU({
             data: replay.data,
             chatIdentity: String(currentChatFileIdentifier_ACU || ''),
@@ -305,14 +302,9 @@ async function refreshVisualizerRuntimeFromReplay_ACU(isolationKey: string): Pro
             const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
             if (hydrated.ok) return replay.data;
             if (hydrated.failureCode === 'stale_load_discarded') {
-                // 身份已漂移：回退冷 reload（其内部会重新 replay），交还既有冷路径语义。
-                // 无法保证 reload 后的数据与本函数一致，因此不返回 canonicalData，
-                // 上层将走原 merged refresh 冷路径。
                 await reloadStorageProvider();
                 return undefined;
             }
-            // provider_fallback / provider_load_failed：hydrate 已按 fallback 语义回退 native，
-            // runtime 数据仍以本轮 replay 为准，可安全返回。
             logDebug_ACU(`[Visualizer] snapshot hydrate 未就绪（${hydrated.failureCode || 'unknown'}），SQLite provider 已按 fallback 语义处理。`);
             return replay.data;
         }
@@ -356,8 +348,6 @@ export async function applyVisualizerPendingDataOps_ACU(state: any, expectedCont
         if (fullCheckpointIndex < 0) {
             return { success: false, changed: false, error: '找不到 V2 full checkpoint，已阻止写入 log-only 增量。' };
         }
-        // afterData must be ops(V2 replay base). Runtime snapshots can carry seedRows /
-        // type drift / unrelated fields and falsely fail batch candidate validation.
         const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, { updateRuntimeState: false });
         if (expectedContextKey && currentVisualizerContextKey_ACU() !== expectedContextKey) {
             return { success: false, changed: false, error: '聊天身份已变化，已阻止旧草稿写入当前聊天。' };
@@ -368,8 +358,6 @@ export async function applyVisualizerPendingDataOps_ACU(state: any, expectedCont
         if (hasStructuralReplayCompatibilityRepairs_ACU(replay.compatibilityRepairs)) {
             return { success: false, changed: false, error: '当前 V2 回放存在结构性兼容修复，不能自动收敛；请先在数据管理中完成恢复，再使用可视化编辑器保存。' };
         }
-        // provisional temporary_sheet_anchor 由 batch persist 在同一候选提交中收敛；
-        // 此处提前拒绝只会绕过该事务、backup 与 strict replay 路径。
         const result = await runTableWriteTransaction_ACU({
             source: 'manual_crud',
             reason: 'visualizer_save_v2_replay',
@@ -459,11 +447,6 @@ export async function applyVisualizerPendingDataOps_ACU(state: any, expectedCont
         });
         pending.committed = result;
         try {
-            // 阶段 F：post-save 不再无条件整链 replay。persist 已在事务内完成
-            // afterData 与边界 replay 的 fingerprint 校验（见 storage-frame-v2-persist.ts），
-            // 且可视化保存只产生 row 级操作、无 schedule 事件，因此 afterData 就是
-            // 保存后真实 replay 的 canonical。直接 hydrate afterData（source=post_save_replay，
-            // 与既有 envelope 语义一致），失败才回退冷 replay 刷新。
             let canonicalData: any;
             if (isSqliteMode() && result.afterData) {
                 const envelope = createCanonicalSnapshotEnvelope_ACU({
@@ -479,20 +462,14 @@ export async function applyVisualizerPendingDataOps_ACU(state: any, expectedCont
                     if (hydrated.ok) {
                         canonicalData = result.afterData;
                     } else if (hydrated.failureCode === 'stale_load_discarded') {
-                        // 身份已漂移：afterData 不再是当前 chat/isolation 的 canonical，
-                        // 回退冷 reload（其内部重新 replay），交还既有冷路径语义。
                         await reloadStorageProvider();
                     } else {
-                        // provider_fallback / provider_load_failed：hydrate 已按 fallback
-                        // 语义回退 native，runtime 数据以 afterData 为准，可安全返回。
                         logDebug_ACU(`[Visualizer] afterData snapshot hydrate 未就绪（${hydrated.failureCode || 'unknown'}），SQLite provider 已按 fallback 语义处理。`);
                         canonicalData = result.afterData;
                     }
                 }
             }
             if (canonicalData === undefined) {
-                // afterData 不可用（native 模式 / envelope 为空 / hydrate 未产生 canonical）
-                // 时回退既有整链 replay 刷新，保持与阶段 E 相同的冷路径语义。
                 canonicalData = await refreshVisualizerRuntimeFromReplay_ACU(isolationKey);
             }
             const payload = { changedSheetKeys: result.changedSheetKeys, insertedRowIds: result.insertedRowIds, ...(canonicalData ? { canonicalData } : {}) };

@@ -1,12 +1,3 @@
-/**
- * useVectorIndexConfig — 交火模式（向量混合增强）页配置 + buildNow 编排。
- *
- * 边界：
- * - 读写权威配置：globalMeta_ACU.vectorMemoryConfigGlobal 通过
- *   getCurrentVectorMemoryConfig_ACU / updateGlobalVectorMemoryConfigFields_ACU 操作。
- * - 立即构建（buildNow）：调用 service 层统一的普通即时重建链路。
- * - Vue 组件只读写本 composable 暴露的 ref / form / 方法。
- */
 import {
   computed,
   reactive,
@@ -73,22 +64,18 @@ export interface VectorIndexMessage {
 }
 
 export interface VectorIndexForm {
-  // Embedding
   embeddingEndpoint: string;
   embeddingModel: string;
   embeddingApiKey: string;
-  // Rerank
   rerankEndpoint: string;
   rerankModel: string;
   rerankApiKey: string;
-  // 召回参数
   summaryIndexKeywordMinRows: number;
   topK: number;
   minScore: number;
   recallCandidateLimit: number;
   recentFixedInjectCount: number;
   vectorNamespace: string;
-  // 归档分块
   summaryChunkSentenceCount: number;
   summaryIndexChunkChronicleBySentence: boolean;
   hybridRetrievalEnabled: boolean;
@@ -101,7 +88,6 @@ export interface VectorIndexForm {
   summaryIndexV2WriteScopeAllowlistText: string;
   summaryIndexContentPackWriteEnabled: boolean;
   summaryIndexContentPackWriteScopeAllowlistText: string;
-  // 关键词生成
   keywordGenerationEnabled: boolean;
   keywordApiPreset: string;
   keywordContextPairCount: number;
@@ -112,7 +98,6 @@ export interface VectorIndexStatsItem {
   label: string;
   value: string | number;
   key?: string;
-  /** 多列时占两格（UbStats）。 */
   wide?: boolean;
 }
 
@@ -163,7 +148,6 @@ function createEmptyForm(): VectorIndexForm {
     vectorNamespace: defaults.vectorNamespace || 'chat',
     summaryChunkSentenceCount: defaults.summaryChunkSentenceCount,
     summaryIndexChunkChronicleBySentence: (defaults as any).summaryIndexChunkChronicleBySentence === true,
-    // 与 vector-memory-config.ts:198 的「!== false」同口径：默认开，显式 false 才关。
     hybridRetrievalEnabled: (defaults as any).hybridRetrievalEnabled !== false,
     summaryIndexArchiveMaxConcurrency: defaults.summaryIndexArchiveMaxConcurrency ?? 30,
     summaryIndexArchiveMaxInputChars: defaults.summaryIndexArchiveMaxInputChars ?? 24000,
@@ -281,7 +265,6 @@ export function useVectorIndexConfig() {
     form.keywordGenerationEnabled = config.keywordGenerationEnabled === true;
     form.keywordContextPairCount = config.keywordContextPairCount;
     form.keywordGenerationMaxAttempts = config.keywordGenerationMaxAttempts;
-    // 关键词提示词是全局设置；保存向量 API、切聊天触发的 refresh 不得重置未保存的编辑。
     if (!promptDirty.value) {
       promptSegments.value = cloneSegments(config.keywordPromptGroup);
     }
@@ -513,14 +496,10 @@ export function useVectorIndexConfig() {
     maintenanceBusy.value = true;
     try {
       const fullyCleared = await clearAllSummaryVectorIndexCaches_ACU();
-      // 归档队列（flushTasks）此前无人清理，别的 scope 的残留失败任务会永久挂在状态面板上。
-      // 与缓存清理一并处理：有残留失败时必须走 warning，不允许显示成功。
       const flushQueues = await clearAllSummaryVectorIndexFlushQueues_ACU();
       await refreshIndexStatus(false);
       const cleared = Math.max(0, Number(flushQueues?.clearedCount) || 0);
       const queueNote = `归档队列一并处理（清理 ${cleared} 条残留）`;
-      // 三种未清干净的原因必须分别措辞：把"没加载聊天"说成"存储不可用、请重试"是谎报，
-      // 而且不加载聊天时重试永远不会成功。
       const reason = flushQueues?.reason;
       const noScopeHint = reason === 'no_current_scope' || reason === 'tombstone_failed';
       if (fullyCleared === false || flushQueues?.failed) {
@@ -542,7 +521,6 @@ export function useVectorIndexConfig() {
 
   async function deleteCurrentIndex(scope?: ChatActionScope_ACU | null): Promise<void> {
     if (maintenanceBusy.value) return;
-    // 确认的是弹窗时那个聊天的索引；确认期间切了聊天就不删。
     if (!isChatActionScopeCurrent_ACU(scope)) {
       notify('warning', CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, { muteable: false, durationMs: 6000 });
       return;
@@ -578,7 +556,6 @@ export function useVectorIndexConfig() {
         return;
       }
 
-      // 召回只读新版镜像：旧版指针迁移无效，直接按当前纪要表重建（顺带清掉旧版字段）。
       notifyProgress('正在按当前纪要表重建交火索引...');
       const result = await rebuildCurrentSummaryVectorIndexNow_ACU({ reason: 'initial' });
       await refreshIndexStatus(false);
@@ -647,7 +624,6 @@ export function useVectorIndexConfig() {
       { label: '更新时间', value: formatTime(stats?.updatedAt || ''), key: 'updatedAt' },
       {
         label: '身份健康',
-        // 内容最长，放最后并占两格：11 项正好 12 格，2/3/4 列都整行排满，且不打乱前面各项顺序
         wide: true,
         value: `${healthReport.value?.status || 'unknown'} / ${healthReport.value?.identityMismatchCount || 0} identity / ${healthReport.value?.pathIdentityCollisionCount || 0} collision / ${healthReport.value?.checksumMismatchCount || 0} checksum`,
       },

@@ -1,9 +1,3 @@
-/**
- * service/table/update-scheduler.ts — 自动更新调度核心逻辑
- * 从 presentation/triggers/settings-ui-sync/settings-ui-trigger.ts 的 triggerAutomaticUpdateIfNeeded_ACU 中提取
- * 
- * 只负责「遍历表格检查更新条件 + 构建 tablesToUpdate 列表 + 分组」，不涉及 UI（toast/status）。
- */
 
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { logAutoFillSkip_ACU, logAutoFillStage_ACU } from '../../shared/trigger-diagnostics';
@@ -18,14 +12,11 @@ export interface TableUpdateItem {
     sheetKey: string;
     sheetName: string;
     indices: number[];
-    /** 完整历史待填缺口（未与 contextDepth 裁剪求交），跨根判定与全量追补使用。 */
     allIndices: number[];
-    /** 该表的待填范围是否跨当前唯一 full checkpoint（需要走 run 级隔离 staging）。 */
     requiresBoundaryStaging: boolean;
     groupId: number;
     batchSize: number;
     scheduleSignature: string;
-    /** 表级 API 预设覆盖，空串表示用全局预设；不同预设不能进同一组。 */
     apiPreset: string;
 }
 
@@ -36,29 +27,18 @@ export interface UpdateGroup {
     scheduleSignature: string;
     sheetKeys: string[];
     sheetNames: string[];
-    /** 该组是否跨当前唯一 full checkpoint（需要走 run 级隔离 staging，与普通组分离执行）。 */
     requiresBoundaryStaging: boolean;
 }
 
 export interface AutoUpdatePlan {
     tablesToUpdate: TableUpdateItem[];
     updateGroups: Record<string, UpdateGroup>;
-    /** 跨 full checkpoint 边界元数据（调度层预计算，执行层据此走 staging 流程）。 */
     boundary: {
         fullCheckpointIndices: number[];
         requiresBoundaryStaging: boolean;
     };
 }
 
-/**
- * 构建自动更新计划：遍历所有表格，检查每个表的独立更新条件，返回需要更新的表列表和分组
- * 
- * @param liveChat - 当前聊天记录数组
- * @param tableData - 当前表格数据（currentJsonTableData_ACU）
- * @param settings - 当前设置
- * @param isolationKey - 当前隔离标签键名
- * @returns AutoUpdatePlan 包含 tablesToUpdate 和 updateGroups
- */
 export function buildAutoUpdatePlan_ACU(
     liveChat: any[],
     tableData: Record<string, any>,
@@ -84,18 +64,15 @@ export function buildAutoUpdatePlan_ACU(
         })),
     );
 
-    // 预计算所有 AI 消息索引
     const allAiMessageIndices = liveChat
         .map((msg: any, index: number) => isAiFloor_ACU(msg) ? index : -1)
         .filter((index: number) => index !== -1);
 
     const totalAiMessages = allAiMessageIndices.length;
 
-    // 统一的全局默认参数
     const globalFrequency = settings.autoUpdateFrequency || 1;
     const globalSkip = settings.skipUpdateFloors || 0;
 
-    // 当前唯一 full checkpoint（replay 正式根）：为 -1 时表示尚无 full，不触发跨根 staging。
     const originalFullIndex = getLatestV2FullCheckpointMessageIndex_ACU(liveChat, isolationKey);
 
     for (const sheetKey of sheetKeys) {
@@ -104,7 +81,6 @@ export function buildAutoUpdatePlan_ACU(
 
         const tableConfig = table.updateConfig || {};
 
-        // 获取该表的更新配置 (优先使用表内配置，否则使用全局默认)
         const rawDepth = Number.isFinite(tableConfig.contextDepth) ? tableConfig.contextDepth : -1;
         const rawFreq = Number.isFinite(tableConfig.updateFrequency) ? tableConfig.updateFrequency : -1;
         const rawSkip = Number.isFinite(tableConfig.skipFloors) ? tableConfig.skipFloors : -1;
@@ -119,12 +95,10 @@ export function buildAutoUpdatePlan_ACU(
         const history = historyBySheetKey.get(sheetKey);
         const lastUpdatedAiFloor = history?.lastTrackedUpdateAiFloor ?? 0;
 
-        // 计算未记录楼层数
         const effectiveUnrecordedFloors = Math.max(0, (totalAiMessages - skipFloors) - lastUpdatedAiFloor);
 
         logDebug_ACU(`[Trigger Check] Table: ${table.name}, TotalAI: ${totalAiMessages}, Skip: ${skipFloors}, LastUpdated: ${lastUpdatedAiFloor}, Unrecorded: ${effectiveUnrecordedFloors}, Freq: ${frequency}`);
 
-        // updateFrequency=0：该表不参与自动更新
         if (frequency > 0 && effectiveUnrecordedFloors >= frequency && threshold > 0) {
             const effectiveAiIndices = skipFloors > 0
                 ? allAiMessageIndices.slice(0, -skipFloors)
@@ -140,9 +114,6 @@ export function buildAutoUpdatePlan_ACU(
 
                 logDebug_ACU(`[Trigger Check] Unupdated: ${unupdatedAiIndices.length}, ContextScope: ${contextScopeIndices.length}`);
 
-                // 历史补填范围 = 完整待更新缺口（不再与 contextDepth 求交）。
-                // 计划 §5.6：新增表历史前沿为 0 时必须能从第 1 楼补到当前楼，
-                // 不能把 contextDepth（AI prompt 上下文窗口）当作历史补填范围。
                 const indicesToUpdate = unupdatedAiIndices;
                 const requiresBoundaryStaging = originalFullIndex >= 0
                     && indicesToUpdate.length > 0
@@ -165,10 +136,6 @@ export function buildAutoUpdatePlan_ACU(
         }
     }
 
-    // 分组：将待更新的表按 (groupId + indices + batchSize + staging 归属 + 表级 API 预设) 进行分组。
-    // 同组混合正常表与跨根表必须拆开（计划 §5.6）：staging 表走隔离提交，
-    // 普通表走常规提交，两者不能混在一次统一提交中。
-    // 组内按第一张表解析 API 预设，预设不同的表必须拆组，否则后面的表会被静默改用第一张表的预设。
     const updateGroups: Record<string, UpdateGroup> = {};
 
     tablesToUpdate.forEach(item => {
@@ -202,14 +169,7 @@ export function buildAutoUpdatePlan_ACU(
     };
 }
 
-// ============================================================
-// 前置检查
-// ============================================================
 
-/**
- * 检查自动更新的前置条件
- * 纯业务逻辑：不涉及 UI
- */
 export function checkAutoUpdatePreConditions_ACU(
     settings: any,
     coreApisAreReady: boolean,
@@ -220,7 +180,6 @@ export function checkAutoUpdatePreConditions_ACU(
     canProceed: boolean;
 
     reason?: string;
-    /** 稳定原因码：供诊断日志区分失败分支，不承诺为面向用户的文案 */
     code?:
         | 'auto_update_disabled'
         | 'core_apis_not_ready'
@@ -254,50 +213,26 @@ export function checkAutoUpdatePreConditions_ACU(
 
     return { canProceed: true };
 }
-// ============================================================
-// 执行编排
-// ============================================================
 
-/**
- * 自动更新计划的返回值
- */
 export interface AutoUpdateResult {
     success: boolean;
     failedGroups: number;
     totalGroups: number;
     errors?: string[];
-    /** 表格已提交、只是派生刷新（世界书）失败的告警；不计入失败组。 */
     postCommitWarnings?: TableUpdatePostCommitWarning_ACU[];
-    /** 稳定失败分类（spv8.9）：staging 组无可用 runner 时为 'staging_runner_unavailable'。 */
     diagnosticCode?: 'staging_runner_unavailable';
-    /** 稳定结构化诊断字段：标记因缺少 staging runner 而失败的组 key；不含聊天内容。 */
     diagnostic?: { stagingGroupKeys: string[]; requiresBoundaryStaging: boolean; aiStarted: false };
 }
 
-/**
- * 自动更新计划的业务操作委托接口
- * 只包含纯业务操作（数据处理），不包含 UI 操作（toast/状态显示）
- */
 export interface AutoUpdateOperations {
     processUpdates: (indices: number[], mode: string, options: any) => Promise<any>;
     processGroupedUpdates?: (groups: Array<{ key: string; groupId: number; indices: number[]; batchSize: number; sheetKeys: string[]; requestOptions: Record<string, any> | null }>, mode: string, options: any) => Promise<{ success: boolean; failedGroups: string[]; error?: string; skippedGroups?: string[]; postCommitWarnings?: TableUpdatePostCommitWarning_ACU[] }>;
-    /**
-     * 跨 full checkpoint 边界分组的执行委托（由 orchestrator 提供共享 staging runner）。
-     * 传入的是 requiresBoundaryStaging=true 的组；执行器负责 pre 段 stage_only、
-     * 边界原子汇合与 post 段普通持久化。缺省时降级为 processGroupedUpdates。
-     */
     processStagingGroupedUpdates?: (groups: Array<{ key: string; groupId: number; indices: number[]; batchSize: number; sheetKeys: string[]; requestOptions: Record<string, any> | null }>, mode: string, options: any) => Promise<{ success: boolean; failedGroups: string[]; error?: string; skippedGroups?: string[]; postCommitWarnings?: TableUpdatePostCommitWarning_ACU[] }>;
     refreshData: () => Promise<any>;
     loadAllChatMessages: () => Promise<void>;
     purgeOldLayerData: () => Promise<void>;
 }
 
-/**
- * 执行自动更新计划：并发分组执行 + 自动合并检测 + 旧数据清理
- * 
- * 纯业务编排逻辑：决定执行顺序、并发策略、错误处理。
- * 不驱动 UI，只返回结果。presentation 层根据返回值自行决定 UI 操作。
- */
 export async function executeAutoUpdatePlan_ACU(
     plan: AutoUpdatePlan,
     settings: any,
@@ -319,15 +254,12 @@ export async function executeAutoUpdatePlan_ACU(
     const failedGroupKeys: string[] = [];
     const failedGroupErrors: string[] = [];
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
-    // 执行阶段跟踪：execute 段失败与 refresh 段失败记不同诊断码（移植上游 ece65f80）。
     let executionStage = 'execute';
     const pushGroupError_ACU = (groupKey: string, error: unknown): void => {
         const message = error instanceof Error ? error.message : String(error || '').trim();
         if (!message) return;
         failedGroupErrors.push(`group ${groupKey}: ${message}`);
     };
-    // 跨 full checkpoint 边界组分离：staging 组必须与普通组分开调度，
-    // 由共享 staging runner（processStagingGroupedUpdates）处理边界分段与原子汇合。
     const stagingGroupKeys = groupKeys.filter(key => updateGroups[key].requiresBoundaryStaging === true);
     const normalGroupKeys = groupKeys.filter(key => updateGroups[key].requiresBoundaryStaging !== true);
     const executeGroupChunk = async (
@@ -360,8 +292,6 @@ export async function executeAutoUpdatePlan_ACU(
             groupedResult.failedGroups.forEach(groupKey => pushGroupError_ACU(groupKey, groupedError));
             const skippedGroupKeys = groupedResult.skippedGroups || [];
             if (skippedGroupKeys.length > 0) {
-                // 归因补全：前沿中断后被阻断、从未尝试的组不计入 failedGroups（并非失败），
-                // 这里单独留痕「N 组未尝试」，不改变 success 判定与失败组统计。
                 logWarn_ACU(`[Parallel] 前沿中断后另有 ${skippedGroupKeys.length} 组未尝试（被失败 bucket 阻断，非失败）：${skippedGroupKeys.join('、')}`);
             }
         }
@@ -370,8 +300,6 @@ export async function executeAutoUpdatePlan_ACU(
     try {
       setAutoUpdating(true);
 
-    // 调度顺序：先普通组（现有并发语义），再 staging 组（边界分段 + 原子汇合）。
-    // staging 组不与普通组并发：边界汇合需要独占 run 级写集，混跑会破坏原子性。
     for (let start = 0; start < normalGroupKeys.length; start += maxConcurrentGroups) {
         const chunkKeys = normalGroupKeys.slice(start, start + maxConcurrentGroups);
         if (ops.processGroupedUpdates) {
@@ -415,19 +343,12 @@ export async function executeAutoUpdatePlan_ACU(
         }
     }
 
-    // staging 组：使用共享 staging runner（orchestrator 提供）。
-    // spv8.9 硬化：跨 replay 根（requiresBoundaryStaging）的组绝不允许降级到普通
-    // processUpdates —— 那会让写目标早于最新 full checkpoint 的 bucket 在 AI 消耗
-    // token 后才被 persist 层 fail-fast，违背「AI 前准入」目标。无任何可用 runner 时
-    // 必须把 staging 组记为稳定失败（staging_runner_unavailable），而不是退回普通执行。
-    // 调用方（presentation）负责为 staging 提供 processStagingGroupedUpdates 接线。
     for (let start = 0; start < stagingGroupKeys.length; start += maxConcurrentGroups) {
         const chunkKeys = stagingGroupKeys.slice(start, start + maxConcurrentGroups);
         const stagingRunner = ops.processStagingGroupedUpdates || ops.processGroupedUpdates;
         if (stagingRunner) {
             await executeGroupChunk(chunkKeys, stagingRunner);
         } else {
-            // 无 staging/grouped runner：结构化失败，绝不用 legacy processUpdates 兜底。
             chunkKeys.forEach(key => {
                 failedGroupKeys.push(key);
                 pushGroupError_ACU(key, 'staging_runner_unavailable：跨 replay 根的分组缺少 staging runner，已阻止本次填表。');
@@ -436,8 +357,6 @@ export async function executeAutoUpdatePlan_ACU(
     }
 
     if (failedGroupKeys.length > 0) {
-        // 诊断结构化字段不带业务载荷，失败原因单独记一条（每组截短），Debug 导出里才能看到为什么失败。
-        // 记 ERROR：WARN 默认不采集，记成 WARN 时导出里同样看不到。
         logError_ACU(`[自动填表] ${failedGroupKeys.length}/${totalGroups} 组失败：${failedGroupErrors.map(error => error.slice(0, 300)).join('；') || '未返回具体错误'}`);
         const runnerUnavailableGroupKeys = stagingGroupKeys.filter(key => failedGroupKeys.includes(key));
         logAutoFillSkip_ACU(runnerUnavailableGroupKeys.length ? 'staging_runner_unavailable' : 'execution_failed', {
@@ -446,7 +365,6 @@ export async function executeAutoUpdatePlan_ACU(
         });
     }
 
-    // 并发更新完成后统一刷新数据链条（P5：仅保留一次刷新，消除重复 refreshData 与固定 500ms 等待后的二次刷新）
     logDebug_ACU(`All group updates completed. Forcing data refresh...`);
     executionStage = 'refresh';
     logAutoFillStage_ACU('refresh', { runId: performanceContext?.runId });
@@ -455,7 +373,6 @@ export async function executeAutoUpdatePlan_ACU(
     const refreshResult = await ops.refreshData();
     postCommitWarnings.push(...(refreshResult?.postCommitWarnings || []));
 
-    // 清理超出保留层数的旧数据
     try {
         await ops.purgeOldLayerData();
     } catch (e) {
@@ -492,14 +409,7 @@ export async function executeAutoUpdatePlan_ACU(
     }
 }
 
-// ============================================================
-// 楼层增加延迟逻辑
-// ============================================================
 
-/**
- * 处理楼层增加延迟：当 AI 消息数增加时等待一段时间再继续
- * 纯业务逻辑
- */
 export async function handleFloorIncreaseDelay_ACU(
     totalAiMessages: number,
     lastTotalAiMessages: number,
@@ -519,5 +429,5 @@ export async function handleFloorIncreaseDelay_ACU(
     } else if (totalAiMessages < lastTotalAiMessages) {
         setLastTotalAiMessages(totalAiMessages);
     }
-    return undefined as any; // 不需要更新
+    return undefined as any;
 }

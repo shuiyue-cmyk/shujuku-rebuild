@@ -1,12 +1,3 @@
-/**
- * persistence — 新 UI 自己的 localStorage 持久化层
- *
- * - 不复用旧 settings_ACU + saveSettingsAndNotify_ACU；新 UI 状态走独立 key
- * - 单一根 key：acu_v2_ui_state，值是 JSON。各 store 通过 sectionKey 读写自己的子节
- * - localStorage 不可用（SSR / 隐私模式）时静默降级到内存
- *
- * 当前子节：theme、appearance、router（activePageId）、uiMode、devOptions。
- */
 import { ACU_V2_STORAGE_KEY } from '../../shared/v2-ui-state';
 import { logWarn_ACU } from '../../shared/utils';
 
@@ -77,7 +68,6 @@ export function __resetPersistenceForTests(): void {
     try {
       storage.removeItem(ACU_V2_STORAGE_KEY);
     } catch {
-      /* ignore */
     }
   }
 }

@@ -1,6 +1,4 @@
-/**
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { createPinia } from 'pinia';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick } from 'vue';
@@ -48,7 +46,6 @@ vi.mock('../../src/presentation-v2/composables/usePlotWorldbookAgentControl', as
     setWorldbookScope: harness.setScope,
     toggleWorldbookScopeBook: harness.toggleScopeBook,
   };
-  // 页面与高级面板还会读其它字段：动作类给空实现，状态类给空 ref。
   const control = new Proxy(explicit, {
     get(target, key: string) {
       if (!(key in target)) {

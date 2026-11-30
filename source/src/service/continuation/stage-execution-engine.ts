@@ -3,7 +3,6 @@ import type { AgentAdjustProgressAction_ACU, AgentAdjustProgressReceipt_ACU, Age
 import type { ContinuationMaterialRepairResult_ACU } from './agent/agent-workflow';
 import type { ContinuationAgentTurnPlanner_ACU } from './agent/agent-main-loop';
 
-/** 严格执行快照：只在铸造宿主归属身份时使用，要求大纲游标完整且已冻结。 */
 export interface ContinuationExecutionSnapshot_ACU {
   envelope: ContinuationEnvelope_ACU;
   task: ContinuationTask_ACU;
@@ -15,11 +14,6 @@ export interface ContinuationExecutionSnapshot_ACU {
   nodeTurnNumber: number;
 }
 
-/**
- * 宽松执行上下文：Agent 循环全程使用。任务必须在跑，但允许尚无大纲
- * （stage 为 null）或当前阶段已完成（游标为 null）——这两种状态正是
- * 主 Agent 需要派工大纲子代理去创建或继续大纲的时机。
- */
 export interface ContinuationAgentExecutionContext_ACU {
   envelope: ContinuationEnvelope_ACU;
   task: ContinuationTask_ACU;
@@ -63,11 +57,6 @@ function currentSnapshot_ACU(envelope: ContinuationEnvelope_ACU | null): Continu
   return { envelope, task, stage, revision, node, turn, turnNumber: previousTurns + 1, nodeTurnNumber: stage.activeTurnIndex + 1 };
 }
 
-/**
- * 构建宽松执行上下文。
- * @param envelope 当前首楼权威状态
- * @returns 上下文；任务必须处于 running 且未被停止，大纲游标缺失时对应字段为 null
- */
 export function currentAgentContext_ACU(envelope: ContinuationEnvelope_ACU | null): ContinuationAgentExecutionContext_ACU {
   const task = envelope?.activeTask;
   if (!task) fail_ACU('CONTINUATION_TASK_NOT_FOUND', '当前聊天没有智能续写任务');
@@ -84,7 +73,6 @@ export function currentAgentContext_ACU(envelope: ContinuationEnvelope_ACU | nul
   return { envelope: envelope!, task, stage, revision, node, turn, turnNumber: previousTurns + 1, nodeTurnNumber: stage.activeTurnIndex + 1 };
 }
 
-/** 资料补足只要求任务处于安全的 paused 空档，不要求把任务伪装成正文生成中的 running。 */
 function currentMaterialRepairContext_ACU(envelope: ContinuationEnvelope_ACU | null): ContinuationAgentExecutionContext_ACU {
   const task = envelope?.activeTask;
   if (!task) fail_ACU('CONTINUATION_TASK_NOT_FOUND', '当前聊天没有可承载资料补足的智能续写任务');
@@ -104,17 +92,6 @@ function currentMaterialRepairContext_ACU(envelope: ContinuationEnvelope_ACU | n
 export class StageExecutionEngine_ACU {
   constructor(private readonly dependencies: StageExecutionEngineDependencies_ACU) {}
 
-  /**
-   * 跑一轮 Agent 循环并铸造宿主归属身份。
-   * 身份在循环结束后按当时游标铸造：循环内的大纲创建/维护/继续会改变游标，
-   * 循环期间的内部调用只校验「租约 + 聊天 + 任务在跑」，不绑 revision。
-   * 正文重试不再走这里（宿主 regenerate 复用旧楼，见 host-generation-bridge），
-   * 因此没有「沿用既有身份」的入参。
-   * @param isLeaseCurrent 租约有效性检查
-   * @param applyOutline 大纲操作回调，由编排器在租约内执行
-   * @param signal 中断信号；用户停止或插话时用于真正取消在途的内部 AI 请求
-   * @returns 最终身份与写作指导
-   */
   async prepareCurrentTurnInstruction(
     isLeaseCurrent: () => boolean = () => true,
     applyOutline?: (instruction: string) => Promise<AgentOutlineOpResult_ACU>,
@@ -156,7 +133,6 @@ export class StageExecutionEngine_ACU {
       signal,
     });
 
-    // 循环结束后按最终游标铸造身份：finalize 已由循环保证游标存在，这里的严格快照是最后防线。
     const snapshot = currentSnapshot_ACU(this.dependencies.readEnvelope());
     return {
       identity: {
@@ -167,7 +143,6 @@ export class StageExecutionEngine_ACU {
     };
   }
 
-  /** 运行定向资料补足；只返回资料候选，不铸造宿主正文归属身份。 */
   async repairMaterials(
     snapshot: AgentModuleSnapshot_ACU,
     targetModules: readonly AgentWritableModule_ACU[],

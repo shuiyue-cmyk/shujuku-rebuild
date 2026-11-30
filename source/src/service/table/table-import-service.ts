@@ -38,7 +38,6 @@ export interface ImportTableJsonCommitResult_ACU {
 }
 
 export interface ImportTableJsonOptions_ACU {
-  /** true: 外部导入并写入聊天持久化；false: 删除楼层/备份恢复后只恢复运行时，不制造新的 V2 持久化事件。 */
   persist?: boolean;
 }
 
@@ -67,12 +66,6 @@ function isRuntimeRestoreFailure_ACU(result: RuntimeRestoreResult_ACU): result i
   return result.success === false;
 }
 
-/**
- * 所有导入 runtime replace 都必须经过同一把 runtime 写事务。
- * 旧实现直接 await provider.replaceAllData：切聊或并发提交可以在 await
- * 期间把旧聊天快照发布到当前 runtime，且不会推进 revision。现在锁、scope
- * 复检和 runCommit 都在同一事务边界内完成。
- */
 async function restoreRuntimeDataInTransaction_ACU(input: {
   data: TableDataObject_ACU;
   chatKey: string;
@@ -211,7 +204,6 @@ export async function importTableJsonThroughCommit_ACU(
       try {
         await reloadStorageProvider();
       } catch (_) {
-        // 保留原始 replace/scope 错误；reload 失败不能掩盖首次失败。
       }
       return {
         success: false,

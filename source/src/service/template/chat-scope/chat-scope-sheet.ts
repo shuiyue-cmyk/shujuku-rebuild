@@ -1,7 +1,3 @@
-/**
- * service/template/chat-scope/chat-scope-sheet.ts
- * Sheet 排序和清洗（E 组）
- */
 import {
   TABLE_TEMPLATE_ACU,
   _set_TABLE_TEMPLATE_ACU
@@ -51,7 +47,6 @@ import {
       const existingKeys = Object.keys(dataObj).filter(k => k.startsWith('sheet_'));
       if (existingKeys.length === 0) return [];
 
-      // [新增] 聊天级空白指导表：一旦存在，则该聊天不再按模板顺序合并/显示，而是按此指导表作为总指导
       if (!ignoreChatGuide) {
           try {
               const isolationKey = (typeof getCurrentIsolationKey_ACU === 'function') ? getCurrentIsolationKey_ACU() : '';
@@ -69,15 +64,11 @@ import {
                   }
               }
           } catch (e) {
-              // ignore guide failures; fallback to legacy ordering
           }
       }
 
-      // 尝试拿模板做兜底（比如老数据/导入数据缺编号）
       const templateObj = parseTableTemplateJson_ACU({ stripSeedRows: false });
 
-      // 先对 dataObj 补齐缺失编号（仅在确实缺失/重复时重建）
-      // baseOrderKeys 的优先级：模板顺序 > 当前对象键顺序（保证"载入模板编好号"后的稳定性）
       const baseKeys = (() => {
           const tk = templateObj && typeof templateObj === 'object'
               ? Object.keys(templateObj).filter(k => k.startsWith('sheet_'))
@@ -98,7 +89,6 @@ import {
           const ao = orderValueOf(a);
           const bo = orderValueOf(b);
           if (ao !== bo) return ao - bo;
-          // 稳定排序：同编号时按名称/键
           const an = String(dataObj?.[a]?.name || templateObj?.[a]?.name || a);
           const bn = String(dataObj?.[b]?.name || templateObj?.[b]?.name || b);
           const c = an.localeCompare(bn);
@@ -107,7 +97,6 @@ import {
       });
   }
 
-  // [新增] 基于"空白指导表"构建可合并的骨架数据（深拷贝，避免后续修改污染原对象）
   export function buildGuidedBaseDataFromSheetGuide_ACU(guideData: any) {
       if (!guideData) return { mate: { type: 'chatSheets', version: 1 } };
       const identityNormalized = normalizeSheetGuideRowIds_ACU(guideData);
@@ -119,15 +108,12 @@ import {
       try { return JSON.parse(JSON.stringify(normalized)); } catch (e) { return normalized; }
   }
 
-  // [修复] 按指定顺序重建对象键，避免 Object.keys()/合并/深拷贝导致的顺序漂移
   export function reorderDataBySheetKeys_ACU(dataObj: any, orderedSheetKeys: string[]) {
       if (!dataObj || typeof dataObj !== 'object') return dataObj;
       const out: any = {};
-      // 先保留非 sheet_ 键（mate 等）
       Object.keys(dataObj).forEach(k => {
           if (!k.startsWith('sheet_')) out[k] = dataObj[k];
       });
-      // 再按顺序插入 sheet_ 键
       const keys = Array.isArray(orderedSheetKeys) ? orderedSheetKeys : getSortedSheetKeys_ACU(dataObj);
       keys.forEach(k => {
           if (dataObj[k]) out[k] = dataObj[k];
@@ -135,21 +121,14 @@ import {
       return out;
   }
 
-  // =========================
-  // [瘦身/兼容] ChatSheets 表格对象清洗（用于：导出、写入聊天记录、持久化模板）
-  // 目标：
-  // - 与旧模板/旧存档兼容：导入时允许存在冗余字段
-  // - 从现在开始：导出/保存时不再携带历史遗留冗余字段，降低体积
-  // =========================
   const SHEET_KEEP_KEYS_ACU = new Set([
       'uid',
       'name',
       'sourceData',
       'content',
-      // [重要] 可视化编辑器/表格配置（更新频率、上下文深度等）依赖该字段
       'updateConfig',
       'exportConfig',
-      TABLE_ORDER_FIELD_ACU, // orderNo
+      TABLE_ORDER_FIELD_ACU,
   ]);
 
   export function sanitizeSheetForStorage_ACU(sheet: any) {
@@ -158,7 +137,6 @@ import {
       SHEET_KEEP_KEYS_ACU.forEach(k => {
           if (sheet[k] !== undefined) out[k] = sheet[k];
       });
-      // 兜底：保证结构可被模板导入验证通过
       if (!out.name && sheet.name) out.name = sheet.name;
       if (!out.content && Array.isArray(sheet.content)) out.content = sheet.content;
       if (!out.sourceData && sheet.sourceData) out.sourceData = sheet.sourceData;
@@ -175,7 +153,6 @@ import {
           } else if (k === 'mate') {
               out.mate = dataObj.mate;
           } else {
-              // 其它顶层键：为兼容保留
               out[k] = dataObj[k];
           }
       });
@@ -189,9 +166,7 @@ import {
 
 
 
-  // [新增] 辅助函数：从上下文中提取指定标签的内容（正文标签提取）
 
-// 从 shared/utils.ts 搬来（原函数依赖 service/data 层，不适合放在 shared 层）
 export function getTemplateSheetKeys_ACU() {
     const templateObj = parseTableTemplateJson_ACU({ stripSeedRows: false });
     if (!templateObj || typeof templateObj !== 'object') return [];

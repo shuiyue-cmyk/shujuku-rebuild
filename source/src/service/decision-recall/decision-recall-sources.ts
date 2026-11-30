@@ -1,8 +1,3 @@
-/**
- * service/decision-recall/decision-recall-sources.ts — 决策召回读取的外部数据（纪要表、聊天、交火筛过的纪要索引、附加的世界书条目）。
- *
- * 与打分、选取逻辑分开，便于测试替换。
- */
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
 import { currentJsonTableData_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
@@ -16,16 +11,13 @@ import { loadDecisionRecallWorldbookContent_ACU } from './decision-recall-worldb
 
 export interface DecisionRecallRowsResult_ACU {
   rows: DecisionRecallRow_ACU[];
-  /** 读不到纪要表或缺少概要 / 编码索引列时的原因。 */
   error: string;
 }
 
 export interface DecisionRecallSources_ACU {
   loadRows: () => Promise<DecisionRecallRowsResult_ACU>;
   loadChat: () => any[];
-  /** 交火开着时返回它写好的纪要索引正文；交火没开或读不到时返回 null（从全部纪要里选）。 */
   loadCrossfireIndexContent: () => Promise<string | null>;
-  /** 打分时附加的世界书正文（按决策召回页选的来源与条目）；绿灯条目的关键词按 scanText 触发。没有可带的条目时返回空串。 */
   loadWorldbookContent: (scanText: string) => Promise<string>;
 }
 
@@ -79,7 +71,6 @@ export const DEFAULT_DECISION_RECALL_SOURCES_ACU: DecisionRecallSources_ACU = {
   loadWorldbookContent: loadDecisionRecallWorldbookContent_ACU,
 };
 
-/** 纪要索引正文里出现的编码；一个都对不上时返回 null（退回从全部纪要里选）。 */
 export function collectIndexedCodes_ACU(content: string | null, rows: readonly DecisionRecallRow_ACU[]): Set<string> | null {
   if (!content) return null;
   const tokens = new Set(content.split(/[\s|,，、;；<>]+/).map(token => token.trim()).filter(Boolean));

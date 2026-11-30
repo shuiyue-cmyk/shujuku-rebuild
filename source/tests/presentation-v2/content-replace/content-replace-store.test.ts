@@ -1,8 +1,4 @@
-/**
- * content-replace-store — 正文替换设置边界与快捷操作
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createSettings() {
@@ -123,12 +119,10 @@ describe('useContentReplaceStore', () => {
   it('[MVU联动] 闸门恒开启：store 不再持有开关，保存时不写顶层键', async () => {
     const { store, settings, saveSettings } = await setupStore();
 
-    // 开关已删除：store 上无该字段，联动永远生效
     expect((store as any).mvuGateEnabled).toBeUndefined();
     expect(settings.mvuGateEnabled).toBeUndefined();
     expect(settings.contentOptimizationSettings.mvuGateEnabled).toBeUndefined();
 
-    // 任意一次保存都不应写出该键
     store.setBoolean('showDiff', false);
     expect(saveSettings).toHaveBeenCalled();
     expect(settings.mvuGateEnabled).toBeUndefined();
@@ -418,7 +412,6 @@ describe('useContentReplaceStore', () => {
     expect(cfg.showDiff).toBe(false);
     expect(cfg.minLength).toBe(200);
     expect(cfg.extractTags).toBe('content');
-    // 草稿仍在编辑器里，没有被基础字段保存冲掉
     expect(store.promptGroup[0].content).toBe('半截草稿，没有占位符');
     expect(store.promptDirty).toBe(true);
   });

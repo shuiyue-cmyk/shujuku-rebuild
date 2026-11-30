@@ -1,4 +1,4 @@
-/** @vitest-environment jsdom */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, defineComponent, h, nextTick, ref } from 'vue';
 
@@ -25,7 +25,6 @@ async function mount() {
   const app = createApp(defineComponent({ setup: () => () => h(Panel, { open: true, agentControl, onCurrentWorldbookChanged: current, onGlobalTemplateSaved: global, onClose: closed }) }));
   const portal = document.createElement('div'); portal.id = 'ub-portal'; document.body.appendChild(portal);
   const host = document.createElement('div'); document.body.appendChild(host); app.mount(host); mounted.push({ app, el: host }); await nextTick();
-  // 面板经 Teleport 渲染进 #ub-portal，断言范围取整个 portal。
   return { agentControl, current, global, closed, el: portal };
 }
 function click(el: HTMLElement, text: string) { const button = [...el.querySelectorAll('button')].find(item => item.textContent?.trim() === text) as HTMLButtonElement; expect(button).toBeTruthy(); button.click(); }

@@ -1,12 +1,6 @@
-/**
- * service/template/chat-scope/index.ts — 统一 re-export
- * 保持外部 import { xxx } from '.../chat-scope' 路径不变
- */
 
-// 共享基础函数
 export { normalizeChatScopedConfigSource_ACU, normalizeGuideData_ACU } from './chat-scope-base';
 
-// A 组：Plot Scope 管理
 export {
     sanitizePlotSettingsSnapshotForChat_ACU,
     getCurrentChatPlotScopeState_ACU,
@@ -15,7 +9,6 @@ export {
     clearCurrentChatPlotScopeState_ACU,
 } from './chat-scope-plot';
 
-// B+C 组：Template Scope 管理 + Global Template
 export {
     normalizeTemplateScopeMode_ACU,
     normalizeTemplateScopeIsolationKey_ACU,
@@ -32,7 +25,6 @@ export {
     getGlobalTemplateSnapshotForCurrentProfile_ACU,
 } from './chat-scope-template';
 
-// D 组：Sheet Guide 数据操作
 export {
     materializeDataFromSheetGuide_ACU,
     migrateLegacyTemplateScopeForCurrentChat_ACU,
@@ -50,7 +42,6 @@ export {
     buildChatSheetGuideDataFromTemplateObj_ACU,
 } from './chat-scope-guide';
 
-// E 组：Sheet 排序和清洗
 export {
     getSortedSheetKeys_ACU,
     buildGuidedBaseDataFromSheetGuide_ACU,
@@ -60,7 +51,6 @@ export {
     getTemplateSheetKeys_ACU,
 } from './chat-scope-sheet';
 
-// F 组：模板范围（只有模板声明的表与列参与填表/快照/prompt）
 export {
     resolveTemplateScope_ACU,
     filterSheetKeysByTemplateScope_ACU,

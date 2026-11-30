@@ -55,15 +55,9 @@ export interface TableCheckpointRestoreResult_ACU {
 }
 
 export interface TableCheckpointRestoreOptions_ACU {
-  /**
-   * 这份数据实际覆盖到第几楼（AI 楼层，1 基）。缺省 = 现行行为：
-   * 追平前沿即恢复帧所在的最新 AI 楼层，剩余楼层视为已填（「一键追平」显示已追平）。
-   * 填写后前沿下修到该楼层，追平从「该楼层 + 1」开始规划；对所有被恢复的表生效。
-   */
   restoredUpToAiFloor?: number;
 }
 
-/** 归一化覆盖楼层声明：仅接受正整数，其他一律视为未填写。 */
 function normalizeRestoredUpToAiFloor_ACU(value: unknown): number | undefined {
   const floor = Number(value);
   return Number.isInteger(floor) && floor > 0 ? floor : undefined;
@@ -129,9 +123,6 @@ function assertMatchingSheetSchema_ACU(leftSheet: any, rightSheet: any, key: str
   }
 }
 
-/**
- * 仅比较同一 Checkpoint 文件内的 runtime/template/guide 快照；绝不读取目标聊天当前模板。
- */
 function assertCheckpointSchemaConsistency_ACU(
   tableSnapshot: TableDataObject_ACU,
   templateData: TableDataObject_ACU,
@@ -193,8 +184,6 @@ function normalizeCheckpointPayload_ACU(raw: unknown): TableCheckpointFileV1_ACU
   };
   if (!checkpoint.integrity.payloadHash) throw new Error('Checkpoint 缺少完整性哈希。');
   const { integrity, ...payload } = checkpoint;
-  // 先验证文件原始内容的哈希，再修复历史版本错误追加的尾标记；否则会把被篡改
-  // 的文件误当作可兼容旧文件。修复后重签内部对象，使 parse → restore 幂等。
   if (payloadHash_ACU(payload) !== integrity.payloadHash) throw new Error('Checkpoint 完整性校验失败，文件可能已损坏或被篡改。');
   const repairedLegacyAutoMergedTails = repairCheckpointLegacyAutoMergedTails_ACU(tableSnapshot, templateData, guideData);
   assertCanonicalCheckpointRows_ACU(tableSnapshot, 'tableSnapshot');
@@ -341,8 +330,6 @@ export async function restoreTableCheckpointToLatestAi_ACU(
   let checked: TableCheckpointFileV1_ACU;
   let chat: any[];
   let targetMessageIndex: number;
-  // 恢复帧 reason 必须仍是 init：shouldCheckpoint 只认 init/migration，改成别的会让
-  // 恢复不写 checkpoint。覆盖楼层声明因此走 checkpoint 的进度载体字段，而不是动 reason。
   const restoredUpToAiFloor = normalizeRestoredUpToAiFloor_ACU(options.restoredUpToAiFloor);
   let isolationKey: string;
   let provider: ReturnType<typeof getStorageProvider>;

@@ -1,7 +1,3 @@
-/**
- * tests/service/table/v2-replay-session.test.ts
- * evidence 复用新鲜度：结构映射与 options 指纹任一变化即失效（fail-open 回冷 replay）。
- */
 import { describe, expect, it } from 'vitest';
 
 import {

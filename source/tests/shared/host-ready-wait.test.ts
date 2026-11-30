@@ -1,15 +1,3 @@
-/**
- * tests/shared/host-ready-wait.test.ts
- * T3 就绪等待：waitForAcuHostReady 的语义锁 + 新抽出的唯一 TT 等待器。
- *
- * 锁住的语义（重构前后必须一致，任一条变红即行为回退）：
- * - H1：宿主类型每轮重估（__TAURITAVERN__ 可能晚于扩展注入才出现，不许循环外固化）；
- * - 拒绝恢复：TT ready 被拒绝不直接成功也不 abort，继续轮询等恢复或超时；
- * - 尾判：超时后按当时状态终判（就绪了即真），不挂起；
- * - 非 TT：上下文就绪即真，不碰 TT 等待。
- * 新等待器 awaitAcuTauriReady_ACU：布尔/真值对象立即判、promise 限时等
- * （解决→真；拒绝→假；超时→重读一次再判），缺席为假，绝不抛错。
- */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { waitForAcuHostReady } from '../../src/shared/host-bridge';
@@ -56,9 +44,6 @@ describe('waitForAcuHostReady（语义锁）', () => {
 
   it('迟到的 TT 其 ready promise 会被等待（而非按固化非 TT 直接放行）', async () => {
     let resolveReady!: () => void;
-    // 上下文与 TT 都迟到：t=0 时首轮必须空转。解决延迟放到一轮（100ms）之外——
-    // 若实现把宿主类型固化为非 TT，会在约 100ms 后按非 TT 放行返回 true（<250ms 即红）；
-    // 正确实现等 promise 到 t≈320ms 才真。只设下界（抖动只会让耗时更长）。
     installFakeWindow({});
     setTimeout(() => {
       g.window = {
@@ -79,8 +64,6 @@ describe('waitForAcuHostReady（语义锁）', () => {
       SillyTavern: { getContext: () => readyContext() },
       __TAURITAVERN__: { ready: rejected },
     });
-    // 恢复通道是宿主替换 __TAURITAVERN__.ready 本体（被拒绝的 promise 对象恒真值，
-    // 会一直遮蔽 MAIN_READY 旗标——这是保守的 fail-closed，尾判 + 版本闸门 fail-open 兜底，不碰）。
     setTimeout(() => { g.window.__TAURITAVERN__ = { ready: true }; }, 30);
     await expect(waitForAcuHostReady(1000)).resolves.toBe(true);
   });

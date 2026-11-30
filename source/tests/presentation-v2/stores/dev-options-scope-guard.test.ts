@@ -1,8 +1,4 @@
-/**
- * dev-options-store — 提示词额外要求的总开关、「附加的提示词」与「附加到」勾选：归一化、落盘、refresh 同步到服务层。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';

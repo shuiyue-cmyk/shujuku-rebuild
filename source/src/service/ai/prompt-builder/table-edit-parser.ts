@@ -1,9 +1,3 @@
-/**
- * service/ai/prompt-builder/table-edit-parser.ts
- * AI 响应表格编辑解析 — <tableEdit> 块提取 + 指令解析 + 编辑应用
- * 从 prompt-builder.ts 拆出（L502-L1519）
- * JSON 清洗管线已提取到 json-sanitizer.ts
- */
 import { currentJsonTableData_ACU, settings_ACU } from '../../runtime/state-manager';
 import { ensureStableRowIdsForSeedRows_ACU, getEffectiveSeedRowsForSheet_ACU, getSortedSheetKeys_ACU } from '../../template/chat-scope';
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../../shared/utils';
@@ -13,10 +7,6 @@ import { isSqliteMode } from '../../table/storage-mode';
 import { stripJsonCommentsPreservingStrings_ACU } from '../../../shared/json-helpers';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../../shared/stable-row-id-allocator';
 
-  /**
-   * 只对 JSON 双引号字符串之外的结构文本做容错：字符串内的全角冒号、`\n` 转义、`'+'`
-   * 都是单元格内容，必须原样交给 JSON.parse（`\n` 由它解码成真换行）。
-   */
   function mapOutsideJsonStrings_ACU(text: string, mapOutside: (segment: string) => string): string {
     let result = '';
     let segmentStart = 0;
@@ -52,7 +42,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     return cleaned;
   }
 
-  /** 只剥整段协议外壳，保留指令内的引号、转义和用户文本。 */
   function unwrapTableEditContent_ACU(content: string): string {
     let text = content.trim();
     for (;;) {
@@ -151,34 +140,26 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 
     const extracted = extractTableEditInner_ACU(responseForParsing, { allowNoTableEditTags: true });
     if (!extracted) {
-        // 无块 = 零操作提交语义（v9.1.5 行为，勿改回 model 重试）：返回布尔 true，
-        // 编排层按 parseSuccess=true 走零修改提交（不烧 AI 重试，也不是 precondition 失败）；
-        // logWarn 仅控制台观测。与「块存在但指令全被模式门过滤」的 precondition 分类
-        // （success=false + appliedEdits=0 + failedEdits=0 → zeroOpRejection）是两个不同场景。
         logWarn_ACU('No recognizable table edit block found (missing <tableEdit> boundary and/or incomplete <!-- --> wrapper).');
         return true;
     }
 
     const editsString = unwrapTableEditContent_ACU(extracted.inner);
     if (!editsString) {
-        // 空块与无块同语义：零操作提交（true），不烧 AI 重试；warn 级对齐无块路径（不假成功静默）。
         logWarn_ACU('Empty <tableEdit> block. No edits to apply.');
         return true;
     }
 
-    // SQLite SQL 写入必须由 table-update-commit 公共提交模型执行；解析器不得直接改运行时 DB。
     if (isSqliteMode() && isSqlContent(editsString)) {
         const message = 'SQLite SQL tableEdit must be applied through table update commit model.';
         logError_ACU(`[SQL Mode] ${message}`);
         throw new Error(message);
     }
     
-    // 指令重组：处理 AI 生成的多行指令
     const originalLines = editsString.split('\n');
     const commandLines = [];
     let commandReconstructor = '';
     let isInJsonBlock = false;
-    // 上一行停在 JSON 字符串内部：这次换行是单元格内容，拼接时写成 \n 转义而不是空格。
     let endsInsideJsonString = false;
 
     originalLines.forEach(line => {
@@ -224,7 +205,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         commandLines.push(commandReconstructor);
     }
     
-    // 二次处理：拆分挤在一行里的多条指令
     const finalCommandLines: string[] = [];
     commandLines.forEach(line => {
         const multiCommandPattern = /(?:^|;\s*)((?:insertRow|deleteRow|updateRow)\s*\()/g;
@@ -251,7 +231,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     let failedEdits = 0;
     const editCountsByTable: Record<string, number> = {};
 
-    // 指令解析函数
     const parseTableEditCommandLine_ACU = (rawLine: string) => {
         try {
             let commandLineWithoutComment = stripJsonCommentsPreservingStrings_ACU(rawLine).trim();
@@ -315,7 +294,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         }
     };
 
-    // 总结表/总体大纲同步新增检查
     let summaryInsertCount = 0;
     let outlineInsertCount = 0;
     const standardizedFillEnabled = settings_ACU?.standardizedTableFillEnabled !== false;
@@ -341,7 +319,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         logWarn_ACU(`[屏蔽] 总结表/总体大纲新增不同步：总结=${summaryInsertCount}, 大纲=${outlineInsertCount}，本轮两表均不写入。`);
     }
 
-    // seedRows 物化
     const materializeSeedRowsIfNeeded_ACU = (table: any) => {
         try {
             if (!table || typeof table !== 'object') return;
@@ -355,7 +332,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
             }
             if (!Array.isArray(sr) || sr.length === 0) return;
             const headerRow = Array.isArray(table.content[0]) ? JSON.parse(JSON.stringify(table.content[0])) : ["row_id"];
-            // seedRows 是明确的新行来源；在物化时分配身份，不能把空 row_id 留给 V2 persist 拒绝。
             const seed = ensureStableRowIdsForSeedRows_ACU(sr);
             table.content = [headerRow, ...seed];
         } catch (e) { logWarn_ACU('[表格编辑] restoreSeedRows 失败:', e); }
@@ -378,7 +354,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         logWarn_ACU(`[表格编辑] 指令索引无效: ${detail}; command="${line}"`);
     };
 
-    // 逐条应用编辑指令
     finalCommandLines.forEach(line => {
         const parsed = parseTableEditCommandLine_ACU(line);
         if (!parsed) {
@@ -410,7 +385,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                     const isManualMode = (updateMode && updateMode.startsWith('manual'));
 
                     if (isUnifiedMode) {
-                        // 允许所有操作
                     } else if (isStandardMode && isSummaryTable) {
                         if (isManualMode) {
                             logDebug_ACU(`[屏蔽] 标准表更新模式(手动)：忽略总结表/总体大纲的insertRow操作 (tableIndex: ${tableIndex}, tableName: ${table.name})`);
@@ -484,7 +458,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                     const isManualMode = (updateMode && updateMode.startsWith('manual'));
 
                     if (isUnifiedMode) {
-                        // 允许所有操作
                     } else if (isStandardMode && isSummaryTable) {
                         if (isManualMode) {
                             logDebug_ACU(`[屏蔽] 标准表更新模式(手动)：忽略总结表/总体大纲的deleteRow操作 (tableIndex: ${tableIndex}, tableName: ${table.name})`);
@@ -497,8 +470,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                         }
                     }
                     if (table && table.content && table.content.length > rowIndex + 1) {
-                        // 行锁与 SQL 模式差异回滚语义对齐：锁定行不可被删除。
-                        // 传入工作副本 content：身份锁按当前副本解析，插行/删行后不错位。
                         const deleteLockState = sheetKey ? getTableLocksForSheet_ACU(sheetKey, table.content) : { rows: new Set(), cols: new Set(), cells: new Set() };
                         if (deleteLockState.rows.has(rowIndex)) {
                             logDebug_ACU(`[锁定] 行锁定阻止 deleteRow (tableIndex: ${tableIndex}, rowIndex: ${rowIndex})`);
@@ -556,7 +527,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                     const isManualMode = (updateMode && updateMode.startsWith('manual'));
 
                     if (isUnifiedMode) {
-                        // 允许所有操作
                     } else if (isStandardMode && isSummaryTable) {
                         if (isManualMode) {
                             logDebug_ACU(`[屏蔽] 标准表更新模式(手动)：忽略总结表/总体大纲的updateRow操作 (tableIndex: ${tableIndex}, tableName: ${table.name})`);
@@ -569,7 +539,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
                         }
                     }
                     if (table && table.content && table.content.length > rowIndex + 1 && typeof data === 'object') {
-                        // 传入工作副本 content：身份锁按当前副本解析索引，前序 insertRow/deleteRow 不会造成锁错位。
                         const lockState = sheetKey ? getTableLocksForSheet_ACU(sheetKey, table.content) : { rows: new Set(), cols: new Set(), cells: new Set() };
                         if (lockState.rows.has(rowIndex)) {
                             logDebug_ACU(`[锁定] 行锁定阻止 updateRow (tableIndex: ${tableIndex}, rowIndex: ${rowIndex})`);
@@ -601,7 +570,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         }
     });
 
-    // 将统计信息写入表格对象
     Object.keys(editCountsByTable).forEach(tableName => {
         const sheetKey = Object.keys(tableData).find(k => tableData[k].name === tableName);
         if (sheetKey) {
@@ -612,7 +580,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         }
     });
     
-    // 收集所有被修改的表格 key
     const modifiedSheetKeys: string[] = [];
     Object.keys(editCountsByTable).forEach(tableName => {
         if (editCountsByTable[tableName] > 0) {
@@ -628,14 +595,11 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         modifiedKeys: modifiedSheetKeys,
         appliedEdits,
         failedEdits,
-        // 全部解析后的指令数：编排层据此识别「全部被模式门静默过滤」的空指令场景
-        // （appliedEdits===0 && failedEdits===0 → 零操作提交，precondition，不烧 AI 重试）。
         totalCommands,
         error: success ? '' : `解析或应用失败：${totalCommands} 条指令中成功 0 条，失败 ${failedEdits} 条。`,
     };
   }
 
-  /** 对当前运行时表格直接解析应用的便捷入口；运行时填表链路都走 parseAndApplyTableEditsToData_ACU，这里留给测试使用。 */
   export function parseAndApplyTableEdits_ACU(aiResponse: string, updateMode = 'standard') {
     if (!currentJsonTableData_ACU) {
         logError_ACU('Cannot apply edits, currentJsonTableData_ACU is not loaded.');
@@ -644,10 +608,6 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     return parseAndApplyTableEditsToData_ACU(aiResponse, currentJsonTableData_ACU, updateMode);
   }
 
-  /**
-   * 检测 <tableEdit> 内容是否为 SQL 语句
-   * 跳过空行和注释行后，检查第一条非空行是否以 SQL 关键字开头
-   */
   export function isSqlContent(content: string): boolean {
     const lines = unwrapTableEditContent_ACU(content).split('\n');
     let inBlockComment = false;
@@ -656,9 +616,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
       if (!trimmed) continue;
       if (trimmed.charCodeAt(0) === 0xFEFF) trimmed = trimmed.slice(1).trim();
       if (!trimmed) continue;
-      // 跳过 SQL 注释
       if (trimmed.startsWith('--')) continue;
-      // 跳过块注释：单行 /* ... */ 整行跳过；多行块注释的续行（* xxx）与收尾行（*/）也跳过
       if (trimmed.startsWith('/*') && trimmed.includes('*/')) continue;
       if (trimmed.startsWith('/*')) { inBlockComment = true; continue; }
       if (inBlockComment) {
@@ -667,9 +625,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
         trimmed = trimmed.slice(endIdx + 2).trim();
         if (!trimmed) continue;
       }
-      // 跳过 HTML 注释残留
       if (trimmed.startsWith('<!--') || trimmed.startsWith('-->')) continue;
-      // 检查是否以 SQL 关键字开头
       const sqlKeywords = /^(INSERT|UPDATE|DELETE|ALTER|BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|CREATE|DROP|REPLACE|SELECT|WITH|PRAGMA|VACUUM|REINDEX|ANALYZE|ATTACH|DETACH)\b/i;
       return sqlKeywords.test(trimmed);
     }

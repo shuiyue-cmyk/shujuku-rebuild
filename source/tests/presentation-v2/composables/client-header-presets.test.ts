@@ -32,7 +32,6 @@ describe('client-header-presets · 客户端伪装头预设', () => {
   it('切换预设：旧预设的独有受管键被清除，不留残留', () => {
     const withZcode = applyClientHeaderPreset_ACU('', zcodePreset);
     const switched = applyClientHeaderPreset_ACU(withZcode, claudePreset);
-    // zcode 独有的 HTTP-Referer/X-Title 属受管键，切到 claude 时被移除
     expect(switched).not.toContain('HTTP-Referer');
     expect(switched).not.toContain('X-Title');
     expect(switched).toContain('x-app: cli');
@@ -46,7 +45,6 @@ describe('client-header-presets · 客户端伪装头预设', () => {
     expect(matchClientHeaderPreset_ACU(withClaude)).toBe('claude-code');
     expect(matchClientHeaderPreset_ACU('Authorization: Bearer sk-xxx')).toBe('');
     expect(matchClientHeaderPreset_ACU('')).toBe('');
-    // 同键不同值（用户改过 UA 版本号）→ 不回显预设
     expect(matchClientHeaderPreset_ACU('x-app: cli\nUser-Agent: claude-cli/9.9.9 (external, cli)')).toBe('');
   });
 
@@ -59,7 +57,6 @@ describe('client-header-presets · 客户端伪装头预设', () => {
   });
 });
 
-// 版本刷新与新预设判别：查证于 2026-09-27，证据见数据文件头注释
 describe('client-header-presets · 版本刷新与新预设（2026-09-27 查证）', () => {
 
   it('被刷新的旧版本串不再残留于任何预设', () => {

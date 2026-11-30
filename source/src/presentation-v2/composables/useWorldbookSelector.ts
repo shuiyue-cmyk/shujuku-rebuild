@@ -1,8 +1,3 @@
-/**
- * useWorldbookSelector — D8 业务组件配套数据层（阶段 2 / D21.3）
- *
- * 列出宿主全部世界书 + 当前角色卡主世界书。`.vue` 不直接 import service。
- */
 import { ref, shallowRef } from 'vue';
 import { getWorldbookNames_ACU } from '../../service/worldbook/pipeline';
 import { getCurrentCharPrimaryLorebook_ACU } from '../../service/worldbook/worldbook-service';
@@ -24,8 +19,6 @@ export function useWorldbookSelector(): UseWorldbookSelector {
   const status = ref<WorldbookLoadStatus>('idle');
   const error = ref<string>('');
 
-  // 加载代次：挂载与切换聊天会叠加刷新，只有最新一次能发布结果（上游 #45：旧聊天较慢的刷新
-  // 后到会把角色主世界书覆盖回旧角色）。
   let loadSeq = 0;
 
   async function refresh(): Promise<void> {
@@ -33,7 +26,6 @@ export function useWorldbookSelector(): UseWorldbookSelector {
     status.value = 'loading';
     error.value = '';
     try {
-      // 列表读取失败要进 error 状态，不能伪装成「没有世界书」；主世界书读不到只降级为 null
       const [list, primary] = await Promise.all([
         getWorldbookNames_ACU(),
         getCurrentCharPrimaryLorebook_ACU().catch((): string | null => null),

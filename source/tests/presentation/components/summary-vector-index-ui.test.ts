@@ -42,7 +42,6 @@ vi.mock('../../../src/data/repositories/profile-repo', () => ({
 }));
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: h.toast }));
 vi.mock('../../../src/presentation/theme/custom-confirm', () => ({ showCustomConfirm_ACU: h.confirm }));
-// 重建确认的聊天身份复核走真实的 chat-action-scope，只把身份源（state-manager）换成可控值
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   get currentChatFileIdentifier_ACU() { return h.chatIdentity; },
   getCurrentIsolationKey_ACU: () => '',
@@ -181,7 +180,6 @@ describe('summary vector index UI recovery', () => {
     const result = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput: '继续', source: 'test' });
 
     expect(h.rebuild).not.toHaveBeenCalled();
-    // 沿用首轮的 rebuild_required 跳过结果：发送层的租约复检会因切聊天停掉这次生成
     expect(result).toMatchObject({ skipped: true, reason: 'legacy_vector_scheme_rebuild_required' });
     expect(h.toast).toHaveBeenCalledWith('warning', expect.stringContaining('已切换'));
   });

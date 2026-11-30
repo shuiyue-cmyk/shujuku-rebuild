@@ -1,7 +1,3 @@
-/**
- * tests/service/vector/summary-vector-index-chat-deletion-gc.test.ts
- * P7：聊天删除向量清理的安全边界与清理编排验收。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -24,7 +20,6 @@ vi.mock('../../../src/data/storage/vector-index-hot-cache', () => ({
 }));
 vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
   loadVectorIndexRegistry_ACU: async () => ({ version: 1, updatedAt: '', files: h.registryFiles }),
-  // 与真实实现同语义：新条目自带 scope 优先，旧条目退回路径反解。
   resolveVectorIndexRegistryFileScope_ACU: (file: any) => file?.scope ?? h.decodeScope(String(file?.path || '')),
 }));
 vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
@@ -86,9 +81,7 @@ describe('cleanupSummaryVectorIndexForDeletedChat_ACU 安全边界', () => {
 
   it('确认无同名存活后：从 registry（新条目 scope 字段 + 旧条目路径反解）收集 scope，清 IDB 并以 scopeHints 调 Safe GC', async () => {
     h.registryFiles = [
-      // 新格式：路径 token 是不可逆指纹，身份来自 registry 自带的 scope 字段。
       registryFile('TavernDB_ACU_vector_v2_fingerprintA_snap_x_wg_snapshot', { chatKey: 'deleted-chat', isolationKey: 'default', sourceTableKey: 'summary' }),
-      // 旧格式：无 scope 字段，靠无损路径 token 反解；与上面同 scope，应去重成 1 个。
       registryFile('TavernDB_ACU_vector_v2_tokenA_snap_old_wg_snapshot'),
       registryFile('TavernDB_ACU_vector_v2_tokenB_snap_y_wg_snapshot'),
       registryFile('legacy_path_without_token'),
@@ -103,10 +96,8 @@ describe('cleanupSummaryVectorIndexForDeletedChat_ACU 安全边界', () => {
     const result = await cleanupSummaryVectorIndexForDeletedChat_ACU('deleted-chat.jsonl');
 
     expect(result).toMatchObject({ performed: true, scopeCount: 1, deletedFileCount: 1 });
-    // IDB 清理按 chatKey partial scope，一次清空该聊天全部残留。
     expect(h.deleteHotCacheByScope).toHaveBeenCalledWith({ chatKey: 'deleted-chat', isolationKey: '', sourceTableKey: '' });
     expect(h.clearFlushTasksByScope).toHaveBeenCalledWith({ chatKey: 'deleted-chat', isolationKey: '', sourceTableKey: '' });
-    // Safe GC 只带被删聊天的 scope hints，不包含其他聊天。
     expect(h.safeGc).toHaveBeenCalledWith({
       scopeHints: [expect.objectContaining({ chatKey: 'deleted-chat' })],
     });
@@ -179,8 +170,6 @@ describe('sweepOrphanSummaryVectorIndexFiles_ACU 孤儿清扫', () => {
   });
 
   it('群组枚举不可用时即使 registry 存在群组聊天 scope 也不得判孤儿（fail-safe）', async () => {
-    // 回归 F1：网关在 groups 字段缺失时曾返回"只有角色聊天"的残缺枚举，
-    // 存活群组聊天会被孤儿清扫误判并删除其向量外置文件。
     h.aliveChatNames = null;
     h.registryFiles = [registryFile('path-group-live')];
     h.decodeScope.mockImplementation((path: string) => (
@@ -198,8 +187,6 @@ describe('sweepOrphanSummaryVectorIndexFiles_ACU 孤儿清扫', () => {
   });
 
   it('24 小时节流：连续两次调用第二次跳过', async () => {
-    // 节流依赖 localStorage；node 环境无此对象时源码 fail-open（不节流），
-    // 这里 stub 内存实现验证节流路径本身。
     const store = new Map<string, string>();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => store.get(key) ?? null,

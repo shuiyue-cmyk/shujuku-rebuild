@@ -29,7 +29,6 @@ const { mockCallAIWithPreset, mockLogError, mockCompileTemplateAssistantDraft, m
 
 vi.mock('../../../src/service/ai/api-call', () => ({
   callAIWithPreset_ACU: mockCallAIWithPreset,
-  // 与真实 isRetryableAiRequestError_ACU 同语义（Abort 立停、408/429/5xx + TimeoutError 放行），供单发重试包装的 catch 路径使用。
   isRetryableAiRequestError_ACU: (error: any) => {
     const status = Number(error?.status);
     if (String(error?.name || '') === 'AbortError') return false;
@@ -174,7 +173,6 @@ describe('template assistant service', () => {
     settings_ACU.tableApiPresetOverridesByName = { 背包表: 'preset-beta', 行囊表: 'preset-wrong' };
     try {
       const tempData = buildTempData_ACU();
-      // 草稿改名未提交：草稿名「行囊表」，已保存名仍是「背包表」
       tempData.sheet_a.name = '行囊表';
       const templateBaseData = buildTempData_ACU();
       templateBaseData.sheet_a.name = '背包表';
@@ -183,7 +181,6 @@ describe('template assistant service', () => {
 
       await generateTemplateAssistantDraft_ACU({ tempData, templateBaseData, currentSheetKey: 'sheet_a', sheetOrder: ['sheet_a'], userRequest: '修改当前表', protocolVersion: 2 });
 
-      // 命中已保存名「背包表」上的覆盖，而不是草稿名「行囊表」上的
       expect(mockCallAIWithPreset).toHaveBeenCalledWith(expect.any(Array), 'preset-beta', undefined, undefined, { needsJsonFormat: true, sessionNamespace: 'template-assistant' });
     } finally {
       settings_ACU.tableApiPresetOverridesByName = savedOverrides;
@@ -521,7 +518,6 @@ describe('template assistant service', () => {
     const fp = buildTemplateAssistantFingerprint_ACU(tempData);
     mockCallAIWithPreset.mockResolvedValue(`<templateAssistantDraft>{"protocolVersion":2,"mode":"modify_current_template_incremental","requestId":"req-first-round","baseFingerprint":"${fp}","atomic":true,"selectedSheetKey":"sheet_a","summary":"第一轮","warnings":[],"operations":[{"op":"patch_sheet_update_config","sheetKey":"sheet_a","patch":{"contextDepth":8}}]}</templateAssistantDraft>`);
 
-    // 有历史：传入 maxRounds=3 也必须只跑 1 轮
     const result = await runTemplateAssistantSession_ACU({
       tempData,
       currentSheetKey: 'sheet_a',
@@ -537,7 +533,6 @@ describe('template assistant service', () => {
     expect(result.session.roundsExecuted).toBe(1);
     expect(result.session.maxRounds).toBe(1);
     expect(result.session.stopReason).toBe('success');
-    // 单轮：compileResult 直接取该轮结果（与 generateTemplateAssistantDraft_ACU 语义一致）
     expect(result.compileResult).toBe(result.rounds[0]?.perRoundCompileResult);
     expect(result.session.finalWorkingFingerprint).toBe(buildTemplateAssistantFingerprint_ACU(result.compileResult.candidateData || tempData));
   });
@@ -566,10 +561,7 @@ describe('template assistant service', () => {
   it('环境失败（sql.js 引擎不可用）不重试、不消耗 repairRetries、不回喂 AI（T6）', async () => {
     const tempData = buildTempData_ACU();
     const fp = buildTemplateAssistantFingerprint_ACU(tempData);
-    // AI 先正常返回合法 draft，环境失败只来自 preflight（SqliteRuntimeUnavailableError_ACU）。
     mockCallAIWithPreset.mockResolvedValue(`<templateAssistantDraft>{"protocolVersion":2,"mode":"modify_current_template_incremental","requestId":"req-env","baseFingerprint":"${fp}","atomic":true,"selectedSheetKey":"sheet_a","summary":"环境失败","warnings":[],"operations":[]}</templateAssistantDraft>`);
-    // 仅第一次 preflight 调用（generate 内）reject 环境错误：
-    // environment 分支会 break，最终 preflight 不会被执行，无需 Once。
     mockPreflightSchemaMigrations.mockRejectedValueOnce(
       new SqliteRuntimeUnavailableError_ACU('sql.js 初始化失败: both async and sync fetching of the wasm failed'),
     );
@@ -584,11 +576,9 @@ describe('template assistant service', () => {
       protocolVersion: 2,
     });
 
-    // 环境失败立即终止：不可重试、不消耗 repairRetriesUsed、stopReason 独立。
     expect(result.session.stopReason).toBe('environment_failure');
     expect(result.session.repairRetriesUsed).toBe(0);
     expect(result.session.lastFailure?.kind).toBe('environment');
-    // 不把 sql.js 错误当修复上下文回喂 AI：repairReason 不进入下一轮（无下一轮，且未重试）。
     expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
     expect(result.rounds).toHaveLength(0);
   });
@@ -712,7 +702,6 @@ describe('template assistant service', () => {
     const tempData = buildTempData_ACU();
     const fp = buildTemplateAssistantFingerprint_ACU(tempData);
     const okDraft = `<templateAssistantDraft>{"protocolVersion":2,"mode":"modify_current_template_incremental","requestId":"req-ok","baseFingerprint":"${fp}","atomic":true,"selectedSheetKey":"sheet_a","summary":"ok","warnings":[],"operations":[]}</templateAssistantDraft>`;
-    // 第 1 轮：解析失败；第 2 轮（修复重试）：成功产出空操作 draft
     mockCallAIWithPreset
       .mockResolvedValueOnce('不是 JSON 的解释文本')
       .mockResolvedValueOnce(okDraft);
@@ -729,7 +718,6 @@ describe('template assistant service', () => {
 
     expect(result.session.stopReason).toBe('empty_operations');
     expect(result.session.repairRetriesUsed).toBe(1);
-    // 成功路径清空 lastFailure，避免面板误显示失败横幅
     expect(result.session.lastFailure).toBeNull();
     expect(result.session.lastErrorMessage).toBe('');
     expect(result.rounds).toHaveLength(1);
@@ -749,8 +737,6 @@ describe('template assistant service', () => {
     const runGuard = guard.createRunGuard();
     let cancelled = false;
 
-    // 单轮：onRoundComplete 在 AI 返回后触发。回调中 cancel 后，
-    // service 必须在收尾前再次确认会话活动，并抛出停止错误，而不是提交成功结果。
     await expect(runTemplateAssistantSession_ACU({
       tempData,
       currentSheetKey: 'sheet_a',
@@ -787,7 +773,6 @@ describe('template assistant service', () => {
     mockCallAIWithPreset.mockResolvedValue(`<templateAssistantDraft>{"protocolVersion":2,"mode":"modify_current_template_incremental","requestId":"req-signal","baseFingerprint":"${fp}","atomic":true,"selectedSheetKey":"sheet_a","summary":"x","warnings":[],"operations":[]}</templateAssistantDraft>`);
 
     const guard = createTemplateAssistantSessionGuard_ACU();
-    // 先初始化 AbortController，使 runGuard.signal 非空
     guard.getSignal();
     const runGuard = guard.createRunGuard();
 
@@ -909,7 +894,6 @@ describe('template assistant service', () => {
       generateTemplateAssistantDraft_ACU({ tempData, currentSheetKey: 'sheet_a', sheetOrder: ['sheet_a'], userRequest: '修改当前表', protocolVersion: 3 }),
     ).rejects.toMatchObject({ failureKind: 'validate' });
 
-    // v2 请求接受 v1 输出（存量兼容）
     mockCallAIWithPreset.mockResolvedValue(`<templateAssistantDraft>{"protocolVersion":1,"mode":"modify_current_template_incremental","baseFingerprint":"${fp}","selectedSheetKey":"sheet_a","summary":"x","warnings":[],"operations":[]}</templateAssistantDraft>`);
     const v1Result = await generateTemplateAssistantDraft_ACU({ tempData, currentSheetKey: 'sheet_a', sheetOrder: ['sheet_a'], userRequest: '修改当前表', protocolVersion: 2 });
     expect(v1Result.draft.protocolVersion).toBe(1);
@@ -919,7 +903,6 @@ describe('template assistant service', () => {
   describe('v3 上下文预算守卫', () => {
     it('v3 payload 超过预算时拒绝请求且不调用 AI（fail-closed）', async () => {
       const tempData = buildTempData_ACU();
-      // 构造超长 userRequest，使 v3 payload 超过 40,000 字符。
       const hugeRequest = '请修改当前表。' + '扩'.repeat(45_000);
       await expect(
         generateTemplateAssistantDraft_ACU({

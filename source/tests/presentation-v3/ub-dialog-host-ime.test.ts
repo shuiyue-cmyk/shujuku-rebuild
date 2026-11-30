@@ -1,8 +1,4 @@
-/**
- * 输入对话框按回车提交时，中文输入法组字中的回车（上屏）不得提交。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp, nextTick } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';

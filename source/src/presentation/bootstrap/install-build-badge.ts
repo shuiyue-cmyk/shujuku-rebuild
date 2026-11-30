@@ -1,7 +1,3 @@
-/**
- * 构建水印显示打包时注入的时间戳，用于确认设备加载的版本。
- * 仅在数据库面板打开时显示，避免遮挡聊天发送键。
- */
 export const BUILD_BADGE_ELEMENT_ID_ACU = 'acu-build-stamp-badge';
 
 export function readBuildStamp_ACU(): string {
@@ -29,12 +25,10 @@ export function installGlobalBuildBadge_ACU(): boolean {
     }
 }
 
-/** 数据库界面打开时显示水印，关闭时隐藏；水印未安装时什么都不做。 */
 export function setGlobalBuildBadgeVisible_ACU(visible: boolean): void {
     try {
         const badge = (globalThis as any).document?.getElementById(BUILD_BADGE_ELEMENT_ID_ACU);
         if (badge) badge.style.display = visible ? '' : 'none';
     } catch {
-        // 水印只是诊断辅助，失败不影响界面开关
     }
 }

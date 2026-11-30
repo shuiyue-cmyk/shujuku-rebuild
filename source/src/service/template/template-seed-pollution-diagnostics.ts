@@ -1,13 +1,3 @@
-/**
- * service/template/template-seed-pollution-diagnostics.ts — seed 双池污染只读诊断（阶段 F）
- *
- * 目标：扫描 global preset、当前 chat scope、guide seedRows、runtime/V2 数据，
- * 报告同表同 UNIQUE 值重复、content/seedRows 双池重复、模板数据与 runtime 数据不一致。
- *
- * 边界：纯只读。不写存储、不修改聊天、不触发迁移。调用方拿到报告后自行决定
- * 是否处理历史数据（当前无内置迁移动作——历史污染仅限测试版数据，不迁移；
- * 若未来出现真实用户数据污染，再按计划 F 的设计实现备份-去重-回滚迁移链）。
- */
 
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import { extractBusinessKeyColumns_ACU } from './template-data-preflight';
@@ -20,7 +10,6 @@ import { currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU } from '../../data/storage/chat-history';
 
-/** 单表 seed 污染诊断条目 */
 export interface SeedPollutionDiagnostic_ACU {
   severity: 'error' | 'warning' | 'info';
   code:
@@ -48,7 +37,6 @@ export interface SeedPollutionScanResult_ACU {
   };
 }
 
-/** 从 sheet 提取 content 数据行（不含表头）与 seedRows 数据行 */
 function collectSheetPools_ACU(sheet: any): {
   contentRows: unknown[][];
   seedRows: unknown[][];
@@ -109,9 +97,6 @@ function push_ACU(result: SeedPollutionDiagnostic_ACU[], item: SeedPollutionDiag
   result.push(item);
 }
 
-/**
- * 扫描单个 sheet 的 content/seedRows 双池重复与 seed 状态。纯只读。
- */
 export function diagnoseSheetSeedPools_ACU(
   sheet: any,
   options: {
@@ -209,17 +194,12 @@ export function diagnoseSheetSeedPools_ACU(
 
 
 
-/**
- * 全量只读扫描：global preset + 当前 chat scope + guide seedRows + runtime。
- * 不写任何存储。返回结构化诊断列表。
- */
 export function scanSeedPollution_ACU(): SeedPollutionScanResult_ACU {
   const result: SeedPollutionScanResult_ACU = {
     diagnostics: [],
     scanned: { globalPresets: 0, chatScope: 0, guideSheets: 0, runtimeSheets: 0 },
   };
 
-  // A) 当前聊天模板 scope（chat_override 快照）
   const scopeState = getCurrentChatTemplateScopeState_ACU();
   if (scopeState?.mode === 'chat_override' && typeof scopeState.templateStr === 'string') {
     result.scanned.chatScope += 1;
@@ -238,10 +218,6 @@ export function scanSeedPollution_ACU(): SeedPollutionScanResult_ACU {
     }
   }
 
-  // B) global preset 库（只读 getTemplatePreset_ACU；预设名用 listTemplatePresetNames_ACU 枚举真实预设库）。
-  // 此前读一个从未挂载的 globalThis.__templatePresetsStoreForDiagnostics_ACU，恒回退到探测
-  // 「默认模板/标准模板」两个固定名——内置默认模板不在预设库里，这一节实际从不生效。
-  // 现在直接枚举预设库；库为空时本节扫描 0 个预设（如实反映），不再猜测固定名。
   const candidates = (() => {
     try {
       return listTemplatePresetNames_ACU().map((name: any) => String(name ?? '')).filter(Boolean);
@@ -263,7 +239,6 @@ export function scanSeedPollution_ACU(): SeedPollutionScanResult_ACU {
     }
   }
 
-  // C) 当前隔离键的 guide seedRows
   const isolationKey = getCurrentIsolationKey_ACU();
   const guide = getChatSheetGuideDataForIsolationKey_ACU(isolationKey);
   if (guide && typeof guide === 'object') {
@@ -283,7 +258,6 @@ export function scanSeedPollution_ACU(): SeedPollutionScanResult_ACU {
     }
   }
 
-  // D) runtime 自身的 content/seedRows 双池（当前数据视图）
   if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
     for (const sheetKey of Object.keys(currentJsonTableData_ACU).filter(k => k.startsWith('sheet_'))) {
       const sheet = (currentJsonTableData_ACU as any)[sheetKey];

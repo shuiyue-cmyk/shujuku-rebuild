@@ -1,13 +1,3 @@
-/**
- * presentation/bootstrap/api-groups/table-lock-api.ts
- * 表格锁定 API — 行/列/单元格锁定与特殊索引锁定
- *
- * 口径说明：
- * - 表用 sheetKey（如 sheet_xxx）寻址，不是表名；
- * - rowIndex / colIndex 是 0 基的「数据行 / 数据列」下标（不含表头行与 row_id 列），
- *   与 CRUD API（updateCell / updateRow 等）里 1 表示第一个数据行的行号口径不同；
- * - 推荐用 lockTableRowById 按 row_id 加锁，插行/删行后不会锁错行。
- */
 import { currentJsonTableData_ACU } from '../../../service/runtime/state-manager';
 
 import { logError_ACU } from '../../../shared/utils';
@@ -72,7 +62,6 @@ export function createTableLockApi(_ctx: ApiGroupContext): Record<string, Functi
                 return false;
             }
         },
-        /** 按 row_id 锁定/解锁一行（推荐）；row_id 在当前表中不存在时返回 false。 */
         lockTableRowById: function(sheetKey: string, rowId: string, locked = true) {
             try {
                 const content = (currentJsonTableData_ACU as any)?.[sheetKey]?.content;
@@ -91,7 +80,6 @@ export function createTableLockApi(_ctx: ApiGroupContext): Record<string, Functi
                 return false;
             }
         },
-        /** rowIndex：0 基数据行下标（不含表头），与 CRUD API 的 1 基行号不同。 */
         lockTableRow: function(sheetKey: string, rowIndex: number, locked = true) {
             try {
                 if (!sheetKey || !Number.isFinite(rowIndex)) return false;
@@ -105,7 +93,6 @@ export function createTableLockApi(_ctx: ApiGroupContext): Record<string, Functi
                 return false;
             }
         },
-        /** colIndex：0 基数据列下标（不含 row_id 列）。 */
         lockTableCol: function(sheetKey: string, colIndex: number, locked = true) {
             try {
                 if (!sheetKey || !Number.isFinite(colIndex)) return false;
@@ -119,7 +106,6 @@ export function createTableLockApi(_ctx: ApiGroupContext): Record<string, Functi
                 return false;
             }
         },
-        /** rowIndex / colIndex：0 基数据行 / 数据列下标。 */
         lockTableCell: function(sheetKey: string, rowIndex: number, colIndex: number, locked = true) {
             try {
                 if (!sheetKey || !Number.isFinite(rowIndex) || !Number.isFinite(colIndex)) return false;

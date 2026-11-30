@@ -1,16 +1,6 @@
-/**
- * tests/service/table/table-storage-strategy.test.ts
- * 表格存储策略选择器单元测试
- *
- * 原生存储模式已移除：Provider 恒为 SqlTableService，无模式切换、无 fallback。
- * 验证 initStorageProvider/reloadStorageProvider/dispose/hydrate 的编排逻辑。
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { _resetTableWriteTransactionLocksForTest_ACU, captureTableRuntimeRevisionForWriteSet_ACU, runTableWriteTransaction_ACU } from '../../../src/service/table/table-write-transaction';
 
-// ═══════════════════════════════════════════════════════════════
-// Mock 设置
-// ═══════════════════════════════════════════════════════════════
 
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
@@ -28,15 +18,11 @@ vi.mock('../../../src/service/table/table-service', () => ({
   loadOrCreateJsonTableFromChatHistory_ACU: (...args: any[]) => mockLoadOrCreateJsonTableFromChatHistory(...args),
 }));
 
-// ═══════════════════════════════════════════════════════════════
-// 可变控制变量：控制 SQLite provider 的 loadFromData 行为
-// ═══════════════════════════════════════════════════════════════
 let sqliteLoadResult: { loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string } = { loaded: true, source: 'merged' };
 let sqliteLoadShouldThrow: Error | null = null;
 let sqliteProviderReady: boolean = true;
 let sqliteHydrateGate: Promise<{ loaded: boolean; source: 'merged' | 'initialized' | 'empty'; error?: string }> | null = null;
 
-// 记录所有创建的 provider 实例，用于验证 dispose 等调用
 let allCreatedProviders: Array<ReturnType<typeof createMockProvider>> = [];
 
 function createMockProvider(mode: 'sqlite') {
@@ -68,7 +54,6 @@ function createMockProvider(mode: 'sqlite') {
   return provider;
 }
 
-// mock SqlTableService（唯一 provider 实现）
 vi.mock('../../../src/service/table/sql-table-service', () => ({
   SqlTableService: vi.fn(() => createMockProvider('sqlite')),
 }));
@@ -107,17 +92,11 @@ describe('table-storage-strategy', () => {
     sqliteHydrateGate = null;
     allCreatedProviders = [];
     mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValue({ loaded: true, source: 'merged', data: { mate: {} } });
-    // 重置模块内部状态
     await initStorageProvider();
-    // 清空记录，让后续测试从干净状态开始
     allCreatedProviders = [];
-    // 初始化的 canonical replay 调用不计入测试断言
     mockLoadOrCreateJsonTableFromChatHistory.mockClear();
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // getActiveStorageProvider
-  // ═══════════════════════════════════════════════════════════════
   describe('getActiveStorageProvider', () => {
     it('返回已初始化实例，不触发重建', () => {
       const provider = getActiveStorageProvider();
@@ -139,9 +118,6 @@ describe('table-storage-strategy', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // initStorageProvider
-  // ═══════════════════════════════════════════════════════════════
   describe('initStorageProvider', () => {
 
     it('sqlite 初始化使用本轮 canonical 回放快照，而非 provider 自行回放聊天', async () => {
@@ -191,7 +167,6 @@ describe('table-storage-strategy', () => {
 
       const sqliteCandidate = allCreatedProviders.find(provider => provider.mode === 'sqlite');
       expect(sqliteCandidate).toBeDefined();
-      // 恰好一次：候选既不能泄漏，也不能被重复销毁。
       expect(sqliteCandidate!.dispose).toHaveBeenCalledTimes(1);
     });
 
@@ -243,9 +218,6 @@ describe('table-storage-strategy', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // reloadStorageProvider
-  // ═══════════════════════════════════════════════════════════════
   describe('reloadStorageProvider', () => {
     it('重载前后 canonical 数据一致时不推进 RuntimeRevision', async () => {
       mockLoadOrCreateJsonTableFromChatHistory.mockResolvedValue({ loaded: true, source: 'merged', data: { mate: {}, sheet_0: { content: [['row_id'], ['1']] } } });
@@ -275,12 +247,10 @@ describe('table-storage-strategy', () => {
     it('SQLite 重新加载失败时 fail-loud（不降级）', async () => {
       await initStorageProvider();
 
-      // 设置重新加载时失败
       sqliteLoadShouldThrow = new Error('重新加载失败');
 
       const result = await reloadStorageProvider();
       expect(result).toMatchObject({ ok: false, degraded: false, failureCode: 'provider_init_failed' });
-      // 旧 provider 保持可用（fail-loud 不降级也不清空运行时）
       expect(getCurrentProviderMode()).toBe('sqlite');
     });
 
@@ -457,9 +427,6 @@ describe('table-storage-strategy', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // disposeStorageProvider
-  // ═══════════════════════════════════════════════════════════════
   describe('disposeStorageProvider', () => {
 
     it('dispose 会废弃未完成的 SQLite 候选，避免其重新发布', async () => {
@@ -493,9 +460,6 @@ describe('table-storage-strategy', () => {
     });
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 阶段 C：CanonicalSnapshotEnvelope hydrate 窄入口
-  // ═══════════════════════════════════════════════════════════════
   describe('hydrateStorageProviderFromSnapshot_ACU（阶段 C）', () => {
     function buildEnvelope(overrides: Record<string, unknown> = {}) {
       const data = {
@@ -536,13 +500,11 @@ describe('table-storage-strategy', () => {
 
       expect(result).toMatchObject({ ok: true, degraded: false });
       expect(getCurrentProviderMode()).toBe('sqlite');
-      // hydrate 路径不调用聊天 replay（对比 reloadStorageProvider 的冷路径）。
       expect(mockLoadOrCreateJsonTableFromChatHistory.mock.calls.length).toBe(replayCallsBefore);
       const provider = getActiveStorageProvider()!;
       expect(provider.mode).toBe('sqlite');
       expect(provider.loadFromData).toHaveBeenCalledOnce();
       expect(provider.getCurrentData()).toEqual(envelope.data);
-      // 恰好新增一个 sqlite 候选并被发布。
       expect(allCreatedProviders.filter(p => p.mode === 'sqlite').length).toBeGreaterThanOrEqual(createdCount ? createdCount : 1);
     });
 
@@ -595,13 +557,11 @@ describe('table-storage-strategy', () => {
       await initStorageProvider();
       const activeBefore = getActiveStorageProvider();
       sqliteLoadResult = { loaded: false, source: 'empty' };
-      // canonical 不允许 null data；空 schema 用仅含 metadata 的空壳表示。
       const envelope = buildEnvelope({ data: { mate: { type: 'acu', version: 1 } } });
 
       const result = await hydrateStorageProviderFromSnapshot_ACU(envelope);
 
       expect(result).toMatchObject({ ok: true, degraded: false, source: 'empty' });
-      // 新 SQLite 候选已发布，旧 provider 被正确 dispose（不得复活）。
       expect(getActiveStorageProvider()).not.toBe(activeBefore);
       expect(getActiveStorageProvider()!.mode).toBe('sqlite');
       expect(activeBefore!.dispose).toHaveBeenCalled();
@@ -611,7 +571,6 @@ describe('table-storage-strategy', () => {
       });
       expect(health.failureCode).toBeUndefined();
       expect(health.error).toBeUndefined();
-      // 空快照是正常状态：不得出现失败/unknown/fallback ERROR。
       expect((await import('../../../src/shared/utils')).logError_ACU).not.toHaveBeenCalled();
     });
 
@@ -640,7 +599,6 @@ describe('table-storage-strategy', () => {
       expect(result).toMatchObject({
         ok: false, degraded: false, failureCode: 'provider_init_failed', error: 'provider_not_ready_after_hydrate',
       });
-      // 候选未发布：活跃 provider 仍是 hydrate 前的旧实例。
       expect(getActiveStorageProvider()).toBe(activeBefore);
       expect(getStorageRuntimeHealth_ACU()).toMatchObject({ status: 'failed' });
     });
@@ -654,14 +612,12 @@ describe('table-storage-strategy', () => {
       let releaseHydrate!: (value: any) => void;
       sqliteHydrateGate = new Promise(resolve => { releaseHydrate = resolve; });
       const pending = hydrateStorageProviderFromSnapshot_ACU(envelope);
-      // hydrate 挂起期间 lifecycle 漂移（dispose 推进 epoch 并清空当前 provider）。
       disposeStorageProvider();
       releaseHydrate({ loaded: false, source: 'empty' });
 
       const result = await pending;
 
       expect(result).toMatchObject({ ok: false, degraded: false, failureCode: 'stale_load_discarded' });
-      // 候选必须销毁，不能覆盖 dispose 后的空运行时。
       const sqliteCandidates = allCreatedProviders.filter(p => p.mode === 'sqlite');
       expect(sqliteCandidates[sqliteCandidates.length - 1].dispose).toHaveBeenCalled();
       expect(getActiveStorageProvider()).not.toBe(activeBefore);

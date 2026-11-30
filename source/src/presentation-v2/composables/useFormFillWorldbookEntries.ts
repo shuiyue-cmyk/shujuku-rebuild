@@ -1,14 +1,3 @@
-/**
- * useFormFillWorldbookEntries — 填表"附加世界书条目"启用/禁用（Component B，§4.2）
- *
- * 操作 worldbookConfig.enabledEntries（每张书 → uid[] 列表）。
- * 与 usePlotWorldbookEntries 形态一致，仅作用域不同：
- *   - usePlot…：plotSettings.plotWorldbookConfig.enabledEntries（剧情推进）
- *   - 本文件：worldbookConfig.enabledEntries（填表 / 提示词附带）
- *
- * 同样过滤掉数据库生成条目和包含屏蔽关键词的条目，避免误开关。
- * 决策召回页的「附加世界书条目」复用这一套，只是换成它自己那份配置（getConfig）。
- */
 import { ref, shallowRef } from 'vue';
 import { getLorebookEntriesByNames_ACU } from '../../service/worldbook/pipeline';
 import { getCurrentWorldbookConfig_ACU } from '../../service/settings/settings-readers';
@@ -39,7 +28,6 @@ export type FormFillWorldbookEntryGroup = WorldbookEntryDisplayGroup_ACU;
 
 export type FormFillEntryLoadStatus = 'idle' | 'loading' | 'success' | 'error';
 
-/** 来源与条目勾选所在的配置对象（原地读写后保存设置）。 */
 export type WorldbookEntriesConfigReader = () => Record<string, any>;
 
 function ensureEnabledEntries(getConfig: WorldbookEntriesConfigReader): Record<string, number[]> {
@@ -55,7 +43,6 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
   const status = ref<FormFillEntryLoadStatus>('idle');
   const error = ref('');
 
-  /** 只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
   let loadSeq = 0;
 
   async function loadEntries(bookNames: string[]): Promise<void> {
@@ -85,13 +72,9 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
         const visibleBookEntries = bookEntries.filter((entry: any) => isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook));
         const visibleUidSet = new Set(visibleBookEntries.map((entry: any) => String(entry?.uid)));
 
-        // 读取失败（服务层同样返回空数组）或读到空书时不动勾选——无法区分「条目已删」与「暂时读不到」，
-        // 清理会把用户的勾选永久抹掉。
         const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
         if (readUnreliable) {
-          // 保持原样
         } else if (typeof enabledEntries[bookName] === 'undefined') {
-          // 默认全不选：首次加载不勾选任何条目
           enabledEntries[bookName] = [];
           settingsChanged = true;
         } else if (Array.isArray(enabledEntries[bookName])) {
@@ -115,13 +98,12 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
           const displayView = buildWorldbookEntryDisplayView_ACU(entry, snapshotEntry);
           const agentState = resolveWorldbookEntryTakeoverState_ACU(entry, !!skillMeta, snapshotEntry);
           const blockedByDefault = isWorldbookEntryBlockedByDefault_ACU(entry);
-          // 命中屏蔽词的条目不属于「默认已发送」，只能靠显式勾选参与。
           const isDefaultActive = cfgSource === 'active'
             && !blockedByDefault
             && !displayView.disabled
             && (
-              (displayView.isConstant && !skillMeta) // 全部挂载的蓝灯
-              || agentState === 'final_greenlight' // 正文放行的 skill 化
+              (displayView.isConstant && !skillMeta)
+              || agentState === 'final_greenlight'
             );
           const checked = isDefaultActive ? true : enabledList.includes(entry.uid);
           const disabled = displayView.disabled || isDefaultActive;
@@ -139,7 +121,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
             isConstant: displayView.isConstant,
             disabled,
             blockedByDefault,
-            // @ts-ignore 额外标记供 UI 区分默认已发送
+            // @ts-ignore
             _isDefaultActive: isDefaultActive,
           } as any;
         });
@@ -185,7 +167,6 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
     });
   }
 
-  /** 批量改勾选：只动 scope 内条目，再按展示状态回写涉及的书。 */
   function applyBulkSelection(scope: WorldbookEntryScope_ACU, nextChecked: (e: any) => boolean): void {
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const touchedBooks = new Set<string>();

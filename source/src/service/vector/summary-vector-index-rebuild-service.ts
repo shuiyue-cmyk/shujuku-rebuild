@@ -24,10 +24,6 @@ export interface EnsureSummaryVectorMirrorAfterTableFillResult_ACU {
     result?: SummaryVectorIndexArchiveResult_ACU;
 }
 
-/**
- * 立即重建当前聊天的纪要向量镜像。
- * 显式按钮走 rebuild_user；发送前自愈走 rebuild_repair；legacy / 首次构建走 initial。
- */
 export async function rebuildCurrentSummaryVectorIndexNow_ACU(
     options: { reason?: SummaryVectorMirrorRebuildReason_ACU } = {},
 ): Promise<SummaryVectorIndexArchiveResult_ACU> {
@@ -46,7 +42,6 @@ export async function rebuildCurrentSummaryVectorIndexNow_ACU(
         try {
             await updateReadableLorebookEntry_ACU(true);
         } catch {
-            // 镜像已经 durable publish；世界书刷新失败不应把已完成构建报告为失败。
         }
     }
     return result;
@@ -68,16 +63,11 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshotNow_ACU(
         try {
             await updateReadableLorebookEntry_ACU(true);
         } catch {
-            // 镜像已经 durable publish；世界书刷新失败不应把已完成发布报告为失败。
         }
     }
     return result;
 }
 
-/**
- * 填表完成后：功能开启且当前 isolation 没有任何 V2 向量镜像时，立刻 initial 重建。
- * 不依赖 modifiedKeys 是否包含纪要表。失败只返回结果，不抛给填表主流程。
- */
 export async function ensureSummaryVectorMirrorAfterTableFill_ACU(): Promise<EnsureSummaryVectorMirrorAfterTableFillResult_ACU> {
     const worldbook = getCurrentWorldbookConfig_ACU();
     if (worldbook.summaryVectorIndexModeEnabled !== true) {

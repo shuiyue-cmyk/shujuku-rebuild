@@ -135,10 +135,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * 数据视图：每行一张卡片，字段点一下就地编辑；短字段两两并排。
- * 行/列/单元格锁存在 visualizer store 的锁草稿里；30 行一页。
- */
 import { computed, nextTick, ref, watch } from 'vue';
 import { getSheetColumnProjection_ACU } from '../../../shared/ddl-utils';
 import { useVisualizerConfigEditing } from '../../../presentation-v2/composables/visualizer/useVisualizerConfigEditing';
@@ -163,7 +159,6 @@ type Cell = { rowIndex: number; columnIndex: number };
 const editingCell = ref<Cell | null>(null);
 const activeField = ref<Cell | null>(null);
 const editorRef = ref<HTMLTextAreaElement | null>(null);
-/** 编辑期间冻结当前列的长短判定，避免边打字边在"并排/独占"之间跳。 */
 const layoutSnapshot = ref<boolean[] | null>(null);
 let lockPointer: { kind: 'column' | 'cell'; rowIndex: number; columnIndex: number; at: number } | null = null;
 
@@ -298,8 +293,6 @@ function onCellInput(rowIndex: number, columnIndex: number, event: Event): void 
   autoSize(el);
 }
 
-// 锁按钮在 pointerdown 时就切换（避免编辑框失焦重排吞掉点击），随后 1 秒内的同一次 click 忽略；
-// 键盘触发只有 click，照常切换。
 function toggleLock(kind: 'column' | 'cell', rowIndex: number, columnIndex: number): void {
   setActiveField(rowIndex, columnIndex);
   if (kind === 'column') visualizer.toggleColumnLock(visualizer.currentSheetKey, columnIndex);
@@ -365,7 +358,6 @@ function addRow(): void {
   });
 }
 
-/** 点删除时记下目标行本身，确认后按它重新定位；草稿在确认期间被重载就找不回，宁可放弃。 */
 function locateRow(sheetKey: string | null, rowId: string, rowRef: unknown): number {
   if (sheetKey !== visualizer.currentSheetKey) return -1;
   const content = visualizer.currentSheet?.content;

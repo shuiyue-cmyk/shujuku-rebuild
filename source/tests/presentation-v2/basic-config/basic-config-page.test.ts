@@ -1,8 +1,4 @@
-/**
- * BasicConfigPage 集成 — 基础模式的一页式配置入口
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';

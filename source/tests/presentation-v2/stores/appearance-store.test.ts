@@ -1,8 +1,4 @@
-/**
- * appearance-store — 验证界面缩放偏好的归一化与持久化。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';

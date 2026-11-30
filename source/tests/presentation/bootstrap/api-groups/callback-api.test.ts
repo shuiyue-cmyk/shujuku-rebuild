@@ -70,7 +70,6 @@ describe('_notifyTableUpdate persisted 契约（S2-1）', () => {
       received.push(meta);
       if (!reentered) {
         reentered = true;
-        // 通知进行中先来一次未落盘请求、再来一次已落盘请求：合并窗口出现过 false 则跟发 false
         api._notifyTableUpdate({ persisted: false });
         api._notifyTableUpdate({ persisted: true });
       }
@@ -98,7 +97,6 @@ describe('_notifyTableUpdate persisted 契约（S2-1）', () => {
     api._notifyTableUpdate();
     expect(received).toEqual([{ persisted: true }, { persisted: true }]);
 
-    // 上一窗口的合并状态不得泄漏到下一次独立通知
     api._notifyTableUpdate();
     expect(received[2]).toEqual({ persisted: true });
   });

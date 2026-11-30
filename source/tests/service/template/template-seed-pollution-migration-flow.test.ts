@@ -55,7 +55,6 @@ beforeEach(() => {
     chatRef.current[0].scoped = { version: 1, marker: 'after' };
     return true;
   });
-  // 当前运行时数据里 C1 已物化（与 seed 同业务键）。
   _set_currentJsonTableData_ACU({ sheet_x: { content: [['row_id', 'code', 'name'], ['1', 'C1', '铁剑']] } });
 });
 

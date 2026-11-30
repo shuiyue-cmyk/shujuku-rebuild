@@ -1,13 +1,3 @@
-/**
- * put 前按 scope 清理旧 chunk 的行为断言（真实实现 + 最小 IndexedDB stub）。
- *
- * 背景：indexId 每次更新都不同，历史版本的 chunk 会被 isRecordCompatible 判否
- * （已不可用）却一直占着 64MB 预算，触发 LRU 才被淘汰。修复是 put 前按
- * chatKey/isolationKey/sourceTableKey 先删同 scope 旧缓存。
- *
- * 本文件必须自建 stub：v2-skip.test.ts 的 indexedDB.open 一律抛错，只能量到
- * 「触碰过 IDB」，量不到「删除了同 scope 的旧记录」。
- */
 import { beforeEach, describe, expect, it } from 'vitest';
 
 type Listener = (() => void) | null;
@@ -94,7 +84,6 @@ class FakeObjectStore {
         return request;
     }
 
-    /** lastAccessAt 索引：stub 里退化为全表顺序遍历（真实实现只按访问时间排序淘汰）。 */
     index(_name: string): FakeCursorIndex {
         return new FakeCursorIndex(Array.from(chunkStoreData.entries()));
     }
@@ -147,7 +136,6 @@ import {
   putSummaryVectorHotCacheChunks_ACU,
 } from '../../../src/data/storage/vector-index-hot-cache';
 
-/** legacy single_file_snapshot 写入才会触碰 chunks store（V2 identity 早退）。 */
 function legacyManifest(indexId: string): any {
     return {
         version: 1, backend: 'st-files', status: 'ready', indexId,
@@ -168,7 +156,6 @@ function chunk() {
     return { chunkId: 'chunk-a', rowKey: 'row-a', sequence: 0, text: 'summary', vector: [1, 2] };
 }
 
-/** 预置一条旧 indexId 的同 scope 记录（模拟上一轮更新的残留缓存）。 */
 function seedStaleChunk(indexId: string): void {
     chunkStoreData.set(`stale:${indexId}`, {
         key: `stale:${indexId}`,
@@ -197,8 +184,6 @@ describe('put 前按 scope 清理旧 chunk', () => {
     });
 
     it('isolationKey 为空槽时按 default 精确清理，不误删同聊天的其它隔离槽', async () => {
-        // 落库口径：'' 归一为 'default'；删除侧若直接传 ''，normalizeKeyPart_ACU 会
-        // 把它当通配，从而擦掉同 chatKey 下全部隔离槽的缓存。
         chunkStoreData.set('stale:default-slot', {
             key: 'stale:default-slot',
             chatKey: 'chat-a', isolationKey: 'default', sourceTableKey: 'summary',

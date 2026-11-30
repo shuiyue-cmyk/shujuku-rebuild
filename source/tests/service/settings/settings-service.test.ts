@@ -1,7 +1,3 @@
-/**
- * tests/service/settings/settings-service.test.ts
- * 设置加载/保存编排 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -361,7 +357,6 @@ beforeEach(() => {
   _set_settingsStorageReadyForSave_ACU(true);
 });
 
-// ═══ 剧情世界书选择：以角色卡为单位 ═══
 describe('applyPlotWorldbookSelectionForCurrentCharacter_ACU', () => {
   const manualSelection = () => ({
     source: 'manual',
@@ -393,7 +388,6 @@ describe('applyPlotWorldbookSelectionForCurrentCharacter_ACU', () => {
     expect(result).toEqual({ scopeKey: '', outcome: 'deferred' });
     expect(mockSettings.plotSettings.plotWorldbookConfig).toEqual(manualSelection());
     expect(mockSettings.plotWorldbookConfigByCharacter).toBeUndefined();
-    // 延后期间保存设置不得把全局选择写进错误的键
     expect(syncPlotWorldbookSelectionToCharacterStore_ACU()).toBe('');
     expect(mockSettings.plotWorldbookConfigByCharacter).toBeUndefined();
   });
@@ -454,7 +448,6 @@ describe('applyPlotWorldbookSelectionForCurrentCharacter_ACU', () => {
     applyPlotWorldbookSelectionForCurrentCharacter_ACU();
     mockSettings.plotSettings.plotWorldbookConfig.manualSelection.push('新增书');
 
-    // 模拟宿主已切卡但 CHAT_CHANGED 尚未处理时触发的保存
     mockCharacterScope.key = 'char:bob.png';
     expect(syncPlotWorldbookSelectionToCharacterStore_ACU()).toBe('char:alice.png');
     expect(mockSettings.plotWorldbookConfigByCharacter['char:bob.png']).toBeUndefined();
@@ -480,7 +473,6 @@ describe('applyPlotWorldbookSelectionForCurrentCharacter_ACU', () => {
   });
 });
 
-// ═══ saveSettings_ACU ═══
 describe('saveSettings_ACU', () => {
 
   it('宿主仅能内存保存时明确返回 memory warning', () => {
@@ -536,7 +528,6 @@ describe('saveSettings_ACU', () => {
   });
 });
 
-// ═══ buildDefaultSettings_ACU ═══
 describe('buildDefaultSettings_ACU', () => {
 
   it('plotSettings 是深拷贝，修改不影响默认常量', () => {
@@ -580,10 +571,8 @@ describe('决策召回总开关与剧情推进开关互不影响', () => {
   });
 });
 
-// ═══ applyCombinedSettingsImport_ACU ═══
 describe('applyCombinedSettingsImport_ACU', () => {
   beforeEach(() => {
-    // saveSettings_ACU 内部会调用 getConfigStorage，需要 mock
     mockGetConfigStorage.mockReturnValue({ _isTavern: true });
   });
 
@@ -623,7 +612,6 @@ describe('applyCombinedSettingsImport_ACU', () => {
 
   it('空对象不修改任何字段', () => {
     const fields = applyCombinedSettingsImport_ACU({});
-    // 不包含 charCardPrompt（因为 combinedData.prompt 不是数组）
     expect(fields).not.toContain('charCardPrompt');
   });
 
@@ -644,7 +632,6 @@ describe('applyCombinedSettingsImport_ACU', () => {
       mergeSummaryPrompt: '新合并',
     })).toThrow('合并配置保存失败');
 
-    // 回滚：恢复导入前值
     expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: '原有' }]);
     expect(mockSettings.mergeSummaryPrompt).toBe('原有合并');
   });
@@ -665,7 +652,6 @@ describe('applyCombinedSettingsImport_ACU', () => {
   });
 });
 
-// ═══ persistCurrentTemplatePresetName_ACU ═══
 describe('persistCurrentTemplatePresetName_ACU', () => {
 
   it('save=true 时触发持久化', () => {
@@ -683,7 +669,6 @@ describe('persistCurrentTemplatePresetName_ACU', () => {
   });
 });
 
-// ═══ applyTemplateScopeForCurrentChat_ACU ═══
 describe('applyTemplateScopeForCurrentChat_ACU', () => {
   it('chat_override 模式：使用聊天级模板覆盖', () => {
     mockGetCurrentChatTemplateScopeState.mockReturnValue({
@@ -729,7 +714,6 @@ describe('applyTemplateScopeForCurrentChat_ACU', () => {
   });
 });
 
-// ═══ loadSettings_ACU ═══
 describe('loadSettings_ACU', () => {
   beforeEach(() => {
     mockGetConfigStorage.mockReturnValue({
@@ -743,7 +727,6 @@ describe('loadSettings_ACU', () => {
 
   it('无保存设置时使用默认值', () => {
     loadSettings_ACU();
-    // _set_settings_ACU 应被调用，传入默认设置
     expect(mockSetSettings).toHaveBeenCalled();
     const calledWith = mockSetSettings.mock.calls[0][0];
     expect(calledWith.autoUpdateEnabled).toBe(true);
@@ -872,7 +855,6 @@ describe('loadSettings_ACU', () => {
     expect(config.recentFixedInjectCount).toBe(50);
     expect(config.rerankBatchSize).toBe(300);
     expect(config.recallParamsForceOverrideVersion).toBe('spv9.2-recall-params-force-override');
-    // API/密钥/模型/提示词/命名空间一律不动。
     expect(config.embeddingEndpoint).toBe('https://user-embedding.test');
     expect(config.embeddingApiKey).toBe('sk-user');
     expect(config.embeddingModel).toBe('user-model');
@@ -902,12 +884,10 @@ describe('loadSettings_ACU', () => {
     expect(mockGlobalMeta.vectorMemoryConfigGlobal.recentFixedInjectCount).toBe(20);
   });
 
-  // ═══ 时间召回旧尾段迁移（移植上游 9bb5b242 time-recall-prefill）═══
 
   it('加载时迁移时间召回 pristine 默认尾段为 user 预填充', async () => {
     const { DEFAULT_TIME_RECALL_PLOT_PRESET_ACU } = await import('../../../src/shared/defaults-json.js');
     const { USER_PREFILL_CONTENT_ACU } = await import('../../../src/shared/user-prefill.js');
-    // 先关掉 spv9.3 profile 覆盖（marker 缺失时会无条件重写 promptGroup，与本迁移无关）。
     mockSettings.userPrefillProfileForceDefaultVersion = 'spv9.3-user-prefill-profile';
     mockReadProfileSettings.mockReturnValue({
       plotSettings: JSON.parse(JSON.stringify(DEFAULT_TIME_RECALL_PLOT_PRESET_ACU)),
@@ -932,7 +912,6 @@ describe('loadSettings_ACU', () => {
     expect(mockSettings.plotSettings.promptGroup.at(-1).content).toBe('用户自己写的结尾');
   });
 
-  // ═══ spv9.3 user-prefill 一次性覆盖迁移（TT 移植上游 ce867f86）═══
 
   it('spv9.3 关键词提示词一次性覆盖：marker 缺失时刷成带 user 预填充尾段的新默认', () => {
     mockGlobalMeta.vectorMemoryConfigGlobal = {
@@ -1022,7 +1001,6 @@ describe('loadSettings_ACU', () => {
     mockReadProfileSettings.mockImplementation(() => { throw new Error('解析失败'); });
     loadSettings_ACU();
     expect(mockSetSettings).toHaveBeenCalled();
-    // 异常路径也会调用 _set_settings_ACU(buildDefaultSettings_ACU())
     const calledWith = mockSetSettings.mock.calls[0][0];
     expect(calledWith.autoUpdateEnabled).toBe(true);
   });
@@ -1122,7 +1100,6 @@ describe('loadSettings_ACU', () => {
 
     loadSettings_ACU();
 
-    // 空数组不是空提示词：它是既有契约，运行时会回退到内置伪 role 默认提示词。
     expect(mockSettings.templateAssistantPromptSegments).toEqual([]);
     expect(mockSettings.templateAssistantPromptForceDefaultVersion)
       .toBe('test-template-assistant-prompt-force-default');
@@ -1154,7 +1131,6 @@ describe('loadSettings_ACU', () => {
     });
     expect(summary.apiConfig.apiKey).toBe('***');
     expect(summary.apiPresets[0].apiKey).toBe('***');
-    // 原密钥材料不得以任何子串形式残留（改回 slice(0,3) 时本用例变红）。
     expect(JSON.stringify(summary)).not.toContain('sk-abcdefghij12345678');
     expect(JSON.stringify(summary)).not.toContain('sk-');
   });

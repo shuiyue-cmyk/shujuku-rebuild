@@ -30,15 +30,9 @@ export class TemplateImportValidationError_ACU extends Error {
   }
 }
 
-// Stable keys are lowercase, but legacy random identities used mixed-case base36-like suffixes.
 const SHEET_KEY_PATTERN_ACU = /^sheet_[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*$/;
 const SHEET_LIKE_KEY_PATTERN_ACU = /^sheet_/i;
 
-/**
- * Validates the external ChatSheets wire format without storage, UI, or mutation.
- * A top-level key is the only established sheet identity carrier; therefore a missing
- * key cannot be allocated safely instead of being silently ignored by legacy readers.
- */
 export function validateImportedTemplateObject_ACU(template: unknown): TemplateImportDiagnostic_ACU[] {
   if (!template || typeof template !== 'object' || Array.isArray(template)) return [];
   const data = template as Record<string, any>;
@@ -84,10 +78,6 @@ export function validateImportedTemplateObject_ACU(template: unknown): TemplateI
   return diagnostics;
 }
 
-/**
- * Finds known hazards in NameMapper.translateSql's legacy broad replacement.
- * These are warnings, not import blockers: they only break specific SQL shapes.
- */
 export function detectDisplayNameTranslationHazards_ACU(template: unknown): TemplateImportDiagnostic_ACU[] {
   if (!template || typeof template !== 'object' || Array.isArray(template)) return [];
   const data = template as Record<string, any>;
@@ -101,8 +91,6 @@ export function detectDisplayNameTranslationHazards_ACU(template: unknown): Temp
     if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet) || !Array.isArray(sheet.content)) continue;
     const sheetName = String(sheet.name ?? '');
     try {
-      // The detector must model the DDL that NameMapper actually consumes, including
-      // fallback schemas, rather than trusting editable sourceData.ddl directly.
       const effectiveDDL = resolveEffectiveDDL(sheet as Sheet_ACU, sheet.uid || sheetKey, sheet.uid || sheetKey).effectiveDDL;
       const tableDisplayName = normalizeTranslationDisplayName_ACU(parseDDLChineseName(effectiveDDL));
       if (tableDisplayName) tableNames.push({ sheetKey, sheetName, displayName: tableDisplayName });
@@ -124,15 +112,11 @@ export function detectDisplayNameTranslationHazards_ACU(template: unknown): Temp
         }
       }
     } catch {
-      // Structural validation owns malformed templates. A warning detector must not
-      // turn its best-effort inspection into a new import failure mode.
     }
   }
 
   for (const table of tableNames) {
     for (const column of columns) {
-      // translateSql applies table substitutions globally before column substitutions,
-      // so a table can corrupt a column from its own sheet as well as another one.
       if (!column.displayName.includes(table.displayName)) continue;
       warnings.push(issue_ACU(
         'display_name_substring_hazard', table.sheetKey, table.sheetName,
@@ -183,11 +167,6 @@ function validateHeaders_ACU(sheetKey: string, sheetName: string, content: unkno
   });
 }
 
-/**
- * Table aliases are explicit identity claims. A claim colliding with another
- * sheet's display name or alias would make later AI/SQL routing ambiguous, so
- * reject it at the import boundary before any template is persisted.
- */
 function validateTableAliases_ACU(data: Record<string, any>, sheetKeys: string[], diagnostics: TemplateImportDiagnostic_ACU[]): void {
   const ownerByIdentity = new Map<string, { sheetKey: string; sheetName: string }>();
   for (const sheetKey of sheetKeys) {
@@ -228,8 +207,6 @@ function normalizeTranslationDisplayName_ACU(value: unknown): string {
 function isSheetLikeObject_ACU(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Record<string, unknown>;
-  // Reject incomplete sheet payloads too: requiring every field here would turn a
-  // malformed sheet into silently preserved metadata before the normal sheet checks run.
   const sheetFieldCount = ['uid', 'name', 'content', 'sourceData']
     .filter(key => Object.prototype.hasOwnProperty.call(candidate, key)).length;
   return sheetFieldCount >= 2;

@@ -34,7 +34,6 @@
 </template>
 
 <script setup lang="ts">
-/** 分段提示词编辑面板：填表提示词等"多段 + 角色 + 插槽"结构共用。关闭前拦截未保存修改。 */
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';

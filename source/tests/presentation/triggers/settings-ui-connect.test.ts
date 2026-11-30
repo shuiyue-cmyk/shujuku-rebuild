@@ -11,7 +11,6 @@ const m = vi.hoisted(() => ({
   triggerAutomaticUpdateIfNeeded: vi.fn(),
   logWarn: vi.fn(),
   logError: vi.fn(),
-  // 「终止」残留的可观测状态：setter 写入，评估入口读取处（live getter）反映同一值。
   wasStoppedByUser: false,
   stopEpoch: 0,
   setWasStoppedByUser: vi.fn((value: boolean) => {
@@ -79,9 +78,7 @@ describe('handleNewMessageDebounced_ACU 跨聊天身份复检', () => {
     vi.useFakeTimers();
     const { handleNewMessageDebounced_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect');
 
-    // 排程时点在当前聊天；intent 缺失（宿主给的 message_id 不是整数）走的就是这条路。
     const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED');
-    // 防抖窗口内切了聊天。
     m.chatKey = 'chat-b';
     await vi.advanceTimersByTimeAsync(500);
     await promise;
@@ -105,7 +102,6 @@ describe('handleNewMessageDebounced_ACU 跨聊天身份复检', () => {
   });
 });
 
-// setTimeout 管线任一 await 抛错必须被 catch 接住：记 warn、无未处理 rejection、span 照常结束。
 describe('handleNewMessageDebounced_ACU 管线异常兜底', () => {
   beforeEach(() => {
     m.loadAllChatMessages.mockResolvedValue(undefined);
@@ -149,7 +145,7 @@ describe('handleNewMessageDebounced_ACU 停止代次', () => {
     const { handleNewMessageDebounced_ACU } = await import('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect');
 
     const promise = handleNewMessageDebounced_ACU('GENERATION_ENDED');
-    m.setWasStoppedByUser(true); // 用户在 500ms 防抖窗口内停止
+    m.setWasStoppedByUser(true);
     await vi.advanceTimersByTimeAsync(500);
     await promise;
 
@@ -159,9 +155,6 @@ describe('handleNewMessageDebounced_ACU 停止代次', () => {
   });
 });
 
-// 自动填表死锁到用户手动重填一次。评估入口必须先复位，再读值传给评估闸。
-// 自动填表「终止」后 wasStoppedByUser 残留 true 会让评估闸永久 user_aborted，
-// 自动填表死锁到用户手动重填一次。评估入口必须先复位，再读值传给评估闸。
 describe('handleNewMessageDebounced_ACU 终止残留复位', () => {
   beforeEach(() => {
     m.loadAllChatMessages.mockResolvedValue(undefined);
@@ -179,7 +172,6 @@ describe('handleNewMessageDebounced_ACU 终止残留复位', () => {
 
     expect(m.setWasStoppedByUser).toHaveBeenCalledWith(false);
     expect(m.wasStoppedByUser).toBe(false);
-    // 第 4 位实参即评估闸的 userStopped 入参：残留必须已清，否则永久 user_aborted。
     expect(m.evaluateNewMessageAction.mock.calls[0][3]).toBe(false);
   });
 });

@@ -1,10 +1,3 @@
-/**
- * service/vector/summary-vector-mirror-storage.ts — 镜像 pack / checkpoint manifest 的 content-addressed 读写
- *
- * pack 路径沿用现有族：TavernDB_ACU_vector_v2pack_<scopeToken>_<packKey>
- * checkpoint manifest 新路径：TavernDB_ACU_vector_v2vcp_<scopeToken>_<sha256>
- * 文件名保留 scope token，供 GC 按 scope 前缀筛选。写入走 prepared → published。
- */
 
 import {
     buildVectorIndexContentPackPathV2_ACU,
@@ -44,7 +37,6 @@ export interface PersistSummaryVectorMirrorPackParams_ACU {
 export interface PersistSummaryVectorMirrorFileResult_ACU<TRef> {
     ref: TRef;
     file: SummaryVectorIndexExternalFileRef_ACU;
-    /** true=本事务新建，失败时可安全 discard；false=复用既有内容寻址对象。 */
     createdNew?: boolean;
 }
 
@@ -90,10 +82,6 @@ async function registerPrepared_ACU(file: SummaryVectorIndexExternalFileRef_ACU)
     await registerVectorIndexFiles_ACU([{ ...file, publicationState: 'prepared' }]);
 }
 
-/**
- * 失败/放弃路径显式回收未引用的 prepared 文件：GC 为护 finalize 窗口对 prepared 一律 retain，
- * 不主动删即永久累积；删除成功后同步注销 registry，避免「文件已删、registry 仍挂着 prepared」的幽灵条目。
- */
 export async function discardSummaryVectorMirrorPreparedFiles_ACU(
     files: SummaryVectorIndexExternalFileRef_ACU[],
     context: string,
@@ -102,8 +90,6 @@ export async function discardSummaryVectorMirrorPreparedFiles_ACU(
     for (const file of files) {
         if (!file?.path) continue;
         try {
-            // delete 返回 {ok:false} 不抛错：只有 ok:true（已删或确认不存在）才能注销 registry，
-            // 否则 registry 丢跟踪、文件仍在盘上，变成 GC 永久不可见的孤儿。
             const deleted = await deleteVectorIndexFile_ACU(file.path);
             if (deleted?.ok) {
                 deletedPaths.push(file.path);
@@ -173,8 +159,6 @@ export async function persistSummaryVectorMirrorPackPrepared_ACU(
             scope,
             publicationState: 'prepared',
         };
-        // 内容寻址路径已经存在：复用对象，不得把它降级成当前事务的 prepared。
-        // 当前聊天是否可达由 commit/rollback 决定，失败路径也不能删除该既有对象。
         return {
             ref: { packHash, path, chunkCount: blob.chunks.length, byteLength: json.length },
             file,
@@ -225,8 +209,6 @@ export async function persistSummaryVectorMirrorManifestPrepared_ACU(params: {
         ...scope,
         manifestHash,
     });
-    // 与 pack 同口径：内容寻址路径已存在且内容一致时复用既有对象。
-    // 不得重新上传并降级成 prepared，失败回收也不能删除它——旧 checkpoint 可能正引用这份 manifest。
     const existing = await readVectorIndexJsonFile_ACU<SummaryVectorMirrorManifestRows_ACU>(path);
     if (existing.ok && existing.data) {
         const existingJson = JSON.stringify({
@@ -280,24 +262,11 @@ export async function persistSummaryVectorMirrorManifestPrepared_ACU(params: {
     };
 }
 
-/**
- * 镜像文件读取选项。fresh：绕过内存缓存直读盘上文件（读到则刷新缓存，读不到则清掉缓存条目）。
- * 重建修复与状态展示必须 fresh：缓存会让外部删掉的文件在本次会话里看起来仍可读，
- * 修复据此「复用」一个盘上已不存在的 pack，刷新后召回就会缺块。
- */
 export interface LoadSummaryVectorMirrorFileOptions_ACU {
     fresh?: boolean;
 }
 
-/**
- * 内容寻址 pack 的内存缓存（移植上游 a43d0569）。
- * pack 路径主体即内容 sha256，写入端对同路径不同内容直接抛错，读取端复核 packKey，
- * 因此「路径 + packHash」唯一确定内容，命中无需失效。只缓存校验通过的结果；读取失败、
- * schema/packKey 不符都不入缓存，下次照常重读（不把失败伪装成空索引）。按字符量做 LRU 上限，
- * 避免手机端内存膨胀。上游同时加的向量解码缓存不跟：实测解码只占几毫秒，不值得再占一份内存。
- */
 const MIRROR_PACK_CACHE_MAX_CHARS_ACU = 8_000_000;
-/** 召回 / 折叠并行读取 pack 的上限：兼顾手机端读取耗时与瞬时内存、本机服务压力。 */
 export const SUMMARY_VECTOR_MIRROR_PACK_READ_CONCURRENCY_ACU = 4;
 interface MirrorPackCacheEntry_ACU {
     blob: SummaryVectorIndexContentPackBlob_ACU;
@@ -308,10 +277,6 @@ const mirrorPackInflight_ACU = new Map<string, Promise<SummaryVectorIndexContent
 let mirrorPackCacheChars_ACU = 0;
 let mirrorPackCacheHits_ACU = 0;
 
-/**
- * checkpoint manifest 缓存：路径含 manifestHash，读取时已按 manifestHash 复核 sha256，
- * 只缓存复核通过的结果；未带 manifestHash 的引用不缓存。条目数有界（LRU）。
- */
 const MIRROR_MANIFEST_CACHE_MAX_ENTRIES_ACU = 16;
 const mirrorManifestCache_ACU = new Map<string, SummaryVectorMirrorManifestRows_ACU>();
 
@@ -342,12 +307,10 @@ function storeMirrorPack_ACU(key: string, blob: SummaryVectorIndexContentPackBlo
     }
 }
 
-/** 返回浅副本：调用方可重排/增删 chunks 数组而不影响缓存；chunk 对象按只读约定共享。 */
 function clonePackShell_ACU(blob: SummaryVectorIndexContentPackBlob_ACU): SummaryVectorIndexContentPackBlob_ACU {
     return { ...blob, chunks: blob.chunks.slice() };
 }
 
-/** 仅供测试隔离：清空 pack / manifest 内存缓存。 */
 export function clearSummaryVectorMirrorPackCache_ACU(): void {
     mirrorPackCache_ACU.clear();
     mirrorPackInflight_ACU.clear();
@@ -356,7 +319,6 @@ export function clearSummaryVectorMirrorPackCache_ACU(): void {
     mirrorManifestCache_ACU.clear();
 }
 
-/** 累计 pack 缓存命中次数（性能诊断用：调用方前后取差得到本轮命中数）。 */
 export function getSummaryVectorMirrorPackCacheHitCount_ACU(): number {
     return mirrorPackCacheHits_ACU;
 }
@@ -378,7 +340,6 @@ export async function loadSummaryVectorMirrorPack_ACU(
     options: LoadSummaryVectorMirrorFileOptions_ACU = {},
 ): Promise<SummaryVectorIndexContentPackBlob_ACU | null> {
     if (!ref?.path) return null;
-    // 只有带 packHash 的引用才是内容寻址的，可安全缓存；其余保持每次直读。
     if (!ref.packHash) return readSummaryVectorMirrorPackUncached_ACU(ref);
     const key = `${ref.path}\u0000${ref.packHash}`;
     if (options.fresh === true) {

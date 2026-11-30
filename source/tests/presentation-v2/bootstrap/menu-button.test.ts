@@ -1,18 +1,4 @@
-/**
- * menu-button.test — 事件驱动注入验证（TT dev 实态对照）
- *
- * TT dev（src/scripts/extensions.js）：
- * - addExtensionsButtonAndMenu 经 renderTemplateAsync('wandMenu'/'wandButton') 运行时注入，
- *   menu 挂 document.body 下、button 挂 #leftSendForm 下；
- * - 门控 ensureExtensionsUiReady 由 eventSource once APP_READY 触发。
- *
- * 本文件断言三条行为：
- * 1) APP_READY 后注入；
- * 2) MutationObserver 触发注入；
- * 3) 双缺失走备用入口（挂 #leftSendForm 旁）/ 双锚点缺失放弃 + log。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const { mockLogError, mockLogDebug } = vi.hoisted(() => ({
@@ -69,13 +55,9 @@ describe('menu-button 事件驱动注入', () => {
     expect(document.getElementById('acu-v2-menu-container')).toBeNull();
     expect(eventSource.once).toHaveBeenCalledWith('app_ready', expect.any(Function));
 
-    // 注册时菜单尚未注入：APP_READY 先到也不注入
     eventSource.emit('app_ready');
     expect(document.getElementById('acu-v2-menu-container')).toBeNull();
 
-    // TT 运行时注入菜单容器，随后 APP_READY 到达 → 同步注入。
-    // 同步断言是关键：MutationObserver 回调是微任务，此时还没跑，
-    // 容器已存在即证明是 APP_READY 路径注入的。
     const menu = document.createElement('div');
     menu.id = 'extensionsMenu';
     document.body.appendChild(menu);
@@ -85,7 +67,6 @@ describe('menu-button 事件驱动注入', () => {
     expect(menu.contains(container)).toBe(true);
     expect(document.getElementById('acu-v2-menu-item')).not.toBeNull();
 
-    // 幂等：重复注册 + 重复事件 + observer 后触发都不产生第二个按钮
     menuButton.registerAcuV2MenuButton();
     eventSource.emit('app_ready');
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -109,7 +90,6 @@ describe('menu-button 事件驱动注入', () => {
     expect(container).not.toBeNull();
     expect(menu.contains(container)).toBe(true);
     expect(mockLogDebug).toHaveBeenCalledWith(expect.stringContaining('menu button registered'));
-    // 注册成功时顺带打一条面板运行时只读快照（解释 park 导致的菜单缺失报障），不分支行为。
     expect(mockLogDebug).toHaveBeenCalledWith(expect.stringContaining('面板运行时'));
   });
 
@@ -126,7 +106,6 @@ describe('menu-button 事件驱动注入', () => {
 
       menuButton.registerAcuV2MenuButton();
       await new Promise(resolve => setTimeout(resolve, 20));
-      // promise 还没解决：不能注入（抢跑会撞上 TT 异步引导）。
       expect(document.getElementById('acu-v2-menu-container')).toBeNull();
 
       resolveReady();

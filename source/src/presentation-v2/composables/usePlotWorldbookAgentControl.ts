@@ -200,11 +200,6 @@ export function usePlotWorldbookAgentControl() {
 
   let skillifyScopeIdentity = '';
 
-  /**
-   * 游标只在「同一批待处理数据」上有意义：配置来源、世界书范围或接管快照任一变了，
-   * 稳定候选序列就会整体重排，旧游标要么指向别的条目、要么已不在待处理范围内。
-   * 这里用可序列化的三元组做身份比较，身份变化即作废游标，避免续跑批次时静默漏条目或重复处理。
-   */
   function buildSkillifyScopeIdentity_ACU(
     control: AgentWorldbookControl_ACU,
     source: AgentWorldbookConfigSource_ACU,
@@ -277,7 +272,6 @@ export function usePlotWorldbookAgentControl() {
     return result;
   }
 
-  /** 返回值表示模式配置是否写入成功；接管/恢复的部分失败不影响返回 true（模式已变，调用方仍需刷新），由 toast 告警。 */
   async function setMode(next: AgentWorldbookControlMode_ACU, mountedBookNames: string[] = []): Promise<boolean> {
     const patch: Partial<AgentWorldbookControl_ACU> = { mode: next, enabled: next !== 'disabled' };
     const scope = worldbookScope.value;
@@ -470,7 +464,6 @@ export function usePlotWorldbookAgentControl() {
   }
 
   async function restore(): Promise<boolean> {
-    // 入口防重入：busy 置位在 confirm 之后，连点时第二轮直接拒绝，避免并发恢复。
     if (busy.value) return false;
     const confirmed = await dialog.confirm(plotCopy.agentControl.restore.confirm);
     if (!confirmed) return false;
@@ -485,15 +478,6 @@ export function usePlotWorldbookAgentControl() {
       disableLegacyAgentWorldbookControl_ACU({ clearSnapshot: result.updated && result.skipped === 0 && result.failed === 0 });
       await refresh();
       const message = plotCopy.agentControl.restore.reasons[result.reason || ''] || plotCopy.agentControl.restore.noop;
-      // 返回值语义 = 「世界书是否被改动过」，不是「有没有失败」。调用方
-      // WorldbookAgentControlBar.runRestore 据此 emit current-worldbook-changed，
-      // AgentPage 靠它刷新世界书编辑区的条目与三个计数。
-      //
-      // 判据直接用服务层的 result.updated：它在 agent-worldbook-takeover.ts:1539
-      // 定义为 `changed = restored + failed + stateWriteFailed + cleaned` 是否 > 0，
-      // 即「写入成功但回读校验失败」（restored=0、failed>0，世界书已被改写）与
-      // 「清理掉快照/内部条目」（cleaned>0）都算已改动。自立判据会漏掉这两种形态，
-      // 那正是编辑器滞后的根因。
       if (result.skipped > 0 || result.failed > 0) {
         toast.warning(message, { muteable: false });
         return result.updated === true;
@@ -535,12 +519,10 @@ export function usePlotWorldbookAgentControl() {
     return runSkillifyWithOptions_ACU();
   }
 
-  /** bookNames：只处理这几本（常用世界书用），不读当前 Agent 范围，也不沿用整库续跑游标。 */
   async function runSkillifyWithOptions_ACU(
     optionsPatch: { selectedEntries?: AgentSkillifySelectedEntry_ACU[] } = {},
     bookNames?: string[],
   ): Promise<boolean> {
-    // busy 要到 refresh + 确认之后才置位，确认阶段用独立标志挡住连点；确认后再查一次 busy。
     if (busy.value || skillifyConfirmPending) return false;
     skillifyConfirmPending = true;
     let confirmed = false;
@@ -558,7 +540,6 @@ export function usePlotWorldbookAgentControl() {
     if (!confirmed) return false;
     if (busy.value) return false;
     busy.value = 'skillify';
-    // skillify 批次此前无人可中止（signal 恒 undefined）：面板卸载即作废本批——游标已持久化，重新发起可续跑。
     const skillifyAbort = new AbortController();
     activeSkillifyAbort = skillifyAbort;
     let progressToastId: string | null = null;
@@ -594,7 +575,6 @@ export function usePlotWorldbookAgentControl() {
         overwriteManual: false,
         maxAiRetries: contextSettings.value.agentAiMaxRetries,
         maxConcurrency: maxSkillifyConcurrency.value,
-        // 显式勾选的条目是一次性目标，不该被上一批的全量游标带着走；只有整库续跑才复用游标。
         cursor: hasExplicitSelection ? undefined : skillifyCursor.value,
         signal: skillifyAbort.signal,
         ...optionsPatch,
@@ -666,7 +646,6 @@ export function usePlotWorldbookAgentControl() {
     if (busy.value) return false;
     busy.value = 'clearSkillMeta';
     try {
-      // 清空 Skill 元数据等于把「已处理到哪」全部作废：不重置游标，下一批会从中间继续跳着处理。
       clearSkillifyBatchState_ACU();
       const availability = await resolveAgentWorldbookFilterAvailability_ACU();
       configSource.value = availability.configSource;

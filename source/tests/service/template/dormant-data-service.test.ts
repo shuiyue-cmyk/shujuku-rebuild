@@ -1,13 +1,3 @@
-/**
- * tests/service/template/dormant-data-service.test.ts
- * 休眠数据可见性与唤醒服务单元测试
- *
- * 覆盖：
- * - listDormantTables_ACU：生命周期映射（楼层/时间/来源模板）、四类唤醒守卫、派生失败错误态
- * - listDormantColumns_ACU：隐藏列投影、快照不可用错误态、单表投影失败跳过
- * - wakeDormantTable_ACU：header-only 壳构造与 apply 调用形态、非休眠/守卫失败拒绝
- * - wakeDormantColumn_ACU：隐藏集移除（大小写不敏感）、列不在休眠集/表不存在拒绝
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockChat } = vi.hoisted(() => ({ mockChat: [{ is_user: false }] as any[] }));
@@ -246,11 +236,8 @@ describe('wakeDormantTable_ACU', () => {
     expect(result.saved).toBe(true);
     expect(mockApply).toHaveBeenCalledTimes(1);
     const [templateObj, options] = mockApply.mock.calls[0];
-    // 壳只带表头行：数据由 reveal 链路从 hide checkpoint 权威恢复
     expect(templateObj.sheet_note.content).toEqual([['行', '角色', '备注']]);
-    // 结构证据（隐藏集等 sourceData）保留
     expect(templateObj.sheet_note.sourceData.hiddenPhysicalColumns).toEqual(['备注']);
-    // 既有现役表不受影响
     expect(templateObj.sheet_other.name).toBe('other');
     expect(options).toMatchObject({ source: 'dormant_wake_table', presetName: '预设A' });
   });
@@ -347,7 +334,6 @@ describe('wakeDormantColumn_ACU', () => {
   });
 });
 
-// ═══ S3-3 休眠完整性自检 ═══
 describe('auditDormantDataIntegrity_ACU', () => {
   it('全部 hidden 表恢复来源可达且无 indeterminate → issues 为空', () => {
     mockDeriveLifecycle.mockReturnValue(makeLifecycle({

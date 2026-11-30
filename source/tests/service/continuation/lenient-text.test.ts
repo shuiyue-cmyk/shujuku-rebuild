@@ -18,7 +18,6 @@ describe('lenient-text', () => {
       ok: true,
     }`;
     expect(parseJsonLenient_ACU(loose)).toEqual({ action: 'delegate', delegations: [{ agentName: 'mainline-planner', prompt: '他说"好"，然后走了', reads: [] }], ok: true });
-    // 字符串内部逐字保留：冒号、逗号、斜杠都不被当成语法。
     expect(sanitizeLooseJson_ACU('{"url": "http://a/b, c", n: null}')).toBe('{"url": "http://a/b, c", "n": null}');
     expect(parseJsonLenient_ACU('完全不是 JSON')).toBeUndefined();
   });
@@ -42,7 +41,6 @@ describe('lenient-text', () => {
       String.raw`正文里的 \"引号\" 和 C:\线索`, '  普通正文  ']) {
       expect(parseSqlJsonValue_ACU(raw)).toBe(raw);
     }
-    // 引号多转义一层、路径反斜杠只转义一层：按额外编码层解码会把 \t 变成制表符，宁可保留原值
     for (const raw of [String.raw`[{\"name\":\"角色\",\"knows\":\"C:\\temp\\file\"}]`,
       String.raw`{\"path\":\"D:\\backup\\figure\"}`]) {
       expect(parseSqlJsonValue_ACU(raw)).toBe(raw);
@@ -79,8 +77,6 @@ describe('agent-protocol 宽容解析', () => {
     const complete = parseAgentJsonPayloadDraft_ACU('{"summary":"x","delta":{}}', '', ['delta', 'summary']);
     expect(complete).toEqual({ truncated: false, payload: { summary: 'x', delta: {} } });
 
-    // 回归：完整 JSON 配上以未闭合引号结尾的预填充，绝不能被“预填充 + 原文”的拼接候选误判为截断，
-    // 否则子代理返回的整份 delta 会被抢救成一份空载荷——表现为“完成”但一条都没写进账本。
     const prefill = '{\n  "summary": "';
     const full = '{"summary":"结算完成","delta":{"hooks":[{"action":"upsert","id":"H1","summary":"晶屑"}],"storyArc":[{"action":"upsert","id":"ARC-STORY","scope":"story","title":"全书","direction":"谁追求什么"}]}}';
     for (const raw of [full, `<think>先想想</think>\n${full}`, `思路说明。\n\`\`\`json\n${full}\n\`\`\``]) {
@@ -89,7 +85,6 @@ describe('agent-protocol 宽容解析', () => {
       expect((parsed.payload.delta as any).hooks).toHaveLength(1);
       expect((parsed.payload.delta as any).storyArc).toHaveLength(1);
     }
-    // 只续写预填充之后部分的形态也要完整解析。
     const continued = parseAgentJsonPayloadDraft_ACU('结算完成","delta":{"hooks":[{"action":"upsert","id":"H1","summary":"晶屑"}]}}', prefill, ['delta', 'summary']);
     expect(continued.truncated).toBe(false);
     expect((continued.payload.delta as any).hooks).toHaveLength(1);

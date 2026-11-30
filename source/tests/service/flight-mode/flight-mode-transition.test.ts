@@ -67,7 +67,6 @@ describe('flight-mode-transition', () => {
   });
 
   it('启用时经正式协调提交，且不直写模板 scope', async () => {
-    // 协调层按显示名派生真实 key；运行时数据是提交后的权威来源。
     h.commit.mockImplementation(async () => {
       h.tableData.sheet_da_zong_jie = { name: '大总结', content: [['row_id', '总结']] };
       return { saved: true, mode: 'v2_commit' };
@@ -79,9 +78,7 @@ describe('flight-mode-transition', () => {
     expect(submitted.sheet_chronicle.exportConfig).toMatchObject({ entryType: 'constant', extraIndexEnabled: false });
     expect(submitted.sheet_acu_flight_big_summary).toMatchObject({ name: '大总结' });
     expect(submitted.sheet_acu_flight_big_summary.updateConfig).toEqual(submitted.sheet_chronicle.updateConfig);
-    // 启用不得硬删任何表。
     expect(options.hardDeleteMissingSheets).toBeUndefined();
-    // 模板 scope 只能由提交链路写入，飞行模式自己只写 flightMode 键。
     expect(h.container.template).toBeUndefined();
   });
 
@@ -210,7 +207,6 @@ describe('flight-mode-transition', () => {
     const [submitted, options] = h.commit.mock.calls[0];
     expect(submitted.sheet_acu_flight_big_summary).toBeUndefined();
     expect(submitted.sheet_chronicle.exportConfig).toMatchObject({ entryType: 'keyword', extraIndexEnabled: true });
-    // 摘要随隐藏纪要行恢复而失去意义，必须真删；硬删必须与破坏性确认成对。
     expect(options).toMatchObject({ hardDeleteMissingSheets: true, destructiveChangeConfirmed: true });
     expect(h.container.flightModeByIsolationKey['']).toMatchObject({ enabled: false, hiddenRowIds: [] });
     expect(h.container.flightModeByIsolationKey[''].archive).toBeUndefined();

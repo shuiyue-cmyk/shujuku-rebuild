@@ -1,19 +1,3 @@
-/**
- * 世界书宿主正文完整性 —— 预取快照必须逐字保留宿主正文，并按正文内容计量 token
- *
- * 移植自上游 AlbusKen/shujuku `test` 分支的同名测试（f4e1fd55），按 TT 仓改写：
- * 上游第一用例断言的 `renderAgentWorldbookHitBodies_ACU` 是「命中条目全文直接注入」的
- * 新功能，我们没有该函数，改用同样消费 `entry.content` 的精读渲染
- * `renderAgentWorldbookEntries_ACU` 断言，锁的是同一件事：正文逐字保真。
- *
- * 锁住的行为：
- * 1. 首尾空白属于宿主正文的一部分，预取与渲染都不得裁掉；只用「trim 后为空」判空，
- *    以免纯空白条目占目录行。
- * 2. token 缓存必须按正文内容判等，不能按长度——等长改写（『原文内容』→『改写内容』）
- *    长度不变但内容不同，复用旧值会让目录里的「约 N token」变成陈旧估算。
- * 3. 判等要存正文，于是缓存从「几个数字」变成「攥着宿主正文字符串引用」；切角色、
- *    切世界书会不断攒旧副本，所以驻留必须有预算（本仓自己加的守卫，非上游内容）。
- */
 import { describe, expect, it, vi } from 'vitest';
 
 const host = vi.hoisted(() => ({
@@ -42,7 +26,6 @@ import {
   renderAgentWorldbookEntries_ACU,
 } from '../../../../src/service/continuation/agent/agent-worldbook-read';
 
-/** 造一本每页都不同的世界书：uid 连续、正文互不相同，用于把缓存推过预算。 */
 async function loadBook(bookName: string, from: number, to: number, contentSize: number): Promise<void> {
   host.bookNames.mockResolvedValue([bookName]);
   host.entries.mockResolvedValue({
@@ -84,12 +67,10 @@ describe('世界书宿主正文完整性', () => {
     const first = await loadAgentWorldbookSnapshot_ACU();
     expect(first.entries[0]).toMatchObject({ content: '原文内容', tokens: 11 });
 
-    // 等长但内容不同：必须重算，否则目录里的 token 估算停留在旧正文上。
     host.entries.mockResolvedValue({ 等长改写测试: [entry('改写内容')] });
     const second = await loadAgentWorldbookSnapshot_ACU();
     expect(second.entries[0]).toMatchObject({ content: '改写内容', tokens: 23 });
 
-    // 正文未变：命中缓存，不再触发计量。
     await loadAgentWorldbookSnapshot_ACU();
     expect(host.count).toHaveBeenCalledTimes(2);
   });
@@ -98,15 +79,12 @@ describe('世界书宿主正文完整性', () => {
     const budget = readEntryTokenCacheStats_ACU().maxRetainedChars;
     expect(budget, '必须声明驻留预算').toBeGreaterThan(0);
 
-    // 灌入远超预算的互不相同条目：任何时刻驻留字符数都必须封在预算内。
     for (let round = 0; round < 10; round++) {
       await loadBook('大书', round * 40 + 1, round * 40 + 40, 20_000);
       const stats = readEntryTokenCacheStats_ACU();
       expect(stats.retainedChars, `第 ${round} 轮后驻留 ${stats.retainedChars} 字符越界`).toBeLessThanOrEqual(budget);
     }
 
-    // 预算清空只允许「放弃缓存」，不允许把 token 数算错或漏算：
-    // 越界后仍应能正常计量，且同内容重复加载不会漏掉任何一条的计数。
     host.count.mockClear();
     await loadBook('大书', 900, 902, 20_000);
     expect(host.count, '新条目必须各自计量一次').toHaveBeenCalledTimes(3);
@@ -114,10 +92,6 @@ describe('世界书宿主正文完整性', () => {
     expect(snapshot.entries.map(entry => entry.tokens)).toEqual([11, 11, 11]);
   });
 
-  /**
-   * 计数必须反映真实驻留，不能只增不减：同一条目被反复改写时，旧正文要扣掉。
-   * 否则计数器会比真实占用爬得快，缓存被无谓地频繁整表清空（越界判定失真）。
-   */
   it('同一条目反复改写不虚增驻留计数', async () => {
     host.bookNames.mockResolvedValue(['改写书']);
     const size = 30_000;

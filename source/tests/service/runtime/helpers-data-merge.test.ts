@@ -1,14 +1,5 @@
-/**
- * tests/service/runtime/helpers-data-merge.test.ts
- * migrateContentNullToRowId 纯函数单元测试
- *
- * 策略：零 mock，直接测试输入输出
- * 注意：helpers-data-merge.ts 的导入链会触发 env.ts 中的 window.parent 访问，
- * 需要在 import 前 mock 掉 env.ts 和其他依赖浏览器环境的模块
- */
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 
-// mock 掉所有依赖浏览器环境的模块
 vi.mock('../../../src/shared/env', () => ({
   topLevelWindow_ACU: {},
 }));
@@ -147,9 +138,6 @@ import { logWarn_ACU, logError_ACU } from '../../../src/shared/utils';
 import { normalizeSheetGuideRowIds_ACU } from '../../../src/service/template/chat-scope/sheet-guide-row-id-normalizer';
 
 describe('migrateContentNullToRowId', () => {
-  // ═══════════════════════════════════════════════════════════════
-  // 正常迁移
-  // ═══════════════════════════════════════════════════════════════
   it('将表头 null 替换为 "row_id"', () => {
     const data = {
       sheet_0: {
@@ -180,7 +168,6 @@ describe('migrateContentNullToRowId', () => {
     const content = result!.sheet_0.content;
     expect(content[0]).toEqual(['row_id', '名称']);
     expect(content).toHaveLength(3);
-    // 旧协议按物理位置寻址、无行身份：读取时补发稳定 ID，业务数据一格不丢
     expect(String(content[1][0] ?? '').trim()).not.toBe('');
     expect(content[1][1]).toBe('铁剑');
     expect(content[2]).toEqual(['2', '药水']);
@@ -204,14 +191,10 @@ describe('migrateContentNullToRowId', () => {
     expect(result!.sheet_1.content[0][0]).toBe('row_id');
     expect(result!.sheet_1.content).toHaveLength(3);
     expect(result!.sheet_1.content[1]).toEqual(['2', 'val2']);
-    // 空身份行补发稳定 ID 保留，不删行
     expect(result!.sheet_1.content[2][1]).toBe('val3');
     expect(String(result!.sheet_1.content[2][0] ?? '').trim()).not.toBe('');
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // 幂等性
-  // ═══════════════════════════════════════════════════════════════
   it('已迁移的数据不重复处理（幂等）', () => {
     const data = {
       sheet_0: {
@@ -244,9 +227,6 @@ describe('migrateContentNullToRowId', () => {
     expect(result!.sheet_0.content[1]).toEqual(['1', '铁剑']);
   });
 
-  // ═══════════════════════════════════════════════════════════════
-  // seedRows 迁移
-  // ═══════════════════════════════════════════════════════════════
   it('seedRows 中 row_id 为 null 的行补发稳定身份而不删行', () => {
     const data = {
       sheet_0: {
@@ -328,9 +308,6 @@ describe('migrateContentNullToRowId', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// mergeAllIndependentTables_ACU 核心数据合并测试
-// ═══════════════════════════════════════════════════════════════
 import { getCurrentIsolationKey_ACU } from '../../../src/service/runtime/state-manager';
 import { readIsolatedTagData_ACU, isLegacyMatchForIsolation_ACU, readLegacyIndependentData_ACU } from '../../../src/data/repositories/chat-message-data-repo';
 import { getTemplateSheetKeys_ACU, getSortedSheetKeys_ACU, reorderDataBySheetKeys_ACU } from '../../../src/service/template/chat-scope';
@@ -338,7 +315,6 @@ import { getTemplateSheetKeys_ACU, getSortedSheetKeys_ACU, reorderDataBySheetKey
 describe('mergeAllIndependentTables_ACU', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // 默认：无指导表，模板包含 sheet_0
     vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(null);
     vi.mocked(getTemplateSheetKeys_ACU).mockReturnValue(['sheet_0']);
     vi.mocked(getCurrentIsolationKey_ACU).mockReturnValue('');
@@ -350,7 +326,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     vi.mocked(loadTableStateFromFramesV2_ACU).mockResolvedValue(null);
   });
 
-  // ═══ 新版隔离标签存储格式 ═══
   it('从新版隔离标签存储中读取数据', async () => {
     const mockChat = [
       { is_user: false, mes: 'AI回复' },
@@ -374,7 +349,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     expect(result!.sheet_0.content[1][1]).toBe('铁剑');
   });
 
-  // ═══ 畸形 tracking 字段防御（P3） ═══
   it('新版槽 tracking 为畸形对象时不抛错，按未跟踪处理', async () => {
     const mockChat = [
       { is_user: false, mes: 'AI回复' },
@@ -387,7 +361,6 @@ describe('mergeAllIndependentTables_ACU', () => {
           content: [['row_id', '物品名称', '数量'], ['1', '铁剑', '3']],
         },
       },
-      // 历史坏数据：应为 string[]，实际写入 {}（truthy，`|| []` 无法兜底）
       modifiedKeys: {} as any,
       updateGroupKeys: {} as any,
     });
@@ -399,9 +372,8 @@ describe('mergeAllIndependentTables_ACU', () => {
   });
 
 
-  // ═══ 模板过滤（全版本兼容：只拦无行占位表，带行表永不丢） ═══
   it('不在当前模板但含真实行的表格被兼容保留', async () => {
-    vi.mocked(getTemplateSheetKeys_ACU).mockReturnValue(['sheet_0']); // 只有 sheet_0 在模板中
+    vi.mocked(getTemplateSheetKeys_ACU).mockReturnValue(['sheet_0']);
     const mockChat = [
       { is_user: false, mes: 'AI回复' },
     ];
@@ -409,7 +381,7 @@ describe('mergeAllIndependentTables_ACU', () => {
     vi.mocked(readIsolatedTagData_ACU).mockReturnValue({
       independentData: {
         sheet_0: { name: '背包物品表', content: [['row_id', '物品名称'], ['1', '铁剑']] },
-        sheet_1: { name: '旧表', content: [['row_id', '数据'], ['1', '旧数据']] }, // 不在模板中，但有真实行
+        sheet_1: { name: '旧表', content: [['row_id', '数据'], ['1', '旧数据']] },
       },
       modifiedKeys: ['sheet_0', 'sheet_1'],
       updateGroupKeys: [],
@@ -418,7 +390,7 @@ describe('mergeAllIndependentTables_ACU', () => {
     const result = await mergeAllIndependentTables_ACU();
     expect(result).not.toBeNull();
     expect(result!.sheet_0).toBeDefined();
-    expect(result!.sheet_1).toBeDefined(); // 带真实行：兼容保留，不静默丢弃
+    expect(result!.sheet_1).toBeDefined();
     expect(result!.sheet_1.content).toEqual([['row_id', '数据'], ['1', '旧数据']]);
   });
 
@@ -431,7 +403,7 @@ describe('mergeAllIndependentTables_ACU', () => {
     vi.mocked(readIsolatedTagData_ACU).mockReturnValue({
       independentData: {
         sheet_0: { name: '背包物品表', content: [['row_id', '物品名称'], ['1', '铁剑']] },
-        sheet_1: { name: '旧表', content: [['row_id', '数据']] }, // 不在模板中且仅表头
+        sheet_1: { name: '旧表', content: [['row_id', '数据']] },
       },
       modifiedKeys: ['sheet_0', 'sheet_1'],
       updateGroupKeys: [],
@@ -440,10 +412,9 @@ describe('mergeAllIndependentTables_ACU', () => {
     const result = await mergeAllIndependentTables_ACU();
     expect(result).not.toBeNull();
     expect(result!.sheet_0).toBeDefined();
-    expect(result!.sheet_1).toBeUndefined(); // 无行占位表：按既有语义过滤
+    expect(result!.sheet_1).toBeUndefined();
   });
 
-  // ═══ 最新数据优先（从后往前遍历） ═══
   it('多条消息时取最新的数据（后面的消息优先）', async () => {
     const mockChat = [
       { is_user: false, mes: '旧AI回复' },
@@ -451,7 +422,6 @@ describe('mergeAllIndependentTables_ACU', () => {
       { is_user: false, mes: '新AI回复' },
     ];
     vi.mocked(getChatArray_ACU).mockReturnValue(mockChat);
-    // 第3条消息（index=2）有新数据
     vi.mocked(readIsolatedTagData_ACU).mockImplementation((message: any) => {
       if (message.mes === '新AI回复') {
         return {
@@ -476,11 +446,9 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
     expect(result).not.toBeNull();
-    // 从后往前遍历，新AI回复的数据先被找到
     expect(result!.sheet_0.content[1][1]).toBe('新铁剑');
   });
 
-  // ═══ 跳过用户消息 ═══
   it('跳过用户消息', async () => {
     const mockChat = [
       { is_user: true, mes: '用户消息' },
@@ -489,7 +457,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     vi.mocked(getChatArray_ACU).mockReturnValue(mockChat);
     vi.mocked(readIsolatedTagData_ACU).mockImplementation((message: any) => {
       if (message.is_user) {
-        // 如果用户消息被读取，说明跳过逻辑有问题
         return {
           independentData: {
             sheet_0: { name: '错误数据', content: [['row_id'], ['1']] },
@@ -512,7 +479,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     expect(result!.sheet_0.name).toBe('正确数据');
   });
 
-  // ═══ 无数据但有指导表时返回物化结构 ═══
   it('无历史数据但有指导表时返回物化结构', async () => {
     const guideData = {
       sheet_0: {
@@ -542,7 +508,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     expect(result!.sheet_0.name).toBe('背包物品表');
   });
 
-  // ═══ 旧版存储格式兼容 ═══
   it('新版无数据时回退到旧版存储格式', async () => {
     const mockChat = [
       { is_user: false, mes: 'AI回复' },
@@ -639,7 +604,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     try {
       result = await mergeAllIndependentTables_ACU();
     } finally {
-      // 本用例覆盖了 guide 的默认 mock 实现，无论成败都要还原，避免污染后续用例。
       vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReset().mockReturnValue(null);
       vi.mocked(materializeDataFromSheetGuide_ACU).mockReset().mockReturnValue({});
     }
@@ -664,14 +628,12 @@ describe('mergeAllIndependentTables_ACU', () => {
     });
     vi.mocked(migrateLegacyStorageToV2OnLoad_ACU).mockResolvedValueOnce({ migrated: true } as any);
 
-    // C4 读取不阻塞：迁移结果异常时降级为 xing 时代直读合并数据，数据照常可用。
     const result = await mergeAllIndependentTables_ACU();
     expect(result).not.toBeNull();
     expect(result!.sheet_0.content).toEqual([['row_id', '物品名称'], ['1', '旧数据']]);
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('已降级为直读旧格式'));
   });
 
-  // ═══ legacy-v1 guide 结构权：结构冲突降级（读永远宽容） ═══
   function mockLegacyChatWithGuide(legacyData: any, guideShells: any) {
     vi.mocked(getChatArray_ACU).mockReturnValue([{ is_user: false, mes: 'AI回复' }] as any);
     vi.mocked(resolveTableStorageStrategy_ACU).mockReturnValue({ mode: 'legacy-v1' } as any);
@@ -680,7 +642,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     vi.mocked(readLegacyIndependentData_ACU).mockReturnValue(legacyData);
     vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue(guideShells);
     vi.mocked(materializeDataFromSheetGuide_ACU).mockReturnValue(JSON.parse(JSON.stringify(guideShells)));
-    // 迁移声称成功但无候选数据 → 走直读合并结果（覆盖 guide 结构权合并路径）
     vi.mocked(migrateLegacyStorageToV2OnLoad_ACU).mockResolvedValueOnce({ migrated: true } as any);
   }
 
@@ -704,9 +665,7 @@ describe('mergeAllIndependentTables_ACU', () => {
     const result = await mergeAllIndependentTables_ACU();
 
     expect(result).not.toBeNull();
-    // 3 列历史结构完整保留：不截断、不 padding、行数据一格不丢
     expect(result!.sheet_bag.content).toEqual([['row_id', '物品名称', '数量'], ['1', '铁剑', '3'], ['2', '药水', '5']]);
-    // ddl 属于结构，跟随历史数据；非结构元数据（note）仍从 guide 叠加
     expect(result!.sheet_bag.sourceData.ddl).toContain('数量 int');
     expect(result!.sheet_bag.sourceData.note).toBe('新说明');
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('已降级保留历史结构'));
@@ -724,7 +683,7 @@ describe('mergeAllIndependentTables_ACU', () => {
       sheet_bag: {
         uid: 'sheet_bag',
         name: '背包物品表',
-        content: [['物品名称', '数量']], // 非法：首列不是 row_id
+        content: [['物品名称', '数量']],
       },
     });
 
@@ -753,11 +712,9 @@ describe('mergeAllIndependentTables_ACU', () => {
     const result = await mergeAllIndependentTables_ACU();
 
     expect(result).not.toBeNull();
-    // guide 表头生效，短行补 null 到 guide 宽度
     expect(result!.sheet_bag.content).toEqual([['row_id', '物品名称', '数量'], ['1', '铁剑', null]]);
   });
 
-  // ═══ updateConfig 兼容迁移 ═══
   it('旧版 updateConfig 中的 0 被迁移为 -1', async () => {
     const mockChat = [
       { is_user: false, mes: 'AI回复' },
@@ -777,10 +734,9 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
     expect(result).not.toBeNull();
-    // 0 应被迁移为 -1（新语义）
     expect(result!.sheet_0.updateConfig.contextDepth).toBe(-1);
     expect(result!.sheet_0.updateConfig.updateFrequency).toBe(-1);
-    expect(result!.sheet_0.updateConfig.batchSize).toBe(3); // 非0值不变
+    expect(result!.sheet_0.updateConfig.batchSize).toBe(3);
     expect(result!.sheet_0.updateConfig.skipFloors).toBe(-1);
     expect(result!.sheet_0.updateConfig.uiSentinel).toBe(-1);
   });
@@ -833,7 +789,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     const result = await mergeAllIndependentTables_ACU();
 
     expect(result).not.toBeNull();
-    // key 同一性优先于名字匹配：同 key 改名不允许丢数据（authority=data 保留历史结构）
     expect(result!.sheet_test.name).toBe('新表名');
     expect(result!.sheet_test.sourceData).toEqual({ note: '新说明' });
     expect(result!.sheet_test.updateConfig).toEqual({ uiSentinel: -1 });
@@ -841,7 +796,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     expect(result!.sheet_test.orderNo).toBe(1);
     expect(result!.sheet_test.content).toEqual([['row_id', '旧列'], ['1', '旧值']]);
     expect(result!.sheet_test.seedRows).toEqual([['seed', '模板种子']]);
-    // 不匹配任何 guide 表但含真实行：兼容携带，不静默丢弃
     expect(result!.sheet_removed).toBeDefined();
     expect(result!.sheet_removed.content).toEqual([['row_id', '旧列'], ['1', '旧值']]);
   });
@@ -882,13 +836,11 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // 表头一致：保留历史 content，不 padding（不再补 null），非结构元数据叠加
     expect(result?.sheet_new.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
     expect(result?.sheet_new.name).toBe('背包物品表');
     expect(result?.sheet_new.updateConfig).toEqual({ uiSentinel: -1 });
     expect(result?.sheet_new.exportConfig).toEqual({ enabled: true });
     expect(result?.sheet_new.orderNo).toBe(2);
-    // 结构一致：inheritDdl=true，ddl 继承 guide；note 也来自 guide
     expect(result?.sheet_new.sourceData.ddl).toContain('数量 int');
     expect(result?.sheet_new.sourceData.note).toBe('新说明');
   });
@@ -923,12 +875,9 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // 历史 3 列结构完整保留，不截断、不 padding
     expect(result?.sheet_new.content).toEqual([['row_id', '名称', '数量'], ['1', '铁剑', 1]]);
-    // 结构不一致：inheritDdl=false，ddl 跟随 checkpoint，note 仍从 guide 叠加
     expect(result?.sheet_new.sourceData.ddl).toContain('数量 int');
     expect(result?.sheet_new.sourceData.note).toBe('新说明');
-    // 结构不一致产生 warning
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('Sheet Guide 表头与历史权威数据不一致'));
   });
 
@@ -952,7 +901,6 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // 有历史数据：保留权威表头，不抛错
     expect(result?.sheet_test.content).toEqual([['row_id', '值'], ['1', '保留']]);
     expect(logWarn_ACU).toHaveBeenCalledWith(expect.stringContaining('Sheet Guide 表头与历史权威数据不一致'));
   });
@@ -980,7 +928,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     expect(result?.sheet_new).toMatchObject({
       uid: 'sheet_new',
       name: '背包物品表',
-      // 新契约：表头不一致时保留历史权威结构（2 列），不 padding 补 null
       content: [['row_id', '物品名称'], ['1', '铁剑']],
     });
   });
@@ -1000,7 +947,6 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // checkpoint 权威（authority=data）：表在即有效，兼容携带，不静默丢弃
     expect(result?.sheet_legacy).toMatchObject({
       uid: 'sheet_legacy',
       name: '旧表',
@@ -1030,7 +976,6 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // 拒绝自动继承（无法判定哪张是正身），但两张历史表按原 key 兼容携带，不丢数据
     expect(result?.sheet_legacy_a?.content).toEqual([['row_id', '物品名称'], ['1', '铁剑']]);
     expect(result?.sheet_legacy_b?.content).toEqual([['row_id', '物品名称'], ['2', '药水']]);
     expect(result?.sheet_new?.content).toEqual([['row_id', '物品名称']]);
@@ -1066,11 +1011,9 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // guide-only 新表：完整按 guide 物化（含 ddl 与 seedRows）
     expect(result?.sheet_new).toBeDefined();
     expect(result?.sheet_new.sourceData.ddl).toContain('名称 text');
     expect(result?.sheet_new.content).toEqual([['row_id', '名称']]);
-    // 已有表仍保留历史结构
     expect(result?.sheet_existing.content).toEqual([['row_id', '列']]);
   });
 
@@ -1105,7 +1048,6 @@ describe('mergeAllIndependentTables_ACU', () => {
     const result = await mergeAllIndependentTables_ACU();
     expect(result?.sheet_new).toBeDefined();
 
-    // 直接验证 §2.7 风险消除：对合并结果做 DDL 投影不抛错
     const { getSheetColumnProjection_ACU } = await import('../../../src/shared/ddl-utils');
     const projection = getSheetColumnProjection_ACU(result?.sheet_new);
     expect(projection).toHaveProperty('columns');
@@ -1119,7 +1061,6 @@ describe('mergeAllIndependentTables_ACU', () => {
       sheet_good: { uid: 'sheet_good', name: '好表', content: [['row_id', '值'], ['1', '数据']] },
     } as any);
     vi.mocked(getChatSheetGuideDataForIsolationKey_ACU).mockReturnValue({
-      // sheet_bad 为 guide-only（历史数据中不存在），且表头非法（首列非 row_id）→ 触发隔离
       sheet_bad: { uid: 'sheet_bad', name: '坏表', content: [['行号', '值']] },
       sheet_good: { uid: 'sheet_good', name: '好表', content: [['row_id', '值']] },
     } as any);
@@ -1130,10 +1071,8 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // guide-only 非法表头触发隔离（从结果剔除），好表正常返回
     expect(result?.sheet_bad).toBeUndefined();
     expect(result?.sheet_good).toBeDefined();
-    // checkpoint 持结构权：好表的历史数据行完整保留
     expect(result?.sheet_good.content).toEqual([['row_id', '值'], ['1', '数据']]);
     expect(logError_ACU).toHaveBeenCalled();
   });
@@ -1146,7 +1085,6 @@ describe('mergeAllIndependentTables_ACU', () => {
       sheet_legacy: {
         uid: 'sheet_legacy',
         name: '背包物品表',
-        // 历史形态：表头 2 列，数据行 3 列（行宽 = 表头 + 1），尾格为 'auto_merged'
         content: [['row_id', '名称'], ['1', '铁剑', 'auto_merged']],
       },
     } as any);
@@ -1169,16 +1107,11 @@ describe('mergeAllIndependentTables_ACU', () => {
 
     const result = await mergeAllIndependentTables_ACU();
 
-    // 尾列 'auto_merged' 已在 guide 比较前剥离，数据行回到 2 列，与 guide 表头一致
     expect(result?.sheet_new.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
-    // 不产生结构不一致 warning
     expect(logWarn_ACU).not.toHaveBeenCalledWith(expect.stringContaining('Sheet Guide 表头与历史权威数据不一致'));
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// formatJsonToReadable_ACU — JSON 表格数据转 Markdown 可读文本
-// ═══════════════════════════════════════════════════════════════
 import { formatJsonToReadable_ACU, fillFirstLayerWithTemplateData_ACU, shouldSuppressWorldbookInjection_ACU, maybeLiftWorldbookSuppression_ACU, getEffectiveAutoUpdateThreshold_ACU, isNewChatGreetingStage_ACU, isSingleAiNoUserChat_ACU, buildTemplateBaseStateDataForLocalStorage_ACU, ensureInitialSeedCheckpoint_ACU, parseReadableToJson_ACU, GREETING_LOCAL_BASE_STATE_MARKER_ACU } from '../../../src/service/runtime/helpers-data-merge';
 import { settings_ACU, suppressWorldbookInjectionInGreeting_ACU, _set_suppressWorldbookInjectionInGreeting_ACU } from '../../../src/service/runtime/state-manager';
 import { saveChatToHost_ACU } from '../../../src/data/gateways/chat-gateway';
@@ -1217,7 +1150,6 @@ import { _set_currentJsonTableData_ACU } from '../../../src/service/runtime/stat
 describe('formatJsonToReadable_ACU', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // getSortedSheetKeys_ACU 返回按 key 排序的表格键
     vi.mocked(getSortedSheetKeys_ACU).mockImplementation((data: any) =>
       data ? Object.keys(data).filter((k: string) => k.startsWith('sheet_')).sort() : [],
     );
@@ -1248,7 +1180,6 @@ describe('formatJsonToReadable_ACU', () => {
     expect(result.readableText).toContain('|---|---|');
     expect(result.readableText).toContain('| 铁剑 | 3 |');
     expect(result.readableText).toContain('| 药水 | 5 |');
-    // row_id 不应出现在输出中
     expect(result.readableText).not.toContain('row_id');
   });
 
@@ -1289,7 +1220,6 @@ describe('formatJsonToReadable_ACU', () => {
     expect(result.importantPersonsTable).not.toBeNull();
     expect(result.importantPersonsTable.name).toBe('重要人物表');
     expect(result.readableText).not.toContain('# 重要人物表');
-    // 普通表仍在 readableText 中
     expect(result.readableText).toContain('# 背包物品表');
   });
 
@@ -1360,9 +1290,6 @@ describe('formatJsonToReadable_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// fillFirstLayerWithTemplateData_ACU — 将模板数据填充到第一楼
-// ═══════════════════════════════════════════════════════════════
 describe('fillFirstLayerWithTemplateData_ACU', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1466,10 +1393,8 @@ describe('fillFirstLayerWithTemplateData_ACU', () => {
 
     const result = await fillFirstLayerWithTemplateData_ACU(templateObj);
     expect(result).toEqual({ success: true, messageIndex: 0, sheetCount: 1 });
-    // 验证写入了 V2 checkpoint，不再同步旧格式
     expect(vi.mocked(persistTableMutationLogV2_ACU)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(saveChatToHost_ACU)).toHaveBeenCalledTimes(1);
-    // 验证更新了内存数据
     expect(vi.mocked(_set_currentJsonTableData_ACU)).toHaveBeenCalledTimes(1);
   });
 
@@ -1580,17 +1505,12 @@ describe('fillFirstLayerWithTemplateData_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// maybeLiftWorldbookSuppression_ACU — 解除世界书注入抑制
-// ═══════════════════════════════════════════════════════════════
 describe('maybeLiftWorldbookSuppression_ACU', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   it('聊天中无用户消息时不解除抑制', () => {
-    // 需要 suppressWorldbookInjectionInGreeting_ACU 为 true 才能进入逻辑
-    // 但由于 mock 模块返回的是固定值 false，这个测试验证的是：即使调用也不会错误地解除
     vi.mocked(getChatArray_ACU).mockReturnValue([
       { is_user: false, mes: 'AI回复' },
     ]);
@@ -1599,9 +1519,6 @@ describe('maybeLiftWorldbookSuppression_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// getEffectiveAutoUpdateThreshold_ACU — 获取有效的自动更新阈值
-// ═══════════════════════════════════════════════════════════════
 describe('getEffectiveAutoUpdateThreshold_ACU', () => {
 
   it('settings_ACU.autoUpdateThreshold 为 undefined 时返回默认值 3', () => {
@@ -1617,18 +1534,12 @@ describe('getEffectiveAutoUpdateThreshold_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// shouldSuppressWorldbookInjection_ACU — 世界书注入抑制判断
-// ═══════════════════════════════════════════════════════════════
 describe('shouldSuppressWorldbookInjection_ACU', () => {
   it('始终返回 false（用户要求取消首楼限制）', () => {
     expect(shouldSuppressWorldbookInjection_ACU()).toBe(false);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// isNewChatGreetingStage_ACU — 判断是否处于新对话开场白阶段
-// ═══════════════════════════════════════════════════════════════
 describe('isNewChatGreetingStage_ACU', () => {
 
   it('多条AI消息、无用户消息时返回 true', () => {
@@ -1640,9 +1551,6 @@ describe('isNewChatGreetingStage_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// isSingleAiNoUserChat_ACU — 判断是否只有单条AI消息无用户消息
-// ═══════════════════════════════════════════════════════════════
 describe('isSingleAiNoUserChat_ACU', () => {
 
   it('多条AI消息、无用户消息时返回 false', () => {
@@ -1654,9 +1562,6 @@ describe('isSingleAiNoUserChat_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// buildTemplateBaseStateDataForLocalStorage_ACU — 构建本地存储数据结构
-// ═══════════════════════════════════════════════════════════════
 describe('buildTemplateBaseStateDataForLocalStorage_ACU', () => {
 
   it('为初始 checkpoint 的模板预置行补齐稳定 row_id，且不修改原模板', () => {
@@ -1755,13 +1660,10 @@ describe('buildTemplateBaseStateDataForLocalStorage_ACU', () => {
     expect(result).not.toBeNull();
     expect(result!.sheet_0).toBeDefined();
     expect(result!.config).toBeUndefined();
-    expect(result!.mate).toEqual({ type: 'chatSheets', version: 1 }); // mate 被覆盖为标准结构
+    expect(result!.mate).toEqual({ type: 'chatSheets', version: 1 });
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// ensureInitialSeedCheckpoint_ACU — 首个真实 AI 回复前将模板基础状态写入 0 层
-// ═══════════════════════════════════════════════════════════════
 import { parseTableTemplateJson_ACU, ensureSheetOrderNumbers_ACU } from '../../../src/shared/utils';
 import { deleteAllGeneratedEntries_ACU } from '../../../src/service/worldbook/pipeline';
 
@@ -1856,9 +1758,7 @@ describe('ensureInitialSeedCheckpoint_ACU', () => {
     vi.mocked(deleteAllGeneratedEntries_ACU).mockRejectedValue(new Error('世界书清理失败'));
 
     const result = await ensureInitialSeedCheckpoint_ACU();
-    // 即使世界书清理失败，整体流程仍然成功
     expect(result).toEqual({ success: true, messageIndex: 0 });
-    // 内存仍然被更新
     expect(vi.mocked(_set_currentJsonTableData_ACU)).toHaveBeenCalledTimes(1);
   });
 
@@ -1871,11 +1771,7 @@ describe('ensureInitialSeedCheckpoint_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseReadableToJson_ACU — 将 Markdown 文本反解析回 JSON 表格数据
-// ═══════════════════════════════════════════════════════════════
 
-// 需要动态修改 currentJsonTableData_ACU 的 mock 值
 import * as stateManager from '../../../src/service/runtime/state-manager';
 
 describe('parseReadableToJson_ACU', () => {
@@ -1887,13 +1783,11 @@ describe('parseReadableToJson_ACU', () => {
   });
 
   it('currentJsonTableData_ACU 为 null 时返回 null', () => {
-    // 默认 mock 中 currentJsonTableData_ACU 就是 null
     const result = parseReadableToJson_ACU('# 背包物品表\n| 物品名称 |\n|---|\n| 铁剑 |');
     expect(result).toBeNull();
   });
 
   it('正常单表解析：Markdown 文本还原为 JSON 表格数据', () => {
-    // 设置 currentJsonTableData_ACU
     Object.defineProperty(stateManager, 'currentJsonTableData_ACU', {
       value: {
         sheet_0: {
@@ -1909,12 +1803,11 @@ describe('parseReadableToJson_ACU', () => {
     const result = parseReadableToJson_ACU(markdownText);
 
     expect(result).not.toBeNull();
-    expect(result!.sheet_0.content[0]).toEqual(['row_id', '物品名称', '数量']); // 表头保留原始
-    expect(result!.sheet_0.content[1]).toEqual(['2', '魔法杖', '1']); // 新行不复用旧身份
-    expect(result!.sheet_0.content[2]).toEqual(['3', '药水', '5']); // 第一行分配后立即保留
-    expect(result!.sheet_0.content.length).toBe(3); // 表头 + 2行数据
+    expect(result!.sheet_0.content[0]).toEqual(['row_id', '物品名称', '数量']);
+    expect(result!.sheet_0.content[1]).toEqual(['2', '魔法杖', '1']);
+    expect(result!.sheet_0.content[2]).toEqual(['3', '药水', '5']);
+    expect(result!.sheet_0.content.length).toBe(3);
 
-    // 恢复
     Object.defineProperty(stateManager, 'currentJsonTableData_ACU', {
       value: null, writable: true, configurable: true,
     });
@@ -1936,7 +1829,6 @@ describe('parseReadableToJson_ACU', () => {
     const result = parseReadableToJson_ACU(markdownText);
 
     expect(result).not.toBeNull();
-    // 原始数据不变（不存在的表被跳过）
     expect(result!.sheet_0.content[1][1]).toBe('铁剑');
 
     Object.defineProperty(stateManager, 'currentJsonTableData_ACU', {
@@ -1980,17 +1872,15 @@ describe('parseReadableToJson_ACU', () => {
       configurable: true,
     });
 
-    // Markdown 只有 1 列数据，但表头有 3 列（+ row_id = 4列）
     const markdownText = '# 表A\n| col1 |\n|---|\n| 值1 |';
     const result = parseReadableToJson_ACU(markdownText);
 
     expect(result).not.toBeNull();
-    // row_id + 值1 = 2列，需要 pad 到 4 列
     expect(result!.sheet_0.content[1].length).toBe(4);
-    expect(result!.sheet_0.content[1][0]).toBe('2'); // 不复用原有 row_id
+    expect(result!.sheet_0.content[1][0]).toBe('2');
     expect(result!.sheet_0.content[1][1]).toBe('值1');
-    expect(result!.sheet_0.content[1][2]).toBe(''); // padded
-    expect(result!.sheet_0.content[1][3]).toBe(''); // padded
+    expect(result!.sheet_0.content[1][2]).toBe('');
+    expect(result!.sheet_0.content[1][3]).toBe('');
 
     Object.defineProperty(stateManager, 'currentJsonTableData_ACU', {
       value: null, writable: true, configurable: true,
@@ -2041,7 +1931,6 @@ describe('parseReadableToJson_ACU', () => {
     const markdownText = '# 表A\n| col1 |\n|---|\n| 新值 |';
     const result = parseReadableToJson_ACU(markdownText);
 
-    // 修改返回值不影响原始数据
     result!.sheet_0.content[1][1] = '被篡改的值';
     expect(originalData.sheet_0.content[1][1]).toBe('原始值');
 
@@ -2064,7 +1953,6 @@ describe('parseReadableToJson_ACU', () => {
 
     const result = parseReadableToJson_ACU('');
     expect(result).not.toBeNull();
-    // 没有任何表被解析，返回原始数据的克隆
     expect(result!.sheet_0.content[1][1]).toBe('原始值');
 
     Object.defineProperty(stateManager, 'currentJsonTableData_ACU', {

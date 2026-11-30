@@ -1,5 +1,3 @@
-// update-process.ts — 表格更新 UI 壳（presentation 层：负责 UI 交互）
-// service 层只返回结果，presentation 层根据返回值自行决定 UI 操作。
 
 import { formatPostCommitWarnings_ACU } from '../../shared/post-commit-warnings';
 import {
@@ -22,7 +20,6 @@ import {
 import {
   showCustomConfirm_ACU
 } from '../theme/custom-confirm';
-// 手动填表确认改异步弹框后存在「确认期间切聊天」窗口，复用 V2 既有的聊天作用域快照守卫
 import {
   CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU,
   captureChatActionScope_ACU,
@@ -34,7 +31,6 @@ import {
 import {
   logDebug_ACU
 } from '../../shared/utils';
-// re-export 从 service 层搬迁的业务逻辑函数，保持外部调用方兼容
 import {
   toastr_API_ACU
 } from '../../shared/host-api';
@@ -65,9 +61,6 @@ import {
 } from '../../service/table/table-history';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 
-// ============================================================
-// UI 辅助函数
-// ============================================================
 
 function notifyTableFillStart() {
     try { (topLevelWindow_ACU as any).AutoCardUpdaterAPI._notifyTableFillStart(); } catch (_) {}
@@ -175,10 +168,6 @@ function clearLoadingToast(loadingToast: any) {
     }
 }
 
-/**
- * 根据 service 层返回的进度事件更新 UI
- * presentation 层自己决定"怎么展示"
- */
 function handleProgressEvent(event: CardUpdateProgressEvent, isSilentMode: boolean, loadingToast?: any) {
     if (isSilentMode) return;
     const message = buildProgressMessage(event);
@@ -196,14 +185,7 @@ function handleProgressEvent(event: CardUpdateProgressEvent, isSilentMode: boole
     }
 }
 
-// ============================================================
-// Presentation 层 UI 壳函数
-// ============================================================
 
-/**
- * 执行单次卡片更新：presentation 层负责 toast/停止按钮/状态文本
- * service 层只返回 CardUpdateResult
- */
 export async function proceedWithCardUpdate_ACU(
     messagesToUse: any[],
     batchToastMessage = '正在填表，请稍候...',
@@ -222,11 +204,9 @@ export async function proceedWithCardUpdate_ACU(
     let loadingToast: any = null;
     const stopButtonId = `acu-stop-update-btn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    // UI：通知填表开始
     if (!isSilentMode) {
         onTableFillStart();
 
-        // UI：显示加载 toast（带停止按钮）
         const stopButtonHtml = renderStopButton_ACU(stopButtonId, '终止');
         const initialMessage = progressContext
             ? `${buildBatchProgressLabel(progressContext)}：${batchToastMessage || '正在填表，请稍候...'}`
@@ -251,7 +231,6 @@ export async function proceedWithCardUpdate_ACU(
     }
 
     try {
-        // 调用 service 层，传入进度回调（只接收纯数据事件）
         const result = await executeCardUpdateCore_ACU(
             messagesToUse,
             saveTargetIndex,
@@ -265,8 +244,6 @@ export async function proceedWithCardUpdate_ACU(
             (event) => handleProgressEvent(event, isSilentMode, loadingToast)
         );
 
-        // UI：根据返回值决定后续 UI 操作
-        // 批处理内部调用（showFinalErrorToast=false）不弹：告警交给调度层汇总后统一提示一次。
         const postCommitWarningText = formatPostCommitWarnings_ACU(result.postCommitWarnings);
         if (postCommitWarningText && !isSilentMode && showFinalErrorToast) {
             showToastr_ACU('warning', postCommitWarningText);
@@ -281,22 +258,17 @@ export async function proceedWithCardUpdate_ACU(
 
         return result;
     } finally {
-        // UI：清除加载 toast
         if (loadingToast && toastr_API_ACU) {
             toastr_API_ACU.clear(loadingToast);
         }
     }
 }
 
-/**
- * 批处理更新：presentation 层调用 service 层，根据返回值显示 toast
- */
 export async function processUpdates_ACU(indicesToUpdate: number[], mode = 'auto', options: any = {}): Promise<BatchUpdateResult> {
     const result = await processUpdatesBatch_ACU(
         indicesToUpdate,
         mode,
         options,
-        // executeUpdate 回调：创建 AbortController 并调用 presentation 层的 proceedWithCardUpdate
         async (
             messagesToUse: any[],
             saveTargetIndex: number,
@@ -313,7 +285,6 @@ export async function processUpdates_ACU(indicesToUpdate: number[], mode = 'auto
         }
     );
 
-    // UI：根据返回值显示错误 toast
     if (!result.success && result.error) {
         showToastr_ACU('error', result.error);
     }
@@ -321,10 +292,6 @@ export async function processUpdates_ACU(indicesToUpdate: number[], mode = 'auto
     return result;
 }
 
-/**
- * 手动更新：presentation 层负责收集 UI 输入、显示确认框、显示 toast、重置按钮
- * service 层只返回 ManualUpdateResult
- */
 export async function handleManualUpdate_ACU() {
     logDebug_ACU('[更新流程] handleManualUpdate: 开始手动更新');
     let manualProgressToast: any = null;
@@ -335,14 +302,10 @@ export async function handleManualUpdate_ACU() {
             });
         }
  
-        // 旧弹窗的「额外提示」复选框已不存在：每次手动更新都从空提示开始，不沿用上一次的残留。
         _set_manualExtraHint_ACU('');
 
-        // 从持久化设置读取表格选择，不能依赖已移除的 V1 checkbox DOM。
         const targetKeys = getSelectedManualTableKeys_ACU();
 
-        // [前置校验] 在弹出确认框之前，先做基本有效性检查
-        // 避免用户确认后又因为"没选表格"或"聊天为空"而报错
         if (!targetKeys || targetKeys.length === 0) {
             showToastr_ACU('warning', '未选择需要更新的表格。');
             return;
@@ -351,10 +314,7 @@ export async function handleManualUpdate_ACU() {
         const selectedSheetSummary = buildLegacySelectedSheetSummary_ACU(targetKeys);
         const checkpointFloorsLabel = buildLegacyCheckpointFloorsLabel_ACU();
         const manualRefillRangeLabel = buildLegacyManualRefillRangeLabel_ACU();
-        // 确认框是异步弹框，期间聊天可能被程序化切换；确认文案里的 checkpoint/重填范围
-        // 都是按弹出时的聊天算的，确认后不一致即放弃这次破坏性重填。
         const chatScope = captureChatActionScope_ACU();
-        // 弹出确认框：手动填表会先删除范围内选中表的 checkpoint 与增量，再重新填写
         const confirmed = await showCustomConfirm_ACU(
             '手动填表确认',
             `即将执行手动填表。\n\n当前 full checkpoint：${checkpointFloorsLabel}\n本次重填范围：${manualRefillRangeLabel}\n选中表：${selectedSheetSummary}\n\n` +
@@ -377,7 +337,6 @@ export async function handleManualUpdate_ACU() {
             return;
         }
 
-        // 调用 service 层，启用事务式手动重填（兼容沿用 clearBeforeUpdate 参数名）
         _set_wasStoppedByUser_ACU(false);
         notifyTableFillStart();
         const stopButtonId = `acu-stop-manual-update-btn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -401,24 +360,18 @@ export async function handleManualUpdate_ACU() {
 
         const result = await orchestrateManualUpdate_ACU(
             targetKeys,
-            // refreshData 回调（纯数据刷新 + UI 刷新）
             async () => {
                 await refreshMergedDataAndNotifyWithUI_ACU();
             },
-            // [新增] 传入用户确认后的预清空选项
             {
                 clearBeforeUpdate: true,
                 onProgress: event => handleProgressEvent(event, false, manualProgressToast),
-                // 注意：legacy 入口未传 executionSnapshot，不启用确认期 TOCTOU 快照防护
-                // （该防护由 V2 UI useManualUpdate 在确认前建立快照并传入 service）。
-                // 刻意保持兼容，不把可选参数改为必填。
             }
         );
 
         clearLoadingToast(manualProgressToast);
         manualProgressToast = null;
 
-        // UI：根据返回值显示 toast
         if (result.success) {
             const warnings = [formatPostCommitWarnings_ACU(result.postCommitWarnings)].filter(Boolean);
             if (result.checkpointWarning) warnings.push(`AI 楼层保留边界 checkpoint 建立失败：${result.checkpointWarning}`);
@@ -426,7 +379,6 @@ export async function handleManualUpdate_ACU() {
             notifyTableUpdate();
 
         } else if (result.error) {
-            // 区分 warning 和 error 类型
             const warningMessages = ['正在进行中', '聊天记录为空', '尚未检测到', '未选择', '未找到可用'];
             const isWarning = warningMessages.some(msg => result.error!.includes(msg));
             showToastr_ACU(isWarning ? 'warning' : 'error', result.error);
@@ -435,5 +387,3 @@ export async function handleManualUpdate_ACU() {
         clearLoadingToast(manualProgressToast);
     }
 }
-
-// 通过文件顶部的 re-export 保持外部调用方兼容

@@ -1,8 +1,4 @@
 
-/**
- * tests/service/worldbook/injection-engine-order.test.ts
- * 世界书注入引擎 Order 分配工具 单元测试
- */
 import { describe, it, expect } from 'vitest';
 import {
   getEntryOrderNumber_ACU,
@@ -11,7 +7,6 @@ import {
   allocConsecutiveOrderBlock_ACU,
 } from '../../../src/service/worldbook/injection-engine-order';
 
-// ═══ getEntryOrderNumber_ACU ═══
 describe('getEntryOrderNumber_ACU', () => {
 
   it('0 也是有效值', () => {
@@ -23,7 +18,6 @@ describe('getEntryOrderNumber_ACU', () => {
   });
 });
 
-// ═══ buildUsedOrderSet_ACU ═══
 describe('buildUsedOrderSet_ACU', () => {
 
   it('跳过无效 order', () => {
@@ -33,7 +27,6 @@ describe('buildUsedOrderSet_ACU', () => {
   });
 });
 
-// ═══ allocOrder_ACU ═══
 describe('allocOrder_ACU', () => {
 
   it('preferred 被占用时寻找下一个可用', () => {
@@ -48,7 +41,6 @@ describe('allocOrder_ACU', () => {
   });
 });
 
-// ═══ allocConsecutiveOrderBlock_ACU ═══
 describe('allocConsecutiveOrderBlock_ACU', () => {
 
   it('preferred 位置有冲突时向后搜索', () => {
@@ -61,9 +53,9 @@ describe('allocConsecutiveOrderBlock_ACU', () => {
   });
 
   it('中间有间隔时跳过', () => {
-    const used = new Set([11]); // 10 可用，但 10-12 中 11 被占
+    const used = new Set([11]);
     const start = allocConsecutiveOrderBlock_ACU(used, 3, 10);
-    expect(start).toBe(12); // 需要连续 3 个：12, 13, 14
+    expect(start).toBe(12);
   });
 
   it('向后搜索到末尾后回绕到 min', () => {

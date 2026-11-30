@@ -1,7 +1,3 @@
-/**
- * tests/integration/table-lifecycle.test.ts
- * I1+I2 集成测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { logWarn_ACU } from '../../src/shared/utils';
 
@@ -12,7 +8,6 @@ const { mockChat, mockSettings, mockCurrentJsonTableDataRef } = vi.hoisted(() =>
 }));
 
 vi.mock('../../src/data/gateways/chat-gateway', () => {
-  // 填表批的普通存盘改走合并调度；运行窗口外与直接存盘等价，测试里共用同一个 mock 计数
   const save = vi.fn().mockResolvedValue(undefined);
   return {
     getChatArray_ACU: vi.fn(() => mockChat),
@@ -471,7 +466,6 @@ describe('V2 顺序日志追加', () => {
 });
 
 describe('Checkpoint 导入恢复的覆盖楼层声明', () => {
-  /** 导入恢复先清空全部 AI 楼层数据，再只在最新 AI 楼层写一次 init full checkpoint。 */
   function seedRestoreChat(): any[] {
     return [
       { is_user: false, mes: 'AI 1' },

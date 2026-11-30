@@ -242,10 +242,6 @@ function buildDecisionCandidate_ACU(bookName: string, entry: Record<string, any>
   };
 }
 
-/**
- * 候选可能远多于提示词名额，所以先按与本轮输入的相关性排序再截断：
- * 让 AI 看到的是「最可能相关的 N 条」，而不是「世界书里前 N 条」。tk 同样在入选之后才算。
- */
 async function summarizeDecisionCandidates_ACU(
   candidates: AgentWorldbookDecisionCandidate_ACU[],
   limit: number,
@@ -274,7 +270,6 @@ async function collectWorldbookSummariesFromSnapshot_ACU(
 
   for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
     const entries = await getAgentRuntimeLorebookEntries_ACU(bookName, readContext);
-    // 3000+ 条目时逐条 find 是 O(n^2) 同步冻结：按 uid 建一次索引。
     const entryByUid = new Map((entries || []).map(item => [String(item?.uid), item]));
     const list = Array.isArray(snapshotEntries) ? snapshotEntries : [];
     for (const snapshotEntry of list) {
@@ -287,9 +282,6 @@ async function collectWorldbookSummariesFromSnapshot_ACU(
     }
   }
 
-  // 快照为空（尚未接管 / 刚关闭 Agent）时退回全量运行时条目。此前这条路只收「已有可用 Skill 元数据」的条目，
-  // 结果是没跑过 Skill 化的世界书在决策提示词里直接空集，Agent 无候选可选；现在连无元数据条目一起进，
-  // 由 buildFallbackWorldbookSummaryText_ACU 给出兜底描述，再交给排序器按相关性取舍。
   const candidates = snapshotCandidates.length > 0
     ? snapshotCandidates
     : await (async () => {
@@ -467,7 +459,6 @@ function validateAndTopoSortTaskGraph_ACU(
       const dependency = effectiveById.get(dependencyId)?.task;
       const dependencyStage = normalizePositiveInteger_ACU(dependency?.stage, 1);
       const taskStage = normalizePositiveInteger_ACU(task?.stage, 1);
-      // 同 stage 会在 plot runtime 中 Promise.all 并发，无法保证 prerequisite 产出先于 dependent。
       if (dependencyStage >= taskStage) {
         return { tasks: effectiveTasks, reason: 'task_dependency_stage_conflict' };
       }
@@ -752,10 +743,8 @@ async function runAgentDecisionShard_ACU(params: {
   let lastResponseWasEmpty = false;
   for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
     try {
-      // 中止信号透传：剧情推进「停止」可中断 agent 决策请求（与 plot-task-engine 一致）
       rawResponse = await callAIWithPreset_ACU(messages, params.presetName, undefined, params.signal || null, { needsJsonFormat: true, sessionNamespace: 'agent-decision' });
     } catch (error: any) {
-      // 用户「停止」触发的 AbortError：直接终止，不做无意义重试空转
       if (params.signal?.aborted || error?.name === 'AbortError') {
         throw new Error(`agent_decision_shard_${params.shard.index + 1}_aborted`);
       }
@@ -763,7 +752,6 @@ async function runAgentDecisionShard_ACU(params: {
       failureReason = 'agent_request_error';
       const retryable = isRetryableAiRequestError_ACU(error);
       logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次请求失败；${retryable ? '允许重试' : '不可重试'}；候选 ${params.shard.summaries.length} 条：${String(error?.message || 'unknown')}`);
-      // 401/403 这类配置性失败重跑只会再烧一次配额，直接跳出；AbortError 已在上面抛出，不会走到这里。
       if (!retryable) break;
       continue;
     }
@@ -787,9 +775,6 @@ export async function runAgentDecisionForPlot_ACU(params: {
   sharedContext: Record<string, any>;
   enabledTasks: any[];
   requireTaskPlan?: boolean;
-  /**
-   * 剧情推进专用：不应用部分选择。空回复单独标记供调用方收回放行，其余失败抛错。
-   */
   requireCompleteDecision?: boolean;
   signal?: AbortSignal | null;
 }): Promise<AgentDecisionResult_ACU> {
@@ -802,8 +787,6 @@ export async function runAgentDecisionForPlot_ACU(params: {
     const contextSettings = normalizeAgentContextSettings_ACU(control.contextSettings);
     const maxAiAttempts = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(contextSettings.agentAiMaxRetries) || 1)));
     const readContext = params.sharedContext?.worldbookReadContext as StrictLorebookReadContext_ACU | undefined;
-    // 排序查询与提示词里的上下文同源：复用同一套 AI 层格式化结果（含 seedContentForConditional 兜底），
-    // 避免出现「AI 看到的上下文」和「本地排序依据」两套口径。
     const recentContext = formatRecentContextByAiLayers_ACU(
       resolveAgentContextMessages_ACU(params.sharedContext, 'recentContextMessages'),
       contextSettings.decisionRecentContextCharLimit,

@@ -6,10 +6,6 @@ import { currentChatFileIdentifier_ACU, settings_ACU } from '../runtime/state-ma
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { saveSettings_ACU } from '../settings/settings-service';
 
-/**
- * 事务式更新全局向量配置字段：快照 → 修改 → 保存 → 失败回滚。
- * 权威配置位于 globalMeta.vectorMemoryConfigGlobal；settings_ACU.vectorMemoryConfig 同步投影。
- */
 export function updateGlobalVectorMemoryConfigFields_ACU(
   patch: Partial<VectorMemoryConfig_ACU>,
 ): { ok: boolean; message?: string } {
@@ -58,7 +54,6 @@ export interface VectorMemoryConfig_ACU {
     rrfK: number;
     summaryIndexKeywordMinRows: number;
     summaryChunkSentenceCount: number;
-    /** 上游 required；本地 optional 兼容旧持久化缺字段（UI 开关 split3 已落盘，缺省 false，归一化恒输出 boolean）。 */
     summaryIndexChunkChronicleBySentence?: boolean;
     summaryIndexArchiveMaxConcurrency: number;
     summaryIndexArchiveMaxInputChars: number;
@@ -95,12 +90,8 @@ function cloneDefaultVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
     return JSON.parse(JSON.stringify(defaultVectorMemoryConfig_ACU));
 }
 
-// T10：defaultVectorMemoryConfig_ACU 是编译期常量，运行时不变。
-// effective config 只读取其标量默认值，无需每次调用都 JSON 深拷贝。
-// 模块级只读缓存：任何调用方不得修改该对象；需要可变副本请用 cloneDefaultVectorMemoryConfig_ACU()。
 const defaultEffectiveConfigFallback_ACU: any = (() => {
     const clone = cloneDefaultVectorMemoryConfig_ACU() as any;
-    // 防误改：冻结后任何写操作在严格模式下抛错，普通模式下静默失败，能尽早暴露误用。
     Object.freeze(clone);
     return clone;
 })();
@@ -223,7 +214,6 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
         archiveWithoutSummary: source.archiveWithoutSummary === true,
         summaryPromptGroup: normalizeKeywordPromptGroup_ACU(source.summaryPromptGroup, (defaults as any).summaryPromptGroup || []),
         keywordApiPreset: normalizeTextField_ACU(source.keywordApiPreset, defaults.keywordApiPreset),
-        // 缺省视为关闭（TT 保守默认：老配置没有这个字段，以前也没有这次 AI 调用）。
         keywordGenerationEnabled: (source as any).keywordGenerationEnabled === true,
         keywordContextPairCount: normalizePositiveInteger_ACU(source.keywordContextPairCount, defaults.keywordContextPairCount),
         keywordGenerationMaxAttempts: normalizePositiveInteger_ACU((source as any).keywordGenerationMaxAttempts, (defaults as any).keywordGenerationMaxAttempts || 3),
@@ -249,16 +239,6 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
     };
 }
 
-/**
- * 获取当前向量记忆/交火配置。
- *
- * 权威配置存储在 globalMeta_ACU.vectorMemoryConfigGlobal（跨 profile 全局）。
- * settings_ACU.vectorMemoryConfig 只保留为运行时投影，避免旧调用方崩溃。
- *
- * 返回的始终是经过 normalize 的完整配置对象。
- * 对返回值的直接修改会反映到 globalMeta_ACU.vectorMemoryConfigGlobal（引用），
- * 但不会自动持久化——需要调用 saveSettingsAndNotify_ACU() 或 saveGlobalMeta_ACU()。
- */
 export function getCurrentVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
     const metaConfig = globalMeta_ACU?.vectorMemoryConfigGlobal;
     if (metaConfig && typeof metaConfig === 'object' && !Array.isArray(metaConfig)) {
@@ -277,8 +257,6 @@ export function getCurrentVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
         return globalMeta_ACU.vectorMemoryConfigGlobal as VectorMemoryConfig_ACU;
     }
 
-    // 兜底：全局配置不存在时（loadSettings 未覆盖到的边界情况），
-    // 从当前角色的世界书配置迁移
     const worldbookConfig = getCurrentWorldbookConfig_ACU();
     const legacyConfig = worldbookConfig?.vectorMemory;
     const source = (legacyConfig && typeof legacyConfig === 'object' && !Array.isArray(legacyConfig))
@@ -434,7 +412,6 @@ export function getEffectiveSummaryVectorIndexConfig_ACU(configInput?: any): Sum
         (config as any).summaryIndexArchiveMaxInputChars,
         Number((defaults as any).summaryIndexArchiveMaxInputChars) || 24000,
     );
-    // T9：归档 embedding 批次的有界并发度（同时进行中的批次上限）。独立于 summaryIndexArchiveMaxConcurrency（批大小）。
     const summaryIndexArchiveEmbeddingConcurrency = normalizePositiveInteger_ACU(
         (config as any).summaryIndexArchiveEmbeddingConcurrency,
         Number((defaults as any).summaryIndexArchiveEmbeddingConcurrency) || 3,
@@ -492,8 +469,6 @@ export function validateSummaryVectorIndexConfig_ACU(configInput?: any): VectorM
     if (!config.embeddingEndpoint) {
         errors.push('缺少 embeddingEndpoint');
     } else {
-        // 端点安全性并入配置校验：不安全端点收敛为 config_invalid（terminal 通道），
-        // 不再漏到网关运行期抛裸 Error 被镜像链路按 retryable 白烧重试额度。
         try {
             assertSafeHttpEndpoint_ACU(String(config.embeddingEndpoint));
         } catch (endpointError: any) {

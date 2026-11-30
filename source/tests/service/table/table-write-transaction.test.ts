@@ -29,7 +29,6 @@ describe('table-write-transaction', () => {
     _set_currentJsonTableData_ACU({ mate: { type: 'acu', version: 1 }, sheet_0: { name: 'A', content: [['row_id']] } });
   });
 
-  // 维护类事务等锁期间切换了聊天，恢复后不得在新聊天上执行旧聊天里确认过的操作。
   it('guardChatSwitch：等锁期间切换聊天则拒绝执行任务', async () => {
     const holding = deferred_ACU();
     const first = runTableWriteTransaction_ACU({ source: 'system_cleanup', reason: 'hold', writeSet: [{ kind: 'all' }] }, () => holding.promise);
@@ -409,15 +408,12 @@ describe('table-write-transaction', () => {
   });
 
   it('模板切回场景：曾被写过的表在 all 快照下不再被误判为已变化', async () => {
-    // 先前一次切换已写入 sheet_in05z9vz，将其 per-sheet revision 推进（模拟“切到更多表”的模板）。
     await runTableWriteTransaction_ACU({ source: 'template_assistant', reason: 'switch to more sheets', writeSet: sheetWrite('sheet_in05z9vz') }, async (ctx) => {
       await ctx.runCommit(async () => 'ok', sheetWrite('sheet_in05z9vz'));
     });
 
-    // 切回时按模板路径用 all 捕获基线（此后无并发写入）。
     const allRevision = captureTableRuntimeRevisionForWriteSet_ACU([{ kind: 'all' }]);
 
-    // 提交的 writeSet 含该具体表（rebase/删除都会进 writeSet）。修复前 expected=0 vs actual>0 会误杀。
     await expect(runTableWriteTransaction_ACU({
       source: 'template_assistant',
       reason: 'chat_template_reconciliation',
@@ -431,7 +427,6 @@ describe('table-write-transaction', () => {
   it('all 快照下若期间发生任意写入仍可提交（不再被 global 检查拦截）', async () => {
     const allRevision = captureTableRuntimeRevisionForWriteSet_ACU([{ kind: 'all' }]);
 
-    // 捕获后有并发 per-sheet 写入，global 必然变化。
     await runTableWriteTransaction_ACU({ source: 'manual_crud', reason: 'concurrent write', writeSet: sheetWrite('sheet_x') }, async (ctx) => {
       await ctx.runCommit(async () => 'ok', sheetWrite('sheet_x'));
     });

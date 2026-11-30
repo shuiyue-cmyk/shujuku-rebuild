@@ -1,8 +1,4 @@
-/**
- * AdvancedToolsPage 日志面板集成 — 运行日志布局、筛选与实时订阅
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';

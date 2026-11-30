@@ -1,7 +1,3 @@
-/**
- * tests/service/plot/plot-state.test.ts
- * 剧情推进运行时状态 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../../src/shared/defaults-json.js', () => ({
@@ -53,7 +49,6 @@ describe('ensurePlotPromptGroup_ACU', () => {
   });
 });
 
-// ═══ _set_activePlotEditorSettings_ACU ═══
 describe('_set_activePlotEditorSettings_ACU', () => {
   it('设置后 activePlotEditorSettings 更新', () => {
     const newSettings = { rateMain: 0.5 };

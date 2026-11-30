@@ -1,7 +1,3 @@
-// ═══════════════════════════════════════════════════════════════
-// shared/template-preset-utils.ts — 模板预设纯工具函数 & 常量
-// 从 data/repositories/template-preset-repo.ts 搬入（纯函数/常量部分）
-// ═══════════════════════════════════════════════════════════════
 
 export const DEFAULT_TEMPLATE_PRESET_OPTION_VALUE_ACU = '__ACU_DEFAULT_TEMPLATE_PRESET__';
 
@@ -32,14 +28,9 @@ export function derivePresetNameFromFilename_ACU(filename: any): string {
     return base;
 }
 
-/**
- * 获取当前角色卡名称（依赖宿主 API）
- * 注意：此函数读取 window 全局状态，放在 shared 层是因为它不执行任何持久化操作
- */
 export function getCurrentCharacterCardName_ACU(): string {
     try {
         const stContext = (window as any).SillyTavern?.getContext?.();
-        // 使用 shared/host-api 的引用——但为了避免循环依赖，直接从 window 读
         let character = null;
         const TavernHelper_API = (window as any).TavernHelper;
         const SillyTavern_API = (window as any).SillyTavern?.getContext?.();

@@ -131,7 +131,6 @@ export function installChronicleAutoCompression_ACU(): void {
     if (!changed.length) return;
     const current = queue && sameScope(queue.scope, next.scope) ? queue : openQueue(next.scope);
     for (const item of changed) current.pending.set(item.id, { item });
-    // 回调运行于提交锁内。等填表结束，或让出本轮同步栈以后再启动后台请求。
     if (!isAutoUpdatingCard_ACU) void Promise.resolve().then(drain);
   });
   onTableFillRunEnded_ACU(() => { void drain(); });

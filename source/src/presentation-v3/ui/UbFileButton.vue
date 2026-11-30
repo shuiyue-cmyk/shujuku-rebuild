@@ -58,7 +58,6 @@ function pick(): void {
 function onChange(ev: Event): void {
   const el = ev.target as HTMLInputElement;
   const file = el.files?.[0];
-  // 清空以便重复选择同一个文件也能触发 change
   el.value = '';
   if (file) emit('file', file);
 }

@@ -1,14 +1,3 @@
-/**
- * tests/shared/warn-log-capture-sources.test.ts
- * warn 采集的两个来源（开发者选项 / Debug 面板）按「或」合并，互不覆盖。
- *
- * 背景：warn 采集曾经只有一个布尔，两个入口写同一个变量，于是
- * - 开发者选项开着 warn 的用户，一旦「停止 Debug」就被顺带关掉采集（他的常驻开关没了）；
- * - Debug 采集期间用户改任一开发者选项，store 初始化 / refresh 会把这次临时采集关掉。
- * 本文件钉住「按来源分治 + 取或」的语义：任一来源开 ⇒ 采集；两个来源都关 ⇒ 只有 error。
- *
- * 判别点（旧实现单布尔 ⇒ 红）：「停止 Debug 不影响常驻来源」「Debug 期间改 dev 选项」。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as logBuffer from '../../src/shared/log-buffer';
 import { logWarn_ACU } from '../../src/shared/utils';
@@ -26,7 +15,6 @@ const {
 } = logBuffer;
 
 beforeEach(() => {
-  // 双来源必须回到「都关」的出厂态：只有 error 进缓冲
   _resetForTesting();
 });
 
@@ -64,7 +52,6 @@ describe('warn 采集双来源取或（缓冲区侧）', () => {
     setWarnLogEnabledByDevOption_ACU(true);
     setWarnLogEnabledByDebugCapture_ACU(true);
 
-    // stopDebug 只收回自己的来源
     setWarnLogEnabledByDebugCapture_ACU(false);
 
     expect(isWarnLogEnabled()).toBe(true);
@@ -75,7 +62,6 @@ describe('warn 采集双来源取或（缓冲区侧）', () => {
   it('Debug 采集期间改开发者选项（置 false / refresh 回写）不得收回本次临时采集', () => {
     setWarnLogEnabledByDebugCapture_ACU(true);
 
-    // dev-options-store 在 state 初始化与 refresh() 里都会按持久化值回写 dev 来源
     setWarnLogEnabledByDevOption_ACU(false);
 
     expect(isWarnLogEnabled()).toBe(true);

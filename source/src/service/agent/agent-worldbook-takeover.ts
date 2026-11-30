@@ -129,11 +129,6 @@ function hasValidWorldbookUid_ACU(uid: unknown): uid is string | number {
   return uid !== null && uid !== undefined && String(uid).trim() !== '';
 }
 
-/**
- * 清绿灯专用 legacy cleanup helper：
- * - required read + required delete，宿主 API 缺失立即失败关闭；
- * - not-found（stale）隔离并继续，其余失败关闭。
- */
 async function deleteInternalEntriesByComment_ACU(
   bookNames: string[],
   comment: string,
@@ -221,16 +216,10 @@ function getSnapshotEntryForBookAndUid_ACU(
 }
 
 function isFinalGenerationBlueLightEntry_ACU(entry: Record<string, any>): boolean {
-  // SillyTavern constant worldbook entries are blue lights whenever enabled; keys do not affect triggering.
   return entry?.enabled !== false
     && String(entry?.type || '').trim().toLowerCase() === 'constant';
 }
 
-/**
- * 收回正文绿灯，回到接管基线：关掉开关，并把放行时改成的常驻类型还原成接管前的类型。
- * 只关开关会留下常驻类型（Agent 页的「常量」、原生编辑器的蓝灯），新聊天里看着还是上一聊天放行过的那批。
- * 已关但仍是常驻的条目（旧版本收回时留下的）同样还原；接管前本就常驻或没记下接管前类型的不动类型。
- */
 function buildGreenlightReleasePatch_ACU(
   snapshot: AgentWorldbookControlSnapshot_ACU,
   bookName: string,
@@ -251,12 +240,6 @@ function buildFinalGreenlightKey_ACU(bookName: string, uid: unknown): string {
   return `${String(bookName || '').trim()}\u0000${String(uid ?? '').trim()}`;
 }
 
-/**
- * 清绿灯专用 patch helper：
- * - required read + required set，宿主 API 缺失立即失败关闭；
- * - not-found（竞态 stale）隔离该书并继续处理有效书；
- * - api 缺失/权限/契约/未知写入失败向上抛出（由 clearFinalGenerationGreenlights 失败关闭）。
- */
 async function patchSnapshotEntries_ACU(
   snapshotUidSetByBook: Map<string, Set<string>>,
   buildPatch: (bookName: string, entry: Record<string, any>) => Record<string, any> | null,
@@ -487,12 +470,7 @@ export function setPlotAgentWorldbookSnapshot_ACU(snapshot: AgentWorldbookContro
   plotAgentWorldbookSnapshotHydrated_ACU = true;
 }
 
-/**
- * 切换角色卡会话时丢弃上一会话的内存快照。
- * 持久 state 仍由下一次按当前角色绑定刷新时读取，不能在这里删除或改写世界书条目。
- */
 export function resetPlotAgentWorldbookSessionSnapshot_ACU(): void {
-  // 运行期开关 / 原生回退属于上一会话；revision 递增使在途的旧配置读取作废（上游 1.3.6）。
   resetAgentWorldbookRuntime_ACU();
   setAgentWorldbookSnapshotState_ACU(buildInactiveSnapshot_ACU());
   preTakeoverSnapshotResolutionPromisesBySignature_ACU.clear();
@@ -500,16 +478,9 @@ export function resetPlotAgentWorldbookSessionSnapshot_ACU(): void {
   plotAgentWorldbookSnapshotHydrationPromise_ACU = null;
 }
 
-/** 内存快照是否已从持久账本（或权威操作结果）填充过；页面刷新/会话切换后为 false。 */
 let plotAgentWorldbookSnapshotHydrated_ACU = false;
 let plotAgentWorldbookSnapshotHydrationPromise_ACU: Promise<void> | null = null;
 
-/**
- * 确保内存快照至少水合过一次持久账本。
- * 供生成前的接管激活判定使用：页面刷新后内存快照为空，若不回读持久态，
- * 接管活跃期间的最终提示词过滤会在冷启动首轮被跳过。
- * 读取失败只记录警告并保持未水合（下轮重试），不阻断本轮生成。
- */
 export async function ensurePlotAgentWorldbookSnapshotHydrated_ACU(): Promise<void> {
   if (plotAgentWorldbookSnapshotHydrated_ACU) return;
   if (!plotAgentWorldbookSnapshotHydrationPromise_ACU) {
@@ -541,12 +512,10 @@ async function readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(
 ): Promise<AgentWorldbookControlSnapshot_ACU> {
   const snapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(resolvedBookNames, selectionSignature, { readContext, onStaleBookNames: options.onStaleBookNames, assumeOperationLock: options.assumeOperationLock });
   setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot);
-  // CAS 失败也视为已水合：说明并发方已写入更新的权威快照。
   plotAgentWorldbookSnapshotHydrated_ACU = true;
   return snapshot;
 }
 
-/** 内部：带 stale 收集的刷新，供清绿灯预检使用（公共 refresh 保持原签名不变）。 */
 async function refreshPlotAgentWorldbookSnapshotWithStale_ACU(
   readContext?: StrictLorebookReadContext_ACU,
   assumeOperationLock = false,
@@ -572,7 +541,6 @@ export async function refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU(readCo
   return readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(resolvedBookNames, selectionSignature, initialRevision, readContext);
 }
 
-/** 为普通剧情与填表读取解析持久化接管前视图；expectedSignature 独立于返回快照，防止快照自签名。 */
 export async function resolvePreTakeoverWorldbookSnapshot_ACU(readContext?: StrictLorebookReadContext_ACU): Promise<PreTakeoverWorldbookSnapshotResolution_ACU> {
   const initialRevision = getAgentWorldbookSnapshotRevision_ACU();
   const resolvedBookNames = await resolveTakeoverBookNames_ACU(readContext);
@@ -637,8 +605,6 @@ async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
   const rawActiveStateSnapshot = state.snapshot.active === true && state.snapshot.selectionSignature === selectionSignature
     ? state.snapshot
     : null;
-  // 预检可能识别出 stale 书：先收集 staleBookNames，最后统一决定是否剪除 active snapshot，
-  // 避免旧 snapshot 把 stale 书带回 patch。无 stale 时不拷贝，保持对象身份（hydration 共享引用）。
   let activeStateSnapshot = rawActiveStateSnapshot;
 
   const snapshotBooks: Record<string, AgentWorldbookControlSnapshotEntry_ACU[]> = {};
@@ -702,10 +668,6 @@ async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
     };
     if (!activeStateSnapshot || hasSnapshotEntriesAbsentFrom_ACU(activeStateSnapshot.books, snapshotBooks)) {
       try {
-        // 冷启动水合/页面刷新读账本时，这里是一次 config-meta 读-改-写：不与
-        // agent-worldbook-operation-lock 串行就会被锁内接管/恢复的后写覆盖（或反向覆盖它们），
-        // 账本与条目状态互相分裂。锁不可重入，因此从锁内入口（takeover / clearFinal /
-        // restore）到达此处时必须直接写，由外层入口保证串行。
         const writeState = () => writeAgentWorldbookStateToWorldbook_ACU({ snapshot: mergedSnapshot });
         const writeResult = options.assumeOperationLock
           ? await writeState()
@@ -948,10 +910,6 @@ async function disableTakeoverCandidates_ACU(
   return { disabled, failed, report };
 }
 
-/**
- * options.assertCurrent：每次读写前后校验作用域，取消 / 会话失效时立刻抛出、不再写入（Agent 失败恢复用）。
- * options.required：宿主读写 API 缺失时失败而不是静默跳过。
- */
 async function restoreSnapshotEntries_ACU(
   snapshot: AgentWorldbookControlSnapshot_ACU,
   options: { assertCurrent?: () => void; required?: boolean } = {},
@@ -963,7 +921,6 @@ async function restoreSnapshotEntries_ACU(
   let skipped = 0;
   let failed = 0;
   const report: AgentWorldbookEntryPatchReport_ACU = { applied: [], failed: [] };
-  // 宿主已确认不存在的条目：无可恢复对象，直接视为完成并从账本剔除，否则接管永远无法收敛。
   const missing: AgentWorldbookTakeoverEntryUpdate_ACU[] = [];
   const skipMessages: Record<string, string> = {
     unsupported_meta: '包含不受支持的接管元数据版本',
@@ -973,7 +930,6 @@ async function restoreSnapshotEntries_ACU(
 
   for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
     const normalizedBookName = String(bookName || '').trim();
-    // 逐条目决策与「已恢复」判定走共用核心，与 scope 变更路径同口径。
     const entriesToRestore = selectRestorableSnapshotEntries_ACU(snapshotEntries);
     if (!normalizedBookName || entriesToRestore.length === 0) continue;
     const patches: AgentWorldbookRestorePatch_ACU[] = [];
@@ -1017,7 +973,6 @@ async function restoreSnapshotEntries_ACU(
         }
       }
     } catch (error) {
-      // 取消 / 会话失效不是「恢复失败」：原样抛出，交给调用方按取消处理。
       assertCurrent();
       if (['aborted', 'scope_changed'].includes(classifyLorebookReadError_ACU(error))) throw error;
       logWarn_ACU(`[Agent世界书] 恢复世界书条目失败：${normalizedBookName}`, error);
@@ -1046,7 +1001,6 @@ async function collectRecoveredPendingSnapshotUpdates_ACU(
     for (const snapshotEntry of pendingEntries) {
       const entry = entriesByUid.get(String(snapshotEntry.uid));
       if (!entry) {
-        // 条目已删除：没有可恢复对象，视为已完成。
         recovered.push({ bookName, uid: snapshotEntry.uid });
         continue;
       }
@@ -1063,13 +1017,6 @@ async function collectRecoveredPendingSnapshotUpdates_ACU(
   return recovered;
 }
 
-/**
- * Agent 本轮处理失败（上游 1.3.6）：按持久接管快照把受控条目恢复成接管前的原生状态，并进入原生回退，
- * 正文与剧情都改用原始世界书；普通剧情继续。内存快照与兼容设置不能替代持久快照，也不能据此改写条目。
- * 取消 / 会话失效原样抛出；配置在决策期间已变化时放弃恢复，不覆盖新配置。
- * quiet：Agent 只是本轮没给出可用决策（如范围里没有候选条目）而非出错——恢复照做，
- * 没有需要恢复的接管时不弹提示，避免每轮刷屏。
- */
 export async function recoverAgentWorldbookAfterFailure_ACU(error: unknown, options: {
   phase: string;
   assertCurrent: () => void;
@@ -1132,17 +1079,9 @@ export async function recoverAgentWorldbookAfterFailure_ACU(error: unknown, opti
         ? 'Agent 世界书处理失败，部分原始状态未能恢复；已保留快照，请检查 Agent 世界书。普通剧情继续。'
         : 'Agent 世界书处理失败，已按持久快照恢复原始状态；普通剧情继续。');
   } catch {
-    // 通知失败不能改变 Agent 与剧情的隔离边界。
   }
 }
 
-/**
- * 写入本轮正文绿灯：按完整集合一次写到位——放行的开启并改为常驻，其余受控条目关闭并还原接管前类型。
- * 每轮开头不再单独清一遍绿灯（上游 1.3.6）：完整写入本身就会收回上一轮放行的条目。
- * 返回本轮完整选择是否已应用（状态本就一致也算成功）；任何一处对不上都返回 false，由调用方走原生恢复。
- * 以持久快照为准；与上游不同，pending 条目（接管尚未改动过）与注释被改过的条目不让整轮失败：
- * 前者仍是原生状态、不在受控集合里，后者照常开关——两者在我方都不会自行收敛，卡死会让 Agent 每轮都退回原生。
- */
 export function writeFinalGenerationGreenlights_ACU(greenlights: unknown, options: {
   assertCurrent?: () => void;
   expectedRevision?: number;
@@ -1192,13 +1131,11 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
         ...(shouldRestoreLegacyClearedKeys ? { keys: [...previousKeys] } : {}),
       };
     }
-    // 未放行的一律关掉（含非常驻的开启条目），放行时改成的常驻类型一并还原
     const releasePatch = buildGreenlightReleasePatch_ACU(snapshot, bookName, entry);
     if (entry.enabled === false) return releasePatch;
     return { ...releasePatch, uid: entry.uid, enabled: false };
   };
 
-  // 先把所有书读完、算好补丁再动手：选中条目已不在世界书里时整轮不写，避免只写一半。
   const patchesByBook = new Map<string, Record<string, any>[]>();
   for (const [bookName, uidSet] of snapshotUidSetByBook) {
     if (!isCurrent()) return false;
@@ -1224,7 +1161,6 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
     if (!isCurrent()) return false;
     const confirmed = new Map((await getLorebookEntriesRequired_ACU(bookName) || []).map(entry => [String(entry?.uid), entry]));
     if (!isCurrent()) return false;
-    // 宿主没有完整应用补丁（静默丢字段 / 只写了一部分）：本轮选择不算生效。
     if (patches.some(patch => Object.entries(patch).some(([key, value]) =>
       key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) return false;
   }
@@ -1235,7 +1171,6 @@ export interface ClearFinalGenerationGreenlightsResult_ACU {
   status: 'noop' | 'cleared' | 'isolated_stale' | 'failed';
   patched: number;
   staleBookNames: string[];
-  /** 仅 failed 时存在：安全分类，不携带宿主正文。 */
   error?: {
     category: string;
     phase: string;
@@ -1250,13 +1185,6 @@ export interface ClearFinalGenerationGreenlightsResult_ACU {
   };
 }
 
-/**
- * 清绿灯预检：
- * - 无 active snapshot / 无待清理条目 → noop（不写世界书）；
- * - 宿主列表中存在已删除/改名书（not-found）→ 记为 stale 并继续清理其他有效书；
- * - 读取权限/宿主契约/写入失败 → failed（失败关闭，由调用方阻断 AI）。
- * 不自动修改 manualSelection 或角色绑定，只记录安全诊断。
- */
 export function clearFinalGenerationGreenlights_ACU(
   readContext?: StrictLorebookReadContext_ACU,
 ): Promise<ClearFinalGenerationGreenlightsResult_ACU> {
@@ -1270,7 +1198,6 @@ async function clearFinalGenerationGreenlightsExclusive_ACU(
     subphase: 'resolve_snapshot' | 'patch_snapshot_entries' | 'delete_legacy_greenlights',
     error: unknown,
   ): ClearFinalGenerationGreenlightsResult_ACU['error'] {
-    // 取消/作用域变化必须保留独立安全分类，不能落为 strict_lorebook_read/unknown。
     const classifiedCategory = classifyLorebookReadError_ACU(error);
     const summary = classifiedCategory === 'aborted' || classifiedCategory === 'scope_changed' || classifiedCategory === 'api_unavailable'
       ? { category: classifiedCategory }
@@ -1299,7 +1226,6 @@ async function clearFinalGenerationGreenlightsExclusive_ACU(
   let snapshot: Awaited<ReturnType<typeof refreshPlotAgentWorldbookSnapshotWithStale_ACU>>['snapshot'];
   let staleFromRefresh: string[] = [];
   try {
-    // 本函数由 clearFinalGenerationGreenlights_ACU 在 operation-lock 内调用：水合写不得再次入锁。
     const refreshed = await refreshPlotAgentWorldbookSnapshotWithStale_ACU(readContext, true);
     snapshot = refreshed.snapshot;
     staleFromRefresh = refreshed.staleBookNames;
@@ -1363,14 +1289,6 @@ async function clearFinalGenerationGreenlightsExclusive_ACU(
   };
 }
 
-/**
- * 切换聊天时收回上一聊天的正文绿灯。绿灯直接写在世界书条目上（开启 + 常驻），世界书又是所有聊天
- * 共用的，平时要到下一轮剧情推进开头才收回，于是删聊天 / 新开聊天后新聊天会一直显示并沿用上一聊天
- * 的开关。须在 resetPlotAgentWorldbookSessionSnapshot_ACU 之前调用：同步取走切换前的内存快照
- * （换了角色卡时那批书不在新作用域里），入队后先按它收回，再按当前聊天的作用域收回一遍
- * （页面刷新后内存快照为空的情况）。关掉亮着的绿灯并把类型还原回接管前（见 buildGreenlightReleasePatch_ACU），
- * 不动关键词、Skill 信息和接管账本；失败只告警，下一轮剧情推进开头还会再清。
- */
 export function releaseFinalGenerationGreenlightsForChatSwitch_ACU(options: { includeCurrentScope: boolean }): Promise<void> {
   const previousSnapshot = getPlotAgentWorldbookSnapshot_ACU();
   const previousUidSetByBook = buildSnapshotUidSetByBook_ACU(previousSnapshot);
@@ -1399,12 +1317,6 @@ export function releaseFinalGenerationGreenlightsForChatSwitch_ACU(options: { in
   });
 }
 
-/**
- * 作用域里多挂了书（挂载常用世界书，或在宿主里给角色卡加了附加世界书）：账本签名对不上新书单，
- * 旧书单下关掉的条目新账本认不出，退出接管也找不回，会永久关着。账本来自本卡自己的状态条目，
- * 只要账本里的书都还在作用域里，就先按旧账本把条目恢复，接管再按新书单重来。
- * 书被移出作用域或整个换了书单（如换角色卡）时不动，保持原口径；恢复不完整时保留旧账本，下次再试。
- */
 async function restoreTakeoverAfterScopeGrew_ACU(resolvedBookNames: string[], selectionSignature: string): Promise<void> {
   let previous: AgentWorldbookControlSnapshot_ACU;
   try {
@@ -1456,7 +1368,6 @@ async function takeoverWorldbookGreenlightsExclusive_ACU(): Promise<AgentWorldbo
   }
 
   await restoreTakeoverAfterScopeGrew_ACU(resolvedBookNames, selectionSignature);
-  // 已在 takeover 独占锁内：账本迁移写沿用外层串行保证，禁止重入锁。
   const existingSnapshot = await readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(
     resolvedBookNames,
     selectionSignature,
@@ -1592,7 +1503,6 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   const resolvedBookNames = await resolveTakeoverBookNames_ACU();
   const selectionSignature = buildWorldbookSelectionSignature_ACU(resolvedBookNames);
   if (cleanupMode === 'full') await restoreTakeoverAfterScopeGrew_ACU(resolvedBookNames, selectionSignature);
-  // restore 已在 operation-lock 内，读账本时的迁移写不得再次入锁（锁不可重入）。
   const worldbookSnapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
     resolvedBookNames,
     selectionSignature,
@@ -1638,7 +1548,6 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
       logWarn_ACU('[Agent世界书] 标记接管恢复待处理状态失败，未恢复条目以保留可重试状态。', error);
     }
   }
-  // let：清理阶段失败会计入 failed（见下方 deleteInternalEntriesByComment 的 try/catch）。
   let restoreResult = shouldRestoreSnapshot && (cleanupMode !== 'full' || restoreUpdates.length === 0 || pendingSnapshotPersisted)
     ? await restoreSnapshotEntries_ACU(snapshot)
     : { restored: 0, skipped: 0, failed: 0, report: { applied: [], failed: [] }, missing: [] };
@@ -1676,8 +1585,6 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     && shouldRestoreSnapshot
     && stateWriteFailed === 0
     && finalizedSnapshot.active !== true;
-  // 内部条目清理失败不得中断收敛：此前裸奔抛错会跳过下方 setPlotAgentWorldbookSnapshot
-  // 快照更新。失败归入 restoreResult.failed 分类并告警后继续，保证收敛写盘与快照更新必然执行。
   let deletedFinalGreenlights = 0;
   try {
     deletedFinalGreenlights = (await deleteInternalEntriesByComment_ACU(resolvedBookNames, AGENT_FINAL_GENERATION_GREENLIGHT_COMMENT_ACU)).deleted;

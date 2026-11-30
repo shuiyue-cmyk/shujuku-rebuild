@@ -8,7 +8,6 @@ import {
 } from '../../../../src/service/continuation/agent/agent-read-gate';
 import { AGENT_HISTORY_TOKEN_BUDGET_DEFAULT_ACU } from '../../../../src/service/continuation/agent/agent-model';
 
-/** 确定性计数器：1 字符 = 1 token，让预算断言不依赖宿主分词器。 */
 const countByLength_ACU = async (text: string): Promise<number> => text.length;
 
 function config_ACU(overrides: Partial<AgentReadGateConfig_ACU> = {}): AgentReadGateConfig_ACU {
@@ -36,17 +35,6 @@ describe('读取预算解析', () => {
     expect(capped.effectiveFallbackTokens).toBe(100);
   });
 
-  /**
-   * 百分比必须整串匹配 `数字%`，不许从损坏串里「猜一个前缀数字」当预算。
-   *
-   * 背景：原先用 `endsWith('%')` + `parseFloat`，`parseFloat` 只吃合法前缀就停，
-   * 于是 `'60garbage%'` 被当成 60%、`'1e2%'`（科学计数）被当成 100%——后者等于
-   * 「单批次读取上限 = 整个会话阈值」，把读取预算放大到名存实亡。误解析方向只会
-   * 抬高上限（20%·S → 100%·S），不会压低，因此对临近阈值的越界防线是净削弱。
-   *
-   * 这里锁定的是「非法输入一律回退 20%·S」，合法输入（正整数 / `'30%'` / `'.5%'` 边界）
-   * 的行为由上面两条用例保证不变。
-   */
   it.each([
     ['百分号前夹垃圾', '60garbage%'],
     ['重复百分号', '60%%'],
@@ -65,7 +53,6 @@ describe('读取预算解析', () => {
     expect(resolveAgentReadBudget_ACU(config_ACU({ readTokenBudget: '30%', historyTokenBudget: 2000 })).effectiveMaxReadTokens).toBe(600);
     expect(resolveAgentReadBudget_ACU(config_ACU({ readTokenBudget: '1%', historyTokenBudget: 2000 })).effectiveMaxReadTokens).toBe(20);
     expect(resolveAgentReadBudget_ACU(config_ACU({ readTokenBudget: '12.5%', historyTokenBudget: 2000 })).effectiveMaxReadTokens).toBe(250);
-    // 无整数部分的写法也是合法百分比形态（正则的 `\.\d+` 分支），但 0.5 < 1% 下界仍回退 20%。
     expect(resolveAgentReadBudget_ACU(config_ACU({ readTokenBudget: '.5%', historyTokenBudget: 2000 })).effectiveMaxReadTokens).toBe(400);
     expect(resolveAgentReadBudget_ACU(config_ACU({ readTokenBudget: '2.5%', historyTokenBudget: 2000 })).effectiveMaxReadTokens).toBe(50);
   });
@@ -96,17 +83,14 @@ describe('读取门禁状态机', () => {
 
   it('临近压缩阈值时只放行兜底额度内的小读取', async () => {
     const nearThreshold = config_ACU({ historyTokenBudget: 1000, readTokenBudget: 300, fallbackTokens: 50 });
-    // H=980，任何批次都会把上下文推过 S=1000。
     const big = await gateAgentReadBatch_ACU([{ label: '$BIG', text: 'x'.repeat(80) }], createAgentReadGateState_ACU(), nearThreshold, 980, countByLength_ACU);
     expect(big).toMatchObject({ allowed: false, reason: 'near-compaction-overflow' });
     expect(big.report).toContain('临近总结阈值');
     expect(big.report).toContain('精读兜底额度 50 tokens');
 
-    // 即使 B <= F，也不能放行一个会把完整上下文推过 S 的批次；否则下一次主请求必超限。
     const small = await gateAgentReadBatch_ACU([{ label: '$SMALL', text: 'x'.repeat(40) }], createAgentReadGateState_ACU(), nearThreshold, 980, countByLength_ACU);
     expect(small).toMatchObject({ allowed: false, reason: 'near-compaction-overflow' });
 
-    // 真正留有余量的小批次仍可放行。
     const fits = await gateAgentReadBatch_ACU([{ label: '$FITS', text: 'x'.repeat(40) }], createAgentReadGateState_ACU(), nearThreshold, 950, countByLength_ACU);
     expect(fits.allowed).toBe(true);
   });

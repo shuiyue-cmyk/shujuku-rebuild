@@ -1,7 +1,3 @@
-/**
- * tests/service/ai/json-sanitizer.test.ts
- * JSON 清洗管线 单元测试
- */
 import { describe, it, expect } from 'vitest';
 import {
   normalizeQuotesLayer_ACU,
@@ -18,9 +14,6 @@ import {
   coerceLooseRowObject_ACU,
 } from '../../../src/service/ai/prompt-builder/json-sanitizer';
 
-// ═══════════════════════════════════════════════════════════════
-// normalizeQuotesLayer_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('normalizeQuotesLayer_ACU', () => {
   it('\u201c\u201d 不在正则范围内，不转换', () => {
     const input = '\u201c你好\u201d';
@@ -38,16 +31,10 @@ describe('normalizeQuotesLayer_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// isLikelyJsonValueStart_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('isLikelyJsonValueStart_ACU', () => {
   it('n(null)是值开始', () => expect(isLikelyJsonValueStart_ACU('n')).toBe(true));
 });
 
-// ═══════════════════════════════════════════════════════════════
-// escapeUnescapedQuotesLayer_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('escapeUnescapedQuotesLayer_ACU', () => {
   it('正常 JSON 不变', () => {
     const input = '{"key":"value"}';
@@ -85,9 +72,6 @@ describe('escapeUnescapedQuotesLayer_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// sanitizeControlCharsLayer_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('sanitizeControlCharsLayer_ACU', () => {
   it('字符串内的换行符转义', () => {
     const input = '{"key":"line1\nline2"}';
@@ -116,9 +100,6 @@ describe('sanitizeControlCharsLayer_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// removeTrailingCommasLayer_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('removeTrailingCommasLayer_ACU', () => {
   it('字符串内的逗号不移除', () => {
     expect(removeTrailingCommasLayer_ACU('{"a":"b,}"}')).toBe('{"a":"b,}"}');
@@ -129,9 +110,6 @@ describe('removeTrailingCommasLayer_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// fixNumericKeysLayer_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('fixNumericKeysLayer_ACU', () => {
   it('已有引号的键不变', () => {
     expect(fixNumericKeysLayer_ACU('{"0":"a"}')).toBe('{"0":"a"}');
@@ -141,9 +119,6 @@ describe('fixNumericKeysLayer_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// sanitizeJsonPipeline_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('sanitizeJsonPipeline_ACU', () => {
   it('正常 JSON 不做任何修改', () => {
     const input = '{"a":1}';
@@ -172,14 +147,10 @@ describe('sanitizeJsonPipeline_ACU', () => {
     const input = '{0:\u201cvalue\u201d,}';
     const result = sanitizeJsonPipeline_ACU(input);
     expect(result.success).toBe(true);
-    // 数字键 + 中文引号 + 尾逗号 → 清洗后应该可解析
     expect(result.layersApplied.length).toBeGreaterThan(0);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// splitTopLevelSegments_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('splitTopLevelSegments_ACU', () => {
   it('字符串内的逗号不拆分', () => {
     expect(splitTopLevelSegments_ACU('"a,b","c"')).toEqual(['"a,b"', '"c"']);
@@ -189,18 +160,12 @@ describe('splitTopLevelSegments_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// findTopLevelDelimiterIndex_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('findTopLevelDelimiterIndex_ACU', () => {
   it('字符串内的冒号不匹配', () => {
     expect(findTopLevelDelimiterIndex_ACU('"a:b"')).toBe(-1);
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// tryParseLooseJsonValue_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('tryParseLooseJsonValue_ACU', () => {
   it('单引号字符串转双引号后解析', () => {
     const result = tryParseLooseJsonValue_ACU("'hello'");
@@ -209,18 +174,12 @@ describe('tryParseLooseJsonValue_ACU', () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// parseLooseObjectKey_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('parseLooseObjectKey_ACU', () => {
   it('无引号的键去除引号', () => {
     expect(parseLooseObjectKey_ACU('key')).toBe('key');
   });
 });
 
-// ═══════════════════════════════════════════════════════════════
-// coerceLooseRowObject_ACU
-// ═══════════════════════════════════════════════════════════════
 describe('coerceLooseRowObject_ACU', () => {
   it('非对象格式返回失败', () => {
     const result = coerceLooseRowObject_ACU('[1,2,3]');

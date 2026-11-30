@@ -138,7 +138,6 @@ describe('splitMessageIndicesAtSchemaBoundaries_ACU', () => {
     expect(segments).toEqual([
       { indices: [10, 20], saveTargetIndex: 20, mergeBaseMaxMessageIndex: 9 },
       { indices: [30], saveTargetIndex: 30, mergeBaseMaxMessageIndex: 30 },
-      // 后段从 schema rebase 生效帧开始，基底必须回放到 40 才能带出新结构。
       { indices: [40, 50], saveTargetIndex: 50, mergeBaseMaxMessageIndex: 40, boundaryKind: 'sheet_rebase' },
     ]);
   });
@@ -163,7 +162,6 @@ describe('splitMessageIndicesAtSchemaBoundaries_ACU', () => {
     );
     expect(segments).toEqual([
       { indices: [3], saveTargetIndex: 3, mergeBaseMaxMessageIndex: 2 },
-      // hide 生效帧同样进入该段基底，使回放能看到 hide 后的 active 投影。
       { indices: [4, 5], saveTargetIndex: 5, mergeBaseMaxMessageIndex: 4, boundaryKind: 'sheet_hide' },
     ]);
   });

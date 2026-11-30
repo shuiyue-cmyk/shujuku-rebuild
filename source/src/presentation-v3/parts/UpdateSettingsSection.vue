@@ -93,7 +93,6 @@ withDefaults(defineProps<{ id?: string; showAdvanced?: boolean }>(), {
 
 const settings = useFormFillSettings();
 const { apiStore, followActiveApiLabel, apiPresetSelectOptions: tableApiPresetOptions } = useApiPresetSelectOptions();
-// 防呆：API 预设在别处被改过时这一行标黄，手动重选一次即确认
 const { isStale: tableFillStale, markConfirmed: markTableFillConfirmed } = useApiPresetStaleness('table-fill');
 const advancedExpanded = ref(false);
 
@@ -120,7 +119,6 @@ function numberValue(key: NumberSettingKey): number {
   return settings.numberFields.value.find(field => field.key === key)?.value ?? 0;
 }
 
-/** 预设档位与三项高级参数联动：上下文层数 / 频率 / 批处理层数。 */
 function contextDepthForInterval(interval: number): number {
   return interval <= 3 ? 3 : interval;
 }
@@ -144,8 +142,6 @@ const selectedUpdateEvery = computed<UpdateEveryId>(() => {
 });
 
 const isCustomSkip = computed(() => numberValue('skipUpdateFloors') > 1);
-// 徽标判据与决策召回页「改任一项即自定义」同口径：高级参数 8 项里任何一项 ≠ 默认值即「自定义」。
-// 默认值表与 useFormFillSettings 的 FALLBACKS 对齐（该文件只读引用不改）。
 const ADVANCED_DEFAULTS: Partial<Record<NumberSettingKey, number>> = {
   autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
   autoUpdateFrequency: DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
@@ -156,13 +152,11 @@ const ADVANCED_DEFAULTS: Partial<Record<NumberSettingKey, number>> = {
   tableFillMinResponseLength: DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
   tableMaxRetries: 3,
 };
-// 上下文层数 / 频率 / 批处理层数由本节外的「自动填表间隔」联动设定：选的是内置档位就不算自定义
 const INTERVAL_LINKED_KEYS = new Set<NumberSettingKey>(['autoUpdateThreshold', 'autoUpdateFrequency', 'updateBatchSize']);
 const advancedMetaLabel = computed(() => {
   if (selectedUpdateEvery.value === 'custom') return '自定义';
   for (const field of advancedFields.value) {
     if (INTERVAL_LINKED_KEYS.has(field.key)) continue;
-    // 例外：skipUpdateFloors=1 是本节外「最新层不填表」开关的档位，不算自定义（>1 才是）
     if (field.key === 'skipUpdateFloors' && field.value === 1) continue;
     if (field.value !== (ADVANCED_DEFAULTS[field.key] ?? 0)) return '自定义';
   }

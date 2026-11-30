@@ -1,8 +1,4 @@
-/**
- * API 页集成：预设选择/默认、草稿保存与当前聊天绑定、新建首个预设、加载模型探活参数、思考强度档位。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { byText, flush, mountV3 } from './v3-harness';
 
@@ -94,7 +90,6 @@ describe('API 页', () => {
     page().querySelector<HTMLButtonElement>('button[title="新建预设"]')!.click();
     await flush();
     expect(input('预设名称').value).toBe('');
-    // 新建状态下选择器不再显示旧预设名，免得看上去「已选中」却是空表单
     expect(page().querySelector('.ub-picker__trigger')!.textContent).not.toContain('beta');
 
     const trigger = page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!;
@@ -180,7 +175,6 @@ describe('API 页', () => {
     await flush();
     expect(page().querySelector('select[aria-label="模型列表"]')).not.toBeNull();
 
-    // 切到 alpha：beta 端点加载出来的模型下拉必须整份清掉
     page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!.click();
     await flush();
     byText<HTMLElement>('.ub-picker-panel__item', 'alpha')!.click();
@@ -188,7 +182,6 @@ describe('API 页', () => {
     expect(page().textContent).not.toContain('m1');
     expect(page().querySelector('select[aria-label="模型列表"]')).toBeNull();
 
-    // 切回 beta 重新加载后点「+」新建：新建草稿同样不沿用
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
     expect(page().querySelector('select[aria-label="模型列表"]')).not.toBeNull();
@@ -269,7 +262,6 @@ describe('API 页', () => {
       };
     }
 
-    /** 地址 / 密钥变动后停手片刻才查（含打开页面载入预设那一下）。 */
     async function waitQuery(): Promise<void> {
       await flush();
       await new Promise(resolve => setTimeout(resolve, 700));

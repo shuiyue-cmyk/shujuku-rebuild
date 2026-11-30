@@ -86,7 +86,6 @@ describe('reconcileTaskCursorFromChat_ACU', () => {
     const task = taskOf([first, second], [], 'stage-1');
     (task as any).progressSelections = [{ stageId: 'stage-2', messageIndex: 2, timelineOffset: 0 }];
     expect(reconcileTaskCursorFromChat_ACU(task, 10).activeStageId).toBe('stage-2');
-    // 退到选择依据之前：选择失效，回落到首个未完成阶段。
     expect(reconcileTaskCursorFromChat_ACU(task, 2).activeStageId).toBe('stage-1');
   });
   it('把已确认楼层被删掉的轮次回退，并保持硬游标与存活楼层对齐', () => {

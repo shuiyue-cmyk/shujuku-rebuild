@@ -1,17 +1,3 @@
-/**
- * service/template/template-seed-pollution-migration.ts — seed 双池污染显式迁移（阶段 F2-F4）
- *
- * 目标：对当前聊天执行显式、可回滚的 seed 污染清理，不在启动时静默修改历史数据。
- * 语义（用户已拍板）：
- *   - 冲突默认 template-wins：模板 content 优先，重复的 seedRows 清理掉；
- *   - 已物化的 guide seed（guide_seed_duplicate）只清理残留 seed，保留 runtime 数据；
- *   - row_id 冲突重排身份，不丢行；
- *   - 手动触发：prepare 生成计划 + 备份，commit 事务执行，失败回滚内存，reload 后置校验；
- *   - global preset 只诊断不迁移。
- *
- * 边界：不写 SQLite runtime 数据本身（runtime 已由物化路径持有，保留用户数据）；
- * 只修正 guide seedRows 与 chat scope。迁移前 prepare 已导出备份快照，commit 后可回滚。
- */
 
 import {
   getChatArray_ACU,
@@ -49,13 +35,11 @@ import {
 } from '../../data/storage/chat-history';
 
 
-/** 单表迁移动作 */
 export type SeedMigrationAction_ACU =
   | { kind: 'drop_duplicate_seed_rows'; sheetKey: string; sheetName: string; businessKeyColumns: string[]; droppedKeys: string[]; keptKeys: string[] }
   | { kind: 'remap_row_id_conflicts'; sheetKey: string; sheetName: string; remapped: Array<{ from: string; to: string }> }
   | { kind: 'no_change'; sheetKey: string; sheetName: string };
 
-/** 迁移计划（prepare 产出，commit 消费） */
 export interface SeedMigrationPlan_ACU {
   planId: string;
   kind: 'seed_pollution_cleanup';
@@ -63,16 +47,12 @@ export interface SeedMigrationPlan_ACU {
   isolationKey: string;
   createdAt: number;
   actions: SeedMigrationAction_ACU[];
-  /** 存在 error 级动作时要求显式确认 */
   requiresConfirmation: boolean;
-  /** 回滚/审计用备份：迁移前的 guide / scoped config 两个容器（迁移只改这两处） */
   backup: {
     guideContainer: any;
     scopedConfigContainer: any;
   };
-  /** 已成功提交；只有已提交的计划才有东西可回滚 */
   committed?: boolean;
-  /** commit 时校验作用域与帧是否变化的 chat 引用 */
   chat: any[];
 }
 
@@ -89,11 +69,6 @@ export interface SeedMigrationCommitResult_ACU {
 
 const seedMigrationPlans_ACU = new Map<string, SeedMigrationPlan_ACU>();
 
-/**
- * F5 版本开关：默认开启（用户已拍板）。显式 `settings_ACU.seedMigrationEnabled === false`
- * 时进入纯诊断/日志观察模式，prepare/commit/rollback 全部拒绝执行（fail-closed）。
- * 未定义视为开启，保证升级后历史聊天不被隐式修改（执行仍需手动触发）。
- */
 export function isSeedMigrationEnabled_ACU(): boolean {
   return settings_ACU?.seedMigrationEnabled !== false;
 }
@@ -114,7 +89,6 @@ function currentScopeMatches_ACU(plan: SeedMigrationPlan_ACU): boolean {
   return plan.chat === getChatArray_ACU();
 }
 
-/** 从 guide sheet 提取 seedRows（含下划线旧字段兼容） */
 function readSeedRows_ACU(sheet: any): unknown[][] {
   const rows: unknown[][] = [];
   if (Array.isArray(sheet?.[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU])) {
@@ -134,7 +108,6 @@ function writeSeedRows_ACU(sheet: any, rows: unknown[][]): void {
   delete sheet._seedRows;
 }
 
-/** 按 header 列名构建小写列名 -> 索引映射 */
 function buildHeaderIndex_ACU(header: unknown[]): Map<string, number> {
   const idx = new Map<string, number>();
   header.forEach((cell, index) => {
@@ -145,7 +118,6 @@ function buildHeaderIndex_ACU(header: unknown[]): Map<string, number> {
 }
 
 
-/** 计算单 sheet 修正后的 seedRows 与动作。纯函数，不改入参。 */
 export function buildSeedCleanupPlanForSheet_ACU(
   sheet: any,
   options: {
@@ -166,8 +138,6 @@ export function buildSeedCleanupPlanForSheet_ACU(
   const headerIndex = buildHeaderIndex_ACU(header);
   const rowIdIndex = headerIndex.get('row_id');
 
-  // 与 runtime 同业务键的 seed 视为已物化残留 -> 清理（保留 runtime 数据）
-  // 与 content（模板数据）同业务键的 seed 视为双池重复 -> template-wins 清理 seed
   const runtimeIndex = new Map<string, number>();
   const contentIndex = new Map<string, number>();
   if (options.runtimeRows && options.runtimeHeader) {
@@ -230,10 +200,6 @@ export function buildSeedCleanupPlanForSheet_ACU(
   return { nextSeedRows, action };
 }
 
-/**
- * 生成迁移计划：读取当前 guide，计算每 sheet 清理动作，导出备份。只读，不写存储。
- * 无任何可执行动作时返回 no_issue。
- */
 export function prepareSeedMigration_ACU(
   options: { isolationKey?: string; chat?: any[] } = {},
 ): PrepareSeedMigrationResult_ACU {
@@ -297,10 +263,6 @@ export function prepareSeedMigration_ACU(
 }
 
 
-/**
- * 提交迁移：校验计划有效与作用域未变 -> 事务内写入修正后的 guide -> 宿主保存 -> reload 后置校验。
- * 任一步失败即回滚内存聊天并返回失败。
- */
 export async function commitSeedMigration_ACU(
   planId: string,
   options: { confirm?: boolean } = {},
@@ -335,7 +297,6 @@ export async function commitSeedMigration_ACU(
           return failure('迁移计划作用域已变化，请重新准备。');
         }
 
-        // 基于 plan.backup 重建修正后的 guide，保证幂等：重复 commit 以备份为基准重算，不叠加。
         const baseGuide = plan.backup.guideContainer;
         const guideData = (baseGuide?.tags?.[plan.isolationKey]?.data) ?? null;
         if (!guideData || typeof guideData !== 'object') {
@@ -366,8 +327,6 @@ export async function commitSeedMigration_ACU(
 
         const beforeGuideContainer = clone_ACU(getChatSheetGuideContainer_ACU(plan.chat));
         const beforeScopedContainer = clone_ACU(getChatScopedConfigContainer_ACU(plan.chat));
-        // 不强制 chat_override：guide 写入器会按聊天现有作用域（chat_override/preset_link）自行同步，
-        // 跟随全局的聊天保持跟随全局。
         const saved = setChatSheetGuideDataForIsolationKey_ACU(plan.isolationKey, nextGuide, {
           reason: 'seed_pollution_cleanup',
           syncTemplateScope: false,
@@ -384,7 +343,6 @@ export async function commitSeedMigration_ACU(
           return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
         }
 
-        // 保留计划供回滚。
         plan.committed = true;
         return { status: 'committed', planId, appliedActions };
       });
@@ -408,11 +366,6 @@ export async function commitSeedMigration_ACU(
   }
 }
 
-/**
- * 回滚：从计划备份恢复 guide container / scoped config，并重新 hydrate 验证。
- * 只对已提交的计划可用（未提交的计划没有东西可回滚，直接作废）；执行后删除计划。
- * 迁移只改这两个容器，回滚也只恢复这两个容器，不碰之后新增的楼层、swipe 与表格帧。
- */
 export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMigrationCommitResult_ACU> {
   if (!isSeedMigrationEnabled_ACU()) {
     return { status: 'commit_failed_rolled_back', planId, error: 'seed 迁移开关已关闭（诊断观察模式），拒绝回滚。' };
@@ -452,7 +405,6 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
   }
 }
 
-/** 供测试与审计：查询当前是否持有指定计划 */
 export function hasSeedMigrationPlan_ACU(planId: string): boolean {
   return seedMigrationPlans_ACU.has(planId);
 }

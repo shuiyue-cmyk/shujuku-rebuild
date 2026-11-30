@@ -1,7 +1,3 @@
-/**
- * tests/service/ai/api-call.test.ts
- * AI 调用编排 单元测试
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { parse } from 'yaml';
 import { setDebugLogEnabled } from '../../../src/shared/log-buffer';
@@ -37,8 +33,6 @@ vi.mock('../../../src/service/ai/preset-rate-limiter', () => ({
   acquirePresetRateLimitSlot_ACU: mockRateLimitSlot,
 }));
 
-// log 打点 mock 掉防噪；assertSafeHttpEndpoint_ACU 保留真身——
-// 调用编排必须真实通过 SSRF 守卫（V4-b：此前 vi.fn() mock 让守卫在测试里永不生效）。
 vi.mock('../../../src/shared/utils', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/shared/utils')>();
   return {
@@ -48,7 +42,6 @@ vi.mock('../../../src/shared/utils', async (importOriginal) => {
   };
 });
 
-// mock fetch
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
@@ -98,7 +91,6 @@ beforeEach(() => {
   setExtraPromptSelection_ACU(EXTRA_PROMPT_DEFAULT_SELECTION_ACU);
 });
 
-// ═══ resolveApiConfigByPreset_ACU memo ═══
 describe('resolveApiConfigByPreset_ACU memo', () => {
 
   it('预设内容变化即失效', () => {
@@ -113,7 +105,6 @@ describe('resolveApiConfigByPreset_ACU memo', () => {
   });
 });
 
-// ═══ composeCustomIncludeBody_ACU memo ═══
 describe('composeCustomIncludeBody_ACU memo', () => {
   it('同输入复用组装结果，diagnostic 每次新对象', () => {
     const a = composeCustomIncludeBody_ACU('{"x": 1}', { prompt_cache_key: 'k' });
@@ -124,7 +115,6 @@ describe('composeCustomIncludeBody_ACU memo', () => {
   });
 });
 
-// ═══ callAIWithPreset_ACU ═══
 describe('callAIWithPreset_ACU', () => {
   it('空消息数组返回 null', async () => {
     const result = await callAIWithPreset_ACU([]);
@@ -174,8 +164,6 @@ describe('callAIWithPreset_ACU', () => {
     expect(error.message.length).toBeLessThanOrEqual(2100);
   });
 
-  // 展示脱敏的形态缺口——Gemini 转接把密钥放进 ?key= 查询参数，
-  // 上游/中转可能把请求 URL 或密钥原文回显进错误体；裸 sk-/AIza 回显同样要挡住。
   it('上游错误体回显 ?key= 查询参数与裸 sk-/AIza 密钥时同样脱敏', async () => {
     const leakedBody = [
       'POST https://relay.example.com/v1beta/models?key=AIzaSyD-REAL-LOOKING-SECRET-abcdef → 403',
@@ -228,7 +216,6 @@ describe('callAIWithPreset_ACU', () => {
   it('isRetryableAiRequestError_ACU 只放行瞬时失败，AbortError 一律立停', () => {
     const aborted = Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' });
     expect(isRetryableAiRequestError_ACU(aborted)).toBe(false);
-    // AbortError 即便带 500 status 也不能重试：那是用户主动停止，不是服务端抖动。
     expect(isRetryableAiRequestError_ACU(Object.assign(new Error('aborted'), { name: 'AbortError', status: 500 }))).toBe(false);
 
     expect(isRetryableAiRequestError_ACU(Object.assign(new Error('gateway'), { status: 502 }))).toBe(true);
@@ -241,7 +228,6 @@ describe('callAIWithPreset_ACU', () => {
     expect(isRetryableAiRequestError_ACU(null)).toBe(false);
   });
 
-  // 跟上游 0d9cc1a5：TypeError 只在带网络失败特征时算瞬时故障；程序错误重试也不会好，只会白等几轮。
   it('isRetryableAiRequestError_ACU：程序错误的 TypeError 不重试，连接层错误码与浏览器网络失败照常重试', () => {
     expect(isRetryableAiRequestError_ACU(new TypeError("Cannot read properties of undefined (reading 'choices')"))).toBe(false);
     expect(isRetryableAiRequestError_ACU(new TypeError('x is not a function'))).toBe(false);
@@ -251,7 +237,6 @@ describe('callAIWithPreset_ACU', () => {
     expect(isRetryableAiRequestError_ACU(Object.assign(new Error('connect refused'), { code: 'ECONNREFUSED' }))).toBe(true);
     expect(isRetryableAiRequestError_ACU(Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } }))).toBe(true);
     expect(isRetryableAiRequestError_ACU(Object.assign(new TypeError('terminated'), { cause: { message: 'other side closed' } }))).toBe(true);
-    // WebKit / iOS 与 TT 原生层的说法
     expect(isRetryableAiRequestError_ACU(new TypeError('The network connection was lost.'))).toBe(true);
     expect(isRetryableAiRequestError_ACU(new TypeError('The Internet connection appears to be offline.'))).toBe(true);
     expect(isRetryableAiRequestError_ACU(new Error('error sending request for url (https://x/v1/chat/completions)'))).toBe(true);
@@ -294,7 +279,6 @@ describe('callAIWithPreset_ACU', () => {
 
 });
 
-// ═══ buildCustomApiRequestBody_ACU ═══
 describe('buildCustomApiRequestBody_ACU', () => {
   it('提示词额外要求（默认只勾执行边界）：关闭时消息逐字不变；开启后所有请求统一在开头 system 段之后附加一条', () => {
     const messages = [{ role: 'SYSTEM', content: '你是助手' }, { role: 'USER', content: '填表' }, { role: 'assistant', content: '收到' }];
@@ -311,7 +295,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
     ]);
     expect(messages).toHaveLength(3);
 
-    // 按功能勾选：默认只勾填表；未勾选的功能、不带功能标识的连接测试都不附加
     const plotDefault = buildCustomApiRequestBody_ACU(messages, { url: 'https://api.example.com', model: 'm', apiKey: 'k' }, { sessionNamespace: 'plot' });
     expect(plotDefault.messages).toHaveLength(3);
     setScopeGuardTargets_ACU({ fill: false, plot: true });
@@ -366,10 +349,8 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(body.custom_url).toBe('');
     expect(body.reverse_proxy).toBe('https://opencode.ai/zen/go/v1');
     expect(body.proxy_password).toBe('preset-key');
-    // 兼容 OpenAI 系协议照旧带 Authorization（与 TT 按代理密码生成的值一致）
     expect(body.custom_include_headers).toContain('Authorization: Bearer preset-key');
 
-    // 预设没填密钥：照旧填 custom_url，让 TT 回退到它「自定义」连接里存的密钥
     const keyless = buildCustomApiRequestBody_ACU(
       [{ role: 'user', content: 'test' }],
       { url: 'https://api.example.com/v1', model: 'm', apiKey: '' },
@@ -441,9 +422,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(body.custom_prompt_post_processing).toBe('strict');
   });
 
-  // TT 转接 Claude Messages / Gemini generateContent 时，只有请求带 use_sysprompt 才把开头连续的 system
-  // 放进协议的系统提示字段；不带就降成 user 并与相邻 user 合并，提示词预设的 system 被改写。
-  // 其余协议 TT 自己保留 system（OpenAI 原样、Responses / Interactions 按 system 处理），不带该键。
   it('Claude Messages 与 Gemini generateContent 转接时带 use_sysprompt，其余协议不带', () => {
     const build = (customApiFormat: string) => buildCustomApiRequestBody_ACU(
       [{ role: 'system', content: 'sys' }, { role: 'user', content: 'test' }],
@@ -579,7 +557,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(roles('gemini-4-argon-contributor')).toEqual(['system', 'user', 'assistant', 'user', 'user']);
     expect(roles('relay/gemini-3.6-flash')).toEqual(['system', 'user', 'assistant', 'user', 'user']);
     expect(roles('gemini-3.5-flash-lite')).toEqual(['system', 'user', 'assistant', 'user', 'user']);
-    // 仍支持预填的旧模型、非 Gemini 协议：原样保留
     expect(roles('gemini-3.5-flash')).toEqual(['system', 'user', 'assistant', 'user', 'assistant']);
     expect(roles('gemini-2.5-pro')).toEqual(['system', 'user', 'assistant', 'user', 'assistant']);
     expect(roles('gemini-4-argon-contributor', 'openai_compat')).toEqual(['system', 'user', 'assistant', 'user', 'assistant']);
@@ -624,11 +601,9 @@ describe('buildCustomApiRequestBody_ACU', () => {
     it('Go 上 Claude 协议的非 Claude 模型（MiniMax M3 等不带 thinking 就不思考）补 thinking: adaptive', () => {
       expect(includeBody(build('high', 'minimax-m3', 'claude_messages')).thinking).toEqual({ type: 'adaptive' });
       expect(includeBody(build('minimal', 'qwen3.8-max', 'claude_messages')).thinking).toEqual({ type: 'adaptive' });
-      // Claude 模型自己按 effort 思考；非 Go 端点、非 Claude 协议都不补
       expect(includeBody(build('high', 'claude-haiku-5-5', 'claude_messages'))).not.toHaveProperty('thinking');
       expect(includeBody(build('high', 'minimax-m3', 'claude_messages', 'https://api.minimaxi.com/anthropic'))).not.toHaveProperty('thinking');
       expect(includeBody(build('high', 'glm-5.3', 'openai_compat'))).not.toHaveProperty('thinking');
-      // Auto 不传思考参数
       expect(includeBody(build('auto', 'minimax-m3', 'claude_messages'))).not.toHaveProperty('thinking');
     });
 
@@ -643,7 +618,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
       expect(includeBody(claude).thinking).toEqual({ type: 'disabled' });
       expect(build('false', 'gpt-6-luna', 'openai_responses', 'https://api.openai.com/v1').reasoning_effort).toBe('none');
       expect(build('false', 'kimi-k3', 'openai_compat').reasoning_effort).toBe('none');
-      // 其他 OpenAI 兼容端点保持布尔 false
       expect(build('false', 'gpt-4', 'openai_compat', 'https://api.example.com').reasoning_effort).toBe(false);
     });
   });
@@ -766,7 +740,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
       { responseFormat },
     );
     expect(parse(body.custom_include_body)).toEqual({ response_format: responseFormat });
-    // response_format 只走 custom_include_body 合并，不直接挂在请求体顶层。
     expect(body).not.toHaveProperty('response_format');
   });
 
@@ -832,7 +805,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
     );
     expect(body.temperature).toBe(1.0);
     expect(body.top_p).toBe(0.95);
-    // 用户显式排除清单原样透传（temperature 冲突仅 warn，不删键）；排除由后端在发往上游前执行。
     expect(body.custom_exclude_body).toBe('- temperature\n- top_p');
     expect(body).toHaveProperty('max_tokens');
   });
@@ -844,7 +816,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
     );
     expect(body.temperature).toBe(1.0);
     expect(body.custom_include_body).toBe('temperature:0.3');
-    // 旧行为会因冲突把排除键删成空串；新行为尊重用户排除意图。
     expect(body.custom_exclude_body).toBe('- temperature');
   });
 
@@ -878,7 +849,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
       null,
     ] as any[];
     const body = buildCustomApiRequestBody_ACU(input, { url: 'https://api.example.com', model: 'gpt-4' });
-    // 边界契约：仅字符串 role 归一化；缺失/非字符串/数组/原始值原样保留，交由后端校验
     expect(body.messages).toEqual([
       { content: '缺 role' },
       { role: null, content: 'role 为 null' },
@@ -902,7 +872,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
       { role: 'user', content: '助手：\n收到。' },
       { role: 'user', content: '请改表。' },
     ]);
-    // 不原地修改调用方
     expect(input[1]).toEqual({ role: 'assistant', content: '收到。' });
     delete mockSettings.nonPrefillSupport;
   });
@@ -920,10 +889,8 @@ describe('buildCustomApiRequestBody_ACU', () => {
   it('overrides 传入 nonPrefillSupport 时优先于全局设置（预设级）', () => {
     mockSettings.nonPrefillSupport = false;
     const input = [{ role: 'assistant', content: '收到。' }];
-    // 全局关闭但预设开启 → 应用转换
     const onBody = buildCustomApiRequestBody_ACU(input, { url: 'https://api.example.com', model: 'gpt-4' }, { nonPrefillSupport: true });
     expect(onBody.messages).toEqual([{ role: 'user', content: '助手：\n收到。' }]);
-    // 全局开启但预设关闭 → 不转换
     mockSettings.nonPrefillSupport = true;
     const offBody = buildCustomApiRequestBody_ACU(input, { url: 'https://api.example.com', model: 'gpt-4' }, { nonPrefillSupport: false });
     expect(offBody.messages).toEqual([{ role: 'assistant', content: '收到。' }]);
@@ -931,7 +898,6 @@ describe('buildCustomApiRequestBody_ACU', () => {
   });
 });
 
-// ═══ callAIWithPreset_ACU 自定义模式最终发送 body 层面：role 小写化回归 ═══
 describe('callAIWithPreset_ACU 自定义模式 role 归一化', () => {
   it('改表助手大写的 SYSTEM/USER 消息在最终 fetch body 中归一为小写', async () => {
     mockFetch.mockResolvedValue({ ok: true });
@@ -948,7 +914,6 @@ describe('callAIWithPreset_ACU 自定义模式 role 归一化', () => {
       { role: 'system', content: '你是 visualizer 内的模板改表助手。' },
       { role: 'user', content: '以下是全局表格结构：$3' },
     ]);
-    // 调用方原始数组未被原地修改
     expect(messages).toEqual([
       { role: 'SYSTEM', content: '你是 visualizer 内的模板改表助手。' },
       { role: 'USER', content: '以下是全局表格结构：$3' },
@@ -956,7 +921,6 @@ describe('callAIWithPreset_ACU 自定义模式 role 归一化', () => {
   });
 });
 
-// ═══ callApiWithPlotPreset_ACU 温度透传 ═══
 describe('callApiWithPlotPreset_ACU 温度透传', () => {
 
   it('显式空名跟随当前配置、不被全局固定预设覆盖；undefined 才继承；名称去空格（移植上游 ece65f80）', async () => {
@@ -976,7 +940,6 @@ describe('callApiWithPlotPreset_ACU 温度透传', () => {
   });
 });
 
-// ═══ callAIWithPreset_ACU 参数透传 ═══
 describe('callAIWithPreset_ACU 参数透传', () => {
 
   it('custom 分支 fetch body max_tokens=0 不被回退', async () => {
@@ -989,7 +952,6 @@ describe('callAIWithPreset_ACU 参数透传', () => {
   });
 });
 
-// ═══ callAIWithResolvedPreset_ACU 传输超时（V3-c：租约不能被挂死的 transport 无限占用）═══
 describe('callAIWithResolvedPreset_ACU 传输超时', () => {
   const resolved = {
     apiMode: 'custom',
@@ -1027,7 +989,6 @@ describe('callAIWithResolvedPreset_ACU 传输超时', () => {
   it('transport 挂死时按 120s 超时兜底中断，错误文案区分超时', async () => {
     vi.useFakeTimers();
     try {
-      // 流式请求的 fetch 阶段限时等待响应头；非流式请求按输出上限计时。
       mockSettings.streamingEnabled = true;
       mockFetch.mockImplementation((_url: string, init: any) => new Promise((_resolve, reject) => {
         init.signal.addEventListener('abort', () => {
@@ -1138,7 +1099,6 @@ describe('callAIWithResolvedPreset_ACU 传输超时', () => {
       resolveFetch({ ok: true });
       await expect(pending).resolves.toBe('慢正文');
 
-      // 真挂死仍有上限：远超输出上限所需时长后按超时中断。
       const hung = callAIWithResolvedPreset_ACU([{ role: 'user', content: '你好' }], slow).catch((error: Error) => error);
       await vi.advanceTimersByTimeAsync(600_000);
       const failure = await hung;
@@ -1149,7 +1109,6 @@ describe('callAIWithResolvedPreset_ACU 传输超时', () => {
   });
 });
 
-// ═══ callAIWithResolvedPreset_ACU 基础路径（V4-a：限流/配置校验/错误路径此前零覆盖）═══
 describe('callAIWithResolvedPreset_ACU 基础路径', () => {
   const resolved = {
     apiMode: 'custom',
@@ -1176,7 +1135,6 @@ describe('callAIWithResolvedPreset_ACU 基础路径', () => {
     const result = await callAIWithResolvedPreset_ACU([{ role: 'user', content: '你好' }], publicService);
     expect(result).toBe('正文');
     expect(mockRateLimitSlot).toHaveBeenCalledWith('公益站A', expect.anything());
-    // 无 publicServiceMode 的调用不占限流闸
     expect(mockRateLimitSlot).toHaveBeenCalledTimes(1);
   });
 
@@ -1266,7 +1224,6 @@ describe('__ACU_DEBUG_LAST_API_BODY__ 调试快照脱敏（fix1 扩面）', () =
       },
     );
 
-    // 真实请求体不脱敏（调试快照之外零影响）。
     const realHeaders = String(body.custom_include_headers);
     expect(realHeaders).toContain('Authorization: Bearer sk-bearer-real');
     expect(realHeaders).toContain('Authorization: Basic dXNlcjpwYXNz');
@@ -1283,11 +1240,9 @@ describe('__ACU_DEBUG_LAST_API_BODY__ 调试快照脱敏（fix1 扩面）', () =
     expect(headers).not.toContain('dXNlcjpwYXNz');
     expect(headers).not.toContain('sk-x-real');
     expect(headers).not.toContain('sk-plain-real');
-    // 自动补的会话头同样打码，头名保留。
     const sessionLines = headers.split('\n').filter((line: string) => /x-opencode-session/i.test(line));
     expect(sessionLines).toHaveLength(1);
     expect(sessionLines[0]).toMatch(/^x-opencode-session: \*\*\*$/i);
-    // 非敏感头原样保留。
     expect(headers).toContain('X-Keep-Visible: yes');
   });
 
@@ -1332,7 +1287,6 @@ describe('__ACU_DEBUG_LAST_API_BODY__ 调试快照脱敏（fix1 扩面）', () =
     expect(stored).not.toContain('leak-me');
     expect(stored).toContain('"plain":"keep-me"');
 
-    // 完全无法定位敏感键形态的原文保持原样（仅影响调试快照，不影响真实请求）。
     const plain = 'plain text not json';
     buildCustomApiRequestBody_ACU(
       [{ role: 'user', content: 'test' }],
@@ -1360,7 +1314,6 @@ describe('x-opencode-session 头检测一致性（fix2）', () => {
     const body = buildCustomApiRequestBody_ACU([{ role: 'user', content: 'test' }], goConfig('X-Custom: on\n  X-Opencode-Session: indented-id'));
     const lines = sessionLinesOf(String(body.custom_include_headers));
     expect(lines).toEqual(['  X-Opencode-Session: indented-id']);
-    // 没有自动补出的第二条 UUID 会话头。
     expect(lines.some(line => /x-opencode-session:\s+[0-9a-f-]{36}/i.test(line))).toBe(false);
   });
 
@@ -1396,7 +1349,6 @@ describe('callAIWithPreset_ACU maxTokensOverride 校验（fix3）', () => {
     const firstBody = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(firstBody.max_tokens).toBe(555);
 
-    // config max_tokens=0 透传契约（与 buildCustomApiRequestBody 既有 :216 用例同语义）。
     mockSettings.apiConfig = { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk-test', max_tokens: 0 };
     await callAIWithPreset_ACU([{ role: 'user', content: '你好' }], '');
     const secondBody = JSON.parse(mockFetch.mock.calls[1][1].body);
@@ -1404,8 +1356,6 @@ describe('callAIWithPreset_ACU maxTokensOverride 校验（fix3）', () => {
   });
 });
 
-// ═══ jsonFormatOutput 开关门控（与 MVU 格式化输出同参） ═══
-// 铁律：开关关闭时行为与现状逐字一致；只有「需要明确返回 JSON」的调用点才传 needsJsonFormat。
 describe('jsonFormatOutput 开关门控（与 MVU 格式化输出同参）', () => {
   const JSON_PRESET_CONFIG = { url: 'https://json.test', model: 'm-json', apiKey: 'sk-json', max_tokens: 4096 };
 
@@ -1486,8 +1436,6 @@ describe('jsonFormatOutput 开关门控（与 MVU 格式化输出同参）', () 
   });
 });
 
-// ═══ enhancedThinking 已移除（增强思考下线） ═══
-// 判别力用例：遗留开关在各层一律无残留——build 不插 system 前缀，预设/解析/草稿/续写均不携带该字段。
 describe('enhancedThinking 已移除', () => {
   const ET_PRESET_CONFIG = { url: 'https://et.test', model: 'm-et', apiKey: 'sk-et', max_tokens: 4096 };
 

@@ -8,11 +8,6 @@ import {
 import type { AgentModuleSnapshot_ACU } from '../../../../src/service/continuation/agent/agent-model';
 import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
 
-/**
- * SQL 修复提示与空总纲引导（移植上游 9ee4f0f + 3c4beb9 TT 子集）：
- * - renderWriteSqlRepair_ACU: 把回执里的失败译成下一条 SQL 该怎么写
- * - renderArcSqlBootstrap_ACU: 总纲还没建立时，直接要一条 SQL，不再把模型赶回 delta.storyArc
- */
 
 function snapshotAt(settledThroughIndex: number, patch: Partial<AgentModuleSnapshot_ACU> = {}): AgentModuleSnapshot_ACU {
   return { ...buildEmptyAgentModuleSnapshot_ACU(), settledThroughIndex, ...patch };
@@ -35,7 +30,6 @@ describe('SQL 修复提示（移植上游 9ee4f0f TT 子集）', () => {
       revisions: { storyArc: 0, hooks: 0, infoGap: 0, chronology: 0, webRefs: 0 },
     };
     const repair = render!(receipt);
-    // 上游 5f8afe3a：不再解释缺 id，改为逐项核对列名与 VALUES。
     expect(repair).toContain('逐项对应');
     expect(repair).not.toContain('不是缺 id');
     expect(repair).not.toContain('字段个数必须等于值的个数');

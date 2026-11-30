@@ -1,17 +1,4 @@
-/**
- * tests/service/table/cold-replay-yield-wiring-2.test.ts
- * 另外两处冷合并入口接上让步预算 + 聊天变更取消信号。
- *
- * 覆盖两处此前未接线的冷入口：
- *   ① service/table/sql-table-service.ts::loadFromChat（切聊 / 冷加载，SQLite 模式）
- *   ② service/worldbook/pipeline.ts::updateReadableLorebookEntry_ACU 的冷启动分支
- *      （交火 / 世界书派生刷新；dataOverride 与 isImport 分支不经回放，语义不变）
- *
- * 观测方式沿用 tests/service/table/cold-replay-yield-wiring.test.ts：
- * 让步体现为 setTimeout(..., 0) 宏任务，这里对宏任务计数，不依赖墙钟时间。
- *
- * @vitest-environment jsdom
- */
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildLongHistoryFixture_ACU } from './v2-long-history-fixture';
 
@@ -40,7 +27,6 @@ vi.mock('../../../src/service/runtime/state-manager', async importOriginal => {
   };
 });
 
-/** 统计一次调用期间发生的「让出宏任务」次数（setTimeout(..., 0)）。 */
 async function countYields<T>(action: () => Promise<T>): Promise<{ result: T; yields: number }> {
   const originalSetTimeout = globalThis.setTimeout;
   let yields = 0;
@@ -110,8 +96,6 @@ describe('冷合并入口接线 · sql-table-service.loadFromChat', () => {
   });
 
   it('切聊打断：真实回放在 frame 边界中止，loadFromChat 不发布半成品状态并回报可区分失败码', async () => {
-    // 走真实 merge + 真实回放核心：切聊（abortOnChatMutation）已把全局信号置为 aborted，
-    // 回放在第一个 frame 边界抛 V2ReplayAbortedError，loadFromChat 必须按「中止」返回。
     mocks.abortSignal = AbortSignal.abort();
     const { SqlTableService } = await import('../../../src/service/table/sql-table-service');
     const service = new SqlTableService();
@@ -121,7 +105,6 @@ describe('冷合并入口接线 · sql-table-service.loadFromChat', () => {
     expect(result.loaded).toBe(false);
     expect(result.source).toBe('empty');
     expect(result.error).toMatch(/^replay_aborted:/);
-    // 半成品防线：中止后不得进入 loadFromData（不建表、不灌数据、不发布视图）。
     expect(service.isReady()).toBe(false);
     expect(mocks.jsonTableData).toBeNull();
   });
@@ -189,7 +172,6 @@ describe('冷合并入口接线 · worldbook pipeline 冷启动分支', () => {
         updateCustomTableExports_ACU: updateCustom,
       };
     });
-    // 让出窗口模拟：merge 在「让出」之后才 resolve，期间聊天身份已切到另一条。
     const merged = { mate: {}, sheet_a: { name: 'A', content: [[null, '列1'], [null, '旧聊天值']] } };
     const merge = vi.fn(async () => {
       mocks.chatKey = 'other-chat';

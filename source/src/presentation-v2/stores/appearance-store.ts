@@ -1,9 +1,3 @@
-/**
- * appearance-store — 新 UI 外观偏好。
- *
- * 界面缩放、界面风格（默认 / Claude）、Claude 风格的颜色模式与侧栏收起都是本机显示偏好，独立持久化到 acu_v2_ui_state.appearance；
- * 不进入主题导入/导出，也不触碰业务配置。
- */
 import { defineStore } from 'pinia';
 import { readSection, writeSection } from './persistence';
 
@@ -23,7 +17,6 @@ export const ACU_UI_SCALE_OPTIONS: readonly AcuUiScaleOption[] = [
 
 export const ACU_DEFAULT_UI_SCALE: AcuUiScale = '100';
 
-/** 界面风格：默认 = 所选主题；Claude = 按 Claude 界面规范重排外壳与控件，并改用自带配色（见 theme/effective-theme.ts）。 */
 export type AcuUiStyle = 'default' | 'claude';
 
 export const ACU_UI_STYLE_OPTIONS: readonly { value: AcuUiStyle; label: string }[] = [
@@ -33,7 +26,6 @@ export const ACU_UI_STYLE_OPTIONS: readonly { value: AcuUiStyle; label: string }
 
 export const ACU_DEFAULT_UI_STYLE: AcuUiStyle = 'default';
 
-/** Claude 风格自带配色，明暗由这里决定（主题只在默认风格下生效）。 */
 export type AcuClaudeColorMode = 'light' | 'system' | 'dark';
 
 export const ACU_CLAUDE_COLOR_MODE_OPTIONS: readonly { value: AcuClaudeColorMode; label: string }[] = [
@@ -59,9 +51,7 @@ interface AppearanceState {
   uiStyle: AcuUiStyle;
   railCollapsed: boolean;
   claudeColorMode: AcuClaudeColorMode;
-  /** 默认风格下选 Claude 主题时是否已提示过「有 Claude 整体风格」（只提示一次，不论是否切换） */
   claudeStyleSuggested: boolean;
-  /** 宿主窗口当前的系统明暗（不持久化，由挂载时的监听写入）。 */
   systemPrefersDark: boolean;
 }
 

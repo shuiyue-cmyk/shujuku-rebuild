@@ -25,11 +25,6 @@
 </template>
 
 <script setup lang="ts">
-/**
- * 「附加世界书条目」：来源（跟随角色卡 / 正文接收 / 手动选择）+ 按条目勾选。
- * 填表页与决策召回页共用；不传 getConfig 时读写当前角色的填表配置。
- * 放在 padded 的 UbSection 里用（多根节点，直接成为分节卡片的子元素）。
- */
 import { onMounted } from 'vue';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import type { WorldbookSourceConfigReader } from '../../presentation-v2/composables/useFormFillWorldbookConfig';
