@@ -10,7 +10,7 @@ import { getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { classifyLorebookReadError_ACU } from '../../shared/lorebook-read-error';
 import { getImportBatchPrefix_ACU } from '../../shared/constants';
-import { DEFAULT_ENTRY_PLACEMENT_ACU, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU, ensureExportConfigDefaults_ACU, normalizePlacementConfig_ACU, applyPlacementToEntry_ACU } from './injection-engine-config';
+import { DEFAULT_ENTRY_PLACEMENT_ACU, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU, ensureExportConfigDefaults_ACU, normalizePlacementConfig_ACU, normalizeLorebookPosition_ACU, applyPlacementToEntry_ACU } from './injection-engine-config';
 import { buildUsedOrderSet_ACU, allocOrder_ACU, allocConsecutiveOrderBlock_ACU } from './injection-engine-order';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine-state';
 import { splitKeywordsByComma_ACU } from './injection-engine-entries';
@@ -54,9 +54,34 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
     return true;
 }
 
-  // [新增] 处理自定义表格导出逻辑
-  // [修复] 当 mergedData 为空/null 时，仍需执行"清理旧自定义导出条目"逻辑，
-  // 避免删除楼层回溯到空数据时旧条目残留在世界书中。
+function saveKnownCustomEntryNames_ACU(names: string[]): void {
+    const previous = settings_ACU.knownCustomEntryNames;
+    if (Array.isArray(previous) && previous.length === names.length
+        && previous.every((name: string, index: number) => name === names[index])) return;
+    settings_ACU.knownCustomEntryNames = names;
+    saveSettings_ACU();
+}
+
+function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Record<string, any>, preserveContent: boolean): Record<string, any> | null {
+    const patch: Record<string, any> = {};
+    for (const key of ['content', 'enabled', 'prevent_recursion']) {
+        if (key === 'content' && preserveContent) continue;
+        if (existing[key] !== desired[key]) patch[key] = desired[key];
+    }
+    const canonicalType = (type: unknown) => type === 'keyword' ? 'selective' : type;
+    if (canonicalType(existing.type) !== canonicalType(desired.type)) patch.type = desired.type;
+    const existingKeys = Array.isArray(existing.keys) ? existing.keys : existing.key;
+    if (Array.isArray(desired.keys) && (!Array.isArray(existingKeys)
+        || existingKeys.length !== desired.keys.length
+        || existingKeys.some((key: unknown, index: number) => String(key) !== String(desired.keys[index])))) {
+        patch.keys = desired.keys;
+    }
+    if (normalizeLorebookPosition_ACU(existing.position, '') !== desired.position) patch.position = desired.position;
+    if (desired.depth !== undefined && (existing.depth == null || Number(existing.depth) !== desired.depth)) patch.depth = desired.depth;
+    if (existing.order == null || !Number.isFinite(Number(existing.order))) patch.order = desired.order;
+    return Object.keys(patch).length ? { uid: existing.uid, ...patch } : null;
+}
+
   export async function updateCustomTableExports_ACU(mergedData: Record<string, any> | null, isImport = false, targetLorebookOverride: string | null = null) {
       if (!isWorldbookApiAvailable_ACU()) return;
       if (mergedData) {
@@ -109,66 +134,31 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
           const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
           const usedOrders = buildUsedOrderSet_ACU(allEntries);
           
-          // 1. Delete entries
-          // [修改] 使用 knownCustomEntryNames 和 LEGACY_PREFIX 进行全面清理
-          // 即使是回退或改名，只要曾经记录在 knownCustomEntryNames 中，并且符合当前隔离前缀，就会被清理
-          
-          // 加载已知条目列表（外部导入模式不使用 knownNames，以避免把第三方世界书纳入"本插件管理范围"）
-          let knownNames = settings_ACU.knownCustomEntryNames || [];
-          if (!Array.isArray(knownNames)) knownNames = [];
-
-          let uidsToDelete = allEntries
-              .filter(e => {
-                  const comment = typeof e?.comment === 'string' ? e.comment : '';
-                  if (!comment) return false;
-
-                  // 用户要求：外部导入每次导入前不清理（允许多批并存）
-                  if (isImport) return false;
-                  // 非隔离模式（isoPrefix 为空，startsWith('') 恒真）不得碰其他隔离环境的条目。
-                  if (!isoPrefix && comment.startsWith('ACU-[')) return false;
-                  
-                  // 1. 检查旧版前缀 (兼容性)
-                  // LEGACY_EXPORT_PREFIX 已经包含了 isoPrefix
-                  if (comment.startsWith(LEGACY_EXPORT_PREFIX)) return true;
-
-                  // 2. 检查是否在已知列表中（仅非外部导入模式）
-                  // 只有当条目属于当前隔离环境时才删除
-                  if (comment.startsWith(isoPrefix)) {
-                      if (knownNames.includes(comment)) return true;
-                  }
-                  return false;
-              })
-              .map(e => e.uid);
-            
-          // 先计算目标条目，再执行清理，避免普通刷新通过删建绕过交火正文独占。
-          // 每次更新时，我们重置 knownNames 列表（仅非外部导入模式）
-          // 外部导入模式不维护 knownNames，避免影响第三方世界书
-          if (!isImport) {
-              if (isoPrefix) knownNames = knownNames.filter((name: string) => !name.startsWith(isoPrefix));
-              else knownNames = knownNames.filter((name: string) => name.startsWith('ACU-'));
-          }
+          const knownNames: string[] = Array.isArray(settings_ACU.knownCustomEntryNames) ? settings_ACU.knownCustomEntryNames : [];
+          const knownNameSet = new Set(knownNames);
+          const managedEntries = isImport ? [] : allEntries.filter(entry => {
+              const comment = entry?.comment;
+              if (entry?.uid == null || typeof comment !== 'string' || !comment) return false;
+              if (!isoPrefix && comment.startsWith('ACU-[')) return false;
+              return comment.startsWith(LEGACY_EXPORT_PREFIX)
+                  || (comment.startsWith(isoPrefix) && knownNameSet.has(comment));
+          });
+          const uidsToDelete = new Set(managedEntries.map(entry => entry.uid));
+          const otherScopeNames = knownNames.filter(name => isoPrefix ? !name.startsWith(isoPrefix) : name.startsWith('ACU-'));
 
           // [修复] 如果 mergedData 为空，清理完旧条目后直接返回，不再尝试创建新条目
           if (!mergedData) {
-              if (uidsToDelete.length > 0) {
-                  await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-              }
-              logDebug_ACU('[CustomExport] mergedData 为空，已清理旧条目，跳过创建。');
-              // 保存清理后的 knownNames
+              if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
               if (!isImport) {
                   summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
                   latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
-                  settings_ACU.knownCustomEntryNames = knownNames;
-                  saveSettings_ACU();
+                  saveKnownCustomEntryNames_ACU(otherScopeNames);
               }
               return;
           }
 
           // 2. Create new entries
           const entriesToCreate: Record<string, any>[] = [];
-          // [新增] 创建后 order 强制回写计划（按 comment 匹配 uid 再 setLorebookEntries）
-          // 目的：防止创建接口把重复 order 自动改写，导致"同表行条目仍然各占一个深度"
-          const postCreateOrderFixPlan: { comment: string; order: number; placement?: Record<string, any> }[] = [];
           // [新增] 用于合并同名条目的分组对象
           const mergedEntriesMap: Record<string, any> = {};
           
@@ -280,10 +270,9 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
           };
 
           const buildExtraIndexEntryBlock_ACU = ({ exportPrefix, extraIndexSpec, templateStr, startOrder, placement, usedOrderSet, enabled = true, marker }: { exportPrefix: string; extraIndexSpec: any; templateStr?: string; startOrder: number; placement: Record<string, any>; usedOrderSet?: Set<any>; enabled?: boolean; marker?: Omit<ExternalCustomTableExportMarker_ACU, 'version' | 'kind' | 'role' | 'rowIndex'> }) => {
-              if (!extraIndexSpec) return { entries: [], names: [], plans: [], nextOrder: startOrder, span: 0 };
+              if (!extraIndexSpec) return { entries: [], names: [], nextOrder: startOrder, span: 0 };
               const cursor = allocOrder_ACU(usedOrderSet || usedOrders, startOrder, 1, 99999);
               const names = [];
-              const plans = [];
               const entries = [];
               const fullTable = buildMarkdownTableFromRows_ACU(extraIndexSpec.indexCols, extraIndexSpec.indexRows);
               const fallbackTemplate = `# ${extraIndexSpec.entryName}\n\n$1`;
@@ -312,7 +301,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
               );
               names.push(mainComment);
               const normalizedPlacement = normalizePlacementConfig_ACU(placement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
-              plans.push({ comment: mainComment, order: cursor, placement: normalizedPlacement });
               // [修复] 0TK 模式仍持续控制"纪要索引"条目的 enabled；交火模式只控制内容保护，不接管 enabled。
               const finalEnabled = extraIndexSpec.entryName === '纪要索引' ? enabled : true;
               entries.push(applyPlacementToEntry_ACU({
@@ -328,7 +316,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
               return {
                   entries,
                   names,
-                  plans,
                   nextOrder: cursor + 1,
                   span: entries.length,
               };
@@ -400,7 +387,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                       marker: markerBase,
                   });
                   newGeneratedNames.push(...extraBlock.names);
-                  postCreateOrderFixPlan.push(...extraBlock.plans);
                   entriesToCreate.push(...extraBlock.entries);
                   nextCustomExportOrder = extraBlock.nextOrder + CUSTOM_EXPORT_ORDER_GAP;
                   return; // 跳过主条目处理
@@ -414,7 +400,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                   const mainOrder = allocOrder_ACU(usedOrders, toIntOrFallback_ACU(entryPlacement.order, nextCustomExportOrder), 1, 99999);
                   const fullComment = getImportEntryName(entryName, { ...markerBase, entryName, role: 'main' });
                   newGeneratedNames.push(fullComment);
-                  postCreateOrderFixPlan.push({ comment: fullComment, order: mainOrder, placement: entryPlacement });
                   entriesToCreate.push(applyPlacementToEntry_ACU({
                       comment: fullComment,
                       content: sqlInjectionTemplate,
@@ -438,7 +423,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                           marker: markerBase,
                       });
                       newGeneratedNames.push(...extraBlock.names);
-                      postCreateOrderFixPlan.push(...extraBlock.plans);
                       entriesToCreate.push(...extraBlock.entries);
                       nextOrder = extraBlock.nextOrder;
                   }
@@ -479,7 +463,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                   if (use3DepthWrapperGroup && hasWrapperBefore) {
                       const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-上`, { ...markerBase, role: 'wrapper_before' });
                       newGeneratedNames.push(wrapperName);
-                      postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                       const wrapperContent = [wrapperParts.before, headerMarkdown].filter(Boolean).join('\n\n').trim();
                       rowEntries.push(applyPlacementToEntry_ACU({
                           comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
@@ -487,7 +470,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                   } else if (!useWrapperEntries && mainHeaders.length > 0) {
                       const headerName = getImportEntryName(`${(config.entryName || tableName)}-表头`, { ...markerBase, role: 'header' });
                       newGeneratedNames.push(headerName);
-                      postCreateOrderFixPlan.push({ comment: headerName, order: orderCursor, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
                           comment: headerName, content: headerMarkdown, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
                       }, entryPlacement));
@@ -514,7 +496,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                       const finalContent = buildEntryContent(entryName, rowTableMarkdown, config.injectionTemplate, useWrapperEntries, null, true);
                       const fullComment = getImportEntryName(entryName, { ...markerBase, role: 'row', rowIndex: i + 1 });
                       newGeneratedNames.push(fullComment);
-                      postCreateOrderFixPlan.push({ comment: fullComment, order: dataOrder, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
                           comment: fullComment, content: finalContent, keys: keys, enabled: true,
                           type: entryType, prevent_recursion: config.preventRecursion !== false, order: dataOrder
@@ -524,7 +505,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                   if (use3DepthWrapperGroup && hasWrapperAfter) {
                       const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-下`, { ...markerBase, role: 'wrapper_after' });
                       newGeneratedNames.push(wrapperName);
-                      postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
                           comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
                       }, entryPlacement));
@@ -538,7 +518,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                           marker: markerBase,
                       });
                       newGeneratedNames.push(...extraBlock.names);
-                      postCreateOrderFixPlan.push(...extraBlock.plans);
                       rowEntries.push(...extraBlock.entries);
                       orderCursor = extraBlock.nextOrder;
                   }
@@ -571,14 +550,12 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                           const wrapperName = getImportEntryName(`${entryName}-包裹-上`, { ...markerBase, entryName, role: 'wrapper_before' });
                           const wrapperContent = [wrapperParts.before, tableHeader].filter(Boolean).join('\n\n').trim();
                           newGeneratedNames.push(wrapperName);
-                          postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: entryPlacement });
                           blockEntries.push(applyPlacementToEntry_ACU({
                               comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                           }, entryPlacement));
                       } else if (!useWrapperEntries && mainHeaders.length > 0) {
                           const headerName = getImportEntryName(`${entryName}-表头`, { ...markerBase, entryName, role: 'header' });
                           newGeneratedNames.push(headerName);
-                          postCreateOrderFixPlan.push({ comment: headerName, order: cursor, placement: entryPlacement });
                           blockEntries.push(applyPlacementToEntry_ACU({
                               comment: headerName, content: tableHeader, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                           }, entryPlacement));
@@ -588,7 +565,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                       const mainContent = buildEntryContent(entryName, mainBody, config.injectionTemplate, useWrapperBlock, '$1');
                       const fullComment = getImportEntryName(entryName, { ...markerBase, entryName, role: 'main' });
                       newGeneratedNames.push(fullComment);
-                      postCreateOrderFixPlan.push({ comment: fullComment, order: cursor, placement: entryPlacement });
                       blockEntries.push(applyPlacementToEntry_ACU({
                           comment: fullComment, content: mainContent, keys: keys, enabled: true,
                           type: entryType, prevent_recursion: config.preventRecursion !== false, order: cursor++
@@ -597,7 +573,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                       if (useWrapperBlock && hasWrapperAfter) {
                           const wrapperName = getImportEntryName(`${entryName}-包裹-下`, { ...markerBase, entryName, role: 'wrapper_after' });
                           newGeneratedNames.push(wrapperName);
-                          postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: entryPlacement });
                           blockEntries.push(applyPlacementToEntry_ACU({
                               comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                           }, entryPlacement));
@@ -610,7 +585,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                           marker: markerBase,
                       });
                       newGeneratedNames.push(...extraBlock.names);
-                      postCreateOrderFixPlan.push(...extraBlock.plans);
                       blockEntries.push(...extraBlock.entries);
                       cursor = extraBlock.nextOrder;
 
@@ -696,14 +670,12 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
                   const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-上`, 'wrapper_before');
                   newGeneratedNames.push(wrapperName);
                   const wrapperContent = [wrapperParts.before, allHeadersContent].filter(Boolean).join('\n\n').trim();
-                  postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: groupPlacement });
                   blockEntries.push(applyPlacementToEntry_ACU({
                       comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                   }, groupPlacement));
               } else if (!useWrapperEntries && allHeadersContent) {
                   const headerName = getMergedEntryComment_ACU(`${group.entryName}-表头`, 'header');
                   newGeneratedNames.push(headerName);
-                  postCreateOrderFixPlan.push({ comment: headerName, order: cursor, placement: groupPlacement });
                   blockEntries.push(applyPlacementToEntry_ACU({
                       comment: headerName, content: allHeadersContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                   }, groupPlacement));
@@ -712,7 +684,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
               const finalContent = buildEntryContent(group.entryName, combinedTableData, group.injectionTemplate, useWrapperEntries, '$1');
               const fullComment = getMergedEntryComment_ACU(group.entryName, 'main');
               newGeneratedNames.push(fullComment);
-              postCreateOrderFixPlan.push({ comment: fullComment, order: cursor, placement: groupPlacement });
               blockEntries.push(applyPlacementToEntry_ACU({
                   comment: fullComment, content: finalContent, keys: group.keywords, enabled: true,
                   type: group.entryType, prevent_recursion: group.preventRecursion, order: cursor++
@@ -721,7 +692,6 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
               if (useWrapperEntries && wrapperParts?.after) {
                   const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-下`, 'wrapper_after');
                   newGeneratedNames.push(wrapperName);
-                  postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: groupPlacement });
                   blockEntries.push(applyPlacementToEntry_ACU({
                       comment: wrapperName, content: wrapperParts.after, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                   }, groupPlacement));
@@ -735,50 +705,51 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
           const previousSourceRows = summaryIndexSourceRowsByScope_ACU.get(summaryIndexScope);
           const sourceRowsRemoved = !!previousSourceRows
               && [...previousSourceRows].some(rowId => !summaryIndexSourceRows.has(rowId));
-          const existingSummaryIndex = allEntries.find(entry => entry.comment === summaryIndexComment);
-          const protectSummaryIndex = !isImport && summaryVectorIndexModeEnabled && !!summaryIndexPlan
-              && existingSummaryIndex?.uid != null && !sourceRowsRemoved;
+          const existingByComment = new Map<string, Record<string, any>>();
+          for (const entry of managedEntries) {
+              if (!existingByComment.has(entry.comment)) existingByComment.set(entry.comment, entry);
+          }
+          const preservedGroupOrders = new Map<string, number>();
+          const groupOrderKey = (entry: Record<string, any>) => JSON.stringify([entry.position, entry.depth, entry.order]);
+          const creates: Record<string, any>[] = [];
+          const updates: Record<string, any>[] = [];
+          for (const entry of entriesToCreate) {
+              const existing = existingByComment.get(entry.comment);
+              const isCrossfireIndex = summaryVectorIndexModeEnabled && entry === summaryIndexPlan;
+              if (!existing || (isCrossfireIndex && sourceRowsRemoved)) {
+                  // 来源行真的删除时换掉交火条目，作废仍握有旧条目身份的写入。
+                  const formerOrder = existing?.order == null ? NaN : Number(existing.order);
+                  creates.push(Number.isFinite(formerOrder) ? { ...entry, order: formerOrder } : entry);
+                  continue;
+              }
+              existingByComment.delete(entry.comment);
+              uidsToDelete.delete(existing.uid);
+              const patch = buildCustomEntryPatch_ACU(existing, entry, isCrossfireIndex);
+              if (patch) updates.push(patch);
+              if (existing.order != null && Number.isFinite(Number(existing.order))) {
+                  preservedGroupOrders.set(groupOrderKey(entry), Number(existing.order));
+              }
+          }
 
-          if (protectSummaryIndex) {
-              uidsToDelete = uidsToDelete.filter(uid => uid !== existingSummaryIndex.uid);
-              entriesToCreate.splice(entriesToCreate.indexOf(summaryIndexPlan!), 1);
-          }
-          if (uidsToDelete.length > 0) {
-                  await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-              logDebug_ACU(`Deleted ${uidsToDelete.length} custom export entries (Legacy + Known).`);
-          }
-          if (protectSummaryIndex) {
-              // 只同步配置属性，不回写旧正文，避免覆盖交火在读取后产生的新结果。
-              const { content: _content, ...attributes } = summaryIndexPlan!;
-              await setLorebookEntries_ACU(primaryLorebookName, [{ ...attributes, uid: existingSummaryIndex.uid }]);
-              logDebug_ACU('[CustomExport] 交火独占纪要索引正文，保留现有条目，仅同步配置属性。');
-          } else if (!isImport && sourceRowsRemoved && summaryIndexPlan) {
-              logDebug_ACU('[CustomExport] 纪要来源行已删除或回溯，清理旧索引并按剩余数据创建。');
-          }
-
-          if (entriesToCreate.length > 0) {
-                  await createLorebookEntries_ACU(primaryLorebookName, entriesToCreate);
-              logDebug_ACU(`Successfully created ${entriesToCreate.length} new custom export entries.`);
-              // [兜底] 创建完成后强制回写 order（通过 comment 找 uid）
-              if (postCreateOrderFixPlan.length > 0) {
-                  try {
-                      const latest = await getLorebookEntries_ACU(primaryLorebookName);
-                      const byComment = new Map();
-                      latest.forEach((e: any) => { if (e?.comment) byComment.set(e.comment, e); });
-                      const updates: Record<string, any>[] = [];
-                      postCreateOrderFixPlan.forEach((p) => {
-                          const e = byComment.get(p.comment);
-                          if (e?.uid != null && Number.isFinite(p.order)) {
-                              const fixed = applyPlacementToEntry_ACU({ uid: e.uid, order: p.order }, p.placement || DEFAULT_ENTRY_PLACEMENT_ACU);
-                              updates.push(fixed);
-                          }
-                      });
-                      if (updates.length > 0) {
-                          await setLorebookEntries_ACU(primaryLorebookName, updates);
-                      }
-                  } catch (e) {
-                      logWarn_ACU('[CustomExportOrderFix] Failed to enforce grouped orders for split exports:', e);
-                  }
+          if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
+          if (updates.length > 0) await setLorebookEntries_ACU(primaryLorebookName, updates);
+          if (creates.length > 0) {
+              for (const entry of creates) {
+                  entry.order = preservedGroupOrders.get(groupOrderKey(entry)) ?? entry.order;
+              }
+              await createLorebookEntries_ACU(primaryLorebookName, creates);
+              try {
+                  const latest = await getLorebookEntries_ACU(primaryLorebookName);
+                  const previousUids = new Set(allEntries.map(entry => entry?.uid));
+                  const createdByComment = new Map(latest.filter(entry => !previousUids.has(entry?.uid)).map(entry => [entry?.comment, entry]));
+                  const orderFixes = creates.flatMap(desired => {
+                      const existing = createdByComment.get(desired.comment);
+                      return existing?.uid != null && Number(existing.order) !== desired.order
+                          ? [{ uid: existing.uid, order: desired.order }] : [];
+                  });
+                  if (orderFixes.length > 0) await setLorebookEntries_ACU(primaryLorebookName, orderFixes);
+              } catch (error) {
+                  logWarn_ACU('[CustomExportOrderFix] Failed to enforce new entry orders:', error);
               }
           }
           
@@ -791,10 +762,7 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
               summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
               latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
           }
-          settings_ACU.knownCustomEntryNames = [...knownNames, ...newGeneratedNames];
-          settings_ACU.knownCustomEntryNames = [...new Set(settings_ACU.knownCustomEntryNames)];
-          saveSettings_ACU();
-          logDebug_ACU(`Updated knownCustomEntryNames. Count: ${settings_ACU.knownCustomEntryNames.length}`);
+          saveKnownCustomEntryNames_ACU([...new Set([...otherScopeNames, ...newGeneratedNames])]);
           }
 
       } catch (error) {

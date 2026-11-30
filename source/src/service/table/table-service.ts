@@ -22,6 +22,7 @@ import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-stra
 import { persistTableMutationLogV2_ACU, type ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
 import { migrateLegacyStorageToV2OnLoad_ACU } from './storage-v2-migration';
 import { COLD_REPLAY_YIELD_BUDGET_MS_ACU } from './storage-frame-v2-replay';
+import type { ManualRefillSession_ACU } from './manual-refill-session';
 import type { ManualRefillProgressV2_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
 import type { TableWriteTransactionContext_ACU } from './table-write-transaction';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
@@ -52,6 +53,7 @@ export interface TableChatPersistOptions_ACU {
   forceCheckpoint?: boolean;
   checkpointReason?: TableCheckpointV2_ACU['reason'];
   manualRefillProgress?: ManualRefillProgressV2_ACU;
+  manualRefillSession?: ManualRefillSession_ACU;
   /** 导入恢复声明的数据覆盖楼层；透传到 V2 persist，随 full checkpoint 固化。 */
   restoreUpToAiFloor?: number;
   /** 在本次 V2 entry 写入前替换指定 bucket 的历史增量。 */
@@ -146,6 +148,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(
     forceCheckpoint,
     checkpointReason,
     manualRefillProgress,
+    manualRefillSession,
     restoreUpToAiFloor,
     replaceExistingIncremental,
     assumeCommitLock,
@@ -244,6 +247,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(
         forceCheckpoint: forceCheckpoint === true || strategy.mode === 'empty',
         checkpointReason: checkpointReason || (strategy.mode === 'empty' ? 'init' : undefined),
         manualRefillProgress,
+        ...(manualRefillSession ? { manualRefillSession } : {}),
         restoreUpToAiFloor,
         replaceExistingIncremental,
         isolationKey: currentIsolationKey,
