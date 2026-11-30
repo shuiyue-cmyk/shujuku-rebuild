@@ -15,7 +15,7 @@ import { getStorageProvider, getStorageRuntimeHealth_ACU, isStorageRuntimeReadyF
 import { currentJsonTableData_ACU } from '../state-manager';
 import { getGlobalNameMapperStatus_ACU, getNameMapper } from './name-mapper';
 import { isSqliteMode } from '../../table/storage-mode';
-import { logDebug_ACU, logWarn_ACU, logError_ACU } from '../../../shared/utils';
+import { logDebug_ACU, logWarn_ACU } from '../../../shared/utils';
 import { resolveReadQuerySql_ACU } from '../../../shared/sql-read-resolver';
 import { resolveCurrentRuntimeReadSql_ACU } from '../read-query-resolver';
 import { validateReadOnlySql_ACU } from './read-only-sql-validation';

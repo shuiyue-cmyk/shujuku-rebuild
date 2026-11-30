@@ -157,6 +157,7 @@ export class ContinuationHostGenerationBridge_ACU {
       instructionFingerprint: hostMessageFingerprint_ACU({ is_user: true, mes: prepared.instruction.instruction }),
       boundaryFingerprint: hostBoundaryFingerprint_ACU(Array.isArray(chat) ? chat : []),
     };
+    // 等保存完成才触发宿主发送，确保重启后仍能识别已发出回合。保存期间聊天边界变化时暂停发送。
     await runtime.recordHostTurn({ identity: prepared.identity, capture });
     if (!isHostSendBoundaryIntact_ACU(runtime.getChat(), capture)) {
       try { await runtime.pauseForHostResultFailure(prepared.identity); } catch { /* state already changed */ }

@@ -140,12 +140,13 @@ export function useTablePresetManagement() {
     options: { source: string; updateGlobal: boolean; persistChatScope: boolean },
   ): Promise<any> {
     return applyTemplateWithDestructiveConfirm_ACU(
-      destructiveChangeConfirmed => applyTemplatePresetToCurrent_ACU(presetName, {
+      (destructiveChangeConfirmed, destructiveConfirmation) => applyTemplatePresetToCurrent_ACU(presetName, {
         source: options.source,
         updateGlobal: options.updateGlobal,
         save: true,
         persistChatScope: options.persistChatScope,
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal: templateOperationController.signal,
       }),
       {

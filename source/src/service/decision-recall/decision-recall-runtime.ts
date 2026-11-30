@@ -9,6 +9,7 @@
 import { settings_ACU } from '../runtime/state-manager';
 import { readErrorMessage_ACU, runWithDeadline_ACU } from '../optimization/decision-gate';
 import { abortableDelay } from '../../shared/abortable-delay';
+import { runWithAbortSignal_ACU } from '../../shared/abort-signal';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
 import {
@@ -165,8 +166,17 @@ export async function runDecisionRecall_ACU(
 
   // 确定要打分才读世界书；绿灯条目的关键词按发给决策模型的前文与本轮输入触发
   const aiFloors = collectDecisionRecallAiFloors_ACU(sources.loadChat(), settings.contextAiFloors);
-  const worldbook = String(await sources.loadWorldbookContent([...aiFloors, options.userInput].join('\n')) || '').trim();
+  let worldbookContent: string;
+  try {
+    const scanText = [...aiFloors, options.userInput].join('\n');
+    // 宿主的世界书读取可能一直等待。终止只结束本轮的等待，迟到结果由本轮丢弃。
+    worldbookContent = await runWithAbortSignal_ACU(signal, () => sources.loadWorldbookContent(scanText));
+  } catch (error) {
+    if (isAborted()) return { status: 'aborted' };
+    throw error;
+  }
   if (isAborted()) return { status: 'aborted' };
+  const worldbook = String(worldbookContent || '').trim();
   const state = buildDecisionRecallState_ACU({ aiFloors, userInput: options.userInput, worldbook });
   const groups = chunkDecisionRecallRows_ACU(plan.pool, settings.batchSize);
   const fetchImpl = deps.fetch ?? globalThis.fetch;

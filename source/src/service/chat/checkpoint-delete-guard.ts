@@ -48,7 +48,7 @@ import {
 } from './material-checkpoint-sync';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
-import { deepClone_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+import { deepClone_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import type {
     SummaryVectorIndexMirrorCheckpointV2_ACU,
     TableCheckpointScheduleSummaryV2_ACU,
@@ -264,11 +264,7 @@ export function captureCheckpointVaultForCurrentChat_ACU(chatArg?: any[]): void 
     vault_ACU = { chatKey, entriesByIsolationKey, materialEntries, knownMessages, originalMessagePositions };
 }
 
-/**
- * MESSAGE_DELETED 当刻同步调用：把此刻在场的楼层并入「删楼前就在」的集合。
- * TT 的重新生成先 await 删楼事件派发完、再开始生成（流式新回复随后才 push），
- * 所以必须在事件回调的同步段里调用，不能放进防抖调度。
- */
+// 记录删楼当刻仍在的消息。之后可能已有新回复，重挂检查点时须排除这些后来追加的楼层。
 export function noteMessagesPresentAtDeletion_ACU(): void {
     if (!vault_ACU || vault_ACU.chatKey !== String(currentChatFileIdentifier_ACU || '')) return;
     const chat = getChatArray_ACU();

@@ -75,12 +75,7 @@ export class SqliteRuntimeUnavailableError_ACU extends Error {
   }
 }
 
-/**
- * 模块级 sql.js 运行时单例（移植上游 a43d0569）。
- * 每次回放都会 new SqliteEngine()；运行时若挂在实例上，每个实例都要重新解码内联 wasm base64
- * 并重新走 initSqlJs。运行时本身无状态（Database 才有状态），因此全进程共享一份：
- * 成功后永久复用；失败时清空 Promise，下次调用可重试（不把失败的 Promise 永久缓存）。
- */
+// 数据库实例隔离存放数据，SQLite 运行时可以共用，避免每次回放都解码和初始化引擎。
 let sharedSqlJsRuntime_ACU: SqlJsStatic | null = null;
 let sharedSqlJsInitPromise_ACU: Promise<SqlJsStatic> | null = null;
 

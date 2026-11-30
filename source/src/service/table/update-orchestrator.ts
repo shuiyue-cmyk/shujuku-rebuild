@@ -47,7 +47,6 @@ import {
   planTableFillBoundaryStaging_ACU,
   publishVerifiedBoundaryHead_ACU,
   readOriginalFullFrameFingerprint_ACU,
-  splitMessageIndicesAtBoundary_ACU,
   splitMessageIndicesAtSchemaBoundaries_ACU,
   type BoundarySegment_ACU,
   type TableFillBoundaryDiagnosticCode_ACU,
@@ -610,6 +609,7 @@ async function captureFillExecutionScope_ACU(
     const chatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
     const isolationKey = getCurrentIsolationKey_ACU();
     const liveChat = getChatArray_ACU() || [];
+    // 提示词和写回目标须在同一次读取中冻结。等待期间滑动回复后，重新取目标会把旧输入的结果写到新楼。
     const promptMessages = capturePromptMessageSnapshot_ACU(liveChat);
     // 与 promptMessages 同一时刻（下面的 await 之前）冻结：否则等待期间滑动，基线会变成新回复
     const targetGuard = captureTableFillTargetGuard_ACU(liveChat, () => getChatArray_ACU() || []);
@@ -945,9 +945,6 @@ function buildFlightModeHiddenRowsBeforePersist_ACU(
 }
 
 
-function hasSheetContentRows_ACU(sheet: any): boolean {
-    return Array.isArray(sheet?.content) && sheet.content.length > 1;
-}
 
 
 function buildSqlSheetBatchOperationsFromText_ACU(
@@ -5241,16 +5238,6 @@ async function ensureManualRefillAnchorHealth_ACU(
     return { blockedError: null, healed: true };
 }
 
-/**
- * 手动更新编排（纯业务逻辑）
- * 从 handleManualUpdate_ACU 提取。不驱动 UI，只返回结果。
- * presentation 层负责：收集 manualSelection、设置 manualExtraHint、刷新 UI、显示 toast、弹出确认框。
- *
- * @param targetKeys 手动选择的目标表格键列表
- * @param refreshData 数据刷新回调
- * @param options 可选参数：
- *   - clearBeforeUpdate: 兼容旧调用名；启用事务式手动重填。普通可回放路径按 bucket 原子替换历史增量；仅跨 checkpoint 特例会预清理并等待最终 snapshot。
- */
 let manualUpdateInFlight_ACU = false;
 
 export async function orchestrateManualUpdate_ACU(

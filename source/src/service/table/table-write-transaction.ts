@@ -442,6 +442,7 @@ export async function runTableWriteTransaction_ACU<T>(
   const revisionImpact: TableWriteRevisionImpact_ACU = options.revisionImpact === 'derived_metadata' ? 'derived_metadata' : 'source_table';
   const maintenanceMode = options.maintenanceMode || 'shared';
   const releases = await acquireTransactionLocks_ACU({ chatKey, isolationKey, writeSet, maintenanceMode });
+  // 删除或恢复可能在等锁期间遇到切聊，拿到锁后才复核操作归属。
   if (options.guardChatSwitch) {
     const currentChatKey = normalizeScopePart_ACU(currentChatFileIdentifier_ACU, 'current-chat');
     if (currentChatKey !== chatKey) {
@@ -513,10 +514,12 @@ export async function runTableWriteTransaction_ACU<T>(
         }
       },
       runCommit: async <R>(commitTask: () => Promise<R> | R, revisionWriteSet?: TableWriteConflictUnitV2_ACU[] | ((result: R) => TableWriteConflictUnitV2_ACU[] | undefined)): Promise<R> => {
+        // 不同表可并行准备，最终都写进同一份聊天存档，因此提交按聊天和隔离域串行。
         const releaseCommit = await acquireWrite_ACU(buildTableCommitScopeKey_ACU({ chatKey, isolationKey }));
         try {
           const result = await commitTask();
           const resolvedRevisionWriteSet = typeof revisionWriteSet === 'function' ? revisionWriteSet(result) : revisionWriteSet;
+          // 向量镜像等派生元数据写入不应使来源表的填表基线失效。
           if (revisionImpact === 'source_table') {
             bumpRuntimeRevision_ACU(runtimeScopeKey, normalizeRevisionBumpWriteSet_ACU(resolvedRevisionWriteSet, writeSet));
           }

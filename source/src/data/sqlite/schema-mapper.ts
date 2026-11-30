@@ -39,7 +39,6 @@ import {
   matchesDDLColumnHeader_ACU,
   parseDDLColumnInfos_ACU,
   parseDDLTableName,
-  parseDDLColumnNames,
   rebindCreateTableName_ACU,
   validateDDLTextAgainstHeaders_ACU,
 } from '../../shared/ddl-utils';

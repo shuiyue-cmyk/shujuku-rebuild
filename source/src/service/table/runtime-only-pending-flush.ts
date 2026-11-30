@@ -191,6 +191,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     skipRuntimeOnlyPendingFlush: true,
     applyMutatesRuntime: false,
   }, async () => {
+    // 等锁期间表格或目标楼层都可能变化。写入与待落盘登记的清理以持锁后的快照为准。
     let freshData: TableDataObject_ACU | null;
     try {
       freshData = await readRuntimeSnapshot_ACU();

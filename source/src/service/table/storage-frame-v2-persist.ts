@@ -209,11 +209,7 @@ export interface CommitCurrentFloorTemplateScopeOnlyOptions_ACU {
   pristineOverride?: boolean;
 }
 
-/**
- * 模板提交期间宿主可能切换聊天（宿主复用同一个 chat 数组，旧引用会指向新聊天的楼层）。
- * 只需在「事务开始」与「每次 await 之后、写入聊天或聊天级配置之前」各核对一次；
- * 两次核对之间全是同步计算时不必重复。
- */
+// 宿主可能原地更换聊天数组中的消息，提交前还要复核聊天身份和首条消息。
 function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown; signal?: AbortSignal }): void {
   if (options.signal?.aborted) throw new Error('模板提交已取消。');
   const activeChat = getChatArray_ACU();
@@ -226,10 +222,7 @@ function assertTemplateCommitChatContext_ACU(expectedChat: unknown[], options: {
   }
 }
 
-/**
- * 回滚前判断：失败时是否仍在原聊天。已切到别的聊天时，旧聊天的改动只在内存里、盘上没动，
- * 聊天级配置的写入口按「当前聊天」落位——此时回写会把旧聊天的模板配置写进新聊天，必须跳过。
- */
+// 聊天级配置总是写给当前聊天。切换后须跳过原聊天配置的回滚写入。
 function templateCommitChatStillCurrent_ACU(expectedChat: unknown[], options: { expectedChatIdentity?: string; expectedFirstMessage?: unknown }): boolean {
   try {
     assertTemplateCommitChatContext_ACU(expectedChat, { expectedChatIdentity: options.expectedChatIdentity, expectedFirstMessage: options.expectedFirstMessage });
@@ -313,10 +306,6 @@ function countOperationUnits_ACU(operations: unknown[]): number {
   }, 0);
 }
 
-function normalizePositiveIntegerSetting_ACU(value: unknown, fallback: number): number {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 1 ? Math.floor(num) : fallback;
-}
 
 export function resolveCheckpointGenerationConfig_ACU(): TableCheckpointGenerationConfig_ACU {
   // 单一保留边界 checkpoint 策略下，运行期 full checkpoint 不再由用户阈值触发。
@@ -732,6 +721,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   ));
   if (!hasLaterFrame) return null;
   try {
+    // 改写早期快照后，后续增量仍会引用原有行身份。保存前也要验证后缀能严格回放。
     const suffixReplay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
       updateRuntimeState: false,
       compatibilityMode: 'disabled',

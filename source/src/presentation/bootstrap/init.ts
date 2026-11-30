@@ -173,14 +173,7 @@ import {
   isSamePlotRuntimeScope_ACU,
 } from '../../service/runtime/plot-runtime/plot-runtime-scope';
 
-// ═══ [H2/M4] 启动期重建链互斥守卫 ═══
-// 背景：启动时可能存在两条并发的重建链——chatId 可用路径的 setTimeout(initWithChatId, 1000)
-// 与 CHAT_CHANGED 的 1200ms 延迟链，二者执行同一套 loadAllChatMessages / merged refresh /
-// snapshot hydrate；同名聊天连续两次 CHAT_CHANGED 也会排出两个定时器并发执行，产生竞态。
-// 机制（参照 chat-mutation-scheduler.ts 的 generation+running 范式）：
-// - 排程延迟链时递增 initChainGeneration_ACU 并捕获当次代次号；
-// - 回调触发时先比对代次号（不等 ⇒ 已被更晚排程的链取代，放弃），再抢 running 标志
-//   （被占 ⇒ 登记待跑代次；运行中的链结束时若登记代次仍是最新，则补跑最新登记一次）。
+// 启动和切聊共用一条重建链。运行期间来了新请求时只补跑最新一轮，避免旧结果覆盖新聊天。
 let initChainGeneration_ACU = 0;
 let initChainRunning_ACU = false;
 // running 被占时到达的轮次登记在此：运行中的链结束后，若代次仍是最新则补跑一次（只补一次）。
@@ -356,10 +349,7 @@ function installSendIntentCaptureHooks_ACU() {
     doc.addEventListener('keydown', (event: KeyboardEvent) => {
       try {
         if (!isWithin(event, '#send_textarea')) return;
-        // 输入法上屏的回车不是「发送」：TT 2.3.0 已在宿主侧修掉 WebKit 的事件倒序（PR #208），
-        // 但本钩子是我们自己的监听器，仍会把上屏回车记成一次发送意图，而该意图是自动填表/剧情的
-        // 真实门控（isRecentUserSendIntent_ACU 被 init.ts 与 state-manager.ts 消费）⇒ 必须自行过滤。
-        // keyCode 229 是「IME 处理中」的历史判据，旧 WebKit/Safari 不填 isComposing。
+        // 旧版 WebKit 的输入法上屏事件可能只提供 229，仍须排除在发送动作之外。
         if (event.isComposing || event.keyCode === 229) return;
         const key = event.key || event.code;
         if ((key === 'Enter' || key === 'NumpadEnter') && !event.shiftKey) {
@@ -391,15 +381,8 @@ function shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier: string, sc
     return true;
   }
   if (scheduledEpoch !== undefined) {
-    // epoch 读取包 try/catch：单测 mock 未提供该导出时 vitest 对其求值（连 typeof）都会抛错，
-    // 此时降级为仅比对聊天身份；生产环境该 getter 恒为同步数值返回，不会进 catch。
-    let currentEpoch_ACU: number | undefined;
-    try {
-      currentEpoch_ACU = getRuntimeLifecycleEpoch_ACU();
-    } catch {
-      currentEpoch_ACU = undefined;
-    }
-    if (currentEpoch_ACU !== undefined && currentEpoch_ACU !== scheduledEpoch) {
+    const currentEpoch = readRuntimeLifecycleEpoch_ACU();
+    if (currentEpoch !== undefined && currentEpoch !== scheduledEpoch) {
       logDebug_ACU(`ACU: Skip delayed chat rebuild mid-run at ${stage} because storage lifecycle epoch changed (chat switch/dispose during rebuild).`);
       return true;
     }
@@ -407,22 +390,59 @@ function shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier: string, sc
   return false;
 }
 
-/**
- * CHAT_CHANGED 的延迟重建顺序：
- * 持久化消息读取 → 模板应用 → merged refresh → SQLite snapshot hydrate → 向量索引预热/队列恢复。
- * 整体包一层 try/catch：缓存已清后的任何 await 抛错都记录并尽力轻量恢复，不产生未处理 rejection。
- */
+function readRuntimeLifecycleEpoch_ACU(): number | undefined {
+  try {
+    return getRuntimeLifecycleEpoch_ACU();
+  } catch {
+    return undefined;
+  }
+}
+
+async function hydrateRefreshedStorage_ACU(
+  refreshResult: Awaited<ReturnType<typeof refreshMergedDataAndNotifyWithUI_ACU>>,
+  stage: 'CHAT_CHANGED' | 'initWithChatId',
+): Promise<void> {
+  const logPrefix = `[SQLite] ${stage}`;
+  const envelope = refreshResult && !refreshResult.degraded && refreshResult.mergedData
+    ? createCanonicalSnapshotEnvelope_ACU({
+        data: refreshResult.mergedData,
+        chatIdentity: String(currentChatFileIdentifier_ACU || ''),
+        isolationKey: getCurrentIsolationKey_ACU(),
+        storageMode: 'sqlite',
+        lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
+        source: 'merged_refresh',
+      })
+    : null;
+  let reloadError = stage === 'CHAT_CHANGED' ? '数据库重建失败' : '数据库初始化失败';
+  if (envelope) {
+    logDebug_ACU(`${logPrefix}: 用 canonical snapshot hydrate 内存数据库...`);
+    const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
+    if (hydrated.ok) {
+      logDebug_ACU(`${logPrefix}: snapshot hydrate 完成`);
+      return;
+    }
+    if (hydrated.failureCode !== 'stale_load_discarded') {
+      logError_ACU(`${logPrefix}: snapshot hydrate 失败: ${hydrated.failureCode || 'unknown'}${hydrated.error ? `: ${hydrated.error}` : ''}`);
+      return;
+    }
+    const detail = stage === 'CHAT_CHANGED' ? `（${hydrated.failureCode}）` : '';
+    logDebug_ACU(`${logPrefix}: snapshot 身份漂移${detail}，回退冷 reload。`);
+    reloadError = '冷 reload 失败';
+  } else {
+    logDebug_ACU(`${logPrefix}: merged refresh 未产出可用 canonical（degraded/空数据），回退冷 reload。`);
+  }
+  try {
+    await reloadStorageProvider();
+  } catch (error) {
+    logError_ACU(`${logPrefix}: ${reloadError}:`, error);
+  }
+}
+
 async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<void> {
   try {
     lastDelayedRebuildRefreshOk_ACU = false;
     const scheduledChatIdentifier_ACU = cleanChatName_ACU(chatFileName);
-    // epoch 读取包 try/catch：单测 mock 未提供该导出（vitest 对其求值即抛错），降级为仅比对聊天身份
-    let scheduledLifecycleEpoch_ACU: number | undefined;
-    try {
-      scheduledLifecycleEpoch_ACU = getRuntimeLifecycleEpoch_ACU();
-    } catch {
-      scheduledLifecycleEpoch_ACU = undefined;
-    }
+    const scheduledLifecycleEpoch_ACU = readRuntimeLifecycleEpoch_ACU();
 
     if (scheduledChatIdentifier_ACU && currentChatFileIdentifier_ACU !== scheduledChatIdentifier_ACU) {
       logDebug_ACU(`ACU: Skip delayed chat refresh because active chat already changed to "${currentChatFileIdentifier_ACU || '未知'}".`);
@@ -448,49 +468,10 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
     const refreshResult = await refreshMergedDataAndNotifyWithUI_ACU();
     lastDelayedRebuildRefreshOk_ACU = true; // 本轮合并刷新已成功
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'merged refresh 后')) return;
-    if (isSqliteMode()) {
-      const envelope = refreshResult
-        && !refreshResult.degraded
-        && refreshResult.mergedData
-        ? createCanonicalSnapshotEnvelope_ACU({
-            data: refreshResult.mergedData,
-            chatIdentity: String(currentChatFileIdentifier_ACU || ''),
-            isolationKey: getCurrentIsolationKey_ACU(),
-            storageMode: 'sqlite',
-            lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
-            source: 'merged_refresh',
-          })
-        : null;
-      if (envelope) {
-        logDebug_ACU('[SQLite] CHAT_CHANGED: 用 canonical snapshot hydrate 内存数据库...');
-        const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
-        if (hydrated.ok) {
-          logDebug_ACU('[SQLite] CHAT_CHANGED: snapshot hydrate 完成');
-        } else if (hydrated.failureCode === 'stale_load_discarded') {
-          logDebug_ACU(`[SQLite] CHAT_CHANGED: snapshot 身份漂移（${hydrated.failureCode}），回退冷 reload。`);
-          try {
-            await reloadStorageProvider();
-          } catch (e: any) {
-            logError_ACU('[SQLite] CHAT_CHANGED: 冷 reload 失败:', e);
-          }
-        } else {
-          // provider_fallback（SQLite hydrate 失败已自动回退 native）或
-          // provider_load_failed：保持 hydrate 返回的 fallback 状态机。
-          logError_ACU(`[SQLite] CHAT_CHANGED: snapshot hydrate 失败: ${hydrated.failureCode || 'unknown'}${hydrated.error ? `: ${hydrated.error}` : ''}`);
-        }
-      } else {
-        logDebug_ACU('[SQLite] CHAT_CHANGED: merged refresh 未产出可用 canonical（degraded/空数据），回退冷 reload。');
-        try {
-          await reloadStorageProvider();
-        } catch (e: any) {
-          logError_ACU('[SQLite] CHAT_CHANGED: 数据库重建失败:', e);
-        }
-      }
-    }
+    if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'CHAT_CHANGED');
 
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'snapshot hydrate 后')) return;
-    // [交火向量索引] 聊天数据刷新完成后，预热当前聊天对应的外置分片缓存。
-    // 注意：必须放在 refreshMergedDataAndNotifyWithUI_ACU 之后，否则可能读取到旧聊天的 manifest。
+    // 向量缓存依赖前一步读出的聊天索引引用，提前预热可能读到上一聊天的索引。
     const vectorCacheResult = await preloadSummaryVectorIndexCacheForCurrentChat_ACU();
     logDebug_ACU(`[交火向量索引] CHAT_CHANGED 缓存预热结果：success=${vectorCacheResult.success}, skipped=${vectorCacheResult.skipped === true}, reason=${vectorCacheResult.reason || 'none'}, chunks=${vectorCacheResult.chunkCount}, indexId=${vectorCacheResult.indexId || 'none'}`);
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, '向量缓存预热后')) return;
@@ -712,13 +693,7 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
     logError_ACU(`[ManualCatchUpBridge] 启动恢复残留 provisional bridge 失败：${(bridgeGate as { ok: false; error: string }).error}`);
   }
   if (abortedMidRun('provisional bridge 恢复后')) return;
-  // epoch 在 refresh 前捕获：bridge 恢复可能合法地重建 provider；refresh 之后再有 dispose 即视为切聊。
-  let scheduledLifecycleEpoch_ACU: number | undefined;
-  try {
-      scheduledLifecycleEpoch_ACU = getRuntimeLifecycleEpoch_ACU();
-  } catch {
-      scheduledLifecycleEpoch_ACU = undefined;
-  }
+  const scheduledLifecycleEpoch_ACU = readRuntimeLifecycleEpoch_ACU();
 
   // 阶段 D：启动补偿同样收敛为“一轮 merged refresh → snapshot hydrate”。
   // 老卡（有聊天历史）从聊天记录合并数据建表；新卡（无数据）由 refresh
@@ -737,43 +712,7 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
   // 初始加载完成后做休眠完整性自检（只读，发现孤儿即警告）。
   runDormantIntegrityAuditQuietly_ACU('initWithChatId');
 
-  if (isSqliteMode()) {
-      const envelope = refreshResult
-          && !refreshResult.degraded
-          && refreshResult.mergedData
-          ? createCanonicalSnapshotEnvelope_ACU({
-              data: refreshResult.mergedData,
-              chatIdentity: String(currentChatFileIdentifier_ACU || ''),
-              isolationKey: getCurrentIsolationKey_ACU(),
-              storageMode: 'sqlite',
-              lifecycleEpoch: getRuntimeLifecycleEpoch_ACU(),
-              source: 'merged_refresh',
-          })
-          : null;
-      if (envelope) {
-          logDebug_ACU('[SQLite] initWithChatId: 用 canonical snapshot hydrate 内存数据库...');
-          const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
-          if (hydrated.ok) {
-              logDebug_ACU('[SQLite] initWithChatId: snapshot hydrate 完成');
-          } else if (hydrated.failureCode === 'stale_load_discarded') {
-              logDebug_ACU('[SQLite] initWithChatId: snapshot 身份漂移，回退冷 reload。');
-              try {
-                  await reloadStorageProvider();
-              } catch (e: any) {
-                  logError_ACU('[SQLite] initWithChatId: 冷 reload 失败:', e);
-              }
-          } else {
-              logError_ACU(`[SQLite] initWithChatId: snapshot hydrate 失败: ${hydrated.failureCode || 'unknown'}${hydrated.error ? `: ${hydrated.error}` : ''}`);
-          }
-      } else {
-          logDebug_ACU('[SQLite] initWithChatId: merged refresh 未产出可用 canonical（degraded/空数据），回退冷 reload。');
-          try {
-              await reloadStorageProvider();
-          } catch (e: any) {
-              logError_ACU('[SQLite] initWithChatId: 数据库初始化失败:', e);
-          }
-      }
-  }
+  if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'initWithChatId');
 }
 
 export   function mainInitialize_ACU() {
@@ -1352,6 +1291,7 @@ export   function mainInitialize_ACU() {
                     // 上游 #56：重新生成删掉旧回复后，宿主等本回调返回才读世界书组装正文请求；
                     // 防抖要 1.2s 后才回滚，新请求会带着被替换回复的表格结果 ⇒ 这一次当场跑完再放行。
                     if (evName === 'MESSAGE_DELETED' && regenerateAwaitingDeletion_ACU) {
+                        // 宿主等删楼回调返回后才重新生成，需要在此之前撤回旧回复的表格与世界书数据。
                         regenerateAwaitingDeletion_ACU = false;
                         const startedAt = Date.now();
                         await flushChatMutationRefreshNow_ACU();

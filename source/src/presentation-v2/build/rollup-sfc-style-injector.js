@@ -11,6 +11,7 @@
  * 见 sfc-style-runtime.ts 处理实际 DOM 注入与 host document 迁移。
  */
 import path from 'path';
+import { transform } from 'esbuild';
 
 const STYLE_QUERY_REGEX = /\?vue&type=style/;
 
@@ -37,9 +38,10 @@ export default function sfcStyleInjector(options = {}) {
     ?? path.resolve(process.cwd(), 'src/presentation-v2/build/sfc-style-runtime.ts');
   return {
     name: 'acu-sfc-style-injector',
-    transform(code, id) {
+    async transform(code, id) {
       if (!STYLE_QUERY_REGEX.test(id)) return null;
-      const cssLiteral = JSON.stringify(code);
+      const compact = await transform(code, { loader: 'css', minifyWhitespace: true, charset: 'utf8', legalComments: 'inline' });
+      const cssLiteral = JSON.stringify(compact.warnings.length ? code : compact.code);
       const keyLiteral = JSON.stringify(toStableKey(id));
       const importPath = JSON.stringify(runtimeImport);
       return {

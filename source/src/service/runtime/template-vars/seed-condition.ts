@@ -128,22 +128,22 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
       
     } else if (actualCondition.startsWith('random:')) {
       const randomExpr = actualCondition.slice(7).trim();
-      let result = evaluateRandomExpression_ACU(randomExpr);
+      let result = evaluateNumericCondition_ACU(randomExpr, 'random');
       return isNegated ? !result : result;
       
     } else if (actualCondition.startsWith('calc:')) {
       const calcExpr = actualCondition.slice(5).trim();
-      let result = evaluateCalcCondition_ACU(calcExpr);
+      let result = evaluateNumericCondition_ACU(calcExpr, 'calc');
       return isNegated ? !result : result;
       
     } else if (actualCondition.startsWith('max:')) {
       const maxExpr = actualCondition.slice(4).trim();
-      let result = evaluateMaxCondition_ACU(maxExpr);
+      let result = evaluateNumericCondition_ACU(maxExpr, 'max');
       return isNegated ? !result : result;
       
     } else if (actualCondition.startsWith('min:')) {
       const minExpr = actualCondition.slice(4).trim();
-      let result = evaluateMinCondition_ACU(minExpr);
+      let result = evaluateNumericCondition_ACU(minExpr, 'min');
       return isNegated ? !result : result;
       
     } else if (actualCondition.startsWith('db:')) {
@@ -169,188 +169,63 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     }
   }
 
-  /** 解析计算变量条件表达式 */
-  function evaluateCalcCondition_ACU(expression: string) {
-    if (!expression || typeof expression !== 'string') return false;
-    
-    const expr = normalizeOperators_ACU(expression).trim();
-    if (!expr) return false;
-    
-    const operators = ['>=', '<=', '!=', '==', '>', '<'];
-    
-    let matchedOperator = null;
-    let varRef = '';
-    let compareVal = '';
-    
-    for (const op of operators) {
-      const opIndex = expr.indexOf(op);
-      if (opIndex !== -1) {
-        varRef = expr.substring(0, opIndex).trim();
-        compareVal = expr.substring(opIndex + op.length).trim();
-        matchedOperator = op;
-        break;
+  // 已保存的模板依赖这个运算符优先顺序。按符号在表达式中的位置选择会改变旧表达式的求值。
+  const COMPARISON_OPERATORS = ['>=', '<=', '!=', '==', '>', '<'] as const;
+
+  function splitComparison_ACU(expression: string) {
+    for (const operator of COMPARISON_OPERATORS) {
+      const index = expression.indexOf(operator);
+      if (index !== -1) {
+        return {
+          operator,
+          reference: expression.slice(0, index).trim(),
+          expected: expression.slice(index + operator.length).trim(),
+        };
       }
     }
-    
-    if (!matchedOperator) {
-      logWarn_ACU('[条件模板] evaluateCalcCondition_ACU: 未找到有效的比较运算符, expression=', expression);
-      return false;
-    }
-    
-    const calcValue = getCalcVariable_ACU(varRef);
-    if (calcValue === null) {
-      logWarn_ACU('[条件模板] evaluateCalcCondition_ACU: 未找到计算变量:', varRef);
-      return false;
-    }
-    
-    const numCompareValue = parseFloat(compareVal);
-    if (isNaN(numCompareValue)) {
-      logWarn_ACU('[条件模板] evaluateCalcCondition_ACU: 无效的比较值:', compareVal);
-      return false;
-    }
-    
-    return compareValue_ACU(calcValue, matchedOperator, numCompareValue);
+    return null;
   }
 
-  /** 解析最大值变量条件表达式 */
-  function evaluateMaxCondition_ACU(expression: string) {
-    if (!expression || typeof expression !== 'string') return false;
-    
-    const expr = normalizeOperators_ACU(expression).trim();
-    if (!expr) return false;
-    
-    const operators = ['>=', '<=', '!=', '==', '>', '<'];
-    
-    let matchedOperator = null;
-    let varRef = '';
-    let compareVal = '';
-    
-    for (const op of operators) {
-      const opIndex = expr.indexOf(op);
-      if (opIndex !== -1) {
-        varRef = expr.substring(0, opIndex).trim();
-        compareVal = expr.substring(opIndex + op.length).trim();
-        matchedOperator = op;
-        break;
-      }
-    }
-    
-    if (!matchedOperator) {
-      logWarn_ACU('[条件模板] evaluateMaxCondition_ACU: 未找到有效的比较运算符, expression=', expression);
-      return false;
-    }
-    
-    const maxValue = getMaxVariable_ACU(varRef);
-    if (maxValue === null) {
-      logWarn_ACU('[条件模板] evaluateMaxCondition_ACU: 未找到最大值变量:', varRef);
-      return false;
-    }
-    
-    const numCompareValue = parseFloat(compareVal);
-    if (isNaN(numCompareValue)) {
-      logWarn_ACU('[条件模板] evaluateMaxCondition_ACU: 无效的比较值:', compareVal);
-      return false;
-    }
-    
-    return compareValue_ACU(maxValue, matchedOperator, numCompareValue);
+  function readRandomConditionValue_ACU(reference: string): number | null {
+    const inline = reference.match(/^(\d+)-(\d+)$/);
+    if (!inline) return getRandomVariable_ACU(reference);
+    const min = parseInt(inline[1], 10);
+    const max = parseInt(inline[2], 10);
+    const value = Math.floor(Math.random() * (Math.abs(max - min) + 1)) + Math.min(min, max);
+    logDebug_ACU('[条件模板] 内联随机数生成:', value, '范围:', min, '-', max);
+    return value;
   }
 
-  /** 解析最小值变量条件表达式 */
-  function evaluateMinCondition_ACU(expression: string) {
-    if (!expression || typeof expression !== 'string') return false;
-    
-    const expr = normalizeOperators_ACU(expression).trim();
-    if (!expr) return false;
-    
-    const operators = ['>=', '<=', '!=', '==', '>', '<'];
-    
-    let matchedOperator = null;
-    let varRef = '';
-    let compareVal = '';
-    
-    for (const op of operators) {
-      const opIndex = expr.indexOf(op);
-      if (opIndex !== -1) {
-        varRef = expr.substring(0, opIndex).trim();
-        compareVal = expr.substring(opIndex + op.length).trim();
-        matchedOperator = op;
-        break;
-      }
-    }
-    
-    if (!matchedOperator) {
-      logWarn_ACU('[条件模板] evaluateMinCondition_ACU: 未找到有效的比较运算符, expression=', expression);
-      return false;
-    }
-    
-    const minValue = getMinVariable_ACU(varRef);
-    if (minValue === null) {
-      logWarn_ACU('[条件模板] evaluateMinCondition_ACU: 未找到最小值变量:', varRef);
-      return false;
-    }
-    
-    const numCompareValue = parseFloat(compareVal);
-    if (isNaN(numCompareValue)) {
-      logWarn_ACU('[条件模板] evaluateMinCondition_ACU: 无效的比较值:', compareVal);
-      return false;
-    }
-    
-    return compareValue_ACU(minValue, matchedOperator, numCompareValue);
-  }
+  const NUMERIC_CONDITIONS = {
+    calc: { read: getCalcVariable_ACU, source: 'evaluateCalcCondition_ACU', label: '计算' },
+    max: { read: getMaxVariable_ACU, source: 'evaluateMaxCondition_ACU', label: '最大值' },
+    min: { read: getMinVariable_ACU, source: 'evaluateMinCondition_ACU', label: '最小值' },
+    random: { read: readRandomConditionValue_ACU, source: 'evaluateRandomExpression_ACU', label: '随机数' },
+  };
 
-  /** 解析随机数条件表达式 */
-  function evaluateRandomExpression_ACU(expression: string) {
+  function evaluateNumericCondition_ACU(expression: string, kind: keyof typeof NUMERIC_CONDITIONS): boolean {
     if (!expression || typeof expression !== 'string') return false;
-    
     const expr = normalizeOperators_ACU(expression).trim();
     if (!expr) return false;
-    
-    const operators = ['>=', '<=', '!=', '==', '>', '<'];
-    
-    let matchedOperator = null;
-    let randomRef = '';
-    let compareVal = '';
-    
-    for (const op of operators) {
-      const opIndex = expr.indexOf(op);
-      if (opIndex !== -1) {
-        randomRef = expr.substring(0, opIndex).trim();
-        compareVal = expr.substring(opIndex + op.length).trim();
-        matchedOperator = op;
-        break;
-      }
-    }
-    
-    if (!matchedOperator) {
-      logWarn_ACU('[条件模板] evaluateRandomExpression_ACU: 未找到有效的比较运算符, expression=', expression);
+
+    const condition = NUMERIC_CONDITIONS[kind];
+    const comparison = splitComparison_ACU(expr);
+    if (!comparison) {
+      logWarn_ACU(`[条件模板] ${condition.source}: 未找到有效的比较运算符, expression=`, expression);
       return false;
     }
-    
-    let randomValue: number | null = null;
-    
-    const inlineMatch = randomRef.match(/^(\d+)-(\d+)$/);
-    if (inlineMatch) {
-      const min = parseInt(inlineMatch[1], 10);
-      const max = parseInt(inlineMatch[2], 10);
-      if (!isNaN(min) && !isNaN(max)) {
-        randomValue = Math.floor(Math.random() * (Math.abs(max - min) + 1)) + Math.min(min, max);
-        logDebug_ACU('[条件模板] 内联随机数生成:', randomValue, '范围:', min, '-', max);
-      }
-    } else {
-      randomValue = getRandomVariable_ACU(randomRef);
-      if (randomValue === null) {
-        logWarn_ACU('[条件模板] evaluateRandomExpression_ACU: 未找到随机数变量:', randomRef);
-        return false;
-      }
-    }
-    
-    const numCompareValue = parseFloat(compareVal);
-    if (isNaN(numCompareValue)) {
-      logWarn_ACU('[条件模板] evaluateRandomExpression_ACU: 无效的比较值:', compareVal);
+
+    const value = condition.read(comparison.reference);
+    if (value === null) {
+      logWarn_ACU(`[条件模板] ${condition.source}: 未找到${condition.label}变量:`, comparison.reference);
       return false;
     }
-    
-    return compareValue_ACU(randomValue, matchedOperator, numCompareValue);
+    const expected = parseFloat(comparison.expected);
+    if (isNaN(expected)) {
+      logWarn_ACU(`[条件模板] ${condition.source}: 无效的比较值:`, comparison.expected);
+      return false;
+    }
+    return compareValue_ACU(value, comparison.operator, expected);
   }
 
   /**
@@ -484,24 +359,9 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
     const expr = normalizeOperators_ACU(expression).trim();
     if (!expr) return false;
     
-    const operators = ['>=', '<=', '!=', '==', '>', '<'];
-    
-    let matchedOperator: string | null = null;
-    let varRef = '';
-    let compareVal = '';
-    
-    for (const op of operators) {
-      const opIndex = expr.indexOf(op);
-      if (opIndex !== -1) {
-        varRef = expr.substring(0, opIndex).trim();
-        compareVal = expr.substring(opIndex + op.length).trim();
-        matchedOperator = op;
-        break;
-      }
-    }
-    
-    if (!matchedOperator) {
-      // 无运算符：做 truthy 判断
+    const comparison = splitComparison_ACU(expr);
+
+    if (!comparison) {
       const value = getDbSqlVariable(expr.trim());
       if (value === null) {
         logWarn_ACU('[条件模板] evaluateVarCondition_ACU: 未找到变量:', expr);
@@ -513,19 +373,19 @@ import { evaluateDbCondition, evaluateSqlCondition, getDbSqlVariable } from './s
       return !!value;
     }
     
-    const varValue = getDbSqlVariable(varRef);
+    const { operator, reference, expected } = comparison;
+    const varValue = getDbSqlVariable(reference);
     if (varValue === null) {
-      logWarn_ACU('[条件模板] evaluateVarCondition_ACU: 未找到变量:', varRef);
+      logWarn_ACU('[条件模板] evaluateVarCondition_ACU: 未找到变量:', reference);
       return false;
     }
     
-    const numCompareValue = parseFloat(compareVal);
+    const numCompareValue = parseFloat(expected);
     if (!isNaN(numCompareValue) && typeof varValue === 'number') {
-      return compareValue_ACU(varValue, matchedOperator, numCompareValue);
+      return compareValue_ACU(varValue, operator, numCompareValue);
     }
     
-    // 字符串比较
-    return compareValue_ACU(varValue, matchedOperator, compareVal);
+    return compareValue_ACU(varValue, operator, expected);
   }
 
 

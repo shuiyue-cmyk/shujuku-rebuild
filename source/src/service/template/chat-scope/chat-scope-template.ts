@@ -60,7 +60,6 @@ import {
 } from './chat-scope-base';
 // 循环 import — 运行时安全（无模块级立即执行代码）
 import {
-  migrateLegacyTemplateScopeForCurrentChat_ACU,
   clearChatSheetGuideDataForIsolationKey_ACU,
   getChatSheetGuideDataForIsolationKey_ACU,
   buildChatSheetGuideDataFromTemplateObj_ACU
@@ -274,79 +273,14 @@ import {
           .sort((a: any, b: any) => (Number(b.archivedAt) || 0) - (Number(a.archivedAt) || 0));
   }
 
-  function setChatTemplateArchiveEntries_ACU(entries: any[], { chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU() } = {}) {
-      const first = getChatFirstLayerMessage_ACU(chat);
-      if (!first) return [];
-      const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
-      const container = normalizeChatScopedConfigContainer_ACU(getChatScopedConfigContainer_ACU(chat));
-      const normalizedEntries = (Array.isArray(entries) ? entries : [])
-          .map(entry => normalizeChatTemplateArchiveEntry_ACU(entry, { isolationKey: normalizedKey }))
-          .filter(Boolean)
-          .sort((a: any, b: any) => (Number(b.archivedAt) || 0) - (Number(a.archivedAt) || 0))
-          .slice(0, MAX_CHAT_TEMPLATE_ARCHIVES_PER_TAG_ACU);
 
-      if (normalizedEntries.length > 0) {
-          if (!container.templateArchives || typeof container.templateArchives !== 'object' || Array.isArray(container.templateArchives)) {
-              container.templateArchives = {} as Record<string, any>;
-          }
-          (container.templateArchives as Record<string, any>)[normalizedKey] = normalizedEntries;
-      } else if (container.templateArchives && typeof container.templateArchives === 'object' && !Array.isArray(container.templateArchives)) {
-          delete (container.templateArchives as Record<string, any>)[normalizedKey];
-          if (Object.keys(container.templateArchives).length === 0) delete container.templateArchives;
-      }
-
-      const hasPayload = Object.keys(container).some(key => key !== 'version');
-      setChatScopedConfigContainer_ACU(chat, hasPayload ? container : null);
-
-      return getChatTemplateArchiveEntries_ACU({ chat, isolationKey: normalizedKey });
-  }
-
-  function archiveCurrentChatTemplateScopeState_ACU({ chat = getChatArray_ACU(), isolationKey = getCurrentIsolationKey_ACU(), nextTemplateState = null as any, reason = '' } = {}) {
-      const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
-      const currentState = getCurrentChatTemplateScopeState_ACU({ chat, isolationKey: normalizedKey }) || migrateLegacyTemplateScopeForCurrentChat_ACU({ chat, isolationKey: normalizedKey });
-      const normalizedCurrentState = normalizeChatTemplateScopeState_ACU(currentState, { isolationKey: normalizedKey });
-      if (normalizedCurrentState.mode !== 'chat_override' || !normalizedCurrentState.templateStr) return false;
-
-      const currentArchiveKey = buildChatTemplateArchiveFingerprint_ACU(normalizedCurrentState, { isolationKey: normalizedKey });
-      if (!currentArchiveKey) return false;
-
-      const normalizedNextState = nextTemplateState
-          ? normalizeChatTemplateScopeState_ACU(nextTemplateState, { isolationKey: normalizedKey })
-          : null;
-      const nextArchiveKey = normalizedNextState?.templateStr
-          ? buildChatTemplateArchiveFingerprint_ACU(normalizedNextState, { isolationKey: normalizedKey })
-          : '';
-      if (nextArchiveKey && currentArchiveKey === nextArchiveKey) return false;
-
-      const archivedAt = Date.now();
-      const nextEntries = [
-          {
-              ...normalizedCurrentState,
-              archiveKey: currentArchiveKey,
-              archivedAt,
-              updatedAt: normalizedCurrentState.updatedAt || archivedAt,
-              source: normalizedCurrentState.source || normalizeChatScopedConfigSource_ACU(reason, 'inherit'),
-          },
-          ...getChatTemplateArchiveEntries_ACU({ chat, isolationKey: normalizedKey }).filter((entry: any) => entry.archiveKey !== currentArchiveKey),
-      ];
-      setChatTemplateArchiveEntries_ACU(nextEntries, { chat, isolationKey: normalizedKey });
-      return true;
-  }
 
   function buildChatTemplateArchiveOptionValue_ACU(archiveKey: string) {
       const normalizedKey = String(archiveKey || '').trim();
       return normalizedKey ? `${CHAT_TEMPLATE_ARCHIVE_OPTION_PREFIX_ACU}${normalizedKey}` : '';
   }
 
-  function isChatTemplateArchiveOptionValue_ACU(value: any) {
-      return typeof value === 'string' && value.startsWith(CHAT_TEMPLATE_ARCHIVE_OPTION_PREFIX_ACU);
-  }
 
-  function parseChatTemplateArchiveOptionValue_ACU(value: string) {
-      return isChatTemplateArchiveOptionValue_ACU(value)
-          ? String(value.slice(CHAT_TEMPLATE_ARCHIVE_OPTION_PREFIX_ACU.length)).trim()
-          : '';
-  }
 
   export function getChatTemplateArchiveOptionLabel_ACU(entry: Record<string, any>) {
       const normalizedEntry = normalizeChatTemplateArchiveEntry_ACU(entry);
@@ -642,24 +576,6 @@ import {
       return result;
   }
 
-  function clearCurrentChatTemplateScopeState_ACU({ isolationKey = getCurrentIsolationKey_ACU(), clearGuide = true, archiveCurrent = true } = {}) {
-      const normalizedKey = normalizeTemplateScopeIsolationKey_ACU(isolationKey);
-      if (archiveCurrent) {
-          try {
-              archiveCurrentChatTemplateScopeState_ACU({ isolationKey: normalizedKey, reason: 'clear_template_override' });
-          } catch (e) { logWarn_ACU('[模板作用域] archiveTemplateScopeState 失败:', e); }
-      }
-      const result = setCurrentChatTemplateScopeState_ACU({ mode: 'inherit_global' }, {
-          isolationKey: normalizedKey,
-          reason: 'clear_template_override',
-      });
-      if (clearGuide) {
-          try {
-              clearChatSheetGuideDataForIsolationKey_ACU({ isolationKey: normalizedKey });
-          } catch (e) { logWarn_ACU('[模板作用域] clearChatSheetGuide 失败:', e); }
-      }
-      return result;
-  }
 
   export function getGlobalTemplateSnapshotForCurrentProfile_ACU() {
       const code = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || '');

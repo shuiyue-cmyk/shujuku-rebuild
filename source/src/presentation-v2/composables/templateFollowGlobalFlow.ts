@@ -39,7 +39,7 @@ export async function runFollowGlobalTemplateFlow_ACU({
 
   let userCancelled = false;
   const result = await applyTemplateWithDestructiveConfirm_ACU(
-    destructiveChangeConfirmed => followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, signal }),
+    (destructiveChangeConfirmed, destructiveConfirmation) => followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, destructiveConfirmation, signal }),
     {
       signal,
       confirm: async destructiveBlockers => {

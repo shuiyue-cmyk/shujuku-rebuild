@@ -10,7 +10,6 @@ import {
 } from './agent-worldbook-runtime-read';
 import {
   deleteLorebookEntriesRequired_ACU,
-  deleteLorebookEntries_ACU,
   getLorebookEntries_ACU,
   getLorebookEntriesRequired_ACU,
   setLorebookEntries_ACU,
@@ -849,24 +848,6 @@ interface AgentWorldbookEntryPatchReport_ACU {
   failed: AgentWorldbookTakeoverEntryUpdate_ACU[];
 }
 
-function filterSnapshotBooksByUpdates_ACU(
-  books: Record<string, AgentWorldbookControlSnapshotEntry_ACU[]>,
-  updates: AgentWorldbookTakeoverEntryUpdate_ACU[],
-): Record<string, AgentWorldbookControlSnapshotEntry_ACU[]> {
-  const allowedByBook = new Map<string, Set<string>>();
-  for (const update of updates) {
-    const bookName = String(update?.bookName || '').trim();
-    if (!bookName || !hasValidWorldbookUid_ACU(update?.uid)) continue;
-    const allowed = allowedByBook.get(bookName) || new Set<string>();
-    allowed.add(String(update.uid));
-    allowedByBook.set(bookName, allowed);
-  }
-  return Object.fromEntries(Object.entries(books || {}).flatMap(([bookName, entries]) => {
-    const allowed = allowedByBook.get(bookName);
-    const filtered = (entries || []).filter(entry => allowed?.has(String(entry?.uid)));
-    return filtered.length > 0 ? [[bookName, filtered]] : [];
-  }));
-}
 
 function excludeSnapshotEntriesByUpdates_ACU(
   books: Record<string, AgentWorldbookControlSnapshotEntry_ACU[]>,
@@ -1628,6 +1609,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     : snapshot;
   let stateWriteFailed = 0;
   let pendingSnapshotPersisted = false;
+  // 先持久化待恢复快照，再修改宿主条目，宕机后才能继续恢复尚未完成的条目。
   if (restoreUpdates.length > 0) {
     try {
       const stateWriteResult = await writeAgentWorldbookStateToWorldbook_ACU({ snapshot: restorePendingSnapshot });

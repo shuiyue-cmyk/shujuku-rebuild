@@ -12,6 +12,7 @@ import {
   TABLE_TEMPLATE_ACU,
   _set_TABLE_TEMPLATE_ACU
 } from '../../shared/defaults-json.js';
+import { DESTRUCTIVE_TEMPLATE_CHANGED_MESSAGE_ACU, isDestructiveTemplateBlocker_ACU } from '../../shared/template-destructive-change';
 import {
   getCurrentTemplatePresetName_ACU,
   isDefaultTemplatePresetSelection_ACU,
@@ -666,7 +667,7 @@ async function flipCurrentChatScopeToInheritGlobal_ACU(reason: string, expected:
     return true;
 }
 
-export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { scope = 'global', source = 'ui', presetName = '', save = true, persistChatScope = null as boolean | null, registerChatPresetEntry = null as boolean | null, destructiveChangeConfirmed = false, signal = undefined as AbortSignal | undefined } = {}) {
+export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { scope = 'global', source = 'ui', presetName = '', save = true, persistChatScope = null as boolean | null, registerChatPresetEntry = null as boolean | null, destructiveChangeConfirmed = false, destructiveConfirmation = undefined as string | undefined, signal = undefined as AbortSignal | undefined } = {}) {
     const normalizedScope = normalizeTemplateOperationScope_ACU(scope);
     const snapshot = sanitizeTemplateSnapshotForChat_ACU(templateSource);
     if (!snapshot?.templateStr || !snapshot?.templateObj) return false;
@@ -676,6 +677,7 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
             source,
             presetName,
             destructiveChangeConfirmed,
+            destructiveConfirmation,
             signal,
         });
     }
@@ -699,11 +701,15 @@ export async function applyTemplateSnapshotToScope_ACU(templateSource: any, { sc
         const globalAffectsCurrentChat = Array.isArray(chatForGlobalSwitch)
             && chatForGlobalSwitch.length > 0
             && !getCurrentChatTemplateScopeState_ACU();
+        if (destructiveConfirmation !== undefined && !globalAffectsCurrentChat) {
+            return { saved: false, error: DESTRUCTIVE_TEMPLATE_CHANGED_MESSAGE_ACU };
+        }
         if (globalAffectsCurrentChat) {
             reconciledForGlobalSwitch = await applyChatTemplateSnapshotWithReconciliation_ACU(snapshot.templateObj, {
                 source,
                 presetName: normalizedPresetName,
                 destructiveChangeConfirmed,
+                destructiveConfirmation,
                 signal,
             });
             if (!reconciledForGlobalSwitch || reconciledForGlobalSwitch.saved !== true) {
@@ -896,6 +902,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     dataMode,
     conflictPolicy,
     destructiveChangeConfirmed = false,
+    destructiveConfirmation,
     hardDeleteMissingSheets = false,
     signal,
     requestId = createTemplateReconciliationRequestId_ACU(),
@@ -906,10 +913,7 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     dataMode?: TemplateDataMode_ACU;
     conflictPolicy?: TemplateMergeConflictPolicy_ACU;
     destructiveChangeConfirmed?: boolean;
-    /**
-     * 目标模板缺失的既有表默认隐藏保留。仅当调用方确实要跨全历史硬删该表数据时才置 true，
-     * 且必须同时提供 destructiveChangeConfirmed，否则协调层会以 blocker 拒绝。
-     */
+    destructiveConfirmation?: string;
     hardDeleteMissingSheets?: boolean;
     signal?: AbortSignal;
     requestId?: string;
@@ -1007,6 +1011,18 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
     }
 
     const storageMode = getCurrentStorageMode();
+    // 删除确认绑定当时的目标模板和聊天表格基线。冲突重试也只接受原确认的那份状态。
+    const describeDestructiveChange = () => JSON.stringify([
+        targetChatIdentity, isolationKey, baseRevision, storageMode, effectiveDataMode, conflictPolicy,
+        hardDeleteMissingSheets, snapshot.templateStr,
+        Object.keys(baselineData).filter(key => key.startsWith('sheet_')).sort().map(key => {
+            const sheet = baselineData[key];
+            return [key, sheet?.uid, sheet?.name, sheet?.content?.[0], sheet?.content?.length, sheet?.sourceData];
+        }),
+    ]);
+    if (destructiveConfirmation !== undefined && destructiveConfirmation !== describeDestructiveChange()) {
+        return { saved: false, error: DESTRUCTIVE_TEMPLATE_CHANGED_MESSAGE_ACU };
+    }
     let plan;
     try {
         plan = await reconcileChatTemplate_ACU({
@@ -1021,7 +1037,10 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         return { saved: false, error: `模板协调失败：${error instanceof Error ? error.message : String(error)}` };
     }
     if (plan.blockers.length > 0) {
-        return { saved: false, blockers: plan.blockers, error: plan.blockers.join('；') };
+        return {
+            saved: false, blockers: plan.blockers, error: plan.blockers.join('；'),
+            ...(plan.blockers.some(isDestructiveTemplateBlocker_ACU) ? { destructiveConfirmation: describeDestructiveChange() } : {}),
+        };
     }
     // ═══ 阶段 D：merge 模式显式合并（计划 D2）═══
     // 使用 replay 基线生成候选后，按 DDL UNIQUE 业务键把模板行合并进 candidateData：
@@ -1222,10 +1241,7 @@ export async function applyChatTemplateSnapshotWithReconciliation_ACU(templateDa
     dataMode?: TemplateDataMode_ACU;
     conflictPolicy?: TemplateMergeConflictPolicy_ACU;
     destructiveChangeConfirmed?: boolean;
-    /**
-     * 目标模板缺失的既有表默认隐藏保留（数据留在 V2 历史）。置 true 才跨全历史硬删，
-     * 且必须同时提供 destructiveChangeConfirmed。
-     */
+    destructiveConfirmation?: string;
     hardDeleteMissingSheets?: boolean;
     signal?: AbortSignal;
     requestId?: string;
@@ -1243,7 +1259,7 @@ export async function applyChatTemplateSnapshotWithReconciliation_ACU(templateDa
     }
 }
 
-export async function applyTemplatePresetToCurrent_ACU(presetName: string, { source = 'ui', updateGlobal = true, save = true, persistChatScope = undefined as boolean | undefined, chatSelectionSource = 'auto' as 'auto' | 'snapshot' | 'global', destructiveChangeConfirmed = false, signal = undefined as AbortSignal | undefined } = {}) {
+export async function applyTemplatePresetToCurrent_ACU(presetName: string, { source = 'ui', updateGlobal = true, save = true, persistChatScope = undefined as boolean | undefined, chatSelectionSource = 'auto' as 'auto' | 'snapshot' | 'global', destructiveChangeConfirmed = false, destructiveConfirmation = undefined as string | undefined, signal = undefined as AbortSignal | undefined } = {}) {
     const _persistChatScope = persistChatScope ?? !updateGlobal;
     const name = normalizeTemplatePresetSelectionValue_ACU(presetName);
     const isDefaultPreset = isDefaultTemplatePresetSelection_ACU(name);
@@ -1264,6 +1280,7 @@ export async function applyTemplatePresetToCurrent_ACU(presetName: string, { sou
             presetName: name,
             registerChatPresetEntry: false,
             destructiveChangeConfirmed,
+            destructiveConfirmation,
             signal,
         });
         if (!applied || typeof applied !== 'object' || !('saved' in applied) || !applied.saved) return applied || false;
@@ -1294,6 +1311,7 @@ export async function applyTemplatePresetToCurrent_ACU(presetName: string, { sou
         save,
         persistChatScope: _persistChatScope,
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal,
     });
     if (!applied) return false;
@@ -1317,6 +1335,7 @@ export async function applyTemplatePresetToCurrent_ACU(presetName: string, { sou
 export async function followGlobalTemplateForCurrentChat_ACU({
     source = 'follow_global',
     destructiveChangeConfirmed = false,
+    destructiveConfirmation = undefined as string | undefined,
     signal = undefined as AbortSignal | undefined,
 } = {}) {
     const isolationKey = normalizeTemplateScopeIsolationKey_ACU(getCurrentIsolationKey_ACU());
@@ -1336,6 +1355,7 @@ export async function followGlobalTemplateForCurrentChat_ACU({
         source,
         presetName: globalPresetName,
         destructiveChangeConfirmed,
+        destructiveConfirmation,
         signal,
     });
     if (!result || result.saved !== true) return result;

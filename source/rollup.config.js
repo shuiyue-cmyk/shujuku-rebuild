@@ -2,21 +2,22 @@
  * rollup.config.js - 标准扩展构建（单产物）
  *
  * 输入: src/entry-extension.ts（零依赖酒馆助手）
- * 输出: dist/extension/index.js + manifest.json + sql-wasm.wasm
- * 并同步到仓库根目录（index.js / sql-wasm.wasm），供 SillyTavern/TauriTavern
+ * 输出: dist/extension/index.js + manifest.json
+ * 并同步 index.js 到仓库根目录，供 TauriTavern
  * 扩展面板通过 GitHub 仓库地址直接安装。
  */
 import typescript from '@rollup/plugin-typescript';
 import commonjs from '@rollup/plugin-commonjs';
 import nodeResolve from '@rollup/plugin-node-resolve';
 import replace from '@rollup/plugin-replace';
+import { transform } from 'esbuild';
 import vuePlugin from 'unplugin-vue/rollup';
 import sfcStyleInjector from './src/presentation-v2/build/rollup-sfc-style-injector.js';
 import vueScriptTranspiler from './src/presentation-v2/build/rollup-vue-script-transpiler.js';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { ACU_SQLITE_ENGINE, SQL_WASM_IMPORT_ID, SQL_WASM_BASE64, SQL_WASM_BASE64_GLOBAL, copySqlWasmTo } from './scripts/sql-wasm-assets.mjs';
+import { ACU_SQLITE_ENGINE, SQL_WASM_IMPORT_ID, SQL_WASM_BASE64, SQL_WASM_BASE64_GLOBAL } from './scripts/sql-wasm-assets.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -121,11 +122,21 @@ const extensionConfig = {
     format: 'es',
     sourcemap: false,
   },
-  treeshake: false,
   plugins: [
     ...sharedPlugins,
     createTsPlugin(),
     createReplacePlugin(),
+    {
+      name: 'compact-extension',
+      renderChunk(code) {
+        return transform(code, {
+          minify: true,
+          keepNames: true,
+          charset: 'utf8',
+          legalComments: 'eof',
+        });
+      },
+    },
     {
       name: 'sync-extension-artifacts',
       writeBundle() {
@@ -145,9 +156,6 @@ const extensionConfig = {
         copyFileSync(rootManifest, join(distExtensionDir, 'manifest.json'));
         // 根目录 index.js 供扩展面板仓库直装
         copyFileSync(distIndex, rootIndex);
-        // 复制 sql.js wasm 到 dist/extension/ 与仓库根目录
-        copySqlWasmTo(distExtensionDir);
-        copySqlWasmTo(repoRoot);
       },
     },
   ],

@@ -28,7 +28,7 @@ import type {
     SummaryVectorPackRef_ACU,
     TableStorageFrameV2_ACU,
 } from '../table/storage-frame-v2-types';
-import { hashUserInput_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { normalizeSummaryVectorIndexScope_ACU } from '../../shared/summary-vector-index-scope';
 import { buildPreparedRows_ACU, buildRowChunkTexts_ACU, findSummaryTable_ACU } from './summary-vector-index-archive-service';
 import { getEffectiveSummaryVectorIndexConfig_ACU, validateSummaryVectorIndexConfig_ACU } from './vector-memory-config';
