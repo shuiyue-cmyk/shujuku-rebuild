@@ -271,7 +271,7 @@ const MAX_UPSTREAM_ERROR_BODY_LENGTH_ACU = 2048;
 /**
  * 上游错误体可能回显请求头、Cookie 或 API key；它在错误消息里会继续进入日志/UI，
  * 因而必须先脱敏再限长。无敏感信息的短错误体保持逐字不变。
- * G02-02 收敛：密钥形态基底（Authorization 头、Bearer/Basic 长令牌、裸 key=value、
+ * 密钥形态基底（Authorization 头、Bearer/Basic 长令牌、裸 key=value、
  * ?key=/api_key= 等 URL 查询参数、裸 sk-/AIza 前缀）统一复用 shared 的
  * maskSensitiveText_ACU——此前本函数自带一份清单，漏掉了 Gemini 转接的 ?key=
  * 查询参数与裸密钥回显形态。这里只补展示侧专用规则：短 Basic/Bearer 令牌
@@ -913,7 +913,7 @@ function assertNotAborted_ACU(signal?: AbortSignal | null): void {
  * 内部 AI（续写规划 / 主 Agent / 子代理）单次请求的传输超时兜底。
  * 背景：本入口跑在续写租约内，transport hang（后端代理挂起、半开连接）时 fetch 永不返回
  * → 租约被无限占用 → 一切续写操作以 CONTINUATION_OPERATION_BUSY 死锁，只能手动 stop。
- * 它只兜「永远等不到结果」的挂死，不兜「慢但有结果」（R8-02）：
+ * 它只兜「永远等不到结果」的挂死，不兜「慢但有结果」：
  * - 流式：120s 是空闲超时——等响应头、以及响应体相邻两块数据之间各最多 120s，持续出字就一直续期；
  * - 非流式：没有进度信号，整段生成完才返回，上限按输出 token 上限放宽（按 20 tok/s 估），不低于 120s。
  */
@@ -1030,7 +1030,7 @@ export async function callAIWithResolvedPreset_ACU(
       try {
         if (!response.ok) {
             const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await response.text());
-            // 带 status 抛出（R8-08）：重试方据此区分 401/403/404 这类必然失败的配置错误。
+            // 带 status 抛出：重试方据此区分 401/403/404 这类必然失败的配置错误。
             throw new AgentApiHttpError_ACU(response.status, `API 请求失败: ${response.status} ${errTxt}`);
         }
         assertNotAborted_ACU(signal);

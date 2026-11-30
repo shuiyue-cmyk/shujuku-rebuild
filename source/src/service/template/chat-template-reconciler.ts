@@ -280,7 +280,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
     }
   }
 
-  // 列投影预检双模式执行（S0-3）：native 的 hiddenPhysicalColumns 以表头名为身份，
+  // 列投影预检双模式执行：native 的 hiddenPhysicalColumns 以表头名为身份，
   // 与 SQLite 的 physical 名一样必须能被 getSheetColumnProjection_ACU 解析。
   // 非法隐藏集在协调期变 blocker（fail-closed），而不是留到运行时投影抛错。
   for (const [key, sheet] of listSheets_ACU(candidateData)) {
@@ -490,7 +490,7 @@ function resolveStaleLegacyBaselineSheetKeys_ACU(baselineData: TableDataObject_A
 }
 
 /**
- * 双向显式身份交集匹配（S1-5）：模板身份集（当前名 + 声明别名）与 baseline 身份集
+ * 双向显式身份交集匹配：模板身份集（当前名 + 声明别名）与 baseline 身份集
  * （当前名 + 累积别名）有交集即认回。覆盖两个方向：
  * - 模板改名并声明旧名别名（既有语义，矩阵③b）；
  * - 用户在可视化编辑器改了聊天表名（renameSheet 自动累积旧名别名），模板仍用原名。
@@ -637,7 +637,7 @@ function validateBaselineSheetRows_ACU(sheet: Sheet_ACU): void {
 }
 
 /**
- * reveal 恢复数据与当前模板结构的列级再协调（S1-4）。
+ * reveal 恢复数据与当前模板结构的列级再协调。
  *
  * reveal 的数据由 persist 层从历史恢复（"离开时最新状态"），协调层只产出模板结构壳；
  * 若休眠期间模板演进（加列/减列/改名），恢复数据的列集会落后于当前模板。本函数在
@@ -683,7 +683,7 @@ export function reconcileRevealedSheetWithTemplate_ACU(
 }
 
 /**
- * matched 表的统一列级协调（S0-3+S3-1：单函数双契约）。
+ * matched 表的统一列级协调（单函数双契约）。
  *
  * 列身份（canonical 显示名）、匹配链（canonical → 同 key physical 复用 → columnAliases）、
  * 列级休眠（未匹配旧列保留为尾部隐藏列，数据不删；零数据表同走休眠，S1-6，
@@ -728,7 +728,7 @@ function reconcileMatchedSheet_ACU(before: Sheet_ACU, template: Sheet_ACU, sheet
   const targetByPhysical = new Map(targetEntries.map(column => [column.physical.toLowerCase(), column]));
   if (beforeByPhysical.size !== beforeEntries.length || targetByPhysical.size !== targetEntries.length) throw new Error(`表「${before.name || sheetKey}」(${sheetKey}) → 模板表「${template.name || templateSheetKey}」(${templateSheetKey}) ${sqlite ? 'DDL 存在重复 physical column' : '存在大小写不敏感的重复表头'}。`);
 
-  // === 零数据表语义（S1-6：统一走列级休眠，撞名列无损丢弃）===
+  // === 零数据表语义（统一走列级休眠，撞名列无损丢弃）===
   // 逐表判定：before.content.length > 1 才认为有数据行。零数据表不再走整表覆盖特例
   //（原计划 3.1/3.2 的覆盖语义已删除）：sheet key 在 introduction 时按表名派生，
   // 与模板作者键几乎恒不相等，key 无法区分「用户结构演化」与「预设替换」；而覆盖
@@ -928,7 +928,7 @@ function reconcileMatchedSheet_ACU(before: Sheet_ACU, template: Sheet_ACU, sheet
   }
   const activePhysical = new Set(activePhysicalNames.map(name => name.toLowerCase()));
   // 有数据表：投影 fail-loud 校验 baseline 隐藏集一致性（幽灵项属数据损坏，必须暴露）。
-  // 零数据表：容错读取（S1-6）——幽灵隐藏项不指向任何单元格，丢弃无损；
+  // 零数据表：容错读取——幽灵隐藏项不指向任何单元格，丢弃无损；
   // 下方 candidatePhysical live 过滤会把不在候选结构中的项清掉，不残留幽灵投影。
   const previousHidden = hasBaselineRows
     ? getSheetColumnProjection_ACU(before).hiddenPhysicalColumns

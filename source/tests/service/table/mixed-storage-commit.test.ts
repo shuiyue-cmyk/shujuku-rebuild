@@ -186,7 +186,7 @@ describe('mixed-storage-commit', () => {
     expect(chatRef.value).toEqual(before);
   });
 
-  // R2B-08：只替换表格字段，消息对象身份不变（删楼保管库等按对象引用判定楼层）；失败回滚还原原字段引用。
+  // 只替换表格字段，消息对象身份不变（删楼保管库等按对象引用判定楼层）；失败回滚还原原字段引用。
   it('R2B-08：提交成功与保存失败回滚都保持消息对象身份', async () => {
     const legacy = { sheet_0: sheet([['1', '药水'], ['2', '卷轴']]) } as any;
     chatRef.value = buildChat(legacy, { sheet_0: sheet([['1', '药水']]) }, false, true);

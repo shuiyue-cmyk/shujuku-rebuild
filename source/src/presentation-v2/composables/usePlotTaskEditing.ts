@@ -147,7 +147,7 @@ function tasksFromRaw(rawList: any[]): PlotTaskDraft[] {
   return normalized.map((t: any, i: number) => taskFromRaw(t, i));
 }
 
-// 同一毫秒连加两个任务时时间戳会相同：追加序号并跳过已存在的 id（R10A-23）。
+// 同一毫秒连加两个任务时时间戳会相同：追加序号并跳过已存在的 id。
 function makeUniqueTaskId(existing: readonly PlotTaskDraft[]): string {
   const used = new Set(existing.map(t => t.id));
   const base = `plotTask${Date.now()}`;
@@ -218,7 +218,7 @@ export function usePlotTaskEditing() {
     const removedId = tasks.value[idx].id;
     const copy = tasks.value.slice();
     copy.splice(idx, 1);
-    // 其它任务对被删任务的依赖/阻塞引用一并清掉，否则保存后留下指向不存在任务的悬空引用（R10A-23）。
+    // 其它任务对被删任务的依赖/阻塞引用一并清掉，否则保存后留下指向不存在任务的悬空引用。
     tasks.value = copy.map(t => {
       const { dependsOnTaskIds, blocksTaskIds } = t.agentControl;
       if (!dependsOnTaskIds.includes(removedId) && !blocksTaskIds.includes(removedId)) return t;

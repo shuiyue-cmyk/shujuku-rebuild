@@ -103,7 +103,6 @@ import {
     // （chatId/eventSource/eventTypes/chat/saveChat 等）必须通过 SillyTavern.getContext()
     // 才能拿到，而且 getContext() 返回的是"当前快照"，属性值会随酒馆状态变化。
     // 所以用 Proxy 包装：每次属性读取都重新调用 getContext() 取最新快照。
-    // （R1-06：油猴 iframe 模式已不存在，删除其扁平 API 分支。）
     // ═══════════════════════════════════════════════════════════════
     let stApi: any;
     {
@@ -326,7 +325,7 @@ import {
       if (stopIfAutoFillRunStale_ACU('after_early_replace')) return;
       const skipReplace_ACU = (ignoreMvuUpdate_ACU && isMvuRerun_ACU) || earlyReplaceDone_ACU;
 
-      // [W4 延后闸门] MVU 用「额外模型解析」时，自动填表与正文替换都要等解析结束后再跑。
+      // MVU 用「额外模型解析」时，自动填表与正文替换都要等解析结束后再跑。
       // 消费点选在这里的理由：本函数是两条自动链的唯一入口（正文替换 executeContentOptimization_ACU
       // 与填表 triggerAutomaticUpdateIfNeeded_ACU 都只在本函数尾部分叉），闸门放在防抖到期后、
       // 楼层解析与两链分叉之前，一次事件只会延后一次，不会两条链各自挂起；
@@ -339,7 +338,7 @@ import {
       if (stopIfAutoFillRunStale_ACU('after_mvu_gate')) return;
       if (mvuGate_ACU.mergedIntoExisting) {
         // [防双跑] 本次触发并入了他人在飞等待：创建者放行后会按最新楼独自处理，
-        // 合并方继续跑=同楼正文替换/填表双跑各烧一次 AI（2026-09-05 日志实证），直接放弃本轮。
+        // 并入方退出，避免同一楼层重复执行正文替换和填表。
         // 例外：创建者属于已作废的旧代次（重新生成 / 删楼后它会自行退出），由并入的最新一轮接手。
         const ownerCancelled_ACU = mvuGateOwnerEventEpoch_ACU !== scheduledEventEpoch_ACU;
         if (!ownerCancelled_ACU || latestAutoFillRunId_ACU !== scheduledRunId_ACU) {

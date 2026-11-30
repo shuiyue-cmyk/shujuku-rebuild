@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 /**
  * tests/presentation-v2/visualizer/visualizer-external-refresh-dedup.test.ts
- * P1-n：可视化器双触发去重 + revision 相等跳过。
+ * 可视化器双触发去重 + revision 相等跳过。
  *
  * 同一轮提交里两条独立路径都会请求「刷新可视化器」，最终都只 ++externalRefreshTick，
  * 编辑器据此整表重载（loadFromCurrentContext → loadSnapshot，两次全库 JSON 往返）：

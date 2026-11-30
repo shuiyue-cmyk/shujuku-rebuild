@@ -136,7 +136,7 @@ async function refreshAll(): Promise<void> {
 let flightModeToggleBusy = false;
 
 async function toggleFlightMode(value: boolean): Promise<void> {
-  // R10A-04：确认框排队期间连点会排出第二个确认；整段流程只允许一个在途。
+  // 确认框排队期间连点会排出第二个确认；整段流程只允许一个在途。
   if (flightModeToggleBusy) return;
   flightModeToggleBusy = true;
   try {

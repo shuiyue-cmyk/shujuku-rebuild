@@ -1,9 +1,6 @@
 /**
- * 全局构建水印（右下角固定小字）：任何截图都能辨别设备实际运行的构建。
- * 角标缺失 = 设备没有加载本插件代码（缓存/CDN 旧版本）；角标时间戳旧 = 加载了旧构建。
- * 曾随 biotracker 面板实现（af269aa），biotracker 整层删除时被连带移除，此处以独立模块还回。
- * 构建时间戳由 rollup 注入 globalThis.__ACU_BUILD_STAMP__（每次 build 唯一，免手动维护）。
- * 只在数据库界面打开时显示（mount.ts 开关界面时切换）：常驻右下角会压在聊天页的发送键上。
+ * 构建水印显示打包时注入的时间戳，用于确认设备加载的版本。
+ * 仅在数据库面板打开时显示，避免遮挡聊天发送键。
  */
 export const BUILD_BADGE_ELEMENT_ID_ACU = 'acu-build-stamp-badge';
 

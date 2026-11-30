@@ -145,7 +145,7 @@ vi.mock('../../../src/service/vector/summary-vector-mirror-rebuild', () => ({
 vi.mock('../../../src/service/vector/summary-vector-mirror-writer', () => ({
   buildCurrentSummaryVectorEmbeddingIdentity_ACU: () => ({ endpointFingerprint: 'ep', model: 'model', dimension: 2, sourceTextVersion: 2 }),
 }));
-// P3：runtime 去重签名使用 currentChatFileIdentifier_ACU，mock 掉 state-manager
+// runtime 去重签名使用 currentChatFileIdentifier_ACU，mock 掉 state-manager
 // 避免加载真实的重量级运行时状态模块。
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentChatFileIdentifier_ACU: 'chat-a',

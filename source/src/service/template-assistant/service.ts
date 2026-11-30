@@ -277,8 +277,8 @@ export interface TemplateAssistantPriorTurn_ACU {
 export interface TemplateAssistantGenerateInput_ACU {
     tempData: AnyRecord;
     /**
-     * 已保存的模板基线（G09-04）：tableApiPreset 为空时，兜底解析表级 API 预设覆盖
-     * 按其中的「已保存表名」查（与 R10A-14 后面板/助手侧的口径一致）；缺省才退回 tempData 草稿名。
+     * 已保存的模板基线：tableApiPreset 为空时，兜底解析表级 API 预设覆盖
+     * 按其中的「已保存表名」查；缺省才退回 tempData 草稿名。
      */
     templateBaseData?: AnyRecord | null;
     currentSheetKey: string | null;
@@ -548,9 +548,7 @@ export function buildPseudoRoleTemplateAssistantPromptSegments_ACU(protocolVersi
     if (protocolVersion === 3) {
         return buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU();
     }
-    // G09-06【生产不可达，保留原因】：v2 分支生产零调用（UI 恒走默认 v3，协议门禁也拒绝 v2 输出）。
-    // 保留是因为 v2 存量提示词段迁移（G09-07）与部分测试以 v2 卡为夹具；如需彻底删除，
-    // 须先收敛 v2/v3 共享的解析/组装入口并重写以 v2 draft 为夹具的共享基础设施测试。
+    // v2 提示词仍供存量提示词迁移和测试使用。
     return [
         {
             role: 'SYSTEM',
@@ -728,7 +726,7 @@ function buildPseudoRoleTemplateAssistantPromptSegmentsV3_ACU(): TemplateAssista
 }
 
 /**
- * G09-07：v2 时代存量提示词段的一次性迁移。
+ * v2 时代存量提示词段的一次性迁移。
  *
  * 背景：`settings_ACU.templateAssistantPromptSegments` 无版本标记，v2 为默认协议时期
  * 保存过提示词的用户，升级后每次 v3 请求都会同时注入「严格使用 protocolVersion=2」
@@ -899,7 +897,7 @@ function assertV3ContextBudget_ACU(payloadText: string) {
 export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGenerateInput_ACU, baseFingerprint: string) {
     const protocolVersion = input.protocolVersion === 3 ? 3 : (input.protocolVersion === 2 ? 2 : 3);
     const payload = buildUserPromptPayload_ACU(input, baseFingerprint, protocolVersion);
-    // G09-07：v3 请求下先迁移存量 v2 协议卡再组包，避免「严格使用 protocolVersion=2」旧卡与 v3 路由卡自相矛盾。
+    // v3 请求下先迁移存量 v2 协议卡再组包，避免「严格使用 protocolVersion=2」旧卡与 v3 路由卡自相矛盾。
     const normalized = migrateLegacyV2ProtocolSegmentsForRequest_ACU(
         normalizeAssistantPromptSegments_ACU(settings_ACU.templateAssistantPromptSegments),
         protocolVersion,
@@ -985,7 +983,7 @@ export function buildTemplateAssistantMessages_ACU(input: TemplateAssistantGener
 export function setTemplateAssistantPrompt_ACU(
     segments: TemplateAssistantPromptSegment_ACU[],
 ): { ok: boolean; message?: string } {
-    // G09-07：保存即迁移——存量 v2 协议卡在写回设置时替换为 v3 文案（一次性持久迁移），用户自定义卡原样保留。
+    // 保存即迁移——存量 v2 协议卡在写回设置时替换为 v3 文案（一次性持久迁移），用户自定义卡原样保留。
     const normalized = migrateLegacyV2ProtocolSegments_ACU(normalizeAssistantPromptSegments_ACU(segments));
     const result = withSettingsWrite_ACU(['templateAssistantPromptSegments'], () => {
         settings_ACU.templateAssistantPromptSegments = normalized;
@@ -1850,7 +1848,7 @@ export function resolveAssistantSystemPrompt_ACU(
     valueMap?: Record<string, string> | null,
     protocolVersion: 2 | 3 = 3,
 ): Array<{ role: string; content: string }> {
-    // G09-07：v3 请求下先迁移存量 v2 协议卡，避免旧协议文案与 v3 核心协议卡自相矛盾（幂等）。
+    // v3 请求下先迁移存量 v2 协议卡，避免旧协议文案与 v3 核心协议卡自相矛盾（幂等）。
     const normalized = migrateLegacyV2ProtocolSegmentsForRequest_ACU(
         normalizeAssistantPromptSegments_ACU(segments),
         protocolVersion,
@@ -2230,7 +2228,7 @@ export async function generateTemplateAssistantDraft_ACU(input: TemplateAssistan
     let effectivePreset = overridePreset;
     if (!effectivePreset) {
         effectivePreset = settings_ACU.tableApiPreset || '';
-        // G09-04：兜底解析与面板/助手同口径——覆盖按「已保存表名」查（templateBaseData 优先），
+        // 兜底解析与面板/助手同口径——覆盖按「已保存表名」查（templateBaseData 优先），
         // 草稿改名未提交时不再按草稿名命中错的覆盖（或查空后静默回落整体配置）。
         const baseData = asObject_ACU(input?.templateBaseData);
         const persistedName = input.currentSheetKey ? String(baseData[input.currentSheetKey]?.name ?? '').trim() : '';

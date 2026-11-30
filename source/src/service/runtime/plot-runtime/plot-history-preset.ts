@@ -535,7 +535,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
 
       logDebug_ACU('[剧情推进] [Plot] ✓ Plot数据已精确附加到目标用户消息，长度:', plotContent.length, '，预设:', currentPresetName || '(默认预设)');
 
-      // P3-T3.1: 显式请求宿主保存；失败保留 pending、标记与内存字段，不向上游抛错（D-5）。
+      // 显式请求宿主保存；失败保留 pending、标记与内存字段，不向上游抛错（D-5）。
       // 标记只有在宿主保存成功后才删除，否则下一轮 flush 无法重新定位目标（失败重试契约）。
       try {
         await saveChatToHostStrict_ACU();
@@ -547,7 +547,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       // P5-T5.1: 标记在宿主保存成功后才删除（身份已消费）
       clearPlotPendingHash_ACU(target);
 
-      // T1.2: 仅当全局 pending 仍是本轮同一对象时才清空
+      // 仅当全局 pending 仍是本轮同一对象时才清空
       if (tempPlotToSave_ACU === roundRef) {
         _set_tempPlotToSave_ACU(null);
       } else {
@@ -579,7 +579,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
       if (delayedFinished) return;
       pollAttempts++;
 
-      // T1.3: 被更新轮次取代 → 终止本轮
+      // 被更新轮次取代 → 终止本轮
       const scopeOutcome = supersedeIfRoundScopeChanged_ACU();
       if (scopeOutcome) {
         delayedFinished = true;
@@ -590,7 +590,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
         delayedFinished = true;
         return;
       }
-      // T1.4: 聊天切换 → 终止本轮
+      // 聊天切换 → 终止本轮
       if (roundChatId && (currentChatFileIdentifier_ACU || '') !== roundChatId) {
         logWarn_ACU(`[剧情推进] [Plot] 聊天已切换（${roundChatId} → ${currentChatFileIdentifier_ACU || '(未知)'}），放弃本轮延迟提交`);
         if (tempPlotToSave_ACU === roundRef) {

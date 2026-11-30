@@ -27,7 +27,7 @@ export function normalizeIsolationCode_ACU(code: string): string {
 }
 
 /**
- * 隔离标识保留名（R7-05 + G11-02）：
+ * 隔离标识保留名：
  * - `default`：默认槽（空标识）在向量索引 scope 里归一成 `default`，用户自建同名标识
  *   会和默认槽共用一个 scope，热缓存、manifest 比对与回收会互相误伤。
  * - 槽键产物撞上存储哨兵 `__default__` 的输入（如字面 `__default__`）：自建槽会和默认槽

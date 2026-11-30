@@ -70,7 +70,7 @@ export function useFormFillInjectionTarget() {
     switching.value = true;
     try {
       const oldLorebookName = await resolveLorebookName(oldTargetSetting);
-      // R10A-21：旧书清理失败不阻断切换，但必须如实告知旧条目可能残留
+      // 旧书清理失败不阻断切换，但必须如实告知旧条目可能残留
       let cleanupFailedBook = '';
       if (oldLorebookName) {
         toast.info(`正在从旧目标 [${oldLorebookName}] 中清除条目...`, { muteable: false });

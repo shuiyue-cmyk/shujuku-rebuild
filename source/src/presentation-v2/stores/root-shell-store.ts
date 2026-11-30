@@ -13,7 +13,7 @@ export const useRootShellStore = defineStore('acu-v2-root-shell', {
     isOpen: false,
     /** 后续打开 UI 时递增；MainArea 用它 remount 当前页，首次打开由页面 onMounted 自己刷新。 */
     openRefreshTick: 0,
-    /** 计数器形式的滚动重置信号；MainArea / 各页 scroll 容器订阅它在关闭后重置滚动位置（P0-6）。 */
+    /** 计数器形式的滚动重置信号；MainArea / 各页 scroll 容器订阅它在关闭后重置滚动位置。 */
     scrollResetTick: 0,
   }),
   actions: {

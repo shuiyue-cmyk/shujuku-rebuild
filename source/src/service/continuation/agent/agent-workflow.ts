@@ -181,7 +181,7 @@ function deltaTouched_ACU(delta: AgentMaintainerOutput_ACU['delta'] | null | und
 }
 
 /**
- * S11-TT 交付/结算门：最终契约是否带非空余量（含 patch 通道）。
+ * 交付/结算门：最终契约是否带非空余量（含 patch 通道）。
  * 运行时交付前与各结算重读点共用同一口径。
  */
 export function continuationWorkflowContractTouched_ACU(delta: AgentMaintainerOutput_ACU['delta'] | null | undefined): boolean {
@@ -189,7 +189,7 @@ export function continuationWorkflowContractTouched_ACU(delta: AgentMaintainerOu
 }
 
 /**
- * S11-TT 结算门：已即时保存又带非空余量的契约不得流入结算。
+ * 结算门：已即时保存又带非空余量的契约不得流入结算。
  * 余量非空不清零丢弃——直接 fail-closed 拒绝，由调用方按协议纠错处理。
  */
 export function assertFieldWriteSettleable_ACU(input: { agentName: string; usedFieldWrites?: boolean; contractTouched: boolean; researcherTouched: boolean }): void {
@@ -688,7 +688,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
     let modules = completionModules_ACU(maintainer, writes, completion);
     let appliedModules: AgentWritableModule_ACU[] = [];
     if (maintainer.ok && maintainer.usedFieldWrites) {
-      // S11-TT：结算已逐栏即时保存，直接读回提交后快照，不再走旧最终写集覆盖。
+      // 结算已逐栏即时保存，直接读回提交后快照，不再走旧最终写集覆盖。
       // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
       assertFieldWriteSettleable_ACU({ agentName: MAINTAINER_NAME_ACU, usedFieldWrites: maintainer.usedFieldWrites, contractTouched: deltaTouched_ACU(maintainer.maintainer?.delta), researcherTouched: false });
       if (input.readCommittedSnapshot) {

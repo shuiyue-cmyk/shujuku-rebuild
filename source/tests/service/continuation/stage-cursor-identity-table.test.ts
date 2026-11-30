@@ -1,14 +1,6 @@
 /**
- * tests/service/continuation/stage-cursor-identity-table.test.ts
- *
- * 性能优化第二批 · P0-7「任务光标调和：预计算逐楼身份」判别测试。
- *
- * test-audit 2026-09-29 之后，计数器断言（指纹计算 650→0 / 840→8 等夹具算术）已删除；
- * 正确性由「与朴素参考实现逐字段相等」keeper 与 stage-cursor.test.ts 的行为测试锁定。
- * 性能回退不再由 CI 捕获（有意取舍）；绝对数字见 git 历史。
- *
- * 计数钩子只统计「真正算过整段 mes 指纹」的次数；身份表是单次调和的局部量，
- * 不跨调用复用，所以不存在陈旧值路径（无需版本键）。
+ * 验证预计算楼层身份与逐次计算得出的光标结果一致。
+ * 身份表只在当前调和调用内使用。
  */
 import { describe, expect, it } from 'vitest';
 

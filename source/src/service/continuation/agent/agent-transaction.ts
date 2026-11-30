@@ -524,7 +524,7 @@ function applyChronologyDelta_ACU(
 }
 
 /**
- * 应用年代学栏级修补（S11-TT Mode R patch 通道）。
+ * 应用年代学栏级修补（patch 通道）。
  * 只有显式出现的字段被修改；证据补丁仍按结算水位 + AI 楼层门校验；防线与 upsert 同强度。
  */
 function applyChronologyPatches_ACU(
@@ -944,7 +944,7 @@ export function applyAgentConstraintRegistration_ACU(
 
 /* ===================== *ViaSql 兼容入口 =====================
  * 原先在 JSON 事务链之后再物化一份 sql.js 易失视图复算校验，但失败一律被 catch 吞掉、
- * 照常返回 JSON 链结果——这层校验对结果没有任何影响，只是每次结算/修复/约束登记都多建一个库（R4-09）。
+ * 照常返回 JSON 链结果——这层校验对结果没有任何影响，只是每次结算/修复/约束登记都多建一个库。
  * 已移除复算；保留异步签名，调用方不变。业务校验、证据门与 pendingFixes 语义全部在 JSON 事务链里。
  */
 

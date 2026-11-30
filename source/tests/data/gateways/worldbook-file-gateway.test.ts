@@ -87,7 +87,7 @@ describe('挂成附加世界书', () => {
     expect(await addAuxWorldbookToCurrentCharacter_ACU(erin, '艾琳-战斗技能')).toBe('unavailable');
   });
 
-  // G05-06：helper 路径的 'current' 绑定的是「执行时刻」的角色卡，必须与传入 character 核对。
+  // helper 路径的 'current' 绑定的是「执行时刻」的角色卡，必须与传入 character 核对。
   it('G05-06：捕获后切换了角色卡时，helper 路径拒绝绑定并返回 unavailable（不误挂到新卡）', async () => {
     const helper = {
       getCharWorldbookNames: vi.fn(async () => ({ primary: '摩根自带', additional: [] })),

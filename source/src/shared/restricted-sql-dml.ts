@@ -98,7 +98,7 @@ function parseAssignments_ACU(raw: string, mode: 'comma' | 'and'): Record<string
 }
 
 /**
- * 把 UPDATE 拆成表名 / SET 段 / WHERE 段。WHERE 关键字只认字符串外的第一个（R7-04）：
+ * 把 UPDATE 拆成表名 / SET 段 / WHERE 段。WHERE 关键字只认字符串外的第一个：
  * 正则的非贪婪 SET…WHERE 会停在 'go where you want' 里的 where，把合法语句切坏。
  */
 function matchRestrictedUpdate_ACU(statement: string): { table: string; set: string; where: string } | null {
@@ -125,7 +125,7 @@ function matchRestrictedUpdate_ACU(statement: string): { table: string; set: str
 }
 
 function splitStatements_ACU(sql: string): string[] {
-  // 与写入期/回放期共用唯一分句实现（R1-05）；受限 DML 要求字符串必须闭合。
+  // 与写入期/回放期共用唯一分句实现；受限 DML 要求字符串必须闭合。
   return splitSqlStatements_ACU(sql, { strictQuotes: true });
 }
 

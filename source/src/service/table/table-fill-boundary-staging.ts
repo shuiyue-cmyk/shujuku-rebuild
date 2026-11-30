@@ -451,12 +451,12 @@ export interface BoundarySegment_ACU {
   readonly indices: readonly number[];
   readonly saveTargetIndex: number;
   readonly mergeBaseMaxMessageIndex: number;
-  /** P3: when this segment starts at a schema timeline boundary, record the boundary kind. */
+  /** when this segment starts at a schema timeline boundary, record the boundary kind. */
   readonly boundaryKind?: 'sheet_introduction' | 'sheet_rebase' | 'sheet_reveal' | 'sheet_hide';
 }
 
 /**
- * P3: schema timeline boundary kind collected from V2 per-sheet checkpoints.
+ * schema timeline boundary kind collected from V2 per-sheet checkpoints.
  * These are the structural switch points that a catch-up run must isolate.
  */
 export type TableFillSchemaBoundaryKind_ACU =
@@ -513,7 +513,7 @@ export function collectV2SchemaBoundaryIndices_ACU(
 }
 
 /**
- * P3: split a message-index batch at both the formal full checkpoint root and any
+ * split a message-index batch at both the formal full checkpoint root and any
  * schema timeline boundary. The legacy splitMessageIndicesAtBoundary_ACU is kept
  * for callers that do not yet supply schema boundaries; this function is the
  * boundary-aware variant used by catch-up planning.
@@ -579,7 +579,7 @@ export function splitMessageIndicesAtSchemaBoundaries_ACU(
         mergeBaseMax = Math.max(mergeBaseMax, originalFullIndex);
       }
       const boundaryKind = normalizedBoundaries.find(boundary => boundary.index === cut)?.kind;
-      // P3: schema timeline 的生效帧本身就是该段的结构源（introduction/rebase/reveal/hide
+      // schema timeline 的生效帧本身就是该段的结构源（introduction/rebase/reveal/hide
       // 均在对应楼层的 afterSeq 后改写 active state）。若填充段从边界帧开始，基底必须回放到
       // 该帧，才能带出当时结构，而不是用边界前的旧结构生成增量。
       if (boundaryKind && first === cut) {

@@ -253,7 +253,7 @@ async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCo
 }
 
 /**
- * 提交失败后的运行时收敛（R2A-04）：整体重载会从聊天重放，把只存在于运行时、尚未写回聊天的
+ * 提交失败后的运行时收敛：整体重载会从聊天重放，把只存在于运行时、尚未写回聊天的
  * 脚本写入（runtime-only 登记）一起冲掉。有这类登记时改为用本次提交前的快照恢复运行时——
  * 这份快照恰好是「撤销本次提交、保留未落盘写入」的状态。恢复不了（无快照、换了聊天、重建失败）
  * 才退回整体重载。
@@ -329,7 +329,7 @@ export async function runTableUpdateCommit_ACU<T>(
   apply: (context: TableUpdateCommitApplyContext_ACU) => Promise<TableUpdateCommitApplyResult_ACU<T>> | TableUpdateCommitApplyResult_ACU<T>,
 ): Promise<RunTableUpdateCommitResult_ACU<T>> {
   // 调用方没给聊天身份（外部 SQL / CRUD 等）时按提交开始那一刻的聊天钉住：后面每道 scope 复检
-  // 都拿它比对，迁移、等锁等 await 期间切了聊天就拒绝，而不是把旧聊天算出的结果写进新聊天（D05-05）。
+  // 都拿它比对，迁移、等锁等 await 期间切了聊天就拒绝，而不是把旧聊天算出的结果写进新聊天。
   options = { ...options, ...resolveCommitScope_ACU(options) };
   let requiresRuntimeReload = false;
   let preApplySnapshotForRollback: TableDataObject_ACU | null = null;
@@ -480,7 +480,7 @@ export async function runTableUpdateCommit_ACU<T>(
             }
             if (!commitScopeIsCurrent_ACU(options)) {
               // 结果已落进原聊天；存盘等待期间切了聊天，运行时已归新聊天：不写回、不报成功，
-              // 免得上层拿这份旧表刷新新聊天的运行时和世界书（D05-06 / D06-02）。回到原聊天会按文件重建。
+              // 免得上层拿这份旧表刷新新聊天的运行时和世界书。回到原聊天会按文件重建。
               const message = `[TableUpdateCommit] ${options.reason}: 已写进原聊天，但存盘期间切换了聊天，没有带进当前聊天的表格。`;
               logWarn_ACU(message);
               return { success: false, error: message, errorCategory: 'precondition' as const };

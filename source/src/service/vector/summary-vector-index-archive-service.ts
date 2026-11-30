@@ -92,7 +92,7 @@ export interface SummaryVectorIndexArchiveResult_ACU {
      */
     retryability?: 'retryable' | 'terminal';
     /**
-     * T4：credential 类失败（401/403）时，按 endpoint + model + apiKey 计算的哈希指纹。
+     * credential 类失败（401/403）时，按 endpoint + model + apiKey 计算的哈希指纹。
      * 仅存哈希不存明文，供 flush runner 做跨 scope cooldown（同一凭据在其他聊天也停止重试）。
      */
     credentialFingerprint?: string;
@@ -373,7 +373,7 @@ function buildStableSummaryRowKey_ACU(summaryKey: string, rowId: string, indexCo
  * 原文直拼、无版本标签，且不含 rowOrder）。仅在本 legacy 归档链内自洽——行复用比较
  * （existingFingerprint vs prepared.sourceFingerprint）两侧都用这一份，故不改行为。
  * 注意：本公式产出的 sourceFingerprint 会被持久化进 legacy manifest，镜像 V2 主链路的
- * 内容变化判定走的是 vectorSourceHash（hashSummaryVectorSourceText_ACU），二者不可混用。G10-02。
+ * 内容变化判定走的是 vectorSourceHash（hashSummaryVectorSourceText_ACU），二者不可混用。
  * 输入字段顺序与 join 分隔符与历史实现逐字符一致（T1，零行为变化）。
  */
 function buildSummaryRowFingerprint_ACU(source: {
@@ -1372,7 +1372,7 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
         logDebug_ACU(`[纪要向量索引] 本次归档模式: ${archiveMode}`);
         const aggregatedSnapshot = await hydrateAggregatedSummaryVectorIndexSnapshot_ACU(getAggregatedSummaryVectorIndexSnapshot_ACU());
         const existingState = cloneSummaryVectorIndexState_ACU(aggregatedSnapshot?.summaryVectorIndexState);
-        // T2：embedding 模型失效闸门。
+        // embedding 模型失效闸门。
         // 指纹公式不含模型身份（D1），若模型已变而静默复用旧行，召回会用旧模型向量打分。
         // 比对 existingState.manifest.embeddingModel 与当前 config；不一致则整个 scope 判不可复用、全量重算。
         // 旧 manifest 缺 embeddingModel 字段时视为相同，避免历史索引误判全量重算。
@@ -1547,7 +1547,7 @@ async function archiveSummaryVectorIndexNowUnlocked_ACU(options: SummaryVectorIn
                 errors: [],
             });
         }
-        // T4：识别结构化 embedding 错误，把 terminal / retryable 分类传导给 flush runner。
+        // 识别结构化 embedding 错误，把 terminal / retryable 分类传导给 flush runner。
         // terminal（credential / request / provider-contract）→ 停止重排；retryable → 继续有限重试。
         const embeddingError = error instanceof EmbeddingBatchExecutionError_ACU ? (error as any).cause : error;
         if (isVectorEmbeddingError_ACU(embeddingError)) {

@@ -289,7 +289,7 @@ describe('resolveSummaryVectorMirrorHead_ACU delta 应用', () => {
     expect(result.head.get('3')).toEqual([{ packHash: 'p1', chunkIndex: 0 }]);
     expect(result.appliedDeltaEntryIds).toEqual(['vc1', 'v2', 'v3']);
     expect(result.appliedTableEntryIds).toEqual(['c1', 'e2', 'e3']);
-    // 行 4 已被移除，p2 不再被任何 head 行引用，召回无需下载（块 5 复审 R5-02）。
+    // 行 4 已被移除，p2 不再被任何 head 行引用，召回无需下载。
     expect(result.packRefs.map((ref) => ref.packHash).sort()).toEqual(['p0', 'p1']);
     expect(result.stale).toBe(false);
     expect(result.chainConflict).toBe(false);

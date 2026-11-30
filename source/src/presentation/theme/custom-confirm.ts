@@ -35,7 +35,7 @@ function getTargetDoc(): Document {
   return (topLevelWindow_ACU || window).document;
 }
 
-/** 当前确认框的 resolve：被新弹框顶掉时以「取消」结束，避免旧的 await 永久挂起（R9-13）。 */
+/** 当前确认框的 resolve：被新弹框顶掉时以「取消」结束，避免旧的 await 永久挂起。 */
 let pendingConfirmResolve_ACU: ((result: boolean) => void) | null = null;
 
 /**

@@ -283,7 +283,7 @@ describe('useAgentWorldbookEntries', () => {
 
     expect(changed).toBe(1);
     expect(mockSetBookEntries).toHaveBeenCalledTimes(1);
-    // R10A-07：只写回改动条目的改动字段；整本写回会用读时快照覆盖读写之间的并发修改。
+    // 只写回改动条目的改动字段；整本写回会用读时快照覆盖读写之间的并发修改。
     expect(mockSetBookEntries.mock.calls[0][1]).toEqual([{ uid: 1, enabled: true }]);
     expect(c.batchBusy.value).toBe(false);
   });

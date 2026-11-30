@@ -528,7 +528,7 @@ export type AgentWritableModule_ACU = typeof AGENT_WRITABLE_MODULES_ACU[number];
  * required，由提升时的领域事务补齐），consistencyGroups 是不可拆开校验的跨字段
  * 一致性组（组内任一栏被写时，按合并后的有效值整体校验）。
  * S1 只做声明与缺栏计算，不在折叠/写入路径强制拒绝——partial 记录只进入受控分栏视图，
- * 不投影领域数组（T2 锁定：complete 同样不投影，完整条目只由整条 writes 路径产生）。
+ * 不投影领域数组（complete 同样不投影，完整条目只由整条 writes 路径产生）。
  */
 export const AGENT_MODULE_FIELD_MATRIX_ACU: Record<AgentWritableModule_ACU, AgentModuleFieldMatrixEntry_ACU> = {
   hooks: {
@@ -807,7 +807,7 @@ export interface AgentModuleDelta_ACU {
   storyArcPatches: AgentStoryArcPatch_ACU[];
   chronology: AgentChronologyDeltaItem_ACU[];
   /**
-   * 年代学栏级修补（S11-TT 双模：Mode R 整行事务内的 patch 通道）。
+   * 年代学栏级修补（整行事务内的 patch 通道）。
    * 可选以兼容旧写集构造；缺省视为空数组。
    */
   chronologyPatches?: AgentChronologyPatch_ACU[];
@@ -955,7 +955,7 @@ export interface AgentChronologyDeltaItem_ACU {
 
 /**
  * 年代学条目的栏级修补：只有显式出现的字段会被修改；证据补丁仍按结算水位校验。
- * （S11-TT 双模：Mode R 整行事务内的 patch 通道；Mode F 逐栏路径另见帧内 plan。）
+ * 整行事务使用 patch 通道，逐栏写入使用帧内计划。
  */
 export interface AgentChronologyPatch_ACU {
   id: string;

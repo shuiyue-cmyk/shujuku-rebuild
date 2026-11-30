@@ -1,6 +1,3 @@
-/**
- * seed 污染迁移 prepare / commit / rollback 流程（块 6 复审 R6-09）。
- */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { chatRef, guideSetter } = vi.hoisted(() => ({

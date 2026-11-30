@@ -1425,7 +1425,7 @@ function assertChatContext_ACU(context: ReturnType<typeof captureChatContext_ACU
 /**
  * 信封校验结论记忆化：键是首楼 `_qrf_continuation` 字段的 raw 对象引用。
  *
- * 失效不变式（全仓 grep 实证，2026-09-27）：对 `_qrf_continuation` 的写入只有
+ * 缓存失效条件：对 `_qrf_continuation` 的写入只有
  *   ①replaceWithinQueue_ACU：`firstMessage[FIELD] = validatedCandidate`（整体替换新对象）；
  *   ②restoreFirstFloorField_ACU：还原 previousValue 或 delete（整体替换/删除）；
  *   ③宿主重新载入聊天：换新首楼对象与字段对象。

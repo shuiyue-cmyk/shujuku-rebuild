@@ -1097,7 +1097,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await expectCode(() => orchestrator.replaceActiveOutline({ outline: withoutCursor as any }), 'CONTINUATION_AGENT_WRITE_REJECTED');
     expect(store.readPersisted()!.activeTask!.stages[0].activeRevision).toBe(2);
 
-    // R10B-07：草稿基于旧 revision（1）时 fail-closed，不覆盖 Agent/他处产出的新大纲。
+    // 草稿基于旧 revision（1）时 fail-closed，不覆盖 Agent/他处产出的新大纲。
     const stageId = store.readPersisted()!.activeTask!.stages[0].stageId;
     const staleEdit = { ...saved.outline, title: '基于旧底稿的改动' };
     await expectCode(

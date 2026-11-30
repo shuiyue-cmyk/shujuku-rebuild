@@ -1553,7 +1553,7 @@ describe('scanResidualFirstMessageScopeFields_ACU', () => {
 
 describe('hasAnyTableData_ACU', () => {
 
-  // R1-04：V2 存储帧（storageFrame）也是表格数据，不能只认 V1 independentData。
+  // V2 存储帧（storageFrame）也是表格数据，不能只认 V1 independentData。
   it('R1-04：指定 isolationKey 时认 V2 storageFrame', () => {
     const msg = {
       TavernDB_ACU_IsolatedData: {
@@ -1597,7 +1597,7 @@ describe('hasAnyTableData_ACU', () => {
     expect(hasAnyTableData_ACU(msg, undefined, { enabled: true, code: 'code_1' })).toBe(false);
   });
 
-  // G05-08：`''` 是合法的默认槽键，不得与「未传」混同退化成容器级检查。
+  // `''` 是合法的默认槽键，不得与「未传」混同退化成容器级检查。
   it('G05-08：isolationKey=\'\' 直读默认槽——只有其它标签有数据时返回 false，未传时才做容器级检查', () => {
     const msg = {
       TavernDB_ACU_IsolatedData: {
@@ -1836,7 +1836,7 @@ describe('patchIsolatedTagMetadata_ACU', () => {
   });
 });
 
-// R1-03：不就地改解析缓存/原容器，整体换字段（与同文件「整体换字段」契约一致）。
+// 不就地改解析缓存/原容器，整体换字段（与同文件「整体换字段」契约一致）。
 describe('clearTableFieldsForIsolation_ACU', () => {
   it('R1-03：删除隔离槽时整体换字段，不改动原容器对象', () => {
     const originalContainer = { tag1: { independentData: { sheet_0: {} } }, tag2: { independentData: { sheet_1: {} } } };

@@ -13,7 +13,7 @@ async function importComposable() {
   let activeMode = 'inherit_global';
   let archiveEntries: any[] = [];
   let runtimeSnapshot: any = { templateStr: '{"sheet_1":{"name":"运行时"}}', templateObj: { sheet_1: { name: '运行时' } } };
-  // S3-8：聊天快照串与库预设串默认一致（无偏离标记），各用例可通过 setter 制造偏离。
+  // 聊天快照串与库预设串默认一致（无偏离标记），各用例可通过 setter 制造偏离。
   let chatSnapshotStr = '{"sheet_1":{}}';
   let libraryPresetStr: string | null = '{"sheet_1":{}}';
   const applyTemplateSnapshotToScope_ACU = vi.fn(async () => ({ saved: true, presetName: selectedChat }));

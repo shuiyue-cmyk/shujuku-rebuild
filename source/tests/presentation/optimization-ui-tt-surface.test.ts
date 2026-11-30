@@ -131,7 +131,7 @@ describe('optimization-ui TT surface 打标', () => {
     document.body.innerHTML = '';
     document.getElementById('acu-host-dialog-styles')?.remove();
     _set_jQuery_API_ACU(miniJQuery_ACU as any);
-    // G01-01：结果 toast 出现时会同步捕获楼层身份快照（聊天数组 + 聊天标识），这里备好可读的目标楼
+    // 结果 toast 出现时会同步捕获楼层身份快照（聊天数组 + 聊天标识），这里备好可读的目标楼
     _set_SillyTavern_API_ACU({ chat: [{}, {}, {}, { is_user: false, mes: '内容', message_id: 9, swipe_id: 0 }] } as any);
     _set_currentChatFileIdentifier_ACU('chat-a');
   });

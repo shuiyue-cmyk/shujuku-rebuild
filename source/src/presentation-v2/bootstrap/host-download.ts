@@ -1,7 +1,7 @@
 /**
- * 新版界面统一的下载入口（R10A-13 / R10B-18：v2 与 v3 只保留这一份实现）。
- * - 下载节点挂在 host document 上：扩展可能跑在 iframe 里，挂在当前 document 下载可能不触发；
- * - 延迟 revoke：WebView2/部分内核在 click 后立即 revoke 会取消下载，界面却已提示「已导出」。
+ * 新版界面共用的下载入口。
+ * 下载节点挂到宿主文档，确保嵌入环境能启动下载。
+ * 延迟释放对象地址，避免 WebView2 等内核取消刚开始的下载。
  */
 import { getAcuHostDocument } from './host-document';
 

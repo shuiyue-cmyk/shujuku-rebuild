@@ -1,6 +1,6 @@
 /**
  * tests/data/gateways/vector-rerank-gateway.test.ts
- * V1-f：Rerank 条数守卫。provider 按 top_n 截断（返回条数 < documents.length）
+ * Rerank 条数守卫。provider 按 top_n 截断（返回条数 < documents.length）
  * 或索引重复未全覆盖时，网关必须显式抛错，让调用方（runtime rerankCandidates_ACU）
  * 整批回退 embedding 排序，杜绝 rerankScore 与 embedding score 混排。
  */

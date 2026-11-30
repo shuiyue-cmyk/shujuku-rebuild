@@ -1,6 +1,6 @@
 /**
  * tests/service/table/cold-replay-yield-wiring.test.ts
- * P1-c：冷回放让步预算接线。
+ * 冷回放让步预算接线。
  *
  * 让步机制本身（yieldIfBudgetExceeded_ACU / metrics.yieldCount）已由
  * storage-frame-v2-replay.test.ts 的「阶段 I」用例覆盖；本文件只验证接线：

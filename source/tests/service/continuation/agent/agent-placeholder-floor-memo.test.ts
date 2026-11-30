@@ -1,18 +1,6 @@
 /**
- * tests/service/continuation/agent/agent-placeholder-floor-memo.test.ts
- *
- * 性能优化第二批 · P0-6「提示词楼层提取 memo」判别测试。
- *
- * 三条红线：
- * 1. 一次渲染的逐楼文本提取次数必须从旧值降到新值（先量旧值再钉，见用例里的实测数字）；
- * 2. 记忆化冷/热两条路径与「朴素参考实现」的 $STORY_TEXT/$STORY_TAIL/$STORY_CATALOG/
- *    $STORY_RANGE 输出必须逐字节相同——提示词字节形态一个字都不许动；
- * 3. 失效路径必须钉住：mes 重赋值（编辑 / swipe / 重生成）、楼层增删、规则换血、
- *    楼层被整体换新（宿主重载聊天），任一发生都不得读到记忆化旧值。
- *
- * 记忆化键的不变式：mes 是字符串（不可变），重赋值必换引用；楼层对象被换新也换引用；
- * 聊天数组是原地 push/splice 的，所以正文楼层数组的记忆化另带一份逐楼校验指纹
- * （楼层对象引用 + mes 引用 + AI 楼判定），任一变化即整条作废。
+ * 正文占位符在冷、热路径必须与未缓存的实现逐字一致。
+ * 编辑、滑动、重生成、增删楼层、更换规则或重载聊天后，缓存必须反映新值。
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -125,9 +113,6 @@ beforeEach(() => {
 });
 
 describe('P0-6 楼层提取记忆化：增量正确性', () => {
-  // NOTE(test-audit 2026-09-29)：此处曾有「一次渲染的逐楼文本提取次数 300→30→0」，
-  // 把「5 趟×60 楼」夹具的偶然算术值钉死为契约。输出正确性由下 describe 的逐字等价
-  // keeper 锁定，计数断言整条删除。
   it('追加一层楼后渲染包含新楼层正文（floor-list 记忆化必须识别数组增长）', () => {
     const chat = buildChat();
     renderEverything(chat, RULES);

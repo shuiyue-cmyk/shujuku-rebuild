@@ -1,5 +1,5 @@
 /**
- * theme-injector — 把 theme tokens 翻成 CSS 文本注入 host document（D14）
+ * theme-injector — 把 theme tokens 翻成 CSS 文本注入 host document
  *
  * - 单一 <style id="acu-v2-theme">；切主题 = 替换 textContent，不增删节点
  * - 作用域 #acu-app-v2，与旧主题节点物理隔离

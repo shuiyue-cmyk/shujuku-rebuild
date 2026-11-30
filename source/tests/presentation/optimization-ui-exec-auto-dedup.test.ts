@@ -1,6 +1,6 @@
 /**
  * tests/presentation/optimization-ui-exec-auto-dedup.test.ts
- * [W1] 自动正文替换「已处理集合」判重入口行为验证
+ * 自动正文替换「已处理集合」判重入口行为验证
  *
  * 覆盖：
  *   ① 同一楼、内容未变的第二次自动触发 → 跳过，AI mock 零调用、不写回；

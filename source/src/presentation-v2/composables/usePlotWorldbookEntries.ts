@@ -61,7 +61,7 @@ export function usePlotWorldbookEntries() {
   const status = ref<EntryLoadStatus>('idle');
   const error = ref('');
 
-  /** R10B-17：只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
+  /** 只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
   let loadSeq = 0;
 
   async function loadEntries(bookNames: string[]): Promise<void> {
@@ -91,13 +91,13 @@ export function usePlotWorldbookEntries() {
         const visibleBookEntries = bookEntries.filter((entry: any) => isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook));
         const visibleUidSet = new Set(visibleBookEntries.map((entry: any) => String(entry?.uid)));
 
-        // R10A-06：读取失败（服务层同样返回空数组）或读到空书时不动勾选——清理会永久抹掉勾选，
+        // 读取失败（服务层同样返回空数组）或读到空书时不动勾选——清理会永久抹掉勾选，
         // 首次默认若写成空数组则以后再也不会走首次默认，剧情推进从此不用这本书。
         const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
         if (readUnreliable) {
           // 保持原样
         } else if (typeof cfg.enabledEntries[bookName] === 'undefined') {
-          // 首次默认勾选全部启用条目，但命中屏蔽词的条目不自动勾选（默认不发送，R7-03）。
+          // 首次默认勾选全部启用条目，但命中屏蔽词的条目不自动勾选（默认不发送）。
           cfg.enabledEntries[bookName] = visibleBookEntries
             .filter((entry: any) => !isWorldbookEntryBlockedByDefault_ACU(entry))
             .filter((entry: any) => buildWorldbookEntryDisplayView_ACU(
@@ -186,7 +186,7 @@ export function usePlotWorldbookEntries() {
     });
   }
 
-  /** 批量改勾选：只动 scope 内条目（R10B-05），再按展示状态回写涉及的书。 */
+  /** 批量改勾选：只动 scope 内条目，再按展示状态回写涉及的书。 */
   function applyBulkSelection(scope: WorldbookEntryScope_ACU, nextChecked: (e: any) => boolean): void {
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const touchedBooks = new Set<string>();

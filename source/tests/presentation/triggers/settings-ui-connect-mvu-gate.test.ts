@@ -1,6 +1,6 @@
 /**
  * tests/presentation/triggers/settings-ui-connect-mvu-gate.test.ts
- * [W4 延后闸门] 消费点集成回归：handleNewMessageDebounced_ACU 在防抖到期后、
+ * 消费点集成回归：handleNewMessageDebounced_ACU 在防抖到期后、
  * 楼层解析与两链分叉之前过闸，因此「自动填表 + 正文替换」被同一次等待一起延后，只延后一次。
  *
  * 覆盖：

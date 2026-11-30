@@ -65,7 +65,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   const error = ref('');
   const selected = ref(new Map<string, AgentWorldbookSkillifySelectedEntry>());
   const batchBusy = ref(false);
-  /** 最近一次批量编辑中写入失败的书（R10A-07：单本失败不能被成功计数掩盖）。 */
+  /** 最近一次批量编辑中写入失败的书（单本失败不能被成功计数掩盖）。 */
   const lastBatchFailedBooks = ref<string[]>([]);
   /** loadEntries 代际 guard：并发调用时旧响应不覆盖新数据 */
   let loadGeneration = 0;
@@ -161,7 +161,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   }
 
   function selectAllForSkillify(scope?: WorldbookEntryScope_ACU): void {
-    // R10B-05：有筛选范围时只追加范围内条目，范围外的已选保持不变
+    // 有筛选范围时只追加范围内条目，范围外的已选保持不变
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const next = scope ? new Map(selected.value) : new Map<string, AgentWorldbookSkillifySelectedEntry>();
     for (const group of groups.value) {
@@ -299,7 +299,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
         const uidSet = new Set(uids.map(uid => String(uid)));
         try {
           const all = await getLorebookEntries_ACU(bookName);
-          // R10A-07：只写回改动条目的改动字段（宿主按 uid 合并）；整本写回会用读时快照覆盖并发修改。
+          // 只写回改动条目的改动字段（宿主按 uid 合并）；整本写回会用读时快照覆盖并发修改。
           const patches = (Array.isArray(all) ? all : [])
             .filter(entry => uidSet.has(String(entry.uid)) && entry.enabled === false)
             .map(entry => ({ uid: entry.uid, enabled: true }));

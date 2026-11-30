@@ -2,7 +2,7 @@
  * presentation/bootstrap/api-groups/table-lock-api.ts
  * 表格锁定 API — 行/列/单元格锁定与特殊索引锁定
  *
- * 口径说明（R9-14）：
+ * 口径说明：
  * - 表用 sheetKey（如 sheet_xxx）寻址，不是表名；
  * - rowIndex / colIndex 是 0 基的「数据行 / 数据列」下标（不含表头行与 row_id 列），
  *   与 CRUD API（updateCell / updateRow 等）里 1 表示第一个数据行的行号口径不同；

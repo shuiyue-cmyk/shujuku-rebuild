@@ -1,6 +1,6 @@
 /**
  * file-helpers — 新版界面里"读本地文件 / 文件名清洗"的小工具。
- * 下载统一走 presentation-v2/bootstrap/host-download（R10B-18）。
+ * 下载统一走 presentation-v2/bootstrap/host-download。
  */
 
 export function readFileText_UB(file: File): Promise<string> {

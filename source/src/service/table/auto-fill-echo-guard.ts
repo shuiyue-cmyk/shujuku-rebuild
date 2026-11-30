@@ -154,7 +154,7 @@ export function shouldSkipDuplicateAutoTableFill_ACU(floor: AutoFillFloor_ACU | 
  * 自动填表成功提交后登记该 messageId「已自动填表」。
  * @returns 登记的条目；拿不到 messageId 时返回 null（不登记）。
  */
-/** chatKey：填表开始时的聊天；收尾时可能已切走，按当前聊天登记会把旧楼号记到新聊天名下（D02-04）。 */
+/** chatKey：填表开始时的聊天；收尾时可能已切走，按当前聊天登记会把旧楼号记到新聊天名下。 */
 export function recordAutoTableFillProcessedForFloor_ACU(floor: AutoFillFloor_ACU | null, chatKey?: string) {
     const messageId = floor?.messageId;
     if (messageId === null || messageId === undefined) return null;

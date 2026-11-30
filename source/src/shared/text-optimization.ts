@@ -186,9 +186,8 @@ export function trimPunctuation_ACU(text: string): { trimmed: string; prefix: st
 
 /**
  * 正文替换页「标签排除规则」在写回阶段的选项。
- * 语义（用户拍板 B 方案）= 写回保护：建议命中的原文区间与排除区间重叠时整条丢弃，
- * 不参与写回、不计入替换统计；发送链仍按原文发送，不做发送前剥离。
- * 未配置 / 空规则时所有入口零开销早退，行为与既有实现逐字一致。
+ * 建议命中的原文区间与排除区间重叠时，整条建议跳过写回并从替换统计中排除。
+ * 发送阶段始终使用原文。未配置规则时跳过重叠检查。
  */
 export interface OptimizationExcludeOptions_ACU {
   excludeRules?: any[];
@@ -380,7 +379,7 @@ export function applyOptimizationsWithStats_ACU(
         const originalPunct = trimPunctuation_ACU(matchedText);
         const optimizedPunct = trimPunctuation_ACU(opt.optimized);
 
-        // 优化后的正文原样写回（R7-01）：过去这里会把单引号对改成双引号，段末嵌套引用会丢闭合引号、
+        // 优化后的正文原样写回：过去这里会把单引号对改成双引号，段末嵌套引用会丢闭合引号、
         // 英文撇号会被改成弯引号，直接改坏用户正文。引号风格交给提示词约束。
         const finalContent = originalPunct.prefix + optimizedPunct.trimmed + originalPunct.suffix;
 

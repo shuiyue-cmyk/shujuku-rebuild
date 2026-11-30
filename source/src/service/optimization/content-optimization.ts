@@ -188,7 +188,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
       
      // 替换占位符并转换role为小写（某些API如豆包只接受小写role）
      const messages = JSON.parse(JSON.stringify(promptGroup));
-     // 不可信内容（正文与 $1/$5/$6/$7/$8/$U/$C 的值）先换成 nonce token，模板解释器跑完再一次性还原（R8-05）：
+     // 不可信内容（正文与 $1/$5/$6/$7/$8/$U/$C 的值）先换成 nonce token，模板解释器跑完再一次性还原：
      // 原先先插入正文再逐个替换占位符，正文里的「$5」「$C级」被换成纪要/角色描述，`$&` `$'` 被展开，
      // 正文里的 <if>/随机数/{[sql…]} 标签还会被当成模板执行。占位符只在可信模板本身里扫描、单遍替换。
      // MVU 变量块不送给替换模型：省字数和替换项名额，模型也就不会去改变量（写回时块另有保护）
@@ -252,7 +252,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
      // 3. 调用AI API（带自动重试）
      const apiPreset = config.apiPreset || '';
      logDebug_ACU(`[正文优化] 使用API预设: ${apiPreset || '当前配置'}`);
-     // 取消（R8-11）：本轮登记一个 AbortController，取消时中断在途请求；每次请求与退避前后复核取消代次，
+     // 取消：本轮登记一个 AbortController，取消时中断在途请求；每次请求与退避前后复核取消代次，
      // 已排队的重试不再发出。代次而非全局布尔：旧取消残留的标志不能误伤之后新发起的优化。
      const cancelGeneration = contentOptimizationCancelGeneration_ACU;
      const abortController = new AbortController();
@@ -674,7 +674,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
   
  
   export let contentOptimizationAbortRequested_ACU = false;
-  /** 每次取消递增；运行中的优化据此判断自己是否已被取消（R8-11）。 */
+  /** 每次取消递增；运行中的优化据此判断自己是否已被取消。 */
   let contentOptimizationCancelGeneration_ACU = 0;
   const activeContentOptimizationAbortControllers_ACU = new Set<AbortController>();
   export let optimizationProgressToast_ACU: any = null;

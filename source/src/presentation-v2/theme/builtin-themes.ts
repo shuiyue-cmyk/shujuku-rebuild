@@ -1,5 +1,5 @@
 /**
- * builtin-themes — 内置主题色值（D14）
+ * builtin-themes — 内置主题色值
  *
  * 仅保留 v2 稳定主题契约；丢弃旧的兼容变量、子模块变量、customCSS、
  * windowChromeVariables 等。

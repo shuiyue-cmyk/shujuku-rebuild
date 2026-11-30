@@ -11,7 +11,7 @@
  *   pendingFixes 随快照携带并参与折叠/差分，
  *   与上游 pendingFixes 语义对齐（TT 六模块子集 + 单例）；
  * - 不耦合 simulation（scheduler/ledger 引用全部剥离）；
- * - P1 前缀指纹语义由 deps.isSnapshotPrefixCompatible 注入：legacy 与 checkpoint
+ * - 前缀指纹语义由 deps.isSnapshotPrefixCompatible 注入：legacy 与 checkpoint
  *   基线在采纳前必须通过指纹兼容检查，否则跳过（删楼/替换后拒绝复用旧基线）。
  */
 
@@ -37,7 +37,7 @@ export interface AgentModuleFrameDeps_ACU {
   validateSnapshot: (raw: unknown) => AgentModuleSnapshot_ACU | null;
   salvageSnapshot: (raw: unknown) => { snapshot: AgentModuleSnapshot_ACU; problems: string[] } | null;
   emptySnapshot: () => AgentModuleSnapshot_ACU;
-  /** P1 前缀指纹兼容检查。缺省时不做门控（纯帧语义）。 */
+  /** 前缀指纹兼容检查。缺省时不做门控（纯帧语义）。 */
   isSnapshotPrefixCompatible?: (snapshot: AgentModuleSnapshot_ACU, chat: readonly unknown[]) => boolean;
   /**
    * 把快照的结算水位与前缀指纹一起对齐到承载楼；旧指纹与当前聊天不符时返回 null（调用方 fail-closed）。
@@ -104,12 +104,7 @@ interface ParsedBroken_ACU {
 type ParsedField_ACU = { kind: 'empty' } | ParsedLegacy_ACU | ParsedFrame_ACU | ParsedBroken_ACU;
 
 /**
- * parseField 记忆化：外层键是 deps 实例（不同校验器口径互不串味），内层键是每楼
- * 原始帧对象引用。写路径一律整体替换该字段对象（writeFrame_ACU 与
- * agent-module-store 的 assignment 提交都是 `message[FIELD] = 新对象`），
- * 因此换对象即天然失效，无需版本号。
- * test-audit 2026-09-29 移除了配套的调用计数器（folds/fieldParses/fieldMemoHits）：
- * 计数断言把夹具算术写成契约，正确性由逐字等价 keeper 锁定，性能回退不再由 CI 捕获。
+ * 帧解析缓存按校验器实例和原始帧对象引用分区。写入时整体替换帧对象，缓存随引用变化失效。
  */
 let fieldParseMemo_ACU: WeakMap<AgentModuleFrameDeps_ACU, WeakMap<object, ParsedField_ACU>> = new WeakMap();
 
@@ -135,7 +130,7 @@ function isFieldWrite_ACU(value: unknown): value is AgentModuleFieldWrite_ACU {
 }
 
 /**
- * 解析逐栏写集（S11-TT 融合提交的帧侧严格门）。
+ * 解析逐栏写集（融合提交的帧侧严格门）。
  * 结构损坏——模块/ID/栏目层不是对象、写入值既无 value 也非 unset、ID 为空——返回
  * null，由调用方把整条记录判为不可折叠并留下诊断；未知模块或栏目名只忽略，
  * 给后续版本新增栏目留余地。TT 六模块子集：userRequirements 单例不进分栏矩阵。
@@ -715,7 +710,7 @@ function hasSchema3Checkpoint_ACU(chat: readonly unknown[], deps: AgentModuleFra
 }
 
 /**
- * 可用的 schema 3 基线：存在、与楼层当前 swipe 一致、且通过 P1 前缀指纹兼容。
+ * 可用的 schema 3 基线：存在、与楼层当前 swipe 一致、且通过 前缀指纹兼容。
  * 只判存在会在基线失配时继续追 delta（空基线上的增量链退化）；
  * 注意不能用 fold 的 checkpointIndex 代替——它同样计入 legacy 基线，
  * 而 legacy 楼层上追 delta 会整体替换掉 legacy 全量（数据丢失）。
@@ -842,7 +837,7 @@ export function foldAgentModuleSnapshot_ACU(
   // 结算 partial/failed 分支、用户要求维护、总纲维护），所以在折叠出口一次性重盖，
   // 而不是逐个调用点打补丁。
   // 只在「确实带了指纹、且水位被 delta 推过了基线水位」时才重算：无指纹的夹具与水位未推进的
-  // 常见路径零额外开销。这**不削弱** P1 前缀守卫——重盖记录的是「此刻这次折叠所依据的聊天前缀」，
+  // 常见路径零额外开销。这**不削弱** 前缀守卫——重盖记录的是「此刻这次折叠所依据的聊天前缀」，
   // 之后聊天真的变了（删楼/替换正文）照样会在下一次校验时失配被拒。
   if (
     contributed

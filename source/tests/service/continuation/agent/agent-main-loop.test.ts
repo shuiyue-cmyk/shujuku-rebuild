@@ -1715,7 +1715,7 @@ describe('固定工作流开局（open_round）', () => {
     expect(h.written[0].snapshot.settledThroughIndex).toBe(3);
     expect(h.written[0].snapshot.hooks).toHaveLength(1);
     expect(h.written[0].snapshot.pendingFixes).toEqual([]);
-    // P1 前缀指纹：水位推进后必须刷新，否则真实写盘会被指纹门拒绝。
+    // 水位推进后要刷新前缀指纹，才能通过落盘校验。
     expect(typeof h.written[0].snapshot.settledPrefixFingerprint).toBe('string');
   });
 

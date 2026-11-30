@@ -151,7 +151,7 @@ export function useSqlConsole() {
   }
 
   async function executeCurrent(): Promise<void> {
-    // R10A-11：快捷键（Ctrl+Enter 连按/按住）绕过按钮忙碌态；执行中再触发会排进第二次写入。
+    // 快捷键（Ctrl+Enter 连按/按住）绕过按钮忙碌态；执行中再触发会排进第二次写入。
     if (busyAction.value) return;
     const sql = sqlText.value.trim();
     if (!sql) {
@@ -210,7 +210,7 @@ export function useSqlConsole() {
         mapValue: () => null,
       });
       if (currentSqlConsoleContext().key !== executionContext.key) {
-        // R10A-11：提交已成功时如实说明，否则用户回到原聊天重做会重复写入。
+        // 提交已成功时如实说明，否则用户回到原聊天重做会重复写入。
         const committed = commitResult.success && !(commitResult.mutationResult?.errors?.length);
         const error = committed
           ? `聊天已切换；这条 SQL 已在原聊天提交（${commitResult.mutationResult?.changes ?? 0} 行受影响），请勿在原聊天重复执行。`

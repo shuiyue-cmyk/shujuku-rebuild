@@ -259,7 +259,7 @@ describe('SyncBridge', () => {
       ]);
     });
 
-    // R1-07：脱敏按最后一个「→」切分；用户数据里自带「→」时不能把后半段 VALUES 漏进诊断。
+    // 脱敏按最后一个「→」切分；用户数据里自带「→」时不能把后半段 VALUES 漏进诊断。
     it('R1-07：用户数据含「→」时诊断仍不泄露 VALUES 内容', () => {
       const invalidSheet = makeSheet({
         uid: 'checked_value',

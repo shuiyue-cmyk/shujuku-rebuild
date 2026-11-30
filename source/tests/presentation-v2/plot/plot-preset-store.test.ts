@@ -157,7 +157,7 @@ describe('usePlotPresetStore', () => {
     expect(settings.plotSettings.promptPresets.map((p: any) => p.name)).toContain('新预设');
   });
 
-  // R10A-10：新建或改名撞上已有预设时不得静默覆盖另一个预设（改名时还会残留旧预设）。
+  // 新建或改名撞上已有预设时不得静默覆盖另一个预设（改名时还会残留旧预设）。
   it('R10A-10：改名为已有预设名时拒绝，两个预设都保持原样', async () => {
     const settings = createSettings();
     const { store } = await importStore(settings);

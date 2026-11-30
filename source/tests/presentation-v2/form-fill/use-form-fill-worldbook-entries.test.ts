@@ -80,7 +80,7 @@ describe('useFormFillWorldbookEntries', () => {
     expect(worldbookConfig.enabledEntries.Other).toEqual([9]);
   });
 
-  // R10A-06：读取失败（服务层同样返回空数组）不能被当成「条目已不存在」清空勾选并落盘。
+  // 读取失败（服务层同样返回空数组）不能被当成「条目已不存在」清空勾选并落盘。
   it('R10A-06：某本书读取失败时保留已有勾选，不落盘', async () => {
     const config = createWorldbookConfig();
     config.enabledEntries = { CharBook: [1, 2] };
@@ -160,7 +160,7 @@ describe('useFormFillWorldbookEntries', () => {
       { uid: 2, disabled: true, isConstant: true, agentTakeoverState: 'taken_over', checked: false },
       { uid: 4, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
       { uid: 5, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
-      // R7-03：命中屏蔽词的条目也列出，默认不勾选。
+      // 命中屏蔽词的条目也列出，默认不勾选。
       { uid: 6, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
     ]);
     expect(worldbookConfig.enabledEntries.CharBook).toEqual([]);

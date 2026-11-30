@@ -2,7 +2,6 @@
  * service/runtime/state-manager.ts — 业务运行态 + 门控逻辑（settings、generationGate 等）
  *
  * 宿主 API 引用在 shared/host-api.ts，消费方直接从那里导入。
- * （旧弹窗的 jQuery 元素引用 presentation/state/ui-refs.ts 已随旧弹窗删除，R9-11。）
  */
 
 // ═══ 业务状态 + 门控逻辑（保留在本文件） ═══
@@ -598,7 +597,7 @@ export let currentAbortController_ACU: any = null;
 export let activeAbortControllers_ACU = new Set<any>();
 export let manualExtraHint_ACU = '';
 
-/** R10A-19：剧情推进登记的请求；终止填表时不应连带中止它们。 */
+/** 剧情推进登记的请求；终止填表时不应连带中止它们。 */
 const plotOwnedAbortControllers_ACU = new WeakSet<object>();
 
 export function trackAbortController_ACU(controller: any, owner?: 'plot') {
@@ -701,7 +700,7 @@ export function requestTableFillStop_ACU(): void {
   tableFillStopSeq_ACU += 1;
   _set_wasStoppedByUser_ACU(true);
   if (isAutoUpdatingCard_ACU) tableFillStopLatched_ACU = true;
-  // R10A-19：只终止填表请求，不连带中止正在进行的剧情推进规划
+  // 只终止填表请求，不连带中止正在进行的剧情推进规划
   abortAllActiveRequests_ACU({ keepPlot: true });
   // 兜底：请求不响应中止时，过一段时间仍是同一轮就强制放开，避免填表永久锁死直到刷新页面
   const runSeqAtStop = fillRunSeq_ACU;

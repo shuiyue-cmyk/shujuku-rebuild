@@ -1,5 +1,5 @@
 /**
- * theme-store — 新 UI 主题状态（D14 / D16 / P0-4）
+ * theme-store — 新 UI 主题状态
  *
  * 设计要点：
  * - 内置主题 id 不可变，切换主题 = 切 activeId
@@ -117,7 +117,7 @@ function isSafeTokenValue(value: unknown): value is string {
   if (!trimmed || trimmed.length > MAX_TOKEN_VALUE_LENGTH) return false;
   if (/[;{}<>!]/.test(trimmed)) return false;
   if (trimmed.includes('/*') || trimmed.includes('*/')) return false;
-  // R10B-16：反斜杠转义可把 url 写成「\75 rl(」绕过字面匹配，token 里一律不收转义
+  // 反斜杠转义可把 url 写成「\75 rl(」绕过字面匹配，token 里一律不收转义
   if (trimmed.includes('\\')) return false;
   // 能让界面加载外部资源的函数（含带前缀的 image-set）一律拒绝
   if (/(?:^|[^a-z-])(?:-[a-z]+-)?(?:url|image-set|image|src|cross-fade|element|paint)\s*\(/i.test(trimmed)) return false;

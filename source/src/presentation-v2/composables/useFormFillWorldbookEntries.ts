@@ -55,7 +55,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
   const status = ref<FormFillEntryLoadStatus>('idle');
   const error = ref('');
 
-  /** R10B-17：只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
+  /** 只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
   let loadSeq = 0;
 
   async function loadEntries(bookNames: string[]): Promise<void> {
@@ -85,7 +85,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
         const visibleBookEntries = bookEntries.filter((entry: any) => isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook));
         const visibleUidSet = new Set(visibleBookEntries.map((entry: any) => String(entry?.uid)));
 
-        // R10A-06：读取失败（服务层同样返回空数组）或读到空书时不动勾选——无法区分「条目已删」与「暂时读不到」，
+        // 读取失败（服务层同样返回空数组）或读到空书时不动勾选——无法区分「条目已删」与「暂时读不到」，
         // 清理会把用户的勾选永久抹掉。
         const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
         if (readUnreliable) {
@@ -115,7 +115,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
           const displayView = buildWorldbookEntryDisplayView_ACU(entry, snapshotEntry);
           const agentState = resolveWorldbookEntryTakeoverState_ACU(entry, !!skillMeta, snapshotEntry);
           const blockedByDefault = isWorldbookEntryBlockedByDefault_ACU(entry);
-          // 命中屏蔽词的条目不属于「默认已发送」，只能靠显式勾选参与（R7-03）。
+          // 命中屏蔽词的条目不属于「默认已发送」，只能靠显式勾选参与。
           const isDefaultActive = cfgSource === 'active'
             && !blockedByDefault
             && !displayView.disabled
@@ -185,7 +185,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
     });
   }
 
-  /** 批量改勾选：只动 scope 内条目（R10B-05），再按展示状态回写涉及的书。 */
+  /** 批量改勾选：只动 scope 内条目，再按展示状态回写涉及的书。 */
   function applyBulkSelection(scope: WorldbookEntryScope_ACU, nextChecked: (e: any) => boolean): void {
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const touchedBooks = new Set<string>();

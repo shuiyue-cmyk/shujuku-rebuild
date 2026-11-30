@@ -37,7 +37,3 @@ export function addDataIsolationHistory_ACU(code: string, { save = true } = {}):
     );
     if (save) saveGlobalMeta_ACU();
 }
-
-// ensureProfileExists_ACU、switchIsolationProfile_ACU（业务编排）与只供隔离码管理 UI 用的
-// getDataIsolationHistory_ACU / removeDataIsolationHistory_ACU 已一并删除：隔离码切换 UI 已下线，
-// 全库无任何调用方（第二轮复审 G11 跨组线索 1）。历史列表仍由设置加载时 add/normalize 维护。

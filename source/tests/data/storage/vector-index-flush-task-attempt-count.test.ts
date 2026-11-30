@@ -1,6 +1,6 @@
 /**
  * tests/data/storage/vector-index-flush-task-attempt-count.test.ts
- * V1-a：flush task attemptCount 生命周期验收。
+ * flush task attemptCount 生命周期验收。
  * claim（status→flushing）逐次自增；markReady 成功写 ready 时必须归零，
  * 否则跨代累计会在 5 次上限处被 flush queue 误判为 failed_terminal。
  *

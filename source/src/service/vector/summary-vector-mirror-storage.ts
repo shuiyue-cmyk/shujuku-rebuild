@@ -225,7 +225,7 @@ export async function persistSummaryVectorMirrorManifestPrepared_ACU(params: {
         ...scope,
         manifestHash,
     });
-    // 与 pack 同口径：内容寻址路径已存在且内容一致时复用既有对象（R5-03）。
+    // 与 pack 同口径：内容寻址路径已存在且内容一致时复用既有对象。
     // 不得重新上传并降级成 prepared，失败回收也不能删除它——旧 checkpoint 可能正引用这份 manifest。
     const existing = await readVectorIndexJsonFile_ACU<SummaryVectorMirrorManifestRows_ACU>(path);
     if (existing.ok && existing.data) {

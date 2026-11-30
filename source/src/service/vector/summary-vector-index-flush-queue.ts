@@ -57,11 +57,11 @@ function computeFlushRetryBackoffMs_ACU(attemptCount: number): number {
     const backoff = SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU * Math.pow(2, attempts - 1);
     return Math.min(backoff, SUMMARY_VECTOR_INDEX_FLUSH_RETRY_BACKOFF_MAX_MS_ACU);
 }
-/** T4：credential cooldown 默认时长（毫秒）。403/401 后同凭据在其他 scope 也停止重试。 */
+/** credential cooldown 默认时长（毫秒）。403/401 后同凭据在其他 scope 也停止重试。 */
 const SUMMARY_VECTOR_INDEX_CREDENTIAL_COOLDOWN_MS_ACU = 30 * 60_000;
 const summaryVectorFlushTimers_ACU = new Map<string, ReturnType<typeof setTimeout>>();
 const summaryVectorFlushRunning_ACU = new Set<string>();
-/** T4：credential 指纹 → cooldown 截止时间。仅存哈希不存明文 apiKey。 */
+/** credential 指纹 → cooldown 截止时间。仅存哈希不存明文 apiKey。 */
 const summaryVectorCredentialCooldowns_ACU = new Map<string, { until: number; reason: string }>();
 
 export interface SummaryVectorIndexFlushQueueOptions_ACU {
@@ -281,7 +281,7 @@ function scheduleFlushTaskTimer_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU)
     summaryVectorFlushTimers_ACU.set(task.scopeKey, timer);
 }
 
-/** T4：查询 credential cooldown 是否仍生效。命中返回 reason，否则返回 null。 */
+/** 查询 credential cooldown 是否仍生效。命中返回 reason，否则返回 null。 */
 function getActiveCredentialCooldown_ACU(credentialFingerprint: string): { until: number; reason: string } | null {
     if (!credentialFingerprint) return null;
     const entry = summaryVectorCredentialCooldowns_ACU.get(credentialFingerprint);
@@ -293,7 +293,7 @@ function getActiveCredentialCooldown_ACU(credentialFingerprint: string): { until
     return entry;
 }
 
-/** T4：记录 credential cooldown（仅存指纹，不存明文）。换 key（指纹变化）自动失效。 */
+/** 记录 credential cooldown（仅存指纹，不存明文）。换 key（指纹变化）自动失效。 */
 function recordCredentialCooldown_ACU(credentialFingerprint: string, reason: string): void {
     if (!credentialFingerprint) return;
     summaryVectorCredentialCooldowns_ACU.set(credentialFingerprint, {
@@ -306,7 +306,7 @@ function recordCredentialCooldown_ACU(credentialFingerprint: string, reason: str
     });
 }
 
-/** T4：显式解除全部 credential cooldown（手动重建成功 / 用户换 key 后）。 */
+/** 显式解除全部 credential cooldown（手动重建成功 / 用户换 key 后）。 */
 export function clearSummaryVectorIndexCredentialCooldowns_ACU(): void {
     summaryVectorCredentialCooldowns_ACU.clear();
     logSummaryVectorIndexIdentityEvent_ACU('debug', 'flush', 'credential_cooldown_cleared', {
@@ -486,7 +486,7 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
     summaryVectorFlushRunning_ACU.add(task.scopeKey);
     clearFlushTimer_ACU(task.scopeKey);
     try {
-        // T4：credential cooldown 检查——同一凭据（endpoint+model+apiKey 指纹）近期
+        // credential cooldown 检查——同一凭据（endpoint+model+apiKey 指纹）近期
         // 401/403 后，其他 scope 的 flush 也不再发起 embedding 请求，避免重复扣费。
         try {
             const cooldownConfig = getEffectiveSummaryVectorIndexConfig_ACU();
@@ -606,7 +606,7 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
             return { success: true, skipped: result.skipped, reason: result.reason, result };
         }
         const error = result.errors?.join('; ') || result.reason || 'summary_vector_index_flush_failed';
-        // T4：credential 类失败（401/403）记录跨 scope cooldown，
+        // credential 类失败（401/403）记录跨 scope cooldown，
         // 同一凭据在其他聊天（scope）也停止立即重试，避免重复扣费。
         if (result.credentialFingerprint) {
             recordCredentialCooldown_ACU(result.credentialFingerprint, error);

@@ -210,7 +210,7 @@ function createPlan_ACU(plan: Omit<RecoveryPlan_ACU, 'planId'>): V2RecoverySumma
     // 同 scope 旧计划：直接替换（原有语义）。
     // 跨 scope（chat 引用或 chatKey 与当前不符）的旧计划：无条件淘汰。被放弃的诊断计划
     // 持有整个 chat 数组的强引用与 candidateData 全量克隆，跨聊天来回诊断会累积占用内存
-    // 且永不清理（计划本就要求同 scope 才能提交，跨聊天保留无用途）。G04-05。
+    // 且永不清理（计划本就要求同 scope 才能提交，跨聊天保留无用途）。
     if (hasSamePlanScope_ACU(existingPlan, next)
       || existingPlan.chat !== next.chat
       || existingPlan.chatKey !== next.chatKey) {

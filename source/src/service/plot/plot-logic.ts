@@ -84,7 +84,7 @@ export function ensureTagRulesCompat_ACU(targetSettings: Record<string, any>) {
     const plot = targetSettings.plotSettings;
     if (!plot || typeof plot !== 'object') return;
 
-    // 只在字段缺失时补默认规则（R8-06）：空数组是用户主动删光规则的选择，必须保留，
+    // 只在字段缺失时补默认规则：空数组是用户主动删光规则的选择，必须保留，
     // 否则每次加载设置都会把默认排除规则悄悄补回来，用户无法让剧情推进读到完整上下文。
     const extractRulesMissing = !Array.isArray(plot.contextExtractRules);
     const excludeRulesMissing = !Array.isArray(plot.contextExcludeRules);
@@ -919,7 +919,7 @@ export function getLastOptimizedMessageIndex_ACU() {
       if (runtimeIndex >= 0) return runtimeIndex;
     }
 
-    // 有 messageId 却找不到（楼层已删）时不按楼号回退（R8-09，与 getOriginalContent_ACU 同口径）：
+    // 有 messageId 却找不到（楼层已删）时不按楼号回退（与 getOriginalContent_ACU 同口径）：
     // 楼号此时指向的是另一条楼，「重新优化」会作用在用户没选的那一楼上。下面的标记扫描按楼层自身的原文标记认定，不受影响。
     if (cachedBase?.messageId == null
       && Number.isInteger(cachedBase?.messageIndex) && cachedBase.messageIndex >= 0 && isAiFloor_ACU(chat[cachedBase.messageIndex])) {

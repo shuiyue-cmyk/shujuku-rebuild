@@ -131,7 +131,7 @@ async function extensionMain() {
 
     const ready = await waitForHostApi();
     if (!ready) {
-        // [M5] 超时中止时尚未做任何实质初始化（事件监听/UI 挂载都未开始），
+        // 超时中止时尚未做任何实质初始化（事件监听/UI 挂载都未开始），
         // 回滚 checkAndMarkInstance 的置位，避免标记永久占位拦死后续启动
         //（配合 runtime-env.checkAndMarkInstance 的旧实例 DOM 根接管判定双保险）。
         releaseInstanceMark();

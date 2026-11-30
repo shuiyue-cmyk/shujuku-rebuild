@@ -1,20 +1,6 @@
 /**
- * tests/shared/ddl-column-projection-memo.test.ts
- * P1-p：getSheetColumnProjection_ACU 的 DDL 重解析记忆化。
- *
- * 该函数被 UI 与生成链 19 处共用（prompt 组装、模板范围投影、注入引擎、SQL 表服务、
- * 可视化器…），每次调用都要把整条 DDL 从零重解一遍（含逐列分词、注释剥离、
- * DEFAULT 表达式扫描与多趟正则）。而它的输入只有三样：
- *   ① DDL 串（sourceData.ddl）
- *   ② 表头行 content[0]
- *   ③ 隐藏列配置 sourceData.hiddenPhysicalColumns
- * 其中只有 ① 需要重解析（②③ 是逐元素读取），因此记忆化 ① 的解析产物，
- * ②③ 每次现读现算——这样既省掉整条 DDL 的重解析，又不会把可变结果对象
- * 交给多个调用方共享（本仓 v9.6.6 有过「共享引用被就地改」的事故）。
- *
- * 判别点（test-audit 2026-09-29 后）：三条失效路径、与朴素实现逐字相等、
- * 失败路径不记忆化（每次都抛、warn 每次都发）。「命中计数（同输入第二次不再重解析）」
- * 已按 junk patterns 删除（纯计数钉子；正确性由逐字等价 keeper 锁定）。
+ * 列定义解析结果可按 DDL 文本缓存，表头和隐藏列配置每次重新读取。
+ * 测试覆盖输入变化、返回值隔离、解析失败及与未缓存实现的等价性。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -111,9 +97,6 @@ describe('getSheetColumnProjection_ACU DDL 解析记忆化', () => {
     __resetSheetColumnProjectionMemoForTests_ACU();
   });
 
-  // NOTE(test-audit 2026-09-29)：此处曾有「同输入第二次调用不再重解析 DDL」，
-  // 断言 ddlParses/memoHits 精确计数（19 处共用只付一次解析成本）。
-  // 输出正确性由下条「与朴素实现逐字相等」keeper 锁定，纯计数用例整条删除。
 
   it('与朴素实现对同一批 fixture 逐字相等（含异常文案）', () => {
     FIXTURES.forEach(([name, sheet]) => {

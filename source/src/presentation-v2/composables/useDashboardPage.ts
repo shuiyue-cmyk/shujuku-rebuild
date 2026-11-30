@@ -140,7 +140,7 @@ export interface DashboardPageState {
 
 export interface DashboardFlightModeOptions {
   confirmTemplateScopeChange?: boolean;
-  /** 弹确认框前拍下的所属聊天；确认后聊天已切换就不执行（R10A-04）。 */
+  /** 弹确认框前拍下的所属聊天；确认后聊天已切换就不执行。 */
   scope?: ChatActionScope_ACU | null;
 }
 

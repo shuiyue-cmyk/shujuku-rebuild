@@ -1,6 +1,6 @@
 /**
  * tests/shared/sheet-physical-name-memo.test.ts
- * P1-7：物理表名解析 map 化（O(S²) → O(S)）+ toAsciiSlug 记忆化。
+ * 物理表名解析 map 化（O(S²) → O(S)）+ toAsciiSlug 记忆化。
  *
  * 现状形态：热循环里逐张表调 getPhysicalTableNameForSheet_ACU，而它每次都
  * 把**整份** table data 重新 resolve 一遍（Object.keys + sort + 每表两次拼音

@@ -1001,7 +1001,7 @@ describe('migrateLegacyStorageToV2OnLoad_ACU', () => {
   });
 
 
-  // R2B-08：迁移只替换表格字段，消息对象身份不变；保存失败回滚还原原字段引用而非克隆。
+  // 迁移只替换表格字段，消息对象身份不变；保存失败回滚还原原字段引用而非克隆。
   it('R2B-08：迁移成功与保存失败回滚都保持消息对象身份', async () => {
     const data = { sheet_0: sheet('背包') } as any;
     const legacyField = { sheet_0: data.sheet_0 };

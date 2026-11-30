@@ -1,5 +1,5 @@
 /**
- * plot-preset-store — 剧情推进页状态边界（D23）
+ * plot-preset-store — 剧情推进页状态边界
  *
  * Vue 组件只读写本 store；旧 settings_ACU 与 service 调用集中在这里。
  * 与 api-preset-store 一致：单下拉、当前活动 / 全局默认、抽屉里增删改。
@@ -53,7 +53,7 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value ?? null));
 }
 
-/** R10B-12：改动前拍下 plotSettings，保存失败时原地还原（运行时可能持有同一个对象引用）。 */
+/** 改动前拍下 plotSettings，保存失败时原地还原（运行时可能持有同一个对象引用）。 */
 function snapshotPlotSettings_ACU(): Record<string, any> {
   ensureSettingsShape();
   return clone(settings_ACU.plotSettings as Record<string, any>);
@@ -288,7 +288,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const oldName = String(originalName || '').trim();
       const idxByNew = list.findIndex((p: any) => p?.name === newName);
       const idxByOld = oldName ? list.findIndex((p: any) => p?.name === oldName) : -1;
-      // R10A-10：新建或改名撞上另一个已有预设时 fail-closed，不静默覆盖它（改名时还会残留旧预设）。
+      // 新建或改名撞上另一个已有预设时 fail-closed，不静默覆盖它（改名时还会残留旧预设）。
       if (idxByNew >= 0 && newName !== oldName) return false;
 
       if (oldName && oldName !== newName && idxByOld >= 0 && idxByNew < 0) {
@@ -346,7 +346,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return saved;
     },
 
-    /** R10B-04：导入前列出会被同名覆盖的已有预设；JSON 无效或没有有效预设时返回 null。 */
+    /** 导入前列出会被同名覆盖的已有预设；JSON 无效或没有有效预设时返回 null。 */
     listImportConflicts(json: string): string[] | null {
       let parsed: any;
       try {
@@ -391,7 +391,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
 
       if (!firstImportedName) return null;
       plot.promptPresets = list;
-      // R10B-04：覆盖到当前生效预设时同步应用到运行时，否则运行时仍按旧内容执行
+      // 覆盖到当前生效预设时同步应用到运行时，否则运行时仍按旧内容执行
       const activeName = getCurrentRuntimePlotPresetName_ACU({ fallbackToGlobal: true });
       const activeImported = activeName ? list.find((preset: any) => preset?.name === activeName) : null;
       if (activeImported && presetPayloads.includes(activeImported)) {

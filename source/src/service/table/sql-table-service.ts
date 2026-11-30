@@ -539,7 +539,7 @@ export function captureSqlTableApplyScope_ACU(options: {
     : projectedWithRows.skippedSheets;
   if (skippedSheets.length > 0) {
     // 脱敏诊断：只记录 sheetKey / 显示名 / 空列序号，不记录数据行、DDL 或聊天正文。
-    // 术语（S3-7）：这是「结构跳过」而非「休眠」——不产生 hide 记录、不进休眠清单，修正表头即自动恢复。
+    // 术语：这是「结构跳过」而非「休眠」——不产生 hide 记录、不进休眠清单，修正表头即自动恢复。
     logWarn_ACU(`[SqlTableService] 模板存在非首列空业务表头的表，SQL 填表中将结构跳过（不产生休眠记录）: ${
       skippedSheets
         .map(skip => `${skip.sheetKey}(${skip.name}) 空列[${skip.emptyHeaderIndexes.join(',')}]`)
@@ -633,7 +633,7 @@ function buildRowIdReservationsByRuntimeTable_ACU(
   additionalReservations?: Map<string, Set<string>>,
 ): Map<string, Set<string>> {
   const reservations = new Map<string, Set<string>>();
-  // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+  // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
   const physicalNames = createPhysicalTableNameResolver_ACU(tableData);
   for (const [sheetKey, value] of Object.entries(tableData || {})) {
     if (!sheetKey.startsWith('sheet_')) continue;
@@ -733,7 +733,7 @@ export function freezeRuntimeSchemaFromData_ACU(
   if (!runtimeData || typeof runtimeData !== 'object') return null;
   const bySheetKey = new Map<string, FrozenSheetRuntimeSchema_ACU>();
   const activeKeys = activeSheetKeys ? activeSheetKeys : new Set(Object.keys(runtimeData).filter(key => key.startsWith('sheet_')));
-  // P1-7：物理表名整库只解析一次（惰性：解析点仍在下方 descriptor 守卫之后，
+  // 物理表名整库只解析一次（惰性：解析点仍在下方 descriptor 守卫之后，
   // 守卫命中提前 return 时与逐表形态一样一次都不解析、不抛撞名错）。
   const physicalNames = createPhysicalTableNameResolver_ACU(runtimeData);
   for (const sheetKey of Object.keys(runtimeData).filter(key => key.startsWith('sheet_'))) {
@@ -1149,7 +1149,7 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
 }
 
 /**
- * 外部写入（原生 SQL API、CRUD、SQL 控制台）的隐藏列守卫（R9-04）：
+ * 外部写入（原生 SQL API、CRUD、SQL 控制台）的隐藏列守卫：
  * 只检查数据变更语句；原生 SQL API 允许的 CREATE/ALTER/DROP 是既定公开面，不在此拒绝。
  */
 function assertExternalWriteSkipsHiddenColumns_ACU(statements: string[], tableData: Record<string, any>): void {
@@ -1236,7 +1236,7 @@ export function assertNoHiddenPhysicalColumnMutations_ACU(
 
 /**
  * row_id 由系统分配：AI 用 UPDATE 改行号时，行锁按旧行号把整行补回、新行号那份也留着，
- * 表里就多出一条重复行（D04-01）。只拦 SET 里的赋值目标；拿 row_id 做条件或取值照常放行。
+ * 表里就多出一条重复行。只拦 SET 里的赋值目标；拿 row_id 做条件或取值照常放行。
  */
 function assertUpdateDoesNotAssignRowId_ACU(tokens: SqlMutationIdentifierToken_ACU[], actionIndex: number): void {
   const setIndex = tokens.findIndex((token, index) => index > actionIndex
@@ -1684,7 +1684,7 @@ export class SqlTableService implements ITableStorageProvider {
    * 仅保留兼容入口：回放后委托 loadFromData() 初始化 runtime，
    * 防止聊天回放和 SQLite hydrate 拥有两套不同逻辑。
    *
-   * 冷入口接线（P1-c 续）：长聊天的全量回放按统一预算在 frame/entry 边界让出事件循环，
+   * 冷入口接线：长聊天的全量回放按统一预算在 frame/entry 边界让出事件循环，
    * 并接入切聊天取消信号（CHAT_CHANGED）——让出窗口内切聊时回放在边界抛
    * V2ReplayAbortedError，此处按「回放中止」返回，绝不进入 loadFromData 发布半成品 runtime。
    */
@@ -2085,7 +2085,7 @@ export class SqlTableService implements ITableStorageProvider {
     }
 
     const materializedSqlTexts: string[] = [];
-    // R2A-10：与 statements 逐条对齐的分组下标（执行方插入的补种语句为 -1）。引擎报「第 N 条语句失败」
+    // 与 statements 逐条对齐的分组下标（执行方插入的补种语句为 -1）。引擎报「第 N 条语句失败」
     // 时按实际执行的语句计数，出错分组只能在这里换算，调用方按原文条数倒推会被物化/过滤/补种打乱。
     const statementGroupIndexes: number[] = reseedPlan.inserts.map(() => -1);
     let cursor = 0;
@@ -2205,7 +2205,7 @@ export class SqlTableService implements ITableStorageProvider {
   }
 
   /**
-   * 外部写入（CRUD、原生 SQL API、SQL 控制台）与 AI 写路径同一套守卫（R9-04）：
+   * 外部写入（CRUD、原生 SQL API、SQL 控制台）与 AI 写路径同一套守卫：
    * 不得写隐藏列；改到已锁定的行/列/单元格（含外键级联改到的别的表）整笔拒绝并回滚。
    * 与 AI 路径不同，这里不做补偿：补偿语句进不了调用方的持久化语句集，冷回放会分叉。
    */
@@ -2392,7 +2392,7 @@ export class SqlTableService implements ITableStorageProvider {
   private _validateRuntimeSchema_ACU(data: TableDataObject_ACU): void {
     const actualTables = new Set(this.engine.getTableNames());
     const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
-    // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后：
+    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后：
     // 休眠表被跳过时与逐表形态一样不解析、不抛撞名错）。
     const physicalNames = createPhysicalTableNameResolver_ACU(data);
     for (const key of Object.keys(data).filter(key => key.startsWith('sheet_'))) {
@@ -2428,7 +2428,7 @@ export class SqlTableService implements ITableStorageProvider {
     try {
       const ddlMap = new Map<string, string>();
       const runtimeSchemas = this.syncBridge.getRuntimeEffectiveSchemas_ACU();
-      // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+      // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
       const physicalNames = createPhysicalTableNameResolver_ACU(data);
       for (const [key, value] of Object.entries(data)) {
         if (!key.startsWith('sheet_')) continue;
@@ -2502,7 +2502,7 @@ export class SqlTableService implements ITableStorageProvider {
     const view = this._readCanonicalView_ACU();
     if (!view) return [];
     const keys: string[] = [];
-    // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
     const physicalNames = createPhysicalTableNameResolver_ACU(view);
     for (const key of Object.keys(view)) {
       if (!key.startsWith('sheet_')) continue;
@@ -2600,7 +2600,7 @@ export class SqlTableService implements ITableStorageProvider {
         return isSqlActiveTemplateSheet_ACU(sheet);
     });
     const missingSheets: Record<string, any> = {};
-    // P1-7：整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
+    // 整库物理表名只解析一次（惰性，解析点仍在下方 continue 之后）。
     const physicalNames = createPhysicalTableNameResolver_ACU(templateData);
 
     for (const key of sheetKeys) {
@@ -2752,7 +2752,7 @@ function enforceTableLocksAfterSqlApply_ACU(
   const allStatements: string[] = [];
   const allReverted: LockRevertItem_ACU[] = [];
   let physicalNames: ReadonlyMap<string, string> | null = null;
-  // R2A-12：不能只比对语句直接写的表——引擎开着外键，作者 DDL 的 ON DELETE CASCADE 等会改到别的表。
+  // 不能只比对语句直接写的表——引擎开着外键，作者 DDL 的 ON DELETE CASCADE 等会改到别的表。
   // 所有表都参与比对；没有锁的表在下面 identities.hasAny 处即跳过，代价只是一次锁查询。
   const candidateSheetKeys = [...new Set([
     ...modifiedKeys,
@@ -2798,7 +2798,7 @@ function enforceTableLocksAfterSqlApply_ACU(
   if (allStatements.length === 0) {
     return { workingData: interimData, statements: [], reverted: [] };
   }
-  // 外部写入只判定、不补偿：由调用方整笔回滚（R9-04）。
+  // 外部写入只判定、不补偿：由调用方整笔回滚。
   if (options.detectOnly) {
     return { workingData: interimData, statements: allStatements, reverted: allReverted };
   }
@@ -2945,7 +2945,7 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
 // ═══════════════════════════════════════════════════════════════
 
 /**
- * 按分号拆分 SQL 语句：委托 shared/sql-statement-splitter 的唯一实现（R1-05，识别引号与注释）。
+ * 按分号拆分 SQL 语句：委托 shared/sql-statement-splitter 的唯一实现（识别引号与注释）。
  */
 export function splitSqlStatements(sql: string): string[] {
   return splitSqlStatements_ACU(sql);

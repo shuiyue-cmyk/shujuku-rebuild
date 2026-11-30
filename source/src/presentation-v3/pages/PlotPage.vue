@@ -147,7 +147,7 @@ function resolveEntryEmptyText(names: string[]): string {
 
 let entriesRefreshSeq = 0;
 async function refreshWorldbookEntries(): Promise<void> {
-  // R10B-17：快速切换来源/勾选世界书时，晚到的旧解析结果不得覆盖新列表
+  // 快速切换来源/勾选世界书时，晚到的旧解析结果不得覆盖新列表
   const seq = ++entriesRefreshSeq;
   let names: string[];
   try {

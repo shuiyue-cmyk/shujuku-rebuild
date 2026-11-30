@@ -1,6 +1,6 @@
 /**
  * tests/service/table/auto-fill-echo-guard.test.ts
- * [W3] 自动填表回声防重：messageId 级判重 + 与正文替换链分集合互不污染
+ * 自动填表回声防重：messageId 级判重 + 与正文替换链分集合互不污染
  *
  * 这里跑的是真实守卫 + 真实浏览器侧缓存适配器（window + localStorage 双层用替身），
  * 因为「两条链不得互相污染」只有在共用载体时才需要被证明。

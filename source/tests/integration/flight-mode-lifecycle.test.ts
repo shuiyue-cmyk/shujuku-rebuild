@@ -200,7 +200,7 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
     expect(terminalFrame.checkpoint).toMatchObject({ kind: 'full', reason: 'schema_change' });
     expect(terminalFrame.logEntries).toEqual([]);
     expect(terminalFrame.perSheetCheckpoints).toBeUndefined();
-    // R2B-07：硬删后只留最新楼层这一个 full 根，其余根降级为帧内 data_replace fallback（降级前已清掉大总结）。
+    // 硬删后只留最新楼层这一个 full 根，其余根降级为帧内 data_replace fallback（降级前已清掉大总结）。
     expect(h.chat.filter((message: any) => message.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint?.kind === 'full')).toHaveLength(1);
     for (const message of h.chat) {
       const frame = message.TavernDB_ACU_IsolatedData[''].storageFrame;
@@ -310,7 +310,7 @@ describe.each(['native', 'sqlite'] as const)('flight mode lifecycle (%s)', (mode
       // 停用后原表仍有效：fallback DDL 保留、数据不变。
       expect(h.data.sheet_chronicle.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
       expect(h.data.sheet_quan_ju.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
-      // R2B-07：硬删后只留最新楼层这一个 full 根，其余根降级为帧内 data_replace fallback（降级前已清掉大总结）。
+      // 硬删后只留最新楼层这一个 full 根，其余根降级为帧内 data_replace fallback（降级前已清掉大总结）。
       expect(h.chat.filter((message: any) => message.TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint?.kind === 'full')).toHaveLength(1);
       for (const message of h.chat) {
         const frame = message.TavernDB_ACU_IsolatedData[''].storageFrame;

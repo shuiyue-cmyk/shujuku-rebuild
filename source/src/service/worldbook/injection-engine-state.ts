@@ -117,7 +117,7 @@ import {
     // 以保留当前的数据库状态，等待一个有效的 CHAT_CHANGED 事件。
     if (!chatFileName || typeof chatFileName !== 'string' || chatFileName.trim() === '' || chatFileName.trim() === 'null') {
         if (!Array.isArray(getChatArray_ACU()) || getChatArray_ACU().length === 0) {
-            // [L9] 此处手写清空与 presentation/bootstrap/init.ts 的 clearDerivedRuntimeState_ACU / clearRuntimeForNoActiveChat_ACU 保持同步；
+            // 此处手写清空与 presentation/bootstrap/init.ts 的 clearDerivedRuntimeState_ACU / clearRuntimeForNoActiveChat_ACU 保持同步；
             // 差异：init.ts 是 presentation 层，额外 disposeStorageProvider() 并 notifyRuntimeTableCleared_ACU()；本 service 层刻意不触碰 UI/storage 生命周期。字段变动需两边同步。
             logDebug_ACU(`ACU: Received invalid chat file name "${chatFileName}" with no active chat. Clearing runtime state.`);
             releaseAgentGreenlightsOfPreviousChat_ACU(false);
@@ -149,7 +149,7 @@ import {
     // 同一聊天重复 CHAT_CHANGED、启动恢复不算离开：保留本聊天上一轮的放行，重新生成还要用。
     // identifier 为空串 = 本会话还没确立过任何聊天（启动阶段宿主在 startup_restore 之前补发
     // CHAT_CHANGED，或无聊天清空后首开）：不存在「上一聊天」可收回，同样不算切换，
-    // 否则会把刷新前物理保留的上一轮绿灯误清掉（G08-06）。
+    // 否则会把刷新前物理保留的上一轮绿灯误清掉。
     const switchedToAnotherChat_ACU = reason === 'chat_changed'
       && previousChatFileIdentifier_ACU !== ''
       && previousChatFileIdentifier_ACU !== cleanChatName_ACU(chatFileName);
@@ -169,7 +169,7 @@ import {
     resetPlotAgentWorldbookSessionSnapshot_ACU();
 
     _set_currentJsonTableData_ACU(null);
-    // 只写进运行时、还没落盘的外部写入登记随运行时一起作废（D05-08）
+    // 只写进运行时、还没落盘的外部写入登记随运行时一起作废
     clearRuntimeOnlyPendingSheets_ACU();
     _set_independentTableStates_ACU({});
     _set_allChatMessages_ACU([]);
@@ -183,7 +183,7 @@ import {
     generationGate_ACU.lastGeneration = null;
     generationGate_ACU.generationSeq = 0;
     generationGate_ACU.activeGenerations = [];
-    // 配对歧义隔离只对上一聊天的那批上下文有意义；带过来会把新聊天 60 秒内的生成结束全拦下（D01-04）。
+    // 配对歧义隔离只对上一聊天的那批上下文有意义；带过来会把新聊天 60 秒内的生成结束全拦下。
     generationGate_ACU.generationEndMatchQuarantineUntil_ACU = 0;
 
     logDebug_ACU(
@@ -255,7 +255,7 @@ import {
       return '';
   }
 
-  // deleteAllGeneratedEntries_ACU 统一用 pipeline 的实现（此前两份逐字复制，修一处漏一处，R6-12）。
+  // deleteAllGeneratedEntries_ACU 统一用 pipeline 的实现（此前两份逐字复制，修一处漏一处）。
 
   // =========================
   // [可视化删表-硬删除] 追溯整个聊天记录，删除指定 sheetKey 的所有本地表格数据（新版+旧版）

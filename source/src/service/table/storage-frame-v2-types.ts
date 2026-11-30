@@ -263,7 +263,7 @@ export interface TableSheetCheckpointV2_ACU {
   manualRefillProgress?: ManualRefillProgressV2_ACU;
   baseRevision?: string | null;
   /**
-   * 休眠溯源（S3-4）：仅 timeline.kind === 'sheet_hide' 的 checkpoint 可携带，
+   * 休眠溯源：仅 timeline.kind === 'sheet_hide' 的 checkpoint 可携带，
    * 记录休眠前活跃的模板预设名。展示性可选字段，回放与校验不依赖它。
    */
   hideSourcePresetName?: string;

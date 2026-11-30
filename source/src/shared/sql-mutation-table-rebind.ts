@@ -487,7 +487,7 @@ function collectMutationColumnReplacements_ACU(
     }
   } else if (actionValue === 'INSERT' || actionValue === 'REPLACE') {
     // 列清单：只认「目标表名后紧跟 (」的括号（tokenizer 不产出括号 token）。无列清单的
-    // INSERT … VALUES (NULL, datetime('now')) 里第一个 depth+1 token 落在 VALUES 内，不是列（R7-09）。
+    // INSERT … VALUES (NULL, datetime('now')) 里第一个 depth+1 token 落在 VALUES 内，不是列。
     const columnListIndex = targetRange ? targetRange.tail + 1 : -1;
     const columnListToken = values[columnListIndex];
     const openIndex = targetRange && columnListToken && columnListToken.depth === actionDepth + 1
@@ -518,7 +518,7 @@ function collectMutationColumnReplacements_ACU(
   // 排除函数调用、AS 后别名、限定符点号左侧、关键字。已处理的 token 用 start 去重。
   for (let index = 0; index < values.length; index += 1) {
     const token = values[index];
-    // 目标表名本身（及其限定链）不是列：列别名恰好与表名同名时不能把表名改成列名（R7-09）。
+    // 目标表名本身（及其限定链）不是列：列别名恰好与表名同名时不能把表名改成列名。
     if (targetRange && index >= targetRange.head && index <= targetRange.tail) continue;
     if (valuesClause && index >= valuesClause.start && index < valuesClause.end) continue;
     if (isNonColumnKeyword_ACU(values, index)) continue;

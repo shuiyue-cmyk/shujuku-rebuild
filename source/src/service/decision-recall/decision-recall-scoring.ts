@@ -34,7 +34,7 @@ export const DECISION_RECALL_LEVELS_ACU: readonly { label: string; score: number
 
 /**
  * 分数 → 最近的档位标签（展示用，如「3.50 分 · 一般相关」）。
- * 全库唯一出处（G01-03）：runtime 与决策召回页的测试输出都用这一份；平分取较低档。
+ * 全库唯一出处：runtime 与决策召回页的测试输出都用这一份；平分取较低档。
  */
 export function decisionRecallLevelLabel_ACU(score: number): string {
   return DECISION_RECALL_LEVELS_ACU.reduce((best, level) => (Math.abs(level.score - score) < Math.abs(best.score - score) ? level : best)).label;

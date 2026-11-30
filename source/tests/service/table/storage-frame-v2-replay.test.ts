@@ -381,7 +381,7 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     ]);
   });
 
-  // R2B-10：回放对已存储语句再分句；带参数的语句若被（注释里的分号）切成多条，后续参数全部错位。
+  // 回放对已存储语句再分句；带参数的语句若被（注释里的分号）切成多条，后续参数全部错位。
   function chatWithSqlSheetBatch(statements: string[], params: any[][]) {
     return [{
       is_user: false,
@@ -5666,7 +5666,7 @@ describe('deriveSheetLifecycleFromFramesV2_ACU', () => {
     expect(projection.activeSheetKeys).toEqual(['sheet_kept']);
     expect(projection.hiddenSheetKeys).toEqual(['sheet_hidden']);
     expect(projection.statusBySheetKey.sheet_hidden.restoreSourceData?.content).toEqual(hidden.content);
-    // 休眠溯源（S3-4）：基底前回收的 hide 证据同样附带 createdAt。
+    // 休眠溯源：基底前回收的 hide 证据同样附带 createdAt。
     expect(projection.statusBySheetKey.sheet_hidden.lastTimelineCreatedAt).toBe(2);
   });
 

@@ -42,7 +42,7 @@ vi.mock('../../../src/data/repositories/profile-repo', () => ({
 }));
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: h.toast }));
 vi.mock('../../../src/presentation/theme/custom-confirm', () => ({ showCustomConfirm_ACU: h.confirm }));
-// G12-02：重建确认的聊天身份复核走真实的 chat-action-scope，只把身份源（state-manager）换成可控值
+// 重建确认的聊天身份复核走真实的 chat-action-scope，只把身份源（state-manager）换成可控值
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   get currentChatFileIdentifier_ACU() { return h.chatIdentity; },
   getCurrentIsolationKey_ACU: () => '',

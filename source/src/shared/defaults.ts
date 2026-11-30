@@ -338,9 +338,7 @@ import { sha256HexSync_ACU } from './sha256-sync';
 /** 构建默认正文优化提示词组（纯数据构造，无运行时依赖）。 */
 export function buildDefaultContentOptimizationPromptGroup_ACU(): any[] {
     const src = DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
-    // 只返回深拷贝的默认提示词组。历史上此函数曾接受 mainContent 参数并把 $CONTENT 占位符
-    // 用字符串替换展开，但字符串替换会解释 `$&`/`$'`/`$`` 等特殊模式（R8-05 已在服务层改成
-    // 函数替换修掉），且该参数全库无调用方——占位符替换是运行时职责，不属于「构造默认值」。G11-03。
+    // 返回默认提示词的副本，留待运行时展开占位符。
     return Array.isArray(src) ? JSON.parse(JSON.stringify(src)) : [];
 }
 

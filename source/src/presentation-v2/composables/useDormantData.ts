@@ -1,5 +1,5 @@
 /**
- * useDormantData — 休眠数据可见性与唤醒（S3-4）的 UI 编排。
+ * useDormantData — 休眠数据可见性与唤醒的 UI 编排。
  *
  * 职责：为 DormantDataPanel 提供休眠表/休眠列清单状态、刷新与唤醒动作。
  * 清单读取直连 dormant-data-service（presentation-v2 约定：composable 直连 service）；

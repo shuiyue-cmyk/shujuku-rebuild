@@ -21,7 +21,7 @@ import {
 
   export function exportCombinedSettings_ACU() {
     try {
-        // R9-07：提示词读设置（旧实现读已停用弹窗的 DOM，恒为空，导出永远失败）；与 V2 共用导出内容。
+        // 提示词读设置（旧实现读已停用弹窗的 DOM，恒为空，导出永远失败）；与 V2 共用导出内容。
         const combinedData = buildCombinedSettingsExportPayload_ACU();
         if (!Array.isArray(combinedData.prompt) || combinedData.prompt.length === 0) {
             showToastr_ACU('warning', '没有可导出的提示词。');

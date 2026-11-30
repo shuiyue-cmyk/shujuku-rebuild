@@ -133,8 +133,7 @@ export async function loadAgentWorldbookSnapshot_ACU(): Promise<AgentWorldbookSn
         const title = normalizeGeneratedComment_ACU(raw, isolationPrefix);
         // 正文逐字保留宿主原文（含首尾空白）：它会被精读回灌和终审证据原样引用，
         // 裁掉就等于让模型读到的设定与用户写的不是同一份。判空才用 trim 后的结果。
-        // 类型口径与主注入管线一致（pipeline 的 entry.content || ''）：非字符串照常强转，
-        // 不在本次「不 trim」范围内顺手改成丢弃整条。
+        // 非字符串仍转成字符串，以便按正文处理。
         const content = String(raw.content ?? '');
         // 纪要另由事件概览/快照呈现，不在世界书资料域重复暴露。
         if (isSummaryEntryComment_ACU(title)) continue;

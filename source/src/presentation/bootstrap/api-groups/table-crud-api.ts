@@ -35,7 +35,7 @@ function getEnglishTableName(tableData: Record<string, any>, sheetKey: string): 
 }
 
 /**
- * CRUD 开放 API 与 AI 填表/SQL 差异回滚共用同一套身份锁判定（S2-2）：
+ * CRUD 开放 API 与 AI 填表/SQL 差异回滚共用同一套身份锁判定：
  * 锁不再只防 AI，也防外部脚本。返回冲突描述；null 表示无锁冲突。
  * - update：目标行被行锁锁定、目标列被列锁锁定、或目标格被单元格锁锁定时拒绝；
  * - delete：目标行被行锁锁定或含任一锁定单元格时拒绝（与 SQL 模式回滚语义一致）。
@@ -307,7 +307,7 @@ function toBooleanOption_ACU(value: any): boolean {
 
 /**
  * 旧调用约定允许把写入选项放在行数据里（如 insertRow('表', { 名称: 'x', isImportMode: true })）。
- * 读作选项后必须从数据里剔除，否则 SQLite 分支会把它当列名整笔拒绝（R9-06）。
+ * 读作选项后必须从数据里剔除，否则 SQLite 分支会把它当列名整笔拒绝。
  */
 const ROW_DATA_OPTION_KEYS_ACU = ['isImportMode', 'skipNotify', 'silent'];
 
@@ -317,7 +317,7 @@ function stripRowDataOptionKeys_ACU(rowData: Record<string, any>): Record<string
     return data;
 }
 
-/** row_id 是行身份（锁、向量索引都按它挂靠），CRUD 不允许改写（R9-05）。 */
+/** row_id 是行身份（锁、向量索引都按它挂靠），CRUD 不允许改写。 */
 function isRowIdColumn_ACU(englishColName: string, rawColName: string): boolean {
     return englishColName === 'row_id' || String(rawColName).trim() === 'row_id';
 }
@@ -511,7 +511,7 @@ async function finalizeTableEditAfterCommit_ACU(
     options: TableCrudMutationOptions_ACU,
 ): Promise<void> {
     let didNotifyThroughRefresh = false;
-    // S2-1：skipChatSave 提交只改运行时未写聊天帧，通知回调时以 persisted=false 明示未落盘
+    // skipChatSave 提交只改运行时未写聊天帧，通知回调时以 persisted=false 明示未落盘
     const notifyMeta = { persisted: !options.skipChatSave };
     await refreshMergedDataAndNotifyWithUI_ACU({ skipNotify: options.skipNotify, notifyMeta });
     didNotifyThroughRefresh = !options.skipNotify;

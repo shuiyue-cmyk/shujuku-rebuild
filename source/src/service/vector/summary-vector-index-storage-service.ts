@@ -213,7 +213,7 @@ export async function finalizeSummaryVectorIndexSnapshotPublication_ACU(files: S
 
 /**
  * 已确认聊天 pointer 未持久化且已恢复运行时状态时调用。
- * V1-i：仅清内存 pending 会让 registry 里的 prepared 条目永久滞留——GC 对 prepared
+ * 仅清内存 pending 会让 registry 里的 prepared 条目永久滞留——GC 对 prepared
  * pack 无条件 retain，外置对象随代次泄漏。abort 即发布终止，finalized 永不会来，
  * 故复用回滚链路：删除外置文件、注销已删对象的 registry 条目；删除失败的对象以
  * 不带 publicationState 的孤儿形态显式登记，交由后续安全 GC 处置（可见垃圾优于隐形垃圾）。
@@ -249,7 +249,7 @@ function buildVersionedSnapshotIndexId_ACU(params: { chatKey: string; isolationK
 }
 
 /**
- * [T0a] 生成 V2 单文件快照的 writeGeneration（紧凑格式）。
+ * 生成 V2 单文件快照的 writeGeneration（紧凑格式）。
  * 格式：时间戳base36 + 2×Uint32 定宽 base36（无分隔符）。
  * - 时间戳 base36 通常 8 字符（毫秒级），2×Uint32 定宽各 7 字符 → 总长约 22，上限 24。
  * - 字符集 [a-zA-Z0-9]，不会被 normalizeFileNamePart_ACU 改写。
@@ -611,7 +611,7 @@ function buildRowIndex_ACU(indexId: string, rows: ChatSummaryVectorIndexRow_ACU[
             rowId: row.rowId,
             rowOrder: row.rowOrder,
             summaryKey: row.rowKey,
-            // 兜底指纹（G10-02）：仅在落盘行自带 sourceFingerprint 缺失时补写 legacy manifest 的 rowIndex，
+            // 兜底指纹：仅在落盘行自带 sourceFingerprint 缺失时补写 legacy manifest 的 rowIndex，
             // 全仓没有等值比较消费它。公式与 archive-service 私有版不同（多 rowOrder 字段），
             // 两者只在各自链内自洽、不可互换；镜像 V2 主链路的内容变化判定走 vectorSourceHash，与此无关。
             sourceFingerprint: row.sourceFingerprint || hashUserInput_ACU([row.rowId, row.rowOrder, row.timeSpan, row.location, row.summary, row.indexCode, row.vectorSourceText].join('\n')),
@@ -1923,7 +1923,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
     if (dimension <= 0) {
         throw new Error('交火向量快照索引缺少有效向量维度。');
     }
-    // T2：收紧——校验全部 chunk 的向量维度与首 chunk 一致，拒绝混维写入。
+    // 收紧——校验全部 chunk 的向量维度与首 chunk 一致，拒绝混维写入。
     // 混维快照在召回时会被 cosineSimilarity_ACU 判 0 分（静默召回失败），必须在写入前拦住。
     const mixedDimensionChunk = chunks.find((chunk) => (chunk.vector?.length || 0) !== dimension);
     if (mixedDimensionChunk) {
@@ -1950,7 +1950,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
             rowKey: chunk.rowKey,
             text: chunk.text,
         });
-        // T12：唯一性校验——同 chunkKey 对应不同 chunkId、或 chunkId 重复，直接拒绝。
+        // 唯一性校验——同 chunkKey 对应不同 chunkId、或 chunkId 重复，直接拒绝。
         // 旧代码用 chunkKeysByChunkId 单向映射，重复不会被发现，pack 复用时会读到歧义内容。
         const existingChunkId = chunkKeyToChunkId.get(chunkKey);
         if (existingChunkId !== undefined && existingChunkId !== chunk.chunkId) {

@@ -1,19 +1,7 @@
 /**
- * page-types — 一级页注册项的类型契约（D3 / D18 / P0-3）
- *
- * 阶段 0 锁定字段：
- * - id：唯一标识，全局稳定，未来 setActivePage(id) / 外部深链都用它
- * - title：sidebar 显示文案
- * - group：4 分组之一（沿用旧 main-popup.ts 的分组体系）
- *
- * 可见性控制（按出现顺序短路求值）：
- * - featureGate：与 router store 的 featureGates 对应；为 false / 未提供时隐藏
- *   → 用于 D7 中"暂不公开"的正文替换页
- * - visibleWhen：兜底自定义函数，true 才可见；不写视为 true
- *
- * 两档串接顺序：featureGate -> visibleWhen，任一不通过就隐藏（存储模式恒为 SQLite，已无按模式隐藏的页）。
- *
- * 灰显（仍可见、可进入）：dimmedByGate 对应的 featureGates 为 true 时侧栏入口灰显，悬停显示 dimmedHint。
+ * 页面标识全局唯一。路由保存活动页面时依赖该标识的稳定性。
+ * 可见性先检查 featureGate，再检查 visibleWhen。未注册的开关视为关闭；省略 visibleWhen 时视为可见。
+ * dimmedByGate 只控制入口灰显，页面仍可进入。悬停文案由 dimmedHint 提供。
  */
 export type AcuV2PageGroup = 'overview' | 'config' | 'feature' | 'tool' | 'developer';
 

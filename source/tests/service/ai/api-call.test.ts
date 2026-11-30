@@ -174,7 +174,7 @@ describe('callAIWithPreset_ACU', () => {
     expect(error.message.length).toBeLessThanOrEqual(2100);
   });
 
-  // G02-02：展示脱敏的形态缺口——Gemini 转接把密钥放进 ?key= 查询参数，
+  // 展示脱敏的形态缺口——Gemini 转接把密钥放进 ?key= 查询参数，
   // 上游/中转可能把请求 URL 或密钥原文回显进错误体；裸 sk-/AIza 回显同样要挡住。
   it('上游错误体回显 ?key= 查询参数与裸 sk-/AIza 密钥时同样脱敏', async () => {
     const leakedBody = [
@@ -1027,7 +1027,7 @@ describe('callAIWithResolvedPreset_ACU 传输超时', () => {
   it('transport 挂死时按 120s 超时兜底中断，错误文案区分超时', async () => {
     vi.useFakeTimers();
     try {
-      // 流式请求的 fetch 阶段只等响应头：120s 内没有响应头即判挂死（R8-02 后非流式另按输出上限计时）。
+      // 流式请求的 fetch 阶段限时等待响应头；非流式请求按输出上限计时。
       mockSettings.streamingEnabled = true;
       mockFetch.mockImplementation((_url: string, init: any) => new Promise((_resolve, reject) => {
         init.signal.addEventListener('abort', () => {

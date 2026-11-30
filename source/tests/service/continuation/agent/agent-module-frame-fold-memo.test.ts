@@ -1,19 +1,6 @@
 /**
- * tests/service/continuation/agent/agent-module-frame-fold-memo.test.ts
- *
- * 性能优化第二批 · P0-5「资料帧写路径去冗余折叠」判别测试。
- *
- * test-audit 2026-09-29 之后，计数器断言（折叠/解析次数钉死）已按 junk patterns 删除：
- * 它们把夹具算术写成契约，为正确性多加一次折叠也会误红。有意取舍：性能回退不再由 CI 捕获，
- * 绝对数字见 git 历史与 PERF-REVIEW。剩下的 keeper 只锁正确性：
- * 1. 记忆化不得改变任何折叠/规划输出——与「每次都冷解析」的朴素路径逐字相等；
- * 2. 记忆化不得污染诊断（前缀指纹失配连续两次判定一致）；
- * 3. 外来折叠自检：规划输出与本 chat 真实折叠逐字相等；
- * 4. 逐栏序号口径与融合提交回读值（输出正确即证明，不数机制次数）。
- *
- * 记忆化键的不变式（全仓 grep 实证）：对 `_qrf_continuation_agent` 的写入只有
- * writeFrame_ACU / agent-module-store 的 assignment 提交 / clearAgentModuleField，
- * 三者都是整对象替换或 delete，不存在原地 mutation；因此引用相同即内容相同。
+ * 比较帧解析缓存与逐次冷解析的结果，包括折叠、诊断、写入计划和回读。
+ * 帧写入或清理时必须整体替换或删除字段，以便按对象引用的缓存正确失效。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -80,9 +67,6 @@ beforeEach(() => {
 });
 
 describe('P0-5 折叠记忆化：整条快照写入路径', () => {
-  // NOTE(test-audit 2026-09-29)：此处曾有「单次写入的折叠次数 2→1、逐楼深度解析次数 38→1」，
-  // 把 FLOOR_COUNT=12 夹具的偶然算术值钉死为契约（为正确性多加一次折叠也会红）。
-  // 正确性由下两条逐字等价 keeper 锁定，计数断言整条删除。
   it('记忆化与「每次冷解析」的朴素路径落盘结果逐字相等', async () => {
     // chatA：走记忆化热路径；chatB：每次写入前清空记忆化，等价于旧实现的无缓存路径。
     const chatA = freshChat();
@@ -111,10 +95,6 @@ describe('P0-5 折叠记忆化：整条快照写入路径', () => {
     expect(warm.maxDeltaSeq).toBe(cold.maxDeltaSeq);
   });
 
-  // NOTE(test-audit 2026-09-29)：此处曾有「写路径换新帧对象：记忆化按引用天然失效」，
-  // 用计数器断言记忆化命中/失效（fieldParses 0→1）外加「帧对象被整体替换」的实现断言。
-  // 失效正确性由「记忆化与冷解析落盘逐字相等」keeper 覆盖（stale 记忆化会导致落盘分叉）；
-  // 「替换而非原地改写」是实现选择（改成原地改写+显式失效行为不变），一并删除。
 
   it('前缀指纹失配的诊断不被记忆化污染：连续两次折叠判定逐字一致', async () => {
     // 折叠会把「前缀指纹失配」文案 push 进 candidates[].problems，而 problems 又参与

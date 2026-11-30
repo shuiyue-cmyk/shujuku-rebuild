@@ -8,11 +8,10 @@ import { runContinuationAgentWorkflow_ACU } from '../../../../src/service/contin
 import { _set_SillyTavern_API_ACU } from '../../../../src/shared/host-api';
 
 /**
- * 复审必须修三项判别测试（T8 未提交基线，按本地脚手架重写）：
- * 1. 余量静默丢弃：usedFieldWrites + 非空最终余量不得流入结算；
- * 2. 写轮次预算溢出：maxCalls 必须计入写轮，iterations 必须含写轮；
- * 3. $FIELD 原型链：模型可控 id 不得命中原型、不得抛 TypeError 拖垮整批。
- * 先全部判红，再逐项落码。
+ * 验证逐栏写入的三项约束：
+ * 1. 已逐栏写入的派工不得再把未保存的最终余量交给结算。
+ * 2. 写轮计入调用预算和迭代次数。
+ * 3. 模型提供的 $FIELD 标识只能读取自有属性。
  */
 
 const preset_ACU = { presetName: 'p1', source: 'settings', reason: 'test' } as any;

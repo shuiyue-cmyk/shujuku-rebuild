@@ -14,7 +14,7 @@ import { stripJsonCommentsPreservingStrings_ACU } from '../../../shared/json-hel
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../../shared/stable-row-id-allocator';
 
   /**
-   * 只对 JSON 双引号字符串之外的结构文本做容错（R8-04）：字符串内的全角冒号、`\n` 转义、`'+'`
+   * 只对 JSON 双引号字符串之外的结构文本做容错：字符串内的全角冒号、`\n` 转义、`'+'`
    * 都是单元格内容，必须原样交给 JSON.parse（`\n` 由它解码成真换行）。
    */
   function mapOutsideJsonStrings_ACU(text: string, mapOutside: (segment: string) => string): string {
@@ -178,7 +178,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
     const commandLines = [];
     let commandReconstructor = '';
     let isInJsonBlock = false;
-    // 上一行停在 JSON 字符串内部：这次换行是单元格内容，拼接时写成 \n 转义而不是空格（R8-04）。
+    // 上一行停在 JSON 字符串内部：这次换行是单元格内容，拼接时写成 \n 转义而不是空格。
     let endsInsideJsonString = false;
 
     originalLines.forEach(line => {

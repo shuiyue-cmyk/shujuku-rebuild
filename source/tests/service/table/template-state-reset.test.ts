@@ -61,7 +61,7 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   setChatSheetGuideDataForIsolationKey_ACU: mocks.setGuide,
 }));
 vi.mock('../../../src/shared/utils', () => ({ logWarn_ACU: vi.fn() }));
-// S2-4：init frame 写入已收敛到 persist 层入口；此处 mock 忠实复刻其 frame 拼装行为，
+// init frame 写入已收敛到 persist 层入口；此处 mock 忠实复刻其 frame 拼装行为，
 // 入口自身的单根断言与参数校验在 storage-frame-v2-persist.test.ts 中直接单测。
 vi.mock('../../../src/service/table/storage-frame-v2-persist', () => ({
   writeInitFullCheckpointFrameV2_ACU: mocks.writeInitFrame,

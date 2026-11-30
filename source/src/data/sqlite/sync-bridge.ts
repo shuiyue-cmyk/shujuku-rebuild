@@ -470,7 +470,7 @@ export class SyncBridge {
     }
 
     // 路径 2：当前算法重算。拼音冲突会抛错，此处降级为不命中，交由其它路径兜底。
-    // P1-7：整库重算结果按 metaMap 身份缓存（metaMap 每次导出新建，WeakMap 不留引用），
+    // 整库重算结果按 metaMap 身份缓存（metaMap 每次导出新建，WeakMap 不留引用），
     // 旧形态是「每张用户表重建 metadataData + 重解析整库」= O(T²) 次拼音。
     // 缓存只放「重算结果 / 首次冲突异常」：命中冲突时仍按旧口径**每张表各发一条**
     // 同样的 warn（可观测性不变），只是不再重算。回填 physicalTableName 不会让缓存失效，
@@ -562,7 +562,7 @@ interface SheetMeta {
  * 保留批量写入的可行动诊断，但绝不把 INSERT 的 VALUES（用户业务数据）传播到日志或 UI。
  */
 function formatSqliteLoadFailure_ACU(errorMessage: string): string {
-  // R1-07：按最后一个「→」切分（贪婪匹配）——用户数据本身可能含「→」，按第一个切会把后半段 VALUES 带进诊断。
+  // 按最后一个「→」切分（贪婪匹配）——用户数据本身可能含「→」，按第一个切会把后半段 VALUES 带进诊断。
   const batchFailure = /^第 (\d+) 条语句失败:\s*([\s\S]*)\s*→\s*([\s\S]+)$/.exec(errorMessage);
   if (!batchFailure) return errorMessage;
 

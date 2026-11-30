@@ -22,7 +22,7 @@ export async function refreshMergedDataAndNotifyWithUI_ACU(
 ) {
     const result = await refreshMergedDataAndNotify_ACU();
 
-    // 1. 通知前端 (iframe context)；notifyMeta.persisted=false 表示本次更新未写入聊天持久化（S2-1）
+    // 1. 通知前端 (iframe context)；notifyMeta.persisted=false 表示本次更新未写入聊天持久化
     let didNotifyFrontend = false;
     try {
         if (!skipNotify && (topLevelWindow_ACU as any).AutoCardUpdaterAPI) {
@@ -63,7 +63,7 @@ export async function refreshMergedDataAndNotifyWithUI_ACU(
 }
 
 /**
- * 预设切换后刷新已打开的 V2 数据库编辑器（旧弹窗的预设下拉与状态卡片已随旧弹窗删除，R9-11）。
+ * 预设切换后刷新已打开的 V2 数据库编辑器（旧弹窗的预设下拉与状态卡片已随旧弹窗删除）。
  */
 export function refreshPresetUIAfterSwitch_ACU() {
     try {

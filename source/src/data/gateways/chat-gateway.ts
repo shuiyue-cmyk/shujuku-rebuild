@@ -91,7 +91,7 @@ function currentChatSaveKey_ACU(): string | null {
     try {
         const viaGetter = typeof api?.getCurrentChatId === 'function' ? api.getCurrentChatId() : undefined;
         // 空串不算有效 id、继续往下取：宿主切聊天的过渡期 getter 可能返回空串，按「同一聊天」处理会把
-        // 上一聊天的待存改动补存进新聊天（此刻数组可能还是空的，等于把新聊天存空）（D05-03）
+        // 上一聊天的待存改动补存进新聊天（此刻数组可能还是空的，等于把新聊天存空）
         const key = [viaGetter, api?.chatId, api?.this_chid].find(value => value !== undefined && value !== null && String(value) !== '');
         return key === undefined ? null : String(key);
     } catch {
@@ -220,7 +220,7 @@ export async function saveChatToHostCoalesced_ACU(): Promise<void> {
     if (chatSaveCoalesceDepth_ACU > 0 && Date.now() - chatSaveLastRealSaveAt_ACU < CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU) {
         armChatSaveDeferTimer_ACU();
         // 暂缓存盘也要同步删楼守卫的保管库：宿主删楼时连同内存里这些改动一起存盘，
-        // 不按此刻的 checkpoint 备份，删掉承载新 checkpoint 的楼层就恢复不了（D05-04）
+        // 不按此刻的 checkpoint 备份，删掉承载新 checkpoint 的楼层就恢复不了
         notifyPostChatSaveListeners_ACU();
         return;
     }

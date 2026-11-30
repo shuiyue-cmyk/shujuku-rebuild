@@ -3,7 +3,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// R10A-04：删除交火索引的确认针对弹窗时的聊天；确认期间切了聊天就不删。
+// 删除交火索引的确认针对弹窗时的聊天；确认期间切了聊天就不删。
 const chatState = vi.hoisted(() => ({ id: 'chat-a' }));
 const deleteIndex = vi.hoisted(() => vi.fn(async () => true));
 
@@ -70,7 +70,7 @@ describe('useVectorIndexConfig.statusStatsItems 排列', () => {
   });
 });
 
-// R10A-12：关键词提示词是全局设置；保存向量 API 或切聊天触发的 refresh 不得重置未保存的编辑。
+// 关键词提示词是全局设置；保存向量 API 或切聊天触发的 refresh 不得重置未保存的编辑。
 describe('useVectorIndexConfig.refresh（R10A-12）', () => {
   it('提示词有未保存修改时 refresh 不重置编辑缓冲与 dirty', async () => {
     const { useVectorIndexConfig } = await import('../../../src/presentation-v2/composables/useVectorIndexConfig');

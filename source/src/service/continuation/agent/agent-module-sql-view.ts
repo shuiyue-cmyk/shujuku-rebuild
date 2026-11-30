@@ -5,12 +5,12 @@
  * 条目 id 为主键，模块 revision 入 module_meta 表。行级 upsert/remove 与 revision
  * 校验在 SQL 层完成，变更行经 module_changes 追踪后可导出为楼层 delta 形态。
  *
- * (module,id,field) 逐栏层（S11-TT 双模 Mode F 复算用）：field_records/field_values
+ * (module,id,field) 逐栏层（复算用）：field_records/field_values
  * 物化折叠派生的分栏视图；applyFieldBatch 把一次逐栏提交接受的栏目写入作为单批次
  * 复算——乐观锁、栏名白名单与状态推导（complete/partial/legacy_unknown）与折叠语义
  * 同序；field_changes 追踪后由 exportDelta 追加导出 fieldUpserts。栏目值比较一律用
  * 键序无关的规范化 JSON。TT 适配：分栏层只跟踪栏目写集，不做领域提升、不碰领域
- * 表、不推进模块 revision（T2 锁定：partial/complete 均不投影领域数组，完整条目只
+ * 表、不推进模块 revision（partial/complete 均不投影领域数组，完整条目只
  * 由整条 writes 路径产生）；userRequirements 单例不进分栏矩阵。
  *
  * TT 适配（相对上游 0de0352）：
@@ -85,8 +85,8 @@ function moduleTable_ACU(module: AgentWritableModule_ACU): string {
 
 /* ═══════════════ 物化/释放结构计数（仅测试打开） ═══════════════
  *
- * P1-m 的一致性门要求「同一次提交内只物化一次视图、批末做一次完整复算」。
- * 这两条不变量此前只能靠读代码确认；这里给出**结构量**口径（不是墙钟）：
+ * 逐栏提交要求「同一次提交内只物化一次视图、批末做一次完整复算」。
+ * 测试按以下口径记录物化和释放次数：
  *   materializations：new SqliteEngine + init + 建 schema + 全条目装载的次数
  *   disposed：对应释放次数（物化失败路径也计入，与旧实现的 dispose 时机一致）
  * 计数默认关闭（生产路径只有一次布尔判断），仅 __reset…ForTests 打开。
@@ -135,9 +135,9 @@ export interface AgentModuleSqlRowWrite_ACU {
 }
 
 /**
- * 一次逐栏提交批次（S11-TT Mode F 复算用）。
+ * 一次逐栏提交批次（复算用）。
  * 与折叠语义同序复算：栏目写入落分栏层，再按 required 矩阵推导 complete/partial。
- * 一批一次乐观锁；分栏层不碰领域表、不推进模块 revision（T2 锁定）。
+ * 一批一次乐观锁；分栏层不碰领域表、不推进模块 revision。
  */
 export interface AgentModuleSqlFieldBatch_ACU {
   module: AgentWritableModule_ACU;
@@ -232,7 +232,7 @@ function recomputeFieldStatus_ACU(module: AgentWritableModule_ACU, fields: Map<s
 
 /**
  * 物化分栏视图：提供折叠派生视图（fields）时按原样装载；未提供时只播种空视图
- * （T2 锁定：领域条目不自动播种为 legacy_unknown——legacy_unknown 只由折叠派生，
+ * （领域条目不自动播种为 legacy_unknown——legacy_unknown 只由折叠派生，
  * SQL 视图不自创血统）。栏目 revision 沿用装载值。
  */
 function loadFieldView_ACU(engine: SqliteEngine, fields: AgentModuleFieldSnapshot_ACU | undefined): void {
@@ -366,7 +366,7 @@ interface ChangeState_ACU {
 }
 
 /**
- * 逐栏批次复算（S11-TT Mode F 提交前校验用）。
+ * 逐栏批次复算（提交前校验用）。
  * 只写分栏层：乐观锁先行；未知栏目/非法 id/空批次抛错；值未变的栏目不推进栏目
  * revision；unset 撤销不存在的栏目即空操作；丢弃无栏目的草稿即空操作。
  * 不碰领域表、不推进模块 revision——生产持久化仍走帧内 fieldUpserts delta。
@@ -561,7 +561,7 @@ function readSnapshot_ACU(engine: SqliteEngine): AgentModuleSnapshot_ACU {
 /**
  * 把折叠后的快照物化进独立内存库并返回行级视图。
  * 引擎初始化、建表或条目装载失败抛结构化错误；调用方负责 fail-closed 回退 JSON 校验链。
- * 第二参兼容两种形态：分栏快照（S11-TT 复算播种）或复用引擎（旧调用）；第三参为引擎。
+ * 第二参兼容两种形态：分栏快照（复算播种）或复用引擎（旧调用）；第三参为引擎。
  */
 export async function materializeAgentModuleSqlView_ACU(
   snapshot: AgentModuleSnapshot_ACU,

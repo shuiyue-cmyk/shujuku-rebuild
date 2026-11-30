@@ -1,6 +1,6 @@
 /**
  * tests/service/table/cold-replay-yield-wiring-2.test.ts
- * P1-c 续：另外两处冷合并入口接上让步预算 + 聊天变更取消信号。
+ * 另外两处冷合并入口接上让步预算 + 聊天变更取消信号。
  *
  * 覆盖两处此前未接线的冷入口：
  *   ① service/table/sql-table-service.ts::loadFromChat（切聊 / 冷加载，SQLite 模式）

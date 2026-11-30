@@ -259,7 +259,7 @@ export function usePlotPresetManagement() {
       error.value = '至少需要一个任务。';
       return false;
     }
-    // R10A-10：新建或改名与另一个已有预设重名时拒绝，不覆盖它。
+    // 新建或改名与另一个已有预设重名时拒绝，不覆盖它。
     if (name !== String(originalName.value || '').trim() && store.presets.some(preset => preset.name === name)) {
       error.value = `已有名为「${name}」的预设，请换一个名字。`;
       return false;
@@ -305,7 +305,7 @@ export function usePlotPresetManagement() {
   }
 
   async function importFromJsonText(text: string): Promise<boolean> {
-    // R10B-04：同名预设会被整份覆盖，先让用户确认
+    // 同名预设会被整份覆盖，先让用户确认
     const conflicts = store.listImportConflicts(text) || [];
     if (conflicts.length > 0) {
       const confirmed = await dialogStore.confirm({

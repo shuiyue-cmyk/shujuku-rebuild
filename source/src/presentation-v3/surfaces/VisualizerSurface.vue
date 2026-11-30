@@ -62,7 +62,7 @@
       </div>
 
       <main class="ub-viz__scroll" data-ub-viz-scroll>
-        <!-- R10B-15：保存进行中整页编辑控件禁用，避免输入被 store 拒绝后静默丢失 -->
+        <!-- 保存期间禁用编辑控件，避免界面接受随后会被拒绝的输入。 -->
         <fieldset class="ub-viz__page" :disabled="visualizer.isSaving">
           <p v-if="visualizer.isLoading" class="ub-viz__state">
             <i class="fa-solid fa-circle-notch fa-spin" aria-hidden="true"></i>
@@ -303,7 +303,7 @@ async function requestDeleteColumn(index: number): Promise<void> {
 }
 
 useUiCloseGuard(async () => {
-  // R10B-15：保存在途时不允许关闭（「丢弃」会复位保存状态，在途保存的收尾随后作用到已关闭的编辑器）
+  // 保存在途时不允许关闭（「丢弃」会复位保存状态，在途保存的收尾随后作用到已关闭的编辑器）
   if (visualizer.isActive && visualizer.isSaving) {
     toastStore.warning('正在保存，请等保存完成后再关闭数据库编辑器。', { muteable: false });
     return false;

@@ -179,7 +179,7 @@ describe('SqliteEngine', () => {
       engine2.dispose();
     });
 
-    // R1-07：坏数据恢复失败时旧库不能先被丢掉。
+    // 坏数据恢复失败时旧库不能先被丢掉。
     it('R1-07：二进制数据损坏时 loadFromBinary 抛错且原库保持可用', async () => {
       engine.run('CREATE TABLE keep_me (id INTEGER);');
       engine.run('INSERT INTO keep_me VALUES (7);');

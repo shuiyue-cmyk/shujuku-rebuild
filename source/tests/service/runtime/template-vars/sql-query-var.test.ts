@@ -422,7 +422,7 @@ describe('sql-query-var', () => {
       expect(evaluateOrmExpression('invalid.syntax.here')).toBe('');
     });
 
-    // R3-02：表达式来自聊天正文等不可信文本，不得被当作 JS 执行。
+    // 表达式来自聊天正文等不可信文本，不得被当作 JS 执行。
     it('计算属性 + 标签模板的绕过载荷不执行任何 JS', () => {
       // 反斜杠用字符码拼，保证 u0067 转义原样到达白名单（白名单不规范化转义，globalThis 黑名单因此被绕过）。
       const payload = 'db.背包物品表.where(""[`con`+`structor`][`con`+`structor`]`' + String.fromCharCode(92) + 'u0067lobalThis.PWNED_R302=1```)';

@@ -62,7 +62,7 @@ export interface FavoriteWorldbookWriteResult_ACU {
   /** 写入后生效的名单：保存成功为新名单；失败为回滚后的旧名单（不留「面板已改、刷新丢失」的内存脏写）。 */
   names: string[];
   saved: boolean;
-  /** 仅失败时存在：持久化失败原因，供面板如实提示（R6-08 同款修法）。 */
+  /** 仅在保存失败时返回原因，供面板提示。 */
   error?: string;
 }
 

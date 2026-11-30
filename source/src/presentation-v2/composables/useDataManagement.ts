@@ -456,7 +456,7 @@ export function useDataManagement() {
     }
   }
 
-  /** 危险操作在弹确认框前冻结所属聊天，确认后由执行函数核对（R10A-01）。 */
+  /** 危险操作在弹确认框前冻结所属聊天，确认后由执行函数核对。 */
   function captureActionScope(): ChatActionScope_ACU {
     return captureChatActionScope_ACU();
   }
@@ -532,7 +532,7 @@ export function useDataManagement() {
 
     busyAction.value = 'reset-defaults';
     let resetSnapshot: ResetTransactionSnapshot_ACU | null = null;
-    // R10A-04：每一步都现读「当前聊天」；中途切了聊天就停下，后半程不能落到新聊天。
+    // 每一步都现读「当前聊天」；中途切了聊天就停下，后半程不能落到新聊天。
     const runScope = scope ?? captureActionScope();
     let chatSwitchedMidway = false;
     const assertSameChat = () => {
@@ -547,7 +547,7 @@ export function useDataManagement() {
       if (cleanup.restoreTemplateAndPrompts && !snapshot?.templateStr) throw new Error('无法解析默认模板。');
 
       if (cleanup.restoreTemplateAndPrompts) {
-        // [V1 收敛] 委托 service 写入默认提示词（save: false，由下方统一 saveSettings_ACU 原子落盘）
+        // 委托 service 写入默认提示词（save: false，由下方统一 saveSettings_ACU 原子落盘）
         const promptReset = resetAllPromptsToDefault_ACU(undefined, { save: false });
         if (!promptReset.ok) {
           throw new Error(promptReset.message || '恢复默认提示词失败。');
@@ -651,7 +651,7 @@ export function useDataManagement() {
 
   /**
    * frozen：页面在确认框弹出前冻结的删除路径与所属聊天。路径必须用确认时的值交给服务层核对
-   * （此刻重算会与服务层同一时刻得出同一结论，「确认期间范围变化」守卫就失效了，R10B-09）。
+   * （此刻重算会与服务层同一时刻得出同一结论，「确认期间范围变化」守卫就失效了）。
    */
   async function deleteLocalData(
     mode: 'current' | 'all',
@@ -681,7 +681,7 @@ export function useDataManagement() {
         return;
       }
       if (outcome.path === 'purge') {
-        // R10A-18：收尾刷新必须 await，忙碌态等刷新完成才解除，刷新异常才能被提示
+        // 收尾刷新必须 await，忙碌态等刷新完成才解除，刷新异常才能被提示
         await applyPurgeOutcome(outcome.result);
         return;
       }

@@ -222,10 +222,8 @@ function collectManualRefillSummaryVectorCleanup_ACU(targetMessageIndices: numbe
 }
 
 function collectManualRefillExcludedSummaryRowIds_ACU(cleanups: ManualRefillSummaryVectorCleanup_ACU[]): string[] {
-    // 已知边界（改造前既有行为，本批未动）：排除集在这里被扁平成「按 rowId 全局匹配」的一个数组，
-    // 而快照只服务 cleanups[0] 那张表的镜像 ⇒ 多纪要表场景下，另一张表「定向枚举」出的 rowId 仍可能
-    // 命中这张表镜像里的同号活行。整表行号已被上游闸门挡在门外（见 collectManualRefillSummaryVectorCleanup_ACU），
-    // 枚举集这条路径要彻底修需把排除集改成按表传递（要动镜像选择 API），留待专门批次。
+    // 排除行按 rowId 合并，镜像快照只使用第一张纪要表。
+    // 若两张纪要表有相同 rowId，另一张表的排除项也会匹配当前镜像。
     return [...new Set(cleanups.flatMap((cleanup) => cleanup.removedRowIds.map((rowId) => String(rowId || '').trim()).filter(Boolean)))].sort();
 }
 
@@ -690,7 +688,7 @@ class UpdateAttemptError_ACU extends Error {
 
 /**
  * 填表重试反馈脱敏 + 限长。
- * G02-02 收敛：密钥形态（Authorization 头、Bearer/Basic 长令牌、api_key=/cookie= 等
+ * 密钥形态（Authorization 头、Bearer/Basic 长令牌、api_key=/cookie= 等
  * 裸键值、?key= 查询参数、裸 sk-/AIza）统一走 shared 的 maskSensitiveText_ACU——
  * 此前本函数自带一份平行清单（漏裸 sk-，?key= 只认 api_key= 变体）。
  * 这里只保留重试反馈专用处理：协议标记剥离、URL 整体抹除（比 shared 更严的口径，
@@ -1227,7 +1225,6 @@ async function loadV2ReplayMergeBase_ACU(
         if (replayResult?.baseKind === 'compat_tolerant_replay') {
             throw new Error(
                 `V2 replay 仅可经兼容宽容回放读出（严格回放失败：${replayResult.legacyToleranceDiagnosis?.strictError || '未知错误'}），不能作为填表基底；`
-                // G13-02：指引与真实 UI 对齐（后台自动固化 / 历史恢复诊断入口），不再指向不存在的按钮。
                 + buildCompatReadonlyGuidance_ACU(replayResult.legacyToleranceDiagnosis),
             );
         }
@@ -1259,7 +1256,7 @@ const EMPTY_BASE_FALLBACK_TOAST_THROTTLE_MS_ACU = 30_000;
 let lastEmptyBaseFallbackToastAt_ACU = 0;
 
 /**
- * S2-3：有界填表在目标楼层前找不到任何可回放表格基底时，会从空指导表/模板结构起底填表。
+ * 有界填表在目标楼层前找不到任何可回放表格基底时，会从空指导表/模板结构起底填表。
  * 该退化语义上是安全的（避免把边界后的未来状态喂给本批次），但必须让用户知道
  * 「本次填表不含任何历史数据」，否则会误以为历史数据参与了填表。提示绝不抛错，且做节流去重。
  */
@@ -2124,7 +2121,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 const isInfrastructureError = error instanceof SqlRuntimeSnapshotError_ACU
                     || error instanceof SqlRuntimeSchemaInvalidError_ACU
                     || error instanceof SqlRuntimeSchemaStaleError_ACU;
-                // R2A-10：优先用执行方按实际执行语句换算出的分组下标；倒推只作为兜底。
+                // 优先用执行方按实际执行语句换算出的分组下标；倒推只作为兜底。
                 const failedGroupIndex = typeof error?.failedGroupIndex === 'number' ? error.failedGroupIndex : -1;
                 const failedGroupKey = (failedGroupIndex >= 0 ? sqlResponses[failedGroupIndex]?.job?.groupKey : null)
                     || findSqlFailureGroupKey_ACU(sqlTexts, sqlResponses, rawErrorMessage);
@@ -2870,7 +2867,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 });
             }
 
-            // 回放根准入（Task 4）：任何写目标早于最新 full checkpoint 的 bucket 必须在
+            // 回放根准入：任何写目标早于最新 full checkpoint 的 bucket 必须在
             // AI 调用（collectGroupFillResponse_ACU → callCustomOpenAI_ACU）之前被阻止。
             // 否则 AI 先消耗 token，写入阶段才被 persist 层 fail-fast（persist.ts:1908）。
             // provisional bridge run（manual catch-up 追平）跳过此处：其写入安全由
@@ -3166,7 +3163,7 @@ export async function executeAutoFillStagingGroups_ACU(
     const failedGroups = new Set<string>();
     let firstError: string | undefined;
     let committedBucketCount = 0;
-    // G03-06：返回类型声明了 postCommitWarnings，staging 各段的结果就必须真正收集进来
+    // 返回类型声明了 postCommitWarnings，staging 各段的结果就必须真正收集进来
     // （与 processGroupedRuntimeChunkCore_ACU 同形）。当前 pre/post 段都传 syncAfterCommit:false，
     // 段级告警恒为空、行为无变化；接上之后未来打开提交后同步或新增告警来源时不再静默丢告警。
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
@@ -3257,12 +3254,12 @@ export async function executeAutoFillStagingGroups_ACU(
         return { ok: true };
     };
 
-    // P3: 冻结本次 auto_fill 的 schema timeline；组内索引同时按 full 根与
+    // 冻结本次 auto_fill 的 schema timeline；组内索引同时按 full 根与
     // schema introduction/rebase/reveal/hide 边界拆段，避免跨结构切换的补写在
     // 单一批次内用错误旧结构生成增量。
     const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
 
-    // 三阶段（R2A-07）：先跑完所有组的边界前段（全部进 staging），再统一汇合一次，最后跑所有组的边界后段。
+    // 三阶段：先跑完所有组的边界前段（全部进 staging），再统一汇合一次，最后跑所有组的边界后段。
     // 逐组「pre → 汇合 → post」时，第一组汇合后 session 已清空，后续组的边界前结果会被静默丢弃。
     const abortedResult = () => ({ success: false, failedGroups: [...failedGroups, ...normalizedGroups.map(g => g.key)], error: '自动填表已终止。', aborted: true, committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) });
     const plannedGroups = normalizedGroups.map((group) => {
@@ -3929,7 +3926,7 @@ export async function executeCardUpdateCore_ACU(
 
             // 填表完成后异步收尾：当前环境无交火向量数据则立刻重建，
             // 已有镜像再入队防抖增量 flush。不阻塞 complete 提示。
-            // G14-09 短期对齐：世界书刷新失败（postCommitWarnings 非空）时跳过向量收尾，
+            // 世界书刷新失败（postCommitWarnings 非空）时跳过向量收尾，
             // 与统一路径 applyUnifiedGroupFillResponsesCore_ACU 同口径——派生刷新半失败时
             // 不再继续做派生收尾；镜像陈旧由下次发送的 stale 检测自愈。
             if (!isImportMode && success && postCommitWarnings.length === 0) {
@@ -4318,7 +4315,6 @@ async function ensureStrictlyReplayableHistoryForCatchUp_ACU(
             return {
                 ok: false,
                 error: `追平前检测到聊天历史（${bound.label}）仅可经兼容宽容回放读出（严格回放失败：${replay.legacyToleranceDiagnosis?.strictError || '未知错误'}），`
-                    // G13-02：指引与真实 UI 对齐（后台自动固化 / 历史恢复诊断入口），不再指向不存在的按钮。
                     + `不能继续写入；${buildCompatReadonlyGuidance_ACU(replay.legacyToleranceDiagnosis)}`,
             };
         }
@@ -4493,7 +4489,7 @@ export async function orchestrateManualCatchUp_ACU(
     // runId 必须在 preflight 之前创建：staging run 与 bucket 提交共用同一个 runId，
     // 保证 run-scoped 隔离（staging 只认本 run 授权的目标表）。
     const runId = createManualCatchUpRunId_ACU();
-    // 追平所在的聊天：收尾的终态进度带着它提交，途中切了聊天由提交层拒绝，不把这一轮的进度写进新聊天（D03-02）。
+    // 追平所在的聊天：收尾的终态进度带着它提交，途中切了聊天由提交层拒绝，不把这一轮的进度写进新聊天。
     const catchUpChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
     const catchUpIsolationKey = getCurrentIsolationKey_ACU();
     // 跨 full checkpoint staging run 状态：冻结 scope 后在 bucket 循环内累积目标表
@@ -4832,13 +4828,13 @@ export async function orchestrateManualCatchUp_ACU(
     };
     _set_isAutoUpdatingCard_ACU(true);
 
-    // P3: capture schema timeline boundaries once after runtime admission. These are
+    // capture schema timeline boundaries once after runtime admission. These are
     // structural switch points (introduction/rebase/reveal/hide) that a catch-up wave
     // must not silently cross inside a single persisted batch.
     const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
 
     // 手动追平同样开存盘合并窗口、finally 收口补存。注意追平的 bucket 会替换旧增量，persist 对替换一律 strict 直存
-    // （要确认宿主真落盘，失败才能原位回滚），所以 bucket 自身不进合并；窗口只合并本轮期间其他走普通存盘的写入（D03-07）。
+    // （要确认宿主真落盘，失败才能原位回滚），所以 bucket 自身不进合并；窗口只合并本轮期间其他走普通存盘的写入。
     beginChatSaveCoalescing_ACU();
     try {
         for (let waveIndex = 0; waveIndex < plan.waves.length; waveIndex += 1) {
@@ -5521,7 +5517,7 @@ export async function orchestrateManualUpdate_ACU(
             }
         }
         // 重填所在的聊天：清理、零提交回滚、最终提交都带着它进事务，等 AI 期间切了聊天由事务拒绝，
-        // 不会把这边的清理快照或重填结果写进新聊天（D03-01 / D03-04）。
+        // 不会把这边的清理快照或重填结果写进新聊天。
         const refillChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
         // 最终 commit 只能消费本次会话开始时解析出的模板，不能在 bucket 已写入后重新读取
         // chat override / profile 全局模板；后者在长事务期间变化会让 fallback 根与本次重填依据脱节。

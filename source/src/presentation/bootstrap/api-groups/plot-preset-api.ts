@@ -196,7 +196,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                 }
 
                 settings_ACU.plotSettings.promptPresets = presets;
-                // R9-16：保存失败时回滚预设库，不报「已成功导入」
+                // 保存失败时回滚预设库，不报「已成功导入」
                 const saveResult = saveSettingsAndNotify_ACU();
                 if (saveResult?.saved !== true) {
                     settings_ACU.plotSettings.promptPresets = previousPresets;

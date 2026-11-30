@@ -3,7 +3,7 @@
  *
  * 职责：清除当前聊天在数据库中的全部本地持久化痕迹（消息字段、chatMetadata
  * scope/Guide 容器、旧版表头清单镜像）。成功后运行时回落为当前全局模板的
- * header-only 空结构（S1-1：pristine 语义——重建的是空结构不是旧数据，
+ * header-only 空结构（pristine 语义——重建的是空结构不是旧数据，
  * 不写任何 checkpoint/frame/锚点，首次填表提交才建回放根），避免清空后
  * UI 显示"无可用表格"且填表判定失效。
  *
@@ -377,7 +377,7 @@ function isImportProtectedComment_ACU(comment: unknown, importPrefix: string): b
  * init/boundary frame；保留 qrf_plot* 与受 import stable prefix 保护的条目。
  */
 /**
- * purge 成功后的回落：runtime 从当前全局模板重建 header-only 空结构（S1-1）。
+ * purge 成功后的回落：runtime 从当前全局模板重建 header-only 空结构。
  *
  * - 必须在 purge 独占事务之外执行：loadOrCreate/reloadStorageProvider 链路
  *   自带事务与 Guide 保存，事务内调用会嵌套死锁。
@@ -396,7 +396,7 @@ async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<st
             return [`硬清空已完成，但回落全局模板空结构失败：${loadResult.error || '模板初始化未完成'}。`];
         }
         logDebug_ACU('[硬清空] 运行时已回落为当前全局模板的 header-only 空结构（pristine）。');
-        // S1-2：回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。
+        // 回落即模板运行时变更，广播给模板面板刷新名称/徽标/下拉（回落失败不广播）。
         notifyTemplateRuntimeCommitted_ACU();
         return [];
     } catch (error: any) {
