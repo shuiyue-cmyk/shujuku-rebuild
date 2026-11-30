@@ -10,12 +10,13 @@
 import { JSDOM } from 'jsdom';
 import { createRequire } from 'node:module';
 import { appendFileSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sourceRoot = join(here, '..');
 const repoRoot = join(sourceRoot, '..');
+const bundlePath = pathToFileURL(resolve(process.env.ACU_SMOKE_BUNDLE || join(repoRoot, 'index.js')));
 const require = createRequire(import.meta.url);
 const traceFile = join(sourceRoot, '.smoke-trace.log');
 const log = (m) => { try { appendFileSync(traceFile, String(m) + '\n'); } catch {} };
@@ -23,8 +24,13 @@ rmSync(traceFile, { force: true });
 
 log('step0: start');
 const errors = [];
-process.on('uncaughtException', (e) => { log('uncaught: ' + (e?.stack || e)); });
-process.on('unhandledRejection', (e) => { log('unhandledRejection: ' + (e?.stack || e)); });
+function recordError(label, error) {
+  const detail = `${label}: ${error?.stack || error}`;
+  errors.push(detail);
+  log(detail);
+}
+process.on('uncaughtException', error => recordError('uncaught', error));
+process.on('unhandledRejection', error => recordError('unhandledRejection', error));
 
 const dom = new JSDOM(
   '<!DOCTYPE html><html><body>' +
@@ -64,7 +70,7 @@ log('step2: jquery+toastr ready');
 
 // ST 宿主桩
 const listeners = {};
-const emit = (type, data) => { (listeners[type] || []).forEach((cb) => { try { cb(data); } catch (e) { log('listener ' + type + ' -> ' + (e?.stack || e)); } }); };
+const emit = (type, data) => { (listeners[type] || []).forEach((cb) => { try { cb(data); } catch (e) { recordError(`listener ${type}`, e); } }); };
 const eventTypes = {
   CHAT_CHANGED: 'chat', CHAT_COMPLETION_SETTINGS_READY: 'ccsr', MESSAGE_SENT: 'ms',
   GENERATION_STARTED: 'gs', GENERATION_STOPPED: 'gst', GENERATION_ENDED: 'ge',
@@ -94,12 +100,11 @@ Object.defineProperty(g, 'process', { value: undefined, writable: true, configur
 try { delete g.module; } catch {}
 log('step3b: process hidden');
 
-const bundlePath = new URL('file://' + join(repoRoot, 'index.js').replace(/\\/g, '/') + '');
 try {
   await import(bundlePath.href);
   log('step4: bundle imported');
 } catch (e) {
-  log('bundle import error: ' + (e?.stack || e));
+  recordError('bundle import', e);
 }
 
 log('step5: waiting 4s for async init');
@@ -113,20 +118,63 @@ log('step6b: CHAT_CHANGED processed (SQLite 初始化路径无报错)');
 // 触发 V2 UI 挂载
 const menuItem = window.document.querySelector('#acu-v2-menu-item');
 if (menuItem) {
-  try { menuItem.click(); } catch (e) { log('menu click error: ' + (e?.stack || e)); }
+  try { menuItem.click(); } catch (e) { recordError('menu click', e); }
   await new Promise((r) => setTimeout(r, 2500));
+}
+
+function makeSavedChat(value, serialize) {
+  const data = {
+    mate: { type: 'acu', version: 1 },
+    sheet_inventory: {
+      uid: 'inventory', name: 'inventory', orderNo: 0,
+      content: [['row_id', 'name'], ['1', value]],
+      sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, name TEXT);' },
+      updateConfig: {}, exportConfig: {},
+    },
+  };
+  const stored = { '': {
+    _acu_storage_version: 2,
+    storageFrame: { version: 2, checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data }, logEntries: [{
+      seq: 1, entryId: 'inventory-update', createdAt: 2, source: 'manual_crud', targetMessageIndex: 0, aiFloor: 1,
+      filledSheetKeys: [], changedSheetKeys: ['sheet_inventory'], groupKeys: [],
+      operations: [{ kind: 'sql_sheet_batch', sheetKey: 'sheet_inventory', tableName: 'inventory',
+        statements: ["UPDATE inventory SET name = name || '✓' WHERE row_id = 1"], reason: 'system' }],
+    }] },
+  } };
+  return [{ is_user: false, mes: value, TavernDB_ACU_IsolatedData: serialize ? JSON.stringify(stored) : stored }];
+}
+
+let savedChatSnapshotsMatch = false;
+try {
+  const firstChat = makeSavedChat('旧聊天', true);
+  const secondChat = makeSavedChat('另一个聊天', false);
+  const actualValues = [];
+  for (const [id, messages] of [['first', firstChat], ['second', secondChat], ['first', firstChat]]) {
+    ctx.chatId = id;
+    ctx.chat.splice(0, ctx.chat.length, ...messages);
+    emit('chat', id);
+    await new Promise(resolve => setTimeout(resolve, 1400));
+    const result = await window.AutoCardUpdaterAPI?.exportTableSnapshotsAtMessages([0]);
+    actualValues.push(result?.success ? result.snapshots[0].data.sheet_inventory.content[1][1] : result?.error);
+  }
+  savedChatSnapshotsMatch = JSON.stringify(actualValues) === JSON.stringify(['旧聊天✓', '另一个聊天✓', '旧聊天✓']);
+  if (!savedChatSnapshotsMatch) recordError('saved chat snapshots', actualValues);
+} catch (error) {
+  recordError('saved chat snapshots', error);
 }
 
 const report = {
   autoCardUpdaterAPI: typeof window.AutoCardUpdaterAPI,
   autoCardUpdaterV2API: typeof window.AutoCardUpdaterV2API,
   apiMethodCount: window.AutoCardUpdaterAPI ? Object.keys(window.AutoCardUpdaterAPI).length : 0,
+  apiMethods: Object.keys(window.AutoCardUpdaterAPI || {}).sort(),
   compatMethodsPresent: ['exportTableAsJson', 'importTableAsJson', 'updateCell', 'updateRow', 'deleteRow', 'insertRow', 'openSettings', 'openVisualizer', 'manualUpdate', 'registerTableUpdateCallback', '_notifyTableUpdate']
     .filter((m) => window.AutoCardUpdaterAPI && typeof window.AutoCardUpdaterAPI[m] === 'function'),
   v2Methods: window.AutoCardUpdaterV2API ? Object.keys(window.AutoCardUpdaterV2API).sort() : [],
   eventListeners: Object.keys(listeners).sort(),
   acuAppV2Mounted: !!window.document.querySelector('#acu-app-v2'),
   menuItemInjected: !!window.document.querySelector('#acu-v2-menu-item'),
+  savedChatSnapshotsMatch,
   errorCount: errors.length,
   errors: errors.slice(0, 10),
 };
@@ -135,6 +183,7 @@ log('step7: ' + JSON.stringify(report, null, 2));
 const ok = report.autoCardUpdaterAPI === 'object'
   && report.compatMethodsPresent.length === 11
   && report.acuAppV2Mounted
+  && report.savedChatSnapshotsMatch
   && report.errorCount === 0;
 console.log(ok ? 'SMOKE PASS' : 'SMOKE FAIL', JSON.stringify(report, null, 2));
 // 显式退出：插件可能持有常驻定时器（如生理追踪 poll），依赖自然退出会挂死
