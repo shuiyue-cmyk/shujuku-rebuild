@@ -73,6 +73,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   _set_isAutoUpdatingCard_ACU: vi.fn((v: any) => { mockIsAutoUpdating = v; }),
   fillRunTargetsStillInPlace_ACU: (lastIndex: number) => mockFillRunTargetsStillInPlace(lastIndex),
   _set_wasStoppedByUser_ACU: vi.fn(),
+  manualExtraHint_ACU: '',
   _set_manualExtraHint_ACU: vi.fn(),
   _set_currentJsonTableData_ACU: vi.fn((v: any) => { mockCurrentJsonTableData = v; }),
   abortAllActiveRequests_ACU: vi.fn(),
@@ -1575,6 +1576,23 @@ describe('executeCardUpdateCore_ACU', () => {
     expect(result.error).toContain('非目标');
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
     expect(mockCurrentJsonTableData.sheet_1.content[1][1]).toBe('非目标旧值');
+  });
+
+  it.each([[20, 0], [0, 1]])('调度器统一清理时保留楼层数 %s 对应每批建存档点次数 %s', async (retainRecentLayers, expectedCalls) => {
+    mockSettings = { ...mockSettings, retainRecentLayers };
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>有效内容</tableEdit>');
+    mockParseAndApplyTableEditsToData.mockImplementation((_reply, data) => {
+      data.sheet_0.content.push(['2']);
+      return { success: true, modifiedKeys: ['sheet_0'] };
+    });
+    const result = await executeCardUpdateCore_ACU(
+      [{ is_user: false, mes: 'AI回复' }], 0, false, 'auto_standard', false,
+      ['sheet_0'], null, new AbortController(),
+      { currentBatch: 1, totalBatches: 1, planOwnsHistoryCleanup: true },
+    );
+    expect(result.success).toBe(true);
+    expect(mockEnsureBoundaryCheckpoint).toHaveBeenCalledTimes(expectedCalls);
   });
 
   it('将目标表转换为 sheet 级 writeSet，并把 transactionContext 传给持久化', async () => {
@@ -3408,7 +3426,7 @@ describe('orchestrateManualUpdate_ACU', () => {
     }));
     expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(3);
   });
-  it('手动重填各层的普通存盘合并到收尾真存一次（大聊天存盘合并窗口）', async () => {
+  it('手动重填每批同拍持久化结果与续跑进度', async () => {
     const { getChatArray_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
@@ -3477,8 +3495,9 @@ describe('orchestrateManualUpdate_ACU', () => {
     const hostSave = vi.fn().mockResolvedValue(undefined);
     _set_SillyTavern_API_ACU({ saveChat: hostSave } as any);
     const realSavesSeenByPersist: number[] = [];
-    mockPersistTablesToChatMessage.mockImplementation(async () => {
-      await gateway.saveChatToHostCoalesced_ACU();
+    mockPersistTablesToChatMessage.mockImplementation(async (options: any) => {
+      if (options.manualRefillSession) await gateway.saveChatToHostStrict_ACU();
+      else await gateway.saveChatToHostCoalesced_ACU();
       realSavesSeenByPersist.push(hostSave.mock.calls.length);
       return { saved: true, messageIndex: 3 };
     });
@@ -3486,8 +3505,8 @@ describe('orchestrateManualUpdate_ACU', () => {
       const result = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, { clearBeforeUpdate: true });
 
       expect(result.success).toBe(true);
-      expect(realSavesSeenByPersist).toEqual([0, 0, 0]);
-      expect(hostSave).toHaveBeenCalledTimes(1);
+      expect(realSavesSeenByPersist).toEqual([1, 2, 3]);
+      expect(hostSave).toHaveBeenCalledTimes(3);
       expect(gateway.hasPendingCoalescedChatSave_ACU()).toBe(false);
     } finally {
       _set_SillyTavern_API_ACU(undefined);
@@ -4123,6 +4142,60 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('终止');
     expect(mockRefreshData).toHaveBeenCalled();
+  });
+
+  it('从重新打开的聊天接着重填，只请求剩余批次且不再清理旧数据', async () => {
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
+    const { getManualRefillDataFingerprint_ACU, readManualRefillSession_ACU } =
+      await import('../../../src/service/table/manual-refill-session');
+    const chat: any[] = [{ is_user: false, mes: '第一楼' }, { is_user: false, mes: '第二楼' }];
+    vi.mocked(getChatArray_ACU).mockReturnValue(chat);
+    mockSettings.manualUpdateBatchSize = 1;
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
+    mockPersistTablesToChatMessage.mockImplementationOnce(async options => {
+      chat[options.targetMessageIndex].TavernDB_ACU_IsolatedData = {
+        '': { manualRefillSessionV1: {
+          ...options.manualRefillSession,
+          dataFingerprint: getManualRefillDataFingerprint_ACU(options.tableData, ['sheet_0']),
+        } },
+      };
+      mockWasStopped = true;
+      return { saved: true, messageIndex: options.targetMessageIndex };
+    });
+    const interrupted = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, { clearBeforeUpdate: true });
+    expect(interrupted).toMatchObject({ success: false, committedBucketCount: 1 });
+    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(1);
+
+    const reopenedChat = JSON.parse(JSON.stringify(chat));
+    const session = readManualRefillSession_ACU(reopenedChat, 'test-chat', '')!;
+    expect(session.completedThroughBySheet).toEqual({ sheet_0: 0 });
+    vi.mocked(getChatArray_ACU).mockReturnValue(reopenedChat);
+    mockWasStopped = false;
+    mockCallCustomOpenAI.mockClear();
+    mockPersistTablesToChatMessage.mockClear();
+
+    reopenedChat[1].mes = '重新生成后的第二楼';
+    const rejected = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, {
+      clearBeforeUpdate: true, resumeRunId: session.runId,
+    });
+    expect(rejected).toMatchObject({ success: false, error: expect.stringContaining('聊天楼层') });
+    expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledTimes(1);
+
+    reopenedChat[1].mes = '第二楼';
+    const resumed = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, {
+      clearBeforeUpdate: true, resumeRunId: session.runId,
+    });
+    expect(resumed).toMatchObject({ success: true, committedBucketCount: 1 });
+    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(1);
+    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledTimes(1);
+    expect(mockPersistTablesToChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+      targetMessageIndex: 1,
+      manualRefillSession: expect.objectContaining({ runId: session.runId, completedThroughBySheet: { sheet_0: 1 } }),
+    }));
+    expect(mockCommitManualRefillSheetSnapshot).toHaveBeenCalledWith(expect.objectContaining({
+      manualRefillSession: expect.objectContaining({ runId: session.runId, complete: true }),
+    }));
   });
 
   it('手动重填清理未交回可回滚句柄时失败不回滚，仅按已提交事实对齐运行时', async () => {

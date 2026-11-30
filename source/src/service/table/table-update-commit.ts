@@ -11,6 +11,7 @@ import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } f
 import { ensureNoActiveProvisionalBridgeForCurrentScope_ACU } from './manual-catch-up-provisional-bridge';
 import { isAppendedOperationsWriteRejection_ACU, isCompatReadonlyWriteRejection_ACU } from './storage-frame-v2-replay';
 import type { ReplaceExistingIncrementalOptions_ACU } from './storage-frame-v2-persist';
+import type { ManualRefillSession_ACU } from './manual-refill-session';
 import type { ManualRefillProgressV2_ACU, TableCheckpointV2_ACU, TableMutationOperationV2_ACU, TableMutationSourceV2_ACU, TableWriteConflictUnitV2_ACU } from './storage-frame-v2-types';
 import { buildSqlSheetBatchOperations_ACU, rebindSqlMutationIdentifiers_ACU } from './sql-table-service';
 import { notifyTableFillCommitted_ACU } from './table-fill-committed';
@@ -73,6 +74,7 @@ export interface RunTableUpdateCommitOptions_ACU {
   trackAsUpdate?: boolean;
   operations?: TableMutationOperationV2_ACU[];
   manualRefillProgress?: ManualRefillProgressV2_ACU;
+  manualRefillSession?: ManualRefillSession_ACU;
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
   strictSave?: boolean;
   manualCatchUpRunId?: string;
@@ -390,6 +392,7 @@ export async function runTableUpdateCommit_ACU<T>(
               forceCheckpoint: persistOptions.forceCheckpoint,
               checkpointReason: persistOptions.checkpointReason,
               manualRefillProgress: persistOptions.manualRefillProgress ?? options.manualRefillProgress,
+              ...(options.manualRefillSession ? { manualRefillSession: options.manualRefillSession } : {}),
               replaceExistingIncremental: persistOptions.replaceExistingIncremental ?? options.replaceExistingIncremental,
               strictSave: persistOptions.strictSave ?? options.strictSave,
               manualCatchUpRunId: options.manualCatchUpRunId,

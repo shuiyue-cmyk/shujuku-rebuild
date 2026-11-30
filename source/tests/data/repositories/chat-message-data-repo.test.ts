@@ -127,6 +127,17 @@ describe('writeMessageIdentity_ACU', () => {
 
 describe('purgeSheetKeysFromMessage_ACU', () => {
 
+  it('删完单表存档后移除空帧，保留同楼层其他标签', () => {
+    const other = { storageFrame: { version: 2, logEntries: [] }, unknownData: { kept: true } };
+    const msg: any = { TavernDB_ACU_IsolatedData: {
+      current: { _acu_storage_version: 2, storageFrame: { version: 2, logEntries: [],
+        checkpoint: { kind: 'full', reason: 'init', data: { sheet_0: { name: '被删表' } } } } },
+      other,
+    } };
+    expect(purgeSheetKeysFromMessage_ACU(msg, ['sheet_0'])).toBe(true);
+    expect(msg.TavernDB_ACU_IsolatedData).toEqual({ other });
+  });
+
   it('从旧版 IndependentData 中删除 sheet', () => {
     const msg: any = {
       TavernDB_ACU_IndependentData: { sheet_0: { name: '表0' }, sheet_1: { name: '表1' } },
@@ -372,9 +383,7 @@ describe('purgeSheetKeysFromMessage_ACU', () => {
     };
 
     expect(purgeSheetKeysFromMessage_ACU(msg, ['sheet_0'])).toBe(true);
-    const frame = msg.TavernDB_ACU_IsolatedData.tag1.storageFrame;
-    expect(frame.logEntries).toEqual([]);
-    expect(frame.headRevision).toBeNull();
+    expect(msg.TavernDB_ACU_IsolatedData).toBeUndefined();
   });
 
 
@@ -593,7 +602,7 @@ describe('purgeSheetKeysFromMessage_ACU', () => {
 
 });
 
-  it('Task5：checkpoint.data 无任何 sheet 键且无 manualRefillProgress 时移除 checkpoint（frame 退回无锚点形态）', () => {
+  it('清除最后一张表与末条增量后移除整个空档案槽', () => {
     const msg: any = {
       TavernDB_ACU_IsolatedData: {
         tag1: {
@@ -616,10 +625,7 @@ describe('purgeSheetKeysFromMessage_ACU', () => {
     };
 
     expect(purgeSheetKeysFromMessage_ACU(msg, ['sheet_0'])).toBe(true);
-    const frame = msg.TavernDB_ACU_IsolatedData.tag1.storageFrame;
-    expect(frame.checkpoint).toBeUndefined();
-    expect(frame.logEntries).toEqual([]);
-    expect(frame.headRevision).toBeNull();
+    expect(msg.TavernDB_ACU_IsolatedData).toBeUndefined();
   });
 
   it('Task5 负例：checkpoint.data 仍有其他 sheet 键时保留 checkpoint', () => {

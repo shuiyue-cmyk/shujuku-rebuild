@@ -1,5 +1,5 @@
 
-import { currentChatFileIdentifier_ACU, fillRunTargetsStillInPlace_ACU, getTableFillStopSeq_ACU, isAutoUpdatingCard_ACU, isTableFillStopRequested_ACU, latchTableFillStopRequestedSince_ACU, pendingFinalGenerationGreenlights_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, manualExtraHint_ACU, fillRunTargetsStillInPlace_ACU, getTableFillStopSeq_ACU, isAutoUpdatingCard_ACU, isTableFillStopRequested_ACU, latchTableFillStopRequestedSince_ACU, pendingFinalGenerationGreenlights_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
@@ -50,6 +50,10 @@ import {
 } from './table-fill-boundary-staging';
 import { createTableFillStagingSession_ACU, type TableFillStagingSession_ACU } from './table-fill-staging-session';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
+import {
+    advanceManualRefillSession_ACU, getManualRefillChatFingerprint_ACU, getManualRefillDataFingerprint_ACU,
+    readManualRefillSession_ACU, type ManualRefillSession_ACU,
+} from './manual-refill-session';
 
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
@@ -303,6 +307,7 @@ export interface BatchUpdateProgressContext {
     currentBatch: number;
     totalBatches: number;
     batchBaseSnapshot?: Record<string, any>;
+    planOwnsHistoryCleanup?: boolean;
 }
 
 export async function refreshCommittedWorldbook_ACU(tableData: Record<string, any>): Promise<TableUpdatePostCommitWarning_ACU[]> {
@@ -376,7 +381,8 @@ async function settleStagedBoundaryAndPublish_ACU(
     stagingRun: TableFillStagingRunContext_ACU,
     originalFullIndex: number,
     session: TableFillStagingSession_ACU | null,
-): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: ManualUpdateResult['diagnosticCode'] }> {
+    manualRefillSession?: ManualRefillSession_ACU,
+): Promise<{ ok: true } | { ok: false; error: string; committed?: true; diagnosticCode?: ManualUpdateResult['diagnosticCode'] }> {
     const before = currentJsonTableData_ACU;
     const commitResult = await commitStagedSheetsAtFullBoundaryAtomic_ACU(stagingRun.runId, {
         chatKey: stagingRun.chatKey,
@@ -386,6 +392,7 @@ async function settleStagedBoundaryAndPublish_ACU(
         templateFingerprint: stagingRun.templateFingerprint,
         stagedSnapshot: stagingRun.overlay.sheets,
         targetSheetKeys: stagingRun.targetSheetKeys,
+        ...(manualRefillSession ? { manualRefillSession } : {}),
     });
     if (commitResult.ok === false) {
         await session?.discard();
@@ -404,7 +411,7 @@ async function settleStagedBoundaryAndPublish_ACU(
         notifyTableFillCommitted_ACU({ before, after: currentJsonTableData_ACU, sheetKeys: stagingRun.targetSheetKeys });
     }
     await session?.discard();
-    if (!published.ok) return published;
+    if (published.ok === false) return { ...published, committed: true };
     return { ok: true };
 }
 
@@ -1644,6 +1651,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         sqlApplyScope?: SqlTableApplyScope_ACU;
         replaceExistingIncremental?: { targetMessageIndices: number[]; targetSheetKeys: string[] };
         manualRefillProgress?: ManualRefillProgressV2_ACU;
+        manualRefillSession?: ManualRefillSession_ACU;
         syncAfterCommit?: boolean;
         baseRevision?: string | null;
         manualCatchUpRunId?: string;
@@ -1833,6 +1841,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             trackAsUpdate: true,
             replaceExistingIncremental: options.replaceExistingIncremental,
             manualRefillProgress: options.manualRefillProgress,
+            ...(options.manualRefillSession ? { manualRefillSession: options.manualRefillSession } : {}),
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
             skipChatSave: options.isImportMode,
@@ -2119,6 +2128,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             operations: effectiveOperations,
             replaceExistingIncremental: options.replaceExistingIncremental,
             manualRefillProgress: options.manualRefillProgress,
+            ...(options.manualRefillSession ? { manualRefillSession: options.manualRefillSession } : {}),
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
         }, () => ({
@@ -2218,6 +2228,7 @@ async function processGroupedRuntimeChunkCore_ACU(
         isImportMode?: boolean;
         abortController?: AbortController;
         replaceExistingIncremental?: boolean;
+        buildManualRefillSession?: (bucket: { saveTargetIndex: number; sheetKeys: string[] }) => ManualRefillSession_ACU;
         buildManualRefillProgress?: (bucket: {
             saveTargetIndex: number;
             messageIndices: number[];
@@ -2665,6 +2676,10 @@ async function processGroupedRuntimeChunkCore_ACU(
                         committedBucketCount,
                     }),
                 } : {}),
+                manualRefillSession: options.buildManualRefillSession?.({
+                    saveTargetIndex: bucket.saveTargetIndex,
+                    sheetKeys: replacementSheetKeys,
+                }),
                 syncAfterCommit: options.syncAfterCommit,
                 baseRevision,
                 chatKey: executionScope.chatKey,
@@ -3493,7 +3508,7 @@ export async function executeCardUpdateCore_ACU(
 
             emitProgress({ phase: 'complete' });
 
-            if (!isImportMode) {
+            if (!isImportMode && !(progressContext?.planOwnsHistoryCleanup && settings_ACU.retainRecentLayers > 0)) {
                 try {
                     await loadAllChatMessages_ACU();
                     const boundaryCheckpoint = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
@@ -3671,6 +3686,7 @@ export async function processUpdatesBatch_ACU(
                 {
                     currentBatch: batchNumber,
                     totalBatches: batches.length,
+                    ...(options.planOwnsHistoryCleanup === true ? { planOwnsHistoryCleanup: true } : {}),
                     batchBaseSnapshot: JSON.parse(JSON.stringify(mergedBatchData)),
                 }
             );
@@ -4641,11 +4657,14 @@ async function ensureManualRefillAnchorHealth_ACU(
     return { blockedError: null, healed: true };
 }
 
+let manualUpdateInFlight_ACU = false;
+
 export async function orchestrateManualUpdate_ACU(
     targetKeys: string[],
     refreshData: () => Promise<void>,
     options: {
         clearBeforeUpdate?: boolean;
+        resumeRunId?: string;
         onProgress?: (event: CardUpdateProgressEvent) => void;
         executionSnapshot?: {
             sheetKeys: string[];
@@ -4654,14 +4673,32 @@ export async function orchestrateManualUpdate_ACU(
         };
     } = {},
 ): Promise<ManualUpdateResult> {
+    if (manualUpdateInFlight_ACU) return { success: false, error: '手动填表正在进行中，请稍候。' };
+    manualUpdateInFlight_ACU = true;
+    // 清理阶段还没置位「正在填表」，同样要记住终止信号。
     const stopSeqAtStart = getTableFillStopSeq_ACU();
     let committedBucketCount = 0;
+    let refillSession: ManualRefillSession_ACU | null = null;
+    let nextRefillSession: ManualRefillSession_ACU | null = null;
+    const durableRefillProgress = {
+        buildManualRefillSession: (bucket: { saveTargetIndex: number; sheetKeys: string[] }) => {
+            nextRefillSession = advanceManualRefillSession_ACU(refillSession!, bucket);
+            return nextRefillSession;
+        },
+        onBucketCommitted: () => { refillSession = nextRefillSession; },
+    };
+    // 与 committedBucketCount 分开计数：伪提交（帧只落进度/事件，modifiedKeys 为空）推前者不推后者。
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
     let committedDataBucketCount = 0;
     let boundaryPlan: TableFillBoundaryStagingPlan_ACU | null = null;
     let stagingRun: TableFillStagingRunContext_ACU | null = null;
     let stagingSession: TableFillStagingSession_ACU | null = null;
     let boundaryCommitted = false;
+    let stagedRefillProgress: ManualRefillSession_ACU | null = null;
+    let stagedBucketCount = 0;
+    let stagedDataBucketCount = 0;
+    // 破坏性清理是否已开始：清理一旦开始，后续任何失败都必须走 failManualRefillSession
+    // 对齐运行时（或整段回滚），而不是裸抛。
     let refillCleanupStarted = false;
     let refillRollbackHandle: ManualRefillRangeRollbackHandle_ACU | null = null;
     let deferredRefillVectorManifests: any[] = [];
@@ -4746,11 +4783,17 @@ export async function orchestrateManualUpdate_ACU(
             await stagingSession?.discard();
             return { ok: true };
         }
-        const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession);
-        if (!settleResult.ok) return settleResult;
-        boundaryCommitted = true;
-        stagingSession = null;
-        return { ok: true };
+        const progress = stagedRefillProgress ? { ...stagedRefillProgress, boundarySaved: true } : undefined;
+        const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession, progress);
+        if (settleResult.ok === true || settleResult.committed) {
+            committedBucketCount += stagedBucketCount;
+            committedDataBucketCount += stagedDataBucketCount;
+            if (progress) refillSession = progress;
+            boundaryCommitted = true;
+            stagingSession = null;
+            await flushDeferredRefillVectorCleanup();
+        }
+        return settleResult;
     };
 
     beginChatSaveCoalescing_ACU();
@@ -4788,6 +4831,15 @@ export async function orchestrateManualUpdate_ACU(
             return { success: false, error: '聊天记录为空，无法更新。' };
         }
 
+        const manualRefillEnabled = options.clearBeforeUpdate === true;
+        const refillChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
+        const refillIsolationKey = getCurrentIsolationKey_ACU();
+        const previousSession = manualRefillEnabled ? readManualRefillSession_ACU(liveChat, refillChatKey, refillIsolationKey) : null;
+        const resumedSession = options.resumeRunId && previousSession?.runId === options.resumeRunId
+            && !previousSession.complete ? previousSession : null;
+        if (options.resumeRunId && !resumedSession) {
+            return { success: false, error: '原重填进度已变化或已经完成，请重新打开手动填表面板。' };
+        }
         const allAiMessageIndices = liveChat
             .map((msg: any, index: number) => isAiFloor_ACU(msg) ? index : -1)
             .filter((index: number) => index !== -1);
@@ -4815,20 +4867,61 @@ export async function orchestrateManualUpdate_ACU(
         }
 
         const uiThreshold = resolveManualUpdateContextDepth_ACU();
-        const uiBatchSize = resolveManualUpdateBatchSize_ACU();
+        const uiBatchSize = resumedSession?.batchSize ?? resolveManualUpdateBatchSize_ACU();
         const uiSkip = settings_ACU.skipUpdateFloors || 0;
 
         const effectiveAiIndices = uiSkip > 0 ? allAiMessageIndices.slice(0, -uiSkip) : allAiMessageIndices.slice();
-        const contextScopeIndices = uiThreshold > 0 ? effectiveAiIndices.slice(-uiThreshold) : effectiveAiIndices;
+        const contextScopeIndices = resumedSession
+            ? allAiMessageIndices.filter(index => index >= resumedSession.rangeStart && index <= resumedSession.rangeEnd)
+            : (uiThreshold > 0 ? effectiveAiIndices.slice(-uiThreshold) : effectiveAiIndices);
 
         if (!contextScopeIndices.length) {
             return { success: false, error: '未找到可用的上下文进行手动更新，请检查阈值或跳过楼层设置。' };
+        }
+
+        const frozenManualRefillTemplateData = manualRefillEnabled
+            ? resolveManualRefillTemplateData_ACU(liveChat, refillIsolationKey)
+            : null;
+        if (manualRefillEnabled) {
+            const endIndex = contextScopeIndices[contextScopeIndices.length - 1];
+            const chatFingerprint = getManualRefillChatFingerprint_ACU(liveChat, endIndex);
+            const templateFingerprint = getTableDataFingerprint_ACU(frozenManualRefillTemplateData);
+            if (resumedSession) {
+                if (endIndex !== resumedSession.rangeEnd || contextScopeIndices[0] !== resumedSession.rangeStart
+                    || chatFingerprint !== resumedSession.chatFingerprint
+                    || templateFingerprint !== resumedSession.templateFingerprint
+                    || targetKeys.length !== resumedSession.sheetKeys.length
+                    || !targetKeys.every(key => resumedSession.sheetKeys.includes(key) && currentJsonTableData_ACU?.[key])) {
+                    return { success: false, error: '聊天楼层、模板或目标表已变化，无法安全继续原重填。' };
+                }
+                if (resumedSession.dataFingerprint
+                    && getManualRefillDataFingerprint_ACU(currentJsonTableData_ACU, resumedSession.sheetKeys) !== resumedSession.dataFingerprint) {
+                    return { success: false, error: '目标表在暂停后已发生变化，无法安全继续原重填。' };
+                }
+                refillSession = resumedSession;
+                _set_manualExtraHint_ACU(resumedSession.extraHint || '');
+                manualRefillSummarySourceTableKeys = targetKeys.filter(key => isSummaryOrOutlineTable_ACU(currentJsonTableData_ACU?.[key]?.name));
+            } else {
+                const updatedAt = Math.max(Date.now(), (previousSession?.updatedAt ?? 0) + 1);
+                refillSession = {
+                    version: 1,
+                    runId: `manual-refill-${updatedAt}-${Math.random().toString(36).slice(2)}`,
+                    chatKey: refillChatKey, isolationKey: refillIsolationKey,
+                    rangeStart: contextScopeIndices[0], rangeEnd: endIndex, sheetKeys: [...targetKeys],
+                    batchSize: uiBatchSize, chatFingerprint, templateFingerprint,
+                    completedThroughBySheet: {}, updatedAt,
+                    ...(manualExtraHint_ACU ? { extraHint: manualExtraHint_ACU } : {}),
+                };
+            }
         }
 
         const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }) || {};
         const updateGroups: Record<string, ManualRuntimeUpdateGroup_ACU> = {};
         const presetGroupSlots = new Map<string, number>();
         targetKeys.forEach((sheetKey: string) => {
+            const completedThrough = resumedSession?.completedThroughBySheet[sheetKey] ?? -1;
+            const remainingIndices = contextScopeIndices.filter(index => index > completedThrough);
+            if (remainingIndices.length === 0) return;
             const tableConfig = templateData?.[sheetKey]?.updateConfig || {};
             const tableName = templateData?.[sheetKey]?.name || currentJsonTableData_ACU?.[sheetKey]?.name || '';
             const resolvedPreset = resolveTableApiPresetOverride_ACU(tableName);
@@ -4841,10 +4934,12 @@ export async function orchestrateManualUpdate_ACU(
                 presetGroupSlots.set(presetKey, presetGroupSlots.size);
             }
             const presetGroupSlot = presetGroupSlots.get(presetKey)!;
-            const groupKey = `${tableGroupId}|${contextScopeIndices.join(',')}|${uiBatchSize}|presetSlot:${presetGroupSlot}`;
+            // updateFrequency/contextDepth/skipFloors 属于自动更新调度参数，不进入手动路径；
+            // API preset 属于请求执行契约，不同 preset 必须拆组，禁止静默采用第一张表配置。
+            const groupKey = `${tableGroupId}|${remainingIndices.join(',')}|${uiBatchSize}|presetSlot:${presetGroupSlot}`;
             if (!updateGroups[groupKey]) {
                 updateGroups[groupKey] = {
-                    indices: contextScopeIndices,
+                    indices: remainingIndices,
                     batchSize: uiBatchSize,
                     groupId: tableGroupId,
                     sheetKeys: [],
@@ -4855,7 +4950,15 @@ export async function orchestrateManualUpdate_ACU(
         });
         const groupKeys = Object.keys(updateGroups);
 
-        const manualRefillEnabled = options.clearBeforeUpdate === true;
+        // 破坏性/普通手动更新前 TOCTOU 复检（service 层最终准入，与 clearBeforeUpdate 无关）：
+        // UI 层在调用前已复检一次，但 orchestrator 内部已跨越 loadAllChatMessages/refreshData
+        // 等异步边界；runtime 可能在此间被 purge 或表集合变化。显式提供 executionSnapshot
+        // 即表示调用方要求保护——无论是否重填路径，都必须在任何 AI 调用/数据写入前再次
+        // 核对当前 runtime 与确认前快照，防止对确认后已失效的目标执行更新。
+        // 契约：executionSnapshot 未提供（undefined）→ legacy 路径不启用保护；
+        // 显式提供（即使 sheetKeys 为空/非法）→ 必须 fail-closed，禁止静默降级。
+        // 快照在每个 chunk 成功提交后由 rebaselineManualUpdateSnapshotAfterTaskCommit_ACU
+        // 重新对齐（本任务自身的 commit 不是外部修改），其余时刻只读。
         let manualUpdateSnapshotKeys: string[] | undefined = options.executionSnapshot?.sheetKeys;
         if (options.executionSnapshot !== undefined) {
             if (!executionSnapshotContextStillMatches_ACU(options.executionSnapshot)) {
@@ -4866,10 +4969,8 @@ export async function orchestrateManualUpdate_ACU(
                 return { success: false, error: '表格运行时在确认期间发生变化，已取消本次手动填表，请确认后重试。' };
             }
         }
-        const refillChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
-        const frozenManualRefillTemplateData = manualRefillEnabled
-            ? resolveManualRefillTemplateData_ACU(liveChat, getCurrentIsolationKey_ACU())
-            : null;
+        // 手动填表先无条件清空本次范围内选中表的 checkpoint 与增量，再完全沿用自动填表语义
+        // （逐 bucket 取 bucketFirstMessageIndex - 1）解析基底。初始基线保持原位，不做前移。
         if (manualRefillEnabled) {
 
             const currentIsolationKey = getCurrentIsolationKey_ACU();
@@ -4893,7 +4994,10 @@ export async function orchestrateManualUpdate_ACU(
 
             const originalFullIndex = getLatestV2FullCheckpointMessageIndex_ACU(liveChat, currentIsolationKey);
             let requiresBoundaryStaging = originalFullIndex >= 0 && contextScopeIndices.length > 0 && contextScopeIndices[0] < originalFullIndex;
-            if (requiresBoundaryStaging && contextScopeIndices.includes(originalFullIndex)) {
+            if (!resumedSession && requiresBoundaryStaging && contextScopeIndices.includes(originalFullIndex)) {
+                // 原 checkpoint 在重填范围内：检查清理是否会删除它（checkpoint.data 的
+                // sheet 键集合是否被 targetKeys 全量覆盖）。空 data 的 full 同样会被
+                // purgeSheetKeysFromStorageFrameV2_ACU 整体删除，必须一并视为「将被清理」。
                 const originalTag = readIsolatedTagData_ACU(liveChat[originalFullIndex], currentIsolationKey) as any;
                 const originalCheckpointData = originalTag?.storageFrame?.checkpoint?.data;
                 if (originalCheckpointData && typeof originalCheckpointData === 'object' && !Array.isArray(originalCheckpointData)) {
@@ -5000,24 +5104,33 @@ export async function orchestrateManualUpdate_ACU(
                 return { success: false, error: '检测到本次重填范围内存在“导入检查点”（通过导入/恢复写入的权威快照），为避免覆盖导入，已阻止本次手动填表。如需重填该范围，请先确认是否需要保留导入数据，或选择不含导入楼层的范围/表。' };
             }
 
-            let summaryVectorCleanups: ManualRefillSummaryVectorCleanup_ACU[] = [];
             let summaryVectorRemovalSnapshot: SummaryVectorMirrorRowRemovalSnapshot_ACU | null = null;
-            try {
-                summaryVectorCleanups = collectManualRefillSummaryVectorCleanup_ACU(contextScopeIndices, targetKeys);
-                manualRefillSummarySourceTableKeys = summaryVectorCleanups.map((cleanup) => cleanup.sourceTableKey);
-                summaryVectorRemovalSnapshot = await snapshotManualRefillSummaryVectors_ACU(summaryVectorCleanups);
+            if (!resumedSession) {
+                try {
+                    const summaryVectorCleanups = collectManualRefillSummaryVectorCleanup_ACU(contextScopeIndices, targetKeys);
+                    manualRefillSummarySourceTableKeys = summaryVectorCleanups.map((cleanup) => cleanup.sourceTableKey);
+                    // 必须在 clear 之前拍摄 head：范围内 purge 会删掉镜像，模板根会改 C 指纹。
+                    summaryVectorRemovalSnapshot = await snapshotManualRefillSummaryVectors_ACU(summaryVectorCleanups);
+                    // 清理成功时 chat-service 把「清理前消息字段快照」交回：零提交失败要用它整段回滚。
+                    // 外置向量文件删除同样被推迟——帧回滚后旧 manifest 必须仍能解析到文件。
+                    refillCleanupStarted = true;
+                    await clearManualRefillSheetDataInRange_ACU(contextScopeIndices, targetKeys, {
+                        chatKey: refillChatKey,
+                        ...(refillSession ? { manualRefillSession: refillSession } : {}),
+                        onRollbackSnapshot: (handle) => { refillRollbackHandle = handle; },
+                        deferExternalVectorCleanup: (manifests) => { deferredRefillVectorManifests = manifests; },
+                    });
+                } catch (error: any) {
+                    logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
+                    const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
+                    // 清理自身失败时 chat-service 已原位恢复 live chat（快照句柄未交回、也不会落盘），
+                    // 因此这里没有可回滚的对象；但仍必须走 failManualRefillSession 对齐运行时快照
+                    // （:4192 契约），否则 SQLite runtime 停在清理中间态。
+                    return await failManualRefillSession(failureError);
+                }
+            } else {
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(contextScopeIndices, targetKeys, {
-                    chatKey: refillChatKey,
-                    onRollbackSnapshot: (handle) => { refillRollbackHandle = handle; },
-                    deferExternalVectorCleanup: (manifests) => { deferredRefillVectorManifests = manifests; },
-                });
-            } catch (error: any) {
-                logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
-                const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
-                return await failManualRefillSession(failureError);
             }
-            logDebug_ACU(`[Manual Refill] 已清理 AI 楼层 ${contextScopeIndices.join('、')} 上选中表的 checkpoint 与增量；将在全部重填成功后提交完整单表 checkpoint。`);
 
             if (manualRefillEnabled && frozenManualRefillTemplateData) {
                 const rootEstablish = await establishManualRefillTemplateRoot_ACU({
@@ -5054,7 +5167,12 @@ export async function orchestrateManualUpdate_ACU(
                 return await failManualRefillSession(error?.message || '手动重填清理后发布交火索引失败。');
             }
 
-            if (boundaryPlan) {
+            // 跨根 staging 的 run 上下文在本任务全部前置改写（清理、模板临时根、reload）
+            // 之后建立：此时冻结的原 full 根指纹才等于边界汇合时 live frame 应有的指纹，
+            // 后续任何不匹配都只能来自外部改写。清理后原 full 根若已消失或位移，
+            // 边界汇合必然失败，必须在任何 AI 调用前 fail-closed（清理已发生，按已提交事实对齐运行时）。
+            if (resumedSession?.boundarySaved) boundaryCommitted = true;
+            if (boundaryPlan && !boundaryCommitted) {
                 const liveChatAfterCleanup = getChatArray_ACU();
                 const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
                 if (fullIndexAfterCleanup !== originalFullIndex) {
@@ -5102,6 +5220,37 @@ export async function orchestrateManualUpdate_ACU(
         const maxConcurrentGroups = Math.max(1, Number(settings_ACU.maxConcurrentGroups) || 1);
         const totalChunks = Math.max(1, Math.ceil(groupKeys.length / maxConcurrentGroups));
         const failedGroups: Array<{ key: string; error?: string }> = [];
+
+        if (boundaryPlan && stagingSession && !boundaryCommitted) {
+            const { originalFullIndex, isolationKey } = boundaryPlan.scope;
+            const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), isolationKey);
+            stagedRefillProgress = refillSession;
+            for (const key of groupKeys) {
+                const group = updateGroups[key];
+                const segments = splitMessageIndicesAtSchemaBoundaries_ACU(group.indices, originalFullIndex, schemaBoundaries);
+                for (const segment of segments) {
+                    if (segment.indices[0] >= originalFullIndex!) continue;
+                    if (isTableFillStopRequested_ACU()) return await failManualRefillSession('手动重填已终止。');
+                    const result = await processGroupedRuntimeChunk_ACU([{
+                        ...group, key, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex,
+                    }], 'manual_independent', {
+                        onProgress: options.onProgress,
+                        skipWriteTargetAdmission: true,
+                        commitMode: 'stage_only',
+                        stagingSession,
+                        syncAfterCommit: false,
+                        onBucketCommitted: bucket => {
+                            if (stagedRefillProgress) stagedRefillProgress = advanceManualRefillSession_ACU(stagedRefillProgress, bucket);
+                        },
+                    });
+                    if (!result.success) return await failManualRefillSession(result.error || '跨存档点重填失败。');
+                    stagedBucketCount += result.committedBucketCount;
+                    stagedDataBucketCount += result.committedDataBucketCount;
+                }
+            }
+            const settled = await settleStagingBoundary();
+            if (settled.ok === false) return await failManualRefillSession(settled.error);
+        }
 
         logDebug_ACU(`[Manual Update] 分组计划：选中 ${targetKeys.length} 张表，生成 ${groupKeys.length} 个组，最大并发组数 ${maxConcurrentGroups}。`);
 
@@ -5190,10 +5339,13 @@ export async function orchestrateManualUpdate_ACU(
             }
             try {
                 const failedGroupCountBeforeChunk = failedGroups.length;
-                if (!manualRefillEnabled || !boundaryPlan || !stagingRun) {
+                // 非跨根或未启用 staging：普通逐组执行（与旧路径完全一致）。
+                if (!boundaryPlan) {
                     const chunkResult = await processGroupedRuntimeChunk_ACU(groupedChunk, 'manual_independent', {
                         onProgress: options.onProgress,
                         skipWriteTargetAdmission: manualRefillEnabled,
+                        ...(refillSession ? durableRefillProgress : {}),
+                        // 范围内旧增量已在预清理中删除，提交时无需再做增量替换。
                         replaceExistingIncremental: false,
                     });
                     committedBucketCount += chunkResult.committedBucketCount;
@@ -5209,65 +5361,25 @@ export async function orchestrateManualUpdate_ACU(
                         }
                     }
                 } else {
-                    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), boundaryPlan.scope.isolationKey);
+                    const { originalFullIndex, isolationKey } = boundaryPlan.scope;
+                    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), isolationKey);
                     for (const group of groupedChunk) {
-                        let groupFailed = false;
-                        const groupIndices = [...(group.indices || [])].sort((a, b) => a - b);
-                        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, boundaryPlan.scope.originalFullIndex, schemaBoundaries);
-                        const preSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] < boundaryPlan!.scope.originalFullIndex!);
-                        const postSegments = segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= boundaryPlan!.scope.originalFullIndex!);
-
-                        for (const preSegment of preSegments) {
-                            const preGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
-                                ...group,
-                                indices: [...preSegment.indices],
-                                mergeBaseMaxMessageIndex: preSegment.mergeBaseMaxMessageIndex,
-                            }];
-                            const preResult = await processGroupedRuntimeChunk_ACU(preGroups, 'manual_independent', {
+                        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(group.indices, originalFullIndex, schemaBoundaries);
+                        for (const segment of segments) {
+                            if (segment.indices[0] < originalFullIndex!) continue;
+                            const result = await processGroupedRuntimeChunk_ACU([{
+                                ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex,
+                            }], 'manual_independent', {
                                 onProgress: options.onProgress,
                                 skipWriteTargetAdmission: true,
-                                replaceExistingIncremental: false,
-                                commitMode: 'stage_only',
-                                stagingSession: stagingSession || undefined,
-                                syncAfterCommit: false,
+                                ...(refillSession ? durableRefillProgress : {}),
                             });
-                            committedBucketCount += preResult.committedBucketCount;
-                            postCommitWarnings.push(...(preResult.postCommitWarnings || []));
-                            committedDataBucketCount += preResult.committedDataBucketCount;
+                            committedBucketCount += result.committedBucketCount;
+                            committedDataBucketCount += result.committedDataBucketCount;
+                            postCommitWarnings.push(...(result.postCommitWarnings || []));
                             await flushDeferredRefillVectorCleanup();
-                            if (!preResult.success) {
-                                failedGroups.push({ key: group.key, error: preResult.error || '边界前 staging 提交失败。' });
-                                groupFailed = true;
-                                break;
-                            }
-                        }
-
-                        if (!groupFailed && postSegments.length > 0) {
-                            const settleResult = await settleStagingBoundary();
-                            if (!settleResult.ok) {
-                                failedGroups.push({ key: group.key, error: `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}` });
-                                groupFailed = true;
-                                break;
-                            }
-                        }
-
-                        for (const postSegment of groupFailed ? [] : postSegments) {
-                            const postGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
-                                ...group,
-                                indices: [...postSegment.indices],
-                                mergeBaseMaxMessageIndex: postSegment.mergeBaseMaxMessageIndex,
-                            }];
-                            const postResult = await processGroupedRuntimeChunk_ACU(postGroups, 'manual_independent', {
-                                onProgress: options.onProgress,
-                                skipWriteTargetAdmission: true,
-                                replaceExistingIncremental: false,
-                            });
-                            committedBucketCount += postResult.committedBucketCount;
-                            postCommitWarnings.push(...(postResult.postCommitWarnings || []));
-                            committedDataBucketCount += postResult.committedDataBucketCount;
-                            await flushDeferredRefillVectorCleanup();
-                            if (!postResult.success) {
-                                failedGroups.push({ key: group.key, error: postResult.error || '边界后提交失败。' });
+                            if (!result.success) {
+                                failedGroups.push({ key: group.key, error: result.error || '跨存档点后的重填批次失败。' });
                                 break;
                             }
                         }
@@ -5335,6 +5447,10 @@ export async function orchestrateManualUpdate_ACU(
                     targetSheetKeys: targetKeys,
                     snapshotData: completedData,
                     templateData: frozenManualRefillTemplateData || undefined,
+                    ...(refillSession ? { manualRefillSession: {
+                        ...refillSession, complete: true, extraHint: undefined,
+                        updatedAt: Math.max(Date.now(), refillSession.updatedAt + 1),
+                    } } : {}),
                 });
                 if (!snapshotResult.success) {
                     logError_ACU('[Manual Refill] 重填完成后提交完整单表 checkpoint 失败:', snapshotResult.error);
@@ -5398,7 +5514,11 @@ export async function orchestrateManualUpdate_ACU(
         logError_ACU('[Manual Update] 执行过程中发生未处理异常:', error);
         return await failManualRefillSession(failureError);
     } finally {
-        await endChatSaveCoalescing_ACU();
+        try {
+            await endChatSaveCoalescing_ACU();
+        } finally {
+            manualUpdateInFlight_ACU = false;
+        }
         _set_manualExtraHint_ACU('');
         _set_isAutoUpdatingCard_ACU(false);
         await stagingSession?.discard();

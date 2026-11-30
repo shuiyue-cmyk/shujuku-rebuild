@@ -111,8 +111,20 @@
         <UbCallout v-if="manualUpdate.vectorIndexWarning.value" kind="warning">
           交火模式纪要索引启用时不建议手动更新表格；特殊场景下仍可点击执行。
         </UbCallout>
+        <UbCallout v-if="manualUpdate.manualRefillResumeLabel.value" kind="info">
+          {{ manualUpdate.manualRefillResumeLabel.value }}
+        </UbCallout>
         <UbCallout kind="info">{{ formFillCopy.panels.manual.catchUpBoundary }}</UbCallout>
         <div class="ub-ff-run__buttons">
+          <UbButton
+            v-if="manualUpdate.manualRefillResumeLabel.value"
+            variant="primary"
+            icon="fa-solid fa-play"
+            :disabled="manualUpdate.manualUpdateBusy.value || manualUpdate.catchUpBusy.value || !manualUpdate.runtimeReady.value"
+            @click="manualUpdate.runManualRefillResume"
+          >
+            继续上次重填
+          </UbButton>
           <UbButton
             icon="fa-solid fa-forward-fast"
             :busy="manualUpdate.catchUpBusy.value"
