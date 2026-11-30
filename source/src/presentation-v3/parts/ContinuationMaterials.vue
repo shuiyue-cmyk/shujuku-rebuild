@@ -18,7 +18,7 @@
       </div>
     </div>
 
-
+    <!-- 阶段大纲 -->
     <div v-if="activeTab === 'outline'" class="ub-cm__pane">
       <p v-if="!task" class="ub-cm__empty">还没有续写任务，也就没有阶段大纲。</p>
       <template v-else>
@@ -126,7 +126,7 @@
       </template>
     </div>
 
-
+    <!-- 本地资料 -->
     <div v-else-if="activeTab === 'modules'" class="ub-cm__pane">
       <p class="ub-cm__meta">
         本地资料由子代理结算写入，也可在这里分模块手动修正。保存走与子代理相同的结构校验并推进修订号；每个模块独立保存，只提交本模块数据。
@@ -282,7 +282,7 @@
       </section>
     </div>
 
-
+    <!-- 故事总纲 -->
     <div v-else-if="activeTab === 'storyArc'" class="ub-cm__pane">
       <p class="ub-cm__meta">故事总纲由 arc-architect 子代理维护：全书方向一条 + 若干卷台阶。也可在这里手动修正，保存走同一套结构校验并推进修订号。</p>
       <p v-if="materials.snapshot.value" class="ub-cm__meta">总纲 {{ materials.snapshot.value.storyArc.length }} 条 · 修订号 {{ materials.snapshot.value.revisions.storyArc }}</p>
@@ -306,7 +306,7 @@
       <JsonDraftEditor v-bind="editorProps('storyArc', '保存故事总纲', 14)" @update="v => materials.updateDraft('storyArc', v)" @discard="materials.discard('storyArc')" @save="materials.save('storyArc')" />
     </div>
 
-
+    <!-- 百科资料 -->
     <div v-else-if="activeTab === 'webRefs'" class="ub-cm__pane">
       <p class="ub-cm__meta">
         百科资料库由 web-researcher 子代理从萌娘百科、维基百科或 SearXNG 查到后写入，按实体分条。每条固定只有「名称 + 一句话简介」，详情自由格式。
@@ -345,7 +345,7 @@
       />
     </div>
 
-
+    <!-- 用户要求 -->
     <div v-else-if="activeTab === 'userRequirements'" class="ub-cm__pane">
       <p class="ub-cm__meta">用户要求由 requirements-maintainer 在会话历史压缩后整理，创建任务时会把初始要求写成首条；每个标签是一条要求。</p>
       <p v-if="materials.snapshot.value" class="ub-cm__meta">条目 {{ materials.snapshot.value.userRequirements.length }} 条 · 修订号 {{ materials.snapshot.value.revisions.userRequirements }}</p>
@@ -458,6 +458,7 @@ const clearPending = ref(false);
 const outlineDraft = ref('');
 const outlineError = ref('');
 const outlineDirty = ref(false);
+/** 草稿所基于的阶段与 revision；权威大纲换代后草稿即过期，不得再保存。 */
 const outlineBase = ref<{ stageId: string; revision: number } | null>(null);
 const OUTLINE_STALE_MESSAGE = '底稿已过期：编辑期间大纲已被更新，保存会覆盖新大纲。请放弃草稿后基于最新大纲重新编辑。';
 const outlineStale = computed(() => {
@@ -473,6 +474,7 @@ function editorProps(module: EditableModule, saveLabel: string, rows = 12) {
   return { draft: state.draft, dirty: state.dirty, saving: state.saving, error: state.error, saveLabel, rows };
 }
 
+/** 逐栏记录按模块分组：只取栏目名与修订身份，不取字段值。 */
 const fieldRecordGroups = computed(() => {
   const records = materials.fieldSnapshot.value.records;
   return (Object.keys(CONTINUATION_MATERIAL_MODULE_LABELS_ACU) as Array<keyof typeof CONTINUATION_MATERIAL_MODULE_LABELS_ACU>)
@@ -600,6 +602,7 @@ function stageTotalTurns(stage: ContinuationStage_ACU): number {
   return stage.revisions.find(item => item.revision === stage.activeRevision)?.outline.totalTurns ?? 0;
 }
 
+/** 节点内第 turnIndex 轮在整个阶段里的全局轮号（从 1 起）。 */
 function turnPosition(revision: StageRevision_ACU, nodeId: string, turnIndex: number): number {
   let position = 0;
   for (const node of revision.outline.nodes) {
@@ -670,6 +673,7 @@ watchChatChanged_ACU(() => {
   materials.reload();
   syncOutlineDraft();
 });
+/** 权威大纲变更（Agent 改写、保存成功）后重置草稿；用户正在编辑时不覆盖。 */
 watch(() => `${props.activeStage?.stageId ?? ''}:${props.activeRevision?.revision ?? ''}`, () => {
   if (!outlineDirty.value) syncOutlineDraft();
 }, { immediate: true });

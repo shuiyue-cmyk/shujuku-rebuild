@@ -1,3 +1,7 @@
+/**
+ * useEffectiveTheme — 实际生效的配色（默认风格 = 所选主题；Claude 风格 = Claude 自带配色）。
+ * 外壳的明暗标记与主题注入都读这一份，见 theme/effective-theme.ts。
+ */
 import { computed, type ComputedRef } from 'vue';
 import type { Pinia } from 'pinia';
 import { useAppearanceStore } from '../stores/appearance-store';

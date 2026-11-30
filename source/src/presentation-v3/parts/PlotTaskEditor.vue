@@ -189,6 +189,7 @@ function formatTaskIdList(value: string[] | undefined): string {
   return Array.isArray(value) ? value.join(', ') : '';
 }
 
+/** 空值＝不指定；低于下限视为不指定。 */
 function parseOptionalInteger(value: unknown, min: number): number | undefined {
   if (value === '' || value === null || value === undefined) return undefined;
   const n = Number(value);

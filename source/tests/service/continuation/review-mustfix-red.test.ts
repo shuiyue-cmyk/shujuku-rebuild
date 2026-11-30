@@ -1,3 +1,4 @@
+// 红测使命已完成（TT 判别期全部转绿），本文件现为常驻回归锁：防止已修复语义被后续改动悄悄回退。
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { buildEmptyAgentModuleSnapshot_ACU, validateAgentModuleSnapshot_ACU } from '../../../src/service/continuation/agent/agent-module-store';
@@ -75,12 +76,17 @@ describe('复审必须修（判别红测）', () => {
       runComposer: async () => ({ instruction: '写吧', summary: 's', constraints: null }),
       runFinalReview: async () => wfReview_ACU(),
     });
+    // H1 合法条目已入库
     expect(result.snapshot.hooks.map(item => item.id)).toContain('H1');
+    // 被拒的 H2 不得丢失：pending 留存（与主干同式：apply 成功先清掉目标模块 pending，
+    // 再按 issues 重建挂账，因此 attempts 从 1 起算）、acceptedKeys 保留已入库键
     const fix = result.snapshot.pendingFixes.find(item => item.module === 'hooks');
     expect(fix).toBeDefined();
     expect(fix!.attempts).toBe(1);
     expect(fix!.acceptedKeys).toContain('hooks:H1');
     expect(fix!.violations.map(item => item.message).join('')).toContain('H2');
+    // repair 步进不得报 ok（上游 333cae77 起结算块内先定向重派 reviseLimit 次，
+    // 耗尽后旧并行 repair 通道再收残余：默认 reviseLimit=3 时共 4 次 pipeline + 1 次 repair，全部失败）
     const maintainerStatuses = result.steps.filter(step => step.agentName === 'hook-cognition-maintainer').map(step => step.status);
     expect(maintainerStatuses.every(status => status === 'failed')).toBe(true);
     expect(maintainerStatuses).toHaveLength(1 + buildDefaultContinuationSettings_ACU().workflow.reviseLimit + 1);
@@ -164,8 +170,11 @@ describe('复审必须修（判别红测）', () => {
     });
     expect(result.instruction).toBe('最终指导');
     expect(written).toHaveLength(1);
+    // H1 已入库
     expect(written[0].snapshot.hooks.map(item => item.id)).toContain('H1');
+    // 被拒的 H2 必须挂账 pending
     expect(written[0].snapshot.pendingFixes.map(item => item.module)).toContain('hooks');
+    // 未清偿不得推水位到末楼
     expect(written[0].snapshot.settledThroughIndex).toBe(-1);
   });
 

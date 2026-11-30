@@ -46,6 +46,7 @@ const props = withDefaults(defineProps<{
   status: WorldbookLoadStatus;
   error: string;
   filterable?: boolean;
+  /** 是否提供「正文接收」来源（仅填表页） */
   allowActive?: boolean;
 }>(), {
   filterable: true,

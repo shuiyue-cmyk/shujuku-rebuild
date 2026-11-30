@@ -6,6 +6,11 @@ import { buildEmptyAgentConversation_ACU } from '../../../../src/service/continu
 import { buildEmptyAgentWorldbookSnapshot_ACU } from '../../../../src/service/continuation/agent/agent-worldbook-read';
 import { buildDefaultContinuationSettings_ACU } from '../../../../src/service/continuation/defaults';
 
+/**
+ * 资料补足的设计是「引擎只返回候选，编排器复核锚点/任务/资料指纹后才提交」。
+ * 补足通道若开放 write_sql，子代理会在运行中直接写楼层，绕过编排器复核并改变资料指纹，
+ * 编排器必然判 STALE、补足必然失败而草稿已落盘。所以补足通道只收整行契约。
+ */
 describe('资料补足通道', () => {
   it('不向补足子代理开放 write_sql 逐栏写入', async () => {
     const runInputs: any[] = [];

@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * theme-store.test — 验证主题切换、持久化、注入
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STYLE_NODE_ID = 'acu-v2-theme';
@@ -391,9 +395,15 @@ describe('theme-store', () => {
     ]) {
       expect(attempt(bad), bad).toThrow('主题文件缺少 v2 主题所需的颜色模式或 token。');
     }
+    // 正常的渐变与带引号的字体名仍可导入
     expect(attempt('linear-gradient(180deg, #111 0%, rgba(0, 0, 0, 0.8) 100%)')).not.toThrow();
   });
 
+  /**
+   * 新版界面靠「页面底色 bg0 / 卡片 bg1」分层、靠 accent 做选中与主按钮。
+   * 旧浅色 / 深色 / 奶油风两层几乎同色（对比 1.04~1.07）、奶油风主按钮字看不清，
+   * 这正是它们放到新界面上显得发灰发糊的原因。这里给所有内置主题立同一道可读性下限。
+   */
   it('所有内置主题满足新版界面的可读性下限：文字对比、主按钮文字、卡片与底色分层', async () => {
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
@@ -475,16 +485,16 @@ describe('theme-injector', () => {
     store.setTheme('default-light');
     m.injector.applyTheme(store.activeTheme);
     const style2 = document.getElementById(STYLE_NODE_ID) as HTMLStyleElement | null;
-    expect(style2).toBe(style1);
-    expect(style2!.textContent).toContain('#F2F1ED');
+    expect(style2).toBe(style1); // 同一个节点，textContent 被替换
+    expect(style2!.textContent).toContain('#F2F1ED'); // light 的 bg-0
 
     store.setTheme('creamy-minimal');
     m.injector.applyTheme(store.activeTheme);
     const style3 = document.getElementById(STYLE_NODE_ID) as HTMLStyleElement | null;
     expect(style3).toBe(style1);
-    expect(style3!.textContent).toContain('#F2E8DA');
-    expect(style3!.textContent).toContain('#5A7A44');
-    expect(style3!.textContent).toContain('rgba(116, 91, 62, 0.08)');
+    expect(style3!.textContent).toContain('#F2E8DA'); // 奶油风的 bg-0
+    expect(style3!.textContent).toContain('#5A7A44'); // 奶油风的 accent
+    expect(style3!.textContent).toContain('rgba(116, 91, 62, 0.08)'); // 奶油风的 hover overlay
   });
 
   it('applyTheme 设置根容器 colorScheme', async () => {

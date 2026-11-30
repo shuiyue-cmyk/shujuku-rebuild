@@ -1,4 +1,6 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 
@@ -42,6 +44,7 @@ function type(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   el.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+/** 写入当前聊天表格数据后，从外部入口打开数据库编辑器。 */
 async function openWith(sheets: SheetMap) {
   persistAdvancedMode();
   const state = await import('../../../src/service/runtime/state-manager');
@@ -60,6 +63,7 @@ async function openWith(sheets: SheetMap) {
   return { mount, visualizer, surface };
 }
 
+// 每个用例都会 resetModules 后冷启动完整模块图；仅放宽本夹具的初始化预算。
 beforeEach(async () => {
   vi.resetModules();
   setParent(window);
@@ -122,6 +126,7 @@ describe('openVisualizerSurface_ACU', () => {
     expect(typeof (window as any).AutoCardUpdaterV2API?.openVisualizer).toBe('function');
     expect(typeof (window as any).AutoCardUpdaterV2API?.refreshVisualizer).toBe('function');
 
+    // 未打开：请求被忽略。
     await (window as any).AutoCardUpdaterV2API.refreshVisualizer();
     await bridge.openVisualizerSurface_ACU({ source: 'external-api' });
     await new Promise(resolve => setTimeout(resolve, 600));
@@ -129,10 +134,13 @@ describe('openVisualizerSurface_ACU', () => {
     expect(pinia).not.toBeNull();
     expect(useVisualizerStore(pinia!).externalRefreshTick).toBe(0);
 
+    // 已打开但数据源没变（打开时已载入同一份）：请求被 revision 守卫跳过，不重载。
     await (window as any).AutoCardUpdaterV2API.refreshVisualizer();
     await new Promise(resolve => setTimeout(resolve, 600));
     expect(useVisualizerStore(pinia!).externalRefreshTick).toBe(0);
 
+    // 外部真的改了表数据：请求先进 500ms 合并窗口（同轮多条通知合并为一次重载），
+    // 窗口末尾才结算成一次 ++externalRefreshTick。
     state._set_currentJsonTableData_ACU({
       mate: { type: 'chatSheets', version: 1 },
       sheet_a: { uid: 'sheet_a', name: '外部改动', orderNo: 0, content: [[null, '姓名'], [null, 'A']] },
@@ -248,6 +256,7 @@ describe('openVisualizerSurface_ACU', () => {
     surface.querySelector<HTMLButtonElement>('button[title="删除这一行"]')!.click();
     await tick();
 
+    // 确认框打开期间，后台填表提交触发外部重载：第一行换成了新数据
     visualizer.loadSnapshot({
       mate: { type: 'chatSheets', version: 1 },
       sheet_a: { uid: 'sheet_a', orderNo: 0, name: '角色状态', content: [[null, '姓名'], ['r9', '新来的'], ['r1', 'A'], ['r2', 'B']] },

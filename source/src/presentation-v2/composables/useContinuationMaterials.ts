@@ -12,6 +12,7 @@ import { ContinuationValidationError_ACU } from '../../service/continuation/mode
 import type { AgentModuleFieldSnapshot_ACU, AgentModuleSnapshot_ACU } from '../../service/continuation/agent/agent-model';
 import { useToastStore } from '../stores/toast-store';
 
+/** 用户可分模块编辑的资料。schemaVersion / settledThroughIndex 等运行时字段不进草稿。 */
 import {
   CONTINUATION_MATERIAL_MODULE_LABELS_ACU,
   CONTINUATION_MATERIAL_MODULES_ACU,
@@ -42,11 +43,23 @@ function emptyModuleState_ACU(): ModuleDraftState_ACU {
   return { draft: '', dirty: false, error: '', saving: false };
 }
 
+/**
+ * 本地资料快照的阅览与分模块编辑。
+ *
+ * 读取直接走楼层锚定存储（资料不在首楼信封里，与任务生命周期无关）；保存走领域层的
+ * 用户写入路径，由它执行结构校验并推进修订号，页面不自行拼装快照对象。
+ *
+ * 四个模块（伏笔/信息差/长期约束/故事总纲）各自独立草稿与保存：save(module) 只把该模块
+ * 数据提交给 replaceAgentModuleSnapshotByUser_ACU，其 merge 语义保留其余模块的磁盘值；
+ * 一个模块保存成功只重置该模块的草稿，其他模块未保存的编辑不受影响（dirty 按模块隔离）。
+ */
 export function useContinuationMaterials() {
   const toast = useToastStore();
   const snapshot = ref<AgentModuleSnapshot_ACU | null>(null);
   const loadError = ref('');
+  /** 分栏视图：partial 记录只出现在这里，面板据此按模块/ID 展示已写字段与缺栏。 */
   const fieldSnapshot = ref<AgentModuleFieldSnapshot_ACU>({ records: {} });
+  /** 最近一次读取的来源诊断：采用了哪一楼、是否宽容抢救、有哪些损坏楼层。 */
   const diagnostics = ref<AgentModuleSnapshotReadDiagnostics_ACU>({ candidates: [], adoptedIndex: null, salvaged: false, checkpointIndex: null, foldedDeltaCount: 0 });
   let loadedChat: any[] | null = null;
   let loadedChatIdentity = '';
@@ -73,6 +86,7 @@ export function useContinuationMaterials() {
       loadedChat = chat;
       loadedChatIdentity = identity;
       snapshot.value = current;
+      // 与领域快照同一次折叠派生：partial 来自逐栏 delta，complete/legacy_unknown 来自领域数组。
       fieldSnapshot.value = readAgentModuleFieldSnapshot_ACU(chat);
       diagnostics.value = readAgentModuleSnapshotDiagnostics_ACU();
       for (const module of CONTINUATION_MATERIAL_MODULES_ACU) resetModule(module, current);
@@ -119,6 +133,8 @@ export function useContinuationMaterials() {
     }
     state.saving = true;
     try {
+      // 只提交本模块：写入侧按 merge 语义保留其余模块的磁盘值，不会覆盖别的模块。
+      // 带上载入时该模块的修订号；编辑期间 Agent 写过同一模块时服务层拒绝，不用陈旧草稿覆盖。
       const loadedRevision = (snapshot.value?.revisions as Record<string, number> | undefined)?.[module];
       const saved = await replaceAgentModuleSnapshotByUser_ACU(
         { [module]: parsed },

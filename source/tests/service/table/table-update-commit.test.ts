@@ -221,7 +221,7 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
       targetMessageIndex: 2,
       targetGuard,
     }, async () => {
-      chat[0].swipe_id = 1;
+      chat[0].swipe_id = 1; // 实际写回的是 #0，它被滑动了；#2 没变
       return { success: true, tableData: { mate: { type: 'acu', version: 1 } } as any, persist: { targetMessageIndex: 0 } };
     });
 
@@ -380,6 +380,8 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     }, null));
     const apply = async () => ({ success: true, tableData: data });
 
+    // 写时严格探针：本次增量叠加到目标楼层历史上撞 UNIQUE——是这份 AI 结果的问题，
+    // 历史没被写坏，chunk 级重试应把错误反馈给模型重新生成。
     mocks.persist.mockResolvedValueOnce({
       saved: false,
       error: 'V2 写入被拒绝：本次增量与聊天历史回放状态不一致（写入时基底与回放基底不一致），已阻止写出不可严格回放的历史：第 1 条语句失败: INSERT INTO t (row_id) VALUES (1) → UNIQUE constraint failed: t.row_id',
@@ -388,6 +390,7 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     expect(guarded).toMatchObject({ success: false, errorCategory: 'model', error: expect.stringContaining('写入时基底与回放基底不一致') });
     expect(mocks.reload).toHaveBeenCalledTimes(1);
 
+    // 兼容只读门闸：聊天历史本身只能宽容回放，重试 AI 修不好历史——不重试，指向显式恢复。
     mocks.persist.mockResolvedValueOnce({
       saved: false,
       error: 'V2 写入前检测到聊天历史仅可经兼容宽容回放读出（严格回放失败：x），不能继续写入；请在数据管理 → 「诊断 V2 数据恢复」中把兼容回放结果固化为过渡根后重试。',
@@ -642,11 +645,14 @@ describe('runTableUpdateCommit_ACU runtime-only 未落盘登记与写回', () =>
     expect(result.success).toBe(false);
     expect(result.errorCategory).toBe('precondition');
     expect(result.error).toContain('已拒绝外部表格写入');
+    // 级别控制：precondition 拒绝记 warn（带统一可操作指引），不记 error。
     expect(vi.mocked(logWarn_ACU)).toHaveBeenCalled();
     expect(vi.mocked(logError_ACU)).not.toHaveBeenCalled();
     const warnText = vi.mocked(logWarn_ACU).mock.calls.flat().map((value) => String(value)).join('\n');
     expect(warnText).toContain('切回');
+    // 被闸门拒绝的写入不得留下待落盘登记
     expect(readRuntimeOnlyPendingSheets_ACU(scope)).toBeNull();
+    // 复位：不得把填表标志泄漏给后续 describe。
     mocks.isAutoUpdating = false;
   });
 });
@@ -731,6 +737,7 @@ describe('runTableUpdateCommit_ACU 运行时已变更但未落盘时的收敛', 
   });
 
   it('apply 已改动运行时、随后持久化抛异常：重载运行时，不留下未落盘的孤儿行', async () => {
+    // 曾只在 persist 返回 saved:false 时重载；抛异常（如基线过期）时引擎保留整批行。
     mocks.persist.mockRejectedValueOnce(new Error('runtime revision conflict: simulated'));
 
     const result = await runTableUpdateCommit_ACU({ ...options('test_persist_throw'), targetSheetKeys: ['sheet_target'] }, async () => ({ success: true, tableData: data }));

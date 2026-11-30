@@ -1,3 +1,9 @@
+/**
+ * 正文优化纯逻辑函数
+ *
+ * 纯文本处理工具。
+ * 用于正文优化功能中的段落匹配、标点处理和优化应用。
+ */
 
 import { logDebug_ACU, normalizeExcludeRules_ACU } from './utils';
 import {
@@ -7,11 +13,17 @@ import {
   type BoundaryRange_ACU,
 } from './boundary-ranges';
 
+/**
+ * 去除文本中的标点符号和空白，只保留文字和数字
+ */
 export function removePunctuation_ACU(text: string): string {
   if (!text) return '';
   return text.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
 }
 
+/**
+ * 从文本中提取关键词（简单的分词，取前N个有意义的词）
+ */
 export function extractKeywords_ACU(text: string, count: number = 5): string[] {
   if (!text) return [];
   const cleanText = removePunctuation_ACU(text);
@@ -31,6 +43,9 @@ export function extractKeywords_ACU(text: string, count: number = 5): string[] {
   return keywords;
 }
 
+/**
+ * 将去除标点后的位置映射回原始文本位置
+ */
 export function mapCleanPositionToOriginal_ACU(
   originalContent: string,
   cleanStart: number,
@@ -63,6 +78,9 @@ export function mapCleanPositionToOriginal_ACU(
   return { start: originalStart, end: originalEnd };
 }
 
+/**
+ * 新的段落匹配算法：去除标点后，比较开头、结尾和关键词
+ */
 export function findParagraphMatch_ACU(
   originalText: string,
   fullContent: string,
@@ -141,6 +159,9 @@ export function findParagraphMatch_ACU(
   return { start: -1, end: -1, method: null };
 }
 
+/**
+ * 移除字符串两端的标点符号
+ */
 export function trimPunctuation_ACU(text: string): { trimmed: string; prefix: string; suffix: string } {
   if (!text) return { trimmed: '', prefix: '', suffix: '' };
 
@@ -163,9 +184,15 @@ export function trimPunctuation_ACU(text: string): { trimmed: string; prefix: st
   return { trimmed, prefix, suffix };
 }
 
+/**
+ * 正文替换页「标签排除规则」在写回阶段的选项。
+ * 建议命中的原文区间与排除区间重叠时，整条建议跳过写回并从替换统计中排除。
+ * 发送阶段始终使用原文。未配置规则时跳过重叠检查。
+ */
 export interface OptimizationExcludeOptions_ACU {
   excludeRules?: any[];
   excludeTags?: string;
+  /** 调用方已用同一规则对原文预过滤过：写回时跳过重复的预过滤，只做按当前正文的复核。 */
   alreadyFiltered?: boolean;
 }
 
@@ -177,19 +204,28 @@ export interface DroppedOptimization_ACU {
 }
 
 export interface OptimizationExclusionOutcome_ACU {
+  /** 允许写回的优化项（保持原顺序） */
   kept: any[];
+  /** 被排除规则丢弃的优化项及原因 */
   dropped: DroppedOptimization_ACU[];
+  /** 原文中算出的排除区间（已合并） */
   ranges: BoundaryRange_ACU[];
 }
 
+/** 是否真的配置了排除规则（空数组/空标签视为未配置，用于回归锁早退）。 */
 function hasExcludeRuleInput_ACU(options?: OptimizationExcludeOptions_ACU | null): boolean {
   if (!options || typeof options !== 'object') return false;
   if (Array.isArray(options.excludeRules) && options.excludeRules.length > 0) return true;
   return typeof options.excludeTags === 'string' && options.excludeTags.trim() !== '';
 }
 
+/**
+ * MVU 变量更新块（标签名与 MVU 解析器一致，大小写不敏感）。未闭合的块保护到正文末尾。
+ * MVU 把块留在正文里，手动重试还会按标签裁掉旧块重解析；块内被改写，变量就和正文对不上。
+ */
 const MVU_UPDATE_BLOCK_PATTERN_ACU = /<(updatevariable|variableupdate|jsonpatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 
+/** 正文里 MVU 变量更新块的区间（已合并）；没有块时返回空数组。 */
 export function collectMvuUpdateBlockRanges_ACU(text: string): BoundaryRange_ACU[] {
   const source = String(text ?? '');
   if (!/<(?:updatevariable|variableupdate|jsonpatch)\b/i.test(source)) return [];
@@ -200,6 +236,10 @@ export function collectMvuUpdateBlockRanges_ACU(text: string): BoundaryRange_ACU
   return mergeBoundaryRanges_ACU(ranges);
 }
 
+/**
+ * 去掉 MVU 变量更新块后的剧情正文（替换前判定、送给替换模型的 $CONTENT）。
+ * 夹在正文中间的块换成换行，免得前后两段粘成一句；没有块时原样返回。
+ */
 export function stripMvuUpdateBlocks_ACU(text: string): string {
   const source = String(text ?? '');
   const ranges = collectMvuUpdateBlockRanges_ACU(source);
@@ -211,6 +251,10 @@ export function stripMvuUpdateBlocks_ACU(text: string): string {
   return result.trim();
 }
 
+/**
+ * 计算原文中的排除区间集合（复用上下文标签的边界匹配器语义）。
+ * MVU 变量更新块无论是否配置规则都算排除区间；两者都没有时返回空数组。
+ */
 export function collectOptimizationExcludeRanges_ACU(
   originalContent: string,
   options?: OptimizationExcludeOptions_ACU | null,
@@ -226,6 +270,10 @@ export function collectOptimizationExcludeRanges_ACU(
   return mvuRanges.length === 0 ? userRanges : mergeBoundaryRanges_ACU([...userRanges, ...mvuRanges]);
 }
 
+/**
+ * 用排除规则过滤优化建议：original 在原文中的命中区间与任一排除区间重叠（含完全包含与跨边界
+ * 的部分重叠）即整条丢弃；定位不到命中区间的建议保持原样放行，交给既有应用逻辑统计匹配失败。
+ */
 export function filterOptimizationsByExcludeRules_ACU(
   originalContent: string,
   optimizations: any[],
@@ -252,6 +300,7 @@ export function filterOptimizationsByExcludeRules_ACU(
 
     const match = findParagraphMatch_ACU(String(opt.original), source);
     if (match.start === -1) {
+      // 定位不到 → 不能断定它落在排除段内，放行（与未启用排除规则时行为一致）
       kept.push(opt);
       continue;
     }
@@ -278,6 +327,12 @@ export function filterOptimizationsByExcludeRules_ACU(
   return { kept, dropped, ranges };
 }
 
+/**
+ * 应用优化到正文并返回应用统计。
+ * @param originalContent 原始正文
+ * @param optimizations AI 返回的优化建议列表
+ * @param options 可选排除规则（正文替换页「标签排除规则」）；命中排除段的建议整条不写回
+ */
 export function applyOptimizationsWithStats_ACU(
   originalContent: string,
   optimizations: any[],
@@ -303,6 +358,7 @@ export function applyOptimizationsWithStats_ACU(
     ).kept;
   }
 
+  // 受保护区（MVU 变量块 / 排除段）按当前正文计算，只在正文真的被改写后才重算
   let protectedRanges = collectOptimizationExcludeRanges_ACU(result, options);
   for (let i = 0; i < effectiveOptimizations.length; i++) {
     const opt = effectiveOptimizations[i];
@@ -310,6 +366,8 @@ export function applyOptimizationsWithStats_ACU(
       let replaced = false;
 
       const match = findParagraphMatch_ACU(opt.original, result);
+      // 前面的建议改过正文后，同一段原文可能改为命中受保护区里的同名文字：
+      // 按当前正文重新核对，落进去就不写（预过滤只核对了原文里的第一处命中）。
       const hitProtected = match.start !== -1
         && !!findOverlappingBoundaryRange_ACU(protectedRanges, match.start, match.end);
       if (hitProtected) {
@@ -321,6 +379,8 @@ export function applyOptimizationsWithStats_ACU(
         const originalPunct = trimPunctuation_ACU(matchedText);
         const optimizedPunct = trimPunctuation_ACU(opt.optimized);
 
+        // 优化后的正文原样写回：过去这里会把单引号对改成双引号，段末嵌套引用会丢闭合引号、
+        // 英文撇号会被改成弯引号，直接改坏用户正文。引号风格交给提示词约束。
         const finalContent = originalPunct.prefix + optimizedPunct.trimmed + originalPunct.suffix;
 
         result = result.substring(0, match.start) + finalContent + result.substring(match.end);
@@ -358,6 +418,10 @@ export function applyOptimizationsWithStats_ACU(
   };
 }
 
+/**
+ * 兼容旧调用方的字符串返回契约。
+ * 需要区分 no-op 的调用方应使用 applyOptimizationsWithStats_ACU。
+ */
 export function applyOptimizations_ACU(
   originalContent: string,
   optimizations: any[],

@@ -42,6 +42,7 @@ function allocateContinuationId_ACU(prefix: string): string {
   return `${prefix}-${random}-${idSequence_ACU}`;
 }
 
+/** 阶段历史里保留逐轮目标的阶段数（从最新往前数）。更早的阶段只保留节点级摘要。 */
 const STAGE_HISTORY_DETAILED_STAGES_ACU = 2;
 
 function serializeStageTurnMeta_ACU(turn: StageTurn_ACU): string {
@@ -49,6 +50,16 @@ function serializeStageTurnMeta_ACU(turn: StageTurn_ACU): string {
   return `pacing=${turn.pacing}，function=${turn.function ?? '未标注'}，mainline=${turn.mainlineDelta ?? '未标注'}，time=${turn.timeAdvance ?? '未标注'}${anchor}`;
 }
 
+/**
+ * 渲染阶段历史。
+ *
+ * 只给每个阶段的活动 revision：被替换掉的旧 revision 是作废的计划，对规划下一阶段没有信息价值，
+ * 全量塞进去只会让提示词随 revision 数线性膨胀。最近两个阶段给到逐轮目标，更早的压到节点级——
+ * 那些阶段的事实已经沉淀进纪要，这里只需要让模型知道故事大致走过哪些节点。
+ * 输出是可读文本而不是 JSON，避免诱导大纲模型用 JSON 回话。
+ * @param task 当前任务
+ * @returns 自然语言文本
+ */
 export function serializeStageHistory_ACU(task: ContinuationTask_ACU): string {
   if (!task.stages.length) return '还没有任何阶段，本次是第一个阶段。';
   const detailedFrom = Math.max(0, task.stages.length - STAGE_HISTORY_DETAILED_STAGES_ACU);
@@ -73,6 +84,7 @@ export function serializeStageHistory_ACU(task: ContinuationTask_ACU): string {
   return sections.join('\n\n');
 }
 
+/** 当前正在启用的阶段大纲全文。新建阶段时还没有活动大纲。 */
 export function renderEnabledStageOutline_ACU(stage: ContinuationStage_ACU | null, revision: StageRevision_ACU | null): string {
   if (!stage || !revision) return '当前没有正在启用的阶段大纲。';
   const lines = [
@@ -96,6 +108,7 @@ export function renderEnabledStageOutline_ACU(stage: ContinuationStage_ACU | nul
   return lines.join('\n');
 }
 
+/** 已完成前缀渲染为可读文本（不用 JSON，避免诱导模型输出 JSON 而非大纲标签）。 */
 function completedPrefix_ACU(stage: ContinuationStage_ACU | null, revision: StageRevision_ACU | null): string {
   if (!stage || !revision || stage.completedTurns <= 0) return '';
   let remaining = stage.completedTurns;
@@ -117,6 +130,7 @@ function completedPrefix_ACU(stage: ContinuationStage_ACU | null, revision: Stag
 }
 
 function buildResolvers_ACU(task: ContinuationTask_ACU, stage: ContinuationStage_ACU | null, revision: StageRevision_ACU | null, worldbook: ContinuationWorldbookContext_ACU, settings: ContinuationSettings_ACU, current?: ContinuationExecutionSnapshot_ACU): Partial<Record<ContinuationPromptPlaceholder_ACU, () => string | Promise<string>>> {
+  // 大纲侧与主会话共用同一套正文渲染器与参数（尾楼数、可读窗口、提取/排除规则），不再有独立的"最近剧情"概念。
   const contextRules: AgentContextRules_ACU = { extractRules: settings.contextExtractRules, excludeRules: settings.contextExcludeRules };
   const storySource = () => ({ chat: getChatArray_ACU(), storyWindowFloors: settings.storyWindowFloors, storyTailFloors: settings.storyTailFloors, contextRules });
   const storyTail = () => renderAgentStoryTail_ACU(storySource());
@@ -134,11 +148,13 @@ function buildResolvers_ACU(task: ContinuationTask_ACU, stage: ContinuationStage
     $CURRENT_STAGE: () => stage && revision ? `阶段 ${stage.stageNumber}: ${revision.outline.title}\n${revision.outline.goal}` : '',
     $CURRENT_NODE: () => current ? `${current.node.title}\n${current.node.goal}` : '',
     $CURRENT_TURN_GOAL: () => current?.turn.goal ?? '',
+    // 总纲是大纲的方向约束：阶段目标必须落在当前 active 卷的台阶内，否则每个阶段都会各自为政。
     $STORY_ARC: () => renderAgentStoryArc_ACU(
       readAgentModuleSnapshot_ACU(getChatArray_ACU()),
       task.stages.filter(item => item.status === 'completed').map(item => item.stageNumber),
     ),
     $OUTLINE_WINDOW: () => renderEnabledStageOutline_ACU(stage, revision),
+    // 大纲模型没有 read/search 工具：伏笔操作、揭示层级、时间锚与红线只能靠固定注入拿到事实依据。
     $HOOKS_LEDGER: () => renderAgentHooksByIds_ACU(readAgentModuleSnapshot_ACU(getChatArray_ACU())),
     $INFO_GAP: () => renderAgentInfoGapByIds_ACU(readAgentModuleSnapshot_ACU(getChatArray_ACU())),
     $CHRONOLOGY: () => renderAgentChronology_ACU(readAgentModuleSnapshot_ACU(getChatArray_ACU())),
@@ -160,8 +176,14 @@ function hasLegacyContinuationLoopFields_ACU(value: unknown): boolean {
     || Object.prototype.hasOwnProperty.call(loopSettings, 'currentPromptIndex');
 }
 
+/** 全局设置副本在 settings_ACU 上的字段名。写入走 saveSettings_ACU 与其他全局配置同通道持久化。 */
 const GLOBAL_CONTINUATION_SETTINGS_KEY_ACU = 'continuationGlobalSettings';
 
+/**
+ * 读取全局续写设置副本。深拷贝后过与信封同一套校验（含历史字段迁移与提示词版本强刷），
+ * 缺失或损坏时返回 null，由调用方回落内置默认——坏副本绝不阻塞页面。
+ * @returns 校验通过的全局设置；无副本或副本非法时为 null
+ */
 export function readGlobalContinuationSettings_ACU(): ContinuationSettings_ACU | null {
   const raw = (settings_ACU as Record<string, unknown> | undefined)?.[GLOBAL_CONTINUATION_SETTINGS_KEY_ACU];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -173,6 +195,11 @@ export function readGlobalContinuationSettings_ACU(): ContinuationSettings_ACU |
   }
 }
 
+/**
+ * 把续写设置镜像写入全局副本并持久化。保存失败回滚内存态——本聊天信封已各自落盘成功，
+ * 全局镜像是尽力而为，失败只记警告不上抛。
+ * @param settings 刚保存到当前聊天信封的完整设置
+ */
 export function writeGlobalContinuationSettings_ACU(settings: ContinuationSettings_ACU): void {
   const record = settings_ACU as Record<string, unknown> | undefined;
   if (!record) return;
@@ -189,6 +216,7 @@ export function writeGlobalContinuationSettings_ACU(settings: ContinuationSettin
   }
 }
 
+/** 无信封聊天的初始设置：全局副本优先，缺失或非法时用内置默认。 */
 export function buildInitialContinuationSettings_ACU(): ContinuationSettings_ACU {
   return readGlobalContinuationSettings_ACU() ?? buildDefaultContinuationSettings_ACU();
 }
@@ -197,10 +225,13 @@ async function migrateLegacySettings_ACU(store: FirstFloorContinuationStore_ACU)
   const existing = store.readPersisted();
   const legacyPlotSettings = settings_ACU?.plotSettings;
   if (!existing) {
+    // legacy 迁移也以全局副本为基底：只有 loop 类字段来自旧剧情设置，其余跟随全局偏好。
     const migration = buildMigratedContinuationEnvelope_ACU(legacyPlotSettings, buildInitialContinuationSettings_ACU());
     if (!migration.didMigrate) return null;
     await store.replaceAtomically(migration.envelope);
   } else {
+    // 持久版本≠当前版本即重校验（TT 移植上游 ce867f86 else 分支）：新版本链上线后，
+    // 存量信封在启动初始化时就跑完迁移链并原子落盘，不等首次 read；同版本则不动，避免无谓写。
     const first = getChatArray_ACU()?.[0] as Record<string, unknown> | undefined;
     const raw = first?.[CONTINUATION_FIRST_FLOOR_FIELD_ACU] as { settings?: { promptForceDefaultVersion?: string } } | undefined;
     if (raw && raw.settings?.promptForceDefaultVersion !== CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU) {
@@ -227,6 +258,7 @@ function createRuntime_ACU(): ContinuationRuntime_ACU {
   const worldbook = new ContinuationWorldbookContext_ACU();
   const planner = new ContinuationOutlinePlanner_ACU();
   const agentPlanner = new ContinuationAgentTurnPlanner_ACU();
+  // 桥在 orchestrator 之后创建，orchestrator 依赖用闭包延迟取活认领状态。
   let bridgeRef: ContinuationHostGenerationBridge_ACU | null = null;
   const executionEngine = new StageExecutionEngine_ACU({
     readEnvelope: () => store.readPersisted(),
@@ -260,6 +292,8 @@ function createRuntime_ACU(): ContinuationRuntime_ACU {
     bridge,
     initialize: () => migrateLegacySettings_ACU(store),
     read: () => {
+      // 桥内存里有本次生成的活认领时保留 running 视图：UI 显示"等待宿主正文"并隐藏继续按钮。
+      // 无认领（重载/事件丢失）时走重载派生，任务回到可继续的暂停态。
       const persisted = store.readPersisted();
       const task = persisted?.activeTask;
       if (persisted && task?.status === 'running' && task.pendingHostTurn?.status === 'awaiting_generation' && bridge.hasLiveClaim(getChatIdentity_ACU())) {

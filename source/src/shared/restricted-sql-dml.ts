@@ -97,6 +97,10 @@ function parseAssignments_ACU(raw: string, mode: 'comma' | 'and'): Record<string
   return result;
 }
 
+/**
+ * 把 UPDATE 拆成表名 / SET 段 / WHERE 段。WHERE 关键字只认字符串外的第一个：
+ * 正则的非贪婪 SET…WHERE 会停在 'go where you want' 里的 where，把合法语句切坏。
+ */
 function matchRestrictedUpdate_ACU(statement: string): { table: string; set: string; where: string } | null {
   const head = statement.match(/^UPDATE\s+([A-Za-z_][\w]*)\s+SET\s+/i);
   if (!head) return null;
@@ -121,6 +125,7 @@ function matchRestrictedUpdate_ACU(statement: string): { table: string; set: str
 }
 
 function splitStatements_ACU(sql: string): string[] {
+  // 与写入期/回放期共用唯一分句实现；受限 DML 要求字符串必须闭合。
   return splitSqlStatements_ACU(sql, { strictQuotes: true });
 }
 
@@ -153,14 +158,23 @@ export function parseRestrictedSqlDml_ACU(sql: string): RestrictedSqlStatement_A
   });
 }
 
+/**
+ * 模型偶尔用弯引号、全角引号、反斜杠转义或夹带零宽字符包裹字符串，界面上与英文单引号几乎无法区分。
+ * 只在一条语句按原文解析失败后使用：零宽字符与 \' 总是可安全改写；弯/全角引号仅在该语句完全没有英文单引号时才当作定界符。
+ */
 export function normalizeSqlQuoteLookalikes_ACU(text: string): string {
   let next = text.replace(/[​-‍﻿]/g, '');
+  // 全部单引号都带反斜杠时，\' 是被误用的定界符；否则是字符串内的转义，改成 SQL 的两个单引号。
   const bare = next.replace(/\\'/g, '').includes("'");
   next = next.replace(/\\'/g, bare ? "''" : "'");
   if (!next.includes("'")) next = next.replace(/[‘’＇]/g, "'");
   return next;
 }
 
+/**
+ * 模型偶尔多写一个右括号（VALUES (...)) 或给 JSON 值又套一层括号），症状是最后一个值里残留 ')'。
+ * 只在按原文解析失败后使用：仅当引号外的右括号多于左括号时，从尾部逐个去掉多余的右括号。
+ */
 export function normalizeSqlParenBalance_ACU(text: string): string {
   let depth = 0;
   let surplus = 0;
@@ -184,6 +198,7 @@ export function normalizeSqlParenBalance_ACU(text: string): string {
   return result;
 }
 
+/** 仅供纠错关联，不是可写入的语句；列值不匹配时只信任第一个明确的配对。 */
 export interface RestrictedSqlRepairTarget_ACU {
   table: string;
   column: string;
@@ -208,16 +223,18 @@ function inspectSqlRepairTarget_ACU(text: string): RestrictedSqlRepairTarget_ACU
       if (columns.some(column => !column)) return undefined;
       return { table: unquoteIdentifier_ACU(update.table), column: 'id', value: where.id, columns };
     }
-  } catch {  }
+  } catch { /* 不能可靠识别时保留未关联诊断，不猜测目标。 */ }
   return undefined;
 }
 
 export interface RestrictedSqlTolerantResult_ACU {
   statements: RestrictedSqlStatement_ACU[];
+  /** 与 statements 一一对应，保留坏语句前后的原始位置。 */
   statementIndexes: number[];
   rejected: Array<{ index: number; text: string; reason: string; repairTarget?: RestrictedSqlRepairTarget_ACU }>;
 }
 
+/** 按独立语句保留合法写集；无法确定的语法只报告拒绝，不猜补列或值。 */
 export function parseRestrictedSqlDmlTolerant_ACU(sql: string): RestrictedSqlTolerantResult_ACU {
   let source = String(sql ?? '').replace(/```sql|```/gi, '').trim();
   const scan = (value: string): { parts: string[]; tail: string; open: boolean } => {
@@ -241,6 +258,7 @@ export function parseRestrictedSqlDmlTolerant_ACU(sql: string): RestrictedSqlTol
     source = source.slice(0, -1).trimEnd();
     scanned = scan(source);
   }
+  // 引号不配平时，常见原因是正文里的 \' 转义或近似引号；归一后能配平才采用，否则保留原文按原规则报错。
   if (scanned.open) {
     const normalized = normalizeSqlQuoteLookalikes_ACU(source);
     const rescanned = scan(normalized);
@@ -253,6 +271,7 @@ export function parseRestrictedSqlDmlTolerant_ACU(sql: string): RestrictedSqlTol
   const statements: RestrictedSqlStatement_ACU[] = [];
   const statementIndexes: number[] = [];
   const parts = [...scanned.parts, ...(scanned.tail ? [scanned.tail] : [])];
+  // 单句解析复用严格管线：成功进写集，失败走改写/拒绝（与严格版同一文法）。
   const parseOne = (text: string): RestrictedSqlStatement_ACU[] => parseRestrictedSqlDml_ACU(text);
   parts.forEach((text, index) => {
     if (scanned.open && index === parts.length - 1) {
@@ -261,11 +280,12 @@ export function parseRestrictedSqlDmlTolerant_ACU(sql: string): RestrictedSqlTol
     }
     try { statements.push(...parseOne(text)); statementIndexes.push(index); }
     catch (error) {
+      // 逐个尝试可安全改写的形状：引号近似字符、尾部多余右括号，以及两者叠加。
       const quoteFixed = normalizeSqlQuoteLookalikes_ACU(text);
       const variants = [quoteFixed, normalizeSqlParenBalance_ACU(text), normalizeSqlParenBalance_ACU(quoteFixed)];
       for (const variant of variants) {
         if (variant === text) continue;
-        try { statements.push(...parseOne(variant)); statementIndexes.push(index); return; } catch {  }
+        try { statements.push(...parseOne(variant)); statementIndexes.push(index); return; } catch { /* 换下一种改写 */ }
       }
       const repairTarget = inspectSqlRepairTarget_ACU(text);
       rejected.push({ index, text, reason: error instanceof Error ? error.message : String(error), ...(repairTarget ? { repairTarget } : {}) });

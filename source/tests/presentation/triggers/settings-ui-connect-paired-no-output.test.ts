@@ -1,3 +1,17 @@
+/**
+ * tests/presentation/triggers/settings-ui-connect-paired-no-output.test.ts
+ * handleNewMessageDebounced_ACU「配对零产出」收紧的七项推演落测。
+ *
+ * 背景：sr 提示词查看器调宿主真 Generate('normal') → 宿主发真 GENERATION_STARTED →
+ * 本库入栈 → 查看器 stopGeneration 先 hideStopButton 发 ENDED 后才发 STOPPED →
+ * ENDED 消费到查看器自己的上下文走「配对路径」放行。STARTED 时刻冻结的 AI 楼三元组
+ * （楼数/id/末楼内容哈希）随 intent.preSignature 携带；防抖到期时三元组完全相同
+ * （含双 null）即零产出 → 跳过自动链并记 paired_ended_no_new_output。
+ *
+ * 推演：①查看器（配对+零产出）→跳过；②真生成（新楼）→放行；③swipe/同楼换内容
+ * （id 同+hash 变）→放行；④regenerate（id 变）→放行；⑤新楼 mes 缺失双 null 但
+ * count/id 同→跳过；⑥preSignature 缺失（旧上下文）→放行；⑦W5 重跑（无 intent）→不受影响。
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => {

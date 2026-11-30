@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * toast-store - v2 scoped toast queue and mute rules.
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 function createSettings() {

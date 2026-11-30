@@ -5,6 +5,7 @@ export interface SqlReadRebindResult_ACU {
   sql: string;
   tableRebindCount: number;
   columnRebindCount: number;
+  /** Internal ranges used by the shared read resolver before legacy translation. */
   protectedIdentifierSpans?: Array<{ start: number; end: number }>;
 }
 
@@ -64,6 +65,7 @@ function mutationTarget(sql: string, values: Token_ACU[]): Token_ACU | undefined
   return keyword(action, 'DELETE') && keyword(values[actionIndex + 1], 'FROM') ? qualifiedTail(sql, values, actionIndex + 2) : undefined;
 }
 
+/** mutation 目标表名（含 schema.table 限定链）在 token 序列里的下标区间；没有目标时为 null。 */
 function mutationTargetRange(sql: string, values: Token_ACU[]): { head: number; tail: number } | null {
   const target = mutationTarget(sql, values);
   if (!target) return null;
@@ -171,6 +173,7 @@ export function rebindSqlMutationTableReferences_ACU(
   options: {
     lenient?: boolean;
     requireKnownTables?: boolean;
+    /** 规范化后的歧义别名集合：命中即结构化拒绝，不随机选择、不当作未知表放行。 */
     ambiguousAliases?: ReadonlySet<string>;
   } = {},
 ): string[] {
@@ -224,14 +227,37 @@ export function rebindSqlMutationTableReferences_ACU(
 }
 
 
+/**
+ * 列名重绑纯工具：把历史物理列名（或别名表里的其他列名）改写为当前物理列名。
+ *
+ * 调用方注入 columnAliases（来自 buildSheetColumnAliasMap_ACU 的物理表 → 列别名表）
+ * 与当前目标物理表名；本模块保持零依赖，不解析 schema、不做相似度猜测。
+ *
+ * 安全边界（计划 4.1）：
+ * - 只在可证明是列引用的位置替换：UPDATE SET 左侧、INSERT 列清单、WHERE/RETURNING
+ *   中的非函数非关键字裸标识符。
+ * - 不碰：字符串字面量、注释（tokens 已跳过）、VALUES 中的值、函数名、AS 后别名、
+ *   限定符点号左侧。
+ * - 语句含目标表之外的表引用（JOIN / 子查询 / 逗号连接多表 / INSERT...SELECT）时
+ *   整条放弃列重绑并抛结构化错误：跨表列归属无法在不解析 schema 的纯工具里证明。
+ * - 命中 ambiguousColumns → 抛 SQL_COLUMN_ALIAS_AMBIGUOUS_ACU。
+ * - 别名表查不到 → 原样保留，交给 SQLite 报真实 no such column（无证据不猜）。
+ * - 不提供 lenient 选项：写路径重绑错误会静默写进错误列并持久化，必须 fail closed。
+ */
 export function rebindSqlMutationColumnReferences_ACU(
   statements: string[],
   columnAliases: SqlColumnAliasMap_ACU,
   targetPhysicalTableName: string,
   options: {
     ambiguousColumns?: ReadonlySet<string>;
+    /** 实时 AI 写路径 opt-in：INSERT/REPLACE 显式列清单命中 registry 未知列时抛 SQL_INSERT_UNKNOWN_COLUMN_ACU。 */
     requireKnownInsertColumns?: boolean;
+    /** 每次实际发生的列改写上报一次（from=历史/别名列名，to=当前物理列名），供调用方做诊断取证。 */
     onRebound?: (rebind: { from: string; to: string }) => void;
+    /**
+     * 歧义别名 → 候选目标列列表。仅供错误信息里给出「全部候选与各自证据」；
+     * 纯工具不解析 schema，由调用方注入（来自 buildSheetColumnAliasMap_ACU 的 conflictCandidates）。
+     */
     resolveAmbiguity?: (alias: string) => ReadonlyArray<{ target: string; evidence: string }>;
   } = {},
 ): string[] {
@@ -252,12 +278,23 @@ export function rebindSqlMutationColumnReferences_ACU(
   return statements.map(statement => {
     const values = tokens(statement);
     const target = mutationTarget(statement, values);
+    // 无法识别 mutation 目标 → 原样放行（无证据不猜）。
     if (!target) return statement;
+    // 目标表不是当前物理表 → 不重绑（避免把别名表里的列套到别的表上）。
     if (decodeSqlIdentifier_ACU(target.value).toLowerCase() !== tableKey) return statement;
 
+    // INSERT...SELECT / 子查询：SELECT 出现即含子查询语义，放弃列重绑、原样放行。
+    // 这类语句是 V2 历史日志中的合法回放路径（replay.test.ts:869 的 WITH...UPDATE...
+    // SELECT... 子查询用例）。子查询内列归属无法在不解析 schema 的纯工具中证明，
+    // 强行重绑可能改错子查询内部标识符；原样放行后，若列名真是历史名，SQLite 会
+    // 报真实的 no such column —— 仍是 fail closed，只是错误信息不是本工具的结构化码。
+    // SELECT 检测必须先于跨表检测：INSERT...SELECT / UPDATE...FROM 等含多表引用，
+    // 但属于既有合法放行路径（如 sql-table-service 的「不支持 INSERT SELECT」校验在
+    // 列重绑之后才执行）；若先抛跨表拒绝会改变原有错误优先级与契约。
     if (values.some(value => keyword(value, 'SELECT'))) {
       return statement;
     }
+    // 跨表检测：references() 首项即目标表自身，多于 1 项说明含 JOIN/逗号连接/CTE 关联。
     const tableReferences = references(statement, values, target);
     if (tableReferences.length > 1) {
       throw structuredMutationColumnError_ACU(
@@ -278,11 +315,26 @@ export function rebindSqlMutationColumnReferences_ACU(
   });
 }
 
+/**
+ * 按语句 mutation target 自动选择列 map 的纯包装（计划 3.7）。
+ *
+ * 实时写批次可能包含多条语句、各自指向不同目标表；调用方（applyEdits 等）
+ * 不必预先知道单一 sheet。本函数只解析 mutation target（token 级），
+ * 不读取 schema、不引入依赖：
+ * - 每条语句独立解析目标表名，查 columnAliases 里对应的列别名表并重绑；
+ * - 目标表在 columnAliases 中不存在 → 原样放行（该表未注册列别名，交给 SQLite）；
+ * - 无法解析 mutation target → 原样放行（无证据不猜）。
+ *
+ * 冲突按目标表隔离：ambiguousColumns 以「物理表名(小写) → 冲突别名集」组织，
+ * 命中即结构化拒绝（SQL_COLUMN_ALIAS_AMBIGUOUS_ACU），绝不原样放行成
+ * no such column。跨表/子查询语义与 rebindSqlMutationColumnReferences_ACU 一致。
+ */
 export function rebindSqlMutationColumnsByTarget_ACU(
   statements: string[],
   columnAliases: SqlColumnAliasMap_ACU,
   options: {
     ambiguousColumns?: ReadonlyMap<string, ReadonlySet<string>>;
+    /** 实时 AI 写路径 opt-in：INSERT/REPLACE 显式列清单命中 registry 未知列时抛 SQL_INSERT_UNKNOWN_COLUMN_ACU。 */
     requireKnownInsertColumns?: boolean;
     onRebound?: (rebind: { from: string; to: string; targetTable: string }) => void;
     resolveAmbiguity?: (targetTable: string, alias: string) => ReadonlyArray<{ target: string; evidence: string }>;
@@ -297,7 +349,7 @@ export function rebindSqlMutationColumnsByTarget_ACU(
       targetTableName = decodeSqlIdentifier_ACU(target.value);
       const targetKey = decodeSqlIdentifier_ACU(target.value).toLowerCase();
       const tableColumns = columnAliases.get(targetKey);
-      if (!tableColumns) return statement;
+      if (!tableColumns) return statement; // 未注册列别名的目标表 → 原样放行
       return rebindSqlMutationColumnReferences_ACU([statement], columnAliases, target.value, {
         ambiguousColumns: options.ambiguousColumns?.get(targetKey),
         requireKnownInsertColumns: options.requireKnownInsertColumns,
@@ -309,6 +361,7 @@ export function rebindSqlMutationColumnsByTarget_ACU(
           : undefined,
       })[0];
     } catch (error) {
+      // 与单表重绑一致：无 lenient，错误必须上抛（避免静默写进错误列）。
       throw error;
     }
   });
@@ -321,17 +374,26 @@ function structuredMutationColumnError_ACU(code: string, message: string): Error
   return error;
 }
 
+/**
+ * 收集可证明是列引用的重绑点。统一按位置语义扫描，不做内容猜测：
+ * - UPDATE：SET 之后、WHERE/RETURNING 之前，depth 相同且后跟 `=` 的标识符（列赋值左侧）；
+ * - INSERT/REPLACE：表名后紧邻括号（depth+1）内的逗号分隔标识符（列清单）；
+ * - WHERE / RETURNING：非函数、非关键字、非 AS 别名、非限定符左侧的裸标识符。
+ */
 function collectMutationColumnReplacements_ACU(
   sql: string,
   values: Token_ACU[],
   aliases: Map<string, string>,
   ambiguous: Set<string>,
   resolveAmbiguity?: (alias: string) => ReadonlyArray<{ target: string; evidence: string }>,
+  /** INSERT/REPLACE 显式列清单命中 registry 未知列时 fail-closed（实时 AI 写路径 opt-in）。 */
   requireKnownInsertColumns?: boolean,
+  /** 目标物理表名（仅用于未知列结构化错误信息）。 */
   targetTableName?: string,
 ): Array<{ token: Token_ACU; value: string }> {
   const replacements: Array<{ token: Token_ACU; value: string }> = [];
   const handledStarts = new Set<number>();
+  /** INSERT 列清单里已占用的物理列（小写）：前缀纠正不得纠正成其中之一。 */
   const insertColumnTargets = new Set<string>();
   const addIfAlias =(token: Token_ACU | undefined, isInsertColumn: boolean): void => {
     if (!token) return;
@@ -348,10 +410,14 @@ function collectMutationColumnReplacements_ACU(
     }
     const target = aliases.get(key);
     if (!target) {
+      // 列清单里出现 registry 未知列：实时 AI 写路径必须 fail-closed，
+      // 否则 SQLite 晚失败会泄漏完整 SQL/VALUES（test31 根因 3.4）。
       if (isInsertColumn && requireKnownInsertColumns) {
+        // 模型偶尔把列名写短（posture → post）：只有唯一一列以它开头时才纠正，否则照旧拒绝。
         const prefixMatches = key.length >= 3
           ? [...new Set(aliases.values())].filter(value => value.toLowerCase().startsWith(key))
           : [];
+        // 纠正后会与列清单里已有的列（或另一个已纠正的短名）重复时不纠正，照旧拒绝。
         if (prefixMatches.length === 1 && !insertColumnTargets.has(prefixMatches[0].toLowerCase())) {
           insertColumnTargets.add(prefixMatches[0].toLowerCase());
           if (!handledStarts.has(token.start)) {
@@ -387,6 +453,7 @@ function collectMutationColumnReplacements_ACU(
   const actionValue = action.value.toUpperCase();
   const actionDepth = action.depth;
   const targetRange = mutationTargetRange(sql, values);
+  // INSERT/REPLACE 的 VALUES 子句只有字面量与函数，不含列引用：全语句扫描跳过（到 ON CONFLICT / RETURNING 为止）。
   let valuesClause: { start: number; end: number } | null = null;
   if (actionValue === 'INSERT' || actionValue === 'REPLACE') {
     const valuesIndex = values.findIndex((token, index) => index > actionIndex && token.depth === actionDepth && keyword(token, 'VALUES'));
@@ -398,6 +465,7 @@ function collectMutationColumnReplacements_ACU(
   }
 
   if (actionValue === 'UPDATE') {
+    // SET 子句：action 之后找同 depth 的 SET，其后的 `col =` 左侧标识符为列。
     let setIndex = -1;
     for (let index = actionIndex + 1; index < values.length; index += 1) {
       const token = values[index];
@@ -411,12 +479,15 @@ function collectMutationColumnReplacements_ACU(
         if (token.depth !== actionDepth) continue;
         if (['WHERE', 'GROUP', 'ORDER', 'LIMIT', 'RETURNING'].includes(token.value.toUpperCase())) break;
         const next = values[index + 1];
+        // `=` 不是标识符 token，next 是 `=` 之后的值 token；检查两者之间含 `=`。
         if (next && next.depth === token.depth && /=/.test(sql.slice(token.end, next.start))) {
           addIfAlias(token, false);
         }
       }
     }
   } else if (actionValue === 'INSERT' || actionValue === 'REPLACE') {
+    // 列清单：只认「目标表名后紧跟 (」的括号（tokenizer 不产出括号 token）。无列清单的
+    // INSERT … VALUES (NULL, datetime('now')) 里第一个 depth+1 token 落在 VALUES 内，不是列。
     const columnListIndex = targetRange ? targetRange.tail + 1 : -1;
     const columnListToken = values[columnListIndex];
     const openIndex = targetRange && columnListToken && columnListToken.depth === actionDepth + 1
@@ -443,8 +514,11 @@ function collectMutationColumnReplacements_ACU(
     }
   }
 
+  // WHERE / RETURNING 裸标识符（含 UPDATE SET 的值、DELETE WHERE）：全语句扫描，
+  // 排除函数调用、AS 后别名、限定符点号左侧、关键字。已处理的 token 用 start 去重。
   for (let index = 0; index < values.length; index += 1) {
     const token = values[index];
+    // 目标表名本身（及其限定链）不是列：列别名恰好与表名同名时不能把表名改成列名。
     if (targetRange && index >= targetRange.head && index <= targetRange.tail) continue;
     if (valuesClause && index >= valuesClause.start && index < valuesClause.end) continue;
     if (isNonColumnKeyword_ACU(values, index)) continue;
@@ -463,10 +537,15 @@ interface ReadScope_ACU {
   start: number;
   end: number;
   depth: number;
+  /** Projection aliases exported by this SELECT scope. */
   outputs: Set<string>;
+  /** Explicit or implicit outputs of alias-less derived sources in this scope. */
   unaliasedDerivedOutputs: Set<string>[];
+  /** Derived-table aliases visible to this SELECT scope. */
   derivedSources: Map<string, Set<string>>;
+  /** Virtual sources whose exported columns cannot be determined safely. */
   unknownDerivedSources: Set<string>;
+  /** Token positions whose names are virtual outputs rather than entity columns. */
   protectedTokens: Set<number>;
   tables: Set<string>;
   aliases: Map<string, string>;
@@ -499,6 +578,10 @@ function isNonColumnKeyword_ACU(values: Token_ACU[], index: number): boolean {
   const token = values[index];
   if (!token || token.quote !== null) return false;
   const value = token.value.toUpperCase();
+  // PARTITION is grammar in `PARTITION BY`, but the identifier after BY is a
+  // real column expression. Other context-sensitive window words stay
+  // conservatively protected because their adjacent names are window objects,
+  // not entity columns.
   if (value === 'PARTITION') {
     const previous = values[index - 1];
     if (previous && previous.depth === token.depth && keyword(previous, 'BY')) return false;
@@ -536,6 +619,12 @@ const IMPLICIT_OUTPUT_ALIAS_STOP_WORDS_ACU = new Set(['END', 'ASC', 'DESC', 'NUL
 const IMPLICIT_OUTPUT_ALIAS_MODIFIERS_ACU = new Set(['DISTINCT', 'ALL']);
 const IMPLICIT_OUTPUT_ALIAS_OPERAND_PREFIX_ACU = /(?:\b(?:AND|OR|IN|IS|LIKE|GLOB|MATCH|REGEXP|BETWEEN|ESCAPE|COLLATE)\s*|[+*/%<>=|&~-]\s*)$/i;
 
+/**
+ * Finds implicit projection aliases (for example `SELECT name 姓名`) only for
+ * alias-less derived sources. This deliberately does not enrich `outputs`:
+ * that existing field also drives named derived tables and CTEs, where changing
+ * an empty output set to a precise one would narrow established protection.
+ */
 function implicitProjectionOutputs_ACU(sql: string, values: Token_ACU[], scope: ReadScope_ACU): {
   outputs: Set<string>;
   aliasTokenStarts: Set<number>;
@@ -674,10 +763,18 @@ function collectReadScopes_ACU(
           scope.derivedSources.set(aliasKey, nested.outputs);
           if (nested.outputs.size === 0) scope.unknownDerivedSources.add(aliasKey);
         } else if (nested) {
+          // An alias-less derived source can only be read through unqualified
+          // output names. Prefer explicit outputs, then independently detected
+          // implicit aliases. In particular, do not treat SELECT * as unknown:
+          // its physical output names may still need legacy display-name
+          // translation in the enclosing scope.
           let provableOutputs = nested.outputs;
           if (provableOutputs.size === 0) {
             const implicitOutputs = implicitProjectionOutputs_ACU(sql, values, nested);
             provableOutputs = implicitOutputs.outputs;
+            // The alias declaration itself is not an entity-column reference.
+            // Without this, the inner alias could be rebound before the outer
+            // scope gets a chance to preserve the alias-less derived output.
             for (const start of implicitOutputs.aliasTokenStarts) nested.protectedTokens.add(start);
           }
           if (provableOutputs.size > 0) scope.unaliasedDerivedOutputs.push(provableOutputs);
@@ -727,6 +824,10 @@ function collectReadScopes_ACU(
   return scopes;
 }
 
+/**
+ * Rebinds SELECT-family table and unambiguous column identifiers without using
+ * broad string replacement. The caller supplies aliases from the active schema.
+ */
 export function rebindSqlReadIdentifiers_ACU(
   sql: string,
   tableAliases: SqlTableAliasMap_ACU,
@@ -814,6 +915,9 @@ export function rebindSqlReadIdentifiers_ACU(
       else columnRebindCount += 1;
     }
     const protectedTokenStarts = new Set([...scopes].flatMap(scope => [...scope.protectedTokens]));
+    // CTE column lists are declarations, not entity-column references. They
+    // must be shielded from the legacy broad translator for the same reason as
+    // their downstream CTE references.
     for (let withIndex = 0; withIndex < values.length; withIndex += 1) {
       const withToken = values[withIndex];
       if (!keyword(withToken, 'WITH')) continue;
@@ -821,7 +925,7 @@ export function rebindSqlReadIdentifiers_ACU(
       let cursor = withIndex + 1;
       if (keyword(values[cursor], 'RECURSIVE')) cursor += 1;
       while (values[cursor]?.depth === depth) {
-        cursor += 1;
+        cursor += 1; // CTE name
         if (values[cursor]?.depth === depth + 1) {
           const listDepth = values[cursor].depth;
           while (values[cursor]?.depth >= listDepth) {

@@ -1,3 +1,7 @@
+/**
+ * tests/service/worldbook/worldbook-cleanup.test.ts
+ * 世界书条目清理 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockGetEntries, mockDeleteEntries, mockIsAvailable, mockGetTargetLorebook, mockGetIsoPrefix } = vi.hoisted(() => ({
@@ -55,7 +59,7 @@ describe('cleanupWorldbookEntriesAfterDataDeletion_ACU', () => {
     mockGetTargetLorebook.mockResolvedValue('primary-lorebook');
     mockGetEntries.mockResolvedValue([
       { uid: 1, comment: 'iso_TavernDB-ACU-WrapperStart' },
-      { uid: 2, comment: 'TavernDB-ACU-WrapperStart' },
+      { uid: 2, comment: 'TavernDB-ACU-WrapperStart' }, // 不匹配（无前缀）
     ]);
     const count = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
     expect(count).toBe(1);
@@ -63,6 +67,7 @@ describe('cleanupWorldbookEntriesAfterDataDeletion_ACU', () => {
 
   it('getLorebookEntries 抛错时不中断，返回部分结果', async () => {
     mockGetTargetLorebook.mockResolvedValue('primary-lorebook');
+    // 第一次调用（Wrapper）成功，第二次调用（PersonsHeader）抛错
     let callCount = 0;
     mockGetEntries.mockImplementation(async () => {
       callCount++;
@@ -72,6 +77,7 @@ describe('cleanupWorldbookEntriesAfterDataDeletion_ACU', () => {
       throw new Error('网络错误');
     });
     const count = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
+    // Wrapper 部分成功删除 1 个，PersonsHeader 部分失败
     expect(count).toBe(1);
   });
 

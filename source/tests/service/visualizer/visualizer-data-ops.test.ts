@@ -101,6 +101,7 @@ describe('visualizer-data-ops V2 replay save', () => {
     const result = await applyVisualizerPendingDataOps_ACU(draft);
 
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, insertedRowIds: { __acu_vis_tmp_row_x: '2' } }));
+    // First load is the write base; second is post-save runtime refresh.
     expect(mocks.replay).toHaveBeenCalled();
     expect(mocks.transaction).toHaveBeenCalledWith(expect.objectContaining({ reason: 'visualizer_save_v2_replay' }), expect.any(Function));
     expect(mocks.persist).toHaveBeenCalledTimes(1);
@@ -225,6 +226,7 @@ describe('visualizer-data-ops V2 replay save', () => {
     const result = await applyVisualizerPendingDataOps_ACU(draft);
 
     expect(result).toEqual({ success: false, changed: false, error: 'candidate mismatch' });
+    // Base load may call replay once; post-save runtime refresh must not run on failure.
     expect(mocks.setCurrentData).not.toHaveBeenCalled();
     expect(draft.pendingDataOps.committed).toBeUndefined();
   });
@@ -296,6 +298,8 @@ describe('visualizer-data-ops V2 replay save', () => {
       expect(first.success).toBe(true);
       expect(draft.pendingDataOps.committed).toBeDefined();
 
+      // committed 保存后：replay 一次 → hydrate provider（不 reload）。
+      // canonicalData 透出给外层 merged refresh，避免其再整链 replay 一次。
       mocks.hydrate.mockClear();
       mocks.reload.mockClear();
       mocks.replay.mockClear();
@@ -362,7 +366,9 @@ describe('visualizer-data-ops V2 replay save', () => {
       const result = await applyVisualizerPendingDataOps_ACU(draft);
 
       expect(result.success).toBe(true);
+      // 保存前 base load 一次；post-save 不再整链 replay（直接 hydrate afterData）。
       expect(mocks.replay).toHaveBeenCalledTimes(1);
+      // hydrate 收到的是 afterData（source=post_save_replay）。
       expect(mocks.hydrate).toHaveBeenCalledTimes(1);
       const envelope = mocks.hydrate.mock.calls[0][0];
       expect(envelope.source).toBe('post_save_replay');
@@ -375,12 +381,15 @@ describe('visualizer-data-ops V2 replay save', () => {
       const draft = state();
       draft.tempData.sheet_a.content.push(['__acu_vis_tmp_row_x', 'new-a']);
       recordVisualizerRowInsert_ACU(draft, 'sheet_a', '__acu_vis_tmp_row_x');
+      // 首次保存的 post-save hydrate 失败：回退 refreshVisualizerRuntimeFromReplay_ACU。
       mocks.hydrate.mockReset().mockResolvedValue({ ok: false, degraded: true, failureCode: 'provider_fallback', error: 'boom' });
       mocks.replay.mockClear();
 
       const result = await applyVisualizerPendingDataOps_ACU(draft);
 
       expect(result.success).toBe(true);
+      // provider_fallback 语义（table-storage-strategy.ts）：SQLite hydrate 失败已回退
+      // native，runtime 数据以 afterData 为准，可安全返回——不触发冷 replay。
       expect(mocks.replay).toHaveBeenCalledTimes(1);
       expect(result.canonicalData).toEqual(draft.pendingDataOps.committed.afterData);
     });
@@ -396,6 +405,7 @@ describe('visualizer-data-ops V2 replay save', () => {
       const result = await applyVisualizerPendingDataOps_ACU(draft);
 
       expect(result.success).toBe(true);
+      // 保存前 base load 1 次 + post-save 回退冷 replay 1 次 = 2 次（native 无 hydrate）。
       expect(mocks.replay).toHaveBeenCalledTimes(2);
       expect(mocks.hydrate).not.toHaveBeenCalled();
     });

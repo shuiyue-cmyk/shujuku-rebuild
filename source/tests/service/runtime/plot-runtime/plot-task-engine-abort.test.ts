@@ -1,4 +1,11 @@
-// @vitest-environment jsdom
+/**
+ * plot-task-engine 中断口径 — 普通失败继续、API 耗尽标记、宿主 Abort 不劫持。
+ *
+ * 经 runPlotTasksRuntime_ACU 公开入口驱动单任务预设，mock 边界：宿主状态、聊天数组、
+ * 任务 API、世界书读取、Agent 可用性、绿灯清理。
+ *
+ * @vitest-environment jsdom
+ */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const {
@@ -11,6 +18,7 @@ const {
 
 function rejectReadContextOnce(error: unknown): void {
   const rejected = Promise.reject(error);
+  // 先挂一个空处理，避免“未处理拒绝”误报；真实读取 await 时仍按拒绝走。
   rejected.catch(() => {});
   (mockReadContext as any).characterLorebookNamesPromise = rejected;
 }

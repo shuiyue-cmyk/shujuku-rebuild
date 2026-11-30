@@ -18,6 +18,7 @@ describe('续写维护代理最终组装的 SQL 写集提示', () => {
     expect(text).toContain('INSERT INTO');
     expect(text).toContain('UPDATE');
     expect(text).toContain('DELETE');
+    // 只禁止 delta 写集；无变化时解析器要求显式给出的空 delta 允许出现。
     expect(text).not.toMatch(/"delta"\s*:\s*\{\s*"|delta\.chronology|"action"\s*:\s*"(?:upsert|retire|patch)|expectedRevisions/);
   });
 
@@ -36,6 +37,14 @@ describe('续写维护代理最终组装的 SQL 写集提示', () => {
     expect(text).toContain('DELETE 必须给出理由');
   });
 
+  /**
+   * UPDATE/DELETE 范例不得示范 `expected_revision = 0`。
+   *
+   * 只有新建 INSERT 才填 0；UPDATE/DELETE 的 WHERE 必须带当前条目修订号
+   *（agent-protocol.ts:1032 强制要求字段、:1054 不一致即 failProtocol 整轮失败）。
+   * 范例写「一律写 0」，模型照抄 → 非零修订模块整轮作废。
+   * 用词与 maintainer 年代学契约已有的「当前条目修订号」保持一致，不引入新词汇。
+   */
   it.each(writers)('%s 的 UPDATE/DELETE 范例用当前条目修订号，不示范 = 0', async role => {
     const text = await sentPrompt(role);
     expect(text, `${role} 的 UPDATE/DELETE 范例不得示范 expected_revision = 0`).not.toContain('expected_revision = 0');

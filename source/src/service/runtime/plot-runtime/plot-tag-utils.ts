@@ -1,3 +1,8 @@
+/**
+ * service/runtime/plot-runtime/plot-tag-utils.ts
+ * 剧情推进 — 模板变量隔离/渲染 + XML 标签提取/占位符 + task 结果排序/聚合/构建
+ * 从 helpers-plot-runtime.ts 拆出（L222-L531）
+ */
 import { logWarn_ACU } from '../../../shared/utils';
 import { normalizePositiveInteger_ACU } from '../../../shared/utils';
 import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRandomTags_ACU, replaceRandomVariables_ACU, parseCalcTags_ACU, parseMaxTags_ACU, parseMinTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, parseIfBlockRecursive_ACU, replaceDbSqlVariables } from '../template-vars';
@@ -85,11 +90,13 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
       renderedContent = replaceCalcVariables_ACU(renderedContent);
       renderedContent = replaceMaxVariables_ACU(renderedContent);
       renderedContent = replaceMinVariables_ACU(renderedContent);
+      // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
       renderedContent = replaceDbSqlVariables(renderedContent);
       return parseIfBlockRecursive_ACU(renderedContent, contextForIf, 0);
     });
   }
 
+  // ═══ XML 标签提取与占位符 ═══
 
   export function extractLastTagContent_ACU(text: string, rawTagName: string) {
     if (!text || !rawTagName) return null;
@@ -121,27 +128,34 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
       .map((tag: string) => tag.trim())
       .filter(Boolean);
 
+    // 构建注入标签集合（优先级高）
     const injectTagNameSet = new Set(injectTagNames.map((t: string) => t.toLowerCase()));
 
     const extractedTags: Record<string, string> = {};
     const injectedFragments: string[] = [];
+    // 新增：注入标签专用集合（不参与尾追加）
     const injectOnlyTags: Record<string, string> = {};
     const injectOnlyFragments: string[] = [];
+    // 标记哪些 tagName 来自 extractInjectTags
     const injectOnlyTagNames: string[] = [];
 
+    // 先提取 extractInjectTags 的标签
     injectTagNames.forEach((tagName: string) => {
       const content = extractLastTagContent_ACU(text, tagName);
       if (content !== null) {
         injectOnlyTags[tagName] = content;
         injectOnlyFragments.push(`<${tagName}>${content}</${tagName}>`);
         injectOnlyTagNames.push(tagName);
+        // 同时放入 extractedTags 以支持跨任务传递和占位替换
         extractedTags[tagName] = content;
         injectedFragments.push(`<${tagName}>${content}</${tagName}>`);
       }
     });
 
+    // 再提取 extractTags 的标签（同名标签被 extractInjectTags 覆盖，不重复提取）
     normalTagNames.forEach((tagName: string) => {
       if (injectTagNameSet.has(tagName.toLowerCase())) {
+        // 同名标签已被 extractInjectTags 处理，跳过
         return;
       }
       const content = extractLastTagContent_ACU(text, tagName);
@@ -288,13 +302,32 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     });
   }
 
+  // ═══ 任务级世界书触发文本构造 ═══
 
+  /**
+   * 基于当前任务 prompt 中实际使用的 {{tag}} 占位符，提取对应标签文本，
+   * 拼接为变量世界书的触发扫描文本。
+   *
+   * 标签内容来源优先级：
+   * 1. 若提供了 relayTagMap（本轮先前阶段的聚合结果），优先从中取标签内容
+   * 2. 否则从 plotContent（上轮剧情历史）中按 tagName 提取 XML 标签内容
+   *
+   * 这保证世界书触发依据与 renderPlotTaskMessages_ACU 中的 {{tag}} 注入来源一致：
+   * - 第一阶段（useHistoryRelay=true）：relayTagMap 为空，走 plotContent（上一轮历史）
+   * - 后续阶段（useHistoryRelay=false）：relayTagMap 含本轮先前阶段结果，从中取标签
+   *
+   * @param taskPromptGroup - 当前任务的 promptGroup（数组，每项有 content 字段）
+   * @param plotContent - 上轮剧情历史内容（lastPlotContent）
+   * @param relayTagMap - 本轮先前阶段的聚合标签结果（Map<string, string[]>），可选
+   * @returns 拼接后的世界书触发文本；无匹配标签时返回空字符串
+   */
   export function buildTaskWorldbookTriggerText_ACU(taskPromptGroup: any[], plotContent: string, relayTagMap?: Map<string, any>, fallbackTagMap?: Map<string, any>): string {
     const messages = Array.isArray(taskPromptGroup) ? taskPromptGroup : [];
     const sourcePlotContent = String(plotContent || '');
 
     if (!messages.length) return '';
 
+    // 1. 从所有 prompt segment 中汇总 {{tag}} 名称
     const allTagNames: string[] = [];
     const seenTagNames = new Set<string>();
     for (const seg of messages) {
@@ -310,6 +343,8 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
 
     if (!allTagNames.length) return '';
 
+    // 2. 确定标签内容来源：优先使用 relayTagMap（本轮先前阶段结果），
+    //    否则从上轮剧情历史文本中提取
     const blocks: string[] = [];
 
     const historyTagMap = fallbackTagMap instanceof Map
@@ -326,6 +361,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     return blocks.join('\n');
   }
 
+  // ═══ Task 结果排序/聚合/构建 ═══
 
   export function sortPlotTaskResults_ACU(results: any[]) {
     return (Array.isArray(results) ? [...results] : [])
@@ -335,6 +371,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
 
   export function aggregatePlotTaskTags_ACU(taskResults: any[]) {
     const aggregated = new Map();
+    // 新增：记录哪些 tagName 来自 extractInjectTags（不参与尾追加）
     const injectOnlyTagNames = new Set<string>();
     const sortedResults = sortPlotTaskResults_ACU(taskResults);
 
@@ -344,6 +381,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
         if (!aggregated.has(tagName)) aggregated.set(tagName, []);
         aggregated.get(tagName).push(content ?? '');
       });
+      // 收集 injectOnly 标签名
       if (Array.isArray(result.injectOnlyTagNames)) {
         result.injectOnlyTagNames.forEach((name: string) => injectOnlyTagNames.add(name));
       }
@@ -413,6 +451,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
         aggregatedTags.forEach((contents, tagName) => {
           const loweredTagName = String(tagName || '').toLowerCase();
           if (matchedTags.has(loweredTagName)) return;
+          // injectOnly 标签（extractInjectTags 提取的）即使未使用也不追加到末尾
           if (injectOnlyTagNamesLower.has(loweredTagName)) return;
           if (!hasMeaningfulTagContents_ACU(contents)) return;
           unusedTagBlocks.push(`<${tagName}>${(Array.isArray(contents) ? contents : [contents]).map(content => content ?? '').join('\n\n')}</${tagName}>`);
@@ -423,6 +462,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
           .join('\n');
       }
 
+      // 没有占位符时：只追加非 injectOnly 的标签块
       const filteredTags = new Map();
       const injectOnlyTagNamesLower = new Set(Array.from(injectOnlyTagNames).map((name: string) => String(name || '').toLowerCase()));
       aggregatedTags.forEach((contents, tagName) => {

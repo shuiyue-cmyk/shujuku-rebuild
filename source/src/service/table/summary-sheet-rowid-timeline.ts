@@ -1,3 +1,14 @@
+/**
+ * service/table/summary-sheet-rowid-timeline.ts — 纪要表 rowId 集合的 entry 边界时间线
+ *
+ * 向量镜像只跟踪 rowId 的增减，不解释 SQL / sheet_replace / data_replace 的语义。
+ * 本模块对正式 V2 replay 做一次只读观察：
+ *   - rowIdsAtCheckpoint：直接取表格 full checkpoint.data 中目标表的 rowId，不含 C 层 logEntries；
+ *   - 每个触及目标表的 table entry 应用后记录 rowIdsAfter；
+ *   - rowIdsAtHead：完整 replay 结束后目标表的 rowId 集合。
+ *
+ * 重复 rowId / 空 rowId 单独报告（R4），不阻断时间线本身；writer 据此 fail-closed。
+ */
 
 import type { Sheet_ACU } from '../../shared/models/table-data';
 import { toChatIsolationSlotKey_ACU } from '../../shared/summary-vector-index-scope';
@@ -8,6 +19,7 @@ import type { TableMutationLogEntryV2_ACU, TableMutationWriteSetV2_ACU } from '.
 
 export interface SummarySheetRowIdDuplicateV2_ACU {
   rowId: string;
+  /** checkpoint 边界为 null；entry 边界为该 entry 的 entryId。 */
   entryId: string | null;
   messageIndex?: number;
 }

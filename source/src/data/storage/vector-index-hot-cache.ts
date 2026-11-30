@@ -100,6 +100,7 @@ function buildRecordKey_ACU(indexId: string, chunkId: string, chunkKey: string):
     return `${normalizeKeyPart_ACU(indexId)}::${normalizeKeyPart_ACU(chunkId)}::${normalizeKeyPart_ACU(chunkKey)}`;
 }
 
+/** open 挂起兜底超时。versionchange 死锁时 Promise 不允许永久 pending。 */
 const IDB_OPEN_TIMEOUT_MS_ACU = 10_000;
 
 function openDb_ACU(): Promise<IDBDatabase> {
@@ -177,6 +178,14 @@ function isSingleFileSnapshotManifest_ACU(manifest: ChatSummaryVectorIndexManife
     return manifest.snapshot?.mode === 'single_file_snapshot';
 }
 
+/**
+ * 判定是否为「不可变 V2 单文件快照」。
+ * 这类快照的存储内容是逐字节不可变的（同一 manifest 内容永远产出同一文件），
+ * 外部文件本身就是权威存储，热缓存（IndexedDB 副本）只会增加无效扫描与虚假日志。
+ *
+ * 判定必须显式要求 snapshot.mode，不能复用 isSingleFileSnapshotManifest_ACU 的
+ * 路径推断回退（storage-service:2020-2025），否则 legacy 单文件会被误判为 V2。
+ */
 export function isImmutableV2SnapshotManifest_ACU(
     manifest: ChatSummaryVectorIndexManifest_ACU | null | undefined,
 ): boolean {
@@ -205,10 +214,23 @@ function isRecordCompatible_ACU(record: VectorIndexHotCacheChunkRecord_ACU | nul
     return vector.length > 0 && (!ref.dimension || vector.length === ref.dimension);
 }
 
+/**
+ * P7：热缓存字节预算 LRU。超预算时按 lastAccessAt 从最旧开始淘汰。
+ * 只作用于 chunk 数据 store，绝不触碰 flush 任务 store（任务是持久化意图，不是缓存）。
+ */
 const VECTOR_HOT_CACHE_MAX_BYTES_ACU = 64 * 1024 * 1024;
+/**
+ * 预算淘汰节流窗口 5s（不是 60s）：写入前已按 scope 清理同 scope 旧版本，
+ * 节流只需挡住同一波连续写入的重复全量统计，不必等一分钟。
+ */
 const VECTOR_HOT_CACHE_TRIM_THROTTLE_MS_ACU = 5_000;
 let lastHotCacheTrimAt_ACU = 0;
 
+/**
+ * 超出 maxBytes 时按 lastAccessAt 从最旧开始淘汰 LRU。
+ * 失败向调用方抛出（不再静默吞）：由 maybeScheduleHotCacheTrim_ACU 统一告警，
+ * 直接调本函数的调用点（如显式预算收敛）必须知道淘汰没成功。
+ */
 export async function trimSummaryVectorHotCacheToBudget_ACU(
     maxBytes: number = VECTOR_HOT_CACHE_MAX_BYTES_ACU,
 ): Promise<void> {
@@ -248,6 +270,10 @@ export async function trimSummaryVectorHotCacheToBudget_ACU(
     });
 }
 
+/**
+ * 预算淘汰：失败不阻断写入链，但必须留一条告警——热缓存是可丢失加速层，
+ * 静默失败会让 64MB 预算长期失效而不自知。
+ */
 async function maybeScheduleHotCacheTrim_ACU(): Promise<void> {
     if (Date.now() - lastHotCacheTrimAt_ACU < VECTOR_HOT_CACHE_TRIM_THROTTLE_MS_ACU) return;
     lastHotCacheTrimAt_ACU = Date.now();
@@ -264,8 +290,18 @@ export async function putSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
         if (!manifest?.indexId || manifest.status !== 'ready') return;
         if (!Array.isArray(options.chunks) || options.chunks.length === 0) return;
 
+        // 不可变 V2 快照：外部文件即权威，写入热缓存只会产生无效 IDB 扫描。
         if (isImmutableV2SnapshotManifest_ACU(manifest)) return;
 
+        // 写入前先清掉同一 scope 的旧缓存。indexId 每次更新都不同，历史版本的 chunk
+        // 会一直占位到 64MB 预算触发 LRU，而 isRecordCompatible 对旧版本恒判否
+        // （它们已不可用），等于纯浪费存储。清理失败不阻断本轮写入（热缓存是可
+        // 丢失加速层），只告警——下次写入会再次尝试。
+        //
+        // isolationKey 必须按落库口径归一：记录存的是 normalizeSummaryVectorIsolationKey_ACU 的
+        // 结果（''→'default'），而删除侧 normalizeKeyPart_ACU 把 '' 当通配。直接传
+        // manifest.isolationKey 会让空槽退化成「同 chatKey 下全部隔离槽」，每次回填
+        // 擦掉别的隔离域的缓存。
         if ((await deleteSummaryVectorHotCacheByScope_ACU({
             chatKey: manifest.chatKey,
             isolationKey: normalizeSummaryVectorIsolationKey_ACU(manifest.isolationKey),
@@ -274,6 +310,7 @@ export async function putSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
             console.warn('[交火向量热缓存] 写入前清理同 scope 旧缓存失败，残留将在预算淘汰时回收');
         }
 
+        // ── 单文件快照模式：直接写入所有 chunks，不依赖 contentAddressed.chunkRefs ──
         if (isSingleFileSnapshotManifest_ACU(manifest)) {
             const db = await openDb_ACU();
             await new Promise<void>((resolve, reject) => {
@@ -319,6 +356,7 @@ export async function putSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
             return;
         }
 
+        // ── 旧版内容寻址模式：通过 chunkRefs 匹配写入 ──
         const refs = getActiveChunkRefs_ACU(manifest);
         if (refs.length === 0) return;
         const refsByChunkId = new Map(refs.map((ref) => [normalizeKeyPart_ACU(ref.chunkId), ref]));
@@ -371,6 +409,7 @@ export async function putSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
         });
         await maybeScheduleHotCacheTrim_ACU();
     } catch {
+        // 热缓存只是可丢失加速层，失败不能影响外置权威链路。
     }
 }
 
@@ -379,8 +418,10 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
         const manifest = options.manifest;
         if (!manifest?.indexId || manifest.status !== 'ready') return null;
 
+        // 不可变 V2 快照：直接读外部文件，热缓存命中与否都不需要查询 IDB。
         if (isImmutableV2SnapshotManifest_ACU(manifest)) return null;
 
+        // ── 单文件快照模式：通过 indexId 索引扫描所有匹配记录 ──
         if (isSingleFileSnapshotManifest_ACU(manifest)) {
             const targetIndexId = normalizeKeyPart_ACU(manifest.indexId);
             const targetCheckpointId = getManifestCheckpointId_ACU(manifest);
@@ -417,6 +458,10 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
                 tx.onerror = () => { db.close(); reject(tx.error || new Error('读取交火向量热缓存事务失败（单文件快照）')); };
             });
             if (records.length === 0) return null;
+            // 单文件快照分支没有 chunkRefs 可对照（内容寻址分支按 refs.length 校验），
+            // 改用 manifest.chunkCount 作为期望 chunk 数：写入端每个 chunk 恰好落一条记录，
+            // 数量不符意味着 IDB 淘汰/损坏/写入跳过，返回 null 回源外置权威文件。
+            // chunkCount 缺失或为 0 的旧 manifest 无法校验，维持原行为。
             const expectedChunkCount_ACU = Math.max(0, Math.floor(Number(manifest.chunkCount) || 0));
             if (expectedChunkCount_ACU > 0 && records.length !== expectedChunkCount_ACU) return null;
             return records
@@ -424,6 +469,7 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
                 .sort((left, right) => left.sequence - right.sequence || left.chunkId.localeCompare(right.chunkId));
         }
 
+        // ── 旧版内容寻址模式：通过 chunkRefs 逐条读取 ──
         const refs = getActiveChunkRefs_ACU(manifest);
         if (refs.length === 0) return null;
         const db = await openDb_ACU();
@@ -464,6 +510,7 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
     }
 }
 
+/** 返回值即失败通道：false 表示该 indexId 的热缓存未清干净，调用方须据此告警。 */
 export async function deleteSummaryVectorHotCacheByIndex_ACU(indexId: string): Promise<boolean> {
     try {
         const targetIndexId = normalizeKeyPart_ACU(indexId);
@@ -497,6 +544,7 @@ export async function deleteSummaryVectorHotCacheByIndex_ACU(indexId: string): P
     }
 }
 
+/** 返回值即失败通道：false 表示该作用域热缓存未清干净，调用方须据此告警（勿静默吞错）。 */
 export async function deleteSummaryVectorHotCacheByScope_ACU(scope: VectorIndexHotCacheScope_ACU): Promise<boolean> {
     try {
         const chatKey = normalizeKeyPart_ACU(scope.chatKey);
@@ -535,6 +583,7 @@ export async function deleteSummaryVectorHotCacheByScope_ACU(scope: VectorIndexH
     }
 }
 
+/** 返回值即失败通道：false 表示整表清空失败，调用方须据此告警。 */
 export async function clearSummaryVectorHotCache_ACU(): Promise<boolean> {
     try {
         const db = await openDb_ACU();
@@ -543,6 +592,7 @@ export async function clearSummaryVectorHotCache_ACU(): Promise<boolean> {
             const store = tx.objectStore(STORE_NAME_ACU);
             const request = store.clear();
             request.onerror = () => reject(request.error || new Error('清空交火向量热缓存失败'));
+            // 与同文件 delete* 对齐：事务提交后才算成功，否则事务层 abort 会被已结算的 promise 吞掉
             tx.oncomplete = () => {
                 db.close();
                 resolve();
@@ -615,6 +665,8 @@ function cloneFlushTask_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU): Summar
     return {
         scopeKey: normalizeKeyPart_ACU(task.scopeKey),
         chatKey: normalizeKeyPart_ACU(task.chatKey),
+        // 读取旧 task 时必须保留原始空槽，以便 flush queue 完成一次性迁移；
+        // 所有新写入仍在 upsert/invalidate 边界 canonicalize 为 default。
         isolationKey: normalizeKeyPart_ACU(task.isolationKey),
         sourceTableKey: normalizeKeyPart_ACU(task.sourceTableKey),
         ...(Number.isFinite(Number(task.targetMessageIndex)) ? { targetMessageIndex: Number(task.targetMessageIndex) } : {}),
@@ -650,6 +702,7 @@ export async function upsertSummaryVectorFlushTask_ACU(input: SummaryVectorIndex
                 const previousAttemptCount = previous?.attemptCount || 0;
                 const requestedGeneration = Math.max(0, Number(input.generation) || 0);
                 if (previous && requestedGeneration < previous.generation) {
+                    // 旧 runner 的 finally/catch 不得覆盖已入队的新代次，也不得复活失效墓碑。
                     nextRecord = previous;
                     return;
                 }
@@ -772,6 +825,7 @@ export interface SummaryVectorFlushTaskLegacyReconciliationResult_ACU {
 }
 
 function getFlushTaskReconciliationPriority_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU): number {
+    // 同 generation 下，未完成状态优先，避免把仍待归档的 dirty state 静默输给 ready 记录。
     if (task.status === 'flushing') return 6;
     if (task.status === 'queued') return 5;
     if (task.status === 'dirty') return 4;
@@ -781,6 +835,10 @@ function getFlushTaskReconciliationPriority_ACU(task: SummaryVectorIndexFlushTas
     return 0;
 }
 
+/**
+ * 将历史空 isolation task 一次性归并到 canonical scope。整个裁决在同一 IndexedDB
+ * 事务内完成，避免“先复制再删除”在崩溃窗口中丢失仍待持久化的 dirty state。
+ */
 export async function reconcileLegacySummaryVectorFlushTaskStrict_ACU(input: {
     legacyScopeKey: string;
     canonicalScopeKey: string;
@@ -943,6 +1001,8 @@ export async function listSummaryVectorFlushTasks_ACU(scope?: VectorIndexHotCach
                     const record = cloneFlushTask_ACU(cursor.value as SummaryVectorIndexFlushTaskRecord_ACU);
                     const recordIsolationKey = normalizeSummaryVectorIsolationKey_ACU(record.isolationKey);
                     const matches = (!chatKey || record.chatKey === chatKey)
+                        // 旧的空 isolation task 属于 canonical default scope，必须被列出后迁移，
+                        // 不能因过滤条件而永久藏在 IndexedDB 中。
                         && (!isolationKey || recordIsolationKey === isolationKey)
                         && (!sourceTableKey || record.sourceTableKey === sourceTableKey);
                     if (matches) records.push(record);
@@ -991,6 +1051,10 @@ export async function deleteSummaryVectorFlushTaskStrict_ACU(scopeKey: string): 
     }
 }
 
+/**
+ * 仅将仍属于指定 generation 且处于 flushing 的任务标记为 ready。
+ * 不删除记录，避免旧 runner 删除 generation 历史后让并发 enqueue 发生 ABA 回退。
+ */
 export async function markSummaryVectorFlushTaskReadyIfGenerationMatchesStrict_ACU(scopeKey: string, expectedGeneration: number): Promise<boolean> {
     const normalizedScopeKey = normalizeKeyPart_ACU(scopeKey);
     const normalizedGeneration = Math.max(0, Number(expectedGeneration) || 0);
@@ -1011,6 +1075,8 @@ export async function markSummaryVectorFlushTaskReadyIfGenerationMatchesStrict_A
                 store.put({
                     ...current,
                     status: 'ready',
+                    // flush 成功即本轮代次终结，attemptCount 必须归零。
+                    // 保留旧值会让跨代累计 claim 次数虚高，在 5 次上限处被误判为 terminal。
                     attemptCount: 0,
                     lastSuccessAt: now,
                     updatedAt: now,
@@ -1038,6 +1104,7 @@ export async function markSummaryVectorFlushTaskReadyIfGenerationMatchesStrict_A
     return completed;
 }
 
+/** 返回值即失败通道：strict 版删除后会复读校验，false 表示任务可能残留（会在后继 replay 复活已删数据）。 */
 export async function deleteSummaryVectorFlushTask_ACU(scopeKey: string): Promise<boolean> {
     try {
         await deleteSummaryVectorFlushTaskStrict_ACU(scopeKey);
@@ -1052,6 +1119,8 @@ export async function clearSummaryVectorFlushTasksByScope_ACU(scope: VectorIndex
     try {
         tasks = await listSummaryVectorFlushTasks_ACU(scope);
     } catch {
+        // list 目前自身把异常兜成 []，故本分支当下不可达；保留是为防它日后改为抛错——
+        // 那种情况下不能返回 true，否则调用方会把未清干净的残留当成已清空。
         return false;
     }
     let allCleared = true;

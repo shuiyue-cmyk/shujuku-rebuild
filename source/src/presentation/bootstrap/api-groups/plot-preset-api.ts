@@ -1,3 +1,7 @@
+/**
+ * presentation/bootstrap/api-groups/plot-preset-api.ts
+ * 剧情推进预设管理 API + 游戏初始化 API
+ */
 
 import {
   deriveTemplatePresetNameForImport_ACU
@@ -192,6 +196,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                 }
 
                 settings_ACU.plotSettings.promptPresets = presets;
+                // 保存失败时回滚预设库，不报「已成功导入」
                 const saveResult = saveSettingsAndNotify_ACU();
                 if (saveResult?.saved !== true) {
                     settings_ACU.plotSettings.promptPresets = previousPresets;
@@ -202,6 +207,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                 if (switchTo) {
                     switchedCurrentChat = ctx.getApi().injectPlotPresetToCurrentChat(finalName) === true;
                 } else {
+                    // 导入预设后刷新 UI 下拉框与状态显示
                     refreshPresetUIAfterSwitch_ACU();
                 }
 
@@ -239,6 +245,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                     }
                 }
 
+                // 批量导入结束后统一刷新一次 UI
                 refreshPresetUIAfterSwitch_ACU();
 
                 return {
@@ -265,8 +272,15 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
             }
         },
 
+        // =========================
+        // 游戏初始化 API
+        // =========================
 
         initGameSession: async function(characterData: any, options: any = {}) {
+            // fix8 登记性弃用提示（不改语义）：options.presetName 在本库已无任何读取点
+            // （剧情引导预设只能由 options.presetData 自备导入，见下方步骤2）。旧调用方
+            // 传了 presetName 又未携带 presetData 时提示一次；presetName 仍被忽略，
+            // 初始化结果不受影响。
             if (options?.presetName && !options?.presetData) {
                 logWarn_ACU('[游戏初始化] options.presetName 已弃用：本库不读取该参数，剧情引导预设请改用 options.presetData 传入。本次调用将忽略 presetName。');
             }
@@ -274,6 +288,9 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                 success: false,
                 templateInjected: false,
                 presetLoaded: false,
+                // fix8 历史行为登记（只登记不修）：protagonistInitialized / equipmentInitialized
+                // 自「主角与装备初始化职责剥离出初始化 API」起恒为 false，仅为兼容旧调用方的
+                // 字段形状保留。下游不得基于这两个字段做逻辑分支。
                 protagonistInitialized: false,
                 equipmentInitialized: false,
                 runtimeReady: true,
@@ -282,6 +299,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
             };
 
             try {
+                // 步骤1: 注入数据库模板到首楼
                 if (options.injectTemplate !== false) {
                     logDebug_ACU('[游戏初始化] 开始注入数据库模板...');
                     try {
@@ -291,6 +309,8 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                             logDebug_ACU('[游戏初始化] 使用传入的模板数据');
                             templateData = options.templateData;
                         } else {
+                            // 内置默认模板：从库内默认表结构（shared/table-defaults 单一来源）运行时构造；
+                            // 旧实现 fetch('/TavernDB_template_默认模板.json') 的静态资源在本库/上游/磁盘均不存在，任何宿主必 404。
                             logDebug_ACU('[游戏初始化] 使用库内默认表结构构造内置模板');
                             templateData = buildDefaultGameTemplate_ACU();
                         }
@@ -317,6 +337,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                         const committedTemplateData = (
                             'normalizedTemplateData' in templateResult && templateResult.normalizedTemplateData
                         ) || templateObj;
+                        // 预设库不是聊天状态的一部分，不能先于严格聊天保存；失败只报告警告，不能回滚已提交 checkpoint。
                         if (templatePresetName) {
                             try {
                                 const snapshot = sanitizeTemplateSnapshotForChat_ACU(committedTemplateData);
@@ -346,6 +367,10 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                                 logWarn_ACU('[游戏初始化] SQLite 运行时重建失败:', error);
                             }
                         }
+                        // 模板已由严格保存路径写入聊天。这里若同步触发 MESSAGE_UPDATED 或表格
+                        // 回调，会销毁正在 await initGameSession() 的第三方 iframe，使其后续
+                        // insertRow 永远没有机会执行。初始化 API 只保证持久化和 runtime 就绪；
+                        // 宿主重渲染仍由正常消息生命周期或调用方后续写入的既有通知路径处理。
                         logDebug_ACU('[游戏初始化] 数据库模板已原子提交');
                     } catch (templateError) {
                         logError_ACU('[游戏初始化] 模板注入失败:', templateError);
@@ -353,7 +378,11 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                     }
                 }
 
+                // 步骤2: 加载剧情引导预设
                 if (options.loadPreset !== false) {
+                    // 本库不内置任何剧情引导预设：旧实现 fetch('/西幻剧情引导.json') 的静态资源在本库/上游/磁盘均不存在，
+                    // 任何宿主必 404。预设由内容方自备——只有调用方显式传入 options.presetData 才走导入链；
+                    // 未提供时记录跳过并补一句 warning，不 throw、不中断初始化。
                     if (!options.presetData) {
                         logDebug_ACU('[游戏初始化] 未提供 presetData，跳过剧情推进预设加载');
                         const skipPresetWarning = '未提供 presetData，跳过剧情推进预设加载（预设由内容方自备）';
@@ -377,6 +406,7 @@ export function createPlotPresetApi(ctx: ApiGroupContext): Record<string, Functi
                     }
                 }
 
+                // 步骤3: 保存设置。不得在异步初始化链中刷新消息/iframe，见上方模板提交说明。
                 try {
                     saveSettingsAndNotify_ACU();
                 } catch (saveError) {

@@ -1,3 +1,9 @@
+/**
+ * useWorldbookEntriesPanel — 「附加世界书条目」面板（来源选择 + 按条目勾选）的状态与刷新。
+ *
+ * 填表页与决策召回页共用同一套选法，差别只在读写哪份配置：
+ * 不传 getConfig 时是当前角色的填表配置，决策召回页传它自己那份。
+ */
 import { ref } from 'vue';
 import { worldbookEntriesCopy } from '../copy/shared-copy';
 import {
@@ -27,6 +33,7 @@ export function useWorldbookEntriesPanel(getConfig?: WorldbookSourceConfigReader
     return worldbookEntriesCopy.emptyDefault;
   }
 
+  /** 只有最后一次刷新能写结果：切来源、勾书、切聊天会叠加刷新。 */
   let refreshSeq = 0;
   async function refreshGroups(): Promise<void> {
     const seq = ++refreshSeq;
@@ -57,6 +64,7 @@ export function useWorldbookEntriesPanel(getConfig?: WorldbookSourceConfigReader
     void refreshGroups();
   }
 
+  /** 从设置重读来源，重拉世界书列表与条目（挂载、切聊天时调用）。 */
   async function refresh(): Promise<void> {
     config.refreshFromSettings();
     await books.refresh();

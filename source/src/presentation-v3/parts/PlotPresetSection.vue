@@ -112,6 +112,7 @@ const toast = useToastStore();
 const management = usePlotPresetManagement();
 const devOptions = useDevOptions();
 const { apiStore, followActiveApiLabel, apiPresetSelectOptions: pageApiSelectOptions } = useApiPresetSelectOptions();
+// 防呆：API 预设在别处被改过时标黄，手动重选一次即确认
 const { isStale: plotStale, markConfirmed: markPlotConfirmed } = useApiPresetStaleness('plot-page');
 
 const presetItems = computed(() => [

@@ -1,3 +1,11 @@
+/**
+ * service/decision-recall/decision-recall-runtime.ts — 决策召回一次完整的选取（单独召回与替换剧情推进任务共用）。
+ *
+ * 流程：读纪要表 → 最新 5 条固定 → 其余（交火开着时只看它筛过的纪要索引）超过召回条数才打分 →
+ * 读附加的世界书条目，与前文、本轮输入一起作为打分的参考 → 每组 20 条、最多同时 3 组发给决策模型 → 一组失败按重试上限重试，仍失败就跳过这一组 →
+ * 分数从高到低凑满条数 → 与固定条数合并、按表号排列。
+ * 没填 Key 时不发请求，只带固定条数。任何一组失败都不会让这次发送停下。
+ */
 import { settings_ACU } from '../runtime/state-manager';
 import { readErrorMessage_ACU, runWithDeadline_ACU } from '../optimization/decision-gate';
 import { abortableDelay } from '../../shared/abortable-delay';
@@ -44,6 +52,7 @@ export interface DecisionRecallRunDeps_ACU {
 
 export interface DecisionRecallRunOptions_ACU {
   userInput: string;
+  /** 不传时读当前设置。 */
   settings?: DecisionRecallSettings_ACU;
   signal?: AbortSignal | null;
 }
@@ -57,18 +66,28 @@ export type DecisionRecallRunResult_ACU =
   | { status: 'skipped'; reason: 'no_rows' | 'table_unavailable'; message: string }
   | {
     status: 'ok';
+    /** 最终带上的纪要（固定 + 选出），按表号顺序。 */
     selected: DecisionRecallRow_ACU[];
     fixed: DecisionRecallRow_ACU[];
+    /** 打上分的纪要，按分数从高到低。 */
     scored: DecisionRecallScoredEntry_ACU[];
+    /** 参与挑选的纪要条数（不含固定条数）。 */
     candidateCount: number;
     candidateSource: 'crossfire_index' | 'all_rows';
     batchCount: number;
+    /** 打分全部失败的组数（每组判定的几次都失败）。 */
     failedBatchCount: number;
+    /** 每组判定几次取平均。 */
     judgeRuns: number;
+    /** 失败的判定次数（含失败组里的）；部分失败的组按成功的几次取平均。 */
     failedRunCount: number;
+    /** 没打上分的纪要条数（失败组 + 漏答）。 */
     unscoredCount: number;
+    /** 打分时附带的世界书正文字数；没打分（不读世界书）或没有条目可带时是 0。 */
     worldbookChars: number;
+    /** 接口没填好（缺地址、模型名或 Key），没有打分。 */
     missingKey: boolean;
+    /** 缺的是哪一项，配合 missingKey 给提示。 */
     missingField?: string;
     providerLabel: string;
     errors: string[];
@@ -79,6 +98,7 @@ type GroupOutcome_ACU =
   | { kind: 'failed'; error: string }
   | { kind: 'aborted' };
 
+/** 整次召回的总时限：判定几次就放宽几倍。 */
 export function resolveDecisionRecallTotalTimeoutMs_ACU(judgeRuns: number): number {
   return DECISION_RECALL_TOTAL_TIMEOUT_MS_ACU * Math.max(1, Math.floor(judgeRuns) || 1);
 }
@@ -87,7 +107,9 @@ function retryDelayMs_ACU(attempt: number, rateLimited: boolean): number {
   return (rateLimited ? 4000 : 1500) * (attempt + 1);
 }
 
+/** 重试也不会好的请求错误：这一组不再重试。 */
 const NON_RETRYABLE_STATUSES_ACU = new Set([400, 401, 402, 403, 404, 413, 422]);
+/** Key 无效、没余额、没权限或模型不存在：每一组都会一样失败，其余各组直接按失败处理。 */
 const FATAL_STATUSES_ACU = new Set([401, 402, 403, 404]);
 const TOTAL_TIMEOUT_ERROR_ACU = '决策召回总时长超过时限，未打完分的组已跳过';
 
@@ -142,6 +164,7 @@ export async function runDecisionRecall_ACU(
     };
   }
 
+  // 确定要打分才读世界书；绿灯条目的关键词按发给决策模型的前文与本轮输入触发
   const aiFloors = collectDecisionRecallAiFloors_ACU(sources.loadChat(), settings.contextAiFloors);
   let worldbookContent: string;
   try {
@@ -158,6 +181,7 @@ export async function runDecisionRecall_ACU(
   const groups = chunkDecisionRecallRows_ACU(plan.pool, settings.batchSize);
   const fetchImpl = deps.fetch ?? globalThis.fetch;
 
+  // 总时限与鉴权类错误都要能停下其余各组的在途请求，但不算用户中止
   const runController = new AbortController();
   const stopRun = () => runController.abort();
   if (signal?.aborted) stopRun();
@@ -198,6 +222,7 @@ export async function runDecisionRecall_ACU(
       },
     );
     if (outcome.ok) return outcome.value!;
+    // 超时再试一次又是一整段超时，不重试；被总时限或其它组的鉴权错误停下时由调用方按 stopError 处理
     if (outcome.failure) return { error: `决策模型${outcome.failure}`, retryable: false };
     return { error: `请求失败：${(outcome.error as any)?.message || outcome.error}`, retryable: true };
   };
@@ -222,6 +247,7 @@ export async function runDecisionRecall_ACU(
     return { kind: 'failed', error: lastError };
   };
 
+  // 每组判定几次就排几个请求，并发数作用在全部请求上
   const runs = settings.judgeRuns;
   const units = groups.flatMap((_rows, groupIndex) => Array.from({ length: runs }, () => groupIndex));
   const outcomes: GroupOutcome_ACU[] = new Array(units.length);
@@ -260,6 +286,7 @@ export async function runDecisionRecall_ACU(
       unscoredCount += rows.length;
       return;
     }
+    // 每条纪要按答了它的那几次取平均；一次都没答的不参与挑选
     for (const row of rows) {
       const answered = scoredRuns.map(scores => scores.get(row.rowKey)).filter((score): score is DecisionRecallScore_ACU => !!score);
       if (answered.length === 0) {
@@ -288,6 +315,7 @@ export async function runDecisionRecall_ACU(
   };
 }
 
+/** 打分有失败或没填 Key 时的提示；全部正常时返回空串。单独召回与替换剧情推进任务共用。 */
 export function describeDecisionRecallWarning_ACU(result: DecisionRecallRunResult_ACU): string {
   if (result.status !== 'ok') return '';
   if (result.missingKey) return `决策召回还没填 ${result.providerLabel} ${result.missingField || 'Key'}，本次只带上最新 ${result.fixed.length} 条纪要。`;
@@ -305,11 +333,13 @@ export function describeDecisionRecallWarning_ACU(result: DecisionRecallRunResul
   return '';
 }
 
+/** 打分失败的原因（去重、脱敏），给测试召回等需要排查 Key 与模型问题的地方看；没有失败时返回空串。 */
 export function describeDecisionRecallErrors_ACU(result: DecisionRecallRunResult_ACU): string {
   if (result.status !== 'ok' || result.errors.length === 0) return '';
   return [...new Set(result.errors)].map(error => maskSensitiveText_ACU(error)).join('；');
 }
 
+/** 运行日志里的一行摘要：候选来源、分组、失败与选中的编码（带分数）。 */
 export function describeDecisionRecallResult_ACU(result: DecisionRecallRunResult_ACU): string {
   if (result.status === 'aborted') return '[决策召回] 已中止。';
   if (result.status === 'skipped') return `[决策召回] 跳过：${result.message}`;
@@ -326,10 +356,15 @@ export function logDecisionRecallResult_ACU(result: DecisionRecallRunResult_ACU)
   logDebug_ACU(describeDecisionRecallResult_ACU(result));
 }
 
+/** 召回编码块：与模型回复同形的 recall 标签，一行一个编码（替换剧情推进任务时沿用任务自己的标签写法）。 */
 export function buildDecisionRecallTagBlock_ACU(codes: readonly string[], tagName = 'recall'): string {
   return `<${tagName}>\n${codes.join('\n')}\n</${tagName}>`;
 }
 
+/**
+ * 单独召回时写进本轮输入的内容：先替换召回编码块占位符，再替换用户输入占位符（输入里碰巧有占位符字样也不会被二次替换）。
+ * 指令里没有编码块占位符时追加在末尾；没有用户输入占位符时把输入放在最前面，免得原话丢失。
+ */
 export function buildDecisionRecallFinalMessage_ACU(directive: string, userInput: string, codes: readonly string[]): string {
   const block = buildDecisionRecallTagBlock_ACU(codes);
   let text = String(directive || '');

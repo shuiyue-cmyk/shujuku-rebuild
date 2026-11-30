@@ -1,3 +1,7 @@
+/**
+ * 外部写入（原生 SQL API、CRUD、SQL 控制台）与 AI 写路径同一套锁定保护：
+ * 改到已锁定的行/列/单元格（含外键级联）整笔拒绝并回滚。真实 SqlTableService + 真实锁模块。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({

@@ -1,3 +1,9 @@
+/**
+ * appearance-injector — 把本机外观偏好翻成 v2 尺寸 token。
+ *
+ * 缩放只写入 #acu-app-v2 作用域下的 CSS 变量；组件消费语义 token，
+ * 避免在 App.vue 内维护一份巨大的逐像素 style object。
+ */
 import { getAcuHostDocument } from '../bootstrap/host-document';
 import { APP_ROOT_ID } from './theme-injector';
 import type { AcuUiScaleOption } from '../stores/appearance-store';
@@ -121,6 +127,8 @@ export function applyAppearance(option: AcuUiScaleOption): void {
     style.id = APPEARANCE_STYLE_NODE_ID;
     doc.head.appendChild(style);
   }
+  // 外观任一字段变更（含侧栏收起 / 展开）都会走到这里；缩放没变就不写：
+  // 同一帧里整段重写样式表会让 iPad（WebKit）吞掉侧栏的过渡动画。
   const css = buildCss(option);
   if (style.textContent !== css) style.textContent = css;
 
@@ -135,6 +143,7 @@ export function applyAppearance(option: AcuUiScaleOption): void {
   }
 }
 
+/** 仅供测试：清掉注入的样式节点与根节点标记。 */
 export function __resetAppearanceInjectorForTests(): void {
   const doc = getAcuHostDocument();
   doc.getElementById(APPEARANCE_STYLE_NODE_ID)?.remove();

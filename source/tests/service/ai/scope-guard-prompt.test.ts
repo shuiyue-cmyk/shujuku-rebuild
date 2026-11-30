@@ -1,4 +1,9 @@
-// @vitest-environment jsdom
+/**
+ * 提示词额外要求（开发者选项「提示词额外要求」，旧名「执行边界提示词」）：
+ * 总开关决定数据库发出的 AI 请求是否附加固定提示词；「执行边界提示词」与「安全审查提示词」二选一或都选。
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';

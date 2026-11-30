@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * plot-preset-store — D23 剧情推进页 store 语义
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createSettings() {
@@ -28,6 +32,7 @@ async function importStore(settings: any) {
     return val;
   });
 
+  // Stub out chat scope side-effects for deterministic store assertions.
   const switchCurrentChatPlotPreset = vi.fn((presetName: string) => {
     settings.__lastSwitchTo = presetName;
     return { presetName, isDefault: !presetName, followsGlobal: !presetName };
@@ -46,6 +51,7 @@ async function importStore(settings: any) {
     setGlobalPlotEnabled_ACU: setGlobalPlotEnabled,
   }));
 
+  // Spy on plot-logic but keep behavior for normalization helpers.
   const realLogic = await import('../../../src/service/plot/plot-logic');
   vi.doMock('../../../src/service/plot/plot-logic', () => ({
     ...realLogic,
@@ -151,6 +157,7 @@ describe('usePlotPresetStore', () => {
     expect(settings.plotSettings.promptPresets.map((p: any) => p.name)).toContain('新预设');
   });
 
+  // 新建或改名撞上已有预设时不得静默覆盖另一个预设（改名时还会残留旧预设）。
   it('R10A-10：改名为已有预设名时拒绝，两个预设都保持原样', async () => {
     const settings = createSettings();
     const { store } = await importStore(settings);

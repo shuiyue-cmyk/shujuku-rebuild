@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_CHAR_CARD_PROMPT_SQL_ACU } from '../../../src/shared/defaults-json.js';
 import { USER_PREFILL_CONTENT_ACU } from '../../../src/shared/user-prefill.js';
 
+/**
+ * 默认填表提示词去破限化（旧模型淘汰后对齐上游 plain 形态）。
+ *
+ * 旧 prompt 是为特定模型调的破限版：Absolute zero 500 tokens、成人向审查豁免话术、
+ * <think> 标签 + starter 预填充。新模型无此要求，多余脚手架只浪费 token 并污染语气。
+ * SQL 规则正文与上游逐字一致，予以保留；解析只认 <tableEdit>，标签切换不影响运行时。
+ */
 describe('默认填表提示词（去破限版）', () => {
   const segments = DEFAULT_CHAR_CARD_PROMPT_SQL_ACU as Array<{ role: string; content: string }>;
   const allText = segments.map(segment => String(segment.content)).join('\n');

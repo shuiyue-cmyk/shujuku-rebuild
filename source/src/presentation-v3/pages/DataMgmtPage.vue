@@ -198,6 +198,7 @@ const RESET_DEFAULTS_OPTIONS: Array<{ value: ResetDefaultsCleanupKey; label: str
 const dialogStore = useDialogStore();
 const toast = useToastStore();
 const flow = useDataManagement();
+/** 任一数据操作在途时其它危险操作一律禁用；确认框关闭后再查同一条件。 */
 const busy = computed(() => !!flow.busyAction.value);
 
 const sections = computed(() => [
@@ -208,10 +209,12 @@ const sections = computed(() => [
   { id: 'dm-cleanup', label: '删除与清理' },
 ]);
 
+/** 每次危险操作在确认框关闭后再查一次是否有其它操作在途，避免确认期间状态已变。 */
 function runtimeBusy(): boolean {
   return busy.value;
 }
 
+/** 只读诊断当前聊天的 V2 历史；有可恢复问题时下方出现恢复分节。 */
 async function onDiagnoseV2Recovery(): Promise<void> {
   if (runtimeBusy()) return;
   await flow.scanV2IsolationDiagnostics();
@@ -241,6 +244,7 @@ async function onImportTableCheckpoint(file: File): Promise<void> {
   const trimmed = restoredUpToAiFloor.trim();
   let floorValue: number | undefined;
   if (trimmed) {
+    // 只认十进制正整数：Number() 会把 "1e3"、"0x10" 也当成合法楼层
     const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
     if (!Number.isInteger(parsed) || parsed <= 0) {
       toast.warning('覆盖楼层需要是正整数（AI 楼层）；本次未执行恢复。');
@@ -267,6 +271,7 @@ ${floorNote}确认继续？`,
 
 async function onDeleteLocalData(): Promise<void> {
   if (runtimeBusy()) return;
+  // 删除路径与所属聊天在确认前冻结，执行时交给 composable/服务层核对。
   const path = flow.resolveDeletionPath('all');
   const scope = flow.captureActionScope();
   if (flow.hasDeleteSheetSelection.value) {
@@ -299,6 +304,7 @@ async function onDeleteLocalData(): Promise<void> {
     void flow.deleteLocalData('all', { expectedPath: path, scope });
     return;
   }
+  // 范围覆盖全部 AI 楼层＝硬清空：两级确认
   const confirmed = await dialogStore.confirm({
     title: '删除所有本地数据',
     message:

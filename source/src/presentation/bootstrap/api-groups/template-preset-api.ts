@@ -1,3 +1,7 @@
+/**
+ * presentation/bootstrap/api-groups/template-preset-api.ts
+ * 模板预设 API — 模板预设的列表/切换/导入
+ */
 
 import {
   deriveTemplatePresetNameForImport_ACU,
@@ -46,6 +50,8 @@ export function createTemplatePresetApi(ctx: ApiGroupContext): Record<string, Fu
                     updateGlobal: normalizedScope === 'global',
                     save: true,
                     persistChatScope: normalizedScope === 'chat',
+                    // 全局切换影响 inherit_global 聊天时经协调器，可能返回
+                    // 破坏性 blockers；调用方确认后带 destructiveChangeConfirmed 重试。
                     destructiveChangeConfirmed: destructiveChangeConfirmed === true,
                 });
                 const saved = !!result && (!(typeof result === 'object' && 'saved' in result) || result.saved !== false);
@@ -107,6 +113,7 @@ export function createTemplatePresetApi(ctx: ApiGroupContext): Record<string, Fu
                 const prepared = parseImportedTemplateData_ACU(templateData, { dataMode, conflictPolicy });
 
                 if (normalizedScope === 'global') {
+                    // ═══ 全局导入：仅保存到预设库，不自动切换当前生效模板 ═══
                     if (normalizedPresetName) {
                         const savePresetOk = upsertTemplatePreset_ACU(normalizedPresetName, prepared.templateStr);
                         if (!savePresetOk) {
@@ -118,6 +125,7 @@ export function createTemplatePresetApi(ctx: ApiGroupContext): Record<string, Fu
                         }
                     }
 
+                    // 刷新 UI 让新预设立即出现在下拉列表中，但保持当前选中值不变
                     refreshPresetUIAfterSwitch_ACU();
 
                     logDebug_ACU(`[API] importTemplateFromData: 模板已保存到全局预设库：${normalizedPresetName}。`);
@@ -130,10 +138,12 @@ export function createTemplatePresetApi(ctx: ApiGroupContext): Record<string, Fu
                         presetName: normalizedPresetName || undefined,
                         dataMode: prepared.dataMode,
                         conflictPolicy: prepared.conflictPolicy,
+                    // 跨 content/seedRows 完全重复去重审计（content 优先），无去重时为空数组
                     deduplication: prepared.deduplication,
                     };
                 }
 
+                // ═══ 聊天导入：应用到当前聊天作用域 ═══
                 const applied = await applyChatTemplateSnapshotWithReconciliation_ACU(prepared.templateObj, {
                     source: 'api_import_template_chat',
                     presetName: normalizedPresetName,
@@ -164,6 +174,7 @@ export function createTemplatePresetApi(ctx: ApiGroupContext): Record<string, Fu
                     runtimeReady,
                     dataMode: prepared.dataMode,
                     conflictPolicy: prepared.conflictPolicy,
+                    // 跨 content/seedRows 完全重复去重审计（content 优先），无去重时为空数组
                     deduplication: prepared.deduplication,
                     ...(postCommitWarning ? { warning: postCommitWarning, postCommitWarning } : {}),
                 };

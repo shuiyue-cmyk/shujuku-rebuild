@@ -82,6 +82,7 @@ describe('统一资料维护派遣策略 TT 子集（判别测试）', () => {
         return { ok: true, summary: call.agentName, planner: { summary: '建议', recommendation: '两套方案互相冲突：A 要连夜追击、B 要原地休整', mustPreserve: [], risks: ['红线风险'] } };
       },
     });
+    // harness 的 runAgent 被覆盖，需要手动记录 calls
     const calls: string[] = [];
     const origRun = h.input.runAgent;
     h.input.runAgent = async (call: any) => { calls.push(call.agentName); return origRun(call); };
@@ -104,6 +105,7 @@ describe('统一资料维护派遣策略 TT 子集（判别测试）', () => {
   it('默认组：主规则不再派 reviewer、composer 自查、终审兜底（承接大转折/冲突判定）', () => {
     const prompts = buildDefaultContinuationAgentPrompts_ACU();
     const mainText = prompts.main.map(s => s.content).join('\n');
+    // V39 问答版：派遣策略写在「与固定工作流和子代理怎样分工」一问里。
     expect(mainText).toContain('不再单独派 continuity-reviewer');
     expect(mainText).toContain('beat-planner 只在首轮且没有伏笔义务时跳过');
     expect(mainText).toContain('instruction-composer 自查');

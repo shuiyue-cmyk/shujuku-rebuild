@@ -1,3 +1,6 @@
+/**
+ * Claude 风格仪表盘顶部的衬线问候语，按本地时段取词。
+ */
 export function claudeGreeting(hour: number): string {
   if (!Number.isFinite(hour)) return '你好';
   const h = ((Math.floor(hour) % 24) + 24) % 24;

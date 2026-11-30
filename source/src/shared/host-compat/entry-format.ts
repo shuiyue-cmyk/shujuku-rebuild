@@ -1,4 +1,19 @@
+/**
+ * shared/host-compat/entry-format.ts — 世界书条目三种格式的双向转换
+ *
+ * 三种格式：
+ * - 旧版扁平格式（LorebookEntry）：酒馆助手旧版 getLorebookEntries 系列 API 使用，
+ *   也是本代码库全部消费者约定的格式（见 @types/function/lorebook_entry.d.ts）。
+ * - 新版嵌套格式（WorldbookEntry）：酒馆助手新版 getWorldbook 系列 API 使用，
+ *   strategy/position/recursion/effect 为嵌套子对象（见 @types/function/worldbook.d.ts）。
+ * - SillyTavern 原生格式：loadWorldInfo/saveWorldInfo 的 entries 字典条目，
+ *   使用数字枚举 position/selectiveLogic/role（见 SillyTavern world-info.js）。
+ *
+ * 转换原则：读取方向输出完整的旧版扁平条目（未知字段给默认值）；
+ * 写入方向仅映射 patch 中实际存在的字段，不注入未指定的默认值。
+ */
 
+// ═══ 旧版扁平格式类型（与 @types/function/lorebook_entry.d.ts 对齐） ═══
 
 export type OldFlatPosition_ACU =
     | 'before_character_definition'
@@ -43,7 +58,9 @@ export interface OldFlatLorebookEntry_ACU {
     delay: number | null;
 }
 
+// ═══ 映射常量表 ═══
 
+/** 新版嵌套 position.type（非 at_depth 部分）与旧版扁平 position 同名直映 */
 const NEW_POSITION_PASSTHROUGH_ACU = new Set([
     'before_character_definition',
     'after_character_definition',
@@ -53,11 +70,13 @@ const NEW_POSITION_PASSTHROUGH_ACU = new Set([
     'after_author_note',
 ]);
 
+/** ST 原生 position 数字 → 旧版扁平 position 字符串（at_depth 需再结合 role） */
 const NATIVE_POSITION_TO_OLD_ACU: Record<number, OldFlatPosition_ACU> = {
     0: 'before_character_definition',
     1: 'after_character_definition',
     2: 'before_author_note',
     3: 'after_author_note',
+    // 4 = atDepth，需结合 role 处理
     5: 'before_example_messages',
     6: 'after_example_messages',
 };
@@ -74,6 +93,7 @@ const OLD_POSITION_TO_NATIVE_ACU: Record<string, number> = {
     at_depth_as_assistant: 4,
 };
 
+/** ST 原生 role 数字（extension_prompt_roles: SYSTEM=0, USER=1, ASSISTANT=2） */
 const NATIVE_ROLE_TO_NAME_ACU: Record<number, 'system' | 'user' | 'assistant'> = {
     0: 'system',
     1: 'user',
@@ -86,6 +106,7 @@ const ROLE_NAME_TO_NATIVE_ACU: Record<string, number> = {
     assistant: 2,
 };
 
+/** ST 原生 selectiveLogic 数字（world_info_logic: AND_ANY=0, NOT_ALL=1, NOT_ANY=2, AND_ALL=3） */
 const NATIVE_LOGIC_TO_OLD_ACU: Record<number, OldFlatLogic_ACU> = {
     0: 'and_any',
     1: 'not_all',
@@ -100,7 +121,9 @@ const OLD_LOGIC_TO_NATIVE_ACU: Record<string, number> = {
     and_all: 3,
 };
 
+// ═══ 工具函数 ═══
 
+/** 新版 API 的 keys 可能含 RegExp 对象；旧格式与 ST 原生均要求字符串（/…/flags 形式即 ST 的正则字符串约定） */
 function stringifyKeys_ACU(keys: unknown): string[] {
     if (!Array.isArray(keys)) return [];
     return keys.map(k => (k instanceof RegExp ? String(k) : String(k ?? '')));
@@ -110,15 +133,24 @@ function numberOrNull_ACU(value: unknown): number | null {
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/** ST 原生 null → 旧版 'same_as_global' */
 function nativeOptionalToOld_ACU<T>(value: T | null | undefined): 'same_as_global' | T {
     return value === null || value === undefined ? 'same_as_global' : value;
 }
 
+/** 旧版 'same_as_global' → ST 原生 null */
 function oldOptionalToNative_ACU<T>(value: 'same_as_global' | T): T | null {
     return value === 'same_as_global' ? null : value;
 }
 
+// ═══ 新版嵌套 ↔ 旧版扁平 ═══
 
+/**
+ * 新版嵌套 WorldbookEntry → 旧版扁平 LorebookEntry。
+ * 输出完整旧格式：新格式没有的字段（case_sensitive/group 等）给旧版语义默认值。
+ * @param entry 新版嵌套条目
+ * @param index 条目在书内的序号，用作 display_index（新格式无此字段）
+ */
 export function newToOldEntry_ACU(entry: any, index: number): OldFlatLorebookEntry_ACU {
     const strategy = entry?.strategy ?? {};
     const position = entry?.position ?? {};
@@ -174,6 +206,11 @@ export function newToOldEntry_ACU(entry: any, index: number): OldFlatLorebookEnt
     };
 }
 
+/**
+ * 旧版扁平 partial → 新版嵌套 partial（PartialDeep<WorldbookEntry>）。
+ * 仅映射 patch 中实际存在的字段；新格式无对应物的字段
+ * （display_index/case_sensitive/match_whole_words/use_group_scoring/automation_id/group*）静默丢弃。
+ */
 export function oldPatchToNewPatch_ACU(patch: Record<string, any>): Record<string, any> {
     const out: Record<string, any> = {};
     const strategy: Record<string, any> = {};
@@ -226,7 +263,11 @@ export function oldPatchToNewPatch_ACU(patch: Record<string, any>): Record<strin
     return out;
 }
 
+// ═══ ST 原生 ↔ 旧版扁平 ═══
 
+/**
+ * ST 原生 world info 条目 → 旧版扁平 LorebookEntry。
+ */
 export function nativeToOldEntry_ACU(entry: any): OldFlatLorebookEntry_ACU {
     const nativePosition = typeof entry?.position === 'number' ? entry.position : 0;
     let oldPosition: OldFlatPosition_ACU;
@@ -273,6 +314,10 @@ export function nativeToOldEntry_ACU(entry: any): OldFlatLorebookEntry_ACU {
     };
 }
 
+/**
+ * 旧版扁平 partial → ST 原生条目字段 patch。
+ * 仅映射 patch 中实际存在的字段。
+ */
 export function oldPatchToNativePatch_ACU(patch: Record<string, any>): Record<string, any> {
     const out: Record<string, any> = {};
 
@@ -320,6 +365,10 @@ export function oldPatchToNativePatch_ACU(patch: Record<string, any>): Record<st
     return out;
 }
 
+/**
+ * ST 原生新条目默认值（与 SillyTavern world-info.js newWorldInfoEntryTemplate 对齐）。
+ * 用于原生后端 createLorebookEntries 时补全未指定字段。
+ */
 export function buildNativeEntryDefaults_ACU(): Record<string, any> {
     return {
         key: [],

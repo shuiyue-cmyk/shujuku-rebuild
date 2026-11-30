@@ -151,6 +151,7 @@ describe('agent worldbook config/state meta', () => {
       .resolves.toMatchObject({ source: 'worldbook', bookName, control: { mode: 'agent', enabled: true } });
   });
 
+  // ── 移植上游 1.3.6：运行期功能开关缓存 ──
   it('启动预加载只缓存世界书功能开关，不扫描 Skill 候选', async () => {
     mockEntriesByBook.set('主世界书', [configEntry(activeScopeState({}))]);
     expect(isAgentWorldbookRuntimeEnabled_ACU()).toBe(false);
@@ -343,6 +344,7 @@ describe('agent worldbook config/state meta', () => {
         failedBookNames: [],
       };
     });
+    // 用真实请求级 context：config 扫描与 skill-meta 读同一批书，物理读取由 context 去重为 2 次。
     const readContext = createLorebookReadContext_ACU({ source: 'test_ghost_worldbook' });
 
     const result = await resolveAgentWorldbookFilterAvailability_ACU(readContext);
@@ -352,6 +354,9 @@ describe('agent worldbook config/state meta', () => {
       reason: 'available',
       bookNames: ['主世界书', '有效附加书'],
     });
+    // 新语义（T7-3）：availability 的 config 扫描与 skill-meta 都使用同一 context；
+    // 真实 context 按 hostName 去重物理读取。mock 不做去重，因此这里断言
+    // 去重后的书集合（而非调用次数），保证不出现 bootstrap 之外的幽灵书。
     const strictBookCallSets = mockGetLorebookEntriesStrict.mock.calls.map(call => call[0]);
     expect([...new Set(strictBookCallSets.flat())]).toEqual(['主世界书', '有效附加书']);
     expect(strictBookCallSets.flat()).not.toContain('幽灵书');
@@ -1170,6 +1175,8 @@ describe('agent worldbook config/state meta', () => {
       orderedNames: ['主世界书', '有效书'],
       apiSource: 'getCharWorldbookNames',
     });
+    // mock 的 createStrict 必须产出可被 isStrictLorebookReadError_ACU 识别的结构，
+    // 否则 bootstrap 的 catch 无法把 not-found 隔离为 continue。
     mockCreateStrictLorebookReadError.mockImplementation((result: any) => Object.assign(
       new Error(`StrictLorebookRead:${result.status}`),
       {
@@ -1183,6 +1190,7 @@ describe('agent worldbook config/state meta', () => {
         staleBookNames: result.staleBookNames,
       },
     ));
+    // 主世界书严格读取失败为 lorebook_not_found：隔离跳过；有效书成功：继续读取。
     mockGetLorebookEntriesStrict.mockImplementation(async (bookNames: string[]) => {
       if (bookNames[0] === '主世界书') {
         return {
@@ -1213,6 +1221,8 @@ describe('agent worldbook config/state meta', () => {
       control: { mode: 'agent', agentApiPreset: 'valid-book' },
       snapshot: {},
     })]);
+    // bootstrap catch 使用 isLorebookNotFoundError_ACU 判断隔离；
+    // mock 默认只认 message 含 'Worldbook not found'，必须按 strict 结构判断。
     mockIsLorebookNotFoundError.mockImplementation((error: any) => {
       if (error?.name === 'StrictLorebookReadError_ACU') {
         return Array.isArray(error.failedBooks)
@@ -1225,6 +1235,7 @@ describe('agent worldbook config/state meta', () => {
 
     const result = await readAgentWorldbookStateFromWorldbooks_ACU(readContext as any);
 
+    // 主世界书 not-found 被隔离跳过，有效书仍被读到：不降级为空配置、不抛错。
     expect(result.source).toBe('worldbook');
     expect(result.bookName).toBe('有效书');
     expect(result.control.agentApiPreset).toBe('valid-book');

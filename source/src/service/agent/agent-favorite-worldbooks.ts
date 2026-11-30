@@ -1,3 +1,10 @@
+/**
+ * service/agent/agent-favorite-worldbooks.ts — 常用世界书（用户需求）
+ *
+ * 用户把几本 skill 化的世界书设为「常用」，换新角色卡时一键复制成「原书名-角色卡名」并挂成该卡的
+ * 附加世界书，免去手动复制、改名、挂载。副本与常用书互相独立：每张卡的 Agent 接管、手改互不影响。
+ * 名单存插件设置（所有角色卡共用）。
+ */
 import { settings_ACU } from '../runtime/state-manager';
 import { saveSettings_ACU, type SaveSettingsResult_ACU } from '../settings/settings-service';
 import { getLorebookEntries_ACU } from '../../data/gateways/worldbook-gateway';
@@ -19,7 +26,9 @@ const FAVORITE_WORLDBOOKS_KEY_ACU = 'agentFavoriteWorldbooks';
 export interface FavoriteWorldbookSkillStatus_ACU {
   bookName: string;
   exists: boolean;
+  /** 可 skill 化的条目数（排除关闭、常驻、数据库生成的）。 */
   candidateCount: number;
+  /** 其中已带 skill 元数据的条目数。 */
   skilledCount: number;
 }
 
@@ -50,8 +59,10 @@ export function readFavoriteWorldbookNames_ACU(): string[] {
 }
 
 export interface FavoriteWorldbookWriteResult_ACU {
+  /** 写入后生效的名单：保存成功为新名单；失败为回滚后的旧名单（不留「面板已改、刷新丢失」的内存脏写）。 */
   names: string[];
   saved: boolean;
+  /** 仅在保存失败时返回原因，供面板提示。 */
   error?: string;
 }
 
@@ -75,18 +86,21 @@ export function writeFavoriteWorldbookNames_ACU(names: unknown): FavoriteWorldbo
 }
 
 function sanitizeWorldbookNamePart_ACU(text: string): string {
+  // 宿主按文件名保存世界书：先替换文件名不允许的字符，保证挂载用的名字与实际文件名一致。
   return String(text || '')
     .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
     .trim()
     .replace(/[.\s]+$/, '');
 }
 
+/** 副本名：原书名-角色卡名。 */
 export function buildMountedWorldbookName_ACU(characterName: string, bookName: string): string {
   return `${sanitizeWorldbookNamePart_ACU(bookName)}-${sanitizeWorldbookNamePart_ACU(characterName)}`;
 }
 
 function isAgentRuntimeEntry_ACU(entry: Record<string, any>): boolean {
   const comment = String(entry?.comment ?? '').trim();
+  // 数据库生成条目与 Agent 每卡状态（配置、快照、绿灯）都不属于常用书内容，复制会把别的卡的状态带过来。
   return comment.startsWith('TavernDB-ACU-') || isDatabaseGeneratedLorebookEntry_ACU(entry);
 }
 
@@ -101,6 +115,11 @@ function readTakeoverMeta_ACU(comment: string): { previousEnabled?: unknown; pre
   }
 }
 
+/**
+ * 源书正被别的卡 Agent 接管时，条目是「关闭 + comment 里的接管记录」（放行过的还改成了常驻）。
+ * 副本按接管记录还原成接管前的样子，否则挂到新卡上是一本全关的死书，新卡的接管也认不出它。
+ * 文件数据是宿主原生格式：开关是 disable，常驻是 constant。
+ */
 function restoreTakeoverBaseline_ACU(entry: Record<string, any>): void {
   const comment = String(entry.comment ?? '');
   if (!createAgentTakeoverMetaPattern_ACU().test(comment)) return;
@@ -115,6 +134,7 @@ function restoreTakeoverBaseline_ACU(entry: Record<string, any>): void {
   }
 }
 
+/** 复制用的世界书数据：深拷贝，去掉数据库生成与 Agent 状态条目，被接管的条目还原成接管前的样子。 */
 export function buildFavoriteWorldbookCopyData_ACU(data: Record<string, any>): Record<string, any> {
   const copy = structuredClone(data);
   const entries = copy?.entries && typeof copy.entries === 'object' ? copy.entries : {};
@@ -140,6 +160,10 @@ function errorText_ACU(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * 把选中的常用书复制成当前角色卡的副本并挂成附加世界书。逐本处理、一本失败不影响其他本。
+ * 副本已存在时由 resolveExisting 决定保留 / 覆盖 / 跳过（用户决定：每次都问）。
+ */
 export async function mountFavoriteWorldbooksToCurrentCharacter_ACU(
   bookNames: string[],
   options: { resolveExisting: (targetName: string, sourceName: string) => Promise<FavoriteExistingCopyDecision_ACU> },

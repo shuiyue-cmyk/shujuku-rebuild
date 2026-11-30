@@ -9,6 +9,7 @@ export interface ContinuationPendingFixCard_ACU {
   meta: string;
 }
 
+/** 空数组不产生卡片，资料面板据此整段隐藏。 */
 export function buildContinuationPendingFixCards_ACU(fixes: readonly AgentPendingFix_ACU[] | null | undefined): ContinuationPendingFixCard_ACU[] {
   return (fixes ?? []).map(item => ({
     module: item.module,

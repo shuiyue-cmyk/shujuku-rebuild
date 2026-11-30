@@ -1,3 +1,8 @@
+/**
+ * service/ai/prompt-builder/prompt-prepare.ts
+ * AI 输入准备 — 格式化表格数据和对话内容为 AI 可读文本
+ * 从 prompt-builder.ts 拆出（L14-L194）
+ */
 import {
   manualExtraHint_ACU
 } from '../../runtime/state-manager';
@@ -183,6 +188,11 @@ function resolvePromptRowWindow_ACU(
         return options?.tableData || currentJsonTableData_ACU;
     }
 
+    // [统一 schema 权威] schema 权威仍冻结在 sqlApplyScope：表名/列绑定/DDL 归属走请求前的
+    // templateData（见 promptIdentifierSource），AI 等待期间模板切换、运行时重载或并发提交
+    // 不得改变本轮 Prompt 的 schema 契约（test31 双权威修复）。
+    // 行数据权威则让位于本批次 tableData（baseSnapshot）：手动 SQL 重填会先清空再一次性捕获
+    // runtimeData，若这里优先返回冻结行，第二桶起 AI 会一直看到空表。
     if (options?.tableData != null) {
         return options.tableData;
     }
@@ -270,16 +280,22 @@ function resolvePromptRowWindow_ACU(
         try {
             workingTableData = projectFlightModeHiddenChronicleRows_ACU(workingTableData, flightMode);
         } catch (error) {
+            // 仅 prompt 投影失败时必须保留原始数据，不能以异常换来空表或中断填表。
             logWarn_ACU('[FlightMode] 填表 prompt 纪要隐藏行投影失败，已回退为未过滤数据。', error);
         }
     }
 
     let tableDataText = '';
     let _seedRowsTablesUsed_ACU: string[] = [];
+    // 模板只起指导作用：只有模板声明的表参与 prompt。
+    // 范围未知（解析失败）时不过滤，避免把所有表判成不参与。
     const templateScope = Object.prototype.hasOwnProperty.call(options, 'templateScope')
         ? options.templateScope ?? null
         : resolveTemplateScope_ACU(options.isolationKey);
     const tableIndexes = filterSheetKeysByTemplateScope_ACU(getSortedSheetKeys_ACU(workingTableData), templateScope);
+    // 作者 DDL 名是 AI 写入契约。以本次请求捕获的完整模板作用域建立英文名归属索引：
+    // 唯一英文名优先；冲突/缺失回退到当前拼音物理名；当前物理名碰撞必须 fail-loud。
+    // 显式 sqlApplyScope 必须使用请求前模板快照，不能读取请求后变化的全局模板。
     const promptIdentifierSource = options.sqlApplyScope?.templateData || workingTableData;
     const promptTableNameForSheet = sqlMode
         ? resolvePromptTableNameForSheet_ACU(promptIdentifierSource, tableIndexes)
@@ -289,6 +305,7 @@ function resolvePromptRowWindow_ACU(
         const sheetKey = tableIndexes[tableIndex];
         const rawTable = workingTableData[sheetKey];
         if (!rawTable || !rawTable.name || !rawTable.content) continue;
+        // 模板未声明的列合并进 hiddenPhysicalColumns，只影响投影，不改写持久化数据。
         const table: any = projectSheetForTemplateScope_ACU(rawTable, templateScope, sheetKey);
 
         if (targetSheetKeys && Array.isArray(targetSheetKeys)) {
@@ -316,6 +333,7 @@ function resolvePromptRowWindow_ACU(
             continue;
         }
 
+        // SQLite 模式：输出 DDL + 注释数据格式；数据只来自运行时 DB，不再从模板 seedRows 兜底。
         if (sqlMode) {
             const selectedPromptName = promptTableNameForSheet?.(sheetKey);
             if (selectedPromptName && typeof selectedPromptName === 'object' && 'ok' in selectedPromptName) {
@@ -326,6 +344,8 @@ function resolvePromptRowWindow_ACU(
                 flightModeEnabled: flightMode.enabled,
                 ...(selectedPromptName as { authoredTableName?: string; runtimeTableName?: string }),
             });
+            // 锁定信息软约束：硬保护由执行后差异回滚兜底，此处提示模型避开锁定目标，
+            // 减少被回滚浪费的输出。
             tableDataText += buildSqlLockPromptNote_ACU(sheetKey, rawTable?.content);
             continue;
         }
@@ -347,6 +367,10 @@ function resolvePromptRowWindow_ACU(
 
         if (effectiveAllRows.length === 0) {
             tableDataText += `[${tableIndex}:${table.name}]\n`;
+            // [修复] 列头编号使用 0 基索引，与原生 DSL insertRow/updateRow 的对象键语义一致。
+            // 原先使用 i + 1 导致列头标注为 [1:列名],[2:列名]...，
+            // 而默认提示词示例使用 {"0":"...","1":"..."} 的 0 基格式，
+            // 模型会把列头编号 "1" 跟对象键 "1" 做映射，导致所有数据整体右移一列。
             const headers = visibleHeaders.length > 0 ? visibleHeaders.map((h: any, i: number) => `[${i}:${h}]`).join(', ') : 'No Headers';
             tableDataText += `  Columns: ${headers}\n`;
 
@@ -358,6 +382,7 @@ function resolvePromptRowWindow_ACU(
             tableDataText += `  (该表格为空，请进行初始化。)\n\n`;
         } else {
             tableDataText += `[${tableIndex}:${table.name}]\n`;
+            // [修复] 同上——列头编号 0 基，与原生 DSL 对象键语义对齐
             const headers = visibleHeaders.length > 0 ? visibleHeaders.map((h: any, i: number) => `[${i}:${h}]`).join(', ') : 'No Headers';
             tableDataText += `  Columns: ${headers}\n`;
             if (table.sourceData) {
@@ -436,9 +461,14 @@ function resolvePromptRowWindow_ACU(
         entryStateSnapshot,
         entryStateSnapshotSignature,
     };
+    // 请求级世界书读取上下文：$4/$9、表名 resolver 与同 bucket 并发 job 共享物理读取。
+    // 未由上层传入时惰性创建；调用方负责 dispose（填表按 bucket attempt 管理生命周期）。
     const ownedReadContext = options?.worldbookReadContext
       ?? createLorebookReadContext_ACU({ source: 'form_fill', isActive: () => options?.signal?.aborted !== true });
     const readContext = options?.worldbookReadContext ?? ownedReadContext;
+    // 注意：惰性创建的 ownedReadContext 不能随本函数退出 dispose——返回的
+    // resolveTableWorldbookContent 闭包持有 readContext 且在调用方替换占位符时才执行，
+    // 提前 dispose 会令其读取全部失败。生命周期仍由调用方（填表 bucket attempt）管理。
     const worldbookConfig = getCurrentWorldbookConfig_ACU();
     const syncReadScopeNames = buildTableCandidateScope_ACU([
       () => worldbookConfig?.source === 'manual' && Array.isArray(worldbookConfig?.manualSelection) ? worldbookConfig.manualSelection : [],
@@ -449,20 +479,23 @@ function resolvePromptRowWindow_ACU(
       () => Array.isArray(options?.agentGreenlights) ? options.agentGreenlights.map((g: any) => String(g?.bookName || '').trim()).filter(Boolean) : [],
     ]);
     const asyncReadScopeNames = await collectAsyncTableCandidateScope_ACU([
+      // 来源 4：当前数据注入目标世界书（内部已做宿主存在性验证，失败静默返回 null）
       async () => {
         const target = await getInjectionTargetLorebook_ACU();
         return target ? [target] : [];
       },
+      // 来源 5：角色模式下当前角色绑定的 primary/additional 世界书
       async () => {
         if (worldbookConfig?.source !== 'character') return [];
         const binding = await getCurrentCharacterWorldbookBinding_ACU();
         return binding?.orderedNames || [];
       },
+      // 来源 6（数据库集成）：正文接收模式下读激活全局书 + 角色绑定书（agent 绿灯书已由来源 3 覆盖）
       async () => {
         if (worldbookConfig?.source !== 'active') return [];
         try {
           return await getActiveWorldbookNamesForFill_ACU();
-        } catch {  }
+        } catch { /* 激活书读取失败不影响其它来源 */ }
         return [];
       },
     ]);
@@ -495,6 +528,7 @@ function resolvePromptRowWindow_ACU(
                 });
                 return null;
             }
+            // 候选作用域：只读取本次配置显式涉及的书，绝不为了找生成条目扫全库。
             const scopedEntries = await resolveCandidateScopeEntriesForTable_ACU(
                 readContext,
                 readScopeNames,
@@ -519,6 +553,7 @@ function resolvePromptRowWindow_ACU(
     };
     const manualExtraHintText = manualExtraHint_ACU || '';
 
+    // SQLite 模式下追加 SQL 编辑格式兜底说明（Q17 确认：$0 自带格式说明）
     if (isSqliteMode() && tableDataText) {
         const identifierContract = 'SQL 表名和列名必须严格照抄上方对应 CREATE TABLE 中提供的标识符，不得翻译、缩写、猜测或改写。';
         tableDataText += `\n-- [SQL 编辑格式说明]\n-- 请在 <tableEdit> 标签内仅使用 INSERT INTO / INSERT OR REPLACE INTO / REPLACE INTO / UPDATE / DELETE FROM 数据变更语句\n-- ${identifierContract}\n-- 上方 CREATE TABLE 仅用于说明表结构，严禁复制或输出 CREATE、ALTER、DROP、SELECT、PRAGMA、VACUUM、BEGIN、COMMIT、ROLLBACK 等语句\n-- 所有 UPDATE 和 DELETE 必须带 WHERE 条件，优先参考各表 Note 中的 SQL 示例和 DDL 中的 UNIQUE 约束选择定位方式\n-- 普通 INSERT 必须显式列出业务列，不得包含 row_id；row_id 由系统在执行前分配稳定身份\n-- INSERT OR REPLACE / REPLACE INTO 按 SQLite 原生整行替换语义执行，应显式提供目标列及用于冲突定位的 row_id 或 UNIQUE 列\n-- 支持表达式更新（如 SET quantity = quantity + 1）、条件批量更新、CASE 条件更新等标准 SQL 写法\n-- 每条语句以分号结尾，多条语句用换行分隔\n`;
@@ -536,9 +571,19 @@ function resolvePromptRowWindow_ACU(
 }
 
 
+/**
+ * Resolves the user-authored DDL identifier that AI must use for mutations.
+ * Runtime names are deliberately excluded from the prompt: they are an
+ * implementation detail rebound at the write boundary.
+ *
+ * Returns the unique author DDL name, or undefined when the name is missing,
+ * invalid, or shared by more than one sheet in the same request scope.
+ */
 function resolveAuthoredTableNameForPrompt_ACU(data: any, sheetKey: string): string | undefined {
     const sheet = data?.[sheetKey];
     const rawTableName = parseDDLTableName(String(sheet?.sourceData?.ddl || ''));
+    // 执行层 rebind 用 decodeSqlIdentifier_ACU 剥引号后做规范化比较；Prompt 层必须一致，
+    // 否则带引号的 "Shared_Legacy" 会被当成无合法英文名而漏判冲突。
     const tableName = decodeSqlIdentifier_ACU(rawTableName);
     if (!tableName || !AUTHOR_SQL_TABLE_IDENTIFIER_ACU.test(tableName)) return undefined;
 
@@ -547,6 +592,7 @@ function resolveAuthoredTableNameForPrompt_ACU(data: any, sheetKey: string): str
         const registry = buildSheetTableAliasMap_ACU([data], { includeExtendedAliases: false });
         const normalized = canonicalizeAliasForPrompt_ACU(tableName);
         if (registry.conflicts.has(normalized)) return undefined;
+        // owner index 的 key 可能带引号，需剥引号后匹配；冲突集同样按剥引号后的规范比较。
         const conflictKey = [...registry.conflicts].find(key => canonicalizeAliasForPrompt_ACU(decodeSqlIdentifier_ACU(key)) === normalized);
         if (conflictKey) return undefined;
         ownedPhysicalName = [...registry.aliases.entries()]
@@ -572,6 +618,16 @@ function resolvePhysicalNameForSheet_ACU(data: any, sheetKey: string): string | 
     }
 }
 
+/**
+ * Builds a per-request, per-sheet prompt table-name selector from the complete
+ * request template scope. The selector returns the chosen prompt identifier
+ * plus its authored counterpart:
+ *
+ * - unique author DDL name  -> { authoredTableName, runtimeTableName }
+ * - missing/ambiguous name  -> { runtimeTableName } (current pinyin physical name)
+ * - physical-name collision -> structured precondition failure that must not
+ *                              be hidden by falling back to the author name.
+ */
 function resolvePromptTableNameForSheet_ACU(
     data: any,
     _sheetKeys: string[],
@@ -581,6 +637,7 @@ function resolvePromptTableNameForSheet_ACU(
     try {
         registry = buildSheetTableAliasMap_ACU([data], { includeExtendedAliases: false });
     } catch (error: any) {
+        // 当前拼音物理名自身碰撞：结构化前置失败，绝不回退英文名掩盖真实 SQLite 冲突。
         registryFailure = createPromptRuntimeFailure_ACU(
             'authored_table_name_conflict',
             `表身份解析失败：${error?.message || String(error)}`,
@@ -619,6 +676,11 @@ function resolvePromptTableNameForSheet_ACU(
     };
 }
 
+/**
+ * SQL 模式锁定信息的提示词软约束注释。
+ * 无锁或内容不可解析时返回空串；有锁时输出一段 `--` 注释，
+ * 用 AI 可见的定位方式（row_id / 列显示名）列出禁改目标。
+ */
 function buildSqlLockPromptNote_ACU(sheetKey: string, content: any[][] | null | undefined): string {
     try {
         if (!Array.isArray(content) || !Array.isArray(content[0])) return '';
@@ -636,10 +698,15 @@ function buildSqlLockPromptNote_ACU(sheetKey: string, content: any[][] | null | 
         }
         return `-- [锁定] 用户已锁定以下目标，请勿在 SQL 中修改它们（违规修改会被系统自动回滚）：\n${parts.map(part => `--   ${part}`).join('\n')}\n`;
     } catch (e) {
+        // 软约束注入失败不能阻断填表 prompt 构建。
         return '';
     }
 }
 
+/**
+ * SQLite 模式下的表格格式化
+ * 输出 DDL + Note/Trigger 注释 + 当前数据（注释格式）
+ */
 export function formatTableForSqliteMode(
     table: any,
     tableIndex: number,
@@ -651,6 +718,12 @@ export function formatTableForSqliteMode(
     const projection = getSheetColumnProjection_ACU(table);
     const hasHiddenPhysicalColumns = projection.hiddenPhysicalColumns.length > 0;
     const visibleSourceIndexes = new Set(projection.visibleColumns.map(column => column.sourceIndex));
+    // 显式 DDL + 隐藏列场景：resolveInsertColumnMappings 会用完整表头对齐 DDL，
+    // 隐藏列表头（如「旧备注」）有业务值时会被误判为「没有对应的 DDL 列」而抛错。
+    // 因此先构造仅含可见列的投影副本再 resolve，使 buildExplicitColumnMap_ACU
+    // 只看到可见列（与旧实现「先压缩后 resolve」同语义，但只用于 resolve 阶段，
+    // 不改变 runtime schema 权威与数据行原始布局）。
+    // 投影副本构建时记录「投影下标 → 原表 sourceIndex」映射，供 resolve 结果回映射。
     const projectedIndexToOriginal: number[] = projection.visibleColumns.map(column => column.sourceIndex);
     const projectedTableForResolve = (hasHiddenPhysicalColumns && !table?._acu_runtimeEffectiveSchema)
         ? {
@@ -664,6 +737,9 @@ export function formatTableForSqliteMode(
         }
         : table;
     const runtimeSchema = table?._acu_runtimeEffectiveSchema;
+    // runtime effective schema（来自 SyncBridge 实际建表）是唯一权威：无 DDL fallback
+    // 表或执行失败回退表都必须以此为准，禁止对模板/投影副本重新 resolve fallback，
+    // 否则可能生成与既有 SQLite 表不同的列身份（test31 列漂移根因 3.1）。
     const resolvedDDL = runtimeSchema
         ? {
             effectiveDDL: runtimeSchema.effectiveDDL,
@@ -673,6 +749,8 @@ export function formatTableForSqliteMode(
         }
         : (() => {
             const resolved = resolveEffectiveDDL(projectedTableForResolve, table.uid || sheetKey, options.runtimeTableName);
+            // 投影 resolve 的 sourceIndex 是投影下标；回映射到原表下标，
+            // 使 columnMappings 过滤与行取值都基于原表物理列布局。
             if (!hasHiddenPhysicalColumns) return resolved;
             return { ...resolved, columnMap: { ...resolved.columnMap, mappings: resolved.columnMap.mappings.map(mapping => ({
                 ...mapping,
@@ -680,6 +758,8 @@ export function formatTableForSqliteMode(
             })) } };
         })();
     let ddl = resolvedDDL.effectiveDDL;
+    // 隐藏列只对 runtime DDL 做列集合投影；禁止重新生成 fallback schema。
+    // 列名绝不从作者 note/trigger/旧 DDL 或重新 slug 的表头覆盖 runtime 列。
     if (hasHiddenPhysicalColumns) {
         ddl = projectSheetDDLForVisibleColumns_ACU(table, ddl);
     }
@@ -687,8 +767,12 @@ export function formatTableForSqliteMode(
     if (promptTableName) {
         ddl = rebindCreateTableName_ACU(ddl, promptTableName);
     }
+    // 隐藏列集合以投影为准，按权威列序 sourceIndex 过滤 runtime columnMap：
+    // 无 DDL fallback 表的 runtime sqlName 是拼音、而投影 physicalName 是中文表头，
+    // 按名称匹配会把全部列过滤掉；sourceIndex 是 SQLite 实际建表与表头之间的唯一对齐轴。
     const allowSeedRowsFallback = options.allowSeedRowsFallback !== false;
 
+    // 输出 DDL
     text += ddl.trim() + '\n';
     if (resolvedDDL.source !== 'explicit') {
         text += `-- WARNING: ${resolvedDDL.diagnostics[0]} 原始 DDL 未被改写。\n`;
@@ -698,6 +782,7 @@ export function formatTableForSqliteMode(
         text += `-- SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 ${options.authoredTableName}；不得使用其他名称。\n`;
     }
 
+    // 输出 Note 和 Trigger（作为 SQL 注释）
     if (table.sourceData) {
         if (table.sourceData.note) text += `-- Note: ${table.sourceData.note.replace(/\n/g, '\n-- ')}\n`;
         if (table.sourceData.insertNode) text += `-- INSERT: ${table.sourceData.insertNode}\n`;
@@ -705,10 +790,14 @@ export function formatTableForSqliteMode(
         if (table.sourceData.deleteNode) text += `-- DELETE: ${table.sourceData.deleteNode}\n`;
     }
 
+    // 获取有效数据行
     const allRows = table.content.slice(1);
     const seedRows = allowSeedRowsFallback ? getEffectiveSeedRowsForSheet_ACU(sheetKey, { guideData, allowTemplateFallback: true }) : [];
     const isUsingSeedRows = (allRows.length === 0 && seedRows.length > 0);
     const sourceRows = (allRows.length > 0) ? allRows : (seedRows.length > 0 ? seedRows : []);
+    // 数据行必须保持原始物理列布局：columnMappings 按 runtime columnMap.sourceIndex
+    // 从原始行取值（见下方 orderedValues）。若先按 visibleColumns 压缩行，再用
+    // sourceIndex 取值会双重重映射错位（test31 场景第 3 个值被读成 undefined）。
     const effectiveAllRows = sourceRows;
 
     if (effectiveAllRows.length === 0) {
@@ -746,12 +835,15 @@ export function formatTableForSqliteMode(
 
 
 
+    // 行数限制逻辑（与原生模式一致）
     const rowWindow = resolvePromptRowWindow_ACU(table, effectiveAllRows, options.flightModeEnabled === true);
     const { rowsToProcess, startIndex } = rowWindow;
     if (rowWindow.limitNote) {
         text += `-- Note: ${rowWindow.limitNote}\n`;
     }
 
+    // 输出当前数据（注释格式的表格）
+    // 优先使用 DDL 中的英文列名作为表头，避免 AI 看到中文列名后用中文属性名写 SQL
     text += `\n-- 当前数据 (${rowsToProcess.length} rows)\n`;
     text += `-- | ${headers.join(' | ')} |\n`;
     rowsToProcess.forEach((row: any) => {
@@ -764,6 +856,10 @@ export function formatTableForSqliteMode(
 }
 
 
+/**
+ * 在请求级读取上下文中解析候选作用域内唯一 hostName 的条目，返回 { requestedName: entries } 映射。
+ * 只读取本次配置显式涉及的书；同一 hostName 由多个逻辑名指向时只物理读取一次（readContext 去重）。
+ */
 async function buildSharedEntriesByBook_ACU(
   readContext: LorebookReadContext_ACU | undefined,
   scopeNames: string[],
@@ -778,6 +874,10 @@ async function buildSharedEntriesByBook_ACU(
   return entriesByBook;
 }
 
+/**
+ * 在候选作用域内解析表名对应的生成条目。
+ * 只读取候选书，绝不为了找生成条目扫全库。
+ */
 async function resolveCandidateScopeEntriesForTable_ACU(
   readContext: LorebookReadContext_ACU | undefined,
   scopeNames: string[],

@@ -1,3 +1,21 @@
+/**
+ * tests/service/table/pristine-template-commit.integration.test.ts
+ *
+ * 复查点 1：确认助手复现路径已消除。
+ *
+ * 复现路径（计划 F 系列）：
+ *   1. 空数据聊天（零 V2 数据）
+ *   2. 默认表格预设 + V2 可视化编辑器删表 + 保存模板到当前聊天
+ *   3. 旧逻辑会写 header-only full checkpoint 到最新 AI 楼层
+ *   4. 追平撞 fail-fast：targetMessageIndex=4, latestFullCheckpointIndex=304
+ *
+ * 本测试用真实 persist / replay / write-transaction，只 mock 外部边界
+ * （gateway、chat-history 容器、chat-scope 的 guide setter），验证：
+ *   A. 空数据聊天 + scope-only 保存 → 聊天零 full checkpoint
+ *   B. 旧逻辑造出 header-only root → demoteTemplateOnlyRootToScopeOnly_ACU 降级成功 → 零 full checkpoint
+ *   C. 降级后追平 persist 不再撞 fail-fast
+ *   D. root 含真实数据行 → 拒绝降级，零写入
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -72,6 +90,8 @@ vi.mock('../../../src/data/storage/chat-history', async importOriginal => ({
   setChatSheetGuideContainer_ACU: vi.fn((_chat: any[], value: any) => { mocks.guideContainer = value; }),
 }));
 
+// chat-scope 的 guide setter 依赖大量内部函数，测试中 mock 为可配置结果，
+// 其余保持真实。降级函数本身不依赖 guide setter；只有 scope-only 提交用它。
 vi.mock('../../../src/service/template/chat-scope', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../src/service/template/chat-scope')>();
   return {
@@ -80,6 +100,11 @@ vi.mock('../../../src/service/template/chat-scope', async importOriginal => {
   };
 });
 
+// 降级校验的模板基线来源：resolveHeaderOnlyTemplateSnapshot_ACU 在无 chat scope 时
+// 回退到 getGlobalTemplateSnapshotForCurrentProfile_ACU（chat-scope-template.ts:703），
+// 它经 readProfileTemplateFromStorage_ACU 读全局模板。测试 mock 该函数返回与 seed root
+// 结构一致的模板（sheet_a/sheet_b + mate），否则指纹比对会因「默认模板 8 张表 != root
+// 结构」而正确拒绝降级，测试将无法验证「降级成功」路径。
 vi.mock('../../../src/data/repositories/profile-repo', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../src/data/repositories/profile-repo')>();
   mocks.defaultTemplateObj = {
@@ -115,6 +140,7 @@ function mate() {
   return { type: 'database', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: {} };
 }
 
+/** 构造空数据聊天：AI 楼层 0..N，零 V2 数据。 */
 function buildEmptyChat(aiFloorCount = 6): any[] {
   const chat: any[] = [];
   for (let i = 0; i < aiFloorCount; i++) {
@@ -124,6 +150,12 @@ function buildEmptyChat(aiFloorCount = 6): any[] {
   return chat;
 }
 
+/** 在指定 AI 楼层写入 header-only init full checkpoint（复刻旧逻辑 pristine 分支）。
+ * 结构必须取自 resolveHeaderOnlyTemplateSnapshot_ACU（模板基线的 header-only 投影）：
+ * 真实场景中旧逻辑的 baselineData 来自 visualizer.templateBaseData（即模板），
+ * 因此 root 的 uid/exportConfig/orderNo 等字段天然与模板一致。手工造结构会让降级
+ * 校验的整对象指纹比对（getTableDataFingerprint_ACU）因字段集差异而错误拒绝。
+ */
 function seedHeaderOnlyTemplateRoot(chat: any[], isolationKey: string, aiIndex: number): void {
   const templateBaseline = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
   if (!templateBaseline) throw new Error('测试模板基线不可得（mock readProfileTemplateFromStorage_ACU 未生效）');
@@ -216,6 +248,9 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
     expect(demotion.ok).toBe(true);
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey).length).toBe(0);
 
+    // 降级后聊天无 full checkpoint：引擎默认（allowTemporaryTemplateBaseline 未开启）
+    // 拒绝无锚点恢复（返回 null）是保护性设计（storage-frame-v2-replay.ts:1382），
+    // 结构等价由 scope/guide 承载，直接对比模板基线验证。
     const templateBaseline = resolveHeaderOnlyTemplateSnapshot_ACU(mocks.chat, isolationKey);
     expect(templateBaseline).not.toBeNull();
     expect((templateBaseline as any).sheet_a.content.length).toBe(1);
@@ -234,6 +269,13 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey).length).toBe(0);
 
     const targetIndex = aiIndicesList[0];
+    // 真实追平路径：orchestrator 在「无 checkpoint 锚点且无 unanchored artifacts」时
+    // 不构建 operations（update-orchestrator.ts:1411-1440 SQLite 路径 / 1566-1592
+    // 快照路径），只提交完整 afterData 快照，由 persist 建立初始 full checkpoint。
+    // 直接给 persist 塞 sql_sheet_batch 会造出生产中不存在的状态，并撞上
+    // 「V2 初始 full checkpoint 不接受 operations」这道与本缺陷无关的保护。
+    // afterData 必须是完整快照（persist.ts requiresFullAfterData 在无 checkpoint 时为 true），
+    // 故以模板基线为底再改 sheet_a.content，保证 mate 与 sheet_b 齐全、行标识 canonical。
     const baseline = resolveHeaderOnlyTemplateSnapshot_ACU(mocks.chat, isolationKey);
     if (!baseline) throw new Error('模板基线不可得，无法构造追平 afterData');
     const afterData: any = JSON.parse(JSON.stringify(baseline));
@@ -256,7 +298,9 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
       transactionContext: transactionContext as any,
       strictSave: true,
     });
+    // 原缺陷文案必须消失（降级后无 full checkpoint，该 fail-fast 不再可能命中）。
     expect(persistResult.error || '').not.toMatch(/precedes the latest full checkpoint/);
+    // 追平真实成功，并在目标楼层建立唯一的初始 full checkpoint。
     expect(persistResult.saved).toBe(true);
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey)).toEqual([targetIndex]);
   });
@@ -298,6 +342,8 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
   });
 
   it('P0 集成：checkpoint 与当前模板仅 updateConfig.updateFrequency 不同 → 降级成功、零 full checkpoint', async () => {
+    // 旧 root 由旧模板生成（updateFrequency: 5），当前全局模板已把 updateFrequency
+    // 改为 60。降级只应比较结构投影，配置差异不得触发「表结构不一致」误报。
     const templateWithOldConfig = {
       sheet_a: {
         uid: 'sheet_a', name: '表A', content: [['row_id', '值']],
@@ -317,6 +363,7 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
     seedHeaderOnlyTemplateRoot(mocks.chat, isolationKey, rootIndex);
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey).length).toBe(1);
 
+    // 当前全局模板仅把 updateFrequency 改为 60（结构完全一致）。
     mocks.templateObj = {
       ...templateWithOldConfig,
       sheet_a: { ...templateWithOldConfig.sheet_a, updateConfig: { updateFrequency: 60 } },
@@ -327,6 +374,7 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
     expect(demotion.ok).toBe(true);
     expect(demotion.demoted).toBe(true);
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey).length).toBe(0);
+    // 结构等价由 scope/guide 承载，降级后模板基线只含表头。
     const templateBaseline = resolveHeaderOnlyTemplateSnapshot_ACU(mocks.chat, isolationKey);
     expect((templateBaseline as any).sheet_a.content.length).toBe(1);
     expect((templateBaseline as any).sheet_b.content.length).toBe(1);
@@ -340,6 +388,7 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
     seedHeaderOnlyTemplateRoot(mocks.chat, isolationKey, rootIndex);
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey).length).toBe(1);
 
+    // 当前全局模板对 sheet_a 的 DDL 删除了「值」列 → 物理列身份变化，必须拒绝。
     mocks.templateObj = {
       ...(mocks.templateObj as any),
       sheet_a: {
@@ -352,6 +401,8 @@ describe('pristine 模板提交复现路径（复查点 1）', () => {
     const demotion = await demoteTemplateOnlyRootToScopeOnly_ACU({ isolationKey });
     expect(demotion.ok).toBe(false);
     expect(demotion.demoted).toBe(false);
+    // 结构不一致分支只返回 ok/demoted/reason，不带 noReplayRoot；
+    // 调用方「!ok && noReplayRoot !== true → fail-closed」即阻止保存。
     expect(demotion.noReplayRoot).toBeUndefined();
     expect(collectV2FullCheckpointIndices_ACU(mocks.chat, isolationKey).length).toBe(1);
   });

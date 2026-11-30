@@ -1,3 +1,10 @@
+// ═══════════════════════════════════════════════════════════════
+// service/settings/settings-service.ts — 设置加载/保存编排
+// 从 04_shared_helpers.js 迁入
+//
+// 这两个函数混合了数据读写 + UI 同步 + 运行时状态操作，
+// 属于 service 层（业务编排），不是纯 data 层。
+// ═══════════════════════════════════════════════════════════════
 
 import { buildDefaultDecisionGateSettings_ACU } from '../../shared/decision-gate-defaults';
 import { buildDefaultDecisionRecallSettings_ACU } from '../../shared/decision-recall-defaults';
@@ -32,17 +39,22 @@ export type SaveSettingsResult_ACU = {
 };
 
 let settingsStorageReadyForSave_ACU = false;
+/** 对外只读：设置是否已完成可靠加载（静默迁移等启动期任务以此为门控） */
 export function isSettingsStorageReadyForSave_ACU(): boolean {
   return settingsStorageReadyForSave_ACU;
 }
 export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
   settingsStorageReadyForSave_ACU = val;
+  // 存储就绪翻转点：补存此前被门控拒绝的挂起保存，避免静默丢失
   if (val) flushPendingSaveAfterStorageReady_ACU();
 };
 let settingsReloadAfterIdbScheduled_ACU = false;
 
+// 门控拒绝期间的挂起保存标志：settings_loading 拒绝不再静默丢弃，
+// 就绪翻转为 true 时（loadSettings 内两处 + 导出 setter）触发一次补存。
 let pendingSaveAfterStorageReady_ACU = false;
 
+/** 存储就绪后补存一次挂起保存；失败仅告警，不无限重试 */
 function flushPendingSaveAfterStorageReady_ACU(): void {
   if (!pendingSaveAfterStorageReady_ACU || !settingsStorageReadyForSave_ACU) return;
   pendingSaveAfterStorageReady_ACU = false;
@@ -54,10 +66,12 @@ function flushPendingSaveAfterStorageReady_ACU(): void {
   }
 }
 
+/** 对外查询：当前是否存在被门控挂起、尚未落盘的设置保存（供 AutoCardUpdaterAPI.hasPendingSaves） */
 export function hasPendingSettingsSave_ACU(): boolean {
   return pendingSaveAfterStorageReady_ACU;
 }
 
+/** 对外冲刷：立即补存挂起的设置保存并返回结果；无挂起时返回 null（供 AutoCardUpdaterAPI.flushPendingSaves） */
 export function flushPendingSettingsSave_ACU(): SaveSettingsResult_ACU | null {
   if (!pendingSaveAfterStorageReady_ACU) return null;
   pendingSaveAfterStorageReady_ACU = false;
@@ -100,6 +114,7 @@ function cloneDefaultValue_ACU<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
 }
 
+/** C5：确保 plotSettings 是有效对象，缺失时用默认值初始化 */
 function ensurePlotSettingsObject_ACU(): Record<string, any> {
   if (!settings_ACU.plotSettings || typeof settings_ACU.plotSettings !== 'object' || Array.isArray(settings_ACU.plotSettings)) {
       settings_ACU.plotSettings = cloneDefaultValue_ACU(DEFAULT_PLOT_SETTINGS_ACU);
@@ -136,6 +151,9 @@ function ensureAgentPromptTemplateDefaults_ACU(): boolean {
 }
 
 function ensureAgentWorldbookControlDefaults_ACU(): boolean {
+  // Legacy/template compatibility only: card-level Agent worldbook control is
+  // stored in TavernDB-ACU-AgentWorldbookConfig entries. Do not treat this
+  // settings field as the current character card's configuration source.
   ensurePlotSettingsObject_ACU();
   const defaults = buildDefaultAgentWorldbookControl_ACU();
   const current = settings_ACU.plotSettings.agentWorldbookControl;
@@ -250,6 +268,7 @@ function relaxStoredOriginalDefaultDdls_ACU(templateObj: any): boolean {
   return changed;
 }
 
+/** R1：settings 日志脱敏摘要——仅暴露少量结构信息，所有 apiKey/密钥字段一律全掩码（不留首尾字符） */
 function maskSecret_ACU(value: unknown): string {
   if (typeof value !== 'string' || !value) return typeof value === 'string' ? value : String(value ?? '');
   return '***';
@@ -285,6 +304,16 @@ export function summarizeSettingsForLog_ACU(settings: any): Record<string, any> 
   return safe;
 }
 
+// ═══════════════════════════════════════════════════════════════
+// [剧情推进] 世界书选择以角色卡为单位持久化
+//
+// 权威副本：settings_ACU.plotWorldbookConfigByCharacter[<角色卡键>]
+// 运行时投影：settings_ACU.plotSettings.plotWorldbookConfig（剧情引擎 / Agent / UI 一律读写这里）
+//
+// 加载设置、切换聊天时把当前角色卡的选择投影到运行时字段；保存设置时把运行时字段回写到
+// 当前投影所属的角色卡槽位。这样同一张卡下切换/新建聊天，来源与手动选择保持不变，
+// 且所有既有读取方无需改动。
+// ═══════════════════════════════════════════════════════════════
 
 type PlotWorldbookConfigShape_ACU = {
   source: 'character' | 'manual';
@@ -292,6 +321,7 @@ type PlotWorldbookConfigShape_ACU = {
   enabledEntries: Record<string, unknown>;
 };
 
+/** 当前 plotSettings.plotWorldbookConfig 投影所属的角色卡键；回写时优先使用，避免宿主状态漂移导致写错槽位。 */
 let projectedPlotWorldbookScopeKey_ACU = '';
 
 function normalizePlotWorldbookConfig_ACU(raw: unknown): PlotWorldbookConfigShape_ACU {
@@ -325,9 +355,19 @@ function ensurePlotWorldbookConfigStore_ACU(): Record<string, PlotWorldbookConfi
 
 export type PlotWorldbookSelectionApplyResult_ACU = {
   scopeKey: string;
+  /** restored：恢复了该角色卡已保存的选择；migrated：升级后首次把现有全局选择归入当前卡；
+   *  default：新角色卡从默认值开始；deferred：宿主角色状态未就绪且尚未建立按卡存储，本次保持旧全局行为。 */
   outcome: 'restored' | 'migrated' | 'default' | 'deferred';
 };
 
+/**
+ * 把当前角色卡保存的剧情世界书选择投影到 plotSettings.plotWorldbookConfig。
+ *
+ * - 已有该角色卡的记录：恢复它（不再像旧逻辑那样强制打回"角色卡绑定世界书"）。
+ * - 升级后首次遇到可靠的角色卡键（按卡存储尚不存在）：把现有全局选择作为该卡的初始值，避免升级后丢失用户选择。
+ *   若此时宿主还取不到角色卡（启动早期），先不建立按卡存储，等 CHAT_CHANGED 再迁移，避免把选择归入错误的键。
+ * - 之后新遇到的角色卡：从默认值（角色卡绑定世界书）开始。
+ */
 export function applyPlotWorldbookSelectionForCurrentCharacter_ACU(): PlotWorldbookSelectionApplyResult_ACU {
   const plotSettings = ensurePlotSettingsObject_ACU();
   const scope = resolveCurrentCharacterScope_ACU();
@@ -358,6 +398,10 @@ export function applyPlotWorldbookSelectionForCurrentCharacter_ACU(): PlotWorldb
   return { scopeKey: scope.key, outcome };
 }
 
+/**
+ * 把运行时投影回写到其所属角色卡槽位（保存设置前调用）。
+ * 尚未完成任何投影（deferred）时不回写，避免把内容归入错误的键。
+ */
 export function syncPlotWorldbookSelectionToCharacterStore_ACU(): string {
   if (!projectedPlotWorldbookScopeKey_ACU) return '';
   const plotSettings = settings_ACU.plotSettings;
@@ -367,10 +411,13 @@ export function syncPlotWorldbookSelectionToCharacterStore_ACU(): string {
   return projectedPlotWorldbookScopeKey_ACU;
 }
 
+/** 仅供测试重置模块级投影状态。 */
 export const _reset_projectedPlotWorldbookScopeKey_ACU = () => { projectedPlotWorldbookScopeKey_ACU = ''; };
 
 export function saveSettings_ACU(): SaveSettingsResult_ACU {
   if (!settingsStorageReadyForSave_ACU) {
+      // 记录挂起保存：存储就绪翻转点会补存一次，避免门控拒绝导致静默丢失。
+      // fire-and-forget 调用方无需感知；重试仍失败时由常规保存路径兜底。
       pendingSaveAfterStorageReady_ACU = true;
       if (isIndexedDbAvailable_ACU() && !configIdbCacheLoaded_ACU) {
           scheduleSettingsReloadAfterIdbReady_ACU('save_before_config_cache_ready');
@@ -386,8 +433,10 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
       };
   }
 
+  // [剧情推进] 运行时世界书选择回写到当前角色卡槽位
   syncPlotWorldbookSelectionToCharacterStore_ACU();
 
+  // 业务编排：同步隔离码到 globalMeta + 持久化
   const code = normalizeIsolationCode_ACU(settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || '');
   if (globalMeta_ACU && typeof globalMeta_ACU === 'object') {
     globalMeta_ACU.activeIsolationCode = code;
@@ -398,11 +447,14 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
     }
   }
 
+  // 数据层：纯存储持久化。门面会把配额、序列化、宿主存储异常收敛为 false；
+  // 不能继续向下返回 saved=true，否则事务型调用方会误以为配置已落盘而不回滚。
   try {
     if (!persistSettingsToStorage_ACU(settings_ACU, code)) {
       return { saved: false, storageType: 'memory', code: 'storage_error', error: '保存设置到存储失败。' };
     }
   } catch (error) {
+    // 防御未来门面实现变更：即便持久化层意外抛出，也必须走同一失败契约。
     logError_ACU('Failed to save settings to storage:', error);
     return { saved: false, storageType: 'memory', code: 'storage_error', error: '保存设置到存储失败。' };
   }
@@ -430,6 +482,7 @@ export function saveSettings_ACU(): SaveSettingsResult_ACU {
 
 
 export   function loadSettings_ACU() {
+      // 确保酒馆设置桥接已就绪（best-effort，不阻塞）
       void initTavernSettingsBridge_ACU();
       if (!configIdbCacheLoaded_ACU && isIndexedDbAvailable_ACU()) {
           scheduleSettingsReloadAfterIdbReady_ACU('load_before_config_cache_ready');
@@ -437,9 +490,11 @@ export   function loadSettings_ACU() {
       }
       _set_pendingSettingsReloadFromIdb_ACU(false);
 
+      // 可选迁移：把旧 localStorage 的设置/模板搬迁到酒馆设置（迁移开关默认为 false）
       migrateKeyToTavernStorageIfNeeded_ACU(STORAGE_KEY_ALL_SETTINGS_ACU);
       migrateKeyToTavernStorageIfNeeded_ACU(STORAGE_KEY_CUSTOM_TEMPLATE_ACU);
 
+      // 1) 读取全局元信息（跨标识共享：标识列表/当前标识）
       loadGlobalMeta_ACU();
 
       const store = getConfigStorage_ACU();
@@ -447,8 +502,9 @@ export   function loadSettings_ACU() {
       const legacySettingsObj = legacySettingsJson ? safeJsonParse_ACU(legacySettingsJson, null) : null;
       const legacyCode = normalizeIsolationCode_ACU(legacySettingsObj?.dataIsolationCode || '');
 
+      // 2) 一次性迁移：旧版"单份设置/单份模板" -> 当前标识对应 profile
       if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || store?.getItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU))) {
-          const targetCode = legacyCode;
+          const targetCode = legacyCode; // 旧版 code 就是当时的隔离标识
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
           const hasProfileTemplate = !!readProfileTemplateFromStorage_ACU(targetCode);
           try {
@@ -463,16 +519,19 @@ export   function loadSettings_ACU() {
                       writeProfileTemplateToStorage_ACU(targetCode, legacyTemplate);
                   }
               }
+              // 同步迁移"标识列表"到 globalMeta（跨标识共享）
               if (Array.isArray(legacySettingsObj?.dataIsolationHistory)) {
                   globalMeta_ACU.isolationCodeList = legacySettingsObj.dataIsolationHistory;
               }
               if (targetCode) {
                   globalMeta_ACU.activeIsolationCode = targetCode;
+                  // 确保 active 在列表里
                   globalMeta_ACU.isolationCodeList = [targetCode, ...(globalMeta_ACU.isolationCodeList || [])];
               }
               normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
               globalMeta_ACU.migratedLegacySingleStore = true;
               saveGlobalMeta_ACU();
+              // 迁移完成后移除 legacy 键，避免后续反复读取造成混乱
               try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
               try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
               logDebug_ACU(`[Profile] Migrated legacy single-store -> profile: ${targetCode || '(default)'}`);
@@ -481,14 +540,17 @@ export   function loadSettings_ACU() {
           }
       }
 
+      // 3) 决定本次启动要加载的标识 code（优先 globalMeta.active，其次 legacyCode）
       const activeCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || legacyCode || '');
       globalMeta_ACU.activeIsolationCode = activeCode;
       if (activeCode) addDataIsolationHistory_ACU(activeCode, { save: false });
       normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
       saveGlobalMeta_ACU();
 
+      // 4) 加载模板（按标识 profile）
       loadTemplateFromStorage_ACU(activeCode);
 
+      // 5) 加载设置（按标识 profile）
       const defaultSettings = buildDefaultSettings_ACU();
       let shouldPersistSettingsAfterLoad_ACU = false;
 
@@ -496,27 +558,36 @@ export   function loadSettings_ACU() {
           const savedSettings = readProfileSettingsFromStorage_ACU(activeCode);
           if (savedSettings) {
 
+              // [迁移逻辑] 检查旧的顶层 worldbookConfig
               if (savedSettings.worldbookConfig) {
                   logDebug_ACU('Migrating legacy worldbookConfig to character-specific settings.');
+                  // 如果存在，并且没有 characterSettings，则创建一个
                   if (!savedSettings.characterSettings) {
                       savedSettings.characterSettings = {};
                   }
+                  // 将旧配置迁移到 'default' 或一个通用的键下，以便初次加载时使用
+                  // 这里我们假设它应该成为所有未配置角色的基础，但为了简单起见，我们只处理当前角色
                   const charId = getCurrentCharacterScopeKey_ACU();
                   if (!savedSettings.characterSettings[charId]) {
                        savedSettings.characterSettings[charId] = { worldbookConfig: savedSettings.worldbookConfig };
                   }
+                  // 删除顶层配置
                   delete savedSettings.worldbookConfig;
               }
               
+              // 「AI 回复最小长度」拆成正文 / 填表 AI 两项：老设置只有原值时，填表 AI 一项沿用原值（不能落到默认值）。
               if (savedSettings.tableFillMinResponseLength === undefined && savedSettings.autoUpdateTokenThreshold !== undefined) {
                   savedSettings.tableFillMinResponseLength = savedSettings.autoUpdateTokenThreshold;
                   shouldPersistSettingsAfterLoad_ACU = true;
               }
 
+              // Deep merge saved settings into defaults to ensure new properties are added
               _set_settings_ACU(deepMerge_ACU(defaultSettings, savedSettings));
 
+              // [剧情推进] 迁移/兜底：确保 plotWorldbookConfig 存在且结构完整
               ensurePlotSettingsObject_ACU();
               if (!settings_ACU.plotSettings.plotWorldbookConfig) {
+                  // 兼容旧字段迁移：worldbookSource/selectedWorldbooks -> plotWorldbookConfig
                   const legacySource = settings_ACU.plotSettings.worldbookSource || 'character';
                   const legacyBooks = Array.isArray(settings_ACU.plotSettings.selectedWorldbooks) ? settings_ACU.plotSettings.selectedWorldbooks : [];
                   settings_ACU.plotSettings.plotWorldbookConfig = buildDefaultPlotWorldbookConfig_ACU();
@@ -534,14 +605,18 @@ export   function loadSettings_ACU() {
               if (typeof settings_ACU.plotSettings.lastUsedPresetName !== 'string') {
                   settings_ACU.plotSettings.lastUsedPresetName = '';
               }
+              // 条件模板恒开启（界面已无开关）：旧设置里的 false 在加载时归一，
+              // 不再由总览页每次刷新时隐式改写并保存。
               if (!settings_ACU.promptTemplateSettings || typeof settings_ACU.promptTemplateSettings !== 'object' || Array.isArray(settings_ACU.promptTemplateSettings)) {
                   settings_ACU.promptTemplateSettings = {};
               }
               settings_ACU.promptTemplateSettings.enabled = true;
 
+              // [Profile] 强制以 globalMeta.activeIsolationCode 作为当前标识
               settings_ACU.dataIsolationCode = activeCode;
               settings_ACU.dataIsolationEnabled = (activeCode !== '');
 
+              // 纪要向量索引全局偏好（0TK 占用模式恒开启，开关已剥离）
               if (typeof globalMeta_ACU.summaryVectorIndexModeGlobal === 'boolean') {
                   settings_ACU.summaryVectorIndexModeDefault = (globalMeta_ACU.summaryVectorIndexModeGlobal === true);
               } else {
@@ -549,6 +624,7 @@ export   function loadSettings_ACU() {
                   saveGlobalMeta_ACU();
               }
 
+              // 确保当前角色有配置
               getCurrentCharSettings_ACU();
               if (!settings_ACU.characterSettings || typeof settings_ACU.characterSettings !== 'object') {
                   settings_ACU.characterSettings = {};
@@ -569,11 +645,14 @@ export   function loadSettings_ACU() {
               });
               
           } else {
+              // No saved settings, use the defaults
               _set_settings_ACU(defaultSettings);
+              // [剧情推进] 默认兜底
               if (!settings_ACU.plotSettings.plotWorldbookConfig) {
                   settings_ACU.plotSettings.plotWorldbookConfig = buildDefaultPlotWorldbookConfig_ACU();
               }
               applyGlobalPlotEnabledSetting_ACU();
+              // [Profile] 强制以 globalMeta.activeIsolationCode 作为当前标识
               settings_ACU.dataIsolationCode = activeCode;
               settings_ACU.dataIsolationEnabled = (activeCode !== '');
               if (typeof globalMeta_ACU.summaryVectorIndexModeGlobal === 'boolean') {
@@ -585,12 +664,16 @@ export   function loadSettings_ACU() {
           }
       } catch (error) {
           logError_ACU('Failed to load or parse settings, using defaults:', error);
-          try { backupProfileSettingsRawBeforeDegradation_ACU?.(activeCode, 'load_exception'); } catch (backupError) {  }
+          // 加载处理异常同样视为不可信读取：先把存储中的原始串备份到旁路键再降级默认配置，
+          // 防止下方 shouldPersist=true 的默认值补齐覆盖写回同一分桶键导致真实配置永久丢失。
+          try { backupProfileSettingsRawBeforeDegradation_ACU?.(activeCode, 'load_exception'); } catch (backupError) { /* ignore */ }
           _set_settings_ACU(buildDefaultSettings_ACU());
           settings_ACU.dataIsolationCode = activeCode;
           settings_ACU.dataIsolationEnabled = (activeCode !== '');
       }
 
+      // [剧情推进] 世界书选择以角色卡为单位：把当前角色卡的记录投影到运行时字段。
+      // 必须在本函数内任何 saveSettings_ACU 调用之前完成，否则会把上一张卡的选择回写进当前卡槽位。
       applyPlotWorldbookSelectionForCurrentCharacter_ACU();
 
       if (ensureAgentWorldbookControlDefaults_ACU()) {
@@ -599,24 +682,30 @@ export   function loadSettings_ACU() {
       if (ensureAgentPromptTemplateDefaults_ACU()) {
           shouldPersistSettingsAfterLoad_ACU = true;
       }
+      // [兼容] 旧标签排除字段自动迁移为新规则组结构
       ensureTagRulesCompat_ACU(settings_ACU);
       if (ensureBuiltinPlotPresets_ACU()) {
           shouldPersistSettingsAfterLoad_ACU = true;
           logDebug_ACU('[剧情推进预设] 已补齐内置预设：时间召回');
       }
+      // [时间召回] 旧 assistant 尾段 → user 预填充：只有 pristine 默认升级，用户自定义保留。
       const upgradedPlotSettings = upgradeTimeRecallPrefill_ACU(settings_ACU.plotSettings as any);
       if (upgradedPlotSettings) {
           settings_ACU.plotSettings = upgradedPlotSettings as any;
           shouldPersistSettingsAfterLoad_ACU = true;
       }
+      // [正文替换] 默认提示词末尾的「审核要求」段已删除：仍是未改动默认（含该段）的去掉这一段，改过的保留。
       if (upgradeContentOptimizationDefaultPrompt_ACU(settings_ACU)) {
           shouldPersistSettingsAfterLoad_ACU = true;
           logDebug_ACU('[正文替换] 默认提示词已更新：去掉末尾的审核要求段');
       }
 
       settingsStorageReadyForSave_ACU = true;
+      // 就绪翻转点：补存门控拒绝期间登记的挂起保存
       flushPendingSaveAfterStorageReady_ACU();
 
+      // [交火模式配置] 权威配置存放在 globalMeta.vectorMemoryConfigGlobal（跨 profile 全局）。
+      // settings_ACU.vectorMemoryConfig 只保留为运行时投影，兼容旧调用方。
       if (!globalMeta_ACU.vectorMemoryConfigGlobal || typeof globalMeta_ACU.vectorMemoryConfigGlobal !== 'object' || Array.isArray(globalMeta_ACU.vectorMemoryConfigGlobal)) {
           let bestSource: any = null;
           if (settings_ACU.vectorMemoryConfig && typeof settings_ACU.vectorMemoryConfig === 'object' && !Array.isArray(settings_ACU.vectorMemoryConfig)) {
@@ -627,10 +716,12 @@ export   function loadSettings_ACU() {
               for (const charId of Object.keys(charSettings)) {
                   const vm = charSettings[charId]?.worldbookConfig?.vectorMemory;
                   if (vm && typeof vm === 'object' && !Array.isArray(vm)) {
+                      // 优先选择 enabled=true 的配置
                       if (vm.enabled === true) {
                           bestSource = vm;
                           break;
                       }
+                      // 其次选择第一个非空配置
                       if (!bestSource) {
                           bestSource = vm;
                       }
@@ -647,6 +738,8 @@ export   function loadSettings_ACU() {
       }
       settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
 
+      // [交火模式] 一次性补齐默认归档/召回/关键词提示词参数。
+      // 只能补缺失字段，绝不能在版本刷新时覆盖用户已经填写的模型、API、召回参数或提示词。
       if (globalMeta_ACU.vectorMemoryConfigGlobal && typeof globalMeta_ACU.vectorMemoryConfigGlobal === 'object' && !Array.isArray(globalMeta_ACU.vectorMemoryConfigGlobal)) {
           const vectorConfig = globalMeta_ACU.vectorMemoryConfigGlobal as any;
           const fillMissing_ACU = (key: string, value: any) => {
@@ -655,6 +748,10 @@ export   function loadSettings_ACU() {
                   shouldPersistSettingsAfterLoad_ACU = true;
               }
           };
+          // Rollout 闸门迁移：默认值已切换到 true。
+          // 1) 缺字段的用户由 fillMissing 补为 true。
+          // 2) 独立的 SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION marker 用于一次性强制反转
+          //    此前显式保存过 false 的用户；marker 写入后用户手动再关会被永久保留。
           fillMissing_ACU('summaryIndexV2WriteEnabled', (defaultVectorMemoryConfig_ACU as any).summaryIndexV2WriteEnabled === true);
           if (vectorConfig.summaryIndexV2WriteForceEnableVersion !== SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU) {
               if (vectorConfig.summaryIndexV2WriteEnabled !== true) {
@@ -666,6 +763,8 @@ export   function loadSettings_ACU() {
               shouldPersistSettingsAfterLoad_ACU = true;
           }
           fillMissing_ACU('summaryIndexV2WriteScopeAllowlist', (defaultVectorMemoryConfig_ACU as any).summaryIndexV2WriteScopeAllowlist || []);
+          // P4 内容寻址 pack 写入：默认关闭。**不加**强制开启 marker（V2 writer 曾用一次性强制反转，
+          // 但 pack 写入属于灰度能力，只允许显式开启，绝不自动打开）。
           fillMissing_ACU('summaryIndexContentPackWriteEnabled', (defaultVectorMemoryConfig_ACU as any).summaryIndexContentPackWriteEnabled === true);
           fillMissing_ACU('summaryIndexContentPackWriteScopeAllowlist', (defaultVectorMemoryConfig_ACU as any).summaryIndexContentPackWriteScopeAllowlist || []);
           if (vectorConfig.defaultsRefreshVersion !== VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU) {
@@ -688,9 +787,11 @@ export   function loadSettings_ACU() {
               fillMissing_ACU('archiveTriggerCount', defaultVectorMemoryConfig_ACU.archiveTriggerCount);
               fillMissing_ACU('archiveBatchSize', defaultVectorMemoryConfig_ACU.archiveBatchSize);
               fillMissing_ACU('archiveMaxConcurrency', defaultVectorMemoryConfig_ACU.archiveMaxConcurrency);
+              // 每请求行数、字符预算和在飞请求数共同限定 embedding 成本。
               fillMissing_ACU('summaryIndexArchiveMaxConcurrency', (defaultVectorMemoryConfig_ACU as any).summaryIndexArchiveMaxConcurrency || 30);
               fillMissing_ACU('summaryIndexArchiveMaxInputChars', (defaultVectorMemoryConfig_ACU as any).summaryIndexArchiveMaxInputChars || 24000);
               fillMissing_ACU('summaryIndexArchiveEmbeddingConcurrency', (defaultVectorMemoryConfig_ACU as any).summaryIndexArchiveEmbeddingConcurrency || 3);
+              // [spv3.5.21] 一次性覆盖：topK / recallCandidateLimit / summaryIndexKeywordMinRows 强制更新到新默认值
               const forceOverride_ACU = (key: string, newValue: any, legacyValues: any[]) => {
                   const current = vectorConfig[key];
                   const isLegacy = legacyValues.some((v) => current === v);
@@ -713,6 +814,8 @@ export   function loadSettings_ACU() {
               fillMissing_ACU('bm25CandidateLimit', (defaultVectorMemoryConfig_ACU as any).bm25CandidateLimit || defaultVectorMemoryConfig_ACU.recallCandidateLimit || 1000);
               fillMissing_ACU('rrfK', (defaultVectorMemoryConfig_ACU as any).rrfK || 60);
               fillMissingPromptGroup_ACU('summaryPromptGroup', defaultVectorMemoryConfig_ACU.summaryPromptGroup || []);
+              // [spv3.6.3] 关键词提示词：版本变更时无条件覆盖为最新默认值
+              // 不做签名匹配——签名匹配在用户微调过提示词后必然失效，导致覆盖永远不触发
               vectorConfig.keywordPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.keywordPromptGroup || []);
               shouldPersistSettingsAfterLoad_ACU = true;
               logDebug_ACU('[交火模式配置] 已一次性覆盖关键词生成提示词为最新默认版本');
@@ -721,6 +824,9 @@ export   function loadSettings_ACU() {
               shouldPersistSettingsAfterLoad_ACU = true;
               logDebug_ACU(`[交火模式配置] 已补齐缺失默认参数并记录版本: ${VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU}`);
           }
+          // [spv9.2] 召回参数一次性强制覆盖为新默认值：只覆盖 VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU
+          // 列出的 7 个召回键（阈值/TopK/最低分/候选上限/固定写入/rerank 每批条数）；
+          // API 地址、密钥、模型名、提示词、命名空间一律不动。marker 写入后用户再改会被永久保留。
           if (vectorConfig.recallParamsForceOverrideVersion !== VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU) {
               const changed: string[] = [];
               for (const key of VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU) {
@@ -735,6 +841,9 @@ export   function loadSettings_ACU() {
               shouldPersistSettingsAfterLoad_ACU = true;
               logDebug_ACU(`[交火模式配置] 已一次性覆盖召回参数为 spv9.2 默认值${changed.length ? `：${changed.join(', ')}` : '（无变化）'}`);
           }
+          // [spv9.3] user-prefill 切换批（TT 移植上游 ce867f86）：关键词提示词尾段由 assistant
+          // 预填充换成 user 预填充，一次性覆盖为新默认。globalMeta 立即落盘；保存失败必须回滚
+          // 组与 marker（下一次加载重试），绝不谎报已迁移。marker 写入后用户再改被永久保留。
           if (vectorConfig.keywordPromptForceDefaultVersion !== USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU) {
               const previousGroup = vectorConfig.keywordPromptGroup;
               const previousVersion = vectorConfig.keywordPromptForceDefaultVersion;
@@ -754,12 +863,14 @@ export   function loadSettings_ACU() {
       settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
 
       settingsStorageReadyForSave_ACU = true;
+      // 就绪翻转点：补存门控拒绝期间登记的挂起保存（若前一个翻转点已消费则为空操作）
       flushPendingSaveAfterStorageReady_ACU();
       refreshDefaultTableTemplateOnce_ACU(activeCode);
       forceDefaultTableFillPromptsOnce_ACU();
       forceUserPrefillProfilePromptsOnce_ACU();
       forceDefaultTemplateAssistantPromptOnce_ACU();
 
+      // C7：maxConcurrentGroups 归一化移到 persist 之前，修正值随本次落盘
       if (!Number.isFinite(settings_ACU.maxConcurrentGroups) || settings_ACU.maxConcurrentGroups < 1) {
           settings_ACU.maxConcurrentGroups = 1;
       }
@@ -770,14 +881,20 @@ export   function loadSettings_ACU() {
           logDebug_ACU(`[设置加载] 已持久化加载期默认值补齐，交火配置版本: ${VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU}`);
       }
 
+      // [API 绑定 reconcile] 存储重载后把当前聊天绑定重新投影到 apiMode/apiConfig/tavernProfile。
+      // 覆盖三条路径：CHAT_CHANGED（resetScriptStateForNewChat）、profile 切换（switchIsolationProfile）、
+      // IDB 延迟重载（scheduleSettingsReloadAfterIdbReady 内部重入 loadSettings）。
+      // 修复 A→B→A 后运行时仍使用 profile 最后保存配置的缺陷（主计划 §4.1）。
       const bound = reconcileApiBindingForCurrentChat_ACU();
       if (bound.applied) {
           persistSettingsToStorage_ACU(settings_ACU, activeCode);
           logDebug_ACU(`[API绑定] 已把当前聊天绑定投影到运行配置: ${bound.presetName}`);
       }
+      // R1：日志脱敏——settings 含 apiKey/apiPresets key，不整对象打印，仅打脱敏摘要
       logDebug_ACU('Settings loaded:', summarizeSettingsForLog_ACU(settings_ACU));
   }
 
+  // loadSettingsAndRefreshUI_ACU 已搬到 presentation/components/settings-ui-helpers.ts
 
 
 export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
@@ -787,6 +904,7 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
               : (settings_ACU?.dataIsolationCode || globalMeta_ACU?.activeIsolationCode || ''),
       );
 
+      // [更新参数哨兵迁移] 旧版本：0 表示"沿用UI"；新版本：-1 表示"沿用UI"，0 表示"禁用/不参与"（仅 updateFrequency 参与禁用语义）
       function migrateTemplateUpdateConfigSentinel_ACU(templateObj: any) {
           if (!templateObj || typeof templateObj !== 'object') return { changed: false, obj: templateObj };
 
@@ -801,6 +919,7 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
               if (!sheet || typeof sheet !== 'object') continue;
               const uc = sheet.updateConfig;
               if (!uc || typeof uc !== 'object') continue;
+              // sheet 级标记：用于聊天记录里的表格对象（没有 mate）也能识别新语义
               if (uc.uiSentinel !== -1) { uc.uiSentinel = -1; changed = true; }
               for (const field of ['contextDepth', 'updateFrequency', 'batchSize', 'skipFloors']) {
                   if (Object.prototype.hasOwnProperty.call(uc, field) && uc[field] === 0) {
@@ -810,6 +929,7 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
               }
           }
 
+          // 写入标记，避免后续把用户显式设置的 0(禁用) 再次误迁移
           if (!templateObj.mate || typeof templateObj.mate !== 'object') {
               templateObj.mate = { type: 'chatSheets', version: 1 };
               changed = true;
@@ -827,32 +947,43 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
       try {
           const savedTemplate = readProfileTemplateFromStorage_ACU(code);
           if (savedTemplate) {
+              // [修复] 使用 safeJsonParse_ACU 静默处理解析失败，避免误报错误提示
               const parsedTemplate = safeJsonParse_ACU(savedTemplate, null);
               if (parsedTemplate && parsedTemplate.mate && Object.keys(parsedTemplate).some(k => k.startsWith('sheet_'))) {
+                  // [迁移] 0(沿用UI) -> -1(沿用UI)，并写入标记
                   migrateTemplateUpdateConfigSentinel_ACU(parsedTemplate);
+                  // [迁移] 对已保存的原默认表仅放宽 DDL 约束，不替换为新的恋爱特化默认表。
                   relaxStoredOriginalDefaultDdls_ACU(parsedTemplate);
+                  // [Profile] 模板载入时先补齐/修复顺序编号，并回写（编号可随导出/导入迁移）
                   const sheetKeys = Object.keys(parsedTemplate).filter(k => k.startsWith('sheet_'));
                   ensureSheetOrderNumbers_ACU(parsedTemplate, { baseOrderKeys: sheetKeys, forceRebuild: false });
+                  // [瘦身] 无论是否 changed，都清洗模板（去掉 domain/type/enable/triggerSend*/config/customStyles 等冗余字段）
                   const sanitizedTemplate = sanitizeChatSheetsObject_ACU(parsedTemplate, { ensureMate: true });
                   _set_TABLE_TEMPLATE_ACU(JSON.stringify(sanitizedTemplate));
                   writeProfileTemplateToStorage_ACU(code, TABLE_TEMPLATE_ACU);
                   logDebug_ACU(`[Profile] Template loaded for code: ${code || '(default)'}`);
                   return;
               } else if (parsedTemplate) {
+                  // 解析成功但格式不正确，静默回退到默认模板
                   logDebug_ACU(`[Profile] Template format invalid for code: ${code || '(default)'}, using default.`);
                   backupProfileTemplateRawBeforeDegradation_ACU(code, 'format_invalid');
               } else {
+                  // 解析失败（可能是旧的/其他标识的损坏数据）：下面会用默认模板覆盖同一键，先备份原串。
                   backupProfileTemplateRawBeforeDegradation_ACU(code, 'json_parse_failed');
               }
           }
       } catch (error) {
+          // 静默处理异常，避免误报错误提示困扰用户
           logDebug_ACU('[Profile] Template load skipped due to error, using default.', error?.message || error);
           backupProfileTemplateRawBeforeDegradation_ACU(code, 'load_error');
       }
 
+      // No valid template found -> default
       _set_TABLE_TEMPLATE_ACU(DEFAULT_TABLE_TEMPLATE_ACU);
+      // [新机制] 默认模板也补齐一次编号（仅写入当前 profile，不改源码常量）
       try {
           const obj = JSON.parse(TABLE_TEMPLATE_ACU);
+          // 默认模板也写入哨兵标记（便于后续识别新语义）
           try { migrateTemplateUpdateConfigSentinel_ACU(obj); } catch (e) {}
           const sheetKeys = Object.keys(obj).filter(k => k.startsWith('sheet_'));
           if (ensureSheetOrderNumbers_ACU(obj, { baseOrderKeys: sheetKeys, forceRebuild: false })) {
@@ -860,6 +991,7 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
               _set_TABLE_TEMPLATE_ACU(JSON.stringify(sanitizedTemplate));
           }
       } catch (e) {
+          // ignore
       }
       try { writeProfileTemplateToStorage_ACU(code, TABLE_TEMPLATE_ACU); } catch (e) {}
       logDebug_ACU(`[Profile] No valid template found, default persisted for code: ${code || '(default)'}`);
@@ -904,6 +1036,11 @@ function refreshDefaultTableTemplateOnce_ACU(activeCode: string) {
       }
   }
 
+/**
+ * [spv9.4] 去破限定向迁移：只有仍是旧破限默认（尾段 SYSTEM Absolute zero）的才刷成新默认；
+ * 用户已自定义的一律保留（spv8.9.2 曾无条件强刷，本次不再重复其行为）。
+ * marker 写入后不再执行，用户后续仍可正常自定义。
+ */
 function isPristineLegacyJailbreakFillPrompt_ACU(value: unknown): boolean {
       if (!Array.isArray(value) || value.length === 0) return false;
       const tail = value[value.length - 1] as any;
@@ -927,6 +1064,14 @@ function forceDefaultTableFillPromptsOnce_ACU() {
       }
   }
 
+/**
+ * [spv9.3] user-prefill 切换批的 profile 侧一次性覆盖（TT 移植上游 ce867f86）：
+ * 剧情推进默认组尾段已由 assistant 预填充换成 user 预填充，一次性把 plotSettings.promptGroup
+ * 刷回新默认。填表组尾段在 spv9.4 去破限后同样变为 user 预填充，由填表专属迁移
+ * （forceDefaultTableFillPromptsOnce_ACU）负责，本函数覆盖集合仍只含剧情组，避免
+ * 双重迁移丢掉用户定制。marker 持久化失败必须回滚内存态并下次加载重试，绝不谎报已迁移；
+ * marker 写入后用户再改的提示词永久保留。
+ */
 function forceUserPrefillProfilePromptsOnce_ACU() {
       try {
           if (!settings_ACU || typeof settings_ACU !== 'object') return;
@@ -951,11 +1096,16 @@ function forceUserPrefillProfilePromptsOnce_ACU() {
       }
   }
 
+/**
+ * 一次性清除历史 AI 改表助手的自定义提示词，恢复内置伪 role 默认提示词。
+ * marker 按 profile 持久化；写入后不再执行，用户随后保存的自定义提示词必须保留。
+ */
 function forceDefaultTemplateAssistantPromptOnce_ACU() {
       try {
           if (!settings_ACU || typeof settings_ACU !== 'object') return;
           if (settings_ACU.templateAssistantPromptForceDefaultVersion === TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU) return;
 
+          // 空数组是既有运行时契约：buildTemplateAssistantMessages_ACU 回退到内置默认提示词。
           settings_ACU.templateAssistantPromptSegments = [];
           settings_ACU.templateAssistantPromptForceDefaultVersion = TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU;
           saveSettings_ACU();
@@ -978,82 +1128,103 @@ export   function buildDefaultSettings_ACU() {
           tableApiPreset: '',
           plotApiPreset: '',
           discardUnauthorizedTableEditsEnabled: true,
+          // 填表原生工具调用（可选项，默认关闭）：开启且非流式时填表挂载 table_sql 工具。
           tableFillNativeToolsEnabled: false,
+          // [剧情推进] 按剧情任务ID保存的任务级 API 预设覆盖（key=taskId, value=presetName）
+          // 不保存入聊天记录或剧情推进预设，只写进插件全局设置。
           plotTaskApiPresetOverridesById: {} as Record<string, string>,
+          // [新增] 按表格名称保存的表级 API 预设覆盖（key=标准化表名, value=presetName）
+          // 不保存入模板，只写进数据库插件设置；同名表跨模板复用
           tableApiPresetOverridesByName: {} as Record<string, string>,
-          charCardPrompt: DEFAULT_CHAR_CARD_PROMPT_SQL_ACU,
+          charCardPrompt: DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, // SQLite 为唯一存储模式，默认填表提示词恒取 SQL 版
+          // [AI 改表助手] 可编辑提示词卡片段（空数组 = 使用默认硬编码提示词）
           templateAssistantPromptSegments: [] as any[],
           autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
           autoUpdateFrequency: DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
+          // 正文回复最小长度：最新一条 AI 正文短于此值时自动填表跳过该批。
           autoUpdateTokenThreshold: DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
+          // 填表 AI 回复最小长度：填表模型输出短于此值按失败重试。
           tableFillMinResponseLength: DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
           updateBatchSize: 3,
           maxConcurrentGroups: 1,
           autoUpdateEnabled: true,
-          standardizedTableFillEnabled: true,
+          standardizedTableFillEnabled: true, // [新增] 规范填表功能
           toastMuteEnabled: false,
+          // [剧情推进] 设置
           plotSettings: cloneDefaultValue_ACU(DEFAULT_PLOT_SETTINGS_ACU),
-          plotPresetBindings: {},
-          currentTemplatePresetName: '',
-          tableTemplateDefaultsRefreshVersion: '',
-          tableFillPromptForceDefaultVersion: '',
-          templateAssistantPromptForceDefaultVersion: '',
+          plotPresetBindings: {}, // [剧情推进] 按聊天记录绑定剧情推进预设
+          currentTemplatePresetName: '', // [模板预设] 当前模板预设名，空表示默认预设
+          tableTemplateDefaultsRefreshVersion: '', // [模板预设] 默认表格模板一次性刷新版本
+          tableFillPromptForceDefaultVersion: '', // [填表提示词] 一次性强制恢复默认提示词版本
+          templateAssistantPromptForceDefaultVersion: '', // [AI 改表助手] 一次性强制恢复默认提示词版本
+          // [填表功能] 正文标签提取，从上下文中提取指定标签的内容发送给AI，User回复不受影响
           tableContextExtractTags: '',
           tableContextExtractRules: [] as any[],
+          // [填表功能] 正文标签排除：将指定标签内容从上下文中移除
           tableContextExcludeTags: '',
           tableContextExcludeRules: [] as any[],
+          // [填表功能] 仅识别最后一对 <tableEdit> 标签
           tableEditLastPairOnly: true,
           removeTags: '',
           importSplitSize: 10000,
-          importPromptExcludeImportedWorldbookEntries: true,
-          skipUpdateFloors: 0,
-          retainRecentLayers: 100,
+          importPromptExcludeImportedWorldbookEntries: true, // [新增] 仅外部导入时，填表提示词中的世界书占位符屏蔽所有带"外部导入-"标签的条目
+          skipUpdateFloors: 0, // 跳过更新楼层（全局）
+          retainRecentLayers: 100, // [新增] 保留最近N层本地数据 (0或空=全部保留)
           manualSelectedTables: [] as any[],
+          // [新增] 表格更新锁定（按聊天+隔离标签存储；仅对 updateRow 生效）
           tableUpdateLocks: {},
+          // [新增] 总结表/总体大纲"编码索引列"特殊锁定（默认锁定）
           specialIndexLocks: {},
+          // [新增] 向量混合增强交火方案全局默认值：新对话会继承这个值
           summaryVectorIndexModeDefault: false,
+          // [Profile] dataIsolationEnabled/code 由当前 profile 决定；history 走 globalMeta
           dataIsolationCode: '',
-          dataIsolationHistory: [] as any[],
-          characterSettings: {},
-          knownCustomEntryNames: [] as any[],
-          mergeSummaryPrompt: DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
-          mergeTargetCount: 1,
-          mergeBatchSize: 5,
-          mergeStartIndex: 1,
-          mergeEndIndex: null as number | null,
-          autoMergeEnabled: false,
-          autoMergeThreshold: 20,
-          autoMergeReserve: 0,
-          deleteStartFloor: null as number | null,
-          deleteEndFloor: null as number | null,
+          dataIsolationHistory: [] as any[], // legacy 字段保留但不再持久化
+          characterSettings: {}, // Start with an empty object
+          knownCustomEntryNames: [] as any[], // [新增] 记录已创建的自定义条目名称，用于清理
+          mergeSummaryPrompt: DEFAULT_MERGE_SUMMARY_PROMPT_ACU, // [新增] 合并总结提示词
+          mergeTargetCount: 1, // [新增] 合并目标条数
+          mergeBatchSize: 5, // [新增] 合并批次大小
+          mergeStartIndex: 1, // [新增] 合并起始条数
+          mergeEndIndex: null as number | null, // [新增] 合并终止条数
+          autoMergeEnabled: false, // [新增] 是否开启自动合并总结
+          autoMergeThreshold: 20, // [新增] 自动合并总结楼层数
+          autoMergeReserve: 0, // [新增] 保留固定楼层数
+          deleteStartFloor: null as number | null, // [新增] 删除起始楼层 (null表示从头开始)
+          deleteEndFloor: null as number | null, // [新增] 删除终止楼层 (null表示到末尾)
+          // [新增] 酒馆提示词模板功能
           promptTemplateSettings: {
-            enabled: true,
-            maxNestingDepth: 10,
-            debugMode: false
+            enabled: true,           // 总开关
+            maxNestingDepth: 10,     // 最大嵌套深度
+            debugMode: false         // 调试模式
           },
+          // [存储模式] 原生模式已移除，恒为 SQLite（字段保留以兼容旧设置数据）
           storageMode: 'sqlite' as const,
           tokenSavings: { enabled: false, autoChronicle: false, concurrency: 2 },
+          // [新增] 正文优化功能
           contentOptimizationSettings: {
-            enabled: false,
-            apiPreset: '',
-            seamlessMode: true,
-            autoApply: true,
-            showDiff: true,
-            parallelMode: false,
-            ignoreMvuUpdate: false,
-            decisionGate: buildDefaultDecisionGateSettings_ACU(),
-            minLength: 100,
-            maxOptimizations: 10,
-            loopCount: 1,
-            retryCount: 3,
-            extractTags: '',
-            extractRules: [] as any[],
-            excludeTags: '',
-            excludeRules: [] as any[],
-            promptGroup: buildDefaultContentOptimizationPromptGroup_ACU(),
-            promptPresets: [] as any[],
+            enabled: false,                    // 是否启用正文优化
+            apiPreset: '',                     // 优化使用的API预设（为空则使用当前配置）
+            seamlessMode: true,                // 无感替换模式：显示遮罩，优化完成后直接显示结果
+            autoApply: true,                   // 是否自动应用优化结果（关闭时显示对比让用户选择）
+            showDiff: true,                    // 是否显示优化对比（非无感模式下有效）
+            parallelMode: false,               // 填表与正文替换并行执行（默认关闭）
+            ignoreMvuUpdate: false,            // 忽略MVU更新：开后正文替换不等MVU解析、MVU结束后也不重跑（默认关闭）
+            decisionGate: buildDefaultDecisionGateSettings_ACU(), // 替换前判定：OpenRouter / 硅基流动 决策模型判「好」才替换
+            minLength: 100,                    // 最小优化长度阈值
+            maxOptimizations: 10,              // 单次最大优化项数
+            loopCount: 1,                      // 循环优化次数
+            retryCount: 3,                     // 自动重试次数（API调用失败时自动重试，默认3次）
+            extractTags: '',                   // 正文标签提取（从正文中提取指定标签内容进行优化）
+            extractRules: [] as any[],                  // 正文标签提取规则（结构化）
+            excludeTags: '',                   // 标签排除（优化时排除指定标签内容）
+            excludeRules: [] as any[],                  // 标签排除规则（结构化）
+            promptGroup: buildDefaultContentOptimizationPromptGroup_ACU(), // 提示词组（段落编辑器）
+            promptPresets: [] as any[],                 // 提示词组预设列表
           },
+          // 决策召回：决策模型给纪要打分挑相关的带进本轮输入；「单独召回」时剧情推进暂停
           decisionRecallSettings: buildDefaultDecisionRecallSettings_ACU(),
+          // [向量记忆] 全局配置，跟随数据库设置而非角色/对话
           vectorMemoryConfig: null as any,
       };
   }
@@ -1108,6 +1279,7 @@ export   function applyTemplateScopeForCurrentChat_ACU({ isolationKey = getCurre
   }
 
 
+// [从 data/repositories/template-preset-repo.ts 移入] 修改当前模板预设名 + 可选持久化
 export function persistCurrentTemplatePresetName_ACU(settingsObj: any, presetName: any, { save = true } = {}): string {
     if (!settingsObj || typeof settingsObj !== 'object') return '';
     const normalizedPresetName = normalizeTemplatePresetSelectionValue_ACU(presetName);
@@ -1119,6 +1291,7 @@ export function persistCurrentTemplatePresetName_ACU(settingsObj: any, presetNam
     return normalizedPresetName;
 }
 
+// getCurrentCharSettings_ACU 和 getCurrentWorldbookConfig_ACU 已移至 settings-readers.ts
 export function setGlobalPlotEnabled_ACU(modeEnabled: boolean): boolean {
     const enabled = !!modeEnabled;
     ensurePlotSettingsObject_ACU();
@@ -1129,6 +1302,10 @@ export function setGlobalPlotEnabled_ACU(modeEnabled: boolean): boolean {
     return enabled;
 }
 
+/**
+ * 决策召回总开关（仪表盘进阶开关）；由调用方随后保存设置。
+ * 不动剧情推进自己的开关：「单独召回」时剧情推进只是暂停，换成「替换剧情推进的任务」或关掉决策召回就恢复。
+ */
 export function setDecisionRecallEnabled_ACU(modeEnabled: boolean): boolean {
     const enabled = !!modeEnabled;
     const current = settings_ACU.decisionRecallSettings && typeof settings_ACU.decisionRecallSettings === 'object'
@@ -1143,9 +1320,12 @@ export function setSummaryVectorIndexMode_ACU(modeEnabled: boolean) {
     settings_ACU.summaryVectorIndexModeDefault = enabled;
     globalMeta_ACU.summaryVectorIndexModeGlobal = enabled;
 
+    // 向量混合增强交火方案会复用普通向量模型/API/rerank 配置；启停交火时必须同步启停普通向量开关。
+    // 这里只改 enabled，不覆盖模型、API、rerank、namespace 等用户配置。
     const vectorMemoryConfig = getCurrentVectorMemoryConfig_ACU();
     vectorMemoryConfig.enabled = enabled;
 
+    // 交火模式只控制纪要索引条目本身，不再强制关闭 0TK。
     const cfg = getCurrentWorldbookConfig_ACU();
     cfg.summaryVectorIndexModeEnabled = enabled;
     cfg.outlineEntryEnabled = !cfg.zeroTkOccupyMode;
@@ -1153,7 +1333,18 @@ export function setSummaryVectorIndexMode_ACU(modeEnabled: boolean) {
     saveSettings_ACU();
 }
 
+// ============================================================
+// 合并配置导入
+// ============================================================
 
+/**
+ * 导入合并配置中的 settings 字段
+ * 纯业务逻辑：将 combinedData 中的各字段赋值到 settings 对象
+ * 不涉及 UI（toast、DOM 更新由 presentation 层负责）
+ * 事务语义：先快照，保存失败回滚全部字段后抛出错误，避免导入污染 settings。
+ * 
+ * @returns 被修改的字段名列表（供 presentation 层更新对应的 UI 元素）
+ */
 function normalizeAssistantPromptRoleForImport_ACU(raw: unknown): string {
     const role = String(raw || 'SYSTEM').trim();
     if (role === 'assistant') return 'assistant';
@@ -1163,6 +1354,10 @@ function normalizeAssistantPromptRoleForImport_ACU(raw: unknown): string {
     return 'SYSTEM';
 }
 
+/**
+ * 归一化 AI 改表助手提示词段（与 template-assistant service 的 normalize 语义保持一致）
+ * 避免导入的脏数据直接进 settings；空内容段会被过滤。
+ */
 function normalizeAssistantPromptSegmentsForImport_ACU(input: unknown): Array<{ role: string; content: string; deletable: boolean; pinned: boolean }> {
     if (!Array.isArray(input)) return [];
     return input
@@ -1199,36 +1394,43 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
             : value;
     }
 
+    // 导入提示词
     if (Array.isArray(combinedData.prompt)) {
         settings_ACU.charCardPrompt = combinedData.prompt;
         modifiedFields.push('charCardPrompt');
     }
 
+    // 导入合并提示词
     if (combinedData.mergeSummaryPrompt) {
         settings_ACU.mergeSummaryPrompt = combinedData.mergeSummaryPrompt;
         modifiedFields.push('mergeSummaryPrompt');
     }
 
+    // 导入 AI 改表助手提示词段（须归一化后再入库，避免脏数据进 settings）
     if (Array.isArray(combinedData.templateAssistantPromptSegments)) {
         settings_ACU.templateAssistantPromptSegments =
             normalizeAssistantPromptSegmentsForImport_ACU(combinedData.templateAssistantPromptSegments);
         modifiedFields.push('templateAssistantPromptSegments');
     }
 
+    // 导入合并设置
     if (typeof combinedData.mergeSummaryPrompt !== 'undefined' ||
         typeof combinedData.autoMergeEnabled !== 'undefined') {
 
+        // 手动合并设置
         settings_ACU.mergeTargetCount = combinedData.mergeTargetCount || 1;
         settings_ACU.mergeBatchSize = combinedData.mergeBatchSize || 5;
         settings_ACU.mergeStartIndex = combinedData.mergeStartIndex || 1;
         settings_ACU.mergeEndIndex = combinedData.mergeEndIndex || null;
         modifiedFields.push('mergeTargetCount', 'mergeBatchSize', 'mergeStartIndex', 'mergeEndIndex');
 
+        // 自动合并设置：自动合并功能已停用并移除触发链，开关恒为关；阈值类字段照常导入以便往返导出。
         settings_ACU.autoMergeEnabled = false;
         settings_ACU.autoMergeThreshold = combinedData.autoMergeThreshold || 20;
         settings_ACU.autoMergeReserve = combinedData.autoMergeReserve || 0;
         modifiedFields.push('autoMergeThreshold', 'autoMergeReserve');
 
+        // 删除楼层范围设置
         settings_ACU.deleteStartFloor = combinedData.deleteStartFloor || null;
         settings_ACU.deleteEndFloor = combinedData.deleteEndFloor || null;
         modifiedFields.push('deleteStartFloor', 'deleteEndFloor');
@@ -1238,6 +1440,7 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
     try {
         saveResult = saveSettings_ACU();
     } catch (error) {
+        // 保存过程抛异常同样视为失败：回滚后抛出
         for (const field of FIELDS) {
             (settings_ACU as Record<string, unknown>)[field] = snapshot[field];
         }
@@ -1245,6 +1448,7 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
         throw new Error('合并配置保存失败，已回滚。');
     }
     if (!saveResult.saved) {
+        // 回滚全部已修改字段，避免导入失败污染 settings
         for (const field of FIELDS) {
             (settings_ACU as Record<string, unknown>)[field] = snapshot[field];
         }
@@ -1255,5 +1459,6 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
     return modifiedFields;
 }
 
+// re-export data 层基础设施（供 presentation 层通过 service 层访问，避免 presentation→data 直接依赖）
 export { getConfigStorage_ACU, persistTavernSettings_ACU } from '../../data/storage/tavern-storage';
 export { saveCurrentProfileTemplate_ACU } from '../../data/repositories/profile-repo';

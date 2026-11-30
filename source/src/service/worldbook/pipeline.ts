@@ -114,8 +114,12 @@ import {
   updateSummaryTableEntries_ACU
 } from './injection-engine';
 import { isEntryExplicitlySelected_ACU } from '../../shared/worldbook-entry-selection';
+// pipeline.ts
+// 从 05_core_tail.js 迁入
 
-export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport = false, targetLorebookOverride: string | null = null, dataOverride: Record<string, any> | null = null) {
+export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport = false, targetLorebookOverride: string | null = null, dataOverride: Record<string, any> | null = null) { // [外部导入] 添加 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
+    // 本函数全程不持锁，各步骤之间有多次宿主 I/O；期间若切了聊天/隔离标识，
+    // 后续步骤会把旧聊天的表格写进新聊天的世界书。入口固化身份，每步之前复核，不一致整体放弃。
     const refreshChatKey = String(currentChatFileIdentifier_ACU || '');
     const refreshIsolationKey = String(getCurrentIsolationKey_ACU() || '');
     const chatStillCurrent = (stage: string) => {
@@ -125,14 +129,23 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         return false;
     };
 
+    // [新增] 分别从最新的标准表和总结表数据源中拉取数据并合并
     let mergedData = null;
 
     if (dataOverride) {
+        // 填表保存后调用方已经持有本轮权威快照，不需要再从聊天历史回放。
         mergedData = JSON.parse(JSON.stringify(dataOverride));
         _set_currentJsonTableData_ACU(mergedData);
     } else if (isImport) {
+        // 外部导入时，直接使用 currentJsonTableData_ACU
         mergedData = currentJsonTableData_ACU;
     } else {
+        // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
+        // 冷入口接线：长聊天全量回放按统一预算在 frame/entry 边界让出事件循环，
+        // 并接入切聊天取消信号（CHAT_CHANGED）。
+        // 本函数全程不持任何锁（世界书更新链无互斥量，让出不会让出到半完成的临界区），
+        // 但让出窗口内可能切聊，因此 await 之后必须复检聊天身份：陈旧结果一律丢弃，
+        // 既不写内存表数据也不更新任何世界书条目（与可视化器载入的 contextKey 校验同口径）。
         await loadAllChatMessages_ACU();
         let mergedFromHistory: Record<string, any> | null = null;
         try {
@@ -150,8 +163,10 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         if (!chatStillCurrent('冷回放')) return;
         if (mergedFromHistory) {
             mergedData = mergedFromHistory;
+            // 同步内存中的全局数据，确保后续调用保持一致
             _set_currentJsonTableData_ACU(mergedFromHistory);
         } else {
+            // 如果合并失败，退回到当前内存数据避免中断
             mergedData = currentJsonTableData_ACU;
         }
     }
@@ -202,6 +217,10 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
     const hasReadableContent_ACU = !!(readableText && readableText.trim() !== '' && !readableText.includes('数据库为空。'));
     let isDatabaseEmpty = false;
     if (isImport) {
+        // [修复] 该判空放宽逻辑仅对“外部导入”生效：
+        // - 外部导入可能只选择“单独导出到世界书”的表格，此时 readableText 会故意为空；
+        // - 重要人物表 / 总结表 / 总体大纲也会被 formatJsonToReadable_ACU 排除在 readableText 之外。
+        // 只要 mergedData 里仍有非空单元格，就必须继续走世界书条目创建链路。
         isDatabaseEmpty = !hasNonEmptyCellData_ACU;
         if (!hasReadableContent_ACU && hasNonEmptyCellData_ACU) {
             logDebug_ACU('[Worldbook][Import] readableText 为空，但 mergedData 仍有有效单元格；按“数据库非空”继续创建世界书条目。');
@@ -214,9 +233,12 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         }
     }
 
+    // 注入目标只解析一次并透传给所有子步骤，避免切聊天后各步骤各自解析到新角色的书。
+    // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!chatStillCurrent('解析注入目标')) return;
 
+    // Call all the individual entry updaters
     await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, primaryLorebookName);
     if (!chatStillCurrent('人物条目')) return;
     await updateSummaryTableEntries_ACU(summaryTable, isImport, primaryLorebookName);
@@ -224,19 +246,25 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
     await updateOutlineTableEntry_ACU(outlineTable, isImport, primaryLorebookName);
     if (!chatStillCurrent('大纲条目')) return;
 
+    // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
+    // 不能再依赖 readableText 判空。
+    // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
+    // 导致本应创建的拆分世界书条目被整体跳过。
     if (hasNonEmptyCellData_ACU) {
         await updateCustomTableExports_ACU(mergedData, isImport, primaryLorebookName);
     } else {
-        await updateCustomTableExports_ACU(null, isImport, primaryLorebookName);
+        await updateCustomTableExports_ACU(null, isImport, primaryLorebookName); // 仅清理旧自定义导出条目，不创建新条目
     }
     if (!chatStillCurrent('自定义导出')) return;
 
     if (primaryLorebookName) {
         try {
             const IMPORT_PREFIX = getImportBatchPrefix_ACU();
+            // [修改] 加入隔离标识前缀
             const isoPrefix = getIsolationPrefix_ACU();
             const baseReadableComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ReadableDataTable` : 'TavernDB-ACU-ReadableDataTable';
             const READABLE_LOREBOOK_COMMENT = isoPrefix + baseReadableComment;
+            // [修复] 外部导入的包裹条目必须带外部导入前缀，避免被 deleteAllGeneratedEntries_ACU 当作“本体注入条目”清理
             const WRAPPER_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperStart` : 'TavernDB-ACU-WrapperStart');
             const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
             
@@ -262,7 +290,10 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').index
             );
 
+            // [修复] 自定义导出条目与全局条目必须共用同一套“数据库是否为空”判定。
+            // 否则会出现：全局条目已正确判空不注入，但自定义导出条目因为更早执行而提前被创建。
             if (isDatabaseEmpty) {
+                // 数据库为空：不应在世界书中固定注入任何包裹条目，顺便清理旧条目避免残留
                 const toDelete = [];
                 if (db2Entry) toDelete.push(db2Entry.uid);
 
@@ -279,9 +310,12 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     await gwDeleteLorebookEntries_ACU(primaryLorebookName, toDelete);
                     logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
                 }
-                return;
+                return; // 数据库为空时，不再继续创建或更新
             }
 
+            // [修复2026-03-29] 全局条目顺序修正：使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
+            // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
+            // 即使默认 order 值被占用，也能保证三个条目的 order 是连续的
             const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
             const wrapperStartOrder = globalWrapperBlockBase;
             const globalContentOrder = globalWrapperBlockBase + 1;
@@ -324,6 +358,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
             }
 
+            // [新增] 创建 WrapperStart 条目
             const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
             const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
             if (!wrapperStartEntry) {
@@ -359,14 +394,17 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 }
             }
 
+            // [新增] 创建或更新 MemoryStart 条目（整合总结表表头）
             const MEMORY_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart');
             const MEMORY_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd');
             const memoryStartEntry = entries.find(e => e.comment === MEMORY_START_COMMENT);
             const memoryEndEntry = entries.find(e => e.comment === MEMORY_END_COMMENT);
 
+            // 对外世界书只由可见列驱动；隐藏历史数据不能制造空壳记忆条目。
             const hasSummaryData = hasNonEmptyVisibleCell_ACU(summaryTable);
             
             if (!hasSummaryData) {
+                // [修复] 没有总结表数据时，删除已存在的 MemoryStart/MemoryEnd 条目
                 const memoryEntriesToDelete = [];
                 if (memoryStartEntry) memoryEntriesToDelete.push(memoryStartEntry.uid);
                 if (memoryEndEntry) memoryEntriesToDelete.push(memoryEndEntry.uid);
@@ -376,6 +414,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     logDebug_ACU(`Deleted ${memoryEntriesToDelete.length} MemoryStart/MemoryEnd entries because summary table is empty.`);
                 }
             } else {
+                // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
+                // 准备总结表表头内容
                 let summaryHeaderContent = '';
                 const summaryHeaders = getSheetColumnProjection_ACU(summaryTable).visibleColumns
                     .filter(column => column.sourceIndex > 0)
@@ -384,11 +424,17 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;
                 }
                 
+                // 构建 MemoryStart 条目内容
                 let memoryStartContent = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：\n\n';
                 if (summaryHeaderContent) {
                     memoryStartContent += summaryHeaderContent + '\n\n';
                 }
 
+                // =========================
+                // [总结表] 3-depth 成组对齐：
+                // - MemoryStart / 总结行条目 / MemoryEnd 只占用连续 3 个 order(深度)
+                // - 这 3 个深度不能与任何已有条目重合，且必须紧挨在一起
+                // =========================
                 const baseSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
                 const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
                 const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
@@ -398,6 +444,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 const summaryDataOrder = summaryOrderBlockBase + 1;
                 const memoryEndOrder = summaryOrderBlockBase + 2;
 
+                // 将"总结条目/小总结条目"统一挪到 summaryDataOrder（多条共用同一深度）
                 const summaryEntriesToReorder = entries.filter(e => {
                     const c = e?.comment || '';
                     return c.startsWith(SUMMARY_ENTRY_PREFIX2) || c.startsWith(SMALL_SUMMARY_PREFIX2);
@@ -410,6 +457,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 }
                 
                 if (!memoryStartEntry) {
+                    // 创建新条目
                     await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
                             comment: MEMORY_START_COMMENT,
                             content: memoryStartContent,
@@ -420,6 +468,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                             prevent_recursion: true,
                         }, summaryFixedIndexPlacement)]);
                 } else {
+                    // 更新现有条目（内容/深度）
                     const needsUpdate =
                         (memoryStartEntry.content !== memoryStartContent) ||
                         (getEntryOrderNumber_ACU(memoryStartEntry) !== memoryStartOrder) ||
@@ -439,6 +488,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     }
                 }
 
+                // [新增] 创建 MemoryEnd 条目
                 if (!memoryEndEntry) {
                     await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
                             comment: MEMORY_END_COMMENT,
@@ -466,8 +516,10 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                         }]);
                     }
                 }
-            }
+            } // end of hasSummaryData
 
+            // [新增] 创建 WrapperEnd 条目
+            // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
             const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
             const wrapperEndContent = '</最新数据与记录>';
             if (!wrapperEndEntry) {
@@ -503,6 +555,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 }
             }
         } catch(error) {
+            // not-found 属于目标世界书重命名/切换期间的瞬态形态：注入本身可跳过（下次
+            // 触发会按新解析结果重建条目），只记 warn；其余失败仍按 error 上报。
             if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {
                 logWarn_ACU('Readable lorebook entry update skipped: target lorebook not found (likely renamed or switching).', error);
             } else {
@@ -520,6 +574,7 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
     try {
         const allEntries = await gwGetLorebookEntries_ACU(primaryLorebookName);
         
+        // [修改] 根据隔离状态构建删除逻辑
         const isolationPrefix = getIsolationPrefix_ACU();
         
         const basePrefixes = [
@@ -537,14 +592,20 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
             'TavernDB-ACU-PersonsHeader'
         ];
 
+        // [修改] 使用 knownCustomEntryNames 增强删除逻辑
         const knownNames = settings_ACU.knownCustomEntryNames || [];
         
+        // 不再按「当前表的导出名」做前缀兜底：本插件生成的自定义导出条目都带 TavernDB-ACU-CustomExport 前缀
+        // （上面的基础前缀已覆盖）或是 knownNames 精确名；裸导出名前缀只会误删用户/卡作者自建的同前缀条目。
         const importPrefix = getImportStablePrefix_ACU();
 
         const uidsToDelete = allEntries
             .filter(entry => {
                 if (!entry.comment) return false;
 
+                // [严重问题修复] 外部导入生成的条目一律不参与“自动清理”
+                // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
+                // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
                 if (settings_ACU.dataIsolationEnabled) {
                     if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix)) return false;
                 } else {
@@ -552,18 +613,25 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
                 }
                 
                 if (settings_ACU.dataIsolationEnabled) {
+                    // 隔离模式：只删除匹配当前标识前缀的
                     if (!isolationPrefix) return false;
                     
+                    // 1. 基础前缀
                     if (basePrefixes.some(prefix => entry.comment.startsWith(isolationPrefix + prefix))) return true;
 
+                    // 2. 已知自定义条目 (Known List) - 必须匹配隔离前缀
                     if (knownNames.includes(entry.comment) && entry.comment.startsWith(isolationPrefix)) return true;
 
                     return false;
                 } else {
-                    if (entry.comment.startsWith('ACU-[')) return false;
+                    // 非隔离模式
+                    if (entry.comment.startsWith('ACU-[')) return false; // 避开隔离数据
                     
+                    // 1. 基础前缀
                     if (basePrefixes.some(prefix => entry.comment.startsWith(prefix))) return true;
 
+                    // 2. 已知自定义条目 (Known List) - 必须不带隔离前缀(或者说我们假设knownNames存了完整名，这里只需检查它是否不以ACU-[开头)
+                    // 其实 knownNames 可能包含带隔离前缀的（如果是切模式过来的）。我们只删非隔离的。
                     if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-[')) return true;
 
                     return false;
@@ -575,11 +643,14 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
             await gwDeleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
             logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
             
+            // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
+            // 因为我们已经把它们删了。
+            // 注意：如果是“新聊天”，我们其实是重置。
             if (settings_ACU.knownCustomEntryNames) {
                 if (settings_ACU.dataIsolationEnabled) {
                     settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n: string) => !n.startsWith(isolationPrefix));
                 } else {
-                    settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n: string) => n.startsWith('ACU-['));
+                    settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n: string) => n.startsWith('ACU-[')); // 只保留隔离的
                 }
                 saveSettings_ACU();
             }
@@ -611,7 +682,22 @@ function migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(data: Record<string, a
     return changed;
 }
 
+/**
+ * 阶段 E：可选 canonical 输入。
+ *
+ * 调用链刚完成的 authoritative post-save replay（来自 applyVisualizerPendingDataOps_ACU）
+ * 可直接作为 merged refresh 的基底，避免 mergeAllIndependentTables_ACU 内部再从聊天
+ * 完整 replay 一次（v2 模式内部调用 loadTableStateFromFramesV2_ACU）。
+ *
+ * 提供 canonicalData 时：
+ * - 仍执行 loadAllChatMessages_ACU（世界书/其他派生刷新需要最新聊天数组）；
+ * - 跳过 mergeAllIndependentTables_ACU 的整链重放，直接用调用方提供的 canonical 数据；
+ * - 规范化、自愈、排序、世界书、UI 副作用照常执行（不把去重 replay 写成跳过 refresh）。
+ *
+ * 不提供时保持原行为（冷路径全量回放），兼容全部既有调用方。
+ */
 export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: Record<string, any> | null } = {}) {
+    // 合并期间有多次 await；若切了聊天，旧聊天的合并结果不能设为当前数据，也不能写世界书。
     const refreshChatKey = String(currentChatFileIdentifier_ACU || '');
     const refreshIsolationKey = String(getCurrentIsolationKey_ACU() || '');
     const chatSwitchedSinceStart = () => String(currentChatFileIdentifier_ACU || '') !== refreshChatKey
@@ -628,6 +714,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
             nullRowCleanupPersisted: 'skipped_no_changes' as NullRowCleanupPersistStatus_ACU,
         };
     };
+      // 重新加载聊天记录（canonical 快照路径也保留：世界书派生刷新依赖最新聊天数组）
     await loadAllChatMessages_ACU();
     if (chatSwitchedSinceStart()) return staleResult();
     let removedNullRowCount = 0;
@@ -638,6 +725,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     let nullRowCleanupError: string | undefined;
     let nullRowCleanupMessageIndex: number | undefined;
       
+    // 合并数据 (使用新的独立表合并逻辑)
     let mergedData: Record<string, any> | null = null;
     try {
         if (options.canonicalData && typeof options.canonicalData === 'object') {
@@ -645,6 +733,8 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         } else {
             mergedData = await mergeAllIndependentTables_ACU();
         }
+        // 单表隔离信息在合并函数内已做逐表 try/catch，正常路径下不会整体抛错。
+        // 这里仅用于捕获非预期异常并补充诊断上下文，不吞掉异常。
         const quarantined = consumeLastMergeQuarantinedSheetKeys_ACU();
         if (quarantined.length > 0) {
             degraded = true;
@@ -656,9 +746,13 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     } catch (error) {
         degraded = true;
         logError_ACU('[数据加载] 表格合并失败，已保留可用数据并降级。', error);
+        // 不吞掉异常：吞掉会让 _set_currentJsonTableData_ACU 停留在旧状态，产生更隐蔽的不一致。
         throw error;
     }
 
+    // 当回溯找不到任何表格数据时（mergedData 为 null），
+    // 优先用"已保存指导表的物化结构（不展开 seedRows）"作为基底；
+    // 若不存在指导表，才使用"模板结构（不展开预置数据）"。
     if (!mergedData) {
         const currentIsolationKey = getCurrentIsolationKey_ACU();
         const guide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
@@ -668,18 +762,23 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
             _set_currentJsonTableData_ACU(mergedData);
         } else {
             logDebug_ACU('[回溯空数据] 无历史表格数据且无指导表：使用模板结构（不展开预置数据）。');
-            const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true });
+            const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }); // 仅结构，不携带模板预置数据行
             if (templateData) {
                 mergedData = templateData;
                 _set_currentJsonTableData_ACU(templateData);
             } else {
+                // 极端兜底：模板也解析失败，设为空对象
                 mergedData = { mate: { type: 'chatSheets', version: 1 } };
                 _set_currentJsonTableData_ACU(mergedData);
                 logWarn_ACU('[回溯空数据] 模板解析失败，currentJsonTableData_ACU 设为最小空结构。');
             }
         }
+        // UI 选择器刷新由 presentation 层调用方负责
     } else {
+        // 旧版本把自动合并状态错误地追加为无表头的业务单元格；只修复精确的
+        // 历史尾标记形态，其他行宽错误仍由后续 canonical/V2 校验拒绝。
         if (migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(mergedData)) {
+            // 先迁移状态再剥离尾标记，避免下一轮自动合并重复处理历史纪要。
             saveSettings_ACU();
             integrityFixed = true;
         }
@@ -730,12 +829,15 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         }
 
         if (chatSwitchedSinceStart()) return staleResult();
+        // [修复] 强制稳定顺序（用户手动顺序优先，否则模板顺序）
         const stableKeys = getSortedSheetKeys_ACU(mergedData);
         mergedData = reorderDataBySheetKeys_ACU(mergedData, stableKeys);
         _set_currentJsonTableData_ACU(mergedData);
         logDebug_ACU('Updated currentJsonTableData_ACU with independently merged data.');
+        // UI 选择器刷新由 presentation 层调用方负责
     }
           
+    // 更新世界书
     try {
         await updateReadableLorebookEntry_ACU(true, false, null, mergedData);
         logDebug_ACU('Updated worldbook entries with merged data.');
@@ -744,6 +846,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         logWarn_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
     }
 
+    // 返回结果，UI 通知由 presentation 层调用方负责
     return {
         mergedData,
         integrityFixed,
@@ -771,7 +874,7 @@ export   async function loadAllChatMessages_ACU() {
         include_swipes: false,
       });
       if (messagesFromApi && messagesFromApi.length > 0) {
-        _set_allChatMessages_ACU(messagesFromApi.map((msg, idx) => ({ ...msg, id: idx })));
+        _set_allChatMessages_ACU(messagesFromApi.map((msg, idx) => ({ ...msg, id: idx }))); // Add simple index for now
         logDebug_ACU(`ACU Loaded ${allChatMessages_ACU.length} messages for: ${currentChatFileIdentifier_ACU}.`);
       } else {
         _set_allChatMessages_ACU([]);
@@ -825,6 +928,7 @@ export interface StrictLorebookReadOptions_ACU {
   validationPolicy: LorebookValidationPolicy_ACU;
   runId: string;
   context?: StrictLorebookReadContext_ACU;
+  /** table candidate read 的 not-found 处理：fail 阻断读取；isolate_stale 只隔离该候选书。 */
   notFoundPolicy?: 'fail' | 'isolate_stale';
 }
 
@@ -913,6 +1017,7 @@ function getStrictLorebookContextStatus_ACU(context: StrictLorebookReadContext_A
 
 function classifyStrictLorebookReadError_ACU(error: any): StrictLorebookReadErrorCategory_ACU {
   const category = classifyLorebookReadError_ACU(error);
+  // abort/scope_changed 已由 context 状态机处理；此处只关心书级分类。
   if (category === 'lorebook_not_found') return 'lorebook_not_found';
   if (category === 'api_unavailable') return 'api_unavailable';
   return 'unknown';
@@ -980,6 +1085,7 @@ export async function getLorebookEntriesStrict_ACU(bookNames: string[] = [], opt
       requestedBookNames = [...new Set(resolvedNames.map(item => item.resolved).filter((name): name is string => !!name))];
       if (baseResult.invalidBookNames.length > 0) {
         if (options.notFoundPolicy === 'isolate_stale') {
+          // 候选作用域：catalog 阶段不在列表的书直接隔离（记入 stale），继续读取其余候选。
           baseResult.staleBookNames.push(...baseResult.invalidBookNames);
           baseResult.invalidBookNames = [];
         } else {
@@ -1000,6 +1106,7 @@ export async function getLorebookEntriesStrict_ACU(bookNames: string[] = [], opt
   if (finalStatus === 'scope_changed' || reads.some(read => read.status === 'scope_changed')) {
     return { ...baseResult, status: 'scope_changed' };
   }
+  // 候选作用域读取：not-found 处理由显式 policy 决定，不再硬编码为 enumerate_all 特例。
   const canIsolateStaleTableIndexBook = options.notFoundPolicy === 'isolate_stale';
   for (const read of reads) {
     if (read.status === 'success') {
@@ -1019,6 +1126,11 @@ export async function getLorebookEntriesStrict_ACU(bookNames: string[] = [], opt
 }
 
 
+/**
+ * options.failedBooks：读取失败（不在可用列表、宿主读取异常、裸环境未取到该书）的书名会加入此集合。
+ * 这些书在返回值里同样是空数组；调用方据此区分「读不到」与「书里确实没条目」，
+ * 不要把读取失败当成条目已删除去清理勾选。
+ */
 export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], options: { failedBooks?: Set<string> } = {}) {
       const uniqueNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).map((name: string) => String(name || '').trim()).filter(Boolean))];
       let readTargets = uniqueNames.map(requestedName => ({ requestedName, hostName: requestedName }));
@@ -1026,6 +1138,8 @@ export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], 
       const canUseTavernHelper = isWorldbookApiAvailable_ACU();
       let fallbackBooks = null;
 
+      // [防御] 预先验证世界书是否真实存在，过滤掉不存在的名称
+      // 防止 SillyTavern API 返回残留/缓存的不存在世界书名称导致报错
       try {
           const availableBooks = await listLorebooks_ACU();
           const availableBookNames = normalizeWorldbookListNames_ACU(availableBooks);
@@ -1038,15 +1152,18 @@ export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], 
                       reason: 'not_in_available_list',
                       bookName: target.requestedName,
                   });
-                  entriesMap[target.requestedName] = [];
+                  entriesMap[target.requestedName] = []; // 为不存在的书返回空数组，保持接口一致
                   options.failedBooks?.add(target.requestedName);
                   return [];
               });
           }
       } catch (_e) {
+          // listLorebooks_ACU 失败时降级为不过滤，让下方原有的 try-catch 兜底
       }
 
       if (!canUseTavernHelper) {
+          // 无酒馆助手时不能再用 gwGetWorldBooks_ACU()：它返回 string[] 名称列表（TT 裸环境
+          // 甚至恒为 []），而下方按 {name, entries} 消费。改为经原生 loadWorldInfo 取真实条目。
           fallbackBooks = await gwGetWorldBooksWithEntriesViaNative_ACU(readTargets.map(target => target.hostName));
       }
 
@@ -1064,6 +1181,7 @@ export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], 
                   if (!matchedBook) options.failedBooks?.add(requestedName);
                   entries = normalizeLorebookEntriesForRead_ACU((matchedBook as any)?.entries, hostName);
               }
+              // 返回键保留调用方请求名称以兼容现有接口；条目 book 使用真实宿主名称。
               entriesMap[requestedName] = Array.isArray(entries) ? entries.map((entry: any) => ({ ...entry, book: hostName })) : [];
           } catch {
               logWarn_ACU('[Worldbook] 获取世界书条目失败，忽略该书并继续。', {
@@ -1228,6 +1346,7 @@ export   async function collectCombinedWorldbookEntriesByStrategy_ACU(options: a
         ? providedEntriesMap
         : null;
       if (!entriesMap && options?.readContext) {
+        // 请求级上下文：只读取候选作用域内的书，物理读取由 context 去重与限流。
         const targets = await resolveLorebookReadTargets_ACU(options.readContext, bookNames);
         entriesMap = {};
         await Promise.all(targets.map(async (target) => {
@@ -1304,17 +1423,20 @@ export   async function collectCombinedWorldbookEntriesByStrategy_ACU(options: a
       baseScanText = baseScanText.toLowerCase();
 
       const isActivePrimary = options?.primarySource === 'active';
+      // 统一归一化判定 constant，避免严格比较与归一化比较不一致导致条目双向排除后静默丢弃
       const isConstantEntry = (entry: any) => String(entry?.type || '').trim().toLowerCase() === 'constant';
       const constantEntries = userEnabledEntries.filter(
         entry => {
           if (!isConstantEntry(entry)) return false;
           if (!isActivePrimary) return true;
+          // 正文接收：全部挂载的蓝灯（非 skill 常驻）照发；skill 化蓝灯需正文放行（agent greenlight/勾选）才发
           return !hasUsableWorldbookSkillMeta_ACU(entry.comment) || forcedEntrySet.has(entry);
         },
       );
       let keywordEntries = userEnabledEntries.filter(entry => {
         if (constantEntries.includes(entry)) return false;
         if (forcedEntrySet.has(entry)) return false;
+        // 正文接收：绿灯按关键词匹配；skill 化条目未被正文放行（非 greenlight/勾选强制）不参与关键词触发
         if (isActivePrimary && hasUsableWorldbookSkillMeta_ACU(entry.comment) && !forcedEntrySet.has(entry)) return false;
         return true;
       });
@@ -1332,6 +1454,7 @@ export   async function collectCombinedWorldbookEntriesByStrategy_ACU(options: a
 
       const triggeredEntries = new Set([...constantEntries, ...userEnabledEntries.filter(entry => forcedEntrySet.has(entry))]);
 
+      // 大负载时尝试 Worker 加速（Aho-Corasick），失败回退主线程
       const useWorker = shouldUseWorkerForWorldbook(userEnabledEntries.length, baseScanText.length, allChatMessages_ACU.length);
       if (useWorker) {
         try {
@@ -1419,6 +1542,7 @@ export   async function collectCombinedWorldbookEntriesByStrategy_ACU(options: a
           }
 
           keywordEntries = remainingKeywordEntries;
+          // 大负载让出事件循环，避免阻塞 UI
           if (keywordEntries.length > 500 && recursionDepth % 2 === 0) {
             await new Promise<void>(r => setTimeout(r, 0));
           }
@@ -1480,6 +1604,7 @@ export   async function buildCombinedWorldbookContentByStrategy_ACU(options: any
 
 export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride = '', options: any = {}) {
     logDebug_ACU('Starting to get combined worldbook content with advanced logic...');
+    // 默认读当前角色的填表配置；决策召回传自己那份（来源与勾选的结构相同）
     const worldbookConfig = options?.worldbookConfig ?? getCurrentWorldbookConfig_ACU();
     const excludeImportTaggedEntries = options?.excludeImportTaggedEntries === true;
     const includeGeneratedEntries = options?.includeGeneratedEntries === true;
@@ -1499,6 +1624,8 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
         if (worldbookConfig.source === 'manual') {
             bookNames = worldbookConfig.manualSelection || [];
         } else if (worldbookConfig.source === 'active') {
+            // 数据库集成：正文接收来源——激活全局书 + 角色卡绑定书 + agent 绿灯放行的书
+            // （agent 接管开启时正文会注入绿灯条目，填表应同步纳入）
             try {
                 bookNames = await getActiveWorldbookNamesForFill_ACU();
             } catch {
@@ -1514,7 +1641,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
             for (const gb of greenlightBooks) {
                 if (gb && !bookNames.includes(gb)) bookNames.push(gb);
             }
-        } else {
+        } else { // 'character' mode
             try {
                 const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
                 if (charLorebooks.primary) bookNames.push(charLorebooks.primary);
@@ -1551,6 +1678,8 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                 const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
                 if (isAgentGreenlight) return true;
                 if (!includeGeneratedEntries) {
+                    // 隔离模式下生成条目带 ACU-[code]- 前缀：先剥前缀再判定（与 $9 同口径）。
+                    // 其他隔离环境（前缀不是本环境）的条目一律不进填表上下文，否则多套数据共用一本书时互相串扰。
                     const isolationMatch = /^ACU-\[[^\]]+\]-/.exec(comment);
                     if (isolationMatch && isolationMatch[0] !== currentIsolationPrefix) return false;
                     const normalized = isolationMatch ? comment.slice(isolationMatch[0].length) : comment;
@@ -1567,12 +1696,16 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                 if (isAgentGreenlight) return true;
                 const list = enabledEntriesMap?.[entry.bookName];
                 if (isActiveSource) {
+                    // 正文接收：默认发送全部挂载的蓝灯（isSelected 不过滤，蓝灯常驻由 collect 层决定）；
+                    // 绿灯按关键词匹配，skill 化条目仅当 agent 正放行（greenlight/勾选强制）时才参与
                     return true;
                 }
                 if (worldbookConfig?.source === 'character') {
+                    // 跟随角色卡：默认全选——只有显式勾选（列表非空）才按勾选过滤
                     if (Array.isArray(list) && list.length > 0) return list.includes(entry.uid);
                     return true;
                 }
+                // manual：未勾选不发
                 if (!hasAnySelection) return true;
                 if (typeof list === 'undefined') return true;
                 if (!Array.isArray(list)) return true;
@@ -1581,6 +1714,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
             forceIncludeEntry: (entry: any) => {
                 const key = `${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`;
                 if (agentGreenlightKeySet.has(key)) return true;
+                // 正文接收：用户显式勾选的条目作为「额外附加」强制发送（不依赖关键词命中）
                 if (isActiveSource) {
                     const list = enabledEntriesMap?.[entry.bookName];
                     if (Array.isArray(list) && list.length > 0 && list.includes(entry.uid)) return true;
@@ -1596,6 +1730,6 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
 
     } catch (error) {
         logError_ACU(`[ACU] An error occurred while processing worldbook logic:`, error);
-        return '';
+        return ''; // Return empty string on error to prevent breaking the generation.
     }
   }

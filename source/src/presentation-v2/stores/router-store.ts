@@ -1,3 +1,12 @@
+/**
+ * router-store — 一级页路由
+ *
+ * 设计要点：
+ * - 不引 vue-router；activePageId 直接驱动主区 <component :is>
+ * - sidebar 数据驱动：`visiblePages` 按可见性过滤注册表
+ * - activePageId 持久化到 acu_v2_ui_state.router；关闭后再开保留页面
+ *   抽屉 / 滚动是页面内部状态，不在路由层处理（关闭/重开不持久化）
+ */
 import { defineStore } from 'pinia';
 import {
   ACU_V2_BASIC_PAGE_ID,
@@ -32,6 +41,7 @@ interface PersistedRouter {
 
 interface RouterState {
   activePageId: string;
+  /** D7 / 4.1 中"默认隐藏 / 受控开启"feature gate 的开关表。 */
   featureGates: Record<string, boolean>;
 }
 
@@ -61,6 +71,8 @@ function readInitialActiveId(featureGates: Record<string, boolean>): string {
   const persisted = readSection<PersistedRouter>(SECTION_KEY);
   if (persisted && isKnownPage(persisted.activePageId)) {
     const activePageId = normalizePageId(persisted.activePageId) || persisted.activePageId;
+    // 重载后先留出可操作入口，避免重型续写页因历史数据异常反复卡住面板。
+    // 只影响新 store 初始化；本次会话内仍允许主动进入并保留当前页。
     if (activePageId === 'continuation') return defaultVisiblePageId();
     const page = ACU_V2_PAGE_REGISTRY.find(p => p.id === activePageId);
     const initialState: RouterState = {
@@ -122,6 +134,8 @@ export const useRouterStore = defineStore('acu-v2-router', {
       if (!normalizedId) return;
       const target = ACU_V2_PAGE_REGISTRY.find(p => p.id === normalizedId);
       if (!target) return;
+      // 切到当前不可见的页（如功能 gate 关闭后又试图回到对应页）
+      // 时拒绝切换，让 sidebar 保持一致状态
       if (!isPageVisible(target, this)) return;
       this.activePageId = normalizedId;
       this.persist();
@@ -137,10 +151,15 @@ export const useRouterStore = defineStore('acu-v2-router', {
       this.featureGates = { ...this.featureGates, [key]: on };
       this.ensureActiveVisible();
     },
+    /**
+     * 按设置权威源整体刷新功能页入口。导入设置、恢复默认、切聊天、重新打开界面等
+     * 非仪表盘途径改了开关后调用，入口隐藏时一并收回当前页。
+     */
     syncFeatureGatesFromSettings(): void {
       this.featureGates = { ...this.featureGates, ...readInitialFeatureGates() };
       this.ensureActiveVisible();
     },
+    /** 当前页变成不可见时回退到默认页。 */
     ensureActiveVisible(): void {
       const current = this.activePage;
       if (current && isPageVisible(current, this)) return;

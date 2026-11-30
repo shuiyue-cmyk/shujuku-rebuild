@@ -9,10 +9,18 @@ function normalizeScopePart_ACU(value: unknown, fallback: string): string {
     return normalized || fallback;
 }
 
+/**
+ * Vector-index persistence identity is independent from the chat tag slot key.
+ * Empty runtime isolation is the canonical default vector scope.
+ */
 export function normalizeSummaryVectorIsolationKey_ACU(value: unknown): string {
     return normalizeScopePart_ACU(value, 'default');
 }
 
+/**
+ * 把向量 scope 的 isolation token 映射回聊天 IsolatedData 槽键。
+ * 空运行时隔离的 scope token 是 default，槽键仍是 ''；两者规范化后相同则用运行时槽键。
+ */
 export function toChatIsolationSlotKey_ACU(scopeIsolationKey: unknown, runtimeIsolationKey: unknown): string {
     const scopeKey = String(scopeIsolationKey ?? '');
     const runtimeKey = String(runtimeIsolationKey ?? '');

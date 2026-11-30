@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * usePlotWorldbookConfig — 手动世界书多选配置
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createSettings() {

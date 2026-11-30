@@ -16,6 +16,11 @@ function purgeExpiredRequests_ACU(now = Date.now()): void {
   }
 }
 
+/**
+ * Keeps host-event provenance separate from the legacy loop's mutable counter.
+ * A host generation can be claimed only after one explicit internal request was
+ * observed entering the main-API transport and then bound to one start sequence.
+ */
 export function beginContinuationInternalAiRequest_ACU(identity: ContinuationInternalAiRequestIdentity_ACU): void {
   purgeExpiredRequests_ACU();
   if (requestsById_ACU.has(identity.requestId)) {
@@ -24,6 +29,10 @@ export function beginContinuationInternalAiRequest_ACU(identity: ContinuationInt
   requestsById_ACU.set(identity.requestId, { identity, mainApiInvocationActive: false, generationSeq: null, expiresAt: Date.now() + INTERNAL_REQUEST_TTL_MS_ACU });
 }
 
+/**
+ * Opens a synchronous attribution window around the direct generateRaw call.
+ * A later arbitrary GENERATION_STARTED is not eligible for attribution.
+ */
 export function beginContinuationInternalAiMainApiInvocation_ACU(requestId: string): void {
   const record = requestsById_ACU.get(requestId);
   if (!record) return;
@@ -36,6 +45,7 @@ export function endContinuationInternalAiMainApiInvocation_ACU(requestId: string
   if (record) record.mainApiInvocationActive = false;
 }
 
+/** A result without a synchronously attributed host lifecycle is not retained for late-event guessing. */
 export function settleContinuationInternalAiRequest_ACU(requestId: string): void {
   const record = requestsById_ACU.get(requestId);
   if (!record) return;
@@ -46,6 +56,8 @@ export function settleContinuationInternalAiRequest_ACU(requestId: string): void
 export function bindContinuationInternalAiGenerationStarted_ACU(generationSeq: number): ContinuationInternalAiRequestIdentity_ACU | null {
   purgeExpiredRequests_ACU();
   const candidates = [...requestsById_ACU.values()].filter(record => record.mainApiInvocationActive && record.generationSeq === null);
+  // The host omits request IDs. Only a synchronous invocation boundary may bind
+  // an event; nested calls remain ambiguous and are intentionally unclaimed.
   if (candidates.length !== 1) return null;
   const record = candidates[0];
   record.generationSeq = generationSeq;

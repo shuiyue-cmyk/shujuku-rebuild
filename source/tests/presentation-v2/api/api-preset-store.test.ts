@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * API preset store — 阶段 1 API 预设语义
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createSettings() {
@@ -67,18 +71,21 @@ describe('useApiPresetStore', () => {
       return settings;
     };
 
+    // 仅接口协议不同（alpha 归一后为 openai_compat）：不得匹配。
     const diffFormat = base();
     diffFormat.apiConfig = { url: 'https://alpha.test', apiKey: 'ka', model: 'ma', useMainApi: false, max_tokens: 1000, temperature: 0.7, customApiFormat: 'claude_messages' };
     const { store: storeFormat } = await importStore(diffFormat);
     storeFormat.refreshFromSettings();
     expect(storeFormat.activePresetName).toBe('');
 
+    // 仅提示词后处理不同（alpha 归一后为 strict，当前显式未选择）：不得匹配。
     const diffPost = base();
     diffPost.apiConfig = { url: 'https://alpha.test', apiKey: 'ka', model: 'ma', useMainApi: false, max_tokens: 1000, temperature: 0.7, promptPostProcessing: '' };
     const { store: storePost } = await importStore(diffPost);
     storePost.refreshFromSettings();
     expect(storePost.activePresetName).toBe('');
 
+    // 负向控制的反面：两键一致时仍能匹配（归一化后 openai_compat + strict）。
     const sameKeys = base();
     sameKeys.apiConfig = { url: 'https://alpha.test', apiKey: 'ka', model: 'ma', useMainApi: false, max_tokens: 1000, temperature: 0.7, customApiFormat: 'openai_compat', promptPostProcessing: 'strict' };
     const { store: storeSame } = await importStore(sameKeys);
@@ -280,6 +287,7 @@ describe('useApiPresetStore', () => {
     const pending = store.loadModelsForConfig({ url: 'https://alpha.test', apiKey: 'ka' });
     expect(store.modelLoadStatus).toBe('loading');
 
+    // 切预设 / 新建 / 放弃修改 → 组件层调 resetModelListState
     store.resetModelListState();
     expect(store.modelLoadStatus).toBe('idle');
 

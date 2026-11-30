@@ -1,3 +1,7 @@
+/**
+ * tests/data/gateways/vector-embedding-gateway.test.ts
+ * embedding 错误结构化分类验收
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createEmbeddings_ACU,
@@ -103,6 +107,8 @@ describe('createEmbeddings_ACU 错误结构化分类（T3）', () => {
     }
   });
 
+  // P4：retryable 类失败在网关内自动快速重试一次（尊重 Retry-After，上限 5s），
+  // 重试等待用假定时器推进，避免测试真实阻塞。
   async function expectWithRetryTimers(promise: Promise<unknown>, matcher: Record<string, unknown>): Promise<void> {
     const assertion = expect(promise).rejects.toMatchObject(matcher);
     await vi.runAllTimersAsync();
@@ -179,6 +185,7 @@ describe('createEmbeddings_ACU 错误结构化分类（T3）', () => {
     }
   });
 
+  // ── 跨源（CORS）失败归类：既有分类点（网络失败 catch）上的文案细分 ──
 
   it('跨源被拒（TypeError: Failed to fetch）→ 归类为 CORS 并给出可行动提示，kind 仍为 retryable', async () => {
     vi.useFakeTimers();
@@ -201,7 +208,9 @@ describe('createEmbeddings_ACU 错误结构化分类（T3）', () => {
       expect(message).toContain('API 提供商未允许跨源访问（CORS）');
       expect(message).toContain('Access-Control-Allow-Origin');
       expect(message).toContain('中转地址');
+      // 原始错误文本必须保留，否则真断网/DNS 故障无从排查。
       expect(message).toContain('Failed to fetch');
+      // CORS 归类文案追加自动重试一次与手动恢复指引（网关内有限重试决策不变）。
       expect(message).toContain('自动快速重试一次');
       expect(message).toContain('立即重建');
     } finally {
@@ -301,6 +310,7 @@ describe('createEmbeddings_ACU 错误结构化分类（T3）', () => {
       await assertion;
       await expect(promise.catch((error) => error.message)).resolves.toContain('超时');
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      // 超时文案带处置指引（网关内自动快速重试一次，持续超时转手动排查）。
       await expect(promise.catch((error) => error.message)).resolves.toContain('自动快速重试一次');
     } finally {
       vi.useRealTimers();
@@ -363,6 +373,7 @@ describe('createEmbeddings_ACU 错误结构化分类（T3）', () => {
   it('响应头到达后响应体停滞 → 看门狗仍中断并归类 retryable（两次尝试都停滞）', async () => {
     vi.useFakeTimers();
     try {
+      // 上游只回响应头、正文永不结束：fetch 已 resolve，看门狗若只包 fetch 就永远不响。
       const fetchMock = vi.fn((_url: unknown, init: any) => Promise.resolve({
         ok: true, status: 200, statusText: 'OK', headers: new Headers(),
         text: () => new Promise<string>((_resolve, reject) => {

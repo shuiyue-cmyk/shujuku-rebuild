@@ -1,3 +1,11 @@
+/**
+ * 默认提示词谱系回归：每一份历史版本的默认提示词组（V17–V26，含 9.1 正式版发布时的 V20）
+ * 经当前迁移链后都必须与当前默认组逐段一致，用户改写段与追加段原样保留。
+ *
+ * fixture 维护约定：改写任何默认段正文前，先把改写前的默认组追加进
+ * fixtures/continuation-prompt-history.json（可复用其 texts 去重结构），并把旧正文的哈希与长度
+ * 登记到 AGENT_PROMPT_DEFAULT_LINEAGE_ACU；否则本文件会在对应版本上失败。
+ */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -47,6 +55,8 @@ function historicalSettings_ACU(label: string): any {
   settings.outlinePrompt = materialize_ACU(entry.outlinePrompt);
   const agentPrompts: Record<string, ContinuationPromptSegment_ACU[]> = {};
   for (const [role, refs] of Object.entries(entry.agentPrompts)) agentPrompts[role] = materialize_ACU(refs);
+  // finalReviewer 在 V23 才出现；更早的信封由校验层补默认，这里预先补齐以便逐段比对。
+  // 与存储层缺键补齐同口径：V39 之前的信封补 V38 冻结默认，再由迁移链统一升级。
   if (!agentPrompts.finalReviewer) agentPrompts.finalReviewer = buildV38ContinuationAgentPrompts_ACU().finalReviewer;
   if (!agentPrompts.requirementsMaintainer) agentPrompts.requirementsMaintainer = buildV38ContinuationAgentPrompts_ACU().requirementsMaintainer;
   settings.agentPrompts = agentPrompts;
@@ -54,6 +64,7 @@ function historicalSettings_ACU(label: string): any {
 }
 
 const REQUIRED_PLACEHOLDERS_ACU: Record<string, string[]> = {
+  // V39 起主 Agent 按需 read 年代学账本，不再在正文里写占位符本体（主 Agent 渲染不填它，旧版写了也只会被替换成空串）。
   main: ['$HISTORY_ANCHOR', '$STORY_OVERVIEW', '$STORY_TAIL', '$STORY_CATALOG'],
   arcArchitect: ['$AGENT_TASK', '$AGENT_READ_MATERIALS', '$STORY_OVERVIEW', '$STORY_TAIL', '$STORY_ARC', '$USER_REQUIREMENTS', '$OUTLINE_WINDOW', '$AGENT_WRITE_SCOPE'],
   maintainer: ['$AGENT_TASK', '$AGENT_READ_MATERIALS', '$HISTORY_UNSETTLED', '$HOOKS_LEDGER', '$INFO_GAP', '$CHRONOLOGY', '$USER_REQUIREMENTS'],
@@ -128,6 +139,7 @@ describe('默认提示词谱系迁移', () => {
     const previous = settings.agentPrompts as ReturnType<typeof buildV33ContinuationAgentPrompts_ACU>;
     const defaults = buildDefaultContinuationAgentPrompts_ACU();
     const taskIndex = previous.arcArchitect.findIndex(segment => segment.content.includes('$AGENT_TASK'));
+    // 复现旧迁移的产物：容量段消失、pinned 任务槽位被写成容量契约正文。
     settings.agentPrompts.arcArchitect = previous.arcArchitect
       .filter(segment => segment.content !== V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU)
       .map(segment => (segment.content === previous.arcArchitect[taskIndex].content ? { ...segment, content: V25_ARC_ARCHITECT_VOLUME_CAPACITY_CONTRACT_ACU } : segment));
@@ -155,7 +167,11 @@ describe('默认提示词谱系迁移', () => {
     settings.promptForceDefaultVersion = CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V30_ACU;
     const defaults = buildDefaultContinuationAgentPrompts_ACU();
     const v38 = buildV38ContinuationAgentPrompts_ACU();
+    // 谱系回代必须以冻结的 V35 编排系统段为底：V36 起当前默认 system 段尾部多了
+    // 「同回复并发」追加协议，不再是 737 字的历史基准（T5 教训：历史文本用冻结构建实测）。
     const v35Sys = buildV35ContinuationAgentPrompts_ACU().instructionComposer.find(segment => segment.role === 'system')!.content;
+    // V30 文案与 V35 默认仅一词之差；回代即真实 V30 文本（已用 hashAgentPromptContent_ACU
+    // 对 HEAD blob 逐字核实：len=737 hash=64dc636c，模板拼接部分未动）。
     const v30System = v35Sys.split('用户累计要求与活跃约束').join('用户初始要求与活跃约束');
     expect(v30System.length).toBe(737);
     expect(hashAgentPromptContent_ACU(v30System)).toBe('64dc636c');
@@ -169,6 +185,7 @@ describe('默认提示词谱系迁移', () => {
     expect(loaded.agentPrompts.instructionComposer).toEqual(defaults.instructionComposer);
   });
 
+  // 谱系表服务 V38 之前的逐段迁移，槽位对应 V38 冻结默认组（V39 按整组替换，不走谱系）。
   it('谱系表条目都指向 V38 冻结默认组里存在的槽位，且不与其正文重合', () => {
     const defaults = buildV38ContinuationAgentPrompts_ACU();
     for (const [role, entries] of Object.entries(AGENT_PROMPT_DEFAULT_LINEAGE_ACU) as [keyof typeof defaults, typeof AGENT_PROMPT_DEFAULT_LINEAGE_ACU.main][]) {

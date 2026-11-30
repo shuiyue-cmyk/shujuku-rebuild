@@ -1,4 +1,13 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ *
+ * UbStats 数据卡片：
+ * - 宽项（wide）在多列时占两格，用来让奇数项的网格整行排满（交火索引状态 11 项 = 10 + 1 宽 = 12 格，2/3/4 列都无空格）；
+ *   单列时必须退回占一格，否则会凭空多出一条隐式列，后面的项被塞进去。
+ * - 网格空位不再露出分隔线底色（旧实现靠 gap + 线色背景画分隔线，空位就成了一块灰）。
+ *
+ * jsdom 不做布局：列数由打桩的 getComputedStyle 提供，ResizeObserver 由测试手动触发。
+ */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';

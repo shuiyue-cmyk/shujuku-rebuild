@@ -16,6 +16,7 @@ import {
 } from '../../src/shared/host-input';
 
 describe('host input helpers', () => {
+  // length:1 模拟 jQuery 命中集；真实 jQuery 空集是 length:0 且方法为 no-op（V17 二轮审查 B1 教训）。
   const textarea = { val: vi.fn(), trigger: vi.fn(), length: 1 };
   const sendButton = { click: vi.fn(), length: 1 };
 
@@ -24,6 +25,8 @@ describe('host input helpers', () => {
     h.jquery.mockImplementation((selector: string) => selector === '#send_textarea' ? textarea : sendButton);
   });
 
+  // 注意本用例的 textarea 没有 [0] 元素，走的是「拿不到原生元素 → 回落 jQuery trigger」
+  // 分支；原生派发路径由下面那条用例单独覆盖。
   it('读取、写入宿主发送框；无可用原生元素时回落到 jQuery trigger', () => {
     textarea.val.mockReturnValue('原始输入');
 
@@ -34,6 +37,17 @@ describe('host input helpers', () => {
     expect(textarea.trigger).toHaveBeenCalledWith('input');
   });
 
+  /**
+   * 写入后必须派发**原生** input 事件，不能只靠 jQuery 的 trigger。
+   *
+   * 宿主（SillyTavern / TT）的发送框自适应高度与输入暂存是用
+   * `addEventListener('input')` 监听的；而 jQuery 的 `trigger('input')` 只会调用
+   * jQuery 自己的处理器，原生监听器收不到事件。后果：剧情推进伪装清空发送框后，
+   * 宿主认为高度未变 → 窄屏输入框上移、点击区域错位。
+   *
+   * 原生事件 bubbles，jQuery 处理器同样会收到，因此这不替代 jQuery 触发；
+   * 只有拿不到原生元素时才回落到 trigger。
+   */
   it('写入发送框后派发原生 input 事件，宿主原生监听器必须收到', () => {
     const listeners = new Map<string, Array<(e: Event) => void>>();
     const element = {
@@ -76,6 +90,7 @@ describe('host input helpers', () => {
     const emptyButton = { click: vi.fn(), length: 0 };
     h.jquery.mockImplementation((selector: string) => selector === '#send_textarea' ? emptyTextarea : emptyButton);
 
+    // jQuery 空集上 val/click 依然存在且为 no-op——必须靠 length 判定识破，否则假成功。
     expect(setSendTextareaValue_ACU('消息')).toBe(false);
     expect(emptyTextarea.val).not.toHaveBeenCalled();
     expect(emptyTextarea.trigger).not.toHaveBeenCalled();
@@ -101,6 +116,7 @@ describe('host input helpers', () => {
     expect(regenerateButton.trigger).toHaveBeenCalledWith('click');
     expect(generate).not.toHaveBeenCalled();
 
+    // 空集（length:0）上的 trigger 是 no-op：必须识破并走宿主 Generate 回落。
     const emptyButton = { trigger: vi.fn(), length: 0 };
     h.jquery.mockImplementation((selector: string) => selector === '#option_regenerate' ? emptyButton : sendButton);
     expect(clickRegenerateButton_ACU()).toBe(true);

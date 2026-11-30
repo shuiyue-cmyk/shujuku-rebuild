@@ -1,3 +1,12 @@
+/**
+ * mount — 把 Vue + Pinia 应用挂载到 host document 的 #acu-app-v2 容器（D15 / D15.1 / D16）
+ *
+ * 设计要点：
+ * - 容器物理隔离于旧 popup（id=acu-app-v2，不复用 #popup）
+ * - 容器、所有 SFC <style>、未来主题节点都注入同一个 host document
+ * - 应用生命周期：首次打开惰性创建 + mount，后续打开/关闭只切换 display；
+ *   根 Vue app 与 Pinia 保留，当前页面组件在重开时由 MainArea key remount。
+ */
 import { effectScope, onScopeDispose, watch, type App as VueApp, type EffectScope } from 'vue';
 import { createPinia, type Pinia } from 'pinia';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
@@ -28,6 +37,7 @@ interface MountedState {
   vueApp: VueApp;
   pinia: Pinia;
   root: HTMLElement;
+  /** 主题跟随（界面风格 / 颜色模式 / 系统明暗）的监听，销毁时一并停掉。 */
   themeScope: EffectScope;
 }
 
@@ -52,11 +62,14 @@ function createAcuRenderErrorHandler(): (err: unknown, instance: unknown, info: 
   };
 }
 
+/** 创建根 Vue app 并挂到 root。 */
 function mountRootApp(root: HTMLElement, pinia: Pinia, doc: Document): VueApp {
   const vueApp = createHostDocumentApp(App, {
     onClose: () => closeAcuV2App(),
   }, doc);
   vueApp.use(pinia);
+  // 渲染异常证据链：Vue 默认只把 setup/render 抛错打到 console，用户侧是主区空白
+  // 且运行日志零记录（偶发时无从查起）。收进 log-buffer（含 Debug 导出）以便下次可查。
   vueApp.config.errorHandler = createAcuRenderErrorHandler();
   vueApp.mount(root);
   root.removeAttribute('v-cloak');
@@ -87,6 +100,8 @@ function ensureMounted(): MountedState {
   }
   root.setAttribute('data-acu-host-source', source);
   root.setAttribute('data-acu-host-width', String(hostWidth));
+  // TT Layout ABI：主挂载 root 声明为全屏交互窗口（ExtensionDEV §5 硬 ABI）。
+  // 仅移动端 TauriTavern 的 classifier/firewall/IME 路由会消费该属性；桌面/原版 ST 惰性无影响。
   applyTtMobileSurface_ACU(root, TT_MOBILE_SURFACE_ACU.FullscreenWindow);
   if (hostWidth > 0 && hostWidth <= 240) {
     logDebug_ACU(`[ACU-V2] narrow host detected: source=${source}, width=${hostWidth}px`);
@@ -94,6 +109,8 @@ function ensureMounted(): MountedState {
 
   const pinia = createPinia();
   root.textContent = '';
+  // 主题与外观：先应用一次，避免首帧缺少 root token；订阅后续变更。
+  // 生效配色由界面风格决定（Claude 风格自带配色并按颜色模式 / 系统明暗切换）。
   const appearanceStore = useAppearanceStore(pinia);
   appearanceStore.setSystemPrefersDark(systemPrefersDark_ACU(hostWindow));
   const themeScope = effectScope(true);
@@ -115,6 +132,7 @@ function ensureMounted(): MountedState {
   return state;
 }
 
+/** 打开新 UI：首次调用执行 mount，后续只切 display + 标记 isOpen。 */
 export async function openAcuV2App(): Promise<void> {
   const wasMounted = state !== null;
   const s = ensureMounted();
@@ -127,14 +145,22 @@ export async function openAcuV2App(): Promise<void> {
   if (wasMounted && !wasOpen) store.requestOpenRefresh();
 }
 
+/** Bridge 层在 Vue 组件外访问现有 Pinia；不会主动创建应用。 */
 export function getAcuV2PiniaForBridge(): Pinia | null {
   return state?.pinia ?? null;
 }
 
+/** 仅供测试使用：读取已挂载的 Vue app（断言 errorHandler 接线）。 */
 export function __getAcuV2AppForTests(): VueApp | null {
   return state?.vueApp ?? null;
 }
 
+/**
+ * 关闭新 UI：保留根 DOM 与 Pinia 状态，仅隐藏容器并请求滚动重置。
+ * - 路由：activePageId 留在 store + localStorage，重开后回到原页
+ * - 页面：重开后当前页面 remount；用户明确编辑过且需要保留的草稿必须进入 store / settings
+ * - 滚动：通过 scrollResetTick 通知 MainArea / 各页 scroll 容器
+ */
 export function closeAcuV2App(): void {
   if (!state) return;
   state.root.style.display = 'none';
@@ -144,11 +170,13 @@ export function closeAcuV2App(): void {
   store.requestScrollReset();
 }
 
+/** 仅供测试使用：销毁应用并重置内部状态。 */
 export function __resetAcuV2MountForTests(): void {
   if (state) {
     try {
       state.vueApp.unmount();
     } catch {
+      /* swallow */
     }
     state.themeScope.stop();
     state.root.parentNode?.removeChild(state.root);

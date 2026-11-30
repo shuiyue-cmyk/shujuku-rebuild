@@ -1,3 +1,12 @@
+/**
+ * tests/service/table/auto-fill-echo-guard-single-scan.test.ts
+ * GENERATION_ENDED 的多趟全量扫描收敛成开头一次。
+ *
+ * 旧实现对同一条 chat 数组重复扫描：宽档签名（正序计数 + 一次逆扫找末楼 + 再一次逆扫取 mes）
+ * ＋窄档 AI 楼数（两次 filter 拷贝）＋同步 sha256，合计 4~5 趟。
+ * 这里用「朴素参考实现」（与旧实现同口径的独立写法）做差分：
+ * 一次扫描的产物必须与旧的多趟调用逐字相等。
+ */
 import { describe, expect, it } from 'vitest';
 import {
   resolveAiFloorSignature_ACU,
@@ -7,6 +16,10 @@ import {
 } from '../../../src/service/table/auto-fill-echo-guard';
 import { isAiFloor_ACU, isAiModelOutputFloor_ACU } from '../../../src/shared/ai-floor';
 
+/**
+ * 朴素参考：把旧 GENERATION_ENDED 里那几次调用原样摆出来。
+ * 三个量分别来自宽档签名、扩展签名（自带同步 sha256）与窄档计数。
+ */
 function naiveOldSequence(chat: any) {
   const signature = resolveAiFloorSignature_ACU(chat);
   const signatureEx = resolveAiFloorSignatureEx_ACU(chat);

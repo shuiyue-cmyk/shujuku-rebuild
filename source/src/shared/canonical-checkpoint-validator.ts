@@ -156,6 +156,10 @@ function isPositiveInteger_ACU(value: unknown): boolean {
   return Number.isInteger(value) && Number(value) > 0;
 }
 
+/**
+ * 仅供 mixed-storage evaluator 信任 migration lineage 前调用。
+ * 它故意不接入 canonical checkpoint 校验，以保持历史无 provenance frame 的 replay 兼容。
+ */
 export function validateMigrationProvenanceV1_ACU(
   provenance: unknown,
 ): MigrationProvenanceValidationResult_ACU {

@@ -73,6 +73,7 @@ function normalizeEmbeddingResponse_ACU(payload: any): VectorEmbeddingResult_ACU
         .filter((item: VectorEmbeddingResult_ACU) => item.embedding.length > 0);
 }
 
+/** 按分类表决定 HTTP 状态对应的错误种类（T3）。 */
 function classifyEmbeddingHttpError_ACU(status: number): VectorEmbeddingErrorKind_ACU {
     switch (status) {
         case 401: return 'credential';
@@ -87,6 +88,7 @@ function classifyEmbeddingHttpError_ACU(status: number): VectorEmbeddingErrorKin
     }
 }
 
+/** 解析 Retry-After：秒（数字或 HTTP-date）→ ms。无法解析返回 null。 */
 function parseRetryAfterMs_ACU(value: string | null | undefined): number | null {
     if (!value) return null;
     const trimmed = value.trim();
@@ -101,6 +103,7 @@ function parseRetryAfterMs_ACU(value: string | null | undefined): number | null 
     return null;
 }
 
+/** 解析错误响应体：优先 JSON 的 error.code / error.message，否则取原始文本。 */
 function parseEmbeddingErrorBody_ACU(raw: string): { providerCode: string | null; providerMessage: string | null } {
     const trimmed = String(raw || '').trim();
     if (!trimmed) return { providerCode: null, providerMessage: null };
@@ -122,6 +125,7 @@ async function throwEmbeddingHttpErrorAsync_ACU(
     endpoint: string,
     model: string,
 ): Promise<never> {
+    // 响应体停滞被看门狗中断时必须透出 AbortError（调用方折叠成超时），不能吞成 statusText。
     const raw = await response.text().catch((bodyError: any): string => {
         if (bodyError?.name === 'AbortError') throw bodyError;
         return response.statusText;
@@ -143,8 +147,11 @@ async function throwEmbeddingHttpErrorAsync_ACU(
     });
 }
 
+/** 请求超时：查询与归档批次共用。超时/网络中断归类为 retryable，交给上层有限重试。 */
 const VECTOR_EMBEDDING_TIMEOUT_MS_ACU = 45_000;
+/** 网关内 retryable 类失败的最大请求次数（1 次原始 + 1 次快速重试）。 */
 const VECTOR_EMBEDDING_MAX_ATTEMPTS_ACU = 2;
+/** 重试前等待 Retry-After 的上界：查询路径在发送前同步阻塞，不允许长等待。 */
 const VECTOR_EMBEDDING_RETRY_WAIT_MAX_MS_ACU = 5_000;
 
 async function fetchEmbeddingWithTimeout_ACU(
@@ -153,6 +160,9 @@ async function fetchEmbeddingWithTimeout_ACU(
     model: string,
     signal: AbortSignal,
 ): Promise<Response> {
+    // 计时器由调用方持有并覆盖「fetch＋响应体消费」整段：只包 fetch 的话，
+    // 上游只回响应头、正文停滞时看门狗已解除，请求永久挂起。已分类错误原样抛，
+    // 调用方 catch 里同样原样抛——否则契约错误会被改写成 retryable 而多烧一次重试。
     try {
         return await fetch(endpoint, { ...init, signal });
     } catch (error: any) {
@@ -163,6 +173,8 @@ async function fetchEmbeddingWithTimeout_ACU(
             message: isAbort
                 ? `Embedding 请求超时（${VECTOR_EMBEDDING_TIMEOUT_MS_ACU}ms，已中断）：目标服务响应过慢或网络不通。请稍后重试；持续超时请检查本机网络/代理，或换用响应更快的 embedding 服务。网关内将自动快速重试一次。`
                 : isCrossOriginFetchRejection_ACU(error)
+                    // 既有分类点：跨源被拒（不透明 TypeError、无 HTTP 状态）→ 归类为 CORS 并给出可行动建议；
+                    // 识别规则与文案见 shared/vector-cross-origin-error.ts。kind 语义不动，仍按 retryable 有限重试。
                     ? `Embedding 请求网络失败（${rawReason}）：${VECTOR_CROSS_ORIGIN_FAILURE_HINT_ACU}网关内将自动快速重试一次；若持续失败，请按上述建议处理后到「交火模式」页点「立即重建」手动恢复。`
                     : `Embedding 请求网络失败：${rawReason}`,
             endpoint,
@@ -177,13 +189,16 @@ async function requestEmbeddingsOnce_ACU(
     input: string[],
     headers: Record<string, string>,
 ): Promise<VectorEmbeddingResult_ACU[]> {
+    // 端点安全校验：与主 API 同口径（仅 http(s)、拒私网/回环/非标端口）。守卫抛错即 fail-closed，
+    // 避免用户可配置端点被指向内网，或在非 TLS 端点上明文外发 Authorization。
     assertSafeHttpEndpoint_ACU(endpoint);
+    // 看门狗覆盖「fetch＋响应体消费」整段：成功路径行为不变，只是解除时机移到读完正文之后。
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), VECTOR_EMBEDDING_TIMEOUT_MS_ACU);
     try {
         const response = await fetchEmbeddingWithTimeout_ACU(endpoint, {
             method: 'POST',
-            redirect: 'error',
+            redirect: 'error', // 307/308 会把 POST 原样重放到重定向目标：SSRF 守卫只校发起前 URL，禁止重定向
             headers,
             body: JSON.stringify({ model, input }),
         }, model, controller.signal);
@@ -251,6 +266,9 @@ export async function createEmbeddings_ACU(request: VectorEmbeddingRequest_ACU):
     if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
     }
+    // 网关内只对 retryable / limited-retryable 做一次快速重试（尊重 Retry-After，
+    // 上限 5s）；credential / request / provider-contract 重试不可能成功，直接抛出。
+    // 任务级的多次退避重试由 flush 队列负责，这里不叠加长循环。
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= VECTOR_EMBEDDING_MAX_ATTEMPTS_ACU; attempt += 1) {
         try {

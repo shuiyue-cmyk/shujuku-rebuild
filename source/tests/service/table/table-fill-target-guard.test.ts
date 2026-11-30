@@ -53,8 +53,10 @@ describe('填表目标楼层守卫', () => {
   it('目标为 -1 时与写回层同口径：末尾的隐藏楼 / 工具楼不算最新 AI 楼', () => {
     const live: any[] = [...chat(), { is_user: false, is_system: true, mes: '/comment 备注', send_date: 'd3' }];
     const guard = captureTableFillTargetGuard_ACU(live);
+    // 真正的最新 AI 楼（#2）被滑动：必须判为已变化
     live[2].swipe_id = 1;
     expect(guard.isCurrent(-1, live)).toBe(false);
+    // 反方向：填表期间追加了工具楼，最新 AI 楼没变，不能误判
     const live2: any[] = chat();
     const guard2 = captureTableFillTargetGuard_ACU(live2);
     live2.push({ is_user: false, role: 'tool', mes: '工具结果', send_date: 'd4' });

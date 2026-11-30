@@ -1,3 +1,13 @@
+/**
+ * useFormFillInjectionTarget — 填表"注入目标世界书"（Component A，§4.2）
+ *
+ * 管理 worldbookConfig.injectionTarget。值为：
+ *   - 'character'（写入角色卡主世界书；默认）
+ *   - 一个具体的世界书名（写入指定世界书）
+ *
+ * 这个 target 是写入侧（填好的表内容会写到这本书的条目里），
+ * 与 Component B 的 source/enabledEntries（提示词附带条目）相互独立。
+ */
 import { computed, ref } from 'vue';
 import {
   currentChatFileIdentifier_ACU,
@@ -60,6 +70,7 @@ export function useFormFillInjectionTarget() {
     switching.value = true;
     try {
       const oldLorebookName = await resolveLorebookName(oldTargetSetting);
+      // 旧书清理失败不阻断切换，但必须如实告知旧条目可能残留
       let cleanupFailedBook = '';
       if (oldLorebookName) {
         toast.info(`正在从旧目标 [${oldLorebookName}] 中清除条目...`, { muteable: false });
@@ -105,12 +116,14 @@ export function useFormFillInjectionTarget() {
     }
   }
 
+  /** WorldbookSelector 用的 modelValue：'character' 或 bookName。 */
   const selectorValue = computed<string>(() => target.value || 'character');
 
   async function onSelectorChange(value: string): Promise<void> {
     await switchTarget(value);
   }
 
+  /** 文案：当前注入目标的人类可读名。 */
   async function describeTarget(): Promise<string> {
     if (target.value === 'character') {
       try {

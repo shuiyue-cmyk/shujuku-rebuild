@@ -1,3 +1,8 @@
+/**
+ * service/runtime/template-vars/if-block-parser.ts
+ * if 块递归解析器 + 辅助函数（getLatestAIMessageContent / getLatestUserMessageContent / composeSeedMatchContent）
+ * 从 helpers-template-vars.ts 拆出
+ */
 import {
   logWarn_ACU
 } from '../../../shared/utils';
@@ -27,6 +32,10 @@ import {
 } from '../../flight-mode/flight-mode-hidden-rows';
 import { isAiFloor_ACU } from '../../../shared/ai-floor';
 
+  /**
+   * 解析条件模板（支持 else 和嵌套）
+   * 递归解析 <if ...>...</if> 结构，支持 <else> 分支和嵌套条件
+   */
   export function parseIfBlockRecursive_ACU(content: string, context: any, depth = 0) {
     if (!content || typeof content !== 'string') {
       return content || '';
@@ -47,6 +56,7 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
           allTablesJson: projectFlightModeHiddenChronicleRows_ACU(context.allTablesJson, flightMode),
         };
       } catch (error) {
+        // 条件模板解析必须保守退化：投影异常时仍按原始表格求值。
         logWarn_ACU('[FlightMode] if 块纪要隐藏行投影失败，已回退为未过滤数据。', error);
       }
     }
@@ -56,6 +66,9 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
     return result;
   }
 
+  /**
+   * 解析内容中的所有 if 块（支持嵌套）
+   */
   export function parseIfBlocksInContent_ACU(content: string, context: any, depth: number) {
     let result = '';
     let currentIndex = 0;
@@ -92,6 +105,9 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
     return result;
   }
 
+  /**
+   * 解析单个 if 块（包括 else 分支和嵌套）
+   */
   function parseSingleIfBlock_ACU(content: string, startIndex: number, type: string, expression: string, context: any, depth: number) {
     const ifStartMatch = content.slice(startIndex).match(/<if\s+(?:seed|cell|cond|db|sql)\s*=\s*"[^"]*"\s*>/i);
     if (!ifStartMatch) return null;
@@ -100,6 +116,7 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
     
     let nestingLevel = 1;
     let currentIndex = ifStartTagEnd;
+    // 只认本层的 <else>：嵌套 if 自己的 <else> 不能拿来切外层分支
     let topLevelElse: { index: number; length: number } | null = null;
     
     while (currentIndex < content.length && nestingLevel > 0) {
@@ -155,6 +172,7 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
           }
           
           const selectedContent = conditionMet ? ifContent : elseContent;
+          // 选中分支内容先替换 $v: 变量引用，再递归解析嵌套 <if>
           const withVarsReplaced = replaceVarReferences(selectedContent);
           const processedContent = parseIfBlocksInContent_ACU(withVarsReplaced, context, depth + 1);
           
@@ -171,6 +189,9 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
     return null;
   }
 
+  /**
+   * 获取最新一条AI消息的正文内容，用于条件模板的 seed 关键词检测
+   */
   export function getLatestAIMessageContent_ACU() {
     const chat = getChatArray_ACU();
     if (!chat || chat.length === 0) {
@@ -187,6 +208,9 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
     return '';
   }
 
+  /**
+   * 获取最新一条用户消息的正文。seed 必须能匹配上轮用户输入里的关键词。
+   */
   export function getLatestUserMessageContent_ACU() {
     const chat = getChatArray_ACU();
     if (!chat || chat.length === 0) {
@@ -203,6 +227,9 @@ import { isAiFloor_ACU } from '../../../shared/ai-floor';
     return '';
   }
 
+  /**
+   * seed 检索文本：最新用户输入 + 最新 AI 回复。plotContent（$6）由求值函数另行拼接。
+   */
   export function composeSeedMatchContent_ACU(userContent: string, aiContent: string) {
     const parts = [userContent, aiContent]
       .filter((part) => typeof part === 'string' && part);

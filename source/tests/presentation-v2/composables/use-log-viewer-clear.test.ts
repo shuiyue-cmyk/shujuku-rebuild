@@ -1,4 +1,11 @@
-// @vitest-environment jsdom
+/**
+ * useLogViewer — 清空缓冲区后视图必须刷新
+ *
+ * 复现：运行日志的「清空」与停止 Debug 的自动导出都会 clearLogs（模块级缓冲），而日志页只订阅 pushLog，
+ * 清空不通知 → 页面继续显示清空前的旧数组；收起重开才拉到真实（空）缓冲。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { type App, createApp, defineComponent, h } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
@@ -59,6 +66,7 @@ describe('useLogViewer 显示窗口', () => {
     expect(viewer.logs.value.length).toBe(limit);
     expect(viewer.hiddenByWindow.value).toBe(25);
     expect(viewer.totalCount.value).toBe(limit + 25);
+    // 窗口保留的是最新一段（末尾是最后写入的那条）
     expect(viewer.logs.value[viewer.logs.value.length - 1]!.message).toBe(`[ACU] w-${limit + 25}`);
   });
 

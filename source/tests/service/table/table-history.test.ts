@@ -61,6 +61,8 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
   });
 
   it('导入恢复帧：声明覆盖楼层存在时前沿用声明值，不用帧楼层', async () => {
+    // 守卫：a86bbb9b 的 restoreUpToAiFloor 机制。快照覆盖楼层 1，恢复帧落在楼层 2，
+    // 追平必须从 2 开始规划；若按帧楼层算会误报「已追平」。
     const chat = [
       { is_user: true },
       v2Message({
@@ -100,6 +102,7 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
   });
 
   it('导入恢复后的一次无填表 checkpoint：烘焙的前沿是声明值时 history 必须认', async () => {
+    // 重读压缩帧时，历史调度必须采用被导入声明限制过的前沿。
     const chat = [
       { is_user: true },
       v2Message({
@@ -181,6 +184,8 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
     expect(state.lastTrackedUpdateAiFloor).toBe(2);
   });
 
+  // ─── Checkpoint 导入恢复的覆盖楼层声明 ───
+  /** 恢复帧落在最新 AI 楼层（AI 楼层 2），前方再放一个纯空帧模拟历史楼层。 */
   function restoreFrameChat(restoreUpToAiFloor?: number) {
     return [
       { is_user: true },
@@ -247,6 +252,8 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
   });
 
   it('边界轮转把 full checkpoint 降级成 entry 后，声明仍随 entry 生效（前沿不回跳）', () => {
+    // 降级 entry 由 downgradeV2FullCheckpointAtIndex_ACU 产出：没有 checkpoint，只有 entry，
+    // 并把原 checkpoint 的声明原样带过来。丢了它前沿就会跳回该 entry 楼层（误报「已追平」）。
     const chat = [
       { is_user: true },
       v2Message({ version: 2, logEntries: [] }),
@@ -279,6 +286,7 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
     expect(state.hasTrackedUpdate).toBe(true);
     expect(state.lastTrackedUpdateAiFloor).toBe(1);
 
+    // 同一 entry 去掉声明时回到 entry 楼层＝改造前行为（证明上面那条断言确实由声明承重）。
     const withoutDeclaration = JSON.parse(JSON.stringify(chat));
     delete withoutDeclaration[3].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries[0].restoreUpToAiFloor;
     const declaredState = resolveTableHistoryStateFromChat_ACU(withoutDeclaration, {
@@ -503,6 +511,7 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
         checkpoint: {
           kind: 'full',
           createdAt: 2,
+          // 历史 fixture：reason:'periodic' 仅表示旧数据兼容，新策略不再生成 periodic full checkpoint。
           reason: 'periodic',
           data: { mate: {}, sheet_0: { name: '表A', content: [['row_id'], ['1'], ['2']] } },
           scheduleSummary: { sheet_0: { lastFilledAiFloor: 1, lastChangedAiFloor: 1 } },
@@ -572,6 +581,8 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
   });
 
   it('G05-08：isolationKey=\'\' 时只有其它标签数据的楼层不当追加锚点（不再退化成容器级检查）', () => {
+    // 楼 #0 的容器里只有 tagB 槽（旧时代用 tagB 玩的遗留数据）；隔离关闭（''）时
+    // 该楼对默认槽的询问必须是 false——修复前 '' 为 falsy 落入容器级检查，误返回 0。
     const chat = [
       {
         is_user: false,
@@ -585,6 +596,7 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
     ];
 
     expect(getLatestTableAppendMessageIndexFromChat_ACU(chat, '', settings)).toBe(2);
+    // 对照：显式询问 tagB 时该楼仍是有数据的锚点
     expect(getLatestTableAppendMessageIndexFromChat_ACU(chat, 'tagB', settings)).toBe(0);
   });
 
@@ -660,6 +672,7 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
         checkpoint: {
           kind: 'full',
           createdAt: 2,
+          // 历史 fixture：reason:'periodic' 仅表示旧数据兼容，新策略不再生成 periodic full checkpoint。
           reason: 'periodic',
           data: { mate: {}, sheet_0: { name: '表A', content: [['row_id'], ['2']] } },
         },
@@ -669,6 +682,7 @@ describe('resolveTableHistoryStateFromChat_ACU', () => {
 
     expect(collectV2CheckpointFloorsFromChat_ACU(chat, '')).toEqual([
       { messageIndex: 1, aiFloor: 1, reason: 'init', createdAt: 1 },
+      // 历史 fixture：reason:'periodic' 仅表示旧数据兼容，新策略不再生成 periodic full checkpoint。
       { messageIndex: 4, aiFloor: 3, reason: 'periodic', createdAt: 2 },
     ]);
   });

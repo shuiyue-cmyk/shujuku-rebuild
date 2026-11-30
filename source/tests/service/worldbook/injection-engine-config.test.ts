@@ -1,4 +1,8 @@
 
+/**
+ * tests/service/worldbook/injection-engine-config.test.ts
+ * 世界书注入引擎配置 单元测试
+ */
 import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_ENTRY_PLACEMENT_ACU,
@@ -13,6 +17,7 @@ import {
   isEntryPlacementMatched_ACU,
 } from '../../../src/service/worldbook/injection-engine-config';
 
+// ═══ 常量测试 ═══
 describe('DEFAULT_ENTRY_PLACEMENT_ACU', () => {
   it('包含正确的默认值', () => {
     expect(DEFAULT_ENTRY_PLACEMENT_ACU).toEqual({ position: 'at_depth_as_system', depth: 2, order: 10000 });
@@ -33,6 +38,7 @@ describe('DEFAULT_EXTRA_INDEX_PLACEMENT_ACU', () => {
   });
 });
 
+// ═══ normalizeLorebookPosition_ACU ═══
 describe('normalizeLorebookPosition_ACU', () => {
   it('at_depth_as_system 原样返回', () => {
     expect(normalizeLorebookPosition_ACU('at_depth_as_system')).toBe('at_depth_as_system');
@@ -76,6 +82,7 @@ describe('normalizeLorebookPosition_ACU', () => {
   });
 });
 
+// ═══ getFixedPlacementDefaultsForTable_ACU ═══
 describe('getFixedPlacementDefaultsForTable_ACU', () => {
 
   it('总体大纲返回特定配置', () => {
@@ -91,6 +98,7 @@ describe('getFixedPlacementDefaultsForTable_ACU', () => {
   });
 });
 
+// ═══ buildDefaultGlobalInjectionConfig_ACU ═══
 describe('buildDefaultGlobalInjectionConfig_ACU', () => {
   it('返回正确的全局注入配置', () => {
     const config = buildDefaultGlobalInjectionConfig_ACU();
@@ -99,6 +107,7 @@ describe('buildDefaultGlobalInjectionConfig_ACU', () => {
   });
 });
 
+// ═══ getGlobalInjectionConfigFromData_ACU ═══
 describe('getGlobalInjectionConfigFromData_ACU', () => {
 
   it('ensureWriteBack 写回配置到 dataObj', () => {
@@ -118,6 +127,7 @@ describe('getGlobalInjectionConfigFromData_ACU', () => {
   });
 });
 
+// ═══ ensureExportConfigDefaults_ACU ═══
 describe('ensureExportConfigDefaults_ACU', () => {
 
   it('部分输入保留已有值', () => {
@@ -135,6 +145,7 @@ describe('ensureExportConfigDefaults_ACU', () => {
   });
 });
 
+// ═══ ensureSheetExportConfigDefaults_ACU ═══
 describe('ensureSheetExportConfigDefaults_ACU', () => {
 
   it('正常 sheet 写回 exportConfig', () => {
@@ -145,6 +156,7 @@ describe('ensureSheetExportConfigDefaults_ACU', () => {
   });
 });
 
+// ═══ applyPlacementToEntry_ACU ═══
 describe('applyPlacementToEntry_ACU', () => {
   it('at_depth_as_system 保留 depth', () => {
     const result = applyPlacementToEntry_ACU(
@@ -180,6 +192,7 @@ describe('applyPlacementToEntry_ACU', () => {
   });
 });
 
+// ═══ isEntryPlacementMatched_ACU ═══
 describe('isEntryPlacementMatched_ACU', () => {
 
   it('at_depth_as_system 时 depth 不匹配返回 false', () => {

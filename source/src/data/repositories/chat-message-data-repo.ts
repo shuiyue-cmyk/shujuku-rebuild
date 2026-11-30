@@ -1,3 +1,15 @@
+/**
+ * data/repositories/chat-message-data-repo.ts — 消息级表格数据 CRUD
+ *
+ * 封装所有对 message.TavernDB_ACU_* 字段的底层读写操作。
+ * 纯数据层：不包含业务逻辑（合并策略、优先级判断等在 service/ 层）。
+ *
+ * 设计决策：
+ * 1. 纯函数导出（与 isolation-repo.ts、profile-repo.ts 风格一致）
+ * 2. 隔离配置作为参数传入（不引用 service 层的 state-manager）
+ * 3. 不包含业务逻辑（不做合并策略、不做优先级判断，只做字段级 CRUD）
+ * 4. 统一处理 string/object 格式（IsolatedData 可能是 JSON 字符串）
+ */
 
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { cloneScopedConfigData_ACU } from '../../shared/utils';
@@ -10,7 +22,14 @@ import type {
     IsolationConfig_ACU,
 } from '../models/chat-message-data';
 
+// ════════════════════════════════════════════════════════════════
+// 字段清单常量（单一事实来源）
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * 消息上全部本地表格数据字段清单。
+ * 硬清空、残留扫描与事务快照必须基于此清单；新增存储字段必须同步更新。
+ */
 export const MESSAGE_TABLE_FIELDS_ACU: readonly string[] = [
     'TavernDB_ACU_IsolatedData',
     'TavernDB_ACU_IndependentData',
@@ -23,13 +42,25 @@ export const MESSAGE_TABLE_FIELDS_ACU: readonly string[] = [
     '_acu_local_template_base_state_seeded',
 ] as const;
 
+/**
+ * chat[0] 上额外挂载的聊天级 scope/Guide 镜像字段（含旧版表头清单）。
+ * 仅在首条消息上清空；chatMetadata 侧的对应字段由 storage 层 setter 清空。
+ */
 export const FIRST_MESSAGE_SCOPE_GUIDE_FIELDS_ACU: readonly string[] = [
     'TavernDB_ACU_ScopedConfig',
     'TavernDB_ACU_InternalSheetGuide',
     'TavernDB_ACU_TableHeaderGuide',
 ] as const;
 
+// ════════════════════════════════════════════════════════════════
+// 内部辅助
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * 将 IsolatedData 字段解析为对象（处理 string/object 两种格式）。
+ * 如果字段不存在或解析失败，返回 null。
+ */
+/** string 形态 IsolatedData 的解析 memo：同一消息对象 + 同一原串只解析一次，跨函数共享。键弱引用，无泄漏；原串替换即失效。 */
 const isolatedDataParseCache_ACU = new WeakMap<object, { raw: unknown; parsed: IsolatedDataContainer_ACU | null }>();
 
 function parseIsolatedDataField(msg: any): IsolatedDataContainer_ACU | null {
@@ -44,6 +75,8 @@ function parseIsolatedDataField(msg: any): IsolatedDataContainer_ACU | null {
         const result = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
             ? parsed as IsolatedDataContainer_ACU
             : null;
+        // 注意：此处缓存的是解析结果快照；调用方若原地改写该容器而不写回字段，
+        // 改写对后续读者可见（此前是每次重解析、改写丢失）。写者一律走“换字段”契约，读 profit 无此形态。
         if (msg && typeof msg === 'object') isolatedDataParseCache_ACU.set(msg, { raw, parsed: result });
         return result;
     }
@@ -53,10 +86,16 @@ function parseIsolatedDataField(msg: any): IsolatedDataContainer_ACU | null {
     return null;
 }
 
+/**
+ * 检查对象中是否还有 sheet_ 开头的键。
+ */
 function hasAnySheetKey(obj: any): boolean {
     return obj && typeof obj === 'object' && Object.keys(obj).some(k => k.startsWith('sheet_'));
 }
 
+/**
+ * 从数组中移除指定元素，返回新数组和是否发生变化。
+ */
 function removeFromArray(arr: string[], key: string): { result: string[]; changed: boolean } {
     if (!Array.isArray(arr) || arr.length === 0) return { result: arr || [], changed: false };
     const next = arr.filter(x => x !== key);
@@ -122,6 +161,8 @@ function collectSqlTableNameCandidatesFromSheetForPurge_ACU(sheetKey: string, sh
     const uid = normalizeSqlIdentifierForPurge_ACU(sheet.uid);
     const name = normalizeSqlIdentifierForPurge_ACU(sheet.name);
     const ddlName = parseSqlDDLTableNameForPurge_ACU(sheet.sourceData?.ddl);
+    // SQLite runtime 真正使用的物理表名是显示名的拼音 slug（如「主角信息表」→ zhujuexinxibiao），
+    // AI 写出的 INSERT/UPDATE 语句引用的正是这个名字，而不是 sheetKey 或显示名本身。
     const physicalName = normalizeSqlIdentifierForPurge_ACU(resolvePhysicalTableName_ACU(sheet as Sheet_ACU, sheetKey));
     if (uid) targetNames.add(uid);
     if (name) targetNames.add(name);
@@ -230,6 +271,7 @@ function tokenizeTopLevelSqlForPurge_ACU(statement: string): SqlPurgeTokenizeRes
             let value = '';
             let closed = false;
             index += 1;
+            // 按 SQLite 词法：引号内只有重复引号是转义，反斜杠是普通字符（与写入端分词器一致）
             while (index < statement.length) {
                 const current = statement[index];
                 if (current === closing) {
@@ -393,6 +435,7 @@ function purgeManualRefillProgressV2_ACU(progress: any, sheetKeys: Set<string>):
         changed = true;
     }
     if (Array.isArray(progress.selectedSheetKeys) && progress.selectedSheetKeys.length === 0) {
+        // 不留下无目标表、无法继续或恢复的幽灵运行记录。
         progress.status = 'complete';
         if (typeof progress.lastError === 'string') delete progress.lastError;
         changed = true;
@@ -422,6 +465,11 @@ function purgeSqlBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<s
     return { operation: nextOperation, changed: true };
 }
 
+/**
+ * sql_sheet_batch 的 sheetKey 可能是同一张表的另一代 key（模板换代、兼容归并），
+ * 但语句里的物理表名不会变。key 不命中时按 tableName / 语句改写的表名再判一次，
+ * 否则「删除主角信息表」会放过旧 key 写下的 INSERT INTO zhujuexinxibiao。
+ */
 function purgeSqlSheetBatchOperationV2_ACU(operation: any, targetSqlTableNames: Set<string>): { operation: any | null; changed: boolean } {
     const tableName = normalizeSqlIdentifierForPurge_ACU(operation.tableName);
     if (tableName && targetSqlTableNames.has(tableName)) {
@@ -446,6 +494,8 @@ function purgeOperationV2_ACU(operation: any, sheetKeys: Set<string>, targetSqlT
     }
 
     if (operation.kind === 'data_replace') {
+        // data_replace 是整库替换：仅裁掉目标表 payload 会让回放状态缺失该表，
+        // 也会伪造并不存在的历史。调用方若需要覆盖目标表，必须写入末端 rebase。
         return { operation, changed: false };
     }
 
@@ -474,6 +524,7 @@ function purgePatchV2_ACU(patch: any, sheetKeys: Set<string>, targetSqlTableName
     }
 
     if (patch.kind === 'data_replace') {
+        // 旧 derived patch 同样可能承载整库替换，不能按 sheetKey 伪造局部历史。
         return { patch, changed: false };
     }
 
@@ -547,6 +598,10 @@ function purgeTransitionDataReplacePayloads_ACU(frame: any, sheetKeys: Set<strin
     return changed;
 }
 
+/**
+ * 私有过渡根是已经 canonical 的完整状态。单表删除直接裁剪它及所有整库替换
+ * payload，不再要求 cutoff artifact 仍存在，也不把删除操作变成新的准入门禁。
+ */
 function purgeSpv79TransitionCheckpointSheetKeys_ACU(tagData: any, sheetKeys: Set<string>): boolean {
     let changed = false;
     for (const slotKey of ['spv79TransitionCheckpoint', 'compatTransitionCheckpoint'] as const) {
@@ -572,6 +627,10 @@ function mergeKnownSqlTableNamesForPurge_ACU(targetSqlTableNames: Set<string>, k
     }
 }
 
+/**
+ * 纪要向量镜像随纪要表 sheetKey 一起删除：sheetKeys 含 summaryVectorIndexFrame.sourceTableKey
+ * 时整体移除镜像 frame（checkpoint + delta）。外置对象由 reachability GC 回收。
+ */
 function purgeSummaryVectorMirrorForDeletedSheetsV2_ACU(frame: any, sheetKeys: Set<string>): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
     const mirror = frame.summaryVectorIndexFrame;
@@ -582,6 +641,10 @@ function purgeSummaryVectorMirrorForDeletedSheetsV2_ACU(frame: any, sheetKeys: S
     return true;
 }
 
+/**
+ * 表格 full checkpoint 被移除后 vector checkpoint 失去锚点（不变量：vector checkpoint 只允许存在于
+ * full checkpoint frame），必须同步删除；同层 delta 仍与各自 table entry 同生共死，保留。
+ */
 function purgeSummaryVectorCheckpointWithoutTableCheckpointV2_ACU(frame: any): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
     const mirror = frame.summaryVectorIndexFrame;
@@ -591,6 +654,11 @@ function purgeSummaryVectorCheckpointWithoutTableCheckpointV2_ACU(frame: any): b
     return true;
 }
 
+/**
+ * vector delta 与来源 table entry 同生共死（R2）：logEntries 被裁剪后，sourceTableEntry.entryId
+ * 已不存在的 delta 是 orphan，直接移除。镜像 frame 既无 checkpoint 也无 delta 时整体删除，
+ * 避免残留空容器被误判为"已建立镜像"。
+ */
 function purgeOrphanSummaryVectorDeltasV2_ACU(frame: any): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
     const mirror = frame.summaryVectorIndexFrame;
@@ -649,13 +717,17 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
     if (!isObjectRecord_ACU(frame)) return false;
     let changed = false;
     const previousHeadRevision = frame.headRevision;
+    // 本帧可能没有目标表的定义（只有增量），物理表名要靠调用方从整条聊天/运行时收集后传入。
     const targetSqlTableNames = collectSqlTargetTableNamesFromStorageFrameV2_ACU(frame, sheetKeys);
     mergeKnownSqlTableNamesForPurge_ACU(targetSqlTableNames, knownSqlTableNames);
 
+    // 删除的是纪要表本身时，向量镜像整体随之消失。
     if (purgeSummaryVectorMirrorForDeletedSheetsV2_ACU(frame, sheetKeys)) changed = true;
 
     const checkpoint = frame.checkpoint;
     if (isObjectRecord_ACU(checkpoint)) {
+        // A方案保护：导入检查点（reason==='import'）为用户显式导入的权威快照，
+        // 手动重填的范围清理不得删除或裁剪它，避免“导入后手动填表覆盖导入”静默丢失。
         const isImportCheckpoint = (checkpoint as any).reason === 'import';
         if (!isImportCheckpoint) {
             const checkpointDataChanged = deleteSheetKeysFromRecord_ACU(checkpoint.data, sheetKeys);
@@ -667,6 +739,7 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
             if (checkpointDataChanged && !hasSheetKeyInRecord_ACU(checkpoint.data) && checkpoint.manualRefillProgress === undefined) {
                 delete frame.checkpoint;
                 changed = true;
+                // 表格 full checkpoint 消失后 vector checkpoint 失去锚点，同步删除。
                 if (purgeSummaryVectorCheckpointWithoutTableCheckpointV2_ACU(frame)) changed = true;
             }
         }
@@ -728,12 +801,15 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
         if (nextEntries.length !== frame.logEntries.length) changed = true;
         frame.logEntries = nextEntries;
         if (changed) normalizeManualRefillFrameHeadRevisionV2_ACU(frame, previousHeadRevision, previousEntryRevisions);
+        // logEntries 清空后 headRevision 失去语义（它指向日志头），必须一并清掉，
+        // 否则空 frame 仍带 headRevision 会被 hasUnanchoredReplayArtifacts 类判定误认为 artifact。
         if (frame.logEntries.length === 0 && frame.headRevision !== undefined && frame.headRevision !== null) {
             frame.headRevision = null;
             changed = true;
         }
     }
 
+    // 来源 table entry 被裁掉的 vector delta 随之移除（R2）。
     if (purgeOrphanSummaryVectorDeltasV2_ACU(frame)) changed = true;
 
     return changed;
@@ -747,6 +823,8 @@ function normalizeManualRefillFrameHeadRevisionV2_ACU(frame: any, previousHeadRe
 
 export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>, knownSqlTableNames?: Iterable<string>): boolean {
     if (!isObjectRecord_ACU(frame)) return false;
+    // 单表 checkpoint 是重放基底；增量预清除只裁剪日志和重填进度，不能删除或改写 shard。
+    // 需要替换基底时必须走完整的 purgeSheetKeysFromStorageFrameV2_ACU 流程。
     let changed = false;
     const targetSqlTableNames = collectSqlTargetTableNamesFromStorageFrameV2_ACU(frame, sheetKeys);
     mergeKnownSqlTableNamesForPurge_ACU(targetSqlTableNames, knownSqlTableNames);
@@ -810,6 +888,7 @@ export function purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU(fram
         if (changed) normalizeManualRefillFrameHeadRevisionV2_ACU(frame, previousHeadRevision, previousEntryRevisions);
     }
 
+    // 手动重填预清除裁掉 table entry 后，其 vector delta 随之移除（R2）。
     if (purgeOrphanSummaryVectorDeltasV2_ACU(frame)) changed = true;
 
     return changed;
@@ -898,8 +977,11 @@ export function purgeSheetKeysFromMessageForIsolation_ACU(
     return msgChanged;
 }
 
+// ════════════════════════════════════════════════════════════════
 export interface SheetIdentityAliasesForPurge_ACU {
+    /** 原始目标 key ∪ 整条聊天中显示名相同的其它代 key。 */
     sheetKeys: string[];
+    /** 上述全部 key 在运行时与各帧定义中的 SQL 表名候选（含拼音物理表名），已小写规范化。 */
     sqlTableNames: string[];
 }
 
@@ -944,6 +1026,17 @@ function forEachSheetDefinitionInTagData_ACU(
     });
 }
 
+/**
+ * 按「表的身份 = 显示名」把删除目标扩展到整条聊天里的所有 key 代，并收集它们的 SQL 表名。
+ *
+ * 模板换代 / 兼容归并会让同一张表在历史里以多个 sheetKey 出现（如 sheet_DpKcVGqg 与
+ * sheet_zhu_jue_xin_xi_biao 都是「主角信息表」）；AI 写下的 sql_sheet_batch 引用的又是
+ * 显示名派生的物理表名。只按当前 key 删除会放过旧 key 的 op 与物理表名 SQL，留下用户看不到、
+ * 却会在回放里撞 UNIQUE 的残留。显示名比较用 canonicalizeDisplayName_ACU 严格相等，
+ * 「主角信息」不会被并入「主角信息表」。
+ *
+ * @param runtimeData 当前运行时表数据（可选）：目标 key 的显示名与物理表名优先从这里取。
+ */
 export function collectSheetIdentityAliasesForPurge_ACU(
     chat: any[] | null | undefined,
     isolationKey: string,
@@ -1003,7 +1096,13 @@ export function collectSheetIdentityAliasesForPurge_ACU(
         sqlTableNames: [...sqlTableNames].sort(),
     };
 }
+// 读取类
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * 读取消息上的完整隔离标签容器。
+ * 返回原始容器引用；调用方如需修改必须先克隆，避免绕过仓储写入契约。
+ */
 export function readIsolatedDataContainer_ACU(msg: any): IsolatedDataContainer_ACU | null {
     return parseIsolatedDataField(msg);
 }
@@ -1026,6 +1125,14 @@ export function ensureWritableIsolatedDataContainer_ACU(msg: any): IsolatedDataC
     return msg.TavernDB_ACU_IsolatedData as IsolatedDataContainer_ACU;
 }
 
+/**
+ * 从消息读取指定隔离标签的 IsolationTagData。
+ * 统一处理 IsolatedData 字段的 string/object 两种格式。
+ *
+ * @param msg 聊天消息对象
+ * @param isolationKey 隔离标签键名
+ * @returns 标签数据，或 null（不存在时）
+ */
 export function readIsolatedTagData_ACU(msg: any, isolationKey: string): IsolationTagData_ACU | null {
     const container = readIsolatedDataContainer_ACU(msg);
     if (!container) return null;
@@ -1034,38 +1141,84 @@ export function readIsolatedTagData_ACU(msg: any, isolationKey: string): Isolati
     return tagData;
 }
 
+/**
+ * 从消息读取旧版 IndependentData。
+ *
+ * @param msg 聊天消息对象
+ * @returns 独立表格数据，或 null
+ */
 export function readLegacyIndependentData_ACU(msg: any): Record<string, Sheet_ACU> | null {
     const data = msg?.TavernDB_ACU_IndependentData;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     return data as Record<string, Sheet_ACU>;
 }
 
+/**
+ * 从消息读取旧版 Data（标准表）。
+ *
+ * @param msg 聊天消息对象
+ * @returns 标准表容器，或 null
+ */
 export function readLegacyStandardData_ACU(msg: any): LegacyTableContainer_ACU | null {
     const data = msg?.TavernDB_ACU_Data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     return data as LegacyTableContainer_ACU;
 }
 
+/**
+ * 从消息读取旧版 SummaryData（摘要表）。
+ *
+ * @param msg 聊天消息对象
+ * @returns 摘要表容器，或 null
+ */
 export function readLegacySummaryData_ACU(msg: any): LegacyTableContainer_ACU | null {
     const data = msg?.TavernDB_ACU_SummaryData;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     return data as LegacyTableContainer_ACU;
 }
 
+/**
+ * 从消息读取 Identity 字段。
+ *
+ * @param msg 聊天消息对象
+ * @returns 隔离标识字符串，或 undefined（未设置时）
+ */
 export function readMessageIdentity_ACU(msg: any): string | undefined {
     return msg?.TavernDB_ACU_Identity;
 }
 
+/**
+ * 从消息读取 ModifiedKeys。
+ *
+ * @param msg 聊天消息对象
+ * @returns 修改键列表（不存在时返回空数组）
+ */
 export function readModifiedKeys_ACU(msg: any): string[] {
     const keys = msg?.TavernDB_ACU_ModifiedKeys;
     return Array.isArray(keys) ? keys : [];
 }
 
+/**
+ * 从消息读取 UpdateGroupKeys。
+ *
+ * @param msg 聊天消息对象
+ * @returns 更新组键列表（不存在时返回空数组）
+ */
 export function readUpdateGroupKeys_ACU(msg: any): string[] {
     const keys = msg?.TavernDB_ACU_UpdateGroupKeys;
     return Array.isArray(keys) ? keys : [];
 }
 
+/**
+ * 判断旧版消息是否匹配当前隔离配置。
+ * 封装隔离匹配逻辑：
+ * - 开启隔离：Identity === code 时匹配
+ * - 关闭隔离（无标签模式）：Identity 不存在时匹配
+ *
+ * @param msg 聊天消息对象
+ * @param isolationConfig 隔离配置
+ * @returns 是否匹配
+ */
 export function isLegacyMatchForIsolation_ACU(msg: any, isolationConfig: IsolationConfig_ACU): boolean {
     const msgIdentity = msg?.TavernDB_ACU_Identity;
     if (isolationConfig.enabled) {
@@ -1074,7 +1227,26 @@ export function isLegacyMatchForIsolation_ACU(msg: any, isolationConfig: Isolati
     return !msgIdentity;
 }
 
+// ════════════════════════════════════════════════════════════════
+// 写入类
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * 写入指定隔离标签的数据到 IsolatedData 容器。
+ * 如果容器不存在会自动创建。
+ *
+ * @param msg 聊天消息对象
+ * @param isolationKey 隔离标签键名
+ * @param tagData 要写入的标签数据
+ */
+/**
+ * 根据隔离配置设置或删除 Identity 字段。
+ * - 隔离启用：设置 Identity 为隔离代码
+ * - 隔离关闭：删除 Identity 字段
+ *
+ * @param msg 聊天消息对象
+ * @param isolationConfig 隔离配置
+ */
 export function writeMessageIdentity_ACU(msg: any, isolationConfig: IsolationConfig_ACU): void {
     if (!msg) return;
     if (isolationConfig.enabled) {
@@ -1084,13 +1256,25 @@ export function writeMessageIdentity_ACU(msg: any, isolationConfig: IsolationCon
     }
 }
 
+// ════════════════════════════════════════════════════════════════
+// 删除类
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * 从单条消息的所有字段中删除指定 sheetKey 的数据（新版+旧版）。
+ * 处理删除后空对象的清理。
+ *
+ * @param msg 聊天消息对象
+ * @param sheetKeys 要删除的 sheetKey 列表
+ * @returns 是否发生了变化
+ */
 export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): boolean {
     if (!msg || !Array.isArray(sheetKeys) || sheetKeys.length === 0) return false;
 
     let msgChanged = false;
     const sheetKeySet = new Set(sheetKeys);
 
+    // ── 新版：按标签分组（对该消息内所有标签槽执行删除） ──
     const isolated = parseIsolatedDataField(msg);
     if (isolated) {
         const nextIsolated = cloneScopedConfigData_ACU(isolated);
@@ -1098,6 +1282,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
             const tagData = nextIsolated[tagKey];
             if (!tagData || typeof tagData !== 'object') return;
 
+            // 删除 independentData 中的指定 sheetKey
             if (tagData.independentData && typeof tagData.independentData === 'object') {
                 sheetKeys.forEach(k => {
                     if (tagData.independentData[k]) {
@@ -1107,6 +1292,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
                 });
             }
 
+            // 从 modifiedKeys 中移除
             if (Array.isArray(tagData.modifiedKeys)) {
                 sheetKeys.forEach(k => {
                     const r = removeFromArray(tagData.modifiedKeys, k);
@@ -1117,6 +1303,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
                 });
             }
 
+            // 从 updateGroupKeys 中移除
             if (Array.isArray(tagData.updateGroupKeys)) {
                 sheetKeys.forEach(k => {
                     const r = removeFromArray(tagData.updateGroupKeys, k);
@@ -1141,6 +1328,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
         }
     }
 
+    // ── 旧版：独立数据 ──
     if (msg.TavernDB_ACU_IndependentData && typeof msg.TavernDB_ACU_IndependentData === 'object') {
         const next = cloneScopedConfigData_ACU(msg.TavernDB_ACU_IndependentData);
         let indepChanged = false;
@@ -1165,6 +1353,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
         }
     }
 
+    // ── 旧版：ModifiedKeys / UpdateGroupKeys ──
     if (Array.isArray(msg.TavernDB_ACU_ModifiedKeys)) {
         let next = [...msg.TavernDB_ACU_ModifiedKeys];
         let any = false;
@@ -1184,6 +1373,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
         if (any) { msg.TavernDB_ACU_UpdateGroupKeys = next; msgChanged = true; }
     }
 
+    // ── 旧版：标准表 ──
     if (msg.TavernDB_ACU_Data && typeof msg.TavernDB_ACU_Data === 'object') {
         const next = cloneScopedConfigData_ACU(msg.TavernDB_ACU_Data);
         let dataChanged = false;
@@ -1205,6 +1395,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
         }
     }
 
+    // ── 旧版：摘要表 ──
     if (msg.TavernDB_ACU_SummaryData && typeof msg.TavernDB_ACU_SummaryData === 'object') {
         const next = cloneScopedConfigData_ACU(msg.TavernDB_ACU_SummaryData);
         let summaryChanged = false;
@@ -1229,6 +1420,11 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
     return msgChanged;
 }
 
+/**
+ * 清除消息上所有 TavernDB_ACU_* 表格数据字段（用于重置）。
+ *
+ * @param msg 聊天消息对象
+ */
 export function clearAllTableFields_ACU(msg: any): void {
     if (!msg) return;
     MESSAGE_TABLE_FIELDS_ACU.forEach(field => {
@@ -1236,6 +1432,20 @@ export function clearAllTableFields_ACU(msg: any): void {
     });
 }
 
+/**
+ * 只读残留扫描：返回消息上仍存在的本地表格数据字段名（含字符串/损坏值形态）。
+ *
+ * 硬清空事务必须：
+ * 1. 保存前调用本函数，若存在残留则拒绝严格保存（fail-closed）；
+ * 2. 保存成功后再次调用，复核 post-condition，任一字段残留视为清空未生效。
+ *
+ * 与 hasAnyTableData_ACU 的区别：本函数按字段名精确判定，覆盖 LocalMessageAnchor、
+ * ModifiedKeys、UpdateGroupKeys 与 `_acu_local_template_base_state_seeded` 等
+ * 非表格 payload 的本地数据痕迹，且不依赖隔离匹配。
+ *
+ * @param msg 聊天消息对象
+ * @returns 仍存在的本地表格数据字段名列表（无残留时为空数组）
+ */
 export function scanResidualTableFields_ACU(msg: any): string[] {
     if (!msg || typeof msg !== 'object') return [];
     const residual: string[] = [];
@@ -1247,6 +1457,13 @@ export function scanResidualTableFields_ACU(msg: any): string[] {
     return residual;
 }
 
+/**
+ * 只读残留扫描：返回 chat[0] 上仍存在的聊天级 scope/Guide 镜像字段名。
+ * 硬清空后与 peek*Container 的 null 断言配合使用，覆盖 legacy 与 metadata 镜像。
+ *
+ * @param chat 聊天消息数组
+ * @returns 仍存在的首条消息 scope/Guide 字段名列表
+ */
 export function scanResidualFirstMessageScopeFields_ACU(chat: unknown[]): string[] {
     const first = Array.isArray(chat) && chat.length > 0 ? chat[0] : null;
     if (!first || typeof first !== 'object') return [];
@@ -1259,6 +1476,25 @@ export function scanResidualFirstMessageScopeFields_ACU(chat: unknown[]): string
     return residual;
 }
 
+/**
+ * 按隔离标签清空单条消息上的表格数据（精确版 clearAllTableFields）。
+ *
+ * 与 clearAllTableFields_ACU 的区别：
+ * - clearAllTableFields_ACU：无差别删除所有标签的所有字段，会误删同一消息上其他标签的数据。
+ * - 本函数：只删除当前隔离标签下的数据；如果消息上还有其他标签的数据则保留。
+ *
+ * 清理范围：
+ * 1. 新版 IsolatedData[isolationKey] 槽 → 删除该标签槽；若容器变空则删除整个 IsolatedData 字段。
+ * 2. 旧版兼容字段（IndependentData / Data / SummaryData / ModifiedKeys / UpdateGroupKeys / Identity）
+ *    → 仅在 isolationConfig 不启用隔离或该消息的 Identity 匹配当前隔离代码时才删除。
+ *    这样可以避免把同一消息上属于其他隔离标签的旧版数据误删。
+ * 3. 不删除消息正文（mes）、不删除非表格业务字段。
+ *
+ * @param msg 聊天消息对象
+ * @param isolationKey 当前隔离标签键名
+ * @param isolationConfig 隔离配置（用于判断旧版字段是否属于当前标签）
+ * @returns 是否有任何字段被修改（用于调用方决定是否 saveChat）
+ */
 export function clearTableFieldsForIsolation_ACU(
     msg: any,
     isolationKey: string,
@@ -1268,11 +1504,14 @@ export function clearTableFieldsForIsolation_ACU(
 
     let changed = false;
 
+    // ── 新版：删除指定隔离标签的槽 ──
     const container = parseIsolatedDataField(msg);
     if (container && container[isolationKey]) {
+        // 不就地 delete——container 可能是解析缓存或消息原对象；浅拷贝后整体换字段。
         const nextContainer = { ...container };
         delete nextContainer[isolationKey];
         changed = true;
+        // 如果容器里已经没有任何标签槽了，删除整个字段
         if (Object.keys(nextContainer).length === 0) {
             delete msg.TavernDB_ACU_IsolatedData;
         } else {
@@ -1280,6 +1519,10 @@ export function clearTableFieldsForIsolation_ACU(
         }
     }
 
+    // ── 旧版：仅在消息属于当前隔离标签时才删除 ──
+    // 判断条件与 mergeAllIndependentTables_ACU 中的 legacy 兼容逻辑一致：
+    // - 隔离启用：msg.TavernDB_ACU_Identity === code 时匹配
+    // - 隔离关闭（无标签模式）：msg.TavernDB_ACU_Identity 不存在时匹配
     if (isLegacyMatchForIsolation_ACU(msg, isolationConfig)) {
         if (msg.TavernDB_ACU_IndependentData) {
             delete msg.TavernDB_ACU_IndependentData;
@@ -1310,7 +1553,21 @@ export function clearTableFieldsForIsolation_ACU(
     return changed;
 }
 
+// ════════════════════════════════════════════════════════════════
+// 辅助类
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * 检查消息是否包含任何表格数据（新版或旧版）。
+ * 可选传入 isolationKey 和 isolationConfig 来限定检查范围。
+ *
+ * @param msg 聊天消息对象
+ * @param isolationKey 可选，指定检查的隔离标签。`''` 是合法的默认槽键（直读 container['']）；
+ *   仅 undefined/null（未传）才做「任意标签有数据即真」的容器级检查——两者不得混同，
+ *   否则隔离关闭时对默认槽的询问会退化成「别的标签有数据也返回 true」。
+ * @param isolationConfig 可选，用于旧版数据的隔离匹配
+ * @returns 是否包含表格数据
+ */
 export function hasAnyTableData_ACU(
     msg: any,
     isolationKey?: string | null,
@@ -1318,11 +1575,13 @@ export function hasAnyTableData_ACU(
 ): boolean {
     if (!msg) return false;
 
+    // 检查新版 IsolatedData
     if (isolationKey !== undefined && isolationKey !== null) {
         const tagData = readIsolatedTagData_ACU(msg, isolationKey);
         if (tagData?.independentData && Object.keys(tagData.independentData).some(k => k.startsWith('sheet_'))) {
             return true;
         }
+        // V2 存储帧同样是表格数据（判据与 storage-strategy-resolver 的 isV2TagData_ACU 一致）。
         const frame = (tagData as any)?.storageFrame;
         if (frame && typeof frame === 'object' && frame.version === 2 && Array.isArray(frame.logEntries)) {
             return true;
@@ -1334,6 +1593,7 @@ export function hasAnyTableData_ACU(
         }
     }
 
+    // 检查旧版数据（如果提供了隔离配置，先检查匹配）
     if (isolationConfig && !isLegacyMatchForIsolation_ACU(msg, isolationConfig)) {
         return false;
     }
@@ -1345,6 +1605,13 @@ export function hasAnyTableData_ACU(
     return false;
 }
 
+/**
+ * 深拷贝 IsolatedData 容器（安全修改用）。
+ * 如果字段不存在或解析失败，返回空对象。
+ *
+ * @param msg 聊天消息对象
+ * @returns 深拷贝后的 IsolatedData 容器
+ */
 export function cloneIsolatedData_ACU(msg: any): IsolatedDataContainer_ACU {
     const container = parseIsolatedDataField(msg);
     if (!container) return {};
@@ -1352,16 +1619,47 @@ export function cloneIsolatedData_ACU(msg: any): IsolatedDataContainer_ACU {
 }
 
 
+// ════════════════════════════════════════════════════════════════
+// 向量 metadata patch 边界（V1/V2 表存储投影保留专用）
+// ════════════════════════════════════════════════════════════════
 
+/**
+ * metadata patch 越权修改非批准字段时的稳定错误码。
+ *
+ * 该错误表示调用方向 metadata patch API 传入（或试图修改）了表存储投影字段。
+ * 这不是表数据写入，而是 API 契约违规，必须 fail-closed，不得降级为整槽写入，
+ * 也不得调用宿主保存。整槽写入原语（writeIsolatedTagData_ACU，及其 Legacy-V1
+ * payload 屏障）已随 V2 存储协议定型删除：表内容的唯一合法写入口就是下面这个
+ * allowlist patch，allowlist 本身就是比「识别 V1 payload 后拒绝」更强的约束。
+ * （模块内另有若干 purge 路径只删键后整体挂回、模块外另有 V1→V2 槽升级赋值，
+ * 它们都不写入表内容，故不受此约束。）
+ */
 export const ISOLATED_TAG_METADATA_PATCH_FORBIDDEN_ACU = 'ISOLATED_TAG_METADATA_PATCH_FORBIDDEN_ACU' as const;
 
+/**
+ * metadata patch 的预期条件冲突错误码。
+ *
+ * 表示调用方声明的 expected indexId / revision 与提交时真实槽不一致，
+ * 用于并发保护；不伪装成宿主保存失败。
+ */
 export const ISOLATED_TAG_METADATA_PATCH_CONFLICT_ACU = 'ISOLATED_TAG_METADATA_PATCH_CONFLICT_ACU' as const;
 
+/**
+ * metadata patch 批准字段白名单。
+ *
+ * 只允许修改向量 metadata 字段；表存储投影（storageFrame、independentData、
+ * incrementalData、modifiedKeys、updateGroupKeys、_acu_*）及未知扩展字段
+ * 一律不允许出现在 patch 中。新增批准字段必须先经过 contract 评审。
+ */
 export const ISOLATED_TAG_METADATA_PATCH_ALLOWLIST_ACU: readonly string[] = [
     'summaryVectorIndexState',
     'summaryVectorIndexManifest',
 ] as const;
 
+/**
+ * 返回 tagData 中不属于批准白名单的字段清单（表投影 + 未知扩展字段）。
+ * vectorMemoryState 未列入白名单，因此也在此列（不允许 patch 修改）。
+ */
 function collectNonAllowlistedTagFields_ACU(tagData: Record<string, any>): string[] {
     return Object.keys(tagData).filter((key) => !ISOLATED_TAG_METADATA_PATCH_ALLOWLIST_ACU.includes(key as any));
 }
@@ -1374,6 +1672,13 @@ function isDeepEqualJson_ACU(left: unknown, right: unknown): boolean {
     }
 }
 
+/**
+ * 校验候选 tagData 与当前槽的非白名单字段 key 集合一致。
+ *
+ * 这是 O(字段数) 的不变量检查而非深比较：候选由当前槽 clone 后仅 patch 白名单
+ * 字段构造，因此表投影值在构造上不可能改变；此处只防御未来误用（例如在 clone
+ * 后意外改动表字段引用），禁止对大型表做完整 JSON stringify 指纹。
+ */
 function hasEquivalentTableProjection_ACU(
     currentTagData: Record<string, any> | null,
     candidateTagData: Record<string, any>,
@@ -1387,12 +1692,32 @@ function hasEquivalentTableProjection_ACU(
     return true;
 }
 
+/**
+ * 原子 metadata patch：只允许修改批准白名单字段，保留表存储投影逐字段不变。
+ *
+ * 约束：
+ * - 调用方只能传 patch（批准字段），不能传整份 tag snapshot。
+ * - 提交时从消息重新读取最新槽（不接收外部 I/O 前捕获的 stale snapshot）。
+ * - 全部校验在真实消息赋值前完成；失败时消息引用与值均不变。
+ * - patch 不携带表字段时通过投影等价校验，V1/V2 表数据原样保留。
+ * - patch 值语义固定：`undefined` 表示不修改该字段；`null` 表示删除该字段。
+ * - 不调用宿主保存（保存由上层事务负责）。
+ *
+ * @param msg 聊天消息对象
+ * @param isolationKey 隔离标签键名
+ * @param patch 批准字段的增量修改（仅白名单 key）
+ * @param options.expectedIndexId 可选 CAS 条件：当前槽必须存在该 indexId
+ * @returns { changed: boolean; tagData: IsolationTagData_ACU | null }
+ */
 export function patchIsolatedTagMetadata_ACU(
     msg: any,
     isolationKey: string,
     patch: Partial<Pick<IsolationTagData_ACU, 'summaryVectorIndexState' | 'summaryVectorIndexManifest'>>,
     options?: { expectedIndexId?: string },
 ): { changed: boolean; tagData: IsolationTagData_ACU | null } {
+    // isolationKey==null 才拒绝：'' 是数据隔离关闭时的合法默认槽（getCurrentIsolationKey_ACU 缺省），
+    // 旧 !isolationKey 守卫会把默认槽的全部向量指针写入/删除静默 no-op——
+    // 指针永不落盘导致每轮楼层更新全量重嵌重建，删除路径恒报「没有可删除的索引」（见 readIsolatedTagData 同文件 '' 直读口径）。
     if (!msg || isolationKey == null) return { changed: false, tagData: null };
     if (!isObjectRecord_ACU(patch)) {
         const error = new Error(
@@ -1402,6 +1727,7 @@ export function patchIsolatedTagMetadata_ACU(
         throw error;
     }
 
+    // 1. 白名单校验：任何非批准 key 直接拒绝（赋值前，含 undefined 值 key）。
     const patchKeys = Object.keys(patch);
     const forbiddenKeys = patchKeys.filter((key) => !ISOLATED_TAG_METADATA_PATCH_ALLOWLIST_ACU.includes(key as any));
     if (forbiddenKeys.length > 0) {
@@ -1412,11 +1738,14 @@ export function patchIsolatedTagMetadata_ACU(
         (error as any).code = ISOLATED_TAG_METADATA_PATCH_FORBIDDEN_ACU;
         throw error;
     }
+    // 值为 undefined 的 key 表示不修改该字段。
     const effectivePatchKeys = patchKeys.filter((key) => (patch as Record<string, any>)[key] !== undefined);
 
+    // 2. 提交时重新读取当前容器与槽（不信任调用方传入的 stale snapshot）。
     const container = readIsolatedDataContainer_ACU(msg);
     const currentTagData = (container && isObjectRecord_ACU(container[isolationKey])) ? container[isolationKey] : null;
 
+    // 3. CAS 条件：expectedIndexId 必须与当前槽 indexId 一致。
     const expectedIndexId = options?.expectedIndexId;
     if (expectedIndexId != null) {
         const currentManifest = currentTagData?.summaryVectorIndexManifest || currentTagData?.summaryVectorIndexState?.manifest || null;
@@ -1431,6 +1760,7 @@ export function patchIsolatedTagMetadata_ACU(
         }
     }
 
+    // 4. 构造候选：从当前槽 clone 后仅 patch 白名单字段；无槽时构造最小槽。
     const baseTagData: Record<string, any> = currentTagData ? cloneScopedConfigData_ACU(currentTagData) : {};
     const candidateTagData: Record<string, any> = { ...baseTagData };
     for (const key of effectivePatchKeys) {
@@ -1442,6 +1772,7 @@ export function patchIsolatedTagMetadata_ACU(
         }
     }
 
+    // 5. 投影等价校验：非白名单字段（表投影 + 未知字段）必须与当前槽逐字段一致。
     if (currentTagData) {
         if (!hasEquivalentTableProjection_ACU(currentTagData, candidateTagData)) {
             const error = new Error(
@@ -1452,6 +1783,7 @@ export function patchIsolatedTagMetadata_ACU(
             throw error;
         }
     } else {
+        // 无槽时：候选不得包含任何非白名单字段（最小 metadata-only 槽）。
         const nonAllowlisted = collectNonAllowlistedTagFields_ACU(candidateTagData);
         if (nonAllowlisted.length > 0) {
             const error = new Error(
@@ -1463,12 +1795,20 @@ export function patchIsolatedTagMetadata_ACU(
         }
     }
 
+    // 6. no-op 检测：仅比较被 patch 的批准字段（不序列化表投影），
+    //    全部等价时不制造新容器、不赋值。
     const patchedValuesEqual = effectivePatchKeys.every((key) => isDeepEqualJson_ACU(
         currentTagData ? (currentTagData as Record<string, any>)[key] : undefined,
         (candidateTagData as Record<string, any>)[key],
     ));
     if (currentTagData && patchedValuesEqual) return { changed: false, tagData: currentTagData };
 
+    // 7. 一次赋值：替换整槽（新槽或更新槽）。
+    //    必须构造新容器对象再整体赋值，禁止就地修改原容器：
+    //    上层事务快照保存的是容器字段引用，就地改槽会让快照引用指向
+    //    同一被污染对象，导致 strict save 失败时无法回滚对象容器
+    //    （字符串容器因替换成新对象不受影响）。浅拷贝容器 + 槽 clone，
+    //    不序列化表投影，符合性能约束。
     const currentContainer = readIsolatedDataContainer_ACU(msg);
     const nextContainer = isObjectRecord_ACU(currentContainer)
         ? { ...currentContainer, [isolationKey]: candidateTagData }

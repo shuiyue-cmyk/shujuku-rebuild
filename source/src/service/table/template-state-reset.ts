@@ -24,6 +24,7 @@ type PreparedTemplate = {
   templateData: Record<string, any>;
   normalizationAudit: TemplateRowIdNormalizationAudit_ACU[];
 };
+// Chat metadata stores scope/guide outside message fields, so both containers are snapshotted explicitly below.
 const MESSAGE_FIELDS = ['TavernDB_ACU_IsolatedData', 'TavernDB_ACU_Data', 'TavernDB_ACU_SummaryData', 'TavernDB_ACU_IndependentData', 'TavernDB_ACU_Identity', 'TavernDB_ACU_ModifiedKeys', 'TavernDB_ACU_UpdateGroupKeys', 'TavernDB_ACU_TableHeaderGuide', '_acu_local_template_base_state_seeded'];
 
 function clone<T>(value: T): T { return value === undefined ? value : JSON.parse(JSON.stringify(value)); }
@@ -53,6 +54,8 @@ function prepareTemplate(templateData: Record<string, any>): PreparedTemplate {
     sheet.sourceData = sheet.sourceData && typeof sheet.sourceData === 'object' && !Array.isArray(sheet.sourceData)
       ? sheet.sourceData
       : {};
+    // Stable keys replace transport/random keys. Keep the displaced explicit identities so
+    // later SQL/Strict-JSON requests can still resolve the same logical sheet deterministically.
     sheet.sourceData.tableAliases = [...new Set([...declaredAliases, oldKey, previousUid]
       .map(value => String(value || '').trim())
       .filter(Boolean))];
@@ -107,6 +110,9 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
     if (!guideData) throw new Error('无法从初始化模板生成聊天指导表。');
     if (!scopeStillCurrent()) return scopeChangedResult();
     if (getCurrentStorageMode() === 'sqlite') {
+      // 运行时模板注入路径（initGameSession/模板面板）与 table-import-service.ts:132 语义一致：
+      // 非法显式 DDL 允许降级为 fallback schema，避免「导入面板能过、API 注入被硬拦」的不一致。
+      // 持久化契约校验（storage-frame-v2-persist.ts:3190）保持严格，不在此处放宽。
       await hydrateTableDataStrict_ACU(prepared, { allowRuntimeDdlFallback: true });
       if (!scopeStillCurrent()) return scopeChangedResult();
     }
@@ -130,6 +136,9 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
       const previousScope = clone(peekChatScopedConfigContainer_ACU(chat));
       const previousGuide = clone(peekChatSheetGuideContainer_ACU(chat));
       let primarySaveAttempted = false;
+      // TT 帧架构语义：重置只搬表格 full 根、正文不动，因此续写资料保留、
+      // 基线跟随到新 init 根（与 bridge/boundary 的 notify 口径一致）。
+      // 不清空资料字段：清空会误删与正文仍对应的用户故事资产。
       let materialSnapshots: ReturnType<typeof snapshotMaterialCheckpointFields_ACU> | null = null;
       try {
         for (const message of chat) {
@@ -139,6 +148,9 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
             delete isolated[isolationKey];
             if (Object.keys(isolated).length === 0) delete message.TavernDB_ACU_IsolatedData;
           } else if (typeof isolated === 'string') {
+            // 遗留字符串形态容器同样要清掉当前隔离键的旧槽，否则「游戏初始化」
+            // 后该楼层仍带着本标签的旧数据（与对象形态口径不一致）。解析成功才改写并按对象形态
+            // 回写（repo 层既有约定）；解析失败的损坏串原样保留，不静默销毁。
             const parsedContainer = readIsolatedDataContainer_ACU(message);
             if (parsedContainer) {
               const nextContainer = { ...parsedContainer };
@@ -164,6 +176,7 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
           context: { messageIndex: targetIndex, aiFloor: countAiFloors_ACU(chat.slice(0, targetIndex + 1)), isolationKey },
         });
         if (!checkpoint.checkpoint) throw new Error(checkpoint.error);
+        // frame 拼装 + 单根断言收敛到 persist 层统一入口，违例抛错走下方快照回滚
         writeInitFullCheckpointFrameV2_ACU({ chat, targetIndex, isolationKey, checkpoint: checkpoint.checkpoint });
         const target = chat[targetIndex];
         if (settings_ACU.dataIsolationEnabled) target.TavernDB_ACU_Identity = settings_ACU.dataIsolationCode;

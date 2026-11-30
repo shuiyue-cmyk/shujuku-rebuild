@@ -1,4 +1,21 @@
-// @vitest-environment jsdom
+/** @vitest-environment jsdom */
+/**
+ * tests/presentation-v2/visualizer/visualizer-external-refresh-dedup.test.ts
+ * 可视化器双触发去重 + revision 相等跳过。
+ *
+ * 同一轮提交里两条独立路径都会请求「刷新可视化器」，最终都只 ++externalRefreshTick，
+ * 编辑器据此整表重载（loadFromCurrentContext → loadSnapshot，两次全库 JSON 往返）：
+ *   ① presentation/components/pipeline-ui-helpers：数据合并后 200ms 刷一次；
+ *   ② presentation-v2 的模板运行时提交通知（useTemplateRuntimeChangeListener）。
+ * 本文件用真实的两条触发链（真实 listener、真实 UI surface 注册、真实 store/composable）验证：
+ *   · 同一轮两条触发 → 只重载一次（原来两次）；
+ *   · 连续两次无变化刷新 → 零重载；
+ *   · 真有外部变化 → 仍进草稿（草稿拿到新值）；
+ *   · 脏草稿与「窗口内变脏」都只记冲突，绝不覆盖用户改动。
+ *
+ * 第三条路径（watchChatChanged_ACU）直连 loadFromCurrentContext，不经 tick，
+ * 因此永不被合并窗口吞掉：切聊后立刻读到新聊天数据，由「切聊直连重载」用例钉住。
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, watch } from 'vue';
 
@@ -37,8 +54,10 @@ vi.mock('../../../src/service/worldbook/injection-engine', () => ({
 vi.mock('../../../src/presentation-v2/stores/toast-store', () => ({
   useToastStore: () => ({ info: vi.fn(), warning: vi.fn() }),
 }));
+// presentation 侧依赖：只留 UI 通知与状态面板两个旁路。
 vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableUpdate: vi.fn() } } }));
 vi.mock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logWarn_ACU: vi.fn(), logError_ACU: vi.fn() }));
+// 外部刷新桥经 mount 拿 pinia：本文件不挂真实 app，直接交出测试用的 pinia。
 vi.mock('../../../src/presentation-v2/bootstrap/mount', () => ({
   getAcuV2PiniaForBridge: () => mocks.pinia,
   openAcuV2App: vi.fn(async () => undefined),
@@ -57,11 +76,13 @@ async function setupSurface() {
   setActivePinia(pinia);
   const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
   const { useVisualizerData } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerData');
+  // 外部刷新桥经 mount 拿 pinia，本文件不挂真实 app，直接交出这一份。
   mocks.pinia = pinia;
   const store = useVisualizerStore();
   const data = useVisualizerData();
   store.open({ source: 'external-api', wasShellOpen: true, previousPageId: 'dashboard' });
 
+  // 与 VisualizerSurface.vue 里同款的外挂监听：tick 变化即整表重载。
   const reloads: number[] = [];
   const stopWatch = watch(
     () => store.externalRefreshTick,
@@ -73,6 +94,7 @@ async function setupSurface() {
   return { store, data, reloads, stopWatch, loadSnapshot, pinia };
 }
 
+/** 挂载真实的模板运行时提交通知监听（触发源②）。 */
 async function mountRuntimeListener(pinia: any) {
   const { createApp, h } = await import('vue');
   const listener = await import('../../../src/presentation-v2/composables/useTemplateRuntimeChangeListener');
@@ -108,16 +130,20 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     const { registerUiSurface_ACU } = await import('../../../src/shared/ui-surface-registry');
     const { refreshMergedDataAndNotifyWithUI_ACU } = await import('../../../src/presentation/components/pipeline-ui-helpers');
 
+    // 初次载入（建立 loadedSourceRevision）。
     await data.loadFromCurrentContext();
     loadSnapshot.mockClear();
     expect(reloads).toHaveLength(0);
 
+    // 本轮提交发布了新数据（外部写入 → 新的内存表数据对象）。
     mocks.data = sheet('角色状态', '紧张');
 
+    // 触发源②：模板运行时提交通知（真实 listener → requestVisualizerExternalRefresh_ACU）。
     const { notifyTemplateRuntimeCommitted_ACU } = await import('../../../src/shared/template-runtime-change');
     notifyTemplateRuntimeCommitted_ACU();
     await Promise.resolve();
     await nextTick();
+    // 触发源①：数据合并后 UI 刷新（真实 pipeline-ui-helpers → 200ms → surface.refreshVisualizer）。
     registerUiSurface_ACU({
       openSettings: vi.fn(async () => true),
       openVisualizer: vi.fn(async () => true),
@@ -129,6 +155,7 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     await vi.advanceTimersByTimeAsync(200);
     await merged;
 
+    // 两条都落在同一个合并窗口内：此刻还没结算，不应产生任何重载。
     expect(store.externalRefreshTick).toBe(0);
     expect(loadSnapshot).not.toHaveBeenCalled();
 
@@ -138,6 +165,7 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     expect(store.externalRefreshTick).toBe(1);
     expect(reloads).toHaveLength(1);
     expect(loadSnapshot).toHaveBeenCalledTimes(1);
+    // 外部更新仍然自动进草稿。
     expect(store.currentSheet.content[1][1]).toBe('紧张');
 
     app.unmount();
@@ -151,6 +179,7 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     await data.loadFromCurrentContext();
     loadSnapshot.mockClear();
 
+    // 请求确实走到了真实外部刷新桥（未打开时会被忽略；这里已打开，走到 revision 判定）。
     expect(requestVisualizerExternalRefresh_ACU).toBeDefined();
     const { readVisualizerSourceRevision_ACU } = await import('../../../src/service/visualizer/visualizer-source-revision');
     const revision = readVisualizerSourceRevision_ACU();
@@ -190,16 +219,20 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     await data.loadFromCurrentContext();
     loadSnapshot.mockClear();
 
+    // 窗口开着的时候切聊：外部数据换成另一条聊天的内容。
     mocks.chatKey = 'chat-b';
     mocks.data = sheet('事件记录', '初遇');
+    // 先发一个外部刷新请求（窗口开着，未结算）。
     const { readVisualizerSourceRevision_ACU } = await import('../../../src/service/visualizer/visualizer-source-revision');
     expect(store.requestExternalRefresh(readVisualizerSourceRevision_ACU())).toBe('refreshed');
 
+    // 直连重载（CHAT_CHANGED 路径）立刻读到新聊天数据。
     expect(await data.loadFromCurrentContext()).toBe(true);
     expect(store.currentSheetKey).toBe('sheet_a');
     expect(store.tempData.sheet_a.name).toBe('事件记录');
     expect(loadSnapshot).toHaveBeenCalledTimes(1);
 
+    // 窗口结算时 revision 已被这次直连重载消费掉，不再重复重载。
     await vi.advanceTimersByTimeAsync(500);
     await nextTick();
     expect(store.externalRefreshTick).toBe(0);
@@ -214,11 +247,13 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     await data.loadFromCurrentContext();
     loadSnapshot.mockClear();
 
+    // ① 已脏：立刻冲突，不排窗口。
     store.setDirty(true);
     expect(store.requestExternalRefresh(readVisualizerSourceRevision_ACU())).toBe('conflicted');
     expect(store.externalRevisionChanged).toBe(true);
     expect(store.externalRefreshTick).toBe(0);
 
+    // ② 请求之后才变脏：结算时复检为冲突，不重载草稿。
     store.setDirty(false);
     store.clearExternalRefreshConflict();
     mocks.data = sheet('角色状态', '紧张');
@@ -229,6 +264,7 @@ describe('可视化器外部刷新：同轮去重 + revision 跳过', () => {
     expect(store.externalRefreshTick).toBe(0);
     expect(store.externalRevisionChanged).toBe(true);
     expect(loadSnapshot).not.toHaveBeenCalled();
+    // 用户自己的草稿改动原样保留。
     store.updateCell(0, 0, '我改的');
     expect(store.currentSheet.content[1][1]).toBe('我改的');
   });

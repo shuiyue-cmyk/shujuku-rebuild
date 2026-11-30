@@ -1,3 +1,14 @@
+/**
+ * tests/service/table/storage-frame-v2-compat-replay.test.ts
+ *
+ * 全版本兼容读取架构测试：
+ * - Tier-1 宽容回放器 replayWithLegacyTolerances_ACU 的各容忍项；
+ * - 两代 sheetKey 身份归并接入回放（截图场景：旧 key checkpoint + 新 key sheet_replace + sql_sheet_batch）；
+ * - Detailed 层自动降级链（严格失败 → tolerant 结果可用 → 异步固化）；
+ * - 固化失败（canonical 不过）时结果仍返回、不写盘；
+ * - spv79 与 compat 过渡根共存优先级；
+ * - bounded（maxMessageIndex）调用。
+ */
 import { describe, expect, it, vi } from 'vitest';
 
 const { mockLogWarn } = vi.hoisted(() => ({
@@ -251,8 +262,11 @@ describe('自动降级链（严格失败 → Tier-1 → 固化）', () => {
 
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
 
+    // 表的身份是表名：同名新 key 的 sheet_replace 接管旧表（表内容以事件数据为准，不合并行），
+    // 不再进入降级链，结果是严格可写历史；被接管的旧行数记录在 identityMerges 里。
     expect(replay?.baseKind).toBe('full_checkpoint');
     expect(replay?.requiresCheckpointConvergence).toBeFalsy();
+    // 本测试无宿主模板（无 key 偏好）：规范 key 沿用已在历史中的旧 key，事件 key 登记重定向。
     expect(replay?.identityMerges).toEqual([
       expect.objectContaining({ fromKey: NEW_KEY, toKey: 'sheet_x9k2f', supersededRows: 2 }),
     ]);
@@ -261,6 +275,7 @@ describe('自动降级链（严格失败 → Tier-1 → 固化）', () => {
       ['row_id', 'name'],
       ['1', 'SQL 改'],
     ]);
+    // 严格探针（写路径语义）得到同一结果。
     const strictProbe = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false, compatibilityMode: 'disabled' });
     expect(strictProbe?.data.sheet_x9k2f.content).toEqual(replay?.data.sheet_x9k2f.content);
     await flushPendingCompatTransitionFixations_ACU();
@@ -288,6 +303,7 @@ describe('自动降级链（严格失败 → Tier-1 → 固化）', () => {
 
       const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
 
+      // 重编号无法满足 canonical 契约（畸形行）：按原始兼容结果返回。
       expect(replay?.baseKind).toBe('compat_tolerant_replay');
       expect(replay?.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', 'a'], ['1', 'b'], '畸形行']);
 

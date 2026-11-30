@@ -1,3 +1,9 @@
+/**
+ * usePlotPresetManagement — 剧情推进抽屉的状态机（D23.3）
+ *
+ * 与 useApiPresetManagement 形态一致：drawerView = closed/manage/create/edit。
+ * edit 视图内嵌 usePlotTaskEditing，drawer 关闭时丢弃 draft。
+ */
 import { computed, reactive, ref } from 'vue';
 import { useDialogStore } from '../stores/dialog-store';
 import {
@@ -21,6 +27,7 @@ export interface PlotContextRulePair {
 
 interface PlotPresetMeta {
   name: string;
+  /** 任务数（用于管理列表的副信息）。 */
   taskCount: number;
 }
 
@@ -221,6 +228,7 @@ export function usePlotPresetManagement() {
     saveSnapshot();
   }
 
+  /** "编辑当前预设"按钮：打开抽屉并直接进入 edit 视图。 */
   function openEditCurrent(): boolean {
     const active = store.activePreset;
     if (!active) {
@@ -251,6 +259,7 @@ export function usePlotPresetManagement() {
       error.value = '至少需要一个任务。';
       return false;
     }
+    // 新建或改名与另一个已有预设重名时拒绝，不覆盖它。
     if (name !== String(originalName.value || '').trim() && store.presets.some(preset => preset.name === name)) {
       error.value = `已有名为「${name}」的预设，请换一个名字。`;
       return false;
@@ -296,6 +305,7 @@ export function usePlotPresetManagement() {
   }
 
   async function importFromJsonText(text: string): Promise<boolean> {
+    // 同名预设会被整份覆盖，先让用户确认
     const conflicts = store.listImportConflicts(text) || [];
     if (conflicts.length > 0) {
       const confirmed = await dialogStore.confirm({

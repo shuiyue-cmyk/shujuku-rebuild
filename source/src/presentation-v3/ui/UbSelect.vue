@@ -26,11 +26,16 @@
 export interface UbSelectOption {
   value: string;
   label: string;
+  /** 相邻同名分组的选项合并成一个 optgroup。 */
   group?: string;
 }
 </script>
 
 <script setup lang="ts">
+/**
+ * 原生 select：手机上直接调起系统选择器（大列表、可滚动、无遮挡），桌面跟随 color-scheme。
+ * 占位项用哨兵值，避免与业务里合法的空串选项（如"未选择"）冲突。
+ */
 import { computed } from 'vue';
 
 const PLACEHOLDER_VALUE = '__ub_placeholder__';

@@ -1,3 +1,9 @@
+/**
+ * useSqlConsole — SQL 控制台业务流编排
+ *
+ * v2 页面只依赖本 composable；SQLite provider / storage mode 调用集中在这里，
+ * 避免页面直接接触 service 单例。
+ */
 import { computed, ref, shallowRef } from 'vue';
 import type { SqlQueryResult } from '../../shared/table-storage-provider';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
@@ -100,6 +106,10 @@ export function useSqlConsole() {
     return isSqliteAvailable.value ? 'info' : 'warning';
   });
 
+  /**
+   * 换聊天后清空上一次查询结果：结果行属于切换前的聊天，
+   * 继续显示会让人照着旧行对新聊天下 SQL（写路径按当前隔离键落库）。
+   */
   function clearResult(): void {
     result.value = emptyResult();
   }
@@ -141,6 +151,7 @@ export function useSqlConsole() {
   }
 
   async function executeCurrent(): Promise<void> {
+    // 快捷键（Ctrl+Enter 连按/按住）绕过按钮忙碌态；执行中再触发会排进第二次写入。
     if (busyAction.value) return;
     const sql = sqlText.value.trim();
     if (!sql) {
@@ -199,6 +210,7 @@ export function useSqlConsole() {
         mapValue: () => null,
       });
       if (currentSqlConsoleContext().key !== executionContext.key) {
+        // 提交已成功时如实说明，否则用户回到原聊天重做会重复写入。
         const committed = commitResult.success && !(commitResult.mutationResult?.errors?.length);
         const error = committed
           ? `聊天已切换；这条 SQL 已在原聊天提交（${commitResult.mutationResult?.changes ?? 0} 行受影响），请勿在原聊天重复执行。`

@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * useTablePresetManagement — 表格模板预设管理行为
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function importManagement() {

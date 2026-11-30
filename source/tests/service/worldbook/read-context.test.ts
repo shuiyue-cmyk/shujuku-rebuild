@@ -1,3 +1,7 @@
+/**
+ * tests/service/worldbook/read-context.test.ts
+ * 请求级世界书读取上下文：物理去重、受限并发、abort/scope 失效、invalidate 与统计。
+ */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const { mockGetLorebookEntries, mockListLorebooks } = vi.hoisted(() => ({
@@ -57,9 +61,10 @@ describe('物理书名级去重', () => {
     mockListLorebooks.mockResolvedValue(['书⚔', '书⚔\uFE0E', 'ＡＢ\u200BＣ']);
     const context = createContext();
 
-    expect(await context.resolveBookName('书⚔')).toBe('书⚔');
+    expect(await context.resolveBookName('书⚔')).toBe('书⚔'); // 列表存在精确项：精确匹配优先
+    // 请求名带 FE0F，列表无严格相等项（只有 FE0E 变体），且归一化后与两项都同键 → 多解拒绝
     expect(await context.resolveBookName('书⚔\uFE0F')).toBeNull();
-    expect(await context.resolveBookName('ABC')).toBe('ＡＢ\u200BＣ');
+    expect(await context.resolveBookName('ABC')).toBe('ＡＢ\u200BＣ'); // 归一化唯一
     expect(await context.resolveBookName('')).toBeNull();
   });
 

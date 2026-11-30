@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * useSqlConsole.test — SQL 控制台 composable
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function mockSqlConsoleDeps(opts: {

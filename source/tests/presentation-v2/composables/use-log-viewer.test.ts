@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * useLogViewer — v9.5.4 修复钉（导出全量 / 暂停 O(1) 封顶 / 清空广播）
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { type App, createApp, defineComponent, h } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';

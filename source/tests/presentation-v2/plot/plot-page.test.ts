@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * PlotPage 集成 — D23 剧情推进页骨架
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
@@ -132,6 +136,7 @@ async function saveSheet(layer: HTMLElement): Promise<void> {
 describe('PlotPage', () => {
 
   it('发送体验分节暴露伪装发送楼层开关：默认关闭，点击可开启并落盘', async () => {
+    // 老设置无该键：store 必须归一为 false（可选项默认关闭），不能因 undefined 而开启。
     const { mount, settings } = await mountPlotPage();
     expect(settings.plotSettings.pendingDisguiseEnabled).not.toBe(true);
 

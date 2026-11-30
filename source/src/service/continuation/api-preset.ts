@@ -14,8 +14,11 @@ export interface ContinuationResolvedApiPreset_ACU {
   apiMode: ApiPresetApiMode_ACU;
   apiConfig: ApiPresetApiConfig_ACU;
   tavernProfile: string;
+  /** 预设级非预填充支持（本库定制透传）。可选：缺省时消费端回退全局设置。 */
   nonPrefillSupport?: boolean;
+  /** 预设级公益站限速（本库定制透传）。仅固定预设显式开启时为 true。 */
   publicServiceMode?: boolean;
+  /** 预设级 JSON 格式化输出（本库定制透传）。可选：缺省时消费端视为关闭。 */
   jsonFormatOutput?: boolean;
 }
 
@@ -55,12 +58,27 @@ export function resolveContinuationApiPreset_ACU(settings: Pick<ContinuationSett
 
 type AgentApiPresetSettings_ACU = Pick<ContinuationSettings_ACU, 'apiPresetMode' | 'fixedApiPresetName'> & Partial<Pick<ContinuationSettings_ACU, 'agentApiPresets'>>;
 
+/**
+ * 计算某个角色的生效渠道模式：inherit 回落到全局 apiPresetMode。
+ * 波次并发规则据此判定是否需要串行（current 模式走主 API，不支持并发内部请求）。
+ * @param settings 续写设置
+ * @param role 渠道角色
+ * @returns 'current' 或 'fixed'
+ */
 export function effectiveAgentApiPresetMode_ACU(settings: AgentApiPresetSettings_ACU, role: ContinuationAgentApiPresetRole_ACU): 'current' | 'fixed' {
   const choice = settings.agentApiPresets?.[role];
   if (!choice || choice.mode === 'inherit') return settings.apiPresetMode;
   return choice.mode;
 }
 
+/**
+ * 按角色解析 AI 渠道。inherit（或缺失配置）沿用全局解析；
+ * current/fixed 以角色自己的配置复用同一 fail-closed 解析逻辑。
+ * @param settings 续写设置
+ * @param role 渠道角色（main/outline/maintainer/mainlinePlanner/beatPlanner/reviewer）
+ * @param phase 出错时记录的阶段
+ * @returns 解析后的渠道；固定预设缺失时抛 CONTINUATION_API_PRESET_MISSING
+ */
 export function resolveContinuationAgentApiPreset_ACU(settings: AgentApiPresetSettings_ACU, role: ContinuationAgentApiPresetRole_ACU, phase: ContinuationErrorPhase_ACU, dependencies: ContinuationApiPresetDependencies_ACU = defaultDependencies_ACU): ContinuationResolvedApiPreset_ACU {
   const choice = settings.agentApiPresets?.[role];
   if (!choice || choice.mode === 'inherit') return resolveContinuationApiPreset_ACU(settings, phase, dependencies);

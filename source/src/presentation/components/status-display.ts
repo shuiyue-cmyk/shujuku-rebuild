@@ -1,6 +1,7 @@
 import { getCurrentWorldbookConfig_ACU } from '../../service/settings/settings-readers';
 import { jQuery_API_ACU } from '../dom-utils';
 
+// status-display.ts — 手动更新的交火索引提示 + 填表停止按钮绑定
 
   export function shouldShowVectorMemoryManualUpdateWarning_ACU() {
     try {

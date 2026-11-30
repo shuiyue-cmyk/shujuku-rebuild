@@ -14,6 +14,9 @@ function buildTemplateRecoveryConfirmMessage_ACU(action: TemplateRecoveryGuardAc
   return `无法确认当前聊天历史可以安全恢复；已保留当前标识本地数据，${actionText}已取消。请先在数据管理中诊断并完成恢复收敛，或备份/导出聊天后排查恢复错误。${detail}`;
 }
 
+/**
+ * 保存或切换模板前检查当前聊天历史能否安全恢复。失败时仅提示。
+ */
 export async function ensureTemplateRecoveryReady_ACU(
   action: TemplateRecoveryGuardAction_ACU,
 ): Promise<TemplateRecoveryGuardResult_ACU> {

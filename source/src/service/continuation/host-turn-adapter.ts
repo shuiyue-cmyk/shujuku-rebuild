@@ -3,9 +3,12 @@ import { SillyTavern_API_ACU } from '../../shared/host-api';
 
 export type ContinuationHostRetryMode_ACU = 'regenerate' | 'generate';
 
+/** Minimal host boundary: only final plain text may reach SillyTavern input. */
 export interface ContinuationHostTurnAdapter_ACU {
   send(instruction: string): boolean;
+  /** 复用酒馆自己的生成链路：regenerate 会删末 AI 楼；generate 只对已有用户楼要回复。 */
   retryGeneration(mode: ContinuationHostRetryMode_ACU): boolean;
+  /** 打断酒馆正在进行的正文生成；宿主 API 不可用时静默跳过。 */
   stopGeneration(): void;
 }
 

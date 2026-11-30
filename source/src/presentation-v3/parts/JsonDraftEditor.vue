@@ -19,6 +19,7 @@
 </template>
 
 <script setup lang="ts">
+/** 原始 JSON 编辑块：默认收起，展开后可改草稿、放弃或保存（续写资料各模块共用）。 */
 import { ref } from 'vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';

@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * ContentReplacePage 集成 — 正文替换页分节与关键交互
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createSettings() {
@@ -126,6 +130,7 @@ describe('ContentReplacePage', () => {
     expect(document.querySelector('.ub-picker-panel__star')).toBeNull();
     Array.from(document.querySelectorAll<HTMLElement>('.ub-picker-panel__item')).find(item => item.textContent?.includes('默认优化'))!.click();
     await tick();
+    // 当前是自定义提示词：确认切换
     const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
     useDialogStore().submitActive();
     await tick();
@@ -156,6 +161,7 @@ describe('ContentReplacePage', () => {
     await tick();
     Array.from(document.querySelectorAll<HTMLElement>('.ub-picker-panel__item')).find(item => item.textContent?.includes('默认预设'))!.click();
     await tick();
+    // 当前是未存为预设的自定义提示词：切走前确认
     const { useDialogStore } = await import('../../src/presentation-v2/stores/dialog-store');
     useDialogStore().submitActive();
     await tick();

@@ -1,3 +1,6 @@
+/**
+ * 主角技能表 — 默认表定义
+ */
 export const protagonistSkillsSheet = {
   uid: "sheet_lEARaBa8",
   name: "主角技能表",

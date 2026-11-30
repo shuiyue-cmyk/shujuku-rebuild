@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * summary-vector-index-chat-service — 当前聊天交火索引删除
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 describe('deleteCurrentSummaryVectorIndexFromChat_ACU', () => {
@@ -167,6 +171,7 @@ describe('deleteCurrentSummaryVectorIndexFromChat_ACU', () => {
     vi.doMock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
       cleanupUnreachableSummaryVectorIndexFiles_ACU: vi.fn(async () => ({ deletedPaths: [], failedDeletes: [] })),
     }));
+    // 展开原模块，避免 mock 工厂缺导出（本仓高频坑）
     vi.doMock('../../../src/shared/utils', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../../../src/shared/utils')>()),
       logWarn_ACU: logWarn,
@@ -203,6 +208,7 @@ describe('deleteCurrentSummaryVectorIndexFromChat_ACU', () => {
       currentJsonTableData_ACU: { sheet_summary: { name: '纪要表', content: [['id'], ['r1']] } },
       getCurrentIsolationKey_ACU: () => 'alpha',
     }));
+    // 无空层：layers 为空归聚为 null，scopeHints 永远空 → 旧实现一条都不清。
     vi.doMock('../../../src/service/vector/summary-vector-index-state-service', () => ({
       getAggregatedSummaryVectorIndexSnapshot_ACU: () => null,
       assignSummaryVectorIndexStateToTagData_ACU: vi.fn(),
@@ -226,6 +232,7 @@ describe('deleteCurrentSummaryVectorIndexFromChat_ACU', () => {
     const changed = await deleteCurrentSummaryVectorIndexFromChat_ACU();
 
     expect(clearCurrentScopeQueue).toHaveBeenCalledWith({ isolationKey: 'alpha', sourceTableKey: 'sheet_summary' });
+    // 写墓碑不意味着索引/外置文件发生变化：返回值语义不得因此变 true。
     expect(changed).toBe(false);
   });
 

@@ -58,6 +58,10 @@ const emit = defineEmits<{
   (event: 'stop'): void;
 }>();
 
+/**
+ * 发送与停止互斥：任一在途信号为真就切成停止。
+ * sending 覆盖点发送后 running 尚未置位的空档；awaitingHost 覆盖酒馆正在生成正文。
+ */
 const inFlight = computed(() => props.sending || props.running || props.awaitingHost || props.task?.status === 'running');
 
 const statusTone = computed(() => {

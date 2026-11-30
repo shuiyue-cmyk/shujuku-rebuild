@@ -1,3 +1,7 @@
+/**
+ * tests/service/template/template-preset-service.test.ts
+ * 模板预设业务逻辑 单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockStore, mockSettings, mockChat, mockChatState } = vi.hoisted(() => {
@@ -188,6 +192,7 @@ import { resolveTableStorageStrategy_ACU } from '../../../src/service/table/stor
 import { captureTableRuntimeRevisionForWriteSet_ACU } from '../../../src/service/table/table-write-transaction';
 
 beforeEach(() => {
+  // 清空 mockStore
   Object.keys(mockStore).forEach(k => delete mockStore[k]);
   vi.clearAllMocks();
   mockChat.splice(0, mockChat.length, { is_user: false });
@@ -241,6 +246,7 @@ describe('ensureUniqueTemplatePresetName_ACU', () => {
   });
 });
 
+// ═══ resolveActiveTemplatePresetName_ACU ═══
 describe('resolveActiveTemplatePresetName_ACU', () => {
   it('有 chatScope 时使用 chatScope 的 presetName', () => {
     vi.mocked(getCurrentChatTemplateScopeState_ACU).mockReturnValueOnce({ mode: 'chat_override', presetName: '聊天预设' } as any);
@@ -267,6 +273,7 @@ describe('resolveActiveTemplatePresetName_ACU', () => {
   });
 });
 
+// ═══ normalizeTemplateForPresetSave_ACU ═══
 describe('normalizeTemplateForPresetSave_ACU', () => {
   it('正常模板返回 templateObj 和 templateStr', () => {
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValueOnce({ sheet_0: { name: '表' }, mate: { type: 'chatSheets' } });
@@ -278,6 +285,7 @@ describe('normalizeTemplateForPresetSave_ACU', () => {
   });
 });
 
+// ═══ parseImportedTemplateData_ACU ═══
 describe('parseImportedTemplateData_ACU', () => {
   it('无数据业务表头会在严格校验前补齐 row_id，且快照使用规范化结果', () => {
     const template = {
@@ -403,11 +411,13 @@ describe('parseImportedTemplateData_ACU', () => {
     }));
     const result = parseImportedTemplateData_ACU(template);
     expect(result).toHaveProperty('snapshot');
+    // 去重后 seedRows 副本被删除，content 保留主行
     expect(result.templateObj.sheet_a.content).toEqual([['row_id', '名称'], ['1', '铁剑']]);
     expect(result.templateObj.sheet_a.seedRows).toEqual([]);
     expect(result.deduplication).toEqual([
       { sheetKey: 'sheet_a', sheetName: '表1', removedCount: 1, rowIds: ['1'] },
     ]);
+    // 输入对象不被修改
     expect(template.sheet_a.seedRows).toEqual([['1', '铁剑']]);
   });
 
@@ -455,6 +465,7 @@ describe('parseImportedTemplateData_ACU', () => {
     ]);
     expect(result.templateObj.sheet_worldview.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
     expect(result.templateObj.sheet_system.sourceData.ddl).toContain('row_id INTEGER PRIMARY KEY');
+    // 输入对象不被修改
     expect(template.sheet_worldview.content[0]).toEqual([null, '主要世界观', '力量体系']);
     expect(template.sheet_system.content[0]).toEqual([null, '系统名', '版本']);
   });
@@ -618,6 +629,7 @@ describe('validateImportedTemplateObject_ACU', () => {
   });
 });
 
+// ═══ persistTemplateScopeSelectionState_ACU ═══
 describe('persistTemplateScopeSelectionState_ACU', () => {
   it('返回规范化的预设名', () => {
     const result = persistTemplateScopeSelectionState_ACU('  预设B  ');
@@ -625,6 +637,7 @@ describe('persistTemplateScopeSelectionState_ACU', () => {
   });
 });
 
+// ═══ applyTemplateSnapshotToScope_ACU ═══
 describe('applyTemplateSnapshotToScope_ACU', () => {
   it('有效快照应用成功（当前聊天有 chat_override 时走轻路径，不触发协调）', async () => {
     vi.mocked(getCurrentChatTemplateScopeState_ACU).mockReturnValue({ mode: 'chat_override', templateStr: '{"sheet_x":{}}' } as any);
@@ -635,6 +648,7 @@ describe('applyTemplateSnapshotToScope_ACU', () => {
     const result = await applyTemplateSnapshotToScope_ACU('{"sheet_0":{}}', { scope: 'global' });
     expect(result).toBeTruthy();
     expect((result as any).saved).toBe(true);
+    // 全局切换不影响 chat_override 聊天的生效模板：不得触发协调提交
     expect(reconcileChatTemplate_ACU).not.toHaveBeenCalled();
     expect(commitCurrentFloorTemplateScopeOnly_ACU).not.toHaveBeenCalled();
     expect(commitCurrentFloorTemplateChanges_ACU).not.toHaveBeenCalled();
@@ -652,6 +666,7 @@ describe('applyTemplateSnapshotToScope_ACU', () => {
     try {
       await expect(applyTemplateSnapshotToScope_ACU('{"sheet_0":{}}', { scope: 'global' })).resolves.toBeTruthy();
       expect(received).toHaveBeenCalledOnce();
+      // 空聊天不受全局切换影响：不触发协调
       expect(reconcileChatTemplate_ACU).not.toHaveBeenCalled();
     } finally {
       unsubscribe();
@@ -659,6 +674,7 @@ describe('applyTemplateSnapshotToScope_ACU', () => {
   });
 });
 
+// ═══ S1-3：全局切换影响 inherit_global 聊天时强制走协调器 ═══
 describe('applyTemplateSnapshotToScope_ACU S1-3 全局切换协调', () => {
   const candidate = {
     mate: { type: 'chatSheets', version: 1 },
@@ -687,12 +703,15 @@ describe('applyTemplateSnapshotToScope_ACU S1-3 全局切换协调', () => {
     });
 
     expect(result).toMatchObject({ saved: true, scope: 'global', reconciledCurrentChat: true });
+    // 协调提交确实发生（scope-only 或结构提交其一）
     expect(commitCurrentFloorTemplateScopeOnly_ACU).toHaveBeenCalled();
+    // 提交成功后 scope 翻回 inherit_global（不清指导表，不走 persistTemplateScopeSelectionState 的 inherit_global 分支）
     expect(setCurrentChatTemplateScopeState_ACU).toHaveBeenCalledWith(
       { mode: 'inherit_global' },
       expect.objectContaining({ reason: 'template_scope_global_switch_reconcile' }),
     );
     expect(clearChatSheetGuideDataForIsolationKey_ACU).not.toHaveBeenCalled();
+    // 全局状态照常落盘
     const { saveCurrentProfileTemplate_ACU } = await import('../../../src/data/repositories/profile-repo');
     expect(saveCurrentProfileTemplate_ACU).toHaveBeenCalled();
     expect(saveChatToHost_ACU).toHaveBeenCalled();
@@ -795,6 +814,7 @@ describe('applyTemplateSnapshotToScope_ACU S1-3 全局切换协调', () => {
   });
 });
 
+// ═══ applyTemplatePresetToCurrent_ACU ═══
 describe('applyTemplatePresetToCurrent_ACU', () => {
   it('默认预设应用成功（空聊天走轻路径）', async () => {
     mockChatState.current = [];
@@ -886,6 +906,7 @@ describe('applyChatTemplateSnapshotWithReconciliation_ACU', () => {
         sheet_ren_wu_biao: expect.objectContaining({ uid: 'sheet_ren_wu_biao', name: '任务表' }),
       }),
     }));
+    // pristine 会话切模板不得产生任何 storage frame：结构只落 guide + scope 容器。
     expect(commitCurrentFloorTemplateChanges_ACU).not.toHaveBeenCalled();
     expect(commitCurrentFloorTemplateScopeOnly_ACU).toHaveBeenCalledWith(expect.objectContaining({
       pristineOverride: true,
@@ -1284,6 +1305,7 @@ describe('applyChatTemplateSnapshotWithReconciliation_ACU', () => {
   });
 
   it('SQLite 模式提交成功后按 checkpoint 重建 runtime 快照', async () => {
+    // checkpoint 已落盘但 runtime 仍是旧快照时，新引入表自带数据会在编辑器里显示 0 行。
     vi.mocked(isSqliteMode).mockReturnValue(true);
     vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockReturnValue({ templateObj: candidate, templateStr: JSON.stringify(candidate) } as any);
     vi.mocked(loadTableStateFromFramesV2_ACU).mockResolvedValue({ mate: { type: 'chatSheets', version: 1 } } as any);
@@ -1431,6 +1453,7 @@ describe('applyChatTemplateSnapshotWithReconciliation_ACU', () => {
   });
 });
 
+// ═══ followGlobalTemplateForCurrentChat_ACU（S1-2 跟随全局） ═══
 describe('followGlobalTemplateForCurrentChat_ACU', () => {
   const globalTemplate = { mate: { type: 'chatSheets', version: 1 }, sheet_live: { uid: 'sheet_live', name: '背包', content: [['row_id', '名称']], sourceData: {}, updateConfig: {}, exportConfig: {} } };
   const overrideState = { mode: 'chat_override', presetName: '聊天预设', templateStr: '{"sheet_x":{}}' };
@@ -1484,6 +1507,7 @@ describe('followGlobalTemplateForCurrentChat_ACU', () => {
       { mode: 'inherit_global' },
       expect.objectContaining({ reason: 'template_scope_follow_global' }),
     );
+    // 不得走 persistTemplateScopeSelectionState 的 inherit_global 分支清掉协调刚写的指导表。
     expect(clearChatSheetGuideDataForIsolationKey_ACU).not.toHaveBeenCalled();
     expect(saveChatToHost_ACU).toHaveBeenCalled();
     expect(received).toHaveBeenCalled();
@@ -1495,6 +1519,7 @@ describe('followGlobalTemplateForCurrentChat_ACU', () => {
     vi.mocked(getCurrentTemplatePresetName_ACU).mockReturnValue('全局A');
     mockSuccessfulReconciliation();
     vi.mocked(commitCurrentFloorTemplateChanges_ACU).mockImplementation(async () => {
+      // 提交落盘后、返回前用户切到了另一个聊天。
       mockChatState.current = [{ is_user: false, mes: '另一个聊天' }];
       vi.mocked(getActiveChatStorageIdentity_ACU).mockReturnValue('chat-b');
       return { saved: true, mode: 'v2_commit' } as any;
@@ -1521,6 +1546,7 @@ describe('followGlobalTemplateForCurrentChat_ACU', () => {
   });
 });
 
+// ═══ resolveTemplateForExport_ACU ═══
 describe('resolveTemplateForExport_ACU', () => {
   it('global scope 无预设时回退到全局快照', () => {
     vi.mocked(getGlobalTemplateSnapshotForCurrentProfile_ACU).mockReturnValueOnce({
@@ -1546,12 +1572,17 @@ describe('resolveTemplateForExport_ACU', () => {
   });
 });
 
+// ═══ getRuntimeTemplateSnapshot_ACU ═══
 describe('getRuntimeTemplateSnapshot_ACU', () => {
   beforeEach(() => {
+    // 既有用例（"所有来源都无数据时返回 null"）曾用 mockReturnValueOnce 留下未消费
+    // 的 once 队列；vi.clearAllMocks 不清 once 队列，会污染后续用例。这里显式 reset
+    // 并恢复默认实现，保证本块用例隔离。
     vi.mocked(parseTableTemplateJson_ACU).mockReset().mockReturnValue({ sheet_0: { name: '测试表' } });
     vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockReset().mockImplementation((obj: any) => obj
       ? { templateStr: JSON.stringify(obj), templateObj: obj }
       : null);
+    // 恢复 ensure 的真实行为（写 orderNo），供 orderNo 断言使用
     vi.mocked(ensureSheetOrderNumbers_ACU).mockReset().mockImplementation((obj: any, opts: any) => {
       const keys = (opts?.baseOrderKeys || Object.keys(obj).filter((k: string) => k.startsWith('sheet_'))).sort();
       keys.forEach((key: string, index: number) => { if (obj[key] && typeof obj[key] === 'object') obj[key].orderNo = index + 1; });
@@ -1571,6 +1602,7 @@ describe('getRuntimeTemplateSnapshot_ACU', () => {
   });
 });
 
+// ═══ resolveTemplateForExport_ACU runtime scope ═══
 describe('resolveTemplateForExport_ACU · runtime scope', () => {
   beforeEach(() => {
     vi.mocked(parseTableTemplateJson_ACU).mockReset().mockReturnValue({ sheet_0: { name: '测试表' } });
@@ -1601,7 +1633,9 @@ describe('resolveTemplateForExport_ACU · runtime scope', () => {
   });
 
   it('运行时模板 ≠ 预设库同名预设时，runtime 返回运行时内容、global 返回库内容，二者不相等', () => {
+    // 预设库同名预设（旧内容）
     upsertTemplatePreset_ACU('同名预设', '{"sheet_0":{"name":"库内容"}}');
+    // 运行时内容（新内容）
     const runtimeObj = { sheet_0: { name: '运行时新内容' } };
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValueOnce(runtimeObj as any);
     vi.mocked(sanitizeTemplateSnapshotForChat_ACU).mockImplementationOnce((value: any) => ({

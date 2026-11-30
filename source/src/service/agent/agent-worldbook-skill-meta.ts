@@ -267,6 +267,7 @@ export async function resolveAgentWorldbookFilterAvailability_ACU(
   readContext?: StrictLorebookReadContext_ACU,
 ): Promise<AgentWorldbookFilterAvailability_ACU> {
   const config = await readAgentWorldbookControlFromWorldbooks_ACU(readContext);
+  // 上游 1.3.6：持久配置未开启 Agent 时不扫描候选目录，避免关着 Agent 也每轮读一遍世界书范围。
   const enabled = config.source === 'worldbook' && config.control.enabled === true && config.control.mode === 'agent';
   const bookNames = enabled ? await resolveAgentWorldbookScopeBookNames_ACU(config.control.worldbookScope, readContext) : [];
   const skillMetas = enabled && bookNames.length > 0 ? await listWorldbookSkillMetas_ACU(bookNames, readContext) : [];

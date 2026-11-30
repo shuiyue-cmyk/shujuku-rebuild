@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * DeveloperPage 集成 — 开发者字段与运行参数
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
@@ -94,11 +98,14 @@ beforeEach(() => {
 describe('DeveloperPage', () => {
 
   it('已失效的「交火模式」开关不得再渲染：遗留 vectorIndexAdvanced=true 存量也不出现', async () => {
+    // 自「交火参数常显」后该开关无任何消费方（VectorIndexPage 根本不读它），
+    // 拨动只写存储、不改变任何渲染。剥离：遗留存量也不得再出现该开关。
     const { mount } = await mountDeveloperPage({ vectorIndexAdvanced: true });
 
     const page = document.querySelector('[data-ub-main]');
     expect(page).not.toBeNull();
     expect(page!.textContent || '', '失效的交火模式开关必须已剥离').not.toContain('交火模式');
+    // 结构级双保险：不只看文本，开关控件本身也不得存在（防文本巧合/空转）。
     expect(
       page!.querySelector('[role="switch"][aria-label="交火模式"]'),
       'vectorIndexAdvanced 开关控件必须已剥离',
@@ -117,6 +124,13 @@ describe('DeveloperPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
+  /**
+   * 「WARN 日志」开关。
+   *
+   * 它此前只有存储层与 log-buffer 的常驻来源，UI 上没有任何入口：
+   * 旧版本遗留的 `devOptions.warnLogEnabled=true` 会让用户"启动就看到 warn"，
+   * 却既看不到也关不掉。本组用例把"看得见 + 关得掉"钉住。
+   */
   describe('WARN 日志开关（常驻采集来源）', () => {
     function findWarnToggle(): HTMLElement | undefined {
       return document.querySelector<HTMLElement>('[data-ub-main] [role="switch"][aria-label="WARN 日志"]') ?? undefined;
@@ -194,6 +208,7 @@ describe('DeveloperPage', () => {
       findGuardToggle()!.click();
       await new Promise(r => setTimeout(r, 0));
 
+      // 附加的提示词：执行边界在前、安全审查在后，默认只勾执行边界
       const kinds = kindChecks();
       const labels = kindLabels();
       expect(kinds).toHaveLength(2);
@@ -213,6 +228,7 @@ describe('DeveloperPage', () => {
       await new Promise(r => setTimeout(r, 0));
       expect(guard.isExtraPromptSelected_ACU('scopeGuard'), '取消勾选执行边界后不再附加执行边界').toBe(false);
 
+      // 附加到：默认只勾填表
       const checks = targetChecks();
       expect(checks).toHaveLength(guard.SCOPE_GUARD_TARGET_KEYS_ACU.length);
       expect(checks.map(c => c.checked), '默认只勾填表').toEqual(guard.SCOPE_GUARD_TARGET_KEYS_ACU.map(key => key === 'fill'));

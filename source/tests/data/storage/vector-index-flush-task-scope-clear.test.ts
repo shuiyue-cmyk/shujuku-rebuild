@@ -1,3 +1,12 @@
+/**
+ * 真实 hot-cache 的「按 scope 清理 flush task」实现（clearSummaryVectorFlushTasksByScope_ACU）。
+ * 该函数在其余测试里一律被 mock，故其失败通道此前零真实覆盖：本文件用最小 IndexedDB stub
+ * （含 openCursor 游标协议）驱动真实代码，锚定「任一 task 未被确认删除即整体返回 false」。
+ *
+ * 说明：其依赖 deleteSummaryVectorFlushTask_ACU 的契约是 Promise<boolean>（catch 后返 false），
+ * 不存在返回 undefined 的出口，故本用例主要防住「判据被反写成 === true（变成成功才算失败）」；
+ * fail-closed 与 === false 在此依赖下等价，无法用真实模块区分（那正是 mock 侧用例的职责）。
+ */
 import { beforeEach, describe, expect, it } from 'vitest';
 
 type Listener = (() => void) | null;
@@ -9,6 +18,7 @@ class FakeRequest {
     onerror: Listener = null;
 
     constructor() {
+        // success 事件延后到 microtask，确保调用方同步挂好 handler 后才触发。
         Promise.resolve().then(() => this.onsuccess?.());
     }
 }
@@ -32,6 +42,8 @@ class FakeObjectStore {
 
     delete(key: string): FakeRequest {
         const request = new FakeRequest();
+        // deleteSticks=false 模拟「删除未落盘」：strict 版删除后的复读校验会失败，
+        // 从而走真实代码里的失败通道。
         if (deleteSticks.value) this.data.delete(key);
         return request;
     }
@@ -67,6 +79,7 @@ class FakeTransaction {
     onabort: Listener = null;
 
     constructor(private store: FakeObjectStore) {
+        // oncomplete 走 macrotask：晚于本轮所有 request microtask。
         setTimeout(() => this.oncomplete?.(), 0);
     }
 

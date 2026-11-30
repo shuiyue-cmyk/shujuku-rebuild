@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/plot-runtime/plot-data-format.test.ts
+ * 剧情数据格式化纯函数 单元测试
+ */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../../src/shared/utils', () => ({
@@ -58,6 +62,7 @@ describe('formatTableDataForLLM_ACU', () => {
   it('只有表头的表格不输出（content.length <= 1）', () => {
     const data = { sheet_0: { name: '空表', content: [['row_id', '列A']] } };
     const result = formatTableDataForLLM_ACU(data);
+    // content.length <= 1 时不输出该表
     expect(result).not.toContain('空表');
   });
 });
@@ -90,6 +95,7 @@ describe('formatSummaryIndexForPlot_ACU', () => {
   });
 });
 
+// ═══ getSummaryIndexContentForPlot_ACU ═══
 describe('getSummaryIndexContentForPlot_ACU', () => {
   it('character 模式且 getCharLorebooks 失败时返回 null', async () => {
     const { getCharLorebooks_ACU } = await import('../../../../src/data/gateways/character-gateway');

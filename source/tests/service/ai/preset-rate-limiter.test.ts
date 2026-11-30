@@ -27,6 +27,7 @@ describe('preset-rate-limiter · 公益站兼容限速', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(resolved).toBe(false);
 
+    // 最早一条在 t=0 记录，60s 窗口到期后放行
     await vi.advanceTimersByTimeAsync(60_500);
     await fourth;
     expect(resolved).toBe(true);
@@ -36,6 +37,7 @@ describe('preset-rate-limiter · 公益站兼容限速', () => {
     await acquire('preset-a');
     await acquire('preset-a');
     await acquire('preset-a');
+    // preset-b 未受 preset-a 影响，窗口内 3 次立即放行
     await acquire('preset-b');
     await acquire('preset-b');
     await acquire('preset-b');
@@ -44,6 +46,7 @@ describe('preset-rate-limiter · 公益站兼容限速', () => {
   it('窗口滑出后槽位回收，可继续请求', async () => {
     await acquire('preset-a');
     vi.advanceTimersByTime(61_000);
+    // 旧记录已滑出窗口，新一轮 3 次立即可用
     await acquire('preset-a');
     await acquire('preset-a');
     await acquire('preset-a');

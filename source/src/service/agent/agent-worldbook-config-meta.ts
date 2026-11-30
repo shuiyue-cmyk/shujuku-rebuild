@@ -130,6 +130,7 @@ export function setAgentPromptTemplateDefaults_ACU(value: unknown): boolean {
   try {
     if (saveSettings_ACU().saved) return true;
   } catch {
+    // 保存失败时同样回滚；调用方只需要收到 false，异常不应留下内存脏写。
   }
   if (hadPreviousTemplates) plotSettings.agentPromptTemplates = previousTemplates;
   else delete plotSettings.agentPromptTemplates;
@@ -514,6 +515,7 @@ function getManualPlotWorldbookNames_ACU(): string[] {
 async function resolveAgentWorldbookScopeBookNamesFromScope_ACU(scope: AgentWorldbookScope_ACU): Promise<string[]> {
   if (scope.source === 'manual') return normalizeBookNameList_ACU(scope.manualSelection);
 
+  // [TT 降级] 角色世界书 API 不可用时按「无绑定」返回空集，炸链责任交回调用方可见性。
   try {
     const binding = await getCurrentCharacterWorldbookBinding_ACU();
     return binding.orderedNames.slice();
@@ -529,6 +531,7 @@ export async function resolveAgentWorldbookScopeBookNames_ACU(scope?: AgentWorld
 }
 
 async function resolveAgentWorldbookBootstrapBookNames_ACU(): Promise<string[]> {
+  // [TT 降级] 同 resolveAgentWorldbookScopeBookNamesFromScope_ACU：API 不可用按无绑定只取手动集。
   let orderedNames: string[] = [];
   try {
     orderedNames = (await getCurrentCharacterWorldbookBinding_ACU()).orderedNames;
@@ -542,9 +545,11 @@ async function resolveAgentWorldbookBootstrapBookNames_ACU(): Promise<string[]> 
 }
 
 async function resolveAgentWorldbookHostBookForScope_ACU(scope: AgentWorldbookScope_ACU): Promise<string> {
+  // [TT 降级] API 不可用按无绑定走手动/空 hostBook 分支。
   try {
     const binding = await getCurrentCharacterWorldbookBinding_ACU();
     if (binding.primary) return binding.primary;
+    // 刚挂载常用世界书的角色卡可能只有附加书，卡级配置也需要有保存位置。
     if (scope.source === 'character') return binding.orderedNames[0] || '';
   } catch (e) {
     logWarn_ACU('[AgentWorldbook] 角色世界书绑定 API 不可用，hostBook 按无绑定降级。', e);
@@ -638,6 +643,7 @@ export async function readAgentWorldbookStateFromWorldbooks_ACU(readContext?: St
 export async function readAgentWorldbookControlFromWorldbooks_ACU(readContext?: StrictLorebookReadContext_ACU): Promise<AgentWorldbookControlReadResult_ACU> {
   const revision = getAgentWorldbookRuntimeRevision_ACU();
   const state = await readAgentWorldbookStateFromWorldbooks_ACU(readContext);
+  // 无请求上下文的读取（启动预加载、设置页读取）顺带刷新运行期开关；剧情推进内带上下文的读取不改缓存。
   if (!readContext) {
     setLoadedAgentWorldbookControl_ACU(state.source === 'worldbook' ? state.control : null, revision);
   }
@@ -652,6 +658,10 @@ export async function readAgentWorldbookControlFromWorldbooks_ACU(readContext?: 
   };
 }
 
+/**
+ * 加载运行期功能开关（切换会话 / 启动时调用；剧情推进发现尚未加载时补读）。
+ * 失败只归属 Agent：本次不运行 Agent，不抛给聊天或剧情初始化，并保持未加载以便下次补读。
+ */
 export async function loadAgentWorldbookRuntimeControl_ACU(
   revision = getAgentWorldbookRuntimeRevision_ACU(),
 ): Promise<void> {
@@ -696,6 +706,8 @@ export async function writeAgentWorldbookStateToWorldbook_ACU(patch: {
     };
   }
 
+  // 在恢复旧范围前完成配置宿主的读取和定位。这样宿主读取失败不会发生物理 restore，
+  // active snapshot 的 scope 切换也不会因为并发删除状态条目而退化为“创建新条目”。
   const entries = await getLorebookEntries_ACU(hostBookName);
   const currentEntryUid = current.bookName === hostBookName ? current.entryUid : undefined;
   const existingByUid = hasValidWorldbookUid_ACU(currentEntryUid)
@@ -783,6 +795,7 @@ export async function writeAgentWorldbookStateToWorldbook_ACU(patch: {
         try {
           await setLorebookEntries_ACU(hostBookName, [{ ...nextEntry, uid: existing.uid }]);
         } catch {
+          // 继续按读回结果判定；宿主可能已提交但响应失败。
         }
         confirmedWriteState = await confirmAgentWorldbookScopeWrite_ACU(
           hostBookName, existing.uid, existingControl, persistedControl, current.snapshot, nextSnapshot,
@@ -848,6 +861,8 @@ export async function writeAgentWorldbookStateToWorldbook_ACU(patch: {
 export function writeAgentWorldbookControlToWorldbook_ACU(
   controlPatch: Partial<AgentWorldbookControl_ACU>,
 ): Promise<AgentWorldbookControlWriteResult_ACU> {
+  // UI 配置写（含 scope 变更引发的条目恢复）与接管/恢复/绿灯操作互斥；
+  // 内层 writeAgentWorldbookStateToWorldbook_ACU 不加锁，供 takeover 持锁期间调用。
   return runExclusiveAgentWorldbookOperation_ACU(() => writeAgentWorldbookControlToWorldbookExclusive_ACU(controlPatch));
 }
 
@@ -856,6 +871,7 @@ async function writeAgentWorldbookControlToWorldbookExclusive_ACU(
 ): Promise<AgentWorldbookControlWriteResult_ACU> {
   const revision = getAgentWorldbookRuntimeRevision_ACU();
   const result = await writeAgentWorldbookStateToWorldbook_ACU({ control: controlPatch });
+  // 保存成功立即刷新开关，并作废保存前发起、尚未返回的读取（上游 1.3.6）。
   if (result.updated) {
     setLoadedAgentWorldbookControl_ACU(result.control, revision, true);
   }
@@ -884,6 +900,7 @@ async function resolveAgentWorldbookStateCleanupBookNames_ACU(explicitBookName: 
     if (primary) names.push(primary);
     names.push(...normalizeBookNameList_ACU(charLorebooks?.additional));
   } catch {
+    // Cleanup must remain best-effort across host/config changes; existing host/config names above are still valid.
   }
 
   return normalizeBookNameList_ACU(names);

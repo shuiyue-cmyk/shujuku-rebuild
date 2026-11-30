@@ -22,6 +22,7 @@ function label(sheet: any, key: string): string {
   return `表「${String(sheet?.name ?? '') || key}」(${key})`;
 }
 
+/** 把一行种子数据收敛到目标宽度：超宽裁掉右侧多余单元格，不足补 null。返回是否发生改写。 */
 function normalizeSeedRowWidth_ACU(row: any[], width: number): boolean {
   if (!Array.isArray(row) || width < 0) return false;
   if (row.length === width) return false;
@@ -59,6 +60,8 @@ export function normalizeSheetGuideRowIds_ACU<T>(guideData: T): SheetGuideRowIdN
       blockers.push(`${name} 的身份列位于第 ${identityIndexes[0] + 1} 列，无法安全移动。`);
       continue;
     }
+    // `_seedRows` existed in early guide payloads and remains in older chat
+    // snapshots. Preserve its field spelling while normalizing its row shape.
     const seedRowsField = Object.prototype.hasOwnProperty.call(sheet, CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU)
       ? CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU : '_seedRows';
     const seedRows = (sheet as any)[seedRowsField];
@@ -75,6 +78,7 @@ export function normalizeSheetGuideRowIds_ACU<T>(guideData: T): SheetGuideRowIdN
     let trimmedCellCount = 0;
     let convergedRowCount = 0;
     if (header[0] === 'row_id') {
+      // Canonical header; converge seed rows to the final header width below.
     } else if (isRowIdAlias(header[0])) {
       header[0] = 'row_id';
       changed = true;

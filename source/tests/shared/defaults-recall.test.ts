@@ -1,3 +1,6 @@
+/**
+ * spv9.2 召回默认值（真实 defaults 断言，不经过 settings-service 测试的 mock）。
+ */
 import { describe, expect, it } from 'vitest';
 import {
   VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU,

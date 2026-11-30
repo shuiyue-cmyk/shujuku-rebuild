@@ -1,3 +1,14 @@
+/**
+ * tests/shared/host-compat/native-st-backend.test.ts
+ * SillyTavern 原生后端 单元测试
+ *
+ * 重点覆盖 TT-only 定案修复：
+ * - charLore 读取路径必须是 settings.world_info_settings.world_info.charLore
+ *   （dev script.js:9556 写 world_info_settings: getWorldInfoSettings()，
+ *    而 getWorldInfoSettings() 返回 { world_info, ... }）；
+ * - getLorebooks 优先 ctx.getWorldInfoNames()（dev st-context.js:289 返回 string[]），
+ *   只有它缺失时才降级到 POST /api/settings/get。
+ */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const { mockLogWarn, mockLogDebug } = vi.hoisted(() => ({
@@ -17,6 +28,7 @@ vi.mock('../../../src/shared/host-compat/host-world-info-module', () => ({
 
 import { createNativeStBackend_ACU } from '../../../src/shared/host-compat/native-st-backend';
 
+/** 构造一份与 TT dev getContext() 同形的最小 context 快照 */
 function buildContext(overrides: Record<string, any> = {}): any {
   return {
     getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf' }),
@@ -193,6 +205,10 @@ describe('charLore 解析（settings.world_info_settings.world_info.charLore）'
   });
 
   it('TT DTO 形状：POST /api/settings/get 空体 → { world_names, settings: JSON 字符串 }（settings-routes.js 直传 get_sillytavern_settings）', async () => {
+    // TT dev 实态对照：
+    // - 路由：src/tauri/main/routes/settings-routes.js POST /api/settings/get → safeInvoke('get_sillytavern_settings')；
+    // - DTO：SillyTavernSettingsResponseDto { settings: String, world_names: Vec<String>, ... }；
+    // - 前端：script.js getSettings() settings = JSON.parse(data.settings)，world-info.js 取 data.world_names。
     const charLore = [{ name: 'hero', extraBooks: ['附加书A'] }];
     fetchMock.mockResolvedValue({
       ok: true,
@@ -208,7 +224,9 @@ describe('charLore 解析（settings.world_info_settings.world_info.charLore）'
     });
     const backend = createNativeStBackend_ACU(() => ctx);
 
+    // 取值路径：world_names 取顶层，charLore 取 settings 字符串反序列化后的 world_info_settings.world_info.charLore
     expect(await backend.getCharWorldbookNames('current')).toEqual({ primary: '主书', additional: ['附加书A'] });
+    // 请求形状与 dev getSettings()/updateWorldInfoList 一致：POST + getRequestHeaders + 空 JSON 体
     expect(fetchMock).toHaveBeenCalledWith('/api/settings/get', expect.objectContaining({ method: 'POST', body: '{}' }));
     expect(fetchMock.mock.calls[0][1].headers['X-CSRF-Token']).toBe('csrf');
   });
@@ -415,6 +433,16 @@ describe('聊天 / slash / 角色数据', () => {
   });
 });
 
+/**
+ * TT 2.3.0 的一等工具楼必须映射成 system，绝不能变成 assistant。
+ *
+ * 宿主事实：工具结果楼是 `{role:'tool', is_system:true, is_user:false, mes, tool_call_id, error}`
+ * （src/scripts/tool-calling.js:1058-1068）。默认 `is_system:true` 时旧映射恰好给出 system，
+ * 但用户 `/unhide` 会把 `is_system` 改回 false（src/scripts/chats.js:149-159），此时只看
+ * is_user/is_system 的映射会把它判成 **assistant**、正文是工具结果 JSON ⇒ 顺着
+ * `getChatMessages({role:'assistant'})` 混进模板与检索语料。这正是 shared/ai-floor.ts 头注释
+ * 警告过的「只判 is_system 会漏掉被 /unhide 过的工具楼」：role 才是类型事实。
+ */
 describe('TT 2.3.0 一等工具楼的角色映射', () => {
   it('role:"tool" 一律映射为 system，被 /unhide 清掉 is_system 后也不得变成 assistant', async () => {
     const ctx = buildContext({
@@ -429,6 +457,7 @@ describe('TT 2.3.0 一等工具楼的角色映射', () => {
     const all = await backend.getChatMessages('0-2');
     expect(all.map((m: any) => m.role)).toEqual(['assistant', 'system', 'system']);
 
+    // 判别点：按 assistant 过滤时不得混入工具结果 JSON。
     const onlyAi = await backend.getChatMessages('0-2', { role: 'assistant' });
     expect(onlyAi.map((m: any) => m.message)).toEqual(['回复']);
   });

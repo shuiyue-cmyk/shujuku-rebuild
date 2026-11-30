@@ -1,8 +1,31 @@
+/**
+ * tests/service/vector/summary-vector-index-write-barrier.integration.test.ts
+ *
+ * P4 真实 repository 集成测试（计划 5.2）：
+ * 不 mock `chat-message-data-repo` 与 `chat-commit` 事务 helper；真实导入
+ * `patchIsolatedTagMetadata_ACU()` 与 `commitVectorMetadataPatch_ACU()`，
+ * 只 mock 外部文件存储、宿主保存与 runtime state。
+ *
+ * 验证目标：
+ * 1. 恢复到无槽消息：成功，tracking 数组契约正确（不出现 `{}`）。
+ * 2. 恢复到已有 V1 `sheet_*` 槽：成功追加 metadata，V1 表投影逐字段不变。
+ * 3. 恢复到 V2 frame：成功并保留 frame。
+ * 4. 恢复期间已有新 pointer：CAS 拒绝，不保存、不覆盖。
+ * 5. strict save 失败：恢复原 container 的值、类型和存在性。
+ * 6. checkpoint 写入到 V1/V2 槽均成功，只改变 metadata。
+ * 7. 空纪要清理 V1 槽：删除 pointer、保留 V1；save 成功后才删除外置文件。
+ * 8. 旧 manifest 迁移：V1 表保留，新 pointer durable 后 finalize；save/CAS 失败时 abort。
+ * 9. realign：更高 revision 成功；回退、重复 revision、CAS 冲突拒绝。
+ * 10. 当前聊天多层删除：任一层 patch 或 strict save 失败时全批回滚；成功时只保存一次。
+ */
 
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// ════════════════════════════════════════════════════════════════
+// hoisted mock 句柄：外部文件存储、宿主保存、runtime state、publication
+// ════════════════════════════════════════════════════════════════
 const h = vi.hoisted(() => {
   const chatKey = 'chat-a';
   const isolationKey = 'iso-a';
@@ -13,14 +36,19 @@ const h = vi.hoisted(() => {
     isolationKey,
     tables,
     chat,
+    // runtime state
+    // 外部文件存储
     registry: [] as any[],
     reads: vi.fn(),
+    // publication
     finalize: vi.fn(),
     abort: vi.fn(),
     deleteExternal: vi.fn(),
     isLegacyManifest: vi.fn(),
+    // 宿主保存
     save: vi.fn(),
     saveStrict: vi.fn(),
+    // 其余外部依赖
     embeddings: vi.fn(),
     loadChunksFromManifest: vi.fn(),
   };
@@ -35,10 +63,12 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 vi.mock('../../../src/shared/utils', () => ({ isSummaryOrOutlineTable_ACU: () => true, pickSummarySheetKeyByPriority_ACU: (keys: string[]) => keys[0] ?? null, logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), logWarn_ACU: vi.fn(), hashUserInput_ACU: vi.fn(), cloneScopedConfigData_ACU: (v: any, f: any = null) => (v === undefined ? f : JSON.parse(JSON.stringify(v))) }));
 vi.mock('../../../src/shared/template-preset-utils', () => ({ getCurrentCharacterCardName_ACU: () => 'char' }));
 
+// chat-service：真实导出 getChatArray_ACU（供 chat-service / archive / runtime 使用）
 vi.mock('../../../src/service/chat/chat-service', () => ({
   getChatArray_ACU: () => h.chat,
 }));
 
+// 真实导入 repository 与事务 helper；仅 mock 宿主保存与外部文件存储。
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: () => h.chat,
   saveChatToHost_ACU: (...args: any[]) => h.save(...args),
@@ -54,6 +84,7 @@ vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
   readVectorIndexJsonFile_ACU: (...args: any[]) => h.reads(...args),
 }));
 
+// storage-service 依赖：仅 mock 外置文件持久化/发布与身份校验。
 vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
   validateSingleFileSnapshotIdentity_ACU: () => undefined,
   persistSummaryVectorIndexSnapshot_ACU: async (options: any) => {
@@ -93,6 +124,7 @@ vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () =
   cleanupUnreachableSummaryVectorIndexFiles_ACU: async () => ({ deletedPaths: [], failedDeletes: [] }),
 }));
 
+// state-service 依赖：aggregated snapshot 由测试直接控制。
 vi.mock('../../../src/service/vector/summary-vector-index-state-service', () => ({
   getAggregatedSummaryVectorIndexSnapshot_ACU: () => h.aggregatedSnapshot,
   getLatestSummaryVectorIndexSnapshotState_ACU: () => null,
@@ -101,6 +133,7 @@ vi.mock('../../../src/service/vector/summary-vector-index-state-service', () => 
   clearLatestSummaryVectorIndexStateForInvalidExternalFiles_ACU: vi.fn(async () => ({ chatStateCleared: false })),
 }));
 
+// archive-service 还依赖：remote-memory anchor、embedding gateway、hot cache、vector-memory-config、table-history。
 vi.mock('../../../src/service/vector/remote-memory-snapshot-anchor', () => ({
   resolveRemoteMemorySnapshotAnchor_ACU: () => ({ anchor: 'm-1' }),
   persistRemoteMemorySnapshotAnchorIfNeeded_ACU: () => undefined,
@@ -135,11 +168,15 @@ vi.mock('../../../src/service/table/table-history', () => ({
   getLatestAiMessageIndexFromChat_ACU: (chat: any[]) => chat.map((m: any, i: number) => m && !m.is_user ? i : -1).filter((i: number) => i >= 0).pop() ?? -1,
 }));
 
+// 真实导入：repository + 事务 helper + 上层 service
 import { patchIsolatedTagMetadata_ACU } from '../../../src/data/repositories/chat-message-data-repo';
 import { commitVectorMetadataPatch_ACU, commitVectorMetadataPatchesBatch_ACU } from '../../../src/service/vector/summary-vector-index-chat-commit';
 import { deleteCurrentSummaryVectorIndexFromChat_ACU } from '../../../src/service/vector/summary-vector-index-chat-service';
 import { migrateLegacySummaryVectorIndexToContentAddressed_ACU } from '../../../src/service/vector/summary-vector-index-archive-service';
 
+// ════════════════════════════════════════════════════════════════
+// Fixture 工厂：V1/V2/mixed 槽、合法 state、外部快照 blob、aggregated snapshot
+// ════════════════════════════════════════════════════════════════
 function v1Slot(): Record<string, any> {
   return {
     independentData: { sheet_0: { name: '表A', content: [['row_id', 'c1']] } },
@@ -193,6 +230,9 @@ beforeEach(() => {
 });
 
 
+// ════════════════════════════════════════════════════════════════
+// 2. checkpoint / 清理 / 迁移：真实 repository 写屏障 + publication 顺序
+// ════════════════════════════════════════════════════════════════
 describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
   const mkOptions = (overrides: any = {}) => ({
     chat: h.chat,
@@ -217,8 +257,13 @@ describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
     const originalV1 = v1Slot();
     h.chat[0].TavernDB_ACU_IsolatedData = { 'iso-a': originalV1 };
     const originalProjection = JSON.parse(JSON.stringify(originalV1));
+    // 通过非导出 writeSummaryVectorIndexCheckpoint_ACU 不可达；改用真实归档入口触发 checkpoint。
+    // 这里直接调用事务 helper 验证 checkpoint 语义（persist 后 patch + strict save + finalize 顺序）。
     h.embeddings.mockResolvedValue({ embeddings: [] });
 
+    // 用 archive 入口验证真实写屏障：需要 aggregatedSnapshot 空、preparedRows 空 → 清理路径。
+    // 该路径走 clearSummaryVectorIndexCheckpoint_ACU（删 pointer 保留 V1），在 2.2 覆盖。
+    // 此用例改为验证 patch 边界：checkpoint 的 patch 只包含 metadata。
     const patchResult = patchIsolatedTagMetadata_ACU(h.chat[0], h.isolationKey, {
       summaryVectorIndexState: validState('idx-checkpoint'),
       summaryVectorIndexManifest: { indexId: 'idx-checkpoint' },
@@ -237,20 +282,25 @@ describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
     const originalV1 = v1Slot();
     h.chat[0].TavernDB_ACU_IsolatedData = { 'iso-a': { ...originalV1, summaryVectorIndexState: validState('idx-clear'), summaryVectorIndexManifest: { indexId: 'idx-clear' } } };
     const originalProjection = JSON.parse(JSON.stringify(originalV1));
+    // 空纪要表：带概要/编码索引列的 header，无数据行 → prepared.rows.length === 0 → sync 清理。
     h.tables = { summary: { name: '纪要表', content: [['时间跨度', '地点', '概要', '编码索引']] } };
 
+    // aggregatedSnapshot 空 + preparedRows 空 → 走 clearSummaryVectorIndexCheckpoint_ACU。
     h.aggregatedSnapshot = { layers: [], summaryVectorIndexState: null };
     const { archiveSummaryVectorIndexNow_ACU } = await import('../../../src/service/vector/summary-vector-index-archive-service');
     await archiveSummaryVectorIndexNow_ACU({ isolationKey: h.isolationKey, tagIsolationKey: h.isolationKey, sourceTableKey: 'summary', mode: 'sync' });
 
     const tag = h.chat[0].TavernDB_ACU_IsolatedData['iso-a'];
+    // pointer 已删除
     expect(tag.summaryVectorIndexState).toBeUndefined();
     expect(tag.summaryVectorIndexManifest).toBeUndefined();
+    // V1 表投影原样保留
     expect(tag.independentData).toEqual(originalProjection.independentData);
     expect(tag.modifiedKeys).toEqual(originalProjection.modifiedKeys);
     expect(tag.updateGroupKeys).toEqual(originalProjection.updateGroupKeys);
     expect(tag._acu_storage_version).toBe(1);
     expect(tag._acu_base_state).toBe('base');
+    // strict save 成功后才删除外置文件
     expect(h.saveStrict).toHaveBeenCalledTimes(1);
     expect(h.deleteExternal).toHaveBeenCalledTimes(1);
     expect(h.deleteExternal).toHaveBeenCalledWith(expect.objectContaining({ indexId: 'idx-clear' }));
@@ -268,6 +318,7 @@ describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
     expect(result.success).toBe(false);
     expect(result.reason).toBe('summary_vector_index_clear_failed');
 
+    // 消息完全回滚：pointer 仍在，V1 仍在，无幽灵状态。
     expect(h.chat[0]).toEqual(before);
     expect(h.deleteExternal).not.toHaveBeenCalled();
   });
@@ -286,9 +337,11 @@ describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
 
     await expect(migrateLegacySummaryVectorIndexToContentAddressed_ACU()).rejects.toThrow('host save failed');
 
+    // 消息完全回滚：旧 pointer 仍在，V1 仍在。
     const tag = h.chat[0].TavernDB_ACU_IsolatedData['iso-a'];
     expect(tag.summaryVectorIndexManifest.indexId).toBe('idx-old');
     expect(tag.independentData).toEqual(originalProjection.independentData);
+    // save 失败必须 abort，不得 finalize。
     expect(h.abort).toHaveBeenCalledTimes(1);
     expect(h.finalize).not.toHaveBeenCalled();
   });
@@ -312,6 +365,7 @@ describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
     expect(tag.independentData).toEqual(originalProjection.independentData);
     expect(tag.modifiedKeys).toEqual(originalProjection.modifiedKeys);
     expect(tag.updateGroupKeys).toEqual(originalProjection.updateGroupKeys);
+    // publication 顺序：save 成功后才 finalize
     expect(h.saveStrict).toHaveBeenCalledTimes(1);
     expect(h.finalize).toHaveBeenCalledTimes(1);
     expect(h.abort).not.toHaveBeenCalled();
@@ -319,6 +373,13 @@ describe('P4 checkpoint/清理/迁移：真实 repository 写屏障', () => {
 });
 
 
+// ════════════════════════════════════════════════════════════════
+// 3. realign / 批量删除 / 单一 service 边界
+// ════════════════════════════════════════════════════════════════
+// realign 的磁盘读取/身份校验/runtime 编排逻辑由既有 runtime 测试覆盖；
+// 本文件聚焦真实 repository 写屏障：realign 最终写 pointer 走 commitVectorMetadataPatch_ACU，
+// 其 CAS 拒绝/回滚语义与恢复、清理、迁移共用同一真实事务 helper。
+// 这里直接验证该真实事务 helper 的 CAS 语义（realign 的提交层）：\n
 describe('P4 realign 提交层：真实 repository CAS 写屏障', () => {
   it('3.1 更高 revision 的 realign patch 成功：metadata 更新、V1 表投影保留', async () => {
     h.chat[0].TavernDB_ACU_IsolatedData = { 'iso-a': { ...v1Slot(), summaryVectorIndexState: validState('idx-current'), summaryVectorIndexManifest: { indexId: 'idx-current' } } };
@@ -340,6 +401,9 @@ describe('P4 realign 提交层：真实 repository CAS 写屏障', () => {
   it('3.2 事务层 CAS 边界：indexId 漂移拒绝；同 indexId revision 变更放行（上层负责 revision 语义）', async () => {
     h.chat[0].TavernDB_ACU_IsolatedData = { 'iso-a': { ...v1Slot(), summaryVectorIndexState: validState('idx-current'), summaryVectorIndexManifest: { indexId: 'idx-current', snapshot: { revision: 5 } } } };
     const before = JSON.parse(JSON.stringify(h.chat[0]));
+    // 事务层 CAS 只校验 expectedIndexId 与当前槽 indexId 一致；revision 回退由 realign 上层
+    // 的 diskRevision < currentRevision 拦截（runtime.ts:522-525），在调用事务前已 return null。
+    // 验证事务层边界：indexId 漂移（expectedIndexId 与实际不一致）必须拒绝，不保存、不改消息。
     await expect(commitVectorMetadataPatch_ACU(h.chat[0], h.isolationKey, {
       summaryVectorIndexManifest: { indexId: 'idx-current', snapshot: { revision: 3 } },
     }, { expectedIndexId: 'idx-other' })).rejects.toThrow('ISOLATED_TAG_METADATA_PATCH_CONFLICT_ACU');
@@ -350,10 +414,12 @@ describe('P4 realign 提交层：真实 repository CAS 写屏障', () => {
   it('3.3 CAS 冲突拒绝：不覆盖并发写入的新 pointer、不保存', async () => {
     h.chat[0].TavernDB_ACU_IsolatedData = { 'iso-a': { ...v1Slot(), summaryVectorIndexState: validState('idx-current'), summaryVectorIndexManifest: { indexId: 'idx-current' } } };
     const before = JSON.parse(JSON.stringify(h.chat[0]));
+    // 模拟并发维护动作在提交前替换 pointer
     await expect(commitVectorMetadataPatch_ACU(h.chat[0], h.isolationKey, {
       summaryVectorIndexState: validState('idx-new'),
       summaryVectorIndexManifest: { indexId: 'idx-new' },
     }, { expectedIndexId: 'idx-stale' })).rejects.toThrow('ISOLATED_TAG_METADATA_PATCH_CONFLICT_ACU');
+    // CAS 失败发生在赋值前：消息保持原样（未发生任何 mutation，含并发写入的新 pointer 不被回滚覆盖）。
     expect(h.chat[0]).toEqual(before);
     expect(h.saveStrict).not.toHaveBeenCalled();
   });
@@ -416,6 +482,17 @@ describe('P4 批量删除：真实 repository 写屏障', () => {
     expect(h.saveStrict).toHaveBeenCalledTimes(1);
   });
 
+  /**
+   * V2 形态下「删除当前索引」必须剥掉楼层里的镜像帧。
+   *
+   * 交火索引在 V2 形态只存 `storageFrame.summaryVectorIndexFrame`（不再有 V1 的
+   * summaryVectorIndexState/Manifest）。若删除只清 V1 字段：镜像帧原样留在楼层，
+   * 召回仍直读镜像 head 照旧注入、delta 照旧增长，且 `ensureSummaryVectorMirrorAfterTableFill`
+   * 因检出「已有向量数据」而永不重建 —— 删除功能对 V2 实质失效。
+   *
+   * 同时锁「只剥帧也算一次有效变更」：否则 chat-commit 会因 V1 patch 无变化而不落盘。
+   * 剥帧不许连带损伤 storageFrame 的其它字段（表格存档本体与日志）。
+   */
   it('4.3 V2 形态删除必须剥掉镜像帧，且只剥帧也算有效变更', async () => {
     const msg0 = h.chat[0];
     msg0.TavernDB_ACU_IsolatedData = {
@@ -428,6 +505,7 @@ describe('P4 批量删除：真实 repository 写屏障', () => {
         },
       },
     };
+    // V2 楼层没有 V1 索引层：聚合快照只有空 layers，删除不能因此认为「无事可做」
     h.aggregatedSnapshot = { layers: [], summaryVectorIndexState: null };
     h.saveStrict.mockResolvedValue(undefined);
 
@@ -437,11 +515,16 @@ describe('P4 批量删除：真实 repository 写屏障', () => {
     expect(tagData.storageFrame.summaryVectorIndexFrame, '镜像帧必须被剥掉').toBeUndefined();
     expect(changed, '只剥帧也必须判为有效变更并落盘').toBe(true);
     expect(h.saveStrict).toHaveBeenCalledTimes(1);
+    // 表格存档本体不受连带损伤
     expect(tagData.storageFrame.version).toBe(2);
     expect(tagData.storageFrame.logEntries).toEqual([{ seq: 1, kind: 'data_replace' }]);
     expect(tagData.storageFrame.checkpoint.kind).toBe('full');
   });
 
+  /**
+   * 上条只走对象容器。宿主也可能把 IsolatedData 存成 JSON 字符串——此时剥帧必须
+   * 把容器序列化写回，否则改的是内存副本、落盘后镜像帧仍在（删除依旧无效）。
+   */
   it('4.4 IsolatedData 为字符串容器时，剥帧要序列化写回而不是只改内存副本', async () => {
     const msg0 = h.chat[0];
     msg0.TavernDB_ACU_IsolatedData = JSON.stringify({
@@ -464,6 +547,7 @@ describe('P4 批量删除：真实 repository 写屏障', () => {
       ? msg0.TavernDB_ACU_IsolatedData
       : JSON.stringify(msg0.TavernDB_ACU_IsolatedData);
     expect(serialized, '落盘文本里不得残留镜像帧').not.toContain('summaryVectorIndexFrame');
+    // 表格存档本体仍在
     expect(serialized).toContain('data_replace');
   });
 });

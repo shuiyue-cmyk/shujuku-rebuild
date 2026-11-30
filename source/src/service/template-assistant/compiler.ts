@@ -311,6 +311,9 @@ function buildNewSheet_ACU(op: any, newKey: string, orderNo: number) {
     const updateConfig = { ...updateConfigRaw, uiSentinel: -1 };
     const exportConfig = sanitizeAddSheetConfig_ACU(op?.exportConfig, buildDefaultExportConfig_ACU(sheetName), 'exportConfig');
 
+    // 新建表本地必产 DDL（对齐 v3 的「DDL 必须非空且与表头逐列匹配」口径）。
+    // 此前 v2 add_sheet 不产 DDL，与 v3/保存链语义分叉；生成走与 fallback schema 同一份
+    // 列身份契约（英文/ASCII 物理列名 + `-- 中文表头` 注释，首列 row_id INTEGER PRIMARY KEY）。
     const ddlHeaderRow = ['row_id', ...headers];
     const generatedDdl = generateFallbackDDL(toAsciiSlug_ACU(sheetName) || newKey, ddlHeaderRow);
     const generatedDdlValidation = validateDdlAgainstHeaders_ACU(generatedDdl, ddlHeaderRow);
@@ -494,6 +497,8 @@ function applySheetContentPatch_ACU(sheet: any, sheetKey: string, rawPatch: any)
             }
         });
         const newRow = new Array(headerRow.length).fill('');
+        // 新增行分配与编辑器 addRow 同款的临时 row_id（此前写 null——空 row_id 的行
+        // 不进数据增量，模板保存时会被 normalizeCanonicalTableRows_ACU 按「该行已被删除」静默移除）。
         newRow[0] = createVisualizerTempRowId_ACU();
         headers.forEach((header, headerIndex) => {
             newRow[headerIndex + 1] = Object.prototype.hasOwnProperty.call(rowPatch, header)
@@ -599,6 +604,9 @@ function applySheetSchemaPatch_ACU(sheet: any, sheetKey: string, rawPatch: any) 
         changes.push(`新增列: ${name}`);
     });
 
+    // 校验必须使用「完整表头」（首列为 row_id 位置），与
+    // validateDDLTextAgainstHeaders_ACU 的统一契约一致；
+    // getSheetHeaders_ACU 返回的是 slice(1) 业务表头，只能用于列定位。
     const finalHeaderRow = getSheetHeaderRow_ACU(sheet, sheetKey);
     const finalHeaders = finalHeaderRow.slice(1).map((item: any) => String(item ?? '').trim());
     assertHeadersUnique_ACU(finalHeaders);
@@ -742,6 +750,8 @@ export function compileTemplateAssistantDraft_ACU(input: {
         throw new Error('缺少合法 draft.operations');
     }
 
+    // 生产请求仅使用 v3。以下 v1/v2 编译路径仍供共享的校验、提示词组装和测试使用。
+    // 旧协议的新增行也要分配可视化编辑器使用的临时 row_id，新表必须带 DDL。
     const protocolVersion = draft?.protocolVersion === 1 ? 1 : 2;
     const candidateData = clone_ACU(tempData);
     const orderedSheetKeys = getBaseOrderedSheetKeys_ACU(candidateData, input.sheetOrder);
@@ -1017,6 +1027,21 @@ export function buildTemplateAssistantCumulativeCompileResult_ACU(input: Templat
     };
 }
 
+/**
+ * v3 编译：单表完整输出协议。
+ *
+ * 输入约束（由 service 的 validateTemplateAssistantDraftV3_ACU 保证信封，本函数保证内容）：
+ * - result.action 仅为 replace / create / delete；
+ * - replace/delete 必须指向输入 allSheets 中真实存在的 sheetKey；
+ * - create 的完整 Sheet 由本地分配 sheetKey/uid/orderNo；
+ * - 未目标表一律保持不变，不允许「缺席即删除」。
+ *
+ * 硬性保护（与计划 v3-contract/v3-data-guards 对齐）：
+ * - 完整字段归一：name/domain/type/enable/required/content/sourceData/updateConfig/exportConfig 必须齐全；
+ * - content 必须是非空二维数组、首列 row_id、业务表头唯一、所有数据行宽一致；
+ * - sourceData.ddl 必须非空且通过 validateDDLTextAgainstHeaders_ACU；
+ * - row_id 集合守卫：空/重复拒绝；replace 未请求删行时，若 AI 少给行 → 阻断（防止静默丢行）。
+ */
 function compileTemplateAssistantDraftV3_ACU(
     tempData: AnyRecord,
     sheetOrder: string[] | null | undefined,
@@ -1050,6 +1075,8 @@ function compileTemplateAssistantDraftV3_ACU(
         const sheet = ensureSheetExists_ACU(candidateData, targetSheetKey);
         const beforeName = String(sheet.name || targetSheetKey);
         const normalized = normalizeV3FullSheet_ACU(result.sheet, targetSheetKey);
+        // 隐藏列集合与列/表别名存在 sourceData 里，模型看到的快照不含它们，回显自然会丢：
+        // 以本地原表为准合并回去，否则休眠列被唤醒、改名继承链断开。
         const localSourceData = isObject_ACU(sheet?.sourceData) ? sheet.sourceData : {};
         TEMPLATE_ASSISTANT_V3_AUX_KEYS_ACU.forEach((key) => {
             if (Object.prototype.hasOwnProperty.call(localSourceData, key) && localSourceData[key] !== undefined) {
@@ -1059,6 +1086,8 @@ function compileTemplateAssistantDraftV3_ACU(
             }
         });
 
+        // 物理列重命名：DDL 中物理列名/注释变化但业务表头未变。由 preflight 后续复核，
+        // 此处只识别并给出风险标签（不阻断），避免重复实现 preflight 逻辑。
         const beforeDdl = String(sheet?.sourceData?.ddl || '');
         const afterDdl = String(normalized.sourceData?.ddl || '');
         if (beforeDdl && afterDdl && beforeDdl !== afterDdl) {
@@ -1074,6 +1103,7 @@ function compileTemplateAssistantDraftV3_ACU(
         diff.patchedContentSheets.push({ sheetKey: targetSheetKey, name: normalized.name || beforeName, changes: ['单表完整替换'] });
         if (beforeDdl !== afterDdl) {
             diff.patchedSchemaSheets.push({ sheetKey: targetSheetKey, name: normalized.name || beforeName, changes: ['DDL 已更新'] });
+            // DDL 变化交给 preflight 判断 migration/rebase，不在此伪造 intent。
         }
         if (beforeName !== normalized.name) {
             diff.renamedSheets.push({ sheetKey: targetSheetKey, beforeName, afterName: normalized.name });
@@ -1094,6 +1124,7 @@ function compileTemplateAssistantDraftV3_ACU(
         diff.addedSheets.push({ sheetKey: newKey, name: normalized.name });
         focusSheetKey = newKey;
     } else {
+        // delete
         const targetSheetKey = String(result.sheetKey || '').trim();
         if (!targetSheetKey) {
             throw new Error('v3 delete 必须提供非空 sheetKey');
@@ -1135,6 +1166,9 @@ function compileTemplateAssistantDraftV3_ACU(
     };
 }
 
+/**
+ * v3 完整 Sheet 归一 + 硬性校验。校验失败一律抛错（拒绝应用），绝不静默补齐。
+ */
 function normalizeV3FullSheet_ACU(rawSheet: any, targetSheetKey: string): AnyRecord {
     if (!rawSheet || typeof rawSheet !== 'object' || Array.isArray(rawSheet)) {
         throw new Error('v3 必须返回完整 sheet 对象');
@@ -1212,6 +1246,7 @@ function normalizeV3FullSheet_ACU(rawSheet: any, targetSheetKey: string): AnyRec
         throw new Error('v3 sheet.exportConfig 必须是对象');
     }
 
+    // row_id 集合守卫：空/重复拒绝（未删行要求保持集合一致在 compile 之后由调用方复核）。
     const rowIdSet = new Set<string>();
     content.slice(1).forEach((row: any) => {
         const rowId = String(row[0] ?? '').trim();
@@ -1235,11 +1270,19 @@ function normalizeV3FullSheet_ACU(rawSheet: any, targetSheetKey: string): AnyRec
         updateConfig: clone_ACU(updateConfig),
         exportConfig: clone_ACU(exportConfig),
     };
+    // 未目标表的 row_id 集合差异（该表不是 replace 目标时不允许任何 row_id 变化）由调用方在
+    // 更高层（service）对比 baseline 与 candidate 判定，见 compileV3 之外的守卫。
     return normalized;
 }
 
+/** 存在 sheet.sourceData 下、只能由本地维护的辅助字段（全库都放在 sourceData，不在 sheet 顶层）。 */
 const TEMPLATE_ASSISTANT_V3_AUX_KEYS_ACU = ['hiddenPhysicalColumns', 'tableAliases', 'columnAliases'] as const;
 
+/**
+ * v3 未删行保护：对 replace 目标表，若 AI 返回的 row_id 集合是 baseline 的子集（少了行），
+ * 而用户并未要求删行（result 无显式标记），则阻断——防止 AI 静默吞行。
+ * 返回高风险管理（需用户确认）或空数组（无需确认）。
+ */
 export function collectV3RowIdGuardFindings_ACU(
     baselineData: AnyRecord,
     candidateData: AnyRecord,
@@ -1254,6 +1297,7 @@ export function collectV3RowIdGuardFindings_ACU(
     const baselineSet = new Set(baselineIds);
     const missing = baselineIds.filter((rowId) => !candidateIds.includes(rowId));
     if (missing.length === 0) return [];
+    // 用户需求显式提到「删除/移除/去掉」等动作时，认为删行是有意的，交给高风险确认流程而非硬阻断。
     const explicitDeleteIntent = /删除|移除|去掉|清除|drop|delete|remove/i.test(String(userRequest || ''));
     if (explicitDeleteIntent) return [];
     return [{ code: 'row_id_set_reduction', sheetKey, missingRowIds: missing }];

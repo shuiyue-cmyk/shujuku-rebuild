@@ -1,4 +1,12 @@
-// @vitest-environment jsdom
+/**
+ * mount.test — D15.1 自动验证：两种 jsdom 场景下挂载点和样式注入位置正确
+ *
+ * 场景 1（当前文档）：window.parent === window，根节点与样式在当前 document
+ * 场景 2（父文档）：mock window.parent 指向另一个 JSDOM，根节点与样式必须
+ *                  出现在父 document，且子 document 不残留可见根节点
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { nextTick } from 'vue';
@@ -39,6 +47,7 @@ function persistAdvancedMode(): void {
 }
 
 afterEach(() => {
+  // jsdom 默认 window.parent === window；测试结束恢复
   setParent(window);
 });
 
@@ -59,14 +68,19 @@ describe('mount — 当前文档场景', () => {
     const root = document.getElementById(ROOT_ID);
     expect(root).not.toBeNull();
     expect(root!.parentElement).toBe(document.body);
+    // TT Layout ABI：主挂载 root 声明为 fullscreen-window（宿主仅移动端 TT 消费，桌面惰性）
     expect(root!.getAttribute('data-tt-mobile-surface')).toBe('fullscreen-window');
 
+    // 直接驱动样式运行时，验证 host document 路由（vitest 的 vite 接入会把
+    // SFC 真实 <style> 块走 vite 自己的 CSS 管线，绕过 sfc-style-injector，
+    // 所以测试在生产路径之外手动触发一次 injectSfcStyle）
     styleRuntime.injectSfcStyle('.acu-v2-test{color:red}', 'mount-test#current');
     const styles = document.head.querySelectorAll(`style[${STYLE_DATA_ATTR}]`);
     expect(styles.length).toBeGreaterThan(0);
 
     const text = root!.textContent || '';
     expect(text).toContain('UnbirthDB');
+    // 高手模式默认页是 dashboard，sidebar 有"概览/配置/功能/工具"四组标题
     expect(text).toContain('仪表盘');
     expect(text).toContain('概览');
     expect(text).toContain('配置');
@@ -236,11 +250,13 @@ describe('mount — 父文档场景（iframe 模拟）', () => {
     expect(parentRoot).not.toBeNull();
     expect(parentRoot!.parentElement).toBe(parentDom.window.document.body);
     expect(parentRoot!.getAttribute('data-acu-host-source')).toBe('parent-document');
+    // 父文档挂载场景同样要打 TT surface 标（宿主 classifier 只看最外层 document）
     expect(parentRoot!.getAttribute('data-tt-mobile-surface')).toBe('fullscreen-window');
 
     const childRoot = document.getElementById(ROOT_ID);
     expect(childRoot).toBeNull();
 
+    // 模拟 SFC <style> 通过运行时注入，验证落点是父文档而不是子文档
     styleRuntime.injectSfcStyle('.acu-v2-test{color:blue}', 'mount-test#parent');
     const parentStyles = parentDom.window.document.head.querySelectorAll(
       `style[${STYLE_DATA_ATTR}]`,
@@ -331,6 +347,7 @@ describe('mount — 父文档场景（iframe 模拟）', () => {
     const parentDoc = parentDom.window.document;
     const dialogLayer = parentDoc.querySelector('.ub-dialog-layer') as HTMLElement | null;
     expect(dialogLayer).not.toBeNull();
+    // 弹窗遮罩层声明为 backdrop
     expect(dialogLayer!.getAttribute('data-tt-mobile-surface')).toBe('backdrop');
 
     const input = dialogLayer!.querySelector('input') as HTMLInputElement | null;

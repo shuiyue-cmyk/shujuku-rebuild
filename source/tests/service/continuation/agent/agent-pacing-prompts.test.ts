@@ -73,10 +73,12 @@ describe('continuation P0 pacing prompt contracts', () => {
 
     const settings = buildDefaultContinuationSettings_ACU();
     const composer = promptText_ACU(settings.agentPrompts.instructionComposer);
+    // V39 写作指令编排：信息边界写在「人物认知、节奏与时间」一问里。
     expect(composer).toContain('我分清客观事实、读者已知和每个角色已知');
     expect(composer).toContain('亲历、目击、听闻、阅读、转述或可验证推断');
     expect(composer).toContain('读者看见的幕后信息不直接交给角色');
 
+    // T6 受限 SQL 白名单不弱化：维护者仍走 sql 写集，终审仍为 JSON 契约。
     expect(maintainer).toContain('不输出 delta');
     expect(maintainer).toContain('expected_revision');
     expect(finalReviewer).not.toContain('INSERT INTO');
@@ -87,6 +89,7 @@ describe('continuation P0 pacing prompt contracts', () => {
     const main = promptText_ACU(buildDefaultAgentMainPrompt_ACU());
     const finalReviewer = promptText_ACU(buildDefaultAgentFinalReviewerPrompt_ACU());
 
+    // 维护代理：结算故事时间事实，计划不得登记，空数组合法。
     expect(maintainer).toContain(V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU);
     expect(V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU).toContain('时间事实的唯一来源是真实正文');
     expect(V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU).toContain('timeAdvance / timeAnchor 只是待核对的计划');
@@ -94,12 +97,14 @@ describe('continuation P0 pacing prompt contracts', () => {
     expect(V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU).toContain('evidenceIndexes');
     expect(V26_MAINTAINER_CHRONOLOGY_CONTRACT_ACU).toContain('$CHRONOLOGY');
 
+    // 主 Agent：时间跳跃的最终指导义务——新锚、两项可感知变化、连续性桥梁。
     expect(main).toContain(V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU);
     expect(V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU).toContain('新的相对时间锚');
     expect(V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU).toContain('至少两项可感知变化');
     expect(V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU).toContain('连续性桥梁');
     expect(V26_MAIN_AGENT_CHRONOLOGY_RULE_ACU).toContain('不得用摘要跳过');
 
+    // 终审：时间一致性审查规则——恢复周期、旅行时间、时间跳跃义务缺项判 revise。
     expect(finalReviewer).toContain(V26_FINAL_REVIEWER_CHRONOLOGY_RULES_ACU);
     expect(V26_FINAL_REVIEWER_CHRONOLOGY_RULES_ACU).toContain('伤势恢复速度');
     expect(V26_FINAL_REVIEWER_CHRONOLOGY_RULES_ACU).toContain('训练/生产/经营周期');

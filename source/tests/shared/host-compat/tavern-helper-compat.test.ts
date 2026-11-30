@@ -1,3 +1,11 @@
+/**
+ * tests/shared/host-compat/tavern-helper-compat.test.ts
+ * TavernHelper 三级后端兼容适配器 单元测试
+ *
+ * 覆盖装配语义：世界书后端按组一次性锁定（rawTH 存在→整组 passthrough/mapped，
+ * 绝不回落 native；rawTH 缺失→整组 native）、聊天/Slash/角色数据仍逐方法
+ * 透传（油猴模式行为零变化）、完全没有酒馆助手时落到 SillyTavern 原生后端。
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockLogDebug } = vi.hoisted(() => ({ mockLogDebug: vi.fn() }));
@@ -106,6 +114,7 @@ describe('世界书后端组锁（装配期一次性定源，读写永不混源�
     await expect(api.getCurrentCharPrimaryLorebook()).resolves.toBe('主书');
     await expect(api.getCharLorebooks({ type: 'additional' })).resolves.toEqual({ primary: null, additional: ['附书'] });
     expect(rawTH.getCharWorldbookNames).toHaveBeenCalledTimes(2);
+    // 能力位跟随来源：rawTH 直通 getCharWorldbookNames 时派生视图应标 passthrough 而非 mapped
     expect(capabilities.getCurrentCharPrimaryLorebook).toBe('passthrough');
     expect(capabilities.getCharLorebooks).toBe('passthrough');
   });
@@ -146,8 +155,10 @@ describe('世界书后端组锁（装配期一次性定源，读写永不混源�
     const { api, capabilities } = buildTavernHelperCompat_ACU(rawTH, () => ctx);
 
     expect(capabilities.getLorebookEntries).toBe('passthrough');
+    // 世界书组内未提供方法 → missing，不回落到 native
     expect(capabilities.getLorebooks).toBe('missing');
     expect(api.getLorebooks).toBeUndefined();
+    // 聊天组保持既有三级解析：rawTH 无同名方法时落 native
     expect(capabilities.getChatMessages).toBe('native');
     expect(capabilities.getLastMessageId).toBe('native');
     expect(capabilities.triggerSlash).toBe('native');
@@ -168,6 +179,7 @@ describe('世界书后端组锁（装配期一次性定源，读写永不混源�
       expect(capabilities[name], name).toBe('native');
       expect(typeof api[name], name).toBe('function');
     }
+    // generateRaw 刻意不挂载（本库已剥离酒馆主 API 直连路径）
     expect(capabilities.generateRaw).toBe('missing');
   });
 });

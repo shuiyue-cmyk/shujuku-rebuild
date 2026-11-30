@@ -1,3 +1,7 @@
+// ═══════════════════════════════════════════════════════════════
+// service/table/table-service.ts — 表格数据操作 service 层
+// 从 data/repositories/table-repo.ts 迁入（消除 data 层越权）
+// ═══════════════════════════════════════════════════════════════
 
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
@@ -27,7 +31,16 @@ export interface TableChatPersistOptions_ACU {
   targetMessageIndex?: number;
   targetSheetKeys?: string[] | null;
   updateGroupKeys?: string[] | null;
+  /**
+   * 只把这些 sheet 记录为“本轮已更新”。
+   * targetSheetKeys 决定保存哪些表；trackingSheetKeys 决定哪些表推进自动更新门禁。
+   * 未传时沿用 targetSheetKeys，保持旧调用兼容。
+   */
   trackingSheetKeys?: string[] | null;
+  /**
+   * 显式声明本次实际物化并完成填充的表。传入时优先于
+   * trackAsUpdate/updateGroupKeys，避免把结构或元数据变更伪造为 filled。
+   */
   filledSheetKeys?: string[] | null;
   tableData?: TableDataObject_ACU | null;
   trackAsUpdate?: boolean;
@@ -43,9 +56,13 @@ export interface TableChatPersistOptions_ACU {
   manualRefillSession?: ManualRefillSession_ACU;
   /** 导入恢复声明的数据覆盖楼层；透传到 V2 persist，随 full checkpoint 固化。 */
   restoreUpToAiFloor?: number;
+  /** 在本次 V2 entry 写入前替换指定 bucket 的历史增量。 */
   replaceExistingIncremental?: ReplaceExistingIncrementalOptions_ACU;
+  /** 调用方已处于 transactionContext.runCommit 临界区内时使用，避免嵌套 commit 锁。 */
   assumeCommitLock?: boolean;
+  /** 对破坏性复合写入要求宿主真实保存；默认保持历史宽松保存语义。 */
   strictSave?: boolean;
+  /** manual catch-up provisional bridge run 的 runId；透传给 V2 persist 做准入校验。 */
   manualCatchUpRunId?: string;
   performanceRunId?: string;
   performanceParentSpanId?: string;
@@ -260,6 +277,9 @@ async function persistTablesToChatMessageWithLockOption_ACU(
 }
 
 
+/**
+ * @deprecated 旧兼容写入口已收口禁用。所有表格写入必须走 runTableUpdateCommit_ACU。
+ */
 export async function saveIndependentTableToChatHistory_ACU(
   _targetMessageIndex = -1,
   _targetSheetKeys: string[] | null = null,
@@ -277,6 +297,9 @@ export async function saveIndependentTableToChatHistory_ACU(
   return { saved: false, error: TABLE_PERSIST_COMMIT_MODEL_REQUIRED_ACU };
 }
 
+/**
+ * 检查当前聊天是否为首次初始化（无任何已有表格数据）。
+ */
 export async function checkIfFirstTimeInit_ACU(): Promise<boolean> {
   const chat = getChatArray_ACU();
   if (!chat || chat.length === 0) return true;
@@ -322,6 +345,10 @@ export async function checkIfFirstTimeInit_ACU(): Promise<boolean> {
   return true;
 }
 
+/**
+ * 从模板初始化数据库到内存（不写聊天记录）。
+ * 返回 { initialized: boolean, error?: string }
+ */
 async function initializeJsonTableInChatHistory_ACU(): Promise<{ initialized: boolean; error?: string }> {
   logDebug_ACU('No database found in chat history. Initializing a new one from template.');
 
@@ -358,10 +385,16 @@ async function initializeJsonTableInChatHistory_ACU(): Promise<{ initialized: bo
   return { initialized: true };
 }
 
+/**
+ * 从聊天记录加载或创建表格数据到内存。
+ * 返回 { loaded: boolean, source: 'merged'|'initialized'|'empty', error?: string }
+ * 注意：不再内部调用 refreshMergedDataAndNotify，调用方按需自行刷新。
+ */
 export async function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<{
   loaded: boolean;
   source: 'merged' | 'initialized' | 'empty';
   error?: string;
+  /** 本轮当前聊天回放得到的 canonical 快照，供 SQLite hydrate 显式使用。 */
   data?: TableDataObject_ACU | null;
 }> {
   const initialChat = getChatArray_ACU();
@@ -396,6 +429,8 @@ export async function loadOrCreateJsonTableFromChatHistory_ACU(): Promise<{
     };
   }
 
+  // 冷加载（切聊/打开数据管理）：长聊天全量回放按统一预算在 frame/entry 边界让出，
+  // 避免主线程长冻结。scope 校验紧随其后，让出窗口内切聊仍按 scope_changed 拒绝发布。
   const mergedData = await mergeAllIndependentTables_ACU({ yieldBudgetMs: COLD_REPLAY_YIELD_BUDGET_MS_ACU });
   if (!scopeStillCurrent()) return scopeChangedResult();
 

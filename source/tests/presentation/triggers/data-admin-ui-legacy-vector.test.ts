@@ -1,3 +1,6 @@
+/**
+ * 「迁移旧交火索引」必须产出召回链路实际读取的新版镜像。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({

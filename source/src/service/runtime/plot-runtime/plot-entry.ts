@@ -1,3 +1,8 @@
+/**
+ * service/runtime/plot-runtime/plot-entry.ts
+ * 剧情推进 — 规划入口（runOptimizationLogic）
+ * 从 helpers-plot-runtime.ts 拆出（L1401-L1512）
+ */
 import {
   DEFAULT_PLOT_SETTINGS_ACU
 } from '../../../shared/defaults-json.js';
@@ -38,11 +43,18 @@ type PlotRuntimeResult_ACU = Awaited<ReturnType<typeof runPlotTasksRuntime_ACU>>
   scopeChanged?: boolean;
 };
 
+/**
+ * 只有本次用户中止信号或明确的用户取消错误才恢复手动取消语义。
+ * 宿主 AbortError、超时和世界书取消分类不能自动中断发送。
+ */
 function isTaskAbortedError_ACU(error: unknown): boolean {
   return abortController_ACU?.signal.aborted === true
     || (error as { message?: unknown } | null)?.message === 'TaskAbortedByUser';
 }
 
+  /**
+   * 核心优化逻辑（纯 service 层：读数据→业务决策→写数据→构造返回值）。
+   */
   export async function runOptimizationLogic_ACU(userMessage: any, options: any = {}) {
     const { originalUserInput, hasExistingUserMessage = false } = options;
     const inputForHash = originalUserInput || userMessage;

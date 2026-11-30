@@ -9,6 +9,7 @@ import { hostMessageFingerprint_ACU } from '../../../src/service/continuation/ho
 import { getChatArray_ACU } from '../../../src/data/gateways/chat-gateway';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 
+/** 每三轮一个低压轮，满足默认 0.3 的低压占比与连续高压上限，避免固定件本身就违反节奏规则。 */
 const pacingAt = (index: number) => (index % 3 === 0 ? 'setup' : 'pressure') as 'setup' | 'pressure';
 
 const outline = {
@@ -28,6 +29,10 @@ const outline = {
   })) }],
 };
 
+/**
+ * 执行引擎桩：模拟主 Agent 的大纲行为——没有可执行大纲（无阶段或阶段已完成）时
+ * 先通过注入的回调派工大纲子代理，review/stopped 时按真实循环的行为抛错中止。
+ */
 function createOrchestrator(options: { preview?: boolean; planner?: ReturnType<typeof vi.fn>; hasLiveHostClaim?: () => boolean; invalidateHostClaim?: (chatIdentity: string) => void; stopHostGeneration?: (chatIdentity: string) => void; conversation?: ReturnType<typeof vi.fn>; onSettingsReplaced?: ReturnType<typeof vi.fn> } = {}) {
   const planner = options.planner ?? vi.fn().mockResolvedValue({ outline, attempts: 1, requiresReview: !!options.preview, apiPreset: { presetName: 'preset-a', source: 'fixed', reason: 'fixed_preset' } });
   let sequence = 0;
@@ -48,6 +53,8 @@ function createOrchestrator(options: { preview?: boolean; planner?: ReturnType<t
       return { identity: {}, instruction: { instruction: '发送文本', attempts: 1 } };
     }),
   };
+  // 会话记录默认走桩：楼层锚定存储属于 agent-conversation-store 的测试范围，
+  // 这里只关心「编排器有没有在正确的时机记下用户消息」。
   const appendAgentConversation = options.conversation ?? vi.fn(async () => true);
   const clearAgentModules = vi.fn(async () => true);
   const clearAgentConversation = vi.fn(async () => true);
@@ -90,6 +97,7 @@ async function recordPendingHostTurn(orchestrator: ContinuationOrchestrator_ACU,
 
 async function confirmTurns(orchestrator: ContinuationOrchestrator_ACU, store: FirstFloorContinuationStore_ACU, count: number): Promise<void> {
   for (let index = 0; index < count; index += 1) {
+    // 每轮确认后任务统一落 paused，真实链路由桥的自动续写调 continueTask 再进入下一轮。
     const before = store.readPersisted()!.activeTask!;
     if (before.status === 'paused' && before.stopReason === null) await orchestrator.continueTask();
     const task = store.readPersisted()!.activeTask!;
@@ -138,6 +146,8 @@ describe('ContinuationOrchestrator_ACU', () => {
     await expect(orchestrator.replaceSettings({ settings })).resolves.toMatchObject({ settings });
     expect(store.readPersisted()).toMatchObject({ settings });
 
+    // 任务运行中（等待宿主正文等空档）也允许保存：设置在每轮规划开始时才被重新读取，
+    // 落盘发生在轮与轮之间，不影响在途生成。拒绝保存会让 UI 显示的渠道与实际调用永久脱节。
     await orchestrator.createTask({ originInstruction: '推进剧情' });
     await orchestrator.continueTask();
     expect(store.readPersisted()!.activeTask!.status).toBe('running');
@@ -168,6 +178,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await expectCode(() => orchestrator.createTask({ originInstruction: '   ' }), 'CONTINUATION_ORIGIN_INSTRUCTION_EMPTY');
     await orchestrator.createTask({ originInstruction: '推进剧情' });
 
+    // 新大纲等待确认是正常交接，不当错误抛给界面（上游 c9afb631）
     const waiting = await orchestrator.continueTask();
     expect(waiting.task).toMatchObject({ status: 'awaiting_outline_review', lastError: null });
     expect('preparedTurn' in waiting && waiting.preparedTurn).toBeFalsy();
@@ -331,6 +342,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.confirmCurrentTurn(identity, 3);
     expect(store.readPersisted()!.activeTask!.stages[0].completedTurns).toBe(1);
 
+    // 用户退楼：确认过的正文楼层（下标 3）已不在聊天里，游标必须跟着对话走。
     const persisted = store.readPersisted()!;
     _set_SillyTavern_API_ACU({ chat: [{ _qrf_continuation: persisted }], chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat: vi.fn().mockResolvedValue(undefined) } as any);
 
@@ -346,6 +358,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.continueTask();
     await confirmTurns(orchestrator, store, 1);
 
+    // 非最后一轮的确认同样落 paused：自动续写与手动继续都从这个状态出发。
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: null, lastError: null, pendingHostTurn: null });
     expect(orchestrator.readAutoContinueState()).toMatchObject({
       eligible: true,
@@ -388,6 +401,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.continueTask();
     await confirmTurns(orchestrator, store, 6);
 
+    // 末轮确认后不再自动规划：任务落到可继续的暂停态。
     const completed = store.readPersisted()!.activeTask!;
     expect(planner).toHaveBeenCalledTimes(1);
     expect(completed).toMatchObject({ status: 'paused', runStageCount: 1 });
@@ -485,6 +499,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.rejectHostTurnForMissingTags({ identity, messageIndex: 2 });
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: 'generation_retry_exhausted', pendingHostTurn: { retryCount: 1, status: 'exhausted' }, lastError: { code: 'CONTINUATION_GENERATION_TAGS_MISSING', retryable: false } });
 
+    // 重试耗尽后点继续：再走一次酒馆 regenerate，不重跑 Agent、不跳轮。
     const recoveredResult = await orchestrator.continueTask();
     const recovered = store.readPersisted()!.activeTask!;
     expect(recovered).toMatchObject({ status: 'running', stopReason: null, lastError: null, pendingHostTurn: { status: 'retry_ready', identity } });
@@ -501,6 +516,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     const revision = stage.revisions[0];
     const identity = { chatIdentity: 'chat-a', taskId: task.taskId, stageId: stage.stageId, revision: 1, nodeId: revision.outline.nodes[0].id, turnId: revision.outline.nodes[0].turns[0].id, attemptId: 'attempt-retry-a' };
 
+    // 没有可重试的宿主轮时直接拒绝，避免把「重试」当成新的一轮发出去。
     await expectCode(() => orchestrator.retryCurrentTurn(), 'CONTINUATION_TASK_STATE_INVALID');
 
     await recordPendingHostTurn(orchestrator, identity);
@@ -526,15 +542,18 @@ describe('ContinuationOrchestrator_ACU', () => {
     const revision = stage.revisions[0];
     const identity = { chatIdentity: 'chat-a', taskId: task.taskId, stageId: stage.stageId, revision: 1, nodeId: revision.outline.nodes[0].id, turnId: revision.outline.nodes[0].turns[0].id, attemptId: 'attempt-host-a' };
 
+    // 首次生成失败：消耗一次重试额度，转 retry_ready（桥据此自动重发），不设停止原因。
     await recordPendingHostTurn(orchestrator, identity);
     await orchestrator.rejectHostTurnForFailedGeneration(identity);
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: null, pendingHostTurn: { retryCount: 1, status: 'retry_ready' }, lastError: { code: 'CONTINUATION_GENERATION_FAILED', retryable: true } });
 
+    // 额度耗尽：落 generation_retry_exhausted + exhausted。
     await orchestrator.continueTask();
     await recordPendingHostTurn(orchestrator, identity);
     await orchestrator.rejectHostTurnForFailedGeneration(identity);
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: 'generation_retry_exhausted', pendingHostTurn: { retryCount: 1, status: 'exhausted' }, lastError: { code: 'CONTINUATION_GENERATION_FAILED', retryable: false } });
 
+    // 自动链停下后，手动「继续」再走一次酒馆 regenerate，不重跑 Agent。
     const recoveredResult = await orchestrator.continueTask();
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'running', stopReason: null, lastError: null, pendingHostTurn: { status: 'retry_ready' } });
     expect(recoveredResult.retryHostGeneration).toBe(true);
@@ -552,21 +571,25 @@ describe('ContinuationOrchestrator_ACU', () => {
     const revision = stage.revisions[0];
     const identity = { chatIdentity: 'chat-a', taskId: task.taskId, stageId: stage.stageId, revision: 1, nodeId: revision.outline.nodes[0].id, turnId: revision.outline.nodes[0].turns[0].id, attemptId: 'attempt-host-a' };
 
+    // 首次短正文：消耗一次重试额度，转 retry_ready（桥据此自动重发），不设停止原因。
     await recordPendingHostTurn(orchestrator, identity);
     await orchestrator.rejectHostTurnForShortGeneration({ identity, messageIndex: 1, tokenCount: 12, threshold: 1000 });
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: null, pendingHostTurn: { retryCount: 1, status: 'retry_ready' }, lastError: { code: 'CONTINUATION_GENERATION_TOO_SHORT', retryable: true, details: { messageIndex: 1, tokenCount: 12, threshold: 1000 } } });
 
+    // 额度耗尽：落 generation_retry_exhausted + exhausted。
     await orchestrator.continueTask();
     await recordPendingHostTurn(orchestrator, identity);
     await orchestrator.rejectHostTurnForShortGeneration({ identity, messageIndex: 2, tokenCount: 30, threshold: 1000 });
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: 'generation_retry_exhausted', pendingHostTurn: { retryCount: 1, status: 'exhausted' }, lastError: { code: 'CONTINUATION_GENERATION_TOO_SHORT', retryable: false } });
 
+    // 自动链停下后，手动「继续」再走一次酒馆 regenerate，不重跑 Agent。
     const recoveredResult = await orchestrator.continueTask();
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'running', stopReason: null, lastError: null, pendingHostTurn: { status: 'retry_ready' } });
     expect(recoveredResult.retryHostGeneration).toBe(true);
   });
 
   it('drops a retry-ready host turn and re-plans with the agent when the user deleted the floors it was sent against', async () => {
+    // 首楼之外再放一层用户楼：等待轮是对着它发出的（capture 记录发送前只有首楼一层 AI）。
     const chat: any[] = [{ mes: '开场' }, { mes: '主 Agent 的指令', is_user: true }];
     _set_SillyTavern_API_ACU({ chat, chatId: 'chat-a', getCurrentChatId: () => 'chat-a', saveChat: vi.fn().mockResolvedValue(undefined) } as any);
     const { orchestrator, store, executionEngine } = createOrchestrator();
@@ -580,11 +603,13 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.failHostTurnForStoppedGeneration(identity);
     expect(store.readPersisted()!.activeTask!.pendingHostTurn).toMatchObject({ status: 'retry_ready' });
 
+    // 指令楼还在：继续走宿主 generate，不重跑 Agent。
     executionEngine.prepareCurrentTurnInstruction.mockClear();
     expect((await orchestrator.continueTask()).retryHostGeneration).toBe(true);
     expect(executionEngine.prepareCurrentTurnInstruction).not.toHaveBeenCalled();
     await orchestrator.stopTask();
 
+    // 用户把承载指令的用户楼删掉：末楼变成上一轮正文，regenerate 会误删它——等待轮必须作废，回到 Agent 重新规划。
     chat.splice(1, 1);
     const replanned = await orchestrator.continueTask();
     expect(replanned.retryHostGeneration).toBeUndefined();
@@ -606,6 +631,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.pauseForHostResultFailure(identity);
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: 'state_invalid', pendingHostTurn: { status: 'exhausted' }, lastError: { code: 'CONTINUATION_TASK_STATE_INVALID' } });
 
+    // 正文生成出错/归属失败后，继续按钮直接从当前轮次恢复，不再要求清空任务重新规划。
     await orchestrator.continueTask();
     const recovered = store.readPersisted()!.activeTask!;
     expect(recovered).toMatchObject({ status: 'running', stopReason: null, lastError: null });
@@ -629,6 +655,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.createTask({ originInstruction: '推进剧情' });
     const replan = orchestrator.replanRemaining({ instruction: '改为收束冲突' });
     const guarded = replan.catch(error => error);
+    // 重规划说明会先作为用户消息落进 Agent 会话再进入租约，因此要等到大纲调用真正发出。
     await vi.waitFor(() => { expect(resolvePlan).toBeDefined(); });
     await orchestrator.stopTask();
     resolvePlan!({ outline, attempts: 1, requiresReview: false, apiPreset: { presetName: 'preset-a', source: 'fixed', reason: 'fixed_preset' } });
@@ -748,6 +775,7 @@ describe('ContinuationOrchestrator_ACU', () => {
       { op: 'remove_turn', turnId: 'turn-1' },
     ], 'running'), 'CONTINUATION_AGENT_WRITE_REJECTED');
 
+    // 标准阶段规模下限为 6：删一轮使总轮数掉出范围。
     await expectCode(() => (orchestrator as any).applyOutlineEditsWithinLease_ACU('chat-a', {} as any, [
       { op: 'remove_turn', turnId: 'turn-6' },
     ], 'running'), 'CONTINUATION_OUTLINE_TOTAL_TURNS_OUT_OF_RANGE');
@@ -765,18 +793,22 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.createTask({ originInstruction: '推进剧情' });
     await orchestrator.continueTask();
 
+    // 固定件是 setup/pressure/pressure/setup/pressure/pressure，形态回填为 mixed（低压下限四分之一）。
+    // 删掉一轮低压再补一轮高压，6 轮里只剩 1 轮低压，跌破下限。
     await expectCode(() => (orchestrator as any).applyOutlineEditsWithinLease_ACU('chat-a', {} as any, [
       { op: 'remove_turn', turnId: 'turn-4' },
       { op: 'insert_turn', nodeId: 'node-1', afterTurnId: 'turn-5', goal: '补一场冲突', pacing: 'pressure', function: 'conflict', mainlineDelta: 'step', timeAdvance: 'continuous' },
     ], 'running'), 'CONTINUATION_AGENT_WRITE_REJECTED');
     expect(store.readPersisted()!.activeTask!.stages[0].activeRevision).toBe(1);
 
+    // 只插一轮 pressure：低压轮数量没变，仍满足下限，因此放行——阶段内不存在「每几轮必须有一轮低压」的要求。
     await (orchestrator as any).applyOutlineEditsWithinLease_ACU('chat-a', {} as any, [
       { op: 'insert_turn', nodeId: 'node-1', afterTurnId: 'turn-2', goal: '再加一场追杀', pacing: 'pressure', function: 'conflict', mainlineDelta: 'step', timeAdvance: 'continuous' },
     ], 'running');
     const denser = store.readPersisted()!.activeTask!.stages[0].revisions.find(item => item.revision === 2)!;
     expect(denser.outline.nodes[0].turns.map(turn => turn.pacing)).toEqual(['setup', 'pressure', 'pressure', 'pressure', 'setup', 'pressure', 'pressure']);
 
+    // 不写 pacing 时按 setup 落值，低压轮因此变多而不是变少。
     await (orchestrator as any).applyOutlineEditsWithinLease_ACU('chat-a', {} as any, [
       { op: 'insert_turn', nodeId: 'node-1', afterTurnId: 'turn-2', goal: '两人在檐下躲雨说话' },
     ], 'running');
@@ -795,6 +827,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await confirmTurns(orchestrator, store, 3);
     await orchestrator.replanRemaining({ instruction: '改写剩余部分' });
 
+    // 已完成 3 轮 setup/pressure/pressure，尾部两轮高压要带进重规划；上一阶段形态取它前面的阶段（没有）。
     const revised = planner.mock.calls[planner.mock.calls.length - 1][0];
     expect(revised.pacingContext).toEqual({ previousTempo: null, leadingPressureStreak: 2 });
   });
@@ -823,6 +856,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     const identity = { chatIdentity: 'chat-a', taskId: task.taskId, stageId: stage.stageId, revision: 1, nodeId: revision.outline.nodes[0].id, turnId: revision.outline.nodes[0].turns[0].id, attemptId: 'attempt-stale' };
     await recordPendingHostTurn(orchestrator, identity);
 
+    // 重载/事件丢失后的滞留等待轮：桥没有活认领，继续应当丢弃它并重新规划当前轮。
     await orchestrator.continueTask();
     const recovered = store.readPersisted()!.activeTask!;
     expect(recovered.pendingHostTurn).toBeNull();
@@ -844,6 +878,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     await orchestrator.stopTask();
     expect(invalidateHostClaim).toHaveBeenCalledWith('chat-a');
 
+    // 停止后同聊天可重新出发：桥认领已作废，宽松认领不再被陈旧条目挡下。
     invalidateHostClaim.mockClear();
     await orchestrator.continueTask();
     await orchestrator.abandonAndCreate({ originInstruction: '换个方向', confirmAbandon: true });
@@ -921,6 +956,7 @@ describe('ContinuationOrchestrator_ACU', () => {
 
     expect(result).toMatchObject({ created: true, interrupted: false, shouldContinue: true });
     expect(store.readPersisted()!.activeTask).toMatchObject({ originInstruction: '推进主角进入禁区', status: 'paused' });
+    // 创建本身不发起大纲规划：规划由紧随其后的 continueTask 触发。
     expect(planner).not.toHaveBeenCalled();
     expect(appendAgentConversation).toHaveBeenCalledOnce();
     expect(appendAgentConversation.mock.calls[0][0]).toMatchObject([{ kind: 'user', text: '推进主角进入禁区', digest: '创建续写任务' }]);
@@ -938,6 +974,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     const result = await orchestrator.sendAgentMessage({ text: '这一轮别揭穿守门人' });
     expect(result).toMatchObject({ created: false, interrupted: true, shouldContinue: true });
     expect(appendAgentConversation.mock.calls[0][0]).toMatchObject([{ kind: 'user', text: '这一轮别揭穿守门人', digest: '打断并插话' }]);
+    // 打断不是停止：不设 stopReason，等着带上新消息继续。
     expect(store.readPersisted()!.activeTask).toMatchObject({ status: 'paused', stopReason: null, lastError: null });
 
     resolvePlan!({ outline, attempts: 1, requiresReview: false, apiPreset: { presetName: 'preset-a', source: 'fixed', reason: 'fixed_preset' } });
@@ -1037,6 +1074,7 @@ describe('ContinuationOrchestrator_ACU', () => {
     const { orchestrator, store, planner } = createOrchestrator();
     await orchestrator.createTask({ originInstruction: '推进剧情' });
     await orchestrator.continueTask();
+    // 运行中不许手动改：先确认一轮让任务落回 paused。
     await expectCode(() => orchestrator.replaceActiveOutline({ outline: outline as any }), 'CONTINUATION_OPERATION_BUSY');
     await confirmTurns(orchestrator, store, 1);
 
@@ -1046,6 +1084,7 @@ describe('ContinuationOrchestrator_ACU', () => {
       nodes: [{ ...current.nodes[0], turns: current.nodes[0].turns.map((turn, index) => index === 2 ? { ...turn, goal: '用户改写的第三轮目标' } : turn) }],
     };
     await orchestrator.replaceActiveOutline({ outline: edited as any });
+    // 手动编辑不发大纲 AI 调用，直接生成下一个已冻结 revision。
     expect(planner).toHaveBeenCalledTimes(1);
     const stage = store.readPersisted()!.activeTask!.stages[0];
     expect(stage.activeRevision).toBe(2);
@@ -1053,10 +1092,12 @@ describe('ContinuationOrchestrator_ACU', () => {
     expect(saved).toMatchObject({ frozen: true, reason: 'manual_replan', replanInstruction: '用户手动编辑' });
     expect(saved.outline.nodes[0].turns[2].goal).toBe('用户改写的第三轮目标');
 
+    // 删掉当前正在执行的轮次（已完成 1 轮，游标在第 2 轮）：拒绝，revision 不变。
     const withoutCursor = { ...saved.outline, nodes: [{ ...saved.outline.nodes[0], turns: saved.outline.nodes[0].turns.filter(turn => turn.id !== 'turn-2') }] };
     await expectCode(() => orchestrator.replaceActiveOutline({ outline: withoutCursor as any }), 'CONTINUATION_AGENT_WRITE_REJECTED');
     expect(store.readPersisted()!.activeTask!.stages[0].activeRevision).toBe(2);
 
+    // 草稿基于旧 revision（1）时 fail-closed，不覆盖 Agent/他处产出的新大纲。
     const stageId = store.readPersisted()!.activeTask!.stages[0].stageId;
     const staleEdit = { ...saved.outline, title: '基于旧底稿的改动' };
     await expectCode(
@@ -1080,8 +1121,10 @@ describe('ContinuationOrchestrator_ACU', () => {
     expect(store.readPersisted()!.activeTask).toBeNull();
     expect(clearAgentModules).toHaveBeenCalledOnce();
     expect(clearAgentConversation).toHaveBeenCalledOnce();
+    // 设置不受影响：清空只针对任务与运行期资料。
     expect(store.readPersisted()!.settings).toBeTruthy();
 
+    // 清空后可以直接从当前剧情重新开始规划。
     await orchestrator.sendAgentMessage({ text: '从这里重新规划' });
     expect(store.readPersisted()!.activeTask).toMatchObject({ originInstruction: '从这里重新规划' });
   });

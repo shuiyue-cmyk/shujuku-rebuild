@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/helpers-remaining.test.ts
+ * 辅助函数集入口文件 单元测试（handleChatCompletionReady_ACU）
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -160,6 +164,7 @@ beforeEach(() => {
 
 describe('handleChatCompletionReady_ACU', () => {
 
+  // ── 上游 1.3.6：Agent 未开启 / 本轮已回退原生时不过滤正文里的原生条目 ──
   describe('Agent 世界书运行期开关', () => {
     const blockedEntry = { bookName: '世界书', uid: 'controlled', comment: '受控条目', content: '受控条目正文' };
     const makeData = () => ({
@@ -205,6 +210,7 @@ describe('handleChatCompletionReady_ACU', () => {
     mockGetLatestAIMessageContent.mockReturnValue('AI：战况推进');
     const data = { messages: [{ content: '<seed:突袭>命中</seed>' }] };
     await handleChatCompletionReady_ACU(data);
+    // context.seedContent 必须含用户楼内容（mock compose=user\nAI join）；调用点回退成 AI-only 即红。
     const call = mockParseIfBlockRecursive.mock.calls.find(c => c.some(a => a && typeof a === 'object' && 'seedContent' in (a as any)));
     expect(call).toBeTruthy();
     const ctx = call!.find(a => a && typeof a === 'object' && 'seedContent' in (a as any)) as any;
@@ -235,6 +241,7 @@ describe('handleChatCompletionReady_ACU', () => {
 
     expect(mockParseRandomTags).toHaveBeenCalledWith('原始文本');
     expect(data.messages[0].content[0].text).toBe('processed');
+    // image_url 部分不应被处理
     expect(data.messages[0].content[1].image_url).toBe('http://img.png');
   });
 
@@ -288,6 +295,7 @@ describe('handleChatCompletionReady_ACU', () => {
 
   it('冷启动初判未接管时会先水合快照再复判，复判接管活跃则执行过滤', async () => {
     mockEnsureHydrated.mockClear();
+    // 初判（内存快照为空）返回 false，水合后复判返回 true。
     mockIsWorldbookTakeoverActive.mockReturnValueOnce(false).mockReturnValue(true);
     mockPendingFinalGenerationGreenlightsRef.value = [];
     mockGetAgentControlledWorldbookEntriesForFinalPrompt.mockResolvedValue([
@@ -431,6 +439,9 @@ describe('handleChatCompletionReady_ACU', () => {
     mockReplaceCalcVariables.mockImplementation((s: string) => { callOrder.push('replaceCalc'); return s; });
     mockReplaceMaxVariables.mockImplementation((s: string) => { callOrder.push('replaceMax'); return s; });
     mockReplaceMinVariables.mockImplementation((s: string) => { callOrder.push('replaceMin'); return s; });
+    // 生产 processPromptTemplateContent_ACU 在 replaceMin 之后、parseIf 之前调
+    // replaceDbSqlVariables（SQLite 模式的 {[db]/[sql]} 值替换）；顺序用例必须覆盖它，
+    // 移除或调换这一步时，顺序断言必须失败。
     mockReplaceDbSqlVariables.mockImplementation((s: string) => { callOrder.push('replaceDbSql'); return s; });
     mockParseIfBlockRecursive.mockImplementation((s: string) => { callOrder.push('parseIf'); return s; });
 

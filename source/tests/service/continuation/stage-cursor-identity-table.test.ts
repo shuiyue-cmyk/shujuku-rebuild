@@ -1,3 +1,7 @@
+/**
+ * 验证预计算楼层身份与逐次计算得出的光标结果一致。
+ * 身份表只在当前调和调用内使用。
+ */
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -59,6 +63,7 @@ function fingerprintEntry(floor: number, identity: { messageFingerprint: string 
   return { id: `fp-${floor}`, at: 1, kind: 'turn_completed', stageId: 'stage-1', turnId: `s1-t${floor}`, messageIndex: floor, messageFingerprint: identity.messageFingerprint } as Entry;
 }
 
+// ── 朴素参考实现：优化前逐字照抄的语义（每条完成记录从 0 楼重算整段指纹） ──────
 
 function naiveSurvives_ACU(entry: Entry, chat: readonly unknown[] | undefined, chatLength: number, used: Set<number>): boolean {
   const hasDurableIdentity = entry.messageId !== undefined || entry.messageFingerprint !== undefined;
@@ -250,6 +255,7 @@ describe('P0-7 光标调和：与朴素参考实现逐字段相等', () => {
     ], 'stage-1');
     const first = reconcileTaskCursorFromChat_ACU(task, live.length, live);
     const second = reconcileTaskCursorFromChat_ACU(task, live.length, live);
+    // 连续调和确定性：第二次结果与第一次逐字一致（算几次指纹是机制，不数）。
     expect(JSON.stringify(second)).toBe(JSON.stringify(first));
   });
 });

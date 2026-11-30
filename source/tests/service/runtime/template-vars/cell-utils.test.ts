@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/template-vars/cell-utils.test.ts
+ * 表格单元格操作纯函数 单元测试
+ */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../../src/shared/utils', () => ({
@@ -42,12 +46,18 @@ describe('normalizeOperators_ACU', () => {
 
 describe('evaluateCellExpression_ACU', () => {
   it('两段路径按行匹配（row[0] 是 row_id）', () => {
+    // 两段路径匹配时，targetName 匹配 row[0]（即 row_id 列），但 row_id 是数字
+    // 实际上 evaluateCellExpression 的两段路径是在 row[0] 中精确匹配 targetName
+    // 我们的测试数据中 row[0] 是 '1','2'，不是 '生命值'
+    // 所以需要用列名匹配
     expect(evaluateCellExpression_ACU('角色属性表/数值 > 50', mockTables)).toBe(true);
   });
   it('两段路径按行名匹配：首列是 row_id 时按第一个业务列认行，比较该行其余各格', () => {
     expect(evaluateCellExpression_ACU('角色属性表/生命值 > 50', mockTables)).toBe(true);
     expect(evaluateCellExpression_ACU('角色属性表/攻击力 > 50', mockTables)).toBe(false);
+    // 行找到了且唯一的值等于 25：!= 不能给出「真」
     expect(evaluateCellExpression_ACU('角色属性表/攻击力 != 25', mockTables)).toBe(false);
+    // 旧表（无 row_id）仍按首列认行
     const legacy = { sheet_0: { name: '旧表', content: [['属性', '数值'], ['生命值', '80']] } };
     expect(evaluateCellExpression_ACU('旧表/生命值 > 50', legacy)).toBe(true);
   });

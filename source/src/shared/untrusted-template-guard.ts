@@ -5,10 +5,17 @@ function createPromptTemplateNonce_ACU(): string {
       const uuid = String(randomUUID.call((globalThis as any).crypto) || '');
       if (uuid) return uuid.replace(/[^a-zA-Z0-9_-]/g, '');
     }
-  } catch {  }
+  } catch { /* 老宿主无 crypto 时走带进程内熵的兜底 */ }
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
 }
 
+/**
+ * 把不可信 payload（聊天正文、世界书、表格投影等）变成对 EJS/random/SQL/ORM/if 均惰性的 nonce token。
+ * 用法：可信模板里的占位符先 protect 成 token → 跑完全部模板解释器 → 最后一次性 restore。
+ * 所有候选 token 都对本轮可信模板与全部不可信源做包含检查；即使随机源重复或
+ * payload 猜中候选，也会继续换一个 token，避免恢复时覆盖/串值。
+ * @param tokenLabel token 里的用途标签（只含 A-Z0-9_），便于日志里辨认来源。
+ */
 export function createUntrustedTemplateGuard_ACU(reservedValues: unknown[], tokenLabel = 'UNTRUSTED') {
   const occupiedTexts = reservedValues.map(value => value === null || value === undefined ? '' : String(value));
   const tokenValues = new Map<string, string>();

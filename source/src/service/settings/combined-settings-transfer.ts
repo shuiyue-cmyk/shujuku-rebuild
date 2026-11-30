@@ -1,3 +1,11 @@
+/**
+ * 合并配置（提示词 + 全局模板 + 删除范围）的导出与原子导入。
+ * 合并总结已停用：导出不再写 merge / autoMerge 字段；导入仍接受旧文件里的这些字段。
+ *
+ * 旧公开 API 与 V2 数据管理页共用这一份实现：
+ * - 导出读设置里的提示词（旧实现读已停用弹窗的 DOM，恒为空）；
+ * - 导入先写设置再应用模板，模板失败时整体回滚设置，不留半截导入。
+ */
 import { ensureSheetOrderNumbers_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { settings_ACU } from '../runtime/state-manager';
 import { sanitizeChatSheetsObject_ACU } from '../template/chat-scope';
@@ -20,6 +28,7 @@ function restoreSettingsSnapshot_ACU(settings: any, snapshot: any): void {
   Object.assign(settings, snapshot);
 }
 
+/** 按快照整体还原设置并落盘；返回错误文本，成功返回 null。 */
 export function rollbackSettingsSnapshot_ACU(settings: any, snapshot: any): string | null {
   if (!snapshot) return '无法创建 settings 回滚快照。';
   restoreSettingsSnapshot_ACU(settings, snapshot);
@@ -58,6 +67,10 @@ export function buildCombinedSettingsExportPayload_ACU(): Record<string, unknown
   };
 }
 
+/**
+ * 校验 → 写设置 → 应用全局模板；任一步失败都按导入前的快照回滚设置后抛错，
+ * 错误文本里说明回滚是否成功。
+ */
 export async function importCombinedSettingsWithRollback_ACU(
   combinedData: any,
   options: { source: string; presetName: string },
@@ -70,6 +83,7 @@ export async function importCombinedSettingsWithRollback_ACU(
 
   try {
     applyCombinedSettingsImport_ACU(combinedData);
+    // [瘦身] 导入时清洗模板（兼容旧模板带冗余字段或缺顺序编号）
     const sheetKeys = Object.keys(combinedData.template).filter(k => k.startsWith('sheet_'));
     ensureSheetOrderNumbers_ACU(combinedData.template, { baseOrderKeys: sheetKeys, forceRebuild: false });
     const sanitizedTemplate = sanitizeChatSheetsObject_ACU(combinedData.template, { ensureMate: true });

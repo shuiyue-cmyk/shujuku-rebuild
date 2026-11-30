@@ -85,6 +85,7 @@ describe('continuation prompt templates', () => {
       },
     ]);
 
+    // V39 跟进上游问答版：导入的审查条款改写后分散到各组问答里（与上游同口径的锁），按固定段拼接全文定位，不按下标。
     const finalReviewer = buildDefaultContinuationSettings_ACU().agentPrompts.finalReviewer;
     const fixed = finalReviewer.filter(segment => !segment.content.includes('$USER_REQUIREMENTS')).map(segment => segment.content).join('\n');
     const snapshot = finalReviewer.find(segment => segment.content.includes('$USER_REQUIREMENTS'))!;

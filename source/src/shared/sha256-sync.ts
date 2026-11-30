@@ -1,3 +1,9 @@
+/**
+ * 同步 SHA-256（FIPS 180-4），供“必须在同步调用链里得到稠密指纹”的场景使用。
+ * Web Crypto 的 subtle.digest 只有异步接口，而向量索引的 scope 指纹在十余处同步代码里被当作
+ * 路径段 / 比对键使用，把整条调用链改成 async 的收益远低于内置一份 60 行的纯实现。
+ * 输入按 UTF-8 编码；输出与 crypto.subtle.digest('SHA-256') 逐字节一致。
+ */
 
 const SHA256_K_ACU = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -16,11 +22,13 @@ function rotr_ACU(value: number, bits: number): number {
 
 export function sha256BytesSync_ACU(input: Uint8Array): Uint8Array {
     const bitLength = input.length * 8;
+    // 填充：1 字节 0x80 + 若干 0x00 + 8 字节大端比特长度，总长为 64 的整数倍。
     const paddedLength = (((input.length + 9) + 63) >> 6) << 6;
     const padded = new Uint8Array(paddedLength);
     padded.set(input);
     padded[input.length] = 0x80;
     const view = new DataView(padded.buffer);
+    // JS 位运算只到 32 位，长度高位单独用除法写入。
     view.setUint32(paddedLength - 8, Math.floor(bitLength / 0x100000000), false);
     view.setUint32(paddedLength - 4, bitLength >>> 0, false);
 
@@ -94,6 +102,7 @@ export function sha256HexSync_ACU(text: string): string {
     return Array.from(sha256TextSync_ACU(text)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/** base64url（无 padding），32 字节摘要恒为 43 字符，字母表 [A-Za-z0-9_-]。 */
 export function sha256Base64UrlSync_ACU(text: string): string {
     const bytes = sha256TextSync_ACU(text);
     let binary = '';

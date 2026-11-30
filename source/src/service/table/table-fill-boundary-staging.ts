@@ -123,6 +123,10 @@ export interface TableFillBoundaryStagingPlan_ACU {
   boundaryCommitted: boolean;
 }
 
+/**
+ * 目标表 overlay：staging 的唯一权威状态。
+ * sheets 只能包含 targetSheetKeys；非目标表、mate 和整库 runtime 不得进入。
+ */
 export interface TableFillTargetOverlay_ACU {
   readonly targetSheetKeys: readonly string[];
   sheets: Record<string, Sheet_ACU>;
@@ -130,6 +134,10 @@ export interface TableFillTargetOverlay_ACU {
   stagedBucketCount: number;
 }
 
+/**
+ * 共享 stage-only runner 的运行时上下文。
+ * overlay 是唯一权威 staging 状态；不再保存整库 stagedWorkingData/lastStagedSnapshot。
+ */
 export interface TableFillStagingRunContext_ACU {
   readonly runId: string;
   readonly chatKey: string;
@@ -186,6 +194,10 @@ export function extractTargetOverlaySheets_ACU(
   return sheets;
 }
 
+/**
+ * 纯函数：historicalBase + target overlay → bucket working view。
+ * 不写聊天、不写全局 runtime、不碰 provider。
+ */
 export function assembleBucketWorkingView_ACU(
   historicalBase: Record<string, any> | null | undefined,
   overlay: TableFillTargetOverlay_ACU | null | undefined,
@@ -423,13 +435,31 @@ export function planTableFillBoundaryStaging_ACU(input: TableFillBoundaryStaging
   };
 }
 
+/**
+ * 计划 5.2：统一按边界拆分计划。
+ *
+ * 跨原 full 边界的原 batch（indices 同时含 < originalFullIndex 与 >= originalFullIndex）
+ * 必须拆成两个新 batch，并重新计算 messageIndices / first-last / saveTargetIndex /
+ * mergeBaseMaxMessageIndex / batch/progress 序号。
+ *
+ * 每段返回：
+ * - indices：该段实际待填楼层（已滤除不在 messageIndices 内的楼层）；
+ * - saveTargetIndex：段内最后实际楼层；
+ * - mergeBaseMaxMessageIndex：段内首楼 - 1；若段首为原根，则取 max(首楼-1, originalFullIndex)
+ *   以便基底覆盖原根；pre 段段首即 rangeStart 时允许 -1（无边界基底，落模板基线）。
+ */
 export interface BoundarySegment_ACU {
   readonly indices: readonly number[];
   readonly saveTargetIndex: number;
   readonly mergeBaseMaxMessageIndex: number;
+  /** when this segment starts at a schema timeline boundary, record the boundary kind. */
   readonly boundaryKind?: 'sheet_introduction' | 'sheet_rebase' | 'sheet_reveal' | 'sheet_hide';
 }
 
+/**
+ * schema timeline boundary kind collected from V2 per-sheet checkpoints.
+ * These are the structural switch points that a catch-up run must isolate.
+ */
 export type TableFillSchemaBoundaryKind_ACU =
   | 'sheet_introduction'
   | 'sheet_rebase'
@@ -441,6 +471,10 @@ export interface TableFillSchemaBoundary_ACU {
   readonly kind: TableFillSchemaBoundaryKind_ACU;
 }
 
+/**
+ * Collects the message indices at which any sheet's schema/visibility timeline
+ * becomes active. The result is sorted by index; only one kind is kept per index.
+ */
 export function collectV2SchemaBoundaryIndices_ACU(
   chat: any[] | null | undefined,
   isolationKey: string,
@@ -479,6 +513,15 @@ export function collectV2SchemaBoundaryIndices_ACU(
     .map(([index, kind]) => ({ index, kind }));
 }
 
+/**
+ * split a message-index batch at both the formal full checkpoint root and any
+ * schema timeline boundary. The legacy splitMessageIndicesAtBoundary_ACU is kept
+ * for callers that do not yet supply schema boundaries; this function is the
+ * boundary-aware variant used by catch-up planning.
+ *
+ * Each segment returned by a schema boundary starts at that boundary's index and
+ * carries the boundary kind, so later staging can freeze the active structure.
+ */
 export function splitMessageIndicesAtSchemaBoundaries_ACU(
   messageIndices: readonly number[],
   originalFullIndex: number | null,
@@ -537,6 +580,9 @@ export function splitMessageIndicesAtSchemaBoundaries_ACU(
         mergeBaseMax = Math.max(mergeBaseMax, originalFullIndex);
       }
       const boundaryKind = normalizedBoundaries.find(boundary => boundary.index === cut)?.kind;
+      // schema timeline 的生效帧本身就是该段的结构源（introduction/rebase/reveal/hide
+      // 均在对应楼层的 afterSeq 后改写 active state）。若填充段从边界帧开始，基底必须回放到
+      // 该帧，才能带出当时结构，而不是用边界前的旧结构生成增量。
       if (boundaryKind && first === cut) {
         mergeBaseMax = Math.max(mergeBaseMax, cut);
       }
@@ -591,6 +637,8 @@ export function splitMessageIndicesAtBoundary_ACU(
   }
   if (post.length > 0) {
     const mergeBaseMax = post[0] - 1;
+    // 若边界楼层本身在待填集合内且作为正式根，基底必须至少覆盖原根，
+    // 防止用边界前空基底覆盖已确认的正式根数据。
     const effectiveMergeBaseMax = fullMessageIndexSet.has(originalFullIndex)
       ? Math.max(mergeBaseMax, originalFullIndex)
       : mergeBaseMax;
@@ -614,6 +662,13 @@ export type TableFillBoundaryCommitResult_ACU =
   | TableFillBoundaryCommitSuccess_ACU
   | { ok: false; error: string; diagnosticCode?: TableFillBoundaryDiagnosticCode_ACU };
 
+/**
+ * 跨 full checkpoint 分阶段提交的边界汇合。
+ *
+ * live/candidate 在同一 cutoff 上比较：
+ * - boundary 目标表 == target overlay；非目标表 == liveBoundary
+ * - head 非目标表 == liveHead；目标表必须由 candidate 完整 replay 得到，允许原 suffix log 继续生效
+ */
 export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
   runId: string,
   options: {
@@ -622,6 +677,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     originalFullIndex: number;
     originalFullFingerprint?: string | null;
     templateFingerprint?: string;
+    /** 仅含目标表的 overlay 快照。 */
     stagedSnapshot: Record<string, any>;
     targetSheetKeys: readonly string[];
     manualRefillSession?: ManualRefillSession_ACU;
@@ -841,6 +897,9 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
       return failBoundary_ACU('boundary_replay_mismatch', `boundary commit 候选 replay 验证异常：${error?.message || String(error)}`);
     }
 
+    // 本库（T18）守卫：候选 replay 与写盘之间是异步边界，切聊 / 切隔离键可能落在它们之间。
+    //    故落盘前再次复检作用域标识（chatKey + isolationKey）：不匹配即丢弃本次汇合，
+    //    此刻尚未改写 live chat，宿主落盘零发生。
     if (String(currentChatFileIdentifier_ACU || '') !== String(chatKey || '')
       || String(getCurrentIsolationKey_ACU() || '') !== String(isolationKey || '')) {
       return failBoundary_ACU(
@@ -858,6 +917,8 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     try {
       commitResult = await ctx.runCommit(async () => {
         ctx.assertFresh('boundary commit after commit lock');
+        // 候选克隆于两次 replay 与等锁之前；期间宿主可能追加/编辑消息。写入面已校验为
+        // 「仅原根楼层的当前隔离槽」，故只回写该槽，绝不整体替换聊天数组。
         const liveRootMessage = chat[options.originalFullIndex];
         const liveRootTagData = readIsolatedDataContainer_ACU(liveRootMessage)?.[isolationKey] as any;
         if (liveRootMessage !== originalMessage

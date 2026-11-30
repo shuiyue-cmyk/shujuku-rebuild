@@ -169,6 +169,7 @@ describe('Continuation outline schema', () => {
 
     const draft = validateGeneratedStageOutlineDraft_ACU(draftInput, range);
     expect(draft.outline.nodes[0].turns[0]).toMatchObject({ pacing: 'setup', function: 'transition', timeAdvance: 'same_day', inferred: ['function', 'timeAdvance'] });
+    // 低压轮 + milestone 是矛盾组合：降级为 micro 并记缺项让模型改。
     expect(draft.outline.nodes[0].turns[1]).toMatchObject({ mainlineDelta: 'micro', inferred: ['mainlineDelta'] });
     expect(draft.missing.map(item => [item.field, item.nodeIndex, item.turnIndex, item.defaulted])).toEqual([
       ['tempo', null, null, false],
@@ -177,6 +178,7 @@ describe('Continuation outline schema', () => {
       ['mainlineDelta', 0, 1, true],
       ['pacing', 0, 2, false],
     ]);
+    // 硬拒绝路径仍然整份打回。
     expectValidationCode_ACU(() => validateGeneratedStageOutline_ACU(draftInput, range), 'CONTINUATION_OUTLINE_FIELD_TYPE_INVALID');
   });
 
@@ -206,6 +208,7 @@ describe('Continuation outline schema', () => {
       ['reveal', 'step', 'continuous'],
     ]);
     expect(loaded.nodes[0].turns[0].inferred).toEqual(['function', 'mainlineDelta', 'timeAdvance']);
+    // 加载归一化后再编辑一句 goal，应当直接通过而不是被组合规则打回。
     const edited = JSON.parse(JSON.stringify(loaded));
     edited.nodes[0].turns[2].goal = '改一句';
     expect(() => validateReplannedStageOutline_ACU(edited, range, { previousOutline: loaded, completedTurns: 1, expectedRemainingTurns: 5 })).not.toThrow();
@@ -247,6 +250,8 @@ describe('Continuation outline schema', () => {
     rewritten.nodes[0].turns[1].goal = '篡改已完成目标';
     expectValidationCode_ACU(() => validateReplannedStageOutline_ACU(rewritten, range, constraints), 'CONTINUATION_REPLAN_COMPLETED_PREFIX_CHANGED');
 
+    // 编辑/手改路径：未完成后缀缺语义字段时按 pacing 补默认并标记 inferred，不再整份打回；
+    // 草稿路径则把同一缺项收集出来供生成链路向模型索要修补。
     const missingSuffixField = buildOutline_ACU() as Record<string, any>;
     delete missingSuffixField.nodes[0].turns[2].function;
     expect(validateReplannedStageOutline_ACU(missingSuffixField, range, constraints).nodes[0].turns[2]).toMatchObject({ function: 'conflict', inferred: ['function'] });
@@ -270,6 +275,7 @@ describe('validateStageOutlinePacing_ACU', () => {
   }
 
   it('低压轮下限按形态查表并 ceil 取整，刚好满足时放行、差一轮时报错并给出实际数量', () => {
+    // mixed 档 0.25：8 轮 → 至少 2 轮低压。
     expect(() => validateStageOutlinePacing_ACU(turns_ACU(['setup', 'cooldown', 'pressure', 'turn', 'pressure', 'pressure', 'turn', 'pressure']), options_ACU())).not.toThrow();
 
     try {
@@ -335,6 +341,7 @@ describe('validateStageOutlinePacing_ACU', () => {
   it('surge 阶段豁免连续高压上限：surge 的债由下一阶段的低压下限来还', () => {
     const longSurge = turns_ACU(['pressure', 'turn', 'pressure', 'pressure', 'turn', 'pressure', 'pressure', 'turn', 'pressure', 'pressure']);
     expect(() => validateStageOutlinePacing_ACU(longSurge, options_ACU({ tempo: 'surge', leadingPressureStreak: 5, maxConsecutivePressureTurns: 8 }))).not.toThrow();
+    // 紧随其后的 mixed 阶段带着 15 轮的连续高压进来，开头必须立刻给低压轮。
     expectValidationCode_ACU(() => validateStageOutlinePacing_ACU(turns_ACU(['pressure', 'setup', 'cooldown', 'pressure']), options_ACU({ tempo: 'mixed', previousTempo: 'surge', leadingPressureStreak: 15 })), 'CONTINUATION_OUTLINE_PACING_INVALID');
     expect(() => validateStageOutlinePacing_ACU(turns_ACU(['cooldown', 'setup', 'pressure', 'pressure']), options_ACU({ tempo: 'mixed', previousTempo: 'surge', leadingPressureStreak: 15 }))).not.toThrow();
   });
@@ -344,9 +351,11 @@ describe('validateStageOutlinePacing_ACU', () => {
   });
 
   it('重规划的低压下限只看剩余轮次，但已完成前缀的连续高压仍由上下文带入', () => {
+    // 前 4 轮是迁移回填的 pressure，按 aftermath 的六成下限全量算必然违规；跳过后剩余 3 轮自身合规。
     const all = turns_ACU(['pressure', 'pressure', 'pressure', 'pressure', 'setup', 'pressure', 'cooldown']);
     expectValidationCode_ACU(() => validateStageOutlinePacing_ACU(all, options_ACU({ tempo: 'aftermath' })), 'CONTINUATION_OUTLINE_PACING_INVALID');
     expect(() => validateStageOutlinePacing_ACU(all, options_ACU({ tempo: 'aftermath', skipTurns: 4 }))).not.toThrow();
+    // 同样跳过前缀，但把前缀的连续高压带进来后，剩余部分的第一轮就已经越界。
     expectValidationCode_ACU(
       () => validateStageOutlinePacing_ACU(turns_ACU(['pressure', 'pressure', 'pressure', 'pressure', 'pressure', 'setup', 'cooldown']), options_ACU({ skipTurns: 4, leadingPressureStreak: 8 })),
       'CONTINUATION_OUTLINE_PACING_INVALID',
@@ -401,6 +410,7 @@ describe('resolveStageOutlinePacingContext_ACU', () => {
       stage_ACU('stage-1', 1, ['setup', 'pressure', 'pressure'], 3, 'mixed'),
       stage_ACU('stage-2', 2, ['turn', 'pressure', 'cooldown'], 2, 'surge'),
     ];
+    // 阶段一尾部 2 轮 + 阶段二已完成的 2 轮（cooldown 还没写到）= 4。
     expect(resolveStageOutlinePacingContext_ACU(stages, null)).toEqual({ previousTempo: 'surge', leadingPressureStreak: 4 });
   });
 

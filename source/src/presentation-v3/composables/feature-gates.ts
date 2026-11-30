@@ -1,3 +1,8 @@
+/**
+ * 功能页入口（剧情推进 / 决策召回 / 智能续写 / 交火模式 / 正文替换）的显隐同步，以及剧情推进入口的灰显。
+ * gate 必须读 settings 权威源：开关列表带渲染降级（读失败返回空表），
+ * 从它派生会把"读不到"误判成"关了"而隐藏入口。
+ */
 import {
   FEATURE_FLAG_PLOT_PAUSED,
   FEATURE_GATE_CONTENT_REPLACE,

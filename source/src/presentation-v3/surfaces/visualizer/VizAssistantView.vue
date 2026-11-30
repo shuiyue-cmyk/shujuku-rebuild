@@ -191,6 +191,7 @@
 </template>
 
 <script setup lang="ts">
+/** AI 改表助手：对话流＋底部输入框；提示词在侧边面板里编辑。 */
 import { nextTick, ref, watch } from 'vue';
 import { useVisualizerAssistant } from '../../../presentation-v2/composables/visualizer/useVisualizerAssistant';
 import {
@@ -228,6 +229,7 @@ function turnIcon(type: string): string {
   return 'fa-solid fa-wand-magic-sparkles';
 }
 
+// 新消息到达时：用户本来就在底部附近才跟随滚动，不打断往上翻历史。
 watch(() => [assistant.turns.value.length, assistant.isRunning.value], async () => {
   const scroller = rootRef.value?.closest<HTMLElement>('[data-ub-viz-scroll]');
   if (!scroller) return;

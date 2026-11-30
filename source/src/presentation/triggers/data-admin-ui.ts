@@ -56,11 +56,16 @@ import { importCombinedSettingsWithRollback_ACU } from '../../service/settings/c
 import { chatHasLegacySummaryVectorFields_ACU } from '../../service/vector/summary-vector-mirror-rebuild';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 import { showCustomConfirm_ACU } from '../theme/custom-confirm';
+// legacy 破坏性确认改异步弹框后存在「确认期间切聊天」窗口，复用 V2 既有的聊天作用域快照守卫
 import {
   CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU,
   captureChatActionScope_ACU,
   isChatActionScopeCurrent_ACU
 } from '../../presentation-v2/composables/chat-action-scope';
+/**
+ * presentation/triggers/data-admin-ui.ts — 导入/导出/重置 UI
+ * 从 features/data/01_data_admin.js 迁移而来
+ */
 
   export function importCombinedSettings_ACU() {
     const input = document.createElement('input');
@@ -84,6 +89,8 @@ import {
             }
             
             try {
+                // 设置与模板一起导入，模板失败时整体回滚设置（与 V2 数据管理页共用实现）。
+                // 旧版这里会先报「提示词已导入」，再去同步已停用弹窗的控件而抛错，留下半截导入。
                 await importCombinedSettingsWithRollback_ACU(combinedData, {
                     source: 'import_combined',
                     presetName: normalizeTemplatePresetSelectionValue_ACU(getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false })),
@@ -91,6 +98,8 @@ import {
 
                 refreshPresetUIAfterSwitch_ACU();
 
+                // [优化] 不再触发表格数据初始化，仅修改当前插件模板
+                // 只有在新开卡或之前没有用过插件的聊天记录里才会使用新的通用模板作为基底
                 showToastr_ACU('success', '合并配置已成功导入！提示词、合并设置和全局模板已更新，不会影响当前聊天记录的本地数据。');
 
             } catch (error) {
@@ -103,6 +112,8 @@ import {
     input.click();
   }
 
+  // 召回链路只读新版镜像：旧版指针迁移写出的仍是旧字段，召回照样要求重建。
+  // 因此「迁移」直接按当前纪要表重建新版镜像，重建会顺带清掉旧版向量字段。
   export async function migrateLegacySummaryVectorIndex_ACU() {
     try {
         if (!chatHasLegacySummaryVectorFields_ACU(getChatArray_ACU())) {
@@ -137,6 +148,7 @@ import {
     try {
         const chatName = currentChatFileIdentifier_ACU || 'current_chat';
         const fileName = `TavernDB_data_${chatName}.json`;
+        // [瘦身] Json导出时清洗冗余字段（兼容旧数据输入，但导出不再携带）
         const sanitized = sanitizeChatSheetsObject_ACU(currentJsonTableData_ACU, { ensureMate: true });
         const jsonString = JSON.stringify(sanitized, null, 2);
         const blob = new Blob([jsonString], { type: 'application/json' });
@@ -160,6 +172,8 @@ import {
   export function exportTableTemplate_ACU({ scope = 'global' } = {}) {
     const normalizedScope = normalizeTemplateOperationScope_ACU(scope);
     try {
+        // [重构] 调用 service 层解析模板数据
+        // 旧弹窗的预设下拉已不存在：按 scope 导出当前生效模板。
         const resolved = resolveTemplateForExport_ACU(normalizedScope, '');
         if (!resolved) {
             throw new Error('无法解析当前模板。');
@@ -202,11 +216,13 @@ import {
   }
 
   export async function resetAllToDefaults_ACU() {
+      // 不用原生 confirm：TauriTavern 2.3.0 的原生 confirm 返回 Promise，会被当成「确定」直接执行
       if (!(await showCustomConfirm_ACU('恢复默认设置', '确定要同时恢复【默认AI指令预设】和【默认表格模板】吗？\n\n这将覆盖您当前的自定义设置。此操作不可撤销。', { confirmLabel: '恢复默认', tone: 'danger' }))) {
           return false;
       }
 
       try {
+          // 委托 service 事务式恢复默认提示词（含保存失败回滚），不再直写 settings_ACU。
           const promptResetResult = resetAllPromptsToDefault_ACU();
           if (!promptResetResult.ok) {
               showToastr_ACU('error', promptResetResult.message || '恢复默认提示词失败，已回滚。');
@@ -235,7 +251,10 @@ import {
       }
   }
 
+  // [新增] 使用通用模板覆盖最新层所有表格数据的函数
   export async function overrideLatestLayerWithTemplate_ACU() {
+      // 确认框是异步全屏弹框，期间聊天可能被程序化切换；覆盖核心按「执行时刻」的聊天定位最新层，
+      // 不复核会把破坏性覆盖落到用户没确认过的聊天上。进确认框前捕获聊天身份，确认后比对。
       const chatScope = captureChatActionScope_ACU();
       if (!(await showCustomConfirm_ACU('用模板覆盖最新一层', '此操作将使用当前通用模板覆盖聊天记录中最新一层的所有表格数据！\n\n' +
                   '• 模板中有的表格会被覆盖（只保留表头，数据清空）\n' +
@@ -256,21 +275,25 @@ import {
           return false;
       }
 
+      // 解析通用模板
       const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true });
       if (!templateData) {
           showToastr_ACU('error', '无法解析通用模板，请检查模板格式。');
           return false;
       }
 
+      // 检查是否有AI消息
       const hasAiMessage = chat.some(isAiFloor_ACU);
       if (!hasAiMessage) {
           showToastr_ACU('error', '聊天记录中没有AI消息，无法执行覆盖操作。');
           return false;
       }
 
+      // 调用 service 层核心逻辑执行覆盖
       const modifiedCount = await overrideLatestLayerWithTemplateCore_ACU(templateData);
 
       if (modifiedCount > 0) {
+          // 刷新内存和UI
           await loadOrCreateJsonTableFromChatHistory_ACU();
           await refreshMergedDataAndNotifyWithUI_ACU();
 
@@ -346,6 +369,8 @@ import {
                 });
 
                 if (normalizedScope === 'global') {
+                    // ═══ 全局导入：仅保存到预设库，不自动切换当前生效模板 ═══
+                    // 用户可随后通过下拉手动切换到新导入的预设
                     let savePresetOk = false;
                     if (derivedPresetName) {
                         try {
@@ -356,6 +381,7 @@ import {
                         }
                     }
 
+                    // 刷新 UI 让新预设立即出现在下拉列表中，但保持当前选中值不变
                     refreshPresetUIAfterSwitch_ACU();
 
                     if (savePresetOk) {
@@ -411,3 +437,7 @@ import {
     };
     input.click();
   }
+
+  // --- [New Visualizer & Inheritance Module] ---
+
+  // CSS for the Visualizer - 墨韵清雅设计系统（古典中国风）

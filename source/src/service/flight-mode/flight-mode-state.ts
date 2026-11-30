@@ -37,6 +37,7 @@ export function normalizeFlightModeState_ACU(value: unknown): FlightModeState_AC
 }
 
 export function getCurrentFlightModeState_ACU(): FlightModeState_ACU {
+  // 只取这一个字段，不整份深拷贝作用域配置（含模板归档，#68）
   const states = getChatScopedConfigField_ACU(getChatArray_ACU(), 'flightModeByIsolationKey');
   const isolationKey = String(getCurrentIsolationKey_ACU() ?? '');
   if (states && typeof states === 'object' && !Array.isArray(states)) {
@@ -45,6 +46,10 @@ export function getCurrentFlightModeState_ACU(): FlightModeState_ACU {
   return normalizeFlightModeState_ACU(null);
 }
 
+/**
+ * 将隐藏行状态暂存到当前聊天 scoped container，并返回可在同一提交失败时调用的回滚函数。
+ * 调用方必须把此操作放在表格快照写入聊天前，不能在持久化成功后另起一次 saveChat。
+ */
 export function stageFlightModeHiddenRowIds_ACU(hiddenRowIds: string[]): (() => void) | null {
   const chat = getChatArray_ACU();
   const previousContainer = getChatScopedConfigContainer_ACU(chat);

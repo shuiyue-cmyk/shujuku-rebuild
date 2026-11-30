@@ -549,6 +549,7 @@ describe('getWorldbookContentForPlot_ACU', () => {
     expect(options.includeEntry({ normalizedComment: 'TavernDB-ACU-CustomExport-纪要索引-1' })).toBe(false);
     expect(options.includeEntry({ normalizedComment: '普通条目', blocked: true, rawComment: '普通条目' })).toBe(false);
     expect(options.includeEntry({ normalizedComment: 'TavernDB-ACU-自动生成条目', blocked: true })).toBe(true);
+    // 命中屏蔽词但用户显式勾选的条目照常参与。
     expect(options.includeEntry({ bookName: '书A', uid: 1, normalizedComment: '角色状态', blocked: true, rawComment: '角色状态' })).toBe(true);
     expect(options.includeEntry({ bookName: '书A', uid: 2, normalizedComment: '角色状态', blocked: true, rawComment: '角色状态' })).toBe(false);
 
@@ -983,6 +984,7 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockCallApiWithPlotPreset.mock.calls[0][0][0].content).toBe(expected);
   });
 
+  // ── [Agent 隔离]（上游 1.3.6）Agent 世界书失败只归属 Agent：恢复原生世界书，剧情照常继续 ──
   const agentAvailable_ACU = (mode: 'sequential' | 'concurrent' = 'sequential') => ({
     available: true,
     reason: 'available',
@@ -1192,6 +1194,7 @@ describe('runPlotTasksRuntime_ACU', () => {
     const result = await runPlotTasksRuntime_ACU(plotSettings, '当前输入');
 
     expect(mockFlushPlotPendingSave).toHaveBeenCalledTimes(1);
+    // flush 不阻断本轮推进：任务照常执行
     expect(result.enabledTaskCount).toBe(0);
     expect(mockSetPendingFinalGenerationGreenlights).toHaveBeenCalledWith([]);
   });
@@ -1327,6 +1330,9 @@ describe('runPlotTasksRuntime_ACU', () => {
         ],
       }, '当前输入');
 
+      // renderPlotTaskContentWithIsolatedVariables_ACU 拿到的 seedContentForConditional 就是
+      // 下游 parseIfBlockRecursive 的 context.seedContent（mock compose=user\nAI join）；
+      // buildPlotSharedContext_ACU 里回退成 AI-only（少传用户实参）即红。
       const call = mockRenderPlotTaskContentWithIsolatedVariables.mock.calls
         .find(c => c[1] && typeof c[1] === 'object' && 'seedContentForConditional' in (c[1] as any));
       expect(call).toBeTruthy();
@@ -1495,11 +1501,14 @@ describe('runPlotTasksRuntime_ACU', () => {
   it('角色绑定读取后 scope 变化时世界书失败只告警，最终以 scope_changed 收敛', async () => {
     const stableScope = { chatId: 'chat-1', characterId: '1', isolationKey: '', reliable: true };
     const changedScope = { chatId: 'chat-2', characterId: '1', isolationKey: '', reliable: true };
+    // 前 1 次读取保持稳定（初始作用域），之后一律变化：任务执行中切聊必须收敛。
+    // 只依赖“初始捕获是第 1 次”这一结构，不依赖具体检查点位置。
     let reads = 0;
     mockCapturePlotRuntimeScope.mockImplementation(() => (++reads <= 1 ? stableScope : changedScope));
     mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
       primary: '剧情书', additional: [], orderedNames: ['剧情书'], apiSource: 'getCharWorldbookNames',
     });
+    // 开着 Agent 时作用域变化会在 Agent 那一步就收敛（见 Agent 隔离用例）；这里关掉 Agent 验证任务阶段的收敛。
     agentRuntime.enabled = false;
 
     const result = await runPlotTasksRuntime_ACU({
@@ -1510,6 +1519,7 @@ describe('runPlotTasksRuntime_ACU', () => {
       }],
     }, '当前输入');
 
+    // 世界书不再阻断：任务照常调 AI；作用域变化由运行时收敛为 scope_changed。
     expect(mockCallApiWithPlotPreset).toHaveBeenCalled();
     expect(result.finalMessage).toBeNull();
     expect(result.scopeChanged).toBe(true);
@@ -1566,6 +1576,7 @@ describe('runPlotTasksRuntime_ACU', () => {
       validationPolicy: 'validate_list',
       notFoundPolicy: 'isolate_stale',
     }));
+    // 坏段跳过、好段照调：无可用消息时才失败（原因不再是世界书阻断）。
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
     const sentMessages = mockCallApiWithPlotPreset.mock.calls[0][0];
     expect(sentMessages.map((m: any) => m.content)).toEqual(['正常段']);
@@ -1813,6 +1824,8 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockCallApiWithPlotPreset.mock.calls.some((call: any[]) => call[0][0].content === 'stage-2-never')).toBe(false);
   });
 
+  // 上游 #54：任务失败耗尽重试、整轮剧情推进因此失败时只记了 Warn；Warn 采集默认关闭，
+  // 失败原因会丢失且事后无法补回。阶段收尾处要记一次 Error 摘要（不含模型回复正文）。
   it('任务重试耗尽导致阶段失败时记一次 Error 摘要：含任务、阶段、尝试次数与原因，不含回复正文', async () => {
     const plotSettings = {
       tasks: [
@@ -1947,12 +1960,14 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockReplacePlotTagPlaceholders).toHaveBeenCalledTimes(5);
     const calls = mockReplacePlotTagPlaceholders.mock.calls;
 
+    // 每个任务都应拿到历史 map（第3参）
     expect(calls[0][2]).toBe(historyTagMap);
     expect(calls[1][2]).toBe(historyTagMap);
     expect(calls[2][2]).toBe(historyTagMap);
     expect(calls[3][2]).toBe(historyTagMap);
     expect(calls[4][2]).toBe(historyTagMap);
 
+    // 阶段1的 T1/T2/T3 渲染时本轮无 recall；阶段2的 T4/T5 渲染时本轮已含 recall
     expect(calls[0][1] instanceof Map ? calls[0][1].has('recall') : false).toBe(false);
     expect(calls[1][1] instanceof Map ? calls[1][1].has('recall') : false).toBe(false);
     expect(calls[2][1] instanceof Map ? calls[2][1].has('recall') : false).toBe(false);
@@ -1960,6 +1975,9 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(calls[4][1] instanceof Map ? calls[4][1].has('recall') : false).toBe(true);
   });
 
+  // ═══════════════════════════════════════════════════════════════
+  // stage 级统一 effective preset
+  // ═══════════════════════════════════════════════════════════════
   it('同 stage 多任务并发执行，并统一使用第一个有显式 taskApiPreset 的任务的预设', async () => {
     let activeCalls = 0;
     let maxActiveCalls = 0;
@@ -1995,9 +2013,12 @@ describe('runPlotTasksRuntime_ACU', () => {
 
     await runPlotTasksRuntime_ACU(plotSettings, '当前输入');
 
+    // 两个任务应使用相同的 effective preset
     const allCalls = mockCallApiWithPlotPreset.mock.calls;
     expect(allCalls.length).toBeGreaterThanOrEqual(2);
+    // 第一个任务的 effectivePreset 应为 'preset-A'
     expect(allCalls[0][1]).toBe('preset-A');
+    // 第二个任务也应使用 stage 级统一后的 'preset-A'
     expect(allCalls[1][1]).toBe('preset-A');
     expect(maxActiveCalls).toBeGreaterThan(1);
   });
@@ -2066,7 +2087,9 @@ describe('runPlotTasksRuntime_ACU', () => {
 
     const allCalls = mockCallApiWithPlotPreset.mock.calls;
     expect(allCalls.length).toBeGreaterThanOrEqual(2);
+    // stage 1 任务使用 stage1-preset
     expect(allCalls[0][1]).toBe('stage1-preset');
+    // stage 2 任务无显式 preset，回退到全局
     expect(allCalls[1][1]).toBe('global-default');
   });
 
@@ -2444,6 +2467,7 @@ describe('runPlotTasksRuntime_ACU 由决策召回执行的任务', () => {
 
     expect(decisionRecallTaskMocks.run).toHaveBeenCalledTimes(1);
     expect(decisionRecallTaskMocks.run.mock.calls[0][1].userInput).toBe('当前输入');
+    // 只有规划任务调了模型
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
     const recallResult = result.successfulResults.find((item: any) => item.taskId === 'recall-task');
     expect(recallResult?.success).toBe(true);

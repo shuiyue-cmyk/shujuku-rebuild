@@ -1,3 +1,10 @@
+// ═══════════════════════════════════════════════════════════
+// service/settings/feature-preset-reference-service.ts — 功能级 API 预设引用
+//
+// 管理 API 预设在表格、剧情、正文优化、vector/agent 中的引用字段。
+// 引用字段的写入必须走 service（校验预设存在），删除/重命名预设时
+// 由 api-preset-service 原子清理，本模块只负责单点写入。
+// ═══════════════════════════════════════════════════════════════
 
 import { settings_ACU } from '../runtime/state-manager';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
@@ -74,6 +81,7 @@ function restoreRefFields_ACU(target: PresetRefTarget_ACU, snapshot: Record<stri
   }
 }
 
+/** 设置某功能的 API 预设引用；空串表示使用当前配置 */
 export function setFeatureApiPreset_ACU(
   target: PresetRefTarget_ACU,
   presetName: string,

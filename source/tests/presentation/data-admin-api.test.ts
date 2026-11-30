@@ -70,6 +70,7 @@ describe('createDataAdminApi', () => {
     vi.mocked(handleManualMergeSummary_ACU).mockRejectedValueOnce(new Error('boom-merge'));
     const api = createDataAdminApi({} as any);
 
+    // 第三方契约：这批方法为 Promise<boolean>，失败必须可被 !r 判定捕获。
     await expect(api.importTemplate()).resolves.toBe(false);
     expect((globalThis as any).__ACU_LAST_DATA_ADMIN_ERROR__).toMatchObject({ method: 'importTemplate', error: expect.anything() });
     await expect(api.exportTemplate()).resolves.toBe(false);
@@ -103,6 +104,7 @@ describe('createDataAdminApi', () => {
   it('显式 false 保持 false：用户取消/功能停用不得假成功', async () => {
     vi.mocked(resetAllToDefaults_ACU).mockResolvedValue(false as any);
     vi.mocked(exportTableTemplate_ACU).mockReturnValue(false);
+    // handleManualMergeSummary_ACU 恒 false（合并总结已停用）
     vi.mocked(handleManualMergeSummary_ACU).mockResolvedValue(false as any);
     const api = createDataAdminApi({} as any);
 
@@ -116,6 +118,7 @@ describe('createDataAdminApi', () => {
     vi.mocked(migrateLegacySummaryVectorIndex_ACU).mockResolvedValue(diagnostics as any);
     const api = createDataAdminApi({} as any);
 
+    // 若被布尔归一会变成 true 并丢失诊断字段——必须原样返回
     await expect(api.migrateLegacyVectorIndex()).resolves.toEqual(diagnostics);
   });
 

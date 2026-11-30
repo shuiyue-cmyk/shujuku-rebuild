@@ -1,3 +1,12 @@
+/**
+ * service/continuation/agent/agent-workflow.ts — 续写固定工作流
+ *
+ * 程序按固定顺序驱动结算、策划、容错提交、自动修复与写作指令编排。
+ * 主会话只提供开局参数，不再逐个派这些角色。模型调用通过端口注入，便于单测。
+ *
+ * TT 适配（相对上游 787afc1）：仅依赖 agent-model / agent-transaction / model，
+ * 无 simulation 耦合；容错提交经 options 形参走 TT 事务层（保留年代学证据门）。
+ */
 
 import { ContinuationValidationError_ACU, createContinuationError_ACU } from '../model';
 import type { ContinuationSettings_ACU } from '../model';
@@ -39,6 +48,7 @@ export interface ContinuationWorkflowAgentCall_ACU {
   billing: ContinuationWorkflowBilling_ACU;
   repair: boolean;
   targetModules?: AgentWritableModule_ACU[];
+  /** 工作流此刻的资料快照（已含本轮结算）；缺省时调用方沿用运行起点快照。 */
   snapshot?: AgentModuleSnapshot_ACU;
 }
 
@@ -61,6 +71,7 @@ export interface ContinuationWorkflowAgentPayload_ACU {
   researcher?: AgentResearcherOutput_ACU | null;
   readRevisions?: AgentModuleRevisions_ACU;
   writes?: readonly string[];
+  /** 即时写工具已执行；旧最终写集不得再覆盖本次保存的栏目。 */
   usedFieldWrites?: boolean;
   completion?: Exclude<AgentMaterialCompletionState_ACU, 'legacy_unknown'>;
   moduleCompletion?: Partial<Record<AgentWritableModule_ACU, Exclude<AgentMaterialCompletionState_ACU, 'legacy_unknown'>>>;
@@ -94,13 +105,21 @@ export interface ContinuationWorkflowInput_ACU {
   turnNumber: number;
   settledIndex: number;
   completedStageNumbers: readonly number[];
+  /** 年代学证据白名单（AI 正文楼层下标）；缺省时不做楼层性质校验。 */
   allowedEvidenceIndexes?: ReadonlySet<number>;
   runAgent: (call: ContinuationWorkflowAgentCall_ACU) => Promise<ContinuationWorkflowAgentPayload_ACU>;
+  /** 已即时保存时读回提交后快照；不传则沿用传入快照（旧行为）。 */
   readCommittedSnapshot?: () => AgentModuleSnapshot_ACU;
+  /**
+   * 把工作流本地已应用、还没落帧的资料先落帧。带 write_sql 的子代理按帧提交、结算时又从帧读回，
+   * 本地契约结算若不先落帧，读回时会被整份顶掉。不传则不落（旧行为）。
+   */
   syncSnapshot?: (snapshot: AgentModuleSnapshot_ACU) => Promise<void>;
   runComposer: (call: { prompt: string; revisionFeedback: string; priorInstruction: string; snapshot?: AgentModuleSnapshot_ACU }) => Promise<AgentComposerOutput_ACU>;
   runFinalReview: (instruction: string, summary: string, snapshot?: AgentModuleSnapshot_ACU) => Promise<AgentFinalReviewerOutput_ACU>;
+  /** 本轮实际注入的正文起点；缺省保留既有完整结算语义。 */
   settlementStartIndex?: number;
+  /** 窗口外仍有未处理正文时，不得推进连续结算水位。 */
   canAdvanceSettlement?: boolean;
 }
 
@@ -109,7 +128,9 @@ export interface ContinuationMaterialRepairInput_ACU {
   targetModules: readonly AgentWritableModule_ACU[];
   settledIndex: number;
   completedStageNumbers: readonly number[];
+  /** 年代学证据白名单；缺省时不做楼层性质校验。 */
   allowedEvidenceIndexes?: ReadonlySet<number>;
+  /** 已即时保存时读回提交后快照；定向补足的 field-write 路径同样经此读回。 */
   readCommittedSnapshot?: () => AgentModuleSnapshot_ACU;
   runAgent: (call: ContinuationWorkflowAgentCall_ACU) => Promise<ContinuationWorkflowAgentPayload_ACU>;
 }
@@ -126,6 +147,7 @@ const MAINLINE_NAME_ACU = 'mainline-planner';
 const BEAT_NAME_ACU = 'beat-planner';
 const ARC_NAME_ACU = 'arc-architect';
 const WEB_NAME_ACU = 'web-researcher';
+/** 持有资料写端口（write_sql）的子代理。 */
 const MATERIAL_WRITER_NAMES_ACU = new Set([MAINTAINER_NAME_ACU, ARC_NAME_ACU, WEB_NAME_ACU]);
 const MAINTAINER_MODULES_ACU = ['hooks', 'infoGap', 'chronology'] as const;
 export const CONTINUATION_REPAIRABLE_MODULES_ACU = [...MAINTAINER_MODULES_ACU, 'storyArc', 'webRefs'] as const;
@@ -158,10 +180,18 @@ function deltaTouched_ACU(delta: AgentMaintainerOutput_ACU['delta'] | null | und
   );
 }
 
+/**
+ * 交付/结算门：最终契约是否带非空余量（含 patch 通道）。
+ * 运行时交付前与各结算重读点共用同一口径。
+ */
 export function continuationWorkflowContractTouched_ACU(delta: AgentMaintainerOutput_ACU['delta'] | null | undefined): boolean {
   return deltaTouched_ACU(delta);
 }
 
+/**
+ * 结算门：已即时保存又带非空余量的契约不得流入结算。
+ * 余量非空不清零丢弃——直接 fail-closed 拒绝，由调用方按协议纠错处理。
+ */
 export function assertFieldWriteSettleable_ACU(input: { agentName: string; usedFieldWrites?: boolean; contractTouched: boolean; researcherTouched: boolean }): void {
   if (input.usedFieldWrites && (input.contractTouched || input.researcherTouched)) {
     throw new ContinuationValidationError_ACU(createContinuationError_ACU(
@@ -245,6 +275,11 @@ function acceptedKeysForModule_ACU(keys: readonly string[] | undefined, module: 
   return [...new Set((keys ?? []).filter(key => key.startsWith(`${module}:`)))];
 }
 
+/**
+ * 资料维护区间钳制：删楼后结算水位可能小于旧 pending 的 rangeStart，
+ * 直接写出会产生 rangeStart>rangeEnd 的非法快照（校验整体回退、连带合法写集被跳过）。
+ * 起点钳到终点以内；终点保持为本次维护覆盖的末端。
+ */
 export function clampMaterialRange_ACU(rangeStartIndex: number, rangeEndIndex: number): { rangeStartIndex: number; rangeEndIndex: number } {
   return rangeStartIndex > rangeEndIndex
     ? { rangeStartIndex: rangeEndIndex, rangeEndIndex }
@@ -320,10 +355,12 @@ function clearCompletedPending_ACU(
     .filter(([, state]) => state === 'complete_changed' || state === 'complete_no_change')
     .map(([module]) => module));
   if (!completed.size) return snapshot;
+  // 结算窗口外的缺口不受本轮清账影响：按模块清账不能丢掉窗口外的待修复项。
   return { ...snapshot, pendingFixes: snapshot.pendingFixes.filter(item => !completed.has(item.module)
     || !pendingWithinSettlement_ACU(item, rangeStartIndex, rangeEndIndex)) };
 }
 
+/** 缺口是否落在本次结算窗口内；无窗口约束时一律视为窗口内（保持旧行为）。 */
 function pendingWithinSettlement_ACU(item: AgentPendingFix_ACU, start?: number, end?: number): boolean {
   if (start === undefined || end === undefined) return true;
   const itemStart = item.rangeStartIndex ?? start;
@@ -349,6 +386,12 @@ function outputTouchesModule_ACU(payload: ContinuationWorkflowAgentPayload_ACU, 
   return false;
 }
 
+/**
+ * 只运行资料补足子代理，不进入策划、编排或宿主正文发送。目标模块同时用于派工分组和
+ * 程序级写集裁剪；非目标 pending、模块内容与 revision 均保持原样。
+ * TT 适配：容错提交走 ViaSql 变体（保留年代学证据门）；usedFieldWrites 经
+ * readCommittedSnapshot 读回已提交快照后按 revision 增量认定已应用模块。
+ */
 export async function runContinuationMaterialRepair_ACU(
   input: ContinuationMaterialRepairInput_ACU,
 ): Promise<ContinuationMaterialRepairResult_ACU> {
@@ -521,11 +564,16 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
   const plannerNotes: string[] = [];
   const pendingRangeStarts = snapshot.pendingFixes.map(item => item.rangeStartIndex).filter(index => Number.isInteger(index) && index >= 0);
   const settlementEndIndex = input.settledIndex;
+  // 删楼后 settledIndex 可能小于旧 pending 的 rangeStart：起点钳到终点以内，
+  // 否则写出的 materialCompletion 会出现 rangeStart>rangeEnd 的非法区间。
   const rawSettlementStart = pendingRangeStarts.length ? Math.min(...pendingRangeStarts) : Math.max(0, snapshot.settledThroughIndex + 1);
   const settlementStartIndex = Math.min(input.settlementStartIndex ?? rawSettlementStart, settlementEndIndex);
+  // 本轮窗口外的缺口不受本轮清账与水位影响；完成区间与上轮连续时合并（移植上游 5f8afe3a）。
   const outsidePending = snapshot.pendingFixes.filter(item => !pendingWithinSettlement_ACU(item, settlementStartIndex, settlementEndIndex));
   const previousCompletion = input.snapshot.materialCompletion;
 
+  // syncedSnapshot：帧上此刻的快照；syncedFrom：它对应的本地快照（本地变了才需要再落帧）。
+  // 开始时两者都是传入快照，之后每次落帧或从帧读回都跟着更新。
   let syncedSnapshot = snapshot;
   let syncedFrom = snapshot;
   const readCommittedSnapshot_ACU = (): AgentModuleSnapshot_ACU => {
@@ -533,6 +581,9 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
     syncedFrom = syncedSnapshot;
     return syncedSnapshot;
   };
+  // 带 write_sql 的可写子代理按帧提交、结算时又从帧读回：派工前先把本地契约结算的资料条目落帧，
+  // 否则读回时会被整份顶掉。只落资料条目与修订号；挂账、完成状态、水位仍是工作流自己的账，
+  // 结束时统一落盘（与原口径一致）。同批并行派工共用一次落帧。
   let syncing: { from: AgentModuleSnapshot_ACU; promise: Promise<void> } | null = null;
   const syncMaterialsBeforeWriterDispatch_ACU = async (): Promise<void> => {
     if (!input.syncSnapshot || snapshot === syncedFrom) return;
@@ -560,6 +611,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
     }
   };
 
+  // 每次派工带上工作流此刻的资料：结算后的策划、补足与编排必须看到本轮刚结算的账本。
   const runSafe_ACU = async (call: ContinuationWorkflowAgentCall_ACU): Promise<ContinuationWorkflowAgentPayload_ACU> => {
     try {
       if (MATERIAL_WRITER_NAMES_ACU.has(call.agentName)) await syncMaterialsBeforeWriterDispatch_ACU();
@@ -621,6 +673,11 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
       prompt: maintainerPrompt_ACU(input.opening.focus, { ...snapshot,
         pendingFixes: snapshot.pendingFixes.filter(item => pendingWithinSettlement_ACU(item, settlementStartIndex, settlementEndIndex)) }, false),
     });
+    // 结算块内定向修正（移植上游 333cae77 TT 子集）：首派后仍有 pendingFixes 即立即
+    // 定向重派，最多 reviseLimit 次。billing 保持 pipeline（不占用并行 repair 通道），
+    // targetModules 收窄到仍待修复的模块，prompt 带 path 级违规明细。
+    // truncated 不进重派（留给契约续写/旧并行通道）；S11 usedFieldWrites/readCommitted
+    // 结算与证据门在每次迭代内同式执行，不弱化。
     let repairAttempts = 0;
     const maxRepairAttempts = Math.max(0, input.settings.workflow.reviseLimit);
     while (true) {
@@ -631,6 +688,8 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
     let modules = completionModules_ACU(maintainer, writes, completion);
     let appliedModules: AgentWritableModule_ACU[] = [];
     if (maintainer.ok && maintainer.usedFieldWrites) {
+      // 结算已逐栏即时保存，直接读回提交后快照，不再走旧最终写集覆盖。
+      // 余量非空时不清零丢弃：先 fail-closed 拒绝，不流入重读交付。
       assertFieldWriteSettleable_ACU({ agentName: MAINTAINER_NAME_ACU, usedFieldWrites: maintainer.usedFieldWrites, contractTouched: deltaTouched_ACU(maintainer.maintainer?.delta), researcherTouched: false });
       if (input.readCommittedSnapshot) {
         const before = snapshot;
@@ -638,6 +697,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
         for (const module of writes) {
           if ((snapshot.revisions as any)[module] > (before.revisions as any)[module]) appliedModules.push(module);
         }
+        // 逐栏写齐的条目已提升为正式条目（修订号推进）：最终契约为空不代表「无变化」。
         for (const module of appliedModules) if (modules[module] === 'complete_no_change') modules[module] = 'complete_changed';
         if (appliedModules.length && completion === 'complete_no_change') completion = 'complete_changed';
       }
@@ -658,6 +718,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
       completion = appliedModules.length ? 'partial' : 'failed';
     }
     if (maintainer.ok && !maintainer.usedFieldWrites) {
+      // 成功检查同一范围后，旧调用失败已恢复；字段拒绝不能靠无变化交付清账。
       const completed = new Set(Object.entries(modules)
         .filter(([, state]) => state === 'complete_changed' || state === 'complete_no_change')
         .map(([module]) => module));
@@ -675,6 +736,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
       }
       completion = appliedModules.length ? 'partial' : 'failed';
     } else {
+      // 本轮新问题的模块不参与清账：刚记的缺口不能同一轮清掉。
       const unresolvedModules = new Set<string>(issues.map(item => item.module));
       snapshot = clearCompletedPending_ACU(snapshot, Object.fromEntries(Object.entries(modules)
         .filter(([module]) => !unresolvedModules.has(module))) as typeof modules, settlementStartIndex, settlementEndIndex);
@@ -692,6 +754,8 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
       updatedAt: Math.max(snapshot.updatedAt, now),
     };
     if (completion === 'complete_changed' || completion === 'complete_no_change') {
+      // 窗口外仍有未处理正文时不得推进连续结算水位：只结算窗口内已确认的部分。
+      // 最近窗口可以完成，但这不等于此前所有正文都已处理。
       const outsideMaintainerPending = outsidePending.some(item =>
         (MAINTAINER_MODULES_ACU as readonly string[]).includes(item.module));
       if (input.canAdvanceSettlement !== false && !outsideMaintainerPending) {
@@ -740,6 +804,8 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
   const plannerCalls: ContinuationWorkflowAgentCall_ACU[] = [
     { agentName: MAINLINE_NAME_ACU, billing: 'pipeline', repair: false, prompt: `策划本轮场景。焦点：${input.opening.focus}` },
   ];
+  // 编排不变量：mainline-planner 与 beat-planner 写集不相交、判定互不依赖，属同层并发批（Promise.all）；
+  // beat-planner 第二轮起保底派遣（单次调用，不占 delegate 派工预算、不突破单代理上限），是否操作由其 no_change 出口判断，仅首轮且无义务时跳过。
   const turnNumber_ACU = Number.isInteger(input.turnNumber) ? input.turnNumber : 1;
   if (turnNumber_ACU >= 2 || input.beatObligation) {
     plannerCalls.push({ agentName: BEAT_NAME_ACU, billing: 'pipeline', repair: false, prompt: `策划本轮伏笔操作与情绪节拍；本轮没有真实需要时明确 no_change，不虚构钩子。焦点：${input.opening.focus}` });
@@ -750,6 +816,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
   for (let index = 0; index < planners.length; index += 1) {
     const planner = planners[index];
     steps.push({ agentName: plannerCalls[index].agentName, status: planner.ok ? 'ok' : 'failed', summary: planner.summary });
+    // 交接整份策划交付（来源、必须保留、风险），不只摘 recommendation；失败的策划明确标失败（上游 37948da1）。
     if (planner.ok && planner.planner) {
       plannerNotes.push(JSON.stringify({ agentName: plannerCalls[index].agentName, ...planner.planner }));
     } else {
@@ -810,6 +877,8 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
       const restricted = restrictMaintainerOutput_ACU(repair.maintainer ?? repair.arc, targetModules);
       await applyMaintainerLike_ACU(restricted, targetModules, repair.readRevisions, agentName);
     }
+    // T9 部分完成口径：容错提交成功会清掉目标模块的 pending，被拒条目必须与主干同式
+    // 补记回 pendingFixes，否则并发推进的合法条目入库即永久丢失被拒条目。
     const repairIssues = (repair.unresolvedIssues ?? []).filter(issue => targetModules.includes(issue.module));
     if (repairIssues.length) {
       snapshot = recordWorkflowIssues_ACU(snapshot, repairIssues, agentName, settlementStartIndex, settlementEndIndex, repair.acceptedKeys);
@@ -885,6 +954,7 @@ export async function runContinuationAgentWorkflow_ACU(input: ContinuationWorkfl
       let revised: AgentComposerOutput_ACU;
       try {
         revised = await input.runComposer({
+          // 修订仍带本轮焦点与策划交接，并列出终审要求保留的内容，避免增量修订丢上下文（上游 37948da1）。
           prompt: `${composerBase}\n\n按反馈清单增量修订，不要全量重写。\n原指令：\n${instruction}`,
           revisionFeedback: `修正清单：\n${review.requiredFixes.join('\n')}\n必须保留：\n${review.preserve.join('\n') || '未另列；保留原指令未被反馈涉及的内容'}`,
           priorInstruction: instruction,

@@ -1,3 +1,15 @@
+/**
+ * templateFollowGlobalFlow — "跟随全局（清除聊天覆盖）"的共享 UI 流程。
+ *
+ * 三个消费口复用同一流程，避免破坏性确认/stale 重试逻辑出现第三份复制：
+ * 1. 模板面板的"跟随全局"按钮（useTableTemplatePresets.followGlobalTemplate）
+ * 2. 下拉星标设全局默认后的清覆盖确认（useTableTemplatePresets.selectGlobalPreset）
+ * 3. 抽屉星标设全局默认后的清覆盖确认（useTablePresetManagement.setAsDefault）
+ *
+ * 流程：数据恢复守卫 → followGlobalTemplateForCurrentChat_ACU（单次 stale 重试）
+ * → 破坏性 blockers 二次确认 → toast 反馈。模块级函数、不持 Vue 状态，
+ * dialogStore/toast/signal 由调用方注入。
+ */
 import {
   followGlobalTemplateForCurrentChat_ACU,
 } from '../../service/template/template-preset-service';
@@ -9,6 +21,10 @@ import { applyTemplateWithDestructiveConfirm_ACU } from './template-destructive-
 type DialogStore = ReturnType<typeof useDialogStore>;
 type ToastStore = ReturnType<typeof useToastStore>;
 
+/**
+ * 执行"跟随全局"完整流程。返回 true 表示已成功跟随全局（或本就在跟随），
+ * false 表示用户取消、守卫失败或提交失败（失败已 toast）。
+ */
 export async function runFollowGlobalTemplateFlow_ACU({
   dialogStore,
   toast,
@@ -59,6 +75,11 @@ export async function runFollowGlobalTemplateFlow_ACU({
   return true;
 }
 
+/**
+ * 星标设全局默认成功后的清覆盖确认（S1-2 成因 c）：
+ * 当前聊天存在 chat_override 时询问是否清除；拒绝则保持覆盖（合法状态）。
+ * 返回 true 表示已清除覆盖。
+ */
 export async function promptFollowGlobalAfterSetDefault_ACU({
   dialogStore,
   toast,

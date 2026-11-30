@@ -1,3 +1,7 @@
+/**
+ * tests/shared/table-defaults.test.ts
+ * 默认表模板 DDL 放宽规则 单元测试
+ */
 import { describe, expect, it } from 'vitest';
 import { relaxDefaultTableDdl_ACU } from '../../src/shared/table-defaults/index.js';
 

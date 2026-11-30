@@ -1,3 +1,7 @@
+/**
+ * tests/service/ai/token-counter.test.ts
+ * 宿主分词器计数与降级估算 单元测试
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { countTextTokens_ACU } from '../../../src/service/ai/token-counter';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';

@@ -1,3 +1,6 @@
+/**
+ * 选项表 — 默认表定义
+ */
 export const optionsSheet = {
   uid: "sheet_OptionsNew",
   name: "选项表",

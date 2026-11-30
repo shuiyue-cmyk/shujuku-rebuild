@@ -1,3 +1,6 @@
+/**
+ * 重要角色表 — 默认表定义
+ */
 export const importantCharsSheet = {
   uid: "sheet_NcBlYRH5",
   name: "重要角色表",

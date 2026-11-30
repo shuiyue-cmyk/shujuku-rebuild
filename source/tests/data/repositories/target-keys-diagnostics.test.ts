@@ -1,3 +1,7 @@
+/**
+ * tests/data/repositories/target-keys-diagnostics.test.ts
+ * targetKeys 残留只读诊断单元测试
+ */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../src/shared/json-helpers', () => ({

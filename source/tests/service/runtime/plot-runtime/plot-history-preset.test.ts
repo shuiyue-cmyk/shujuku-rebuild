@@ -1,3 +1,7 @@
+/**
+ * tests/service/runtime/plot-runtime/plot-history-preset.test.ts
+ * 剧情推进预设加载/历史记录读写 单元测试
+ */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const { mockSettings, mockGetChatArray, mockSaveChatToHost, mockSaveChatToHostStrict, mockSaveSettings, mockGetCurrentChatPlotScopeState, mockSetCurrentChatPlotScopeState, mockBuildChatPlotScopeState, mockGetCurrentRuntimePresetName, mockFindPresetByName, mockNormalizePresetSelection, mockIsDefaultPresetSelection, mockGetPresetBinding, mockSetPresetBinding, mockClearPresetBinding, mockEnsurePresetBindingsStore, mockEnsurePlotTasksCompat, mockApplyPresetToSettings, mockResetPlotSettingsToDefault, mockSyncEditableState, mockReplaceWithSnapshot, mockGetGlobalRevision, mockTempPlotToSaveRef, mockSetTempPlotToSave, mockPlanningGuard, mockCurrentChatFileIdentifierRef, mockCapturePlotRuntimeScope, mockIsSamePlotRuntimeScope } = vi.hoisted(() => ({
@@ -114,6 +118,8 @@ beforeEach(() => {
     && before.isolationKey === after.isolationKey
   ));
   mockSaveChatToHostStrict.mockResolvedValue(undefined);
+  // _set_tempPlotToSave_ACU 的真实语义是更新模块级状态；mock 里通过 ref 联动，
+  // 否则实现内 _set_tempPlotToSave_ACU(null) 后 ref.value 不会同步，断言失真。
   mockSetTempPlotToSave.mockImplementation((v: any) => {
     mockTempPlotToSaveRef.value = v;
   });
@@ -131,6 +137,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// ═══ loadPresetAndCleanCharacterData_ACU ═══
 describe('loadPresetAndCleanCharacterData_ACU', () => {
 
   it('有 chatScopeState 快照时应用快照', async () => {
@@ -159,8 +166,10 @@ describe('loadPresetAndCleanCharacterData_ACU', () => {
 
   it('有旧绑定且可迁移时写回聊天预设绑定', async () => {
     mockSettings.plotSettings.lastUsedPresetName = '预设A';
+    // normalizePresetSelection 第一次调用返回全局预设名，第二次返回绑定预设名
     mockNormalizePresetSelection.mockImplementation((v: string) => v || '');
     mockGetPresetBinding.mockReturnValue({ presetName: '预设B', isExplicit: true, source: 'user' });
+    // findPlotPresetByName: 全局预设A不存在，绑定预设B存在
     mockFindPresetByName.mockImplementation((name: string) => {
       if (name === '预设B') return { name: '预设B', prompts: [] };
       return null;
@@ -176,6 +185,7 @@ describe('loadPresetAndCleanCharacterData_ACU', () => {
   });
 });
 
+// ═══ getPlotFromHistory_ACU ═══
 describe('getPlotFromHistory_ACU', () => {
 
   it('无匹配预设时回退到无标签数据', () => {
@@ -208,8 +218,10 @@ describe('getPlotFromHistory_ACU', () => {
     mockGetChatArray.mockReturnValue([
       { is_user: true, mes: '第一轮', qrf_plot: '第一轮推进' },
       { is_user: false, mes: 'AI回复' },
+      // 当前层：mes 已被 finalMessage 覆盖，pending 标记已在上次保存后删除
       { is_user: true, mes: '当前层最终注入内容', qrf_plot: '当前轮推进' },
     ]);
+    // 调用方给了锚点（原文哈希），但当前层 mes 已被覆盖 →锚点失配
     const out = getPlotFromHistory_ACU({
       beforeUserInputHash: 'hash_用户原文',
       beforeUserInputText: '用户原文',
@@ -240,6 +252,7 @@ describe('getPlotFromHistory_ACU', () => {
 });
 
 
+// ═══ savePlotToLatestMessage_ACU ═══
 describe('savePlotToLatestMessage_ACU', () => {
   it('pending 所属作用域已切换时不得把剧情写入新聊天', async () => {
     const targetInNewChat = withPendingHash({ is_user: true, mes: '你好' }, 'hash_你好');
@@ -273,8 +286,10 @@ describe('savePlotToLatestMessage_ACU', () => {
 
     const out = await flushPlotPendingSave_ACU();
     expect(out).toEqual({ status: 'deferred', reason: 'target_not_found_yet' });
+    // 不注册任何延迟轮询定时器
     expect(timersSpy).not.toHaveBeenCalled();
     timersSpy.mockRestore();
+    // pending 保留，等待下一轮 flush 再试
     expect(mockTempPlotToSaveRef.value).not.toBeNull();
   });
 
@@ -346,6 +361,7 @@ describe('savePlotToLatestMessage_ACU', () => {
   it('保存失败后下一轮 flush 能重新定位同一目标并补保存', async () => {
     mockPlanningGuard.inProgress = false;
     mockPlanningGuard.ignoreNextGenerationEndedCount = 0;
+    // 首轮：保存失败，标记保留
     const target = withPendingHash({ is_user: true, mes: '你好' }, 'hash_你好');
     mockGetChatArray.mockReturnValue([target]);
     mockTempPlotToSaveRef.value = {
@@ -358,6 +374,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     await savePlotToLatestMessage_ACU(true);
     expect(mockTempPlotToSaveRef.value).not.toBeNull();
 
+    // 下一轮 flush：保存成功，标记删除，pending 清空
     mockSaveChatToHostStrict.mockResolvedValueOnce(undefined);
     const flushOut = await flushPlotPendingSave_ACU();
     expect(flushOut).toEqual({ status: 'committed', targetIndex: 0 });
@@ -397,6 +414,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     const out = await savePlotToLatestMessage_ACU(true);
     expect(out.status).toBe('deferred');
 
+    // 目标消息随后出现
     mockGetChatArray.mockReturnValue([target]);
     await vi.advanceTimersByTimeAsync(200);
     expect(target.qrf_plot).toBe('剧情内容');
@@ -420,6 +438,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     vi.useFakeTimers();
     await savePlotToLatestMessage_ACU(true);
 
+    // 新一轮 pending 替换全局 pending
     const newPending = {
       content: '新内容',
       userInputHash: 'hash_新消息',
@@ -430,8 +449,10 @@ describe('savePlotToLatestMessage_ACU', () => {
     mockGetChatArray.mockReturnValue([oldTarget]);
 
     await vi.advanceTimersByTimeAsync(200);
+    // 旧回调检测到 pending 被替换，放弃本轮，不写入 oldTarget
     expect(oldTarget.qrf_plot).toBeUndefined();
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
+    // 新 pending 未被清空
     expect(mockTempPlotToSaveRef.value).toBe(newPending);
     expect(mockSetTempPlotToSave).not.toHaveBeenCalled();
   });
@@ -450,6 +471,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     vi.useFakeTimers();
     await savePlotToLatestMessage_ACU(true);
 
+    // 聊天切换
     mockCurrentChatFileIdentifierRef.value = 'another-chat';
     mockGetChatArray.mockReturnValue([oldTarget]);
     await vi.advanceTimersByTimeAsync(200);
@@ -472,6 +494,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     vi.useFakeTimers();
     const out = await savePlotToLatestMessage_ACU(true);
     expect(out.status).toBe('deferred');
+    // 轮询耗尽后仍不写入无关消息
     await vi.advanceTimersByTimeAsync(3000);
     expect(unrelated.qrf_plot).toBeUndefined();
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
@@ -514,10 +537,12 @@ describe('savePlotToLatestMessage_ACU', () => {
     expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
   });
 
+  // ── roundId 身份契约（策略2 错层缺陷回归） ──
 
   it('策略2红线：mes 已被 finalMessage 覆盖时，按 finalMessageHash 首次认领并写入 roundId', async () => {
     mockPlanningGuard.inProgress = false;
     mockPlanningGuard.ignoreNextGenerationEndedCount = 0;
+    // 第一层已完成；第二层是宿主刚创建的用户层，mes 是最终注入内容而非用户原文
     const first = { is_user: true, mes: 'U1', qrf_plot: '第一层推进', qrf_plot_preset: '预设A', _qrf_plot_round_id: 'round-1' };
     const aiReply = { is_user: false, mes: 'A1' };
     const target = { is_user: true, mes: '最终注入内容' } as any;
@@ -538,6 +563,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     expect(target.qrf_plot).toBe('第二层推进');
     expect(target.qrf_plot_preset).toBe('预设A');
     expect(target._qrf_plot_round_id).toBe('round-2');
+    // 不得污染第一层
     expect(first.qrf_plot).toBe('第一层推进');
     expect(first._qrf_plot_round_id).toBe('round-1');
     expect(mockSaveChatToHostStrict).toHaveBeenCalledTimes(1);
@@ -584,9 +610,11 @@ describe('savePlotToLatestMessage_ACU', () => {
 
     const first = await savePlotToLatestMessage_ACU(true);
     expect(first.status).toBe('failed');
+    // 失败后 roundId 已落在目标层上，pending 保留
     expect(target._qrf_plot_round_id).toBe('round-2');
     expect(mockTempPlotToSaveRef.value).toBe(pending);
 
+    // 下一轮：新用户层已进入聊天尾部，且其 mes 与本轮 finalMessage 完全相同
     const newerLayer = { is_user: true, mes: '最终注入内容' } as any;
     mockGetChatArray.mockReturnValue([target, { is_user: false, mes: 'A' }, newerLayer]);
     mockSaveChatToHostStrict.mockResolvedValueOnce(undefined);
@@ -594,6 +622,7 @@ describe('savePlotToLatestMessage_ACU', () => {
     const retry = await flushPlotPendingSave_ACU();
     expect(retry).toEqual({ status: 'committed', targetIndex: 0 });
     expect(target.qrf_plot).toBe('第二层推进');
+    // 绝不能写到新用户层
     expect(newerLayer.qrf_plot).toBeUndefined();
     expect(newerLayer._qrf_plot_round_id).toBeUndefined();
     expect(mockTempPlotToSaveRef.value).toBeNull();
@@ -625,6 +654,7 @@ describe('savePlotToLatestMessage_ACU', () => {
   it('防错认：已附着 qrf_plot 的层即使带策略1标记也不得被新轮次覆盖', async () => {
     mockPlanningGuard.inProgress = false;
     mockPlanningGuard.ignoreNextGenerationEndedCount = 0;
+    // 残留场景：上一轮已写入 plot 但标记未清理，且未带 roundId（旧版本遗留）
     const stale = withPendingHash({ is_user: true, mes: '用户原文', qrf_plot: '上一轮推进' }, 'hash_用户原文') as any;
     mockGetChatArray.mockReturnValue([stale]);
     mockTempPlotToSaveRef.value = {

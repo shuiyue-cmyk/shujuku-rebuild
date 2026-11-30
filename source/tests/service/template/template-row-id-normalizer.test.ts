@@ -276,6 +276,8 @@ describe('normalizeTemplateRowIds_ACU 跨来源完全重复去重', () => {
   it('同池 content 重复：仍 blocker，不受去重影响', () => {
     const input = state({ sheet_a: sheet('A', ['row_id', '名称'], [['1', '甲'], ['1', '乙']], { seedRows: [['1', '甲']] }) });
     const result = normalizeTemplateRowIds_ACU(input, { deduplicateIdenticalCrossSourceRows: true });
+    // content 内部重复仍阻断；与 content 完全相同的 seedRows 副本先去重，
+    // 但同池冲突不会因去重而被吞掉（blocker 仍存在，changed=false）。
     expect(result.blockers[0].code).toBe('duplicate_row_id');
     expect(result.changed).toBe(false);
     expect(result.templateData.sheet_a.seedRows).toEqual([]);

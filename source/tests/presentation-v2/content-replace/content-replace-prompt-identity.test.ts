@@ -1,4 +1,13 @@
-// @vitest-environment jsdom
+/**
+ * content-replace-store — 提示词身份派生收敛
+ *
+ * 旧实现里 hasSelectedPreset / selectedPresetName / activePresetLabel / promptTemplateMode
+ * 四个 getter 各自独立跑「当前草稿 stringify + 默认组深拷贝与 stringify + 逐预设 stringify」，
+ * 同一帧内四个读数就是 4×(N+2) 次整组序列化。改成一个派生 getter（promptIdentity）后，
+ * 整帧只构建一次草稿指纹与一次预设匹配，默认组指纹在模块级算一次。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const CUSTOM_VALUE = '__acu_content_replace_custom__';
@@ -60,6 +69,7 @@ async function setupStore(presetCount = 3) {
   return { store, mod, settings };
 }
 
+/** 同帧读取四个 getter，返回这一帧新增的指纹构建次数。 */
 function readAllIdentityGetters(store: any, mod: any): { builds: number; values: Record<string, unknown> } {
   const before = mod.__readContentReplacePromptFingerprintCountForTests_ACU();
   const values = {
@@ -82,6 +92,8 @@ describe('content-replace-store 提示词身份派生', () => {
     const { store, mod } = await setupStore(presetCount);
 
     const first = readAllIdentityGetters(store, mod);
+    // 旧实现：4 个 getter 各自 stringify 草稿 + 默认组（深拷贝后再 stringify）+ 逐预设，
+    // 本夹具同帧共 18 次序列化；收敛后只剩「草稿 1 次 + 逐预设 N 次」这一次派生。
     expect(first.builds).toBeLessThanOrEqual(1 + presetCount);
     expect(first.values).toEqual({
       hasSelectedPreset: false,
@@ -90,6 +102,7 @@ describe('content-replace-store 提示词身份派生', () => {
       promptTemplateMode: 'custom',
     });
 
+    // 同帧内再次读取：computed 命中（值正确即证明，新增序列化次数是机制，不数）。
     expect(readAllIdentityGetters(store, mod).values).toEqual(first.values);
   });
 
@@ -124,6 +137,7 @@ describe('content-replace-store 提示词身份派生', () => {
     });
     expect(store.promptGroup[0].content).toContain('预设 3');
 
+    // 手工改一句提示词：立刻退回「自定义」，而不是继续显示预设名。
     store.updatePromptSegment(0, { content: '我自己改的主提示词' });
     const afterEdit = readAllIdentityGetters(store, mod);
 

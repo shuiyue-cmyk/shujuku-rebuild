@@ -1,4 +1,10 @@
-// @vitest-environment jsdom
+/**
+ * 旧公开 API 的合并配置导入/导出。
+ * - 导出不再读已停用的旧弹窗 DOM（恒为空导致永远「没有可导出的提示词」），改读设置；
+ * - 导入不再访问已停用弹窗的引用（抛错导致半截导入），模板应用失败时回滚已写入的设置。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({

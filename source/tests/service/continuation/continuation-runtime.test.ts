@@ -52,6 +52,7 @@ function stage_ACU(stageNumber: number, turnCount: number): any {
     stageId: `stage-${stageNumber}`, stageNumber, status: 'completed', activeRevision: 2,
     completedTurns: turnCount, activeNodeIndex: 0, activeTurnIndex: 0,
     revisions: [
+      // 作废的旧 revision 不该出现在阶段历史里。
       { revision: 1, reason: 'initial', frozen: true, replanInstruction: '', outline: { schemaVersion: 1, title: `第 ${stageNumber} 阶段旧计划`, goal: '作废目标', totalTurns: turnCount, nodes: [] } },
       {
         revision: 2, reason: 'manual_replan', frozen: true, replanInstruction: '',
@@ -70,14 +71,19 @@ describe('阶段历史渲染', () => {
     const h = await createHarness();
     const text = h.runtime.serializeStageHistory_ACU({ stages: [stage_ACU(1, 2), stage_ACU(2, 2), stage_ACU(3, 2)] } as any);
 
+    // 被替换掉的旧 revision 是作废的计划，不进上下文。
     expect(text).not.toContain('旧计划');
     expect(text).not.toContain('作废目标');
+    // 第 1 阶段较早：只到节点级。
     expect(text).toContain('- 节点「节点 1」：节点 1 目标');
     expect(text).not.toContain('阶段 1 第 1 轮目标');
     expect(text).toContain('（该阶段较早，已省略逐轮目标；其事实已进入纪要。）');
+    // 最近两个阶段：逐轮目标全给。
     expect(text).toContain('阶段 2 第 1 轮目标');
     expect(text).toContain('阶段 3 第 2 轮目标');
+    // 输出是可读文本而不是 JSON，避免诱导大纲模型用 JSON 回话。
     expect(text).not.toContain('"totalTurns"');
+    // 阶段纪要范围随 chronicleRange 字段一起退役，标题只保留完成进度。
     expect(text).toContain('已完成 2/2 轮');
     expect(text).not.toContain('纪要范围');
   });
@@ -120,6 +126,7 @@ describe('启用阶段大纲全文渲染（移植上游 renderEnabledStageOutlin
     expect(text).toContain('1. [已完成]');
     expect(text).toContain('4. [未完成]');
     expect(text).toContain('第四轮目标');
+    // 可读文本而非 JSON：与阶段历史同一防诱导口径。
     expect(text).not.toContain('"totalTurns"');
   });
 });
@@ -174,9 +181,11 @@ describe('全局续写设置副本', () => {
 
     const read = h.runtime.readGlobalContinuationSettings_ACU();
     expect(read).toMatchObject({ generationRetryLimit: 9, loopDelaySeconds: 42 });
+    // 深拷贝隔离：改读出的对象不影响全局副本本体。
     read!.generationRetryLimit = 1;
     expect(h.settings.continuationGlobalSettings.generationRetryLimit).toBe(9);
 
+    // 无信封聊天的初始设置：全局副本优先于内置默认。
     expect(h.runtime.buildInitialContinuationSettings_ACU()).toMatchObject({ generationRetryLimit: 9, loopDelaySeconds: 42 });
   });
 

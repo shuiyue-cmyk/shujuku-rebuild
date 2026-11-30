@@ -77,6 +77,7 @@ describe('五域搜索', () => {
     expect(result).toContain('读取地址 $HOOKS_LEDGER:H1');
     expect(result).toContain('读取地址 $OUTLINE_WINDOW');
     expect(result).toContain('读取地址 $WORLDBOOK:设定集:7');
+    // 用户楼层不是正文，不进搜索。
     expect(result).not.toContain('我要进禁区');
   });
 

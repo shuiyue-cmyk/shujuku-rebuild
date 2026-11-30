@@ -29,13 +29,22 @@ import {
 } from './model';
 
 const OUTLINE_KEYS_ACU = ['schemaVersion', 'title', 'goal', 'totalTurns', 'nodes'] as const;
+/** tempo 与 pacing 同理：晚于其余字段加入，写成必填会让存量信封加载即失败。缺失回填 mixed。 */
 const OUTLINE_OPTIONAL_KEYS_ACU = ['tempo', 'role', 'timeSpanGoal'] as const;
 const DEFAULT_STAGE_TEMPO_ACU: StageTempo_ACU = 'mixed';
 const NODE_KEYS_ACU = ['id', 'title', 'goal', 'suggestedTurns', 'turns'] as const;
 const TURN_KEYS_ACU = ['id', 'goal'] as const;
+/**
+ * pacing 晚于 turn 的其余字段加入。信封每次加载都会对所有历史 revision 重跑本校验器，
+ * 写成必填会让全部存量任务加载即失败，因此它是可选键：缺失时回填 pressure。
+ */
 const TURN_OPTIONAL_KEYS_ACU = ['pacing', 'function', 'mainlineDelta', 'timeAdvance', 'timeAnchor', 'inferred'] as const;
 const DEFAULT_TURN_PACING_ACU: StageTurnPacing_ACU = 'pressure';
 
+/**
+ * 语义字段按 pacing 分档回填。回填值必须与 pacing 自洽：给 pressure 轮填 hold/transition
+ * 会让旧阶段在后续编辑时被组合规则打回，也会把“冲突轮”显示成“过渡轮”。
+ */
 const TURN_SOFT_DEFAULTS_ACU: Record<StageTurnPacing_ACU, { function: StageTurnFunction_ACU; mainlineDelta: StageTurnMainlineDelta_ACU; timeAdvance: StageTurnTimeAdvance_ACU }> = {
   setup: { function: 'transition', mainlineDelta: 'hold', timeAdvance: 'same_day' },
   cooldown: { function: 'recovery', mainlineDelta: 'hold', timeAdvance: 'overnight' },
@@ -45,16 +54,26 @@ const TURN_SOFT_DEFAULTS_ACU: Record<StageTurnPacing_ACU, { function: StageTurnF
 
 type StageOutlineValidationMode_ACU = 'persisted' | 'generated' | 'replanned';
 
+/**
+ * 软字段（function / mainlineDelta / timeAdvance / role，以及新生成时的 pacing / tempo）缺失或非法时的处理策略：
+ * - default：按 pacing 分档补默认并打 inferred 标记（旧快照读取、用户手改、Agent 编辑）
+ * - collect：同样补默认，但把缺项收集进 missing 列表供调用方向模型索要修补（生成链路）
+ * - reject：直接抛出字段错误（保留给需要硬失败的调用方）
+ */
 export type OutlineSoftFieldPolicy_ACU = 'default' | 'collect' | 'reject';
 
 export type OutlineMissingFieldName_ACU = 'pacing' | 'function' | 'mainlineDelta' | 'timeAdvance' | 'timeAnchor' | 'tempo' | 'role';
 
+/** 一条待修补的缺项。nodeIndex/turnIndex 是整份大纲里的 0 基位置；阶段级字段两者为 null。 */
 export interface OutlineMissingField_ACU {
   field: OutlineMissingFieldName_ACU;
   nodeIndex: number | null;
   turnIndex: number | null;
+  /** 该轮 goal 的开头，供修补提示引用定位。 */
   goalHead: string;
+  /** 模型原文（缺失时为 undefined）。 */
   actual: unknown;
+  /** 缺失后是否已被默认值填补（pacing / tempo 不能安全默认，为 false）。 */
   defaulted: boolean;
 }
 
@@ -72,6 +91,14 @@ interface ValidationState_ACU {
 
 const LONG_TIME_ADVANCES_ACU: readonly StageTurnTimeAdvance_ACU[] = ['weeks', 'months', 'years'];
 
+/**
+ * 各阶段形态的低压轮（setup + cooldown）下限占比。
+ *
+ * 这张表取代了旧的「全局统一占比 + 阶段内连续上限」。旧规则在数学上只有锯齿解：8 轮阶段
+ * 要求 3 轮低压且任意连续 4 轮内必有 1 轮低压，读者感知到的是固定节拍器，而且开篇铺垫与
+ * 最终决战被要求同样的配比。分档之后，阶段内不再有任何周期限制——低压轮可以扎堆在开头、
+ * 结尾或中段，形态之间的差异才是读者感知到的起伏。
+ */
 export const STAGE_TEMPO_DOWNTIME_FLOOR_ACU: Readonly<Record<StageTempo_ACU, number>> = {
   buildup: 0.5,
   mixed: 0.25,
@@ -86,6 +113,7 @@ const STAGE_TEMPO_LABELS_ACU: Readonly<Record<StageTempo_ACU, string>> = {
   aftermath: '余波型',
 };
 
+/** 渲染形态名称，错误信息与提示词共用同一口径。 */
 export function describeStageTempo_ACU(tempo: StageTempo_ACU): string {
   return `${tempo}（${STAGE_TEMPO_LABELS_ACU[tempo]}）`;
 }
@@ -146,6 +174,10 @@ function requirePositiveInteger_ACU(value: unknown, path: string): number {
   return value;
 }
 
+/**
+ * 解析一个软枚举字段。合法直接返回；缺失/非法时按策略处理：reject 抛错，
+ * default/collect 返回 fallback 并（collect 时）记录缺项。
+ */
 function resolveSoftEnum_ACU<T extends string>(
   state: ValidationState_ACU,
   strict: boolean,
@@ -159,12 +191,14 @@ function resolveSoftEnum_ACU<T extends string>(
 ): { value: T; inferred: boolean } {
   if (isEnumValue_ACU(value, values)) return { value, inferred: false };
   const missing = value === undefined || value === null || value === '';
+  // 非严格（持久化 / 已完成前缀）路径：缺失静默回填；写了非法值仍然是数据损坏，必须报。
   if (!strict) {
     if (missing && fallback !== null) return { value: fallback, inferred: true };
     fail_ACU('CONTINUATION_OUTLINE_FIELD_TYPE_INVALID', 'outline_validate', `${label}必须是 ${values.join(' / ')} 之一：${path}`, { path, actual: value });
   }
   if (state.policy === 'reject' || fallback === null) {
     if (state.policy === 'collect' && fallback === null) {
+      // pacing / tempo 没有安全默认：先记缺项，用占位值让结构校验能继续，最终由调用方决定是否硬失败。
       state.missing.push({ field, ...position, actual: value, defaulted: false });
       return { value: values[0], inferred: true };
     }
@@ -174,6 +208,11 @@ function resolveSoftEnum_ACU<T extends string>(
   return { value: fallback, inferred: true };
 }
 
+/**
+ * 组合规则只保留与 pacing 直接矛盾、能被机械判定的两条；不再用关键词正则猜测 goal 散文里
+ * 有没有“可观察变化”——那类规则在真实语料上误杀率太高，只会逼模型堆关键词。
+ * 矛盾组合按策略处理：严格生成时记为缺项（让模型改），其余路径降级到 pacing 默认值并标记 inferred。
+ */
 function reconcileTurnSemantics_ACU(state: ValidationState_ACU, strict: boolean, turn: StageTurn_ACU, role: StageRole_ACU, position: { nodeIndex: number; turnIndex: number; goalHead: string }): void {
   const inferred = new Set(turn.inferred ?? []);
   const defaults = TURN_SOFT_DEFAULTS_ACU[turn.pacing];
@@ -190,6 +229,7 @@ function reconcileTurnSemantics_ACU(state: ValidationState_ACU, strict: boolean,
     inferred.add('mainlineDelta');
   }
   if (strict && LONG_TIME_ADVANCES_ACU.includes(turn.timeAdvance!) && !turn.timeAnchor) {
+    // anchor 是自然语言，没有可机械补的默认值；严格生成时索要，其余路径放行。
     if (state.policy === 'collect') state.missing.push({ field: 'timeAnchor', nodeIndex: position.nodeIndex, turnIndex: position.turnIndex, goalHead: position.goalHead, actual: undefined, defaulted: true });
     else if (state.policy === 'reject') fail_ACU('CONTINUATION_OUTLINE_FIELD_MISSING', 'outline_validate', `较大时间跨度必须提供 timeAnchor：nodes[${position.nodeIndex}].turns[${position.turnIndex}].timeAnchor`, { rule: 'long_time_anchor' });
   }
@@ -233,6 +273,7 @@ function validateTurn_ACU(raw: unknown, path: string, strict: boolean, role: Sta
     ...(inferred.size ? { inferred: [...inferred] } : {}),
   };
   if (turn.timeAnchor === undefined) delete turn.timeAnchor;
+  // pacing 本身缺失时它只是占位值，拿它去判组合矛盾没有意义，等模型补上 pacing 再判。
   if (!pacing.inferred) reconcileTurnSemantics_ACU(state, strict, turn, role, position);
   return turn;
 }
@@ -276,6 +317,7 @@ function validateNode_ACU(
 }
 
 
+/** Returns the hard turn range for the selected stage size without coercing raw values. */
 export function resolveContinuationTurnRange_ACU(stageSize: unknown, customTurnMin?: unknown, customTurnMax?: unknown): ContinuationTurnRange_ACU {
   if (stageSize === 'short' || stageSize === 'standard' || stageSize === 'long') {
     return { ...CONTINUATION_TURN_RANGES_ACU[stageSize] };
@@ -357,22 +399,30 @@ function runValidation_ACU(raw: unknown, range: ContinuationTurnRange_ACU, mode:
   return { outline, missing: state.missing };
 }
 
+/** 兼容读取持久化大纲；缺失的新字段仅在返回值中按 pacing 分档回填并标记 inferred，不改写磁盘。 */
 export function validatePersistedStageOutline_ACU(raw: unknown, range: ContinuationTurnRange_ACU): StageOutline_ACU {
   return runValidation_ACU(raw, range, 'persisted', 'default').outline;
 }
 
+/** 新生成大纲的硬边界：核心标签缺失、非法枚举和非法组合都直接拒绝（保留给需要硬失败的调用方）。 */
 export function validateGeneratedStageOutline_ACU(raw: unknown, range: ContinuationTurnRange_ACU): StageOutline_ACU {
   return runValidation_ACU(raw, range, 'generated', 'reject').outline;
 }
 
+/**
+ * 新生成大纲的草稿校验：结构错误仍抛出；软字段缺失或非法时补默认并收集到 missing，
+ * 由生成链路决定是向模型索要修补还是接受默认值。pacing / tempo 缺失也会进 missing 且 defaulted=false。
+ */
 export function validateGeneratedStageOutlineDraft_ACU(raw: unknown, range: ContinuationTurnRange_ACU): StageOutlineValidation_ACU {
   return runValidation_ACU(raw, range, 'generated', 'collect');
 }
 
+/** 用户手改或运行时编辑后的大纲：结构必须合法，软字段缺失按 pacing 补默认并标记 inferred。 */
 export function validateEditedStageOutline_ACU(raw: unknown, range: ContinuationTurnRange_ACU): StageOutline_ACU {
   return runValidation_ACU(raw, range, 'generated', 'default').outline;
 }
 
+/** 兼容既有调用方；该名称固定表示持久化/旧快照读取路径。 */
 export function validateStageOutline_ACU(raw: unknown, range: ContinuationTurnRange_ACU): StageOutline_ACU {
   return validatePersistedStageOutline_ACU(raw, range);
 }
@@ -381,18 +431,29 @@ function flattenTurns_ACU(outline: StageOutline_ACU): StageTurn_ACU[] {
   return outline.nodes.flatMap(node => node.turns);
 }
 
+/** 展开一份大纲的全部轮次，供节奏校验与外部渲染共用。 */
 export function listStageOutlineTurns_ACU(outline: StageOutline_ACU): StageTurn_ACU[] {
   return flattenTurns_ACU(outline);
 }
 
+/** 跨阶段的节奏上下文。它让「张弛」发生在卷的尺度上，而不是在每个阶段内部重复同一套配比。 */
 export interface StageOutlinePacingContext_ACU {
+  /** 上一阶段的节奏形态；null 表示这是任务的第一个阶段。 */
   previousTempo: StageTempo_ACU | null;
+  /** 进入本次规划范围时已经连续多少轮高压（跨阶段累计，含本阶段已完成前缀）。 */
   leadingPressureStreak: number;
 }
 
 export interface StageOutlinePacingOptions_ACU extends StageOutlinePacingContext_ACU {
+  /** 本阶段的节奏形态，决定低压轮下限以及是否豁免连续高压上限。 */
   tempo: StageTempo_ACU;
+  /** 连续高压轮的上限，跨阶段累计。0 表示关闭这条兜底。 */
   maxConsecutivePressureTurns: number;
+  /**
+   * 跳过前 N 轮不参与低压占比统计。重规划时传已完成轮数：已完成前缀不可改，其中还混着
+   * 迁移回填的 pressure，把它算进占比会让重规划永远无法通过。注意它不影响连续高压计数，
+   * 前缀的连续段由 leadingPressureStreak 带入。
+   */
   skipTurns?: number;
 }
 
@@ -404,6 +465,7 @@ function describePacingLabels_ACU(turns: readonly StageTurn_ACU[], offset: numbe
   return turns.map((turn, index) => `第${offset + index + 1}轮=${turn.pacing}`).join('、');
 }
 
+/** 从轮次序列尾部往前数连续高压轮数。跨阶段继承计数用它。 */
 export function countTrailingPressureTurns_ACU(turns: readonly StageTurn_ACU[]): number {
   let streak = 0;
   for (let index = turns.length - 1; index >= 0; index -= 1) {
@@ -417,12 +479,20 @@ function activeOutlineOf_ACU(stage: ContinuationStage_ACU): StageOutline_ACU | n
   return stage.revisions.find(item => item.revision === stage.activeRevision)?.outline ?? null;
 }
 
+/** 一个阶段里真正写出来的那部分轮次。未完成的轮次只是计划，不参与连续高压计数。 */
 function completedTurnsOf_ACU(stage: ContinuationStage_ACU): StageTurn_ACU[] {
   const outline = activeOutlineOf_ACU(stage);
   if (!outline) return [];
   return flattenTurns_ACU(outline).slice(0, Math.max(0, stage.completedTurns));
 }
 
+/**
+ * 从任务的阶段序列推导跨阶段节奏上下文。
+ *
+ * @param stages 任务的全部阶段（按顺序）
+ * @param currentStageId 本次规划所属阶段；传 null 表示正在规划一个尚未创建的新阶段
+ * @returns 上一阶段形态与进入本次规划范围时的连续高压轮数
+ */
 export function resolveStageOutlinePacingContext_ACU(
   stages: readonly ContinuationStage_ACU[],
   currentStageId: string | null,
@@ -431,6 +501,8 @@ export function resolveStageOutlinePacingContext_ACU(
   const currentIndex = found >= 0 ? found : stages.length;
   const previousStages = stages.slice(0, currentIndex);
   const current = found >= 0 ? stages[found] : null;
+  // 连续段可能横跨多个阶段（上一阶段结尾三轮高压 + 本阶段已完成两轮高压 = 5），
+  // 因此把历史已完成轮次首尾相接后统一从尾部数，而不是只看最近一个阶段。
   const history = previousStages.flatMap(stage => completedTurnsOf_ACU(stage));
   if (current) history.push(...completedTurnsOf_ACU(current));
   const previous = previousStages.length ? previousStages[previousStages.length - 1] : null;
@@ -440,6 +512,21 @@ export function resolveStageOutlinePacingContext_ACU(
   };
 }
 
+/**
+ * 校验一份大纲的节奏。三条规则，全部围绕「长程能量守恒」而不是「短程节拍」：
+ *
+ * 1. 不允许连续两个 surge 阶段。这是 surge 能整段高压的代价——高压型阶段攒下的连续高压会
+ *    带进下一阶段，而下一阶段只能是 mixed 或 aftermath，两者都有低压下限，债务被强制清偿。
+ * 2. 低压轮下限按阶段形态查表，阶段内不限制分布位置：低压轮扎堆在开头、结尾还是中段都合法，
+ *    读者因此感知不到固定周期。
+ * 3. 连续高压轮上限跨阶段累计，只兜底「长时间没有任何喘息」；surge 阶段豁免这条。
+ *
+ * 与 validateStageOutline_ACU 分开调用而不是并入其中：结构校验在每次信封加载时对所有历史
+ * revision 重跑，节奏规则是新增约束，并进去会让存量任务直接加载失败。它只用在生成链路上，
+ * 目的是让模型经 $VALIDATION_ERRORS 自愈。
+ * @param turns 待校验的全部轮次（按阶段内顺序）
+ * @param options 本阶段形态、跨阶段上下文与上限配置
+ */
 export function validateStageOutlinePacing_ACU(turns: readonly StageTurn_ACU[], options: StageOutlinePacingOptions_ACU): void {
   const { tempo, previousTempo } = options;
   if (tempo === 'surge' && previousTempo === 'surge') {
@@ -470,6 +557,7 @@ export function validateStageOutlinePacing_ACU(turns: readonly StageTurn_ACU[], 
     }
   }
 
+  // surge 的整段高压是设计允许的；它欠下的账由「下一阶段不能再是 surge」加下一阶段的低压下限来收。
   const limit = Number.isFinite(options.maxConsecutivePressureTurns) ? Math.max(0, Math.trunc(options.maxConsecutivePressureTurns)) : 0;
   if (tempo === 'surge' || limit <= 0) return;
   let streak = Math.max(0, Math.trunc(options.leadingPressureStreak));
@@ -489,6 +577,10 @@ export function validateStageOutlinePacing_ACU(turns: readonly StageTurn_ACU[], 
   }
 }
 
+/**
+ * 重规划核心：前缀逐字保留、剩余轮数符合额度。软字段策略由调用方决定：
+ * 生成链路用 collect 收集缺项索要修补；编辑/手改路径用 default 直接补默认。
+ */
 function validateReplannedWithPolicy_ACU(raw: unknown, range: ContinuationTurnRange_ACU, constraints: ContinuationReplanConstraints_ACU, policy: OutlineSoftFieldPolicy_ACU): StageOutlineValidation_ACU {
   if (!Number.isInteger(constraints.completedTurns) || constraints.completedTurns < 0 || !Number.isInteger(constraints.expectedRemainingTurns) || constraints.expectedRemainingTurns < 0) {
     fail_ACU('CONTINUATION_REPLAN_CONTEXT_INVALID', 'replan', '重新规划约束必须包含非负整数');
@@ -519,10 +611,12 @@ function validateReplannedWithPolicy_ACU(raw: unknown, range: ContinuationTurnRa
   return validation;
 }
 
+/** Ensures a replan preserves completed turns and allocates exactly the remaining quota; soft fields default with inferred marks. */
 export function validateReplannedStageOutline_ACU(raw: unknown, range: ContinuationTurnRange_ACU, constraints: ContinuationReplanConstraints_ACU): StageOutline_ACU {
   return validateReplannedWithPolicy_ACU(raw, range, constraints, 'default').outline;
 }
 
+/** 重规划草稿校验：结构错误抛出，软字段缺项收集到 missing 供生成链路索要修补。 */
 export function validateReplannedStageOutlineDraft_ACU(raw: unknown, range: ContinuationTurnRange_ACU, constraints: ContinuationReplanConstraints_ACU): StageOutlineValidation_ACU {
   return validateReplannedWithPolicy_ACU(raw, range, constraints, 'collect');
 }

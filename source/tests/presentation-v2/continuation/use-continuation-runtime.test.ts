@@ -1,4 +1,6 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => ({
@@ -27,6 +29,7 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../src/service/continuation/continuation-runtime', () => ({
+  // 展示兜底设置：composable 初始化即调用，mock 里给最小骨架即可（测试不断言其内容）。
   buildInitialContinuationSettings_ACU: () => ({}) as any,
   getContinuationRuntime_ACU: () => ({
     bridge: { send: harness.bridgeSend, retryHostGeneration: harness.bridgeRetryHostGeneration, stopHostGeneration: harness.stopHostGeneration, subscribeStateChanges: harness.bridgeSubscribe },
@@ -422,6 +425,7 @@ describe('useContinuationRuntime', () => {
     expect(await continuation.sendAgentMessage('保存后继续')).toBe(true);
     expect(harness.sendAgentMessage).toHaveBeenCalledOnce();
     expect(harness.continueTask).toHaveBeenCalledOnce();
+    // 失败原因必须带出来：只说「启动续写失败」用户无法判断是楼层、宿主还是状态问题。
     expect(harness.toastError).toHaveBeenCalledWith('消息已保存，但启动续写失败：续跑失败', { muteable: false });
   });
 
@@ -442,6 +446,7 @@ describe('useContinuationRuntime', () => {
 
     expect(await continuation.saveActiveOutline(outline)).toBe(true);
     expect(harness.replaceActiveOutline).toHaveBeenCalledWith({ outline });
+    // 带上编辑底稿的 revision，由编排器校验
     expect(await continuation.saveActiveOutline(outline, { stageId: 'stage-1', revision: 2 })).toBe(true);
     expect(harness.replaceActiveOutline).toHaveBeenLastCalledWith({ outline, expectedStageId: 'stage-1', expectedRevision: 2 });
 

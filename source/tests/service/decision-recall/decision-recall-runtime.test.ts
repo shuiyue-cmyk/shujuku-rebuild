@@ -1,3 +1,7 @@
+/**
+ * tests/service/decision-recall/decision-recall-runtime.test.ts
+ * 决策召回一次完整选取：候选来源、分组并发、失败重试后跳过、没填 Key、中止，以及注入内容拼装。
+ */
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: { decisionRecallSettings: {} } }));
@@ -51,6 +55,7 @@ function makeSources(
 
 const settings = (patch: Record<string, unknown> = {}) => normalizeDecisionRecallSettings_ACU({ provider: 'siliconflow', siliconflowApiKey: 'sk-test', recallCount: 3, maxRetries: 1, ...patch });
 
+/** 题干里写着编码，按编码给分；scoreOf 返回 null 表示这一题不作答。 */
 function scoringFetch(scoreOf: (code: string) => number | null) {
   return vi.fn(async (_url: string, init: any) => {
     const body = JSON.parse(init.body);
@@ -212,6 +217,7 @@ describe('runDecisionRecall_ACU', () => {
     const result = await runDecisionRecall_ACU({ userInput: 'x', settings: settings({ maxRetries: 2 }) }, { sources: makeSources(makeRows(30)), fetch, sleep });
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
+    // 第一组 1 次 + 2 次重试，第二组 1 次
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(sleep).toHaveBeenCalledTimes(2);
     expect(result.failedBatchCount).toBe(1);
@@ -392,6 +398,7 @@ describe('runDecisionRecall_ACU', () => {
       const result = await runDecisionRecall_ACU({ userInput: 'x', settings: settings({ maxRetries: 2 }) }, { sources: makeSources(makeRows(205)), fetch, sleep });
       expect(result.status).toBe('ok');
       if (result.status !== 'ok') return;
+      // 10 组：同时发出的前 3 组之外不再请求，也不等重试
       expect(fetch.mock.calls.length).toBeLessThanOrEqual(3);
       expect(sleep).not.toHaveBeenCalled();
       expect(result.failedBatchCount).toBe(10);
@@ -413,6 +420,7 @@ describe('runDecisionRecall_ACU', () => {
     expect(result.status === 'ok' && result.failedBatchCount).toBe(1);
   });
 
+  /** 一直不回，直到请求被中止。 */
   const hangingFetch = () => vi.fn((_url: string, init: any) => new Promise<any>((_resolve, reject) => {
     init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
   }));

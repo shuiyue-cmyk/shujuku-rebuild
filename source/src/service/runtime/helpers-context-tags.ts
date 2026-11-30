@@ -1,3 +1,7 @@
+/**
+ * service/runtime/helpers-context-tags.ts — 上下文标签提取/过滤
+ * 从 helpers-remaining.ts 拆出
+ */
 import {
   DEFAULT_PLOT_SETTINGS_ACU
 } from "../../shared/defaults-json.js";
@@ -12,6 +16,7 @@ import {
 
 
 
+// 辅助函数：提取文本中最后一个指定标签的内容
 function extractLastTagContent(text: string, tagName: string) {
   if (!text || !tagName) return null;
   const lower = text.toLowerCase();
@@ -43,6 +48,8 @@ export function getDefaultPlotContextExcludeRules_ACU() {
   );
 }
 
+// 边界区间计算已抽到 shared/boundary-ranges.ts（正文优化写回保护需要同一套语义），
+// 这里只保留「按区间删除」的包装，行为与抽取前逐字一致。
 function removeAllMatchedBoundaries_ACU(
   text: string,
   startBoundary: string,

@@ -36,6 +36,7 @@ withDefaults(defineProps<{
   block?: boolean;
   title?: string;
   nativeType?: 'button' | 'submit';
+  /** 外链：渲染为新标签页打开的 <a>。 */
   href?: string;
 }>(), {
   variant: 'default',
@@ -56,6 +57,7 @@ withDefaults(defineProps<{
   align-items: center;
   justify-content: center;
   gap: var(--ub-s2);
+  /* 不参与 flex 收缩：与输入框（width:100%）或长说明并排时，按比例收缩会把文字挤成「加…」甚至只剩图标 */
   flex-shrink: 0;
   min-width: 0;
   height: var(--ub-control-h);

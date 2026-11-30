@@ -540,6 +540,7 @@ describe('agent worldbook skillify candidate filtering', () => {
     await expect(skillifyWorldbookEntries_ACU(['剧情书'], { maxConcurrency: 2, maxAiRetries: 3 }))
       .rejects.toThrow('agent_skillify_entry_aborted');
 
+    // 两个并发 worker 各消费 1 条后收口，剩余 c / d 不再领取（收口前会继续跑满 4 次）。
     expect(mockCallAIWithPreset).toHaveBeenCalledTimes(2);
     expect(mockSaveWorldbookEntrySkillMeta).not.toHaveBeenCalled();
   });

@@ -1,3 +1,19 @@
+/**
+ * shared/host-compat/host-world-info-module.ts — 宿主内部世界书模块（scripts/world-info.js）加载器
+ *
+ * 角色卡「附加世界书」的绑定（world_info.charLore）不在 getContext() 里，只能经宿主内部模块的
+ * charUpdateAddAuxWorld 写入。TT 的核心脚本不打包、按原路径直接提供（rspack 只打包第三方库），
+ * 所以按宿主实际加载的同一地址 import 会拿到同一个模块实例（模块按 URL 只执行一次）。
+ *
+ * 安全约束：
+ * - 只在插件与宿主同一窗口时加载（不同窗口 import 会再执行一份宿主模块）；
+ * - 地址优先取宿主真实加载过的资源地址，取不到再按页面基址拼；
+ * - 加载后必须与 getContext().loadWorldInfo 是同一个函数，否则视为不是宿主那份实例，弃用。
+ * 任一条件不满足都返回 null，由调用方降级（例如提示用户手动挂载）。
+ *
+ * 与 worldbook-gateway 里读激活世界书用的 loadHostWorldInfoModule_ACU 是同一宿主模块；
+ * 那边只读、失败可降级，这里要写宿主状态，所以多一道身份核对，两者不合并。
+ */
 import { getHostWindow } from '../runtime-env';
 import { logWarn_ACU } from '../utils';
 
@@ -12,6 +28,7 @@ const MODULE_PATH_ACU = 'scripts/world-info.js';
 let loadingPromise_ACU: Promise<HostWorldInfoModule_ACU | null> | null = null;
 let verifiedModule_ACU: HostWorldInfoModule_ACU | null = null;
 
+/** 供测试替换真实的动态 import。 */
 let importModule_ACU: (url: string) => Promise<any> = url => import(/* webpackIgnore: true */ url);
 
 export function __setHostWorldInfoModuleImporterForTests_ACU(importer: ((url: string) => Promise<any>) | null): void {
@@ -20,6 +37,7 @@ export function __setHostWorldInfoModuleImporterForTests_ACU(importer: ((url: st
     verifiedModule_ACU = null;
 }
 
+/** 宿主实际加载 world-info.js 用的地址：先查资源加载记录，没有再按页面基址拼。 */
 export function resolveHostWorldInfoModuleUrl_ACU(win: any): string | null {
     try {
         const entries = typeof win?.performance?.getEntriesByType === 'function'
@@ -44,6 +62,7 @@ function isSameRealmAsHost_ACU(): boolean {
     }
 }
 
+/** 加载并校验宿主世界书模块；不满足安全约束或加载失败返回 null（失败后允许下次重试）。 */
 export function loadVerifiedHostWorldInfoModule_ACU(): Promise<HostWorldInfoModule_ACU | null> {
     if (verifiedModule_ACU) return Promise.resolve(verifiedModule_ACU);
     if (loadingPromise_ACU) return loadingPromise_ACU;
@@ -77,6 +96,7 @@ export function loadVerifiedHostWorldInfoModule_ACU(): Promise<HostWorldInfoModu
     return loadingPromise_ACU;
 }
 
+/** 已加载并校验过的宿主模块（同步读取，未加载过返回 null）。 */
 export function getVerifiedHostWorldInfoModule_ACU(): HostWorldInfoModule_ACU | null {
     return verifiedModule_ACU;
 }

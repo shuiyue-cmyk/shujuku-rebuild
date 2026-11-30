@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * useDebugPanel — 关 UI 重开不丢采集态
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it } from 'vitest';
 import { type App, createApp, defineComponent, h } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
@@ -37,6 +41,7 @@ beforeEach(() => {
   unmountAll();
   setActivePinia(createPinia());
   setDebugLogEnabled(false);
+  // 模块级 active/startedAt 不随用例自动清：若上个用例异常中断在采集中，这里走一次真实停止复位
   const probe = mountPanel();
   if (probe.active.value) probe.toggleDebug();
   unmountAll();
@@ -53,9 +58,11 @@ describe('useDebugPanel 跨 UI 开关', () => {
     expect(isDebugLogEnabled()).toBe(true);
 
     unmountAll();
+    // 采集开关是模块级的，关 UI 不停
     expect(isDebugLogEnabled()).toBe(true);
 
     const second = mountPanel();
+    // 重开显示真实状态，而不是弹回“开始 Debug”
     expect(second.active.value).toBe(true);
     expect(second.statusLabel.value).toBe('采集中');
 
@@ -71,6 +78,7 @@ describe('useDebugPanel 跨 UI 开关', () => {
 
     const second = mountPanel();
     expect(second.active.value).toBe(true);
+    // 显示采集中，点按钮走停止分支（会尝试自动导出，jsdom 下回退为普通提示）
     second.toggleDebug();
     expect(second.active.value).toBe(false);
     expect(isDebugLogEnabled()).toBe(false);
@@ -85,6 +93,7 @@ describe('useDebugPanel 跨 UI 开关', () => {
     unmountAll();
 
     mountPanel();
+    // 缓冲区是模块级的，UI 开关不应影响内容
     expect(getAllLogs().length).toBe(before);
     expect(getAllLogs().some(e => e.message.includes('[repro]'))).toBe(true);
   });
@@ -98,6 +107,7 @@ describe('useDebugPanel 跨 UI 开关', () => {
     const panel = mountPanel();
     expect(panel.active.value).toBe(false);
     panel.toggleDebug();
+    // 语义变更：点「开始 Debug」不再 clearLogs，用户开着 Debug 之前攒的报错才是排查材料
     expect(getAllLogs().some(e => e.message.includes('[repro]'))).toBe(true);
     panel.toggleDebug();
   });

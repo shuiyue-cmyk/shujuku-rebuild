@@ -94,8 +94,13 @@ import {
 
 const DEFAULT_SHARD_CHUNK_LIMIT_ACU = 128;
 const SUMMARY_VECTOR_INDEX_PACK_CHUNK_LIMIT_ACU = 64;
+// 第一版保守止血：不再按 retention 删除历史快照，避免回退到旧楼层时找不到外置文件。
 const SUMMARY_VECTOR_INDEX_SNAPSHOT_RETENTION_LIMIT_ACU = 0;
+// Prepare 已完成、但聊天 pointer 尚未 durable publish 的对象绝不能被 GC 删除。
+// 该集合只覆盖当前运行期并发窗口；重启后的未知对象仍由保守 quarantine 策略保护。
 const pendingSummaryVectorIndexPublicationPaths_ACU = new Set<string>();
+// Registry/pending 状态不是跨重启事务日志。GC 必须给予新对象足够的 durable publish 观察窗口；
+// 无可信时间戳时宁可 quarantine，不能把未知对象当作可回收垃圾。
 export const SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU = 10 * 60 * 1000;
 
 export function logSummaryVectorIndexIdentityEvent_ACU(
@@ -180,6 +185,7 @@ function markSummaryVectorIndexSnapshotPrepared_ACU(files: SummaryVectorIndexExt
     });
 }
 
+/** 仅能在包含新 pointer 的聊天数据已成功保存到宿主后调用。 */
 export async function finalizeSummaryVectorIndexSnapshotPublication_ACU(files: SummaryVectorIndexExternalFileRef_ACU[]): Promise<boolean> {
     files.forEach((file) => {
         if (file?.path) pendingSummaryVectorIndexPublicationPaths_ACU.delete(file.path);
@@ -192,6 +198,8 @@ export async function finalizeSummaryVectorIndexSnapshotPublication_ACU(files: S
         await registerVectorIndexFiles_ACU(publishedFiles);
         return true;
     } catch (error) {
+        // 聊天 pointer 已经 durable publish；此处失败不能把调用方带回回滚分支。
+        // 保留 prepared registry 条目使 GC 仍可观测，后续 pointer reachability 仍阻止误删。
         logSummaryVectorIndexIdentityEvent_ACU('warn', 'publish', 'registry_finalize_failed', {
             path: publishedFiles[0].path,
             error,
@@ -200,6 +208,14 @@ export async function finalizeSummaryVectorIndexSnapshotPublication_ACU(files: S
     }
 }
 
+/**
+ * 已确认聊天 pointer 未持久化且已恢复运行时状态时调用。
+ * 仅清内存 pending 会让 registry 里的 prepared 条目永久滞留——GC 对 prepared
+ * pack 无条件 retain，外置对象随代次泄漏。abort 即发布终止，finalized 永不会来，
+ * 故复用回滚链路：删除外置文件、注销已删对象的 registry 条目；删除失败的对象以
+ * 不带 publicationState 的孤儿形态显式登记，交由后续安全 GC 处置（可见垃圾优于隐形垃圾）。
+ * 内部全捕获，绝不向 abort 调用方抛出（调用点在 catch 分支中，随后会 rethrow 原错误）。
+ */
 export async function abortSummaryVectorIndexSnapshotPublication_ACU(files: SummaryVectorIndexExternalFileRef_ACU[]): Promise<void> {
     const abortableFiles = (Array.isArray(files) ? files : []).filter((file) => !!String(file?.path || '').trim());
     abortableFiles.forEach((file) => {
@@ -229,6 +245,14 @@ function buildVersionedSnapshotIndexId_ACU(params: { chatKey: string; isolationK
     return `snap_${hashUserInput_ACU(`${params.chatKey}\n${params.isolationKey}\n${params.sourceTableKey}\n${revision}`)}`;
 }
 
+/**
+ * 生成 V2 单文件快照的 writeGeneration（紧凑格式）。
+ * 格式：时间戳base36 + 2×Uint32 定宽 base36（无分隔符）。
+ * - 时间戳 base36 通常 8 字符（毫秒级），2×Uint32 定宽各 7 字符 → 总长约 22，上限 24。
+ * - 字符集 [a-zA-Z0-9]，不会被 normalizeFileNamePart_ACU 改写。
+ * - 熵 64 位：唯一职责是"同 scope 同 revision 同毫秒内两次写入不撞路径"，毫秒时间戳已兜底。
+ * - Uint32 最大值 4294967295 的 base36 恰好 7 位，padStart(7, '0') 保证无分隔符亦可无歧义解析。
+ */
 export function buildVectorIndexSnapshotWriteGeneration_ACU(now: number = Date.now(), entropySource: Uint32Array = new Uint32Array(2)): string {
     const entropy = entropySource;
     if (entropy.length < 2) {
@@ -458,6 +482,9 @@ function buildRowIndex_ACU(indexId: string, rows: ChatSummaryVectorIndexRow_ACU[
             rowId: row.rowId,
             rowOrder: row.rowOrder,
             summaryKey: row.rowKey,
+            // 兜底指纹：仅在落盘行自带 sourceFingerprint 缺失时补写 legacy manifest 的 rowIndex，
+            // 全仓没有等值比较消费它。公式与 archive-service 私有版不同（多 rowOrder 字段），
+            // 两者只在各自链内自洽、不可互换；镜像 V2 主链路的内容变化判定走 vectorSourceHash，与此无关。
             sourceFingerprint: row.sourceFingerprint || hashUserInput_ACU([row.rowId, row.rowOrder, row.timeSpan, row.location, row.summary, row.indexCode, row.vectorSourceText].join('\n')),
             indexCode: row.indexCode,
             chunkIds: [...row.chunkIds],
@@ -544,6 +571,8 @@ export function normalizeSummaryVectorIndexManifestForRead_ACU(
         status: manifest.status || 'ready',
         indexId: String(manifest.indexId || ''),
         chatKey: String(manifest.chatKey || currentChatFileIdentifier_ACU || 'current-chat'),
+        // 仅把真正缺失的默认域补齐。不要 trim 或大小写折叠已存身份：
+        // legacy/V2 validator 仍需能识别空白和大小写漂移，而不是被 reader 静默修复。
         isolationKey: manifest.storageIdentity
             ? String(manifest.isolationKey ?? '')
             : manifest.isolationKey === '' || manifest.isolationKey == null
@@ -614,6 +643,8 @@ async function cleanupManifestFilesExcept_ACU(
 ): Promise<void> {
     const previousPaths = collectManifestFilePaths_ACU(previousManifest);
     if (previousPaths.size === 0) return;
+    // T14：pack 跨 revision 共享，按单 manifest 清理会误删其它楼层仍引用的对象；
+    // 物理删除只归安全 GC（cleanupUnreachableSummaryVectorIndexFiles_ACU 的 pack 分支）。
     const removablePaths = Array.from(previousPaths).filter((path) => path
         && !retainedPaths.has(path)
         && !isVectorIndexContentPackPathV2_ACU(path));
@@ -628,6 +659,7 @@ async function cleanupManifestFilesExcept_ACU(
     }
     await unregisterVectorIndexFiles_ACU(deletedPaths);
     if (previousManifest.indexId && !Array.from(retainedPaths).some((path) => path.includes(previousManifest.indexId))) {
+        // helper 以返回值报失败（不抛错）；此处为尽力清理，失败仅记录。
         if ((await deleteVectorIndexCacheByIndex_ACU(previousManifest.indexId)) !== true) {
             logWarn_ACU(`[交火向量索引] 临时缓存清理失败：indexId=${previousManifest.indexId}，残留将在后续读取时自愈。`);
         }
@@ -771,6 +803,8 @@ export async function collectSummaryVectorIndexReachability_ACU(): Promise<Summa
         existing.references = references;
     };
     layers.forEach((layer) => {
+        // state.manifest 与 standalone manifest 都是持久化引用。正常 writer 会令二者一致，
+        // 但历史中断或外部污染导致不一致时，GC 必须保护两者，不能擅自挑一份当权威。
         const manifests = [
             layer.summaryVectorIndexState?.manifest,
             layer.tagData?.summaryVectorIndexManifest,
@@ -823,6 +857,11 @@ export async function collectSummaryVectorIndexReachability_ACU(): Promise<Summa
 
 type LegacyLosslessV2GcVerdict_ACU = 'not_legacy' | 'retain' | 'delete';
 
+/**
+ * 升级前写出的 V2 对象把三元组无损 base64 进了路径。它们的 token 与现行 SHA-256 指纹
+ * 永远不相等，若不单独处理会被 quarantine 永久占盘。此处从路径反解 scope，
+ * 要求与某个 eligible scope 精确相等、超过 grace、且 blob 内身份与路径一致，三者齐备才判删。
+ */
 async function judgeLegacyLosslessV2Orphan_ACU(
     file: SummaryVectorIndexExternalFileRef_ACU,
     eligibleScopes: Array<{ chatKey: string; isolationKey: string; sourceTableKey: string }>,
@@ -864,6 +903,9 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
     const reachability = await collectSummaryVectorIndexReachability_ACU();
     const registry = await loadVectorIndexRegistry_ACU();
     const reachablePathSet = new Set(reachability.reachablePaths);
+    // finalize 的 registry 写入可能在 durable pointer 已提交后失败。此时不能回滚 pointer，
+    // 但 GC 已能用 pointer 证明对象可达；在这里幂等修复 prepared → published，避免恢复能力永久降级。
+    // pending 路径的 pointer 可能只存在于运行时，尚未 durable 保存；绝不能据此升格。
     const publishablePreparedFiles = registry.files
         .filter((file) => {
             const path = String(file?.path || '').trim();
@@ -889,6 +931,9 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
         isolationKey: String(hint.isolationKey || ''),
         sourceTableKey: String(hint.sourceTableKey || ''),
     })).filter((scope) => scope.isolationKey && scope.sourceTableKey);
+    // hints 缺省 [] 且 eligibleScopes 可为空：空时 not_legacy 跳过全部 judge，
+    // 全部分支都只是 retained + blockedByReachability（下次 GC 重扫），且零 blob 读取、零删除。
+    // 这里早退并记一条 warn（可观测），删除语义与全量走完循环完全一致（含 pending 优先于 reachable 的计数顺序）。
     if (eligibleScopes.length === 0) {
         logWarn_ACU('[纪要向量索引] 安全 GC：scopeHints 为空或无有效 scope，跳过孤儿删除判定，全部保留待下次 GC 重扫');
         const retainedPaths: string[] = [];
@@ -940,6 +985,7 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             blockedByReachability.push(path);
             continue;
         }
+        // 升级前的无损 token 路径：现行指纹前缀永远匹配不上，必须先于 pack / snapshot 分支处理。
         const legacyVerdict = eligibleScopes.length > 0
             ? await judgeLegacyLosslessV2Orphan_ACU(file, eligibleScopes)
             : 'not_legacy';
@@ -959,17 +1005,29 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             }
             continue;
         }
+        // T14：P4 内容寻址 pack 独立 GC 流程。
+        // pack 跨 revision 共享（路径不含 indexId/revision），绝不能被单 manifest 清理
+        // （cleanupManifestFilesExcept_ACU 已排除）；此处只处理不可达对象：
+        // 1) scope 前缀筛选（不匹配任何 eligible scope -> quarantine）
+        // 2) grace 判定前置：不可信/未超时 -> quarantine 且不下载 blob（34MB 快照场景避免浪费）
+        // 3) 回读校验 schema/version/packScope/packKey/checksum -> 全通过才删除
         if (isVectorIndexContentPackPathV2_ACU(path)) {
             if (eligibleScopes.length === 0) {
                 retainedPaths.push(path);
                 blockedByReachability.push(path);
                 continue;
             }
+            // prepared 未 finalize 的 pack 无论是否可达都必须保留：
+            // finalize 前的 registry 发布窗口内，pointer 可能尚未 durable 落盘，
+            // 删除会让上层 finalize 时找不到对象（计划 §T14）。
             if (String(file.publicationState || '') === 'prepared') {
                 retainedPaths.push(path);
                 blockedByReachability.push(path);
                 continue;
             }
+            // scopeToken 的 base64url 字母表含 `_`（base64 的 `/` 替换而来），
+            // split('_')[0] 会截断此类 token 导致永远失配（CJK 聊天名大概率命中）。
+            // 改为用候选 scope 构造完整 token 做前缀匹配。
             const candidatePackScopes = eligibleScopes.filter((scope) => path.startsWith(
                 `TavernDB_ACU_vector_v2pack_${buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope)}_`,
             ));
@@ -978,6 +1036,7 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
                 blockedByReachability.push(path);
                 continue;
             }
+            // grace 前置：registry 上传时间不可信或未超窗口 -> quarantine，不下载 blob。
             const registeredAt = Date.parse(String(file.createdAt || file.updatedAt || ''));
             if (!Number.isFinite(registeredAt) || Date.now() - registeredAt < SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU) {
                 retainedPaths.push(path);
@@ -995,6 +1054,9 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
                 && String(packData.packScope || '') === buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope)
                 && String(packData.packKey || '') === packKeyFromPath
                 && (!file.checksum
+                    // fix6 附加式：fallback-* 弱哈希（crypto.subtle 缺席环境的退化产物）不具备
+                    // 内容寻址效力，不投删除票——跳过该判据即走保留方向（不增删其它判据），
+                    // 避免弱哈希碰撞让 GC 误删真实内容。
                     || (!isFallbackVectorIndexChecksum_ACU(file.checksum)
                         && (await sha256Text_ACU(JSON.stringify(packData))) === file.checksum));
             if (!packMatches) {
@@ -1077,6 +1139,8 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             }
             continue;
         }
+        // 旧路径没有足够的持久化 identity 可供 GC 验证。仅凭历史文件名前缀删除，
+        // 会把 legacy collision 当成 orphan；因此一律 quarantine，等待显式迁移或人工处置。
         if (!path.startsWith('TavernDB_ACU_vector_v2_') || eligibleScopes.length === 0) {
             retainedPaths.push(path);
             blockedByReachability.push(path);
@@ -1090,11 +1154,14 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             blockedByReachability.push(path);
             continue;
         }
+        // Prefix 仅用于筛选。删除前必须从 blob 读取 canonical scope，避免截断、legacy
+        // 格式或被污染 registry 导致跨 scope 误删。
         const loaded = await readVectorIndexJsonFile_ACU<VectorIndexSingleSnapshotBlob_ACU>(path);
         const matchesScope = loaded.ok && !!loaded.data && candidateScopes.some((scope) => (
             (() => {
                 const blob = loaded.data!;
                 const registeredAt = Date.parse(String(file.createdAt || file.updatedAt || ''));
+                // grace window 只信任 registry 的上传时间；blob 内 indexedAt 是业务字段，不能作为 GC 删除时钟。
                 if (!Number.isFinite(registeredAt) || Date.now() - registeredAt < SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU) {
                     return false;
                 }
@@ -1223,6 +1290,8 @@ async function rollbackUploadedFiles_ACU(files: SummaryVectorIndexExternalFileRe
     if (failedPaths.length > 0) {
         const orphanFiles = files.filter((file) => failedPaths.some((failure) => failure.path === file.path));
         try {
+            // 写后校验失败发生在普通 registry 发布前。删除失败对象必须显式登记，
+            // 否则既不在 pointer 也不在 registry，后续无法诊断或隔离。
             await registerVectorIndexFiles_ACU(orphanFiles);
         } catch (error) {
             orphanRegistrationError = String((error as Error)?.message || error);
@@ -1376,6 +1445,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
     options: PersistSummaryVectorIndexSnapshotOptions_ACU,
 ): Promise<PersistSummaryVectorIndexExternalResult_ACU> {
     const summaryVectorIndexConfig = getEffectiveSummaryVectorIndexConfig_ACU();
+    // V2 身份在写入开始时冻结为唯一 canonical 三元组；后续不得重新解释 runtime scope。
     const scope = normalizeSummaryVectorIndexScope_ACU({
         chatKey: options.chatKey || currentChatFileIdentifier_ACU,
         isolationKey: options.isolationKey ?? getCurrentIsolationKey_ACU(),
@@ -1400,6 +1470,8 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
         logSummaryVectorIndexIdentityEvent_ACU('warn', 'persist', 'rejected_scope_not_allowlisted', { scopeFingerprint });
         throw new Error(`交火向量索引 V2 写入未向当前 scope 灰度开放：scope=${scopeFingerprint}`);
     }
+    // P4 内容寻址 pack 写入开关（T11）。默认关闭；当显式开启且命中 allowlist 时才走 pack 链路，
+    // 否则保持现路径逐字节不变。
     const contentPackWriteAllowlist = Array.isArray(summaryVectorIndexConfig.summaryIndexContentPackWriteScopeAllowlist)
         ? summaryVectorIndexConfig.summaryIndexContentPackWriteScopeAllowlist
         : [];
@@ -1425,10 +1497,14 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
     if (dimension <= 0) {
         throw new Error('交火向量快照索引缺少有效向量维度。');
     }
+    // 收紧——校验全部 chunk 的向量维度与首 chunk 一致，拒绝混维写入。
+    // 混维快照在召回时会被 cosineSimilarity_ACU 判 0 分（静默召回失败），必须在写入前拦住。
     const mixedDimensionChunk = chunks.find((chunk) => (chunk.vector?.length || 0) !== dimension);
     if (mixedDimensionChunk) {
         throw new Error(`交火向量快照索引存在维度不一致的 chunk（期望 ${dimension}，实际 ${mixedDimensionChunk.vector?.length || 0}），拒绝写入外置文件。`);
     }
+    // rolling-delta 仍使用可覆盖的 legacy 物理路径，尚未具备 V2 的 immutable identity
+    // 与 prepared/published 生命周期。不得让实验开关绕过本函数后续的安全发布流程。
     if (summaryVectorIndexConfig.summaryIndexRollingDeltaEnabled) {
         logSummaryVectorIndexIdentityEvent_ACU('warn', 'persist', 'rolling_delta_bypassed_for_v2_safety', { scopeFingerprint });
     }
@@ -1436,6 +1512,8 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
     const rowsByKey = new Map(rows.map((row) => [row.rowKey, row]));
     const chunkKeysByChunkId = new Map<string, string>();
     const chunkKeyToChunkId = new Map<string, string>();
+    // T6：仅需 chunkKey，不再序列化 blob / 计算 SHA256 / 分配 Blob（结果全部被丢弃）。
+    // 输入与 prepareVectorChunkBlob_ACU 的 chunkKey 计算完全一致，写出的 manifest/blob 逐字节不变。
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
         const chunk = chunks[chunkIndex];
         const row = rowsByKey.get(chunk.rowKey);
@@ -1446,6 +1524,8 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
             rowKey: chunk.rowKey,
             text: chunk.text,
         });
+        // 唯一性校验——同 chunkKey 对应不同 chunkId、或 chunkId 重复，直接拒绝。
+        // 旧代码用 chunkKeysByChunkId 单向映射，重复不会被发现，pack 复用时会读到歧义内容。
         const existingChunkId = chunkKeyToChunkId.get(chunkKey);
         if (existingChunkId !== undefined && existingChunkId !== chunk.chunkId) {
             throw new Error(`交火向量快照 chunkKey 冲突：chunkKey=${chunkKey} 同时映射到 chunkId=${existingChunkId} 与 ${chunk.chunkId}，拒绝写入外置文件。`);
@@ -1540,6 +1620,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
         batchRefs: [],
         checkpoint,
     };
+    // ═══ P4 内容寻址 pack（T12）：开关关闭时下方所有逻辑不执行，保持现路径逐字节不变 ═══
     let contentPackPlan: Array<{
         packKey: string;
         path: string;
@@ -1557,11 +1638,13 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
     const newlyUploadedFiles: SummaryVectorIndexExternalFileRef_ACU[] = [];
     try {
         if (contentPackWriteEnabled) {
+        // 1) 按 chunks 顺序取 chunkKey 列表 -> 分组
         const chunkKeyList = chunks.map((chunk) => chunkKeysByChunkId.get(chunk.chunkId) || `chunk_${chunk.chunkId}`);
         const groups = planContentPackGroups_ACU(chunkKeyList);
         const previousPackRefs = Array.isArray(options.previousManifest?.contentAddressed?.packRefs)
             ? options.previousManifest!.contentAddressed!.packRefs!
             : [];
+        // 2) 为每组构造 pack blob（packKey 暂为空，hash 后再回填）
         for (const group of groups) {
             const groupChunks: SummaryVectorIndexContentPackChunk_ACU[] = group.map((chunkKey) => {
                 const chunkId = chunkKeyToChunkId.get(chunkKey) || '';
@@ -1601,6 +1684,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
             const checksum = await sha256Text_ACU(json);
             const byteSize = json.length;
 
+            // 3) 复用判定：previous packRefs 命中全部条件才复用
             const reusableRef = previousPackRefs.find((ref) => (
                 ref.packKey === packKey
                 && String(ref.packScope || '') === scopeFingerprint
@@ -1619,6 +1703,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
                 continue;
             }
 
+            // 4) 幂等冲突处理：目标 path 已存在且内容一致 -> 视为已存在（不计入本次新建）
             const existing = await readVectorIndexJsonFile_ACU<SummaryVectorIndexContentPackBlob_ACU>(packPath);
             if (existing.ok && existing.data) {
                 const existingPackKey = String(existing.data.packKey || '');
@@ -1646,9 +1731,11 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
                     contentPackPlan.push({ packKey, path: packPath, blob: finalBlob, checksum, byteSize, chunkKeys: group, chunkIds: group.map((key) => chunkKeyToChunkId.get(key) || ''), reused: true });
                     continue;
                 }
+                // 存在但内容不一致 -> collision，禁止覆盖
                 throw new Error(`交火向量内容寻址 pack 路径冲突：path=${packPath} 已存在但内容与本次 packKey=${packKey} 不一致，拒绝覆盖。`);
             }
 
+            // 5) 上传 pack（新对象）
             const uploadResult = await uploadVectorIndexJsonFile_ACU({
                 path: packPath,
                 role: 'vector_pack',
@@ -1660,7 +1747,10 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
             if (!uploadResult.ok || !uploadResult.ref) {
                 throw new Error(uploadResult.error || `内容寻址 pack 上传失败: ${packPath}`);
             }
+            // 路径里的 scope token 不可逆，registry 条目必须自带 scope 才能被 GC 归属到聊天。
             uploadResult.ref.scope = { chatKey, isolationKey, sourceTableKey };
+            // 先登记再校验：若 checksum 不一致需回滚本对象，必须已进入 newlyUploadedFiles，
+            // 否则物理写入的对象不在回滚集合内会泄漏为孤儿（计划 §T12.4）。
             newlyUploadedFiles.push(uploadResult.ref);
             if (uploadResult.ref.checksum && uploadResult.ref.checksum !== checksum) {
                 throw new Error(`内容寻址 pack 上传后 checksum 不一致: expected=${checksum} actual=${uploadResult.ref.checksum}`);
@@ -1686,6 +1776,7 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
             contentPackUploadedBytes += byteSize;
             contentPackPlan.push({ packKey, path: packPath, blob: finalBlob, checksum, byteSize, chunkKeys: group, chunkIds: group.map((key) => chunkKeyToChunkId.get(key) || ''), reused: false });
         }
+        // 结构化日志：packTotal / packReused / packUploaded / bytesUploaded / bytesReused
         logSummaryVectorIndexIdentityEvent_ACU('debug', 'persist', 'content_pack_planned', {
             manifest: manifestDraft,
             path: snapshotPath,
@@ -1694,11 +1785,15 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
         logDebug_ACU(`[纪要向量索引] content pack 计划: packTotal=${contentPackRefs.length} packReused=${contentPackRefs.length - newlyUploadedFiles.length} packUploaded=${newlyUploadedFiles.length} bytesUploaded=${contentPackUploadedBytes} bytesReused=${contentPackReusedBytes}`);
         }
     } catch (error) {
+        // pack 阶段任何失败（上传失败 / checksum 不一致 / collision / 幂等读取异常）
+        // 都必须回滚已上传的 pack，否则多 pack 场景下先成功的 pack 会泄漏为孤儿对象。
         throw buildRollbackAwareError_ACU(
             error,
             await rollbackUploadedFiles_ACU(newlyUploadedFiles),
         );
     }
+    // 6) 开关开启时：manifest 携带 contentAddressed 引用，snapshot 不再内联 chunks。
+    //    chunkRefs 留空是有意的：新协议的 chunk 级定位由 pack 内 chunkKey + manifest.activeChunkIds 完成。
     if (contentPackWriteEnabled) {
         manifestDraft.contentAddressed = {
             version: SUMMARY_VECTOR_INDEX_CONTENT_PACK_VERSION_ACU,
@@ -1774,6 +1869,8 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
         files: [...newlyUploadedFiles, written.ref],
         externalTotalBytes: written.ref.byteSize + contentPackTotalBytes,
     };
+    // prepared / register 必须覆盖 snapshot + 本次新建 pack：
+    // pendingSummaryVectorIndexPublicationPaths_ACU 只覆盖这些对象时，GC 才不会在发布窗口内删除 pack。
     const publicationFiles = [...newlyUploadedFiles, written.ref];
     logSummaryVectorIndexIdentityEvent_ACU('debug', 'persist', 'canonical_scope_written', {
         manifest: finalManifest,
@@ -1794,6 +1891,9 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
         rows: rowsWithShardIds,
         manifest: finalManifest,
     };
+    // 热缓存写入口已对不可变 V2 快照内部早退（vector-index-hot-cache.ts 的
+    // isImmutableV2SnapshotManifest_ACU），此处保持统一调用即可，避免各调用方
+    // 各自复制 V2 判定逻辑导致判定漂移。
     await putSummaryVectorHotCacheChunks_ACU({ manifest: finalManifest, chunks });
     // 文件已上传，聊天中的索引引用随后才落盘。登记为待发布可以防止清理误删仍在提交中的文件。
     markSummaryVectorIndexSnapshotPrepared_ACU(publicationFiles);
@@ -1873,6 +1973,11 @@ async function loadChunksFromContentAddressedRefs_ACU(
     manifest: ChatSummaryVectorIndexManifest_ACU,
     options: LoadSummaryVectorIndexChunksOptions_ACU = {},
 ): Promise<ChatSummaryVectorIndexChunk_ACU[]> {
+    // T13 注：这是旧 content_addressed_chunks 协议分支（按 indexId 校验、逐 chunk 单独 hash），
+    // 不支持跨 revision 内容复用。P4 新协议（content_addressed_packs）走独立的
+    // loadChunksFromContentPackRefs_ACU 分支：pack 级 checksum 已覆盖整包、packScope 用
+    // canonical scope token（非 indexId）、按 manifest.snapshot.activeChunkIds 复原顺序。
+    // 本分支保持不动，保证旧格式（chunkRefs 非空）继续可读。
     const info = manifest.contentAddressed;
     if (!info?.chunkRefs?.length) return [];
     const activeChunkKeys = new Set((info.activeChunkKeys || []).map((item) => String(item)));
@@ -1984,6 +2089,7 @@ function sortAndDedupeVectorChunks_ACU(chunks: ChatSummaryVectorIndexChunk_ACU[]
         if (!chunk?.chunkId || !chunk.rowKey || !Array.isArray(chunk.vector) || chunk.vector.length === 0) return;
         byChunkId.set(chunk.chunkId, { ...chunk });
     });
+    // batchRefs 按 base -> delta 读取；相同 chunkId 必须让后出现的 delta 覆盖 base。
     return Array.from(byChunkId.values()).sort((left, right) => left.sequence - right.sequence || left.chunkId.localeCompare(right.chunkId));
 }
 
@@ -2002,6 +2108,10 @@ function assertSingleSnapshotFieldMatches_ACU(
     throw new Error(`交火向量单文件快照身份不匹配: ${path} field=${field} expected=${String(expected ?? 'empty')} actual=${String(actual ?? 'empty')}`);
 }
 
+/**
+ * V2 snapshot 的 path 只是定位器，最终必须由 blob 内的完整身份约束。
+ * 旧 single-file snapshot 没有 storageIdentity 时保留兼容读取，但仍校验其可用的 scope 与向量兼容字段。
+ */
 export function validateSingleFileSnapshotIdentity_ACU(
     manifest: ChatSummaryVectorIndexManifest_ACU,
     blob: VectorIndexSingleSnapshotBlob_ACU,
@@ -2111,6 +2221,10 @@ async function loadChunksFromSingleFileSnapshot_ACU(
         });
         throw error;
     }
+    // T13：P4 内容寻址 pack 分流——snapshot 不再内联 chunks，chunk 由 packRefs 提供。
+    // 判定：blob.chunks 为空数组 且 manifest.contentAddressed.mode === 'content_addressed_packs'
+    // 且 packRefs 非空 → 走新分支；blob.chunks 非空 → 现有内联分支；
+    // 两者皆无而 chunkCount > 0 → 协议损坏（下方统一抛错）。
     const contentAddressed = manifest.contentAddressed;
     const packRefs = Array.isArray(contentAddressed?.packRefs) ? contentAddressed!.packRefs! : [];
     const useContentPackRefs = (Array.isArray(blob.chunks) ? blob.chunks : []).length === 0
@@ -2131,12 +2245,20 @@ async function loadChunksFromSingleFileSnapshot_ACU(
     return chunks;
 }
 
+/**
+ * T13：P4 内容寻址 pack 读取分支。
+ * snapshot 不再内联 chunks，chunk 由 manifest.contentAddressed.packRefs 提供的 pack 恢复。
+ * 逐 pack 校验（schema/version/packScope/packKey/checksum/embeddingModel/dimension）后
+ * 按 manifest.snapshot.activeChunkIds 复原 sequence 与 rowOrder。
+ * 任意一项校验失败即整体抛错，绝不返回部分结果（计划 §T13.4）。
+ */
 async function loadChunksFromContentPackRefs_ACU(
     manifest: ChatSummaryVectorIndexManifest_ACU,
     blob: VectorIndexSingleSnapshotBlob_ACU,
     packRefs: SummaryVectorIndexPackRef_ACU[],
     options: LoadSummaryVectorIndexChunksOptions_ACU = {},
 ): Promise<ChatSummaryVectorIndexChunk_ACU[]> {
+    // 缺 activeChunkIds 时直接 incompatible：静默猜序会改变召回顺序，属于难以察觉的正确性事故。
     const activeChunkIds = Array.isArray(manifest.snapshot?.activeChunkIds) ? manifest.snapshot.activeChunkIds : [];
     if (activeChunkIds.length === 0) {
         throw new Error('交火向量内容寻址 pack 快照缺少 snapshot.activeChunkIds，协议不兼容，拒绝猜测 chunk 顺序。');
@@ -2213,6 +2335,7 @@ async function loadChunksFromContentPackRefs_ACU(
         }
     }
 
+    // 组装校验：activeChunkIds 每项恰好命中一次；不接受之外的 chunk；rowKey 必须存在于 blob.rows。
     const byChunkId = new Map<string, ChatSummaryVectorIndexChunk_ACU>();
     for (const { chunk } of collected) {
         const chunkId = String(chunk.chunkId || '');
@@ -2246,6 +2369,7 @@ async function loadChunksFromContentPackRefs_ACU(
             throw new Error(`交火向量内容寻址 pack 缺少 activeChunkIds 中的 chunk: ${chunkId}`);
         }
     }
+    // 按 activeChunkIds 顺序输出，保证召回顺序稳定。
     return activeChunkIds.map((chunkId) => byChunkId.get(chunkId)!);
 }
 
@@ -2269,6 +2393,8 @@ export async function loadSummaryVectorIndexChunksFromManifest_ACU(
     manifest = normalizeSummaryVectorIndexManifestForRead_ACU(manifest);
     if (!manifest) return [];
     if (isSingleFileSnapshotManifest_ACU(manifest)) {
+        // V2 immutable snapshot 的 authority 是外置 blob：存储内容逐字节不可变，
+        // 外部文件本身就是权威，热缓存查询与回填只会产生无效 IDB 扫描与虚假日志。
         const immutableV2 = isImmutableV2SnapshotManifest_ACU(manifest);
         if (!immutableV2 && options.preferExternalFiles !== true) {
             const cachedChunks = await getSummaryVectorHotCacheChunks_ACU({ manifest });
@@ -2331,6 +2457,7 @@ export async function deleteSummaryVectorIndexExternal_ACU(manifest: ChatSummary
     const retainedPaths = new Set<string>();
     await cleanupManifestFilesExcept_ACU(manifest, retainedPaths);
     if (manifest.indexId) {
+        // helper 以返回值报失败（不抛错）；此处为尽力清理，失败仅记录。
         if ((await deleteVectorIndexCacheByIndex_ACU(manifest.indexId)) !== true) {
             logWarn_ACU(`[交火向量索引] 临时缓存清理失败：indexId=${manifest.indexId}，残留将在后续读取时自愈。`);
         }
@@ -2351,6 +2478,8 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
     const repairableRowKeys = new Set<string>();
     const seenLegacyManifestIndexes = new Set<string>();
 
+    // 同一路径若被多个不同 scope/index/chunk 身份引用，不能把它当作普通可达文件。
+    // 这通常意味着 legacy 覆盖遗留或被污染 pointer；只报告并隔离，绝不自动 repoint。
     const reachableFilesByPath = new Map<string, SummaryVectorIndexReachableFile_ACU[]>();
     reachability.reachableFiles.forEach((file) => {
         const files = reachableFilesByPath.get(file.path) || [];
@@ -2384,6 +2513,8 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
     });
 
     for (const file of reachability.reachableFiles) {
+        // pending 发布窗口内的对象还没有 durable pointer / expectedIdentity，
+        // 不能按已发布对象做 identity 校验，否则会把 in-flight pack 误报成 mismatch。
         if (!file.expectedIdentity && !file.manifest && file.messageIndex === -1) {
             continue;
         }
@@ -2456,6 +2587,8 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
             }
         }
         if (file.role === 'vector_pack') {
+            // T15：P4 内容寻址 pack（content_addressed_vector_pack）与 legacy pack 分流。
+            // 新 pack 无 indexId、vector 是 f32b64 字符串，legacy 校验会逐个误报 identity_mismatch。
             const rawPack = loaded.data as any;
             if (rawPack?.schema === SUMMARY_VECTOR_INDEX_CONTENT_PACK_SCHEMA_ACU) {
                 const pack = rawPack as SummaryVectorIndexContentPackBlob_ACU;
@@ -2492,6 +2625,7 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                         message: '内容寻址 pack 身份与 manifest 引用不一致，或包内缺少有效向量',
                     });
                 }
+                // 缺块 / 重复 / 多余 chunk 检查：activeChunkIds 每项必须恰好命中一次。
                 const chunkIdsInPack = new Set(packChunks.map((chunk) => String(chunk.chunkId || '')));
                 if (activeChunkIds.length > 0) {
                     const chunkIdCount = new Map<string, number>();
@@ -2550,6 +2684,7 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                         }
                     }
                 }
+                // 注释（计划 §T15）：新协议 chunkRefs 为空，chunkRefsForPack 循环自然跳过。
                 if (file.checksum) {
                     const actualChecksum = await sha256Text_ACU(JSON.stringify(pack));
                     if (actualChecksum !== file.checksum) {
@@ -2808,6 +2943,7 @@ async function tryReadV2MirrorDisplayStats_ACU(): Promise<{
             chat,
             isolationKey,
             sourceTableKey,
+            // 状态展示如实反映盘上文件，不走内存缓存
             loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref, { fresh: true }),
         });
         if (head.status !== 'ok' || !head.checkpoint) return null;
@@ -2838,6 +2974,11 @@ export async function getSummaryVectorIndexStats_ACU(manifest: ChatSummaryVector
             isolationKey: manifest.isolationKey,
             sourceTableKey: manifest.sourceTableKey,
         })
+    // manifest 为 null 时按**当前 scope** 统计：list 在无 scope 时匹配全部记录，
+    // 别的 scope 的残留失败任务会被算成当前索引的失败（这正是用户看到的"启动就有 1 失败"）。
+    // 当前 scope 解析不出来时**整段跳过 flush 统计**（全 0）：不能传空串兜底——
+    // list 会把空 isolationKey 归一成 'default'，于是变成"匹配所有 default 隔离的记录"
+    // （任意聊天、任意纪要表），等于又退回全库口径，用户的原始症状照旧出现。
         : await (async () => {
             const currentScope = resolveCurrentSummaryVectorScopeParts_ACU();
             return currentScope

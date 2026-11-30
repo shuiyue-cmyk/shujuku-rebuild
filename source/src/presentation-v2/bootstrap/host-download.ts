@@ -1,3 +1,8 @@
+/**
+ * 新版界面共用的下载入口。
+ * 下载节点挂到宿主文档，确保嵌入环境能启动下载。
+ * 延迟释放对象地址，避免 WebView2 等内核取消刚开始的下载。
+ */
 import { getAcuHostDocument } from './host-document';
 
 export const DOWNLOAD_REVOKE_DELAY_MS_ACU = 1000;

@@ -1,8 +1,13 @@
-// @vitest-environment jsdom
+/**
+ * usePlotTaskEditing — D23.3 抽屉内任务列表 + 当前任务编辑器
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 async function setup() {
   vi.resetModules();
+  // shared/defaults-json.js + plot-state 是真实模块，不 mock。
   const [{ usePlotTaskEditing }] = await Promise.all([
     import('../../../src/presentation-v2/composables/usePlotTaskEditing'),
   ]);
@@ -74,6 +79,7 @@ describe('usePlotTaskEditing', () => {
     expect(e.currentTask.value!.promptGroup[0].content).toBe('hello world');
     expect(e.currentTask.value!.promptGroup[0].role).toBe('SYSTEM');
 
+    // mainSlot 唯一性：把第 0 段标 A，再把第 1 段标 A，第 0 段会被清空
     e.updateSegment(0, { mainSlot: 'A' });
     expect(e.currentTask.value!.promptGroup[0].mainSlot).toBe('A');
     e.updateSegment(1, { mainSlot: 'A' });

@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * useFormFillInjectionTarget — 写入目标世界书切换迁移
+ *
+ * @vitest-environment jsdom
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 function createWorldbookConfig(target = 'character') {

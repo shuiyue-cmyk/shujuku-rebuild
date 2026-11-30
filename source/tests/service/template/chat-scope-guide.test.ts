@@ -1,3 +1,7 @@
+/**
+ * tests/service/template/chat-scope-guide.test.ts
+ * SheetGuide 数据操作 单元测试（D 组）
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const {
@@ -19,6 +23,7 @@ const {
   mockEnsureGlobalInjectionConfigDefaults,
   mockSaveCurrentProfileTemplate,
   mockSetTableTemplate,
+  // chat-scope-template mocks
   mockNormalizeTemplateScopeMode,
   mockNormalizeTemplateScopeIsolationKey,
   mockSanitizeTemplateSnapshotForChat,
@@ -30,6 +35,7 @@ const {
     mockNormalizeChatTemplateScopeState,
     mockSetChatScopedConfigContainer,
     mockSetChatSheetGuideContainer,
+    // chat-scope-sheet mocks
     mockGetSortedSheetKeys,
 } = vi.hoisted(() => ({
   mockSettings: { dataIsolationEnabled: false, dataIsolationCode: '' } as any,
@@ -91,6 +97,7 @@ const {
   }),
 }));
 
+// ═══ Mocks ═══
 
 vi.mock('../../../src/shared/defaults-json.js', () => ({
   DEFAULT_TABLE_TEMPLATE_ACU: '{}',
@@ -189,6 +196,7 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
   isLegacyMatchForIsolation_ACU: vi.fn(() => false),
 }));
 
+// mock chat-scope-template（guide 的循环依赖）
 vi.mock('../../../src/service/template/chat-scope/chat-scope-template', () => ({
   normalizeTemplateScopeMode_ACU: mockNormalizeTemplateScopeMode,
   normalizeTemplateScopeIsolationKey_ACU: mockNormalizeTemplateScopeIsolationKey,
@@ -201,6 +209,7 @@ vi.mock('../../../src/service/template/chat-scope/chat-scope-template', () => ({
   normalizeChatTemplateScopeState_ACU: mockNormalizeChatTemplateScopeState,
 }));
 
+// mock chat-scope-sheet
 vi.mock('../../../src/service/template/chat-scope/chat-scope-sheet', () => ({
   getSortedSheetKeys_ACU: mockGetSortedSheetKeys,
 }));
@@ -235,9 +244,11 @@ beforeEach(() => {
   mockBuildChatTemplateScopeStateFromCurrent.mockReturnValue(null);
   mockSanitizeTemplateSnapshotForChat.mockReturnValue(null);
   mockGetGlobalTemplateSnapshotForCurrentProfile.mockReturnValue(null);
+  // 重置 mockCurrentJsonTableData 为空对象
   Object.keys(mockCurrentJsonTableData).forEach(k => delete mockCurrentJsonTableData[k]);
 });
 
+// ═══ materializeDataFromSheetGuide_ACU ═══
 describe('materializeDataFromSheetGuide_ACU', () => {
 
   it('有效 guide 物化表头 + seedRows', () => {
@@ -254,6 +265,7 @@ describe('materializeDataFromSheetGuide_ACU', () => {
     };
     const result = materializeDataFromSheetGuide_ACU(guide, { includeSeedRows: true });
     expect(result.sheet_0).toBeDefined();
+    // content 应包含表头 + seedRows
     expect(result.sheet_0.content).toEqual([['row_id', '物品名'], ['1', '铁剑'], ['2', '盾牌']]);
   });
 
@@ -271,6 +283,7 @@ describe('materializeDataFromSheetGuide_ACU', () => {
   });
 });
 
+// ═══ clearChatSheetGuideDataForIsolationKey_ACU ═══
 describe('clearChatSheetGuideDataForIsolationKey_ACU', () => {
 
   it('有容器且有对应 tag 时删除并返回 true', () => {
@@ -284,6 +297,7 @@ describe('clearChatSheetGuideDataForIsolationKey_ACU', () => {
   });
 });
 
+// ═══ getChatSheetGuideDataForIsolationKey_ACU ═══
 describe('getChatSheetGuideDataForIsolationKey_ACU', () => {
 
   it('读取历史 guide 时将“行号”首列表头和旧 _seedRows 无损规范为 row_id', () => {
@@ -306,11 +320,16 @@ describe('getChatSheetGuideDataForIsolationKey_ACU', () => {
 
   it('无 scoped state 时回退到全局快照', () => {
     mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
+    // migrateLegacy 也返回 null
     mockGetGlobalTemplateSnapshotForCurrentProfile.mockReturnValue({
       templateStr: '{}',
       templateObj: { sheet_0: { name: '表', content: [['row_id']] } },
     });
+    // buildChatSheetGuideDataFromTemplateObj_ACU 是真实函数，会被调用
+    // 但由于 TABLE_TEMPLATE_ACU 是 '{}'，sanitizeTemplateSnapshotForChat 返回 null
+    // 最终会走到 globalSnapshot 分支
     const result = getChatSheetGuideDataForIsolationKey_ACU('');
+    // 验证函数不抛错
     expect(mockGetCurrentChatTemplateScopeState).toHaveBeenCalled();
   });
 
@@ -360,6 +379,7 @@ describe('getChatSheetGuideDataForIsolationKey_ACU', () => {
   });
 });
 
+// ═══ setChatSheetGuideDataForIsolationKey_ACU ═══
 describe('setChatSheetGuideDataForIsolationKey_ACU', () => {
 
   it('setter 接收可收敛的超宽 Guide 时保存规范化结果', () => {
@@ -429,6 +449,7 @@ describe('setChatSheetGuideDataForIsolationKey_ACU', () => {
   });
 });
 
+// ═══ getEffectiveSeedRowsForSheet_ACU ═══
 describe('getEffectiveSeedRowsForSheet_ACU', () => {
   beforeEach(() => {
     mockGetChatArray.mockReturnValue([{ is_user: true, mes: '第一条用户消息' }]);
@@ -494,6 +515,7 @@ describe('getEffectiveSeedRowsForSheet_ACU', () => {
   });
 });
 
+// ═══ attachSeedRowsToCurrentDataFromGuide_ACU ═══
 describe('attachSeedRowsToCurrentDataFromGuide_ACU', () => {
 
   it('已有种子行不覆盖', () => {
@@ -517,6 +539,7 @@ describe('attachSeedRowsToCurrentDataFromGuide_ACU', () => {
   });
 });
 
+// ═══ buildChatSheetGuideDataFromData_ACU ═══
 describe('buildChatSheetGuideDataFromData_ACU', () => {
 
   it('有效数据构建 guide（只保留表头）', () => {
@@ -535,6 +558,7 @@ describe('buildChatSheetGuideDataFromData_ACU', () => {
     expect(result).not.toBeNull();
     expect(result.sheet_0).toBeDefined();
     expect(result.sheet_0.name).toBe('物品表');
+    // guide 只保留表头
     expect(result.sheet_0.content).toEqual([['row_id', '物品名']]);
   });
 
@@ -562,6 +586,7 @@ describe('buildChatSheetGuideDataFromData_ACU', () => {
   });
 });
 
+// ═══ buildChatSheetGuideDataFromTemplateObj_ACU ═══
 describe('buildChatSheetGuideDataFromTemplateObj_ACU', () => {
 
   it('有多行 content 时提取 seedRows', () => {
@@ -576,6 +601,7 @@ describe('buildChatSheetGuideDataFromTemplateObj_ACU', () => {
     const result = buildChatSheetGuideDataFromTemplateObj_ACU(templateObj, { stripSeedRows: true });
     expect(result).not.toBeNull();
     expect(result.sheet_0._seedRows).toEqual([['1', '铁剑'], ['2', '盾牌']]);
+    // stripSeedRows=true 时 content 只保留表头
     expect(result.sheet_0.content).toEqual([['row_id', '物品名']]);
   });
 
@@ -589,11 +615,14 @@ describe('buildChatSheetGuideDataFromTemplateObj_ACU', () => {
     };
     const result = buildChatSheetGuideDataFromTemplateObj_ACU(templateObj, { stripSeedRows: false });
     expect(result).not.toBeNull();
+    // seedRows 仍然被提取
     expect(result.sheet_0._seedRows).toEqual([['1', '数据']]);
+    // 但 content 保留完整（因为 stripSeedRows=false）
     expect(result.sheet_0.content.length).toBeGreaterThanOrEqual(1);
   });
 });
 
+// ═══ ensureChatSheetGuideSeeded_ACU ═══
 describe('ensureChatSheetGuideSeeded_ACU', () => {
   it('已有 guide 且 force=false 时返回现有数据', async () => {
     mockGetCurrentChatTemplateScopeState.mockReturnValue({
@@ -611,6 +640,7 @@ describe('ensureChatSheetGuideSeeded_ACU', () => {
     mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
     mockGetChatArray.mockReturnValue([]);
     const result = await ensureChatSheetGuideSeeded_ACU();
+    // 空数组 → 返回 existing 或 null
     expect(result).toBeNull();
   });
 });

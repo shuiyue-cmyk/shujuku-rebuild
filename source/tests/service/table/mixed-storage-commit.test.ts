@@ -134,10 +134,12 @@ describe('mixed-storage-commit', () => {
     const result = await commitMixedStorageDecision_ACU({ decision, action: 'commit_merge_candidate', isolationConfig: { enabled: false, code: '' } });
 
     expect(result.status).toBe('committed');
+    // 新 migration 根在 #2；旧 anchor（#1）的 full checkpoint 必须已降级，否则形成多根
     const fullCheckpointIndices = chatRef.value
       .map((message: any, index: number) => message?.TavernDB_ACU_IsolatedData?.['']?.storageFrame?.checkpoint?.kind === 'full' ? index : -1)
       .filter((index: number) => index !== -1);
     expect(fullCheckpointIndices).toEqual([2]);
+    // 降级无损：旧 checkpoint.data 保留为 seq ≤ 0 的 data_replace fallback entry
     const downgradedFrame = chatRef.value[1].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(downgradedFrame.checkpoint).toBeUndefined();
     expect(downgradedFrame.logEntries).toHaveLength(1);
@@ -152,6 +154,7 @@ describe('mixed-storage-commit', () => {
     const legacy = { sheet_0: sheet([['1', '药水'], ['2', '卷轴']]) } as any;
     const v2Data = { sheet_0: sheet([['1', '药水']]) } as any;
     chatRef.value = buildChat(legacy, v2Data, false, true);
+    // 旧 anchor 是用户显式导入的权威快照（checkpoint.reason === 'import'）。
     chatRef.value[1].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.reason = 'import';
     const decision = await decisionFor(chatRef.value, legacy);
 
@@ -161,6 +164,8 @@ describe('mixed-storage-commit', () => {
     const downgradedFrame = chatRef.value[1].TavernDB_ACU_IsolatedData[''].storageFrame;
     expect(downgradedFrame.checkpoint).toBeUndefined();
     const fallbackEntry = downgradedFrame.logEntries[0];
+    // 降级不得洗掉导入标记：op.reason 与 entry.source 都必须保持 import，
+    // 否则 update-orchestrator 的 importOverlap 守卫看不到，破坏性重填会覆盖导入。
     expect(fallbackEntry.source).toBe('import');
     expect(fallbackEntry.operations).toEqual([
       { kind: 'data_replace', data: v2Data, reason: 'import' },
@@ -181,6 +186,7 @@ describe('mixed-storage-commit', () => {
     expect(chatRef.value).toEqual(before);
   });
 
+  // 只替换表格字段，消息对象身份不变（删楼保管库等按对象引用判定楼层）；失败回滚还原原字段引用。
   it('R2B-08：提交成功与保存失败回滚都保持消息对象身份', async () => {
     const legacy = { sheet_0: sheet([['1', '药水'], ['2', '卷轴']]) } as any;
     chatRef.value = buildChat(legacy, { sheet_0: sheet([['1', '药水']]) }, false, true);

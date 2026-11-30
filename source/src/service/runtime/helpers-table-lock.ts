@@ -1,3 +1,16 @@
+/**
+ * service/runtime/helpers-table-lock.ts — 表格锁定与索引
+ * 从 helpers-remaining.ts 拆出
+ *
+ * 锁存储 v2（身份键）：
+ * - 旧格式（legacy）以位置索引存储 { rows:number[], cols:number[], cells:'r:c'[] }，
+ *   插行/删行后索引错位，锁会漂移到错误的行列。
+ * - v2 以稳定身份存储 { v:2, rowIds:string[], colNames:string[], cells:[rowId,colName][] }：
+ *   行锁定挂 row_id、列锁定挂表头显示名、单元格锁定挂 [row_id, 列名] 元组。
+ * - 对外 index 契约全部保留（解析器/编辑器/开放 API 仍用行列下标交互），
+ *   本模块在读写边界用表内容（content）做 index↔identity 双向解析；
+ *   读到 legacy 桶且有内容上下文时惰性迁移为 v2 并持久化。
+ */
 import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from './state-manager';
 import { saveSettings_ACU } from '../settings/settings-service';
 import { isSummaryOrOutlineTable_ACU, logWarn_ACU } from '../../shared/utils';
@@ -31,6 +44,7 @@ export interface TableLockIdentities_ACU {
       }
   }
 
+  /** 单元格锁的内部集合键。\u0000 不会出现在 row_id 或表头名中。 */
   export function makeCellLockKey_ACU(rowId: string, colName: string): string {
       return `${rowId}\u0000${colName}`;
   }
@@ -47,12 +61,14 @@ export interface TableLockIdentities_ACU {
       return bucket.rowIds.length === 0 && bucket.colNames.length === 0 && bucket.cells.length === 0;
   }
 
+  /** 解析锁定操作的内容上下文：显式传入优先，否则用当前运行时表格。 */
   function resolveLockContent_ACU(sheetKey: string, content?: any[][] | null): any[][] | null {
       const resolved = Array.isArray(content) ? content : (currentJsonTableData_ACU as any)?.[sheetKey]?.content;
       if (!Array.isArray(resolved) || !Array.isArray(resolved[0])) return null;
       return resolved as any[][];
   }
 
+  /** 数据行下标（0 基，content[rowIndex+1]）→ row_id。 */
   function rowIdAtIndex_ACU(content: any[][], rowIndex: number): string | null {
       const row = content[rowIndex + 1];
       if (!Array.isArray(row)) return null;
@@ -60,6 +76,7 @@ export interface TableLockIdentities_ACU {
       return rowId || null;
   }
 
+  /** 数据列下标（0 基，不含 row_id 列）→ 表头显示名。 */
   function colNameAtIndex_ACU(content: any[][], colIndex: number): string | null {
       const header = content[0]?.[colIndex + 1];
       if (header === undefined || header === null) return null;
@@ -83,6 +100,7 @@ export interface TableLockIdentities_ACU {
       return -1;
   }
 
+  /** legacy 位置索引桶 → v2 身份桶。越界/无 row_id 的项丢弃（本就指向不存在的目标）。 */
   function migrateLegacyBucket_ACU(bucket: any, content: any[][]): TableLockBucketV2_ACU {
       const next = emptyV2Bucket_ACU();
       const rowIdSeen = new Set<string>();
@@ -133,6 +151,10 @@ export interface TableLockIdentities_ACU {
       if (save) saveSettings_ACU();
   }
 
+  /**
+   * 读取 sheet 的 v2 身份桶。
+   * legacy 桶在内容上下文可用时惰性迁移并持久化；不可用时返回 null（调用方回退 legacy 语义）。
+   */
   function readIdentityBucket_ACU(sheetKey: string, content?: any[][] | null): TableLockBucketV2_ACU | null {
       const scopeKey = getTableLockScopeKey_ACU();
       const stored = settings_ACU?.tableUpdateLocks?.[scopeKey]?.[sheetKey];
@@ -156,14 +178,20 @@ export interface TableLockIdentities_ACU {
       return migrated;
   }
 
+  /**
+   * 当前聊天 + 隔离键下是否存有任何锁（不解析身份，只做廉价判空）。
+   * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照；宁可多报：有桶就算有锁。
+   */
   export function hasAnyTableLocksInCurrentScope_ACU(): boolean {
       const scoped = settings_ACU?.tableUpdateLocks?.[getTableLockScopeKey_ACU()];
       return !!scoped && typeof scoped === 'object' && Object.keys(scoped).length > 0;
   }
 
+  /** 身份锁查询：SQL 差异回滚、CRUD 查锁与提示词注入的统一入口。 */
   export function getTableLockIdentitiesForSheet_ACU(sheetKey: string, content?: any[][] | null): TableLockIdentities_ACU {
       const bucket = readIdentityBucket_ACU(sheetKey, content);
       if (!bucket) {
+          // legacy 桶且无内容上下文：无法解析身份，按无锁处理（旧行为在此场景同样无法正确定位）。
           return { rowIds: new Set(), colNames: new Set(), cellPairs: [], hasAny: false };
       }
       return {
@@ -174,11 +202,16 @@ export interface TableLockIdentities_ACU {
       };
   }
 
+  /**
+   * index 视图（对外契约不变）：身份锁按给定内容解析回行列下标。
+   * 身份指向的行/列在当前内容中不存在时不出现在视图里（数据不在场即无格可锁）。
+   */
   export function getTableLocksForSheet_ACU(sheetKey: string, content?: any[][] | null) {
       const scopeKey = getTableLockScopeKey_ACU();
       const stored = settings_ACU?.tableUpdateLocks?.[scopeKey]?.[sheetKey];
       const resolvedContent = resolveLockContent_ACU(sheetKey, content);
       if (stored && !isV2Bucket_ACU(stored) && !resolvedContent) {
+          // legacy 桶且无内容上下文：按旧格式原样返回，保持完整向后兼容。
           return {
               rows: new Set(Array.isArray(stored.rows) ? stored.rows : []),
               cols: new Set(Array.isArray(stored.cols) ? stored.cols : []),
@@ -207,10 +240,12 @@ export interface TableLockIdentities_ACU {
       return { rows, cols, cells };
   }
 
+  /** index 锁状态写入（对外契约不变）：经内容解析为身份后落 v2。 */
   export function saveTableLocksForSheet_ACU(sheetKey: string, lockState: any, content?: any[][] | null) {
       if (!sheetKey) return;
       const resolvedContent = resolveLockContent_ACU(sheetKey, content);
       if (!resolvedContent) {
+          // 无内容上下文无法解析身份：按旧格式存储，等待下次可解析时机迁移。
           ensureTableLockStore_ACU();
           const scopeKey = getTableLockScopeKey_ACU();
           if (!settings_ACU.tableUpdateLocks[scopeKey]) settings_ACU.tableUpdateLocks[scopeKey] = {};
@@ -341,7 +376,7 @@ export interface TableLockIdentities_ACU {
       const scopeKey = getTableLockScopeKey_ACU();
       const bucket = settings_ACU?.specialIndexLocks?.[scopeKey] || {};
       if (typeof bucket[sheetKey] === 'boolean') return bucket[sheetKey];
-      return true;
+      return true; // 默认锁定
   }
 
   export function setSpecialIndexLockEnabled_ACU(sheetKey: string, enabled: boolean) {

@@ -1,7 +1,12 @@
+/**
+ * tests/service/table/table-delta.test.ts
+ * 表格增量纯函数单元测试
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Sheet_ACU } from '../../../src/shared/models/table-data';
 import type { TableIncrementalUpdate_ACU, IsolationTagData_ACU } from '../../../src/data/models/chat-message-data';
 
+// mock 日志函数避免副作用
 vi.mock('../../../src/shared/utils', () => ({
     logDebug_ACU: vi.fn(),
     logWarn_ACU: vi.fn(),
@@ -17,6 +22,7 @@ import {
     BuildDeltaResult_ACU,
 } from '../../../src/service/table/table-delta';
 
+// ── 测试辅助 ──
 
 function makeSheet(overrides: Partial<Sheet_ACU> = {}): Sheet_ACU {
     return {

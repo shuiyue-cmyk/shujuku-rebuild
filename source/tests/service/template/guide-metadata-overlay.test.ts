@@ -1,3 +1,7 @@
+/**
+ * tests/service/template/guide-metadata-overlay.test.ts
+ * applyGuideMetadataToSheet_ACU / isSameSheetHeader_ACU 纯函数单测
+ */
 import { describe, it, expect } from 'vitest';
 import { applyGuideMetadataToSheet_ACU, isSameSheetHeader_ACU } from '../../../src/service/template/guide-metadata-overlay';
 
@@ -31,10 +35,10 @@ describe('applyGuideMetadataToSheet_ACU', () => {
     expect(target.name).toBe('新名');
     expect(target.updateConfig).toEqual({ uiSentinel: -1 });
     expect(target.exportConfig).toEqual({ enabled: true });
-    expect(target.orderNo).toBe(2);
-    expect(target.content).toEqual([['row_id', '列']]);
-    expect(target.seedRows).toEqual([['1', '旧种子']]);
-    expect(target.uid).toBe('sheet_x');
+    expect(target.orderNo).toBe(2); // Math.trunc
+    expect(target.content).toEqual([['row_id', '列']]); // 不触碰 content
+    expect(target.seedRows).toEqual([['1', '旧种子']]); // 不触碰 seedRows
+    expect(target.uid).toBe('sheet_x'); // 不触碰 uid
   });
 
   it('sourceData 排除 ddl：inheritDdl=false 时保留 target ddl，其余字段以 guide 为准', () => {
@@ -45,6 +49,7 @@ describe('applyGuideMetadataToSheet_ACU', () => {
       sourceData: { ddl: 'create table t (row_id text, a text, b int);', note: '新说明' },
     };
     applyGuideMetadataToSheet_ACU(target, guide, { inheritDdl: false });
+    // ddl 保留 target（checkpoint 权威），note 以 guide 为准，weight 保留 target 额外字段
     expect(target.sourceData.ddl).toContain('a text);');
     expect(target.sourceData.note).toBe('新说明');
     expect(target.sourceData.weight).toBe(1);

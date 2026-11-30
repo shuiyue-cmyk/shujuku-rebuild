@@ -1,3 +1,10 @@
+/**
+ * tests/service/loop/loop-evaluator.test.ts
+ * 循环标签校验 单元测试
+ *
+ * 注：本模块的 evaluateLoopGenerationResult_ACU 已在 v9.5.7 随死代码清理移除
+ * （仅被已删除的 loop-controller.ts 引用），故此处只覆盖存活的 validateLoopTags_ACU。
+ */
 import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('../../../src/shared/utils', () => ({

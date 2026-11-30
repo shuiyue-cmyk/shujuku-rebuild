@@ -1,3 +1,6 @@
+/**
+ * 自定义 API 发送方式：经酒馆转接发送（默认）与数据库直接发送。
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { mockSettings, mockGetHeaders } = vi.hoisted(() => ({

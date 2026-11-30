@@ -1,3 +1,7 @@
+/**
+ * service/template/chat-scope/chat-scope-guide.ts
+ * Sheet Guide 数据操作（D 组）
+ */
 import {
   getCurrentTemplatePresetName_ACU,
   normalizeTemplatePresetSelectionValue_ACU
@@ -60,6 +64,7 @@ import {
 import {
   normalizeSheetGuideRowIds_ACU
 } from './sheet-guide-row-id-normalizer';
+// 循环 import — 运行时安全
 import {
   normalizeTemplateScopeMode_ACU,
   normalizeTemplateScopeIsolationKey_ACU,
@@ -101,6 +106,8 @@ function assignMissingStableRowIds_ACU(rows: any[][]) {
 
 function normalizeGuideRowIdentitiesForUse_ACU(guideData: Record<string, any> | null) {
     if (!guideData) return null;
+    // 必须先审计原始 guide。若先经过 normalizeGuideData_ACU，缺失 content
+    // 会被伪造为 [null]，从而把损坏结构误判成可安全插入 row_id 的空表。
     const result = normalizeSheetGuideRowIds_ACU(guideData);
     if (result.blockers.length > 0) {
         throw new Error(`Sheet Guide row_id 结构无效：${result.blockers.join('；')}`);
@@ -166,11 +173,13 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           const s = normalized[k];
           const headerRow = Array.isArray(s?.content?.[0]) ? JSON.parse(JSON.stringify(s.content[0])) : ["row_id"];
           const next = JSON.parse(JSON.stringify(s));
+          // content: header + (可选) seedRows
           const seedRows = includeSeedRows && Array.isArray(s?.[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU])
               ? ensureStableRowIdsForSeedRows_ACU(s[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU])
               : [];
           next.content = [headerRow, ...seedRows];
           if (Array.isArray(next[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU])) next[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU] = ensureStableRowIdsForSeedRows_ACU(next[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU]);
+          // 保留 seedRows 字段本身（便于后续再次写回/二次处理），但不会影响表格使用者（他们只看 content）
           out[k] = next;
       });
       return out;
@@ -379,6 +388,16 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       return true;
   }
 
+  // 读写容器不对称是有意的，不要"修复"成让 getter 直接读 guide 容器：
+  // setter 把数据写进 guide 容器（container.tags[key]），只有 shouldSyncTemplateScope
+  // 为真时才同步 template scope；而本 getter 读的是 template scope 的 guideData，
+  // inherit_global 下 getCurrentChatTemplateScopeState_ACU 返回 null
+  // （chat-scope-template.ts:423-425），因此会一路回退到全局模板快照。
+  //
+  // 结构真相不依赖这条读回路径：填表基底优先取 V2 checkpoint 回放，
+  // guide 仅在无 checkpoint 时充当结构源（buildBatchMergeBase_ACU 的分支顺序，
+  // update-orchestrator.ts:747-804）。让 getter 读 guide 容器会使未显式覆盖模板的
+  // 聊天被隐式写入悄悄改变视图，反而破坏"跟随全局模板"的语义。
   export function getChatSheetGuideDataForIsolationKey_ACU(isolationKey: string) {
       const chat = getChatArray_ACU();
       const normalizedKey = String(isolationKey ?? '');
@@ -487,6 +506,13 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       return true;
   }
 
+  // =========================
+  // [新增] seedRows 解析/兜底：用于 $0 注入与"无数据初始化"场景
+  // 目标：
+  // - 新对话首次填表时，即使 currentJsonTableData_ACU 仅有表结构，也能从"内部指导表/模板"取到 seedRows
+  // - 支持隔离标签切换或初始化早期 chat 尚未加载导致的"指导表未命中"情况
+  // 注意：这里只把 seedRows 挂在表对象字段上，不会写入 content（不把模板基础数据当作真实聊天数据）
+  // =========================
   let _seedRowsTemplateCacheStr_ACU: string | null = null;
   let _seedRowsTemplateCacheObj_ACU: Record<string, any> | null = null;
 
@@ -521,6 +547,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           const templateObj = getTemplateObjForSeedRows_ACU();
           if (!templateObj) return existing || null;
 
+          // 用模板构建指导表（content 保留表头；seedRows 写入字段）
           const guideData = buildChatSheetGuideDataFromTemplateObj_ACU(templateObj, { stripSeedRows: true });
           if (!guideData) return existing || null;
 
@@ -625,6 +652,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       }
   }
 
+  // [新增] 用"当前数据"构建空白指导表：只保留表头行 + 参数（顺序由 getSortedSheetKeys_ACU 的旧逻辑决定，避免递归）
   export function buildChatSheetGuideDataFromData_ACU(dataObj: Record<string, any> | null, { preserveSeedRowsFromGuideData = null as Record<string, any> | null, seedRowsFromTemplateObj = null as Record<string, any> | null, orderedKeys = null as string[] | null } = {}) {
       if (!dataObj || typeof dataObj !== 'object') return null;
       const keys = Array.isArray(orderedKeys) && orderedKeys.length
@@ -650,10 +678,12 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
                   s.name || k
               ),
           };
+          // 需求4：结构/表名/参数变更时，仅更新指导表元信息，不修改"基础数据(seedRows)"
           const preserved = preserveSeedRowsFromGuideData?.[k]?.[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU];
           if (Array.isArray(preserved)) {
               blank[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU] = ensureStableRowIdsForSeedRows_ACU(preserved);
           } else {
+              // 需求1：首次生成指导表时，把模板预置数据写入 seedRows（仅在未能从既有指导表继承时）
               const tplRows = seedRowsFromTemplateObj?.[k]?.content;
               if (Array.isArray(tplRows) && tplRows.length > 1) {
                   blank[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU] = ensureStableRowIdsForSeedRows_ACU(tplRows.slice(1));
@@ -665,10 +695,12 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       return normalizeGuideData_ACU(out);
   }
 
+  // [新增] 用"模板对象"构建空白指导表：只保留表头行 + 参数（模板已有顺序编号）
   export function buildChatSheetGuideDataFromTemplateObj_ACU(templateObj: Record<string, any> | null, { stripSeedRows = true } = {}) {
       if (!templateObj || typeof templateObj !== 'object') return null;
       const keys = Object.keys(templateObj).filter(k => k.startsWith('sheet_'));
       if (keys.length === 0) return null;
+      // 确保模板编号稳定（缺失则补齐）
       try { ensureSheetOrderNumbers_ACU(templateObj, { baseOrderKeys: keys, forceRebuild: false }); } catch (e) { logWarn_ACU('[Guide] ensureSheetOrderNumbers 失败:', e); }
       const sorted = keys.sort((a, b) => {
           const ao = Number.isFinite(templateObj?.[a]?.[TABLE_ORDER_FIELD_ACU]) ? Math.trunc(templateObj[a][TABLE_ORDER_FIELD_ACU]) : Infinity;
@@ -686,6 +718,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
           base.uid = base.uid || k;
           base.name = base.name || k;
           if (!Array.isArray(base.content) || base.content.length === 0) base.content = [["row_id"]];
+          // v2: 保存模板预置数据为 seedRows，但指导表本体 content 仍只保留表头
           if (Array.isArray(base.content) && base.content.length > 1) {
               base[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU] = ensureStableRowIdsForSeedRows_ACU(base.content.slice(1));
           }
@@ -695,3 +728,7 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       });
       return normalizeGuideData_ACU(out);
   }
+
+  // [表格顺序新机制] 获取表格 keys：
+  // - 若当前聊天已存在"空白指导表"：优先按指导表的 orderNo 顺序（可过滤不在指导表里的表）
+  // - 否则：按"编号(orderNo)从小到大"排序；缺编号则回退到模板编号/模板顺序

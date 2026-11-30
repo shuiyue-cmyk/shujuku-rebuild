@@ -1,3 +1,7 @@
+/**
+ * tests/service/decision-recall/decision-recall-worldbook.test.ts
+ * 决策召回附加的世界书条目：按角色卡保存、默认正文接收，条目取舍走填表同一条管线。
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({
@@ -32,6 +36,7 @@ describe('getCurrentDecisionRecallWorldbookConfig_ACU', () => {
     const cfg = getCurrentDecisionRecallWorldbookConfig_ACU();
     expect(cfg).toEqual({ source: 'active', manualSelection: [], enabledEntries: {} });
     expect(m.charSettings.decisionRecallWorldbookConfig).toBe(cfg);
+    // 页面原地改配置再保存：两次读到的是同一个对象
     expect(getCurrentDecisionRecallWorldbookConfig_ACU()).toBe(cfg);
   });
 

@@ -1,3 +1,7 @@
+/**
+ * 剧情推进的消息标记按消息对象暂存在内存，换载聊天后自然失效。
+ * 写入时清理旧版本保存在消息对象上的同名字段。
+ */
 const processedMessages = new WeakSet<object>();
 const pendingHashes = new WeakMap<object, string>();
 

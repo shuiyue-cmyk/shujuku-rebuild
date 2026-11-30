@@ -1,3 +1,7 @@
+/**
+ * V39 默认提示词的结构护栏：每组引用的占位符都是对应运行时会填充的，正文里不误写占位符本体
+ * （例如把年代学地址写成占位符会在渲染时被替换成空串），且尾段恒为 user 预填充。
+ */
 import { describe, expect, it } from 'vitest';
 import { buildDefaultContinuationAgentPrompts_ACU } from '../../../../src/service/continuation/agent/agent-defaults';
 import { buildDefaultContinuationOutlinePrompt_ACU } from '../../../../src/service/continuation/defaults';
@@ -12,6 +16,7 @@ const EXPECTED_PLACEHOLDERS_ACU: Record<string, string[]> = {
   maintainer: [...SUBAGENT_COMMON_ACU, '$CHRONOLOGY', '$HISTORY_UNSETTLED', '$HOOKS_LEDGER', '$INFO_GAP', '$STORY_CATALOG', '$WORLDBOOK_CATALOG', '$WORLDBOOK_HITS'],
   mainlinePlanner: [...SUBAGENT_COMMON_ACU, '$HOOKS_LEDGER', '$INFO_GAP', '$OUTLINE_WINDOW', '$STORY_ARC', '$STORY_CATALOG', '$STORY_OVERVIEW', '$STORY_TAIL', '$WORLDBOOK_CATALOG', '$WORLDBOOK_HITS'],
   beatPlanner: [...SUBAGENT_COMMON_ACU, '$HOOKS_LEDGER', '$INFO_GAP', '$OUTLINE_WINDOW', '$STORY_CATALOG', '$STORY_TAIL', '$WORLDBOOK_CATALOG', '$WORLDBOOK_HITS'],
+  // 终审由独立入口渲染，只提供这几项（含新增的伏笔账本与信息差）。
   finalReviewer: ['$AGENT_READ_MATERIALS', '$AGENT_TASK', '$HOOKS_LEDGER', '$INFO_GAP', '$OUTLINE_WINDOW', '$STORY_ARC', '$STORY_TAIL', '$USER_REQUIREMENTS', '$WORLDBOOK_HITS'],
   webResearcher: [...SUBAGENT_COMMON_ACU, '$STORY_TAIL', '$TABLE_CATALOG', '$WEB_REFS', '$WEB_TOOL_CATALOG', '$WORLDBOOK_CATALOG'],
   instructionComposer: ['$ACTIVE_CONSTRAINTS', '$AGENT_READ_MATERIALS', '$AGENT_TASK', '$CHRONOLOGY', '$HOOKS_LEDGER', '$INFO_GAP', '$OUTLINE_WINDOW', '$STORY_ARC', '$STORY_TAIL', '$USER_REQUIREMENTS'],

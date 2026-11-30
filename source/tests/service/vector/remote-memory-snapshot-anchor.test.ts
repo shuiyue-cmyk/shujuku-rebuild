@@ -1,3 +1,11 @@
+/**
+ * 远端记忆快照锚的角色解析 —— TT 2.3.0 一等工具楼不得冒充 assistant
+ *
+ * 宿主事实：工具结果楼是 `{role:'tool', is_system:true, is_user:false, mes, tool_call_id, error}`
+ * （src/scripts/tool-calling.js:1058-1068），但用户 `/unhide` 会把 `is_system` 改回 false
+ * （src/scripts/chats.js:149-159）⇒ 只看 is_user/is_system 的二分法会把工具结果 JSON 标成 assistant。
+ * role 才是类型事实，判据与 shared/ai-floor.ts 同源。
+ */
 import { describe, expect, it } from 'vitest';
 
 import { resolveRemoteMemorySnapshotAnchor_ACU } from '../../../src/service/vector/remote-memory-snapshot-anchor';
@@ -10,6 +18,7 @@ describe('远端记忆快照锚的角色解析', () => {
     ];
 
     expect(resolveRemoteMemorySnapshotAnchor_ACU(chat, 1)?.role).toBe('system');
+    // 真实 AI 楼不受影响
     expect(resolveRemoteMemorySnapshotAnchor_ACU(chat, 0)?.role).toBe('assistant');
   });
 
@@ -31,6 +40,7 @@ describe('远端记忆快照锚的角色解析', () => {
     const anchor = resolveRemoteMemorySnapshotAnchor_ACU(chat, 0);
     expect(anchor?.anchor).toMatch(/^chat-message:/);
     expect(anchor?.messageIndex).toBe(0);
+    // 同一楼重复解析必须稳定（持久化后按 anchor 相等判定是否需要重写）
     expect(resolveRemoteMemorySnapshotAnchor_ACU(chat, 0)?.anchor).toBe(anchor?.anchor);
   });
 });

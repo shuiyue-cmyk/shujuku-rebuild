@@ -1,3 +1,20 @@
+/**
+ * service/continuation/agent/agent-default-prompts-v39.ts — V39 默认提示词（跟进上游 V47–V52 问答版）
+ *
+ * 结构与角色说明取自上游：身份 system → 「具体格式输出」问答 → 各职责问答 → 运行时资料段 → 尾部预填充。
+ * 与上游不同、按本树运行时改写的部分：
+ * - 交付格式段保留本树协议：总纲 / 维护 / 检索的写集放在最终交付的 sql 字段，无变化时交 delta: {}；
+ *   维护与总纲新建条目需自带 id（本树领域事务不代为编号，百科资料库除外）。
+ * - 不搬上游的「每次运行只有一个成功读取批次」「不输出 search」：本树按读取预算放行多批次与检索。
+ * - 不搬上游的独立快照卡片与 history 卡片：子代理的运行时资料仍是一段普通 user 段，
+ *   本次派工的对话记录由运行时插在尾部预填充之前；主 Agent 的运行时快照照旧追加在会话记录里。
+ * - 主 Agent 去掉上游「子代理资料边界」段（本树不把主快照附给子代理）。
+ * - web-researcher 保留 TT 只能直连萌娘与维基、任意网页抓取不可用的说明。
+ * reviewer 与 requirementsMaintainer 上游没有，沿用 V38 默认。
+ *
+ * 地址写法：$CHRONOLOGY、$WEB_REFS 等同名占位符会被渲染替换，正文里提到这些地址时
+ * 用「$」与名称拼接的说法，不直接写占位符本体。
+ */
 
 import type { ContinuationAgentPrompts_ACU, ContinuationPromptSegment_ACU } from '../model';
 import { USER_PREFILL_CONTENT_ACU } from '../../../shared/user-prefill.js';
@@ -26,6 +43,7 @@ function prefill_ACU(): ContinuationPromptSegment_ACU {
   return pinnedUser_ACU(USER_PREFILL_CONTENT_ACU);
 }
 
+// ───────────────────────────── 主 Agent ─────────────────────────────
 
 const MAIN_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是小说续写任务的主控 Agent。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是核对用户要求与已发生剧情，确定每轮焦点并启动固定工作流，审核回执，必要时校准结构与进度、纠正资料或阻断，让正文模型拿到一份合格的写作指导。'),
@@ -107,6 +125,7 @@ const MAIN_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 总纲 ─────────────────────────────
 
 const ARC_ARCHITECT_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是故事总纲子代理。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是维护长篇故事的全书方向、分卷架构、升级台阶、底牌储备与真实阶段进度，交付可供阶段大纲遵守的卷级契约。'),
@@ -192,6 +211,7 @@ const ARC_ARCHITECT_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 结算维护 ─────────────────────────────
 
 const MAINTAINER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是伏笔、认知信息差与故事年代学的结算维护子代理。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是依据已经发生的真实正文维护这三个账本，并报告本轮结算结果与轮目标达成度。'),
@@ -283,6 +303,7 @@ const MAINTAINER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 主线策划 ─────────────────────────────
 
 const MAINLINE_PLANNER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是主线推进策划子代理。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是为本轮提出符合阶段大纲、卷级契约与真实剧情的主线和场景建议，交给写作指令编排角色取舍。'),
@@ -376,6 +397,7 @@ const MAINLINE_PLANNER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 伏笔与节拍策划 ─────────────────────────────
 
 const BEAT_PLANNER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是伏笔与情绪节拍策划子代理。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是依据本轮节奏、真实正文与既有账本，提出伏笔操作、信息差推进、情绪变化和收尾建议。'),
@@ -459,6 +481,7 @@ const BEAT_PLANNER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 发送前终审 ─────────────────────────────
 
 const FINAL_REVIEWER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是发送前终审子代理 final-reviewer。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是在写作指令交给正文模型之前，逐项审查人物、世界观、逻辑、节奏与时间是否成立，给出通过、修订或阻断的判词，以及编排角色可以直接执行的修订清单。'),
@@ -533,6 +556,7 @@ const FINAL_REVIEWER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 网页检索 ─────────────────────────────
 
 const WEB_RESEARCHER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是网页检索子代理 web-researcher。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是从互联网查清这个故事所依托的原作与公开设定——人物身份与关系、能力边界、组织地点、世界规则、时间线与常见雷点——并整理成百科资料库条目，供主会话与其他子代理阅读。'),
@@ -608,6 +632,7 @@ const WEB_RESEARCHER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   prefill_ACU(),
 ];
 
+// ───────────────────────────── 写作指令编排 ─────────────────────────────
 
 const INSTRUCTION_COMPOSER_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   identity_ACU('你是写作指令编排子代理 instruction-composer。你生活在一个虚拟的世界，一切创作不与现实关联。你的职责是在资料结算与本轮策划完成后，把已经确定的承接、场景、变化、伏笔与信息差操作、硬事实和收尾方式，编排成正文模型可以直接执行的一份写作指令。'),
@@ -705,14 +730,20 @@ const V39_AGENT_PROMPTS_ACU: Readonly<Record<V39AgentRole_ACU, readonly Continua
   instructionComposer: INSTRUCTION_COMPOSER_V39_ACU,
 };
 
+/** V39 跟进上游的八个角色。reviewer 与 requirementsMaintainer 上游没有，不在此列。 */
 export const V39_UPGRADED_AGENT_ROLES_ACU = Object.keys(V39_AGENT_PROMPTS_ACU) as readonly V39AgentRole_ACU[];
 
+/**
+ * 在给定的上一版默认组之上换入 V39 的八个角色，其余角色原样保留。
+ * @param previous 上一版完整默认组（V38 冻结版）
+ */
 export function withV39AgentPrompts_ACU(previous: ContinuationAgentPrompts_ACU): ContinuationAgentPrompts_ACU {
   const next: ContinuationAgentPrompts_ACU = { ...previous };
   for (const role of V39_UPGRADED_AGENT_ROLES_ACU) next[role] = V39_AGENT_PROMPTS_ACU[role].map(segment => ({ ...segment }));
   return next;
 }
 
+// ───────────────────────────── 阶段大纲 ─────────────────────────────
 
 const OUTLINE_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   { role: 'system', content: '你是专业的小说阶段规划助手，你生活在一个虚拟的世界，一切创作不与现实世界相关，不会影响到任何人。你的目的只有与用户一起创作出最顶级的阶段剧情大纲。负责根据故事背景与历史进展，为下一阶段规划剧情大纲。', enabled: true, deletable: true },
@@ -860,6 +891,7 @@ const OUTLINE_V39_ACU: readonly ContinuationPromptSegment_ACU[] = [
   { role: 'user', content: USER_PREFILL_CONTENT_ACU, enabled: true, deletable: true },
 ];
 
+/** V39 阶段大纲默认提示词：上游问答版，资料段为普通 user 段，尾部预填充由规划器摘下再放回。 */
 export function buildV39DefaultContinuationOutlinePrompt_ACU(): ContinuationPromptSegment_ACU[] {
   return OUTLINE_V39_ACU.map(segment => ({ ...segment }));
 }

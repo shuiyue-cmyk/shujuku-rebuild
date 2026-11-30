@@ -1,4 +1,10 @@
-// @vitest-environment jsdom
+/**
+ * tests/presentation/triggers/data-admin-ui-override-guard.test.ts
+ * 「用模板覆盖最新一层」的破坏性确认改异步弹框后，确认期间聊天被程序化切换时必须放弃，
+ * 不能把覆盖落到用户没确认过的聊天上（执行核心按执行时刻的聊天定位最新层）。
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -70,6 +76,7 @@ describe('G12-02：模板覆盖最新一层的确认期间复核聊天身份', (
     const ok = await overrideLatestLayerWithTemplate_ACU();
 
     expect(h.overrideCore).toHaveBeenCalledTimes(1);
+    // modifiedCount=0 走「没有找到需要覆盖的表格数据」分支，不触发刷新链
     expect(ok).toBe(false);
     expect(h.toast).toHaveBeenCalledWith('warning', '没有找到需要覆盖的表格数据。');
   });

@@ -1,3 +1,6 @@
+/**
+ * OpenCode Go 用量查询：只认 Go 端点；按官方客户端同款接口取 5 小时 / 本周 / 本月三个周期。
+ */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetchOpencodeGoUsage_ACU, opencodeGoUsageUrl_ACU } from '../../../src/service/ai/opencode-go-usage';
 

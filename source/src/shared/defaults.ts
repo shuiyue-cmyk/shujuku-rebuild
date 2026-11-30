@@ -1,13 +1,28 @@
+// ═══════════════════════════════════════════════════════════════
+// data/models/defaults.ts — 默认常量（纯数据，无 DOM 依赖）
+// 从 02_storage_and_profile.js 迁入
+//
+// 注意：含中文引号的巨型 JSON 字符串（DEFAULT_CHAR_CARD_PROMPT_ACU、
+// DEFAULT_TABLE_TEMPLATE_ACU 等）不能迁移到 .ts 文件——TypeScript 编译器
+// 会把中文引号 "" 当作字符串定界符，破坏产物。这些留在旧文件中。
+// ═══════════════════════════════════════════════════════════════
 
 import { USER_PREFILL_CONTENT_ACU } from './user-prefill.js';
 
+// [剧情推进] 默认世界书选择
 
 
 export const DEFAULT_AGENT_CONTEXT_SETTINGS_ACU = {
+  // Compatibility field name: now interpreted as recent AI layer count, not character count.
   decisionRecentContextCharLimit: 2,
+  // Deprecated compatibility field: kept so old settings normalize safely; Agent decisions use recent context layers for plot history.
   decisionPreviousPlotCharLimit: 1,
+  // Deprecated compatibility field: kept so old settings normalize safely.
+  // Runtime Agent decisions no longer inject worldbook entry content previews.
   decisionWorldbookContentPreviewLimit: 1000,
   decisionWorldbookCandidateLimit: 100,
+  // Deprecated compatibility field: kept so old settings normalize safely.
+  // Skillify prompts no longer inject worldbook entry content previews.
   skillifyContentPreviewLimit: 1200,
   skillifyMaxEntries: 100,
   plotWorldbookScanMessageLimit: 3,
@@ -17,10 +32,14 @@ export const DEFAULT_AGENT_CONTEXT_SETTINGS_ACU = {
 };
 
 export const AGENT_CONTEXT_SETTINGS_LIMITS_ACU = {
+  // Compatibility field name: layer count, 1 layer = 1 AI reply plus its preceding user input.
   decisionRecentContextCharLimit: { min: 1 },
+  // Deprecated compatibility field; no separate UI control or Agent decision layer source.
   decisionPreviousPlotCharLimit: { min: 1 },
+  // Deprecated compatibility field; do not use it to reintroduce content previews.
   decisionWorldbookContentPreviewLimit: { min: 200 },
   decisionWorldbookCandidateLimit: { min: 1 },
+  // Deprecated compatibility field; do not use it to reintroduce content previews.
   skillifyContentPreviewLimit: { min: 200 },
   skillifyMaxEntries: { min: 1 },
   plotWorldbookScanMessageLimit: { min: 1 },
@@ -150,13 +169,21 @@ export function buildDefaultPlotWorldbookConfig_ACU() {
   };
 }
 
+// --- [填表功能] 自动更新阈值默认常量 ---
 export const DEFAULT_AUTO_UPDATE_THRESHOLD_ACU = 3;
 export const DEFAULT_AUTO_UPDATE_FREQUENCY_ACU = 1;
 export const DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU = 500;
+/** 填表 AI 回复最小长度（从「AI 回复最小长度」拆出；老设置沿用原值，见 settings-service 加载迁移）。 */
 export const DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU = DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU;
 export const AUTO_UPDATE_FLOOR_INCREASE_DELAY_ACU = 2000;
 
+// --- 一次性默认值刷新版本标记 ---
 export const VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU = 'spv3.6.3-keyword-prompt-content-based-refresh';
+/**
+ * 召回参数一次性强制覆盖（spv9.2）：把召回相关的阈值/TopK/最低分/候选上限/固定写入
+ * 与 rerank 每批条数统一刷成新默认值。API 地址、密钥、模型、提示词、命名空间不在覆盖范围内。
+ * marker 写入后用户再改会被永久保留（只洗一次）。
+ */
 export const VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU = 'spv9.2-recall-params-force-override';
 export const VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU = [
   'summaryIndexKeywordMinRows',
@@ -168,22 +195,32 @@ export const VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU = [
   'rerankBatchSize',
 ] as const;
 export const TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU = 'spv2.1.3-table-template-ddl-relaxed-force-default';
+// V2 writer 一次性强制开启迁移：无论用户此前是否显式关闭，
+// 迁移执行一次后写入 marker，之后用户仍可再次手动关闭并被永久保留。
 export const SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU = 'spv3.6.10-v2-writer-force-enable';
+// 一次性强制恢复填表默认提示词；执行后用户仍可继续自定义。
 export const TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU = 'spv9.4-force-default-table-fill-prompt-dejailbreak';
+// 一次性强制恢复 AI 改表助手提示词；执行后用户仍可继续自定义。
+// 空 segments 是既有契约：运行时回退到内置伪 role 默认提示词。
 export const TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU = 'spv8.9.4-force-default-template-assistant-prompt';
+// 预填充切换为 user 的独立一次性迁移；各权威存储域分别记录标记（TT 移植上游 ce867f86）。
 export const USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU = 'spv9.3-user-prefill-profile';
 export const USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU = 'spv9.3-user-prefill-vector';
 
+// --- 交火模式纪要索引全局默认配置（独立于世界书配置，跟随数据库全局设置） ---
 export const defaultVectorMemoryConfig_ACU = {
   enabled: false,
   threshold: 50,
   archiveTriggerCount: 9,
   archiveBatchSize: 3,
   archiveMaxConcurrency: 3,
+  // 单个 embedding HTTP 请求最多覆盖的 source rows。
   summaryIndexArchiveMaxConcurrency: 30,
+  // 本地字符预算，不等同于 provider token 限制。
   summaryIndexArchiveMaxInputChars: 24000,
   summaryIndexArchiveEmbeddingConcurrency: 3,
   topK: 200,
+  // spv9.2 召回新默认：旧默认 0.45 配合新召回参数会过滤掉大量相关行，一次性覆盖时统一刷成 0.35。
   minScore: 0.35,
   embeddingEndpoint: '',
   embeddingApiKey: '',
@@ -192,6 +229,7 @@ export const defaultVectorMemoryConfig_ACU = {
   rerankApiKey: '',
   rerankModel: '',
   rerankInstruction: '请根据当前用户输入及关键词，判断每个候选纪要条目的相关性，并将最相关的条目按相关性从高到低降序排列。优先选择能够直接回答、延续或补全当前用户输入意图的条目。',
+  // 每批送往 rerank 的 documents 条数（spv9.2 召回新默认，随一次性覆盖刷入存量配置）。
   rerankBatchSize: 300,
   vectorNamespace: 'chat',
   entryComment: 'TavernDB-ACU-VectorMemory',
@@ -201,15 +239,23 @@ export const defaultVectorMemoryConfig_ACU = {
   rrfK: 60,
   summaryIndexKeywordMinRows: 200,
   summaryChunkSentenceCount: 2,
+  // 默认每行一个向量（概览 + 纪要正文整体 embedding），索引体积与行数线性；开启后按 summaryChunkSentenceCount 切纪要正文。
   summaryIndexChunkChronicleBySentence: false,
   summaryPromptGroupId: 'remote-memory-archive-default',
   archiveWithoutSummary: false,
   recentFixedInjectCount: 50,
+  // V2 writer 已在生产开启：新装或未显式配置的用户默认走 V2 归档路径。
+  // 若需临时熔断，只能通过前端开关或运维显式改为 false；关闭只阻止新写入，绝不回退覆盖旧对象。
   summaryIndexV2WriteEnabled: true,
+  // 非空时仅允许列出的 canonical scope fingerprint 写入 V2；空数组表示不额外限制已显式开启的 writer。
   summaryIndexV2WriteScopeAllowlist: [] as string[],
+  // [交火向量索引·实验] 基线+滚动增量写入（默认关闭，省远程上传带宽；读取侧自动识别两种格式）。
   summaryIndexRollingDeltaEnabled: false,
+  // 折叠阈值 K：滚动增量累计达到 K 个不同纪要行时，把增量折叠进基线。
   summaryIndexRollingDeltaFoldThreshold: 15,
+  // P4 内容寻址 pack 写入开关（首版默认关闭，只发布读取能力；关闭只阻止新写入，已生成 pack 保留可读）。
   summaryIndexContentPackWriteEnabled: false,
+  // 非空时仅允许列出的 canonical scope fingerprint 启用 pack 写入灰度；空数组表示不额外限制。
   summaryIndexContentPackWriteScopeAllowlist: [] as string[],
   summaryPromptGroup: [
     {
@@ -228,6 +274,7 @@ export const defaultVectorMemoryConfig_ACU = {
     },
   ],
   keywordApiPreset: '',
+  // 关闭后发送前不再调用关键词 AI，query 只用用户输入本身（省一次 LLM 往返）。
   keywordGenerationEnabled: false,
   keywordContextPairCount: 1,
   keywordGenerationMaxAttempts: 3,
@@ -270,32 +317,47 @@ export const defaultVectorMemoryConfig_ACU = {
   recallCandidateLimit: 1000,
 };
 
+// --- 全局世界书默认配置 ---
 export const defaultWorldbookConfig_ACU = {
   source: 'character',
   manualSelection: [] as string[],
   enabledEntries: {} as Record<string, string[]>,
   injectionTarget: 'character',
-  outlineEntryEnabled: false,
-  zeroTkOccupyMode: true,
+  outlineEntryEnabled: false, // 0TK 占用模式恒开启：大纲条目不占用上下文
+  zeroTkOccupyMode: true, // 0TK 占用模式恒开启（开关已剥离）
   summaryVectorIndexModeEnabled: false,
+  /** 纪要向量镜像协议开关。关闭只停召回与 flush，不拆已有镜像。 */
   summaryVectorMirrorEnabled: true,
+  // vectorMemory 保留引用以兼容旧数据迁移读取，但新数据写入 settings_ACU.vectorMemoryConfig
   vectorMemory: defaultVectorMemoryConfig_ACU,
 };
 
 import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU } from './defaults-json.js';
 import { sha256HexSync_ACU } from './sha256-sync';
 
+/** 构建默认正文优化提示词组（纯数据构造，无运行时依赖）。 */
 export function buildDefaultContentOptimizationPromptGroup_ACU(): any[] {
     const src = DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
+    // 返回默认提示词的副本，留待运行时展开占位符。
     return Array.isArray(src) ? JSON.parse(JSON.stringify(src)) : [];
 }
 
+/** 只比角色与内容：存量提示词经过规整，其它标记字段不可靠。 */
 function promptGroupSignature_ACU(group: any[]): string {
     return JSON.stringify(group.map((item: any) => [String(item?.role ?? '').toUpperCase(), String(item?.content ?? '')]));
 }
 
+/**
+ * 曾追加在默认提示词末尾、现已删除（用户决定）的 SYSTEM「审核要求」段内容的 sha256。
+ * 只存哈希用于识别，不在源码里保留原文。
+ */
 const REMOVED_REVIEW_SEGMENT_SHA256_ACU = '4fe54d19f71ffed6f987b78c39a1528606f85b38419c4b6b5546615636e24559';
 
+/**
+ * 默认提示词末尾的 SYSTEM「审核要求」段已删除。设置里存的是提示词副本：
+ * 只有「现默认 + 该段原文」一字未改的才去掉这一段；用户改过任何一段（含该段本身）都保持原样。
+ * @returns 是否做了改写（调用方据此补存设置）
+ */
 export function upgradeContentOptimizationDefaultPrompt_ACU(settings: any): boolean {
     const cfg = settings?.contentOptimizationSettings;
     if (!cfg || !Array.isArray(cfg.promptGroup) || cfg.promptGroup.length === 0) return false;

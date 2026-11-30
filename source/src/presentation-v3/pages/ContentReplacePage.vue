@@ -270,6 +270,7 @@ const PLACEHOLDERS = ['$CONTENT', '$1', '$5', '$6', '$7', '$8', '$U', '$C'];
 const store = useContentReplaceStore();
 const dialogStore = useDialogStore();
 const { apiStore, followActiveApiLabel, apiPresetSelectOptions: apiOptions } = useApiPresetSelectOptions();
+// 防呆：API 预设在别处被改过时标黄，手动重选一次即确认
 const { isStale: contentReplaceStale, markConfirmed: markContentReplaceConfirmed } = useApiPresetStaleness('content-replace');
 
 const presetSheetOpen = ref(false);
@@ -363,6 +364,7 @@ function setDecisionModel(value: string): void {
   store.setDecisionGate(isSiliconflow.value ? { siliconflowModel: value } : { model: value });
 }
 
+/** 列表还没拉到（或拉取失败）时，当前所选模型仍要能显示。 */
 const decisionModelOptions = computed(() => {
   const options = store.activeDecisionModels.map(model => ({
     value: model.id,
@@ -374,6 +376,7 @@ const decisionModelOptions = computed(() => {
   return options;
 });
 
+/** 清空或填超范围时规整后的值可能与原值相同，输入框不会自己刷新：换个 key 让它按规整后的值重绘。 */
 const thresholdInputKey = ref(0);
 function setDecisionThreshold(value: string | number): void {
   store.setDecisionGate({ threshold: value });
@@ -415,6 +418,7 @@ async function onRenamePreset(name: string): Promise<void> {
   if (next) store.renamePreset(name, next);
 }
 
+/** 从未存为预设的自定义提示词切走前确认，它切走后无法找回。 */
 async function confirmLeaveCustomPrompt(nextName: string): Promise<boolean> {
   if (!store.hasUnsavedCustomPrompt || nextName === store.selectedPresetName) return true;
   return dialogStore.confirm({
@@ -444,6 +448,7 @@ function openPromptSheetForCurrent(): void {
 }
 
 function closePromptSheet(): void {
+  // 面板只在无改动或用户确认放弃后才 emit close：丢掉草稿，避免之后被别的保存顺带写入
   store.discardPromptDraft();
   promptSheetOpen.value = false;
   editingPresetName.value = '';

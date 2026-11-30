@@ -221,6 +221,7 @@ describe('sql mutation table rebind', () => {
   });
 
   it('无别名派生表的 SELECT * 不得被当作已知中文输出列', () => {
+    // 内层 SELECT * 导出物理列名；外层展示列名仍须交由 legacy 翻译层处理。
     const result = rebindSqlReadIdentifiers_ACU(
       'SELECT 姓名 FROM (SELECT * FROM people) ORDER BY 姓名',
       new Map([['people', 'runtime_people']]),
@@ -290,6 +291,7 @@ describe('sql mutation table rebind', () => {
     );
 
     expect(aliasless.sql).toBe('SELECT 姓名 FROM (SELECT physical_name 姓名 FROM runtime_people) ORDER BY 姓名');
+    // P2 is deliberately limited to alias-less derived sources; preserve their existing output.
     expect(named.sql).toBe('SELECT d.姓名 FROM (SELECT physical_name physical_name FROM runtime_people) AS d ORDER BY d.姓名');
     expect(cte.sql).toBe('WITH d AS (SELECT physical_name physical_name FROM runtime_people) SELECT 姓名 FROM d ORDER BY 姓名');
   });
@@ -342,12 +344,14 @@ describe('sql mutation table rebind', () => {
 
 
   it('歧义别名（ambiguousAliases）结构化拒绝，不当作未知表放行也不随机选择', () => {
+    // 两个物理表共用英文名 shared_legacy：registry 将其移入 conflicts，rebind 必须 fail-loud。
     expect(() => rebindSqlMutationTableReferences_ACU(
       ['INSERT INTO shared_legacy (row_id) VALUES (1)'],
       new Map([['jiabiao', 'jiabiao'], ['yibiao', 'yibiao']]),
       { requireKnownTables: true, ambiguousAliases: new Set(['shared_legacy']) },
     )).toThrow('SQL 写入引用了歧义表名「shared_legacy」：该名称同时指向多张物理表，无法安全路由');
 
+    // 关联表位置同样拒绝。
     expect(() => rebindSqlMutationTableReferences_ACU(
       ['UPDATE jiabiao SET row_id = row_id WHERE EXISTS (SELECT 1 FROM shared_legacy)'],
       new Map([['jiabiao', 'jiabiao']]),
@@ -356,6 +360,7 @@ describe('sql mutation table rebind', () => {
   });
 
   it('唯一英文名与当前物理名都正确定位；重复英文 DDL 名不污染物理名的唯一映射', () => {
+    // 两个物理表 jiabiao/yibiao 各自物理名唯一；shared_legacy 是它们的公共英文名。
     const aliases = new Map([
       ['jiabiao', 'jiabiao'],
       ['yibiao', 'yibiao'],
@@ -375,6 +380,7 @@ describe('sql mutation table rebind', () => {
   });
 
   it('唯一英文名 SQL 重绑定到当前物理名（改名后每次重算，不缓存旧物理名）', () => {
+    // 改名后旧英文名仍唯一，映射必须指向新物理名。
     const aliasesAfterRename = new Map([
       ['characters', 'juesebiao'],
       ['juesebiao', 'juesebiao'],
@@ -451,6 +457,10 @@ describe('sql mutation column rebind', () => {
   });
 
   it('INSERT...SELECT 含 SELECT 关键词：无法安全改列时原样放行，由上层/SQLite fail closed', () => {
+    // 计划 3.3-5：无法安全改列时原样放行，让上层（sql-table-service 的
+    // materializeSystemRowIdsForSqlInserts_ACU「不支持 INSERT SELECT」校验）或
+    // SQLite 自己 fail closed。INSERT SELECT 的列来自 SELECT 来源表，纯工具无法
+    // 证明归属，不能强行重绑；SELECT 检测先于跨表检测，故不抛跨表拒绝。
     const result = rebindSqlMutationColumnReferences_ACU(
       ['INSERT INTO quanjushujubiao (current_location) SELECT prev_scene_time FROM quanjushujubiao WHERE row_id = 1'],
       columnAliases,
@@ -460,6 +470,11 @@ describe('sql mutation column rebind', () => {
   });
 
   it('UPDATE + SELECT 子查询（单表）：跳过列重绑、原样放行', () => {
+    // replay.test.ts:869 的历史合法回放路径：WITH source AS (...) UPDATE [global_state]
+    // SET story_state = (SELECT story_state FROM source) ...。source 是 CTE，
+    // references() 用 isCteReference 排除 CTE 引用 → 只有 1 个表引用 → 走 SELECT 跳过
+    // 分支原样放行。子查询内列归属不可证，不猜；若列名真是历史名，SQLite 报真实
+    // no such column，仍 fail closed。
     const [result] = rebindSqlMutationColumnReferences_ACU(
       ["WITH source AS (SELECT 1 AS row_id, 'x' AS story_state) UPDATE quanjushujubiao SET story_state = (SELECT story_state FROM source) WHERE row_id = (SELECT row_id FROM source)"],
       columnAliases,
@@ -499,6 +514,9 @@ describe('sql mutation column rebind', () => {
   });
 
   it('INSERT ... ON CONFLICT DO UPDATE：列清单与 DO UPDATE SET 左侧重绑，excluded 限定符右侧不重绑', () => {
+    // 风险点 4：EXCLUDED 不在 READ_COLUMN_KEYWORDS_ACU 中，但 excluded 自身不在别名表
+    // 则原样保留；excluded.current_location 的点号右侧被限定符规则排除。
+    // DO UPDATE SET 左侧 current_location 经全语句扫描命中别名并重绑。
     const [result] = rebindSqlMutationColumnReferences_ACU(
       ["INSERT INTO quanjushujubiao (current_location) VALUES ('地点') ON CONFLICT (row_id) DO UPDATE SET current_location = excluded.current_location"],
       columnAliases,
@@ -508,6 +526,8 @@ describe('sql mutation column rebind', () => {
   });
 
   it('INSERT OR REPLACE INTO t (a, b) VALUES (...)：列清单重绑，VALUES 原样', () => {
+    // 风险点 5：OR REPLACE 位于 action 与目标表之间，mutationTarget 应能定位目标表，
+    // 列清单检测按 depth 定位第一个括号，不受 VALUES 括号干扰。
     const [result] = rebindSqlMutationColumnReferences_ACU(
       ["INSERT OR REPLACE INTO quanjushujubiao (current_location, prev_scene_time) VALUES ('地点', '之前')"],
       columnAliases,
@@ -561,6 +581,8 @@ describe('sql mutation column rebind', () => {
       ['quanjushujubiao', new Map([['current_location', 'dangqianweizhi']])],
       ['juesebiao', new Map([['current_location', 'jueseweizhi']])],
     ]);
+    // 只有 quanjushujubiao 的 current_location 冲突；juesebiao 的 current_location
+    // 无歧义 → 正常重绑为 jueseweizhi，不受另一张表冲突影响（按目标表隔离）。
     const result = rebindSqlMutationColumnsByTarget_ACU(
       [
         "UPDATE juesebiao SET current_location = 'x' WHERE row_id = 1",
@@ -569,6 +591,7 @@ describe('sql mutation column rebind', () => {
       { ambiguousColumns: new Map([['quanjushujubiao', new Set(['current_location'])]]) },
     );
     expect(result[0]).toBe("UPDATE juesebiao SET jueseweizhi = 'x' WHERE row_id = 1");
+    // quanjushujubiao 命中歧义 → 结构化拒绝。
     expect(() => rebindSqlMutationColumnsByTarget_ACU(
       ["UPDATE quanjushujubiao SET current_location = 'x' WHERE row_id = 1"],
       aliases,
@@ -578,10 +601,12 @@ describe('sql mutation column rebind', () => {
 
   it('rebindSqlMutationColumnsByTarget_ACU：跨表拒绝与 SELECT 放行语义与单表一致', () => {
     const aliases = new Map([['quanjushujubiao', new Map([['current_location', 'dangqianweizhi']])]]);
+    // JOIN 多表 → 拒绝。
     expect(() => rebindSqlMutationColumnsByTarget_ACU(
       ['UPDATE quanjushujubiao SET current_location = other.x FROM other WHERE quanjushujubiao.row_id = other.row_id'],
       aliases,
     )).toThrow('SQL_COLUMN_CROSS_TABLE_REFUSED_ACU');
+    // INSERT...SELECT → 原样放行（由上层/SQLite fail closed）。
     const [result] = rebindSqlMutationColumnsByTarget_ACU(
       ['INSERT INTO quanjushujubiao (current_location) SELECT prev_scene_time FROM quanjushujubiao WHERE row_id = 1'],
       aliases,
@@ -589,6 +614,7 @@ describe('sql mutation column rebind', () => {
     expect(result).toBe('INSERT INTO quanjushujubiao (current_location) SELECT prev_scene_time FROM quanjushujubiao WHERE row_id = 1');
   });
 
+  // ── 阶段 E：requireKnownInsertColumns opt-in 未知 INSERT 列 gate ──
   it('requireKnownInsertColumns 下写短的列名只有唯一一列以它开头时自动纠正，前缀有歧义或过短仍拒绝', () => {
     const aliases = new Map([
       ['juesezhuangtaibiao', new Map([
@@ -615,6 +641,7 @@ describe('sql mutation column rebind', () => {
       aliases,
       { requireKnownInsertColumns: true },
     )).toThrow('SQL_INSERT_UNKNOWN_COLUMN_ACU');
+    // 纠正后会与列清单里已有的列重复（含两个写短的列指向同一列）：不纠正，照旧拒绝
     expect(() => rebindSqlMutationColumnsByTarget_ACU(
       ["REPLACE INTO juesezhuangtaibiao (row_id, posture, post) VALUES ('1', '站立', '坐下')"],
       aliases,
@@ -640,11 +667,13 @@ describe('sql mutation column rebind', () => {
         ['quantity', 'quantity'],
       ])],
     ]);
+    // opt-in 关闭（默认）：未知列原样放行，保持 replay/历史兼容。
     const [lenient] = rebindSqlMutationColumnsByTarget_ACU(
       ["INSERT INTO beibaowupinbiao (xi_xiang_guan_wu_pin) VALUES ('错误列')"],
       aliases,
     );
     expect(lenient).toBe("INSERT INTO beibaowupinbiao (xi_xiang_guan_wu_pin) VALUES ('错误列')");
+    // opt-in 开启：结构化拒绝，错误只含目标表/未知列/允许列，不含 VALUES。
     let caughtError: unknown;
     try {
       rebindSqlMutationColumnsByTarget_ACU(
@@ -660,6 +689,7 @@ describe('sql mutation column rebind', () => {
     expect(message).toContain('SQL_INSERT_UNKNOWN_COLUMN_ACU');
     expect(message).toContain('xi_xiang_guan_wu_pin');
     expect(message).toContain('beibaowupinbiao');
+    // 脱敏：不得回显 VALUES 业务值与完整 SQL。
     expect(message).not.toContain('错误列');
     expect(message).not.toContain('INSERT INTO');
     expect(message).not.toContain('VALUES');
@@ -688,6 +718,7 @@ describe('sql mutation column rebind', () => {
         ['item_name', 'item_name'],
       ])],
     ]);
+    // UPDATE 里未知列不触发 INSERT gate（保持既有 no such column 语义，不引入新错误面）。
     const [result] = rebindSqlMutationColumnsByTarget_ACU(
       ["UPDATE beibaowupinbiao SET xi_xiang_guan_wu_pin = 'x' WHERE row_id = 1"],
       aliases,

@@ -39,12 +39,14 @@
 </template>
 
 <script setup lang="ts">
+/** 数据库编辑器的表格列表：桌面放左栏，手机放在"选择表格"面板里。 */
 import { nextTick, onMounted, ref, watch } from 'vue';
 import type { VisualizerSheetItem } from '../../../presentation-v2/stores/visualizer-store';
 
 const props = defineProps<{
   sheetItems: VisualizerSheetItem[];
   currentSheetKey: string | null;
+  /** true＝正在编辑某张表；false＝数据库管理。 */
   sheetMode: boolean;
 }>();
 

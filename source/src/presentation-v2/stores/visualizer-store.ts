@@ -111,6 +111,7 @@ interface VisualizerState {
   assistantRiskConfirmations: Record<string, boolean>;
   draftContextKey: string;
   draftContextInvalid: boolean;
+  /** 最近一次载入实际读到的外部数据源 revision（空串＝尚未载入过）。 */
   loadedSourceRevision: string;
 }
 
@@ -153,6 +154,21 @@ function buildSheetOrder(data: Record<string, any>, preferredOrder: string[] = [
   return [...ordered, ...missing];
 }
 
+/**
+ * 外部刷新合并窗口（毫秒）。
+ *
+ * 同一轮提交/切聊会从两条独立路径各发一次「刷新可视化器」请求：
+ *   ① presentation/components/pipeline-ui-helpers：数据合并后 200ms 再刷一次；
+ *   ② presentation-v2 的模板运行时提交通知（useTemplateRuntimeChangeListener）。
+ * 两条最终都只 ++externalRefreshTick，编辑器据此整表重载，因此编辑器开着时每轮都会被
+ * 全量重载两次。这里把窗口内的请求合并为一次 tick。
+ *
+ * 窗口取 500ms：覆盖 ① 自身 200ms 定时器与其调度抖动。
+ * 窗口只推迟重载、不会丢重载——任何数据发布都发生在触发它的刷新通知之前，
+ * 而窗口末尾的结算一定晚于窗口内最后一条通知，因此结算时读到的必然是窗口内
+ * 全部发布之后的状态（与可视化器载入路径的 contextKey 校验同源思路）。
+ * 结算时刻会重判脏保护与 revision：期间变脏只记冲突不重载。
+ */
 const EXTERNAL_REFRESH_COALESCE_MS_ACU = 500;
 let externalRefreshFlushTimer_ACU: ReturnType<typeof setTimeout> | undefined;
 let externalRefreshPendingRevision_ACU = '';
@@ -275,6 +291,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.templateBaseSheetOrder = [...nextOrder];
       this.draftContextKey = String(contextKey || '');
       this.draftContextInvalid = false;
+      // 记录本次载入读到的数据源版本：后续外部刷新据此判定「有没有真的变」。
       this.loadedSourceRevision = String(sourceRevision || '');
       this.deletedSheetKeys = [];
       resetVisualizerPendingDataOps_ACU(this);
@@ -306,6 +323,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.assistantTurns = [];
       this.assistantRiskConfirmations = {};
     },
+    /** 删除单条 assistant turn，并清理它名下的风险确认键与悬空 latestResult。 */
     removeAssistantTurn(turnId: string): void {
       const target = String(turnId || '');
       if (!target) return;
@@ -315,6 +333,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.pruneAssistantRiskConfirmations();
       this.syncAssistantLatestResult(removed);
     },
+    /** 从指定 turn（含）起截断，用于「重新生成」丢弃后续历史。 */
     truncateAssistantTurnsFrom(turnId: string): void {
       const target = String(turnId || '');
       const index = this.assistantTurns.findIndex(turn => turn.id === target);
@@ -324,6 +343,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.pruneAssistantRiskConfirmations();
       dropped.forEach(turn => this.syncAssistantLatestResult(turn));
     },
+    /** 丢弃所有不再对应存活 turn 的风险确认键（复合键格式 `${turnId}:${index}`）。 */
     pruneAssistantRiskConfirmations(): void {
       const aliveIds = new Set(this.assistantTurns.map(turn => turn.id));
       const next: Record<string, boolean> = {};
@@ -333,6 +353,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       });
       this.assistantRiskConfirmations = next;
     },
+    /** 被删除的 turn 若正是 latestResult 的来源，则回退到最后一张存活 final turn。 */
     syncAssistantLatestResult(removedTurn: VisualizerAssistantTurnState): void {
       if (removedTurn.type !== 'final') return;
       if (this.assistantLatestResult !== (removedTurn as any).result) return;
@@ -369,6 +390,8 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       delete this.tempData[key];
       if (!this.deletedSheetKeys.includes(key)) this.deletedSheetKeys.push(key);
       this.sheetOrder = this.sheetOrder.filter(item => item !== key);
+      // Allow sparse orderNo after delete so pure sheet removal does not rewrite
+      // surviving sheets' metadata and force mixed template commits.
       if (this.currentSheetKey === key) this.currentSheetKey = this.sheetOrder[0] || null;
       if (!this.currentSheetKey && this.mode !== 'table-management') this.mode = 'global';
       this.setDirty(true);
@@ -410,6 +433,10 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.shiftLockDraftAfterDelete(this.currentSheetKey, 'row', target);
       this.setDirty(true);
     },
+    /**
+     * 锁草稿按数据行/列下标记录，删行（删列）后必须同步平移；
+     * 否则保存时下标被解析到另一条 row_id / 另一列，原本锁住的行失去保护。
+     */
     shiftLockDraftAfterDelete(sheetKey: string | null | undefined, axis: 'row' | 'col', index: number): void {
       const key = String(sheetKey || '').trim();
       const lock = key ? this.tableLockDrafts[key] : undefined;
@@ -460,6 +487,10 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.lastSavedAt = Date.now();
       this.setDirty(false);
     },
+    /**
+     * 模板改动还没保存时先单独存了行数据：只把这几张表的行同步进基线、清掉数据增量，
+     * 结构 / 表名 / 顺序 / 锁的改动原样留在草稿里，等模板保存。
+     */
     markDataSavedKeepingTemplateDraft(sheetKeys: string[]): void {
       for (const sheetKey of sheetKeys) {
         const baseSheet = this.templateBaseData?.[sheetKey];
@@ -474,6 +505,8 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
     recordGlobalTemplateSaved(): void {
       this.lastSavedTarget = 'template-global';
       this.lastSavedAt = Date.now();
+      // A global preset write is not a current-chat schema commit. Keep the
+      // chat baseline and dirty state so that an explicit chat save remains required.
     },
     markTemplateSavedWithPendingLocks(): void {
       this.templateBaseData = cloneData(this.tempData);
@@ -590,6 +623,14 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
     invalidateDraftContext(): void {
       if (this.draftContextKey) this.draftContextInvalid = true;
     },
+    /**
+     * 请求外部刷新。`sourceRevision` 由调用方从数据源现读（见 visualizer-source-revision）：
+     *   - 'ignored'   未激活；
+     *   - 'conflicted' 草稿未保存：只记冲突，绝不覆盖用户改动（脏保护语义不变）；
+     *   - 'unchanged' revision 与上次载入相同：重载只会得到同一份草稿，直接跳过；
+     *   - 'refreshed' 已排入合并窗口，由 flushPendingExternalRefresh 结算成一次 tick。
+     * 省略 revision（空串）＝不做变化判定，等价于旧行为（永远排一次刷新）。
+     */
     requestExternalRefresh(sourceRevision = ''): 'ignored' | 'refreshed' | 'conflicted' | 'unchanged' {
       if (!this.isActive) return 'ignored';
       if (this.dirty) {
@@ -607,6 +648,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       }
       return 'refreshed';
     },
+    /** 合并窗口末尾的统一结算：脏保护与 revision 复检都在这里做一次。 */
     flushPendingExternalRefresh(): void {
       const pendingRevision = externalRefreshPendingRevision_ACU;
       externalRefreshPendingRevision_ACU = '';
@@ -615,10 +657,12 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
         this.externalRevisionChanged = true;
         return;
       }
+      // 期间若有别的路径已经把这一版数据载进草稿，就不必再重载一次。
       if (pendingRevision && pendingRevision === this.loadedSourceRevision) return;
       this.externalRevisionChanged = false;
       this.externalRefreshTick += 1;
     },
+    /** 丢弃待结算的刷新请求（surface 关闭时调用，避免关闭后再跳一次重载）。 */
     clearPendingExternalRefresh(): void {
       if (externalRefreshFlushTimer_ACU !== undefined) {
         clearTimeout(externalRefreshFlushTimer_ACU);

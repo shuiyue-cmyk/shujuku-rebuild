@@ -118,6 +118,7 @@ describe('summary-vector-hybrid-retrieval', () => {
     const first = sparseSearchBm25_ACU('dragon', [candidate_ACU('1', 'dragon appears once')], 5, 'idx::wg1::c1');
     const second = sparseSearchBm25_ACU('dragon', [candidate_ACU('2', 'dragon dragon dragon')], 5, 'idx::wg1::c2');
 
+    // 两次命中不同候选：语料未串用。
     expect(first).toHaveLength(1);
     expect(first[0].chunk.chunkId).toBe('chunk-1');
     expect(second).toHaveLength(1);
@@ -131,6 +132,7 @@ describe('summary-vector-hybrid-retrieval', () => {
     sparseSearchBm25_ACU('dragon', candidates, 5, 'idx::wg1::c1');
     clearBm25CorpusCache_ACU();
 
+    // 清空后再次调用（同 key）仍返回正确结果，说明缓存被重建而非残留。
     const after = sparseSearchBm25_ACU('dragon', candidates, 5, 'idx::wg1::c1');
     expect(after).toHaveLength(1);
     expect(after[0].chunk.chunkId).toBe('chunk-1');

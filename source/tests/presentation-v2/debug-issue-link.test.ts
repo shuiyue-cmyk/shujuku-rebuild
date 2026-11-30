@@ -45,6 +45,7 @@ describe('Debug issue 链接构造', () => {
   });
 
   it('版本读不到时回退 unknown，URL 里不出现 undefined', () => {
+    // 测试环境没有 rollup 注入的 __ACU_BUILD_VERSION__，正好覆盖回退分支。
     const url = buildDebugIssueUrl_ACU();
 
     expect(url).not.toContain('undefined');

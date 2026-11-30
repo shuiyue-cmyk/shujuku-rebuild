@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * TablePage 集成 — 标签筛选 + 填表提示词 + 注入目标 + 附加世界书条目
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 
@@ -33,6 +37,7 @@ async function mountTablePage(opts: {
   selectedChatPreset?: string;
   selectedGlobalPreset?: string;
   injectionCharPrimary?: string | null;
+  /** 覆盖设置（用于构造「自定义提示词 + 工具仍开着」这类组合）。 */
   overrideSettings?: (settings: any) => void;
 } = {}) {
   vi.resetModules();
@@ -45,6 +50,7 @@ async function mountTablePage(opts: {
   opts.overrideSettings?.(settings);
   const saveSettings = vi.fn(() => ({ saved: true, storageType: 'memory' }));
 
+  // —— useTableTemplatePresets（页面顶部下拉） ——
   const selectGlobalPreset = vi.fn(async () => {});
   const selectChatPreset = vi.fn(async () => {});
   const refresh = vi.fn();
@@ -92,6 +98,7 @@ async function mountTablePage(opts: {
     },
   }));
 
+  // —— useTablePresetManagement（抽屉） ——
   const drawerView = ref<'closed' | 'manage'>('closed');
   const isDrawerOpen = computed(() => drawerView.value !== 'closed');
   const title = computed(() => (drawerView.value === 'manage' ? '管理表格模板预设' : ''));
@@ -129,6 +136,7 @@ async function mountTablePage(opts: {
     }),
   }));
 
+  // —— 注入目标 / 附加条目 / 选择器 ——
   const injectionTargetRef = ref('character');
   const injectionTargetChange = vi.fn((value: string) => {
     injectionTargetRef.value = value;
@@ -236,6 +244,7 @@ beforeEach(() => {
 describe('TablePage', () => {
 
   it('提示词已自定义且工具仍开着时，badge 提示工具未关（提示词与开关分处两页）', async () => {
+    // 提示词编辑器在本页、工具开关在填表页：自定义后必须在本页就能看出工具还开着。
     const { mount } = await mountTablePage({
       overrideSettings: (settings) => {
         settings.tableFillNativeToolsEnabled = true;

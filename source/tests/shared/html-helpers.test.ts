@@ -1,3 +1,7 @@
+/**
+ * tests/shared/html-helpers.test.ts
+ * HTML 工具函数 单元测试
+ */
 import { describe, it, expect } from 'vitest';
 import {
   escapeHtml_ACU,

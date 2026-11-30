@@ -13,6 +13,8 @@ function getLorebookReadErrorMessage_ACU(error: unknown): string {
 }
 
 export function classifyLorebookReadError_ACU(error: unknown): LorebookReadErrorCategory_ACU {
+  // 1. strict 结构优先：真实 readContext 路径的 StrictLorebookReadError 是唯一真实载体，
+  //    其 message 固定为 `StrictLorebookRead:<status>`，message 匹配必然失效。
   if (isStrictLorebookReadError_ACU(error)) {
     const strict = error as {
       status?: unknown;
@@ -22,6 +24,7 @@ export function classifyLorebookReadError_ACU(error: unknown): LorebookReadError
     if (strict.status === 'scope_changed') return 'scope_changed';
     if (strict.status === 'read_failed') {
       const failedBooks = Array.isArray(strict.failedBooks) ? strict.failedBooks : [];
+      // 仅当全部书级失败都是 not-found 时才隔离；mixed/unknown 必须失败关闭。
       if (failedBooks.length > 0 && failedBooks.every(failure => failure?.errorCategory === 'lorebook_not_found')) {
         return 'lorebook_not_found';
       }
@@ -29,6 +32,7 @@ export function classifyLorebookReadError_ACU(error: unknown): LorebookReadError
     return 'unknown';
   }
 
+  // 2. 命名 host API 缺失错误：required gateway 的唯一失败形态。
   if (error && typeof error === 'object' && (error as { name?: unknown }).name === 'WorldbookHostApiUnavailableError_ACU') {
     return 'api_unavailable';
   }
@@ -55,6 +59,11 @@ export function isLorebookReadNotFoundError_ACU(error: unknown): boolean {
   return classifyLorebookReadError_ACU(error) === 'lorebook_not_found';
 }
 
+/**
+ * 纯 duck-typing 的 StrictLorebookReadError 识别。
+ * 不 import pipeline，避免 plot-runtime-scope → pipeline → runtime 的循环依赖。
+ * 仅检查有限白名单字段，不读取 message/stack。
+ */
 export function isStrictLorebookReadError_ACU(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const candidate = error as {
@@ -77,6 +86,14 @@ export function isStrictLorebookReadError_ACU(error: unknown): boolean {
     && Array.isArray(candidate.staleBookNames);
 }
 
+/**
+ * 统一运行时错误安全摘要：
+ * - strict 错误 → strict 白名单摘要；
+ * - 命名 host API 不可用 → 只输出 operation；
+ * - 已安全摘要对象 → 原样规范化透传（防止阶段摘要二次压缩为 unknown）；
+ * - 其余 → 安全分类。
+ * 任何分支都不复制原始 message/stack/宿主正文。
+ */
 export function summarizeLorebookRuntimeError_ACU(error: unknown): Record<string, unknown> | null {
   if (isStrictLorebookReadError_ACU(error)) {
     return { category: 'strict_lorebook_read', ...summarizeStrictLorebookReadError_ACU(error) };
@@ -97,6 +114,10 @@ export function summarizeLorebookRuntimeError_ACU(error: unknown): Record<string
   return { category: classifyLorebookReadError_ACU(error) };
 }
 
+/**
+ * 规范化已安全摘要对象：只允许白名单字段，拒绝任意附加字段，避免日志注入。
+ * 用于阶段摘要透传（clearFinalGenerationGreenlights → plot-task-engine → plot-runtime-phase）。
+ */
 export function normalizeSafePreflightSummary_ACU(error: unknown): Record<string, unknown> {
   const candidate = (error && typeof error === 'object' ? error : {}) as Record<string, unknown>;
   const stringFields: Array<[string, unknown]> = [
@@ -132,6 +153,10 @@ export function normalizeSafePreflightSummary_ACU(error: unknown): Record<string
   return normalized;
 }
 
+/**
+ * 安全摘要：只输出白名单结构化字段，绝不复制 message/stack。
+ * 供 plot runtime 顶层与日志使用；pipeline 内可委托本实现避免双份漂移。
+ */
 export function summarizeStrictLorebookReadError_ACU(error: unknown) {
   if (!isStrictLorebookReadError_ACU(error)) return null;
   const candidate = error as {

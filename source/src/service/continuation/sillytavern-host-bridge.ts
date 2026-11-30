@@ -5,6 +5,11 @@ import type { ContinuationOrchestrator_ACU } from './continuation-orchestrator';
 import { ContinuationHostGenerationBridge_ACU } from './host-generation-bridge';
 import { SillyTavernHostTurnAdapter_ACU } from './host-turn-adapter';
 
+/**
+ * Production host composition for a continuation orchestrator.
+ * Registration is intentionally explicit: no UI or bootstrap path may create a
+ * second concurrent continuation dispatcher by importing this module.
+ */
 export function createSillyTavernContinuationHostBridge_ACU(
   orchestrator: Pick<ContinuationOrchestrator_ACU, 'readPendingHostTurn' | 'readAutoContinueState' | 'recordHostTurn' | 'bindHostTurnGeneration' | 'confirmCurrentTurn' | 'rejectHostTurnForMissingTags' | 'rejectHostTurnForShortGeneration' | 'rejectHostTurnForFailedGeneration' | 'pauseForHostInputFailure' | 'pauseForHostResultFailure' | 'failHostTurnForStoppedGeneration' | 'retryCurrentTurn' | 'continueTask'>,
 ): ContinuationHostGenerationBridge_ACU {
@@ -33,6 +38,7 @@ export function createSillyTavernContinuationHostBridge_ACU(
     wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
     materializationRetries: 3,
     materializationRetryDelayMs: 100,
+    // 坏标签楼交还宿主 regenerate 与自动填表防抖的互斥：见 host-generation-bridge 的 [双写互斥] 注释。
     invalidatePendingAutoFill: () => clearAutoFillDebounce_ACU(),
   });
 }

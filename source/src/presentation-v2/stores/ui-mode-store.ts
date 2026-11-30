@@ -1,3 +1,9 @@
+/**
+ * ui-mode-store — 基础模式 / 高手模式切换。
+ *
+ * 这是新 UI 自己的展示模式，不写入旧 settings_ACU。基础模式只保留一个
+ * “基础配置”入口；高手模式恢复完整工作台。
+ */
 import { defineStore } from 'pinia';
 import { readSection, writeSection } from './persistence';
 

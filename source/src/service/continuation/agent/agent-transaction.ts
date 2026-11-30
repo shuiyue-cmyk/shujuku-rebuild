@@ -1,3 +1,14 @@
+/**
+ * service/continuation/agent/agent-transaction.ts — 资料模块写集事务
+ *
+ * 默认仍是整份拒绝：任一条目不合规就抛错，调用方拿不到部分结果。
+ * 传入 onViolation 且回调不抛时，按模块隔离：无违规模块入库并推进自己的 revision，
+ * 违规模块保持原值并写入 snapshot.pendingFixes。核心防线仍是「漏写不等于删除」。
+ *
+ * TT 适配（相对上游 787afc1）：保留 allowedEvidenceIndexes 年代学 AI 楼层门
+ * （P1 加固，不弱化）；六个 id 键模块走写集事务，userRequirements 单例只保留
+ * 修订号（全量替换走快照整写，不经 delta）。
+ */
 
 import { ContinuationValidationError_ACU, createContinuationError_ACU } from '../model';
 import {
@@ -50,8 +61,10 @@ function assertWritePermission_ACU(delta: AgentModuleDelta_ACU, allowedWrites: r
 }
 
 export interface AgentModuleApplyOptions_ACU {
+  /** 不传则违规模块抛错，整次调用没有返回值。传入且不抛时，该模块记入 pendingFixes，其余模块继续。 */
   onViolation?: (message: string, details?: Record<string, unknown>) => void;
   agentName?: string;
+  /** 结算窗口：delta 落库成功时只清除窗口内的同模块缺口，窗口外的保留。缺省保持旧行为（全清）。 */
   settlementRange?: { start: number; end: number };
 }
 
@@ -113,6 +126,7 @@ function recordPendingFix_ACU(
 function clearPendingModule_ACU(pending: AgentPendingFix_ACU[], module: AgentPendingFix_ACU['module'], range?: { start: number; end: number }): void {
   for (let index = pending.length - 1; index >= 0; index -= 1) {
     if (pending[index].module !== module) continue;
+    // 有结算窗口时只清窗口内的缺口，窗口外的（未来工作）保留。
     if (range) {
       const item = pending[index];
       const itemStart = item.rangeStartIndex ?? range.start;
@@ -158,6 +172,7 @@ function unchangedApply_ACU(snapshot: AgentModuleSnapshot_ACU): AgentModuleApply
   return { snapshot, pendingFixes: snapshot.pendingFixes, appliedModules: [] };
 }
 
+/** 第 6 形参兼容旧调用（allowedEvidenceIndexes: Set）与上游形状（options）。 */
 function normalizeModuleApplyTail_ACU(
   sixth: ReadonlySet<number> | AgentModuleApplyOptions_ACU | undefined,
   seventh: AgentModuleApplyOptions_ACU | undefined,
@@ -167,6 +182,12 @@ function normalizeModuleApplyTail_ACU(
   return { allowedEvidenceIndexes: undefined, options: seventh };
 }
 
+/**
+ * 用「子代理读到资料的那一刻」的运行时修订号覆盖模型自报版本。
+ * @param delta 子代理返回的写集
+ * @param readRevisions 渲染读集材料时捕获的快照修订号
+ * @returns 新的 delta；仅覆盖实际触碰模块，未触碰模块的声明保持不参与提交
+ */
 export function mergeAgentDeltaRevisions_ACU(delta: AgentModuleDelta_ACU, readRevisions: AgentModuleRevisions_ACU): AgentModuleDelta_ACU {
   const merged: AgentModuleDelta_ACU['expectedRevisions'] = { ...delta.expectedRevisions };
   for (const module of collectTouchedModules_ACU(delta)) {
@@ -235,6 +256,8 @@ function applyInfoGapDelta_ACU(existing: AgentInfoGapEntry_ACU[], items: AgentIn
     if (!item.topic.trim()) reject_ACU(`信息差条目 ${item.id} 的 topic 不能为空`, { id: item.id });
     const current = byId.get(item.id);
     let revealIndex = item.revealIndex;
+    // 仅修复既有同处未揭示条目的历史回显残留；本地 fold 已把持久化 unrevealed 条目的 revealIndex 归一为 null，
+    // 上游“楼层号相同”判据恒不命中，故以既有同处 unrevealed 为准（脏楼层同值或已归一 null 均可修）；新建、显式变更或不同楼层仍拒绝。
     if (item.revealStatus === 'unrevealed' && item.revealIndex !== null) {
       if (current?.revealStatus === 'unrevealed' && (current.revealIndex === item.revealIndex || current.revealIndex === null)) revealIndex = null;
       else reject_ACU(`信息差条目 ${item.id} 标记为未揭示，揭示楼层必须为空`, { id: item.id, revealIndex: item.revealIndex });
@@ -273,10 +296,12 @@ function applyInfoGapPatches_ACU(entries: AgentInfoGapEntry_ACU[], patches: Agen
       revealStatus: patch.revealStatus ?? current.revealStatus,
       revealIndex: 'revealIndex' in patch ? patch.revealIndex! : current.revealIndex,
     };
+    // 合并结果必须满足与 upsert 相同的一致性规则：把计划写成事实的典型症状在 patch 路径同样要拦。
     if (merged.revealStatus === 'unrevealed' && merged.revealIndex !== null
       && patch.revealStatus === 'unrevealed'
       && !Object.prototype.hasOwnProperty.call(patch, 'revealIndex')
       && Object.keys(patch).length === 2) {
+      // 仅明确回退状态时，旧揭示楼层可确定是历史残留脏字段；成对清空，避免阻断主流程。
       merged.revealIndex = null;
     }
     if (merged.revealStatus === 'unrevealed' && merged.revealIndex !== null) {
@@ -290,6 +315,10 @@ function applyInfoGapPatches_ACU(entries: AgentInfoGapEntry_ACU[], patches: Agen
   return [...byId.values()];
 }
 
+/**
+ * 全书方向在任何时刻只能有一条活跃条目。允许在同一份 delta 里先 retire 旧的再 upsert 新的，
+ * 因此判定放在全部条目应用完之后，而不是逐条拦截。
+ */
 function assertSingleActiveStoryScope_ACU(entries: readonly AgentStoryArcEntry_ACU[]): void {
   const active = entries.filter(entry => entry.scope === 'story' && !entry.retired);
   if (active.length > 1) {
@@ -355,6 +384,7 @@ function assertStoryArcContractShape_ACU(entries: readonly AgentStoryArcEntry_AC
   }
 }
 
+/** 验证卷台阶的生命周期；阶段完成与卷完成是两层事实，不能互相替代。 */
 function assertVolumeLifecycle_ACU(
   previous: readonly AgentStoryArcEntry_ACU[],
   next: readonly AgentStoryArcEntry_ACU[],
@@ -389,6 +419,9 @@ function assertVolumeLifecycle_ACU(
     }
   }
 
+  // 旧快照可能已经因并发/历史写入留下多个 active 卷；只要本次原子写集应用后
+  // 恢复为一个 active，就允许先 retire 旧卷完成修复。真正的歧义由下面的
+  // next 状态唯一性校验拦截，而不是把可修复的旧状态永久锁死。
   for (const volume of volumes) {
     if (previousById.has(volume.id)) continue;
     assertCompleteVolumeContract_ACU(volume, 'new');
@@ -436,6 +469,12 @@ function assertVolumeLifecycle_ACU(
   }
 }
 
+/**
+ * 应用年代学写集。核心防线有三条：
+ * 1. 时间事实必须有真实正文证据，且证据不得越过本次结算水位——未来楼层不是已发生事实。
+ * 2. retire 必须命中既有条目并给理由；漏写不等于删除。
+ * 3. 任一条目失败即整份 delta 拒绝，不做部分登记。
+ */
 function applyChronologyDelta_ACU(
   existing: AgentChronologyEntry_ACU[],
   items: AgentChronologyDeltaItem_ACU[],
@@ -484,6 +523,10 @@ function applyChronologyDelta_ACU(
   return [...byId.values()];
 }
 
+/**
+ * 应用年代学栏级修补（patch 通道）。
+ * 只有显式出现的字段被修改；证据补丁仍按结算水位 + AI 楼层门校验；防线与 upsert 同强度。
+ */
 function applyChronologyPatches_ACU(
   existing: AgentChronologyEntry_ACU[],
   patches: AgentChronologyPatch_ACU[],
@@ -544,12 +587,15 @@ function applyStoryArcDelta_ACU(existing: AgentStoryArcEntry_ACU[], items: Agent
       continue;
     }
     const previous = byId.get(item.id);
+    // 对既有条目重复 upsert 时，省略或留空的字段沿用原值：主 Agent 常按惯性每轮派总纲“更新”，
+    // 若把省略当成清空，几轮下来 escalation / withheld 会被抹掉、active 卷会被打回 planned。
     const title = item.title.trim() || previous?.title || '';
     const direction = item.direction.trim() || previous?.direction || '';
     const escalation = item.escalation.trim() || previous?.escalation || '';
     const withheld = item.withheld.trim() || previous?.withheld || '';
     const status = item.statusProvided || !previous ? item.status : previous.status;
     if (!title) reject_ACU(`总纲条目 ${item.id} 的 title 不能为空`, { id: item.id });
+    // direction 是这个模块存在的意义：没有方向的条目只是一个标题，对大纲毫无约束力。
     if (!direction) reject_ACU(`总纲条目 ${item.id} 的 direction 不能为空，必须写清谁追求什么、对抗什么`, { id: item.id });
     if (item.scope === 'volume' && !escalation) {
       reject_ACU(`卷台阶 ${item.id} 必须写 escalation：本卷冲突抬到什么高度、收在哪`, { id: item.id });
@@ -562,6 +608,7 @@ function applyStoryArcDelta_ACU(existing: AgentStoryArcEntry_ACU[], items: Agent
       escalation,
       withheld,
       status,
+      // 进度锚只增不减：upsert 不携带 stageNumbers 时保留既有记录，避免改一次方向就把承载历史抹平。
       stageNumbers: item.stageNumbers.length ? normalizeStageNumbers_ACU(item.stageNumbers) : (previous ? previous.stageNumbers : []),
       completionStageNumber: item.completionStageNumber ?? (previous?.completionStageNumber ?? null),
       completionState: item.completionState || previous?.completionState || '',
@@ -617,6 +664,17 @@ function applyStoryArcPatches_ACU(entries: AgentStoryArcEntry_ACU[], patches: Ag
   return next;
 }
 
+/**
+ * 把一份子代理写集事务应用到快照上。
+ * @param snapshot 当前快照
+ * @param delta 子代理返回的写集
+ * @param allowedWrites 该子代理被授权的模块名列表
+ * @param settledIndex 本次结算的水位楼层，用于记录条目变动楼层
+ * @param completedStageNumbers 真实完成的阶段编号（卷台阶生命周期校验）
+ * @param sixth 旧形状的 allowedEvidenceIndexes（年代学 AI 楼层白名单）或容错 options
+ * @param seventh 容错 options（第六参为 Set 时在此传）
+ * @returns 被写入模块的 revision 各自 +1；容错模式下违规模块留在 pendingFixes
+ */
 export function applyAgentModuleDelta_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   delta: AgentModuleDelta_ACU,
@@ -692,8 +750,14 @@ export function applyAgentModuleDelta_ACU(
   return { snapshot: next, pendingFixes: pending, appliedModules: applied };
 }
 
+/** 百科资料库条目 ID 前缀；模型漏写 id 时由运行时按此前缀顺延分配。 */
 export const AGENT_WEB_REF_ID_PREFIX_ACU = 'WR-';
 
+/**
+ * 分配下一个可用的百科资料库 ID。按既有 WR-### 最大序号 +1，避免与退休条目撞号。
+ * @param existing 当前全部条目（含退休）
+ * @param taken 本次写集里已占用的 id
+ */
 export function nextAgentWebRefId_ACU(existing: readonly AgentWebRefEntry_ACU[], taken: ReadonlySet<string> = new Set()): string {
   let max = 0;
   for (const id of [...existing.map(entry => entry.id), ...taken]) {
@@ -703,6 +767,17 @@ export function nextAgentWebRefId_ACU(existing: readonly AgentWebRefEntry_ACU[],
   return `${AGENT_WEB_REF_ID_PREFIX_ACU}${String(max + 1).padStart(3, '0')}`;
 }
 
+/**
+ * 应用 web-researcher 的百科资料库写集。与叙事模块同一防线：retire 必须命中且给理由、
+ * 任一条目失败整份拒绝、修订号并发校验；upsert 对既有条目按 id 覆盖但保留首次入库时间。
+ * 写入不推进结算水位——百科条目不是正文事实。
+ * @param snapshot 当前快照
+ * @param output 子代理运行时已把 pageRef 回填成完整条目的输出
+ * @param expectedRevision 子代理读到资料那一刻的 webRefs 修订号；与当前不一致即拒绝
+ * @param nowOrOptions 入库时间（数字）或容错 options（对象）
+ * @param maybeOptions 容错 options（第四参为时间时在此传）
+ * @returns 应用后的新快照；webRefs 修订号 +1（无实际变更时原样返回）。容错模式下失败模块不入库。
+ */
 export function applyAgentWebRefsDelta_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   output: AgentResearcherOutput_ACU,
@@ -757,6 +832,7 @@ export function applyAgentWebRefsDelta_ACU(
     const brief = patch.brief?.trim() || current!.brief;
     if (!title) reject_ACU(`百科条目 ${patch.id} 的 title（名称）不能为空`, { id: patch.id });
     if (!brief) reject_ACU(`百科条目「${title}」的 brief（一句话简介）不能为空`, { id: patch.id });
+    // 给了 pageRef 的 patch 已由运行时回填新来源：换源入库刷新 fetchedAt；未给的只改内容栏
     const refreshed = patch.url !== undefined;
     if (refreshed && !patch.url!.trim()) reject_ACU(`百科条目 ${patch.id} 缺少 url（pageRef 未能解析到已抓取页面）`, { id: patch.id });
     byId.set(patch.id, {
@@ -792,11 +868,22 @@ export function applyAgentWebRefsDelta_ACU(
   }
 }
 
+/** 渲染当前活跃约束清单，用于拒绝回显，让主 Agent 看到可引用的 id 与原文后自我修正。 */
 function renderActiveConstraintList_ACU(snapshot: AgentModuleSnapshot_ACU): string {
   if (!snapshot.constraints.length) return '（当前没有任何活跃约束）';
   return snapshot.constraints.map(item => `${item.id}：${item.text}`).join('；');
 }
 
+/**
+ * 登记主 Agent 裁决后的长期约束。增量语义：add 只写新增文本，retire 只写要废除的
+ * 条目（按 id 或原文精确匹配）。漏写既有条目不等于删除；重复登记已有文本幂等跳过。
+ * @param snapshot 当前快照
+ * @param add 新增的约束文本
+ * @param retire 废除的约束（id 或原文）
+ * @param settledIndex 登记时的水位楼层
+ * @param options 容错 options：传入且不抛时失败记入 pendingFixes 而不是抛错
+ * @returns 应用后的新快照；有实际变更时 constraints 的 revision +1，否则原样返回
+ */
 export function applyAgentConstraintRegistration_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   add: readonly string[],
@@ -822,6 +909,7 @@ export function applyAgentConstraintRegistration_ACU(
   const addTexts: string[] = [];
   for (const raw of add) {
     const text = raw.trim();
+    // 重复登记既有文本（含旧全量形态重抄整份清单）幂等跳过，不再构成拒绝理由。
     if (!text || existingTexts.has(text)) continue;
     existingTexts.add(text);
     addTexts.push(text);
@@ -854,7 +942,13 @@ export function applyAgentConstraintRegistration_ACU(
   }
 }
 
+/* ===================== *ViaSql 兼容入口 =====================
+ * 原先在 JSON 事务链之后再物化一份 sql.js 易失视图复算校验，但失败一律被 catch 吞掉、
+ * 照常返回 JSON 链结果——这层校验对结果没有任何影响，只是每次结算/修复/约束登记都多建一个库。
+ * 已移除复算；保留异步签名，调用方不变。业务校验、证据门与 pendingFixes 语义全部在 JSON 事务链里。
+ */
 
+/** applyAgentModuleDelta_ACU 的兼容入口（异步签名保留）。 */
 export async function applyAgentModuleDeltaViaSql_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   delta: AgentModuleDelta_ACU,
@@ -867,6 +961,7 @@ export async function applyAgentModuleDeltaViaSql_ACU(
   return applyAgentModuleDelta_ACU(snapshot, delta, allowedWrites, settledIndex, completedStageNumbers, sixth as ReadonlySet<number>, seventh);
 }
 
+/** applyAgentWebRefsDelta_ACU 的兼容入口（异步签名保留）。 */
 export async function applyAgentWebRefsDeltaViaSql_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   output: AgentResearcherOutput_ACU,
@@ -879,6 +974,7 @@ export async function applyAgentWebRefsDeltaViaSql_ACU(
     : applyAgentWebRefsDelta_ACU(snapshot, output, expectedRevision, nowOrOptions, maybeOptions);
 }
 
+/** applyAgentConstraintRegistration_ACU 的兼容入口（异步签名保留）。 */
 export async function applyAgentConstraintRegistrationViaSql_ACU(
   snapshot: AgentModuleSnapshot_ACU,
   add: readonly string[],

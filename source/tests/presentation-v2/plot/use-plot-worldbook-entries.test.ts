@@ -1,4 +1,8 @@
-// @vitest-environment jsdom
+/**
+ * usePlotWorldbookEntries 单元测试
+ *
+ * @vitest-environment jsdom
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 function makeEntry(uid: number, comment: string, enabled = true) {
@@ -168,6 +172,7 @@ describe('usePlotWorldbookEntries', () => {
       { uid: 2, disabled: true, isConstant: true, agentTakeoverState: 'taken_over', checked: false },
       { uid: 4, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
       { uid: 5, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
+      // 命中屏蔽词的条目也列出，默认不勾选。
       { uid: 6, disabled: false, isConstant: false, agentTakeoverState: 'native', checked: false },
     ]);
     expect(settings.plotSettings.plotWorldbookConfig.enabledEntries.MyBook).toEqual([]);
@@ -243,6 +248,7 @@ describe('usePlotWorldbookEntries', () => {
   });
 
 
+  // 读取失败（服务层同样返回空数组）不能被当成「条目已不存在」清空勾选，也不能写入空的首次默认。
   it('R10A-06：某本书读取失败时保留已有勾选，不落盘', async () => {
     settings = createSettings();
     settings.plotSettings.plotWorldbookConfig.enabledEntries = { X: [1, 2] };

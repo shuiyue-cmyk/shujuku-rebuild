@@ -1,3 +1,7 @@
+/**
+ * tests/service/decision-recall/decision-recall-context.test.ts
+ * 决策召回的前文：最近两楼 AI 回复，去掉思考 / 状态栏 / MVU 变量块与残留标签，跳过用户楼、隐藏楼与工具楼。
+ */
 import { describe, expect, it } from 'vitest';
 import {
   cleanDecisionRecallFloorText_ACU,

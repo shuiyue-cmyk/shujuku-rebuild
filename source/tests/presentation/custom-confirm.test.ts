@@ -80,6 +80,7 @@ describe('custom confirm', () => {
     const dialog = topLevelWindowMock_ACU.document.getElementById('acu-test-custom-confirm') as HTMLElement;
     expect(overlay).toBeTruthy();
     expect(dialog).toBeTruthy();
+    // full-bleed 遮罩 = backdrop；居中确认框 = free-window（宿主不钳制其 top/left）
     expect(overlay.getAttribute('data-tt-mobile-surface')).toBe('backdrop');
     expect(dialog.getAttribute('data-tt-mobile-surface')).toBe('free-window');
   });

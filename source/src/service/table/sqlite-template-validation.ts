@@ -2,9 +2,14 @@ import { SqliteEngine } from '../../data/sqlite/sqlite-engine';
 import { SyncBridge } from '../../data/sqlite/sync-bridge';
 
 export interface StrictHydrateOptions_ACU {
+    /** 仅运行时导入允许将无法执行的显式 DDL 降级为 fallback schema。 */
     allowRuntimeDdlFallback?: boolean;
 }
 
+/**
+ * 使用生产 SyncBridge 路径执行真实 SQLite hydrate。
+ * 成功意味着 DDL 与全部 snapshot 行已经在临时 SQLite 中实际执行。
+ */
 export async function hydrateTableDataStrict_ACU(
     tableData: Record<string, any>,
     options: StrictHydrateOptions_ACU = {},

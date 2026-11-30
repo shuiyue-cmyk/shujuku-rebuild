@@ -1,7 +1,14 @@
+/**
+ * service/plot/plot-state.ts — 剧情推进运行时状态 + 纯逻辑函数
+ *
+ * 原旧弹窗剧情编辑器（已删除）中的非 DOM 状态。
+ * 这些状态变量和函数不涉及 DOM 操作。
+ */
 
 import { DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
 import { saveSettings_ACU } from '../settings/settings-service';
 
+// ═══ 状态变量 ═══
 
 export let activePlotEditorSettings_ACU: any = null;
 export let currentPlotTaskEditorId_ACU = '';
@@ -12,11 +19,13 @@ export let currentEditablePlotPresetState_ACU = {
   source: '',
 };
 
+// ═══ setter 函数 ═══
 
 export function _set_activePlotEditorSettings_ACU(v: any) { activePlotEditorSettings_ACU = v; }
 export function _set_currentPlotTaskEditorId_ACU(v: any) { currentPlotTaskEditorId_ACU = v; }
 export function _set_currentEditablePlotPresetState_ACU(v: any) { currentEditablePlotPresetState_ACU = v; }
 
+// ═══ 纯逻辑函数 ═══
 
 export function buildDefaultPlotPromptGroup_ACU({ mainAContent = '', mainBContent = '' } = {}) {
     const src = DEFAULT_PLOT_PROMPT_GROUP_ACU;

@@ -15,6 +15,10 @@ const h = vi.hoisted(() => ({
   invalidate: vi.fn(),
   remove: vi.fn(),
   removeStrict: vi.fn(),
+  // V1 归档与 V2 镜像 flush 必须分开记账。生产 flush 队列根本不 import V1 归档
+  // （summary-vector-index-flush-queue.ts:17-22 只取 scopeKey / findSummaryTable /
+  // runScopeMutation，:523 只调 flushSummaryVectorMirrorNow_ACU）。两者曾共用一个 spy，
+  // 于是「flush 走的是哪条链」在断言里完全不可见。
   archiveV1: vi.fn(),
   archiveV2: vi.fn(),
   rebuild: vi.fn(),
@@ -30,6 +34,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 vi.mock('../../../src/shared/utils', () => ({
   logDebug_ACU: vi.fn(),
   logWarn_ACU: vi.fn(),
+  // cooldown 指纹用稳定哈希，保证 flush 侧与 archive mock 的 credentialFingerprint 一致。
   hashUserInput_ACU: (text: string) => `hash:${text}`,
 }));
 vi.mock('../../../src/data/storage/vector-index-hot-cache', () => ({
@@ -138,12 +143,19 @@ describe('summary-vector-index flush queue scope', () => {
 
     await expect(flushSummaryVectorIndexTaskNow_ACU(scopeA)).resolves.toMatchObject({ success: true });
     expect(h.archiveV2).toHaveBeenCalledWith(expect.objectContaining({ isolationKey: 'iso-a', sourceTableKey: 'summary-a' }));
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     expect(isSummaryVectorIndexDirtyForRealign_ACU(scopeA)).toBe(false);
     expect(isSummaryVectorIndexDirtyForRealign_ACU(scopeB)).toBe(true);
     clearSummaryVectorIndexDirtyForRealign_ACU(scopeB);
   });
 
+  // 「分隔符输入无碰撞」这条性质由 scope key 的真实实现决定，而本文件把
+  // buildSummaryVectorIndexArchiveScopeKey_ACU mock 成了 JSON.stringify([...])。旧用例放在
+  // 这里断言，等于断言 mock 自己；且旧输入 ('a::b','c','d') 与 ('a','b::c','d') 在任何
+  // 朴素分隔符方案下都不会碰撞，是恒真的同义反复。该性质的权威证明在
+  // tests/shared/summary-vector-index-scope.test.ts（未 mock，直接跑真实序列化）。
+  // 本条只保留本文件独有的部分：dirty state 注册表按 scope 隔离，清 A 不影响 B。
   it('dirty state 按 scope 隔离：清除一个 scope 不影响另一个', () => {
     const scopeA = buildSummaryVectorIndexFlushScopeKey_ACU('chat-a', 'iso-a', 'summary-a');
     const scopeB = buildSummaryVectorIndexFlushScopeKey_ACU('chat-b', 'iso-b', 'summary-b');
@@ -175,6 +187,7 @@ describe('summary-vector-index flush queue scope', () => {
       isolationKey: 'default',
     }));
     expect(h.archiveV2).toHaveBeenCalledWith(expect.objectContaining({ isolationKey: 'default' }));
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     expect(h.logIdentityEvent).toHaveBeenCalledWith(
       'debug',
@@ -210,6 +223,7 @@ describe('summary-vector-index flush queue scope', () => {
     }));
     expect(h.remove).not.toHaveBeenCalled();
     expect(h.archiveV2).toHaveBeenCalledWith(expect.objectContaining({ isolationKey: 'default', expectedFlushGeneration: 8 }));
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -218,6 +232,7 @@ describe('summary-vector-index flush queue scope', () => {
     h.task = task(scope, { isolationKey: 'iso-b' });
     await expect(flushSummaryVectorIndexTaskNow_ACU(scope)).resolves.toMatchObject({ reason: 'flush_scope_mismatch' });
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -260,6 +275,7 @@ describe('summary-vector-index flush queue scope', () => {
 
     await expect(flushSummaryVectorIndexTaskNow_ACU(scope)).resolves.toMatchObject({ success: true, skipped: true, reason: 'flush_scope_invalidated' });
     expect(h.archiveV2).toHaveBeenCalledWith(expect.objectContaining({ expectedFlushScopeKey: scope, expectedFlushGeneration: 0 }));
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     expect(h.upsert).toHaveBeenCalledTimes(1);
   });
@@ -292,6 +308,7 @@ describe('summary-vector-index flush queue scope', () => {
       legacyScopeKey: 'flush::chat-a', canonicalScopeKey: canonicalScope,
     }));
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -310,6 +327,8 @@ describe('summary-vector-index flush queue scope', () => {
   it("restore 清除闸只拒绝非字符串身份：isolationKey 为空串的 task 保留（scopeKey 才是归属判据）", async () => {
     h.isolationKey = 'iso-a';
     const activeScope = buildSummaryVectorIndexFlushScopeKey_ACU('chat-a', 'iso-a', 'summary-a');
+    // 真值判断 !task.isolationKey 会把默认槽空串当成"身份不完整的旧版 task"直接删除，
+    // 待归档的 flush 任务因此静默丢失；清除条件必须只拒绝缺失/非字符串身份。
     h.list.mockResolvedValue([task(activeScope, { isolationKey: '', status: 'queued' })]);
 
     await expect(restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU()).resolves.toBe(1);
@@ -343,6 +362,7 @@ describe('summary-vector-index flush queue scope', () => {
 
     await expect(flushSummaryVectorIndexTaskNow_ACU('flush::chat-a')).resolves.toMatchObject({ reason: 'flush_legacy_scope_quarantined' });
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -384,6 +404,7 @@ describe('summary-vector-index flush queue scope', () => {
       expectedFlushScopeKey: scope,
       expectedFlushGeneration: 0,
     }));
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     expect(h.markReadyIfGenerationMatches).toHaveBeenCalledWith(scope, 0);
     expect(h.remove).not.toHaveBeenCalled();
@@ -398,6 +419,7 @@ describe('summary-vector-index flush queue scope', () => {
     await vi.advanceTimersByTimeAsync(100);
 
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     expect(h.remove).not.toHaveBeenCalled();
   });
@@ -457,6 +479,7 @@ describe('summary-vector-index flush queue scope', () => {
     await vi.advanceTimersByTimeAsync(100);
     await clearSummaryVectorIndexFlushQueueForCurrentScope_ACU({ isolationKey: 'iso-a', sourceTableKey: 'summary-a' });
     expect(h.archiveV2).toHaveBeenCalledWith(expect.objectContaining({ expectedFlushScopeKey: scope, expectedFlushGeneration: 0 }));
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -491,6 +514,7 @@ describe('summary-vector-index flush queue scope', () => {
       'failed_terminal',
       expect.objectContaining({ scopeFingerprint: scope }),
     );
+    // 已 failed_terminal 的 task 在 restore 时不会重挂定时器
     h.list.mockResolvedValue([capturedUpserts.at(-1)]);
     await expect(restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU()).resolves.toBe(0);
   });
@@ -526,6 +550,8 @@ describe('summary-vector-index flush queue scope', () => {
       'warn', 'flush', 'credential_cooldown_armed',
       expect.objectContaining({ scopeFingerprint: 'credential-fingerprint' }),
     );
+    // 同凭据但不同 scope：cooldown 生效，不再发起 archive（避免重复扣费）。
+    // 切到另一个聊天（chat-b）：其 scope 独立，但同凭据 cooldown 拦截。
     h.chatKey = 'chat-b';
     const scopeB = buildSummaryVectorIndexFlushScopeKey_ACU('chat-b', 'iso-a', 'summary-a');
     h.task = task(scopeB, { chatKey: 'chat-b' });
@@ -540,6 +566,7 @@ describe('summary-vector-index flush queue scope', () => {
       reason: 'credential_cooldown',
     });
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     expect(cooldownUpserts.at(-1)).toMatchObject({ scopeKey: scopeB, status: 'failed_terminal' });
   });
@@ -548,6 +575,8 @@ describe('summary-vector-index flush queue scope', () => {
     const scope = buildSummaryVectorIndexFlushScopeKey_ACU('chat-a', 'iso-a', 'summary-a');
     h.task = task(scope);
     const capturedUpserts: any[] = [];
+    // 模拟 hot-cache 层语义：claim（status→flushing）时 attemptCount 自增，
+    // 其余 upsert 保留 attemptCount 并同步 h.task 供下一次 get 读取。
     h.upsert.mockImplementation(async (input: any) => {
       const previousAttempts = Number(h.task?.attemptCount) || 0;
       const next = {
@@ -570,6 +599,7 @@ describe('summary-vector-index flush queue scope', () => {
     });
     const failureRecord = capturedUpserts.find((record) => record.status === 'failed_retryable');
     expect(failureRecord).toBeTruthy();
+    // attemptCount=1 → 退避 2.5s；定时器到期后自动重试并成功。
     expect(h.archiveV2).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(2500);
     expect(h.archiveV2).toHaveBeenCalledTimes(2);
@@ -598,6 +628,7 @@ describe('summary-vector-index flush queue scope', () => {
     const finalRecord = capturedUpserts.at(-1);
     expect(finalRecord).toMatchObject({ status: 'failed_terminal' });
     expect(String(finalRecord.lastError || '')).toContain('自动重试上限');
+    // failed_terminal 不重排：推进任意时间不再触发 archive。
     expect(h.archiveV2).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(h.archiveV2).toHaveBeenCalledTimes(1);
@@ -610,9 +641,11 @@ describe('summary-vector-index flush queue scope', () => {
 
     await expect(flushSummaryVectorIndexTaskNow_ACU(scope)).resolves.toMatchObject({ reason: 'flush_scope_mismatch' });
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -800,8 +833,10 @@ describe('summary-vector-index flush queue scope', () => {
     h.upsert.mockImplementation(async (input: any) => ({ ...input, attemptCount: 0, updatedAt: Date.now() }));
     await flushSummaryVectorIndexTaskNow_ACU(scope);
 
+    // 手动重建成功（rebuild-service 调用 clearSummaryVectorIndexCredentialCooldowns_ACU）。
     clearSummaryVectorIndexCredentialCooldowns_ACU();
 
+    // 同凭据重新 flush：cooldown 已清除，archive 正常执行。
     h.archiveV2.mockClear();
     h.archiveV2.mockResolvedValueOnce({ success: true, skipped: false, errors: [] });
     h.task = task(scope);
@@ -811,8 +846,10 @@ describe('summary-vector-index flush queue scope', () => {
 
   it('在飞 flushing（running 集命中）即使超过 60s 也不判 stale：不标记失败、不双重 archive', async () => {
     const scope = buildSummaryVectorIndexFlushScopeKey_ACU('chat-a', 'iso-a', 'summary-a');
+    // 任务已 stale（updatedAt 远超 60s），但同 scope 的 flush 正在飞行中：restore 不得误判。
     h.task = task(scope, { status: 'queued', updatedAt: Date.now() - 120_000 });
     h.upsert.mockImplementation(async (input: any) => {
+      // claim（→flushing）沿用旧 updatedAt，构造「在飞 + stale」并存的真实并发形态。
       h.task = { ...h.task, ...input, updatedAt: input.status === 'flushing' ? h.task.updatedAt : Date.now() };
       return h.task;
     });
@@ -826,9 +863,11 @@ describe('summary-vector-index flush queue scope', () => {
     expect(h.task.status).toBe('flushing');
 
     await expect(restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU()).resolves.toBe(1);
+    // 未标记 failed_retryable、未重复 archive（archive 仍是挂起那一次）。
     expect(h.upsert.mock.calls.filter((call: any[]) => call[0]?.status === 'failed_retryable')).toHaveLength(0);
     expect(h.archiveV2).toHaveBeenCalledTimes(1);
 
+    // restore 重挂的定时器到期时，runner 仍在飞 → 直接让位，不发起第二次 archive。
     await vi.advanceTimersByTimeAsync(0);
     expect(h.archiveV2).toHaveBeenCalledTimes(1);
 
@@ -849,8 +888,10 @@ describe('summary-vector-index flush queue scope', () => {
       status: 'failed_retryable',
       lastError: expect.stringContaining('上次 flush 在执行中断后超时'),
     }));
+    // 重排后的定时器到期时重走 flush 入口（旧状态 claim 失败让位），不会直接 archive。
     await vi.advanceTimersByTimeAsync(2500);
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 
@@ -862,9 +903,11 @@ describe('summary-vector-index flush queue scope', () => {
     await expect(restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU()).resolves.toBe(1);
     expect(h.upsert).not.toHaveBeenCalled();
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(0);
     expect(h.archiveV2).not.toHaveBeenCalled();
+    // V2 镜像 flush 是本模块唯一可达的 flush 路径：V1 归档必须零调用
     expect(h.archiveV1).not.toHaveBeenCalled();
   });
 });
