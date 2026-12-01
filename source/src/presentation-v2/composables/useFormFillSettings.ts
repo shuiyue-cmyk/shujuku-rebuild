@@ -164,7 +164,7 @@ const NUMBER_FIELD_META: Array<Omit<FormFillNumberField, "value">> = [
     label: "填表 AI 回复最小长度",
     min: 0,
     step: 1,
-    hint: "填表模型的回复短于此值时按失败重试。0 为不限制。",
+    hint: "从填表回复正文提取修改时，短于此值会重试。0 为不限制。原生工具提交按操作和完成回执校验。",
   },
   {
     key: "tableMaxRetries",

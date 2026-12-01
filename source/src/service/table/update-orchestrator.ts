@@ -7,6 +7,7 @@
 import { currentChatFileIdentifier_ACU, manualExtraHint_ACU, fillRunTargetsStillInPlace_ACU, getTableFillStopSeq_ACU, isAutoUpdatingCard_ACU, isTableFillStopRequested_ACU, latchTableFillStopRequestedSince_ACU, pendingFinalGenerationGreenlights_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
+import type { TableFillToolStageResult_ACU } from '../ai/prompt-builder/table-fill-tool-rounds';
 import type { TableFillRetryTurn_ACU } from '../ai/prompt-builder/table-fill-retry';
 import { clearManualRefillSheetDataInRange_ACU, cleanupCheckpointVectorIndexManifestsAfterCommit_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureManualCatchUpAnchorBeforeTarget_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU, establishManualRefillTemplateRoot_ACU, getChatArray_ACU, rollbackManualRefillRangeSnapshotAtomic_ACU, shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU } from '../chat/chat-service';
 import type { ManualRefillRangeRollbackHandle_ACU } from '../chat/chat-service';
@@ -80,7 +81,7 @@ import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSchemaStaleError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { buildCompatReadonlyGuidance_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
-import { ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
+import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU, TableWriteChatSwitchedError_ACU } from './table-write-transaction';
@@ -531,6 +532,7 @@ export interface GroupFillResponse_ACU {
     error?: string;
     rawError?: string;
     errorCategory?: TableUpdateCommitErrorCategory_ACU;
+    continuationExhausted?: boolean;
     aborted?: boolean;
 }
 
@@ -1112,6 +1114,72 @@ function authorizeSqlStatementsForTargets_ACU(
     return { ok: true, statements: retained, discardedKeys: [...discardedKeys].sort() };
 }
 
+async function stageGroupFillToolSql_ACU(
+    job: GroupFillJob_ACU,
+    sql: string,
+    previous: readonly string[],
+    signal: AbortSignal,
+): Promise<TableFillToolStageResult_ACU> {
+    const scope = job.sqlApplyScope;
+    const lookupData = scope?.runtimeData || job.baseSnapshot;
+    let statements: string[];
+    let discardedKeys: string[] = [];
+    try {
+        statements = rebindSqlMutationIdentifiers_ACU(
+            normalizeSqlStatementsForRuntimeLog_ACU(sql), lookupData as TableDataObject_ACU, scope?.templateData,
+            {
+                requireKnownTables: true,
+                targetSheetKeys: scope?.activeSheetKeys ? new Set(scope.activeSheetKeys) : undefined,
+                requireKnownInsertColumns: true,
+            },
+        );
+        if (!statements.length) return { error: '本批没有可执行的语句。确认完成时请提交空字符串。' };
+        assertNoHiddenPhysicalColumnMutations_ACU(statements, lookupData);
+        if (job.targetSheetKeys?.length) {
+            const allowed = filterSheetKeysByTemplateScope_ACU(job.targetSheetKeys, job.templateScope);
+            const authorization = authorizeSqlStatementsForTargets_ACU(statements, allowed, lookupData);
+            if (authorization.ok === false) {
+                return { error: `本批包含当前任务不允许写入的表。允许写入表：${formatAllowedSheetKeys_ACU(allowed)}。` };
+            }
+            statements = authorization.statements;
+            discardedKeys = authorization.discardedKeys;
+        }
+    } catch (error) {
+        return { error: sanitizeRetryFeedback_ACU(error instanceof Error ? error.message : error) };
+    }
+
+    const previouslyAccepted = new Set(previous);
+    const accepted = statements.filter(statement => !previouslyAccepted.has(statement));
+    const notes: string[] = [];
+    if (accepted.length !== statements.length) notes.push(`已略过 ${statements.length - accepted.length} 条先前接收的操作。`);
+    if (discardedKeys.length) notes.push(`范围外的表未接收：${discardedKeys.join('、')}。`);
+    if (accepted.length) {
+        const staging = createDetachedSqlTableService_ACU();
+        try {
+            const loaded = await staging.loadFromData(job.baseSnapshot as TableDataObject_ACU);
+            signal.throwIfAborted();
+            if (loaded.error || !staging.isReady()) {
+                throw new Error(loaded.error || '填表暂存数据库未能就绪。');
+            }
+            try {
+                // 用同一个基底执行累计语句，保留最终批量提交的分配和执行顺序。
+                const result = staging.applyEditsWithSystemRowIds(
+                    [[...previous, ...accepted].join(';\n')],
+                    job.updateMode,
+                    scope && { ...scope, runtimeSchema: undefined },
+                );
+                if (!result.success) return { error: sanitizeRetryFeedback_ACU(result.error || '本批填表操作暂存失败。') };
+            } catch (error) {
+                return { error: sanitizeRetryFeedback_ACU(error instanceof Error ? error.message : error) };
+            }
+        } finally {
+            staging.dispose();
+        }
+        notes.unshift(`本批已暂存 ${accepted.length} 条操作。`);
+    }
+    return { accepted, note: notes.join('') };
+}
+
 /**
  * 填表基底来自聊天回放，而 SQL 却在 live runtime 上执行。外部脚本用 skipChatSave /
  * isImportMode 写入的行只存在于 runtime，必须在构建任何基底前先写回聊天，
@@ -1634,13 +1702,19 @@ async function collectGroupFillResponseCore_ACU(
                 metrics: { sheetCount: Array.isArray(job.targetSheetKeys) ? job.targetSheetKeys.length : 0 },
             });
             let aiResponse: string;
+            let toolSql: string | undefined;
             try {
                 aiResponse = await callCustomOpenAI_ACU(dynamicContent, effectiveAbortController, {
                     ...(job.requestOptions || {}),
                     tableData: job.baseSnapshot,
                     targetSheetKeys: job.targetSheetKeys,
                     tableFillRetryHistory: [...retryHistory],
-                    onTableFillResponse: (response: string) => { lastAiResponse = response; },
+                    stageTableFillSql: (sql: string, previous: readonly string[]) =>
+                        stageGroupFillToolSql_ACU(job, sql, previous, effectiveAbortController.signal),
+                    onTableFillResponse: (response: string, finalSql?: string) => {
+                        lastAiResponse = response;
+                        toolSql = finalSql;
+                    },
                 });
                 if (!lastAiResponse) lastAiResponse = aiResponse || '';
                 aiWaitSpan.end({ success: true });
@@ -1653,13 +1727,13 @@ async function collectGroupFillResponseCore_ACU(
                 return { job, success: false, attempt, aborted: true };
             }
 
-            // 填表 AI 的输出看「填表 AI 回复最小长度」；正文长度另由批次跳过处的「正文回复最小长度」判断。
+            // 工具提交已按操作校验并确认完成，短小的有效修改与空提交无需再靠回复字数判定。
             const minReplyLength = settings_ACU.tableFillMinResponseLength || 0;
-            if (aiResponse && minReplyLength > 0 && aiResponse.length < minReplyLength) {
+            if (toolSql === undefined && aiResponse && minReplyLength > 0 && aiResponse.length < minReplyLength) {
                 diagnoseResponse('response_below_threshold', attempt);
                 throw new ModelOutputRetryError_ACU(`AI回复过短 (${aiResponse.length} 字符)，低于阈值 (${minReplyLength} 字符)`);
             }
-            const tableEditText = extractCompleteTableEditBlock_ACU(aiResponse || '', settings_ACU.tableEditLastPairOnly !== false);
+            const tableEditText = toolSql ?? extractCompleteTableEditBlock_ACU(aiResponse || '', settings_ACU.tableEditLastPairOnly !== false);
             if (tableEditText === null) {
                 diagnoseResponse('table_edit_block_missing', attempt);
                 throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
@@ -1692,6 +1766,10 @@ async function collectGroupFillResponseCore_ACU(
             if (error?.name === 'AbortError' || String(lastErrorMessage).toLowerCase().includes('aborted') || isStopped()) {
                 diagnoseResponse('user_aborted', attempt);
                 return { job, success: false, attempt, aborted: true };
+            }
+            if (error instanceof RetryableAiResponseError_ACU && error.continuationExhausted) {
+                diagnoseResponse('tool_continuation_exhausted', attempt);
+                return { job, success: false, attempt, error: warnMessage, rawError: warnMessage, errorCategory: 'model', continuationExhausted: true };
             }
             if (lastErrorCategory !== 'model') {
                 diagnoseResponse('request_failed', attempt);
@@ -1871,7 +1949,7 @@ function getMixedSqliteNonSqlResponses_ACU(responses: GroupFillResponse_ACU[]): 
     if (!isSqliteMode()) return [];
     const hasSql = responses.some(isGroupFillSqlResponse_ACU);
     if (!hasSql) return [];
-    return responses.filter(response => !isGroupFillSqlResponse_ACU(response));
+    return responses.filter(response => response.tableEditText !== '' && !isGroupFillSqlResponse_ACU(response));
 }
 
 function buildMixedSqliteFormatError_ACU(nonSqlResponses: GroupFillResponse_ACU[]): string {
@@ -1961,20 +2039,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         };
     }
 
-    const allResponsesAreRuntimeSql = isSqliteMode()
-        && sortedResponses.length > 0
-        && sortedResponses.every(isGroupFillSqlResponse_ACU);
-
-    if (hasSqlResponse && !allResponsesAreRuntimeSql) {
-        return {
-            success: false,
-            modifiedKeys: [],
-            error: 'SQLite 严格模式下 SQL 填表禁止退化为快照写入；请使用 live SQLite runtime 提交或重试本组。',
-            errorCategory: 'model',
-        };
-    }
-
-    if (allResponsesAreRuntimeSql) {
+    if (hasSqlResponse) {
         const operations: TableMutationOperationV2_ACU[] = [];
         const sqlTexts: string[] = [];
         // 与 sqlTexts 一一对应的 response，避免屏蔽后按索引取值错位。
@@ -1985,6 +2050,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         const sqlScopedKeys = (keys: readonly string[]) => filterSheetKeysByTemplateScope_ACU(keys, sqlScope);
 
         for (const response of sortedResponses) {
+            if (response.tableEditText === '') continue;
             const scopedTargets = sqlScopedKeys(response.job.targetSheetKeys || []);
             if ((response.job.targetSheetKeys || []).length > 0 && scopedTargets.length === 0) {
                 logDebug_ACU(`[TemplateScope] ${formatResponseGroupReference_ACU(response)} 的目标表不在模板范围内，已屏蔽其 SQL。`);
@@ -2263,6 +2329,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     const operations: TableMutationOperationV2_ACU[] = [];
 
     for (const response of sortedResponses) {
+        if (response.tableEditText === '') continue;
         let parseResult: any;
         if (isSqliteMode() && typeof response.tableEditText === 'string' && isSqlContent(response.tableEditText)) {
             parseResult = await applySqlEditsToTableDataSnapshot_ACU(
@@ -3492,6 +3559,9 @@ export async function executeCardUpdateCore_ACU(
                 if (collectResult.aborted) {
                     return { success: false, modifiedKeys: [], aborted: true, ...(collectResult.error ? { error: collectResult.error } : {}) };
                 }
+                if (collectResult.continuationExhausted) {
+                    return { success: false, modifiedKeys: [], error: collectResult.error, errorCategory: 'model' };
+                }
                 if (!collectResult.success || !collectResult.aiResponse) {
                     throw new UpdateAttemptError_ACU(
                         collectResult.rawError || collectResult.error || 'AI响应收集失败',
@@ -3739,7 +3809,9 @@ export async function executeCardUpdateCore_ACU(
                     skipChatSave: isImportMode,
                 }, async ({ workingData }) => {
                     let workingTableData = (workingData || {}) as Record<string, any>;
-                    const parseResult: any = parseAndApplyTableEditsToData_ACU(aiResponse, workingTableData, updateMode);
+                    const parseResult: any = collectResult.tableEditText === ''
+                        ? { success: true, modifiedKeys: [] }
+                        : parseAndApplyTableEditsToData_ACU(aiResponse, workingTableData, updateMode);
 
                     let parseSuccess = false;
                     let parsedKeys: string[] = [];
