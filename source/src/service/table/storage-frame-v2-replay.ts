@@ -69,7 +69,7 @@ function buildInflightReplayKey_ACU(
   if (Array.isArray(options.captureBoundaries) && options.captureBoundaries.length > 0) return null;
   // entry 观察回调是调用方私有副作用：共享 core 只会触发启动方的回调，不得去重。
   if (typeof options.onEntryApplied === 'function') return null;
-  if (options.replayEvidence) return null;
+  if (options.replayEvidence || options.reuseVerifiedLatest) return null;
   if (options.signal) return null;
   if (Number(options.yieldBudgetMs) > 0) return null;
   const template = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
@@ -311,6 +311,7 @@ export interface LoadTableStateFromFramesV2Options_ACU {
    * 成功结果才会写入 evidence。绝不持久化。
    */
   replayEvidence?: import('./v2-replay-session').V2ReplayEvidence_ACU | null;
+  reuseVerifiedLatest?: boolean;
   /**
    * 阶段 I：只读 replay 的取消信号（可选）。
    *
@@ -1014,7 +1015,7 @@ function replayCheckpointSchedule_ACU(checkpoint: TableCheckpointV2_ACU, fallbac
 
 function replaceState_ACU(state: TableDataObject_ACU, next: TableDataObject_ACU): void {
   Object.keys(state).forEach(key => delete (state as any)[key]);
-  Object.assign(state, deepClone_ACU(next));
+  Object.assign(state, next);
 }
 
 /**
@@ -1219,16 +1220,15 @@ interface SqlReplayRuntime_ACU {
    * ensureSqlReplayRuntime_ACU（仅进入下一 SQL 段时 JS → SQLite）。
    */
   mode: 'sqlite_loaded' | 'js_materialized';
+  canonicalRows?: boolean;
 }
 
 function normalizeReplayState_ACU(state: TableDataObject_ACU, context: string): void {
-  const candidate = deepClone_ACU(state);
-  const normalization = normalizeCanonicalTableRows_ACU(candidate);
+  const normalization = normalizeCanonicalTableRows_ACU(state);
   const canonicalIssues = [...normalization.errors, ...normalization.removedRows];
   if (canonicalIssues.length > 0) {
     throw new Error(`[V2 Replay] ${context} 行标识不合法：${formatCanonicalRowIssues_ACU(canonicalIssues)}`);
   }
-  replaceState_ACU(state, candidate);
 }
 
 /**
@@ -1243,8 +1243,7 @@ function normalizeReplayState_ACU(state: TableDataObject_ACU, context: string): 
  * Newly constructed candidates (template baselines, freshly built checkpoints)
  * must keep using normalizeReplayState_ACU so new writes stay strict.
  */
-function normalizeHistoricalReplayState_ACU(state: TableDataObject_ACU, context: string): void {
-  const candidate = deepClone_ACU(state);
+function normalizeHistoricalReplayCandidate_ACU(candidate: TableDataObject_ACU, context: string): void {
   const identity = restoreLegacyRowIdentity_ACU(candidate);
 
   // A repair that loses a row or a business cell is an implementation defect,
@@ -1276,7 +1275,6 @@ function normalizeHistoricalReplayState_ACU(state: TableDataObject_ACU, context:
     );
   }
 
-  replaceState_ACU(state, candidate);
 }
 
 function formatLegacyDuplicateRepairDiagnostics_ACU(
@@ -1326,7 +1324,7 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
       canonicalReasons: [...normalization.removedRows, ...nonDuplicateErrors].map(issue => issue.reason),
     });
     logWarn_ACU(`[V2 Replay] 旧 full checkpoint 重复 row_id 兼容修复未执行：${diagnostics}。`);
-    normalizeHistoricalReplayState_ACU(state, `full checkpoint（${diagnostics}）`);
+    normalizeHistoricalReplayCandidate_ACU(state, `full checkpoint（${diagnostics}）`);
     return;
   }
 
@@ -1355,7 +1353,7 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
     });
     logWarn_ACU(`[V2 Replay] 旧 full checkpoint 重复 row_id 兼容修复未执行：${diagnostics}。`
       + '该 checkpoint 不可无损自动修复，请先导出原始 frame 后在数据管理执行 V2 恢复。');
-    normalizeHistoricalReplayState_ACU(state, `full checkpoint（${diagnostics}）`);
+    normalizeHistoricalReplayCandidate_ACU(state, `full checkpoint（${diagnostics}）`);
     return;
   }
   const repair = repairTableDataFromAudit_ACU(audit);
@@ -1367,11 +1365,11 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
       requiresConfirmation: repair.requiresConfirmation,
     });
     logWarn_ACU(`[V2 Replay] 旧 full checkpoint 重复 row_id 兼容修复未执行：${diagnostics}。`);
-    normalizeHistoricalReplayState_ACU(state, `full checkpoint（${diagnostics}）`);
+    normalizeHistoricalReplayCandidate_ACU(state, `full checkpoint（${diagnostics}）`);
     return;
   }
   const candidate = repair.candidateData as TableDataObject_ACU;
-  normalizeHistoricalReplayState_ACU(candidate, 'legacy duplicate row_id repair');
+  normalizeHistoricalReplayCandidate_ACU(candidate, 'legacy duplicate row_id repair');
   replaceState_ACU(state, candidate);
   const affectedSheetKeys = [...new Set(repair.idRemap.map(remap => remap.sheetKey))];
   logWarn_ACU(
@@ -1411,7 +1409,12 @@ async function ensureSqlReplayRuntime_ACU(
   // identity must be restored before strict hydrate. The export path below
   // stays strict: by then every row has an identity, and a defect there would
   // be ours, not the historical data's.
-  if (!options.legacyDuplicateRowIds) normalizeHistoricalReplayState_ACU(state, 'snapshot');
+  if (!options.legacyDuplicateRowIds && !runtime.canonicalRows) {
+    const candidate = deepClone_ACU(state);
+    normalizeHistoricalReplayCandidate_ACU(candidate, 'snapshot');
+    replaceState_ACU(state, candidate);
+    runtime.canonicalRows = true;
+  }
   await runtime.engine.init();
   if (options.legacyDuplicateRowIds) runtime.syncBridge.loadSpv79LegacyDuplicateRowIdHistory(state);
   // 回放必须复现写入时的 runtime schema 加载口径：写入端（sql-table-service.ts）一律带
@@ -1440,12 +1443,10 @@ function getExportedSqlReplayRuntimeState_ACU(
   options: { legacyDuplicateRowIds?: boolean } = {},
 ): TableDataObject_ACU {
   if (!runtime.loaded) return deepClone_ACU(state);
-  const mate = (state.mate || { type: 'acu', version: 1 }) as Mate_ACU;
-  const next = options.legacyDuplicateRowIds
+  const mate = deepClone_ACU((state.mate || { type: 'acu', version: 1 }) as Mate_ACU);
+  return options.legacyDuplicateRowIds
     ? runtime.syncBridge.exportSpv79LegacyDuplicateRowIdHistory(mate)
     : runtime.syncBridge.exportToTableData(mate, { strict: true });
-  if (!options.legacyDuplicateRowIds) normalizeReplayState_ACU(next, 'SQL 导出结果');
-  return next;
 }
 
 function exportSqlReplayRuntime_ACU(
@@ -1472,6 +1473,7 @@ async function materializeSqlRuntimeToState_ACU(
   if (options.metrics) options.metrics.sqliteMaterializeCount += 1;
   // 先导出成功再 dispose：导出抛错时保持 SQLite 权威状态不变，由上层 finally 清理。
   replaceState_ACU(state, exported);
+  runtime.canonicalRows = false;
   disposeSqlReplayRuntime_ACU(runtime);
 }
 
@@ -1681,6 +1683,7 @@ async function applySheetCheckpointsForReplay_ACU(
     }
   }
   replaceState_ACU(state, candidate);
+  runtime.canonicalRows = false;
 }
 
 function buildReplaySqlTableAliases_ACU(
@@ -2228,7 +2231,7 @@ async function applyTableOperationV2Core_ACU(
       operation = { ...(operation as object), sheetKey: redirectedKey } as TableMutationOperationV2_ACU;
     }
   }
-  const ownedRuntime = !runtime && (operation.kind === 'sql_batch' || operation.kind === 'sql_sheet_batch')
+  const ownedRuntime: SqlReplayRuntime_ACU | null = !runtime && (operation.kind === 'sql_batch' || operation.kind === 'sql_sheet_batch')
     ? { engine: new SqliteEngine(), syncBridge: null as unknown as SyncBridge, loaded: false, mode: 'js_materialized' as const }
     : null;
   if (ownedRuntime) ownedRuntime.syncBridge = new SyncBridge(ownedRuntime.engine);
@@ -2249,8 +2252,9 @@ async function applyTableOperationV2Core_ACU(
       const candidate = deepClone_ACU(operation.data);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize；由上层 finally dispose。
-      } else normalizeHistoricalReplayState_ACU(candidate, 'data_replace');
+      } else normalizeHistoricalReplayCandidate_ACU(candidate, 'data_replace');
       replaceState_ACU(state, candidate);
+      if (effectiveRuntime) effectiveRuntime.canonicalRows = !options.legacyDuplicateRowIds;
       return;
     }
     if (operation.kind === 'sql_batch' || operation.kind === 'sql_sheet_batch') {
@@ -2262,10 +2266,10 @@ async function applyTableOperationV2Core_ACU(
     if (operation.kind === 'sheet_schema_migrate') {
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
       const sourceState = buildReplayCandidate_ACU(effectiveRuntime, state, options);
-      const candidate = await applySheetSchemaMigrationOperation_ACU(sourceState, operation);
+      const candidate = deepClone_ACU(await applySheetSchemaMigrationOperation_ACU(sourceState, operation));
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
-      } else normalizeHistoricalReplayState_ACU(candidate, 'sheet_schema_migrate');
+      } else normalizeHistoricalReplayCandidate_ACU(candidate, 'sheet_schema_migrate');
       replaceState_ACU(state, candidate);
       return;
     }
@@ -2286,7 +2290,7 @@ async function applyTableOperationV2Core_ACU(
       candidate[targetKey] = replacedSheet;
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
-      } else normalizeHistoricalReplayState_ACU(candidate, 'sheet_replace');
+      } else normalizeHistoricalReplayCandidate_ACU(candidate, 'sheet_replace');
       replaceState_ACU(state, candidate);
       return;
     }
@@ -2295,13 +2299,24 @@ async function applyTableOperationV2Core_ACU(
         assertMetaUpdateDoesNotChangeDdl_ACU(operation);
       }
       if (effectiveRuntime) await materializeSqlRuntimeToState_ACU(effectiveRuntime, state, { ...options, metrics });
+      // 整库已经通过历史行校验时，行修改只需要在目标表的副本上校验。
+      if (effectiveRuntime?.canonicalRows && !options.legacyDuplicateRowIds && operation.kind !== 'meta_update'
+        && typeof operation.sheetKey === 'string' && operation.sheetKey.startsWith('sheet_')
+        && Object.prototype.hasOwnProperty.call(state, operation.sheetKey)) {
+        const candidate = { [operation.sheetKey]: deepClone_ACU(state[operation.sheetKey]) } as TableDataObject_ACU;
+        applyTablePatchV2_ACU(candidate, operation);
+        normalizeHistoricalReplayCandidate_ACU(candidate, operation.kind);
+        state[operation.sheetKey] = candidate[operation.sheetKey];
+        return;
+      }
       const candidate = buildReplayCandidate_ACU(effectiveRuntime, state, options);
       if (options.legacyDuplicateRowIds) applyTablePatchLegacyDuplicateRowIds_ACU(candidate, operation, options.legacyTolerances);
       else applyTablePatchV2_ACU(candidate, operation);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
-      } else normalizeHistoricalReplayState_ACU(candidate, operation.kind);
+      } else normalizeHistoricalReplayCandidate_ACU(candidate, operation.kind);
       replaceState_ACU(state, candidate);
+      if (effectiveRuntime) effectiveRuntime.canonicalRows = !options.legacyDuplicateRowIds;
       return;
     }
     if (operation.kind === 'table_edit_dsl') {
@@ -2310,7 +2325,7 @@ async function applyTableOperationV2Core_ACU(
       applyTableEditDslOperationV2_ACU(candidate, operation.text, options.legacyTolerances);
       if (options.legacyDuplicateRowIds) {
         // SPv7.9 过渡回放逐项保留旧状态，不做历史 normalize。
-      } else normalizeHistoricalReplayState_ACU(candidate, 'table_edit_dsl');
+      } else normalizeHistoricalReplayCandidate_ACU(candidate, 'table_edit_dsl');
       replaceState_ACU(state, candidate);
       return;
     }
@@ -2401,6 +2416,37 @@ export function collectScheduleSummaryFromFramesV2_ACU(
   return summary;
 }
 
+const LATEST_REPLAY_CACHE_MAX_CHARS_ACU = 1_000_000;
+const VOLATILE_REPLAY_SQL_ACU = /\b(?:current_(?:date|time|timestamp)|random|randomblob|date|time|datetime|julianday|unixepoch|strftime|timediff)\b/i;
+let latestReplayCache_ACU: { scope: string; input: string; data: string } | undefined;
+
+function serializeLatestReplayInput_ACU(input: [V2FrameRef_ACU[], TableDataObject_ACU | null]): string | null {
+  try {
+    let remaining = LATEST_REPLAY_CACHE_MAX_CHARS_ACU;
+    const serialized = JSON.stringify(input, function (this: Record<string, unknown>, key, value) {
+      remaining -= key.length + (typeof value === 'string' ? value.length : 2) + 1;
+      if (remaining < 0) throw new RangeError('Replay input exceeds cache budget');
+      // 旧编辑指令还可能从当前指导表取种子行，含动态函数的 SQL 也不能复用历史结果。
+      if ((key === 'kind' && value === 'table_edit_dsl')
+        || (key === 'ddl' && typeof value === 'string' && VOLATILE_REPLAY_SQL_ACU.test(value))
+        || (key === 'statements' && Array.isArray(value)
+          && value.some(statement => typeof statement === 'string' && VOLATILE_REPLAY_SQL_ACU.test(statement)))) {
+        throw new TypeError('Replay input depends on live state');
+      }
+      // 只缓存可精确往返的持久化数据。未落盘的特殊值仍交给原回放处理。
+      if (this[key] !== value || value === undefined || typeof value === 'function'
+        || typeof value === 'symbol' || (typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0)))
+        || (value && typeof value === 'object' && Object.getPrototypeOf(value) !== Object.prototype && !Array.isArray(value))) {
+        throw new TypeError('Replay input is not plain JSON');
+      }
+      return value;
+    });
+    return serialized.length <= LATEST_REPLAY_CACHE_MAX_CHARS_ACU ? serialized : null;
+  } catch {
+    return null;
+  }
+}
+
 async function loadTableStateFromFramesV2DetailedCore_ACU(
   chatArg?: any[],
   isolationKeyArg?: string,
@@ -2413,12 +2459,39 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   if (!Array.isArray(chat) || chat.length === 0) return null;
 
   const isolationKey = isolationKeyArg ?? getCurrentIsolationKey_ACU();
-  const frameRefs = getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex);
-  const checkpointRef = frameRefs[findLastFullCheckpointFrameIndex_ACU(frameRefs)];
+  let frameRefs = getV2FrameRefs_ACU(chat, isolationKey, options.maxMessageIndex);
+  const checkpointIndex = findLastFullCheckpointFrameIndex_ACU(frameRefs);
+  let checkpointRef = frameRefs[checkpointIndex];
   const transitionCandidate = findLatestTransitionCheckpoint_ACU(chat, isolationKey, options.maxMessageIndex);
   const transitionRef = transitionCandidate && (!checkpointRef || checkpointRef.messageIndex <= transitionCandidate.checkpoint.cutoff.messageIndex)
     ? transitionCandidate : null;
-  const hasUnanchoredArtifacts = hasUnanchoredReplayArtifacts_ACU(frameRefs);
+  let headerOnlyTemplate: TableDataObject_ACU | null | undefined;
+  let cacheInput: string | null = null;
+  let cacheScope = '';
+  if (options.reuseVerifiedLatest && options.updateRuntimeState === false && checkpointRef && !transitionRef
+    && options.maxMessageIndex === undefined && !options.captureBoundaries?.length
+    && !options.onEntryApplied && !options.replayEvidence) {
+    if (options.signal?.aborted) throw new V2ReplayAbortedError_ACU();
+    headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+    cacheScope = JSON.stringify([
+      chatIdentityToken_ACU(chat),
+      isolationKey,
+      buildReplayOptionsFingerprint_ACU(options),
+    ]);
+    cacheInput = serializeLatestReplayInput_ACU([frameRefs.slice(checkpointIndex), headerOnlyTemplate]);
+    if (cacheInput !== null) {
+      const cached = latestReplayCache_ACU;
+      if (cached?.scope === cacheScope && cached.input === cacheInput) {
+        const metrics = createReplayMetrics_ACU();
+        metrics.replayReuseCount = 1;
+        return { data: JSON.parse(cached.data), baseKind: 'full_checkpoint', metrics };
+      }
+      // 回放可能让出主线程。结果必须对应与缓存键同一份冻结历史。
+      [frameRefs, headerOnlyTemplate] = JSON.parse(cacheInput);
+      checkpointRef = frameRefs[0];
+    }
+  }
+  const hasUnanchoredArtifacts = !checkpointRef && hasUnanchoredReplayArtifacts_ACU(frameRefs);
   let baseKind: TableReplayBaseKindV2_ACU = 'full_checkpoint';
   let state: TableDataObject_ACU;
   let replayStartMessageIndex: number;
@@ -2472,9 +2545,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     syncBridge: null as unknown as SyncBridge,
     loaded: false,
     mode: 'js_materialized',
+    canonicalRows: baseKind === 'full_checkpoint' || baseKind === 'replacement_anchor',
   };
   const compatibilityRepairs: TableReplayCompatibilityRepairV2_ACU[] = [];
-  let headerOnlyTemplate: TableDataObject_ACU | null | undefined;
   let headerOnlyTemplateFingerprint = '';
   runtime.syncBridge = new SyncBridge(runtime.engine);
   const metrics = createReplayMetrics_ACU();
@@ -2503,7 +2576,7 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
     // 列重绑 supplemental 与补锚共用同一份当前模板 header-only 快照：
     // 提前解析一次并缓存（惰性），避免每个 operation 重复解析。
     // 解析失败 → null，列重绑退化为无 supplemental（仍 target-first fail closed）。
-    headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
+    if (headerOnlyTemplate === undefined) headerOnlyTemplate = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
     if (headerOnlyTemplate) headerOnlyTemplateFingerprint = getTableDataFingerprint_ACU(headerOnlyTemplate);
     // 同名 sheetKey 接管上下文（严格语义）：模板侧 key 优先保留。
     const identity = createReplayIdentityMergeContext_ACU(headerOnlyTemplate);
@@ -2639,8 +2712,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                     await materializeSqlRuntimeToState_ACU(runtime, state);
                     const candidate = deepClone_ACU(state);
                     candidate[operation.sheetKey] = deepClone_ACU(templateSheet) as Sheet_ACU;
-                    normalizeHistoricalReplayState_ACU(candidate, 'temporary sheet anchor');
+                    normalizeHistoricalReplayCandidate_ACU(candidate, 'temporary sheet anchor');
                     replaceState_ACU(state, candidate);
+                    runtime.canonicalRows = true;
                     if (aliasContext.enabled) invalidateReplayAliasContext_ACU(aliasContext);
                     compatibilityRepairs.push({
                       kind: 'temporary_sheet_anchor',
@@ -2692,8 +2766,9 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
             for (const patch of entry.patches || []) {
               applyTablePatchV2_ACU(candidate, patch);
             }
-            normalizeHistoricalReplayState_ACU(candidate, 'legacy patches');
+            normalizeHistoricalReplayCandidate_ACU(candidate, 'legacy patches');
             replaceState_ACU(state, candidate);
+            runtime.canonicalRows = true;
           }
           const shouldReplayEntryEvent = !transitionRef || isEntryAfterSpv79TransitionCutoff_ACU(
             ref.messageIndex, entry.seq, transitionRef.checkpoint,
@@ -2743,6 +2818,12 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
 
     // replay 结束：SQLite 仍为权威状态时最后导出一次并 dispose，保持单 Database 峰值。
     await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+    if (cacheInput !== null && compatibilityRepairs.length === 0 && identity.merges.length === 0) {
+      const data = JSON.stringify(state);
+      if (data.length <= LATEST_REPLAY_CACHE_MAX_CHARS_ACU) {
+        latestReplayCache_ACU = { scope: cacheScope, input: cacheInput, data };
+      }
+    }
     // 阶段 H：捕获全部命中后，主结果 data 以最终 state 为准（与单边界语义一致）；
     // capturedBoundaries 由调用方通过 loadTableStatesAtBoundariesFromFramesV2Detailed_ACU
     // 读取。若捕获列表非空（部分 boundary 未命中——例如 boundary 早于起算 checkpoint

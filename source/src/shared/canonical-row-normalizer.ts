@@ -167,21 +167,22 @@ function normalizeRows_ACU(
   sheetKey: string,
   startIndex: number,
   result: CanonicalRowNormalizationResult_ACU,
-): { rows: unknown[]; changed: boolean } {
+): boolean {
   const usedRowIds = new Set<string>();
-  const nextRows: unknown[] = [];
+  let nextIndex = startIndex;
   let changed = false;
-  rows.forEach((row, offset) => {
-    const rowIndex = startIndex + offset;
+  for (let rowIndex = startIndex; rowIndex < rows.length; rowIndex += 1) {
+    if (!(rowIndex in rows)) continue;
+    const row = rows[rowIndex];
     if (!Array.isArray(row)) {
       result.errors.push({ sheetKey, rowIndex, reason: 'invalid_row' });
       changed = true;
-      return;
+      continue;
     }
     if (isEmptyCanonicalRowId_ACU(row[0])) {
       result.removedRows.push({ sheetKey, rowIndex, reason: 'empty_row_id' });
       changed = true;
-      return;
+      continue;
     }
     const rowId = String(row[0]).trim();
     if (usedRowIds.has(rowId)) {
@@ -193,9 +194,11 @@ function normalizeRows_ACU(
       row[0] = rowId;
       changed = true;
     }
-    nextRows.push(row);
-  });
-  return { rows: nextRows, changed };
+    if (nextIndex !== rowIndex) rows[nextIndex] = row;
+    nextIndex += 1;
+  }
+  if (nextIndex !== rows.length) rows.length = nextIndex;
+  return changed;
 }
 
 /**
@@ -221,14 +224,12 @@ export function normalizeCanonicalTableRows_ACU(data: Record<string, any> | null
       content[0][0] = 'row_id';
       changed = true;
     }
-    const normalizedContent = normalizeRows_ACU(content.slice(1), sheetKey, 1, result);
-    if (normalizedContent.changed) changed = true;
-    content.splice(1, content.length - 1, ...normalizedContent.rows);
+    if (normalizeRows_ACU(content, sheetKey, 1, result)) changed = true;
 
     if (Array.isArray((sheet as any).seedRows)) {
-      const normalizedSeedRows = normalizeRows_ACU((sheet as any).seedRows, sheetKey, 0, result);
-      if (normalizedSeedRows.changed) changed = true;
-      (sheet as any).seedRows = normalizedSeedRows.rows;
+      const seedRows = (sheet as any).seedRows.slice();
+      if (normalizeRows_ACU(seedRows, sheetKey, 0, result)) changed = true;
+      (sheet as any).seedRows = seedRows;
     }
     if (changed) result.changedSheetKeys.push(sheetKey);
   });
@@ -285,9 +286,10 @@ export function restoreLegacyRowIdentity_ACU(data: Record<string, any> | null | 
     // shift every business value one column left of its label.
     // 「id」既是历史身份列别名，也是常见的业务表头（物品编号等）。只有该列的值全为空或纯数字
     // （行号/稳定 row_id 形态）时才当身份列；出现业务编号（A-01）就按缺身份列处理。
+    const allRows = [...dataRows, ...seedRows];
     const headerIsAmbiguousId = typeof header[0] === 'string' && header[0].trim().toLowerCase() === 'id';
     const idColumnLooksLikeIdentity = !headerIsAmbiguousId
-      || [...dataRows, ...seedRows].every(row => isEmptyCanonicalRowId_ACU(row[0]) || looksLikeRowIdValue_ACU(row[0]));
+      || allRows.every(row => isEmptyCanonicalRowId_ACU(row[0]) || looksLikeRowIdValue_ACU(row[0]));
     const hasIdentityColumn = header.length > 0 && isIdentityPlaceholderHeaderCell_ACU(header[0]) && idColumnLooksLikeIdentity;
 
     // 行级宽度感知：表头有身份列而行宽 = 表头-1 的行缺一格。row[0] 是纯数字
@@ -309,21 +311,14 @@ export function restoreLegacyRowIdentity_ACU(data: Record<string, any> | null | 
     // holds business data, so skipping it here would understate the baseline
     // and make a faithful repair look like it invented cells.
     result.conservation.rowCountBefore += dataRows.length + seedRows.length;
-    [...dataRows, ...seedRows].forEach(row => {
+    allRows.forEach(row => {
       const offset = (!hasIdentityColumn || rowIsMissingIdentityCell(row)) ? 0 : 1;
       result.conservation.businessCellCountBefore += countBusinessCells_ACU(row, offset);
     });
 
     if (!hasIdentityColumn) {
       header.unshift('row_id');
-      content.slice(1).forEach((row: unknown) => {
-        if (Array.isArray(row)) row.unshift(null);
-      });
-      if (Array.isArray((sheet as any).seedRows)) {
-        ((sheet as any).seedRows as unknown[]).forEach(row => {
-          if (Array.isArray(row)) row.unshift(null);
-        });
-      }
+      allRows.forEach(row => row.unshift(null));
       result.repairs.push({ sheetKey, rowIndex: 0, code: 'header_identity_inserted' });
     } else {
       if (header[0] !== 'row_id') {
@@ -339,8 +334,8 @@ export function restoreLegacyRowIdentity_ACU(data: Record<string, any> | null | 
           result.repairs.push({ sheetKey, rowIndex, code: 'row_tail_padded' });
         }
       };
-      content.slice(1).forEach((row: unknown, offset: number) => {
-        if (Array.isArray(row)) repairRowWidth(row, offset + 1);
+      content.forEach((row: unknown, index: number) => {
+        if (index > 0 && Array.isArray(row)) repairRowWidth(row, index);
       });
       if (Array.isArray((sheet as any).seedRows)) {
         ((sheet as any).seedRows as unknown[]).forEach((row, offset) => {
@@ -351,19 +346,16 @@ export function restoreLegacyRowIdentity_ACU(data: Record<string, any> | null | 
 
     // Reserve across content and seedRows together: they share one identity
     // space, so allocating per-collection could collide between them.
-    const liveRows = content.slice(1).filter((row: unknown): row is unknown[] => Array.isArray(row));
-    const liveSeedRows = Array.isArray((sheet as any).seedRows)
-      ? ((sheet as any).seedRows as unknown[]).filter((row: unknown): row is unknown[] => Array.isArray(row))
-      : [];
-    const reserved = createStableRowIdReservation_ACU([...liveRows, ...liveSeedRows]);
+    if (allRows.some(row => isEmptyCanonicalRowId_ACU(row[0]))) {
+      const reserved = createStableRowIdReservation_ACU(allRows);
+      assignMissingRowIds_ACU(dataRows, sheetKey, 1, reserved, result);
+      assignMissingRowIds_ACU(seedRows, sheetKey, 0, reserved, result);
+    }
 
-    assignMissingRowIds_ACU(liveRows, sheetKey, 1, reserved, result);
-    assignMissingRowIds_ACU(liveSeedRows, sheetKey, 0, reserved, result);
-
-    [...liveRows, ...liveSeedRows].forEach(row => {
+    allRows.forEach(row => {
       result.conservation.businessCellCountAfter += countBusinessCells_ACU(row, 1);
     });
-    result.conservation.rowCountAfter += liveRows.length + liveSeedRows.length;
+    result.conservation.rowCountAfter += allRows.length;
   });
 
   return result;

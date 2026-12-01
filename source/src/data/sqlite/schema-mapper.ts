@@ -256,7 +256,8 @@ export function generateInserts(sheet: Sheet_ACU, tableName?: string, plan?: She
   logDebug_ACU(`[Schema] generateInserts: 表=${tblName}, 数据行数=${content.length - 1}`);
 
   const resolvedPlan = plan || createSheetInsertPlan(sheet);
-  const columnNames = resolvedPlan.mappings.map(mapping => mapping.sqlName);
+  const columnNames = resolvedPlan.mappings.map(mapping => sanitizeIdentifier(mapping.sqlName)).join(', ');
+  const insertPrefix = `INSERT INTO ${sanitizeIdentifier(tblName)} (${columnNames}) VALUES (`;
 
   const statements: string[] = [];
 
@@ -277,7 +278,7 @@ export function generateInserts(sheet: Sheet_ACU, tableName?: string, plan?: She
 
     // Snapshot row_id is a persistent identity. Duplicates must fail instead of
     // overwriting an earlier row and silently losing historical data.
-    statements.push(`INSERT INTO ${sanitizeIdentifier(tblName)} (${columnNames.map(sanitizeIdentifier).join(', ')}) VALUES (${values.join(', ')});`);
+    statements.push(`${insertPrefix}${values.join(', ')});`);
   }
 
   return statements;

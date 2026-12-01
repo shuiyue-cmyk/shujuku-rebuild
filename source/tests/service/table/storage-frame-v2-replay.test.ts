@@ -93,6 +93,54 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     mockLogWarn.mockClear();
   });
 
+  it('只读刷新复用相同快照，原位修改或删除旧历史会重新验证', async () => {
+    const tagData = {
+      _acu_storage_version: 2,
+      storageFrame: {
+        version: 2, logEntries: [],
+        checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: makeCheckpointData() },
+      },
+    };
+    const chat = [{ is_user: false, TavernDB_ACU_IsolatedData: { '': tagData } }];
+    const options = { updateRuntimeState: false, compatibilityMode: 'disabled', reuseVerifiedLatest: true } as const;
+    const first = await loadTableStateFromFramesV2Detailed_ACU(chat, '', options);
+    first!.data.sheet_0.content[1][1] = '调用方的私有修改';
+    const second = await loadTableStateFromFramesV2Detailed_ACU(chat, '', options);
+    expect(second?.data.sheet_0.content[1][1]).toBe('铁剑');
+    expect(second?.metrics?.replayReuseCount).toBe(1);
+    expect((await loadTableStateFromFramesV2Detailed_ACU([...chat], '', options))?.metrics?.replayReuseCount).toBe(0);
+
+    tagData.storageFrame.checkpoint.data.sheet_0.content[1][1] = '原位修改的旧数据';
+    const updated = await loadTableStateFromFramesV2Detailed_ACU(chat, '', options);
+    expect(updated?.metrics?.replayReuseCount).toBe(0);
+    expect(updated?.data.sheet_0.content[1][1]).toBe('原位修改的旧数据');
+    await expect(loadTableStateFromFramesV2Detailed_ACU(chat, '', {
+      ...options, signal: AbortSignal.abort(),
+    })).rejects.toBeInstanceOf(V2ReplayAbortedError_ACU);
+    chat.splice(0, 1);
+    expect(await loadTableStateFromFramesV2Detailed_ACU(chat, '', options)).toBeNull();
+  });
+
+  it('可能依赖当前时间或随机值的历史语句不复用缓存', async () => {
+    const chat = [{
+      is_user: false,
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: {
+        version: 2,
+        checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: makeCheckpointData() },
+        logEntries: [{
+          seq: 1, entryId: 'volatile', createdAt: 2, source: 'system', targetMessageIndex: 0, aiFloor: 1,
+          filledSheetKeys: [], changedSheetKeys: [], groupKeys: [],
+          operations: [{ kind: 'sql_batch', statements: ['UPDATE inventory SET name = CAST(random() AS TEXT) WHERE row_id = 1'] }],
+        }],
+      } } },
+    }];
+    const options = { updateRuntimeState: false, compatibilityMode: 'disabled', reuseVerifiedLatest: true } as const;
+    await loadTableStateFromFramesV2Detailed_ACU(chat, '', options);
+    const result = await loadTableStateFromFramesV2Detailed_ACU(chat, '', options);
+    expect(result?.metrics?.replayReuseCount).toBe(0);
+    expect(result?.metrics?.sqlOperationCount).toBe(1);
+  });
+
   it('批量读取：无帧的用户楼按此前最后一个帧并入同一次前向回放，结果按原楼层返回（上游 #63）', async () => {
     const chat: any[] = [
       { is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: {

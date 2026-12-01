@@ -269,8 +269,10 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
             
             const entries = await gwGetLorebookEntries_ACU(primaryLorebookName);
-            const usedOrders = buildUsedOrderSet_ACU(entries);
             const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
+            const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
+            const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
+            const readableEntries = new Set([db2Entry, wrapperStartEntry, wrapperEndEntry]);
             const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
             const globalCfgRaw =
                 mergedData?.mate?.globalInjectionConfig
@@ -316,6 +318,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             // [修复2026-03-29] 全局条目顺序修正：使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
             // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
             // 即使默认 order 值被占用，也能保证三个条目的 order 是连续的
+            const usedOrders = buildUsedOrderSet_ACU(entries.filter(entry => !readableEntries.has(entry)));
             const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
             const wrapperStartOrder = globalWrapperBlockBase;
             const globalContentOrder = globalWrapperBlockBase + 1;
@@ -359,7 +362,6 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             }
 
             // [新增] 创建 WrapperStart 条目
-            const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
             const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
             if (!wrapperStartEntry) {
                 await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
@@ -439,16 +441,24 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
                 const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
                 const SMALL_SUMMARY_PREFIX2 = isoPrefix + baseSmallSummaryPrefix2;
-                const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
+                const summaryEntries = entries.filter(entry => {
+                    const comment = entry?.comment || '';
+                    return comment.startsWith(SUMMARY_ENTRY_PREFIX2) || comment.startsWith(SMALL_SUMMARY_PREFIX2);
+                });
+                const memoryEntries = new Set([...summaryEntries, memoryStartEntry, memoryEndEntry]);
+                const summaryUsedOrders = buildUsedOrderSet_ACU(entries.filter(entry =>
+                    !readableEntries.has(entry) && !memoryEntries.has(entry)));
+                summaryUsedOrders.add(wrapperStartOrder);
+                summaryUsedOrders.add(globalContentOrder);
+                summaryUsedOrders.add(wrapperEndOrder);
+                const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(summaryUsedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
                 const memoryStartOrder = summaryOrderBlockBase;
                 const summaryDataOrder = summaryOrderBlockBase + 1;
                 const memoryEndOrder = summaryOrderBlockBase + 2;
 
-                // 将"总结条目/小总结条目"统一挪到 summaryDataOrder（多条共用同一深度）
-                const summaryEntriesToReorder = entries.filter(e => {
-                    const c = e?.comment || '';
-                    return c.startsWith(SUMMARY_ENTRY_PREFIX2) || c.startsWith(SMALL_SUMMARY_PREFIX2);
-                });
+                const summaryEntriesToReorder = summaryEntries.filter(entry =>
+                    getEntryOrderNumber_ACU(entry) !== summaryDataOrder
+                    || !isEntryPlacementMatched_ACU(entry, summaryFixedEntryPlacement));
                 if (summaryEntriesToReorder.length > 0) {
                     await gwSetLorebookEntries_ACU(
                         primaryLorebookName,
@@ -520,7 +530,6 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
 
             // [新增] 创建 WrapperEnd 条目
             // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
-            const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
             const wrapperEndContent = '</最新数据与记录>';
             if (!wrapperEndEntry) {
                 await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
@@ -1433,8 +1442,9 @@ export   async function collectCombinedWorldbookEntriesByStrategy_ACU(options: a
           return !hasUsableWorldbookSkillMeta_ACU(entry.comment) || forcedEntrySet.has(entry);
         },
       );
+      const constantEntrySet = new Set(constantEntries);
       let keywordEntries = userEnabledEntries.filter(entry => {
-        if (constantEntries.includes(entry)) return false;
+        if (constantEntrySet.has(entry)) return false;
         if (forcedEntrySet.has(entry)) return false;
         // 正文接收：绿灯按关键词匹配；skill 化条目未被正文放行（非 greenlight/勾选强制）不参与关键词触发
         if (isActivePrimary && hasUsableWorldbookSkillMeta_ACU(entry.comment) && !forcedEntrySet.has(entry)) return false;
@@ -1659,6 +1669,8 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
         const hasAnySelection = enabledEntriesMap && typeof enabledEntriesMap === 'object' && Object.keys(enabledEntriesMap).length > 0;
         const isActiveSource = worldbookConfig?.source === 'active';
         const entryStateView: WorldbookEntryStateView_ACU = options?.entryStateView === 'pre_takeover' ? 'pre_takeover' : 'live';
+        const scanText = typeof initialScanTextOverride === 'string' && initialScanTextOverride.trim()
+            ? initialScanTextOverride : '';
         return await buildCombinedWorldbookContentByStrategy_ACU({
             logPrefix: '[Worldbook]',
             bookNames,
@@ -1666,8 +1678,8 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
             readContext: options?.readContext,
             primarySource: worldbookConfig?.source,
             formatEntry: (entry: any) => String(entry?.content || '').trim(),
-            baseScanText: (typeof initialScanTextOverride === 'string' && initialScanTextOverride.trim()) ? initialScanTextOverride : '',
-            fallbackScanText: allChatMessages_ACU.map(message => message.message).join('\n'),
+            baseScanText: scanText,
+            fallbackScanText: scanText ? '' : allChatMessages_ACU.map(message => message.message).join('\n'),
             entryStateView,
             entryStateSnapshot: options?.entryStateSnapshot,
             entryStateSnapshotSignature: String(options?.entryStateSnapshotSignature || '').trim(),

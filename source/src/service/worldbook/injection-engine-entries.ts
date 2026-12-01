@@ -30,7 +30,8 @@ import {
 import {
   buildUsedOrderSet_ACU,
   allocOrder_ACU,
-  allocConsecutiveOrderBlock_ACU
+  allocConsecutiveOrderBlock_ACU,
+  getEntryOrderNumber_ACU
 } from './injection-engine-order';
 import {
   getInjectionTargetLorebook_ACU,
@@ -46,6 +47,61 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         headers: visibleColumns.map(column => column.header),
         rows: table.content.slice(1).map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex])),
     };
+}
+
+async function syncGeneratedTableEntries_ACU(
+    bookName: string,
+    currentEntries: Record<string, any>[],
+    managedEntries: Record<string, any>[],
+    desiredEntries: Record<string, any>[],
+): Promise<void> {
+    const existingByComment = new Map<string, Record<string, any>>();
+    const staleUids = new Set<number>();
+    for (const entry of managedEntries) {
+        if (entry.uid == null) continue;
+        staleUids.add(entry.uid);
+        if (!existingByComment.has(entry.comment)) existingByComment.set(entry.comment, entry);
+    }
+    const creates = desiredEntries.filter(desired => {
+        const existing = existingByComment.get(desired.comment);
+        const keys = existing?.keys ?? existing?.key;
+        const typeMatches = existing?.type === desired.type || (existing?.type === 'selective' && desired.type === 'keyword');
+        const defaultMatchOptions = ['scan_depth', 'case_sensitive', 'match_whole_words', 'use_group_scoring']
+            .every(key => existing?.[key] == null || existing[key] === 'same_as_global');
+        if (!existing || !typeMatches || !defaultMatchOptions || existing.content !== desired.content || existing.enabled !== desired.enabled
+            || (existing.probability ?? 100) !== 100 || existing.filters?.length || existing.group
+            || existing.automation_id || existing.exclude_recursion || existing.delay_until_recursion
+            || existing.sticky || existing.cooldown || existing.delay
+            || existing.prevent_recursion !== desired.prevent_recursion
+            || existing.position == null || !isEntryPlacementMatched_ACU(existing, desired)
+            || getEntryOrderNumber_ACU(existing) !== desired.order
+            || !Array.isArray(keys) || keys.length !== desired.keys.length
+            || keys.some((key, index) => key !== desired.keys[index])) return true;
+        existingByComment.delete(desired.comment);
+        staleUids.delete(existing.uid);
+        return false;
+    });
+    if (creates.length > 0) {
+        await createLorebookEntries_ACU(bookName, creates);
+        // 旧条目保留到创建成功。只有刚创建且被宿主改过排序位置的条目需要补写。
+        try {
+            const currentUids = new Set(currentEntries.map(entry => entry.uid));
+            const desiredByComment = new Map(creates.map(entry => [entry.comment, entry]));
+            const latest = await getLorebookEntries_ACU(bookName);
+            const updates: Record<string, any>[] = [];
+            for (const entry of latest) {
+                const desired = desiredByComment.get(entry.comment);
+                if (!desired || entry.uid == null || currentUids.has(entry.uid)) continue;
+                if (getEntryOrderNumber_ACU(entry) !== desired.order || !isEntryPlacementMatched_ACU(entry, desired)) {
+                    updates.push(applyPlacementToEntry_ACU({ uid: entry.uid, order: desired.order }, desired));
+                }
+            }
+            if (updates.length > 0) await setLorebookEntries_ACU(bookName, updates);
+        } catch (error) {
+            logWarn_ACU('[Worldbook] Failed to enforce generated table entry orders:', error);
+        }
+    }
+    if (staleUids.size > 0) await deleteLorebookEntries_ACU(bookName, [...staleUids]);
 }
 
   export function splitKeywordsByComma_ACU(text: string) {
@@ -201,22 +257,12 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
 
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
-        const usedOrders = buildUsedOrderSet_ACU(allEntries);
-        // 外部导入允许多批并存；普通刷新记录旧受管条目，但必须等新条目创建成功后再删除。
-        const oldManagedEntryUids = isImport
-            ? []
-            : allEntries
-                .filter(e => e.comment && (e.comment.startsWith(SUMMARY_ENTRY_PREFIX) || e.comment.startsWith(SMALL_SUMMARY_PREFIX)))
-                .map(e => e.uid);
-
-        // --- 1. Re-create entries from the table ---
+        const managedEntries = isImport ? [] : allEntries.filter(entry => entry.comment
+            && (entry.comment.startsWith(SUMMARY_ENTRY_PREFIX) || entry.comment.startsWith(SMALL_SUMMARY_PREFIX)));
         const projectedSummary = summaryTable?.content?.length > 0 ? projectWorldbookTable_ACU(summaryTable) : { headers: [], rows: [] };
         const summaryRows = projectedSummary.rows;
         if (summaryRows.length === 0) {
-            if (oldManagedEntryUids.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, oldManagedEntryUids);
-                logDebug_ACU(`Deleted ${oldManagedEntryUids.length} old summary lorebook entries.`);
-            }
+            await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, []);
             logDebug_ACU('No summary rows to create entries for.');
             return;
         }
@@ -237,7 +283,12 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         const entriesToCreate: any[] = [];
         // [优化] 总结表"按表占深度"：所有总结行共用同一个 order(深度)，避免 N 行占 N 个深度
         // 注意：MemoryStart / MemoryEnd 的"3深度成组"会在 updateReadableLorebookEntry_ACU 中统一对齐并保证连续
-        const sharedSummaryDataOrder = allocOrder_ACU(usedOrders, summaryFixedPlacement.order, 1, 99999);
+        const managedEntrySet = new Set(managedEntries);
+        const usedOrders = buildUsedOrderSet_ACU(allEntries.filter(entry => !managedEntrySet.has(entry)));
+        const existingOrder = getEntryOrderNumber_ACU(managedEntries[0]);
+        const sharedSummaryDataOrder = existingOrder !== null && !usedOrders.has(existingOrder)
+            && managedEntries.every(entry => getEntryOrderNumber_ACU(entry) === existingOrder)
+            ? existingOrder : allocOrder_ACU(usedOrders, summaryFixedPlacement.order, 1, 99999);
         
         summaryRows.forEach((row: any, i: number) => {
             const keywordsRaw = row[keywordColumnIndex];
@@ -261,31 +312,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
             entriesToCreate.push(newEntryData);
         });
         
-        if (entriesToCreate.length > 0) {
-            await createLorebookEntries_ACU(primaryLorebookName, entriesToCreate);
-            logDebug_ACU(`Successfully created ${entriesToCreate.length} new summary entries.`);
-            // [兜底] 某些实现可能会在创建时自动改写/规范化 order，导致同表行条目仍然各占一个深度。
-            // 这里在创建完成后，强制把"总结条目/小总结条目"统一回写到同一个 order。
-            try {
-                const latest = await getLorebookEntries_ACU(primaryLorebookName);
-                const toFix = latest.filter(e => {
-                    const c = e?.comment || '';
-                    return c.startsWith(SUMMARY_ENTRY_PREFIX) || c.startsWith(SMALL_SUMMARY_PREFIX);
-                });
-                if (toFix.length > 0) {
-                    await setLorebookEntries_ACU(
-                        primaryLorebookName,
-                        toFix.map(e => applyPlacementToEntry_ACU({ uid: e.uid, order: sharedSummaryDataOrder }, summaryFixedPlacement))
-                    );
-                }
-            } catch (e) {
-                logWarn_ACU('[SummaryOrderFix] Failed to enforce shared order for summary entries:', e);
-            }
-        }
-        if (oldManagedEntryUids.length > 0) {
-            await deleteLorebookEntries_ACU(primaryLorebookName, oldManagedEntryUids);
-            logDebug_ACU(`Deleted ${oldManagedEntryUids.length} old summary lorebook entries.`);
-        }
+        await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, entriesToCreate);
 
     } catch(error) {
         logError_ACU('Failed to update summary lorebook entries:', error);
@@ -321,23 +348,12 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
 
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
-        const usedOrders = buildUsedOrderSet_ACU(allEntries);
-        
-        // 外部导入允许多批并存；普通刷新必须先创建成功，再删除旧受管条目。
-        const oldManagedEntryUids = isImport
-            ? []
-            : allEntries
-                .filter(e => e.comment && (e.comment.startsWith(PERSON_ENTRY_PREFIX) || e.comment === PERSON_INDEX_COMMENT || e.comment === PERSONS_HEADER_COMMENT))
-                .map(e => e.uid);
-
-        // --- 1. 全量重建 ---
+        const managedEntries = isImport ? [] : allEntries.filter(entry => entry.comment
+            && (entry.comment.startsWith(PERSON_ENTRY_PREFIX) || entry.comment === PERSON_INDEX_COMMENT || entry.comment === PERSONS_HEADER_COMMENT));
         const projectedPersons = importantPersonsTable?.content?.length > 0 ? projectWorldbookTable_ACU(importantPersonsTable) : { headers: [], rows: [] };
         const personRows = projectedPersons.rows;
         if (personRows.length === 0) {
-            if (oldManagedEntryUids.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, oldManagedEntryUids);
-                logDebug_ACU(`Deleted ${oldManagedEntryUids.length} old person-related lorebook entries.`);
-            }
+            await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, []);
             logDebug_ACU('No important persons to create entries for.');
             return;
         }
@@ -433,6 +449,8 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         // [优化] 重要人物表 3-depth 成组对齐：
         // - PersonsHeader / 人物行条目 / PersonsIndex 只占用连续 3 个 order(深度)
         // - 人物行条目共用同一个深度（不再每人占一个深度）
+        const managedEntrySet = new Set(managedEntries);
+        const usedOrders = buildUsedOrderSet_ACU(allEntries.filter(entry => !managedEntrySet.has(entry)));
         const personsOrderBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, Math.max(1, personsEntryPlacement.order - 1), 1, 99999);
         personEntriesToCreate[0].order = personsOrderBlockBase; // header
         for (let i = 1; i < personEntriesToCreate.length; i++) {
@@ -440,30 +458,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         }
         indexEntryData.order = personsOrderBlockBase + 2; // index/footer
         const allCreates = [...personEntriesToCreate, applyPlacementToEntry_ACU(indexEntryData, personsIndexPlacement)];
-        if (allCreates.length > 0) {
-            await createLorebookEntries_ACU(primaryLorebookName, allCreates);
-            logDebug_ACU(`Successfully created ${allCreates.length} new person-related entries.`);
-            // [兜底] 创建完成后强制回写 order，避免创建接口自动改写导致仍然"每人一深度"
-            try {
-                const latest = await getLorebookEntries_ACU(primaryLorebookName);
-                const header = latest.find(e => e.comment === personsHeaderEntryData.comment);
-                const index = latest.find(e => e.comment === PERSON_INDEX_COMMENT);
-                const rows = latest.filter(e => (e?.comment || '').startsWith(PERSON_ENTRY_PREFIX));
-                const updates = [];
-                if (header?.uid) updates.push(applyPlacementToEntry_ACU({ uid: header.uid, order: personsOrderBlockBase }, personsEntryPlacement));
-                rows.forEach(e => { if (e?.uid) updates.push(applyPlacementToEntry_ACU({ uid: e.uid, order: personsOrderBlockBase + 1 }, personsEntryPlacement)); });
-                if (index?.uid) updates.push(applyPlacementToEntry_ACU({ uid: index.uid, order: personsOrderBlockBase + 2 }, personsIndexPlacement));
-                if (updates.length > 0) {
-                    await setLorebookEntries_ACU(primaryLorebookName, updates);
-                }
-            } catch (e) {
-                logWarn_ACU('[PersonsOrderFix] Failed to enforce grouped orders for important persons:', e);
-            }
-        }
-        if (oldManagedEntryUids.length > 0) {
-            await deleteLorebookEntries_ACU(primaryLorebookName, oldManagedEntryUids);
-            logDebug_ACU(`Deleted ${oldManagedEntryUids.length} old person-related lorebook entries.`);
-        }
+        await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, allCreates);
 
     } catch(error) {
         logError_ACU('Failed to update important persons related lorebook entries:', error);

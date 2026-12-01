@@ -629,6 +629,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
               ...(yieldBudgetMs > 0
                   ? {
                       updateRuntimeState: false as const,
+                      reuseVerifiedLatest: true,
                       yieldBudgetMs,
                       ...(replaySignal ? { signal: replaySignal } : {}),
                   }

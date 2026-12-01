@@ -720,13 +720,11 @@ async function runSummaryVectorRecall_ACU(
         config.summaryIndexRecentFixedInjectCount || 0,
         rows.length,
     ));
-    const rowsSortedByOrderDesc = [...rows].sort(
-        (left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0),
-    );
-    const recentFixedRows = rowsSortedByOrderDesc.slice(0, recentFixedCount);
-    const recentFixedRowKeys = new Set(recentFixedRows.map((row) => row.rowKey));
-    // 较早的行（不参与排序的候选池）
-    const olderRows = rows.filter((row) => !recentFixedRowKeys.has(row.rowKey));
+    const recentFixedRows = recentFixedCount >= 1
+        ? [...rows].sort((left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0))
+            .slice(0, recentFixedCount)
+        : [];
+    const recentFixedRowKeys = new Set(recentFixedRows.map(row => row.rowKey));
 
     // query embedding（含关键词 AI）失败即本次召回失败，由发送层停止这次生成（移植上游 2adf068b）：
     // 宁可不发，也不带着残缺的记忆发。不再降级为只注入最近固定行。
@@ -762,44 +760,33 @@ async function runSummaryVectorRecall_ACU(
         return { success: false, reason: 'query_embedding_failed' };
     }
 
-    // 只对较早行的 chunks 做向量匹配
-    const olderRowKeys = new Set(olderRows.map((row) => row.rowKey));
-    const olderChunks = chunks.filter((chunk) => olderRowKeys.has(chunk.rowKey));
-
-    const searchableCandidates: SummaryHybridCandidate_ACU[] = olderChunks
-        .map((chunk): RankedSummaryCandidate_ACU | null => {
-            const row = rowByKey.get(chunk.rowKey);
-            if (!row) return null;
-            return { chunk, row, score: 0 };
-        })
-        .filter((candidate): candidate is RankedSummaryCandidate_ACU => !!candidate);
-
-    // T10：query 模长只算一次，循环内只做点积与候选模长（与原实现逐位等价）。
+    // 固定注入的行已经选定，只对其余候选打分。
+    const hybridEnabled = config.summaryIndexHybridRetrievalEnabled;
+    const searchableCandidates: SummaryHybridCandidate_ACU[] = [];
+    const scoredCandidates: RankedSummaryCandidate_ACU[] = [];
     const queryNorm = computeVectorNorm_ACU(queryVector);
-    const denseCandidates = searchableCandidates
-        .map((candidate): RankedSummaryCandidate_ACU | null => {
-            const chunk = candidate.chunk;
-            if ((!Array.isArray(chunk.vector) && !((chunk.vector as any) instanceof Float32Array)) || chunk.vector.length === 0) return null;
-            const score = cosineSimilarity_ACU(queryVector, chunk.vector, queryNorm);
-            if (score < config.summaryIndexMinScore) return null;
-            return { ...candidate, score, denseScore: score };
-        })
-        .filter((candidate): candidate is RankedSummaryCandidate_ACU => !!candidate)
-        .sort((left, right) => right.score - left.score)
+    for (const chunk of chunks) {
+        if (recentFixedRowKeys.has(chunk.rowKey)) continue;
+        const row = rowByKey.get(chunk.rowKey);
+        if (!row) continue;
+        if (hybridEnabled) searchableCandidates.push({ chunk, row, score: 0 });
+        if ((!Array.isArray(chunk.vector) && !(chunk.vector instanceof Float32Array)) || chunk.vector.length === 0) continue;
+        const score = cosineSimilarity_ACU(queryVector, chunk.vector, queryNorm);
+        if (score < config.summaryIndexMinScore) continue;
+        scoredCandidates.push({ chunk, row, score, denseScore: score });
+    }
+    const denseCandidates = scoredCandidates.sort((left, right) => right.score - left.score)
         .slice(0, config.summaryIndexCandidateLimit);
 
-    // T10：BM25 语料缓存键。候选集（searchableCandidates）的 chunk 集合指纹保证
-    // recentFixedCount / config 变化导致候选集变化时缓存自然失效；V2 快照的
-    // writeGeneration 唯一标识一次归档内容（不可变身份），作为前缀避免跨快照误用。
-    const bm25CacheKey = `${head.vectorRevision || 'legacy'}::${state.manifest?.indexId || ''}::${searchableCandidates
-        .map((candidate) => candidate.chunk.textHash || candidate.chunk.chunkId || candidate.chunk.text)
-        .join('|')}`;
-    const sparseCandidates = config.summaryIndexHybridRetrievalEnabled
-        ? sparseSearchBm25_ACU(queryText, searchableCandidates, config.summaryIndexBm25CandidateLimit, bm25CacheKey)
+    const sparseCandidates = hybridEnabled
+        ? sparseSearchBm25_ACU(queryText, searchableCandidates, config.summaryIndexBm25CandidateLimit,
+            (head.vectorRevision || 'legacy') + '::' + (state.manifest?.indexId || '') + '::' + searchableCandidates
+                .map(candidate => candidate.chunk.textHash || candidate.chunk.chunkId || candidate.chunk.text)
+                .join('|'))
         : [];
 
     const fusionLimit = Math.max(config.summaryIndexCandidateLimit, config.topK);
-    const candidates = config.summaryIndexHybridRetrievalEnabled
+    const candidates = hybridEnabled
         ? reciprocalRankFusion_ACU([denseCandidates, sparseCandidates], config.summaryIndexRrfK, fusionLimit) as RankedSummaryCandidate_ACU[]
         : denseCandidates;
 
