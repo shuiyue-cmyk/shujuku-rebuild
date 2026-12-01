@@ -311,23 +311,27 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     ];
     const firstSql = 'UPDATE t SET a = 1;';
     const remainingSql = 'INSERT INTO notes (text) VALUES (\'补写纪要\');';
-    const reply = (id: string, sql: string) => ({
+    const reply = (id: string, sql?: string, finishInSameTurn = false) => ({
       ok: true,
       json: async () => ({ choices: [{ message: {
         content: '',
-        tool_calls: [{ id, type: 'function', function: { name: 'table_sql', arguments: JSON.stringify({ sql }) } }],
+        tool_calls: [{ id, type: 'function', function: {
+          name: sql === undefined ? 'table_fill_done' : 'table_sql',
+          arguments: JSON.stringify(sql === undefined ? { confirmed: true } : { sql }),
+        } }, ...(finishInSameTurn ? [{
+          id: 'call_done_early', type: 'function', function: { name: 'table_fill_done', arguments: '{"confirmed":true}' },
+        }] : [])],
       } }] }),
     });
-    mockFetch.mockResolvedValueOnce(reply('call_first', firstSql))
+    mockFetch.mockResolvedValueOnce(reply('call_first', firstSql, true))
       .mockResolvedValueOnce(reply('call_remaining', remainingSql))
-      .mockResolvedValueOnce(reply('call_done', ''));
+      .mockResolvedValueOnce(reply('call_done'));
     const stageTableFillSql = vi.fn(async (sql: string) => ({ accepted: [sql.slice(0, -1)] }));
 
     const result = await callCustomOpenAI_ACU({ tableDataText: '数据' }, null, { stageTableFillSql });
 
     const overrides = mockBuildCustomBody.mock.calls[0][2];
-    expect(overrides.tools).toEqual([expect.objectContaining({ type: 'function' })]);
-    expect(overrides.tools[0].function.name).toBe('table_sql');
+    expect(overrides.tools.map((tool: any) => tool.function.name)).toEqual(['table_sql', 'table_fill_done']);
     expect(overrides.toolChoice).toBe('auto');
     // 开关开则主段整体切换为工具版（要求调用工具、正文不再写 SQL）。
     const sentMessages = mockBuildCustomBody.mock.calls[0][0];
@@ -339,11 +343,50 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     expect(result).toContain(remainingSql);
     expect(stageTableFillSql.mock.calls).toEqual([[firstSql, []], [remainingSql, [firstSql.slice(0, -1)]]]);
     const secondMessages = mockBuildCustomBody.mock.calls[1][0];
-    expect(secondMessages.at(-2)).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'call_first' }] });
-    expect(secondMessages.at(-1)).toMatchObject({
+    expect(secondMessages.at(-3)).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'call_first' }, { id: 'call_done_early' }] });
+    expect(secondMessages.at(-2)).toMatchObject({
       role: 'tool', tool_call_id: 'call_first', content: expect.stringContaining('只提交'),
     });
+    expect(secondMessages.at(-1)).toMatchObject({
+      role: 'tool', tool_call_id: 'call_done_early', content: expect.stringContaining('"status":"pending"'),
+    });
     expect(mockBuildCustomBody.mock.calls[2][0].at(-1).tool_call_id).toBe('call_remaining');
+  });
+
+  it('整批无需填表时，首轮结束工具直接确认没有修改', async () => {
+    mockSettings.tableFillNativeToolsEnabled = true;
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: {
+        content: '所有表均允许保留原样。',
+        tool_calls: [{ id: 'call_done', function: { name: 'table_fill_done', arguments: '{"confirmed":true}' } }],
+      } }] }),
+    });
+    const stageTableFillSql = vi.fn();
+    const onTableFillResponse = vi.fn();
+
+    const result = await callCustomOpenAI_ACU({}, null, { stageTableFillSql, onTableFillResponse });
+
+    expect(result).toContain('<tableEdit>\n\n</tableEdit>');
+    expect(mockFetch).toHaveBeenCalledOnce();
+    expect(stageTableFillSql).not.toHaveBeenCalled();
+    expect(onTableFillResponse).toHaveBeenLastCalledWith(expect.stringContaining('table_fill_done({"confirmed":true})'), '');
+  });
+
+  it('结束工具未明确确认时回执错误，等待下一轮确认', async () => {
+    mockSettings.tableFillNativeToolsEnabled = true;
+    const reply = (confirmed: boolean) => ({
+      ok: true,
+      json: async () => ({ choices: [{ message: {
+        tool_calls: [{ function: { name: 'table_fill_done', arguments: JSON.stringify({ confirmed }) } }],
+      } }] }),
+    });
+    mockFetch.mockResolvedValueOnce(reply(false)).mockResolvedValueOnce(reply(true));
+
+    await expect(callCustomOpenAI_ACU({})).resolves.toBe('<tableEdit>\n\n</tableEdit>');
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockBuildCustomBody.mock.calls[1][0].at(-1).content).toContain('需要明确确认');
   });
 
   it('填表原生工具开关关：请求不挂工具，走旧正文路径（零变化）', async () => {

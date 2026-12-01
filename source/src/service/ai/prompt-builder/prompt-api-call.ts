@@ -47,9 +47,6 @@ import {
 import {
   replaceDbSqlVariables
 } from '../../runtime/template-vars/sql-query-var';
-import {
-  isSqliteMode
-} from '../../table/storage-mode';
 import { createUntrustedTemplateGuard_ACU } from '../../../shared/untrusted-template-guard';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
 import { runWithAbortSignal_ACU } from '../../../shared/abort-signal';
@@ -101,7 +98,6 @@ export class RetryableAiResponseError_ACU extends Error {
         const effectiveTavernProfile = apiPresetConfig.tavernProfile;
 
         const messages: Array<{ role: string; content: string }> = [];
-        const sqliteMode = isSqliteMode();
         const charCardPromptSetting = settings_ACU.charCardPrompt;
 
         let promptSegments = [];
@@ -292,7 +288,7 @@ export class RetryableAiResponseError_ACU extends Error {
                     await acquireRequestSlot();
                     return postChatCompletionTurn_ACU(buildCustomApiRequestBody_ACU(
                         [...requestMessages, ...history], effectiveApiConfig, {
-                            ...requestOptions, tools: buildTableFillNativeTools_ACU(sqliteMode), toolChoice: 'auto',
+                            ...requestOptions, tools: buildTableFillNativeTools_ACU(), toolChoice: 'auto',
                         },
                     ), abortSignal);
                 },

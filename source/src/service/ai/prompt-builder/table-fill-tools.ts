@@ -2,58 +2,58 @@
  * service/ai/prompt-builder/table-fill-tools.ts — 填表原生工具调用（可选项，默认关闭）
  *
  * 开关开启（settings tableFillNativeToolsEnabled === true）且非流式请求时，填表在
- * 自定义直连通道挂载 table_sql 工具，主段整体切换为工具版（要求调用工具、正文不再写
+ * 自定义直连通道挂载提交与结束工具，主段整体切换为工具版（要求调用工具、正文不再写
  * SQL）；开关关闭时提示词字节与历史完全一致。切换只改本次请求的内存副本，不写回设置。
  * - 每次工具调用先暂存；模型确认完成后才合成为最终填表结果。
  * - 流式请求不挂工具（delta 组装 tool_calls 复杂度高，降级为正文路径）。
  */
 export const TABLE_SQL_TOOL_NAME_ACU = 'table_sql';
+export const TABLE_FILL_DONE_TOOL_NAME_ACU = 'table_fill_done';
 
-export interface TableSqlToolDefinition_ACU {
-  type: 'function';
-  function: {
-    name: string;
-    description: string;
-    parameters: {
-      type: 'object';
-      properties: { sql: { type: 'string'; description: string } };
-      required: ['sql'];
-      additionalProperties: false;
-    };
-  };
-}
-
-const TABLE_SQL_TOOL_ACU: TableSqlToolDefinition_ACU = {
+export const TABLE_SQL_TOOL_ACU = {
   type: 'function',
   function: {
     name: TABLE_SQL_TOOL_NAME_ACU,
-    description: '分批提交本轮表格修改。非空 sql 提交本批新增操作，收到回执后核对原任务并补交遗漏。确认没有待提交的修改时，单独调用并传入空字符串确认完成。',
+    description: '分批提交本轮表格修改。收到回执后核对原任务并补交遗漏，确认没有待提交的修改时调用 table_fill_done。',
     parameters: {
       type: 'object',
       properties: {
-        sql: { type: 'string', description: '本批新增的 INSERT / UPDATE / DELETE 语句，每条以分号结尾。空字符串表示确认本轮已完成。' },
+        sql: { type: 'string', description: '本批新增的 INSERT / UPDATE / DELETE 语句，每条以分号结尾。' },
       },
       required: ['sql'],
       additionalProperties: false,
     },
   },
-};
+} as const;
 
-export { TABLE_SQL_TOOL_ACU };
+const TABLE_FILL_DONE_TOOL_ACU = {
+  type: 'function',
+  function: {
+    name: TABLE_FILL_DONE_TOOL_NAME_ACU,
+    description: '确认本轮无需再填表。核对各表后单独调用，结束本轮并保存已接收的修改。整批无需修改时直接调用，不提交占位数据。',
+    parameters: {
+      type: 'object',
+      properties: {
+        confirmed: { type: 'boolean', description: '核对后确认没有待提交的修改时填 true。' },
+      },
+      required: ['confirmed'],
+      additionalProperties: false,
+    },
+  },
+} as const;
 
-/** SQLite 为唯一存储模式，填表只挂 table_sql 一个工具。 */
-export function buildTableFillNativeTools_ACU(_sqlite: boolean): TableSqlToolDefinition_ACU[] {
-  return [TABLE_SQL_TOOL_ACU];
+export function buildTableFillNativeTools_ACU() {
+  return [TABLE_SQL_TOOL_ACU, TABLE_FILL_DONE_TOOL_ACU];
 }
 
-const TABLE_SQL_TOOL_SECTION_ACU = `分析完成后，必须调用 table_sql 工具提交本轮表格修改，可以分批提交：
+const TABLE_SQL_TOOL_SECTION_ACU = `分析完成后，有修改时必须调用 table_sql 工具提交，可以分批提交：
 - sql 参数填写本批新增的完整语句，只允许 INSERT / UPDATE / DELETE，例如：
 INSERT INTO table_name (col1, col2) VALUES ('值1', '值2');
 UPDATE table_name SET col1 = '新值' WHERE row_id = 1;
 DELETE FROM table_name WHERE row_id = 2;
 - 收到回执后，逐表对照原任务、正文和表格规则核对遗漏（包括必要的纪要）。后续只提交尚未接收的修改。
-- 各表按自身规则填写。无需更新的表省略，允许留空且没有依据的表或字段保持空白。
-- 确认没有待提交的修改时，单独调用 table_sql，sql 填空字符串，表示本轮完成。完全无需修改也用这一方式确认。
+- 各表按自身规则填写。无需更新的表省略，允许留空且没有填写依据的表或字段保留原样。
+- 确认没有待提交的修改时，单独调用 table_fill_done（confirmed 填 true）。整批无需修改时，首轮直接调用 table_fill_done。
 - 表格修改只能通过 table_sql 工具提交，正文中不要再写任何 SQL。`;
 
 /** 取主段 <thought> 内的分析步骤与纪要规则，工具化后原样沿用。 */
@@ -93,7 +93,7 @@ ${TABLE_SQL_TOOL_SECTION_ACU}
   if (replaced === null) return text;
   return replaced.replace(
     '现在开始按此格式执行填表任务。',
-    '现在开始分析，并调用 table_sql 工具提交本轮填表结果。',
+    '现在开始分析，提交需要的修改，并在核对后调用 table_fill_done 结束本轮。',
   );
 }
 

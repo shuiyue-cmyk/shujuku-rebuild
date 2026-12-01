@@ -29,7 +29,7 @@ const TABLE_FILL_RETRY_EDIT_GUIDE_ACU =
 
 function buildTableFillRetryCorrection_ACU(error: string, tools: boolean): string {
   const outputGuide = tools
-    ? '重新调用 table_sql 提交，参数须为完整合法的 JSON，sql 字段须为字符串。'
+    ? '有修改时重新调用 table_sql 提交，参数须为完整合法的 JSON，sql 字段须为字符串。核对完成后单独调用 table_fill_done。'
     : '重新输出完整闭合的 <tableEdit>...</tableEdit> 块，不要只输出解释、续写残片或裸 SQL。';
   return [
     '【填表纠错】',
