@@ -86,50 +86,6 @@ function isCompatCheckpoint_ACU(value: unknown): value is CompatTransitionCheckp
     && hasValidCutoffAndCommonFields_ACU(checkpoint);
 }
 
-export function findLatestSpv79TransitionCheckpoint_ACU(
-  chat: any[] | null | undefined,
-  isolationKey: string,
-  maxMessageIndex?: number,
-): Spv79TransitionCheckpointRef_ACU | null {
-  if (!Array.isArray(chat)) return null;
-  const upperBound = maxMessageIndex === undefined
-    ? chat.length - 1
-    : Math.min(chat.length - 1, Math.max(-1, Math.floor(maxMessageIndex)));
-  let aiFloor = 0;
-  let latest: Spv79TransitionCheckpointRef_ACU | null = null;
-  for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
-    const message = chat[messageIndex];
-    if (!message || message.is_user) continue;
-    if (isAiFloor_ACU(message)) aiFloor += 1;
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
-    const checkpoint = tagData?.spv79TransitionCheckpoint;
-    if (isCheckpoint_ACU(checkpoint)) latest = { messageIndex, aiFloor, checkpoint };
-  }
-  return latest;
-}
-
-export function findLatestCompatTransitionCheckpoint_ACU(
-  chat: any[] | null | undefined,
-  isolationKey: string,
-  maxMessageIndex?: number,
-): CompatTransitionCheckpointRef_ACU | null {
-  if (!Array.isArray(chat)) return null;
-  const upperBound = maxMessageIndex === undefined
-    ? chat.length - 1
-    : Math.min(chat.length - 1, Math.max(-1, Math.floor(maxMessageIndex)));
-  let aiFloor = 0;
-  let latest: CompatTransitionCheckpointRef_ACU | null = null;
-  for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
-    const message = chat[messageIndex];
-    if (!message || message.is_user) continue;
-    if (isAiFloor_ACU(message)) aiFloor += 1;
-    const tagData = readIsolatedTagData_ACU(message, isolationKey) as any;
-    const checkpoint = tagData?.compatTransitionCheckpoint;
-    if (isCompatCheckpoint_ACU(checkpoint)) latest = { messageIndex, aiFloor, checkpoint };
-  }
-  return latest;
-}
-
 /** cutoff 字典序比较：left 在 right 之前（更旧）返回负数，相等返回 0。 */
 export function compareTransitionCutoffs_ACU(
   left: TransitionCutoffSource_ACU['cutoff'],
@@ -149,8 +105,23 @@ export function findLatestTransitionCheckpoint_ACU(
   isolationKey: string,
   maxMessageIndex?: number,
 ): TransitionCheckpointRef_ACU | null {
-  const spv79 = findLatestSpv79TransitionCheckpoint_ACU(chat, isolationKey, maxMessageIndex);
-  const compat = findLatestCompatTransitionCheckpoint_ACU(chat, isolationKey, maxMessageIndex);
+  if (!Array.isArray(chat)) return null;
+  const upperBound = maxMessageIndex === undefined
+    ? chat.length - 1
+    : Math.min(chat.length - 1, Math.max(-1, Math.floor(maxMessageIndex)));
+  let aiFloor = 0;
+  let spv79: Spv79TransitionCheckpointRef_ACU | null = null;
+  let compat: CompatTransitionCheckpointRef_ACU | null = null;
+  for (let messageIndex = 0; messageIndex <= upperBound; messageIndex += 1) {
+    const message = chat[messageIndex];
+    if (!message || message.is_user) continue;
+    if (isAiFloor_ACU(message)) aiFloor += 1;
+    const tagData = readIsolatedTagData_ACU(message, isolationKey);
+    const spv79Checkpoint = tagData?.spv79TransitionCheckpoint;
+    const compatCheckpoint = tagData?.compatTransitionCheckpoint;
+    if (isCheckpoint_ACU(spv79Checkpoint)) spv79 = { messageIndex, aiFloor, checkpoint: spv79Checkpoint };
+    if (isCompatCheckpoint_ACU(compatCheckpoint)) compat = { messageIndex, aiFloor, checkpoint: compatCheckpoint };
+  }
   if (!spv79 && !compat) return null;
   if (!compat) return { ...spv79!, source: 'spv79' };
   if (!spv79) return { ...compat, source: 'compat' };

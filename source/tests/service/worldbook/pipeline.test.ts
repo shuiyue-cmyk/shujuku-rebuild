@@ -106,7 +106,10 @@ const {
     mockConsumeLastMergeWarnings: vi.fn(() => []),
     mockShouldSuppressWorldbookInjection: vi.fn(() => false),
     mockAllocConsecutiveOrderBlock: vi.fn(() => 100),
-    mockApplyPlacementToEntry: vi.fn((entry: any, placement: any) => ({ ...entry, ...placement })),
+    mockApplyPlacementToEntry: vi.fn((entry: any, placement: any) => ({
+      ...entry, position: placement.position,
+      ...(placement.position === 'at_depth_as_system' ? { depth: placement.depth } : {}),
+    })),
     mockBuildDefaultGlobalInjectionConfig: vi.fn(() => ({
       readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
       wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
@@ -1402,6 +1405,28 @@ describe('updateReadableLorebookEntry_ACU', () => {
     expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('no data available'));
   });
 
+  it('全局包裹重新刷新时可以复用自己的顺序，同时避开其他条目', async () => {
+    const outsideEntry = { uid: 77, comment: '作者条目', order: 99979 };
+    const data = { sheet_0: { name: '测试', content: [['row_id', '名称'], ['1', '记录']] } };
+    mockFormatJsonToReadable.mockReturnValue({
+      readableText: '当前表格', importantPersonsTable: null, summaryTable: null, outlineTable: null,
+    });
+    mockGwGetLorebookEntries.mockResolvedValue([outsideEntry]);
+    await updateReadableLorebookEntry_ACU(true, false, null, data);
+    const created = mockGwCreateLorebookEntries.mock.calls.flatMap((call: any[]) => call[1])
+      .map((entry: any, index: number) => ({ ...entry, uid: index }));
+    expect(created).toHaveLength(3);
+
+    mockGwGetLorebookEntries.mockResolvedValue([outsideEntry, ...created]);
+    mockGwCreateLorebookEntries.mockClear();
+    mockGwSetLorebookEntries.mockClear();
+    mockBuildUsedOrderSet.mockClear();
+    await updateReadableLorebookEntry_ACU(true, false, null, data);
+    expect(mockBuildUsedOrderSet).toHaveBeenCalledWith([outsideEntry]);
+    expect(mockGwCreateLorebookEntries).not.toHaveBeenCalled();
+    expect(mockGwSetLorebookEntries).not.toHaveBeenCalled();
+  });
+
   it('调用各个注入函数', async () => {
     const mergedData = {
       sheet_0: { name: '测试', content: [['', '列1'], ['', '值1']] },
@@ -1704,6 +1729,19 @@ describe('getCombinedWorldbookContent_ACU', () => {
     mockIsWorldbookApiAvailable.mockReturnValue(false);
     const result = await getCombinedWorldbookContent_ACU();
     expect(result).toBe('');
+  });
+
+  it('提供本轮扫描范围时无需组合聊天全文', async () => {
+    const readHistory = vi.fn(() => '历史正文');
+    mockAllChatMessages.value = [{ get message() { return readHistory(); } }];
+    mockGwGetLorebookEntries.mockResolvedValue([
+      { uid: 2, comment: '匹配条目', content: '筛中内容', enabled: true, type: 'selective', keys: ['当前范围'] },
+    ]);
+    const result = await getCombinedWorldbookContent_ACU('当前范围', {
+      worldbookConfig: { source: 'manual', manualSelection: ['书A'], enabledEntries: {} },
+    });
+    expect(result).toContain('筛中内容');
+    expect(readHistory).not.toHaveBeenCalled();
   });
 
   it('character 模式读取角色世界书失败时不记录宿主错误正文', async () => {

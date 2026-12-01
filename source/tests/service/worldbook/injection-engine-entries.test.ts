@@ -38,7 +38,10 @@ const {
     entry: { position: 'at_depth_as_system', depth: 9999, order: 99987 },
     index: { position: 'at_depth_as_system', depth: 9999, order: 99988 },
   })),
-  mockApplyPlacementToEntry: vi.fn((entry: any, placement: any) => ({ ...entry, ...placement })),
+  mockApplyPlacementToEntry: vi.fn((entry: any, placement: any) => ({
+      ...entry, position: placement.position,
+      ...(placement.position === 'at_depth_as_system' ? { depth: placement.depth } : {}),
+    })),
   mockIsEntryPlacementMatched: vi.fn(() => true),
   mockBuildUsedOrderSet: vi.fn(() => new Set<number>()),
   mockAllocOrder: vi.fn(() => 10001),
@@ -81,6 +84,7 @@ vi.mock('../../../src/service/worldbook/injection-engine-order', () => ({
   buildUsedOrderSet_ACU: mockBuildUsedOrderSet,
   allocOrder_ACU: mockAllocOrder,
   allocConsecutiveOrderBlock_ACU: mockAllocConsecutiveOrderBlock,
+  getEntryOrderNumber_ACU: (entry: any) => entry?.order ?? null,
 }));
 
 vi.mock('../../../src/service/worldbook/injection-engine-state', () => ({
@@ -104,6 +108,7 @@ beforeEach(() => {
   mockBuildUsedOrderSet.mockReturnValue(new Set<number>());
   mockAllocOrder.mockReturnValue(10001);
   mockAllocConsecutiveOrderBlock.mockReturnValue(100);
+  mockIsEntryPlacementMatched.mockReturnValue(true);
   mockGetCurrentWorldbookConfig.mockReturnValue({ zeroTkOccupyMode: false });
 });
 
@@ -260,6 +265,28 @@ describe('updateSummaryTableEntries_ACU', () => {
     expect(mockCreateLorebookEntries).toHaveBeenCalled();
   });
 
+  it('只重建内容或触发条件有变化的总结条目，未改条目保留原身份', async () => {
+    await updateSummaryTableEntries_ACU(summaryTable);
+    const previous = (mockCreateLorebookEntries.mock.calls[0] as any[])[1]
+      .map((entry: any, index: number) => ({ ...entry, uid: index, type: 'selective' }));
+    mockGetLorebookEntries.mockResolvedValue(previous);
+    mockCreateLorebookEntries.mockClear();
+    mockSetLorebookEntries.mockClear();
+    mockDeleteLorebookEntries.mockClear();
+
+    await updateSummaryTableEntries_ACU(summaryTable);
+    expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
+    expect(mockSetLorebookEntries).not.toHaveBeenCalled();
+    expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
+
+    previous[1].probability = 50;
+    await updateSummaryTableEntries_ACU(summaryTable);
+    expect(mockCreateLorebookEntries).toHaveBeenCalledWith('test-lorebook', [
+      expect.objectContaining({ comment: '总结条目2' }),
+    ]);
+    expect(mockDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [1]);
+  });
+
   it('替换创建失败时向调用方返回失败，且旧总结条目不被删除', async () => {
     mockGetLorebookEntries.mockResolvedValue([{ uid: 1, comment: '总结条目1' }]);
     mockCreateLorebookEntries.mockRejectedValueOnce(new Error('create failed'));
@@ -348,6 +375,21 @@ describe('updateImportantPersonsRelatedEntries_ACU', () => {
     ]);
     await updateImportantPersonsRelatedEntries_ACU(personsTable);
     expect(mockDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [1, 2]);
+  });
+
+  it('人物表未变化时保留原有条目和插入顺序', async () => {
+    await updateImportantPersonsRelatedEntries_ACU(personsTable);
+    const previous = (mockCreateLorebookEntries.mock.calls[0] as any[])[1]
+      .map((entry: any, index: number) => ({ ...entry, uid: index }));
+    mockGetLorebookEntries.mockResolvedValue(previous);
+    mockCreateLorebookEntries.mockClear();
+    mockSetLorebookEntries.mockClear();
+    mockDeleteLorebookEntries.mockClear();
+
+    await updateImportantPersonsRelatedEntries_ACU(personsTable);
+    expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
+    expect(mockSetLorebookEntries).not.toHaveBeenCalled();
+    expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
   });
 
   it('替换创建失败时向调用方返回失败，且旧人物条目不被删除', async () => {
