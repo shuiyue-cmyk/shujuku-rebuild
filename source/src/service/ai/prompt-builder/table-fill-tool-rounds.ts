@@ -3,11 +3,12 @@ import {
   formatTableFillToolResponse_ACU,
   parseTableFillToolArguments_ACU,
   resolveTableFillToolTurn_ACU,
+  TABLE_FILL_DONE_TOOL_NAME_ACU,
   TABLE_SQL_TOOL_NAME_ACU,
 } from './table-fill-tools';
 
 const MAX_TOOL_TURNS_ACU = 8;
-const CONTINUE_GUIDE_ACU = '逐表对照原任务和表格规则核对遗漏，包括必要的纪要。无需更新的表省略，允许留空且没有依据的表或字段保持空白。只提交尚未接收的修改。确认没有待提交的修改时，单独调用 table_sql，sql 填空字符串。';
+const CONTINUE_GUIDE_ACU = '逐表对照原任务和表格规则核对遗漏，包括必要的纪要。无需更新的表省略，允许留空且没有填写依据的表或字段保留原样。只提交尚未接收的修改。确认没有待提交的修改时，单独调用 table_fill_done（confirmed 填 true）。';
 
 export interface TableFillToolMessage_ACU {
   role: string;
@@ -37,6 +38,18 @@ type TableFillToolRoundsResult_ACU =
   | { ok: true; text: string }
   | { ok: false; error?: string; rawResponse: string; exhausted?: boolean };
 
+function parseTableFillCall_ACU(call: ChatCompletionTurn_ACU['toolCalls'][number]) {
+  if (call.name === TABLE_SQL_TOOL_NAME_ACU) return parseTableFillToolArguments_ACU(call.arguments);
+  if (call.name !== TABLE_FILL_DONE_TOOL_NAME_ACU) return { error: `未知工具 ${call.name}，请使用填表工具。` };
+  try {
+    const args = JSON.parse(call.arguments);
+    if (args?.confirmed === true && Object.keys(args).length === 1) {
+      return { done: true } as const;
+    }
+  } catch { /* 统一回报结束工具的参数要求。 */ }
+  return { error: 'table_fill_done 需要明确确认，参数请使用 {"confirmed":true}。' };
+}
+
 export async function runTableFillToolRounds_ACU(
   options: TableFillToolRoundOptions_ACU,
 ): Promise<TableFillToolRoundsResult_ACU> {
@@ -57,7 +70,7 @@ export async function runTableFillToolRounds_ACU(
     if (rawResponse) submittedTurns.push(rawResponse);
     options.report(rawResponse);
 
-    if (index === 0 && !turn?.truncated) {
+    if (index === 0 && !turn?.truncated && !calls.some(call => call.name === TABLE_FILL_DONE_TOOL_NAME_ACU)) {
       const resolved = resolveTableFillToolTurn_ACU(turn);
       if (resolved.ok && !resolved.viaTool) {
         const text = resolved.text.trim();
@@ -66,10 +79,9 @@ export async function runTableFillToolRounds_ACU(
     }
     if (!firstContent) firstContent = content;
 
-    const parsed = calls.map(call => call.name === TABLE_SQL_TOOL_NAME_ACU
-      ? parseTableFillToolArguments_ACU(call.arguments)
-      : { error: `未知工具 ${call.name}，请使用 table_sql。` });
-    if (!turn?.truncated && parsed.length === 1 && 'sql' in parsed[0] && !parsed[0].sql) {
+    const parsed = calls.map(parseTableFillCall_ACU);
+    const onlyCall = parsed.length === 1 ? parsed[0] : undefined;
+    if (!turn?.truncated && onlyCall && ('done' in onlyCall || ('sql' in onlyCall && !onlyCall.sql))) {
       const finalSql = accepted.length ? `${accepted.join(';\n')};` : '';
       options.report(submittedTurns.join('\n'), finalSql);
       return { ok: true, text: formatTableFillToolResponse_ACU(firstContent, finalSql) };
@@ -78,11 +90,11 @@ export async function runTableFillToolRounds_ACU(
     const receipts: string[] = [];
     for (const item of parsed) {
       let status: 'accepted' | 'already_accepted' | 'rejected' | 'pending' = 'pending';
-      let message = '请在下一次单独调用时确认完成。';
+      let message = '收到本批回执后，请在下一轮单独调用 table_fill_done 确认完成。';
       if ('error' in item) {
         status = 'rejected';
         message = lastError = item.error;
-      } else if (item.sql) {
+      } else if ('sql' in item && item.sql) {
         const result = await options.stage(item.sql, [...accepted]);
         options.signal.throwIfAborted();
         if ('error' in result) {
@@ -100,7 +112,7 @@ export async function runTableFillToolRounds_ACU(
     const ids = calls.map(call => call.id);
     const useStructuredHistory = options.structuredHistory && calls.length > 0
       && ids.every(id => id && !seenCallIds.has(id)) && new Set(ids).size === ids.length
-      && parsed.every(item => 'sql' in item);
+      && parsed.every(item => !('error' in item));
     if (useStructuredHistory) {
       ids.forEach(id => seenCallIds.add(id));
       history.push({

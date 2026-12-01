@@ -30,7 +30,7 @@ describe('填表原生工具（table_sql，可选项）', () => {
     expect(next).toContain('必须调用 table_sql');
     expect(next).toContain('正文中不要再写任何 SQL');
     expect(next).toContain('[分析步骤]');
-    expect(next).toContain('现在开始分析，并调用 table_sql 工具提交本轮填表结果。');
+    expect(next).toContain('整批无需修改时，首轮直接调用 table_fill_done。');
     expect(next).not.toContain('<tableEdit>');
     expect(next).not.toContain('现在开始按此格式执行填表任务。');
     expect(next).toContain('## 关键规则');

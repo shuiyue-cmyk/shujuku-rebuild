@@ -28,7 +28,7 @@
     </UbRow>
     <UbRow
       label="原生工具提交"
-      :hint="settings.nativeToolsLockedReason.value || '模型可分批提交，收到回执后只补遗漏，确认完成后统一保存。首轮未调用工具时仍可从正文提取。仅非流式请求生效。'"
+      :hint="settings.nativeToolsLockedReason.value || '模型可分批提交，收到回执后只补遗漏，调用结束工具后统一保存。整批无需修改时可直接结束。仅非流式请求生效。'"
     >
       <UbSwitch
         :model-value="settings.nativeToolsEnabled.value"
