@@ -28,7 +28,7 @@ export const ACU_GITHUB_ISSUE_URL_ACU = 'https://github.com/shuiyue-cmyk/shujuku
  */
 export function buildDebugIssueBody_ACU(version: string = readAcuBuildVersion_ACU()): string {
   return [
-    '> **先带上日志**：在插件「高级工具 → Debug 问题上报」点「开始 Debug」→ 复现问题 → 点「导出 Debug 数据」，',
+    '> **先带上日志**：在插件「高级工具 → Debug 问题上报」点「开始 Debug」并选择隐私模式 → 复现问题 → 点「导出 Debug 数据」，',
     '> 把得到的 `acu-debug-*.json` 拖进本 issue 当附件（导出已对密钥全掩码）。没有这个文件基本无法定位。',
     '> 传不上附件时：把文件上传到你常用的网盘，把分享链接（有提取码一并写上）贴到下面。',
     '',

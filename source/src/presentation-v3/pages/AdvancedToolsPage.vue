@@ -128,16 +128,19 @@
     <UbSection id="at-debug" :title="copy.panels.debug.title" :description="copy.panels.debug.description" icon="fa-solid fa-bug" padded>
       <template #actions>
         <UbBadge :variant="debugFlow.active.value ? 'danger' : 'neutral'">{{ debugFlow.statusLabel.value }}</UbBadge>
+        <UbBadge v-if="debugFlow.active.value" variant="neutral">
+          {{ debugFlow.privacyMode.value === 'full' ? copy.panels.debug.privacy.full : '隐藏正文' }}
+        </UbBadge>
         <UbBadge v-if="debugFlow.active.value" variant="accent">已采集 {{ debugFlow.entryCount.value }} 条</UbBadge>
       </template>
       <ol class="ub-at__steps">
-        <li>点「开始 Debug」（补开 debug / warn 采集，之前攒下的报错会一起保留导出）</li>
+        <li>点「开始 Debug」，选择调试报告的隐私模式</li>
         <li>复现问题</li>
         <li>点「导出 Debug 数据」生成 .json 文件</li>
         <li>点「前往 GitHub 提交 issue」把文件作为附件提交；附件传不上时，先把文件传到你常用的网盘，再把分享链接（含提取码）贴进 issue。排查完记得「停止 Debug」。</li>
       </ol>
       <div class="ub-at__row">
-        <UbButton :variant="debugFlow.active.value ? 'danger' : 'primary'" :icon="debugFlow.active.value ? 'fa-solid fa-stop' : 'fa-solid fa-bug'" @click="debugFlow.toggleDebug">
+        <UbButton :variant="debugFlow.active.value ? 'danger' : 'primary'" :icon="debugFlow.active.value ? 'fa-solid fa-stop' : 'fa-solid fa-bug'" @click="toggleDebug">
           {{ debugFlow.active.value ? '停止 Debug' : '开始 Debug' }}
         </UbButton>
         <UbButton icon="fa-solid fa-download" :disabled="!debugFlow.active.value" @click="debugFlow.exportDebugData">导出 Debug 数据</UbButton>
@@ -158,10 +161,12 @@ import { nextTick, onMounted, ref, watch } from 'vue';
 import { buildDebugIssueUrl_ACU } from '../../presentation-v2/composables/debug-issue-link';
 import { resolveLogErrorHint, type LogErrorHint } from '../../presentation-v2/composables/log-error-hints';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
+import type { DebugPrivacyMode } from '../../presentation-v2/composables/debug-export-privacy';
 import { useDebugPanel } from '../../presentation-v2/composables/useDebugPanel';
 import { useLogViewer, type LogLevelFilter } from '../../presentation-v2/composables/useLogViewer';
 import { useSqlConsole } from '../../presentation-v2/composables/useSqlConsole';
 import { advancedToolsCopy as copy } from '../../presentation-v2/copy/advanced-tools-copy';
+import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import type { LogEntry, LogLevel } from '../../shared/log-buffer';
 import UbBadge, { type UbBadgeVariant } from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
@@ -177,10 +182,35 @@ import UbTextarea from '../ui/UbTextarea.vue';
 const sqlFlow = useSqlConsole();
 const logFlow = useLogViewer();
 const debugFlow = useDebugPanel();
+const dialogStore = useDialogStore();
+let choosingDebugMode = false;
 /** 版本号是构建期常量，链接只需算一次。 */
 const debugIssueUrl = buildDebugIssueUrl_ACU();
 const logListRef = ref<HTMLElement | null>(null);
 const historyOpen = ref(false);
+
+async function toggleDebug(): Promise<void> {
+  if (debugFlow.active.value) {
+    debugFlow.stopDebug();
+    return;
+  }
+  if (choosingDebugMode) return;
+  choosingDebugMode = true;
+  try {
+    const privacy = copy.panels.debug.privacy;
+    const mode = await dialogStore.choose<DebugPrivacyMode>({
+      title: privacy.title,
+      message: privacy.message,
+      actions: [
+        { value: 'private', label: privacy.private, variant: 'primary' },
+        { value: 'full', label: privacy.full },
+      ],
+    });
+    if (mode) debugFlow.startDebug(mode);
+  } finally {
+    choosingDebugMode = false;
+  }
+}
 
 const sections = [
   { id: 'at-sql', label: copy.nav.sql },

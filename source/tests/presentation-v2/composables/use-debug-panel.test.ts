@@ -43,7 +43,7 @@ beforeEach(() => {
   setDebugLogEnabled(false);
   // 模块级 active/startedAt 不随用例自动清：若上个用例异常中断在采集中，这里走一次真实停止复位
   const probe = mountPanel();
-  if (probe.active.value) probe.toggleDebug();
+  if (probe.active.value) probe.stopDebug();
   unmountAll();
   setDebugLogEnabled(false);
 });
@@ -53,7 +53,7 @@ describe('useDebugPanel 跨 UI 开关', () => {
     const first = mountPanel();
     expect(first.active.value).toBe(false);
 
-    first.toggleDebug();
+    first.startDebug('full');
     expect(first.active.value).toBe(true);
     expect(isDebugLogEnabled()).toBe(true);
 
@@ -66,27 +66,27 @@ describe('useDebugPanel 跨 UI 开关', () => {
     expect(second.active.value).toBe(true);
     expect(second.statusLabel.value).toBe('采集中');
 
-    second.toggleDebug();
+    second.stopDebug();
     expect(isDebugLogEnabled()).toBe(false);
   });
 
   it('重开后按钮作用于真实状态：点一次是停止而不是重开洗日志', () => {
     const first = mountPanel();
-    first.toggleDebug();
+    first.startDebug('full');
     expect(isDebugLogEnabled()).toBe(true);
     unmountAll();
 
     const second = mountPanel();
     expect(second.active.value).toBe(true);
     // 显示采集中，点按钮走停止分支（会尝试自动导出，jsdom 下回退为普通提示）
-    second.toggleDebug();
+    second.stopDebug();
     expect(second.active.value).toBe(false);
     expect(isDebugLogEnabled()).toBe(false);
   });
 
   it('复现：开始采集后写入的日志，关 UI 重开后仍在缓冲区', () => {
     const first = mountPanel();
-    first.toggleDebug();
+    first.startDebug('full');
     pushLog('debug', ['[repro] 采集中的标记日志']);
     const before = getAllLogs().length;
     expect(before).toBeGreaterThan(0);
@@ -106,9 +106,9 @@ describe('useDebugPanel 跨 UI 开关', () => {
 
     const panel = mountPanel();
     expect(panel.active.value).toBe(false);
-    panel.toggleDebug();
+    panel.startDebug('full');
     // 语义变更：点「开始 Debug」不再 clearLogs，用户开着 Debug 之前攒的报错才是排查材料
     expect(getAllLogs().some(e => e.message.includes('[repro]'))).toBe(true);
-    panel.toggleDebug();
+    panel.stopDebug();
   });
 });
