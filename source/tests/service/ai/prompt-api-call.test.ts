@@ -134,7 +134,7 @@ vi.mock('../../../src/service/ai/api-call', () => ({
     const content = typeof message?.content === 'string' ? message.content : '';
     const toolCalls = (Array.isArray(message?.tool_calls) ? message.tool_calls : [])
       .filter((call: any) => call?.function?.name)
-      .map((call: any) => ({ name: call.function.name, arguments: String(call.function.arguments ?? '{}') }));
+      .map((call: any) => ({ id: call.id, name: call.function.name, arguments: String(call.function.arguments ?? '{}') }));
     if (!content && toolCalls.length === 0) return null;
     return { content, toolCalls };
   }),
@@ -158,6 +158,7 @@ beforeEach(() => {
   mockSettings.tableContextExcludeTags = '';
   mockSettings.tableContextExcludeRules = [];
   mockSettings.streamingEnabled = false;
+  delete mockSettings.tableFillNativeToolsEnabled;
   mockSettings.promptTemplateSettings = { enabled: true };
 
   mockApplyExcludeRulesToText.mockImplementation((text: string) => text);
@@ -308,15 +309,21 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     mockSettings.charCardPrompt = [
       { role: 'USER', content: '## 输出格式（严格执行）\n\n<thought>\n[分析步骤]\n</thought>\n\n<content>\nX\n</content>\n\n## 关键规则\n1. 守规\n\n现在开始按此格式执行填表任务。', mainSlot: 'A', isMain: true },
     ];
-    mockFetch.mockResolvedValue({
+    const firstSql = 'UPDATE t SET a = 1;';
+    const remainingSql = 'INSERT INTO notes (text) VALUES (\'补写纪要\');';
+    const reply = (id: string, sql: string) => ({
       ok: true,
       json: async () => ({ choices: [{ message: {
-        content: '分析完毕',
-        tool_calls: [{ type: 'function', function: { name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' } }],
+        content: '',
+        tool_calls: [{ id, type: 'function', function: { name: 'table_sql', arguments: JSON.stringify({ sql }) } }],
       } }] }),
     });
+    mockFetch.mockResolvedValueOnce(reply('call_first', firstSql))
+      .mockResolvedValueOnce(reply('call_remaining', remainingSql))
+      .mockResolvedValueOnce(reply('call_done', ''));
+    const stageTableFillSql = vi.fn(async (sql: string) => ({ accepted: [sql.slice(0, -1)] }));
 
-    const result = await callCustomOpenAI_ACU({ tableDataText: '数据' });
+    const result = await callCustomOpenAI_ACU({ tableDataText: '数据' }, null, { stageTableFillSql });
 
     const overrides = mockBuildCustomBody.mock.calls[0][2];
     expect(overrides.tools).toEqual([expect.objectContaining({ type: 'function' })]);
@@ -328,8 +335,15 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     expect(sentText).toContain('必须调用 table_sql');
     expect(sentText).toContain('正文中不要再写任何 SQL');
     expect(result).toContain('<tableEdit>');
-    expect(result).toContain('UPDATE t SET a = 1;');
-    delete mockSettings.tableFillNativeToolsEnabled;
+    expect(result).toContain(firstSql);
+    expect(result).toContain(remainingSql);
+    expect(stageTableFillSql.mock.calls).toEqual([[firstSql, []], [remainingSql, [firstSql.slice(0, -1)]]]);
+    const secondMessages = mockBuildCustomBody.mock.calls[1][0];
+    expect(secondMessages.at(-2)).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'call_first' }] });
+    expect(secondMessages.at(-1)).toMatchObject({
+      role: 'tool', tool_call_id: 'call_first', content: expect.stringContaining('只提交'),
+    });
+    expect(mockBuildCustomBody.mock.calls[2][0].at(-1).tool_call_id).toBe('call_remaining');
   });
 
   it('填表原生工具开关关：请求不挂工具，走旧正文路径（零变化）', async () => {
@@ -488,24 +502,76 @@ describe('callCustomOpenAI_ACU — 填表纠错回灌', () => {
     expect(resolveTableWorldbookContent).not.toHaveBeenCalled();
   });
 
-  it('工具参数无效时，可重试错误携带上次正文与工具参数，供下一次回灌', async () => {
+  it('并行调用中有无效参数时回执成功项和错误项，下一轮只补错误项', async () => {
     mockSettings.tableFillNativeToolsEnabled = true;
-    mockFetch.mockResolvedValue({
+    const reply = (...args: string[]) => ({
       ok: true,
       json: async () => ({ choices: [{ message: {
         content: '分析完毕',
-        tool_calls: [{ type: 'function', function: { name: 'table_sql', arguments: '{"sql": UPDATE' } }],
+        tool_calls: args.map(arguments_ => ({ type: 'function', function: { name: 'table_sql', arguments: arguments_ } })),
       } }] }),
     });
-    const onTableFillResponse = vi.fn();
+    const firstSql = 'UPDATE t SET a = 1';
+    const correctedSql = 'UPDATE n SET a = 2';
+    mockFetch.mockResolvedValueOnce(reply(JSON.stringify({ sql: firstSql }), '{"sql": UPDATE'))
+      .mockResolvedValueOnce(reply(JSON.stringify({ sql: correctedSql })))
+      .mockResolvedValueOnce(reply('{"sql":""}'));
+    const stageTableFillSql = vi.fn(async (sql: string) => ({ accepted: [sql] }));
 
-    const error = await callCustomOpenAI_ACU({ tableDataText: '数据' }, null, { onTableFillResponse }).catch(e => e);
+    const result = await callCustomOpenAI_ACU({}, null, { stageTableFillSql });
 
-    expect(error).toBeInstanceOf(RetryableAiResponseError_ACU);
-    expect(error.rawResponse).toContain('分析完毕');
-    expect(error.rawResponse).toContain('table_sql({"sql": UPDATE)');
-    expect(onTableFillResponse).toHaveBeenCalledWith(error.rawResponse);
-    delete mockSettings.tableFillNativeToolsEnabled;
+    const receipt = mockBuildCustomBody.mock.calls[1][0].at(-1);
+    expect(receipt).toMatchObject({ role: 'user', content: expect.stringContaining('工具参数不是合法 JSON') });
+    expect(receipt.content).toContain('"status":"accepted"');
+    expect(receipt.content).toContain('"status":"rejected"');
+    expect(stageTableFillSql.mock.calls).toEqual([[firstSql, []], [correctedSql, [firstSql]]]);
+    expect(result).toContain(firstSql + ';\n' + correctedSql + ';');
+  });
+
+  it('模型一直不确认完成时终止本轮，且不返回未完成的 SQL', async () => {
+    mockSettings.tableFillNativeToolsEnabled = true;
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ choices: [{ message: {
+        tool_calls: [{ function: { name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' } }],
+      } }] }),
+    }).mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: '完成了' } }] }),
+    });
+    const report = vi.fn();
+    const request = callCustomOpenAI_ACU({}, null, {
+      onTableFillResponse: report,
+      stageTableFillSql: vi.fn(async () => ({ accepted: ['UPDATE t SET a = 1'] })),
+    });
+
+    await expect(request).rejects.toBeInstanceOf(RetryableAiResponseError_ACU);
+    await expect(request).rejects.toMatchObject({ continuationExhausted: true, message: expect.stringContaining('1 条操作未保存') });
+    expect(mockFetch).toHaveBeenCalledTimes(8);
+    expect(report.mock.calls.every(call => call.length === 1)).toBe(true);
+  });
+
+  it('暂存过程中停止填表时，不会发送下一轮请求', async () => {
+    mockSettings.tableFillNativeToolsEnabled = true;
+    const controller = new AbortController();
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ choices: [{ message: {
+        tool_calls: [{ id: 'call_first', function: { name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' } }],
+      } }] }),
+    });
+    const report = vi.fn();
+    const request = callCustomOpenAI_ACU({}, controller, {
+      onTableFillResponse: report,
+      stageTableFillSql: async () => {
+        controller.abort();
+        return { accepted: ['UPDATE t SET a = 1'] };
+      },
+    });
+
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockFetch).toHaveBeenCalledOnce();
+    expect(report.mock.calls.every(call => call.length === 1)).toBe(true);
   });
 
   it('挂工具时纠错说明要求重新调用 table_sql', async () => {

@@ -5166,6 +5166,7 @@ describe('collectGroupFillResponse_ACU', () => {
     mockSettings = {
       ...mockSettings,
       tableMaxRetries: 2,
+      tableFillMinResponseLength: 0,
       autoUpdateTokenThreshold: 0,
       importPromptExcludeImportedWorldbookEntries: true,
     };
@@ -5188,6 +5189,66 @@ describe('collectGroupFillResponse_ACU', () => {
     baseSnapshot: {
       sheet_0: { name: '快照表', content: [['row_id'], ['snapshot']] },
     },
+  });
+
+  it('原生工具暂存校验累计操作，重复提交和失败批次不进入最终填表结果', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    vi.mocked(isSqliteMode).mockReturnValue(true);
+    mockSettings.tableFillMinResponseLength = 500;
+    const job = {
+      ...createJob(),
+      baseSnapshot: {
+        sheet_0: {
+          uid: 'inventory',
+          name: 'Inventory',
+          content: [['row_id', 'value'], ['1', 'base']],
+          sourceData: { ddl: 'CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE);' },
+        },
+        sheet_1: {
+          uid: 'notes',
+          name: 'Notes',
+          content: [['row_id', 'value'], ['1', 'base note']],
+          sourceData: { ddl: 'CREATE TABLE notes (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL);' },
+        },
+      },
+    };
+    mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
+    mockCallCustomOpenAI.mockImplementationOnce(async (_content, _controller, options) => {
+      const firstSql = "INSERT INTO inventory (value) VALUES ('新条目')";
+      const remainingSql = "UPDATE inventory SET value = '补写 </tableEdit>' WHERE row_id = 1";
+      const first = await options.stageTableFillSql(firstSql, []);
+      expect(first.error).toBeUndefined();
+      expect(first.accepted).toEqual([firstSql]);
+      expect(await options.stageTableFillSql(firstSql, first.accepted)).toMatchObject({ accepted: [] });
+      expect(await options.stageTableFillSql("UPDATE notes SET value = '越范围' WHERE row_id = 1", first.accepted))
+        .toMatchObject({ error: expect.stringContaining('不允许写入') });
+      expect(await options.stageTableFillSql("INSERT INTO inventory (value) VALUES ('新条目'), ('另一条')", first.accepted))
+        .toMatchObject({ error: expect.stringContaining('UNIQUE') });
+      const remaining = await options.stageTableFillSql(remainingSql, first.accepted);
+      expect(remaining.error).toBeUndefined();
+      expect(remaining.accepted).toEqual([remainingSql]);
+      const finalSql = [...first.accepted, ...remaining.accepted].join(';\n') + ';';
+      options.onTableFillResponse('原生工具确认完成', finalSql);
+      return `<tableEdit>${finalSql}</tableEdit>`;
+    });
+
+    const result = await collectGroupFillResponse_ACU({
+      ...job,
+      sqlApplyScope: {
+        isolationKey: '',
+        templateData: job.baseSnapshot as any,
+        templateDataWithRows: job.baseSnapshot as any,
+      },
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result).toMatchObject({
+      success: true,
+      tableEditText: "INSERT INTO inventory (value) VALUES ('新条目');\nUPDATE inventory SET value = '补写 </tableEdit>' WHERE row_id = 1;",
+    });
+    expect(job.baseSnapshot.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'base']]);
+    expect(mockCurrentJsonTableData.sheet_0.content).toEqual([['row_id'], ['global']]);
+    expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
   });
 
   it.each([1, 3])('%s 组重试共享终止信号，等待中立即退出且清理计时器', async count => {
@@ -8169,23 +8230,33 @@ describe('processGroupedRuntimeChunk_ACU', () => {
     expect(promptBaseRows[1].some(row => ['29', '30'].includes(row[0]))).toBe(false);
   });
 
-  it('SQL 模式下不再早退，而是完成 grouped 统一提交', async () => {
+  it.each([
+    ['两组都有修改', true, true],
+    ['一组修改、另一组允许留空', true, false],
+    ['两组都无需修改', false, false],
+  ])('SQL 分组填表能统一提交（%s）', async (_label, updateInventory, updateQuest) => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
     vi.mocked(isSqliteMode).mockReturnValue(true);
+    mockSettings.tableMaxRetries = 1;
     const inventoryDDL = `CREATE TABLE inventory (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL);`;
     const questDDL = `CREATE TABLE quest_log (row_id INTEGER PRIMARY KEY, value TEXT NOT NULL);`;
     vi.mocked(getChatArray_ACU).mockReturnValue([{ is_user: true }, { is_user: false, mes: 'AI回复' }]);
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
       mate: { type: 'acu', version: 1, updateConfigUiSentinel: 0, globalInjectionConfig: { readableEntryPlacement: { position: '', depth: 0, order: 0 }, wrapperPlacement: { position: '', depth: 0, order: 0 } } },
       sheet_0: { uid: 'inventory', name: '表A', sourceData: { ddl: inventoryDDL }, content: [['row_id', 'value'], ['1', 'base-a']], updateConfig: {}, exportConfig: {}, orderNo: 0 },
-      sheet_1: { uid: 'quest_log', name: '表B', sourceData: { ddl: questDDL }, content: [['row_id', 'value'], ['1', 'base-b']], updateConfig: {}, exportConfig: {}, orderNo: 1 },
+      sheet_1: { uid: 'quest_log', name: '表B', sourceData: { ddl: questDDL }, content: updateQuest ? [['row_id', 'value'], ['1', 'base-b']] : [['row_id', 'value']], updateConfig: {}, exportConfig: {}, orderNo: 1 },
     } as any);
     mockCurrentJsonTableData = JSON.parse(JSON.stringify(vi.mocked(parseTableTemplateJson_ACU).getMockImplementation()?.() || {}));
-    mockCallCustomOpenAI
-      .mockResolvedValueOnce("<tableEdit>INSERT INTO inventory (value) VALUES ('sql-a');</tableEdit>")
-      .mockResolvedValueOnce("<tableEdit>INSERT INTO quest_log (value) VALUES ('sql-b');</tableEdit>");
+    mockCallCustomOpenAI.mockImplementation(async (_content, _controller, options) => {
+      const firstGroup = options.targetSheetKeys.includes('sheet_0');
+      const sql = firstGroup
+        ? (updateInventory ? "INSERT INTO inventory (value) VALUES ('sql-a');" : '')
+        : (updateQuest ? "INSERT INTO quest_log (value) VALUES ('sql-b');" : '');
+      options.onTableFillResponse('原生工具确认完成', sql);
+      return `<tableEdit>${sql}</tableEdit>`;
+    });
 
     const result = await processGroupedRuntimeChunk_ACU([
       { key: 'group_a', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_0'], requestOptions: null },
@@ -8194,7 +8265,17 @@ describe('processGroupedRuntimeChunk_ACU', () => {
 
     expect(result.success).toBe(true);
     expect(result.failedGroups).toEqual([]);
+    expect(mockCallCustomOpenAI).toHaveBeenCalledTimes(2);
     expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(1);
+    if (!updateQuest) {
+      const changedKeys = updateInventory ? ['sheet_0'] : [];
+      expect(mockCurrentJsonTableData.sheet_1.content).toEqual([['row_id', 'value']]);
+      expect(mockPersistTablesToChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+        targetSheetKeys: changedKeys,
+        updateGroupKeys: ['sheet_0', 'sheet_1'],
+        trackingSheetKeys: changedKeys,
+      }));
+    }
     expect(mockParseAndApplyTableEditsToData).not.toHaveBeenCalled();
     vi.mocked(isSqliteMode).mockReturnValue(false);
   });

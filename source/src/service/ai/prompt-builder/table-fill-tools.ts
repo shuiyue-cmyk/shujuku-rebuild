@@ -4,7 +4,7 @@
  * 开关开启（settings tableFillNativeToolsEnabled === true）且非流式请求时，填表在
  * 自定义直连通道挂载 table_sql 工具，主段整体切换为工具版（要求调用工具、正文不再写
  * SQL）；开关关闭时提示词字节与历史完全一致。切换只改本次请求的内存副本，不写回设置。
- * - 命中工具调用则参数合成为 <tableEdit> 块走既有解析链；未命中原样走正文提取兜底。
+ * - 每次工具调用先暂存；模型确认完成后才合成为最终填表结果。
  * - 流式请求不挂工具（delta 组装 tool_calls 复杂度高，降级为正文路径）。
  */
 export const TABLE_SQL_TOOL_NAME_ACU = 'table_sql';
@@ -27,11 +27,11 @@ const TABLE_SQL_TOOL_ACU: TableSqlToolDefinition_ACU = {
   type: 'function',
   function: {
     name: TABLE_SQL_TOOL_NAME_ACU,
-    description: '一次性提交本轮全部表格修改。sql 填写完整 SQL 脚本（INSERT / UPDATE / DELETE，每条以分号结尾），格式与 <tableEdit> 块内完全相同；本轮没有修改时填空字符串。',
+    description: '分批提交本轮表格修改。非空 sql 提交本批新增操作，收到回执后核对原任务并补交遗漏。确认没有待提交的修改时，单独调用并传入空字符串确认完成。',
     parameters: {
       type: 'object',
       properties: {
-        sql: { type: 'string', description: '完整 SQL 脚本，多条语句换行分隔。' },
+        sql: { type: 'string', description: '本批新增的 INSERT / UPDATE / DELETE 语句，每条以分号结尾。空字符串表示确认本轮已完成。' },
       },
       required: ['sql'],
       additionalProperties: false,
@@ -46,12 +46,14 @@ export function buildTableFillNativeTools_ACU(_sqlite: boolean): TableSqlToolDef
   return [TABLE_SQL_TOOL_ACU];
 }
 
-const TABLE_SQL_TOOL_SECTION_ACU = `分析完成后，必须调用 table_sql 工具一次性提交本轮全部表格修改：
-- sql 参数填写完整 SQL 脚本，只允许 INSERT / UPDATE / DELETE，例如：
+const TABLE_SQL_TOOL_SECTION_ACU = `分析完成后，必须调用 table_sql 工具提交本轮表格修改，可以分批提交：
+- sql 参数填写本批新增的完整语句，只允许 INSERT / UPDATE / DELETE，例如：
 INSERT INTO table_name (col1, col2) VALUES ('值1', '值2');
 UPDATE table_name SET col1 = '新值' WHERE row_id = 1;
 DELETE FROM table_name WHERE row_id = 2;
-- 本轮没有任何修改时，sql 填空字符串。
+- 收到回执后，逐表对照原任务、正文和表格规则核对遗漏（包括必要的纪要）。后续只提交尚未接收的修改。
+- 各表按自身规则填写。无需更新的表省略，允许留空且没有依据的表或字段保持空白。
+- 确认没有待提交的修改时，单独调用 table_sql，sql 填空字符串，表示本轮完成。完全无需修改也用这一方式确认。
 - 表格修改只能通过 table_sql 工具提交，正文中不要再写任何 SQL。`;
 
 /** 取主段 <thought> 内的分析步骤与纪要规则，工具化后原样沿用。 */
@@ -96,6 +98,7 @@ ${TABLE_SQL_TOOL_SECTION_ACU}
 }
 
 export interface TableFillToolCall_ACU {
+  id?: string;
   name?: unknown;
   arguments?: unknown;
 }
@@ -108,6 +111,27 @@ export interface TableFillTurn_ACU {
 export type TableFillToolTurnResolution_ACU =
   | { ok: true; text: string; viaTool: boolean }
   | { ok: false; error: string };
+
+export type TableFillToolArguments_ACU = { sql: string } | { error: string };
+
+export function parseTableFillToolArguments_ACU(args: unknown): TableFillToolArguments_ACU {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(String(args ?? '{}'));
+  } catch {
+    return { error: `${TABLE_SQL_TOOL_NAME_ACU} 工具参数不是合法 JSON，请重新调用并确保参数完整。` };
+  }
+  const value = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).sql : undefined;
+  return typeof value === 'string'
+    ? { sql: value.trim() }
+    : { error: `${TABLE_SQL_TOOL_NAME_ACU} 工具参数缺少字符串字段 sql。` };
+}
+
+export function formatTableFillToolResponse_ACU(content: string, sql: string): string {
+  const residual = content.replace(/<tableEdit>[\s\S]*?<\/tableEdit>/gi, '').trim();
+  const block = `<tableEdit>\n${sql}\n</tableEdit>`;
+  return residual ? `${residual}\n${block}` : block;
+}
 
 /**
  * 把一次模型回复（正文 + 工具调用）归一为正文提取链可消费的文本。
@@ -123,28 +147,16 @@ export function resolveTableFillToolTurn_ACU(turn: TableFillTurn_ACU | null | un
   if (calls.length === 0) return { ok: true, text: content, viaTool: false };
   const parts: string[] = [];
   for (const call of calls) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(String(call.arguments ?? '{}'));
-    } catch {
-      return { ok: false, error: `${TABLE_SQL_TOOL_NAME_ACU} 工具参数不是合法 JSON，请重新调用并确保参数完整。` };
-    }
-    const value = parsed && typeof parsed === 'object'
-      ? (parsed as Record<string, unknown>).sql
-      : undefined;
-    if (typeof value !== 'string') {
-      return { ok: false, error: `${TABLE_SQL_TOOL_NAME_ACU} 工具参数缺少字符串字段 sql。` };
-    }
-    if (value.trim()) parts.push(value.trim());
+    const parsed = parseTableFillToolArguments_ACU(call.arguments);
+    if ('error' in parsed) return { ok: false, error: parsed.error };
+    if (parsed.sql) parts.push(parsed.sql);
   }
   // 工具调用全是空 sql、正文却写了块：模型把修改写在了正文里，按正文走；
   // 照常剔除正文块会把这些修改吞成一次「零操作成功」，该楼还被记成已填。
   if (parts.length === 0 && /<tableEdit>[\s\S]*?<\/tableEdit>/i.test(content)) {
     return { ok: true, text: content, viaTool: false };
   }
-  const residual = content.replace(/<tableEdit>[\s\S]*?<\/tableEdit>/gi, '').trim();
-  const block = `<tableEdit>\n${parts.join('\n')}\n</tableEdit>`;
-  return { ok: true, text: residual ? `${residual}\n${block}` : block, viaTool: true };
+  return { ok: true, text: formatTableFillToolResponse_ACU(content, parts.join('\n')), viaTool: true };
 }
 
 /**

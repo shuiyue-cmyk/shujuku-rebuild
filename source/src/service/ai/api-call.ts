@@ -539,7 +539,7 @@ export function buildCustomApiRequestBody_ACU(
               if (!m || typeof m !== 'object' || Array.isArray(m) || typeof m.role !== 'string') return m;
               let role = m.role.toLowerCase();
               let content = m.content;
-              if (applyNonPrefill && role === 'assistant') {
+              if (applyNonPrefill && role === 'assistant' && !m.tool_calls) {
                 role = 'user';
                 content = `助手：\n${typeof content === 'string' ? content : String(content ?? '')}`;
               }
@@ -663,7 +663,9 @@ export async function postChatCompletion_ACU(body: unknown, signal?: AbortSignal
 /** 非流式回合：正文 + 归一化后的原生工具调用（arguments 恒为字符串）。 */
 export interface ChatCompletionTurn_ACU {
     content: string;
-    toolCalls: Array<{ name: string; arguments: string }>;
+    toolCalls: Array<{ id?: string; name: string; arguments: string }>;
+    reasoningContent?: string;
+    truncated?: boolean;
 }
 
 /**
@@ -673,21 +675,28 @@ export interface ChatCompletionTurn_ACU {
  * 下游 resolve 阶段再按缺字段判失败（此处不丢信息）。
  */
 export function parseNonStreamChatTurn_ACU(data: unknown): ChatCompletionTurn_ACU | null {
-    const message = (data as any)?.choices?.[0]?.message;
+    const choice = (data as any)?.choices?.[0];
+    const message = choice?.message;
     const fallbackContent = typeof (data as any)?.content === 'string'
       ? (data as any).content
       : (typeof data === 'string' ? data : '');
     const content = typeof message?.content === 'string' ? message.content : fallbackContent;
     const rawCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
-    const toolCalls: Array<{ name: string; arguments: string }> = [];
+    const toolCalls: ChatCompletionTurn_ACU['toolCalls'] = [];
     for (const call of rawCalls) {
         const fn = (call as any)?.function;
         if (!fn || typeof fn.name !== 'string' || !fn.name) continue;
         const args = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {});
-        toolCalls.push({ name: fn.name, arguments: args });
+        const id = typeof call.id === 'string' && call.id ? call.id : undefined;
+        toolCalls.push({ name: fn.name, arguments: args, ...(id ? { id } : {}) });
     }
     if (!content && toolCalls.length === 0) return null;
-    return { content, toolCalls };
+    return {
+        content,
+        toolCalls,
+        ...(typeof message?.reasoning_content === 'string' ? { reasoningContent: message.reasoning_content } : {}),
+        ...(choice?.finish_reason === 'length' ? { truncated: true } : {}),
+    };
 }
 
 /** 非流式回合出口（填表工具调用可选项）：与 postChatCompletion_ACU 同一错误语义，另取 tool_calls。 */

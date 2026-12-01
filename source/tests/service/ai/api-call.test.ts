@@ -198,6 +198,7 @@ describe('callAIWithPreset_ACU', () => {
       json: () => Promise.resolve({
         choices: [{ message: {
           content: '分析完毕',
+          reasoning_content: '保留工具调用的思考上下文',
           tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' } }],
         } }],
       }),
@@ -205,7 +206,8 @@ describe('callAIWithPreset_ACU', () => {
 
     const turn = await postChatCompletionTurn_ACU({ stream: false });
     expect(turn?.content).toBe('分析完毕');
-    expect(turn?.toolCalls).toEqual([{ name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' }]);
+    expect(turn?.toolCalls).toEqual([{ id: 'call_1', name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' }]);
+    expect(turn?.reasoningContent).toBe('保留工具调用的思考上下文');
   });
 
   it('postChatCompletionTurn_ACU 无 tool_calls 时 toolCalls 为空数组（走正文兜底）', async () => {
@@ -928,6 +930,20 @@ describe('buildCustomApiRequestBody_ACU', () => {
     const offBody = buildCustomApiRequestBody_ACU(input, { url: 'https://api.example.com', model: 'gpt-4' }, { nonPrefillSupport: false });
     expect(offBody.messages).toEqual([{ role: 'assistant', content: '收到。' }]);
     delete mockSettings.nonPrefillSupport;
+  });
+
+  it('非预填充兼容开启时保留原生工具调用和配对回执', () => {
+    const call = { id: 'call_fill', type: 'function', function: { name: 'table_sql', arguments: '{"sql":"UPDATE t SET a = 1;"}' } };
+    const input = [
+      { role: 'assistant', content: '普通预填' },
+      { role: 'assistant', content: '', tool_calls: [call], reasoning_content: '工具调用上下文' },
+      { role: 'tool', tool_call_id: 'call_fill', content: '{"status":"accepted"}' },
+    ];
+
+    const body = buildCustomApiRequestBody_ACU(input, { url: 'https://api.example.com', model: 'gpt-4' }, { nonPrefillSupport: true });
+
+    expect(body.messages[0].role).toBe('user');
+    expect(body.messages.slice(1)).toEqual(input.slice(1));
   });
 });
 
