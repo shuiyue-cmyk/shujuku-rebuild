@@ -1,18 +1,3 @@
-/**
- * useDebugPanel — 高级工具「Debug」卡片：傻瓜式问题上报
- *
- * 用法：用户遇到可复现问题 → 打开 Debug → 复现 → 导出 .json → 把文件喂给
- * 开发者/Agent 即可定位。
- *
- * 导出内容（全量）：
- * - meta：插件版本（manifest）/构建水印/宿主类型（ST/TT/Luker）/导出时间
- * - env：API 配置（密钥脱敏）/关键运行设置摘要
- * - settingsSnapshot：全量 settings_ACU 脱敏快照
- * - worldbookDebug：最近一次世界书扫描（entryCount/baseScanLen/chatLen/triggeredCount/shouldUseWorker）
- * - lastApiBody：最近一次 buildCustomApiRequestBody 完整请求体（脱敏）与时间
- * - logs：调用那一刻 log-buffer 缓冲区全量（含点 Debug 之前攒下的 error，不按采集起始切片）
- * - tables：表名 + 行数 + 脱敏 sampleRows（前 3 行各前 8 列，超长截断）
- */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   clearLogs,
@@ -32,6 +17,7 @@ import { getAcuHostKind, readCachedAcuTauriVersion_ACU } from '../../shared/host
 import { readAcuBuildStamp_ACU, readAcuBuildVersion_ACU } from '../../shared/build-info';
 import { settings_ACU, currentJsonTableData_ACU, currentChatFileIdentifier_ACU } from '../../service/runtime/state-manager';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
+import { buildPrivateDebugSections, type DebugPrivacyMode } from './debug-export-privacy';
 
 function getBuildStamp(): string {
   return readAcuBuildStamp_ACU();
@@ -120,6 +106,7 @@ function buildDebugTables_ACU(): Record<string, { rows: number; headers: string[
 let debugStartedAt_ACU = 0;
 /** 采集开关显示态（模块级）：与 log-buffer 真实开关一致，跨 UI 开关不丢。 */
 const debugActive_ACU = ref(false);
+const debugPrivacyMode_ACU = ref<DebugPrivacyMode>('private');
 
 /** 两条导出路径（手动 / 停止自动）共用同一文件名格式 */
 function debugExportFilename_ACU(): string {
@@ -148,23 +135,64 @@ export function buildDebugExportPayload_ACU(logs: LogEntry[]) {
     } catch { return null; }
   })();
   const presetCfg = activePreset?.apiConfig || null;
-  const env = {
+  const version = getPluginVersion();
+  const meta = {
+    plugin: 'UnbirthDB',
+    version,
+    extensionVersion: version,
     host: getAcuHostKind(),
     hostVersion: readCachedAcuTauriVersion_ACU(),
     buildStamp: getBuildStamp(),
-    version: getPluginVersion(),
     exportedAt: new Date().toISOString(),
-    chatId: currentChatFileIdentifier_ACU,
+    debugStartedAt: new Date(effectiveStart).toISOString(),
+    privacyMode: debugPrivacyMode_ACU.value,
+  };
+  const runtimeEnv = {
+    host: meta.host,
+    hostVersion: meta.hostVersion,
+    buildStamp: meta.buildStamp,
+    version: meta.version,
+    exportedAt: meta.exportedAt,
     streamingEnabled: presetCfg ? presetCfg.streamingEnabled === true : settings_ACU?.streamingEnabled === true,
     streamingEnabledGlobal: settings_ACU?.streamingEnabled === true,
     streamingEnabledPreset: presetCfg ? presetCfg.streamingEnabled === true : undefined,
+    formFillPromptLength: Array.isArray(settings_ACU?.charCardPrompt) ? settings_ACU.charCardPrompt.length : 0,
+    nonPrefillSupport: settings_ACU?.nonPrefillSupport === true,
+    plotEnabled: settings_ACU?.plotSettings?.enabled === true,
+  };
+  const worldbookDebug = (() => {
+    try { return (globalThis as any).__ACU_DEBUG_LAST_WORLDBOOK__ || null; } catch { return null; }
+  })();
+  const lastApiBody = (() => {
+    try { return (globalThis as any).__ACU_DEBUG_LAST_API_BODY__ || null; } catch { return null; }
+  })();
+  const lastApiBodyAt = (() => {
+    try {
+      const timestamp = (globalThis as any).__ACU_DEBUG_LAST_API_BODY_AT__;
+      return typeof timestamp === 'number' && timestamp > 0 ? new Date(timestamp).toISOString() : null;
+    } catch { return null; }
+  })();
+  const clearHistory = getClearHistory_ACU();
+
+  if (meta.privacyMode !== 'full') {
+    return {
+      meta,
+      env: runtimeEnv,
+      lastApiBodyAt,
+      logCount: logs.length,
+      clearHistory: clearHistory.map(({ at }) => ({ at })),
+      ...buildPrivateDebugSections(logs, settings_ACU, currentJsonTableData_ACU, lastApiBody, worldbookDebug),
+    };
+  }
+
+  const env = {
+    ...runtimeEnv,
+    chatId: currentChatFileIdentifier_ACU,
     reasoningEffort: presetCfg?.reasoningEffort || (settings_ACU as any)?.reasoningEffort || 'medium',
     reasoningEffortPreset: presetCfg?.reasoningEffort,
     reasoningEffortGlobal: (settings_ACU as any)?.reasoningEffort,
     activePresetName: activePreset?.name || '',
     worldbookSource: (settings_ACU as any)?.worldbookConfig?.source || (settings_ACU as any)?.characterSettings?.[String(currentChatFileIdentifier_ACU || '').trim()]?.worldbookConfig?.source || '',
-    formFillPromptLength: Array.isArray((settings_ACU as any)?.charCardPrompt) ? (settings_ACU as any).charCardPrompt.length : 0,
-    nonPrefillSupport: settings_ACU?.nonPrefillSupport === true,
     nonPrefillSupportPreset: activePreset?.nonPrefillSupport,
     apiMode: settings_ACU?.apiMode || '',
     apiConfig: {
@@ -174,7 +202,6 @@ export function buildDebugExportPayload_ACU(logs: LogEntry[]) {
       temperature: cfg.temperature,
       max_tokens: cfg.max_tokens,
     },
-    plotEnabled: settings_ACU?.plotSettings?.enabled === true,
   };
 
   let tables: Record<string, { rows: number; headers: string[]; sampleRows?: unknown[][] }> = {};
@@ -182,34 +209,15 @@ export function buildDebugExportPayload_ACU(logs: LogEntry[]) {
 
   let settingsSnapshot: unknown = null;
   try { settingsSnapshot = maskSensitiveFields(JSON.parse(JSON.stringify(settings_ACU))); } catch { settingsSnapshot = '[Snapshot failed]'; }
-  const worldbookDebug = (() => {
-    try { return (globalThis as any).__ACU_DEBUG_LAST_WORLDBOOK__ || null; } catch { return null; }
-  })();
-  const lastApiBody = (() => {
-    try { return (globalThis as any).__ACU_DEBUG_LAST_API_BODY__ || null; } catch { return null; }
-  })();
-  const lastApiBodyAt = (() => {
-    try { return (globalThis as any).__ACU_DEBUG_LAST_API_BODY_AT__ || null; } catch { return null; }
-  })();
-
   return {
-    meta: {
-      plugin: 'UnbirthDB',
-      version: env.version,
-      extensionVersion: env.version,
-      hostVersion: env.hostVersion,
-      buildStamp: env.buildStamp,
-      host: env.host,
-      exportedAt: env.exportedAt,
-      debugStartedAt: new Date(effectiveStart).toISOString(),
-    },
+    meta,
     env,
     settingsSnapshot,
     worldbookDebug: worldbookDebug ? maskSensitiveFields(worldbookDebug) : null,
     lastApiBody: lastApiBody ? maskSensitiveFields(lastApiBody) : null,
-    lastApiBodyAt: lastApiBodyAt ? new Date(lastApiBodyAt).toISOString() : null,
+    lastApiBodyAt,
     logCount: logs.length,
-    clearHistory: getClearHistory_ACU(),
+    clearHistory,
     logs: logs.map((e) => ({
       time: new Date(e.timestamp).toISOString(),
       level: e.level,
@@ -236,16 +244,13 @@ export function useDebugPanel() {
     entryCount.value = getLogCount();
   }
 
-  function startDebug(): void {
+  function startDebug(mode: DebugPrivacyMode): void {
+    if (active.value) return;
+    debugPrivacyMode_ACU.value = mode;
+    // 采集前的报错也用于排查，保留缓冲区，只标记本次开始时间。
+    debugStartedAt_ACU = Date.now();
     setDebugLogEnabled(true);
-    // 只动 Debug 自己的 warn 来源：开发者选项已开启的常驻采集不归本面板管，不能被牵连。
     setWarnLogEnabledByDebugCapture_ACU(true);
-    if (!active.value) {
-      // 刻意不清空缓冲区：用户通常是「问题已经发生过」才想起开 Debug，采集前攒下的 error
-      // 正是这次排查要一起导出的材料，在这里 clearLogs 等于把诊断现场洗掉。
-      // debugStartedAt 只留作导出 meta 的采集起始标注，不再是导出切片依据。
-      debugStartedAt_ACU = Date.now();
-    }
     active.value = true;
     refreshCount();
     toast.info('Debug 采集已开启：请复现问题，完成后点「导出 Debug 数据」（开启前的报错也会一起导出）。');
@@ -285,11 +290,7 @@ export function useDebugPanel() {
     setWarnLogEnabledByDebugCapture_ACU(false);
     active.value = false;
     debugStartedAt_ACU = 0;
-  }
-
-  function toggleDebug(): void {
-    if (active.value) stopDebug();
-    else startDebug();
+    debugPrivacyMode_ACU.value = 'private';
   }
 
   function exportDebugData(): void {
@@ -308,7 +309,10 @@ export function useDebugPanel() {
     // 按钮必须显示“采集中”，否则用户会以为没开、重按开始把采集起始标注改到更晚，
     // 导出 meta 里的 debugStartedAt 就对不上真实的第一次采集。
     active.value = isDebugLogEnabled();
-    if (!active.value) debugStartedAt_ACU = 0;
+    if (!active.value) {
+      debugStartedAt_ACU = 0;
+      debugPrivacyMode_ACU.value = 'private';
+    }
     refreshCount();
     unsubscribe = subscribe(() => refreshCount());
     unsubscribeClear = subscribeToClear(() => refreshCount());
@@ -322,9 +326,11 @@ export function useDebugPanel() {
 
   return {
     active,
+    privacyMode: computed(() => debugPrivacyMode_ACU.value),
     entryCount,
     statusLabel,
-    toggleDebug,
+    startDebug,
+    stopDebug,
     exportDebugData,
   };
 }

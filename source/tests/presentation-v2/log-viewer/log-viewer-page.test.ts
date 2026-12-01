@@ -59,8 +59,8 @@ function logList(): HTMLElement {
   return logSection().querySelector<HTMLElement>('.ub-at__loglist')!;
 }
 
-function findButton(label: string): HTMLButtonElement {
-  const button = Array.from(logSection().querySelectorAll<HTMLButtonElement>('button'))
+function findButton(label: string, scope: ParentNode = logSection()): HTMLButtonElement {
+  const button = Array.from(scope.querySelectorAll<HTMLButtonElement>('button'))
     .find(el => el.textContent?.includes(label));
   expect(button).not.toBeUndefined();
   return button!;
@@ -98,7 +98,7 @@ describe('AdvancedToolsPage log panel', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('Debug 分节「开始 Debug」开启全部采集（debug+warn），日志进入缓冲区', async () => {
+  it('每次开始 Debug 先选隐私模式，取消不采集，选择后采集调试与警告日志', async () => {
     const { mount, logBuffer } = await mountAdvancedToolsLogPanel(false, false);
 
     expect(logBuffer.isDebugLogEnabled()).toBe(false);
@@ -106,14 +106,29 @@ describe('AdvancedToolsPage log panel', () => {
     await waitForUi(30);
     expect(getPage().textContent || '').not.toContain('未开启不应出现');
 
-    const debugStartButton = Array.from(getPage().querySelectorAll<HTMLButtonElement>('button'))
-      .find(el => el.textContent?.includes('开始 Debug'));
-    expect(debugStartButton).not.toBeUndefined();
-    debugStartButton!.click();
+    const debugSection = getPage().querySelector<HTMLElement>('#at-debug')!;
+    const debugButton = (label: string) => findButton(label, debugSection);
+    const dialogButton = (label: string) => findButton(label, document.querySelector('[role="dialog"]')!);
+    debugButton('开始 Debug').click();
+    await waitForUi();
+    expect(document.querySelector('[role="dialog"] h2')?.textContent).toContain('隐私模式');
+    expect(debugButton('导出 Debug 数据').disabled).toBe(true);
+    expect(logBuffer.isDebugLogEnabled()).toBe(false);
+    expect(logBuffer.isWarnLogEnabled()).toBe(false);
+
+    dialogButton('取消').click();
+    await waitForUi();
+    expect(logBuffer.isDebugLogEnabled()).toBe(false);
+
+    debugButton('开始 Debug').click();
+    await waitForUi();
+    dialogButton('隐藏正文（推荐）').click();
     await waitForUi();
 
     expect(logBuffer.isDebugLogEnabled()).toBe(true);
     expect(logBuffer.isWarnLogEnabled()).toBe(true);
+    expect(debugButton('导出 Debug 数据').disabled).toBe(false);
+    expect(debugSection.textContent).toContain('隐藏正文');
 
     logBuffer.pushLog('debug', ['[ACU]', '[调试] Debug 已采集']);
     logBuffer.pushLog('warn', ['[ACU]', '[SQL] Warn 已采集']);
@@ -122,6 +137,21 @@ describe('AdvancedToolsPage log panel', () => {
     const text = logList().textContent || '';
     expect(text).toContain('Debug 已采集');
     expect(text).toContain('Warn 已采集');
+
+    debugButton('停止 Debug').click();
+    await waitForUi();
+    debugButton('开始 Debug').click();
+    await waitForUi();
+    expect(logBuffer.isDebugLogEnabled()).toBe(false);
+    dialogButton('保留正文').click();
+    await waitForUi();
+    expect(logBuffer.isDebugLogEnabled()).toBe(true);
+    expect(debugSection.textContent).toContain('保留正文');
+
+    debugButton('停止 Debug').click();
+    await waitForUi();
+    expect(logBuffer.isDebugLogEnabled()).toBe(false);
+    expect(logBuffer.isWarnLogEnabled()).toBe(false);
 
     mount.__resetAcuV2MountForTests();
   });

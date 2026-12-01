@@ -23,8 +23,17 @@ import {
 } from '../../../src/presentation-v2/composables/useDebugPanel';
 import { useToastStore, __resetToastStoreForTests } from '../../../src/presentation-v2/stores/toast-store';
 import { useDevOptionsStore } from '../../../src/presentation-v2/stores/dev-options-store';
+import { _set_SillyTavern_API_ACU, SillyTavern_API_ACU, type SillyTavernAPI_Type } from '../../../src/shared/host-api';
 import * as logBuffer from '../../../src/shared/log-buffer';
 import { logWarn_ACU } from '../../../src/shared/utils';
+import {
+  _set_currentChatFileIdentifier_ACU,
+  _set_currentJsonTableData_ACU,
+  _set_settings_ACU,
+  currentChatFileIdentifier_ACU,
+  currentJsonTableData_ACU,
+  settings_ACU,
+} from '../../../src/service/runtime/state-manager';
 
 const {
   _resetForTesting,
@@ -115,7 +124,7 @@ beforeEach(() => {
   // debugStartedAt 是面板模块私有状态：挂一次面板（未采集中会把标注复位成 0），
   // 保证每个用例都从「没记到采集起始」开始，不吃上个用例的残留。
   const probe = mountPanel();
-  if (probe.active.value) probe.toggleDebug();
+  if (probe.active.value) probe.stopDebug();
   unmountAll();
   downloads.length = 0;
   lastBlobJson = '';
@@ -144,7 +153,7 @@ describe('语义②：开始 Debug 不清空缓冲区', () => {
 
     vi.setSystemTime(BASE_MS + 5000);
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
 
     expect(panel.active.value).toBe(true);
     expect(isDebugLogEnabled()).toBe(true);
@@ -158,7 +167,7 @@ describe('语义②：开始 Debug 不清空缓冲区', () => {
     pushLog('error', ['[ACU]', '[导入] 采集前的 error']);
     vi.setSystemTime(BASE_MS + 5000);
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
 
     pushLog('debug', ['[ACU]', '[调试] 采集中的 debug']);
     pushLog('warn', ['[ACU]', '[SQL] 采集中的 warn']);
@@ -172,7 +181,7 @@ describe('语义③：导出范围＝当时缓冲区全量（取消时间切片�
     pushLog('error', ['[ACU]', '[导入] 采集前的 error']);
     vi.setSystemTime(BASE_MS + 5000);
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('debug', ['[ACU]', '[调试] 采集中的 debug']);
 
     panel.exportDebugData();
@@ -190,10 +199,10 @@ describe('语义③：导出范围＝当时缓冲区全量（取消时间切片�
     pushLog('error', ['[ACU]', '[导入] 采集前的 error']);
     vi.setSystemTime(BASE_MS + 5000);
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('error', ['[ACU]', '[导入] 采集中的 error']);
 
-    panel.toggleDebug();
+    panel.stopDebug();
 
     const payload = latestDownload().payload;
     expect(payload.logs.map((log: any) => log.message)).toEqual([
@@ -205,7 +214,7 @@ describe('语义③：导出范围＝当时缓冲区全量（取消时间切片�
     expect(new Date(payload.meta.debugStartedAt).getTime()).toBe(BASE_MS + 5000);
   });
 
-  it('采集被外部提前打开（面板没记采集起始）：导出全量，标注退化为最早日志时间', () => {
+  it('采集被外部提前打开时使用隐私模式，标注退化为最早日志时间', () => {
     setDebugLogEnabled(true);
     vi.setSystemTime(BASE_MS + 8000);
     pushLog('error', ['[ACU]', '[导入] 外部采集期的 error']);
@@ -216,7 +225,9 @@ describe('语义③：导出范围＝当时缓冲区全量（取消时间切片�
 
     const payload = latestDownload().payload;
     expect(payload.logs).toHaveLength(1);
-    expect(payload.logs[0].message).toContain('外部采集期的 error');
+    expect(payload.meta.privacyMode).toBe('private');
+    expect(payload.logs[0].level).toBe('error');
+    expect(JSON.stringify(payload)).not.toContain('外部采集期的 error');
     expect(new Date(payload.meta.debugStartedAt).getTime()).toBe(getAllLogs()[0]!.timestamp);
   });
 });
@@ -224,12 +235,12 @@ describe('语义③：导出范围＝当时缓冲区全量（取消时间切片�
 describe('语义④：停止 Debug 的自动导出与清空', () => {
   it('downloadJson 成功后清空缓冲区，并写入本次清空的留痕', () => {
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('error', ['[ACU]', '[导入] 要一起导出的 error']);
     pushLog('debug', ['[ACU]', '[调试] 要一起导出的 debug']);
     expect(getLogCount()).toBe(2);
 
-    panel.toggleDebug();
+    panel.stopDebug();
 
     expect(downloads).toHaveLength(1);
     // 导出件本身证明「先导出后清空」：交付那一刻缓冲区还是全量
@@ -242,11 +253,11 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
   it('导出失败：缓冲区一条不少、无清空留痕，且提示是警告/错误级并指向手动导出', () => {
     installDownloadHarness({ failDownload: true });
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('error', ['[ACU]', '[导入] 不能被洗掉的 error']);
     pushLog('debug', ['[ACU]', '[调试] 不能被洗掉的 debug']);
 
-    panel.toggleDebug();
+    panel.stopDebug();
 
     // 旧实现在 catch 里走 toast.success，把失败说成成功 ⇒ 红
     expect(successSpy).not.toHaveBeenCalled();
@@ -270,9 +281,9 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
     // 未开启采集时，导出入口和按钮均不可用。
     installDownloadHarness({ failDownload: true });
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('error', ['[ACU]', '[导入] 指引要保住的 error']);
-    panel.toggleDebug();
+    panel.stopDebug();
 
     const notices = noticeTexts([warningSpy, errorSpy]);
     const guidance = notices.find((text) => text.includes('手动导出'));
@@ -282,7 +293,7 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
     // 按提示执行：重新开启（新语义不清空）→ 手动导出 → 必须真的拿到含旧 error 的文件
     installDownloadHarness({});
     warningSpy.mockClear();
-    panel.toggleDebug();
+    panel.startDebug('full');
     expect(getLogCount(), '重新开始 Debug 不许洗掉缓冲区').toBe(1);
     panel.exportDebugData();
 
@@ -295,7 +306,7 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
 
   it('导出成功文案不得声称文件已落盘（blob 下载无回读信号）', () => {
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('error', ['[ACU]', '[导入] 措辞检查']);
     panel.exportDebugData();
 
@@ -307,7 +318,7 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
 
   it('手动导出不清空缓冲区（只有停止时的自动导出才收尾清空）', () => {
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     pushLog('error', ['[ACU]', '[导入] 留着继续排查的 error']);
 
     panel.exportDebugData();
@@ -319,9 +330,9 @@ describe('语义④：停止 Debug 的自动导出与清空', () => {
 
   it('缓冲区为空时停止 Debug：不产导出件也不清空（无东西可洗）', () => {
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
 
-    panel.toggleDebug();
+    panel.stopDebug();
 
     expect(downloads).toHaveLength(0);
     expect(getClearHistory_ACU()).toEqual([]);
@@ -344,10 +355,10 @@ describe('语义①＋连带缺陷：warn 采集两个来源取或', () => {
     const devOptions = useDevOptionsStore();
     devOptions.setWarnLogEnabled(true);
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
     expect(isWarnLogEnabled()).toBe(true);
 
-    panel.toggleDebug();
+    panel.stopDebug();
 
     expect(isWarnLogEnabled()).toBe(true);
     // 改任一 dev 选项 + refresh 会按持久化值回写常驻来源，不能把已开的常驻采集关掉
@@ -362,7 +373,7 @@ describe('语义①＋连带缺陷：warn 采集两个来源取或', () => {
     const devOptions = useDevOptionsStore();
     devOptions.setWarnLogEnabled(false);
     const panel = mountPanel();
-    panel.toggleDebug();
+    panel.startDebug('full');
 
     expect(isWarnLogEnabled()).toBe(true);
     pushLog('warn', ['[ACU]', '[SQL] Debug 期间要采']);
@@ -372,7 +383,7 @@ describe('语义①＋连带缺陷：warn 采集两个来源取或', () => {
     devOptions.refresh();
     expect(isWarnLogEnabled()).toBe(true);
 
-    panel.toggleDebug();
+    panel.stopDebug();
     expect(isWarnLogEnabled()).toBe(false);
     // 自动导出成功 ⇒ 缓冲区已清空；此后 warn 不再被采，只有 error 留得下来
     expect(getLogCount()).toBe(0);
@@ -407,13 +418,13 @@ describe('语义⑤：两份导出共用同一个 payload builder（P1 脱敏不
     try {
       pushLog('error', ['[ACU]', '[导入] 采集前的 error']);
       const panel = mountPanel();
-      panel.toggleDebug();
+      panel.startDebug('full');
       // 直接从共享 builder 取一份基线：两条导出路径的产物必须与它逐字相同
       const expected = JSON.parse(JSON.stringify(buildDebugExportPayload_ACU(getAllLogs())));
 
       panel.exportDebugData();
       const manual = latestDownload().payload;
-      panel.toggleDebug();
+      panel.stopDebug();
       const auto = latestDownload().payload;
 
       expect(Object.keys(auto)).toEqual(Object.keys(manual));
@@ -441,7 +452,7 @@ describe('语义⑤：两份导出共用同一个 payload builder（P1 脱敏不
     try {
       pushLog('error', ['[ACU]', '[导入] 上游回显 sk-abcdefghijklmnopqrstuvwx']);
       const panel = mountPanel();
-      panel.toggleDebug();
+      panel.startDebug('full');
       panel.exportDebugData();
 
       const json = JSON.stringify(latestDownload().payload);
@@ -470,7 +481,7 @@ describe('语义⑤：两份导出共用同一个 payload builder（P1 脱敏不
     // 复制代码的标志物：这些构造片段各自只允许出现在 builder 里
     expect(count('settingsSnapshot = maskSensitiveFields(')).toBe(1);
     expect(count("plugin: 'UnbirthDB'")).toBe(1);
-    expect(count('clearHistory: getClearHistory_ACU()')).toBe(1);
+    expect(count('const clearHistory = getClearHistory_ACU()')).toBe(1);
     expect(count('function debugExportFilename_ACU(')).toBe(1);
     expect(count('downloadJsonToHost_ACU(debugExportFilename_ACU()')).toBe(2);
   });
@@ -493,5 +504,95 @@ describe('meta 版本打标', () => {
     }
     const fallback = buildDebugExportPayload_ACU(getAllLogs());
     expect(fallback.meta.hostVersion).toBe('unavailable');
+  });
+});
+
+describe('隐私模式', () => {
+  it('两条导出路径仅保留诊断摘要，重开界面仍使用本次选定的模式', () => {
+    const saved = { host: SillyTavern_API_ACU, chatId: currentChatFileIdentifier_ACU, tables: currentJsonTableData_ACU, settings: settings_ACU };
+    const chat = [{ mes: 'PrivateStoryMarker: explicit sex', is_user: true }];
+    _set_SillyTavern_API_ACU({ chat } as unknown as SillyTavernAPI_Type);
+    _set_currentChatFileIdentifier_ACU('PrivateChatId');
+    _set_currentJsonTableData_ACU({ PrivateTableId: { name: 'PrivateTableName', content: [['PrivateColumnName'], ['PrivateCellText']] } });
+    _set_settings_ACU({
+      autoUpdateFrequency: 7,
+      streamingEnabled: true,
+      apiConfig: { url: 'https://PrivateEndpoint.test', model: 'PrivateModelName', apiKey: 'PrivateApiKey' },
+      characterSettings: { PrivateChatId: { worldbookConfig: { source: 'PrivateWorldbookName' } } },
+      charCardPrompt: ['PrivatePromptText'],
+    });
+    vi.stubGlobal('__ACU_DEBUG_LAST_API_BODY__', {
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'PrivateStoryMarker: explicit sex' }] },
+        { role: 'PrivateUnknownRole', content: 'PrivateSystemPrompt' },
+      ],
+      tools: [{ function: { name: 'PrivateToolName' } }],
+      custom_include_body: 'PrivateRequestOverride',
+      custom_api_format: 'openai_compat',
+      stream: true,
+    });
+    vi.stubGlobal('__ACU_DEBUG_LAST_WORLDBOOK__', { entryCount: 3, triggeredCount: 1, entries: [{ content: 'PrivateWorldbookText' }] });
+    try {
+      logBuffer.clearLogs('PrivateClearCaller');
+      pushLog('error', ['[ACU]', '[PrivateLogTag] HTTP 429 PrivateErrorEcho']);
+      const first = mountPanel();
+      first.startDebug('private');
+      pushLog('debug', ['[ACU]', '[API] PrivateLogText']);
+      first.exportDebugData();
+      const manual = latestDownload().payload;
+      expect(manual).toMatchObject({
+        meta: { privacyMode: 'private' },
+        settingsSnapshot: { autoUpdateFrequency: 7 },
+        worldbookDebug: { entryCount: 3, triggeredCount: 1 },
+        lastApiBody: { messageCount: 2, roles: { user: 1, other: 1 }, toolCount: 1, stream: true },
+        tables: { table_1: { rows: 1, columns: 1 } },
+        nsfwKeywordCheck: 'matched',
+        logs: [{ level: 'error', httpStatus: 429 }, { level: 'debug', tag: 'API' }],
+      });
+      expect(JSON.stringify(manual)).not.toMatch(/Private[A-Z]|explicit sex/);
+
+      unmountAll();
+      const reopened = mountPanel();
+      expect(reopened.privacyMode.value).toBe('private');
+      reopened.stopDebug();
+      expect(latestDownload().payload).toEqual(manual);
+
+      reopened.startDebug('full');
+      reopened.exportDebugData();
+      const full = latestDownload().payload;
+      expect(full.meta.privacyMode).toBe('full');
+      expect(JSON.stringify(full.lastApiBody)).toContain('PrivateStoryMarker');
+      expect(full.tables.PrivateTableId.sampleRows).toEqual([['PrivateCellText']]);
+      expect(full.env.apiConfig.apiKey).toBe('***');
+    } finally {
+      vi.unstubAllGlobals();
+      _set_SillyTavern_API_ACU(saved.host);
+      _set_currentChatFileIdentifier_ACU(saved.chatId);
+      _set_currentJsonTableData_ACU(saved.tables);
+      _set_settings_ACU(saved.settings);
+    }
+  });
+
+  it('关键词仅检查当前聊天的可见正文，并区分未命中与无正文可检查', () => {
+    const savedHost = SillyTavern_API_ACU;
+    const chat: Array<{ mes: string; is_system?: boolean; role?: string }> = [];
+    _set_SillyTavern_API_ACU({ chat } as unknown as SillyTavernAPI_Type);
+    try {
+      const panel = mountPanel();
+      panel.startDebug('private');
+      chat.push({ mes: '色情', is_system: true }, { mes: '色情', role: 'tool' });
+      panel.exportDebugData();
+      expect(latestDownload().payload.nsfwKeywordCheck).toBe('not_checked');
+
+      chat.push({ mes: 'The assistant discusses Essex.' });
+      panel.exportDebugData();
+      expect(latestDownload().payload.nsfwKeywordCheck).toBe('no_match');
+
+      chat.push({ mes: '这是成人內容。' });
+      panel.exportDebugData();
+      expect(latestDownload().payload.nsfwKeywordCheck).toBe('matched');
+    } finally {
+      _set_SillyTavern_API_ACU(savedHost);
+    }
   });
 });
