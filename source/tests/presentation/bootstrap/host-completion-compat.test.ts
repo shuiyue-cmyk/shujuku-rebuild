@@ -31,20 +31,24 @@ function createHost(mode = 'openai') {
     eventTypes: {
       GENERATE_AFTER_DATA: 'afterData',
       MAIN_API_CHANGED: 'mode',
-      WORLDINFO_SCAN_DONE: 'worldbooks',
+      WORLDINFO_ENTRIES_LOADED: 'worldbooks',
       GROUP_WRAPPER_STARTED: 'groupStart',
       GROUP_WRAPPER_FINISHED: 'groupEnd',
     },
   };
   const abort = vi.fn();
-  const stop = vi.fn((_message, abortHost?: (immediate: boolean) => void) => abortHost?.(true));
+  const queueController = new AbortController();
+  const stop = vi.fn((_message, abortHost?: (immediate: boolean) => void, stopQueue?: boolean) => {
+    abortHost?.(true);
+    if (stopQueue) queueController.abort();
+  });
   const notify = vi.fn();
   const bridge = installHostCompletionCompatibility_ACU(host as unknown as SillyTavernAPI_Type, stop, notify)!;
   const emit = async (event: string, ...args: any[]) => listeners.get(event)?.(...args);
   const changeMode = async (mode: string) => { host.mainApi = mode; await emit('mode', { apiId: mode }); };
   const prepare = (type = 'normal', budget = 1_000) => (globalThis as any).unbirthDBPrepareCompletion([], budget, abort, type);
   const begin = (type = 'normal') => bridge.begin(type, () => true);
-  return { host, begin, stop, notify, prepare, emit, changeMode, abort };
+  return { host, begin, stop, notify, prepare, emit, changeMode, abort, queueController };
 }
 
 beforeEach(() => {
@@ -76,27 +80,44 @@ describe('正文补全切换', () => {
     expect(runtime.stop).not.toHaveBeenCalled();
   });
 
-  it('按世界书与条目身份过滤实际生成，保留另一册同编号条目和预览', async () => {
+  it('在宿主扫描前过滤四种来源，保留不同册同编号的条目', async () => {
     const runtime = createHost('textgenerationwebui');
+    const blocked = { world: '城市', uid: 1 };
+    const allowed = { world: '城市', uid: 2 };
+    const sameUid = { world: '人物', uid: 1 };
+    const preview = { characterLore: [blocked, allowed] };
+    await runtime.emit('worldbooks', preview);
+    expect(preview.characterLore).toEqual([blocked, allowed]);
     runtime.begin();
     state.approvals = [{ bookName: '城市', uid: 2 }];
     state.blocked.mockResolvedValue(new Set(['城市\u00001']));
     await runtime.prepare();
     expect(state.blocked).toHaveBeenCalledWith(state.approvals);
-    const entries = new Map([
-      ['城市.1', { world: '城市', uid: 1 }],
-      ['城市.2', { world: '城市', uid: 2 }],
-      ['人物.1', { world: '人物', uid: 1 }],
-    ]);
-    await runtime.emit('worldbooks', { trigger: 'normal', isDryRun: true, isFinal: true, activated: { entries } });
-    await runtime.emit('worldbooks', { trigger: 'quiet', isDryRun: false, isFinal: true, activated: { entries } });
-    expect(entries.size).toBe(3);
-    await runtime.emit('worldbooks', { trigger: 'normal', isDryRun: false, isFinal: true, activated: { entries } });
-    expect([...entries.keys()]).toEqual(['城市.2', '人物.1']);
-    const preview = { prompt: '{[city]}' };
-    await runtime.emit('afterData', preview, true);
+    const books = {
+      globalLore: [blocked], characterLore: [blocked, allowed], chatLore: [blocked], personaLore: [sameUid, blocked],
+    };
+    await runtime.emit('worldbooks', books);
+    expect(books).toEqual({ globalLore: [], characterLore: [allowed], chatLore: [], personaLore: [sameUid] });
+    const previewRequest = { prompt: '{[city]}' };
+    await runtime.emit('afterData', previewRequest, true);
     await runtime.emit('afterData', { type: 'quiet', prompt: '{[city]}' }, false);
-    expect(preview.prompt).toBe('{[city]}');
+    expect(previewRequest.prompt).toBe('{[city]}');
+    expect(state.render).not.toHaveBeenCalled();
+  });
+
+  it('读取接管记录失败或宿主没有执行扫描前过滤时停发', async () => {
+    const runtime = createHost('textgenerationwebui');
+    state.blocked.mockRejectedValueOnce(new Error('读取接管记录失败'));
+    runtime.begin();
+    await runtime.prepare();
+    expect(runtime.abort).toHaveBeenCalledWith(true);
+    expect(runtime.stop).toHaveBeenCalledWith(expect.stringContaining('放行范围'), expect.any(Function), false);
+
+    state.blocked.mockResolvedValueOnce(new Set(['城市\u00001']));
+    runtime.begin();
+    await runtime.prepare();
+    await runtime.emit('afterData', { type: 'normal', prompt: '{[city]}' }, false);
+    expect(runtime.stop).toHaveBeenLastCalledWith(expect.stringContaining('放行范围'), undefined, false);
     expect(state.render).not.toHaveBeenCalled();
   });
 
@@ -115,6 +136,74 @@ describe('正文补全切换', () => {
     runtime.begin();
     await runtime.prepare();
     expect(state.blocked).toHaveBeenLastCalledWith([]);
+  });
+
+  it('群聊重生成使用宿主的 normal 类型，同一用户楼沿用放行，新用户楼不沿用', async () => {
+    const runtime = createHost('textgenerationwebui');
+    runtime.host.groupId = '第一组';
+    const batch = { selected_group: '第一组', type: 'normal' };
+    const approvals = [{ bookName: '城市', uid: 2 }];
+    const runMember = async () => {
+      runtime.begin();
+      await runtime.prepare();
+      await runtime.emit('afterData', { type: 'normal', prompt: '正文' }, false);
+    };
+
+    runtime.begin();
+    state.approvals = approvals;
+    await runtime.emit('groupStart', batch);
+    await runMember();
+    expect(state.blocked).toHaveBeenLastCalledWith(approvals);
+    await runtime.emit('groupEnd', batch);
+
+    await runtime.emit('groupStart', batch);
+    await runMember();
+    expect(state.blocked).toHaveBeenLastCalledWith(approvals);
+    await runtime.emit('groupEnd', batch);
+
+    await runtime.emit('groupStart', batch);
+    runtime.host.chat.push({ is_user: true, mes: '新的一轮' });
+    await runMember();
+    expect(state.blocked).toHaveBeenLastCalledWith([]);
+  });
+
+  it('群聊成员准备时切换模式会中止成员和整组，迟到的成员也会被拦截', async () => {
+    const runtime = createHost('textgenerationwebui');
+    runtime.host.groupId = '第一组';
+    const batch = { selected_group: '第一组', type: 'normal' };
+    await runtime.emit('groupStart', batch);
+    runtime.begin();
+    await runtime.changeMode('openai');
+    await runtime.prepare();
+    expect(runtime.abort).toHaveBeenCalledTimes(1);
+    expect(runtime.queueController.signal.aborted).toBe(true);
+    expect(runtime.notify).toHaveBeenCalledTimes(1);
+
+    runtime.begin();
+    await runtime.prepare();
+    expect(runtime.abort).toHaveBeenCalledTimes(2);
+    await runtime.emit('groupEnd', batch);
+    await runtime.emit('groupStart', batch);
+    runtime.begin();
+    await runtime.prepare();
+    expect(runtime.abort).toHaveBeenCalledTimes(2);
+  });
+
+  it('群聊在已发送的请求之后切出再切回，会拦截下一位成员', async () => {
+    const runtime = createHost('textgenerationwebui');
+    runtime.host.groupId = '第一组';
+    await runtime.emit('groupStart', { selected_group: '第一组', type: 'normal' });
+    runtime.begin();
+    await runtime.prepare();
+    await runtime.emit('afterData', { type: 'normal', prompt: '正文' }, false);
+    await runtime.changeMode('openai');
+    await runtime.changeMode('textgenerationwebui');
+    expect(runtime.stop).not.toHaveBeenCalled();
+
+    runtime.begin();
+    await runtime.prepare();
+    expect(runtime.queueController.signal.aborted).toBe(true);
+    expect(runtime.stop).toHaveBeenCalledWith(expect.stringContaining('已切换'), expect.any(Function), true);
   });
 
   it('准备期间切出再切回会终止旧轮；模型请求交接后切换不停止已发的那轮', async () => {
@@ -141,7 +230,31 @@ describe('正文补全切换', () => {
     await runtime.prepare('normal', 100);
     const payload = { type: 'normal', prompt: '{[city]}' };
     await runtime.emit('afterData', payload, false);
-    expect(runtime.stop).toHaveBeenCalledWith(expect.stringContaining('上下文上限'));
+    expect(runtime.stop).toHaveBeenCalledWith(expect.stringContaining('上下文上限'), undefined, false);
     expect(payload.prompt).toBe('{[city]}');
+  });
+
+  it.each(['openrouter', 'generic', 'vllm', 'featherless', 'infermaticai', 'togetherai', 'ollama'])(
+    '%s 后端丢弃的负面提示词不展开也不计入上下文长度',
+    async api_type => {
+      const runtime = createHost('textgenerationwebui');
+      runtime.begin();
+      await runtime.prepare('normal', 4);
+      const payload = { type: 'normal', api_type, prompt: '{[city]}', negative_prompt: '很长的负面提示词 {[city]}' };
+      await runtime.emit('afterData', payload, false);
+      expect(payload.prompt).toBe('北城');
+      expect(payload.negative_prompt).toBe('很长的负面提示词 {[city]}');
+      expect(runtime.host.getTokenCountAsync).toHaveBeenCalledTimes(1);
+      expect(runtime.stop).not.toHaveBeenCalled();
+    },
+  );
+
+  it('会发送负面提示词的后端仍检查展开后的负面上下文长度', async () => {
+    const runtime = createHost('textgenerationwebui');
+    runtime.host.getTokenCountAsync.mockImplementation(async text => text.includes('北城') ? 101 : 90);
+    runtime.begin();
+    await runtime.prepare('normal', 100);
+    await runtime.emit('afterData', { type: 'normal', api_type: 'ooba', prompt: '普通正文', negative_prompt: '{[city]}' }, false);
+    expect(runtime.stop).toHaveBeenCalledWith(expect.stringContaining('上下文上限'), undefined, false);
   });
 });

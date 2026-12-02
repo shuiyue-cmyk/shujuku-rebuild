@@ -16,7 +16,6 @@ import { parseRandomTags_ACU, replaceRandomVariables_ACU, parseCalcTags_ACU, par
 import { getPlotFromHistory_ACU, getAgentControlledWorldbookEntriesForFinalPrompt_ACU } from './plot-runtime';
 import { ensurePlotAgentWorldbookSnapshotHydrated_ACU, getPlotAgentWorldbookSnapshot_ACU, isWorldbookTakeoverActive_ACU } from '../agent/agent-worldbook-takeover';
 import { isAgentWorldbookNativeFallback_ACU, isAgentWorldbookRuntimeControlLoaded_ACU, isAgentWorldbookRuntimeEnabled_ACU } from '../agent/agent-worldbook-runtime-state';
-import { getAgentWorldbookSnapshotRevision_ACU } from '../agent/agent-worldbook-snapshot-state';
 
 // ═══ 上下文标签提取/过滤 ═══
 export {
@@ -210,22 +209,20 @@ export {
     const agentControlsWorldbooks = () => !isAgentWorldbookNativeFallback_ACU()
       && (!isAgentWorldbookRuntimeControlLoaded_ACU() || isAgentWorldbookRuntimeEnabled_ACU());
     if (!agentControlsWorldbooks()) return new Set();
-    await ensurePlotAgentWorldbookSnapshotHydrated_ACU();
-    if (!agentControlsWorldbooks() || !isWorldbookTakeoverActive_ACU()) return new Set();
-
-    const snapshotRevision = getAgentWorldbookSnapshotRevision_ACU();
-    const snapshot = getPlotAgentWorldbookSnapshot_ACU();
-    const controlled = await getAgentControlledWorldbookEntriesForFinalPrompt_ACU(settings_ACU?.plotSettings || {});
+    await ensurePlotAgentWorldbookSnapshotHydrated_ACU({ required: true });
     if (!agentControlsWorldbooks()) return new Set();
-    if (getAgentWorldbookSnapshotRevision_ACU() !== snapshotRevision) throw new Error('Agent 世界书接管已变化');
 
-    const blocked = buildAgentWorldbookRefKeySet_ACU(controlled);
+    const snapshot = getPlotAgentWorldbookSnapshot_ACU();
+    const blocked = new Set<string>();
+    if (!snapshot.active) return blocked;
+
+    const approvedKeys = buildAgentWorldbookRefKeySet_ACU(approved);
     for (const [bookName, entries] of Object.entries(snapshot.books)) {
       for (const entry of entries) {
-        if (entry.takeoverStatus !== 'pending') blocked.add(`${bookName}\u0000${String(entry.uid).trim()}`);
+        const key = `${bookName}\u0000${String(entry.uid).trim()}`;
+        if (entry.takeoverStatus !== 'pending' && !approvedKeys.has(key)) blocked.add(key);
       }
     }
-    for (const key of buildAgentWorldbookRefKeySet_ACU(approved)) blocked.delete(key);
     return blocked;
   }
 

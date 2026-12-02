@@ -152,13 +152,22 @@ describe('文本补全的正文处理', () => {
     expect(render('### User\n{[db.name]}\n### Assistant\n')).toBe('### User\n北城\n### Assistant\n');
   });
 
-  it('按接管快照和正文候选识别未放行条目，包含上一轮被设为常驻的条目', async () => {
+  it('只按已接管的条目过滤，即使剧情范围包含另一册同编号条目', async () => {
     resetAgentWorldbookRuntime_ACU();
-    mockIsWorldbookTakeoverActive.mockReturnValueOnce(true);
-    mockGetWorldbookSnapshot.mockReturnValueOnce({ books: { 城市: [{ uid: 1 }, { uid: 2 }, { uid: 3, takeoverStatus: 'pending' }] } });
-    mockGetAgentControlledWorldbookEntriesForFinalPrompt.mockResolvedValueOnce([{ bookName: '人物', uid: 1 }]);
+    mockGetWorldbookSnapshot.mockReturnValueOnce({
+      active: true, books: { 城市: [{ uid: 1 }, { uid: 2 }, { uid: 3, takeoverStatus: 'pending' }] },
+    });
+    mockGetAgentControlledWorldbookEntriesForFinalPrompt.mockResolvedValue([{ bookName: '人物', uid: 1 }]);
     const blocked = await resolveBlockedTextCompletionWorldbookEntries_ACU([{ bookName: '城市', uid: 2 }]);
-    expect(blocked).toEqual(new Set(['城市\u00001', '人物\u00001']));
+    expect(blocked).toEqual(new Set(['城市\u00001']));
+    expect(mockGetAgentControlledWorldbookEntriesForFinalPrompt).not.toHaveBeenCalled();
+    expect(mockEnsureHydrated).toHaveBeenCalledWith({ required: true });
+  });
+
+  it('冷启动无法读取接管记录时，向发送层报告失败', async () => {
+    mockEnsureHydrated.mockRejectedValueOnce(new Error('接管记录读取失败'));
+    await expect(resolveBlockedTextCompletionWorldbookEntries_ACU([])).rejects.toThrow('接管记录读取失败');
+    expect(mockGetWorldbookSnapshot).not.toHaveBeenCalled();
   });
 
   it('原生世界书回退时不对实际命中的条目施加接管过滤', async () => {

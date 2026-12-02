@@ -75,7 +75,7 @@ const eventTypes = {
   CHAT_CHANGED: 'chat', CHAT_COMPLETION_SETTINGS_READY: 'ccsr', MESSAGE_SENT: 'ms',
   GENERATION_STARTED: 'gs', GENERATION_STOPPED: 'gst', GENERATION_ENDED: 'ge',
   GENERATION_AFTER_COMMANDS: 'gac', MESSAGE_DELETED: 'md', MESSAGE_SWIPED: 'msw', MESSAGE_UPDATED: 'mu',
-  GENERATE_AFTER_DATA: 'gad', MAIN_API_CHANGED: 'apiChanged', WORLDINFO_SCAN_DONE: 'worldbookScan',
+  GENERATE_AFTER_DATA: 'gad', MAIN_API_CHANGED: 'apiChanged', WORLDINFO_ENTRIES_LOADED: 'worldbooksLoaded',
 };
 const ctx = {
   eventSource: { on: (t, cb) => { (listeners[t] = listeners[t] || []).push(cb); }, makeFirst: (t, cb) => { (listeners[t] = listeners[t] || []).push(cb); }, makeLast: (t, cb) => { (listeners[t] = listeners[t] || []).push(cb); }, emit },
