@@ -4308,7 +4308,11 @@ describe('orchestrateManualUpdate_ACU', () => {
     const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { getManualRefillDataFingerprint_ACU, readManualRefillSession_ACU } =
       await import('../../../src/service/table/manual-refill-session');
-    const chat: any[] = [{ is_user: false, mes: '第一楼' }, { is_user: false, mes: '第二楼' }];
+    const { getTableDataFingerprint_ACU } = await import('../../../src/service/table/table-data-upgrade-audit');
+    const chat: any[] = [
+      { is_user: false, name: '角色甲', message: '第一楼' },
+      { is_user: false, mes: '第二楼' },
+    ];
     vi.mocked(getChatArray_ACU).mockReturnValue(chat);
     mockSettings.manualUpdateBatchSize = 1;
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
@@ -4334,15 +4338,33 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockCallCustomOpenAI.mockClear();
     mockPersistTablesToChatMessage.mockClear();
 
-    reopenedChat[1].mes = '重新生成后的第二楼';
-    const rejected = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, {
+    const savedSession = reopenedChat[0].TavernDB_ACU_IsolatedData[''].manualRefillSessionV1;
+    const currentFingerprint = savedSession.chatFingerprint;
+    savedSession.chatFingerprint = getTableDataFingerprint_ACU(
+      reopenedChat.map((message: any) => [false, false, 0, null, message.mes ?? '']),
+    );
+    expect(await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, {
       clearBeforeUpdate: true, resumeRunId: session.runId,
-    });
-    expect(rejected).toMatchObject({ success: false, error: expect.stringContaining('聊天楼层') });
+    })).toMatchObject({ success: false, error: expect.stringContaining('来自旧版本') });
     expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
-    expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledTimes(1);
+    savedSession.chatFingerprint = currentFingerprint;
 
-    reopenedChat[1].mes = '第二楼';
+    for (const [index, field, value] of [
+      [0, 'name', '角色乙'],
+      [0, 'message', '修改后的第一楼'],
+      [1, 'mes', '重新生成后的第二楼'],
+    ] as const) {
+      const original = reopenedChat[index][field];
+      reopenedChat[index][field] = value;
+      const rejected = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, {
+        clearBeforeUpdate: true, resumeRunId: session.runId,
+      });
+      expect(rejected, field).toMatchObject({ success: false, error: expect.stringContaining('聊天楼层') });
+      expect(mockCallCustomOpenAI).not.toHaveBeenCalled();
+      expect(mockClearManualRefillSheetDataInRange).toHaveBeenCalledTimes(1);
+      reopenedChat[index][field] = original;
+    }
+
     const resumed = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, {
       clearBeforeUpdate: true, resumeRunId: session.runId,
     });
@@ -5191,7 +5213,7 @@ describe('collectGroupFillResponse_ACU', () => {
     },
   });
 
-  it('原生工具暂存校验累计操作，重复提交和失败批次不进入最终填表结果', async () => {
+  it('原生工具暂存按提交顺序保留最后一次纠正，失败批次不进入最终填表结果', async () => {
     const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
     vi.mocked(isSqliteMode).mockReturnValue(true);
     mockSettings.tableFillMinResponseLength = 500;
@@ -5219,7 +5241,6 @@ describe('collectGroupFillResponse_ACU', () => {
       const first = await options.stageTableFillSql(firstSql, []);
       expect(first.error).toBeUndefined();
       expect(first.accepted).toEqual([firstSql]);
-      expect(await options.stageTableFillSql(firstSql, first.accepted)).toMatchObject({ accepted: [] });
       expect(await options.stageTableFillSql("UPDATE notes SET value = '越范围' WHERE row_id = 1", first.accepted))
         .toMatchObject({ error: expect.stringContaining('不允许写入') });
       expect(await options.stageTableFillSql("INSERT INTO inventory (value) VALUES ('新条目'), ('另一条')", first.accepted))
@@ -5227,7 +5248,15 @@ describe('collectGroupFillResponse_ACU', () => {
       const remaining = await options.stageTableFillSql(remainingSql, first.accepted);
       expect(remaining.error).toBeUndefined();
       expect(remaining.accepted).toEqual([remainingSql]);
-      const finalSql = [...first.accepted, ...remaining.accepted].join(';\n') + ';';
+      const pending = [...first.accepted, ...remaining.accepted];
+      const setPresent = "UPDATE inventory SET value = '在场' WHERE row_id = 1";
+      const setAbsent = "UPDATE inventory SET value = '离场' WHERE row_id = 1";
+      for (const sql of [setPresent, setAbsent, setPresent]) {
+        const correction = await options.stageTableFillSql(sql, pending);
+        expect(correction).toMatchObject({ accepted: [sql] });
+        pending.push(...correction.accepted);
+      }
+      const finalSql = pending.join(';\n') + ';';
       options.onTableFillResponse('原生工具确认完成', finalSql);
       return `<tableEdit>${finalSql}</tableEdit>`;
     });
@@ -5244,7 +5273,13 @@ describe('collectGroupFillResponse_ACU', () => {
     expect(result.error).toBeUndefined();
     expect(result).toMatchObject({
       success: true,
-      tableEditText: "INSERT INTO inventory (value) VALUES ('新条目');\nUPDATE inventory SET value = '补写 </tableEdit>' WHERE row_id = 1;",
+      tableEditText: [
+        "INSERT INTO inventory (value) VALUES ('新条目');",
+        "UPDATE inventory SET value = '补写 </tableEdit>' WHERE row_id = 1;",
+        "UPDATE inventory SET value = '在场' WHERE row_id = 1;",
+        "UPDATE inventory SET value = '离场' WHERE row_id = 1;",
+        "UPDATE inventory SET value = '在场' WHERE row_id = 1;",
+      ].join('\n'),
     });
     expect(job.baseSnapshot.sheet_0.content).toEqual([['row_id', 'value'], ['1', 'base']]);
     expect(mockCurrentJsonTableData.sheet_0.content).toEqual([['row_id'], ['global']]);

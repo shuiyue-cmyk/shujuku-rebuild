@@ -1,5 +1,8 @@
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
+import { getUserName_ACU } from '../../data/gateways/host-state-gateway';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
+
+export const MANUAL_REFILL_CHAT_FINGERPRINT_PREFIX_ACU = 'v2:';
 
 export interface ManualRefillSession_ACU {
     version: 1;
@@ -48,10 +51,18 @@ export function readManualRefillSession_ACU(chat: readonly any[], chatKey: strin
 }
 
 export function getManualRefillChatFingerprint_ACU(chat: readonly any[], endIndex: number): string {
-    return getTableDataFingerprint_ACU(chat.slice(0, endIndex + 1).map(message => [
-        message?.is_user === true, message?.is_system === true, message?.swipe_id ?? 0,
-        message?.send_date ?? null, message?.mes ?? '',
-    ]));
+    const userName = getUserName_ACU();
+    const messages = chat.slice(0, endIndex + 1).map(message => {
+        const isUser = message?.is_user === true;
+        const speaker = isUser ? userName : (typeof message?.name === 'string' && message.name) || '角色';
+        const primaryText = typeof message?.mes === 'string' ? message.mes : '';
+        const fallbackText = typeof message?.message === 'string' ? message.message : '';
+        return [
+            isUser, message?.is_system === true, message?.role === 'tool', message?.swipe_id ?? 0,
+            message?.send_date ?? null, speaker, primaryText || fallbackText,
+        ];
+    });
+    return MANUAL_REFILL_CHAT_FINGERPRINT_PREFIX_ACU + getTableDataFingerprint_ACU(messages);
 }
 
 export function getManualRefillDataFingerprint_ACU(data: Record<string, any>, sheetKeys: readonly string[]): string {

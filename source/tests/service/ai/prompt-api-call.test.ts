@@ -373,6 +373,30 @@ describe('callCustomOpenAI_ACU — prompt 组装', () => {
     expect(onTableFillResponse).toHaveBeenLastCalledWith(expect.stringContaining('table_fill_done({"confirmed":true})'), '');
   });
 
+  it('只合并同一条回复内完全相同的工具调用', async () => {
+    mockSettings.tableFillNativeToolsEnabled = true;
+    const sql = "INSERT INTO notes (text) VALUES ('补写纪要')";
+    const calls = [
+      { id: 'call_1', function: { name: 'table_sql', arguments: JSON.stringify({ sql }) } },
+      { id: 'call_2', function: { name: 'table_sql', arguments: JSON.stringify({ sql }) } },
+    ];
+    const reply = (...tool_calls: Array<{ id: string; function: { name: string; arguments: string } }>) => ({
+      ok: true,
+      json: async () => ({ choices: [{ message: { tool_calls } }] }),
+    });
+    mockFetch.mockResolvedValueOnce(reply(calls[0], calls[0], calls[1]))
+      .mockResolvedValueOnce(reply(calls[0]))
+      .mockResolvedValueOnce(reply({ id: 'done', function: { name: 'table_fill_done', arguments: '{"confirmed":true}' } }));
+    const stageTableFillSql = vi.fn(async (statement: string) => ({ accepted: [statement] }));
+
+    await callCustomOpenAI_ACU({}, null, { stageTableFillSql });
+
+    expect(stageTableFillSql.mock.calls).toEqual([[sql, []], [sql, [sql]], [sql, [sql, sql]]]);
+    expect(mockBuildCustomBody.mock.calls[1][0].at(-3)).toMatchObject({
+      role: 'assistant', tool_calls: [{ id: 'call_1' }, { id: 'call_2' }],
+    });
+  });
+
   it('结束工具未明确确认时回执错误，等待下一轮确认', async () => {
     mockSettings.tableFillNativeToolsEnabled = true;
     const reply = (confirmed: boolean) => ({
