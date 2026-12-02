@@ -58,7 +58,7 @@ import { createTableFillStagingSession_ACU, type TableFillStagingSession_ACU } f
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 import {
     advanceManualRefillSession_ACU, getManualRefillChatFingerprint_ACU, getManualRefillDataFingerprint_ACU,
-    readManualRefillSession_ACU, type ManualRefillSession_ACU,
+    MANUAL_REFILL_CHAT_FINGERPRINT_PREFIX_ACU, readManualRefillSession_ACU, type ManualRefillSession_ACU,
 } from './manual-refill-session';
 
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
@@ -1148,36 +1148,30 @@ async function stageGroupFillToolSql_ACU(
         return { error: sanitizeRetryFeedback_ACU(error instanceof Error ? error.message : error) };
     }
 
-    const previouslyAccepted = new Set(previous);
-    const accepted = statements.filter(statement => !previouslyAccepted.has(statement));
-    const notes: string[] = [];
-    if (accepted.length !== statements.length) notes.push(`已略过 ${statements.length - accepted.length} 条先前接收的操作。`);
+    const notes = [`本批已暂存 ${statements.length} 条操作。`];
     if (discardedKeys.length) notes.push(`范围外的表未接收：${discardedKeys.join('、')}。`);
-    if (accepted.length) {
-        const staging = createDetachedSqlTableService_ACU();
-        try {
-            const loaded = await staging.loadFromData(job.baseSnapshot as TableDataObject_ACU);
-            signal.throwIfAborted();
-            if (loaded.error || !staging.isReady()) {
-                throw new Error(loaded.error || '填表暂存数据库未能就绪。');
-            }
-            try {
-                // 用同一个基底执行累计语句，保留最终批量提交的分配和执行顺序。
-                const result = staging.applyEditsWithSystemRowIds(
-                    [[...previous, ...accepted].join(';\n')],
-                    job.updateMode,
-                    scope && { ...scope, runtimeSchema: undefined },
-                );
-                if (!result.success) return { error: sanitizeRetryFeedback_ACU(result.error || '本批填表操作暂存失败。') };
-            } catch (error) {
-                return { error: sanitizeRetryFeedback_ACU(error instanceof Error ? error.message : error) };
-            }
-        } finally {
-            staging.dispose();
+    const staging = createDetachedSqlTableService_ACU();
+    try {
+        const loaded = await staging.loadFromData(job.baseSnapshot as TableDataObject_ACU);
+        signal.throwIfAborted();
+        if (loaded.error || !staging.isReady()) {
+            throw new Error(loaded.error || '填表暂存数据库未能就绪。');
         }
-        notes.unshift(`本批已暂存 ${accepted.length} 条操作。`);
+        try {
+            // 用同一个基底按顺序执行累计语句。末次纠正可能与更早的一条语句完全相同。
+            const result = staging.applyEditsWithSystemRowIds(
+                [[...previous, ...statements].join(';\n')],
+                job.updateMode,
+                scope && { ...scope, runtimeSchema: undefined },
+            );
+            if (!result.success) return { error: sanitizeRetryFeedback_ACU(result.error || '本批填表操作暂存失败。') };
+        } catch (error) {
+            return { error: sanitizeRetryFeedback_ACU(error instanceof Error ? error.message : error) };
+        }
+    } finally {
+        staging.dispose();
     }
-    return { accepted, note: notes.join('') };
+    return { accepted: statements, note: notes.join('') };
 }
 
 /**
@@ -5528,6 +5522,9 @@ export async function orchestrateManualUpdate_ACU(
             && !previousSession.complete ? previousSession : null;
         if (options.resumeRunId && !resumedSession) {
             return { success: false, error: '原重填进度已变化或已经完成，请重新打开手动填表面板。' };
+        }
+        if (resumedSession && !resumedSession.chatFingerprint.startsWith(MANUAL_REFILL_CHAT_FINGERPRINT_PREFIX_ACU)) {
+            return { success: false, error: '这次重填的进度来自旧版本，无法核对聊天发言人，请重新执行手动填表。' };
         }
         const allAiMessageIndices = liveChat
             .map((msg: any, index: number) => isAiFloor_ACU(msg) ? index : -1)

@@ -65,13 +65,21 @@ export async function runTableFillToolRounds_ACU(
     const turn = await options.request(history);
     options.signal.throwIfAborted();
     const content = turn?.content || '';
-    const calls = turn?.toolCalls || [];
+    // 只合并同一条回复内重复传回的调用。不同回复可能复用 ID，也可能有意重复某条语句。
+    const callKeys = new Set<string>();
+    const calls = (turn?.toolCalls || []).filter(call => {
+      if (!call.id) return true;
+      const key = JSON.stringify([call.id, call.name, call.arguments]);
+      if (callKeys.has(key)) return false;
+      callKeys.add(key);
+      return true;
+    });
     const rawResponse = [content, ...calls.map(call => `${call.name}(${call.arguments})`)].filter(Boolean).join('\n');
     if (rawResponse) submittedTurns.push(rawResponse);
     options.report(rawResponse);
 
     if (index === 0 && !turn?.truncated && !calls.some(call => call.name === TABLE_FILL_DONE_TOOL_NAME_ACU)) {
-      const resolved = resolveTableFillToolTurn_ACU(turn);
+      const resolved = resolveTableFillToolTurn_ACU({ content, toolCalls: calls });
       if (resolved.ok && !resolved.viaTool) {
         const text = resolved.text.trim();
         return text ? { ok: true, text } : { ok: false, rawResponse };
@@ -89,7 +97,7 @@ export async function runTableFillToolRounds_ACU(
 
     const receipts: string[] = [];
     for (const item of parsed) {
-      let status: 'accepted' | 'already_accepted' | 'rejected' | 'pending' = 'pending';
+      let status: 'accepted' | 'rejected' | 'pending' = 'pending';
       let message = '收到本批回执后，请在下一轮单独调用 table_fill_done 确认完成。';
       if ('error' in item) {
         status = 'rejected';
@@ -102,8 +110,8 @@ export async function runTableFillToolRounds_ACU(
           message = lastError = result.error;
         } else {
           accepted.push(...result.accepted);
-          status = result.accepted.length ? 'accepted' : 'already_accepted';
-          message = result.note || (result.accepted.length ? `本批已暂存 ${result.accepted.length} 条操作。` : '本批操作已在此前接收。');
+          status = 'accepted';
+          message = result.note || `本批已暂存 ${result.accepted.length} 条操作。`;
         }
       }
       receipts.push(JSON.stringify({ status, message, total_accepted: accepted.length, next: CONTINUE_GUIDE_ACU }));
