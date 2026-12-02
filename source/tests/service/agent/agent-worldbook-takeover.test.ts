@@ -843,6 +843,21 @@ describe('agent worldbook takeover native trigger suppression', () => {
     expect(mockReadAgentWorldbookState.mock.calls.length).toBe(readsAfterFirstEnsure);
   });
 
+  it('冷启动读取失败时，严格调用收到错误并能重试，聊天补全调用继续原流程', async () => {
+    resetPlotAgentWorldbookSessionSnapshot_ACU();
+    mockReadAgentWorldbookState.mockRejectedValueOnce(new Error('temporary read failure'));
+    const [normal, required] = await Promise.allSettled([
+      ensurePlotAgentWorldbookSnapshotHydrated_ACU(),
+      ensurePlotAgentWorldbookSnapshotHydrated_ACU({ required: true }),
+    ]);
+    expect(normal.status).toBe('fulfilled');
+    expect(required).toEqual({ status: 'rejected', reason: new Error('temporary read failure') });
+    expect(mockReadAgentWorldbookState).toHaveBeenCalledTimes(1);
+
+    await expect(ensurePlotAgentWorldbookSnapshotHydrated_ACU({ required: true })).resolves.toBeUndefined();
+    expect(mockReadAgentWorldbookState.mock.calls.length).toBeGreaterThan(1);
+  });
+
   it('并发 pre_takeover hydration 共享同一次持久化读取', async () => {
     const selectionSignature = buildWorldbookSelectionSignature_ACU(['角色A世界书']);
     const persistedSnapshot = {

@@ -507,21 +507,27 @@ let plotAgentWorldbookSnapshotHydrationPromise_ACU: Promise<void> | null = null;
  * 确保内存快照至少水合过一次持久账本。
  * 供生成前的接管激活判定使用：页面刷新后内存快照为空，若不回读持久态，
  * 接管活跃期间的最终提示词过滤会在冷启动首轮被跳过。
- * 读取失败只记录警告并保持未水合（下轮重试），不阻断本轮生成。
+ * 文本补全必须确认接管范围。聊天补全保留读取失败时的宽松行为。
  */
-export async function ensurePlotAgentWorldbookSnapshotHydrated_ACU(): Promise<void> {
+export async function ensurePlotAgentWorldbookSnapshotHydrated_ACU(options: { required?: boolean } = {}): Promise<void> {
   if (plotAgentWorldbookSnapshotHydrated_ACU) return;
   if (!plotAgentWorldbookSnapshotHydrationPromise_ACU) {
-    plotAgentWorldbookSnapshotHydrationPromise_ACU = refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU()
+    const hydration = refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU()
       .then((): void => undefined)
-      .catch(error => {
-        logWarn_ACU('[Agent世界书] 冷启动水合接管快照失败，本轮按未接管处理，下轮将重试。', error);
-      })
       .finally(() => {
-        plotAgentWorldbookSnapshotHydrationPromise_ACU = null;
+        if (plotAgentWorldbookSnapshotHydrationPromise_ACU === hydration) {
+          plotAgentWorldbookSnapshotHydrationPromise_ACU = null;
+        }
       });
+    plotAgentWorldbookSnapshotHydrationPromise_ACU = hydration;
   }
-  await plotAgentWorldbookSnapshotHydrationPromise_ACU;
+  try {
+    await plotAgentWorldbookSnapshotHydrationPromise_ACU;
+    if (!plotAgentWorldbookSnapshotHydrated_ACU) throw new Error('Agent 世界书接管快照已失效');
+  } catch (error) {
+    if (options.required) throw error;
+    logWarn_ACU('[Agent世界书] 冷启动水合接管快照失败，本轮按未接管处理，下轮将重试。', error);
+  }
 }
 
 export interface PreTakeoverWorldbookSnapshotResolution_ACU {
@@ -539,9 +545,9 @@ async function readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(
   options: { onStaleBookNames?: (staleBookNames: string[]) => void; assumeOperationLock?: boolean } = {},
 ): Promise<AgentWorldbookControlSnapshot_ACU> {
   const snapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(resolvedBookNames, selectionSignature, { readContext, onStaleBookNames: options.onStaleBookNames, assumeOperationLock: options.assumeOperationLock });
-  setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot);
-  // CAS 失败也视为已水合：说明并发方已写入更新的权威快照。
-  plotAgentWorldbookSnapshotHydrated_ACU = true;
+  if (setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot)) {
+    plotAgentWorldbookSnapshotHydrated_ACU = true;
+  }
   return snapshot;
 }
 
@@ -559,8 +565,9 @@ async function refreshPlotAgentWorldbookSnapshotWithStale_ACU(
     selectionSignature,
     { readContext, onStaleBookNames: (stale) => { staleBookNames = stale; }, backfillMissingMeta: false, assumeOperationLock },
   );
-  setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot);
-  plotAgentWorldbookSnapshotHydrated_ACU = true;
+  if (setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot)) {
+    plotAgentWorldbookSnapshotHydrated_ACU = true;
+  }
   return { snapshot, staleBookNames };
 }
 

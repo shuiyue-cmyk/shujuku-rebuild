@@ -751,9 +751,9 @@ export   function mainInitialize_ACU() {
         const notifyCompletion = (message: string) => showToastr_ACU('warning', message, '数据库');
         const completionCompatibility = installHostCompletionCompatibility_ACU(
           SillyTavern_API_ACU,
-          (message, abort) => {
-            if (abort) abort(true);
-            else stopHostGeneration_ACU();
+          (message, abort, stopQueue) => {
+            abort?.(true);
+            if (!abort || stopQueue) stopHostGeneration_ACU();
             markStoppedSendForRetry_ACU();
             if (message) notifyCompletion(message);
           },
