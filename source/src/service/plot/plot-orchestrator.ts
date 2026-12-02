@@ -144,6 +144,11 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
             originalUserInput: messageToProcess,
             hasExistingUserMessage: true,
         });
+        if (runtimeOptions.isCurrent?.() === false) {
+            clearPlotMessageProcessed_ACU(lastMessage);
+            clearPlotPendingHash_ACU(lastMessage);
+            return { action: 'skipped' };
+        }
 
         // API 重试耗尽或其它规划失败：透出 failed，由发送层中断发送。
         if (finalMessage && typeof finalMessage === 'object' && (finalMessage as any).apiRetriesExhausted === true) {

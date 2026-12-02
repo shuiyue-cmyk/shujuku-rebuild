@@ -14,8 +14,9 @@ import { currentJsonTableData_ACU, pendingFinalGenerationGreenlights_ACU, settin
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { parseRandomTags_ACU, replaceRandomVariables_ACU, parseCalcTags_ACU, parseMaxTags_ACU, parseMinTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, parseIfBlockRecursive_ACU, getLatestAIMessageContent_ACU, getLatestUserMessageContent_ACU, composeSeedMatchContent_ACU, replaceDbSqlVariables } from './template-vars';
 import { getPlotFromHistory_ACU, getAgentControlledWorldbookEntriesForFinalPrompt_ACU } from './plot-runtime';
-import { ensurePlotAgentWorldbookSnapshotHydrated_ACU, isWorldbookTakeoverActive_ACU } from '../agent/agent-worldbook-takeover';
+import { ensurePlotAgentWorldbookSnapshotHydrated_ACU, getPlotAgentWorldbookSnapshot_ACU, isWorldbookTakeoverActive_ACU } from '../agent/agent-worldbook-takeover';
 import { isAgentWorldbookNativeFallback_ACU, isAgentWorldbookRuntimeControlLoaded_ACU, isAgentWorldbookRuntimeEnabled_ACU } from '../agent/agent-worldbook-runtime-state';
+import { getAgentWorldbookSnapshotRevision_ACU } from '../agent/agent-worldbook-snapshot-state';
 
 // ═══ 上下文标签提取/过滤 ═══
 export {
@@ -205,6 +206,51 @@ export {
     return currentJsonTableData_ACU || {};
   }
 
+  export async function resolveBlockedTextCompletionWorldbookEntries_ACU(approved: any[]): Promise<Set<string>> {
+    const agentControlsWorldbooks = () => !isAgentWorldbookNativeFallback_ACU()
+      && (!isAgentWorldbookRuntimeControlLoaded_ACU() || isAgentWorldbookRuntimeEnabled_ACU());
+    if (!agentControlsWorldbooks()) return new Set();
+    await ensurePlotAgentWorldbookSnapshotHydrated_ACU();
+    if (!agentControlsWorldbooks() || !isWorldbookTakeoverActive_ACU()) return new Set();
+
+    const snapshotRevision = getAgentWorldbookSnapshotRevision_ACU();
+    const snapshot = getPlotAgentWorldbookSnapshot_ACU();
+    const controlled = await getAgentControlledWorldbookEntriesForFinalPrompt_ACU(settings_ACU?.plotSettings || {});
+    if (!agentControlsWorldbooks()) return new Set();
+    if (getAgentWorldbookSnapshotRevision_ACU() !== snapshotRevision) throw new Error('Agent 世界书接管已变化');
+
+    const blocked = buildAgentWorldbookRefKeySet_ACU(controlled);
+    for (const [bookName, entries] of Object.entries(snapshot.books)) {
+      for (const entry of entries) {
+        if (entry.takeoverStatus !== 'pending') blocked.add(`${bookName}\u0000${String(entry.uid).trim()}`);
+      }
+    }
+    for (const key of buildAgentWorldbookRefKeySet_ACU(approved)) blocked.delete(key);
+    return blocked;
+  }
+
+  export function createPromptTemplateProcessor_ACU(): (content: string) => string {
+    const context = {
+      seedContent: composeSeedMatchContent_ACU(getLatestUserMessageContent_ACU(), getLatestAIMessageContent_ACU()),
+      allTablesJson: getTableDataForPrompt_ACU(),
+      plotContent: getPlotFromHistory_ACU(),
+    };
+    return (content: string) => {
+      if (!content) return content;
+      let processedContent = parseRandomTags_ACU(content);
+      processedContent = replaceRandomVariables_ACU(processedContent);
+      const contextForCalc = { allTablesJson: context.allTablesJson };
+      processedContent = parseCalcTags_ACU(processedContent, contextForCalc);
+      processedContent = parseMaxTags_ACU(processedContent, contextForCalc);
+      processedContent = parseMinTags_ACU(processedContent, contextForCalc);
+      processedContent = replaceCalcVariables_ACU(processedContent);
+      processedContent = replaceMaxVariables_ACU(processedContent);
+      processedContent = replaceMinVariables_ACU(processedContent);
+      processedContent = replaceDbSqlVariables(processedContent);
+      return parseIfBlockRecursive_ACU(processedContent, context, 0);
+    };
+  }
+
   export async function handleChatCompletionReady_ACU(data: any) {
     logDebug_ACU('[提示词模板] handleChatCompletionReady_ACU 被调用');
     logDebug_ACU('[提示词模板] settings_ACU?.promptTemplateSettings:', settings_ACU?.promptTemplateSettings);
@@ -246,32 +292,7 @@ export {
         logError_ACU('[提示词模板] 运行时 Agent 正文世界书绿灯过滤失败，未放行条目可能残留在本轮提示词中:', e);
       }
     }
-    const lastPlotContent = getPlotFromHistory_ACU();
-    logDebug_ACU('[提示词模板] $6 最新一层推进数据:', lastPlotContent ? `长度=${lastPlotContent.length}` : '(空)');
-    const context = {
-      seedContent: composeSeedMatchContent_ACU(getLatestUserMessageContent_ACU(), getLatestAIMessageContent_ACU()),
-      allTablesJson: getTableDataForPrompt_ACU(),
-      plotContent: lastPlotContent
-    };
-    const processPromptTemplateContent_ACU = (content: any) => {
-      if (typeof content !== 'string' || !content) {
-        return typeof content === 'string' ? content : '';
-      }
-      let processedContent = content;
-      processedContent = parseRandomTags_ACU(processedContent);
-      processedContent = replaceRandomVariables_ACU(processedContent);
-      const contextForCalc = { allTablesJson: context.allTablesJson };
-      processedContent = parseCalcTags_ACU(processedContent, contextForCalc);
-      processedContent = parseMaxTags_ACU(processedContent, contextForCalc);
-      processedContent = parseMinTags_ACU(processedContent, contextForCalc);
-      processedContent = replaceCalcVariables_ACU(processedContent);
-      processedContent = replaceMaxVariables_ACU(processedContent);
-      processedContent = replaceMinVariables_ACU(processedContent);
-      // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
-      processedContent = replaceDbSqlVariables(processedContent);
-      processedContent = parseIfBlockRecursive_ACU(processedContent, context, 0);
-      return processedContent;
-    };
+    const processPromptTemplateContent_ACU = createPromptTemplateProcessor_ACU();
     let processedCount = 0;
     for (const message of data.messages) {
       if (typeof message.content === 'string') {
@@ -280,7 +301,7 @@ export {
         if (message.content !== originalContent) processedCount++;
       } else if (Array.isArray(message.content)) {
         for (const part of message.content) {
-          if (part.type === 'text' && part.text) {
+          if (part.type === 'text' && typeof part.text === 'string' && part.text) {
             const originalText = part.text;
             part.text = processPromptTemplateContent_ACU(part.text);
             if (part.text !== originalText) processedCount++;

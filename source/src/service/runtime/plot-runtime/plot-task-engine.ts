@@ -964,6 +964,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     const { inputForHash = userMessage, hasExistingUserMessage = false } = runtimeOptions;
     const initialScope = runtimeOptions.runtimeScope || capturePlotRuntimeScope_ACU();
     const isRuntimeScopeCurrent_ACU = (): boolean => {
+      if (runtimeOptions.isCurrent?.() === false) return false;
       const currentScope = capturePlotRuntimeScope_ACU();
       if (initialScope?.reliable && currentScope?.reliable) {
         return isSamePlotRuntimeScope_ACU(initialScope, currentScope);

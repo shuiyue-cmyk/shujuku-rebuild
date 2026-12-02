@@ -4,6 +4,7 @@
     "requires": [],
     "optional": [],
     "js": "index.js",
+    "generate_interceptor": "unbirthDBPrepareCompletion",
     "css": "",
     "author": "shuiyue-cmyk",
     "version": "Unbirth A.D. 6386",

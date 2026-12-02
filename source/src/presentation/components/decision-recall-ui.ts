@@ -64,7 +64,7 @@ function clearToast_ACU($toast: any): void {
   try { if ($toast?.closest) $toast.closest('.toast').remove(); } catch (e) {}
 }
 
-export async function runDecisionRecallWithUI_ACU(userMessage: any, _options: any = {}) {
+export async function runDecisionRecallWithUI_ACU(userMessage: any, options: { isCurrent?: () => boolean; signal?: AbortSignal } = {}) {
   const userInput = String(userMessage || '');
   if (isFlightModeActive_ACU()) return { skipped: true, reason: 'flight_mode' };
   if (inFlight_ACU) return { skipped: true, reason: 'inflight' };
@@ -72,6 +72,9 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, _options: an
 
   const chatAtStart = currentChatFileIdentifier_ACU;
   const controller = new AbortController();
+  const stopRecallForStoppedSend = () => controller.abort();
+  if (options.signal?.aborted) controller.abort();
+  else options.signal?.addEventListener('abort', stopRecallForStoppedSend, { once: true });
   // 按剧情推进的请求登记：切聊天时一并中止，用户终止填表时不受影响
   trackAbortController_ACU(controller, 'plot');
   let manuallyAborted = false;
@@ -93,7 +96,7 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, _options: an
       showToastr_ACU('info', '决策召回已被用户终止。', { acuToastCategory: ACU_TOAST_CATEGORY_ACU.PLANNING });
       return { aborted: true, manual: true, restoreText: userInput };
     }
-    if (result.status === 'aborted' || currentChatFileIdentifier_ACU !== chatAtStart) {
+    if (result.status === 'aborted' || currentChatFileIdentifier_ACU !== chatAtStart || options.isCurrent?.() === false) {
       return { skipped: true, reason: 'scope_changed' };
     }
     if (result.status === 'skipped') return { skipped: true, reason: result.reason };
@@ -107,11 +110,13 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, _options: an
     return buildDecisionRecallFinalMessage_ACU(settings.directive, userInput, result.selected.map(row => row.indexCode));
   } catch (error) {
     clearToast_ACU($toast);
+    if (options.signal?.aborted) return { skipped: true, reason: 'scope_changed' };
     if (manuallyAborted) return { aborted: true, manual: true, restoreText: userInput };
     logError_ACU('[决策召回] 发送前召回出错，本次照常发送、不带召回纪要:', error);
     showToastr_ACU('warning', '决策召回出错，本次没带召回纪要、照常发送。详情见运行日志。', TOAST_TITLE_ACU);
     return { skipped: true, reason: 'error' };
   } finally {
+    options.signal?.removeEventListener('abort', stopRecallForStoppedSend);
     untrackAbortController_ACU(controller);
     inFlight_ACU = false;
   }

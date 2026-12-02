@@ -9,7 +9,7 @@
  */
 import { JSDOM } from 'jsdom';
 import { createRequire } from 'node:module';
-import { appendFileSync, rmSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -75,6 +75,7 @@ const eventTypes = {
   CHAT_CHANGED: 'chat', CHAT_COMPLETION_SETTINGS_READY: 'ccsr', MESSAGE_SENT: 'ms',
   GENERATION_STARTED: 'gs', GENERATION_STOPPED: 'gst', GENERATION_ENDED: 'ge',
   GENERATION_AFTER_COMMANDS: 'gac', MESSAGE_DELETED: 'md', MESSAGE_SWIPED: 'msw', MESSAGE_UPDATED: 'mu',
+  GENERATE_AFTER_DATA: 'gad', MAIN_API_CHANGED: 'apiChanged', WORLDINFO_SCAN_DONE: 'worldbookScan',
 };
 const ctx = {
   eventSource: { on: (t, cb) => { (listeners[t] = listeners[t] || []).push(cb); }, makeFirst: (t, cb) => { (listeners[t] = listeners[t] || []).push(cb); }, makeLast: (t, cb) => { (listeners[t] = listeners[t] || []).push(cb); }, emit },
@@ -83,6 +84,7 @@ const ctx = {
   saveChat: async () => {},
   extensionSettings: {},
   chatId: 'smoke-chat',
+  mainApi: 'openai',
   chat: [],
   characters: [],
   groups: [],
@@ -163,6 +165,36 @@ try {
   recordError('saved chat snapshots', error);
 }
 
+let completionSwitchesMatch = false;
+try {
+  const { generate_interceptor: interceptor } = JSON.parse(readFileSync(join(repoRoot, 'manifest.json'), 'utf8'));
+  const engage = async (event, ...args) => {
+    for (const listener of listeners[event] || []) await listener(...args);
+  };
+  const template = '<random min="7" max="7" />';
+  const observed = [];
+  for (const mode of ['openai', 'textgenerationwebui', 'openai']) {
+    ctx.mainApi = mode;
+    await engage('apiChanged', { apiId: mode });
+    await engage('gac', 'normal', {}, false);
+    await g[interceptor]([], 4000, () => { throw new Error('unexpected generation abort'); }, 'normal');
+    if (mode === 'openai') {
+      await engage('gad', { prompt: [{ role: 'system', content: template }] }, false);
+      const request = { messages: [{ role: 'system', content: template }] };
+      await engage('ccsr', request);
+      observed.push(request.messages[0].content);
+    } else {
+      const request = { type: 'normal', prompt: `### User\n${template}\n### Assistant\n` };
+      await engage('gad', request, false);
+      observed.push(request.prompt);
+    }
+  }
+  completionSwitchesMatch = JSON.stringify(observed) === JSON.stringify(['7', '### User\n7\n### Assistant\n', '7']);
+  if (!completionSwitchesMatch) recordError('completion switches', observed);
+} catch (error) {
+  recordError('completion switches', error);
+}
+
 const report = {
   autoCardUpdaterAPI: typeof window.AutoCardUpdaterAPI,
   autoCardUpdaterV2API: typeof window.AutoCardUpdaterV2API,
@@ -175,6 +207,7 @@ const report = {
   acuAppV2Mounted: !!window.document.querySelector('#acu-app-v2'),
   menuItemInjected: !!window.document.querySelector('#acu-v2-menu-item'),
   savedChatSnapshotsMatch,
+  completionSwitchesMatch,
   errorCount: errors.length,
   errors: errors.slice(0, 10),
 };
@@ -184,6 +217,7 @@ const ok = report.autoCardUpdaterAPI === 'object'
   && report.compatMethodsPresent.length === 11
   && report.acuAppV2Mounted
   && report.savedChatSnapshotsMatch
+  && report.completionSwitchesMatch
   && report.errorCount === 0;
 console.log(ok ? 'SMOKE PASS' : 'SMOKE FAIL', JSON.stringify(report, null, 2));
 // 显式退出：插件可能持有常驻定时器（如生理追踪 poll），依赖自然退出会挂死
