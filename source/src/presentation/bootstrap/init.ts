@@ -10,6 +10,7 @@ import {
 import {
   showToastr_ACU
 } from '../theme/toast';
+import { installHostCompletionCompatibility_ACU } from './host-completion-compat';
 import {
   attemptToLoadCoreApis_ACU
 } from '../triggers/settings-ui-sync/settings-ui-connect';
@@ -747,6 +748,17 @@ export   function mainInitialize_ACU() {
         typeof SillyTavern_API_ACU.eventSource.on === 'function' &&
         SillyTavern_API_ACU.eventTypes
       ) {
+        const notifyCompletion = (message: string) => showToastr_ACU('warning', message, '数据库');
+        const completionCompatibility = installHostCompletionCompatibility_ACU(
+          SillyTavern_API_ACU,
+          (message, abort) => {
+            if (abort) abort(true);
+            else stopHostGeneration_ACU();
+            markStoppedSendForRetry_ACU();
+            if (message) notifyCompletion(message);
+          },
+          notifyCompletion,
+        );
         // [调试] 检查可用的事件类型
         logDebug_ACU('[提示词模板] 可用的事件类型:', Object.keys(SillyTavern_API_ACU.eventTypes));
         
@@ -779,6 +791,7 @@ export   function mainInitialize_ACU() {
             // 宿主删除打开中的聊天时先切走、再发删除事件：此刻同步记下刚关掉的聊天
             noteChatSwitchForDeletionGuard_ACU();
             chatChangeEpoch_ACU += 1;
+            completionCompatibility?.clear();
             void handleChatChangedEvent_ACU(chatFileName);
           });
         }
@@ -1043,6 +1056,11 @@ export   function mainInitialize_ACU() {
             if (params?._qrf_processed_by_hook) return;
             // 租约在任何 await 之前捕获：等待期间的停止 / 切聊天也要算进来
             const sendLease = captureSendLease_ACU();
+            const completionTurn = !dryRun && !isQuietLikeGeneration_ACU(type, params) && params?.agentResume !== true
+              ? completionCompatibility?.begin(type, sendLease.isActive)
+              : undefined;
+            const completionModeChanged = completionTurn?.modeChanged;
+            const sendIsActive = () => sendLease.isActive() && !completionModeChanged?.();
             const shouldProcessSummaryVectorIndex = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun);
             // 决策召回「单独召回」占用剧情推进的发送前规划位（写回本轮输入、伪装、中止恢复同一套），
             // 此时剧情推进暂停、开关不动；「替换剧情推进的任务」时这里不接管，由剧情推进照常运行。
@@ -1057,6 +1075,7 @@ export   function mainInitialize_ACU() {
             }
             const plotScope_ACU = shouldProcessPlot ? capturePlotRuntimeScope_ACU() : null;
             const plotScopeStillCurrent_ACU = (): boolean => {
+              if (completionModeChanged?.()) return false;
               if (!plotScope_ACU) return true;
               const currentScope = capturePlotRuntimeScope_ACU();
               if (plotScope_ACU.reliable && currentScope.reliable) {
@@ -1074,6 +1093,7 @@ export   function mainInitialize_ACU() {
             if (shouldEnsureInitialSeed) {
               await ensureInitialSeedCheckpointBeforeGeneration_ACU('generation_after_commands_before_ai', { allowPendingFirstUserMessage: true });
             }
+            if (completionModeChanged?.()) return;
             if (!shouldProcessSummaryVectorIndex && !shouldProcessPlot) return;
             // [伪装发送·可选项] 默认关闭，用户在剧情页显式开启才生效。召回与剧情推进共用
             // 同一个伪装实例：召回开始即渲染伪装楼层并清空发送框，进入剧情推进只切换拦截提示；
@@ -1103,9 +1123,10 @@ export   function mainInitialize_ACU() {
                   disguise = beginPlotPendingDisguise_ACU(pendingTextInBox, { notice: SUMMARY_RECALL_PENDING_NOTICE_ACU });
                 }
                 const summaryVectorResult = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({
-                  userInput: lastUserText, source: 'generation_after_commands', isActive: sendLease.isActive,
+                  userInput: lastUserText, source: 'generation_after_commands', isActive: sendIsActive,
                 });
                 logDebug_ACU(`[交火模式纪要索引] GENERATION_AFTER_COMMANDS 发送前处理完成：success=${summaryVectorResult.success}, skipped=${summaryVectorResult.skipped === true}, reason=${summaryVectorResult.reason || 'none'}, keywords=${summaryVectorResult.keywordCount ?? 0}, injected=${summaryVectorResult.injectedCount ?? 0}`);
+                if (completionModeChanged?.()) return;
                 if (!sendLease.isActive()) {
                   stopSendAfterLostLease_ACU(sendLease);
                   return;
@@ -1119,6 +1140,7 @@ export   function mainInitialize_ACU() {
                   return;
                 }
               } catch (error) {
+                if (completionModeChanged?.()) return;
                 if (!sendLease.isActive()) {
                   stopSendAfterLostLease_ACU(sendLease);
                   return;
@@ -1150,7 +1172,7 @@ export   function mainInitialize_ACU() {
               lastMessage,
               lastMessageIndex,
               runPlanning_ACU,
-              plotScope_ACU ? { runtimeScope: plotScope_ACU } : undefined,
+              { runtimeScope: plotScope_ACU, isCurrent: sendIsActive, signal: completionTurn?.signal },
             );
 
             if (!plotScopeStillCurrent_ACU()) {
@@ -1229,7 +1251,7 @@ export   function mainInitialize_ACU() {
             const s2 = await orchestrateAfterCommandsStrategy2_ACU(
               String(textInBox || ''),
               runPlanning_ACU,
-              plotScope_ACU ? { runtimeScope: plotScope_ACU } : undefined,
+              { runtimeScope: plotScope_ACU, isCurrent: sendIsActive, signal: completionTurn?.signal },
             );
 
             if (!plotScopeStillCurrent_ACU()) {

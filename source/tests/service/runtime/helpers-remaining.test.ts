@@ -24,6 +24,7 @@ const {
   mockGetPlotFromHistory,
   mockGetWorldbookContentForPlot,
   mockGetAgentControlledWorldbookEntriesForFinalPrompt,
+  mockGetWorldbookSnapshot,
   mockIsWorldbookTakeoverActive,
   mockEnsureHydrated,
 } = vi.hoisted(() => {
@@ -50,6 +51,7 @@ const {
     mockGetPlotFromHistory: vi.fn(() => null),
     mockGetWorldbookContentForPlot: vi.fn(),
     mockGetAgentControlledWorldbookEntriesForFinalPrompt: vi.fn(),
+    mockGetWorldbookSnapshot: vi.fn(),
     mockIsWorldbookTakeoverActive: vi.fn(() => false),
     mockEnsureHydrated: vi.fn(async () => undefined),
   };
@@ -95,6 +97,7 @@ vi.mock('../../../src/service/runtime/plot-runtime', () => ({
 
 vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({
   isWorldbookTakeoverActive_ACU: mockIsWorldbookTakeoverActive,
+  getPlotAgentWorldbookSnapshot_ACU: mockGetWorldbookSnapshot,
   ensurePlotAgentWorldbookSnapshotHydrated_ACU: mockEnsureHydrated,
 }));
 
@@ -134,13 +137,40 @@ vi.mock('../../../src/service/runtime/helpers-data-merge', () => ({
   GREETING_LOCAL_BASE_STATE_MARKER_ACU: '__GREETING_LOCAL_BASE_STATE__',
 }));
 
-import { handleChatCompletionReady_ACU } from '../../../src/service/runtime/helpers-remaining';
+import { createPromptTemplateProcessor_ACU, handleChatCompletionReady_ACU, resolveBlockedTextCompletionWorldbookEntries_ACU } from '../../../src/service/runtime/helpers-remaining';
 import {
   getAgentWorldbookRuntimeRevision_ACU,
   resetAgentWorldbookRuntime_ACU,
   setAgentWorldbookNativeFallback_ACU,
   setLoadedAgentWorldbookControl_ACU,
 } from '../../../src/service/agent/agent-worldbook-runtime-state';
+
+describe('文本补全的正文处理', () => {
+  it('展开数据库变量并保留宿主已经生成的角色格式', () => {
+    mockReplaceDbSqlVariables.mockImplementationOnce(text => text.replace('{[db.name]}', '北城'));
+    const render = createPromptTemplateProcessor_ACU();
+    expect(render('### User\n{[db.name]}\n### Assistant\n')).toBe('### User\n北城\n### Assistant\n');
+  });
+
+  it('按接管快照和正文候选识别未放行条目，包含上一轮被设为常驻的条目', async () => {
+    resetAgentWorldbookRuntime_ACU();
+    mockIsWorldbookTakeoverActive.mockReturnValueOnce(true);
+    mockGetWorldbookSnapshot.mockReturnValueOnce({ books: { 城市: [{ uid: 1 }, { uid: 2 }, { uid: 3, takeoverStatus: 'pending' }] } });
+    mockGetAgentControlledWorldbookEntriesForFinalPrompt.mockResolvedValueOnce([{ bookName: '人物', uid: 1 }]);
+    const blocked = await resolveBlockedTextCompletionWorldbookEntries_ACU([{ bookName: '城市', uid: 2 }]);
+    expect(blocked).toEqual(new Set(['城市\u00001', '人物\u00001']));
+  });
+
+  it('原生世界书回退时不对实际命中的条目施加接管过滤', async () => {
+    resetAgentWorldbookRuntime_ACU();
+    setAgentWorldbookNativeFallback_ACU(true);
+    try {
+      expect(await resolveBlockedTextCompletionWorldbookEntries_ACU([])).toEqual(new Set());
+    } finally {
+      resetAgentWorldbookRuntime_ACU();
+    }
+  });
+});
 
 beforeEach(() => {
   vi.clearAllMocks();

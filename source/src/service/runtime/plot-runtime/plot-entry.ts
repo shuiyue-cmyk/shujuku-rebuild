@@ -75,6 +75,8 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
 
     let originalUserInputForAbort_ACU = userMessage || '';
     let plotAbortController_ACU: AbortController | null = null;
+    const sendSignal: AbortSignal | undefined = options.signal;
+    const abortPlotForStoppedSend = () => plotAbortController_ACU?.abort();
     try {
       planningGuard_ACU.inProgress = true;
 
@@ -89,6 +91,8 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
       }
 
       plotAbortController_ACU = new AbortController();
+      if (sendSignal?.aborted) plotAbortController_ACU.abort();
+      else sendSignal?.addEventListener('abort', abortPlotForStoppedSend, { once: true });
       _set_abortController_ACU(plotAbortController_ACU);
       trackAbortController_ACU(plotAbortController_ACU, 'plot');
 
@@ -97,7 +101,9 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
         hasExistingUserMessage,
         runtimeScope: initialScope,
         reportWarning: options.reportWarning,
+        isCurrent: options.isCurrent,
       }) as PlotRuntimeResult_ACU;
+      if (sendSignal?.aborted) return { success: false, skipped: true, reason: 'send_cancelled' };
 
       const currentScope = capturePlotRuntimeScope_ACU();
       const scopeStillCurrent = initialScope.reliable
@@ -105,7 +111,7 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
         : initialScope.chatId === currentScope.chatId
           && initialScope.characterId === currentScope.characterId
           && initialScope.isolationKey === currentScope.isolationKey;
-      if (!scopeStillCurrent) {
+      if (!scopeStillCurrent || options.isCurrent?.() === false) {
         logDebug_ACU('[剧情推进] 规划作用域已变化，放弃本轮结果写回。', {
           initialScope: summarizePlotRuntimeScope_ACU(initialScope),
           currentScope: summarizePlotRuntimeScope_ACU(currentScope),
@@ -180,6 +186,7 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
         hasPartialFailure: runtimeResult.failedResults.length > 0,
       };
     } catch (error) {
+      if (sendSignal?.aborted) return { success: false, skipped: true, reason: 'send_cancelled' };
       if (isTaskAbortedError_ACU(error)) {
           return { success: false, aborted: true, manual: true, restoreText: originalUserInputForAbort_ACU };
       }
@@ -208,6 +215,7 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
         errorMessage: '剧情规划大师在处理时发生错误。',
       };
     } finally {
+        sendSignal?.removeEventListener('abort', abortPlotForStoppedSend);
         if (plotAbortController_ACU) {
           untrackAbortController_ACU(plotAbortController_ACU);
         }

@@ -24,6 +24,7 @@ export interface IToastrAPI_ACU {
  * 因此用独立 interface + 交叉类型的方式扩展 SillyTavern 的类型。
  */
 export interface SillyTavernACUExtensions {
+    readonly mainApi?: string;
     /** SillyTavern 的 Chat 数组（大写 C，某些版本的 API 使用） */
     readonly Chat?: SillyTavern.ChatMessage[];
     /**
