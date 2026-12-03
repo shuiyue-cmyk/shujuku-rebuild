@@ -143,8 +143,9 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
             ...runtimeOptions,
             originalUserInput: messageToProcess,
             hasExistingUserMessage: true,
+            existingPlotTarget: lastMessage,
         });
-        if (runtimeOptions.isCurrent?.() === false) {
+        if (runtimeOptions.isCurrent?.() === false && !(typeof finalMessage === 'object' && finalMessage?.aborted)) {
             clearPlotMessageProcessed_ACU(lastMessage);
             clearPlotPendingHash_ACU(lastMessage);
             return { action: 'skipped' };

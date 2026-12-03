@@ -4,7 +4,11 @@ import { sha256HexSync_ACU } from '../../shared/sha256-sync';
 import { buildDefaultContinuationSettings_ACU } from './defaults';
 import { FirstFloorContinuationStore_ACU } from './continuation-store';
 import { cursorFromCompletedTurns_ACU, getStableMessageIdentity_ACU, reconcileTaskCursorFromChat_ACU } from './stage-cursor';
-import { resolveHostRetryMode_ACU } from './host-retry-mode';
+import { hostBoundaryFingerprint_ACU, isHostSendBoundaryIntact_ACU, resolveHostRetryMode_ACU } from './host-retry-mode';
+import { validateLoopTags_ACU } from '../loop/loop-evaluator';
+import { countTextTokens_ACU } from '../ai/token-counter';
+
+export const INTERRUPTED_HOST_TURN_UNCERTAIN_ACU = '重启前的正文无法安全归属当前轮。请核对聊天记录，再选择是否重新规划这一轮。';
 import { acceptPlannedStageRevision_ACU, ContinuationOutlinePlanner_ACU, createPlannedStageRevision_ACU, freezePlannedStageRevision_ACU, type ContinuationOutlinePlanningResult_ACU } from './outline-planner';
 import { listStageOutlineTurns_ACU, resolveContinuationTurnRange_ACU, resolveStageOutlinePacingContext_ACU, validateReplannedStageOutline_ACU, validateStageOutlinePacing_ACU } from './outline-schema';
 import { CONTINUATION_RECOVERABLE_STOP_REASONS_ACU, ContinuationValidationError_ACU, createContinuationError_ACU, type ContinuationEnvelope_ACU, type ContinuationError_ACU, type ContinuationHostGenerationCapture_ACU, type ContinuationPendingEvaluationSettings_ACU, type ContinuationReplanConstraints_ACU, type ContinuationRevisionReason_ACU, type ContinuationSettings_ACU, type ContinuationStage_ACU, type ContinuationTask_ACU, type ContinuationWriteGuard_ACU, type StageOutline_ACU, type StageRevision_ACU, type TurnAttemptIdentity_ACU } from './model';
@@ -557,14 +561,35 @@ export class ContinuationOrchestrator_ACU {
     });
   }
 
-  async continueTask(): Promise<ContinuationHostTurnActionResult_ACU> {
+  async continueTask(options: { replanInterruptedAttemptId?: string } = {}): Promise<ContinuationHostTurnActionResult_ACU> {
     return this.withLease_ACU(async (chatIdentity, lease) => {
+      const persisted = this.dependencies.store.readPersisted();
+      const waiting = persisted?.activeTask?.pendingHostTurn;
+      const capture = waiting?.status === 'awaiting_generation' && !this.dependencies.hasLiveHostClaim?.(chatIdentity)
+        ? waiting.capture : null;
+      let recoveredReply: { index: number; fingerprint: string } | undefined;
+      if (capture?.boundaryFingerprint && persisted) {
+        const chat = getChatArray_ACU();
+        if (resolveHostRetryMode_ACU(chat, capture) === 'regenerate'
+            && hostBoundaryFingerprint_ACU(chat.slice(0, capture.instructionIndex)) === capture.boundaryFingerprint) {
+          const message = chat[chat.length - 1];
+          const index = chat.length - 1;
+          const fingerprint = getStableMessageIdentity_ACU(message).messageFingerprint;
+          const body = String(message?.mes ?? '');
+          const minTokens = persisted.settings.minGenerationTokens ?? 0;
+          if (body.trim() && validateLoopTags_ACU(body, persisted.settings.loopTags)
+              && (minTokens <= 0 || await countTextTokens_ACU(body) >= minTokens)) {
+            recoveredReply = { index, fingerprint };
+          }
+        }
+      }
+      this.assertLeaseCurrent_ACU(chatIdentity, lease, 'generation_evaluate');
       let started: ContinuationEnvelope_ACU | null = null;
       await this.dependencies.store.updatePersistedAtomically(current => {
         const envelope = this.requireEnvelope_ACU(current);
         const chat = getChatArray_ACU();
         const chatLength = Array.isArray(chat) ? chat.length : 0;
-        const task = reconcileTaskCursorFromChat_ACU(this.requireTask_ACU(envelope), chatLength, Array.isArray(chat) ? chat : undefined);
+        let task = reconcileTaskCursorFromChat_ACU(this.requireTask_ACU(envelope), chatLength, Array.isArray(chat) ? chat : undefined);
         // 等待宿主结果时只有"桥内存里仍有本次生成的活认领"才是真在飞；
         // 重载或事件丢失后的滞留等待轮无法再被归属，丢弃后从当前进度重新继续。
         const staleAwaitingTurn = task.pendingHostTurn?.status === 'awaiting_generation';
@@ -580,9 +605,38 @@ export class ContinuationOrchestrator_ACU {
           fail_ACU('CONTINUATION_TASK_STATE_INVALID', '已停止的任务不可继续');
         }
         const pending = task.pendingHostTurn;
+        if (staleAwaitingTurn && pending && pending.capture.boundaryFingerprint) {
+          const oldCapture = pending.capture;
+          const matchesPrefix = hostBoundaryFingerprint_ACU(chat.slice(0, oldCapture.instructionIndex)) === oldCapture.boundaryFingerprint;
+          const mode = matchesPrefix ? resolveHostRetryMode_ACU(chat, oldCapture) : null;
+          if (mode === 'regenerate' && recoveredReply && waiting?.identity.attemptId === pending.identity.attemptId
+              && recoveredReply.index === chat.length - 1
+              && getStableMessageIdentity_ACU(chat[recoveredReply.index]).messageFingerprint === recoveredReply.fingerprint
+              && identityMatchesCurrentTurn_ACU(task, pending.identity)) {
+            const recovered = this.completeHostTurnEnvelope_ACU(envelope, task, recoveredReply.index);
+            task = recovered.activeTask!;
+            if (task.stopReason !== null) {
+              started = recovered;
+              return recovered;
+            }
+          } else if (mode && identityMatchesCurrentTurn_ACU(task, pending.identity)) {
+            const now = this.dependencies.now();
+            if (task.deadlineAt === null || now < task.deadlineAt) {
+              started = { ...envelope, activeTask: { ...task, status: 'running', stopReason: null, lastError: null,
+                pendingHostTurn: { ...pending, status: 'retry_ready' }, updatedAt: now } };
+              return started;
+            }
+          } else if (!isHostSendBoundaryIntact_ACU(chat, oldCapture)
+              && options.replanInterruptedAttemptId !== pending.identity.attemptId) {
+            started = { ...envelope, activeTask: { ...task, status: 'paused', stopReason: 'state_invalid',
+              lastError: createContinuationError_ACU('CONTINUATION_TASK_STATE_INVALID', 'generation_evaluate', INTERRUPTED_HOST_TURN_UNCERTAIN_ACU, false),
+              updatedAt: this.dependencies.now() } };
+            return started;
+          }
+        }
         // 重试轮只在楼层仍是发送时的形状时才提升为宿主重发：用户删掉了指令楼或上一轮正文后，
         // regenerate 会落错位置甚至误删正文，此时丢弃等待轮、回到 Agent 按现存楼层重新规划。
-        const retryFloorsIntact = !!pending && resolveHostRetryMode_ACU(getChatArray_ACU(), pending.capture) !== null;
+        const retryFloorsIntact = !!task.pendingHostTurn && !!pending && resolveHostRetryMode_ACU(chat, pending.capture) !== null;
         const promoteHostRetry = retryFloorsIntact && (pending.status === 'retry_ready'
           || (pending.status === 'exhausted' && task.stopReason === 'generation_retry_exhausted'));
         // 归属失败/输入不可用留下的 exhausted 仍清掉：那些场景不能安全 regenerate。
@@ -915,36 +969,7 @@ export class ContinuationOrchestrator_ACU {
         if (task.status !== 'running' || task.pendingHostTurn?.status !== 'awaiting_generation' || !identityMatchesCurrentTurn_ACU(task, identity)) {
           throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'generation_evaluate', '正文结果已不属于当前轮次', false));
         }
-        const now = this.dependencies.now();
-        const stage = getActiveStage_ACU(task);
-        const isLastTurn = stage.completedTurns + 1 === getActiveRevision_ACU(stage).outline.totalTurns;
-        const chat = getChatArray_ACU();
-        const message = typeof messageIndex === 'number' ? chat[messageIndex] : undefined;
-        const messageIdentity = message && typeof message === 'object' && !Array.isArray(message)
-          ? getStableMessageIdentity_ACU(message)
-          : undefined;
-        const progressed = advanceConfirmedTurn_ACU(task, now, this.timeline_ACU.bind(this), messageIndex, messageIdentity);
-        const completedTurn: ContinuationTask_ACU = {
-          ...progressed,
-          pendingHostTurn: null,
-          lastError: null,
-          stopReason: null,
-        };
-        if (!isLastTurn) {
-          // 轮边界统一落 paused：自动续写从这个可判定状态出发，页面重载后也能手动恢复。
-          advanced = { ...envelope, activeTask: { ...completedTurn, status: 'paused', updatedAt: now } };
-          return advanced;
-        }
-        if (task.deadlineAt !== null && now >= task.deadlineAt) {
-          advanced = this.stopEnvelope_ACU({ ...envelope, activeTask: completedTurn }, 'duration_reached', now);
-          return advanced;
-        }
-        if (automaticStagesInWindow_ACU(task) >= envelope.settings.maxAutomaticStages) {
-          advanced = this.stopEnvelope_ACU({ ...envelope, activeTask: completedTurn }, 'stage_limit_reached', now);
-          return advanced;
-        }
-        // 下一阶段的大纲由主 Agent 在下一次继续时派工大纲子代理创建，这里只落到可继续的暂停态。
-        advanced = { ...envelope, activeTask: { ...completedTurn, status: 'paused', updatedAt: now } };
+        advanced = this.completeHostTurnEnvelope_ACU(envelope, task, messageIndex);
         return advanced;
       }, { chatIdentity });
       this.assertLeaseCurrent_ACU(chatIdentity, lease, 'generation_evaluate');
@@ -952,6 +977,25 @@ export class ContinuationOrchestrator_ACU {
       else this.scheduleDeadline_ACU(chatIdentity, advanced!.activeTask!.taskId, advanced!.activeTask!.deadlineAt);
       return taskResult_ACU(advanced!);
     });
+  }
+
+  private completeHostTurnEnvelope_ACU(envelope: ContinuationEnvelope_ACU, task: ContinuationTask_ACU, messageIndex?: number): ContinuationEnvelope_ACU {
+    const now = this.dependencies.now();
+    const stage = getActiveStage_ACU(task);
+    const isLastTurn = stage.completedTurns + 1 === getActiveRevision_ACU(stage).outline.totalTurns;
+    const message = typeof messageIndex === 'number' ? getChatArray_ACU()[messageIndex] : undefined;
+    const messageIdentity = message ? getStableMessageIdentity_ACU(message) : undefined;
+    const progressed = advanceConfirmedTurn_ACU(task, now, this.timeline_ACU.bind(this), messageIndex, messageIdentity);
+    const completed: ContinuationEnvelope_ACU = { ...envelope, activeTask: {
+      ...progressed, pendingHostTurn: null, stopReason: null, lastError: null, status: 'paused', updatedAt: now,
+    } };
+    if (isLastTurn && task.deadlineAt !== null && now >= task.deadlineAt) {
+      return this.stopEnvelope_ACU(completed, 'duration_reached', now);
+    }
+    if (isLastTurn && automaticStagesInWindow_ACU(task) >= envelope.settings.maxAutomaticStages) {
+      return this.stopEnvelope_ACU(completed, 'stage_limit_reached', now);
+    }
+    return completed;
   }
 
   async stopTask(): Promise<ContinuationOrchestratorResult_ACU> {
@@ -1065,7 +1109,7 @@ export class ContinuationOrchestrator_ACU {
           return currentEnvelope;
         }
         const now = this.dependencies.now();
-        const staleAwaitingTurn = task.pendingHostTurn?.status === 'awaiting_generation';
+        const legacyAwaitingTurn = task.pendingHostTurn?.status === 'awaiting_generation' && !task.pendingHostTurn.capture.boundaryFingerprint;
         envelope = {
           ...currentEnvelope,
           activeTask: {
@@ -1077,7 +1121,7 @@ export class ContinuationOrchestrator_ACU {
             stageBudgetBaseCount: task.runStageCount,
             stopReason: null,
             lastError: null,
-            ...(staleAwaitingTurn ? { pendingHostTurn: null } : {}),
+            ...(legacyAwaitingTurn ? { pendingHostTurn: null } : {}),
           },
         };
         return envelope;

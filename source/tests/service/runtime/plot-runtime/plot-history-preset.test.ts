@@ -570,6 +570,23 @@ describe('savePlotToLatestMessage_ACU', () => {
     expect(mockTempPlotToSaveRef.value).toBeNull();
   });
 
+  it('普通发送只认领本轮新增楼层，即使历史里有相同指令', async () => {
+    const prior = { is_user: true, mes: '继续' };
+    const tail = { is_user: false, mes: '上一轮' };
+    const chat = [prior, tail];
+    mockGetChatArray.mockReturnValue(chat);
+    mockTempPlotToSaveRef.value = {
+      content: '本轮结果', userInputHash: 'hash_继续', finalMessageHash: 'hash_本轮提示',
+      roundId: 'current-round', chatId: 'test-chat', plotHistoryBoundary: { length: chat.length, tail },
+    };
+    expect(await flushPlotPendingSave_ACU()).toMatchObject({ status: 'deferred' });
+    const current = { is_user: true, mes: '继续' };
+    chat.push(current);
+    expect(await flushPlotPendingSave_ACU()).toEqual({ status: 'committed', targetIndex: 2 });
+    expect(prior).not.toHaveProperty('qrf_plot');
+    expect(current).toMatchObject({ qrf_plot: '本轮结果' });
+  });
+
   it('策略2：finalMessageHash 不匹配时回退用户原文哈希认领（hook 未改写 mes）', async () => {
     mockPlanningGuard.inProgress = false;
     mockPlanningGuard.ignoreNextGenerationEndedCount = 0;

@@ -111,6 +111,7 @@ import {
   ensurePlotAgentWorldbookSnapshotHydrated_ACU,
   getPlotAgentWorldbookSnapshot_ACU,
   recoverAgentWorldbookAfterFailure_ACU,
+  reconcileInterruptedGreenlightWrites_ACU,
   resolvePreTakeoverWorldbookSnapshot_ACU,
   refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU,
   releaseFinalGenerationGreenlightsForChatSwitch_ACU,
@@ -2081,6 +2082,41 @@ describe('Agent 世界书失败隔离（1.3.6）', () => {
     expect(mockSetLorebookEntries).not.toHaveBeenCalled();
     expect(mockEntriesByBook.get('角色A世界书')![0].enabled).toBe(false);
     expect(mockWriteAgentWorldbookState).not.toHaveBeenCalled();
+  });
+
+  it.each(['取消', '重开'])('跨书放行写完第一本后%s会撤销未完成的临时放行', async interruption => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    try {
+      mockResolveBookNames.mockResolvedValue(['角色A世界书', '角色B世界书']);
+      mockEntriesByBook.get('角色A世界书')![0].type = 'selective';
+      mockEntriesByBook.set('角色B世界书', [{ uid: 2, enabled: true, type: 'selective', keys: ['B'], comment: skillCommentB_ACU }]);
+      await takeoverWorldbookGreenlights_ACU();
+      const apply = mockSetLorebookEntries.getMockImplementation()!;
+      let stopped = false;
+      mockSetLorebookEntries.mockImplementationOnce(async (bookName, patches) => {
+        await apply(bookName, patches);
+        stopped = true;
+        if (interruption === '重开') throw new Error('lost after write');
+      });
+      await expect(writeFinalGenerationGreenlights_ACU(
+        [{ bookName: '角色A世界书', uid: 1 }, { bookName: '角色B世界书', uid: 2 }],
+        { assertCurrent: () => { if (stopped && interruption === '取消') throw new Error('stopped'); } },
+      )).rejects.toThrow();
+      if (interruption === '重开') {
+        expect(stored.size).toBe(1);
+        await reconcileInterruptedGreenlightWrites_ACU();
+      }
+      expect(mockEntriesByBook.get('角色A世界书')![0]).toMatchObject({ enabled: false, type: 'selective' });
+      expect(mockEntriesByBook.get('角色B世界书')![0]).toMatchObject({ enabled: false, type: 'selective' });
+      expect(stored.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('跨书选择部分写入失败后按持久快照恢复全部原状态', async () => {

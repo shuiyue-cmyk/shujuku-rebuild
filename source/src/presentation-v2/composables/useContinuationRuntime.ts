@@ -2,11 +2,12 @@ import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
 import { isAgentSessionRunning_ACU, logAgentSession_ACU } from '../../service/continuation/agent/agent-session-log';
 import { buildInitialContinuationSettings_ACU, getContinuationRuntime_ACU } from '../../service/continuation/continuation-runtime';
 import { CONTINUATION_AGENT_PROMPT_KEYS_ACU, CONTINUATION_RECOVERABLE_STOP_REASONS_ACU, ContinuationValidationError_ACU, type ContinuationEnvelope_ACU, type ContinuationPromptSegment_ACU, type ContinuationSettings_ACU, type ContinuationTask_ACU, type StageOutline_ACU } from '../../service/continuation/model';
-import type { ContinuationOrchestratorResult_ACU } from '../../service/continuation/continuation-orchestrator';
+import { INTERRUPTED_HOST_TURN_UNCERTAIN_ACU, type ContinuationOrchestratorResult_ACU } from '../../service/continuation/continuation-orchestrator';
 import type { ContinuationPreparedTurnInstruction_ACU } from '../../service/continuation/stage-execution-engine';
 import { restoreContinuationPromptDefault_ACU, validateContinuationPromptSegments_ACU, type ContinuationPromptKind_ACU } from '../../service/continuation/prompt-template';
 import { CONTINUATION_MAX_CONSECUTIVE_PRESSURE_TURNS_MAX_ACU } from '../../service/continuation/defaults';
 import { buildDefaultContinuationAgentPrompts_ACU } from '../../service/continuation/agent/agent-defaults';
+import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import { currentChatFileIdentifier_ACU } from '../../service/runtime/state-manager';
 
@@ -316,7 +317,19 @@ export function useContinuationRuntime() {
     }
   }
 
-  function continueTask(): Promise<boolean> {
+  async function continueTask(): Promise<boolean> {
+    const current = task.value;
+    const interrupted = current?.pendingHostTurn;
+    if (current?.lastError?.message === INTERRUPTED_HOST_TURN_UNCERTAIN_ACU && interrupted?.status === 'awaiting_generation') {
+      const confirmed = await useDialogStore().confirm({
+        title: '重新规划中断的续写',
+        message: '请先核对聊天记录。确认后，将保留现有正文，从当前进度重新规划这一轮。',
+        confirmLabel: '重新规划本轮',
+        cancelLabel: '返回检查',
+      });
+      if (!confirmed) return false;
+      return run_ACU(() => runtime.orchestrator.continueTask({ replanInterruptedAttemptId: interrupted.identity.attemptId }));
+    }
     return run_ACU(() => runtime.orchestrator.continueTask());
   }
 

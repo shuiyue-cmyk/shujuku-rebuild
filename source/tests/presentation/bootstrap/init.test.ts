@@ -84,6 +84,7 @@ vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({ ensureInitialSeedCheckpoint_ACU: (...args: any[]) => m.ensureSeedCheckpoint(...args), handleChatCompletionReady_ACU: vi.fn(), loadPresetAndCleanCharacterData_ACU: m.loadPreset }));
 vi.mock('../../../src/service/table/runtime-only-pending-flush', () => ({ flushRuntimeOnlyPendingChanges_ACU: (...args: any[]) => m.runtimeOnlyFlush(...args) }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({
+  abortController_ACU: null,
   onTableFillRunEnded_ACU: vi.fn(() => () => undefined),
   chatMutationDebounceTimer_ACU: null, _set_chatMutationDebounceTimer_ACU: m.setChatMutationTimer, generationGate_ACU: m.gate,
   markChatChangedForEndedGate_ACU: m.markChatChangedForEndedGate,
@@ -115,7 +116,7 @@ vi.mock('../../../src/service/continuation/host-generation-bridge-registry', () 
   resetContinuationHostGenerationBridgeForTests_ACU: vi.fn(),
 }));
 vi.mock('../../../src/service/continuation/internal-ai-events', () => ({ bindContinuationInternalAiGenerationStarted_ACU: vi.fn(), consumeContinuationInternalAiGenerationEnded_ACU: vi.fn(() => null) }));
-vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({ resetPlotAgentWorldbookSessionSnapshot_ACU: m.resetTakeover }));
+vi.mock('../../../src/service/agent/agent-worldbook-takeover', () => ({ reconcileInterruptedGreenlightWrites_ACU: vi.fn(async () => {}), resetPlotAgentWorldbookSessionSnapshot_ACU: m.resetTakeover }));
 vi.mock('../../../src/service/agent/agent-worldbook-config-meta', () => ({ loadAgentWorldbookRuntimeControl_ACU: m.loadAgentControl }));
 vi.mock('../../../src/service/table/table-storage-strategy', () => ({ reloadStorageProvider: vi.fn(), disposeStorageProvider: m.dispose }));
 vi.mock('../../../src/service/table/storage-mode', () => ({ isSqliteMode: vi.fn(() => false) }));

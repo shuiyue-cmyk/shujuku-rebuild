@@ -51,6 +51,7 @@ import {
   _set_isProcessing_Plot_ACU,
   _set_lastTotalAiMessages_ACU,
   _set_wasStoppedByUser_ACU,
+  abortController_ACU as activePlotRequest_ACU,
   abortOnChatMutation_ACU,
   clearAutoFillDebounce_ACU
 } from '../../service/runtime/state-manager';
@@ -63,6 +64,7 @@ import {
   resetScriptStateForNewChat_ACU
 } from '../../service/worldbook/injection-engine';
 import {
+  reconcileInterruptedGreenlightWrites_ACU,
   resetPlotAgentWorldbookSessionSnapshot_ACU
 } from '../../service/agent/agent-worldbook-takeover';
 import { loadAgentWorldbookRuntimeControl_ACU } from '../../service/agent/agent-worldbook-config-meta';
@@ -95,7 +97,8 @@ import {
 } from '../../service/worldbook/pipeline';
 import {
   emitMessageUpdated_ACU,
-  installChatSavePageHideFlush_ACU
+  installChatSavePageHideFlush_ACU,
+  registerPostChatSaveListener_ACU,
 } from '../../data/gateways/chat-gateway';
 import { scanAiFloorSignature_ACU, toAiFloorSignatureEx_ACU } from '../../service/table/auto-fill-echo-guard';
 import { abortTableFillRequestsWithStaleTarget_ACU } from '../../service/table/table-fill-target-watch';
@@ -134,6 +137,8 @@ import {
   PLOT_PENDING_NOTICE_ACU,
   SUMMARY_RECALL_PENDING_NOTICE_ACU,
   type PlotPendingDisguiseHandle_ACU,
+  restorePlotDraft_ACU,
+  settlePlotDraft_ACU,
 } from '../components/plot-pending-disguise';
 import {
   processSummaryVectorIndexBeforeGenerationWithUI_ACU,
@@ -579,7 +584,8 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
       return;
     }
     // Agent 世界书功能开关：只读开关、不扫描候选；失败只关本会话 Agent，剧情推进开跑前会再补读。
-    void loadAgentWorldbookRuntimeControl_ACU(agentRuntimeRevision_ACU);
+    restorePlotDraft_ACU();
+    reloadAgentWorldbookControl_ACU(agentRuntimeRevision_ACU);
 
     // [新增] 切换角色卡（聊天）时，强制从新聊天记录的本地数据读取最新的表格并刷新UI
     logDebug_ACU('ACU: Chat changed, forcing reload of table data from new chat history.');
@@ -601,6 +607,12 @@ let mainInitializeDone_ACU = false;
 
 // 发送租约用的两个计数：宿主「停止生成」次数与聊天切换次数。宿主切聊天时 chat 数组可能原地复用，
 // 不能只靠数组身份判断「还是不是这次发送」。
+function reloadAgentWorldbookControl_ACU(revision: number): void {
+  void reconcileInterruptedGreenlightWrites_ACU()
+    .catch(error => logWarn_ACU('[Agent世界书] 未能完成上一次世界书放行的恢复。', error))
+    .then(() => loadAgentWorldbookRuntimeControl_ACU(revision));
+}
+
 let hostGenerationStopSeq_ACU = 0;
 let chatChangeEpoch_ACU = 0;
 
@@ -679,7 +691,8 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
   const abortedMidRun = (stage: string, epoch?: number) => shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, epoch, `initWithChatId ${stage}`);
   await loadPresetAndCleanCharacterData_ACU();
   if (abortedMidRun('预设加载后')) return;
-  void loadAgentWorldbookRuntimeControl_ACU(agentRuntimeRevision_ACU);
+  restorePlotDraft_ACU();
+  reloadAgentWorldbookControl_ACU(agentRuntimeRevision_ACU);
   
   // 再次强制刷新数据和UI，确保初始加载时表格显示正确
   await loadAllChatMessages_ACU();
@@ -739,6 +752,7 @@ export   function mainInitialize_ACU() {
       installMaterialCheckpointScheduler_ACU();
       // 大聊天存盘合并：填表运行中暂缓的全量存盘，页面转入后台（手机）/ 关闭时立即补存。
       installChatSavePageHideFlush_ACU();
+      registerPostChatSaveListener_ACU(persisted => { if (persisted) settlePlotDraft_ACU(); });
       // Register the bridge before generation events are subscribed. Runtime
       // migration remains page-owned so no chat persistence is touched at startup.
       getContinuationRuntime_ACU();
@@ -919,6 +933,7 @@ export   function mainInitialize_ACU() {
               const stoppedBackground = !!discarded
                 && (discarded.dryRun || isQuietLikeGeneration_ACU(discarded.type, discarded.params));
               if (!stoppedBackground) {
+                if (!selfInitiated) activePlotRequest_ACU?.abort();
                 foregroundTurnStopped_ACU = true;
                 regenerateAwaitingDeletion_ACU = false;
                 cancelPendingAutoTasks_ACU('generation_stopped');
@@ -1100,6 +1115,7 @@ export   function mainInitialize_ACU() {
             // 本 try 的任何 return/throw 都经 finally 把文本交还发送框，宿主随后按原生流程入楼并生成。
             const chatAtStart = SillyTavern_API_ACU.chat;
             const lastAtStart = chatAtStart?.length ? (chatAtStart as any)[chatAtStart.length - 1] : null;
+            const plotHistoryBoundary = { length: chatAtStart?.length ?? 0, tail: lastAtStart };
             const pendingTextInBox = String(getSendTextareaValue_ACU() || '');
             const pendingDisguiseEnabled = settings_ACU?.plotSettings?.pendingDisguiseEnabled === true;
             let disguise: PlotPendingDisguiseHandle_ACU | null = null;
@@ -1194,7 +1210,7 @@ export   function mainInitialize_ACU() {
                     try {
                       const chatNow = SillyTavern_API_ACU.chat;
                       const lastNow = chatNow?.length ? chatNow[chatNow.length - 1] : null;
-                      if (lastNow && lastNow.is_user && String(lastNow.mes || '') === String(s1.originalMessage || '')) {
+                      if (lastNow === lastMessage && lastNow?.is_user && String(lastNow.mes || '') === String(s1.originalMessage || '')) {
                         if (typeof SillyTavern_API_ACU.deleteLastMessage === 'function') await SillyTavern_API_ACU.deleteLastMessage();
                         else if ((window as any).SillyTavern?.deleteLastMessage) await (window as any).SillyTavern.deleteLastMessage();
                       }
@@ -1251,7 +1267,8 @@ export   function mainInitialize_ACU() {
             const s2 = await orchestrateAfterCommandsStrategy2_ACU(
               String(textInBox || ''),
               runPlanning_ACU,
-              { runtimeScope: plotScope_ACU, isCurrent: sendIsActive, signal: completionTurn?.signal },
+              { runtimeScope: plotScope_ACU, isCurrent: sendIsActive, signal: completionTurn?.signal,
+                plotHistoryBoundary },
             );
 
             if (!plotScopeStillCurrent_ACU()) {

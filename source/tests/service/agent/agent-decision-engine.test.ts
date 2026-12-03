@@ -1090,6 +1090,18 @@ describe('runAgentDecisionForPlot_ACU', () => {
     expect(result).toMatchObject({ active: false, fallbackReason: 'task_dependency_stage_conflict' });
   });
 
+  it('决策已经取消时不发任何模型请求', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runAgentDecisionForPlot_ACU({
+      plotSettings: { agentWorldbookControl: { enabled: true, mode: 'agent' } },
+      userMessage: '继续', sharedContext: {}, enabledTasks: [],
+      signal: controller.signal,
+    });
+    expect(result).toMatchObject({ active: false, fallbackReason: 'agent_decision_aborted' });
+    expect(mockCallAIWithPreset).not.toHaveBeenCalled();
+  });
+
   it('AbortError 立即终止且不被不可重试跳出降级为普通请求失败', async () => {
     const aborted = Object.assign(new Error('请求已取消'), { name: 'AbortError' });
     mockCallAIWithPreset.mockRejectedValue(aborted);
@@ -1099,10 +1111,10 @@ describe('runAgentDecisionForPlot_ACU', () => {
       userMessage: '继续',
       sharedContext: {},
       enabledTasks: [{ id: 'task id', name: '默认任务', description: '需要判断', enabled: true, promptGroup: { messages: [] } }],
-      signal: { aborted: true } as AbortSignal,
+      signal: new AbortController().signal,
     });
 
-    // 用户已停止：只发一次，且回退原因保留 aborted 语义（不是 agent_request_error）
+    // 请求已在飞时中止，不再重试，保留中止原因。
     expect(mockCallAIWithPreset).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ active: false, fallbackReason: 'agent_decision_shard_1_aborted' });
   });

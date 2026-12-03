@@ -102,6 +102,8 @@ function isTaskAbortedError_ACU(error: unknown): boolean {
         runtimeScope: initialScope,
         reportWarning: options.reportWarning,
         isCurrent: options.isCurrent,
+        existingPlotTarget: options.existingPlotTarget,
+        plotHistoryBoundary: options.plotHistoryBoundary,
       }) as PlotRuntimeResult_ACU;
       if (sendSignal?.aborted) return { success: false, skipped: true, reason: 'send_cancelled' };
 

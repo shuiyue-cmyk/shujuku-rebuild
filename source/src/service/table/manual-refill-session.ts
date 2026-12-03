@@ -1,8 +1,16 @@
+import type { IsolationTagData_ACU } from '../../data/models/chat-message-data';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { getUserName_ACU } from '../../data/gateways/host-state-gateway';
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
 export const MANUAL_REFILL_CHAT_FINGERPRINT_PREFIX_ACU = 'v2:';
+
+export interface ManualRefillRecoveryEntry_ACU {
+    index: number;
+    fingerprint: string;
+    before: Omit<IsolationTagData_ACU, 'manualRefillSessionV1'> | null;
+    afterFingerprint: string;
+}
 
 export interface ManualRefillSession_ACU {
     version: 1;
@@ -17,6 +25,7 @@ export interface ManualRefillSession_ACU {
     extraHint?: string;
     templateFingerprint: string;
     dataFingerprint?: string;
+    recovery?: ManualRefillRecoveryEntry_ACU[];
     completedThroughBySheet: Record<string, number>;
     boundarySaved?: boolean;
     complete?: boolean;
@@ -77,5 +86,6 @@ export function advanceManualRefillSession_ACU(
     for (const key of bucket.sheetKeys) {
         completedThroughBySheet[key] = Math.max(completedThroughBySheet[key] ?? -1, bucket.saveTargetIndex);
     }
-    return { ...session, completedThroughBySheet, updatedAt: Math.max(Date.now(), session.updatedAt + 1) };
+    const { recovery: _recovery, ...progress } = session;
+    return { ...progress, completedThroughBySheet, updatedAt: Math.max(Date.now(), session.updatedAt + 1) };
 }

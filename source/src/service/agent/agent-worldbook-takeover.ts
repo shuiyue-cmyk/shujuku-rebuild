@@ -1099,6 +1099,7 @@ export async function recoverAgentWorldbookAfterFailure_ACU(error: unknown, opti
       const result = await restoreSnapshotEntries_ACU(snapshot, { assertCurrent: assertRecoveryCurrent, required: true });
       assertRecoveryCurrent();
       incomplete = result.skipped > 0 || result.failed > 0;
+      if (!incomplete) globalThis.localStorage?.removeItem(GREENLIGHT_RECOVERY_KEY_ACU);
       setPlotAgentWorldbookSnapshot_ACU(snapshot);
     });
   } catch (recoveryError) {
@@ -1124,6 +1125,58 @@ export async function recoverAgentWorldbookAfterFailure_ACU(error: unknown, opti
   }
 }
 
+const GREENLIGHT_RECOVERY_KEY_ACU = 'unbirthdb.pending-worldbook-greenlights.v1';
+
+interface GreenlightRecoveryBook_ACU {
+  bookName: string;
+  entries: Array<{
+    uid: string | number;
+    comment: string;
+    before: Record<string, any>;
+    after: Record<string, any>;
+  }>;
+}
+
+async function restorePendingGreenlightWrites_ACU(journal: GreenlightRecoveryBook_ACU[]): Promise<void> {
+  for (const { bookName, entries } of journal) {
+    let live: any[];
+    try {
+      live = await getLorebookEntriesRequired_ACU(bookName);
+    } catch (error) {
+      if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') continue;
+      throw error;
+    }
+    const byUid = new Map(live.map(entry => [String(entry.uid), entry]));
+    const patches: Record<string, any>[] = [];
+    for (const saved of entries) {
+      const entry = byUid.get(String(saved.uid));
+      if (!entry || String(entry.comment ?? '') !== saved.comment) continue;
+      const patch: Record<string, any> = { uid: entry.uid };
+      for (const [field, written] of Object.entries(saved.after)) {
+        if (JSON.stringify(entry[field]) === JSON.stringify(written)) patch[field] = saved.before[field];
+      }
+      if (Object.keys(patch).length > 1) patches.push(patch);
+    }
+    if (!patches.length) continue;
+    await setLorebookEntriesRequired_ACU(bookName, patches);
+    const confirmed = new Map((await getLorebookEntriesRequired_ACU(bookName)).map(entry => [String(entry.uid), entry]));
+    if (patches.some(patch => Object.keys(patch).some(field => field !== 'uid'
+        && JSON.stringify(confirmed.get(String(patch.uid))?.[field]) !== JSON.stringify(patch[field])))) {
+      throw new Error(`未能恢复世界书「${bookName}」中的临时放行。`);
+    }
+  }
+  globalThis.localStorage?.removeItem(GREENLIGHT_RECOVERY_KEY_ACU);
+}
+
+async function reconcileGreenlightWritesExclusive_ACU(): Promise<void> {
+  const pending = globalThis.localStorage?.getItem(GREENLIGHT_RECOVERY_KEY_ACU);
+  if (pending) await restorePendingGreenlightWrites_ACU(JSON.parse(pending));
+}
+
+export function reconcileInterruptedGreenlightWrites_ACU(): Promise<void> {
+  return runExclusiveAgentWorldbookOperation_ACU(reconcileGreenlightWritesExclusive_ACU);
+}
+
 /**
  * 写入本轮正文绿灯：按完整集合一次写到位——放行的开启并改为常驻，其余受控条目关闭并还原接管前类型。
  * 每轮开头不再单独清一遍绿灯（上游 1.3.6）：完整写入本身就会收回上一轮放行的条目。
@@ -1136,9 +1189,10 @@ export function writeFinalGenerationGreenlights_ACU(greenlights: unknown, option
   expectedRevision?: number;
 } = {}): Promise<boolean> {
   const expectedRevision = options.expectedRevision ?? getAgentWorldbookRuntimeRevision_ACU();
-  return runExclusiveAgentWorldbookOperation_ACU(() => writeFinalGenerationGreenlightsExclusive_ACU(greenlights, {
-    assertCurrent: options.assertCurrent, expectedRevision,
-  }));
+  return runExclusiveAgentWorldbookOperation_ACU(async () => {
+    await reconcileGreenlightWritesExclusive_ACU();
+    return writeFinalGenerationGreenlightsExclusive_ACU(greenlights, { assertCurrent: options.assertCurrent, expectedRevision });
+  });
 }
 
 async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown, options: {
@@ -1188,6 +1242,7 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
 
   // 先把所有书读完、算好补丁再动手：选中条目已不在世界书里时整轮不写，避免只写一半。
   const patchesByBook = new Map<string, Record<string, any>[]>();
+  const journal: GreenlightRecoveryBook_ACU[] = [];
   for (const [bookName, uidSet] of snapshotUidSetByBook) {
     if (!isCurrent()) return false;
     const selected = normalizedGreenlights.filter(ref => ref.bookName === bookName);
@@ -1204,19 +1259,47 @@ async function writeFinalGenerationGreenlightsExclusive_ACU(greenlights: unknown
     const liveUids = new Set(controlledEntries.map(entry => String(entry.uid)));
     if (selected.some(ref => !liveUids.has(String(ref.uid)))) return false;
     const patches = controlledEntries.map(entry => buildPatch(bookName, entry)).filter(Boolean) as Record<string, any>[];
-    if (patches.length > 0) patchesByBook.set(bookName, patches);
+    if (!patches.length) continue;
+    patchesByBook.set(bookName, patches);
+    const originals = new Map(controlledEntries.map(entry => [String(entry.uid), entry]));
+    journal.push({ bookName, entries: patches.map(({ uid, ...after }) => {
+      const entry = originals.get(String(uid))!;
+      return {
+        uid, comment: String(entry.comment ?? ''), after,
+        before: Object.fromEntries(Object.keys(after).map(field => [field, entry[field]])),
+      };
+    }) });
   }
-  for (const [bookName, patches] of patchesByBook) {
-    if (!isCurrent()) return false;
-    await setLorebookEntriesRequired_ACU(bookName, patches);
-    if (!isCurrent()) return false;
-    const confirmed = new Map((await getLorebookEntriesRequired_ACU(bookName) || []).map(entry => [String(entry?.uid), entry]));
-    if (!isCurrent()) return false;
-    // 宿主没有完整应用补丁（静默丢字段 / 只写了一部分）：本轮选择不算生效。
-    if (patches.some(patch => Object.entries(patch).some(([key, value]) =>
-      key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) return false;
+  if (!isCurrent()) return false;
+  if (!journal.length) return true;
+  globalThis.localStorage?.setItem(GREENLIGHT_RECOVERY_KEY_ACU, JSON.stringify(journal));
+  let applied = false;
+  let superseded = false;
+  const guard = () => {
+    superseded = true;
+    const current = isCurrent();
+    superseded = !current;
+    return current;
+  };
+  try {
+    for (const [bookName, patches] of patchesByBook) {
+      if (!guard()) return false;
+      await setLorebookEntriesRequired_ACU(bookName, patches);
+      if (!guard()) return false;
+      const confirmed = new Map((await getLorebookEntriesRequired_ACU(bookName) || []).map(entry => [String(entry?.uid), entry]));
+      if (!guard()) return false;
+      if (patches.some(patch => Object.entries(patch).some(([key, value]) =>
+        key !== 'uid' && JSON.stringify(confirmed.get(String(patch.uid))?.[key]) !== JSON.stringify(value)))) return false;
+    }
+    applied = guard();
+    return applied;
+  } finally {
+    if (applied) globalThis.localStorage?.removeItem(GREENLIGHT_RECOVERY_KEY_ACU);
+    if (superseded) {
+      try { await restorePendingGreenlightWrites_ACU(journal); }
+      catch (error) { logWarn_ACU('[Agent世界书] 停止后的恢复尚未完成，已保留本轮写入记录。', error); }
+    }
   }
-  return isCurrent();
 }
 
 export interface ClearFinalGenerationGreenlightsResult_ACU {

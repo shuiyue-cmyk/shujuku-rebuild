@@ -508,7 +508,7 @@ export class ContinuationHostGenerationBridge_ACU {
       generationSeq: null,
       instructionIndex,
       instructionFingerprint: hostMessageFingerprint_ACU(instruction as Record<string, unknown>),
-      boundaryFingerprint: hostBoundaryFingerprint_ACU(chat),
+      boundaryFingerprint: hostBoundaryFingerprint_ACU(chat.slice(0, instructionIndex)),
     };
     await runtime.recordHostTurn({ identity: snapshot.pending.identity, capture });
     const afterRecord = runtime.readPendingHostTurn();

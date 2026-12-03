@@ -47,7 +47,7 @@ import { assertSingleActiveFullCheckpointV2_ACU, frameHasSuffixReplayArtifact_AC
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { findLatestTransitionCheckpoint_ACU } from '../table/compat-transition-checkpoint';
 import { hasActiveProvisionalBridgeAnywhere_ACU, recoverProvisionalBridgeSession_ACU } from '../table/manual-catch-up-provisional-bridge';
-import { getManualRefillChatFingerprint_ACU, type ManualRefillSession_ACU } from '../table/manual-refill-session';
+import { getManualRefillChatFingerprint_ACU, type ManualRefillSession_ACU, type ManualRefillRecoveryEntry_ACU, readManualRefillSession_ACU } from '../table/manual-refill-session';
 import type { TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableStorageFrameV2_ACU, TableV2RecoveryBackup_ACU } from '../table/storage-frame-v2-types';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import { validateCanonicalCheckpoint_ACU } from '../../shared/canonical-checkpoint-validator';
@@ -2444,8 +2444,34 @@ function getMaxFrameSequence_ACU(frame: TableStorageFrameV2_ACU): number {
     return frame.logEntries.reduce((max, entry: any) => Number.isInteger(entry?.seq) && entry.seq >= 0 ? Math.max(max, entry.seq) : max, 0);
 }
 
-function cloneCandidateChat_ACU(chat: any[]): any[] {
-    return JSON.parse(JSON.stringify(chat));
+function cloneCandidateChat_ACU(chat: any[], indices: readonly number[]): any[] {
+    const candidate = chat.slice();
+    for (const index of indices) {
+        const message = chat[index];
+        candidate[index] = { ...message };
+        if (Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_IsolatedData')) {
+            candidate[index].TavernDB_ACU_IsolatedData = cloneMessageFieldValue_ACU(message.TavernDB_ACU_IsolatedData);
+        }
+        if (Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_Identity')) {
+            candidate[index].TavernDB_ACU_Identity = cloneMessageFieldValue_ACU(message.TavernDB_ACU_Identity);
+        }
+    }
+    return candidate;
+}
+
+function refillRecoveryTag_ACU(message: any, isolationKey: string): ManualRefillRecoveryEntry_ACU['before'] {
+    const tag = readIsolatedTagData_ACU(message, isolationKey);
+    if (!tag) return null;
+    const { manualRefillSessionV1: _session, ...data } = tag;
+    return Object.keys(data).length > 0 ? data : null;
+}
+
+function refillRecoveryEntry_ACU(chat: any[], candidate: any[], index: number, isolationKey: string): ManualRefillRecoveryEntry_ACU {
+    return {
+        index, fingerprint: buildMessageIdentityFingerprint_ACU(chat[index]),
+        before: refillRecoveryTag_ACU(chat[index], isolationKey),
+        afterFingerprint: getTableDataFingerprint_ACU(refillRecoveryTag_ACU(candidate[index], isolationKey)),
+    };
 }
 
 function applyCandidateMessageFields_ACU(liveMessage: any, candidateMessage: any): void {
@@ -2616,7 +2642,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
                 && checkpoint.timeline.afterSeq === getMaxFrameSequence_ACU(existingFinalFrame!)
                 && getTableDataFingerprint_ACU(checkpoint.data) === getTableDataFingerprint_ACU(options.snapshotData[sheetKey]);
         });
-        if (fallbackRunId && existingFallbackRunId === fallbackRunId && hasEquivalentTerminalRebases) {
+        if (!options.manualRefillSession && fallbackRunId && existingFallbackRunId === fallbackRunId && hasEquivalentTerminalRebases) {
             return {
                 success: true,
                 changed: false,
@@ -2633,7 +2659,7 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
         const snapshots = new Map(snapshotIndices.map(idx => [chat[idx], messageFieldSnapshot_ACU(chat[idx])] as const));
 
         try {
-            const candidateChat = cloneCandidateChat_ACU(chat);
+            const candidateChat = cloneCandidateChat_ACU(chat, snapshotIndices);
             const createdAt = Date.now();
             const rootMessage = candidateChat[rootMessageIndex];
             // 遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
@@ -2832,7 +2858,11 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
     const rootMessageBefore = chat[rootMessageIndex];
     const rootSnapshot = messageFieldSnapshot_ACU(rootMessageBefore);
     try {
-        const candidateChat = cloneCandidateChat_ACU(chat);
+        const pending = readManualRefillSession_ACU(chat, rollbackHandle?.chatKey ?? String(currentChatFileIdentifier_ACU || 'current-chat'), isolationKey);
+        const recoveryEnd = pending && !pending.complete && pending.recovery ? pending.rangeEnd : rootMessageIndex;
+        const candidateChat = cloneCandidateChat_ACU(chat, [...new Set([rootMessageIndex, recoveryEnd])]);
+        const recoveryAnchor = chat[recoveryEnd];
+        const previousAnchorData = recoveryAnchor?.TavernDB_ACU_IsolatedData;
         const rootMessage = candidateChat[rootMessageIndex];
         // 遗留字符串形态容器先经 repo 层解析再写（直接置 {} 会丢掉其他标签槽的数据），统一按对象形态回写。
         const rootContainer: Record<string, any> = ensureWritableIsolatedDataContainer_ACU(rootMessage);
@@ -2848,7 +2878,23 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
 
         const rootFingerprint = buildMessageIdentityFingerprint_ACU(rootMessageBefore);
         applyCandidateMessageFields_ACU(chat[rootMessageIndex], candidateChat[rootMessageIndex]);
-        await saveChatToHostStrict_ACU();
+        if (pending?.recovery && !pending.complete) {
+            const existing = pending.recovery.find(entry => entry.index === rootMessageIndex);
+            const rootEntry = refillRecoveryEntry_ACU(chat, candidateChat, rootMessageIndex, isolationKey);
+            // rootMessageBefore now points at the live candidate. Its saved fields carry the pre-root state.
+            if (existing) rootEntry.before = existing.before;
+            else rootEntry.before = refillRecoveryTag_ACU({ TavernDB_ACU_IsolatedData: rootSnapshot.isolatedData }, isolationKey);
+            const recovery = [...pending.recovery.filter(entry => entry.index !== rootMessageIndex), rootEntry];
+            const anchor = ensureWritableIsolatedDataContainer_ACU(candidateChat[recoveryEnd]);
+            anchor[isolationKey] = { ...anchor[isolationKey], manualRefillSessionV1: { ...pending, recovery } };
+            applyCandidateMessageFields_ACU(recoveryAnchor, candidateChat[recoveryEnd]);
+        }
+        try {
+            await saveChatToHostStrict_ACU();
+        } catch (error) {
+            if (recoveryEnd !== rootMessageIndex && recoveryAnchor) recoveryAnchor.TavernDB_ACU_IsolatedData = previousAnchorData;
+            throw error;
+        }
         if (rollbackHandle && Array.isArray(rollbackHandle.entries)
             && !rollbackHandle.entries.some(entry => entry.index === rootMessageIndex)) {
             rollbackHandle.entries.push({ index: rootMessageIndex, snapshot: rootSnapshot, fingerprint: rootFingerprint });
@@ -2898,7 +2944,7 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
     const vectorManifestsToDeleteAfterCommit: any[] = [];
 
     try {
-        const candidateChat = cloneCandidateChat_ACU(chat);
+        const candidateChat = cloneCandidateChat_ACU(chat, normalizedIndices);
         for (const idx of normalizedIndices) {
             const msg = candidateChat[idx];
             if (!msg || msg.is_user) continue;
@@ -2928,7 +2974,10 @@ async function clearManualRefillSheetDataInRangeCore_ACU(
                 throw new Error('聊天内容已变化，已取消本次重填。');
             }
             const container = ensureWritableIsolatedDataContainer_ACU(candidateChat[end]);
-            container[isolationKey] = { ...container[isolationKey], manualRefillSessionV1: session };
+            const recovery = normalizedIndices
+                .filter(index => isAiFloor_ACU(chat[index]))
+                .map(index => refillRecoveryEntry_ACU(chat, candidateChat, index, isolationKey));
+            container[isolationKey] = { ...container[isolationKey], manualRefillSessionV1: { ...session, recovery } };
         }
         if (clearedCount > 0 || session) {
             // 清理和续跑记录须同时落盘。宿主保存失败时恢复原消息字段。
@@ -2979,6 +3028,44 @@ export async function clearManualRefillSheetDataInRange_ACU(
         maintenanceMode: 'exclusive',
         guardChatSwitch: true,
     }, () => clearManualRefillSheetDataInRangeCore_ACU(targetMessageIndices, targetSheetKeys, chatKey, options));
+}
+
+export async function restoreInterruptedManualRefill_ACU(chatKey: string, isolationKey: string, runId: string): Promise<void> {
+    await runTableWriteTransaction_ACU({
+        source: 'system_cleanup', reason: 'restoreInterruptedManualRefill',
+        chatKey, isolationKey, writeSet: [{ kind: 'all' as const }], maintenanceMode: 'exclusive', guardChatSwitch: true,
+    }, async () => {
+        const chat = getChatArray_ACU();
+        const session = readManualRefillSession_ACU(chat, chatKey, isolationKey);
+        if (!session || session.runId !== runId || session.complete || !session.recovery?.length
+            || session.boundarySaved || Object.keys(session.completedThroughBySheet).length > 0
+            || getManualRefillChatFingerprint_ACU(chat, session.rangeEnd) !== session.chatFingerprint) {
+            throw new Error('聊天或重填进度已变化，无法安全恢复重填前状态。');
+        }
+        const entries = session.recovery;
+        if (!entries.some(entry => entry.index === session.rangeEnd) || entries.some(entry =>
+            !isAiFloor_ACU(chat[entry.index]) || buildMessageIdentityFingerprint_ACU(chat[entry.index]) !== entry.fingerprint
+            || getTableDataFingerprint_ACU(refillRecoveryTag_ACU(chat[entry.index], isolationKey)) !== entry.afterFingerprint)) {
+            throw new Error('重填范围内的楼层或表格已变化，未应用旧数据。');
+        }
+        const indices = entries.map(entry => entry.index);
+        const originals = indices.map(index => [chat[index], messageFieldSnapshot_ACU(chat[index])] as const);
+        const candidate = cloneCandidateChat_ACU(chat, indices);
+        for (const { index, before } of entries) {
+            const container = ensureWritableIsolatedDataContainer_ACU(candidate[index]);
+            if (before) container[isolationKey] = cloneMessageFieldValue_ACU(before);
+            else delete container[isolationKey];
+        }
+        const problem = assertSingleActiveFullCheckpointV2_ACU(candidate, isolationKey, 'restoreInterruptedManualRefill');
+        if (problem) throw new Error(`无法安全恢复重填前存档：${problem}`);
+        indices.forEach(index => applyCandidateMessageFields_ACU(chat[index], candidate[index]));
+        try {
+            await saveChatToHostStrict_ACU();
+        } catch (error) {
+            originals.forEach(([message, snapshot]) => restoreMessageFieldSnapshot_ACU(message, snapshot));
+            throw error;
+        }
+    });
 }
 
 /**

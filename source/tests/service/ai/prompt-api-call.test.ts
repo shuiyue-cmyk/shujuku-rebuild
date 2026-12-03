@@ -1020,6 +1020,13 @@ describe('callCustomOpenAI_ACU — AbortController 管理', () => {
 
 // ═══ handleApiResponse_ACU — 流式/非流式响应解析 ═══
 describe('handleApiResponse_ACU 响应解析', () => {
+  it.each([false, true])('拒绝已达模型输出上限的内容（流式=%s）', async stream => {
+    const content = '<plan>恰好闭合的第一段</plan>';
+    const response = stream
+      ? { text: async () => 'data: ' + JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'length' }] }) + '\n\ndata: [DONE]\n' }
+      : { json: async () => ({ choices: [{ message: { content }, finish_reason: 'length' }] }) };
+    await expect(handleApiResponse_ACU(response, stream)).resolves.toBeNull();
+  });
   beforeEach(() => {
     mockGetApiConfigByPreset.mockReturnValue({
       apiMode: 'custom',

@@ -823,6 +823,20 @@ export async function collectSummaryVectorIndexReachability_ACU(): Promise<Summa
             const isolated = message?.TavernDB_ACU_IsolatedData;
             if (!isolated || typeof isolated !== 'object' || Array.isArray(isolated)) return;
             Object.entries(isolated).forEach(([isolationKey, tagData]) => {
+                const recovery = (tagData as any)?.manualRefillSessionV1?.recovery;
+                if (Array.isArray(recovery)) for (const entry of recovery) {
+                    const saved = entry?.before;
+                    if (!saved) continue;
+                    const oldManifests = [saved.summaryVectorIndexManifest, saved.summaryVectorIndexState?.manifest].filter(Boolean);
+                    for (const manifest of oldManifests) {
+                        manifestCount += 1;
+                        collectManifestReachableFiles_ACU(manifest, { messageIndex, isolationKey }).forEach(mergeReachable);
+                    }
+                    const oldMirror = saved.storageFrame?.summaryVectorIndexFrame;
+                    if (oldMirror) collectMirrorFrameReachableFiles_ACU(
+                        messageIndex, isolationKey, String(oldMirror.sourceTableKey || oldMirror.checkpoint?.sourceTableKey || ''), oldMirror,
+                    ).forEach(mergeReachable);
+                }
                 const mirror = (tagData as any)?.storageFrame?.summaryVectorIndexFrame;
                 if (!mirror) return;
                 if (mirror.checkpoint?.manifestRef) manifestCount += 1;

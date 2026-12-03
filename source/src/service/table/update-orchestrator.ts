@@ -81,13 +81,14 @@ import { isSqliteMode } from './storage-mode';
 import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractRowIdsFromSqlSheetBatch_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSchemaStaleError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { buildCompatReadonlyGuidance_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
+import { hasAnyTableLocksInCurrentScope_ACU } from '../runtime/helpers-table-lock';
 import { createDetachedSqlTableService_ACU, ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
 import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU, TableWriteChatSwitchedError_ACU } from './table-write-transaction';
 import { runTableUpdateCommit_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
 import { notifyTableFillCommitted_ACU } from './table-fill-committed';
-import { beginChatSaveCoalescing_ACU, endChatSaveCoalescing_ACU } from '../../data/gateways/chat-gateway';
+import { beginChatSaveCoalescing_ACU, confirmCoalescedChatSave_ACU, endChatSaveCoalescing_ACU } from '../../data/gateways/chat-gateway';
 import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush';
 import { commitPreparedV2Recovery_ACU, prepareV2Recovery_ACU } from './table-v2-recovery-service';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
@@ -1114,11 +1115,14 @@ function authorizeSqlStatementsForTargets_ACU(
     return { ok: true, statements: retained, discardedKeys: [...discardedKeys].sort() };
 }
 
+type GroupToolStaging_ACU = { provider?: ReturnType<typeof createDetachedSqlTableService_ACU> };
+
 async function stageGroupFillToolSql_ACU(
     job: GroupFillJob_ACU,
     sql: string,
     previous: readonly string[],
     signal: AbortSignal,
+    session: GroupToolStaging_ACU,
 ): Promise<TableFillToolStageResult_ACU> {
     const scope = job.sqlApplyScope;
     const lookupData = scope?.runtimeData || job.baseSnapshot;
@@ -1150,26 +1154,39 @@ async function stageGroupFillToolSql_ACU(
 
     const notes = [`本批已暂存 ${statements.length} 条操作。`];
     if (discardedKeys.length) notes.push(`范围外的表未接收：${discardedKeys.join('、')}。`);
-    const staging = createDetachedSqlTableService_ACU();
+    // Reads materialize against the original batch baseline. Locks also apply at the batch boundary.
+    const canAppend = !hasAnyTableLocksInCurrentScope_ACU()
+        && ![...previous, ...statements].some(statement => /\b(?:SELECT|WITH|DELETE|REPLACE|RETURNING|CONFLICT)\b/i.test(statement));
+    if (!canAppend) {
+        session.provider?.dispose();
+        session.provider = undefined;
+    }
+    const existing = session.provider;
+    const staging = existing ?? createDetachedSqlTableService_ACU();
+    let retain = Boolean(existing);
     try {
-        const loaded = await staging.loadFromData(job.baseSnapshot as TableDataObject_ACU);
-        signal.throwIfAborted();
-        if (loaded.error || !staging.isReady()) {
-            throw new Error(loaded.error || '填表暂存数据库未能就绪。');
+        if (!existing) {
+            const loaded = await staging.loadFromData(job.baseSnapshot as TableDataObject_ACU);
+            signal.throwIfAborted();
+            if (loaded.error || !staging.isReady()) throw new Error(loaded.error || '填表暂存数据库未能就绪。');
         }
         try {
-            // 用同一个基底按顺序执行累计语句。末次纠正可能与更早的一条语句完全相同。
+            const toApply = existing ? statements : [...previous, ...statements];
             const result = staging.applyEditsWithSystemRowIds(
-                [[...previous, ...statements].join(';\n')],
+                [toApply.join(';\n')],
                 job.updateMode,
                 scope && { ...scope, runtimeSchema: undefined },
             );
             if (!result.success) return { error: sanitizeRetryFeedback_ACU(result.error || '本批填表操作暂存失败。') };
+            if (canAppend) {
+                session.provider = staging;
+                retain = true;
+            }
         } catch (error) {
             return { error: sanitizeRetryFeedback_ACU(error instanceof Error ? error.message : error) };
         }
     } finally {
-        staging.dispose();
+        if (!retain) staging.dispose();
     }
     return { accepted: statements, note: notes.join('') };
 }
@@ -1697,6 +1714,7 @@ async function collectGroupFillResponseCore_ACU(
             });
             let aiResponse: string;
             let toolSql: string | undefined;
+            const toolStaging: GroupToolStaging_ACU = {};
             try {
                 aiResponse = await callCustomOpenAI_ACU(dynamicContent, effectiveAbortController, {
                     ...(job.requestOptions || {}),
@@ -1704,7 +1722,7 @@ async function collectGroupFillResponseCore_ACU(
                     targetSheetKeys: job.targetSheetKeys,
                     tableFillRetryHistory: [...retryHistory],
                     stageTableFillSql: (sql: string, previous: readonly string[]) =>
-                        stageGroupFillToolSql_ACU(job, sql, previous, effectiveAbortController.signal),
+                        stageGroupFillToolSql_ACU(job, sql, previous, effectiveAbortController.signal, toolStaging),
                     onTableFillResponse: (response: string, finalSql?: string) => {
                         lastAiResponse = response;
                         toolSql = finalSql;
@@ -1715,6 +1733,8 @@ async function collectGroupFillResponseCore_ACU(
             } catch (error) {
                 aiWaitSpan.end({ success: false });
                 throw error;
+            } finally {
+                toolStaging.provider?.dispose();
             }
             if (isStopped()) {
                 diagnoseResponse('user_aborted', attempt);
@@ -4212,6 +4232,11 @@ export async function processUpdatesBatch_ACU(
             }
         }
 
+        try {
+            await confirmCoalescedChatSave_ACU();
+        } catch (error) {
+            return { success: false, error: error instanceof Error ? error.message : String(error) };
+        }
         return { success: true, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) };
     } finally {
         await endChatSaveCoalescing_ACU();
@@ -5518,6 +5543,9 @@ export async function orchestrateManualUpdate_ACU(
         const previousSession = manualRefillEnabled ? readManualRefillSession_ACU(liveChat, refillChatKey, refillIsolationKey) : null;
         const resumedSession = options.resumeRunId && previousSession?.runId === options.resumeRunId
             && !previousSession.complete ? previousSession : null;
+        if (!options.resumeRunId && previousSession?.recovery?.length && !previousSession.complete) {
+            return { success: false, error: '请先继续上次重填，或恢复重填前状态。' };
+        }
         if (options.resumeRunId && !resumedSession) {
             return { success: false, error: '原重填进度已变化或已经完成，请重新打开手动填表面板。' };
         }
@@ -6181,7 +6209,7 @@ export async function orchestrateManualUpdate_ACU(
                     snapshotData: completedData,
                     templateData: frozenManualRefillTemplateData || undefined,
                     ...(refillSession ? { manualRefillSession: {
-                        ...refillSession, complete: true, extraHint: undefined,
+                        ...refillSession, complete: true, extraHint: undefined, recovery: undefined,
                         updatedAt: Math.max(Date.now(), refillSession.updatedAt + 1),
                     } } : {}),
                 });
@@ -6238,6 +6266,7 @@ export async function orchestrateManualUpdate_ACU(
                 logWarn_ACU('[Manual Refill] 回滚清理后刷新运行时数据失败:', refreshError);
             }
         }
+        await confirmCoalescedChatSave_ACU();
         return {
             success: true, checkpointWarning, committedBucketCount, committedDataBucketCount,
             ...(zeroCommitRollback.rolledBackCleanup ? { rolledBackCleanup: true } : {}),

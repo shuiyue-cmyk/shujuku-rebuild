@@ -751,6 +751,7 @@ async function runAgentDecisionShard_ACU(params: {
   let failureReason = 'empty_agent_response';
   let lastResponseWasEmpty = false;
   for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
+    params.signal?.throwIfAborted();
     try {
       // 中止信号透传：剧情推进「停止」可中断 agent 决策请求（与 plot-task-engine 一致）
       rawResponse = await callAIWithPreset_ACU(messages, params.presetName, undefined, params.signal || null, { needsJsonFormat: true, sessionNamespace: 'agent-decision' });
@@ -817,6 +818,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
       recentContext,
       taskContext,
     });
+    params.signal?.throwIfAborted();
     const shards = createAgentDecisionShards_ACU(
       summaries,
       contextSettings.decisionWorldbookCandidateLimit,
@@ -924,6 +926,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
     };
   } catch (error) {
     if (params.requireCompleteDecision) throw error;
+    if (params.signal?.aborted) return emptyDecision_ACU(originalTasks, 'agent_decision_aborted');
     logWarn_ACU('[Agent决策] 决策失败，回退原剧情推进逻辑:', error);
     return emptyDecision_ACU(originalTasks, 'agent_decision_error');
   }

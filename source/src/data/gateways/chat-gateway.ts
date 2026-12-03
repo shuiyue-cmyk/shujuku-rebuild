@@ -37,20 +37,20 @@ export function getLastMessageIndex_ACU(): number {
 }
 
 /** 插件保存成功后的监听回调（如删楼守卫的保管库同步）。 */
-const postChatSaveListeners_ACU: Array<() => void> = [];
+const postChatSaveListeners_ACU: Array<(persisted: boolean) => void> = [];
 
 /**
  * 注册插件聊天保存成功后的回调；填表运行窗口内暂缓存盘、只记下改动时同样回调。
  * 回调同步执行，异常被吞掉并记录，不影响保存契约本身。
  */
-export function registerPostChatSaveListener_ACU(listener: () => void): void {
+export function registerPostChatSaveListener_ACU(listener: (persisted: boolean) => void): void {
     postChatSaveListeners_ACU.push(listener);
 }
 
-function notifyPostChatSaveListeners_ACU(): void {
+function notifyPostChatSaveListeners_ACU(persisted = true): void {
     for (const listener of postChatSaveListeners_ACU) {
         try {
-            listener();
+            listener(persisted);
         } catch (error: any) {
             logWarn_ACU('[ChatGateway] post-save 监听回调异常:', error?.message || error);
         }
@@ -169,7 +169,7 @@ function startCoalescedRealChatSave_ACU(): Promise<void> {
     const run: Promise<void> = (async () => {
         while (hasChatSaveDirty_ACU()) {
             if (!keepChatSaveDirtyIfSameChat_ACU('补存')) break;
-            await runTrackedFullChatSave_ACU(saveChatToHostRaw_ACU);
+            await saveChatToHostStrict_ACU();
         }
     })().finally(() => {
         if (chatSaveInFlight_ACU === run) chatSaveInFlight_ACU = null;
@@ -215,15 +215,15 @@ export async function endChatSaveCoalescing_ACU(): Promise<void> {
  */
 export async function saveChatToHostCoalesced_ACU(): Promise<void> {
     if (typeof SillyTavern_API_ACU?.saveChat !== 'function') {
-        logWarn_ACU('[ChatGateway] saveChat 不可用，跳过保存');
-        return;
+        logWarn_ACU('[ChatGateway] saveChat 不可用，填表结果无法保存');
+        throw new Error('宿主保存功能不可用，填表结果无法保存。');
     }
     markChatSaveDirty_ACU();
     if (chatSaveCoalesceDepth_ACU > 0 && Date.now() - chatSaveLastRealSaveAt_ACU < CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU) {
         armChatSaveDeferTimer_ACU();
         // 暂缓存盘也要同步删楼守卫的保管库：宿主删楼时连同内存里这些改动一起存盘，
         // 不按此刻的 checkpoint 备份，删掉承载新 checkpoint 的楼层就恢复不了
-        notifyPostChatSaveListeners_ACU();
+        notifyPostChatSaveListeners_ACU(false);
         return;
     }
     await startCoalescedRealChatSave_ACU();
@@ -247,6 +247,15 @@ export async function forceFlushChatSave_ACU(): Promise<void> {
         }
     } catch (error: any) {
         logWarn_ACU('[ChatGateway] 存盘合并补存失败，改动保留到下一次:', error?.message || error);
+    }
+}
+
+export async function confirmCoalescedChatSave_ACU(): Promise<void> {
+    const hadPending = hasChatSaveDirty_ACU();
+    const pendingChatKey = chatSaveDirtyChatKey_ACU;
+    await forceFlushChatSave_ACU();
+    if (hasChatSaveDirty_ACU() || (hadPending && pendingChatKey !== null && currentChatSaveKey_ACU() !== pendingChatKey)) {
+        throw new Error('填表结果未能确认保存到聊天。');
     }
 }
 
