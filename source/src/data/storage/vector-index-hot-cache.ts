@@ -544,6 +544,33 @@ export async function deleteSummaryVectorHotCacheByIndex_ACU(indexId: string): P
     }
 }
 
+export async function hasSummaryVectorLocalChatData_ACU(chatKey: string): Promise<boolean> {
+    if (typeof indexedDB === 'undefined') return false;
+    try {
+        const db = await openDb_ACU();
+        try {
+            return await new Promise<boolean>((resolve, reject) => {
+                const tx = db.transaction([STORE_NAME_ACU, FLUSH_TASK_STORE_NAME_ACU], 'readonly');
+                let found = false;
+                for (const store of [STORE_NAME_ACU, FLUSH_TASK_STORE_NAME_ACU]) {
+                    const request = tx.objectStore(store).openCursor();
+                    request.onsuccess = () => {
+                        const cursor = request.result;
+                        if (cursor?.value?.chatKey === chatKey) found = true;
+                        else if (!found) cursor?.continue();
+                    };
+                }
+                tx.oncomplete = () => resolve(found);
+                tx.onabort = () => reject(tx.error);
+            });
+        } finally {
+            db.close();
+        }
+    } catch {
+        return true;
+    }
+}
+
 /** 返回值即失败通道：false 表示该作用域热缓存未清干净，调用方须据此告警（勿静默吞错）。 */
 export async function deleteSummaryVectorHotCacheByScope_ACU(scope: VectorIndexHotCacheScope_ACU): Promise<boolean> {
     try {

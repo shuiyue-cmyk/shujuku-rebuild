@@ -50,13 +50,15 @@ function ensureEnabledEntries(getConfig: WorldbookEntriesConfigReader): Record<s
   return cfg.enabledEntries;
 }
 
-export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigReader = getCurrentWorldbookConfig_ACU) {
+export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigReader = getCurrentWorldbookConfig_ACU, includeAgentGreenlights = true) {
   const groups = shallowRef<FormFillWorldbookEntryGroup[]>([]);
   const status = ref<FormFillEntryLoadStatus>('idle');
   const error = ref('');
 
   /** 只有最后一次加载能写结果，较慢的旧请求晚到时直接丢弃。 */
   let loadSeq = 0;
+
+  function cancelPending(): void { loadSeq += 1; }
 
   async function loadEntries(bookNames: string[]): Promise<void> {
     const seq = ++loadSeq;
@@ -71,11 +73,13 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
     error.value = '';
 
     try {
-      const enabledEntries = ensureEnabledEntries(getConfig);
       const snapshot = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU();
       const failedBooks = new Set<string>();
       const entriesMap = await getLorebookEntriesByNames_ACU(unique, { failedBooks }) as Record<string, any[]>;
       if (seq !== loadSeq) return;
+      const currentConfig = getConfig();
+      const enabledEntries = ensureEnabledEntries(() => currentConfig);
+      const cfgSource = currentConfig.source;
       const snapshotEntryIndexByBook = buildWorldbookSnapshotEntryIndexByBook_ACU(snapshot);
       let settingsChanged = false;
       const result: FormFillWorldbookEntryGroup[] = [];
@@ -106,7 +110,6 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
         const enabledList: number[] = Array.isArray(enabledEntries[bookName])
           ? enabledEntries[bookName]
           : [];
-        const cfgSource = (getConfig() as any)?.source;
 
         const visible: FormFillWorldbookEntryItem[] = visibleBookEntries.map((entry: any) => {
           const comment = String(entry?.comment || entry?.name || '');
@@ -121,7 +124,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
             && !displayView.disabled
             && (
               (displayView.isConstant && !skillMeta) // 全部挂载的蓝灯
-              || agentState === 'final_greenlight' // 正文放行的 skill 化
+              || (includeAgentGreenlights && agentState === 'final_greenlight') // 正文放行的 skill 化
             );
           const checked = isDefaultActive ? true : enabledList.includes(entry.uid);
           const disabled = displayView.disabled || isDefaultActive;
@@ -232,6 +235,7 @@ export function useFormFillWorldbookEntries(getConfig: WorldbookEntriesConfigRea
     status,
     error,
     loadEntries,
+    cancelPending,
     toggleEntry,
     selectAll,
     deselectAll,

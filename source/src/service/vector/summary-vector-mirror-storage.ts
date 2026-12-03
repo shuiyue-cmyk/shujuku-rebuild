@@ -17,6 +17,7 @@ import {
     sha256Text_ACU,
     uploadVectorIndexJsonFile_ACU,
 } from '../../data/storage/vector-index-st-files-storage';
+import { onVectorIndexFileDeleted_ACU } from '../../shared/vector-index-file-events';
 import { logWarn_ACU } from '../../shared/utils';
 import { normalizeSummaryVectorIndexScope_ACU } from '../../shared/summary-vector-index-scope';
 import type { SummaryVectorManifestRef_ACU, SummaryVectorPackRef_ACU } from '../table/storage-frame-v2-types';
@@ -304,7 +305,8 @@ interface MirrorPackCacheEntry_ACU {
     chars: number;
 }
 const mirrorPackCache_ACU = new Map<string, MirrorPackCacheEntry_ACU>();
-const mirrorPackInflight_ACU = new Map<string, Promise<SummaryVectorIndexContentPackBlob_ACU | null>>();
+type MirrorFileRead_ACU<T> = { fresh: boolean; promise: Promise<T | null> };
+const mirrorPackInflight_ACU = new Map<string, MirrorFileRead_ACU<SummaryVectorIndexContentPackBlob_ACU>>();
 let mirrorPackCacheChars_ACU = 0;
 let mirrorPackCacheHits_ACU = 0;
 
@@ -314,6 +316,36 @@ let mirrorPackCacheHits_ACU = 0;
  */
 const MIRROR_MANIFEST_CACHE_MAX_ENTRIES_ACU = 16;
 const mirrorManifestCache_ACU = new Map<string, SummaryVectorMirrorManifestRows_ACU>();
+const mirrorManifestInflight_ACU = new Map<string, MirrorFileRead_ACU<SummaryVectorMirrorManifestRows_ACU>>();
+
+onVectorIndexFileDeleted_ACU(path => {
+    const prefix = `${path}\u0000`;
+    for (const key of mirrorPackCache_ACU.keys()) if (key.startsWith(prefix)) dropMirrorPack_ACU(key);
+    for (const key of mirrorPackInflight_ACU.keys()) if (key.startsWith(prefix)) mirrorPackInflight_ACU.delete(key);
+    for (const key of mirrorManifestCache_ACU.keys()) if (key.startsWith(prefix)) mirrorManifestCache_ACU.delete(key);
+    for (const key of mirrorManifestInflight_ACU.keys()) if (key.startsWith(prefix)) mirrorManifestInflight_ACU.delete(key);
+});
+
+async function readMirrorFileWithCache_ACU<T>(
+    key: string,
+    fresh: boolean,
+    inflight: Map<string, MirrorFileRead_ACU<T>>,
+    read: () => Promise<T | null>,
+    store: (value: T | null) => void,
+): Promise<T | null> {
+    const pending = inflight.get(key);
+    if (pending && (!fresh || pending.fresh)) return pending.promise;
+    const promise: Promise<T | null> = read().then((value): T | null | Promise<T | null> => {
+        const current = inflight.get(key);
+        if (current?.promise !== promise) return current?.promise ?? null;
+        store(value);
+        return value;
+    }).finally(() => {
+        if (inflight.get(key)?.promise === promise) inflight.delete(key);
+    });
+    inflight.set(key, { fresh, promise });
+    return promise;
+}
 
 function estimatePackChars_ACU(blob: SummaryVectorIndexContentPackBlob_ACU): number {
     let total = 256;
@@ -354,6 +386,7 @@ export function clearSummaryVectorMirrorPackCache_ACU(): void {
     mirrorPackCacheChars_ACU = 0;
     mirrorPackCacheHits_ACU = 0;
     mirrorManifestCache_ACU.clear();
+    mirrorManifestInflight_ACU.clear();
 }
 
 /** 累计 pack 缓存命中次数（性能诊断用：调用方前后取差得到本轮命中数）。 */
@@ -381,12 +414,7 @@ export async function loadSummaryVectorMirrorPack_ACU(
     // 只有带 packHash 的引用才是内容寻址的，可安全缓存；其余保持每次直读。
     if (!ref.packHash) return readSummaryVectorMirrorPackUncached_ACU(ref);
     const key = `${ref.path}\u0000${ref.packHash}`;
-    if (options.fresh === true) {
-        const blob = await readSummaryVectorMirrorPackUncached_ACU(ref);
-        if (blob) storeMirrorPack_ACU(key, blob);
-        else dropMirrorPack_ACU(key);
-        return blob ? clonePackShell_ACU(blob) : null;
-    }
+    if (options.fresh === true) dropMirrorPack_ACU(key);
     const cached = mirrorPackCache_ACU.get(key);
     if (cached) {
         mirrorPackCache_ACU.delete(key);
@@ -394,17 +422,9 @@ export async function loadSummaryVectorMirrorPack_ACU(
         mirrorPackCacheHits_ACU += 1;
         return clonePackShell_ACU(cached.blob);
     }
-    let pending = mirrorPackInflight_ACU.get(key);
-    if (!pending) {
-        pending = readSummaryVectorMirrorPackUncached_ACU(ref)
-            .then((blob) => {
-                if (blob) storeMirrorPack_ACU(key, blob);
-                return blob;
-            })
-            .finally(() => { mirrorPackInflight_ACU.delete(key); });
-        mirrorPackInflight_ACU.set(key, pending);
-    }
-    const blob = await pending;
+    const blob = await readMirrorFileWithCache_ACU(key, options.fresh === true, mirrorPackInflight_ACU,
+        () => readSummaryVectorMirrorPackUncached_ACU(ref),
+        value => { if (value) storeMirrorPack_ACU(key, value); });
     return blob ? clonePackShell_ACU(blob) : null;
 }
 
@@ -421,6 +441,20 @@ export async function loadSummaryVectorMirrorManifest_ACU(
         mirrorManifestCache_ACU.set(cacheKey, cached);
         return { ...cached, rows: cached.rows.slice() };
     }
+    const read = () => readSummaryVectorMirrorManifestUncached_ACU(ref);
+    if (!cacheKey) return read();
+    const manifest = await readMirrorFileWithCache_ACU(cacheKey, options.fresh === true, mirrorManifestInflight_ACU, read, value => {
+        if (!value) return;
+        mirrorManifestCache_ACU.set(cacheKey, value);
+        if (mirrorManifestCache_ACU.size > MIRROR_MANIFEST_CACHE_MAX_ENTRIES_ACU) {
+            const oldest = mirrorManifestCache_ACU.keys().next().value;
+            if (oldest !== undefined) mirrorManifestCache_ACU.delete(oldest);
+        }
+    });
+    return manifest ? { ...manifest, rows: manifest.rows.slice() } : null;
+}
+
+async function readSummaryVectorMirrorManifestUncached_ACU(ref: SummaryVectorManifestRef_ACU): Promise<SummaryVectorMirrorManifestRows_ACU | null> {
     const loaded = await readVectorIndexJsonFile_ACU<SummaryVectorMirrorManifestRows_ACU>(ref.path);
     if (!loaded.ok || !loaded.data) return null;
     if (loaded.data.schema !== 'summary_vector_mirror_manifest' || !Array.isArray(loaded.data.rows)) return null;
@@ -432,13 +466,6 @@ export async function loadSummaryVectorMirrorManifest_ACU(
             rows: loaded.data.rows,
         }));
         if (actualHash !== ref.manifestHash) return null;
-        mirrorManifestCache_ACU.set(cacheKey, loaded.data);
-        while (mirrorManifestCache_ACU.size > MIRROR_MANIFEST_CACHE_MAX_ENTRIES_ACU) {
-            const oldestKey = mirrorManifestCache_ACU.keys().next().value;
-            if (oldestKey === undefined) break;
-            mirrorManifestCache_ACU.delete(oldestKey);
-        }
-        return { ...loaded.data, rows: loaded.data.rows.slice() };
     }
     return loaded.data;
 }

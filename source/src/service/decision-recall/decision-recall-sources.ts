@@ -26,7 +26,7 @@ export interface DecisionRecallSources_ACU {
   /** 交火开着时返回它写好的纪要索引正文；交火没开或读不到时返回 null（从全部纪要里选）。 */
   loadCrossfireIndexContent: () => Promise<string | null>;
   /** 打分时附加的世界书正文（按决策召回页选的来源与条目）；绿灯条目的关键词按 scanText 触发。没有可带的条目时返回空串。 */
-  loadWorldbookContent: (scanText: string) => Promise<string>;
+  loadWorldbookContent: (scanText: string, signal?: AbortSignal) => Promise<string>;
 }
 
 async function loadSummaryRows_ACU(): Promise<DecisionRecallRowsResult_ACU> {

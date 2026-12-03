@@ -28,6 +28,8 @@ import type {
     SummaryVectorPackRef_ACU,
     TableStorageFrameV2_ACU,
 } from '../table/storage-frame-v2-types';
+import { mapWithBoundedConcurrency_ACU } from '../../shared/bounded-concurrency';
+import { captureChatPositions_ACU } from '../../shared/chat-positions';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { normalizeSummaryVectorIndexScope_ACU } from '../../shared/summary-vector-index-scope';
 import { buildPreparedRows_ACU, buildRowChunkTexts_ACU, findSummaryTable_ACU } from './summary-vector-index-archive-service';
@@ -254,6 +256,10 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         return emptyResult_ACU({ success: true, skipped: true, reason: 'chat_empty' });
     }
     const isolationKey = getCurrentIsolationKey_ACU();
+    const chatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
+    const chatPositions = captureChatPositions_ACU(chat);
+    const isCurrent = () => getChatArray_ACU() === chat && chatPositions()
+        && String(currentChatFileIdentifier_ACU || 'current-chat') === chatKey && getCurrentIsolationKey_ACU() === isolationKey;
     const base = locateSummaryVectorMirrorBase_ACU(chat, isolationKey);
     if (!base || base.frame.checkpoint?.kind !== 'full') {
         return emptyResult_ACU({ reason: 'unsupported_replay_base', errors: ['表格基底不是 full checkpoint。'] });
@@ -381,6 +387,7 @@ export async function publishSummaryVectorMirrorRowRemovalSnapshot_ACU(
         });
     } catch (error: any) {
         undo.rollback();
+        if (manifestPersist.createdNew !== false) await discardSummaryVectorMirrorPreparedFiles_ACU([manifestPersist.file], '剩余行镜像落盘失败');
         return emptyResult_ACU({
             reason: 'rebuild_commit_failed',
             errors: [error?.message || String(error || '剩余行镜像落盘失败')],
@@ -434,6 +441,10 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         return emptyResult_ACU({ reason: 'summary_table_not_found', errors: ['纪要表不可用'] });
     }
     const isolationKey = getCurrentIsolationKey_ACU();
+    const chatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
+    const chatPositions = captureChatPositions_ACU(chat);
+    const isCurrent = () => getChatArray_ACU() === chat && chatPositions()
+        && String(currentChatFileIdentifier_ACU || 'current-chat') === chatKey && getCurrentIsolationKey_ACU() === isolationKey;
     const base = locateSummaryVectorMirrorBase_ACU(chat, isolationKey);
     if (!base || base.frame.checkpoint?.kind !== 'full') {
         return emptyResult_ACU({ reason: 'unsupported_replay_base', errors: ['表格基底不是 full checkpoint。'] });
@@ -461,7 +472,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
     }
     const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
         [{ kind: 'sheet', sheetKey: selected.summaryKey }],
-        { isolationKey },
+        { chatKey, isolationKey },
     );
     const source = selectRebuildSourceRowIds_ACU({
         checkpointRowIds: inspect.rowIds,
@@ -484,22 +495,31 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         });
         if (head.status === 'ok') {
             const headPackRefsByHash = new Map(head.packRefs.map((ref) => [ref.packHash, ref]));
+            const checksByPack = new Map<string, Array<{ rowId: string; chunkIndex: number }>>();
+            for (const rowId of source.rowIds) {
+                for (const ref of head.head.get(rowId) || []) {
+                    const checks = checksByPack.get(ref.packHash) ?? [];
+                    checks.push({ rowId, chunkIndex: ref.chunkIndex });
+                    checksByPack.set(ref.packHash, checks);
+                }
+            }
+            const invalidRows = new Set<string>();
+            const dimensionsByPack = new Map<string, number>();
+            await mapWithBoundedConcurrency_ACU([...checksByPack], 4, async ([packHash, checks]) => {
+                const packRef = headPackRefsByHash.get(packHash);
+                const pack = packRef ? await loadSummaryVectorMirrorPack_ACU(packRef, FRESH_READ_ACU) : null;
+                for (const { rowId, chunkIndex } of checks) {
+                    const packed = pack?.chunks?.[chunkIndex];
+                    const liveSourceHash = preparedById.get(rowId)?.vectorSourceHash;
+                    if (!packed || (liveSourceHash && String(packed.textHash || '') !== liveSourceHash)) invalidRows.add(rowId);
+                }
+                if (pack && Number(pack.dimension) > 0) dimensionsByPack.set(packHash, Number(pack.dimension));
+            });
             for (const rowId of source.rowIds) {
                 const refs = head.head.get(rowId);
                 if (!refs || refs.length === 0) continue;
-                let valid = true;
-                const liveSourceHash = String(preparedById.get(rowId)?.vectorSourceHash || '');
-                for (const ref of refs) {
-                    const packRef = headPackRefsByHash.get(ref.packHash);
-                    const pack = await loadSummaryVectorMirrorPack_ACU({ packHash: ref.packHash, path: packRef?.path || '', chunkCount: 0, byteLength: 0 }, FRESH_READ_ACU);
-                    const packed = pack?.chunks?.[ref.chunkIndex];
-                    if (!packed || (liveSourceHash && String(packed.textHash || '') !== liveSourceHash)) {
-                        valid = false;
-                        break;
-                    }
-                    if (!reusedVectorDimension && Number(pack?.dimension) > 0) reusedVectorDimension = Number(pack!.dimension);
-                }
-                if (valid) {
+                if (!invalidRows.has(rowId)) {
+                    if (!reusedVectorDimension) reusedVectorDimension = refs.map(ref => dimensionsByPack.get(ref.packHash)).find(Boolean) || 0;
                     reusable.set(rowId, refs.map((ref) => ({ ...ref })));
                     for (const ref of refs) {
                         const packRef = headPackRefsByHash.get(ref.packHash);
@@ -510,6 +530,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         }
     }
 
+    if (!isCurrent()) return emptyResult_ACU({ reason: 'chat_switched', errors: ['聊天已切换，已取消交火索引重建。'] });
     const toEmbed = source.rowIds.filter((rowId) => !reusable.has(rowId) && preparedById.has(rowId));
     const chunkSources: Array<{ rowId: string; rowKey: string; text: string; vectorSourceHash: string }> = [];
     for (const rowId of toEmbed) {
@@ -560,8 +581,9 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         embedding.dimension = reusedVectorDimension;
     }
 
+    if (!isCurrent()) return emptyResult_ACU({ reason: 'chat_switched', errors: ['聊天已切换，已取消交火索引重建。'] });
     const scope = normalizeSummaryVectorIndexScope_ACU({
-        chatKey: currentChatFileIdentifier_ACU,
+        chatKey,
         isolationKey,
         sourceTableKey: selected.summaryKey,
     });
@@ -627,7 +649,8 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         } else {
             await discardSummaryVectorMirrorPreparedFiles_ACU(files, '空重建放弃非法 embedding');
             try {
-                await stripSummaryVectorMirrorFrames_ACU(chat, isolationKey, selected.summaryKey);
+                if (!isCurrent()) throw new Error('聊天已切换，已取消交火索引清理。');
+                await stripSummaryVectorMirrorFrames_ACU(chat, isolationKey, selected.summaryKey, chatKey);
                 return emptyResult_ACU({
                     success: true,
                     skipped: false,
@@ -689,14 +712,17 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         await runTableWriteTransaction_ACU({
             source: 'vector_mirror',
             reason: `summary_vector_mirror_rebuild:${options.reason}`,
+            chatKey,
+            guardChatSwitch: true,
             revisionImpact: 'derived_metadata',
             isolationKey,
             writeSet: [{ kind: 'sheet', sheetKey: selected.summaryKey }],
             baseRevision,
             workingDataMode: 'none',
         }, async (ctx) => {
-            ctx.assertFresh?.('vector_mirror_rebuild:before_write');
             await ctx.runCommit(async () => {
+                if (!isCurrent()) throw new Error('聊天已切换，已取消交火索引重建。');
+                ctx.assertFresh?.('vector_mirror_rebuild:before_write');
                 for (const ref of collectSummaryVectorMirrorFrameRefs_ACU(chat, isolationKey)) {
                     undo.remove(ref.frame as any, 'summaryVectorIndexFrame');
                 }
@@ -735,6 +761,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
         logWarn_ACU('[向量镜像] 重建已写入聊天，registry published 失败:', error?.message || error);
     }
 
+    if (!isCurrent()) return emptyResult_ACU({ success: true, skipped: true, reason: 'chat_switched_after_commit' });
     const flushed = await flushSummaryVectorMirrorNow_ACU({
         isolationKey,
         sourceTableKey: selected.summaryKey,

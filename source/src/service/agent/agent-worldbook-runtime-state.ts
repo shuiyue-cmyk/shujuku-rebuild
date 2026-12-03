@@ -45,7 +45,10 @@ export function setLoadedAgentWorldbookControl_ACU(
   if (revision !== expectedRevision) return false;
   loadedControl = control ? JSON.parse(JSON.stringify(control)) : null;
   loaded = markLoaded;
-  if (invalidatePendingReads) revision += 1;
+  if (invalidatePendingReads) {
+    revision += 1;
+    nativeFallback = false;
+  }
   return true;
 }
 

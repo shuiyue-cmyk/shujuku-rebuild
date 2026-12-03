@@ -158,7 +158,7 @@ export function buildAutoUpdatePlan_ACU(
                         groupId,
                         batchSize: (rawBatch === -1) ? (settings.updateBatchSize || 3) : ((rawBatch > 0) ? rawBatch : (settings.updateBatchSize || 3)),
                         scheduleSignature: [groupId, threshold, frequency, skipFloors, rawBatch].join('|'),
-                        apiPreset: resolveTableApiPresetOverride_ACU(settings.tableApiPresetOverridesByName, table.name),
+                        apiPreset: resolveTableApiPresetOverride_ACU(settings.tableApiPresetOverridesByName, table.name) || String(settings.tableApiPreset || '').trim(),
                     });
                 }
             }

@@ -445,10 +445,12 @@ function resolvePromptRowWindow_ACU(
 
     const worldbookScanText = messagesText;
     const excludeImportTaggedWorldbookEntries = options?.excludeImportTaggedWorldbookEntries === true;
+    const readContext = options?.worldbookReadContext
+      ?? createLorebookReadContext_ACU({ source: 'form_fill', isActive: () => options?.signal?.aborted !== true });
     let entryStateSnapshot;
     let entryStateSnapshotSignature = '';
     try {
-        const resolvedSnapshot = await resolvePreTakeoverWorldbookSnapshot_ACU();
+        const resolvedSnapshot = await resolvePreTakeoverWorldbookSnapshot_ACU(readContext);
         entryStateSnapshot = resolvedSnapshot.snapshot;
         entryStateSnapshotSignature = resolvedSnapshot.expectedSignature;
     } catch (error) {
@@ -463,9 +465,6 @@ function resolvePromptRowWindow_ACU(
     };
     // 请求级世界书读取上下文：$4/$9、表名 resolver 与同 bucket 并发 job 共享物理读取。
     // 未由上层传入时惰性创建；调用方负责 dispose（填表按 bucket attempt 管理生命周期）。
-    const ownedReadContext = options?.worldbookReadContext
-      ?? createLorebookReadContext_ACU({ source: 'form_fill', isActive: () => options?.signal?.aborted !== true });
-    const readContext = options?.worldbookReadContext ?? ownedReadContext;
     // 注意：惰性创建的 ownedReadContext 不能随本函数退出 dispose——返回的
     // resolveTableWorldbookContent 闭包持有 readContext 且在调用方替换占位符时才执行，
     // 提前 dispose 会令其读取全部失败。生命周期仍由调用方（填表 bucket attempt）管理。

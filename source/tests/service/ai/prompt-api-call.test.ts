@@ -546,7 +546,7 @@ describe('callCustomOpenAI_ACU — 填表纠错回灌', () => {
     });
 
     const sent = mockBuildCustomBody.mock.calls[0][0];
-    expect(sent.map((message: any) => message.role)).toEqual(['system', 'user', 'assistant', 'system']);
+    expect(sent.map((message: any) => message.role)).toEqual(['system', 'user', 'assistant', 'user']);
     expect(sent[2].content).toBe('<tableEdit>INSERT INTO missing (v) VALUES (1);</tableEdit>');
     expect(sent[3].content).toContain('无法识别的目标表「missing」');
     // 纠错说明不进表格数据边界：表格数据里不该出现报错。

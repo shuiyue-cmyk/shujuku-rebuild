@@ -72,12 +72,23 @@ const queryKey = computed(() => {
 // 每次发起查询换一代：迟到的旧结果（旧密钥、已卸载）不再落到界面上
 let generation = 0;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let controller: AbortController | null = null;
+
+function cancelPending(): void {
+  generation += 1;
+  if (debounceTimer !== null) clearTimeout(debounceTimer);
+  debounceTimer = null;
+  controller?.abort();
+  controller = null;
+}
 
 async function refresh(): Promise<void> {
-  const current = ++generation;
+  cancelPending();
+  const current = generation;
   if (!queryKey.value) return;
+  controller = new AbortController();
   try {
-    const result = await fetchOpencodeGoUsage_ACU(props.url.trim(), props.apiKey.trim());
+    const result = await fetchOpencodeGoUsage_ACU(props.url.trim(), props.apiKey.trim(), controller.signal);
     if (current !== generation) return;
     usage.value = result;
     error.value = '';
@@ -85,14 +96,15 @@ async function refresh(): Promise<void> {
     if (current !== generation) return;
     usage.value = null;
     error.value = String(e?.message || e || '未知错误');
+  } finally {
+    if (current === generation) controller = null;
   }
 }
 
 watch(queryKey, () => {
-  generation += 1;
+  cancelPending();
   usage.value = null;
   error.value = '';
-  if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = queryKey.value ? setTimeout(() => { debounceTimer = null; void refresh(); }, QUERY_DEBOUNCE_MS) : null;
 }, { immediate: true });
 
@@ -100,8 +112,7 @@ const offFillRunEnded = onTableFillRunEnded_ACU(() => { void refresh(); });
 
 onBeforeUnmount(() => {
   offFillRunEnded();
-  if (debounceTimer) clearTimeout(debounceTimer);
-  generation += 1;
+  cancelPending();
 });
 
 function formatPercent(percent: number): string {

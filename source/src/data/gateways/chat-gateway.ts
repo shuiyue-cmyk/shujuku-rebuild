@@ -10,6 +10,7 @@
 
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import { cleanChatName_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { mapWithBoundedConcurrency_ACU } from '../../shared/bounded-concurrency';
 import { getHostRequestHeaders_ACU } from './ai-gateway';
 
 /**
@@ -85,6 +86,31 @@ let chatSaveDirtyChatKey_ACU: string | null = null;
 let chatSaveInFlight_ACU: Promise<void> | null = null;
 let chatSaveLastRealSaveAt_ACU = 0;
 let chatSaveDeferTimer_ACU: ReturnType<typeof setTimeout> | null = null;
+let chatSaveRetryCount_ACU = 0;
+let chatSaveDiscardedSeq_ACU = 0;
+let chatSaveEpoch_ACU = 0;
+
+export function getOpenCharacterChatAvatar_ACU(): string | null {
+    const api = SillyTavern_API_ACU;
+    const id = api?.characterId;
+    if (api?.groupId || id == null || String(id).trim() === '') return null;
+    const index = Number(id);
+    if (!Number.isInteger(index) || index < 0) return null;
+    return api.characters?.[index]?.avatar || null;
+}
+
+let lastCharacterChatSaveAttempt_ACU: { avatar: string; name: string; at: number } | null = null;
+
+export function getLastCharacterChatSaveAttempt_ACU() {
+    return lastCharacterChatSaveAttempt_ACU;
+}
+
+function callHostSaveChat_ACU(): Promise<void> {
+    const avatar = getOpenCharacterChatAvatar_ACU();
+    const name = SillyTavern_API_ACU?.chatId;
+    if (avatar && name) lastCharacterChatSaveAttempt_ACU = { avatar, name: cleanChatName_ACU(String(name).trim()), at: Date.now() };
+    return SillyTavern_API_ACU.saveChat();
+}
 
 function currentChatSaveKey_ACU(): string | null {
     const api = SillyTavern_API_ACU as any;
@@ -92,8 +118,9 @@ function currentChatSaveKey_ACU(): string | null {
         const viaGetter = typeof api?.getCurrentChatId === 'function' ? api.getCurrentChatId() : undefined;
         // 空串不算有效 id、继续往下取：宿主切聊天的过渡期 getter 可能返回空串，按「同一聊天」处理会把
         // 上一聊天的待存改动补存进新聊天（此刻数组可能还是空的，等于把新聊天存空）
-        const key = [viaGetter, api?.chatId, api?.this_chid].find(value => value !== undefined && value !== null && String(value) !== '');
-        return key === undefined ? null : String(key);
+        const key = [viaGetter, api?.chatId].find(value => value != null && String(value).trim() !== '');
+        if (key === undefined) return null;
+        return JSON.stringify([api?.groupId ?? null, getOpenCharacterChatAvatar_ACU() ?? api?.characterId ?? api?.this_chid ?? null, key]);
     } catch {
         return null;
     }
@@ -108,11 +135,25 @@ function clearChatSaveDirty_ACU(): void {
     chatSaveDirtyChatKey_ACU = null;
 }
 
+function clearChatSaveTimer_ACU(): void {
+    if (chatSaveDeferTimer_ACU !== null) clearTimeout(chatSaveDeferTimer_ACU);
+    chatSaveDeferTimer_ACU = null;
+}
+
+export function discardCoalescedChatSaveOnChatChange_ACU(): void {
+    chatSaveEpoch_ACU += 1;
+    clearChatSaveTimer_ACU();
+    chatSaveRetryCount_ACU = 0;
+    if (!hasChatSaveDirty_ACU()) return;
+    chatSaveDiscardedSeq_ACU = chatSaveDirtySeq_ACU;
+    clearChatSaveDirty_ACU();
+}
+
 function markChatSaveDirty_ACU(): void {
     const key = currentChatSaveKey_ACU();
-    if (hasChatSaveDirty_ACU() && chatSaveDirtyChatKey_ACU !== null && key !== null && key !== chatSaveDirtyChatKey_ACU) {
+    if (hasChatSaveDirty_ACU() && key !== chatSaveDirtyChatKey_ACU) {
         logWarn_ACU('[ChatGateway] 存盘合并：聊天已切换，上一聊天尚未补存的改动作废。');
-        clearChatSaveDirty_ACU();
+        discardCoalescedChatSaveOnChatChange_ACU();
     }
     if (!hasChatSaveDirty_ACU()) chatSaveDirtyChatKey_ACU = key;
     chatSaveDirtySeq_ACU += 1;
@@ -121,11 +162,10 @@ function markChatSaveDirty_ACU(): void {
 /** 待存改动仍属当前聊天则返回 true；已切到别的聊天就作废旧改动并返回 false。 */
 function keepChatSaveDirtyIfSameChat_ACU(scene: string): boolean {
     // 宿主只能保存当前聊天，切换后旧聊天的待存改动只能作废。
-    if (chatSaveDirtyChatKey_ACU === null) return true;
     const key = currentChatSaveKey_ACU();
-    if (key === null || key === chatSaveDirtyChatKey_ACU) return true;
+    if (key === chatSaveDirtyChatKey_ACU) return true;
     logWarn_ACU(`[ChatGateway] 存盘合并：${scene}时聊天已切换，上一聊天尚未补存的改动作废。`);
-    clearChatSaveDirty_ACU();
+    discardCoalescedChatSaveOnChatChange_ACU();
     return false;
 }
 
@@ -136,10 +176,10 @@ function keepChatSaveDirtyIfSameChat_ACU(scene: string): boolean {
 async function runTrackedFullChatSave_ACU(save: () => Promise<void>): Promise<void> {
     // 本次保存只覆盖开始前记下的改动。在途新增改动留待下一次补存。
     const coveredSeq = chatSaveDirtySeq_ACU;
-    const sameChat = chatSaveDirtyChatKey_ACU === null || currentChatSaveKey_ACU() === null
-        || currentChatSaveKey_ACU() === chatSaveDirtyChatKey_ACU;
+    const sameChat = currentChatSaveKey_ACU() === chatSaveDirtyChatKey_ACU;
     await save();
     chatSaveLastRealSaveAt_ACU = Date.now();
+    chatSaveRetryCount_ACU = 0;
     if (sameChat && coveredSeq > chatSaveCoveredSeq_ACU) {
         chatSaveCoveredSeq_ACU = coveredSeq;
         if (!hasChatSaveDirty_ACU()) chatSaveDirtyChatKey_ACU = null;
@@ -147,7 +187,7 @@ async function runTrackedFullChatSave_ACU(save: () => Promise<void>): Promise<vo
 }
 
 async function saveChatToHostRaw_ACU(): Promise<void> {
-    await SillyTavern_API_ACU.saveChat();
+    await callHostSaveChat_ACU();
     notifyPostChatSaveListeners_ACU();
 }
 
@@ -160,27 +200,36 @@ export async function saveChatToHost_ACU(): Promise<void> {
         logWarn_ACU('[ChatGateway] saveChat 不可用，跳过保存');
         return;
     }
+    if (hasChatSaveDirty_ACU()) {
+        await saveChatToHostStrict_ACU();
+        return;
+    }
     await runTrackedFullChatSave_ACU(saveChatToHostRaw_ACU);
 }
 
 /** 合并真存盘环：存到没有新改动为止；整环只排一次宿主队列入口，重复调用复用在途的环。失败时改动保留。 */
 function startCoalescedRealChatSave_ACU(): Promise<void> {
     if (chatSaveInFlight_ACU) return chatSaveInFlight_ACU;
-    const run: Promise<void> = (async () => {
+    const run: Promise<void> = Promise.resolve().then(async () => {
         while (hasChatSaveDirty_ACU()) {
             if (!keepChatSaveDirtyIfSameChat_ACU('补存')) break;
             await saveChatToHostStrict_ACU();
         }
-    })().finally(() => {
+    }).catch(error => {
+        if (hasChatSaveDirty_ACU() && chatSaveRetryCount_ACU < 3) {
+            clearChatSaveTimer_ACU();
+            armChatSaveDeferTimer_ACU(5000 * ++chatSaveRetryCount_ACU);
+        }
+        throw error;
+    }).finally(() => {
         if (chatSaveInFlight_ACU === run) chatSaveInFlight_ACU = null;
     });
     chatSaveInFlight_ACU = run;
     return run;
 }
 
-function armChatSaveDeferTimer_ACU(): void {
+function armChatSaveDeferTimer_ACU(delay = Math.max(0, CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU - (Date.now() - chatSaveLastRealSaveAt_ACU))): void {
     if (chatSaveDeferTimer_ACU !== null) return;
-    const delay = Math.max(0, CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU - (Date.now() - chatSaveLastRealSaveAt_ACU));
     chatSaveDeferTimer_ACU = setTimeout(() => {
         chatSaveDeferTimer_ACU = null;
         if (!hasChatSaveDirty_ACU() || chatSaveInFlight_ACU) return;
@@ -195,9 +244,10 @@ function armChatSaveDeferTimer_ACU(): void {
  * 开启填表运行窗口（可嵌套：并发分组、外层编排各开一层）。开窗时把节流时钟拨到当前，
  * 窗口内的第一批也走延迟，而不是因为距上次存盘已久立刻真存。
  */
-export function beginChatSaveCoalescing_ACU(): void {
+export function beginChatSaveCoalescing_ACU(): number {
     if (chatSaveCoalesceDepth_ACU === 0) chatSaveLastRealSaveAt_ACU = Math.max(chatSaveLastRealSaveAt_ACU, Date.now());
     chatSaveCoalesceDepth_ACU += 1;
+    return chatSaveEpoch_ACU;
 }
 
 /** 结束一层运行窗口；最外层结束时补存窗口内记下的改动（永不抛）。 */
@@ -235,10 +285,7 @@ export async function saveChatToHostCoalesced_ACU(): Promise<void> {
  */
 export async function forceFlushChatSave_ACU(): Promise<void> {
     try {
-        if (chatSaveDeferTimer_ACU !== null) {
-            clearTimeout(chatSaveDeferTimer_ACU);
-            chatSaveDeferTimer_ACU = null;
-        }
+        clearChatSaveTimer_ACU();
         if (chatSaveInFlight_ACU) {
             try { await chatSaveInFlight_ACU; } catch { /* 下面按剩余改动重试 */ }
         }
@@ -250,11 +297,12 @@ export async function forceFlushChatSave_ACU(): Promise<void> {
     }
 }
 
-export async function confirmCoalescedChatSave_ACU(): Promise<void> {
+export async function confirmCoalescedChatSave_ACU(expectedEpoch = chatSaveEpoch_ACU): Promise<void> {
+    if (expectedEpoch !== chatSaveEpoch_ACU) throw new Error('聊天已切换，无法确认原聊天的填表结果已保存。');
     const hadPending = hasChatSaveDirty_ACU();
-    const pendingChatKey = chatSaveDirtyChatKey_ACU;
+    const discardedSeq = chatSaveDiscardedSeq_ACU;
     await forceFlushChatSave_ACU();
-    if (hasChatSaveDirty_ACU() || (hadPending && pendingChatKey !== null && currentChatSaveKey_ACU() !== pendingChatKey)) {
+    if (expectedEpoch !== chatSaveEpoch_ACU || hasChatSaveDirty_ACU() || (hadPending && discardedSeq !== chatSaveDiscardedSeq_ACU)) {
         throw new Error('填表结果未能确认保存到聊天。');
     }
 }
@@ -295,6 +343,12 @@ export function installChatSavePageHideFlush_ACU(): void {
         }
         if (typeof win?.addEventListener === 'function') {
             win.addEventListener('pagehide', () => { void flushChatSaveOnPageHidden_ACU('pagehide'); });
+            win.addEventListener('beforeunload', (event: BeforeUnloadEvent) => {
+                if (!hasChatSaveDirty_ACU() || !keepChatSaveDirtyIfSameChat_ACU('页面关闭')) return;
+                void forceFlushChatSave_ACU();
+                event.preventDefault();
+                event.returnValue = true;
+            });
             installed = true;
         }
     } catch (error: any) {
@@ -309,6 +363,9 @@ export function resetChatSaveCoalescerForTests_ACU(): void {
     chatSaveDeferTimer_ACU = null;
     chatSaveCoalesceDepth_ACU = 0;
     chatSaveDirtySeq_ACU = 0;
+    chatSaveDiscardedSeq_ACU = 0;
+    chatSaveEpoch_ACU = 0;
+    chatSaveRetryCount_ACU = 0;
     chatSaveCoveredSeq_ACU = 0;
     chatSaveDirtyChatKey_ACU = null;
     chatSaveInFlight_ACU = null;
@@ -347,14 +404,16 @@ export async function saveChatToHostStrict_ACU(): Promise<void> {
     }
     try {
         // strict 全量存盘同样覆盖填表运行窗口里记下的改动（见上方合并调度）
-        await runTrackedFullChatSave_ACU(() => SillyTavern_API_ACU.saveChat());
+        await runTrackedFullChatSave_ACU(async () => {
+            await callHostSaveChat_ACU();
+            if (unloading) {
+                throw new Error('宿主页面在保存返回时已开始卸载（疑似 integrity 冲突未确认覆盖），中止本事务的破坏性变更。');
+            }
+        });
     } finally {
         for (const win of listenTargets) {
             try { win.removeEventListener('pagehide', markUnloading); } catch { /* 忽略 */ }
         }
-    }
-    if (unloading) {
-        throw new Error('宿主页面在保存返回时已开始卸载（疑似 integrity 冲突未确认覆盖），中止本事务的破坏性变更。');
     }
     notifyPostChatSaveListeners_ACU();
 }
@@ -465,20 +524,6 @@ export async function fetchCharacterChatNames_ACU(avatar: string): Promise<Set<s
 }
 
 /**
- * 按宿主的删除接口删掉某个角色的一个聊天文件（TT deleteCharacterChat 同一请求体）。
- * 只删文件：不发 CHAT_DELETED、不动当前打开的聊天，调用方须确认它不是打开中的聊天。
- */
-export async function deleteCharacterChatFile_ACU(avatar: string, chatName: string): Promise<boolean> {
-    const response = await fetch('/api/chats/delete', {
-        method: 'POST',
-        headers: buildHostJsonRequestHeaders_ACU(),
-        body: JSON.stringify({ chatfile: `${chatName}.jsonl`, avatar_url: avatar }),
-    });
-    if (!response.ok) logWarn_ACU(`[ChatGateway] 删除聊天文件失败（HTTP ${response.status}）：${avatar} / ${chatName}`);
-    return response.ok;
-}
-
-/**
  * 枚举宿主上全部存活聊天的归一化名称（角色聊天 + 群组聊天）。
  *
  * 用于向量存档孤儿判定：只有确认某个 chatKey 在全酒馆范围内不存在同名存活聊天
@@ -495,16 +540,19 @@ export async function listAllHostChatNames_ACU(): Promise<Set<string> | null> {
         return null;
     }
     const names = new Set<string>();
-    for (const character of characters) {
-        // 缺头像标识就查不到这个角色的聊天，按枚举残缺处理，不能当成它没有聊天（上游 #39 修法）
-        const avatar = typeof character?.avatar === 'string' ? character.avatar.trim() : '';
-        if (!avatar) {
-            logWarn_ACU('[ChatGateway] 角色条目缺少头像标识，无法证明枚举完整');
-            return null;
-        }
-        const characterChatNames = await fetchCharacterChatNames_ACU(avatar);
-        if (!characterChatNames) return null;
-        characterChatNames.forEach(name => names.add(name));
+    const avatars = characters.map(character => typeof character?.avatar === 'string' ? character.avatar.trim() : '');
+    if (avatars.some(avatar => !avatar)) {
+        logWarn_ACU('[ChatGateway] 角色条目缺少头像标识，无法证明枚举完整');
+        return null;
+    }
+    try {
+        await mapWithBoundedConcurrency_ACU([...new Set(avatars)], 4, async avatar => {
+            const characterChatNames = await fetchCharacterChatNames_ACU(avatar);
+            if (!characterChatNames) throw new Error('角色聊天列表不完整');
+            characterChatNames.forEach(name => names.add(name));
+        });
+    } catch {
+        return null;
     }
     try {
         const groups = (globalThis as any).SillyTavern?.getContext?.()?.groups

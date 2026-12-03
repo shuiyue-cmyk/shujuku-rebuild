@@ -144,11 +144,11 @@ function maskSensitiveStringPatterns_ACU(text: string): string {
     // 16 位阈值避免误伤英文词（如 "basic authentication"）
     .replace(/\b(bearer|basic)\s+[a-z0-9._~+/=-]{16,}/gi, '$1 ***')
     // [L3b] JSON 引号键名形态："apiKey":"xxx" 等
-    .replace(/("[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie)"\s*:\s*")([^"]+)(")/gi, '$1***$3')
+    .replace(/("[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi, '$1***$3')
     // 裸形态脱敏：apiKey=xxx / token: xxx / embeddingApiKey=xxx / cookie=xxx（日志形态），
     // 值支持带引号（api_key="SECRET"）与不带引号两种；值以 bearer/basic 开头的
     // （如 Authorization: Bearer xxx）交由上方既有规则处理，避免双重掩码。
-    .replace(/\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie))\b(\s*[:=]\s*)("[^"]*"|'[^']*|(?!bearer\b|basic\b)[^\s"',;}\n]+)/gi, '$1$2***')
+    .replace(/\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie))\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n]+)/gi, '$1$2***')
     // URL 查询参数形态：Gemini 转接以 ?key= 发出密钥，上游/中转可能把请求 URL 回显进错误体。
     // 只认紧跟 ? 或 & 的参数名，避免误伤裸 key/auth 词（keyboard、authority 之类）。
     .replace(/([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)\s*=\s*)([^&#\s"',;}<>\\]+)/gi, '$1***')

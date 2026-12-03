@@ -9,6 +9,7 @@
 import { getCurrentCharSettings_ACU } from '../settings/settings-readers';
 import { getCombinedWorldbookContent_ACU } from '../worldbook/pipeline';
 import { resolvePreTakeoverWorldbookSnapshot_ACU } from '../agent/agent-worldbook-takeover';
+import { createLorebookReadContext_ACU } from '../worldbook/read-context';
 import { logWarn_ACU } from '../../shared/utils';
 
 export type DecisionRecallWorldbookSource_ACU = 'character' | 'manual' | 'active';
@@ -34,13 +35,27 @@ export function getCurrentDecisionRecallWorldbookConfig_ACU(): DecisionRecallWor
 }
 
 /** 打分时附加的世界书正文；绿灯条目的关键词按 scanText（前文与本轮输入）触发。没有可带的条目时返回空串。 */
-export async function loadDecisionRecallWorldbookContent_ACU(scanText: string): Promise<string> {
+export async function loadDecisionRecallWorldbookContent_ACU(scanText: string, signal?: AbortSignal): Promise<string> {
   const worldbookConfig = getCurrentDecisionRecallWorldbookConfig_ACU();
+  if (worldbookConfig.source === 'manual' && worldbookConfig.manualSelection.length === 0) return '';
+  const readContext = createLorebookReadContext_ACU({ source: 'decision_recall', isAborted: () => signal?.aborted === true });
+  try {
+    return await loadContentWithContext_ACU(scanText, worldbookConfig, readContext);
+  } finally {
+    readContext.dispose();
+  }
+}
+
+async function loadContentWithContext_ACU(
+  scanText: string,
+  worldbookConfig: DecisionRecallWorldbookConfig_ACU,
+  readContext: ReturnType<typeof createLorebookReadContext_ACU>,
+): Promise<string> {
   // 与填表同口径：Agent 接管生效时按接管前的条目状态取舍；快照读不到就按当前状态
   let entryStateSnapshot: unknown;
   let entryStateSnapshotSignature = '';
   try {
-    const resolved = await resolvePreTakeoverWorldbookSnapshot_ACU();
+    const resolved = await resolvePreTakeoverWorldbookSnapshot_ACU(readContext);
     entryStateSnapshot = resolved.snapshot;
     entryStateSnapshotSignature = resolved.expectedSignature;
   } catch (error) {
@@ -48,6 +63,7 @@ export async function loadDecisionRecallWorldbookContent_ACU(scanText: string): 
   }
   return getCombinedWorldbookContent_ACU(scanText, {
     worldbookConfig,
+    readContext,
     entryStateView: 'pre_takeover',
     entryStateSnapshot,
     entryStateSnapshotSignature,

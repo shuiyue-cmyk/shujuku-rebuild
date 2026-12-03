@@ -3,6 +3,7 @@
  *
  * 与正文替换的「替换前判定」完全独立：自定义接口与三家预设的地址、Key 与模型各存各的，切换服务商不丢另一家的设置。
  */
+import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
 import { DECISION_API_URL_ACU, SILICONFLOW_DECISION_API_URL_ACU } from '../optimization/decision-gate';
 import { DEFAULT_DECISION_MODEL_ACU, DEFAULT_SILICONFLOW_DECISION_MODEL_ACU } from '../../shared/decision-gate-defaults';
 import {
@@ -109,6 +110,7 @@ export interface DecisionRecallEndpoint_ACU {
   model: string;
   /** 还没填好的一项（「接口地址」「模型名」「Key」）；填好了是空串。没填好时不打分，只带固定的最新几条。 */
   missing: string;
+  endpointError?: string;
 }
 
 /** 当前所选服务商的接口地址、Key 与模型。自定义接口的 Key 可留空（本地或不需要鉴权的接口）。 */
@@ -116,8 +118,20 @@ export function resolveDecisionRecallEndpoint_ACU(settings: DecisionRecallSettin
   const label = DECISION_RECALL_PROVIDER_LABELS_ACU[settings.provider];
   const preset = (url: string, apiKey: string, model: string) => ({ label, url, apiKey, model, missing: apiKey ? '' : 'Key' });
   if (settings.provider === 'custom') {
-    const missing = !/^https?:\/\//i.test(settings.customUrl) ? '接口地址' : (!settings.customModel ? '模型名' : '');
-    return { label, url: settings.customUrl, apiKey: settings.customApiKey, model: settings.customModel, missing };
+    const url = settings.customUrl.trim();
+    let endpointError: string | undefined;
+    if (url) {
+      try {
+        if (!/^https?:\/\//i.test(url)) throw new Error('请输入完整的 HTTP 或 HTTPS 接口地址。');
+        assertSafeHttpEndpoint_ACU(url);
+        const { username, password } = new URL(url);
+        if (username || password) throw new Error('请把密钥填写在 Key 栏。');
+      } catch (error) {
+        endpointError = error instanceof Error ? error.message : '接口地址无法使用。';
+      }
+    }
+    const missing = !url || endpointError ? '接口地址' : (!settings.customModel ? '模型名' : '');
+    return { label, url, apiKey: settings.customApiKey, model: settings.customModel, missing, ...(endpointError ? { endpointError } : {}) };
   }
   if (settings.provider === 'openrouter') return preset(DECISION_API_URL_ACU, settings.openrouterApiKey, settings.openrouterModel);
   if (settings.provider === 'aihubmix') return preset(AIHUBMIX_DECISION_API_URL_ACU, settings.aihubmixApiKey, settings.aihubmixModel);

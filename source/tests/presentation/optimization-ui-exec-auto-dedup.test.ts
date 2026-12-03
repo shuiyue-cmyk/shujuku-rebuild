@@ -64,6 +64,7 @@ vi.mock('../../src/service/plot/plot-state', () => ({
   _set_currentPlotTaskEditorId_ACU: vi.fn(),
 }));
 vi.mock('../../src/presentation/theme/toast', () => ({ showToastr_ACU: h.toast }));
+vi.mock('../../src/data/gateways/chat-gateway', () => ({ getChatArray_ACU: () => h.chat }));
 vi.mock('../../src/service/chat/chat-service', () => ({
   getChatArray_ACU: () => h.chat,
   replaceChatMessage_ACU: (...args: any[]) => h.replace(...(args as [number, string])),
@@ -82,6 +83,7 @@ vi.mock('../../src/presentation/dom-utils', () => ({
   })(),
 }));
 vi.mock('../../src/service/runtime/state-manager', () => ({
+  currentChatFileIdentifier_ACU: 'chat-test',
   settings_ACU: { contentOptimizationSettings: {} },
 }));
 vi.mock('../../src/shared/html-helpers', () => ({ escapeHtml_ACU: (value: any) => String(value) }));

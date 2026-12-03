@@ -75,6 +75,7 @@ const GUARD_TARGET_LABELS: Record<ScopeGuardTarget_ACU, string> = {
   optimize: '正文替换',
   template: '改表助手',
   summary: '交火模式（总结索引）',
+  tokenSavings: '节省用量（内容压缩）',
   worldbook: '外部脚本调用',
 };
 const GUARD_TARGETS = SCOPE_GUARD_TARGET_KEYS_ACU.map(key => ({ key, label: GUARD_TARGET_LABELS[key] }));

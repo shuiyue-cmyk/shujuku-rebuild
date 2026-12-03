@@ -501,12 +501,10 @@ export async function runTableWriteTransaction_ACU<T>(
         for (const unit of writeSet) {
           const sheetKey = getConflictSheetKey_ACU(unit);
           if (!sheetKey) continue;
-          // 基线未覆盖该表（例如模板路径用 all 捕获、提交时才确定具体表）：
-          // 无逐表版本可比，保持放行——这是模板切回场景的既有语义（误杀修复）。
-          if (!(sheetKey in base.sheets)) continue;
-          const baseEffective = Math.max(base.sheets[sheetKey], base.allRevision);
+          if (!base.all && !(sheetKey in base.sheets)) continue;
+          const baseEffective = base.all ? base.global : Math.max(base.sheets[sheetKey], base.allRevision);
           const currentEffective = Math.max(state.sheets.get(sheetKey) || 0, state.allRevision);
-          if (baseEffective !== currentEffective) {
+          if (base.all ? currentEffective > baseEffective : currentEffective !== baseEffective) {
             throw new Error(
               `runtime revision conflict: ${label}: sheetKey=${sheetKey} 基线已过期（base=${baseEffective}, current=${currentEffective}），请重新读取当前表格后重试。`,
             );

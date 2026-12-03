@@ -1,3 +1,4 @@
+import { reportVectorIndexFileDeleted_ACU } from '../../shared/vector-index-file-events';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import { logWarn_ACU } from '../../shared/utils';
 import { sha256Base64UrlSync_ACU } from '../../shared/sha256-sync';
@@ -634,6 +635,7 @@ export async function deleteVectorIndexFile_ACU(path: string): Promise<VectorInd
             }, '删除交火向量文件');
             if (response.ok) {
                 preferredDeletePrefixLabel_ACU = candidate.label;
+                reportVectorIndexFileDeleted_ACU(normalizedPath);
                 return { ok: true, path: normalizedPath };
             }
             const detail = await response.text().catch(() => response.statusText);
@@ -653,6 +655,7 @@ export async function deleteVectorIndexFile_ACU(path: string): Promise<VectorInd
     if (notFoundSeen) {
         const probe = await probeVectorIndexFile_ACU(normalizedPath);
         if (probe === 'missing') {
+            reportVectorIndexFileDeleted_ACU(normalizedPath);
             return { ok: true, path: normalizedPath };
         }
         probeNote = probe === 'present'

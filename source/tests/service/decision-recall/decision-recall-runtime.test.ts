@@ -74,6 +74,27 @@ const codes = (rows: DecisionRecallRow_ACU[]) => rows.map(row => row.indexCode);
 const noSleep = async () => {};
 
 describe('runDecisionRecall_ACU', () => {
+  it('自定义远程明文端点不会发送请求', async () => {
+    const fetch = scoringFetch(() => 3);
+    const result = await runDecisionRecall_ACU({
+      userInput: '输入',
+      settings: settings({ provider: 'custom', customUrl: 'http://remote.example.com/api', customModel: 'm' }),
+    }, { sources: makeSources(makeRows(12)), fetch });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: 'ok', missingField: '接口地址', selected: expect.any(Array) });
+  });
+
+  it('世界书读取错误时仍能打分，服务商回显的自定义密钥被抹除', async () => {
+    const customApiKey = 'local-test-credential';
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ error: { message: `invalid ${customApiKey}` } }), { status: 401 }));
+    const result = await runDecisionRecall_ACU({
+      userInput: '输入',
+      settings: settings({ provider: 'custom', customUrl: 'https://remote.example.com/api', customModel: 'm', customApiKey }),
+    }, { sources: makeSources(makeRows(12), null, [], async () => { throw new Error('书暂时读不到'); }), fetch });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ status: 'ok', failedBatchCount: 1, errors: ['HTTP 401：invalid ***'] });
+  });
+
   it('最新 5 条固定带上，其余打分后取最高的 3 条，按表号顺序排列', async () => {
     const fetch = scoringFetch(code => ({ AM0002: 5, AM0004: 4, AM0007: 4 } as Record<string, number>)[code] ?? 1);
     const result = await runDecisionRecall_ACU({ userInput: '我回到旧宅', settings: settings() }, { sources: makeSources(makeRows(12)), fetch, sleep: noSleep });

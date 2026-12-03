@@ -102,7 +102,8 @@ function readRowScore_ACU(answer: any): DecisionRecallScore_ACU | null {
     weighted += probability * level.score;
     total += probability;
   }
-  if (total > 0) return { score: weighted / total };
+  const score = weighted / total;
+  if (total > 0 && Number.isFinite(score)) return { score };
   const chosen = LEVEL_SCORE_BY_LABEL_ACU.get(choice);
   return chosen === undefined ? null : { score: chosen };
 }

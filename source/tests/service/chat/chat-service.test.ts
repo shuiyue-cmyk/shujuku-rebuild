@@ -172,7 +172,7 @@ beforeEach(() => {
       saved: true,
     };
   });
-  mockRunTableWriteTransaction.mockImplementation(async (_options: any, task: any) => task());
+  mockRunTableWriteTransaction.mockImplementation(async (_options: any, task: any) => task({ runCommit: (commit: () => Promise<unknown>) => commit() }));
   mockLoadTableStateFromFramesV2.mockResolvedValue({
     sheet_0: { name: '物品表', content: [['row_id', '物品名'], ['1', '剑']] },
   });
@@ -3537,6 +3537,21 @@ describe('establishManualRefillTemplateRoot_ACU', () => {
 
   beforeEach(() => {
     mockSaveChatToHostStrict.mockResolvedValue(undefined);
+    mockRunTableWriteTransaction.mockImplementation(async (options, task) => {
+      if (options.guardChatSwitch && options.chatKey && options.chatKey !== 'chat-test') throw new Error('聊天已切换');
+      return task({ runCommit: (commit: () => Promise<unknown>) => commit() });
+    });
+  });
+
+  it('拒绝将旧聊天开始的重填临时根写入当前聊天', async () => {
+    const chat = [makeEmptyFrameMessage('新聊天')];
+    mockGetChatArray.mockReturnValue(chat);
+    const result = await establishManualRefillTemplateRoot_ACU({
+      chatKey: 'old-chat', isolationKey: '', targetSheetKeys: ['sheet_0'], targetMessageIndices: [0], templateData,
+    } as Parameters<typeof establishManualRefillTemplateRoot_ACU>[0]);
+    expect(result.success).toBe(false);
+    expect(chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toBeUndefined();
+    expect(mockSaveChatToHostStrict).not.toHaveBeenCalled();
   });
 
   it('清理后全局无 full checkpoint 时，在 earliestV2FrameIndex 建立模板临时根', async () => {

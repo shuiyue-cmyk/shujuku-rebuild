@@ -114,6 +114,25 @@ describe('发送方式选择', () => {
 });
 
 describe('直接发送的协议改写', () => {
+  it('Claude 只发送一种采样参数并移除空文本段', () => {
+    const bridge = buildCustomApiRequestBody_ACU([...messages, { role: 'assistant', content: '' }], config({
+      sendChannel: 'direct', customApiFormat: 'claude_messages', temperature: 0.6, top_p: 0.9,
+    }));
+    const { body } = buildDirectProviderRequest_ACU(bridge);
+    expect(body.temperature).toBe(0.6);
+    expect(body).not.toHaveProperty('top_p');
+    expect(body.messages.flatMap((message: any) => message.content).every((part: any) => part.text)).toBe(true);
+  });
+
+  it('官方 Gemini 用专用密钥标头，中转与手写鉴权头仍可使用 Bearer', () => {
+    const official = { sendChannel: 'direct', customApiFormat: 'gemini_interactions', url: 'https://generativelanguage.googleapis.com' };
+    const headers = (overrides: object) => new Headers(buildDirectProviderRequest_ACU(buildCustomApiRequestBody_ACU(messages, config({ ...official, ...overrides }))).headers);
+    expect(headers({}).get('x-goog-api-key')).toBe('sk-direct');
+    expect(headers({}).has('Authorization')).toBe(false);
+    expect(headers({ url: 'https://proxy.example.com' }).get('Authorization')).toBe('Bearer sk-direct');
+    expect(headers({ requestHeaders: 'Authorization: Bearer custom-token' }).get('Authorization')).toBe('Bearer custom-token');
+  });
+
   it('Claude Messages：开头 system 进 system 字段、中部 system 按 user 发、同角色合并；密钥走 x-api-key', () => {
     const body = buildCustomApiRequestBody_ACU(messages, config({ sendChannel: 'direct', customApiFormat: 'claude_messages', reasoningEffort: 'high' }));
     const request = buildDirectProviderRequest_ACU(body);
@@ -130,7 +149,7 @@ describe('直接发送的协议改写', () => {
     expect(request.body.output_config).toEqual({ effort: 'high' });
     expect(request.body, '转接专用的 use_sysprompt 不发给上游').not.toHaveProperty('use_sysprompt');
     expect(request.body).not.toHaveProperty('temperature');
-    expect(request.body.top_p).toBe(0.95);
+    expect(request.body).not.toHaveProperty('top_p');
     expect(request.body.max_tokens).toBe(1000);
   });
 
@@ -192,6 +211,16 @@ describe('直接发送的协议改写', () => {
 });
 
 describe('直接发送的回复归一', () => {
+  it.each([
+    ['claude_messages', { stop_reason: 'refusal' }, 'content_filter'],
+    ['openai_responses', { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, 'length'],
+    ['gemini_interactions', { status: 'incomplete' }, 'length'],
+    ['gemini_generate_content', { candidates: [{ finishReason: 'SAFETY' }] }, 'content_filter'],
+    ['gemini_generate_content', { promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }, 'content_filter'],
+  ] as const)('%s 保留供应商的中断状态', (format, payload, expected) => {
+    expect(normalizeDirectProviderReply_ACU(payload, format)).toMatchObject({ choices: [{ finish_reason: expected }] });
+  });
+
   it.each(['max_tokens', 'model_context_window_exceeded'])('Claude 因 %s 截断后等待有效确认才保存填表', async reason => {
     const sql = "UPDATE inventory SET value = '新内容'";
     const reply = (stop_reason: string, name: string, input: object) => jsonResponse({

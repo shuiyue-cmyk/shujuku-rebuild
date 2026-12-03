@@ -191,15 +191,15 @@ const activePromptKind = ref<AgentPromptKind_ACU>('decision');
 const decisionDraft = ref<PromptSegment_ACU[]>([]);
 const skillifyDraft = ref<PromptSegment_ACU[]>([]);
 const promptDraftStale = ref(false);
-const promptBaseline = ref<{ decision: PromptSegment_ACU[]; skillify: PromptSegment_ACU[] }>({ decision: [], skillify: [] });
+const promptBaselineJson = ref(JSON.stringify({ decision: [], skillify: [] }));
 
 const isPromptDraftDirty = computed(() =>
-  JSON.stringify({ decision: decisionDraft.value, skillify: skillifyDraft.value }) !== JSON.stringify(promptBaseline.value),
+  JSON.stringify({ decision: decisionDraft.value, skillify: skillifyDraft.value }) !== promptBaselineJson.value,
 );
 const canSavePrompts = computed(() => agentControl.isReady.value && isPromptDraftDirty.value && !promptDraftStale.value);
 
 function cloneSegments(segments: PromptSegment_ACU[]): PromptSegment_ACU[] {
-  return JSON.parse(JSON.stringify(segments || [])) as PromptSegment_ACU[];
+  return (segments || []).map(segment => ({ ...segment }));
 }
 
 function syncPromptDraft(): void {
@@ -208,7 +208,7 @@ function syncPromptDraft(): void {
   decisionDraft.value = decision;
   skillifyDraft.value = skillify;
   promptDraftStale.value = false;
-  promptBaseline.value = { decision: cloneSegments(decision), skillify: cloneSegments(skillify) };
+  promptBaselineJson.value = JSON.stringify({ decision, skillify });
 }
 
 watch(() => props.open, (open) => {

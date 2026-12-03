@@ -141,7 +141,7 @@ interface SqlMutationIdentifierToken_ACU {
   start: number;
   end: number;
   value: string;
-  quote: '"' | '`' | '[' | null;
+  quote: '"' | '\'' | '`' | '[' | null;
   depth: number;
   commaBefore: boolean;
 }
@@ -157,7 +157,10 @@ function isSqlMutationIdentifierPart_ACU(char: string): boolean {
 }
 
 /** Tokenizes identifiers while deliberately skipping SQL strings and comments. */
-function tokenizeSqlMutationIdentifiers_ACU(statement: string): SqlMutationIdentifierToken_ACU[] {
+function tokenizeSqlMutationIdentifiers_ACU(statement: string, options: {
+  topLevelSeparators?: Array<{ char: string; index: number }>;
+  singleQuotedIdentifiers?: boolean;
+} = {}): SqlMutationIdentifierToken_ACU[] {
   const tokens: SqlMutationIdentifierToken_ACU[] = [];
   let index = 0;
   let depth = 0;
@@ -177,7 +180,7 @@ function tokenizeSqlMutationIdentifiers_ACU(statement: string): SqlMutationIdent
       index += 2;
       continue;
     }
-    if (char === "'") {
+    if (char === "'" && !options.singleQuotedIdentifiers) {
       index += 1;
       while (index < statement.length) {
         if (statement[index] !== "'") {
@@ -192,6 +195,7 @@ function tokenizeSqlMutationIdentifiers_ACU(statement: string): SqlMutationIdent
       if (index > statement.length || statement[index - 1] !== "'") throw new Error('SQL 字符串未闭合，无法安全重绑定表名。');
       continue;
     }
+    if (depth === 0 && (char === ',' || char === '=')) options.topLevelSeparators?.push({ char, index });
     if (char === ',') {
       commaBeforeDepths.add(depth);
       index += 1;
@@ -208,7 +212,7 @@ function tokenizeSqlMutationIdentifiers_ACU(statement: string): SqlMutationIdent
       index += 1;
       continue;
     }
-    if (char === '"' || char === '`' || char === '[') {
+    if (char === '"' || char === '`' || char === '[' || char === "'") {
       const closing = char === '[' ? ']' : char;
       const start = index;
       let value = '';
@@ -1116,6 +1120,21 @@ function assertExternalWriteSkipsHiddenColumns_ACU(statements: string[], tableDa
   if (dmlStatements.length > 0) assertNoHiddenPhysicalColumnMutations_ACU(dmlStatements, tableData);
 }
 
+function assertExternalSqlStatements_ACU(statements: string[]): void {
+  for (const statement of statements) {
+    if (splitSqlStatements_ACU(statement, { strictQuotes: true }).length !== 1) {
+      throw new Error('原生 SQL 写入要求每条语句单独提交。');
+    }
+    const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
+    const action = tokens[getSqlMutationActionIndex_ACU(tokens)];
+    const keyword = action?.quote === null ? action.value.toUpperCase() : '';
+    if (['INSERT', 'REPLACE', 'UPDATE', 'DELETE', 'SELECT'].includes(keyword)) continue;
+    const objectType = tokens[isSqlMutationKeyword_ACU(tokens[1], 'UNIQUE') ? 2 : 1];
+    if (['CREATE', 'ALTER', 'DROP'].includes(keyword) && ['TABLE', 'INDEX'].some(type => isSqlMutationKeyword_ACU(objectType, type))) continue;
+    throw new Error(`原生 SQL 写入不允许执行 ${keyword || '无法识别的命令'}。`);
+  }
+}
+
 /**
  * Rejects AI-authored INSERT/UPDATE assignments that target hidden physical
  * columns. It deliberately reuses the mutation tokenizer so strings and
@@ -1155,15 +1174,18 @@ export function assertNoHiddenPhysicalColumnMutations_ACU(
     if (!new Set(['INSERT', 'REPLACE', 'UPDATE', 'DELETE']).has(actionKeyword)) {
       throw new Error(`SQLite 填表仅允许 INSERT、REPLACE、UPDATE、DELETE 数据变更语句，收到：${action?.value || 'empty'}。禁止输出 CREATE、ALTER、DROP、事务或查询语句。`);
     }
-    if (actionKeyword === 'UPDATE') assertUpdateDoesNotAssignRowId_ACU(tokens, actionIndex);
     const target = getSqlMutationTargetToken_ACU(statement, tokens);
     const resolved = sheetsByAlias.get(canonicalizeTableAliasForHiddenProtection_ACU(target.value));
-    if (resolved === undefined) continue;
     if (resolved === null) {
       const error = new Error(`无法唯一解析隐藏列保护的 SQL 目标表：${target.value}。该名称同时指向多张物理表。`);
       Object.defineProperty(error, 'code', { value: 'SQL_ALIAS_AMBIGUOUS_ACU', enumerable: false });
       throw error;
     }
+    if (actionKeyword === 'UPDATE') {
+      const physicalColumns = resolved ? getSheetColumnProjection_ACU(resolved.sheet).columns : [];
+      assertUpdateDoesNotAssignRowId_ACU(statement, tokens, actionIndex, physicalColumns.map(column => column.physicalName));
+    }
+    if (resolved === undefined) continue;
     const hidden = new Set(getSheetColumnProjection_ACU(resolved.sheet).hiddenPhysicalColumns.map(name => name.toLowerCase()));
     if (hidden.size === 0) continue;
 
@@ -1192,19 +1214,27 @@ export function assertNoHiddenPhysicalColumnMutations_ACU(
  * row_id 由系统分配：AI 用 UPDATE 改行号时，行锁按旧行号把整行补回、新行号那份也留着，
  * 表里就多出一条重复行。只拦 SET 里的赋值目标；拿 row_id 做条件或取值照常放行。
  */
-function assertUpdateDoesNotAssignRowId_ACU(tokens: SqlMutationIdentifierToken_ACU[], actionIndex: number): void {
+function assertUpdateDoesNotAssignRowId_ACU(statement: string, tokens: SqlMutationIdentifierToken_ACU[], actionIndex: number, physicalColumns: string[]): void {
   const setIndex = tokens.findIndex((token, index) => index > actionIndex
     && token.depth === 0
     && token.quote === null
     && token.value.toUpperCase() === 'SET');
   if (setIndex === -1) return;
-  for (let index = setIndex + 1; index < tokens.length; index++) {
-    const token = tokens[index];
-    if (token.depth !== 0) continue;
-    if (token.quote === null && ['WHERE', 'FROM', 'RETURNING'].includes(token.value.toUpperCase())) return;
-    const isAssignmentTarget = index === setIndex + 1 || token.commaBefore;
-    if (isAssignmentTarget && token.value.toLowerCase() === 'row_id') {
-      throw new Error('SQL 填表不允许用 UPDATE 改写 row_id（行号由系统分配）：要改内容请改业务列，要删行请用 DELETE。');
+  const end = tokens.slice(setIndex + 1).find(token => token.depth === 0 && token.quote === null
+    && ['WHERE', 'FROM', 'RETURNING'].includes(token.value.toUpperCase()))?.start ?? statement.length;
+  const assignments = statement.slice(tokens[setIndex].end, end);
+  const separators: Array<{ char: string; index: number }> = [];
+  tokenizeSqlMutationIdentifiers_ACU(assignments, { topLevelSeparators: separators });
+  let assignmentStart: number | null = 0;
+  const rowIdAliases = new Set(['rowid', '_rowid_', 'oid'].filter(alias => !physicalColumns.some(name => name.toLowerCase() === alias)));
+  for (const { char, index } of separators) {
+    if (char === ',') assignmentStart = index + 1;
+    else if (assignmentStart !== null) {
+      const lhs = tokenizeSqlMutationIdentifiers_ACU(assignments.slice(assignmentStart, index), { singleQuotedIdentifiers: true });
+      if (lhs.some(token => token.value.toLowerCase() === 'row_id' || rowIdAliases.has(token.value.toLowerCase()))) {
+        throw new Error('SQL 不允许用 UPDATE 改写 row_id（行号由系统分配）：要改内容请改业务列，要删行请用 DELETE。');
+      }
+      assignmentStart = null;
     }
   }
 }
@@ -2138,7 +2168,8 @@ export class SqlTableService implements ITableStorageProvider {
     this._ensureTablesFromTemplate();
     try {
       // 对 SQL 做规范化：结构字符兼容化 + 受约束字段值规范化
-      const normalizedSql = normalizeStatementValues(normalizeSqlStructure(sql));
+      const [normalizedSql, ...otherStatements] = splitSqlStatements_ACU(normalizeStatementValues(normalizeSqlStructure(sql)), { strictQuotes: true });
+      if (!normalizedSql || otherStatements.length > 0) throw new Error('原生 SQL 单条写入只接受一条语句，请使用批量接口提交多条语句。');
       const runtimeSql = rebindSqlMutationIdentifiers_ACU(
         [normalizedSql],
         (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU,
@@ -2167,6 +2198,7 @@ export class SqlTableService implements ITableStorageProvider {
     statements: string[],
     paramsList?: ((string | number | null)[] | undefined)[],
   ): { totalChanges: number } {
+    assertExternalSqlStatements_ACU(statements);
     const lookupData = (this._readCanonicalView_ACU() || { mate: DEFAULT_MATE_ACU }) as TableDataObject_ACU;
     assertExternalWriteSkipsHiddenColumns_ACU(statements, lookupData);
     if (!hasAnyTableLocksInCurrentScope_ACU()) return this.engine.runBatch(statements, paramsList);
@@ -2735,6 +2767,9 @@ function enforceTableLocksAfterSqlApply_ACU(
       parseDDLColumnInfos_ACU(resolvedDdl.effectiveDDL).map(info => [info.sqlName, info.declaredType]),
     );
     const afterContent = (interimData as any)?.[sheetKey]?.content;
+    if (options.detectOnly && !Array.isArray(afterContent)) {
+      throw new Error(`SQL 写入不允许移除含有锁定内容的表：${beforeSheet.name || sheetKey}。`);
+    }
     const plan = buildLockRevertPlanForSheet_ACU({
       sheetKey,
       displayTableName: String(beforeSheet.name || sheetKey),

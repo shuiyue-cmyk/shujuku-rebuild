@@ -724,6 +724,7 @@ async function validateAppendedOperationsReplayCandidate_ACU(
     // 改写早期快照后，后续增量仍会引用原有行身份。保存前也要验证后缀能严格回放。
     const suffixReplay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
       updateRuntimeState: false,
+      yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
       compatibilityMode: 'disabled',
     });
     if (suffixReplay?.baseKind === 'compat_tolerant_replay') {
@@ -2353,20 +2354,21 @@ async function persistTableMutationLogV2Core_ACU(
   // `afterData` here would capture the current operation and then append it a
   // second time, so the checkpoint must come from the replay before this call
   // mutates the frame.
-  let provisionalConvergenceReplay: Awaited<ReturnType<typeof loadTableStateFromFramesV2Detailed_ACU>> | null = null;
+  const loadReplayBeforeAppend = () => loadTableStateFromFramesV2Detailed_ACU(preWriteChat, isolationKey, {
+    maxMessageIndex: target.index,
+    updateRuntimeState: false,
+    yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
+    ...(boundaryReplayEvidence ? { replayEvidence: boundaryReplayEvidence } : {}),
+    performanceRunId: options.performanceRunId,
+    performanceParentSpanId: options.performanceParentSpanId,
+  });
+  type PreWriteReplay = Awaited<ReturnType<typeof loadReplayBeforeAppend>>;
+  let replayBeforeAppend: PreWriteReplay | undefined;
+  let provisionalConvergenceReplay: PreWriteReplay = null;
   if (hasExistingCheckpoint && writesReplayArtifact) {
     let replay;
     try {
-      replay = await loadTableStateFromFramesV2Detailed_ACU(preWriteChat, isolationKey, {
-        maxMessageIndex: target.index,
-        updateRuntimeState: false,
-        yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
-        ...(boundaryReplayEvidence ? { replayEvidence: boundaryReplayEvidence } : {}),
-        ...(options.performanceRunId ? { performanceRunId: options.performanceRunId } : {}),
-        ...(options.performanceParentSpanId
-          ? { performanceParentSpanId: options.performanceParentSpanId }
-          : {}),
-      });
+      replay = replayBeforeAppend = await loadReplayBeforeAppend();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { saved: false, error: `V2 写入前无法验证 provisional replay：${message}` };
@@ -2598,18 +2600,8 @@ async function persistTableMutationLogV2Core_ACU(
         .filter((sheetKey: unknown): sheetKey is string => typeof sheetKey === 'string' && sheetKey.startsWith('sheet_')),
     )];
     if (operationSheetKeys.length > 0) {
-      let replayBeforeAppend;
       try {
-        replayBeforeAppend = await loadTableStateFromFramesV2Detailed_ACU(preWriteChat, isolationKey, {
-          maxMessageIndex: target.index,
-          updateRuntimeState: false,
-          yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
-          ...(boundaryReplayEvidence ? { replayEvidence: boundaryReplayEvidence } : {}),
-          ...(options.performanceRunId ? { performanceRunId: options.performanceRunId } : {}),
-          ...(options.performanceParentSpanId
-            ? { performanceParentSpanId: options.performanceParentSpanId }
-            : {}),
-        });
+        if (replayBeforeAppend === undefined) replayBeforeAppend = await loadReplayBeforeAppend();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return { saved: false, error: `V2 无法确认 operation 执行前的 active sheet state，已拒绝写入：${message}` };
@@ -2746,17 +2738,17 @@ async function persistTableMutationLogV2Core_ACU(
     }
   }
   replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
+  const persistCandidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
   if (temporaryBaselineUpgrade || provisionalConvergenceReplay) {
-    const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
     const candidateValidationError = temporaryBaselineUpgrade
       ? await validateTemporaryBaselineUpgradeCandidate_ACU(
-        candidateChat,
+        persistCandidateChat,
         isolationKey,
         target.index,
         afterData,
       )
       : await validateProvisionalConvergenceCandidate_ACU(
-        candidateChat,
+        persistCandidateChat,
         isolationKey,
         target.index,
       );
@@ -2769,9 +2761,8 @@ async function persistTableMutationLogV2Core_ACU(
     // 追平 / 早期楼层写入的 operations 由 live 基底生成，回放却叠加在 ≤ 目标楼层的
     // 历史上；两者不一致的 entry 一旦落盘，整个聊天历史只能走兼容宽容回放，之后
     // 所有写路径都会被门闸拒绝——必须在这里拦住。
-    const candidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
     const candidateValidationError = await validateAppendedOperationsReplayCandidate_ACU(
-      candidateChat,
+      persistCandidateChat,
       isolationKey,
       target.index,
     );
@@ -2781,7 +2772,6 @@ async function persistTableMutationLogV2Core_ACU(
     options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_appended_operations_save');
   }
   {
-    const persistCandidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
     const mirrorViolation = assertSummaryVectorMirrorFrameInvariantsV2_ACU(
       persistCandidateChat,
       isolationKey,
@@ -3548,7 +3538,7 @@ export async function commitCurrentFloorTemplateScopeOnly_ACU(
         }
         throw error;
       }
-    }, []));
+    }));
   } catch (error: any) {
     const message = error?.message || String(error);
     if (/runtime revision conflict/i.test(message)) return { saved: false, error: `V2 stale_revision_conflict: ${message}` };

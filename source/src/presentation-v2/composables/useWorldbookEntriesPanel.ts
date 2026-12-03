@@ -4,7 +4,7 @@
  * 填表页与决策召回页共用同一套选法，差别只在读写哪份配置：
  * 不传 getConfig 时是当前角色的填表配置，决策召回页传它自己那份。
  */
-import { ref } from 'vue';
+import { onScopeDispose, ref } from 'vue';
 import { worldbookEntriesCopy } from '../copy/shared-copy';
 import {
   useFormFillWorldbookConfig,
@@ -14,9 +14,9 @@ import {
 import { useFormFillWorldbookEntries } from './useFormFillWorldbookEntries';
 import { useWorldbookSelector } from './useWorldbookSelector';
 
-export function useWorldbookEntriesPanel(getConfig?: WorldbookSourceConfigReader) {
+export function useWorldbookEntriesPanel(getConfig?: WorldbookSourceConfigReader, includeAgentGreenlights = true) {
   const config = useFormFillWorldbookConfig(getConfig);
-  const entries = useFormFillWorldbookEntries(getConfig);
+  const entries = useFormFillWorldbookEntries(getConfig, includeAgentGreenlights);
   const books = useWorldbookSelector();
 
   const filter = ref('');
@@ -37,6 +37,7 @@ export function useWorldbookEntriesPanel(getConfig?: WorldbookSourceConfigReader
   let refreshSeq = 0;
   async function refreshGroups(): Promise<void> {
     const seq = ++refreshSeq;
+    entries.cancelPending();
     const names = await config.resolveBookNames();
     if (seq !== refreshSeq) return;
     emptyText.value = resolveEmptyText(names);
@@ -66,10 +67,14 @@ export function useWorldbookEntriesPanel(getConfig?: WorldbookSourceConfigReader
 
   /** 从设置重读来源，重拉世界书列表与条目（挂载、切聊天时调用）。 */
   async function refresh(): Promise<void> {
+    const seq = ++refreshSeq;
+    entries.cancelPending();
     config.refreshFromSettings();
     await books.refresh();
-    await refreshGroups();
+    if (seq === refreshSeq) await refreshGroups();
   }
+
+  onScopeDispose(() => { refreshSeq += 1; entries.cancelPending(); });
 
   return { config, entries, books, filter, sourceLabel, emptyText, onSourceChange, onManualBookToggle, refresh };
 }

@@ -9,7 +9,7 @@ import { assertSafeHttpEndpoint_ACU, logDebug_ACU, logWarn_ACU } from '../../sha
 import { resolveApiConfigByPreset_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU } from '../settings/api-preset-service';
 import { acquirePresetRateLimitSlot_ACU } from './preset-rate-limiter';
 import { isDebugLogEnabled, maskSensitiveText_ACU } from '../../shared/log-buffer';
-import { markDirectSendBody_ACU, sendChatCompletionBody_ACU } from './direct-send';
+import { markDirectSendBody_ACU, sendChatCompletionBody_ACU, usesGoogleGeminiApiKey_ACU } from './direct-send';
 import { withScopeGuardPrompt_ACU } from './scope-guard-prompt';
 
 /**
@@ -67,10 +67,12 @@ export function withOpencodeSessionHeader_ACU(headersText: string, url: unknown,
     const namespacePart = normalizeOpencodeSessionNamespace_ACU(namespace);
     const modelPart = normalizeOpencodeSessionModel_ACU(model);
     const key = `${String(url).trim().replace(/\/+$/, '').toLowerCase()}\n${namespacePart}\n${modelPart}`;
-    let sessionId = OPENCODE_SESSION_IDS_ACU.get(key);
-    if (!sessionId) {
-        sessionId = newOpencodeSessionId_ACU();
-        OPENCODE_SESSION_IDS_ACU.set(key, sessionId);
+    const sessionId = OPENCODE_SESSION_IDS_ACU.get(key) ?? newOpencodeSessionId_ACU();
+    OPENCODE_SESSION_IDS_ACU.delete(key);
+    OPENCODE_SESSION_IDS_ACU.set(key, sessionId);
+    if (OPENCODE_SESSION_IDS_ACU.size > 64) {
+        const oldest = OPENCODE_SESSION_IDS_ACU.keys().next().value;
+        if (oldest !== undefined) OPENCODE_SESSION_IDS_ACU.delete(oldest);
     }
     const line = `x-opencode-session: ${sessionId}`;
     return base ? `${base}\n${line}` : line;
@@ -231,7 +233,7 @@ function composeCustomIncludeBodyUncached_ACU(
       };
       continue;
     }
-    merged[key] = pluginFields[key];
+    if (key !== 'thinking' || !Object.prototype.hasOwnProperty.call(merged, key)) merged[key] = pluginFields[key];
   }
   return { value: JSON.stringify(merged), diagnostic };
 }
@@ -298,7 +300,7 @@ function redactSensitiveApiHeadersForDebug_ACU(headersText: unknown): string {
   return String(headersText ?? '')
     .replace(/(Authorization\s*:\s*Bearer\s+)([^\s"',}\n]+)/gi, '$1***')
     .replace(/(Authorization\s*:\s*Basic\s+)([^\s"',}\n]+)/gi, '$1***')
-    .replace(/((?:x-)?api-key\s*:\s*)([^\s"',}\n]+)/gi, '$1***')
+    .replace(/^([^\S\r\n]*(?:(?:x-(?:goog-)?)?api-key|cookie|set-cookie)[^\S\r\n]*:[^\S\r\n]*).*$/gim, '$1***')
     .replace(/(x-opencode-session\s*:\s*)([^\s"',}\n]+)/gi, '$1***');
 }
 
@@ -415,24 +417,13 @@ function resolveReasoningControl_ACU(
     return { effort: false };
   }
   const effort = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(raw) ? raw : 'medium';
-  if (format === 'gemini_generate_content') return { effort: adaptGeminiReasoningEffort_ACU(effort, gemini) };
+  if (format === 'gemini_generate_content' || format === 'gemini_interactions') return { effort: adaptGeminiReasoningEffort_ACU(effort, gemini) };
   if (format === 'claude_messages') {
     const claudeEffort = effort === 'minimal' ? 'low' : effort === 'ultra' ? 'max' : effort;
     const needsThinking = isOpencodeGoEndpoint_ACU(url) && !/claude/i.test(String(model || ''));
     return { effort: claudeEffort, ...(needsThinking ? { thinking: { type: 'adaptive' } } : {}) };
   }
   return { effort };
-}
-
-/** 用户自定义请求体（YAML 映射或序列）顶层是否写了某个键；解析失败按已写处理（插件字段反正会被跳过）。 */
-function userBodyDefinesKey_ACU(userBodyParams: string, key: string): boolean {
-  if (!userBodyParams.trim()) return false;
-  try {
-    const parsed = parseYaml_ACU(userBodyParams);
-    return (Array.isArray(parsed) ? parsed : [parsed]).some(item => isRecord_ACU(item) && Object.prototype.hasOwnProperty.call(item, key));
-  } catch {
-    return true;
-  }
 }
 
 export function buildCustomApiRequestBody_ACU(
@@ -449,11 +440,14 @@ export function buildCustomApiRequestBody_ACU(
     : (effectiveApiConfig.model || '');
   const maxTokens = opts.maxTokens ?? effectiveApiConfig.max_tokens ?? effectiveApiConfig.maxTokens ?? 20000;
   const temperature = opts.temperature ?? effectiveApiConfig.temperature ?? 1.0;
-  const topP = opts.topP ?? effectiveApiConfig.top_p ?? effectiveApiConfig.topP ?? 0.95;
+  const sendChannel_ACU = normalizeApiSendChannel_ACU(effectiveApiConfig.sendChannel);
+  const directClaude = sendChannel_ACU === 'direct' && effectiveApiConfig.customApiFormat === 'claude_messages';
+  const topP = opts.topP ?? effectiveApiConfig.top_p ?? effectiveApiConfig.topP ?? (directClaude ? undefined : 0.95);
 
   // 基础 Authorization 头（apiKey 剥离换行，防请求头注入）
-  const apiKey = String(effectiveApiConfig.apiKey || '').replace(/[\r\n]+/g, '');
-  let headers = apiKey ? `Authorization: Bearer ${apiKey}` : '';
+  const apiKey = String(effectiveApiConfig.apiKey || '').replace(/[\r\n\0]+/g, '').trim();
+  const needsBearer = sendChannel_ACU !== 'direct' || !usesGoogleGeminiApiKey_ACU(effectiveApiConfig.url, effectiveApiConfig.customApiFormat);
+  let headers = apiKey && needsBearer ? `Authorization: Bearer ${apiKey}` : '';
   // 追加 requestHeaders（逐行清洗换行）
   if (effectiveApiConfig.requestHeaders) {
     const extra = String(effectiveApiConfig.requestHeaders).trim().replace(/[\r\n]+/g, '\n');
@@ -495,13 +489,13 @@ export function buildCustomApiRequestBody_ACU(
   const customApiFormat_ACU = (['openai_compat', 'openai_responses', 'claude_messages', 'gemini_interactions', 'gemini_generate_content'] as const).includes(effectiveApiConfig.customApiFormat as any)
     ? effectiveApiConfig.customApiFormat
     : 'openai_compat';
-  const geminiModel_ACU = customApiFormat_ACU === 'gemini_generate_content' ? parseGeminiModel_ACU(model) : null;
+  const geminiModel_ACU = customApiFormat_ACU === 'gemini_generate_content' || customApiFormat_ACU === 'gemini_interactions' ? parseGeminiModel_ACU(model) : null;
   // 思考强度（预设级优先）：'auto' 省略；非法值回退 medium；各协议的落地字段见 resolveReasoningControl_ACU
   const reasoningControl_ACU = resolveReasoningControl_ACU(
     String(effectiveApiConfig.reasoningEffort || settings_ACU.reasoningEffort || 'medium').trim().toLowerCase(),
     customApiFormat_ACU, model, effectiveApiConfig.url, geminiModel_ACU,
   );
-  if (reasoningControl_ACU.thinking && !userBodyDefinesKey_ACU(userBodyParams, 'thinking')) {
+  if (reasoningControl_ACU.thinking) {
     pluginFields.thinking = reasoningControl_ACU.thinking;
   }
   const composedIncludeBody = composeCustomIncludeBody_ACU(userBodyParams, pluginFields);
@@ -555,7 +549,7 @@ export function buildCustomApiRequestBody_ACU(
     model,
     max_tokens: maxTokens,
     temperature,
-    top_p: topP,
+    ...(topP !== undefined ? { top_p: topP } : {}),
     // 流式输出（预设级优先）：effectiveApiConfig.streamingEnabled 未定义时回退全局 settings_ACU.streamingEnabled
     stream: effectiveApiConfig.streamingEnabled !== undefined
       ? effectiveApiConfig.streamingEnabled === true
@@ -604,7 +598,6 @@ export function buildCustomApiRequestBody_ACU(
   };
 
   // 发送方式（预设级）：数据库直接发送时登记请求体，发送口据此直连端点；转接时请求体逐字不变。
-  const sendChannel_ACU = normalizeApiSendChannel_ACU(effectiveApiConfig.sendChannel);
   if (sendChannel_ACU === 'direct') markDirectSendBody_ACU(body);
 
   logDebug_ACU(`[API] 构建请求体: channel=${sendChannel_ACU}, model=${model}, reasoning_effort=${'reasoning_effort' in body ? String(body.reasoning_effort) : '(auto 省略)'}, stream=${body.stream}, temperature=${body.temperature}, max_tokens=${body.max_tokens}, exclude=${body.custom_exclude_body ? '有' : '无'}`);
@@ -839,7 +832,7 @@ const API_CONNECTION_TEST_MAX_TOKENS_ACU = 1024;
  */
 export async function testApiConnection_ACU(
     apiConfig: any,
-    options?: { nonPrefillSupport?: boolean; timeoutMs?: number },
+    options?: { nonPrefillSupport?: boolean; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<ApiConnectionTestResult_ACU> {
     const startedAt = Date.now();
     const elapsed = () => Date.now() - startedAt;
@@ -848,7 +841,12 @@ export async function testApiConnection_ACU(
     const timeoutMs = options?.timeoutMs ?? API_CONNECTION_TEST_TIMEOUT_MS_ACU;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const cancel = () => controller.abort();
+    const externalSignal = options?.signal;
+    if (externalSignal?.aborted) cancel();
+    externalSignal?.addEventListener('abort', cancel, { once: true });
     try {
+        if (controller.signal.aborted) return { ok: false, elapsedMs: elapsed(), error: '连接测试已取消。' };
         const presetMaxTokens = Number(apiConfig.max_tokens ?? apiConfig.maxTokens);
         const maxTokens = Number.isFinite(presetMaxTokens) && presetMaxTokens > 0
             ? Math.min(presetMaxTokens, API_CONNECTION_TEST_MAX_TOKENS_ACU)
@@ -864,6 +862,7 @@ export async function testApiConnection_ACU(
             ? { ok: true, elapsedMs: elapsed(), reply }
             : { ok: true, elapsedMs: elapsed(), reply: '', note: '已接通，但模型没有返回正文（思考可能占满了回复长度，或模型只返回了思考内容）。' };
     } catch (error: any) {
+        if (externalSignal?.aborted) return { ok: false, elapsedMs: elapsed(), error: '连接测试已取消。' };
         if (controller.signal.aborted) {
             return { ok: false, elapsedMs: elapsed(), error: `测试请求超时：${Math.round(timeoutMs / 1000)} 秒内没有完成，请检查端点与网络。` };
         }
@@ -876,6 +875,7 @@ export async function testApiConnection_ACU(
         };
     } finally {
         clearTimeout(timer);
+        externalSignal?.removeEventListener('abort', cancel);
     }
 }
 

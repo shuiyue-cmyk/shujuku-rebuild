@@ -71,7 +71,7 @@ describe('API 页', () => {
     typeValue(input('API 密钥'), 'go-test-key');
     await flush();
     byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
-    await vi.waitFor(() => expect(fetchUsage).toHaveBeenCalledExactlyOnceWith('https://opencode.ai/zen/go/v1', 'go-test-key'));
+    await vi.waitFor(() => expect(fetchUsage).toHaveBeenCalledExactlyOnceWith('https://opencode.ai/zen/go/v1', 'go-test-key', expect.any(AbortSignal)));
   });
 
   it('改名后保存当前预设，并同步当前聊天绑定', { timeout: 60_000 }, async () => {
@@ -392,7 +392,7 @@ describe('API 页', () => {
       expect(usageRow(page)!.textContent).not.toContain('60%');
     });
 
-    it('改了密钥：旧密钥的用量立即撤下，停手后按新密钥重新查', { timeout: 60_000 }, async () => {
+    it('改了密钥：保存前不查询新密钥', { timeout: 60_000 }, async () => {
       const fetchMock = vi.fn(async () => new Response(JSON.stringify(usageBody(60)), { status: 200 }));
       vi.stubGlobal('fetch', fetchMock);
       const { page, input } = await mountApiPage(goSettings());
@@ -401,9 +401,11 @@ describe('API 页', () => {
 
       typeValue(input('API 密钥'), 'oc_sk_other');
       await flush();
-      expect(usageRow(page)!.textContent).not.toContain('60%');
+      expect(usageRow(page)).toBeNull();
+      await waitQuery();
       expect(fetchMock).toHaveBeenCalledTimes(1);
 
+      byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
       await waitQuery();
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect((fetchMock.mock.calls[1] as any[])[1].headers.Authorization).toBe('Bearer oc_sk_other');

@@ -1316,6 +1316,11 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
   // the whole checkpoint down the strict reject path below.
   restoreLegacyRowIdentity_ACU(state);
 
+  const audit = auditTableDataForUpgrade_ACU(state, { includeFingerprint: false });
+  if (audit.status === 'clean') {
+    normalizeCanonicalTableRows_ACU(state);
+    return;
+  }
   const probe = deepClone_ACU(state);
   const normalization = normalizeCanonicalTableRows_ACU(probe);
   const nonDuplicateErrors = normalization.errors.filter(issue => issue.reason !== 'duplicate_row_id');
@@ -1328,7 +1333,6 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
     return;
   }
 
-  const audit = auditTableDataForUpgrade_ACU(state);
   const duplicateIssues = audit.issues.filter(issue => (
     issue.code === 'upgrade_duplicate_row_id'
     || issue.code === 'upgrade_seed_pool_conflict'
@@ -1341,10 +1345,6 @@ function normalizeLegacyDuplicateCheckpointState_ACU(state: TableDataObject_ACU)
     'upgrade_row_width_mismatch',
   ]);
   const unsupportedIssues = audit.issues.filter(issue => !losslessIssueCodes.has(issue.code));
-  if (audit.status === 'clean' && normalization.errors.length === 0) {
-    replaceState_ACU(state, probe);
-    return;
-  }
   if (audit.status !== 'repairable' || duplicateIssues.length === 0 || unsupportedIssues.length > 0) {
     const diagnostics = formatLegacyDuplicateRepairDiagnostics_ACU('audit_gate', {
       auditStatus: audit.status,

@@ -64,10 +64,10 @@
             </div>
             <component
               :is="activeEntry.component"
-              v-if="activeEntry"
+              v-if="rootShell.isOpen && activeEntry"
               :key="`${router.activePageId}:${rootShell.openRefreshTick}`"
             />
-            <p v-else class="ub-scroll__empty">没有可显示的页面。</p>
+            <p v-else-if="rootShell.isOpen" class="ub-scroll__empty">没有可显示的页面。</p>
           </main>
         </div>
       </template>

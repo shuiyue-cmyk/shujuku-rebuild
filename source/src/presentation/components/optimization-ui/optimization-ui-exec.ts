@@ -16,7 +16,8 @@ export { replaceChatMessage_ACU, getOriginalContent_ACU } from '../../../service
 import {
   CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU,
   captureChatMessageWriteTarget_ACU,
-  isChatMessageWriteTargetCurrent_ACU,
+  isChatMessageWriteTargetUsable_ACU,
+  resolveCurrentChatMessageIndex_ACU,
   type ChatMessageWriteTarget_ACU
 } from '../../../service/chat/chat-message-write-target';
 import {
@@ -146,6 +147,7 @@ import {
         return true;
       }
       
+      if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) return;
       showReoptimizationDialog_ACU(messageIndex, result, originalContent, writeTarget);
       return true;
       
@@ -200,8 +202,12 @@ import {
       // 关闭当前对话框
       jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
       
-      // 重新优化（使用原始内容）
-      await reoptimizeMessage_ACU(messageIndex);
+      const targetIndex = resolveCurrentChatMessageIndex_ACU(writeTarget);
+      if (targetIndex < 0) {
+        showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
+        return;
+      }
+      await reoptimizeMessage_ACU(targetIndex);
     });
     
     // 绑定应用事件
@@ -216,7 +222,7 @@ import {
       if (success) {
         jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
         showToastr_ACU('success', '优化已应用');
-      } else if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) {
+      } else if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) {
         jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
         showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
       } else {
@@ -228,7 +234,7 @@ import {
   
   /** 写回被拒或失败时的提示：楼层已变化与写入出错分开说明。 */
   function reportOptimizationWriteBackFailure_ACU(writeTarget: ChatMessageWriteTarget_ACU | null) {
-    if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) {
+    if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) {
       showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
     } else {
       showToastr_ACU('error', '正文优化结果写回失败，原文未改动，详情见运行日志。');
@@ -241,13 +247,16 @@ import {
    * @param {number} messageIndex - 已写回的消息索引
    * @param {string} fallbackContent - 读不到实时内容时兜底使用的写回内容
    */
-  function recordAutoProcessedAfterWriteBack_ACU(messageIndex: number, fallbackContent: string) {
+  function recordAutoProcessedAfterWriteBack_ACU(writeTarget: ChatMessageWriteTarget_ACU | null, fallbackContent: string): boolean {
+    const messageIndex = resolveCurrentChatMessageIndex_ACU(writeTarget);
+    if (messageIndex < 0 || !writeTarget) return false;
     try {
       const liveMessage = getChatArray_ACU()?.[messageIndex];
       const liveContent = typeof liveMessage?.mes === 'string' && liveMessage.mes ? liveMessage.mes : fallbackContent;
       const recorded = recordAutoContentOptimizationProcessed_ACU({
         messageIndex,
         messageId: liveMessage?.message_id ?? null,
+        chatKey: writeTarget.chatIdentity,
         content: liveContent
       });
       if (recorded) {
@@ -256,6 +265,7 @@ import {
     } catch (error) {
       logDebug_ACU('[正文优化] 登记自动替换已处理记录失败:', error);
     }
+    return true;
   }
   
   /**
@@ -269,6 +279,7 @@ import {
     content: string,
     judgedText: string,
     config: any,
+    writeTarget: ChatMessageWriteTarget_ACU,
   ): Promise<'continue' | 'skipped' | 'cancelled'> {
     // 没填 key 时判定不生效（页面有提示），不闪「正在判定」
     if (config.decisionGate?.enabled !== true || !hasActiveDecisionKey_ACU(config.decisionGate)) return 'continue';
@@ -299,6 +310,11 @@ import {
       logDebug_ACU('[正文优化] 替换前判定期间用户取消，本楼不再处理');
       return 'cancelled';
     }
+    if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) {
+      hideOptimizationOverlay_ACU();
+      hideOptimizationProgressToast_ACU();
+      return 'cancelled';
+    }
     if (outcome.kind === 'disabled') return 'continue';
     if (outcome.kind === 'error') {
       logError_ACU('[正文优化] 替换前判定失败，照常替换:', outcome.message);
@@ -312,7 +328,7 @@ import {
     hideOptimizationOverlay_ACU();
     hideOptimizationProgressToast_ACU();
     // 登记判定时的正文：判重指纹不含 MVU 变量块，之后 MVU 追加变量块仍能判重命中；续写等改动照常重新处理
-    recordAutoContentOptimizationProcessed_ACU({ messageIndex, messageId: message.message_id, content });
+    recordAutoContentOptimizationProcessed_ACU({ messageIndex, messageId: message.message_id, content, chatKey: writeTarget.chatIdentity });
     showToastr_ACU('info', `决策模型判定本楼「${outcome.choice}」（好 ${goodPercent}%），不替换`);
     return 'skipped';
   }
@@ -385,19 +401,26 @@ import {
       return false;
     }
     
-    const gate = await runDecisionGate_ACU(messageIndex, message, content, processedContent, config);
+    if (!writeTarget) return false;
+    const gate = await runDecisionGate_ACU(messageIndex, message, content, processedContent, config, writeTarget);
     if (gate === 'cancelled') {
       _set_contentOptimizationAbortRequested_ACU(false);
       options.onCancelled?.();
       return false;
     }
     if (gate === 'skipped') return true;
+    if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) {
+      hideOptimizationOverlay_ACU();
+      hideOptimizationProgressToast_ACU();
+      return false;
+    }
 
     // 真正进入替换才把本楼记为「重新优化」的目标：判「不好」或取消的楼不应顶掉上一次真正替换过的楼
     setLastOptimizationBase_ACU({
       messageIndex,
       messageId: message.message_id,
-      baseContent: content
+      baseContent: content,
+      chatKey: writeTarget.chatIdentity,
     });
     
     const loopCount = config.loopCount || 1;
@@ -431,6 +454,10 @@ import {
             userMessage: userMessage
           });
           ensureOptimizationNotCancelled_ACU();
+          if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) {
+            reportOptimizationWriteBackFailure_ACU(writeTarget);
+            return false;
+          }
           
           if (!result.success) {
             logDebug_ACU(`[正文优化] 第 ${loop} 轮优化失败:`, result.error);
@@ -499,7 +526,7 @@ import {
           reportOptimizationWriteBackFailure_ACU(writeTarget);
           return false;
         }
-        recordAutoProcessedAfterWriteBack_ACU(messageIndex, finalOptimizedContent);
+        if (!recordAutoProcessedAfterWriteBack_ACU(writeTarget, finalOptimizedContent)) return false;
         
         const doneText = `正文优化完成，共 ${loopCount} 轮优化，累计 ${totalOptimizations.length} 处改进`;
         const resultForReview = {
@@ -558,7 +585,8 @@ import {
    */
   async function executeContentOptimizationWithConfirm_ACU(messageIndex: number, content: string, userMessage: string, totalLoops: number, writeTarget: ChatMessageWriteTarget_ACU | null, currentLoop = 1, currentContent: string | null = null, totalOptimizations: any[] = []): Promise<boolean> {
     // 使用传入的当前内容，或者原始内容
-    let workingContent = currentContent !== null ? currentContent : content;
+    if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) return false;
+    const workingContent = currentContent !== null ? currentContent : content;
 
     // 前几轮「应用并继续」只把结果交给下一轮，不写回。后续轮次失败、无需优化或跳过时，
     // 要写回已确认的内容，否则用户确认过的修改会丢失，界面却报成功。填表由调度层在整个流程结束后触发。
@@ -566,10 +594,11 @@ import {
       if (confirmedOptimizations.length > 0 && confirmedContent !== content) {
         const written = await replaceChatMessage_ACU(messageIndex, confirmedContent, { expected: writeTarget });
         if (written) {
-          recordAutoProcessedAfterWriteBack_ACU(messageIndex, confirmedContent);
+          if (!recordAutoProcessedAfterWriteBack_ACU(writeTarget, confirmedContent)) return false;
           showToastr_ACU('success', `正文优化完成，共 ${totalLoops} 轮优化，累计 ${confirmedOptimizations.length} 处改进`);
         } else {
           reportOptimizationWriteBackFailure_ACU(writeTarget);
+          return false;
         }
       } else {
         showToastr_ACU('info', '正文无需优化');
@@ -585,6 +614,7 @@ import {
       userMessage: userMessage
     });
     
+    if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) return false;
     if (!result.success) {
       logDebug_ACU(`[正文优化-手动确认] 第 ${currentLoop} 轮优化失败:`, result.error);
       // 如果是第一轮就失败，显示错误
@@ -640,7 +670,10 @@ import {
             resolve(nextResult);
           } else {
             // 所有轮次完成：末轮对话框已按快照复核并写回（只写一次），这里登记已处理
-            recordAutoProcessedAfterWriteBack_ACU(messageIndex, result.optimizedContent);
+            if (!recordAutoProcessedAfterWriteBack_ACU(writeTarget, result.optimizedContent)) {
+              resolve(false);
+              return;
+            }
             showToastr_ACU('success', `正文优化完成，共 ${totalLoops} 轮优化，累计 ${newTotalOptimizations.length} 处改进`);
             resolve(true);
           }

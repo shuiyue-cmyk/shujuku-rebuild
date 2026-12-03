@@ -238,6 +238,7 @@ export function evaluateDbExpression_ACU(expression: string, env: DbExpressionEn
   for (const step of parsed.steps) {
     if (step.kind === 'index') {
       current = readMember_ACU(current, step.key, env, isRoot);
+      if (typeof current === 'function') fail_ACU(`${step.key} 是方法，需要加括号调用`);
     } else if (step.kind === 'member') {
       current = readMember_ACU(current, step.name, env, isRoot);
       if (typeof current === 'function') fail_ACU(`${step.name} 是方法，需要加括号调用`);

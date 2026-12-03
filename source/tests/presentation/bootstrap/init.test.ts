@@ -46,10 +46,10 @@ const m = vi.hoisted(() => ({
   orchestrate: vi.fn(),
   shouldProcessSummary: vi.fn(),
   captureVault: vi.fn(),
-  deletedChatVectorCleanup: vi.fn(async () => ({})),
+  deletedChatVectorCleanup: vi.fn(async (): Promise<{ retryAfterGrace?: boolean }> => ({})),
   noteChatSwitchForDeletion: vi.fn(),
   takeDeletedOpenChat: vi.fn((_name: string): any => null),
-  redeleteResurrectedChat: vi.fn(async (_chat: any): Promise<string> => 'absent'),
+  checkDeletedChatResurrection: vi.fn(async (_chat: any): Promise<string> => 'absent'),
   dormantAudit: vi.fn(),
   clearAutoFillDebounce: vi.fn(),
   cancelPendingAutoTasks: vi.fn(),
@@ -76,9 +76,10 @@ vi.mock('../../../src/shared/host-api', () => ({ SillyTavern_API_ACU: m.api }));
 vi.mock('../../../src/shared/env', () => ({ topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableUpdate: m.notify } } }));
 vi.mock('../../../src/presentation/theme/toast', () => ({ showToastr_ACU: vi.fn() }));
 vi.mock('../../../src/service/chat/deleted-chat-resurrection-guard', () => ({
+  initializeChatDeletionGuard_ACU: vi.fn(),
   noteChatSwitchForDeletionGuard_ACU: () => m.noteChatSwitchForDeletion(),
   takeDeletedOpenChatCandidate_ACU: (name: string) => m.takeDeletedOpenChat(name),
-  redeleteResurrectedChat_ACU: (chat: any) => m.redeleteResurrectedChat(chat),
+  checkDeletedChatResurrection_ACU: (chat: any) => m.checkDeletedChatResurrection(chat),
 }));
 vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect', () => ({ attemptToLoadCoreApis_ACU: vi.fn(() => true), handleNewMessageDebounced_ACU: (...args: any[]) => m.handleNewMessage(...args), cancelPendingAutoTasks_ACU: (...args: any[]) => m.cancelPendingAutoTasks(...args) }));
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({ ensureInitialSeedCheckpoint_ACU: (...args: any[]) => m.ensureSeedCheckpoint(...args), handleChatCompletionReady_ACU: vi.fn(), loadPresetAndCleanCharacterData_ACU: m.loadPreset }));
@@ -395,22 +396,22 @@ describe('删除当前聊天后被存盘写回的补删接线', () => {
     expect(m.noteChatSwitchForDeletion).toHaveBeenCalledTimes(1);
   });
 
-  it('删的是刚关掉的聊天：当场认领，2 秒后核对并补删；不是则什么都不做', async () => {
+  it('删的是刚关掉的聊天：当场认领，2 秒后核对；不是则什么都不做', async () => {
     vi.useFakeTimers();
     try {
       m.chatDeletedHandler!('别的聊天');
       expect(m.takeDeletedOpenChat).toHaveBeenCalledWith('别的聊天');
       await vi.advanceTimersByTimeAsync(2000);
-      expect(m.redeleteResurrectedChat).not.toHaveBeenCalled();
+      expect(m.checkDeletedChatResurrection).not.toHaveBeenCalled();
 
       const chat = { avatar: 'aria.png', name: '旧聊天' };
       m.takeDeletedOpenChat.mockReturnValueOnce(chat);
-      m.redeleteResurrectedChat.mockResolvedValueOnce('redeleted');
+      m.checkDeletedChatResurrection.mockResolvedValueOnce('absent');
       m.chatDeletedHandler!('旧聊天');
       await vi.advanceTimersByTimeAsync(1999);
-      expect(m.redeleteResurrectedChat).not.toHaveBeenCalled();
+      expect(m.checkDeletedChatResurrection).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
-      expect(m.redeleteResurrectedChat).toHaveBeenCalledWith(chat);
+      expect(m.checkDeletedChatResurrection).toHaveBeenCalledWith(chat);
       const toast = vi.mocked((await import('../../../src/presentation/theme/toast')).showToastr_ACU);
       expect(toast).not.toHaveBeenCalled();
     } finally {
@@ -418,18 +419,15 @@ describe('删除当前聊天后被存盘写回的补删接线', () => {
     }
   });
 
-  it('写回的聊天被酒馆重新打开、或补删没删成：提示用户再删一次', async () => {
+  it('删除后仍有同名聊天：提示用户核对', async () => {
     const toast = vi.mocked((await import('../../../src/presentation/theme/toast')).showToastr_ACU);
     vi.useFakeTimers();
     try {
-      for (const outcome of ['reopened', 'delete_failed']) {
-        toast.mockClear();
-        m.takeDeletedOpenChat.mockReturnValueOnce({ avatar: 'aria.png', name: '旧聊天' });
-        m.redeleteResurrectedChat.mockResolvedValueOnce(outcome);
-        m.chatDeletedHandler!('旧聊天');
-        await vi.advanceTimersByTimeAsync(2000);
-        expect(toast).toHaveBeenCalledWith('warning', expect.stringContaining('再删一次'), expect.anything());
-      }
+      m.takeDeletedOpenChat.mockReturnValueOnce({ avatar: 'aria.png', name: '旧聊天' });
+      m.checkDeletedChatResurrection.mockResolvedValueOnce('present');
+      m.chatDeletedHandler!('旧聊天');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(toast).toHaveBeenCalledWith('warning', expect.stringContaining('核对聊天内容'), expect.anything());
     } finally {
       vi.useRealTimers();
     }
@@ -439,7 +437,8 @@ describe('删除当前聊天后被存盘写回的补删接线', () => {
 describe('删除聊天后的向量外置存档清理', () => {
   // 删除当刻的那次清理会因 10 分钟保护期跳过刚写的文件，本次运行内不再重试，
   // 只能等下次启动的孤儿清扫（24h 节流）。保护期过后补一次清理，让这些文件当场收掉。
-  it('删除 5s 后清理一次；保护期过后再补一次', async () => {
+  it('首次清理发现保护期内文件时才补清一次', async () => {
+    m.deletedChatVectorCleanup.mockResolvedValueOnce({ retryAfterGrace: true });
     vi.useFakeTimers();
     try {
       m.chatDeletedHandler!('旧聊天');

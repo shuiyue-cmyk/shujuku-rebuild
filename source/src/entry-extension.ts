@@ -94,8 +94,8 @@ function installGlobalErrorCapture(): void {
   const ownScriptUrl = normalizeScriptUrl_ACU(import.meta.url);
 
   // 页面上所有未捕获异常都会到这里：调用链里一帧本插件代码都没有的，标成宿主 / 其他扩展，按警告记录备查
-  const record = (label: string, detail: string, origin: string): void => {
-    if (classifyGlobalErrorOrigin_ACU(origin, ownScriptUrl) === 'foreign') {
+  const record = (label: string, detail: string, filename?: string): void => {
+    if (classifyGlobalErrorOrigin_ACU(detail, ownScriptUrl, filename) === 'foreign') {
       logWarn_ACU(`[全局][宿主/其他扩展] ${label}（调用链不含本插件，仅记录备查）: ${detail}`);
       return;
     }
@@ -106,14 +106,14 @@ function installGlobalErrorCapture(): void {
     try {
       // 优先取 event.error 保留堆栈；资源加载失败时 error 为 null，退化为 message
       const detail = event.error ? fmt(event.error) : `（资源加载失败）${event.message || event.filename || ''}`;
-      record('未捕获异常', detail, `${detail}\n${event.filename || ''}`);
+      record('未捕获异常', detail, event.filename);
     } catch { /* 捕获逻辑自身异常不递归 */ }
   });
 
   g.addEventListener?.('unhandledrejection', (event: PromiseRejectionEvent) => {
     try {
       const detail = fmt(event.reason);
-      record('未处理 Promise 拒绝', detail, detail);
+      record('未处理 Promise 拒绝', detail);
     } catch { /* 捕获逻辑自身异常不递归 */ }
   });
 }

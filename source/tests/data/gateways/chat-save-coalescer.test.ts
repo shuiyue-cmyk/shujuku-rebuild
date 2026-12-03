@@ -37,6 +37,7 @@ import {
   beginChatSaveCoalescing_ACU,
   CHAT_SAVE_COALESCE_DEFER_MAX_MS_ACU,
   endChatSaveCoalescing_ACU,
+  discardCoalescedChatSaveOnChatChange_ACU,
   flushChatSaveOnPageHidden_ACU,
   forceFlushChatSave_ACU,
   confirmCoalescedChatSave_ACU,
@@ -237,6 +238,27 @@ describe('填表运行窗口', () => {
     await endChatSaveCoalescing_ACU();
   });
 
+  it('宿主开始卸载后返回成功时，仍保留未确认存盘的批次', async () => {
+    const win = new EventTarget();
+    vi.stubGlobal('window', win);
+    beginChatSaveCoalescing_ACU();
+    await saveChatToHostCoalesced_ACU();
+    saveChat.mockImplementationOnce(async () => { win.dispatchEvent(new Event('pagehide')); });
+    await expect(confirmCoalescedChatSave_ACU()).rejects.toThrow('未能确认保存');
+    expect(hasPendingCoalescedChatSave_ACU()).toBe(true);
+  });
+
+  it('收尾补存一次失败后自动重试', async () => {
+    vi.useFakeTimers();
+    beginChatSaveCoalescing_ACU();
+    await saveChatToHostCoalesced_ACU();
+    saveChat.mockRejectedValueOnce(new Error('host busy'));
+    await endChatSaveCoalescing_ACU();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(saveChat).toHaveBeenCalledTimes(2);
+    expect(hasPendingCoalescedChatSave_ACU()).toBe(false);
+  });
+
   it('结束时补存失败不抛错，改动保留到下一次冲洗', async () => {
     beginChatSaveCoalescing_ACU();
     await saveChatToHostCoalesced_ACU();
@@ -250,6 +272,23 @@ describe('填表运行窗口', () => {
 });
 
 describe('聊天归属与页面隐藏', () => {
+  it('即使切换事件已作废脏数据，原运行仍不能报告保存成功', async () => {
+    mockHost.currentChatId = 'chat-a';
+    const epoch = beginChatSaveCoalescing_ACU();
+    await saveChatToHostCoalesced_ACU();
+    discardCoalescedChatSaveOnChatChange_ACU();
+    await expect(confirmCoalescedChatSave_ACU(epoch)).rejects.toThrow('聊天已切换');
+    expect(saveChat).not.toHaveBeenCalled();
+  });
+
+  it('已知聊天关闭后不尝试补存', async () => {
+    mockHost.currentChatId = 'chat-a';
+    beginChatSaveCoalescing_ACU();
+    await saveChatToHostCoalesced_ACU();
+    mockHost.currentChatId = null;
+    await expect(confirmCoalescedChatSave_ACU()).rejects.toThrow('未能确认保存');
+    expect(saveChat).not.toHaveBeenCalled();
+  });
   it('记下改动后已切到别的聊天：冲洗时作废旧聊天的改动，不把新聊天存一遍', async () => {
     mockHost.currentChatId = 'chat-a';
     beginChatSaveCoalescing_ACU();
@@ -331,6 +370,6 @@ describe('页面隐藏补存的注册', () => {
     installChatSavePageHideFlush_ACU();
     installChatSavePageHideFlush_ACU();
     expect(page.fakeDoc.addEventListener).toHaveBeenCalledTimes(1);
-    expect(page.fakeWin.addEventListener).toHaveBeenCalledTimes(1);
+    expect(page.fakeWin.addEventListener).toHaveBeenCalledTimes(2);
   });
 });
