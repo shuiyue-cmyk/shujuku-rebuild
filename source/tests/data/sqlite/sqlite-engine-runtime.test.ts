@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { gzipSync } from 'zlib';
 
 const h = vi.hoisted(() => ({
   initSqlJs: vi.fn(),
@@ -23,7 +24,11 @@ vi.mock('sql.js/dist/sql-wasm.js', () => ({
   default: h.initSqlJs,
 }));
 
-import { resetSqliteRuntimeCacheForTests_ACU, SqliteEngine } from '../../../src/data/sqlite/sqlite-engine';
+import {
+  resetSqliteRuntimeCacheForTests_ACU,
+  SqliteEngine,
+  SqliteRuntimeUnavailableError_ACU,
+} from '../../../src/data/sqlite/sqlite-engine';
 
 function fakeRuntime() {
   const dbInstances: any[] = [];
@@ -150,5 +155,39 @@ describe('SqliteEngine T5 运行时初始化收敛', () => {
     expect(h.initSqlJs).toHaveBeenCalledTimes(2);
     expect(retry.isReady).toBe(true);
     retry.dispose();
+  });
+
+  it('内联 gzip 压缩的 base64 wasm 能完整还原为逐字节一致的原始二进制', async () => {
+    const rawWasm = readFileSync(join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'));
+    (globalThis as any).__ACU_SQLITE_WASM_BASE64__ = gzipSync(rawWasm, { level: 9 }).toString('base64');
+
+    const engine = new SqliteEngine();
+    await engine.init();
+    const config = h.initSqlJs.mock.calls[0][0] as { wasmBinary?: Uint8Array };
+    expect(config?.wasmBinary).toBeInstanceOf(Uint8Array);
+    expect(config!.wasmBinary!.byteLength).toBe(rawWasm.byteLength);
+    expect(Buffer.compare(Buffer.from(config!.wasmBinary!), rawWasm)).toBe(0);
+    engine.dispose();
+  });
+
+  it('损坏的内联 gzip wasm 抛出 SqliteRuntimeUnavailableError_ACU', async () => {
+    // 带 gzip 魔数但后续字节损坏
+    (globalThis as any).__ACU_SQLITE_WASM_BASE64__ = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]).toString('base64');
+
+    await expect(new SqliteEngine().init()).rejects.toBeInstanceOf(SqliteRuntimeUnavailableError_ACU);
+    expect(h.initSqlJs).not.toHaveBeenCalled();
+  });
+
+  it('缺少 DecompressionStream 时解压内联 gzip wasm 抛出 SqliteRuntimeUnavailableError_ACU', async () => {
+    const rawWasm = readFileSync(join(process.cwd(), 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'));
+    (globalThis as any).__ACU_SQLITE_WASM_BASE64__ = gzipSync(rawWasm, { level: 9 }).toString('base64');
+    const origDecompressionStream = (globalThis as any).DecompressionStream;
+    (globalThis as any).DecompressionStream = undefined;
+    try {
+      await expect(new SqliteEngine().init()).rejects.toBeInstanceOf(SqliteRuntimeUnavailableError_ACU);
+      expect(h.initSqlJs).not.toHaveBeenCalled();
+    } finally {
+      (globalThis as any).DecompressionStream = origDecompressionStream;
+    }
   });
 });

@@ -72,7 +72,7 @@ function createReplacePlugin() {
       'globalThis.__ACU_SQLITE_ENGINE__': JSON.stringify(ACU_SQLITE_ENGINE),
       [SQL_WASM_BASE64_GLOBAL]: sqlWasmBase64Value,
       '__ACU_SQLITE_ENGINE_IMPORT__': SQL_WASM_IMPORT_ID,
-      __VUE_OPTIONS_API__: 'true',
+      __VUE_OPTIONS_API__: 'false',
       __VUE_PROD_DEVTOOLS__: 'false',
       __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
     },
