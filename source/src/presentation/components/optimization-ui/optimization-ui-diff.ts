@@ -27,15 +27,10 @@ import {
 import {
   CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU,
   captureChatMessageWriteTarget_ACU,
-  isChatMessageWriteTargetCurrent_ACU,
+  isChatMessageWriteTargetUsable_ACU,
+  resolveCurrentChatMessageIndex_ACU,
   type ChatMessageWriteTarget_ACU
 } from '../../../service/chat/chat-message-write-target';
-import {
-  getChatArray_ACU
-} from '../../../data/gateways/chat-gateway';
-import {
-  currentChatFileIdentifier_ACU
-} from '../../../service/runtime/state-manager';
 
 // 循环 import — 运行时安全
 import {
@@ -84,13 +79,13 @@ import {
       // 关闭当前对话框
       jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
       
-      // 获取原始内容并重新优化
-      const originalContent = getOriginalContent_ACU(messageIndex) || result.optimizedContent;
-      
-      logDebug_ACU(`[正文优化] 用户点击重新优化，messageIndex=${messageIndex}`);
-      
-      // 重新优化
-      await reoptimizeMessage_ACU(messageIndex);
+      const targetIndex = resolveCurrentChatMessageIndex_ACU(result.writeTarget);
+      if (targetIndex < 0) {
+        showToastr_ACU('warning', OPTIMIZATION_RESULT_TARGET_CHANGED_MESSAGE_ACU);
+        callback('cancel');
+        return;
+      }
+      await reoptimizeMessage_ACU(targetIndex);
       
       // 触发回调，结束当前优化流程
       callback('cancel');
@@ -112,7 +107,7 @@ import {
         });
         logDebug_ACU(`[正文优化] replaceChatMessage_ACU 返回: ${success}`);
         // 对话框打开期间楼层被滑动/删除或聊天已切换：结果作废，关闭对话框并结束本次优化。
-        if (!success && result.writeTarget !== undefined && !isChatMessageWriteTargetCurrent_ACU(result.writeTarget)) {
+        if (!success && result.writeTarget !== undefined && !isChatMessageWriteTargetUsable_ACU(result.writeTarget)) {
           jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
           showToastr_ACU('warning', CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
           callback('cancel');
@@ -161,17 +156,13 @@ import {
       jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
     });
 
+    const reoptimizationTarget = writeTarget ?? captureChatMessageWriteTarget_ACU(messageIndex);
     jQuery_API_ACU('#acu-opt-result-reoptimize').on('click', async function() {
-      let targetIndex = messageIndex;
-      // toast 是 8 秒非模态提示，「查看对比」点开本框期间可能已删楼/切聊天，裸楼号会指错楼层
-      // 甚至指到另一个聊天。按快照的 message_id 重定位并复核聊天身份；找不到或不一致即放弃重新优化。
-      if (writeTarget) {
-        targetIndex = relocateResultDialogTargetIndex_ACU(writeTarget);
-        if (targetIndex < 0) {
-          jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
-          showToastr_ACU('warning', OPTIMIZATION_RESULT_TARGET_CHANGED_MESSAGE_ACU);
-          return;
-        }
+      const targetIndex = resolveCurrentChatMessageIndex_ACU(reoptimizationTarget);
+      if (targetIndex < 0) {
+        jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
+        showToastr_ACU('warning', OPTIMIZATION_RESULT_TARGET_CHANGED_MESSAGE_ACU);
+        return;
       }
       jQuery_API_ACU(this).prop('disabled', true).text('优化中...');
       jQuery_API_ACU('.acu-optimization-dialog, #acu-opt-backdrop').remove();
@@ -182,22 +173,6 @@ import {
 
   /** 「重新优化」前目标楼层身份复核不通过时的提示。 */
   export const OPTIMIZATION_RESULT_TARGET_CHANGED_MESSAGE_ACU = '楼层已变化（被删除或已切换聊天），本次「重新优化」已取消。';
-
-  /**
-   * 按 toast 出现时捕获的快照重定位目标楼层（同 getLastOptimizedMessageIndex_ACU 的思路）：
-   * 聊天已切换直接拒绝；有 message_id 按 id 找当前位置（上方删楼导致位移时仍能找对）；
-   * 找不到（楼层已删）或没有 id 且原对象已不在原下标时返回 -1，由调用方提示「楼层已变化」并放弃。
-   */
-  function relocateResultDialogTargetIndex_ACU(target: ChatMessageWriteTarget_ACU): number {
-    if (String(currentChatFileIdentifier_ACU || '') !== target.chatIdentity) return -1;
-    const chat = getChatArray_ACU();
-    if (!Array.isArray(chat)) return -1;
-    if (target.messageId != null) {
-      return chat.findIndex((message: any) => !!message && message.message_id === target.messageId);
-    }
-    const at = chat[target.messageIndex];
-    return at && at === target.message ? target.messageIndex : -1;
-  }
 
   /**
    * 无感模式 + 显示优化对比的完成提示：内容已写回，不弹模态框打扰，提示里给「查看对比」入口，

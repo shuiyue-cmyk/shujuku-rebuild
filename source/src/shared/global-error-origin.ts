@@ -16,9 +16,18 @@ export function normalizeScriptUrl_ACU(url: unknown): string {
  * @param ownScriptUrl 本插件脚本地址（已去查询串）
  * @returns own：调用链含本插件；foreign：有文件位置但都不是本插件；unknown：无从判断
  */
-export function classifyGlobalErrorOrigin_ACU(detail: unknown, ownScriptUrl: string): GlobalErrorOrigin_ACU {
-  const text = String(detail || '');
-  if (!ownScriptUrl || !text) return 'unknown';
-  if (text.includes(ownScriptUrl)) return 'own';
-  return /[a-z][a-z0-9+.-]*:\/\/|blob:/i.test(text) ? 'foreign' : 'unknown';
+export function classifyGlobalErrorOrigin_ACU(detail: unknown, ownScriptUrl: string, filename?: string): GlobalErrorOrigin_ACU {
+  if (!ownScriptUrl) return 'unknown';
+  const decode = (text: string) => {
+    try { return decodeURI(text); } catch { return text; }
+  };
+  const locations: string[] = [];
+  if (filename && /^(?:[a-z][a-z0-9+.-]*:\/\/|blob:)/i.test(filename)) locations.push(filename);
+  for (const line of String(detail || '').split('\n')) {
+    if (!/^\s*at\s/.test(line) && !/^[^()]*@(?:[a-z][a-z0-9+.-]*:\/\/|blob:)/i.test(line.trim())) continue;
+    const match = /(?:[a-z][a-z0-9+.-]*:\/\/|blob:).*?(?=:\d+(?::\d+)?\)?\s*$)/i.exec(line);
+    if (match) locations.push(match[0]);
+  }
+  if (locations.some(location => decode(normalizeScriptUrl_ACU(location)) === decode(ownScriptUrl))) return 'own';
+  return locations.length ? 'foreign' : 'unknown';
 }

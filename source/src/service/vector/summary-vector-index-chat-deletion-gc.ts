@@ -19,6 +19,7 @@ import { listAllHostChatNames_ACU } from '../../data/gateways/chat-gateway';
 import {
     clearSummaryVectorFlushTasksByScope_ACU,
     deleteSummaryVectorHotCacheByScope_ACU,
+    hasSummaryVectorLocalChatData_ACU,
 } from '../../data/storage/vector-index-hot-cache';
 import {
     loadVectorIndexRegistry_ACU,
@@ -31,7 +32,7 @@ import {
     serializeSummaryVectorIndexScope_ACU,
     type SummaryVectorIndexCanonicalScope_ACU,
 } from '../../shared/summary-vector-index-scope';
-import { cleanupUnreachableSummaryVectorIndexFiles_ACU } from './summary-vector-index-storage-service';
+import { cleanupUnreachableSummaryVectorIndexFiles_ACU, SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU } from './summary-vector-index-storage-service';
 
 const SUMMARY_VECTOR_ORPHAN_SWEEP_THROTTLE_KEY_ACU = 'TavernDB_ACU_vector_orphan_sweep_last_run';
 const SUMMARY_VECTOR_ORPHAN_SWEEP_INTERVAL_MS_ACU = 24 * 60 * 60_000;
@@ -45,6 +46,7 @@ export interface SummaryVectorChatDeletionCleanupResult_ACU {
     reason?: string;
     scopeCount: number;
     deletedFileCount: number;
+    retryAfterGrace?: boolean;
 }
 
 function getCurrentChatKey_ACU(): string {
@@ -58,17 +60,20 @@ function getCurrentChatKey_ACU(): string {
  */
 async function collectRegistryScopesByChatKeys_ACU(
     matchChatKey: (chatKey: string) => boolean,
-): Promise<SummaryVectorIndexCanonicalScope_ACU[]> {
+): Promise<{ scopes: SummaryVectorIndexCanonicalScope_ACU[]; retryAfterGrace: boolean }> {
     const registry = await loadVectorIndexRegistry_ACU();
     const byToken = new Map<string, SummaryVectorIndexCanonicalScope_ACU>();
+    let retryAfterGrace = false;
     for (const file of registry.files) {
         if (!String(file?.path || '').trim()) continue;
         const resolved = resolveVectorIndexRegistryFileScope_ACU(file);
         if (!resolved || !matchChatKey(resolved.chatKey)) continue;
         const scope = normalizeSummaryVectorIndexScope_ACU(resolved);
         byToken.set(serializeSummaryVectorIndexScope_ACU(scope), scope);
+        const age = Date.now() - Date.parse(String(file.createdAt || file.updatedAt || ''));
+        if (age < SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU) retryAfterGrace = true;
     }
-    return Array.from(byToken.values());
+    return { scopes: Array.from(byToken.values()), retryAfterGrace };
 }
 
 async function cleanupScopesEverywhere_ACU(
@@ -98,7 +103,8 @@ async function cleanupScopesEverywhere_ACU(
 export async function cleanupSummaryVectorIndexForDeletedChat_ACU(
     deletedChatName: string,
 ): Promise<SummaryVectorChatDeletionCleanupResult_ACU> {
-    const chatKey = cleanChatName_ACU(String(deletedChatName || ''));
+    const rawName = String(deletedChatName || '').trim();
+    const chatKey = rawName ? cleanChatName_ACU(rawName) : '';
     if (!chatKey) {
         return { performed: false, reason: 'empty_chat_name', scopeCount: 0, deletedFileCount: 0 };
     }
@@ -107,20 +113,23 @@ export async function cleanupSummaryVectorIndexForDeletedChat_ACU(
         logWarn_ACU(`[交火向量索引] 聊天删除清理跳过：目标即当前聊天 ${chatKey}`);
         return { performed: false, reason: 'target_is_current_chat', scopeCount: 0, deletedFileCount: 0 };
     }
+    const { scopes, retryAfterGrace } = await collectRegistryScopesByChatKeys_ACU(candidate => candidate === chatKey);
+    if (!scopes.length && !await hasSummaryVectorLocalChatData_ACU(chatKey)) {
+        return { performed: false, reason: 'no_local_data', scopeCount: 0, deletedFileCount: 0 };
+    }
     const aliveChatNames = await listAllHostChatNames_ACU();
     if (aliveChatNames === null) {
         logWarn_ACU('[交火向量索引] 聊天删除清理跳过：无法完整枚举存活聊天（fail-safe）');
         return { performed: false, reason: 'chat_enumeration_unavailable', scopeCount: 0, deletedFileCount: 0 };
     }
-    if (aliveChatNames.has(chatKey)) {
+    if (aliveChatNames.has(chatKey) || chatKey === getCurrentChatKey_ACU()) {
         // 跨角色同名聊天仍存活，其向量数据与被删聊天共用 scope，不能删。
         logDebug_ACU(`[交火向量索引] 聊天删除清理跳过：仍存在同名存活聊天 ${chatKey}`);
         return { performed: false, reason: 'same_name_chat_alive', scopeCount: 0, deletedFileCount: 0 };
     }
-    const scopes = await collectRegistryScopesByChatKeys_ACU((candidate) => candidate === chatKey);
     const deletedFileCount = await cleanupScopesEverywhere_ACU(scopes, [chatKey]);
     logDebug_ACU(`[交火向量索引] 聊天删除清理完成：chatKey=${chatKey}, scopes=${scopes.length}, deletedFiles=${deletedFileCount}`);
-    return { performed: true, scopeCount: scopes.length, deletedFileCount };
+    return { performed: true, scopeCount: scopes.length, deletedFileCount, ...(retryAfterGrace ? { retryAfterGrace } : {}) };
 }
 
 /**
@@ -135,15 +144,15 @@ export async function sweepOrphanSummaryVectorIndexFiles_ACU(): Promise<SummaryV
     } catch (_error) {
         // localStorage 不可用时不节流，清扫本身幂等。
     }
+    const local = await collectRegistryScopesByChatKeys_ACU(candidate => !!candidate);
+    if (!local.scopes.length) return { performed: false, reason: 'no_local_data', scopeCount: 0, deletedFileCount: 0 };
     const aliveChatNames = await listAllHostChatNames_ACU();
     if (aliveChatNames === null) {
         logWarn_ACU('[交火向量索引] 孤儿清扫跳过：无法完整枚举存活聊天（fail-safe）');
         return { performed: false, reason: 'chat_enumeration_unavailable', scopeCount: 0, deletedFileCount: 0 };
     }
     const currentChatKey = getCurrentChatKey_ACU();
-    const scopes = await collectRegistryScopesByChatKeys_ACU((candidate) => (
-        !!candidate && candidate !== currentChatKey && !aliveChatNames.has(candidate)
-    ));
+    const scopes = local.scopes.filter(scope => scope.chatKey !== currentChatKey && !aliveChatNames.has(scope.chatKey));
     const orphanChatKeys = Array.from(new Set(scopes.map((scope) => scope.chatKey)));
     const deletedFileCount = await cleanupScopesEverywhere_ACU(scopes, orphanChatKeys);
     try {

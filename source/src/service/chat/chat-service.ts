@@ -32,7 +32,7 @@ import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU } from '../../data/storage/cha
 import { peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
 import { normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { runTableUpdateCommit_ACU } from '../table/table-update-commit';
-import { findAppendedTailSinceCapture_ACU, isChatMessageWriteTargetCurrent_ACU, type ChatMessageWriteTarget_ACU } from './chat-message-write-target';
+import { captureChatMessageWriteTarget_ACU, findAppendedTailSinceCapture_ACU, isChatMessageWriteTargetCurrent_ACU, resolveCurrentChatMessageIndex_ACU, type ChatMessageWriteTarget_ACU } from './chat-message-write-target';
 import { reloadStorageProvider } from '../table/table-storage-strategy';
 import { isSqliteMode } from '../table/storage-mode';
 import { cleanupUnreachableSummaryVectorIndexFiles_ACU, deleteSummaryVectorIndexExternal_ACU } from '../vector/summary-vector-index-storage-service';
@@ -1209,6 +1209,7 @@ export async function replaceChatMessage_ACU(
             newContent = String(newContent ?? '').trimEnd() + appendedTail;
         }
 
+        const fallbackTarget = captureChatMessageWriteTarget_ACU(messageIndex);
         const oldContent = chat[messageIndex].mes;
         // 本楼现有的 MVU 变量块不能被替换抹掉或改回旧版（重新优化的基准可能早于 MVU 追加或重算）
         const reconciledContent = reconcileMvuBlocksWithFloor_ACU(oldContent, newContent);
@@ -1220,7 +1221,7 @@ export async function replaceChatMessage_ACU(
 
         // 保存原始内容到 extra 字段，用于"重新优化"功能
         // 只有当 extra._acu_original_content 不存在时才保存（避免覆盖最初的原始内容）
-        const extra = chat[messageIndex].extra || {};
+        const extra = { ...chat[messageIndex].extra };
         if (!extra._acu_original_content) {
             extra._acu_original_content = options.originalContent ?? oldContent;
             logDebug_ACU(`[正文优化] 保存原始内容到 extra._acu_original_content，长度: ${extra._acu_original_content?.length || 0}`);
@@ -1244,8 +1245,13 @@ export async function replaceChatMessage_ACU(
             // 降级方案：如果 setChatMessages 不可用，使用原有逻辑
             logDebug_ACU('[正文优化] setChatMessages API 不可用，使用降级方案...');
 
+            if (!isChatMessageWriteTargetCurrent_ACU(fallbackTarget)) {
+                const tail = findAppendedTailSinceCapture_ACU(fallbackTarget);
+                if (tail === null) return false;
+                newContent = reconcileMvuBlocksWithFloor_ACU(chat[messageIndex].mes, newContent) ?? newContent.trimEnd() + tail;
+            }
             chat[messageIndex].mes = newContent;
-            chat[messageIndex].extra = extra;
+            chat[messageIndex].extra = { ...chat[messageIndex].extra, ...extra };
 
             const verifyContent = chat[messageIndex].mes;
             logDebug_ACU(`[正文优化] 修改后验证 - 内容长度: ${verifyContent?.length || 0}, 是否匹配: ${verifyContent === newContent}`);
@@ -1253,7 +1259,8 @@ export async function replaceChatMessage_ACU(
             await saveChatToHost_ACU();
             logDebug_ACU('[正文优化] 聊天已保存');
 
-            emitMessageUpdated_ACU(messageIndex);
+            const currentIndex = resolveCurrentChatMessageIndex_ACU(fallbackTarget);
+            if (currentIndex >= 0) emitMessageUpdated_ACU(currentIndex);
             // [TT 登记] 不接线宿主 reloadCurrentChat 强制重绘：TauriTavern dev 的
             // reloadCurrentChat（st-context.js:136 导出 → script.js:2242 reloadCurrentChatUnsafe，TT dev d0801fd 实测）
             // 语义是 clearChat({clearData:true}) 后 getChat()/getGroupChat() 从磁盘整表重载，
@@ -2777,7 +2784,9 @@ export async function commitManualRefillSheetSnapshotInRangeAtomic_ACU(
  * 该函数要求原 full checkpoint 存在（fail-closed），本场景恰好是它已被删除，
  * 因此不复用其状态机，只复用其「临时根 → 边界折叠」的设计思想。
  */
-export async function establishManualRefillTemplateRoot_ACU(options: {
+type ManualRefillTemplateRootOptions_ACU = {
+    chatKey?: string;
+    isOriginalChat?: () => boolean;
     isolationKey: string;
     targetSheetKeys: string[];
     targetMessageIndices: number[];
@@ -2787,7 +2796,31 @@ export async function establishManualRefillTemplateRoot_ACU(options: {
      * 必须把建根前的字段快照并入句柄，零提交回滚时才能一并撤掉临时根，否则留下两个 full checkpoint。
      */
     rollbackHandle?: ManualRefillRangeRollbackHandle_ACU | null;
-}): Promise<{ success: boolean; changed: boolean; targetMessageIndex: number; error?: string }> {
+};
+
+type ManualRefillTemplateRootResult_ACU = { success: boolean; changed: boolean; targetMessageIndex: number; error?: string };
+
+export async function establishManualRefillTemplateRoot_ACU(options: ManualRefillTemplateRootOptions_ACU): Promise<ManualRefillTemplateRootResult_ACU> {
+    try {
+        return await runTableWriteTransaction_ACU({
+            source: 'system_cleanup',
+            reason: 'establishManualRefillTemplateRoot',
+            chatKey: options.chatKey,
+            isolationKey: options.isolationKey,
+            writeSet: [{ kind: 'all' }],
+            maintenanceMode: 'exclusive',
+            workingDataMode: 'none',
+            guardChatSwitch: true,
+        }, ctx => ctx.runCommit(async () => {
+            if (options.isOriginalChat?.() === false) throw new Error('聊天已切换或消息位置已变化，无法建立手动重填临时根。');
+            return establishManualRefillTemplateRootCore_ACU(options);
+        }, result => result.changed ? [{ kind: 'all' }] : []));
+    } catch (error) {
+        return { success: false, changed: false, targetMessageIndex: -1, error: error instanceof Error ? error.message : String(error) };
+    }
+}
+
+async function establishManualRefillTemplateRootCore_ACU(options: ManualRefillTemplateRootOptions_ACU): Promise<ManualRefillTemplateRootResult_ACU> {
     const { isolationKey, targetSheetKeys, targetMessageIndices, templateData, rollbackHandle } = options;
     if (!Array.isArray(targetSheetKeys) || targetSheetKeys.length === 0) {
         return { success: false, changed: false, targetMessageIndex: -1, error: '手动重填临时根建立必须指定目标表。' };

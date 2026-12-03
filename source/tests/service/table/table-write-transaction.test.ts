@@ -428,7 +428,7 @@ describe('table-write-transaction', () => {
     })).resolves.toBeUndefined();
   });
 
-  it('all 快照下若期间发生任意写入仍可提交（不再被 global 检查拦截）', async () => {
+  it('all 快照下拒绝提交捕获之后被修改的目标表', async () => {
     const allRevision = captureTableRuntimeRevisionForWriteSet_ACU([{ kind: 'all' }]);
 
     // 捕获后有并发 per-sheet 写入，global 必然变化。
@@ -437,19 +437,20 @@ describe('table-write-transaction', () => {
     });
 
     const commits: string[] = [];
-    await runTableWriteTransaction_ACU({
+    await expect(runTableWriteTransaction_ACU({
       source: 'template_assistant',
       reason: 'chat_template_reconciliation',
       writeSet: sheetWrite('sheet_x'),
       baseRevision: allRevision,
     }, async (ctx) => {
       await ctx.runCommit(async () => {
+        ctx.assertFresh();
         commits.push('commit');
         return 'ok';
      });
-    });
+    })).rejects.toThrow('runtime revision conflict');
 
-    expect(commits).toEqual(['commit']);
+    expect(commits).toEqual([]);
   });
 
 

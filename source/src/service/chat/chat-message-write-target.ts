@@ -44,6 +44,16 @@ export function isChatMessageWriteTargetCurrent_ACU(target: ChatMessageWriteTarg
     && String(currentChatFileIdentifier_ACU || '') === target.chatIdentity;
 }
 
+export function resolveCurrentChatMessageIndex_ACU(target: ChatMessageWriteTarget_ACU | null | undefined): number {
+  if (!target || String(currentChatFileIdentifier_ACU || '') !== target.chatIdentity) return -1;
+  return getChatArray_ACU().findIndex(message => message === target.message
+    && message.message_id === target.messageId && message.swipe_id === target.swipeId);
+}
+
+export function isChatMessageWriteTargetUsable_ACU(target: ChatMessageWriteTarget_ACU | null | undefined): boolean {
+  return isChatMessageWriteTargetCurrent_ACU(target) || findAppendedTailSinceCapture_ACU(target) !== null;
+}
+
 /**
  * 读取正文之后本楼只被追加了 MVU 变量块时返回这段尾巴，否则返回 null。
  * MVU「额外模型解析」把结果按「最新正文去尾空白 + '\n\n' + 变量块」拼到本楼末尾；这不是滑动、删楼或改写，

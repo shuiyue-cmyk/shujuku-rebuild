@@ -20,6 +20,7 @@ import {
   describeDecisionRecallResult_ACU,
   describeDecisionRecallWarning_ACU,
   runDecisionRecall_ACU,
+  sanitizeDecisionRecallError_ACU,
   type DecisionRecallRunResult_ACU,
 } from '../../service/decision-recall/decision-recall-runtime';
 import { decisionRecallLevelLabel_ACU } from '../../service/decision-recall/decision-recall-scoring';
@@ -61,6 +62,7 @@ interface DecisionRecallState {
   testInput: string;
   testOutput: string;
   testBusy: boolean;
+  testController: AbortController | null;
 }
 
 function readSettings_ACU(): DecisionRecallSettings_ACU {
@@ -120,6 +122,7 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     testInput: '',
     testOutput: '',
     testBusy: false,
+    testController: null,
   }),
   getters: {
     endpoint: state => resolveDecisionRecallEndpoint_ACU(state.settings),
@@ -177,6 +180,12 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     setTestInput(value: string): void {
       this.testInput = String(value ?? '');
     },
+    cancelTest(output = '测试已停止。'): void {
+      this.testController?.abort();
+      this.testController = null;
+      this.testBusy = false;
+      this.testOutput = output;
+    },
     /** 用测试输入和当前聊天的前文跑一次完整选取，只显示结果，不写进聊天。 */
     async runTest(): Promise<void> {
       if (this.testBusy) return;
@@ -185,16 +194,23 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
         this.testOutput = '请先填一句模拟的用户输入。';
         return;
       }
+      const controller = new AbortController();
+      this.testController = controller;
+      const apiKey = this.endpoint.apiKey;
       this.testBusy = true;
       this.testOutput = '正在打分…';
       try {
-        const result = await runDecisionRecall_ACU({ userInput, settings: this.settings });
-        this.testOutput = formatDecisionRecallTestOutput_ACU(result);
+        const result = await runDecisionRecall_ACU({ userInput, settings: this.settings, signal: controller.signal });
+        if (this.testController === controller) this.testOutput = formatDecisionRecallTestOutput_ACU(result);
       } catch (error: any) {
-        logError_ACU('[ACU-V2] decision recall test failed', error);
-        this.testOutput = `测试失败：${error?.message || error}`;
+        if (this.testController === controller) {
+          const message = sanitizeDecisionRecallError_ACU(error, apiKey);
+          logError_ACU('[ACU-V2] decision recall test failed', message);
+          this.testOutput = `测试失败：${message}`;
+        }
       } finally {
-        this.testBusy = false;
+        if (this.testController === controller) this.testController = null;
+        if (!this.testController) this.testBusy = false;
       }
     },
   },

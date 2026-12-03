@@ -78,7 +78,7 @@ describe('执行边界提示词：开关与插入位置', () => {
     expect(mod.resolveScopeGuardTarget_ACU('worldbook-ai')).toBe('worldbook');
     expect(mod.resolveScopeGuardTarget_ACU(undefined)).toBeNull();
     expect(mod.resolveScopeGuardTarget_ACU('something-else')).toBeNull();
-    expect(mod.SCOPE_GUARD_TARGET_KEYS_ACU).toEqual(['fill', 'plot', 'continuation', 'agent', 'optimize', 'template', 'summary', 'worldbook']);
+    expect(mod.SCOPE_GUARD_TARGET_KEYS_ACU).toEqual(['fill', 'plot', 'continuation', 'agent', 'optimize', 'template', 'summary', 'worldbook', 'tokenSavings']);
 
     mod.setScopeGuardPromptEnabled_ACU(true);
     const messages = [{ role: 'user', content: '这是一条连接测试' }];

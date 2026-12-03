@@ -64,6 +64,7 @@ vi.mock('../../src/service/plot/plot-state', () => ({
   _set_currentPlotTaskEditorId_ACU: vi.fn(),
 }));
 vi.mock('../../src/presentation/theme/toast', () => ({ showToastr_ACU: h.toast }));
+vi.mock('../../src/data/gateways/chat-gateway', () => ({ getChatArray_ACU: () => h.chat }));
 vi.mock('../../src/service/chat/chat-service', () => ({
   getChatArray_ACU: () => h.chat,
   replaceChatMessage_ACU: (...args: any[]) => h.replace(...(args as [number, string])),
@@ -82,6 +83,7 @@ vi.mock('../../src/presentation/dom-utils', () => ({
   })(),
 }));
 vi.mock('../../src/service/runtime/state-manager', () => ({
+  currentChatFileIdentifier_ACU: 'chat-test',
   settings_ACU: { contentOptimizationSettings: {} },
 }));
 vi.mock('../../src/shared/html-helpers', () => ({ escapeHtml_ACU: (value: any) => String(value) }));
@@ -259,7 +261,7 @@ describe('替换前判定（executeContentOptimization_ACU）', () => {
 
     await executeContentOptimization_ACU(1);
 
-    expect(h.record).toHaveBeenCalledWith(expect.objectContaining({ messageId: 11, content: ORIGINAL }));
+    expect(h.record).not.toHaveBeenCalled();
   });
 
   it('判「不好」或取消时不把本楼设为「重新优化」的目标（基准只在真正进入替换时才记）', async () => {

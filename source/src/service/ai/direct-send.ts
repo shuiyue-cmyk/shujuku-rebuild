@@ -65,10 +65,27 @@ function geminiMajorVersion_ACU(model: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
+function resolveGeminiDirectThinkingLevel_ACU(effort: unknown, model: unknown): string | undefined {
+  if (typeof effort !== 'string') return undefined;
+  const name = String(model || '').toLowerCase();
+  if (['xhigh', 'max', 'ultra'].includes(effort)) return /gemini-4-(?:neon|hydrogen)(?:-|$)/.test(name) ? 'xhigh' : 'high';
+  if (/gemini-3-pro(?:-|$)/.test(name) && effort !== 'low') return effort === 'minimal' ? 'low' : 'high';
+  if (effort === 'minimal' && /gemini-(?:4-|3\.8-)/.test(name)) return 'low';
+  return effort;
+}
+
+export function usesGoogleGeminiApiKey_ACU(url: unknown, format: unknown): boolean {
+  if (format !== 'gemini_interactions' && format !== 'gemini_generate_content') return false;
+  try { return new URL(String(url)).hostname === 'generativelanguage.googleapis.com'; } catch { return false; }
+}
+
 function parseIncludeBody_ACU(raw: unknown): AnyRecord_ACU {
   const text = typeof raw === 'string' ? raw : '';
   if (!text.trim()) return {};
   let parsed: unknown;
+  if (text.trimStart().startsWith('{')) {
+    try { return JSON.parse(text); } catch { /* YAML flow mapping can also start with a brace. */ }
+  }
   try {
     parsed = parseYaml_ACU(text);
   } catch {
@@ -187,17 +204,18 @@ function buildClaude_ACU(bridge: AnyRecord_ACU): AnyRecord_ACU {
   const converted = rest.map(message => ({
     role: message?.role === 'assistant' ? 'assistant' : 'user',
     content: [{ type: 'text', text: textOf_ACU(message?.content) }] as AnyRecord_ACU[],
-  }));
+  })).filter(message => message.content[0].text.length > 0);
   const messages = mergeConsecutiveRoles_ACU(converted, (into, next) => { into.content.push(...next.content); });
+  if (!messages.length) throw new Error('Claude 直接发送需要至少一条有内容的对话消息。');
   const body: AnyRecord_ACU = {
     model: bridge.model,
     max_tokens: bridge.max_tokens,
     stream: bridge.stream === true,
-    messages: messages.length ? messages : [{ role: 'user', content: [{ type: 'text', text: '' }] }],
+    messages,
   };
   // 与 TT 同口径：采样参数只在偏离默认值 1 时发送（新 Claude 模型拒收 temperature 与 top_p 同时出现）。
   if (typeof bridge.temperature === 'number' && bridge.temperature !== 1) body.temperature = bridge.temperature;
-  if (typeof bridge.top_p === 'number' && bridge.top_p !== 1) body.top_p = bridge.top_p;
+  else if (typeof bridge.top_p === 'number' && bridge.top_p !== 1) body.top_p = bridge.top_p;
   if (system.length) body.system = system.map(text => ({ type: 'text', text }));
   if (bridge.reasoning_effort !== undefined && bridge.reasoning_effort !== false) body.output_config = { effort: bridge.reasoning_effort };
   const tools = openAiTools_ACU(bridge.tools);
@@ -227,7 +245,8 @@ function buildGeminiInteractions_ACU(bridge: AnyRecord_ACU): AnyRecord_ACU {
   }
   const generationConfig: AnyRecord_ACU = {};
   if (typeof bridge.max_tokens === 'number' && bridge.max_tokens > 0) generationConfig.max_output_tokens = bridge.max_tokens;
-  if (typeof bridge.reasoning_effort === 'string') generationConfig.thinking_level = bridge.reasoning_effort;
+  const level = resolveGeminiDirectThinkingLevel_ACU(bridge.reasoning_effort, bridge.model);
+  if (level) generationConfig.thinking_level = level;
   const body: AnyRecord_ACU = { model: bridge.model, input, stream: bridge.stream === true, store: false };
   if (systemParts.length) body.system_instruction = systemParts.join('\n\n');
   const tools = openAiTools_ACU(bridge.tools);
@@ -256,8 +275,9 @@ function buildGeminiGenerateContent_ACU(bridge: AnyRecord_ACU): AnyRecord_ACU {
   if (bridge.top_p !== undefined && bridge.top_p !== null) generationConfig.topP = bridge.top_p;
   // Gemini 3 起用 thinkingLevel；2.x 只认 thinkingBudget，不猜预算，交给模型默认。
   const major = geminiMajorVersion_ACU(String(bridge.model || ''));
-  if (typeof bridge.reasoning_effort === 'string' && (major === null || major >= 3)) {
-    generationConfig.thinkingConfig = { thinkingLevel: bridge.reasoning_effort, includeThoughts: false };
+  const level = resolveGeminiDirectThinkingLevel_ACU(bridge.reasoning_effort, bridge.model);
+  if (level && (major === null || major >= 3)) {
+    generationConfig.thinkingConfig = { thinkingLevel: level, includeThoughts: false };
   }
   const body: AnyRecord_ACU = {
     contents: contents.length ? contents : [{ role: 'user', parts: [{ text: '' }] }],
@@ -341,7 +361,7 @@ export function buildDirectProviderRequest_ACU(bridge: AnyRecord_ACU): DirectPro
   return { url, headers: [...deduped.values()], body, format, stream };
 }
 
-/** 「加载模型」的直接发送请求：与生成请求同一鉴权口径（Claude x-api-key、Gemini x-goog-api-key 并带 Bearer，同 TT）。 */
+/** 「加载模型」的直接发送请求：与生成请求同一鉴权口径（Claude x-api-key、Gemini x-goog-api-key）。 */
 export function buildDirectModelListRequest_ACU(apiUrl: string, apiKey: string, format: unknown, extraHeaders = ''): { url: string; headers: Array<[string, string]> } {
   const kind = directFormat_ACU(format);
   const url = kind === 'gemini_interactions' || kind === 'gemini_generate_content'
@@ -355,7 +375,7 @@ export function buildDirectModelListRequest_ACU(apiUrl: string, apiKey: string, 
     headers.push(['x-goog-api-key', apiKey]);
   }
   headers.push(...parseHeaderLines_ACU(extraHeaders));
-  return { url, headers };
+  return { url, headers: [...new Map(headers.map(header => [header[0].toLowerCase(), header])).values()] };
 }
 
 /** 直接发送连不上时给用户的统一说明（生成与加载模型共用）。 */
@@ -382,19 +402,22 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
   let content = '';
   const toolCalls: AnyRecord_ACU[] = [];
   let usage: AnyRecord_ACU | undefined;
-  let truncated = false;
+  let incomplete: 'length' | 'content_filter' | undefined;
   if (format === 'claude_messages') {
-    truncated = data.stop_reason === 'max_tokens' || data.stop_reason === 'model_context_window_exceeded';
+    if (data.stop_reason === 'max_tokens' || data.stop_reason === 'model_context_window_exceeded') incomplete = 'length';
+    if (data.stop_reason === 'refusal') incomplete = 'content_filter';
     for (const block of Array.isArray(data.content) ? data.content : []) {
       if (block?.type === 'text' && typeof block.text === 'string') content += block.text;
       else if (block?.type === 'tool_use') toolCalls.push(toolCall_ACU(block.id, block.name, block.input));
     }
     usage = usageOf_ACU(data.usage);
   } else if (format === 'openai_responses') {
+    if (data.status === 'incomplete') incomplete = data.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length';
     for (const item of Array.isArray(data.output) ? data.output : []) {
       if (item?.type === 'message') {
         for (const part of Array.isArray(item.content) ? item.content : []) {
           if (part?.type === 'output_text' && typeof part.text === 'string') content += part.text;
+          if (part?.type === 'refusal') incomplete = 'content_filter';
         }
       } else if (item?.type === 'function_call') {
         toolCalls.push(toolCall_ACU(item.call_id ?? item.id, item.name, item.arguments));
@@ -403,6 +426,7 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
     if (!content && typeof data.output_text === 'string') content = data.output_text;
     usage = usageOf_ACU(data.usage);
   } else if (format === 'gemini_interactions') {
+    if (data.status === 'incomplete' || data.status === 'requires_continuation') incomplete = 'length';
     const steps = Array.isArray(data.steps) ? data.steps : Array.isArray(data.outputs) ? data.outputs : [];
     for (const step of steps) {
       if (step?.type === 'model_output') content += textOf_ACU(step.content);
@@ -412,6 +436,9 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
     usage = usageOf_ACU(data.usage);
   } else {
     const candidate = Array.isArray(data.candidates) ? data.candidates[0] : null;
+    if (candidate?.finishReason === 'MAX_TOKENS') incomplete = 'length';
+    if (['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION'].includes(candidate?.finishReason)
+        || (data.promptFeedback?.blockReason && data.promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED')) incomplete = 'content_filter';
     for (const part of Array.isArray(candidate?.content?.parts) ? candidate.content.parts : []) {
       if (typeof part?.text === 'string' && part.thought !== true) content += part.text;
       else if (isRecord_ACU(part?.functionCall)) toolCalls.push(toolCall_ACU(part.functionCall.id, part.functionCall.name, part.functionCall.args));
@@ -420,7 +447,7 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
   }
   const message: AnyRecord_ACU = { role: 'assistant', content };
   if (toolCalls.length) message.tool_calls = toolCalls;
-  const finishReason = truncated ? 'length' : toolCalls.length ? 'tool_calls' : 'stop';
+  const finishReason = incomplete ?? (toolCalls.length ? 'tool_calls' : 'stop');
   return { choices: [{ index: 0, message, finish_reason: finishReason }], ...(usage ? { usage } : {}) };
 }
 

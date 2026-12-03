@@ -27,7 +27,7 @@ import { isAiFloor_ACU } from '../../shared/ai-floor';
 import {
   CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU,
   captureChatMessageWriteTarget_ACU,
-  isChatMessageWriteTargetCurrent_ACU,
+  isChatMessageWriteTargetUsable_ACU,
 } from '../../service/chat/chat-message-write-target';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
 import { useToastStore } from './toast-store';
@@ -764,7 +764,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.busyAction = 'optimize-current';
       try {
         const result = await performContentOptimization_ACU(currentContent, { currentLoop: 1, userMessage: '' });
-        if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) throw new Error(CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
+        if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) throw new Error(CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
         if (!result?.success) throw new Error(result?.error || '正文替换失败。');
         if (!Array.isArray(result.optimizations) || result.optimizations.length === 0) {
           clearMessageAndToast(this, 'info', '当前正文已足够好，无需再优化。', { muteable: false });
@@ -804,7 +804,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         const originalContent = getOriginalContent_ACU(messageIndex);
         if (!originalContent) throw new Error('无法获取上次替换前的原文。');
         const result = await performContentOptimization_ACU(originalContent, { currentLoop: 1, userMessage: '' });
-        if (!isChatMessageWriteTargetCurrent_ACU(writeTarget)) throw new Error(CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
+        if (!isChatMessageWriteTargetUsable_ACU(writeTarget)) throw new Error(CHAT_MESSAGE_TARGET_CHANGED_MESSAGE_ACU);
         if (!result?.success) throw new Error(result?.error || '正文替换失败。');
         if (!Array.isArray(result.optimizations) || result.optimizations.length === 0) {
           clearMessageAndToast(this, 'info', '原文已足够好，无需重新替换。', { muteable: false });

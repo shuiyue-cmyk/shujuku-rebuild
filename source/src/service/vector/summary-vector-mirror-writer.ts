@@ -217,7 +217,7 @@ async function collectKnownHeadRowHashes_ACU(
                 const packRef = packRefsByHash.get(ref.packHash);
                 let pack: Awaited<ReturnType<typeof loadSummaryVectorMirrorPack_ACU>> = null;
                 try {
-                    pack = packRef ? await loadSummaryVectorMirrorPack_ACU(packRef) : null;
+                    pack = packRef ? await loadSummaryVectorMirrorPack_ACU(packRef, { fresh: true }) : null;
                 } catch {
                     pack = null;
                 }
@@ -294,7 +294,7 @@ export async function flushSummaryVectorMirrorNow_ACU(options: {
             chat,
             isolationKey,
             sourceTableKey: selected.summaryKey,
-            loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref),
+            loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref, { fresh: true }),
         });
     } catch (error: any) {
         return emptyResult_ACU({

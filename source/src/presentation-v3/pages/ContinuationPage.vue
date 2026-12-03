@@ -1002,9 +1002,7 @@ watch([runtimeSettingsIdentity, runtime.settings], ([sourceIdentity, settings]) 
 }, { immediate: true });
 
 watch(settingsDraft, () => {
-  if (!settingsDraft.value) return;
-  if (JSON.stringify(settingsDraft.value) === lastPersistedSettingsJson) return;
-  scheduleSettingsSave();
+  if (settingsDraft.value) scheduleSettingsSave();
 }, { deep: true });
 
 watch(() => `${runtime.activeStage.value?.stageId ?? ''}:${runtime.activeRevision.value?.revision ?? ''}`, syncOutlineDraft, { immediate: true });

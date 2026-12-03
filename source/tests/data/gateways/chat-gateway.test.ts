@@ -35,7 +35,6 @@ import {
   emitMessageUpdated_ACU,
   listAllHostChatNames_ACU,
   fetchCharacterChatNames_ACU,
-  deleteCharacterChatFile_ACU,
 } from '../../../src/data/gateways/chat-gateway';
 
 beforeEach(() => {
@@ -269,7 +268,7 @@ describe('listAllHostChatNames_ACU', () => {
 });
 
 // ═══ 单个角色的聊天读取 / 删除（删除当前聊天后被存盘写回的补删使用）═══
-describe('fetchCharacterChatNames_ACU / deleteCharacterChatFile_ACU', () => {
+describe('fetchCharacterChatNames_ACU', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -287,16 +286,4 @@ describe('fetchCharacterChatNames_ACU / deleteCharacterChatFile_ACU', () => {
     expect(await fetchCharacterChatNames_ACU('aria.png')).toBeNull();
   });
 
-  it('按宿主删除接口删掉指定角色的指定聊天文件，返回是否删成', async () => {
-    const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-    expect(await deleteCharacterChatFile_ACU('aria.png', '旧聊天')).toBe(true);
-    expect(fetchMock).toHaveBeenCalledWith('/api/chats/delete', expect.objectContaining({
-      method: 'POST',
-      body: JSON.stringify({ chatfile: '旧聊天.jsonl', avatar_url: 'aria.png' }),
-    }));
-
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404 })));
-    expect(await deleteCharacterChatFile_ACU('aria.png', '旧聊天')).toBe(false);
-  });
 });

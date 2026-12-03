@@ -10,11 +10,17 @@ export async function mapWithBoundedConcurrency_ACU<T, R>(
   const results = new Array<R>(items.length);
   const workerCount = Math.max(1, Math.min(items.length, Math.floor(Number(limit) || 1)));
   let cursor = 0;
+  let failed = false;
   const worker = async (): Promise<void> => {
-    while (cursor < items.length) {
+    while (!failed && cursor < items.length) {
       const index = cursor;
       cursor += 1;
-      results[index] = await task(items[index], index);
+      try {
+        results[index] = await task(items[index], index);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   };
   await Promise.all(Array.from({ length: workerCount }, () => worker()));

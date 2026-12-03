@@ -747,7 +747,12 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           if (!isImport) {
           if (summaryIndexPlan) {
               summaryIndexSourceRowsByScope_ACU.set(summaryIndexScope, summaryIndexSourceRows);
+              latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
               latestFullSummaryIndexByScope_ACU.set(summaryIndexScope, String(summaryIndexPlan.content ?? ''));
+              if (latestFullSummaryIndexByScope_ACU.size > 8) {
+                  const oldest = latestFullSummaryIndexByScope_ACU.keys().next().value;
+                  if (oldest !== undefined) latestFullSummaryIndexByScope_ACU.delete(oldest);
+              }
           } else {
               summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
               latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);

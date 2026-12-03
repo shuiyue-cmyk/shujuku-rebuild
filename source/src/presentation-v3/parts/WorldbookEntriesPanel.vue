@@ -40,9 +40,10 @@ import WorldbookSourcePicker from './WorldbookSourcePicker.vue';
 const props = defineProps<{
   idPrefix: string;
   getConfig?: WorldbookSourceConfigReader;
+  excludeAgentGreenlights?: boolean;
 }>();
 
-const panel = useWorldbookEntriesPanel(props.getConfig);
+const panel = useWorldbookEntriesPanel(props.getConfig, !props.excludeAgentGreenlights);
 const { config, entries, books, filter, sourceLabel, emptyText } = panel;
 
 onMounted(() => void panel.refresh());

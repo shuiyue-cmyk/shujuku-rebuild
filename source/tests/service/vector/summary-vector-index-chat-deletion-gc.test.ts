@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   listAliveChats: vi.fn(),
   deleteHotCacheByScope: vi.fn(),
   clearFlushTasksByScope: vi.fn(),
+  hasLocalData: vi.fn(async () => true),
   safeGc: vi.fn(),
   decodeScope: vi.fn(),
 }));
@@ -20,6 +21,7 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
 }));
 vi.mock('../../../src/data/storage/vector-index-hot-cache', () => ({
   deleteSummaryVectorHotCacheByScope_ACU: (...args: any[]) => h.deleteHotCacheByScope(...args),
+  hasSummaryVectorLocalChatData_ACU: () => h.hasLocalData(),
   clearSummaryVectorFlushTasksByScope_ACU: (...args: any[]) => h.clearFlushTasksByScope(...args),
 }));
 vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
@@ -28,6 +30,7 @@ vi.mock('../../../src/data/storage/vector-index-st-files-storage', () => ({
   resolveVectorIndexRegistryFileScope_ACU: (file: any) => file?.scope ?? h.decodeScope(String(file?.path || '')),
 }));
 vi.mock('../../../src/service/vector/summary-vector-index-storage-service', () => ({
+  SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU: 600_000,
   cleanupUnreachableSummaryVectorIndexFiles_ACU: (...args: any[]) => h.safeGc(...args),
 }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({
@@ -112,6 +115,13 @@ describe('cleanupSummaryVectorIndexForDeletedChat_ACU 安全边界', () => {
     });
   });
 
+  it('没有任何本地候选时跳过宿主聊天枚举', async () => {
+    h.hasLocalData.mockResolvedValueOnce(false);
+    const result = await cleanupSummaryVectorIndexForDeletedChat_ACU('empty-chat');
+    expect(result.reason).toBe('no_local_data');
+    expect(h.listAliveChats).not.toHaveBeenCalled();
+  });
+
   it('registry 无匹配文件时仍清理 IDB 残留，但不调 Safe GC', async () => {
     h.registryFiles = [];
     const result = await cleanupSummaryVectorIndexForDeletedChat_ACU('deleted-chat.jsonl');
@@ -148,6 +158,7 @@ describe('sweepOrphanSummaryVectorIndexFiles_ACU 孤儿清扫', () => {
   });
 
   it('枚举不可用时 fail-safe 跳过', async () => {
+    h.registryFiles = [registryFile('path-orphan', { chatKey: 'orphan-chat', isolationKey: 'default', sourceTableKey: 'summary' })];
     h.aliveChatNames = null;
     const result = await sweepOrphanSummaryVectorIndexFiles_ACU();
     expect(result).toMatchObject({ performed: false, reason: 'chat_enumeration_unavailable' });
@@ -207,6 +218,7 @@ describe('sweepOrphanSummaryVectorIndexFiles_ACU 孤儿清扫', () => {
       removeItem: (key: string) => { store.delete(key); },
     });
     try {
+      h.registryFiles = [registryFile('path-orphan', { chatKey: 'orphan-chat', isolationKey: 'default', sourceTableKey: 'summary' })];
       h.aliveChatNames = new Set<string>();
       await sweepOrphanSummaryVectorIndexFiles_ACU();
       const second = await sweepOrphanSummaryVectorIndexFiles_ACU();
@@ -218,6 +230,7 @@ describe('sweepOrphanSummaryVectorIndexFiles_ACU 孤儿清扫', () => {
   });
 
   it('localStorage 不可用时 fail-open：不节流，清扫仍执行', async () => {
+    h.registryFiles = [registryFile('path-orphan', { chatKey: 'orphan-chat', isolationKey: 'default', sourceTableKey: 'summary' })];
     h.aliveChatNames = new Set<string>();
     await sweepOrphanSummaryVectorIndexFiles_ACU();
     const second = await sweepOrphanSummaryVectorIndexFiles_ACU();

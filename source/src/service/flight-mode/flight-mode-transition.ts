@@ -1,4 +1,4 @@
-import { getChatArray_ACU, saveChatToHost_ACU } from '../../data/gateways/chat-gateway';
+import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import {
   getChatScopedConfigContainer_ACU,
   normalizeChatScopedConfigContainer_ACU,
@@ -26,7 +26,7 @@ import {
 
 export type FlightModeTransitionResult_ACU = {
   ok: boolean;
-  reason?: 'already_enabled' | 'already_disabled' | 'chronicle_not_found' | 'too_many_visible_chronicle_rows' | 'template_unavailable' | 'big_summary_sheet_key_conflict' | 'restore_archive_missing' | 'template_scope_changed' | 'commit_failed' | 'big_summary_sheet_key_unresolved' | 'state_persist_failed';
+  reason?: 'already_enabled' | 'already_disabled' | 'chronicle_not_found' | 'too_many_visible_chronicle_rows' | 'template_unavailable' | 'big_summary_sheet_key_conflict' | 'restore_archive_missing' | 'template_scope_changed' | 'commit_failed' | 'big_summary_sheet_key_unresolved' | 'state_persist_failed' | 'chat_switched';
   visibleChronicleRowCount?: number;
   /** 提交层的原始拒绝原因，直接透传给 UI，不改写不省略。 */
   error?: string;
@@ -100,32 +100,26 @@ function getCurrentEffectiveTemplateText_ACU(): string | null {
  * peek 一份 container 作为回滚快照。因此状态只能在提交成功后单独写入：反序会让
  * 提交失败的回滚还原模板、却保留 flightMode 状态，产生开关与模板不一致的脏态。
  */
-async function persistFlightModeState_ACU(next: FlightModeState_ACU): Promise<void> {
-  const chat = getChatArray_ACU();
-  const chatIdentity = String(currentChatFileIdentifier_ACU || '');
+async function persistFlightModeState_ACU(next: FlightModeState_ACU, anchor: FlightModeChatAnchor_ACU): Promise<void> {
+  if (!isSameFlightModeChat_ACU(anchor)) throw new Error(FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU);
+  const { chat, isolationKey } = anchor;
   const originalContainer = getChatScopedConfigContainer_ACU(chat);
   const container = normalizeChatScopedConfigContainer_ACU(originalContainer);
-  const isolationKey = String(getCurrentIsolationKey_ACU() ?? '');
   const states = container.flightModeByIsolationKey;
   container.flightModeByIsolationKey = {
     ...(states && typeof states === 'object' && !Array.isArray(states) ? states : {}),
     [isolationKey]: normalizeFlightModeState_ACU(next),
   };
   try {
-    if (getChatArray_ACU() !== chat || String(currentChatFileIdentifier_ACU || '') !== chatIdentity) {
-      throw new Error('聊天已切换，飞行模式状态未写入当前聊天。');
-    }
     setChatScopedConfigContainer_ACU(chat, container);
-    await saveChatToHost_ACU();
-    if (getChatArray_ACU() !== chat || String(currentChatFileIdentifier_ACU || '') !== chatIdentity) {
-      throw new Error('聊天已在飞行模式状态保存期间切换。');
-    }
+    await saveChatToHostStrict_ACU();
+    if (!isSameFlightModeChat_ACU(anchor)) throw new Error(FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU);
   } catch (error) {
     // 状态写入必须与模板提交形成同一失败边界：先恢复内存容器，再尽力把回滚写回宿主。
-    if (getChatArray_ACU() === chat && String(currentChatFileIdentifier_ACU || '') === chatIdentity) {
+    if (isSameFlightModeChat_ACU(anchor)) {
       try {
         setChatScopedConfigContainer_ACU(chat, originalContainer);
-        await saveChatToHost_ACU();
+        await saveChatToHostStrict_ACU();
       } catch (_) {
         // 保留原始失败原因；补偿失败会在调用方的模板补偿结果中报告。
       }
@@ -220,6 +214,7 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
   const committed: any = await applyChatTemplateSnapshotWithReconciliation_ACU(nextTemplate, {
     source: 'flight_mode_enable',
     presetName: getEffectiveTemplateScope_ACU()?.presetName || '',
+    expectedChatContext: { firstMessage: chatAnchor.firstMessage },
   });
   if (!committed?.saved) {
     return {
@@ -264,7 +259,7 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
         // 必须记录正式提交后的作用域文本，而不是 nextTemplate：协调层会重派 key 并规范化结构。
         enabledTemplateStr: getCurrentEffectiveTemplateText_ACU() || undefined,
       },
-    });
+    }, chatAnchor);
   } catch (error) {
     const compensation = await compensateTemplateCommit_ACU(template, {
       source: 'flight_mode_enable_state_rollback',
@@ -282,6 +277,7 @@ export async function enableFlightMode_ACU(): Promise<FlightModeTransitionResult
       blockers: compensation.blockers || [],
     };
   }
+  if (!isSameFlightModeChat_ACU(chatAnchor)) return { ok: false, reason: 'chat_switched', error: FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU };
   setSpecialIndexLockEnabled_ACU(resolved.key, false);
   return { ok: true, visibleChronicleRowCount: check.visibleChronicleRowCount };
 }
@@ -325,6 +321,7 @@ export async function disableFlightMode_ACU(options: DisableFlightModeOptions_AC
     presetName: restorePresetName,
     hardDeleteMissingSheets: true,
     destructiveChangeConfirmed: true,
+    expectedChatContext: { firstMessage: chatAnchor.firstMessage },
   });
   if (!committed?.saved) {
     return {
@@ -335,13 +332,14 @@ export async function disableFlightMode_ACU(options: DisableFlightModeOptions_AC
     };
   }
 
+  if (!isSameFlightModeChat_ACU(chatAnchor)) return { ok: false, reason: 'chat_switched', error: FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU };
   try {
     await persistFlightModeState_ACU({
       enabled: false,
       enabledAt: 0,
       hiddenRowIds: [],
       bigSummarySheetKey: bigSummaryKey,
-    });
+    }, chatAnchor);
   } catch (error) {
     const compensation = await compensateTemplateCommit_ACU(enabledTemplateForRollback, {
       source: 'flight_mode_disable_state_rollback',
@@ -358,6 +356,7 @@ export async function disableFlightMode_ACU(options: DisableFlightModeOptions_AC
       blockers: compensation.blockers || [],
     };
   }
+  if (!isSameFlightModeChat_ACU(chatAnchor)) return { ok: false, reason: 'chat_switched', error: FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU };
   deleteTableLocksForSheet_ACU(bigSummaryKey);
   return { ok: true };
 }

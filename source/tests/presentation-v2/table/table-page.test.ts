@@ -194,6 +194,7 @@ async function mountTablePage(opts: {
       status: ref('success'),
       error: ref(''),
       loadEntries: vi.fn(async () => {}),
+      cancelPending: vi.fn(),
       toggleEntry: vi.fn(),
       selectAll: vi.fn(),
       deselectAll: vi.fn(),
@@ -283,9 +284,7 @@ describe('TablePage', () => {
     expect(describeInjectionTarget).toHaveBeenCalledTimes(1);
     mount.closeAcuV2App();
     await mount.openAcuV2App();
-    await new Promise(r => setTimeout(r, 0));
-
-    expect(describeInjectionTarget).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(describeInjectionTarget).toHaveBeenCalledTimes(2));
 
     mount.__resetAcuV2MountForTests();
   });

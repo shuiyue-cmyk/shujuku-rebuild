@@ -73,7 +73,7 @@ export async function foldSummaryVectorMirrorAtBoundary_ACU(params: {
         isolationKey: params.isolationKey,
         sourceTableKey,
         maxMessageIndexExclusive: params.boundaryAnchorIndex,
-        loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref),
+        loadManifest: (ref) => loadSummaryVectorMirrorManifest_ACU(ref, { fresh: true }),
     });
     if (head.status === 'no_mirror' || head.status === 'unsupported_replay_base') {
         return { folded: false, files: [] };
@@ -86,7 +86,7 @@ export async function foldSummaryVectorMirrorAtBoundary_ACU(params: {
     const packByHash = new Map<string, Awaited<ReturnType<typeof loadSummaryVectorMirrorPack_ACU>>>();
     // 有界并发读取（上游 a43d0569）；失败语义不变：按 packRefs 顺序报告首个读不到的 pack。
     const loadedPacks = await mapWithBoundedConcurrency_ACU(
-        head.packRefs, SUMMARY_VECTOR_MIRROR_PACK_READ_CONCURRENCY_ACU, (packRef) => loadSummaryVectorMirrorPack_ACU(packRef),
+        head.packRefs, SUMMARY_VECTOR_MIRROR_PACK_READ_CONCURRENCY_ACU, (packRef) => loadSummaryVectorMirrorPack_ACU(packRef, { fresh: true }),
     );
     for (const [index, packRef] of head.packRefs.entries()) {
         const pack = loadedPacks[index];

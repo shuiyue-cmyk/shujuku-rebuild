@@ -20,7 +20,7 @@
 import { readExtraPromptSelection, readScopeGuardPromptEnabled, readScopeGuardTargets } from '../../shared/v2-ui-state';
 
 /** 「附加到」勾选项，顺序即界面顺序。 */
-export const SCOPE_GUARD_TARGET_KEYS_ACU = ['fill', 'plot', 'continuation', 'agent', 'optimize', 'template', 'summary', 'worldbook'] as const;
+export const SCOPE_GUARD_TARGET_KEYS_ACU = ['fill', 'plot', 'continuation', 'agent', 'optimize', 'template', 'summary', 'worldbook', 'tokenSavings'] as const;
 export type ScopeGuardTarget_ACU = typeof SCOPE_GUARD_TARGET_KEYS_ACU[number];
 
 /** 没保存过（或保存值不是布尔）的勾选项按此默认。 */
@@ -37,6 +37,7 @@ const NAMESPACE_TARGETS_ACU: Record<string, ScopeGuardTarget_ACU> = {
   'template-assistant': 'template',
   summary: 'summary',
   'worldbook-ai': 'worldbook',
+  'token-savings': 'tokenSavings',
 };
 
 /** 组包命名空间 → 勾选项；续写的命名空间按会话动态生成，统一以 cont- 开头。认不出的返回 null。 */

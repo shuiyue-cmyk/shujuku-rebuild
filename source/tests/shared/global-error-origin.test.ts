@@ -23,6 +23,7 @@ describe('全局错误来源判定', () => {
 
   it('没有任何文件位置或拿不到本插件地址时无从判断', () => {
     expect(classifyGlobalErrorOrigin_ACU('TypeError: x is undefined', OWN)).toBe('unknown');
+    expect(classifyGlobalErrorOrigin_ACU('请求 https://api.example.com 失败', OWN)).toBe('unknown');
     expect(classifyGlobalErrorOrigin_ACU('at a (tauri://localhost/x.js:1:1)', '')).toBe('unknown');
   });
 });

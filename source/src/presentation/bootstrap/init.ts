@@ -96,11 +96,13 @@ import {
   loadAllChatMessages_ACU
 } from '../../service/worldbook/pipeline';
 import {
+  discardCoalescedChatSaveOnChatChange_ACU,
   emitMessageUpdated_ACU,
   installChatSavePageHideFlush_ACU,
   registerPostChatSaveListener_ACU,
 } from '../../data/gateways/chat-gateway';
 import { scanAiFloorSignature_ACU, toAiFloorSignatureEx_ACU } from '../../service/table/auto-fill-echo-guard';
+import { cancelContentOptimization_ACU } from '../../service/optimization/content-optimization';
 import { abortTableFillRequestsWithStaleTarget_ACU } from '../../service/table/table-fill-target-watch';
 import { notifyAcuTauriVersionIfOutdated_ACU } from './tauri-version-gate';
 import {
@@ -160,8 +162,9 @@ import {
 } from '../../service/vector/summary-vector-index-chat-deletion-gc';
 import { SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU } from '../../service/vector/summary-vector-index-storage-service';
 import {
+  checkDeletedChatResurrection_ACU,
+  initializeChatDeletionGuard_ACU,
   noteChatSwitchForDeletionGuard_ACU,
-  redeleteResurrectedChat_ACU,
   takeDeletedOpenChatCandidate_ACU,
 } from '../../service/chat/deleted-chat-resurrection-guard';
 import {
@@ -543,6 +546,7 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     // [中止] 切聊天时中止所有在飞的依赖楼层的 API 调用
     //（表格填表/生理追踪等），避免用旧上下文的结果写入当前状态。
     abortOnChatMutation_ACU();
+    cancelContentOptimization_ACU('切换聊天，已取消在途正文优化。');
     // 还在组装提示词的填表请求没登记进上面的全局中止表；它们的目标楼层已换成新聊天的楼层，按目标守卫当场中止，
     // 免得拿新聊天的世界书 / 角色数据拼进旧聊天的请求白花一次调用。
     abortTableFillRequestsWithStaleTarget_ACU();
@@ -552,6 +556,9 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     // 会在新聊天上跑填表（旧事件缺整数 message_id 时没有 intent 可复检，落到末楼-1 兜底）。
     clearAutoFillDebounce_ACU();
     cancelPendingAutoTasks_ACU('chat_changed');
+    cancelPendingChatMutationRefresh_ACU();
+    regenerateAwaitingDeletion_ACU = false;
+    foregroundTurnStopped_ACU = false;
 
     const hasValidChatFileName_ACU = isValidChatFileName_ACU(chatFileName);
     if (!hasValidChatFileName_ACU && !hasActiveChatMessages_ACU()) {
@@ -564,7 +571,6 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     if (hasValidChatFileName_ACU) {
       clearDerivedRuntimeState_ACU();
       notifyRuntimeTableCleared_ACU();
-      cancelPendingChatMutationRefresh_ACU();
       if (isSqliteMode()) logDebug_ACU('[SQLite] CHAT_CHANGED: 立即销毁旧数据库实例');
     }
 
@@ -797,31 +803,28 @@ export   function mainInitialize_ACU() {
         
         // 与其余注册一致的 eventTypes 存在性守卫（eventSource/eventTypes 整体缺失已有外层守卫）。
         if (SillyTavern_API_ACU.eventTypes.CHAT_CHANGED) {
-          // 删除当前聊天的补删要知道「切换前开着的是哪个聊天」：先记下插件加载时已打开的那个。
-          noteChatSwitchForDeletionGuard_ACU();
+          initializeChatDeletionGuard_ACU();
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.CHAT_CHANGED, (chatFileName: string) => {
             // 同步标记：宿主载入聊天时收起停止按钮派发的无配对 ENDED 只立新聊天基线，不误开自动链
             markChatChangedForEndedGate_ACU();
             // 宿主删除打开中的聊天时先切走、再发删除事件：此刻同步记下刚关掉的聊天
             noteChatSwitchForDeletionGuard_ACU();
+            discardCoalescedChatSaveOnChatChange_ACU();
             chatChangeEpoch_ACU += 1;
             completionCompatibility?.clear();
             void handleChatChangedEvent_ACU(chatFileName);
           });
         }
 
-        // 删除打开中的聊天时，插件存盘若落在宿主排空存盘队列之后、切走之前，宿主会把被删聊天原样写回。
-        // 删除事件到达时当场认领（下一次切换会覆盖记录），2s 后等写回落盘再核对：没被打开就补删，
-        // 被宿主当作接替聊天重新打开、或补删没删成，就请用户再删一次。
         const handleChatDeletedForResurrection_ACU = (deletedChatName: unknown): void => {
           const candidate = takeDeletedOpenChatCandidate_ACU(String(deletedChatName ?? '').trim());
           if (!candidate) return;
           setTimeout(() => {
-            void redeleteResurrectedChat_ACU(candidate).then(outcome => {
-              if (outcome === 'reopened' || outcome === 'delete_failed') {
-                showToastr_ACU('warning', `聊天「${candidate.name}」在删除途中被数据库存盘写回了，如仍要删除，请再删一次。`, '数据库');
-              } else if (outcome !== 'absent') {
-                logWarn_ACU(`[删除聊天] 「${candidate.name}」写回核对：${outcome === 'redeleted' ? '删除途中被存盘写回，已补删' : '聊天列表读取不全，未核对'}`);
+            void checkDeletedChatResurrection_ACU(candidate).then(outcome => {
+              if (outcome === 'present') {
+                showToastr_ACU('warning', `删除后仍发现同名聊天「${candidate.name}」，可能是存盘时被写回。请核对聊天内容后再决定是否删除。`, '数据库');
+              } else if (outcome === 'unknown') {
+                logWarn_ACU(`[删除聊天] 「${candidate.name}」聊天列表读取不全，未核对。`);
               }
             }).catch((error: any) => {
               logWarn_ACU('[删除聊天] 核对被删聊天是否被写回失败:', error?.message || error);
@@ -837,12 +840,15 @@ export   function mainInitialize_ACU() {
           const name = String(deletedChatName || '').trim();
           if (!name) return;
           const runCleanup = (): void => {
-            void cleanupSummaryVectorIndexForDeletedChat_ACU(name).catch((error: any) => {
-              logWarn_ACU('[交火向量索引] 聊天删除清理失败（将由孤儿清扫兜底）:', error?.message || error);
-            });
+            void cleanupSummaryVectorIndexForDeletedChat_ACU(name).then(result => {
+              if (result?.retryAfterGrace) setTimeout(retryCleanup, SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU + 60_000);
+            }).catch(logCleanupError);
           };
+          const logCleanupError = (error: any) => {
+            logWarn_ACU('[交火向量索引] 聊天删除清理失败（将由孤儿清扫兜底）:', error?.message || error);
+          };
+          const retryCleanup = () => { void cleanupSummaryVectorIndexForDeletedChat_ACU(name).catch(logCleanupError); };
           setTimeout(runCleanup, 5000);
-          setTimeout(runCleanup, SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU + 60_000);
         };
         if (SillyTavern_API_ACU.eventTypes.CHAT_DELETED) {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.CHAT_DELETED, (deletedChatName: unknown) => {
@@ -978,6 +984,7 @@ export   function mainInitialize_ACU() {
                 const quietLike = generationContext ? isQuietLikeGeneration_ACU(generationContext.type, generationContext.params) : false;
                 const automaticTrigger = Boolean(generationContext?.params?.automatic_trigger);
                 const agentResume = generationContext?.params?.agentResume === true;
+                if (!quietLike && !automaticTrigger && !agentResume && !generationContext?.dryRun) regenerateAwaitingDeletion_ACU = false;
                 const continuationEventContext = {
                   allowOrdinaryLooseClaim: !generationContext || (!generationContext.dryRun && !quietLike && !automaticTrigger && !agentResume),
                   automaticTrigger,
@@ -1370,6 +1377,7 @@ export   function mainInitialize_ACU() {
               const chatId = SillyTavern_API_ACU?.chatId;
               if (chatId) {
                   clearInterval(pollTimer);
+                  initializeChatDeletionGuard_ACU();
                   logDebug_ACU(`ACU: chatId became available after ${pollCount * 200}ms polling: ${chatId}`);
                   scheduleInitChainRun_ACU(0, 'chatId-polling', () => runStartupChatInit_ACU(chatId));
               } else if (pollCount >= maxPolls) {

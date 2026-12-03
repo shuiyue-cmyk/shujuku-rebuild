@@ -1,7 +1,7 @@
 /**
  * 飞行模式启用/停用失败后的模板补偿不得落到切换后的聊天上。
  */
-import { describe, it, expect, vi } from 'vitest';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
   const chatA: any[] = [{ is_user: false, mes: 'A0' }];
@@ -14,12 +14,13 @@ const h = vi.hoisted(() => {
     data: null as any,
     applyCalls: [] as Array<{ chatId: string; source: string; hardDelete: boolean; sheetNames: string[] }>,
     saveCount: 0,
+    switchAfterDisableTemplate: false,
   };
 });
 
 vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   getChatArray_ACU: () => h.chat,
-  saveChatToHost_ACU: vi.fn(async () => {
+  saveChatToHostStrict_ACU: vi.fn(async () => {
     h.saveCount += 1;
     // 用户在飞行模式状态保存期间切到聊天 B
     if (h.saveCount === 1) { h.chat = h.chatB; h.chatId = 'chat-B'; }
@@ -52,6 +53,10 @@ vi.mock('../../../src/service/template/template-preset-service', () => ({
     if (options.source === 'flight_mode_enable') {
       h.data = { ...h.data, sheet_da_zong_jie: { name: '大总结', content: [['row_id', '总结']] } };
     }
+    if (options.source === 'flight_mode_disable' && h.switchAfterDisableTemplate) {
+      h.chat = h.chatB;
+      h.chatId = 'chat-B';
+    }
     return { saved: true };
   }),
 }));
@@ -63,9 +68,34 @@ function templateA() {
   return { sheet_ji: sheet('纪要表') };
 }
 
-import { enableFlightMode_ACU } from '../../../src/service/flight-mode/flight-mode-transition';
+import { deleteTableLocksForSheet_ACU } from '../../../src/service/runtime/helpers-table-lock';
+import { disableFlightMode_ACU, enableFlightMode_ACU } from '../../../src/service/flight-mode/flight-mode-transition';
 
-describe('块 8 复审 R8-01：切聊天后不在新聊天上做模板补偿', () => {
+beforeEach(() => {
+  h.chat = h.chatA;
+  h.chatId = 'chat-A';
+  h.containers.clear();
+  h.applyCalls.length = 0;
+  h.saveCount = 0;
+  h.switchAfterDisableTemplate = false;
+  vi.clearAllMocks();
+});
+
+describe('切换聊天时保护飞行模式状态', () => {
+  it('停用的模板刚保存就切聊时，不清掉新聊天的状态和表格锁', async () => {
+    const archivedScope = { templateStr: JSON.stringify(templateA()), presetName: 'A预设' };
+    h.containers.set(h.chatA, { flightModeByIsolationKey: { '': {
+      enabled: true, enabledAt: 123, bigSummarySheetKey: 'sheet_da_zong_jie', archive: { templateScope: archivedScope },
+    } } });
+    const enabledB = { enabled: true, enabledAt: 456, hiddenRowIds: ['101'], bigSummarySheetKey: 'sheet_da_zong_jie' };
+    h.containers.set(h.chatB, { flightModeByIsolationKey: { '': enabledB } });
+    h.switchAfterDisableTemplate = true;
+
+    expect(await disableFlightMode_ACU()).toMatchObject({ ok: false, reason: 'chat_switched' });
+    expect(h.containers.get(h.chatB).flightModeByIsolationKey['']).toEqual(enabledB);
+    expect(deleteTableLocksForSheet_ACU).not.toHaveBeenCalled();
+    expect(h.saveCount).toBe(0);
+  });
   it('启用后保存状态期间切到聊天 B：不对 B 提交任何补偿，并给出可操作的错误', async () => {
     h.data = { sheet_ji: { name: '纪要表', content: [['row_id', '事件'], ['1', 'x']] } };
     const result = await enableFlightMode_ACU();

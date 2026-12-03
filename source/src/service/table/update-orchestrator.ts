@@ -89,6 +89,7 @@ import { captureTableRuntimeRevisionForWriteSet_ACU, TableWriteChatSwitchedError
 import { runTableUpdateCommit_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
 import { notifyTableFillCommitted_ACU } from './table-fill-committed';
 import { beginChatSaveCoalescing_ACU, confirmCoalescedChatSave_ACU, endChatSaveCoalescing_ACU } from '../../data/gateways/chat-gateway';
+import { captureChatPositions_ACU } from '../../shared/chat-positions';
 import { flushRuntimeOnlyPendingChanges_ACU } from './runtime-only-pending-flush';
 import { commitPreparedV2Recovery_ACU, prepareV2Recovery_ACU } from './table-v2-recovery-service';
 import { isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
@@ -1249,8 +1250,7 @@ function getRuntimeTableDataSnapshot_ACU(fallbackData: Record<string, any> | nul
 
 
 
-function mergeGuideStructureIntoBaseData_ACU(data: Record<string, any>): Record<string, any> {
-    const base = cloneTableDataSnapshot_ACU(data) || {};
+function mergeGuideStructureIntoBaseData_ACU(base: Record<string, any>): Record<string, any> {
     const batchIsoKey = getCurrentIsolationKey_ACU();
     const sheetGuideForBatch = getChatSheetGuideDataForIsolationKey_ACU(batchIsoKey);
     if (!sheetGuideForBatch || typeof sheetGuideForBatch !== 'object' || !Object.keys(sheetGuideForBatch).some(k => k.startsWith('sheet_'))) {
@@ -1318,7 +1318,6 @@ async function loadV2ReplayMergeBase_ACU(
         const cloned = cloneTableDataSnapshot_ACU(replayResult?.data as any);
         if (!hasUsableRuntimeTableData_ACU(cloned)) return { data: null, attempted: true };
         const mergedData = mergeGuideStructureIntoBaseData_ACU(cloned as Record<string, any>);
-        _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(mergedData)));
         const scope = Number.isInteger(options.maxMessageIndex) ? `<=${options.maxMessageIndex}` : 'latest';
         const baseKind = replayResult?.baseKind === 'temporary_template_baseline' ? 'temporary-template' : 'checkpoint';
         logDebug_ACU(`[Batch ${batchNumber}] Using V2 replay state as merge base (${scope}, base=${baseKind}).`);
@@ -3070,12 +3069,14 @@ async function processGroupedRuntimeChunkCore_ACU(
                             responseByGroupKey.set(settledResponse.value.job.groupKey, settledResponse.value);
                         }
                     }
+                    if (staleTargetError) { aborted = true; break; }
                     responses = jobs
                         .map(job => responseByGroupKey.get(job.groupKey))
                         .filter((response): response is GroupFillResponse_ACU => Boolean(response));
                     nonSqlResponses = getMixedSqliteNonSqlResponses_ACU(responses);
                     formatError = nonSqlResponses.length > 0 ? buildMixedSqliteFormatError_ACU(nonSqlResponses) : '';
                 }
+                if (aborted) break;
                 if (nonSqlResponses.length > 0) {
                     nonSqlResponses.forEach(response => failedGroups.add(response.job.groupKey));
                     firstError = firstError || formatError;
@@ -4097,7 +4098,7 @@ export async function processUpdatesBatch_ACU(
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
     // 宿主全量存盘合并窗口：本轮各批的普通存盘只记下改动，结束（最外层窗口）时补存一次，
     // 避免大聊天 N 批 = N 次全量存盘、用户发消息时排在后面等。所有退出路径由 finally 收口。
-    beginChatSaveCoalescing_ACU();
+    const saveEpoch = beginChatSaveCoalescing_ACU();
     try {
         const isSummaryMode = (mode && (mode.includes('summary') || mode === 'manual_summary')) || false;
         const batchSize = specificBatchSize || (settings_ACU.updateBatchSize || 2);
@@ -4233,7 +4234,7 @@ export async function processUpdatesBatch_ACU(
         }
 
         try {
-            await confirmCoalescedChatSave_ACU();
+            await confirmCoalescedChatSave_ACU(saveEpoch);
         } catch (error) {
             return { success: false, error: error instanceof Error ? error.message : String(error) };
         }
@@ -5502,7 +5503,7 @@ export async function orchestrateManualUpdate_ACU(
     };
 
     // 手动填表 / 重填同样逐组逐批全量存盘：开存盘合并窗口，finally 收口补存（破坏性清理与回滚走 strict，照旧直存）。
-    beginChatSaveCoalescing_ACU();
+    const saveEpoch = beginChatSaveCoalescing_ACU();
     try {
         if (options.executionSnapshot !== undefined && !executionSnapshotContextStillMatches_ACU(options.executionSnapshot)) {
             return { success: false, error: '聊天已切换，已取消本次手动填表，请重新确认目标。' };
@@ -5540,6 +5541,7 @@ export async function orchestrateManualUpdate_ACU(
         const manualRefillEnabled = options.clearBeforeUpdate === true;
         const refillChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
         const refillIsolationKey = getCurrentIsolationKey_ACU();
+        const refillChatPositions = manualRefillEnabled ? captureChatPositions_ACU(liveChat) : null;
         const previousSession = manualRefillEnabled ? readManualRefillSession_ACU(liveChat, refillChatKey, refillIsolationKey) : null;
         const resumedSession = options.resumeRunId && previousSession?.runId === options.resumeRunId
             && !previousSession.complete ? previousSession : null;
@@ -5851,6 +5853,9 @@ export async function orchestrateManualUpdate_ACU(
             let establishedFullIndex: number | undefined;
             if (frozenManualRefillTemplateData) {
                 const rootEstablish = await establishManualRefillTemplateRoot_ACU({
+                    chatKey: refillChatKey,
+                    isOriginalChat: () => getChatArray_ACU() === liveChat && getCurrentIsolationKey_ACU() === refillIsolationKey
+                        && refillChatPositions?.() !== false,
                     isolationKey: currentIsolationKey,
                     targetSheetKeys: targetKeys,
                     targetMessageIndices: contextScopeIndices,
@@ -6266,7 +6271,7 @@ export async function orchestrateManualUpdate_ACU(
                 logWarn_ACU('[Manual Refill] 回滚清理后刷新运行时数据失败:', refreshError);
             }
         }
-        await confirmCoalescedChatSave_ACU();
+        await confirmCoalescedChatSave_ACU(saveEpoch);
         return {
             success: true, checkpointWarning, committedBucketCount, committedDataBucketCount,
             ...(zeroCommitRollback.rolledBackCleanup ? { rolledBackCleanup: true } : {}),

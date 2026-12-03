@@ -8,6 +8,7 @@
 // /zen/go/v1/usage 对预检回 404，浏览器（WebKit 报 "Load failed"）直接拦下；官方客户端不走
 // 浏览器所以不受影响。新路径正常应答预检（2026-11-09 实测），酒馆后端又没有可借的通用代发通道。
 
+import { runWithDeadline_ACU } from '../optimization/decision-gate';
 import { isOpencodeGoEndpoint_ACU } from './api-call';
 
 export interface OpencodeGoUsageMeter_ACU {
@@ -32,7 +33,7 @@ export interface OpencodeGoUsage_ACU {
 export function opencodeGoUsageUrl_ACU(endpointUrl: unknown): string | null {
     if (!isOpencodeGoEndpoint_ACU(endpointUrl)) return null;
     const parsed = new URL(String(endpointUrl));
-    if (parsed.protocol !== 'https:') return null;
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'opencode.ai' || parsed.port || parsed.username || parsed.password) return null;
     return `${parsed.origin}/inference/go/v1/usage`;
 }
 
@@ -43,11 +44,21 @@ function parseMeter_ACU(raw: any): OpencodeGoUsageMeter_ACU | null {
     return { percent, limited: raw?.status === 'rate-limited', resetsAt };
 }
 
-export async function fetchOpencodeGoUsage_ACU(endpointUrl: string, apiKey: string): Promise<OpencodeGoUsage_ACU> {
+export async function fetchOpencodeGoUsage_ACU(endpointUrl: string, apiKey: string, signal?: AbortSignal): Promise<OpencodeGoUsage_ACU> {
+    const result = await runWithDeadline_ACU({ timeoutMs: 15_000, signal }, requestSignal => readOpencodeGoUsage_ACU(endpointUrl, apiKey, requestSignal));
+    if (result.ok) return result.value!;
+    if (result.error) throw result.error;
+    throw new Error(`查询${result.failure || '失败'}`);
+}
+
+async function readOpencodeGoUsage_ACU(endpointUrl: string, apiKey: string, signal: AbortSignal): Promise<OpencodeGoUsage_ACU> {
     const url = opencodeGoUsageUrl_ACU(endpointUrl);
     if (!url) throw new Error('不是 OpenCode Go 端点');
     const response = await fetch(url, {
         method: 'GET',
+        credentials: 'omit',
+        redirect: 'error',
+        signal,
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
     });
     if (response.status === 401) throw new Error('API 密钥无效');

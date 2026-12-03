@@ -14,7 +14,7 @@ export {
 import { getHostRequestHeaders_ACU as _getHeaders } from '../../data/gateways/ai-gateway';
 import { withOpencodeSessionHeader_ACU } from './api-call';
 export { testApiConnection_ACU, type ApiConnectionTestResult_ACU } from './api-call';
-import { buildDirectModelListRequest_ACU, directUnreachableHint_ACU } from './direct-send';
+import { buildDirectModelListRequest_ACU, directUnreachableHint_ACU, usesGoogleGeminiApiKey_ACU } from './direct-send';
 import type { ApiSendChannel_ACU } from '../settings/api-preset-service';
 import { hashUserInput_ACU, logDebug_ACU } from '../../shared/utils';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
@@ -138,7 +138,8 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
     }
 
     const statusUrl = `/api/backends/chat-completions/status`;
-    const sanitizedKey = String(apiKey || '').replace(/[\r\n\0]+/g, '');
+    const sanitizedKey = String(apiKey || '').replace(/[\r\n\0]+/g, '').trim();
+    const needsBearer = sendChannel !== 'direct' || !usesGoogleGeminiApiKey_ACU(apiUrl, customApiFormat);
     const body = {
         // 端点与密钥走「反向代理 + 代理密码」：填了 custom_url 时 TT 改用自己「自定义」连接里存的密钥
         // （Claude 协议 x-api-key、Gemini key 参数），与请求路径（api-call）同口径。
@@ -151,7 +152,7 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
         // 没填密钥时照旧填 custom_url，保留 TT 回退到它自己存的密钥的老行为
         "custom_url": sanitizedKey ? "" : apiUrl,
         // OpenCode Go 端点自动补 x-opencode-session 会话头（缺失会被 Go 拒单）
-        "custom_include_headers": withOpencodeSessionHeader_ACU(sanitizedKey ? `Authorization: Bearer ${sanitizedKey}` : "", apiUrl)
+        "custom_include_headers": withOpencodeSessionHeader_ACU(sanitizedKey && needsBearer ? `Authorization: Bearer ${sanitizedKey}` : "", apiUrl)
     };
 
     // 探活专用 15s AbortController：不设超时的探活会挂在无响应端点上，UI 状态停在"正在检查"。

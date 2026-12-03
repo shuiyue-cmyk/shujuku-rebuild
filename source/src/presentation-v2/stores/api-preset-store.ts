@@ -141,7 +141,7 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
     /** 测试连接：用填写中的配置（可未保存）发一条最短请求；结果由调用方展示，不改 store 状态。 */
     testConnectionForConfig(
       apiConfig: Partial<AcuV2ApiConfig>,
-      options?: { nonPrefillSupport?: boolean },
+      options?: { nonPrefillSupport?: boolean; signal?: AbortSignal },
     ): Promise<ApiConnectionTestResult_ACU> {
       return testApiConnection_ACU(apiConfig, options);
     },

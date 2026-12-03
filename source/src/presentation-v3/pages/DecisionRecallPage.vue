@@ -19,7 +19,10 @@
       <UbRow label="服务商" :hint="providerView.providerHint">
         <UbSelect :options="providerOptions" :model-value="store.settings.provider" aria-label="决策召回服务商" @update:model-value="setProvider" />
       </UbRow>
-      <UbCallout v-if="store.endpoint.missing" kind="warning">
+      <UbCallout v-if="store.endpoint.endpointError" kind="warning">
+        {{ store.endpoint.endpointError }} 需要打分时，本次只会带上最新 5 条纪要。
+      </UbCallout>
+      <UbCallout v-else-if="store.endpoint.missing" kind="warning">
         还没填 {{ store.endpoint.label }} {{ store.endpoint.missing }}：纪要多到需要挑选时，只会带上最新 5 条纪要，其余的不带；纪要不多时照常全部带上。
       </UbCallout>
       <UbRow
@@ -171,7 +174,7 @@
       icon="fa-solid fa-book"
       padded
     >
-      <WorldbookEntriesPanel id-prefix="dr" :get-config="getCurrentDecisionRecallWorldbookConfig_ACU" />
+      <WorldbookEntriesPanel id-prefix="dr" exclude-agent-greenlights :get-config="getCurrentDecisionRecallWorldbookConfig_ACU" />
     </UbSection>
 
     <UbSection id="dr-directive" title="注入指令" description="只用于单独召回：选中的编码写进本轮输入时用这段文字包裹。替换剧情推进任务时用预设自己的最终注入指令。" icon="fa-solid fa-quote-left" padded>
@@ -203,7 +206,8 @@
         @update:model-value="store.setTestInput"
       />
       <div class="ub-dr__actions">
-        <UbButton variant="primary" icon="fa-solid fa-play" :busy="store.testBusy" @click="store.runTest">测试召回</UbButton>
+        <UbButton v-if="store.testBusy" icon="fa-solid fa-stop" @click="store.cancelTest()">停止测试</UbButton>
+        <UbButton v-else variant="primary" icon="fa-solid fa-play" @click="store.runTest">测试召回</UbButton>
       </div>
       <pre v-if="store.testOutput" class="ub-dr__output">{{ store.testOutput }}</pre>
     </UbSection>
@@ -211,7 +215,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useDecisionRecallStore } from '../../presentation-v2/stores/decision-recall-store';
 import { useRouterStore } from '../../presentation-v2/stores/router-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
@@ -414,7 +418,11 @@ onMounted(() => {
   refresh();
   if (store.settings.provider === 'openrouter' && !store.openrouterModels.length) void store.loadModels();
 });
-watchChatChanged_ACU(() => refresh());
+watchChatChanged_ACU(() => {
+  store.cancelTest('');
+  refresh();
+});
+onBeforeUnmount(() => store.cancelTest(''));
 </script>
 
 <style scoped>

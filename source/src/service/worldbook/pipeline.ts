@@ -324,6 +324,9 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             const globalContentOrder = globalWrapperBlockBase + 1;
             const wrapperEndOrder = globalWrapperBlockBase + 2;
             
+            const updates: Array<Record<string, any>> = [];
+            const creates: Array<Record<string, any>> = [];
+            const deletes: Array<string | number> = [];
             if (db2Entry) {
                 const newContent = readableText;
                 const needsUpdate =
@@ -342,8 +345,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                         order: globalContentOrder,
                         prevent_recursion: true,
                     }, globalFixedIndexPlacement);
-                    await gwSetLorebookEntries_ACU(primaryLorebookName, [updatedDb2Entry]);
-                    logDebug_ACU('Successfully updated the global readable lorebook entry.');
+                    updates.push(updatedDb2Entry);
+
                 } else {
                     logDebug_ACU('Global readable lorebook entry is already up-to-date.');
                 }
@@ -357,14 +360,14 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     order: globalContentOrder,
                     prevent_recursion: true,
                 }, globalFixedIndexPlacement);
-                await gwCreateLorebookEntries_ACU(primaryLorebookName, [newDb2Entry]);
-                logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
+                creates.push(newDb2Entry);
+
             }
 
             // [新增] 创建 WrapperStart 条目
             const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
             if (!wrapperStartEntry) {
-                await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                creates.push(applyPlacementToEntry_ACU({
                     comment: WRAPPER_START_COMMENT,
                     content: wrapperStartContent,
                     keys: ['TavernDB-ACU-WrapperStart-Key'],
@@ -372,8 +375,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     type: 'constant',
                     order: wrapperStartOrder,
                     prevent_recursion: true,
-                }, globalFixedIndexPlacement)]);
-                logDebug_ACU('Created wrapper start entry.');
+                }, globalFixedIndexPlacement));
+
             } else {
                 const wrapperStartNeedsUpdate =
                     wrapperStartEntry.content !== wrapperStartContent ||
@@ -383,7 +386,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     getEntryOrderNumber_ACU(wrapperStartEntry) !== wrapperStartOrder ||
                     !isEntryPlacementMatched_ACU(wrapperStartEntry, globalFixedIndexPlacement);
                 if (wrapperStartNeedsUpdate) {
-                    await gwSetLorebookEntries_ACU(primaryLorebookName, [
+                    updates.push(
                         applyPlacementToEntry_ACU({
                             uid: wrapperStartEntry.uid,
                             content: wrapperStartContent,
@@ -392,7 +395,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                             order: wrapperStartOrder,
                             prevent_recursion: true,
                         }, globalFixedIndexPlacement)
-                    ]);
+                    );
                 }
             }
 
@@ -412,7 +415,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 if (memoryEndEntry) memoryEntriesToDelete.push(memoryEndEntry.uid);
                 
                 if (memoryEntriesToDelete.length > 0) {
-                    await gwDeleteLorebookEntries_ACU(primaryLorebookName, memoryEntriesToDelete);
+                    deletes.push(...memoryEntriesToDelete);
                     logDebug_ACU(`Deleted ${memoryEntriesToDelete.length} MemoryStart/MemoryEnd entries because summary table is empty.`);
                 }
             } else {
@@ -460,15 +463,13 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     getEntryOrderNumber_ACU(entry) !== summaryDataOrder
                     || !isEntryPlacementMatched_ACU(entry, summaryFixedEntryPlacement));
                 if (summaryEntriesToReorder.length > 0) {
-                    await gwSetLorebookEntries_ACU(
-                        primaryLorebookName,
-                        summaryEntriesToReorder.map(e => applyPlacementToEntry_ACU({ uid: e.uid, order: summaryDataOrder }, summaryFixedEntryPlacement))
-                    );
+                    updates.push(...summaryEntriesToReorder.map(e =>
+                        applyPlacementToEntry_ACU({ uid: e.uid, order: summaryDataOrder }, summaryFixedEntryPlacement)));
                 }
                 
                 if (!memoryStartEntry) {
                     // 创建新条目
-                    await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                    creates.push(applyPlacementToEntry_ACU({
                             comment: MEMORY_START_COMMENT,
                             content: memoryStartContent,
                             keys: ['AM'],
@@ -476,7 +477,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                             type: 'keyword',
                             order: memoryStartOrder,
                             prevent_recursion: true,
-                        }, summaryFixedIndexPlacement)]);
+                        }, summaryFixedIndexPlacement));
                 } else {
                     // 更新现有条目（内容/深度）
                     const needsUpdate =
@@ -484,7 +485,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                         (getEntryOrderNumber_ACU(memoryStartEntry) !== memoryStartOrder) ||
                         !isEntryPlacementMatched_ACU(memoryStartEntry, summaryFixedIndexPlacement);
                     if (needsUpdate) {
-                        await gwSetLorebookEntries_ACU(primaryLorebookName, [{
+                        updates.push({
                             ...applyPlacementToEntry_ACU({
                                 uid: memoryStartEntry.uid,
                                 content: memoryStartContent,
@@ -494,13 +495,13 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                                 prevent_recursion: true,
                                 keys: memoryStartEntry.keys || memoryStartEntry.key || ['AM'],
                             }, summaryFixedIndexPlacement)
-                        }]);
+                        });
                     }
                 }
 
                 // [新增] 创建 MemoryEnd 条目
                 if (!memoryEndEntry) {
-                    await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                    creates.push(applyPlacementToEntry_ACU({
                             comment: MEMORY_END_COMMENT,
                             content: '</过往记忆>',
                             keys: ['AM'],
@@ -508,13 +509,13 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                             type: 'keyword',
                             order: memoryEndOrder,
                             prevent_recursion: true,
-                        }, summaryFixedIndexPlacement)]);
+                        }, summaryFixedIndexPlacement));
                 } else {
                     const needsUpdate =
                         (getEntryOrderNumber_ACU(memoryEndEntry) !== memoryEndOrder) ||
                         !isEntryPlacementMatched_ACU(memoryEndEntry, summaryFixedIndexPlacement);
                     if (needsUpdate) {
-                        await gwSetLorebookEntries_ACU(primaryLorebookName, [{
+                        updates.push({
                             ...applyPlacementToEntry_ACU({
                                 uid: memoryEndEntry.uid,
                                 order: memoryEndOrder,
@@ -523,7 +524,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                                 prevent_recursion: true,
                                 keys: memoryEndEntry.keys || memoryEndEntry.key || ['AM'],
                             }, summaryFixedIndexPlacement)
-                        }]);
+                        });
                     }
                 }
             } // end of hasSummaryData
@@ -532,7 +533,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
             const wrapperEndContent = '</最新数据与记录>';
             if (!wrapperEndEntry) {
-                await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                creates.push(applyPlacementToEntry_ACU({
                     comment: WRAPPER_END_COMMENT,
                     content: wrapperEndContent,
                     keys: ['TavernDB-ACU-WrapperEnd-Key'],
@@ -540,8 +541,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     type: 'constant',
                     order: wrapperEndOrder,
                     prevent_recursion: true,
-                }, globalFixedIndexPlacement)]);
-                logDebug_ACU('Created wrapper end entry.');
+                }, globalFixedIndexPlacement));
+
             } else {
                 const wrapperEndNeedsUpdate =
                     wrapperEndEntry.content !== wrapperEndContent ||
@@ -551,7 +552,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     getEntryOrderNumber_ACU(wrapperEndEntry) !== wrapperEndOrder ||
                     !isEntryPlacementMatched_ACU(wrapperEndEntry, globalFixedIndexPlacement);
                 if (wrapperEndNeedsUpdate) {
-                    await gwSetLorebookEntries_ACU(primaryLorebookName, [
+                    updates.push(
                         applyPlacementToEntry_ACU({
                             uid: wrapperEndEntry.uid,
                             content: wrapperEndContent,
@@ -560,9 +561,16 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                             order: wrapperEndOrder,
                             prevent_recursion: true,
                         }, globalFixedIndexPlacement)
-                    ]);
+                    );
                 }
             }
+
+            if (!chatStillCurrent('写入数据库世界书条目')) return;
+            if (deletes.length > 0) await gwDeleteLorebookEntries_ACU(primaryLorebookName, deletes);
+            if (!chatStillCurrent('更新数据库世界书条目')) return;
+            if (updates.length > 0) await gwSetLorebookEntries_ACU(primaryLorebookName, updates);
+            if (!chatStillCurrent('创建数据库世界书条目')) return;
+            if (creates.length > 0) await gwCreateLorebookEntries_ACU(primaryLorebookName, creates);
         } catch(error) {
             // not-found 属于目标世界书重命名/切换期间的瞬态形态：注入本身可跳过（下次
             // 触发会按新解析结果重建条目），只记 warn；其余失败仍按 error 上报。
@@ -927,6 +935,7 @@ export interface StrictLorebookBookReadResult_ACU {
 export interface StrictLorebookReadContext_ACU {
   runId: string;
   bookEntriesPromises: Map<string, Promise<StrictLorebookBookReadResult_ACU>>;
+  readBookEntries?: (hostName: string) => Promise<any[]>;
   availableBookNamesPromise?: Promise<string[]>;
   isActive?: () => boolean;
   isAborted?: () => boolean;
@@ -1036,7 +1045,7 @@ async function readStrictLorebookBook_ACU(bookName: string, context?: StrictLore
   const beforeStatus = getStrictLorebookContextStatus_ACU(context);
   if (beforeStatus) return { bookName, status: beforeStatus, entries: [] };
   try {
-    const entries = await gwGetLorebookEntriesRequired_ACU(bookName);
+    const entries = await (context?.readBookEntries?.(bookName) ?? gwGetLorebookEntriesRequired_ACU(bookName));
     const afterStatus = getStrictLorebookContextStatus_ACU(context);
     if (afterStatus) return { bookName, status: afterStatus, entries: [] };
     return { bookName, status: 'success', entries: cloneLorebookEntriesForRead_ACU(entries, bookName) };

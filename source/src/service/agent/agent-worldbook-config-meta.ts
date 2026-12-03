@@ -332,7 +332,7 @@ function buildAgentWorldbookStateMeta_ACU(control: AgentWorldbookControl_ACU, sn
 
 function parseAgentWorldbookStateMeta_ACU(value: unknown): ParsedAgentWorldbookStateMeta_ACU | null {
   const text = typeof value === 'string' ? value.trim() : '';
-  if (!text) return null;
+  if (!text.startsWith('{')) return null;
   try {
     const raw = JSON.parse(text) as Record<string, unknown>;
     if (raw.version === 2 && raw.kind === 'agent_worldbook_state') {

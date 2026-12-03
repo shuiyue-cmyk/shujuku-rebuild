@@ -212,7 +212,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   CLIENT_HEADER_PRESETS_ACU,
   CLIENT_HEADER_PRESET_NONE_ACU,
@@ -306,9 +306,11 @@ const connectionTesting = ref(false);
 // 测试结果只对应当时填写的内容：切换预设、新建或放弃修改时清掉，避免张冠李戴
 const connectionResult = ref<ApiConnectionTestResult_ACU | null>(null);
 // 每次清掉结果都换一代：在途测试迟到返回时代次已变，就不再显示到别的预设下
-let connectionTestGeneration = 0;
+let connectionTestController: AbortController | null = null;
 function clearConnectionResult(): void {
-  connectionTestGeneration += 1;
+  connectionTestController?.abort();
+  connectionTestController = null;
+  connectionTesting.value = false;
   connectionResult.value = null;
 }
 
@@ -322,7 +324,8 @@ const canQueryGoUsage = computed(() => {
   const preset = store.activePreset;
   if (formMode.value !== 'edit' || !preset || preset.name !== draftOriginalName.value) return false;
   const savedUsageUrl = opencodeGoUsageUrl_ACU(preset.apiConfig.url.trim());
-  return savedUsageUrl !== null && savedUsageUrl === opencodeGoUsageUrl_ACU(draft.url.trim());
+  return savedUsageUrl !== null && savedUsageUrl === opencodeGoUsageUrl_ACU(draft.url.trim())
+    && draft.apiKey.trim() === String(preset.apiConfig.apiKey || '').trim();
 });
 
 const presetItems = computed(() => store.presets.map(p => ({ name: p.name, meta: p.apiConfig.model || '自定义' })));
@@ -481,15 +484,19 @@ function truncateReply(text: string): string {
 
 async function testConnectionForActive(): Promise<void> {
   if (connectionTesting.value) return;
-  connectionTesting.value = true;
   clearConnectionResult();
-  const generation = connectionTestGeneration;
+  connectionTesting.value = true;
+  const controller = new AbortController();
+  connectionTestController = controller;
   try {
     const preset = apiPresetFromDraft(draft);
-    const result = await store.testConnectionForConfig(preset.apiConfig, { nonPrefillSupport: preset.nonPrefillSupport === true });
-    if (generation === connectionTestGeneration) connectionResult.value = result;
+    const result = await store.testConnectionForConfig(preset.apiConfig, { nonPrefillSupport: preset.nonPrefillSupport === true, signal: controller.signal });
+    if (connectionTestController === controller) connectionResult.value = result;
   } finally {
-    connectionTesting.value = false;
+    if (connectionTestController === controller) {
+      connectionTestController = null;
+      connectionTesting.value = false;
+    }
   }
 }
 
@@ -518,6 +525,7 @@ useUiCloseGuard(async () => {
   });
 });
 
+onBeforeUnmount(clearConnectionResult);
 watch(() => store.activePresetName, () => syncActiveDraft(), { flush: 'sync' });
 </script>
 

@@ -29,6 +29,7 @@ export const TRAILING_DELAY_MS_ACU = 1200;
 export const MAX_WAIT_MS_ACU = 3000;
 
 let generation_ACU = 0;
+let chatEpoch_ACU = 0;
 let firstRequestAt_ACU = 0;
 let running_ACU = false;
 let pendingAfterRun_ACU = false;
@@ -75,6 +76,8 @@ export function cancelPendingChatMutationRefresh_ACU(): void {
   clearTimeout(chatMutationDebounceTimer_ACU);
   _set_chatMutationDebounceTimer_ACU(null);
   generation_ACU += 1; // 使已排队的 runMutationRound_ACU 变为过期代次
+  chatEpoch_ACU += 1;
+  pendingAfterRun_ACU = false;
   firstRequestAt_ACU = 0;
   pendingDeletion_ACU = false; // 旧聊天的删楼不能在新聊天上做恢复
 }
@@ -87,10 +90,13 @@ export function cancelPendingChatMutationRefresh_ACU(): void {
  * 这里永不抛错，宿主照常继续生成。
  */
 export async function flushChatMutationRefreshNow_ACU(): Promise<void> {
+  const chatEpoch = chatEpoch_ACU;
+  const chatKey = currentChatFileIdentifier_ACU;
   clearTimeout(chatMutationDebounceTimer_ACU);
   _set_chatMutationDebounceTimer_ACU(null);
   try {
     while (running_ACU && currentRun_ACU) await currentRun_ACU;
+    if (chatEpoch !== chatEpoch_ACU || chatKey !== currentChatFileIdentifier_ACU) return;
     await runMutationRound_ACU({ urgent: true });
   } catch (e: any) {
     logWarn_ACU(`[聊天变更] 立即刷新失败: ${e?.message || e}`);
@@ -110,6 +116,9 @@ function runMutationRound_ACU(options: { urgent?: boolean } = {}): Promise<void>
 async function executeMutationRound_ACU(urgent: boolean): Promise<void> {
   running_ACU = true;
   const startedGeneration = generation_ACU;
+  const chatEpoch = chatEpoch_ACU;
+  const chatKey = currentChatFileIdentifier_ACU;
+  const stillCurrent = () => chatEpoch === chatEpoch_ACU && chatKey === currentChatFileIdentifier_ACU;
   firstRequestAt_ACU = 0;
   const roundHasDeletion = pendingDeletion_ACU;
   pendingDeletion_ACU = false;
@@ -127,7 +136,7 @@ async function executeMutationRound_ACU(urgent: boolean): Promise<void> {
     }
 
     // 与旧实现保持一致的执行顺序；每步独立隔离，失败不中断后续步骤
-    if (isSqliteMode()) {
+    if (stillCurrent() && isSqliteMode()) {
       try {
         logDebug_ACU('[SQLite] 聊天变更：重建内存数据库...');
         await reloadStorageProvider();
@@ -139,13 +148,13 @@ async function executeMutationRound_ACU(urgent: boolean): Promise<void> {
 
     // UI 刷新失败不允许吞掉向量索引 dirty 标记（否则索引永远不对齐）
     try {
-      await (urgent ? refreshMergedDataAndNotifyWithUI_ACU({ skipReadbackWait: true }) : refreshMergedDataAndNotifyWithUI_ACU());
+      if (stillCurrent()) await (urgent ? refreshMergedDataAndNotifyWithUI_ACU({ skipReadbackWait: true }) : refreshMergedDataAndNotifyWithUI_ACU());
     } catch (e: any) {
       logError_ACU(`[聊天变更] 合并数据与 UI 刷新失败: ${e?.message}`);
     }
 
     const realignDirtyReason = roundHasDeletion ? 'chat_modified_deleted' : latestReason_ACU;
-    const summaryTable = findSummaryTable_ACU();
+    const summaryTable = stillCurrent() ? findSummaryTable_ACU() : null;
     if (currentChatFileIdentifier_ACU && summaryTable?.summaryKey) {
       const scopeKey = buildSummaryVectorIndexArchiveScopeKey_ACU({
         chatKey: currentChatFileIdentifier_ACU,
@@ -193,6 +202,7 @@ export function __resetChatMutationSchedulerForTests_ACU(): void {
   clearTimeout(chatMutationDebounceTimer_ACU);
   _set_chatMutationDebounceTimer_ACU(null);
   generation_ACU = 0;
+  chatEpoch_ACU = 0;
   firstRequestAt_ACU = 0;
   running_ACU = false;
   pendingAfterRun_ACU = false;

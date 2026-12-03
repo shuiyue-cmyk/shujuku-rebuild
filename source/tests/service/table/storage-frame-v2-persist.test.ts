@@ -481,16 +481,10 @@ describe('persistTableMutationLogV2_ACU incremental replacement', () => {
     // 阶段 F：单目标 persist 内部两次同 boundary replay 会透传去重 evidence，
     // 故只断言 boundary 与只读语义，不锁定完整选项对象。
     expect(mocks.loadReplayDetailed).toHaveBeenCalledWith(mocks.chat, '', expect.objectContaining({ maxMessageIndex: 0, updateRuntimeState: false }));
-    // 去重通道保护：两次同 boundary replay 必须收到同一个 evidence 对象引用。
-    // mock 不会写回 evidence，因此引用共享是「第二次能复用第一次结果」的唯一可验证信号；
-    // 若哪次重构把它拆成两个独立对象，去重会静默退回两次冷回放而测试仍全绿。
-    const evidenceArgs = mocks.loadReplayDetailed.mock.calls
-      .map((call: any[]) => call[2]?.replayEvidence)
-      .filter((value: unknown) => Boolean(value));
-    expect(evidenceArgs.length).toBeGreaterThanOrEqual(2);
-    for (const passed of evidenceArgs) {
-      expect(passed).toBe(evidenceArgs[0]);
-    }
+    const preWriteReplays = mocks.loadReplayDetailed.mock.calls
+      .filter((call: any[]) => call[0] === mocks.chat && call[2]?.maxMessageIndex === 0);
+    expect(preWriteReplays).toHaveLength(1);
+    expect(preWriteReplays[0][2]?.replayEvidence).toBeTruthy();
     expect(mocks.saveChat).toHaveBeenCalledOnce();
   });
 
@@ -791,7 +785,7 @@ describe('persistTableMutationLogV2_ACU incremental replacement', () => {
     const message = seedFrame({ logEntries: [] });
     const beforeIsolatedData = message.TavernDB_ACU_IsolatedData;
     const preWriteData = { mate: { type: 'acu' }, sheet_a: sheetA, sheet_b: sheetB } as any;
-    // 收敛必须能解析模板锚点，候选验证才会走到 suffix 拦截。
+    // 收敛必须能解析模板锚点，才能执行候选严格回放。
     mocks.templateObj = { mate: { type: 'acu' }, sheet_a: { ...sheetA, content: [['row_id', 'value']] } } as any;
     const { resolveHeaderOnlyTemplateSnapshot_ACU } = await import('../../../src/service/table/storage-frame-v2-replay');
     const { getTableDataFingerprint_ACU } = await import('../../../src/service/table/table-data-upgrade-audit');
@@ -806,7 +800,6 @@ describe('persistTableMutationLogV2_ACU incremental replacement', () => {
     };
     mocks.loadReplayDetailed
       .mockResolvedValueOnce({ baseKind: 'full_checkpoint', data: preWriteData, requiresCheckpointConvergence: true, compatibilityRepairs: [provisionalRepair] })
-      .mockResolvedValueOnce({ baseKind: 'full_checkpoint', data: preWriteData })
       .mockResolvedValueOnce({ baseKind: 'full_checkpoint', data: preWriteData, requiresCheckpointConvergence: true, compatibilityRepairs: [provisionalRepair] });
     const { persistTableMutationLogV2_ACU } = await import('../../../src/service/table/storage-frame-v2-persist');
 
@@ -1426,7 +1419,7 @@ describe('commitCurrentFloorTemplateChanges_ACU', () => {
       expect(mocks.runTransaction).toHaveBeenCalledWith(expect.objectContaining({
         source: 'template_assistant', isolationKey: 'scope-only', writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive',
       }), expect.any(Function));
-      expect(mocks.runCommit).toHaveBeenCalledWith(expect.any(Function), []);
+      expect(mocks.runCommit).toHaveBeenCalledWith(expect.any(Function));
       expect(mocks.setGuide).toHaveBeenCalledWith('scope-only', expect.any(Object), expect.objectContaining({
         syncTemplateScope: true, templateSource: scopeOnlyData, presetName: '预设A', source: 'test', updatedAt: 30,
       }));

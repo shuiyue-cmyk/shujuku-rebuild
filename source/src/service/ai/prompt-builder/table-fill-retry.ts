@@ -2,7 +2,7 @@
  * service/ai/prompt-builder/table-fill-retry.ts — 填表失败重试的纠错历史回灌（思路移植上游 789f960b）
  *
  * 旧做法把报错拼进 $0 表格数据尾部：报错落在 <table_data> 不可信边界里，模型也看不到自己上次写了什么。
- * 现在按对话回灌：上次回复以 assistant 放回，报错与修正要求以 system 跟在后面；原有 assistant 预填充仍在最后。
+ * 现在按对话回灌：上次回复以 assistant 放回，报错与修正要求以 user 跟在后面；原有 assistant 预填充仍在最后。
  *
  * 与上游的差异（我方口径）：
  * - 只有 SQLite 一种存储模式，修正要求只针对 SQL / table_sql；
@@ -54,8 +54,11 @@ export function withTableFillRetryHistory_ACU(
   if (!history?.length) return messages;
   const extra: Array<{ role: string; content: string }> = [];
   for (const turn of history.slice(-MAX_TABLE_FILL_RETRY_TURNS_ACU)) {
-    if (turn.response) extra.push({ role: 'assistant', content: turn.response });
-    extra.push({ role: 'system', content: buildTableFillRetryCorrection_ACU(turn.error, mode.tools) });
+    if (turn.response) {
+      const content = turn.response.length > 6000 ? `${turn.response.slice(0, 3000)}\n…（略去中间内容）…\n${turn.response.slice(-2900)}` : turn.response;
+      extra.push({ role: 'assistant', content });
+    }
+    extra.push({ role: 'user', content: buildTableFillRetryCorrection_ACU(turn.error, mode.tools) });
   }
   const last = messages[messages.length - 1];
   return last?.role === 'assistant'

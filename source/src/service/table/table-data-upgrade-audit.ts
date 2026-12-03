@@ -261,8 +261,8 @@ export function getTableDataFingerprint_ACU(data: unknown): string {
   return fingerprint_ACU(data);
 }
 
-export function auditTableDataForUpgrade_ACU(data: unknown): UpgradeAuditResult_ACU {
-  const result: UpgradeAuditResult_ACU = { status: 'clean', issues: [], repairPlan: [], dataFingerprintBefore: fingerprint_ACU(data), sourceData: data };
+export function auditTableDataForUpgrade_ACU(data: unknown, options: { includeFingerprint?: boolean } = {}): UpgradeAuditResult_ACU {
+  const result: UpgradeAuditResult_ACU = { status: 'clean', issues: [], repairPlan: [], dataFingerprintBefore: options.includeFingerprint === false ? '' : fingerprint_ACU(data), sourceData: data };
   if (!isRecord_ACU(data)) {
     addIssue_ACU(result, { code: 'upgrade_invalid_data', message: '表格数据不是对象' });
     result.status = 'unrecoverable';

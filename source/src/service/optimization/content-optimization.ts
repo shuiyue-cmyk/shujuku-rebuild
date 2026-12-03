@@ -686,7 +686,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
       messageId: payload.messageId ?? null,
       baseContent: typeof payload.baseContent === 'string' ? payload.baseContent : '',
       // 盖章：这个槽是全插件共用的一条记录，跨聊天同楼号会撞车 ⇒ 读取侧按聊天划界。
-      chatKey: String(currentChatFileIdentifier_ACU || ''),
+      chatKey: String(payload.chatKey ?? currentChatFileIdentifier_ACU ?? ''),
       updatedAt: Date.now()
     };
 
@@ -778,7 +778,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
       messageIndex: Number.isInteger(payload?.messageIndex) ? payload.messageIndex : -1,
       messageId,
       contentHash: computeAutoOptimizationContentHash_ACU(content),
-      chatKey: String(currentChatFileIdentifier_ACU ?? ''),
+      chatKey: String(payload.chatKey ?? currentChatFileIdentifier_ACU ?? ''),
       updatedAt: Date.now()
     });
   }
