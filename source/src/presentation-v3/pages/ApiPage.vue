@@ -15,5 +15,6 @@ const sections = [
   { id: 'api-generation', label: '生成参数' },
   { id: 'api-behavior', label: '请求行为' },
   { id: 'api-advanced', label: '请求改写' },
+  { id: 'api-extra-prompts', label: '附加提示词' },
 ];
 </script>

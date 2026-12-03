@@ -9,6 +9,7 @@
 import { settings_ACU, currentChatFileIdentifier_ACU } from '../runtime/state-manager';
 import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-service';
 import { bumpApiPresetRevision_ACU } from './api-preset-staleness';
+import { normalizeExtraPromptsConfig_ACU, type ExtraPromptsConfig_ACU } from '../ai/scope-guard-prompt';
 import { logWarn_ACU } from '../../shared/utils';
 
 // ═══ 类型 ═══
@@ -96,6 +97,8 @@ export interface ApiPresetApiConfig_ACU {
   preserveMultipleSystem?: boolean;
   /** 发送方式（预设级）：缺省 tavern（经酒馆转接发送）；direct = 数据库直接发送 */
   sendChannel?: ApiSendChannel_ACU;
+  /** 附加提示词（预设级）：每个提示词独立开关并选择附加到的功能，默认全部关闭 */
+  extraPrompts?: ExtraPromptsConfig_ACU;
 }
 
 export interface ApiPreset_ACU {
@@ -161,11 +164,12 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
     promptPostProcessing: normalizePromptPostProcessing_ACU(source.promptPostProcessing),
     preserveMultipleSystem: typeof source.preserveMultipleSystem === 'boolean' ? source.preserveMultipleSystem : true,
     sendChannel: normalizeApiSendChannel_ACU(source.sendChannel),
+    extraPrompts: normalizeExtraPromptsConfig_ACU(source.extraPrompts),
     ...(streamingEnabled !== undefined ? { streamingEnabled } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...Object.fromEntries(
       Object.entries(source).filter(([key]) =>
-        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel'].includes(key)
+        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts'].includes(key)
       )
     ),
   };
@@ -277,7 +281,8 @@ export function findPresetMatchingCurrentApiConfig_ACU(presets: ApiPreset_ACU[])
     preset.apiConfig.requestHeaders === current.requestHeaders &&
     // 同名异协议/异后处理预设不得误判为同一：两字段都参与匹配（缺失由归一化补为默认值后比较）。
     preset.apiConfig.promptPostProcessing === current.promptPostProcessing &&
-    preset.apiConfig.customApiFormat === current.customApiFormat
+    preset.apiConfig.customApiFormat === current.customApiFormat &&
+    JSON.stringify(preset.apiConfig.extraPrompts) === JSON.stringify(current.extraPrompts)
   )) ?? null;
 }
 
