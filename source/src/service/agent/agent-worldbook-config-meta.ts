@@ -332,7 +332,7 @@ function buildAgentWorldbookStateMeta_ACU(control: AgentWorldbookControl_ACU, sn
 
 function parseAgentWorldbookStateMeta_ACU(value: unknown): ParsedAgentWorldbookStateMeta_ACU | null {
   const text = typeof value === 'string' ? value.trim() : '';
-  if (!text.startsWith('{')) return null;
+  if (!text.startsWith('{') || (!/"agent_worldbook_(?:state|config)"/.test(text) && !text.includes('\\u'))) return null;
   try {
     const raw = JSON.parse(text) as Record<string, unknown>;
     if (raw.version === 2 && raw.kind === 'agent_worldbook_state') {
@@ -591,11 +591,37 @@ async function readWorldbookConfigEntry_ACU(bookName: string, readContext?: Stri
   };
 }
 
-export async function readAgentWorldbookStateFromWorldbooks_ACU(readContext?: StrictLorebookReadContext_ACU): Promise<AgentWorldbookStateReadResult_ACU> {
-  const scanBookNames = await resolveAgentWorldbookBootstrapBookNames_ACU();
-  const defaultScope = getLegacyAgentWorldbookScope_ACU();
-  const writableBookName = await resolveAgentWorldbookHostBookForScope_ACU(defaultScope);
+const pendingAgentStateReads_ACU = new Map<string, Promise<AgentWorldbookStateReadResult_ACU>>();
 
+export async function readAgentWorldbookStateFromWorldbooks_ACU(
+  readContext?: StrictLorebookReadContext_ACU,
+  options: { sharePending?: boolean } = {},
+): Promise<AgentWorldbookStateReadResult_ACU> {
+  const revision = getAgentWorldbookRuntimeRevision_ACU();
+  const defaultScope = getLegacyAgentWorldbookScope_ACU();
+  const [scanBookNames, writableBookName] = await Promise.all([
+    resolveAgentWorldbookBootstrapBookNames_ACU(),
+    resolveAgentWorldbookHostBookForScope_ACU(defaultScope),
+  ]);
+  const legacy = getLegacyAgentWorldbookControl_ACU();
+  // 保存配置须独立读取，不能排在可能要等这次保存后才结束的旧读取后面。
+  if (!options.sharePending) return readAgentStateFromScope_ACU(scanBookNames, writableBookName, legacy, readContext);
+  const readKey = JSON.stringify([revision, readContext?.runId, scanBookNames, writableBookName, legacy]);
+  let pending = pendingAgentStateReads_ACU.get(readKey);
+  if (!pending) {
+    pending = readAgentStateFromScope_ACU(scanBookNames, writableBookName, legacy, readContext)
+      .finally(() => pendingAgentStateReads_ACU.delete(readKey));
+    pendingAgentStateReads_ACU.set(readKey, pending);
+  }
+  return JSON.parse(JSON.stringify(await pending)) as AgentWorldbookStateReadResult_ACU;
+}
+
+async function readAgentStateFromScope_ACU(
+  scanBookNames: string[],
+  writableBookName: string,
+  legacy: AgentWorldbookControl_ACU | null,
+  readContext?: StrictLorebookReadContext_ACU,
+): Promise<AgentWorldbookStateReadResult_ACU> {
   for (const bookName of scanBookNames) {
     let result: Awaited<ReturnType<typeof readWorldbookConfigEntry_ACU>>;
     try {
@@ -616,7 +642,6 @@ export async function readAgentWorldbookStateFromWorldbooks_ACU(readContext?: St
     };
   }
 
-  const legacy = getLegacyAgentWorldbookControl_ACU();
   if (legacy) {
     return {
       control: legacy,

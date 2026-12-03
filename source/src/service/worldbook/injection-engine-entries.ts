@@ -41,6 +41,8 @@ import {
   getSheetColumnProjection_ACU
 } from '../../shared/ddl-utils';
 
+import type { LorebookEntryBatch_ACU } from './lorebook-entry-batch';
+
 function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[][] } {
     const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
     return {
@@ -54,6 +56,7 @@ async function syncGeneratedTableEntries_ACU(
     currentEntries: Record<string, any>[],
     managedEntries: Record<string, any>[],
     desiredEntries: Record<string, any>[],
+    batch?: LorebookEntryBatch_ACU,
 ): Promise<void> {
     const existingByComment = new Map<string, Record<string, any>>();
     const staleUids = new Set<number>();
@@ -81,6 +84,11 @@ async function syncGeneratedTableEntries_ACU(
         staleUids.delete(existing.uid);
         return false;
     });
+    if (batch) {
+        batch.create(creates);
+        batch.delete([...staleUids]);
+        return;
+    }
     if (creates.length > 0) {
         await createLorebookEntries_ACU(bookName, creates);
         // 旧条目保留到创建成功。只有刚创建且被宿主改过排序位置的条目需要补写。
@@ -110,7 +118,7 @@ async function syncGeneratedTableEntries_ACU(
       return raw.split(/[,，]/).map(k => k.trim()).filter(Boolean);
   }
 
-  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) { // [外部导入] 添加 isImport 标志
     if (!isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -134,14 +142,15 @@ async function syncGeneratedTableEntries_ACU(
     const SUMMARY_INDEX_COMMENT = `${isoPrefix}TavernDB-ACU-CustomExport-纪要索引`;
 
     try {
-        const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+        const allEntries = await (batch?.read() ?? getLorebookEntries_ACU(primaryLorebookName));
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
         const existingEntry = allEntries.find(e => e.comment === OUTLINE_COMMENT);
 
         // If no outline table data, delete the entry if it exists
         if (!outlineTable || outlineTable.content.length < 2) {
             if (existingEntry) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, [existingEntry.uid]);
+                if (batch) batch.delete([existingEntry.uid]);
+                else await deleteLorebookEntries_ACU(primaryLorebookName, [existingEntry.uid]);
                 logDebug_ACU('Deleted outline table entry as there is no data.');
             }
             // [修复] 即使没有outlineTable数据，也要同步更新"纪要索引"条目的enabled状态。
@@ -150,10 +159,9 @@ async function syncGeneratedTableEntries_ACU(
                 const existingIndexEntry = allEntries.find(e => e.comment === SUMMARY_INDEX_COMMENT);
                 if (existingIndexEntry) {
                     if (existingIndexEntry.enabled !== summaryIndexEntryEnabled) {
-                        await setLorebookEntries_ACU(primaryLorebookName, [{
-                            uid: existingIndexEntry.uid,
-                            enabled: summaryIndexEntryEnabled,
-                        }]);
+                        const patch = { uid: existingIndexEntry.uid, enabled: summaryIndexEntryEnabled };
+                        if (batch) batch.set([patch]);
+                        else await setLorebookEntries_ACU(primaryLorebookName, [patch]);
                         logDebug_ACU(`Successfully updated 纪要索引 entry (no outline data). enabled=${summaryIndexEntryEnabled}`);
                     }
                 }
@@ -197,7 +205,8 @@ async function syncGeneratedTableEntries_ACU(
                     type: 'constant',
                     prevent_recursion: true,
                 }, outlineFixedPlacement);
-                await setLorebookEntries_ACU(primaryLorebookName, [updatedEntry]);
+                if (batch) batch.set([updatedEntry]);
+                else await setLorebookEntries_ACU(primaryLorebookName, [updatedEntry]);
                 logDebug_ACU(`Successfully updated the outline table lorebook entry. enabled=${outlineEntryEnabled} (0TK占用模式=${zeroTkOccupyMode})`);
             } else {
                 logDebug_ACU('Outline table lorebook entry is already up-to-date.');
@@ -213,7 +222,8 @@ async function syncGeneratedTableEntries_ACU(
                 order: allocOrder_ACU(usedOrders, outlineFixedPlacement.order, 1, 99999),
                 prevent_recursion: true,
             }, outlineFixedPlacement);
-            await createLorebookEntries_ACU(primaryLorebookName, [newEntry]);
+            if (batch) batch.create([newEntry]);
+            else await createLorebookEntries_ACU(primaryLorebookName, [newEntry]);
             logDebug_ACU(`Outline table lorebook entry not found. Created a new one. enabled=${outlineEntryEnabled} (0TK占用模式=${zeroTkOccupyMode})`);
         }
 
@@ -223,10 +233,9 @@ async function syncGeneratedTableEntries_ACU(
             const existingIndexEntry = allEntries.find(e => e.comment === SUMMARY_INDEX_COMMENT);
             if (existingIndexEntry) {
                 if (existingIndexEntry.enabled !== summaryIndexEntryEnabled) {
-                    await setLorebookEntries_ACU(primaryLorebookName, [{
-                        uid: existingIndexEntry.uid,
-                        enabled: summaryIndexEntryEnabled,
-                    }]);
+                    const patch = { uid: existingIndexEntry.uid, enabled: summaryIndexEntryEnabled };
+                    if (batch) batch.set([patch]);
+                    else await setLorebookEntries_ACU(primaryLorebookName, [patch]);
                     logDebug_ACU(`Successfully updated 纪要索引 entry. enabled=${summaryIndexEntryEnabled}`);
                 }
             }
@@ -238,7 +247,7 @@ async function syncGeneratedTableEntries_ACU(
     }
   }
 
-  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) { // [外部导入] 添加 isImport 标志
     if (!isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -256,13 +265,13 @@ async function syncGeneratedTableEntries_ACU(
     const SMALL_SUMMARY_PREFIX = isoPrefix + baseSmallSummaryPrefix;
 
     try {
-        const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+        const allEntries = await (batch?.read() ?? getLorebookEntries_ACU(primaryLorebookName));
         const managedEntries = isImport ? [] : allEntries.filter(entry => entry.comment
             && (entry.comment.startsWith(SUMMARY_ENTRY_PREFIX) || entry.comment.startsWith(SMALL_SUMMARY_PREFIX)));
         const projectedSummary = summaryTable?.content?.length > 0 ? projectWorldbookTable_ACU(summaryTable) : { headers: [], rows: [] };
         const summaryRows = projectedSummary.rows;
         if (summaryRows.length === 0) {
-            await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, []);
+            await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, [], batch);
             logDebug_ACU('No summary rows to create entries for.');
             return;
         }
@@ -312,7 +321,7 @@ async function syncGeneratedTableEntries_ACU(
             entriesToCreate.push(newEntryData);
         });
         
-        await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, entriesToCreate);
+        await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, entriesToCreate, batch);
 
     } catch(error) {
         logError_ACU('Failed to update summary lorebook entries:', error);
@@ -320,7 +329,7 @@ async function syncGeneratedTableEntries_ACU(
     }
   }
 
-  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) { // [外部导入] 添加 isImport 标志
     if (!isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
@@ -347,13 +356,13 @@ async function syncGeneratedTableEntries_ACU(
     );
 
     try {
-        const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+        const allEntries = await (batch?.read() ?? getLorebookEntries_ACU(primaryLorebookName));
         const managedEntries = isImport ? [] : allEntries.filter(entry => entry.comment
             && (entry.comment.startsWith(PERSON_ENTRY_PREFIX) || entry.comment === PERSON_INDEX_COMMENT || entry.comment === PERSONS_HEADER_COMMENT));
         const projectedPersons = importantPersonsTable?.content?.length > 0 ? projectWorldbookTable_ACU(importantPersonsTable) : { headers: [], rows: [] };
         const personRows = projectedPersons.rows;
         if (personRows.length === 0) {
-            await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, []);
+            await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, [], batch);
             logDebug_ACU('No important persons to create entries for.');
             return;
         }
@@ -458,7 +467,7 @@ async function syncGeneratedTableEntries_ACU(
         }
         indexEntryData.order = personsOrderBlockBase + 2; // index/footer
         const allCreates = [...personEntriesToCreate, applyPlacementToEntry_ACU(indexEntryData, personsIndexPlacement)];
-        await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, allCreates);
+        await syncGeneratedTableEntries_ACU(primaryLorebookName, allEntries, managedEntries, allCreates, batch);
 
     } catch(error) {
         logError_ACU('Failed to update important persons related lorebook entries:', error);

@@ -859,7 +859,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
     expect(mockReadAgentWorldbookState.mock.calls.length).toBeGreaterThan(1);
   });
 
-  it('并发 pre_takeover hydration 共享同一次持久化读取', async () => {
+  it('相同作用域的并发 hydration 共享一次条目扫描', async () => {
     const selectionSignature = buildWorldbookSelectionSignature_ACU(['角色A世界书']);
     const persistedSnapshot = {
       active: true,
@@ -878,7 +878,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
 
     expect(first).toEqual({ snapshot: persistedSnapshot, expectedSignature: selectionSignature });
     expect(second).toEqual({ snapshot: persistedSnapshot, expectedSignature: selectionSignature });
-    expect(mockReadAgentWorldbookState).toHaveBeenCalledTimes(1);
+    expect(mockGetLorebookEntries).toHaveBeenCalledTimes(1);
   });
 
   it('pre_takeover hydration 失败后会释放 single-flight 并允许下一次重试', async () => {
@@ -939,11 +939,11 @@ describe('agent worldbook takeover native trigger suppression', () => {
     const signatureA = buildWorldbookSelectionSignature_ACU(['书A']);
     const signatureB = buildWorldbookSelectionSignature_ACU(['书B']);
     let releaseA!: (value: any) => void;
-    mockResolveBookNames.mockResolvedValueOnce(['书A']).mockResolvedValueOnce(['书B']);
+    mockResolveBookNames.mockImplementation(async (scope?: any) => scope?.manualSelection ?? ['角色A世界书']);
     mockReadAgentWorldbookState
       .mockImplementationOnce(() => new Promise(resolve => { releaseA = resolve; }))
       .mockResolvedValueOnce({
-        control: {},
+        control: { worldbookScope: { source: 'manual', manualSelection: ['书B'] } },
         snapshot: { active: true, selectionSignature: signatureB, createdAt: 2, books: { 书B: [{ uid: 2, previousEnabled: true }] } },
         source: 'worldbook', bookName: '书B', duplicateCount: 0, writableBookName: '书B',
       });
@@ -953,7 +953,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
     const promiseB = resolvePreTakeoverWorldbookSnapshot_ACU();
     await vi.waitFor(() => expect(mockReadAgentWorldbookState).toHaveBeenCalledTimes(2));
     releaseA({
-      control: {},
+      control: { worldbookScope: { source: 'manual', manualSelection: ['书A'] } },
       snapshot: { active: true, selectionSignature: signatureA, createdAt: 1, books: { 书A: [{ uid: 1, previousEnabled: true }] } },
       source: 'worldbook', bookName: '书A', duplicateCount: 0, writableBookName: '书A',
     });

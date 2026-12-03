@@ -20,20 +20,26 @@ import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { getCurrentFlightModeState_ACU } from '../flight-mode/flight-mode-state';
 import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-mode-hidden-rows';
 
-// 仅记录当前运行期成功导出的来源行身份，用于区分真实删除与无数据变化的楼层刷新。
-// 世界书正文仍由交火负责；不同聊天、隔离环境和目标世界书不共享删除基线。
-const summaryIndexSourceRowsByScope_ACU = new Map<string, Set<string>>();
-// 最近一次导出按当前纪要表算出的完整纪要索引正文。交火独占期间导出不回写正文，
-// 交火本轮没有接管（门槛未到、镜像缺失等跳过）时由交火用它回填，避免条目停在旧正文。
-const latestFullSummaryIndexByScope_ACU = new Map<string, string>();
+import type { LorebookEntryBatch_ACU } from './lorebook-entry-batch';
+
+const SUMMARY_INDEX_SCOPES_LIMIT_ACU = 8;
+const summaryIndexByScope_ACU = new Map<string, { rows: Set<string>; content: string }>();
+
+function rememberSummaryIndex_ACU(scope: string, rows: Set<string>, content: string): void {
+    summaryIndexByScope_ACU.delete(scope);
+    summaryIndexByScope_ACU.set(scope, { rows, content });
+    if (summaryIndexByScope_ACU.size > SUMMARY_INDEX_SCOPES_LIMIT_ACU) {
+        const oldest = summaryIndexByScope_ACU.keys().next().value;
+        if (oldest !== undefined) summaryIndexByScope_ACU.delete(oldest);
+    }
+}
 
 function buildSummaryIndexScope_ACU(lorebookName: string): string {
     return JSON.stringify([currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU(), lorebookName]);
 }
 
 export function __resetCustomTableExportStateForTests_ACU(): void {
-    summaryIndexSourceRowsByScope_ACU.clear();
-    latestFullSummaryIndexByScope_ACU.clear();
+    summaryIndexByScope_ACU.clear();
 }
 
 /** 交火本轮未接管纪要索引正文时，把最近一次导出算出的完整正文写回；返回是否写入。 */
@@ -41,13 +47,17 @@ export async function restoreFullSummaryIndexContent_ACU(isActive: () => boolean
     if (!isWorldbookApiAvailable_ACU()) return false;
     const lorebookName = await getInjectionTargetLorebook_ACU();
     if (!lorebookName) return false;
-    const content = latestFullSummaryIndexByScope_ACU.get(buildSummaryIndexScope_ACU(lorebookName));
-    if (content == null) return false;
+    const scope = buildSummaryIndexScope_ACU(lorebookName);
+    const cached = summaryIndexByScope_ACU.get(scope);
+    if (!cached || !isActive()) return false;
+    summaryIndexByScope_ACU.delete(scope);
+    summaryIndexByScope_ACU.set(scope, cached);
+    const { content } = cached;
     const comment = `${getIsolationPrefix_ACU()}TavernDB-ACU-CustomExport-纪要索引`;
     const entries = await getLorebookEntries_ACU(lorebookName);
     const existing = entries.find((entry: any) => entry?.comment === comment);
     if (existing?.uid == null || existing.content === content) return false;
-    if (!isActive()) return false;
+    if (!isActive() || buildSummaryIndexScope_ACU(lorebookName) !== scope || summaryIndexByScope_ACU.get(scope) !== cached) return false;
     // 只写正文：enabled 仍归 0TK 控制。
     await setLorebookEntries_ACU(lorebookName, [{ uid: existing.uid, content }]);
     logDebug_ACU('[CustomExport] 交火本轮未接管，纪要索引已回填为完整正文。');
@@ -82,7 +92,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
     return Object.keys(patch).length ? { uid: existing.uid, ...patch } : null;
 }
 
-  export async function updateCustomTableExports_ACU(mergedData: Record<string, any> | null, isImport = false, targetLorebookOverride: string | null = null) {
+  export async function updateCustomTableExports_ACU(mergedData: Record<string, any> | null, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) {
       if (!isWorldbookApiAvailable_ACU()) return;
       if (mergedData) {
           const flightMode = getCurrentFlightModeState_ACU();
@@ -131,7 +141,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
       const summaryIndexSourceRows = new Set<string>();
 
       try {
-          const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+          const allEntries = await (batch?.read() ?? getLorebookEntries_ACU(primaryLorebookName));
           const knownNames: string[] = Array.isArray(settings_ACU.knownCustomEntryNames) ? settings_ACU.knownCustomEntryNames : [];
           const knownNameSet = new Set(knownNames);
           const managedEntries = isImport ? [] : allEntries.filter(entry => {
@@ -148,11 +158,15 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
 
           // [修复] 如果 mergedData 为空，清理完旧条目后直接返回，不再尝试创建新条目
           if (!mergedData) {
-              if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
+              if (batch) batch.delete([...uidsToDelete]);
+              else if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
               if (!isImport) {
-                  summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
-                  latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
-                  saveKnownCustomEntryNames_ACU(otherScopeNames);
+                  const clearState = () => {
+                      summaryIndexByScope_ACU.delete(summaryIndexScope);
+                      saveKnownCustomEntryNames_ACU(otherScopeNames);
+                  };
+                  if (batch) batch.afterCommit(clearState);
+                  else clearState();
               }
               return;
           }
@@ -701,7 +715,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           });
 
           const summaryIndexPlan = entriesToCreate.find(entry => entry.comment === summaryIndexComment);
-          const previousSourceRows = summaryIndexSourceRowsByScope_ACU.get(summaryIndexScope);
+          const previousSourceRows = summaryIndexByScope_ACU.get(summaryIndexScope)?.rows;
           const sourceRowsRemoved = !!previousSourceRows
               && [...previousSourceRows].some(rowId => !summaryIndexSourceRows.has(rowId));
           const existingByComment = new Map<string, Record<string, any>>();
@@ -713,8 +727,9 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           for (const entry of entriesToCreate) {
               const existing = existingByComment.get(entry.comment);
               const isCrossfireIndex = summaryVectorIndexModeEnabled && entry === summaryIndexPlan;
-              if (!existing || (isCrossfireIndex && sourceRowsRemoved)) {
-                  // 来源行真的删除时换掉交火条目，作废仍握有旧条目身份的写入。
+              const rebuildIndex = isCrossfireIndex && (sourceRowsRemoved || (!previousSourceRows && existing?.content !== entry.content));
+              if (!existing || rebuildIndex) {
+                  // 冷缓存无法确认旧筛选正文的来源，按当前纪要重建并更换条目身份。
                   creates.push(entry);
                   continue;
               }
@@ -724,6 +739,19 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               if (patch) updates.push(patch);
           }
 
+          const saveExportState = () => {
+              if (isImport) return;
+              if (summaryIndexPlan) rememberSummaryIndex_ACU(summaryIndexScope, summaryIndexSourceRows, String(summaryIndexPlan.content ?? ''));
+              else summaryIndexByScope_ACU.delete(summaryIndexScope);
+              saveKnownCustomEntryNames_ACU([...new Set([...otherScopeNames, ...newGeneratedNames])]);
+          };
+          if (batch) {
+              batch.delete([...uidsToDelete]);
+              batch.set(updates);
+              batch.create(creates);
+              batch.afterCommit(saveExportState);
+              return;
+          }
           if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
           if (updates.length > 0) await setLorebookEntries_ACU(primaryLorebookName, updates);
           if (creates.length > 0) {
@@ -743,22 +771,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               }
           }
           
-          // [新增] 更新并保存 knownCustomEntryNames（外部导入模式不写入，避免绑定第三方世界书）
-          if (!isImport) {
-          if (summaryIndexPlan) {
-              summaryIndexSourceRowsByScope_ACU.set(summaryIndexScope, summaryIndexSourceRows);
-              latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
-              latestFullSummaryIndexByScope_ACU.set(summaryIndexScope, String(summaryIndexPlan.content ?? ''));
-              if (latestFullSummaryIndexByScope_ACU.size > 8) {
-                  const oldest = latestFullSummaryIndexByScope_ACU.keys().next().value;
-                  if (oldest !== undefined) latestFullSummaryIndexByScope_ACU.delete(oldest);
-              }
-          } else {
-              summaryIndexSourceRowsByScope_ACU.delete(summaryIndexScope);
-              latestFullSummaryIndexByScope_ACU.delete(summaryIndexScope);
-          }
-          saveKnownCustomEntryNames_ACU([...new Set([...otherScopeNames, ...newGeneratedNames])]);
-          }
+          saveExportState();
 
       } catch (error) {
           // not-found 属于目标世界书重命名/切换期间的瞬态形态：导出条目下次触发会重建，

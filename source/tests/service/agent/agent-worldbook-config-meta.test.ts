@@ -184,6 +184,28 @@ describe('agent worldbook config/state meta', () => {
     expect(getLoadedAgentWorldbookControl_ACU()?.mode).toBe('disabled');
   });
 
+  it('并发只读共享世界书，而配置保存不等它们结束', async () => {
+    const oldEntries = [configEntry(activeScopeState({}))];
+    mockEntriesByBook.set('主世界书', oldEntries);
+    let finishRead!: (entries: any[]) => void;
+    mockGetEntries.mockImplementationOnce(() => new Promise<any[]>(resolve => { finishRead = resolve; }));
+    const first = readAgentWorldbookStateFromWorldbooks_ACU(undefined, { sharePending: true });
+    const second = readAgentWorldbookStateFromWorldbooks_ACU(undefined, { sharePending: true });
+    await vi.waitFor(() => expect(finishRead).toBeTypeOf('function'));
+    try {
+      expect(mockGetEntries).toHaveBeenCalledTimes(1);
+      await expect(writeAgentWorldbookControlToWorldbook_ACU({ mode: 'disabled' }))
+        .resolves.toMatchObject({ updated: true });
+    } finally {
+      finishRead(oldEntries);
+    }
+    const [left, right] = await Promise.all([first, second]);
+    expect(left.control.mode).toBe('agent');
+    expect(right).toEqual(left);
+    expect(right).not.toBe(left);
+    expect(getLoadedAgentWorldbookControl_ACU()?.mode).toBe('disabled');
+  });
+
   it('切换会话使在途配置读取失效，旧世界书结果不落缓存', async () => {
     const oldEntries = [configEntry(activeScopeState({}))];
     let finishRead!: (entries: any[]) => void;
