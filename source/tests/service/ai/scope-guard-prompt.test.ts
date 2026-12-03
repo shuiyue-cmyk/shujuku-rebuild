@@ -1,5 +1,5 @@
 /**
- * 附加提示词（API 预设级，每个提示词独立开关并选择附加到的功能）
+ * 附加提示词（API 预设级，每个提示词独立多选要附加到的功能，默认全部不附加）
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -32,39 +32,43 @@ describe('附加提示词：命名空间映射与默认配置', () => {
     ]);
   });
 
-  it('默认配置：两条提示词均关闭；执行边界默认勾填表，安全审查默认全不勾；返回独立副本', () => {
+  it('默认配置：两条提示词均全部不附加；返回独立副本', () => {
     expect(EXTRA_PROMPT_KIND_KEYS_ACU).toEqual(['scopeGuard', 'safetyReview']);
     const a = createDefaultExtraPromptsConfig_ACU();
     const b = createDefaultExtraPromptsConfig_ACU();
-    expect(a.scopeGuard.enabled).toBe(false);
-    expect(a.safetyReview.enabled).toBe(false);
     for (const key of SCOPE_GUARD_TARGET_KEYS_ACU) {
-      expect(a.scopeGuard.targets[key], `scopeGuard.${key}`).toBe(key === 'fill');
-      expect(a.safetyReview.targets[key], `safetyReview.${key}`).toBe(false);
+      expect(a.scopeGuard[key], `scopeGuard.${key}`).toBe(false);
+      expect(a.safetyReview[key], `safetyReview.${key}`).toBe(false);
     }
-    a.scopeGuard.enabled = true;
-    a.scopeGuard.targets.plot = true;
-    expect(b.scopeGuard.enabled).toBe(false);
-    expect(b.scopeGuard.targets.plot).toBe(false);
+    a.scopeGuard.fill = true;
+    a.safetyReview.plot = true;
+    expect(b.scopeGuard.fill).toBe(false);
+    expect(b.safetyReview.plot).toBe(false);
   });
 
-  it('归一化：缺失与非布尔字段按默认回退，合法配置完整保留', () => {
-    const normalized = normalizeExtraPromptsConfig_ACU({
-      scopeGuard: { enabled: true, targets: { fill: false, plot: true, agent: 'yes' } },
-      safetyReview: { enabled: 'true', targets: { continuation: true, fill: 1 } },
+  it('归一化：非布尔字段按 false 处理，并兼容过渡期 { enabled, targets } 结构', () => {
+    const direct = normalizeExtraPromptsConfig_ACU({
+      scopeGuard: { fill: true, plot: 'yes' },
+      safetyReview: { continuation: true, fill: 1 },
     });
-    expect(normalized.scopeGuard.enabled).toBe(true);
-    expect(normalized.scopeGuard.targets.fill).toBe(false);
-    expect(normalized.scopeGuard.targets.plot).toBe(true);
-    expect(normalized.scopeGuard.targets.agent).toBe(false);
-    expect(normalized.safetyReview.enabled, 'enabled 非布尔视为关闭').toBe(false);
-    expect(normalized.safetyReview.targets.continuation).toBe(true);
-    expect(normalized.safetyReview.targets.fill).toBe(false);
+    expect(direct.scopeGuard.fill).toBe(true);
+    expect(direct.scopeGuard.plot).toBe(false);
+    expect(direct.safetyReview.continuation).toBe(true);
+    expect(direct.safetyReview.fill).toBe(false);
+
+    const legacyShape = normalizeExtraPromptsConfig_ACU({
+      scopeGuard: { enabled: true, targets: { fill: true, plot: true } },
+      safetyReview: { enabled: false, targets: { fill: true, plot: true } },
+    });
+    expect(legacyShape.scopeGuard.fill).toBe(true);
+    expect(legacyShape.scopeGuard.plot).toBe(true);
+    expect(legacyShape.safetyReview.fill, '旧结构 enabled=false 视为不附加').toBe(false);
+    expect(legacyShape.safetyReview.plot).toBe(false);
   });
 });
 
-describe('附加提示词：按提示词独立选择目标与插入位置', () => {
-  it('未配置或全部关闭时，原数组引用原样返回', () => {
+describe('附加提示词：按提示词独立多选目标与插入位置', () => {
+  it('未配置或全部不附加时，原数组引用原样返回', () => {
     const messages = [{ role: 'system', content: 'S' }, { role: 'user', content: 'U' }];
     expect(withExtraPrompts_ACU(messages, undefined, 'table-fill')).toBe(messages);
     expect(withExtraPrompts_ACU(messages, createDefaultExtraPromptsConfig_ACU(), 'table-fill')).toBe(messages);
@@ -72,7 +76,7 @@ describe('附加提示词：按提示词独立选择目标与插入位置', () =
 
   it('插在开头连续 system 段之后（无开头 system 时插在最前面），不修改原数组', () => {
     const config = createDefaultExtraPromptsConfig_ACU();
-    config.scopeGuard.enabled = true;
+    config.scopeGuard.fill = true;
     const messages = [
       { role: 'SYSTEM', content: 'S1' },
       { role: 'system', content: 'S2' },
@@ -90,12 +94,9 @@ describe('附加提示词：按提示词独立选择目标与插入位置', () =
 
   it('每个提示词独立附加到各自勾选的部分，互不干扰', () => {
     const config = createDefaultExtraPromptsConfig_ACU();
-    config.scopeGuard.enabled = true;
-    config.scopeGuard.targets.fill = true;
-    config.scopeGuard.targets.plot = false;
-    config.safetyReview.enabled = true;
-    config.safetyReview.targets.plot = true;
-    config.safetyReview.targets.continuation = true;
+    config.scopeGuard.fill = true;
+    config.safetyReview.plot = true;
+    config.safetyReview.continuation = true;
 
     const messages = [{ role: 'system', content: 'S' }, { role: 'user', content: 'U' }];
 
@@ -114,21 +115,13 @@ describe('附加提示词：按提示词独立选择目标与插入位置', () =
 
   it('同一功能同时勾选两条提示词时，执行边界在前、安全审查在后，各占一条独立 system', () => {
     const config = createDefaultExtraPromptsConfig_ACU();
-    config.scopeGuard.enabled = true;
-    config.safetyReview.enabled = true;
-    config.safetyReview.targets.fill = true;
+    config.scopeGuard.fill = true;
+    config.safetyReview.fill = true;
 
     const out = withExtraPrompts_ACU([{ role: 'system', content: 'S' }, { role: 'user', content: 'U' }], config, 'table-fill');
     expect(out.map((m: any) => m.content)).toEqual(['S', SCOPE_GUARD_PROMPT_ACU, SAFETY_REVIEW_PROMPT_ACU, 'U']);
     expect(out[1].role).toBe('system');
     expect(out[2].role).toBe('system');
-  });
-
-  it('提示词开启但未勾选任何功能时，原数组引用原样返回', () => {
-    const config = createDefaultExtraPromptsConfig_ACU();
-    config.safetyReview.enabled = true;
-    const messages = [{ role: 'user', content: 'U' }];
-    expect(withExtraPrompts_ACU(messages, config, 'table-fill')).toBe(messages);
   });
 
   it('提示词正文有效且不含需要替换的占位符', () => {

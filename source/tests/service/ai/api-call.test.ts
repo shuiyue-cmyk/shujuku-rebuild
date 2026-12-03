@@ -295,13 +295,13 @@ describe('callAIWithPreset_ACU', () => {
 
 // ═══ buildCustomApiRequestBody_ACU ═══
 describe('buildCustomApiRequestBody_ACU', () => {
-  it('附加提示词（预设级）：关闭时消息逐字不变；开启后按该预设各提示词勾选的功能独立附加', () => {
+  it('附加提示词（预设级）：默认不附加时消息逐字不变；按该预设各提示词勾选的功能独立附加', () => {
     const messages = [{ role: 'SYSTEM', content: '你是助手' }, { role: 'USER', content: '填表' }, { role: 'assistant', content: '收到' }];
     const off = buildCustomApiRequestBody_ACU(messages, { url: 'https://api.example.com', model: 'm', apiKey: 'k' });
     expect(off.messages).toEqual([{ role: 'system', content: '你是助手' }, { role: 'user', content: '填表' }, { role: 'assistant', content: '收到' }]);
 
     const extraPrompts = createDefaultExtraPromptsConfig_ACU();
-    extraPrompts.scopeGuard.enabled = true;
+    extraPrompts.scopeGuard.fill = true;
     const cfg = { url: 'https://api.example.com', model: 'm', apiKey: 'k', extraPrompts };
 
     const on = buildCustomApiRequestBody_ACU(messages, cfg, { nonPrefillSupport: true, sessionNamespace: 'table-fill' });
@@ -317,7 +317,7 @@ describe('buildCustomApiRequestBody_ACU', () => {
     expect(buildCustomApiRequestBody_ACU(messages, cfg, { sessionNamespace: 'plot' }).messages).toHaveLength(3);
     expect(buildCustomApiRequestBody_ACU(messages, cfg).messages).toHaveLength(3);
 
-    // 另一预设未开启附加提示词，互不影响
+    // 另一预设默认不附加，互不影响
     const otherCfg = { url: 'https://api.example.com', model: 'm2', apiKey: 'k' };
     expect(buildCustomApiRequestBody_ACU(messages, otherCfg, { sessionNamespace: 'table-fill' }).messages).toHaveLength(3);
   });
@@ -325,10 +325,8 @@ describe('buildCustomApiRequestBody_ACU', () => {
   it('附加提示词（预设级）：每个提示词可分别附加到不同功能，同功能都勾时执行边界在前、安全审查在后', () => {
     const messages = [{ role: 'system', content: '你是助手' }, { role: 'user', content: '内容' }];
     const extraPrompts = createDefaultExtraPromptsConfig_ACU();
-    extraPrompts.scopeGuard.enabled = true;
-    extraPrompts.scopeGuard.targets.fill = true;
-    extraPrompts.safetyReview.enabled = true;
-    extraPrompts.safetyReview.targets.plot = true;
+    extraPrompts.scopeGuard.fill = true;
+    extraPrompts.safetyReview.plot = true;
     const cfg = { url: 'https://api.example.com', model: 'm', apiKey: 'k', extraPrompts };
 
     expect(buildCustomApiRequestBody_ACU(messages, cfg, { sessionNamespace: 'table-fill' }).messages).toEqual([
@@ -342,7 +340,7 @@ describe('buildCustomApiRequestBody_ACU', () => {
       { role: 'user', content: '内容' },
     ]);
 
-    extraPrompts.safetyReview.targets.fill = true;
+    extraPrompts.safetyReview.fill = true;
     expect(buildCustomApiRequestBody_ACU(messages, cfg, { sessionNamespace: 'table-fill' }).messages).toEqual([
       { role: 'system', content: '你是助手' },
       { role: 'system', content: SCOPE_GUARD_PROMPT_ACU },
@@ -350,8 +348,8 @@ describe('buildCustomApiRequestBody_ACU', () => {
       { role: 'user', content: '内容' },
     ]);
 
-    extraPrompts.scopeGuard.targets.fill = false;
-    extraPrompts.safetyReview.targets.fill = false;
+    extraPrompts.scopeGuard.fill = false;
+    extraPrompts.safetyReview.fill = false;
     expect(buildCustomApiRequestBody_ACU(messages, cfg, { sessionNamespace: 'table-fill' }).messages, '一个都不勾时请求逐字不变').toEqual(messages);
   });
 
