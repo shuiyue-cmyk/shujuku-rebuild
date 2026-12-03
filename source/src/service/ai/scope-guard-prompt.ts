@@ -1,7 +1,7 @@
 /**
- * 附加提示词（API 预设级，支持每个提示词独立选择附加到的功能）
+ * 附加提示词（API 预设级，每个提示词独立多选要附加到的功能，默认全部不附加）
  *
- * 每个 API 预设可独立配置「执行边界提示词」与「安全审查提示词」的开关及各自要附加到的功能：
+ * 每个 API 预设可独立配置「执行边界提示词」与「安全审查提示词」各自附加到哪些功能：
  * - 执行边界：MiniMax M3.1 Flash 这类主观能动性过强的模型，越界集中在规则留了解释空间的地方——
  *   楼层里没发生什么也要改写几条记录、用户只要求改一处仍按默认规则把整轮表都更新一遍。
  *   文本与压测数据见 docs/SCOPE-GUARD-PROMPT.md（第三版：第 4 条专压「没新信息也要写」，第 6 条只在指令没要求时禁止续写）。
@@ -14,7 +14,7 @@
  * 未勾选的功能、没有命名空间的请求（API 连接测试）不附加。
  */
 
-/** 「附加到」勾选项，顺序即界面顺序。 */
+/** 「附加到」可选项，顺序即界面顺序。 */
 export const SCOPE_GUARD_TARGET_KEYS_ACU = ['fill', 'plot', 'continuation', 'agent', 'optimize', 'template', 'summary', 'worldbook', 'tokenSavings'] as const;
 export type ScopeGuardTarget_ACU = typeof SCOPE_GUARD_TARGET_KEYS_ACU[number];
 
@@ -30,7 +30,7 @@ const NAMESPACE_TARGETS_ACU: Record<string, ScopeGuardTarget_ACU> = {
   'token-savings': 'tokenSavings',
 };
 
-/** 组包命名空间 → 勾选项；续写的命名空间按会话动态生成，统一以 cont- 开头。认不出的返回 null。 */
+/** 组包命名空间 → 功能项；续写的命名空间按会话动态生成，统一以 cont- 开头。认不出的返回 null。 */
 export function resolveScopeGuardTarget_ACU(namespace: unknown): ScopeGuardTarget_ACU | null {
   const value = typeof namespace === 'string' ? namespace : '';
   if (value.startsWith('cont-')) return 'continuation';
@@ -55,60 +55,58 @@ export const SAFETY_REVIEW_PROMPT_ACU = `【审核要求】
 export const EXTRA_PROMPT_KIND_KEYS_ACU = ['scopeGuard', 'safetyReview'] as const;
 export type ExtraPromptKind_ACU = typeof EXTRA_PROMPT_KIND_KEYS_ACU[number];
 
-export interface ExtraPromptItemConfig_ACU {
-  enabled: boolean;
-  targets: Record<ScopeGuardTarget_ACU, boolean>;
-}
-
-export type ExtraPromptsConfig_ACU = Record<ExtraPromptKind_ACU, ExtraPromptItemConfig_ACU>;
+export type ExtraPromptTargets_ACU = Record<ScopeGuardTarget_ACU, boolean>;
+export type ExtraPromptsConfig_ACU = Record<ExtraPromptKind_ACU, ExtraPromptTargets_ACU>;
 
 const EXTRA_PROMPT_TEXTS_ACU: Record<ExtraPromptKind_ACU, string> = {
   scopeGuard: SCOPE_GUARD_PROMPT_ACU,
   safetyReview: SAFETY_REVIEW_PROMPT_ACU,
 };
 
-/** 单个提示词的默认「附加到」勾选：执行边界默认只勾填表（压测验证过），安全审查默认不预勾。 */
-export function createDefaultExtraPromptTargets_ACU(kind: ExtraPromptKind_ACU): Record<ScopeGuardTarget_ACU, boolean> {
+/** 单个提示词的默认目标：全部不附加。 */
+export function createEmptyExtraPromptTargets_ACU(): ExtraPromptTargets_ACU {
   return Object.fromEntries(
-    SCOPE_GUARD_TARGET_KEYS_ACU.map(key => [key, kind === 'scopeGuard' && key === 'fill']),
-  ) as Record<ScopeGuardTarget_ACU, boolean>;
+    SCOPE_GUARD_TARGET_KEYS_ACU.map(key => [key, false]),
+  ) as ExtraPromptTargets_ACU;
 }
 
-/** 预设缺省的附加提示词配置：默认全部关闭。 */
+/** 预设缺省的附加提示词配置：默认全部不附加。 */
 export function createDefaultExtraPromptsConfig_ACU(): ExtraPromptsConfig_ACU {
   return {
-    scopeGuard: { enabled: false, targets: createDefaultExtraPromptTargets_ACU('scopeGuard') },
-    safetyReview: { enabled: false, targets: createDefaultExtraPromptTargets_ACU('safetyReview') },
+    scopeGuard: createEmptyExtraPromptTargets_ACU(),
+    safetyReview: createEmptyExtraPromptTargets_ACU(),
   };
 }
 
-/** 归一化预设的附加提示词配置；总是返回独立新对象，非布尔值回退默认。 */
+/**
+ * 归一化预设的附加提示词配置；总是返回独立新对象，缺省与非布尔值归一为 false（不附加）。
+ * 兼容过渡期 `{ enabled, targets }` 结构：enabled 为 true 时取 targets，否则视为全部不附加。
+ */
 export function normalizeExtraPromptsConfig_ACU(raw: unknown): ExtraPromptsConfig_ACU {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
   const result = {} as ExtraPromptsConfig_ACU;
   for (const kind of EXTRA_PROMPT_KIND_KEYS_ACU) {
     const item = source[kind];
-    const itemObj = item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : {};
-    const rawTargets = itemObj.targets && typeof itemObj.targets === 'object' && !Array.isArray(itemObj.targets)
-      ? itemObj.targets as Record<string, unknown>
-      : {};
-    const defaults = createDefaultExtraPromptTargets_ACU(kind);
-    const targets = Object.fromEntries(
-      SCOPE_GUARD_TARGET_KEYS_ACU.map(key => [
-        key,
-        typeof rawTargets[key] === 'boolean' ? rawTargets[key] : defaults[key],
-      ]),
-    ) as Record<ScopeGuardTarget_ACU, boolean>;
-    result[kind] = {
-      enabled: itemObj.enabled === true,
-      targets,
-    };
+    let targetSource: Record<string, unknown> = {};
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      if ('enabled' in obj || 'targets' in obj) {
+        if (obj.enabled === true && obj.targets && typeof obj.targets === 'object' && !Array.isArray(obj.targets)) {
+          targetSource = obj.targets as Record<string, unknown>;
+        }
+      } else {
+        targetSource = obj;
+      }
+    }
+    result[kind] = Object.fromEntries(
+      SCOPE_GUARD_TARGET_KEYS_ACU.map(key => [key, targetSource[key] === true]),
+    ) as ExtraPromptTargets_ACU;
   }
   return result;
 }
 
 /**
- * 按预设的附加提示词配置与当前请求的功能命名空间，挑出已开启且勾选了该功能的提示词，
+ * 按预设的附加提示词配置与当前请求的功能命名空间，挑出勾选了该功能的提示词，
  * 在开头连续 system 段之后插入（执行边界在前、安全审查在后）；若无可附加项则原样返回同一个数组。
  */
 export function withExtraPrompts_ACU<T>(messages: T[], extraPrompts: unknown, namespace?: unknown): T[] {
@@ -117,7 +115,7 @@ export function withExtraPrompts_ACU<T>(messages: T[], extraPrompts: unknown, na
   if (!target) return messages;
   const config = normalizeExtraPromptsConfig_ACU(extraPrompts);
   const prompts = EXTRA_PROMPT_KIND_KEYS_ACU
-    .filter(kind => config[kind].enabled && config[kind].targets[target])
+    .filter(kind => config[kind][target])
     .map(kind => EXTRA_PROMPT_TEXTS_ACU[kind]);
   if (prompts.length === 0) return messages;
   let insertAt = 0;

@@ -412,84 +412,78 @@ describe('API 页', () => {
     });
   });
 
-  describe('附加提示词（API 页最下方，按预设保存且各提示词独立选目标）', () => {
-    const switchOf = (page: () => HTMLElement, label: string) =>
-      page().querySelector<HTMLElement>(`[role="switch"][aria-label="${label}"]`)!;
-    const targetChecks = (page: () => HTMLElement, kind: 'scopeGuard' | 'safetyReview') => [
-      ...page().querySelectorAll<HTMLInputElement>(`[data-extra-prompt-targets="${kind}"] input[type="checkbox"]`),
-    ];
-    const targetLabels = (page: () => HTMLElement, kind: 'scopeGuard' | 'safetyReview') => [
-      ...page().querySelectorAll(`[data-extra-prompt-targets="${kind}"] label`),
-    ].map(el => el.textContent?.trim());
+  describe('附加提示词（API 页最下方，多选下拉样式，默认不附加，按预设独立保存）', () => {
+    const triggerOf = (page: () => HTMLElement, label: string) =>
+      page().querySelector<HTMLButtonElement>(`button.ub-mselect__trigger[aria-label="${label}"]`)!;
+    const portal = () => document.querySelector<HTMLElement>('#ub-portal')!;
 
-    it('位于表单最下方，默认全关；每条提示词单独选择附加到的部分，按预设独立保存与切换回显', { timeout: 60_000 }, async () => {
+    it('位于表单最下方，默认不附加；每条提示词独立多选目标，按预设保存与切换回显', { timeout: 60_000 }, async () => {
       const { page, settings } = await mountApiPage();
 
-      // 位于表单最下方（紧接在「请求改写」之后、最后一个 section）
+      // 位于表单最下方（最后一个 section），采用多选下拉而非开关
       const formSections = [...page().querySelectorAll<HTMLElement>('form > section[data-ub-section]')];
       expect(formSections.at(-1)?.dataset.ubSection).toBe('api-extra-prompts');
+      expect(page().querySelector('[data-ub-section="api-extra-prompts"] [role="switch"]')).toBeNull();
 
-      // 默认两条开关均关闭，不展示目标勾选项
-      expect(switchOf(page, '执行边界提示词').getAttribute('aria-checked')).toBe('false');
-      expect(switchOf(page, '安全审查提示词').getAttribute('aria-checked')).toBe('false');
-      expect(targetChecks(page, 'scopeGuard')).toHaveLength(0);
-      expect(targetChecks(page, 'safetyReview')).toHaveLength(0);
+      // 默认均为「不附加」
+      expect(triggerOf(page, '执行边界提示词').textContent?.trim()).toBe('不附加');
+      expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('不附加');
 
-      // 打开执行边界提示词：默认只勾填表
-      switchOf(page, '执行边界提示词').click();
+      // 为执行边界提示词选择「填表」
+      triggerOf(page, '执行边界提示词').click();
       await flush();
-      expect(targetChecks(page, 'scopeGuard').length).toBeGreaterThan(0);
-      const sgLabels = targetLabels(page, 'scopeGuard');
-      expect(targetChecks(page, 'scopeGuard')[sgLabels.indexOf('填表')].checked).toBe(true);
-      expect(targetChecks(page, 'scopeGuard')[sgLabels.indexOf('剧情推进')].checked).toBe(false);
-
-      // 打开安全审查提示词：默认全不勾，单独勾选剧情推进与智能续写
-      switchOf(page, '安全审查提示词').click();
+      portal().querySelector<HTMLElement>('[data-mselect-value="fill"]')!.click();
       await flush();
-      const srLabels = targetLabels(page, 'safetyReview');
-      expect(targetChecks(page, 'safetyReview').every(c => !c.checked)).toBe(true);
-      targetChecks(page, 'safetyReview')[srLabels.indexOf('剧情推进')].click();
-      targetChecks(page, 'safetyReview')[srLabels.indexOf('智能续写')].click();
+      byText<HTMLButtonElement>('button', '完成', portal())!.click();
       await flush();
+      expect(triggerOf(page, '执行边界提示词').textContent?.trim()).toBe('填表');
 
-      // 两条提示词的目标互不影响
-      expect(targetChecks(page, 'scopeGuard')[sgLabels.indexOf('剧情推进')].checked).toBe(false);
-      expect(targetChecks(page, 'safetyReview')[srLabels.indexOf('填表')].checked).toBe(false);
+      // 为安全审查提示词多选「剧情推进」「智能续写」「Agent」
+      triggerOf(page, '安全审查提示词').click();
+      await flush();
+      portal().querySelector<HTMLElement>('[data-mselect-value="plot"]')!.click();
+      portal().querySelector<HTMLElement>('[data-mselect-value="continuation"]')!.click();
+      await flush();
+      expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('剧情推进、智能续写');
+      portal().querySelector<HTMLElement>('[data-mselect-value="agent"]')!.click();
+      await flush();
+      expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('剧情推进、智能续写 等 3 项');
+      // 点「不附加」清空再重新只选剧情推进与智能续写
+      portal().querySelector<HTMLElement>('[data-mselect-clear]')!.click();
+      await flush();
+      expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('不附加');
+      portal().querySelector<HTMLElement>('[data-mselect-value="plot"]')!.click();
+      portal().querySelector<HTMLElement>('[data-mselect-value="continuation"]')!.click();
+      await flush();
+      byText<HTMLButtonElement>('button', '完成', portal())!.click();
+      await flush();
 
       // 保存到当前预设 beta，并同步到当前运行配置
       byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
       await flush();
       const savedBeta = settings.apiPresets.find((p: any) => p.name === 'beta');
-      expect(savedBeta.apiConfig.extraPrompts.scopeGuard.enabled).toBe(true);
-      expect(savedBeta.apiConfig.extraPrompts.scopeGuard.targets.fill).toBe(true);
-      expect(savedBeta.apiConfig.extraPrompts.scopeGuard.targets.plot).toBe(false);
-      expect(savedBeta.apiConfig.extraPrompts.safetyReview.enabled).toBe(true);
-      expect(savedBeta.apiConfig.extraPrompts.safetyReview.targets.fill).toBe(false);
-      expect(savedBeta.apiConfig.extraPrompts.safetyReview.targets.plot).toBe(true);
-      expect(savedBeta.apiConfig.extraPrompts.safetyReview.targets.continuation).toBe(true);
+      expect(savedBeta.apiConfig.extraPrompts.scopeGuard.fill).toBe(true);
+      expect(savedBeta.apiConfig.extraPrompts.scopeGuard.plot).toBe(false);
+      expect(savedBeta.apiConfig.extraPrompts.safetyReview.fill).toBe(false);
+      expect(savedBeta.apiConfig.extraPrompts.safetyReview.plot).toBe(true);
+      expect(savedBeta.apiConfig.extraPrompts.safetyReview.continuation).toBe(true);
       expect(settings.apiConfig.extraPrompts).toEqual(savedBeta.apiConfig.extraPrompts);
 
-      // 切到预设 alpha：alpha 保持自己独立的关闭状态
+      // 切到预设 alpha：alpha 保持自己独立的「不附加」状态
       page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!.click();
       await flush();
       byText<HTMLElement>('.ub-picker-panel__item', 'alpha')!.click();
       await flush();
-      expect(switchOf(page, '执行边界提示词').getAttribute('aria-checked')).toBe('false');
-      expect(switchOf(page, '安全审查提示词').getAttribute('aria-checked')).toBe('false');
-      expect(targetChecks(page, 'scopeGuard')).toHaveLength(0);
-      expect(targetChecks(page, 'safetyReview')).toHaveLength(0);
+      expect(triggerOf(page, '执行边界提示词').textContent?.trim()).toBe('不附加');
+      expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('不附加');
 
-      // 切回预设 beta：完整回显刚保存的各提示词目标配置
+      // 切回预设 beta：完整回显已保存的各提示词目标
       page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!.click();
       await flush();
       byText<HTMLElement>('.ub-picker-panel__item', 'beta')!.click();
       await flush();
-      expect(switchOf(page, '执行边界提示词').getAttribute('aria-checked')).toBe('true');
-      expect(switchOf(page, '安全审查提示词').getAttribute('aria-checked')).toBe('true');
-      expect(targetChecks(page, 'scopeGuard')[sgLabels.indexOf('填表')].checked).toBe(true);
-      expect(targetChecks(page, 'scopeGuard')[sgLabels.indexOf('剧情推进')].checked).toBe(false);
-      expect(targetChecks(page, 'safetyReview')[srLabels.indexOf('剧情推进')].checked).toBe(true);
-      expect(targetChecks(page, 'safetyReview')[srLabels.indexOf('智能续写')].checked).toBe(true);
+      expect(triggerOf(page, '执行边界提示词').textContent?.trim()).toBe('填表');
+      expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('剧情推进、智能续写');
     });
   });
 });

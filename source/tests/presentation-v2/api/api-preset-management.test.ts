@@ -235,33 +235,28 @@ describe('api preset draft helpers', () => {
     expect(apiPresetFromDraft(direct).apiConfig.sendChannel).toBe('direct');
   });
 
-  it('附加提示词随预设保存与往返：旧预设默认全关，各提示词各自勾选目标互不干扰', () => {
+  it('附加提示词随预设保存与往返：旧预设默认全部不附加，各提示词各自多选目标互不干扰', () => {
     const legacy = apiPresetDraftFromPreset({
       name: 'legacy', apiMode: 'custom',
       apiConfig: { url: 'https://old.test', apiKey: '', model: 'm', max_tokens: 1, temperature: 1 } as any,
     });
-    expect(legacy.extraPrompts.scopeGuard.enabled).toBe(false);
-    expect(legacy.extraPrompts.scopeGuard.targets.fill).toBe(true);
-    expect(legacy.extraPrompts.safetyReview.enabled).toBe(false);
-    expect(legacy.extraPrompts.safetyReview.targets.fill).toBe(false);
+    expect(legacy.extraPrompts.scopeGuard.fill).toBe(false);
+    expect(legacy.extraPrompts.safetyReview.fill).toBe(false);
 
-    legacy.extraPrompts.scopeGuard.enabled = true;
-    legacy.extraPrompts.scopeGuard.targets.plot = true;
-    legacy.extraPrompts.safetyReview.enabled = true;
-    legacy.extraPrompts.safetyReview.targets.continuation = true;
+    legacy.extraPrompts.scopeGuard.fill = true;
+    legacy.extraPrompts.scopeGuard.plot = true;
+    legacy.extraPrompts.safetyReview.continuation = true;
 
     const saved = apiPresetFromDraft(legacy);
-    expect(saved.apiConfig.extraPrompts?.scopeGuard.enabled).toBe(true);
-    expect(saved.apiConfig.extraPrompts?.scopeGuard.targets.fill).toBe(true);
-    expect(saved.apiConfig.extraPrompts?.scopeGuard.targets.plot).toBe(true);
-    expect(saved.apiConfig.extraPrompts?.scopeGuard.targets.continuation).toBe(false);
-    expect(saved.apiConfig.extraPrompts?.safetyReview.enabled).toBe(true);
-    expect(saved.apiConfig.extraPrompts?.safetyReview.targets.fill).toBe(false);
-    expect(saved.apiConfig.extraPrompts?.safetyReview.targets.continuation).toBe(true);
+    expect(saved.apiConfig.extraPrompts?.scopeGuard.fill).toBe(true);
+    expect(saved.apiConfig.extraPrompts?.scopeGuard.plot).toBe(true);
+    expect(saved.apiConfig.extraPrompts?.scopeGuard.continuation).toBe(false);
+    expect(saved.apiConfig.extraPrompts?.safetyReview.fill).toBe(false);
+    expect(saved.apiConfig.extraPrompts?.safetyReview.continuation).toBe(true);
 
     const reloaded = apiPresetDraftFromPreset(saved);
     expect(reloaded.extraPrompts).toEqual(saved.apiConfig.extraPrompts);
-    reloaded.extraPrompts.scopeGuard.targets.fill = false;
-    expect(saved.apiConfig.extraPrompts?.scopeGuard.targets.fill, '修改草稿不得污染已保存预设').toBe(true);
+    reloaded.extraPrompts.scopeGuard.fill = false;
+    expect(saved.apiConfig.extraPrompts?.scopeGuard.fill, '修改草稿不得污染已保存预设').toBe(true);
   });
 });

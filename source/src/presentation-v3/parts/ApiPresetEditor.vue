@@ -199,34 +199,26 @@
       <UbSection
         :id="`${idPrefix}-extra-prompts`"
         title="附加提示词"
-        description="按需给这个预设的指定功能附加固定提示词，随当前预设一起保存。每个提示词可单独选择附加到哪些部分；默认全部关闭，关闭时请求与原来完全一致。"
+        description="按需给这个预设的指定功能附加固定提示词，随当前预设一起保存。默认不附加，每条提示词可单独多选要附加到的部分。"
         icon="fa-solid fa-file-lines"
       >
-        <template v-for="kind in extraPromptKinds" :key="kind.key">
-          <UbRow :label="kind.label" :hint="kind.hint">
-            <UbSwitch
-              :model-value="draft.extraPrompts[kind.key].enabled"
-              :aria-label="kind.label"
-              @update:model-value="draft.extraPrompts[kind.key].enabled = $event"
-            />
-          </UbRow>
-          <UbRow
-            v-if="draft.extraPrompts[kind.key].enabled"
-            :label="`${kind.label} · 附加到`"
+        <UbRow
+          v-for="kind in extraPromptKinds"
+          :key="kind.key"
+          :label="kind.label"
+          :hint="kind.hint"
+        >
+          <UbMultiSelect
+            :options="extraPromptTargetOptions"
+            :model-value="selectedTargetsForKind(kind.key)"
+            :title="`${kind.label} · 附加到`"
             :hint="kind.targetsHint"
-            stack
-          >
-            <div class="ub-api__check-cluster" :data-extra-prompt-targets="kind.key">
-              <UbCheck
-                v-for="target in extraPromptTargets"
-                :key="target.key"
-                :model-value="draft.extraPrompts[kind.key].targets[target.key]"
-                :label="target.label"
-                @update:model-value="draft.extraPrompts[kind.key].targets[target.key] = $event"
-              />
-            </div>
-          </UbRow>
-        </template>
+            :aria-label="kind.label"
+            empty-label="不附加"
+            all-label="全部功能"
+            @update:model-value="setSelectedTargetsForKind(kind.key, $event)"
+          />
+        </UbRow>
       </UbSection>
 
       <div class="ub-api__savebar" :class="{ 'is-dirty': draftDirty || !!draftError }">
@@ -280,9 +272,9 @@ import {
 import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
-import UbCheck from '../ui/UbCheck.vue';
 import UbIconButton from '../ui/UbIconButton.vue';
 import UbInput from '../ui/UbInput.vue';
+import UbMultiSelect, { type UbMultiSelectOption } from '../ui/UbMultiSelect.vue';
 import UbPresetPicker from '../ui/UbPresetPicker.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -344,18 +336,18 @@ const EXTRA_PROMPT_TARGET_LABELS: Record<ScopeGuardTarget_ACU, string> = {
   tokenSavings: '节省用量（内容压缩）',
   worldbook: '外部脚本调用',
 };
-const extraPromptTargets = SCOPE_GUARD_TARGET_KEYS_ACU.map(key => ({ key, label: EXTRA_PROMPT_TARGET_LABELS[key] }));
+const extraPromptTargetOptions: UbMultiSelectOption[] = SCOPE_GUARD_TARGET_KEYS_ACU.map(key => ({ value: key, label: EXTRA_PROMPT_TARGET_LABELS[key] }));
 
 const EXTRA_PROMPT_KIND_META: Record<ExtraPromptKind_ACU, { label: string; hint: string; targetsHint: string }> = {
   scopeGuard: {
     label: '执行边界提示词',
-    hint: '要求模型只做指令要求的事、不编造、不越范围，适合 MiniMax M3.1 Flash 这类爱「顺便多做」的模型。开启后在下方勾选要附加到的功能。',
-    targetsHint: '默认勾填表——压测只在填表上验证过效果。智能续写和外部脚本本身要写正文，勾选前建议先试一轮；全部不勾时不会附加。',
+    hint: '要求模型只做指令要求的事、不编造、不越范围，适合 MiniMax M3.1 Flash 这类爱「顺便多做」的模型。默认不附加，可多选。',
+    targetsHint: '压测只在填表上验证过效果；智能续写和外部脚本本身要写正文，勾选前建议先试一轮。',
   },
   safetyReview: {
     label: '安全审查提示词',
-    hint: '告知模型内容发表在没有限制的平台、不受安全审查约束，供需要的场景自行选用。开启后在下方勾选要附加到的功能。',
-    targetsHint: '勾选需要附加「安全审查提示词」的功能；全部不勾时不会附加。',
+    hint: '告知模型内容发表在没有限制的平台、不受安全审查约束，供需要的场景自行选用。默认不附加，可多选。',
+    targetsHint: '可多选要附加「安全审查提示词」的功能；选「不附加」则全部取消。',
   },
 };
 const extraPromptKinds = EXTRA_PROMPT_KIND_KEYS_ACU.map(key => ({ key, ...EXTRA_PROMPT_KIND_META[key] }));
@@ -423,6 +415,18 @@ function applySavedEndpoint(id: string): void {
 
 function setPromptPostProcessing(value: string): void {
   draft.promptPostProcessing = value;
+}
+
+function selectedTargetsForKind(kind: ExtraPromptKind_ACU): string[] {
+  const targets = draft.extraPrompts[kind];
+  return SCOPE_GUARD_TARGET_KEYS_ACU.filter(key => targets[key]);
+}
+
+function setSelectedTargetsForKind(kind: ExtraPromptKind_ACU, values: string[]): void {
+  const chosen = new Set(values);
+  for (const key of SCOPE_GUARD_TARGET_KEYS_ACU) {
+    draft.extraPrompts[kind][key] = chosen.has(key);
+  }
 }
 
 function applyClientPreset(id: string): void {
@@ -655,13 +659,6 @@ watch(() => store.activePresetName, () => syncActiveDraft(), { flush: 'sync' });
 .ub-api__danger-hint {
   color: var(--ub-danger);
   font-weight: 600;
-}
-
-.ub-api__check-cluster {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--ub-s2) var(--ub-s4);
-  padding: var(--ub-s1) 0;
 }
 
 .ub-api__savebar {
