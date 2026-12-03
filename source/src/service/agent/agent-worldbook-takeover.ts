@@ -6,6 +6,7 @@ import type {
   StrictLorebookReadContext_ACU
 } from '../worldbook/pipeline';
 import type { LorebookReadContext_ACU } from '../worldbook/read-context';
+import { mapWithBoundedConcurrency_ACU } from '../../shared/bounded-concurrency';
 import {
   getAgentRuntimeLorebookEntries_ACU
 } from './agent-worldbook-runtime-read';
@@ -61,9 +62,10 @@ import {
   readAgentWorldbookStateFromWorldbooks_ACU,
   resolveAgentWorldbookScopeBookNames_ACU,
   writeAgentWorldbookStateToWorldbook_ACU,
+  type AgentWorldbookStateReadResult_ACU,
 } from './agent-worldbook-config-meta';
 import { runExclusiveAgentWorldbookOperation_ACU } from './agent-worldbook-operation-lock';
-import { getAgentWorldbookRuntimeRevision_ACU, resetAgentWorldbookRuntime_ACU, setAgentWorldbookNativeFallback_ACU } from './agent-worldbook-runtime-state';
+import { getLoadedAgentWorldbookControl_ACU, getAgentWorldbookRuntimeRevision_ACU, resetAgentWorldbookRuntime_ACU, setAgentWorldbookNativeFallback_ACU } from './agent-worldbook-runtime-state';
 import { restoreAgentWorldbookSnapshotEntries_ACU } from './agent-worldbook-snapshot-restore';
 import { decideAgentWorldbookEntryRestore_ACU, doesAgentTakeoverCommentHashMatch_ACU, hasAgentTakeoverMetaBlock_ACU, isAgentWorldbookEntryRestored_ACU, selectRestorableSnapshotEntries_ACU, type AgentWorldbookRestorePatch_ACU } from './agent-worldbook-restore-core';
 
@@ -540,9 +542,9 @@ async function readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(
   selectionSignature: string,
   initialRevision: number,
   readContext?: StrictLorebookReadContext_ACU,
-  options: { onStaleBookNames?: (staleBookNames: string[]) => void; assumeOperationLock?: boolean } = {},
+  options: SnapshotReadOptions_ACU = {},
 ): Promise<AgentWorldbookControlSnapshot_ACU> {
-  const snapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(resolvedBookNames, selectionSignature, { readContext, onStaleBookNames: options.onStaleBookNames, assumeOperationLock: options.assumeOperationLock });
+  const snapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(resolvedBookNames, selectionSignature, { ...options, readContext, expectedRevision: initialRevision });
   if (setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot)) {
     plotAgentWorldbookSnapshotHydrated_ACU = true;
   }
@@ -555,13 +557,13 @@ async function refreshPlotAgentWorldbookSnapshotWithStale_ACU(
   assumeOperationLock = false,
 ): Promise<{ snapshot: AgentWorldbookControlSnapshot_ACU; staleBookNames: string[] }> {
   const initialRevision = getAgentWorldbookSnapshotRevision_ACU();
-  const resolvedBookNames = await resolveTakeoverBookNames_ACU(readContext);
+  const { state, bookNames: resolvedBookNames } = await readTakeoverScope_ACU(readContext);
   const selectionSignature = buildWorldbookSelectionSignature_ACU(resolvedBookNames);
   let staleBookNames: string[] = [];
   const snapshot = await readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
     resolvedBookNames,
     selectionSignature,
-    { readContext, onStaleBookNames: (stale) => { staleBookNames = stale; }, backfillMissingMeta: false, assumeOperationLock },
+    { state, readContext, onStaleBookNames: (stale) => { staleBookNames = stale; }, backfillMissingMeta: false, assumeOperationLock },
   );
   if (setAgentWorldbookSnapshotStateIfRevision_ACU(initialRevision, snapshot)) {
     plotAgentWorldbookSnapshotHydrated_ACU = true;
@@ -571,9 +573,9 @@ async function refreshPlotAgentWorldbookSnapshotWithStale_ACU(
 
 export async function refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU(readContext?: StrictLorebookReadContext_ACU): Promise<AgentWorldbookControlSnapshot_ACU> {
   const initialRevision = getAgentWorldbookSnapshotRevision_ACU();
-  const resolvedBookNames = await resolveTakeoverBookNames_ACU(readContext);
+  const { state, bookNames: resolvedBookNames } = await readTakeoverScope_ACU(readContext);
   const selectionSignature = buildWorldbookSelectionSignature_ACU(resolvedBookNames);
-  return readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(resolvedBookNames, selectionSignature, initialRevision, readContext);
+  return readAndMaybeCachePlotAgentWorldbookSnapshot_ACU(resolvedBookNames, selectionSignature, initialRevision, readContext, { state });
 }
 
 /** 为普通剧情与填表读取解析持久化接管前视图；expectedSignature 独立于返回快照，防止快照自签名。 */
@@ -594,8 +596,12 @@ export async function resolvePreTakeoverWorldbookSnapshot_ACU(context?: StrictLo
     }
   }
   const initialRevision = getAgentWorldbookSnapshotRevision_ACU();
-  const resolvedBookNames = await resolveTakeoverBookNames_ACU(readContext);
+  const { state, bookNames: resolvedBookNames } = await readTakeoverScope_ACU(readContext, true);
   const expectedSignature = buildWorldbookSelectionSignature_ACU(resolvedBookNames);
+  if (state.source === 'worldbook' && state.control.enabled === false && getLoadedAgentWorldbookControl_ACU()?.enabled === false
+      && !state.snapshot.active && !getPlotAgentWorldbookSnapshot_ACU().active && !getLegacyPlotAgentWorldbookSnapshot_ACU().active) {
+    return { snapshot: buildInactiveSnapshot_ACU(expectedSignature), expectedSignature };
+  }
   const requestKey = JSON.stringify([expectedSignature, readContext?.runId ?? '', initialRevision]);
   const existingPromise = preTakeoverSnapshotResolutionPromisesBySignature_ACU.get(requestKey);
   if (existingPromise) return existingPromise;
@@ -605,6 +611,7 @@ export async function resolvePreTakeoverWorldbookSnapshot_ACU(context?: StrictLo
     expectedSignature,
     initialRevision,
     readContext,
+    { state },
   ).then(snapshot => ({ snapshot, expectedSignature }));
   preTakeoverSnapshotResolutionPromisesBySignature_ACU.set(requestKey, resolutionPromise);
   const clearResolutionPromise = () => {
@@ -619,7 +626,7 @@ export async function resolvePreTakeoverWorldbookSnapshot_ACU(context?: StrictLo
   return resolutionPromise;
 }
 
-async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSnapshot_ACU): Promise<void> {
+async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSnapshot_ACU, scannedEntries: Map<string, any[]>, stillCurrent: () => boolean): Promise<void> {
   for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
     if (!bookName || !Array.isArray(snapshotEntries) || snapshotEntries.length === 0) continue;
     try {
@@ -628,8 +635,8 @@ async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSn
           .filter(snapshotEntry => hasValidWorldbookUid_ACU(snapshotEntry?.uid))
           .map(snapshotEntry => [String(snapshotEntry.uid), snapshotEntry]),
       );
-      const entries = await getLorebookEntries_ACU(bookName);
-      const patches = (entries || []).flatMap(entry => {
+      if (!stillCurrent()) return;
+      const buildPatches = (entries: any[]) => entries.flatMap(entry => {
         const snapshotEntry = snapshotEntriesByUid.get(String(entry?.uid));
         if (!snapshotEntry) return [];
         const currentComment = normalizeCommentText_ACU(entry?.comment);
@@ -641,6 +648,11 @@ async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSn
           comment: buildTakeoverMetaComment_ACU(currentComment, snapshot.selectionSignature, snapshot.createdAt, snapshotEntry),
         }];
       });
+      if (!buildPatches(scannedEntries.get(bookName) || []).length) continue;
+      // 只有确需迁移时才再读，防止覆盖扫描之后用户刚改过的世界书正文或注释。
+      const latest = await getLorebookEntries_ACU(bookName);
+      if (!stillCurrent()) return;
+      const patches = buildPatches(latest);
       if (patches.length > 0) await setLorebookEntries_ACU(bookName, patches);
     } catch (error) {
       logWarn_ACU(`[Agent世界书] 为旧接管条目补写可分享恢复元数据失败：${bookName}`, error);
@@ -648,12 +660,24 @@ async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSn
   }
 }
 
+type SnapshotReadOptions_ACU = {
+  state?: AgentWorldbookStateReadResult_ACU;
+  backfillMissingMeta?: boolean;
+  readContext?: StrictLorebookReadContext_ACU;
+  onStaleBookNames?: (staleBookNames: string[]) => void;
+  assumeOperationLock?: boolean;
+  expectedRevision?: number;
+};
+
 async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
   resolvedBookNames: string[],
   selectionSignature: string,
-  options: { backfillMissingMeta?: boolean; readContext?: StrictLorebookReadContext_ACU; onStaleBookNames?: (staleBookNames: string[]) => void; assumeOperationLock?: boolean } = {},
+  options: SnapshotReadOptions_ACU = {},
 ): Promise<AgentWorldbookControlSnapshot_ACU> {
-  const state = await readAgentWorldbookStateFromWorldbooks_ACU(options.readContext);
+  const expectedRevision = options.expectedRevision ?? getAgentWorldbookSnapshotRevision_ACU();
+  const stillCurrent = () => expectedRevision === getAgentWorldbookSnapshotRevision_ACU()
+    && options.readContext?.isActive?.() !== false && options.readContext?.isAborted?.() !== true;
+  const state = options.state ?? await readAgentWorldbookStateFromWorldbooks_ACU(options.readContext);
   const rawActiveStateSnapshot = state.snapshot.active === true && state.snapshot.selectionSignature === selectionSignature
     ? state.snapshot
     : null;
@@ -664,17 +688,22 @@ async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
   const snapshotBooks: Record<string, AgentWorldbookControlSnapshotEntry_ACU[]> = {};
   const staleBookNames: string[] = [];
   let createdAt = 0;
-  for (const bookName of resolvedBookNames) {
-    let entries: any[];
+  const scannedEntries = new Map<string, any[]>();
+  const scanned = await mapWithBoundedConcurrency_ACU(resolvedBookNames, 4, async bookName => {
     try {
-      entries = await getAgentRuntimeLorebookEntries_ACU(bookName, options.readContext);
+      const entries = await getAgentRuntimeLorebookEntries_ACU(bookName, options.readContext);
+      return { bookName, entries };
     } catch (error) {
-      if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {
-        staleBookNames.push(bookName);
-        continue;
-      }
+      if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') return { bookName, entries: null };
       throw error;
     }
+  });
+  for (const { bookName, entries } of scanned) {
+    if (!entries) {
+      staleBookNames.push(bookName);
+      continue;
+    }
+    scannedEntries.set(bookName, entries);
     const bookSnapshot: AgentWorldbookControlSnapshotEntry_ACU[] = [];
     for (const entry of entries || []) {
       if (!hasValidWorldbookUid_ACU(entry?.uid)) continue;
@@ -726,7 +755,7 @@ async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
         // agent-worldbook-operation-lock 串行就会被锁内接管/恢复的后写覆盖（或反向覆盖它们），
         // 账本与条目状态互相分裂。锁不可重入，因此从锁内入口（takeover / clearFinal /
         // restore）到达此处时必须直接写，由外层入口保证串行。
-        const writeState = () => writeAgentWorldbookStateToWorldbook_ACU({ snapshot: mergedSnapshot });
+        const writeState = async () => stillCurrent() ? writeAgentWorldbookStateToWorldbook_ACU({ snapshot: mergedSnapshot }) : { updated: false };
         const writeResult = options.assumeOperationLock
           ? await writeState()
           : await runExclusiveAgentWorldbookOperation_ACU(writeState);
@@ -740,14 +769,14 @@ async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
       }
     }
     if (options.backfillMissingMeta !== false) {
-      await backfillMissingTakeoverMeta_ACU(mergedSnapshot);
+      await backfillMissingTakeoverMeta_ACU(mergedSnapshot, scannedEntries, stillCurrent);
     }
     return mergedSnapshot;
   }
 
   if (activeStateSnapshot) {
     if (options.backfillMissingMeta !== false) {
-      await backfillMissingTakeoverMeta_ACU(activeStateSnapshot);
+      await backfillMissingTakeoverMeta_ACU(activeStateSnapshot, scannedEntries, stillCurrent);
     }
     return activeStateSnapshot;
   }
@@ -768,8 +797,14 @@ export function isWorldbookTakeoverActive_ACU(): boolean {
   return getPlotAgentWorldbookSnapshot_ACU().active === true;
 }
 
+async function readTakeoverScope_ACU(readContext?: StrictLorebookReadContext_ACU, sharePending = false) {
+  const state = await readAgentWorldbookStateFromWorldbooks_ACU(readContext, { sharePending });
+  const bookNames = normalizeBookNamesForTakeover_ACU(await resolveAgentWorldbookScopeBookNames_ACU(state.control.worldbookScope, readContext));
+  return { state, bookNames };
+}
+
 async function resolveTakeoverBookNames_ACU(readContext?: StrictLorebookReadContext_ACU): Promise<string[]> {
-  return normalizeBookNamesForTakeover_ACU(await resolveAgentWorldbookScopeBookNames_ACU(undefined, readContext));
+  return (await readTakeoverScope_ACU(readContext)).bookNames;
 }
 
 function buildSnapshotEntry_ACU(entry: Record<string, any>): AgentWorldbookControlSnapshotEntry_ACU | null {

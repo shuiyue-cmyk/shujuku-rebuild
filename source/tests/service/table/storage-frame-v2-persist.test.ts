@@ -484,7 +484,7 @@ describe('persistTableMutationLogV2_ACU incremental replacement', () => {
     const preWriteReplays = mocks.loadReplayDetailed.mock.calls
       .filter((call: any[]) => call[0] === mocks.chat && call[2]?.maxMessageIndex === 0);
     expect(preWriteReplays).toHaveLength(1);
-    expect(preWriteReplays[0][2]?.replayEvidence).toBeTruthy();
+    expect(preWriteReplays[0][2]?.appendProbe).toBeTruthy();
     expect(mocks.saveChat).toHaveBeenCalledOnce();
   });
 

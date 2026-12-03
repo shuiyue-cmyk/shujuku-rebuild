@@ -11,7 +11,7 @@ import { normalizeGuideData_ACU, setChatSheetGuideDataForIsolationKey_ACU } from
 import { ensureGlobalInjectionConfigDefaults_ACU } from '../worldbook/injection-engine';
 import type { ManualRefillProgressV2_ACU, TableMutationEventV2_ACU, TableMutationLogEntryV2_ACU, TableMutationSourceV2_ACU, TableStorageFrameV2_ACU, TableCheckpointV2_ACU, TableMutationWriteSetV2_ACU, TableMutationOperationV2_ACU, TableSheetCheckpointV2_ACU, TableV2RecoveryBackup_ACU } from './storage-frame-v2-types';
 import { hasLegacyTopLevelTableData_ACU, hasV2TableHistoryEvidence_ACU, isLegacyV1TagData_ACU, isV2TagData_ACU } from './storage-strategy-resolver';
-import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU } from './storage-frame-v2-replay';
+import { applyTableOperationV2_ACU, buildAppendedOperationsWriteRejectionMessage_ACU, buildCompatReadonlyWriteRejectionMessage_ACU, collectScheduleSummaryFromFramesV2_ACU, hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU, resolveHeaderOnlyTemplateSnapshot_ACU, type TableReplayCompatibilityRepairV2_ACU, type TableAppendReplayProbeV2_ACU } from './storage-frame-v2-replay';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { formatCanonicalRowIssues_ACU, normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { detectPhysicalTableNameCollisions_ACU } from '../../shared/sheet-identity';
@@ -698,9 +698,12 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   candidateChat: any[],
   isolationKey: string,
   targetMessageIndex: number,
+  appendProbe?: TableAppendReplayProbeV2_ACU,
 ): Promise<string | null> {
   let replay;
   try {
+    if (await appendProbe?.verify?.(candidateChat)) return null;
+    appendProbe?.release?.();
     replay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
       maxMessageIndex: targetMessageIndex,
       updateRuntimeState: false,
@@ -2233,6 +2236,7 @@ function validateSheetCheckpointInput_ACU(
 
 async function persistTableMutationLogV2Core_ACU(
   options: PersistTableMutationV2Options_ACU,
+  appendProbe: TableAppendReplayProbeV2_ACU,
 ): Promise<{ saved: boolean; messageIndex?: number; entry?: TableMutationLogEntryV2_ACU; error?: string }> {
   const chat = getChatArray_ACU();
   if (!chat || chat.length === 0) {
@@ -2284,25 +2288,6 @@ async function persistTableMutationLogV2Core_ACU(
   const latestReplayRootIndex = findLatestReplayRootMessageIndex_ACU(chat, isolationKey);
   const writesReplayArtifact = operations.length > 0 || hasMetadataOnlyFillEvent || hasManualRefillProgress || replacement !== null;
   // 阶段 F：单目标 persist 内部两次同 boundary 冷 replay 的去重证据。
-  // provisional convergence 校验（hasExistingCheckpoint 分支）与 append 前的 active
-  // sheet state 校验都用 maxMessageIndex=target.index + updateRuntimeState:false，
-  // boundary 与选项完全一致；两者之间 chat 只读不改（写入全部落在 cloneIsolatedData_ACU
-  // 派生的候选帧与 replacementIsolatedDataByMessageIndex 上），headRevision digest 不变，
-  // 因此第二次可复用第一次结果，省一整轮冷回放。
-  //
-  // 只在两次调用必定同时触发时才创建证据：hasExistingCheckpoint 为真必然
-  // hasCheckpointAnywhere 为真 → shouldCheckpoint 为假 → 必走 shouldAppendLogEntry 分支。
-  // 只有结果会被二次读取时才创建复用证据，避免多做一次全表深拷贝。
-  //
-  // 语义等价性：evidence 仅在无 compatibilityRepairs 且无 requiresCheckpointConvergence 时
-  // 写入，故命中时第二处的 repairs 判定与冷回放同为空集；有 repair 时不写证据、第二处自然冷回放。
-  const bothBoundaryReplaysWillRun = hasExistingCheckpoint
-    && writesReplayArtifact
-    && operations.some(operation => typeof (operation as any)?.sheetKey === 'string'
-      && (operation as any).sheetKey.startsWith('sheet_'));
-  const boundaryReplayEvidence = bothBoundaryReplaysWillRun
-    ? ({} as import('./v2-replay-session').V2ReplayEvidence_ACU)
-    : null;
   // V2 replay 只从最后一个 full checkpoint 开始。向该 checkpoint 之前写入任何
   // operation、填表事件或追平进度都会制造“保存成功但永远无法回放”的伪提交；不能等到
   // terminal progress-only 写入时才暴露问题。
@@ -2358,7 +2343,7 @@ async function persistTableMutationLogV2Core_ACU(
     maxMessageIndex: target.index,
     updateRuntimeState: false,
     yieldBudgetMs: PERSIST_REPLAY_YIELD_BUDGET_MS_ACU,
-    ...(boundaryReplayEvidence ? { replayEvidence: boundaryReplayEvidence } : {}),
+    ...(operations.length > 0 && !replacement ? { appendProbe } : {}),
     performanceRunId: options.performanceRunId,
     performanceParentSpanId: options.performanceParentSpanId,
   });
@@ -2740,6 +2725,7 @@ async function persistTableMutationLogV2Core_ACU(
   replacementIsolatedDataByMessageIndex.set(target.index, isolatedData);
   const persistCandidateChat = buildCandidateChatWithIsolatedDataOverrides_ACU(chat, replacementIsolatedDataByMessageIndex);
   if (temporaryBaselineUpgrade || provisionalConvergenceReplay) {
+    appendProbe.release?.();
     const candidateValidationError = temporaryBaselineUpgrade
       ? await validateTemporaryBaselineUpgradeCandidate_ACU(
         persistCandidateChat,
@@ -2765,12 +2751,14 @@ async function persistTableMutationLogV2Core_ACU(
       persistCandidateChat,
       isolationKey,
       target.index,
+      appendProbe,
     );
     if (candidateValidationError) {
       return { saved: false, error: candidateValidationError };
     }
     options.transactionContext?.assertFresh?.('persistTableMutationLogV2:before_appended_operations_save');
   }
+  appendProbe.release?.();
   {
     const mirrorViolation = assertSummaryVectorMirrorFrameInvariantsV2_ACU(
       persistCandidateChat,
@@ -2873,14 +2861,15 @@ export async function persistTableMutationLogV2_ACU(
     performanceSpan.end({ success: false });
     return result;
   }
+  const appendProbe: TableAppendReplayProbeV2_ACU = {};
   try {
     const hasPerformanceContext = Boolean(options.performanceRunId || options.performanceParentSpanId);
     const coreOptions = hasPerformanceContext
       ? { ...options, performanceParentSpanId: performanceSpan.id }
       : options;
     const result = options.assumeCommitLock
-      ? await persistTableMutationLogV2Core_ACU(coreOptions)
-      : await options.transactionContext.runCommit(() => persistTableMutationLogV2Core_ACU(coreOptions), options.revisionWriteSet);
+      ? await persistTableMutationLogV2Core_ACU(coreOptions, appendProbe)
+      : await options.transactionContext.runCommit(() => persistTableMutationLogV2Core_ACU(coreOptions, appendProbe), options.revisionWriteSet);
     performanceSpan.end({ success: result.saved });
     if (result.saved && result.entry) {
       scheduleSummaryVectorMirrorFlushAfterPersist_ACU({
@@ -2893,6 +2882,8 @@ export async function persistTableMutationLogV2_ACU(
   } catch (error) {
     performanceSpan.end({ success: false });
     throw error;
+  } finally {
+    appendProbe.release?.();
   }
 }
 

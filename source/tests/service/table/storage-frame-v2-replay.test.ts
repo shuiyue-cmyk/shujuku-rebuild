@@ -19,6 +19,7 @@ vi.mock('../../../src/shared/ui-surface-registry', () => ({
   showUiSurfaceToast_ACU: (...args: any[]) => mockUiToast(...args),
 }));
 
+import type { TableAppendReplayProbeV2_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { applyTableOperationV2_ACU, applyTablePatchV2_ACU, collectScheduleSummaryFromFramesV2_ACU, createCompatTransitionCheckpointFromTolerantReplay_ACU, deriveSheetLifecycleFromFramesV2_ACU, flushPendingCompatTransitionFixations_ACU, loadTableStateFromFramesV2_ACU, loadTableStateFromFramesV2Detailed_ACU, loadTableStatesAtBoundariesFromFramesV2Detailed_ACU, V2ReplayAbortedError_ACU } from '../../../src/service/table/storage-frame-v2-replay';
 import { buildSheetSchemaMigrationOperation_ACU, buildSheetSchemaMigrationOperationV2_ACU } from '../../../src/service/table/table-schema-migration';
 import { applySqlEditsToTableDataSnapshot_ACU } from '../../../src/service/table/sql-table-service';
@@ -91,6 +92,133 @@ function makeDslCheckpointData() {
 describe('loadTableStateFromFramesV2_ACU', () => {
   beforeEach(() => {
     mockLogWarn.mockClear();
+  });
+
+  it('规范 checkpoint 跳过升级审计，历史跨池行号冲突仍走修复', async () => {
+    const audit = vi.spyOn(await import('../../../src/service/table/table-data-upgrade-audit'), 'auditTableDataForUpgrade_ACU');
+    const data = makeCheckpointData();
+    const chat = [{ is_user: false, TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: {
+      version: 2, logEntries: [], checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data },
+    } } } }];
+    try {
+      await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
+      expect(audit).not.toHaveBeenCalled();
+      data.sheet_0.seedRows = [['1', '旧种子行']];
+      const recovered = await loadTableStateFromFramesV2Detailed_ACU(chat, '', { updateRuntimeState: false });
+      expect(audit).toHaveBeenCalledOnce();
+      const [seed] = recovered!.data.sheet_0.seedRows!;
+      expect(seed[0]).not.toBe('1');
+      expect(seed[1]).toBe('旧种子行');
+      expect(data.sheet_0.seedRows[0][0]).toBe('1');
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
+  describe('追加后的增量验证', () => {
+    const strict = { updateRuntimeState: false, compatibilityMode: 'disabled' } as const;
+    const frame = (logs: any[], checkpoint?: any) => ({
+      is_user: false,
+      TavernDB_ACU_IsolatedData: { '': { _acu_storage_version: 2, storageFrame: {
+        version: 2, logEntries: logs, ...(checkpoint ? { checkpoint } : {}),
+      } } },
+    });
+    const storageFrame = (message: ReturnType<typeof frame>) => message.TavernDB_ACU_IsolatedData[''].storageFrame;
+    const log = (messageIndex: number, seq: number, statement: string) => ({
+      entryId: `floor-${messageIndex}-${seq}`, seq, targetMessageIndex: messageIndex, createdAt: seq,
+      operations: [{ kind: 'sql_batch', statements: [statement] }],
+    });
+    const root = () => frame([], { kind: 'full', reason: 'init', createdAt: 1, data: makeCheckpointData() });
+
+    it('120 层历史只执行一次，追加与后缀复用已经加载的 SQLite 会话', async () => {
+      const prefix = [root(), ...Array.from({ length: 120 }, (_, index) =>
+        frame([log(index + 1, 1, `UPDATE inventory SET name = '第 ${index + 1} 层' WHERE row_id = 1`)]))];
+      const probe: TableAppendReplayProbeV2_ACU = {};
+      const capture = await loadTableStateFromFramesV2Detailed_ACU(prefix, '', { ...strict, maxMessageIndex: 120, appendProbe: probe });
+      const candidate = JSON.parse(JSON.stringify(prefix));
+      storageFrame(candidate[120]).logEntries.push(log(120, 2, "INSERT INTO inventory VALUES (2, '新行')"));
+      candidate.push(frame([log(121, 1, "UPDATE inventory SET name = '后缀' WHERE row_id = 2")]));
+
+      try {
+        expect(capture?.metrics?.sqlOperationCount).toBe(120);
+        expect(capture?.data.sheet_0.content[1][1]).toBe('第 120 层');
+        expect(probe.verify).toBeDefined();
+        await expect(probe.verify?.(candidate)).resolves.toBe(true);
+        expect(capture?.metrics).toMatchObject({ sqlOperationCount: 122, sqliteHydrateCount: 1 });
+        expect(capture?.data.sheet_0.content).toHaveLength(2);
+        const cold = await loadTableStateFromFramesV2Detailed_ACU(candidate, '', strict);
+        expect(cold?.data.sheet_0.content).toEqual([['row_id', 'name'], ['1', '第 120 层'], ['2', '后缀']]);
+      } finally {
+        probe.release?.();
+      }
+    });
+
+    it('新增表的时间锚点在追加语句之前生效', async () => {
+      const prefix = [root(), frame([])];
+      const probe: TableAppendReplayProbeV2_ACU = {};
+      const candidate = JSON.parse(JSON.stringify(prefix));
+      const target = storageFrame(candidate[1]) as any;
+      target.perSheetCheckpoints = { sheet_new: {
+        kind: 'sheet_full', sheetKey: 'sheet_new', createdAt: 1, reason: 'schema_change',
+        data: { uid: 'new_table', name: 'new_table', content: [['row_id', 'name']],
+          sourceData: { ddl: 'CREATE TABLE new_table (row_id INTEGER PRIMARY KEY, name TEXT);' }, updateConfig: {}, exportConfig: {}, orderNo: 1 },
+        timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 1, afterSeq: 0 },
+      } };
+      target.logEntries.push(log(1, 1, "INSERT INTO new_table VALUES (1, '新表')"));
+      await loadTableStateFromFramesV2Detailed_ACU(prefix, '', { ...strict, maxMessageIndex: 1, appendProbe: probe });
+      try {
+        await expect(probe.verify?.(candidate)).resolves.toBe(true);
+        const cold = await loadTableStateFromFramesV2Detailed_ACU(candidate, '', strict);
+        expect(cold?.data.sheet_new.content).toEqual([['row_id', 'name'], ['1', '新表']]);
+      } finally {
+        probe.release?.();
+      }
+    });
+
+    it('新旧锚点同时到期时，回退到按表键排序的完整校验', async () => {
+      const prefix = [root(), frame([])];
+      const shard = (key: string) => ({
+        kind: 'sheet_full', sheetKey: key, createdAt: 1, reason: 'schema_change',
+        data: { ...makeCheckpointData().sheet_0, name: '共享表', content: [['row_id', 'name']] },
+        timeline: { kind: 'sheet_introduction', activateAtMessageIndex: 1, afterSeq: 0 },
+      });
+      (storageFrame(prefix[1]) as any).perSheetCheckpoints = { sheet_z: shard('sheet_z') };
+      const candidate = JSON.parse(JSON.stringify(prefix));
+      const target = storageFrame(candidate[1]) as any;
+      target.perSheetCheckpoints.sheet_a = shard('sheet_a');
+      target.logEntries.push(log(1, 1, "UPDATE inventory SET name = '新正文' WHERE row_id = 1"));
+
+      const probe: TableAppendReplayProbeV2_ACU = {};
+      await loadTableStateFromFramesV2Detailed_ACU(prefix, '', { ...strict, maxMessageIndex: 1, appendProbe: probe });
+      try {
+        expect(probe.verify).toBeDefined();
+        await expect(probe.verify?.(candidate)).resolves.toBe(false);
+      } finally {
+        probe.release?.();
+      }
+    });
+
+    it('前缀变动时回退完整回放，后缀约束失败时拒绝落盘', async () => {
+      const prefix = [root(), frame([])];
+      const capture = () => {
+        const probe: TableAppendReplayProbeV2_ACU = {};
+        return loadTableStateFromFramesV2Detailed_ACU(prefix, '', { ...strict, maxMessageIndex: 1, appendProbe: probe })
+          .then(() => probe);
+      };
+      const candidate = JSON.parse(JSON.stringify(prefix));
+      storageFrame(candidate[1]).logEntries.push(log(1, 1, "INSERT INTO inventory VALUES (2, '新行')"));
+      candidate.push(frame([log(2, 1, "INSERT INTO inventory VALUES (2, '冲突行')")]));
+      const first = await capture();
+      const changed = JSON.parse(JSON.stringify(candidate));
+      storageFrame(changed[0]).checkpoint.data.sheet_0.content[1][1] = '已改过的前缀';
+      await expect(first.verify?.(changed)).resolves.toBe(false);
+      expect(first.release).toBeUndefined();
+
+      const second = await capture();
+      await expect(second.verify?.(candidate)).rejects.toThrow('UNIQUE constraint failed');
+      expect(second.release).toBeUndefined();
+      await expect(loadTableStateFromFramesV2Detailed_ACU(candidate, '', strict)).rejects.toThrow('UNIQUE constraint failed');
+    });
   });
 
   it('只读刷新复用相同快照，原位修改或删除旧历史会重新验证', async () => {

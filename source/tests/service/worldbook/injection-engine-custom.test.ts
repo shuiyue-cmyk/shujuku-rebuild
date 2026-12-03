@@ -755,6 +755,26 @@ describe('交火纪要索引正文独占', () => {
     expect(readIndex(entries).content).not.toBe('交火筛选正文');
   });
 
+  it('八个作用域挤出旧记录后，从当前纪要安全重建索引', async () => {
+    useCrossfire();
+    const entries = memoryBook();
+    await updateCustomTableExports_ACU(summaryData());
+    const oldIndex = readIndex(entries);
+    oldIndex.content = '来自已删纪要的交火正文';
+    for (let index = 2; index <= 9; index += 1) {
+      mockRuntimeScope.chatKey = `chat-${index}`;
+      await updateCustomTableExports_ACU(summaryData());
+    }
+    mockRuntimeScope.chatKey = 'chat-1';
+    await expect(restoreFullSummaryIndexContent_ACU()).resolves.toBe(false);
+    const reduced = summaryData();
+    reduced.sheet_chronicle.content.pop();
+    await updateCustomTableExports_ACU(reduced);
+    expect(readIndex(entries).uid).not.toBe(oldIndex.uid);
+    expect(readIndex(entries).content).toContain('纪要A');
+    expect(readIndex(entries).content).not.toContain('纪要B');
+  });
+
   it('交火未接管时回填最近一次导出的完整正文：新增纪要不再停在建条目时的旧内容（issue #3）', async () => {
     useCrossfire();
     const entries = memoryBook();

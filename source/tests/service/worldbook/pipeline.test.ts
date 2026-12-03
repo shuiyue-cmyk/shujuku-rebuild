@@ -1459,11 +1459,30 @@ describe('updateReadableLorebookEntry_ACU', () => {
 
     await updateReadableLorebookEntry_ACU(true, true, 'target-book');
 
-    expect(mockUpdateImportantPersonsRelatedEntries).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockUpdateSummaryTableEntries).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockUpdateOutlineTableEntry).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
+    const batch = expect.objectContaining({ read: expect.any(Function), commit: expect.any(Function) });
+    expect(mockUpdateImportantPersonsRelatedEntries).toHaveBeenCalledWith(expect.any(Object), true, 'target-book', batch);
+    expect(mockUpdateSummaryTableEntries).toHaveBeenCalledWith(expect.any(Object), true, 'target-book', batch);
+    expect(mockUpdateOutlineTableEntry).toHaveBeenCalledWith(expect.any(Object), true, 'target-book', batch);
+    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(expect.any(Object), true, 'target-book', batch);
     expect(mockGwGetLorebookEntries).toHaveBeenCalledWith('target-book');
+  });
+
+  it('人物、总结与大纲共用一次读取，并与可读条目一起建档', async () => {
+    mockCurrentJsonTableData.value = { sheet_0: { name: '公开表', content: [['row_id', '名称'], ['1', '值']] } };
+    const stageEntry = (comment: string) => async (_table: unknown, _isImport: boolean, _name: string, batch: any) => {
+      await batch.read();
+      batch.create([{ comment, content: comment, type: 'constant', order: 1 }]);
+    };
+    (mockUpdateImportantPersonsRelatedEntries as any).mockImplementationOnce(stageEntry('人物'));
+    (mockUpdateSummaryTableEntries as any).mockImplementationOnce(stageEntry('总结'));
+    (mockUpdateOutlineTableEntry as any).mockImplementationOnce(stageEntry('大纲'));
+
+    await updateReadableLorebookEntry_ACU(true, false);
+
+    expect(mockGwGetLorebookEntries).toHaveBeenCalledTimes(2);
+    expect(mockGwCreateLorebookEntries).toHaveBeenCalledOnce();
+    const plan = (mockGwCreateLorebookEntries.mock.calls[0] as any[])[1];
+    expect(plan.map((entry: any) => entry.comment)).toEqual(expect.arrayContaining(['人物', '总结', '大纲', 'TavernDB-ACU-ReadableDataTable']));
   });
 
   it('总结表仅有隐藏列数据时删除 MemoryStart/MemoryEnd，而不创建空壳记忆条目', async () => {
@@ -1526,7 +1545,7 @@ describe('updateReadableLorebookEntry_ACU', () => {
     await updateReadableLorebookEntry_ACU(true, false);
 
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [201, 202, 203]);
-    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(null, false, 'test-lorebook');
+    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(null, false, 'test-lorebook', expect.any(Object));
   });
 });
 
@@ -2020,7 +2039,7 @@ describe('块 6 复审：世界书派生刷新期间切换聊天', () => {
 
     await updateReadableLorebookEntry_ACU(true, false, null, data);
 
-    expect(mockUpdateImportantPersonsRelatedEntries).toHaveBeenCalledWith(expect.any(Object), false, '旧角色的书');
+    expect(mockUpdateImportantPersonsRelatedEntries).toHaveBeenCalledWith(expect.any(Object), false, '旧角色的书', expect.any(Object));
     expect(mockUpdateSummaryTableEntries).not.toHaveBeenCalled();
     expect(mockUpdateOutlineTableEntry).not.toHaveBeenCalled();
     expect(mockUpdateCustomTableExports).not.toHaveBeenCalled();

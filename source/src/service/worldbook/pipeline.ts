@@ -29,6 +29,8 @@ import {
   resolveLorebookNameFromList_ACU,
   getActiveWorldbookNamesForFill_ACU
 } from '../../data/gateways/worldbook-gateway';
+import { mapWithBoundedConcurrency_ACU } from '../../shared/bounded-concurrency';
+import { runLorebookEntryBatch_ACU } from './lorebook-entry-batch';
 import { runInWorkerIfNeeded, shouldUseWorkerForWorldbook } from '../workers/worker-pool';
 import {
   hasUsableWorldbookSkillMeta_ACU
@@ -236,351 +238,348 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
     // 注入目标只解析一次并透传给所有子步骤，避免切聊天后各步骤各自解析到新角色的书。
     // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
-    if (!chatStillCurrent('解析注入目标')) return;
+    if (!chatStillCurrent('解析注入目标') || !primaryLorebookName) return;
+    await runLorebookEntryBatch_ACU(primaryLorebookName, () => chatStillCurrent('提交世界书条目'), async batch => {
+      // 各阶段依照同一份条目投影分配顺序，写盘时统一提交。
+      await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, primaryLorebookName, batch);
+      if (!chatStillCurrent('人物条目')) return;
+      await updateSummaryTableEntries_ACU(summaryTable, isImport, primaryLorebookName, batch);
+      if (!chatStillCurrent('总结条目')) return;
+      await updateOutlineTableEntry_ACU(outlineTable, isImport, primaryLorebookName, batch);
+      if (!chatStillCurrent('大纲条目')) return;
 
-    // Call all the individual entry updaters
-    await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, primaryLorebookName);
-    if (!chatStillCurrent('人物条目')) return;
-    await updateSummaryTableEntries_ACU(summaryTable, isImport, primaryLorebookName);
-    if (!chatStillCurrent('总结条目')) return;
-    await updateOutlineTableEntry_ACU(outlineTable, isImport, primaryLorebookName);
-    if (!chatStillCurrent('大纲条目')) return;
+      // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
+      // 不能再依赖 readableText 判空。
+      // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
+      // 导致本应创建的拆分世界书条目被整体跳过。
+      if (hasNonEmptyCellData_ACU) {
+          await updateCustomTableExports_ACU(mergedData, isImport, primaryLorebookName, batch);
+      } else {
+          await updateCustomTableExports_ACU(null, isImport, primaryLorebookName, batch); // 仅清理旧自定义导出条目，不创建新条目
+      }
+      if (!chatStillCurrent('自定义导出')) return;
 
-    // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
-    // 不能再依赖 readableText 判空。
-    // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
-    // 导致本应创建的拆分世界书条目被整体跳过。
-    if (hasNonEmptyCellData_ACU) {
-        await updateCustomTableExports_ACU(mergedData, isImport, primaryLorebookName);
-    } else {
-        await updateCustomTableExports_ACU(null, isImport, primaryLorebookName); // 仅清理旧自定义导出条目，不创建新条目
-    }
-    if (!chatStillCurrent('自定义导出')) return;
-
-    if (primaryLorebookName) {
-        try {
-            const IMPORT_PREFIX = getImportBatchPrefix_ACU();
-            // [修改] 加入隔离标识前缀
-            const isoPrefix = getIsolationPrefix_ACU();
-            const baseReadableComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ReadableDataTable` : 'TavernDB-ACU-ReadableDataTable';
-            const READABLE_LOREBOOK_COMMENT = isoPrefix + baseReadableComment;
-            // [修复] 外部导入的包裹条目必须带外部导入前缀，避免被 deleteAllGeneratedEntries_ACU 当作“本体注入条目”清理
-            const WRAPPER_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperStart` : 'TavernDB-ACU-WrapperStart');
-            const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
+      if (primaryLorebookName) {
+          try {
+              const IMPORT_PREFIX = getImportBatchPrefix_ACU();
+              // [修改] 加入隔离标识前缀
+              const isoPrefix = getIsolationPrefix_ACU();
+              const baseReadableComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ReadableDataTable` : 'TavernDB-ACU-ReadableDataTable';
+              const READABLE_LOREBOOK_COMMENT = isoPrefix + baseReadableComment;
+              // [修复] 外部导入的包裹条目必须带外部导入前缀，避免被 deleteAllGeneratedEntries_ACU 当作“本体注入条目”清理
+              const WRAPPER_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperStart` : 'TavernDB-ACU-WrapperStart');
+              const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
             
-            const entries = await gwGetLorebookEntries_ACU(primaryLorebookName);
-            const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
-            const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
-            const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-            const readableEntries = new Set([db2Entry, wrapperStartEntry, wrapperEndEntry]);
-            const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
-            const globalCfgRaw =
-                mergedData?.mate?.globalInjectionConfig
-                ?? currentJsonTableData_ACU?.mate?.globalInjectionConfig
-                ?? templateObjForGlobalCfg?.mate?.globalInjectionConfig;
-            const globalCfgFromData = ensureGlobalInjectionConfigDefaults_ACU(globalCfgRaw);
-            const globalDefaults = buildDefaultGlobalInjectionConfig_ACU();
-            const globalFixedEntryPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.readableEntryPlacement, globalDefaults.readableEntryPlacement);
-            const globalFixedIndexPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.wrapperPlacement, globalDefaults.wrapperPlacement);
-            const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
-            const summaryFixedEntryPlacement = normalizePlacementConfig_ACU(
-                summaryCfg.fixedEntryPlacement,
-                getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry
-            );
-            const summaryFixedIndexPlacement = normalizePlacementConfig_ACU(
-                summaryCfg.fixedIndexPlacement,
-                getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').index
-            );
+              const entries = await batch.read();
+              const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
+              const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
+              const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
+              const readableEntries = new Set([db2Entry, wrapperStartEntry, wrapperEndEntry]);
+              const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
+              const globalCfgRaw =
+                  mergedData?.mate?.globalInjectionConfig
+                  ?? currentJsonTableData_ACU?.mate?.globalInjectionConfig
+                  ?? templateObjForGlobalCfg?.mate?.globalInjectionConfig;
+              const globalCfgFromData = ensureGlobalInjectionConfigDefaults_ACU(globalCfgRaw);
+              const globalDefaults = buildDefaultGlobalInjectionConfig_ACU();
+              const globalFixedEntryPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.readableEntryPlacement, globalDefaults.readableEntryPlacement);
+              const globalFixedIndexPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.wrapperPlacement, globalDefaults.wrapperPlacement);
+              const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
+              const summaryFixedEntryPlacement = normalizePlacementConfig_ACU(
+                  summaryCfg.fixedEntryPlacement,
+                  getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry
+              );
+              const summaryFixedIndexPlacement = normalizePlacementConfig_ACU(
+                  summaryCfg.fixedIndexPlacement,
+                  getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').index
+              );
 
-            // [修复] 自定义导出条目与全局条目必须共用同一套“数据库是否为空”判定。
-            // 否则会出现：全局条目已正确判空不注入，但自定义导出条目因为更早执行而提前被创建。
-            if (isDatabaseEmpty) {
-                // 数据库为空：不应在世界书中固定注入任何包裹条目，顺便清理旧条目避免残留
-                const toDelete = [];
-                if (db2Entry) toDelete.push(db2Entry.uid);
+              // [修复] 自定义导出条目与全局条目必须共用同一套“数据库是否为空”判定。
+              // 否则会出现：全局条目已正确判空不注入，但自定义导出条目因为更早执行而提前被创建。
+              if (isDatabaseEmpty) {
+                  // 数据库为空：不应在世界书中固定注入任何包裹条目，顺便清理旧条目避免残留
+                  const toDelete = [];
+                  if (db2Entry) toDelete.push(db2Entry.uid);
 
-                const wrapperStartOld = entries.find(e => e.comment === WRAPPER_START_COMMENT);
-                const wrapperEndOld = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-                const memoryStartOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart')));
-                const memoryEndOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd')));
-                if (wrapperStartOld) toDelete.push(wrapperStartOld.uid);
-                if (wrapperEndOld) toDelete.push(wrapperEndOld.uid);
-                if (memoryStartOld) toDelete.push(memoryStartOld.uid);
-                if (memoryEndOld) toDelete.push(memoryEndOld.uid);
+                  const wrapperStartOld = entries.find(e => e.comment === WRAPPER_START_COMMENT);
+                  const wrapperEndOld = entries.find(e => e.comment === WRAPPER_END_COMMENT);
+                  const memoryStartOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart')));
+                  const memoryEndOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd')));
+                  if (wrapperStartOld) toDelete.push(wrapperStartOld.uid);
+                  if (wrapperEndOld) toDelete.push(wrapperEndOld.uid);
+                  if (memoryStartOld) toDelete.push(memoryStartOld.uid);
+                  if (memoryEndOld) toDelete.push(memoryEndOld.uid);
 
-                if (toDelete.length > 0) {
-                    await gwDeleteLorebookEntries_ACU(primaryLorebookName, toDelete);
-                    logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
-                }
-                return; // 数据库为空时，不再继续创建或更新
-            }
+                  batch.delete(toDelete);
+                  await batch.commit();
+                  return; // 数据库为空时，不再继续创建或更新
+              }
 
-            // [修复2026-03-29] 全局条目顺序修正：使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
-            // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
-            // 即使默认 order 值被占用，也能保证三个条目的 order 是连续的
-            const usedOrders = buildUsedOrderSet_ACU(entries.filter(entry => !readableEntries.has(entry)));
-            const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
-            const wrapperStartOrder = globalWrapperBlockBase;
-            const globalContentOrder = globalWrapperBlockBase + 1;
-            const wrapperEndOrder = globalWrapperBlockBase + 2;
+              // [修复2026-03-29] 全局条目顺序修正：使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
+              // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
+              // 即使默认 order 值被占用，也能保证三个条目的 order 是连续的
+              const usedOrders = buildUsedOrderSet_ACU(entries.filter(entry => !readableEntries.has(entry)));
+              const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
+              const wrapperStartOrder = globalWrapperBlockBase;
+              const globalContentOrder = globalWrapperBlockBase + 1;
+              const wrapperEndOrder = globalWrapperBlockBase + 2;
+
+              const updates: Array<Record<string, any>> = [];
+              const creates: Array<Record<string, any>> = [];
+              const deletes: Array<string | number> = [];
+              if (db2Entry) {
+                  const newContent = readableText;
+                  const needsUpdate =
+                      (db2Entry.content !== newContent) ||
+                      (db2Entry.type !== 'constant') ||
+                      (db2Entry.enabled !== true) ||
+                      (db2Entry.prevent_recursion !== true) ||
+                      (getEntryOrderNumber_ACU(db2Entry) !== globalContentOrder) ||
+                      !isEntryPlacementMatched_ACU(db2Entry, globalFixedIndexPlacement);
+                  if (needsUpdate) {
+                      const updatedDb2Entry = applyPlacementToEntry_ACU({
+                          uid: db2Entry.uid,
+                          content: newContent,
+                          enabled: true,
+                          type: 'constant',
+                          order: globalContentOrder,
+                          prevent_recursion: true,
+                      }, globalFixedIndexPlacement);
+                      updates.push(updatedDb2Entry);
+
+                  } else {
+                      logDebug_ACU('Global readable lorebook entry is already up-to-date.');
+                  }
+              } else if (createIfNeeded) {
+                  const newDb2Entry = applyPlacementToEntry_ACU({
+                      comment: READABLE_LOREBOOK_COMMENT,
+                      content: readableText,
+                      keys: ['TavernDB-ACU-ReadableDataTable-Key'],
+                      enabled: true,
+                      type: 'constant',
+                      order: globalContentOrder,
+                      prevent_recursion: true,
+                  }, globalFixedIndexPlacement);
+                  creates.push(newDb2Entry);
+
+              }
+
+              // [新增] 创建 WrapperStart 条目
+              const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
+              if (!wrapperStartEntry) {
+                  creates.push(applyPlacementToEntry_ACU({
+                      comment: WRAPPER_START_COMMENT,
+                      content: wrapperStartContent,
+                      keys: ['TavernDB-ACU-WrapperStart-Key'],
+                      enabled: true,
+                      type: 'constant',
+                      order: wrapperStartOrder,
+                      prevent_recursion: true,
+                  }, globalFixedIndexPlacement));
+
+              } else {
+                  const wrapperStartNeedsUpdate =
+                      wrapperStartEntry.content !== wrapperStartContent ||
+                      wrapperStartEntry.enabled !== true ||
+                      wrapperStartEntry.type !== 'constant' ||
+                      wrapperStartEntry.prevent_recursion !== true ||
+                      getEntryOrderNumber_ACU(wrapperStartEntry) !== wrapperStartOrder ||
+                      !isEntryPlacementMatched_ACU(wrapperStartEntry, globalFixedIndexPlacement);
+                  if (wrapperStartNeedsUpdate) {
+                      updates.push(
+                          applyPlacementToEntry_ACU({
+                              uid: wrapperStartEntry.uid,
+                              content: wrapperStartContent,
+                              enabled: true,
+                              type: 'constant',
+                              order: wrapperStartOrder,
+                              prevent_recursion: true,
+                          }, globalFixedIndexPlacement)
+                      );
+                  }
+              }
+
+              // [新增] 创建或更新 MemoryStart 条目（整合总结表表头）
+              const MEMORY_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart');
+              const MEMORY_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd');
+              const memoryStartEntry = entries.find(e => e.comment === MEMORY_START_COMMENT);
+              const memoryEndEntry = entries.find(e => e.comment === MEMORY_END_COMMENT);
+
+              // 对外世界书只由可见列驱动；隐藏历史数据不能制造空壳记忆条目。
+              const hasSummaryData = hasNonEmptyVisibleCell_ACU(summaryTable);
             
-            const updates: Array<Record<string, any>> = [];
-            const creates: Array<Record<string, any>> = [];
-            const deletes: Array<string | number> = [];
-            if (db2Entry) {
-                const newContent = readableText;
-                const needsUpdate =
-                    (db2Entry.content !== newContent) ||
-                    (db2Entry.type !== 'constant') ||
-                    (db2Entry.enabled !== true) ||
-                    (db2Entry.prevent_recursion !== true) ||
-                    (getEntryOrderNumber_ACU(db2Entry) !== globalContentOrder) ||
-                    !isEntryPlacementMatched_ACU(db2Entry, globalFixedIndexPlacement);
-                if (needsUpdate) {
-                    const updatedDb2Entry = applyPlacementToEntry_ACU({
-                        uid: db2Entry.uid,
-                        content: newContent,
-                        enabled: true,
-                        type: 'constant',
-                        order: globalContentOrder,
-                        prevent_recursion: true,
-                    }, globalFixedIndexPlacement);
-                    updates.push(updatedDb2Entry);
-
-                } else {
-                    logDebug_ACU('Global readable lorebook entry is already up-to-date.');
-                }
-            } else if (createIfNeeded) {
-                const newDb2Entry = applyPlacementToEntry_ACU({
-                    comment: READABLE_LOREBOOK_COMMENT,
-                    content: readableText,
-                    keys: ['TavernDB-ACU-ReadableDataTable-Key'],
-                    enabled: true,
-                    type: 'constant',
-                    order: globalContentOrder,
-                    prevent_recursion: true,
-                }, globalFixedIndexPlacement);
-                creates.push(newDb2Entry);
-
-            }
-
-            // [新增] 创建 WrapperStart 条目
-            const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
-            if (!wrapperStartEntry) {
-                creates.push(applyPlacementToEntry_ACU({
-                    comment: WRAPPER_START_COMMENT,
-                    content: wrapperStartContent,
-                    keys: ['TavernDB-ACU-WrapperStart-Key'],
-                    enabled: true,
-                    type: 'constant',
-                    order: wrapperStartOrder,
-                    prevent_recursion: true,
-                }, globalFixedIndexPlacement));
-
-            } else {
-                const wrapperStartNeedsUpdate =
-                    wrapperStartEntry.content !== wrapperStartContent ||
-                    wrapperStartEntry.enabled !== true ||
-                    wrapperStartEntry.type !== 'constant' ||
-                    wrapperStartEntry.prevent_recursion !== true ||
-                    getEntryOrderNumber_ACU(wrapperStartEntry) !== wrapperStartOrder ||
-                    !isEntryPlacementMatched_ACU(wrapperStartEntry, globalFixedIndexPlacement);
-                if (wrapperStartNeedsUpdate) {
-                    updates.push(
-                        applyPlacementToEntry_ACU({
-                            uid: wrapperStartEntry.uid,
-                            content: wrapperStartContent,
-                            enabled: true,
-                            type: 'constant',
-                            order: wrapperStartOrder,
-                            prevent_recursion: true,
-                        }, globalFixedIndexPlacement)
-                    );
-                }
-            }
-
-            // [新增] 创建或更新 MemoryStart 条目（整合总结表表头）
-            const MEMORY_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart');
-            const MEMORY_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd');
-            const memoryStartEntry = entries.find(e => e.comment === MEMORY_START_COMMENT);
-            const memoryEndEntry = entries.find(e => e.comment === MEMORY_END_COMMENT);
-
-            // 对外世界书只由可见列驱动；隐藏历史数据不能制造空壳记忆条目。
-            const hasSummaryData = hasNonEmptyVisibleCell_ACU(summaryTable);
-            
-            if (!hasSummaryData) {
-                // [修复] 没有总结表数据时，删除已存在的 MemoryStart/MemoryEnd 条目
-                const memoryEntriesToDelete = [];
-                if (memoryStartEntry) memoryEntriesToDelete.push(memoryStartEntry.uid);
-                if (memoryEndEntry) memoryEntriesToDelete.push(memoryEndEntry.uid);
+              if (!hasSummaryData) {
+                  // [修复] 没有总结表数据时，删除已存在的 MemoryStart/MemoryEnd 条目
+                  const memoryEntriesToDelete = [];
+                  if (memoryStartEntry) memoryEntriesToDelete.push(memoryStartEntry.uid);
+                  if (memoryEndEntry) memoryEntriesToDelete.push(memoryEndEntry.uid);
                 
-                if (memoryEntriesToDelete.length > 0) {
-                    deletes.push(...memoryEntriesToDelete);
-                    logDebug_ACU(`Deleted ${memoryEntriesToDelete.length} MemoryStart/MemoryEnd entries because summary table is empty.`);
-                }
-            } else {
-                // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
-                // 准备总结表表头内容
-                let summaryHeaderContent = '';
-                const summaryHeaders = getSheetColumnProjection_ACU(summaryTable).visibleColumns
-                    .filter(column => column.sourceIndex > 0)
-                    .map(column => column.header);
-                if (summaryHeaders.length > 0) {
-                    summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;
-                }
+                  if (memoryEntriesToDelete.length > 0) {
+                      deletes.push(...memoryEntriesToDelete);
+                      logDebug_ACU(`Deleted ${memoryEntriesToDelete.length} MemoryStart/MemoryEnd entries because summary table is empty.`);
+                  }
+              } else {
+                  // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
+                  // 准备总结表表头内容
+                  let summaryHeaderContent = '';
+                  const summaryHeaders = getSheetColumnProjection_ACU(summaryTable).visibleColumns
+                      .filter(column => column.sourceIndex > 0)
+                      .map(column => column.header);
+                  if (summaryHeaders.length > 0) {
+                      summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;
+                  }
                 
-                // 构建 MemoryStart 条目内容
-                let memoryStartContent = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：\n\n';
-                if (summaryHeaderContent) {
-                    memoryStartContent += summaryHeaderContent + '\n\n';
-                }
+                  // 构建 MemoryStart 条目内容
+                  let memoryStartContent = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：\n\n';
+                  if (summaryHeaderContent) {
+                      memoryStartContent += summaryHeaderContent + '\n\n';
+                  }
 
-                // =========================
-                // [总结表] 3-depth 成组对齐：
-                // - MemoryStart / 总结行条目 / MemoryEnd 只占用连续 3 个 order(深度)
-                // - 这 3 个深度不能与任何已有条目重合，且必须紧挨在一起
-                // =========================
-                const baseSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
-                const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
-                const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
-                const SMALL_SUMMARY_PREFIX2 = isoPrefix + baseSmallSummaryPrefix2;
-                const summaryEntries = entries.filter(entry => {
-                    const comment = entry?.comment || '';
-                    return comment.startsWith(SUMMARY_ENTRY_PREFIX2) || comment.startsWith(SMALL_SUMMARY_PREFIX2);
-                });
-                const memoryEntries = new Set([...summaryEntries, memoryStartEntry, memoryEndEntry]);
-                const summaryUsedOrders = buildUsedOrderSet_ACU(entries.filter(entry =>
-                    !readableEntries.has(entry) && !memoryEntries.has(entry)));
-                summaryUsedOrders.add(wrapperStartOrder);
-                summaryUsedOrders.add(globalContentOrder);
-                summaryUsedOrders.add(wrapperEndOrder);
-                const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(summaryUsedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
-                const memoryStartOrder = summaryOrderBlockBase;
-                const summaryDataOrder = summaryOrderBlockBase + 1;
-                const memoryEndOrder = summaryOrderBlockBase + 2;
+                  // =========================
+                  // [总结表] 3-depth 成组对齐：
+                  // - MemoryStart / 总结行条目 / MemoryEnd 只占用连续 3 个 order(深度)
+                  // - 这 3 个深度不能与任何已有条目重合，且必须紧挨在一起
+                  // =========================
+                  const baseSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
+                  const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
+                  const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
+                  const SMALL_SUMMARY_PREFIX2 = isoPrefix + baseSmallSummaryPrefix2;
+                  const summaryEntries = entries.filter(entry => {
+                      const comment = entry?.comment || '';
+                      return comment.startsWith(SUMMARY_ENTRY_PREFIX2) || comment.startsWith(SMALL_SUMMARY_PREFIX2);
+                  });
+                  const memoryEntries = new Set([...summaryEntries, memoryStartEntry, memoryEndEntry]);
+                  const summaryUsedOrders = buildUsedOrderSet_ACU(entries.filter(entry =>
+                      !readableEntries.has(entry) && !memoryEntries.has(entry)));
+                  summaryUsedOrders.add(wrapperStartOrder);
+                  summaryUsedOrders.add(globalContentOrder);
+                  summaryUsedOrders.add(wrapperEndOrder);
+                  const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(summaryUsedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
+                  const memoryStartOrder = summaryOrderBlockBase;
+                  const summaryDataOrder = summaryOrderBlockBase + 1;
+                  const memoryEndOrder = summaryOrderBlockBase + 2;
 
-                const summaryEntriesToReorder = summaryEntries.filter(entry =>
-                    getEntryOrderNumber_ACU(entry) !== summaryDataOrder
-                    || !isEntryPlacementMatched_ACU(entry, summaryFixedEntryPlacement));
-                if (summaryEntriesToReorder.length > 0) {
-                    updates.push(...summaryEntriesToReorder.map(e =>
-                        applyPlacementToEntry_ACU({ uid: e.uid, order: summaryDataOrder }, summaryFixedEntryPlacement)));
-                }
+                  const summaryEntriesToReorder = summaryEntries.filter(entry =>
+                      getEntryOrderNumber_ACU(entry) !== summaryDataOrder
+                      || !isEntryPlacementMatched_ACU(entry, summaryFixedEntryPlacement));
+                  if (summaryEntriesToReorder.length > 0) {
+                      updates.push(...summaryEntriesToReorder.map(e =>
+                          applyPlacementToEntry_ACU({ uid: e.uid, order: summaryDataOrder }, summaryFixedEntryPlacement)));
+                  }
                 
-                if (!memoryStartEntry) {
-                    // 创建新条目
-                    creates.push(applyPlacementToEntry_ACU({
-                            comment: MEMORY_START_COMMENT,
-                            content: memoryStartContent,
-                            keys: ['AM'],
-                            enabled: true,
-                            type: 'keyword',
-                            order: memoryStartOrder,
-                            prevent_recursion: true,
-                        }, summaryFixedIndexPlacement));
-                } else {
-                    // 更新现有条目（内容/深度）
-                    const needsUpdate =
-                        (memoryStartEntry.content !== memoryStartContent) ||
-                        (getEntryOrderNumber_ACU(memoryStartEntry) !== memoryStartOrder) ||
-                        !isEntryPlacementMatched_ACU(memoryStartEntry, summaryFixedIndexPlacement);
-                    if (needsUpdate) {
-                        updates.push({
-                            ...applyPlacementToEntry_ACU({
-                                uid: memoryStartEntry.uid,
-                                content: memoryStartContent,
-                                order: memoryStartOrder,
-                                enabled: true,
-                                type: 'keyword',
-                                prevent_recursion: true,
-                                keys: memoryStartEntry.keys || memoryStartEntry.key || ['AM'],
-                            }, summaryFixedIndexPlacement)
-                        });
-                    }
-                }
+                  if (!memoryStartEntry) {
+                      // 创建新条目
+                      creates.push(applyPlacementToEntry_ACU({
+                              comment: MEMORY_START_COMMENT,
+                              content: memoryStartContent,
+                              keys: ['AM'],
+                              enabled: true,
+                              type: 'keyword',
+                              order: memoryStartOrder,
+                              prevent_recursion: true,
+                          }, summaryFixedIndexPlacement));
+                  } else {
+                      // 更新现有条目（内容/深度）
+                      const needsUpdate =
+                          (memoryStartEntry.content !== memoryStartContent) ||
+                          (getEntryOrderNumber_ACU(memoryStartEntry) !== memoryStartOrder) ||
+                          !isEntryPlacementMatched_ACU(memoryStartEntry, summaryFixedIndexPlacement);
+                      if (needsUpdate) {
+                          updates.push({
+                              ...applyPlacementToEntry_ACU({
+                                  uid: memoryStartEntry.uid,
+                                  content: memoryStartContent,
+                                  order: memoryStartOrder,
+                                  enabled: true,
+                                  type: 'keyword',
+                                  prevent_recursion: true,
+                                  keys: memoryStartEntry.keys || memoryStartEntry.key || ['AM'],
+                              }, summaryFixedIndexPlacement)
+                          });
+                      }
+                  }
 
-                // [新增] 创建 MemoryEnd 条目
-                if (!memoryEndEntry) {
-                    creates.push(applyPlacementToEntry_ACU({
-                            comment: MEMORY_END_COMMENT,
-                            content: '</过往记忆>',
-                            keys: ['AM'],
-                            enabled: true,
-                            type: 'keyword',
-                            order: memoryEndOrder,
-                            prevent_recursion: true,
-                        }, summaryFixedIndexPlacement));
-                } else {
-                    const needsUpdate =
-                        (getEntryOrderNumber_ACU(memoryEndEntry) !== memoryEndOrder) ||
-                        !isEntryPlacementMatched_ACU(memoryEndEntry, summaryFixedIndexPlacement);
-                    if (needsUpdate) {
-                        updates.push({
-                            ...applyPlacementToEntry_ACU({
-                                uid: memoryEndEntry.uid,
-                                order: memoryEndOrder,
-                                enabled: true,
-                                type: 'keyword',
-                                prevent_recursion: true,
-                                keys: memoryEndEntry.keys || memoryEndEntry.key || ['AM'],
-                            }, summaryFixedIndexPlacement)
-                        });
-                    }
-                }
-            } // end of hasSummaryData
+                  // [新增] 创建 MemoryEnd 条目
+                  if (!memoryEndEntry) {
+                      creates.push(applyPlacementToEntry_ACU({
+                              comment: MEMORY_END_COMMENT,
+                              content: '</过往记忆>',
+                              keys: ['AM'],
+                              enabled: true,
+                              type: 'keyword',
+                              order: memoryEndOrder,
+                              prevent_recursion: true,
+                          }, summaryFixedIndexPlacement));
+                  } else {
+                      const needsUpdate =
+                          (getEntryOrderNumber_ACU(memoryEndEntry) !== memoryEndOrder) ||
+                          !isEntryPlacementMatched_ACU(memoryEndEntry, summaryFixedIndexPlacement);
+                      if (needsUpdate) {
+                          updates.push({
+                              ...applyPlacementToEntry_ACU({
+                                  uid: memoryEndEntry.uid,
+                                  order: memoryEndOrder,
+                                  enabled: true,
+                                  type: 'keyword',
+                                  prevent_recursion: true,
+                                  keys: memoryEndEntry.keys || memoryEndEntry.key || ['AM'],
+                              }, summaryFixedIndexPlacement)
+                          });
+                      }
+                  }
+              } // end of hasSummaryData
 
-            // [新增] 创建 WrapperEnd 条目
-            // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
-            const wrapperEndContent = '</最新数据与记录>';
-            if (!wrapperEndEntry) {
-                creates.push(applyPlacementToEntry_ACU({
-                    comment: WRAPPER_END_COMMENT,
-                    content: wrapperEndContent,
-                    keys: ['TavernDB-ACU-WrapperEnd-Key'],
-                    enabled: true,
-                    type: 'constant',
-                    order: wrapperEndOrder,
-                    prevent_recursion: true,
-                }, globalFixedIndexPlacement));
+              // [新增] 创建 WrapperEnd 条目
+              // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
+              const wrapperEndContent = '</最新数据与记录>';
+              if (!wrapperEndEntry) {
+                  creates.push(applyPlacementToEntry_ACU({
+                      comment: WRAPPER_END_COMMENT,
+                      content: wrapperEndContent,
+                      keys: ['TavernDB-ACU-WrapperEnd-Key'],
+                      enabled: true,
+                      type: 'constant',
+                      order: wrapperEndOrder,
+                      prevent_recursion: true,
+                  }, globalFixedIndexPlacement));
 
-            } else {
-                const wrapperEndNeedsUpdate =
-                    wrapperEndEntry.content !== wrapperEndContent ||
-                    wrapperEndEntry.enabled !== true ||
-                    wrapperEndEntry.type !== 'constant' ||
-                    wrapperEndEntry.prevent_recursion !== true ||
-                    getEntryOrderNumber_ACU(wrapperEndEntry) !== wrapperEndOrder ||
-                    !isEntryPlacementMatched_ACU(wrapperEndEntry, globalFixedIndexPlacement);
-                if (wrapperEndNeedsUpdate) {
-                    updates.push(
-                        applyPlacementToEntry_ACU({
-                            uid: wrapperEndEntry.uid,
-                            content: wrapperEndContent,
-                            enabled: true,
-                            type: 'constant',
-                            order: wrapperEndOrder,
-                            prevent_recursion: true,
-                        }, globalFixedIndexPlacement)
-                    );
-                }
-            }
+              } else {
+                  const wrapperEndNeedsUpdate =
+                      wrapperEndEntry.content !== wrapperEndContent ||
+                      wrapperEndEntry.enabled !== true ||
+                      wrapperEndEntry.type !== 'constant' ||
+                      wrapperEndEntry.prevent_recursion !== true ||
+                      getEntryOrderNumber_ACU(wrapperEndEntry) !== wrapperEndOrder ||
+                      !isEntryPlacementMatched_ACU(wrapperEndEntry, globalFixedIndexPlacement);
+                  if (wrapperEndNeedsUpdate) {
+                      updates.push(
+                          applyPlacementToEntry_ACU({
+                              uid: wrapperEndEntry.uid,
+                              content: wrapperEndContent,
+                              enabled: true,
+                              type: 'constant',
+                              order: wrapperEndOrder,
+                              prevent_recursion: true,
+                          }, globalFixedIndexPlacement)
+                      );
+                  }
+              }
 
-            if (!chatStillCurrent('写入数据库世界书条目')) return;
-            if (deletes.length > 0) await gwDeleteLorebookEntries_ACU(primaryLorebookName, deletes);
-            if (!chatStillCurrent('更新数据库世界书条目')) return;
-            if (updates.length > 0) await gwSetLorebookEntries_ACU(primaryLorebookName, updates);
-            if (!chatStillCurrent('创建数据库世界书条目')) return;
-            if (creates.length > 0) await gwCreateLorebookEntries_ACU(primaryLorebookName, creates);
-        } catch(error) {
-            // not-found 属于目标世界书重命名/切换期间的瞬态形态：注入本身可跳过（下次
-            // 触发会按新解析结果重建条目），只记 warn；其余失败仍按 error 上报。
-            if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {
-                logWarn_ACU('Readable lorebook entry update skipped: target lorebook not found (likely renamed or switching).', error);
-            } else {
-                logError_ACU('Failed to get or update readable lorebook entry:', error);
-            }
-        }
-    }
+              batch.delete(deletes);
+              batch.set(updates);
+              batch.create(creates);
+              await batch.commit();
+          } catch(error) {
+              // not-found 属于目标世界书重命名/切换期间的瞬态形态：注入本身可跳过（下次
+              // 触发会按新解析结果重建条目），只记 warn；其余失败仍按 error 上报。
+              if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {
+                  logWarn_ACU('Readable lorebook entry update skipped: target lorebook not found (likely renamed or switching).', error);
+              } else {
+                  logError_ACU('Failed to get or update readable lorebook entry:', error);
+              }
+          }
+      }
+    });
   }
 
 
@@ -1185,13 +1184,19 @@ export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], 
           fallbackBooks = await gwGetWorldBooksWithEntriesViaNative_ACU(readTargets.map(target => target.hostName));
       }
 
-      for (const target of readTargets) {
+      const reads = new Map<string, Promise<any[]>>();
+      const loaded = await mapWithBoundedConcurrency_ACU(readTargets, 4, async target => {
           const { requestedName } = target;
           try {
               let entries = [];
               let hostName = target.hostName;
               if (canUseTavernHelper) {
-                  entries = await gwGetLorebookEntries_ACU(hostName);
+                  let pending = reads.get(hostName);
+                  if (!pending) {
+                      pending = gwGetLorebookEntries_ACU(hostName);
+                      reads.set(hostName, pending);
+                  }
+                  entries = await pending;
               } else if (Array.isArray(fallbackBooks)) {
                   const fallbackName = resolveLorebookNameFromList_ACU(hostName, fallbackBooks);
                   if (fallbackName) hostName = fallbackName;
@@ -1200,7 +1205,7 @@ export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], 
                   entries = normalizeLorebookEntriesForRead_ACU((matchedBook as any)?.entries, hostName);
               }
               // 返回键保留调用方请求名称以兼容现有接口；条目 book 使用真实宿主名称。
-              entriesMap[requestedName] = Array.isArray(entries) ? entries.map((entry: any) => ({ ...entry, book: hostName })) : [];
+              return { requestedName, entries: Array.isArray(entries) ? entries.map((entry: any) => ({ ...entry, book: hostName })) : [] };
           } catch {
               logWarn_ACU('[Worldbook] 获取世界书条目失败，忽略该书并继续。', {
                   phase: 'read_entries',
@@ -1208,10 +1213,11 @@ export   async function getLorebookEntriesByNames_ACU(bookNames: string[] = [], 
                   bookName: requestedName,
                   error: { category: 'read_failed' },
               });
-              entriesMap[requestedName] = [];
               options.failedBooks?.add(requestedName);
+              return { requestedName, entries: [] };
           }
-      }
+      });
+      for (const { requestedName, entries } of loaded) entriesMap[requestedName] = entries;
       return entriesMap;
   }
 
