@@ -21,6 +21,7 @@ vi.stubGlobal('fetch', mockFetch);
 
 import { buildCustomApiRequestBody_ACU, callAIWithResolvedPreset_ACU, postChatCompletion_ACU, postChatCompletionTurn_ACU } from '../../../src/service/ai/api-call';
 import { buildDirectProviderRequest_ACU, isDirectSendBody_ACU, normalizeDirectProviderReply_ACU, sendChatCompletionBody_ACU } from '../../../src/service/ai/direct-send';
+import { runTableFillToolRounds_ACU } from '../../../src/service/ai/prompt-builder/table-fill-tool-rounds';
 
 const messages = [
   { role: 'system', content: '系统一' },
@@ -191,6 +192,32 @@ describe('直接发送的协议改写', () => {
 });
 
 describe('直接发送的回复归一', () => {
+  it.each(['max_tokens', 'model_context_window_exceeded'])('Claude 因 %s 截断后等待有效确认才保存填表', async reason => {
+    const sql = "UPDATE inventory SET value = '新内容'";
+    const reply = (stop_reason: string, name: string, input: object) => jsonResponse({
+      stop_reason, content: [{ type: 'tool_use', id: 'tool-call', name, input }],
+    });
+    mockFetch.mockResolvedValueOnce(reply('tool_use', 'table_sql', { sql }))
+      .mockResolvedValueOnce(reply(reason, 'table_fill_done', { confirmed: true }))
+      .mockResolvedValueOnce(reply('tool_use', 'table_fill_done', { confirmed: true }));
+    const report = vi.fn();
+    const result = await runTableFillToolRounds_ACU({
+      request: async history => postChatCompletionTurn_ACU(buildCustomApiRequestBody_ACU(
+        [{ role: 'user', content: '填表' }, ...history], config({ sendChannel: 'direct', customApiFormat: 'claude_messages' }),
+      )),
+      stage: async statement => ({ accepted: [statement] }),
+      report,
+      signal: new AbortController().signal,
+      structuredHistory: false,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(report.mock.calls.filter((call: unknown[]) => call.length === 2)).toEqual([
+      [expect.stringContaining('table_fill_done'), sql + ';'],
+    ]);
+    expect(result).toMatchObject({ ok: true, text: expect.stringContaining(sql) });
+  });
+
   it('Claude：正文拼接、tool_use 转 tool_calls、用量映射', () => {
     const reply = normalizeDirectProviderReply_ACU({
       content: [{ type: 'thinking', thinking: '…' }, { type: 'text', text: '甲' }, { type: 'text', text: '乙' }, { type: 'tool_use', id: 'tu1', name: 'table_sql', input: { sql: 'x' } }],

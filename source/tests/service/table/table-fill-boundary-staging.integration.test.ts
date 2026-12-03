@@ -194,9 +194,14 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
     replayHooks.afterBoundaryReplay = null;
   });
 
-  it('把 staging 累计快照原子折叠为原 full frame 上的 sheet_rebase', async () => {
+  it.each([
+    ['已有表', false],
+    ['不含表', true],
+  ] as const)('把暂存快照原子折叠到完整存档点（%s）', async (_label, emptyRoot) => {
     mocks.chat.push(...buildV2ChatWithFormalFull());
     const isolationKey = mocks.isolationKey;
+    const frame = mocks.chat[6].TavernDB_ACU_IsolatedData[isolationKey].storageFrame;
+    if (emptyRoot) delete frame.checkpoint.data.sheet_a;
     const runId = 'run-boundary-commit-1';
     // staging 累计快照：selected sheet 在边界前被填到 'a3'，比原根多一行。
     const stagedSnapshot = {
@@ -212,7 +217,7 @@ describe('commitStagedSheetsAtFullBoundaryAtomic_ACU 边界汇合（计划 5.4�
       isolationKey,
     });
 
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: true });
     if (!result.ok) return;
     expect(result.boundaryCommitSummary).toEqual({
       selectedSheetKeys: ['sheet_a'],

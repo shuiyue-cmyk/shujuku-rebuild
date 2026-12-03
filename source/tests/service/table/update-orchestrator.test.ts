@@ -3470,7 +3470,7 @@ describe('orchestrateManualUpdate_ACU', () => {
       mate: { type: 'acu' },
       sheet_0: { name: '测试表A', updateConfig: { groupId: 0 }, content: [['row_id', '值A']] },
     });
-    const chat = [
+    const chat: any[] = [
       {
         is_user: false,
         mes: 'AI回复1',
@@ -3517,7 +3517,14 @@ describe('orchestrateManualUpdate_ACU', () => {
     vi.mocked(getChatArray_ACU).mockReturnValue(chat);
     mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
       chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
+      delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint;
       return 1;
+    });
+    mockEstablishManualRefillTemplateRoot.mockImplementationOnce(async ({ templateData }: any) => {
+      chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint = {
+        kind: 'full', reason: 'manual', createdAt: 3, data: templateData,
+      };
+      return { success: true, changed: true, targetMessageIndex: 0 };
     });
     mockSettings.maxConcurrentGroups = 1;
     mockSettings.manualUpdateContextDepth = 0;
@@ -3526,7 +3533,6 @@ describe('orchestrateManualUpdate_ACU', () => {
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
     mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
 
-    const processBatch = vi.fn().mockResolvedValue({ success: true });
     const result = await orchestrateManualUpdate_ACU(['sheet_0'], mockRefreshData, { clearBeforeUpdate: true });
 
     expect(result.success).toBe(true);
@@ -3554,61 +3560,20 @@ describe('orchestrateManualUpdate_ACU', () => {
     expect(mockPersistTablesToChatMessage).toHaveBeenCalledTimes(3);
   });
   it('手动重填每批同拍持久化结果与续跑进度', async () => {
-    const { getChatArray_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU } = await import('../../../src/service/chat/chat-service');
+    const { getChatArray_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     vi.mocked(parseTableTemplateJson_ACU).mockReturnValue({
       mate: { type: 'acu' },
       sheet_0: { name: '测试表A', updateConfig: { groupId: 0 }, content: [['row_id', '值A']] },
     });
     const chat = [
-      {
-        is_user: false,
-        mes: 'AI回复1',
-        TavernDB_ACU_IsolatedData: {
-          '': {
-            _acu_storage_version: 2,
-            storageFrame: {
-              version: 2,
-              checkpoint: undefined,
-              logEntries: [{
-                seq: 1,
-                entryId: 'fallback-without-full',
-                createdAt: 1,
-                source: 'manual_refill_baseline',
-                targetMessageIndex: 0,
-                aiFloor: 1,
-                filledSheetKeys: ['sheet_0'],
-                changedSheetKeys: ['sheet_0'],
-                groupKeys: [],
-                operations: [{
-                  kind: 'data_replace',
-                  reason: 'checkpoint_fallback',
-                  data: { sheet_0: { name: '测试表A', content: [['row_id', '值A'], ['fallback', '不允许恢复']] } },
-                }],
-              }],
-            },
-          },
-        },
-      },
+      { is_user: false, mes: 'AI回复1' },
       { is_user: true, mes: '用户2' },
       { is_user: false, mes: 'AI回复3' },
       { is_user: true, mes: '用户4' },
-      {
-        is_user: false,
-        mes: 'AI回复5',
-        TavernDB_ACU_IsolatedData: {
-          '': {
-            _acu_storage_version: 2,
-            storageFrame: { version: 2, logEntries: [], checkpoint: { kind: 'full', reason: 'init', createdAt: 2, data: { sheet_0: { name: '测试表A', content: [['row_id', '值A'], ['later', '目标层基底']] } } } },
-          },
-        },
-      },
+      { is_user: false, mes: 'AI回复5' },
     ];
     vi.mocked(getChatArray_ACU).mockReturnValue(chat);
-    mockClearManualRefillSheetDataInRange.mockImplementationOnce(async () => {
-      chat[0].TavernDB_ACU_IsolatedData[''].storageFrame.logEntries = [];
-      return 1;
-    });
     mockSettings.maxConcurrentGroups = 1;
     mockSettings.manualUpdateContextDepth = 0;
     mockSettings.manualUpdateBatchSize = 1;
@@ -3722,7 +3687,10 @@ describe('orchestrateManualUpdate_ACU', () => {
     ];
   }
 
-  it('跨根 staging 的原 full 根指纹在破坏性清理之后冻结：清理改写 full 楼层不再触发指纹不匹配', async () => {
+  it.each([
+    ['仍有其它表', false],
+    ['原本不含表', true],
+  ] as const)('跨越保留的完整存档点时先暂存前段，再按清理后的指纹汇合（%s）', async (_label, emptyRoot) => {
     const { getChatArray_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU } = await import('../../../src/service/chat/chat-service');
     const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
     const { getOriginalFullFrameFingerprint_ACU } = await import('../../../src/service/table/manual-catch-up-provisional-bridge');
@@ -3731,6 +3699,7 @@ describe('orchestrateManualUpdate_ACU', () => {
       sheet_0: { name: '测试表A', updateConfig: { groupId: 0 }, content: [['row_id', '值A']] },
     });
     const chat = buildPartialFullRootChatForRefill();
+    if (emptyRoot) delete chat[4].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_other;
     vi.mocked(getChatArray_ACU).mockReturnValue(chat);
     // 用 frame 内容派生指纹，替代默认常量，才能观察「清理前 / 清理后」两份指纹的差异。
     const fingerprintOf = (frame: any) => `fp:${JSON.stringify(frame?.checkpoint?.scheduleSummary ?? null)}`;
