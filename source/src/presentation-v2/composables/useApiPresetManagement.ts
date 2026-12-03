@@ -1,5 +1,10 @@
 import type { AcuV2ApiMode, AcuV2ApiPreset } from '../stores/api-preset-store';
 import {
+  createDefaultExtraPromptsConfig_ACU,
+  normalizeExtraPromptsConfig_ACU,
+  type ExtraPromptsConfig_ACU,
+} from '../../service/ai/scope-guard-prompt';
+import {
   API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
   normalizeApiSendChannel_ACU,
   normalizePromptPostProcessing_ACU,
@@ -39,6 +44,8 @@ export interface ApiPresetDraft {
   preserveMultipleSystem: boolean;
   /** 发送方式（预设级）：tavern = 经酒馆转接发送（默认）；direct = 数据库直接发送 */
   sendChannel: ApiSendChannel_ACU;
+  /** 附加提示词（预设级）：每个提示词独立开关并选择附加到的功能 */
+  extraPrompts: ExtraPromptsConfig_ACU;
 }
 
 /** 连接模式（酒馆主 API / 酒馆预设已剥离，恒为自定义 API） */
@@ -65,6 +72,7 @@ export function createEmptyApiPresetDraft(): ApiPresetDraft {
     promptPostProcessing: API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
     preserveMultipleSystem: true,
     sendChannel: 'tavern',
+    extraPrompts: createDefaultExtraPromptsConfig_ACU(),
   };
 }
 
@@ -92,6 +100,7 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     promptPostProcessing: normalizePromptPostProcessing_ACU(preset.apiConfig.promptPostProcessing),
     preserveMultipleSystem: preset.apiConfig.preserveMultipleSystem !== false,
     sendChannel: normalizeApiSendChannel_ACU(preset.apiConfig.sendChannel),
+    extraPrompts: normalizeExtraPromptsConfig_ACU(preset.apiConfig.extraPrompts),
   };
 }
 
@@ -122,6 +131,7 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       promptPostProcessing: normalizePromptPostProcessing_ACU(draft.promptPostProcessing),
       preserveMultipleSystem: draft.preserveMultipleSystem !== false,
       sendChannel: normalizeApiSendChannel_ACU(draft.sendChannel),
+      extraPrompts: normalizeExtraPromptsConfig_ACU(draft.extraPrompts),
     },
     nonPrefillSupport: draft.nonPrefillSupport === true,
     jsonFormatOutput: draft.jsonFormatOutput === true,
