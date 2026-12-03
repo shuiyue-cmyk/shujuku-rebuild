@@ -12,9 +12,45 @@
  * 用户在剧情页显式开启才生效；任何前置条件不满足都返回 null，调用方保持原有行为。
  */
 import { jQuery_API_ACU, SillyTavern_API_ACU } from '../../shared/host-api';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../../service/runtime/state-manager';
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { getSendTextareaValue_ACU, setSendTextareaValue_ACU } from '../../shared/host-input';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { showToastr_ACU } from '../theme/toast';
+
+type PlotDraft_ACU = { original: string; expected: string; fromIndex: number };
+
+function plotDraftKey_ACU(): string {
+  const chat = currentChatFileIdentifier_ACU;
+  return chat ? `unbirthdb.plot-draft.${JSON.stringify([chat, getCurrentIsolationKey_ACU()])}` : '';
+}
+
+function readPlotDraft_ACU(): PlotDraft_ACU | null {
+  const key = plotDraftKey_ACU();
+  if (!key) return null;
+  try {
+    const raw = globalThis.localStorage?.getItem(key);
+    const draft = raw ? JSON.parse(raw) : null;
+    return draft && typeof draft.original === 'string' && typeof draft.expected === 'string'
+      && Number.isInteger(draft.fromIndex) && draft.fromIndex >= 0 ? draft : null;
+  } catch { return null; }
+}
+
+export function settlePlotDraft_ACU(): void {
+  const draft = readPlotDraft_ACU();
+  if (!draft) return;
+  const chat = getChatArray_ACU() || [];
+  if (chat.slice(draft.fromIndex).some(message =>
+    message?.is_user && (message.mes === draft.expected || message.mes === draft.original))) {
+    try { globalThis.localStorage?.removeItem(plotDraftKey_ACU()); } catch { /* Try again on the next load. */ }
+  }
+}
+
+export function restorePlotDraft_ACU(): void {
+  settlePlotDraft_ACU();
+  const draft = readPlotDraft_ACU();
+  if (draft && !getSendTextareaValue_ACU()) setSendTextareaValue_ACU(draft.original);
+}
 
 const PENDING_CLASS_ACU = 'acu-plot-pending-mes';
 const STYLE_ID_ACU = 'acu-plot-pending-disguise-style';
@@ -164,7 +200,7 @@ function buildPendingMessage_ACU(
 }
 
 /** 规划完成、宿主读走发送框后，还原用户在伪装期间新输入的草稿。 */
-function scheduleDraftRestore_ACU(jq: JQueryStatic, draft: string): void {
+function scheduleDraftRestore_ACU(jq: JQueryStatic, draft: string, draftKey: string): void {
   const ns = '.acuPlotPendingDraft';
   const $textarea = jq('#send_textarea');
   let done = false;
@@ -180,7 +216,7 @@ function scheduleDraftRestore_ACU(jq: JQueryStatic, draft: string): void {
     }
     // 宿主清空发送框后同步继续使用局部变量里的文本，下一轮任务再写回草稿。
     setTimeout(() => {
-      if (!getSendTextareaValue_ACU()) setSendTextareaValue_ACU(draft);
+      if ((!draftKey || draftKey === plotDraftKey_ACU()) && !getSendTextareaValue_ACU()) setSendTextareaValue_ACU(draft);
     }, 0);
   };
   $textarea.on(`input${ns}`, () => {
@@ -281,6 +317,9 @@ export function beginPlotPendingDisguise_ACU(
     $chat.append($nodes);
     $chat.scrollTop($chat[0].scrollHeight);
 
+    const draftKey = plotDraftKey_ACU();
+    const pendingDraft = { original: originalText, expected: originalText, fromIndex: getChatArray_ACU()?.length ?? 0 };
+    if (draftKey) globalThis.localStorage?.setItem(draftKey, JSON.stringify(pendingDraft));
     if (!setSendTextareaValue_ACU('')) {
       $nodes.remove();
       return null;
@@ -305,12 +344,17 @@ export function beginPlotPendingDisguise_ACU(
         if (activeDisguise_ACU === handle) activeDisguise_ACU = null;
         unblock();
         nodes.remove();
+        if (draftKey && draftKey !== plotDraftKey_ACU()) return false;
         const draft = getSendTextareaValue_ACU();
+        if (draftKey && textForHost) {
+          try { globalThis.localStorage?.setItem(draftKey, JSON.stringify({ ...pendingDraft, expected: textForHost })); }
+          catch { /* Keep the original draft record. */ }
+        }
         writeOk = setSendTextareaValue_ACU(textForHost);
         if (!writeOk) {
           logWarn_ACU('[剧情推进] 伪装结束时写回发送框失败，宿主将读取到当前发送框内容。');
         } else if (draft && draft !== textForHost) {
-          scheduleDraftRestore_ACU(jq, draft);
+          scheduleDraftRestore_ACU(jq, draft, draftKey);
         }
         return writeOk;
       },

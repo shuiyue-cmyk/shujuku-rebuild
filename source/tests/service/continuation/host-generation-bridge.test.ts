@@ -194,7 +194,7 @@ describe('ContinuationHostGenerationBridge_ACU', () => {
     expect(h.hostInput.retryGeneration).toHaveBeenCalledWith('regenerate');
     expect(h.runtime.recordHostTurn).toHaveBeenLastCalledWith({
       identity,
-      capture: { capturedAt: 100, capturedChatLength: 1, capturedAiFloorCount: 0, generationSeq: null, instructionIndex: 0, instructionFingerprint: hostMessageFingerprint_ACU({ is_user: true }), boundaryFingerprint: hostBoundaryFingerprint_ACU([{ is_user: true }, { is_user: false, mes: '正文', message_id: 9 }]) },
+      capture: { capturedAt: 100, capturedChatLength: 1, capturedAiFloorCount: 0, generationSeq: null, instructionIndex: 0, instructionFingerprint: hostMessageFingerprint_ACU({ is_user: true }), boundaryFingerprint: hostBoundaryFingerprint_ACU([]) },
     });
     expect(h.runtime.confirmCurrentTurn).not.toHaveBeenCalled();
   });
@@ -515,7 +515,7 @@ describe('ContinuationHostGenerationBridge_ACU', () => {
     expect(h.hostInput.retryGeneration).toHaveBeenCalledWith('generate');
     expect(h.runtime.recordHostTurn).toHaveBeenLastCalledWith({
       identity,
-      capture: { capturedAt: 100, capturedChatLength: 2, capturedAiFloorCount: 1, generationSeq: null, instructionIndex: 1, instructionFingerprint: hostMessageFingerprint_ACU({ is_user: true, mes: '主 Agent 的指令' }), boundaryFingerprint: hostBoundaryFingerprint_ACU([{ is_user: false, mes: '开场' }, { is_user: true, mes: '主 Agent 的指令' }]) },
+      capture: { capturedAt: 100, capturedChatLength: 2, capturedAiFloorCount: 1, generationSeq: null, instructionIndex: 1, instructionFingerprint: hostMessageFingerprint_ACU({ is_user: true, mes: '主 Agent 的指令' }), boundaryFingerprint: hostBoundaryFingerprint_ACU([{ is_user: false, mes: '开场' }]) },
     });
   });
 

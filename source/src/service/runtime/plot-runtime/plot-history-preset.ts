@@ -384,7 +384,7 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
         && roundScope.isolationKey === currentScope?.isolationKey;
     };
     const supersedeIfRoundScopeChanged_ACU = (): PlotSaveOutcome_ACU | null => {
-      if (isRoundScopeCurrent_ACU()) return null;
+      if (isRoundScopeCurrent_ACU() && roundRef?.signal?.aborted !== true && roundRef?.isSendCurrent?.() !== false) return null;
       logWarn_ACU('[剧情推进] [Plot] 作用域已切换，放弃本轮剧情写回');
       if (tempPlotToSave_ACU === roundRef) {
         _set_tempPlotToSave_ACU(null);
@@ -449,6 +449,24 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
             logDebug_ACU(`[剧情推进] [Plot] ✓ 通过 roundId 命中目标用户消息（索引 ${i}，roundId: ${roundId}）`);
             return { msg, index: i };
           }
+        }
+
+        if (typeof roundRef === 'object' && (roundRef.existingPlotTarget || roundRef.plotHistoryBoundary)) {
+          const existing = roundRef.existingPlotTarget;
+          if (existing) {
+            const index = chat.indexOf(existing);
+            return index >= 0 && existing.is_user && !existing._qrf_plot_round_id && !existing.qrf_plot
+              && getPlotPendingHash_ACU(existing) === userInputHash ? { msg: existing, index } : null;
+          }
+          const { length, tail } = roundRef.plotHistoryBoundary;
+          if (length > 0 && chat[length - 1] !== tail) return null;
+          for (let index = length; index < chat.length; index++) {
+            const msg = chat[index];
+            if (!msg?.is_user) continue;
+            const hash = !msg._qrf_plot_round_id && !msg.qrf_plot && hashUserInput_ACU(msg.mes || '');
+            return hash && (hash === userInputHash || hash === finalMessageHash) ? { msg, index } : null;
+          }
+          return null;
         }
 
         // 策略1 标记认领：要求未被其他轮次认领，且尚未附着 plot。
@@ -607,7 +625,10 @@ import { clearPlotPendingHash_ACU, getPlotPendingHash_ACU } from '../../plot/plo
           _set_tempPlotToSave_ACU(null);
         }
         delayedFinished = true;
-        await writeAndCommit(result);
+        const outcome = await writeAndCommit(result);
+        if (outcome.status === 'failed' && tempPlotToSave_ACU === null && !supersedeIfRoundScopeChanged_ACU()) {
+          _set_tempPlotToSave_ACU(roundRef);
+        }
         return;
       }
 

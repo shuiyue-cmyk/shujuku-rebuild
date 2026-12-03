@@ -8,7 +8,7 @@ import {
   _set_wasStoppedByUser_ACU,
   getCurrentIsolationKey_ACU,
 } from '../../service/runtime/state-manager';
-import { getChatArray_ACU } from '../../service/chat/chat-service';
+import { getChatArray_ACU, restoreInterruptedManualRefill_ACU } from '../../service/chat/chat-service';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
 import {
   getCurrentTableDisplayData_ACU,
@@ -25,6 +25,7 @@ import {
   type CardUpdateProgressEvent,
 } from '../../service/table/update-orchestrator';
 import { resolveManualUpdateBatchSize_ACU, resolveManualUpdateContextDepth_ACU } from '../../service/table/manual-update-settings';
+import { reloadStorageProvider } from '../../service/table/table-storage-strategy';
 import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
 import { getCurrentCharPrimaryLorebook_ACU } from '../../service/worldbook/worldbook-service';
 import { topLevelWindow_ACU } from '../../shared/env';
@@ -112,6 +113,8 @@ export interface ManualUpdateState {
   selectNoManualTables: () => void;
   runManualUpdate: () => Promise<void>;
   runManualRefillResume: () => Promise<void>;
+  canRestoreManualRefill: ComputedRef<boolean>;
+  restoreManualRefill: () => Promise<void>;
   manualRefillResumeLabel: ComputedRef<string>;
   runManualCatchUp: () => Promise<void>;
 }
@@ -494,6 +497,38 @@ export function useManualUpdate(): ManualUpdateState {
     setManualSelectedKeys([]);
   }
 
+  const canRestoreManualRefill = computed(() => Boolean(resumableRefill.value?.recovery?.length)
+    && Object.keys(resumableRefill.value!.completedThroughBySheet).length === 0
+    && !resumableRefill.value!.boundarySaved);
+
+  async function restoreManualRefill(): Promise<void> {
+    const session = resumableRefill.value;
+    if (!session || !canRestoreManualRefill.value || manualUpdateBusy.value || catchUpBusy.value) return;
+    const confirmed = await dialogStore.confirm({
+      title: '恢复重填前状态',
+      message: '将恢复这次重填清理的表格内容，并结束这次未完成的重填。',
+      confirmLabel: '恢复旧数据',
+      cancelLabel: '取消',
+    });
+    if (!confirmed || manualUpdateBusy.value || catchUpBusy.value) return;
+    manualUpdateBusy.value = true;
+    try {
+      await restoreInterruptedManualRefill_ACU(session.chatKey, session.isolationKey, session.runId);
+      const reload = await reloadStorageProvider();
+      if (!reload?.ok) {
+        toast.warning('旧表已恢复并保存。当前界面刷新失败，重新打开聊天即可读取。');
+        return;
+      }
+      await refreshMergedDataAndNotify_ACU();
+      toast.success('已恢复重填前的表格内容。');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      refreshTick.value++;
+      manualUpdateBusy.value = false;
+    }
+  }
+
   async function runManualRefillResume(): Promise<void> {
     const session = resumableRefill.value;
     if (!session) return;
@@ -785,6 +820,8 @@ export function useManualUpdate(): ManualUpdateState {
     selectNoManualTables,
     runManualUpdate: () => runManualUpdate(),
     runManualRefillResume,
+    canRestoreManualRefill,
+    restoreManualRefill,
     manualRefillResumeLabel,
     runManualCatchUp,
   };

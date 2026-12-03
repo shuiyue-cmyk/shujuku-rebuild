@@ -39,6 +39,7 @@ import {
   endChatSaveCoalescing_ACU,
   flushChatSaveOnPageHidden_ACU,
   forceFlushChatSave_ACU,
+  confirmCoalescedChatSave_ACU,
   hasPendingCoalescedChatSave_ACU,
   installChatSavePageHideFlush_ACU,
   resetChatSaveCoalescerForTests_ACU,
@@ -114,9 +115,9 @@ describe('窗口外：与直接存盘等价', () => {
     expect(gate.calls()).toBe(2);
   });
 
-  it('saveChat 缺失时静默返回并告警', async () => {
+  it('saveChat 缺失时拒绝提交填表结果', async () => {
     delete mockSillyTavern.saveChat;
-    await expect(saveChatToHostCoalesced_ACU()).resolves.toBeUndefined();
+    await expect(saveChatToHostCoalesced_ACU()).rejects.toThrow('无法保存');
     expect(mockLogWarn).toHaveBeenCalled();
   });
 
@@ -224,6 +225,16 @@ describe('填表运行窗口', () => {
     expect(hasPendingCoalescedChatSave_ACU()).toBe(false);
     await endChatSaveCoalescing_ACU();
     expect(saveChat).toHaveBeenCalledTimes(1);
+  });
+
+  it('最终确认保存失败时不会把仅在内存中的批次当成存盘', async () => {
+    beginChatSaveCoalescing_ACU();
+    await saveChatToHostCoalesced_ACU();
+    saveChat.mockRejectedValueOnce(new Error('disk error'));
+    await expect(confirmCoalescedChatSave_ACU()).rejects.toThrow('未能确认保存');
+    expect(hasPendingCoalescedChatSave_ACU()).toBe(true);
+    await expect(confirmCoalescedChatSave_ACU()).resolves.toBeUndefined();
+    await endChatSaveCoalescing_ACU();
   });
 
   it('结束时补存失败不抛错，改动保留到下一次冲洗', async () => {

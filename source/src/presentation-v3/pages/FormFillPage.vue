@@ -126,6 +126,13 @@
             继续上次重填
           </UbButton>
           <UbButton
+            v-if="manualUpdate.canRestoreManualRefill.value"
+            :disabled="manualUpdate.manualUpdateBusy.value || manualUpdate.catchUpBusy.value"
+            @click="manualUpdate.restoreManualRefill"
+          >
+            恢复重填前状态
+          </UbButton>
+          <UbButton
             icon="fa-solid fa-forward-fast"
             :busy="manualUpdate.catchUpBusy.value"
             :disabled="runDisabled"

@@ -138,6 +138,7 @@ import {
   shouldRotateV2BoundaryCheckpointForRetainedBuffer_ACU,
   commitManualRefillSheetSnapshotInRangeAtomic_ACU,
   clearManualRefillSheetDataInRange_ACU,
+  restoreInterruptedManualRefill_ACU,
   rollbackManualRefillRangeSnapshotAtomic_ACU,
   deleteLocalDataInChatCore_ACU,
   deleteLocalDataWithScope_ACU,
@@ -3825,6 +3826,8 @@ describe('向量外置文件删除必须晚于聊天保存', () => {
 });
 
 // ═══ 手动重填范围清理的可回滚句柄（上游 issue #18 第四条：零提交失败必须能回滚）═══
+import { getManualRefillChatFingerprint_ACU } from '../../../src/service/table/manual-refill-session';
+
 describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向量清理推迟', () => {
   function makeRollbackTargetMessage(manifest: any, messageId?: string, mes = 'AI目标层'): any {
     return {
@@ -3863,6 +3866,34 @@ describe('clearManualRefillSheetDataInRange_ACU 的可回滚句柄与外置向�
       },
     };
   }
+
+  it('进程重开只靠持久聊天可以恢复；聊天已被编辑时拒绝恢复', async () => {
+    const manifest = { indexId: 'restore', files: [] };
+    const initial = [makeRollbackTargetMessage(manifest, 'ai-0')];
+    mockGetChatArray.mockReturnValue(initial);
+    let disk = '';
+    mockSaveChatToHostStrict.mockImplementation(async () => { disk = JSON.stringify(mockGetChatArray()); });
+    await clearManualRefillSheetDataInRange_ACU([0], ['sheet_1'], {
+      chatKey: 'chat-refill',
+      manualRefillSession: {
+        version: 1, runId: 'interrupted', chatKey: 'chat-refill', isolationKey: '', sheetKeys: ['sheet_1'],
+        rangeStart: 0, rangeEnd: 0, batchSize: 1, updatedAt: 1, templateFingerprint: 'template',
+        chatFingerprint: getManualRefillChatFingerprint_ACU(initial, 0), completedThroughBySheet: {},
+      },
+      deferExternalVectorCleanup: () => {},
+    });
+    const reopened = JSON.parse(disk);
+    mockGetChatArray.mockReturnValue(reopened);
+    expect(reopened[0].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint.data.sheet_1).toBeUndefined();
+    reopened[0].mes = '编辑后';
+    await expect(restoreInterruptedManualRefill_ACU('chat-refill', '', 'interrupted')).rejects.toThrow('已变化');
+    reopened[0].mes = initial[0].mes;
+    await restoreInterruptedManualRefill_ACU('chat-refill', '', 'interrupted');
+    const recovered = JSON.parse(disk)[0].TavernDB_ACU_IsolatedData[''];
+    expect(recovered.storageFrame.checkpoint.data.sheet_1.content).toEqual([['row_id'], ['old']]);
+    expect(recovered.summaryVectorIndexManifest).toEqual(manifest);
+    expect(recovered.manualRefillSessionV1).toBeUndefined();
+  });
 
   it('清理成功交回可回滚句柄并推迟外置向量文件删除，回滚后帧与落盘都恢复清理前状态', async () => {
     const manifest = { indexId: 'idx-refill-rollback', files: [{ path: 'idx-refill-rollback.snapshot', role: 'snapshot' }] };

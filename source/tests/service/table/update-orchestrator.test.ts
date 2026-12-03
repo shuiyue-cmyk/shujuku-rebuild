@@ -5230,6 +5230,8 @@ describe('collectGroupFillResponse_ACU', () => {
       return `<tableEdit>${finalSql}</tableEdit>`;
     });
 
+    const { SqlTableService } = await import('../../../src/service/table/sql-table-service');
+    const loadStaging = vi.spyOn(SqlTableService.prototype, 'loadFromData');
     const result = await collectGroupFillResponse_ACU({
       ...job,
       sqlApplyScope: {
@@ -5237,6 +5239,10 @@ describe('collectGroupFillResponse_ACU', () => {
         templateData: job.baseSnapshot as any,
         templateDataWithRows: job.baseSnapshot as any,
       },
+    }).finally(() => {
+      const loadCount = loadStaging.mock.calls.length;
+      loadStaging.mockRestore();
+      expect(loadCount).toBe(1);
     });
 
     expect(result.error).toBeUndefined();

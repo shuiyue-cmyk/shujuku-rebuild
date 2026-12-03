@@ -856,6 +856,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
 
       for (let attemptIndex = 0; attemptIndex < maxRetries; attemptIndex++) {
         checkPlotAbortRequested_ACU();
+        if (runtimeOptions.isCurrent?.() === false) throw new PlotAgentScopeChangedSignal_ACU();
 
         const effectivePlotApiPreset = resolvePlotTaskApiPreset_ACU(normalizedTask);
 
@@ -882,7 +883,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
             logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次回复过短: ${tempMessage.length}/${minLength}`);
           } else {
             const tagResult = extractPlotTagsFromResponse_ACU(tempMessage, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-            if (requiresTags && tagResult.tagNames.length > 0 && Object.keys(tagResult.extractedTags).length === 0) {
+            if (requiresTags && !Object.values(tagResult.extractedTags).some(content => String(content).trim())) {
               // API 返回了内容但配置的标签一个都没摘到（常见于 200+错误文本）→ 视为失败进重试
               lastErrorMessage = `未摘到任何 extractTags 标签（${tagResult.tagNames.join(', ')}）`;
               logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次尝试 API 返回内容长度 ${tempMessage.length} 但未摘到任何 extractTags 标签，按失败重试`);
@@ -922,11 +923,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         };
       }
 
-      const { tagNames, extractedTags } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-      if (tagNames.length > 0 && Object.keys(extractedTags).length > 0) {
-        logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 成功摘取标签: ${Object.keys(extractedTags).join(', ')}`);
-      }
-
       return {
         taskId: normalizedTask.id,
         taskName: taskLabel,
@@ -962,6 +958,9 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
 
   export async function runPlotTasksRuntime_ACU(plotSettings: Record<string, any>, userMessage: string, runtimeOptions: any = {}) {
     const { inputForHash = userMessage, hasExistingUserMessage = false } = runtimeOptions;
+    const plotChat = getChatArray_ACU() || [];
+    const plotHistoryBoundary = runtimeOptions.plotHistoryBoundary
+      ?? { length: plotChat.length, tail: plotChat[plotChat.length - 1] };
     const initialScope = runtimeOptions.runtimeScope || capturePlotRuntimeScope_ACU();
     const isRuntimeScopeCurrent_ACU = (): boolean => {
       if (runtimeOptions.isCurrent?.() === false) return false;
@@ -1024,6 +1023,8 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       },
     );
     let agentDecisionPromise: Promise<AgentDecisionResult_ACU> | null = null;
+    let cancelConcurrentDecision: (() => void) | undefined;
+    let detachDecisionAbort: (() => void) | undefined;
     try {
       // [Agent 隔离]（上游 1.3.6）每轮开头不再单独清一遍正文绿灯：完整选择写入会一次写到位并收回上一轮放行；
       // 清理本身失败曾让整轮剧情推进失败。本轮未应用选择前，正文过滤按空放行处理（见 helpers-remaining）。
@@ -1152,7 +1153,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       }
     }
 
-    async function resolveAgentDecision_ACU(requireTaskPlan: boolean): Promise<AgentDecisionResult_ACU> {
+    async function resolveAgentDecision_ACU(requireTaskPlan: boolean, signal = abortController_ACU?.signal): Promise<AgentDecisionResult_ACU> {
       try {
         const decision = await runAgentDecisionForPlot_ACU({
           plotSettings: effectivePlotSettings,
@@ -1161,12 +1162,13 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
           sharedContext,
           enabledTasks,
           requireCompleteDecision: true,
-          signal: abortController_ACU?.signal,
+          signal,
           ...(requireTaskPlan ? {} : { requireTaskPlan: false }),
         });
         assertAgentScopeCurrent();
         return decision;
       } catch (error) {
+        if (signal?.aborted) throw error;
         await recoverAgentFailure_ACU('agent_decision', error);
         return { active: false, fallbackReason: 'agent_error_recovered', taskPlan: [], plotGreenlights: {}, finalGenerationGreenlights: [], effectiveTasks: enabledTasks };
       }
@@ -1174,7 +1176,14 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
 
     if (agentWorldbookControl && agentExecutionMode === 'concurrent') {
       sharedContext.forceNormalWorldbook = true;
-      agentDecisionPromise = resolveAgentDecision_ACU(false);
+      const parentSignal: AbortSignal | undefined = abortController_ACU?.signal;
+      const decisionController = new AbortController();
+      const cancel = () => decisionController.abort();
+      cancelConcurrentDecision = cancel;
+      if (parentSignal?.aborted) cancel();
+      else parentSignal?.addEventListener?.('abort', cancel, { once: true });
+      detachDecisionAbort = () => parentSignal?.removeEventListener?.('abort', cancel);
+      agentDecisionPromise = resolveAgentDecision_ACU(false, decisionController.signal);
       // 立即观察拒绝，最终仍由本轮等待并处理，不让提前失败成为未处理 rejection。
       void agentDecisionPromise.catch((): undefined => undefined);
     } else if (agentWorldbookControl) {
@@ -1219,6 +1228,8 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     let aggregatedInjectOnlyTagNames = new Set<string>();
 
     for (let stageIndex = 0; stageIndex < stageGroups.length; stageIndex++) {
+      if (!isRuntimeScopeCurrent_ACU()) return scopeChangedResult_ACU(successfulResults, failedResults, aggregatedTags, enabledTasks.length);
+      checkPlotAbortRequested_ACU();
       const stageGroup = stageGroups[stageIndex];
 
       let stageEffectivePreset = String(settings_ACU.plotApiPreset || '').trim();
@@ -1241,6 +1252,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
           ? { ...task, taskApiPreset: stageEffectivePreset }
           : task;
         return executeSinglePlotTask_ACU(stageTask, sharedContext, {
+          isCurrent: isRuntimeScopeCurrent_ACU,
           relayTagMap: stageRelayTagMap,
           historyTagMap,
           historyLookupOptions,
@@ -1332,6 +1344,10 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       finalMessageHash,
       roundId,
       taskResults: successfulResults,
+      existingPlotTarget: runtimeOptions.existingPlotTarget,
+      isSendCurrent: runtimeOptions.isCurrent,
+      signal: abortController_ACU?.signal,
+      ...(!hasExistingUserMessage ? { plotHistoryBoundary } : {}),
       // 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
       chatId,
       runtimeScope: initialScope,
@@ -1361,8 +1377,8 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       if (error instanceof PlotAgentScopeChangedSignal_ACU) return scopeChangedResult_ACU();
       throw error;
     } finally {
-      // 本轮 Agent 必须先收尾再释放读取上下文（并发模式下阶段失败提前返回时决策可能仍在跑）。
-      if (agentDecisionPromise) await Promise.allSettled([agentDecisionPromise]);
+      cancelConcurrentDecision?.();
+      detachDecisionAbort?.();
       worldbookReadContext.dispose();
     }
   }

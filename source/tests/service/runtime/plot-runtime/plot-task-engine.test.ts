@@ -958,6 +958,29 @@ describe('getAgentControlledWorldbookEntriesForFinalPrompt_ACU', () => {
 });
 
 describe('runPlotTasksRuntime_ACU', () => {
+  it('宿主本轮已停止时不启动下一剧情阶段', async () => {
+    let current = true;
+    mockCallApiWithPlotPreset.mockImplementation(async () => { current = false; return '有效结果'; });
+    const tasks = [1, 2].map(stage => ({ id: `stage-${stage}`, stage,
+      promptGroup: [{ role: 'user', content: '提示' }] }));
+    const result = await runPlotTasksRuntime_ACU({ tasks }, '继续', { isCurrent: () => current });
+    expect(result).toMatchObject({ finalMessage: null, scopeChanged: true });
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+    expect(mockSavePlotToLatestMessage).not.toHaveBeenCalled();
+  });
+
+  it('空白标签不会通过剧情任务验证', async () => {
+    const tags = await vi.importActual<typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')>(
+      '../../../../src/service/runtime/plot-runtime/plot-tag-utils',
+    );
+    mockExtractPlotTagsFromResponse.mockImplementation(tags.extractPlotTagsFromResponse_ACU);
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<plan>  </plan>').mockResolvedValueOnce('<plan>有效计划</plan>');
+    const task = { id: 'plan', stage: 1, maxRetries: 2, extractTags: 'plan', promptGroup: [{ role: 'user', content: '提示' }] };
+    const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '继续');
+    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
+    expect(result.successfulResults[0].extractedTags.plan).toBe('有效计划');
+  });
+
   it('旧输入包装后追加的新输入必须保留（移植上游 3c4cc0b2）', async () => {
     const input = '以下是用户的本轮输入：\n<本轮用户输入>旧行动</本轮用户输入>\n新增行动必须保留';
     await runPlotTasksRuntime_ACU({
@@ -1116,6 +1139,20 @@ describe('runPlotTasksRuntime_ACU', () => {
 
     expect(mockRecoverAgentWorldbookAfterFailure).toHaveBeenCalledTimes(1);
     expect(mockRecoverAgentWorldbookAfterFailure.mock.calls[0][1]).toMatchObject({ phase: 'agent_decision', quiet: true });
+  });
+
+  it('剧情阶段失败时中止并发决策，流程无需等待决策返回', async () => {
+    mockResolveAgentWorldbookFilterAvailability.mockResolvedValueOnce(agentAvailable_ACU('concurrent'));
+    let signal: AbortSignal | undefined;
+    mockRunAgentDecisionForPlot.mockImplementationOnce(options => {
+      signal = options.signal;
+      return new Promise(() => {});
+    });
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('');
+    const result = await runPlotTasksRuntime_ACU(isolationTask_ACU('failed-stage-cancels-agent'), '继续');
+    expect(result).toMatchObject({ abortedByStageFailure: true });
+    expect(signal?.aborted).toBe(true);
+    expect(mockWriteFinalGenerationGreenlights).not.toHaveBeenCalled();
   });
 
   it('并发模式下 Agent 决策失败不影响已完成的剧情任务', async () => {
@@ -1498,7 +1535,7 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockCallApiWithPlotPreset).not.toHaveBeenCalled();
   });
 
-  it('角色绑定读取后 scope 变化时世界书失败只告警，最终以 scope_changed 收敛', async () => {
+  it('角色绑定读取后作用域已经变化时停止发出新请求', async () => {
     const stableScope = { chatId: 'chat-1', characterId: '1', isolationKey: '', reliable: true };
     const changedScope = { chatId: 'chat-2', characterId: '1', isolationKey: '', reliable: true };
     // 前 1 次读取保持稳定（初始作用域），之后一律变化：任务执行中切聊必须收敛。
@@ -1519,8 +1556,7 @@ describe('runPlotTasksRuntime_ACU', () => {
       }],
     }, '当前输入');
 
-    // 世界书不再阻断：任务照常调 AI；作用域变化由运行时收敛为 scope_changed。
-    expect(mockCallApiWithPlotPreset).toHaveBeenCalled();
+    expect(mockCallApiWithPlotPreset).not.toHaveBeenCalled();
     expect(result.finalMessage).toBeNull();
     expect(result.scopeChanged).toBe(true);
   });
@@ -1928,11 +1964,11 @@ describe('runPlotTasksRuntime_ACU', () => {
 
     mockReplacePlotTagPlaceholders.mockImplementation((text: string) => text);
     mockCallApiWithPlotPreset
-      .mockResolvedValueOnce('R1')
-      .mockResolvedValueOnce('R2')
+      .mockResolvedValueOnce('<recall>第一段</recall>')
+      .mockResolvedValueOnce('<recall>第二段</recall>')
       .mockResolvedValueOnce('<recall>本轮新标签</recall>')
-      .mockResolvedValueOnce('R4')
-      .mockResolvedValueOnce('R5');
+      .mockResolvedValueOnce('<recall>第四段</recall>')
+      .mockResolvedValueOnce('<recall>第五段</recall>');
 
     mockExtractPlotTagsFromResponse.mockImplementation((rawText: string) => {
       if (String(rawText).includes('<recall>')) {

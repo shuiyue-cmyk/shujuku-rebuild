@@ -5,7 +5,7 @@ import { ContinuationOrchestrator_ACU } from '../../../src/service/continuation/
 import { buildDefaultContinuationSettings_ACU } from '../../../src/service/continuation/defaults';
 import { ContinuationValidationError_ACU, createContinuationError_ACU } from '../../../src/service/continuation/model';
 import { countAiModelOutputFloors_ACU } from '../../../src/shared/ai-floor';
-import { hostMessageFingerprint_ACU } from '../../../src/service/continuation/host-retry-mode';
+import { hostBoundaryFingerprint_ACU, hostMessageFingerprint_ACU } from '../../../src/service/continuation/host-retry-mode';
 import { getChatArray_ACU } from '../../../src/data/gateways/chat-gateway';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
 
@@ -862,6 +862,35 @@ describe('ContinuationOrchestrator_ACU', () => {
     expect(recovered.pendingHostTurn).toBeNull();
     expect(recovered.status).toBe('running');
     expect(executionEngine.prepareCurrentTurnInstruction).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('进程重开时检查旧指令后的正文，唯一归属=%s', async unique => {
+    const { orchestrator, store, executionEngine } = createOrchestrator({ hasLiveHostClaim: () => false });
+    await orchestrator.createTask({ originInstruction: '推进剧情' });
+    await orchestrator.continueTask();
+    const task = store.readPersisted()!.activeTask!;
+    const stage = task.stages[0];
+    const node = stage.revisions[0].outline.nodes[0];
+    const identity = { chatIdentity: 'chat-a', taskId: task.taskId, stageId: stage.stageId, revision: 1, nodeId: node.id, turnId: node.turns[0].id, attemptId: 'recover-reply' };
+    const chat = getChatArray_ACU();
+    const instruction = { is_user: true, mes: '本轮指令' };
+    await orchestrator.recordHostTurn({ identity, capture: {
+      capturedAt: 1_000, capturedChatLength: chat.length, capturedAiFloorCount: countAiModelOutputFloors_ACU(chat),
+      instructionIndex: chat.length, instructionFingerprint: hostMessageFingerprint_ACU(instruction),
+      generationSeq: 1, boundaryFingerprint: hostBoundaryFingerprint_ACU(chat),
+    } });
+    chat.push(instruction, { is_user: false, mes: '已经写入的正文。'.repeat(200) });
+    if (!unique) chat.push({ is_user: false, mes: '无法区分的第二条正文' });
+
+    await orchestrator.continueTask();
+    const resumed = store.readPersisted()!.activeTask!;
+    expect(resumed.stages[0].completedTurns).toBe(unique ? 1 : 0);
+    expect(executionEngine.prepareCurrentTurnInstruction).toHaveBeenCalledTimes(unique ? 2 : 1);
+    if (!unique) {
+      expect(resumed.pendingHostTurn?.identity.attemptId).toBe(identity.attemptId);
+      await orchestrator.continueTask({ replanInterruptedAttemptId: identity.attemptId });
+      expect(executionEngine.prepareCurrentTurnInstruction).toHaveBeenCalledTimes(2);
+    }
   });
 
   it('invalidates the bridge claim on stopTask / abandonAndCreate / clearContinuationData', async () => {

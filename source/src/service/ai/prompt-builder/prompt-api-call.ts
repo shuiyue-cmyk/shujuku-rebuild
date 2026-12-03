@@ -399,6 +399,13 @@ export class RetryableAiResponseError_ACU extends Error {
     return Object.keys(usage).length ? usage : null;
   }
 
+  function isIncompleteModelFinish_ACU(data: any): boolean {
+    return ['length', 'content_filter'].includes(data?.choices?.[0]?.finish_reason)
+      || ['max_tokens', 'model_context_window_exceeded', 'refusal'].includes(data?.stop_reason ?? data?.delta?.stop_reason)
+      || ['MAX_TOKENS', 'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT'].includes(data?.candidates?.[0]?.finishReason)
+      || data?.type === 'response.incomplete' || data?.event_type === 'interaction.incomplete';
+  }
+
   async function parseNonStreamResponse_ACU(response: any, onUsage?: (usage: AiUsageMetadata_ACU) => void) {
     try {
         const data = await response.json();
@@ -406,6 +413,7 @@ export class RetryableAiResponseError_ACU extends Error {
         if (usage && onUsage) {
           try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
         }
+        if (isIncompleteModelFinish_ACU(data)) return null;
         if (data?.choices?.[0]?.message?.content) {
             return data.choices[0].message.content;
         }
@@ -453,6 +461,7 @@ export class RetryableAiResponseError_ACU extends Error {
       const text = await readStreamBodyText_ACU(response, onProgress);
       let result = '';
       let sawDone = false;
+      let incomplete = false;
       let capturedUsage: AiUsageMetadata_ACU | null = null;
       for (const line of text.split('\n')) {
         const trimmed = line.trim();
@@ -465,6 +474,7 @@ export class RetryableAiResponseError_ACU extends Error {
         }
         try {
           const data = JSON.parse(payload);
+          incomplete ||= isIncompleteModelFinish_ACU(data);
           const delta = data?.choices?.[0]?.delta?.content;
           if (typeof delta === 'string') { result += delta; }
           const usage = extractResponseUsageMetadata_ACU(data);
@@ -511,6 +521,7 @@ export class RetryableAiResponseError_ACU extends Error {
       if (capturedUsage && onUsage) {
         try { onUsage(capturedUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
       }
+      if (incomplete) return null;
       if (!sawDone) {
         // 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
         // 上游 callCustomOpenAI 会把 null 转成 RetryableAiResponseError_ACU（model 类可重试错误），
