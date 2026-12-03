@@ -5343,9 +5343,7 @@ export async function orchestrateManualUpdate_ACU(
     // 与 committedBucketCount 分开计数：伪提交（帧只落进度/事件，modifiedKeys 为空）推前者不推后者。
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
     let committedDataBucketCount = 0;
-    // 跨根 staging 作用域（仅 manualRefillEnabled 且跨根时启用；提升到函数级以便
-    // chunk 循环内 settle 与收尾共用）。non-null 断言仅在 requiresBoundaryStaging
-    // 分支内使用，普通路径保持 null。
+    // 跨根 staging 由分组执行和最终存档共用。
     let boundaryPlan: TableFillBoundaryStagingPlan_ACU | null = null;
     let stagingRun: TableFillStagingRunContext_ACU | null = null;
     let stagingSession: TableFillStagingSession_ACU | null = null;
@@ -5689,50 +5687,7 @@ export async function orchestrateManualUpdate_ACU(
                 };
             }
 
-            // 跨根 staging 判定：重填范围首个目标早于原 full checkpoint 时，
-            // 中间 bucket 若按普通 persist 写入会撞 persist 层 fail-fast（写目标早于回放根）。
-            // 必须改为边界前 stage_only（不写聊天帧）、边界处原子汇合、边界后普通 persist。
-            // 例外：清理会删除该 checkpoint 时（全选表且 checkpoint.data 不含其它表），
-            // staging 的「原 full 边界」前提在清理后消失，汇合必以 full_checkpoint_root_mismatch
-            // fail-closed。此时禁用 staging，改走普通路径 + 清理后临时根前置，由末尾
-            // commitManualRefillSheetSnapshotInRangeAtomic_ACU 以既有 fallbackRequired 分支重建根。
             const originalFullIndex = getLatestV2FullCheckpointMessageIndex_ACU(liveChat, currentIsolationKey);
-            let requiresBoundaryStaging = originalFullIndex >= 0 && contextScopeIndices.length > 0 && contextScopeIndices[0] < originalFullIndex;
-            if (!resumedSession && requiresBoundaryStaging && contextScopeIndices.includes(originalFullIndex)) {
-                // 原 checkpoint 在重填范围内：检查清理是否会删除它（checkpoint.data 的
-                // sheet 键集合是否被 targetKeys 全量覆盖）。空 data 的 full 同样会被
-                // purgeSheetKeysFromStorageFrameV2_ACU 整体删除，必须一并视为「将被清理」。
-                const originalTag = readIsolatedTagData_ACU(liveChat[originalFullIndex], currentIsolationKey) as any;
-                const originalCheckpointData = originalTag?.storageFrame?.checkpoint?.data;
-                if (originalCheckpointData && typeof originalCheckpointData === 'object' && !Array.isArray(originalCheckpointData)) {
-                    const checkpointSheetKeys = Object.keys(originalCheckpointData).filter(key => key.startsWith('sheet_'));
-                    const targetKeySet = new Set(targetKeys);
-                    const fullyCoversCheckpoint = checkpointSheetKeys.every(key => targetKeySet.has(key));
-                    if (fullyCoversCheckpoint) {
-                        logDebug_ACU(`[Manual Refill] 原 full checkpoint 位于重填范围内（#${originalFullIndex}）且目标表覆盖其全部数据表，清理将删除该 checkpoint；已禁用跨根 staging，改用清理后临时根前置。`);
-                        requiresBoundaryStaging = false;
-                    }
-                }
-            }
-            if (requiresBoundaryStaging) {
-                const templateFingerprint = getTableDataFingerprint_ACU(parseTableTemplateJson_ACU({ stripSeedRows: true }) || {});
-                boundaryPlan = planTableFillBoundaryStaging_ACU({
-                    runKind: 'manual_refill',
-                    runId: `manual-refill-${Date.now()}`,
-                    chatKey: currentChatFileIdentifier_ACU,
-                    isolationKey: currentIsolationKey,
-                    targetSheetKeys: targetKeys,
-                    templateFingerprint,
-                    messageIndices: contextScopeIndices,
-                    fullCheckpointIndices: [originalFullIndex],
-                });
-                // stagingRun（含原 full 根指纹）在破坏性清理与 runtime 重载之后才创建：
-                // 清理会改写原 full 楼层 frame 的 scheduleSummary / perSheetCheckpoints / logEntries
-                // （原 full 落在重填范围内时），若在此处就冻结指纹，边界汇合必然以
-                // full_checkpoint_fingerprint_mismatch 失败，且失败点在 pre 段全部 AI 调用之后。
-                // 指纹只应检测 staging 期间的外部改写，不应把本任务自身的清理当作外部修改。
-                logDebug_ACU(`[Manual Refill] 跨根 staging 已规划：originalFull=${originalFullIndex}, 范围 [${contextScopeIndices[0]}..${contextScopeIndices[contextScopeIndices.length - 1]}]，边界前 bucket 仅写入 staging；原 full 根指纹将在清理后冻结。`);
-            }
 
             // 重填会先删除持久化增量，不能在 SQLite runtime 尚未 ready 时进入破坏性阶段。
             // native 路径没有 SQLite 后置条件，保持既有行为。
@@ -5865,7 +5820,8 @@ export async function orchestrateManualUpdate_ACU(
             // 临时根，让后续写入有合法锚点。末尾 commitManualRefillSheetSnapshotInRangeAtomic_ACU
             // 检测到已有唯一根后走 perSheetCheckpoints rebase 路径，不再重复建根。
             // 若清理后仍有 full checkpoint（部分选表/范围未覆盖），本函数内部判定为 no-op。
-            if (manualRefillEnabled && frozenManualRefillTemplateData) {
+            let establishedFullIndex: number | undefined;
+            if (frozenManualRefillTemplateData) {
                 const rootEstablish = await establishManualRefillTemplateRoot_ACU({
                     isolationKey: currentIsolationKey,
                     targetSheetKeys: targetKeys,
@@ -5878,6 +5834,7 @@ export async function orchestrateManualUpdate_ACU(
                     return await failManualRefillSession(rootEstablish.error || '手动重填清理后建立模板临时根失败。');
                 }
                 if (rootEstablish.changed) {
+                    establishedFullIndex = rootEstablish.targetMessageIndex;
                     logDebug_ACU(`[Manual Refill] 已在 AI 楼层 #${rootEstablish.targetMessageIndex} 建立模板临时根，后续 bucket 写入将有合法锚点。`);
                 }
             }
@@ -5904,34 +5861,38 @@ export async function orchestrateManualUpdate_ACU(
                 return await failManualRefillSession(error?.message || '手动重填清理后发布交火索引失败。');
             }
 
-            // 跨根 staging 的 run 上下文在本任务全部前置改写（清理、模板临时根、reload）
-            // 之后建立：此时冻结的原 full 根指纹才等于边界汇合时 live frame 应有的指纹，
-            // 后续任何不匹配都只能来自外部改写。清理后原 full 根若已消失或位移，
-            // 边界汇合必然失败，必须在任何 AI 调用前 fail-closed（清理已发生，按已提交事实对齐运行时）。
-            if (resumedSession?.boundarySaved) boundaryCommitted = true;
-            if (boundaryPlan && !boundaryCommitted) {
-                const liveChatAfterCleanup = getChatArray_ACU();
-                const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
-                if (fullIndexAfterCleanup !== originalFullIndex) {
-                    logError_ACU(`[Manual Refill] 清理后原 full checkpoint 位置变化：清理前 #${originalFullIndex}，清理后 #${fullIndexAfterCleanup}；跨根 staging 失去汇合目标。`);
-                    return await failManualRefillSession(`手动重填清理后原 full checkpoint 位置发生变化（清理前 #${originalFullIndex}，清理后 #${fullIndexAfterCleanup}），无法建立跨根 staging 汇合目标；已在 AI 调用前停止。本次未写入任何数据时会自动回滚清理，请检查该聊天的 checkpoint 布局后重试。`);
-                }
-                const fingerprintAfterCleanup = readOriginalFullFrameFingerprint_ACU(liveChatAfterCleanup, currentIsolationKey, originalFullIndex);
-                if (!fingerprintAfterCleanup) {
-                    logError_ACU(`[Manual Refill] 清理后原 full checkpoint #${originalFullIndex} 不再是正式 full 根，无法读取指纹。`);
-                    return await failManualRefillSession(`手动重填清理后原 full checkpoint（#${originalFullIndex}）已不存在或不再是正式 full 根，无法建立跨根 staging；已在 AI 调用前停止。本次未写入任何数据时会自动回滚清理，请检查该聊天的 checkpoint 布局后重试。`);
-                }
-                stagingRun = createTableFillStagingRunContext_ACU({
-                    runId: boundaryPlan.scope.runId,
-                    chatKey: boundaryPlan.scope.chatKey,
-                    isolationKey: boundaryPlan.scope.isolationKey,
-                    targetSheetKeys: boundaryPlan.scope.targetSheetKeys,
-                    originalFullIndex: boundaryPlan.scope.originalFullIndex,
-                    originalFullFingerprint: fingerprintAfterCleanup,
-                    templateFingerprint: boundaryPlan.scope.templateFingerprint,
+            // 按清理后实际存在的完整存档点拆分批次。原本为空或仍承载进度的存档点可能保留。
+            const liveChatAfterCleanup = getChatArray_ACU();
+            const fullIndexAfterCleanup = getLatestV2FullCheckpointMessageIndex_ACU(liveChatAfterCleanup, currentIsolationKey);
+            if (fullIndexAfterCleanup !== originalFullIndex && fullIndexAfterCleanup !== establishedFullIndex) {
+                return await failManualRefillSession(`手动重填清理后原 full checkpoint 位置发生变化（清理前 #${originalFullIndex}，清理后 #${fullIndexAfterCleanup}），已在调用模型前停止。`);
+            }
+            if (fullIndexAfterCleanup > refillTargetIndex) {
+                return await failManualRefillSession('手动重填当前存档点晚于范围末尾，已在调用模型前停止。');
+            }
+            if (contextScopeIndices[0] < fullIndexAfterCleanup) {
+                boundaryPlan = planTableFillBoundaryStaging_ACU({
+                    runKind: 'manual_refill',
+                    runId: `manual-refill-${Date.now()}`,
+                    chatKey: refillChatKey,
+                    isolationKey: currentIsolationKey,
+                    targetSheetKeys: targetKeys,
+                    templateFingerprint: getTableDataFingerprint_ACU(templateData),
+                    messageIndices: contextScopeIndices,
+                    fullCheckpointIndices: [fullIndexAfterCleanup],
                 });
-                stagingSession = createTableFillStagingSession_ACU(stagingRun);
-                logDebug_ACU(`[Manual Refill] 跨根 staging 已启用：originalFull=${originalFullIndex}，原 full 根指纹已在清理后冻结（${fingerprintAfterCleanup}）。`);
+                boundaryCommitted = !groupKeys.some(key => updateGroups[key].indices[0] < fullIndexAfterCleanup);
+                if (!boundaryCommitted) {
+                    const fingerprint = readOriginalFullFrameFingerprint_ACU(liveChatAfterCleanup, currentIsolationKey, fullIndexAfterCleanup);
+                    if (!fingerprint) {
+                        return await failManualRefillSession(`手动重填无法读取清理后的完整存档点（#${fullIndexAfterCleanup}），已在调用模型前停止。`);
+                    }
+                    stagingRun = createTableFillStagingRunContext_ACU({
+                        ...boundaryPlan.scope,
+                        originalFullFingerprint: fingerprint,
+                    });
+                    stagingSession = createTableFillStagingSession_ACU(stagingRun);
+                }
             }
 
         }

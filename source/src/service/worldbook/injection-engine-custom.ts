@@ -78,7 +78,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
     }
     if (normalizeLorebookPosition_ACU(existing.position, '') !== desired.position) patch.position = desired.position;
     if (desired.depth !== undefined && (existing.depth == null || Number(existing.depth) !== desired.depth)) patch.depth = desired.depth;
-    if (existing.order == null || !Number.isFinite(Number(existing.order))) patch.order = desired.order;
+    if (existing.order == null || Number(existing.order) !== desired.order) patch.order = desired.order;
     return Object.keys(patch).length ? { uid: existing.uid, ...patch } : null;
 }
 
@@ -132,8 +132,6 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
 
       try {
           const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
-          const usedOrders = buildUsedOrderSet_ACU(allEntries);
-          
           const knownNames: string[] = Array.isArray(settings_ACU.knownCustomEntryNames) ? settings_ACU.knownCustomEntryNames : [];
           const knownNameSet = new Set(knownNames);
           const managedEntries = isImport ? [] : allEntries.filter(entry => {
@@ -144,6 +142,8 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                   || (comment.startsWith(isoPrefix) && knownNameSet.has(comment));
           });
           const uidsToDelete = new Set(managedEntries.map(entry => entry.uid));
+          // 本轮一起调整的条目可以复用自己的顺序区间。其它条目仍占用各自的位置。
+          const usedOrders = buildUsedOrderSet_ACU(allEntries.filter(entry => !uidsToDelete.has(entry.uid)));
           const otherScopeNames = knownNames.filter(name => isoPrefix ? !name.startsWith(isoPrefix) : name.startsWith('ACU-'));
 
           // [修复] 如果 mergedData 为空，清理完旧条目后直接返回，不再尝试创建新条目
@@ -708,8 +708,6 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           for (const entry of managedEntries) {
               if (!existingByComment.has(entry.comment)) existingByComment.set(entry.comment, entry);
           }
-          const preservedGroupOrders = new Map<string, number>();
-          const groupOrderKey = (entry: Record<string, any>) => JSON.stringify([entry.position, entry.depth, entry.order]);
           const creates: Record<string, any>[] = [];
           const updates: Record<string, any>[] = [];
           for (const entry of entriesToCreate) {
@@ -717,25 +715,18 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
               const isCrossfireIndex = summaryVectorIndexModeEnabled && entry === summaryIndexPlan;
               if (!existing || (isCrossfireIndex && sourceRowsRemoved)) {
                   // 来源行真的删除时换掉交火条目，作废仍握有旧条目身份的写入。
-                  const formerOrder = existing?.order == null ? NaN : Number(existing.order);
-                  creates.push(Number.isFinite(formerOrder) ? { ...entry, order: formerOrder } : entry);
+                  creates.push(entry);
                   continue;
               }
               existingByComment.delete(entry.comment);
               uidsToDelete.delete(existing.uid);
               const patch = buildCustomEntryPatch_ACU(existing, entry, isCrossfireIndex);
               if (patch) updates.push(patch);
-              if (existing.order != null && Number.isFinite(Number(existing.order))) {
-                  preservedGroupOrders.set(groupOrderKey(entry), Number(existing.order));
-              }
           }
 
           if (uidsToDelete.size > 0) await deleteLorebookEntries_ACU(primaryLorebookName, [...uidsToDelete]);
           if (updates.length > 0) await setLorebookEntries_ACU(primaryLorebookName, updates);
           if (creates.length > 0) {
-              for (const entry of creates) {
-                  entry.order = preservedGroupOrders.get(groupOrderKey(entry)) ?? entry.order;
-              }
               await createLorebookEntries_ACU(primaryLorebookName, creates);
               try {
                   const latest = await getLorebookEntries_ACU(primaryLorebookName);

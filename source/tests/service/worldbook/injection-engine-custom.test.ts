@@ -14,9 +14,7 @@ const {
   mockGetSortedSheetKeys,
   mockLogDebug, mockLogError, mockLogWarn,
   mockGetImportBatchPrefix,
-  mockEnsureExportConfigDefaults, mockNormalizePlacementConfig,
-  mockApplyPlacementToEntry,
-  mockBuildUsedOrderSet, mockAllocOrder, mockAllocConsecutiveOrderBlock,
+  mockEnsureExportConfigDefaults,
   mockGetInjectionTargetLorebook, mockGetIsolationPrefix,
   mockSplitKeywordsByComma,
   mockGetCurrentFlightModeState,
@@ -60,11 +58,6 @@ const {
     fixedIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 99991 },
     ...cfg,
   })),
-  mockNormalizePlacementConfig: vi.fn((raw: any, fallback: any) => raw || fallback || { position: 'at_depth_as_system', depth: 2, order: 10000 }),
-  mockApplyPlacementToEntry: vi.fn((entry: any, placement: any) => ({ ...entry, ...placement })),
-  mockBuildUsedOrderSet: vi.fn(() => new Set<number>()),
-  mockAllocOrder: vi.fn(() => 10001),
-  mockAllocConsecutiveOrderBlock: vi.fn(() => 100),
   mockGetInjectionTargetLorebook: vi.fn(async () => 'test-lorebook'),
   mockGetIsolationPrefix: vi.fn(() => ''),
   mockSplitKeywordsByComma: vi.fn((text: string) => {
@@ -113,19 +106,9 @@ vi.mock('../../../src/shared/constants', () => ({
   SCRIPT_ID_PREFIX_ACU: 'test-script-id',
 }));
 
-vi.mock('../../../src/service/worldbook/injection-engine-config', () => ({
-  DEFAULT_ENTRY_PLACEMENT_ACU: Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10000 }),
-  DEFAULT_EXTRA_INDEX_PLACEMENT_ACU: Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 }),
+vi.mock('../../../src/service/worldbook/injection-engine-config', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../src/service/worldbook/injection-engine-config')>(),
   ensureExportConfigDefaults_ACU: mockEnsureExportConfigDefaults,
-  normalizePlacementConfig_ACU: mockNormalizePlacementConfig,
-  normalizeLorebookPosition_ACU: (position: unknown, fallback: string) => position || fallback,
-  applyPlacementToEntry_ACU: mockApplyPlacementToEntry,
-}));
-
-vi.mock('../../../src/service/worldbook/injection-engine-order', () => ({
-  buildUsedOrderSet_ACU: mockBuildUsedOrderSet,
-  allocOrder_ACU: mockAllocOrder,
-  allocConsecutiveOrderBlock_ACU: mockAllocConsecutiveOrderBlock,
 }));
 
 vi.mock('../../../src/service/worldbook/injection-engine-state', () => ({
@@ -155,9 +138,6 @@ beforeEach(() => {
   mockGetInjectionTargetLorebook.mockResolvedValue('test-lorebook');
   mockGetIsolationPrefix.mockReturnValue('');
   mockGetLorebookEntries.mockResolvedValue([]);
-  mockBuildUsedOrderSet.mockReturnValue(new Set<number>());
-  mockAllocOrder.mockReturnValue(10001);
-  mockAllocConsecutiveOrderBlock.mockReturnValue(100);
   mockGetCurrentWorldbookConfig.mockReturnValue({ zeroTkOccupyMode: false });
   mockGetSortedSheetKeys.mockReturnValue([]);
   mockGetCurrentFlightModeState.mockReset().mockReturnValue({ enabled: false, hiddenRowIds: [], bigSummarySheetKey: '' });
@@ -236,7 +216,7 @@ describe('updateCustomTableExports_ACU', () => {
       await updateCustomTableExports_ACU(data);
 
       const created = mockCreateLorebookEntries.mock.calls[0][1];
-      const existing = created.map((entry: any, index: number) => ({ ...entry, uid: 13 + index, order: 235 + index }));
+      const existing = created.map((entry: any, index: number) => ({ ...entry, uid: 13 + index }));
       mockGetLorebookEntries.mockResolvedValue(existing);
       vi.clearAllMocks();
 
@@ -253,6 +233,41 @@ describe('updateCustomTableExports_ACU', () => {
       ]);
       expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
       expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
+    });
+
+    it('更新已有条目的顺序，保留原条目及连续表头，避开其它条目的顺序', async () => {
+      const unrelated = { uid: 99, comment: '用户条目', order: 8000 };
+      const data = {
+        sheet_0: {
+          name: '持有物品', content: [['row_id', '名称'], ['1', '铁剑']],
+          exportConfig: {
+            enabled: true, entryName: '持有物品',
+            entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          },
+        },
+      };
+      mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
+      mockGetLorebookEntries.mockResolvedValue([unrelated]);
+      await updateCustomTableExports_ACU(data);
+      const created = mockCreateLorebookEntries.mock.calls[0][1].map((entry: any, index: number) => ({ ...entry, uid: index + 1 }));
+      const [header, body] = created;
+      mockGetLorebookEntries.mockResolvedValue([unrelated, ...created]);
+      vi.clearAllMocks();
+
+      data.sheet_0.exportConfig.entryPlacement.order = 8000;
+      await updateCustomTableExports_ACU(data);
+
+      expect(mockSetLorebookEntries).toHaveBeenCalledWith('test-lorebook', [
+        { uid: header.uid, order: 8001 },
+        { uid: body.uid, order: 8002 },
+      ]);
+      expect(mockCreateLorebookEntries).not.toHaveBeenCalled();
+      expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
+
+      mockGetLorebookEntries.mockResolvedValue([unrelated, { ...header, order: 8001 }, { ...body, order: 8002 }]);
+      mockSetLorebookEntries.mockClear();
+      await updateCustomTableExports_ACU(data);
+      expect(mockSetLorebookEntries).not.toHaveBeenCalled();
     });
 
     it('整表导出隐藏 physical column 且保持右侧可见列对齐', async () => {

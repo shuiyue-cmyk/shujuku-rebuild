@@ -382,7 +382,9 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
   let content = '';
   const toolCalls: AnyRecord_ACU[] = [];
   let usage: AnyRecord_ACU | undefined;
+  let truncated = false;
   if (format === 'claude_messages') {
+    truncated = data.stop_reason === 'max_tokens' || data.stop_reason === 'model_context_window_exceeded';
     for (const block of Array.isArray(data.content) ? data.content : []) {
       if (block?.type === 'text' && typeof block.text === 'string') content += block.text;
       else if (block?.type === 'tool_use') toolCalls.push(toolCall_ACU(block.id, block.name, block.input));
@@ -418,7 +420,8 @@ export function normalizeDirectProviderReply_ACU(data: unknown, format: DirectFo
   }
   const message: AnyRecord_ACU = { role: 'assistant', content };
   if (toolCalls.length) message.tool_calls = toolCalls;
-  return { choices: [{ index: 0, message, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }], ...(usage ? { usage } : {}) };
+  const finishReason = truncated ? 'length' : toolCalls.length ? 'tool_calls' : 'stop';
+  return { choices: [{ index: 0, message, finish_reason: finishReason }], ...(usage ? { usage } : {}) };
 }
 
 /** 直接发送的连接层失败（多为服务商不允许网页跨域访问）：保留 TypeError 以沿用网络错误的重试判定。 */
