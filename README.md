@@ -26,6 +26,8 @@ https://github.com/shuiyue-cmyk/shujuku-rebuild
 
 后续更新走 TT 扩展面板（`auto_update: true`），开箱即用，无需额外导入脚本。
 
+> **Linux 兼容性**　TauriTavern 使用的网页内核 WebKitGTK 需为 2.48 或更新版本。较旧的内核可能无法解压扩展内置的 SQLite 数据库引擎，导致聊天里的表格更新无法恢复。[WebKitGTK 2.48 发布说明](https://www.webkitgtk.org/2025/04/08/webkitgtk-2.48.html)
+
 ## 问题反馈
 
 遇到问题欢迎[提交 issue](https://github.com/shuiyue-cmyk/shujuku-rebuild/issues/new)。不需要懂技术，只要帮我们做到下面两点，问题就能修得快很多：
@@ -38,9 +40,3 @@ https://github.com/shuiyue-cmyk/shujuku-rebuild
    4. 点「前往 GitHub 提交 issue」，把这个文件拖进去。传不上的话，传到你常用的网盘，把分享链接贴进来就行。
 
 没有日志、问题又复现不出来的话，我们很可能查不到原因，只能先挂起，还请理解。
-
-## 支持我
-
-我一直在用 Opencode GO 的套餐游玩酒馆，如果你喜欢这个项目，欢迎通过我的 AFF 支持我 — 使用链接一起获得5美元的额外赠金：
-
-[https://opencode.ai/go?ref=S2XBM2KR89](https://opencode.ai/go?ref=S2XBM2KR89)
