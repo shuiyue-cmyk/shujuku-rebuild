@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 
 const RAW_ACU_SQLITE_ENGINE = process.env.ACU_SQLITE_ENGINE;
 export const ACU_SQLITE_ENGINE = (RAW_ACU_SQLITE_ENGINE ?? '').trim().toLowerCase() || 'wasm';
@@ -17,10 +18,13 @@ export const SQL_WASM_IMPORT_ID =
     ? 'sql.js/dist/sql-wasm.js'
     : 'sql.js/dist/sql-asm-memory-growth.js';
 
-// 单文件分发依赖内联的 SQLite 二进制。跨站脚本入口也必须能在原地址缺少独立资源时启动。
+// 单文件分发依赖内联的 SQLite 二进制；gzip 压缩后以 base64 内联，运行时按魔数自动解压。
 export const SQL_WASM_BASE64 =
   ACU_SQLITE_ENGINE === 'wasm'
-    ? readFileSync(new URL('../node_modules/sql.js/dist/sql-wasm.wasm', import.meta.url), 'base64')
+    ? gzipSync(
+        readFileSync(new URL('../node_modules/sql.js/dist/sql-wasm.wasm', import.meta.url)),
+        { level: 9 },
+      ).toString('base64')
     : '';
 
 export const SQL_WASM_BASE64_GLOBAL = 'globalThis.__ACU_SQLITE_WASM_BASE64__';

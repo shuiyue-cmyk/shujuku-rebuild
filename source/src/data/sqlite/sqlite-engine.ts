@@ -106,7 +106,7 @@ export class SqliteEngine {
    *   会复现 test28 的 404 事故路径，绝不能静默。
    * - asm 引擎：纯 JS 无 wasm，不要求内联常量，走 locateFile 兜底（不会命中 fetch）。
    */
-  private buildInitConfig_ACU(): Parameters<typeof initSqlJs>[0] {
+  private async buildInitConfig_ACU(): Promise<Parameters<typeof initSqlJs>[0]> {
     const config: Parameters<typeof initSqlJs>[0] = {
       locateFile: (file: string) => resolveSqlWasmUrl_ACU(file),
     };
@@ -114,7 +114,7 @@ export class SqliteEngine {
     const inlineBase64 = (globalThis as any).__ACU_SQLITE_WASM_BASE64__;
     if (typeof inlineBase64 === 'string' && inlineBase64.length > 0) {
       try {
-        config.wasmBinary = decodeInlineWasmBase64_ACU(inlineBase64);
+        config.wasmBinary = await decodeInlineWasmBinary_ACU(inlineBase64);
         logDebug_ACU(`[SQLite引擎] 使用内联 wasmBinary (${config.wasmBinary.byteLength} bytes)`);
       } catch (e: any) {
         throw new SqliteRuntimeUnavailableError_ACU(
@@ -162,7 +162,8 @@ export class SqliteEngine {
       sharedSqlJsInitPromise_ACU = (async () => {
         try {
           logDebug_ACU('[SQLite引擎] 正在初始化 sql.js...');
-          const runtime = await initSqlJs(this.buildInitConfig_ACU());
+          const initConfig = await this.buildInitConfig_ACU();
+          const runtime = await initSqlJs(initConfig);
           logDebug_ACU('[SQLite引擎] sql.js 初始化成功');
           return runtime;
         } catch (e: any) {
@@ -498,11 +499,60 @@ export class SqliteEngine {
 }
 
 /**
- * 将 base64 字符串解码为 Uint8Array。
- * 优先使用全局 atob（浏览器/现代 Node）；缺失时用纯 JS 手动解码
- * （不依赖 Buffer，避免 tsconfig 未配 node 类型导致 tsc 报错）。
- * 一次性初始化调用，659KB 二进制解码为毫秒级，可接受。
+ * 解码内联 wasm 二进制：先做 base64 解码，命中 gzip 魔数（0x1f 0x8b）时自动解压，
+ * 未压缩的原始 wasm 直接透传。
  */
+async function decodeInlineWasmBinary_ACU(base64: string): Promise<Uint8Array> {
+  const bytes = decodeInlineWasmBase64_ACU(base64);
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return gunzipBytes_ACU(bytes);
+  }
+  return bytes;
+}
+
+async function gunzipBytes_ACU(bytes: Uint8Array): Promise<Uint8Array> {
+  const DecompressionStreamCtor = (globalThis as any).DecompressionStream;
+  if (typeof DecompressionStreamCtor !== 'function') {
+    throw new Error('当前运行时缺少 DecompressionStream，无法解压内联 SQLite WASM');
+  }
+  const stream = new DecompressionStreamCtor('gzip');
+  const writer = stream.writable.getWriter();
+  const reader = stream.readable.getReader();
+
+  const readAll = async (): Promise<Uint8Array> => {
+    const chunks: Uint8Array[] = [];
+    let totalLength = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      chunks.push(chunk);
+      totalLength += chunk.byteLength;
+    }
+    const out = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  };
+
+  // 读写并发执行，防止解压输出超过 TransformStream 缓冲区上限时死锁。
+  const writeAll = (async () => {
+    try {
+      await writer.write(bytes);
+      await writer.close();
+    } catch (error) {
+      try { await writer.abort(error); } catch { /* ignore */ }
+      throw error;
+    }
+  })();
+
+  const [decompressed] = await Promise.all([readAll(), writeAll]);
+  return decompressed;
+}
+
 function decodeInlineWasmBase64_ACU(base64: string): Uint8Array {
   const globalAtob = (globalThis as any).atob as ((input: string) => string) | undefined;
   if (typeof globalAtob === 'function') {
