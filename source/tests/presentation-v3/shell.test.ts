@@ -3,6 +3,8 @@
  *
  * @vitest-environment jsdom
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createV3Settings, flush, mountV3, STORAGE_KEY } from './v3-harness';
 
@@ -111,6 +113,26 @@ describe('v3 外壳', () => {
     expect(root().dataset.ubStyle).toBe('claude');
     expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).appearance.liquidGlass).toBe(false);
     expect(remounted.errors).toEqual([]);
+  });
+
+  it('液态玻璃样式遵循深色中性光学规范：不混入强调色、顶栏悬浮滚动、覆盖浮层与控件且不误伤手机目录卡片', () => {
+    const glassCss = readFileSync(resolve(process.cwd(), 'src/presentation-v3/shell/LiquidGlassStyle.vue'), 'utf8');
+
+    expect(glassCss).not.toContain('var(--ub-accent)');
+    expect(glassCss).not.toContain('224 235 255');
+    expect(glassCss).toContain('.ub-top');
+    expect(glassCss).toContain('position: absolute');
+    expect(glassCss).toContain('.ub-scroll');
+    expect(glassCss).toContain('padding-top: var(--ub-glass-top-offset)');
+    expect(glassCss).toContain('.ub-sheet__foot');
+    expect(glassCss).toContain('.ub-picker-panel');
+    expect(glassCss).toContain('.ub-mselect-panel');
+    expect(glassCss).toContain('.ub-toast');
+    expect(glassCss).toContain('.ub-seg');
+    expect(glassCss).toContain('.ub-nav--rail .ub-nav__item.is-active');
+    expect(glassCss).not.toMatch(/\[data-ub-color-scheme\]\s*\.ub-nav__item\.is-active/);
+    expect(glassCss).toContain('prefers-reduced-transparency: reduce');
+    expect(glassCss).toContain('forced-colors: active');
   });
 
   it('R10B-06：页内有未保存修改时，切页与切模式先过关闭守卫，拒绝则留在原页', async () => {

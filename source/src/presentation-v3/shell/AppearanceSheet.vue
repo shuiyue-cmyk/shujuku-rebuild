@@ -10,7 +10,7 @@
           @update:model-value="appearanceStore.setUiStyle($event as AcuUiStyle)"
         />
       </UbRow>
-      <UbRow label="液态玻璃" hint="为导航、顶栏和浮层添加玻璃高光与半透明效果，沿用当前配色。">
+      <UbRow label="液态玻璃" hint="为侧栏、悬浮顶栏、浮层与控件启用毛玻璃与边缘折光，沿用当前配色。">
         <UbSwitch
           :model-value="appearanceStore.liquidGlass"
           aria-label="液态玻璃"
