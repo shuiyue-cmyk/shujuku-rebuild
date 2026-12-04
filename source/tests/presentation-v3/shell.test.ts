@@ -4,7 +4,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createV3Settings, flush, mountV3 } from './v3-harness';
+import { createV3Settings, flush, mountV3, STORAGE_KEY } from './v3-harness';
 
 function allFeaturesSettings(): any {
   const settings = createV3Settings();
@@ -65,6 +65,52 @@ describe('v3 外壳', () => {
     await flush();
     expect(document.body.textContent).toContain('界面缩放');
     expect(document.body.textContent).not.toContain('经典');
+  });
+
+  it('外观抽屉即时切换液态玻璃，与风格和颜色独立，并在重新挂载时恢复', async () => {
+    const { mount, errors } = await mountV3({ uiState: { appearance: { liquidGlass: 'true' } } });
+    cleanup = mount.__resetAcuV2MountForTests;
+    const root = () => document.querySelector<HTMLElement>('.ub-app')!;
+    const glassSwitch = () => document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="液态玻璃"]')!;
+    const openAppearance = async () => {
+      document.querySelector<HTMLButtonElement>('.ub-rail button[title="外观与界面"]')!.click();
+      await flush();
+    };
+
+    await openAppearance();
+    expect(glassSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(root().hasAttribute('data-ub-liquid-glass')).toBe(false);
+    const scheme = root().dataset.ubColorScheme;
+    glassSwitch().click();
+    await flush();
+    expect(glassSwitch().getAttribute('aria-checked')).toBe('true');
+    expect(root().hasAttribute('data-ub-liquid-glass')).toBe(true);
+    expect(root().dataset.ubStyle).toBe('default');
+    expect(root().dataset.ubColorScheme).toBe(scheme);
+
+    const claude = Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="界面风格"] button'))
+      .find(button => button.textContent?.trim() === 'Claude')!;
+    claude.click();
+    await flush();
+    expect(root().dataset.ubStyle).toBe('claude');
+    expect(root().hasAttribute('data-ub-liquid-glass')).toBe(true);
+    const persisted = JSON.parse(localStorage.getItem(STORAGE_KEY)!);
+    expect(persisted.appearance.liquidGlass).toBe(true);
+    expect(errors).toEqual([]);
+
+    mount.__resetAcuV2MountForTests();
+    const remounted = await mountV3({ uiState: persisted });
+    cleanup = remounted.mount.__resetAcuV2MountForTests;
+    expect(root().dataset.ubStyle).toBe('claude');
+    expect(root().hasAttribute('data-ub-liquid-glass')).toBe(true);
+    await openAppearance();
+    expect(glassSwitch().getAttribute('aria-checked')).toBe('true');
+    glassSwitch().click();
+    await flush();
+    expect(root().hasAttribute('data-ub-liquid-glass')).toBe(false);
+    expect(root().dataset.ubStyle).toBe('claude');
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).appearance.liquidGlass).toBe(false);
+    expect(remounted.errors).toEqual([]);
   });
 
   it('R10B-06：页内有未保存修改时，切页与切模式先过关闭守卫，拒绝则留在原页', async () => {

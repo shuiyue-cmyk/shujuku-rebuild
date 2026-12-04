@@ -1,7 +1,7 @@
 /**
  * appearance-store — 新 UI 外观偏好。
  *
- * 界面缩放、界面风格（默认 / Claude）、Claude 风格的颜色模式与侧栏收起都是本机显示偏好，独立持久化到 acu_v2_ui_state.appearance；
+ * 本机显示偏好独立持久化到 acu_v2_ui_state.appearance；
  * 不进入主题导入/导出，也不触碰业务配置。
  */
 import { defineStore } from 'pinia';
@@ -49,6 +49,7 @@ const SECTION_KEY = 'appearance';
 interface PersistedAppearance {
   uiScale?: unknown;
   uiStyle?: unknown;
+  liquidGlass?: unknown;
   railCollapsed?: unknown;
   claudeColorMode?: unknown;
   claudeStyleSuggested?: unknown;
@@ -57,6 +58,7 @@ interface PersistedAppearance {
 interface AppearanceState {
   uiScale: AcuUiScale;
   uiStyle: AcuUiStyle;
+  liquidGlass: boolean;
   railCollapsed: boolean;
   claudeColorMode: AcuClaudeColorMode;
   /** 默认风格下选 Claude 主题时是否已提示过「有 Claude 整体风格」（只提示一次，不论是否切换） */
@@ -96,6 +98,7 @@ function readInitialAppearanceState(): AppearanceState {
   return {
     uiScale: normalizeUiScale(persisted?.uiScale),
     uiStyle: normalizeUiStyle(persisted?.uiStyle),
+    liquidGlass: persisted?.liquidGlass === true,
     railCollapsed: persisted?.railCollapsed === true,
     claudeColorMode: normalizeClaudeColorMode(persisted?.claudeColorMode),
     claudeStyleSuggested: persisted?.claudeStyleSuggested === true,
@@ -107,6 +110,7 @@ function buildPersistedAppearance(state: AppearanceState): PersistedAppearance {
   return {
     uiScale: state.uiScale,
     uiStyle: state.uiStyle,
+    liquidGlass: state.liquidGlass,
     railCollapsed: state.railCollapsed,
     claudeColorMode: state.claudeColorMode,
     claudeStyleSuggested: state.claudeStyleSuggested,
@@ -140,6 +144,11 @@ export const useAppearanceStore = defineStore('acu-v2-appearance', {
       if (!isUiStyle(value)) return;
       if (this.uiStyle === value) return;
       this.uiStyle = value;
+      this.persist();
+    },
+    setLiquidGlass(enabled: boolean): void {
+      if (this.liquidGlass === enabled) return;
+      this.liquidGlass = enabled;
       this.persist();
     },
     setClaudeColorMode(value: AcuClaudeColorMode): void {
