@@ -1,5 +1,42 @@
 <template>
   <UbSheet :is-open="isOpen" title="外观与界面" subtitle="只影响本机显示，不改动任何数据" width="460px" @close="emit('close')">
+    <UbSection title="显示">
+      <UbRow label="界面风格" hint="Claude 风格按 Claude 的界面规范重排层次、字号、控件与配色，侧栏可收起；随时可切回。">
+        <UbSegmented
+          :options="styleOptions"
+          :model-value="appearanceStore.uiStyle"
+          aria-label="界面风格"
+          size="sm"
+          @update:model-value="appearanceStore.setUiStyle($event as AcuUiStyle)"
+        />
+      </UbRow>
+      <UbRow label="液态玻璃" hint="为导航、顶栏和浮层添加玻璃高光与半透明效果，沿用当前配色。">
+        <UbSwitch
+          :model-value="appearanceStore.liquidGlass"
+          aria-label="液态玻璃"
+          @update:model-value="appearanceStore.setLiquidGlass"
+        />
+      </UbRow>
+      <UbRow label="界面缩放" :hint="`当前 ${appearanceStore.uiScaleLabel}`">
+        <UbSegmented
+          :options="scaleOptions"
+          :model-value="appearanceStore.uiScale"
+          aria-label="界面缩放"
+          size="sm"
+          @update:model-value="appearanceStore.setUiScale($event as AcuUiScale)"
+        />
+      </UbRow>
+      <UbRow label="界面模式" hint="基础模式只保留一页必要设置；高手模式展开全部功能页。">
+        <UbSegmented
+          :options="modeOptions"
+          :model-value="uiMode.mode"
+          aria-label="界面模式"
+          size="sm"
+          @update:model-value="setMode"
+        />
+      </UbRow>
+    </UbSection>
+
     <UbSection v-if="appearanceStore.isClaudeStyle" title="颜色" description="Claude 风格使用自带的 Claude 配色；外观主题在切回默认风格后才生效。">
       <UbRow label="颜色模式" hint="跟随系统时随设备的浅色 / 深色设置自动切换。">
         <UbSegmented
@@ -50,36 +87,6 @@
       <UbFileButton accept="application/json,.json" icon="fa-solid fa-download" variant="soft" block @file="importThemeFile">导入主题</UbFileButton>
     </UbSection>
 
-    <UbSection title="显示">
-      <UbRow label="界面风格" hint="Claude 风格按 Claude 的界面规范重排层次、字号、控件与配色，侧栏可收起；随时可切回。">
-        <UbSegmented
-          :options="styleOptions"
-          :model-value="appearanceStore.uiStyle"
-          aria-label="界面风格"
-          size="sm"
-          @update:model-value="appearanceStore.setUiStyle($event as AcuUiStyle)"
-        />
-      </UbRow>
-      <UbRow label="界面缩放" :hint="`当前 ${appearanceStore.uiScaleLabel}`">
-        <UbSegmented
-          :options="scaleOptions"
-          :model-value="appearanceStore.uiScale"
-          aria-label="界面缩放"
-          size="sm"
-          @update:model-value="appearanceStore.setUiScale($event as AcuUiScale)"
-        />
-      </UbRow>
-      <UbRow label="界面模式" hint="基础模式只保留一页必要设置；高手模式展开全部功能页。">
-        <UbSegmented
-          :options="modeOptions"
-          :model-value="uiMode.mode"
-          aria-label="界面模式"
-          size="sm"
-          @update:model-value="setMode"
-        />
-      </UbRow>
-    </UbSection>
-
   </UbSheet>
 </template>
 
@@ -109,6 +116,7 @@ import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
 import UbSegmented from '../ui/UbSegmented.vue';
 import UbSheet from '../ui/UbSheet.vue';
+import UbSwitch from '../ui/UbSwitch.vue';
 import { readFileText_UB, sanitizeFilename_UB } from '../ui/file-helpers';
 
 defineProps<{ isOpen: boolean }>();

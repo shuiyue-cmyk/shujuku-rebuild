@@ -1,5 +1,10 @@
 <template>
-  <div class="ub-app" :data-ub-color-scheme="effectiveTheme.colorScheme" :data-ub-style="appearanceStore.uiStyle">
+  <div
+    class="ub-app"
+    :data-ub-color-scheme="effectiveTheme.colorScheme"
+    :data-ub-style="appearanceStore.uiStyle"
+    :data-ub-liquid-glass="appearanceStore.liquidGlass ? '' : undefined"
+  >
     <div id="ub-portal" class="ub-portal"></div>
     <div v-show="rootShell.isOpen" class="ub-shell" :class="{ 'is-rail-collapsed': railCollapsed }">
       <VisualizerSurface v-if="visualizer.isActive" @close="closeApp" />
@@ -144,6 +149,7 @@ import UbIconButton from './ui/UbIconButton.vue';
 import UbToastHost from './ui/UbToastHost.vue';
 // Claude 风格只是一份全局样式（全部限定在 data-ub-style="claude" 下），随模块加载注入
 import './shell/ClaudeStyle.vue';
+import './shell/LiquidGlassStyle.vue';
 
 const emit = defineEmits<{ (event: 'close'): void }>();
 
