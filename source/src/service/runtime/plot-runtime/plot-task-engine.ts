@@ -328,6 +328,11 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       }
     }
     const agentContextMessages = contextEndIndex >= 0 ? chat.slice(0, contextEndIndex + 1) : [];
+    let aiReplyCount = 0;
+    for (let i = 0; i < agentContextMessages.length; i++) {
+      const msg = agentContextMessages[i];
+      if (isAiFloor_ACU(msg) && !msg._qrf_from_planning) aiReplyCount += 1;
+    }
 
     if (contextTurnCount > 0) {
       let aiCount = 0;
@@ -608,6 +613,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       reportWarning: runtimeOptions.reportWarning,
       seedContentForConditional,
       recentContextMessages: Array.isArray(agentContextMessages) ? agentContextMessages : [],
+      aiReplyCount,
       allTablesJson: currentJsonTableData_ACU,
     };
   }
@@ -848,11 +854,13 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       let lastInjectOnlyFragments: string[] = [];
       let lastInjectOnlyTagNames: string[] = [];
 
-      // 任务配置了 extractTags / extractInjectTags 时，要求至少摘到 1 个标签才算成功。
-      // 否则（如 API 返回 200 但内容是错误文本）会被误判成功、不重试、不阻断后续阶段。
+      // 任务配置了 extractTags / extractInjectTags 时，要求至少摘到 1 个闭合标签才算成功；
+      // 默认拦截内容为空的标签，仅在聊天里 ≤1 条 AI 回复时自动放行空 recall 标签。
       const requiredTagNames = String(normalizedTask.extractTags || '').split(',').map((s: string) => s.trim()).filter(Boolean)
         .concat(String(normalizedTask.extractInjectTags || '').split(',').map((s: string) => s.trim()).filter(Boolean));
       const requiresTags = requiredTagNames.length > 0;
+      const allowEmptyTags = normalizedTask.allowEmptyTags === true;
+      const allowEmptyRecallByFloorCount = typeof sharedContext?.aiReplyCount === 'number' && sharedContext.aiReplyCount <= 1;
 
       for (let attemptIndex = 0; attemptIndex < maxRetries; attemptIndex++) {
         checkPlotAbortRequested_ACU();
@@ -883,10 +891,22 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
             logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次回复过短: ${tempMessage.length}/${minLength}`);
           } else {
             const tagResult = extractPlotTagsFromResponse_ACU(tempMessage, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-            if (requiresTags && !Object.values(tagResult.extractedTags).some(content => String(content).trim())) {
+            const extractedEntries = Object.entries(tagResult.extractedTags);
+            if (requiresTags && extractedEntries.length === 0) {
               // API 返回了内容但配置的标签一个都没摘到（常见于 200+错误文本）→ 视为失败进重试
               lastErrorMessage = `未摘到任何 extractTags 标签（${tagResult.tagNames.join(', ')}）`;
               logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次尝试 API 返回内容长度 ${tempMessage.length} 但未摘到任何 extractTags 标签，按失败重试`);
+            } else if (
+              requiresTags
+              && !allowEmptyTags
+              && !extractedEntries.some(([tagName, content]) => (
+                String(content).trim() !== ''
+                || (allowEmptyRecallByFloorCount && tagName.trim().toLowerCase() === 'recall')
+              ))
+            ) {
+              const emptyTagNames = extractedEntries.map(([tagName]) => tagName).join(', ');
+              lastErrorMessage = `摘到的 extractTags 标签内容为空（${emptyTagNames}）`;
+              logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次尝试 API 返回内容长度 ${tempMessage.length}，摘到的标签（${emptyTagNames}）内容为空，按失败重试`);
             } else {
               rawResponse = tempMessage;
               lastExtractedTags = tagResult.extractedTags;

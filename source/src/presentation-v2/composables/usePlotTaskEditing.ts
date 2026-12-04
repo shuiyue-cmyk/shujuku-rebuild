@@ -32,6 +32,7 @@ export interface PlotTaskDraft {
   promptGroup: PlotPromptSegment[];
   extractTags: string;
   extractInjectTags: string;
+  allowEmptyTags: boolean;
   finalDirectiveTemplate: string;
   minLength: number;
   maxRetries: number;
@@ -129,6 +130,7 @@ function taskFromRaw(raw: any, index = 0): PlotTaskDraft {
     extractTags: typeof normalized.extractTags === 'string' ? normalized.extractTags : '',
     extractInjectTags:
       typeof normalized.extractInjectTags === 'string' ? normalized.extractInjectTags : '',
+    allowEmptyTags: normalized.allowEmptyTags === true,
     finalDirectiveTemplate:
       typeof normalized.finalDirectiveTemplate === 'string' ? normalized.finalDirectiveTemplate : '',
     minLength: Number.isFinite(normalized.minLength) ? Number(normalized.minLength) : 0,
@@ -164,6 +166,7 @@ function makeDefaultTask(index: number, existing: readonly PlotTaskDraft[] = [])
     promptGroup: cloneSegments(buildDefaultPlotPromptGroup_ACU()),
     extractTags: '',
     extractInjectTags: '',
+    allowEmptyTags: false,
     finalDirectiveTemplate: '',
     minLength: 0,
     maxRetries: 3,
@@ -318,6 +321,7 @@ export function usePlotTaskEditing() {
       })),
       extractTags: t.extractTags,
       extractInjectTags: t.extractInjectTags,
+      allowEmptyTags: t.allowEmptyTags === true,
       finalDirectiveTemplate: t.finalDirectiveTemplate,
       minLength: t.minLength,
       maxRetries: t.maxRetries,

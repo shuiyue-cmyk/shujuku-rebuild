@@ -115,7 +115,21 @@ describe('usePlotTaskEditing', () => {
     expect(raw.name).toBe('预设 A');
     expect(raw.plotTasks).toHaveLength(2);
     expect(raw.plotTasks[0].id).toBe('a');
+    expect(raw.plotTasks[0].allowEmptyTags).toBe(false);
     expect(raw.plotTasks[1].stage).toBe(2);
     expect(raw.finalSystemDirective).toBe('我是注入指令');
+  });
+
+  it('allowEmptyTags 默认关闭，并可通过 patchCurrent 开启并持久化', async () => {
+    const { usePlotTaskEditing } = await setup();
+    const e = usePlotTaskEditing();
+    e.loadFromRaw([{ id: 'a', name: 'A' }], '');
+    expect(e.currentTask.value?.allowEmptyTags).toBe(false);
+    e.addTask();
+    expect(e.currentTask.value?.allowEmptyTags).toBe(false);
+    e.patchCurrent({ allowEmptyTags: true });
+    const raw = e.serializeIntoPresetRaw({ name: '预设 B' });
+    expect(raw.plotTasks[0].allowEmptyTags).toBe(false);
+    expect(raw.plotTasks[1].allowEmptyTags).toBe(true);
   });
 });

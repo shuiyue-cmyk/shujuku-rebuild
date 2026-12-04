@@ -168,6 +168,11 @@ describe('normalizePlotTask_ACU', () => {
     expect(task.id).not.toContain(' ');
     expect(task.id).not.toContain('!');
   });
+
+  it('allowEmptyTags 默认关闭，显式开启时保留 true', () => {
+    expect(normalizePlotTask_ACU({ id: 't1' }).allowEmptyTags).toBe(false);
+    expect(normalizePlotTask_ACU({ id: 't2', allowEmptyTags: true }).allowEmptyTags).toBe(true);
+  });
 });
 
 // ═══ normalizePlotTasks_ACU ═══

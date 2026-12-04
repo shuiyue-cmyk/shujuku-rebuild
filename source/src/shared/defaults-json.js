@@ -173,6 +173,7 @@ import { USER_PREFILL_CONTENT_ACU } from './user-prefill.js';
       ],
       "extractTags": "recall",
       "extractInjectTags": "",
+      "allowEmptyTags": false,
       "finalDirectiveTemplate": "",
       "minLength": 0,
       "maxRetries": 3,
