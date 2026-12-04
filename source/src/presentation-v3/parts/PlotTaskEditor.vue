@@ -22,6 +22,9 @@
       <UbRow label="提取写入标签" hint="优先级高于标签摘取；留空不追加" stack>
         <UbInput :model-value="task.extractInjectTags" aria-label="提取写入标签" @change="patch({ extractInjectTags: String($event) })" />
       </UbRow>
+      <UbRow label="允许空标签" hint="默认关闭，摘到的标签内容为空将触发重试（仅 ≤1 条 AI 回复时自动放行空 recall）">
+        <UbSwitch :model-value="task.allowEmptyTags" aria-label="允许空标签" @update:model-value="patch({ allowEmptyTags: $event })" />
+      </UbRow>
     </UbSection>
 
     <UbSection

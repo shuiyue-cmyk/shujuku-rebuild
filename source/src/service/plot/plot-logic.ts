@@ -250,6 +250,7 @@ export function normalizePlotTask_ACU(task: Record<string, any> | null, { index 
       promptGroup,
       extractTags: typeof cloned.extractTags === 'string' ? cloned.extractTags : (fallback?.extractTags || ''),
       extractInjectTags: typeof cloned.extractInjectTags === 'string' ? cloned.extractInjectTags : (fallback?.extractInjectTags || ''),
+      allowEmptyTags: normalizeBooleanField_ACU(cloned, fallback || {}, 'allowEmptyTags', false),
       finalDirectiveTemplate: typeof cloned.finalDirectiveTemplate === 'string' ? cloned.finalDirectiveTemplate : (fallback?.finalDirectiveTemplate || ''),
       minLength: normalizeNonNegativeInteger_ACU(cloned.minLength, fallback?.minLength ?? 0),
       maxRetries: normalizePositiveInteger_ACU(

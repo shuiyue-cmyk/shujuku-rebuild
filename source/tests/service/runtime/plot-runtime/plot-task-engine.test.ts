@@ -457,6 +457,7 @@ beforeEach(() => {
     maxRetries: 1,
     minLength: 0,
     extractTags: '',
+    allowEmptyTags: false,
     promptGroup: [],
     ...task,
   }));
@@ -969,16 +970,81 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockSavePlotToLatestMessage).not.toHaveBeenCalled();
   });
 
-  it('空白标签不会通过剧情任务验证', async () => {
+  it('默认拦截空白标签并区分报错文案，开启允许空标签后放行', async () => {
     const tags = await vi.importActual<typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')>(
       '../../../../src/service/runtime/plot-runtime/plot-tag-utils',
     );
     mockExtractPlotTagsFromResponse.mockImplementation(tags.extractPlotTagsFromResponse_ACU);
     mockCallApiWithPlotPreset.mockResolvedValueOnce('<plan>  </plan>').mockResolvedValueOnce('<plan>有效计划</plan>');
-    const task = { id: 'plan', stage: 1, maxRetries: 2, extractTags: 'plan', promptGroup: [{ role: 'user', content: '提示' }] };
+    const task = {
+      id: 'plan',
+      stage: 1,
+      maxRetries: 2,
+      extractTags: 'plan',
+      promptGroup: [{ role: 'user', content: '提示' }],
+    };
     const result = await runPlotTasksRuntime_ACU({ tasks: [task] }, '继续');
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(2);
     expect(result.successfulResults[0].extractedTags.plan).toBe('有效计划');
+
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<plan>  </plan>');
+    const failed = await runPlotTasksRuntime_ACU({ tasks: [{ ...task, maxRetries: 1 }] }, '继续');
+    expect(failed.failedResults[0].error).toBe('摘到的 extractTags 标签内容为空（plan）');
+
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<plan>  </plan>');
+    const allowed = await runPlotTasksRuntime_ACU({ tasks: [{ ...task, maxRetries: 1, allowEmptyTags: true }] }, '继续');
+    expect(allowed.successfulResults).toHaveLength(1);
+    expect(allowed.successfulResults[0].extractedTags.plan).toBe('  ');
+  });
+
+  it('仅在 ≤1 条 AI 回复时自动放行空 recall 标签；≥2 条 AI 回复时拦截，缺失标签始终拦截', async () => {
+    const tags = await vi.importActual<typeof import('../../../../src/service/runtime/plot-runtime/plot-tag-utils')>(
+      '../../../../src/service/runtime/plot-runtime/plot-tag-utils',
+    );
+    mockExtractPlotTagsFromResponse.mockImplementation(tags.extractPlotTagsFromResponse_ACU);
+    const recallTask = {
+      id: 'plotTask2',
+      stage: 1,
+      maxRetries: 1,
+      extractTags: 'recall',
+      promptGroup: [{ role: 'user', content: '提示' }],
+    };
+
+    // 开局仅 1 条 AI 回复（含开场白）→ 空 recall 自动放行；非 recall 空标签仍拦截
+    mockGetChatArray.mockReturnValue([
+      { is_user: false, mes: '开场白' },
+      { is_user: true, mes: '继续' },
+    ]);
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<all_am>\n</all_am>\n<recall>\n</recall>');
+    const passed = await runPlotTasksRuntime_ACU({ tasks: [recallTask] }, '继续');
+    expect(passed.successfulResults).toHaveLength(1);
+    expect(passed.successfulResults[0].extractedTags.recall).toBe('\n');
+
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<plan>  </plan>');
+    const planRejected = await runPlotTasksRuntime_ACU({ tasks: [{ ...recallTask, extractTags: 'plan' }] }, '继续');
+    expect(planRejected.failedResults).toHaveLength(1);
+    expect(planRejected.failedResults[0].error).toBe('摘到的 extractTags 标签内容为空（plan）');
+
+    // 即使在 1 条 AI 回复下，完全缺失 recall 标签仍判失败
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('服务暂时不可用');
+    const missing = await runPlotTasksRuntime_ACU({ tasks: [recallTask] }, '继续');
+    expect(missing.failedResults).toHaveLength(1);
+    expect(missing.failedResults[0].error).toBe('未摘到任何 extractTags 标签（recall）');
+
+    // 2 条及以上 AI 回复 → 空 recall 不再自动放行，除非手动开启允许空标签
+    mockGetChatArray.mockReturnValue([
+      { is_user: false, mes: '前文AI-1' },
+      { is_user: false, mes: '前文AI-2' },
+      { is_user: true, mes: '继续' },
+    ]);
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<recall>\n</recall>');
+    const blocked = await runPlotTasksRuntime_ACU({ tasks: [recallTask] }, '继续');
+    expect(blocked.failedResults).toHaveLength(1);
+    expect(blocked.failedResults[0].error).toBe('摘到的 extractTags 标签内容为空（recall）');
+
+    mockCallApiWithPlotPreset.mockResolvedValueOnce('<recall>\n</recall>');
+    const explicitlyAllowed = await runPlotTasksRuntime_ACU({ tasks: [{ ...recallTask, allowEmptyTags: true }] }, '继续');
+    expect(explicitlyAllowed.successfulResults).toHaveLength(1);
   });
 
   it('旧输入包装后追加的新输入必须保留（移植上游 3c4cc0b2）', async () => {
