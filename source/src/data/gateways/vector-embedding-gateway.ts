@@ -1,5 +1,6 @@
 import { isCrossOriginFetchRejection_ACU, VECTOR_CROSS_ORIGIN_FAILURE_HINT_ACU } from '../../shared/vector-cross-origin-error';
 import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
+import { finishApiCallLog_ACU, startApiCallLog_ACU } from '../../shared/api-call-log';
 
 export type VectorEmbeddingErrorKind_ACU =
     | 'credential' | 'request' | 'provider-contract' | 'retryable' | 'limited-retryable';
@@ -192,6 +193,17 @@ async function requestEmbeddingsOnce_ACU(
     // 端点安全校验：与主 API 同口径（仅 http(s)、拒私网/回环/非标端口）。守卫抛错即 fail-closed，
     // 避免用户可配置端点被指向内网，或在非 TLS 端点上明文外发 Authorization。
     assertSafeHttpEndpoint_ACU(endpoint);
+    const logId = startApiCallLog_ACU({
+        channel: 'direct',
+        kind: 'embedding',
+        source: '向量化',
+        model,
+        stream: false,
+        method: 'POST',
+        url: endpoint,
+        requestHeaders: headers,
+        requestBody: { model, input },
+    });
     // 看门狗覆盖「fetch＋响应体消费」整段：成功路径行为不变，只是解除时机移到读完正文之后。
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), VECTOR_EMBEDDING_TIMEOUT_MS_ACU);
@@ -231,17 +243,36 @@ async function requestEmbeddingsOnce_ACU(
                 model,
             });
         }
+        const dims = normalized[0]?.embedding.length ?? 0;
+        const summary = `返回 ${normalized.length} 条向量（维度 ${dims}）`;
+        finishApiCallLog_ACU(logId, {
+            status: 'success',
+            httpStatus: response.status,
+            responseText: summary,
+            responseRawText: summary,
+        });
         return normalized;
     } catch (error: any) {
-        if (isVectorEmbeddingError_ACU(error)) throw error;
+        if (isVectorEmbeddingError_ACU(error)) {
+            finishApiCallLog_ACU(logId, {
+                status: 'error',
+                ...(error.httpStatus !== null ? { httpStatus: error.httpStatus } : {}),
+                ...(error.providerMessage ? { responseRawText: error.providerMessage } : {}),
+                error: error.message,
+            });
+            throw error;
+        }
         if (error?.name === 'AbortError') {
-            throw new VectorEmbeddingError_ACU({
+            const timeoutErr = new VectorEmbeddingError_ACU({
                 kind: 'retryable',
                 message: `Embedding 请求超时（${VECTOR_EMBEDDING_TIMEOUT_MS_ACU}ms，已中断）：目标服务响应过慢或网络不通。请稍后重试；持续超时请检查本机网络/代理，或换用响应更快的 embedding 服务。网关内将自动快速重试一次。`,
                 endpoint,
                 model,
             });
+            finishApiCallLog_ACU(logId, { status: 'error', error: timeoutErr.message });
+            throw timeoutErr;
         }
+        finishApiCallLog_ACU(logId, { status: 'error', error: String(error?.message || error || 'Embedding 请求失败') });
         throw error;
     } finally {
         clearTimeout(timer);

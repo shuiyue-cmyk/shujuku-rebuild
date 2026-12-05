@@ -18,6 +18,7 @@ import { buildDirectModelListRequest_ACU, directUnreachableHint_ACU, usesGoogleG
 import type { ApiSendChannel_ACU } from '../settings/api-preset-service';
 import { hashUserInput_ACU, logDebug_ACU } from '../../shared/utils';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
+import { finishApiCallLog_ACU, startApiCallLog_ACU } from '../../shared/api-call-log';
 
 // ============================================================
 // 模型列表获取
@@ -162,12 +163,25 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
     const probeTimer = setTimeout(() => controller.abort(), MODEL_PROBE_TIMEOUT_MS_ACU);
     let response: Response;
     let direct: { url: string; headers: Array<[string, string]> } | null = null;
+    let logId: number | undefined;
     try {
         // 数据库直接发送：直接 GET 端点的模型列表（不经酒馆、不带宿主请求头与 Cookie）。
         // 附加请求标头格式不对时同样落进下方 catch，按结构化失败返回。
         direct = sendChannel === 'direct'
             ? buildDirectModelListRequest_ACU(apiUrl, sanitizedKey, customApiFormat, body.custom_include_headers)
             : null;
+        logId = startApiCallLog_ACU({
+            channel: sendChannel,
+            kind: 'models',
+            source: '拉取模型',
+            format: normalizeStatusCustomApiFormat_ACU(customApiFormat) || 'openai_compat',
+            stream: false,
+            method: direct ? 'GET' : 'POST',
+            url: direct ? direct.url : apiUrl,
+            ...(direct ? {} : { proxyPath: statusUrl }),
+            requestHeaders: direct ? direct.headers : body.custom_include_headers,
+            ...(direct ? {} : { requestBody: body }),
+        });
         response = direct
             ? await fetch(direct.url, {
                 method: 'GET',
@@ -186,14 +200,30 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
     } catch (e: any) {
         clearTimeout(probeTimer);
         if (sendChannel === 'direct' && !isProbeAbort_ACU(e)) {
+            const errMsg = direct ? directUnreachableHint_ACU(direct.url, String(e?.message || '')) : String(e?.message || e);
+            if (logId === undefined) {
+                logId = startApiCallLog_ACU({
+                    channel: sendChannel,
+                    kind: 'models',
+                    source: '拉取模型',
+                    format: normalizeStatusCustomApiFormat_ACU(customApiFormat) || 'openai_compat',
+                    stream: false,
+                    method: 'GET',
+                    url: apiUrl,
+                });
+            }
+            finishApiCallLog_ACU(logId, { status: 'error', error: errMsg });
             // 直接发送的连接层失败（多为跨域被拦）：返回结构化失败，界面落到错误态而不是停在加载中。
-            return { success: false, error: direct ? directUnreachableHint_ACU(direct.url, String(e?.message || '')) : String(e?.message || e) };
+            return { success: false, error: errMsg };
         }
         // 仅折叠探活中断为结构化失败（返回 FetchModelsResult，调用方 UI 才能正确落到错误态）；
         // 其余网络层异常保持原有抛出行为不变。
         if (e?.name === 'AbortError' || /abort/i.test(String(e?.message || ''))) {
-            return { success: false, error: `API 端点状态检查超时：${MODEL_PROBE_TIMEOUT_MS_ACU / 1000} 秒内无响应，请检查端点地址与网络后重试。（若 TauriTavern 弹出了「允许连接到自定义端点？」授权窗，等待授权同样计入这段时间——请先在弹窗中点击「信任并连接」再重试）` };
+            const timeoutMsg = `API 端点状态检查超时：${MODEL_PROBE_TIMEOUT_MS_ACU / 1000} 秒内无响应，请检查端点地址与网络后重试。（若 TauriTavern 弹出了「允许连接到自定义端点？」授权窗，等待授权同样计入这段时间——请先在弹窗中点击「信任并连接」再重试）`;
+            finishApiCallLog_ACU(logId, { status: 'error', error: timeoutMsg });
+            return { success: false, error: timeoutMsg };
         }
+        finishApiCallLog_ACU(logId, { status: 'error', error: String(e?.message || e || '网络请求失败') });
         throw e;
     }
 
@@ -224,17 +254,23 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
             } else if (status === 404) {
                 errorMessage += ' 请检查接口地址是否完整、模型名是否存在（404 not found：模型不存在或地址错误，可点「拉取模型列表」重选）。';
             }
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: status, responseRawText: errorText, error: errorMessage });
             return { success: false, error: errorMessage };
         }
 
         const data = await response.json();
         logDebug_ACU('获取到的模型数据:', data);
 
+        let rawDataJson: string | undefined;
+        try { rawDataJson = JSON.stringify(data, null, 2); } catch { /* 忽略序列化失败 */ }
+
         // TT 2.3.0 起连接用户自定义端点需在宿主原生弹窗里「信任并连接」（SSRF 加固）；用户点「取消」时
         // status 路由以 HTTP 200 + { cancelled: true, data: [] } 返回。此处必须指向那个弹窗——否则
         // 用户只会看到「列表为空」，不知道第一步该做什么。
         if (data && data.cancelled === true) {
-            return { success: false, error: '已取消连接自定义端点。请在 TauriTavern 弹出的「允许连接到自定义端点？」授权窗中点击「信任并连接」后重试。' };
+            const cancelledMsg = '已取消连接自定义端点。请在 TauriTavern 弹出的「允许连接到自定义端点？」授权窗中点击「信任并连接」后重试。';
+            finishApiCallLog_ACU(logId, { status: 'aborted', httpStatus: response.status, responseRawText: rawDataJson, error: cancelledMsg });
+            return { success: false, error: cancelledMsg };
         }
 
         let modelsList: any[] = [];
@@ -252,12 +288,26 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
             .filter(Boolean);
 
         if (modelNames.length === 0) {
-            return { success: false, error: '未能解析模型数据或列表为空。' };
+            const emptyMsg = '未能解析模型数据或列表为空。';
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, responseRawText: rawDataJson, error: emptyMsg });
+            return { success: false, error: emptyMsg };
         }
 
+        const previewList = modelNames.slice(0, 20).join(', ') + (modelNames.length > 20 ? ` …（共 ${modelNames.length} 个）` : '');
+        finishApiCallLog_ACU(logId, {
+            status: 'success',
+            httpStatus: response.status,
+            responseText: `获取到 ${modelNames.length} 个模型：${previewList}`,
+            responseRawText: rawDataJson,
+        });
         return { success: true, models: modelNames };
     } catch (bodyError: any) {
-        if (isProbeAbort_ACU(bodyError)) return probeTimeoutResult_ACU();
+        if (isProbeAbort_ACU(bodyError)) {
+            const timeout = probeTimeoutResult_ACU();
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: timeout.error });
+            return timeout;
+        }
+        finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: String(bodyError?.message || bodyError || '解析模型列表失败') });
         throw bodyError;
     } finally {
         clearTimeout(probeTimer);

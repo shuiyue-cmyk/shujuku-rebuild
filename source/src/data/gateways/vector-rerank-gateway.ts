@@ -1,5 +1,6 @@
 import { isCrossOriginFetchRejection_ACU, VECTOR_CROSS_ORIGIN_FAILURE_HINT_ACU } from '../../shared/vector-cross-origin-error';
 import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
+import { finishApiCallLog_ACU, startApiCallLog_ACU } from '../../shared/api-call-log';
 
 /** Rerank 请求超时上界；超时抛错由调用方回退到 embedding 排序。 */
 const VECTOR_RERANK_TIMEOUT_MS_ACU = 30_000;
@@ -119,6 +120,18 @@ async function requestRerankBatch_ACU(request: RerankBatchRequest_ACU): Promise<
     // 端点安全校验：与主 API 同口径（仅 http(s)、拒私网/回环/非标端口）。守卫抛错即 fail-closed，
     // 避免用户可配置端点被指向内网，或在非 TLS 端点上明文外发 Authorization。
     assertSafeHttpEndpoint_ACU(request.endpoint);
+    const reqHeaders = buildRerankHeaders_ACU(request.apiKey);
+    const logId = startApiCallLog_ACU({
+        channel: 'direct',
+        kind: 'rerank',
+        source: '向量重排',
+        model: request.model,
+        stream: false,
+        method: 'POST',
+        url: request.endpoint,
+        requestHeaders: reqHeaders,
+        requestBody: payload,
+    });
     // 超时可中断：rerank 在发送前同步链路上，挂起的上游不允许无限阻塞生成。
     // 看门狗覆盖「fetch＋响应体消费」整段：只包 fetch 的话，上游只回响应头、
     // 正文停滞时计时器已解除，请求永久挂起。成功路径行为不变。
@@ -133,39 +146,60 @@ async function requestRerankBatch_ACU(request: RerankBatchRequest_ACU): Promise<
             response = await fetch(request.endpoint, {
                 method: 'POST',
                 redirect: 'error', // 307/308 会把 POST 原样重放到重定向目标：SSRF 守卫只校发起前 URL，禁止重定向
-                headers: buildRerankHeaders_ACU(request.apiKey),
+                headers: reqHeaders,
                 body: JSON.stringify(payload),
                 signal: controller.signal,
             });
         } catch (error: any) {
             const rawReason = error?.message || String(error || '未知错误');
             // 既有分类点：跨源被拒与真断网在浏览器侧同形（不透明 TypeError），归类为 CORS 并给出处置建议。
-            throw new Error(error?.name === 'AbortError'
+            const errMsg = error?.name === 'AbortError'
                 ? `Rerank 请求超时（${VECTOR_RERANK_TIMEOUT_MS_ACU}ms，${request.batchLabel}），已中断。`
                 : isCrossOriginFetchRejection_ACU(error)
                     ? `Rerank 请求网络失败（${rawReason}，${request.batchLabel}）：${VECTOR_CROSS_ORIGIN_FAILURE_HINT_ACU}`
-                    : `Rerank 请求网络失败（${request.batchLabel}）：${rawReason}`);
+                    : `Rerank 请求网络失败（${request.batchLabel}）：${rawReason}`;
+            finishApiCallLog_ACU(logId, { status: 'error', error: errMsg });
+            throw new Error(errMsg);
         }
 
         if (!response.ok) {
             const detail = await response.text().catch((bodyError: any): string => {
-                if (bodyError?.name === 'AbortError') throw rerankTimeout_ACU();
+                if (bodyError?.name === 'AbortError') {
+                    const timeoutErr = rerankTimeout_ACU();
+                    finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: timeoutErr.message });
+                    throw timeoutErr;
+                }
                 return response.statusText;
             });
-            throw new Error(`Rerank 请求失败（${request.batchLabel}）: ${response.status} ${detail}`);
+            const errMsg = `Rerank 请求失败（${request.batchLabel}）: ${response.status} ${detail}`;
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, responseRawText: detail, error: errMsg });
+            throw new Error(errMsg);
         }
 
         const rawBody = await response.text().catch((bodyError: any): string => {
-            if (bodyError?.name === 'AbortError') throw rerankTimeout_ACU();
+            if (bodyError?.name === 'AbortError') {
+                const timeoutErr = rerankTimeout_ACU();
+                finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: timeoutErr.message });
+                throw timeoutErr;
+            }
             return '';
         });
         let responsePayload: any;
         try {
             responsePayload = JSON.parse(rawBody);
         } catch (_error) {
-            throw new Error(`Rerank 响应不是合法 JSON（${request.batchLabel}，前 200 字符：${rawBody.slice(0, 200)}）。`);
+            const errMsg = `Rerank 响应不是合法 JSON（${request.batchLabel}，前 200 字符：${rawBody.slice(0, 200)}）。`;
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, responseRawText: rawBody, error: errMsg });
+            throw new Error(errMsg);
         }
-        return extractRerankResults_ACU(responsePayload);
+        const results = extractRerankResults_ACU(responsePayload);
+        finishApiCallLog_ACU(logId, {
+            status: 'success',
+            httpStatus: response.status,
+            responseText: `返回 ${results.length} 条重排评分（${request.batchLabel}）`,
+            responseRawText: rawBody,
+        });
+        return results;
     } finally {
         clearTimeout(timer);
     }

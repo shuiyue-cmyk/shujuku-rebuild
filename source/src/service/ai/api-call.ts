@@ -9,6 +9,12 @@ import { assertSafeHttpEndpoint_ACU, logDebug_ACU, logWarn_ACU } from '../../sha
 import { resolveApiConfigByPreset_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU } from '../settings/api-preset-service';
 import { acquirePresetRateLimitSlot_ACU } from './preset-rate-limiter';
 import { isDebugLogEnabled, maskSensitiveText_ACU } from '../../shared/log-buffer';
+import {
+  finishApiCallLog_ACU,
+  getApiCallLogId_ACU,
+  getBodyApiCallLogId_ACU,
+  registerApiCallBodyMeta_ACU,
+} from '../../shared/api-call-log';
 import { markDirectSendBody_ACU, sendChatCompletionBody_ACU, usesGoogleGeminiApiKey_ACU } from './direct-send';
 import { withExtraPrompts_ACU } from './scope-guard-prompt';
 
@@ -429,7 +435,7 @@ function resolveReasoningControl_ACU(
 export function buildCustomApiRequestBody_ACU(
   messages: any[],
   effectiveApiConfig: any,
-  overrides?: { maxTokens?: number; temperature?: number; topP?: number; stripModelPrefix?: boolean; nonPrefillSupport?: boolean; promptCacheKey?: string; includeStreamUsage?: boolean; responseFormat?: Record<string, any>; sessionNamespace?: string; tools?: unknown; toolChoice?: unknown }
+  overrides?: { maxTokens?: number; temperature?: number; topP?: number; stripModelPrefix?: boolean; nonPrefillSupport?: boolean; promptCacheKey?: string; includeStreamUsage?: boolean; responseFormat?: Record<string, any>; sessionNamespace?: string; tools?: unknown; toolChoice?: unknown; callSource?: string; presetName?: string }
 ): Record<string, any> {
   const opts = overrides || {};
   if (effectiveApiConfig?.url) {
@@ -599,6 +605,11 @@ export function buildCustomApiRequestBody_ACU(
 
   // 发送方式（预设级）：数据库直接发送时登记请求体，发送口据此直连端点；转接时请求体逐字不变。
   if (sendChannel_ACU === 'direct') markDirectSendBody_ACU(body);
+  registerApiCallBodyMeta_ACU(body, {
+    sessionNamespace: opts.sessionNamespace,
+    source: opts.callSource,
+    presetName: opts.presetName,
+  });
 
   logDebug_ACU(`[API] 构建请求体: channel=${sendChannel_ACU}, model=${model}, reasoning_effort=${'reasoning_effort' in body ? String(body.reasoning_effort) : '(auto 省略)'}, stream=${body.stream}, temperature=${body.temperature}, max_tokens=${body.max_tokens}, exclude=${body.custom_exclude_body ? '有' : '无'}`);
   if (isDebugLogEnabled()) {
@@ -645,12 +656,30 @@ export async function postChatCompletion_ACU(body: unknown, signal?: AbortSignal
         logWarn_ACU(`[postChatCompletion] 网络请求失败: ${String(e?.message || e?.name || 'unknown')}`, { aborted: e?.name === 'AbortError' || String(e?.message || '').toLowerCase().includes('aborted') });
         throw e;
     }
+    const logId = getApiCallLogId_ACU(res);
     if (!res.ok) {
         const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await res.text());
-        throw new AgentApiHttpError_ACU(res.status, `API请求失败: ${res.status} ${errTxt}`);
+        const message = `API请求失败: ${res.status} ${errTxt}`;
+        finishApiCallLog_ACU(logId, { status: 'error', httpStatus: res.status, responseRawText: errTxt, error: message });
+        throw new AgentApiHttpError_ACU(res.status, message);
     }
     const requestWantsStream = (body as any)?.stream === true;
-    return handleApiResponse_ACU(res, requestWantsStream);
+    try {
+        const content = await handleApiResponse_ACU(res, requestWantsStream);
+        finishApiCallLog_ACU(logId, {
+            status: 'success',
+            httpStatus: res.status,
+            ...(typeof content === 'string' ? { responseText: content } : {}),
+        });
+        return content;
+    } catch (e: any) {
+        finishApiCallLog_ACU(logId, {
+            status: e?.name === 'AbortError' ? 'aborted' : 'error',
+            httpStatus: res.status,
+            error: String(e?.message || e || '响应解析失败'),
+        });
+        throw e;
+    }
 }
 
 /** 非流式回合：正文 + 归一化后的原生工具调用（arguments 恒为字符串）。 */
@@ -701,14 +730,22 @@ export async function postChatCompletionTurn_ACU(body: unknown, signal?: AbortSi
         logWarn_ACU(`[postChatCompletionTurn] 网络请求失败: ${String(e?.message || e?.name || 'unknown')}`, { aborted: e?.name === 'AbortError' || String(e?.message || '').toLowerCase().includes('aborted') });
         throw e;
     }
+    const logId = getApiCallLogId_ACU(res);
     if (!res.ok) {
         const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await res.text());
-        throw new AgentApiHttpError_ACU(res.status, `API请求失败: ${res.status} ${errTxt}`);
+        const message = `API请求失败: ${res.status} ${errTxt}`;
+        finishApiCallLog_ACU(logId, { status: 'error', httpStatus: res.status, responseRawText: errTxt, error: message });
+        throw new AgentApiHttpError_ACU(res.status, message);
     }
     let data: unknown;
     try {
         data = await res.json();
     } catch (e: any) {
+        finishApiCallLog_ACU(logId, {
+            status: e?.name === 'AbortError' ? 'aborted' : 'error',
+            httpStatus: res.status,
+            error: String(e?.message || e || '响应 JSON 解析失败'),
+        });
         if (e?.name === 'AbortError') throw e;
         logWarn_ACU('[postChatCompletionTurn] Failed to parse response:', e);
         return null;
@@ -717,7 +754,23 @@ export async function postChatCompletionTurn_ACU(body: unknown, signal?: AbortSi
     if (turnUsage && onUsage) {
         try { onUsage(turnUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
     }
-    return parseNonStreamChatTurn_ACU(data);
+    const turn = parseNonStreamChatTurn_ACU(data);
+    let rawJson: string | undefined;
+    if (logId !== undefined) {
+        try { rawJson = JSON.stringify(data, null, 2); } catch { /* 忽略序列化失败 */ }
+    }
+    finishApiCallLog_ACU(logId, {
+        status: 'success',
+        httpStatus: res.status,
+        ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
+        ...(turn ? {
+            responseText: turn.content,
+            ...(turn.reasoningContent ? { reasoningText: turn.reasoningContent } : {}),
+            ...(turn.toolCalls.length ? { responseToolCalls: turn.toolCalls } : {}),
+        } : {}),
+        ...(turnUsage ? { usage: turnUsage } : {}),
+    });
+    return turn;
 }
 
 /**
@@ -739,7 +792,11 @@ export async function callApiWithPlotPreset_ACU(messages: any[], presetName?: st
         throw new Error('自定义API的URL或模型未配置。');
     }
 
-    const requestBody = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, { nonPrefillSupport: apiPresetConfig.nonPrefillSupport, sessionNamespace: 'plot' });
+    const requestBody = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, {
+        nonPrefillSupport: apiPresetConfig.nonPrefillSupport,
+        sessionNamespace: 'plot',
+        presetName: effectivePresetName || '当前配置',
+    });
 
     // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
     if (apiPresetConfig.publicServiceMode) {
@@ -800,7 +857,14 @@ export async function callAIWithPreset_ACU(messages: any[], presetName: string =
         throw new Error('自定义API的URL或模型未配置。');
     }
 
-    const body = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, { maxTokens, stripModelPrefix: false, nonPrefillSupport: apiPresetConfig.nonPrefillSupport, ...(options?.needsJsonFormat === true && apiPresetConfig.jsonFormatOutput === true ? { responseFormat: JSON_OBJECT_RESPONSE_FORMAT_ACU } : {}), ...(options?.sessionNamespace ? { sessionNamespace: options.sessionNamespace } : {}) });
+    const body = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, {
+        maxTokens,
+        stripModelPrefix: false,
+        nonPrefillSupport: apiPresetConfig.nonPrefillSupport,
+        presetName: presetName || '当前配置',
+        ...(options?.needsJsonFormat === true && apiPresetConfig.jsonFormatOutput === true ? { responseFormat: JSON_OBJECT_RESPONSE_FORMAT_ACU } : {}),
+        ...(options?.sessionNamespace ? { sessionNamespace: options.sessionNamespace } : {}),
+    });
 
     // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
     if (apiPresetConfig.publicServiceMode) {
@@ -854,7 +918,7 @@ export async function testApiConnection_ACU(
         const body = buildCustomApiRequestBody_ACU(
             [{ role: 'user', content: '这是一条连接测试，请只回复「连接成功」。' }],
             apiConfig,
-            { maxTokens, stripModelPrefix: false, nonPrefillSupport: options?.nonPrefillSupport === true },
+            { maxTokens, stripModelPrefix: false, nonPrefillSupport: options?.nonPrefillSupport === true, callSource: '连接测试' },
         );
         const content = await postChatCompletion_ACU(body, controller.signal);
         const reply = typeof content === 'string' ? content.trim() : '';
@@ -992,6 +1056,7 @@ export async function callAIWithResolvedPreset_ACU(
         stripModelPrefix: false,
         // 预设级非预填充透传（与 callAIWithPreset_ACU 对齐）；缺省时 build 内回退全局设置。
         nonPrefillSupport: resolved.nonPrefillSupport,
+        presetName: resolved.presetName || '当前配置',
         promptCacheKey: extras?.promptCacheKey,
         ...(extras?.sessionNamespace ? { sessionNamespace: extras.sessionNamespace } : {}),
         // usage 回调在场时才请求流式 usage chunk：不改变没有订阅方时的请求体。
@@ -1032,15 +1097,19 @@ export async function callAIWithResolvedPreset_ACU(
             // 不依赖中文文案正则；外部取消已在上方按 AbortError 先行返回，走不到这里。
             const timeout = new Error(`内部 AI 请求超时（${timeoutMs / 1000}s 无响应），已中断。`);
             timeout.name = 'TimeoutError';
+            finishApiCallLog_ACU(getBodyApiCallLogId_ACU(body), { status: 'error', error: timeout.message, forceStatus: true });
             throw timeout;
         }
         throw error;
       }
+      const logId = getApiCallLogId_ACU(response);
       try {
         if (!response.ok) {
             const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await response.text());
+            const message = `API 请求失败: ${response.status} ${errTxt}`;
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, responseRawText: errTxt, error: message });
             // 带 status 抛出：重试方据此区分 401/403/404 这类必然失败的配置错误。
-            throw new AgentApiHttpError_ACU(response.status, `API 请求失败: ${response.status} ${errTxt}`);
+            throw new AgentApiHttpError_ACU(response.status, message);
         }
         assertNotAborted_ACU(signal);
         // 响应头已到：转入空闲计时，流式每收到一块数据续期一次。
@@ -1048,12 +1117,19 @@ export async function callAIWithResolvedPreset_ACU(
         const content = await handleApiResponse_ACU(response, requestWantsStream, lifecycle?.onUsage, {
           onProgress: () => armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU),
         });
-        return typeof content === 'string' && content.trim() ? content.trim() : null;
+        const trimmed = typeof content === 'string' && content.trim() ? content.trim() : null;
+        finishApiCallLog_ACU(logId, {
+          status: 'success',
+          httpStatus: response.status,
+          ...(typeof content === 'string' ? { responseText: content } : {}),
+        });
+        return trimmed;
       } catch (error: any) {
         // 响应体读取阶段被外部 signal 取消时，与 fetch 阶段使用同一用户取消语义。
         if (error?.name === 'AbortError' && signal?.aborted) {
           const cancelled = new Error('请求已取消');
           cancelled.name = 'AbortError';
+          finishApiCallLog_ACU(logId, { status: 'aborted', httpStatus: response.status, error: cancelled.message });
           throw cancelled;
         }
         // 响应体读取阶段被超时计时器掐断：报超时而不是底层网络错文。
@@ -1061,7 +1137,11 @@ export async function callAIWithResolvedPreset_ACU(
         if (error?.name === 'AbortError' && timeoutController.signal.aborted) {
             const timeout = new Error(`内部 AI 请求超时（${timeoutMs / 1000}s 未收到新数据），已中断。`);
             timeout.name = 'TimeoutError';
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: timeout.message });
             throw timeout;
+        }
+        if (!(error instanceof AgentApiHttpError_ACU)) {
+          finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: String(error?.message || error || '响应处理失败') });
         }
         throw error;
       }

@@ -1,6 +1,7 @@
 export const advancedToolsCopy = {
   nav: {
     sql: "SQL 控制台",
+    apiLogs: "API 调用日志",
     logs: "运行日志",
     debug: "Debug",
   },
@@ -9,6 +10,11 @@ export const advancedToolsCopy = {
       title: "SQL 控制台",
       description:
         "直接在当前聊天数据库执行 SQLite 运行库。执行报错时先检查结果区，再确认表名、列名和当前聊天是否已经加载表格。",
+    },
+    apiLogs: {
+      title: "API 调用日志",
+      description:
+        "查看数据库发出的 API 请求与回复，同时覆盖数据库直接发送与经酒馆转接发送。点任意记录查看完整提示词、请求体、回复与报错；密钥与鉴权标头自动打码。",
     },
     logs: {
       title: "运行日志",
