@@ -75,6 +75,8 @@
       </div>
     </UbSection>
 
+    <ApiCallLogSection />
+
     <UbSection id="at-logs" :title="copy.panels.logs.title" :description="copy.panels.logs.description" icon="fa-solid fa-scroll">
       <template #actions>
         <UbBadge :variant="logFlow.paused.value ? 'warning' : 'success'">{{ logFlow.statusLabel.value }}</UbBadge>
@@ -178,6 +180,7 @@ import UbSection from '../ui/UbSection.vue';
 import UbSelect from '../ui/UbSelect.vue';
 import UbSwitch from '../ui/UbSwitch.vue';
 import UbTextarea from '../ui/UbTextarea.vue';
+import ApiCallLogSection from '../parts/ApiCallLogSection.vue';
 
 const sqlFlow = useSqlConsole();
 const logFlow = useLogViewer();
@@ -214,6 +217,7 @@ async function toggleDebug(): Promise<void> {
 
 const sections = [
   { id: 'at-sql', label: copy.nav.sql },
+  { id: 'at-api-logs', label: copy.nav.apiLogs },
   { id: 'at-logs', label: copy.nav.logs },
   { id: 'at-debug', label: copy.nav.debug },
 ];

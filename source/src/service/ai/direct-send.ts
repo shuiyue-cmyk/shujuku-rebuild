@@ -12,6 +12,17 @@
 
 import { parse as parseYaml_ACU } from 'yaml';
 import { getHostRequestHeaders_ACU } from '../../data/gateways/ai-gateway';
+import {
+  attachApiCallLogId_ACU,
+  attachBodyApiCallLogId_ACU,
+  finishApiCallLog_ACU,
+  getApiCallBodyMeta_ACU,
+  resolveApiCallSourceLabel_ACU,
+  startApiCallLog_ACU,
+  updateApiCallLog_ACU,
+  type ApiCallToolCall_ACU,
+  type ApiCallUsage_ACU,
+} from '../../shared/api-call-log';
 
 const TAVERN_GENERATE_URL_ACU = '/api/backends/chat-completions/generate';
 const ANTHROPIC_VERSION_ACU = '2023-06-01';
@@ -457,27 +468,170 @@ function directNetworkError_ACU(error: unknown, url: string): unknown {
   return new TypeError(directUnreachableHint_ACU(url, error.message));
 }
 
+function extractUsageForLog_ACU(raw: unknown): ApiCallUsage_ACU | undefined {
+  if (!isRecord_ACU(raw)) return undefined;
+  const toInt = (v: unknown): number | undefined => (
+    typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0 ? v : undefined
+  );
+  const first = (...vals: unknown[]): number | undefined => {
+    for (const v of vals) {
+      const n = toInt(v);
+      if (n !== undefined) return n;
+    }
+    return undefined;
+  };
+  const promptTokens = first(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount, raw.total_input_tokens);
+  const completionTokens = first(raw.completion_tokens, raw.output_tokens, raw.candidatesTokenCount, raw.total_output_tokens);
+  const cachedTokens = first(
+    (raw.prompt_tokens_details as AnyRecord_ACU | undefined)?.cached_tokens,
+    (raw.input_tokens_details as AnyRecord_ACU | undefined)?.cached_tokens,
+    raw.cache_read_input_tokens,
+    raw.prompt_cache_hit_tokens,
+    raw.cachedContentTokenCount,
+  );
+  const cacheWriteTokens = first(
+    raw.cache_creation_input_tokens,
+    raw.cache_write_input_tokens,
+    raw.cache_write_tokens,
+  );
+  const usage: ApiCallUsage_ACU = {};
+  if (promptTokens !== undefined) usage.promptTokens = promptTokens;
+  if (completionTokens !== undefined) usage.completionTokens = completionTokens;
+  if (cachedTokens !== undefined) usage.cachedTokens = cachedTokens;
+  if (cacheWriteTokens !== undefined) usage.cacheWriteTokens = cacheWriteTokens;
+  return Object.keys(usage).length ? usage : undefined;
+}
+
+function extractDirectLogPreview_ACU(normalized: unknown): {
+  responseText?: string;
+  reasoningText?: string;
+  responseToolCalls?: ApiCallToolCall_ACU[];
+  usage?: ApiCallUsage_ACU;
+} {
+  if (!isRecord_ACU(normalized)) return {};
+  const choice = Array.isArray(normalized.choices) ? normalized.choices[0] : null;
+  const message = isRecord_ACU(choice?.message) ? choice.message : null;
+  const responseText = typeof message?.content === 'string'
+    ? message.content
+    : (typeof normalized.content === 'string' ? normalized.content : undefined);
+  const reasoningText = typeof message?.reasoning_content === 'string' ? message.reasoning_content : undefined;
+  const rawCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+  const responseToolCalls: ApiCallToolCall_ACU[] = [];
+  for (const call of rawCalls) {
+    const fn = (call as AnyRecord_ACU)?.function;
+    if (!fn || typeof fn.name !== 'string' || !fn.name) continue;
+    responseToolCalls.push({
+      ...(typeof (call as AnyRecord_ACU)?.id === 'string' ? { id: (call as AnyRecord_ACU).id } : {}),
+      name: fn.name,
+      arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
+    });
+  }
+  const usage = extractUsageForLog_ACU(normalized.usage) ?? extractUsageForLog_ACU(normalized.usageMetadata);
+  return {
+    ...(responseText !== undefined ? { responseText } : {}),
+    ...(reasoningText ? { reasoningText } : {}),
+    ...(responseToolCalls.length ? { responseToolCalls } : {}),
+    ...(usage ? { usage } : {}),
+  };
+}
+
 /**
  * 自定义 API 统一发送口：按请求体登记的发送方式走酒馆转接或直接发送。
  * 直接发送的非流式成功回复归一成 OpenAI 形态 JSON；流式与失败回复原样返回（失败体由调用方脱敏展示）。
  */
 export async function sendChatCompletionBody_ACU(body: unknown, signal?: AbortSignal | null): Promise<Response> {
+  const bridge = isRecord_ACU(body) ? body : {};
+  const meta = getApiCallBodyMeta_ACU(body);
+  const source = resolveApiCallSourceLabel_ACU(meta?.sessionNamespace, meta?.source);
+  const model = String(bridge.model || '');
+  const format = typeof bridge.custom_api_format === 'string' ? bridge.custom_api_format : undefined;
+
   if (!isDirectSendBody_ACU(body)) {
-    return fetch(TAVERN_GENERATE_URL_ACU, {
+    const logId = startApiCallLog_ACU({
+      channel: 'tavern',
+      kind: 'chat',
+      source,
+      presetName: meta?.presetName,
+      model,
+      format,
+      stream: bridge.stream === true,
       method: 'POST',
-      redirect: 'error', // 307/308 会把 POST 原样重放到重定向目标：SSRF 守卫只校发起前 URL，禁止重定向
-      headers: { ...getHostRequestHeaders_ACU(), 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: signal || undefined,
+      url: String(bridge.reverse_proxy || bridge.custom_url || TAVERN_GENERATE_URL_ACU),
+      proxyPath: TAVERN_GENERATE_URL_ACU,
+      requestHeaders: typeof bridge.custom_include_headers === 'string' ? bridge.custom_include_headers : undefined,
+      requestMessages: bridge.messages,
+      requestBody: body,
     });
+    attachBodyApiCallLogId_ACU(body, logId);
+    let response: Response;
+    try {
+      response = await fetch(TAVERN_GENERATE_URL_ACU, {
+        method: 'POST',
+        redirect: 'error', // 307/308 会把 POST 原样重放到重定向目标：SSRF 守卫只校发起前 URL，禁止重定向
+        headers: { ...getHostRequestHeaders_ACU(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: signal || undefined,
+      });
+    } catch (error: any) {
+      const aborted = error?.name === 'AbortError';
+      finishApiCallLog_ACU(logId, {
+        status: aborted ? 'aborted' : 'error',
+        error: String(error?.message || error || '网络请求失败'),
+      });
+      throw error;
+    }
+    attachApiCallLogId_ACU(response, logId);
+    updateApiCallLog_ACU(logId, { httpStatus: response.status });
+    return response;
   }
-  const request = buildDirectProviderRequest_ACU(body as AnyRecord_ACU);
+
+  let request: DirectProviderRequest_ACU;
   let headers: Headers;
   try {
-    headers = new Headers(request.headers);
+    request = buildDirectProviderRequest_ACU(bridge);
+    try {
+      headers = new Headers(request.headers);
+    } catch (error: any) {
+      throw new Error(`附加请求标头无效，数据库直接发送未发出请求：${String(error?.message || error)}`);
+    }
   } catch (error: any) {
-    throw new Error(`附加请求标头无效，数据库直接发送未发出请求：${String(error?.message || error)}`);
+    const failedId = startApiCallLog_ACU({
+      channel: 'direct',
+      kind: 'chat',
+      source,
+      presetName: meta?.presetName,
+      model,
+      format,
+      stream: bridge.stream === true,
+      method: 'POST',
+      url: String(bridge.reverse_proxy || bridge.custom_url || ''),
+      requestHeaders: typeof bridge.custom_include_headers === 'string' ? bridge.custom_include_headers : undefined,
+      requestMessages: bridge.messages,
+      requestBody: body,
+    });
+    finishApiCallLog_ACU(failedId, {
+      status: 'error',
+      error: String(error?.message || error || '请求组装失败'),
+    });
+    throw error;
   }
+
+  const logId = startApiCallLog_ACU({
+    channel: 'direct',
+    kind: 'chat',
+    source,
+    presetName: meta?.presetName,
+    model,
+    format: request.format,
+    stream: request.stream,
+    method: 'POST',
+    url: request.url,
+    requestHeaders: request.headers,
+    requestMessages: bridge.messages,
+    requestBody: request.body,
+  });
+  attachBodyApiCallLogId_ACU(body, logId);
+
   let response: Response;
   try {
     response = await fetch(request.url, {
@@ -488,15 +642,47 @@ export async function sendChatCompletionBody_ACU(body: unknown, signal?: AbortSi
       body: JSON.stringify(request.body),
       signal: signal || undefined,
     });
-  } catch (error) {
-    throw directNetworkError_ACU(error, request.url);
+  } catch (error: any) {
+    const mapped = directNetworkError_ACU(error, request.url);
+    const aborted = error?.name === 'AbortError';
+    finishApiCallLog_ACU(logId, {
+      status: aborted ? 'aborted' : 'error',
+      error: String((mapped as any)?.message || mapped || '网络请求失败'),
+    });
+    throw mapped;
   }
-  if (!response.ok || request.stream) return response;
+  if (!response.ok || request.stream) {
+    attachApiCallLogId_ACU(response, logId);
+    updateApiCallLog_ACU(logId, { httpStatus: response.status });
+    return response;
+  }
   const raw = await response.text();
   let data: unknown;
-  try { data = JSON.parse(raw); } catch { return new Response(raw, { status: response.status, headers: { 'Content-Type': 'text/plain' } }); }
-  return new Response(JSON.stringify(normalizeDirectProviderReply_ACU(data, request.format)), {
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    finishApiCallLog_ACU(logId, {
+      status: 'error',
+      httpStatus: response.status,
+      responseRawText: raw,
+      error: '响应不是合法 JSON',
+    });
+    const plain = new Response(raw, { status: response.status, headers: { 'Content-Type': 'text/plain' } });
+    attachApiCallLogId_ACU(plain, logId);
+    return plain;
+  }
+  const normalized = normalizeDirectProviderReply_ACU(data, request.format);
+  const preview = extractDirectLogPreview_ACU(normalized);
+  finishApiCallLog_ACU(logId, {
+    status: 'success',
+    httpStatus: response.status,
+    responseRawText: raw,
+    ...preview,
+  });
+  const wrapped = new Response(JSON.stringify(normalized), {
     status: response.status,
     headers: { 'Content-Type': 'application/json' },
   });
+  attachApiCallLogId_ACU(wrapped, logId);
+  return wrapped;
 }

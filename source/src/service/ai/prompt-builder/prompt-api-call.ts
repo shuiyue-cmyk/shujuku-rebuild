@@ -50,6 +50,11 @@ import {
 import { createUntrustedTemplateGuard_ACU } from '../../../shared/untrusted-template-guard';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
 import { runWithAbortSignal_ACU } from '../../../shared/abort-signal';
+import {
+  finishApiCallLog_ACU,
+  getApiCallLogId_ACU,
+  updateApiCallLog_ACU,
+} from '../../../shared/api-call-log';
 
 /**
  * The request reached a provider successfully, but its body contained no
@@ -280,6 +285,7 @@ export class RetryableAiResponseError_ACU extends Error {
             stripModelPrefix: false,
             nonPrefillSupport: apiPresetConfig.nonPrefillSupport,
             sessionNamespace: 'table-fill',
+            presetName: effectiveTableApiPreset || '当前配置',
         };
         logDebug_ACU('ACU: 调用后端生成 API, Model:', effectiveApiConfig.model);
         if (fillNativeToolsOn) {
@@ -407,25 +413,71 @@ export class RetryableAiResponseError_ACU extends Error {
   }
 
   async function parseNonStreamResponse_ACU(response: any, onUsage?: (usage: AiUsageMetadata_ACU) => void) {
+    const logId = getApiCallLogId_ACU(response);
     try {
         const data = await response.json();
         const usage = extractResponseUsageMetadata_ACU(data);
         if (usage && onUsage) {
           try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
         }
-        if (isIncompleteModelFinish_ACU(data)) return null;
+        let rawJson: string | undefined;
+        if (logId !== undefined) {
+          try { rawJson = typeof data === 'string' ? data : JSON.stringify(data, null, 2); } catch { /* 忽略序列化失败 */ }
+        }
+        const reasoning = typeof data?.choices?.[0]?.message?.reasoning_content === 'string'
+          ? data.choices[0].message.reasoning_content
+          : undefined;
+        if (isIncompleteModelFinish_ACU(data)) {
+          finishApiCallLog_ACU(logId, {
+            status: 'error',
+            ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
+            ...(reasoning ? { reasoningText: reasoning } : {}),
+            ...(usage ? { usage } : {}),
+            error: '模型输出不完整（因长度限制或安全过滤被截断）',
+          });
+          return null;
+        }
         if (data?.choices?.[0]?.message?.content) {
-            return data.choices[0].message.content;
+            const content = data.choices[0].message.content;
+            updateApiCallLog_ACU(logId, {
+              ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
+              responseText: content,
+              ...(reasoning ? { reasoningText: reasoning } : {}),
+              ...(usage ? { usage } : {}),
+            });
+            return content;
         }
         if (data?.content) {
-            return data.content;
+            const content = data.content;
+            updateApiCallLog_ACU(logId, {
+              ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
+              ...(typeof content === 'string' ? { responseText: content } : {}),
+              ...(usage ? { usage } : {}),
+            });
+            return content;
         }
         if (typeof data === 'string') {
+            updateApiCallLog_ACU(logId, {
+              ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
+              responseText: data,
+              ...(usage ? { usage } : {}),
+            });
             return data;
         }
+        finishApiCallLog_ACU(logId, {
+          status: 'error',
+          ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
+          ...(reasoning ? { reasoningText: reasoning } : {}),
+          ...(usage ? { usage } : {}),
+          error: '响应格式无法识别或内容为空',
+        });
         logError_ACU('[parseNonStreamResponse] Unknown response format:', data);
         return null;
     } catch (e: any) {
+        finishApiCallLog_ACU(logId, {
+          status: e?.name === 'AbortError' ? 'aborted' : 'error',
+          error: String(e?.message || e || '解析响应失败'),
+        });
         // response.json() 是响应体读取阶段；AbortError 来自用户取消/上层超时信号，
         // 不可降级为 null，否则调用层会把取消/超时误报成可重试的模型响应错误。
         if (e?.name === 'AbortError') throw e;
@@ -457,9 +509,11 @@ export class RetryableAiResponseError_ACU extends Error {
   }
 
   async function parseStreamResponse_ACU(response: any, onUsage?: (usage: AiUsageMetadata_ACU) => void, onProgress?: () => void) {
+    const logId = getApiCallLogId_ACU(response);
     try {
       const text = await readStreamBodyText_ACU(response, onProgress);
       let result = '';
+      let reasoning = '';
       let sawDone = false;
       let incomplete = false;
       let capturedUsage: AiUsageMetadata_ACU | null = null;
@@ -477,11 +531,15 @@ export class RetryableAiResponseError_ACU extends Error {
           incomplete ||= isIncompleteModelFinish_ACU(data);
           const delta = data?.choices?.[0]?.delta?.content;
           if (typeof delta === 'string') { result += delta; }
+          const deltaReasoning = data?.choices?.[0]?.delta?.reasoning_content;
+          if (typeof deltaReasoning === 'string') { reasoning += deltaReasoning; }
           const usage = extractResponseUsageMetadata_ACU(data);
           capturedUsage = mergeAiUsageMetadata_ACU(capturedUsage, usage);
           // Anthropic SSE 分支（claude_messages 接口协议）
           if (data?.type === 'content_block_delta' && data?.delta?.type === 'text_delta' && typeof data?.delta?.text === 'string') {
             result += data.delta.text;
+          } else if (data?.type === 'content_block_delta' && data?.delta?.type === 'thinking_delta' && typeof data?.delta?.thinking === 'string') {
+            reasoning += data.delta.thinking;
           } else if (data?.type === 'message_stop') {
             sawDone = true;
           }
@@ -510,7 +568,10 @@ export class RetryableAiResponseError_ACU extends Error {
           if (geminiCandidate && typeof geminiCandidate === 'object') {
             const parts = Array.isArray(geminiCandidate?.content?.parts) ? geminiCandidate.content.parts : [];
             for (const part of parts) {
-              if (typeof part?.text === 'string' && part.thought !== true) result += part.text;
+              if (typeof part?.text === 'string') {
+                if (part.thought === true) reasoning += part.text;
+                else result += part.text;
+              }
             }
             if (geminiCandidate.finishReason) sawDone = true;
           }
@@ -521,8 +582,26 @@ export class RetryableAiResponseError_ACU extends Error {
       if (capturedUsage && onUsage) {
         try { onUsage(capturedUsage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
       }
-      if (incomplete) return null;
+      if (incomplete) {
+        finishApiCallLog_ACU(logId, {
+          status: 'error',
+          responseRawText: text,
+          responseText: result,
+          ...(reasoning ? { reasoningText: reasoning } : {}),
+          ...(capturedUsage ? { usage: capturedUsage } : {}),
+          error: '流式响应不完整（因长度限制或安全过滤被截断）',
+        });
+        return null;
+      }
       if (!sawDone) {
+        finishApiCallLog_ACU(logId, {
+          status: 'error',
+          responseRawText: text,
+          responseText: result,
+          ...(reasoning ? { reasoningText: reasoning } : {}),
+          ...(capturedUsage ? { usage: capturedUsage } : {}),
+          error: '流式响应未收到结束标记（可能被网络中断或截断）',
+        });
         // 流式响应未收到 [DONE]：按截断处理，丢弃部分内容返回 null。
         // 上游 callCustomOpenAI 会把 null 转成 RetryableAiResponseError_ACU（model 类可重试错误），
         // collectGroupFillResponse 据此走重试；此前仅告警仍返回半截内容，会让调用方把截断误判为成功。
@@ -530,11 +609,21 @@ export class RetryableAiResponseError_ACU extends Error {
         logWarn_ACU(`[parseStreamResponse] 流式响应未收到 [DONE]（可能被网络中断/截断），丢弃已收集的部分内容，长度: ${result.length}`);
         return null;
       }
+      updateApiCallLog_ACU(logId, {
+        responseRawText: text,
+        responseText: result,
+        ...(reasoning ? { reasoningText: reasoning } : {}),
+        ...(capturedUsage ? { usage: capturedUsage } : {}),
+      });
       if (!result) {
         logWarn_ACU('[parseStreamResponse] 流式响应未解析出任何内容。');
       }
       return result || null;
     } catch (e: any) {
+      finishApiCallLog_ACU(logId, {
+        status: e?.name === 'AbortError' ? 'aborted' : 'error',
+        error: String(e?.message || e || '解析流式响应失败'),
+      });
       // response.text() 可能在流尚未读完时因用户取消/内部超时而抛 AbortError。
       // 解析失败可降级为 null，但控制流取消必须穿透到调用层分类。
       if (e?.name === 'AbortError') throw e;
