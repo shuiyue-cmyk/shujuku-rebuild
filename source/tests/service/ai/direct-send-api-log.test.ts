@@ -46,6 +46,22 @@ beforeEach(() => {
 });
 
 describe('API 调用日志自动采集', () => {
+  it('连接测试拒绝服务商返回的错误，即使状态码为 200，日志和提示均脱敏', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      type: 'error', error: { message: 'invalid credentials (Bearer short-secret)' },
+    })));
+
+    const result = await testApiConnection_ACU({
+      url: 'https://api.anthropic.com/v1', model: 'claude-test',
+      sendChannel: 'direct', customApiFormat: 'claude_messages',
+    });
+
+    expect(result).toMatchObject({ ok: false, error: 'API请求失败: invalid credentials (Bearer ***)' });
+    const [entry] = getAllApiCallLogs_ACU();
+    expect(entry).toMatchObject({ status: 'error', httpStatus: 200 });
+    expect(JSON.stringify(entry)).not.toContain('short-secret');
+  });
+
   it('数据库直接发送（非流式 Claude）：记录实际发给上游的请求体、原始回复、用量与脱敏标头', async () => {
     const claudeReply = {
       id: 'msg_direct_1',

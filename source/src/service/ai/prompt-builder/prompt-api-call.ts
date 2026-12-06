@@ -56,6 +56,7 @@ import {
 } from '../context-limit-trimmer';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
 import { runWithAbortSignal_ACU } from '../../../shared/abort-signal';
+import { getProviderResponseError_ACU, ProviderResponseError_ACU, sanitizeUpstreamErrorBodyForDisplay_ACU } from '../provider-response-error';
 import {
   finishApiCallLog_ACU,
   getApiCallLogId_ACU,
@@ -467,6 +468,11 @@ export class RetryableAiResponseError_ACU extends Error {
     const logId = getApiCallLogId_ACU(response);
     try {
         const data = await response.json();
+        const providerError = getProviderResponseError_ACU(data);
+        if (providerError) {
+          updateApiCallLog_ACU(logId, { responseRawText: sanitizeUpstreamErrorBodyForDisplay_ACU(JSON.stringify(data)) });
+          throw providerError;
+        }
         const usage = extractResponseUsageMetadata_ACU(data);
         if (usage && onUsage) {
           try { onUsage(usage); } catch { /* 用量回调异常不允许影响响应主流程。 */ }
@@ -531,7 +537,7 @@ export class RetryableAiResponseError_ACU extends Error {
         });
         // response.json() 是响应体读取阶段；AbortError 来自用户取消/上层超时信号，
         // 不可降级为 null，否则调用层会把取消/超时误报成可重试的模型响应错误。
-        if (e?.name === 'AbortError') throw e;
+        if (e?.name === 'AbortError' || e instanceof ProviderResponseError_ACU) throw e;
         logError_ACU('[parseNonStreamResponse] Failed to parse response:', e);
         return null;
     }
@@ -563,6 +569,17 @@ export class RetryableAiResponseError_ACU extends Error {
     const logId = getApiCallLogId_ACU(response);
     try {
       const text = await readStreamBodyText_ACU(response, onProgress);
+      const rejectProviderError = (data: unknown) => {
+        const providerError = getProviderResponseError_ACU(data);
+        if (!providerError) return;
+        updateApiCallLog_ACU(logId, { responseRawText: sanitizeUpstreamErrorBodyForDisplay_ACU(text) });
+        throw providerError;
+      };
+      if (text.trimStart().startsWith('{')) {
+        let json: unknown;
+        try { json = JSON.parse(text); } catch { /* 仅检查以 JSON 返回的服务错误。 */ }
+        rejectProviderError(json);
+      }
       let result = '';
       let reasoning = '';
       let sawDone = false;
@@ -577,8 +594,10 @@ export class RetryableAiResponseError_ACU extends Error {
           sawDone = true;
           continue;
         }
+        let data: any;
+        try { data = JSON.parse(payload); } catch { continue; }
+        rejectProviderError(data);
         try {
-          const data = JSON.parse(payload);
           incomplete ||= isIncompleteModelFinish_ACU(data);
           const delta = data?.choices?.[0]?.delta?.content;
           if (typeof delta === 'string') { result += delta; }
@@ -627,7 +646,7 @@ export class RetryableAiResponseError_ACU extends Error {
             if (geminiCandidate.finishReason) sawDone = true;
           }
         } catch {
-          // 忽略无法解析的 data 行（注释/空行）
+          // 忽略格式异常的增量帧。
         }
       }
       if (capturedUsage && onUsage) {
@@ -677,7 +696,7 @@ export class RetryableAiResponseError_ACU extends Error {
       });
       // response.text() 可能在流尚未读完时因用户取消/内部超时而抛 AbortError。
       // 解析失败可降级为 null，但控制流取消必须穿透到调用层分类。
-      if (e?.name === 'AbortError') throw e;
+      if (e?.name === 'AbortError' || e instanceof ProviderResponseError_ACU) throw e;
       logError_ACU('[parseStreamResponse] Failed to parse stream:', e);
       return null;
     }

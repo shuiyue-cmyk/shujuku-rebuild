@@ -119,7 +119,7 @@ async function syncGeneratedTableEntries_ACU(
   }
 
   export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) { // [外部导入] 添加 isImport 标志
-    if (!isWorldbookApiAvailable_ACU()) return;
+    if (!batch && !isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
         logWarn_ACU('Cannot update outline table entry: No injection target lorebook set.');
@@ -166,6 +166,7 @@ async function syncGeneratedTableEntries_ACU(
                     }
                 }
             } catch (indexError) {
+                if (batch) throw indexError;
                 logWarn_ACU('Failed to update 纪要索引 entry enabled state (no outline data):', indexError);
             }
             return;
@@ -240,15 +241,17 @@ async function syncGeneratedTableEntries_ACU(
                 }
             }
         } catch (indexError) {
+            if (batch) throw indexError;
             logWarn_ACU('Failed to update 纪要索引 entry enabled state:', indexError);
         }
     } catch(error) {
+        if (batch) throw error;
         logError_ACU('Failed to update outline table lorebook entry:', error);
     }
   }
 
   export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) { // [外部导入] 添加 isImport 标志
-    if (!isWorldbookApiAvailable_ACU()) return;
+    if (!batch && !isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
         logWarn_ACU('Cannot update summary entries: No injection target lorebook set.');
@@ -330,7 +333,7 @@ async function syncGeneratedTableEntries_ACU(
   }
 
   export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) { // [外部导入] 添加 isImport 标志
-    if (!isWorldbookApiAvailable_ACU()) return;
+    if (!batch && !isWorldbookApiAvailable_ACU()) return;
     const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
         logWarn_ACU('Cannot update important persons entries: No injection target lorebook set.');

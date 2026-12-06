@@ -52,6 +52,19 @@ describe('isWorldbookApiAvailable_ACU', () => {
   });
 });
 
+describe('createLorebookEntriesRequired_ACU', () => {
+  it('宿主缺少写入能力时抛出明确错误', async () => {
+    await expect(wb.createLorebookEntriesRequired_ACU('book', [{ content: 'text' }]))
+      .rejects.toMatchObject({ name: 'WorldbookHostApiUnavailableError_ACU', operation: 'create_entries' });
+  });
+
+  it('宿主只创建了部分条目时报告失败', async () => {
+    mockTavernHelper.createLorebookEntries = vi.fn().mockResolvedValue({ new_uids: [1] });
+    await expect(wb.createLorebookEntriesRequired_ACU('book', [{ content: 'a' }, { content: 'b' }]))
+      .rejects.toThrow('宿主未创建全部世界书条目');
+  });
+});
+
 describe('世界书名称匹配', () => {
   it('兼容全角字符、零宽字符、NBSP 与组合字符差异', () => {
     expect(normalizeLorebookNameForMatch_ACU('  ＡＢ\u200BＣ\u00A0e\u0301  ')).toBe('ABC é');

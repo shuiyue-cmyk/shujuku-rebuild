@@ -134,6 +134,12 @@ describe('readProfileSettingsFromStorage_ACU', () => {
     mockStore._store.set('acu_settings_code_1', 'bad json');
     expect(readProfileSettingsFromStorage_ACU('code_1')).toBeNull();
   });
+
+  it('数组也是无效设置，保留原文供恢复', () => {
+    mockStore._store.set('acu_settings_code_1', '[1,2]');
+    expect(readProfileSettingsFromStorage_ACU('code_1')).toBeNull();
+    expect(mockStore._store.get('acu_settings_code_1.bak')).toBe('[1,2]');
+  });
 });
 
 // 模板读不出来、即将被默认模板覆盖前，原始串先备份到旁路键。

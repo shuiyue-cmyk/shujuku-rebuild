@@ -78,9 +78,8 @@ export function readProfileSettingsFromStorage_ACU(code: string): any {
     const raw = store?.getItem?.(getProfileSettingsKey_ACU(code));
     if (!raw) return null;
     const parsed = safeJsonParse_ACU(raw, null);
-    if (parsed && typeof parsed === 'object') return parsed;
-    // 原始串存在但解析失败：先把原串备份到旁路键，再返回 null 走默认值分支。
-    // 否则后续加载期默认配置补齐会覆盖写回同一分桶键，且无任何备份，配置永久丢失。
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    // 原始串存在但无法读取：保留独立备份，便于后续显式保存后找回。
     backupProfileSettingsRawBeforeDegradation_ACU(code, 'json_parse_failed');
     return null;
 }
@@ -92,7 +91,7 @@ export function getProfileSettingsBackupKey_ACU(code: string): string {
 
 /**
  * 配置损坏防丢备份：把当前 profile settings 的原始存储串复制到旁路 .bak 键。
- * 仅在「原串存在但解析失败 / 加载处理异常」、即将降级为默认配置并可能覆盖写回同一分桶键之前调用；
+ * 仅在原串存在但解析失败或加载处理异常时调用。
  * 内容相同时跳过重复写（避免每次重载都触发持久化）。不做自动恢复 UI，加载成功时忽略 .bak。
  */
 export function backupProfileSettingsRawBeforeDegradation_ACU(code: string, reason: string): void {
@@ -122,8 +121,7 @@ export function readProfileTemplateFromStorage_ACU(code: string): string | null 
 }
 
 /**
- * 模板损坏防丢备份：模板原串存在但读不出来、即将用默认模板
- * 覆盖写回同一键之前，把原串复制到 `.bak` 旁路键。内容相同时跳过重复写。
+ * 模板读不出来时，把原串复制到 `.bak` 旁路键。内容相同时跳过重复写。
  */
 export function backupProfileTemplateRawBeforeDegradation_ACU(code: string, reason: string): void {
     try {

@@ -93,7 +93,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
 }
 
   export async function updateCustomTableExports_ACU(mergedData: Record<string, any> | null, isImport = false, targetLorebookOverride: string | null = null, batch?: LorebookEntryBatch_ACU) {
-      if (!isWorldbookApiAvailable_ACU()) return;
+      if (!batch && !isWorldbookApiAvailable_ACU()) return;
       if (mergedData) {
           const flightMode = getCurrentFlightModeState_ACU();
           if (flightMode.enabled && flightMode.hiddenRowIds.length > 0) {
@@ -774,6 +774,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
           saveExportState();
 
       } catch (error) {
+          if (batch) throw error;
           // not-found 属于目标世界书重命名/切换期间的瞬态形态：导出条目下次触发会重建，
           // 只记 warn；其余失败仍按 error 上报。
           if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {

@@ -749,6 +749,28 @@ describe('loadSettings_ACU', () => {
     expect(calledWith.autoUpdateEnabled).toBe(true);
     expect(calledWith.maxConcurrentGroups).toBe(1);
     expect(calledWith.discardUnauthorizedTableEditsEnabled).toBe(true);
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+  });
+
+  it('缺少已保存设置时仍允许用户随后保存设置', () => {
+    loadSettings_ACU();
+    mockSettings.autoUpdateEnabled = false;
+
+    expect(saveSettings_ACU().saved).toBe(true);
+    expect(mockPersistSettingsToStorage).toHaveBeenCalledOnce();
+    expect(mockPersistSettingsToStorage).toHaveBeenCalledWith(expect.objectContaining({ autoUpdateEnabled: false }), '');
+  });
+
+  it('加载失败时不会用默认设置补存，之后读到原设置时会采用原值', () => {
+    _set_settingsStorageReadyForSave_ACU(false);
+    expect(saveSettings_ACU().code).toBe('settings_loading');
+    loadSettings_ACU();
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
+
+    mockReadProfileSettings.mockReturnValue({ autoUpdateEnabled: false });
+    loadSettings_ACU();
+    expect(mockSettings.autoUpdateEnabled).toBe(false);
   });
 
   it('「回复最小长度」拆分：无保存设置时正文与填表 AI 两个值都取默认 500', () => {
@@ -1025,9 +1047,11 @@ describe('loadSettings_ACU', () => {
     // 异常路径也会调用 _set_settings_ACU(buildDefaultSettings_ACU())
     const calledWith = mockSetSettings.mock.calls[0][0];
     expect(calledWith.autoUpdateEnabled).toBe(true);
+    expect(mockPersistSettingsToStorage).not.toHaveBeenCalled();
   });
 
   it('一次性默认模板刷新会覆盖旧默认模板', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockReadProfileTemplate.mockReturnValue(DEFAULT_TEMPLATE_STR_ACU);
     mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
 
@@ -1053,6 +1077,7 @@ describe('loadSettings_ACU', () => {
   });
 
   it('一次性默认模板刷新会保留结构不同的用户自定义默认槽位模板', () => {
+    mockReadProfileSettings.mockReturnValue({});
     mockReadProfileTemplate.mockReturnValue(CUSTOM_TEMPLATE_STR_ACU);
     mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
 
@@ -1061,6 +1086,17 @@ describe('loadSettings_ACU', () => {
     expect(mockWriteProfileTemplate).not.toHaveBeenCalledWith('', NEW_DEFAULT_TEMPLATE_STR_ACU);
     expect(mockSetTableTemplate).not.toHaveBeenCalledWith(NEW_DEFAULT_TEMPLATE_STR_ACU);
     expect(mockSettings.tableTemplateDefaultsRefreshVersion).toBe('test-table-defaults-refresh');
+  });
+
+  it('配置可读而模板已损坏时，不把默认模板或迁移标记写回', () => {
+    mockReadProfileSettings.mockReturnValue({});
+    mockReadProfileTemplate.mockReturnValue('{坏掉的模板');
+    mockGetDefaultTemplateSnapshot.mockReturnValue({ templateStr: NEW_DEFAULT_TEMPLATE_STR_ACU });
+
+    loadSettings_ACU();
+
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
+    expect(mockSettings.tableTemplateDefaultsRefreshVersion).toBe('');
   });
 
   it('去破限迁移只刷仍是旧破限默认的提示词（尾段 SYSTEM Absolute zero），用户自定义一律保留', () => {
@@ -1162,17 +1198,18 @@ describe('loadSettings_ACU', () => {
 });
 
 describe('loadTemplateFromStorage_ACU 损坏模板防丢（R3-08）', () => {
-  it('模板解析失败：先备份原串，再写默认模板', () => {
+  it('模板解析失败时保留原串，默认模板仅供当前会话使用', () => {
     mockReadProfileTemplate.mockReturnValueOnce('{坏掉的模板');
     loadTemplateFromStorage_ACU('code_1');
     expect(mockBackupProfileTemplate).toHaveBeenCalledWith('code_1', 'json_parse_failed');
-    expect(mockBackupProfileTemplate.mock.invocationCallOrder[0])
-      .toBeLessThan(mockWriteProfileTemplate.mock.invocationCallOrder.at(-1)!);
+    expect(mockSetTableTemplate).toHaveBeenCalledWith(DEFAULT_TEMPLATE_STR_ACU);
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
   });
 
   it('模板格式不符：同样先备份', () => {
     mockReadProfileTemplate.mockReturnValueOnce('{"hello":1}');
     loadTemplateFromStorage_ACU('code_1');
     expect(mockBackupProfileTemplate).toHaveBeenCalledWith('code_1', 'format_invalid');
+    expect(mockWriteProfileTemplate).not.toHaveBeenCalled();
   });
 });
