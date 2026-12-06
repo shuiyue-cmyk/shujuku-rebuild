@@ -11,6 +11,9 @@ import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-servic
 import { bumpApiPresetRevision_ACU } from './api-preset-staleness';
 import { normalizeExtraPromptsConfig_ACU, type ExtraPromptsConfig_ACU } from '../ai/scope-guard-prompt';
 import { logWarn_ACU } from '../../shared/utils';
+import { normalizeContextLimitTokens_ACU } from '../../shared/token-estimate';
+
+export { normalizeContextLimitTokens_ACU };
 
 // ═══ 类型 ═══
 
@@ -81,6 +84,8 @@ export interface ApiPresetApiConfig_ACU {
   model: string;
   max_tokens: number;
   maxTokens?: number; // [兼容] 历史字段别名，防止旧调用方 maxTokens 访问崩溃
+  /** 上下文大小限制（预设级，可选）：触发后按优先级随机削减世界书；缺省/undefined 表示不限制 */
+  contextLimitTokens?: number;
   temperature: number;
   bodyParams: string;
   excludeBodyParams: string;
@@ -138,6 +143,7 @@ export function normalizeApiMode_ACU(_value: unknown): ApiPresetApiMode_ACU {
 export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   const maxTokens = Number(source.max_tokens ?? source.maxTokens ?? 60000);
+  const contextLimitTokens = normalizeContextLimitTokens_ACU(source.contextLimitTokens);
   const temperature = Number(source.temperature ?? 1);
   const rawStreaming = source.streamingEnabled;
   let streamingEnabled: boolean | undefined;
@@ -165,11 +171,12 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
     preserveMultipleSystem: typeof source.preserveMultipleSystem === 'boolean' ? source.preserveMultipleSystem : true,
     sendChannel: normalizeApiSendChannel_ACU(source.sendChannel),
     extraPrompts: normalizeExtraPromptsConfig_ACU(source.extraPrompts),
+    ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
     ...(streamingEnabled !== undefined ? { streamingEnabled } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...Object.fromEntries(
       Object.entries(source).filter(([key]) =>
-        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts'].includes(key)
+        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'contextLimitTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts'].includes(key)
       )
     ),
   };
@@ -275,6 +282,7 @@ export function findPresetMatchingCurrentApiConfig_ACU(presets: ApiPreset_ACU[])
     preset.apiConfig.apiKey === current.apiKey &&
     preset.apiConfig.model === current.model &&
     preset.apiConfig.max_tokens === current.max_tokens &&
+    (preset.apiConfig.contextLimitTokens ?? undefined) === (current.contextLimitTokens ?? undefined) &&
     preset.apiConfig.temperature === current.temperature &&
     preset.apiConfig.bodyParams === current.bodyParams &&
     preset.apiConfig.excludeBodyParams === current.excludeBodyParams &&

@@ -259,4 +259,32 @@ describe('api preset draft helpers', () => {
     reloaded.extraPrompts.scopeGuard.fill = false;
     expect(saved.apiConfig.extraPrompts?.scopeGuard.fill, '修改草稿不得污染已保存预设').toBe(true);
   });
+
+  it('上下文上限（contextLimitTokens）：留空不写键，正整数随预设保存与往返保留，非法值归一省略', () => {
+    const emptyDraft = createEmptyApiPresetDraft();
+    expect(emptyDraft.contextLimitTokens).toBe('');
+    const emptyPreset = apiPresetFromDraft({ ...emptyDraft, name: 'no-limit', url: 'https://a.test', model: 'm' });
+    expect('contextLimitTokens' in emptyPreset.apiConfig).toBe(false);
+
+    const legacy = apiPresetDraftFromPreset({
+      name: 'legacy',
+      apiMode: 'custom',
+      apiConfig: { url: 'https://old.test', apiKey: '', model: 'm', max_tokens: 1, temperature: 1 } as any,
+    });
+    expect(legacy.contextLimitTokens).toBe('');
+    expect('contextLimitTokens' in apiPresetFromDraft(legacy).apiConfig).toBe(false);
+
+    const limitedDraft = apiPresetDraftFromPreset({
+      name: 'limited',
+      apiMode: 'custom',
+      apiConfig: { url: 'https://a.test', apiKey: '', model: 'm', max_tokens: 1000, temperature: 1, contextLimitTokens: 28000 },
+    });
+    expect(limitedDraft.contextLimitTokens).toBe(28000);
+    const saved = apiPresetFromDraft(limitedDraft);
+    expect(saved.apiConfig.contextLimitTokens).toBe(28000);
+
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', contextLimitTokens: 0 } as any).contextLimitTokens).toBeUndefined();
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', contextLimitTokens: -50 } as any).contextLimitTokens).toBeUndefined();
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', contextLimitTokens: 12000.9 } as any).contextLimitTokens).toBe(12000);
+  });
 });
