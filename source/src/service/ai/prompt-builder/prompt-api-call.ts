@@ -22,6 +22,8 @@ import {
 } from './table-fill-tools';
 import { runTableFillToolRounds_ACU } from './table-fill-tool-rounds';
 import { acquirePresetRateLimitSlot_ACU } from '../preset-rate-limiter';
+import { withPresetConcurrencyLimit_ACU } from '../preset-concurrency-limiter';
+import { resolvePresetConcurrencyKey_ACU } from '../../settings/api-preset-service';
 import {
   currentJsonTableData_ACU,
   settings_ACU
@@ -322,18 +324,18 @@ export class RetryableAiResponseError_ACU extends Error {
         if (!effectiveApiConfig.url || !effectiveApiConfig.model) {
             throw new Error('自定义API的URL或模型未配置。');
         }
-        // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
-        const acquireRequestSlot = async () => {
-            if (apiPresetConfig.publicServiceMode) {
-                await acquirePresetRateLimitSlot_ACU(effectiveTableApiPreset || '_current_config', { signal: abortSignal });
-            }
-            abortSignal.throwIfAborted();
-        };
-        const prepareRound = async (history: readonly { role: string; content: string }[] = []) => {
+        const concurrencyKey = resolvePresetConcurrencyKey_ACU((apiPresetConfig as any).resolvedPresetName ?? effectiveTableApiPreset);
+        const runRoundRequest = async <T>(history: readonly { role: string; content: string }[], send: (requestMessages: any[]) => Promise<T>): Promise<T> => {
             const requestMessages = await buildRoundMessages(history);
-            await acquireRequestSlot();
-            logDebug_ACU('Final messages array being sent to API:', requestMessages);
-            return requestMessages;
+            return await withPresetConcurrencyLimit_ACU(concurrencyKey, effectiveApiConfig.maxConcurrency, abortSignal, async () => {
+                // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
+                if (apiPresetConfig.publicServiceMode) {
+                    await acquirePresetRateLimitSlot_ACU(effectiveTableApiPreset || '_current_config', { signal: abortSignal });
+                }
+                abortSignal.throwIfAborted();
+                logDebug_ACU('Final messages array being sent to API:', requestMessages);
+                return await send(requestMessages);
+            });
         };
         const requestOptions = {
             stripModelPrefix: false,
@@ -344,13 +346,13 @@ export class RetryableAiResponseError_ACU extends Error {
         logDebug_ACU('ACU: 调用后端生成 API, Model:', effectiveApiConfig.model);
         if (fillNativeToolsOn) {
             const resolved = await runTableFillToolRounds_ACU({
-                request: async history => {
-                    return postChatCompletionTurn_ACU(buildCustomApiRequestBody_ACU(
-                        await prepareRound(history), effectiveApiConfig, {
+                request: async history => runRoundRequest(history, requestMessages => (
+                    postChatCompletionTurn_ACU(buildCustomApiRequestBody_ACU(
+                        requestMessages, effectiveApiConfig, {
                             ...requestOptions, tools, toolChoice: 'auto',
                         },
-                    ), abortSignal);
-                },
+                    ), abortSignal)
+                )),
                 stage: options?.stageTableFillSql,
                 report: reportTableFillResponse,
                 signal: abortSignal,
@@ -360,7 +362,9 @@ export class RetryableAiResponseError_ACU extends Error {
             if (resolved.ok === true) return resolved.text;
             throw new RetryableAiResponseError_ACU(resolved.error, resolved.rawResponse, resolved.exhausted === true);
         }
-        const content = await postChatCompletion_ACU(buildCustomApiRequestBody_ACU(await prepareRound(), effectiveApiConfig, requestOptions), abortSignal);
+        const content = await runRoundRequest([], requestMessages => (
+            postChatCompletion_ACU(buildCustomApiRequestBody_ACU(requestMessages, effectiveApiConfig, requestOptions), abortSignal)
+        ));
         if (content) {
             const trimmed = content.trim();
             reportTableFillResponse(trimmed);

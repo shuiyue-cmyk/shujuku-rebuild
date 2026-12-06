@@ -8,6 +8,7 @@ import {
   API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
   normalizeApiSendChannel_ACU,
   normalizeContextLimitTokens_ACU,
+  normalizePresetMaxConcurrency_ACU,
   normalizePromptPostProcessing_ACU,
   type ApiSendChannel_ACU,
 } from '../../service/settings/api-preset-service';
@@ -21,6 +22,8 @@ export interface ApiPresetDraft {
   max_tokens: number;
   /** 上下文上限（预设级，可选）：空串表示不限制 */
   contextLimitTokens: number | '';
+  /** 并发限制（预设级，可选）：空串表示不限制 */
+  maxConcurrency: number | '';
   temperature: number;
   bodyParams: string;
   excludeBodyParams: string;
@@ -63,6 +66,7 @@ export function createEmptyApiPresetDraft(): ApiPresetDraft {
     model: '',
     max_tokens: 60000,
     contextLimitTokens: '',
+    maxConcurrency: '',
     temperature: 1,
     bodyParams: '',
     excludeBodyParams: '',
@@ -89,6 +93,7 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     model: preset.apiConfig.model || '',
     max_tokens: Number(preset.apiConfig.max_tokens || 60000),
     contextLimitTokens: normalizeContextLimitTokens_ACU(preset.apiConfig.contextLimitTokens) ?? '',
+    maxConcurrency: normalizePresetMaxConcurrency_ACU(preset.apiConfig.maxConcurrency) ?? '',
     temperature: Number(preset.apiConfig.temperature ?? 1),
     bodyParams: preset.apiConfig.bodyParams || '',
     excludeBodyParams: preset.apiConfig.excludeBodyParams || '',
@@ -111,6 +116,7 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
 
 export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
   const contextLimitTokens = normalizeContextLimitTokens_ACU(draft.contextLimitTokens);
+  const maxConcurrency = normalizePresetMaxConcurrency_ACU(draft.maxConcurrency);
   return {
     name: draft.name.trim(),
     apiMode: draft.apiMode,
@@ -120,6 +126,7 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       model: draft.model.trim(),
       max_tokens: Math.max(1, Math.floor(Number(draft.max_tokens) || 60000)),
       ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
+      ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
       temperature: Number.isFinite(Number(draft.temperature)) ? Number(draft.temperature) : 1,
       bodyParams: draft.bodyParams || '',
       excludeBodyParams: draft.excludeBodyParams || '',

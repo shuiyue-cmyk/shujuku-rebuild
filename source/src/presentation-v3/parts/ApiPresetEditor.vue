@@ -140,7 +140,7 @@
         </UbRow>
       </UbSection>
 
-      <UbSection :id="`${idPrefix}-behavior`" title="请求行为" description="以下开关都只作用于这个预设。" icon="fa-solid fa-sliders">
+      <UbSection :id="`${idPrefix}-behavior`" title="请求行为" description="以下选项都只作用于这个预设。" icon="fa-solid fa-sliders">
         <UbRow label="流式输出" hint="AI 响应以流式方式输出（用于对话类调用）。未拨动过时跟随全局流式开关。">
           <UbSwitch
             :model-value="draft.streamingEnabled === true"
@@ -153,6 +153,9 @@
         </UbRow>
         <UbRow label="公益站兼容" hint="限速：每分钟最多 3 次请求（各预设独立计数），超出自动排队。用于有频率限制的公益站/共享接口。">
           <UbSwitch v-model="draft.publicServiceMode" aria-label="公益站兼容" />
+        </UbRow>
+        <UbRow label="并发限制" hint="该预设同时进行的最大请求数，超出时自动排队等待。留空表示不限制。">
+          <UbInput v-model="draft.maxConcurrency" type="number" :min="1" :step="1" placeholder="不限制" aria-label="并发限制" />
         </UbRow>
         <UbRow label="需要时格式化输出" hint="需要返回 JSON 的调用（正文替换 / Skill 化 / 决策 / 改表助手 / 续写 Agent）会附加 response_format json_object。后端不支持时请勿开启，或在「排除主体参数」填 response_format。">
           <UbSwitch v-model="draft.jsonFormatOutput" aria-label="需要时格式化输出" />
@@ -526,6 +529,14 @@ function validateDraft(): boolean {
   if (String(draft.contextLimitTokens ?? '').trim() !== '' && normalizeContextLimitTokens_ACU(draft.contextLimitTokens) === undefined) {
     draftError.value = '上下文上限必须为正整数，或留空表示不限制。';
     return false;
+  }
+  const rawMaxConcurrency = String(draft.maxConcurrency ?? '').trim();
+  if (rawMaxConcurrency !== '') {
+    const parsedConcurrency = Number(rawMaxConcurrency);
+    if (!Number.isFinite(parsedConcurrency) || !Number.isInteger(parsedConcurrency) || parsedConcurrency < 1) {
+      draftError.value = '并发限制必须为正整数，或留空表示不限制。';
+      return false;
+    }
   }
   draftError.value = '';
   return true;

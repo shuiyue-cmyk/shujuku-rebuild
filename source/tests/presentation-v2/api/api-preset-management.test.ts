@@ -287,4 +287,32 @@ describe('api preset draft helpers', () => {
     expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', contextLimitTokens: -50 } as any).contextLimitTokens).toBeUndefined();
     expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', contextLimitTokens: 12000.9 } as any).contextLimitTokens).toBe(12000);
   });
+
+  it('并发限制（maxConcurrency）：留空不写键，正整数随预设保存与往返保留，非法值归一省略', () => {
+    const emptyDraft = createEmptyApiPresetDraft();
+    expect(emptyDraft.maxConcurrency).toBe('');
+    const emptyPreset = apiPresetFromDraft({ ...emptyDraft, name: 'no-limit', url: 'https://a.test', model: 'm' });
+    expect('maxConcurrency' in emptyPreset.apiConfig).toBe(false);
+
+    const legacy = apiPresetDraftFromPreset({
+      name: 'legacy',
+      apiMode: 'custom',
+      apiConfig: { url: 'https://old.test', apiKey: '', model: 'm', max_tokens: 1, temperature: 1 } as any,
+    });
+    expect(legacy.maxConcurrency).toBe('');
+    expect('maxConcurrency' in apiPresetFromDraft(legacy).apiConfig).toBe(false);
+
+    const limitedDraft = apiPresetDraftFromPreset({
+      name: 'limited',
+      apiMode: 'custom',
+      apiConfig: { url: 'https://a.test', apiKey: '', model: 'm', max_tokens: 1000, temperature: 1, maxConcurrency: 3 },
+    });
+    expect(limitedDraft.maxConcurrency).toBe(3);
+    const saved = apiPresetFromDraft(limitedDraft);
+    expect(saved.apiConfig.maxConcurrency).toBe(3);
+
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', maxConcurrency: 0 } as any).maxConcurrency).toBeUndefined();
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', maxConcurrency: -3 } as any).maxConcurrency).toBeUndefined();
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', maxConcurrency: 2.9 } as any).maxConcurrency).toBe(2);
+  });
 });
