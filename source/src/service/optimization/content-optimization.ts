@@ -61,10 +61,10 @@ import {
 } from '../runtime/template-vars/sql-query-var';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-template-guard';
+import { runWithAbortSignal_ACU } from '../../shared/abort-signal';
 import { normalizeContextLimitTokens_ACU } from '../../shared/token-estimate';
 import {
-  filterCollectedWorldbookEntries_ACU,
-  formatWorldbookEntriesText_ACU,
+  createWorldbookRenderSnapshot_ACU,
   resolvePresetApiConfigFromSettings_ACU,
   trimWorldbookContextIfNeeded_ACU,
   type CollectedWorldbookEntriesMeta_ACU,
@@ -86,7 +86,7 @@ import {
    */
   async function getOptimizationPlaceholders_ACU(
     userMessage = '',
-    options?: { onWorldbookCollected?: (meta: CollectedWorldbookEntriesMeta_ACU) => void },
+    worldbookSnapshot?: ReturnType<typeof createWorldbookRenderSnapshot_ACU>,
   ) {
     const placeholders = {
       $1: '',   // 世界书内容
@@ -98,15 +98,17 @@ import {
       $C: ''    // 角色描述
     };
     const plotSettings = settings_ACU.plotSettings || {};
+    let worldbookCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
 
     try {
       // $1: 世界书内容（使用剧情推进的世界书读取逻辑）
-      placeholders.$1 = await (getWorldbookContentForPlot_ACU as any)(
+      placeholders.$1 = await getWorldbookContentForPlot_ACU(
         plotSettings,
         userMessage,
         '',
-        options?.onWorldbookCollected ? { onCollected: options.onWorldbookCollected } : [],
+        worldbookSnapshot ? { onCollected: meta => { worldbookCollected = meta; } } : [],
       );
+      if (worldbookSnapshot) placeholders.$1 = worldbookSnapshot.mark(placeholders.$1, worldbookCollected);
       // [新增] 对世界书内容进行随机数处理
       placeholders.$1 = parseRandomTags_ACU(placeholders.$1);
       placeholders.$1 = replaceRandomVariables_ACU(placeholders.$1);
@@ -174,7 +176,7 @@ import {
       logWarn_ACU('[正文优化] 获取角色描述失败:', e);
     }
 
-    return placeholders;
+    return { placeholders, worldbookCollected: worldbookCollected as CollectedWorldbookEntriesMeta_ACU | null };
   }
 
   /**
@@ -194,20 +196,25 @@ import {
      const apiPreset = config.apiPreset || '';
      const effectiveApiConfig = resolvePresetApiConfigFromSettings_ACU(settings_ACU, apiPreset);
      const hasContextLimit = normalizeContextLimitTokens_ACU(effectiveApiConfig?.contextLimitTokens) !== undefined;
+     const cancelGeneration = contentOptimizationCancelGeneration_ACU;
+     const abortController = new AbortController();
+     activeContentOptimizationAbortControllers_ACU.add(abortController);
+     const assertRunNotCancelled = () => {
+       if (contentOptimizationCancelGeneration_ACU !== cancelGeneration) throw new Error('用户终止正文优化');
+     };
+     try {
 
      logDebug_ACU(`[正文优化] 开始执行正文优化，循环 ${currentLoop}/${totalLoops}，原始内容长度:`, content.length);
 
-     // 1. 获取占位符内容
-     let worldbookCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
-     const placeholders = await getOptimizationPlaceholders_ACU(
-       options.userMessage || '',
-       hasContextLimit ? { onWorldbookCollected: (meta) => { worldbookCollected = meta; } } : undefined,
-     );
-      
-     // 2. 构建提示词消息
      const promptGroup = config.promptGroup && config.promptGroup.length > 0
        ? config.promptGroup
        : DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
+     const worldbookSnapshot = hasContextLimit ? createWorldbookRenderSnapshot_ACU([
+       ...promptGroup.map((item: any) => item?.content), content, options.userMessage,
+     ]) : undefined;
+     const { placeholders, worldbookCollected } = await runWithAbortSignal_ACU(abortController.signal, () => (
+       getOptimizationPlaceholders_ACU(options.userMessage || '', worldbookSnapshot)
+     ));
       
      // 替换占位符并转换role为小写（某些API如豆包只接受小写role）
      let messages = JSON.parse(JSON.stringify(promptGroup));
@@ -219,17 +226,9 @@ import {
      for (const [key, value] of Object.entries(placeholders)) {
        if (value && typeof value === 'string') untrustedValues[key] = value;
      }
-     const wbGuard = hasContextLimit
-       ? createUntrustedTemplateGuard_ACU([
-         ...messages.map((item: any) => (typeof item?.content === 'string' ? item.content : '')),
-         ...Object.values(untrustedValues),
-       ], 'CONTENT_OPT_WB')
-       : null;
-     const wb1Token = wbGuard ? wbGuard.protect('WB1_SLOT') : '';
      const untrustedGuard = createUntrustedTemplateGuard_ACU([
        ...messages.map((item: any) => (typeof item?.content === 'string' ? item.content : '')),
        ...Object.values(untrustedValues),
-       wb1Token,
      ], 'CONTENT_OPTIMIZATION_UNTRUSTED');
      messages.forEach((item: any) => {
        if (item.content && typeof item.content === 'string') {
@@ -237,7 +236,7 @@ import {
           item.content = item.content.replace(/优化项数量：1-10个/g, `优化项数量：1-${maxLength}个`);
          // $CONTENT 与剧情推进占位符：一次全局正则 + 替换函数，值以 token 进入模板
          item.content = item.content.replace(/\$(?:CONTENT|1|5|6|7|8|U|C)(?![0-9A-Za-z_])/g, (match: string) => {
-           if (wbGuard && match === '$1') return wb1Token;
+           if (hasContextLimit && match === '$1' && !placeholders.$1) return '';
            return Object.prototype.hasOwnProperty.call(untrustedValues, match) ? untrustedGuard.protect(untrustedValues[match]) : match;
          });
          
@@ -282,58 +281,24 @@ import {
      });
      
      // 3. 若配置了预设级上下文上限，尝试按优先级裁剪世界书后调用AI API
-     if (wbGuard) {
-       const wb1Occurrences = messages.reduce(
-         (sum: number, item: any) => sum + (typeof item?.content === 'string' ? item.content.split(wb1Token).length - 1 : 0),
-         0,
-       );
-       const materializeMessages = (wb1Raw: string) => messages.map((item: any) => (
-         typeof item?.content === 'string'
-           ? { ...item, content: item.content.split(wb1Token).join(wb1Raw) }
-           : item
-       ));
+     if (worldbookSnapshot) {
+       const snapshot = worldbookSnapshot.capture(messages);
        const trimResult = await trimWorldbookContextIfNeeded_ACU({
          limitTokens: effectiveApiConfig?.contextLimitTokens,
-         initialMessages: materializeMessages(placeholders.$1 || ''),
-         sources: [
-           {
-             entries: worldbookCollected?.entries || [],
-             occurrences: wb1Occurrences,
-             primaryBookName: worldbookCollected?.primaryBookName,
-             agentGreenlightKeys: worldbookCollected?.agentGreenlightKeys,
-           },
-         ],
-         renderMessages: (droppedKeys) => {
-           let nextWb1 = formatWorldbookEntriesText_ACU(
-             filterCollectedWorldbookEntries_ACU(worldbookCollected?.entries, droppedKeys),
-           );
-           if (nextWb1) {
-             nextWb1 = parseRandomTags_ACU(nextWb1);
-             nextWb1 = replaceRandomVariables_ACU(nextWb1);
-             nextWb1 = replaceDbSqlVariables(nextWb1);
-           }
-           return materializeMessages(nextWb1);
-         },
+         initialMessages: snapshot.render(new Set()),
+         sources: [{ ...worldbookCollected, entries: snapshot.entries, occurrences: 1 }],
+         renderMessages: snapshot.render,
          sourceLabel: '正文优化',
          presetName: apiPreset || '当前配置',
          extraPrompts: effectiveApiConfig?.extraPrompts,
          sessionNamespace: 'content-replace',
+         signal: abortController.signal,
        });
        messages = trimResult.messages;
      }
 
      // 4. 调用AI API（带自动重试）
      logDebug_ACU(`[正文优化] 使用API预设: ${apiPreset || '当前配置'}`);
-     // 取消：本轮登记一个 AbortController，取消时中断在途请求；每次请求与退避前后复核取消代次，
-     // 已排队的重试不再发出。代次而非全局布尔：旧取消残留的标志不能误伤之后新发起的优化。
-     const cancelGeneration = contentOptimizationCancelGeneration_ACU;
-     const abortController = new AbortController();
-     activeContentOptimizationAbortControllers_ACU.add(abortController);
-     const assertRunNotCancelled = () => {
-       if (contentOptimizationCancelGeneration_ACU !== cancelGeneration) throw new Error('用户终止正文优化');
-     };
-     try {
-
      let lastError = null;
      let responseContent = null;
 
@@ -456,6 +421,9 @@ import {
      }
      
      return { success: false, error: parseLastError?.message || '解析失败' };
+     } catch (error) {
+       assertRunNotCancelled();
+       throw error;
      } finally {
        activeContentOptimizationAbortControllers_ACU.delete(abortController);
      }

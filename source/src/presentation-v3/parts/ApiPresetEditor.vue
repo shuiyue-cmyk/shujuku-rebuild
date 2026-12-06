@@ -120,7 +120,7 @@
         </UbRow>
         <UbRow
           label="上下文上限"
-          hint="可选，留空表示不限制。数据库发出的请求超过此 token 数时，按优先级随机削减世界书条目以尽量符合上限（仅计输入内容）。"
+          hint="适用于填表、剧情推进任务和正文优化。输入估算超过此 token 数时，会按优先级随机削减世界书条目。留空即关闭，裁剪后仍超限会提示并继续发送。"
         >
           <UbInput v-model="draft.contextLimitTokens" type="number" :min="1" :step="1" placeholder="不限制" aria-label="上下文上限" />
         </UbRow>

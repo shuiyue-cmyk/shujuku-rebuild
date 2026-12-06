@@ -14,6 +14,8 @@ import { normalizeLorebookNameForMatch_ACU } from '../../data/gateways/worldbook
 import { getCharLorebooks_ACU, getCurrentCharacterWorldbookBinding_ACU } from '../../data/gateways/character-gateway';
 import { showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { logWarn_ACU } from '../../shared/utils';
+import { runWithAbortSignal_ACU } from '../../shared/abort-signal';
+import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-template-guard';
 
 export type ContextTrimTier_ACU =
   | 'agent_skill'
@@ -56,6 +58,11 @@ export interface TierTrimItem_ACU {
   tokens: number;
 }
 
+interface ContextTrimContribution_ACU {
+  text: string;
+  occurrences: number;
+}
+
 export interface ContextLimitTrimResult_ACU<TMsg> {
   messages: TMsg[];
   triggered: boolean;
@@ -68,7 +75,15 @@ export interface ContextLimitTrimResult_ACU<TMsg> {
   stillOverLimit: boolean;
 }
 
-export interface TrimWorldbookContextOptions_ACU<TMsg extends { role: string; content: string }> {
+interface ContextLimitMessage_ACU {
+  role: string;
+  content: string;
+  tool_calls?: unknown;
+  tool_call_id?: string;
+  reasoning_content?: string;
+}
+
+export interface TrimWorldbookContextOptions_ACU<TMsg extends ContextLimitMessage_ACU> {
   limitTokens?: unknown;
   initialMessages: TMsg[];
   sources: WorldbookTrimCandidateSource_ACU[];
@@ -77,13 +92,13 @@ export interface TrimWorldbookContextOptions_ACU<TMsg extends { role: string; co
   presetName?: string;
   extraPrompts?: ExtraPromptsConfig_ACU;
   sessionNamespace?: string;
+  tools?: unknown;
+  signal?: AbortSignal | null;
   countTokens?: (text: string) => Promise<number>;
   resolvePrimaryBookName?: () => Promise<string | null>;
   rng?: () => number;
   notify?: (text: string) => void;
 }
-
-const MAX_TRIM_PASSES_ACU = 5;
 
 export function getWorldbookEntryTrimKey_ACU(entry: any): string {
   const bookName = String(entry?.bookName || entry?.book || '').trim();
@@ -106,6 +121,84 @@ export function filterCollectedWorldbookEntries_ACU(
   if (!Array.isArray(entries) || entries.length === 0) return [];
   if (droppedKeys.size === 0) return [...entries];
   return entries.filter(entry => !droppedKeys.has(getWorldbookEntryTrimKey_ACU(entry)));
+}
+
+/** 在既有模板求值时追踪条目边界，裁剪成品文本时保留已求出的随机值与过滤结果。 */
+export function createWorldbookRenderSnapshot_ACU(reservedValues: unknown[]) {
+  const marker = createUntrustedTemplateGuard_ACU(reservedValues, 'WB_ENTRY').protect('entry');
+  const markerPattern = new RegExp(`${marker}(\\d+)([SE])${marker}`, 'g');
+  const markedEntries: Array<{ entry: any; separator: string }> = [];
+  return {
+    mark(text: string, collected: CollectedWorldbookEntriesMeta_ACU | null | undefined) {
+      const entries = (collected?.entries || []).filter(entry => String(entry?.content || '').trim());
+      if (!entries.length || formatWorldbookEntriesText_ACU(entries) !== text || text.includes(marker)) return text;
+      return entries.map((entry, index) => {
+        const separator = index + 1 < entries.length ? '\n\n' : '';
+        const id = markedEntries.push({ entry, separator }) - 1;
+        return `${marker}${id}S${marker}${String(entry.content).trim()}${separator}${marker}${id}E${marker}`;
+      }).join('');
+    },
+    capture<T extends ContextLimitMessage_ACU>(messages: T[]) {
+      const entries: any[] = [];
+      const captured = messages.map(message => {
+        if (typeof message?.content !== 'string' || !message.content.includes(marker)) return null;
+        const parts: Array<{ text: string; entry?: { key: string; id: number; separator: string } }> = [];
+        const boundaries = [...message.content.matchAll(markerPattern)];
+        let offset = 0;
+        for (let i = 0; i < boundaries.length; i += 1) {
+          const open = boundaries[i];
+          parts.push({ text: message.content.slice(offset, open.index) });
+          offset = open.index! + open[0].length;
+          const close = boundaries[i + 1];
+          const id = Number(open[1]);
+          const marked = markedEntries[id];
+          if (!marked || open[2] !== 'S' || close?.[2] !== 'E' || close[1] !== open[1]) continue;
+          const text = message.content.slice(offset, close.index);
+          entries.push({ ...marked.entry, content: text });
+          parts.push({
+            text,
+            entry: { id, key: getWorldbookEntryTrimKey_ACU(marked.entry), separator: marked.separator },
+          });
+          offset = close.index! + close[0].length;
+          i += 1;
+        }
+        parts.push({ text: message.content.slice(offset) });
+        return parts;
+      });
+      return {
+        entries,
+        render(dropped: ReadonlySet<string>) {
+          return messages.map((message, i) => {
+            const parts = captured[i];
+            if (!parts) return message;
+            const kept: string[] = [];
+            let followingId: number | undefined;
+            let hasKeptFollower = false;
+            for (let index = parts.length - 1; index >= 0; index -= 1) {
+              const { text, entry } = parts[index];
+              if (!entry) {
+                if (text) {
+                  kept.push(text);
+                  followingId = undefined;
+                }
+                continue;
+              }
+              const { id, key, separator } = entry;
+              const joinsFollower = !!separator && followingId === id + 1;
+              if (!joinsFollower) hasKeptFollower = false;
+              if (!dropped.has(key)) {
+                // 最后一条被删时，同时去掉前一条留下的分隔符。
+                kept.push(joinsFollower && !hasKeptFollower && text.endsWith(separator) ? text.slice(0, -separator.length) : text);
+                hasKeptFollower = true;
+              }
+              followingId = id;
+            }
+            return { ...message, content: kept.reverse().join('') };
+          });
+        },
+      };
+    },
+  };
 }
 
 export function resolvePresetApiConfigFromSettings_ACU(settings: any, presetName: string): any {
@@ -211,16 +304,14 @@ export function selectMinimalRandomDropsForTier_ACU(
   let remainingNeeded = neededTokens;
   for (let slotsLeft = kMin; slotsLeft > 0; slotsLeft -= 1) {
     const extraNeeded = slotsLeft - 1;
+    let topOthers = 0;
+    for (let idx = 0; idx < extraNeeded; idx += 1) {
+      topOthers += pool[idx].tokens;
+    }
     const feasibleIndices: number[] = [];
     for (let idx = 0; idx < pool.length; idx += 1) {
-      let maxOthers = 0;
-      let taken = 0;
-      for (let k = 0; k < pool.length && taken < extraNeeded; k += 1) {
-        if (k === idx) continue;
-        maxOthers += pool[k].tokens;
-        taken += 1;
-      }
-      if (taken === extraNeeded && pool[idx].tokens + maxOthers >= remainingNeeded) {
+      const maxWithItem = topOthers + pool[Math.max(idx, extraNeeded)].tokens;
+      if (maxWithItem >= remainingNeeded) {
         feasibleIndices.push(idx);
       }
     }
@@ -257,27 +348,40 @@ async function resolveDefaultPrimaryBookName_ACU(): Promise<string | null> {
 
 function createMemoizedTokenCounter_ACU(
   baseCounter: (text: string) => Promise<number> = countTextTokens_ACU,
+  signal?: AbortSignal | null,
 ): (text: string) => Promise<number> {
-  const cache = new Map<string, number>();
+  const cache = new Map<string, Promise<number>>();
   return async (text: string) => {
+    signal?.throwIfAborted();
     const key = String(text ?? '');
     if (!key) return 0;
     const cached = cache.get(key);
     if (cached !== undefined) return cached;
-    const count = await baseCounter(key);
+    const count = signal
+      ? runWithAbortSignal_ACU(signal, () => baseCounter(key))
+      : baseCounter(key);
     cache.set(key, count);
     return count;
   };
 }
 
-async function measureOutboundMessagesTokens_ACU<TMsg extends { role: string; content: string }>(
+async function measureOutboundMessagesTokens_ACU<TMsg extends ContextLimitMessage_ACU>(
   messages: readonly TMsg[],
   countTokens: (text: string) => Promise<number>,
   extraPrompts?: ExtraPromptsConfig_ACU,
   sessionNamespace?: string,
+  tools?: unknown,
 ): Promise<number> {
   const outbound = withExtraPrompts_ACU([...messages], extraPrompts, sessionNamespace);
-  const counts = await Promise.all(outbound.map(msg => countTokens(String(msg?.content ?? ''))));
+  const counts = await Promise.all([
+    ...outbound.flatMap(msg => [
+      countTokens(String(msg?.content ?? '')),
+      ...(msg.tool_calls ? [countTokens(JSON.stringify(msg.tool_calls))] : []),
+      ...(msg.tool_call_id ? [countTokens(msg.tool_call_id)] : []),
+      ...(msg.reasoning_content ? [countTokens(msg.reasoning_content)] : []),
+    ]),
+    ...(tools ? [countTokens(JSON.stringify(tools))] : []),
+  ]);
   return counts.reduce((sum, n) => sum + n, 0);
 }
 
@@ -300,12 +404,12 @@ function buildContextLimitNotice_ACU(params: {
     .map(tier => `${CONTEXT_TRIM_TIER_LABELS_ACU[tier]} ${droppedByTier[tier]} 条`)
     .join('、');
   if (stillOverLimit) {
-    return `${prefix}，已削减全部可裁剪的 ${droppedCount} 条世界书（${tierSummary}），当前约 ${afterTokens} token（仍超上限，已照常发送）。`;
+    return `${prefix}，已削减 ${droppedCount} 条世界书（${tierSummary}），当前约 ${afterTokens} token（仍超上限，已照常发送）。`;
   }
   return `${prefix}，已随机削减 ${droppedCount} 条世界书（${tierSummary}），当前约 ${afterTokens} token。`;
 }
 
-export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: string; content: string }>(
+export async function trimWorldbookContextIfNeeded_ACU<TMsg extends ContextLimitMessage_ACU>(
   options: TrimWorldbookContextOptions_ACU<TMsg>,
 ): Promise<ContextLimitTrimResult_ACU<TMsg>> {
   const limitTokens = normalizeContextLimitTokens_ACU(options.limitTokens);
@@ -322,13 +426,16 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: stri
     };
   }
 
-  const countTokens = createMemoizedTokenCounter_ACU(options.countTokens);
-  const beforeTokens = await measureOutboundMessagesTokens_ACU(
-    options.initialMessages,
+  const countTokens = createMemoizedTokenCounter_ACU(options.countTokens, options.signal);
+  const measure = (messages: TMsg[]) => measureOutboundMessagesTokens_ACU(
+    messages,
     countTokens,
     options.extraPrompts,
     options.sessionNamespace,
+    options.tools,
   );
+  const beforeTokens = await measure(options.initialMessages);
+  options.signal?.throwIfAborted();
 
   if (beforeTokens <= limitTokens) {
     return {
@@ -346,7 +453,11 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: stri
 
   // 仅在确实超限时解析主世界书与收集可裁剪条目
   let primaryBookName: string | null | undefined;
-  const candidateMap = new Map<string, { entry: any; occurrences: number; isAgentSkill: boolean }>();
+  const candidateMap = new Map<string, {
+    entry: any;
+    contributions: ContextTrimContribution_ACU[];
+    isAgentSkill: boolean;
+  }>();
 
   for (const source of options.sources) {
     if (!source || source.occurrences <= 0 || !Array.isArray(source.entries) || source.entries.length === 0) continue;
@@ -358,14 +469,17 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: stri
       if (isDatabaseGeneratedLorebookEntry_ACU(entry)) continue;
       const key = getWorldbookEntryTrimKey_ACU(entry);
       if (!key || key.startsWith('\u0000') || key.endsWith('\u0000')) continue;
+      const text = String(entry?.content || '');
+      if (!text.trim()) continue;
+      const contribution = { text, occurrences: source.occurrences };
       const existing = candidateMap.get(key);
       if (existing) {
-        existing.occurrences += source.occurrences;
+        existing.contributions.push(contribution);
         if (greenlights.has(key)) existing.isAgentSkill = true;
       } else {
         candidateMap.set(key, {
           entry,
-          occurrences: source.occurrences,
+          contributions: [contribution],
           isAgentSkill: greenlights.has(key),
         });
       }
@@ -378,7 +492,7 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: stri
       : await resolveDefaultPrimaryBookName_ACU();
   }
 
-  const entriesByTier = new Map<ContextTrimTier_ACU, Array<{ key: string; entry: any; occurrences: number; measuredTokens?: number }>>();
+  const entriesByTier = new Map<ContextTrimTier_ACU, Array<{ key: string; contributions: ContextTrimContribution_ACU[] }>>();
   for (const tier of CONTEXT_TRIM_TIER_ORDER_ACU) entriesByTier.set(tier, []);
 
   for (const [key, record] of candidateMap.entries()) {
@@ -388,7 +502,7 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: stri
       record.isAgentSkill ? new Set([key]) : new Set<string>(),
     );
     if (!tier) continue;
-    entriesByTier.get(tier)!.push({ key, entry: record.entry, occurrences: record.occurrences });
+    entriesByTier.get(tier)!.push({ key, contributions: record.contributions });
   }
 
   const droppedKeys = new Set<string>();
@@ -397,46 +511,63 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends { role: stri
   let currentTokens = beforeTokens;
   const rng = options.rng ?? Math.random;
 
-  for (let pass = 0; pass < MAX_TRIM_PASSES_ACU && currentTokens > limitTokens; pass += 1) {
-    let remainingExcess = currentTokens - limitTokens;
-    let addedInPass = false;
+  const measureWithout = async (keys: string[]) => {
+    options.signal?.throwIfAborted();
+    const excluded = new Set([...droppedKeys, ...keys]);
+    const messages = options.signal
+      ? await runWithAbortSignal_ACU(options.signal, async () => options.renderMessages(excluded))
+      : await options.renderMessages(excluded);
+    const tokens = await measure(messages);
+    options.signal?.throwIfAborted();
+    return { keys, messages, tokens };
+  };
 
-    for (const tier of CONTEXT_TRIM_TIER_ORDER_ACU) {
-      if (remainingExcess <= 0) break;
-      const tierPool = entriesByTier.get(tier)!.filter(item => !droppedKeys.has(item.key));
-      if (tierPool.length === 0) continue;
+  for (const tier of CONTEXT_TRIM_TIER_ORDER_ACU) {
+    if (currentTokens <= limitTokens) break;
+    const tierPool = entriesByTier.get(tier)!;
+    if (tierPool.length === 0) continue;
 
-      const tierItems: TierTrimItem_ACU[] = [];
-      const tokenByKey = new Map<string, number>();
-      await Promise.all(tierPool.map(async item => {
-        if (item.measuredTokens === undefined) {
-          const singleTokens = await countTokens(String(item.entry?.content || '').trim());
-          item.measuredTokens = singleTokens * item.occurrences;
+    const allKeys = tierPool.map(item => item.key);
+    let selection = await measureWithout(allKeys);
+    if (selection.tokens >= currentTokens) continue;
+
+    if (selection.tokens <= limitTokens && allKeys.length > 1) {
+      const items: TierTrimItem_ACU[] = [];
+      // 宿主分词可能通过 IPC，限制同一档的并发请求数。
+      for (let start = 0; start < tierPool.length; start += 16) {
+        const batch = await Promise.all(tierPool.slice(start, start + 16).map(async ({ key, contributions }) => {
+          let tokens = 0;
+          for (const { text, occurrences } of contributions) tokens += await countTokens(text) * occurrences;
+          return { id: key, tokens };
+        }));
+        items.push(...batch);
+      }
+      const picked = selectMinimalRandomDropsForTier_ACU(items, currentTokens - limitTokens, rng);
+      const preferred = picked.length < items.length ? new Set(picked) : new Set<string>();
+      const ordered = items
+        .sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)) || b.tokens - a.tokens)
+        .map(item => item.id);
+      // 分隔符、边界过滤与分词合并都会影响净收益，用实际消息复核同档选择。
+      let low = 1;
+      let high = ordered.length - 1;
+      let nextCount = picked.length;
+      while (low <= high) {
+        const count = Math.min(high, Math.max(low, nextCount));
+        const trial = await measureWithout(ordered.slice(0, count));
+        if (trial.tokens <= limitTokens) {
+          selection = trial;
+          high = count - 1;
+        } else {
+          low = count + 1;
         }
-        tierItems.push({ id: item.key, tokens: item.measuredTokens });
-        tokenByKey.set(item.key, item.measuredTokens);
-      }));
-
-      const picked = selectMinimalRandomDropsForTier_ACU(tierItems, remainingExcess, rng);
-      if (picked.length === 0) continue;
-
-      for (const key of picked) {
-        if (droppedKeys.has(key)) continue;
-        droppedKeys.add(key);
-        droppedByTier[tier] = (droppedByTier[tier] || 0) + 1;
-        remainingExcess -= tokenByKey.get(key) || 0;
-        addedInPass = true;
+        nextCount = Math.floor((low + high) / 2);
       }
     }
 
-    if (!addedInPass) break;
-    currentMessages = await options.renderMessages(droppedKeys);
-    currentTokens = await measureOutboundMessagesTokens_ACU(
-      currentMessages,
-      countTokens,
-      options.extraPrompts,
-      options.sessionNamespace,
-    );
+    for (const key of selection.keys) droppedKeys.add(key);
+    droppedByTier[tier] = selection.keys.length;
+    currentMessages = selection.messages;
+    currentTokens = selection.tokens;
   }
 
   const stillOverLimit = currentTokens > limitTokens;

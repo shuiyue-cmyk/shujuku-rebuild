@@ -150,6 +150,8 @@ import {
   registerUiSurface_ACU,
   resetUiSurfaceRegistryForTests_ACU,
 } from '../../../src/shared/ui-surface-registry';
+import { buildTableFillNativeTools_ACU } from '../../../src/service/ai/prompt-builder/table-fill-tools';
+import { estimateTextTokens_ACU } from '../../../src/service/ai/token-counter';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -1233,6 +1235,36 @@ describe('usage 提取与合并（上游 bb20a45f 移植）', () => {
 describe('callCustomOpenAI_ACU 上下文上限世界书裁剪', () => {
   afterEach(() => {
     resetUiSurfaceRegistryForTests_ACU();
+  });
+
+  it('首轮预算内保留条目，后续工具轮计入回执、调用参数与工具定义后再削减', async () => {
+    mockSettings.tableFillNativeToolsEnabled = true;
+    mockSettings.charCardPrompt = [{ role: 'USER', content: '任务：$4' }];
+    const toolTokens = estimateTextTokens_ACU(JSON.stringify(buildTableFillNativeTools_ACU()));
+    mockGetApiConfigByPreset.mockReturnValue({
+      apiMode: 'custom',
+      apiConfig: { url: 'https://api.example.com/v1', model: 'm', contextLimitTokens: toolTokens + 870 },
+    });
+    const entry = { bookName: '附加书', uid: 1, type: 'keyword', content: 'KEEP_IN_FIRST'.repeat(90) };
+    const sql = `INSERT INTO notes (text) VALUES ('${'新'.repeat(420)}');`;
+    const reply = (name: string, args: object) => ({
+      ok: true,
+      json: async () => ({ choices: [{ message: {
+        tool_calls: [{ id: name, function: { name, arguments: JSON.stringify(args) } }],
+      } }] }),
+    });
+    mockFetch.mockResolvedValueOnce(reply('table_sql', { sql }))
+      .mockResolvedValueOnce(reply('table_fill_done', { confirmed: true }));
+    const result = await callCustomOpenAI_ACU({
+      worldbookContent: entry.content,
+      worldbookCollected: { entries: [entry], primaryBookName: '主书', agentGreenlightKeys: [] },
+    }, null, { stageTableFillSql: async (statement: string) => ({ accepted: [statement] }) });
+    const [first, followup] = mockBuildCustomBody.mock.calls;
+    expect(first[0][0].content).toContain('KEEP_IN_FIRST');
+    expect(followup[0][0].content).not.toContain('KEEP_IN_FIRST');
+    expect(followup[0].at(-2).tool_calls[0].function.arguments).toContain(sql);
+    expect(followup[0].at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'table_sql' });
+    expect(result).toContain(sql);
   });
 
   it('预设配置 contextLimitTokens 且超限时按优先级削减 $4 世界书条目并弹出提醒', async () => {
