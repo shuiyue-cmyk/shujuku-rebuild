@@ -1,4 +1,7 @@
-import { createLorebookEntries_ACU, deleteLorebookEntries_ACU, getLorebookEntries_ACU, setLorebookEntries_ACU } from '../../data/gateways/worldbook-gateway';
+import {
+  createLorebookEntriesRequired_ACU, deleteLorebookEntriesRequired_ACU,
+  getLorebookEntriesRequired_ACU, setLorebookEntriesRequired_ACU,
+} from '../../data/gateways/worldbook-gateway';
 import { logWarn_ACU } from '../../shared/utils';
 import { applyPlacementToEntry_ACU, isEntryPlacementMatched_ACU } from './injection-engine-config';
 import { getEntryOrderNumber_ACU } from './injection-engine-order';
@@ -13,7 +16,7 @@ function createLorebookEntryBatch_ACU(bookName: string, isCurrent: () => boolean
   const afterCommit: Array<() => void> = [];
   let initial: Promise<Entry_ACU[]> | undefined;
 
-  const readInitial = () => initial ??= getLorebookEntries_ACU(bookName);
+  const readInitial = () => initial ??= getLorebookEntriesRequired_ACU(bookName);
   return {
     async read() {
       const entries = await readInitial();
@@ -55,10 +58,10 @@ function createLorebookEntryBatch_ACU(bookName: string, isCurrent: () => boolean
         const beforeUids = new Set((await readInitial()).map(entry => entry.uid));
         if (!isCurrent()) return;
         // 替换条目要等新条目创建成功才删旧条目。旧 UID 此时仍占用，宿主不会复用它。
-        await createLorebookEntries_ACU(bookName, desired);
+        await createLorebookEntriesRequired_ACU(bookName, desired);
         try {
           if (!isCurrent()) return;
-          const current = await getLorebookEntries_ACU(bookName);
+          const current = await getLorebookEntriesRequired_ACU(bookName);
           const newEntriesByComment = new Map<string, Entry_ACU[]>();
           for (const entry of current) {
             if (entry.uid == null || beforeUids.has(entry.uid)) continue;
@@ -81,9 +84,9 @@ function createLorebookEntryBatch_ACU(bookName: string, isCurrent: () => boolean
         }
       }
       if (!isCurrent()) return;
-      if (updates.size) await setLorebookEntries_ACU(bookName, [...updates.values()]);
+      if (updates.size) await setLorebookEntriesRequired_ACU(bookName, [...updates.values()]);
       if (!isCurrent()) return;
-      if (deletes.size) await deleteLorebookEntries_ACU(bookName, [...deletes]);
+      if (deletes.size) await deleteLorebookEntriesRequired_ACU(bookName, [...deletes]);
       if (isCurrent()) afterCommit.forEach(callback => callback());
     },
   };

@@ -224,6 +224,17 @@ describe('callAIWithPreset_ACU', () => {
     await expect(postChatCompletionTurn_ACU({ stream: false })).resolves.toBeNull();
   });
 
+  it('包含服务商错误的工具回合立即失败，即使还有工具调用', async () => {
+    mockFetch.mockResolvedValue(new Response(JSON.stringify({
+      error: { message: 'invalid model (configuration, not a network error)' },
+      choices: [{ message: { tool_calls: [{ function: { name: 'table_sql', arguments: '{}' } }] } }],
+    })));
+
+    const error = await postChatCompletionTurn_ACU({ stream: false }).catch(error => error);
+    expect(error).toMatchObject({ message: expect.stringContaining('invalid model') });
+    expect(isRetryableAiRequestError_ACU(error)).toBe(false);
+  });
+
   it('isRetryableAiRequestError_ACU 只放行瞬时失败，AbortError 一律立停', () => {
     const aborted = Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' });
     expect(isRetryableAiRequestError_ACU(aborted)).toBe(false);

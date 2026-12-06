@@ -92,6 +92,13 @@ describe('table checkpoint transfer', () => {
   it('templateMatches 将 scope 与 Checkpoint 模板分别交给同一 sanitizer', async () => { const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint); expect(result.postCondition?.templateMatches).toBe(true); expect(h.sanitizeTemplate).toHaveBeenCalledWith(expect.any(String)); expect(h.sanitizeTemplate).toHaveBeenCalledWith(checkpoint.templateSnapshot.data); expect(h.sanitizeTemplate).toHaveBeenCalledTimes(2); });
   it('模板作用域快照不一致时返回部分成功告警', async () => { h.setScopeState.mockImplementation(() => { h.scope = { mode: 'chat_override', templateStr: JSON.stringify({ mate: data.mate, sheet_0: { ...data.sheet_0, name: '错误模板' } }) }; return true; }); const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint); expect(result).toMatchObject({ success: true, postCondition: { scopeIsChatOverride: true, templateMatches: false }, derivedRefreshWarnings: [expect.stringContaining('模板快照与 Checkpoint 模板不一致')] }); });
   it('派生刷新失败仅返回警告且不会触发核心补偿', async () => { h.refreshMerged.mockRejectedValueOnce(new Error('worldbook refresh failed')); const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint); expect(result).toMatchObject({ success: true, derivedRefreshWarnings: [expect.stringContaining('worldbook refresh failed')] }); expect(h.strictSave).not.toHaveBeenCalled(); expect(h.setScope).not.toHaveBeenCalled(); expect(h.setGuideContainer).not.toHaveBeenCalled(); });
+
+  it('表格恢复后世界书单独失败时保留恢复成功，并提示仅重试同步', async () => {
+    h.refreshMerged.mockResolvedValueOnce({ worldbookRefreshFailed: true });
+    const result = await restoreTableCheckpointToLatestAi_ACU(checkpoint);
+    expect(result).toMatchObject({ success: true, derivedRefreshWarnings: [expect.stringContaining('可单独重试同步')] });
+    expect(h.strictSave).not.toHaveBeenCalled();
+  });
   it('在构建阶段拒绝模板与指导表未知的运行时表', () => { h.providerData = { ...data, sheet_1: { name: '运行时孤儿表', content: [['row_id', '名称'], ['1', '孤儿数据']] } }; expect(() => buildCurrentTableCheckpoint_ACU()).toThrow(/tableSnapshot\.sheet_1/); });
   it('构建 checkpoint 保留 SQLite provider 来源', () => { h.providerData = data; h.storageMode = 'sqlite'; expect(buildCurrentTableCheckpoint_ACU().source).toEqual({ storageMode: 'sqlite' }); });
   it('在构建阶段允许模板与指导表包含尚未物化的表', () => { const deferredSheet = { name: '未物化表', content: [['row_id', '名称']] }; h.providerData = data; h.templateData = { ...data, sheet_1: deferredSheet }; h.guideData = { ...data, sheet_1: deferredSheet }; const built = buildCurrentTableCheckpoint_ACU(); expect(parseTableCheckpointFile_ACU(JSON.stringify(built))).toMatchObject({ success: true }); });

@@ -8,7 +8,8 @@ import { settings_ACU } from '../runtime/state-manager';
 import { assertSafeHttpEndpoint_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { resolveApiConfigByPreset_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU } from '../settings/api-preset-service';
 import { acquirePresetRateLimitSlot_ACU } from './preset-rate-limiter';
-import { isDebugLogEnabled, maskSensitiveText_ACU } from '../../shared/log-buffer';
+import { isDebugLogEnabled } from '../../shared/log-buffer';
+import { getProviderResponseError_ACU, ProviderResponseError_ACU, sanitizeUpstreamErrorBodyForDisplay_ACU } from './provider-response-error';
 import {
   finishApiCallLog_ACU,
   getApiCallLogId_ACU,
@@ -130,7 +131,7 @@ export function isRetryableAiRequestError_ACU(error: unknown): boolean {
   const candidate = error as { name?: unknown; message?: unknown; status?: unknown; cause?: unknown };
   const name = String(candidate.name || '');
   const status = Number(candidate.status);
-  if (name === 'AbortError') return false;
+  if (name === 'AbortError' || error instanceof ProviderResponseError_ACU) return false;
   if (Number.isFinite(status)) return status === 408 || status === 429 || (status >= 500 && status <= 599);
   if (name === 'TimeoutError') return true;
   if (RETRYABLE_NETWORK_CODES_ACU.test(readErrorCode_ACU(error)) || RETRYABLE_NETWORK_CODES_ACU.test(readErrorCode_ACU(candidate.cause))) return true;
@@ -272,30 +273,6 @@ function sanitizeExcludeBodyForPresetFields_ACU(rawExclude: string, effectiveApi
     logWarn_ACU(`[API] custom_exclude_body 与显式配置冲突，按排除优先（对应字段不会出现在请求体中）: ${conflicts.join(', ')}。如需该字段生效，请从排除参数里移除它。`);
   }
   return normalizeExcludeBodyParamsForSillyTavern_ACU(rawKeys.join(', '));
-}
-
-const MAX_UPSTREAM_ERROR_BODY_LENGTH_ACU = 2048;
-
-/**
- * 上游错误体可能回显请求头、Cookie 或 API key；它在错误消息里会继续进入日志/UI，
- * 因而必须先脱敏再限长。无敏感信息的短错误体保持逐字不变。
- * 密钥形态基底（Authorization 头、Bearer/Basic 长令牌、裸 key=value、
- * ?key=/api_key= 等 URL 查询参数、裸 sk-/AIza 前缀）统一复用 shared 的
- * maskSensitiveText_ACU——此前本函数自带一份清单，漏掉了 Gemini 转接的 ?key=
- * 查询参数与裸密钥回显形态。这里只补展示侧专用规则：短 Basic/Bearer 令牌
- * （无 16 位阈值，展示口径更严）、引号包裹的头名键值（shared 只认双引号 JSON
- * 形态，单引号 'api-key': 'x' 由此补齐）与 Cookie/Set-Cookie（含整行抹掉）。
- */
-function sanitizeUpstreamErrorBodyForDisplay_ACU(raw: unknown): string {
-  let text = maskSensitiveText_ACU(String(raw ?? ''))
-    .replace(/((?:proxy-)?authorization\s*:\s*)basic\s+[^\s"',}\r\n]+/gi, '$1***')
-    .replace(/\b(bearer|basic)\s+[a-z0-9._~+/=-]+/gi, '$1 ***')
-    .replace(/((?:"|')?(?:proxy-authorization|authorization|(?:x[-_])?api[-_]?key|set-cookie|cookie)(?:"|')?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)/gi, '$1***')
-    .replace(/^(\s*(?:set-cookie|cookie)\s*:\s*).+$/gim, '$1***');
-  if (text.length > MAX_UPSTREAM_ERROR_BODY_LENGTH_ACU) {
-    text = `${text.slice(0, MAX_UPSTREAM_ERROR_BODY_LENGTH_ACU - 1)}…`;
-  }
-  return text;
 }
 
 /**
@@ -749,6 +726,14 @@ export async function postChatCompletionTurn_ACU(body: unknown, signal?: AbortSi
         if (e?.name === 'AbortError') throw e;
         logWarn_ACU('[postChatCompletionTurn] Failed to parse response:', e);
         return null;
+    }
+    const providerError = getProviderResponseError_ACU(data);
+    if (providerError) {
+        finishApiCallLog_ACU(logId, {
+            status: 'error', httpStatus: res.status, error: providerError.message,
+            responseRawText: sanitizeUpstreamErrorBodyForDisplay_ACU(JSON.stringify(data)),
+        });
+        throw providerError;
     }
     const turnUsage = extractAiUsageMetadata_ACU((data as any)?.usage);
     if (turnUsage && onUsage) {

@@ -204,12 +204,20 @@ describe('useTablePresetManagement', () => {
   it('exportPreset 对 runtime 项以 runtime scope 解析，文件名为 runtime 前缀', async () => {
     const { management, resolveTemplateForExport } = await importManagement();
     const toast = (await import('../../../src/presentation-v2/stores/toast-store')).useToastStore();
-    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() });
+    const revokeObjectURL = vi.fn();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL });
+    try {
+      management.exportPreset('__runtime__');
 
-    management.exportPreset('__runtime__');
-
-    expect(resolveTemplateForExport).toHaveBeenCalledWith('runtime');
-    expect(toast.items.at(-1)).toMatchObject({ kind: 'success', text: '当前生效模板已导出。' });
+      expect(resolveTemplateForExport).toHaveBeenCalledWith('runtime');
+      expect(toast.items.at(-1)).toMatchObject({ kind: 'success', text: '当前生效模板已导出。' });
+      vi.runOnlyPendingTimers();
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:x');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('deletePreset / renamePreset / setAsDefault 拒绝 runtime 哨兵名', async () => {

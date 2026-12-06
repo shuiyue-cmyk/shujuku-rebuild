@@ -15,6 +15,7 @@ import { getHostRequestHeaders_ACU as _getHeaders } from '../../data/gateways/ai
 import { withOpencodeSessionHeader_ACU } from './api-call';
 export { testApiConnection_ACU, type ApiConnectionTestResult_ACU } from './api-call';
 import { buildDirectModelListRequest_ACU, directUnreachableHint_ACU, usesGoogleGeminiApiKey_ACU } from './direct-send';
+import { getProviderResponseError_ACU } from './provider-response-error';
 import type { ApiSendChannel_ACU } from '../settings/api-preset-service';
 import { hashUserInput_ACU, logDebug_ACU } from '../../shared/utils';
 import { maskSensitiveText_ACU } from '../../shared/log-buffer';
@@ -259,6 +260,11 @@ async function fetchAvailableModelsUncached_ACU(apiUrl: string, apiKey: string, 
         }
 
         const data = await response.json();
+        const providerError = getProviderResponseError_ACU(data);
+        if (providerError) {
+            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: providerError.message });
+            return { success: false, error: providerError.message };
+        }
         logDebug_ACU('获取到的模型数据:', data);
 
         let rawDataJson: string | undefined;

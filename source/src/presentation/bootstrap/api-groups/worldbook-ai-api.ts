@@ -80,7 +80,8 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
         // 强制刷新数据并重新注入世界书
         refreshDataAndWorldbook: async function() {
             try {
-                await refreshMergedDataAndNotifyWithUI_ACU();
+                const result = await refreshMergedDataAndNotifyWithUI_ACU();
+                if (result.worldbookRefreshFailed || ('stale' in result && result.stale)) return false;
                 logDebug_ACU('refreshDataAndWorldbook: Data refreshed and worldbook updated successfully.');
                 return true;
             } catch (e) {

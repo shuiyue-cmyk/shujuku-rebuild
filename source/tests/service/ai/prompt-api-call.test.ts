@@ -189,6 +189,15 @@ afterEach(() => {
 // ═══ handleApiResponse_ACU（流式输出开关已剥离，恒非流式） ═══
 describe('handleApiResponse_ACU', () => {
 
+  it.each([
+    [false, JSON.stringify({ error: 'quota exceeded', content: 'partial' })],
+    [true, JSON.stringify({ error: { message: 'quota exceeded' } })],
+    [true, 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {"error":{"message":"quota exceeded"}}\n\ndata: [DONE]\n'],
+    [true, 'data: {"type":"response.failed","response":{"error":{"message":"quota exceeded"}}}\n'],
+  ])('明确的服务商错误使整个回复失败（stream=%s）', async (stream, body) => {
+    await expect(handleApiResponse_ACU(new Response(body), stream)).rejects.toThrow('quota exceeded');
+  });
+
   it('非流式模式：解析失败返回 null', async () => {
     const mockResponse = {
       json: vi.fn().mockRejectedValue(new Error('JSON 解析失败')),

@@ -167,15 +167,18 @@ export function isLorebookNotFoundError_ACU(error: unknown): boolean {
  * 仅 strict pipeline 与清绿灯预检使用；不改变现有宽松 CRUD 语义。
  */
 export class WorldbookHostApiUnavailableError_ACU extends Error {
-    readonly operation: 'get_entries' | 'set_entries' | 'delete_entries';
-    constructor(operation: 'get_entries' | 'set_entries' | 'delete_entries') {
+    readonly operation: 'get_entries' | 'set_entries' | 'create_entries' | 'delete_entries';
+    constructor(operation: WorldbookHostApiUnavailableError_ACU['operation']) {
         super(`WorldbookHostApiUnavailable:${operation}`);
         this.name = 'WorldbookHostApiUnavailableError_ACU';
         this.operation = operation;
     }
 }
 
-function requireTavernHelperApi_ACU(operation: 'get_entries' | 'set_entries' | 'delete_entries', method: 'getLorebookEntries' | 'setLorebookEntries' | 'deleteLorebookEntries'): void {
+function requireTavernHelperApi_ACU(
+    operation: WorldbookHostApiUnavailableError_ACU['operation'],
+    method: 'getLorebookEntries' | 'setLorebookEntries' | 'createLorebookEntries' | 'deleteLorebookEntries',
+): void {
     if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU[method] !== 'function') {
         throw new WorldbookHostApiUnavailableError_ACU(operation);
     }
@@ -224,6 +227,14 @@ export async function getLorebookEntriesRequired_ACU(bookName: string): Promise<
 export async function setLorebookEntriesRequired_ACU(bookName: string, entries: any[]): Promise<void> {
     requireTavernHelperApi_ACU('set_entries', 'setLorebookEntries');
     await TavernHelper_API_ACU.setLorebookEntries(bookName, entries);
+}
+
+export async function createLorebookEntriesRequired_ACU(bookName: string, entries: any[]): Promise<void> {
+    requireTavernHelperApi_ACU('create_entries', 'createLorebookEntries');
+    const result = await TavernHelper_API_ACU.createLorebookEntries(bookName, entries);
+    if (Array.isArray(result?.new_uids) && result.new_uids.length !== entries.length) {
+        throw new Error('宿主未创建全部世界书条目。');
+    }
 }
 
 export async function deleteLorebookEntriesRequired_ACU(bookName: string, uids: any[]): Promise<void> {

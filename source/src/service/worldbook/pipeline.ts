@@ -570,13 +570,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
               batch.create(creates);
               await batch.commit();
           } catch(error) {
-              // not-found 属于目标世界书重命名/切换期间的瞬态形态：注入本身可跳过（下次
-              // 触发会按新解析结果重建条目），只记 warn；其余失败仍按 error 上报。
-              if (classifyLorebookReadError_ACU(error) === 'lorebook_not_found') {
-                  logWarn_ACU('Readable lorebook entry update skipped: target lorebook not found (likely renamed or switching).', error);
-              } else {
-                  logError_ACU('Failed to get or update readable lorebook entry:', error);
-              }
+              if (chatStillCurrent('写入世界书失败')) throw error;
           }
       }
     });
@@ -726,6 +720,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
             removedNullRowCount: 0,
             canonicalIssues: [] as Array<{ sheetKey: string; rowIndex: number; reason: string }>,
             degraded: true,
+            worldbookRefreshFailed: false,
             stale: true as const,
             nullRowCleanupPersisted: 'skipped_no_changes' as NullRowCleanupPersistStatus_ACU,
         };
@@ -854,13 +849,16 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     }
           
     // 更新世界书
+    let worldbookRefreshFailed = false;
     try {
         await updateReadableLorebookEntry_ACU(true, false, null, mergedData);
-        logDebug_ACU('Updated worldbook entries with merged data.');
     } catch (error) {
+        if (chatSwitchedSinceStart()) return staleResult();
         degraded = true;
+        worldbookRefreshFailed = true;
         logWarn_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
     }
+    if (chatSwitchedSinceStart()) return staleResult();
 
     // 返回结果，UI 通知由 presentation 层调用方负责
     return {
@@ -869,6 +867,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
         removedNullRowCount,
         canonicalIssues,
         degraded,
+        worldbookRefreshFailed,
         nullRowCleanupPersisted,
         ...(nullRowCleanupError ? { nullRowCleanupError } : {}),
         ...(nullRowCleanupMessageIndex !== undefined ? { nullRowCleanupMessageIndex } : {}),

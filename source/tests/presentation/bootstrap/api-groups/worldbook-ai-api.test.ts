@@ -39,10 +39,20 @@ vi.mock('../../../../src/presentation/components/pipeline-ui-helpers', () => ({ 
 vi.mock('../../../../src/presentation/theme/toast', () => ({ showToastr_ACU: vi.fn() }));
 
 import { createWorldbookAiApi } from '../../../../src/presentation/bootstrap/api-groups/worldbook-ai-api';
+import { refreshMergedDataAndNotifyWithUI_ACU } from '../../../../src/presentation/components/pipeline-ui-helpers';
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockCallAIWithPreset.mockResolvedValue('AI reply');
+});
+
+it.each([true, false])('刷新结果正确传给调用方（世界书失败=%s）', async worldbookRefreshFailed => {
+  vi.mocked(refreshMergedDataAndNotifyWithUI_ACU).mockResolvedValueOnce({
+    mergedData: {}, integrityFixed: false, removedNullRowCount: 0, canonicalIssues: [],
+    degraded: worldbookRefreshFailed, worldbookRefreshFailed, nullRowCleanupPersisted: 'skipped_no_changes',
+  });
+  const api = createWorldbookAiApi({} as any);
+  await expect(api.refreshDataAndWorldbook()).resolves.toBe(!worldbookRefreshFailed);
 });
 
 describe('callAI 委托与输入边界', () => {

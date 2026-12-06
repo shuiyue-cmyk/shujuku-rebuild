@@ -51,7 +51,7 @@ export const _set_settingsStorageReadyForSave_ACU = (val: boolean) => {
 let settingsReloadAfterIdbScheduled_ACU = false;
 
 // 门控拒绝期间的挂起保存标志：settings_loading 拒绝不再静默丢弃，
-// 就绪翻转为 true 时（loadSettings 内两处 + 导出 setter）触发一次补存。
+// 可信加载完成后触发一次补存。
 let pendingSaveAfterStorageReady_ACU = false;
 
 /** 存储就绪后补存一次挂起保存；失败仅告警，不无限重试 */
@@ -548,11 +548,12 @@ export   function loadSettings_ACU() {
       saveGlobalMeta_ACU();
 
       // 4) 加载模板（按标识 profile）
-      loadTemplateFromStorage_ACU(activeCode);
+      const loadedSavedTemplate = loadTemplateFromStorage_ACU(activeCode);
 
       // 5) 加载设置（按标识 profile）
       const defaultSettings = buildDefaultSettings_ACU();
       let shouldPersistSettingsAfterLoad_ACU = false;
+      let loadedSavedSettings = false;
 
       try {
           const savedSettings = readProfileSettingsFromStorage_ACU(activeCode);
@@ -643,7 +644,8 @@ export   function loadSettings_ACU() {
                       worldbookConfig,
                   );
               });
-              
+              loadedSavedSettings = true;
+
           } else {
               // No saved settings, use the defaults
               _set_settings_ACU(defaultSettings);
@@ -664,8 +666,7 @@ export   function loadSettings_ACU() {
           }
       } catch (error) {
           logError_ACU('Failed to load or parse settings, using defaults:', error);
-          // 加载处理异常同样视为不可信读取：先把存储中的原始串备份到旁路键再降级默认配置，
-          // 防止下方 shouldPersist=true 的默认值补齐覆盖写回同一分桶键导致真实配置永久丢失。
+          // 保存原始数据供恢复，默认配置只用于本次运行。
           try { backupProfileSettingsRawBeforeDegradation_ACU?.(activeCode, 'load_exception'); } catch (backupError) { /* ignore */ }
           _set_settings_ACU(buildDefaultSettings_ACU());
           settings_ACU.dataIsolationCode = activeCode;
@@ -699,10 +700,6 @@ export   function loadSettings_ACU() {
           shouldPersistSettingsAfterLoad_ACU = true;
           logDebug_ACU('[正文替换] 默认提示词已更新：去掉末尾的审核要求段');
       }
-
-      settingsStorageReadyForSave_ACU = true;
-      // 就绪翻转点：补存门控拒绝期间登记的挂起保存
-      flushPendingSaveAfterStorageReady_ACU();
 
       // [交火模式配置] 权威配置存放在 globalMeta.vectorMemoryConfigGlobal（跨 profile 全局）。
       // settings_ACU.vectorMemoryConfig 只保留为运行时投影，兼容旧调用方。
@@ -863,12 +860,17 @@ export   function loadSettings_ACU() {
       settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
 
       settingsStorageReadyForSave_ACU = true;
-      // 就绪翻转点：补存门控拒绝期间登记的挂起保存（若前一个翻转点已消费则为空操作）
-      flushPendingSaveAfterStorageReady_ACU();
-      refreshDefaultTableTemplateOnce_ACU(activeCode);
-      forceDefaultTableFillPromptsOnce_ACU();
-      forceUserPrefillProfilePromptsOnce_ACU();
-      forceDefaultTemplateAssistantPromptOnce_ACU();
+      if (loadedSavedSettings) {
+          flushPendingSaveAfterStorageReady_ACU();
+          if (loadedSavedTemplate) refreshDefaultTableTemplateOnce_ACU(activeCode);
+          forceDefaultTableFillPromptsOnce_ACU();
+          forceUserPrefillProfilePromptsOnce_ACU();
+          forceDefaultTemplateAssistantPromptOnce_ACU();
+      } else if (pendingSaveAfterStorageReady_ACU) {
+          // 排队时未捕获配置快照，补存只会写出本次加载产生的默认值。
+          pendingSaveAfterStorageReady_ACU = false;
+          logWarn_ACU('[设置保存] 未读取到可用的已保存设置，已取消加载前登记的补存。');
+      }
 
       // C7：maxConcurrentGroups 归一化移到 persist 之前，修正值随本次落盘
       if (!Number.isFinite(settings_ACU.maxConcurrentGroups) || settings_ACU.maxConcurrentGroups < 1) {
@@ -877,8 +879,7 @@ export   function loadSettings_ACU() {
 
       if (shouldPersistSettingsAfterLoad_ACU) {
           saveGlobalMeta_ACU();
-          persistSettingsToStorage_ACU(settings_ACU, activeCode);
-          logDebug_ACU(`[设置加载] 已持久化加载期默认值补齐，交火配置版本: ${VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU}`);
+          if (loadedSavedSettings) persistSettingsToStorage_ACU(settings_ACU, activeCode);
       }
 
       // [API 绑定 reconcile] 存储重载后把当前聊天绑定重新投影到 apiMode/apiConfig/tavernProfile。
@@ -887,7 +888,7 @@ export   function loadSettings_ACU() {
       // 修复 A→B→A 后运行时仍使用 profile 最后保存配置的缺陷（主计划 §4.1）。
       const bound = reconcileApiBindingForCurrentChat_ACU();
       if (bound.applied) {
-          persistSettingsToStorage_ACU(settings_ACU, activeCode);
+          if (loadedSavedSettings) persistSettingsToStorage_ACU(settings_ACU, activeCode);
           logDebug_ACU(`[API绑定] 已把当前聊天绑定投影到运行配置: ${bound.presetName}`);
       }
       // R1：日志脱敏——settings 含 apiKey/apiPresets key，不整对象打印，仅打脱敏摘要
@@ -897,7 +898,7 @@ export   function loadSettings_ACU() {
   // loadSettingsAndRefreshUI_ACU 已搬到 presentation/components/settings-ui-helpers.ts
 
 
-export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
+export   function loadTemplateFromStorage_ACU(codeOverride: any = null): boolean {
       const code = normalizeIsolationCode_ACU(
           (codeOverride !== null && typeof codeOverride !== 'undefined')
               ? codeOverride
@@ -960,15 +961,14 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
                   // [瘦身] 无论是否 changed，都清洗模板（去掉 domain/type/enable/triggerSend*/config/customStyles 等冗余字段）
                   const sanitizedTemplate = sanitizeChatSheetsObject_ACU(parsedTemplate, { ensureMate: true });
                   _set_TABLE_TEMPLATE_ACU(JSON.stringify(sanitizedTemplate));
-                  writeProfileTemplateToStorage_ACU(code, TABLE_TEMPLATE_ACU);
+                  if (TABLE_TEMPLATE_ACU !== savedTemplate) writeProfileTemplateToStorage_ACU(code, TABLE_TEMPLATE_ACU);
                   logDebug_ACU(`[Profile] Template loaded for code: ${code || '(default)'}`);
-                  return;
+                  return true;
               } else if (parsedTemplate) {
                   // 解析成功但格式不正确，静默回退到默认模板
                   logDebug_ACU(`[Profile] Template format invalid for code: ${code || '(default)'}, using default.`);
                   backupProfileTemplateRawBeforeDegradation_ACU(code, 'format_invalid');
               } else {
-                  // 解析失败（可能是旧的/其他标识的损坏数据）：下面会用默认模板覆盖同一键，先备份原串。
                   backupProfileTemplateRawBeforeDegradation_ACU(code, 'json_parse_failed');
               }
           }
@@ -980,7 +980,7 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
 
       // No valid template found -> default
       _set_TABLE_TEMPLATE_ACU(DEFAULT_TABLE_TEMPLATE_ACU);
-      // [新机制] 默认模板也补齐一次编号（仅写入当前 profile，不改源码常量）
+      // 默认模板同样补齐当前会话的编号和更新参数标记。
       try {
           const obj = JSON.parse(TABLE_TEMPLATE_ACU);
           // 默认模板也写入哨兵标记（便于后续识别新语义）
@@ -993,8 +993,8 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null) {
       } catch (e) {
           // ignore
       }
-      try { writeProfileTemplateToStorage_ACU(code, TABLE_TEMPLATE_ACU); } catch (e) {}
-      logDebug_ACU(`[Profile] No valid template found, default persisted for code: ${code || '(default)'}`);
+      logDebug_ACU(`[Profile] No valid template found, using in-memory default for code: ${code || '(default)'}`);
+      return false;
   }
 
 

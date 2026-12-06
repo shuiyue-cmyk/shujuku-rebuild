@@ -169,8 +169,11 @@ vi.mock('../../../src/data/gateways/worldbook-gateway', () => ({
   getLorebookEntries_ACU: mockGwGetLorebookEntries,
   getLorebookEntriesRequired_ACU: mockGwGetLorebookEntries,
   setLorebookEntries_ACU: mockGwSetLorebookEntries,
+  setLorebookEntriesRequired_ACU: mockGwSetLorebookEntries,
   createLorebookEntries_ACU: mockGwCreateLorebookEntries,
+  createLorebookEntriesRequired_ACU: mockGwCreateLorebookEntries,
   deleteLorebookEntries_ACU: mockGwDeleteLorebookEntries,
+  deleteLorebookEntriesRequired_ACU: mockGwDeleteLorebookEntries,
   listLorebooks_ACU: mockListLorebooks,
   getWorldBooks_ACU: mockGwGetWorldBooks,
   getWorldBooksWithEntriesViaNative_ACU: mockGwGetWorldBooksWithEntriesViaNative,
@@ -1116,6 +1119,21 @@ describe('deleteAllGeneratedEntries_ACU', () => {
 });
 
 describe('refreshMergedDataAndNotify_ACU', () => {
+
+  it('世界书写入被宿主拒绝时报告刷新失败，仍返回已加载的表格', async () => {
+    const mergedData = { mate: { type: 'chatSheets', version: 1 }, sheet_0: {
+      name: '公开表', content: [['row_id', '名称'], ['1', '记录']],
+    } };
+    mockMergeAllIndependentTables.mockResolvedValue(mergedData);
+    mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
+    mockReorderDataBySheetKeys.mockImplementation((data: any) => data);
+    mockGwCreateLorebookEntries.mockRejectedValueOnce(new Error('host write failed'));
+
+    const result = await refreshMergedDataAndNotify_ACU();
+
+    expect(mockGwCreateLorebookEntries).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ mergedData, degraded: true, worldbookRefreshFailed: true });
+  });
 
   it('遇到空 row_id 和数值业务列时清理坏行且不调用 startsWith 造成崩溃', async () => {
     const mergedData = {

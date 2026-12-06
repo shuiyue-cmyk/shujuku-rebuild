@@ -12,6 +12,7 @@
 
 import { parse as parseYaml_ACU } from 'yaml';
 import { getHostRequestHeaders_ACU } from '../../data/gateways/ai-gateway';
+import { getProviderResponseError_ACU, sanitizeUpstreamErrorBodyForDisplay_ACU } from './provider-response-error';
 import {
   attachApiCallLogId_ACU,
   attachBodyApiCallLogId_ACU,
@@ -670,6 +671,14 @@ export async function sendChatCompletionBody_ACU(body: unknown, signal?: AbortSi
     const plain = new Response(raw, { status: response.status, headers: { 'Content-Type': 'text/plain' } });
     attachApiCallLogId_ACU(plain, logId);
     return plain;
+  }
+  const providerError = getProviderResponseError_ACU(data);
+  if (providerError) {
+    finishApiCallLog_ACU(logId, {
+      status: 'error', httpStatus: response.status, error: providerError.message,
+      responseRawText: sanitizeUpstreamErrorBodyForDisplay_ACU(raw),
+    });
+    throw providerError;
   }
   const normalized = normalizeDirectProviderReply_ACU(data, request.format);
   const preview = extractDirectLogPreview_ACU(normalized);
