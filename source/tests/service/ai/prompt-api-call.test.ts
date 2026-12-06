@@ -146,6 +146,10 @@ import {
   handleApiResponse_ACU,
   RetryableAiResponseError_ACU,
 } from '../../../src/service/ai/prompt-builder/prompt-api-call';
+import {
+  registerUiSurface_ACU,
+  resetUiSurfaceRegistryForTests_ACU,
+} from '../../../src/shared/ui-surface-registry';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -1223,5 +1227,58 @@ describe('usage 提取与合并（上游 bb20a45f 移植）', () => {
       cachedContentTokenCount: 5,
       cache_write_tokens: 1,
     })).toEqual({ promptTokens: 9, completionTokens: 3, cachedTokens: 5, cacheWriteTokens: 1 });
+  });
+});
+
+describe('callCustomOpenAI_ACU 上下文上限世界书裁剪', () => {
+  afterEach(() => {
+    resetUiSurfaceRegistryForTests_ACU();
+  });
+
+  it('预设配置 contextLimitTokens 且超限时按优先级削减 $4 世界书条目并弹出提醒', async () => {
+    const showToast = vi.fn();
+    registerUiSurface_ACU({
+      openSettings: async () => true,
+      openVisualizer: async () => true,
+      refreshVisualizer: async () => {},
+      showToast,
+    });
+    mockGetApiConfigByPreset.mockReturnValue({
+      apiMode: 'custom',
+      apiConfig: {
+        url: 'https://api.example.com/v1',
+        model: 'gpt-4',
+        contextLimitTokens: 120,
+      },
+      tavernProfile: '',
+    });
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: '<tableEdit></tableEdit>' } }] }),
+    });
+    const entries = [
+      { bookName: '附加书', uid: 1, type: 'keyword', comment: '可裁剪绿灯', content: 'EXTRA_GREEN_'.repeat(30) },
+      { bookName: '主书', uid: 2, type: 'constant', comment: '主书蓝灯', content: 'KEEP_BLUE' },
+    ];
+    await callCustomOpenAI_ACU({
+      tableDataText: '表数据',
+      messagesText: '对话',
+      worldbookContent: `${entries[0].content}\n\n${entries[1].content}`,
+      worldbookDatabaseExcludedContent: '',
+      worldbookCollected: {
+        entries,
+        primaryBookName: '主书',
+        agentGreenlightKeys: [],
+      },
+      manualExtraHint: '',
+    });
+
+    const sentMessages = mockBuildCustomBody.mock.calls[0][0];
+    expect(sentMessages[0].content).not.toContain('EXTRA_GREEN_');
+    expect(sentMessages[0].content).toContain('KEEP_BLUE');
+    expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'warning',
+      text: expect.stringContaining('【填表】上下文触发上限'),
+    }));
   });
 });

@@ -7,6 +7,7 @@ import {
 import {
   API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
   normalizeApiSendChannel_ACU,
+  normalizeContextLimitTokens_ACU,
   normalizePromptPostProcessing_ACU,
   type ApiSendChannel_ACU,
 } from '../../service/settings/api-preset-service';
@@ -18,6 +19,8 @@ export interface ApiPresetDraft {
   apiKey: string;
   model: string;
   max_tokens: number;
+  /** 上下文上限（预设级，可选）：空串表示不限制 */
+  contextLimitTokens: number | '';
   temperature: number;
   bodyParams: string;
   excludeBodyParams: string;
@@ -59,6 +62,7 @@ export function createEmptyApiPresetDraft(): ApiPresetDraft {
     apiKey: '',
     model: '',
     max_tokens: 60000,
+    contextLimitTokens: '',
     temperature: 1,
     bodyParams: '',
     excludeBodyParams: '',
@@ -84,6 +88,7 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     apiKey: preset.apiConfig.apiKey || '',
     model: preset.apiConfig.model || '',
     max_tokens: Number(preset.apiConfig.max_tokens || 60000),
+    contextLimitTokens: normalizeContextLimitTokens_ACU(preset.apiConfig.contextLimitTokens) ?? '',
     temperature: Number(preset.apiConfig.temperature ?? 1),
     bodyParams: preset.apiConfig.bodyParams || '',
     excludeBodyParams: preset.apiConfig.excludeBodyParams || '',
@@ -105,6 +110,7 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
 }
 
 export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
+  const contextLimitTokens = normalizeContextLimitTokens_ACU(draft.contextLimitTokens);
   return {
     name: draft.name.trim(),
     apiMode: draft.apiMode,
@@ -113,6 +119,7 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       apiKey: draft.apiKey,
       model: draft.model.trim(),
       max_tokens: Math.max(1, Math.floor(Number(draft.max_tokens) || 60000)),
+      ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
       temperature: Number.isFinite(Number(draft.temperature)) ? Number(draft.temperature) : 1,
       bodyParams: draft.bodyParams || '',
       excludeBodyParams: draft.excludeBodyParams || '',

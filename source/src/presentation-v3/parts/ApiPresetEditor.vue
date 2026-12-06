@@ -118,6 +118,12 @@
         <UbRow label="最大回复长度">
           <UbInput v-model="draft.max_tokens" type="number" :min="1" :step="1" aria-label="最大回复长度" />
         </UbRow>
+        <UbRow
+          label="上下文上限"
+          hint="可选，留空表示不限制。数据库发出的请求超过此 token 数时，按优先级随机削减世界书条目以尽量符合上限（仅计输入内容）。"
+        >
+          <UbInput v-model="draft.contextLimitTokens" type="number" :min="1" :step="1" placeholder="不限制" aria-label="上下文上限" />
+        </UbRow>
         <UbRow label="温度">
           <UbInput v-model="draft.temperature" type="number" :min="0" :max="2" :step="0.05" aria-label="温度" />
         </UbRow>
@@ -263,6 +269,7 @@ import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import type { ApiConnectionTestResult_ACU } from '../../service/ai/ai-service';
 import { opencodeGoUsageUrl_ACU } from '../../service/ai/opencode-go-usage';
+import { normalizeContextLimitTokens_ACU } from '../../service/settings/api-preset-service';
 import {
   EXTRA_PROMPT_KIND_KEYS_ACU,
   SCOPE_GUARD_TARGET_KEYS_ACU,
@@ -514,6 +521,10 @@ function validateDraft(): boolean {
   }
   if (!draft.model.trim()) {
     draftError.value = '自定义 API 需要填写模型。';
+    return false;
+  }
+  if (String(draft.contextLimitTokens ?? '').trim() !== '' && normalizeContextLimitTokens_ACU(draft.contextLimitTokens) === undefined) {
+    draftError.value = '上下文上限必须为正整数，或留空表示不限制。';
     return false;
   }
   draftError.value = '';

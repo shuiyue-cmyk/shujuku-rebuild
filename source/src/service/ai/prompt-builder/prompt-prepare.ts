@@ -31,6 +31,9 @@ import {
 import {
   getCombinedWorldbookContent_ACU
 } from '../../worldbook/pipeline';
+import type {
+  CollectedWorldbookEntriesMeta_ACU
+} from '../context-limit-trimmer';
 import {
   isDatabaseGeneratedLorebookEntry_ACU,
   resolveGeneratedEntriesForTable_ACU,
@@ -500,17 +503,21 @@ function resolvePromptRowWindow_ACU(
     ]);
     const readScopeNames = [...syncReadScopeNames, ...asyncReadScopeNames];
     const sharedEntriesByBook = await buildSharedEntriesByBook_ACU(readContext, readScopeNames);
+    let worldbookCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
+    let worldbookDatabaseExcludedCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
     const [worldbookContent, worldbookDatabaseExcludedContent] = await Promise.all([
         getCombinedWorldbookContent_ACU(worldbookScanText, {
             ...worldbookOptions,
             readContext,
             entriesByBook: sharedEntriesByBook,
+            onCollected: (meta: CollectedWorldbookEntriesMeta_ACU) => { worldbookCollected = meta; },
         }),
         getCombinedWorldbookContent_ACU(worldbookScanText, {
             ...worldbookOptions,
             readContext,
             entriesByBook: sharedEntriesByBook,
             excludeEntry: isDatabaseGeneratedLorebookEntry_ACU,
+            onCollected: (meta: CollectedWorldbookEntriesMeta_ACU) => { worldbookDatabaseExcludedCollected = meta; },
         }),
     ]);
     const resolveTableWorldbookContent = async (tableName: string): Promise<string | null> => {
@@ -564,6 +571,8 @@ function resolvePromptRowWindow_ACU(
         conditionalSeedContent,
         worldbookContent,
         worldbookDatabaseExcludedContent,
+        worldbookCollected,
+        worldbookDatabaseExcludedCollected,
         resolveTableWorldbookContent,
         manualExtraHint: manualExtraHintText,
     };

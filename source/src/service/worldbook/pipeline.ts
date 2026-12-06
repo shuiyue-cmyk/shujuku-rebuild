@@ -1615,6 +1615,9 @@ export   function formatCombinedWorldbookEntries_ACU(entries: any[], formatEntry
 export   async function buildCombinedWorldbookContentByStrategy_ACU(options: any = {}) {
       const logPrefix = String(options?.logPrefix || '[Worldbook]');
       const finalEntries = await collectCombinedWorldbookEntriesByStrategy_ACU(options);
+      if (typeof options?.onCollected === 'function') {
+          try { options.onCollected(finalEntries); } catch (e) {}
+      }
       const combinedContent = formatCombinedWorldbookEntries_ACU(finalEntries, options?.formatEntry);
 
       if (!combinedContent) {
@@ -1635,7 +1638,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
     const includeGeneratedEntries = options?.includeGeneratedEntries === true;
     const currentIsolationPrefix = settings_ACU.dataIsolationEnabled ? getIsolationPrefix_ACU() : '';
     const agentGreenlightKeySet = new Set((Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [])
-        .map((ref: any) => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
+        .map((ref: any) => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid ?? '').trim()}`)
         .filter((key: string) => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
 
     if (!isWorldbookApiAvailable_ACU()) {
@@ -1645,6 +1648,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
 
     try {
         let bookNames = [];
+        let primaryBookName: string | null = null;
         
         if (worldbookConfig.source === 'manual') {
             bookNames = worldbookConfig.manualSelection || [];
@@ -1669,7 +1673,10 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
         } else { // 'character' mode
             try {
                 const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
-                if (charLorebooks.primary) bookNames.push(charLorebooks.primary);
+                if (charLorebooks.primary) {
+                    primaryBookName = String(charLorebooks.primary).trim() || null;
+                    bookNames.push(charLorebooks.primary);
+                }
                 if (charLorebooks.additional?.length) bookNames.push(...charLorebooks.additional);
             } catch {
                 logError_ACU('[Worldbook] 获取角色世界书失败:', {
@@ -1702,7 +1709,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
             entryScope: typeof options?.entryScope === 'function' ? options.entryScope : undefined,
             includeEntry: (entry: any) => {
                 const comment = entry.comment || '';
-                const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid ?? '').trim()}`);
                 if (isAgentGreenlight) return true;
                 if (!includeGeneratedEntries) {
                     // 隔离模式下生成条目带 ACU-[code]- 前缀：先剥前缀再判定（与 $9 同口径）。
@@ -1719,7 +1726,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                 return true;
             },
             isSelected: (entry: any) => {
-                const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid ?? '').trim()}`);
                 if (isAgentGreenlight) return true;
                 const list = enabledEntriesMap?.[entry.bookName];
                 if (isActiveSource) {
@@ -1739,7 +1746,7 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                 return list.includes(entry.uid);
             },
             forceIncludeEntry: (entry: any) => {
-                const key = `${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`;
+                const key = `${String(entry.bookName || '').trim()}\u0000${String(entry.uid ?? '').trim()}`;
                 if (agentGreenlightKeySet.has(key)) return true;
                 // 正文接收：用户显式勾选的条目作为「额外附加」强制发送（不依赖关键词命中）
                 if (isActiveSource) {
@@ -1753,6 +1760,13 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                     logDebug_ACU(`[Worldbook][Import] Import prompt exclusion enabled. Remaining entries after excluding import-tagged lorebook items: ${entries.length}`);
                 }
             },
+            onCollected: typeof options?.onCollected === 'function'
+                ? (entries: any[]) => options.onCollected({
+                    entries: Array.isArray(entries) ? entries : [],
+                    primaryBookName,
+                    agentGreenlightKeys: [...agentGreenlightKeySet],
+                })
+                : undefined,
         });
 
     } catch (error) {

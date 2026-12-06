@@ -61,6 +61,14 @@ import {
 } from '../runtime/template-vars/sql-query-var';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-template-guard';
+import { normalizeContextLimitTokens_ACU } from '../../shared/token-estimate';
+import {
+  filterCollectedWorldbookEntries_ACU,
+  formatWorldbookEntriesText_ACU,
+  resolvePresetApiConfigFromSettings_ACU,
+  trimWorldbookContextIfNeeded_ACU,
+  type CollectedWorldbookEntriesMeta_ACU,
+} from '../ai/context-limit-trimmer';
 /**
  * service/optimization/content-optimization.ts — 正文优化服务逻辑
  * 从 src/core/02_storage_and_profile.js:630~1325 迁移而来。
@@ -76,7 +84,10 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
    * @param {string} userMessage - 用户消息（用于$8占位符）
    * @returns {Promise<object>} 占位符内容映射
    */
-  async function getOptimizationPlaceholders_ACU(userMessage = '') {
+  async function getOptimizationPlaceholders_ACU(
+    userMessage = '',
+    options?: { onWorldbookCollected?: (meta: CollectedWorldbookEntriesMeta_ACU) => void },
+  ) {
     const placeholders = {
       $1: '',   // 世界书内容
       $5: '',   // 纪要表/总体大纲表内容
@@ -90,7 +101,12 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
 
     try {
       // $1: 世界书内容（使用剧情推进的世界书读取逻辑）
-      placeholders.$1 = await getWorldbookContentForPlot_ACU(plotSettings, userMessage, '');
+      placeholders.$1 = await (getWorldbookContentForPlot_ACU as any)(
+        plotSettings,
+        userMessage,
+        '',
+        options?.onWorldbookCollected ? { onCollected: options.onWorldbookCollected } : [],
+      );
       // [新增] 对世界书内容进行随机数处理
       placeholders.$1 = parseRandomTags_ACU(placeholders.$1);
       placeholders.$1 = replaceRandomVariables_ACU(placeholders.$1);
@@ -175,11 +191,18 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
      const currentLoop = options.currentLoop || 1;
      const totalLoops = config.loopCount || 1;
      const maxRetries = config.retryCount || 3;
-      
+     const apiPreset = config.apiPreset || '';
+     const effectiveApiConfig = resolvePresetApiConfigFromSettings_ACU(settings_ACU, apiPreset);
+     const hasContextLimit = normalizeContextLimitTokens_ACU(effectiveApiConfig?.contextLimitTokens) !== undefined;
+
      logDebug_ACU(`[正文优化] 开始执行正文优化，循环 ${currentLoop}/${totalLoops}，原始内容长度:`, content.length);
-      
+
      // 1. 获取占位符内容
-     const placeholders = await getOptimizationPlaceholders_ACU(options.userMessage || '');
+     let worldbookCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
+     const placeholders = await getOptimizationPlaceholders_ACU(
+       options.userMessage || '',
+       hasContextLimit ? { onWorldbookCollected: (meta) => { worldbookCollected = meta; } } : undefined,
+     );
       
      // 2. 构建提示词消息
      const promptGroup = config.promptGroup && config.promptGroup.length > 0
@@ -187,7 +210,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
        : DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP_ACU;
       
      // 替换占位符并转换role为小写（某些API如豆包只接受小写role）
-     const messages = JSON.parse(JSON.stringify(promptGroup));
+     let messages = JSON.parse(JSON.stringify(promptGroup));
      // 不可信内容（正文与 $1/$5/$6/$7/$8/$U/$C 的值）先换成 nonce token，模板解释器跑完再一次性还原：
      // 原先先插入正文再逐个替换占位符，正文里的「$5」「$C级」被换成纪要/角色描述，`$&` `$'` 被展开，
      // 正文里的 <if>/随机数/{[sql…]} 标签还会被当成模板执行。占位符只在可信模板本身里扫描、单遍替换。
@@ -196,18 +219,27 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
      for (const [key, value] of Object.entries(placeholders)) {
        if (value && typeof value === 'string') untrustedValues[key] = value;
      }
+     const wbGuard = hasContextLimit
+       ? createUntrustedTemplateGuard_ACU([
+         ...messages.map((item: any) => (typeof item?.content === 'string' ? item.content : '')),
+         ...Object.values(untrustedValues),
+       ], 'CONTENT_OPT_WB')
+       : null;
+     const wb1Token = wbGuard ? wbGuard.protect('WB1_SLOT') : '';
      const untrustedGuard = createUntrustedTemplateGuard_ACU([
        ...messages.map((item: any) => (typeof item?.content === 'string' ? item.content : '')),
        ...Object.values(untrustedValues),
+       wb1Token,
      ], 'CONTENT_OPTIMIZATION_UNTRUSTED');
      messages.forEach((item: any) => {
        if (item.content && typeof item.content === 'string') {
           // 最大替换项数同步设置：默认提示词写死 1-10，这里按配置改写数量行（存量预设同样生效）
           item.content = item.content.replace(/优化项数量：1-10个/g, `优化项数量：1-${maxLength}个`);
          // $CONTENT 与剧情推进占位符：一次全局正则 + 替换函数，值以 token 进入模板
-         item.content = item.content.replace(/\$(?:CONTENT|1|5|6|7|8|U|C)(?![0-9A-Za-z_])/g, (match: string) => (
-           Object.prototype.hasOwnProperty.call(untrustedValues, match) ? untrustedGuard.protect(untrustedValues[match]) : match
-         ));
+         item.content = item.content.replace(/\$(?:CONTENT|1|5|6|7|8|U|C)(?![0-9A-Za-z_])/g, (match: string) => {
+           if (wbGuard && match === '$1') return wb1Token;
+           return Object.prototype.hasOwnProperty.call(untrustedValues, match) ? untrustedGuard.protect(untrustedValues[match]) : match;
+         });
          
          // [新增] 条件模板支持：随机数、计算变量、条件判断
          // 1. 解析随机数标签
@@ -249,8 +281,48 @@ import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-templat
        }
      });
      
-     // 3. 调用AI API（带自动重试）
-     const apiPreset = config.apiPreset || '';
+     // 3. 若配置了预设级上下文上限，尝试按优先级裁剪世界书后调用AI API
+     if (wbGuard) {
+       const wb1Occurrences = messages.reduce(
+         (sum: number, item: any) => sum + (typeof item?.content === 'string' ? item.content.split(wb1Token).length - 1 : 0),
+         0,
+       );
+       const materializeMessages = (wb1Raw: string) => messages.map((item: any) => (
+         typeof item?.content === 'string'
+           ? { ...item, content: item.content.split(wb1Token).join(wb1Raw) }
+           : item
+       ));
+       const trimResult = await trimWorldbookContextIfNeeded_ACU({
+         limitTokens: effectiveApiConfig?.contextLimitTokens,
+         initialMessages: materializeMessages(placeholders.$1 || ''),
+         sources: [
+           {
+             entries: worldbookCollected?.entries || [],
+             occurrences: wb1Occurrences,
+             primaryBookName: worldbookCollected?.primaryBookName,
+             agentGreenlightKeys: worldbookCollected?.agentGreenlightKeys,
+           },
+         ],
+         renderMessages: (droppedKeys) => {
+           let nextWb1 = formatWorldbookEntriesText_ACU(
+             filterCollectedWorldbookEntries_ACU(worldbookCollected?.entries, droppedKeys),
+           );
+           if (nextWb1) {
+             nextWb1 = parseRandomTags_ACU(nextWb1);
+             nextWb1 = replaceRandomVariables_ACU(nextWb1);
+             nextWb1 = replaceDbSqlVariables(nextWb1);
+           }
+           return materializeMessages(nextWb1);
+         },
+         sourceLabel: '正文优化',
+         presetName: apiPreset || '当前配置',
+         extraPrompts: effectiveApiConfig?.extraPrompts,
+         sessionNamespace: 'content-replace',
+       });
+       messages = trimResult.messages;
+     }
+
+     // 4. 调用AI API（带自动重试）
      logDebug_ACU(`[正文优化] 使用API预设: ${apiPreset || '当前配置'}`);
      // 取消：本轮登记一个 AbortController，取消时中断在途请求；每次请求与退避前后复核取消代次，
      // 已排队的重试不再发出。代次而非全局布尔：旧取消残留的标志不能误伤之后新发起的优化。

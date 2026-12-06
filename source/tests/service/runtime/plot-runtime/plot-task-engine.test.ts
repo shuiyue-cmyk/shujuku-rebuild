@@ -368,6 +368,10 @@ import {
   getAgentControlledWorldbookEntriesForFinalPrompt_ACU,
   resolveCharacterLorebookNamesStable_ACU,
 } from '../../../../src/service/runtime/plot-runtime/plot-task-engine';
+import {
+  registerUiSurface_ACU,
+  resetUiSurfaceRegistryForTests_ACU,
+} from '../../../../src/shared/ui-surface-registry';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -2659,5 +2663,56 @@ describe('runPlotTasksRuntime_ACU 由决策召回执行的任务', () => {
 
     await expect(runPlotTasksRuntime_ACU({ tasks: [recallTask, planTask] }, '当前输入')).rejects.toThrow('TaskAbortedByUser');
     expect(mockCallApiWithPlotPreset).not.toHaveBeenCalled();
+  });
+});
+
+describe('runPlotTasksRuntime_ACU 上下文上限世界书裁剪', () => {
+  afterEach(() => {
+    resetUiSurfaceRegistryForTests_ACU();
+  });
+
+  it('任务级预设配置 contextLimitTokens 且超限时按优先级裁剪 $1 世界书并保护数据库生成条目', async () => {
+    const showToast = vi.fn();
+    registerUiSurface_ACU({
+      openSettings: async () => true,
+      openVisualizer: async () => true,
+      refreshVisualizer: async () => {},
+      showToast,
+    });
+    const prevApiConfig = mockSettings.apiConfig;
+    mockSettings.apiConfig = { url: 'https://plot.test/v1', model: 'm', contextLimitTokens: 80 };
+    try {
+      const entries = [
+        { bookName: '附加书', uid: 1, type: 'keyword', comment: '附加绿灯', content: 'PLOT_DROP_'.repeat(30) },
+        { bookName: '剧情书', uid: 2, type: 'constant', comment: 'TavernDB-ACU-ReadableDataTable', content: 'DB_PROTECTED' },
+      ];
+      mockBuildCombinedWorldbookContentByStrategy.mockImplementation(async (opts: any) => {
+        opts?.onCollected?.(entries);
+        return `${entries[0].content}\n\n${entries[1].content}`;
+      });
+      mockCallApiWithPlotPreset.mockResolvedValue('<plot>完成</plot>');
+
+      await runPlotTasksRuntime_ACU({
+        tasks: [{
+          id: 'limit-task',
+          name: '限长剧情',
+          stage: 1,
+          order: 0,
+          maxRetries: 1,
+          extractTags: 'plot',
+          promptGroup: [{ role: 'user', content: '剧情提示：$1' }],
+        }],
+      }, '当前输入');
+
+      const sentMessages = mockCallApiWithPlotPreset.mock.calls[0][0];
+      expect(sentMessages[0].content).not.toContain('PLOT_DROP_');
+      expect(sentMessages[0].content).toContain('DB_PROTECTED');
+      expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
+        kind: 'warning',
+        text: expect.stringContaining('【剧情推进·限长剧情】上下文触发上限'),
+      }));
+    } finally {
+      mockSettings.apiConfig = prevApiConfig;
+    }
   });
 });

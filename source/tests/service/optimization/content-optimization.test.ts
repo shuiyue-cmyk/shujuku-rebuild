@@ -133,6 +133,7 @@ vi.mock('../../../src/service/runtime/template-vars/sql-query-var', () => ({
 }));
 
 import { sha256HexSync_ACU } from '../../../src/shared/sha256-sync';
+import { registerUiSurface_ACU, resetUiSurfaceRegistryForTests_ACU } from '../../../src/shared/ui-surface-registry';
 import {
   setLastOptimizationBase_ACU,
   getLastOptimizationBase_ACU,
@@ -559,5 +560,58 @@ describe('自动替换判重 service 入口', () => {
     expect(computeAutoOptimizationContentHash_ACU('A')).toBe(computeAutoOptimizationContentHash_ACU('A'));
     expect(computeAutoOptimizationContentHash_ACU('A')).not.toBe(computeAutoOptimizationContentHash_ACU('B'));
     expect(computeAutoOptimizationContentHash_ACU(null as any)).toBe(sha256HexSync_ACU(''));
+  });
+});
+
+describe('performContentOptimization_ACU 上下文上限裁剪', () => {
+  it('预设配置 contextLimitTokens 且超限时削减 $1 世界书条目并触发弹窗', async () => {
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    const helpers = await import('../../../src/service/runtime/helpers-remaining');
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    const showToast = vi.fn();
+    registerUiSurface_ACU({
+      openSettings: async () => true,
+      openVisualizer: async () => true,
+      refreshVisualizer: async () => {},
+      showToast,
+    });
+    const prevPresets = mockSettings.apiPresets;
+    const prevPresetName = mockSettings.contentOptimizationSettings.apiPreset;
+    const prevPromptGroup = mockSettings.contentOptimizationSettings.promptGroup;
+    try {
+      mockSettings.apiPresets = [{
+        name: 'opt-limit',
+        apiMode: 'custom',
+        apiConfig: { url: 'https://opt.test/v1', model: 'm', contextLimitTokens: 80 },
+      }];
+      mockSettings.contentOptimizationSettings.apiPreset = 'opt-limit';
+      mockSettings.contentOptimizationSettings.promptGroup = [
+        { role: 'USER', content: '正文：$CONTENT\n世界书：$1' },
+      ];
+      const entries = [
+        { bookName: '附加书', uid: 1, type: 'keyword', comment: '绿灯', content: 'OPT_DROP_'.repeat(30) },
+        { bookName: '主书', uid: 2, type: 'constant', comment: '蓝灯', content: 'OPT_KEEP' },
+      ];
+      vi.mocked(helpers.getWorldbookContentForPlot_ACU).mockImplementationOnce(async (_cfg: any, _msg: any, _extra: any, opts: any) => {
+        opts?.onCollected?.({ entries, primaryBookName: '主书', agentGreenlightKeys: [] });
+        return `${entries[0].content}\n\n${entries[1].content}`;
+      });
+      vi.mocked(callAIWithPreset_ACU).mockResolvedValueOnce('{"optimizations":[],"summary":"ok"}');
+
+      await performContentOptimization_ACU('短正文');
+
+      const sentMessages = vi.mocked(callAIWithPreset_ACU).mock.calls[0][0];
+      expect(sentMessages[0].content).not.toContain('OPT_DROP_');
+      expect(sentMessages[0].content).toContain('OPT_KEEP');
+      expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
+        kind: 'warning',
+        text: expect.stringContaining('【正文优化】上下文触发上限'),
+      }));
+    } finally {
+      mockSettings.apiPresets = prevPresets;
+      mockSettings.contentOptimizationSettings.apiPreset = prevPresetName;
+      mockSettings.contentOptimizationSettings.promptGroup = prevPromptGroup;
+      resetUiSurfaceRegistryForTests_ACU();
+    }
   });
 });

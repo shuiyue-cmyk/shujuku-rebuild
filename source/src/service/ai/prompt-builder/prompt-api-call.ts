@@ -48,6 +48,12 @@ import {
   replaceDbSqlVariables
 } from '../../runtime/template-vars/sql-query-var';
 import { createUntrustedTemplateGuard_ACU } from '../../../shared/untrusted-template-guard';
+import { normalizeContextLimitTokens_ACU } from '../../../shared/token-estimate';
+import {
+  filterCollectedWorldbookEntries_ACU,
+  formatWorldbookEntriesText_ACU,
+  trimWorldbookContextIfNeeded_ACU,
+} from '../context-limit-trimmer';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
 import { runWithAbortSignal_ACU } from '../../../shared/abort-signal';
 import {
@@ -201,10 +207,23 @@ export class RetryableAiResponseError_ACU extends Error {
             resolvedTableTokensBySegment.push(resolvedTokens);
         }
 
+        const hasContextLimit = normalizeContextLimitTokens_ACU(effectiveApiConfig?.contextLimitTokens) !== undefined;
+        const wbGuard = hasContextLimit
+            ? createUntrustedTemplateGuard_ACU([
+                ...promptSegments.map(segment => segment?.content ?? ''),
+                ...Object.values(untrustedPlaceholderValues),
+                ...resolvedTableTokensBySegment.flat().map(token => token.value),
+            ], 'TABLE_FILL_WB')
+            : null;
+        const wb4Token = wbGuard ? wbGuard.protect('WB4_SLOT') : '';
+        const wb9Token = wbGuard ? wbGuard.protect('WB9_SLOT') : '';
+
         const untrustedGuard = createUntrustedTemplateGuard_ACU([
             ...promptSegments.map(segment => segment?.content ?? ''),
             ...Object.values(untrustedPlaceholderValues),
             ...resolvedTableTokensBySegment.flat().map(token => token.value),
+            wb4Token,
+            wb9Token,
         ], 'TABLE_FILL_UNTRUSTED');
 
         try {
@@ -212,9 +231,11 @@ export class RetryableAiResponseError_ACU extends Error {
                 const segment = promptSegments[segmentIndex];
                 let finalContent = String(segment?.content ?? '');
                 // 右边界：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
-                finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match: string) => (
-                    untrustedGuard.protect(untrustedPlaceholderValues[match])
-                ));
+                finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match: string) => {
+                    if (wbGuard && match === '$4') return wb4Token;
+                    if (wbGuard && match === '$9') return wb9Token;
+                    return untrustedGuard.protect(untrustedPlaceholderValues[match]);
+                });
                 for (const token of resolvedTableTokensBySegment[segmentIndex] || []) {
                     finalContent = finalContent.split(token.raw).join(untrustedGuard.protect(token.value));
                 }
@@ -260,7 +281,62 @@ export class RetryableAiResponseError_ACU extends Error {
         }
 
         // 纠错历史在模板处理之后拼接：上次回复里的 $1、{{表名}} 不会被当成占位符。
-        const requestMessages = withTableFillRetryHistory_ACU(messages, options?.tableFillRetryHistory, { tools: fillNativeToolsOn });
+        let requestMessages: any[];
+        if (wbGuard) {
+            const countSlotOccurrences = (token: string) => messages.reduce(
+                (sum, msg) => sum + (String(msg?.content ?? '').split(token).length - 1),
+                0,
+            );
+            const wb4Occurrences = countSlotOccurrences(wb4Token);
+            const wb9Occurrences = countSlotOccurrences(wb9Token);
+            const materializeMessages = (wb4Raw: string, wb9Raw: string) => {
+                const wb4Value = filterTableInjectedContent(wrapUntrusted(wb4Raw, 'worldbook_data'), '$4');
+                const wb9Value = filterTableInjectedContent(wrapUntrusted(wb9Raw, 'worldbook_data'), '$9');
+                const materialized = messages.map(msg => ({
+                    ...msg,
+                    content: msg.content.split(wb4Token).join(wb4Value).split(wb9Token).join(wb9Value),
+                }));
+                return withTableFillRetryHistory_ACU(materialized, options?.tableFillRetryHistory, { tools: fillNativeToolsOn });
+            };
+            const initialMessages = materializeMessages(
+                dynamicContent.worldbookContent || '',
+                dynamicContent.worldbookDatabaseExcludedContent || '',
+            );
+            const trimResult = await trimWorldbookContextIfNeeded_ACU({
+                limitTokens: effectiveApiConfig?.contextLimitTokens,
+                initialMessages,
+                sources: [
+                    {
+                        entries: dynamicContent?.worldbookCollected?.entries || [],
+                        occurrences: wb4Occurrences,
+                        primaryBookName: dynamicContent?.worldbookCollected?.primaryBookName,
+                        agentGreenlightKeys: dynamicContent?.worldbookCollected?.agentGreenlightKeys,
+                    },
+                    {
+                        entries: dynamicContent?.worldbookDatabaseExcludedCollected?.entries || [],
+                        occurrences: wb9Occurrences,
+                        primaryBookName: dynamicContent?.worldbookDatabaseExcludedCollected?.primaryBookName,
+                        agentGreenlightKeys: dynamicContent?.worldbookDatabaseExcludedCollected?.agentGreenlightKeys,
+                    },
+                ],
+                renderMessages: (droppedKeys) => {
+                    const nextWb4 = formatWorldbookEntriesText_ACU(
+                        filterCollectedWorldbookEntries_ACU(dynamicContent?.worldbookCollected?.entries, droppedKeys),
+                    );
+                    const nextWb9 = formatWorldbookEntriesText_ACU(
+                        filterCollectedWorldbookEntries_ACU(dynamicContent?.worldbookDatabaseExcludedCollected?.entries, droppedKeys),
+                    );
+                    return materializeMessages(nextWb4, nextWb9);
+                },
+                sourceLabel: '填表',
+                presetName: effectiveTableApiPreset || '当前配置',
+                extraPrompts: effectiveApiConfig?.extraPrompts,
+                sessionNamespace: 'table-fill',
+            });
+            requestMessages = trimResult.messages;
+        } else {
+            requestMessages = withTableFillRetryHistory_ACU(messages, options?.tableFillRetryHistory, { tools: fillNativeToolsOn });
+        }
         const reportTableFillResponse = (raw: string, finalSql?: string) => {
             try {
                 if (finalSql === undefined) options?.onTableFillResponse?.(raw);
