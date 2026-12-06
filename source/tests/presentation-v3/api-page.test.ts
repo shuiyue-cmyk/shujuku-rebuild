@@ -486,4 +486,53 @@ describe('API 页', () => {
       expect(triggerOf(page, '安全审查提示词').textContent?.trim()).toBe('剧情推进、智能续写');
     });
   });
+
+  describe('并发限制', () => {
+    it('留空保存不写入 maxConcurrency 键；正整数正常保存与回显；非法值阻止保存并提示', { timeout: 60_000 }, async () => {
+      const { page, input, settings } = await mountApiPage();
+
+      const concurrencyInput = input('并发限制');
+      expect(concurrencyInput).toBeTruthy();
+      expect(concurrencyInput.placeholder).toBe('不限制');
+      expect(concurrencyInput.value).toBe('');
+
+      // 留空保存（改一下温度触发 dirty）
+      typeValue(input('温度'), '0.9');
+      await flush();
+      byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
+      await flush();
+      const savedEmpty = settings.apiPresets.find((p: any) => p.name === 'beta');
+      expect('maxConcurrency' in savedEmpty.apiConfig).toBe(false);
+
+      // 非法值 0 / 1.5 / -2 均阻止保存并提示
+      for (const bad of ['0', '1.5', '-2']) {
+        typeValue(input('并发限制'), bad);
+        await flush();
+        byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
+        await flush();
+        expect(page().textContent).toContain('并发限制必须为正整数，或留空表示不限制。');
+        expect('maxConcurrency' in settings.apiPresets.find((p: any) => p.name === 'beta').apiConfig).toBe(false);
+      }
+
+      // 正整数保存并持久化，切预设再切回完整回显
+      typeValue(input('并发限制'), '4');
+      await flush();
+      byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
+      await flush();
+      expect(settings.apiPresets.find((p: any) => p.name === 'beta').apiConfig.maxConcurrency).toBe(4);
+      expect(settings.apiConfig.maxConcurrency).toBe(4);
+
+      page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!.click();
+      await flush();
+      byText<HTMLElement>('.ub-picker-panel__item', 'alpha')!.click();
+      await flush();
+      expect(input('并发限制').value).toBe('');
+
+      page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!.click();
+      await flush();
+      byText<HTMLElement>('.ub-picker-panel__item', 'beta')!.click();
+      await flush();
+      expect(input('并发限制').value).toBe('4');
+    });
+  });
 });

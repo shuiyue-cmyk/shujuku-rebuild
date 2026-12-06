@@ -152,9 +152,11 @@ import {
 } from '../../../src/shared/ui-surface-registry';
 import { buildTableFillNativeTools_ACU } from '../../../src/service/ai/prompt-builder/table-fill-tools';
 import { estimateTextTokens_ACU } from '../../../src/service/ai/token-counter';
+import { resetPresetConcurrencyLimiter_ACU } from '../../../src/service/ai/preset-concurrency-limiter';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetPresetConcurrencyLimiter_ACU();
   mockCurrentAbortControllerRef.value = null;
   mockSettings.tableApiPreset = '';
   mockSettings.charCardPrompt = [
@@ -1321,5 +1323,85 @@ describe('callCustomOpenAI_ACU 上下文上限世界书裁剪', () => {
       kind: 'warning',
       text: expect.stringContaining('【填表】上下文触发上限'),
     }));
+  });
+
+  it('预设配置 maxConcurrency 时按并发上限排队（标准填表与原生工具调用路径）', async () => {
+    const createDeferred = <T = void>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      const promise = new Promise<T>((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+
+    mockSettings.tableApiPreset = '限流填表预设';
+    mockGetApiConfigByPreset.mockReturnValue({
+      apiMode: 'custom',
+      apiConfig: {
+        url: 'https://api.example.com/v1',
+        model: 'gpt-4',
+        maxConcurrency: 1,
+      },
+      tavernProfile: '',
+      resolvedPresetName: '限流填表预设',
+    });
+
+    const gate1 = createDeferred<any>();
+    const gate2 = createDeferred<any>();
+    mockFetch
+      .mockImplementationOnce(() => gate1.promise)
+      .mockImplementationOnce(() => gate2.promise);
+
+    const p1 = callCustomOpenAI_ACU({ tableDataText: '表1', messagesText: '对话1' });
+    const p2 = callCustomOpenAI_ACU({ tableDataText: '表2', messagesText: '对话2' });
+
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    gate1.resolve({ ok: true, json: async () => ({ choices: [{ message: { content: 'res1' } }] }) });
+    expect(await p1).toBe('res1');
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+    gate2.resolve({ ok: true, json: async () => ({ choices: [{ message: { content: 'res2' } }] }) });
+    expect(await p2).toBe('res2');
+
+    // 原生工具调用路径同样受 maxConcurrency 约束，且轮次间释放后同一串行链可推进下一轮
+    const prevNativeTools = mockSettings.tableFillNativeToolsEnabled;
+    mockSettings.tableFillNativeToolsEnabled = true;
+    try {
+      const toolGate1 = createDeferred<any>();
+      const toolGate2 = createDeferred<any>();
+      const toolGate3 = createDeferred<any>();
+      mockFetch
+        .mockImplementationOnce(() => toolGate1.promise)
+        .mockImplementationOnce(() => toolGate2.promise)
+        .mockImplementationOnce(() => toolGate3.promise);
+
+      const toolOpts = { stageTableFillSql: async (statement: string) => ({ accepted: [statement] }) };
+      const tp1 = callCustomOpenAI_ACU({ tableDataText: '工具表1', messagesText: '对话1' }, null, toolOpts);
+      const tp2 = callCustomOpenAI_ACU({ tableDataText: '工具表2', messagesText: '对话2' }, null, toolOpts);
+
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(3));
+      toolGate1.resolve({
+        ok: true,
+        json: async () => ({ choices: [{ message: { tool_calls: [{ id: 'c1', function: { name: 'table_sql', arguments: JSON.stringify({ sql: 'INSERT INTO t VALUES (1);' }) } }] } }] }),
+      });
+      // tp1 第 2 轮进入排队时，tp2 先拿到先排到的槽位，整个过程始终最多 1 个在途 fetch
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(4));
+      toolGate2.resolve({
+        ok: true,
+        json: async () => ({ choices: [{ message: { tool_calls: [{ id: 'c2', function: { name: 'table_fill_done', arguments: JSON.stringify({ confirmed: true }) } }] } }] }),
+      });
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(5));
+      toolGate3.resolve({
+        ok: true,
+        json: async () => ({ choices: [{ message: { tool_calls: [{ id: 'c3', function: { name: 'table_fill_done', arguments: JSON.stringify({ confirmed: true }) } }] } }] }),
+      });
+
+      const [tr1, tr2] = await Promise.all([tp1, tp2]);
+      expect(tr1).toContain('INSERT INTO t VALUES (1);');
+      expect(tr2).toBe('<tableEdit>\n\n</tableEdit>');
+    } finally {
+      mockSettings.tableFillNativeToolsEnabled = prevNativeTools;
+    }
   });
 });

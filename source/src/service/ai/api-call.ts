@@ -6,8 +6,9 @@ import { handleApiResponse_ACU, extractAiUsageMetadata_ACU, type AiUsageMetadata
 export type { AiUsageMetadata_ACU };
 import { settings_ACU } from '../runtime/state-manager';
 import { assertSafeHttpEndpoint_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
-import { resolveApiConfigByPreset_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU } from '../settings/api-preset-service';
+import { resolveApiConfigByPreset_ACU, resolvePresetConcurrencyKey_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU } from '../settings/api-preset-service';
 import { acquirePresetRateLimitSlot_ACU } from './preset-rate-limiter';
+import { withPresetConcurrencyLimit_ACU } from './preset-concurrency-limiter';
 import { isDebugLogEnabled } from '../../shared/log-buffer';
 import { getProviderResponseError_ACU, ProviderResponseError_ACU, sanitizeUpstreamErrorBodyForDisplay_ACU } from './provider-response-error';
 import {
@@ -783,17 +784,24 @@ export async function callApiWithPlotPreset_ACU(messages: any[], presetName?: st
         presetName: effectivePresetName || '当前配置',
     });
 
-    // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
-    if (apiPresetConfig.publicServiceMode) {
-        await acquirePresetRateLimitSlot_ACU(effectivePresetName || '_current_config', { signal: abortSignal });
-    }
+    return await withPresetConcurrencyLimit_ACU(
+        resolvePresetConcurrencyKey_ACU(apiPresetConfig.resolvedPresetName),
+        effectiveApiConfig.maxConcurrency,
+        abortSignal,
+        async () => {
+            // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
+            if (apiPresetConfig.publicServiceMode) {
+                await acquirePresetRateLimitSlot_ACU(effectivePresetName || '_current_config', { signal: abortSignal });
+            }
 
-    const content = await postChatCompletion_ACU(requestBody, abortSignal);
-    if (content) {
-        return content.trim();
-    }
+            const content = await postChatCompletion_ACU(requestBody, abortSignal);
+            if (content) {
+                return content.trim();
+            }
 
-    throw new Error(`API调用返回无效响应`);
+            throw new Error(`API调用返回无效响应`);
+        },
+    );
 }
 
 export function getApiConfigByPreset_ACU(presetName: string) {
@@ -806,6 +814,7 @@ export function getApiConfigByPreset_ACU(presetName: string) {
       nonPrefillSupport: resolved.nonPrefillSupport,
       publicServiceMode: resolved.publicServiceMode,
       jsonFormatOutput: resolved.jsonFormatOutput,
+      resolvedPresetName: resolved.resolved ? String(presetName || '').trim() : '',
     };
 }
 
@@ -851,12 +860,19 @@ export async function callAIWithPreset_ACU(messages: any[], presetName: string =
         ...(options?.sessionNamespace ? { sessionNamespace: options.sessionNamespace } : {}),
     });
 
-    // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
-    if (apiPresetConfig.publicServiceMode) {
-        await acquirePresetRateLimitSlot_ACU(presetName || '_current_config', { signal });
-    }
+    const content = await withPresetConcurrencyLimit_ACU(
+        resolvePresetConcurrencyKey_ACU(apiPresetConfig.resolvedPresetName),
+        effectiveApiConfig.maxConcurrency,
+        signal,
+        async () => {
+            // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
+            if (apiPresetConfig.publicServiceMode) {
+                await acquirePresetRateLimitSlot_ACU(presetName || '_current_config', { signal });
+            }
 
-    const content = await postChatCompletion_ACU(body, signal);
+            return await postChatCompletion_ACU(body, signal);
+        },
+    );
     return content ? content.trim() : null;
 }
 
@@ -1049,91 +1065,98 @@ export async function callAIWithResolvedPreset_ACU(
         // JSON 格式化输出：仅调用点明确需要 JSON 且预设开关开启时附加（与 MVU 格式化输出同参）。
         ...(extras?.needsJsonFormat === true && resolved.jsonFormatOutput === true ? { responseFormat: JSON_OBJECT_RESPONSE_FORMAT_ACU } : {}),
     });
-    // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
-    if (resolved.publicServiceMode) {
-        await acquirePresetRateLimitSlot_ACU(resolved.presetName || '_current_config', { signal });
-    }
-    // 超时可中断：本调用在续写租约内，挂起的 transport 不允许无限占用租约（见常量注释）。
-    // 计时器覆盖到响应体读完为止——流式路径的悬挂发生在 body 读取阶段，只包 fetch 兜不住。
-    const requestWantsStream = (body as any)?.stream === true;
-    const timeoutController = new AbortController();
-    let timeoutMs = 0;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    const armTimeout = (ms: number) => {
-      if (timeoutController.signal.aborted) return;
-      clearTimeout(timeoutTimer);
-      timeoutMs = ms;
-      timeoutTimer = setTimeout(() => timeoutController.abort(), ms);
-    };
-    armTimeout(requestWantsStream ? INTERNAL_AI_FETCH_TIMEOUT_MS_ACU : resolveNonStreamTimeoutMs_ACU(maxTokens));
-    const detachExternalAbort = attachTimeoutAndExternalAbort_ACU(timeoutController, signal);
-    try {
-      let response: Response;
-      try {
-        response = await sendChatCompletionBody_ACU(body, timeoutController.signal);
-      } catch (error: any) {
-        if (signal?.aborted) {
-            const cancelled = new Error('请求已取消');
-            (cancelled as any).name = 'AbortError';
-            throw cancelled;
+    return await withPresetConcurrencyLimit_ACU(
+      resolvePresetConcurrencyKey_ACU(resolved.presetName),
+      apiConfig.maxConcurrency,
+      signal,
+      async () => {
+        // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
+        if (resolved.publicServiceMode) {
+            await acquirePresetRateLimitSlot_ACU(resolved.presetName || '_current_config', { signal });
         }
-        if (error?.name === 'AbortError') {
-            // 超时计时器掐断的 fetch：挂 TimeoutError 名，使 isRetryable 按名判为可重试。
-            // 不依赖中文文案正则；外部取消已在上方按 AbortError 先行返回，走不到这里。
-            const timeout = new Error(`内部 AI 请求超时（${timeoutMs / 1000}s 无响应），已中断。`);
-            timeout.name = 'TimeoutError';
-            finishApiCallLog_ACU(getBodyApiCallLogId_ACU(body), { status: 'error', error: timeout.message, forceStatus: true });
-            throw timeout;
+        // 超时可中断：本调用在续写租约内，挂起的 transport 不允许无限占用租约（见常量注释）。
+        // 计时器覆盖到响应体读完为止——流式路径的悬挂发生在 body 读取阶段，只包 fetch 兜不住。
+        const requestWantsStream = (body as any)?.stream === true;
+        const timeoutController = new AbortController();
+        let timeoutMs = 0;
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        const armTimeout = (ms: number) => {
+          if (timeoutController.signal.aborted) return;
+          clearTimeout(timeoutTimer);
+          timeoutMs = ms;
+          timeoutTimer = setTimeout(() => timeoutController.abort(), ms);
+        };
+        armTimeout(requestWantsStream ? INTERNAL_AI_FETCH_TIMEOUT_MS_ACU : resolveNonStreamTimeoutMs_ACU(maxTokens));
+        const detachExternalAbort = attachTimeoutAndExternalAbort_ACU(timeoutController, signal);
+        try {
+          let response: Response;
+          try {
+            response = await sendChatCompletionBody_ACU(body, timeoutController.signal);
+          } catch (error: any) {
+            if (signal?.aborted) {
+                const cancelled = new Error('请求已取消');
+                (cancelled as any).name = 'AbortError';
+                throw cancelled;
+            }
+            if (error?.name === 'AbortError') {
+                // 超时计时器掐断的 fetch：挂 TimeoutError 名，使 isRetryable 按名判为可重试。
+                // 不依赖中文文案正则；外部取消已在上方按 AbortError 先行返回，走不到这里。
+                const timeout = new Error(`内部 AI 请求超时（${timeoutMs / 1000}s 无响应），已中断。`);
+                timeout.name = 'TimeoutError';
+                finishApiCallLog_ACU(getBodyApiCallLogId_ACU(body), { status: 'error', error: timeout.message, forceStatus: true });
+                throw timeout;
+            }
+            throw error;
+          }
+          const logId = getApiCallLogId_ACU(response);
+          try {
+            if (!response.ok) {
+                const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await response.text());
+                const message = `API 请求失败: ${response.status} ${errTxt}`;
+                finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, responseRawText: errTxt, error: message });
+                // 带 status 抛出：重试方据此区分 401/403/404 这类必然失败的配置错误。
+                throw new AgentApiHttpError_ACU(response.status, message);
+            }
+            assertNotAborted_ACU(signal);
+            // 响应头已到：转入空闲计时，流式每收到一块数据续期一次。
+            armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU);
+            const content = await handleApiResponse_ACU(response, requestWantsStream, lifecycle?.onUsage, {
+              onProgress: () => armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU),
+            });
+            const trimmed = typeof content === 'string' && content.trim() ? content.trim() : null;
+            finishApiCallLog_ACU(logId, {
+              status: 'success',
+              httpStatus: response.status,
+              ...(typeof content === 'string' ? { responseText: content } : {}),
+            });
+            return trimmed;
+          } catch (error: any) {
+            // 响应体读取阶段被外部 signal 取消时，与 fetch 阶段使用同一用户取消语义。
+            if (error?.name === 'AbortError' && signal?.aborted) {
+              const cancelled = new Error('请求已取消');
+              cancelled.name = 'AbortError';
+              finishApiCallLog_ACU(logId, { status: 'aborted', httpStatus: response.status, error: cancelled.message });
+              throw cancelled;
+            }
+            // 响应体读取阶段被超时计时器掐断：报超时而不是底层网络错文。
+            // 挂 TimeoutError 名，走 isRetryable 的按名放行分支。
+            if (error?.name === 'AbortError' && timeoutController.signal.aborted) {
+                const timeout = new Error(`内部 AI 请求超时（${timeoutMs / 1000}s 未收到新数据），已中断。`);
+                timeout.name = 'TimeoutError';
+                finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: timeout.message });
+                throw timeout;
+            }
+            if (!(error instanceof AgentApiHttpError_ACU)) {
+              finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: String(error?.message || error || '响应处理失败') });
+            }
+            throw error;
+          }
+        } finally {
+          // fetch 抛错路径同样要清理：计时器与外部监听器残留会随轮数堆积（此前 fetch 段无 finally）。
+          clearTimeout(timeoutTimer);
+          detachExternalAbort();
         }
-        throw error;
-      }
-      const logId = getApiCallLogId_ACU(response);
-      try {
-        if (!response.ok) {
-            const errTxt = sanitizeUpstreamErrorBodyForDisplay_ACU(await response.text());
-            const message = `API 请求失败: ${response.status} ${errTxt}`;
-            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, responseRawText: errTxt, error: message });
-            // 带 status 抛出：重试方据此区分 401/403/404 这类必然失败的配置错误。
-            throw new AgentApiHttpError_ACU(response.status, message);
-        }
-        assertNotAborted_ACU(signal);
-        // 响应头已到：转入空闲计时，流式每收到一块数据续期一次。
-        armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU);
-        const content = await handleApiResponse_ACU(response, requestWantsStream, lifecycle?.onUsage, {
-          onProgress: () => armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU),
-        });
-        const trimmed = typeof content === 'string' && content.trim() ? content.trim() : null;
-        finishApiCallLog_ACU(logId, {
-          status: 'success',
-          httpStatus: response.status,
-          ...(typeof content === 'string' ? { responseText: content } : {}),
-        });
-        return trimmed;
-      } catch (error: any) {
-        // 响应体读取阶段被外部 signal 取消时，与 fetch 阶段使用同一用户取消语义。
-        if (error?.name === 'AbortError' && signal?.aborted) {
-          const cancelled = new Error('请求已取消');
-          cancelled.name = 'AbortError';
-          finishApiCallLog_ACU(logId, { status: 'aborted', httpStatus: response.status, error: cancelled.message });
-          throw cancelled;
-        }
-        // 响应体读取阶段被超时计时器掐断：报超时而不是底层网络错文。
-        // 挂 TimeoutError 名，走 isRetryable 的按名放行分支。
-        if (error?.name === 'AbortError' && timeoutController.signal.aborted) {
-            const timeout = new Error(`内部 AI 请求超时（${timeoutMs / 1000}s 未收到新数据），已中断。`);
-            timeout.name = 'TimeoutError';
-            finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: timeout.message });
-            throw timeout;
-        }
-        if (!(error instanceof AgentApiHttpError_ACU)) {
-          finishApiCallLog_ACU(logId, { status: 'error', httpStatus: response.status, error: String(error?.message || error || '响应处理失败') });
-        }
-        throw error;
-      }
-    } finally {
-      // fetch 抛错路径同样要清理：计时器与外部监听器残留会随轮数堆积（此前 fetch 段无 finally）。
-      clearTimeout(timeoutTimer);
-      detachExternalAbort();
-    }
+      },
+    );
 }
 

@@ -12,8 +12,9 @@ import { bumpApiPresetRevision_ACU } from './api-preset-staleness';
 import { normalizeExtraPromptsConfig_ACU, type ExtraPromptsConfig_ACU } from '../ai/scope-guard-prompt';
 import { logWarn_ACU } from '../../shared/utils';
 import { normalizeContextLimitTokens_ACU } from '../../shared/token-estimate';
+import { normalizePresetMaxConcurrency_ACU } from '../ai/preset-concurrency-limiter';
 
-export { normalizeContextLimitTokens_ACU };
+export { normalizeContextLimitTokens_ACU, normalizePresetMaxConcurrency_ACU };
 
 // ═══ 类型 ═══
 
@@ -86,6 +87,8 @@ export interface ApiPresetApiConfig_ACU {
   maxTokens?: number; // [兼容] 历史字段别名，防止旧调用方 maxTokens 访问崩溃
   /** 上下文大小限制（预设级，可选）：触发后按优先级随机削减世界书；缺省/undefined 表示不限制 */
   contextLimitTokens?: number;
+  /** 并发限制（预设级，可选）：该预设同时进行的最大请求数；缺省/undefined 表示不限制 */
+  maxConcurrency?: number;
   temperature: number;
   bodyParams: string;
   excludeBodyParams: string;
@@ -144,6 +147,7 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   const maxTokens = Number(source.max_tokens ?? source.maxTokens ?? 60000);
   const contextLimitTokens = normalizeContextLimitTokens_ACU(source.contextLimitTokens);
+  const maxConcurrency = normalizePresetMaxConcurrency_ACU(source.maxConcurrency);
   const temperature = Number(source.temperature ?? 1);
   const rawStreaming = source.streamingEnabled;
   let streamingEnabled: boolean | undefined;
@@ -172,11 +176,12 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
     sendChannel: normalizeApiSendChannel_ACU(source.sendChannel),
     extraPrompts: normalizeExtraPromptsConfig_ACU(source.extraPrompts),
     ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
+    ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
     ...(streamingEnabled !== undefined ? { streamingEnabled } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...Object.fromEntries(
       Object.entries(source).filter(([key]) =>
-        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'contextLimitTokens', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts'].includes(key)
+        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'contextLimitTokens', 'maxConcurrency', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts'].includes(key)
       )
     ),
   };
@@ -273,25 +278,70 @@ export function getBoundPresetNameForChat_ACU(chatKey?: string): string {
   return preset ? preset.name : '';
 }
 
+function isSameNormalizedApiConfig_ACU(a: ApiPresetApiConfig_ACU, b: ApiPresetApiConfig_ACU): boolean {
+  return (
+    a.url === b.url &&
+    a.apiKey === b.apiKey &&
+    a.model === b.model &&
+    a.max_tokens === b.max_tokens &&
+    (a.contextLimitTokens ?? undefined) === (b.contextLimitTokens ?? undefined) &&
+    (a.maxConcurrency ?? undefined) === (b.maxConcurrency ?? undefined) &&
+    a.temperature === b.temperature &&
+    a.bodyParams === b.bodyParams &&
+    a.excludeBodyParams === b.excludeBodyParams &&
+    a.requestHeaders === b.requestHeaders &&
+    // 同名异协议/异后处理预设不得误判为同一：两字段都参与匹配（缺失由归一化补为默认值后比较）。
+    a.promptPostProcessing === b.promptPostProcessing &&
+    a.customApiFormat === b.customApiFormat &&
+    JSON.stringify(a.extraPrompts) === JSON.stringify(b.extraPrompts)
+  );
+}
+
 /** 与当前运行配置（apiMode/apiConfig）逐键一致的预设；同名异协议/异后处理不算一致。 */
 export function findPresetMatchingCurrentApiConfig_ACU(presets: ApiPreset_ACU[]): ApiPreset_ACU | null {
   ensureApiSettingsShape_ACU();
   const current = normalizeApiConfig_ACU(settings_ACU.apiConfig);
-  return presets.find(preset => (
-    preset.apiConfig.url === current.url &&
-    preset.apiConfig.apiKey === current.apiKey &&
-    preset.apiConfig.model === current.model &&
-    preset.apiConfig.max_tokens === current.max_tokens &&
-    (preset.apiConfig.contextLimitTokens ?? undefined) === (current.contextLimitTokens ?? undefined) &&
-    preset.apiConfig.temperature === current.temperature &&
-    preset.apiConfig.bodyParams === current.bodyParams &&
-    preset.apiConfig.excludeBodyParams === current.excludeBodyParams &&
-    preset.apiConfig.requestHeaders === current.requestHeaders &&
-    // 同名异协议/异后处理预设不得误判为同一：两字段都参与匹配（缺失由归一化补为默认值后比较）。
-    preset.apiConfig.promptPostProcessing === current.promptPostProcessing &&
-    preset.apiConfig.customApiFormat === current.customApiFormat &&
-    JSON.stringify(preset.apiConfig.extraPrompts) === JSON.stringify(current.extraPrompts)
-  )) ?? null;
+  return presets.find(preset => isSameNormalizedApiConfig_ACU(preset.apiConfig, current)) ?? null;
+}
+
+/**
+ * 只读解析并发限流桶 key（不改写 settings_ACU）：
+ * 显式传入有效预设名时直接用该预设名；否则按当前聊天绑定 > 全局默认 > 与当前配置一致的预设归并到同一桶，
+ * 避免“按预设名调用”和“空名走当前配置”对同一预设各自建桶导致限流翻倍。
+ */
+export function resolvePresetConcurrencyKey_ACU(presetName?: unknown): string {
+  const normalized = String(presetName ?? '').trim();
+  if (normalized) return normalized;
+
+  const rawPresets = Array.isArray((settings_ACU as any)?.apiPresets) ? (settings_ACU as any).apiPresets : [];
+  if (rawPresets.length > 0) {
+    const hasPresetNamed = (name: string): boolean =>
+      Boolean(name) && rawPresets.some((item: any) => String(item?.name ?? '').trim() === name);
+
+    try {
+      const chatKey = String(currentChatFileIdentifier_ACU || '').trim() || 'unknown_chat';
+      const boundName = String((settings_ACU as any)?.apiPresetBindingsByChat?.[chatKey]?.presetName ?? '').trim();
+      if (hasPresetNamed(boundName)) return boundName;
+    } catch {
+      /* 部分单元测试 mock state-manager 时未导出 currentChatFileIdentifier_ACU，忽略之 */
+    }
+
+    const defaultName = typeof (settings_ACU as any)?.defaultApiPresetName === 'string'
+      ? (settings_ACU as any).defaultApiPresetName.trim()
+      : '';
+    if (hasPresetNamed(defaultName)) return defaultName;
+
+    const current = normalizeApiConfig_ACU((settings_ACU as any)?.apiConfig);
+    const matched = rawPresets.find((item: any) => {
+      const itemName = String(item?.name ?? '').trim();
+      if (!itemName) return false;
+      return isSameNormalizedApiConfig_ACU(normalizeApiConfig_ACU(item?.apiConfig), current);
+    });
+    const matchedName = String(matched?.name ?? '').trim();
+    if (matchedName) return matchedName;
+  }
+
+  return '_current_config';
 }
 
 /** API 页显示为「当前」的预设：聊天绑定 > 全局默认 > 与当前运行配置一致的预设。 */

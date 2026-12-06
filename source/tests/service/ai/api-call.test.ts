@@ -82,6 +82,7 @@ import {
   apiPresetFromDraft,
   createEmptyApiPresetDraft,
 } from '../../../src/presentation-v2/composables/useApiPresetManagement';
+import { resetPresetConcurrencyLimiter_ACU } from '../../../src/service/ai/preset-concurrency-limiter';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -91,8 +92,11 @@ beforeEach(() => {
   mockSettings.plotApiPreset = '';
   mockSettings.streamingEnabled = false;
   mockSettings.apiPresets = [];
+  mockSettings.defaultApiPresetName = '';
+  mockSettings.apiPresetBindingsByChat = undefined;
   __clearPresetResolveCacheForTests_ACU();
   __clearComposeIncludeBodyCacheForTests_ACU();
+  resetPresetConcurrencyLimiter_ACU();
 });
 
 // ═══ resolveApiConfigByPreset_ACU memo ═══
@@ -1586,5 +1590,145 @@ describe('enhancedThinking 已移除', () => {
       { apiPresetMode: 'current', fixedApiPresetName: '' } as any, 'agent_loop', deps,
     );
     expect('enhancedThinking' in (current as any)).toBe(false);
+  });
+});
+
+describe('预设级并发限制（maxConcurrency）', () => {
+  function createDeferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+  }
+
+  it('callAIWithPreset_ACU：未配置并发限制时不排队，并发发出', async () => {
+    const gates = [createDeferred<any>(), createDeferred<any>(), createDeferred<any>()];
+    let idx = 0;
+    mockFetch.mockImplementation(() => gates[idx++].promise);
+    mockHandleApiResponse.mockResolvedValue('回复');
+    mockSettings.apiPresets = [
+      { name: '不限并发', apiMode: 'custom', apiConfig: { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk' } },
+    ];
+
+    const calls = [
+      callAIWithPreset_ACU([{ role: 'user', content: '1' }], '不限并发'),
+      callAIWithPreset_ACU([{ role: 'user', content: '2' }], '不限并发'),
+      callAIWithPreset_ACU([{ role: 'user', content: '3' }], '不限并发'),
+    ];
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(3));
+    gates.forEach(g => g.resolve({ ok: true }));
+    expect(await Promise.all(calls)).toEqual(['回复', '回复', '回复']);
+  });
+
+  it('callAIWithPreset_ACU / callApiWithPlotPreset_ACU / callAIWithResolvedPreset_ACU：按预设并发上限排队，且在响应解析完成前持续占用槽位', async () => {
+    const fetch1 = createDeferred<any>();
+    const parse1 = createDeferred<string>();
+    const fetch2 = createDeferred<any>();
+    const fetch3 = createDeferred<any>();
+
+    mockSettings.apiPresets = [
+      {
+        name: '限流预设',
+        apiMode: 'custom',
+        apiConfig: { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk', maxConcurrency: 1 },
+      },
+    ];
+
+    mockFetch
+      .mockImplementationOnce(() => fetch1.promise)
+      .mockImplementationOnce(() => fetch2.promise)
+      .mockImplementationOnce(() => fetch3.promise);
+    mockHandleApiResponse
+      .mockImplementationOnce(() => parse1.promise)
+      .mockResolvedValueOnce('回复2')
+      .mockResolvedValueOnce('回复3');
+
+    const p1 = callAIWithPreset_ACU([{ role: 'user', content: '1' }], '限流预设');
+    const p2 = callApiWithPlotPreset_ACU([{ role: 'user', content: '2' }], '限流预设');
+    const p3 = callAIWithResolvedPreset_ACU(
+      [{ role: 'user', content: '3' }],
+      {
+        apiMode: 'custom',
+        apiConfig: { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk', maxConcurrency: 1 },
+        tavernProfile: 'default',
+        presetName: '限流预设',
+      },
+    );
+
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    // fetch1 已返回但响应体仍在 parse1 解析中，槽位尚未释放，p2 不能发起
+    fetch1.resolve({ ok: true });
+    await vi.waitFor(() => expect(mockHandleApiResponse).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // parse1 完成后才释放槽位，放行 p2
+    parse1.resolve('回复1');
+    expect(await p1).toBe('回复1');
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+
+    fetch2.resolve({ ok: true });
+    expect(await p2).toBe('回复2');
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(3));
+
+    fetch3.resolve({ ok: true });
+    expect(await p3).toBe('回复3');
+  });
+
+  it('空预设名（当前配置）与当前活动预设共享同一个并发桶', async () => {
+    const sharedConfig = { url: 'https://shared.example.com', model: 'gpt-4', apiKey: 'sk', max_tokens: 4096, maxConcurrency: 1 };
+    mockSettings.apiConfig = { ...sharedConfig };
+    mockSettings.defaultApiPresetName = '当前预设';
+    mockSettings.apiPresets = [
+      { name: '当前预设', apiMode: 'custom', apiConfig: { ...sharedConfig } },
+    ];
+
+    const gate1 = createDeferred<any>();
+    const gate2 = createDeferred<any>();
+    mockFetch.mockImplementationOnce(() => gate1.promise).mockImplementationOnce(() => gate2.promise);
+    mockHandleApiResponse.mockResolvedValue('ok');
+
+    const p1 = callAIWithPreset_ACU([{ role: 'user', content: 'named' }], '当前预设');
+    const p2 = callAIWithPreset_ACU([{ role: 'user', content: 'current' }], '');
+
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    gate1.resolve({ ok: true });
+    expect(await p1).toBe('ok');
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+    gate2.resolve({ ok: true });
+    expect(await p2).toBe('ok');
+  });
+
+  it('排队期间不占用公益站限速配额，排队中被取消也不会消耗配额', async () => {
+    const gate1 = createDeferred<any>();
+    const ac2 = new AbortController();
+    mockFetch.mockImplementation(() => gate1.promise);
+    mockHandleApiResponse.mockResolvedValue('正文');
+
+    const resolvedPreset = {
+      apiMode: 'custom',
+      apiConfig: { url: 'https://api.example.com', model: 'gpt-4', max_tokens: 4096, maxConcurrency: 1 },
+      tavernProfile: 'default',
+      presetName: '公益并发预设',
+      publicServiceMode: true,
+    };
+
+    const p1 = callAIWithResolvedPreset_ACU([{ role: 'user', content: '1' }], resolvedPreset);
+    const p2 = callAIWithResolvedPreset_ACU([{ role: 'user', content: '2' }], resolvedPreset, ac2.signal);
+
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    // 只有 p1 获得了并发槽位并申请了限速配额，排队中的 p2 尚未申请限速配额
+    expect(mockRateLimitSlot).toHaveBeenCalledTimes(1);
+
+    ac2.abort();
+    const err2 = await p2.catch((e: Error) => e);
+    expect((err2 as Error).name).toBe('AbortError');
+    expect(mockRateLimitSlot).toHaveBeenCalledTimes(1);
+
+    gate1.resolve({ ok: true });
+    expect(await p1).toBe('正文');
+    expect(mockRateLimitSlot).toHaveBeenCalledTimes(1);
   });
 });
