@@ -6,9 +6,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { normalizeContextLimitTokens_ACU } from '../../../src/shared/token-estimate';
 import {
   classifyWorldbookEntryForTrim_ACU,
+  createWorldbookRenderSnapshot_ACU,
   selectMinimalRandomDropsForTier_ACU,
   trimWorldbookContextIfNeeded_ACU,
 } from '../../../src/service/ai/context-limit-trimmer';
+import { applyExcludeRulesToText_ACU } from '../../../src/service/runtime/helpers-context-tags';
 
 const charCountTokens = async (text: string) => String(text || '').length;
 
@@ -155,6 +157,78 @@ describe('selectMinimalRandomDropsForTier_ACU', () => {
 });
 
 describe('trimWorldbookContextIfNeeded_ACU', () => {
+  it('实际去掉分隔符已达标时不再削减主书', async () => {
+    const entries = [
+      { bookName: '附加书', uid: 1, type: 'keyword', content: 'a'.repeat(12) },
+      { bookName: '主书', uid: 2, type: 'keyword', content: 'b'.repeat(90) },
+    ];
+    const render = (dropped: ReadonlySet<string>) => [{
+      role: 'user',
+      content: entries.filter(entry => !dropped.has(`${entry.bookName}\u0000${entry.uid}`)).map(entry => entry.content).join('\n\n'),
+    }];
+    const result = await trimWorldbookContextIfNeeded_ACU({
+      limitTokens: 60,
+      initialMessages: render(new Set()),
+      sources: [{ entries, occurrences: 1, primaryBookName: '主书' }],
+      renderMessages: render,
+      sourceLabel: '填表',
+      countTokens: async text => Math.ceil(text.length / 1.5),
+    });
+    expect(result.afterTokens).toBe(60);
+    expect(result.droppedKeys).toEqual(['附加书\u00001']);
+  });
+
+  it('跳过整档无收益的条目，并继续削减有贡献的条目', async () => {
+    const hidden = Array.from({ length: 6 }, (_, uid) => ({
+      bookName: '附加书', uid, type: 'keyword', content: '隐藏'.repeat(40),
+    }));
+    const visible = { bookName: '主书', uid: 6, type: 'keyword', content: '可见'.repeat(20) };
+    const render = (dropped: ReadonlySet<string>) => [{
+      role: 'user',
+      content: dropped.has('主书\u00006') ? '正文' : `正文${visible.content}`,
+    }];
+    const result = await trimWorldbookContextIfNeeded_ACU({
+      limitTokens: 10,
+      initialMessages: render(new Set()),
+      sources: [{ entries: [...hidden, visible], occurrences: 1, primaryBookName: '主书' }],
+      renderMessages: render,
+      sourceLabel: '填表',
+      countTokens: charCountTokens,
+    });
+    expect(result.stillOverLimit).toBe(false);
+    expect(result.droppedKeys).toEqual(['主书\u00006']);
+  });
+
+  it('保留跨条目排除规则的结果，不会重新暴露被排除的内容', () => {
+    const entries = [
+      { bookName: '附加书', uid: 1, content: '保留<hide>前半段' },
+      { bookName: '附加书', uid: 2, content: '后半段</hide>' },
+      { bookName: '主书', uid: 3, content: '可以裁剪的正文' },
+    ];
+    const original = entries.map(entry => entry.content).join('\n\n');
+    const snapshot = createWorldbookRenderSnapshot_ACU([original]);
+    const text = snapshot.mark(original, { entries, agentGreenlightKeys: [] });
+    const filtered = applyExcludeRulesToText_ACU(text, { excludeTags: 'hide' });
+    const captured = snapshot.capture([{ role: 'user', content: filtered }]);
+    const initial = captured.render(new Set())[0].content;
+    expect(initial).toBe(applyExcludeRulesToText_ACU(original, { excludeTags: 'hide' }));
+    expect(captured.render(new Set(['主书\u00003']))[0].content.trim()).toBe('保留');
+  });
+
+  it('删除同一槽位末尾的条目时一并移除相邻分隔符', () => {
+    const entries = [
+      { bookName: '书', uid: 1, content: '保留' },
+      { bookName: '书', uid: 2, content: '要删' },
+      { bookName: '书', uid: 3, content: '也要删' },
+    ];
+    const original = entries.map(entry => entry.content).join('\n\n');
+    const snapshot = createWorldbookRenderSnapshot_ACU([original]);
+    const marked = snapshot.mark(original, { entries, agentGreenlightKeys: [] });
+    const captured = snapshot.capture([{ role: 'user', content: `前缀${marked}后缀` }]);
+    expect(captured.render(new Set())[0].content).toBe(`前缀${original}后缀`);
+    expect(captured.render(new Set(['书\u00002', '书\u00003']))[0].content).toBe('前缀保留后缀');
+  });
+
   it('未设置上限时不调用分词器也不触发提示', async () => {
     const countTokens = vi.fn(charCountTokens);
     const notify = vi.fn();

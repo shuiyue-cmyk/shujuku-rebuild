@@ -564,6 +564,22 @@ describe('自动替换判重 service 入口', () => {
 });
 
 describe('performContentOptimization_ACU 上下文上限裁剪', () => {
+  it('准备世界书期间取消会立即结束，迟到内容不会进入发送环节', async () => {
+    const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+    const { getWorldbookContentForPlot_ACU } = await import('../../../src/service/runtime/helpers-remaining');
+    const { performContentOptimization_ACU } = await import('../../../src/service/optimization/content-optimization');
+    let finishRead!: (text: string) => void;
+    vi.mocked(getWorldbookContentForPlot_ACU).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const running = performContentOptimization_ACU('原正文');
+    const cancelled = expect(running).rejects.toThrow('用户终止正文优化');
+    await Promise.resolve();
+    expect(finishRead).toBeTypeOf('function');
+    cancelContentOptimization_ACU();
+    finishRead('迟到的世界书');
+    await cancelled;
+    expect(callAIWithPreset_ACU).not.toHaveBeenCalled();
+  });
+
   it('预设配置 contextLimitTokens 且超限时削减 $1 世界书条目并触发弹窗', async () => {
     const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
     const helpers = await import('../../../src/service/runtime/helpers-remaining');

@@ -2691,6 +2691,10 @@ describe('runPlotTasksRuntime_ACU 上下文上限世界书裁剪', () => {
         return `${entries[0].content}\n\n${entries[1].content}`;
       });
       mockCallApiWithPlotPreset.mockResolvedValue('<plot>完成</plot>');
+      let rolls = 0;
+      mockRenderPlotTaskContentWithIsolatedVariables.mockImplementation((text: string) => (
+        text.replace('DRAW_EVENT', () => `事件${++rolls}`)
+      ));
 
       await runPlotTasksRuntime_ACU({
         tasks: [{
@@ -2700,13 +2704,15 @@ describe('runPlotTasksRuntime_ACU 上下文上限世界书裁剪', () => {
           order: 0,
           maxRetries: 1,
           extractTags: 'plot',
-          promptGroup: [{ role: 'user', content: '剧情提示：$1' }],
+          promptGroup: [{ role: 'user', content: 'DRAW_EVENT 剧情提示：$1' }],
         }],
       }, '当前输入');
 
       const sentMessages = mockCallApiWithPlotPreset.mock.calls[0][0];
       expect(sentMessages[0].content).not.toContain('PLOT_DROP_');
       expect(sentMessages[0].content).toContain('DB_PROTECTED');
+      expect(sentMessages[0].content).toContain('事件1');
+      expect(rolls).toBe(1);
       expect(showToast).toHaveBeenCalledWith(expect.objectContaining({
         kind: 'warning',
         text: expect.stringContaining('【剧情推进·限长剧情】上下文触发上限'),

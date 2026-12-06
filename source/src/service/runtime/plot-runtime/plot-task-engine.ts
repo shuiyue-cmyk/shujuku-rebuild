@@ -10,8 +10,7 @@ import {
   callApiWithPlotPreset_ACU
 } from '../../ai/api-call';
 import {
-  filterCollectedWorldbookEntries_ACU,
-  formatWorldbookEntriesText_ACU,
+  createWorldbookRenderSnapshot_ACU,
   resolvePresetApiConfigFromSettings_ACU,
   trimWorldbookContextIfNeeded_ACU,
   type CollectedWorldbookEntriesMeta_ACU
@@ -756,15 +755,22 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     // 标签来源与 renderPlotTaskMessages_ACU 一致：
     // - 若本轮已完成任务产出目标标签：优先用本轮 relayTagMap
     // - 否则回退到 historyTagMap / lastPlotContent（上一轮历史）
+    const effectivePlotApiPreset = resolvePlotTaskApiPreset_ACU(normalizedTask);
+    const plotApiConfig = resolvePresetApiConfigFromSettings_ACU(settings_ACU, effectivePlotApiPreset);
+    const taskPromptGroup = Array.isArray(normalizedTask.promptGroup) ? normalizedTask.promptGroup : [];
+    const worldbookSnapshot = normalizeContextLimitTokens_ACU(plotApiConfig?.contextLimitTokens) !== undefined
+      ? createWorldbookRenderSnapshot_ACU([
+        ...taskPromptGroup.map((segment: any) => segment?.content), sharedContext.userMessage, sharedContext.lastPlotContent,
+      ])
+      : null;
     let taskWorldbookContent = '';
     let taskWorldbookDatabaseExcludedContent = '';
     let taskWorldbookCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
     let taskWorldbookDatabaseExcludedCollected: CollectedWorldbookEntriesMeta_ACU | null = null;
     let resolveTaskTableWorldbookTokens: ((text: string) => Promise<string>) | undefined;
-    let taskPromptGroupForLimit: any[] = [];
-    let needsDatabaseExcludedWorldbook = false;
-    let postProcessPlotWorldbookContent = async (content: string) => {
+    const postProcessPlotWorldbookContent = async (content: string, collected: CollectedWorldbookEntriesMeta_ACU | null) => {
       if (!content) return '';
+      if (worldbookSnapshot) content = worldbookSnapshot.mark(content, collected);
       let rendered = await tryRenderPlotTemplateWithEjs_ACU(content);
       rendered = parseRandomTags_ACU(rendered);
       rendered = replaceRandomVariables_ACU(rendered);
@@ -789,9 +795,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       const taskAgentGreenlights = usesAgentWorldbook
         ? (sharedContext.agentDecision?.plotGreenlights?.[String(normalizedTask.id || '').trim()] || [])
         : [];
-      const taskPromptGroup = Array.isArray(normalizedTask.promptGroup) ? normalizedTask.promptGroup : [];
-      taskPromptGroupForLimit = taskPromptGroup;
-      needsDatabaseExcludedWorldbook = taskPromptGroup.some((segment: any) => /(?<!\\)\$9/.test(String(segment?.content || '')));
+      const needsDatabaseExcludedWorldbook = taskPromptGroup.some((segment: any) => /(?<!\\)\$9/.test(String(segment?.content || '')));
       const taskWorldbookOptions = {
         agentMode: usesAgentWorldbook && !forceNormalWorldbook ? 'agent-controlled' : 'normal',
         agentGreenlights: taskAgentGreenlights,
@@ -815,11 +819,11 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       [taskWorldbookContent, taskWorldbookDatabaseExcludedContent] = worldbookContents;
       if (taskWorldbookContent) {
         // 对任务级世界书内容执行与共享管线相同的后处理
-        taskWorldbookContent = await postProcessPlotWorldbookContent(taskWorldbookContent);
+        taskWorldbookContent = await postProcessPlotWorldbookContent(taskWorldbookContent, taskWorldbookCollected);
         logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 任务级世界书内容长度: ${taskWorldbookContent.length}`);
       }
       if (taskWorldbookDatabaseExcludedContent) {
-        taskWorldbookDatabaseExcludedContent = await postProcessPlotWorldbookContent(taskWorldbookDatabaseExcludedContent);
+        taskWorldbookDatabaseExcludedContent = await postProcessPlotWorldbookContent(taskWorldbookDatabaseExcludedContent, taskWorldbookDatabaseExcludedCollected);
       }
 
       resolveTaskTableWorldbookTokens = (text: string) => sharedContext.resolveTableWorldbookTokens(
@@ -851,6 +855,8 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
       checkPlotAbortRequested_ACU();
       let messages = await renderPlotTaskMessages_ACU(normalizedTask, taskSharedContext, runtimeOptions);
       checkPlotAbortRequested_ACU();
+      const snapshot = worldbookSnapshot?.capture(messages);
+      if (snapshot) messages = snapshot.render(new Set());
 
       if (!messages.length) {
         return {
@@ -866,53 +872,18 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         };
       }
 
-      const effectivePlotApiPreset = resolvePlotTaskApiPreset_ACU(normalizedTask);
-      const plotApiConfig = resolvePresetApiConfigFromSettings_ACU(settings_ACU, effectivePlotApiPreset);
-      if (normalizeContextLimitTokens_ACU(plotApiConfig?.contextLimitTokens) !== undefined) {
-        const countPlaceholderOccurrences = (pattern: RegExp) => taskPromptGroupForLimit.reduce((sum: number, seg: any) => {
-          if (!seg || typeof seg.content !== 'string') return sum;
-          const matches = seg.content.match(pattern);
-          return sum + (matches ? matches.length : 0);
-        }, 0);
-        const wb1Occurrences = countPlaceholderOccurrences(/(?<!\\)\$1/g);
-        const wb9Occurrences = countPlaceholderOccurrences(/(?<!\\)\$9/g);
+      if (snapshot) {
+        const collected = (taskWorldbookCollected ?? taskWorldbookDatabaseExcludedCollected) as CollectedWorldbookEntriesMeta_ACU | null;
         const trimResult = await trimWorldbookContextIfNeeded_ACU({
           limitTokens: plotApiConfig?.contextLimitTokens,
           initialMessages: messages,
-          sources: [
-            {
-              entries: taskWorldbookCollected?.entries || [],
-              occurrences: wb1Occurrences,
-              primaryBookName: taskWorldbookCollected?.primaryBookName,
-              agentGreenlightKeys: taskWorldbookCollected?.agentGreenlightKeys,
-            },
-            {
-              entries: taskWorldbookDatabaseExcludedCollected?.entries || [],
-              occurrences: wb9Occurrences,
-              primaryBookName: taskWorldbookDatabaseExcludedCollected?.primaryBookName,
-              agentGreenlightKeys: taskWorldbookDatabaseExcludedCollected?.agentGreenlightKeys,
-            },
-          ],
-          renderMessages: async (droppedKeys) => {
-            const nextWb1 = await postProcessPlotWorldbookContent(
-              formatWorldbookEntriesText_ACU(filterCollectedWorldbookEntries_ACU(taskWorldbookCollected?.entries, droppedKeys)),
-            );
-            const nextWb9 = needsDatabaseExcludedWorldbook
-              ? await postProcessPlotWorldbookContent(
-                formatWorldbookEntriesText_ACU(filterCollectedWorldbookEntries_ACU(taskWorldbookDatabaseExcludedCollected?.entries, droppedKeys)),
-              )
-              : '';
-            return renderPlotTaskMessages_ACU(normalizedTask, {
-              ...sharedContext,
-              taskWorldbookContent: nextWb1,
-              taskWorldbookDatabaseExcludedContent: nextWb9,
-              resolveTaskTableWorldbookTokens,
-            }, runtimeOptions);
-          },
+          sources: [{ ...collected, entries: snapshot.entries, occurrences: 1 }],
+          renderMessages: snapshot.render,
           sourceLabel: `剧情推进·${taskLabel}`,
           presetName: effectivePlotApiPreset || '当前配置',
           extraPrompts: plotApiConfig?.extraPrompts,
           sessionNamespace: 'plot',
+          signal: abortController_ACU?.signal,
         });
         messages = trimResult.messages;
         checkPlotAbortRequested_ACU();
@@ -939,7 +910,6 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         checkPlotAbortRequested_ACU();
         if (runtimeOptions.isCurrent?.() === false) throw new PlotAgentScopeChangedSignal_ACU();
 
-        const effectivePlotApiPreset = resolvePlotTaskApiPreset_ACU(normalizedTask);
 
         let tempMessage = null;
         let apiError = null;

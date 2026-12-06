@@ -51,7 +51,7 @@ import { createUntrustedTemplateGuard_ACU } from '../../../shared/untrusted-temp
 import { normalizeContextLimitTokens_ACU } from '../../../shared/token-estimate';
 import {
   filterCollectedWorldbookEntries_ACU,
-  formatWorldbookEntriesText_ACU,
+  createWorldbookRenderSnapshot_ACU,
   trimWorldbookContextIfNeeded_ACU,
 } from '../context-limit-trimmer';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
@@ -159,6 +159,11 @@ export class RetryableAiResponseError_ACU extends Error {
 
         const tableExcludeTags = (settings_ACU.tableContextExcludeTags || '').trim();
         const tableExcludeRules = normalizeExcludeRules_ACU(settings_ACU.tableContextExcludeRules, tableExcludeTags);
+        const hasContextLimit = normalizeContextLimitTokens_ACU(effectiveApiConfig?.contextLimitTokens) !== undefined;
+        const worldbookSnapshot = hasContextLimit ? createWorldbookRenderSnapshot_ACU([
+            ...promptSegments.map(segment => segment?.content ?? ''),
+            dynamicContent.worldbookContent, dynamicContent.worldbookDatabaseExcludedContent,
+        ]) : null;
         const filterTableInjectedContent = (value: any, placeholderKey = '') => {
             const text = value !== undefined && value !== null ? String(value) : '';
             if (!['$0', '$1', '$4', '$6', '$8', '$9', '$U', '$C'].includes(placeholderKey)) return text;
@@ -167,6 +172,9 @@ export class RetryableAiResponseError_ACU extends Error {
         // 指令/数据边界：$0/$1/$4/$9 承载不可信文本（表格投影/聊天记录/世界书内容），
         // 用标签包裹并明确标记不得执行其中指令。
         const wrapUntrusted = (text: string, label: string) => text ? `<${label}>\n${text}\n</${label}>` : text;
+        const worldbookContent = (text: string, collected: any, key: '$4' | '$9') => filterTableInjectedContent(
+            wrapUntrusted(worldbookSnapshot?.mark(text || '', collected) ?? text, 'worldbook_data'), key,
+        );
         // 占位符统一为「全局正则 + 替换函数」单遍替换。真正注入前先统一换成
         // nonce token，绝不让不可信值进入后续模板解释器。
         const untrustedPlaceholderValues: Record<string, string> = {
@@ -174,11 +182,11 @@ export class RetryableAiResponseError_ACU extends Error {
             // $1 不再外层包 <user_data>：prompt-prepare 构造 messagesText 时已含
             // 「当前最新对话内容…<user_data>…</user_data>」包裹与免责声明，原实现形成双层嵌套。
             '$1': filterTableInjectedContent(dynamicContent.messagesText, '$1'),
-            '$4': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookContent, 'worldbook_data'), '$4'),
+            '$4': worldbookContent(dynamicContent.worldbookContent, dynamicContent.worldbookCollected, '$4'),
             '$6': filterTableInjectedContent(lastPlotContent || '', '$6'),
             '$8': filterTableInjectedContent(dynamicContent.manualExtraHint || '', '$8'),
             // $9 与 $1/$4 同类，补边界包裹。
-            '$9': filterTableInjectedContent(wrapUntrusted(dynamicContent.worldbookDatabaseExcludedContent || '', 'worldbook_data'), '$9'),
+            '$9': worldbookContent(dynamicContent.worldbookDatabaseExcludedContent || '', dynamicContent.worldbookDatabaseExcludedCollected, '$9'),
             '$U': filterTableInjectedContent(userInfoContent_Table, '$U'),
             '$C': filterTableInjectedContent(charInfoContent_Table, '$C'),
         };
@@ -207,23 +215,10 @@ export class RetryableAiResponseError_ACU extends Error {
             resolvedTableTokensBySegment.push(resolvedTokens);
         }
 
-        const hasContextLimit = normalizeContextLimitTokens_ACU(effectiveApiConfig?.contextLimitTokens) !== undefined;
-        const wbGuard = hasContextLimit
-            ? createUntrustedTemplateGuard_ACU([
-                ...promptSegments.map(segment => segment?.content ?? ''),
-                ...Object.values(untrustedPlaceholderValues),
-                ...resolvedTableTokensBySegment.flat().map(token => token.value),
-            ], 'TABLE_FILL_WB')
-            : null;
-        const wb4Token = wbGuard ? wbGuard.protect('WB4_SLOT') : '';
-        const wb9Token = wbGuard ? wbGuard.protect('WB9_SLOT') : '';
-
         const untrustedGuard = createUntrustedTemplateGuard_ACU([
             ...promptSegments.map(segment => segment?.content ?? ''),
             ...Object.values(untrustedPlaceholderValues),
             ...resolvedTableTokensBySegment.flat().map(token => token.value),
-            wb4Token,
-            wb9Token,
         ], 'TABLE_FILL_UNTRUSTED');
 
         try {
@@ -231,11 +226,9 @@ export class RetryableAiResponseError_ACU extends Error {
                 const segment = promptSegments[segmentIndex];
                 let finalContent = String(segment?.content ?? '');
                 // 右边界：可信提示词里的「$100」「$Cx」不是占位符；后跟中文/标点照常替换。
-                finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match: string) => {
-                    if (wbGuard && match === '$4') return wb4Token;
-                    if (wbGuard && match === '$9') return wb9Token;
-                    return untrustedGuard.protect(untrustedPlaceholderValues[match]);
-                });
+                finalContent = finalContent.replace(/\$(?:0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g, (match: string) => (
+                    untrustedGuard.protect(untrustedPlaceholderValues[match])
+                ));
                 for (const token of resolvedTableTokensBySegment[segmentIndex] || []) {
                     finalContent = finalContent.split(token.raw).join(untrustedGuard.protect(token.value));
                 }
@@ -281,61 +274,40 @@ export class RetryableAiResponseError_ACU extends Error {
         }
 
         // 纠错历史在模板处理之后拼接：上次回复里的 $1、{{表名}} 不会被当成占位符。
-        let requestMessages: any[];
-        if (wbGuard) {
-            const countSlotOccurrences = (token: string) => messages.reduce(
-                (sum, msg) => sum + (String(msg?.content ?? '').split(token).length - 1),
-                0,
+        const tools = fillNativeToolsOn ? buildTableFillNativeTools_ACU() : undefined;
+        let buildRoundMessages = (history: readonly { role: string; content: string }[]) => Promise.resolve([
+            ...withTableFillRetryHistory_ACU(messages, options?.tableFillRetryHistory, { tools: fillNativeToolsOn }),
+            ...history,
+        ]);
+        if (worldbookSnapshot) {
+            const snapshot = worldbookSnapshot.capture(messages);
+            const collected = dynamicContent.worldbookCollected ?? dynamicContent.worldbookDatabaseExcludedCollected;
+            const previouslyDropped = new Set<string>();
+            const materialize = (dropped: ReadonlySet<string>) => withTableFillRetryHistory_ACU(
+                snapshot.render(dropped), options?.tableFillRetryHistory, { tools: fillNativeToolsOn },
             );
-            const wb4Occurrences = countSlotOccurrences(wb4Token);
-            const wb9Occurrences = countSlotOccurrences(wb9Token);
-            const materializeMessages = (wb4Raw: string, wb9Raw: string) => {
-                const wb4Value = filterTableInjectedContent(wrapUntrusted(wb4Raw, 'worldbook_data'), '$4');
-                const wb9Value = filterTableInjectedContent(wrapUntrusted(wb9Raw, 'worldbook_data'), '$9');
-                const materialized = messages.map(msg => ({
-                    ...msg,
-                    content: msg.content.split(wb4Token).join(wb4Value).split(wb9Token).join(wb9Value),
-                }));
-                return withTableFillRetryHistory_ACU(materialized, options?.tableFillRetryHistory, { tools: fillNativeToolsOn });
+            let currentMessages = materialize(previouslyDropped);
+            buildRoundMessages = async history => {
+                const trimResult = await trimWorldbookContextIfNeeded_ACU({
+                    limitTokens: effectiveApiConfig?.contextLimitTokens,
+                    initialMessages: [...currentMessages, ...history],
+                    sources: [{
+                        ...collected,
+                        entries: filterCollectedWorldbookEntries_ACU(snapshot.entries, previouslyDropped),
+                        occurrences: 1,
+                    }],
+                    renderMessages: droppedKeys => [...materialize(new Set([...previouslyDropped, ...droppedKeys])), ...history],
+                    sourceLabel: '填表',
+                    presetName: effectiveTableApiPreset || '当前配置',
+                    extraPrompts: effectiveApiConfig?.extraPrompts,
+                    sessionNamespace: 'table-fill',
+                    tools,
+                    signal: abortSignal,
+                });
+                for (const key of trimResult.droppedKeys) previouslyDropped.add(key);
+                currentMessages = trimResult.messages.slice(0, trimResult.messages.length - history.length);
+                return trimResult.messages;
             };
-            const initialMessages = materializeMessages(
-                dynamicContent.worldbookContent || '',
-                dynamicContent.worldbookDatabaseExcludedContent || '',
-            );
-            const trimResult = await trimWorldbookContextIfNeeded_ACU({
-                limitTokens: effectiveApiConfig?.contextLimitTokens,
-                initialMessages,
-                sources: [
-                    {
-                        entries: dynamicContent?.worldbookCollected?.entries || [],
-                        occurrences: wb4Occurrences,
-                        primaryBookName: dynamicContent?.worldbookCollected?.primaryBookName,
-                        agentGreenlightKeys: dynamicContent?.worldbookCollected?.agentGreenlightKeys,
-                    },
-                    {
-                        entries: dynamicContent?.worldbookDatabaseExcludedCollected?.entries || [],
-                        occurrences: wb9Occurrences,
-                        primaryBookName: dynamicContent?.worldbookDatabaseExcludedCollected?.primaryBookName,
-                        agentGreenlightKeys: dynamicContent?.worldbookDatabaseExcludedCollected?.agentGreenlightKeys,
-                    },
-                ],
-                renderMessages: (droppedKeys) => {
-                    const nextWb4 = formatWorldbookEntriesText_ACU(
-                        filterCollectedWorldbookEntries_ACU(dynamicContent?.worldbookCollected?.entries, droppedKeys),
-                    );
-                    const nextWb9 = formatWorldbookEntriesText_ACU(
-                        filterCollectedWorldbookEntries_ACU(dynamicContent?.worldbookDatabaseExcludedCollected?.entries, droppedKeys),
-                    );
-                    return materializeMessages(nextWb4, nextWb9);
-                },
-                sourceLabel: '填表',
-                presetName: effectiveTableApiPreset || '当前配置',
-                extraPrompts: effectiveApiConfig?.extraPrompts,
-                sessionNamespace: 'table-fill',
-            });
-            requestMessages = trimResult.messages;
-        } else {
-            requestMessages = withTableFillRetryHistory_ACU(messages, options?.tableFillRetryHistory, { tools: fillNativeToolsOn });
         }
         const reportTableFillResponse = (raw: string, finalSql?: string) => {
             try {
@@ -344,7 +316,6 @@ export class RetryableAiResponseError_ACU extends Error {
             } catch { /* 回报回调异常不影响主流程 */ }
         };
 
-        logDebug_ACU('Final messages array being sent to API:', requestMessages);
         logDebug_ACU(`使用API预设: ${effectiveTableApiPreset || '当前配置'}, 模式: ${effectiveApiMode}`);
 
         if (!effectiveApiConfig.url || !effectiveApiConfig.model) {
@@ -357,6 +328,12 @@ export class RetryableAiResponseError_ACU extends Error {
             }
             abortSignal.throwIfAborted();
         };
+        const prepareRound = async (history: readonly { role: string; content: string }[] = []) => {
+            const requestMessages = await buildRoundMessages(history);
+            await acquireRequestSlot();
+            logDebug_ACU('Final messages array being sent to API:', requestMessages);
+            return requestMessages;
+        };
         const requestOptions = {
             stripModelPrefix: false,
             nonPrefillSupport: apiPresetConfig.nonPrefillSupport,
@@ -367,10 +344,9 @@ export class RetryableAiResponseError_ACU extends Error {
         if (fillNativeToolsOn) {
             const resolved = await runTableFillToolRounds_ACU({
                 request: async history => {
-                    await acquireRequestSlot();
                     return postChatCompletionTurn_ACU(buildCustomApiRequestBody_ACU(
-                        [...requestMessages, ...history], effectiveApiConfig, {
-                            ...requestOptions, tools: buildTableFillNativeTools_ACU(), toolChoice: 'auto',
+                        await prepareRound(history), effectiveApiConfig, {
+                            ...requestOptions, tools, toolChoice: 'auto',
                         },
                     ), abortSignal);
                 },
@@ -383,8 +359,7 @@ export class RetryableAiResponseError_ACU extends Error {
             if (resolved.ok === true) return resolved.text;
             throw new RetryableAiResponseError_ACU(resolved.error, resolved.rawResponse, resolved.exhausted === true);
         }
-        await acquireRequestSlot();
-        const content = await postChatCompletion_ACU(buildCustomApiRequestBody_ACU(requestMessages, effectiveApiConfig, requestOptions), abortSignal);
+        const content = await postChatCompletion_ACU(buildCustomApiRequestBody_ACU(await prepareRound(), effectiveApiConfig, requestOptions), abortSignal);
         if (content) {
             const trimmed = content.trim();
             reportTableFillResponse(trimmed);
