@@ -14,6 +14,7 @@
 //                运行时解码为 wasmBinary 交给 emscripten（无外部 wasm fetch）；
 //   asm（回滚）：sql.js/dist/sql-asm-memory-growth.js（纯 JS，无 wasm）。
 import initSqlJs from '__ACU_SQLITE_ENGINE_IMPORT__';
+import { quoteSqlIdentifier_ACU } from '../../shared/sql-identifier-mapper';
 import {
   logDebug_ACU,
   logError_ACU
@@ -414,7 +415,7 @@ export class SqliteEngine {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tableName)) {
       throw new Error(`非法表名: ${tableName}`);
     }
-    const result = this.query(`PRAGMA table_info(${tableName});`);
+    const result = this.query(`PRAGMA table_info(${quoteSqlIdentifier_ACU(tableName)});`);
     return result.values.map(row => ({
       cid: Number(row[0]),
       name: String(row[1]),

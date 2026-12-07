@@ -37,7 +37,10 @@ async function importTrigger() {
   vi.doMock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logError_ACU: vi.fn(), logWarn_ACU: vi.fn() }));
   vi.doMock('../../../src/shared/host-api', () => ({ toastr_API_ACU: { clear } }));
   vi.doMock('../../../src/shared/env', () => ({ topLevelWindow_ACU: { AutoCardUpdaterAPI: { _notifyTableFillStart: vi.fn(), _notifyTableUpdate: vi.fn() } } }));
-  vi.doMock('../../../src/shared/html-helpers', () => ({ renderStopButton_ACU: vi.fn(() => '<button>stop</button>') }));
+  vi.doMock('../../../src/shared/html-helpers', async importOriginal => ({
+    ...(await importOriginal<typeof import('../../../src/shared/html-helpers')>()),
+    renderStopButton_ACU: vi.fn(() => '<button>stop</button>'),
+  }));
   vi.doMock('../../../src/presentation/components/status-display', () => ({
     bindTableFillStopButton_ACU: vi.fn(),
     shouldShowVectorMemoryManualUpdateWarning_ACU: vi.fn(() => false),

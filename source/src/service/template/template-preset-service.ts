@@ -1197,6 +1197,12 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         });
     }
     if (!committed.saved) return { ...committed, blockers: plan.blockers, audit: plan.audit };
+    const scopeStillCurrent = () => getCurrentIsolationKey_ACU() === isolationKey
+        && chatContextMatches_ACU(targetChatIdentity, entryContext.firstMessage);
+    if (!scopeStillCurrent()) {
+        return { ...committed, audit: plan.audit, dataMode: effectiveDataMode, runtimeReady: false,
+            postCommitWarning: '模板已保存到原聊天，保存期间切换了聊天。' };
+    }
 
     _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(plan.candidateData)));
     applyTemplateScopeForCurrentChat_ACU();
@@ -1216,7 +1222,8 @@ async function applyChatTemplateSnapshotWithReconciliationInternal_ACU(templateD
         }
     }
     try {
-        await refreshMergedDataAndNotify_ACU();
+        if (scopeStillCurrent()) await refreshMergedDataAndNotify_ACU();
+        if (!scopeStillCurrent()) postCommitWarnings.push('模板已保存到原聊天，刷新期间切换了聊天。');
     } catch (error) {
         postCommitWarnings.push(`模板已保存，但运行时数据刷新失败：${error instanceof Error ? error.message : String(error)}`);
         logWarn_ACU('[TemplateScope] 聊天模板提交成功，但运行时刷新失败:', error);

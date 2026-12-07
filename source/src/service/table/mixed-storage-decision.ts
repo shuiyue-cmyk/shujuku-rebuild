@@ -40,6 +40,7 @@ export type MixedStorageDecisionDiagnosticCode_ACU =
   | 'merge_candidate_conflict';
 
 export interface MixedStorageScopeSnapshot_ACU {
+  firstMessage?: unknown;
   chatReference: readonly any[];
   chatIdentifier: string;
   activeIsolationKey: string;
@@ -84,12 +85,13 @@ function deepFreeze_ACU<T>(value: T): T {
 }
 
 function freezeScopeSnapshot_ACU(scopeSnapshot: MixedStorageScopeSnapshot_ACU): MixedStorageScopeSnapshot_ACU {
-  return Object.freeze({ ...scopeSnapshot });
+  return Object.freeze({ firstMessage: scopeSnapshot.chatReference[0], ...scopeSnapshot });
 }
 
 function captureScope_ACU(chat: readonly any[]): MixedStorageScopeSnapshot_ACU {
   return {
     chatReference: chat,
+    firstMessage: chat[0],
     chatIdentifier: String(currentChatFileIdentifier_ACU || '').trim(),
     activeIsolationKey: getCurrentIsolationKey_ACU(),
   };

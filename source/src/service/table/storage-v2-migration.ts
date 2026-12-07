@@ -10,6 +10,7 @@ import { deepClone_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { hasV2TableHistoryEvidence_ACU, isV2TagData_ACU, resolveTableStorageStrategy_ACU } from './storage-strategy-resolver';
 import type { MixedStorageDecisionBackupV1_ACU, TableCheckpointScheduleSummaryV2_ACU, TableMigrationAuditBackupV1_ACU, TableMigrationProvenanceV1_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
 import { commitMixedStorageDecision_ACU } from './mixed-storage-commit';
+import type { TableWriteTransactionContext_ACU } from './table-write-transaction';
 import { evaluateMixedStorageDecision_ACU, type MixedStorageDecision_ACU } from './mixed-storage-decision';
 import { collectV2SheetKeyEvidenceStatically_ACU, type V2StaticSheetEvidence_ACU } from './mixed-storage-evidence';
 import { buildCanonicalFullCheckpoint_ACU } from './canonical-checkpoint-builder';
@@ -20,6 +21,7 @@ import { isAiFloor_ACU, isDataBearingMessage_ACU } from '../../shared/ai-floor';
 import { applyCandidateTableFieldsToLiveChat_ACU } from './chat-table-field-swap';
 
 export interface LegacyToV2MigrationOptions_ACU {
+  holdingCommitLock?: TableWriteTransactionContext_ACU;
   data: Record<string, any> | null;
   isolationKey: string;
   isolationConfig: IsolationConfig_ACU;
@@ -757,6 +759,7 @@ export async function migrateLegacyStorageToV2OnLoad_ACU(
         decision: mixedDecision,
         action: 'keep_v2',
         isolationConfig: options.isolationConfig,
+        holdingCommitLock: options.holdingCommitLock,
       });
       if (commit.status !== 'committed') {
         return {

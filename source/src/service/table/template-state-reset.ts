@@ -1,5 +1,5 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
-import { getActiveChatStorageIdentity_ACU, peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, getActiveChatStorageIdentity_ACU, restoreChatMetadataFields_ACU, snapshotChatMetadataFields_ACU } from '../../data/storage/chat-history';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { allocateStableSheetKeys_ACU, assertNoPhysicalTableNameCollision_ACU } from '../../shared/sheet-identity';
 import { normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
@@ -13,7 +13,7 @@ import { runTableWriteTransaction_ACU } from './table-write-transaction';
 import { buildChatSheetGuideDataFromTemplateObj_ACU, clearCurrentChatTemplateSnapshots_ACU, ensureStableRowIdsForSheetContent_ACU, setChatSheetGuideDataForIsolationKey_ACU } from '../template/chat-scope';
 import { normalizeTemplateRowIds_ACU, type TemplateRowIdNormalizationAudit_ACU } from '../template/template-row-id-normalizer';
 import { logWarn_ACU } from '../../shared/utils';
-import { readIsolatedDataContainer_ACU } from '../../data/repositories/chat-message-data-repo';
+import { FIRST_MESSAGE_SCOPE_GUIDE_FIELDS_ACU, MESSAGE_TABLE_FIELDS_ACU, readIsolatedDataContainer_ACU } from '../../data/repositories/chat-message-data-repo';
 import { isAiFloor_ACU, countAiFloors_ACU } from '../../shared/ai-floor';
 
 type ResetResult = {
@@ -24,8 +24,7 @@ type PreparedTemplate = {
   templateData: Record<string, any>;
   normalizationAudit: TemplateRowIdNormalizationAudit_ACU[];
 };
-// Chat metadata stores scope/guide outside message fields, so both containers are snapshotted explicitly below.
-const MESSAGE_FIELDS = ['TavernDB_ACU_IsolatedData', 'TavernDB_ACU_Data', 'TavernDB_ACU_SummaryData', 'TavernDB_ACU_IndependentData', 'TavernDB_ACU_Identity', 'TavernDB_ACU_ModifiedKeys', 'TavernDB_ACU_UpdateGroupKeys', 'TavernDB_ACU_TableHeaderGuide', '_acu_local_template_base_state_seeded'];
+const MESSAGE_FIELDS = [...MESSAGE_TABLE_FIELDS_ACU, ...FIRST_MESSAGE_SCOPE_GUIDE_FIELDS_ACU];
 
 function clone<T>(value: T): T { return value === undefined ? value : JSON.parse(JSON.stringify(value)); }
 
@@ -86,11 +85,15 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
   options: { presetName?: string; source?: string; reason?: string; resetExistingTableData?: boolean } = {},
 ): Promise<ResetResult> {
   const initialChat = getChatArray_ACU();
+  const initialFirstMessage = initialChat?.[0];
+  const initialStorageIdentity = getActiveChatStorageIdentity_ACU(initialChat);
   const initialChatKey = String(currentChatFileIdentifier_ACU || '');
   const initialIsolationKey = String(getCurrentIsolationKey_ACU() || '');
   const scopeStillCurrent = () => {
     const currentChat = getChatArray_ACU();
     return currentChat === initialChat
+      && currentChat?.[0] === initialFirstMessage
+      && getActiveChatStorageIdentity_ACU(currentChat) === initialStorageIdentity
       && String(currentChatFileIdentifier_ACU || '') === initialChatKey
       && String(getCurrentIsolationKey_ACU() || '') === initialIsolationKey;
   };
@@ -124,17 +127,16 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
   try {
     return await runTableWriteTransaction_ACU({
       source: 'template_assistant', reason: options.reason || 'resetCurrentChatTableStateFromTemplate', chatKey: initialChatKey, isolationKey,
-      writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive',
+      writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive', guardChatSwitch: true,
     }, async (transactionContext) => transactionContext.runCommit(async () => {
+      if (!scopeStillCurrent()) return scopeChangedResult();
       const chat = getChatArray_ACU();
       if (!Array.isArray(chat)) throw new Error('当前聊天记录不可用，已取消初始化提交。');
       const targetIndex = chat.findIndex(isAiFloor_ACU);
       if (targetIndex < 0) throw new Error('当前聊天不存在可写入初始化 checkpoint 的 AI 楼层。');
-      const firstMessage = chat[0];
-      const chatIdentity = getActiveChatStorageIdentity_ACU(chat);
       const messageSnapshots = snapshotMessages(chat);
-      const previousScope = clone(peekChatScopedConfigContainer_ACU(chat));
-      const previousGuide = clone(peekChatSheetGuideContainer_ACU(chat));
+      const originalMessages = chat.slice();
+      const metadata = snapshotChatMetadataFields_ACU([CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU]);
       let primarySaveAttempted = false;
       // TT 帧架构语义：重置只搬表格 full 根、正文不动，因此续写资料保留、
       // 基线跟随到新 init 根（与 bridge/boundary 的 notify 口径一致）。
@@ -170,6 +172,9 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
           }
         }
         await clearCurrentChatTemplateSnapshots_ACU({ chat, isolationKey, clearCurrentOverride: true, clearArchives: true, clearGuide: true, clearLegacyGuide: true, save: false });
+        if (!scopeStillCurrent() || chat[targetIndex] !== originalMessages[targetIndex]) {
+          throw new Error('目标聊天或楼层已变化，已取消初始化提交。');
+        }
         const checkpoint = buildCanonicalFullCheckpoint_ACU({
           createdAt: Date.now(), reason: 'init', data: prepared as any,
           event: { filledSheetKeys: [], changedSheetKeys: Object.keys(prepared).filter(key => key.startsWith('sheet_')).sort(), groupKeys: [] },
@@ -187,17 +192,20 @@ export async function resetCurrentChatTableStateFromTemplate_ACU(
         if (!guideUpdated) throw new Error('初始化模板无法原子写入 guide 与 template scope。');
         materialSnapshots = snapshotMaterialCheckpointFields_ACU(chat);
         notifyMaterialCheckpointFloor_ACU(chat, targetIndex);
-        if (!scopeStillCurrent() || getChatArray_ACU() !== chat || chat[0] !== firstMessage || getActiveChatStorageIdentity_ACU(chat) !== chatIdentity) throw new Error('目标聊天已切换，已取消初始化提交。');
+        if (!scopeStillCurrent()) throw new Error('目标聊天已切换，已取消初始化提交。');
         primarySaveAttempted = true;
         await saveChatToHostStrict_ACU();
+        if (!scopeStillCurrent()) {
+          return { saved: true, messageIndex: targetIndex, runtimeReady: false, postCommitWarning: '初始化已保存到原聊天，保存期间切换了聊天。', normalizedTemplateData: clone(prepared), normalizationAudit };
+        }
         _set_currentJsonTableData_ACU(clone(prepared));
         return { saved: true, messageIndex: targetIndex, runtimeReady: true, normalizedTemplateData: clone(prepared), normalizationAudit };
       } catch (error: any) {
         restoreMessages(messageSnapshots);
-        if (materialSnapshots) restoreMaterialCheckpointFields_ACU(chat, materialSnapshots);
-        setChatScopedConfigContainer_ACU(chat, previousScope);
-        setChatSheetGuideContainer_ACU(chat, previousGuide);
-        if (primarySaveAttempted) {
+        if (materialSnapshots) restoreMaterialCheckpointFields_ACU(originalMessages, materialSnapshots);
+        const sameChat = scopeStillCurrent();
+        restoreChatMetadataFields_ACU(metadata, sameChat);
+        if (primarySaveAttempted && sameChat) {
           try { await saveChatToHostStrict_ACU(); }
           catch (rollbackError: any) { throw new Error(`${error?.message || String(error)}；回滚保存也失败：${rollbackError?.message || String(rollbackError)}`); }
         }

@@ -1482,29 +1482,22 @@ export   async function collectCombinedWorldbookEntriesByStrategy_ACU(options: a
       const useWorker = shouldUseWorkerForWorldbook(userEnabledEntries.length, baseScanText.length, allChatMessages_ACU.length);
       if (useWorker) {
         try {
-          const constantUids = constantEntries.map(e => e.bookName + '\u0000' + e.uid);
-          const forcedKeysArr = Array.from(forcedEntrySet).map((e: any) => e.bookName + '\u0000' + e.uid);
-          const skillKeysArr = userEnabledEntries.filter((e: any) => hasUsableWorldbookSkillMeta_ACU(e.comment) && !forcedEntrySet.has(e)).map((e: any) => e.bookName + '\u0000' + e.uid);
+          const entryIndexes = new Map(userEnabledEntries.map((entry, index) => [entry, index]));
           const workerRes: any = await runInWorkerIfNeeded('worldbookScan', {
-            allEntries: userEnabledEntries.map((e: any) => ({
-              uid: e.uid,
-              bookName: e.bookName,
-              content: e.content,
-              key: e.key,
-              keys: e.keys,
-              type: e.type,
-              comment: e.comment,
-              prevent_recursion: !!e.prevent_recursion,
-              exclude_recursion: !!e.exclude_recursion,
+            allEntries: userEnabledEntries.map(entry => ({
+              content: entry.content,
+              prevent_recursion: !!entry.prevent_recursion,
+              exclude_recursion: !!entry.exclude_recursion,
             })),
             baseScanText,
-            constantUids,
-            forcedKeys: forcedKeysArr,
-            skillKeys: skillKeysArr,
+            triggeredIndexes: [...triggeredEntries].map(entry => entryIndexes.get(entry)),
+            keywordEntries: keywordEntries.map(entry => ({
+              index: entryIndexes.get(entry),
+              keywords: getWorldbookEntryKeywords_ACU(entry),
+            })),
           }, { timeoutMs: 8000, threshold: true });
           if (workerRes && Array.isArray(workerRes.triggered)) {
-            const keyToEntry = new Map(userEnabledEntries.map((e: any) => [e.bookName + '\u0000' + e.uid, e]));
-            const workerTriggered = new Set(workerRes.triggered.map((k: string) => keyToEntry.get(k)).filter(Boolean));
+            const workerTriggered = new Set(workerRes.triggered.map((index: number) => userEnabledEntries[index]).filter(Boolean));
             let finalEntries = Array.from(workerTriggered);
             if (sortEntries) finalEntries = finalEntries.sort(sortEntries);
             logDebug_ACU(`${logPrefix} Worldbook via Worker, triggered ${finalEntries.length}/${userEnabledEntries.length}`);

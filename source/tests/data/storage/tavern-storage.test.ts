@@ -49,10 +49,12 @@ import {
   configIdbCache_ACU,
   configIdbDeletedKeys_ACU,
   initTavernSettingsBridge_ACU,
+  migrateKeyToTavernStorageIfNeeded_ACU,
   tavernExtensionSettingsRoot_ACU,
   tavernSaveSettingsFn_ACU,
   _resetTavernStorageState_ACU,
 } from '../../../src/data/storage/tavern-storage';
+import { legacyLocalStorage_ACU } from '../../../src/shared/env';
 
 // 只剩插件一种运行形态，设置根对象只经 SillyTavern.getContext() 取得。
 async function installTavernSettingsRoot(extensionSettings: any, saveSettingsDebounced?: () => unknown) {
@@ -107,6 +109,14 @@ describe('getTavernSettingsNamespace_ACU', () => {
 
 // ═══ getConfigStorage_ACU ═══
 describe('getConfigStorage_ACU', () => {
+  it.each([false, undefined])('宿主拒绝保存或无保存函数时保留旧配置', async writeResult => {
+    await installTavernSettingsRoot({}, writeResult === false ? () => false : undefined);
+    vi.mocked(legacyLocalStorage_ACU.getItem).mockReturnValueOnce('legacy settings');
+    mockStorage.getItem.mockReturnValueOnce(null);
+
+    expect(migrateKeyToTavernStorageIfNeeded_ACU('old_settings')).toBe(false);
+    expect(legacyLocalStorage_ACU.removeItem).not.toHaveBeenCalled();
+  });
   it('无酒馆设置根对象时回退到 localStorage', () => {
     mockStorage.getItem.mockReturnValue('local_value');
     const store = getConfigStorage_ACU();

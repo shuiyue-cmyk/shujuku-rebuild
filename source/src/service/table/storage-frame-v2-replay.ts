@@ -1,5 +1,5 @@
 import { getChatArray_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
-import { getCurrentIsolationKey_ACU, independentTableStates_ACU, settings_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, independentTableStates_ACU, settings_ACU } from '../runtime/state-manager';
 import type { TableDataObject_ACU, Sheet_ACU, Mate_ACU } from '../../shared/models/table-data';
 import { deepClone_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, stripSeedRowsFromTemplate_ACU } from '../../shared/utils';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
@@ -10,7 +10,7 @@ import { stripHtmlCommentMarkersOutsideSqlLiterals_ACU } from './sql-protocol-ma
 import type { TableCheckpointV2_ACU, TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TablePatchV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleEntryV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
-import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
+import { readIsolatedDataContainer_ACU, readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { ensureStableRowIdsForSeedRows_ACU, getCurrentChatTemplateScopeState_ACU, getEffectiveSeedRowsForSheet_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, getSortedSheetKeys_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../template/chat-scope';
 import { formatCanonicalRowIssues_ACU, isEmptyCanonicalRowId_ACU, normalizeCanonicalTableRows_ACU, restoreLegacyRowIdentity_ACU } from '../../shared/canonical-row-normalizer';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
@@ -24,7 +24,7 @@ import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './tab
 import { repairTableDataFromAudit_ACU } from './table-data-repair';
 import { cloneSpv79TransitionData_ACU, compareTransitionCutoffs_ACU, dedupeCompatTransitionRowIdentities_ACU, findLatestTransitionCheckpoint_ACU, isAfterSpv79TransitionCutoff_ACU, isEntryAfterSpv79TransitionCutoff_ACU, isFrameArtifactAfterSpv79TransitionCutoff_ACU } from './compat-transition-checkpoint';
 import { collectSheetIdentityCanonicals_ACU, mergeLegacySheetIdentities_ACU, type SheetIdentityRemap_ACU } from '../../shared/sheet-identity-merge';
-import { runTableWriteTransaction_ACU } from './table-write-transaction';
+import { runTableWriteTransaction_ACU, TableWriteChatSwitchedError_ACU } from './table-write-transaction';
 import { getUiSurface_ACU, showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { buildReplayOptionsFingerprint_ACU, computeReplayHeadRevisionDigest_ACU, validateV2ReplayEvidenceFresh_ACU } from './v2-replay-session';
 import { isAiFloor_ACU } from '../../shared/ai-floor';
@@ -3546,8 +3546,16 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
   }
 
   // 锁外计算 cutoff 与目标楼层：记下当时的聊天形状，锁内复核，变了就放弃固化。
+  const chatKey = String(currentChatFileIdentifier_ACU || '');
+  const first = chat[0];
+  const plannedTarget = chat[targetMessageIndex];
+  const isCurrent = () => getChatArray_ACU() === chat && chat[0] === first
+    && chat[targetMessageIndex] === plannedTarget && String(currentChatFileIdentifier_ACU || '') === chatKey
+    && getCurrentIsolationKey_ACU() === isolationKey;
+  if (!isCurrent()) return false;
   const chatShapeAtPlan = `${chat.length}|${computeReplayHeadRevisionDigest_ACU(chat, isolationKey)}`;
   const tolerant = await replayWithLegacyTolerances_ACU(chat, isolationKey);
+  if (!isCurrent()) return false;
   // 身份归并不是可自动固化的容忍项：mergeLegacySheetIdentities_ACU 按模板 key /
   // 稳定 key / 字典序选赢家，同 row_id 直接丢弃 loser 行，不做列身份转换。把这样的
   // 结果写成过渡根，等于让后续加载走严格快路径、写路径全部放行，用「读兼容」悄悄
@@ -3593,13 +3601,15 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
   await runTableWriteTransaction_ACU({
     source: 'system_cleanup',
     reason: 'createCompatTransitionCheckpointFromTolerantReplay',
+    chatKey,
     isolationKey,
     writeSet: [{ kind: 'all' }],
     maintenanceMode: 'exclusive',
+    guardChatSwitch: true,
     workingDataMode: 'none',
   }, async ctx => ctx.runCommit(async () => {
     // 等锁期间切了聊天、删/插了楼层或帧有新写入：cutoff.messageIndex 与目标楼层可能已错位，放弃固化。
-    if (getChatArray_ACU() !== chat
+    if (!isCurrent()
       || `${chat.length}|${computeReplayHeadRevisionDigest_ACU(chat, isolationKey)}` !== chatShapeAtPlan) {
       abandonedForChatChange = true;
       return;
@@ -3613,9 +3623,11 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
     const hadIdentity = Object.prototype.hasOwnProperty.call(target, 'TavernDB_ACU_Identity');
     const previousIdentity = target.TavernDB_ACU_Identity;
     try {
-      const isolatedData = previousIsolatedData && typeof previousIsolatedData === 'object' && !Array.isArray(previousIsolatedData)
-        ? deepClone_ACU(previousIsolatedData)
-        : {};
+      const parsed = readIsolatedDataContainer_ACU(target);
+      if (!parsed && typeof previousIsolatedData === 'string' && previousIsolatedData.trim()) {
+        throw new Error('兼容过渡根目标楼层的存档容器无法解析。');
+      }
+      const isolatedData: Record<string, any> = parsed ? deepClone_ACU(parsed) : {};
       const tagData = isolatedData[isolationKey] && typeof isolatedData[isolationKey] === 'object' && !Array.isArray(isolatedData[isolationKey])
         ? isolatedData[isolationKey]
         : {};
@@ -3642,7 +3654,10 @@ export async function createCompatTransitionCheckpointFromTolerantReplay_ACU(
       else delete target.TavernDB_ACU_Identity;
       throw error;
     }
-  }));
+  })).catch(error => {
+    if (!(error instanceof TableWriteChatSwitchedError_ACU)) throw error;
+    abandonedForChatChange = true;
+  });
   if (abandonedForChatChange) {
     logWarn_ACU('[V2 Compat Replay] 放弃固化兼容过渡根：计算期间聊天已变化（切换、删改楼层或有新写入），下次加载重试。数据仍按兼容读取结果可用。');
     return false;

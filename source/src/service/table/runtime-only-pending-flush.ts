@@ -26,7 +26,6 @@ import { runTableUpdateCommit_ACU } from './table-update-commit';
 import {
   clearRuntimeOnlyPendingSheetKeys_ACU,
   getRuntimeOnlyPendingMarkSeq_ACU,
-  markRuntimeOnlyPendingSheets_ACU,
   readRuntimeOnlyPendingSheets_ACU,
   registerRuntimeOnlyPendingFlusher_ACU,
   type RuntimeOnlyPendingFlushResult_ACU,
@@ -72,7 +71,7 @@ function serializeSheetContent_ACU(sheet: unknown): string {
 
 /**
  * 回放到目标楼层，找出运行时内容与聊天不一致的表。回放失败时保守地返回全部候选表：
- * 多写一条与既有状态相同的 sheet_replace 是幂等的，漏写才会丢数据。
+ * 回放不可用时由调用方按登记范围保存。
  */
 async function resolveDivergedSheetKeys_ACU(
   chat: any[],
@@ -81,7 +80,7 @@ async function resolveDivergedSheetKeys_ACU(
   runtimeData: TableDataObject_ACU,
   candidateSheetKeys: string[],
   includeReplaySheets = false,
-): Promise<string[]> {
+): Promise<string[] | null> {
   try {
     const replay = await loadTableStateFromFramesV2Detailed_ACU(chat, isolationKey, {
       maxMessageIndex: targetMessageIndex,
@@ -89,19 +88,22 @@ async function resolveDivergedSheetKeys_ACU(
       allowTemporaryTemplateBaseline: true,
     });
     const replayed = replay?.data as Record<string, unknown> | undefined;
-    if (!replayed) return candidateSheetKeys;
+    if (!replayed) return null;
     const comparedSheetKeys = includeReplaySheets
       ? [...new Set([
         ...candidateSheetKeys,
         ...Object.keys(replayed).filter(key => key.startsWith('sheet_')),
       ])]
       : candidateSheetKeys;
-    return comparedSheetKeys.filter(sheetKey => (
-      serializeSheetContent_ACU(replayed[sheetKey]) !== serializeSheetContent_ACU((runtimeData as Record<string, unknown>)[sheetKey])
-    ));
+    const live = runtimeData as Record<string, unknown>;
+    const serialize = includeReplaySheets ? JSON.stringify : serializeSheetContent_ACU;
+    if (includeReplaySheets && JSON.stringify(replayed.mate) !== JSON.stringify(live.mate)) {
+      return null;
+    }
+    return comparedSheetKeys.filter(sheetKey => serialize(replayed[sheetKey]) !== serialize(live[sheetKey]));
   } catch (error) {
     logWarn_ACU('[RuntimeOnlyFlush] 回放比对失败，按全部登记表落盘。', error);
-    return candidateSheetKeys;
+    return null;
   }
 }
 
@@ -113,6 +115,15 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
   const markSeqAtStart = getRuntimeOnlyPendingMarkSeq_ACU();
   const pending = readRuntimeOnlyPendingSheets_ACU(scope);
   if (!pending) return { flushed: false, sheetKeys: [] };
+  const chat = getChatArray_ACU();
+  const first = chat?.[0];
+  const isCurrent = () => {
+    const current = currentScope_ACU();
+    return current.chatKey === scope.chatKey && current.isolationKey === scope.isolationKey && getChatArray_ACU()?.[0] === first;
+  };
+  const switched: RuntimeOnlyPendingFlushResult_ACU = {
+    flushed: false, sheetKeys: [], error: 'runtime-only changes belong to a different chat',
+  };
 
   // T0 快路径预检（锁外）：全部一致时直接清登记返回，不进提交事务。
   let runtimeData: TableDataObject_ACU | null;
@@ -124,6 +135,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [], error: message };
   }
   if (!runtimeData) return { flushed: false, sheetKeys: [], error: 'runtime snapshot unavailable' };
+  if (!isCurrent()) return switched;
 
   const runtimeSheetKeys = Object.keys(runtimeData).filter(key => key.startsWith('sheet_'));
   const deletedSheetKeys = pending.deletedSheetKeys || [];
@@ -138,13 +150,12 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [] };
   }
 
-  const chat = getChatArray_ACU();
   const targetMessageIndex = getLatestTableAppendMessageIndexFromChat_ACU(chat, scope.isolationKey, settings_ACU);
   if (targetMessageIndex < 0) {
     return { flushed: false, sheetKeys: [], error: 'no AI message to persist runtime-only changes' };
   }
 
-  const divergedSheetKeys = await resolveDivergedSheetKeys_ACU(
+  const compared = await resolveDivergedSheetKeys_ACU(
     chat,
     scope.isolationKey,
     targetMessageIndex,
@@ -152,6 +163,8 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     candidateSheetKeys,
     pending.all,
   );
+  if (!isCurrent()) return switched;
+  const divergedSheetKeys = compared ?? candidateSheetKeys;
   // 比对期间又有新登记（可能正是 T0 候选表被再次写入）：不在锁外按旧快照清账，交给下面持锁重算
   if (divergedSheetKeys.length === 0 && !requiresFullSnapshot && getRuntimeOnlyPendingMarkSeq_ACU() === markSeqAtStart) {
     // T0 候选集与回放一致，无需落盘：按集合清除 T0 候选（回放比对窗口内并发写者新登记
@@ -161,23 +174,15 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     return { flushed: false, sheetKeys: [] };
   }
 
-  // 事务内重建（持锁后 fresh strict export）：T0 快照可能已过期——并发第二写者在
-  // 快照读取与抢锁之间提交时，旧快照会把它已提交的结果回滚掉。写入集、目标楼层与
-  // operations 一律以持锁后的最新运行时为准；T0 值仅作提交选项回退。writeSet 取全部
-  // 候选表（⊇ 持锁重算后的任何分歧集），保证重算新增的分歧表也在锁覆盖范围内。
+  // 等锁期间可能登记新表或删除整表，因此在锁内重读全部待落盘范围。
   let flushedSheetKeys: string[] | null = null;
   let flushedMessageIndex: number | null = null;
-  // 持锁内清账账目：apply 成功分支在持锁中按「本次实际落盘集」清除登记；若随后的
-  // persist 失败，失败路径据此补登记（等价于「失败完全不清」，见下方失败分支）。
-  let successClearedSheetKeys: string[] | null = null;
-  let successClearedAllFlag = false;
   const commitResult = await runTableUpdateCommit_ACU<null>({
     source: 'system',
     reason: `runtime_only_flush:${reason}`,
+    chatKey: scope.chatKey,
     isolationKey: scope.isolationKey,
-    writeSet: requiresFullSnapshot
-      ? [{ kind: 'all' as const }]
-      : candidateSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey })),
+    writeSet: [{ kind: 'all' }],
     // 运行时本身没有变化，只是把它写回聊天：不推进 runtime revision，
     // 否则会让并发填表已捕获的 baseRevision 误判为冲突。
     revisionWriteSet: [],
@@ -203,44 +208,43 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
     if (!freshData) {
       return { success: false as const, error: 'runtime snapshot unavailable', errorCategory: 'infrastructure' as const };
     }
+    if (!isCurrent()) return { success: false, error: switched.error, errorCategory: 'precondition' };
+    const freshPending = readRuntimeOnlyPendingSheets_ACU(scope);
+    if (!freshPending) return { success: false, error: NOTHING_TO_FLUSH_ERROR_ACU, errorCategory: 'precondition' };
     const freshSheetKeys = Object.keys(freshData).filter(key => key.startsWith('sheet_'));
-    const freshDeletedSheetKeys = pending.deletedSheetKeys || [];
-    const freshCandidates = pending.all
+    const freshDeletedSheetKeys = freshPending.deletedSheetKeys || [];
+    const freshCandidates = freshPending.all
       ? [...new Set([...freshSheetKeys, ...freshDeletedSheetKeys])]
-      : [...new Set([...pending.sheetKeys, ...freshDeletedSheetKeys])];
+      : [...new Set([...freshPending.sheetKeys, ...freshDeletedSheetKeys])];
     const freshChat = getChatArray_ACU();
     const freshTargetMessageIndex = getLatestTableAppendMessageIndexFromChat_ACU(freshChat, scope.isolationKey, settings_ACU);
     if (freshTargetMessageIndex < 0) {
       return { success: false as const, error: 'no AI message to persist runtime-only changes', errorCategory: 'precondition' as const };
     }
-    const freshRequiresFullSnapshot = pending.all || freshDeletedSheetKeys.length > 0
+    const freshRequiresFullSnapshot = freshPending.all || freshDeletedSheetKeys.length > 0
       || freshCandidates.some(sheetKey => !freshSheetKeys.includes(sheetKey));
-    if (freshCandidates.length === 0 && !freshRequiresFullSnapshot) {
-      // 登记表在持锁期间已从运行时消失：无可落盘内容，与 T0 同语义（按 T0 登记集合清空）。
-      // 清账在持锁中执行：mark 同样只在提交锁内发生，清账与并发 mark 互斥，不存在
-      // 「放锁到清除之间」的误清窗口。
-      clearRuntimeOnlyPendingSheetKeys_ACU(scope, pending.sheetKeys, { dropAllFlag: pending.all });
-      return { success: false as const, error: NOTHING_TO_FLUSH_ERROR_ACU, errorCategory: 'precondition' as const };
-    }
-    const freshDivergedSheetKeys = await resolveDivergedSheetKeys_ACU(
+    const freshCompared = await resolveDivergedSheetKeys_ACU(
       freshChat,
       scope.isolationKey,
       freshTargetMessageIndex,
       freshData,
       freshCandidates,
-      pending.all,
+      freshPending.all,
     );
-    if (freshDivergedSheetKeys.length === 0 && !freshRequiresFullSnapshot) {
-      // 并发写者已把内容物化进聊天：与回放一致，无需落盘。持锁内按重算后的候选集条件化清空；
-      // 锁等待期间并发登记的新表不在 T0 候选内，不受影响。
-      clearRuntimeOnlyPendingSheetKeys_ACU(scope, freshCandidates, { dropAllFlag: pending.all });
+    if (!isCurrent()) return { success: false, error: switched.error, errorCategory: 'precondition' };
+    const clearPersisted = () => clearRuntimeOnlyPendingSheetKeys_ACU(
+      scope, [...freshPending.sheetKeys, ...freshDeletedSheetKeys], { dropAllFlag: freshPending.all },
+    );
+    if (freshCompared?.length === 0) {
+      clearPersisted();
       return { success: false as const, error: NOTHING_TO_FLUSH_ERROR_ACU, errorCategory: 'precondition' as const };
     }
-    const hasMissingSheet = freshRequiresFullSnapshot && (
-      freshDivergedSheetKeys.length === 0
+    const freshDivergedSheetKeys = freshCompared ?? freshCandidates;
+    const needsFullSnapshot = freshRequiresFullSnapshot && (
+      freshPending.all || freshCompared === null
       || freshDivergedSheetKeys.some(sheetKey => !Object.prototype.hasOwnProperty.call(freshData, sheetKey))
     );
-    const freshOperations: TableMutationOperationV2_ACU[] = hasMissingSheet
+    const freshOperations: TableMutationOperationV2_ACU[] = needsFullSnapshot
       ? [{ kind: 'data_replace', data: cloneJson_ACU(freshData), reason: 'system' }]
       : freshDivergedSheetKeys.map(sheetKey => ({
         kind: 'sheet_replace',
@@ -250,11 +254,6 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
       }));
     flushedSheetKeys = freshDivergedSheetKeys;
     flushedMessageIndex = freshTargetMessageIndex;
-    // 成功清除在持锁中执行（apply 回调末尾，先于 persist）：只清除本次实际落盘的表集合。
-    // 放锁前后并发写者新登记的表都不在清除集内，登记保留到下一次落盘机会。
-    successClearedSheetKeys = freshDivergedSheetKeys;
-    successClearedAllFlag = pending.all;
-    clearRuntimeOnlyPendingSheetKeys_ACU(scope, freshDivergedSheetKeys, { dropAllFlag: pending.all });
     return {
       success: true as const,
       value: null,
@@ -263,6 +262,7 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
         targetMessageIndex: freshTargetMessageIndex,
         targetSheetKeys: freshDivergedSheetKeys,
         operations: freshOperations,
+        afterPersist: clearPersisted,
       },
     };
   });
@@ -272,12 +272,6 @@ export async function flushRuntimeOnlyPendingChanges_ACU(reason: string): Promis
       // 登记已在事务内（持锁中）按重算候选集条件化清空，这里不再重复清除。
       logDebug_ACU(`[RuntimeOnlyFlush] ${reason}: 持锁重算后运行时与聊天回放一致，无需落盘（${candidateSheetKeys.join('、')}）。`);
       return { flushed: false, sheetKeys: [] };
-    }
-    // persist 失败发生在 apply 持锁清除之后：失败路径必须等价于「完全不清」，
-    // 把本次清除过的表补登记回去。补登记是纯加法，不会吞掉并发写者新登记的表。
-    const successClearedKeysSnapshot: string[] | null = successClearedSheetKeys;
-    if (successClearedKeysSnapshot !== null && successClearedKeysSnapshot.length > 0) {
-      markRuntimeOnlyPendingSheets_ACU(scope, { all: successClearedAllFlag, sheetKeys: successClearedKeysSnapshot });
     }
     logWarn_ACU(`[RuntimeOnlyFlush] ${reason}: 运行时未落盘变更写回聊天失败，保留登记待下次重试：${commitResult.error || 'unknown error'}`);
     return { flushed: false, sheetKeys: divergedSheetKeys, error: commitResult.error };

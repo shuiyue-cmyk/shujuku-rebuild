@@ -1,6 +1,7 @@
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
 import type { SqlMutationResult } from '../../shared/table-storage-provider';
 import type { TableFillTargetGuard_ACU } from './table-fill-target-guard';
+import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU, isAutoUpdatingCard_ACU, _set_currentJsonTableData_ACU } from '../runtime/state-manager';
 import { ensureLegacyStorageMigratedBeforeWrite_ACU, persistTablesToChatMessage_ACU } from './table-service';
@@ -33,6 +34,7 @@ export interface TableUpdateCommitPersistOverride_ACU {
    * 若后续持久化失败，rollback 会在释放表锁前执行，避免表格与附属状态分叉。
    */
   beforePersist?: (tableData: TableDataObject_ACU) => Promise<{ rollback?: () => void | Promise<void> } | void> | { rollback?: () => void | Promise<void> } | void;
+  afterPersist?: () => void;
   targetMessageIndex?: number;
   targetSheetKeys?: string[] | null;
   updateGroupKeys?: string[] | null;
@@ -263,13 +265,12 @@ async function flushRuntimeOnlyPendingBeforeCommit_ACU(options: RunTableUpdateCo
 async function restoreRuntimeKeepingPendingWrites_ACU(
   options: RunTableUpdateCommitOptions_ACU,
   preApplySnapshot: TableDataObject_ACU | null,
+  isCurrent: () => boolean,
 ): Promise<boolean> {
   if (!preApplySnapshot) return false;
   const scope = resolveCommitScope_ACU(options);
   if (!hasRuntimeOnlyPendingSheets_ACU(scope)) return false;
-  if (String(currentChatFileIdentifier_ACU ?? '') !== scope.chatKey || String(getCurrentIsolationKey_ACU() ?? '') !== scope.isolationKey) {
-    return false;
-  }
+  if (!isCurrent()) return false;
   try {
     if (getCurrentStorageMode() === 'sqlite') {
       const envelope = createCanonicalSnapshotEnvelope_ACU({
@@ -284,6 +285,7 @@ async function restoreRuntimeKeepingPendingWrites_ACU(
       const hydrated = await hydrateStorageProviderFromSnapshot_ACU(envelope);
       if (!hydrated.ok) return false;
     }
+    if (!isCurrent()) return false;
     _set_currentJsonTableData_ACU(cloneTableData_ACU(preApplySnapshot));
     logWarn_ACU(`[TableUpdateCommit] ${options.reason}: 提交失败，已把运行时恢复到提交前（保留尚未写回聊天的脚本写入）。`);
     return true;
@@ -310,6 +312,7 @@ function commitScopeIsCurrent_ACU(options: RunTableUpdateCommitOptions_ACU): boo
 function assertExpectedCommitScope_ACU(
   options: RunTableUpdateCommitOptions_ACU,
   phase: string,
+  isCurrent: () => boolean,
   targetMessageIndex: number = options.targetMessageIndex,
 ): void {
   if (options.targetGuard && !options.targetGuard.isCurrent(targetMessageIndex)) {
@@ -318,7 +321,7 @@ function assertExpectedCommitScope_ACU(
       'precondition',
     );
   }
-  if (!commitScopeIsCurrent_ACU(options)) {
+  if (!isCurrent()) {
     throw new TableUpdateCommitError_ACU(
       `[TableUpdateCommit] ${options.reason}: ${phase} 检测到聊天或隔离标识已切换，已拒绝提交。请在当前聊天重新执行填表。`,
       'precondition',
@@ -333,11 +336,13 @@ export async function runTableUpdateCommit_ACU<T>(
   // 调用方没给聊天身份（外部 SQL / CRUD 等）时按提交开始那一刻的聊天钉住：后面每道 scope 复检
   // 都拿它比对，迁移、等锁等 await 期间切了聊天就拒绝，而不是把旧聊天算出的结果写进新聊天。
   options = { ...options, ...resolveCommitScope_ACU(options) };
+  const firstMessage = getChatArray_ACU()?.[0];
+  const isCurrent = () => commitScopeIsCurrent_ACU(options) && getChatArray_ACU()?.[0] === firstMessage;
   let requiresRuntimeReload = false;
   let preApplySnapshotForRollback: TableDataObject_ACU | null = null;
   try {
     assertNoActiveFillForExternalMutation_ACU(options);
-    assertExpectedCommitScope_ACU(options, '提交前');
+    assertExpectedCommitScope_ACU(options, '提交前', isCurrent);
     const commitMode = options.commitMode ?? 'persist_v2';
     if (commitMode === 'stage_only') {
       // stage-only：不进入聊天写入路径。跳过 bridge gate 与 legacy 迁移——迁移可能写聊天帧，
@@ -354,11 +359,12 @@ export async function runTableUpdateCommit_ACU<T>(
       }, async (transactionContext, workingData) => {
         let commitRevisionWriteSet = options.revisionWriteSet;
         return transactionContext.runCommit(async () => {
-          assertExpectedCommitScope_ACU(options, 'stage 应用前');
+          assertExpectedCommitScope_ACU(options, 'stage 应用前', isCurrent);
           const applied = await apply({ transactionContext, workingData });
           if (!applied.success || !applied.tableData) {
             throw new TableUpdateCommitError_ACU(applied.error || `${options.reason}: stage apply failed`, applied.errorCategory || 'infrastructure');
           }
+          assertExpectedCommitScope_ACU(options, 'stage 应用后', isCurrent);
           commitRevisionWriteSet = applied.persist?.revisionWriteSet ?? options.revisionWriteSet;
           _set_currentJsonTableData_ACU(cloneTableData_ACU(applied.tableData));
           return {
@@ -387,6 +393,7 @@ export async function runTableUpdateCommit_ACU<T>(
         };
       }
     }
+    assertExpectedCommitScope_ACU(options, '迁移前', isCurrent);
     const migration = await ensureLegacyStorageMigratedBeforeWrite_ACU(options.reason);
     if (!migration.success) {
       return {
@@ -395,12 +402,13 @@ export async function runTableUpdateCommit_ACU<T>(
         errorCategory: 'infrastructure',
       };
     }
+    assertExpectedCommitScope_ACU(options, '迁移后', isCurrent);
     if (migration.migrated) {
       await reloadStorageProvider();
     }
-    assertExpectedCommitScope_ACU(options, '迁移后');
+    assertExpectedCommitScope_ACU(options, '迁移重载后', isCurrent);
     await flushRuntimeOnlyPendingBeforeCommit_ACU(options);
-    assertExpectedCommitScope_ACU(options, '未落盘变更写回后');
+    assertExpectedCommitScope_ACU(options, '未落盘变更写回后', isCurrent);
 
     return await runTableWriteTransaction_ACU({
       source: options.source,
@@ -416,7 +424,7 @@ export async function runTableUpdateCommit_ACU<T>(
       return transactionContext.runCommit(async () => {
         let rollbackBeforePersist: (() => void | Promise<void>) | undefined;
         try {
-          assertExpectedCommitScope_ACU(options, '应用前');
+          assertExpectedCommitScope_ACU(options, '应用前', isCurrent);
           const preApplyData = workingData
             ? cloneTableData_ACU(workingData)
             : options.initialData
@@ -440,6 +448,8 @@ export async function runTableUpdateCommit_ACU<T>(
           const targetSheetKeys = persistOptions.targetSheetKeys !== undefined ? persistOptions.targetSheetKeys : options.targetSheetKeys;
           const operations = persistOptions.operations ?? options.operations;
           commitRevisionWriteSet = revisionWriteSet;
+          const persistTargetIndex = persistOptions.targetMessageIndex ?? options.targetMessageIndex;
+          assertExpectedCommitScope_ACU(options, '应用后', isCurrent, persistTargetIndex);
           const staged = persistOptions.beforePersist
             ? await persistOptions.beforePersist(applied.tableData)
             : undefined;
@@ -447,8 +457,7 @@ export async function runTableUpdateCommit_ACU<T>(
             rollbackBeforePersist = staged.rollback;
           }
           if (!options.skipChatSave) {
-            const persistTargetIndex = persistOptions.targetMessageIndex ?? options.targetMessageIndex;
-            assertExpectedCommitScope_ACU(options, '持久化前', persistTargetIndex);
+            assertExpectedCommitScope_ACU(options, '持久化前', isCurrent, persistTargetIndex);
             assertPersistableRowIdentities_ACU(applied.tableData, options.reason, targetSheetKeys);
             const saveResult = await persistTablesToChatMessage_ACU({
               targetMessageIndex: persistTargetIndex,
@@ -481,7 +490,9 @@ export async function runTableUpdateCommit_ACU<T>(
                 classifyPersistRejection_ACU(saveResult.error),
               );
             }
-            if (!commitScopeIsCurrent_ACU(options)) {
+            rollbackBeforePersist = undefined;
+            persistOptions.afterPersist?.();
+            if (!isCurrent()) {
               // 结果已落进原聊天；存盘等待期间切了聊天，运行时已归新聊天：不写回、不报成功，
               // 免得上层拿这份旧表刷新新聊天的运行时和世界书。回到原聊天会按文件重建。
               const message = `[TableUpdateCommit] ${options.reason}: 已写进原聊天，但存盘期间切换了聊天，没有带进当前聊天的表格。`;
@@ -489,6 +500,7 @@ export async function runTableUpdateCommit_ACU<T>(
               return { success: false, error: message, errorCategory: 'precondition' as const };
             }
           } else {
+            assertExpectedCommitScope_ACU(options, '运行时发布前', isCurrent, persistTargetIndex);
             markRuntimeOnlyPendingAfterSkipChatSave_ACU(options, revisionWriteSet, applied.tableData, preApplyData);
           }
 
@@ -513,7 +525,9 @@ export async function runTableUpdateCommit_ACU<T>(
       }, () => commitRevisionWriteSet);
     });
   } catch (error: any) {
-    if (requiresRuntimeReload && !(await restoreRuntimeKeepingPendingWrites_ACU(options, preApplySnapshotForRollback))) {
+    if (requiresRuntimeReload && isCurrent()
+        && !(await restoreRuntimeKeepingPendingWrites_ACU(options, preApplySnapshotForRollback, isCurrent))
+        && isCurrent()) {
       try {
         await reloadStorageProvider();
       } catch (reloadError) {
@@ -549,8 +563,13 @@ export interface RunSqliteRuntimeMutationCommitOptions_ACU<T> extends RunTableUp
 export async function runSqliteRuntimeMutationCommit_ACU<T>(
   options: RunSqliteRuntimeMutationCommitOptions_ACU<T>,
 ): Promise<RunTableUpdateCommitResult_ACU<T>> {
+  const scope = resolveCommitScope_ACU(options);
+  const first = getChatArray_ACU()?.[0];
   return runTableUpdateCommit_ACU(options, async ({ workingData }) => {
     const provider = await ensureStorageProviderReady_ACU();
+    if (!commitScopeIsCurrent_ACU({ ...options, ...scope }) || getChatArray_ACU()?.[0] !== first) {
+      return { success: false, error: '聊天或隔离标识已切换，已拒绝执行 SQL。', errorCategory: 'precondition' };
+    }
     const runtimeData = (workingData || currentJsonTableData_ACU) as TableDataObject_ACU | null;
     const runtimeSql = runtimeData
       ? rebindSqlMutationIdentifiers_ACU([options.sql], runtimeData)[0]

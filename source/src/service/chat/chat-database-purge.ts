@@ -179,10 +179,13 @@ async function restoreAndPersistRollback_ACU(
     messageSnapshots: MessageFieldSnapshot_ACU[],
     scopeSnapshot: FirstMessageScopeSnapshot_ACU,
     metadataSnapshot: Parameters<typeof restoreChatMetadataFields_ACU>[0],
+    isCurrent: () => boolean,
 ): Promise<string | null> {
     restoreMessages_ACU(messageSnapshots);
     restoreFirstMessageScope_ACU(scopeSnapshot);
-    restoreChatMetadataFields_ACU(metadataSnapshot);
+    const sameChat = isCurrent();
+    restoreChatMetadataFields_ACU(metadataSnapshot, sameChat);
+    if (!sameChat) return '聊天已切换，无法保存原聊天的恢复状态';
     try {
         await saveChatToHostStrict_ACU();
         return null;
@@ -201,6 +204,7 @@ async function restoreAndPersistRollback_ACU(
  */
 async function cleanupVectorManifestsFromSnapshots_ACU(
     snapshots: MessageFieldSnapshot_ACU[],
+    chatKeyBefore: string,
 ): Promise<string[]> {
     const warnings: string[] = [];
     const seen = new Set<string>();
@@ -241,8 +245,8 @@ async function cleanupVectorManifestsFromSnapshots_ACU(
                 }
                 const mirror = tagData.storageFrame?.summaryVectorIndexFrame;
                 const mirrorSourceTableKey = typeof mirror?.sourceTableKey === 'string' ? mirror.sourceTableKey.trim() : '';
-                if (mirrorSourceTableKey) {
-                    const chatKey = String(getActiveChatStorageIdentity_ACU(getChatArray_ACU()) || '').trim();
+                if (mirrorSourceTableKey && chatKeyBefore) {
+                    const chatKey = chatKeyBefore;
                     const isolationKey = normalizeSummaryVectorIsolationKey_ACU(tagKey);
                     const hintKey = `${chatKey}\n${isolationKey}\n${mirrorSourceTableKey}`;
                     if (!scopeHints.has(hintKey)) {
@@ -386,11 +390,13 @@ function isImportProtectedComment_ACU(comment: unknown, importPrefix: string): b
  *   从模板初始化 header-only 结构到内存（不写聊天记录，pristine 保持）。
  * - 失败降级为警告，不推翻已成功的 purge。
  */
-async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<string[]> {
+async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(isCurrent: () => boolean): Promise<string[]> {
     try {
         const loadResult = await loadOrCreateJsonTableFromChatHistory_ACU();
+        if (!isCurrent()) return [];
         if (isSqliteMode()) {
             await reloadStorageProvider();
+            if (!isCurrent()) return [];
         }
         if (!loadResult.loaded) {
             return [`硬清空已完成，但回落全局模板空结构失败：${loadResult.error || '模板初始化未完成'}。`];
@@ -407,9 +413,13 @@ async function rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(): Promise<st
 }
 
 export async function purgeCurrentChatDatabaseState_ACU(): Promise<ChatDatabasePurgeResult_ACU> {
-    const result = await purgeCurrentChatDatabaseStateCore_ACU();
-    if (!result.saved) return result;
-    const rebuildWarnings = await rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU();
+    const chat = getChatArray_ACU();
+    const identityBefore = captureChatIdentity_ACU();
+    const firstBefore = chat?.[0];
+    const isCurrent = () => getChatArray_ACU() === chat && chat?.[0] === firstBefore && captureChatIdentity_ACU() === identityBefore;
+    const result = await purgeCurrentChatDatabaseStateCore_ACU(chat, identityBefore, isCurrent);
+    if (!result.saved || !isCurrent()) return result;
+    const rebuildWarnings = await rebuildEmptyRuntimeFromGlobalTemplateAfterPurge_ACU(isCurrent);
     if (rebuildWarnings.length === 0) return result;
     return {
         ...result,
@@ -417,14 +427,11 @@ export async function purgeCurrentChatDatabaseState_ACU(): Promise<ChatDatabaseP
     };
 }
 
-async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurgeResult_ACU> {
+async function purgeCurrentChatDatabaseStateCore_ACU(chat: any[], identityBefore: string, isCurrent: () => boolean): Promise<ChatDatabasePurgeResult_ACU> {
     const emptyResult: ChatDatabasePurgeResult_ACU = { saved: false, clearedMessageCount: 0, removedMetadata: [], error: '当前聊天记录为空。' };
-    const chat = getChatArray_ACU();
     if (!Array.isArray(chat) || chat.length === 0) {
         return emptyResult;
     }
-
-    const identityBefore = captureChatIdentity_ACU();
 
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
@@ -434,6 +441,7 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
         maintenanceMode: 'exclusive',
     }, async (): Promise<ChatDatabasePurgeResult_ACU> => {
         const liveChat = getChatArray_ACU();
+        if (!isCurrent()) return { ...emptyResult, error: '硬清空期间聊天已切换，已中止。' };
         if (!Array.isArray(liveChat) || liveChat.length === 0) {
             return { ...emptyResult, error: '硬清空期间聊天记录变为空，已中止。' };
         }
@@ -476,10 +484,10 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
 
         // ── 身份复核（事务内自证归属） ──
         const identityAfter = captureChatIdentity_ACU();
-        if (identityBefore !== identityAfter) {
+        if (!isCurrent()) {
             restoreMessages_ACU(messageSnapshots);
             restoreFirstMessageScope_ACU(scopeSnapshot);
-            restoreChatMetadataFields_ACU(metadataSnapshot);
+            restoreChatMetadataFields_ACU(metadataSnapshot, false);
             return { ...emptyResult, error: describeChatIdentityChange_ACU(identityBefore, identityAfter) };
         }
 
@@ -504,7 +512,7 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
         try {
             await saveChatToHostStrict_ACU();
         } catch (error: any) {
-            const rollbackError = await restoreAndPersistRollback_ACU(messageSnapshots, scopeSnapshot, metadataSnapshot);
+            const rollbackError = await restoreAndPersistRollback_ACU(messageSnapshots, scopeSnapshot, metadataSnapshot, isCurrent);
             const saveError = error?.message || String(error || '未知错误');
             return {
                 ...emptyResult,
@@ -512,6 +520,11 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
                     ? `硬清空严格保存失败（${saveError}）；内存已回滚，但回滚严格保存也失败（${rollbackError}）。`
                     : `硬清空严格保存失败，已回滚并严格保存恢复状态：${saveError}`,
             };
+        }
+
+        if (!isCurrent()) {
+            const cleanupWarnings = await cleanupVectorManifestsFromSnapshots_ACU(messageSnapshots, identityBefore);
+            return { saved: true, clearedMessageCount, removedMetadata, cleanupWarnings };
         }
 
         // ── 保存后复核（post-condition） ──
@@ -540,8 +553,8 @@ async function purgeCurrentChatDatabaseStateCore_ACU(): Promise<ChatDatabasePurg
 
         // ── 派生资源清理（保存成功后；失败仅警告） ──
         const cleanupWarnings: string[] = [];
-        cleanupWarnings.push(...await cleanupVectorManifestsFromSnapshots_ACU(messageSnapshots));
-        cleanupWarnings.push(...await cleanupDatabaseGeneratedWorldbookEntries_ACU());
+        cleanupWarnings.push(...await cleanupVectorManifestsFromSnapshots_ACU(messageSnapshots, identityBefore));
+        if (isCurrent()) cleanupWarnings.push(...await cleanupDatabaseGeneratedWorldbookEntries_ACU());
 
         logDebug_ACU(`[硬清空] 已完成当前聊天数据库状态硬清空：清空 ${clearedMessageCount} 条消息，移除 ${removedMetadata.join(', ') || '无'}。`);
         return {

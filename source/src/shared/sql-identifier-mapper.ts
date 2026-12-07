@@ -80,6 +80,16 @@ export function toSqlIdentifierBase_ACU(displayName: unknown, index = 0): string
   return normalized || `col_${index + 1}`;
 }
 
+export function quoteSqlIdentifier_ACU(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+export function formatSqlIdentifier_ACU(name: string): string {
+  return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name) && !SQLITE_RESERVED_IDENTIFIERS_ACU.has(name.toLowerCase())
+    ? name
+    : quoteSqlIdentifier_ACU(name);
+}
+
 function reserveRowId_ACU(usedSqlNames: Set<string>, index: number): string {
   if (index === 0 && !usedSqlNames.has('row_id')) {
     usedSqlNames.add('row_id');

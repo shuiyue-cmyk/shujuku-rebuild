@@ -13,6 +13,7 @@ import type { Sheet_ACU } from '../../shared/models/table-data';
 import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { deleteTableLocksForSheet_ACU, setSpecialIndexLockEnabled_ACU } from '../runtime/helpers-table-lock';
 import { applyChatTemplateSnapshotWithReconciliation_ACU } from '../template/template-preset-service';
+import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import {
   getCurrentChatTemplateScopeState_ACU,
   getGlobalTemplateSnapshotForCurrentProfile_ACU,
@@ -101,6 +102,13 @@ function getCurrentEffectiveTemplateText_ACU(): string | null {
  * 提交失败的回滚还原模板、却保留 flightMode 状态，产生开关与模板不一致的脏态。
  */
 async function persistFlightModeState_ACU(next: FlightModeState_ACU, anchor: FlightModeChatAnchor_ACU): Promise<void> {
+  await runTableWriteTransaction_ACU({
+    source: 'system', reason: 'persistFlightModeState', chatKey: anchor.chatKey, isolationKey: anchor.isolationKey,
+    writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive', revisionImpact: 'derived_metadata', workingDataMode: 'none',
+  }, ctx => ctx.runCommit(() => persistFlightModeStateLocked_ACU(next, anchor)));
+}
+
+async function persistFlightModeStateLocked_ACU(next: FlightModeState_ACU, anchor: FlightModeChatAnchor_ACU): Promise<void> {
   if (!isSameFlightModeChat_ACU(anchor)) throw new Error(FLIGHT_MODE_CHAT_SWITCHED_ERROR_ACU);
   const { chat, isolationKey } = anchor;
   const originalContainer = getChatScopedConfigContainer_ACU(chat);

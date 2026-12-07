@@ -41,9 +41,13 @@ import {
   setChatSheetGuideDataForIsolationKey_ACU,
 } from './chat-scope';
 import {
+  CHAT_SCOPED_CONFIG_FIELD_ACU,
+  CHAT_SHEET_GUIDE_FIELD_ACU,
   CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU,
   getChatSheetGuideContainer_ACU,
   getChatScopedConfigContainer_ACU,
+  restoreChatMetadataFields_ACU,
+  snapshotChatMetadataFields_ACU,
   setChatSheetGuideContainer_ACU,
   setChatScopedConfigContainer_ACU
 } from '../../data/storage/chat-history';
@@ -74,6 +78,7 @@ export interface SeedMigrationPlan_ACU {
   committed?: boolean;
   /** commit 时校验作用域与帧是否变化的 chat 引用 */
   chat: any[];
+  firstMessage: unknown;
 }
 
 export type PrepareSeedMigrationResult_ACU =
@@ -111,7 +116,24 @@ function getErrorMessage_ACU(error: unknown): string {
 }
 
 function currentScopeMatches_ACU(plan: SeedMigrationPlan_ACU): boolean {
-  return plan.chat === getChatArray_ACU();
+  return plan.chat === getChatArray_ACU() && plan.chat[0] === plan.firstMessage
+    && (String(currentChatFileIdentifier_ACU ?? '').trim() || 'current-chat') === plan.chatKey
+    && getCurrentIsolationKey_ACU() === plan.isolationKey;
+}
+
+function captureSeedMigrationRollback_ACU(plan: SeedMigrationPlan_ACU): () => void {
+  const fields = [CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU];
+  const metadata = snapshotChatMetadataFields_ACU(fields);
+  const first = plan.chat[0];
+  const descriptors = fields.map(field => Object.getOwnPropertyDescriptor(first, field));
+  return () => {
+    fields.forEach((field, index) => {
+      const descriptor = descriptors[index];
+      if (descriptor) Object.defineProperty(first, field, descriptor);
+      else delete first[field];
+    });
+    restoreChatMetadataFields_ACU(metadata, currentScopeMatches_ACU(plan));
+  };
 }
 
 /** 从 guide sheet 提取 seedRows（含下划线旧字段兼容） */
@@ -291,6 +313,7 @@ export function prepareSeedMigration_ACU(
       scopedConfigContainer: clone_ACU(getChatScopedConfigContainer_ACU(chat)),
     },
     chat,
+    firstMessage: chat[0],
   };
   seedMigrationPlans_ACU.set(plan.planId, plan);
   return { status: 'plan_ready', plan };
@@ -324,9 +347,11 @@ export async function commitSeedMigration_ACU(
   const commitResult = await runTableWriteTransaction_ACU<SeedMigrationCommitResult_ACU>({
     source: 'system',
     reason: 'seed_pollution_cleanup',
+    chatKey: plan.chatKey,
     isolationKey: plan.isolationKey,
     writeSet: [{ kind: 'all' }],
     maintenanceMode: 'exclusive',
+    guardChatSwitch: true,
   }, async (ctx) => {
     try {
       return await ctx.runCommit(async () => {
@@ -364,8 +389,7 @@ export async function commitSeedMigration_ACU(
           appliedActions.push(action);
         }
 
-        const beforeGuideContainer = clone_ACU(getChatSheetGuideContainer_ACU(plan.chat));
-        const beforeScopedContainer = clone_ACU(getChatScopedConfigContainer_ACU(plan.chat));
+        const rollback = captureSeedMigrationRollback_ACU(plan);
         // 不强制 chat_override：guide 写入器会按聊天现有作用域（chat_override/preset_link）自行同步，
         // 跟随全局的聊天保持跟随全局。
         const saved = setChatSheetGuideDataForIsolationKey_ACU(plan.isolationKey, nextGuide, {
@@ -374,13 +398,13 @@ export async function commitSeedMigration_ACU(
           source: 'migration',
         });
         if (!saved) {
+          rollback();
           return failure('guide 写入被拒绝（normalize 失败或空数据），已回滚内存。');
         }
         try {
           await saveChatToHostStrict_ACU();
         } catch (error) {
-          setChatSheetGuideContainer_ACU(plan.chat, beforeGuideContainer);
-          setChatScopedConfigContainer_ACU(plan.chat, beforeScopedContainer);
+          rollback();
           return failure(`宿主保存失败，已恢复内存聊天：${getErrorMessage_ACU(error)}`);
         }
 
@@ -391,8 +415,9 @@ export async function commitSeedMigration_ACU(
     } catch (error) {
       return failure(getErrorMessage_ACU(error));
     }
-  });
+  }).catch(error => failure(getErrorMessage_ACU(error)));
   if (commitResult.status !== 'committed') return commitResult;
+  if (!currentScopeMatches_ACU(plan)) return commitResult;
 
   const expectedStorageMode = getCurrentStorageMode();
   try {
@@ -429,24 +454,32 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
     return { status: 'commit_failed_rolled_back', planId, error: '该迁移计划尚未提交，无需回滚，计划已作废。' };
   }
 
-  const beforeGuideContainer = clone_ACU(getChatSheetGuideContainer_ACU(plan.chat));
-  const beforeScopedContainer = clone_ACU(getChatScopedConfigContainer_ACU(plan.chat));
-  try {
-    setChatSheetGuideContainer_ACU(plan.chat, clone_ACU(plan.backup.guideContainer));
-    setChatScopedConfigContainer_ACU(plan.chat, clone_ACU(plan.backup.scopedConfigContainer));
-    await saveChatToHostStrict_ACU();
-    seedMigrationPlans_ACU.delete(planId);
-  } catch (error) {
-    setChatSheetGuideContainer_ACU(plan.chat, beforeGuideContainer);
-    setChatScopedConfigContainer_ACU(plan.chat, beforeScopedContainer);
-    return { status: 'commit_failed_rolled_back', planId, error: `回滚保存失败，已恢复内存：${getErrorMessage_ACU(error)}` };
-  }
+  const result = await runTableWriteTransaction_ACU<SeedMigrationCommitResult_ACU>({
+    source: 'system', reason: 'rollback_seed_pollution_cleanup', chatKey: plan.chatKey, isolationKey: plan.isolationKey,
+    writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive', guardChatSwitch: true,
+  }, ctx => ctx.runCommit(async () => {
+    if (!currentScopeMatches_ACU(plan) || seedMigrationPlans_ACU.get(planId) !== plan) {
+      return { status: 'commit_failed_rolled_back', planId, error: '迁移计划已变化，无法回滚。' };
+    }
+    const rollback = captureSeedMigrationRollback_ACU(plan);
+    try {
+      setChatSheetGuideContainer_ACU(plan.chat, clone_ACU(plan.backup.guideContainer));
+      setChatScopedConfigContainer_ACU(plan.chat, clone_ACU(plan.backup.scopedConfigContainer));
+      await saveChatToHostStrict_ACU();
+      seedMigrationPlans_ACU.delete(planId);
+      return { status: 'committed', planId, error: 'rollback_applied' };
+    } catch (error) {
+      rollback();
+      return { status: 'commit_failed_rolled_back', planId, error: `回滚保存失败，已恢复内存：${getErrorMessage_ACU(error)}` };
+    }
+  })).catch((error): SeedMigrationCommitResult_ACU => ({ status: 'commit_failed_rolled_back', planId, error: getErrorMessage_ACU(error) }));
+  if (result.status !== 'committed' || !currentScopeMatches_ACU(plan)) return result;
 
   try {
     if (getCurrentStorageMode() === 'sqlite') {
       await reloadStorageProvider();
     }
-    return { status: 'committed', planId, error: 'rollback_applied' };
+    return result;
   } catch (error) {
     return { status: 'committed_postcondition_failed', planId, error: `回滚后 reload 失败：${getErrorMessage_ACU(error)}` };
   }

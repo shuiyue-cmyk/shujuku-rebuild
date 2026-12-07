@@ -78,6 +78,21 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
     mocks.setCurrentData.mockReset();
   });
 
+  it.each([{ commitMode: 'stage_only' as const }, { skipChatSave: true }])(
+    '应用期间切换聊天时拒绝向运行时发布旧数据（%o）', async mode => {
+      mocks.migration.mockResolvedValue({ success: true });
+      mocks.transaction.mockImplementation(async (_options, task) => task({ runCommit: async (commit: any) => commit() }, null));
+
+      const result = await runTableUpdateCommit_ACU({ ...options('scope-changed'), ...mode }, async () => {
+        mocks.currentChatKey = 'chat-b';
+        return { success: true, tableData: { mate: { type: 'acu', version: 1 } } as any };
+      });
+
+      expect(result).toMatchObject({ success: false, errorCategory: 'precondition' });
+      expect(mocks.setCurrentData).not.toHaveBeenCalled();
+      expect(mocks.persist).not.toHaveBeenCalled();
+    },
+  );
   it('mixed/legacy 迁移失败时不执行 apply、事务或持久化', async () => {
     const apply = vi.fn();
 
@@ -202,7 +217,7 @@ describe('runTableUpdateCommit_ACU migration gate', () => {
       return { success: true, tableData: { mate: { type: 'acu', version: 1 } } as any };
     });
 
-    expect(result).toMatchObject({ success: false, errorCategory: 'precondition', error: expect.stringContaining('持久化前') });
+    expect(result).toMatchObject({ success: false, errorCategory: 'precondition', error: expect.stringContaining('目标楼层已换成另一条回复') });
     expect(mocks.persist).not.toHaveBeenCalled();
   });
 

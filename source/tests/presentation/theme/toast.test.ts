@@ -48,9 +48,9 @@ describe('sanitizeToastHtml_ACU', () => {
   });
 
   it('裸 <tr>（无 tbody）解析层自动补 tbody：与直写 innerHTML 的最终 DOM 一致', () => {
-    const out = sanitizeToastHtml_ACU('<table style="x"><tr><td style="y">6</td></tr></table>');
+    const out = sanitizeToastHtml_ACU('<table style="border-collapse:collapse"><tr><td>6</td></tr></table>');
     // 渲染语义不变：tr 必在 tbody 内（HTML 解析器行为，直写 innerHTML 同样如此）
-    expect(out).toBe('<table style="x"><tbody><tr><td style="y">6</td></tr></tbody></table>');
+    expect(out).toBe('<table style="border-collapse:collapse"><tbody><tr><td>6</td></tr></tbody></table>');
   });
 
   it('既有富文本用例（div/br/small/button + style/id）原样通过', () => {
@@ -153,6 +153,17 @@ describe('showToastr_ACU — repair 路径净化', () => {
     showToastr_ACU('success', message, { escapeHtml: false });
     capturedOptions.onShown();
     expect(messageEl.innerHTML).toBe(message);
+  });
+
+  it('交给宿主之前已过滤不安全的富文本属性，并保留停止按钮', () => {
+    const render = vi.fn();
+    _set_toastr_API_ACU({ warning: render } as any);
+
+    showToastr_ACU('warning',
+      '<div id="external" style="position:fixed;color:red">任务正在进行<button id="acu-stop-test" type="button">停止</button></div>',
+      { escapeHtml: false });
+
+    expect(render.mock.calls[0]?.[0]).toBe('<div style="color:red">任务正在进行<button id="acu-stop-test" type="button">停止</button></div>');
   });
 });
 

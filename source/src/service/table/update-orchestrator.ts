@@ -546,6 +546,7 @@ export interface UnifiedApplyAttempt_ACU {
 }
 
 interface FillExecutionScope_ACU {
+    isCurrent: () => boolean;
     chatKey: string;
     isolationKey: string;
     promptMessages: any[];
@@ -613,6 +614,9 @@ async function captureFillExecutionScope_ACU(
     const chatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
     const isolationKey = getCurrentIsolationKey_ACU();
     const liveChat = getChatArray_ACU() || [];
+    const firstMessage = liveChat[0];
+    const isCurrent = () => String(currentChatFileIdentifier_ACU || 'current-chat') === chatKey
+        && getCurrentIsolationKey_ACU() === isolationKey && getChatArray_ACU()?.[0] === firstMessage;
     // 提示词和写回目标须在同一次读取中冻结。等待期间滑动回复后，重新取目标会把旧输入的结果写到新楼。
     const promptMessages = capturePromptMessageSnapshot_ACU(liveChat);
     // 与 promptMessages 同一时刻（下面的 await 之前）冻结：否则等待期间滑动，基线会变成新回复
@@ -642,7 +646,7 @@ async function captureFillExecutionScope_ACU(
     const templateScope = sqlApplyScope
         ? buildTemplateScopeFromData_ACU(sqlApplyScope.templateData)
         : resolveTemplateScope_ACU(isolationKey);
-    const result = { chatKey, isolationKey, promptMessages, targetGuard, templateScope, sqlApplyScope };
+    const result = { chatKey, isolationKey, isCurrent, promptMessages, targetGuard, templateScope, sqlApplyScope };
     performanceSpan.end({ messageCount: liveChat.length });
     return result;
 }
@@ -2190,7 +2194,15 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             commitMode: options.commitMode,
             skipChatSave: options.isImportMode,
         }, async () => {
+            const liveChatKey = currentChatFileIdentifier_ACU;
+            const liveFirstMessage = getChatArray_ACU()?.[0];
+            const liveBeforeSql = currentJsonTableData_ACU;
+            const scopeStillCurrent = () => currentChatFileIdentifier_ACU === liveChatKey
+                && getCurrentIsolationKey_ACU() === capturedIsolationKey && getChatArray_ACU()?.[0] === liveFirstMessage;
             const provider = await ensureStorageProviderReady_ACU();
+            if (!scopeStillCurrent()) {
+                return { success: false, error: FILL_RUN_CHAT_CHANGED_ERROR_ACU, errorCategory: 'precondition' as const };
+            }
             if (typeof provider.applyEditsWithSystemRowIds !== 'function') {
                 return {
                     success: false,
@@ -2203,6 +2215,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 parseResult = provider.applyEditsWithSystemRowIds(sqlTexts, options.updateMode, capturedSqlApplyScope);
                 sqlTexts.splice(0, sqlTexts.length, ...parseResult.materializedSqlTexts);
             } catch (error: any) {
+                if (scopeStillCurrent() && currentJsonTableData_ACU !== liveBeforeSql) _set_currentJsonTableData_ACU(liveBeforeSql);
                 const rawErrorMessage = error?.message || String(error);
                 const isInfrastructureError = error instanceof SqlRuntimeSnapshotError_ACU
                     || error instanceof SqlRuntimeSchemaInvalidError_ACU
@@ -2317,7 +2330,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         });
 
         if (!commitResult.success || !commitResult.value) {
-            _set_currentJsonTableData_ACU(JSON.parse(JSON.stringify(baseSnapshot || {})) as any);
             return {
                 success: false,
                 modifiedKeys: [],
@@ -2860,6 +2872,11 @@ async function processGroupedRuntimeChunkCore_ACU(
                     // 其余 bucket 的 SQL 直接写 live runtime，基底以 live runtime 为准。
                     liveRuntimeAuthoritative: options.commitMode !== 'stage_only',
                 }, replayEvidence);
+            if (!executionScope.isCurrent()) {
+                bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
+                firstError = firstError || FILL_RUN_CHAT_CHANGED_ERROR_ACU;
+                break;
+            }
             if (!baseResult.data) {
                 bucket.plannedJobs.forEach(job => failedGroups.add(job.group.key));
                 firstError = firstError || baseResult.error || '无法构建合并基底，操作已终止。';
@@ -4078,8 +4095,14 @@ export async function processUpdatesBatch_ACU(
 
     const { targetSheetKeys, batchSize: specificBatchSize, requestOptions } = options;
     const schedulingIdentitySnapshot = cloneTableDataSnapshot_ACU(currentJsonTableData_ACU);
+    const initialChatKey = currentChatFileIdentifier_ACU;
+    const initialIsolationKey = getCurrentIsolationKey_ACU();
+    const initialFirstMessage = getChatArray_ACU()?.[0];
+    const isCurrent = () => currentChatFileIdentifier_ACU === initialChatKey
+        && getCurrentIsolationKey_ACU() === initialIsolationKey && getChatArray_ACU()?.[0] === initialFirstMessage;
 
     const migration = await ensureLegacyStorageMigratedBeforeWrite_ACU('processUpdatesBatch');
+    if (!isCurrent()) return { success: false, error: FILL_RUN_CHAT_CHANGED_ERROR_ACU };
     if (!migration.success) {
         return { success: false, error: migration.error || '旧存储迁移失败，已阻止本次填表。' };
     }
@@ -4148,7 +4171,7 @@ export async function processUpdatesBatch_ACU(
                 return { success: false, failedBatch: batchNumber, error: baseResult.error || '无法构建合并基底，操作已终止。' };
             }
             // 本批下面按楼号取上下文、定写入目标（到捕获执行作用域为止都是同步）
-            if (!fillRunTargetsStillInPlace_ACU(lastMessageIndexOfBatch)) {
+            if (!isCurrent() || !fillRunTargetsStillInPlace_ACU(lastMessageIndexOfBatch)) {
                 return { success: false, failedBatch: batchNumber, error: FILL_RUN_CHAT_CHANGED_ERROR_ACU };
             }
             const mergedBatchData = baseResult.data;
@@ -4598,6 +4621,9 @@ export async function orchestrateManualCatchUp_ACU(
     // 追平所在的聊天：收尾的终态进度带着它提交，途中切了聊天由提交层拒绝，不把这一轮的进度写进新聊天。
     const catchUpChatKey = String(currentChatFileIdentifier_ACU || 'current-chat');
     const catchUpIsolationKey = getCurrentIsolationKey_ACU();
+    const catchUpFirstMessage = getChatArray_ACU()?.[0];
+    const isCatchUpScopeCurrent = () => String(currentChatFileIdentifier_ACU || 'current-chat') === catchUpChatKey
+        && getCurrentIsolationKey_ACU() === catchUpIsolationKey && getChatArray_ACU()?.[0] === catchUpFirstMessage;
     // 跨 full checkpoint staging run 状态：冻结 scope 后在 bucket 循环内累积目标表
     // overlay，到达原 full 边界原子汇合。不能依赖全局状态——必须在 run 内显式跟踪。
     let boundaryPlan: TableFillBoundaryStagingPlan_ACU | null = null;
@@ -4791,6 +4817,7 @@ export async function orchestrateManualCatchUp_ACU(
         };
     };
     const resolveSafeTerminalTargetMessageIndex = (): number | undefined => {
+        if (!isCatchUpScopeCurrent()) return undefined;
         const liveChat = getChatArray_ACU() || [];
         const isolationKey = getCurrentIsolationKey_ACU();
         const targetCandidates = [terminalTargetMessageIndex, lastCommittedBucketTargetIndex]
@@ -4816,6 +4843,7 @@ export async function orchestrateManualCatchUp_ACU(
                 maxMessageIndex: safeTargetMessageIndex,
                 updateRuntimeState: false,
             });
+            if (!isCatchUpScopeCurrent()) return { error: FILL_RUN_CHAT_CHANGED_ERROR_ACU, diagnosticCode: 'replay_failed' };
             // F2：宽容回放态说明提交后的历史仍未严格可读——终态验证必须报恢复需求，
             // 不得把兼容数据当作验证通过并回写运行时视图。
             if (replay?.baseKind === 'compat_tolerant_replay') {

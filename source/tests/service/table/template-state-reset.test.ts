@@ -24,6 +24,14 @@ vi.mock('../../../src/data/gateways/chat-gateway', () => ({
   saveChatToHostStrict_ACU: mocks.saveStrict,
 }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
+  CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig',
+  CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
+  snapshotChatMetadataFields_ACU: () => ({ scope: mocks.scope, guide: mocks.guide }),
+  restoreChatMetadataFields_ACU: (snapshot: { scope: any; guide: any }, current: boolean) => {
+    if (!current) return;
+    mocks.scope = snapshot.scope;
+    mocks.guide = snapshot.guide;
+  },
   getActiveChatStorageIdentity_ACU: () => 'chat-a',
   peekChatScopedConfigContainer_ACU: () => mocks.scope,
   peekChatSheetGuideContainer_ACU: () => mocks.guide,

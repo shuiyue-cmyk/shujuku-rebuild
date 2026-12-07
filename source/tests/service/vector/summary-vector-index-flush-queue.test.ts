@@ -606,6 +606,20 @@ describe('summary-vector-index flush queue scope', () => {
     expect(h.markReadyIfGenerationMatches).toHaveBeenCalled();
   });
 
+  it('临时追平期间推迟刷盘，同一代任务到期后自动继续', async () => {
+    const scope = buildSummaryVectorIndexFlushScopeKey_ACU('chat-a', 'iso-a', 'summary-a');
+    h.task = task(scope, { generation: 4 });
+    h.upsert.mockImplementation(async input => (h.task = { ...h.task, ...input }));
+    h.archiveV2.mockResolvedValueOnce({ success: false, reason: 'bridge_active', errors: [] });
+
+    await expect(flushSummaryVectorIndexTaskNow_ACU(scope)).resolves.toMatchObject({ skipped: true, reason: 'bridge_active' });
+    expect(h.task).toMatchObject({ generation: 4, status: 'queued' });
+    expect(h.archiveV2).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(h.task.debounceUntil - Date.now());
+    expect(h.archiveV2).toHaveBeenCalledTimes(2);
+  });
+
   it('P1：attemptCount 达上限的 retryable 失败升级为 failed_terminal，不再重排', async () => {
     const scope = buildSummaryVectorIndexFlushScopeKey_ACU('chat-a', 'iso-a', 'summary-a');
     h.task = task(scope, { attemptCount: 4 });

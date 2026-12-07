@@ -146,9 +146,10 @@ export function snapshotChatMetadataFields_ACU(fields: readonly string[]): ChatM
  * 按精确快照恢复 metadata 容器及 owner 字段，并同步宿主缓存。
  * 仅用于严格保存失败或身份切换中止后的回滚，调用方必须持有对应聊天写事务。
  */
-export function restoreChatMetadataFields_ACU(snapshot: ChatMetadataFieldsSnapshot_ACU): void {
+export function restoreChatMetadataFields_ACU(snapshot: ChatMetadataFieldsSnapshot_ACU, sameChat = true): void {
     const metadata = snapshot.metadata;
-    if (!metadata) return;
+    const activeMetadata = getChatMetadata_ACU();
+    if (!metadata || (!sameChat && metadata === activeMetadata)) return;
     const hostPayload: Record<string, unknown> = {};
     for (const entry of snapshot.fields) {
         if (entry.fieldExisted) metadata[entry.field] = entry.fieldValue;
@@ -158,6 +159,7 @@ export function restoreChatMetadataFields_ACU(snapshot: ChatMetadataFieldsSnapsh
         hostPayload[entry.field] = entry.fieldExisted ? entry.fieldValue : undefined;
         hostPayload[entry.ownerField] = entry.ownerExisted ? entry.ownerValue : undefined;
     }
+    if (!sameChat || metadata !== activeMetadata) return;
     try {
         const updater = (SillyTavern_API_ACU as any)?.updateChatMetadata;
         if (typeof updater === 'function') updater(hostPayload, false);

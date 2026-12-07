@@ -540,6 +540,16 @@ describe('SyncBridge', () => {
       expect(sheet.content[2]).toContain('治疗药水');
     });
 
+    it('以 SQLite 保留字命名的表可导入、读取结构并导回多行表头', () => {
+      const sheet = makeSheet({ name: 'order', content: [['row_id', '物品\n简称'], ['1', '铁剑']] });
+      sheet.sourceData.ddl = '';
+      bridge.loadFromTableData(makeTableData({ sheet_0: sheet }), { strict: true });
+
+      expect(engine.getTableInfo('order').map(column => column.name)).toHaveLength(2);
+      const exported = bridge.exportToTableData(makeMate(), { strict: true }).sheet_0 as Sheet_ACU;
+      expect(exported.content).toEqual(sheet.content);
+    });
+
     it('空表导出时从 DDL 恢复完整表头，避免只剩 row_id', () => {
       const emptySheet = makeSheet({
         uid: 'tdoll_construction',
@@ -587,7 +597,7 @@ describe('SyncBridge', () => {
       bridge.loadFromTableData(originalData);
       const originalQuery = engine.query.bind(engine);
       const querySpy = vi.spyOn(engine, 'query').mockImplementation((sql: string, params?: any, options?: any) => {
-        if (sql === `SELECT * FROM ${tableName};`) throw new Error('sheet export boom');
+        if (sql === `SELECT * FROM "${tableName}";`) throw new Error('sheet export boom');
         return originalQuery(sql, params, options);
       });
 
@@ -602,7 +612,7 @@ describe('SyncBridge', () => {
       bridge.loadFromTableData(originalData);
       const originalQuery = engine.query.bind(engine);
       const querySpy = vi.spyOn(engine, 'query').mockImplementation((sql: string, params?: any, options?: any) => {
-        if (sql === `SELECT * FROM ${tableName};`) throw new Error('sheet export boom');
+        if (sql === `SELECT * FROM "${tableName}";`) throw new Error('sheet export boom');
         return originalQuery(sql, params, options);
       });
       const warnings: string[] = [];

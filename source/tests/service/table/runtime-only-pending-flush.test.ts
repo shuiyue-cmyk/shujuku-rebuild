@@ -63,6 +63,7 @@ function sheet(rows: any[][]) {
 describe('flushRuntimeOnlyPendingChanges_ACU', () => {
   beforeEach(() => {
     clearRuntimeOnlyPendingSheets_ACU();
+    vi.mocked(ensureStorageProviderReady_ACU).mockImplementation(async () => ({ mode: 'sqlite', getCurrentData: () => mocks.providerData }));
     mocks.chat.length = 0;
     mocks.chat.push({ is_user: false, mes: 'AI0' }, { is_user: true, mes: 'U1' }, { is_user: false, mes: 'AI2' });
     mocks.sqlite = true;
@@ -73,7 +74,8 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     };
     mocks.currentJsonTableData = null;
     mocks.replay.mockReset().mockResolvedValue({ data: { sheet_a: sheet([['row_id', '值']]), sheet_b: sheet([['row_id', '值']]) } });
-    mocks.commit.mockReset().mockResolvedValue({ success: true, messageIndex: 2 });
+    mocks.commit.mockReset();
+    runCommitWithRealApply();
   });
 
   it('无登记时不读运行时、不提交', async () => {
@@ -89,7 +91,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
 
     expect(result).toEqual({ flushed: true, sheetKeys: ['sheet_a'], messageIndex: 2 });
     expect(mocks.commit).toHaveBeenCalledTimes(1);
-    const [options, apply] = mocks.commit.mock.calls[0];
+    const [options] = mocks.commit.mock.calls[0];
     expect(options).toMatchObject({
       source: 'system',
       reason: 'runtime_only_flush:processUpdatesBatch',
@@ -99,12 +101,11 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       trackingSheetKeys: [],
       revisionWriteSet: [],
       skipRuntimeOnlyPendingFlush: true,
-      // writeSet 覆盖全部候选表（⊇ 持锁重算后的任何分歧集），而非仅 T0 分歧表。
-      writeSet: [{ kind: 'sheet', sheetKey: 'sheet_a' }, { kind: 'sheet', sheetKey: 'sheet_b' }],
+      writeSet: [{ kind: 'all' }],
     });
     // 持锁重算：operations 由 apply 在持锁后以 fresh 快照重建，经 persist 覆盖生效。
     expect(options.operations).toBeUndefined();
-    const applied = await apply({});
+    const applied = lastApplied;
     expect(applied.success).toBe(true);
     expect(applied.persist.targetMessageIndex).toBe(2);
     expect(applied.persist.targetSheetKeys).toEqual(['sheet_a']);
@@ -115,10 +116,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       reason: 'system',
     }]);
     expect(applied.tableData.sheet_a.content).toEqual([['row_id', '值'], ['1', '前端写入']]);
-    // 按集合清账：成功清除只覆盖本次实际落盘的 sheet_a；与回放一致的 sheet_b 登记保留
-    //（旧实现放锁后全量清空会连它一起清掉；并发修复后不越界清除，也绝不丢登记）。
-    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_b'] });
-    // 收敛性：下一轮 flush 确认 sheet_b 与回放一致后按候选集条件化清空（登记不泄漏）。
+    expect(readRuntimeOnlyPendingSheets_ACU(scope())).toBeNull();
     const secondPass = await flushRuntimeOnlyPendingChanges_ACU('test-second-pass');
     expect(secondPass).toEqual({ flushed: false, sheetKeys: [] });
     expect(mocks.commit).toHaveBeenCalledTimes(1); // 第二轮确认一致，无需再提交
@@ -182,8 +180,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a'] });
     const result = await flushRuntimeOnlyPendingChanges_ACU('test');
     expect(result.flushed).toBe(true);
-    const [, apply] = mocks.commit.mock.calls[0];
-    const applied = await apply({});
+    const applied = lastApplied;
     expect(applied.persist.operations[0].sheet.content).toEqual([['row_id', '值'], ['1', 'native 行']]);
   });
 
@@ -195,9 +192,12 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
   });
 
   // 真实提交契约：commit mock 内部调用 apply，使持锁重算（T1）逻辑可达。
+  let lastApplied: any;
   function runCommitWithRealApply() {
     mocks.commit.mockImplementation(async (_options: any, apply: any) => {
       const applied = await apply({});
+      lastApplied = applied;
+      if (applied.success) applied.persist.afterPersist();
       return applied.success
         ? { success: true, messageIndex: 2 }
         : { success: false, error: applied.error, errorCategory: applied.errorCategory };
@@ -226,8 +226,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     expect(result.flushed).toBe(true);
     expect(result.sheetKeys).toEqual(['sheet_a']);
     // 写入内容来自持锁后的 fresh 快照（含第二写者的行），而不是 T0 旧快照。
-    const [, apply] = mocks.commit.mock.calls[0];
-    const applied = await apply({});
+    const applied = lastApplied;
     expect(applied.persist.operations[0].sheet.content).toEqual([['row_id', '值'], ['1', '前端写入'], ['2', '第二写者']]);
     expect(applied.tableData.sheet_a.content).toEqual([['row_id', '值'], ['1', '前端写入'], ['2', '第二写者']]);
     expect(readRuntimeOnlyPendingSheets_ACU(scope())).toBeNull();
@@ -269,7 +268,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
     const result = await flushRuntimeOnlyPendingChanges_ACU('test');
 
     expect(result.flushed).toBe(false);
-    expect(result.error).toContain('no AI message');
+    expect(result.error).toContain('different chat');
     expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_a'] });
   });
 
@@ -285,11 +284,10 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       vi.mocked(ensureStorageProviderReady_ACU).mockImplementation(async () => ({ mode: 'sqlite', getCurrentData: () => mocks.providerData }));
     });
 
-    it('并发窗口：apply 持锁清除之后、事务返回之前新登记的表在本次成功后仍存活', async () => {
-      // vi.mock 包透传：commit mock 内部调用 apply，使持锁清除真实可达；apply 返回后、
-      // 事务返回前模拟并发写者在新窗口 mark 新表 sheet_c（旧实现的全量 clear 会吞掉它）。
+    it('保存成功并清除登记后，新登记的表仍待保存', async () => {
       mocks.commit.mockImplementation(async (_options: any, apply: any) => {
         const applied = await apply({});
+        if (applied.success) applied.persist.afterPersist();
         markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_c'] });
         return applied.success
           ? { success: true, messageIndex: 2 }
@@ -305,11 +303,13 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_c'] });
     });
 
-    it('并发窗口：锁等待期间新登记的表不在清除集合内，成功落盘后仍存活', async () => {
+    it('等锁期间新增的待保存变更，在同一次保存中写回', async () => {
       mocks.commit.mockImplementation(async (_options: any, apply: any) => {
         // [并发] 写者 W 在 T0 读取之后、持锁 apply 之前 mark 了新表 sheet_c。
         markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_c'] });
+        mocks.providerData.sheet_c = sheet([['row_id', '值'], ['3', '新写入']]);
         const applied = await apply({});
+        if (applied.success) applied.persist.afterPersist();
         return applied.success
           ? { success: true, messageIndex: 2 }
           : { success: false, error: applied.error, errorCategory: applied.errorCategory };
@@ -319,27 +319,30 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       const result = await flushRuntimeOnlyPendingChanges_ACU('test');
 
       expect(result.flushed).toBe(true);
-      expect(result.sheetKeys).toEqual(['sheet_a']);
-      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_c'] });
+      expect(result.sheetKeys).toEqual(['sheet_a', 'sheet_c']);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toBeNull();
     });
 
-    it('负向控制：apply 持锁清除后 persist 失败时补登记，登记不丢（等价于失败完全不清）', async () => {
+    it('删除和内容更新并存时，保存失败保留完整登记，成功后清掉所有已处理登记', async () => {
       mocks.commit.mockImplementation(async (_options: any, apply: any) => {
         const applied = await apply({});
         if (!applied.success) return { success: false, error: applied.error, errorCategory: applied.errorCategory };
-        // apply 成功并已持锁清除，但其后的 persist（宿主保存）失败 → 提交整体失败。
         return { success: false, error: 'host persist failed' };
       });
-      markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a'] });
+      delete mocks.providerData.sheet_b;
+      markRuntimeOnlyPendingSheets_ACU(scope(), { all: false, sheetKeys: ['sheet_a'], deletedSheetKeys: ['sheet_b', 'sheet_c'] });
 
       const result = await flushRuntimeOnlyPendingChanges_ACU('test');
 
-      expect(result).toEqual({ flushed: false, sheetKeys: ['sheet_a'], error: 'host persist failed' });
-      // 失败路径等价于「完全不清」：被清除的 sheet_a 已补登记回去，等待下次重试。
-      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_a'] });
+      expect(result).toMatchObject({ flushed: false, error: 'host persist failed' });
+      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_a'], deletedSheetKeys: ['sheet_b', 'sheet_c'] });
+      runCommitWithRealApply();
+      expect(await flushRuntimeOnlyPendingChanges_ACU('retry')).toMatchObject({ flushed: true, sheetKeys: ['sheet_a', 'sheet_b'] });
+      expect(lastApplied.persist.operations).toEqual([{ kind: 'data_replace', data: mocks.providerData, reason: 'system' }]);
+      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toBeNull();
     });
 
-    it('NOTHING_TO_FLUSH 持锁按候选集条件化清除：锁等待期间并发登记的新表存活', async () => {
+    it('持锁发现所有登记均与存档一致时直接清理', async () => {
       let snapshotReads = 0;
       vi.mocked(ensureStorageProviderReady_ACU).mockImplementation(async () => {
         snapshotReads += 1;
@@ -362,8 +365,7 @@ describe('flushRuntimeOnlyPendingChanges_ACU', () => {
       const result = await flushRuntimeOnlyPendingChanges_ACU('test');
 
       expect(result).toEqual({ flushed: false, sheetKeys: [] });
-      // 持锁清除只覆盖重算候选集 {sheet_a}；并发登记的 sheet_c 存活。
-      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toEqual({ all: false, sheetKeys: ['sheet_c'] });
+      expect(readRuntimeOnlyPendingSheets_ACU(scope())).toBeNull();
     });
   });
 });

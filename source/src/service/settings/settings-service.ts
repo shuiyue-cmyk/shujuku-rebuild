@@ -499,25 +499,31 @@ export   function loadSettings_ACU() {
 
       const store = getConfigStorage_ACU();
       const legacySettingsJson = store?.getItem?.(STORAGE_KEY_ALL_SETTINGS_ACU);
-      const legacySettingsObj = legacySettingsJson ? safeJsonParse_ACU(legacySettingsJson, null) : null;
+      const legacyTemplate = store?.getItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU);
+      const parsedLegacySettings = legacySettingsJson ? safeJsonParse_ACU(legacySettingsJson, null) : null;
+      const legacySettingsObj = parsedLegacySettings && typeof parsedLegacySettings === 'object' && !Array.isArray(parsedLegacySettings)
+          ? parsedLegacySettings
+          : null;
       const legacyCode = normalizeIsolationCode_ACU(legacySettingsObj?.dataIsolationCode || '');
 
       // 2) 一次性迁移：旧版"单份设置/单份模板" -> 当前标识对应 profile
-      if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || store?.getItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU))) {
+      if (!globalMeta_ACU.migratedLegacySingleStore && (legacySettingsObj || legacyTemplate)) {
           const targetCode = legacyCode; // 旧版 code 就是当时的隔离标识
           const hasProfileSettings = !!readProfileSettingsFromStorage_ACU(targetCode);
           const hasProfileTemplate = !!readProfileTemplateFromStorage_ACU(targetCode);
+          const previousMeta = { ...globalMeta_ACU };
+          const migrationWriteAccepted = (saved: boolean) => saved !== false && store?._lastPersistenceStatus !== 'memory';
           try {
               if (!hasProfileSettings && legacySettingsObj) {
                   const toSave = sanitizeSettingsForProfileSave_ACU(legacySettingsObj);
                   toSave.dataIsolationCode = targetCode;
-                  writeProfileSettingsToStorage_ACU(targetCode, toSave);
-              }
-              if (!hasProfileTemplate) {
-                  const legacyTemplate = store?.getItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU);
-                  if (legacyTemplate && String(legacyTemplate).trim()) {
-                      writeProfileTemplateToStorage_ACU(targetCode, legacyTemplate);
+                  if (!migrationWriteAccepted(writeProfileSettingsToStorage_ACU(targetCode, toSave))) {
+                      throw new Error('迁移设置保存失败');
                   }
+              }
+              if (!hasProfileTemplate && typeof legacyTemplate === 'string' && legacyTemplate.trim()
+                  && !migrationWriteAccepted(writeProfileTemplateToStorage_ACU(targetCode, legacyTemplate))) {
+                  throw new Error('迁移模板保存失败');
               }
               // 同步迁移"标识列表"到 globalMeta（跨标识共享）
               if (Array.isArray(legacySettingsObj?.dataIsolationHistory)) {
@@ -530,12 +536,19 @@ export   function loadSettings_ACU() {
               }
               normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
               globalMeta_ACU.migratedLegacySingleStore = true;
-              saveGlobalMeta_ACU();
-              // 迁移完成后移除 legacy 键，避免后续反复读取造成混乱
-              try { store?.removeItem?.(STORAGE_KEY_ALL_SETTINGS_ACU); } catch (e) {}
-              try { store?.removeItem?.(STORAGE_KEY_CUSTOM_TEMPLATE_ACU); } catch (e) {}
+              if (!migrationWriteAccepted(saveGlobalMeta_ACU())) throw new Error('迁移标记保存失败');
+              // IndexedDB 回退是异步写入。无法确认落盘时保留源数据。
+              if (store?._lastPersistenceStatus === 'saved') {
+                  for (const key of [legacySettingsObj && STORAGE_KEY_ALL_SETTINGS_ACU, legacyTemplate && STORAGE_KEY_CUSTOM_TEMPLATE_ACU]) {
+                      if (!key) continue;
+                      try { store.removeItem(key); } catch (error) {
+                          logWarn_ACU('[Profile] 清理已迁移的旧配置失败:', error);
+                      }
+                  }
+              }
               logDebug_ACU(`[Profile] Migrated legacy single-store -> profile: ${targetCode || '(default)'}`);
           } catch (e) {
+              Object.assign(globalMeta_ACU, previousMeta);
               logWarn_ACU('[Profile] Legacy migration failed (will keep legacy keys):', e);
           }
       }
@@ -548,7 +561,8 @@ export   function loadSettings_ACU() {
       saveGlobalMeta_ACU();
 
       // 4) 加载模板（按标识 profile）
-      const loadedSavedTemplate = loadTemplateFromStorage_ACU(activeCode);
+      const useLegacyProfile = !globalMeta_ACU.migratedLegacySingleStore && activeCode === legacyCode;
+      const loadedSavedTemplate = loadTemplateFromStorage_ACU(activeCode, useLegacyProfile ? legacyTemplate : null);
 
       // 5) 加载设置（按标识 profile）
       const defaultSettings = buildDefaultSettings_ACU();
@@ -556,7 +570,7 @@ export   function loadSettings_ACU() {
       let loadedSavedSettings = false;
 
       try {
-          const savedSettings = readProfileSettingsFromStorage_ACU(activeCode);
+          const savedSettings = readProfileSettingsFromStorage_ACU(activeCode) ?? (useLegacyProfile ? legacySettingsObj : null);
           if (savedSettings) {
 
               // [迁移逻辑] 检查旧的顶层 worldbookConfig
@@ -898,7 +912,7 @@ export   function loadSettings_ACU() {
   // loadSettingsAndRefreshUI_ACU 已搬到 presentation/components/settings-ui-helpers.ts
 
 
-export   function loadTemplateFromStorage_ACU(codeOverride: any = null): boolean {
+export   function loadTemplateFromStorage_ACU(codeOverride: any = null, legacyTemplate?: string | null): boolean {
       const code = normalizeIsolationCode_ACU(
           (codeOverride !== null && typeof codeOverride !== 'undefined')
               ? codeOverride
@@ -946,7 +960,7 @@ export   function loadTemplateFromStorage_ACU(codeOverride: any = null): boolean
       }
 
       try {
-          const savedTemplate = readProfileTemplateFromStorage_ACU(code);
+          const savedTemplate = readProfileTemplateFromStorage_ACU(code) ?? legacyTemplate;
           if (savedTemplate) {
               // [修复] 使用 safeJsonParse_ACU 静默处理解析失败，避免误报错误提示
               const parsedTemplate = safeJsonParse_ACU(savedTemplate, null);

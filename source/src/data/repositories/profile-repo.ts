@@ -4,7 +4,7 @@
  * 全局元信息（跨标识共享）+ Profile 化存储（按标识代码分组的设置/模板）
  */
 
-import { safeJsonParse_ACU, safeJsonStringify_ACU } from '../../shared/json-helpers';
+import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { logWarn_ACU } from '../../shared/utils';
 import { STORAGE_KEY_GLOBAL_META_ACU, normalizeIsolationCode_ACU, getProfileSettingsKey_ACU, getProfileTemplateKey_ACU } from '../../shared/data-constants';
 import { getConfigStorage_ACU } from '../storage/tavern-storage';
@@ -63,7 +63,8 @@ function backupRawBeforeDegradation_ACU(key: string, label: string): void {
 export function saveGlobalMeta_ACU(): boolean {
     try {
         const store = getConfigStorage_ACU();
-        const payload = safeJsonStringify_ACU(globalMeta_ACU);
+        const payload = JSON.stringify(globalMeta_ACU);
+        if (payload === undefined) return false;
         const writeResult = store.setItem(STORAGE_KEY_GLOBAL_META_ACU, payload);
         // 存储门面明确返回 false（宿主持久化失败）不得谎报成功；undefined 视为兼容旧实现的成功。
         return writeResult !== false;
@@ -109,9 +110,14 @@ export function backupProfileSettingsRawBeforeDegradation_ACU(code: string, reas
     }
 }
 
-export function writeProfileSettingsToStorage_ACU(code: string, settingsObj: any): void {
-    const store = getConfigStorage_ACU();
-    store.setItem(getProfileSettingsKey_ACU(code), safeJsonStringify_ACU(settingsObj));
+export function writeProfileSettingsToStorage_ACU(code: string, settingsObj: any): boolean {
+    try {
+        const payload = JSON.stringify(settingsObj);
+        return payload !== undefined && getConfigStorage_ACU().setItem(getProfileSettingsKey_ACU(code), payload) !== false;
+    } catch (error) {
+        logWarn_ACU('[Profile] 保存设置失败:', error);
+        return false;
+    }
 }
 
 export function readProfileTemplateFromStorage_ACU(code: string): string | null {
@@ -138,9 +144,13 @@ export function backupProfileTemplateRawBeforeDegradation_ACU(code: string, reas
     }
 }
 
-export function writeProfileTemplateToStorage_ACU(code: string, templateStr: string): void {
-    const store = getConfigStorage_ACU();
-    store.setItem(getProfileTemplateKey_ACU(code), String(templateStr || ''));
+export function writeProfileTemplateToStorage_ACU(code: string, templateStr: string): boolean {
+    try {
+        return getConfigStorage_ACU().setItem(getProfileTemplateKey_ACU(code), String(templateStr || '')) !== false;
+    } catch (error) {
+        logWarn_ACU('[Profile] 保存模板失败:', error);
+        return false;
+    }
 }
 
 export function saveCurrentProfileTemplate_ACU(templateStr?: string, settings?: any): void {
@@ -150,7 +160,7 @@ export function saveCurrentProfileTemplate_ACU(templateStr?: string, settings?: 
 }
 
 export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {
-    const cloned = safeJsonParse_ACU(safeJsonStringify_ACU(settingsObj), {});
+    const cloned = JSON.parse(JSON.stringify(settingsObj));
     delete cloned.dataIsolationHistory;
     delete cloned.dataIsolationEnabled;
     // 交火/向量模型 API 配置是全局配置，权威副本存放在 globalMeta.vectorMemoryConfigGlobal。

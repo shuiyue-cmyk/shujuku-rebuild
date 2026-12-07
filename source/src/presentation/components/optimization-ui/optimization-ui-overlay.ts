@@ -68,7 +68,7 @@ import {
   export function showOptimizationProgressToast_ACU(message = '正在进行正文优化...') {
     hideOptimizationProgressToast_ACU();
     const stopButtonHtml = renderStopButton_ACU('acu-opt-stop-btn', '取消优化');
-    _set_optimizationProgressToast_ACU(showToastr_ACU('info', `<div>${message}${stopButtonHtml}</div>`, {
+    _set_optimizationProgressToast_ACU(showToastr_ACU('info', `<div>${escapeHtml_ACU(message)}${stopButtonHtml}</div>`, {
       timeOut: 0,
       extendedTimeOut: 0,
       tapToDismiss: false,
