@@ -93,6 +93,17 @@ export class RetryableAiResponseError_ACU extends Error {
     return 'user';
   }
 
+  export function buildTableFillSessionSubScope_ACU(groupId: unknown, targetSheetKeys: unknown): string {
+    const hasGroupId = typeof groupId === 'number' && Number.isFinite(groupId);
+    const sheets = Array.isArray(targetSheetKeys)
+      ? [...new Set(targetSheetKeys.map(k => String(k || '').trim()).filter(Boolean))].sort()
+      : [];
+    if (hasGroupId && sheets.length > 0) return `group:${Math.trunc(groupId)}:sheets:${sheets.join(',')}`;
+    if (hasGroupId) return `group:${Math.trunc(groupId)}`;
+    if (sheets.length > 0) return `sheets:${sheets.join(',')}`;
+    return '';
+  }
+
   export async function callCustomOpenAI_ACU(dynamicContent: any, abortController: AbortController | null = null, options: any = null) {
     const localAbortController = abortController || new AbortController();
     _set_currentAbortController_ACU(localAbortController);
@@ -337,10 +348,12 @@ export class RetryableAiResponseError_ACU extends Error {
                 return await send(requestMessages);
             });
         };
+        const sessionSubScope = buildTableFillSessionSubScope_ACU(options?.groupId, options?.targetSheetKeys);
         const requestOptions = {
             stripModelPrefix: false,
             nonPrefillSupport: apiPresetConfig.nonPrefillSupport,
             sessionNamespace: 'table-fill',
+            ...(sessionSubScope ? { sessionSubScope } : {}),
             presetName: effectiveTableApiPreset || '当前配置',
         };
         logDebug_ACU('ACU: 调用后端生成 API, Model:', effectiveApiConfig.model);

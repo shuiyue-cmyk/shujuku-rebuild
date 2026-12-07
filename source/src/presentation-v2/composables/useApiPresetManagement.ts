@@ -6,10 +6,12 @@ import {
 } from '../../service/ai/scope-guard-prompt';
 import {
   API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
+  DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU,
   normalizeApiSendChannel_ACU,
   normalizeContextLimitTokens_ACU,
   normalizePresetMaxConcurrency_ACU,
   normalizePromptPostProcessing_ACU,
+  normalizeUniqueSessionHeaderName_ACU,
   type ApiSendChannel_ACU,
 } from '../../service/settings/api-preset-service';
 
@@ -52,6 +54,10 @@ export interface ApiPresetDraft {
   sendChannel: ApiSendChannel_ACU;
   /** 附加提示词（预设级）：每个提示词独立开关并选择附加到的功能 */
   extraPrompts: ExtraPromptsConfig_ACU;
+  /** 独特会话请求头开关（预设级，可选） */
+  uniqueSessionHeaderEnabled: boolean;
+  /** 独特会话请求头名称（预设级，可选，默认 x-unbirthdb-session） */
+  uniqueSessionHeaderName: string;
 }
 
 /** 连接模式（酒馆主 API / 酒馆预设已剥离，恒为自定义 API） */
@@ -81,10 +87,14 @@ export function createEmptyApiPresetDraft(): ApiPresetDraft {
     preserveMultipleSystem: true,
     sendChannel: 'tavern',
     extraPrompts: createDefaultExtraPromptsConfig_ACU(),
+    uniqueSessionHeaderEnabled: false,
+    uniqueSessionHeaderName: '',
   };
 }
 
 export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft {
+  const uniqueSessionHeaderEnabled = preset.apiConfig.uniqueSessionHeaderEnabled === true;
+  const savedUniqueHeaderName = normalizeUniqueSessionHeaderName_ACU(preset.apiConfig.uniqueSessionHeaderName);
   return {
     name: preset.name,
     apiMode: preset.apiMode,
@@ -111,12 +121,16 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     preserveMultipleSystem: preset.apiConfig.preserveMultipleSystem !== false,
     sendChannel: normalizeApiSendChannel_ACU(preset.apiConfig.sendChannel),
     extraPrompts: normalizeExtraPromptsConfig_ACU(preset.apiConfig.extraPrompts),
+    uniqueSessionHeaderEnabled,
+    uniqueSessionHeaderName: savedUniqueHeaderName || (uniqueSessionHeaderEnabled ? DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU : ''),
   };
 }
 
 export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
   const contextLimitTokens = normalizeContextLimitTokens_ACU(draft.contextLimitTokens);
   const maxConcurrency = normalizePresetMaxConcurrency_ACU(draft.maxConcurrency);
+  const uniqueSessionHeaderEnabled = draft.uniqueSessionHeaderEnabled === true;
+  const normalizedUniqueHeaderName = normalizeUniqueSessionHeaderName_ACU(draft.uniqueSessionHeaderName);
   return {
     name: draft.name.trim(),
     apiMode: draft.apiMode,
@@ -146,6 +160,10 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
       preserveMultipleSystem: draft.preserveMultipleSystem !== false,
       sendChannel: normalizeApiSendChannel_ACU(draft.sendChannel),
       extraPrompts: normalizeExtraPromptsConfig_ACU(draft.extraPrompts),
+      ...(uniqueSessionHeaderEnabled ? { uniqueSessionHeaderEnabled: true } : {}),
+      ...(normalizedUniqueHeaderName && normalizedUniqueHeaderName !== DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU
+        ? { uniqueSessionHeaderName: normalizedUniqueHeaderName }
+        : {}),
     },
     nonPrefillSupport: draft.nonPrefillSupport === true,
     jsonFormatOutput: draft.jsonFormatOutput === true,

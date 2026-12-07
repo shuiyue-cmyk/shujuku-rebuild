@@ -141,6 +141,7 @@ vi.mock('../../../src/service/ai/api-call', () => ({
 }));
 
 import {
+  buildTableFillSessionSubScope_ACU,
   callCustomOpenAI_ACU,
   extractAiUsageMetadata_ACU,
   handleApiResponse_ACU,
@@ -1403,5 +1404,28 @@ describe('callCustomOpenAI_ACU 上下文上限世界书裁剪', () => {
     } finally {
       mockSettings.tableFillNativeToolsEnabled = prevNativeTools;
     }
+  });
+
+  it('填表按分组与目标表列表生成稳定的 sessionSubScope 并传给 buildCustomApiRequestBody_ACU', async () => {
+    expect(buildTableFillSessionSubScope_ACU(1, ['sheet_b', 'sheet_a', 'sheet_a'])).toBe('group:1:sheets:sheet_a,sheet_b');
+    expect(buildTableFillSessionSubScope_ACU(2, undefined)).toBe('group:2');
+    expect(buildTableFillSessionSubScope_ACU(undefined, ['sheet_x'])).toBe('sheets:sheet_x');
+
+    mockGetApiConfigByPreset.mockReturnValue({
+      apiMode: 'custom',
+      apiConfig: { url: 'https://api.example.com/v1', model: 'gpt-4', max_tokens: 4096 },
+      tavernProfile: '',
+    });
+    mockFetch.mockResolvedValue({ ok: true, json: async () => ({ choices: [{ message: { content: '<tableEdit></tableEdit>' } }] }) });
+
+    await callCustomOpenAI_ACU(
+      { tableDataText: '表1', messagesText: '对话1' },
+      null,
+      { groupId: 3, targetSheetKeys: ['sheet_2', 'sheet_1'] },
+    );
+
+    const lastCallOverrides = mockBuildCustomBody.mock.calls.at(-1)?.[2];
+    expect(lastCallOverrides?.sessionNamespace).toBe('table-fill');
+    expect(lastCallOverrides?.sessionSubScope).toBe('group:3:sheets:sheet_1,sheet_2');
   });
 });

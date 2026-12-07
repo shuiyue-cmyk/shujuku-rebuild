@@ -1384,6 +1384,9 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockCallApiWithPlotPreset.mock.calls[0][0][0].content).toBe('stage-1-task-a');
     expect(mockCallApiWithPlotPreset.mock.calls[1][0][0].content).toBe('stage-1-task-b');
     expect(mockCallApiWithPlotPreset.mock.calls[2][0][0].content).toBe('stage-2-task-c');
+    expect(mockCallApiWithPlotPreset.mock.calls[0][3]).toEqual({ sessionSubScope: 'stage:1:task:task-a' });
+    expect(mockCallApiWithPlotPreset.mock.calls[1][3]).toEqual({ sessionSubScope: 'stage:1:task:task-b' });
+    expect(mockCallApiWithPlotPreset.mock.calls[2][3]).toEqual({ sessionSubScope: 'stage:2:task:task-c' });
 
     expect(mockSetTempPlotToSave).toHaveBeenCalledWith(expect.objectContaining({
       content: '保存的剧情内容',

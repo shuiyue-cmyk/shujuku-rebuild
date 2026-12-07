@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { parse } from 'yaml';
 import { setDebugLogEnabled } from '../../../src/shared/log-buffer';
 
-const { mockSettings, mockGetHeaders, mockHandleApiResponse, mockRateLimitSlot } = vi.hoisted(() => ({
+const { mockSettings, mockGetHeaders, mockHandleApiResponse, mockRateLimitSlot, mockGetCharacterCardKey } = vi.hoisted(() => ({
   mockSettings: {
     apiMode: 'custom',
     apiConfig: { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk-test', max_tokens: 4096 },
@@ -18,6 +18,7 @@ const { mockSettings, mockGetHeaders, mockHandleApiResponse, mockRateLimitSlot }
   mockGetHeaders: vi.fn(() => ({ 'X-Custom': 'test' })),
   mockHandleApiResponse: vi.fn(),
   mockRateLimitSlot: vi.fn(async () => {}),
+  mockGetCharacterCardKey: vi.fn<() => string | null>(() => 'char:default-card.png'),
 }));
 
 vi.mock('../../../src/service/ai/prompt-builder', () => ({
@@ -31,6 +32,10 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
 
 vi.mock('../../../src/data/gateways/ai-gateway', () => ({
   getHostRequestHeaders_ACU: mockGetHeaders,
+}));
+
+vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
+  getCurrentCharacterCardKey_ACU: mockGetCharacterCardKey,
 }));
 
 vi.mock('../../../src/service/ai/preset-rate-limiter', () => ({
@@ -62,6 +67,8 @@ import {
   withOpencodeSessionHeader_ACU,
   normalizeOpencodeSessionNamespace_ACU,
   normalizeOpencodeSessionModel_ACU,
+  buildUniqueSessionId_ACU,
+  withUniqueSessionHeader_ACU,
   AgentApiHttpError_ACU,
   isRetryableAiRequestError_ACU,
   JSON_OBJECT_RESPONSE_FORMAT_ACU,
@@ -70,10 +77,15 @@ import {
 } from '../../../src/service/ai/api-call';
 
 import {
+  DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU,
+  isValidUniqueSessionHeaderName_ACU,
+  normalizeUniqueSessionHeaderName_ACU,
+  resolveUniqueSessionHeaderName_ACU,
   normalizePreset_ACU,
   resolveApiConfigByPreset_ACU,
   __clearPresetResolveCacheForTests_ACU,
 } from '../../../src/service/settings/api-preset-service';
+import { buildDirectProviderRequest_ACU } from '../../../src/service/ai/direct-send';
 import { resolveContinuationApiPreset_ACU } from '../../../src/service/continuation/api-preset';
 import { createDefaultExtraPromptsConfig_ACU, SAFETY_REVIEW_PROMPT_ACU, SCOPE_GUARD_PROMPT_ACU } from '../../../src/service/ai/scope-guard-prompt';
 import { callContinuationInternalAi_ACU } from '../../../src/service/continuation/internal-ai-call';
@@ -94,6 +106,7 @@ beforeEach(() => {
   mockSettings.apiPresets = [];
   mockSettings.defaultApiPresetName = '';
   mockSettings.apiPresetBindingsByChat = undefined;
+  mockGetCharacterCardKey.mockReturnValue('char:default-card.png');
   __clearPresetResolveCacheForTests_ACU();
   __clearComposeIncludeBodyCacheForTests_ACU();
   resetPresetConcurrencyLimiter_ACU();
@@ -1730,5 +1743,232 @@ describe('预设级并发限制（maxConcurrency）', () => {
     gate1.resolve({ ok: true });
     expect(await p1).toBe('正文');
     expect(mockRateLimitSlot).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ═══ 独特会话请求头（x-unbirthdb-session） ═══
+describe('unique session header', () => {
+  const UUID_V5_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  function extractHeaderValue(headersText: string, headerName: string): string | null {
+    const escaped = headerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = headersText.match(new RegExp(`^[ \\t]*${escaped}\\s*:\\s*(.+)$`, 'im'));
+    return match ? match[1].trim() : null;
+  }
+
+  it('校验与归一化会话请求头名称（允许空串、合法自定义名；拒绝空白、冒号、非 ASCII 与保留标头）', () => {
+    expect(DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU).toBe('x-unbirthdb-session');
+    expect(isValidUniqueSessionHeaderName_ACU('')).toBe(true);
+    expect(isValidUniqueSessionHeaderName_ACU('x-unbirthdb-session')).toBe(true);
+    expect(isValidUniqueSessionHeaderName_ACU('x-mytag-session')).toBe(true);
+    expect(isValidUniqueSessionHeaderName_ACU('X_Session_ID')).toBe(true);
+
+    expect(isValidUniqueSessionHeaderName_ACU('bad header')).toBe(false);
+    expect(isValidUniqueSessionHeaderName_ACU('x-bad:val')).toBe(false);
+    expect(isValidUniqueSessionHeaderName_ACU('中文头')).toBe(false);
+    expect(isValidUniqueSessionHeaderName_ACU('Authorization')).toBe(false);
+    expect(isValidUniqueSessionHeaderName_ACU('x-api-key')).toBe(false);
+    expect(isValidUniqueSessionHeaderName_ACU('Cookie')).toBe(false);
+
+    expect(normalizeUniqueSessionHeaderName_ACU('  x-mytag-session  ')).toBe('x-mytag-session');
+    expect(normalizeUniqueSessionHeaderName_ACU('Authorization')).toBe('');
+    expect(resolveUniqueSessionHeaderName_ACU('')).toBe('x-unbirthdb-session');
+    expect(resolveUniqueSessionHeaderName_ACU('x-custom-session')).toBe('x-custom-session');
+    expect(resolveUniqueSessionHeaderName_ACU('x-api-key')).toBe('x-unbirthdb-session');
+  });
+
+  it('默认关闭时不附加会话头；开启后附加默认或自定义头名与稳定 RFC4122 UUID', () => {
+    const offBody = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk' },
+      { sessionNamespace: 'table-fill' },
+    );
+    expect(extractHeaderValue(offBody.custom_include_headers, 'x-unbirthdb-session')).toBeNull();
+
+    const body1 = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk', uniqueSessionHeaderEnabled: true },
+      { sessionNamespace: 'table-fill', sessionSubScope: 'group:0:sheets:sheet_0' },
+    );
+    const body2 = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      { url: 'https://api.example.com', model: 'gpt-4', apiKey: 'sk', uniqueSessionHeaderEnabled: true },
+      { sessionNamespace: 'table-fill', sessionSubScope: 'group:0:sheets:sheet_0' },
+    );
+    const id1 = extractHeaderValue(body1.custom_include_headers, 'x-unbirthdb-session');
+    const id2 = extractHeaderValue(body2.custom_include_headers, 'x-unbirthdb-session');
+    expect(id1).toMatch(UUID_V5_REGEX);
+    expect(id2).toBe(id1);
+
+    const customBody = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      {
+        url: 'https://api.example.com',
+        model: 'gpt-4',
+        apiKey: 'sk',
+        uniqueSessionHeaderEnabled: true,
+        uniqueSessionHeaderName: 'x-myproxy-session',
+      },
+      { sessionNamespace: 'table-fill', sessionSubScope: 'group:0:sheets:sheet_0' },
+    );
+    expect(extractHeaderValue(customBody.custom_include_headers, 'x-unbirthdb-session')).toBeNull();
+    expect(extractHeaderValue(customBody.custom_include_headers, 'x-myproxy-session')).toBe(id1);
+  });
+
+  it('按角色卡隔离、按功能隔离、按剧情阶段+任务隔离、按填表分组隔离', () => {
+    mockGetCharacterCardKey.mockReturnValue('char:alice.png');
+    const aliceFillG1 = buildUniqueSessionId_ACU({ sessionNamespace: 'table-fill', sessionSubScope: 'group:1:sheets:sheet_a,sheet_b' });
+    const aliceFillG2 = buildUniqueSessionId_ACU({ sessionNamespace: 'table-fill', sessionSubScope: 'group:2:sheets:sheet_c' });
+    const alicePlotS1T1 = buildUniqueSessionId_ACU({ sessionNamespace: 'plot', sessionSubScope: 'stage:1:task:task_1' });
+    const alicePlotS1T2 = buildUniqueSessionId_ACU({ sessionNamespace: 'plot', sessionSubScope: 'stage:1:task:task_2' });
+    const alicePlotS2T1 = buildUniqueSessionId_ACU({ sessionNamespace: 'plot', sessionSubScope: 'stage:2:task:task_1' });
+    const aliceAgent = buildUniqueSessionId_ACU({ sessionNamespace: 'agent-decision' });
+    const aliceReplace = buildUniqueSessionId_ACU({ sessionNamespace: 'content-replace' });
+    const aliceSummary = buildUniqueSessionId_ACU({ sessionNamespace: 'summary' });
+    const aliceTest = buildUniqueSessionId_ACU({ callSource: '连接测试' });
+
+    const aliceAll = [
+      aliceFillG1, aliceFillG2,
+      alicePlotS1T1, alicePlotS1T2, alicePlotS2T1,
+      aliceAgent, aliceReplace, aliceSummary, aliceTest,
+    ];
+    for (const id of aliceAll) expect(id).toMatch(UUID_V5_REGEX);
+    expect(new Set(aliceAll).size).toBe(aliceAll.length);
+
+    mockGetCharacterCardKey.mockReturnValue('char:bob.png');
+    const bobFillG1 = buildUniqueSessionId_ACU({ sessionNamespace: 'table-fill', sessionSubScope: 'group:1:sheets:sheet_a,sheet_b' });
+    const bobPlotS1T1 = buildUniqueSessionId_ACU({ sessionNamespace: 'plot', sessionSubScope: 'stage:1:task:task_1' });
+    expect(bobFillG1).not.toBe(aliceFillG1);
+    expect(bobPlotS1T1).not.toBe(alicePlotS1T1);
+
+    mockGetCharacterCardKey.mockReturnValue('group:42');
+    const groupFillG1 = buildUniqueSessionId_ACU({ sessionNamespace: 'table-fill', sessionSubScope: 'group:1:sheets:sheet_a,sheet_b' });
+    expect(groupFillG1).not.toBe(aliceFillG1);
+    expect(groupFillG1).not.toBe(bobFillG1);
+  });
+
+  it('智能续写使用角色卡级作用域：同角色卡同角色不同 chatIdentity 仍得同一会话 ID', async () => {
+    mockGetCharacterCardKey.mockReturnValue('char:alice.png');
+    mockFetch.mockImplementation(async () => ({ ok: true }));
+    mockHandleApiResponse.mockResolvedValue('ok');
+
+    const preset = {
+      presetName: '测试预设',
+      source: 'fixed' as const,
+      reason: 'fixed_preset' as const,
+      apiMode: 'custom' as const,
+      apiConfig: {
+        url: 'https://api.example.com',
+        apiKey: 'sk',
+        model: 'gpt-4',
+        max_tokens: 4096,
+        temperature: 1,
+        bodyParams: '',
+        excludeBodyParams: '',
+        requestHeaders: '',
+        customApiFormat: 'openai_compat' as const,
+        promptPostProcessing: 'strict' as const,
+        uniqueSessionHeaderEnabled: true,
+      },
+      tavernProfile: '',
+    };
+
+    await callContinuationInternalAi_ACU(
+      [{ role: 'user', content: '1' }],
+      preset,
+      { requestId: 'r1', source: 'outline', chatIdentity: 'chat-A' },
+      null,
+      { cacheScope: 'outline' },
+    );
+    const bodyChatA = JSON.parse(mockFetch.mock.calls[0][1].body);
+
+    await callContinuationInternalAi_ACU(
+      [{ role: 'user', content: '2' }],
+      preset,
+      { requestId: 'r2', source: 'outline', chatIdentity: 'chat-B' },
+      null,
+      { cacheScope: 'outline' },
+    );
+    const bodyChatB = JSON.parse(mockFetch.mock.calls[1][1].body);
+
+    await callContinuationInternalAi_ACU(
+      [{ role: 'user', content: '3' }],
+      preset,
+      { requestId: 'r3', source: 'beatPlanner', chatIdentity: 'chat-A' },
+      null,
+      { cacheScope: 'beatPlanner' },
+    );
+    const bodyBeat = JSON.parse(mockFetch.mock.calls[2][1].body);
+
+    const idOutlineA = extractHeaderValue(bodyChatA.custom_include_headers, 'x-unbirthdb-session');
+    const idOutlineB = extractHeaderValue(bodyChatB.custom_include_headers, 'x-unbirthdb-session');
+    const idBeatA = extractHeaderValue(bodyBeat.custom_include_headers, 'x-unbirthdb-session');
+    expect(idOutlineA).toMatch(UUID_V5_REGEX);
+    expect(idOutlineB).toBe(idOutlineA);
+    expect(idBeatA).not.toBe(idOutlineA);
+  });
+
+  it('尊重用户在附加请求标头手写的同名头，并与 OpenCode Go 会话头及直接发送兼容', () => {
+    const manualBody = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      {
+        url: 'https://api.example.com',
+        model: 'gpt-4',
+        apiKey: 'sk',
+        requestHeaders: 'X-UnbirthDB-Session: manual-123',
+        uniqueSessionHeaderEnabled: true,
+      },
+      { sessionNamespace: 'table-fill' },
+    );
+    const manualMatches = manualBody.custom_include_headers.match(/x-unbirthdb-session\s*:/gi) || [];
+    expect(manualMatches).toHaveLength(1);
+    expect(extractHeaderValue(manualBody.custom_include_headers, 'x-unbirthdb-session')).toBe('manual-123');
+
+    // 当用户把会话头名改写成 x-opencode-session 且端点是 OpenCode Go 时，不会再生成第二条 x-opencode-session
+    const goOverride = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      {
+        url: 'https://opencode.ai/zen/go/v1',
+        model: 'glm-5',
+        apiKey: 'sk',
+        uniqueSessionHeaderEnabled: true,
+        uniqueSessionHeaderName: 'x-opencode-session',
+      },
+      { sessionNamespace: 'table-fill' },
+    );
+    const opencodeMatches = goOverride.custom_include_headers.match(/x-opencode-session\s*:/gi) || [];
+    expect(opencodeMatches).toHaveLength(1);
+
+    // 默认头名与 OpenCode Go 会话头共存
+    const goCoexist = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      {
+        url: 'https://opencode.ai/zen/go/v1',
+        model: 'glm-5',
+        apiKey: 'sk',
+        uniqueSessionHeaderEnabled: true,
+      },
+      { sessionNamespace: 'table-fill' },
+    );
+    expect(extractHeaderValue(goCoexist.custom_include_headers, 'x-unbirthdb-session')).toMatch(UUID_V5_REGEX);
+    expect(extractHeaderValue(goCoexist.custom_include_headers, 'x-opencode-session')).toBeTruthy();
+
+    // 直接发送通道透传会话请求头
+    const directBody = buildCustomApiRequestBody_ACU(
+      [{ role: 'user', content: 'hi' }],
+      {
+        url: 'https://api.example.com/v1',
+        model: 'gpt-4',
+        apiKey: 'sk',
+        sendChannel: 'direct',
+        uniqueSessionHeaderEnabled: true,
+      },
+      { sessionNamespace: 'table-fill', sessionSubScope: 'group:1:sheets:sheet_1' },
+    );
+    const directReq = buildDirectProviderRequest_ACU(directBody);
+    const directHeader = directReq.headers.find(([k]) => k.toLowerCase() === 'x-unbirthdb-session');
+    expect(directHeader?.[1]).toMatch(UUID_V5_REGEX);
+
+    expect(withUniqueSessionHeader_ACU('', { uniqueSessionHeaderEnabled: false })).toBe('');
   });
 });

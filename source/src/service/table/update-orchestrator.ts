@@ -1717,6 +1717,7 @@ async function collectGroupFillResponseCore_ACU(
             try {
                 aiResponse = await callCustomOpenAI_ACU(dynamicContent, effectiveAbortController, {
                     ...(job.requestOptions || {}),
+                    groupId: job.groupId,
                     tableData: job.baseSnapshot,
                     targetSheetKeys: job.targetSheetKeys,
                     tableFillRetryHistory: [...retryHistory],

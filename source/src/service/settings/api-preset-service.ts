@@ -31,6 +31,41 @@ const CUSTOM_API_FORMATS_ACU: readonly CustomApiFormat_ACU[] = ['openai_compat',
 /** 发送方式（预设级）：tavern = 经酒馆转接发送（默认）；direct = 数据库直接发送（插件直连端点，见 service/ai/direct-send.ts） */
 export type ApiSendChannel_ACU = 'tavern' | 'direct';
 
+export const DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU = 'x-unbirthdb-session';
+
+const RESERVED_UNIQUE_SESSION_HEADER_NAMES_ACU = new Set([
+  'authorization',
+  'proxy-authorization',
+  'host',
+  'content-type',
+  'content-length',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-goog-api-key',
+  'x-csrf-token',
+  'csrf-token',
+  'anthropic-version',
+  'anthropic-dangerous-direct-browser-access',
+]);
+
+export function isValidUniqueSessionHeaderName_ACU(value: unknown): boolean {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) return true;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(trimmed)) return false;
+  return !RESERVED_UNIQUE_SESSION_HEADER_NAMES_ACU.has(trimmed.toLowerCase());
+}
+
+export function normalizeUniqueSessionHeaderName_ACU(value: unknown): string {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) return '';
+  return isValidUniqueSessionHeaderName_ACU(trimmed) ? trimmed : '';
+}
+
+export function resolveUniqueSessionHeaderName_ACU(value: unknown): string {
+  return normalizeUniqueSessionHeaderName_ACU(value) || DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU;
+}
+
 export function normalizeApiSendChannel_ACU(value: unknown): ApiSendChannel_ACU {
   return value === 'direct' ? 'direct' : 'tavern';
 }
@@ -107,6 +142,10 @@ export interface ApiPresetApiConfig_ACU {
   sendChannel?: ApiSendChannel_ACU;
   /** 附加提示词（预设级）：每个提示词独立开关并选择附加到的功能，默认全部关闭 */
   extraPrompts?: ExtraPromptsConfig_ACU;
+  /** 独特会话请求头（预设级，可选）：开启后按角色卡 + 功能（含剧情阶段/任务、填表分组）附加稳定 UUID 会话头 */
+  uniqueSessionHeaderEnabled?: boolean;
+  /** 自定义独特会话请求头名称（预设级，可选）：默认 x-unbirthdb-session */
+  uniqueSessionHeaderName?: string;
 }
 
 export interface ApiPreset_ACU {
@@ -158,6 +197,8 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
   const reasoningEffort = (['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'false', 'auto'] as const).includes(rawReasoning as any)
     ? (rawReasoning as ReasoningEffort_ACU)
     : undefined;
+  const uniqueSessionHeaderEnabled = source.uniqueSessionHeaderEnabled === true;
+  const uniqueSessionHeaderName = normalizeUniqueSessionHeaderName_ACU(source.uniqueSessionHeaderName);
   // [修复] 保留源对象中所有非白名单字段（如 topP/top_p/frequency_penalty），
   // 避免对运行中 apiConfig 的归一化破坏调用方依赖的透传字段。
   return {
@@ -179,9 +220,11 @@ export function normalizeApiConfig_ACU(value: any): ApiPresetApiConfig_ACU {
     ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
     ...(streamingEnabled !== undefined ? { streamingEnabled } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(uniqueSessionHeaderEnabled ? { uniqueSessionHeaderEnabled: true } : {}),
+    ...(uniqueSessionHeaderName ? { uniqueSessionHeaderName } : {}),
     ...Object.fromEntries(
       Object.entries(source).filter(([key]) =>
-        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'contextLimitTokens', 'maxConcurrency', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts'].includes(key)
+        !['url', 'apiKey', 'model', 'useMainApi', 'max_tokens', 'maxTokens', 'contextLimitTokens', 'maxConcurrency', 'temperature', 'bodyParams', 'excludeBodyParams', 'requestHeaders', 'streamingEnabled', 'reasoningEffort', 'customApiFormat', 'promptPostProcessing', 'preserveMultipleSystem', 'sendChannel', 'extraPrompts', 'uniqueSessionHeaderEnabled', 'uniqueSessionHeaderName'].includes(key)
       )
     ),
   };
@@ -293,7 +336,9 @@ function isSameNormalizedApiConfig_ACU(a: ApiPresetApiConfig_ACU, b: ApiPresetAp
     // 同名异协议/异后处理预设不得误判为同一：两字段都参与匹配（缺失由归一化补为默认值后比较）。
     a.promptPostProcessing === b.promptPostProcessing &&
     a.customApiFormat === b.customApiFormat &&
-    JSON.stringify(a.extraPrompts) === JSON.stringify(b.extraPrompts)
+    JSON.stringify(a.extraPrompts) === JSON.stringify(b.extraPrompts) &&
+    (a.uniqueSessionHeaderEnabled === true) === (b.uniqueSessionHeaderEnabled === true) &&
+    (a.uniqueSessionHeaderName ?? '') === (b.uniqueSessionHeaderName ?? '')
   );
 }
 

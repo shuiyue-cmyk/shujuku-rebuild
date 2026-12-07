@@ -692,6 +692,11 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     });
   }
 
+  function buildPlotTaskSessionSubScope_ACU(stage: number, task: Record<string, any>): string {
+    const taskKey = String(task?.id || '').trim() || String(task?.name || '').trim() || String(task?.order ?? 0);
+    return `stage:${stage}:task:${taskKey}`;
+  }
+
   /**
    * 改由决策召回执行的任务：不调模型、不读世界书，产出与模型回复同形的 recall 标签块。
    * 打分失败、没填 Key、意外出错都只提示不算任务失败（出错时产出空的 recall 块，按已有结果继续，与单独召回一样不停发送）；
@@ -915,7 +920,8 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
         let apiError = null;
         try {
           logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 使用任务级API预设: ${effectivePlotApiPreset || '当前配置'}`);
-          tempMessage = await callApiWithPlotPreset_ACU(messages, effectivePlotApiPreset, abortController_ACU?.signal || null);
+          const sessionSubScope = buildPlotTaskSessionSubScope_ACU(taskStage, normalizedTask);
+          tempMessage = await callApiWithPlotPreset_ACU(messages, effectivePlotApiPreset, abortController_ACU?.signal || null, { sessionSubScope });
         } catch (apiCallError) {
           if (isManualPlotAbort_ACU(apiCallError)) {
             throw apiCallError;
