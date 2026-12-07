@@ -26,10 +26,10 @@ import { collectMvuUpdateBlockRanges_ACU, stripMvuUpdateBlocks_ACU } from '../..
 import { getLastOptimizationBase_ACU, setLastOptimizationBase_ACU } from '../optimization/content-optimization';
 import { settings_ACU, currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { sanitizeSheetForStorage_ACU } from '../template/chat-scope';
-import { collectSheetIdentityAliasesForPurge_ACU, ensureWritableIsolatedDataContainer_ACU, isEmptyV2StorageFrameShell_ACU, isLegacyMatchForIsolation_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
+import { collectSheetIdentityAliasesForPurge_ACU, ensureWritableIsolatedDataContainer_ACU, FIRST_MESSAGE_SCOPE_GUIDE_FIELDS_ACU, isEmptyV2StorageFrameShell_ACU, isLegacyMatchForIsolation_ACU, MESSAGE_TABLE_FIELDS_ACU, purgeSheetKeysFromMessageForIsolation_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { MAX_CHECKPOINT_RISK_DETAILS_ACU } from '../../data/repositories/target-keys-diagnostics';
 import { LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU } from '../../data/storage/chat-history';
-import { peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
+import { CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU, peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, restoreChatMetadataFields_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU, snapshotChatMetadataFields_ACU } from '../../data/storage/chat-history';
 import { normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { runTableUpdateCommit_ACU } from '../table/table-update-commit';
 import { captureChatMessageWriteTarget_ACU, findAppendedTailSinceCapture_ACU, isChatMessageWriteTargetCurrent_ACU, resolveCurrentChatMessageIndex_ACU, type ChatMessageWriteTarget_ACU } from './chat-message-write-target';
@@ -1679,14 +1679,15 @@ function clearLegacyTableHeaderGuide_ACU(chat: any[], mode: 'current' | 'all', i
     if (!tags || typeof tags !== 'object' || Array.isArray(tags)) return false;
     if (!Object.prototype.hasOwnProperty.call(tags, isolationKey)) return false;
 
-    delete tags[isolationKey];
-    if (Object.keys(tags).length === 0) {
+    const remainingTags = { ...tags };
+    delete remainingTags[isolationKey];
+    if (Object.keys(remainingTags).length === 0) {
         delete first[LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU];
     } else {
-        legacyObj.tags = tags;
+        const nextGuide = { ...legacyObj, tags: remainingTags };
         first[LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD_ACU] = typeof raw === 'string'
-            ? JSON.stringify(legacyObj)
-            : legacyObj;
+            ? JSON.stringify(nextGuide)
+            : nextGuide;
     }
     logDebug_ACU(`[数据删除] 已清理旧版表头清单（隔离标识: ${isolationKey || '无标签'}）。`);
     return true;
@@ -2000,94 +2001,57 @@ async function deleteLocalDataInChatCoreInner_ACU(
     const targetIndices = resolveAiMessageIndicesInFloorRange_ACU(chat, startFloor, endFloor);
     const isFullRangeDeletion = isFullRangeDeletionRequest_ACU(startFloor, endFloor, aiMessageCount);
 
-    for (const physicalIndex of targetIndices) {
-        const msg = chat[physicalIndex];
-        let shouldDelete = false;
+    const first = chat[0];
+    const chatKey = currentChatFileIdentifier_ACU;
+    const isCurrent = () => getChatArray_ACU() === chat && chat[0] === first
+        && currentChatFileIdentifier_ACU === chatKey && getCurrentIsolationKey_ACU() === currentIsolationKey;
+    const originalFields = new Map<any, Map<string, PropertyDescriptor | undefined>>();
+    const captureFields = (msg: any, fields: readonly string[]) => {
+        const snapshot = originalFields.get(msg) ?? new Map();
+        for (const field of fields) snapshot.set(field, Object.getOwnPropertyDescriptor(msg, field));
+        originalFields.set(msg, snapshot);
+    };
+    const metadata = isFullRangeDeletion
+        ? snapshotChatMetadataFields_ACU([CHAT_SCOPED_CONFIG_FIELD_ACU, CHAT_SHEET_GUIDE_FIELD_ACU])
+        : null;
+    const isolation = { enabled: !!settings_ACU.dataIsolationEnabled, code: settings_ACU.dataIsolationCode || '' };
 
-        if (mode === 'all') {
-            shouldDelete = true;
-        } else {
-            const isolatedData = msg.TavernDB_ACU_IsolatedData;
-            if (isolatedData && typeof isolatedData === 'object' && !Array.isArray(isolatedData) && isolatedData[currentIsolationKey]) {
-                shouldDelete = true;
-            } else if (settings_ACU.dataIsolationEnabled) {
-                if (msg.TavernDB_ACU_Identity === targetIdentity) {
-                    shouldDelete = true;
-                }
-            } else {
-                if (msg.TavernDB_ACU_Data || msg.TavernDB_ACU_SummaryData || msg.TavernDB_ACU_IndependentData || msg.TavernDB_ACU_IsolatedData) {
-                    shouldDelete = true;
+    try {
+        for (const index of targetIndices) {
+            const msg = chat[index];
+            const isolated = readIsolatedDataContainer_ACU(msg);
+            const hasCurrent = !!isolated?.[currentIsolationKey];
+            const ownsLegacy = mode === 'all' || isLegacyMatchForIsolation_ACU(msg, isolation);
+            const hasOwnedLegacyData = ownsLegacy && MESSAGE_TABLE_FIELDS_ACU.some(field =>
+                field !== 'TavernDB_ACU_IsolatedData' && Object.prototype.hasOwnProperty.call(msg, field));
+            if (mode !== 'all' && !hasCurrent && !hasOwnedLegacyData
+                && (isolation.enabled ? msg.TavernDB_ACU_Identity !== targetIdentity : !msg.TavernDB_ACU_IsolatedData)) continue;
+
+            const fieldsToDelete = MESSAGE_TABLE_FIELDS_ACU.filter(field => Object.prototype.hasOwnProperty.call(msg, field)
+                && (field === 'TavernDB_ACU_IsolatedData'
+                    ? mode === 'all' || hasCurrent
+                    : ownsLegacy || field === 'TavernDB_ACU_LocalMessageAnchor' || field === '_acu_local_template_base_state_seeded'));
+            if (!fieldsToDelete.length) continue;
+            captureFields(msg, fieldsToDelete);
+
+            if (fieldsToDelete.includes('TavernDB_ACU_IsolatedData') && isolated) {
+                const tags = mode === 'all' ? Object.values(isolated) : [isolated[currentIsolationKey]];
+                for (const tag of tags) {
+                    const manifest = tag?.summaryVectorIndexManifest || tag?.summaryVectorIndexState?.manifest;
+                    if (manifest) vectorManifestsToDeleteAfterCommit.push(manifest);
                 }
             }
+            for (const field of fieldsToDelete) delete msg[field];
+            if (mode === 'current' && hasCurrent) {
+                const remaining = { ...isolated };
+                delete remaining[currentIsolationKey];
+                if (Object.keys(remaining).length) {
+                    const original = originalFields.get(msg)?.get('TavernDB_ACU_IsolatedData')?.value;
+                    msg.TavernDB_ACU_IsolatedData = typeof original === 'string' ? JSON.stringify(remaining) : remaining;
+                }
+            }
+            deletedCount++;
         }
-
-        if (shouldDelete) {
-            let modified = false;
-            // 顶层旧版载荷只属于其 Identity 对应的隔离域：「删除当前」不得连带删掉其他标识的旧数据
-            // （与 clearAllAiTableDataForCheckpointRestore_ACU 同口径）。mode=all 才全删。
-            const ownsLegacy = mode === 'all' || isLegacyMatchForIsolation_ACU(msg, {
-                enabled: !!settings_ACU.dataIsolationEnabled,
-                code: settings_ACU.dataIsolationCode || '',
-            });
-
-            if (ownsLegacy && msg.TavernDB_ACU_Data) {
-                delete msg.TavernDB_ACU_Data;
-                modified = true;
-            }
-            if (ownsLegacy && msg.TavernDB_ACU_SummaryData) {
-                delete msg.TavernDB_ACU_SummaryData;
-                modified = true;
-            }
-            if (ownsLegacy && msg.TavernDB_ACU_IndependentData) {
-                delete msg.TavernDB_ACU_IndependentData;
-                modified = true;
-            }
-            if (ownsLegacy && msg.TavernDB_ACU_Identity !== undefined) {
-                delete msg.TavernDB_ACU_Identity;
-                modified = true;
-            }
-            // 漏删修复（C 方案步骤 1）：这两个字段在 MESSAGE_TABLE_FIELDS_ACU 权威清单中，
-            // 旧路径此前未删。删除后必须回到「从未填表」状态（与 helpers-data-merge.ts:709
-            // 的幂等闸门语义一致），因此与 Identity 同级置 modified=true 保证落盘。
-            if (msg.TavernDB_ACU_LocalMessageAnchor !== undefined) {
-                delete msg.TavernDB_ACU_LocalMessageAnchor;
-                modified = true;
-            }
-            if (msg._acu_local_template_base_state_seeded !== undefined) {
-                delete msg._acu_local_template_base_state_seeded;
-                modified = true;
-            }
-            if (msg.TavernDB_ACU_IsolatedData) {
-                if (mode === 'all') {
-                    const isolatedData = msg.TavernDB_ACU_IsolatedData;
-                    for (const key of Object.keys(isolatedData)) {
-                        await deleteVectorIndexManifestFromTagData_ACU(isolatedData[key], { deleteExternal: false, onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest) });
-                    }
-                    delete msg.TavernDB_ACU_IsolatedData;
-                    modified = true;
-                } else {
-                    if (msg.TavernDB_ACU_IsolatedData[currentIsolationKey]) {
-                        await deleteVectorIndexManifestFromTagData_ACU(msg.TavernDB_ACU_IsolatedData[currentIsolationKey], { deleteExternal: false, onManifest: manifest => vectorManifestsToDeleteAfterCommit.push(manifest) });
-                        delete msg.TavernDB_ACU_IsolatedData[currentIsolationKey];
-                        if (Object.keys(msg.TavernDB_ACU_IsolatedData).length === 0) {
-                            delete msg.TavernDB_ACU_IsolatedData;
-                        }
-                        modified = true;
-                    }
-                }
-            }
-            if (ownsLegacy && msg.TavernDB_ACU_ModifiedKeys) {
-                delete msg.TavernDB_ACU_ModifiedKeys;
-            }
-            if (ownsLegacy && msg.TavernDB_ACU_UpdateGroupKeys) {
-                delete msg.TavernDB_ACU_UpdateGroupKeys;
-            }
-
-            if (modified) {
-                deletedCount++;
-            }
-        }
-    }
 
     // 删除本地数据后必须回到「从未填表」状态：不再保留 init header-only 锚点，
     // 也不再向最新楼层写空 frame。保留它们会让 hasV2TableHistoryEvidence_ACU 判定
@@ -2097,33 +2061,28 @@ async function deleteLocalDataInChatCoreInner_ACU(
     //
     // 旧版“表头清单”固定挂在 chat[0]，与楼层范围无关，因此只在删除覆盖完整范围时清理，
     // 避免局部删除误删仍被其他楼层依赖的兼容指导数据。
-    if (isFullRangeDeletion && clearLegacyTableHeaderGuide_ACU(chat, mode, currentIsolationKey)) {
-        deletedCount++;
-    }
-
-    // 4.2 新版 guide 容器 + scope 容器（聊天级配置）随删除一并清空：
-    // - guide 容器是图 2 的污染源，必须清；
-    // - scope 容器（模板来源/presetName）也清（D-A 决策选 A）：删光后与全新会话完全等价，
-    //   模板选择回到 inherit_global（继承全局模板）。
-    if (isFullRangeDeletion) {
-        const guideBefore = peekChatSheetGuideContainer_ACU(chat);
-        const scopeBefore = peekChatScopedConfigContainer_ACU(chat);
-        setChatSheetGuideContainer_ACU(chat, null);
-        setChatScopedConfigContainer_ACU(chat, null);
-        if (guideBefore !== null || scopeBefore !== null) {
-            deletedCount++;
+        if (isFullRangeDeletion) {
+            captureFields(first, FIRST_MESSAGE_SCOPE_GUIDE_FIELDS_ACU);
+            if (clearLegacyTableHeaderGuide_ACU(chat, mode, currentIsolationKey)) deletedCount++;
+            const guideBefore = peekChatSheetGuideContainer_ACU(chat);
+            const scopeBefore = peekChatScopedConfigContainer_ACU(chat);
+            setChatSheetGuideContainer_ACU(chat, null);
+            setChatScopedConfigContainer_ACU(chat, null);
+            if (guideBefore !== null || scopeBefore !== null) deletedCount++;
         }
+        if (deletedCount > 0) await saveChatToHostStrict_ACU();
+    } catch (error) {
+        for (const [msg, fields] of originalFields) {
+            for (const [field, descriptor] of fields) {
+                if (descriptor) Object.defineProperty(msg, field, descriptor);
+                else delete msg[field];
+            }
+        }
+        if (metadata) restoreChatMetadataFields_ACU(metadata, isCurrent());
+        throw error;
     }
 
-    if (deletedCount > 0) {
-        // 有外置向量文件待删时必须严格保存：非严格保存在宿主 saveChat 缺失时只告警就返回，
-        // 引用没落盘文件却被删。
-        if (vectorManifestsToDeleteAfterCommit.length > 0) await saveChatToHostStrict_ACU();
-        else await saveChatToHost_ACU();
-        // 聊天引用已提交后才物理删除外置向量文件；保存抛错时不执行，引用保持原样。
-        await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit);
-    }
-
+    await cleanupVectorIndexManifestsAfterCommit_ACU(vectorManifestsToDeleteAfterCommit);
     return deletedCount;
 }
 

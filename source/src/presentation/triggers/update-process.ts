@@ -42,6 +42,7 @@ import {
   topLevelWindow_ACU
 } from '../../shared/env';
 import {
+  escapeHtml_ACU,
   renderStopButton_ACU
 } from '../../shared/html-helpers';
 import {
@@ -231,7 +232,7 @@ export async function proceedWithCardUpdate_ACU(
         const initialMessage = progressContext
             ? `${buildBatchProgressLabel(progressContext)}：${batchToastMessage || '正在填表，请稍候...'}`
             : (batchToastMessage || '正在填表，请稍候...');
-        const toastMessage = `<div><span class="acu-toast-progress-message">${initialMessage}</span>${stopButtonHtml}</div>`;
+        const toastMessage = `<div><span class="acu-toast-progress-message">${escapeHtml_ACU(initialMessage)}</span>${stopButtonHtml}</div>`;
         loadingToast = showToastr_ACU('info', toastMessage, {
             timeOut: 0,
             extendedTimeOut: 0,

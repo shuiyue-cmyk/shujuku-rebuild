@@ -17,6 +17,8 @@ import { validateCanonicalCheckpointSheet_ACU } from '../../shared/canonical-che
 import { resolvePhysicalTableNames_ACU } from '../../shared/sheet-identity';
 import { downgradeRowIdPrimaryKeyForLegacyReplay_ACU } from '../../shared/ddl-utils';
 import { isSqlActiveTemplateSheet_ACU } from '../../shared/sql-active-template';
+import { quoteSqlIdentifier_ACU } from '../../shared/sql-identifier-mapper';
+import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 
 /** 同步桥的元数据表名（内部使用，对用户和 AI 不可见） */
 const META_TABLE_NAME = '_acu_sheet_meta';
@@ -334,7 +336,7 @@ export class SyncBridge {
             JSON.stringify(sheet.sourceData || {}),
             JSON.stringify(sheet.updateConfig || {}),
             JSON.stringify(sheet.exportConfig || {}),
-            tableName,
+            decodeSqlIdentifier_ACU(tableName),
           ],
         ],
       );
@@ -391,12 +393,15 @@ export class SyncBridge {
   /** 从 SQLite 导出单张表为 Sheet_ACU */
   private _exportSheet(tableName: string, meta: SheetMeta): Sheet_ACU {
     // 查询所有数据
-    const queryResult = this.engine.query(`SELECT * FROM ${tableName};`);
+    const queryResult = this.engine.query(`SELECT * FROM ${quoteSqlIdentifier_ACU(tableName)};`);
 
     // 导出必须以实际创建到 runtime SQLite 的 schema 为准；meta.sourceData.ddl
     // 可能是保留给用户修复的非法原文，不能再拿它反向解释已 fallback 的物理列。
     const ddl = this.engine.getTableDDL(tableName) || '';
-    const { sqlToChinese } = buildColumnNameMap(ddl);
+    const effectiveSchema = this.runtimeEffectiveSchemas.get(meta.sheetKey);
+    const sqlToChinese = effectiveSchema && effectiveSchema.source !== 'explicit'
+      ? effectiveSchema.columnMap.sqlToDisplay
+      : buildColumnNameMap(ddl).sqlToChinese;
 
     // 转换为 content。
     // sql.js 对空表 SELECT * 可能返回空结果集且不带 columns；此时必须从 DDL 恢复列名，
@@ -492,7 +497,7 @@ export class SyncBridge {
     // 路径 3：DDL 内旧表名作为别名；唯一命中才认，多表复用同名时拒绝猜测。
     const ddlAliasMatches: SheetMeta[] = [];
     for (const meta of metaMap.values()) {
-      const ddlName = parseDDLTableName(String(meta.sourceData?.ddl || ''));
+      const ddlName = decodeSqlIdentifier_ACU(parseDDLTableName(String(meta.sourceData?.ddl || '')));
       if (ddlName && ddlName === tableName) ddlAliasMatches.push(meta);
     }
     if (ddlAliasMatches.length === 1) {

@@ -1719,12 +1719,15 @@ export class ContinuationOrchestrator_ACU {
         this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'host_send');
         const envelope = this.requireEnvelope_ACU(current);
         const task = this.requireTask_ACU(envelope);
-        if (!task.pendingHostTurn || task.pendingHostTurn.status !== 'awaiting_generation' || !identityMatchesCurrentTurn_ACU(task, identity)) {
+        const pending = task.pendingHostTurn;
+        const retryNotSent = code === 'CONTINUATION_HOST_INPUT_UNAVAILABLE'
+          && task.status === 'running' && pending?.status === 'retry_ready';
+        if (!pending || (pending.status !== 'awaiting_generation' && !retryNotSent) || !identityMatchesCurrentTurn_ACU(task, identity)) {
           throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'host_send', '宿主发送失败已不属于当前轮次', false));
         }
         const now = this.dependencies.now();
         const error = createContinuationError_ACU(code, 'host_send', message, false);
-        result = { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, stopReason, lastError: error, pendingHostTurn: { ...task.pendingHostTurn, status: 'exhausted' }, timeline: [...task.timeline, this.timeline_ACU('failed', now, { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, errorCode: error.code })] } };
+        result = { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, stopReason, lastError: error, pendingHostTurn: { ...pending, status: retryNotSent ? 'retry_ready' : 'exhausted' }, timeline: [...task.timeline, this.timeline_ACU('failed', now, { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, errorCode: error.code })] } };
         return result;
       }, { chatIdentity });
       this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'host_send');

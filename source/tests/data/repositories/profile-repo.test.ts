@@ -51,6 +51,7 @@ import {
   readProfileSettingsFromStorage_ACU,
   backupProfileTemplateRawBeforeDegradation_ACU,
   sanitizeSettingsForProfileSave_ACU,
+  writeProfileSettingsToStorage_ACU,
 } from '../../../src/data/repositories/profile-repo';
 
 beforeEach(() => {
@@ -129,6 +130,21 @@ describe('saveGlobalMeta_ACU', () => {
 
 // ═══ readProfileSettingsFromStorage_ACU ═══
 describe('readProfileSettingsFromStorage_ACU', () => {
+  it('设置与全局元数据无法序列化时保留上一份存档', () => {
+    const previousSettings = '{"enabled":true}';
+    const previousMeta = '{"activeIsolationCode":"saved"}';
+    mockStore._store.set('acu_settings_saved', previousSettings);
+    mockStore._store.set('acu_global_meta', previousMeta);
+    const meta = loadGlobalMeta_ACU();
+    meta.circular = meta;
+
+    expect(saveGlobalMeta_ACU()).toBe(false);
+    expect(writeProfileSettingsToStorage_ACU('saved', { value: BigInt(1) })).toBe(false);
+    expect(() => sanitizeSettingsForProfileSave_ACU({ value: BigInt(1) })).toThrow();
+    expect(mockStore._store.get('acu_global_meta')).toBe(previousMeta);
+    expect(mockStore._store.get('acu_settings_saved')).toBe(previousSettings);
+    delete meta.circular;
+  });
 
   it('无效 JSON 返回 null', () => {
     mockStore._store.set('acu_settings_code_1', 'bad json');

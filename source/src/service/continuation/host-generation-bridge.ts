@@ -159,7 +159,7 @@ export class ContinuationHostGenerationBridge_ACU {
     };
     // 等保存完成才触发宿主发送，确保重启后仍能识别已发出回合。保存期间聊天边界变化时暂停发送。
     await runtime.recordHostTurn({ identity: prepared.identity, capture });
-    if (!isHostSendBoundaryIntact_ACU(runtime.getChat(), capture)) {
+    if (prepared.identity.chatIdentity !== runtime.getChatIdentity() || !isHostSendBoundaryIntact_ACU(runtime.getChat(), capture)) {
       try { await runtime.pauseForHostResultFailure(prepared.identity); } catch { /* state already changed */ }
       return false;
     }
@@ -167,7 +167,7 @@ export class ContinuationHostGenerationBridge_ACU {
     this.sendingIdentity = prepared.identity;
     this.notifyStateChanges_ACU();
     try {
-      if (!this.dependencies.hostInput.send(prepared.instruction.instruction)) {
+      if (!this.tryHostInput_ACU(() => this.dependencies.hostInput.send(prepared.instruction.instruction))) {
         this.consumeArmedAttempt_ACU(prepared.identity);
         await runtime.pauseForHostInputFailure(prepared.identity);
         return false;
@@ -175,6 +175,14 @@ export class ContinuationHostGenerationBridge_ACU {
       return true;
     } finally {
       this.sendingIdentity = null;
+    }
+  }
+
+  private tryHostInput_ACU(send: () => boolean): boolean {
+    try {
+      return send();
+    } catch {
+      return false;
     }
   }
 
@@ -444,7 +452,13 @@ export class ContinuationHostGenerationBridge_ACU {
     }
     const action = await this.dependencies.runtime.retryCurrentTurn();
     if (!action.retryHostGeneration) return;
-    await this.retryHostGeneration();
+    if (await this.retryHostGeneration()) return;
+    const current = this.dependencies.runtime.readPendingHostTurn();
+    if (!this.retryInFlight_ACU && current?.taskRunning && current.pending.status === 'retry_ready'
+        && current.pending.identity.attemptId === identity.attemptId
+        && this.dependencies.runtime.getChatIdentity() === identity.chatIdentity) {
+      await this.dependencies.runtime.pauseForHostInputFailure(identity);
+    }
   }
 
   /**
@@ -522,7 +536,7 @@ export class ContinuationHostGenerationBridge_ACU {
     this.sendingIdentity = snapshot.pending.identity;
     this.notifyStateChanges_ACU();
     try {
-      if (!this.dependencies.hostInput.retryGeneration(mode)) {
+      if (!this.tryHostInput_ACU(() => this.dependencies.hostInput.retryGeneration(mode))) {
         this.localRetryClaim = null;
         this.consumeArmedAttempt_ACU(snapshot.pending.identity);
         await runtime.pauseForHostInputFailure(snapshot.pending.identity);

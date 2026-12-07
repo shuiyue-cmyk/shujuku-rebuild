@@ -6,7 +6,7 @@
  */
 
 import { logWarn_ACU } from './utils';
-import { mapSqlColumnIdentifiers_ACU } from './sql-identifier-mapper';
+import { formatSqlIdentifier_ACU, mapSqlColumnIdentifiers_ACU } from './sql-identifier-mapper';
 import type { Sheet_ACU } from './models/table-data';
 
 // ═══════════════════════════════════════════════════════════════
@@ -36,7 +36,7 @@ export function rebindCreateTableName_ACU(ddl: string, tableName: string): strin
   }
   const bounds = findCreateTableDefinitionBounds_ACU(value);
   if (!bounds) throw new Error('无法解析 CREATE TABLE 语句，不能重绑定 runtime 表名。');
-  return `${value.slice(0, bounds.tableNameStart)}${replacement}${value.slice(bounds.tableNameEnd)}`;
+  return `${value.slice(0, bounds.tableNameStart)}${formatSqlIdentifier_ACU(replacement)}${value.slice(bounds.tableNameEnd)}`;
 }
 
 /**

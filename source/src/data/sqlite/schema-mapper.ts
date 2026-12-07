@@ -15,8 +15,10 @@ import {
   logDebug_ACU
 } from '../../shared/utils';
 import {
+  formatSqlIdentifier_ACU,
   mapSqlColumnIdentifiers_ACU
 } from '../../shared/sql-identifier-mapper';
+import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 import {
   normalizeSqlStructure,
   normalizeConstrainedValue
@@ -66,7 +68,7 @@ export function generateDDL(sheet: Sheet_ACU, fallbackTableName?: string): strin
   const headers = sheet.content?.[0];
   if (!Array.isArray(headers) || headers.length === 0) {
     const tblName = fallbackTableName || sheet.uid || 'unknown_table';
-    return `CREATE TABLE ${sanitizeIdentifier(tblName)} (\n  row_id INTEGER PRIMARY KEY -- 行号\n);`;
+    return `CREATE TABLE ${formatSqlIdentifier_ACU(sanitizeIdentifier(tblName))} (\n  row_id INTEGER PRIMARY KEY -- 行号\n);`;
   }
 
   const tblName = fallbackTableName || sheet.uid || 'unknown_table';
@@ -203,7 +205,7 @@ export function generateFallbackDDL(tableName: string, headers: (string | null)[
     if (mapping.isRowId) {
       lines.push('  row_id INTEGER PRIMARY KEY -- 行号');
     } else {
-      lines.push(`  ${mapping.sqlName} TEXT -- ${mapping.displayName}`);
+      lines.push(`  ${mapping.sqlName} TEXT -- ${mapping.displayName.replace(/[\r\n]+/g, ' ')}`);
     }
   }
 
@@ -225,7 +227,7 @@ export function generateFallbackDDL(tableName: string, headers: (string | null)[
     return line; // 最后一行不加逗号
   });
 
-  return `CREATE TABLE ${sanitizeIdentifier(tableName)} (\n${formattedLines.join('\n')}\n);`;
+  return `CREATE TABLE ${formatSqlIdentifier_ACU(sanitizeIdentifier(tableName))} (\n${formattedLines.join('\n')}\n);`;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -256,8 +258,8 @@ export function generateInserts(sheet: Sheet_ACU, tableName?: string, plan?: She
   logDebug_ACU(`[Schema] generateInserts: 表=${tblName}, 数据行数=${content.length - 1}`);
 
   const resolvedPlan = plan || createSheetInsertPlan(sheet);
-  const columnNames = resolvedPlan.mappings.map(mapping => sanitizeIdentifier(mapping.sqlName)).join(', ');
-  const insertPrefix = `INSERT INTO ${sanitizeIdentifier(tblName)} (${columnNames}) VALUES (`;
+  const columnNames = resolvedPlan.mappings.map(mapping => formatSqlIdentifier_ACU(mapping.sqlName)).join(', ');
+  const insertPrefix = `INSERT INTO ${formatSqlIdentifier_ACU(decodeSqlIdentifier_ACU(tblName))} (${columnNames}) VALUES (`;
 
   const statements: string[] = [];
 

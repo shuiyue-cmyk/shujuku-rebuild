@@ -76,38 +76,13 @@ function getWorkerCode(): string {
     try {
       let result = null;
       if (req.type === 'worldbookScan') {
-        const { allEntries, baseScanText, constantUids, forcedKeys, skillKeys } = req.payload;
-        const constantSet = new Set(constantUids);
-        const forcedSet = new Set(forcedKeys);
-        const skillSet = new Set(skillKeys);
-        const keywordEntries = allEntries.filter(entry => {
-          const uidKey = entry.bookName + '\\u0000' + entry.uid;
-          if (constantSet.has(uidKey)) return false;
-          if (forcedSet.has(uidKey)) return false;
-          if (skillSet.has(uidKey)) return false;
-          return true;
-        });
-        // 预小写并建树
-        const allKeywords = [];
-        const entryKeyMap = new Map();
-        for (const entry of keywordEntries) {
-          const toArr = (v) => {
-            if (Array.isArray(v)) return v.filter(x => typeof x === 'string' && x.trim());
-            if (typeof v === 'string' && v.trim()) return [v];
-            return [];
-          };
-          const arr = [...toArr(entry.key), ...toArr(entry.keys)];
-          const dedup = [...new Set(arr)].map(k => k.toLowerCase()).filter(Boolean);
-          entryKeyMap.set(entry.bookName + '\\u0000' + entry.uid, dedup);
-          for (const kw of dedup) allKeywords.push(kw);
-        }
-        const uniqKeywords = [...new Set(allKeywords)];
+        const { allEntries, baseScanText, triggeredIndexes, keywordEntries } = req.payload;
+        const uniqKeywords = [...new Set(keywordEntries.flatMap(entry => entry.keywords))];
         const kwToIdx = new Map(uniqKeywords.map((k,i)=>[k,i]));
         const trie = uniqKeywords.length ? buildAhoTrie(uniqKeywords) : null;
         let base = baseScanText.toLowerCase();
         const baseFoundSet = trie && uniqKeywords.length ? ahoSearch(base, trie) : new Set();
-        const triggered = new Set(constantUids);
-        forcedKeys.forEach(k => triggered.add(k));
+        const triggered = new Set(triggeredIndexes);
         let keywordRemaining = keywordEntries.slice();
         let depth = 0;
         const MAX_DEPTH = 10;
@@ -115,8 +90,8 @@ function getWorkerCode(): string {
           depth++;
           // 构建 fullSearchText
           let recursionContent = '';
-          for (const uid of triggered) {
-            const ent = allEntries.find(e => (e.bookName + '\\u0000' + e.uid) === uid);
+          for (const index of triggered) {
+            const ent = allEntries[index];
             if (ent && !ent.prevent_recursion) recursionContent += '\\n' + (ent.content || '');
           }
           const fullText = (base + '\\n' + recursionContent.toLowerCase());
@@ -127,15 +102,11 @@ function getWorkerCode(): string {
           let changed = false;
           const nextRemaining = [];
           for (const entry of keywordRemaining) {
-            const uidKey = entry.bookName + '\\u0000' + entry.uid;
-            const kws = entryKeyMap.get(uidKey) || [];
-            let hit = false;
-            if (entry.exclude_recursion) {
-              hit = kws.some(kw => baseFoundSet.has(kwToIdx.get(kw)));
-            } else {
-              hit = kws.some(kw => foundSet.has(kwToIdx.get(kw)));
+            const matches = allEntries[entry.index].exclude_recursion ? baseFoundSet : foundSet;
+            if (entry.keywords.some(kw => matches.has(kwToIdx.get(kw)))) {
+              triggered.add(entry.index);
+              changed = true;
             }
-            if (hit) { triggered.add(uidKey); changed = true; }
             else nextRemaining.push(entry);
           }
           if (!changed) break;

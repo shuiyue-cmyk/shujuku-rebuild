@@ -59,6 +59,14 @@ function createHarness(options: { tags?: string; chat?: any[]; pending?: any; se
 describe('ContinuationHostGenerationBridge_ACU', () => {
   const prepared: any = { identity, instruction: { instruction: '最终普通文本' } };
 
+  it('宿主发送抛出异常时暂停续写并释放待认领状态', async () => {
+    const h = createHarness();
+    h.hostInput.send.mockImplementation(() => { throw new Error('adapter unavailable'); });
+
+    await expect(h.bridge.send(prepared)).resolves.toBe(false);
+    expect(h.runtime.pauseForHostInputFailure).toHaveBeenCalledWith(identity);
+    expect(h.bridge.invalidateStartedByChat(identity.chatIdentity)).toBe(false);
+  });
   it('persists identity before host send, then uniquely confirms the matching materialized reply', async () => {
     const h = createHarness();
     h.hostInput.send.mockImplementation(() => { h.bridge.onGenerationStarted(7); return true; });

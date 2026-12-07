@@ -223,8 +223,6 @@ function _acuNormalizeToastArgs_ACU(type: any, message: any, titleOrOptions: any
     } catch (e) { return false; }
   })();
   const finalOptions = {
-    // C8：默认转义 HTML（防 toast 内容注入 XSS）；需要富文本的调用方显式传 escapeHtml:false
-    escapeHtml: options.escapeHtml !== undefined ? !!options.escapeHtml : true,
     closeButton: true,
     progressBar: true,
     newestOnTop: true,
@@ -234,6 +232,7 @@ function _acuNormalizeToastArgs_ACU(type: any, message: any, titleOrOptions: any
     toastClass: `toast acu-toast acu-toast--${type}`,
     positionClass: isNarrow ? 'toast-top-center' : 'toast-top-right',
     ...options,
+    escapeHtml: options.escapeHtml !== false,
   };
   finalOptions.toastClass = withRequiredToastClasses_ACU(finalOptions.toastClass, type);
   return { title, finalOptions };
@@ -275,12 +274,6 @@ function _acuShouldShowToast_ACU(type: any, title: any, message: any, options: a
   }
 }
 
-// ═══ 富文本净化（toast repair 路径专用，v9.1.8）═══
-// repairEscapedMessage 用 innerHTML 重写消息节点，message 内容此前未经过任何过滤；
-// 虽然调用方都是插件内部代码，但宿主/美化脚本注入的 toastr 替换实现可能把任意
-// 字符串送进该路径。这里按白名单净化后再注入，骰子/美化的富文本形状
-// （div/span/table + style/class）必须原样通过，输出不变（0214ca7 契约）。
-
 /** 允许保留的标签：既有富文本用例（optimization-ui 的 div/br/small/button、plot-planning 的
  * div/span/button、骰子形状 div/span/table）+ 常规排版标签。button 必须保留，否则
  * qrf-abort-btn / acu-opt-stop-btn 等中止按钮会被剥掉导致功能回归。 */
@@ -297,11 +290,16 @@ const TOAST_HTML_REMOVE_TAGS_ACU: ReadonlySet<string> = new Set([
   'audio', 'video', 'source', 'track', 'applet', 'frame', 'frameset', 'dialog', 'portal', 'slot', 'title',
 ]);
 
-/** 无条件保留的安全属性；on* 事件属性一律剥除。id 必须保留：repair 重写发生在
- * onShown 之后、调用方按 id 绑定按钮（#acu-opt-stop-btn 等）之前/之后均需能找到。 */
 const TOAST_HTML_SAFE_ATTRS_ACU: ReadonlySet<string> = new Set([
-  'style', 'class', 'id', 'colspan', 'rowspan', 'width', 'height', 'align', 'valign', 'title',
+  'class', 'colspan', 'rowspan', 'width', 'height', 'align', 'valign', 'title',
 ]);
+
+function filterToastStyle_ACU(style: string): string {
+  const allowed = /^(?:align-items|justify-content|display|gap|opacity|cursor|color|background-color|font-(?:weight|size|style)|line-height|text-align|white-space|border(?:-collapse|-radius|-color|-style|-width)?|(?:padding|margin)(?:-top|-right|-bottom|-left)?)\s*:\s*[-#.%\w\s]+$/i;
+  const declarations = style.split(';');
+  const safe = declarations.filter(declaration => !declaration.trim() || allowed.test(declaration.trim()));
+  return safe.join(';').trim();
+}
 
 /** URL 白名单：http(s) 绝对地址；img 额外放行非 SVG 位图 data:image/*（SVG 可带脚本，不放行）。
  * 归一化时剥掉所有控制符与空白，防 java\tscript: 之类混淆绕过。 */
@@ -318,8 +316,7 @@ function _acuIsSafeToastUrl_ACU(value: string, allowDataImage: boolean): boolean
 
 /**
  * 按白名单净化富文本 toast 标记：危险标签连内容移除、未知标签解包保留文本、
- * on* 事件属性剥除、javascript:/data:(非图片) URL 的 href/src 剥除；style/class
- * 保留（骰子/美化依赖）。非浏览器环境（无 DOMParser）返回空串（宁可不渲染富文本）。
+ * 保留插件按钮所需的标识和排版。非浏览器环境返回空串。
  */
 export function sanitizeToastHtml_ACU(raw: string): string {
   if (typeof DOMParser === 'undefined') return '';
@@ -344,6 +341,19 @@ export function sanitizeToastHtml_ACU(raw: string): string {
       for (const attr of Array.from(el.attributes)) {
         const name = attr.name.toLowerCase();
         if (name.startsWith('on')) { el.removeAttribute(attr.name); continue; }
+        if (name === 'id' || name === 'type') {
+          const allowed = tag === 'button' && (name === 'id'
+            ? /^(?:acu|qrf)-[a-z0-9_-]+$/i.test(attr.value)
+            : attr.value === 'button');
+          if (!allowed) el.removeAttribute(attr.name);
+          continue;
+        }
+        if (name === 'style') {
+          const safe = filterToastStyle_ACU(attr.value);
+          if (safe) el.setAttribute(name, safe);
+          else el.removeAttribute(name);
+          continue;
+        }
         // href/src 先于通用白名单判定：按标签 + URL 白名单决定去留
         if (name === 'href') {
           if (tag !== 'a' || !_acuIsSafeToastUrl_ACU(attr.value, false)) el.removeAttribute(attr.name);
@@ -383,21 +393,19 @@ export function showToastr_ACU(type: string, message: string, titleOrOptions: an
   // 实现并忽略该选项、把 message 按纯文本转义（用户可见 <div><span…> 字面量）。
   // 渲染后检测消息节点是否被转义，是则用我们自己的受信标记重写。
   // 双保险：onShown 钩子 + 400ms 定时兜底（被替换的 toastr 可能不回调 onShown）。
-  const wantsHtml = finalOptions.escapeHtml === false && /<[^>]+>/.test(String(message));
-  if (wantsHtml) {
+  const renderHtml = finalOptions.escapeHtml === false;
+  const safeMessage = renderHtml ? sanitizeToastHtml_ACU(message) : message;
+  if (renderHtml && /<[^>]+>/.test(safeMessage)) {
     const repairEscapedMessage = (): void => {
       try {
-        const raw = String(message);
-        const prefix = raw.replace(/\s+/g, ' ').slice(0, 40);
+        const prefix = safeMessage.replace(/\s+/g, ' ').slice(0, 40);
         const candidates = typeof document !== 'undefined'
           ? Array.from(document.querySelectorAll('.acu-toast .toast-message'))
           : [];
         for (const el of candidates) {
           const text = (el.textContent || '').replace(/\s+/g, ' ');
           if (!el.children.length && text.startsWith(prefix)) {
-            // v9.1.8：白名单净化后再注入（剥 script/iframe/on*/javascript: 等），
-            // 骰子/美化形状 div/span/table+style 经白名单原样通过，渲染输出不变。
-            el.innerHTML = sanitizeToastHtml_ACU(raw);
+            el.innerHTML = safeMessage;
             break;
           }
         }
@@ -410,7 +418,7 @@ export function showToastr_ACU(type: string, message: string, titleOrOptions: an
     };
     setTimeout(repairEscapedMessage, 400);
   }
-  return (toastr_API_ACU as unknown as Record<string, (message: string, title: string, options: Record<string, unknown>) => JQuery<HTMLElement> | null>)[type]?.(message, title, finalOptions) ?? null;
+  return (toastr_API_ACU as unknown as Record<string, (message: string, title: string, options: Record<string, unknown>) => JQuery<HTMLElement> | null>)[type]?.(safeMessage, renderHtml ? escapeHtml_ACU(title) : title, finalOptions) ?? null;
 }
 
 let hostToastActionSeq_ACU = 0;

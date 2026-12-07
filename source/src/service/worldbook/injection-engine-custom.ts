@@ -497,7 +497,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                           keywordList.forEach((k: string) => {
                               const colIndex = headers.indexOf(k);
                               if (colIndex !== -1) {
-                                  const rawRowData = rows[i] || [];
+                                  const rawRowData = effectiveRows[i] || [];
                                   const cellContent = rawRowData[colIndex];
                                   if (cellContent) { keys.push(...splitKeywordsByComma_ACU(cellContent)); }
                               } else { keys.push(k); }
@@ -639,7 +639,7 @@ function buildCustomEntryPatch_ACU(existing: Record<string, any>, desired: Recor
                       mergedEntriesMap[mergeKey].tableHeaders = [];
                   }
                   mergedEntriesMap[mergeKey].tableHeaders.push({ name: tableName, headers: headers });
-                  const rowsOnly = rows.map((row: any[]) => `| ${row.join(' | ')} |`).join('\n');
+                  const rowsOnly = effectiveRows.map((row: any[]) => `| ${row.join(' | ')} |`).join('\n');
                   mergedEntriesMap[mergeKey].tableContents.push(rowsOnly);
                   
                   if (config.preventRecursion === false) {

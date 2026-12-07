@@ -44,13 +44,18 @@
                   <tr v-if="!sqlFlow.result.value.values.length">
                     <td :colspan="Math.max(sqlFlow.result.value.columns.length, 1)" class="ub-at__empty">查询成功，没有返回行</td>
                   </tr>
-                  <tr v-for="(row, rowIndex) in sqlFlow.result.value.values" :key="rowIndex">
+                  <tr v-for="(row, rowIndex) in visibleSqlRows" :key="rowIndex">
                     <td v-for="(cell, cellIndex) in row" :key="cellIndex" :class="{ 'is-null': cell === null }">{{ formatSqlCell(cell) }}</td>
                   </tr>
                 </tbody>
               </table>
             </div>
             <p class="ub-at__meta">{{ sqlFlow.result.value.rowCount }} 行 · {{ sqlFlow.result.value.elapsedMs }}ms</p>
+            <nav v-if="sqlPageCount > 1" class="ub-at__row" aria-label="查询结果分页">
+              <UbButton size="sm" :disabled="sqlPage === 1" @click="sqlPage--">上一页</UbButton>
+              <span class="ub-at__meta" aria-live="polite">第 {{ sqlPage }} / {{ sqlPageCount }} 页</span>
+              <UbButton size="sm" :disabled="sqlPage === sqlPageCount" @click="sqlPage++">下一页</UbButton>
+            </nav>
           </template>
         </div>
 
@@ -159,7 +164,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { buildDebugIssueUrl_ACU } from '../../presentation-v2/composables/debug-issue-link';
 import { resolveLogErrorHint, type LogErrorHint } from '../../presentation-v2/composables/log-error-hints';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
@@ -183,6 +188,14 @@ import UbTextarea from '../ui/UbTextarea.vue';
 import ApiCallLogSection from '../parts/ApiCallLogSection.vue';
 
 const sqlFlow = useSqlConsole();
+const sqlPageSize = 100;
+const sqlPage = ref(1);
+const sqlPageCount = computed(() => Math.ceil(sqlFlow.result.value.values.length / sqlPageSize));
+const visibleSqlRows = computed(() => {
+  const start = (sqlPage.value - 1) * sqlPageSize;
+  return sqlFlow.result.value.values.slice(start, start + sqlPageSize);
+});
+watch(sqlFlow.result, () => { sqlPage.value = 1; }, { flush: 'sync' });
 const logFlow = useLogViewer();
 const debugFlow = useDebugPanel();
 const dialogStore = useDialogStore();

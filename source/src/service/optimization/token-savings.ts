@@ -125,7 +125,7 @@ function readJson(response: string | null): Record<string, unknown> | null {
 }
 
 function preservesAnchors(original: string, candidate: string): boolean {
-  const tags = /<!--[\s\S]*?-->|<\/?[a-z][\w:.-]*(?:\s+[^<>]*?)?\s*\/?>|{{[\s\S]*?}}/gi;
+  const tags = /<!--[\s\S]*?-->|<\/?[a-z][\w:.-]*(?:\s[^<>]*|\/)?>|{{[\s\S]*?}}/gi;
   const numbers = /[+-]?\d+(?:[.,:/-]\d+)*(?:[%％])?/g;
   const identifiers = /(?:\bstat_data(?:\.[\p{L}\p{N}_]+)+|\b[a-z][\w]*_[\w]+)[a-z0-9_]*/giu;
   const yamlHeader = /^[^\r\n]+:\s*[|>][-+]?\r?\n/;

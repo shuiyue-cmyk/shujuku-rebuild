@@ -71,7 +71,7 @@ export interface TableChatPersistOptions_ACU {
 
 const TABLE_PERSIST_COMMIT_MODEL_REQUIRED_ACU = 'Table persistence requires table update commit model; direct unsafe writes are not allowed.';
 
-export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table_write'): Promise<{
+export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table_write', holdingCommitLock?: TableWriteTransactionContext_ACU): Promise<{
   success: boolean;
   migrated?: boolean;
   data?: TableDataObject_ACU | null;
@@ -81,6 +81,10 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   if (!Array.isArray(chat) || chat.length === 0) return { success: true, migrated: false };
 
   const isolationKey = getCurrentIsolationKey_ACU();
+  const firstMessage = chat[0];
+  const chatKey = currentChatFileIdentifier_ACU;
+  const scopeIsCurrent = () => getChatArray_ACU() === chat && chat[0] === firstMessage
+    && currentChatFileIdentifier_ACU === chatKey && getCurrentIsolationKey_ACU() === isolationKey;
   const isolationConfig = {
     enabled: settings_ACU.dataIsolationEnabled,
     code: settings_ACU.dataIsolationCode,
@@ -91,6 +95,7 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
   logWarn_ACU(`[LegacyMigrationGate] ${reason}: detected legacy-v1 before write, migrating first. reason=${strategy.reason}${strategy.warning ? `; warning=${strategy.warning}` : ''}`);
   const mergedLegacyData = await mergeAllIndependentTablesLegacyV1_ACU();
   const sourceInventory = consumeLastMergeSourceInventory_ACU();
+  if (!scopeIsCurrent()) return { success: false, error: '旧存储迁移期间已切换聊天。' };
   if (!mergedLegacyData || !Object.keys(mergedLegacyData).some(k => k.startsWith('sheet_'))) {
     return { success: false, error: '旧存储迁移失败：无法从 legacy-v1 合并出有效表格数据。' };
   }
@@ -101,7 +106,9 @@ export async function ensureLegacyStorageMigratedBeforeWrite_ACU(reason = 'table
     isolationConfig,
     skipUpdateFloors: settings_ACU.skipUpdateFloors,
     sourceInventory,
+    holdingCommitLock,
   });
+  if (!scopeIsCurrent()) return { success: false, error: '旧存储迁移期间已切换聊天。' };
   if (!migrationResult.migrated) {
     return { success: false, error: `旧存储迁移到 V2 失败: ${migrationResult.error || '未执行迁移'}` };
   }
@@ -180,7 +187,7 @@ async function persistTablesToChatMessageWithLockOption_ACU(
     });
 
     if (strategy.mode === 'legacy-v1') {
-      const migration = await ensureLegacyStorageMigratedBeforeWrite_ACU('persistTablesToChatMessage');
+      const migration = await ensureLegacyStorageMigratedBeforeWrite_ACU('persistTablesToChatMessage', options.transactionContext);
       if (!migration.success) {
         const message = migration.error || 'legacy-v1 table storage migration failed before write.';
         logError_ACU(message);

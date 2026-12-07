@@ -302,7 +302,7 @@ export function migrateKeyToTavernStorageIfNeeded_ACU(key: string): boolean {
     if (!ALLOW_LEGACY_LOCALSTORAGE_MIGRATION_ACU || !legacyLocalStorage_ACU) return false;
     const legacy = legacyLocalStorage_ACU.getItem(key);
     if (legacy !== null && typeof legacy !== 'undefined') {
-        store.setItem(key, legacy);
+        if (!store.setItem(key, legacy) || store._lastPersistenceStatus !== 'saved') return false;
         try { legacyLocalStorage_ACU.removeItem(key); } catch (e) { /* ignore */ }
         return true;
     }

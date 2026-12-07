@@ -741,6 +741,26 @@ describe('loadSettings_ACU', () => {
     mockReadProfileTemplate.mockReturnValue(null);
   });
 
+  it('旧设置迁移时保存标记失败，保留设置和模板并允许后续重试', () => {
+    const removeItem = vi.fn();
+    mockGlobalMeta.migratedLegacySingleStore = false;
+    mockGetConfigStorage.mockReturnValue({
+      _isTavern: true,
+      _lastPersistenceStatus: 'saved',
+      getItem: (key: string) => key === 'ACU_ALL_SETTINGS' ? '{"maxConcurrentGroups":3}' : CUSTOM_TEMPLATE_STR_ACU,
+      removeItem,
+    });
+    mockWriteProfileSettings.mockReturnValueOnce(true);
+    mockWriteProfileTemplate.mockReturnValueOnce(true);
+    mockSaveGlobalMeta.mockReturnValueOnce(false);
+
+    loadSettings_ACU();
+
+    expect(mockWriteProfileSettings).toHaveBeenCalledWith('', expect.objectContaining({ maxConcurrentGroups: 3 }));
+    expect(mockWriteProfileTemplate).toHaveBeenCalledWith('', CUSTOM_TEMPLATE_STR_ACU);
+    expect(mockGlobalMeta.migratedLegacySingleStore).toBe(false);
+    expect(removeItem).not.toHaveBeenCalled();
+  });
   it('无保存设置时使用默认值', () => {
     loadSettings_ACU();
     // _set_settings_ACU 应被调用，传入默认设置

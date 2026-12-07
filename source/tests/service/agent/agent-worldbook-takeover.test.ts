@@ -1309,7 +1309,7 @@ describe('agent worldbook takeover native trigger suppression', () => {
     expect(getPlotAgentWorldbookSnapshot_ACU().active).toBe(true);
   });
 
-  it('full restore 在读取世界书失败时报告所有待恢复 UID 为失败并保留 pending 账本', async () => {
+  it('读取世界书失败后保留待恢复条目，并可再次恢复', async () => {
     mockEntriesByBook.set('角色A世界书', [
       { uid: 1, enabled: false, keys: ['新钥匙A'], type: 'selective', comment: '普通条目A', content: '内容A' },
       { uid: 2, enabled: false, keys: ['新钥匙B'], type: 'selective', comment: '普通条目B', content: '内容B' },
@@ -1347,12 +1347,13 @@ describe('agent worldbook takeover native trigger suppression', () => {
       active: true,
       books: {
         角色A世界书: [
-          expect.objectContaining({ uid: 1, takeoverStatus: 'pending' }),
-          expect.objectContaining({ uid: 2, takeoverStatus: 'pending' }),
+          expect.objectContaining({ uid: 1, takeoverStatus: 'applied' }),
+          expect.objectContaining({ uid: 2, takeoverStatus: 'applied' }),
         ],
       },
     });
     expect(getPlotAgentWorldbookSnapshot_ACU()).toEqual(mockStateSnapshot.current);
+    await expect(restoreWorldbookGreenlights_ACU({ cleanupMode: 'full' })).resolves.toMatchObject({ restored: 2, failed: 0 });
   });
 
 
@@ -2082,6 +2083,18 @@ describe('Agent 世界书失败隔离（1.3.6）', () => {
     expect(mockSetLorebookEntries).not.toHaveBeenCalled();
     expect(mockEntriesByBook.get('角色A世界书')![0].enabled).toBe(false);
     expect(mockWriteAgentWorldbookState).not.toHaveBeenCalled();
+  });
+
+  it.each(['{"unfinished":', '{"books":[]}'])('丢弃无效恢复日志后仍允许下次写入', async raw => {
+    const removeItem = vi.fn();
+    vi.stubGlobal('localStorage', { getItem: () => raw, removeItem });
+    try {
+      await expect(reconcileInterruptedGreenlightWrites_ACU()).resolves.toBeUndefined();
+      expect(removeItem).toHaveBeenCalledWith('unbirthdb.pending-worldbook-greenlights.v1');
+      expect(mockSetLorebookEntries).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each(['取消', '重开'])('跨书放行写完第一本后%s会撤销未完成的临时放行', async interruption => {

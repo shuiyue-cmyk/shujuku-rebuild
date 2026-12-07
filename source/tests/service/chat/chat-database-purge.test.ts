@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   chat: [] as any[],
+  chatKey: 'chat-1',
   saveStrict: vi.fn(), transaction: vi.fn(), setScope: vi.fn(), setGuide: vi.fn(),
   restoreMetadata: vi.fn(), clearRuntime: vi.fn(), deleteVector: vi.fn(), deleteEntries: vi.fn(),
   clearHotCache: vi.fn(), clearFlushTasks: vi.fn(), safeGc: vi.fn(),
@@ -24,7 +25,7 @@ vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
 }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
   CHAT_SCOPED_CONFIG_FIELD_ACU: 'TavernDB_ACU_ScopedConfig', CHAT_SHEET_GUIDE_FIELD_ACU: 'TavernDB_ACU_InternalSheetGuide',
-  getActiveChatStorageIdentity_ACU: () => 'chat-1',
+  getActiveChatStorageIdentity_ACU: () => mocks.chatKey,
   peekChatScopedConfigContainer_ACU: () => null, peekChatSheetGuideContainer_ACU: () => null,
   snapshotChatMetadataFields_ACU: () => ({ fields: [] }), restoreChatMetadataFields_ACU: mocks.restoreMetadata,
   setChatScopedConfigContainer_ACU: (chat: any[], value: any) => {
@@ -66,6 +67,7 @@ vi.mock('../../../src/shared/utils', () => ({ logDebug_ACU: vi.fn(), logWarn_ACU
 import { purgeCurrentChatDatabaseState_ACU } from '../../../src/service/chat/chat-database-purge';
 
 beforeEach(() => {
+  mocks.chatKey = 'chat-1';
   vi.clearAllMocks(); mocks.saveStrict.mockResolvedValue(undefined);
   mocks.transaction.mockImplementation((_options: any, task: any) => task());
   mocks.deleteVector.mockResolvedValue(undefined); mocks.worldbookAvailable.mockReturnValue(false);
@@ -76,6 +78,19 @@ beforeEach(() => {
 });
 
 describe('purgeCurrentChatDatabaseState_ACU', () => {
+  it('保存期间切聊后只清理原聊天的向量索引', async () => {
+    mocks.chat = [{ TavernDB_ACU_IsolatedData: { '': { storageFrame: { summaryVectorIndexFrame: { sourceTableKey: 'sheet_summary' } } } } }];
+    mocks.saveStrict.mockImplementationOnce(async () => {
+      mocks.chat[0] = { TavernDB_ACU_Data: { sheet_new: {} } };
+      mocks.chatKey = 'chat-2';
+    });
+
+    await expect(purgeCurrentChatDatabaseState_ACU()).resolves.toMatchObject({ saved: true });
+    expect(mocks.clearHotCache).toHaveBeenCalledExactlyOnceWith({ chatKey: 'chat-1', isolationKey: 'default', sourceTableKey: 'sheet_summary' });
+    expect(mocks.chat[0].TavernDB_ACU_Data).toEqual({ sheet_new: {} });
+    expect(mocks.clearRuntime).not.toHaveBeenCalled();
+    expect(mocks.loadOrCreate).not.toHaveBeenCalled();
+  });
   it('清空全部消息（含用户首条）且保留正文和 qrf_plot 业务字段', async () => {
     mocks.chat = [
       { is_user: true, mes: '用户正文', qrf_plot: { keep: true }, TavernDB_ACU_Data: { sheet_0: {} }, TavernDB_ACU_ScopedConfig: {} },

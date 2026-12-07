@@ -1073,12 +1073,19 @@ async function restoreSnapshotEntries_ACU(
 
 async function collectRecoveredPendingSnapshotUpdates_ACU(
   snapshot: AgentWorldbookControlSnapshot_ACU,
-): Promise<AgentWorldbookTakeoverEntryUpdate_ACU[]> {
+): Promise<{ recovered: AgentWorldbookTakeoverEntryUpdate_ACU[]; stillTakenOver: AgentWorldbookTakeoverEntryUpdate_ACU[] }> {
   const recovered: AgentWorldbookTakeoverEntryUpdate_ACU[] = [];
+  const stillTakenOver: AgentWorldbookTakeoverEntryUpdate_ACU[] = [];
   for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
     const pendingEntries = (snapshotEntries || []).filter(entry => entry.takeoverStatus === 'pending' && hasValidWorldbookUid_ACU(entry?.uid));
     if (pendingEntries.length === 0) continue;
-    const entries = await getLorebookEntries_ACU(bookName);
+    let entries: any[];
+    try {
+      entries = await getLorebookEntriesRequired_ACU(bookName);
+    } catch (error) {
+      if (classifyLorebookReadError_ACU(error) !== 'lorebook_not_found') throw error;
+      entries = [];
+    }
     const entriesByUid = new Map((entries || []).map(entry => [String(entry?.uid), entry]));
     for (const snapshotEntry of pendingEntries) {
       const entry = entriesByUid.get(String(snapshotEntry.uid));
@@ -1087,7 +1094,13 @@ async function collectRecoveredPendingSnapshotUpdates_ACU(
         recovered.push({ bookName, uid: snapshotEntry.uid });
         continue;
       }
-      if (hasAgentTakeoverMetaBlock_ACU(entry.comment)) continue;
+      if (hasAgentTakeoverMetaBlock_ACU(entry.comment)) {
+        const decision = decideAgentWorldbookEntryRestore_ACU(snapshotEntry, entry, {
+          missingCommentHash: 'skip', metaStripMode: 'strict',
+        });
+        if (decision.kind === 'restore') stillTakenOver.push({ bookName, uid: snapshotEntry.uid });
+        continue;
+      }
       if (!snapshotEntry.commentHash || !doesAgentTakeoverCommentHashMatch_ACU(snapshotEntry.commentHash, String(entry.comment || ''))) continue;
       const previousKeys = Array.isArray(snapshotEntry.previousKeys) ? snapshotEntry.previousKeys : [];
       const keys = Array.isArray(entry.keys) ? entry.keys : [];
@@ -1097,7 +1110,7 @@ async function collectRecoveredPendingSnapshotUpdates_ACU(
       recovered.push({ bookName, uid: snapshotEntry.uid });
     }
   }
-  return recovered;
+  return { recovered, stillTakenOver };
 }
 
 /**
@@ -1218,8 +1231,24 @@ async function restorePendingGreenlightWrites_ACU(journal: GreenlightRecoveryBoo
 }
 
 async function reconcileGreenlightWritesExclusive_ACU(): Promise<void> {
-  const pending = globalThis.localStorage?.getItem(GREENLIGHT_RECOVERY_KEY_ACU);
-  if (pending) await restorePendingGreenlightWrites_ACU(JSON.parse(pending));
+  const storage = globalThis.localStorage;
+  const pending = storage?.getItem(GREENLIGHT_RECOVERY_KEY_ACU);
+  if (pending == null) return;
+  let journal: GreenlightRecoveryBook_ACU[];
+  try {
+    journal = JSON.parse(pending);
+    const isObject = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!Array.isArray(journal) || !journal.every(book => typeof book?.bookName === 'string' && Array.isArray(book.entries)
+        && book.entries.every(entry => hasValidWorldbookUid_ACU(entry?.uid) && typeof entry.comment === 'string'
+          && isObject(entry.before) && isObject(entry.after)))) {
+      throw new Error('恢复日志格式无效');
+    }
+  } catch (error) {
+    logWarn_ACU('[Agent世界书] 已清理损坏的临时放行恢复日志。', error);
+    storage.removeItem(GREENLIGHT_RECOVERY_KEY_ACU);
+    return;
+  }
+  await restorePendingGreenlightWrites_ACU(journal);
 }
 
 export function reconcileInterruptedGreenlightWrites_ACU(): Promise<void> {
@@ -1626,7 +1655,8 @@ async function takeoverWorldbookGreenlightsExclusive_ACU(): Promise<AgentWorldbo
     skipped: number;
     failed: number;
     report: AgentWorldbookEntryPatchReport_ACU;
-  } = { restored: 0, skipped: 0, failed: 0, report: { applied: [], failed: [] } };
+    missing: AgentWorldbookTakeoverEntryUpdate_ACU[];
+  } = { restored: 0, skipped: 0, failed: 0, report: { applied: [], failed: [] }, missing: [] };
   const staleUpdates = Object.entries(reconciledExistingSnapshot.staleSnapshot.books)
     .flatMap(([bookName, entries]) => (entries || []).map(entry => ({ bookName, uid: entry.uid })));
 
@@ -1643,7 +1673,7 @@ async function takeoverWorldbookGreenlightsExclusive_ACU(): Promise<AgentWorldbo
         stateWriteFailed += reconciledExistingSnapshot.pruned;
       } else {
         persistentSnapshot = restorePendingSnapshot;
-        restoreResult = await restoreSnapshotEntries_ACU(reconciledExistingSnapshot.staleSnapshot);
+        restoreResult = await restoreSnapshotEntries_ACU(reconciledExistingSnapshot.staleSnapshot, { required: true });
       }
     } catch (error) {
       logWarn_ACU('[Agent世界书] 标记接管恢复待处理状态失败，未恢复旧条目以保留可重试状态。', error);
@@ -1653,7 +1683,7 @@ async function takeoverWorldbookGreenlightsExclusive_ACU(): Promise<AgentWorldbo
 
   if (stateWriteSucceeded && stateWriteFailed === 0 && (totalCandidates > 0 || reconciledExistingSnapshot.pruned > 0)) {
     const unresolvedStaleBooks = setSnapshotEntryStatusByUpdates_ACU(
-      excludeSnapshotEntriesByUpdates_ACU(reconciledExistingSnapshot.staleSnapshot.books, restoreResult.report.applied),
+      excludeSnapshotEntriesByUpdates_ACU(reconciledExistingSnapshot.staleSnapshot.books, [...restoreResult.report.applied, ...restoreResult.missing]),
       staleUpdates,
       'applied',
     );
@@ -1726,13 +1756,15 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   const shouldUseLegacySnapshot = stateSnapshot.active !== true
     && legacySnapshot.active === true
     && legacySnapshot.selectionSignature === selectionSignature;
-  const snapshot = worldbookSnapshot;
+  let snapshot = worldbookSnapshot;
   const shouldRestoreSnapshot = snapshot.active === true && snapshot.selectionSignature === selectionSignature;
   let recoveredPendingUpdates: AgentWorldbookTakeoverEntryUpdate_ACU[] = [];
   let pendingRecoveryReadFailed = false;
   if (cleanupMode === 'full' && shouldRestoreSnapshot) {
     try {
-      recoveredPendingUpdates = await collectRecoveredPendingSnapshotUpdates_ACU(snapshot);
+      const pending = await collectRecoveredPendingSnapshotUpdates_ACU(snapshot);
+      recoveredPendingUpdates = pending.recovered;
+      snapshot = { ...snapshot, books: setSnapshotEntryStatusByUpdates_ACU(snapshot.books, pending.stillTakenOver, 'applied') };
     } catch (error) {
       pendingRecoveryReadFailed = true;
       logWarn_ACU('[Agent世界书] 检查待处理恢复结果失败，已保留 pending 状态供后续诊断。', error);
@@ -1764,7 +1796,7 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
   }
   // let：清理阶段失败会计入 failed（见下方 deleteInternalEntriesByComment 的 try/catch）。
   let restoreResult = shouldRestoreSnapshot && (cleanupMode !== 'full' || restoreUpdates.length === 0 || pendingSnapshotPersisted)
-    ? await restoreSnapshotEntries_ACU(snapshot)
+    ? await restoreSnapshotEntries_ACU(snapshot, { required: true })
     : { restored: 0, skipped: 0, failed: 0, report: { applied: [], failed: [] }, missing: [] };
   const completedRestoreUpdates = [
     ...recoveredPendingUpdates,
@@ -1772,7 +1804,11 @@ async function restoreWorldbookGreenlightsExclusive_ACU(options: {
     ...restoreResult.missing,
   ];
   const remainingBooks = shouldRestoreSnapshot
-    ? excludeSnapshotEntriesByUpdates_ACU(restorePendingSnapshot.books, completedRestoreUpdates)
+    ? setSnapshotEntryStatusByUpdates_ACU(
+      excludeSnapshotEntriesByUpdates_ACU(restorePendingSnapshot.books, completedRestoreUpdates),
+      restoreResult.report.failed,
+      'applied',
+    )
     : {};
   const finalizedSnapshot = Object.keys(remainingBooks).length > 0
     ? buildActiveSnapshot_ACU(selectionSignature, remainingBooks)

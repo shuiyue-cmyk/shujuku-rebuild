@@ -20,6 +20,10 @@ vi.mock('../../../src/service/table/storage-mode', () => ({
   getCurrentStorageMode: vi.fn(() => 'native'),
 }));
 vi.mock('../../../src/data/storage/chat-history', () => ({
+  CHAT_SCOPED_CONFIG_FIELD_ACU: 'scoped',
+  CHAT_SHEET_GUIDE_FIELD_ACU: 'guide',
+  snapshotChatMetadataFields_ACU: () => ({}),
+  restoreChatMetadataFields_ACU: vi.fn(),
   CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU: 'seedRows',
   getChatSheetGuideContainer_ACU: (chat: any[]) => chat[0]?.guide ?? null,
   getChatScopedConfigContainer_ACU: (chat: any[]) => chat[0]?.scoped ?? null,
@@ -31,7 +35,7 @@ vi.mock('../../../src/service/template/chat-scope', () => ({
   setChatSheetGuideDataForIsolationKey_ACU: guideSetter,
 }));
 
-import { _set_currentJsonTableData_ACU } from '../../../src/service/runtime/state-manager';
+import { _set_currentJsonTableData_ACU, _set_settings_ACU, settings_ACU } from '../../../src/service/runtime/state-manager';
 import { commitSeedMigration_ACU, prepareSeedMigration_ACU, rollbackSeedMigration_ACU } from '../../../src/service/template/template-seed-pollution-migration';
 
 const DDL = 'CREATE TABLE t (\n  row_id INTEGER PRIMARY KEY,\n  code TEXT UNIQUE,\n  name TEXT\n);';
@@ -49,6 +53,7 @@ function makeChat() {
 
 beforeEach(() => {
   chatRef.current = makeChat();
+  _set_settings_ACU({ ...settings_ACU, dataIsolationEnabled: true, dataIsolationCode: 'k' });
   guideSetter.mockReset();
   guideSetter.mockImplementation((key: string, data: any) => {
     chatRef.current[0].guide = { version: 1, tags: { [key]: { data } } };

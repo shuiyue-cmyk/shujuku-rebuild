@@ -316,19 +316,26 @@ export function clearSummaryVectorIndexCredentialCooldowns_ACU(): void {
 
 
 async function resumeQueuedFlushTaskAfterRunner_ACU(scopeKey: string, completedGeneration: number): Promise<void> {
-    const current = await getSummaryVectorFlushTaskStrict_ACU(scopeKey);
-    if (!current
-        || current.generation === completedGeneration
-        || current.status === 'invalidated'
-        || current.status === 'ready'
-        || current.status === 'failed_terminal'
-        || current.status === 'blocked_needs_rebuild') {
-        return;
-    }
-    if (current.status === 'queued' || current.status === 'dirty' || current.status === 'failed_retryable') {
-        scheduleFlushTaskTimer_ACU(current);
-        logDebug_ACU(`[交火向量索引] 旧 flush 完成后已接力调度新 generation：scope=${scopeKey}, generation=${current.generation}`);
-    }
+    await runSummaryVectorIndexArchiveScopeMutationExclusive_ACU(scopeKey, async () => {
+        const current = await getSummaryVectorFlushTaskStrict_ACU(scopeKey);
+        if (current && (current.status === 'queued'
+            || (current.generation !== completedGeneration && (current.status === 'dirty' || current.status === 'failed_retryable')))) {
+            scheduleFlushTaskTimer_ACU(current);
+        }
+    });
+}
+
+async function requeueFlushWhileBridgeActive_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU): Promise<void> {
+    await runSummaryVectorIndexArchiveScopeMutationExclusive_ACU(task.scopeKey, async () => {
+        const current = await getSummaryVectorFlushTaskStrict_ACU(task.scopeKey);
+        if (current?.status !== 'flushing' || current.generation !== task.generation) return;
+        const queued = await upsertSummaryVectorFlushTask_ACU({
+            ...current,
+            status: 'queued',
+            debounceUntil: Date.now() + SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU,
+        });
+        if (!queued) throw new Error('保存延后的向量刷盘任务失败');
+    });
 }
 
 export async function enqueueSummaryVectorIndexFlush_ACU(options: SummaryVectorIndexFlushQueueOptions_ACU = {}): Promise<SummaryVectorIndexFlushQueueResult_ACU> {
@@ -504,17 +511,7 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
             // config 不可用时不做 cooldown 检查，退回原路径（cooldown 是防重复扣费的增强，不阻断正常 flush）。
         }
         if (hasActiveProvisionalBridgeAnywhere_ACU(getChatArray_ACU())) {
-            await upsertSummaryVectorFlushTask_ACU({
-                scopeKey: task.scopeKey,
-                chatKey: task.chatKey,
-                isolationKey: task.isolationKey,
-                sourceTableKey: task.sourceTableKey,
-                generation: expectedGeneration,
-                mode: 'sync',
-                status: 'queued',
-                requestedAt: task.requestedAt,
-                debounceUntil: Date.now() + SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU,
-            });
+            await requeueFlushWhileBridgeActive_ACU(task);
             return { success: true, skipped: true, reason: 'bridge_active' };
         }
         // 镜像 flush 以 rowId 增减差分决定是否写入 delta（逐 entry 派生，无需 force 语义）。
@@ -525,17 +522,7 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
             expectedFlushGeneration: expectedGeneration,
         });
         if (result.reason === 'bridge_active') {
-            await upsertSummaryVectorFlushTask_ACU({
-                scopeKey: task.scopeKey,
-                chatKey: task.chatKey,
-                isolationKey: task.isolationKey,
-                sourceTableKey: task.sourceTableKey,
-                generation: expectedGeneration,
-                mode: 'sync',
-                status: 'queued',
-                requestedAt: task.requestedAt,
-                debounceUntil: Date.now() + SUMMARY_VECTOR_INDEX_FLUSH_DEBOUNCE_MS_ACU,
-            });
+            await requeueFlushWhileBridgeActive_ACU(task);
             return { success: true, skipped: true, reason: 'bridge_active', result };
         }
         if (result.needsRebuild) {

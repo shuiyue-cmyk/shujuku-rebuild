@@ -2356,6 +2356,20 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
 
 // ═══ deleteLocalDataInChatCore_ACU ═══
 describe('deleteLocalDataInChatCore_ACU', () => {
+  it('旧式字符串容器删除失败后恢复原值，重试时只清理当前隔离域', async () => {
+    mockSettings.dataIsolationEnabled = true;
+    mockSettings.dataIsolationCode = 'tag_A';
+    mockGetCurrentIsolationKey.mockReturnValue('tag_A');
+    const raw = JSON.stringify({ tag_A: { independentData: { sheet_a: {} } }, tag_B: { independentData: { sheet_b: {} } } });
+    const chat = [{ is_user: true }, { is_user: false, TavernDB_ACU_IsolatedData: raw }];
+    mockGetChatArray.mockReturnValue(chat);
+    mockSaveChatToHostStrict.mockRejectedValueOnce(new Error('host unavailable'));
+
+    await expect(deleteLocalDataInChatCore_ACU('current', 1, 1)).rejects.toThrow('host unavailable');
+    expect(chat[1].TavernDB_ACU_IsolatedData).toBe(raw);
+    await expect(deleteLocalDataInChatCore_ACU('current', 1, 1)).resolves.toBe(1);
+    expect(JSON.parse(chat[1].TavernDB_ACU_IsolatedData!)).toEqual({ tag_B: { independentData: { sheet_b: {} } } });
+  });
   it('mode=all 删除所有数据', async () => {
     const chat = [
       { is_user: true },
@@ -2423,7 +2437,7 @@ describe('deleteLocalDataInChatCore_ACU', () => {
     expect(chat[1].TavernDB_ACU_IsolatedData).toBeUndefined();
     expect(chat[2].TavernDB_ACU_IsolatedData).toBeUndefined();
     expect(chat[3].TavernDB_ACU_IsolatedData).toBeUndefined();
-    expect(mockSaveChatToHost).toHaveBeenCalledOnce();
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledOnce();
   });
 
 
@@ -2737,7 +2751,7 @@ describe('deleteLocalDataInChatCore_ACU', () => {
     expect(count).toBe(1);
     expect(chat[1].TavernDB_ACU_LocalMessageAnchor).toBeUndefined();
     expect(chat[1]._acu_local_template_base_state_seeded).toBeUndefined();
-    expect(mockSaveChatToHost).toHaveBeenCalledOnce();
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledOnce();
   });
 
   it('T3 mode=current 且启用隔离时只删当前隔离键分片，其他标识数据保留', async () => {
@@ -2765,7 +2779,7 @@ describe('deleteLocalDataInChatCore_ACU', () => {
     const count = await deleteLocalDataInChatCore_ACU('all');
     expect(count).toBe(1);
     expect(chat[1]._acu_local_template_base_state_seeded).toBeUndefined();
-    expect(mockSaveChatToHost).toHaveBeenCalledOnce();
+    expect(mockSaveChatToHostStrict).toHaveBeenCalledOnce();
   });
 
 
