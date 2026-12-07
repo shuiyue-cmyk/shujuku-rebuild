@@ -90,6 +90,10 @@ function buildPromptCacheKey_ACU(
   return key;
 }
 
+function normalizeContinuationScope_ACU(scope: string): string {
+  return String(scope || 'cont').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'cont';
+}
+
 /**
  * 续写 x-opencode-session 命名空间：scope + 聊天身份哈希，不同聊天不同会话。
  * 只含稳定因子（与 prompt_cache_key 同口径），字符集满足命名空间白名单。
@@ -98,8 +102,7 @@ function buildContinuationSessionNamespace_ACU(
   identity: ContinuationInternalAiRequestIdentity_ACU,
   scope: string,
 ): string {
-  const safeScope = String(scope || 'cont').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'cont';
-  return `cont-${safeScope}-${fnv1aHex_ACU(identity.chatIdentity)}`;
+  return `cont-${normalizeContinuationScope_ACU(scope)}-${fnv1aHex_ACU(identity.chatIdentity)}`;
 }
 
 /**
@@ -139,6 +142,7 @@ export async function callContinuationInternalAi_ACU(
     ...(options?.minOutputTokens ? { minOutputTokens: options.minOutputTokens } : {}),
     ...(options?.needsJsonFormat === true ? { needsJsonFormat: true } : {}),
     sessionNamespace: buildContinuationSessionNamespace_ACU(identity, options?.cacheScope || identity.source),
+    sessionSubScope: normalizeContinuationScope_ACU(options?.cacheScope || identity.source),
   };
   try {
     return await callAIWithResolvedPreset_ACU(

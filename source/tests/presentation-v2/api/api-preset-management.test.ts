@@ -315,4 +315,50 @@ describe('api preset draft helpers', () => {
     expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', maxConcurrency: -3 } as any).maxConcurrency).toBeUndefined();
     expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', maxConcurrency: 2.9 } as any).maxConcurrency).toBe(2);
   });
+
+  it('独特会话请求头：默认关闭不写键，开启默认回显 x-unbirthdb-session，自定义头名往返保留且关闭后仍记忆', () => {
+    const emptyDraft = createEmptyApiPresetDraft();
+    expect(emptyDraft.uniqueSessionHeaderEnabled).toBe(false);
+    expect(emptyDraft.uniqueSessionHeaderName).toBe('');
+    const emptyPreset = apiPresetFromDraft({ ...emptyDraft, name: 'off', url: 'https://a.test', model: 'm' });
+    expect('uniqueSessionHeaderEnabled' in emptyPreset.apiConfig).toBe(false);
+    expect('uniqueSessionHeaderName' in emptyPreset.apiConfig).toBe(false);
+
+    const enabledDefaultDraft = apiPresetDraftFromPreset({
+      name: 'on-default',
+      apiMode: 'custom',
+      apiConfig: { url: 'https://a.test', apiKey: '', model: 'm', max_tokens: 1000, temperature: 1, uniqueSessionHeaderEnabled: true },
+    });
+    expect(enabledDefaultDraft.uniqueSessionHeaderEnabled).toBe(true);
+    expect(enabledDefaultDraft.uniqueSessionHeaderName).toBe('x-unbirthdb-session');
+    const savedDefault = apiPresetFromDraft(enabledDefaultDraft);
+    expect(savedDefault.apiConfig.uniqueSessionHeaderEnabled).toBe(true);
+    expect('uniqueSessionHeaderName' in savedDefault.apiConfig).toBe(false);
+
+    const customDraft = apiPresetDraftFromPreset({
+      name: 'on-custom',
+      apiMode: 'custom',
+      apiConfig: {
+        url: 'https://a.test',
+        apiKey: '',
+        model: 'm',
+        max_tokens: 1000,
+        temperature: 1,
+        uniqueSessionHeaderEnabled: true,
+        uniqueSessionHeaderName: 'x-mytag-session',
+      },
+    });
+    expect(customDraft.uniqueSessionHeaderEnabled).toBe(true);
+    expect(customDraft.uniqueSessionHeaderName).toBe('x-mytag-session');
+
+    // 关闭开关但保留用户写过的自定义名称
+    customDraft.uniqueSessionHeaderEnabled = false;
+    const savedDisabled = apiPresetFromDraft(customDraft);
+    expect('uniqueSessionHeaderEnabled' in savedDisabled.apiConfig).toBe(false);
+    expect(savedDisabled.apiConfig.uniqueSessionHeaderName).toBe('x-mytag-session');
+
+    // 非法头名在 normalizeApiConfig_ACU 时被清除
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', uniqueSessionHeaderEnabled: true, uniqueSessionHeaderName: 'Authorization' } as any).uniqueSessionHeaderName).toBeUndefined();
+    expect(normalizeApiConfig_ACU({ url: 'https://a.test', model: 'm', uniqueSessionHeaderEnabled: true, uniqueSessionHeaderName: 'x-custom-session' } as any).uniqueSessionHeaderName).toBe('x-custom-session');
+  });
 });

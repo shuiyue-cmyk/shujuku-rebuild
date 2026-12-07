@@ -4,9 +4,12 @@
 import { parse as parseYaml_ACU } from 'yaml';
 import { handleApiResponse_ACU, extractAiUsageMetadata_ACU, type AiUsageMetadata_ACU } from './prompt-builder';
 export type { AiUsageMetadata_ACU };
+import * as stateManager_ACU from '../runtime/state-manager';
 import { settings_ACU } from '../runtime/state-manager';
 import { assertSafeHttpEndpoint_ACU, logDebug_ACU, logWarn_ACU } from '../../shared/utils';
-import { resolveApiConfigByPreset_ACU, resolvePresetConcurrencyKey_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU } from '../settings/api-preset-service';
+import { resolveApiConfigByPreset_ACU, resolvePresetConcurrencyKey_ACU, normalizePromptPostProcessing_ACU, normalizeApiSendChannel_ACU, resolveUniqueSessionHeaderName_ACU } from '../settings/api-preset-service';
+import { sha256TextSync_ACU } from '../../shared/sha256-sync';
+import { getCurrentCharacterCardKey_ACU } from '../../data/gateways/host-state-gateway';
 import { acquirePresetRateLimitSlot_ACU } from './preset-rate-limiter';
 import { withPresetConcurrencyLimit_ACU } from './preset-concurrency-limiter';
 import { isDebugLogEnabled } from '../../shared/log-buffer';
@@ -83,6 +86,74 @@ export function withOpencodeSessionHeader_ACU(headersText: string, url: unknown,
         if (oldest !== undefined) OPENCODE_SESSION_IDS_ACU.delete(oldest);
     }
     const line = `x-opencode-session: ${sessionId}`;
+    return base ? `${base}\n${line}` : line;
+}
+
+function escapeRegExp_ACU(text: string): string {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function formatDeterministicUuid_ACU(seed: string): string {
+    const digest = sha256TextSync_ACU(seed);
+    const bytes = new Uint8Array(16);
+    bytes.set(digest.subarray(0, 16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function resolveUniqueSessionFeatureKey_ACU(sessionNamespace?: unknown, callSource?: unknown): string {
+    const raw = String(sessionNamespace ?? '').trim().toLowerCase();
+    if (raw.startsWith('cont-')) return 'continuation';
+    if (raw) return raw;
+    if (String(callSource ?? '').trim() === '连接测试') return 'connection-test';
+    return 'default';
+}
+
+function resolveUniqueSessionCharacterScope_ACU(explicitCardKey?: unknown): string {
+    const explicit = String(explicitCardKey ?? '').trim();
+    if (explicit) return explicit;
+    try {
+        const cardKey = String(getCurrentCharacterCardKey_ACU() || '').trim();
+        if (cardKey) return cardKey;
+    } catch { /* 宿主不可用时回退聊天或全局作用域 */ }
+    try {
+        const chatId = String((stateManager_ACU as any)?.currentChatFileIdentifier_ACU || '').trim();
+        if (chatId) return `chat:${chatId}`;
+    } catch { /* 单测 mock 未导出 currentChatFileIdentifier_ACU 时忽略 */ }
+    return 'global';
+}
+
+export function buildUniqueSessionId_ACU(options?: {
+    characterCardKey?: string;
+    sessionNamespace?: unknown;
+    sessionSubScope?: unknown;
+    callSource?: unknown;
+}): string {
+    const cardScope = resolveUniqueSessionCharacterScope_ACU(options?.characterCardKey);
+    const featureKey = resolveUniqueSessionFeatureKey_ACU(options?.sessionNamespace, options?.callSource);
+    const subScope = String(options?.sessionSubScope ?? '').trim().toLowerCase();
+    return formatDeterministicUuid_ACU(`unbirthdb-session:v1\0${cardScope}\0${featureKey}\0${subScope}`);
+}
+
+export function withUniqueSessionHeader_ACU(
+    headersText: string,
+    apiConfig: { uniqueSessionHeaderEnabled?: unknown; uniqueSessionHeaderName?: unknown } | null | undefined,
+    options?: {
+        characterCardKey?: string;
+        sessionNamespace?: unknown;
+        sessionSubScope?: unknown;
+        callSource?: unknown;
+    },
+): string {
+    const base = String(headersText || '');
+    if (apiConfig?.uniqueSessionHeaderEnabled !== true) return base;
+    const headerName = resolveUniqueSessionHeaderName_ACU(apiConfig?.uniqueSessionHeaderName);
+    const existingPattern = new RegExp(`^[ \\t]*${escapeRegExp_ACU(headerName)}\\s*:`, 'im');
+    if (existingPattern.test(base)) return base;
+    const sessionId = buildUniqueSessionId_ACU(options);
+    const line = `${headerName}: ${sessionId}`;
     return base ? `${base}\n${line}` : line;
 }
 
@@ -413,7 +484,7 @@ function resolveReasoningControl_ACU(
 export function buildCustomApiRequestBody_ACU(
   messages: any[],
   effectiveApiConfig: any,
-  overrides?: { maxTokens?: number; temperature?: number; topP?: number; stripModelPrefix?: boolean; nonPrefillSupport?: boolean; promptCacheKey?: string; includeStreamUsage?: boolean; responseFormat?: Record<string, any>; sessionNamespace?: string; tools?: unknown; toolChoice?: unknown; callSource?: string; presetName?: string }
+  overrides?: { maxTokens?: number; temperature?: number; topP?: number; stripModelPrefix?: boolean; nonPrefillSupport?: boolean; promptCacheKey?: string; includeStreamUsage?: boolean; responseFormat?: Record<string, any>; sessionNamespace?: string; sessionSubScope?: string; tools?: unknown; toolChoice?: unknown; callSource?: string; presetName?: string }
 ): Record<string, any> {
   const opts = overrides || {};
   if (effectiveApiConfig?.url) {
@@ -439,6 +510,12 @@ export function buildCustomApiRequestBody_ACU(
       headers = headers ? `${headers}\n${extra}` : extra;
     }
   }
+  // 预设级独特会话请求头（按角色卡 + 功能 + 阶段/任务/分组生成稳定 UUID；尊重用户手写同名头）
+  headers = withUniqueSessionHeader_ACU(headers, effectiveApiConfig, {
+    sessionNamespace: opts.sessionNamespace,
+    sessionSubScope: opts.sessionSubScope,
+    callSource: opts.callSource,
+  });
   // OpenCode Go 端点自动补 x-opencode-session 会话头（缺失会被 Go 拒单，见本文件头注释）
   headers = withOpencodeSessionHeader_ACU(headers, effectiveApiConfig.url, opts.sessionNamespace, effectiveApiConfig.model);
 
@@ -763,7 +840,7 @@ export async function postChatCompletionTurn_ACU(body: unknown, signal?: AbortSi
  * 剧情推进任务级 API 调用 — 接受显式预设名称
  * 调用优先级：presetName 参数 > 全局 plotApiPreset > 当前 API 配置
  */
-export async function callApiWithPlotPreset_ACU(messages: any[], presetName?: string, abortSignal: AbortSignal | null = null) {
+export async function callApiWithPlotPreset_ACU(messages: any[], presetName?: string, abortSignal: AbortSignal | null = null, options?: { sessionSubScope?: string }) {
     // undefined 继承功能选择；显式空名跟随当前配置，不再被固定预设覆盖。
     const effectivePresetName = String(presetName !== undefined ? presetName : (settings_ACU.plotApiPreset || '')).trim();
     const apiPresetConfig = getApiConfigByPreset_ACU(effectivePresetName);
@@ -781,6 +858,7 @@ export async function callApiWithPlotPreset_ACU(messages: any[], presetName?: st
     const requestBody = buildCustomApiRequestBody_ACU(messages, effectiveApiConfig, {
         nonPrefillSupport: apiPresetConfig.nonPrefillSupport,
         sessionNamespace: 'plot',
+        ...(options?.sessionSubScope ? { sessionSubScope: options.sessionSubScope } : {}),
         presetName: effectivePresetName || '当前配置',
     });
 
@@ -826,7 +904,7 @@ export function getApiConfigByPreset_ACU(presetName: string) {
  * @param maxTokensOverride 可选的最大 token 数覆盖，仅允许公开层传入经校验的安全值
  * @returns AI 响应文本，失败返回 null
  */
-export async function callAIWithPreset_ACU(messages: any[], presetName: string = '', maxTokensOverride?: number, signal?: AbortSignal | null, options?: { needsJsonFormat?: boolean; sessionNamespace?: string }): Promise<string | null> {
+export async function callAIWithPreset_ACU(messages: any[], presetName: string = '', maxTokensOverride?: number, signal?: AbortSignal | null, options?: { needsJsonFormat?: boolean; sessionNamespace?: string; sessionSubScope?: string }): Promise<string | null> {
     if (!Array.isArray(messages) || messages.length === 0) {
         logWarn_ACU('[callAIWithPreset] messages 必须是非空数组');
         return null;
@@ -858,6 +936,7 @@ export async function callAIWithPreset_ACU(messages: any[], presetName: string =
         presetName: presetName || '当前配置',
         ...(options?.needsJsonFormat === true && apiPresetConfig.jsonFormatOutput === true ? { responseFormat: JSON_OBJECT_RESPONSE_FORMAT_ACU } : {}),
         ...(options?.sessionNamespace ? { sessionNamespace: options.sessionNamespace } : {}),
+        ...(options?.sessionSubScope ? { sessionSubScope: options.sessionSubScope } : {}),
     });
 
     const content = await withPresetConcurrencyLimit_ACU(
@@ -970,6 +1049,8 @@ export interface ResolvedPresetCallExtras_ACU {
     needsJsonFormat?: boolean;
     /** x-opencode-session 命名空间：同端点下按功能隔离缓存会话，缺省与历史行为一致。 */
     sessionNamespace?: string;
+    /** 独特会话请求头子作用域（如续写角色、填表分组、剧情阶段/任务）。 */
+    sessionSubScope?: string;
 }
 
 /**
@@ -1060,6 +1141,7 @@ export async function callAIWithResolvedPreset_ACU(
         presetName: resolved.presetName || '当前配置',
         promptCacheKey: extras?.promptCacheKey,
         ...(extras?.sessionNamespace ? { sessionNamespace: extras.sessionNamespace } : {}),
+        ...(extras?.sessionSubScope ? { sessionSubScope: extras.sessionSubScope } : {}),
         // usage 回调在场时才请求流式 usage chunk：不改变没有订阅方时的请求体。
         includeStreamUsage: !!lifecycle?.onUsage,
         // JSON 格式化输出：仅调用点明确需要 JSON 且预设开关开启时附加（与 MVU 格式化输出同参）。

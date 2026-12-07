@@ -122,7 +122,10 @@ describe('callContinuationInternalAi_ACU prompt cache key', () => {
     );
 
     expect(mockCallAIWithResolvedPreset_ACU).toHaveBeenCalledOnce();
-    expect(mockCallAIWithResolvedPreset_ACU.mock.calls[0]?.[4]).toEqual({ sessionNamespace: expect.stringMatching(/^cont-agent-main-[0-9a-f]{8}$/) });
+    expect(mockCallAIWithResolvedPreset_ACU.mock.calls[0]?.[4]).toEqual({
+      sessionNamespace: expect.stringMatching(/^cont-agent-main-[0-9a-f]{8}$/),
+      sessionSubScope: 'agent-main',
+    });
   });
 
   it('关闭 prompt_cache_key 时仍把 onUsage 传给网关，会话流还能统计缓存命中', async () => {
@@ -136,7 +139,10 @@ describe('callContinuationInternalAi_ACU prompt cache key', () => {
     );
 
     expect(mockCallAIWithResolvedPreset_ACU.mock.calls[0]?.[3]).toEqual(expect.objectContaining({ onUsage }));
-    expect(mockCallAIWithResolvedPreset_ACU.mock.calls[0]?.[4]).toEqual({ sessionNamespace: expect.stringMatching(/^cont-agent-main-[0-9a-f]{8}$/) });
+    expect(mockCallAIWithResolvedPreset_ACU.mock.calls[0]?.[4]).toEqual({
+      sessionNamespace: expect.stringMatching(/^cont-agent-main-[0-9a-f]{8}$/),
+      sessionSubScope: 'agent-main',
+    });
   });
 
   it('不同聊天隔离 x-opencode-session 命名空间', async () => {

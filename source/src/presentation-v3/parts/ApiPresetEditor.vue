@@ -203,6 +203,29 @@
         <UbRow label="附加请求标头" hint="每行一个 Header: Value，追加到请求头。" stack>
           <UbTextarea v-model="draft.requestHeaders" :rows="2" mono aria-label="附加请求标头" placeholder="X-Custom-Header: value" />
         </UbRow>
+        <UbRow
+          label="独特会话请求头"
+          hint="开启后自动附加按角色卡与功能（含剧情阶段/任务、填表分组）区分的稳定 UUID 请求头，用于辅助网关/中转做提示词缓存隔离；若「附加请求标头」已手写同名头则优先用你手写的。"
+        >
+          <UbSwitch
+            :model-value="draft.uniqueSessionHeaderEnabled"
+            aria-label="独特会话请求头"
+            @update:model-value="toggleUniqueSessionHeader($event)"
+          />
+        </UbRow>
+        <UbRow
+          v-if="draft.uniqueSessionHeaderEnabled"
+          label="会话请求头名称"
+          hint="默认 x-unbirthdb-session，可直接改中间的 unbirthdb 或整个标头名；留空时使用默认名。"
+          stack
+        >
+          <UbInput
+            v-model="draft.uniqueSessionHeaderName"
+            autocomplete="off"
+            :placeholder="DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU"
+            aria-label="会话请求头名称"
+          />
+        </UbRow>
       </UbSection>
 
       <UbSection
@@ -272,7 +295,11 @@ import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import type { ApiConnectionTestResult_ACU } from '../../service/ai/ai-service';
 import { opencodeGoUsageUrl_ACU } from '../../service/ai/opencode-go-usage';
-import { normalizeContextLimitTokens_ACU } from '../../service/settings/api-preset-service';
+import {
+  DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU,
+  isValidUniqueSessionHeaderName_ACU,
+  normalizeContextLimitTokens_ACU,
+} from '../../service/settings/api-preset-service';
 import {
   EXTRA_PROMPT_KIND_KEYS_ACU,
   SCOPE_GUARD_TARGET_KEYS_ACU,
@@ -427,6 +454,13 @@ function setPromptPostProcessing(value: string): void {
   draft.promptPostProcessing = value;
 }
 
+function toggleUniqueSessionHeader(enabled: boolean): void {
+  draft.uniqueSessionHeaderEnabled = enabled;
+  if (enabled && !draft.uniqueSessionHeaderName.trim()) {
+    draft.uniqueSessionHeaderName = DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU;
+  }
+}
+
 function selectedTargetsForKind(kind: ExtraPromptKind_ACU): string[] {
   const targets = draft.extraPrompts[kind];
   return SCOPE_GUARD_TARGET_KEYS_ACU.filter(key => targets[key]);
@@ -537,6 +571,10 @@ function validateDraft(): boolean {
       draftError.value = '并发限制必须为正整数，或留空表示不限制。';
       return false;
     }
+  }
+  if (draft.uniqueSessionHeaderEnabled && !isValidUniqueSessionHeaderName_ACU(draft.uniqueSessionHeaderName)) {
+    draftError.value = '会话请求头名称仅支持字母、数字、连字符和下划线，且不能使用认证或协议保留标头。';
+    return false;
   }
   draftError.value = '';
   return true;
