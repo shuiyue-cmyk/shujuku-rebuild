@@ -678,7 +678,7 @@ describe('AbortController 管理', () => {
   it('终止后本轮迟迟不结束：30 秒后仍是同一轮就强制放开；期间已换新一轮则不动', () => {
     vi.useFakeTimers();
     try {
-      _set_isAutoUpdatingCard_ACU(true);
+      const oldRun = _set_isAutoUpdatingCard_ACU(true);
       requestTableFillStop_ACU();
       vi.advanceTimersByTime(29_000);
       expect(isAutoUpdatingCard_ACU).toBe(true);
@@ -686,6 +686,8 @@ describe('AbortController 管理', () => {
       expect(isAutoUpdatingCard_ACU).toBe(false);
 
       _set_isAutoUpdatingCard_ACU(true);
+      _set_isAutoUpdatingCard_ACU(false, oldRun);
+      expect(isAutoUpdatingCard_ACU).toBe(true);
       requestTableFillStop_ACU();
       _set_isAutoUpdatingCard_ACU(false);
       _set_isAutoUpdatingCard_ACU(true); // 新一轮

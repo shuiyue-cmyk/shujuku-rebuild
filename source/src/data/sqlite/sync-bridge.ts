@@ -102,6 +102,7 @@ export class SyncBridge {
   loadFromTableData(data: TableDataObject_ACU, options: {
     strict?: boolean;
     allowRuntimeDdlFallback?: boolean;
+    appendMissingSheets?: boolean;
     /** 非 strict 跳过明细 out-param：调用方传入数组即收集本次跳过的表（strict 路径直接 throw，不写该通道）。 */
     warnings?: string[];
   } = {}): void {
@@ -118,7 +119,7 @@ export class SyncBridge {
 
   private _loadFromTableData(
     data: TableDataObject_ACU,
-    options: { strict?: boolean; allowRuntimeDdlFallback?: boolean; warnings?: string[] },
+    options: { strict?: boolean; allowRuntimeDdlFallback?: boolean; appendMissingSheets?: boolean; warnings?: string[] },
     legacyDuplicateRowIds: boolean,
   ): void {
     if (!data || typeof data !== 'object') return;
@@ -126,8 +127,7 @@ export class SyncBridge {
       throw new Error('SyncBridge: SqliteEngine 未初始化');
     }
 
-    // strict hydrate 必须在副本上校验，失败时不得清洗或改写调用方快照。
-    const workingData = options.strict ? JSON.parse(JSON.stringify(data)) as TableDataObject_ACU : data;
+    const workingData = JSON.parse(JSON.stringify(data)) as TableDataObject_ACU;
     // 仅兼容历史版本错误追加的精确尾标记，其他宽度异常仍由后续 strict 校验拒绝。
     repairLegacyAutoMergedRowTails_ACU(workingData);
     // 孤儿身份列错位（表头 ["row_id", 空占位, …]）与 auto_merged 同点复位：
@@ -156,6 +156,10 @@ export class SyncBridge {
       if (canonicalIssues.length > 0) {
         throw new Error(`[SyncBridge] snapshot 结构不合法：${canonicalIssues.map(issue => `${issue.type}: ${issue.sheetKey || 'unknown'}${issue.rowIndex === undefined ? '' : ` 第 ${issue.rowIndex} 行`}`).join('；')}`);
       }
+    }
+    if (!options.appendMissingSheets) {
+      this.runtimeEffectiveSchemas.clear();
+      this.runtimeFallbackDiagnostics.clear();
     }
     this.engine.run(META_TABLE_DDL);
     this._ensureMetaSchema();

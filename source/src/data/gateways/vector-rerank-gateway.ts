@@ -75,11 +75,10 @@ function normalizeRerankItem_ACU(item: any, fallbackIndex: number): VectorRerank
 
     const rawIndex = item.index ?? item.document_index ?? item.documentIndex;
     const rawScore = item.relevance_score ?? item.relevanceScore ?? item.score ?? item.rerank_score;
-    const index = Number.isFinite(Number(rawIndex)) ? Math.floor(Number(rawIndex)) : fallbackIndex;
+    const index = rawIndex != null && Number.isFinite(Number(rawIndex)) ? Math.floor(Number(rawIndex)) : fallbackIndex;
     const relevanceScore = Number(rawScore);
 
-
-    if (!Number.isFinite(index) || index < 0 || !Number.isFinite(relevanceScore)) {
+    if (rawScore == null || !Number.isFinite(index) || index < 0 || !Number.isFinite(relevanceScore)) {
         return null;
     }
 

@@ -141,6 +141,15 @@ export interface TableLockIdentities_ACU {
   function writeBucket_ACU(sheetKey: string, bucket: TableLockBucketV2_ACU, { save = true } = {}): void {
       ensureTableLockStore_ACU();
       const scopeKey = getTableLockScopeKey_ACU();
+      if (isBucketEmpty_ACU(bucket)) {
+          const scoped = settings_ACU.tableUpdateLocks[scopeKey];
+          if (scoped && Object.prototype.hasOwnProperty.call(scoped, sheetKey)) {
+              delete scoped[sheetKey];
+              if (Object.keys(scoped).length === 0) delete settings_ACU.tableUpdateLocks[scopeKey];
+              if (save) saveSettings_ACU();
+          }
+          return;
+      }
       if (!settings_ACU.tableUpdateLocks[scopeKey]) settings_ACU.tableUpdateLocks[scopeKey] = {};
       settings_ACU.tableUpdateLocks[scopeKey][sheetKey] = {
           v: 2,
@@ -180,11 +189,16 @@ export interface TableLockIdentities_ACU {
 
   /**
    * 当前聊天 + 隔离键下是否存有任何锁（不解析身份，只做廉价判空）。
-   * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照；宁可多报：有桶就算有锁。
+   * 外部 SQL 写入据此决定要不要为锁定比对导出写前快照。
    */
   export function hasAnyTableLocksInCurrentScope_ACU(): boolean {
       const scoped = settings_ACU?.tableUpdateLocks?.[getTableLockScopeKey_ACU()];
-      return !!scoped && typeof scoped === 'object' && Object.keys(scoped).length > 0;
+      return !!scoped && typeof scoped === 'object' && Object.values(scoped).some((raw) => {
+          if (!raw || typeof raw !== 'object') return false;
+          const bucket = raw as Partial<TableLockBucketV2_ACU> & { rows?: unknown[]; cols?: unknown[] };
+          return [bucket.rowIds, bucket.colNames, bucket.rows, bucket.cols, bucket.cells]
+              .some(items => Array.isArray(items) && items.length > 0);
+      });
   }
 
   /** 身份锁查询：SQL 差异回滚、CRUD 查锁与提示词注入的统一入口。 */

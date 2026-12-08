@@ -13,11 +13,32 @@
  *    入队会长时间阻塞剧情绿灯操作；其与接管的交错由 commentHash 守卫与 reconcile 自愈。
  */
 
-let agentWorldbookOperationQueue_ACU: Promise<void> = Promise.resolve();
+let agentWorldbookOperationActive_ACU = false;
+const agentWorldbookOperationWaiters_ACU = new Set<() => void>();
+const AGENT_WORLDBOOK_LOCK_WAIT_MS_ACU = 30_000;
 
-export function runExclusiveAgentWorldbookOperation_ACU<T>(operation: () => Promise<T>): Promise<T> {
-  const result = agentWorldbookOperationQueue_ACU.then(() => operation());
-  // 队列尾部吞掉失败：异常只传递给本次调用方，不能把后续操作永久卡死。
-  agentWorldbookOperationQueue_ACU = result.then((): void => undefined, (): void => undefined);
-  return result;
+export async function runExclusiveAgentWorldbookOperation_ACU<T>(operation: () => Promise<T>): Promise<T> {
+  if (agentWorldbookOperationActive_ACU) {
+    await new Promise<void>((resolve, reject) => {
+      const enter = () => {
+        clearTimeout(timeout);
+        agentWorldbookOperationWaiters_ACU.delete(enter);
+        resolve();
+      };
+      const timeout = setTimeout(() => {
+        agentWorldbookOperationWaiters_ACU.delete(enter);
+        reject(new Error('上一项 Agent 世界书操作仍在等待宿主回复，请稍后重试。'));
+      }, AGENT_WORLDBOOK_LOCK_WAIT_MS_ACU);
+      agentWorldbookOperationWaiters_ACU.add(enter);
+    });
+  } else {
+    agentWorldbookOperationActive_ACU = true;
+  }
+  try {
+    return await operation();
+  } finally {
+    const next = agentWorldbookOperationWaiters_ACU.values().next().value;
+    if (next) next();
+    else agentWorldbookOperationActive_ACU = false;
+  }
 }

@@ -60,8 +60,7 @@ function createLorebookEntryBatch_ACU(bookName: string, isCurrent: () => boolean
         // 替换条目要等新条目创建成功才删旧条目。旧 UID 此时仍占用，宿主不会复用它。
         await createLorebookEntriesRequired_ACU(bookName, desired);
         try {
-          if (!isCurrent()) return;
-          const current = await getLorebookEntriesRequired_ACU(bookName);
+          const current = isCurrent() ? await getLorebookEntriesRequired_ACU(bookName) : [];
           const newEntriesByComment = new Map<string, Entry_ACU[]>();
           for (const entry of current) {
             if (entry.uid == null || beforeUids.has(entry.uid)) continue;
@@ -83,10 +82,9 @@ function createLorebookEntryBatch_ACU(bookName: string, isCurrent: () => boolean
           logWarn_ACU('[Worldbook] Failed to verify generated entry placement:', error);
         }
       }
-      if (!isCurrent()) return;
-      if (updates.size) await setLorebookEntriesRequired_ACU(bookName, [...updates.values()]);
-      if (!isCurrent()) return;
-      if (deletes.size) await deleteLorebookEntriesRequired_ACU(bookName, [...deletes]);
+      if (isCurrent() && updates.size) await setLorebookEntriesRequired_ACU(bookName, [...updates.values()]);
+      // 新条目一旦写入，同一批的旧条目就必须完成清理。
+      if (deletes.size && (desired.length > 0 || isCurrent())) await deleteLorebookEntriesRequired_ACU(bookName, [...deletes]);
       if (isCurrent()) afterCommit.forEach(callback => callback());
     },
   };

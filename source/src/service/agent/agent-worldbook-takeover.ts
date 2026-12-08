@@ -626,7 +626,7 @@ export async function resolvePreTakeoverWorldbookSnapshot_ACU(context?: StrictLo
   return resolutionPromise;
 }
 
-async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSnapshot_ACU, scannedEntries: Map<string, any[]>, stillCurrent: () => boolean): Promise<void> {
+async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSnapshot_ACU, scannedEntries: Map<string, any[]>, stillCurrent: () => boolean, assumeOperationLock?: boolean): Promise<void> {
   for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
     if (!bookName || !Array.isArray(snapshotEntries) || snapshotEntries.length === 0) continue;
     try {
@@ -649,11 +649,15 @@ async function backfillMissingTakeoverMeta_ACU(snapshot: AgentWorldbookControlSn
         }];
       });
       if (!buildPatches(scannedEntries.get(bookName) || []).length) continue;
-      // 只有确需迁移时才再读，防止覆盖扫描之后用户刚改过的世界书正文或注释。
-      const latest = await getLorebookEntries_ACU(bookName);
-      if (!stillCurrent()) return;
-      const patches = buildPatches(latest);
-      if (patches.length > 0) await setLorebookEntries_ACU(bookName, patches);
+      const applyBackfill = async () => {
+        if (!stillCurrent()) return;
+        const latest = await getLorebookEntries_ACU(bookName);
+        if (!stillCurrent()) return;
+        const patches = buildPatches(latest);
+        if (patches.length > 0) await setLorebookEntries_ACU(bookName, patches);
+      };
+      if (assumeOperationLock) await applyBackfill();
+      else await runExclusiveAgentWorldbookOperation_ACU(applyBackfill);
     } catch (error) {
       logWarn_ACU(`[Agent世界书] 为旧接管条目补写可分享恢复元数据失败：${bookName}`, error);
     }
@@ -769,14 +773,14 @@ async function readPlotAgentWorldbookSnapshotFromStateOrLegacy_ACU(
       }
     }
     if (options.backfillMissingMeta !== false) {
-      await backfillMissingTakeoverMeta_ACU(mergedSnapshot, scannedEntries, stillCurrent);
+      await backfillMissingTakeoverMeta_ACU(mergedSnapshot, scannedEntries, stillCurrent, options.assumeOperationLock);
     }
     return mergedSnapshot;
   }
 
   if (activeStateSnapshot) {
     if (options.backfillMissingMeta !== false) {
-      await backfillMissingTakeoverMeta_ACU(activeStateSnapshot, scannedEntries, stillCurrent);
+      await backfillMissingTakeoverMeta_ACU(activeStateSnapshot, scannedEntries, stillCurrent, options.assumeOperationLock);
     }
     return activeStateSnapshot;
   }

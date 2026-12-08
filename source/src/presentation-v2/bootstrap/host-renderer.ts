@@ -7,6 +7,7 @@ import {
   type Renderer,
   type RendererOptions,
 } from 'vue';
+import { setSfcStyleHost } from '../build/sfc-style-runtime';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -113,6 +114,7 @@ export function createHostDocumentApp(
   rootProps: Record<string, unknown>,
   doc: Document,
 ): VueApp {
+  setSfcStyleHost({ document: doc });
   return getHostRenderer(doc).createApp(rootComponent, rootProps);
 }
 

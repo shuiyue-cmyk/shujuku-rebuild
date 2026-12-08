@@ -483,8 +483,6 @@ import {
         .replace(/^```json\s*/i, '')
         .replace(/^```\s*/i, '')
         .replace(/\s*```$/i, '')
-        .replace(/[\u201C\u201D]/g, '"')
-        .replace(/[\u2018\u2019]/g, "'")
         .replace(/^[^\{]*?(\{)/s, '$1')
         .trim();
 
@@ -683,8 +681,12 @@ import {
         jsonStr = extractBalancedJsonObject_ACU(responseContent) || responseContent;
       }
 
-      const sanitizedJson = sanitizeOptimizationJson_ACU(jsonStr);
-      const parsed = JSON.parse(sanitizedJson);
+      let parsed: any;
+      try {
+        parsed = JSON.parse(jsonStr);
+      } catch {
+        parsed = JSON.parse(sanitizeOptimizationJson_ACU(jsonStr));
+      }
 
       if (!parsed || !Array.isArray(parsed.optimizations)) {
         return { success: false, error: '响应格式错误：缺少 optimizations 数组' };

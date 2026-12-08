@@ -888,7 +888,6 @@ async function judgeLegacyLosslessV2Orphan_ACU(
         && candidate.isolationKey === scope.isolationKey
         && candidate.sourceTableKey === scope.sourceTableKey);
     if (!matched) return 'retain';
-    if (String(file.publicationState || '') === 'prepared') return 'retain';
     const registeredAt = Date.parse(String(file.createdAt || file.updatedAt || ''));
     if (!Number.isFinite(registeredAt) || Date.now() - registeredAt < SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU) {
         return 'retain';
@@ -940,6 +939,7 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
         }
     }
     const scopeHints = Array.isArray(options.scopeHints) ? options.scopeHints : [];
+    const confirmedDeletedChats = new Set(options.confirmedDeletedChatKeys || []);
     const eligibleScopes = scopeHints.map((hint) => ({
         chatKey: String(hint.chatKey || reachability.chatKey),
         isolationKey: String(hint.isolationKey || ''),
@@ -999,10 +999,16 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             blockedByReachability.push(path);
             continue;
         }
+        const fileScopes = file.publicationState === 'prepared'
+            ? eligibleScopes.filter(scope => confirmedDeletedChats.has(scope.chatKey))
+            : eligibleScopes;
+        if (fileScopes.length === 0) {
+            retainedPaths.push(path);
+            blockedByReachability.push(path);
+            continue;
+        }
         // 升级前的无损 token 路径：现行指纹前缀永远匹配不上，必须先于 pack / snapshot 分支处理。
-        const legacyVerdict = eligibleScopes.length > 0
-            ? await judgeLegacyLosslessV2Orphan_ACU(file, eligibleScopes)
-            : 'not_legacy';
+        const legacyVerdict = await judgeLegacyLosslessV2Orphan_ACU(file, fileScopes);
         if (legacyVerdict !== 'not_legacy') {
             if (legacyVerdict === 'retain') {
                 retainedPaths.push(path);
@@ -1026,23 +1032,10 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
         // 2) grace 判定前置：不可信/未超时 -> quarantine 且不下载 blob（34MB 快照场景避免浪费）
         // 3) 回读校验 schema/version/packScope/packKey/checksum -> 全通过才删除
         if (isVectorIndexContentPackPathV2_ACU(path)) {
-            if (eligibleScopes.length === 0) {
-                retainedPaths.push(path);
-                blockedByReachability.push(path);
-                continue;
-            }
-            // prepared 未 finalize 的 pack 无论是否可达都必须保留：
-            // finalize 前的 registry 发布窗口内，pointer 可能尚未 durable 落盘，
-            // 删除会让上层 finalize 时找不到对象（计划 §T14）。
-            if (String(file.publicationState || '') === 'prepared') {
-                retainedPaths.push(path);
-                blockedByReachability.push(path);
-                continue;
-            }
             // scopeToken 的 base64url 字母表含 `_`（base64 的 `/` 替换而来），
             // split('_')[0] 会截断此类 token 导致永远失配（CJK 聊天名大概率命中）。
             // 改为用候选 scope 构造完整 token 做前缀匹配。
-            const candidatePackScopes = eligibleScopes.filter((scope) => path.startsWith(
+            const candidatePackScopes = fileScopes.filter((scope) => path.startsWith(
                 `TavernDB_ACU_vector_v2pack_${buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope)}_`,
             ));
             if (candidatePackScopes.length === 0) {
@@ -1092,17 +1085,7 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             continue;
         }
         if (isVectorIndexMirrorManifestPathV2_ACU(path)) {
-            if (eligibleScopes.length === 0) {
-                retainedPaths.push(path);
-                blockedByReachability.push(path);
-                continue;
-            }
-            if (String(file.publicationState || '') === 'prepared') {
-                retainedPaths.push(path);
-                blockedByReachability.push(path);
-                continue;
-            }
-            const candidateManifestScopes = eligibleScopes.filter((scope) => path.startsWith(
+            const candidateManifestScopes = fileScopes.filter((scope) => path.startsWith(
                 `${VECTOR_INDEX_MIRROR_MANIFEST_PATH_V2_PREFIX_ACU}${buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope)}_`,
             ));
             if (candidateManifestScopes.length === 0) {
@@ -1155,12 +1138,12 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
         }
         // 旧路径没有足够的持久化 identity 可供 GC 验证。仅凭历史文件名前缀删除，
         // 会把 legacy collision 当成 orphan；因此一律 quarantine，等待显式迁移或人工处置。
-        if (!path.startsWith('TavernDB_ACU_vector_v2_') || eligibleScopes.length === 0) {
+        if (!path.startsWith('TavernDB_ACU_vector_v2_')) {
             retainedPaths.push(path);
             blockedByReachability.push(path);
             continue;
         }
-        const candidateScopes = eligibleScopes.filter((scope) => path.startsWith(
+        const candidateScopes = fileScopes.filter((scope) => path.startsWith(
             `TavernDB_ACU_vector_v2_${buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope)}_`,
         ));
         if (candidateScopes.length === 0) {
@@ -1374,7 +1357,7 @@ export async function persistSummaryVectorIndexExternal_ACU(
             if (!written.ok || !written.ref) throw new Error(written.error || `分片 ${shardId} 上传失败`);
             uploadedFiles.push(written.ref);
             shardRefs.push(written.ref);
-            await putVectorIndexCachedShard_ACU(indexId, shardId, shard, written.ref.checksum);
+            await putVectorIndexCachedShard_ACU(indexId, shardId, shard, written.ref.checksum, chatKey);
         }
 
         const rowIndex = buildRowIndex_ACU(indexId, rows.map((row) => ({
@@ -1928,13 +1911,14 @@ export async function persistSummaryVectorIndexSnapshot_ACU(
 
 async function loadOneShardChunks_ACU(
     indexId: string,
+    chatKey: string,
     ref: SummaryVectorIndexExternalFileRef_ACU,
     options: LoadSummaryVectorIndexChunksOptions_ACU = {},
 ): Promise<ChatSummaryVectorIndexChunk_ACU[]> {
     if (!ref.shardId) return [];
     let shard: SummaryVectorIndexShard_ACU | null = null;
     if (options.preferExternalFiles !== true) {
-        shard = await getVectorIndexCachedShard_ACU(indexId, ref.shardId, ref.checksum || '');
+        shard = await getVectorIndexCachedShard_ACU(indexId, ref.shardId, ref.checksum || '', chatKey);
     }
     if (!shard) {
         const loaded = await readVectorIndexJsonFile_ACU<SummaryVectorIndexShard_ACU>(ref.path);
@@ -1957,7 +1941,7 @@ async function loadOneShardChunks_ACU(
             ...loadedShard,
             chunks: decodeChunkVectorsInPlace_ACU((loadedShard.chunks || []).map((chunk) => ({ ...chunk }) as StoredVectorIndexChunk_ACU)),
         };
-        await putVectorIndexCachedShard_ACU(indexId, ref.shardId, shard, checksum || ref.checksum);
+        await putVectorIndexCachedShard_ACU(indexId, ref.shardId, shard, checksum || ref.checksum, chatKey);
     }
     return (shard.chunks || [])
         .map((chunk) => ({ ...chunk, vector: Array.isArray(chunk.vector) ? [...chunk.vector] : chunk.vector } as StoredVectorIndexChunk_ACU))
@@ -1967,6 +1951,7 @@ async function loadOneShardChunks_ACU(
 
 async function loadChunksFromShardRefs_ACU(
     indexId: string,
+    chatKey: string,
     shardRefs: SummaryVectorIndexExternalFileRef_ACU[],
     options: LoadSummaryVectorIndexChunksOptions_ACU = {},
 ): Promise<ChatSummaryVectorIndexChunk_ACU[]> {
@@ -1977,7 +1962,7 @@ async function loadChunksFromShardRefs_ACU(
     for (let offset = 0; offset < refs.length; offset += concurrency) {
         const batch = refs.slice(offset, offset + concurrency);
         await Promise.all(batch.map(async (ref, batchIndex) => {
-            orderedResults[offset + batchIndex] = await loadOneShardChunks_ACU(indexId, ref, options);
+            orderedResults[offset + batchIndex] = await loadOneShardChunks_ACU(indexId, chatKey, ref, options);
         }));
     }
     return orderedResults.flat();
@@ -2450,7 +2435,7 @@ export async function loadSummaryVectorIndexChunksFromManifest_ACU(
         const chunks: ChatSummaryVectorIndexChunk_ACU[] = [];
         for (const batch of manifest.batchRefs) {
             const shardRefs = (batch.files || []).filter((file) => file.role === 'base_shard' || file.role === 'delta_shard');
-            const batchChunks = await loadChunksFromShardRefs_ACU(batch.indexId || manifest.indexId, shardRefs, options);
+            const batchChunks = await loadChunksFromShardRefs_ACU(batch.indexId || manifest.indexId, manifest.chatKey, shardRefs, options);
             batchChunks.forEach((chunk) => {
                 if (removedRowKeys.has(chunk.rowKey)) return;
                 if (activeRowKeys.size > 0 && !activeRowKeys.has(chunk.rowKey)) return;
@@ -2463,7 +2448,7 @@ export async function loadSummaryVectorIndexChunksFromManifest_ACU(
     }
     if (!manifest.files?.length) return [];
     const shardRefs = manifest.files.filter((file) => file.role === 'base_shard' || file.role === 'delta_shard');
-    return sortAndDedupeVectorChunks_ACU(await loadChunksFromShardRefs_ACU(manifest.indexId, shardRefs, options));
+    return sortAndDedupeVectorChunks_ACU(await loadChunksFromShardRefs_ACU(manifest.indexId, manifest.chatKey, shardRefs, options));
 }
 
 export async function deleteSummaryVectorIndexExternal_ACU(manifest: ChatSummaryVectorIndexManifest_ACU | null | undefined): Promise<void> {

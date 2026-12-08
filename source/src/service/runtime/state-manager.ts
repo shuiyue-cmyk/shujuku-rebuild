@@ -644,7 +644,8 @@ export function abortOnChatMutation_ACU() {
 }
 
 export function _set_currentAbortController_ACU(v: any) { currentAbortController_ACU = v; }
-export function _set_isAutoUpdatingCard_ACU(v: any) {
+export function _set_isAutoUpdatingCard_ACU(v: any, expectedRun?: number): number {
+  if (expectedRun !== undefined && !isTableFillRunCurrent_ACU(expectedRun)) return fillRunSeq_ACU;
   if (v && !isAutoUpdatingCard_ACU) {
     fillRunSeq_ACU += 1;
     fillRunChatPositions_ACU = captureChatPositions_ACU(getChatArray_ACU() || []);
@@ -657,6 +658,7 @@ export function _set_isAutoUpdatingCard_ACU(v: any) {
   }
   isAutoUpdatingCard_ACU = v;
   if (runEnded) notifyTableFillRunEnded_ACU();
+  return fillRunSeq_ACU;
 }
 
 // 一轮填表开始时记下的楼层：计划里只有楼号，切聊天（宿主复用同一个 chat 数组）或删楼后，
@@ -707,6 +709,7 @@ export function requestTableFillStop_ACU(): void {
   setTimeout(() => {
     if (isAutoUpdatingCard_ACU && fillRunSeq_ACU === runSeqAtStop) {
       logWarn_ACU('[状态管理] 终止填表后本轮迟迟未结束，已强制放开「正在填表」状态。');
+      fillRunSeq_ACU += 1;
       _set_isAutoUpdatingCard_ACU(false);
     }
   }, TABLE_FILL_STOP_FORCE_RELEASE_MS_ACU);
@@ -714,6 +717,10 @@ export function requestTableFillStop_ACU(): void {
 
 export function getTableFillStopSeq_ACU(): number {
   return tableFillStopSeq_ACU;
+}
+
+export function isTableFillRunCurrent_ACU(run: number | undefined): boolean {
+  return run === undefined || run === fillRunSeq_ACU;
 }
 
 /**

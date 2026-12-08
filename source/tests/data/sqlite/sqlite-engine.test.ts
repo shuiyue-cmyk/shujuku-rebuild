@@ -66,6 +66,23 @@ describe('SqliteEngine', () => {
   // ═══════════════════════════════════════════════════════════════
   describe('runBatch', () => {
 
+    it('不计算读语句及建表语句遗留的受影响行数', () => {
+      engine.run('CREATE TABLE test (id INTEGER);');
+      expect(engine.runBatch([
+        'INSERT INTO test VALUES (1), (2);', 'SELECT * FROM test;', 'CREATE TABLE next (id INTEGER);',
+      ]).totalChanges).toBe(2);
+    });
+
+    it('批次失败只回滚自己的写入，保留外层事务', () => {
+      engine.run('CREATE TABLE test (id INTEGER PRIMARY KEY);');
+      engine.run('BEGIN; INSERT INTO test VALUES (1);');
+      expect(() => engine.runBatchWithFinalize(
+        ['INSERT INTO test VALUES (2);', 'INSERT INTO test VALUES (1);'], undefined, () => null,
+      )).toThrow('第 2 条语句失败');
+      expect(engine.query('SELECT id FROM test;').values).toEqual([[1]]);
+      engine.run('COMMIT;');
+    });
+
     it('中间语句失败时 ROLLBACK 整个事务', () => {
       engine.run('CREATE TABLE test (id INTEGER PRIMARY KEY, name TEXT);');
       engine.run("INSERT INTO test VALUES (1, '张三');");

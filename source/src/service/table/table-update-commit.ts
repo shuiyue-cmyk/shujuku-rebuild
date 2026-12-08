@@ -77,6 +77,7 @@ export interface RunTableUpdateCommitOptions_ACU {
   targetMessageIndex: number;
   /** AI 填表专用：填表开始时冻结的目标楼层身份；写回前目标换成另一条回复即拒绝（不重试）。 */
   targetGuard?: TableFillTargetGuard_ACU;
+  isAborted?: () => boolean;
   targetSheetKeys: string[] | null;
   updateGroupKeys?: string[] | null;
   trackingSheetKeys?: string[] | null;
@@ -315,6 +316,9 @@ function assertExpectedCommitScope_ACU(
   isCurrent: () => boolean,
   targetMessageIndex: number = options.targetMessageIndex,
 ): void {
+  if (phase !== '运行时发布前' && options.isAborted?.()) {
+    throw new TableUpdateCommitError_ACU('填表任务已终止，已放弃本次写入。', 'precondition');
+  }
   if (options.targetGuard && !options.targetGuard.isCurrent(targetMessageIndex)) {
     throw new TableUpdateCommitError_ACU(
       `[TableUpdateCommit] ${options.reason}: ${phase} 检测到目标楼层已换成另一条回复（滑动或重新生成），已放弃本次填表结果。`,

@@ -197,11 +197,9 @@ export class SqliteEngine {
    * 如果已经初始化过，会先销毁旧实例再重建
    */
   async init(): Promise<void> {
-    // 销毁旧实例（如果有）
-    this.dispose();
-
     // 统一走单一运行时初始化入口（并发安全 + 失败可重试，见 initializeRuntime）
     this.sqlJs = await this.initializeRuntime();
+    this.dispose();
 
     // 创建空的内存数据库
     this.db = new this.sqlJs.Database();
@@ -300,30 +298,27 @@ export class SqliteEngine {
     if (statements.length === 0) return { totalChanges: 0 };
     logDebug_ACU(`[SQLite引擎] runBatch: 执行 ${statements.length} 条语句`);
 
-    let totalChanges = 0;
+    const db = this.db!;
+    const savepoint = '_acu_batch';
+    const initialChanges = Number(db.exec('SELECT total_changes()')[0].values[0][0]);
+    db.run(`SAVEPOINT ${savepoint}`);
     try {
-      this.db!.run('BEGIN TRANSACTION;');
       for (let i = 0; i < statements.length; i++) {
         const stmt = statements[i].trim();
         if (!stmt) continue;
         try {
-          this.db!.run(stmt, paramsList?.[i]);
-          totalChanges += this.db!.getRowsModified();
+          db.run(stmt, paramsList?.[i]);
         } catch (e: any) {
-          // 回滚事务
-          try { this.db!.run('ROLLBACK;'); } catch (_) { /* 忽略回滚失败 */ }
           const errMsg = e?.message || String(e);
           throw new Error(`第 ${i + 1} 条语句失败: ${stmt} → ${errMsg}`);
         }
       }
-      this.db!.run('COMMIT;');
+      const totalChanges = Number(db.exec('SELECT total_changes()')[0].values[0][0]) - initialChanges;
+      db.run(`RELEASE ${savepoint}`);
       logDebug_ACU(`[SQLite引擎] runBatch: 事务提交成功, 共影响 ${totalChanges} 行`);
       return { totalChanges };
-    } catch (e: any) {
-      // 如果是我们自己抛出的格式化错误，直接重新抛出
-      if (e.message && e.message.startsWith('第 ')) throw e;
-      // 其他意外错误（如 COMMIT 失败）
-      try { this.db!.run('ROLLBACK;'); } catch (_) { /* 忽略 */ }
+    } catch (e) {
+      try { db.run(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); } catch { /* 保留原始错误 */ }
       throw e;
     }
   }
@@ -343,15 +338,16 @@ export class SqliteEngine {
     }
     logDebug_ACU(`[SQLite引擎] runBatchWithFinalize: 执行 ${statements.length} 条语句`);
 
-    let totalChanges = 0;
+    const db = this.db!;
+    const savepoint = '_acu_batch';
+    const initialChanges = Number(db.exec('SELECT total_changes()')[0].values[0][0]);
+    db.run(`SAVEPOINT ${savepoint}`);
     try {
-      this.db!.run('BEGIN TRANSACTION;');
       for (let i = 0; i < statements.length; i++) {
         const stmt = statements[i].trim();
         if (!stmt) continue;
         try {
-          this.db!.run(stmt, paramsList?.[i]);
-          totalChanges += this.db!.getRowsModified();
+          db.run(stmt, paramsList?.[i]);
         } catch (e: any) {
           const errMsg = e?.message || String(e);
           // [阶段 E] 解析 UNIQUE 冲突，附冲突键、可能来源与建议动作，
@@ -369,12 +365,13 @@ export class SqliteEngine {
         }
       }
 
+      const totalChanges = Number(db.exec('SELECT total_changes()')[0].values[0][0]) - initialChanges;
       const finalizeResult = finalize();
-      this.db!.run('COMMIT;');
+      db.run(`RELEASE ${savepoint}`);
       logDebug_ACU(`[SQLite引擎] runBatchWithFinalize: 事务提交成功, 共影响 ${totalChanges} 行`);
       return { totalChanges, finalizeResult };
-    } catch (e: any) {
-      try { this.db!.run('ROLLBACK;'); } catch (_) { /* 忽略回滚失败 */ }
+    } catch (e) {
+      try { db.run(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); } catch { /* 保留原始错误 */ }
       throw e;
     }
   }

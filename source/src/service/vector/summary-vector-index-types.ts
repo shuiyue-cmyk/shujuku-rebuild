@@ -467,6 +467,7 @@ export interface SummaryVectorIndexSafeGcScopeHint_ACU {
 }
 
 export interface SummaryVectorIndexSafeGcOptions_ACU {
+    confirmedDeletedChatKeys?: string[];
     scopeHints?: SummaryVectorIndexSafeGcScopeHint_ACU[];
 }
 

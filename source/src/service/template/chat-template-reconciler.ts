@@ -153,15 +153,6 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
       // 这不是"新增表"。协调层显式消费唯一生命周期事实，不再靠 baseline 缺席猜测。
       const lifecycleEntry = input.lifecycle?.statusBySheetKey?.[introducedKey];
       if (lifecycleEntry) {
-        if (lifecycleEntry.status === 'hidden') {
-          // hidden → 显式 reveal：恢复历史 key（稳定 sheetKey），数据由 persist 层
-          // resolveRevealSource_ACU 恢复"离开时最新状态"。协调层只带模板结构，不伪装 introduction。
-          const revealed = asIntroducedSheet_ACU(templateEntry.sheet, introducedKey);
-          candidateData[introducedKey] = revealed;
-          audit.push({ sheetKey: introducedKey, resolvedSheetKey: introducedKey, match: 'introduced', templateSheetKey: templateEntry.key, templateName: templateEntry.sheet.name, canonicalName, inheritedColumns: [], addedColumns: headers_ACU(revealed).slice(1), deletedColumns: [], hiddenColumns: [], physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, revealed.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: false, operations: [] });
-          revealKeys.add(introducedKey);
-          continue;
-        }
         if (lifecycleEntry.status === 'indeterminate') {
           blockers.push(`表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 的历史生命周期无法判定（indeterminate），已阻止模板提交。请先在数据管理中检查并恢复 V2 历史。`);
           continue;
@@ -188,6 +179,7 @@ export async function reconcileChatTemplate_ACU(input: ChatTemplateReconcileInpu
         const introduced = asIntroducedSheet_ACU(templateEntry.sheet, introducedKey);
         candidateData[introducedKey] = introduced;
         audit.push({ sheetKey: introducedKey, resolvedSheetKey: introducedKey, match: 'introduced', templateSheetKey: templateEntry.key, templateName: templateEntry.sheet.name, canonicalName, inheritedColumns: [], addedColumns: headers_ACU(introduced).slice(1), deletedColumns: [], hiddenColumns: [], physicalColumnMappings: [], fills: [], affectedRowCount: Math.max(0, introduced.content.length - 1), metadataChanged: false, metadataChangedFields: [], destructiveChangeConfirmed: false, operations: [] });
+        if (lifecycleEntry?.status === 'hidden') revealKeys.add(introducedKey);
       } catch (error: any) {
         blockers.push(`新增表「${templateEntry.sheet.name || templateEntry.key}」(${introducedKey}) 无法引入：${error?.message || String(error)}`);
       }

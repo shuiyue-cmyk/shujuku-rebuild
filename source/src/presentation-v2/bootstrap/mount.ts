@@ -11,7 +11,6 @@ import { effectScope, onScopeDispose, watch, type App as VueApp, type EffectScop
 import { createPinia, type Pinia } from 'pinia';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
 import { TT_MOBILE_SURFACE_ACU, applyTtMobileSurface_ACU } from '../../shared/tt-mobile-surface';
-import { setSfcStyleHost } from '../build/sfc-style-runtime';
 import App from '../../presentation-v3/App.vue';
 import { useAppearanceStore } from '../stores/appearance-store';
 import { useRootShellStore } from '../stores/root-shell-store';
@@ -29,6 +28,7 @@ import {
   getAcuHostWindow,
 } from './host-document';
 import { createHostDocumentApp, __resetHostRendererForTests } from './host-renderer';
+import { __resetSfcStyleRuntimeForTests } from '../build/sfc-style-runtime';
 import { setGlobalBuildBadgeVisible_ACU } from '../../presentation/bootstrap/install-build-badge';
 
 const ROOT_ID = 'acu-app-v2';
@@ -88,8 +88,6 @@ function ensureMounted(): MountedState {
       doc.documentElement?.clientWidth ||
       0,
   );
-
-  setSfcStyleHost({ document: doc });
 
   let root = doc.getElementById(ROOT_ID) as HTMLElement | null;
   if (!root) {
@@ -187,6 +185,7 @@ export function __resetAcuV2MountForTests(): void {
   __resetAppearanceInjectorForTests();
   __resetHostDocumentCacheForTests();
   __resetHostRendererForTests();
+  __resetSfcStyleRuntimeForTests();
 }
 
 

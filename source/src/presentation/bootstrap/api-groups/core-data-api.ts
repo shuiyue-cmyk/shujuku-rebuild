@@ -11,6 +11,7 @@ import {
     currentJsonTableData_ACU,
     isAutoUpdatingCard_ACU,
     _set_isAutoUpdatingCard_ACU,
+    getTableFillStopSeq_ACU,
 } from '../../../service/runtime/state-manager';
 import { loadAllChatMessages_ACU } from '../../../service/worldbook/pipeline';
 import { getEffectiveAutoUpdateThreshold_ACU } from '../../../service/runtime/helpers-remaining';
@@ -102,9 +103,11 @@ export function createCoreDataApi(ctx: ApiGroupContext): Record<string, Function
                 showToastr_ACU('info', '已有更新任务在后台进行中。', { acuToastCategory: ACU_TOAST_CATEGORY_ACU.MANUAL_TABLE });
                 return false;
             }
-            _set_isAutoUpdatingCard_ACU(true);
+            const fillRun = _set_isAutoUpdatingCard_ACU(true);
+            const stopSeqAtStart = getTableFillStopSeq_ACU();
             try {
                 await loadAllChatMessages_ACU();
+                if (getTableFillStopSeq_ACU() !== stopSeqAtStart) return false;
                 const chatHistory = SillyTavern_API_ACU.chat || [];
                 const currentThreshold = getEffectiveAutoUpdateThreshold_ACU('manual_update');
 
@@ -139,7 +142,7 @@ export function createCoreDataApi(ctx: ApiGroupContext): Record<string, Function
                 logError_ACU('triggerUpdate failed:', error);
                 return false;
             } finally {
-                _set_isAutoUpdatingCard_ACU(false);
+                _set_isAutoUpdatingCard_ACU(false, fillRun);
             }
         },
     };

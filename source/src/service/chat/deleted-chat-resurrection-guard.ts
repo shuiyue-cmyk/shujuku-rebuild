@@ -30,13 +30,13 @@ export function noteChatSwitchForDeletionGuard_ACU(): void {
 
 export function takeDeletedOpenChatCandidate_ACU(deletedChatName: string): CharacterChatRef_ACU | null {
   const closed = closedChat_ACU;
-  closedChat_ACU = null;
   const save = getLastCharacterChatSaveAttempt_ACU();
   if (!closed || getOpenCharacterChatAvatar_ACU() !== closed.avatar || !deletedChatName
       || closed.name !== cleanChatName_ACU(deletedChatName)
       || Date.now() - closed.at > DELETION_EVENT_WINDOW_MS_ACU
       || !save || save.avatar !== closed.avatar || save.name !== closed.name
       || Math.abs(save.at - closed.at) > DELETION_EVENT_WINDOW_MS_ACU) return null;
+  closedChat_ACU = null;
   return { avatar: closed.avatar, name: closed.name };
 }
 

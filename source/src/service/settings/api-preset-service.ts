@@ -7,6 +7,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { settings_ACU, currentChatFileIdentifier_ACU } from '../runtime/state-manager';
+import { globalMeta_ACU } from '../../data/repositories/profile-repo';
 import { saveSettings_ACU, type SaveSettingsResult_ACU } from './settings-service';
 import { bumpApiPresetRevision_ACU } from './api-preset-staleness';
 import { normalizeExtraPromptsConfig_ACU, type ExtraPromptsConfig_ACU } from '../ai/scope-guard-prompt';
@@ -548,6 +549,7 @@ function snapshotApiFields_ACU(): Record<string, unknown> {
     plotTaskApiPresetOverridesById: clone(settings_ACU.plotTaskApiPresetOverridesById),
     contentOptimizationApiPreset: settings_ACU.contentOptimizationSettings?.apiPreset,
     tokenSavings: settings_ACU.tokenSavings == null ? settings_ACU.tokenSavings : clone(settings_ACU.tokenSavings),
+    vectorKeywordApiPreset: globalMeta_ACU?.vectorMemoryConfigGlobal?.keywordApiPreset,
   };
 }
 
@@ -566,6 +568,8 @@ function restoreApiFields_ACU(snapshot: Record<string, unknown>): void {
     settings_ACU.contentOptimizationSettings.apiPreset = snapshot.contentOptimizationApiPreset;
   }
   settings_ACU.tokenSavings = snapshot.tokenSavings;
+  const vectorConfig = globalMeta_ACU?.vectorMemoryConfigGlobal;
+  if (vectorConfig) vectorConfig.keywordApiPreset = snapshot.vectorKeywordApiPreset;
 }
 
 function finalizeSave_ACU(snapshot: Record<string, unknown>): ApiPresetWriteResult_ACU {
@@ -595,6 +599,10 @@ export function clearApiPresetReferences_ACU(presetName: string): void {
   if (settings_ACU.contentOptimizationSettings?.apiPreset === target) {
     settings_ACU.contentOptimizationSettings.apiPreset = '';
   }
+  if (settings_ACU.tokenSavings?.compressionPreset === target) settings_ACU.tokenSavings.compressionPreset = '';
+  if (settings_ACU.tokenSavings?.auditPreset === target) settings_ACU.tokenSavings.auditPreset = '';
+  const vectorConfig = globalMeta_ACU?.vectorMemoryConfigGlobal;
+  if (vectorConfig?.keywordApiPreset === target) vectorConfig.keywordApiPreset = '';
   if (settings_ACU.tableApiPresetOverridesByName && typeof settings_ACU.tableApiPresetOverridesByName === 'object') {
     for (const key of Object.keys(settings_ACU.tableApiPresetOverridesByName)) {
       if (settings_ACU.tableApiPresetOverridesByName[key] === target) {
@@ -629,6 +637,8 @@ export function renameApiPresetReferences_ACU(oldName: string, newName: string):
   }
   if (settings_ACU.tokenSavings?.compressionPreset === oldN) settings_ACU.tokenSavings.compressionPreset = newN;
   if (settings_ACU.tokenSavings?.auditPreset === oldN) settings_ACU.tokenSavings.auditPreset = newN;
+  const vectorConfig = globalMeta_ACU?.vectorMemoryConfigGlobal;
+  if (vectorConfig?.keywordApiPreset === oldN) vectorConfig.keywordApiPreset = newN;
   if (settings_ACU.tableApiPresetOverridesByName && typeof settings_ACU.tableApiPresetOverridesByName === 'object') {
     for (const key of Object.keys(settings_ACU.tableApiPresetOverridesByName)) {
       if (settings_ACU.tableApiPresetOverridesByName[key] === oldN) {

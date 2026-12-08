@@ -17,6 +17,10 @@ class ReadWriteLock_ACU {
   private activeWriter = false;
   private queue: QueuedLockRequest_ACU[] = [];
 
+  get idle(): boolean {
+    return !this.activeWriter && this.activeReaders === 0 && this.queue.length === 0;
+  }
+
   acquireRead(): Promise<ReleaseLock_ACU> {
     return this.enqueue('read');
   }
@@ -67,12 +71,21 @@ type RuntimeRevisionState_ACU = {
 };
 
 const runtimeRevisions_ACU = new Map<string, RuntimeRevisionState_ACU>();
+let runtimeRevisionSequence_ACU = 0;
+const MAX_RUNTIME_SCOPE_REVISIONS_ACU = 128;
 
 function getRuntimeRevisionState_ACU(scopeKey: string): RuntimeRevisionState_ACU {
   let state = runtimeRevisions_ACU.get(scopeKey);
-  if (!state) {
-    state = { global: 0, allRevision: 0, sheets: new Map<string, number>() };
-    runtimeRevisions_ACU.set(scopeKey, state);
+  if (state) {
+    runtimeRevisions_ACU.delete(scopeKey);
+  } else {
+    // 重新创建被淘汰的作用域也需要新版本，防止旧写入误认为数据未变化。
+    const initialRevision = ++runtimeRevisionSequence_ACU;
+    state = { global: initialRevision, allRevision: initialRevision, sheets: new Map<string, number>() };
+  }
+  runtimeRevisions_ACU.set(scopeKey, state);
+  if (runtimeRevisions_ACU.size > MAX_RUNTIME_SCOPE_REVISIONS_ACU) {
+    runtimeRevisions_ACU.delete(runtimeRevisions_ACU.keys().next().value!);
   }
   return state;
 }
@@ -160,10 +173,11 @@ function bumpRuntimeRevision_ACU(scopeKey: string, writeSet: TableWriteConflictU
   const state = getRuntimeRevisionState_ACU(scopeKey);
   const normalized = Array.isArray(writeSet) ? writeSet : [];
   if (normalized.length === 0) return `runtime:${state.global}`;
-  state.global += 1;
+  state.global = ++runtimeRevisionSequence_ACU;
   const revision = state.global;
   if (normalized.some(unit => unit.kind === 'all')) {
     state.allRevision = revision;
+    state.sheets.clear();
   } else {
     for (const unit of normalized) {
       const sheetKey = (unit as any).sheetKey;
@@ -193,12 +207,21 @@ function getLock_ACU(scopeKey: string): ReadWriteLock_ACU {
   return lock;
 }
 
-async function acquireRead_ACU(scopeKey: string): Promise<ReleaseLock_ACU> {
-  return getLock_ACU(scopeKey).acquireRead();
+async function acquireLock_ACU(scopeKey: string, mode: LockMode_ACU): Promise<ReleaseLock_ACU> {
+  const lock = getLock_ACU(scopeKey);
+  const release = await (mode === 'read' ? lock.acquireRead() : lock.acquireWrite());
+  return () => {
+    release();
+    if (lock.idle && keyedLocks_ACU.get(scopeKey) === lock) keyedLocks_ACU.delete(scopeKey);
+  };
+}
+
+function acquireRead_ACU(scopeKey: string): Promise<ReleaseLock_ACU> {
+  return acquireLock_ACU(scopeKey, 'read');
 }
 
 async function acquireWrite_ACU(scopeKey: string): Promise<ReleaseLock_ACU> {
-  return getLock_ACU(scopeKey).acquireWrite();
+  return acquireLock_ACU(scopeKey, 'write');
 }
 
 function normalizeScopePart_ACU(value: string | null | undefined, fallback: string): string {

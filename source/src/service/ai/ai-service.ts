@@ -89,6 +89,7 @@ export async function fetchAvailableModels_ACU(apiUrl: string, apiKey: string, c
     if (inflight) return inflight.then(cloneModelsResult_ACU);
     const pending = fetchAvailableModelsUncached_ACU(apiUrl, apiKey, customApiFormat, sendChannel).then(
         (result) => {
+            if (modelListInflight_ACU.get(key) !== pending) return cloneModelsResult_ACU(result);
             modelListCache_ACU.set(key, { at: Date.now(), result });
             if (modelListCache_ACU.size > MODEL_LIST_CACHE_CAP_ACU) {
                 const oldest = modelListCache_ACU.keys().next();
@@ -98,7 +99,7 @@ export async function fetchAvailableModels_ACU(apiUrl: string, apiKey: string, c
             return cloneModelsResult_ACU(result);
         },
         (error) => {
-            modelListInflight_ACU.delete(key);
+            if (modelListInflight_ACU.get(key) === pending) modelListInflight_ACU.delete(key);
             throw error;
         },
     );

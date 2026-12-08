@@ -20,7 +20,7 @@ import {
   getBodyApiCallLogId_ACU,
   registerApiCallBodyMeta_ACU,
 } from '../../shared/api-call-log';
-import { markDirectSendBody_ACU, sendChatCompletionBody_ACU, usesGoogleGeminiApiKey_ACU } from './direct-send';
+import { markDirectSendBody_ACU, sendChatCompletionBody_ACU, usesAnthropicApiKey_ACU, usesGoogleGeminiApiKey_ACU } from './direct-send';
 import { withExtraPrompts_ACU } from './scope-guard-prompt';
 
 /**
@@ -501,7 +501,9 @@ export function buildCustomApiRequestBody_ACU(
 
   // 基础 Authorization 头（apiKey 剥离换行，防请求头注入）
   const apiKey = String(effectiveApiConfig.apiKey || '').replace(/[\r\n\0]+/g, '').trim();
-  const needsBearer = sendChannel_ACU !== 'direct' || !usesGoogleGeminiApiKey_ACU(effectiveApiConfig.url, effectiveApiConfig.customApiFormat);
+  const needsBearer = sendChannel_ACU !== 'direct'
+    || (!usesGoogleGeminiApiKey_ACU(effectiveApiConfig.url, effectiveApiConfig.customApiFormat)
+      && !(directClaude && usesAnthropicApiKey_ACU(effectiveApiConfig.url)));
   let headers = apiKey && needsBearer ? `Authorization: Bearer ${apiKey}` : '';
   // 追加 requestHeaders（逐行清洗换行）
   if (effectiveApiConfig.requestHeaders) {
@@ -862,14 +864,15 @@ export async function callApiWithPlotPreset_ACU(messages: any[], presetName?: st
         presetName: effectivePresetName || '当前配置',
     });
 
+    const presetLimitKey = resolvePresetConcurrencyKey_ACU(apiPresetConfig.resolvedPresetName);
     return await withPresetConcurrencyLimit_ACU(
-        resolvePresetConcurrencyKey_ACU(apiPresetConfig.resolvedPresetName),
+        presetLimitKey,
         effectiveApiConfig.maxConcurrency,
         abortSignal,
         async () => {
             // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
             if (apiPresetConfig.publicServiceMode) {
-                await acquirePresetRateLimitSlot_ACU(effectivePresetName || '_current_config', { signal: abortSignal });
+                await acquirePresetRateLimitSlot_ACU(presetLimitKey, { signal: abortSignal });
             }
 
             const content = await postChatCompletion_ACU(requestBody, abortSignal);
@@ -939,14 +942,15 @@ export async function callAIWithPreset_ACU(messages: any[], presetName: string =
         ...(options?.sessionSubScope ? { sessionSubScope: options.sessionSubScope } : {}),
     });
 
+    const presetLimitKey = resolvePresetConcurrencyKey_ACU(apiPresetConfig.resolvedPresetName);
     const content = await withPresetConcurrencyLimit_ACU(
-        resolvePresetConcurrencyKey_ACU(apiPresetConfig.resolvedPresetName),
+        presetLimitKey,
         effectiveApiConfig.maxConcurrency,
         signal,
         async () => {
             // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
             if (apiPresetConfig.publicServiceMode) {
-                await acquirePresetRateLimitSlot_ACU(presetName || '_current_config', { signal });
+                await acquirePresetRateLimitSlot_ACU(presetLimitKey, { signal });
             }
 
             return await postChatCompletion_ACU(body, signal);
@@ -1147,14 +1151,15 @@ export async function callAIWithResolvedPreset_ACU(
         // JSON 格式化输出：仅调用点明确需要 JSON 且预设开关开启时附加（与 MVU 格式化输出同参）。
         ...(extras?.needsJsonFormat === true && resolved.jsonFormatOutput === true ? { responseFormat: JSON_OBJECT_RESPONSE_FORMAT_ACU } : {}),
     });
+    const presetLimitKey = resolvePresetConcurrencyKey_ACU(resolved.presetName);
     return await withPresetConcurrencyLimit_ACU(
-      resolvePresetConcurrencyKey_ACU(resolved.presetName),
+      presetLimitKey,
       apiConfig.maxConcurrency,
       signal,
       async () => {
         // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
         if (resolved.publicServiceMode) {
-            await acquirePresetRateLimitSlot_ACU(resolved.presetName || '_current_config', { signal });
+            await acquirePresetRateLimitSlot_ACU(presetLimitKey, { signal });
         }
         // 超时可中断：本调用在续写租约内，挂起的 transport 不允许无限占用租约（见常量注释）。
         // 计时器覆盖到响应体读完为止——流式路径的悬挂发生在 body 读取阶段，只包 fetch 兜不住。

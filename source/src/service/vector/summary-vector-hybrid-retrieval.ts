@@ -10,8 +10,7 @@ export interface SummaryHybridCandidate_ACU {
 }
 
 interface Bm25Document_ACU {
-    candidate: SummaryHybridCandidate_ACU;
-    tokens: string[];
+    length: number;
     frequencies: Map<string, number>;
 }
 
@@ -61,9 +60,9 @@ function buildCorpus_ACU(candidates: SummaryHybridCandidate_ACU[]): Bm25Corpus_A
         const frequencies = new Map<string, number>();
         tokens.forEach((token) => frequencies.set(token, (frequencies.get(token) || 0) + 1));
         Array.from(frequencies.keys()).forEach((token) => documentFrequency.set(token, (documentFrequency.get(token) || 0) + 1));
-        return { candidate, tokens, frequencies };
+        return { length: tokens.length, frequencies };
     });
-    const totalLength = documents.reduce((sum, doc) => sum + doc.tokens.length, 0);
+    const totalLength = documents.reduce((sum, doc) => sum + doc.length, 0);
     return {
         documents,
         documentFrequency,
@@ -100,14 +99,14 @@ function getOrBuildBm25Corpus_ACU(candidates: SummaryHybridCandidate_ACU[], cach
 }
 
 function scoreBm25Document_ACU(queryTokens: string[], document: Bm25Document_ACU, corpus: Bm25Corpus_ACU): number {
-    if (queryTokens.length === 0 || corpus.documentCount === 0 || document.tokens.length === 0) return 0;
+    if (queryTokens.length === 0 || corpus.documentCount === 0 || document.length === 0) return 0;
     let score = 0;
     for (const token of queryTokens) {
         const tf = document.frequencies.get(token) || 0;
         if (tf <= 0) continue;
         const df = corpus.documentFrequency.get(token) || 0;
         const idf = Math.log(1 + (corpus.documentCount - df + 0.5) / (df + 0.5));
-        const lengthNorm = 1 - BM25_B_ACU + BM25_B_ACU * (document.tokens.length / Math.max(1, corpus.averageDocumentLength));
+        const lengthNorm = 1 - BM25_B_ACU + BM25_B_ACU * (document.length / Math.max(1, corpus.averageDocumentLength));
         score += idf * ((tf * (BM25_K1_ACU + 1)) / (tf + BM25_K1_ACU * lengthNorm));
     }
     return score;
@@ -119,9 +118,9 @@ export function sparseSearchBm25_ACU(query: string, candidates: SummaryHybridCan
     if (queryTokens.length === 0 || candidates.length === 0) return [];
     const corpus = getOrBuildBm25Corpus_ACU(candidates, cacheKey);
     return corpus.documents
-        .map((document) => {
+        .map((document, index) => {
             const bm25Score = scoreBm25Document_ACU(queryTokens, document, corpus);
-            return { ...document.candidate, score: bm25Score, bm25Score };
+            return { ...candidates[index], score: bm25Score, bm25Score };
         })
         .filter((candidate) => candidate.bm25Score !== undefined && candidate.bm25Score > 0)
         .sort((left, right) => (right.bm25Score || 0) - (left.bm25Score || 0))

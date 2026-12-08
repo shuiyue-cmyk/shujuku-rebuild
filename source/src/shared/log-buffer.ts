@@ -182,7 +182,7 @@ function maskSensitiveInLogValue(value: any, depth = 0, seen = new WeakSet()): a
   return value;
 }
 
-function normalizeLogArg_ACU(arg: any): string {
+function normalizeLogArg_ACU(arg: any, depth = 0, seen = new WeakSet<object>()): string {
   if (arg === null) return 'null';
   if (arg === undefined) return 'undefined';
   if (typeof arg === 'string') {
@@ -192,6 +192,9 @@ function normalizeLogArg_ACU(arg: any): string {
   if (typeof arg === 'number' || typeof arg === 'boolean' || typeof arg === 'bigint') return String(arg);
   if (typeof arg === 'symbol') return String(arg);
   if (typeof arg === 'function') return `[Function ${arg.name || 'anonymous'}]`;
+  if (depth > 6) return '[Truncated]';
+  if (seen.has(arg)) return '[Circular]';
+  seen.add(arg);
 
   const maybeErrorName = typeof arg?.name === 'string' ? arg.name : '';
   const maybeErrorMessage = typeof arg?.message === 'string' ? arg.message : '';
@@ -203,7 +206,7 @@ function normalizeLogArg_ACU(arg: any): string {
     const header = maskSensitiveInLogValue(`${maybeErrorName || 'Error'}${maybeErrorMessage ? `: ${maybeErrorMessage}` : ''}`);
     parts.push(header);
     if (maybeErrorStack && maybeErrorStack !== header) parts.push(maskSensitiveInLogValue(maybeErrorStack));
-    if (arg?.cause !== undefined) parts.push(`cause=${normalizeLogArg_ACU(arg.cause)}`);
+    if (arg?.cause !== undefined) parts.push(`cause=${normalizeLogArg_ACU(arg.cause, depth + 1, seen)}`);
     return parts.join(' | ');
   }
 
@@ -222,7 +225,7 @@ function normalizeLogArg_ACU(arg: any): string {
     const ownProperties = Object.getOwnPropertyNames(arg || {})
       // 与上方对象分支一致：键名本身敏感时直接掩码，不能只依赖值形态判断
       // （非枚举自有属性的对象走此分支，键名如 embeddingApiKey 此前会连同值一起漏出）。
-      .map((key) => `${key}=${isSensitiveLogKey(key) ? '***' : normalizeLogArg_ACU(arg[key])}`)
+      .map((key) => `${key}=${isSensitiveLogKey(key) ? '***' : normalizeLogArg_ACU(arg[key], depth + 1, seen)}`)
       .join(', ');
     if (ownProperties) return `${constructorName}{${ownProperties}}`;
     const stringValue = String(arg);
@@ -236,7 +239,7 @@ function normalizeLogArg_ACU(arg: any): string {
  * 将日志参数序列化为可读的消息字符串
  */
 export function formatArgs(args: any[]): string {
-  return args.map(normalizeLogArg_ACU).join(' ');
+  return args.map((arg) => normalizeLogArg_ACU(arg)).join(' ');
 }
 
 /**

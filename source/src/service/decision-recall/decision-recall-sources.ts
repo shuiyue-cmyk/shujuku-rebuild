@@ -82,7 +82,21 @@ export const DEFAULT_DECISION_RECALL_SOURCES_ACU: DecisionRecallSources_ACU = {
 /** 纪要索引正文里出现的编码；一个都对不上时返回 null（退回从全部纪要里选）。 */
 export function collectIndexedCodes_ACU(content: string | null, rows: readonly DecisionRecallRow_ACU[]): Set<string> | null {
   if (!content) return null;
-  const tokens = new Set(content.split(/[\s|,，、;；<>]+/).map(token => token.trim()).filter(Boolean));
-  const codes = new Set(rows.map(row => row.indexCode).filter(code => tokens.has(code)));
+  const indexed = new Set<string>();
+  const available = new Set(rows.map(row => row.indexCode));
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
+    const cells = trimmed.slice(1, -1).split(/(?<!\\)\|/);
+    if (cells.length < 2) continue;
+    const cell = cells[cells.length - 1].trim().replace(/\\\|/g, '|');
+    if (available.has(cell)) indexed.add(cell);
+    else if (cells.length === 2) {
+      for (const code of cell.split(/[,，、;；]/).map(code => code.trim())) {
+        if (available.has(code)) indexed.add(code);
+      }
+    }
+  }
+  const codes = new Set(rows.map(row => row.indexCode).filter(code => indexed.has(code)));
   return codes.size > 0 ? codes : null;
 }

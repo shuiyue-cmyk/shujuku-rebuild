@@ -176,6 +176,8 @@ import {
 import { bindContinuationInternalAiGenerationStarted_ACU, consumeContinuationInternalAiGenerationEnded_ACU } from '../../service/continuation/internal-ai-events';
 import { getContinuationHostGenerationBridge_ACU } from '../../service/continuation/host-generation-bridge-registry';
 import { getContinuationRuntime_ACU } from '../../service/continuation/continuation-runtime';
+import { notifyChatRebuildSettled_ACU } from './chat-rebuild-events';
+import { clearBm25CorpusCache_ACU } from '../../service/vector/summary-vector-hybrid-retrieval';
 import { attachMvuAnalysisGate_ACU } from '../../service/runtime/mvu-analysis-gate';
 import {
   capturePlotRuntimeScope_ACU,
@@ -218,6 +220,7 @@ async function runInitChainRound_ACU(scheduledGeneration: number, label: string,
     await recoverDelayedRebuildFailure_ACU(`[InitChain] 「${label}」重建链`, bodyError);
   } finally {
     initChainRunning_ACU = false;
+    if (scheduledGeneration === initChainGeneration_ACU) notifyChatRebuildSettled_ACU();
     // 补跑：取最新登记（多次登记只补最新一次，被更晚排程取代的旧代次由 ① 过滤），
     // 仅当登记代次仍是当前最新代次时补跑；补跑前先清登记，防止重复补跑。
     const pendingRerun = initChainPendingRerun_ACU;
@@ -312,6 +315,7 @@ function notifyRuntimeTableCleared_ACU(): void {
 // 此处字段集与 service/worldbook/injection-engine-state.ts resetScriptStateForNewChat_ACU（无效聊天名分支）的手写清空保持同步；
 // 差异：本 presentation 层版本额外 disposeStorageProvider()，clearRuntimeForNoActiveChat_ACU 还会 notifyRuntimeTableCleared_ACU()。字段变动需两边同步。
 function clearDerivedRuntimeState_ACU(): void {
+  clearBm25CorpusCache_ACU();
   disposeStorageProvider();
   _set_currentJsonTableData_ACU(null);
   _set_independentTableStates_ACU({});
@@ -447,6 +451,40 @@ async function hydrateRefreshedStorage_ACU(
   }
 }
 
+async function prepareVectorCacheForChat_ACU(isCurrent: () => boolean): Promise<void> {
+  // 向量缓存依赖前一步读出的聊天索引引用，提前预热可能读到上一聊天的索引。
+  const vectorCacheResult = await preloadSummaryVectorIndexCacheForCurrentChat_ACU();
+  logDebug_ACU(`[交火向量索引] CHAT_CHANGED 缓存预热结果：success=${vectorCacheResult.success}, skipped=${vectorCacheResult.skipped === true}, reason=${vectorCacheResult.reason || 'none'}, chunks=${vectorCacheResult.chunkCount}, indexId=${vectorCacheResult.indexId || 'none'}`);
+  if (!isCurrent()) return;
+  if (shouldRebuildSummaryVectorIndexWithUI_ACU(vectorCacheResult.reason)) {
+    try {
+      await rebuildCurrentSummaryVectorIndexWithUI_ACU();
+    } catch (rebuildError) {
+      logWarn_ACU('[交火向量索引] 失效索引已删除，但普通重建路径执行失败:', rebuildError);
+    }
+  } else if (vectorCacheResult.success && !vectorCacheResult.skipped) {
+    // spv9.2 源文本升级：旧格式索引在后台静默重建，不阻塞 CHAT_CHANGED 后续步骤。
+    void rebuildOutdatedSummaryVectorIndexInBackground_ACU().catch((error: any) => {
+      logWarn_ACU('[交火向量索引] 旧源文本索引后台重建异常:', error);
+    });
+  }
+  if (!isCurrent()) return;
+  const shouldRestoreFlushQueue = !String(vectorCacheResult.reason || '').startsWith('external_files_missing_state_clear');
+  if (!shouldRestoreFlushQueue) {
+    logWarn_ACU(
+      `[交火向量索引] CHAT_CHANGED 跳过 flush 队列恢复：missing-file 状态清理未完成或已进入重建恢复，reason=${vectorCacheResult.reason || 'unknown'}`,
+    );
+  }
+  if (shouldRestoreFlushQueue) try {
+    const restoredFlushCount = await restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU();
+    if (restoredFlushCount > 0) {
+      logDebug_ACU(`[交火向量索引] CHAT_CHANGED 已恢复防抖归档队列：count=${restoredFlushCount}`);
+    }
+  } catch (restoreFlushError) {
+    logWarn_ACU('[交火向量索引] CHAT_CHANGED 恢复防抖归档队列失败:', restoreFlushError);
+  }
+}
+
 async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<void> {
   try {
     lastDelayedRebuildRefreshOk_ACU = false;
@@ -480,36 +518,10 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
     if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'CHAT_CHANGED');
 
     if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, 'snapshot hydrate 后')) return;
-    // 向量缓存依赖前一步读出的聊天索引引用，提前预热可能读到上一聊天的索引。
-    const vectorCacheResult = await preloadSummaryVectorIndexCacheForCurrentChat_ACU();
-    logDebug_ACU(`[交火向量索引] CHAT_CHANGED 缓存预热结果：success=${vectorCacheResult.success}, skipped=${vectorCacheResult.skipped === true}, reason=${vectorCacheResult.reason || 'none'}, chunks=${vectorCacheResult.chunkCount}, indexId=${vectorCacheResult.indexId || 'none'}`);
-    if (shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, '向量缓存预热后')) return;
-    if (shouldRebuildSummaryVectorIndexWithUI_ACU(vectorCacheResult.reason)) {
-      try {
-        await rebuildCurrentSummaryVectorIndexWithUI_ACU();
-      } catch (rebuildError) {
-        logWarn_ACU('[交火向量索引] 失效索引已删除，但普通重建路径执行失败:', rebuildError);
-      }
-    } else if (vectorCacheResult.success && !vectorCacheResult.skipped) {
-      // spv9.2 源文本升级：旧格式索引在后台静默重建，不阻塞 CHAT_CHANGED 后续步骤。
-      void rebuildOutdatedSummaryVectorIndexInBackground_ACU().catch((error: any) => {
-        logWarn_ACU('[交火向量索引] 旧源文本索引后台重建异常:', error);
-      });
-    }
-    const shouldRestoreFlushQueue = !String(vectorCacheResult.reason || '').startsWith('external_files_missing_state_clear');
-    if (!shouldRestoreFlushQueue) {
-      logWarn_ACU(
-        `[交火向量索引] CHAT_CHANGED 跳过 flush 队列恢复：missing-file 状态清理未完成或已进入重建恢复，reason=${vectorCacheResult.reason || 'unknown'}`,
-      );
-    }
-    if (shouldRestoreFlushQueue) try {
-      const restoredFlushCount = await restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU();
-      if (restoredFlushCount > 0) {
-        logDebug_ACU(`[交火向量索引] CHAT_CHANGED 已恢复防抖归档队列：count=${restoredFlushCount}`);
-      }
-    } catch (restoreFlushError) {
-      logWarn_ACU('[交火向量索引] CHAT_CHANGED 恢复防抖归档队列失败:', restoreFlushError);
-    }
+    getContinuationRuntime_ACU().orchestrator.restoreDeadlineForCurrentChat();
+    const isCurrent = () => !shouldAbortDelayedRebuildMidRun_ACU(scheduledChatIdentifier_ACU, scheduledLifecycleEpoch_ACU, '向量索引预热后');
+    await prepareVectorCacheForChat_ACU(isCurrent);
+    if (!isCurrent()) return;
 
     // 聊天切换加载完成后捕获 checkpoint 保管库（删楼恢复的影子基线）。
     try {
@@ -537,9 +549,17 @@ async function runChatChangedDelayedRebuild_ACU(chatFileName: string): Promise<v
 // 每次 CHAT_CHANGED 处理开始时递增：处理过程中有 await，期间又切了聊天时，旧处理器回来后
 // 不得再排程——排程会推高代次，把新聊天已排好的重建判成过期。
 let chatChangedHandlerSeq_ACU = 0;
+let startupChatPollTimer_ACU: ReturnType<typeof setInterval> | undefined;
+
+function stopStartupChatPoll_ACU(): void {
+  clearInterval(startupChatPollTimer_ACU);
+  startupChatPollTimer_ACU = undefined;
+}
 
 async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
   const handlerSeq = ++chatChangedHandlerSeq_ACU;
+  initChainGeneration_ACU += 1;
+  if (isValidChatFileName_ACU(chatFileName)) stopStartupChatPoll_ACU();
   try {
     logDebug_ACU(`ACU CHAT_CHANGED event: ${chatFileName}`);
 
@@ -563,6 +583,7 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     const hasValidChatFileName_ACU = isValidChatFileName_ACU(chatFileName);
     if (!hasValidChatFileName_ACU && !hasActiveChatMessages_ACU()) {
       clearRuntimeForNoActiveChat_ACU(chatFileName);
+      notifyChatRebuildSettled_ACU();
       return;
     }
 
@@ -601,7 +622,10 @@ async function handleChatChangedEvent_ACU(chatFileName: string): Promise<void> {
     scheduleInitChainRun_ACU(1200, 'CHAT_CHANGED', () => runChatChangedDelayedRebuild_ACU(chatFileName));
   } catch (error) {
     // 同步段在清缓存后任一 await 抛错：logError + 尽力一次轻量恢复
-    await recoverDelayedRebuildFailure_ACU('CHAT_CHANGED 处理', error);
+    if (handlerSeq === chatChangedHandlerSeq_ACU) {
+      await recoverDelayedRebuildFailure_ACU('CHAT_CHANGED 处理', error);
+      if (handlerSeq === chatChangedHandlerSeq_ACU) notifyChatRebuildSettled_ACU();
+    }
   }
 }
 
@@ -703,6 +727,7 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
   // 再次强制刷新数据和UI，确保初始加载时表格显示正确
   await loadAllChatMessages_ACU();
   if (abortedMidRun('loadAllChatMessages 后')) return;
+  applyTemplateScopeForCurrentChat_ACU();
 
   // [provisional bridge] 启动加载当前聊天后统一恢复门：
   // 若上次运行崩溃留下 active provisional bridge（原 full 被暂存、临时根在链上），
@@ -733,6 +758,10 @@ export async function runStartupChatInit_ACU(chatId: string): Promise<void> {
   runDormantIntegrityAuditQuietly_ACU('initWithChatId');
 
   if (isSqliteMode()) await hydrateRefreshedStorage_ACU(refreshResult, 'initWithChatId');
+  const isCurrent = () => !abortedMidRun('snapshot hydrate 后', scheduledLifecycleEpoch_ACU);
+  if (!isCurrent()) return;
+  getContinuationRuntime_ACU().orchestrator.restoreDeadlineForCurrentChat();
+  await prepareVectorCacheForChat_ACU(isCurrent);
 }
 
 export   function mainInitialize_ACU() {
@@ -1372,16 +1401,16 @@ export   function mainInitialize_ACU() {
           logWarn_ACU('ACU: chatId not available on initial load. Starting polling...');
           let pollCount = 0;
           const maxPolls = 75; // 200ms × 75 = 15秒
-          const pollTimer = setInterval(() => {
+          startupChatPollTimer_ACU = setInterval(() => {
               pollCount++;
               const chatId = SillyTavern_API_ACU?.chatId;
               if (chatId) {
-                  clearInterval(pollTimer);
+                  stopStartupChatPoll_ACU();
                   initializeChatDeletionGuard_ACU();
                   logDebug_ACU(`ACU: chatId became available after ${pollCount * 200}ms polling: ${chatId}`);
                   scheduleInitChainRun_ACU(0, 'chatId-polling', () => runStartupChatInit_ACU(chatId));
               } else if (pollCount >= maxPolls) {
-                  clearInterval(pollTimer);
+                  stopStartupChatPoll_ACU();
                   logWarn_ACU(`ACU: chatId still not available after ${maxPolls * 200}ms polling. Waiting for CHAT_CHANGED event.`);
               }
           }, 200);

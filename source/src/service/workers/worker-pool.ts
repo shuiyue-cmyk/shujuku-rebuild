@@ -155,17 +155,8 @@ function ensureWorker(): Worker | null {
         entry.resolve(res.result);
       } else entry.reject(new Error(res.error || 'worker error'));
     };
-    workerInstance.onerror = (ev) => {
-      logWarn_ACU('[Worker] Worker error, fallback to main thread', ev);
-      workerFailed = true;
-      for (const [, entry] of pending) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error('worker error'));
-      }
-      pending.clear();
-      try { workerInstance?.terminate(); } catch {}
-      workerInstance = null;
-    };
+    workerInstance.onerror = onWorkerError;
+    workerInstance.onmessageerror = onWorkerError;
     workerReady = true;
     logDebug_ACU('[Worker] Blob Worker created');
     return workerInstance;
@@ -174,6 +165,23 @@ function ensureWorker(): Worker | null {
     workerFailed = true;
     return null;
   }
+}
+
+function onWorkerError(event: Event): void {
+  logWarn_ACU('[Worker] Worker error, fallback to main thread', event);
+  disableWorker('worker error');
+}
+
+function disableWorker(reason: string): void {
+  workerFailed = true;
+  workerReady = false;
+  for (const entry of pending.values()) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error(reason));
+  }
+  pending.clear();
+  try { workerInstance?.terminate(); } catch {}
+  workerInstance = null;
 }
 
 export async function runInWorkerIfNeeded<T>(type: WorkerTaskType, payload: any, opts?: { timeoutMs?: number; threshold?: boolean }): Promise<T | null> {
@@ -189,10 +197,7 @@ export async function runInWorkerIfNeeded<T>(type: WorkerTaskType, payload: any,
       logWarn_ACU(`[Worker] ${type} timeout ${timeoutMs}ms, fallback (${workerTimeoutCount}/3)`);
       if (workerTimeoutCount >= 3) {
         logWarn_ACU('[Worker] Too many timeouts, disabling Worker');
-        workerFailed = true;
-        try { workerInstance?.terminate(); } catch {}
-        workerInstance = null;
-        workerReady = false;
+        disableWorker('worker timeout');
       }
       reject(new Error('worker timeout'));
     }, timeoutMs);

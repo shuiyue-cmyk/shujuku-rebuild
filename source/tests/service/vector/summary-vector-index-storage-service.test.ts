@@ -645,12 +645,19 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
     await abortSummaryVectorIndexSnapshotPublication_ACU(persisted.uploadedFiles);
     expect(h.unregister).toHaveBeenCalledWith([file.path]);
     expect(h.remove).toHaveBeenCalledWith(file.path);
+    h.remove.mockClear();
     const afterStrictSaveFailure = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
       scopeHints: [{ chatKey: 'chat-a', isolationKey: 'iso-a', sourceTableKey: 'summary' }],
     });
-
     expect(h.register).not.toHaveBeenCalled();
-    expect(afterStrictSaveFailure.deletedPaths).toEqual([file.path]);
+    expect(afterStrictSaveFailure.deletedPaths).toEqual([]);
+    expect(h.remove).not.toHaveBeenCalled();
+
+    const afterChatDeletion = await cleanupUnreachableSummaryVectorIndexFiles_ACU({
+      scopeHints: [{ chatKey: 'chat-a', isolationKey: 'iso-a', sourceTableKey: 'summary' }],
+      confirmedDeletedChatKeys: ['chat-a'],
+    });
+    expect(afterChatDeletion.deletedPaths).toEqual([file.path]);
     expect(h.remove).toHaveBeenCalledWith(file.path);
   });
 

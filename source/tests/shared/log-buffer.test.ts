@@ -37,6 +37,12 @@ beforeEach(() => {
 // ═══════════════════════════════════════════════════════════════
 describe('pushLog + getAllLogs', () => {
 
+  it('遇到循环错误原因仍能写入日志', () => {
+    const error = new Error('失败');
+    Object.defineProperty(error, 'cause', { value: error });
+    expect(formatArgs([error])).toContain('[Circular]');
+  });
+
   it('推送多条日志按顺序排列', () => {
     pushLog('debug', ['[ACU]', '第一条']);
     pushLog('warn', ['[ACU]', '第二条']);

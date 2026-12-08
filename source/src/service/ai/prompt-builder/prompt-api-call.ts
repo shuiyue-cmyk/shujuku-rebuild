@@ -341,7 +341,7 @@ export class RetryableAiResponseError_ACU extends Error {
             return await withPresetConcurrencyLimit_ACU(concurrencyKey, effectiveApiConfig.maxConcurrency, abortSignal, async () => {
                 // 公益站兼容（预设级）：该预设限速每分钟最多 3 次请求（各预设独立计数）
                 if (apiPresetConfig.publicServiceMode) {
-                    await acquirePresetRateLimitSlot_ACU(effectiveTableApiPreset || '_current_config', { signal: abortSignal });
+                    await acquirePresetRateLimitSlot_ACU(concurrencyKey, { signal: abortSignal });
                 }
                 abortSignal.throwIfAborted();
                 logDebug_ACU('Final messages array being sent to API:', requestMessages);
@@ -437,10 +437,8 @@ export class RetryableAiResponseError_ACU extends Error {
 
   /** 同一响应中先合并 usage，再由 usageMetadata 的已定义字段覆盖。 */
   function extractResponseUsageMetadata_ACU(raw: any): AiUsageMetadata_ACU | null {
-    return mergeAiUsageMetadata_ACU(
-      extractAiUsageMetadata_ACU(raw?.usage),
-      extractAiUsageMetadata_ACU(raw?.usageMetadata),
-    );
+    return [raw?.message?.usage, raw?.response?.usage, raw?.interaction?.usage, raw?.usage, raw?.usageMetadata]
+      .reduce<AiUsageMetadata_ACU | null>((usage, entry) => mergeAiUsageMetadata_ACU(usage, extractAiUsageMetadata_ACU(entry)), null);
   }
 
   /**
@@ -451,8 +449,8 @@ export class RetryableAiResponseError_ACU extends Error {
    */
   export function extractAiUsageMetadata_ACU(raw: any): AiUsageMetadata_ACU | null {
     if (!raw || typeof raw !== 'object') return null;
-    const promptTokens = firstUsageCount_ACU(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount);
-    const completionTokens = firstUsageCount_ACU(raw.completion_tokens, raw.output_tokens, raw.candidatesTokenCount);
+    const promptTokens = firstUsageCount_ACU(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount, raw.total_input_tokens);
+    const completionTokens = firstUsageCount_ACU(raw.completion_tokens, raw.output_tokens, raw.candidatesTokenCount, raw.total_output_tokens);
     const cachedTokens = firstUsageCount_ACU(
       raw.prompt_tokens_details?.cached_tokens,
       raw.input_tokens_details?.cached_tokens,
@@ -511,7 +509,7 @@ export class RetryableAiResponseError_ACU extends Error {
           });
           return null;
         }
-        if (data?.choices?.[0]?.message?.content) {
+        if (typeof data?.choices?.[0]?.message?.content === 'string' && data.choices[0].message.content) {
             const content = data.choices[0].message.content;
             updateApiCallLog_ACU(logId, {
               ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
@@ -521,14 +519,16 @@ export class RetryableAiResponseError_ACU extends Error {
             });
             return content;
         }
-        if (data?.content) {
-            const content = data.content;
+        const bodyContent = Array.isArray(data?.content)
+            ? data.content.filter((part: any) => part?.type === 'text' && typeof part.text === 'string').map((part: any) => part.text).join('')
+            : data?.content;
+        if (typeof bodyContent === 'string' && bodyContent) {
             updateApiCallLog_ACU(logId, {
               ...(rawJson !== undefined ? { responseRawText: rawJson } : {}),
-              ...(typeof content === 'string' ? { responseText: content } : {}),
+              responseText: bodyContent,
               ...(usage ? { usage } : {}),
             });
-            return content;
+            return bodyContent;
         }
         if (typeof data === 'string') {
             updateApiCallLog_ACU(logId, {

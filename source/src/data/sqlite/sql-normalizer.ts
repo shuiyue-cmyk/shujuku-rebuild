@@ -1,3 +1,4 @@
+import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 /**
  * data/sqlite/sql-normalizer.ts — SQL 输入规范化模块
  *
@@ -71,63 +72,15 @@ export function normalizeSqlStructure(sql: string): string {
   const needsNormalization = Object.keys(FULLWIDTH_TO_ASCII).some(ch => sql.includes(ch));
   if (!needsNormalization) return sql;
 
-  const chars = Array.from(sql);
   const result: string[] = [];
-  let inString = false;    // 是否在单引号字符串内
-  let inComment = false;   // 是否在 -- 行注释内
-  let stringChar = '';     // 字符串的引号字符（只处理单引号）
-
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-
-    // 在行注释内：直接输出原文，直到遇到换行
-    if (inComment) {
-      result.push(ch);
-      if (ch === '\n') {
-        inComment = false;
-      }
-      continue;
-    }
-
-    // 在字符串字面量内
-    if (inString) {
-      result.push(ch);
-      // 检查字符串结束或转义引号
-      if (ch === stringChar) {
-        // 检查转义的引号（SQL 中用 '' 表示字面量中的单引号）
-        if (i + 1 < chars.length && chars[i + 1] === stringChar) {
-          // 转义引号，跳过下一个字符
-          result.push(chars[i + 1]);
-          i++;
-        } else {
-          // 字符串结束
-          inString = false;
-        }
-      }
-      continue;
-    }
-
-    // 检测字符串字面量开始
-    if (ch === "'") {
-      inString = true;
-      stringChar = "'";
-      result.push(ch);
-      continue;
-    }
-
-    // 检测行注释开始（-- ）
-    if (ch === '-' && i + 1 < chars.length && chars[i + 1] === '-') {
-      inComment = true;
-      result.push(ch);
-      continue;
-    }
-
-    // 结构位置：尝试全角 → ASCII 转换
-    const replacement = FULLWIDTH_TO_ASCII[ch];
-    if (replacement !== undefined) {
-      result.push(replacement);
+  for (let index = 0; index < sql.length;) {
+    const protectedEnd = readSqlProtectedEnd(sql, index);
+    if (protectedEnd > index) {
+      result.push(sql.slice(index, protectedEnd));
+      index = protectedEnd;
     } else {
-      result.push(ch);
+      result.push(FULLWIDTH_TO_ASCII[sql[index]] ?? sql[index]);
+      index += 1;
     }
   }
 
@@ -290,31 +243,24 @@ export function normalizeStatementValues(sql: string): string {
  * 对白名单列对应的值做规范化
  */
 function tryNormalizeInsertValues(sql: string, normalizedCols: string[]): string {
-  // 匹配 INSERT INTO table (columns) VALUES (values)
-  const insertMatch = sql.match(
-    /^(INSERT\s+INTO\s+\w+\s*)\(([^)]+)\)(\s*VALUES\s*)\((.+)\)\s*;?\s*$/is
-  );
+  const insertMatch = INSERT_VALUES_PATTERN.exec(sql);
   if (!insertMatch) return sql;
-
-  const prefix = insertMatch[1];
-  const columnsStr = insertMatch[2];
-  const valuesKeyword = insertMatch[3];
-  const valuesStr = insertMatch[4];
+  const [, prefix, columnsStr, valuesKeyword, valuesStr, suffix] = insertMatch;
 
   // 解析列名
-  const columns = splitColumnList(columnsStr);
+  const columns = splitValueList(columnsStr)?.map(column => column.trim()) ?? [];
   if (columns.length === 0) return sql;
 
   // 解析值列表（需要处理字符串内的逗号）
   const values = splitValueList(valuesStr);
-  if (values.length !== columns.length) return sql;
+  if (!values || values.length !== columns.length) return sql;
 
   // 检查是否有任何列需要规范化
   let hasChange = false;
   const normalizedValues: string[] = [];
 
   for (let i = 0; i < columns.length; i++) {
-    const colName = columns[i].trim();
+    const colName = decodeSqlIdentifier_ACU(columns[i]);
     const rawValue = values[i].trim();
 
     if (normalizedCols.includes(colName.toLowerCase()) && isQuotedString(rawValue)) {
@@ -334,7 +280,6 @@ function tryNormalizeInsertValues(sql: string, normalizedCols: string[]): string
 
   if (!hasChange) return sql;
 
-  const suffix = sql.trimEnd().endsWith(';') ? ';' : '';
   return `${prefix}(${columns.join(', ')})${valuesKeyword}(${normalizedValues.join(', ')})${suffix}`;
 }
 
@@ -345,30 +290,26 @@ function tryNormalizeInsertValues(sql: string, normalizedCols: string[]): string
  * 对白名单列对应的值做规范化
  */
 function tryNormalizeUpdateValues(sql: string, normalizedCols: string[]): string {
-  // 匹配 UPDATE table SET col1 = val1, col2 = val2 ...
-  const updateMatch = sql.match(
-    /^(UPDATE\s+\w+\s+SET\s+)(.+?)(\s+WHERE\s+.+)?$/is
-  );
+  const updateMatch = UPDATE_SET_PATTERN.exec(sql);
   if (!updateMatch) return sql;
-
-  const prefix = updateMatch[1];
-  const setClauses = updateMatch[2];
-  const whereClause = updateMatch[3] || '';
-
-  // 按 SET 子句中的逗号拆分（需要跳过字符串内的逗号）
-  const assignments = splitValueList(setClauses);
+  const prefix = updateMatch[0];
+  const body = sql.slice(prefix.length);
+  const splitAt = findSqlTailStart(body);
+  const suffix = body.slice(splitAt);
+  const assignments = splitValueList(body.slice(0, splitAt));
+  if (!assignments) return sql;
   let hasChange = false;
   const normalizedAssignments: string[] = [];
 
   for (const assignment of assignments) {
     // 匹配 col = value
-    const assignMatch = assignment.match(/^(\s*\w+\s*)=\s*(.+)$/s);
+    const assignMatch = SQL_ASSIGNMENT_PATTERN.exec(assignment);
     if (!assignMatch) {
       normalizedAssignments.push(assignment);
       continue;
     }
 
-    const colName = assignMatch[1].trim();
+    const colName = decodeSqlIdentifier_ACU(assignMatch[1].trim());
     const rawValue = assignMatch[2].trim();
 
     if (normalizedCols.includes(colName.toLowerCase()) && isQuotedString(rawValue)) {
@@ -387,65 +328,85 @@ function tryNormalizeUpdateValues(sql: string, normalizedCols: string[]): string
 
   if (!hasChange) return sql;
 
-  return `${prefix}${normalizedAssignments.join(', ')}${whereClause}`;
+  return `${prefix}${normalizedAssignments.join(', ')}${suffix}`;
 }
 
 // ═══════════════════════════════════════════════════════════════
 // 内部工具函数
 // ═══════════════════════════════════════════════════════════════
 
-/**
- * 拆分列名列表（逗号分隔）
- * "col1, col2, col3" → ["col1", "col2", "col3"]
- */
-function splitColumnList(str: string): string[] {
-  return str.split(',').map(s => s.trim()).filter(s => s.length > 0);
+const SQL_IDENTIFIER = '(?:[\\w]+|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[[^\\]]+\\])';
+const INSERT_VALUES_PATTERN = new RegExp(
+  '^(INSERT\\s+INTO\\s+' + SQL_IDENTIFIER + '\\s*)\\((.+?)\\)(\\s*VALUES\\s*)\\((.+)\\)(\\s*;?\\s*)$', 'is',
+);
+const UPDATE_SET_PATTERN = new RegExp('^UPDATE\\s+' + SQL_IDENTIFIER + '\\s+SET\\s+', 'i');
+const SQL_ASSIGNMENT_PATTERN = new RegExp('^(\\s*' + SQL_IDENTIFIER + '\\s*)=\\s*(.+)$', 's');
+
+function readSqlProtectedEnd(sql: string, index: number): number {
+  const char = sql[index];
+  if (sql.startsWith('--', index)) {
+    const end = sql.indexOf('\n', index + 2);
+    return end < 0 ? sql.length : end;
+  }
+  if (sql.startsWith('/*', index)) {
+    const end = sql.indexOf('*/', index + 2);
+    return end < 0 ? sql.length : end + 2;
+  }
+  if (char !== "'" && char !== '"' && char !== '`' && char !== '[') return index;
+  const close = char === '[' ? ']' : char;
+  for (let end = index + 1; end < sql.length; end += 1) {
+    if (sql[end] !== close) continue;
+    if (close !== ']' && sql[end + 1] === close) end += 1;
+    else return end + 1;
+  }
+  return sql.length;
 }
 
-/**
- * 拆分逗号分隔列表（跳过字符串字面量内的逗号）
- * "'val1', 'val,2', 3" → ["'val1'", "'val,2'", "3"]
- */
-function splitValueList(str: string): string[] {
-  const values: string[] = [];
-  let current = '';
-  let inStr = false;
-
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i];
-
-    if (inStr) {
-      current += ch;
-      if (ch === "'") {
-        if (i + 1 < str.length && str[i + 1] === "'") {
-          current += str[i + 1];
-          i++;
-        } else {
-          inStr = false;
-        }
-      }
-    } else if (ch === "'") {
-      inStr = true;
-      current += ch;
-    } else if (ch === ',') {
-      values.push(current);
-      current = '';
-    } else {
-      current += ch;
+function* scanTopLevelSql(sql: string): Generator<number, boolean> {
+  let depth = 0;
+  for (let index = 0; index < sql.length; index += 1) {
+    const protectedEnd = readSqlProtectedEnd(sql, index);
+    if (protectedEnd > index) {
+      index = protectedEnd - 1;
+    } else if (sql[index] === '(') {
+      depth += 1;
+    } else if (sql[index] === ')') {
+      depth -= 1;
+      if (depth < 0) return false;
+    } else if (depth === 0) {
+      yield index;
     }
   }
-
-  if (current.trim()) {
-    values.push(current);
-  }
-
-  return values;
+  return depth === 0;
 }
 
-/**
- * 判断值是否是引号包裹的字符串
- * "'hello'" → true, "123" → false, "NULL" → false
- */
+function findSqlTailStart(sql: string): number {
+  const tail = /\s+(?:WHERE|RETURNING|ORDER\s+BY|LIMIT)\b/iy;
+  for (const index of scanTopLevelSql(sql)) {
+    if (sql[index] === ';') return index;
+    if (!/\s/.test(sql[index])) continue;
+    tail.lastIndex = index;
+    if (tail.test(sql)) return index;
+  }
+  return sql.length;
+}
+
+function splitValueList(sql: string): string[] | null {
+  const values: string[] = [];
+  let start = 0;
+  const positions = scanTopLevelSql(sql);
+  let position = positions.next();
+  for (; position.done === false; position = positions.next()) {
+    const index = position.value;
+    if (sql[index] === ';') return null;
+    if (sql[index] !== ',') continue;
+    values.push(sql.slice(start, index).trim());
+    start = index + 1;
+  }
+  values.push(sql.slice(start).trim());
+  return position.value && values.every(Boolean) ? values : null;
+}
+
 function isQuotedString(value: string): boolean {
-  return value.startsWith("'") && value.endsWith("'") && value.length >= 2;
+  return /^'(?:[^']|'')*'$/.test(value);
 }

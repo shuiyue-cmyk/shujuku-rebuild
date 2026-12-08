@@ -792,19 +792,19 @@ export class ContinuationOrchestrator_ACU {
   async bindHostTurnGeneration(identity: TurnAttemptIdentity_ACU, generationSeq: number): Promise<void> {
     const chatIdentity = this.requireChatIdentity_ACU();
     if (identity.chatIdentity !== chatIdentity) throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'host_send', '宿主生成所属聊天已变化', false));
-    await this.withLease_ACU(async (currentChatIdentity, lease) => {
-      await this.dependencies.store.updatePersistedAtomically(current => {
-        this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'host_send');
-        const envelope = this.requireEnvelope_ACU(current);
-        const task = this.requireTask_ACU(envelope);
-        const pending = task.pendingHostTurn;
-        if (!pending || pending.status !== 'awaiting_generation' || !identityMatchesCurrentTurn_ACU(task, identity) || pending.capture.generationSeq !== null) {
-          throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'host_send', '宿主生成开始事件不属于当前轮次', false));
-        }
-        return { ...envelope, activeTask: { ...task, pendingHostTurn: { ...pending, capture: { ...pending.capture, generationSeq } } } };
-      }, { chatIdentity });
-      this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'host_send');
-    });
+    const epoch = epochsByChat_ACU.get(chatIdentity) ?? 0;
+    await this.dependencies.store.updatePersistedAtomically(current => {
+      if (this.dependencies.getChatIdentity() !== chatIdentity || (epochsByChat_ACU.get(chatIdentity) ?? 0) !== epoch) {
+        throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'host_send', '宿主生成开始事件已失效', false));
+      }
+      const envelope = this.requireEnvelope_ACU(current);
+      const task = this.requireTask_ACU(envelope);
+      const pending = task.pendingHostTurn;
+      if (!pending || pending.status !== 'awaiting_generation' || !identityMatchesCurrentTurn_ACU(task, identity) || pending.capture.generationSeq !== null) {
+        throw new ContinuationValidationError_ACU(createContinuationError_ACU('CONTINUATION_INTERNAL_REQUEST_STALE', 'host_send', '宿主生成开始事件不属于当前轮次', false));
+      }
+      return { ...envelope, activeTask: { ...task, pendingHostTurn: { ...pending, capture: { ...pending.capture, generationSeq } } } };
+    }, { chatIdentity });
   }
 
   /**
@@ -1627,10 +1627,23 @@ export class ContinuationOrchestrator_ACU {
     }
   }
 
+  restoreDeadlineForCurrentChat(): void {
+    const chatIdentity = this.dependencies.getChatIdentity();
+    if (!chatIdentity) return;
+    const task = this.dependencies.store.readPersisted()?.activeTask;
+    if (task?.status === 'running' && task.stopReason === null) {
+      this.scheduleDeadline_ACU(chatIdentity, task.taskId, task.deadlineAt);
+    }
+  }
+
   private scheduleDeadline_ACU(chatIdentity: string, taskId: string, deadlineAt: number | null): void {
     this.clearDeadlineTimer_ACU(chatIdentity);
     if (deadlineAt === null || !Number.isFinite(deadlineAt)) return;
     const arm = (): void => {
+      if (this.dependencies.getChatIdentity() !== chatIdentity) {
+        this.clearDeadlineTimer_ACU(chatIdentity);
+        return;
+      }
       const current = this.dependencies.store.readPersisted()?.activeTask ?? null;
       if (!current || current.taskId !== taskId || current.deadlineAt !== deadlineAt || current.stopReason !== null) {
         this.clearDeadlineTimer_ACU(chatIdentity);
@@ -1652,6 +1665,8 @@ export class ContinuationOrchestrator_ACU {
   }
 
   private async expireDeadline_ACU(chatIdentity: string, taskId: string, deadlineAt: number): Promise<void> {
+    if (this.dependencies.getChatIdentity() !== chatIdentity) return;
+    const timer = deadlineTimersByChat_ACU.get(chatIdentity);
     const current = this.dependencies.store.readPersisted()?.activeTask ?? null;
     if (!current || current.taskId !== taskId || current.deadlineAt !== deadlineAt || current.stopReason !== null) {
       this.clearDeadlineTimer_ACU(chatIdentity);
@@ -1661,8 +1676,10 @@ export class ContinuationOrchestrator_ACU {
       this.scheduleDeadline_ACU(chatIdentity, taskId, deadlineAt);
       return;
     }
+    const shouldStopHost = this.dependencies.hasLiveHostClaim?.(chatIdentity) !== false;
     this.invalidateLease_ACU(chatIdentity);
-    try { this.stopHostGeneration_ACU(chatIdentity); } catch { /* watchdog 仍需落盘停止态 */ }
+    this.invalidateHostClaim_ACU(chatIdentity);
+    if (shouldStopHost) try { this.stopHostGeneration_ACU(chatIdentity); } catch { /* watchdog 仍需落盘停止态 */ }
     try {
       await this.withLease_ACU(async (currentChatIdentity, lease) => {
         await this.dependencies.store.updatePersistedAtomically(currentEnvelope => {
@@ -1673,7 +1690,7 @@ export class ContinuationOrchestrator_ACU {
           return this.stopEnvelope_ACU(envelope, 'duration_reached', this.dependencies.now());
         }, { chatIdentity });
       });
-      this.clearDeadlineTimer_ACU(chatIdentity);
+      if (deadlineTimersByChat_ACU.get(chatIdentity) === timer) this.clearDeadlineTimer_ACU(chatIdentity);
     } catch {
       // 旧 timer / 被用户操作取消的 watchdog 不得覆盖新运行。
     }

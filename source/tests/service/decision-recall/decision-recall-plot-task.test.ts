@@ -58,13 +58,13 @@ describe('isDecisionRecallPlotTask_ACU', () => {
 });
 
 describe('runDecisionRecallForPlotTask_ACU', () => {
-  it('纪要表一条纪要都没有时不发请求，产出空的 recall 块，任务照常完成', async () => {
+  it('纪要表一条纪要都没有时不发请求，任务照常完成且不产出空标签', async () => {
     const fetch = vi.fn();
     const outcome = await runDecisionRecallForPlotTask_ACU(task(), { userInput: '你好' }, {
       fetch: fetch as any,
       sources: { loadRows: async () => ({ rows: [], error: '' }), loadChat: () => [], loadCrossfireIndexContent: async () => null, loadWorldbookContent: async () => '' },
     });
     expect(fetch).not.toHaveBeenCalled();
-    expect(outcome).toMatchObject({ kind: 'done', rawResponse: '<recall>\n\n</recall>', result: { status: 'skipped', reason: 'no_rows' } });
+    expect(outcome).toMatchObject({ kind: 'done', rawResponse: '', result: { status: 'skipped', reason: 'no_rows' } });
   });
 });
