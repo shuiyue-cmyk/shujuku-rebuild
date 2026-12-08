@@ -388,7 +388,7 @@ function currentAutoUpdateScopeKey_ACU(): string {
 
     // [回声防重] 只有「确实有活干且全部分组成功提交、且未被用户终止」才登记该楼已自动填表；
     // 空计划（本轮无表到期）不登记，避免把「还没填过」误标成「已填完」。
-    if (result.totalGroups > 0 && result.failedGroups === 0 && !wasStoppedByUser_ACU) {
+    if (result.totalGroups > 0 && result.success && !wasStoppedByUser_ACU) {
       const recordedFloor = recordAutoTableFillProcessedForFloor_ACU(autoFillTargetFloor, autoFillChatKey);
       if (recordedFloor) {
         logDebug_ACU(`[自动填表] 已登记第 ${recordedFloor.messageIndex} 楼的自动填表完成记录，用于回声触发判重`);

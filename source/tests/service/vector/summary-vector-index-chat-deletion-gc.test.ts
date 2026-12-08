@@ -112,6 +112,7 @@ describe('cleanupSummaryVectorIndexForDeletedChat_ACU 安全边界', () => {
     // Safe GC 只带被删聊天的 scope hints，不包含其他聊天。
     expect(h.safeGc).toHaveBeenCalledWith({
       scopeHints: [expect.objectContaining({ chatKey: 'deleted-chat' })],
+      confirmedDeletedChatKeys: ['deleted-chat'],
     });
   });
 
@@ -184,6 +185,7 @@ describe('sweepOrphanSummaryVectorIndexFiles_ACU 孤儿清扫', () => {
     expect(result).toMatchObject({ performed: true, scopeCount: 1 });
     expect(h.safeGc).toHaveBeenCalledWith({
       scopeHints: [expect.objectContaining({ chatKey: 'orphan-chat' })],
+      confirmedDeletedChatKeys: ['orphan-chat'],
     });
     expect(h.deleteHotCacheByScope).toHaveBeenCalledTimes(1);
     expect(h.deleteHotCacheByScope).toHaveBeenCalledWith({ chatKey: 'orphan-chat', isolationKey: '', sourceTableKey: '' });

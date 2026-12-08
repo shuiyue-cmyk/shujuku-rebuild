@@ -89,6 +89,7 @@ export interface UbMultiSelectOption {
  * 展开后经 Teleport 在门户层展示可多选面板，兼容桌面端与移动端。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { getAcuHostWindow } from '../../presentation-v2/bootstrap/host-document';
 import UbButton from './UbButton.vue';
 import UbIconButton from './UbIconButton.vue';
 
@@ -179,14 +180,16 @@ function onGlobalKeydown(ev: KeyboardEvent): void {
   if (ev.key === 'Escape') closePanel();
 }
 
+let keydownWindow: Window | undefined;
 watch(open, isOpen => {
   if (typeof window === 'undefined') return;
-  if (isOpen) window.addEventListener('keydown', onGlobalKeydown);
-  else window.removeEventListener('keydown', onGlobalKeydown);
+  keydownWindow?.removeEventListener('keydown', onGlobalKeydown);
+  keydownWindow = isOpen ? getAcuHostWindow() : undefined;
+  keydownWindow?.addEventListener('keydown', onGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') window.removeEventListener('keydown', onGlobalKeydown);
+  keydownWindow?.removeEventListener('keydown', onGlobalKeydown);
 });
 </script>
 

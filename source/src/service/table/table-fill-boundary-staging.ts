@@ -681,6 +681,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     stagedSnapshot: Record<string, any>;
     targetSheetKeys: readonly string[];
     manualRefillSession?: ManualRefillSession_ACU;
+    isAborted?: () => boolean;
   },
 ): Promise<TableFillBoundaryCommitResult_ACU> {
   const isolationKey = options.isolationKey ?? getCurrentIsolationKey_ACU();
@@ -695,6 +696,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     writeSet: targetSheetKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey })),
     maintenanceMode: 'exclusive',
   }, async (ctx) => {
+    if (options.isAborted?.()) return failBoundary_ACU('boundary_commit_failed', '填表任务已终止，已放弃本次汇合。');
     if (String(currentChatFileIdentifier_ACU || '') !== String(chatKey || '')
       || String(getCurrentIsolationKey_ACU() || '') !== String(isolationKey || '')) {
       return failBoundary_ACU('staging_scope_changed', 'boundary commit 复检失败：chatKey 或 isolationKey 已切换。');
@@ -916,6 +918,7 @@ export async function commitStagedSheetsAtFullBoundaryAtomic_ACU(
     let commitResult: TableFillBoundaryCommitSuccess_ACU;
     try {
       commitResult = await ctx.runCommit(async () => {
+        if (options.isAborted?.()) throw new Error('填表任务已终止，已放弃本次汇合。');
         ctx.assertFresh('boundary commit after commit lock');
         // 候选克隆于两次 replay 与等锁之前；期间宿主可能追加/编辑消息。写入面已校验为
         // 「仅原根楼层的当前隔离槽」，故只回写该槽，绝不整体替换聊天数组。

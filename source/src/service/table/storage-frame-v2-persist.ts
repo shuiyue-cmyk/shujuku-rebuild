@@ -1,6 +1,6 @@
 import { getChatArray_ACU, saveChatToHost_ACU, saveChatToHostCoalesced_ACU, saveChatToHostStrict_ACU } from '../../data/gateways/chat-gateway';
 import { advanceProvisionalBridgeCommitProgress_ACU, authorizeManualCatchUpBucketWrite_ACU, readActiveProvisionalBridge_ACU } from './manual-catch-up-provisional-bridge';
-import { cloneIsolatedData_ACU, collectSheetIdentityAliasesForPurge_ACU, ensureWritableIsolatedDataContainer_ACU, purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU, purgeSheetKeysFromMessage_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
+import { cloneIsolatedData_ACU, collectSheetIdentityAliasesForPurge_ACU, collectSqlTableNamesByTagForPurge_ACU, ensureWritableIsolatedDataContainer_ACU, purgeManualRefillIncrementalSheetKeysFromStorageFrameV2_ACU, purgeSheetKeysFromMessage_ACU, readIsolatedDataContainer_ACU, readIsolatedTagData_ACU, writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
 import { getActiveChatStorageIdentity_ACU, peekChatScopedConfigContainer_ACU, peekChatSheetGuideContainer_ACU, setChatScopedConfigContainer_ACU, setChatSheetGuideContainer_ACU } from '../../data/storage/chat-history';
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
 import type { StorageMode } from '../../shared/table-storage-provider';
@@ -1408,8 +1408,9 @@ function classifyTemplateCommitStorageStateAfterDeletedSheets_ACU(
   if (deletedSheetKeys.length === 0) return classifyTemplateCommitStorageState_ACU(chat, isolationKey);
   // 只深拷贝表格字段：清理只改写表格字段，正文无需 JSON 往返。
   const simulatedChat = cloneChatWithTableFields_ACU(chat);
+  const knownNamesByTag = collectSqlTableNamesByTagForPurge_ACU(chat, deletedSheetKeys);
   for (const message of simulatedChat) {
-    if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
+    if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys, knownNamesByTag);
   }
   return classifyTemplateCommitStorageState_ACU(simulatedChat, isolationKey);
 }
@@ -3929,6 +3930,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
     }
 
     const messageSnapshots = snapshotTemplateDeleteMessages_ACU(chat, deletedSheetKeys.length > 0);
+    const knownNamesByTag = deletedSheetKeys.length > 0 ? collectSqlTableNamesByTagForPurge_ACU(chat, deletedSheetKeys) : undefined;
     const previousScopeContainer = cloneOptionalJson_ACU(peekChatScopedConfigContainer_ACU(chat));
     const previousGuideContainer = cloneOptionalJson_ACU(peekChatSheetGuideContainer_ACU(chat));
     let primarySaveAttempted = false;
@@ -4386,7 +4388,7 @@ export async function commitCurrentFloorTemplateChanges_ACU(
 
         const candidateChat = cloneChatWithTableFields_ACU(chat);
         for (const message of candidateChat) {
-          if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys);
+          if (isDataBearingMessage_ACU(message)) purgeSheetKeysFromMessage_ACU(message, deletedSheetKeys, knownNamesByTag);
         }
         candidateChat[target.index].TavernDB_ACU_IsolatedData = isolatedData;
         // 终态根写在目标楼层后，同隔离键其余 full 同事务降级，维持单根（候选与下方真实提交同口径）。
@@ -4419,13 +4421,13 @@ export async function commitCurrentFloorTemplateChanges_ACU(
       assertTemplateCommitChatContext_ACU(chat, options);
       sharedStateMutated = true;
       purgedMessageCount = deletedSheetKeys.length === 0 ? 0 : messageSnapshots.reduce((count, snapshot) => (
-        purgeSheetKeysFromMessage_ACU(snapshot.message, deletedSheetKeys) ? count + 1 : count
+        purgeSheetKeysFromMessage_ACU(snapshot.message, deletedSheetKeys, knownNamesByTag) ? count + 1 : count
       ), 0);
       target.message.TavernDB_ACU_IsolatedData = isolatedData;
       // isolatedData 在异步准备前已克隆；重新挂回目标消息后必须同步应用删除，
       // 否则会把刚刚从真实消息清理掉的目标 frame 旧快照覆盖回来。
       if (deletedSheetKeys.length > 0) {
-        purgeSheetKeysFromMessage_ACU(target.message, deletedSheetKeys);
+        purgeSheetKeysFromMessage_ACU(target.message, deletedSheetKeys, knownNamesByTag);
         // 其余 full 降级为帧内 fallback（messageSnapshots 已深拷贝这些字段，失败时随之回滚）。
         downgradeOtherFullCheckpoints_ACU(chat, isolationKey, target.index);
       }

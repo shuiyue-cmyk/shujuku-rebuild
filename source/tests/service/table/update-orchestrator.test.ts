@@ -77,11 +77,12 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get wasStoppedByUser_ACU() { return mockWasStopped; },
   isTableFillStopRequested_ACU: () => mockWasStopped || mockFillStopLatched,
   getTableFillStopSeq_ACU: () => mockStopSeq,
+  isTableFillRunCurrent_ACU: () => true,
   latchTableFillStopRequestedSince_ACU: (seq: number) => { if (mockIsAutoUpdating && mockStopSeq !== seq) mockFillStopLatched = true; },
   get coreApisAreReady_ACU() { return mockCoreApisReady; },
   get pendingFinalGenerationGreenlights_ACU() { return mockPendingFinalGenerationGreenlights; },
   independentTableStates_ACU: mockIndependentTableStates,
-  _set_isAutoUpdatingCard_ACU: vi.fn((v: any) => { mockIsAutoUpdating = v; }),
+  _set_isAutoUpdatingCard_ACU: vi.fn((v: any) => { mockIsAutoUpdating = v; return 0; }),
   fillRunTargetsStillInPlace_ACU: (lastIndex: number) => mockFillRunTargetsStillInPlace(lastIndex),
   _set_wasStoppedByUser_ACU: vi.fn(),
   manualExtraHint_ACU: '',
@@ -4187,7 +4188,7 @@ describe('orchestrateManualUpdate_ACU', () => {
 
     const { _set_manualExtraHint_ACU, _set_isAutoUpdatingCard_ACU } = await import('../../../src/service/runtime/state-manager');
     expect(_set_manualExtraHint_ACU).toHaveBeenCalledWith('');
-    expect(_set_isAutoUpdatingCard_ACU).toHaveBeenCalledWith(false);
+    expect(_set_isAutoUpdatingCard_ACU).toHaveBeenCalledWith(false, 0);
   });
 
   it('手动重填跳过写入前 retained buffer boundary checkpoint，避免 bucket 提交前被维护性 checkpoint 中断', async () => {

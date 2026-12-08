@@ -106,7 +106,9 @@ export async function importTempGet_ACU(key: string): Promise<any> {
 export async function importTempSet_ACU(key: string, value: any): Promise<void> {
     try {
         if (isIndexedDbAvailable_ACU()) {
+            const previous = importTempMem_ACU.get(key);
             await idbSet_ACU(key, value);
+            if (importTempMem_ACU.get(key) === previous) importTempMem_ACU.delete(key);
             return;
         }
     } catch (e) {

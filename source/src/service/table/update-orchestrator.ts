@@ -4,7 +4,7 @@
  * service 层不驱动 UI，只返回结果/状态，presentation 层根据返回值自行决定 UI 操作。
  */
 
-import { currentChatFileIdentifier_ACU, manualExtraHint_ACU, fillRunTargetsStillInPlace_ACU, getTableFillStopSeq_ACU, isAutoUpdatingCard_ACU, isTableFillStopRequested_ACU, latchTableFillStopRequestedSince_ACU, pendingFinalGenerationGreenlights_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
+import { currentChatFileIdentifier_ACU, manualExtraHint_ACU, fillRunTargetsStillInPlace_ACU, getTableFillStopSeq_ACU, isAutoUpdatingCard_ACU, isTableFillRunCurrent_ACU, isTableFillStopRequested_ACU, latchTableFillStopRequestedSince_ACU, pendingFinalGenerationGreenlights_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
 import type { TableFillToolStageResult_ACU } from '../ai/prompt-builder/table-fill-tool-rounds';
@@ -346,7 +346,9 @@ export interface BatchUpdateProgressContext {
     totalBatches: number;
     batchBaseSnapshot?: Record<string, any>;
     planOwnsHistoryCleanup?: boolean;
+    stopSeqAtStart?: number;
 }
+
 
 /**
  * 表格已提交后刷新可读世界书：失败只记成告警，不算填表失败、也不触发重试
@@ -465,6 +467,7 @@ async function settleStagedBoundaryAndPublish_ACU(
     originalFullIndex: number,
     session: TableFillStagingSession_ACU | null,
     manualRefillSession?: ManualRefillSession_ACU,
+    isAborted?: () => boolean,
 ): Promise<{ ok: true } | { ok: false; error: string; committed?: true; diagnosticCode?: ManualUpdateResult['diagnosticCode'] }> {
     const before = currentJsonTableData_ACU;
     const commitResult = await commitStagedSheetsAtFullBoundaryAtomic_ACU(stagingRun.runId, {
@@ -476,6 +479,7 @@ async function settleStagedBoundaryAndPublish_ACU(
         stagedSnapshot: stagingRun.overlay.sheets,
         targetSheetKeys: stagingRun.targetSheetKeys,
         ...(manualRefillSession ? { manualRefillSession } : {}),
+        ...(isAborted ? { isAborted } : {}),
     });
     if (commitResult.ok === false) {
         await session?.discard();
@@ -1596,7 +1600,8 @@ async function collectGroupFillResponseCore_ACU(
     effectiveAbortController: AbortController,
     options: GroupFillCollectOptions_ACU,
 ): Promise<GroupFillResponse_ACU> {
-    const isStopped = () => effectiveAbortController.signal.aborted || (options.respectGlobalStop !== false && isTableFillStopRequested_ACU());
+    const stopSeqAtStart = getTableFillStopSeq_ACU();
+    const isStopped = () => effectiveAbortController.signal.aborted || (options.respectGlobalStop !== false && (getTableFillStopSeq_ACU() !== stopSeqAtStart || isTableFillStopRequested_ACU()));
     const maxRetries = options.maxRetriesOverride || settings_ACU.tableMaxRetries || 3;
     // 准备期诊断（移植上游 ece65f80）：仅自动填表链路开启时留痕，不记业务载荷。
     const diagnoseInput = (diagnosticCode: string, attempt = 0): void => {
@@ -1985,6 +1990,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         chatKey?: string;
         isolationKey?: string;
         targetGuard?: TableFillTargetGuard_ACU;
+        isAborted?: () => boolean;
         templateScope?: TemplateScope_ACU;
         sqlApplyScope?: SqlTableApplyScope_ACU;
         replaceExistingIncremental?: { targetMessageIndices: number[]; targetSheetKeys: string[] };
@@ -1999,6 +2005,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
         performanceParentSpanId?: string;
     }
 ): Promise<CardUpdateResult> {
+    if (options.isAborted?.()) return { success: false, modifiedKeys: [], aborted: true };
     if (!Array.isArray(responses) || responses.length === 0) {
         return { success: false, modifiedKeys: [], error: '统一提交失败：responses 为空。', errorCategory: 'precondition' };
     }
@@ -2178,6 +2185,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             chatKey: capturedChatKey,
             isolationKey: capturedIsolationKey,
             targetGuard: options.targetGuard,
+            isAborted: options.isAborted,
             writeSet: buildWriteSetForSheetKeys_ACU([...allTargetSheetKeySet].filter(sheetKey => sqlScopedKeys([sheetKey]).length > 0), baseSnapshot),
             baseRevision: options.baseRevision,
             workingDataMode: 'none',
@@ -2501,6 +2509,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             chatKey: capturedChatKey,
             isolationKey: capturedIsolationKey,
             targetGuard: options.targetGuard,
+            isAborted: options.isAborted,
             writeSet: buildWriteSetForSheetKeys_ACU([...allTargetSheetKeySet], baseSnapshot),
             revisionWriteSet,
             baseRevision: options.baseRevision,
@@ -2634,6 +2643,7 @@ async function processGroupedRuntimeChunkCore_ACU(
         syncAfterCommit?: boolean;
         onProgress?: (event: CardUpdateProgressEvent) => void;
         respectGlobalStop?: boolean;
+        stopSeqAtStart?: number;
         /** 手动追平 run 专用标记：执行阶段再次发生 migration 视为 topology drift 并中止。 */
         manualCatchUpRun?: boolean;
         /** 手动追平 run 的 runId，用于 provisional bridge 写入准入（t5）。 */
@@ -2654,6 +2664,10 @@ async function processGroupedRuntimeChunkCore_ACU(
 ): Promise<{ success: boolean; failedGroups: string[]; error?: string; aborted?: boolean; committedBucketCount: number; committedDataBucketCount: number; diagnosticCode?: ManualUpdateResult['diagnosticCode']; postCommitWarnings?: TableUpdatePostCommitWarning_ACU[] }> {
     if (!Array.isArray(groups) || groups.length === 0) {
         return { success: true, failedGroups: [], committedBucketCount: 0, committedDataBucketCount: 0 };
+    }
+    const stopSeqAtStart = options.stopSeqAtStart ?? getTableFillStopSeq_ACU();
+    if (getTableFillStopSeq_ACU() !== stopSeqAtStart || options.abortController?.signal.aborted) {
+        return { success: false, failedGroups: groups.map(group => group.key), aborted: true, committedBucketCount: 0, committedDataBucketCount: 0 };
     }
     const schedulingIdentitySnapshot = cloneTableDataSnapshot_ACU(currentJsonTableData_ACU);
 
@@ -2795,7 +2809,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             totalBatches: orderedBuckets.length,
         });
     };
-    const isStopped = () => options.abortController?.signal.aborted === true || (options.respectGlobalStop !== false && isTableFillStopRequested_ACU());
+    const isStopped = () => options.abortController?.signal.aborted === true || getTableFillStopSeq_ACU() !== stopSeqAtStart || (options.respectGlobalStop !== false && isTableFillStopRequested_ACU());
     let committedBucketCount = 0;
     // 与 committedBucketCount 分开计数：伪提交（帧只落进度/事件，modifiedKeys 为空）会推进前者
     // 但不产生任何表数据，UI 与编排器只有后者能证明「真的写了数据」。
@@ -3137,6 +3151,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                 isolationKey: executionScope.isolationKey,
                 // 导入只生成候选、不写聊天楼层，不受目标楼层守卫约束
                 targetGuard: options.isImportMode === true ? undefined : executionScope.targetGuard,
+                isAborted: isStopped,
                 templateScope: executionScope.templateScope,
                 sqlApplyScope: executionScope.sqlApplyScope,
                 manualCatchUpRunId: options.manualCatchUpRunId,
@@ -3248,6 +3263,7 @@ export async function executeAutoFillStagingGroups_ACU(
         abortController?: AbortController;
         onProgress?: (event: CardUpdateProgressEvent) => void;
         respectGlobalStop?: boolean;
+        stopSeqAtStart?: number;
         performanceRunId?: string;
         performanceParentSpanId?: string;
         /** 调度层预计算的边界元数据（AutoUpdatePlan.boundary 透传）。 */
@@ -3257,6 +3273,8 @@ export async function executeAutoFillStagingGroups_ACU(
         };
     } = {},
 ): Promise<{ success: boolean; failedGroups: string[]; error?: string; aborted?: boolean; committedBucketCount: number; postCommitWarnings?: TableUpdatePostCommitWarning_ACU[] }> {
+    const stopSeqAtStart = options.stopSeqAtStart ?? getTableFillStopSeq_ACU();
+    const isStopped = () => options.abortController?.signal.aborted || getTableFillStopSeq_ACU() !== stopSeqAtStart;
     const boundary = options.boundary;
     const originalFullIndex = boundary?.fullCheckpointIndices?.length === 1 ? boundary.fullCheckpointIndices[0] : null;
     const normalizedGroups = Array.isArray(groups) ? groups : [];
@@ -3267,6 +3285,7 @@ export async function executeAutoFillStagingGroups_ACU(
             abortController: options.abortController,
             onProgress: options.onProgress,
             respectGlobalStop: options.respectGlobalStop,
+            stopSeqAtStart,
             performanceRunId: options.performanceRunId,
             performanceParentSpanId: options.performanceParentSpanId,
         });
@@ -3315,6 +3334,7 @@ export async function executeAutoFillStagingGroups_ACU(
             abortController: options.abortController,
             onProgress: options.onProgress,
             respectGlobalStop: options.respectGlobalStop,
+            stopSeqAtStart,
             performanceRunId: options.performanceRunId,
             performanceParentSpanId: options.performanceParentSpanId,
         });
@@ -3334,137 +3354,139 @@ export async function executeAutoFillStagingGroups_ACU(
     });
     stagingSession = createTableFillStagingSession_ACU(stagingRun);
 
-    const failFastAfterSegmentError = async (error: string) => {
+    try {
+        const failFastAfterSegmentError = (error: string) => {
+            return {
+                success: false as const,
+                failedGroups: [...new Set([...failedGroups, ...normalizedGroups.map(group => group.key)])],
+                error,
+                committedBucketCount,
+                ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
+            };
+        };
+
+        const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
+            if (!boundaryPlan || boundaryCommitted) return { ok: true };
+            if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
+                boundaryCommitted = true;
+                return { ok: true };
+            }
+            const fullIndex = boundaryPlan.scope.originalFullIndex;
+            if (fullIndex === null) {
+                boundaryCommitted = true;
+                return { ok: true };
+            }
+            const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession, undefined, isStopped);
+            if (!settleResult.ok) return settleResult;
+            boundaryCommitted = true;
+            stagingSession = null;
+            return { ok: true };
+        };
+
+        // 冻结本次 auto_fill 的 schema timeline；组内索引同时按 full 根与
+        // schema introduction/rebase/reveal/hide 边界拆段，避免跨结构切换的补写在
+        // 单一批次内用错误旧结构生成增量。
+        const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
+
+        // 三阶段：先跑完所有组的边界前段（全部进 staging），再统一汇合一次，最后跑所有组的边界后段。
+        // 逐组「pre → 汇合 → post」时，第一组汇合后 session 已清空，后续组的边界前结果会被静默丢弃。
+        const abortedResult = () => ({ success: false, failedGroups: [...failedGroups, ...normalizedGroups.map(g => g.key)], error: '自动填表已终止。', aborted: true, committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) });
+        const plannedGroups = normalizedGroups.map((group) => {
+            const groupIndices = [...(group.indices || [])].sort((a, b) => a - b);
+            const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, originalFullIndex, schemaBoundaries);
+            return {
+                group,
+                preSegments: segments.filter(segment => segment.indices.length > 0 && segment.indices[0] < originalFullIndex),
+                postSegments: segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= originalFullIndex),
+            };
+        });
+
+        for (const { group, preSegments } of plannedGroups) {
+            for (const preSegment of preSegments) {
+                if (isStopped()) return abortedResult();
+                const preGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
+                    ...group,
+                    indices: [...preSegment.indices],
+                    mergeBaseMaxMessageIndex: preSegment.mergeBaseMaxMessageIndex,
+                }];
+                const preResult = await processGroupedRuntimeChunk_ACU(preGroups, mode, {
+                    abortController: options.abortController,
+                    respectGlobalStop: options.respectGlobalStop,
+                    stopSeqAtStart,
+                    commitMode: 'stage_only',
+                    stagingSession: stagingSession || undefined,
+                    replaceExistingIncremental: true,
+                    syncAfterCommit: false,
+                    onProgress: options.onProgress,
+                    performanceRunId: options.performanceRunId,
+                    performanceParentSpanId: options.performanceParentSpanId,
+                });
+                committedBucketCount += preResult.committedBucketCount;
+                postCommitWarnings.push(...(preResult.postCommitWarnings || []));
+                if (!preResult.success) {
+                    failedGroups.add(group.key);
+                    firstError = firstError || preResult.error || '边界前 staging 提交失败。';
+                    return failFastAfterSegmentError(firstError);
+                }
+            }
+        }
+
+        // 首个 post 段提交前收敛 staging：边界前累计快照原子折叠回原根；零 staging 则丢弃。
+        const firstGroupWithPost = plannedGroups.find(planned => planned.postSegments.length > 0);
+        if (firstGroupWithPost) {
+            if (isStopped()) return abortedResult();
+            const settleResult = await settleStagingBoundary();
+            if (!settleResult.ok) {
+                failedGroups.add(firstGroupWithPost.group.key);
+                firstError = firstError || `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}`;
+                return failFastAfterSegmentError(firstError);
+            }
+        }
+
+        for (const { group, postSegments } of plannedGroups) {
+            for (const postSegment of postSegments) {
+                if (isStopped()) return abortedResult();
+                const postGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
+                    ...group,
+                    indices: [...postSegment.indices],
+                    mergeBaseMaxMessageIndex: postSegment.mergeBaseMaxMessageIndex,
+                }];
+                const postResult = await processGroupedRuntimeChunk_ACU(postGroups, mode, {
+                    abortController: options.abortController,
+                    respectGlobalStop: options.respectGlobalStop,
+                    stopSeqAtStart,
+                    replaceExistingIncremental: true,
+                    syncAfterCommit: false,
+                    onProgress: options.onProgress,
+                    performanceRunId: options.performanceRunId,
+                    performanceParentSpanId: options.performanceParentSpanId,
+                });
+                committedBucketCount += postResult.committedBucketCount;
+                postCommitWarnings.push(...(postResult.postCommitWarnings || []));
+                if (!postResult.success) {
+                    failedGroups.add(group.key);
+                    firstError = firstError || postResult.error || '边界后持久化提交失败。';
+                    return failFastAfterSegmentError(firstError);
+                }
+            }
+        }
+
+        // 所有组都只有 pre-boundary 段（未触发循环内汇合）：正常收尾时仍须把 staging 汇合回原根。
+        if (isStopped()) return abortedResult();
+        if (!boundaryCommitted && stagingRun && stagingRun.overlay.stagedBucketCount > 0) {
+            const settleResult = await settleStagingBoundary();
+            if (!settleResult.ok) {
+                normalizedGroups.forEach(g => failedGroups.add(g.key));
+                firstError = firstError || `跨根 staging 收尾汇合失败：${(settleResult as { ok: false; error: string }).error}`;
+            }
+        }
+
+        return failedGroups.size > 0
+            ? { success: false, failedGroups: [...failedGroups], error: firstError || '跨根 staging 执行失败。', committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) }
+            : { success: true, failedGroups: [], committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) };
+    } finally {
         await stagingSession?.discard();
-        stagingSession = null;
-        return {
-            success: false as const,
-            failedGroups: [...new Set([...failedGroups, ...normalizedGroups.map(group => group.key)])],
-            error,
-            committedBucketCount,
-            ...(postCommitWarnings.length ? { postCommitWarnings } : {}),
-        };
-    };
-
-    const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
-        if (!boundaryPlan || boundaryCommitted) return { ok: true };
-        if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
-            boundaryCommitted = true;
-            await stagingSession?.discard();
-            return { ok: true };
-        }
-        const fullIndex = boundaryPlan.scope.originalFullIndex;
-        if (fullIndex === null) {
-            boundaryCommitted = true;
-            await stagingSession?.discard();
-            return { ok: true };
-        }
-        const settleResult = await settleStagedBoundaryAndPublish_ACU(stagingRun, fullIndex, stagingSession);
-        if (!settleResult.ok) return settleResult;
-        boundaryCommitted = true;
-        stagingSession = null;
-        return { ok: true };
-    };
-
-    // 冻结本次 auto_fill 的 schema timeline；组内索引同时按 full 根与
-    // schema introduction/rebase/reveal/hide 边界拆段，避免跨结构切换的补写在
-    // 单一批次内用错误旧结构生成增量。
-    const schemaBoundaries = collectV2SchemaBoundaryIndices_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
-
-    // 三阶段：先跑完所有组的边界前段（全部进 staging），再统一汇合一次，最后跑所有组的边界后段。
-    // 逐组「pre → 汇合 → post」时，第一组汇合后 session 已清空，后续组的边界前结果会被静默丢弃。
-    const abortedResult = () => ({ success: false, failedGroups: [...failedGroups, ...normalizedGroups.map(g => g.key)], error: '自动填表已终止。', aborted: true, committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) });
-    const plannedGroups = normalizedGroups.map((group) => {
-        const groupIndices = [...(group.indices || [])].sort((a, b) => a - b);
-        const segments = splitMessageIndicesAtSchemaBoundaries_ACU(groupIndices, originalFullIndex, schemaBoundaries);
-        return {
-            group,
-            preSegments: segments.filter(segment => segment.indices.length > 0 && segment.indices[0] < originalFullIndex),
-            postSegments: segments.filter(segment => segment.indices.length > 0 && segment.indices[0] >= originalFullIndex),
-        };
-    });
-
-    for (const { group, preSegments } of plannedGroups) {
-        for (const preSegment of preSegments) {
-            if (options.abortController?.signal.aborted) return abortedResult();
-            const preGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
-                ...group,
-                indices: [...preSegment.indices],
-                mergeBaseMaxMessageIndex: preSegment.mergeBaseMaxMessageIndex,
-            }];
-            const preResult = await processGroupedRuntimeChunk_ACU(preGroups, mode, {
-                abortController: options.abortController,
-                respectGlobalStop: options.respectGlobalStop,
-                commitMode: 'stage_only',
-                stagingSession: stagingSession || undefined,
-                replaceExistingIncremental: true,
-                syncAfterCommit: false,
-                onProgress: options.onProgress,
-                performanceRunId: options.performanceRunId,
-                performanceParentSpanId: options.performanceParentSpanId,
-            });
-            committedBucketCount += preResult.committedBucketCount;
-            postCommitWarnings.push(...(preResult.postCommitWarnings || []));
-            if (!preResult.success) {
-                failedGroups.add(group.key);
-                firstError = firstError || preResult.error || '边界前 staging 提交失败。';
-                return failFastAfterSegmentError(firstError);
-            }
-        }
     }
-
-    // 首个 post 段提交前收敛 staging：边界前累计快照原子折叠回原根；零 staging 则丢弃。
-    const firstGroupWithPost = plannedGroups.find(planned => planned.postSegments.length > 0);
-    if (firstGroupWithPost) {
-        if (options.abortController?.signal.aborted) return abortedResult();
-        const settleResult = await settleStagingBoundary();
-        if (!settleResult.ok) {
-            failedGroups.add(firstGroupWithPost.group.key);
-            firstError = firstError || `跨根 staging 汇合失败：${(settleResult as { ok: false; error: string }).error}`;
-            return failFastAfterSegmentError(firstError);
-        }
-    }
-
-    for (const { group, postSegments } of plannedGroups) {
-        for (const postSegment of postSegments) {
-            if (options.abortController?.signal.aborted) return abortedResult();
-            const postGroups: GroupedRuntimeUpdateGroup_ACU[] = [{
-                ...group,
-                indices: [...postSegment.indices],
-                mergeBaseMaxMessageIndex: postSegment.mergeBaseMaxMessageIndex,
-            }];
-            const postResult = await processGroupedRuntimeChunk_ACU(postGroups, mode, {
-                abortController: options.abortController,
-                respectGlobalStop: options.respectGlobalStop,
-                replaceExistingIncremental: true,
-                syncAfterCommit: false,
-                onProgress: options.onProgress,
-                performanceRunId: options.performanceRunId,
-                performanceParentSpanId: options.performanceParentSpanId,
-            });
-            committedBucketCount += postResult.committedBucketCount;
-            postCommitWarnings.push(...(postResult.postCommitWarnings || []));
-            if (!postResult.success) {
-                failedGroups.add(group.key);
-                firstError = firstError || postResult.error || '边界后持久化提交失败。';
-                return failFastAfterSegmentError(firstError);
-            }
-        }
-    }
-
-    // 所有组都只有 pre-boundary 段（未触发循环内汇合）：正常收尾时仍须把 staging 汇合回原根。
-    if (!boundaryCommitted && stagingRun && stagingRun.overlay.stagedBucketCount > 0) {
-        const settleResult = await settleStagingBoundary();
-        if (!settleResult.ok) {
-            normalizedGroups.forEach(g => failedGroups.add(g.key));
-            firstError = firstError || `跨根 staging 收尾汇合失败：${(settleResult as { ok: false; error: string }).error}`;
-        }
-    }
-    await stagingSession?.discard();
-
-    return failedGroups.size > 0
-        ? { success: false, failedGroups: [...failedGroups], error: firstError || '跨根 staging 执行失败。', committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) }
-        : { success: true, failedGroups: [], committedBucketCount, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) };
 }
 
 
@@ -3499,6 +3521,8 @@ export async function executeCardUpdateCore_ACU(
         progressContext = null;
     }
     const effectiveAbortController = abortController || new AbortController();
+    const stopSeqAtStart = progressContext?.stopSeqAtStart ?? getTableFillStopSeq_ACU();
+    const isStopped = () => effectiveAbortController.signal.aborted || getTableFillStopSeq_ACU() !== stopSeqAtStart || isTableFillStopRequested_ACU();
 
     const emitProgress = (event: CardUpdateProgressEvent): void => {
         onProgress?.({
@@ -3556,7 +3580,7 @@ export async function executeCardUpdateCore_ACU(
 
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
             lastAiResponse = '';
-            const attemptReadContext = createLorebookReadContext_ACU({ source: 'form_fill_legacy', isActive: () => !effectiveAbortController?.signal.aborted, isAborted: () => effectiveAbortController?.signal.aborted === true });
+            const attemptReadContext = createLorebookReadContext_ACU({ source: 'form_fill_legacy', isActive: () => !isStopped(), isAborted: isStopped });
             try {
                 let rawBaseSnapshot: Record<string, any> = getRuntimeTableDataSnapshot_ACU(progressContext?.batchBaseSnapshot || null) || {};
                 const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
@@ -3589,7 +3613,7 @@ export async function executeCardUpdateCore_ACU(
                 );
                 lastAiResponse = collectResult.rawAiResponse || collectResult.aiResponse || '';
 
-                if (collectResult.aborted) {
+                if (collectResult.aborted || isStopped()) {
                     return { success: false, modifiedKeys: [], aborted: true, ...(collectResult.error ? { error: collectResult.error } : {}) };
                 }
                 if (collectResult.continuationExhausted) {
@@ -3629,6 +3653,7 @@ export async function executeCardUpdateCore_ACU(
                         chatKey: executionScope.chatKey,
                         isolationKey: executionScope.isolationKey,
                         targetGuard: isImportMode ? undefined : executionScope.targetGuard,
+                        isAborted: isStopped,
                         writeSet,
                         baseRevision,
                         workingDataMode: 'none',
@@ -3831,6 +3856,7 @@ export async function executeCardUpdateCore_ACU(
                     chatKey: executionScope.chatKey,
                     isolationKey: executionScope.isolationKey,
                     targetGuard: isImportMode ? undefined : executionScope.targetGuard,
+                    isAborted: isStopped,
                     writeSet,
                     baseRevision,
                     initialData: rawBaseSnapshot as any,
@@ -3987,7 +4013,7 @@ export async function executeCardUpdateCore_ACU(
                 const safeError = sanitizeRetryFeedback_ACU(error?.message || String(error), MAX_WARN_ERROR_LENGTH_ACU);
                 logWarn_ACU(`第 ${attempt} 次尝试失败: ${safeError}`);
 
-                if (error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted') || isTableFillStopRequested_ACU()) {
+                if (error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted') || isStopped()) {
                     return { success: false, modifiedKeys: [], aborted: true };
                 }
 
@@ -4005,7 +4031,7 @@ export async function executeCardUpdateCore_ACU(
                     emitProgress({ phase: 'retry', attempt, maxRetries, message: sanitizeRetryFeedback_ACU(safeError, 50) });
                     // 等待可被终止打断：停止后立即收尾，不再发下一次请求
                     await abortableDelay(waitTime, effectiveAbortController.signal);
-                    if (effectiveAbortController.signal.aborted || isTableFillStopRequested_ACU()) {
+                    if (isStopped()) {
                         return { success: false, modifiedKeys: [], aborted: true };
                     }
                     continue;
@@ -4093,6 +4119,8 @@ export async function processUpdatesBatch_ACU(
         return { success: true };
     }
 
+    const stopSeqAtStart = options.stopSeqAtStart ?? getTableFillStopSeq_ACU();
+    const isStopped = () => getTableFillStopSeq_ACU() !== stopSeqAtStart || isTableFillStopRequested_ACU();
     const { targetSheetKeys, batchSize: specificBatchSize, requestOptions } = options;
     const schedulingIdentitySnapshot = cloneTableDataSnapshot_ACU(currentJsonTableData_ACU);
     const initialChatKey = currentChatFileIdentifier_ACU;
@@ -4113,10 +4141,12 @@ export async function processUpdatesBatch_ACU(
 
     // 外层（调度层并发分组、手动编排）已持有「正在填表」标志时由外层负责复位：
     // 本批只在自己置位时才复位标志与用户停止信号，否则先结束的组会让其余组失去保护。
+    if (getTableFillStopSeq_ACU() !== stopSeqAtStart) return { success: false, error: '填表任务已由用户终止。' };
     const ownsAutoUpdatingFlag = !isAutoUpdatingCard_ACU;
+    let fillRun: number | undefined;
     if (ownsAutoUpdatingFlag) {
         _set_wasStoppedByUser_ACU(false);
-        _set_isAutoUpdatingCard_ACU(true);
+        fillRun = _set_isAutoUpdatingCard_ACU(true);
     }
 
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
@@ -4148,7 +4178,7 @@ export async function processUpdatesBatch_ACU(
             const batchIndices = batches[i];
             const batchNumber = i + 1;
             // 「终止」作用于本轮当前与后续全部批次：上一批请求已返回、无可中止时点的终止也要拦住下一批
-            if (isTableFillStopRequested_ACU()) {
+            if (isStopped()) {
                 return { success: false, failedBatch: batchNumber, error: '填表任务已由用户终止。' };
             }
             const firstMessageIndexOfBatch = batchIndices[0];
@@ -4171,7 +4201,7 @@ export async function processUpdatesBatch_ACU(
                 return { success: false, failedBatch: batchNumber, error: baseResult.error || '无法构建合并基底，操作已终止。' };
             }
             // 本批下面按楼号取上下文、定写入目标（到捕获执行作用域为止都是同步）
-            if (!isCurrent() || !fillRunTargetsStillInPlace_ACU(lastMessageIndexOfBatch)) {
+            if (isStopped() || !isCurrent() || !fillRunTargetsStillInPlace_ACU(lastMessageIndexOfBatch)) {
                 return { success: false, failedBatch: batchNumber, error: FILL_RUN_CHAT_CHANGED_ERROR_ACU };
             }
             const mergedBatchData = baseResult.data;
@@ -4239,6 +4269,7 @@ export async function processUpdatesBatch_ACU(
                 {
                     currentBatch: batchNumber,
                     totalBatches: batches.length,
+                    stopSeqAtStart,
                     ...(options.planOwnsHistoryCleanup === true ? { planOwnsHistoryCleanup: true } : {}),
                     batchBaseSnapshot: JSON.parse(JSON.stringify(mergedBatchData)),
                 }
@@ -4265,8 +4296,8 @@ export async function processUpdatesBatch_ACU(
         return { success: true, ...(postCommitWarnings.length ? { postCommitWarnings } : {}) };
     } finally {
         await endChatSaveCoalescing_ACU();
-        if (ownsAutoUpdatingFlag) {
-            _set_isAutoUpdatingCard_ACU(false);
+        if (ownsAutoUpdatingFlag && isTableFillRunCurrent_ACU(fillRun)) {
+            _set_isAutoUpdatingCard_ACU(false, fillRun);
             _set_wasStoppedByUser_ACU(false);
         }
     }
@@ -4481,6 +4512,9 @@ export async function orchestrateManualCatchUp_ACU(
         };
     } = {},
 ): Promise<ManualUpdateResult> {
+    const stopSeqAtStart = getTableFillStopSeq_ACU();
+    const isStopped = () => options.abortController?.signal.aborted || getTableFillStopSeq_ACU() !== stopSeqAtStart;
+    let fillRun: number | undefined;
     if (isAutoUpdatingCard_ACU) {
         return { success: false, error: '数据库更新正在进行中，请稍候。' };
     }
@@ -4894,6 +4928,7 @@ export async function orchestrateManualCatchUp_ACU(
         lastError?: string,
 
     ): Promise<string | undefined> => {
+        if (!isTableFillRunCurrent_ACU(fillRun)) return '填表已失效，未写入旧任务进度。';
         try {
             // terminal progress 是纯 metadata，必须写在当前 live chat 中能看到 full
             // checkpoint 的楼层。优先计划终点；聊天在运行期间变化时才退回最后一个已严格
@@ -4934,6 +4969,7 @@ export async function orchestrateManualCatchUp_ACU(
     // 只用于正常收尾与 stopped/failed 路径（计划阶段 7：终态必须在收敛后写入）。
     const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: ManualUpdateResult['diagnosticCode'] }> => {
         if (!boundaryPlan || boundaryCommitted) return { ok: true };
+        if (!isTableFillRunCurrent_ACU(fillRun)) return { ok: false, error: '填表任务已失效。' };
         if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
             // 零提交：staging 只是内存状态，直接丢弃，不产生任何持久化改写。
             boundaryCommitted = true;
@@ -4960,7 +4996,7 @@ export async function orchestrateManualCatchUp_ACU(
             logWarn_ACU('[手动追平] 已提交 bucket 保留成功，但失败/终止后的最终刷新未完成。', error);
         }
     };
-    _set_isAutoUpdatingCard_ACU(true);
+    fillRun = _set_isAutoUpdatingCard_ACU(true);
 
     // capture schema timeline boundaries once after runtime admission. These are
     // structural switch points (introduction/rebase/reveal/hide) that a catch-up wave
@@ -4973,7 +5009,7 @@ export async function orchestrateManualCatchUp_ACU(
     try {
         for (let waveIndex = 0; waveIndex < plan.waves.length; waveIndex += 1) {
             activeWaveIndex = waveIndex;
-            if (options.abortController?.signal.aborted) {
+            if (isStopped()) {
                 // 终态不变量：stopped 只能在 staging 已汇合或丢弃后写入。
                 // abort 时先收敛 staging（有 staging 则汇合、零 staging 则丢弃），
                 // 收敛失败则不写终态，直接返回 integrity_failed。
@@ -5019,7 +5055,7 @@ export async function orchestrateManualCatchUp_ACU(
                 fullMessageIndexSet,
             );
             for (const segment of waveSegments) {
-                if (options.abortController?.signal.aborted) {
+                if (isStopped()) {
                     // 终态不变量：stopped 只能在 staging 已汇合或丢弃后写入。
                     // pre-boundary 只丢 staging；post-boundary 保留已提交结果。
                     const settleResult = await settleStagingBoundary();
@@ -5088,6 +5124,7 @@ export async function orchestrateManualCatchUp_ACU(
                 const result = await processGroupedRuntimeChunk_ACU(groups, 'manual_independent', {
                     abortController: options.abortController,
                     respectGlobalStop: false,
+                    stopSeqAtStart,
                     manualCatchUpRun: true,
                     ...(isPreBoundarySegment ? { commitMode: 'stage_only' as const, stagingSession: stagingSession || undefined } : {}),
                     replaceExistingIncremental: true,
@@ -5301,7 +5338,8 @@ export async function orchestrateManualCatchUp_ACU(
         };
     } finally {
         await endChatSaveCoalescing_ACU();
-        _set_isAutoUpdatingCard_ACU(false);
+        _set_isAutoUpdatingCard_ACU(false, fillRun);
+        await stagingSession?.discard();
     }
 }
 
@@ -5385,6 +5423,8 @@ export async function orchestrateManualUpdate_ACU(
     manualUpdateInFlight_ACU = true;
     // 清理阶段还没置位「正在填表」，同样要记住终止信号。
     const stopSeqAtStart = getTableFillStopSeq_ACU();
+    const isStopped = () => getTableFillStopSeq_ACU() !== stopSeqAtStart || isTableFillStopRequested_ACU();
+    let fillRun: number | undefined;
     let committedBucketCount = 0;
     let refillSession: ManualRefillSession_ACU | null = null;
     let nextRefillSession: ManualRefillSession_ACU | null = null;
@@ -5507,6 +5547,7 @@ export async function orchestrateManualUpdate_ACU(
     // head 发布到 runtime；边界后段恢复普通逐 bucket 持久化。零 staging 则直接丢弃。
     const settleStagingBoundary = async (): Promise<{ ok: true } | { ok: false; error: string; diagnosticCode?: string }> => {
         if (!boundaryPlan || boundaryCommitted) return { ok: true };
+        if (!isTableFillRunCurrent_ACU(fillRun)) return { ok: false, error: '填表任务已失效。' };
         if (!stagingRun || stagingRun.overlay.stagedBucketCount === 0) {
             boundaryCommitted = true;
             await stagingSession?.discard();
@@ -5982,7 +6023,7 @@ export async function orchestrateManualUpdate_ACU(
             }
         }
 
-        _set_isAutoUpdatingCard_ACU(true);
+        fillRun = _set_isAutoUpdatingCard_ACU(true);
         latchTableFillStopRequestedSince_ACU(stopSeqAtStart);
         const maxConcurrentGroups = Math.max(1, Number(settings_ACU.maxConcurrentGroups) || 1);
         const totalChunks = Math.max(1, Math.ceil(groupKeys.length / maxConcurrentGroups));
@@ -5997,10 +6038,11 @@ export async function orchestrateManualUpdate_ACU(
                 const segments = splitMessageIndicesAtSchemaBoundaries_ACU(group.indices, originalFullIndex, schemaBoundaries);
                 for (const segment of segments) {
                     if (segment.indices[0] >= originalFullIndex!) continue;
-                    if (isTableFillStopRequested_ACU()) return await failManualRefillSession('手动重填已终止。');
+                    if (isStopped()) return await failManualRefillSession('手动重填已终止。');
                     const result = await processGroupedRuntimeChunk_ACU([{
                         ...group, key, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex,
                     }], 'manual_independent', {
+                        stopSeqAtStart,
                         onProgress: options.onProgress,
                         skipWriteTargetAdmission: true,
                         commitMode: 'stage_only',
@@ -6022,7 +6064,7 @@ export async function orchestrateManualUpdate_ACU(
         logDebug_ACU(`[Manual Update] 分组计划：选中 ${targetKeys.length} 张表，生成 ${groupKeys.length} 个组，最大并发组数 ${maxConcurrentGroups}。`);
 
         for (let start = 0; start < groupKeys.length; start += maxConcurrentGroups) {
-            if (isTableFillStopRequested_ACU()) break;
+            if (isStopped()) break;
             const chunkIndex = Math.floor(start / maxConcurrentGroups) + 1;
             const chunkKeys = groupKeys.slice(start, start + maxConcurrentGroups);
             const groupedChunk: GroupedRuntimeUpdateGroup_ACU[] = chunkKeys.map((gKey): GroupedRuntimeUpdateGroup_ACU => {
@@ -6126,6 +6168,7 @@ export async function orchestrateManualUpdate_ACU(
                 // 非跨根或未启用 staging：普通逐组执行（与旧路径完全一致）。
                 if (!boundaryPlan) {
                     const chunkResult = await processGroupedRuntimeChunk_ACU(groupedChunk, 'manual_independent', {
+                        stopSeqAtStart,
                         onProgress: options.onProgress,
                         // 重填路径：中间 bucket 目标早于清理后保留的旧 full checkpoint 是预期，
                         // 由清理前 refillAdmission 与末尾原子完整 checkpoint 契约保证安全。
@@ -6157,6 +6200,7 @@ export async function orchestrateManualUpdate_ACU(
                             const result = await processGroupedRuntimeChunk_ACU([{
                                 ...group, indices: [...segment.indices], mergeBaseMaxMessageIndex: segment.mergeBaseMaxMessageIndex,
                             }], 'manual_independent', {
+                                stopSeqAtStart,
                                 onProgress: options.onProgress,
                                 skipWriteTargetAdmission: true,
                                 ...(refillSession ? durableRefillProgress : {}),
@@ -6216,7 +6260,7 @@ export async function orchestrateManualUpdate_ACU(
             }
         }
 
-        _set_isAutoUpdatingCard_ACU(false);
+        if (fillRun !== undefined) _set_isAutoUpdatingCard_ACU(false, fillRun);
 
         if (failedGroups.length > 0) {
             const firstFailure = failedGroups[0];
@@ -6224,7 +6268,7 @@ export async function orchestrateManualUpdate_ACU(
             return await failManualRefillSession(failureError);
         }
 
-        if (isTableFillStopRequested_ACU()) {
+        if (isStopped()) {
             return await failManualRefillSession('手动更新已终止。');
         }
 
@@ -6323,7 +6367,7 @@ export async function orchestrateManualUpdate_ACU(
             manualUpdateInFlight_ACU = false;
         }
         _set_manualExtraHint_ACU('');
-        _set_isAutoUpdatingCard_ACU(false);
+        if (fillRun !== undefined) _set_isAutoUpdatingCard_ACU(false, fillRun);
         // 失败/异常路径 stagingSession 未走 settle 收尾：这里幂等释放（discard 内部
         // 释放 detached SQLite provider，重复调用为 no-op），防止 detached 引擎泄漏。
         await stagingSession?.discard();

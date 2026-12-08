@@ -13,6 +13,12 @@ export interface SplitSqlStatementsOptions_ACU {
 }
 
 export function splitSqlStatements_ACU(sql: string, options: SplitSqlStatementsOptions_ACU = {}): string[] {
+  const { statements, openQuote } = scanSqlStatements_ACU(sql);
+  if (openQuote && options.strictQuotes) throw new Error('SQL 字符串字面量未闭合');
+  return statements;
+}
+
+export function scanSqlStatements_ACU(sql: string): { statements: string[]; openQuote: boolean } {
   const source = String(sql ?? '');
   const statements: string[] = [];
   let current = '';
@@ -72,7 +78,6 @@ export function splitSqlStatements_ACU(sql: string, options: SplitSqlStatementsO
     current += char;
   }
 
-  if (quote && options.strictQuotes) throw new Error('SQL 字符串字面量未闭合');
   pushCurrent();
-  return statements;
+  return { statements, openQuote: quote !== null };
 }

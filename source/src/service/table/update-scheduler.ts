@@ -13,6 +13,7 @@ import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStatesFro
 import { isAiFloor_ACU, countAiFloors_ACU } from '../../shared/ai-floor';
 import { resolveTableApiPresetOverride_ACU } from '../../shared/table-api-preset-override';
 import type { TableUpdatePostCommitWarning_ACU } from '../../shared/post-commit-warnings';
+import { getTableFillStopSeq_ACU, isTableFillRunCurrent_ACU } from '../runtime/state-manager';
 
 export interface TableUpdateItem {
     sheetKey: string;
@@ -301,7 +302,7 @@ export interface AutoUpdateOperations {
 export async function executeAutoUpdatePlan_ACU(
     plan: AutoUpdatePlan,
     settings: any,
-    setAutoUpdating: (v: boolean) => void,
+    setAutoUpdating: (v: boolean, expectedRun?: number) => number | void,
     ops: AutoUpdateOperations,
     performanceContext?: { runId?: string; parentSpanId?: string },
 ): Promise<AutoUpdateResult> {
@@ -319,6 +320,9 @@ export async function executeAutoUpdatePlan_ACU(
     const failedGroupKeys: string[] = [];
     const failedGroupErrors: string[] = [];
     const postCommitWarnings: TableUpdatePostCommitWarning_ACU[] = [];
+    const stopSeqAtStart = getTableFillStopSeq_ACU();
+    let fillRun: number | undefined;
+    const didStop = () => getTableFillStopSeq_ACU() !== stopSeqAtStart;
     // 执行阶段跟踪：execute 段失败与 refresh 段失败记不同诊断码（移植上游 ece65f80）。
     let executionStage = 'execute';
     const pushGroupError_ACU = (groupKey: string, error: unknown): void => {
@@ -352,7 +356,7 @@ export async function executeAutoUpdatePlan_ACU(
                 performanceParentSpanId: performanceSpan.id,
             }
             : {};
-        const groupedResult = await runner(groupedChunk, 'auto_independent', groupedOptions);
+        const groupedResult = await runner(groupedChunk, 'auto_independent', { ...groupedOptions, stopSeqAtStart });
         postCommitWarnings.push(...(groupedResult.postCommitWarnings || []));
         if (!groupedResult.success) {
             failedGroupKeys.push(...groupedResult.failedGroups);
@@ -368,13 +372,17 @@ export async function executeAutoUpdatePlan_ACU(
     };
 
     try {
-      setAutoUpdating(true);
+      const startedRun = setAutoUpdating(true);
+      if (typeof startedRun === 'number') fillRun = startedRun;
 
     // 调度顺序：先普通组（现有并发语义），再 staging 组（边界分段 + 原子汇合）。
     // staging 组不与普通组并发：边界汇合需要独占 run 级写集，混跑会破坏原子性。
     for (let start = 0; start < normalGroupKeys.length; start += maxConcurrentGroups) {
         const chunkKeys = normalGroupKeys.slice(start, start + maxConcurrentGroups);
-        if (ops.processGroupedUpdates) {
+        if (didStop()) {
+            failedGroupKeys.push(...chunkKeys);
+            chunkKeys.forEach(key => pushGroupError_ACU(key, '填表任务已由用户终止。'));
+        } else if (ops.processGroupedUpdates) {
             await executeGroupChunk(chunkKeys, ops.processGroupedUpdates);
         } else {
             const groupPromises = chunkKeys.map(key => (async () => {
@@ -385,6 +393,7 @@ export async function executeAutoUpdatePlan_ACU(
                     targetSheetKeys: group.sheetKeys,
                     batchSize: group.batchSize,
                     planOwnsHistoryCleanup: true,
+                    stopSeqAtStart,
                     requestOptions: null
                 });
 
@@ -422,14 +431,19 @@ export async function executeAutoUpdatePlan_ACU(
     // token 后才被 persist 层 fail-fast，违背「AI 前准入」目标。无任何可用 runner 时
     // 必须把 staging 组记为稳定失败（staging_runner_unavailable），而不是退回普通执行。
     // 调用方（presentation）负责为 staging 提供 processStagingGroupedUpdates 接线。
+    const runnerUnavailableGroupKeys: string[] = [];
     for (let start = 0; start < stagingGroupKeys.length; start += maxConcurrentGroups) {
         const chunkKeys = stagingGroupKeys.slice(start, start + maxConcurrentGroups);
         const stagingRunner = ops.processStagingGroupedUpdates || ops.processGroupedUpdates;
-        if (stagingRunner) {
+        if (didStop()) {
+            failedGroupKeys.push(...chunkKeys);
+            chunkKeys.forEach(key => pushGroupError_ACU(key, '填表任务已由用户终止。'));
+        } else if (stagingRunner) {
             await executeGroupChunk(chunkKeys, stagingRunner);
         } else {
             // 无 staging/grouped runner：结构化失败，绝不用 legacy processUpdates 兜底。
             chunkKeys.forEach(key => {
+                runnerUnavailableGroupKeys.push(key);
                 failedGroupKeys.push(key);
                 pushGroupError_ACU(key, 'staging_runner_unavailable：跨 replay 根的分组缺少 staging runner，已阻止本次填表。');
             });
@@ -440,7 +454,6 @@ export async function executeAutoUpdatePlan_ACU(
         // 诊断结构化字段不带业务载荷，失败原因单独记一条（每组截短），Debug 导出里才能看到为什么失败。
         // 记 ERROR：WARN 默认不采集，记成 WARN 时导出里同样看不到。
         logError_ACU(`[自动填表] ${failedGroupKeys.length}/${totalGroups} 组失败：${failedGroupErrors.map(error => error.slice(0, 300)).join('；') || '未返回具体错误'}`);
-        const runnerUnavailableGroupKeys = stagingGroupKeys.filter(key => failedGroupKeys.includes(key));
         logAutoFillSkip_ACU(runnerUnavailableGroupKeys.length ? 'staging_runner_unavailable' : 'execution_failed', {
             runId: performanceContext?.runId, stage: 'execute', groupCount: totalGroups,
             failedGroupCount: failedGroupKeys.length,
@@ -451,21 +464,20 @@ export async function executeAutoUpdatePlan_ACU(
     logDebug_ACU(`All group updates completed. Forcing data refresh...`);
     executionStage = 'refresh';
     logAutoFillStage_ACU('refresh', { runId: performanceContext?.runId });
-    await ops.loadAllChatMessages();
-    setAutoUpdating(false);
-    const refreshResult = await ops.refreshData();
-    postCommitWarnings.push(...(refreshResult?.postCommitWarnings || []));
-
-    // 清理超出保留层数的旧数据
-    try {
-        await ops.purgeOldLayerData();
-    } catch (e) {
-        logWarn_ACU('清理旧层数据失败:', e);
+    if (isTableFillRunCurrent_ACU(fillRun)) await ops.loadAllChatMessages();
+    if (isTableFillRunCurrent_ACU(fillRun)) {
+        setAutoUpdating(false, fillRun);
+        const refreshResult = await ops.refreshData();
+        postCommitWarnings.push(...(refreshResult?.postCommitWarnings || []));
+        if (isTableFillRunCurrent_ACU(fillRun)) try {
+            await ops.purgeOldLayerData();
+        } catch (e) {
+            logWarn_ACU('清理旧层数据失败:', e);
+        }
     }
 
-    const runnerUnavailableGroupKeys = stagingGroupKeys.filter(key => failedGroupKeys.includes(key));
     const result = {
-        success: failedGroupKeys.length === 0,
+        success: failedGroupKeys.length === 0 && !didStop(),
         failedGroups: failedGroupKeys.length,
         totalGroups,
         errors: failedGroupErrors,
@@ -488,7 +500,7 @@ export async function executeAutoUpdatePlan_ACU(
           runId: performanceContext?.runId, stage: executionStage,
       });
       performanceSpan.end({ success: false });
-      setAutoUpdating(false);
+      if (isTableFillRunCurrent_ACU(fillRun)) setAutoUpdating(false, fillRun);
       throw error;
     }
 }

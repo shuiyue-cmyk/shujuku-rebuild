@@ -115,6 +115,14 @@ export class ContinuationHostGenerationBridge_ACU {
     if (this.hasMatchingArmedAttempt_ACU(identity)) this.armedByChat.delete(identity.chatIdentity);
   }
 
+  private recordGenerationStart_ACU(identity: TurnAttemptIdentity_ACU, sequence: number): void {
+    let bind: Promise<void>;
+    try { bind = this.dependencies.runtime.bindHostTurnGeneration(identity, sequence); }
+    catch (error) { bind = Promise.reject(error); }
+    void bind.catch(() => {});
+    this.startedByChat.set(identity.chatIdentity, { identity, sequence, bind });
+  }
+
   /** 打断酒馆正在进行的正文生成。用户点停止时必须先走这里，否则正文写完仍会确认并自动续写。 */
   stopHostGeneration(): void {
     this.dependencies.hostInput.stopGeneration();
@@ -200,7 +208,7 @@ export class ContinuationHostGenerationBridge_ACU {
     if (identity && identity.chatIdentity === runtime.getChatIdentity()) {
       const pending = runtime.readPendingHostTurn();
       if (!pending || pending.pending.identity.attemptId !== identity.attemptId || pending.pending.capture.generationSeq !== null || !this.hasMatchingArmedAttempt_ACU(identity)) return false;
-      this.startedByChat.set(identity.chatIdentity, { identity, sequence, bind: runtime.bindHostTurnGeneration(identity, sequence) });
+      this.recordGenerationStart_ACU(identity, sequence);
       if (this.localRetryClaim?.identity.attemptId === identity.attemptId) this.localRetryClaim = null;
       return true;
     }
@@ -213,7 +221,7 @@ export class ContinuationHostGenerationBridge_ACU {
     const pendingIdentity = snapshot.pending.identity;
     if (localRetryClaim && pendingIdentity.attemptId !== localRetryClaim.identity.attemptId) return false;
     if (!this.hasMatchingArmedAttempt_ACU(pendingIdentity)) return false;
-    this.startedByChat.set(chatIdentity, { identity: pendingIdentity, sequence, bind: runtime.bindHostTurnGeneration(pendingIdentity, sequence) });
+    this.recordGenerationStart_ACU(pendingIdentity, sequence);
     if (localRetryClaim) this.localRetryClaim = null;
     return true;
   }

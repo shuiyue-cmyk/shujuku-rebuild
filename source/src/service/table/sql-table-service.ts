@@ -2647,7 +2647,7 @@ export class SqlTableService implements ITableStorageProvider {
 
       (partialData as any)[key] = sheetCopy;
     }
-    this.syncBridge.loadFromTableData(partialData, { strict: true, allowRuntimeDdlFallback: true });
+    this.syncBridge.loadFromTableData(partialData, { strict: true, allowRuntimeDdlFallback: true, appendMissingSheets: true });
 
     // 合并新建的表到当前 JSON 视图
     const currentView = this._readCanonicalView_ACU();

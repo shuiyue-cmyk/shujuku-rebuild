@@ -162,6 +162,9 @@ async function collectAndScoreDecisionRecall_ACU(
   const sources = deps.sources ?? DEFAULT_DECISION_RECALL_SOURCES_ACU;
   const sleep = deps.sleep ?? abortableDelay;
   const isAborted = () => options.signal?.aborted === true;
+  const stoppedBeforeScoring = (): DecisionRecallRunResult_ACU => isAborted()
+    ? { status: 'aborted' }
+    : { status: 'skipped', reason: 'table_unavailable', message: getStopError() };
 
   let loaded;
   try {
@@ -170,7 +173,7 @@ async function collectAndScoreDecisionRecall_ACU(
     if (isAborted()) return { status: 'aborted' };
     return { status: 'skipped', reason: 'table_unavailable', message: getStopError() || sanitizeDecisionRecallError_ACU(error) };
   }
-  if (isAborted()) return { status: 'aborted' };
+  if (runSignal.aborted) return stoppedBeforeScoring();
   if (loaded.error) return { status: 'skipped', reason: 'table_unavailable', message: loaded.error };
   if (loaded.rows.length === 0) return { status: 'skipped', reason: 'no_rows', message: '纪要表还没有纪要。' };
 
@@ -180,7 +183,7 @@ async function collectAndScoreDecisionRecall_ACU(
   } catch {
     if (!runSignal.aborted) logWarn_ACU('[决策召回] 读取交火索引失败，使用全部纪要作为候选。');
   }
-  if (isAborted()) return { status: 'aborted' };
+  if (runSignal.aborted) return stoppedBeforeScoring();
   const candidateCodes = collectIndexedCodes_ACU(indexContent, loaded.rows);
   const plan = planDecisionRecall_ACU(loaded.rows, { candidateCodes, recallCount: settings.recallCount });
   const endpoint = resolveDecisionRecallEndpoint_ACU(settings);
@@ -219,7 +222,7 @@ async function collectAndScoreDecisionRecall_ACU(
     if (isAborted()) return { status: 'aborted' };
     if (!runSignal.aborted) logWarn_ACU('[决策召回] 读取附加世界书失败，本次继续召回。');
   }
-  if (isAborted()) return { status: 'aborted' };
+  if (runSignal.aborted) return stoppedBeforeScoring();
   const worldbook = String(worldbookContent || '').trim();
   const state = buildDecisionRecallState_ACU({ aiFloors, userInput: options.userInput, worldbook });
   const groups = chunkDecisionRecallRows_ACU(plan.pool, settings.batchSize);
@@ -396,6 +399,7 @@ export function buildDecisionRecallTagBlock_ACU(codes: readonly string[], tagNam
  * 指令里没有编码块占位符时追加在末尾；没有用户输入占位符时把输入放在最前面，免得原话丢失。
  */
 export function buildDecisionRecallFinalMessage_ACU(directive: string, userInput: string, codes: readonly string[]): string {
+  if (codes.length === 0) return userInput;
   const block = buildDecisionRecallTagBlock_ACU(codes);
   let text = String(directive || '');
   text = text.includes(DECISION_RECALL_CODES_PLACEHOLDER_ACU)

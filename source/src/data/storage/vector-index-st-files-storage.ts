@@ -742,9 +742,9 @@ export async function registerVectorIndexFiles_ACU(files: SummaryVectorIndexExte
 export async function unregisterVectorIndexFiles_ACU(paths: string[]): Promise<void> {
     if (!Array.isArray(paths) || paths.length === 0) return;
     await runRegistryMutationSerialized_ACU(async () => {
-        const pathSet = new Set(paths);
+        const pathSet = new Set(paths.map(normalizeDeletePathInput_ACU).filter(Boolean));
         const registry = await loadVectorIndexRegistry_ACU();
-        registry.files = registry.files.filter((file) => !pathSet.has(file.path));
+        registry.files = registry.files.filter((file) => !pathSet.has(normalizeDeletePathInput_ACU(file.path)));
         await saveVectorIndexRegistry_ACU(registry);
     });
 }

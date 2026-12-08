@@ -93,7 +93,7 @@ export function buildDecisionRecallBatchBody_ACU(
 
 function readRowScore_ACU(answer: any): DecisionRecallScore_ACU | null {
   if (!answer || typeof answer !== 'object') return null;
-  const choice = String(answer.choice ?? '');
+  const choice = String(answer.choice ?? '').trim();
   let weighted = 0;
   let total = 0;
   for (const level of DECISION_RECALL_LEVELS_ACU) {

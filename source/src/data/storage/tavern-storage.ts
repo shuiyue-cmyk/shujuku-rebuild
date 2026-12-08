@@ -135,17 +135,25 @@ export function openConfigDb_ACU(): Promise<any> {
                     db.createObjectStore(CONFIG_IDB_STORE_NAME_ACU);
                 }
             };
-            req.onsuccess = () => resolve(req.result);
+            req.onsuccess = () => {
+                const db = req.result;
+                db.onversionchange = () => {
+                    db.close();
+                    configIdbPromise_ACU = null;
+                };
+                resolve(db);
+            };
             req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
         } catch (e) {
             reject(e);
         }
     });
+    configIdbPromise_ACU.catch(() => { configIdbPromise_ACU = null; });
     return configIdbPromise_ACU;
 }
 
 export function loadConfigIdbCache_ACU(): Promise<void> {
-    if (configIdbCacheLoaded_ACU || configIdbCacheLoadFailed_ACU) return Promise.resolve();
+    if (configIdbCacheLoaded_ACU && !configIdbCacheLoadFailed_ACU) return Promise.resolve();
     if (configIdbCacheLoadingPromise_ACU) return configIdbCacheLoadingPromise_ACU;
     if (!isIndexedDbAvailable_ACU()) {
         configIdbCacheLoaded_ACU = true;
@@ -164,7 +172,7 @@ export function loadConfigIdbCache_ACU(): Promise<void> {
                 configIdbCacheLoaded_ACU = true;
                 return;
             }
-            await new Promise<void>((resolve) => {
+            await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(CONFIG_IDB_STORE_NAME_ACU, 'readonly');
                 const store = tx.objectStore(CONFIG_IDB_STORE_NAME_ACU);
                 const req = store.openCursor();
@@ -176,18 +184,17 @@ export function loadConfigIdbCache_ACU(): Promise<void> {
                             configIdbCache_ACU.set(key, cursor.value);
                         }
                         cursor.continue();
-                    } else {
-                        configIdbCacheLoaded_ACU = true;
-                        resolve();
                     }
                 };
-                req.onerror = () => {
-                    markLoadFailed(req.error);
-                    resolve();
-                };
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(tx.error || new Error('IndexedDB config cache load aborted'));
             });
+            configIdbCacheLoadFailed_ACU = false;
+            configIdbCacheLoaded_ACU = true;
         } catch (e) {
             markLoadFailed(e);
+        } finally {
+            configIdbCacheLoadingPromise_ACU = null;
         }
     })();
     return configIdbCacheLoadingPromise_ACU;

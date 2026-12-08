@@ -769,6 +769,7 @@ function purgeSheetKeysFromStorageFrameV2_ACU(frame: any, sheetKeys: Set<string>
             }
             let entryChanged = false;
             if (purgeEventSheetKeysV2_ACU(entry, sheetKeys)) entryChanged = true;
+            if (purgeEventSheetKeysV2_ACU(entry.event, sheetKeys)) entryChanged = true;
             const operations = purgeOperationArrayV2_ACU(entry.operations, sheetKeys, targetSqlTableNames);
             if (operations.changed) {
                 entry.operations = operations.value;
@@ -1268,7 +1269,22 @@ export function writeMessageIdentity_ACU(msg: any, isolationConfig: IsolationCon
  * @param sheetKeys 要删除的 sheetKey 列表
  * @returns 是否发生了变化
  */
-export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): boolean {
+export function collectSqlTableNamesByTagForPurge_ACU(chat: any[], sheetKeys: string[]): Map<string, Set<string>> {
+    const result = new Map<string, Set<string>>();
+    const keys = new Set(sheetKeys);
+    for (const message of chat) {
+        for (const [tag, data] of Object.entries(parseIsolatedDataField(message) || {})) {
+            if (!data || typeof data !== 'object') continue;
+            const known = result.get(tag) ?? new Set<string>();
+            collectSqlTargetTableNamesFromRecordForPurge_ACU(data.independentData, keys, known);
+            mergeKnownSqlTableNamesForPurge_ACU(known, collectSqlTargetTableNamesFromStorageFrameV2_ACU(data.storageFrame, keys));
+            if (known.size) result.set(tag, known);
+        }
+    }
+    return result;
+}
+
+export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[], knownNamesByTag?: ReadonlyMap<string, Iterable<string>>): boolean {
     if (!msg || !Array.isArray(sheetKeys) || sheetKeys.length === 0) return false;
 
     let msgChanged = false;
@@ -1317,7 +1333,7 @@ export function purgeSheetKeysFromMessage_ACU(msg: any, sheetKeys: string[]): bo
             if (purgeSpv79TransitionCheckpointSheetKeys_ACU(tagData, sheetKeySet)) {
                 msgChanged = true;
             }
-            if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet)) {
+            if (purgeSheetKeysFromStorageFrameV2_ACU((tagData as any).storageFrame, sheetKeySet, knownNamesByTag?.get(tagKey))) {
                 pruneEmptyV2StorageFrame_ACU(nextIsolated, tagKey);
                 msgChanged = true;
             }

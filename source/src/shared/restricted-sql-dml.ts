@@ -1,4 +1,4 @@
-import { splitSqlStatements_ACU } from './sql-statement-splitter';
+import { scanSqlStatements_ACU, splitSqlStatements_ACU } from './sql-statement-splitter';
 
 export type RestrictedSqlValue_ACU = string | number | null;
 
@@ -237,44 +237,27 @@ export interface RestrictedSqlTolerantResult_ACU {
 /** 按独立语句保留合法写集；无法确定的语法只报告拒绝，不猜补列或值。 */
 export function parseRestrictedSqlDmlTolerant_ACU(sql: string): RestrictedSqlTolerantResult_ACU {
   let source = String(sql ?? '').replace(/```sql|```/gi, '').trim();
-  const scan = (value: string): { parts: string[]; tail: string; open: boolean } => {
-    const parts: string[] = [];
-    let start = 0;
-    let open = false;
-    for (let index = 0; index < value.length; index += 1) {
-      if (value[index] === "'") {
-        if (open && value[index + 1] === "'") { index += 1; continue; }
-        open = !open;
-      } else if (value[index] === ';' && !open) {
-        const part = value.slice(start, index).trim();
-        if (part) parts.push(part);
-        start = index + 1;
-      }
-    }
-    return { parts, tail: value.slice(start).trim(), open };
-  };
-  let scanned = scan(source);
-  if (scanned.open && source.endsWith("'") && !scan(source.slice(0, -1)).open) {
+  let scanned = scanSqlStatements_ACU(source);
+  if (scanned.openQuote && source.endsWith("'") && !scanSqlStatements_ACU(source.slice(0, -1)).openQuote) {
     source = source.slice(0, -1).trimEnd();
-    scanned = scan(source);
+    scanned = scanSqlStatements_ACU(source);
   }
   // 引号不配平时，常见原因是正文里的 \' 转义或近似引号；归一后能配平才采用，否则保留原文按原规则报错。
-  if (scanned.open) {
+  if (scanned.openQuote) {
     const normalized = normalizeSqlQuoteLookalikes_ACU(source);
-    const rescanned = scan(normalized);
-    if (normalized !== source && !rescanned.open) {
-      source = normalized;
+    const rescanned = scanSqlStatements_ACU(normalized);
+    if (normalized !== source && !rescanned.openQuote) {
       scanned = rescanned;
     }
   }
   const rejected: RestrictedSqlTolerantResult_ACU['rejected'] = [];
   const statements: RestrictedSqlStatement_ACU[] = [];
   const statementIndexes: number[] = [];
-  const parts = [...scanned.parts, ...(scanned.tail ? [scanned.tail] : [])];
+  const parts = scanned.statements;
   // 单句解析复用严格管线：成功进写集，失败走改写/拒绝（与严格版同一文法）。
   const parseOne = (text: string): RestrictedSqlStatement_ACU[] => parseRestrictedSqlDml_ACU(text);
   parts.forEach((text, index) => {
-    if (scanned.open && index === parts.length - 1) {
+    if (scanned.openQuote && index === parts.length - 1) {
       rejected.push({ index, text, reason: '字符串字面量未闭合' });
       return;
     }

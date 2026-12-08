@@ -75,16 +75,13 @@ function buildInflightReplayKey_ACU(
   const template = resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
   return [
     'chat-ref',
-    // chat 数组对象身份（WeakMap 令牌）。同一数组内容原地变化时令牌仍相同，
-    // 若调用方在两次调用间原地 mutate chat（fill run 每批提交），in-flight
-    // 窗口内令牌相同而内容不同——由调用方保证 fill 提交不在并发 replay 窗口
-    // 内发生（commit lock 内串行），否则此处只合并同一时刻的请求，语义安全。
     chatIdentityToken_ACU(chat),
     // 宿主可能复用聊天数组。首尾消息对象的身份也进入键，隔开切换前后的请求。
     'head', chat.length > 0 && chat[0] && typeof chat[0] === 'object' ? chatIdentityToken_ACU(chat[0]) : 'none',
     'tail', chat.length > 0 && chat[chat.length - 1] && typeof chat[chat.length - 1] === 'object' ? chatIdentityToken_ACU(chat[chat.length - 1]) : 'none',
     'len', chat.length,
     'iso', isolationKey,
+    'revision', computeReplayHeadRevisionDigest_ACU(chat, isolationKey),
     'max', options.maxMessageIndex ?? 'latest',
     'struct', template ? getTableDataFingerprint_ACU(template) : '',
     buildReplayOptionsFingerprint_ACU(options),
@@ -3687,11 +3684,12 @@ function notifyCompatFixationAbandoned_ACU(isolationKey: string, reason: string,
   } catch (_) {}
 }
 
-/** 后台固化的 in-flight 去重（isolationKey 维度）。固化失败只告警，不影响已返回的数据。 */
+/** 同一聊天及隔离标签的后台固化合并为一次。 */
 const pendingCompatTransitionFixations_ACU = new Map<string, Promise<void>>();
 
 function scheduleCompatTransitionFixation_ACU(chat: any[], isolationKey: string): void {
-  if (pendingCompatTransitionFixations_ACU.has(isolationKey)) return;
+  const key = JSON.stringify([currentChatFileIdentifier_ACU, chatIdentityToken_ACU(chat), isolationKey]);
+  if (pendingCompatTransitionFixations_ACU.has(key)) return;
   const task = (async () => {
     try {
       await createCompatTransitionCheckpointFromTolerantReplay_ACU(chat, isolationKey);
@@ -3701,10 +3699,10 @@ function scheduleCompatTransitionFixation_ACU(chat: any[], isolationKey: string)
         + `${error instanceof Error ? error.message : String(error)}`,
       );
     } finally {
-      pendingCompatTransitionFixations_ACU.delete(isolationKey);
+      pendingCompatTransitionFixations_ACU.delete(key);
     }
   })();
-  pendingCompatTransitionFixations_ACU.set(isolationKey, task);
+  pendingCompatTransitionFixations_ACU.set(key, task);
 }
 
 /** 测试辅助：等待所有后台固化任务完成（生产代码不调用）。 */

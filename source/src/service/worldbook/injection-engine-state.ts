@@ -54,7 +54,7 @@ import {
 } from '../../shared/constants';
 
 import {
-  purgeSheetKeysFromMessage_ACU
+  purgeSheetKeysFromMessage_ACU, collectSqlTableNamesByTagForPurge_ACU
 } from '../../data/repositories/chat-message-data-repo';
 import {
   runTableWriteTransaction_ACU
@@ -296,11 +296,12 @@ import {
           // ignore
       }
 
+      const knownNamesByTag = collectSqlTableNamesByTagForPurge_ACU(chat, keys);
       for (const msg of chat) {
           if (!msg || msg.is_user) continue;
 
           // 委托给 data 层的 repository 处理单条消息的字段删除
-          const msgChanged = purgeSheetKeysFromMessage_ACU(msg, keys);
+          const msgChanged = purgeSheetKeysFromMessage_ACU(msg, keys, knownNamesByTag);
 
           if (msgChanged) {
               changedAny = true;

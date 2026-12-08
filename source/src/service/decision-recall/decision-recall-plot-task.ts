@@ -49,7 +49,7 @@ export type DecisionRecallPlotTaskOutcome_ACU =
   | { kind: 'aborted' }
   | { kind: 'done'; rawResponse: string; result: DecisionRecallRunResult_ACU };
 
-/** 跑一次决策召回并产出任务回复；纪要表为空或读不到时产出空的 recall 块（不算任务失败，也不注入）。 */
+/** 跑一次决策召回并产出任务回复；纪要表为空或读不到时任务照常完成。 */
 export async function runDecisionRecallForPlotTask_ACU(
   task: Record<string, any>,
   options: { userInput: string; signal?: AbortSignal | null },
@@ -63,8 +63,9 @@ export async function runDecisionRecallForPlotTask_ACU(
   return { kind: 'done', rawResponse: buildDecisionRecallPlotTaskResponse_ACU(task, codes), result };
 }
 
-/** 任务回复：沿用任务自己的标签写法；没有编码时是空的 recall 块（不注入）。 */
+/** 沿用任务的标签名称和允许空标签设置。 */
 export function buildDecisionRecallPlotTaskResponse_ACU(task: Record<string, any>, codes: readonly string[]): string {
+  if (codes.length === 0 && task.allowEmptyTags !== true) return '';
   const tagName = splitTags_ACU(task.extractTags)[0] || DECISION_RECALL_PLOT_TASK_TAG_ACU;
   return buildDecisionRecallTagBlock_ACU(codes, tagName);
 }

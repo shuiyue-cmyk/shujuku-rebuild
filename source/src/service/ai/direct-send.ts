@@ -91,6 +91,10 @@ export function usesGoogleGeminiApiKey_ACU(url: unknown, format: unknown): boole
   try { return new URL(String(url)).hostname === 'generativelanguage.googleapis.com'; } catch { return false; }
 }
 
+export function usesAnthropicApiKey_ACU(url: unknown): boolean {
+  try { return new URL(String(url)).hostname === 'api.anthropic.com'; } catch { return false; }
+}
+
 function parseIncludeBody_ACU(raw: unknown): AnyRecord_ACU {
   const text = typeof raw === 'string' ? raw : '';
   if (!text.trim()) return {};
@@ -657,7 +661,17 @@ export async function sendChatCompletionBody_ACU(body: unknown, signal?: AbortSi
     updateApiCallLog_ACU(logId, { httpStatus: response.status });
     return response;
   }
-  const raw = await response.text();
+  let raw: string;
+  try {
+    raw = await response.text();
+  } catch (error) {
+    const aborted = signal?.aborted || (error instanceof Error && error.name === 'AbortError');
+    finishApiCallLog_ACU(logId, {
+      status: aborted ? 'aborted' : 'error', httpStatus: response.status,
+      error: aborted ? '请求已取消' : '读取直连响应失败',
+    });
+    throw error;
+  }
   let data: unknown;
   try {
     data = JSON.parse(raw);

@@ -415,19 +415,10 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
     if (!vault_ACU || vault_ACU.chatKey !== chatKey || !Array.isArray(chat) || chat.length === 0) {
         return { recovered: false, graftedCount: 0 };
     }
-
-    const presentMessages = new Set<any>(chat);
-    const lostItems: GraftPlanItem_ACU[] = [];
-    for (const [isolationKey, entries] of vault_ACU.entriesByIsolationKey) {
-        entries.forEach((entry, vaultIndex) => {
-            if (presentMessages.has(entry.messageRef)) return;
-            if (!entryHasArtifacts_ACU(entry)) return;
-            lostItems.push({ entry, isolationKey, vaultIndex });
-        });
-    }
-    const presentMessagesForVault = presentMessages;
-    const hasLostMaterial = (vault_ACU.materialEntries || []).some(entry => !presentMessagesForVault.has(entry.messageRef) && !!entry.continuation);
-    if (lostItems.length === 0 && !hasLostMaterial) return { recovered: false, graftedCount: 0 };
+    const presentAtCheck = new Set(chat);
+    const mightNeedRecovery = vault_ACU.materialEntries.some(entry => !presentAtCheck.has(entry.messageRef) && !!entry.continuation)
+        || [...vault_ACU.entriesByIsolationKey.values()].some(entries => entries.some(entry => !presentAtCheck.has(entry.messageRef) && entryHasArtifacts_ACU(entry)));
+    if (!mightNeedRecovery) return { recovered: false, graftedCount: 0 };
 
     return runTableWriteTransaction_ACU({
         source: 'system_cleanup',
@@ -441,6 +432,20 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
         if (getChatArray_ACU() !== chat || String(currentChatFileIdentifier_ACU || '') !== chatKey) {
             return { recovered: false, graftedCount: 0 };
         }
+        const vault = vault_ACU;
+        if (!vault || vault.chatKey !== chatKey || chat.length === 0) return { recovered: false, graftedCount: 0 };
+        const presentMessages = new Set<any>(chat);
+        const lostItems: GraftPlanItem_ACU[] = [];
+        for (const [isolationKey, entries] of vault.entriesByIsolationKey) {
+            entries.forEach((entry, vaultIndex) => {
+                if (presentMessages.has(entry.messageRef)) return;
+                if (!entryHasArtifacts_ACU(entry)) return;
+                lostItems.push({ entry, isolationKey, vaultIndex });
+            });
+        }
+        const hasLostMaterial = (vault.materialEntries || []).some(entry => !presentMessages.has(entry.messageRef) && !!entry.continuation);
+        if (lostItems.length === 0 && !hasLostMaterial) return { recovered: false, graftedCount: 0 };
+
         // 只快照将被改写的消息的 IsolatedData 字段，失败时整体还原。
         const snapshots = new Map<any, string | undefined>();
         const snapshotTarget = (message: any): void => {
@@ -466,8 +471,8 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             // 目标已有判定跳过——幸存者/更新者优先的语义由同一条规则统一表达。
             for (const item of [...lostItems].reverse()) {
                 const { entry, isolationKey, vaultIndex } = item;
-                const entries = vault_ACU!.entriesByIsolationKey.get(isolationKey)!;
-                const target = findGraftTargetMessage_ACU(chat, presentMessages, entries, vaultIndex, isolationKey, vault_ACU!.knownMessages);
+                const entries = vault.entriesByIsolationKey.get(isolationKey)!;
+                const target = findGraftTargetMessage_ACU(chat, presentMessages, entries, vaultIndex, isolationKey, vault.knownMessages);
                 if (!target) {
                     if (entry.spv79TransitionCheckpoint || entry.compatTransitionCheckpoint) {
                         throw new Error(`[删楼守卫] isolationKey=[${isolationKey || '无标签'}] 的丢失过渡根无处重建，拒绝保存。`);
@@ -476,7 +481,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                     continue;
                 }
                 graftTargetByLostMessage.set(entry.messageRef, target.message);
-                const positions = vault_ACU!.originalMessagePositions;
+                const positions = vault.originalMessagePositions;
                 const isBackwardGraft = (positions.get(target.message) ?? Infinity) < (positions.get(entry.messageRef) ?? Infinity);
                 const existingTag = readIsolatedTagData_ACU(target.message, isolationKey);
                 const existingFrame = isV2TagData_ACU(existingTag) ? existingTag.storageFrame : null;
@@ -580,8 +585,8 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
             // 后者是正常 no-op。此前这条分支完全静默，而调用方 chat-mutation-scheduler 丢弃返回值
             // ⇒ 真丢数据时用户与日志都看不到。
             let skippedNoTargetCount = 0;
-            for (let lostIndex = vault_ACU!.materialEntries.length - 1; lostIndex >= 0; lostIndex -= 1) {
-                const material = vault_ACU!.materialEntries[lostIndex];
+            for (let lostIndex = vault.materialEntries.length - 1; lostIndex >= 0; lostIndex -= 1) {
+                const material = vault.materialEntries[lostIndex];
                 if (presentMessagesForMaterial.has(material.messageRef)) continue;
                 if (!material.continuation) continue;
                 const preferred = graftTargetByLostMessage.get(material.messageRef);
@@ -589,8 +594,8 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 // 兜底只排除用户楼，可能给出工具楼/隐藏楼，直接复用会白嫁接一次并把资料留在会消失的楼上。
                 let targetMessage = preferred && isAiFloor_ACU(preferred) ? preferred : undefined;
                 if (!targetMessage) {
-                    for (let index = lostIndex + 1; index < vault_ACU!.materialEntries.length; index += 1) {
-                        const candidate = vault_ACU!.materialEntries[index];
+                    for (let index = lostIndex + 1; index < vault.materialEntries.length; index += 1) {
+                        const candidate = vault.materialEntries[index];
                         if (presentMessagesForMaterial.has(candidate.messageRef) && isAiFloor_ACU(candidate.messageRef)) {
                             targetMessage = candidate.messageRef;
                             break;
@@ -599,7 +604,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
                 }
                 if (!targetMessage) {
                     for (let index = chat.length - 1; index >= 0; index -= 1) {
-                        if (isAiFloor_ACU(chat[index]) && vault_ACU!.knownMessages.has(chat[index])) {
+                        if (isAiFloor_ACU(chat[index]) && vault.knownMessages.has(chat[index])) {
                             targetMessage = chat[index];
                             break;
                         }

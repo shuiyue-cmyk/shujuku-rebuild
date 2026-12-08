@@ -6,6 +6,7 @@ import { createApp, defineComponent, h } from 'vue';
 
 import { useChatChangedListener, useChatMutationTick, watchChatChanged_ACU } from '../../../src/presentation-v2/composables/useChatChangedListener';
 import { _set_SillyTavern_API_ACU } from '../../../src/shared/host-api';
+import { notifyChatRebuildSettled_ACU } from '../../../src/presentation/bootstrap/chat-rebuild-events';
 
 function createEventSource() {
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
@@ -67,9 +68,13 @@ describe('useChatChangedListener · 楼层变动计数', () => {
     const app2 = createApp(host);
     app2.mount(el);
     eventSource.emit('chat_changed', 'chat-a');
-    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(cb).toHaveBeenCalledTimes(0);
+    notifyChatRebuildSettled_ACU();
+    await vi.advanceTimersByTimeAsync(0);
     eventSource.emit('chat_changed', 'chat-a');
-    await vi.advanceTimersByTimeAsync(1500);
+    notifyChatRebuildSettled_ACU();
+    await vi.advanceTimersByTimeAsync(0);
     expect(cb).toHaveBeenCalledTimes(1);
     app2.unmount();
     app.unmount();

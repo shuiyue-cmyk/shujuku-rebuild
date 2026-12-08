@@ -385,8 +385,12 @@ export function showToastr_ACU(type: string, message: string, titleOrOptions: an
   try {
     const key = `${type}|${title}|${String(message).replace(/<[^>]*>/g, '').slice(0, 120)}`;
     const now = Date.now();
-    const last = _acuToastDedup_ACU.get(key) || 0;
-    if (now - last < 1200) return null;
+    for (const [oldKey, timestamp] of _acuToastDedup_ACU) {
+      if (now - timestamp < 1200 && _acuToastDedup_ACU.size < 256) break;
+      _acuToastDedup_ACU.delete(oldKey);
+    }
+    const last = _acuToastDedup_ACU.get(key);
+    if (last !== undefined && now - last < 1200) return null;
     _acuToastDedup_ACU.set(key, now);
   } catch (e) {}
   // 富文本修复：标准 toastr 尊重 escapeHtml:false，但部分宿主/美化脚本会替换 toastr

@@ -143,8 +143,10 @@ function openDb_ACU(): Promise<IDBDatabase> {
             }
         };
         request.onsuccess = () => {
-            if (!settle()) return;
-            resolve(request.result);
+            const db = request.result;
+            if (!settle()) { db.close(); return; }
+            db.onversionchange = () => db.close();
+            resolve(db);
         };
         request.onerror = () => {
             if (!settle()) return;
@@ -249,6 +251,7 @@ export async function trimSummaryVectorHotCacheToBudget_ACU(
         request.onerror = () => reject(request.error || new Error('统计交火向量热缓存体积失败'));
         tx.oncomplete = () => { db.close(); resolve(bytes); };
         tx.onerror = () => { db.close(); reject(tx.error || new Error('统计交火向量热缓存体积事务失败')); };
+        tx.onabort = tx.onerror;
     });
     if (totalBytes <= maxBytes) return;
     let bytesToFree = totalBytes - maxBytes;
@@ -267,6 +270,7 @@ export async function trimSummaryVectorHotCacheToBudget_ACU(
         request.onerror = () => reject(request.error || new Error('交火向量热缓存 LRU 淘汰失败'));
         tx.oncomplete = () => { trimDb.close(); resolve(); };
         tx.onerror = () => { trimDb.close(); reject(tx.error || new Error('交火向量热缓存 LRU 淘汰事务失败')); };
+        tx.onabort = tx.onerror;
     });
 }
 
@@ -351,6 +355,7 @@ export async function putSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
                 });
                 tx.oncomplete = () => { db.close(); resolve(); };
                 tx.onerror = () => { db.close(); reject(tx.error || new Error('写入交火向量热缓存事务失败（单文件快照）')); };
+                tx.onabort = tx.onerror;
             });
             await maybeScheduleHotCacheTrim_ACU();
             return;
@@ -406,6 +411,7 @@ export async function putSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
                 db.close();
                 reject(tx.error || new Error('写入交火向量热缓存事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
         await maybeScheduleHotCacheTrim_ACU();
     } catch {
@@ -456,6 +462,7 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
                 request.onerror = () => reject(request.error || new Error('读取交火向量热缓存失败（单文件快照）'));
                 tx.oncomplete = () => { db.close(); resolve(loaded); };
                 tx.onerror = () => { db.close(); reject(tx.error || new Error('读取交火向量热缓存事务失败（单文件快照）')); };
+                tx.onabort = tx.onerror;
             });
             if (records.length === 0) return null;
             // 单文件快照分支没有 chunkRefs 可对照（内容寻址分支按 refs.length 校验），
@@ -500,6 +507,7 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
                 db.close();
                 reject(tx.error || new Error('读取交火向量热缓存事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
         if (records.length !== refs.length || records.some((record) => !record)) return null;
         return records
@@ -537,6 +545,7 @@ export async function deleteSummaryVectorHotCacheByIndex_ACU(indexId: string): P
                 db.close();
                 reject(tx.error || new Error('清理交火向量热缓存事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
         return true;
     } catch {
@@ -603,6 +612,7 @@ export async function deleteSummaryVectorHotCacheByScope_ACU(scope: VectorIndexH
                 db.close();
                 reject(tx.error || new Error('按作用域清理交火向量热缓存事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
         return true;
     } catch {
@@ -628,6 +638,7 @@ export async function clearSummaryVectorHotCache_ACU(): Promise<boolean> {
                 db.close();
                 reject(tx.error || new Error('清空交火向量热缓存事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
         return true;
     } catch {
@@ -666,6 +677,7 @@ export async function estimateSummaryVectorHotCache_ACU(indexId?: string): Promi
                 db.close();
                 reject(tx.error || new Error('估算交火向量热缓存事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
     } catch {
         return { bytes: 0, count: 0 };
@@ -696,15 +708,15 @@ function cloneFlushTask_ACU(task: SummaryVectorIndexFlushTaskRecord_ACU): Summar
         // 所有新写入仍在 upsert/invalidate 边界 canonicalize 为 default。
         isolationKey: normalizeKeyPart_ACU(task.isolationKey),
         sourceTableKey: normalizeKeyPart_ACU(task.sourceTableKey),
-        ...(Number.isFinite(Number(task.targetMessageIndex)) ? { targetMessageIndex: Number(task.targetMessageIndex) } : {}),
+        ...(task.targetMessageIndex != null && Number.isFinite(Number(task.targetMessageIndex)) ? { targetMessageIndex: Number(task.targetMessageIndex) } : {}),
         generation: Math.max(0, Number(task.generation) || 0),
         mode: normalizeFlushTaskMode_ACU(task.mode),
         status: normalizeFlushTaskStatus_ACU(task.status),
         requestedAt: Math.max(0, Number(task.requestedAt) || 0),
         debounceUntil: Math.max(0, Number(task.debounceUntil) || 0),
         attemptCount: Math.max(0, Number(task.attemptCount) || 0),
-        ...(Number.isFinite(Number(task.lastAttemptAt)) ? { lastAttemptAt: Number(task.lastAttemptAt) } : {}),
-        ...(Number.isFinite(Number(task.lastSuccessAt)) ? { lastSuccessAt: Number(task.lastSuccessAt) } : {}),
+        ...(task.lastAttemptAt != null && Number.isFinite(Number(task.lastAttemptAt)) ? { lastAttemptAt: Number(task.lastAttemptAt) } : {}),
+        ...(task.lastSuccessAt != null && Number.isFinite(Number(task.lastSuccessAt)) ? { lastSuccessAt: Number(task.lastSuccessAt) } : {}),
         ...(task.lastError ? { lastError: String(task.lastError) } : {}),
         updatedAt: Math.max(0, Number(task.updatedAt) || 0),
     };
@@ -739,7 +751,7 @@ export async function upsertSummaryVectorFlushTask_ACU(input: SummaryVectorIndex
                     chatKey,
                     isolationKey,
                     sourceTableKey,
-                    ...(Number.isFinite(Number(input.targetMessageIndex)) ? { targetMessageIndex: Number(input.targetMessageIndex) } : previous?.targetMessageIndex != null ? { targetMessageIndex: previous.targetMessageIndex } : {}),
+                    ...(input.targetMessageIndex != null && Number.isFinite(Number(input.targetMessageIndex)) ? { targetMessageIndex: Number(input.targetMessageIndex) } : previous?.targetMessageIndex != null ? { targetMessageIndex: previous.targetMessageIndex } : {}),
                     generation: Math.max(previous?.generation || 0, requestedGeneration),
                     mode: normalizeFlushTaskMode_ACU(input.mode),
                     status: nextStatus,
@@ -762,6 +774,7 @@ export async function upsertSummaryVectorFlushTask_ACU(input: SummaryVectorIndex
                 db.close();
                 reject(tx.error || new Error('写入交火向量 flush task 事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
     } catch {
         return null;
@@ -1045,6 +1058,7 @@ export async function listSummaryVectorFlushTasks_ACU(scope?: VectorIndexHotCach
                 db.close();
                 reject(tx.error || new Error('列出交火向量 flush task 事务失败'));
             };
+            tx.onabort = tx.onerror;
         });
     } catch {
         return [];

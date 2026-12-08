@@ -23,6 +23,16 @@ function rerankResponse(results: unknown[]): Response {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('V1-f Rerank 返回条数守卫', () => {
+    it('空索引按返回顺序识别，空分数按缺失处理', async () => {
+        const options = { endpoint: 'https://rerank.test/v1/rerank', model: 'rerank-m', query: '查询', documents: ['doc-a', 'doc-b'] };
+        const fetch = vi.fn(async () => rerankResponse([
+            { index: 0, relevance_score: 0.9 }, { documentIndex: null, rerank_score: 0 },
+        ]));
+        vi.stubGlobal('fetch', fetch);
+        expect(await createRerankScores_ACU(options)).toContainEqual({ index: 1, relevanceScore: 0 });
+        fetch.mockResolvedValueOnce(rerankResponse([{ index: 0, score: 0.9 }, { index: 1, rerank_score: null }]));
+        await expect(createRerankScores_ACU(options)).rejects.toThrow('Rerank 返回条数不完整');
+    });
     it('provider top_n 截断（2/3 条）→ 抛「Rerank 返回条数不完整」', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => rerankResponse([
             { index: 0, relevance_score: 0.9 },

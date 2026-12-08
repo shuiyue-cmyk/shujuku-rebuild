@@ -162,6 +162,7 @@ vi.mock('../../../src/service/table/table-service', () => ({
 }));
 
 vi.mock('../../../src/data/repositories/chat-message-data-repo', () => ({
+  collectSqlTableNamesByTagForPurge_ACU: () => new Map(),
   purgeSheetKeysFromMessage_ACU: mockPurgeSheetKeysFromMessage,
 }));
 
@@ -391,7 +392,7 @@ describe('purgeSheetKeysFromChatHistoryHard_ACU', () => {
     const result = await purgeSheetKeysFromChatHistoryHard_ACU(['sheet_0']);
     // 只处理 AI 消息
     expect(mockPurgeSheetKeysFromMessage).toHaveBeenCalledTimes(1);
-    expect(mockPurgeSheetKeysFromMessage).toHaveBeenCalledWith(aiMsg, ['sheet_0']);
+    expect(mockPurgeSheetKeysFromMessage).toHaveBeenCalledWith(aiMsg, ['sheet_0'], new Map());
   });
 
   it('无变更时不保存', async () => {

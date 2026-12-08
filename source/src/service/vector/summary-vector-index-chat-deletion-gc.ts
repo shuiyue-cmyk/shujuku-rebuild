@@ -21,6 +21,7 @@ import {
     deleteSummaryVectorHotCacheByScope_ACU,
     hasSummaryVectorLocalChatData_ACU,
 } from '../../data/storage/vector-index-hot-cache';
+import { deleteVectorIndexCacheByChat_ACU, hasVectorIndexCacheByChat_ACU } from '../../data/storage/vector-index-temp-cache';
 import {
     loadVectorIndexRegistry_ACU,
     resolveVectorIndexRegistryFileScope_ACU,
@@ -91,9 +92,12 @@ async function cleanupScopesEverywhere_ACU(
         if ((await clearSummaryVectorFlushTasksByScope_ACU(scope)) !== true) {
             logWarn_ACU(`[交火向量索引] 删除聊天后 flush 任务清理失败：chatKey=${chatKey}，残留将在后续读取时自愈。`);
         }
+        if ((await deleteVectorIndexCacheByChat_ACU(chatKey)) !== true) {
+            logWarn_ACU(`[交火向量索引] 删除聊天后临时缓存清理失败：chatKey=${chatKey}。`);
+        }
     }
     if (scopes.length === 0) return 0;
-    const gcResult = await cleanupUnreachableSummaryVectorIndexFiles_ACU({ scopeHints: scopes });
+    const gcResult = await cleanupUnreachableSummaryVectorIndexFiles_ACU({ scopeHints: scopes, confirmedDeletedChatKeys: chatKeys });
     return Array.isArray(gcResult?.deletedPaths) ? gcResult.deletedPaths.length : 0;
 }
 
@@ -114,7 +118,7 @@ export async function cleanupSummaryVectorIndexForDeletedChat_ACU(
         return { performed: false, reason: 'target_is_current_chat', scopeCount: 0, deletedFileCount: 0 };
     }
     const { scopes, retryAfterGrace } = await collectRegistryScopesByChatKeys_ACU(candidate => candidate === chatKey);
-    if (!scopes.length && !await hasSummaryVectorLocalChatData_ACU(chatKey)) {
+    if (!scopes.length && !await hasSummaryVectorLocalChatData_ACU(chatKey) && !await hasVectorIndexCacheByChat_ACU(chatKey)) {
         return { performed: false, reason: 'no_local_data', scopeCount: 0, deletedFileCount: 0 };
     }
     const aliveChatNames = await listAllHostChatNames_ACU();

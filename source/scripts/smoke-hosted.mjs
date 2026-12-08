@@ -118,11 +118,14 @@ await new Promise((r) => setTimeout(r, 3000));
 log('step6b: CHAT_CHANGED processed (SQLite 初始化路径无报错)');
 
 // 触发 V2 UI 挂载
+const countPanelStyles = () => window.document.head.querySelectorAll('style[data-acu-v2-sfc]').length;
+const panelStylesBeforeOpen = countPanelStyles();
 const menuItem = window.document.querySelector('#acu-v2-menu-item');
 if (menuItem) {
   try { menuItem.click(); } catch (e) { recordError('menu click', e); }
   await new Promise((r) => setTimeout(r, 2500));
 }
+const panelStylesAfterOpen = countPanelStyles();
 
 function makeSavedChat(value, serialize) {
   const data = {
@@ -206,6 +209,8 @@ const report = {
   eventListeners: Object.keys(listeners).sort(),
   acuAppV2Mounted: !!window.document.querySelector('#acu-app-v2'),
   menuItemInjected: !!window.document.querySelector('#acu-v2-menu-item'),
+  panelStylesBeforeOpen,
+  panelStylesAfterOpen,
   savedChatSnapshotsMatch,
   completionSwitchesMatch,
   errorCount: errors.length,
@@ -216,6 +221,8 @@ log('step7: ' + JSON.stringify(report, null, 2));
 const ok = report.autoCardUpdaterAPI === 'object'
   && report.compatMethodsPresent.length === 11
   && report.acuAppV2Mounted
+  && report.panelStylesBeforeOpen === 0
+  && report.panelStylesAfterOpen === 1
   && report.savedChatSnapshotsMatch
   && report.completionSwitchesMatch
   && report.errorCount === 0;

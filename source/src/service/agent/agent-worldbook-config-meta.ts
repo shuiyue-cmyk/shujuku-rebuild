@@ -39,6 +39,7 @@ import {
 import { saveSettings_ACU } from '../settings/settings-service';
 import { runExclusiveAgentWorldbookOperation_ACU } from './agent-worldbook-operation-lock';
 import { getAgentWorldbookRuntimeRevision_ACU, setLoadedAgentWorldbookControl_ACU } from './agent-worldbook-runtime-state';
+import { getAgentWorldbookSnapshotRevision_ACU, setAgentWorldbookSnapshotStateIfRevision_ACU } from './agent-worldbook-snapshot-state';
 import { summarizeLorebookRuntimeError_ACU } from '../../shared/lorebook-read-error';
 
 export const AGENT_WORLDBOOK_CONFIG_COMMENT_ACU = 'TavernDB-ACU-AgentWorldbookConfig';
@@ -895,10 +896,11 @@ async function writeAgentWorldbookControlToWorldbookExclusive_ACU(
   controlPatch: Partial<AgentWorldbookControl_ACU>,
 ): Promise<AgentWorldbookControlWriteResult_ACU> {
   const revision = getAgentWorldbookRuntimeRevision_ACU();
+  const snapshotRevision = getAgentWorldbookSnapshotRevision_ACU();
   const result = await writeAgentWorldbookStateToWorldbook_ACU({ control: controlPatch });
   // 保存成功立即刷新开关，并作废保存前发起、尚未返回的读取（上游 1.3.6）。
-  if (result.updated) {
-    setLoadedAgentWorldbookControl_ACU(result.control, revision, true);
+  if (result.updated && setLoadedAgentWorldbookControl_ACU(result.control, revision, true)) {
+    setAgentWorldbookSnapshotStateIfRevision_ACU(snapshotRevision, result.snapshot);
   }
   return {
     updated: result.updated,

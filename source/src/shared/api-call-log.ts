@@ -344,7 +344,12 @@ function normalizeRequestMessages_ACU(messages: unknown): ApiCallMessageEntry_AC
     for (const tc of rawToolCalls) {
       const fn = (tc as any)?.function;
       if (!fn || typeof fn.name !== 'string') continue;
-      const args = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {});
+      let args: string;
+      try {
+        args = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {});
+      } catch {
+        args = '[无法序列化工具参数]';
+      }
       toolCalls.push({
         ...(typeof (tc as any)?.id === 'string' ? { id: (tc as any).id } : {}),
         name: fn.name,

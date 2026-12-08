@@ -107,11 +107,16 @@ export function createCallbackApi(ctx: ApiGroupContext): Record<string, Function
                 logDebug_ACU('A new table fill start callback has been registered.');
             }
         },
+        unregisterTableFillStartCallback: function(callback: Function) {
+            const index = ctx.tableFillStartCallbacks.indexOf(callback);
+            if (index >= 0) ctx.tableFillStartCallbacks.splice(index, 1);
+        },
         // 内部使用：通知"填表开始"
         _notifyTableFillStart: function() {
-            const callbackCount = ctx.tableFillStartCallbacks.length;
+            const callbacks = [...ctx.tableFillStartCallbacks];
+            const callbackCount = callbacks.length;
             logDebug_ACU(`Notifying ${callbackCount} callbacks about table fill start.`);
-            ctx.tableFillStartCallbacks.forEach((callback, callbackIndex) => {
+            callbacks.forEach((callback, callbackIndex) => {
                 try {
                     callback();
                 } catch (e) {

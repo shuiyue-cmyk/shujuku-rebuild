@@ -568,7 +568,7 @@ export async function rebuildSummaryVectorMirror_ACU(options: {
             // 与归档路径同口径：凭据/请求/协议契约三类错误重试无意义，标 terminal 早停。
             const kind = isVectorEmbeddingError_ACU(embeddingError) ? String((embeddingError as any).kind || '') : '';
             const credential = kind === 'credential'
-                || Number((embeddingError as any).httpStatus) === 401 || Number((embeddingError as any).httpStatus) === 403;
+                || Number(embeddingError?.httpStatus) === 401 || Number(embeddingError?.httpStatus) === 403;
             const terminal = credential || kind === 'request' || kind === 'provider-contract';
             return emptyResult_ACU({
                 reason: credential ? 'embedding_unauthorized' : 'embedding_failed',

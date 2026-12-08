@@ -493,9 +493,10 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
     try {
         // credential cooldown 检查——同一凭据（endpoint+model+apiKey 指纹）近期
         // 401/403 后，其他 scope 的 flush 也不再发起 embedding 请求，避免重复扣费。
+        let cooldownFingerprint = '';
         try {
             const cooldownConfig = getEffectiveSummaryVectorIndexConfig_ACU();
-            const cooldownFingerprint = hashUserInput_ACU([
+            cooldownFingerprint = hashUserInput_ACU([
                 String(cooldownConfig.embeddingEndpoint || '').trim(),
                 String(cooldownConfig.embeddingModel || '').trim(),
                 String(cooldownConfig.embeddingApiKey || '').trim(),
@@ -550,7 +551,8 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
                     };
                 }
                 const rebuildError = rebuilt.errors.join('; ') || rebuilt.reason || 'automatic_rebuild_failed';
-                const isTerminalFailure = isAutomaticRebuildTerminalFailure_ACU(rebuilt.reason);
+                if (rebuilt.reason === 'embedding_unauthorized') recordCredentialCooldown_ACU(cooldownFingerprint, rebuildError);
+                const isTerminalFailure = rebuilt.retryability === 'terminal' || isAutomaticRebuildTerminalFailure_ACU(rebuilt.reason);
                 await markFlushTaskFailure_ACU(task, rebuildError, isTerminalFailure, { scheduleRetry: true });
                 logWarn_ACU(`[交火向量索引] flush 自动重建失败：scope=${task.scopeKey}, reason=${rebuilt.reason || ''}`, rebuildError);
                 return { success: false, reason: rebuilt.reason, result, error: rebuildError };
@@ -613,7 +615,11 @@ export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Prom
         return { success: false, reason: 'flush_exception', error: message };
     } finally {
         summaryVectorFlushRunning_ACU.delete(task.scopeKey);
-        await resumeQueuedFlushTaskAfterRunner_ACU(task.scopeKey, expectedGeneration);
+        try {
+            await resumeQueuedFlushTaskAfterRunner_ACU(task.scopeKey, expectedGeneration);
+        } catch (error) {
+            logWarn_ACU('[交火向量索引] 继续处理排队任务失败:', error);
+        }
     }
 }
 

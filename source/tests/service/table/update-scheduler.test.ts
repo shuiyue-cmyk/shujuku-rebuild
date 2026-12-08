@@ -573,7 +573,7 @@ describe('executeAutoUpdatePlan_ACU', () => {
     expect(mockGrouped).toHaveBeenCalledWith([
       expect.objectContaining({ key: 'group_a', groupId: 0, indices: [1], batchSize: 2, sheetKeys: ['sheet_0'], requestOptions: null }),
       expect.objectContaining({ key: 'group_b', groupId: 1, indices: [2], batchSize: 2, sheetKeys: ['sheet_1'], requestOptions: null }),
-    ], 'auto_independent', {});
+    ], 'auto_independent', { stopSeqAtStart: expect.any(Number) });
     expect(mockProcess).not.toHaveBeenCalled();
   });
 

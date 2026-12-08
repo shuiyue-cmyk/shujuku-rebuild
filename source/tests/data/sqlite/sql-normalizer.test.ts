@@ -134,6 +134,20 @@ describe('normalizeConstrainedValue', () => {
 // ═══════════════════════════════════════════════════════════════
 
 describe('normalizeStatementValues', () => {
+  it('保留标识符与注释中的全角标点', () => {
+    expect(normalizeSqlStructure(`UPDATE "全角，列" /* 注释，保留 */ SET code_index＝'乱；序'`))
+      .toBe(`UPDATE "全角，列" /* 注释，保留 */ SET code_index='乱；序'`);
+  });
+
+  it('只在 SET 表达式外识别 WHERE，并保留无条件更新的尾部分号', () => {
+    const sql = "UPDATE chronicle SET summary = 'keep WHERE here', code_index = 'am0003';";
+    expect(normalizeStatementValues(sql)).toBe(sql.replace('am0003', 'AM0003'));
+  });
+
+  it('支持带引号的表列名和含逗号的函数参数', () => {
+    const sql = `INSERT INTO "a table" (summary, "code_index") VALUES (COALESCE('x', 'y'), 'am0003');`;
+    expect(normalizeStatementValues(sql)).toBe(sql.replace('am0003', 'AM0003'));
+  });
   // --- INSERT 语句 ---
 
   it('应规范化 INSERT 语句中 code_index 的值', () => {

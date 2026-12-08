@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runExclusiveAgentWorldbookOperation_ACU } from '../../../src/service/agent/agent-worldbook-operation-lock';
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
@@ -12,6 +12,28 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
 }
 
 describe('runExclusiveAgentWorldbookOperation_ACU', () => {
+  it('排队超时不释放前序写入锁，超时任务也不会迟到执行', async () => {
+    vi.useFakeTimers();
+    const gate = deferred<void>();
+    const writing = runExclusiveAgentWorldbookOperation_ACU(() => gate.promise);
+    const expired = vi.fn(async () => 'expired');
+    try {
+      const timedOut = expect(runExclusiveAgentWorldbookOperation_ACU(expired)).rejects.toThrow('请稍后重试');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await timedOut;
+      const retry = vi.fn(async () => 'ok');
+      const waitingRetry = runExclusiveAgentWorldbookOperation_ACU(retry);
+      expect(retry).not.toHaveBeenCalled();
+      gate.resolve();
+      await writing;
+      await expect(waitingRetry).resolves.toBe('ok');
+      expect(expired).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve();
+      await writing;
+      vi.useRealTimers();
+    }
+  });
   it('后提交的操作等待前序操作完成后才开始执行', async () => {
     const events: string[] = [];
     const firstGate = deferred<void>();

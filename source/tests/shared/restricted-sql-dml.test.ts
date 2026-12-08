@@ -41,6 +41,11 @@ describe('受限 SQL DML', () => {
 });
 
 describe('受限 SQL DML 容忍管线（移植上游 5f8afe3a）', () => {
+  it('块注释中的分号和引号不切断其后的合法语句', () => {
+    const result = parseRestrictedSqlDmlTolerant_ACU("/* Ignore '; WHERE */ INSERT INTO hooks (id) VALUES ('a');");
+    expect(result.statements).toEqual([{ kind: 'insert', table: 'hooks', values: { id: 'a' } }]);
+    expect(result.rejected).toEqual([]);
+  });
   it('合法语句保留并记录原始位置，坏语句隔离（statementIndexes 与 statements 一一对应）', () => {
     const result = parseRestrictedSqlDmlTolerant_ACU(
       "INSERT INTO hooks (id) VALUES ('a'); DROP TABLE hooks; INSERT INTO hooks (id) VALUES ('b');",

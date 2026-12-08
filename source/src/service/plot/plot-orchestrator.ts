@@ -122,12 +122,15 @@ export interface Strategy2Result {
  * 职责：准备上下文 → 调用规划 → 判断结果 → 返回结果
  * 不负责：写回 params.prompt、更新消息、清空输入框、停止生成、删除消息（这些由 presentation 层做）
  */
+let afterCommandsPlanningActive_ACU = false;
+
 export async function orchestrateAfterCommandsStrategy1_ACU(
     lastMessage: any,
     lastMessageIndex: number,
     runPlanning: PlanningFn,
     runtimeOptions: Record<string, any> = {}
 ): Promise<Strategy1Result> {
+    if (afterCommandsPlanningActive_ACU) return { action: 'skipped' };
     // 1. 准备策略1上下文
     const context = prepareStrategy1Context_ACU(lastMessage);
     if (!context) {
@@ -135,8 +138,10 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
     }
 
     const { messageToProcess, originalInputHash } = context;
+    let processed = false;
 
     // 2. 调用规划
+    afterCommandsPlanningActive_ACU = true;
     _set_isProcessing_Plot_ACU(true);
     try {
         const finalMessage = await runPlanning(messageToProcess, {
@@ -146,8 +151,6 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
             existingPlotTarget: lastMessage,
         });
         if (runtimeOptions.isCurrent?.() === false && !(typeof finalMessage === 'object' && finalMessage?.aborted)) {
-            clearPlotMessageProcessed_ACU(lastMessage);
-            clearPlotPendingHash_ACU(lastMessage);
             return { action: 'skipped' };
         }
 
@@ -162,6 +165,7 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
         // 3. 处理跳过：S1 已匹配直接返回，不再进 S2（S2 框多为空或同文，重跑一次规划是浪费；
         // 旧 null→no_match→S2 属于失败误兜底，失败转 skipped 后不再触发）。
         if (finalMessage && (finalMessage as any).skipped) {
+            processed = true;
             logDebug_ACU('[剧情推进] Planning skipped in Strategy 1 (duplicate).');
             return { action: 'skipped' };
         }
@@ -180,6 +184,7 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
 
         // 5. 规划成功
         if (finalMessage && typeof finalMessage === 'string') {
+            processed = true;
             return {
                 action: 'planned',
                 finalMessage,
@@ -192,10 +197,13 @@ export async function orchestrateAfterCommandsStrategy1_ACU(
         return { action: 'no_match' };
     } catch (error) {
         logError_ACU('[剧情推进] Error processing last chat message:', error);
-        clearPlotMessageProcessed_ACU(lastMessage);
-        clearPlotPendingHash_ACU(lastMessage);
         return { action: 'no_match' };
     } finally {
+        if (!processed) {
+            clearPlotMessageProcessed_ACU(lastMessage);
+            clearPlotPendingHash_ACU(lastMessage);
+        }
+        afterCommandsPlanningActive_ACU = false;
         _set_isProcessing_Plot_ACU(false);
     }
 }
@@ -215,12 +223,13 @@ export async function orchestrateAfterCommandsStrategy2_ACU(
     runPlanning: PlanningFn,
     runtimeOptions: Record<string, any> = {}
 ): Promise<Strategy2Result> {
-    if (!textInBox || !String(textInBox).trim()) {
+    if (afterCommandsPlanningActive_ACU || !textInBox || !String(textInBox).trim()) {
         return { action: 'skip' };
     }
 
     const originalInputText = String(textInBox);
 
+    afterCommandsPlanningActive_ACU = true;
     _set_isProcessing_Plot_ACU(true);
     try {
         const finalMessage = await runPlanning(originalInputText, {
@@ -259,6 +268,7 @@ export async function orchestrateAfterCommandsStrategy2_ACU(
         logError_ACU('[剧情推进] Error processing textarea input (Strategy 2):', error);
         return { action: 'skip' };
     } finally {
+        afterCommandsPlanningActive_ACU = false;
         _set_isProcessing_Plot_ACU(false);
         // 消费掉本次发送意图，避免同一次生成链路重复触发
         // 注意：generationGate 的重置由 presentation 层负责（因为它涉及 UI 状态）

@@ -1228,11 +1228,11 @@ export async function replaceChatMessage_ACU(
         }
         extra._acu_last_optimized_at = Date.now();
         extra._acu_last_optimized_message_id = chat[messageIndex].message_id;
-        setLastOptimizationBase_ACU({
+        const optimizationBase = {
             messageIndex,
             messageId: chat[messageIndex].message_id,
             baseContent: extra._acu_original_content || options.originalContent || oldContent || ''
-        });
+        };
 
         // 使用酒馆的 setChatMessages API 来更新消息内容，确保渲染及时生效
         const success = await setChatMessages_ACU(
@@ -1271,6 +1271,9 @@ export async function replaceChatMessage_ACU(
             // 已知限制：降级路径数据已落盘 + 已发 MESSAGE_UPDATED，但气泡视图在切聊天前不刷新。
         }
 
+        if (resolveCurrentChatMessageIndex_ACU(fallbackTarget) >= 0) {
+            setLastOptimizationBase_ACU(optimizationBase);
+        }
         logDebug_ACU(`[正文优化] 消息 ${messageIndex} 已更新完成`);
         return true;
 

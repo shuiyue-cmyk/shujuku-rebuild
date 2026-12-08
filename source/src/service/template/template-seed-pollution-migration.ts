@@ -92,7 +92,12 @@ export interface SeedMigrationCommitResult_ACU {
   appliedActions?: SeedMigrationAction_ACU[];
 }
 
-const seedMigrationPlans_ACU = new Map<string, SeedMigrationPlan_ACU>();
+const seedMigrationPlansByFirstMessage_ACU = new WeakMap<object, Map<string, SeedMigrationPlan_ACU>>();
+
+function getSeedMigrationPlans_ACU(chat = getChatArray_ACU()): Map<string, SeedMigrationPlan_ACU> | undefined {
+  const first = chat?.[0];
+  return first && typeof first === 'object' ? seedMigrationPlansByFirstMessage_ACU.get(first) : undefined;
+}
 
 /**
  * F5 版本开关：默认开启（用户已拍板）。显式 `settings_ACU.seedMigrationEnabled === false`
@@ -315,7 +320,12 @@ export function prepareSeedMigration_ACU(
     chat,
     firstMessage: chat[0],
   };
-  seedMigrationPlans_ACU.set(plan.planId, plan);
+  if (!plan.firstMessage || typeof plan.firstMessage !== 'object') {
+    return { status: 'no_issue', isolationKey, message: '当前聊天没有可保存迁移的首楼。' };
+  }
+  const plans = getSeedMigrationPlans_ACU(chat) ?? new Map<string, SeedMigrationPlan_ACU>();
+  plans.set(plan.planId, plan);
+  seedMigrationPlansByFirstMessage_ACU.set(plan.firstMessage, plans);
   return { status: 'plan_ready', plan };
 }
 
@@ -331,7 +341,8 @@ export async function commitSeedMigration_ACU(
   if (!isSeedMigrationEnabled_ACU()) {
     return { status: 'commit_failed_rolled_back', planId, error: 'seed 迁移开关已关闭（诊断观察模式），拒绝提交。' };
   }
-  const plan = seedMigrationPlans_ACU.get(planId);
+  const plans = getSeedMigrationPlans_ACU();
+  const plan = plans?.get(planId);
   const failure = (error: string): SeedMigrationCommitResult_ACU => ({ status: 'commit_failed_rolled_back', planId, error });
   if (!plan) return failure('迁移计划不存在或已失效，请重新准备。');
   if (plan.committed) return failure('该迁移计划已提交；如需撤销请回滚。');
@@ -339,7 +350,7 @@ export async function commitSeedMigration_ACU(
     return failure('迁移包含清理动作，必须显式确认（confirm: true）后才能执行。');
   }
   if (!currentScopeMatches_ACU(plan)) {
-    seedMigrationPlans_ACU.delete(planId);
+    plans?.delete(planId);
     return failure('迁移计划作用域已变化，请重新准备。');
   }
 
@@ -356,7 +367,7 @@ export async function commitSeedMigration_ACU(
     try {
       return await ctx.runCommit(async () => {
         if (!currentScopeMatches_ACU(plan)) {
-          seedMigrationPlans_ACU.delete(planId);
+          plans?.delete(planId);
           return failure('迁移计划作用域已变化，请重新准备。');
         }
 
@@ -364,7 +375,7 @@ export async function commitSeedMigration_ACU(
         const baseGuide = plan.backup.guideContainer;
         const guideData = (baseGuide?.tags?.[plan.isolationKey]?.data) ?? null;
         if (!guideData || typeof guideData !== 'object') {
-          seedMigrationPlans_ACU.delete(planId);
+          plans?.delete(planId);
           return failure('备份 guide 数据缺失，无法执行迁移。');
         }
         const nextGuide = clone_ACU(guideData);
@@ -442,15 +453,16 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
   if (!isSeedMigrationEnabled_ACU()) {
     return { status: 'commit_failed_rolled_back', planId, error: 'seed 迁移开关已关闭（诊断观察模式），拒绝回滚。' };
   }
-  const plan = seedMigrationPlans_ACU.get(planId);
+  const plans = getSeedMigrationPlans_ACU();
+  const plan = plans?.get(planId);
   if (!plan) return { status: 'commit_failed_rolled_back', planId, error: '迁移计划不存在或已失效。' };
   if (!currentScopeMatches_ACU(plan)) {
-    seedMigrationPlans_ACU.delete(planId);
+    plans?.delete(planId);
     return { status: 'commit_failed_rolled_back', planId, error: '迁移计划作用域已变化，无法回滚。' };
   }
 
   if (!plan.committed) {
-    seedMigrationPlans_ACU.delete(planId);
+    plans?.delete(planId);
     return { status: 'commit_failed_rolled_back', planId, error: '该迁移计划尚未提交，无需回滚，计划已作废。' };
   }
 
@@ -458,7 +470,7 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
     source: 'system', reason: 'rollback_seed_pollution_cleanup', chatKey: plan.chatKey, isolationKey: plan.isolationKey,
     writeSet: [{ kind: 'all' }], maintenanceMode: 'exclusive', guardChatSwitch: true,
   }, ctx => ctx.runCommit(async () => {
-    if (!currentScopeMatches_ACU(plan) || seedMigrationPlans_ACU.get(planId) !== plan) {
+    if (!currentScopeMatches_ACU(plan) || plans?.get(planId) !== plan) {
       return { status: 'commit_failed_rolled_back', planId, error: '迁移计划已变化，无法回滚。' };
     }
     const rollback = captureSeedMigrationRollback_ACU(plan);
@@ -466,7 +478,7 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
       setChatSheetGuideContainer_ACU(plan.chat, clone_ACU(plan.backup.guideContainer));
       setChatScopedConfigContainer_ACU(plan.chat, clone_ACU(plan.backup.scopedConfigContainer));
       await saveChatToHostStrict_ACU();
-      seedMigrationPlans_ACU.delete(planId);
+      plans?.delete(planId);
       return { status: 'committed', planId, error: 'rollback_applied' };
     } catch (error) {
       rollback();
@@ -487,5 +499,5 @@ export async function rollbackSeedMigration_ACU(planId: string): Promise<SeedMig
 
 /** 供测试与审计：查询当前是否持有指定计划 */
 export function hasSeedMigrationPlan_ACU(planId: string): boolean {
-  return seedMigrationPlans_ACU.has(planId);
+  return getSeedMigrationPlans_ACU()?.has(planId) ?? false;
 }

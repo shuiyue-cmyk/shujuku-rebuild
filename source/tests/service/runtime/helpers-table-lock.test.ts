@@ -203,7 +203,7 @@ describe('toggleRowLock_ACU', () => {
     toggleRowLock_ACU('sheet_0', 1, lockContent()); // 锁定
     toggleRowLock_ACU('sheet_0', 1, lockContent()); // 解锁
     const saved = mockSettings.tableUpdateLocks['test-chat::iso-key']?.sheet_0;
-    expect(saved.rowIds).not.toContain('r2');
+    expect(saved).toBeUndefined();
   });
   it('无内容上下文时为 no-op（不产生无法解析的锁）', () => {
     toggleRowLock_ACU('sheet_0', 1);
@@ -226,7 +226,7 @@ describe('toggleColLock_ACU', () => {
     toggleColLock_ACU('sheet_0', 2, lockContent());
     toggleColLock_ACU('sheet_0', 2, lockContent());
     const saved = mockSettings.tableUpdateLocks['test-chat::iso-key']?.sheet_0;
-    expect(saved.colNames).not.toContain('备注');
+    expect(saved).toBeUndefined();
   });
 });
 
@@ -241,7 +241,7 @@ describe('toggleCellLock_ACU', () => {
     toggleCellLock_ACU('sheet_0', 1, 2, lockContent());
     toggleCellLock_ACU('sheet_0', 1, 2, lockContent());
     const saved = mockSettings.tableUpdateLocks['test-chat::iso-key']?.sheet_0;
-    expect(saved.cells).toEqual([]);
+    expect(saved).toBeUndefined();
   });
 });
 
