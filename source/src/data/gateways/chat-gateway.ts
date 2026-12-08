@@ -481,11 +481,14 @@ function buildHostJsonRequestHeaders_ACU(): Record<string, string> {
  */
 export async function fetchCharacterChatNames_ACU(avatar: string): Promise<Set<string> | null> {
     const names = new Set<string>();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
     try {
         const response = await fetch('/api/characters/chats', {
             method: 'POST',
             headers: buildHostJsonRequestHeaders_ACU(),
             body: JSON.stringify({ avatar_url: avatar, simple: true }),
+            ...(controller ? { signal: controller.signal } : {}),
         });
         if (!response.ok) {
             logWarn_ACU(`[ChatGateway] 枚举角色聊天失败（HTTP ${response.status}）：${avatar}`);
@@ -519,6 +522,8 @@ export async function fetchCharacterChatNames_ACU(avatar: string): Promise<Set<s
     } catch (error: any) {
         logWarn_ACU(`[ChatGateway] 枚举角色聊天异常：${avatar}: ${error?.message || error}`);
         return null;
+    } finally {
+        if (timer !== null) clearTimeout(timer);
     }
     return names;
 }

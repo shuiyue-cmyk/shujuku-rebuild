@@ -207,7 +207,6 @@ export async function loadPersistedApiCallLogs_ACU(): Promise<ApiCallLogEntry_AC
 }
 
 export async function savePersistedApiCallLogs_ACU(entries: ApiCallLogEntry_ACU[]): Promise<void> {
-  const plain = entries.length ? JSON.parse(JSON.stringify(entries)) as ApiCallLogEntry_ACU[] : [];
   try {
     const db = await openApiCallLogDb_ACU();
     if (db) {
@@ -215,10 +214,10 @@ export async function savePersistedApiCallLogs_ACU(entries: ApiCallLogEntry_ACU[
       const done = idbTxComplete_ACU(tx);
       done.catch(() => {});
       const store = tx.objectStore(API_CALL_LOG_IDB_STORE_ACU);
-      if (plain.length === 0) {
+      if (entries.length === 0) {
         await idbRequestToPromise_ACU(store.delete(API_CALL_LOG_IDB_KEY_ACU));
       } else {
-        await idbRequestToPromise_ACU(store.put(plain, API_CALL_LOG_IDB_KEY_ACU));
+        await idbRequestToPromise_ACU(store.put(entries, API_CALL_LOG_IDB_KEY_ACU));
       }
       await done;
       // 主存储写成功后清理回退键，避免旧快照残留
@@ -226,7 +225,7 @@ export async function savePersistedApiCallLogs_ACU(entries: ApiCallLogEntry_ACU[
       return;
     }
   } catch { /* IndexedDB 失败时回退 localStorage */ }
-  saveFallbackEntries_ACU(plain);
+  saveFallbackEntries_ACU(entries);
 }
 
 export async function clearPersistedApiCallLogs_ACU(): Promise<void> {

@@ -1681,6 +1681,7 @@ function collectNonAllowlistedTagFields_ACU(tagData: Record<string, any>): strin
 }
 
 function isDeepEqualJson_ACU(left: unknown, right: unknown): boolean {
+    if (left === right) return true;
     try {
         return JSON.stringify(left) === JSON.stringify(right);
     } catch {
@@ -1776,9 +1777,16 @@ export function patchIsolatedTagMetadata_ACU(
         }
     }
 
-    // 4. 构造候选：从当前槽 clone 后仅 patch 白名单字段；无槽时构造最小槽。
-    const baseTagData: Record<string, any> = currentTagData ? cloneScopedConfigData_ACU(currentTagData) : {};
-    const candidateTagData: Record<string, any> = { ...baseTagData };
+    // 4. no-op 检测：仅比较被 patch 的批准字段（不序列化表投影），全部等价时不构造候选、不制造新容器。
+    if (currentTagData && effectivePatchKeys.every((key) => {
+        const raw = (patch as Record<string, any>)[key];
+        return isDeepEqualJson_ACU((currentTagData as Record<string, any>)[key], raw === null ? undefined : raw);
+    })) {
+        return { changed: false, tagData: currentTagData };
+    }
+
+    // 5. 构造候选：浅拷贝当前槽后仅 patch 白名单字段；无槽时构造最小槽。
+    const candidateTagData: Record<string, any> = currentTagData ? { ...currentTagData } : {};
     for (const key of effectivePatchKeys) {
         const value = (patch as Record<string, any>)[key];
         if (value === null) {
@@ -1788,7 +1796,7 @@ export function patchIsolatedTagMetadata_ACU(
         }
     }
 
-    // 5. 投影等价校验：非白名单字段（表投影 + 未知字段）必须与当前槽逐字段一致。
+    // 6. 投影等价校验：非白名单字段（表投影 + 未知字段）必须与当前槽逐字段一致。
     if (currentTagData) {
         if (!hasEquivalentTableProjection_ACU(currentTagData, candidateTagData)) {
             const error = new Error(
@@ -1811,19 +1819,11 @@ export function patchIsolatedTagMetadata_ACU(
         }
     }
 
-    // 6. no-op 检测：仅比较被 patch 的批准字段（不序列化表投影），
-    //    全部等价时不制造新容器、不赋值。
-    const patchedValuesEqual = effectivePatchKeys.every((key) => isDeepEqualJson_ACU(
-        currentTagData ? (currentTagData as Record<string, any>)[key] : undefined,
-        (candidateTagData as Record<string, any>)[key],
-    ));
-    if (currentTagData && patchedValuesEqual) return { changed: false, tagData: currentTagData };
-
     // 7. 一次赋值：替换整槽（新槽或更新槽）。
     //    必须构造新容器对象再整体赋值，禁止就地修改原容器：
     //    上层事务快照保存的是容器字段引用，就地改槽会让快照引用指向
     //    同一被污染对象，导致 strict save 失败时无法回滚对象容器
-    //    （字符串容器因替换成新对象不受影响）。浅拷贝容器 + 槽 clone，
+    //    （字符串容器因替换成新对象不受影响）。浅拷贝容器 + 槽浅拷贝，
     //    不序列化表投影，符合性能约束。
     const currentContainer = readIsolatedDataContainer_ACU(msg);
     const nextContainer = isObjectRecord_ACU(currentContainer)

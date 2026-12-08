@@ -11,6 +11,7 @@ const STORE_NAME_ACU = 'shards';
 const VECTOR_TEMP_CACHE_MAX_BYTES_ACU = 64 * 1024 * 1024;
 const VECTOR_TEMP_CACHE_TRIM_THROTTLE_MS_ACU = 60_000;
 let lastTempCacheTrimAt_ACU = 0;
+const TEMP_CACHE_TOUCH_INTERVAL_MS_ACU = 60_000;
 
 interface CachedShardRecord_ACU {
     key: string;
@@ -96,24 +97,39 @@ async function runStore_ACU<T>(runner: (store: IDBObjectStore) => IDBRequest<T>,
     }
 }
 
+/** 重读存活记录只补 lastAccessAt 与缺失的 chatKey（旧 v1 shard 靠它支持按聊天清理），不覆盖期间写入的新 payload。尽力而为。 */
+async function touchCachedShard_ACU(key: string, chatKey: string, now: number): Promise<void> {
+    try {
+        await runStore_ACU<unknown>((store) => {
+            const request = store.get(key);
+            request.onsuccess = () => {
+                const live = request.result as CachedShardRecord_ACU | undefined;
+                if (!live?.shard) return;
+                store.put({
+                    ...live,
+                    ...(chatKey && !live.chatKey ? { chatKey } : {}),
+                    lastAccessAt: Math.max(Number(live.lastAccessAt || 0), now),
+                });
+            };
+            return request;
+        });
+    } catch {
+        // 续期失败只影响淘汰顺序与按聊天清理覆盖面，不应让已命中的读取失败。
+    }
+}
+
 export async function getVectorIndexCachedShard_ACU(indexId: string, shardId: string, expectedChecksum = '', chatKey = ''): Promise<SummaryVectorIndexShard_ACU | null> {
     try {
         const key = makeKey_ACU(indexId, shardId);
         const normalizedExpectedChecksum = String(expectedChecksum || '').trim();
-        const record = await runStore_ACU<CachedShardRecord_ACU | undefined>((store) => {
-            const request = store.get(key);
-            request.onsuccess = () => {
-                const current = request.result as CachedShardRecord_ACU | undefined;
-                if (current?.shard && (!chatKey || !current.chatKey || current.chatKey === chatKey)
-                    && (!normalizedExpectedChecksum || current.checksum === normalizedExpectedChecksum)) {
-                    store.put({ ...current, ...(chatKey ? { chatKey } : {}), lastAccessAt: Date.now() });
-                }
-            };
-            return request;
-        });
+        const record = await runStore_ACU<CachedShardRecord_ACU | undefined>((store) => store.get(key), 'readonly');
         if (!record?.shard || (chatKey && record.chatKey && record.chatKey !== chatKey)) return null;
         if (normalizedExpectedChecksum && String(record.checksum || '') !== normalizedExpectedChecksum) {
             return null;
+        }
+        const now = Date.now();
+        if ((chatKey && !record.chatKey) || now - Number(record.lastAccessAt || 0) >= TEMP_CACHE_TOUCH_INTERVAL_MS_ACU) {
+            await touchCachedShard_ACU(key, chatKey, now);
         }
         return record.shard;
     } catch {

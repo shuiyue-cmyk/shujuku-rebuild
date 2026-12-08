@@ -103,7 +103,7 @@
                 :ref="setEditorRef"
                 class="ub-vfield__editor"
                 rows="1"
-                :value="field.value"
+                :value="editingValue"
                 :aria-label="`编辑${field.header}`"
                 @input="onCellInput(row.index, field.columnIndex, $event)"
                 @blur="stopEditing(row.index, field.columnIndex)"
@@ -139,7 +139,7 @@
  * 数据视图：每行一张卡片，字段点一下就地编辑；短字段两两并排。
  * 行/列/单元格锁存在 visualizer store 的锁草稿里；30 行一页。
  */
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { getSheetColumnProjection_ACU } from '../../../shared/ddl-utils';
 import { useVisualizerConfigEditing } from '../../../presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import { useDialogStore } from '../../../presentation-v2/stores/dialog-store';
@@ -160,9 +160,14 @@ const page = ref(1);
 const pageJump = ref<string | number>(1);
 
 type Cell = { rowIndex: number; columnIndex: number };
+type PendingCellEdit = { sheetKey: string; rowIndex: number; columnIndex: number; value: string };
+const CELL_INPUT_DEBOUNCE_MS = 150;
 const editingCell = ref<Cell | null>(null);
+const editingValue = ref('');
 const activeField = ref<Cell | null>(null);
 const editorRef = ref<HTMLTextAreaElement | null>(null);
+let pendingCellEdit: PendingCellEdit | null = null;
+let pendingCellTimer: ReturnType<typeof setTimeout> | null = null;
 /** 编辑期间冻结当前列的长短判定，避免边打字边在"并排/独占"之间跳。 */
 const layoutSnapshot = ref<boolean[] | null>(null);
 let lockPointer: { kind: 'column' | 'cell'; rowIndex: number; columnIndex: number; at: number } | null = null;
@@ -265,10 +270,29 @@ function setEditorRef(el: unknown): void {
   editorRef.value = el instanceof HTMLTextAreaElement ? el : null;
 }
 
+function flushPendingCellEdit(): void {
+  if (pendingCellTimer !== null) {
+    clearTimeout(pendingCellTimer);
+    pendingCellTimer = null;
+  }
+  const pending = pendingCellEdit;
+  pendingCellEdit = null;
+  if (!pending) return;
+  visualizer.updateCell(pending.rowIndex, pending.columnIndex, pending.value, pending.sheetKey);
+}
+
+function readCellText(rowIndex: number, columnIndex: number): string {
+  const content = visualizer.currentSheet?.content;
+  const row = Array.isArray(content) ? content[rowIndex + 1] : null;
+  return Array.isArray(row) ? String(row[columnIndex + 1] ?? '') : '';
+}
+
 async function startEditing(rowIndex: number, columnIndex: number): Promise<void> {
   setActiveField(rowIndex, columnIndex);
   if (isEditing(rowIndex, columnIndex)) return;
+  flushPendingCellEdit();
   layoutSnapshot.value = columnIsShort(pageRows.value);
+  editingValue.value = readCellText(rowIndex, columnIndex);
   editingCell.value = { rowIndex, columnIndex };
   await nextTick();
   const el = editorRef.value;
@@ -280,12 +304,14 @@ async function startEditing(rowIndex: number, columnIndex: number): Promise<void
 
 function stopEditing(rowIndex: number, columnIndex: number): void {
   if (!isEditing(rowIndex, columnIndex)) return;
+  flushPendingCellEdit();
   editingCell.value = null;
   editorRef.value = null;
   layoutSnapshot.value = null;
 }
 
 function clearEditing(): void {
+  flushPendingCellEdit();
   editingCell.value = null;
   editorRef.value = null;
   layoutSnapshot.value = null;
@@ -294,8 +320,18 @@ function clearEditing(): void {
 
 function onCellInput(rowIndex: number, columnIndex: number, event: Event): void {
   const el = event.target as HTMLTextAreaElement;
-  visualizer.updateCell(rowIndex, columnIndex, el.value);
+  const nextValue = el.value;
+  editingValue.value = nextValue;
   autoSize(el);
+  const sheetKey = visualizer.currentSheetKey;
+  if (!sheetKey) return;
+  // 输入瞬间先标脏，保证关闭确认和保存守卫能立即感知未落盘编辑。
+  if (!visualizer.dirty) visualizer.setDirty(true);
+  pendingCellEdit = { sheetKey, rowIndex, columnIndex, value: nextValue };
+  if (pendingCellTimer !== null) clearTimeout(pendingCellTimer);
+  pendingCellTimer = setTimeout(() => {
+    flushPendingCellEdit();
+  }, CELL_INPUT_DEBOUNCE_MS);
 }
 
 // 锁按钮在 pointerdown 时就切换（避免编辑框失焦重排吞掉点击），随后 1 秒内的同一次 click 忽略；
@@ -410,6 +446,10 @@ watch(rowCount, () => {
   const clamped = pageWindow(rowCount.value, page.value).page;
   if (clamped !== page.value) page.value = clamped;
   clearEditing();
+});
+
+onBeforeUnmount(() => {
+  flushPendingCellEdit();
 });
 </script>
 

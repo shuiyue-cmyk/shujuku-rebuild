@@ -1205,10 +1205,12 @@ export async function callAIWithResolvedPreset_ACU(
                 throw new AgentApiHttpError_ACU(response.status, message);
             }
             assertNotAborted_ACU(signal);
-            // 响应头已到：转入空闲计时，流式每收到一块数据续期一次。
-            armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU);
+            // 响应头已到：仅流式请求切入 120s 空闲计时（每块数据续期）；非流式保留总输出超时预算。
+            if (requestWantsStream) armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU);
             const content = await handleApiResponse_ACU(response, requestWantsStream, lifecycle?.onUsage, {
-              onProgress: () => armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU),
+              onProgress: () => {
+                if (requestWantsStream) armTimeout(INTERNAL_AI_FETCH_TIMEOUT_MS_ACU);
+              },
             });
             const trimmed = typeof content === 'string' && content.trim() ? content.trim() : null;
             finishApiCallLog_ACU(logId, {

@@ -106,7 +106,7 @@ describe('readAcuTauriVersion 经 GET /version（T3 首选，invoke 只当回退
     vi.stubGlobal('fetch', fetchMock);
     try {
       await expect(readAcuTauriVersion()).resolves.toBe('2.2.0');
-      expect(fetchMock).toHaveBeenCalledWith('/version');
+      expect(fetchMock).toHaveBeenCalledWith('/version', expect.objectContaining({ signal: expect.any(AbortSignal) }));
     } finally {
       vi.unstubAllGlobals();
     }

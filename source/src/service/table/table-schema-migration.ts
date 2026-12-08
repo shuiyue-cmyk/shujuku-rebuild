@@ -170,10 +170,11 @@ function getExpectedChanges_ACU(
       changes.push({ kind: 'rename_display', physicalName: column.physicalName, fromHeader: column.displayHeader, toHeader: targetColumn.displayHeader });
     }
   }
+  let targetColumns: ReturnType<typeof requireSheetShape_ACU>['columns'] | undefined;
   for (const column of added) {
     if (column.physicalName === 'row_id') throw new Error('schema migration 不允许新增或替换 row_id。');
-    const targetSheet = descriptorToSheet_ACU(target);
-    const targetInfo = requireSheetShape_ACU(targetSheet, 'target schema').columns[column.index];
+    targetColumns ??= requireSheetShape_ACU(descriptorToSheet_ACU(target), 'target schema').columns;
+    const targetInfo = targetColumns[column.index];
     const pureDefinition = targetInfo?.declaredType ? `${targetInfo.sqlName} ${targetInfo.declaredType}` : targetInfo?.sqlName;
     if (!targetInfo) {
       throw new Error(`P1 新增列缺少可解析 definition: ${column.physicalName}`);
@@ -205,7 +206,9 @@ function buildMigratedSheet_ACU(currentSheet: Sheet_ACU, target: TableSheetSchem
       return sourceIndex === undefined || row[sourceIndex] == null ? null : String(row[sourceIndex]);
     }));
   }
-  return { ...deepClone_ACU(currentSheet), uid: target.uid, content, sourceData: { ...currentSheet.sourceData, ddl: target.ddl } };
+  const { content: _discardContent, ...rest } = currentSheet;
+  const clonedRest = deepClone_ACU(rest);
+  return { ...clonedRest, uid: target.uid, content, sourceData: { ...clonedRest.sourceData, ddl: target.ddl } };
 }
 
 
@@ -375,8 +378,10 @@ function buildMigratedSheetV2_ACU(currentSheet: Sheet_ACU, operation: TableSheet
   if (lossyRowCount > 0 && !operation.migrationPolicy?.lossyConversionConfirmed) throw new Error('有损 conversion 需要 lossyConversionConfirmed。');
   const actualDryRun = { convertedRowCount, failedRowCount: 0, lossyRowCount };
   if (verifyDryRun && canonicalJson_ACU(operation.dryRun) !== canonicalJson_ACU(actualDryRun)) throw new Error('schema migration V2 dryRun 与实际逐行转换不一致。');
-  const sourceData = { ...currentSheet.sourceData, ddl: operation.targetSchema.ddl };
-  return { sheet: { ...deepClone_ACU(currentSheet), uid: operation.targetSchema.uid, content, sourceData }, dryRun: actualDryRun };
+  const { content: _discardContent, ...rest } = currentSheet;
+  const clonedRest = deepClone_ACU(rest);
+  const sourceData = { ...clonedRest.sourceData, ddl: operation.targetSchema.ddl };
+  return { sheet: { ...clonedRest, uid: operation.targetSchema.uid, content, sourceData }, dryRun: actualDryRun };
 }
 
 /**
@@ -429,8 +434,11 @@ export async function applySheetSchemaMigrationOperation_ACU(
     if (operation.beforeSchemaDigest !== beforeDigest || operation.targetSchemaDigest !== targetDigest) {
       throw new Error(`schema migration descriptor digest 不匹配: sheetKey=${operation.sheetKey}`);
     }
-    const candidate = deepClone_ACU(currentState);
-    candidate[operation.sheetKey] = buildMigratedSheet_ACU(currentSheet, operation.targetSchema);
+    const migratedSheet = buildMigratedSheet_ACU(currentSheet, operation.targetSchema);
+    const candidate = {} as TableDataObject_ACU;
+    for (const [key, value] of Object.entries(currentState)) {
+      candidate[key] = key === operation.sheetKey ? migratedSheet : deepClone_ACU(value);
+    }
     await hydrateTableDataStrict_ACU(candidate);
     return candidate;
   }
@@ -440,8 +448,11 @@ export async function applySheetSchemaMigrationOperation_ACU(
   if (operation.beforeSchemaDigest !== beforeDigest || operation.targetSchemaDigest !== targetDigest) {
     throw new Error(`schema migration descriptor digest 不匹配: sheetKey=${operation.sheetKey}`);
   }
-  const candidate = deepClone_ACU(currentState);
-  candidate[operation.sheetKey] = buildMigratedSheetV2_ACU(currentSheet, operation).sheet;
+  const migratedSheet = buildMigratedSheetV2_ACU(currentSheet, operation).sheet;
+  const candidate = {} as TableDataObject_ACU;
+  for (const [key, value] of Object.entries(currentState)) {
+    candidate[key] = key === operation.sheetKey ? migratedSheet : deepClone_ACU(value);
+  }
   await hydrateTableDataStrict_ACU(candidate);
   return candidate;
 }

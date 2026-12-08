@@ -370,7 +370,7 @@ async function measureOutboundMessagesTokens_ACU<TMsg extends ContextLimitMessag
   countTokens: (text: string) => Promise<number>,
   extraPrompts?: ExtraPromptsConfig_ACU,
   sessionNamespace?: string,
-  tools?: unknown,
+  toolsJson?: string | null,
 ): Promise<number> {
   const outbound = withExtraPrompts_ACU([...messages], extraPrompts, sessionNamespace);
   const counts = await Promise.all([
@@ -380,7 +380,7 @@ async function measureOutboundMessagesTokens_ACU<TMsg extends ContextLimitMessag
       ...(msg.tool_call_id ? [countTokens(msg.tool_call_id)] : []),
       ...(msg.reasoning_content ? [countTokens(msg.reasoning_content)] : []),
     ]),
-    ...(tools ? [countTokens(JSON.stringify(tools))] : []),
+    ...(toolsJson ? [countTokens(toolsJson)] : []),
   ]);
   return counts.reduce((sum, n) => sum + n, 0);
 }
@@ -427,12 +427,13 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends ContextLimit
   }
 
   const countTokens = createMemoizedTokenCounter_ACU(options.countTokens, options.signal);
+  const toolsJson = options.tools ? JSON.stringify(options.tools) : null;
   const measure = (messages: TMsg[]) => measureOutboundMessagesTokens_ACU(
     messages,
     countTokens,
     options.extraPrompts,
     options.sessionNamespace,
-    options.tools,
+    toolsJson,
   );
   const beforeTokens = await measure(options.initialMessages);
   options.signal?.throwIfAborted();
@@ -548,18 +549,31 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends ContextLimit
         .sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)) || b.tokens - a.tokens)
         .map(item => item.id);
       // 分隔符、边界过滤与分词合并都会影响净收益，用实际消息复核同档选择。
+      // 先在估算值附近做 1 步邻近试探，命中或差 1 时 2 次复核即可收敛，否则回落二分。
       let low = 1;
       let high = ordered.length - 1;
       let nextCount = picked.length;
+      let localProbeUsed = false;
       while (low <= high) {
         const count = Math.min(high, Math.max(low, nextCount));
         const trial = await measureWithout(ordered.slice(0, count));
         if (trial.tokens <= limitTokens) {
           selection = trial;
           high = count - 1;
+          if (!localProbeUsed && count === picked.length && high >= low) {
+            localProbeUsed = true;
+            nextCount = high;
+            continue;
+          }
         } else {
           low = count + 1;
+          if (!localProbeUsed && count === picked.length && low <= high) {
+            localProbeUsed = true;
+            nextCount = low;
+            continue;
+          }
         }
+        localProbeUsed = true;
         nextCount = Math.floor((low + high) / 2);
       }
     }

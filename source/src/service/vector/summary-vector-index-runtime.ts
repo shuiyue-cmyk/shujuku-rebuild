@@ -199,6 +199,14 @@ async function generateKeywords_ACU(config: any, userInput: string): Promise<str
 function computeVectorNorm_ACU(vector: number[] | Float32Array): number {
     if ((!Array.isArray(vector) && !(vector instanceof Float32Array)) || vector.length <= 0) return 0;
     let norm = 0;
+    if (vector instanceof Float32Array) {
+        for (let index = 0; index < vector.length; index += 1) {
+            const raw = vector[index];
+            const num = raw === raw ? raw : 0;
+            norm += num * num;
+        }
+        return Math.sqrt(norm);
+    }
     for (const value of vector) {
         const num = Number(value) || 0;
         norm += num * num;
@@ -216,6 +224,18 @@ function cosineSimilarity_ACU(left: number[] | Float32Array, right: number[] | F
     const length = left.length;
     let dot = 0;
     let rightNorm = 0;
+    if (left instanceof Float32Array && right instanceof Float32Array) {
+        for (let index = 0; index < length; index += 1) {
+            const rawA = left[index];
+            const rawB = right[index];
+            const a = rawA === rawA ? rawA : 0;
+            const b = rawB === rawB ? rawB : 0;
+            dot += a * b;
+            rightNorm += b * b;
+        }
+        if (leftNorm <= 0 || rightNorm <= 0) return 0;
+        return dot / (leftNorm * Math.sqrt(rightNorm));
+    }
     for (let index = 0; index < length; index += 1) {
         const a = Number(left[index]) || 0;
         const b = Number(right[index]) || 0;
@@ -224,6 +244,29 @@ function cosineSimilarity_ACU(left: number[] | Float32Array, right: number[] | F
     }
     if (leftNorm <= 0 || rightNorm <= 0) return 0;
     return dot / (leftNorm * Math.sqrt(rightNorm));
+}
+
+// BM25 语料缓存键：两路独立的 32 位 FNV-1a 风格哈希流式遍历候选标识序列（顺序敏感），避免拼接超长字符串。
+function buildBm25CorpusCacheKey_ACU(
+    vectorRevision: string | undefined,
+    indexId: string | undefined,
+    candidates: SummaryHybridCandidate_ACU[],
+): string {
+    let hashA = 0x811c9dc5;
+    let hashB = 0x9e3779b1;
+    for (const candidate of candidates) {
+        const identifier = String(candidate.chunk.textHash || candidate.chunk.chunkId || candidate.chunk.text || '');
+        for (let index = 0; index < identifier.length; index += 1) {
+            const code = identifier.charCodeAt(index);
+            hashA = Math.imul(hashA ^ code, 0x01000193);
+            hashB = Math.imul(hashB ^ code, 0x5bd1e995);
+        }
+        hashA = Math.imul(hashA ^ 0x7c, 0x01000193);
+        hashB = Math.imul(hashB ^ 0x7c, 0x5bd1e995);
+    }
+    const revision = vectorRevision || 'legacy';
+    const extraIndexId = indexId && indexId !== vectorRevision ? indexId : '';
+    return `${revision}::${extraIndexId}::${candidates.length}:${(hashA >>> 0).toString(16)}:${(hashB >>> 0).toString(16)}`;
 }
 
 export type SummaryRerankStatus_ACU = 'applied' | 'not_configured' | 'no_candidates' | 'skipped_within_topk' | 'empty_response' | 'failed';
@@ -780,9 +823,7 @@ async function runSummaryVectorRecall_ACU(
 
     const sparseCandidates = hybridEnabled
         ? sparseSearchBm25_ACU(queryText, searchableCandidates, config.summaryIndexBm25CandidateLimit,
-            (head.vectorRevision || 'legacy') + '::' + (state.manifest?.indexId || '') + '::' + searchableCandidates
-                .map(candidate => candidate.chunk.textHash || candidate.chunk.chunkId || candidate.chunk.text)
-                .join('|'))
+            buildBm25CorpusCacheKey_ACU(head.vectorRevision, state.manifest?.indexId, searchableCandidates))
         : [];
 
     const fusionLimit = Math.max(config.summaryIndexCandidateLimit, config.topK);

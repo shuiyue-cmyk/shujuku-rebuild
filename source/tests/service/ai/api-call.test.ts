@@ -1183,6 +1183,25 @@ describe('callAIWithResolvedPreset_ACU 传输超时', () => {
       resolveFetch({ ok: true });
       await expect(pending).resolves.toBe('慢正文');
 
+      // 响应头先到、正文慢读（130s）的非流式请求不得被误缩回 120s 超时。
+      let resolveSlowBody!: (value: string) => void;
+      mockFetch.mockImplementationOnce(abortableFetch);
+      mockHandleApiResponse.mockImplementationOnce((_resp: any, _stream: boolean) => new Promise((resolve, reject) => {
+        resolveSlowBody = resolve;
+        const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+        lastCall?.[1]?.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      }));
+      const slowBodyPending = callAIWithResolvedPreset_ACU([{ role: 'user', content: '你好' }], slow);
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+      resolveFetch({ ok: true });
+      await vi.advanceTimersByTimeAsync(130_000);
+      resolveSlowBody('慢响应体正文');
+      await expect(slowBodyPending).resolves.toBe('慢响应体正文');
+
       // 真挂死仍有上限：远超输出上限所需时长后按超时中断。
       const hung = callAIWithResolvedPreset_ACU([{ role: 'user', content: '你好' }], slow).catch((error: Error) => error);
       await vi.advanceTimersByTimeAsync(600_000);

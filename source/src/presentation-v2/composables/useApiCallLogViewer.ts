@@ -2,7 +2,7 @@
  * useApiCallLogViewer — 高级工具「API 调用日志」状态与交互编排
  */
 
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import {
   API_CALL_LOG_PERSIST_LIMIT_OPTIONS_ACU,
   clearApiCallLogs_ACU,
@@ -152,15 +152,32 @@ function serializeExportEntry_ACU(entry: ApiCallLogEntry_ACU) {
 
 export function useApiCallLogViewer() {
   const toast = useToastStore();
-  const entries = ref<ApiCallLogEntry_ACU[]>([]);
+  const entries = shallowRef<ApiCallLogEntry_ACU[]>([]);
   const channelFilter = ref<ApiCallChannelFilter_ACU>('all');
   const statusFilter = ref<ApiCallStatusFilter_ACU>('all');
   const sourceFilter = ref<string>('all');
   const keyword = ref('');
+  const debouncedKeyword = ref('');
   const selectedId = ref<number | null>(null);
   const persistLimit = ref<ApiCallLogPersistLimit_ACU>(getApiCallLogPersistLimit_ACU());
   let unsubscribe: (() => void) | null = null;
   let rafId: number | null = null;
+  let keywordTimer: ReturnType<typeof setTimeout> | null = null;
+
+  watch(keyword, (next) => {
+    if (keywordTimer !== null) {
+      clearTimeout(keywordTimer);
+      keywordTimer = null;
+    }
+    if (!next.trim()) {
+      debouncedKeyword.value = next;
+      return;
+    }
+    keywordTimer = setTimeout(() => {
+      keywordTimer = null;
+      debouncedKeyword.value = next;
+    }, 150);
+  });
 
   const capacity = getApiCallLogCapacity_ACU();
 
@@ -179,7 +196,7 @@ export function useApiCallLogViewer() {
     if (channelFilter.value !== 'all' && entry.channel !== channelFilter.value) return false;
     if (statusFilter.value !== 'all' && entry.status !== statusFilter.value) return false;
     if (sourceFilter.value !== 'all' && entry.source !== sourceFilter.value) return false;
-    const needle = keyword.value.trim().toLowerCase();
+    const needle = debouncedKeyword.value.trim().toLowerCase();
     if (!needle) return true;
     const haystacks = [
       entry.source,
@@ -281,6 +298,10 @@ export function useApiCallLogViewer() {
     if (rafId !== null) {
       acuCancelAnimationFrame(rafId);
       rafId = null;
+    }
+    if (keywordTimer !== null) {
+      clearTimeout(keywordTimer);
+      keywordTimer = null;
     }
   });
 

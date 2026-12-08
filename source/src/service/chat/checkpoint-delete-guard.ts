@@ -47,6 +47,7 @@ import {
   snapshotMaterialCheckpointFields_ACU,
 } from './material-checkpoint-sync';
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
+import { cloneChatWithTableFields_ACU } from '../table/chat-table-field-swap';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../runtime/state-manager';
 import { deepClone_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import type {
@@ -462,7 +463,8 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
 
         let graftedCount = 0;
         const affectedIsolationKeys = new Set<string>();
-        const survivingChat = deepClone_ACU(chat);
+        const hasLostTransition = lostItems.some(item => Boolean(item.entry.spv79TransitionCheckpoint || item.entry.compatTransitionCheckpoint));
+        const survivingChat = hasLostTransition ? cloneChatWithTableFields_ACU(chat) : null;
         const transitionTargets = new Map<string, any>();
         const materialSnapshots = snapshotMaterialCheckpointFields_ACU(chat);
         const graftTargetByLostMessage = new Map<any, any>();
@@ -558,7 +560,7 @@ export async function recoverLostCheckpointsAfterMessageDeletion_ACU(): Promise<
 
             const rebuiltTransitions = new Map<string, RebuiltTransition_ACU>();
             for (const [isolationKey, targetMessage] of transitionTargets) {
-                const rebuilt = await rebuildDeletedTransition_ACU(survivingChat, isolationKey, targetMessage);
+                const rebuilt = await rebuildDeletedTransition_ACU(survivingChat!, isolationKey, targetMessage);
                 rebuiltTransitions.set(isolationKey, rebuilt);
                 const isolatedData = targetMessage.TavernDB_ACU_IsolatedData;
                 const tagData = isolatedData[isolationKey];

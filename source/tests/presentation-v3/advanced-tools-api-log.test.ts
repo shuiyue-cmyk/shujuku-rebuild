@@ -122,6 +122,7 @@ describe('AdvancedToolsPage API 调用日志', () => {
     const search = root.querySelector<HTMLInputElement>('input[aria-label="搜索 API 调用日志"]')!;
     search.value = '剧情大纲';
     search.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(resolve => setTimeout(resolve, 180));
     await flush();
     expect(items()).toHaveLength(1);
     expect(items()[0].textContent).toContain('gpt-4o');

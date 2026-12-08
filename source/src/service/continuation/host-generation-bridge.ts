@@ -96,6 +96,15 @@ export class ContinuationHostGenerationBridge_ACU {
     return () => this.stateListeners.delete(listener);
   }
 
+  /** 卸载时清空桥上的监听器与挂起认领状态。 */
+  dispose(): void {
+    this.sendingIdentity = null;
+    this.armedByChat.clear();
+    this.startedByChat.clear();
+    this.stateListeners.clear();
+    this.localRetryClaim = null;
+  }
+
   private notifyStateChanges_ACU(): void {
     for (const listener of this.stateListeners) {
       try { listener(); } catch { /* 观察者失败不能影响正文确认链 */ }

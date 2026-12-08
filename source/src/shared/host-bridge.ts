@@ -154,12 +154,18 @@ export async function readAcuTauriVersion(): Promise<string | null> {
   try {
     const fetchFn = (globalThis as any).fetch;
     if (typeof fetchFn === 'function') {
-      const response = await fetchFn('/version');
-      const info = await (response as any)?.json?.();
-      const version = typeof info?.tauriVersion === 'string' ? info.tauriVersion.trim() : '';
-      if (version) {
-        stashAcuTauriVersion_ACU(version);
-        return version;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 5_000) : null;
+      try {
+        const response = await fetchFn('/version', controller ? { signal: controller.signal } : undefined);
+        const info = await (response as any)?.json?.();
+        const version = typeof info?.tauriVersion === 'string' ? info.tauriVersion.trim() : '';
+        if (version) {
+          stashAcuTauriVersion_ACU(version);
+          return version;
+        }
+      } finally {
+        if (timer !== null) clearTimeout(timer);
       }
     }
   } catch { /* 落到 invoke 回退 */ }

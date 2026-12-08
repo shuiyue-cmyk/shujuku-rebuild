@@ -26,6 +26,7 @@ export async function resolveLorebookReadTargets_ACU(
   const seenRequested = new Set<string>();
   const seenHosts = new Set<string>();
   const targets: LorebookReadTarget_ACU[] = [];
+  let fallbackAvailableBooks: string[] | null = null;
   for (const raw of requestedNames) {
     const requested = String(raw ?? '').trim();
     if (!requested || seenRequested.has(requested)) continue;
@@ -34,7 +35,8 @@ export async function resolveLorebookReadTargets_ACU(
     if (context) {
       hostName = await context.resolveBookName(requested);
     } else {
-      hostName = resolveLorebookNameFromList_ACU(requested, await listLorebooks_ACU());
+      fallbackAvailableBooks ??= await listLorebooks_ACU();
+      hostName = resolveLorebookNameFromList_ACU(requested, fallbackAvailableBooks);
     }
     if (hostName && seenHosts.has(hostName)) continue;
     if (hostName) seenHosts.add(hostName);

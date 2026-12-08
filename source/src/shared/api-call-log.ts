@@ -124,6 +124,8 @@ export type ApiCallLogSubscriber_ACU = () => void;
 
 const MAX_API_CALL_LOGS_ACU = 100;
 const MAX_FIELD_CHARS_ACU = 500_000;
+const MAX_API_CALL_LOG_TOTAL_CHARS_ACU = 20_000_000;
+const PERSIST_DEBOUNCE_MS_ACU = 300;
 
 const SENSITIVE_HEADER_NAME_ACU = /^(?:(?:proxy-)?authorization|(?:x-(?:goog-)?)?api[-_]?key|cookie|set-cookie|x-csrf-token|csrf-token|x-opencode-session)$|(?:api[_-]?key|apikey|token|authorization|password|secret|bearer|cookie)/i;
 const SENSITIVE_BODY_KEY_ACU = /^(?:api[_-]?key|apikey|key|token|authorization|auth|password|proxy[_-]?password|secret|bearer|accessToken|access_token)$/i;
@@ -152,6 +154,7 @@ let _clearedBeforeHydration = false;
 let _persistGeneration = 0;
 let _persistQueue: Promise<void> = Promise.resolve();
 let _pendingPersistAction: 'save' | 'clear' | null = null;
+let _persistTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** 请求体对象 → 来源元信息（不修改请求体字段，保证转接与直连字节级不变）。 */
 const _bodyMetaMap = new WeakMap<object, ApiCallRequestMeta_ACU>();
@@ -376,6 +379,40 @@ function normalizeToolCalls_ACU(calls?: ApiCallToolCall_ACU[]): ApiCallToolCall_
   }));
 }
 
+function sumToolCallChars_ACU(calls?: ApiCallToolCall_ACU[]): number {
+  if (!calls) return 0;
+  let total = 0;
+  for (const call of calls) total += call.arguments.length;
+  return total;
+}
+
+function estimateEntryChars_ACU(entry: ApiCallLogEntry_ACU): number {
+  let total = (entry.requestBodyText?.length ?? 0)
+    + (entry.responseText?.length ?? 0)
+    + (entry.reasoningText?.length ?? 0)
+    + (entry.responseRawText?.length ?? 0)
+    + (entry.error?.length ?? 0)
+    + sumToolCallChars_ACU(entry.responseToolCalls);
+  for (const header of entry.requestHeaders) total += header.value.length;
+  for (const message of entry.requestMessages ?? []) {
+    total += message.content.length + sumToolCallChars_ACU(message.toolCalls);
+  }
+  return total;
+}
+
+/** 总字符预算只淘汰最旧条目，始终保留最新一条。 */
+function enforceTotalCharBudget_ACU(): void {
+  if (_entries.length <= 1) return;
+  let total = 0;
+  for (const entry of _entries) total += estimateEntryChars_ACU(entry);
+  let evictCount = 0;
+  while (total > MAX_API_CALL_LOG_TOTAL_CHARS_ACU && evictCount < _entries.length - 1) {
+    total -= estimateEntryChars_ACU(_entries[evictCount]);
+    evictCount += 1;
+  }
+  if (evictCount > 0) _entries.splice(0, evictCount);
+}
+
 function notifySubscribers_ACU(): void {
   for (const subscriber of _subscribers) {
     try {
@@ -413,6 +450,7 @@ export function hydrateApiCallLogs_ACU(): Promise<void> {
       if (_entries.length > MAX_API_CALL_LOGS_ACU) {
         _entries.splice(0, _entries.length - MAX_API_CALL_LOGS_ACU);
       }
+      enforceTotalCharBudget_ACU();
       notifySubscribers_ACU();
     })
     .catch(() => {
@@ -423,15 +461,29 @@ export function hydrateApiCallLogs_ACU(): Promise<void> {
   return _hydratePromise;
 }
 
+function cancelPersistTimer_ACU(): void {
+  if (_persistTimer === null) return;
+  clearTimeout(_persistTimer);
+  _persistTimer = null;
+}
+
+/** 清空立即落盘；保存按固定窗口合并，避免流式更新每次都整体写盘。 */
 function schedulePersist_ACU(action: 'save' | 'clear'): void {
-  const shouldTrigger = _pendingPersistAction === null;
   _pendingPersistAction = action;
-  if (!shouldTrigger) return;
+  if (action === 'clear') {
+    runPersist_ACU();
+    return;
+  }
+  if (_persistTimer !== null) return;
+  _persistTimer = setTimeout(runPersist_ACU, PERSIST_DEBOUNCE_MS_ACU);
+}
+
+function runPersist_ACU(): void {
+  cancelPersistTimer_ACU();
+  if (_pendingPersistAction === null) return;
   const generation = _persistGeneration;
   _persistQueue = _persistQueue
     .then(async () => {
-      // 让同一微任务内连续的 start/update 合并为一次落盘
-      await Promise.resolve();
       if (generation !== _persistGeneration) return;
       const currentAction = _pendingPersistAction;
       _pendingPersistAction = null;
@@ -453,6 +505,7 @@ function schedulePersist_ACU(action: 'save' | 'clear'): void {
 
 /** 等待当前在途的持久化读写完成（供测试确定性断言使用）。 */
 export async function flushApiCallLogPersistence_ACU(): Promise<void> {
+  runPersist_ACU();
   if (_hydratePromise) await _hydratePromise;
   await _persistQueue;
 }
@@ -494,6 +547,7 @@ export function startApiCallLog_ACU(input: StartApiCallLogInput_ACU): number {
   if (_entries.length > MAX_API_CALL_LOGS_ACU) {
     _entries.splice(0, _entries.length - MAX_API_CALL_LOGS_ACU);
   }
+  enforceTotalCharBudget_ACU();
   notifySubscribers_ACU();
   schedulePersist_ACU('save');
   return id;
@@ -548,6 +602,7 @@ export function updateApiCallLog_ACU(id: number | undefined, patch: ApiCallLogPa
     }
   }
 
+  enforceTotalCharBudget_ACU();
   notifySubscribers_ACU();
   schedulePersist_ACU('save');
 }
@@ -598,6 +653,7 @@ export function _resetApiCallLogsForTesting_ACU(options?: { keepStorage?: boolea
   _hydratePromise = null;
   _clearedBeforeHydration = false;
   _pendingPersistAction = null;
+  cancelPersistTimer_ACU();
   _persistQueue = Promise.resolve();
   if (options?.keepStorage !== true) {
     _resetApiCallLogStorageForTesting_ACU();

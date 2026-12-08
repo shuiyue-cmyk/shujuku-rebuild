@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { hostMessageFingerprint_ACU, resolveHostRetryMode_ACU } from '../../../src/service/continuation/host-retry-mode';
+import { hostBoundaryFingerprint_ACU, hostMessageFingerprint_ACU, resolveHostRetryMode_ACU } from '../../../src/service/continuation/host-retry-mode';
 
 function fingerprint(message: Record<string, unknown>): string {
   return hostMessageFingerprint_ACU(message);
@@ -45,5 +45,55 @@ describe('resolveHostRetryMode_ACU', () => {
     expect(resolveHostRetryMode_ACU([opening, instruction, reply], predecremented)).toBe('regenerate');
     // regenerate 自身失败没有新正文：对指令楼 generate。
     expect(resolveHostRetryMode_ACU([opening, instruction], predecremented)).toBe('generate');
+  });
+});
+
+function legacyHostBoundaryFingerprint(chat: readonly unknown[]): string {
+  const payload = JSON.stringify(chat.map(message => {
+    const record = message && typeof message === 'object' && !Array.isArray(message) ? message as Record<string, unknown> : {};
+    return {
+      messageId: record.message_id ?? null,
+      isUser: record.is_user === true,
+      isSystem: record.is_system === true,
+      role: String(record.role ?? ''),
+      name: String(record.name ?? ''),
+      mes: String(record.mes ?? ''),
+      swipeId: String(record.swipe_id ?? ''),
+    };
+  }));
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < payload.length; index += 1) {
+    hash ^= payload.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `bf-${(hash >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+describe('hostBoundaryFingerprint_ACU 与旧实现逐位一致', () => {
+  const sparse: unknown[] = [{ mes: 'a' }];
+  sparse[2] = { mes: 'c' };
+  const cases: Array<[string, readonly unknown[]]> = [
+    ['空聊天', []],
+    ['非对象楼层', [null, undefined, 'text', 42, [1, 2], true]],
+    ['稀疏数组', sparse],
+    ['unicode 与 emoji', [{ is_user: true, name: '用户', mes: '你好，世界 🌏👩‍👩‍👧 café', message_id: 1 }]],
+    ['孤立代理项', [{ mes: 'a\ud800b' }, { mes: '\udc00' }, { mes: 'x\ud83d' }, { name: '\ude00\ud83d' }]],
+    ['转义字符', [{ mes: 'q"uote\\back\nline\r\ttab\u0000\u001f\u2028\u2029</script>', name: '"\\' }]],
+    ['字段缺失与 undefined', [{ mes: undefined, name: undefined, role: undefined, swipe_id: undefined, message_id: undefined }, {}, { is_user: 'true', is_system: 1 }]],
+    ['非字符串字段', [{ message_id: 'm-1', role: 7, name: { toString: () => 'obj' }, mes: 12.5, swipe_id: 0 }, { message_id: { a: [1, 'x"'] }, mes: null }]],
+    ['swipes 聊天', [
+      { message_id: 0, is_user: false, mes: '开场', swipe_id: 0, swipes: ['开场', '备选'], swipe_info: [{}, {}], extra: { plugin: 'x' } },
+      { message_id: 1, is_user: true, is_system: false, role: 'user', name: 'Alice', mes: '指令', swipe_id: 2 },
+      { message_id: '2', is_user: false, mes: '回复'.repeat(500), swipe_id: 1, swipes: ['a', 'b'] },
+    ]],
+  ];
+
+  it.each(cases)('%s', (_label, chat) => {
+    expect(hostBoundaryFingerprint_ACU(chat)).toBe(legacyHostBoundaryFingerprint(chat));
+  });
+
+  it('大聊天下仍与旧实现一致', () => {
+    const chat = Array.from({ length: 300 }, (_, index) => ({ message_id: index, is_user: index % 2 === 0, mes: `第 ${index} 楼 🙂 ${'x'.repeat(index)}`, swipe_id: index % 3 }));
+    expect(hostBoundaryFingerprint_ACU(chat)).toBe(legacyHostBoundaryFingerprint(chat));
   });
 });

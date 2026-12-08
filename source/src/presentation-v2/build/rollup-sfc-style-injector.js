@@ -40,7 +40,7 @@ export default function sfcStyleInjector(options = {}) {
     name: 'acu-sfc-style-injector',
     async transform(code, id) {
       if (!STYLE_QUERY_REGEX.test(id)) return null;
-      const compact = await transform(code, { loader: 'css', minifyWhitespace: true, charset: 'utf8', legalComments: 'inline' });
+      const compact = await transform(code, { loader: 'css', minify: true, charset: 'utf8', legalComments: 'none' });
       const cssLiteral = JSON.stringify(compact.warnings.length ? code : compact.code);
       const keyLiteral = JSON.stringify(toStableKey(id));
       const importPath = JSON.stringify(runtimeImport);

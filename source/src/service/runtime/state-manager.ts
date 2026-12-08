@@ -122,6 +122,7 @@ export function markChatChangedForEndedGate_ACU(): void {
   generationGate_ACU.awaitingChatBaseline_ACU = true;
   generationGate_ACU.awaitingChatBaselineUntil_ACU = Date.now() + CHAT_BASELINE_WINDOW_MS_ACU;
   generationGate_ACU.lastEndedFloorSignature_ACU = null;
+  generationGate_ACU.generationEndMatchQuarantineUntil_ACU = 0;
 }
 
 export function markUserSendIntent_ACU() {
@@ -343,15 +344,13 @@ export function resolveGenerationContextForEnded_ACU(
 ): GenerationEndedMatchResult_ACU {
   const now = Date.now();
   removeExpiredGenerationContexts_ACU(now);
-  if (isGenerationEndMatchQuarantined_ACU(now)) {
-    generationGate_ACU.activeGenerations = [];
-    return { status: 'ambiguous', context: null };
-  }
+  const quarantined = isGenerationEndMatchQuarantined_ACU(now);
 
   // dry-run 只有 STARTED、没有 ENDED；它们不参与任何配对，位置在栈底也不能留下幽灵。
   const candidates = generationGate_ACU.activeGenerations.filter(context => !context.dryRun);
   generationGate_ACU.activeGenerations = candidates;
   if (candidates.length === 0) {
+    if (quarantined) return { status: 'ambiguous', context: null };
     const legacyContext = generationGate_ACU.generationSeq === 0 ? generationGate_ACU.lastGeneration : null;
     return legacyContext
       ? { status: 'matched', context: legacyContext }
@@ -360,6 +359,8 @@ export function resolveGenerationContextForEnded_ACU(
   if (candidates.length === 1) {
     const context = candidates[0];
     generationGate_ACU.activeGenerations = [];
+    // 歧义发生时已清空旧活动列表；此刻唯一候选必为歧义后新发起的生成，正常放行并解除隔离。
+    generationGate_ACU.generationEndMatchQuarantineUntil_ACU = 0;
     return { status: 'matched', context };
   }
 

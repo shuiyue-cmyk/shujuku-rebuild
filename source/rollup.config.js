@@ -131,7 +131,7 @@ const extensionConfig = {
       renderChunk(code) {
         return transform(code, {
           minify: true,
-          keepNames: true,
+          keepNames: false,
           charset: 'utf8',
           legalComments: 'eof',
         });

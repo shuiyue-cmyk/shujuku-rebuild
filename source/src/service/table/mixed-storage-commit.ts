@@ -14,7 +14,7 @@ import { auditTableDataForUpgrade_ACU, getTableDataFingerprint_ACU } from './tab
 import type { MixedStorageCommitAction_ACU } from '../../shared/models/mixed-storage-commit-action';
 import { countAiFloors_ACU, isAiFloor_ACU } from '../../shared/ai-floor';
 import { downgradeOtherFullCheckpoints_ACU } from './v2-full-checkpoint-downgrade';
-import { applyCandidateTableFieldsToLiveChat_ACU } from './chat-table-field-swap';
+import { applyCandidateTableFieldsToLiveChat_ACU, cloneChatWithTableFields_ACU } from './chat-table-field-swap';
 import { runTableWriteTransaction_ACU, type TableWriteTransactionContext_ACU } from './table-write-transaction';
 
 export type { MixedStorageCommitAction_ACU } from '../../shared/models/mixed-storage-commit-action';
@@ -186,9 +186,9 @@ async function commitMixedStorageDecisionLocked_ACU(options: MixedStorageCommitO
     return commitFailure_ACU(decision, `unable to revalidate mixed storage evidence: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const candidateChat = clone_ACU(chat);
+  const candidateChat = cloneChatWithTableFields_ACU(chat);
   const isolationKey = decision.scopeSnapshot.activeIsolationKey;
-  const originalV2 = v2Projection_ACU(candidateChat, isolationKey);
+  const originalV2Json = action === 'keep_v2' ? stableJson_ACU(v2Projection_ACU(candidateChat, isolationKey)) : null;
   const createdAt = Date.now();
   const backup = buildDecisionBackup_ACU(decision, action, createdAt);
   const backupTargetIndex = action === 'keep_v2' ? decision.evidence.v2.anchor.messageIndex : null;
@@ -247,7 +247,7 @@ async function commitMixedStorageDecisionLocked_ACU(options: MixedStorageCommitO
     target.TavernDB_ACU_IsolatedData = isolated;
   }
   removeLegacy_ACU(candidateChat, isolationKey, isolationConfig);
-  if (action === 'keep_v2' && stableJson_ACU(originalV2) !== stableJson_ACU(v2Projection_ACU(candidateChat, isolationKey))) {
+  if (action === 'keep_v2' && originalV2Json !== stableJson_ACU(v2Projection_ACU(candidateChat, isolationKey))) {
     return commitFailure_ACU(decision, 'legacy cleanup unexpectedly changed a V2 frame');
   }
   const finalScopeError = scopeError_ACU(decision);

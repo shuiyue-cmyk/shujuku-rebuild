@@ -609,7 +609,11 @@ type VectorIndexFileProbeResult_ACU = 'missing' | 'present' | 'unknown';
 
 async function probeVectorIndexFile_ACU(path: string): Promise<VectorIndexFileProbeResult_ACU> {
     try {
-        const response = await fetchWithTimeout_ACU(getUserFileUrl_ACU(path), { method: 'GET' }, '探测交火向量文件存在性');
+        let response = await fetchWithTimeout_ACU(getUserFileUrl_ACU(path), { method: 'HEAD' }, '探测交火向量文件存在性');
+        if (response.status === 405 || response.status === 501) {
+            response = await fetchWithTimeout_ACU(getUserFileUrl_ACU(path), { method: 'GET' }, '探测交火向量文件存在性');
+            try { await response.body?.cancel?.(); } catch (_) {}
+        }
         if (response.status === 404) return 'missing';
         if (response.ok) return 'present';
         return 'unknown';

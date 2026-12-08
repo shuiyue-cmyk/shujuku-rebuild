@@ -92,21 +92,28 @@ function createLorebookEntryBatch_ACU(bookName: string, isCurrent: () => boolean
 
 export type LorebookEntryBatch_ACU = ReturnType<typeof createLorebookEntryBatch_ACU>;
 
-const refreshByBook_ACU = new Map<string, Promise<void>>();
+const refreshByBook_ACU = new Map<string, Promise<unknown>>();
+
+export async function runLorebookBookExclusive_ACU<T>(
+  bookName: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const previous = refreshByBook_ACU.get(bookName);
+  const run = (previous?.catch((): void => undefined) ?? Promise.resolve()).then(task);
+  refreshByBook_ACU.set(bookName, run);
+  try {
+    return await run;
+  } finally {
+    if (refreshByBook_ACU.get(bookName) === run) refreshByBook_ACU.delete(bookName);
+  }
+}
 
 export async function runLorebookEntryBatch_ACU(
   bookName: string,
   isCurrent: () => boolean,
   refresh: (batch: LorebookEntryBatch_ACU) => Promise<void>,
 ): Promise<void> {
-  const previous = refreshByBook_ACU.get(bookName);
-  const run = (previous?.catch((): void => undefined) ?? Promise.resolve()).then(async () => {
+  await runLorebookBookExclusive_ACU(bookName, async () => {
     if (isCurrent()) await refresh(createLorebookEntryBatch_ACU(bookName, isCurrent));
   });
-  refreshByBook_ACU.set(bookName, run);
-  try {
-    await run;
-  } finally {
-    if (refreshByBook_ACU.get(bookName) === run) refreshByBook_ACU.delete(bookName);
-  }
 }

@@ -237,18 +237,37 @@ export interface TableLockIdentities_ACU {
       const cols = new Set<number>();
       const cells = new Set<string>();
       if (bucket && resolvedContent) {
+          let rowIndexById: Map<string, number> | null = null;
+          if (bucket.rowIds.length > 0 || bucket.cells.length > 0) {
+              rowIndexById = new Map();
+              for (let i = 1; i < resolvedContent.length; i += 1) {
+                  const row = resolvedContent[i];
+                  if (!Array.isArray(row)) continue;
+                  const id = String(row[0] ?? '').trim();
+                  if (!rowIndexById.has(id)) rowIndexById.set(id, i - 1);
+              }
+          }
+          let colIndexByName: Map<string, number> | null = null;
+          if (bucket.colNames.length > 0 || bucket.cells.length > 0) {
+              colIndexByName = new Map();
+              const headers = resolvedContent[0] || [];
+              for (let i = 1; i < headers.length; i += 1) {
+                  const name = String(headers[i]);
+                  if (!colIndexByName.has(name)) colIndexByName.set(name, i - 1);
+              }
+          }
           for (const rowId of bucket.rowIds) {
-              const rowIndex = rowIndexOfId_ACU(resolvedContent, rowId);
-              if (rowIndex >= 0) rows.add(rowIndex);
+              const rowIndex = rowIndexById?.get(rowId);
+              if (rowIndex !== undefined) rows.add(rowIndex);
           }
           for (const colName of bucket.colNames) {
-              const colIndex = colIndexOfName_ACU(resolvedContent, colName);
-              if (colIndex >= 0) cols.add(colIndex);
+              const colIndex = colIndexByName?.get(colName);
+              if (colIndex !== undefined) cols.add(colIndex);
           }
           for (const [rowId, colName] of bucket.cells) {
-              const rowIndex = rowIndexOfId_ACU(resolvedContent, rowId);
-              const colIndex = colIndexOfName_ACU(resolvedContent, colName);
-              if (rowIndex >= 0 && colIndex >= 0) cells.add(`${rowIndex}:${colIndex}`);
+              const rowIndex = rowIndexById?.get(rowId);
+              const colIndex = colIndexByName?.get(colName);
+              if (rowIndex !== undefined && colIndex !== undefined) cells.add(`${rowIndex}:${colIndex}`);
           }
       }
       return { rows, cols, cells };

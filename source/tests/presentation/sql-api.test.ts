@@ -29,7 +29,6 @@ const mocks = vi.hoisted(() => ({
     activeMode: 'sqlite',
     loadToken: 1,
   })),
-  runTableUpdateApplyWithScopeLock: vi.fn(async (_scopeKey: string, task: () => Promise<unknown>) => task()),
   reloadStorageProvider: vi.fn().mockResolvedValue(undefined),
   ensureStorageProviderReady: vi.fn().mockResolvedValue({
     executeQuery: vi.fn(() => ({ columns: ['id'], values: [[1]], rowCount: 1 })),
@@ -121,11 +120,6 @@ vi.mock('../../src/service/runtime/read-query-resolver', async () => {
   };
 });
 
-vi.mock('../../src/service/table/table-update-queue', () => ({
-  buildTableUpdateApplyScopeKey_ACU: vi.fn((parts: any) => `${parts.chatKey}::${parts.isolationKey}::${parts.targetMessageIndex}`),
-  runTableUpdateApplyWithScopeLock_ACU: mocks.runTableUpdateApplyWithScopeLock,
-}));
-
 vi.mock('../../src/service/table/table-write-transaction', () => ({
   captureTableRuntimeRevisionForWriteSet_ACU: mocks.captureTableRuntimeRevision,
   runTableWriteTransaction_ACU: mocks.runTableWriteTransaction,
@@ -189,7 +183,6 @@ describe('createSqlApi', () => {
     mocks.getChatArray.mockReturnValue([]);
     mocks.getLatestHeadRevision.mockReturnValue('rev-head');
     mocks.captureTableRuntimeRevision.mockReturnValue('runtime-rev-head');
-    mocks.runTableUpdateApplyWithScopeLock.mockImplementation(async (_scopeKey: string, task: () => Promise<unknown>) => task());
     mocks.runTableWriteTransaction.mockImplementation(async (_options: any, task: (ctx: any) => Promise<unknown>) => task({
       transactionId: 'tx-test',
       chatKey: 'chat-a',

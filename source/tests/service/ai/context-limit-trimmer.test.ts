@@ -432,4 +432,40 @@ describe('trimWorldbookContextIfNeeded_ACU', () => {
     expect(result.droppedKeys).toEqual(['附加书\u00001']);
     expect(notify).toHaveBeenCalledOnce();
   });
+
+  it('同档估算精确命中时通过邻近试探在 2 次渲染复核内收敛', async () => {
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      bookName: '附加书',
+      uid: i + 1,
+      type: 'keyword',
+      content: `E${String(i).padStart(2, '0')}:${'x'.repeat(16)}`,
+    }));
+    const renderCalls: number[] = [];
+    const renderFrom = (dropped: ReadonlySet<string>) => {
+      renderCalls.push(dropped.size);
+      return [{
+        role: 'user',
+        content: entries
+          .filter(e => !dropped.has(`${e.bookName}\u0000${e.uid}`))
+          .map(e => e.content)
+          .join(''),
+      }];
+    };
+
+    // 20 条 * 20 字 = 400 字；上限 300 需精确删 5 条。
+    // renderCalls: 初始(不走 renderMessages) -> 整档试探(20) -> 估算(5) -> 邻近向下试探(4)，共 3 次 renderMessages 调用即收敛。
+    const result = await trimWorldbookContextIfNeeded_ACU({
+      limitTokens: 300,
+      initialMessages: [{ role: 'user', content: entries.map(e => e.content).join('') }],
+      sources: [{ entries, occurrences: 1, primaryBookName: '主书' }],
+      renderMessages: renderFrom,
+      sourceLabel: '填表',
+      countTokens: charCountTokens,
+      rng: () => 0.1,
+    });
+
+    expect(result.droppedKeys).toHaveLength(5);
+    expect(result.afterTokens).toBe(300);
+    expect(renderCalls).toEqual([20, 5, 4]);
+  });
 });
