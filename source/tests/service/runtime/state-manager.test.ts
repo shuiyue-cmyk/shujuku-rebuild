@@ -314,6 +314,19 @@ describe('resolveGenerationContextForEnded_ACU — 并发结束配对', () => {
       context: normal,
     });
   });
+
+  it('歧义后新发起的正常前台生成不被 60s 隔离误杀，切聊也重置隔离', () => {
+    recordGenerationContext_ACU('normal', {}, false, pre0);
+    recordGenerationContext_ACU('quiet', { quiet_prompt: '后台任务' }, false, pre0);
+    expect(resolveGenerationContextForEnded_ACU(endedAfterOutput).status).toBe('ambiguous');
+
+    const freshNormal = recordGenerationContext_ACU('normal', {}, false, pre1);
+    expect(resolveGenerationContextForEnded_ACU(endedAfterOutput)).toEqual({
+      status: 'matched',
+      context: freshNormal,
+    });
+    expect(generationGate_ACU.generationEndMatchQuarantineUntil_ACU).toBe(0);
+  });
 });
 
 // ═══ isQuietLikeGeneration_ACU ═══

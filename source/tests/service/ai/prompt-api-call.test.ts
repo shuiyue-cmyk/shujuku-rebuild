@@ -1090,6 +1090,31 @@ describe('handleApiResponse_ACU 响应解析', () => {
     expect(text).not.toHaveBeenCalled();
   });
 
+  it('逐块读取成功后释放 reader 锁且不取消流', async () => {
+    const chunks = [new TextEncoder().encode('data: {"choices":[{"delta":{"content":"好"}}]}\ndata: [DONE]\n')];
+    const cancel = vi.fn(async () => {});
+    const releaseLock = vi.fn();
+    const result = await handleApiResponse_ACU({
+      text: vi.fn(),
+      body: { getReader: () => ({ read: async () => (chunks.length ? { done: false, value: chunks.shift() } : { done: true, value: undefined }), cancel, releaseLock }) },
+    }, true, undefined, { onProgress: vi.fn() });
+    expect(result).toBe('好');
+    expect(cancel).not.toHaveBeenCalled();
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it('逐块读取出错时取消 reader 并释放锁，错误原样抛出', async () => {
+    const cancel = vi.fn(async () => { throw new Error('cancel 失败应被吞掉'); });
+    const releaseLock = vi.fn(() => { throw new Error('releaseLock 失败应被吞掉'); });
+    const readError = Object.assign(new Error('流中断'), { name: 'AbortError' });
+    await expect(handleApiResponse_ACU({
+      text: vi.fn(),
+      body: { getReader: () => ({ read: async () => { throw readError; }, cancel, releaseLock }) },
+    }, true, undefined, { onProgress: vi.fn() })).rejects.toBe(readError);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+  });
+
   it('R8-07：不发 [DONE] 但有 finish_reason 的 OpenAI 兼容流按完整处理', async () => {
     const result = await handleApiResponse_ACU({
       text: async () => ['data: {"choices":[{"delta":{"content":"甲"}}]}', 'data: {"choices":[{"delta":{"content":"乙"},"finish_reason":"stop"}]}', ''].join('\n'),

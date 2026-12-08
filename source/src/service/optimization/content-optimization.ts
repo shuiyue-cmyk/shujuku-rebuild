@@ -62,6 +62,7 @@ import {
 import { isAiFloor_ACU } from '../../shared/ai-floor';
 import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-template-guard';
 import { runWithAbortSignal_ACU } from '../../shared/abort-signal';
+import { abortableDelay } from '../../shared/abortable-delay';
 import { normalizeContextLimitTokens_ACU } from '../../shared/token-estimate';
 import {
   createWorldbookRenderSnapshot_ACU,
@@ -325,7 +326,7 @@ import {
            // 等待一段时间后重试（指数退避：1秒、2秒、4秒...）
            const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
            logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重试...`);
-           await new Promise(resolve => setTimeout(resolve, delayMs));
+           await abortableDelay(delayMs, abortController.signal);
          }
        }
      }
@@ -400,7 +401,7 @@ import {
          
          const delayMs = Math.min(1000 * Math.pow(2, parseAttempt - 1), 10000);
          logDebug_ACU(`[正文优化] 等待 ${delayMs}ms 后重新请求优化结果...`);
-         await new Promise(resolve => setTimeout(resolve, delayMs));
+         await abortableDelay(delayMs, abortController.signal);
          assertRunNotCancelled();
 
          try {

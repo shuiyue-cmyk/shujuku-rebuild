@@ -573,13 +573,20 @@ export class RetryableAiResponseError_ACU extends Error {
     if (!reader) return await response.text();
     const decoder = new TextDecoder();
     let text = '';
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      try { onProgress!(); } catch { /* 进度回调异常不允许影响读取。 */ }
-      text += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        try { onProgress!(); } catch { /* 进度回调异常不允许影响读取。 */ }
+        text += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+      }
+      return text + decoder.decode();
+    } catch (error) {
+      await Promise.resolve(reader.cancel?.()).catch(() => {});
+      throw error;
+    } finally {
+      try { reader.releaseLock(); } catch { /* 释放锁失败不影响读取结果。 */ }
     }
-    return text + decoder.decode();
   }
 
   async function parseStreamResponse_ACU(response: any, onUsage?: (usage: AiUsageMetadata_ACU) => void, onProgress?: () => void) {

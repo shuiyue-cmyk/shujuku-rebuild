@@ -546,7 +546,7 @@ function resolvePromptRowWindow_ACU(
             const content = await getCombinedWorldbookContent_ACU(worldbookScanText, {
                 ...worldbookOptions,
                 readContext,
-                entriesByBook: await buildSharedEntriesByBook_ACU(readContext, readScopeNames),
+                entriesByBook: sharedEntriesByBook,
                 includeGeneratedEntries: true,
                 entryScope: (entry: any) => scopedKeys.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`),
             });

@@ -669,4 +669,32 @@ describe('G05-05 外置文件删除的存在性探测（只有明确 404 才视�
     const uploadCalls = fetchMock.mock.calls.filter(call => String(call[0]).startsWith('/api/files/upload'));
     expect(uploadCalls.length).toBe(1);
   });
+
+  it('探测优先使用 HEAD，遇 405 回退 GET 并取消 body 读取', async () => {
+    const cancel = vi.fn(async () => {});
+    const methods: string[] = [];
+    const fetchMock = vi.fn(async (input: any, init: any) => {
+      const url = String(input);
+      if (url.startsWith('/api/files/delete')) {
+        return { ok: false, status: 404, statusText: 'Not Found', text: async () => 'no such file' };
+      }
+      if (url.includes(targetPath)) {
+        const method = String(init?.method || 'GET');
+        methods.push(method);
+        if (method === 'HEAD') {
+          return { ok: false, status: 405, statusText: 'Method Not Allowed', text: async () => '' };
+        }
+        return { ok: true, status: 200, statusText: 'OK', body: { cancel }, text: async () => '{}' };
+      }
+      throw new Error(`意外请求: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await deleteVectorIndexFile_ACU(targetPath);
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('文件仍存在');
+    expect(methods).toEqual(['HEAD', 'GET']);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
 });

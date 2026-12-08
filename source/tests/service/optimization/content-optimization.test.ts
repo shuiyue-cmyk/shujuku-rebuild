@@ -326,6 +326,30 @@ describe('performContentOptimization_ACU', () => {
     expect(seenSignal?.aborted).toBe(true);
   });
 
+  it('重试退避等待期间取消会立即终止，无需等满退避时间', async () => {
+    vi.useFakeTimers();
+    try {
+      const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
+      mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 3, promptGroup: [{ role: 'user', content: '$CONTENT' }] };
+      const mod = await import('../../../src/service/optimization/content-optimization');
+      vi.mocked(callAIWithPreset_ACU).mockRejectedValue(new Error('网络错误'));
+
+      const run = mod.performContentOptimization_ACU('原始内容', { currentLoop: 1 });
+      const settled = run.then(() => 'resolved', (error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callAIWithPreset_ACU).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      mod.cancelContentOptimization_ACU('测试取消');
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(settled).resolves.toBe('用户终止正文优化');
+      expect(callAIWithPreset_ACU).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('R8-11：之前的取消不影响之后新发起的优化', async () => {
     const { callAIWithPreset_ACU } = await import('../../../src/service/ai/api-call');
     mockSettings.contentOptimizationSettings = { maxOptimizations: 10, loopCount: 1, retryCount: 1, promptGroup: [{ role: 'user', content: '$CONTENT' }] };

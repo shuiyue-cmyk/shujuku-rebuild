@@ -277,3 +277,69 @@ describe('api-call-log persistence', () => {
     expect(getAllApiCallLogs_ACU().map(e => e.model)).toEqual(['old-model', 'new-model']);
   });
 });
+
+describe('api-call-log 总字符预算与持久化防抖', () => {
+  const fallbackKey = 'acu_api_call_log_entries_v1';
+
+  it('总字符超预算时淘汰最旧条目并保留最新条目', () => {
+    const bigText = 'x'.repeat(400_000);
+    const ids: number[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      const id = startApiCallLog_ACU({ channel: 'direct', kind: 'chat', source: '填表', model: `m-${i}`, url: 'https://api.example.com', requestBody: bigText });
+      finishApiCallLog_ACU(id, { status: 'success', httpStatus: 200, responseText: bigText });
+      ids.push(id);
+    }
+    const logs = getAllApiCallLogs_ACU();
+    expect(logs.length).toBeLessThan(40);
+    expect(logs.length).toBeGreaterThan(1);
+    expect(logs[logs.length - 1].id).toBe(ids[ids.length - 1]);
+    const total = logs.reduce((sum, e) => sum + (e.requestBodyText?.length ?? 0) + (e.responseText?.length ?? 0), 0);
+    expect(total).toBeLessThanOrEqual(20_000_000);
+  });
+
+  it('小条目仍按容量 FIFO，不受字符预算影响', () => {
+    const capacity = getApiCallLogCapacity_ACU();
+    for (let i = 0; i < capacity + 5; i += 1) {
+      startApiCallLog_ACU({ channel: 'direct', kind: 'chat', source: '填表', model: `m-${i}`, url: 'https://api.example.com' });
+    }
+    const logs = getAllApiCallLogs_ACU();
+    expect(logs).toHaveLength(capacity);
+    expect(logs[0].model).toBe('m-5');
+  });
+
+  it('持久化按 300ms 窗口合并，flush 立即落盘', async () => {
+    vi.useFakeTimers();
+    try {
+      const setItem = vi.spyOn(Storage.prototype, 'setItem');
+      const persistWrites = () => setItem.mock.calls.filter(([key]) => key === fallbackKey).length;
+
+      const id = startApiCallLog_ACU({ channel: 'direct', kind: 'chat', source: '填表', model: 'm', url: 'https://api.example.com' });
+      updateApiCallLog_ACU(id, { httpStatus: 200 });
+      finishApiCallLog_ACU(id, { status: 'success', responseText: 'ok' });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(persistWrites()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(persistWrites()).toBe(1);
+
+      updateApiCallLog_ACU(id, { responseText: 'later' });
+      await flushApiCallLogPersistence_ACU();
+      expect(persistWrites()).toBe(2);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(persistWrites()).toBe(2);
+      setItem.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('清空优先于尚在防抖中的保存', async () => {
+    startApiCallLog_ACU({ channel: 'direct', kind: 'chat', source: '填表', model: 'm', url: 'https://api.example.com' });
+    await flushApiCallLogPersistence_ACU();
+    expect(localStorage.getItem(fallbackKey)).not.toBeNull();
+
+    updateApiCallLog_ACU(1, { httpStatus: 200 });
+    clearApiCallLogs_ACU();
+    await flushApiCallLogPersistence_ACU();
+    expect(localStorage.getItem(fallbackKey)).toBeNull();
+  });
+});

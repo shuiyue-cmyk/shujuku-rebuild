@@ -210,6 +210,8 @@ describe('openVisualizerSurface_ACU', () => {
     type(textarea, '紧张');
     await Promise.resolve();
     expect(visualizer.dirty).toBe(true);
+    textarea.dispatchEvent(new Event('blur'));
+    await Promise.resolve();
     expect(visualizer.currentSheet.content[1][2]).toBe('紧张');
 
     document.querySelector<HTMLButtonElement>('[data-ub-viz-close]')!.click();
@@ -324,6 +326,7 @@ describe('openVisualizerSurface_ACU', () => {
     const textarea = Array.from(surface.querySelectorAll<HTMLTextAreaElement>('textarea')).find(item => item.value === '状态 51')!;
     expect(document.activeElement).toBe(textarea);
     type(textarea, '已更新');
+    textarea.dispatchEvent(new Event('blur'));
     await Promise.resolve();
     expect(visualizer.currentSheet.content[51][2]).toBe('已更新');
     mount.__resetAcuV2MountForTests();

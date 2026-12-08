@@ -500,4 +500,16 @@ describe('R7-02：同一本书的读改写串行化', () => {
     expect(results.map(result => result.status)).toEqual(['rejected', 'fulfilled']);
     expect(read().entries[0].comment).toBe('成功');
   });
+
+  it('createLorebookEntries 保留调用方传入的 display_index，未传时回退为 uid', async () => {
+    const { ctx, read } = buildAsyncBookContext();
+    const backend = createNativeStBackend_ACU(() => ctx);
+    const created = await backend.createLorebookEntries('书A', [
+      { comment: '自定义序号', content: 'x', display_index: 42 },
+      { comment: '默认序号', content: 'y' },
+    ]);
+    const [uidA, uidB] = created.new_uids;
+    expect(read().entries[uidA].displayIndex).toBe(42);
+    expect(read().entries[uidB].displayIndex).toBe(uidB);
+  });
 });

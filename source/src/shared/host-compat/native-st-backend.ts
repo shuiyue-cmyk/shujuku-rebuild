@@ -89,6 +89,8 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
             return settingsSnapshot;
         }
         const api = ctx();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
         try {
             const headers: Record<string, string> = typeof api?.getRequestHeaders === 'function'
                 ? api.getRequestHeaders()
@@ -97,6 +99,7 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
                 method: 'POST',
                 headers: { ...headers, 'Content-Type': 'application/json' },
                 body: '{}',
+                ...(controller ? { signal: controller.signal } : {}),
             });
             if (!res.ok) {
                 logWarn_ACU(`[NativeStBackend] /api/settings/get 返回 ${res.status}，世界书列表暂不可用`);
@@ -127,6 +130,8 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
         } catch (e) {
             logWarn_ACU('[NativeStBackend] 获取 /api/settings/get 失败', e);
             return null;
+        } finally {
+            if (timer !== null) clearTimeout(timer);
         }
     }
 
@@ -246,9 +251,9 @@ export function createNativeStBackend_ACU(getStApi: GetStApi_ACU): NativeStBacke
             const uid = nextUid++;
             data.entries[uid] = {
                 uid,
+                displayIndex: uid,
                 ...buildNativeEntryDefaults_ACU(),
                 ...oldPatchToNativePatch_ACU(patch ?? {}),
-                displayIndex: uid,
             };
             newUids.push(uid);
         }

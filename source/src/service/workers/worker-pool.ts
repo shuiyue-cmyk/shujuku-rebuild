@@ -47,8 +47,9 @@ function getWorkerCode(): string {
       child.fail = root;
       queue.push(child);
     }
-    while (queue.length) {
-      const cur = queue.shift();
+    let queueHead = 0;
+    while (queueHead < queue.length) {
+      const cur = queue[queueHead++];
       for (const ch of Object.keys(cur.next)) {
         const child = cur.next[ch];
         let f = cur.fail;
@@ -83,26 +84,28 @@ function getWorkerCode(): string {
         let base = baseScanText.toLowerCase();
         const baseFoundSet = trie && uniqKeywords.length ? ahoSearch(base, trie) : new Set();
         const triggered = new Set(triggeredIndexes);
+        const accumulatedFoundSet = new Set(baseFoundSet);
+        const scannedTriggered = new Set();
         let keywordRemaining = keywordEntries.slice();
         let depth = 0;
         const MAX_DEPTH = 10;
         while (depth < MAX_DEPTH) {
           depth++;
-          // 构建 fullSearchText
-          let recursionContent = '';
-          for (const index of triggered) {
-            const ent = allEntries[index];
-            if (ent && !ent.prevent_recursion) recursionContent += '\\n' + (ent.content || '');
-          }
-          const fullText = (base + '\\n' + recursionContent.toLowerCase());
-          let foundSet = new Set();
           if (trie && uniqKeywords.length) {
-            foundSet = ahoSearch(fullText, trie);
+            for (const index of triggered) {
+              if (scannedTriggered.has(index)) continue;
+              scannedTriggered.add(index);
+              const ent = allEntries[index];
+              if (ent && !ent.prevent_recursion && ent.content) {
+                const deltaFound = ahoSearch(String(ent.content).toLowerCase(), trie);
+                for (const kwIdx of deltaFound) accumulatedFoundSet.add(kwIdx);
+              }
+            }
           }
           let changed = false;
           const nextRemaining = [];
           for (const entry of keywordRemaining) {
-            const matches = allEntries[entry.index].exclude_recursion ? baseFoundSet : foundSet;
+            const matches = allEntries[entry.index].exclude_recursion ? baseFoundSet : accumulatedFoundSet;
             if (entry.keywords.some(kw => matches.has(kwToIdx.get(kw)))) {
               triggered.add(entry.index);
               changed = true;
@@ -128,6 +131,11 @@ function getWorkerCode(): string {
     }
   };
   `;
+}
+
+/** 仅供测试：暴露内联 Worker 脚本以直接验证词法扫描逻辑。 */
+export function __getWorkerCodeForTests_ACU(): string {
+  return getWorkerCode();
 }
 
 let workerTimeoutCount = 0;

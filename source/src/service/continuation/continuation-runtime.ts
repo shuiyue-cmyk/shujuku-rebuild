@@ -3,7 +3,7 @@ import { getActiveChatStorageIdentity_ACU } from '../../data/storage/chat-histor
 import { FirstFloorContinuationStore_ACU } from './continuation-store';
 import { CONTINUATION_FIRST_FLOOR_FIELD_ACU, buildMigratedContinuationEnvelope_ACU, stripLegacyContinuationLoopFields_ACU, validateContinuationSettings_ACU } from './continuation-store';
 import { CONTINUATION_PROMPT_FORCE_DEFAULT_VERSION_V39_ACU, buildDefaultContinuationSettings_ACU } from './defaults';
-import { ContinuationOrchestrator_ACU, type ContinuationPlanningContext_ACU } from './continuation-orchestrator';
+import { ContinuationOrchestrator_ACU, disposeContinuationOrchestrator_ACU, type ContinuationPlanningContext_ACU } from './continuation-orchestrator';
 import { ContinuationOutlinePlanner_ACU } from './outline-planner';
 import { StageExecutionEngine_ACU, type ContinuationExecutionSnapshot_ACU } from './stage-execution-engine';
 import { ContinuationAgentTurnPlanner_ACU } from './agent/agent-main-loop';
@@ -303,6 +303,8 @@ function createRuntime_ACU(): ContinuationRuntime_ACU {
     },
     dispose: () => {
       unregister();
+      bridge.dispose();
+      disposeContinuationOrchestrator_ACU();
       if (runtime_ACU?.orchestrator === orchestrator) runtime_ACU = null;
     },
   };

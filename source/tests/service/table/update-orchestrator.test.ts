@@ -265,13 +265,6 @@ vi.mock('../../../src/service/table/sql-table-service', async (importOriginal) =
   };
 });
 
-const mockRunTableUpdateApplyWithScopeLock = vi.fn(async (_scopeKey: string, fn: any) => await fn());
-const mockBuildTableUpdateApplyScopeKey = vi.fn(() => 'test-scope');
-vi.mock('../../../src/service/table/table-update-queue', () => ({
-  runTableUpdateApplyWithScopeLock_ACU: (...args: any[]) => mockRunTableUpdateApplyWithScopeLock(...args),
-  buildTableUpdateApplyScopeKey_ACU: (...args: any[]) => mockBuildTableUpdateApplyScopeKey(...args),
-}));
-
 const mockRunTableWriteTransaction = vi.fn(async (options: any, task: any) => task({
   transactionId: 'tx-test',
   chatKey: 'test-chat',
@@ -5350,7 +5343,6 @@ describe('collectGroupFillResponse_ACU', () => {
     expect(prepareOptions.agentGreenlights).not.toBe(pendingGreenlights);
     expect(mockParseAndApplyTableEdits).not.toHaveBeenCalled();
     expect(mockSaveIndependentTable).not.toHaveBeenCalled();
-    expect(mockRunTableUpdateApplyWithScopeLock).not.toHaveBeenCalled();
     expect(mockEnqueueSummaryVectorIndexFlush).not.toHaveBeenCalled();
   });
 
@@ -6058,7 +6050,6 @@ describe('applyUnifiedGroupFillResponses_ACU', () => {
     ]);
     expect(savePayload.operations.some((operation: any) => operation.kind === 'data_replace')).toBe(false);
     expect(mockSaveIndependentTable).not.toHaveBeenCalled();
-    expect(mockRunTableUpdateApplyWithScopeLock).not.toHaveBeenCalled();
     expect(mockEnqueueSummaryVectorIndexFlush).not.toHaveBeenCalled();
     // 世界书刷新正常时统一路径的向量收尾照常执行（非纪要表只到 ensure，不入队 flush）。
     expect(mockEnsureSummaryVectorMirrorAfterTableFill).toHaveBeenCalledTimes(1);

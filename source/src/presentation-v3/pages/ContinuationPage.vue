@@ -982,6 +982,8 @@ watchChatChanged_ACU(() => {
 
 watch(useChatMutationTick(), refreshAfterChatMutation);
 
+let suppressNextDraftSave = false;
+
 watch([runtimeSettingsIdentity, runtime.settings], ([sourceIdentity, settings]) => {
   // settings 与聊天身份一起提交：迟到的 A 结果不得重建 B 的草稿
   const identity = String(sourceIdentity ?? currentDraftChatIdentity());
@@ -997,12 +999,22 @@ watch([runtimeSettingsIdentity, runtime.settings], ([sourceIdentity, settings]) 
     lastPersistedSettingsJson = persistedJson;
     return;
   }
-  settingsDraft.value = settings ? cloneSettings(settings) : null;
+  const nextDraft = settings ? cloneSettings(settings) : null;
+  if (nextDraft !== null && nextDraft !== settingsDraft.value) suppressNextDraftSave = true;
+  settingsDraft.value = nextDraft;
   lastPersistedSettingsJson = persistedJson;
 }, { immediate: true });
 
+// 首次 immediate 同步在注册深监听前已执行完毕，先归零标志避免吃掉首次用户编辑。
+suppressNextDraftSave = false;
+
 watch(settingsDraft, () => {
-  if (settingsDraft.value) scheduleSettingsSave();
+  if (!settingsDraft.value) return;
+  if (suppressNextDraftSave) {
+    suppressNextDraftSave = false;
+    if (JSON.stringify(settingsDraft.value) === lastPersistedSettingsJson) return;
+  }
+  scheduleSettingsSave();
 }, { deep: true });
 
 watch(() => `${runtime.activeStage.value?.stageId ?? ''}:${runtime.activeRevision.value?.revision ?? ''}`, syncOutlineDraft, { immediate: true });

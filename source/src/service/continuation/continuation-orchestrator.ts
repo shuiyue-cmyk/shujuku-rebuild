@@ -3,6 +3,7 @@ import { isAiFloor_ACU } from '../../shared/ai-floor';
 import { sha256HexSync_ACU } from '../../shared/sha256-sync';
 import { buildDefaultContinuationSettings_ACU } from './defaults';
 import { FirstFloorContinuationStore_ACU } from './continuation-store';
+import { compactContinuationTimeline_ACU } from './continuation-timeline';
 import { cursorFromCompletedTurns_ACU, getStableMessageIdentity_ACU, reconcileTaskCursorFromChat_ACU } from './stage-cursor';
 import { hostBoundaryFingerprint_ACU, isHostSendBoundaryIntact_ACU, resolveHostRetryMode_ACU } from './host-retry-mode';
 import { validateLoopTags_ACU } from '../loop/loop-evaluator';
@@ -104,6 +105,17 @@ const epochsByChat_ACU = new Map<string, number>();
  */
 const abortControllersByChat_ACU = new Map<string, AbortController>();
 const deadlineTimersByChat_ACU = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function disposeContinuationOrchestrator_ACU(): void {
+  for (const timer of deadlineTimersByChat_ACU.values()) clearTimeout(timer);
+  deadlineTimersByChat_ACU.clear();
+  for (const controller of abortControllersByChat_ACU.values()) {
+    try { controller.abort(); } catch { /* 卸载清理不向外抛错 */ }
+  }
+  abortControllersByChat_ACU.clear();
+  leasesByChat_ACU.clear();
+  epochsByChat_ACU.clear();
+}
 
 function fail_ACU(code: 'CONTINUATION_OPERATION_BUSY' | 'CONTINUATION_ORIGIN_INSTRUCTION_EMPTY' | 'CONTINUATION_TASK_NOT_FOUND' | 'CONTINUATION_TASK_STATE_INVALID', message: string): never {
   throw new ContinuationValidationError_ACU(createContinuationError_ACU(code, 'persist', message, false));
@@ -389,7 +401,7 @@ function advanceConfirmedTurn_ACU(task: ContinuationTask_ACU, now: number, timel
     ...(messageIdentity?.messageFingerprint !== undefined ? { messageFingerprint: messageIdentity.messageFingerprint } : {}),
   })];
   if (isFinalTurn) entries.push(timeline('stage_completed', now, { stageId: stage.stageId, revision: stage.activeRevision }));
-  return { ...task, updatedAt: now, stages: task.stages.map(item => item.stageId === stage.stageId ? nextStage : item), timeline: entries };
+  return compactContinuationTimeline_ACU({ ...task, updatedAt: now, stages: task.stages.map(item => item.stageId === stage.stageId ? nextStage : item), timeline: entries });
 }
 
 
@@ -761,7 +773,7 @@ export class ContinuationOrchestrator_ACU {
         const now = this.dependencies.now();
         result = {
           ...envelope,
-          activeTask: {
+          activeTask: compactContinuationTimeline_ACU({
             ...task,
             status: 'running',
             updatedAt: now,
@@ -775,7 +787,7 @@ export class ContinuationOrchestrator_ACU {
                 : pendingEvaluationSettings_ACU(envelope.settings),
             },
             timeline: [...task.timeline, this.timeline_ACU('turn_sent', now, { stageId: input.identity.stageId, revision: input.identity.revision, nodeId: input.identity.nodeId, turnId: input.identity.turnId, attemptId: input.identity.attemptId })],
-          },
+          }),
         };
         return result;
       }, { chatIdentity });
@@ -907,10 +919,10 @@ export class ContinuationOrchestrator_ACU {
         const timelineFields = { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, ...(messageIndex !== undefined ? { messageIndex } : {}), errorCode: error.code };
         const retryLimit = pending.evaluationSettings?.generationRetryLimit ?? envelope.settings.generationRetryLimit;
         if (pending.retryCount >= retryLimit) {
-          result = { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, stopReason: 'generation_retry_exhausted', lastError: { ...error, retryable: false }, pendingHostTurn: { ...pending, status: 'exhausted' }, timeline: [...task.timeline, this.timeline_ACU('failed', now, timelineFields)] } };
+          result = { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'paused', updatedAt: now, stopReason: 'generation_retry_exhausted', lastError: { ...error, retryable: false }, pendingHostTurn: { ...pending, status: 'exhausted' }, timeline: [...task.timeline, this.timeline_ACU('failed', now, timelineFields)] }) };
           return result;
         }
-        result = { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, lastError: error, pendingHostTurn: { ...pending, retryCount: pending.retryCount + 1, status: 'retry_ready' }, timeline: [...task.timeline, this.timeline_ACU('turn_retry', now, timelineFields)] } };
+        result = { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'paused', updatedAt: now, lastError: error, pendingHostTurn: { ...pending, retryCount: pending.retryCount + 1, status: 'retry_ready' }, timeline: [...task.timeline, this.timeline_ACU('turn_retry', now, timelineFields)] }) };
         return result;
       }, { chatIdentity });
       this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'generation_evaluate');
@@ -940,7 +952,7 @@ export class ContinuationOrchestrator_ACU {
         }
         const now = this.dependencies.now();
         const error = createContinuationError_ACU('CONTINUATION_TASK_STATE_INVALID', 'generation_evaluate', '宿主生成被中止，可重试当前轮次', true);
-        result = { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, lastError: error, pendingHostTurn: { ...pending, status: 'retry_ready' }, timeline: [...task.timeline, this.timeline_ACU('turn_retry', now, { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, errorCode: error.code })] } };
+        result = { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'paused', updatedAt: now, lastError: error, pendingHostTurn: { ...pending, status: 'retry_ready' }, timeline: [...task.timeline, this.timeline_ACU('turn_retry', now, { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, errorCode: error.code })] }) };
         return result;
       }, { chatIdentity });
       this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'generation_evaluate');
@@ -1395,7 +1407,7 @@ export class ContinuationOrchestrator_ACU {
       const at = this.dependencies.now();
       const revision = freezePlannedStageRevision_ACU(createPlannedStageRevision_ACU(validated, nextRevisionNumber, 'manual_replan', reasonNote, at));
       const nextStage = { ...activeStage, activeRevision: nextRevisionNumber, revisions: [...activeStage.revisions, revision] };
-      return { ...env, activeTask: { ...t, status: endStatus, updatedAt: at, lastError: null, stages: t.stages.map(item => item.stageId === nextStage.stageId ? nextStage : item), timeline: [...t.timeline, this.timeline_ACU('outline_ready', at, { stageId: nextStage.stageId, revision: nextRevisionNumber })] } };
+      return { ...env, activeTask: compactContinuationTimeline_ACU({ ...t, status: endStatus, updatedAt: at, lastError: null, stages: t.stages.map(item => item.stageId === nextStage.stageId ? nextStage : item), timeline: [...t.timeline, this.timeline_ACU('outline_ready', at, { stageId: nextStage.stageId, revision: nextRevisionNumber })] }) };
     }, guardForTask_ACU(chatIdentity, task));
     return { summary };
   }
@@ -1419,7 +1431,7 @@ export class ContinuationOrchestrator_ACU {
       const now = this.dependencies.now();
       const revision = createPlannedStageRevision_ACU(planned.outline, 1, 'initial', instruction, now);
       const nextStage = stageForOutline_ACU(stageId, stageNumber, planned.requiresReview ? revision : acceptPlannedStageRevision_ACU(revision, env.settings), planned.requiresReview ? 'awaiting_review' : 'running');
-      result = { ...env, activeTask: { ...t, status: planned.requiresReview ? 'awaiting_outline_review' : endStatus, updatedAt: now, activeStageId: stageId, runStageCount: stageNumber, stages: [...t.stages, nextStage], lastError: null, timeline: [...t.timeline, this.timeline_ACU('outline_ready', now, { stageId, revision: 1 })] } };
+      result = { ...env, activeTask: compactContinuationTimeline_ACU({ ...t, status: planned.requiresReview ? 'awaiting_outline_review' : endStatus, updatedAt: now, activeStageId: stageId, runStageCount: stageNumber, stages: [...t.stages, nextStage], lastError: null, timeline: [...t.timeline, this.timeline_ACU('outline_ready', now, { stageId, revision: 1 })] }) };
       return result;
     }, guardForTask_ACU(chatIdentity, task));
     return {
@@ -1460,7 +1472,7 @@ export class ContinuationOrchestrator_ACU {
       const at = this.dependencies.now();
       const revision = createPlannedStageRevision_ACU(planned.outline, 1, 'auto_next_stage', instruction, at);
       const nextStage = stageForOutline_ACU(nextStageId, stageNumber, planned.requiresReview ? revision : acceptPlannedStageRevision_ACU(revision, env.settings), planned.requiresReview ? 'awaiting_review' : 'running');
-      result = { ...env, activeTask: { ...t, status: planned.requiresReview ? 'awaiting_outline_review' : endStatus, updatedAt: at, activeStageId: nextStageId, runStageCount: stageNumber, stages: [...t.stages, nextStage], lastError: null, timeline: [...t.timeline, this.timeline_ACU('outline_ready', at, { stageId: nextStageId, revision: 1 })] } };
+      result = { ...env, activeTask: compactContinuationTimeline_ACU({ ...t, status: planned.requiresReview ? 'awaiting_outline_review' : endStatus, updatedAt: at, activeStageId: nextStageId, runStageCount: stageNumber, stages: [...t.stages, nextStage], lastError: null, timeline: [...t.timeline, this.timeline_ACU('outline_ready', at, { stageId: nextStageId, revision: 1 })] }) };
       return result;
     }, guardForTask_ACU(chatIdentity, task));
     return {
@@ -1497,7 +1509,7 @@ export class ContinuationOrchestrator_ACU {
       const acceptConstraints: ContinuationReplanConstraints_ACU = { previousOutline: current.outline, completedTurns: stage.completedTurns, expectedRemainingTurns: planned.outline.totalTurns - stage.completedTurns };
       const accepted = planned.requiresReview ? pending : acceptPlannedStageRevision_ACU(pending, env.settings, acceptConstraints);
       const nextStage = { ...activeStage, status: (planned.requiresReview ? 'awaiting_review' : 'running') as ContinuationStage_ACU['status'], activeRevision: nextRevisionNumber, revisions: [...activeStage.revisions, accepted] };
-      result = { ...env, activeTask: { ...t, status: planned.requiresReview ? 'awaiting_outline_review' : endStatus, updatedAt: at, lastError: null, stages: t.stages.map(item => item.stageId === nextStage.stageId ? nextStage : item), timeline: [...t.timeline, this.timeline_ACU('outline_ready', at, { stageId: nextStage.stageId, revision: nextRevisionNumber })] } };
+      result = { ...env, activeTask: compactContinuationTimeline_ACU({ ...t, status: planned.requiresReview ? 'awaiting_outline_review' : endStatus, updatedAt: at, lastError: null, stages: t.stages.map(item => item.stageId === nextStage.stageId ? nextStage : item), timeline: [...t.timeline, this.timeline_ACU('outline_ready', at, { stageId: nextStage.stageId, revision: nextRevisionNumber })] }) };
       return result;
     }, guardForTask_ACU(chatIdentity, task));
     return {
@@ -1523,7 +1535,7 @@ export class ContinuationOrchestrator_ACU {
       await this.dependencies.store.updatePersistedAtomically(current => {
         const envelope = this.requireEnvelope_ACU(current);
         const task = this.requireTask_ACU(envelope);
-        return { ...envelope, activeTask: { ...task, status: 'abandoned', updatedAt: this.dependencies.now(), stopReason: 'manual', timeline: [...task.timeline, this.timeline_ACU('stopped', this.dependencies.now())] } };
+        return { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'abandoned', updatedAt: this.dependencies.now(), stopReason: 'manual', timeline: [...task.timeline, this.timeline_ACU('stopped', this.dependencies.now())] }) };
       }, sourceGuard);
     });
     return this.createTask(input);
@@ -1561,7 +1573,7 @@ export class ContinuationOrchestrator_ACU {
         if (lease && !this.isLeaseCurrent_ACU(chatIdentity, lease)) return envelope;
         const task = this.requireTask_ACU(envelope);
         if (task.taskId !== taskId || task.stopReason !== null || !['running', 'paused', 'failed'].includes(task.status)) return envelope;
-        return { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: this.dependencies.now(), lastError, timeline: [...task.timeline, this.timeline_ACU('failed', this.dependencies.now(), { errorCode: lastError.code })] } };
+        return { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'paused', updatedAt: this.dependencies.now(), lastError, timeline: [...task.timeline, this.timeline_ACU('failed', this.dependencies.now(), { errorCode: lastError.code })] }) };
       }, { chatIdentity });
     } catch { /* Preserve the primary error; a later guarded operation exposes persistence failure. */ }
   }
@@ -1724,7 +1736,7 @@ export class ContinuationOrchestrator_ACU {
     const task = this.requireTask_ACU(envelope);
     // 停止即放弃对等待中宿主生成的归属；清掉等待轮，之后继续/恢复不会被它卡死。
     const pendingHostTurn = task.pendingHostTurn?.status === 'awaiting_generation' ? null : task.pendingHostTurn;
-    return { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, stopReason: reason, ...(pendingHostTurn !== task.pendingHostTurn ? { pendingHostTurn } : {}), timeline: [...task.timeline, this.timeline_ACU('stopped', now)] } };
+    return { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'paused', updatedAt: now, stopReason: reason, ...(pendingHostTurn !== task.pendingHostTurn ? { pendingHostTurn } : {}), timeline: [...task.timeline, this.timeline_ACU('stopped', now)] }) };
   }
 
   private async pauseHostTurn_ACU(identity: TurnAttemptIdentity_ACU, code: 'CONTINUATION_HOST_INPUT_UNAVAILABLE' | 'CONTINUATION_TASK_STATE_INVALID', message: string, stopReason: 'host_input_unavailable' | 'state_invalid'): Promise<ContinuationOrchestratorResult_ACU> {
@@ -1744,7 +1756,7 @@ export class ContinuationOrchestrator_ACU {
         }
         const now = this.dependencies.now();
         const error = createContinuationError_ACU(code, 'host_send', message, false);
-        result = { ...envelope, activeTask: { ...task, status: 'paused', updatedAt: now, stopReason, lastError: error, pendingHostTurn: { ...pending, status: retryNotSent ? 'retry_ready' : 'exhausted' }, timeline: [...task.timeline, this.timeline_ACU('failed', now, { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, errorCode: error.code })] } };
+        result = { ...envelope, activeTask: compactContinuationTimeline_ACU({ ...task, status: 'paused', updatedAt: now, stopReason, lastError: error, pendingHostTurn: { ...pending, status: retryNotSent ? 'retry_ready' : 'exhausted' }, timeline: [...task.timeline, this.timeline_ACU('failed', now, { stageId: identity.stageId, revision: identity.revision, nodeId: identity.nodeId, turnId: identity.turnId, attemptId: identity.attemptId, errorCode: error.code })] }) };
         return result;
       }, { chatIdentity });
       this.assertLeaseCurrent_ACU(currentChatIdentity, lease, 'host_send');

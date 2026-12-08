@@ -49,9 +49,9 @@ describe('cleanupWorldbookEntriesAfterDataDeletion_ACU', () => {
     ]);
     const count = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
     expect(count).toBe(5);
-    expect(mockDeleteEntries).toHaveBeenCalledTimes(2);
-    expect(mockDeleteEntries).toHaveBeenNthCalledWith(1, 'primary-lorebook', [1, 2]);
-    expect(mockDeleteEntries).toHaveBeenNthCalledWith(2, 'primary-lorebook', [3, 4, 5]);
+    expect(mockGetEntries).toHaveBeenCalledTimes(1);
+    expect(mockDeleteEntries).toHaveBeenCalledTimes(1);
+    expect(mockDeleteEntries).toHaveBeenCalledWith('primary-lorebook', [1, 2, 3, 4, 5]);
   });
 
   it('带隔离前缀时匹配带前缀的条目', async () => {
@@ -65,20 +65,12 @@ describe('cleanupWorldbookEntriesAfterDataDeletion_ACU', () => {
     expect(count).toBe(1);
   });
 
-  it('getLorebookEntries 抛错时不中断，返回部分结果', async () => {
+  it('getLorebookEntries 抛错时不抛出异常，返回 0', async () => {
     mockGetTargetLorebook.mockResolvedValue('primary-lorebook');
-    // 第一次调用（Wrapper）成功，第二次调用（PersonsHeader）抛错
-    let callCount = 0;
-    mockGetEntries.mockImplementation(async () => {
-      callCount++;
-      if (callCount === 1) {
-        return [{ uid: 1, comment: 'TavernDB-ACU-WrapperStart' }];
-      }
-      throw new Error('网络错误');
-    });
+    mockGetEntries.mockRejectedValueOnce(new Error('网络错误'));
     const count = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
-    // Wrapper 部分成功删除 1 个，PersonsHeader 部分失败
-    expect(count).toBe(1);
+    expect(count).toBe(0);
+    expect(mockDeleteEntries).not.toHaveBeenCalled();
   });
 
   it('不删除外部导入的 Wrapper、PersonsHeader、Memory 条目', async () => {
@@ -109,8 +101,8 @@ describe('cleanupWorldbookEntriesAfterDataDeletion_ACU', () => {
     ]);
     const count = await cleanupWorldbookEntriesAfterDataDeletion_ACU();
     expect(count).toBe(3);
-    expect(mockDeleteEntries).toHaveBeenCalledTimes(2);
-    expect(mockDeleteEntries).toHaveBeenNthCalledWith(1, 'primary-lorebook', [1, 2]);
-    expect(mockDeleteEntries).toHaveBeenNthCalledWith(2, 'primary-lorebook', [5]);
+    expect(mockGetEntries).toHaveBeenCalledTimes(1);
+    expect(mockDeleteEntries).toHaveBeenCalledTimes(1);
+    expect(mockDeleteEntries).toHaveBeenCalledWith('primary-lorebook', [1, 2, 5]);
   });
 });

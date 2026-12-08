@@ -155,6 +155,36 @@ function openDb_ACU(): Promise<IDBDatabase> {
     });
 }
 
+const HOT_CACHE_TOUCH_INTERVAL_MS_ACU = 60_000;
+
+function isHotCacheTouchDue_ACU(record: VectorIndexHotCacheChunkRecord_ACU, now: number): boolean {
+    return now - Number(record.lastAccessAt || 0) >= HOT_CACHE_TOUCH_INTERVAL_MS_ACU;
+}
+
+/** 只读命中后的访问时间续期：重读存活记录只改 lastAccessAt，绝不覆盖期间被写入的新 payload。尽力而为，失败不影响读取结果。 */
+async function touchHotCacheRecords_ACU(db: IDBDatabase, keys: string[], now: number): Promise<void> {
+    if (keys.length === 0) return;
+    try {
+        await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME_ACU, 'readwrite');
+            const store = tx.objectStore(STORE_NAME_ACU);
+            for (const key of keys) {
+                const request = store.get(key) as IDBRequest<VectorIndexHotCacheChunkRecord_ACU | undefined>;
+                request.onsuccess = () => {
+                    const live = request.result;
+                    if (!live) return;
+                    store.put({ ...live, lastAccessAt: Math.max(Number(live.lastAccessAt || 0), now) });
+                };
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error('续期交火向量热缓存访问时间失败'));
+            tx.onabort = tx.onerror;
+        });
+    } catch {
+        // 访问时间只影响 LRU 淘汰顺序，续期失败可忽略。
+    }
+}
+
 function cloneChunk_ACU(chunk: ChatSummaryVectorIndexChunk_ACU): ChatSummaryVectorIndexChunk_ACU {
     return {
         ...chunk,
@@ -435,35 +465,39 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
             const targetIsolationKey = normalizeSummaryVectorIsolationKey_ACU(manifest.isolationKey);
             const targetSourceTableKey = normalizeKeyPart_ACU(manifest.sourceTableKey);
             const db = await openDb_ACU();
-            const records = await new Promise<Array<VectorIndexHotCacheChunkRecord_ACU>>((resolve, reject) => {
-                const tx = db.transaction(STORE_NAME_ACU, 'readwrite');
-                const store = tx.objectStore(STORE_NAME_ACU);
-                const index = store.index('indexId');
-                const loaded: Array<VectorIndexHotCacheChunkRecord_ACU> = [];
+            let records: Array<VectorIndexHotCacheChunkRecord_ACU>;
+            try {
                 const now = Date.now();
-                const request = index.openCursor(IDBKeyRange.only(targetIndexId));
-                request.onsuccess = () => {
-                    const cursor = request.result;
-                    if (cursor) {
-                        const record = cursor.value as VectorIndexHotCacheChunkRecord_ACU;
-                        if (record.chatKey === targetChatKey
-                            && record.isolationKey === targetIsolationKey
-                            && record.sourceTableKey === targetSourceTableKey
-                            && record.checkpointId === targetCheckpointId
-                            && record.writeGeneration === normalizeKeyPart_ACU(manifest.storageIdentity?.writeGeneration || '')
-                            && record.chunk?.vector?.length > 0) {
-                            record.lastAccessAt = now;
-                            store.put(record);
-                            loaded.push(record);
+                records = await new Promise<Array<VectorIndexHotCacheChunkRecord_ACU>>((resolve, reject) => {
+                    const tx = db.transaction(STORE_NAME_ACU, 'readonly');
+                    const store = tx.objectStore(STORE_NAME_ACU);
+                    const index = store.index('indexId');
+                    const loaded: Array<VectorIndexHotCacheChunkRecord_ACU> = [];
+                    const request = index.openCursor(IDBKeyRange.only(targetIndexId));
+                    request.onsuccess = () => {
+                        const cursor = request.result;
+                        if (cursor) {
+                            const record = cursor.value as VectorIndexHotCacheChunkRecord_ACU;
+                            if (record.chatKey === targetChatKey
+                                && record.isolationKey === targetIsolationKey
+                                && record.sourceTableKey === targetSourceTableKey
+                                && record.checkpointId === targetCheckpointId
+                                && record.writeGeneration === normalizeKeyPart_ACU(manifest.storageIdentity?.writeGeneration || '')
+                                && record.chunk?.vector?.length > 0) {
+                                loaded.push(record);
+                            }
+                            cursor.continue();
                         }
-                        cursor.continue();
-                    }
-                };
-                request.onerror = () => reject(request.error || new Error('读取交火向量热缓存失败（单文件快照）'));
-                tx.oncomplete = () => { db.close(); resolve(loaded); };
-                tx.onerror = () => { db.close(); reject(tx.error || new Error('读取交火向量热缓存事务失败（单文件快照）')); };
-                tx.onabort = tx.onerror;
-            });
+                    };
+                    request.onerror = () => reject(request.error || new Error('读取交火向量热缓存失败（单文件快照）'));
+                    tx.oncomplete = () => resolve(loaded);
+                    tx.onerror = () => reject(tx.error || new Error('读取交火向量热缓存事务失败（单文件快照）'));
+                    tx.onabort = tx.onerror;
+                });
+                await touchHotCacheRecords_ACU(db, records.filter(record => isHotCacheTouchDue_ACU(record, now)).map(record => record.key), now);
+            } finally {
+                db.close();
+            }
             if (records.length === 0) return null;
             // 单文件快照分支没有 chunkRefs 可对照（内容寻址分支按 refs.length 校验），
             // 改用 manifest.chunkCount 作为期望 chunk 数：写入端每个 chunk 恰好落一条记录，
@@ -480,35 +514,30 @@ export async function getSummaryVectorHotCacheChunks_ACU(options: VectorIndexHot
         const refs = getActiveChunkRefs_ACU(manifest);
         if (refs.length === 0) return null;
         const db = await openDb_ACU();
-        const records = await new Promise<Array<VectorIndexHotCacheChunkRecord_ACU | undefined>>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME_ACU, 'readwrite');
-            const store = tx.objectStore(STORE_NAME_ACU);
-            const loaded: Array<VectorIndexHotCacheChunkRecord_ACU | undefined> = [];
-            let pending = refs.length;
-            const finishOne = (): void => {
-                pending -= 1;
-                if (pending === 0) resolve(loaded);
-            };
-            refs.forEach((ref, index) => {
-                const request = store.get(buildRecordKey_ACU(manifest.indexId, ref.chunkId, ref.chunkKey)) as IDBRequest<VectorIndexHotCacheChunkRecord_ACU | undefined>;
-                request.onsuccess = () => {
-                    const record = request.result;
-                    if (record && isRecordCompatible_ACU(record, manifest, ref)) {
-                        record.lastAccessAt = Date.now();
-                        store.put(record);
-                        loaded[index] = record;
-                    }
-                    finishOne();
-                };
-                request.onerror = () => reject(request.error || new Error('读取交火向量热缓存失败'));
+        let records: Array<VectorIndexHotCacheChunkRecord_ACU | undefined>;
+        try {
+            const now = Date.now();
+            records = await new Promise<Array<VectorIndexHotCacheChunkRecord_ACU | undefined>>((resolve, reject) => {
+                const tx = db.transaction(STORE_NAME_ACU, 'readonly');
+                const store = tx.objectStore(STORE_NAME_ACU);
+                const loaded: Array<VectorIndexHotCacheChunkRecord_ACU | undefined> = [];
+                refs.forEach((ref, index) => {
+                    const request = store.get(buildRecordKey_ACU(manifest.indexId, ref.chunkId, ref.chunkKey)) as IDBRequest<VectorIndexHotCacheChunkRecord_ACU | undefined>;
+                    request.onsuccess = () => {
+                        const record = request.result;
+                        if (record && isRecordCompatible_ACU(record, manifest, ref)) loaded[index] = record;
+                    };
+                    request.onerror = () => reject(request.error || new Error('读取交火向量热缓存失败'));
+                });
+                tx.oncomplete = () => resolve(loaded);
+                tx.onerror = () => reject(tx.error || new Error('读取交火向量热缓存事务失败'));
+                tx.onabort = tx.onerror;
             });
-            tx.oncomplete = () => db.close();
-            tx.onerror = () => {
-                db.close();
-                reject(tx.error || new Error('读取交火向量热缓存事务失败'));
-            };
-            tx.onabort = tx.onerror;
-        });
+            const dueKeys = records.filter((record): record is VectorIndexHotCacheChunkRecord_ACU => !!record && isHotCacheTouchDue_ACU(record, now)).map(record => record.key);
+            await touchHotCacheRecords_ACU(db, dueKeys, now);
+        } finally {
+            db.close();
+        }
         if (records.length !== refs.length || records.some((record) => !record)) return null;
         return records
             .map((record) => cloneChunk_ACU(record!.chunk))
@@ -580,6 +609,15 @@ export async function hasSummaryVectorLocalChatData_ACU(chatKey: string): Promis
     }
 }
 
+/** scope 复合索引范围；空段在匹配规则里是通配，isolationKey 为空而 sourceTableKey 非空无法用连续范围表达，退回全表扫描。 */
+function buildScopeKeyRange_ACU(chatKey: string, isolationKey: string, sourceTableKey: string): IDBKeyRange | null {
+    if (!chatKey || typeof IDBKeyRange === 'undefined') return null;
+    if (isolationKey && sourceTableKey) return IDBKeyRange.only([chatKey, isolationKey, sourceTableKey]);
+    if (isolationKey) return IDBKeyRange.bound([chatKey, isolationKey, ''], [chatKey, isolationKey, '\uffff']);
+    if (!sourceTableKey) return IDBKeyRange.bound([chatKey, '', ''], [chatKey, '\uffff', '\uffff']);
+    return null;
+}
+
 /** 返回值即失败通道：false 表示该作用域热缓存未清干净，调用方须据此告警（勿静默吞错）。 */
 export async function deleteSummaryVectorHotCacheByScope_ACU(scope: VectorIndexHotCacheScope_ACU): Promise<boolean> {
     try {
@@ -591,7 +629,10 @@ export async function deleteSummaryVectorHotCacheByScope_ACU(scope: VectorIndexH
         await new Promise<void>((resolve, reject) => {
             const tx = db.transaction(STORE_NAME_ACU, 'readwrite');
             const store = tx.objectStore(STORE_NAME_ACU);
-            const request = store.openCursor();
+            const range = buildScopeKeyRange_ACU(chatKey, isolationKey, sourceTableKey);
+            const request = range && typeof store.index === 'function'
+                ? store.index('scope').openCursor(range)
+                : store.openCursor();
             request.onsuccess = () => {
                 const cursor = request.result;
                 if (cursor) {

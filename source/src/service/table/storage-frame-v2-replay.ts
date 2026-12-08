@@ -2477,6 +2477,105 @@ function serializeLatestReplayInput_ACU(input: [V2FrameRef_ACU[], TableDataObjec
 
 const APPEND_REPLAY_PROOF_MAX_CHARS_ACU = 16_000_000;
 
+type ReplayInput_ACU = [V2FrameRef_ACU[], TableDataObject_ACU | null];
+
+function decimalLength_ACU(index: number): number {
+  let length = 1;
+  for (let rest = index; rest >= 10; rest = Math.floor(rest / 10)) length += 1;
+  return length;
+}
+
+// 与 serializeLatestReplayInput_ACU 同一套拒绝规则，但单趟校验并冻结深拷贝，避免整份 JSON 往返。
+function cloneAndValidatePlainReplayInput_ACU(input: ReplayInput_ACU, maxChars: number): ReplayInput_ACU | null {
+  let remaining = maxChars;
+  const ancestors = new Set<object>();
+  const reject = (): never => { throw new TypeError('Replay input is not cloneable'); };
+  const visit = (key: string | null, keyLength: number, value: unknown): unknown => {
+    remaining -= keyLength + (typeof value === 'string' ? value.length : 2) + 1;
+    if (remaining < 0) reject();
+    if (key !== null) {
+      if ((key === 'kind' && value === 'table_edit_dsl')
+        || (key === 'ddl' && typeof value === 'string' && VOLATILE_REPLAY_SQL_ACU.test(value))
+        || (key === 'statements' && Array.isArray(value)
+          && value.some(statement => typeof statement === 'string' && VOLATILE_REPLAY_SQL_ACU.test(statement)))) {
+        reject();
+      }
+    }
+    switch (typeof value) {
+      case 'string':
+      case 'boolean':
+        return value;
+      case 'number':
+        if (!Number.isFinite(value) || Object.is(value, -0)) reject();
+        return value;
+      case 'object':
+        break;
+      default:
+        return reject();
+    }
+    if (value === null) return null;
+    const isArray = Array.isArray(value);
+    if (!isArray && Object.getPrototypeOf(value) !== Object.prototype) reject();
+    if (ancestors.has(value)) reject();
+    ancestors.add(value);
+    let cloned: unknown;
+    if (isArray) {
+      const source = value as unknown[];
+      const items: unknown[] = new Array(source.length);
+      for (let index = 0; index < source.length; index += 1) {
+        items[index] = visit(null, decimalLength_ACU(index), source[index]);
+      }
+      cloned = items;
+    } else {
+      const source = value as Record<string, unknown>;
+      const entries: Record<string, unknown> = {};
+      for (const entryKey of Object.keys(source)) {
+        const entryValue = visit(entryKey, entryKey.length, source[entryKey]);
+        if (entryKey === '__proto__') {
+          Object.defineProperty(entries, entryKey, { value: entryValue, enumerable: true, writable: true, configurable: true });
+        } else {
+          entries[entryKey] = entryValue;
+        }
+      }
+      cloned = entries;
+    }
+    ancestors.delete(value);
+    return Object.freeze(cloned);
+  };
+  try {
+    return visit(null, 0, input) as ReplayInput_ACU;
+  } catch {
+    return null;
+  }
+}
+
+function isPlainReplayInputEqual_ACU(candidate: unknown, frozen: unknown): boolean {
+  if (typeof frozen !== 'object' || frozen === null) return Object.is(candidate, frozen);
+  if (typeof candidate !== 'object' || candidate === null) return false;
+  if (Array.isArray(frozen)) {
+    if (!Array.isArray(candidate) || candidate.length !== frozen.length) return false;
+    for (let index = 0; index < frozen.length; index += 1) {
+      if (!isPlainReplayInputEqual_ACU(candidate[index], frozen[index])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(candidate) || Object.getPrototypeOf(candidate) !== Object.prototype) return false;
+  const candidateRecord = candidate as Record<string, unknown>;
+  const frozenRecord = frozen as Record<string, unknown>;
+  let candidateKeyCount = 0;
+  for (const key in candidateRecord) {
+    if (!Object.prototype.hasOwnProperty.call(candidateRecord, key)) continue;
+    candidateKeyCount += 1;
+    if (!Object.prototype.hasOwnProperty.call(frozenRecord, key)
+      || !isPlainReplayInputEqual_ACU(candidateRecord[key], frozenRecord[key])) return false;
+  }
+  let frozenKeyCount = 0;
+  for (const key in frozenRecord) {
+    if (Object.prototype.hasOwnProperty.call(frozenRecord, key)) frozenKeyCount += 1;
+  }
+  return candidateKeyCount === frozenKeyCount;
+}
+
 // 只冻结会影响表格回放的字段。向量镜像、重填记账与 revision 不参与数据回放。
 function projectAppendReplayFrame_ACU(ref: V2FrameRef_ACU): V2FrameRef_ACU {
   const { checkpoint, perSheetCheckpoints, logEntries } = ref.frame;
@@ -2493,7 +2592,7 @@ function planAppendReplay_ACU(
   isolationKey: string,
   boundary: number,
   prefix: V2FrameRef_ACU[],
-  prefixInput: string,
+  prefixInput: ReplayInput_ACU,
 ): { target: V2FrameRef_ACU; suffix: V2FrameRef_ACU[] } | null {
   const refs = getV2FrameRefs_ACU(candidateChat, isolationKey);
   const rootIndex = findLastFullCheckpointFrameIndex_ACU(refs);
@@ -2538,7 +2637,7 @@ function planAppendReplay_ACU(
     });
   }
   const template = resolveHeaderOnlyTemplateSnapshot_ACU(candidateChat, isolationKey);
-  if (serializeLatestReplayInput_ACU([preWriteRefs, template], APPEND_REPLAY_PROOF_MAX_CHARS_ACU) !== prefixInput) return null;
+  if (!isPlainReplayInputEqual_ACU([preWriteRefs, template], prefixInput)) return null;
   // 先验证完整目标帧，避免拆出新增 shard 后漏查与原 shard 的身份冲突。
   getValidatedSheetCheckpoints_ACU(target.frame, boundary);
   return {
@@ -2593,17 +2692,17 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
   }
   const appendBoundary = options.maxMessageIndex;
   const appendProbe = options.appendProbe;
-  let appendPrefixInput: string | null = null;
+  let appendPrefixInput: ReplayInput_ACU | null = null;
   if (appendProbe && appendBoundary !== undefined && options.updateRuntimeState === false && checkpointRef && !transitionRef
     && !options.reuseVerifiedLatest && !options.captureBoundaries?.length && !options.onEntryApplied) {
     headerOnlyTemplate ??= resolveHeaderOnlyTemplateSnapshot_ACU(chat, isolationKey);
-    appendPrefixInput = serializeLatestReplayInput_ACU(
+    appendPrefixInput = cloneAndValidatePlainReplayInput_ACU(
       [frameRefs.slice(checkpointIndex).map(projectAppendReplayFrame_ACU), headerOnlyTemplate],
       APPEND_REPLAY_PROOF_MAX_CHARS_ACU,
     );
     if (appendPrefixInput !== null) {
       // 让出主线程时宿主可改聊天；验证基底须与指纹对应同一份历史。
-      [frameRefs, headerOnlyTemplate] = JSON.parse(appendPrefixInput);
+      [frameRefs, headerOnlyTemplate] = appendPrefixInput;
       checkpointRef = frameRefs[0];
     }
   }

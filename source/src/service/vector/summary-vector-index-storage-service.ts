@@ -1151,17 +1151,19 @@ export async function cleanupUnreachableSummaryVectorIndexFiles_ACU(options: Sum
             blockedByReachability.push(path);
             continue;
         }
+        const registeredAt = Date.parse(String(file.createdAt || file.updatedAt || ''));
+        // grace window 只信任 registry 的上传时间；blob 内 indexedAt 是业务字段，不能作为 GC 删除时钟。
+        if (!Number.isFinite(registeredAt) || Date.now() - registeredAt < SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU) {
+            retainedPaths.push(path);
+            blockedByReachability.push(path);
+            continue;
+        }
         // Prefix 仅用于筛选。删除前必须从 blob 读取 canonical scope，避免截断、legacy
         // 格式或被污染 registry 导致跨 scope 误删。
         const loaded = await readVectorIndexJsonFile_ACU<VectorIndexSingleSnapshotBlob_ACU>(path);
         const matchesScope = loaded.ok && !!loaded.data && candidateScopes.some((scope) => (
             (() => {
                 const blob = loaded.data!;
-                const registeredAt = Date.parse(String(file.createdAt || file.updatedAt || ''));
-                // grace window 只信任 registry 的上传时间；blob 内 indexedAt 是业务字段，不能作为 GC 删除时钟。
-                if (!Number.isFinite(registeredAt) || Date.now() - registeredAt < SUMMARY_VECTOR_INDEX_SAFE_GC_GRACE_PERIOD_MS_ACU) {
-                    return false;
-                }
                 const identity = blob.storageIdentity;
                 const manifest = blob.manifest;
                 const expectedScopeFingerprint = buildVectorIndexSingleSnapshotV2ScopeToken_ACU(scope);

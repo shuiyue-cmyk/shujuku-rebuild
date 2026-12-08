@@ -607,10 +607,13 @@ export function normalizePlotPresetExcludeRules_ACU(preset: Record<string, any> 
     const cloned = JSON.parse(JSON.stringify(preset));
     cloned.contextExtractRules = normalizeExtractRules_ACU(cloned.contextExtractRules, cloned.contextExtractTags || '');
     cloned.contextExcludeRules = normalizeExcludeRules_ACU(cloned.contextExcludeRules, cloned.contextExcludeTags || '');
-    cloned.plotTasks = stripPlotTaskRuntimeApiPresetFields_ACU(normalizePlotTasks_ACU(cloned));
+    const normalizedTasks = stripPlotTaskRuntimeApiPresetFields_ACU(normalizePlotTasks_ACU(cloned));
+    cloned.plotTasks = normalizedTasks;
     cloned.finalSystemDirective = getPlotFinalDirectiveFromSource_ACU(cloned);
-    ensurePlotTasksCompat_ACU(cloned, { syncLegacy: true });
-    cloned.plotTasks = stripPlotTaskRuntimeApiPresetFields_ACU(normalizePlotTasks_ACU(cloned));
+    if (normalizedTasks.length > 0) {
+      const primaryTask = normalizedTasks.find((task: Record<string, any>) => task && task.enabled !== false) || normalizedTasks[0];
+      syncLegacyPlotSettingsFromTask_ACU(cloned, primaryTask);
+    }
     setPlotPromptContentByIdForSettings_ACU(cloned, 'finalSystemDirective', cloned.finalSystemDirective || '');
     delete cloned.contextExtractTags;
     delete cloned.contextExcludeTags;
@@ -620,11 +623,10 @@ export function normalizePlotPresetExcludeRules_ACU(preset: Record<string, any> 
 export function stripPlotPresetWorldbookEntrySelectionForExport_ACU(preset: Record<string, any> | null) {
     const normalizedPreset = normalizePlotPresetExcludeRules_ACU(preset);
     if (!normalizedPreset || typeof normalizedPreset !== 'object') return normalizedPreset;
-    const exportPreset = JSON.parse(JSON.stringify(normalizedPreset));
-    if (exportPreset.plotWorldbookConfig && typeof exportPreset.plotWorldbookConfig === 'object') {
-      delete exportPreset.plotWorldbookConfig.enabledEntries;
+    if (normalizedPreset.plotWorldbookConfig && typeof normalizedPreset.plotWorldbookConfig === 'object') {
+      delete normalizedPreset.plotWorldbookConfig.enabledEntries;
     }
-    return exportPreset;
+    return normalizedPreset;
 }
 
 // ═══ Prompt 内容读写 ═══

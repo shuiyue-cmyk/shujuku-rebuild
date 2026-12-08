@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia';
+import { markRaw } from 'vue';
 import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
 import {
   assertVisualizerDataOpsEditable_ACU,
@@ -287,7 +288,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
 
       this.tempData = nextData;
       this.sheetOrder = nextOrder;
-      this.templateBaseData = cloneData(nextData);
+      this.templateBaseData = markRaw(cloneData(nextData));
       this.templateBaseSheetOrder = [...nextOrder];
       this.draftContextKey = String(contextKey || '');
       this.draftContextInvalid = false;
@@ -460,8 +461,9 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
         return [axis === 'row' ? `${next}:${col}` : `${row}:${next}`];
       });
     },
-    updateCell(rowIndex: number, columnIndex: number, value: string): void {
-      const sheet = this.currentSheet;
+    updateCell(rowIndex: number, columnIndex: number, value: string, targetSheetKey?: string | null): void {
+      const sheetKey = targetSheetKey ?? this.currentSheetKey;
+      const sheet = sheetKey && this.tempData ? this.tempData[sheetKey] : null;
       if (!sheet || !Array.isArray(sheet.content)) return;
       assertVisualizerDataOpsEditable_ACU(this);
       const row = Math.trunc(Number(rowIndex));
@@ -473,11 +475,11 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       const rowId = contentRow[0];
       const columnName = Array.isArray(sheet.content[0]) ? sheet.content[0][col + 1] : '';
       contentRow[col + 1] = nextValue;
-      if (this.currentSheetKey) recordVisualizerCellUpdate_ACU(this, this.currentSheetKey, rowId, columnName, nextValue);
+      if (sheetKey) recordVisualizerCellUpdate_ACU(this, sheetKey, rowId, columnName, nextValue);
       this.setDirty(true);
     },
     markSaved(target: VisualizerSaveTarget): void {
-      this.templateBaseData = cloneData(this.tempData);
+      this.templateBaseData = markRaw(cloneData(this.tempData));
       this.templateBaseSheetOrder = [...this.sheetOrder];
       this.deletedSheetKeys = [];
       resetVisualizerPendingDataOps_ACU(this);
@@ -509,7 +511,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       // chat baseline and dirty state so that an explicit chat save remains required.
     },
     markTemplateSavedWithPendingLocks(): void {
-      this.templateBaseData = cloneData(this.tempData);
+      this.templateBaseData = markRaw(cloneData(this.tempData));
       this.templateBaseSheetOrder = [...this.sheetOrder];
       this.deletedSheetKeys = [];
       resetVisualizerPendingDataOps_ACU(this);
