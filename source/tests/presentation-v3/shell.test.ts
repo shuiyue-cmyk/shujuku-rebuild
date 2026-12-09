@@ -334,4 +334,46 @@ describe('v3 外壳', () => {
     expect(document.getElementById('acu-v2-host-claude-skin')?.textContent).toBe('');
     expect(document.getElementById('acu-v2-theme')!.textContent!.toLowerCase()).not.toContain('--acu-accent: #d97757');
   });
+
+  it('界面风格：切到 Minimax 后用自带配色，明暗按颜色模式走、不改所选主题；没有 Claude 风格独有的页首问候与侧栏收起', async () => {
+    const { mount } = await mountV3({ uiState: { theme: { activeId: 'jirai-kei' } } });
+    cleanup = () => mount.__resetAcuV2MountForTests();
+    const app = document.querySelector<HTMLElement>('.ub-app')!;
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.ub-rail button'))
+      .find(button => button.textContent?.includes('外观与界面'))!.click();
+    await flush();
+    const pick = (group: string, label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>(`[aria-label="${group}"] button`))
+      .find(button => button.textContent?.trim() === label)!;
+
+    pick('界面风格', 'Minimax').click();
+    await flush();
+
+    expect(app.dataset.ubStyle).toBe('minimax');
+    const { useThemeStore } = await import('../../src/presentation-v2/stores/theme-store');
+    expect(useThemeStore().activeId).toBe('jirai-kei');
+    // 主题网格让位给颜色模式；jsdom 无系统深色 → 跟随系统取浅色
+    expect(document.querySelector('.ub-themes')).toBeNull();
+    expect(document.querySelector('[aria-label="颜色模式"]')).not.toBeNull();
+    expect(app.dataset.ubColorScheme).toBe('light');
+    const themeStyle = document.getElementById('acu-v2-theme')!.textContent!;
+    expect(themeStyle.toLowerCase()).toContain('--acu-accent: #4c5bdc');
+    // 面板外的插件弹窗同步换成 Minimax 外观，Claude 那套清空
+    expect(document.getElementById('acu-v2-host-minimax-skin')?.textContent).toContain('.acu-hd-dialog');
+    expect(document.getElementById('acu-v2-host-claude-skin')?.textContent || '').toBe('');
+    expect(document.querySelector('.ub-rail__collapse')).toBeNull();
+    expect(document.querySelector('.ub-heading')).toBeNull();
+    expect(document.querySelector('.ub-top__crumb')).toBeNull();
+
+    pick('颜色模式', '深色').click();
+    await flush();
+    expect(app.dataset.ubColorScheme).toBe('dark');
+    expect(document.getElementById('acu-v2-theme')!.textContent).toContain('color-scheme: dark');
+
+    pick('界面风格', '默认').click();
+    await flush();
+    expect(app.dataset.ubStyle).toBe('default');
+    expect(document.querySelector('.ub-themes')).not.toBeNull();
+    expect(document.getElementById('acu-v2-host-minimax-skin')!.textContent).toBe('');
+    expect(document.getElementById('acu-v2-theme')!.textContent!.toLowerCase()).not.toContain('--acu-accent: #4c5bdc');
+  });
 });

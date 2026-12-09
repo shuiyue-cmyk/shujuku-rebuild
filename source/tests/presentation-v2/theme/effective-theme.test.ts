@@ -1,5 +1,5 @@
 /**
- * effective-theme — 界面风格决定实际生效的配色：默认风格用所选主题，Claude 风格用自带的 Claude 配色。
+ * effective-theme — 界面风格决定实际生效的配色：默认风格用所选主题，Claude / Minimax 风格用各自的自带配色。
  *
  * @vitest-environment jsdom
  */
@@ -8,6 +8,9 @@ import { THEME_DEFAULT_DARK, THEME_JIRAI_KEI } from '../../../src/presentation-v
 import {
   CLAUDE_STYLE_THEME_DARK,
   CLAUDE_STYLE_THEME_LIGHT,
+  MINIMAX_STYLE_THEME_DARK,
+  MINIMAX_STYLE_THEME_LIGHT,
+  hostStyleSkinFor_ACU,
   readPersistedEffectiveTheme_ACU,
   resolveEffectiveTheme_ACU,
   systemPrefersDark_ACU,
@@ -22,6 +25,20 @@ function stubSystemDark(dark: boolean): void {
     removeEventListener() {},
   })));
   (window as any).matchMedia = (globalThis as any).matchMedia;
+}
+
+function relativeLuminance(hex: string): number {
+  const channel = (value: number) => {
+    const c = value / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const n = parseInt(hex.slice(1), 16);
+  return 0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255);
+}
+
+function contrastRatio(a: string, b: string): number {
+  const [light, dark] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
 }
 
 beforeEach(() => {
@@ -54,6 +71,43 @@ describe('resolveEffectiveTheme_ACU', () => {
     expect(CLAUDE_STYLE_THEME_DARK.colorScheme).toBe('dark');
     expect(CLAUDE_STYLE_THEME_LIGHT.tokens.accent.toLowerCase()).toBe('#d97757');
   });
+
+  it('Minimax 风格：不看所选主题，按颜色模式取 Minimax 浅色 / 深色配色', () => {
+    expect(resolveEffectiveTheme_ACU(THEME_DEFAULT_DARK, { uiStyle: 'minimax', claudeColorMode: 'light', systemPrefersDark: true }))
+      .toBe(MINIMAX_STYLE_THEME_LIGHT);
+    expect(resolveEffectiveTheme_ACU(THEME_JIRAI_KEI, { uiStyle: 'minimax', claudeColorMode: 'dark', systemPrefersDark: false }))
+      .toBe(MINIMAX_STYLE_THEME_DARK);
+    expect(resolveEffectiveTheme_ACU(THEME_JIRAI_KEI, { uiStyle: 'minimax', claudeColorMode: 'system', systemPrefersDark: true }))
+      .toBe(MINIMAX_STYLE_THEME_DARK);
+    expect(resolveEffectiveTheme_ACU(THEME_JIRAI_KEI, { uiStyle: 'minimax', claudeColorMode: 'system', systemPrefersDark: false }))
+      .toBe(MINIMAX_STYLE_THEME_LIGHT);
+  });
+
+  it('Minimax 配色的明暗声明与色板一致（原生表单控件跟随）', () => {
+    expect(MINIMAX_STYLE_THEME_LIGHT.colorScheme).toBe('light');
+    expect(MINIMAX_STYLE_THEME_DARK.colorScheme).toBe('dark');
+  });
+
+  it('Minimax 配色：三级文字、强调色与主按钮文字在卡片底上的对比度都不低于 4.5:1', () => {
+    for (const theme of [MINIMAX_STYLE_THEME_LIGHT, MINIMAX_STYLE_THEME_DARK]) {
+      const tokens = theme.tokens;
+      for (const text of [tokens.text1, tokens.text2, tokens.text3, tokens.accent]) {
+        expect(contrastRatio(text, tokens.bg1), `${theme.name} ${text} on ${tokens.bg1}`).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(contrastRatio(tokens.onAccent, tokens.accent), `${theme.name} 主按钮文字`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(tokens.text3, tokens.bg2), `${theme.name} 弱化文字 on 下沉底`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});
+
+describe('hostStyleSkinFor_ACU（面板外弹窗套哪套外观）', () => {
+  it('自带配色的风格各给一套，默认风格不给', () => {
+    expect(hostStyleSkinFor_ACU(CLAUDE_STYLE_THEME_LIGHT)).toEqual({ style: 'claude', colorScheme: 'light' });
+    expect(hostStyleSkinFor_ACU(CLAUDE_STYLE_THEME_DARK)).toEqual({ style: 'claude', colorScheme: 'dark' });
+    expect(hostStyleSkinFor_ACU(MINIMAX_STYLE_THEME_LIGHT)).toEqual({ style: 'minimax', colorScheme: 'light' });
+    expect(hostStyleSkinFor_ACU(MINIMAX_STYLE_THEME_DARK)).toEqual({ style: 'minimax', colorScheme: 'dark' });
+    expect(hostStyleSkinFor_ACU(THEME_JIRAI_KEI)).toBeNull();
+  });
 });
 
 describe('readPersistedEffectiveTheme_ACU（启动时给面板外的宿主浮层上色）', () => {
@@ -68,6 +122,11 @@ describe('readPersistedEffectiveTheme_ACU（启动时给面板外的宿主浮层
     expect(readPersistedEffectiveTheme_ACU()).toBe(CLAUDE_STYLE_THEME_DARK);
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ appearance: { uiStyle: 'claude', claudeColorMode: 'light' } }));
     expect(readPersistedEffectiveTheme_ACU()).toBe(CLAUDE_STYLE_THEME_LIGHT);
+  });
+
+  it('存的是 Minimax 风格：按保存的颜色模式取 Minimax 配色', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ appearance: { uiStyle: 'minimax', claudeColorMode: 'dark' } }));
+    expect(readPersistedEffectiveTheme_ACU()).toBe(MINIMAX_STYLE_THEME_DARK);
   });
 });
 

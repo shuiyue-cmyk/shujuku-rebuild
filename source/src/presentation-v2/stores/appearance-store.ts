@@ -23,17 +23,21 @@ export const ACU_UI_SCALE_OPTIONS: readonly AcuUiScaleOption[] = [
 
 export const ACU_DEFAULT_UI_SCALE: AcuUiScale = '100';
 
-/** 界面风格：默认 = 所选主题；Claude = 按 Claude 界面规范重排外壳与控件，并改用自带配色（见 theme/effective-theme.ts）。 */
-export type AcuUiStyle = 'default' | 'claude';
+/** 界面风格：默认 = 所选主题；Claude / Minimax = 各自重排外壳与控件，并改用自带配色（见 theme/effective-theme.ts）。 */
+export type AcuUiStyle = 'default' | 'claude' | 'minimax';
 
 export const ACU_UI_STYLE_OPTIONS: readonly { value: AcuUiStyle; label: string }[] = [
   { value: 'default', label: '默认' },
   { value: 'claude', label: 'Claude' },
+  { value: 'minimax', label: 'Minimax' },
 ] as const;
 
 export const ACU_DEFAULT_UI_STYLE: AcuUiStyle = 'default';
 
-/** Claude 风格自带配色，明暗由这里决定（主题只在默认风格下生效）。 */
+/**
+ * 自带配色的风格（Claude / Minimax）的明暗由这里决定（主题只在默认风格下生效）。
+ * 持久化键沿用 claudeColorMode：改名会让已保存的偏好悄悄回落「跟随系统」。
+ */
 export type AcuClaudeColorMode = 'light' | 'system' | 'dark';
 
 export const ACU_CLAUDE_COLOR_MODE_OPTIONS: readonly { value: AcuClaudeColorMode; label: string }[] = [
@@ -131,6 +135,13 @@ export const useAppearanceStore = defineStore('acu-v2-appearance', {
     },
     isClaudeStyle(state): boolean {
       return state.uiStyle === 'claude';
+    },
+    isMinimaxStyle(state): boolean {
+      return state.uiStyle === 'minimax';
+    },
+    /** 自带配色的风格：外观里用颜色模式顶替主题网格。 */
+    hasOwnPalette(state): boolean {
+      return state.uiStyle !== 'default';
     },
   },
   actions: {

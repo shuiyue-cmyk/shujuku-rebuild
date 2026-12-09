@@ -1,7 +1,7 @@
 <template>
   <UbSheet :is-open="isOpen" title="外观与界面" subtitle="只影响本机显示，不改动任何数据" width="460px" @close="emit('close')">
     <UbSection title="显示">
-      <UbRow label="界面风格" hint="Claude 风格按 Claude 的界面规范重排层次、字号、控件与配色，侧栏可收起；随时可切回。">
+      <UbRow label="界面风格" hint="Claude 与 Minimax 各有一套自带配色和控件样式；Claude 风格还能收起侧栏。随时可切回默认。">
         <UbSegmented
           :options="styleOptions"
           :model-value="appearanceStore.uiStyle"
@@ -37,7 +37,7 @@
       </UbRow>
     </UbSection>
 
-    <UbSection v-if="appearanceStore.isClaudeStyle" title="颜色" description="Claude 风格使用自带的 Claude 配色；外观主题在切回默认风格后才生效。">
+    <UbSection v-if="appearanceStore.hasOwnPalette" title="颜色" description="当前风格使用自带配色；外观主题在切回默认风格后才生效。">
       <UbRow label="颜色模式" hint="跟随系统时随设备的浅色 / 深色设置自动切换。">
         <UbSegmented
           :options="colorModeOptions"

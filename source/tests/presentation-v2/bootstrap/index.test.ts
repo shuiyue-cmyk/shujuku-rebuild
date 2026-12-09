@@ -50,6 +50,21 @@ describe('applySavedThemeToHostSurfaces_ACU', () => {
     expect(document.getElementById('acu-v2-host-claude-skin')?.textContent).toContain('rgba(0, 0, 0, 0.55)');
     localStorage.clear();
   });
+
+  it('保存的是 Minimax 风格：启动时宿主浮层就用 Minimax 配色与 Minimax 弹窗外观', async () => {
+    localStorage.setItem('acu_v2_ui_state', JSON.stringify({
+      theme: { activeId: 'jirai-kei' },
+      appearance: { uiStyle: 'minimax', claudeColorMode: 'dark' },
+    }));
+    const { applySavedThemeToHostSurfaces_ACU } = await import('../../../src/presentation-v2/bootstrap');
+    applySavedThemeToHostSurfaces_ACU();
+    const css = document.getElementById('acu-v2-theme')?.textContent || '';
+    expect(css.toLowerCase()).toContain('--acu-accent: #8c9eff');
+    expect(css).toContain('color-scheme: dark;');
+    expect(document.getElementById('acu-v2-host-minimax-skin')?.textContent).toContain('.acu-hd-dialog');
+    expect(document.getElementById('acu-v2-host-claude-skin')?.textContent || '').toBe('');
+    localStorage.clear();
+  });
 });
 
 describe('applySavedThemeToHostSurfaces_ACU 跟随系统', () => {

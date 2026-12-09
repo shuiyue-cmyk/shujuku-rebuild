@@ -11,8 +11,8 @@ import { registerAcuV2MenuButton } from './menu-button';
 import { getAcuV2PiniaForBridge } from './mount';
 import { useRootShellStore } from '../stores/root-shell-store';
 import { useToastStore } from '../stores/toast-store';
-import { hostSkinSchemeFor_ACU, readPersistedEffectiveTheme_ACU, watchSystemColorScheme_ACU } from '../theme/effective-theme';
-import { applyHostClaudeSkin } from '../theme/host-claude-skin';
+import { hostStyleSkinFor_ACU, readPersistedEffectiveTheme_ACU, watchSystemColorScheme_ACU } from '../theme/effective-theme';
+import { applyHostStyleSkin_ACU } from '../theme/host-style-skin';
 import { getAcuHostWindow } from './host-document';
 import { applyTheme } from '../theme/theme-injector';
 import {
@@ -58,13 +58,13 @@ function showAcuV2Toast_ACU(payload: UiToastPayload_ACU): void {
 }
 
 /**
- * 启动即按已保存的主题与界面风格输出 token（Claude 风格另补弹窗外观）：插件提示框等宿主浮层在面板打开前就会出现，
+ * 启动即按已保存的主题与界面风格输出 token（自带配色的风格另补弹窗外观）：插件提示框等宿主浮层在面板打开前就会出现，
  * 不能等首次挂载才上色。面板挂载后由 theme store 订阅接管后续切换。
  */
 export function applySavedThemeToHostSurfaces_ACU(): void {
   try {
     applyPersistedThemeToHostSurfaces_ACU();
-    // Claude 风格选「跟随系统」时，面板没打开过也要随系统明暗切换宿主浮层；只挂一次。
+    // 自带配色的风格选「跟随系统」时，面板没打开过也要随系统明暗切换宿主浮层；只挂一次。
     // 面板挂载后它自己的监听同样按保存的偏好计算，两边结果一致。
     if (!stopHostSystemSchemeWatch_ACU) {
       stopHostSystemSchemeWatch_ACU = watchSystemColorScheme_ACU(getAcuHostWindow(), () => {
@@ -85,7 +85,7 @@ let stopHostSystemSchemeWatch_ACU: (() => void) | null = null;
 function applyPersistedThemeToHostSurfaces_ACU(): void {
   const theme = readPersistedEffectiveTheme_ACU(getAcuHostWindow());
   applyTheme(theme);
-  applyHostClaudeSkin(hostSkinSchemeFor_ACU(theme));
+  applyHostStyleSkin_ACU(hostStyleSkinFor_ACU(theme));
 }
 
 export function bootstrapAcuV2(): void {
