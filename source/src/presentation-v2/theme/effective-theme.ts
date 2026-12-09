@@ -4,6 +4,7 @@
  * 默认风格：用外观里所选的主题。
  * Claude 风格：自带 Claude 配色（参考公开的 Claude 界面设计规范：四层表面阶梯、陶土强调色、
  * 低透明度墨色边线），明暗由「颜色模式」决定（浅色 / 跟随系统 / 深色），不看所选主题。
+ * Minimax 风格：自带冷灰底 + 鸢尾蓝配色（自定，不是任何品牌规范），明暗规则与 Claude 风格相同。
  *
  * 生效配色统一经 theme-injector 写进 --acu-* 令牌：面板、宿主浮层、原生表单控件的明暗都跟着走。
  */
@@ -15,7 +16,7 @@ import {
 } from '../stores/appearance-store';
 import { readSection } from '../stores/persistence';
 import { readPersistedActiveTheme_ACU } from '../stores/theme-store';
-import type { AcuV2Theme } from './theme-types';
+import type { AcuV2ColorScheme, AcuV2Theme } from './theme-types';
 
 const CLAUDE_FONT_UI = 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
 const CLAUDE_FONT_MONO = '"SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace';
@@ -85,6 +86,75 @@ export const CLAUDE_STYLE_THEME_DARK: AcuV2Theme = Object.freeze({
   }),
 }) as AcuV2Theme;
 
+const MINIMAX_FONT_UI = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
+const MINIMAX_FONT_MONO = '"SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace';
+
+/**
+ * 冷灰表面 + 鸢尾蓝强调色，边线比默认更实、圆角更利落（面板内的几何见 shell/MinimaxStyle.vue）。
+ * id 只是占位：风格配色不进入主题列表，不会被主题存储读到。
+ */
+export const MINIMAX_STYLE_THEME_LIGHT: AcuV2Theme = Object.freeze({
+  id: 'custom:minimax-light',
+  name: 'Minimax 风格（浅色）',
+  colorScheme: 'light',
+  tokens: Object.freeze({
+    bg0: '#F2F4F7',
+    bg1: '#FFFFFF',
+    bg2: '#E6E9EF',
+    sidebarBg: '#EBEEF3',
+    hoverOverlay: 'rgba(17, 24, 39, 0.05)',
+    border: 'rgba(17, 24, 39, 0.09)',
+    border2: 'rgba(17, 24, 39, 0.16)',
+    text1: '#111827',
+    text2: '#3B4557',
+    text3: '#5C6779',
+    accent: '#4C5BDC',
+    accent2: '#3F4CC4',
+    onAccent: '#FFFFFF',
+    accentGlow: 'rgba(76, 91, 220, 0.22)',
+    success: '#2E7D5B',
+    warning: '#9A6700',
+    danger: '#C0362C',
+    fontUi: MINIMAX_FONT_UI,
+    fontMono: MINIMAX_FONT_MONO,
+    radiusLg: '10px',
+    radiusMd: '8px',
+    radiusSm: '6px',
+    shadow: '0 16px 40px rgba(17, 24, 39, 0.16)',
+  }),
+}) as AcuV2Theme;
+
+export const MINIMAX_STYLE_THEME_DARK: AcuV2Theme = Object.freeze({
+  id: 'custom:minimax-dark',
+  name: 'Minimax 风格（深色）',
+  colorScheme: 'dark',
+  tokens: Object.freeze({
+    bg0: '#0F1115',
+    bg1: '#161920',
+    bg2: '#1F232B',
+    sidebarBg: '#0B0D11',
+    hoverOverlay: 'rgba(255, 255, 255, 0.05)',
+    border: 'rgba(255, 255, 255, 0.08)',
+    border2: 'rgba(255, 255, 255, 0.14)',
+    text1: '#E9ECF2',
+    text2: '#AAB2C0',
+    text3: '#848E9E',
+    accent: '#8C9EFF',
+    accent2: '#A6B3FF',
+    onAccent: '#0F1115',
+    accentGlow: 'rgba(140, 158, 255, 0.28)',
+    success: '#5CBF8E',
+    warning: '#E0A84C',
+    danger: '#F0736A',
+    fontUi: MINIMAX_FONT_UI,
+    fontMono: MINIMAX_FONT_MONO,
+    radiusLg: '10px',
+    radiusMd: '8px',
+    radiusSm: '6px',
+    shadow: '0 18px 48px rgba(0, 0, 0, 0.55)',
+  }),
+}) as AcuV2Theme;
+
 export interface EffectiveThemeInput_ACU {
   uiStyle: AcuUiStyle;
   claudeColorMode: AcuClaudeColorMode;
@@ -92,20 +162,27 @@ export interface EffectiveThemeInput_ACU {
 }
 
 export function resolveEffectiveTheme_ACU(activeTheme: AcuV2Theme, input: EffectiveThemeInput_ACU): AcuV2Theme {
-  if (input.uiStyle !== 'claude') return activeTheme;
+  if (input.uiStyle === 'default') return activeTheme;
   const dark = input.claudeColorMode === 'dark'
     || (input.claudeColorMode === 'system' && input.systemPrefersDark);
+  if (input.uiStyle === 'minimax') return dark ? MINIMAX_STYLE_THEME_DARK : MINIMAX_STYLE_THEME_LIGHT;
   return dark ? CLAUDE_STYLE_THEME_DARK : CLAUDE_STYLE_THEME_LIGHT;
 }
 
-/** 生效的是 Claude 风格自带配色（面板外弹窗据此套用 Claude 外观）。 */
-export function isClaudeStyleTheme_ACU(theme: AcuV2Theme): boolean {
-  return theme === CLAUDE_STYLE_THEME_LIGHT || theme === CLAUDE_STYLE_THEME_DARK;
+export interface AcuHostStyleSkin {
+  style: 'claude' | 'minimax';
+  colorScheme: AcuV2ColorScheme;
 }
 
-/** 按生效配色同步面板外弹窗的 Claude 外观：Claude 配色写入，其余清空。 */
-export function hostSkinSchemeFor_ACU(theme: AcuV2Theme): AcuV2Theme['colorScheme'] | null {
-  return isClaudeStyleTheme_ACU(theme) ? theme.colorScheme : null;
+/** 面板外弹窗要套哪套外观：自带配色的风格各有一套，默认风格不套。 */
+export function hostStyleSkinFor_ACU(theme: AcuV2Theme): AcuHostStyleSkin | null {
+  if (theme === CLAUDE_STYLE_THEME_LIGHT || theme === CLAUDE_STYLE_THEME_DARK) {
+    return { style: 'claude', colorScheme: theme.colorScheme };
+  }
+  if (theme === MINIMAX_STYLE_THEME_LIGHT || theme === MINIMAX_STYLE_THEME_DARK) {
+    return { style: 'minimax', colorScheme: theme.colorScheme };
+  }
+  return null;
 }
 
 const DARK_QUERY = '(prefers-color-scheme: dark)';

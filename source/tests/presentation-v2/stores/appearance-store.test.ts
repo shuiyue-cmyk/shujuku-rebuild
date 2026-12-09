@@ -103,6 +103,19 @@ describe('appearance-store', () => {
     });
   });
 
+  it('setUiStyle 切到 Minimax 风格并持久化；自带配色的风格不显示主题网格', async () => {
+    const m = await freshImport();
+    m.pinia.setActivePinia(m.pinia.createPinia());
+    const store = m.appearanceStore.useAppearanceStore();
+
+    expect(store.hasOwnPalette).toBe(false);
+    store.setUiStyle('minimax');
+    expect(store.isMinimaxStyle).toBe(true);
+    expect(store.isClaudeStyle).toBe(false);
+    expect(store.hasOwnPalette).toBe(true);
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).appearance.uiStyle).toBe('minimax');
+  });
+
   it('按持久化值恢复界面风格与侧栏收起；坏值回落默认', async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ appearance: { uiScale: '110', uiStyle: 'claude', railCollapsed: true } }));
     let m = await freshImport();

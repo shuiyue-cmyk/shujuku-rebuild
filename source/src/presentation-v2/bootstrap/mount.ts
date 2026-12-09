@@ -16,8 +16,8 @@ import { useAppearanceStore } from '../stores/appearance-store';
 import { useRootShellStore } from '../stores/root-shell-store';
 import { applyAppearance, __resetAppearanceInjectorForTests } from '../theme/appearance-injector';
 import { applyTheme } from '../theme/theme-injector';
-import { hostSkinSchemeFor_ACU, systemPrefersDark_ACU, watchSystemColorScheme_ACU } from '../theme/effective-theme';
-import { applyHostClaudeSkin } from '../theme/host-claude-skin';
+import { hostStyleSkinFor_ACU, systemPrefersDark_ACU, watchSystemColorScheme_ACU } from '../theme/effective-theme';
+import { applyHostStyleSkin_ACU } from '../theme/host-style-skin';
 import { useEffectiveTheme } from '../composables/useEffectiveTheme';
 import { __resetUiCloseGuardsForTests } from '../composables/useUiCloseGuard';
 import { __resetToastStoreForTests } from '../stores/toast-store';
@@ -108,14 +108,14 @@ function ensureMounted(): MountedState {
   const pinia = createPinia();
   root.textContent = '';
   // 主题与外观：先应用一次，避免首帧缺少 root token；订阅后续变更。
-  // 生效配色由界面风格决定（Claude 风格自带配色并按颜色模式 / 系统明暗切换）。
+  // 生效配色由界面风格决定（Claude / Minimax 风格自带配色并按颜色模式 / 系统明暗切换）。
   const appearanceStore = useAppearanceStore(pinia);
   appearanceStore.setSystemPrefersDark(systemPrefersDark_ACU(hostWindow));
   const themeScope = effectScope(true);
   themeScope.run(() => {
     watch(useEffectiveTheme(pinia), (theme) => {
       applyTheme(theme);
-      applyHostClaudeSkin(hostSkinSchemeFor_ACU(theme));
+      applyHostStyleSkin_ACU(hostStyleSkinFor_ACU(theme));
     }, { immediate: true });
     onScopeDispose(watchSystemColorScheme_ACU(hostWindow, dark => appearanceStore.setSystemPrefersDark(dark)));
   });

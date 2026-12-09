@@ -120,7 +120,7 @@
  * 新版界面外壳（v3）。
  * 状态全部放在 presentation-v2 的 Pinia store：路由、模式、主题、可视化编辑器、提示框、对话框。
  * 桌面：左侧导航栏；手机（≤760px）：顶栏＋全屏页面目录。
- * 界面风格（外观里选「默认 / Claude」）只切根节点的 data-ub-style，样式见 shell/ClaudeStyle.vue。
+ * 界面风格（外观里选「默认 / Claude / Minimax」）只切根节点的 data-ub-style，样式见 shell/ 下的各风格文件。
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { acuRequestAnimationFrame } from '../presentation-v2/bootstrap/host-env';
@@ -147,8 +147,9 @@ import UbButton from './ui/UbButton.vue';
 import UbDialogHost from './ui/UbDialogHost.vue';
 import UbIconButton from './ui/UbIconButton.vue';
 import UbToastHost from './ui/UbToastHost.vue';
-// Claude 风格只是一份全局样式（全部限定在 data-ub-style="claude" 下），随模块加载注入
+// 自带配色的风格各是一份全局样式（全部限定在各自的 data-ub-style 下），随模块加载注入
 import './shell/ClaudeStyle.vue';
+import './shell/MinimaxStyle.vue';
 import './shell/LiquidGlassStyle.vue';
 
 const emit = defineEmits<{ (event: 'close'): void }>();
