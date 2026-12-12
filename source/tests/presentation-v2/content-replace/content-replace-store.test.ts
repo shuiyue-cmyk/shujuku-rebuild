@@ -3,7 +3,10 @@
  *
  * @vitest-environment jsdom
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { useContentReplaceStore } from '../../../src/presentation-v2/stores/content-replace-store';
+import { __resetToastStoreForTests, useToastStore } from '../../../src/presentation-v2/stores/toast-store';
 
 function createSettings() {
   return {
@@ -34,8 +37,7 @@ function createSettings() {
   } as any;
 }
 
-async function setupStore() {
-  vi.resetModules();
+function createFixture() {
   const settings = createSettings();
   const saveSettings = vi.fn(() => ({ saved: true, storageType: 'memory' }));
   const performOptimization = vi.fn(async () => ({
@@ -55,37 +57,9 @@ async function setupStore() {
   const getOriginalContent = vi.fn(() => '旧句子');
   const getLastOptimizedMessageIndex = vi.fn(() => 2);
 
-  vi.doMock('../../../src/service/runtime/state-manager', () => ({
-    settings_ACU: settings,
-    get currentChatFileIdentifier_ACU() { return currentChatIdentity; },
-  }));
-  vi.doMock('../../../src/data/gateways/chat-gateway', () => ({
-    getChatArray_ACU: getChatArray,
-  }));
-  vi.doMock('../../../src/service/settings/settings-service', () => ({
-    saveSettings_ACU: saveSettings,
-  }));
-  vi.doMock('../../../src/service/optimization/content-optimization', () => ({
-    performContentOptimization_ACU: performOptimization,
-  }));
-  vi.doMock('../../../src/service/chat/chat-service', () => ({
-    getOriginalContent_ACU: getOriginalContent,
-    replaceChatMessage_ACU: replaceChatMessage,
-  }));
-  vi.doMock('../../../src/service/plot/plot-logic', () => ({
-    getLastOptimizedMessageIndex_ACU: getLastOptimizedMessageIndex,
-  }));
-
-  const pinia = await import('pinia');
-  pinia.setActivePinia(pinia.createPinia());
-  const mod = await import('../../../src/presentation-v2/stores/content-replace-store');
-  const toastMod = await import('../../../src/presentation-v2/stores/toast-store');
-  const store = mod.useContentReplaceStore();
-  const toast = toastMod.useToastStore();
-  store.refreshFromSettings();
-
   return {
-    store,
+    get currentChatIdentity() { return currentChatIdentity; },
+    getChatArray,
     settings,
     saveSettings,
     performOptimization,
@@ -96,9 +70,40 @@ async function setupStore() {
       currentChatIdentity = identity;
       currentChat = chat;
     },
-    toast,
   };
 }
+
+let fixture: ReturnType<typeof createFixture>;
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  get settings_ACU() { return fixture.settings; },
+  get currentChatFileIdentifier_ACU() { return fixture.currentChatIdentity; },
+}));
+vi.mock('../../../src/data/gateways/chat-gateway', () => ({
+  get getChatArray_ACU() { return fixture.getChatArray; },
+}));
+vi.mock('../../../src/service/settings/settings-service', () => ({
+  get saveSettings_ACU() { return fixture.saveSettings; },
+}));
+vi.mock('../../../src/service/optimization/content-optimization', () => ({
+  get performContentOptimization_ACU() { return fixture.performOptimization; },
+}));
+vi.mock('../../../src/service/chat/chat-service', () => ({
+  get getOriginalContent_ACU() { return fixture.getOriginalContent; },
+  get replaceChatMessage_ACU() { return fixture.replaceChatMessage; },
+}));
+vi.mock('../../../src/service/plot/plot-logic', () => ({
+  get getLastOptimizedMessageIndex_ACU() { return fixture.getLastOptimizedMessageIndex; },
+}));
+
+function setupStore() {
+  fixture = createFixture();
+  setActivePinia(createPinia());
+  const store = useContentReplaceStore();
+  store.refreshFromSettings();
+  return { ...fixture, store, toast: useToastStore() };
+}
+
+afterEach(__resetToastStoreForTests);
 
 beforeEach(() => {
   vi.restoreAllMocks();

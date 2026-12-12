@@ -8,7 +8,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { JSDOM } from 'jsdom';
+import { JSDOM } from '../../fixtures/parent-dom';
 import { nextTick } from 'vue';
 
 const ROOT_ID = 'acu-app-v2';
@@ -226,7 +226,7 @@ describe('mount — 当前文档场景', () => {
 });
 
 describe('mount — 父文档场景（iframe 模拟）', () => {
-  let parentDom: JSDOM;
+  let parentDom: InstanceType<typeof JSDOM>;
 
   beforeEach(() => {
     parentDom = new JSDOM('<!doctype html><html><head></head><body></body></html>');

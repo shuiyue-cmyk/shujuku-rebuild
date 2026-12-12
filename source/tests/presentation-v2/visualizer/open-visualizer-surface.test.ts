@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { JSDOM } from 'jsdom';
+import { JSDOM } from '../../fixtures/parent-dom';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 
