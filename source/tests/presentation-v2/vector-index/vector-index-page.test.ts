@@ -133,6 +133,7 @@ async function mountVectorIndexPage(opts: {
       sheet_summary: { name: '纪要表', content: [['id', 'summary'], ['1', 'r1']] },
     },
     getCurrentIsolationKey_ACU: () => '',
+    onTableFillRunEnded_ACU: () => () => {},
     coreApisAreReady_ACU: true,
   }));
   vi.doMock('../../../src/service/settings/settings-service', () => ({

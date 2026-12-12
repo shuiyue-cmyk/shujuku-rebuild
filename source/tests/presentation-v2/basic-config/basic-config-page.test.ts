@@ -61,6 +61,7 @@ async function mountBasicConfigPage(settings = createSettings()) {
     currentJsonTableData_ACU: {},
     coreApisAreReady_ACU: true,
     getCurrentIsolationKey_ACU: () => '',
+    onTableFillRunEnded_ACU: () => () => {},
   }));
   vi.doMock('../../../src/service/settings/settings-service', () => ({
     saveSettings_ACU: vi.fn(() => ({ saved: true, storageType: 'memory' })),

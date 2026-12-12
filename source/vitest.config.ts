@@ -54,15 +54,14 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],
     globals: true,
-    // 重型页面套件（bootstrap、data-mgmt、form-fill、plot 等）首个用例要冷导入整张 V2 模块图，单跑即 11–15s；
-    // 全量 8 并行下必然越过 15s。卡死的用例仍会失败，只是晚一些暴露。
+    // 复用线程，每个文件仍有独立的全局环境和模块实例。限制长跑时累积的虚拟机内存。
+    pool: 'vmThreads',
+    poolOptions: { vmThreads: { memoryLimit: '512MB' } },
+    setupFiles: ['./tests/cache-transforms.ts'],
+    // 完整页面的首个用例和挂载钩子仍要冷加载应用，为并行运行留出余量。
     testTimeout: 60000,
-    // 全量 8 并行/verify-parallel 三线并行下，重型 jsdom 套件（如 open-visualizer-surface，
-    // 每用例 resetModules 冷编译全 app 图）首用例 beforeEach 实测贴 10s 默认线；留 2 倍余量。
     hookTimeout: 20000,
-    // 历史定规为单线程（多运行时峰值内存互踩）。2026-08-31 本机 24 核/32GB 实测：
-    // 8 并行 × 2 连跑 6907 全绿零偶发，114s（单线程 537s 的 4.7 倍提速）；默认 8，
-    // ACU_VITEST_WORKERS 可临时上调/回退（10 并行仅再省 ~4s，收益递减）。
+    // 全量保持 8 并行，低内存设备可用 ACU_VITEST_WORKERS 调低。
     maxWorkers: Math.max(1, Number(process.env.ACU_VITEST_WORKERS || 8)),
     fileParallelism: Number(process.env.ACU_VITEST_WORKERS || 8) > 1,
     maxConcurrency: 1,

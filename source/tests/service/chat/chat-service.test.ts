@@ -1072,7 +1072,8 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
 
     expect(result).toEqual(expect.objectContaining({ success: true, changed: true, anchorIndex: 23 }));
     expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(1, chat, '', { maxMessageIndex: 23 });
-    expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(2, expect.any(Array), '', {
+    expect(mockLoadTableStateFromFramesV2Detailed.mock.calls[1][0]).not.toBe(chat);
+    expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(2, expect.toSatisfy(Array.isArray), '', {
       maxMessageIndex: 23,
       updateRuntimeState: false,
       compatibilityMode: 'disabled',
@@ -1167,7 +1168,8 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     expect(chat[23].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(expect.objectContaining({
       kind: 'full', reason: 'compaction', data,
     }));
-    expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(2, expect.any(Array), '', {
+    expect(mockLoadTableStateFromFramesV2Detailed.mock.calls[1][0]).not.toBe(chat);
+    expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(2, expect.toSatisfy(Array.isArray), '', {
       maxMessageIndex: 23,
       updateRuntimeState: false,
       compatibilityMode: 'disabled',
@@ -1215,7 +1217,8 @@ describe('ensureV2BoundaryCheckpointForRetainedBuffer_ACU', () => {
     expect(chat[23].TavernDB_ACU_IsolatedData[''].storageFrame.checkpoint).toEqual(expect.objectContaining({
       kind: 'full', reason: 'compaction', data,
     }));
-    expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(2, expect.any(Array), '', {
+    expect(mockLoadTableStateFromFramesV2Detailed.mock.calls[1][0]).not.toBe(chat);
+    expect(mockLoadTableStateFromFramesV2Detailed).toHaveBeenNthCalledWith(2, expect.toSatisfy(Array.isArray), '', {
       maxMessageIndex: 23,
       updateRuntimeState: false,
       compatibilityMode: 'disabled',
