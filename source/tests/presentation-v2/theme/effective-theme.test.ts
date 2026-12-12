@@ -1,11 +1,13 @@
 /**
- * effective-theme — 界面风格决定实际生效的配色：默认风格用所选主题，Claude / Minimax 风格用各自的自带配色。
+ * effective-theme — 默认风格用所选主题，其他风格用自带配色。
  *
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { THEME_DEFAULT_DARK, THEME_JIRAI_KEI } from '../../../src/presentation-v2/theme/builtin-themes';
 import {
+  ASTRA_STYLE_THEME_DARK,
+  ASTRA_STYLE_THEME_LIGHT,
   CLAUDE_STYLE_THEME_DARK,
   CLAUDE_STYLE_THEME_LIGHT,
   MINIMAX_STYLE_THEME_DARK,
@@ -88,8 +90,19 @@ describe('resolveEffectiveTheme_ACU', () => {
     expect(MINIMAX_STYLE_THEME_DARK.colorScheme).toBe('dark');
   });
 
-  it('Minimax 配色：三级文字、强调色与主按钮文字在卡片底上的对比度都不低于 4.5:1', () => {
-    for (const theme of [MINIMAX_STYLE_THEME_LIGHT, MINIMAX_STYLE_THEME_DARK]) {
+  it.each([
+    ['light', true, ASTRA_STYLE_THEME_LIGHT],
+    ['dark', false, ASTRA_STYLE_THEME_DARK],
+    ['system', true, ASTRA_STYLE_THEME_DARK],
+    ['system', false, ASTRA_STYLE_THEME_LIGHT],
+  ] as const)('Astra 颜色模式 %s，系统深色 %s', (claudeColorMode, systemPrefersDark, expected) => {
+    const theme = resolveEffectiveTheme_ACU(THEME_JIRAI_KEI, { uiStyle: 'astra', claudeColorMode, systemPrefersDark });
+    expect(theme).toBe(expected);
+    expect(hostStyleSkinFor_ACU(theme)).toEqual({ style: 'astra', colorScheme: expected.colorScheme });
+  });
+
+  it('Minimax 与 Astra 配色：三级文字、强调色与主按钮文字对比度都不低于 4.5:1', () => {
+    for (const theme of [MINIMAX_STYLE_THEME_LIGHT, MINIMAX_STYLE_THEME_DARK, ASTRA_STYLE_THEME_LIGHT, ASTRA_STYLE_THEME_DARK]) {
       const tokens = theme.tokens;
       for (const text of [tokens.text1, tokens.text2, tokens.text3, tokens.accent]) {
         expect(contrastRatio(text, tokens.bg1), `${theme.name} ${text} on ${tokens.bg1}`).toBeGreaterThanOrEqual(4.5);
@@ -127,6 +140,14 @@ describe('readPersistedEffectiveTheme_ACU（启动时给面板外的宿主浮层
   it('存的是 Minimax 风格：按保存的颜色模式取 Minimax 配色', () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ appearance: { uiStyle: 'minimax', claudeColorMode: 'dark' } }));
     expect(readPersistedEffectiveTheme_ACU()).toBe(MINIMAX_STYLE_THEME_DARK);
+  });
+
+  it('重启后保留 Astra，跟随系统时重新读取设备明暗', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ appearance: { uiStyle: 'astra', claudeColorMode: 'system' } }));
+    stubSystemDark(true);
+    expect(readPersistedEffectiveTheme_ACU()).toBe(ASTRA_STYLE_THEME_DARK);
+    stubSystemDark(false);
+    expect(readPersistedEffectiveTheme_ACU()).toBe(ASTRA_STYLE_THEME_LIGHT);
   });
 });
 

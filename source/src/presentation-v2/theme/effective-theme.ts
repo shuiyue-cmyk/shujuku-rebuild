@@ -5,6 +5,7 @@
  * Claude 风格：自带 Claude 配色（参考公开的 Claude 界面设计规范：四层表面阶梯、陶土强调色、
  * 低透明度墨色边线），明暗由「颜色模式」决定（浅色 / 跟随系统 / 深色），不看所选主题。
  * Minimax 风格：自带冷灰底 + 鸢尾蓝配色（自定，不是任何品牌规范），明暗规则与 Claude 风格相同。
+ * Astra 风格：浅色为青瓷与墨绿，深色为深海蓝与薄荷绿，两者都配深色导航栏。
  *
  * 生效配色统一经 theme-injector 写进 --acu-* 令牌：面板、宿主浮层、原生表单控件的明暗都跟着走。
  */
@@ -155,6 +156,76 @@ export const MINIMAX_STYLE_THEME_DARK: AcuV2Theme = Object.freeze({
   }),
 }) as AcuV2Theme;
 
+const ASTRA_BASE = {
+  fontUi: 'system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+  fontMono: 'ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace',
+  radiusLg: '18px',
+  radiusMd: '12px',
+  radiusSm: '9px',
+};
+
+export const ASTRA_STYLE_THEME_LIGHT: AcuV2Theme = Object.freeze({
+  id: 'custom:astra-light',
+  name: 'Astra 风格（浅色）',
+  colorScheme: 'light',
+  tokens: Object.freeze({
+    ...ASTRA_BASE,
+    bg0: '#EFF5F2',
+    bg1: '#FFFEFA',
+    bg2: '#DFECE7',
+    sidebarBg: '#10373D',
+    hoverOverlay: 'rgba(0, 91, 87, 0.07)',
+    border: 'rgba(14, 77, 76, 0.13)',
+    border2: 'rgba(14, 77, 76, 0.26)',
+    text1: '#112F34',
+    text2: '#365557',
+    text3: '#526B6B',
+    accent: '#006963',
+    accent2: '#00534F',
+    onAccent: '#FFFFFF',
+    accentGlow: 'rgba(0, 105, 99, 0.18)',
+    success: '#286C43',
+    warning: '#8E580B',
+    danger: '#AD3642',
+    shadow: '0 16px 52px rgba(9, 55, 56, 0.19), 0 2px 8px rgba(9, 55, 56, 0.08)',
+  }),
+});
+
+export const ASTRA_STYLE_THEME_DARK: AcuV2Theme = Object.freeze({
+  id: 'custom:astra-dark',
+  name: 'Astra 风格（深色）',
+  colorScheme: 'dark',
+  tokens: Object.freeze({
+    ...ASTRA_BASE,
+    bg0: '#091B25',
+    bg1: '#102B35',
+    bg2: '#193944',
+    sidebarBg: '#071820',
+    hoverOverlay: 'rgba(158, 237, 220, 0.08)',
+    border: 'rgba(163, 224, 214, 0.14)',
+    border2: 'rgba(163, 224, 214, 0.27)',
+    text1: '#EFF9F5',
+    text2: '#C2DAD8',
+    text3: '#99B8BB',
+    accent: '#76E2CF',
+    accent2: '#A4F2DF',
+    onAccent: '#062C31',
+    accentGlow: 'rgba(118, 226, 207, 0.20)',
+    success: '#98DFA5',
+    warning: '#F6C373',
+    danger: '#FF98A0',
+    shadow: '0 20px 56px rgba(0, 8, 16, 0.5), 0 0 0 1px rgba(163, 224, 214, 0.12)',
+  }),
+});
+
+type PaletteStyle = Exclude<AcuUiStyle, 'default'>;
+
+const STYLE_THEMES = {
+  claude: { light: CLAUDE_STYLE_THEME_LIGHT, dark: CLAUDE_STYLE_THEME_DARK },
+  minimax: { light: MINIMAX_STYLE_THEME_LIGHT, dark: MINIMAX_STYLE_THEME_DARK },
+  astra: { light: ASTRA_STYLE_THEME_LIGHT, dark: ASTRA_STYLE_THEME_DARK },
+} satisfies Record<PaletteStyle, Record<AcuV2ColorScheme, AcuV2Theme>>;
+
 export interface EffectiveThemeInput_ACU {
   uiStyle: AcuUiStyle;
   claudeColorMode: AcuClaudeColorMode;
@@ -165,22 +236,19 @@ export function resolveEffectiveTheme_ACU(activeTheme: AcuV2Theme, input: Effect
   if (input.uiStyle === 'default') return activeTheme;
   const dark = input.claudeColorMode === 'dark'
     || (input.claudeColorMode === 'system' && input.systemPrefersDark);
-  if (input.uiStyle === 'minimax') return dark ? MINIMAX_STYLE_THEME_DARK : MINIMAX_STYLE_THEME_LIGHT;
-  return dark ? CLAUDE_STYLE_THEME_DARK : CLAUDE_STYLE_THEME_LIGHT;
+  return STYLE_THEMES[input.uiStyle][dark ? 'dark' : 'light'];
 }
 
 export interface AcuHostStyleSkin {
-  style: 'claude' | 'minimax';
+  style: PaletteStyle;
   colorScheme: AcuV2ColorScheme;
 }
 
 /** 面板外弹窗要套哪套外观：自带配色的风格各有一套，默认风格不套。 */
 export function hostStyleSkinFor_ACU(theme: AcuV2Theme): AcuHostStyleSkin | null {
-  if (theme === CLAUDE_STYLE_THEME_LIGHT || theme === CLAUDE_STYLE_THEME_DARK) {
-    return { style: 'claude', colorScheme: theme.colorScheme };
-  }
-  if (theme === MINIMAX_STYLE_THEME_LIGHT || theme === MINIMAX_STYLE_THEME_DARK) {
-    return { style: 'minimax', colorScheme: theme.colorScheme };
+  // 按对象身份匹配，避免同名的普通主题或导入主题触发弹窗换肤。
+  for (const style of Object.keys(STYLE_THEMES) as PaletteStyle[]) {
+    if (theme === STYLE_THEMES[style][theme.colorScheme]) return { style, colorScheme: theme.colorScheme };
   }
   return null;
 }

@@ -1,8 +1,13 @@
 <template>
-  <UbSheet :is-open="isOpen" title="外观与界面" subtitle="只影响本机显示，不改动任何数据" width="460px" @close="emit('close')">
+  <UbSheet :is-open="isOpen" title="外观与界面" subtitle="仅影响本机显示，不改动数据" width="460px" @close="emit('close')">
+    <template #head-actions>
+      <AstraChart v-if="appearanceStore.uiStyle === 'astra'" />
+    </template>
     <UbSection title="显示">
-      <UbRow label="界面风格" hint="Claude 与 Minimax 各有一套自带配色和控件样式；Claude 风格还能收起侧栏。随时可切回默认。">
+      <UbRow class="ub-style-row" label="界面风格" stack>
         <UbSegmented
+          class="ub-style-options"
+          block
           :options="styleOptions"
           :model-value="appearanceStore.uiStyle"
           aria-label="界面风格"
@@ -17,7 +22,7 @@
           @update:model-value="appearanceStore.setLiquidGlass"
         />
       </UbRow>
-      <UbRow label="界面缩放" :hint="`当前 ${appearanceStore.uiScaleLabel}`">
+      <UbRow class="ub-appearance-choice" label="界面缩放" :hint="`当前 ${appearanceStore.uiScaleLabel}`">
         <UbSegmented
           :options="scaleOptions"
           :model-value="appearanceStore.uiScale"
@@ -26,7 +31,7 @@
           @update:model-value="appearanceStore.setUiScale($event as AcuUiScale)"
         />
       </UbRow>
-      <UbRow label="界面模式" hint="基础模式只保留一页必要设置；高手模式展开全部功能页。">
+      <UbRow class="ub-appearance-choice" label="界面模式" hint="基础模式只保留一页必要设置，高手模式展开全部功能页。">
         <UbSegmented
           :options="modeOptions"
           :model-value="uiMode.mode"
@@ -38,7 +43,7 @@
     </UbSection>
 
     <UbSection v-if="appearanceStore.hasOwnPalette" title="颜色" description="当前风格使用自带配色；外观主题在切回默认风格后才生效。">
-      <UbRow label="颜色模式" hint="跟随系统时随设备的浅色 / 深色设置自动切换。">
+      <UbRow class="ub-appearance-choice" label="颜色模式" hint="跟随系统时，自动匹配设备的明暗设置。">
         <UbSegmented
           :options="colorModeOptions"
           :model-value="appearanceStore.claudeColorMode"
@@ -109,6 +114,7 @@ import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import { useUiModeStore, type AcuV2UiMode } from '../../presentation-v2/stores/ui-mode-store';
 import type { AcuV2ThemeId } from '../../presentation-v2/theme/theme-types';
 import { suggestClaudeStyleOnce_UB } from './claude-style-suggestion';
+import AstraChart from './AstraChart.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbFileButton from '../ui/UbFileButton.vue';
 import UbIconButton from '../ui/UbIconButton.vue';
@@ -187,6 +193,48 @@ async function deleteTheme(id: AcuV2ThemeId): Promise<void> {
 </script>
 
 <style scoped>
+.ub-style-row {
+  container-type: inline-size;
+}
+
+.ub-style-row .ub-style-options.ub-seg {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.ub-style-row .ub-style-options.ub-seg :deep(.ub-seg__item) {
+  padding-inline: var(--ub-s1);
+  min-height: max(32px, var(--ub-control-h-sm));
+}
+
+@container (max-width: 19em) {
+  .ub-style-row .ub-style-options.ub-seg {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: 14px;
+  }
+}
+
+@media (max-width: 560px) {
+  .ub-appearance-choice.ub-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ub-appearance-choice.ub-row:not(.ub-row--stack) :deep(.ub-row__control) {
+    max-width: none;
+  }
+
+  .ub-appearance-choice :deep(.ub-seg) {
+    width: 100%;
+  }
+
+  .ub-appearance-choice.ub-row :deep(.ub-seg .ub-seg__item) {
+    flex: 1 1 auto;
+    padding-inline: var(--ub-s1);
+    min-height: max(32px, var(--ub-control-h-sm));
+  }
+}
+
 .ub-themes {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

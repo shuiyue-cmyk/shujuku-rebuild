@@ -13,7 +13,7 @@ export function isClaudeThemeId_UB(id: unknown): id is 'claude' | 'claude-night'
 export async function suggestClaudeStyleOnce_UB(themeId: unknown): Promise<void> {
   if (!isClaudeThemeId_UB(themeId)) return;
   const appearanceStore = useAppearanceStore();
-  // 自带配色的风格（Claude / Minimax）下没有主题网格可点，不拿主题去问
+  // 自带配色的风格下没有主题网格可点，不拿主题去问
   if (appearanceStore.hasOwnPalette || appearanceStore.claudeStyleSuggested) return;
   appearanceStore.markClaudeStyleSuggested();
   const confirmed = await useDialogStore().confirm({
