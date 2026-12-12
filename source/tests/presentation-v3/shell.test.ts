@@ -335,7 +335,10 @@ describe('v3 外壳', () => {
     expect(document.getElementById('acu-v2-theme')!.textContent!.toLowerCase()).not.toContain('--acu-accent: #d97757');
   });
 
-  it('界面风格：切到 Minimax 后用自带配色，明暗按颜色模式走、不改所选主题；没有 Claude 风格独有的页首问候与侧栏收起', async () => {
+  it.each([
+    ['Minimax', 'minimax', '#4c5bdc'],
+    ['Astra', 'astra', '#006963'],
+  ])('界面风格：%s 使用自带配色，跟随颜色模式、保留原主题，弹窗同步切换', async (label, style, accent) => {
     const { mount } = await mountV3({ uiState: { theme: { activeId: 'jirai-kei' } } });
     cleanup = () => mount.__resetAcuV2MountForTests();
     const app = document.querySelector<HTMLElement>('.ub-app')!;
@@ -345,10 +348,14 @@ describe('v3 外壳', () => {
     const pick = (group: string, label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>(`[aria-label="${group}"] button`))
       .find(button => button.textContent?.trim() === label)!;
 
-    pick('界面风格', 'Minimax').click();
+    pick('界面风格', label).click();
     await flush();
 
-    expect(app.dataset.ubStyle).toBe('minimax');
+    expect(app.dataset.ubStyle).toBe(style);
+    expect(document.querySelector('.ub-top .ub-astra-chart') !== null).toBe(style === 'astra');
+    expect(document.querySelector('.ub-sheet .ub-astra-chart') !== null).toBe(style === 'astra');
+    expect(document.querySelector('.ub-style-row .ub-row__hint')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).appearance.uiStyle).toBe(style);
     const { useThemeStore } = await import('../../src/presentation-v2/stores/theme-store');
     expect(useThemeStore().activeId).toBe('jirai-kei');
     // 主题网格让位给颜色模式；jsdom 无系统深色 → 跟随系统取浅色
@@ -356,9 +363,9 @@ describe('v3 外壳', () => {
     expect(document.querySelector('[aria-label="颜色模式"]')).not.toBeNull();
     expect(app.dataset.ubColorScheme).toBe('light');
     const themeStyle = document.getElementById('acu-v2-theme')!.textContent!;
-    expect(themeStyle.toLowerCase()).toContain('--acu-accent: #4c5bdc');
-    // 面板外的插件弹窗同步换成 Minimax 外观，Claude 那套清空
-    expect(document.getElementById('acu-v2-host-minimax-skin')?.textContent).toContain('.acu-hd-dialog');
+    expect(themeStyle.toLowerCase()).toContain(`--acu-accent: ${accent}`);
+    const skinId = `acu-v2-host-${style}-skin`;
+    expect(document.getElementById(skinId)?.textContent).toContain('.acu-hd-dialog');
     expect(document.getElementById('acu-v2-host-claude-skin')?.textContent || '').toBe('');
     expect(document.querySelector('.ub-rail__collapse')).toBeNull();
     expect(document.querySelector('.ub-heading')).toBeNull();
@@ -373,7 +380,8 @@ describe('v3 外壳', () => {
     await flush();
     expect(app.dataset.ubStyle).toBe('default');
     expect(document.querySelector('.ub-themes')).not.toBeNull();
-    expect(document.getElementById('acu-v2-host-minimax-skin')!.textContent).toBe('');
-    expect(document.getElementById('acu-v2-theme')!.textContent!.toLowerCase()).not.toContain('--acu-accent: #4c5bdc');
+    expect(document.querySelector('.ub-astra-chart')).toBeNull();
+    expect(document.getElementById(skinId)!.textContent).toBe('');
+    expect(document.getElementById('acu-v2-theme')!.textContent!.toLowerCase()).not.toContain(`--acu-accent: ${accent}`);
   });
 });

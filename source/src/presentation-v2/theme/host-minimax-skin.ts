@@ -6,7 +6,7 @@
  * Minimax 风格下令牌已是 Minimax 配色；这里只把几何改成与面板一致（线框为主，浮层 12、卡片 8、控件 6）。
  */
 import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
-import { getAcuHostDocument } from '../bootstrap/host-document';
+import { setHostSkinCss } from './host-skin-node';
 import type { AcuV2ColorScheme } from './theme-types';
 
 export const HOST_MINIMAX_SKIN_STYLE_ID = 'acu-v2-host-minimax-skin';
@@ -76,14 +76,5 @@ ${TOAST} :is(.acu-toast-action, .qrf-abort-btn) {
 
 /** colorScheme 为 null 表示不是 Minimax 风格：清空样式节点，弹窗回到各自的默认外观。 */
 export function applyHostMinimaxSkin(colorScheme: AcuV2ColorScheme | null): void {
-  const doc = getAcuHostDocument();
-  let style = doc.getElementById(HOST_MINIMAX_SKIN_STYLE_ID) as HTMLStyleElement | null;
-  if (!style) {
-    if (colorScheme === null) return;
-    style = doc.createElement('style');
-    style.id = HOST_MINIMAX_SKIN_STYLE_ID;
-    (doc.head || doc.body).appendChild(style);
-  }
-  const css = colorScheme === null ? '' : buildHostMinimaxSkinCss(colorScheme);
-  if (style.textContent !== css) style.textContent = css;
+  setHostSkinCss(HOST_MINIMAX_SKIN_STYLE_ID, colorScheme === null ? '' : buildHostMinimaxSkinCss(colorScheme));
 }

@@ -23,19 +23,20 @@ export const ACU_UI_SCALE_OPTIONS: readonly AcuUiScaleOption[] = [
 
 export const ACU_DEFAULT_UI_SCALE: AcuUiScale = '100';
 
-/** 界面风格：默认 = 所选主题；Claude / Minimax = 各自重排外壳与控件，并改用自带配色（见 theme/effective-theme.ts）。 */
-export type AcuUiStyle = 'default' | 'claude' | 'minimax';
+/** 默认风格使用所选主题，其他风格各有一套外壳、控件与配色。 */
+export type AcuUiStyle = 'default' | 'claude' | 'minimax' | 'astra';
 
 export const ACU_UI_STYLE_OPTIONS: readonly { value: AcuUiStyle; label: string }[] = [
   { value: 'default', label: '默认' },
   { value: 'claude', label: 'Claude' },
   { value: 'minimax', label: 'Minimax' },
+  { value: 'astra', label: 'Astra' },
 ] as const;
 
 export const ACU_DEFAULT_UI_STYLE: AcuUiStyle = 'default';
 
 /**
- * 自带配色的风格（Claude / Minimax）的明暗由这里决定（主题只在默认风格下生效）。
+ * 自带配色的风格共用颜色模式。
  * 持久化键沿用 claudeColorMode：改名会让已保存的偏好悄悄回落「跟随系统」。
  */
 export type AcuClaudeColorMode = 'light' | 'system' | 'dark';

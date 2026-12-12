@@ -108,7 +108,7 @@ function ensureMounted(): MountedState {
   const pinia = createPinia();
   root.textContent = '';
   // 主题与外观：先应用一次，避免首帧缺少 root token；订阅后续变更。
-  // 生效配色由界面风格决定（Claude / Minimax 风格自带配色并按颜色模式 / 系统明暗切换）。
+  // 自带配色的风格按颜色模式 / 系统明暗切换。
   const appearanceStore = useAppearanceStore(pinia);
   appearanceStore.setSystemPrefersDark(systemPrefersDark_ACU(hostWindow));
   const themeScope = effectScope(true);

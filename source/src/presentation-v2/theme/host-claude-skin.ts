@@ -7,7 +7,7 @@
  * Claude 风格写入、默认风格清空，不动这些弹窗自己的样式表。
  */
 import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
-import { getAcuHostDocument } from '../bootstrap/host-document';
+import { setHostSkinCss } from './host-skin-node';
 import type { AcuV2ColorScheme } from './theme-types';
 
 export const HOST_CLAUDE_SKIN_STYLE_ID = 'acu-v2-host-claude-skin';
@@ -263,14 +263,5 @@ ${TOAST} .toast-progress {
 
 /** colorScheme 为 null 表示不是 Claude 风格：清空样式节点，弹窗回到各自的默认外观。 */
 export function applyHostClaudeSkin(colorScheme: AcuV2ColorScheme | null): void {
-  const doc = getAcuHostDocument();
-  let style = doc.getElementById(HOST_CLAUDE_SKIN_STYLE_ID) as HTMLStyleElement | null;
-  if (!style) {
-    if (colorScheme === null) return;
-    style = doc.createElement('style');
-    style.id = HOST_CLAUDE_SKIN_STYLE_ID;
-    (doc.head || doc.body).appendChild(style);
-  }
-  const css = colorScheme === null ? '' : buildHostClaudeSkinCss(colorScheme);
-  if (style.textContent !== css) style.textContent = css;
+  setHostSkinCss(HOST_CLAUDE_SKIN_STYLE_ID, colorScheme === null ? '' : buildHostClaudeSkinCss(colorScheme));
 }
