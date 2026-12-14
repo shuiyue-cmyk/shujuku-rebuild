@@ -53,6 +53,7 @@ function select(value: string): void {
 .ub-seg {
   display: inline-flex;
   align-items: stretch;
+  flex-shrink: 0;
   gap: 2px;
   max-width: 100%;
   padding: 3px;

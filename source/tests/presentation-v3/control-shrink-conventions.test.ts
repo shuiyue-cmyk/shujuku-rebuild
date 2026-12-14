@@ -42,6 +42,8 @@ const cases = [
   { file: 'ui/UbFileButton.vue', selector: '.ub-file', shrink: '0' },
   { file: 'ui/UbFileButton.vue', selector: '.ub-file--block', shrink: '1' },
   { file: 'ui/UbRow.vue', selector: '.ub-row__control', shrink: '0' },
+  { file: 'ui/UbSegmented.vue', selector: '.ub-seg', shrink: '0' },
+  { file: 'ui/UbSheet.vue', selector: '.ub-sheet__body > :deep(*)', shrink: '0' },
 ];
 
 describe('新版界面：按钮与设置行控件区不被 flex 挤压', () => {

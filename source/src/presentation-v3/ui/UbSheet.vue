@@ -185,6 +185,10 @@ async function requestBack(): Promise<void> {
   overscroll-behavior: contain;
 }
 
+.ub-sheet__body > :deep(*) {
+  flex-shrink: 0;
+}
+
 .ub-sheet__foot {
   display: flex;
   align-items: center;
