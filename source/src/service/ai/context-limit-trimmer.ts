@@ -14,7 +14,7 @@ import { normalizeLorebookNameForMatch_ACU } from '../../data/gateways/worldbook
 import { getCharLorebooks_ACU, getCurrentCharacterWorldbookBinding_ACU } from '../../data/gateways/character-gateway';
 import { showUiSurfaceToast_ACU } from '../../shared/ui-surface-registry';
 import { logWarn_ACU } from '../../shared/utils';
-import { runWithAbortSignal_ACU } from '../../shared/abort-signal';
+import { runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../shared/abort-signal';
 import { createUntrustedTemplateGuard_ACU } from '../../shared/untrusted-template-guard';
 
 export type ContextTrimTier_ACU =
@@ -352,7 +352,7 @@ function createMemoizedTokenCounter_ACU(
 ): (text: string) => Promise<number> {
   const cache = new Map<string, Promise<number>>();
   return async (text: string) => {
-    signal?.throwIfAborted();
+    throwIfAborted_ACU(signal);
     const key = String(text ?? '');
     if (!key) return 0;
     const cached = cache.get(key);
@@ -436,7 +436,7 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends ContextLimit
     toolsJson,
   );
   const beforeTokens = await measure(options.initialMessages);
-  options.signal?.throwIfAborted();
+  throwIfAborted_ACU(options.signal);
 
   if (beforeTokens <= limitTokens) {
     return {
@@ -513,13 +513,13 @@ export async function trimWorldbookContextIfNeeded_ACU<TMsg extends ContextLimit
   const rng = options.rng ?? Math.random;
 
   const measureWithout = async (keys: string[]) => {
-    options.signal?.throwIfAborted();
+    throwIfAborted_ACU(options.signal);
     const excluded = new Set([...droppedKeys, ...keys]);
     const messages = options.signal
       ? await runWithAbortSignal_ACU(options.signal, async () => options.renderMessages(excluded))
       : await options.renderMessages(excluded);
     const tokens = await measure(messages);
-    options.signal?.throwIfAborted();
+    throwIfAborted_ACU(options.signal);
     return { keys, messages, tokens };
   };
 

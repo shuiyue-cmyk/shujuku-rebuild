@@ -130,6 +130,48 @@ describe('loadTableStateFromFramesV2_ACU', () => {
     });
     const root = () => frame([], { kind: 'full', reason: 'init', createdAt: 1, data: makeCheckpointData() });
 
+    it('只压缩本次填表的编号变化，保留 SQL、既有行和后续楼层，冷回放与原存档一致', async () => {
+      const prefix = [root()];
+      const data = storageFrame(prefix[0]).checkpoint.data;
+      for (let i = 2; i <= 500; i++) data.sheet_0.content.push([String(i), '原始内容'.repeat(20)]);
+      const result = await applySqlEditsToTableDataSnapshot_ACU("INSERT INTO inventory (name) VALUES ('新行'), ('第二行');", data, 'auto_standard',
+        { targetSheetKeys: ['sheet_0'], requireSheetScopedOperations: true, allowSingleTargetFallback: true });
+      expect(result.success, result.error).toBe(true);
+      const sheet = result.workingData!.sheet_0;
+      sheet.content[501][1] = 'AM0501';
+      sheet.content[502][1] = 'AM0502';
+      const operations = [...result.operations!, { kind: 'sheet_replace' as const, sheetKey: 'sheet_0', sheet, reason: 'system' as const }];
+      const candidate = [prefix[0], frame([]), frame([log(2, 1, "UPDATE inventory SET name = '后缀' WHERE row_id = 502")])];
+      const previousHostApi = SillyTavern_API_ACU;
+      try {
+        _set_SillyTavern_API_ACU({ chat: candidate, saveChat: async () => undefined } as any);
+        const saved = await persistTableMutationLogV2_ACU({
+          targetMessageIndex: 1, source: 'group_fill', afterData: result.workingData!,
+          filledSheetKeys: ['sheet_0'], candidateChangedSheetKeys: ['sheet_0'], operations,
+          transactionContext: {
+            baseRevision: 'test-sparse-fill', writeSet: [{ kind: 'sheet', sheetKey: 'sheet_0' }],
+            assertFresh: () => undefined, runCommit: async (task: () => Promise<any>) => task(),
+          },
+        });
+        expect(saved.saved, saved.error).toBe(true);
+      } finally {
+        _set_SillyTavern_API_ACU(previousHostApi);
+      }
+      const entry = storageFrame(candidate[1]).logEntries[0];
+      const original = JSON.parse(JSON.stringify(candidate));
+      storageFrame(original[1]).logEntries[0].operations = operations;
+      expect(entry.operations.map((op: any) => op.kind)).toEqual(['sql_sheet_batch', 'row_upsert', 'row_upsert']);
+      expect(entry.operations).toEqual([...result.operations!,
+        { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '501', cells: ['501', 'AM0501'] },
+        { kind: 'row_upsert', sheetKey: 'sheet_0', rowId: '502', cells: ['502', 'AM0502'] },
+      ]);
+      expect(JSON.stringify(entry).length).toBeLessThan(JSON.stringify(storageFrame(original[1]).logEntries[0]).length / 50);
+      for (const maxMessageIndex of [1, 2]) {
+        const read = async (chat: any[]) => (await loadTableStateFromFramesV2Detailed_ACU(chat, '', { ...strict, maxMessageIndex }))!.data;
+        expect(await read(candidate)).toEqual(await read(original));
+      }
+    });
+
     it('120 层历史只执行一次，追加与后缀复用已经加载的 SQLite 会话', async () => {
       const prefix = [root(), ...Array.from({ length: 120 }, (_, index) =>
         frame([log(index + 1, 1, `UPDATE inventory SET name = '第 ${index + 1} 层' WHERE row_id = 1`)]))];

@@ -4,6 +4,7 @@
  * service 层不驱动 UI，只返回结果/状态，presentation 层根据返回值自行决定 UI 操作。
  */
 
+import { throwIfAborted_ACU } from '../../shared/abort-signal';
 import { currentChatFileIdentifier_ACU, manualExtraHint_ACU, fillRunTargetsStillInPlace_ACU, getTableFillStopSeq_ACU, isAutoUpdatingCard_ACU, isTableFillRunCurrent_ACU, isTableFillStopRequested_ACU, latchTableFillStopRequestedSince_ACU, pendingFinalGenerationGreenlights_ACU, _set_isAutoUpdatingCard_ACU, _set_manualExtraHint_ACU, _set_wasStoppedByUser_ACU } from '../runtime/state-manager';
 import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { callCustomOpenAI_ACU, RetryableAiResponseError_ACU } from '../ai/prompt-builder';
@@ -1176,7 +1177,7 @@ async function stageGroupFillToolSql_ACU(
     try {
         if (!existing) {
             const loaded = await staging.loadFromData(job.baseSnapshot as TableDataObject_ACU);
-            signal.throwIfAborted();
+            throwIfAborted_ACU(signal);
             if (loaded.error || !staging.isReady()) throw new Error(loaded.error || '填表暂存数据库未能就绪。');
         }
         try {

@@ -7,6 +7,7 @@ import { SqliteEngine } from '../../data/sqlite/sqlite-engine';
 import { SyncBridge } from '../../data/sqlite/sync-bridge';
 import { normalizeSqlStructure, normalizeStatementValues } from '../../data/sqlite/sql-normalizer';
 import { stripHtmlCommentMarkersOutsideSqlLiterals_ACU } from './sql-protocol-markers';
+import { compactFillSheetReplace_ACU } from './sheet-diff-operations';
 import type { TableCheckpointV2_ACU, TableMutationLogEntryV2_ACU, TableMutationOperationV2_ACU, TablePatchV2_ACU, TableSheetCheckpointV2_ACU, TableSheetLifecycleEntryV2_ACU, TableSheetLifecycleProjectionV2_ACU, TableStorageFrameV2_ACU } from './storage-frame-v2-types';
 import { isV2TagData_ACU } from './storage-strategy-resolver';
 import { writeMessageIdentity_ACU } from '../../data/repositories/chat-message-data-repo';
@@ -275,7 +276,7 @@ export function summarizeLegacyToleranceReport_ACU(report: LegacyToleranceReport
 
 export interface TableAppendReplayProbeV2_ACU {
   /** 只接受与已验证前缀相同的 1 次追加，返回 false 时调用方须走完整验证。 */
-  verify?: (candidateChat: any[]) => Promise<boolean>;
+  verify?: (candidateChat: any[], compactEntry?: TableMutationLogEntryV2_ACU) => Promise<boolean>;
   release?: () => void;
 }
 
@@ -2830,7 +2831,11 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
       lastYieldAt = Date.now();
       metrics.yieldCount += 1;
     };
-    const replayFrames = async (refs: V2FrameRef_ACU[], compatibilityMode = options.compatibilityMode) => {
+    const replayFrames = async (
+      refs: V2FrameRef_ACU[],
+      compatibilityMode = options.compatibilityMode,
+      compact?: { entry: TableMutationLogEntryV2_ACU; replacements: Map<number, TableMutationOperationV2_ACU[]> },
+    ) => {
       for (const ref of refs) {
         if (ref.messageIndex < replayStartMessageIndex) continue;
         throwIfReplayAborted_ACU();
@@ -2946,6 +2951,21 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
                       logWarn_ACU(`[V2 Replay] operation 执行点缺少目标表，已从当前聊天模板临时补锚：sheetKey=${operation.sheetKey}, messageIndex=${ref.messageIndex}, seq=${entry.seq}, operationIndex=${operationIndex}。该状态需要由 recovery 或 compaction 固化。`);
                     }
                   }
+                  // 以目标楼层执行完前置 SQL 的状态为准，避免把当前聊天的快照误用到早期楼层。
+                  if (compact && entry === compact.entry && operation?.kind === 'sheet_replace'
+                    && operation.reason === 'system' && redirectReplaySheetKey_ACU(identity, operation.sheetKey) === operation.sheetKey
+                    && entry.operations.some((op, i) => i < operationIndex && op.kind === 'sql_sheet_batch' && op.sheetKey === operation.sheetKey)) {
+                    await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+                    const patches = compactFillSheetReplace_ACU(state, operation);
+                    if (patches) {
+                      for (const patch of patches) {
+                        await applyTableOperationV2_ACU(state, patch, runtime, headerOnlyTemplate, metrics, aliasContext, identity);
+                      }
+                      compact.replacements.set(operationIndex, patches);
+                      appliedAnyOperation = true;
+                      continue;
+                    }
+                  }
                   await applyTableOperationV2_ACU(
                     state,
                     operation,
@@ -3047,16 +3067,23 @@ async function loadTableStateFromFramesV2DetailedCore_ACU(
         appendProbe.release = undefined;
         disposeSqlReplayRuntime_ACU(runtime);
       };
-      appendProbe.verify = async (candidateChat) => {
+      appendProbe.verify = async (candidateChat, compactEntry) => {
         try {
           const plan = planAppendReplay_ACU(candidateChat, isolationKey, appendBoundary, frameRefs, frozenPrefix);
           if (!plan) return false;
-          await replayFrames([plan.target], 'disabled');
+          const compact = compactEntry && ['auto_fill', 'group_fill', 'manual_fill'].includes(compactEntry.source)
+            ? { entry: compactEntry, replacements: new Map<number, TableMutationOperationV2_ACU[]>() }
+            : undefined;
+          await replayFrames([plan.target], 'disabled', compact);
           // 目标楼层单独执行严格导出检查，继续后缀时保留同一个 SQLite 会话。
           if (runtime.loaded) getExportedSqlReplayRuntimeState_ACU(runtime, state);
           if (plan.suffix.length > 0) {
             await replayFrames(plan.suffix, 'disabled');
             await materializeSqlRuntimeToState_ACU(runtime, state, { metrics });
+          }
+          // 只在整段严格回放成功后改写这次尚未保存的候选日志。
+          if (compact?.replacements.size) {
+            compact.entry.operations = compact.entry.operations.flatMap((op, i) => compact.replacements.get(i) ?? [op]);
           }
           return true;
         } finally {

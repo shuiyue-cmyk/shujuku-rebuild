@@ -699,10 +699,11 @@ async function validateAppendedOperationsReplayCandidate_ACU(
   isolationKey: string,
   targetMessageIndex: number,
   appendProbe?: TableAppendReplayProbeV2_ACU,
+  compactEntry?: TableMutationLogEntryV2_ACU,
 ): Promise<string | null> {
   let replay;
   try {
-    if (await appendProbe?.verify?.(candidateChat)) return null;
+    if (await appendProbe?.verify?.(candidateChat, compactEntry)) return null;
     appendProbe?.release?.();
     replay = await loadTableStateFromFramesV2Detailed_ACU(candidateChat, isolationKey, {
       maxMessageIndex: targetMessageIndex,
@@ -2753,6 +2754,7 @@ async function persistTableMutationLogV2Core_ACU(
       isolationKey,
       target.index,
       appendProbe,
+      entry,
     );
     if (candidateValidationError) {
       return { saved: false, error: candidateValidationError };

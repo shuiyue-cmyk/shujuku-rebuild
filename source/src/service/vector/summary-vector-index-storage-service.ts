@@ -3,6 +3,7 @@ import {
   currentChatFileIdentifier_ACU
 } from '../runtime/state-manager';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
+import type { SummaryVectorEmbeddingIdentity_ACU, SummaryVectorIndexMirrorFrameV2_ACU } from '../table/storage-frame-v2-types';
 import {
   hashUserInput_ACU,
   logDebug_ACU,
@@ -746,44 +747,60 @@ function buildReachableFileIdentityKey_ACU(file: SummaryVectorIndexReachableFile
 }
 
 function collectMirrorFrameReachableFiles_ACU(
+    chatKey: string,
     messageIndex: number,
     isolationKey: string,
-    sourceTableKey: string,
-    mirror: any,
+    mirror: SummaryVectorIndexMirrorFrameV2_ACU,
 ): SummaryVectorIndexReachableFile_ACU[] {
     const files: SummaryVectorIndexReachableFile_ACU[] = [];
-    const seen = new Set<string>();
-    const push = (path: string, role: SummaryVectorIndexReachableFile_ACU['role'], checksum?: string) => {
-        const normalized = String(path || '').trim();
-        if (!normalized || seen.has(normalized)) return;
-        seen.add(normalized);
+    const checkpoint = mirror.checkpoint;
+    const scope = normalizeSummaryVectorIndexScope_ACU({
+        chatKey, isolationKey, sourceTableKey: mirror.sourceTableKey || checkpoint?.sourceTableKey,
+    });
+    const manifestId = checkpoint?.manifestRef?.manifestHash || checkpoint?.vectorRevision;
+    const push = (
+        ref: { path: string; checksum?: string },
+        role: 'manifest' | 'vector_pack',
+        id: string | undefined,
+        embedding: SummaryVectorEmbeddingIdentity_ACU | undefined,
+        manifestKey?: string,
+    ) => {
+        const path = String(ref?.path || '').trim();
+        if (!path) return;
+        const indexId = String(id || '').trim();
         files.push({
-            path: normalized,
+            path,
             references: [{ messageIndex, isolationKey }],
             role,
+            expectedIdentity: {
+                ...scope, indexId,
+                embeddingModel: String(embedding?.model || '').trim(),
+                dimension: Number(embedding?.dimension || 0),
+            },
+            indexId,
             messageIndex,
             isolationKey,
-            sourceTableKey,
-            manifestKey: normalized,
-            checksum,
+            sourceTableKey: scope.sourceTableKey,
+            manifestKey: manifestKey || indexId || path,
+            checksum: ref.checksum,
         });
     };
-    const checkpoint = mirror?.checkpoint;
-    if (checkpoint?.manifestRef?.path) {
-        push(checkpoint.manifestRef.path, 'manifest', checkpoint.manifestRef.checksum);
+    if (checkpoint?.manifestRef) {
+        push(checkpoint.manifestRef, 'manifest', manifestId, checkpoint.embedding);
     }
     for (const packRef of checkpoint?.packRefs || []) {
-        if (packRef?.path) push(packRef.path, 'vector_pack', packRef.checksum);
+        push(packRef, 'vector_pack', packRef?.packHash, checkpoint?.embedding, manifestId);
     }
     for (const entry of mirror?.logEntries || []) {
         for (const packRef of entry?.packRefs || []) {
-            if (packRef?.path) push(packRef.path, 'vector_pack', packRef.checksum);
+            push(packRef, 'vector_pack', packRef?.packHash, entry.embedding ?? checkpoint?.embedding, entry.entryId);
         }
     }
     return files;
 }
 
-export async function collectSummaryVectorIndexReachability_ACU(): Promise<SummaryVectorIndexReachabilityReport_ACU> {    const layers = getAllSummaryVectorIndexSnapshotLayers_ACU();
+export async function collectSummaryVectorIndexReachability_ACU(): Promise<SummaryVectorIndexReachabilityReport_ACU> {
+    const layers = getAllSummaryVectorIndexSnapshotLayers_ACU();
     const chatKey = normalizeChatKey_ACU();
     const reachabilityByIdentity = new Map<string, SummaryVectorIndexReachableFile_ACU>();
     let manifestCount = 0;
@@ -834,17 +851,14 @@ export async function collectSummaryVectorIndexReachability_ACU(): Promise<Summa
                     }
                     const oldMirror = saved.storageFrame?.summaryVectorIndexFrame;
                     if (oldMirror) collectMirrorFrameReachableFiles_ACU(
-                        messageIndex, isolationKey, String(oldMirror.sourceTableKey || oldMirror.checkpoint?.sourceTableKey || ''), oldMirror,
+                        chatKey, messageIndex, isolationKey, oldMirror,
                     ).forEach(mergeReachable);
                 }
                 const mirror = (tagData as any)?.storageFrame?.summaryVectorIndexFrame;
                 if (!mirror) return;
                 if (mirror.checkpoint?.manifestRef) manifestCount += 1;
                 collectMirrorFrameReachableFiles_ACU(
-                    messageIndex,
-                    isolationKey,
-                    String(mirror.sourceTableKey || mirror.checkpoint?.sourceTableKey || ''),
-                    mirror,
+                    chatKey, messageIndex, isolationKey, mirror,
                 ).forEach(mergeReachable);
             });
         });
@@ -2483,6 +2497,7 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
     // 这通常意味着 legacy 覆盖遗留或被污染 pointer；只报告并隔离，绝不自动 repoint。
     const reachableFilesByPath = new Map<string, SummaryVectorIndexReachableFile_ACU[]>();
     reachability.reachableFiles.forEach((file) => {
+        if (file.messageIndex === -1 && !file.expectedIdentity && !file.manifest) return;
         const files = reachableFilesByPath.get(file.path) || [];
         files.push(file);
         reachableFilesByPath.set(file.path, files);
@@ -2599,12 +2614,13 @@ export async function inspectSummaryVectorIndexHealth_ACU(): Promise<SummaryVect
                     isolationKey: file.expectedIdentity?.isolationKey || file.manifest?.isolationKey || '',
                     sourceTableKey: file.expectedIdentity?.sourceTableKey || file.manifest?.sourceTableKey || '',
                 });
-                const expectedEmbeddingModel = file.manifest?.embeddingModel || '';
-                const expectedDimension = Number(file.manifest?.dimension || 0);
+                const expectedEmbeddingModel = file.expectedIdentity?.embeddingModel ?? file.manifest?.embeddingModel ?? '';
+                const expectedDimension = Number(file.expectedIdentity?.dimension ?? file.manifest?.dimension ?? 0);
                 const activeChunkIds = Array.isArray(file.manifest?.snapshot?.activeChunkIds) ? file.manifest!.snapshot!.activeChunkIds.map((item) => String(item)) : [];
-                const packKeyFromPath = String(rawPack.packKey || '');
+                const packKey = String(rawPack.packKey || '');
                 const identityMismatch = Number(pack.version) !== SUMMARY_VECTOR_INDEX_CONTENT_PACK_VERSION_ACU
-                    || !packKeyFromPath
+                    || !packKey
+                    || (!file.manifest && packKey !== file.indexId)
                     || String(pack.packScope || '') !== expectedScope
                     || String(pack.embeddingModel || '') !== expectedEmbeddingModel
                     || Number(pack.dimension) !== expectedDimension

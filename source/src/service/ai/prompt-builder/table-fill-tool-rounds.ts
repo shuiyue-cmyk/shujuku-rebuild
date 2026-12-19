@@ -1,3 +1,4 @@
+import { throwIfAborted_ACU } from '../../../shared/abort-signal';
 import type { ChatCompletionTurn_ACU } from '../api-call';
 import {
   formatTableFillToolResponse_ACU,
@@ -61,9 +62,9 @@ export async function runTableFillToolRounds_ACU(
   let lastError = '';
 
   for (let index = 0; index < MAX_TOOL_TURNS_ACU; index += 1) {
-    options.signal.throwIfAborted();
+    throwIfAborted_ACU(options.signal);
     const turn = await options.request(history);
-    options.signal.throwIfAborted();
+    throwIfAborted_ACU(options.signal);
     const content = turn?.content || '';
     // 只合并同一条回复内重复传回的调用。不同回复可能复用 ID，也可能有意重复某条语句。
     const callKeys = new Set<string>();
@@ -104,7 +105,7 @@ export async function runTableFillToolRounds_ACU(
         message = lastError = item.error;
       } else if ('sql' in item && item.sql) {
         const result = await options.stage(item.sql, [...accepted]);
-        options.signal.throwIfAborted();
+        throwIfAborted_ACU(options.signal);
         if ('error' in result) {
           status = 'rejected';
           message = lastError = result.error;

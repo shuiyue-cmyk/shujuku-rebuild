@@ -1,3 +1,4 @@
+import { throwIfAborted_ACU } from '../../shared/abort-signal';
 import type { AgentWorldbookControl_ACU } from '../../shared/models/agent-worldbook-model';
 import { stripAgentTakeoverMetaBlockStrict_ACU } from '../../shared/agent-worldbook-comment';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
@@ -751,7 +752,7 @@ async function runAgentDecisionShard_ACU(params: {
   let failureReason = 'empty_agent_response';
   let lastResponseWasEmpty = false;
   for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
-    params.signal?.throwIfAborted();
+    throwIfAborted_ACU(params.signal);
     try {
       // 中止信号透传：剧情推进「停止」可中断 agent 决策请求（与 plot-task-engine 一致）
       rawResponse = await callAIWithPreset_ACU(messages, params.presetName, undefined, params.signal || null, { needsJsonFormat: true, sessionNamespace: 'agent-decision' });
@@ -818,7 +819,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
       recentContext,
       taskContext,
     });
-    params.signal?.throwIfAborted();
+    throwIfAborted_ACU(params.signal);
     const shards = createAgentDecisionShards_ACU(
       summaries,
       contextSettings.decisionWorldbookCandidateLimit,

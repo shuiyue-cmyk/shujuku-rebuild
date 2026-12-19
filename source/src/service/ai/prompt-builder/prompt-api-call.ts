@@ -57,7 +57,7 @@ import {
   trimWorldbookContextIfNeeded_ACU,
 } from '../context-limit-trimmer';
 import { withTableFillRetryHistory_ACU } from './table-fill-retry';
-import { runWithAbortSignal_ACU } from '../../../shared/abort-signal';
+import { runWithAbortSignal_ACU, throwIfAborted_ACU } from '../../../shared/abort-signal';
 import { getProviderResponseError_ACU, ProviderResponseError_ACU, sanitizeUpstreamErrorBodyForDisplay_ACU } from '../provider-response-error';
 import {
   finishApiCallLog_ACU,
@@ -112,7 +112,7 @@ export class RetryableAiResponseError_ACU extends Error {
 
     try {
         // 已取消的调用不再启动模板或网络
-        abortSignal.throwIfAborted();
+        throwIfAborted_ACU(abortSignal);
 
         const effectiveTableApiPreset = options?.tableApiPreset !== undefined
             ? String(options.tableApiPreset)
@@ -254,13 +254,13 @@ export class RetryableAiResponseError_ACU extends Error {
                       (globalThis as any).EjsTemplate.evalTemplate(finalContent));
                     logDebug_ACU('[填表] 已通过 st-prompt-template 处理提示词');
                   } catch (e) {
-                    abortSignal.throwIfAborted();
+                    throwIfAborted_ACU(abortSignal);
                     if ((e as { name?: string })?.name === 'AbortError') throw e;
                     logWarn_ACU('[填表] st-prompt-template 处理失败，使用原始内容:', e);
                   }
                 }
 
-                abortSignal.throwIfAborted();
+                throwIfAborted_ACU(abortSignal);
                 finalContent = parseRandomTags_ACU(finalContent);
                 finalContent = replaceRandomVariables_ACU(finalContent);
 
@@ -343,7 +343,7 @@ export class RetryableAiResponseError_ACU extends Error {
                 if (apiPresetConfig.publicServiceMode) {
                     await acquirePresetRateLimitSlot_ACU(concurrencyKey, { signal: abortSignal });
                 }
-                abortSignal.throwIfAborted();
+                throwIfAborted_ACU(abortSignal);
                 logDebug_ACU('Final messages array being sent to API:', requestMessages);
                 return await send(requestMessages);
             });

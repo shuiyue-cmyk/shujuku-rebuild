@@ -786,6 +786,39 @@ describe('summary-vector-index-storage-service 安全 GC', () => {
     expect(h.logWarn).not.toHaveBeenCalled();
   });
 
+  it('镜像重建、增量与重填备份按各自身份核验，默认隔离槽不误报', async () => {
+    const embedding = { model: 'model-a', dimension: 2 };
+    const ref = (packHash: string) => ({ path: 'TavernDB_ACU_vector_v2pack_' + packHash, packHash });
+    const manifestRef = { path: 'TavernDB_ACU_vector_v2vcp_mf', manifestHash: 'mf' };
+    const mirror = {
+      version: 3, sourceTableKey: 'sheet_summary',
+      checkpoint: { manifestRef, embedding, packRefs: [ref('base')] },
+      logEntries: [{ entryId: 'delta', embedding, packRefs: [ref('added')] }],
+    };
+    const backup = { ...mirror, checkpoint: undefined, logEntries: [
+      { entryId: 'old', embedding: { ...embedding, model: 'model-b' }, packRefs: [ref('old')] },
+    ] };
+    h.chat = [{ TavernDB_ACU_IsolatedData: { '': {
+      storageFrame: { summaryVectorIndexFrame: mirror },
+      manualRefillSessionV1: { recovery: [{ before: { storageFrame: { summaryVectorIndexFrame: backup } } }] },
+    } } }];
+    const pack = (packKey: string) => ({
+      version: 1, schema: 'content_addressed_vector_pack', packKey,
+      packScope: 'scope:chat-a|default|sheet_summary',
+      embeddingModel: packKey === 'old' ? 'model-b' : 'model-a', dimension: 2,
+      chunks: [{ chunkKey: 'k', chunkId: 'c', rowKey: 'r', vectorEncoding: 'f32b64', vector: encodeF32B64([1, 2]) }],
+    });
+    const files = new Map(['base', 'added', 'old'].map(key => [ref(key).path, pack(key)]));
+    h.read.mockImplementation(async (path: string) => ({
+      ok: true, data: path === manifestRef.path ? { schema: 'summary_vector_mirror_manifest' } : files.get(path),
+    }));
+    expect(await inspectSummaryVectorIndexHealth_ACU()).toMatchObject({ status: 'healthy', identityMismatchCount: 0 });
+    files.get(ref('added').path)!.packKey = 'wrong';
+    files.get(ref('base').path)!.dimension = 4;
+    files.get(ref('old').path)!.embeddingModel = 'model-a';
+    expect(await inspectSummaryVectorIndexHealth_ACU()).toMatchObject({ status: 'degraded', identityMismatchCount: 3 });
+  });
+
   it('legacy single-file snapshot 在 health 中标记为待迁移，但保持兼容可读', async () => {
     const manifest = manifest_ACU();
     delete manifest.storageIdentity;
