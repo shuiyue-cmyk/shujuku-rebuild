@@ -1,11 +1,4 @@
-/**
- * service/decision-recall/decision-recall-runtime.ts — 决策召回一次完整的选取（单独召回与替换剧情推进任务共用）。
- *
- * 流程：读纪要表 → 最新 5 条固定 → 其余（交火开着时只看它筛过的纪要索引）超过召回条数才打分 →
- * 读附加的世界书条目，与前文、本轮输入一起作为打分的参考 → 每组 20 条、最多同时 3 组发给决策模型 → 一组失败按重试上限重试，仍失败就跳过这一组 →
- * 分数从高到低凑满条数 → 与固定条数合并、按表号排列。
- * 没填 Key 时不发请求，只带固定条数。任何一组失败都不会让这次发送停下。
- */
+/** 本地检索与决策模型共用纪要注入和中止逻辑。本地分支必须在读取交火、世界书及模型配置前返回。 */
 import { settings_ACU } from '../runtime/state-manager';
 import { readErrorMessage_ACU, runWithDeadline_ACU } from '../optimization/decision-gate';
 import { abortableDelay } from '../../shared/abortable-delay';
@@ -35,6 +28,7 @@ import {
   pickDecisionRecallRows_ACU,
   planDecisionRecall_ACU,
 } from './decision-recall-selection';
+import { rankLocalMemories_ACU } from './local-recall';
 import { collectDecisionRecallAiFloors_ACU } from './decision-recall-context';
 import {
   DEFAULT_DECISION_RECALL_SOURCES_ACU,
@@ -58,6 +52,7 @@ export interface DecisionRecallRunOptions_ACU {
 }
 
 export interface DecisionRecallScoredEntry_ACU extends DecisionRecallScore_ACU {
+  reasons?: string[];
   row: DecisionRecallRow_ACU;
 }
 
@@ -73,7 +68,7 @@ export type DecisionRecallRunResult_ACU =
     scored: DecisionRecallScoredEntry_ACU[];
     /** 参与挑选的纪要条数（不含固定条数）。 */
     candidateCount: number;
-    candidateSource: 'crossfire_index' | 'all_rows';
+    candidateSource: 'crossfire_index' | 'all_rows' | 'local';
     batchCount: number;
     /** 打分全部失败的组数（每组判定的几次都失败）。 */
     failedBatchCount: number;
@@ -168,7 +163,8 @@ async function collectAndScoreDecisionRecall_ACU(
 
   let loaded;
   try {
-    loaded = await runWithAbortSignal_ACU(runSignal, () => sources.loadRows());
+    loaded = await runWithAbortSignal_ACU(runSignal, () => settings.engine === 'local' && sources.loadLocalRows
+      ? sources.loadLocalRows(runSignal) : sources.loadRows());
   } catch (error) {
     if (isAborted()) return { status: 'aborted' };
     return { status: 'skipped', reason: 'table_unavailable', message: getStopError() || sanitizeDecisionRecallError_ACU(error) };
@@ -176,6 +172,24 @@ async function collectAndScoreDecisionRecall_ACU(
   if (runSignal.aborted) return stoppedBeforeScoring();
   if (loaded.error) return { status: 'skipped', reason: 'table_unavailable', message: loaded.error };
   if (loaded.rows.length === 0) return { status: 'skipped', reason: 'no_rows', message: '纪要表还没有纪要。' };
+
+  if (settings.engine === 'local') {
+    try {
+      const context = settings.contextAiFloors ? collectDecisionRecallAiFloors_ACU(sources.loadChat(), settings.contextAiFloors) : [];
+      const result = await rankLocalMemories_ACU(loaded.rows, options.userInput, context, loaded.entities ?? [], {
+        fixedCount: settings.localFixedCount, limit: settings.recallCount, signal: runSignal,
+      });
+      if (runSignal.aborted) return stoppedBeforeScoring();
+      return {
+        status: 'ok', ...result, candidateSource: 'local', providerLabel: '本地算法',
+        batchCount: 0, failedBatchCount: 0, judgeRuns: 0, failedRunCount: 0,
+        unscoredCount: 0, worldbookChars: 0, missingKey: false, errors: [],
+      };
+    } catch (error) {
+      if (runSignal.aborted) return stoppedBeforeScoring();
+      throw error;
+    }
+  }
 
   let indexContent = '';
   try {
@@ -380,6 +394,7 @@ export function describeDecisionRecallResult_ACU(result: DecisionRecallRunResult
   const picked = result.selected
     .map(row => (scoreByKey.has(row.rowKey) ? `${row.indexCode}(${scoreByKey.get(row.rowKey)!.toFixed(2)})` : row.indexCode))
     .join(', ');
+  if (result.candidateSource === 'local') return `[本地召回] 候选 ${result.candidateCount} 条，选中 ${result.selected.length} 条：${picked}`;
   const source = result.candidateSource === 'crossfire_index' ? '交火纪要索引' : '全部纪要';
   return `[决策召回] 候选 ${result.candidateCount} 条（${source}），附带世界书 ${result.worldbookChars} 字，分 ${result.batchCount} 组，失败 ${result.failedBatchCount} 组，`
     + `未打上分 ${result.unscoredCount} 条${result.missingKey ? `（未填 ${result.missingField || 'Key'}）` : ''}；带上 ${result.selected.length} 条：${picked}`;

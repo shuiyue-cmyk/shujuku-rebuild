@@ -7,7 +7,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { buildDefaultDecisionGateSettings_ACU } from '../../shared/decision-gate-defaults';
-import { buildDefaultDecisionRecallSettings_ACU } from '../../shared/decision-recall-defaults';
+import { buildDefaultDecisionRecallSettings_ACU, isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
 import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU, normalizeIsolationCode_ACU } from '../../shared/data-constants';
 import { DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_TABLE_TEMPLATE_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU, SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU, TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU, TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU, TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU, VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU, VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU, VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU, buildDefaultAgentWorldbookControl_ACU, buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultPlotWorldbookConfig_ACU, buildDefaultContentOptimizationPromptGroup_ACU, upgradeContentOptimizationDefaultPrompt_ACU, defaultWorldbookConfig_ACU, defaultVectorMemoryConfig_ACU } from '../../shared/defaults';
@@ -1341,7 +1341,7 @@ export function setSummaryVectorIndexMode_ACU(modeEnabled: boolean) {
 
     // 交火模式只控制纪要索引条目本身，不再强制关闭 0TK。
     const cfg = getCurrentWorldbookConfig_ACU();
-    cfg.summaryVectorIndexModeEnabled = enabled;
+    cfg.summaryVectorIndexModeEnabled = enabled && !isLocalRecallActive_ACU(settings_ACU.decisionRecallSettings);
     cfg.outlineEntryEnabled = !cfg.zeroTkOccupyMode;
     saveGlobalMeta_ACU();
     saveSettings_ACU();

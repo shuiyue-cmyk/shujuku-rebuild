@@ -1,15 +1,9 @@
-/**
- * decision-recall-store — 「决策召回」页的状态：设置读写、模型列表、测试召回。
- *
- * 设置权威源是 settings_ACU.decisionRecallSettings。总开关在仪表盘进阶开关里（setDecisionRecallEnabled_ACU），
- * 这一页只选用法：「单独召回」时剧情推进暂停，「替换剧情推进的任务」时剧情推进照常运行；
- * 是否真的替换由剧情推进页的「由决策召回执行 recall 任务」开关决定（replacePlotRecallTasks，也存在这里）。
- */
+/** 纪要召回两种引擎共用设置、预设匹配和只读测试。 */
 import { defineStore } from 'pinia';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettings_ACU } from '../../service/settings/settings-service';
 import { normalizePlotTasks_ACU } from '../../service/plot/plot-logic';
-import { canPlotTaskUseDecisionRecall_ACU, countEnabledPlotTasks_ACU } from '../../service/decision-recall/decision-recall-plot-task';
+import { canPlotTaskUseDecisionRecall_ACU } from '../../service/decision-recall/decision-recall-plot-task';
 import {
   normalizeDecisionRecallSettings_ACU,
   resolveDecisionRecallEndpoint_ACU,
@@ -36,20 +30,16 @@ import { useToastStore } from './toast-store';
 /** 当前剧情推进预设里能交给决策召回的任务（给用户看替换会落在哪些任务上）。 */
 export interface DecisionRecallPlotTaskStatus_ACU {
   plotEnabled: boolean;
-  /** 启用的任务数（停用的不算）。 */
-  taskCount: number;
-  /** 自动匹配到的任务名：启用了多个任务的预设里标签恰好是 recall 的启用任务；只启用一个任务时为空。 */
+  /** 自动匹配到的任务名：只看已启用任务的摘取标签。 */
   matchedTaskNames: string[];
 }
 
 function readPlotTaskStatus_ACU(): DecisionRecallPlotTaskStatus_ACU {
   const tasks = normalizePlotTasks_ACU(settings_ACU?.plotSettings || {}).filter((task: any) => task.enabled !== false);
-  const taskCount = countEnabledPlotTasks_ACU(tasks);
   return {
     plotEnabled: settings_ACU?.plotSettings?.enabled === true,
-    taskCount,
     matchedTaskNames: tasks
-      .filter((task: any) => canPlotTaskUseDecisionRecall_ACU(task, taskCount))
+      .filter((task: any) => canPlotTaskUseDecisionRecall_ACU(task))
       .map((task: any) => String(task.name || task.id)),
   };
 }
@@ -82,6 +72,17 @@ function persistOrRollback_ACU(snapshot: unknown, rollback?: () => void): boolea
 /** 测试结果的可读文本：摘要一行，然后列出带上的纪要（固定 / 分数），再列分数最高的几条落选纪要。 */
 export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResult_ACU): string {
   if (result.status !== 'ok') return describeDecisionRecallResult_ACU(result).replace(/^\[决策召回\] /, '');
+  if (result.candidateSource === 'local') {
+    const hits = new Map(result.scored.map(hit => [hit.row.rowKey, hit]));
+    const lines = [`本地检索 ${result.candidateCount} 条，选中 ${result.selected.length - result.fixed.length} 条，另保留最近 ${result.fixed.length} 条。`];
+    if (!result.selected.length) lines.push('没有相关纪要，本轮保留原始输入。');
+    for (const row of result.selected) {
+      const hit = hits.get(row.rowKey);
+      const label = hit ? `${hit.score.toFixed(2)} 分 · ${hit.reasons?.join('、')}` : '近期固定';
+      lines.push(`${row.indexCode}［${label}］${row.summary || row.chronicleText.slice(0, 100) || row.keyDialogue || row.recallTags}`);
+    }
+    return lines.join('\n');
+  }
   const lines: string[] = [];
   const source = result.candidateSource === 'crossfire_index' ? '交火筛过的纪要索引' : '全部纪要';
   const runs = result.judgeRuns > 1 ? `，每组判定 ${result.judgeRuns} 次取平均（失败 ${result.failedRunCount} 次）` : '';
@@ -125,6 +126,7 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     testController: null,
   }),
   getters: {
+    engineLabel: state => state.settings.engine === 'local' ? '本地召回' : '决策召回',
     endpoint: state => resolveDecisionRecallEndpoint_ACU(state.settings),
     /** 「单独召回」生效中：剧情推进暂停。 */
     standaloneActive: state => state.settings.enabled && state.settings.mode === 'standalone',
@@ -132,16 +134,16 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     taskModeActive: state => state.settings.enabled && state.settings.mode === 'plot_task',
     /** 剧情推进页的替换开关也开着：标签只有 recall 的任务改由决策召回执行。 */
     replacingPlotTasks: state => state.settings.enabled && state.settings.mode === 'plot_task' && state.settings.replacePlotRecallTasks,
-    /** 替换会不会生效、落在哪些任务上（决策召回页与剧情推进页共用）。 */
+    /** 替换会不会生效、落在哪些任务上（纪要召回页与剧情推进页共用）。 */
     replaceStatus(state): { kind: 'success' | 'info' | 'warning'; text: string } {
       const status = state.plotTaskStatus;
       if (!status.plotEnabled) return { kind: 'warning', text: '剧情推进当前关着：在仪表盘打开剧情推进后才会替换。' };
+      const engine = state.settings.engine === 'local' ? '本地召回' : '决策召回';
       if (!state.settings.replacePlotRecallTasks) {
-        return { kind: 'info', text: '剧情推进页的「由决策召回执行 recall 任务」没开：照常由剧情推进调模型召回。' };
+        return { kind: 'info', text: `「由${engine}执行 recall 任务」没开，剧情推进仍使用原模型。` };
       }
-      if (status.taskCount < 2) return { kind: 'warning', text: '当前剧情推进预设只启用了一个任务，不替换：照常由剧情推进调模型召回。' };
-      if (status.matchedTaskNames.length) return { kind: 'success', text: `当前预设里由决策召回执行的任务：${status.matchedTaskNames.join('、')}。` };
-      return { kind: 'info', text: '当前预设里没有「标签摘取」只有 recall 的任务，不替换：照常由剧情推进调模型召回。' };
+      if (status.matchedTaskNames.length) return { kind: 'success', text: `当前预设里由${engine}执行的任务：${status.matchedTaskNames.join('、')}。` };
+      return { kind: 'info', text: '当前预设里没有「标签摘取」只有 recall 的任务，或任务还需输出其他写入标签。剧情推进仍使用原模型。' };
     },
     activeModels(state): readonly DecisionModelOption_ACU[] {
       if (state.settings.provider === 'siliconflow') return SILICONFLOW_DECISION_MODELS_ACU;
@@ -166,7 +168,7 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     },
     /** OpenRouter 的决策模型列表（公开接口）；硅基流动与 AIHubMix 用内置列表。 */
     async loadModels(): Promise<void> {
-      if (this.settings.provider !== 'openrouter' || this.modelsLoading) return;
+      if (this.settings.engine === 'local' || this.settings.provider !== 'openrouter' || this.modelsLoading) return;
       this.modelsLoading = true;
       try {
         this.openrouterModels = await fetchDecisionModels_ACU();
@@ -196,7 +198,7 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       }
       const controller = new AbortController();
       this.testController = controller;
-      const apiKey = this.endpoint.apiKey;
+      const apiKey = this.settings.engine === 'local' ? '' : this.endpoint.apiKey;
       this.testBusy = true;
       this.testOutput = '正在打分…';
       try {

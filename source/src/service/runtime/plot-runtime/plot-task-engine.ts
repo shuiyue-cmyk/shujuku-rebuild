@@ -78,7 +78,6 @@ import {
 } from '../../plot/plot-logic';
 import {
   buildDecisionRecallPlotTaskResponse_ACU,
-  countEnabledPlotTasks_ACU,
   isDecisionRecallPlotTask_ACU,
   runDecisionRecallForPlotTask_ACU
 } from '../../decision-recall/decision-recall-plot-task';
@@ -704,6 +703,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
    */
   async function executeDecisionRecallPlotTask_ACU(normalizedTask: Record<string, any>, sharedContext: Record<string, any>, taskLabel: string, taskStage: number) {
     checkPlotAbortRequested_ACU();
+    const engine = settings_ACU.decisionRecallSettings?.engine === 'local' ? '本地召回' : '决策召回';
     let rawResponse: string;
     let summary: string;
     try {
@@ -719,13 +719,13 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     } catch (error: any) {
       if (isManualPlotAbort_ACU(error)) throw error;
       const message = String(error?.message || error || '未知错误');
-      logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 决策召回出错，本任务不带纪要：${message}`);
-      sharedContext.reportWarning?.(`决策召回出错，本轮不带召回的纪要：${message}`);
+      logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] ${engine}出错，本任务不带纪要：${message}`);
+      sharedContext.reportWarning?.(`${engine}出错，本轮不带召回的纪要：${message}`);
       rawResponse = buildDecisionRecallPlotTaskResponse_ACU(normalizedTask, []);
       summary = '出错，未带纪要';
     }
     const tagResult = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-    logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 由决策召回执行：${summary}。`);
+    logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 由${engine}执行：${summary}。`);
     return {
       taskId: normalizedTask.id,
       taskName: taskLabel,
@@ -746,7 +746,7 @@ import { isEntryExplicitlySelected_ACU } from '../../../shared/worldbook-entry-s
     const normalizedTask = normalizePlotTask_ACU(task, { index: task?.order ?? 0, fallbackTask: task || null });
     const taskLabel = normalizedTask.name || normalizedTask.id || '未命名任务';
     const taskStage = normalizePositiveInteger_ACU(normalizedTask.stage, 1);
-    if (isDecisionRecallPlotTask_ACU(normalizedTask, countEnabledPlotTasks_ACU(normalizePlotTasks_ACU(sharedContext?.plotSettings)))) {
+    if (isDecisionRecallPlotTask_ACU(normalizedTask)) {
       return executeDecisionRecallPlotTask_ACU(normalizedTask, sharedContext, taskLabel, taskStage);
     }
     const maxRetries = normalizePositiveInteger_ACU(

@@ -260,6 +260,20 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
     }));
   });
 
+  it.each(['standalone', 'plot_task'])('本地召回 %s 生效时即使交火已配置也不调用外部服务', async mode => {
+    const settings = h.settings as any;
+    settings.decisionRecallSettings = { enabled: true, engine: 'local', mode, replacePlotRecallTasks: true };
+    try {
+      const result = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'find secret relic' });
+      expect(result.skipped).toBe(true);
+      for (const request of [h.callAI, h.createEmbeddings, h.rebuild, h.enqueueFlush, fetch]) {
+        expect(request).not.toHaveBeenCalled();
+      }
+    } finally {
+      delete settings.decisionRecallSettings;
+    }
+  });
+
   it('hybrid 开启时 BM25 能补足 dense 阈值过滤掉的候选', async () => {
     h.config.summaryIndexMinScore = 0.95;
     h.config.summaryIndexRecentFixedInjectCount = 0;

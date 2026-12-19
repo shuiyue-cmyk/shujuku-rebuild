@@ -28,7 +28,7 @@ export const DECISION_RECALL_PENDING_NOTICE_ACU: PendingDisguiseNotice_ACU = {
   title: '决策召回',
 };
 
-const TOAST_TITLE_ACU = '决策召回';
+
 let inFlight_ACU = false;
 
 function showProgressToast_ACU(onAbort: () => void): any {
@@ -70,6 +70,9 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, options: { i
   if (inFlight_ACU) return { skipped: true, reason: 'inflight' };
   inFlight_ACU = true;
 
+  const settings = normalizeDecisionRecallSettings_ACU(settings_ACU?.decisionRecallSettings);
+  const local = settings.engine === 'local';
+  const title = local ? '本地召回' : '决策召回';
   const chatAtStart = currentChatFileIdentifier_ACU;
   const controller = new AbortController();
   const stopRecallForStoppedSend = () => controller.abort();
@@ -83,12 +86,11 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, options: { i
   // 弹进度提示也放进 try：宿主 / 美化脚本换掉的 toastr 可能同步抛错，在途标记必须由 finally 复位，
   // 否则此后整场会话的单独召回都按「在途」静默跳过
   try {
-    $toast = showProgressToast_ACU(() => {
+    if (!local) $toast = showProgressToast_ACU(() => {
       manuallyAborted = true;
       controller.abort();
       logDebug_ACU('[决策召回] 用户点击了终止。');
     });
-    const settings = normalizeDecisionRecallSettings_ACU(settings_ACU?.decisionRecallSettings);
     const result = await runDecisionRecall_ACU({ userInput, settings, signal: controller.signal });
     clearToast_ACU($toast);
     logDecisionRecallResult_ACU(result);
@@ -102,9 +104,10 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, options: { i
     if (result.status === 'skipped') return { skipped: true, reason: result.reason };
 
     const warning = describeDecisionRecallWarning_ACU(result);
-    if (warning) showToastr_ACU('warning', warning, TOAST_TITLE_ACU);
+    if (warning) showToastr_ACU('warning', warning, title);
+    if (local && !result.selected.length) return { skipped: true, reason: 'no_match' };
     const pickedCount = result.selected.length - result.fixed.length;
-    showToastr_ACU('success', `已带上 ${result.selected.length} 条纪要（最新 ${result.fixed.length} 条 + 挑选 ${pickedCount} 条）。`, TOAST_TITLE_ACU, {
+    showToastr_ACU('success', `已带上 ${result.selected.length} 条纪要（最新 ${result.fixed.length} 条 + 挑选 ${pickedCount} 条）。`, title, {
       acuToastCategory: ACU_TOAST_CATEGORY_ACU.PLAN_OK,
     });
     return buildDecisionRecallFinalMessage_ACU(settings.directive, userInput, result.selected.map(row => row.indexCode));
@@ -112,8 +115,8 @@ export async function runDecisionRecallWithUI_ACU(userMessage: any, options: { i
     clearToast_ACU($toast);
     if (options.signal?.aborted) return { skipped: true, reason: 'scope_changed' };
     if (manuallyAborted) return { aborted: true, manual: true, restoreText: userInput };
-    logError_ACU('[决策召回] 发送前召回出错，本次照常发送、不带召回纪要:', error);
-    showToastr_ACU('warning', '决策召回出错，本次没带召回纪要、照常发送。详情见运行日志。', TOAST_TITLE_ACU);
+    logError_ACU(`[${title}] 发送前召回出错，本次照常发送、不带召回纪要`, error);
+    showToastr_ACU('warning', `${title}出错，本次没带召回纪要、照常发送。详情见运行日志。`, title);
     return { skipped: true, reason: 'error' };
   } finally {
     options.signal?.removeEventListener('abort', stopRecallForStoppedSend);

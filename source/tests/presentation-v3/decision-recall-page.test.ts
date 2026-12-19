@@ -117,9 +117,29 @@ describe('DecisionRecallPage', () => {
     expect(router.activePageId).toBe('plot');
   });
 
-  it('替换剧情推进的任务但预设只有一个任务时提示不替换', async () => {
-    await openPage('decision-recall', { enabled: true, mode: 'plot_task', replacePlotRecallTasks: true });
-    expect(document.body.textContent).toContain('只启用了一个任务，不替换');
+  it('从决策切到本地，隐藏服务商和计费项，单阶段按标签接管，切回保留模型配置', async () => {
+    const { settings, errors } = await openPage('decision-recall', { enabled: true, customModel: 'preserved' }, {
+      plotTasks: [{ ...twoTaskPlot.plotTasks[0], name: '上回发生了什么' }],
+    });
+    const engine = (label: string) => byText<HTMLButtonElement>('[aria-label="召回引擎"] [role="radio"]', label)!;
+    engine('本地算法').click();
+    await flush();
+    expect(settings.decisionRecallSettings.engine).toBe('local');
+    expect(document.querySelector('[aria-label="决策接口地址"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('实际计费');
+    expect(document.body.textContent).not.toContain('附加世界书条目');
+    expect(document.querySelector('[aria-label="固定最近纪要"]')).toBeTruthy();
+    modeRadio('替换剧情推进的任务')!.click();
+    await flush();
+    document.querySelector<HTMLButtonElement>('[aria-label="由本地召回执行 recall 任务"]')!.click();
+    await flush();
+    expect(settings.decisionRecallSettings.replacePlotRecallTasks).toBe(true);
+    expect(document.body.textContent).toContain('由本地召回执行的任务：上回发生了什么');
+    engine('决策模型').click();
+    await flush();
+    expect(settings.decisionRecallSettings.customModel).toBe('preserved');
+    expect(document.querySelector('[aria-label="决策接口地址"]')).toBeTruthy();
+    expect(errors).toEqual([]);
   });
 
   it('默认是自定义接口：自己填接口地址、Key 与模型，没有常用模型下拉；填好后提示消失', async () => {
@@ -322,18 +342,12 @@ describe('剧情推进页随决策召回用法', () => {
     expect(errors).toEqual([]);
   });
 
-  it('页内开关开着但预设只有一个任务时提示不替换，也不提示世界书', async () => {
-    await openPage('plot', { enabled: true, mode: 'plot_task', replacePlotRecallTasks: true });
-    expect(document.body.textContent).toContain('只启用了一个任务，不替换');
-    expect(document.body.textContent).not.toContain('不读这里选的世界书');
-  });
-
-  it('预设里另一个任务停用了也算只启用一个任务，不替换', async () => {
-    await openPage('plot', { enabled: true, mode: 'plot_task', replacePlotRecallTasks: true }, {
+  it('仅启用一个 recall 任务时可由本地算法执行，预设中的停用任务不影响匹配', async () => {
+    await openPage('plot', { engine: 'local', enabled: true, mode: 'plot_task', replacePlotRecallTasks: true }, {
       plotTasks: [twoTaskPlot.plotTasks[0], { ...twoTaskPlot.plotTasks[1], enabled: false }],
     });
-    expect(document.body.textContent).toContain('只启用了一个任务，不替换');
-    expect(document.body.textContent).not.toContain('不读这里选的世界书');
+    expect(document.body.textContent).toContain('由本地召回执行的任务：召回');
+    expect(document.body.textContent).toContain('由本地召回执行的任务不读这里选的世界书');
   });
 
   it('停用的 recall 任务不算替换对象', async () => {

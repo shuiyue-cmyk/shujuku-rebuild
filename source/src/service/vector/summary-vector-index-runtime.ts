@@ -5,6 +5,7 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import { callAIWithPreset_ACU } from '../ai/api-call';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
+import { isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, restoreFullSummaryIndexContent_ACU } from '../worldbook/injection-engine';
 import {
@@ -631,7 +632,7 @@ async function runSummaryVectorRecall_ACU(
 ): Promise<SummaryVectorIndexRuntimeResult_ACU> {
     const isActive = (): boolean => options.isActive?.() !== false;
     const worldbookConfig = getCurrentWorldbookConfig_ACU();
-    const globalEnabled = globalMeta_ACU?.summaryVectorIndexModeGlobal === true;
+    const globalEnabled = globalMeta_ACU?.summaryVectorIndexModeGlobal === true && !isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings);
     if (!globalEnabled) {
         logDebug_ACU(`[交火模式纪要索引] 全局开关未启用，跳过发送前处理。worldbookProjection=${worldbookConfig.summaryVectorIndexModeEnabled === true}`);
         return { success: false, skipped: true, reason: 'summary_vector_index_disabled' };

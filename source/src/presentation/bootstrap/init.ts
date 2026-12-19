@@ -129,6 +129,7 @@ import {
 import {
   runOptimizationLogicWithUI_ACU
 } from '../components/plot-planning-ui';
+import { isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
 import {
   DECISION_RECALL_PENDING_NOTICE_ACU,
   runDecisionRecallWithUI_ACU
@@ -453,9 +454,10 @@ async function hydrateRefreshedStorage_ACU(
 
 async function prepareVectorCacheForChat_ACU(isCurrent: () => boolean): Promise<void> {
   // 向量缓存依赖前一步读出的聊天索引引用，提前预热可能读到上一聊天的索引。
+  if (isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings)) return;
   const vectorCacheResult = await preloadSummaryVectorIndexCacheForCurrentChat_ACU();
   logDebug_ACU(`[交火向量索引] CHAT_CHANGED 缓存预热结果：success=${vectorCacheResult.success}, skipped=${vectorCacheResult.skipped === true}, reason=${vectorCacheResult.reason || 'none'}, chunks=${vectorCacheResult.chunkCount}, indexId=${vectorCacheResult.indexId || 'none'}`);
-  if (!isCurrent()) return;
+  if (!isCurrent() || isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings)) return;
   if (shouldRebuildSummaryVectorIndexWithUI_ACU(vectorCacheResult.reason)) {
     try {
       await rebuildCurrentSummaryVectorIndexWithUI_ACU();
@@ -1118,7 +1120,10 @@ export   function mainInitialize_ACU() {
             const shouldProcessDecisionRecall = shouldProcessDecisionRecallForGeneration_ACU(type, params, dryRun);
             const shouldProcessPlot = shouldProcessDecisionRecall || shouldProcessPlotForGeneration_ACU(type, params, dryRun);
             const runPlanning_ACU = shouldProcessDecisionRecall ? runDecisionRecallWithUI_ACU : runOptimizationLogicWithUI_ACU;
-            const planningNotice_ACU = shouldProcessDecisionRecall ? DECISION_RECALL_PENDING_NOTICE_ACU : PLOT_PENDING_NOTICE_ACU;
+            const planningNotice_ACU = !shouldProcessDecisionRecall ? PLOT_PENDING_NOTICE_ACU
+              : settings_ACU?.decisionRecallSettings?.engine === 'local'
+                ? { title: '本地召回', message: '正在本地挑选相关纪要。' }
+                : DECISION_RECALL_PENDING_NOTICE_ACU;
             // 「重新生成」是否在重试本库刚停掉的那次发送（门控已据此放行召回与规划）；任何一次用户发送都消费掉标记
             const retryOfStoppedSend = isRetryOfStoppedSend_ACU(type);
             if (!dryRun && !params?.automatic_trigger && !isQuietLikeGeneration_ACU(type, params)) {

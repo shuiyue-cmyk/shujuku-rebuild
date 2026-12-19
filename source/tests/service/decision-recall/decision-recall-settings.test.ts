@@ -21,6 +21,8 @@ describe('normalizeDecisionRecallSettings_ACU', () => {
   it('缺省时关闭、单独召回、自定义接口（地址、Key、模型留空）、召回 20 条、看概要加正文、重试 2 次、默认注入指令', () => {
     expect(normalizeDecisionRecallSettings_ACU(undefined)).toEqual({
       enabled: false,
+      engine: 'model',
+      localFixedCount: 5,
       mode: 'standalone',
       replacePlotRecallTasks: false,
       provider: 'custom',

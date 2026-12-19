@@ -1,9 +1,9 @@
 <template>
   <UbPage :sections="sections">
     <UbCallout v-if="paused" kind="warning">
-      决策召回正在「单独召回」，剧情推进已暂停：发送前由决策召回挑选纪要，这一页的设置暂不生效。
-      到决策召回页把用法换成「替换剧情推进的任务」，或在仪表盘关掉决策召回，即可恢复。
-      <UbButton size="sm" icon="fa-solid fa-ranking-star" @click="routerStore.setActivePage('decision-recall')">去决策召回页</UbButton>
+      {{ decisionRecallStore.engineLabel }}正在「单独召回」，剧情推进已暂停。
+      到纪要召回页把用法换成「替换剧情推进的任务」，或在仪表盘关掉纪要召回，即可恢复。
+      <UbButton size="sm" icon="fa-solid fa-ranking-star" @click="routerStore.setActivePage('decision-recall')">去纪要召回页</UbButton>
     </UbCallout>
     <div class="ub-plot__body" :class="{ 'is-paused': paused }" :inert="paused || undefined">
       <PlotPresetSection id="plot-preset" />
@@ -12,17 +12,17 @@
     <UbSection
       v-if="decisionRecallStore.taskModeActive"
       id="plot-decision-recall"
-      title="决策召回"
-      description="决策召回的用法是「替换剧情推进的任务」；Key、模型与召回条数在决策召回页设置。"
+      :title="decisionRecallStore.engineLabel"
+      description="在「纪要召回」页选择引擎和召回条数。"
       icon="fa-solid fa-ranking-star"
     >
       <UbRow
-        label="由决策召回执行 recall 任务"
-        hint="开启后自动匹配当前预设里「标签摘取」只有 recall 的任务，不调模型，改由决策召回给纪要打分挑选；只启用了一个任务的预设不替换（停用的任务不算）。关着时照常由剧情推进调模型召回。"
+        :label="`由${decisionRecallStore.engineLabel}执行 recall 任务`"
+        hint="只接管「标签摘取」仅为 recall 且无其他写入标签的任务。任务名称和任务数量不限，其他任务继续调用原模型。"
       >
         <UbSwitch
           :model-value="decisionRecallStore.settings.replacePlotRecallTasks"
-          aria-label="由决策召回执行 recall 任务"
+          :aria-label="`由${decisionRecallStore.engineLabel}执行 recall 任务`"
           @update:model-value="decisionRecallStore.patch({ replacePlotRecallTasks: $event })"
         />
       </UbRow>
@@ -39,7 +39,7 @@
     >
       <UbRow
         label="伪装发送楼层"
-        hint="开启后，剧情推进、纪要召回与决策召回等待期间在聊天区显示伪装的用户楼层与“思考中”楼层，并拦截重复发送；关闭则消息停在输入框直到规划完成。剧情推进暂停时这一项照样生效。"
+        hint="开启后，剧情推进或纪要召回等待期间在聊天区显示伪装的用户楼层与“思考中”楼层，并拦截重复发送；关闭则消息停在输入框直到规划完成。剧情推进暂停时这一项照样生效。"
       >
         <UbSwitch
           :model-value="plotPresetStore.pendingDisguiseEnabled"
@@ -57,7 +57,7 @@
         icon="fa-solid fa-book"
         padded
       >
-        <UbCallout v-if="decisionRecallReplacing" kind="info">由决策召回执行的任务不读这里选的世界书，只从纪要表里挑选；其余任务照常使用。</UbCallout>
+        <UbCallout v-if="decisionRecallReplacing" kind="info">由{{ decisionRecallStore.engineLabel }}执行的任务不读这里选的世界书；其余任务照常使用。</UbCallout>
         <WorldbookSourcePicker
           :source="plotWorldbook.source.value"
           :selected-names="plotWorldbook.manualSelection.value"
@@ -126,7 +126,7 @@ const entryEmptyText = ref(plotCopy.worldbook.emptyDefault);
 
 const sections = computed(() => [
   { id: 'plot-preset', label: '预设' },
-  ...(decisionRecallStore.taskModeActive ? [{ id: 'plot-decision-recall', label: '决策召回' }] : []),
+  ...(decisionRecallStore.taskModeActive ? [{ id: 'plot-decision-recall', label: decisionRecallStore.engineLabel }] : []),
   { id: 'plot-experience', label: '发送体验' },
   { id: 'plot-worldbook', label: '世界书' },
 ]);

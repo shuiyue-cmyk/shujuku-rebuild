@@ -17,6 +17,8 @@ export interface DecisionRecallRow_ACU {
   location: string;
   summary: string;
   chronicleText: string;
+  recallTags?: string;
+  keyDialogue?: string;
 }
 
 export interface DecisionRecallScore_ACU {

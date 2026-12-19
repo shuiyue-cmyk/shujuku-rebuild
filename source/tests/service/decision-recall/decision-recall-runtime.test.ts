@@ -539,3 +539,34 @@ describe('注入内容', () => {
     expect(text.startsWith('原样输出 {{recall}} 和 $8\n')).toBe(true);
   });
 });
+
+describe('本地算法召回', () => {
+  it('只用当前纪要与前文，绕过交火、世界书和一切评分请求', async () => {
+    const rows = makeRows(12);
+    rows[0].summary = '与林晚的约定';
+    rows[0].chronicleText = '在白鸦港托付一块银色怀表';
+    rows[1].summary = '林晚吃了早餐';
+    const sources = makeSources(rows, null, [{ is_user: false, mes: '林晚走近' }]);
+    sources.loadCrossfireIndexContent = vi.fn(async () => '| 无关 | AM0002 |');
+    sources.loadWorldbookContent = vi.fn(async () => '无关');
+    const fetch = vi.fn();
+    const result = await runDecisionRecall_ACU({
+      settings: settings({ engine: 'local', localFixedCount: 1, recallCount: 1 }),
+      userInput: '那块怀表还在吗？',
+    }, { sources, fetch });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(sources.loadCrossfireIndexContent).not.toHaveBeenCalled();
+    expect(sources.loadWorldbookContent).not.toHaveBeenCalled();
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.selected.map(row => row.indexCode)).toEqual(['AM0001', 'AM0012']);
+    expect(result.scored[0].reasons?.join('')).toContain('怀表');
+    expect(describeDecisionRecallResult_ACU(result)).toContain('本地');
+  });
+
+  it('无关内容不凑数，允许不固定近期纪要，空结果保留用户输入', async () => {
+    const result = await runDecisionRecall_ACU({ userInput: '下雪了', settings: settings({ engine: 'local', localFixedCount: 0 }) },
+      { sources: makeSources(makeRows(3)), fetch: vi.fn() });
+    expect(result).toMatchObject({ status: 'ok', selected: [], fixed: [] });
+  });
+});

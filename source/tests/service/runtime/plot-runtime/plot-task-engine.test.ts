@@ -2583,13 +2583,13 @@ describe('runPlotTasksRuntime_ACU 由决策召回执行的任务', () => {
     expect(recallResult?.extractedTags).toEqual({ recall: '\nAM0002\nAM0007\n' });
   });
 
-  it('单任务预设不生效：照常调模型', async () => {
-    mockCallApiWithPlotPreset.mockResolvedValue('<recall>模型召回</recall>');
-
-    await runPlotTasksRuntime_ACU({ tasks: [recallTask] }, '当前输入');
-
-    expect(decisionRecallTaskMocks.run).not.toHaveBeenCalled();
-    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+  it('单任务预设只看标签，改名仍用本地召回', async () => {
+    (mockSettings as any).decisionRecallSettings.engine = 'local';
+    decisionRecallTaskMocks.run.mockResolvedValue(okOutcome(['AM0002']));
+    const result = await runPlotTasksRuntime_ACU({ tasks: [{ ...recallTask, name: '自定义前情' }] }, '当前输入');
+    expect(decisionRecallTaskMocks.run).toHaveBeenCalledOnce();
+    expect(mockCallApiWithPlotPreset).not.toHaveBeenCalled();
+    expect(result.successfulResults[0].rawResponse).toContain('AM0002');
   });
 
   it('标签不止 recall 时不生效：照常调模型', async () => {
@@ -2639,13 +2639,11 @@ describe('runPlotTasksRuntime_ACU 由决策召回执行的任务', () => {
     expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
   });
 
-  it('预设里只启用了一个任务时不替换（停用的任务不算数）', async () => {
-    mockCallApiWithPlotPreset.mockResolvedValue('<recall>模型召回</recall>');
-
+  it('其他任务停用不影响 recall 的替换', async () => {
+    decisionRecallTaskMocks.run.mockResolvedValue(okOutcome(['AM0003']));
     await runPlotTasksRuntime_ACU({ tasks: [recallTask, { ...planTask, enabled: false }] }, '当前输入');
-
-    expect(decisionRecallTaskMocks.run).not.toHaveBeenCalled();
-    expect(mockCallApiWithPlotPreset).toHaveBeenCalledTimes(1);
+    expect(decisionRecallTaskMocks.run).toHaveBeenCalledOnce();
+    expect(mockCallApiWithPlotPreset).not.toHaveBeenCalled();
   });
 
   it('打分有失败或没填 Key 时只提示，任务照常算成功', async () => {

@@ -154,6 +154,24 @@ describe('getCurrentCharSettings_ACU', () => {
 });
 
 describe('getCurrentWorldbookConfig_ACU', () => {
+  it('本地召回暂停交火，切回决策模型自动恢复，保留原全局设置', async () => {
+    const { globalMeta_ACU } = await import('../../../src/data/repositories/profile-repo');
+    globalMeta_ACU.summaryVectorIndexModeGlobal = true;
+    try {
+      expect(getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled).toBe(true);
+      mockSettings.decisionRecallSettings = { enabled: true, engine: 'local' };
+      expect(getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled).toBe(false);
+      mockSettings.decisionRecallSettings.mode = 'plot_task';
+      mockSettings.decisionRecallSettings.replacePlotRecallTasks = true;
+      expect(getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled).toBe(false);
+      expect(globalMeta_ACU.summaryVectorIndexModeGlobal).toBe(true);
+      mockSettings.decisionRecallSettings.engine = 'model';
+      expect(getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled).toBe(true);
+    } finally {
+      delete mockSettings.decisionRecallSettings;
+      globalMeta_ACU.summaryVectorIndexModeGlobal = false;
+    }
+  });
   it('与 getCurrentCharSettings_ACU 返回的一致', () => {
     const charSettings = getCurrentCharSettings_ACU();
     const config = getCurrentWorldbookConfig_ACU();

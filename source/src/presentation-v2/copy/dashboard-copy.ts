@@ -204,9 +204,9 @@ export const dashboardCopy = {
       description: "手动功能。代替你自动发送提示词，AI 根据内容持续续写。",
     },
     decisionRecall: {
-      label: "决策召回",
+      label: "纪要召回",
       description:
-        "默认关闭。发送前让决策模型给纪要打分，挑出相关的带进本轮输入。开启后侧栏出现决策召回页：选「单独召回」时剧情推进暂停（它的开关不变），选「替换剧情推进的任务」时剧情推进照常运行。",
+        "在侧栏「纪要召回」选择本地算法或决策模型。可以单独召回，也可以替换剧情推进中只摘取 recall 的任务。",
     },
     contentReplace: {
       label: "正文替换",

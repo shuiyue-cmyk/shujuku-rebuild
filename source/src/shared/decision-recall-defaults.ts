@@ -1,13 +1,4 @@
-/**
- * shared/decision-recall-defaults.ts — 决策召回的默认值与固定规则（叶子模块，无依赖）。
- *
- * 决策召回：发送前把候选纪要分组交给决策模型，按「与接下来剧情发展的相关性」五档打分，
- * 取分数最高的若干条，连同固定带上的最新几条，按表号顺序写进本轮输入（走剧情推进的注入通道）。
- * 总开关在仪表盘进阶开关里（关着时侧栏不显示决策召回页），开启后在决策召回页选用法，两种用法共用这一份设置：
- * - 单独召回（默认）：发送前由决策召回占用剧情推进的规划位，剧情推进暂停（剧情推进页灰掉，它自己的开关不动）；
- * - 替换剧情推进的任务：剧情推进照常运行，剧情推进页的「由决策召回执行 recall 任务」开着时，多任务预设里标签恰好是 recall 的任务改由决策召回执行。
- * 交火开着时从交火筛过的纪要索引里选，否则从全部纪要里选。
- */
+/** 纪要召回共用发送与剧情任务入口，旧设置沿用决策模型。 */
 import { DEFAULT_DECISION_MODEL_ACU, DEFAULT_SILICONFLOW_DECISION_MODEL_ACU } from './decision-gate-defaults';
 
 /** 最新几条纪要固定带上，不参与打分。 */
@@ -90,8 +81,10 @@ export const DEFAULT_DECISION_RECALL_DIRECTIVE_ACU = [
 export function buildDefaultDecisionRecallSettings_ACU() {
   return {
     enabled: false,
+    engine: 'model' as 'model' | 'local',
+    localFixedCount: DECISION_RECALL_FIXED_RECENT_COUNT_ACU,
     mode: 'standalone' as DecisionRecallMode_ACU,
-    // 剧情推进页的开关：「替换剧情推进的任务」用法下，打开后才把多任务预设里标签只有 recall 的任务交给决策召回
+    // 剧情推进页的开关：「替换剧情推进的任务」用法下，打开后才接管只摘取 recall 的任务
     replacePlotRecallTasks: false,
     // 默认自己填接口地址、Key 与模型（同交火的填法）；三家预设仍可选
     provider: 'custom' as DecisionRecallProvider_ACU,
@@ -113,4 +106,9 @@ export function buildDefaultDecisionRecallSettings_ACU() {
     maxRetries: DEFAULT_DECISION_RECALL_MAX_RETRIES_ACU,
     directive: DEFAULT_DECISION_RECALL_DIRECTIVE_ACU,
   };
+}
+
+export function isLocalRecallActive_ACU(settings?: { enabled?: boolean; engine?: string; mode?: string; replacePlotRecallTasks?: boolean }): boolean {
+  return settings?.enabled === true && settings.engine === 'local'
+    && (settings.mode !== 'plot_task' || settings.replacePlotRecallTasks === true);
 }

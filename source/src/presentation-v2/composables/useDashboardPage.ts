@@ -1,3 +1,4 @@
+import { isLocalRecallActive_ACU } from "../../shared/decision-recall-defaults";
 import {
   computed,
   onBeforeUnmount,
@@ -951,7 +952,9 @@ export function useDashboardPage(): DashboardPageState {
         {
           key: "summaryVectorIndexModeEnabled",
           label: dashboardCopy.toggles.vector.label,
-          description: dashboardCopy.toggles.vector.description,
+          description: isLocalRecallActive_ACU(settings_ACU.decisionRecallSettings)
+            ? "本地召回生效期间暂停交火自动检索和索引更新，原设置保留。"
+            : dashboardCopy.toggles.vector.description,
           value: settings_ACU.summaryVectorIndexModeDefault === true,
         },
         {

@@ -11,22 +11,35 @@ import { buildPreparedRows_ACU, findSummaryTable_ACU } from '../vector/summary-v
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from '../worldbook/injection-engine';
 import { getLorebookEntries_ACU, isWorldbookApiAvailable_ACU } from '../worldbook/worldbook-service';
 import { logWarn_ACU } from '../../shared/utils';
+import { findSummaryTableSelection_ACU } from '../vector/summary-vector-index-scope-resolver';
+import { collectLocalRecallEntities_ACU, readLocalRecallRows_ACU } from './local-recall';
 import type { DecisionRecallRow_ACU } from './decision-recall-scoring';
 import { loadDecisionRecallWorldbookContent_ACU } from './decision-recall-worldbook';
 
 export interface DecisionRecallRowsResult_ACU {
   rows: DecisionRecallRow_ACU[];
+  entities?: string[][];
   /** 读不到纪要表或缺少概要 / 编码索引列时的原因。 */
   error: string;
 }
 
 export interface DecisionRecallSources_ACU {
   loadRows: () => Promise<DecisionRecallRowsResult_ACU>;
+  loadLocalRows?: (signal: AbortSignal) => Promise<DecisionRecallRowsResult_ACU>;
   loadChat: () => any[];
   /** 交火开着时返回它写好的纪要索引正文；交火没开或读不到时返回 null（从全部纪要里选）。 */
   loadCrossfireIndexContent: () => Promise<string | null>;
   /** 打分时附加的世界书正文（按决策召回页选的来源与条目）；绿灯条目的关键词按 scanText 触发。没有可带的条目时返回空串。 */
   loadWorldbookContent: (scanText: string, signal?: AbortSignal) => Promise<string>;
+}
+
+async function loadLocalRows_ACU(signal: AbortSignal): Promise<DecisionRecallRowsResult_ACU> {
+  // 纪要和别名取自同一份数据。冷启动读出的历史只用于本次检索，切聊天后不能写回运行时。
+  const data = currentJsonTableData_ACU ?? await mergeAllIndependentTables_ACU({ signal, yieldBudgetMs: 10 });
+  const selected = data && findSummaryTableSelection_ACU(undefined, data);
+  if (!selected) return { rows: [], error: '没有找到纪要表。' };
+  const result = readLocalRecallRows_ACU(selected.table.content);
+  return { ...result, entities: collectLocalRecallEntities_ACU(data) };
 }
 
 async function loadSummaryRows_ACU(): Promise<DecisionRecallRowsResult_ACU> {
@@ -74,6 +87,7 @@ async function loadCrossfireIndexContent_ACU(): Promise<string | null> {
 
 export const DEFAULT_DECISION_RECALL_SOURCES_ACU: DecisionRecallSources_ACU = {
   loadRows: loadSummaryRows_ACU,
+  loadLocalRows: loadLocalRows_ACU,
   loadChat: () => getChatArray_ACU() || [],
   loadCrossfireIndexContent: loadCrossfireIndexContent_ACU,
   loadWorldbookContent: loadDecisionRecallWorldbookContent_ACU,

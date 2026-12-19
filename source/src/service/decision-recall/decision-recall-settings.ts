@@ -31,6 +31,8 @@ import {
 export interface DecisionRecallSettings_ACU {
   /** 总开关（仪表盘进阶开关）；关着时两种用法都不生效。 */
   enabled: boolean;
+  engine: 'model' | 'local';
+  localFixedCount: number;
   mode: DecisionRecallMode_ACU;
   /** 剧情推进页的「由决策召回执行 recall 任务」开关；关着时剧情推进照常调模型召回。 */
   replacePlotRecallTasks: boolean;
@@ -80,6 +82,8 @@ export function normalizeDecisionRecallSettings_ACU(raw: unknown): DecisionRecal
   const directive = typeof source.directive === 'string' && source.directive.trim() ? source.directive : DEFAULT_DECISION_RECALL_DIRECTIVE_ACU;
   return {
     enabled: source.enabled === true,
+    engine: source.engine === 'local' ? 'local' : 'model',
+    localFixedCount: readInteger_ACU(source.localFixedCount, 5, 0, 5),
     mode: source.mode === 'plot_task' ? 'plot_task' : 'standalone',
     replacePlotRecallTasks: source.replacePlotRecallTasks === true,
     provider: PROVIDERS_ACU.includes(source.provider) ? source.provider : 'custom',

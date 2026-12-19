@@ -7,7 +7,7 @@
 // ═══ 业务状态 + 门控逻辑（保留在本文件） ═══
 
 import { buildDefaultDecisionGateSettings_ACU } from '../../shared/decision-gate-defaults';
-import { buildDefaultDecisionRecallSettings_ACU } from '../../shared/decision-recall-defaults';
+import { buildDefaultDecisionRecallSettings_ACU, isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
 import { DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU } from '../../shared/defaults';
 import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
@@ -290,7 +290,7 @@ export function shouldProcessDecisionRecallForGeneration_ACU(type: any, params: 
 }
 
 export function shouldProcessSummaryVectorIndexForGeneration_ACU(type: any, params: any, dryRun: any) {
-  if (dryRun) return false;
+  if (dryRun || isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings)) return false;
   const retryOfStoppedSend = isRetryOfStoppedSend_ACU(type);
   if (type === 'regenerate' && !retryOfStoppedSend) return false;
   if (isQuietLikeGeneration_ACU(type, params)) return false;

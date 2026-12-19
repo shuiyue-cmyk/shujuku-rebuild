@@ -7,6 +7,7 @@
 
 import { currentJsonTableData_ACU, settings_ACU } from '../runtime/state-manager';
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
+import { isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
 import { defaultWorldbookConfig_ACU } from '../../shared/defaults';
 import { deepMerge_ACU, logDebug_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
@@ -40,6 +41,11 @@ function migrateLegacyChatScopedCharSettings_ACU(charId: string): boolean {
 const charSettingsFingerprintCache_ACU = new Map<string, { settingsRef: unknown; fingerprint: string }>();
 const CHAR_SETTINGS_CACHE_CAP_ACU = 32;
 
+// 本地召回期间只暂停交火，不改用户保存的全局开关或清理索引。
+function vectorRecallEnabled_ACU(): boolean {
+    return globalMeta_ACU?.summaryVectorIndexModeGlobal === true && !isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings);
+}
+
 function fingerprintCharSettingsInputs_ACU(charId: string): string | null {
     try {
         const all = settings_ACU?.characterSettings;
@@ -48,7 +54,7 @@ function fingerprintCharSettingsInputs_ACU(charId: string): string | null {
             charId,
             legacyKey,
             !!(all && typeof all === 'object' && (all as any)[legacyKey]),
-            globalMeta_ACU?.summaryVectorIndexModeGlobal === true,
+            vectorRecallEnabled_ACU(),
             all && typeof all === 'object' ? (all as any)[charId]?.worldbookConfig ?? null : null,
         ]);
     } catch {
@@ -81,7 +87,7 @@ export function getCurrentCharSettings_ACU() {
         const worldbookConfigForNewChat = JSON.parse(JSON.stringify(defaultWorldbookConfig_ACU));
         worldbookConfigForNewChat.zeroTkOccupyMode = zeroTkOccupyMode;
         worldbookConfigForNewChat.outlineEntryEnabled = !zeroTkOccupyMode;
-        worldbookConfigForNewChat.summaryVectorIndexModeEnabled = globalMeta_ACU?.summaryVectorIndexModeGlobal === true;
+        worldbookConfigForNewChat.summaryVectorIndexModeEnabled = vectorRecallEnabled_ACU();
         settings_ACU.characterSettings[charId] = {
             worldbookConfig: worldbookConfigForNewChat,
         };
@@ -93,7 +99,7 @@ export function getCurrentCharSettings_ACU() {
             JSON.parse(JSON.stringify(defaultWorldbookConfig_ACU)),
             existingCfg,
         );
-        const globalSummaryVectorIndexEnabled = globalMeta_ACU?.summaryVectorIndexModeGlobal === true;
+        const globalSummaryVectorIndexEnabled = vectorRecallEnabled_ACU();
         mergedCfg.summaryVectorIndexModeEnabled = globalSummaryVectorIndexEnabled;
         mergedCfg.zeroTkOccupyMode = zeroTkOccupyMode;
         mergedCfg.outlineEntryEnabled = !mergedCfg.zeroTkOccupyMode;

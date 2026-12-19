@@ -339,7 +339,9 @@ async function requeueFlushWhileBridgeActive_ACU(task: SummaryVectorIndexFlushTa
 }
 
 export async function enqueueSummaryVectorIndexFlush_ACU(options: SummaryVectorIndexFlushQueueOptions_ACU = {}): Promise<SummaryVectorIndexFlushQueueResult_ACU> {
-    if (getCurrentWorldbookConfig_ACU().summaryVectorMirrorEnabled === false) {
+    const worldbook = getCurrentWorldbookConfig_ACU();
+    if (worldbook.summaryVectorIndexModeEnabled === false) return { queued: false, skipped: true, reason: 'summary_vector_index_disabled' };
+    if (worldbook.summaryVectorMirrorEnabled === false) {
         return { queued: false, skipped: true, reason: 'summary_vector_mirror_disabled' };
     }
     const selectedSummary = findSummaryTable_ACU();
@@ -398,6 +400,9 @@ export async function enqueueSummaryVectorIndexFlush_ACU(options: SummaryVectorI
 }
 
 export async function flushSummaryVectorIndexTaskNow_ACU(scopeKey: string): Promise<SummaryVectorIndexFlushNowResult_ACU> {
+    if (getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled === false) {
+        return { success: true, skipped: true, reason: 'summary_vector_index_disabled' };
+    }
     let task = await getSummaryVectorFlushTask_ACU(scopeKey);
     if (!task) return { success: true, skipped: true, reason: 'flush_task_not_found' };
     if (task.status === 'invalidated') return { success: true, skipped: true, reason: 'flush_scope_invalidated' };
