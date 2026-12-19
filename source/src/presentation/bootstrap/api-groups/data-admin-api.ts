@@ -1,12 +1,12 @@
 /**
  * presentation/bootstrap/api-groups/data-admin-api.ts
- * 数据管理 API — 模板导入导出 + 合并总结
+ * 数据管理 API — 模板导入导出与恢复
  */
 
 import { logError_ACU } from '../../../shared/utils';
 import { exportCurrentJsonData_ACU, exportTableTemplate_ACU, importTableTemplate_ACU, migrateLegacySummaryVectorIndex_ACU, overrideLatestLayerWithTemplate_ACU, resetAllToDefaults_ACU, resetTableTemplate_ACU } from '../../triggers/data-admin-ui';
 import { importCombinedSettings_ACU } from '../../triggers/data-admin-ui';
-import { exportCombinedSettings_ACU, handleManualMergeSummary_ACU } from '../../triggers/update-trigger';
+import { exportCombinedSettings_ACU } from '../../triggers/update-trigger';
 import { commitPreparedV2Recovery_ACU, prepareV2Recovery_ACU } from '../../../service/table/table-v2-recovery-service';
 import { scanSeedPollution_ACU } from '../../../service/template/template-seed-pollution-diagnostics';
 import { commitSeedMigration_ACU, prepareSeedMigration_ACU, rollbackSeedMigration_ACU } from '../../../service/template/template-seed-pollution-migration';
@@ -33,7 +33,7 @@ function recordDataAdminFailure_ACU(method: string, error: unknown): false {
  * 布尔契约成功归一（v9.1.8）：上游 API_DOCUMENTATION.md 对这批方法明示
  * `Promise<boolean>`（importTemplate:981 / exportTemplate:995 / resetTemplate:1009 /
  * resetAllDefaults:1017 / exportJsonData:248 / importCombinedSettings:416 /
- * exportCombinedSettings:424 / overrideWithTemplate:1025 / mergeSummaryNow:1308），
+ * exportCombinedSettings:424 / overrideWithTemplate:1025），
  * 但底层 UI 函数多为异步文件选择/confirm 流程，成功路径没有显式 return（undefined），
  * 第三方 `if (r)` 判定会把成功误判为失败。这里在 API 层归一：`false` → `false`，
  * 其余（true/undefined/truthy）→ `true`；不改 underlying 本身。
@@ -69,9 +69,5 @@ export function createDataAdminApi(_ctx: ApiGroupContext): Record<string, Functi
 
         prepareV2Recovery: async function() { try { return prepareV2Recovery_ACU(); } catch (e) { logError_ACU('prepareV2Recovery failed:', e); return dataAdminApiError_ACU(e, 'V2 恢复诊断失败。'); } },
         commitV2Recovery: async function(planId: any, options: any = {}) { try { if (typeof planId !== 'string' || !planId.trim()) return { success: false, error: 'planId 必须是非空字符串。' }; if (options === null || typeof options !== 'object' || Array.isArray(options)) return { success: false, error: 'V2 恢复确认选项必须是对象。' }; return await commitPreparedV2Recovery_ACU(planId.trim(), { confirmOrphanDataReplace: options.confirmOrphanDataReplace === true }); } catch (e) { logError_ACU('commitV2Recovery failed:', e); return dataAdminApiError_ACU(e, 'V2 恢复提交失败。'); } },
-
-        // 合并总结（功能已停用，underlying 恒 false → 归一后仍为 false；未来若恢复且走
-        // 异步流程返回 undefined，也会被布尔契约归一为 true，与文档 Promise<boolean> 一致）
-        mergeSummaryNow: async function() { try { return await dataAdminBoolContract_ACU(handleManualMergeSummary_ACU()); } catch (e) { logError_ACU('mergeSummaryNow failed:', e); return recordDataAdminFailure_ACU('mergeSummaryNow', e); } },
     };
 }

@@ -12,8 +12,6 @@ import { getCurrentStorageMode } from '../table/storage-mode';
 import {
   DEFAULT_CHAR_CARD_PROMPT_ACU,
   DEFAULT_CHAR_CARD_PROMPT_SQL_ACU,
-  DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
-  DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU,
 } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU } from '../../shared/defaults';
 import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU, normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU } from '../../shared/utils';
@@ -230,14 +228,10 @@ export function resetFormFillPromptsToDefault_ACU(): SettingsWriteResult_ACU {
 }
 
 /**
- * 一次性恢复默认填表提示词与合并纪要提示词（resetAllToDefaults 语义收敛）。
+ * 恢复默认填表提示词（resetAllToDefaults 语义收敛）。
  *
- * 原 V1 行为：无条件写 `charCardPrompt` 与 `mergeSummaryPrompt`（不区分 strictJson 分支），
- * 按当前存储模式选择 native/sqlite 默认值。此 API 保持该语义，且两字段原子写入：
- * 任一保存失败则整体回滚。
- *
- * `save: false` 供编排场景使用（调用方自行统一保存，例如 V2 resetAllDefaults
- * 在应用模板后一次性 `saveSettings_ACU()`，避免中间多次保存引入部分失败窗口）。
+ * 按当前存储模式选择 native/sqlite 默认值；`save: false` 供编排场景统一保存，
+ * 避免中间多次保存引入部分失败窗口。
  */
 export function resetAllPromptsToDefault_ACU(
   mode: 'native' | 'sqlite' = getCurrentStorageMode(),
@@ -250,9 +244,6 @@ export function resetAllPromptsToDefault_ACU(
     settings_ACU.charCardPrompt = JSON.parse(JSON.stringify(
       mode === 'sqlite' ? DEFAULT_CHAR_CARD_PROMPT_SQL_ACU : DEFAULT_CHAR_CARD_PROMPT_ACU,
     ));
-    settings_ACU.mergeSummaryPrompt = JSON.parse(JSON.stringify(
-      mode === 'sqlite' ? DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU : DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
-    ));
   };
   if (options.save === false) {
     try {
@@ -262,26 +253,7 @@ export function resetAllPromptsToDefault_ACU(
       return { ok: false, code: 'invalid_input', changed: false, message: '恢复默认提示词失败：输入无效。' };
     }
   }
-  return withSettingsWrite_ACU(['charCardPrompt', 'mergeSummaryPrompt'], applyDefaults);
-}
-
-export function setMergeSummaryPrompt_ACU(prompt: unknown): SettingsWriteResult_ACU {
-  return withSettingsWrite_ACU(['mergeSummaryPrompt'], () => {
-    settings_ACU.mergeSummaryPrompt = prompt && typeof prompt === 'object'
-      ? JSON.parse(JSON.stringify(prompt))
-      : prompt;
-  });
-}
-
-export function resetMergeSummaryPrompt_ACU(mode: 'native' | 'sqlite' = getCurrentStorageMode()): SettingsWriteResult_ACU {
-  if (mode !== 'native' && mode !== 'sqlite') {
-    return { ok: false, code: 'invalid_input', changed: false, message: '存储模式无效。' };
-  }
-  return withSettingsWrite_ACU(['mergeSummaryPrompt'], () => {
-    settings_ACU.mergeSummaryPrompt = JSON.parse(JSON.stringify(
-      mode === 'sqlite' ? DEFAULT_MERGE_SUMMARY_PROMPT_SQL_ACU : DEFAULT_MERGE_SUMMARY_PROMPT_ACU,
-    ));
-  });
+  return withSettingsWrite_ACU(['charCardPrompt'], applyDefaults);
 }
 
 /** 表格标签提取/排除规则 */

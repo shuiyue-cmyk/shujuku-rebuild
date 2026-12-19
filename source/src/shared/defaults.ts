@@ -210,10 +210,6 @@ export const USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU = 'spv9.3-user-prefil
 // --- 交火模式纪要索引全局默认配置（独立于世界书配置，跟随数据库全局设置） ---
 export const defaultVectorMemoryConfig_ACU = {
   enabled: false,
-  threshold: 50,
-  archiveTriggerCount: 9,
-  archiveBatchSize: 3,
-  archiveMaxConcurrency: 3,
   // 单个 embedding HTTP 请求最多覆盖的 source rows。
   summaryIndexArchiveMaxConcurrency: 30,
   // 本地字符预算，不等同于 provider token 限制。
@@ -232,8 +228,6 @@ export const defaultVectorMemoryConfig_ACU = {
   // 每批送往 rerank 的 documents 条数（spv9.2 召回新默认，随一次性覆盖刷入存量配置）。
   rerankBatchSize: 300,
   vectorNamespace: 'chat',
-  entryComment: 'TavernDB-ACU-VectorMemory',
-  entryKey: 'TavernDB-ACU-VectorMemory-Key',
   hybridRetrievalEnabled: true,
   bm25CandidateLimit: 1000,
   rrfK: 60,
@@ -241,8 +235,6 @@ export const defaultVectorMemoryConfig_ACU = {
   summaryChunkSentenceCount: 2,
   // 默认每行一个向量（概览 + 纪要正文整体 embedding），索引体积与行数线性；开启后按 summaryChunkSentenceCount 切纪要正文。
   summaryIndexChunkChronicleBySentence: false,
-  summaryPromptGroupId: 'remote-memory-archive-default',
-  archiveWithoutSummary: false,
   recentFixedInjectCount: 50,
   // V2 writer 已在生产开启：新装或未显式配置的用户默认走 V2 归档路径。
   // 若需临时熔断，只能通过前端开关或运维显式改为 false；关闭只阻止新写入，绝不回退覆盖旧对象。
@@ -257,22 +249,6 @@ export const defaultVectorMemoryConfig_ACU = {
   summaryIndexContentPackWriteEnabled: false,
   // 非空时仅允许列出的 canonical scope fingerprint 启用 pack 写入灰度；空数组表示不额外限制。
   summaryIndexContentPackWriteScopeAllowlist: [] as string[],
-  summaryPromptGroup: [
-    {
-      role: 'system',
-      content: '你负责将一批较早的纪要条目整理为可供长期召回的远记忆大总结。\n'
-        + '目标：生成一条可被向量召回使用的高密度长期记忆。\n'
-        + '硬性长度约束：最终输出最高 500TK；如果信息过多，优先压缩表达，不要扩写。\n'
-        + '内容优先级：人物关系、关键事件、目标变化、冲突、重要道具、地点、时间线、未解决伏笔。\n'
-        + '输出要求：只输出最终远记忆大总结正文；不要写解释、前言、编号说明、标题、Markdown 列表，也不要复述你的任务。',
-      deletable: false,
-    },
-    {
-      role: 'user',
-      content: '以下是需要归档成远记忆大总结的一批较早纪要条目：\n<纪要批次>\n$SUMMARY_SOURCE_ROWS\n</纪要批次>\n\n请在 500TK 以内输出一条信息密度高、可检索、可长期保存的远记忆大总结正文。只输出正文。',
-      deletable: true,
-    },
-  ],
   keywordApiPreset: '',
   // 关闭后发送前不再调用关键词 AI，query 只用用户输入本身（省一次 LLM 往返）。
   keywordGenerationEnabled: false,

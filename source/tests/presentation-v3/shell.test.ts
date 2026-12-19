@@ -43,7 +43,7 @@ describe('v3 外壳', () => {
       expect(document.querySelector('.ub-scroll')?.textContent?.trim().length).toBeGreaterThan(0);
     }
     expect(visited.sort()).toEqual([
-      'advanced-tools', 'agent', 'api', 'content-replace', 'continuation', 'dashboard',
+      'advanced-tools', 'agent', 'ai-support', 'api', 'content-replace', 'continuation', 'dashboard',
       'data-mgmt', 'decision-recall', 'developer', 'form-fill', 'plot', 'table', 'vector-index',
     ]);
     expect(errors).toEqual([]);

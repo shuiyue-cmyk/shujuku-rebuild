@@ -587,16 +587,19 @@ describe('applyCombinedSettingsImport_ACU', () => {
     mockGetConfigStorage.mockReturnValue({ _isTavern: true });
   });
 
-  it('导入合并设置字段；R8-03：自动合并已停用，导入 autoMergeEnabled: true 也不会打开', () => {
+  it('旧合并配置文件中的废弃 merge/autoMerge 字段被安全忽略，删除楼层范围照常导入', () => {
     const fields = applyCombinedSettingsImport_ACU({
+      mergeSummaryPrompt: '旧合并提示词',
       autoMergeEnabled: true,
       autoMergeThreshold: 30,
       mergeBatchSize: 10,
+      deleteStartFloor: 2,
+      deleteEndFloor: 8,
     });
-    expect(fields).toContain('autoMergeThreshold');
+    expect(fields).toEqual(['deleteStartFloor', 'deleteEndFloor']);
     expect(mockSettings.autoMergeEnabled).toBe(false);
-    expect(mockSettings.autoMergeThreshold).toBe(30);
-    expect(mockSettings.mergeBatchSize).toBe(10);
+    expect(mockSettings.deleteStartFloor).toBe(2);
+    expect(mockSettings.deleteEndFloor).toBe(8);
   });
 
   it('导入 AI 改表助手提示词段（归一化 role 与空内容过滤）', () => {
@@ -634,33 +637,33 @@ describe('applyCombinedSettingsImport_ACU', () => {
 
   it('保存失败时回滚全部导入字段并抛错', () => {
     mockSettings.charCardPrompt = [{ role: 'USER', content: '原有' }];
-    mockSettings.mergeSummaryPrompt = '原有合并';
+    mockSettings.deleteStartFloor = 1;
     mockPersistSettingsToStorage.mockImplementationOnce(() => {
       throw new Error('存储写入失败');
     });
 
     expect(() => applyCombinedSettingsImport_ACU({
       prompt: [{ role: 'USER', content: '新提示词' }],
-      mergeSummaryPrompt: '新合并',
+      deleteStartFloor: 5,
     })).toThrow('合并配置保存失败');
 
     // 回滚：恢复导入前值
     expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: '原有' }]);
-    expect(mockSettings.mergeSummaryPrompt).toBe('原有合并');
+    expect(mockSettings.deleteStartFloor).toBe(1);
   });
 
   it('保存返回 saved:false 时回滚全部导入字段并抛错', () => {
     mockSettings.charCardPrompt = [{ role: 'USER', content: '原有' }];
-    mockSettings.mergeSummaryPrompt = '原有合并';
+    mockSettings.deleteStartFloor = 1;
     _set_settingsStorageReadyForSave_ACU(false);
 
     expect(() => applyCombinedSettingsImport_ACU({
       prompt: [{ role: 'USER', content: '新提示词' }],
-      mergeSummaryPrompt: '新合并',
+      deleteStartFloor: 5,
     })).toThrow();
 
     expect(mockSettings.charCardPrompt).toEqual([{ role: 'USER', content: '原有' }]);
-    expect(mockSettings.mergeSummaryPrompt).toBe('原有合并');
+    expect(mockSettings.deleteStartFloor).toBe(1);
     _set_settingsStorageReadyForSave_ACU(true);
   });
 });

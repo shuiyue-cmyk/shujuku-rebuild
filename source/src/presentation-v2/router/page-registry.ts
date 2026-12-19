@@ -22,6 +22,7 @@ export const FEATURE_GATE_DECISION_RECALL = 'decision-recall';
 export const FEATURE_FLAG_PLOT_PAUSED = 'plot-paused-by-decision-recall';
 export const PLOT_PAUSED_HINT = '纪要召回正在单独召回，剧情推进已暂停';
 export const ACU_V2_BASIC_PAGE_ID = 'basic-config';
+export const ACU_V2_SUPPORT_PAGE_ID = 'ai-support';
 
 export const ACU_V2_PAGE_REGISTRY: readonly AcuV2Page[] = Object.freeze([
   // 基础模式
@@ -52,6 +53,7 @@ export const ACU_V2_PAGE_REGISTRY: readonly AcuV2Page[] = Object.freeze([
   // 工具
   { id: 'data-mgmt', title: '数据管理', group: 'tool' },
   { id: 'advanced-tools', title: '高级工具', group: 'tool' },
+  { id: 'ai-support', title: 'AI 客服', group: 'tool' },
   // 生理追踪（biotracker）合并层与存量静默迁移已彻底删除
 
   // 开发者（plan §D24：仪表盘"启用开发者选项"总开关 gate）

@@ -63,19 +63,21 @@ describe('router-store · pageRegistry 基线', () => {
       ['token-savings', 'Token 节省', 'feature'],
       ['data-mgmt', '数据管理', 'tool'],
       ['advanced-tools', '高级工具', 'tool'],
+      ['ai-support', 'AI 客服', 'tool'],
       ['developer', '开发者选项', 'developer'],
     ]);
   });
 });
 
 describe('router-store · 基础模式默认可见性', () => {
-  it('未持久化时默认进入基础配置页，sidebar 只显示基础配置', async () => {
+  it('未持久化时默认进入基础配置页，sidebar 显示基础配置与 AI 客服同列', async () => {
     const m = await freshImport();
     m.pinia.setActivePinia(m.pinia.createPinia());
     const r = m.router.useRouterStore();
     expect(r.activePageId).toBe('basic-config');
-    expect(r.visiblePages.map(p => p.id)).toEqual(['basic-config']);
-    expect(r.visiblePagesByGroup.overview.map(p => p.id)).toEqual(['basic-config']);
+    expect(r.visiblePages.map(p => p.id)).toEqual(['basic-config', 'ai-support']);
+    expect(r.visiblePagesByGroup.overview.map(p => p.id)).toEqual(['basic-config', 'ai-support']);
+    expect(r.visiblePagesByGroup.tool).toEqual([]);
   });
 
   it('基础模式拒绝切到高手模式页面', async () => {

@@ -188,7 +188,7 @@ const RECOVERABLE_CHECKPOINT_STATUSES: string[] = [
 ];
 
 const RESET_DEFAULTS_OPTIONS: Array<{ value: ResetDefaultsCleanupKey; label: string; description: string; defaultChecked: boolean }> = [
-  { value: 'restore-template-prompts', label: '默认表格模板与提示词', description: '恢复默认表格模板、填表提示词和合并总结提示词。', defaultChecked: true },
+  { value: 'restore-template-prompts', label: '默认表格模板与提示词', description: '恢复默认表格模板和填表提示词。', defaultChecked: true },
   { value: 'clear-template-snapshots', label: '当前聊天表格模板快照', description: '清理当前标识下由前端或角色卡导入的临时表格模板、预设快照和指导表。', defaultChecked: true },
   { value: 'clear-plot-snapshots', label: '当前聊天剧情推进预设快照', description: '清理当前聊天临时剧情推进覆盖，让它重新跟随全局设置。', defaultChecked: true },
   { value: 'clear-table-locks', label: '当前聊天表格锁', description: '清理当前聊天和当前标识下的表格行、列、单元格锁定状态。', defaultChecked: true },

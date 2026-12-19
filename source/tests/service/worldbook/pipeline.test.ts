@@ -1166,7 +1166,7 @@ describe('refreshMergedDataAndNotify_ACU', () => {
     expect(result).toMatchObject({ removedNullRowCount: 1, nullRowCleanupPersisted: 'persisted', nullRowCleanupMessageIndex: 3, degraded: false });
   });
 
-  it('刷新时迁移纪要历史尾标记状态并保持 canonical 等宽', async () => {
+  it('刷新时剥离纪要历史尾标记并保持 canonical 等宽', async () => {
     const mergedData = {
       mate: { type: 'chatSheets', version: 1 },
       sheet_3NoMc1wI: {
@@ -1184,8 +1184,8 @@ describe('refreshMergedDataAndNotify_ACU', () => {
 
     const result = await refreshMergedDataAndNotify_ACU();
 
-    expect(mockSettings.autoMergedOrder).toEqual({ [JSON.stringify(['test-chat', '', 'sheet_3NoMc1wI'])]: ['1'] });
-    expect(mockSaveSettings).toHaveBeenCalledTimes(1);
+    expect(mockSettings.autoMergedOrder).toBeUndefined();
+    expect(mockSaveSettings).not.toHaveBeenCalled();
     expect(mergedData.sheet_3NoMc1wI.content).toEqual([
       ['row_id', '内容'],
       ['1', '历史合并纪要'],

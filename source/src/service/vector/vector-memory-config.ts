@@ -36,10 +36,6 @@ export interface VectorMemoryKeywordPromptSegment_ACU {
 
 export interface VectorMemoryConfig_ACU {
     enabled: boolean;
-    threshold: number;
-    archiveTriggerCount: number;
-    archiveBatchSize: number;
-    archiveMaxConcurrency: number;
     topK: number;
     minScore: number;
     embeddingEndpoint: string;
@@ -51,8 +47,6 @@ export interface VectorMemoryConfig_ACU {
     rerankInstruction: string;
     rerankBatchSize: number;
     vectorNamespace: string;
-    entryComment: string;
-    entryKey: string;
     hybridRetrievalEnabled: boolean;
     bm25CandidateLimit: number;
     rrfK: number;
@@ -63,9 +57,6 @@ export interface VectorMemoryConfig_ACU {
     summaryIndexArchiveMaxConcurrency: number;
     summaryIndexArchiveMaxInputChars: number;
     summaryIndexArchiveEmbeddingConcurrency: number;
-    summaryPromptGroupId: string;
-    archiveWithoutSummary: boolean;
-    summaryPromptGroup: VectorMemoryKeywordPromptSegment_ACU[];
     keywordApiPreset: string;
     keywordGenerationEnabled: boolean;
     keywordContextPairCount: number;
@@ -79,11 +70,6 @@ export interface VectorMemoryConfig_ACU {
     summaryIndexRollingDeltaFoldThreshold: number;
     summaryIndexContentPackWriteEnabled: boolean;
     summaryIndexContentPackWriteScopeAllowlist: string[];
-}
-
-function normalizeArchiveTriggerCount_ACU(value: any, fallbackValue: number): number {
-    const normalized = normalizePositiveInteger_ACU(value, fallbackValue);
-    return Math.max(1, normalized);
 }
 
 export interface VectorMemoryConfigValidation_ACU {
@@ -165,22 +151,8 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
         ? rawConfig
         : {};
 
-    const archiveBatchSize = normalizePositiveInteger_ACU(source.archiveBatchSize, defaults.archiveBatchSize);
-    const archiveTriggerCount = normalizeArchiveTriggerCount_ACU(
-        source.archiveTriggerCount,
-        (defaults as any).archiveTriggerCount ?? archiveBatchSize,
-    );
-    const archiveMaxConcurrency = normalizePositiveInteger_ACU(
-        source.archiveMaxConcurrency,
-        (defaults as any).archiveMaxConcurrency ?? 3,
-    );
-
     return {
         enabled: source.enabled === true,
-        threshold: normalizePositiveInteger_ACU(source.threshold, defaults.threshold),
-        archiveTriggerCount,
-        archiveBatchSize,
-        archiveMaxConcurrency,
         topK: normalizePositiveInteger_ACU(source.topK, defaults.topK),
         minScore: normalizeMinScore_ACU(source.minScore, defaults.minScore),
         embeddingEndpoint: normalizeTextField_ACU(source.embeddingEndpoint, defaults.embeddingEndpoint),
@@ -193,8 +165,6 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
             ? (source as any).rerankInstruction.trim() : (defaults as any).rerankInstruction,
         rerankBatchSize: normalizeRerankBatchSize_ACU((source as any).rerankBatchSize, Number((defaults as any).rerankBatchSize) || VECTOR_RERANK_DEFAULT_BATCH_SIZE_ACU),
         vectorNamespace: normalizeTextField_ACU(source.vectorNamespace, defaults.vectorNamespace) || defaults.vectorNamespace,
-        entryComment: normalizeTextField_ACU(source.entryComment, defaults.entryComment) || defaults.entryComment,
-        entryKey: normalizeTextField_ACU(source.entryKey, defaults.entryKey) || defaults.entryKey,
         hybridRetrievalEnabled: (source as any).hybridRetrievalEnabled !== false,
         bm25CandidateLimit: normalizePositiveInteger_ACU(
             (source as any).bm25CandidateLimit,
@@ -219,9 +189,6 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
             (source as any).summaryIndexArchiveEmbeddingConcurrency,
             Number((defaults as any).summaryIndexArchiveEmbeddingConcurrency) || 3,
         ),
-        summaryPromptGroupId: normalizeTextField_ACU(source.summaryPromptGroupId, defaults.summaryPromptGroupId) || defaults.summaryPromptGroupId,
-        archiveWithoutSummary: source.archiveWithoutSummary === true,
-        summaryPromptGroup: normalizeKeywordPromptGroup_ACU(source.summaryPromptGroup, (defaults as any).summaryPromptGroup || []),
         keywordApiPreset: normalizeTextField_ACU(source.keywordApiPreset, defaults.keywordApiPreset),
         // 缺省视为关闭（TT 保守默认：老配置没有这个字段，以前也没有这次 AI 调用）。
         keywordGenerationEnabled: (source as any).keywordGenerationEnabled === true,
@@ -318,73 +285,6 @@ export function validateVectorMemoryRerankConfig_ACU(configInput?: any): VectorM
 
     if (hasRerankEndpoint !== hasRerankModel) {
         errors.push('rerankEndpoint 和 rerankModel 必须同时填写或同时留空');
-    }
-
-    return {
-        valid: errors.length === 0,
-        errors,
-    };
-}
-
-function collectVectorMemoryCommonErrors_ACU(config: VectorMemoryConfig_ACU): string[] {
-    const errors: string[] = [];
-
-    if (!config.embeddingEndpoint) {
-        errors.push('缺少 embeddingEndpoint');
-    }
-    if (!config.embeddingModel) {
-        errors.push('缺少 embeddingModel');
-    }
-    if (config.threshold < 1) {
-        errors.push('threshold 必须大于 0');
-    }
-    if (config.archiveTriggerCount < 1) {
-        errors.push('archiveTriggerCount 必须大于 0');
-    }
-    if (config.archiveBatchSize < 1) {
-        errors.push('archiveBatchSize 必须大于 0');
-    }
-    if (config.archiveMaxConcurrency < 1) {
-        errors.push('archiveMaxConcurrency 必须大于 0');
-    }
-    if (config.summaryChunkSentenceCount < 1) {
-        errors.push('summaryChunkSentenceCount 必须大于 0');
-    }
-    if (!config.summaryPromptGroupId) {
-        errors.push('缺少 summaryPromptGroupId');
-    }
-    if (config.recallCandidateLimit < config.topK) {
-        errors.push('recallCandidateLimit 不能小于 topK');
-    }
-    if (config.bm25CandidateLimit < 1) {
-        errors.push('bm25CandidateLimit 必须大于 0');
-    }
-    if (config.rrfK < 1) {
-        errors.push('rrfK 必须大于 0');
-    }
-
-    return errors;
-}
-
-export function validateVectorIndexBuildConfig_ACU(configInput?: any): VectorMemoryConfigValidation_ACU {
-    const config = normalizeVectorMemoryConfig_ACU(configInput ?? getCurrentVectorMemoryConfig_ACU());
-    const errors = collectVectorMemoryCommonErrors_ACU(config);
-
-    return {
-        valid: errors.length === 0,
-        errors,
-    };
-}
-
-export function validateVectorMemoryConfig_ACU(configInput?: any): VectorMemoryConfigValidation_ACU {
-    const config = normalizeVectorMemoryConfig_ACU(configInput ?? getCurrentVectorMemoryConfig_ACU());
-    const errors = collectVectorMemoryCommonErrors_ACU(config);
-
-    if (!config.entryComment) {
-        errors.push('缺少 entryComment');
-    }
-    if (!config.entryKey) {
-        errors.push('缺少 entryKey');
     }
 
     return {
@@ -521,12 +421,6 @@ export function validateSummaryVectorIndexConfig_ACU(configInput?: any): VectorM
         valid: errors.length === 0,
         errors,
     };
-}
-
-export function isVectorMemoryEnabled_ACU(configInput?: any): boolean {
-    const config = normalizeVectorMemoryConfig_ACU(configInput ?? getCurrentVectorMemoryConfig_ACU());
-    if (!config.enabled) return false;
-    return validateVectorMemoryConfig_ACU(config).valid;
 }
 
 export function setSummaryVectorIndexRollingDeltaEnabled_ACU(

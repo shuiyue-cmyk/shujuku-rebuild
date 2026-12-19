@@ -8,16 +8,8 @@ import {
   logError_ACU
 } from '../../shared/utils';
 /**
- * presentation/triggers/update-trigger.ts — 手动更新触发 UI
- * 从 features/ui/01_update_trigger.js 迁移而来
- * presentation 层只负责 UI 交互，业务逻辑委托给 service 层。
+ * presentation/triggers/update-trigger.ts — 合并配置导出 UI
  */
-
-  // 手动合并纪要功能已从主界面隐藏并停用；保留导出函数形状，防止旧调用方直接报错。
-  export async function handleManualMergeSummary_ACU() {
-      showToastr_ACU('info', '合并总结功能已停用。');
-      return false;
-  }
 
   export function exportCombinedSettings_ACU() {
     try {

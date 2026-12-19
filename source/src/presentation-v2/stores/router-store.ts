@@ -12,6 +12,7 @@ import {
   ACU_V2_BASIC_PAGE_ID,
   ACU_V2_DEFAULT_PAGE_ID,
   ACU_V2_PAGE_REGISTRY,
+  ACU_V2_SUPPORT_PAGE_ID,
   FEATURE_GATE_CONTENT_REPLACE,
   FEATURE_GATE_TOKEN_SAVINGS,
   FEATURE_FLAG_PLOT_PAUSED,
@@ -86,7 +87,7 @@ function readInitialActiveId(featureGates: Record<string, boolean>): string {
 
 function isPageVisible(page: AcuV2Page, state: RouterState): boolean {
   const uiMode = useUiModeStore();
-  if (uiMode.isBasicMode) return page.id === ACU_V2_BASIC_PAGE_ID;
+  if (uiMode.isBasicMode) return page.id === ACU_V2_BASIC_PAGE_ID || page.id === ACU_V2_SUPPORT_PAGE_ID;
   if (page.id === ACU_V2_BASIC_PAGE_ID) return false;
   if (page.featureGate && !state.featureGates[page.featureGate]) return false;
   if (page.visibleWhen && !page.visibleWhen()) return false;
@@ -119,8 +120,10 @@ export const useRouterStore = defineStore('acu-v2-router', {
         tool: [],
         developer: [],
       };
+      const isBasic = useUiModeStore().isBasicMode;
       for (const page of this.visiblePages) {
-        out[page.group].push(page);
+        const group: AcuV2PageGroup = isBasic ? 'overview' : page.group;
+        out[group].push(page);
       }
       return out;
     },

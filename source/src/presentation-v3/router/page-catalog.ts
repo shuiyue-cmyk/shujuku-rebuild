@@ -17,6 +17,7 @@ import DecisionRecallPage from '../pages/DecisionRecallPage.vue';
 import DeveloperPage from '../pages/DeveloperPage.vue';
 import FormFillPage from '../pages/FormFillPage.vue';
 import PlotPage from '../pages/PlotPage.vue';
+import SupportAssistantPage from '../pages/SupportAssistantPage.vue';
 import TablePage from '../pages/TablePage.vue';
 import TokenSavingsPage from '../pages/TokenSavingsPage.vue';
 import VectorIndexPage from '../pages/VectorIndexPage.vue';
@@ -42,6 +43,7 @@ export const UB_PAGE_CATALOG: Readonly<Record<string, UbPageEntry>> = Object.fre
   'token-savings': { component: markRaw(TokenSavingsPage), icon: 'fa-solid fa-compress', blurb: '压缩纪要和世界书条目，减少模型读入的 Token。' },
   'data-mgmt': { component: markRaw(DataMgmtPage), icon: 'fa-solid fa-box-archive', blurb: '导入导出、备份与清理数据。' },
   'advanced-tools': { component: markRaw(AdvancedToolsPage), icon: 'fa-solid fa-screwdriver-wrench', blurb: 'SQL 控制台、运行日志与诊断。' },
+  'ai-support': { component: markRaw(SupportAssistantPage), icon: 'fa-solid fa-headset', blurb: '配置专用或复用 API，结合产品知识库与脱敏诊断排查使用问题。' },
   developer: { component: markRaw(DeveloperPage), icon: 'fa-solid fa-flask', blurb: '面向开发与排障的选项。' },
 });
 

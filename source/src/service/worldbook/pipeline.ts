@@ -57,9 +57,6 @@ import {
   getImportStablePrefix_ACU
 } from '../../shared/constants';
 import {
-  getAutoMergedOrderScopeKey_ACU
-} from '../summary/auto-merge-scope';
-import {
   logDebug_ACU,
   logError_ACU,
   logWarn_ACU,
@@ -670,28 +667,6 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
     }
   }
 
-
-function migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(data: Record<string, any>): boolean {
-    let changed = false;
-    Object.entries(data).forEach(([sheetKey, sheet]) => {
-        if (!sheetKey.startsWith('sheet_') || !sheet || typeof sheet !== 'object') return;
-        const content = (sheet as any).content;
-        const header = Array.isArray(content) ? content[0] : null;
-        if (!Array.isArray(header) || !['纪要表', '总结表'].includes(String((sheet as any).name || ''))) return;
-        content.slice(1).forEach((row: unknown) => {
-            if (!Array.isArray(row) || row.length !== header.length + 1 || row[row.length - 1] !== 'auto_merged') return;
-            const rowId = String(row[0] ?? '').trim();
-            const autoMergedOrder = ((settings_ACU as any).autoMergedOrder ||= {}) as Record<string, any[]>;
-            const orderScopeKey = getAutoMergedOrderScopeKey_ACU(sheetKey);
-            const order = Array.isArray(autoMergedOrder[orderScopeKey]) ? autoMergedOrder[orderScopeKey] : (autoMergedOrder[orderScopeKey] = []);
-            if (!rowId || order.some(id => String(id) === rowId)) return;
-            order.push(rowId);
-            changed = true;
-        });
-    });
-    return changed;
-}
-
 /**
  * 阶段 E：可选 canonical 输入。
  *
@@ -788,11 +763,6 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
     } else {
         // 旧版本把自动合并状态错误地追加为无表头的业务单元格；只修复精确的
         // 历史尾标记形态，其他行宽错误仍由后续 canonical/V2 校验拒绝。
-        if (migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(mergedData)) {
-            // 先迁移状态再剥离尾标记，避免下一轮自动合并重复处理历史纪要。
-            saveSettings_ACU();
-            integrityFixed = true;
-        }
         const repairedAutoMergedSheetKeys = repairLegacyAutoMergedRowTails_ACU(mergedData);
         if (repairedAutoMergedSheetKeys.length > 0) {
             integrityFixed = true;

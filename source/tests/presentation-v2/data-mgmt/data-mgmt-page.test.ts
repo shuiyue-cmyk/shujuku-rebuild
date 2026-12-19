@@ -4,7 +4,7 @@
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_MERGE_SUMMARY_PROMPT_ACU } from '../../../src/shared/defaults-json.js';
+import { DEFAULT_CHAR_CARD_PROMPT_ACU } from '../../../src/shared/defaults-json.js';
 
 const STORAGE_KEY = 'acu_v2_ui_state';
 const capturedDownloads: string[] = [];
@@ -17,14 +17,6 @@ function createSettings() {
     deleteStartFloor: 1,
     deleteEndFloor: null,
     charCardPrompt: [{ role: 'system', content: 'prompt' }],
-    mergeSummaryPrompt: 'merge prompt',
-    mergeTargetCount: 1,
-    mergeBatchSize: 5,
-    mergeStartIndex: 1,
-    mergeEndIndex: null,
-    autoMergeEnabled: false,
-    autoMergeThreshold: 20,
-    autoMergeReserve: 0,
     apiPresets: [],
     defaultApiPresetName: '',
     apiPresetBindingsByChat: {},
@@ -702,7 +694,8 @@ describe('DataMgmtPage', () => {
 
     const dialogText = document.querySelector('.ub-dialog-layer')?.textContent || '';
     expect(dialogText).toContain('默认表格模板与提示词');
-    expect(dialogText).toContain('合并总结提示词');
+    expect(dialogText).toContain('恢复默认表格模板和填表提示词');
+    expect(dialogText).not.toContain('合并总结提示词');
     expect(dialogText).toContain('当前聊天表格模板快照');
     expect(dialogText).toContain('当前聊天剧情推进预设快照');
     expect(dialogText).toContain('当前聊天表格锁');
@@ -734,7 +727,7 @@ describe('DataMgmtPage', () => {
     expect(settings.hasManualSelection).toBe(true);
     expect(settings.importSelectedTables).toEqual(['sheet_b']);
     expect(settings.hasImportTableSelection).toBe(true);
-    expect(settings.mergeSummaryPrompt).toBe(DEFAULT_MERGE_SUMMARY_PROMPT_ACU);
+    expect(settings.charCardPrompt).toEqual(DEFAULT_CHAR_CARD_PROMPT_ACU);
     expect(settings.tableUpdateLocks['chat-data::alpha']).toBeUndefined();
     expect(settings.tableUpdateLocks['other-chat::alpha']).toBeDefined();
     expect(settings.specialIndexLocks['chat-data::alpha']).toBeUndefined();

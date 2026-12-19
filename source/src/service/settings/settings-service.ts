@@ -8,8 +8,9 @@
 
 import { buildDefaultDecisionGateSettings_ACU } from '../../shared/decision-gate-defaults';
 import { buildDefaultDecisionRecallSettings_ACU, isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
+import { buildDefaultSupportAssistantSettings_ACU } from '../support-assistant/support-settings';
 import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU, normalizeIsolationCode_ACU } from '../../shared/data-constants';
-import { DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_MERGE_SUMMARY_PROMPT_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_TABLE_TEMPLATE_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
+import { DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_TABLE_TEMPLATE_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU, SUMMARY_INDEX_V2_WRITER_FORCE_ENABLE_VERSION_ACU, TABLE_FILL_PROMPT_FORCE_DEFAULT_VERSION_ACU, TABLE_TEMPLATE_DEFAULTS_REFRESH_VERSION_ACU, TEMPLATE_ASSISTANT_PROMPT_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_PROFILE_FORCE_DEFAULT_VERSION_ACU, USER_PREFILL_VECTOR_FORCE_DEFAULT_VERSION_ACU, VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU, VECTOR_MEMORY_RECALL_PARAM_KEYS_ACU, VECTOR_MEMORY_RECALL_PARAMS_FORCE_OVERRIDE_VERSION_ACU, buildDefaultAgentWorldbookControl_ACU, buildDefaultAgentWorldbookPromptTemplates_ACU, buildDefaultPlotWorldbookConfig_ACU, buildDefaultContentOptimizationPromptGroup_ACU, upgradeContentOptimizationDefaultPrompt_ACU, defaultWorldbookConfig_ACU, defaultVectorMemoryConfig_ACU } from '../../shared/defaults';
 import { addDataIsolationHistory_ACU, normalizeDataIsolationHistory_ACU } from '../../data/repositories/isolation-repo';
 import { backupProfileSettingsRawBeforeDegradation_ACU, backupProfileTemplateRawBeforeDegradation_ACU, globalMeta_ACU, loadGlobalMeta_ACU, readProfileSettingsFromStorage_ACU, readProfileTemplateFromStorage_ACU, sanitizeSettingsForProfileSave_ACU, saveGlobalMeta_ACU, writeProfileSettingsToStorage_ACU, writeProfileTemplateToStorage_ACU } from '../../data/repositories/profile-repo';
@@ -779,12 +780,6 @@ export   function loadSettings_ACU() {
           fillMissing_ACU('summaryIndexContentPackWriteEnabled', (defaultVectorMemoryConfig_ACU as any).summaryIndexContentPackWriteEnabled === true);
           fillMissing_ACU('summaryIndexContentPackWriteScopeAllowlist', (defaultVectorMemoryConfig_ACU as any).summaryIndexContentPackWriteScopeAllowlist || []);
           if (vectorConfig.defaultsRefreshVersion !== VECTOR_MEMORY_DEFAULTS_REFRESH_VERSION_ACU) {
-              const fillMissingPromptGroup_ACU = (key: string, value: any[]) => {
-                  if (!Array.isArray(vectorConfig[key]) || vectorConfig[key].length === 0) {
-                      vectorConfig[key] = cloneDefaultValue_ACU(value || []);
-                      shouldPersistSettingsAfterLoad_ACU = true;
-                  }
-              };
               const fillMissingOrLegacyDefault_ACU = (key: string, value: any, legacyValues: any[]) => {
                   const currentValue = vectorConfig[key];
                   const isMissing = typeof currentValue === 'undefined' || currentValue === null || currentValue === '';
@@ -795,9 +790,6 @@ export   function loadSettings_ACU() {
                   }
               };
 
-              fillMissing_ACU('archiveTriggerCount', defaultVectorMemoryConfig_ACU.archiveTriggerCount);
-              fillMissing_ACU('archiveBatchSize', defaultVectorMemoryConfig_ACU.archiveBatchSize);
-              fillMissing_ACU('archiveMaxConcurrency', defaultVectorMemoryConfig_ACU.archiveMaxConcurrency);
               // 每请求行数、字符预算和在飞请求数共同限定 embedding 成本。
               fillMissing_ACU('summaryIndexArchiveMaxConcurrency', (defaultVectorMemoryConfig_ACU as any).summaryIndexArchiveMaxConcurrency || 30);
               fillMissing_ACU('summaryIndexArchiveMaxInputChars', (defaultVectorMemoryConfig_ACU as any).summaryIndexArchiveMaxInputChars || 24000);
@@ -824,7 +816,6 @@ export   function loadSettings_ACU() {
               fillMissing_ACU('hybridRetrievalEnabled', (defaultVectorMemoryConfig_ACU as any).hybridRetrievalEnabled !== false);
               fillMissing_ACU('bm25CandidateLimit', (defaultVectorMemoryConfig_ACU as any).bm25CandidateLimit || defaultVectorMemoryConfig_ACU.recallCandidateLimit || 1000);
               fillMissing_ACU('rrfK', (defaultVectorMemoryConfig_ACU as any).rrfK || 60);
-              fillMissingPromptGroup_ACU('summaryPromptGroup', defaultVectorMemoryConfig_ACU.summaryPromptGroup || []);
               // [spv3.6.3] 关键词提示词：版本变更时无条件覆盖为最新默认值
               // 不做签名匹配——签名匹配在用户微调过提示词后必然失效，导致覆盖永远不触发
               vectorConfig.keywordPromptGroup = cloneDefaultValue_ACU(defaultVectorMemoryConfig_ACU.keywordPromptGroup || []);
@@ -1196,14 +1187,6 @@ export   function buildDefaultSettings_ACU() {
           dataIsolationHistory: [] as any[], // legacy 字段保留但不再持久化
           characterSettings: {}, // Start with an empty object
           knownCustomEntryNames: [] as any[], // [新增] 记录已创建的自定义条目名称，用于清理
-          mergeSummaryPrompt: DEFAULT_MERGE_SUMMARY_PROMPT_ACU, // [新增] 合并总结提示词
-          mergeTargetCount: 1, // [新增] 合并目标条数
-          mergeBatchSize: 5, // [新增] 合并批次大小
-          mergeStartIndex: 1, // [新增] 合并起始条数
-          mergeEndIndex: null as number | null, // [新增] 合并终止条数
-          autoMergeEnabled: false, // [新增] 是否开启自动合并总结
-          autoMergeThreshold: 20, // [新增] 自动合并总结楼层数
-          autoMergeReserve: 0, // [新增] 保留固定楼层数
           deleteStartFloor: null as number | null, // [新增] 删除起始楼层 (null表示从头开始)
           deleteEndFloor: null as number | null, // [新增] 删除终止楼层 (null表示到末尾)
           // [新增] 酒馆提示词模板功能
@@ -1238,6 +1221,8 @@ export   function buildDefaultSettings_ACU() {
           },
           // 决策召回：决策模型给纪要打分挑相关的带进本轮输入；「单独召回」时剧情推进暂停
           decisionRecallSettings: buildDefaultDecisionRecallSettings_ACU(),
+          // AI 客服配置：默认复用当前 API 预设，也可单独配置客服专用 API
+          supportAssistantSettings: buildDefaultSupportAssistantSettings_ACU(),
           // [向量记忆] 全局配置，跟随数据库设置而非角色/对话
           vectorMemoryConfig: null as any,
       };
@@ -1388,15 +1373,7 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
     const modifiedFields: string[] = [];
     const FIELDS = [
         'charCardPrompt',
-        'mergeSummaryPrompt',
         'templateAssistantPromptSegments',
-        'mergeTargetCount',
-        'mergeBatchSize',
-        'mergeStartIndex',
-        'mergeEndIndex',
-        'autoMergeEnabled',
-        'autoMergeThreshold',
-        'autoMergeReserve',
         'deleteStartFloor',
         'deleteEndFloor',
     ];
@@ -1408,43 +1385,20 @@ export function applyCombinedSettingsImport_ACU(combinedData: any): string[] {
             : value;
     }
 
-    // 导入提示词
     if (Array.isArray(combinedData.prompt)) {
         settings_ACU.charCardPrompt = combinedData.prompt;
         modifiedFields.push('charCardPrompt');
     }
 
-    // 导入合并提示词
-    if (combinedData.mergeSummaryPrompt) {
-        settings_ACU.mergeSummaryPrompt = combinedData.mergeSummaryPrompt;
-        modifiedFields.push('mergeSummaryPrompt');
-    }
-
-    // 导入 AI 改表助手提示词段（须归一化后再入库，避免脏数据进 settings）
     if (Array.isArray(combinedData.templateAssistantPromptSegments)) {
         settings_ACU.templateAssistantPromptSegments =
             normalizeAssistantPromptSegmentsForImport_ACU(combinedData.templateAssistantPromptSegments);
         modifiedFields.push('templateAssistantPromptSegments');
     }
 
-    // 导入合并设置
-    if (typeof combinedData.mergeSummaryPrompt !== 'undefined' ||
-        typeof combinedData.autoMergeEnabled !== 'undefined') {
-
-        // 手动合并设置
-        settings_ACU.mergeTargetCount = combinedData.mergeTargetCount || 1;
-        settings_ACU.mergeBatchSize = combinedData.mergeBatchSize || 5;
-        settings_ACU.mergeStartIndex = combinedData.mergeStartIndex || 1;
-        settings_ACU.mergeEndIndex = combinedData.mergeEndIndex || null;
-        modifiedFields.push('mergeTargetCount', 'mergeBatchSize', 'mergeStartIndex', 'mergeEndIndex');
-
-        // 自动合并设置：自动合并功能已停用并移除触发链，开关恒为关；阈值类字段照常导入以便往返导出。
-        settings_ACU.autoMergeEnabled = false;
-        settings_ACU.autoMergeThreshold = combinedData.autoMergeThreshold || 20;
-        settings_ACU.autoMergeReserve = combinedData.autoMergeReserve || 0;
-        modifiedFields.push('autoMergeThreshold', 'autoMergeReserve');
-
-        // 删除楼层范围设置
+    // 旧备份文件若带废弃的 merge / autoMerge 字段，导入时直接忽略，仅保留仍有效的删除楼层范围。
+    if (typeof combinedData.deleteStartFloor !== 'undefined' ||
+        typeof combinedData.deleteEndFloor !== 'undefined') {
         settings_ACU.deleteStartFloor = combinedData.deleteStartFloor || null;
         settings_ACU.deleteEndFloor = combinedData.deleteEndFloor || null;
         modifiedFields.push('deleteStartFloor', 'deleteEndFloor');
