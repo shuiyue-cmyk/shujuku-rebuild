@@ -17,11 +17,10 @@
     "resolveJsonModule": true,
     "ignoreDeprecations": "5.0",
     "paths": {
-      "@shared/*": ["./src/shared/*"],
+      "@core/*": ["./src/core/*"],
       "@data/*": ["./src/data/*"],
-      "@service/*": ["./src/service/*"],
-      "@presentation/*": ["./src/presentation/*"],
-      "@presentation-v2/*": ["./src/presentation-v2/*"]
+      "@services/*": ["./src/services/*"],
+      "@ui/*": ["./src/ui/*"]
     },
     "types": ["function", "iframe", "jquery", "sql-js", "vue-shim"],
     "typeRoots": ["./@types", "./node_modules/@types"]

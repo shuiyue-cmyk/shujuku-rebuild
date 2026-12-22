@@ -1,8 +1,8 @@
-import { afterAll } from 'vitest';
+﻿import { afterAll } from 'vitest';
 import type { VitestExecutor } from 'vitest/execute';
 
-// Vitest 3 在每次 resetModules 后会重复检查文件路径并向主线程取回同一份源码。
-// 缓存限于单个测试文件，保留 mock 分派、模块初始化和源码映射。接口变化时走默认加载。
+// Vitest 3 鍦ㄦ瘡娆?resetModules 鍚庝細閲嶅妫€鏌ユ枃浠惰矾寰勫苟鍚戜富绾跨▼鍙栧洖鍚屼竴浠芥簮鐮併€?
+// 缂撳瓨闄愪簬鍗曚釜娴嬭瘯鏂囦欢锛屼繚鐣?mock 鍒嗘淳銆佹ā鍧楀垵濮嬪寲鍜屾簮鐮佹槧灏勩€傛帴鍙ｅ彉鍖栨椂璧伴粯璁ゅ姞杞姐€?
 interface ModuleLoader {
   options: VitestExecutor['options'];
   _resolveUrl: VitestExecutor['resolveUrl'];
@@ -14,7 +14,7 @@ function cacheSources(loader: ModuleLoader) {
   const paths = new Map<string, [string, string]>();
   const sources = new Map<string, Awaited<ReturnType<typeof fetchModule>>>();
 
-  // 仅复用 Vite 已规范化的根路径。相对路径和别名仍需根据导入方解析。
+  // 浠呭鐢?Vite 宸茶鑼冨寲鐨勬牴璺緞銆傜浉瀵硅矾寰勫拰鍒悕浠嶉渶鏍规嵁瀵煎叆鏂硅В鏋愩€?
   loader._resolveUrl = async (id, importer) => {
     const cached = paths.get(id);
     if (cached) return cached;

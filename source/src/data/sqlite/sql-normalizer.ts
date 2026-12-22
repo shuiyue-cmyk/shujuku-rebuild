@@ -1,346 +1,19 @@
-import { decodeSqlIdentifier_ACU } from '../../shared/sql-mutation-table-rebind';
 /**
- * data/sqlite/sql-normalizer.ts — SQL 输入规范化模块
+ * SQL normalization and AI SQL preparation.
  *
- * 职责：
- * - normalizeSqlStructure: 将 SQL 结构位置上的全角兼容字符转换为 ASCII
- *   （不修改字符串字面量和注释中的内容）
- * - normalizeConstrainedValue: 对白名单约束字段的值做规范化
- *   （当前白名单：code_index）
- *
- * 设计原则：
- * - 只做可安全判断语义的转换，不猜测业务含义
- * - 规范化后仍非法的值，不做伪装，保留失败
- * - 不对正文文本做无差别替换
+ * Structure punctuation is normalized outside literals/comments, aliases in AI
+ * statements are rebound to mapped physical identifiers through a token pass,
+ * and mutations are checked by `validateRestrictedSqlDml`.
  */
+import type { SheetSqlMapping } from './schema-mapper';
+import { quoteSqlIdent, splitSqlStatements, validateRestrictedSqlDml } from '../../core/utils/sql-utils';
 
-import {
-  logDebug_ACU
-} from '../../shared/utils';
+// ── Structure normalization ───────────────────────────────────────
 
-// ═══════════════════════════════════════════════════════════════
-// 全角 → ASCII 映射表
-// ═══════════════════════════════════════════════════════════════
-
-/**
- * 全角字符到 ASCII 的映射
- * 只包含会影响 SQLite 语法解析的字符（运算符、括号、逗号、分号等）
- * 不包含正文文本中合理的全角标点（如句号、问号、感叹号等）
- */
 const FULLWIDTH_TO_ASCII: Record<string, string> = {
-  // 运算符
-  '＝': '=',   // U+FF1D 全角等号
-  '＞': '>',   // U+FF1E 全角大于号
-  '＜': '<',   // U+FF1C 全角小于号
-  '＋': '+',   // U+FF0B 全角加号
-  '－': '-',   // U+FF0D 全角减号
-  '＊': '*',   // U+FF0A 全角星号
-  '／': '/',   // U+FF0F 全角斜杠
-
-  // 括号
-  '（': '(',   // U+FF08 全角左括号
-  '）': ')',   // U+FF09 全角右括号
-
-  // 标点
-  '，': ',',   // U+FF0C 全角逗号
-  '；': ';',   // U+FF1B 全角分号
-
-  // 空白
-  '\u3000': ' ',  // 全角空格 → 半角空格（仅在结构位置）
+  '＝': '=', '＞': '>', '＜': '<', '＋': '+', '－': '-', '＊': '*', '／': '/',
+  '（': '(', '）': ')', '，': ',', '；': ';', '\u3000': ' ',
 };
-
-// ═══════════════════════════════════════════════════════════════
-// SQL 结构规范化
-// ═══════════════════════════════════════════════════════════════
-
-/**
- * 规范化 SQL 结构字符：将全角兼容字符转换为 ASCII
- *
- * 扫描式处理，逐字符判断当前是否在字符串字面量内或注释内：
- * - 字符串字面量（单引号包裹）：不修改内容
- * - SQL 行注释（-- 到行尾）：不修改内容（注释中可能有中文说明）
- * - 其他位置（结构位置）：全角兼容字符 → ASCII
- *
- * @param sql 原始 SQL 文本
- * @returns 规范化后的 SQL 文本
- */
-export function normalizeSqlStructure(sql: string): string {
-  if (!sql || typeof sql !== 'string') return sql;
-
-  // 快速检查：是否包含任何需要替换的全角字符
-  // 如果没有，直接返回原字符串，避免不必要的字符串拼接开销
-  const needsNormalization = Object.keys(FULLWIDTH_TO_ASCII).some(ch => sql.includes(ch));
-  if (!needsNormalization) return sql;
-
-  const result: string[] = [];
-  for (let index = 0; index < sql.length;) {
-    const protectedEnd = readSqlProtectedEnd(sql, index);
-    if (protectedEnd > index) {
-      result.push(sql.slice(index, protectedEnd));
-      index = protectedEnd;
-    } else {
-      result.push(FULLWIDTH_TO_ASCII[sql[index]] ?? sql[index]);
-      index += 1;
-    }
-  }
-
-  const normalized = result.join('');
-
-  if (normalized !== sql) {
-    logDebug_ACU('[SqlNormalizer] SQL 结构字符已规范化');
-  }
-
-  return normalized;
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 受约束字段值规范化
-// ═══════════════════════════════════════════════════════════════
-
-/**
- * Unicode NFKC 兼容归一化
- * 将全角字母数字转换为半角，统一兼容形式
- *
- * 优先使用 String.prototype.normalize('NFKC')，
- * 如果运行时不支持（极端情况），fallback 到手动全角数字/字母映射
- */
-function nfkcNormalize(str: string): string {
-  if (typeof str.normalize === 'function') {
-    return str.normalize('NFKC');
-  }
-  // Fallback：手动转换全角数字和基本全角拉丁字母
-  return manualFullwidthToAscii(str);
-}
-
-/**
- * 手动全角→半角转换（fallback）
- * 覆盖全角数字 ０-９ 和全角大写/小写拉丁字母 Ａ-Ｚ ａ-ｚ
- */
-function manualFullwidthToAscii(str: string): string {
-  let result = '';
-  for (const ch of str) {
-    const code = ch.codePointAt(0)!;
-    // 全角数字 U+FF10-U+FF19 → 半角 0-9
-    if (code >= 0xFF10 && code <= 0xFF19) {
-      result += String.fromCodePoint(code - 0xFF10 + 0x30);
-    }
-    // 全角大写字母 U+FF21-U+FF3A → 半角 A-Z
-    else if (code >= 0xFF21 && code <= 0xFF3A) {
-      result += String.fromCodePoint(code - 0xFF21 + 0x41);
-    }
-    // 全角小写字母 U+FF41-U+FF5A → 半角 a-z
-    else if (code >= 0xFF41 && code <= 0xFF5A) {
-      result += String.fromCodePoint(code - 0xFF41 + 0x61);
-    }
-    // 全角空格 U+3000 → 半角空格
-    else if (code === 0x3000) {
-      result += ' ';
-    } else {
-      result += ch;
-    }
-  }
-  return result;
-}
-
-/**
- * 受约束字段规范化器类型
- * 每个规范化器接收原始值，返回规范化后的值
- */
-type ValueNormalizer = (value: string) => string;
-
-/**
- * 字段级规范化器注册表
- * key = 列名（小写，匹配时不区分大小写）
- * value = 规范化函数
- *
- * 扩展方式：在此注册表中添加新的列名和对应的规范化函数
- */
-const FIELD_NORMALIZERS: Record<string, ValueNormalizer> = {
-  /**
-   * code_index 规范化
-   * 目标模式：AM[0-9][0-9][0-9][0-9]（如 AM0001, AM0002...）
-   *
-   * 处理内容：
-   * 1. trim() — 去除首尾空白
-   * 2. NFKC 归一化 — 全角字母数字 → 半角
-   * 3. 转大写 — am0001 → AM0001
-   *
-   * 不做的事：
-   * - 不补零（AM1 不会变成 AM0001，语义不确定）
-   * - 不截断（AM00001 不会变成 AM0001，会保留失败）
-   * - 不改前缀（AX0001 不会变成 AM0001，语义不同）
-   */
-  code_index: (value: string): string => {
-    return nfkcNormalize(value.trim()).toUpperCase();
-  },
-};
-
-/**
- * 对受约束字段的值做规范化
- *
- * 仅对白名单中的列名生效，其他列直接返回原值。
- * 规范化后仍不满足约束的值不会被强制篡改，保留由 SQLite CHECK 约束来拒绝。
- *
- * @param columnName 列名（不区分大小写）
- * @param value 原始值
- * @returns 规范化后的值（如果该列在白名单中），或原值（如果不在白名单中）
- */
-export function normalizeConstrainedValue(columnName: string, value: string | null | undefined): string | null {
-  if (value === null || value === undefined) return value ?? null;
-  if (!columnName) return value;
-
-  const normalizer = FIELD_NORMALIZERS[columnName.toLowerCase()];
-  if (!normalizer) return value;
-
-  const normalized = normalizer(value);
-  if (normalized !== value) {
-    logDebug_ACU(`[SqlNormalizer] 字段 ${columnName} 值已规范化: "${value}" → "${normalized}"`);
-  }
-  return normalized;
-}
-
-/**
- * 获取所有已注册的规范化列名（小写）
- * 用于外部判断哪些列需要做值规范化
- */
-export function getNormalizedColumnNames(): string[] {
-  return Object.keys(FIELD_NORMALIZERS);
-}
-
-/**
- * 规范化 SQL 语句中 INSERT/UPDATE 语句里受约束字段的值
- *
- * 这是一个更高层的函数，用于运行时 SQL 写入链路。
- * 它会解析 SQL 语句中的列名列表和对应的值，对白名单字段做值规范化。
- *
- * 注意：此函数在 normalizeSqlStructure 之后调用，
- * 此时 SQL 已经是 ASCII 兼容的，可以安全地用正则提取列名和值。
- *
- * @param sql 单条 SQL 语句
- * @returns 值已规范化的 SQL 语句（如果发生了修改），或原语句
- */
-export function normalizeStatementValues(sql: string): string {
-  if (!sql || typeof sql !== 'string') return sql;
-
-  const normalizedCols = getNormalizedColumnNames();
-  if (normalizedCols.length === 0) return sql;
-
-  // 尝试匹配 INSERT INTO table (col1, col2, ...) VALUES (val1, val2, ...);
-  let result = tryNormalizeInsertValues(sql, normalizedCols);
-
-  // 尝试匹配 UPDATE table SET col1 = val1, col2 = val2 WHERE ...
-  if (result === sql) {
-    result = tryNormalizeUpdateValues(sql, normalizedCols);
-  }
-
-  return result;
-}
-
-/**
- * 规范化 INSERT 语句中受约束字段的值
- *
- * 匹配格式：INSERT INTO table (col1, col2, ...) VALUES (val1, val2, ...)
- * 对白名单列对应的值做规范化
- */
-function tryNormalizeInsertValues(sql: string, normalizedCols: string[]): string {
-  const insertMatch = INSERT_VALUES_PATTERN.exec(sql);
-  if (!insertMatch) return sql;
-  const [, prefix, columnsStr, valuesKeyword, valuesStr, suffix] = insertMatch;
-
-  // 解析列名
-  const columns = splitValueList(columnsStr)?.map(column => column.trim()) ?? [];
-  if (columns.length === 0) return sql;
-
-  // 解析值列表（需要处理字符串内的逗号）
-  const values = splitValueList(valuesStr);
-  if (!values || values.length !== columns.length) return sql;
-
-  // 检查是否有任何列需要规范化
-  let hasChange = false;
-  const normalizedValues: string[] = [];
-
-  for (let i = 0; i < columns.length; i++) {
-    const colName = decodeSqlIdentifier_ACU(columns[i]);
-    const rawValue = values[i].trim();
-
-    if (normalizedCols.includes(colName.toLowerCase()) && isQuotedString(rawValue)) {
-      // 提取引号内的值
-      const innerValue = rawValue.slice(1, -1).replace(/''/g, "'");
-      const normalizedInner = normalizeConstrainedValue(colName, innerValue);
-      if (normalizedInner !== innerValue) {
-        hasChange = true;
-        normalizedValues.push(`'${normalizedInner.replace(/'/g, "''")}'`);
-      } else {
-        normalizedValues.push(rawValue);
-      }
-    } else {
-      normalizedValues.push(rawValue);
-    }
-  }
-
-  if (!hasChange) return sql;
-
-  return `${prefix}(${columns.join(', ')})${valuesKeyword}(${normalizedValues.join(', ')})${suffix}`;
-}
-
-/**
- * 规范化 UPDATE 语句中受约束字段的值
- *
- * 匹配格式：UPDATE table SET col1 = val1, col2 = val2 WHERE ...
- * 对白名单列对应的值做规范化
- */
-function tryNormalizeUpdateValues(sql: string, normalizedCols: string[]): string {
-  const updateMatch = UPDATE_SET_PATTERN.exec(sql);
-  if (!updateMatch) return sql;
-  const prefix = updateMatch[0];
-  const body = sql.slice(prefix.length);
-  const splitAt = findSqlTailStart(body);
-  const suffix = body.slice(splitAt);
-  const assignments = splitValueList(body.slice(0, splitAt));
-  if (!assignments) return sql;
-  let hasChange = false;
-  const normalizedAssignments: string[] = [];
-
-  for (const assignment of assignments) {
-    // 匹配 col = value
-    const assignMatch = SQL_ASSIGNMENT_PATTERN.exec(assignment);
-    if (!assignMatch) {
-      normalizedAssignments.push(assignment);
-      continue;
-    }
-
-    const colName = decodeSqlIdentifier_ACU(assignMatch[1].trim());
-    const rawValue = assignMatch[2].trim();
-
-    if (normalizedCols.includes(colName.toLowerCase()) && isQuotedString(rawValue)) {
-      const innerValue = rawValue.slice(1, -1).replace(/''/g, "'");
-      const normalizedInner = normalizeConstrainedValue(colName, innerValue);
-      if (normalizedInner !== innerValue) {
-        hasChange = true;
-        normalizedAssignments.push(`${assignMatch[1]}= '${normalizedInner.replace(/'/g, "''")}'`);
-      } else {
-        normalizedAssignments.push(assignment);
-      }
-    } else {
-      normalizedAssignments.push(assignment);
-    }
-  }
-
-  if (!hasChange) return sql;
-
-  return `${prefix}${normalizedAssignments.join(', ')}${suffix}`;
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 内部工具函数
-// ═══════════════════════════════════════════════════════════════
-
-const SQL_IDENTIFIER = '(?:[\\w]+|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[[^\\]]+\\])';
-const INSERT_VALUES_PATTERN = new RegExp(
-  '^(INSERT\\s+INTO\\s+' + SQL_IDENTIFIER + '\\s*)\\((.+?)\\)(\\s*VALUES\\s*)\\((.+)\\)(\\s*;?\\s*)$', 'is',
-);
-const UPDATE_SET_PATTERN = new RegExp('^UPDATE\\s+' + SQL_IDENTIFIER + '\\s+SET\\s+', 'i');
-const SQL_ASSIGNMENT_PATTERN = new RegExp('^(\\s*' + SQL_IDENTIFIER + '\\s*)=\\s*(.+)$', 's');
 
 function readSqlProtectedEnd(sql: string, index: number): number {
   const char = sql[index];
@@ -360,6 +33,65 @@ function readSqlProtectedEnd(sql: string, index: number): number {
     else return end + 1;
   }
   return sql.length;
+}
+
+/** Converts full-width structural punctuation only outside quotes and comments. */
+export function normalizeSqlStructure(sql: string): string {
+  if (!sql || typeof sql !== 'string') return sql;
+  const needsNormalization = Object.keys(FULLWIDTH_TO_ASCII).some(char => sql.includes(char));
+  if (!needsNormalization) return sql;
+  const result: string[] = [];
+  for (let index = 0; index < sql.length;) {
+    const protectedEnd = readSqlProtectedEnd(sql, index);
+    if (protectedEnd > index) {
+      result.push(sql.slice(index, protectedEnd));
+      index = protectedEnd;
+    } else {
+      result.push(FULLWIDTH_TO_ASCII[sql[index]] ?? sql[index]);
+      index += 1;
+    }
+  }
+  return result.join('');
+}
+
+// ── Constrained values ────────────────────────────────────────────
+
+type ValueNormalizer = (value: string) => string;
+
+const FIELD_NORMALIZERS: Record<string, ValueNormalizer> = {
+  code_index: (value: string): string => value.trim().normalize('NFKC').toUpperCase(),
+};
+
+export function normalizeConstrainedValue(columnName: string, value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (!columnName) return String(value);
+  const normalizer = FIELD_NORMALIZERS[String(columnName).toLowerCase()];
+  if (!normalizer) return String(value);
+  return normalizer(String(value));
+}
+
+export function getNormalizedColumnNames(): string[] {
+  return Object.keys(FIELD_NORMALIZERS);
+}
+
+const SQL_IDENTIFIER = '(?:[\\w]+|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[[^\\]]+\\])';
+const INSERT_VALUES_PATTERN = new RegExp(
+  '^(INSERT(?:\\s+OR\\s+(?:ROLLBACK|ABORT|FAIL|IGNORE|REPLACE))?\\s+INTO\\s+' + SQL_IDENTIFIER + '\\s*)\\((.+?)\\)(\\s*VALUES\\s*)\\((.+)\\)(\\s*;?\\s*)$', 'is',
+);
+const UPDATE_SET_PATTERN = new RegExp('^UPDATE\\s+' + SQL_IDENTIFIER + '\\s+SET\\s+', 'i');
+const SQL_ASSIGNMENT_PATTERN = new RegExp('^(\\s*' + SQL_IDENTIFIER + '\\s*)=\\s*(.+)$', 's');
+
+function decodeSqlIdentifierValue(value: unknown): string {
+  const text = String(value ?? '').trim();
+  if (text.length >= 2 && ((text[0] === '"' && text[text.length - 1] === '"') || (text[0] === '`' && text[text.length - 1] === '`'))) {
+    return text.slice(1, -1).split(text[0] + text[0]).join(text[0]);
+  }
+  if (text.length >= 2 && text[0] === '[' && text[text.length - 1] === ']') return text.slice(1, -1).split(']]').join(']');
+  return text;
+}
+
+function isQuotedString(value: string): boolean {
+  return /^'(?:[^']|'')*'$/.test(value);
 }
 
 function* scanTopLevelSql(sql: string): Generator<number, boolean> {
@@ -407,6 +139,805 @@ function splitValueList(sql: string): string[] | null {
   return position.value && values.every(Boolean) ? values : null;
 }
 
-function isQuotedString(value: string): boolean {
-  return /^'(?:[^']|'')*'$/.test(value);
+function splitInsertTuples(valuesStr: string): string[] | null {
+  const tuples: string[] = [];
+  let index = 0;
+  while (index < valuesStr.length) {
+    const start = index;
+    let end = -1;
+    let depth = 0;
+    while (index < valuesStr.length) {
+      const protectedEnd = readSqlProtectedEnd(valuesStr, index);
+      if (protectedEnd > index) {
+        index = protectedEnd;
+        continue;
+      }
+      const char = valuesStr[index];
+      if (char === '(') depth += 1;
+      else if (char === ')') {
+        if (depth === 0) {
+          end = index;
+          index += 1;
+          break;
+        }
+        depth -= 1;
+      }
+      index += 1;
+    }
+    if (end < 0) {
+      if (depth !== 0) return null;
+      tuples.push(valuesStr.slice(start));
+      break;
+    }
+    tuples.push(valuesStr.slice(start, end));
+    while (index < valuesStr.length && /\s/.test(valuesStr[index])) index += 1;
+    if (index >= valuesStr.length) break;
+    if (valuesStr[index] !== ',') return null;
+    index += 1;
+    while (index < valuesStr.length && /\s/.test(valuesStr[index])) index += 1;
+    if (valuesStr[index] !== '(') return null;
+    index += 1;
+  }
+  return tuples.length > 0 ? tuples : null;
+}
+
+function normalizeInsertValues(sql: string, normalizedCols: string[]): string {
+  const match = INSERT_VALUES_PATTERN.exec(sql);
+  if (!match) return sql;
+  const [, prefix, columnsStr, valuesKeyword, valuesStr, suffix] = match;
+  const columns = splitValueList(columnsStr)?.map(column => column.trim()) ?? [];
+  if (columns.length === 0) return sql;
+  const tuples = splitInsertTuples(valuesStr);
+  if (!tuples) return sql;
+  let hasChange = false;
+  const normalizedTuples: string[] = [];
+  for (const tuple of tuples) {
+    const values = splitValueList(tuple);
+    if (!values || values.length !== columns.length) return sql;
+    const normalizedValues: string[] = [];
+    for (let index = 0; index < columns.length; index += 1) {
+      const columnName = decodeSqlIdentifierValue(columns[index]);
+      const rawValue = values[index].trim();
+      if (normalizedCols.includes(columnName.toLowerCase()) && isQuotedString(rawValue)) {
+        const inner = rawValue.slice(1, -1).replace(/''/g, "'");
+        const normalizedInner = normalizeConstrainedValue(columnName, inner);
+        if (normalizedInner !== inner && normalizedInner !== null) {
+          hasChange = true;
+          normalizedValues.push(`'${normalizedInner.replace(/'/g, "''")}'`);
+        } else {
+          normalizedValues.push(rawValue);
+        }
+      } else {
+        normalizedValues.push(rawValue);
+      }
+    }
+    normalizedTuples.push(`(${normalizedValues.join(', ')})`);
+  }
+  if (!hasChange) return sql;
+  return `${prefix}(${columns.join(', ')})${valuesKeyword}${normalizedTuples.join(', ')}${suffix}`;
+}
+
+function normalizeUpdateValues(sql: string, normalizedCols: string[]): string {
+  const updateMatch = UPDATE_SET_PATTERN.exec(sql);
+  if (!updateMatch) return sql;
+  const prefix = updateMatch[0];
+  const body = sql.slice(prefix.length);
+  const splitAt = findSqlTailStart(body);
+  const suffix = body.slice(splitAt);
+  const assignments = splitValueList(body.slice(0, splitAt));
+  if (!assignments) return sql;
+  let hasChange = false;
+  const normalizedAssignments: string[] = [];
+  for (const assignment of assignments) {
+    const assignMatch = SQL_ASSIGNMENT_PATTERN.exec(assignment);
+    if (!assignMatch) {
+      normalizedAssignments.push(assignment);
+      continue;
+    }
+    const columnName = decodeSqlIdentifierValue(assignMatch[1].trim());
+    const rawValue = assignMatch[2].trim();
+    if (normalizedCols.includes(columnName.toLowerCase()) && isQuotedString(rawValue)) {
+      const inner = rawValue.slice(1, -1).replace(/''/g, "'");
+      const normalizedInner = normalizeConstrainedValue(columnName, inner);
+      if (normalizedInner !== inner && normalizedInner !== null) {
+        hasChange = true;
+        normalizedAssignments.push(`${assignMatch[1]}= '${normalizedInner.replace(/'/g, "''")}'`);
+      } else {
+        normalizedAssignments.push(assignment);
+      }
+    } else {
+      normalizedAssignments.push(assignment);
+    }
+  }
+  if (!hasChange) return sql;
+  return `${prefix}${normalizedAssignments.join(', ')}${suffix}`;
+}
+
+/** Normalizes whitelisted constrained column values inside INSERT/UPDATE statements. */
+export function normalizeStatementValues(sql: string): string {
+  if (!sql || typeof sql !== 'string') return sql;
+  const normalizedCols = getNormalizedColumnNames();
+  if (normalizedCols.length === 0) return sql;
+  const inserted = normalizeInsertValues(sql, normalizedCols);
+  if (inserted !== sql) return inserted;
+  return normalizeUpdateValues(sql, normalizedCols);
+}
+
+// ── Tokenizer ─────────────────────────────────────────────────────
+
+type SqlTokenQuote = '"' | '`' | '[' | null;
+
+interface SqlToken {
+  start: number;
+  end: number;
+  /** Decoded identifier text (quotes removed). */
+  value: string;
+  raw: string;
+  quote: SqlTokenQuote;
+  depth: number;
+  commaBefore: boolean;
+}
+
+const SQL_KEYWORDS = new Set([
+  'abort', 'action', 'add', 'after', 'all', 'alter', 'analyze', 'and', 'as', 'asc', 'attach',
+  'autoincrement', 'before', 'begin', 'between', 'by', 'cascade', 'case', 'cast', 'check',
+  'collate', 'column', 'commit', 'conflict', 'constraint', 'create', 'cross', 'current_date',
+  'current', 'current_time', 'current_timestamp', 'database', 'default', 'deferrable', 'deferred', 'delete',
+  'desc', 'detach', 'distinct', 'do', 'drop', 'each', 'else', 'end', 'escape', 'except', 'exclude',
+  'exclusive', 'exists', 'explain', 'fail', 'false', 'filter', 'first', 'following', 'for', 'foreign',
+  'from', 'full', 'generated', 'glob', 'group', 'groups', 'having', 'if', 'ignore', 'immediate', 'in',
+  'index', 'indexed', 'initially', 'inner', 'insert', 'instead', 'intersect', 'into', 'is',
+  'isnull', 'join', 'key', 'last', 'left', 'like', 'limit', 'match', 'materialized', 'natural', 'no', 'not',
+  'nothing', 'notnull', 'null', 'nulls', 'of', 'offset', 'on', 'or', 'order', 'others', 'outer',
+  'over', 'partition', 'plan', 'pragma', 'preceding', 'primary', 'query', 'raise', 'range',
+  'recursive', 'references', 'regexp', 'reindex', 'release', 'rename', 'replace', 'restrict',
+  'returning', 'right', 'rollback', 'row', 'rowid', 'rows', 'savepoint', 'select', 'set', 'table', 'temp',
+  'temporary', 'then', 'ties', 'to', 'transaction', 'trigger', 'true', 'unbounded', 'union', 'unique',
+  'update', 'using', 'vacuum', 'values', 'view', 'virtual', 'when', 'where', 'window', 'with',
+  'without',
+]);
+
+function canonicalizeIdentifier(value: unknown): string {
+  return String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
+}
+
+function isSqlWordStart(char: string): boolean {
+  return /^[A-Za-z_\u0080-\uFFFF]$/.test(char);
+}
+
+function isSqlWordPart(char: string): boolean {
+  return /^[A-Za-z0-9_$\u0080-\uFFFF]$/.test(char);
+}
+
+function tokenizeSql(statement: string): SqlToken[] {
+  const result: SqlToken[] = [];
+  const commaDepths = new Set<number>();
+  let index = 0;
+  let depth = 0;
+  while (index < statement.length) {
+    const char = statement[index];
+    const next = statement[index + 1];
+    if (char === '-' && next === '-') {
+      index += 2;
+      while (index < statement.length && statement[index] !== '\n' && statement[index] !== '\r') index += 1;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      const end = statement.indexOf('*/', index + 2);
+      if (end < 0) throw new Error('SQL 块注释未闭合');
+      index = end + 2;
+      continue;
+    }
+    if (char === "'") {
+      const start = index;
+      index += 1;
+      let closed = false;
+      while (index < statement.length) {
+        if (statement[index] !== "'") {
+          index += 1;
+        } else if (statement[index + 1] === "'") {
+          index += 2;
+        } else {
+          index += 1;
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) throw new Error('SQL 字符串字面量未闭合');
+      if (index <= start) index = start + 1;
+      continue;
+    }
+    if (char === ',') {
+      commaDepths.add(depth);
+      index += 1;
+      continue;
+    }
+    if (char === '(') {
+      commaDepths.delete(depth);
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === ')') {
+      depth = Math.max(0, depth - 1);
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === '`' || char === '[') {
+      const opener = char as '"' | '`' | '[';
+      const close = opener === '[' ? ']' : opener;
+      const start = index;
+      let value = '';
+      index += 1;
+      let closed = false;
+      while (index < statement.length) {
+        if (statement[index] !== close) {
+          value += statement[index];
+          index += 1;
+        } else if (opener !== '[' && statement[index + 1] === close) {
+          value += close;
+          index += 2;
+        } else {
+          index += 1;
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) throw new Error('SQL 标识符引号未闭合');
+      result.push({
+        start,
+        end: index,
+        value,
+        raw: statement.slice(start, index),
+        quote: opener,
+        depth,
+        commaBefore: commaDepths.delete(depth),
+      });
+      continue;
+    }
+    if (isSqlWordStart(char)) {
+      const start = index;
+      index += 1;
+      while (index < statement.length && isSqlWordPart(statement[index])) index += 1;
+      const value = statement.slice(start, index);
+      result.push({
+        start,
+        end: index,
+        value,
+        raw: value,
+        quote: null,
+        depth,
+        commaBefore: commaDepths.delete(depth),
+      });
+      continue;
+    }
+    index += 1;
+  }
+  return result;
+}
+
+function isKeyword(token: SqlToken | undefined, keyword: string): boolean {
+  return !!token && token.quote === null && token.value.toUpperCase() === keyword;
+}
+
+function isKeywordToken(token: SqlToken | undefined): boolean {
+  return !!token && token.quote === null && SQL_KEYWORDS.has(token.value.toLowerCase());
+}
+
+function isDotBetween(statement: string, left: SqlToken, right: SqlToken): boolean {
+  return /^\s*\.\s*$/.test(statement.slice(left.end, right.start));
+}
+
+function formatIdentifierForToken(value: string, quote: SqlTokenQuote): string {
+  if (quote === '"') return `"${value.replace(/"/g, '""')}"`;
+  if (quote === '`') return `\`${value.replace(/`/g, '``')}\``;
+  if (quote === '[') return `[${value.replace(/]/g, ']]')}]`;
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(value) && !SQL_KEYWORDS.has(value.toLowerCase())) return value;
+  return quoteSqlIdent(value);
+}
+
+// ── Alias registries ──────────────────────────────────────────────
+
+interface TableAliasRegistry {
+  byAlias: Map<string, string>;
+  conflicts: Set<string>;
+  byTableName: Map<string, SheetSqlMapping>;
+}
+
+function buildTableAliasRegistry(mappings: readonly SheetSqlMapping[]): TableAliasRegistry {
+  const byAlias = new Map<string, string>();
+  const conflicts = new Set<string>();
+  const byTableName = new Map<string, SheetSqlMapping>();
+  const record = (aliasRaw: unknown, tableName: string): void => {
+    const key = canonicalizeIdentifier(aliasRaw);
+    if (!key) return;
+    if (conflicts.has(key)) return;
+    const existing = byAlias.get(key);
+    if (existing && existing.toLowerCase() !== tableName.toLowerCase()) {
+      byAlias.delete(key);
+      conflicts.add(key);
+      return;
+    }
+    byAlias.set(key, tableName);
+  };
+  for (const mapping of mappings) {
+    const tableName = String(mapping?.tableName ?? '');
+    if (!tableName) continue;
+    byTableName.set(tableName.toLowerCase(), mapping);
+    record(tableName, tableName);
+  }
+  for (const mapping of mappings) {
+    const tableName = String(mapping?.tableName ?? '');
+    if (!tableName) continue;
+    for (const alias of mapping.tableAliases || []) record(alias, tableName);
+    record(mapping.name, tableName);
+    record(mapping.uid, tableName);
+    record(mapping.sheetKey, tableName);
+  }
+  return { byAlias, conflicts, byTableName };
+}
+
+interface ColumnAliasRegistry {
+  aliasToSql: Map<string, string>;
+  conflicts: Set<string>;
+}
+
+function buildColumnAliasRegistry(mapping: SheetSqlMapping): ColumnAliasRegistry {
+  const aliasToSql = new Map<string, string>();
+  const conflicts = new Set<string>();
+  const record = (aliasRaw: unknown, sqlName: string): void => {
+    const key = canonicalizeIdentifier(aliasRaw);
+    if (!key) return;
+    if (conflicts.has(key)) return;
+    const existing = aliasToSql.get(key);
+    if (existing && existing.toLowerCase() !== sqlName.toLowerCase()) {
+      aliasToSql.delete(key);
+      conflicts.add(key);
+      return;
+    }
+    aliasToSql.set(key, sqlName);
+  };
+  const columns = Array.isArray(mapping.columns) ? mapping.columns : [];
+  for (const column of columns) record(column.sqlName, column.sqlName);
+  for (const column of columns) {
+    if (column.isRowId || column.sqlName.toLowerCase() === 'row_id') {
+      record('row_id', column.sqlName);
+      record('行号', column.sqlName);
+    }
+    if (column.displayName) record(column.displayName, column.sqlName);
+    const header = mapping.headers?.[column.sourceIndex];
+    if (typeof header === 'string') record(header, column.sqlName);
+  }
+  const physicalNames = new Map(columns.map(column => [column.sqlName.toLowerCase(), column.sqlName]));
+  for (const [sqlName, aliases] of Object.entries(mapping.columnAliases || {})) {
+    const target = physicalNames.get(String(sqlName).toLowerCase());
+    if (!target || !Array.isArray(aliases)) continue;
+    for (const alias of aliases) record(alias, target);
+  }
+  return { aliasToSql, conflicts };
+}
+
+// ── CTE detection ─────────────────────────────────────────────────
+
+function collectCteNames(tokens: readonly SqlToken[], startIndex = 0): { names: Set<string>; declarationIndices: Set<number> } {
+  const names = new Set<string>();
+  const declarationIndices = new Set<number>();
+  for (let index = startIndex; index < tokens.length; index += 1) {
+    if (!isKeyword(tokens[index], 'WITH')) continue;
+    const depth = tokens[index].depth;
+    let cursor = index + 1;
+    if (isKeyword(tokens[cursor], 'RECURSIVE')) {
+      declarationIndices.add(cursor);
+      cursor += 1;
+    }
+    while (cursor < tokens.length) {
+      const name = tokens[cursor];
+      if (!name || name.depth !== depth) break;
+      if (isKeywordToken(name)) break;
+      names.add(canonicalizeIdentifier(name.value));
+      declarationIndices.add(cursor);
+      cursor += 1;
+      if (tokens[cursor] && tokens[cursor].depth === depth + 1) {
+        const listDepth = tokens[cursor].depth;
+        while (tokens[cursor] && tokens[cursor].depth >= listDepth) {
+          if (tokens[cursor].depth === listDepth) declarationIndices.add(cursor);
+          cursor += 1;
+        }
+      }
+      if (!isKeyword(tokens[cursor], 'AS')) break;
+      declarationIndices.add(cursor);
+      cursor += 1;
+      if (isKeyword(tokens[cursor], 'NOT') && isKeyword(tokens[cursor + 1], 'MATERIALIZED')) {
+        declarationIndices.add(cursor);
+        declarationIndices.add(cursor + 1);
+        cursor += 2;
+      } else if (isKeyword(tokens[cursor], 'MATERIALIZED')) {
+        declarationIndices.add(cursor);
+        cursor += 1;
+      }
+      if (!tokens[cursor] || tokens[cursor].depth !== depth + 1) break;
+      const bodyDepth = tokens[cursor].depth;
+      while (tokens[cursor] && tokens[cursor].depth >= bodyDepth) cursor += 1;
+      if (tokens[cursor] && tokens[cursor].depth === depth && tokens[cursor].commaBefore) {
+        cursor += 1;
+        continue;
+      }
+      break;
+    }
+  }
+  return { names, declarationIndices };
+}
+
+// ── Mapped identifier resolution ──────────────────────────────────
+
+export function resolveMappedSqlIdentifiers(statement: string, mappings: readonly SheetSqlMapping[]): string {
+  if (!mappings || mappings.length === 0) return statement;
+  const tokens = tokenizeSql(statement);
+  if (tokens.length === 0) return statement;
+
+  const tableRegistry = buildTableAliasRegistry(mappings);
+  const columnRegistries = new Map<string, ColumnAliasRegistry>();
+  const getColumnRegistry = (mapping: SheetSqlMapping): ColumnAliasRegistry => {
+    const key = String(mapping.tableName ?? '').toLowerCase();
+    let registry = columnRegistries.get(key);
+    if (!registry) {
+      registry = buildColumnAliasRegistry(mapping);
+      columnRegistries.set(key, registry);
+    }
+    return registry;
+  };
+
+  const replacements = new Map<number, { end: number; value: string }>();
+  const schedule = (token: SqlToken, target: string): void => {
+    if (!target || token.value === target) return;
+    replacements.set(token.start, { end: token.end, value: formatIdentifierForToken(target, token.quote) });
+  };
+
+  const { names: cteNames, declarationIndices: cteDeclarationIndices } = collectCteNames(tokens);
+  const excluded = new Set<number>(cteDeclarationIndices);
+  const referencedMappings: SheetSqlMapping[] = [];
+  const declaredAliasMapping = new Map<string, SheetSqlMapping>();
+  const qualifierMapping = new Map<string, SheetSqlMapping>();
+
+  const addReferencedMapping = (mapping: SheetSqlMapping | undefined): void => {
+    if (mapping && !referencedMappings.includes(mapping)) referencedMappings.push(mapping);
+  };
+
+  interface TableRefInfo {
+    targetToken: SqlToken;
+    mapping: SheetSqlMapping | undefined;
+    nextIndex: number;
+  }
+
+  const resolveTableReference = (keywordTokenIndex: number, startIndex: number): TableRefInfo | null => {
+    const keywordDepth = tokens[keywordTokenIndex].depth;
+    const first = tokens[startIndex];
+    if (!first || first.depth !== keywordDepth) return null;
+    if (isKeywordToken(first)) return null;
+    const chain: number[] = [startIndex];
+    let cursor = startIndex;
+    while (tokens[cursor + 1] && tokens[cursor + 1].depth === keywordDepth && isDotBetween(statement, tokens[cursor], tokens[cursor + 1])) {
+      cursor += 1;
+      chain.push(cursor);
+    }
+    const targetToken = tokens[cursor];
+    const key = canonicalizeIdentifier(targetToken.value);
+    if (cteNames.has(key) || isKeywordToken(targetToken) && targetToken.quote === null) {
+      chain.forEach(index => excluded.add(index));
+      return { targetToken, mapping: undefined, nextIndex: cursor + 1 };
+    }
+    chain.forEach(index => excluded.add(index));
+    if (tableRegistry.conflicts.has(key)) {
+      throw new Error(`SQL 表名「${targetToken.raw}」存在歧义，无法安全解析。`);
+    }
+    const physical = tableRegistry.byAlias.get(key);
+    let mapping: SheetSqlMapping | undefined;
+    if (physical) {
+      schedule(targetToken, physical);
+      mapping = tableRegistry.byTableName.get(physical.toLowerCase());
+      addReferencedMapping(mapping);
+    }
+    let nextIndex = cursor + 1;
+    const next = tokens[nextIndex];
+    if (next && next.depth === keywordDepth) {
+      if (isKeyword(next, 'AS')) {
+        const alias = tokens[nextIndex + 1];
+        if (alias && alias.depth === keywordDepth && (alias.quote !== null || !isKeywordToken(alias))) {
+          excluded.add(nextIndex);
+          excluded.add(nextIndex + 1);
+          if (mapping) {
+            declaredAliasMapping.set(canonicalizeIdentifier(alias.value), mapping);
+            qualifierMapping.set(canonicalizeIdentifier(alias.value), mapping);
+          }
+          nextIndex += 2;
+        }
+      } else if (!next.commaBefore && (next.quote !== null || !isKeywordToken(next))) {
+        excluded.add(nextIndex);
+        if (mapping) {
+          declaredAliasMapping.set(canonicalizeIdentifier(next.value), mapping);
+          qualifierMapping.set(canonicalizeIdentifier(next.value), mapping);
+        }
+        nextIndex += 1;
+      }
+    }
+    return { targetToken, mapping, nextIndex };
+  };
+
+  const resolveColumnForMappings = (token: SqlToken, candidateMappings: readonly SheetSqlMapping[]): string | null => {
+    if (token.quote === null && isKeywordToken(token)) return null;
+    const key = canonicalizeIdentifier(token.value);
+    if (!key) return null;
+    const targets = new Set<string>();
+    for (const mapping of candidateMappings) {
+      const registry = getColumnRegistry(mapping);
+      if (registry.conflicts.has(key)) {
+        throw new Error(`SQL 列名「${token.raw}」存在歧义，无法安全解析。`);
+      }
+      const target = registry.aliasToSql.get(key);
+      if (target) targets.add(target);
+    }
+    if (targets.size === 0) return null;
+    if (targets.size > 1) {
+      throw new Error(`SQL 列名「${token.raw}」在多个表中存在歧义，无法安全解析。`);
+    }
+    return [...targets][0];
+  };
+
+  const insertColumnListIndices: number[] = [];
+  // Maps an INSERT column-list token to its target table mapping.
+  const insertColumnListTarget = new Map<number, SheetSqlMapping>();
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (isKeyword(token, 'FROM') || isKeyword(token, 'JOIN')) {
+      resolveTableReference(index, index + 1);
+    } else if (isKeyword(token, 'INTO')) {
+      const ref = resolveTableReference(index, index + 1);
+      if (ref && ref.mapping) {
+        const next = tokens[ref.nextIndex];
+        const previous = tokens[ref.nextIndex - 1];
+        if (next && previous && next.depth === token.depth + 1 && /^\s*\(\s*$/.test(statement.slice(previous.end, next.start))) {
+          const columnDepth = next.depth;
+          let cursor = ref.nextIndex;
+          while (cursor < tokens.length && tokens[cursor].depth >= columnDepth) {
+            if (tokens[cursor].depth === columnDepth) {
+              insertColumnListIndices.push(cursor);
+              insertColumnListTarget.set(cursor, ref.mapping);
+              excluded.add(cursor);
+            }
+            cursor += 1;
+          }
+        }
+      }
+    } else if (isKeyword(token, 'UPDATE')) {
+      let start = index + 1;
+      if (isKeyword(tokens[start], 'OR')) start += 2;
+      resolveTableReference(index, start);
+    } else if (isKeyword(token, 'TABLE')) {
+      // `DROP/ALTER/CREATE TABLE` are rejected elsewhere; no rebind.
+    }
+  }
+
+  for (const index of insertColumnListIndices) {
+    const token = tokens[index];
+    const mapping = insertColumnListTarget.get(index);
+    if (!mapping) continue;
+    const target = resolveColumnForMappings(token, [mapping]);
+    if (target) schedule(token, target);
+  }
+
+  // INSERT ... VALUES payload contains literals/functions only; leave identifiers untouched.
+  let valuesKeywordEnd = -1;
+  let valuesStopStart = Number.POSITIVE_INFINITY;
+  let hasValuesRange = false;
+  const firstToken = tokens[0];
+  let actionIndex = 0;
+  if (isKeyword(firstToken, 'WITH')) {
+    actionIndex = tokens.findIndex((token, index) => index > 0 && token.depth === 0
+      && (isKeyword(token, 'INSERT') || isKeyword(token, 'REPLACE') || isKeyword(token, 'UPDATE')
+        || isKeyword(token, 'DELETE') || isKeyword(token, 'SELECT')));
+  }
+  const actionToken = tokens[actionIndex];
+  if (isKeyword(actionToken, 'INSERT') || isKeyword(actionToken, 'REPLACE')) {
+    const actionDepth = actionToken.depth;
+    const valuesIndex = tokens.findIndex((token, index) => index > actionIndex && token.depth === actionDepth && isKeyword(token, 'VALUES'));
+    if (valuesIndex >= 0) {
+      hasValuesRange = true;
+      valuesKeywordEnd = tokens[valuesIndex].end;
+      const stopIndex = tokens.findIndex((token, index) => index > valuesIndex && token.depth === actionDepth
+        && (isKeyword(token, 'ON') || isKeyword(token, 'RETURNING')));
+      valuesStopStart = stopIndex >= 0 ? tokens[stopIndex].start : Number.POSITIVE_INFINITY;
+    }
+  }
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (excluded.has(index)) continue;
+    const token = tokens[index];
+    if (token.quote === null && isKeywordToken(token)) continue;
+    if (hasValuesRange && token.start > valuesKeywordEnd && token.start < valuesStopStart) continue;
+    if (isKeyword(tokens[index - 1], 'AS')) continue;
+    if (statement.slice(token.end).match(/^\s*\(/)) continue;
+
+    const next = tokens[index + 1];
+    if (next && next.depth === token.depth && isDotBetween(statement, token, next)) {
+      const key = canonicalizeIdentifier(token.value);
+      excluded.add(index);
+      if (declaredAliasMapping.has(key)) continue;
+      if (cteNames.has(key)) continue;
+      if (tableRegistry.conflicts.has(key)) {
+        throw new Error(`SQL 表名「${token.raw}」存在歧义，无法安全解析。`);
+      }
+      const physical = tableRegistry.byAlias.get(key);
+      if (physical) {
+        schedule(token, physical);
+        const mapping = tableRegistry.byTableName.get(physical.toLowerCase());
+        if (mapping) qualifierMapping.set(key, mapping);
+      }
+      continue;
+    }
+
+    const previous = tokens[index - 1];
+    const qualified = previous && previous.depth === token.depth && isDotBetween(statement, previous, token);
+    let candidateMappings: readonly SheetSqlMapping[];
+    if (qualified) {
+      const qualifierKey = canonicalizeIdentifier(previous.value);
+      const mapping = qualifierMapping.get(qualifierKey);
+      if (mapping) {
+        candidateMappings = [mapping];
+      } else if (declaredAliasMapping.has(qualifierKey)) {
+        candidateMappings = [declaredAliasMapping.get(qualifierKey)!];
+      } else if (cteNames.has(qualifierKey)) {
+        continue;
+      } else {
+        candidateMappings = referencedMappings;
+      }
+    } else {
+      candidateMappings = referencedMappings;
+    }
+    if (candidateMappings.length === 0) continue;
+    const target = resolveColumnForMappings(token, candidateMappings);
+    if (target) schedule(token, target);
+  }
+
+  if (replacements.size === 0) return statement;
+  let result = statement;
+  const ordered = [...replacements.entries()].sort((left, right) => right[0] - left[0]);
+  for (const [start, { end, value }] of ordered) {
+    result = `${result.slice(0, start)}${value}${result.slice(end)}`;
+  }
+  return result;
+}
+
+// ── AI SQL preparation ────────────────────────────────────────────
+
+export interface NormalizeAiSqlOptions {
+  /** Validate resolved statements with `validateRestrictedSqlDml` (default true). */
+  validateDml?: boolean;
+  allowSchemaStatements?: boolean;
+  /** Throw instead of returning `valid: false` on errors. */
+  strict?: boolean;
+}
+
+export interface NormalizeAiSqlResult {
+  statements: string[];
+  rawStatements: string[];
+  errors: string[];
+  valid: boolean;
+}
+
+function stripMarkdownFences(sql: string): string {
+  const text = String(sql ?? '');
+  const fencePattern = /```[ \t]*([A-Za-z0-9_-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+  const sqlBlocks: string[] = [];
+  const otherBlocks: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = fencePattern.exec(text)) !== null) {
+    const language = match[1].trim().toLowerCase();
+    const content = match[2].trim();
+    if (!content) continue;
+    if (!language || language === 'sql' || language === 'sqlite') sqlBlocks.push(content);
+    else otherBlocks.push(content);
+  }
+  if (sqlBlocks.length > 0) return sqlBlocks.join('\n');
+  if (otherBlocks.length > 0) return otherBlocks.join('\n');
+  return text.replace(/```(?:sql|sqlite)?/gi, '').trim();
+}
+
+export function normalizeAiSql(
+  sql: string,
+  mappings: readonly SheetSqlMapping[],
+  options: NormalizeAiSqlOptions = {},
+): NormalizeAiSqlResult {
+  const cleaned = normalizeSqlStructure(stripMarkdownFences(sql));
+  let rawStatements: string[];
+  try {
+    rawStatements = splitSqlStatements(cleaned, { strictQuotes: true });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (options.strict) throw new Error(message);
+    return { statements: [], rawStatements: [], errors: [message], valid: false };
+  }
+  const statements: string[] = [];
+  const errors: string[] = [];
+  rawStatements.forEach((statement, index) => {
+    try {
+      const resolved = resolveMappedSqlIdentifiers(statement, mappings);
+      const normalized = normalizeStatementValues(resolved).trim();
+      if (normalized) statements.push(normalized);
+    } catch (error) {
+      errors.push(`第 ${index + 1} 条语句：${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+  if (errors.length === 0 && options.validateDml !== false && statements.length > 0) {
+    const validation = validateRestrictedSqlDml(statements.join(';\n'), {
+      allowSchemaStatements: options.allowSchemaStatements === true,
+    });
+    if (!validation.valid) errors.push(...validation.errors);
+  }
+  const valid = errors.length === 0;
+  if (!valid && options.strict) throw new Error(errors.join('；'));
+  return { statements, rawStatements, errors, valid };
+}
+
+function qualifiedTailToken(statement: string, tokens: readonly SqlToken[], startIndex: number): SqlToken | undefined {
+  let index = startIndex;
+  let token = tokens[index];
+  if (!token) return undefined;
+  while (tokens[index + 1] && tokens[index + 1].depth === token.depth && isDotBetween(statement, token, tokens[index + 1])) {
+    index += 1;
+    token = tokens[index];
+  }
+  return token;
+}
+
+/** Extracts mutation target table names (INSERT/REPLACE/UPDATE/DELETE) from statements. */
+export function extractMutationTableNames(statements: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const statement of statements) {
+    if (typeof statement !== 'string' || !statement.trim()) continue;
+    try {
+      const tokens = tokenizeSql(statement);
+      if (tokens.length === 0) continue;
+      let actionIndex = 0;
+      if (isKeyword(tokens[0], 'WITH')) {
+        actionIndex = tokens.findIndex((token, index) => index > 0 && token.depth === 0
+          && (isKeyword(token, 'INSERT') || isKeyword(token, 'REPLACE') || isKeyword(token, 'UPDATE') || isKeyword(token, 'DELETE')));
+      }
+      const action = tokens[actionIndex];
+      if (!action || action.quote !== null) continue;
+      const upper = action.value.toUpperCase();
+      let target: SqlToken | undefined;
+      if (upper === 'INSERT' || upper === 'REPLACE') {
+        let cursor = actionIndex + 1;
+        if (upper === 'INSERT' && isKeyword(tokens[cursor], 'OR')) cursor += 2;
+        if (isKeyword(tokens[cursor], 'INTO')) target = qualifiedTailToken(statement, tokens, cursor + 1);
+      } else if (upper === 'UPDATE') {
+        let cursor = actionIndex + 1;
+        if (isKeyword(tokens[cursor], 'OR')) cursor += 2;
+        if (!isKeyword(tokens[cursor], 'SET')) target = qualifiedTailToken(statement, tokens, cursor);
+      } else if (upper === 'DELETE') {
+        if (isKeyword(tokens[actionIndex + 1], 'FROM')) target = qualifiedTailToken(statement, tokens, actionIndex + 2);
+      }
+      if (target) names.push(target.value);
+    } catch {
+      // Malformed statements are reported by normalizeAiSql/evaluate boundaries.
+    }
+  }
+  return names;
+}
+
+export function mapTableNamesToSheetKeys(tableNames: readonly string[], mappings: readonly SheetSqlMapping[]): string[] {
+  if (!tableNames || tableNames.length === 0 || !mappings || mappings.length === 0) return [];
+  const registry = buildTableAliasRegistry(mappings);
+  const keys: string[] = [];
+  for (const rawName of tableNames) {
+    const key = canonicalizeIdentifier(rawName);
+    if (!key || registry.conflicts.has(key)) continue;
+    const physical = registry.byAlias.get(key);
+    if (!physical) continue;
+    const mapping = registry.byTableName.get(physical.toLowerCase());
+    const sheetKey = mapping?.sheetKey;
+    if (sheetKey && !keys.includes(sheetKey)) keys.push(sheetKey);
+  }
+  return keys;
 }

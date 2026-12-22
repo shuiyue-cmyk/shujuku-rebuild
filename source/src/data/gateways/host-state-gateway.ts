@@ -1,172 +1,352 @@
 /**
- * data/gateways/host-state-gateway.ts — 宿主运行时状态访问网关
+ * Host runtime state gateway.
  *
- * 封装 SillyTavern_API_ACU 上的只读运行时属性访问：
- *   - 用户名 (name1)
- *   - 用户人设描述 (persona_description)
- *   - 当前角色数据 (characters[this_chid]) 的 fallback 链
- *
- * service 层通过本模块访问宿主运行时状态，不再直接读取 SillyTavern_API_ACU 的属性。
- * 所有方法内置空值防御，宿主 API 不可用时返回安全默认值。
+ * Exposes the live extension-settings namespace, host save callback, main API
+ * type, prompt manager preset state, and a read-only context snapshot for
+ * diagnostics. All reads re-scope through the injectable context getter and
+ * degrade to safe defaults when the host or fields are absent.
  */
 
-import { SillyTavern_API_ACU } from '../../shared/host-api';
-import { topLevelWindow_ACU } from '../../shared/env';
-import { getCurrentCharData_ACU } from './character-gateway';
+import { CHAT_IDENTITY_FALLBACK } from '../../core/constants';
+import type { HostContext } from '../../core/types/host';
+import { logWarn } from '../../core/utils/logger';
 
-/**
- * 获取当前用户名
- * 优先级：SillyTavern_API_ACU.name1 → 默认值 '用户'
- * @returns 用户名字符串
- */
-export function getUserName_ACU(): string {
-    return SillyTavern_API_ACU?.name1 || '用户';
+export type HostContextGetter = () => HostContext | undefined;
+
+export interface HostPromptManagerState {
+  available: boolean;
+  apiId: string;
+  presetName: string;
+  presetNames: string[];
 }
 
-/**
- * 获取当前角色的宿主稳定索引。
- *
- * 该值只用于运行时作用域比较，不能使用角色显示名代替；显示名可重复或被编辑。
- * API 未完成初始化时返回 null，调用方必须将其视为不可靠作用域。
- */
-function normalizeCharacterId_ACU(value: unknown): string | null {
-    if (value === null || value === undefined) return null;
-    const normalized = String(value).trim();
-    if (!normalized || normalized.toLowerCase() === 'null' || normalized.toLowerCase() === 'undefined') {
-        return null;
-    }
-    return normalized;
+export interface HostContextSnapshot {
+  available: boolean;
+  chatId: string;
+  chatLength: number;
+  mainApi: string;
+  presetName: string;
+  promptManagerAvailable: boolean;
+  characterId: string | null;
+  characterName: string;
+  userName: string;
+  personaDescription: string;
+  isGenerating: boolean;
+  extensionSettingsAvailable: boolean;
+  chatMetadataAvailable: boolean;
+  eventSourceAvailable: boolean;
 }
 
-export function getCurrentCharacterId_ACU(win?: any): string | null {
+export interface HostStateGateway {
+  /** Live `extensionSettings` reference for in-place reads/writes, or undefined when unavailable. */
+  getExtensionSettings(): Record<string, unknown> | undefined;
+  /** Invokes `saveSettingsDebounced`; false when unavailable, returns false, or throws. `undefined` counts as saved. */
+  saveExtensionSettingsDebounced(): boolean;
+  getMainApiType(): string;
+  getHostPromptManagerState(): HostPromptManagerState;
+  getPresetName(): string;
+  getHostContextSnapshot(): HostContextSnapshot;
+}
+
+interface PresetManagerLike {
+  apiId?: unknown;
+  getSelectedPresetName?: () => unknown;
+  getSelectedPreset?: () => unknown;
+  getAllPresets?: () => unknown;
+  getPresetList?: () => unknown;
+}
+
+type UnknownRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): UnknownRecord | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as UnknownRecord) : undefined;
+}
+
+function defaultHostContextGetter(): HostContext | undefined {
+  try {
+    return (globalThis as { SillyTavern?: { getContext?: () => HostContext | undefined } })
+      .SillyTavern?.getContext?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function readContext(getContext: HostContextGetter): HostContext | undefined {
+  try {
+    const context = getContext();
+    return context && typeof context === 'object' && !Array.isArray(context) ? context : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readMainApi(context: HostContext): string {
+  return typeof context.mainApi === 'string' ? context.mainApi.trim() : '';
+}
+
+function normalizeChatId(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value !== 'string') return '';
+  const id = value.trim();
+  if (!id) return '';
+  const lower = id.toLowerCase();
+  return lower === 'null' || lower === 'undefined' ? '' : id;
+}
+
+function resolveChatId(context: HostContext): string {
+  const hasGetter = typeof context.getCurrentChatId === 'function';
+  const hasChatIdProperty = Object.prototype.hasOwnProperty.call(context, 'chatId');
+  if (!hasGetter && !hasChatIdProperty) return CHAT_IDENTITY_FALLBACK;
+  if (typeof context.getCurrentChatId === 'function') {
     try {
-        const directId = normalizeCharacterId_ACU(SillyTavern_API_ACU?.this_chid);
-        if (directId !== null) return directId;
-
-        const w = win || topLevelWindow_ACU || window;
-        const contextId = normalizeCharacterId_ACU((w as any)?.SillyTavern?.getContext?.()?.characterId);
-        if (contextId !== null) return contextId;
-
-        return normalizeCharacterId_ACU((w as any)?.this_chid);
+      const viaGetter = normalizeChatId(context.getCurrentChatId());
+      if (viaGetter) return viaGetter;
     } catch {
-        return null;
+      // Fall through to the chatId property.
     }
+  }
+  return normalizeChatId(context.chatId);
 }
 
-/**
- * 获取当前角色卡的稳定作用域键（用于"以角色卡为单位"持久化配置）。
- *
- * 优先级：
- *   1. 群聊：`group:<groupId>`
- *   2. 角色卡：`char:<avatar 文件名>`（avatar 是酒馆内角色卡的唯一稳定标识，改名/排序不受影响；
- *      this_chid 只是列表索引，增删角色后会漂移，不能用作持久化键）
- *   3. 无 avatar 时退回 `charname:<角色名>`
- *
- * 无法识别当前角色/群组时返回 null，调用方需自行回退到聊天级键。
- */
-export function getCurrentCharacterCardKey_ACU(win?: any): string | null {
-    try {
-        const w = win || topLevelWindow_ACU || window;
-        const stContext = (w as any)?.SillyTavern?.getContext?.();
-        const groupId = normalizeCharacterId_ACU((SillyTavern_API_ACU as any)?.groupId ?? stContext?.groupId);
-        if (groupId !== null) return `group:${groupId}`;
-
-        const character = getCurrentCharacterFallback_ACU(win);
-        const avatar = String(character?.avatar || '').trim();
-        if (avatar) return `char:${avatar}`;
-
-        const name = String(character?.name || character?.data?.name || '').trim();
-        if (name) return `charname:${name}`;
-        return null;
-    } catch {
-        return null;
-    }
+function normalizeCharacterId(value: unknown): string | null {
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const normalized = String(value).trim();
+  if (!normalized) return null;
+  const lower = normalized.toLowerCase();
+  return lower === 'null' || lower === 'undefined' ? null : normalized;
 }
 
-/**
- * 获取用户人设描述 (persona_description)
- * 按优先级尝试多个来源：
- *   1. SillyTavern.getContext().powerUserSettings.persona_description
- *   2. window.power_user.persona_description
- *   3. SillyTavern_API_ACU.powerUserSettings.persona_description
- * @param win 可选，指定查找 SillyTavern.getContext() 的 window 对象（支持 iframe 场景）
- * @returns 人设描述字符串，不可用时返回 ''
- */
-export function getPersonaDescription_ACU(win?: any): string {
-    try {
-        const w = win || topLevelWindow_ACU || window;
-        const stContext = (w as any)?.SillyTavern?.getContext?.();
-        return stContext?.powerUserSettings?.persona_description
-            || (w as any)?.power_user?.persona_description
-            || SillyTavern_API_ACU?.powerUserSettings?.persona_description
-            || '';
-    } catch {
-        return '';
-    }
+function readCharacterId(context: HostContext): string | null {
+  return normalizeCharacterId(context.characterId) ?? normalizeCharacterId(context.this_chid);
 }
 
-/**
- * 获取当前角色数据（带完整 fallback 链）
- * 按优先级尝试多个来源：
- *   1. TavernHelper.getCharData('current')（通过 character-gateway）
- *   2. SillyTavern_API_ACU.characters[this_chid]
- *   3. SillyTavern.getContext().characters[characterId]
- *   4. window.characters[window.this_chid]（全局变量 fallback）
- * @param win 可选，指定查找全局变量的 window 对象（支持 iframe 场景）
- * @returns 角色数据对象，不可用时返回 null
- */
-export function getCurrentCharacterFallback_ACU(win?: any): any | null {
-    try {
-        // 优先使用 TavernHelper.getCharData('current')
-        const charData = getCurrentCharData_ACU();
-        if (charData) {
-            return charData;
-        }
-
-        const w = win || topLevelWindow_ACU || window;
-        const stContext = (w as any)?.SillyTavern?.getContext?.();
-
-        return SillyTavern_API_ACU?.characters?.[SillyTavern_API_ACU?.this_chid]
-            || stContext?.characters?.[stContext?.characterId]
-            || (typeof (w as any)?.characters !== 'undefined' && typeof (w as any)?.this_chid !== 'undefined'
-                ? (w as any).characters[(w as any).this_chid]
-                : null);
-    } catch {
-        return null;
+function readCharacterName(context: HostContext): string {
+  const characterId = readCharacterId(context);
+  let character: UnknownRecord | undefined;
+  if (characterId !== null && Array.isArray(context.characters)) {
+    const index = Number(characterId);
+    if (Number.isInteger(index) && index >= 0) {
+      character = asRecord(context.characters[index]);
     }
+  }
+  const directName = character?.name;
+  if (typeof directName === 'string' && directName.trim()) return directName;
+  const cardName = asRecord(character?.data)?.name;
+  if (typeof cardName === 'string' && cardName.trim()) return cardName;
+  return typeof context.name2 === 'string' ? context.name2 : '';
 }
 
-/**
- * 获取当前角色描述文本
- * 在 getCurrentCharacterFallback_ACU 基础上提取描述字段，
- * 并额外尝试宿主角色卡字段作为最终 fallback。
- *
- * fallback 顺序（TT-only 定案）：
- *   1. stContext.getCharacterCardFields().description — TT dev st-context.js:238 实证存在，
- *      宏替换后的当前角色描述，裸环境下唯一有效来源；
- *   2. stContext.name2_description — 旧 ST 扁平 API 字段，保留给 ST 兼容环境。
- * @param win 可选，指定查找的 window 对象
- * @returns 角色描述字符串，不可用时返回 ''
- */
-export function getCharDescription_ACU(win?: any): string {
-    try {
-        const character = getCurrentCharacterFallback_ACU(win);
-        if (character?.description || character?.data?.description) {
-            return character.description || character.data.description;
-        }
+function readUserName(context: HostContext): string {
+  const userName = context.name1;
+  return typeof userName === 'string' && userName.trim() ? userName : '用户';
+}
 
-        // 最终 fallback：原生角色卡字段 → 旧版扁平 name2_description
-        const w = win || topLevelWindow_ACU || window;
-        const stContext = (w as any)?.SillyTavern?.getContext?.();
-        let cardDescription = '';
-        try {
-            cardDescription = stContext?.getCharacterCardFields?.()?.description || '';
-        } catch {
-            // 宿主卡面字段读取异常不得吞掉下面的 name2_description 降级
-            cardDescription = '';
-        }
-        return cardDescription || stContext?.name2_description || '';
+function readPersonaDescription(context: HostContext): string {
+  const description = context.powerUserSettings?.persona_description;
+  return typeof description === 'string' ? description : '';
+}
+
+function readIsGenerating(context: HostContext): boolean {
+  const flag = (context as HostContext & { isGenerating?: unknown }).isGenerating;
+  if (typeof flag === 'function') {
+    try {
+      return Boolean((flag as () => unknown).call(context));
     } catch {
-        return '';
+      return false;
     }
+  }
+  if (typeof flag === 'boolean') return flag;
+  const documentLike = (globalThis as {
+    document?: { body?: { dataset?: Record<string, string | undefined> } };
+  }).document;
+  return documentLike?.body?.dataset?.generating === 'true';
+}
+
+function readPresetManager(context: HostContext): PresetManagerLike | undefined {
+  const getter = (context as HostContext & { getPresetManager?: unknown }).getPresetManager;
+  if (typeof getter !== 'function') return undefined;
+  try {
+    const manager = (getter as () => unknown).call(context);
+    return asRecord(manager) as PresetManagerLike | undefined;
+  } catch (error) {
+    logWarn('[HostStateGateway] getPresetManager 调用失败:', error);
+    return undefined;
+  }
+}
+
+function readPresetName(manager: PresetManagerLike | undefined): string {
+  if (!manager) return '';
+  if (typeof manager.getSelectedPresetName === 'function') {
+    try {
+      const value = manager.getSelectedPresetName.call(manager);
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch (error) {
+      logWarn('[HostStateGateway] 读取预设名称失败:', error);
+    }
+  }
+  if (typeof manager.getSelectedPreset === 'function') {
+    try {
+      const value = manager.getSelectedPreset.call(manager);
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch (error) {
+      logWarn('[HostStateGateway] 读取预设值失败:', error);
+    }
+  }
+  return '';
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+function collectPresetNames(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return uniqueStrings(raw.filter((name): name is string => typeof name === 'string' && name.trim() !== ''));
+  }
+  const record = asRecord(raw);
+  if (!record) return [];
+  return uniqueStrings(Object.keys(record).filter(name => name.trim() !== ''));
+}
+
+function readPresetNames(manager: PresetManagerLike | undefined): string[] {
+  if (!manager) return [];
+  if (typeof manager.getAllPresets === 'function') {
+    try {
+      const names = collectPresetNames(manager.getAllPresets.call(manager));
+      if (names.length) return names;
+    } catch (error) {
+      logWarn('[HostStateGateway] getAllPresets 调用失败:', error);
+    }
+  }
+  if (typeof manager.getPresetList === 'function') {
+    try {
+      const list = asRecord(manager.getPresetList.call(manager));
+      return collectPresetNames(list?.preset_names);
+    } catch (error) {
+      logWarn('[HostStateGateway] getPresetList 调用失败:', error);
+    }
+  }
+  return [];
+}
+
+function buildPromptManagerState(context: HostContext): HostPromptManagerState {
+  const manager = readPresetManager(context);
+  const managerApiId = typeof manager?.apiId === 'string' && manager.apiId.trim() ? manager.apiId.trim() : '';
+  return {
+    available: !!manager,
+    apiId: managerApiId || readMainApi(context),
+    presetName: readPresetName(manager),
+    presetNames: readPresetNames(manager),
+  };
+}
+
+function createEmptySnapshot(): HostContextSnapshot {
+  return {
+    available: false,
+    chatId: '',
+    chatLength: 0,
+    mainApi: '',
+    presetName: '',
+    promptManagerAvailable: false,
+    characterId: null,
+    characterName: '',
+    userName: '',
+    personaDescription: '',
+    isGenerating: false,
+    extensionSettingsAvailable: false,
+    chatMetadataAvailable: false,
+    eventSourceAvailable: false,
+  };
+}
+
+function buildContextSnapshot(context: HostContext): HostContextSnapshot {
+  const presetManager = readPresetManager(context);
+  return {
+    available: true,
+    chatId: resolveChatId(context),
+    chatLength: Array.isArray(context.chat) ? context.chat.length : 0,
+    mainApi: readMainApi(context),
+    presetName: readPresetName(presetManager),
+    promptManagerAvailable: !!presetManager,
+    characterId: readCharacterId(context),
+    characterName: readCharacterName(context),
+    userName: readUserName(context),
+    personaDescription: readPersonaDescription(context),
+    isGenerating: readIsGenerating(context),
+    extensionSettingsAvailable: asRecord(context.extensionSettings) !== undefined,
+    chatMetadataAvailable: asRecord(context.chatMetadata) !== undefined,
+    eventSourceAvailable: !!context.eventSource && typeof context.eventSource === 'object',
+  };
+}
+
+export function createHostStateGateway(getContext: HostContextGetter = defaultHostContextGetter): HostStateGateway {
+  const read = (): HostContext | undefined => readContext(getContext);
+
+  return {
+    getExtensionSettings(): Record<string, unknown> | undefined {
+      const context = read();
+      return context ? asRecord(context.extensionSettings) : undefined;
+    },
+
+    saveExtensionSettingsDebounced(): boolean {
+      const context = read();
+      if (!context || typeof context.saveSettingsDebounced !== 'function') return false;
+      try {
+        const result: unknown = context.saveSettingsDebounced();
+        return result !== false;
+      } catch (error) {
+        logWarn('[HostStateGateway] saveSettingsDebounced 调用失败:', error);
+        return false;
+      }
+    },
+
+    getMainApiType(): string {
+      const context = read();
+      return context ? readMainApi(context) : '';
+    },
+
+    getHostPromptManagerState(): HostPromptManagerState {
+      const context = read();
+      return context
+        ? buildPromptManagerState(context)
+        : { available: false, apiId: '', presetName: '', presetNames: [] };
+    },
+
+    getPresetName(): string {
+      const context = read();
+      return context ? readPresetName(readPresetManager(context)) : '';
+    },
+
+    getHostContextSnapshot(): HostContextSnapshot {
+      const context = read();
+      return context ? buildContextSnapshot(context) : createEmptySnapshot();
+    },
+  };
+}
+
+const defaultHostStateGateway = createHostStateGateway();
+
+export function getExtensionSettings(): Record<string, unknown> | undefined {
+  return defaultHostStateGateway.getExtensionSettings();
+}
+
+export function saveExtensionSettingsDebounced(): boolean {
+  return defaultHostStateGateway.saveExtensionSettingsDebounced();
+}
+
+export function getMainApiType(): string {
+  return defaultHostStateGateway.getMainApiType();
+}
+
+export function getHostPromptManagerState(): HostPromptManagerState {
+  return defaultHostStateGateway.getHostPromptManagerState();
+}
+
+export function getPresetName(): string {
+  return defaultHostStateGateway.getPresetName();
+}
+
+export function getHostContextSnapshot(): HostContextSnapshot {
+  return defaultHostStateGateway.getHostContextSnapshot();
 }

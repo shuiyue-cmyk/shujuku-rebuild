@@ -1,98 +1,208 @@
 /**
- * data/gateways/character-gateway.ts — 角色数据读取网关
+ * Character host gateway.
  *
- * 封装 TavernHelper_API_ACU 的角色数据相关方法。
- * service 层通过本模块访问角色数据，不再直接调用宿主 API。
- *
- * 所有方法内置存在性检查，宿主 API 不可用时返回安全默认值。
+ * Reads the current character card, user identity, and character-bound
+ * worldbooks from `SillyTavern.getContext()`. Missing host context or partial
+ * fields resolve to null/empty defaults (user name falls back to `用户`).
  */
 
-import { TavernHelper_API_ACU } from '../../shared/host-api';
-import { logWarn_ACU } from '../../shared/utils';
+import type { HostCharacter, HostContext } from '../../core/types/host';
+
+export type HostContextGetter = () => HostContext | undefined;
+
+export interface CharacterGateway {
+  getCurrentCharacter(): HostCharacter | null;
+  /** Normalized character index as a string (legacy scope-key form), or null. */
+  getCurrentCharacterId(): string | null;
+  getCurrentCharacterName(): string;
+  /** Host user name; falls back to `用户` when unavailable. */
+  getUserName(): string;
+  getCharacterAvatar(): string | null;
+  /** Primary bound worldbook (`data.extensions.world`), or null. */
+  getCharacterPrimaryWorldbook(): string | null;
+  /** Extra worldbooks from host character lore keyed by avatar basename (`extraBooks`). */
+  getCharacterExtraWorldbooks(): string[];
+}
+
+type UnknownRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): UnknownRecord | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as UnknownRecord) : undefined;
+}
+
+function defaultHostContextGetter(): HostContext | undefined {
+  try {
+    return (globalThis as { SillyTavern?: { getContext?: () => HostContext | undefined } })
+      .SillyTavern?.getContext?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function readContext(getContext: HostContextGetter): HostContext | undefined {
+  try {
+    const context = getContext();
+    return context && typeof context === 'object' && !Array.isArray(context) ? context : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeCharacterId(value: unknown): string | null {
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const normalized = String(value).trim();
+  if (!normalized) return null;
+  const lower = normalized.toLowerCase();
+  return lower === 'null' || lower === 'undefined' ? null : normalized;
+}
+
+function readCharacterId(context: HostContext): string | null {
+  return normalizeCharacterId(context.characterId) ?? normalizeCharacterId(context.this_chid);
+}
+
+function resolveCharacter(context: HostContext): HostCharacter | null {
+  const characterId = readCharacterId(context);
+  if (characterId === null || !Array.isArray(context.characters)) return null;
+  const index = Number(characterId);
+  if (!Number.isInteger(index) || index < 0) return null;
+  const character = context.characters[index];
+  return character && typeof character === 'object' && !Array.isArray(character) ? character : null;
+}
+
+function readCharacterName(context: HostContext): string {
+  const character = resolveCharacter(context);
+  if (typeof character?.name === 'string' && character.name.trim()) return character.name;
+  const cardName = character?.data?.name;
+  if (typeof cardName === 'string' && cardName.trim()) return cardName;
+  return typeof context.name2 === 'string' ? context.name2 : '';
+}
+
+function readUserName(context: HostContext | undefined): string {
+  const userName = context?.name1;
+  return typeof userName === 'string' && userName.trim() ? userName : '用户';
+}
+
+function readCharacterAvatar(context: HostContext): string | null {
+  const avatar = resolveCharacter(context)?.avatar;
+  return typeof avatar === 'string' && avatar.trim() ? avatar : null;
+}
+
+function readExtensionWorld(extensions: unknown): string | null {
+  const world = asRecord(extensions)?.world;
+  return typeof world === 'string' && world.trim() ? world : null;
+}
+
+function readPrimaryWorldbook(context: HostContext): string | null {
+  const character = resolveCharacter(context);
+  if (!character) return null;
+  return readExtensionWorld(character.data?.extensions) ?? readExtensionWorld(character.extensions);
+}
 
 /**
- * 获取当前角色的完整数据
- * @param target 目标标识，通常为 'current'
- * @returns 角色数据对象，不可用时返回 null
+ * TauriTavern's live `world_info.charLore` is not part of `getContext()`, so
+ * hosts that expose it decorate the context under one of the legacy settings
+ * locations below; absent exposure degrades to an empty list.
  */
-export function getCurrentCharData_ACU(target: string = 'current'): any | null {
-    if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU.getCharData !== 'function') {
-        return null;
-    }
-    return TavernHelper_API_ACU.getCharData(target);
+function readCharacterLore(context: HostContext): unknown[] {
+  const contextRecord = context as UnknownRecord;
+  const candidates: unknown[] = [
+    asRecord(asRecord(context.powerUserSettings)?.world_info)?.charLore,
+    asRecord(asRecord(contextRecord.worldInfoSettings)?.world_info)?.charLore,
+    asRecord(asRecord(contextRecord.world_info_settings)?.world_info)?.charLore,
+    asRecord(contextRecord.world_info)?.charLore,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate;
+  }
+  return [];
 }
 
-export type CharacterWorldbookBindingApiSource_ACU = 'getCharWorldbookNames';
+function readExtraWorldbooks(context: HostContext): string[] {
+  const character = resolveCharacter(context);
+  const avatar = typeof character?.avatar === 'string' ? character.avatar : '';
+  if (!character || !avatar) return [];
+  const avatarKey = avatar.replace(/\.[^/.]+$/, '');
+  if (!avatarKey) return [];
 
-export interface CharacterWorldbookBinding_ACU {
-    primary: string | null;
-    additional: string[];
-    orderedNames: string[];
-    apiSource: CharacterWorldbookBindingApiSource_ACU;
+  const entry = readCharacterLore(context).find(item => asRecord(item)?.name === avatarKey);
+  const extraBooks = asRecord(entry)?.extraBooks;
+  if (!Array.isArray(extraBooks)) return [];
+
+  const result: string[] = [];
+  for (const book of extraBooks) {
+    if (typeof book !== 'string' || !book.trim()) continue;
+    if (!result.includes(book)) result.push(book);
+  }
+  return result;
 }
 
-export class CharacterWorldbookBindingError_ACU extends Error {
-    constructor(name: 'CharacterWorldbookApiUnavailableError_ACU' | 'CharacterWorldbookBindingContractError_ACU') {
-        super(name);
-        this.name = name;
-    }
+export function createCharacterGateway(getContext: HostContextGetter = defaultHostContextGetter): CharacterGateway {
+  const read = (): HostContext | undefined => readContext(getContext);
+
+  return {
+    getCurrentCharacter(): HostCharacter | null {
+      const context = read();
+      return context ? resolveCharacter(context) : null;
+    },
+
+    getCurrentCharacterId(): string | null {
+      const context = read();
+      return context ? readCharacterId(context) : null;
+    },
+
+    getCurrentCharacterName(): string {
+      const context = read();
+      return context ? readCharacterName(context) : '';
+    },
+
+    getUserName(): string {
+      return readUserName(read());
+    },
+
+    getCharacterAvatar(): string | null {
+      const context = read();
+      return context ? readCharacterAvatar(context) : null;
+    },
+
+    getCharacterPrimaryWorldbook(): string | null {
+      const context = read();
+      return context ? readPrimaryWorldbook(context) : null;
+    },
+
+    getCharacterExtraWorldbooks(): string[] {
+      const context = read();
+      return context ? readExtraWorldbooks(context) : [];
+    },
+  };
 }
 
-function normalizeCharacterWorldbookBinding_ACU(raw: unknown, apiSource: CharacterWorldbookBindingApiSource_ACU): CharacterWorldbookBinding_ACU {
-    if (!raw || typeof raw !== 'object') {
-        throw new CharacterWorldbookBindingError_ACU('CharacterWorldbookBindingContractError_ACU');
-    }
-    const { primary, additional } = raw as { primary?: unknown; additional?: unknown };
-    if (primary !== null && primary !== undefined && typeof primary !== 'string') {
-        throw new CharacterWorldbookBindingError_ACU('CharacterWorldbookBindingContractError_ACU');
-    }
-    if (!Array.isArray(additional) || additional.some(name => typeof name !== 'string')) {
-        throw new CharacterWorldbookBindingError_ACU('CharacterWorldbookBindingContractError_ACU');
-    }
-    const normalizedPrimary = typeof primary === 'string' && primary.trim() ? primary.trim() : null;
-    const normalizedAdditional = additional
-        .map(name => name.trim())
-        .filter(Boolean);
-    const orderedNames = [...new Set([normalizedPrimary, ...normalizedAdditional].filter((name): name is string => !!name))];
-    return { primary: normalizedPrimary, additional: [...new Set(normalizedAdditional)], orderedNames, apiSource };
+const defaultCharacterGateway = createCharacterGateway();
+
+export function getCurrentCharacter(): HostCharacter | null {
+  return defaultCharacterGateway.getCurrentCharacter();
 }
 
-/**
- * 返回当前角色的规范化绑定集合。
- * 兼容层装配时已按组锁定世界书后端，getCharWorldbookNames 与派生的 getCharLorebooks
- * 同源挂载或同源缺失，这里无需再为旧 API 保留兼容分支。
- */
-export async function getCurrentCharacterWorldbookBinding_ACU(): Promise<CharacterWorldbookBinding_ACU> {
-    if (TavernHelper_API_ACU && typeof TavernHelper_API_ACU.getCharWorldbookNames === 'function') {
-        return normalizeCharacterWorldbookBinding_ACU(await TavernHelper_API_ACU.getCharWorldbookNames('current'), 'getCharWorldbookNames');
-    }
-    logWarn_ACU('[CharacterGateway] 当前角色世界书 API 不可用。', { phase: 'character_worldbook_binding' });
-    throw new CharacterWorldbookBindingError_ACU('CharacterWorldbookApiUnavailableError_ACU');
+export function getCurrentCharacterId(): string | null {
+  return defaultCharacterGateway.getCurrentCharacterId();
 }
 
-/**
- * 获取当前角色绑定的所有世界书列表
- * @param options 查询选项，默认 { type: 'all' }
- * @returns 角色世界书结构，不可用时返回空结构
- */
-export async function getCharLorebooks_ACU(options: { type?: 'all' | 'primary' | 'additional' } = { type: 'all' }): Promise<any> {
-    if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU.getCharLorebooks !== 'function') {
-        logWarn_ACU('[CharacterGateway] getCharLorebooks 不可用，返回空对象');
-        return { primary: '', additional: [] };
-    }
-    return await TavernHelper_API_ACU.getCharLorebooks(options);
+export function getCurrentCharacterName(): string {
+  return defaultCharacterGateway.getCurrentCharacterName();
 }
 
-/**
- * 获取聊天消息（通过 TavernHelper API）
- * @param range 消息范围
- * @param options 查询选项
- * @returns 消息数组，不可用时返回 []
- */
-export async function getChatMessages_ACU(range?: any, options?: any): Promise<any[]> {
-    if (!TavernHelper_API_ACU || typeof TavernHelper_API_ACU.getChatMessages !== 'function') {
-        logWarn_ACU('[CharacterGateway] getChatMessages 不可用，返回空数组');
-        return [];
-    }
-    return await TavernHelper_API_ACU.getChatMessages(range, options);
+export function getUserName(): string {
+  return defaultCharacterGateway.getUserName();
+}
+
+export function getCharacterAvatar(): string | null {
+  return defaultCharacterGateway.getCharacterAvatar();
+}
+
+export function getCharacterPrimaryWorldbook(): string | null {
+  return defaultCharacterGateway.getCharacterPrimaryWorldbook();
+}
+
+export function getCharacterExtraWorldbooks(): string[] {
+  return defaultCharacterGateway.getCharacterExtraWorldbooks();
 }
