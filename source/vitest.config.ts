@@ -40,7 +40,8 @@ export default defineConfig({
       '@core': path.resolve(__dirname, 'src/core'),
       '@data': path.resolve(__dirname, 'src/data'),
       '@services': path.resolve(__dirname, 'src/services'),
-      '@ui': path.resolve(__dirname, 'src/ui'),
+      '@presentation-v2': path.resolve(__dirname, 'src/presentation-v2'),
+      '@presentation-v3': path.resolve(__dirname, 'src/presentation-v3'),
       // 构建期由 rollup replace 注入；vitest 直接解析到 wasm 引擎（测试通过 mock 替换）
       '__ACU_SQLITE_ENGINE_IMPORT__': 'sql.js/dist/sql-wasm.js',
     },

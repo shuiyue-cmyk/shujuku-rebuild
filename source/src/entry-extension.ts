@@ -12,10 +12,10 @@ import { classifyGlobalErrorOrigin, normalizeScriptUrl } from './core/utils/erro
 import { logError, logWarn } from './core/utils/logger';
 import { initializeRuntime } from './services/runtime';
 import {
-  applySavedThemeToHostSurfaces,
-  bootstrapUi,
-  installGlobalBuildBadge,
-} from './ui/bootstrap';
+  applySavedThemeToHostSurfaces_ACU,
+  bootstrapAcuV2,
+} from './presentation-v2/bootstrap';
+import { installGlobalBuildBadge_ACU } from './services/ui-bridge/core-bridge';
 
 const GLOBAL_CAPTURE_FLAG = '__ACU_GLOBAL_ERROR_CAPTURE_INSTALLED__';
 
@@ -70,7 +70,7 @@ export function installGlobalErrorCapture(): void {
 export async function extensionMain(): Promise<void> {
   installGlobalErrorCapture();
   try {
-    installGlobalBuildBadge();
+    installGlobalBuildBadge_ACU();
   } catch (error) {
     logWarn('数据库扩展', '安装构建水印失败（不影响功能）:', error);
   }
@@ -85,12 +85,12 @@ export async function extensionMain(): Promise<void> {
     return;
   }
   try {
-    applySavedThemeToHostSurfaces();
+    applySavedThemeToHostSurfaces_ACU();
   } catch (error) {
     logWarn('数据库扩展', '启动时应用主题失败，使用默认配色:', error);
   }
-  const runtime = await initializeRuntime();
-  await bootstrapUi(runtime);
+  await initializeRuntime();
+  bootstrapAcuV2();
 }
 
 try {

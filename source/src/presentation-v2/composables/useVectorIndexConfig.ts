@@ -1,0 +1,698 @@
+/**
+ * useVectorIndexConfig — 交火模式（向量混合增强）页配置 + buildNow 编排。
+ *
+ * 边界：
+ * - 读写权威配置：globalMeta_ACU.vectorMemoryConfigGlobal 通过
+ *   getCurrentVectorMemoryConfig_ACU / updateGlobalVectorMemoryConfigFields_ACU 操作。
+ * - 立即构建（buildNow）：调用 service 层统一的普通即时重建链路。
+ * - Vue 组件只读写本 composable 暴露的 ref / form / 方法。
+ */
+import {
+  computed,
+  reactive,
+  ref
+} from 'vue';
+import {
+  getCurrentVectorMemoryConfig_ACU,
+  updateGlobalVectorMemoryConfigFields_ACU,
+  validateSummaryVectorIndexConfig_ACU,
+  type VectorMemoryConfig_ACU,
+  type VectorMemoryKeywordPromptSegment_ACU,
+} from '../../services/ui-bridge/vector-opt-bridge';
+
+import {
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  rebuildCurrentSummaryVectorIndexNow_ACU
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  getLatestSummaryVectorIndexSnapshotState_ACU,
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  getSummaryVectorIndexStats_ACU,
+  inspectSummaryVectorIndexHealth_ACU,
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  clearAllSummaryVectorIndexCaches_ACU,
+  clearAllSummaryVectorIndexFlushQueues_ACU
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  deleteCurrentSummaryVectorIndexFromChat_ACU
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  defaultVectorMemoryConfig_ACU
+} from '../../services/ui-bridge/core-bridge';
+import type {
+  SummaryVectorIndexHealthReport_ACU,
+  SummaryVectorIndexStats_ACU,
+} from '../../services/ui-bridge/vector-opt-bridge';
+import {
+  useToastStore
+} from '../stores/toast-store';
+import { CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, isChatActionScopeCurrent_ACU, type ChatActionScope_ACU } from './chat-action-scope';
+
+type MessageKind = 'info' | 'success' | 'warning' | 'error';
+type BadgeVariant = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+function getDefaultVectorMemoryConfigForV2(): VectorMemoryConfig_ACU {
+  return defaultVectorMemoryConfig_ACU as VectorMemoryConfig_ACU;
+}
+
+function getDefaultRecentFixedInjectCount(): number {
+  const value = Number((getDefaultVectorMemoryConfigForV2() as any).recentFixedInjectCount);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 50;
+}
+
+function getDefaultRollingDeltaFoldThreshold(): number {
+  const value = Number((getDefaultVectorMemoryConfigForV2() as any).summaryIndexRollingDeltaFoldThreshold);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 15;
+}
+
+export interface VectorIndexMessage {
+  kind: MessageKind;
+  text: string;
+}
+
+export interface VectorIndexForm {
+  // Embedding
+  embeddingEndpoint: string;
+  embeddingModel: string;
+  embeddingApiKey: string;
+  // Rerank
+  rerankEndpoint: string;
+  rerankModel: string;
+  rerankApiKey: string;
+  // 召回参数
+  summaryIndexKeywordMinRows: number;
+  topK: number;
+  minScore: number;
+  recallCandidateLimit: number;
+  recentFixedInjectCount: number;
+  vectorNamespace: string;
+  // 归档分块
+  summaryChunkSentenceCount: number;
+  summaryIndexChunkChronicleBySentence: boolean;
+  hybridRetrievalEnabled: boolean;
+  summaryIndexArchiveMaxConcurrency: number;
+  summaryIndexArchiveMaxInputChars: number;
+  summaryIndexArchiveEmbeddingConcurrency: number;
+  summaryIndexRollingDeltaEnabled: boolean;
+  summaryIndexRollingDeltaFoldThreshold: number;
+  summaryIndexV2WriteEnabled: boolean;
+  summaryIndexV2WriteScopeAllowlistText: string;
+  summaryIndexContentPackWriteEnabled: boolean;
+  summaryIndexContentPackWriteScopeAllowlistText: string;
+  // 关键词生成
+  keywordGenerationEnabled: boolean;
+  keywordApiPreset: string;
+  keywordContextPairCount: number;
+  keywordGenerationMaxAttempts: number;
+}
+
+export interface VectorIndexStatsItem {
+  label: string;
+  value: string | number;
+  key?: string;
+  /** 多列时占两格（UbStats）。 */
+  wide?: boolean;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  none: '未加载',
+  building: '构建中',
+  uploading: '上传中',
+  ready: '可用',
+  missing: '外置文件缺失',
+  corrupt: '索引损坏',
+  incompatible: '版本不兼容',
+  upload_failed: '上传失败',
+  rebuild_required: '需要重建',
+  delete_pending: '等待删除',
+  delete_failed: '删除失败',
+  superseded: '已被新索引替代',
+};
+
+const STATUS_VARIANTS: Record<string, BadgeVariant> = {
+  none: 'neutral',
+  building: 'accent',
+  uploading: 'accent',
+  ready: 'success',
+  missing: 'danger',
+  corrupt: 'danger',
+  incompatible: 'danger',
+  upload_failed: 'danger',
+  rebuild_required: 'warning',
+  delete_pending: 'warning',
+  delete_failed: 'danger',
+  superseded: 'neutral',
+};
+
+function createEmptyForm(): VectorIndexForm {
+  const defaults = getDefaultVectorMemoryConfigForV2();
+  return {
+    embeddingEndpoint: defaults.embeddingEndpoint || '',
+    embeddingModel: defaults.embeddingModel || '',
+    embeddingApiKey: defaults.embeddingApiKey || '',
+    rerankEndpoint: defaults.rerankEndpoint || '',
+    rerankModel: defaults.rerankModel || '',
+    rerankApiKey: defaults.rerankApiKey || '',
+    summaryIndexKeywordMinRows: defaults.summaryIndexKeywordMinRows,
+    topK: defaults.topK,
+    minScore: defaults.minScore,
+    recallCandidateLimit: defaults.recallCandidateLimit,
+    recentFixedInjectCount: defaults.recentFixedInjectCount,
+    vectorNamespace: defaults.vectorNamespace || 'chat',
+    summaryChunkSentenceCount: defaults.summaryChunkSentenceCount,
+    summaryIndexChunkChronicleBySentence: (defaults as any).summaryIndexChunkChronicleBySentence === true,
+    // 与 vector-memory-config.ts:198 的「!== false」同口径：默认开，显式 false 才关。
+    hybridRetrievalEnabled: (defaults as any).hybridRetrievalEnabled !== false,
+    summaryIndexArchiveMaxConcurrency: defaults.summaryIndexArchiveMaxConcurrency ?? 30,
+    summaryIndexArchiveMaxInputChars: defaults.summaryIndexArchiveMaxInputChars ?? 24000,
+    summaryIndexArchiveEmbeddingConcurrency: defaults.summaryIndexArchiveEmbeddingConcurrency ?? 3,
+    summaryIndexRollingDeltaEnabled: defaults.summaryIndexRollingDeltaEnabled === true,
+    summaryIndexRollingDeltaFoldThreshold: defaults.summaryIndexRollingDeltaFoldThreshold,
+    summaryIndexV2WriteEnabled: defaults.summaryIndexV2WriteEnabled === true,
+    summaryIndexV2WriteScopeAllowlistText: Array.isArray(defaults.summaryIndexV2WriteScopeAllowlist) ? defaults.summaryIndexV2WriteScopeAllowlist.join('\n') : '',
+    summaryIndexContentPackWriteEnabled: defaults.summaryIndexContentPackWriteEnabled === true,
+    summaryIndexContentPackWriteScopeAllowlistText: Array.isArray(defaults.summaryIndexContentPackWriteScopeAllowlist) ? defaults.summaryIndexContentPackWriteScopeAllowlist.join('\n') : '',
+    keywordApiPreset: defaults.keywordApiPreset || '',
+    keywordGenerationEnabled: (defaults as any).keywordGenerationEnabled === true,
+    keywordContextPairCount: defaults.keywordContextPairCount,
+    keywordGenerationMaxAttempts: defaults.keywordGenerationMaxAttempts,
+  };
+}
+
+function cloneSegments(
+  segments: VectorMemoryKeywordPromptSegment_ACU[] | null | undefined,
+): VectorMemoryKeywordPromptSegment_ACU[] {
+  if (!Array.isArray(segments)) return [];
+  return segments.map((seg) => ({
+    role: typeof seg?.role === 'string' ? seg.role : 'system',
+    content: typeof seg?.content === 'string' ? seg.content : '',
+    deletable: seg?.deletable !== false,
+  }));
+}
+
+function defaultKeywordPromptGroup(): VectorMemoryKeywordPromptSegment_ACU[] {
+  return cloneSegments(
+    (defaultVectorMemoryConfig_ACU as VectorMemoryConfig_ACU).keywordPromptGroup,
+  );
+}
+
+function prepareKeywordPromptGroup(
+  segments: VectorMemoryKeywordPromptSegment_ACU[],
+): VectorMemoryKeywordPromptSegment_ACU[] {
+  return segments
+    .map((seg) => ({
+      role: typeof seg.role === 'string' && seg.role.trim() ? seg.role.trim().toLowerCase() : 'system',
+      content: typeof seg.content === 'string' ? seg.content : '',
+      deletable: seg.deletable !== false,
+    }))
+    .filter((seg) => seg.content.trim().length > 0);
+}
+
+function promptFingerprint(segments: VectorMemoryKeywordPromptSegment_ACU[]): string {
+  return JSON.stringify(prepareKeywordPromptGroup(segments).map((seg) => ({
+    ...seg,
+    content: seg.content.trim(),
+  })));
+}
+
+export function useVectorIndexConfig() {
+  const toast = useToastStore();
+  const form = reactive<VectorIndexForm>(createEmptyForm());
+  const promptSegments = ref<VectorMemoryKeywordPromptSegment_ACU[]>([]);
+  const promptDirty = ref(false);
+  const message = ref<VectorIndexMessage | null>(null);
+  const validationErrors = ref<string[]>([]);
+  const buildBusy = ref(false);
+  const maintenanceBusy = ref(false);
+  const statusLoading = ref(false);
+  const indexStats = ref<SummaryVectorIndexStats_ACU | null>(null);
+  const healthReport = ref<SummaryVectorIndexHealthReport_ACU | null>(null);
+  const displayRowCount = ref(0);
+  const displayChunkCount = ref(0);
+  let progressToastId: string | null = null;
+
+  function notify(kind: MessageKind, text: string, options: { durationMs?: number; muteable?: boolean } = {}): void {
+    if (progressToastId) {
+      if (toast.update(progressToastId, kind, text, options)) {
+        if (options.durationMs !== 0) progressToastId = null;
+        return;
+      }
+      progressToastId = null;
+    }
+    toast[kind](text, options);
+  }
+
+  function notifyProgress(text: string): void {
+    if (progressToastId && toast.update(progressToastId, 'info', text, { durationMs: 0, muteable: false })) {
+      return;
+    }
+    progressToastId = toast.info(text, { durationMs: 0, muteable: false });
+  }
+
+  function readFromConfig(): void {
+    const config = getCurrentVectorMemoryConfig_ACU();
+    form.embeddingEndpoint = config.embeddingEndpoint || '';
+    form.embeddingModel = config.embeddingModel || '';
+    form.embeddingApiKey = config.embeddingApiKey || '';
+    form.rerankEndpoint = config.rerankEndpoint || '';
+    form.rerankModel = config.rerankModel || '';
+    form.rerankApiKey = config.rerankApiKey || '';
+    form.summaryIndexKeywordMinRows = config.summaryIndexKeywordMinRows;
+    form.topK = config.topK;
+    form.minScore = config.minScore;
+    form.recallCandidateLimit = config.recallCandidateLimit;
+    form.recentFixedInjectCount = config.recentFixedInjectCount;
+    form.vectorNamespace = config.vectorNamespace || 'chat';
+    form.summaryChunkSentenceCount = config.summaryChunkSentenceCount;
+    form.summaryIndexChunkChronicleBySentence = config.summaryIndexChunkChronicleBySentence === true;
+    form.hybridRetrievalEnabled = config.hybridRetrievalEnabled !== false;
+    form.summaryIndexArchiveMaxConcurrency = config.summaryIndexArchiveMaxConcurrency;
+    form.summaryIndexArchiveMaxInputChars = config.summaryIndexArchiveMaxInputChars;
+    form.summaryIndexArchiveEmbeddingConcurrency = config.summaryIndexArchiveEmbeddingConcurrency;
+    form.summaryIndexRollingDeltaEnabled = config.summaryIndexRollingDeltaEnabled === true;
+    form.summaryIndexRollingDeltaFoldThreshold = config.summaryIndexRollingDeltaFoldThreshold;
+    form.summaryIndexV2WriteEnabled = config.summaryIndexV2WriteEnabled === true;
+    form.summaryIndexV2WriteScopeAllowlistText = Array.isArray(config.summaryIndexV2WriteScopeAllowlist) ? config.summaryIndexV2WriteScopeAllowlist.join('\n') : '';
+    form.summaryIndexContentPackWriteEnabled = config.summaryIndexContentPackWriteEnabled === true;
+    form.summaryIndexContentPackWriteScopeAllowlistText = Array.isArray(config.summaryIndexContentPackWriteScopeAllowlist) ? config.summaryIndexContentPackWriteScopeAllowlist.join('\n') : '';
+    form.keywordApiPreset = config.keywordApiPreset || '';
+    form.keywordGenerationEnabled = config.keywordGenerationEnabled === true;
+    form.keywordContextPairCount = config.keywordContextPairCount;
+    form.keywordGenerationMaxAttempts = config.keywordGenerationMaxAttempts;
+    // 关键词提示词是全局设置；保存向量 API、切聊天触发的 refresh 不得重置未保存的编辑。
+    if (!promptDirty.value) {
+      promptSegments.value = cloneSegments(config.keywordPromptGroup);
+    }
+  }
+
+  function refresh(): void {
+    readFromConfig();
+    runValidation();
+  }
+
+  function runValidation(): boolean {
+    const validation = validateSummaryVectorIndexConfig_ACU();
+    validationErrors.value = validation.valid ? [] : [...validation.errors];
+    return validation.valid;
+  }
+
+  function setApiField<
+    K extends 'vectorNamespace' | 'keywordApiPreset',
+  >(key: K, raw: string | number): void {
+    const value = typeof raw === 'string' ? raw : String(raw ?? '');
+    const next = key.endsWith('ApiKey') ? value : value.trim();
+    (form as any)[key] = next;
+    const result = updateGlobalVectorMemoryConfigFields_ACU({ [key]: next });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+    runValidation();
+  }
+
+  function setNumberField<
+    K extends 'summaryIndexKeywordMinRows' | 'topK' | 'recallCandidateLimit'
+      | 'recentFixedInjectCount' | 'summaryChunkSentenceCount'
+      | 'summaryIndexArchiveMaxConcurrency' | 'summaryIndexArchiveMaxInputChars'
+      | 'summaryIndexArchiveEmbeddingConcurrency' | 'keywordContextPairCount'
+      | 'keywordGenerationMaxAttempts'
+      | 'summaryIndexRollingDeltaFoldThreshold',
+  >(key: K, raw: number | string): void {
+    if (key === 'recentFixedInjectCount') {
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value <= 0) {
+        const fallback = getDefaultRecentFixedInjectCount();
+        form.recentFixedInjectCount = Number.isFinite(value) ? Math.floor(value) : 0;
+        toast.warning(`固定写入必须是正整数，已重置为默认值 ${fallback}。`);
+        form.recentFixedInjectCount = fallback;
+        const result = updateGlobalVectorMemoryConfigFields_ACU({
+          recentFixedInjectCount: fallback,
+        });
+        if (!result.ok) {
+          toast.error(result.message || '保存失败。');
+          return;
+        }
+        runValidation();
+        return;
+      }
+    }
+    if (key === 'summaryIndexRollingDeltaFoldThreshold') {
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value <= 0) {
+        const fallback = getDefaultRollingDeltaFoldThreshold();
+        form.summaryIndexRollingDeltaFoldThreshold = fallback;
+        toast.warning(`滚动增量折叠阈值必须是正整数，已重置为默认值 ${fallback}。`);
+        const result = updateGlobalVectorMemoryConfigFields_ACU({
+          summaryIndexRollingDeltaFoldThreshold: fallback,
+        });
+        if (!result.ok) {
+          toast.error(result.message || '保存失败。');
+          return;
+        }
+        runValidation();
+        return;
+      }
+    }
+    const min = 1;
+    const fallback = 1;
+    const num = Math.max(min, Math.floor(Number(raw)) || fallback);
+    (form as any)[key] = num;
+    const result = updateGlobalVectorMemoryConfigFields_ACU({ [key]: num });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+    runValidation();
+  }
+
+  function setBooleanField<
+    K extends 'summaryIndexRollingDeltaEnabled' | 'summaryIndexV2WriteEnabled' | 'summaryIndexContentPackWriteEnabled'
+      | 'keywordGenerationEnabled' | 'summaryIndexChunkChronicleBySentence' | 'hybridRetrievalEnabled',
+  >(key: K, value: boolean): void {
+    const next = value === true;
+    (form as any)[key] = next;
+    const result = updateGlobalVectorMemoryConfigFields_ACU({ [key]: next });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+    runValidation();
+  }
+
+  function setV2WriteScopeAllowlist(raw: string): void {
+    const normalized = Array.from(new Set(String(raw || '')
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean)));
+    form.summaryIndexV2WriteScopeAllowlistText = normalized.join('\n');
+    const result = updateGlobalVectorMemoryConfigFields_ACU({ summaryIndexV2WriteScopeAllowlist: normalized });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+    runValidation();
+  }
+
+  function previewRecentFixedInjectCount(raw: number | string): void {
+    const value = Number(raw);
+    form.recentFixedInjectCount = Number.isFinite(value) ? Math.floor(value) : 0;
+  }
+
+  function setMinScore(raw: number | string): void {
+    let num = Number(raw);
+    if (!Number.isFinite(num)) num = 0;
+    if (num < 0) num = 0;
+    if (num > 1) num = 1;
+    form.minScore = num;
+    const result = updateGlobalVectorMemoryConfigFields_ACU({ minScore: num });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+    runValidation();
+  }
+
+  function addPromptSegment(position: 'top' | 'bottom'): void {
+    const seg: VectorMemoryKeywordPromptSegment_ACU = {
+      role: 'system',
+      content: '',
+      deletable: true,
+    };
+    const next = promptSegments.value.slice();
+    if (position === 'top') next.unshift(seg);
+    else next.push(seg);
+    promptSegments.value = next;
+    promptDirty.value = true;
+  }
+
+  function deletePromptSegment(index: number): void {
+    const target = promptSegments.value[index];
+    if (!target || target.deletable === false) return;
+    const next = promptSegments.value.slice();
+    next.splice(index, 1);
+    promptSegments.value = next;
+    promptDirty.value = true;
+  }
+
+  function updatePromptSegment(
+    index: number,
+    patch: Partial<VectorMemoryKeywordPromptSegment_ACU>,
+  ): void {
+    if (!promptSegments.value[index]) return;
+    const next = promptSegments.value.map((seg, i) => {
+      if (i !== index) return { ...seg };
+      return { ...seg, ...patch };
+    });
+    promptSegments.value = next;
+    promptDirty.value = true;
+  }
+
+  function savePromptGroup(): void {
+    const segs = prepareKeywordPromptGroup(promptSegments.value);
+
+    const result = updateGlobalVectorMemoryConfigFields_ACU({ keywordPromptGroup: segs });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+    promptSegments.value = cloneSegments(segs);
+    promptDirty.value = false;
+    notify('success', '关键词生成提示词已保存');
+  }
+
+
+  function resetPromptGroup(): void {
+    promptSegments.value = defaultKeywordPromptGroup();
+    promptDirty.value = true;
+    notify('warning', '已载入默认关键词提示词，保存后生效。');
+  }
+
+  function formatBytes(bytes: number): string {
+    const value = Math.max(0, Number(bytes) || 0);
+    if (value < 1024) return `${value} B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+    return `${(value / 1024 / 1024).toFixed(2)} MB`;
+  }
+
+  function formatTime(value: string): string {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString();
+  }
+
+  async function refreshIndexStatus(notify = false): Promise<void> {
+    statusLoading.value = true;
+    try {
+      const snapshot = getLatestSummaryVectorIndexSnapshotState_ACU();
+      const state = snapshot?.summaryVectorIndexState || null;
+      const [stats, health] = await Promise.all([
+        getSummaryVectorIndexStats_ACU(state?.manifest || null),
+        inspectSummaryVectorIndexHealth_ACU(),
+      ]);
+      indexStats.value = stats;
+      healthReport.value = health;
+      const stateRows = Array.isArray(state?.rows)
+        ? state.rows.filter((row: any) => row?.status !== 'removed').length
+        : 0;
+      const stateChunks = Array.isArray(state?.chunks) ? state.chunks.length : 0;
+      displayRowCount.value = stateRows > 0 ? stateRows : stats.rowCount;
+      displayChunkCount.value = stateChunks > 0 ? stateChunks : stats.chunkCount;
+      if (notify) toast.success('交火索引状态已刷新。');
+    } catch (error: any) {
+      toast.error(`交火索引状态读取失败：${error?.message || '未知错误'}`);
+    } finally {
+      statusLoading.value = false;
+    }
+  }
+
+  async function clearIndexCache(): Promise<void> {
+    if (maintenanceBusy.value) return;
+    maintenanceBusy.value = true;
+    try {
+      const fullyCleared = await clearAllSummaryVectorIndexCaches_ACU();
+      // 归档队列（flushTasks）此前无人清理，别的 scope 的残留失败任务会永久挂在状态面板上。
+      // 与缓存清理一并处理：有残留失败时必须走 warning，不允许显示成功。
+      const flushQueues = await clearAllSummaryVectorIndexFlushQueues_ACU();
+      await refreshIndexStatus(false);
+      const cleared = Math.max(0, Number(flushQueues?.clearedCount) || 0);
+      const queueNote = `归档队列一并处理（清理 ${cleared} 条残留）`;
+      // 三种未清干净的原因必须分别措辞：把"没加载聊天"说成"存储不可用、请重试"是谎报，
+      // 而且不加载聊天时重试永远不会成功。
+      const reason = flushQueues?.reason;
+      const noScopeHint = reason === 'no_current_scope' || reason === 'tombstone_failed';
+      if (fullyCleared === false || flushQueues?.failed) {
+        const cause = noScopeHint
+          ? '未加载聊天或找不到纪要表，无法定位归档队列所属会话，本次未处理队列（打开聊天后可再清）'
+          : reason === 'residual_left'
+            ? '仍有残留任务未清掉'
+            : '部分存储不可用，请重试';
+        notify('warning', `交火索引缓存未能完全清空（${cause}，${queueNote}）。权威外置文件和聊天记录不会被删除。`, { muteable: false });
+      } else {
+        notify('success', `交火索引临时缓存与热缓存已清空，${queueNote}。权威外置文件和聊天记录不会被删除。`, { muteable: false });
+      }
+    } catch (error: any) {
+      notify('error', `清空交火索引缓存失败：${error?.message || '未知错误'}`, { muteable: false });
+    } finally {
+      maintenanceBusy.value = false;
+    }
+  }
+
+  async function deleteCurrentIndex(scope?: ChatActionScope_ACU | null): Promise<void> {
+    if (maintenanceBusy.value) return;
+    // 确认的是弹窗时那个聊天的索引；确认期间切了聊天就不删。
+    if (!isChatActionScopeCurrent_ACU(scope)) {
+      notify('warning', CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, { muteable: false, durationMs: 6000 });
+      return;
+    }
+    maintenanceBusy.value = true;
+    try {
+      const changed = await deleteCurrentSummaryVectorIndexFromChat_ACU();
+      await refreshIndexStatus(false);
+      notify(
+        changed ? 'success' : 'info',
+        changed
+          ? '当前聊天的交火索引已删除。需要使用时请重新构建。'
+          : '当前聊天没有可删除的交火索引。',
+        { muteable: false },
+      );
+    } catch (error: any) {
+      notify('error', `删除当前交火索引失败：${error?.message || '未知错误'}`, { muteable: false });
+    } finally {
+      maintenanceBusy.value = false;
+    }
+  }
+
+  async function migrateLegacyIndex(): Promise<void> {
+    if (maintenanceBusy.value || buildBusy.value) return;
+    maintenanceBusy.value = true;
+    progressToastId = null;
+    notifyProgress('正在检查旧交火索引...');
+    try {
+      const report = await inspectSummaryVectorIndexHealth_ACU();
+      const legacyCount = report.legacyManifestCount || 0;
+      if (legacyCount === 0) {
+        notify('info', '当前没有可迁移的旧交火索引。', { muteable: false });
+        return;
+      }
+
+      // 召回只读新版镜像：旧版指针迁移无效，直接按当前纪要表重建（顺带清掉旧版字段）。
+      notifyProgress('正在按当前纪要表重建交火索引...');
+      const result = await rebuildCurrentSummaryVectorIndexNow_ACU({ reason: 'initial' });
+      await refreshIndexStatus(false);
+      if (result.success && !result.skipped) {
+        notify('success', `旧交火索引已重建为新版索引：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个 chunks。`, { muteable: false });
+        return;
+      }
+
+      const reason = result.errors?.length
+        ? result.errors.join('；')
+        : (result.reason || '无可迁移内容');
+      notify(result.success ? 'info' : 'warning', `旧交火索引迁移未执行：${reason}`, { muteable: false });
+    } catch (error: any) {
+      notify('error', `旧交火索引迁移失败：${error?.message || '未知错误'}`, { muteable: false });
+    } finally {
+      maintenanceBusy.value = false;
+    }
+  }
+
+  async function buildNow(): Promise<void> {
+    if (buildBusy.value) return;
+    buildBusy.value = true;
+    progressToastId = null;
+    notifyProgress('正在重建交火索引快照...');
+    try {
+      const result = await rebuildCurrentSummaryVectorIndexNow_ACU();
+      if (result.success && !result.skipped) {
+        notify('success', `交火索引快照重建完成：${result.indexedRowCount || 0} 行，${result.chunkCount || 0} 个 chunks。`, { muteable: false });
+        await refreshIndexStatus(false);
+        return;
+      }
+      const reason = result.errors?.length
+        ? result.errors.join('；')
+        : (result.reason || '无可重建内容');
+      notify(result.success ? 'info' : 'error', `交火索引快照未完成：${reason}`, { muteable: false });
+    } catch (error: any) {
+      notify('error', `交火索引快照重建失败：${error?.message || '未知错误'}`, { muteable: false });
+    } finally {
+      buildBusy.value = false;
+    }
+  }
+
+  const hasValidationErrors = computed(() => validationErrors.value.length > 0);
+  const currentStatusKey = computed(() => indexStats.value?.status || 'none');
+  const statusLabel = computed(() => STATUS_LABELS[currentStatusKey.value] || currentStatusKey.value);
+  const statusVariant = computed<BadgeVariant>(() => STATUS_VARIANTS[currentStatusKey.value] || 'neutral');
+  const statusStatsItems = computed<VectorIndexStatsItem[]>(() => {
+    const stats = indexStats.value;
+    return [
+      { label: '索引 ID', value: stats?.indexId || '—', key: 'indexId' },
+      { label: '后端', value: stats?.backend || 'none' },
+      { label: '行 / 分片', value: `${displayRowCount.value} / ${displayChunkCount.value}` },
+      { label: 'Base / Delta', value: `${stats?.baseShardCount || 0} / ${stats?.deltaShardCount || 0}` },
+      { label: 'Tombstone', value: `${stats?.tombstoneRowCount || 0} 行 / ${stats?.tombstoneChunkCount || 0} 块` },
+      { label: '外置体积', value: formatBytes(stats?.externalTotalBytes || 0) },
+      { label: '缓存体积', value: formatBytes(stats?.cacheTotalBytes || 0) },
+      {
+        label: '归档队列',
+        value: `${(stats?.flushTaskDirtyCount || 0) + (stats?.flushTaskQueuedCount || 0) + (stats?.flushTaskFlushingCount || 0)} 等待 / ${stats?.flushTaskFailedCount || 0} 失败`,
+        key: 'flushQueue',
+      },
+      {
+        label: 'Legacy 待迁移',
+        value: healthReport.value?.legacyManifestCount || 0,
+      },
+      { label: '更新时间', value: formatTime(stats?.updatedAt || ''), key: 'updatedAt' },
+      {
+        label: '身份健康',
+        // 内容最长，放最后并占两格：11 项正好 12 格，2/3/4 列都整行排满，且不打乱前面各项顺序
+        wide: true,
+        value: `${healthReport.value?.status || 'unknown'} / ${healthReport.value?.identityMismatchCount || 0} identity / ${healthReport.value?.pathIdentityCollisionCount || 0} collision / ${healthReport.value?.checksumMismatchCount || 0} checksum`,
+      },
+    ];
+  });
+  const promptTemplateMode = computed<'default' | 'custom'>(() =>
+    promptFingerprint(promptSegments.value) === promptFingerprint(defaultKeywordPromptGroup())
+      ? 'default'
+      : 'custom',
+  );
+
+  refresh();
+
+  return {
+    form,
+    promptSegments,
+    promptDirty,
+    message,
+    validationErrors,
+    hasValidationErrors,
+    buildBusy,
+    maintenanceBusy,
+    statusLoading,
+    indexStats,
+    healthReport,
+    statusLabel,
+    statusVariant,
+    statusStatsItems,
+    promptTemplateMode,
+    refresh,
+    refreshIndexStatus,
+    clearIndexCache,
+    deleteCurrentIndex,
+    migrateLegacyIndex,
+    previewRecentFixedInjectCount,
+    setApiField,
+    setNumberField,
+    setBooleanField,
+    setV2WriteScopeAllowlist,
+    setMinScore,
+    addPromptSegment,
+    deletePromptSegment,
+    updatePromptSegment,
+    savePromptGroup,
+    resetPromptGroup,
+    buildNow,
+  };
+}

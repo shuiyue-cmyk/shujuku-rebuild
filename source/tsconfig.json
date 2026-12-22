@@ -20,7 +20,8 @@
       "@core/*": ["./src/core/*"],
       "@data/*": ["./src/data/*"],
       "@services/*": ["./src/services/*"],
-      "@ui/*": ["./src/ui/*"]
+      "@presentation-v2/*": ["./src/presentation-v2/*"],
+      "@presentation-v3/*": ["./src/presentation-v3/*"]
     },
     "types": ["function", "iframe", "jquery", "sql-js", "vue-shim"],
     "typeRoots": ["./@types", "./node_modules/@types"]
