@@ -6,6 +6,7 @@
  * - `TemplateEvalContext`: per-evaluation variable store (random/calc/max/min/dbSql)
  * - `evaluateNumericTags`: `<random>`, `<calc>`, `<max>`, `<min>` + safe arithmetic parser
  * - `evaluateIfBlocks`: recursive `[if ...][else][/if]` and `<if ...><else></if>`
+ * - `evaluateCondExpression`: legacy unified `cond` expression engine (safe recursive descent)
  * - `evaluateDbSqlVariables`: read-only `{[sql ...]}` and `{[db.table...]}` evaluator
  *
  * Zero global mutable state, zero `eval`/`new Function`, zero imports outside core.
@@ -461,45 +462,205 @@ export function evaluateArithmeticExpression(expr: string): ArithResult {
 
 // ─── Catalog Cell Lookup ────────────────────────────────────────────────────
 
+/** Converts full-width comparison operators to half-width (legacy `normalizeOperators_ACU`). */
+export function normalizeOperators(expression: string): string {
+  if (!expression) return expression;
+  return expression
+    .replace(/＞/g, '>')
+    .replace(/＜/g, '<')
+    .replace(/＝/g, '==')
+    .replace(/≥/g, '>=')
+    .replace(/≦/g, '<=')
+    .replace(/≤/g, '<=')
+    .replace(/≠/g, '!=');
+}
+
+interface TopLevelComparison {
+  readonly index: number;
+  readonly operator: string;
+  readonly left: string;
+  readonly right: string;
+}
+
+/**
+ * Finds the first comparison operator at paren/bracket depth 0 outside quotes.
+ * Recognizes ASCII and full-width operators; `=`/`===` normalize to `==`.
+ */
+function findTopLevelComparison(expr: string): TopLevelComparison | null {
+  const fullWidthOps: ReadonlyArray<readonly [string, string]> = [
+    ['\uFF1E\uFF1D', '>='],
+    ['\u2265', '>='],
+    ['\uFF1C\uFF1D', '<='],
+    ['\u2266', '<='],
+    ['\u2264', '<='],
+    ['\u2260', '!='],
+    ['\uFF1D\uFF1D', '=='],
+    ['\uFF1E', '>'],
+    ['\uFF1C', '<'],
+    ['\uFF1D', '=='],
+  ];
+  const asciiOps = ['>=', '<=', '!=', '===', '==', '<>', '>', '<', '='] as const;
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i]!;
+    if (quote) {
+      if (ch === quote && expr[i - 1] !== '\\') {
+        if (expr[i + 1] === quote) i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0) continue;
+    let matched: string | null = null;
+    let normalized = '';
+    for (const [fw, fwNorm] of fullWidthOps) {
+      if (expr.startsWith(fw, i)) {
+        matched = fw;
+        normalized = fwNorm;
+        break;
+      }
+    }
+    if (!matched) {
+      for (const op of asciiOps) {
+        if (expr.startsWith(op, i)) {
+          matched = op;
+          normalized = op === '=' || op === '===' ? '==' : op;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      // Standalone `!` (negation) is not an operator; `!=` already matched above.
+      return {
+        index: i,
+        operator: normalized,
+        left: expr.slice(0, i),
+        right: expr.slice(i + matched.length),
+      };
+    }
+  }
+  return null;
+}
+
+function findSheetByName(catalog: TableCatalog | undefined, tableName: string): TableSheet | null {
+  if (!catalog) return null;
+  const targetTable = tableName.trim();
+  if (!targetTable) return null;
+  for (const key of Object.keys(catalog)) {
+    if (!isSheetKey(key)) continue;
+    const candidate = catalog[key];
+    if (!candidate || typeof candidate !== 'object' || !('content' in candidate)) continue;
+    const s = candidate as TableSheet;
+    if (String(s.name ?? '').trim() === targetTable || key === targetTable) {
+      return s;
+    }
+  }
+  return null;
+}
+
+function lookupCellExact(
+  sheet: TableSheet,
+  rowName: string,
+  colName: string,
+): { found: true; value: string } | { found: false } {
+  if (sheet.content.length < 2) return { found: false };
+  const headers = sheet.content[0];
+  if (!headers) return { found: false };
+  const colIdx = headers.findIndex(h => String(h ?? '').trim() === colName);
+  if (colIdx < 0) return { found: false };
+  for (let r = 1; r < sheet.content.length; r += 1) {
+    const row = sheet.content[r];
+    if (!row) continue;
+    // Legacy semantics: the row identifier may match in ANY cell of the row.
+    if (row.some(cell => String(cell ?? '').trim() === rowName)) {
+      const cell = row[colIdx];
+      return { found: true, value: cell === null || cell === undefined ? '' : String(cell) };
+    }
+  }
+  return { found: false };
+}
+
 function lookupCellValue(
   catalog: TableCatalog | undefined,
   tableName: string,
   rowName: string,
   colName: string,
 ): { found: true; value: string } | { found: false } {
-  if (!catalog) return { found: false };
-  const targetTable = tableName.trim();
   const targetRow = rowName.trim();
   const targetCol = colName.trim();
-  if (!targetTable || !targetRow || !targetCol) return { found: false };
+  if (!targetRow || !targetCol) return { found: false };
+  const sheet = findSheetByName(catalog, tableName);
+  if (!sheet) return { found: false };
+  const exact = lookupCellExact(sheet, targetRow, targetCol);
+  if (exact.found) return exact;
+  // Legacy fallback: tolerate row/col names written in swapped order.
+  return lookupCellExact(sheet, targetCol, targetRow);
+}
 
-  let sheet: TableSheet | null = null;
-  for (const key of Object.keys(catalog)) {
-    if (!isSheetKey(key)) continue;
-    const candidate = catalog[key];
-    if (!candidate || typeof candidate !== 'object' || !('content' in candidate)) continue;
-    const s = candidate as TableSheet;
-    if (s.name === targetTable || key === targetTable) {
-      sheet = s;
-      break;
+/**
+ * Legacy `cell:` expression evaluation (`evaluateCellExpression_ACU`):
+ * 3-part `table/row/col <op> value` (with row/col swap fallback) and
+ * 2-part fuzzy `table/name <op> value` (match by row label or column header).
+ * A missing table/cell yields `true` only for `!=`.
+ */
+export function evaluateCellExpression(expression: string, catalog?: TableCatalog): boolean {
+  if (!expression || typeof expression !== 'string') return false;
+  const expr = normalizeOperators(expression.trim());
+  if (!expr) return false;
+  const cmp = findTopLevelComparison(expr);
+  if (!cmp) return false;
+  const op = cmp.operator;
+  const parts = cmp.left.split('/').map(p => p.trim()).filter(Boolean);
+  if (parts.length < 2 || parts.length > 3) return false;
+  const right = cmp.right.trim();
+  const sheet = findSheetByName(catalog, parts[0]!);
+  if (!sheet || !Array.isArray(sheet.content) || sheet.content.length < 1) {
+    return op === '!=';
+  }
+  const headerRow = sheet.content[0];
+  if (!headerRow) return false;
+  const dataRows = sheet.content.slice(1);
+
+  if (parts.length === 3) {
+    const lookup = lookupCellValue(catalog, parts[0]!, parts[1]!, parts[2]!);
+    if (!lookup.found) return op === '!=';
+    return compareValues(lookup.value, op, right);
+  }
+
+  const targetName = parts[1]!;
+  const firstHeader = headerRow[0];
+  const rowNameIndex =
+    firstHeader === null || firstHeader === undefined || String(firstHeader).trim().toLowerCase() === 'row_id' ? 1 : 0;
+  let foundAnyCell = false;
+  const targetRow = dataRows.find(row => Array.isArray(row) && String(row[rowNameIndex] ?? '').trim() === targetName);
+  if (targetRow) {
+    foundAnyCell = true;
+    for (let colIdx = rowNameIndex + 1; colIdx < targetRow.length; colIdx += 1) {
+      if (compareValues(String(targetRow[colIdx] ?? ''), op, right)) return true;
     }
   }
-  if (!sheet || sheet.content.length < 2) return { found: false };
-
-  const headers = sheet.content[0]!;
-  const colIdx = headers.findIndex(h => String(h ?? '').trim() === targetCol);
-  if (colIdx < 0) return { found: false };
-
-  for (let r = 1; r < sheet.content.length; r += 1) {
-    const row = sheet.content[r];
-    if (!row) continue;
-    // Match by row_id (col 0) or first non-row_id label column (col 1)
-    if (String(row[0] ?? '').trim() === targetRow || String(row[1] ?? '').trim() === targetRow) {
-      const cell = row[colIdx];
-      return { found: true, value: cell === null || cell === undefined ? '' : String(cell) };
+  const colIndex = headerRow.findIndex(h => String(h ?? '').trim() === targetName);
+  if (colIndex !== -1) {
+    foundAnyCell = true;
+    for (const row of dataRows) {
+      if (!Array.isArray(row)) continue;
+      if (compareValues(String(row[colIndex] ?? ''), op, right)) return true;
     }
   }
-  return { found: false };
+  return foundAnyCell ? false : op === '!=';
 }
 
 // ─── Numeric Tags (<random>, <calc>, <max>, <min>) ──────────────────────────
@@ -694,12 +855,15 @@ export function evaluateNumericTags(
     return match;
   });
 
-  return evaluated.replace(/\$(random|calc|max|min):([a-zA-Z_][a-zA-Z0-9_]*)/gi, (match, kind: string, id: string) => {
+  return evaluated.replace(/\$(random|calc|max|min|v):([a-zA-Z_][a-zA-Z0-9_]*)/gi, (match, kind: string, id: string) => {
     switch (kind.toLowerCase()) {
       case 'random': return ctx.random.has(id) ? String(ctx.random.get(id)) : match;
       case 'calc': return ctx.calc.has(id) ? String(ctx.calc.get(id)) : match;
       case 'max': return ctx.max.has(id) ? String(ctx.max.get(id)) : match;
       case 'min': return ctx.min.has(id) ? String(ctx.min.get(id)) : match;
+      // $v: aliases defined by {[db...]}/{[sql...]} tags in an earlier message
+      // of the same turn resolve here even without any db tag in this message.
+      case 'v': return ctx.dbSql.has(id) ? String(ctx.dbSql.get(id)) : match;
       default: return match;
     }
   });
@@ -762,7 +926,8 @@ export function evaluateSeedExpression(
   return evalExpr(trimmed);
 }
 
-function compareValues(leftRaw: string, op: string, rightRaw: string): boolean {
+function compareValues(leftRaw: string, opRaw: string, rightRaw: string): boolean {
+  const op = normalizeOperators(opRaw.trim());
   const left = leftRaw.trim().replace(/^(['"])(.*)\1$/, '$2');
   const right = rightRaw.trim().replace(/^(['"])(.*)\1$/, '$2');
   const leftNum = Number(left);
@@ -771,6 +936,7 @@ function compareValues(leftRaw: string, op: string, rightRaw: string): boolean {
 
   switch (op) {
     case '==':
+    case '===':
     case '=':
       return numeric ? leftNum === rightNum : left === right;
     case '!=':
@@ -807,6 +973,8 @@ export interface DbSqlEvalOptions {
   readonly nameMapper: NameMapper;
   readonly ctx: TemplateEvalContext;
   readonly logger?: Logger;
+  /** Random source for `db.rand(...)` and inline `random:min-max` (defaults to `Math.random`). */
+  readonly rng?: () => number;
 }
 
 function formatQueryOutput(columns: readonly string[], values: readonly (readonly SqlCellValue[])[]): string {
@@ -830,6 +998,7 @@ function splitTopLevelArgs(argsStr: string): string[] {
   let current = '';
   let quote: string | null = null;
   let parenDepth = 0;
+  let bracketDepth = 0;
 
   for (let i = 0; i < argsStr.length; i += 1) {
     const ch = argsStr[i]!;
@@ -852,7 +1021,9 @@ function splitTopLevelArgs(argsStr: string): string[] {
     }
     if (ch === '(') parenDepth += 1;
     if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
-    if (ch === ',' && parenDepth === 0) {
+    if (ch === '[') bracketDepth += 1;
+    if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
       args.push(current.trim());
       current = '';
       continue;
@@ -941,24 +1112,136 @@ function parseOrmChain(expr: string): { tableName: string; calls: ParsedOrmCall[
   return calls.length > 0 ? { tableName, calls } : null;
 }
 
-const ALLOWED_FILTER_OPS = new Set(['=', '==', '!=', '<>', '>', '>=', '<', '<=', 'LIKE']);
+const ALLOWED_FILTER_OPS = new Set([
+  '=', '==', '!=', '<>', '>', '>=', '<', '<=',
+  'LIKE', 'NOT LIKE', 'IN', 'NOT IN', 'IS', 'IS NOT',
+]);
+
+function clampRngValue(rng: () => number): number {
+  const raw = rng();
+  return Math.min(0.9999999999999999, Math.max(0, Number.isFinite(raw) ? raw : 0));
+}
+
+/**
+ * Executes static legacy calls `db.expr(...)` / `db.rand(...)` / `db.calc(...)` /
+ * `db.max(...)` / `db.min(...)`. Returns null when the expression is not a static call.
+ */
+function executeStaticDbCall(
+  expr: string,
+  options: DbSqlEvalOptions,
+): EvalOutcome<string | number | boolean> | null {
+  const match = expr.match(/^db\.(expr|rand|calc|max|min)\s*\(([\s\S]*)\)\s*$/i);
+  if (!match) return null;
+  const method = match[1]!.toLowerCase();
+  const rawArgs = match[2]!.trim() ? splitTopLevelArgs(match[2]!) : [];
+  const logger = options.logger ?? NOOP_LOGGER;
+
+  if (method === 'rand') {
+    if (rawArgs.length < 2) return { ok: false, error: 'db.rand requires min and max arguments' };
+    let lo = Math.floor(Number(parseOrmLiteral(rawArgs[0]!)));
+    let hi = Math.floor(Number(parseOrmLiteral(rawArgs[1]!)));
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+      return { ok: false, error: `db.rand invalid bounds: ${rawArgs[0]}, ${rawArgs[1]}` };
+    }
+    if (lo > hi) { const tmp = lo; lo = hi; hi = tmp; }
+    const value = Math.floor(clampRngValue(options.rng ?? Math.random) * (hi - lo + 1)) + lo;
+    return { ok: true, value };
+  }
+
+  if (method === 'max' || method === 'min') {
+    const nums: number[] = [];
+    for (const raw of rawArgs) {
+      const parsed = parseOrmLiteral(raw);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        const n = Number(item);
+        if (Number.isFinite(n)) nums.push(n);
+      }
+    }
+    if (nums.length === 0) return { ok: false, error: `db.${method} requires numeric arguments` };
+    return { ok: true, value: method === 'max' ? Math.max(...nums) : Math.min(...nums) };
+  }
+
+  if (rawArgs.length !== 1) {
+    return { ok: false, error: `db.${method} requires exactly one argument` };
+  }
+  const argValue = parseOrmLiteral(rawArgs[0]!);
+  if (Array.isArray(argValue)) {
+    return { ok: false, error: `db.${method} argument must be a scalar expression` };
+  }
+  const argText = String(argValue ?? '').trim();
+
+  if (method === 'calc') {
+    if (!argText) return { ok: false, error: 'db.calc empty expression' };
+    if (/\$(?:v|random|calc|max|min):[a-zA-Z_][a-zA-Z0-9_]*/i.test(argText)) {
+      logger.warn('[template-vars] db.calc unresolved variable reference:', argText);
+      return { ok: false, error: `db.calc unresolved variable in expression: ${argText}` };
+    }
+    const calcResult = evaluateArithmeticExpression(argText);
+    if (!calcResult.ok) return calcResult;
+    return { ok: true, value: calcResult.value };
+  }
+
+  // db.expr(...): wrap in SELECT, translate display names, re-validate read-only.
+  if (!argText) return { ok: false, error: 'db.expr empty expression' };
+  const candidate = normalizeSqlStructure(`SELECT ${argText}`);
+  const translated = options.nameMapper.translateSql(candidate);
+  const check = validateReadOnlySql(translated);
+  if (!check.valid) {
+    return { ok: false, error: `Rejected db.expr SQL (${check.reason}): ${translated}` };
+  }
+  try {
+    const res = options.engine.query(translated, undefined, { readOnly: true });
+    const cell = res.values[0]?.[0];
+    if (cell === null || cell === undefined) return { ok: true, value: '' };
+    return { ok: true, value: typeof cell === 'number' ? cell : String(cell) };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
 
 function executeOrmChain(
   expr: string,
   options: DbSqlEvalOptions,
 ): EvalOutcome<string | number | boolean> {
-  const parsed = parseOrmChain(expr);
+  // Legacy inline replacement: `$v:name` (and other ctx refs) are substituted
+  // before parsing so e.g. where("col", ">", $v:min) queries with the real value.
+  const inlinedExpr = options.ctx.replaceVarReferences(expr.trim());
+
+  const staticResult = executeStaticDbCall(inlinedExpr, options);
+  if (staticResult) return staticResult;
+
+  const parsed = parseOrmChain(inlinedExpr);
   if (!parsed) {
     return { ok: false, error: `Invalid ORM expression: ${expr}` };
   }
 
   const physicalTable = options.nameMapper.resolveTableName(parsed.tableName);
   const quotedTable = formatSqlIdentifier(physicalTable);
-  const whereClauses: string[] = [];
-  const params: SqlCellValue[] = [];
+
+  interface WhereGroup {
+    clauses: string[];
+    params: SqlCellValue[];
+  }
+  const groups: WhereGroup[] = [{ clauses: [], params: [] }];
+  let currentGroup: WhereGroup = groups[0]!;
+  const pushClause = (clause: string, clauseParams: readonly SqlCellValue[] = []): void => {
+    currentGroup.clauses.push(clause);
+    currentGroup.params.push(...clauseParams);
+  };
+  const startOrGroup = (): void => {
+    if (currentGroup.clauses.length > 0) {
+      currentGroup = { clauses: [], params: [] };
+      groups.push(currentGroup);
+    }
+  };
+
   let orderClause = '';
   let limitVal: number | null = null;
   let offsetVal: number | null = null;
+  const groupByCols: string[] = [];
+  let havingExpr: string | null = null;
+  let distinctFlag = false;
   let terminal: ParsedOrmCall | null = null;
 
   const colSql = (colArg: SqlCellValue | SqlCellValue[] | undefined): string => {
@@ -966,50 +1249,114 @@ function executeOrmChain(
     const resolved = options.nameMapper.resolveColumnName(physicalTable, raw);
     return formatSqlIdentifier(resolved);
   };
+  const scalarParam = (val: SqlCellValue | SqlCellValue[]): SqlCellValue =>
+    Array.isArray(val) ? String(val) : val;
+
+  const addWhere = (call: ParsedOrmCall): string | null => {
+    if (call.args.length === 0) return null;
+    const col = colSql(call.args[0]);
+    if (call.args.length === 2) {
+      const val = call.args[1]!;
+      if (val === null) {
+        pushClause(`${col} IS NULL`);
+      } else if (Array.isArray(val)) {
+        if (val.length === 0) pushClause('1 = 0');
+        else pushClause(`${col} IN (${val.map(() => '?').join(', ')})`, val);
+      } else {
+        pushClause(`${col} = ?`, [val]);
+      }
+      return null;
+    }
+    const opRaw = String(call.args[1] ?? '=').trim().toUpperCase().replace(/\s+/g, ' ');
+    const op = opRaw === '==' ? '=' : opRaw;
+    if (!ALLOWED_FILTER_OPS.has(op)) {
+      return `Disallowed where operator: ${opRaw}`;
+    }
+    const val = call.args[2]!;
+    if (op === 'IN' || op === 'NOT IN') {
+      const list: SqlCellValue[] = Array.isArray(val) ? val : val === null ? [] : [val];
+      if (list.length === 0) {
+        if (op === 'IN') pushClause('1 = 0');
+      } else {
+        pushClause(`${col} ${op} (${list.map(() => '?').join(', ')})`, list);
+      }
+      return null;
+    }
+    if (op === 'IS' || op === 'IS NOT') {
+      if (val === null) {
+        pushClause(op === 'IS' ? `${col} IS NULL` : `${col} IS NOT NULL`);
+      } else {
+        pushClause(`${col} ${op} ?`, [scalarParam(val)]);
+      }
+      return null;
+    }
+    if (val === null) {
+      if (op === '=') pushClause(`${col} IS NULL`);
+      else if (op === '!=' || op === '<>') pushClause(`${col} IS NOT NULL`);
+      else pushClause(`${col} ${op} ?`, [null]);
+      return null;
+    }
+    pushClause(`${col} ${op} ?`, [scalarParam(val)]);
+    return null;
+  };
 
   for (const call of parsed.calls) {
     switch (call.method) {
       case 'where': {
-        if (call.args.length === 2) {
-          const val = call.args[1];
-          if (val === null) {
-            whereClauses.push(`${colSql(call.args[0])} IS NULL`);
-          } else if (!Array.isArray(val)) {
-            whereClauses.push(`${colSql(call.args[0])} = ?`);
-            params.push(val ?? null);
-          }
-        } else if (call.args.length >= 3) {
-          const opRaw = String(call.args[1] ?? '=').trim().toUpperCase();
-          const op = opRaw === '==' ? '=' : opRaw;
-          if (!ALLOWED_FILTER_OPS.has(op)) {
-            return { ok: false, error: `Disallowed where operator: ${opRaw}` };
-          }
-          const val = call.args[2];
-          whereClauses.push(`${colSql(call.args[0])} ${op} ?`);
-          params.push(Array.isArray(val) ? String(val) : (val ?? null));
-        }
+        const err = addWhere(call);
+        if (err) return { ok: false, error: err };
+        break;
+      }
+      case 'orWhere': {
+        startOrGroup();
+        const err = addWhere(call);
+        if (err) return { ok: false, error: err };
         break;
       }
       case 'whereNull':
-        whereClauses.push(`${colSql(call.args[0])} IS NULL`);
+        pushClause(`${colSql(call.args[0])} IS NULL`);
         break;
       case 'whereNotNull':
-        whereClauses.push(`${colSql(call.args[0])} IS NOT NULL`);
+        pushClause(`${colSql(call.args[0])} IS NOT NULL`);
         break;
       case 'whereLike': {
         const val = call.args[1];
-        whereClauses.push(`${colSql(call.args[0])} LIKE ?`);
-        params.push(Array.isArray(val) ? String(val) : (val ?? ''));
+        pushClause(`${colSql(call.args[0])} LIKE ?`, [scalarParam(val ?? '')]);
         break;
       }
-      case 'whereIn': {
-        const list = Array.isArray(call.args[1]) ? call.args[1] : [];
+      case 'whereIn':
+      case 'whereNotIn': {
+        const listArg = call.args[1];
+        const list: SqlCellValue[] = Array.isArray(listArg) ? listArg : listArg === null || listArg === undefined ? [] : [listArg];
         if (list.length === 0) {
-          whereClauses.push('1 = 0');
+          if (call.method === 'whereIn') pushClause('1 = 0');
         } else {
-          whereClauses.push(`${colSql(call.args[0])} IN (${list.map(() => '?').join(', ')})`);
-          params.push(...list);
+          const op = call.method === 'whereIn' ? 'IN' : 'NOT IN';
+          pushClause(`${colSql(call.args[0])} ${op} (${list.map(() => '?').join(', ')})`, list);
         }
+        break;
+      }
+      case 'whereBetween': {
+        let lo: SqlCellValue = scalarParam(call.args[1] ?? null);
+        let hi: SqlCellValue = scalarParam(call.args[2] ?? null);
+        if (typeof lo === 'number' && typeof hi === 'number' && lo > hi) {
+          const tmp = lo; lo = hi; hi = tmp;
+        }
+        pushClause(`${colSql(call.args[0])} BETWEEN ? AND ?`, [lo, hi]);
+        break;
+      }
+      case 'groupBy':
+        groupByCols.push(colSql(call.args[0]));
+        break;
+      case 'distinct':
+        distinctFlag = true;
+        break;
+      case 'having': {
+        const rawExpr = String(call.args[0] ?? '');
+        if (rawExpr.includes(';')) {
+          return { ok: false, error: '[ORM] having expression must not contain a semicolon' };
+        }
+        havingExpr = options.nameMapper.translateSql(rawExpr.trim());
         break;
       }
       case 'orderBy': {
@@ -1037,6 +1384,8 @@ function executeOrmChain(
       case 'max':
       case 'min':
       case 'exists':
+      case 'value':
+      case 'toSQL':
         terminal = call;
         break;
       default:
@@ -1048,39 +1397,67 @@ function executeOrmChain(
     return { ok: false, error: `ORM chain missing terminal method: ${expr}` };
   }
 
-  const whereSql = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(' AND ')}` : '';
+  const activeGroups = groups.filter(g => g.clauses.length > 0);
+  const params: SqlCellValue[] = activeGroups.flatMap(g => g.params);
+  const whereSql =
+    activeGroups.length === 0
+      ? ''
+      : activeGroups.length === 1
+        ? ` WHERE ${activeGroups[0]!.clauses.join(' AND ')}`
+        : ` WHERE ${activeGroups.map(g => `(${g.clauses.join(' AND ')})`).join(' OR ')}`;
+  const groupHavingSql =
+    `${groupByCols.length > 0 ? ` GROUP BY ${groupByCols.join(', ')}` : ''}` +
+    `${havingExpr ? ` HAVING ${havingExpr}` : ''}`;
+  const distinctSql = distinctFlag ? 'DISTINCT ' : '';
+  const limitOffsetSql = (forceLimitOne = false): string => {
+    if (forceLimitOne) return ' LIMIT 1';
+    if (limitVal !== null && offsetVal !== null) return ` LIMIT ${limitVal} OFFSET ${offsetVal}`;
+    if (limitVal !== null) return ` LIMIT ${limitVal}`;
+    if (offsetVal !== null) return ` LIMIT -1 OFFSET ${offsetVal}`;
+    return '';
+  };
+
   let sql = '';
-  let isNumericResult = false;
+  let resultKind: 'rows' | 'numeric' | 'exists' | 'value' = 'rows';
 
   switch (terminal.method) {
+    case 'toSQL':
+      return { ok: true, value: `SELECT ${distinctSql}* FROM ${quotedTable}${whereSql}${groupHavingSql}${orderClause}${limitOffsetSql()}` };
     case 'count':
-      sql = `SELECT COUNT(*) AS cnt FROM ${quotedTable}${whereSql}`;
-      isNumericResult = true;
+      sql = `SELECT COUNT(*) AS cnt FROM ${quotedTable}${whereSql}${groupHavingSql}`;
+      resultKind = 'numeric';
       break;
     case 'exists':
-      sql = `SELECT 1 FROM ${quotedTable}${whereSql} LIMIT 1`;
+      sql = `SELECT 1 FROM ${quotedTable}${whereSql}${groupHavingSql} LIMIT 1`;
+      resultKind = 'exists';
       break;
     case 'sum':
     case 'avg':
     case 'max':
     case 'min': {
       const agg = terminal.method.toUpperCase();
-      sql = `SELECT ${agg}(${colSql(terminal.args[0])}) AS val FROM ${quotedTable}${whereSql}`;
-      isNumericResult = true;
+      sql = `SELECT ${agg}(${colSql(terminal.args[0])}) AS val FROM ${quotedTable}${whereSql}${groupHavingSql}`;
+      resultKind = 'numeric';
+      break;
+    }
+    case 'value': {
+      const rawExpr = String(terminal.args[0] ?? '').trim();
+      if (!rawExpr) return { ok: false, error: 'ORM value() requires an expression argument' };
+      const translatedExpr = options.nameMapper.translateSql(rawExpr);
+      sql = `SELECT ${translatedExpr} FROM ${quotedTable}${whereSql}${groupHavingSql}${orderClause}${limitOffsetSql()}`;
+      resultKind = 'value';
       break;
     }
     case 'first': {
       const selectCols = terminal.args.length > 0 ? terminal.args.map(colSql).join(', ') : '*';
-      sql = `SELECT ${selectCols} FROM ${quotedTable}${whereSql}${orderClause} LIMIT 1`;
+      sql = `SELECT ${distinctSql}${selectCols} FROM ${quotedTable}${whereSql}${groupHavingSql}${orderClause} LIMIT 1`;
       break;
     }
     case 'get':
     case 'list':
     case 'all': {
       const selectCols = terminal.args.length > 0 ? terminal.args.map(colSql).join(', ') : '*';
-      const limitSql = limitVal !== null ? ` LIMIT ${limitVal}` : '';
-      const offsetSql = offsetVal !== null ? ` OFFSET ${offsetVal}` : '';
-      sql = `SELECT ${selectCols} FROM ${quotedTable}${whereSql}${orderClause}${limitSql}${offsetSql}`;
+      sql = `SELECT ${distinctSql}${selectCols} FROM ${quotedTable}${whereSql}${groupHavingSql}${orderClause}${limitOffsetSql()}`;
       break;
     }
     default:
@@ -1094,12 +1471,17 @@ function executeOrmChain(
 
   try {
     const res = options.engine.query(sql, params, { readOnly: true });
-    if (terminal.method === 'exists') {
+    if (resultKind === 'exists') {
       return { ok: true, value: res.values.length > 0 };
     }
-    if (isNumericResult) {
+    if (resultKind === 'numeric') {
       const cell = res.values[0]?.[0];
       return { ok: true, value: cell === null || cell === undefined ? 0 : Number(cell) };
+    }
+    if (resultKind === 'value') {
+      const cell = res.values[0]?.[0];
+      if (cell === null || cell === undefined) return { ok: true, value: '' };
+      return { ok: true, value: typeof cell === 'number' ? cell : String(cell) };
     }
     return { ok: true, value: formatQueryOutput(res.columns, res.values) };
   } catch (error) {
@@ -1139,10 +1521,59 @@ function executeRawReadOnlySql(
   }
 }
 
-function splitTagAlias(expr: string): { expr: string; alias: string | null } {
-  const match = expr.match(/^([\s\S]*?)\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*$/i);
-  if (!match) return { expr: expr.trim(), alias: null };
-  return { expr: match[1]!.trim(), alias: match[2]! };
+function scanSqlLexState(text: string, upto: number): { depth: number; inQuote: boolean } {
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = 0; i < upto; i += 1) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === quote && text[i - 1] !== '\\') {
+        if (text[i + 1] === quote) i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    else if (ch === '(' || ch === '[') depth += 1;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+  }
+  return { depth, inQuote: quote !== null };
+}
+
+function splitTagAlias(expr: string, kind: 'db' | 'sql'): { expr: string; alias: string | null } {
+  const trimmed = expr.trim();
+  if (kind === 'sql') {
+    // Only a quoted SQL literal may carry a template alias after its closing
+    // quote. Unquoted SQL is taken verbatim so a trailing SQL `AS display`
+    // column alias is never mistaken for a template variable alias.
+    const quote = trimmed[0];
+    if (quote !== '"' && quote !== "'") return { expr: trimmed, alias: null };
+    let close = -1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === quote && trimmed[i - 1] !== '\\') {
+        if (trimmed[i + 1] === quote) {
+          i += 1;
+          continue;
+        }
+        close = i;
+        break;
+      }
+    }
+    if (close < 0) return { expr: trimmed, alias: null };
+    const tail = trimmed.slice(close + 1);
+    const aliasMatch = tail.match(/^\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*$/i);
+    if (!aliasMatch) return { expr: trimmed, alias: null };
+    return { expr: trimmed.slice(0, close + 1).trim(), alias: aliasMatch[1]! };
+  }
+
+  // ORM expressions: the alias `as` must sit at top level (outside quotes and
+  // argument parentheses), e.g. `db.t.where("x as y").get("z") as var`.
+  const aliasMatch = trimmed.match(/^([\s\S]*?)\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*$/i);
+  if (!aliasMatch) return { expr: trimmed, alias: null };
+  const exprPart = aliasMatch[1]!;
+  const state = scanSqlLexState(trimmed, exprPart.length);
+  if (state.inQuote || state.depth !== 0) return { expr: trimmed, alias: null };
+  return { expr: exprPart.trim(), alias: aliasMatch[2]! };
 }
 
 /**
@@ -1208,7 +1639,7 @@ export function evaluateDbSqlVariables(
     cursor = end;
 
     if (inner.startsWith('db.')) {
-      const { expr, alias } = splitTagAlias(inner);
+      const { expr, alias } = splitTagAlias(inner, 'db');
       const evalRes = executeOrmChain(expr, options);
       if (!evalRes.ok) {
         logger.warn('[template-vars] db query rejected/failed:', evalRes.error);
@@ -1224,15 +1655,32 @@ export function evaluateDbSqlVariables(
       }
     } else if (/^sql\s+/i.test(inner)) {
       const body = inner.replace(/^sql\s+/i, '');
-      const { expr, alias } = splitTagAlias(body);
-      const evalRes = executeRawReadOnlySql(expr, options);
+      const { expr, alias } = splitTagAlias(body, 'sql');
+      let effectiveAlias = alias;
+      let evalRes = executeRawReadOnlySql(expr, options);
+      if (!evalRes.ok && !effectiveAlias) {
+        const trailingAliasMatch = body
+          .trim()
+          .match(/^([\s\S]*?)\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*$/i);
+        if (trailingAliasMatch) {
+          const candidateExpr = trailingAliasMatch[1]!.trim();
+          const state = scanSqlLexState(body.trim(), trailingAliasMatch[1]!.length);
+          if (!state.inQuote && state.depth === 0) {
+            const fallbackRes = executeRawReadOnlySql(candidateExpr, options);
+            if (fallbackRes.ok) {
+              evalRes = fallbackRes;
+              effectiveAlias = trailingAliasMatch[2]!;
+            }
+          }
+        }
+      }
       if (!evalRes.ok) {
         logger.warn('[template-vars] sql query rejected/failed:', evalRes.error);
         result += fullTag;
         continue;
       }
-      if (alias) {
-        options.ctx.dbSql.set(alias, evalRes.value);
+      if (effectiveAlias) {
+        options.ctx.dbSql.set(effectiveAlias, evalRes.value);
       } else {
         result += evalRes.value;
       }
@@ -1248,13 +1696,444 @@ export function evaluateDbSqlVariables(
 
 export interface IfBlockEvalOptions {
   readonly seedContent?: string;
+  /** Alias for `seedContent`: combined latest user/AI text matched by seed/keyword/regex conditions. */
+  readonly allText?: string;
   readonly plotContent?: string;
   readonly catalog?: TableCatalog;
+  /** Alias for `catalog`. */
+  readonly tableData?: TableCatalog;
   readonly ctx?: TemplateEvalContext;
+  /** Alias for `ctx`. */
+  readonly vars?: TemplateEvalContext;
   readonly engine?: ISqliteEngine;
   readonly nameMapper?: NameMapper;
   readonly maxNestingDepth?: number;
+  /** Random source for inline `random:min-max` conditions (defaults to `Math.random`). */
+  readonly rng?: () => number;
   readonly logger?: Logger;
+}
+
+/** Fills canonical option fields from their aliases (`allText`, `tableData`, `vars`). */
+function normalizeIfOptions(options: IfBlockEvalOptions): IfBlockEvalOptions {
+  return {
+    ...options,
+    seedContent: options.seedContent ?? options.allText,
+    catalog: options.catalog ?? options.tableData,
+    ctx: options.ctx ?? options.vars,
+  };
+}
+
+function seedTextsOf(options: IfBlockEvalOptions): { seedText: string; plotText: string } {
+  return {
+    seedText: options.seedContent ?? '',
+    plotText: options.plotContent ?? '',
+  };
+}
+
+function evaluateRegexCondition(expression: string, options: IfBlockEvalOptions): boolean {
+  const logger = options.logger ?? NOOP_LOGGER;
+  const { seedText, plotText } = seedTextsOf(options);
+  const trimmed = expression.trim();
+  if (!trimmed) return false;
+  const literalMatch = trimmed.match(/^\/(.+)\/([dgimsuvy]*)$/s);
+  try {
+    const re = literalMatch
+      ? new RegExp(literalMatch[1]!, literalMatch[2]!)
+      : new RegExp(trimmed, 'i');
+    return re.test(`${seedText}\n${plotText}`);
+  } catch (error) {
+    logger.warn('[template-vars] invalid regex condition:', trimmed, error);
+    return false;
+  }
+}
+
+function evaluateNumericSubCondition(
+  rest: string,
+  kind: 'random' | 'calc' | 'max' | 'min',
+  options: IfBlockEvalOptions,
+): boolean {
+  const logger = options.logger ?? NOOP_LOGGER;
+  const expr = normalizeOperators(rest.trim());
+  if (!expr) return false;
+  const cmp = findTopLevelComparison(expr);
+  if (!cmp) {
+    logger.warn(`[template-vars] ${kind} condition missing comparison operator:`, rest);
+    return false;
+  }
+  const ref = cmp.left.trim().replace(/^(['"])(.*)\1$/, '$2');
+  let value: number | null = null;
+  if (kind === 'random') {
+    const inline = ref.match(/^(-?\d+)-(-?\d+)$/);
+    if (inline) {
+      const min = Number.parseInt(inline[1]!, 10);
+      const max = Number.parseInt(inline[2]!, 10);
+      value = Math.floor(clampRngValue(options.rng ?? Math.random) * (Math.abs(max - min) + 1)) + Math.min(min, max);
+    } else {
+      value = options.ctx?.random.get(ref) ?? null;
+    }
+  } else if (kind === 'calc') {
+    value = options.ctx?.calc.get(ref) ?? null;
+  } else if (kind === 'max') {
+    value = options.ctx?.max.get(ref) ?? null;
+  } else {
+    value = options.ctx?.min.get(ref) ?? null;
+  }
+  if (value === null || value === undefined) {
+    logger.warn(`[template-vars] ${kind} condition variable not found:`, ref);
+    return false;
+  }
+  const expected = parseFloat(cmp.right.trim());
+  if (!Number.isFinite(expected)) {
+    logger.warn(`[template-vars] ${kind} condition invalid comparison value:`, cmp.right);
+    return false;
+  }
+  return compareValues(String(value), cmp.operator, String(expected));
+}
+
+function evaluateVarSubCondition(rest: string, options: IfBlockEvalOptions): boolean {
+  const logger = options.logger ?? NOOP_LOGGER;
+  const expr = normalizeOperators(rest.trim());
+  if (!expr) return false;
+  const cmp = findTopLevelComparison(expr);
+  const name = (cmp ? cmp.left : expr).trim().replace(/^(['"])(.*)\1$/, '$2');
+  if (!options.ctx?.dbSql.has(name)) {
+    logger.warn('[template-vars] var condition variable not found:', name);
+    return false;
+  }
+  const value = options.ctx.dbSql.get(name)!;
+  if (!cmp) return isTruthyValue(value);
+  return compareValues(String(value), cmp.operator, cmp.right.trim());
+}
+
+function evaluateDbSubCondition(rest: string, options: IfBlockEvalOptions): boolean {
+  const logger = options.logger ?? NOOP_LOGGER;
+  if (!options.engine || !options.nameMapper || !options.ctx) {
+    logger.warn('[template-vars] db condition requires engine, nameMapper, and ctx');
+    return false;
+  }
+  const trimmed = rest.trim();
+  if (!trimmed) return false;
+  const fullExpr = trimmed.startsWith('db.') ? trimmed : `db.${trimmed}`;
+  const cmp = findTopLevelComparison(fullExpr);
+  const ormExpr = (cmp ? cmp.left : fullExpr).trim();
+  const evalRes = executeOrmChain(ormExpr, {
+    engine: options.engine,
+    nameMapper: options.nameMapper,
+    ctx: options.ctx,
+    logger,
+    rng: options.rng,
+  });
+  if (!evalRes.ok) {
+    logger.warn('[template-vars] db condition failed:', evalRes.error);
+    return false;
+  }
+  if (cmp) {
+    return compareValues(String(evalRes.value), cmp.operator, cmp.right.trim());
+  }
+  return isTruthyValue(evalRes.value);
+}
+
+function evaluateSqlSubCondition(rest: string, options: IfBlockEvalOptions): boolean {
+  const logger = options.logger ?? NOOP_LOGGER;
+  if (!options.engine || !options.nameMapper || !options.ctx) {
+    logger.warn('[template-vars] sql condition requires engine, nameMapper, and ctx');
+    return false;
+  }
+  const evalRes = executeRawReadOnlySql(rest.trim(), {
+    engine: options.engine,
+    nameMapper: options.nameMapper,
+    ctx: options.ctx,
+    logger,
+    rng: options.rng,
+  });
+  if (!evalRes.ok) {
+    logger.warn('[template-vars] sql condition failed:', evalRes.error);
+    return false;
+  }
+  return isTruthyValue(evalRes.value);
+}
+
+function evaluateExistence(rest: string, options: IfBlockEvalOptions): boolean {
+  const { seedText, plotText } = seedTextsOf(options);
+  const expr = rest.trim();
+  if (!expr) return false;
+  const prefixMatch = expr.match(/^(seed|keyword|regex|cell|random|calc|max|min|db|sql|v|var)\s*:\s*([\s\S]*)$/i);
+  if (!prefixMatch) {
+    return evaluateSeedExpression(expr, seedText, plotText);
+  }
+  const prefix = prefixMatch[1]!.toLowerCase();
+  const inner = prefixMatch[2]!.trim();
+
+  if (prefix === 'seed' || prefix === 'keyword') {
+    return evaluateSeedExpression(inner, seedText, plotText);
+  }
+  if (prefix === 'regex') {
+    return evaluateRegexCondition(inner, options);
+  }
+  if (prefix === 'cell') {
+    const path = inner.replace(/^cell:/i, '').trim();
+    const parts = path.split('/').map(p => p.trim()).filter(Boolean);
+    if (parts.length === 3) {
+      const lookup = lookupCellValue(options.catalog, parts[0]!, parts[1]!, parts[2]!);
+      return lookup.found && lookup.value.trim() !== '';
+    }
+    if (parts.length === 2) {
+      const sheet = findSheetByName(options.catalog, parts[0]!);
+      if (!sheet) return false;
+      const header = sheet.content[0] ?? [];
+      if (header.some(h => String(h ?? '').trim() === parts[1])) return true;
+      return sheet.content.slice(1).some(row => Array.isArray(row) && row.some(c => String(c ?? '').trim() === parts[1]));
+    }
+    return false;
+  }
+  if (prefix === 'v' || prefix === 'var') {
+    const cmp = findTopLevelComparison(inner);
+    const name = (cmp ? cmp.left : inner).trim().replace(/^(['"])(.*)\1$/, '$2');
+    const value = options.ctx?.dbSql.get(name);
+    return value !== undefined && !(typeof value === 'string' && value === '');
+  }
+  if (prefix === 'random' || prefix === 'calc' || prefix === 'max' || prefix === 'min') {
+    const cmp = findTopLevelComparison(inner);
+    const name = (cmp ? cmp.left : inner).trim().replace(/^(['"])(.*)\1$/, '$2');
+    const map =
+      prefix === 'random' ? options.ctx?.random
+      : prefix === 'calc' ? options.ctx?.calc
+      : prefix === 'max' ? options.ctx?.max
+      : options.ctx?.min;
+    return map?.has(name) ?? false;
+  }
+  if (prefix === 'db') {
+    if (!options.engine || !options.nameMapper || !options.ctx) return false;
+    const fullExpr = inner.startsWith('db.') ? inner : `db.${inner}`;
+    const evalRes = executeOrmChain(fullExpr, {
+      engine: options.engine,
+      nameMapper: options.nameMapper,
+      ctx: options.ctx,
+      logger: options.logger ?? NOOP_LOGGER,
+      rng: options.rng,
+    });
+    return evalRes.ok && evalRes.value !== '' && evalRes.value !== 0 && evalRes.value !== false;
+  }
+  if (prefix === 'sql') {
+    if (!options.engine || !options.nameMapper || !options.ctx) return false;
+    const evalRes = executeRawReadOnlySql(inner, {
+      engine: options.engine,
+      nameMapper: options.nameMapper,
+      ctx: options.ctx,
+      logger: options.logger ?? NOOP_LOGGER,
+      rng: options.rng,
+    });
+    return evalRes.ok && evalRes.value !== '';
+  }
+  return false;
+}
+
+function isBareComparisonCandidate(expression: string): boolean {
+  const cmp = findTopLevelComparison(normalizeOperators(expression));
+  if (!cmp) return false;
+  const left = cmp.left.trim();
+  const right = cmp.right.trim();
+  if (!left || !right) return false;
+  const isQuoted = (s: string): boolean => /^(['"]).*\1$/.test(s);
+  const isNumericToken = (s: string): boolean => /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s);
+  return isQuoted(left) || isQuoted(right) || (isNumericToken(left) && isNumericToken(right)) || isNumericToken(left);
+}
+
+function evaluateSubConditionCore(subCondition: string, options: IfBlockEvalOptions): boolean {
+  const trimmed = subCondition.trim();
+  if (!trimmed) return false;
+  const { seedText, plotText } = seedTextsOf(options);
+  const prefixMatch = trimmed.match(/^(seed|keyword|regex|cell|random|calc|max|min|db|sql|v|var|exists|empty)\s*:\s*([\s\S]*)$/i);
+  if (prefixMatch) {
+    const prefix = prefixMatch[1]!.toLowerCase();
+    const rest = prefixMatch[2]!;
+    switch (prefix) {
+      case 'seed':
+      case 'keyword':
+        return evaluateSeedExpression(rest, seedText, plotText);
+      case 'regex':
+        return evaluateRegexCondition(rest, options);
+      case 'cell':
+        return evaluateCellExpression(rest, options.catalog);
+      case 'random':
+      case 'calc':
+      case 'max':
+      case 'min':
+        return evaluateNumericSubCondition(rest, prefix, options);
+      case 'v':
+      case 'var':
+        return evaluateVarSubCondition(rest, options);
+      case 'db':
+        return evaluateDbSubCondition(rest, options);
+      case 'sql':
+        return evaluateSqlSubCondition(rest, options);
+      case 'exists':
+        return evaluateExistence(rest, options);
+      case 'empty':
+        return !evaluateExistence(rest, options);
+      default:
+        return false;
+    }
+  }
+  if (isBareComparisonCandidate(trimmed)) {
+    const cmp = findTopLevelComparison(normalizeOperators(trimmed))!;
+    return compareValues(cmp.left, cmp.operator, cmp.right);
+  }
+  return evaluateSeedExpression(trimmed, seedText, plotText);
+}
+
+function evaluateSubCondition(subCondition: string, options: IfBlockEvalOptions): boolean {
+  const trimmed = subCondition.trim();
+  if (!trimmed) return false;
+  let negated = false;
+  let actual = trimmed;
+  if (actual.startsWith('!') && !actual.startsWith('!=')) {
+    negated = true;
+    actual = actual.slice(1).trim();
+  }
+  const result = evaluateSubConditionCore(actual, options);
+  return negated ? !result : result;
+}
+
+/**
+ * Legacy unified `cond` expression engine (safe recursive descent, no `eval`).
+ * Grammar: `,`/`||` (OR) binds loosest, then `&`/`&&` (AND), then `!` and
+ * parentheses. Sub-conditions carry prefixes: `seed:`/`keyword:`, `regex:`,
+ * `cell:`, `random:` (incl. inline `random:min-max`), `calc:`/`max:`/`min:`,
+ * `v:`/`var:`, `db:`, `sql:`, `exists:`/`empty:`. Unprefixed sub-conditions
+ * fall back to seed-keyword matching, as in the legacy implementation.
+ */
+export function evaluateCondExpression(expression: string, options: IfBlockEvalOptions = {}): boolean {
+  const opts = normalizeIfOptions(options);
+  if (!expression || typeof expression !== 'string') return false;
+  const logger = opts.logger ?? NOOP_LOGGER;
+  const expr = opts.ctx ? opts.ctx.replaceVarReferences(expression.trim()) : expression.trim();
+  if (!expr) return false;
+
+  let pos = 0;
+  let depth = 0;
+
+  const skipWhitespace = (): void => {
+    while (pos < expr.length && /\s/.test(expr[pos]!)) pos += 1;
+  };
+
+  const parseOrExpr = (): boolean => {
+    skipWhitespace();
+    let result = parseAndExpr();
+    while (pos < expr.length) {
+      skipWhitespace();
+      if (expr.startsWith('||', pos)) {
+        pos += 2;
+      } else if (expr[pos] === ',') {
+        pos += 1;
+      } else {
+        break;
+      }
+      skipWhitespace();
+      const right = parseAndExpr();
+      result = result || right;
+    }
+    return result;
+  };
+
+  const parseAndExpr = (): boolean => {
+    skipWhitespace();
+    let result = parsePrimary();
+    while (pos < expr.length) {
+      skipWhitespace();
+      if (expr.startsWith('&&', pos)) {
+        pos += 2;
+      } else if (expr[pos] === '&') {
+        pos += 1;
+      } else {
+        break;
+      }
+      skipWhitespace();
+      const right = parsePrimary();
+      result = result && right;
+    }
+    return result;
+  };
+
+  const parsePrimary = (): boolean => {
+    skipWhitespace();
+    if (pos >= expr.length) return false;
+
+    let isNegated = false;
+    if (expr[pos] === '!' && expr[pos + 1] !== '=') {
+      isNegated = true;
+      pos += 1;
+      skipWhitespace();
+    }
+
+    if (expr[pos] === '(') {
+      if (depth > 200) return false;
+      pos += 1;
+      depth += 1;
+      const result = parseOrExpr();
+      depth -= 1;
+      skipWhitespace();
+      if (expr[pos] === ')') pos += 1;
+      return isNegated ? !result : result;
+    }
+
+    let subCond = '';
+    let parenDepth = 0;
+    let quote: string | null = null;
+    while (pos < expr.length) {
+      const ch = expr[pos]!;
+      if (quote) {
+        subCond += ch;
+        const prev = expr[pos - 1];
+        pos += 1;
+        if (ch === quote && prev !== '\\') {
+          if (expr[pos] === quote) {
+            subCond += quote;
+            pos += 1;
+          } else {
+            quote = null;
+          }
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        subCond += ch;
+        pos += 1;
+      } else if (ch === '(') {
+        parenDepth += 1;
+        subCond += ch;
+        pos += 1;
+      } else if (ch === ')') {
+        if (parenDepth > 0) {
+          parenDepth -= 1;
+          subCond += ch;
+          pos += 1;
+        } else {
+          break;
+        }
+      } else if (parenDepth === 0 && (ch === '&' || ch === ',')) {
+        break;
+      } else if (parenDepth === 0 && ch === '|' && expr[pos + 1] === '|') {
+        break;
+      } else {
+        subCond += ch;
+        pos += 1;
+      }
+    }
+
+    const result = evaluateSubCondition(subCond, opts);
+    return isNegated ? !result : result;
+  };
+
+  try {
+    const result = parseOrExpr();
+    skipWhitespace();
+    return result;
+  } catch (error) {
+    logger.warn('[template-vars] evaluateCondExpression failed:', error, 'expression:', expression);
+    return false;
+  }
 }
 
 function evaluateConditionString(
@@ -1262,101 +2141,98 @@ function evaluateConditionString(
   expression: string,
   options: IfBlockEvalOptions,
 ): boolean {
-  const logger = options.logger ?? NOOP_LOGGER;
-  const ctx = options.ctx;
+  const opts = normalizeIfOptions(options);
+  const ctx = opts.ctx;
   const resolvedExpr = ctx ? ctx.replaceVarReferences(expression.trim()) : expression.trim();
   if (!resolvedExpr) return false;
 
   const effectiveKind = (kind || '').toLowerCase();
-  const seedText = options.seedContent ?? '';
-  const plotText = options.plotContent ?? '';
+  const { seedText, plotText } = seedTextsOf(opts);
 
   if (effectiveKind === 'keyword' || effectiveKind === 'seed') {
     return evaluateSeedExpression(resolvedExpr, seedText, plotText);
   }
 
   if (effectiveKind === 'regex') {
-    const literalMatch = resolvedExpr.match(/^\/(.+)\/([dgimsuvy]*)$/);
-    try {
-      const re = literalMatch
-        ? new RegExp(literalMatch[1]!, literalMatch[2]!)
-        : new RegExp(resolvedExpr, 'i');
-      return re.test(`${seedText}\n${plotText}`);
-    } catch (error) {
-      logger.warn('[template-vars] invalid regex condition:', resolvedExpr, error);
-      return false;
-    }
+    return evaluateRegexCondition(resolvedExpr, opts);
   }
 
   if (effectiveKind === 'cell') {
-    const opMatch = resolvedExpr.match(/^(.+?)\s*(==|!=|<>|>=|<=|>|<|=)\s*(.+)$/);
-    const path = (opMatch ? opMatch[1]! : resolvedExpr).replace(/^cell:/i, '').trim();
-    const parts = path.split('/');
-    if (parts.length !== 3) return false;
-    const lookup = lookupCellValue(options.catalog, parts[0]!, parts[1]!, parts[2]!);
-    if (!lookup.found) return false;
-    return opMatch ? compareValues(lookup.value, opMatch[2]!, opMatch[3]!) : isTruthyValue(lookup.value);
+    const cmp = findTopLevelComparison(normalizeOperators(resolvedExpr));
+    if (cmp) {
+      return evaluateCellExpression(resolvedExpr, opts.catalog);
+    }
+    const path = resolvedExpr.replace(/^cell:/i, '').trim();
+    const parts = path.split('/').map(p => p.trim()).filter(Boolean);
+    if (parts.length === 3) {
+      const lookup = lookupCellValue(opts.catalog, parts[0]!, parts[1]!, parts[2]!);
+      return lookup.found ? isTruthyValue(lookup.value) : false;
+    }
+    if (parts.length === 2) {
+      const sheet = findSheetByName(opts.catalog, parts[0]!);
+      if (!sheet) return false;
+      const header = sheet.content[0] ?? [];
+      if (header.some(h => String(h ?? '').trim() === parts[1])) return true;
+      return sheet.content.slice(1).some(row => Array.isArray(row) && row.some(c => String(c ?? '').trim() === parts[1]));
+    }
+    return false;
   }
 
   if (effectiveKind === 'db') {
-    if (!options.engine || !options.nameMapper || !ctx) {
-      logger.warn('[template-vars] db condition requires engine, nameMapper, and ctx');
-      return false;
-    }
-    const cmpMatch = resolvedExpr.match(/^(db\.[\s\S]+?)\s*(==|!=|<>|>=|<=|>|<|=)\s*([^=<>!]+)$/);
-    const ormExpr = cmpMatch ? cmpMatch[1]!.trim() : resolvedExpr.startsWith('db.') ? resolvedExpr : `db.${resolvedExpr}`;
-    const evalRes = executeOrmChain(ormExpr, {
-      engine: options.engine,
-      nameMapper: options.nameMapper,
-      ctx,
-      logger,
-    });
-    if (!evalRes.ok) {
-      logger.warn('[template-vars] db condition failed:', evalRes.error);
-      return false;
-    }
-    if (cmpMatch) {
-      return compareValues(String(evalRes.value), cmpMatch[2]!, cmpMatch[3]!);
-    }
-    return isTruthyValue(evalRes.value);
+    return evaluateDbSubCondition(resolvedExpr, opts);
   }
 
   if (effectiveKind === 'sql') {
-    if (!options.engine || !options.nameMapper || !ctx) {
-      logger.warn('[template-vars] sql condition requires engine, nameMapper, and ctx');
-      return false;
-    }
-    const evalRes = executeRawReadOnlySql(resolvedExpr, {
-      engine: options.engine,
-      nameMapper: options.nameMapper,
-      ctx,
-      logger,
-    });
-    if (!evalRes.ok) {
-      logger.warn('[template-vars] sql condition failed:', evalRes.error);
-      return false;
-    }
-    return isTruthyValue(evalRes.value);
+    return evaluateSqlSubCondition(resolvedExpr, opts);
   }
 
   if (effectiveKind === 'cond') {
-    const cmpMatch = resolvedExpr.match(/^(.+?)\s*(==|!=|<>|>=|<=|>|<|=)\s*(.+)$/);
-    if (cmpMatch) {
-      return compareValues(cmpMatch[1]!, cmpMatch[2]!, cmpMatch[3]!);
-    }
-    return isTruthyValue(resolvedExpr);
+    return evaluateCondExpression(resolvedExpr, opts);
+  }
+
+  if (
+    effectiveKind === 'v' || effectiveKind === 'var' ||
+    effectiveKind === 'random' || effectiveKind === 'calc' ||
+    effectiveKind === 'max' || effectiveKind === 'min' ||
+    effectiveKind === 'exists' || effectiveKind === 'empty'
+  ) {
+    return evaluateSubCondition(`${effectiveKind}:${resolvedExpr}`, opts);
   }
 
   // Infer condition kind for unprefixed `[if ...]` syntax
-  const prefixMatch = resolvedExpr.match(/^(keyword|seed|regex|cell|db|sql|cond)\s*:\s*([\s\S]+)$/i);
+  if (resolvedExpr.startsWith('!')) {
+    const rest = resolvedExpr.slice(1).trim();
+    if (
+      /^(seed|keyword|regex|cell|db|sql|cond|v|var|random|calc|max|min|exists|empty)\s*:/i.test(rest) ||
+      rest.startsWith('db.') ||
+      rest.startsWith('(')
+    ) {
+      return evaluateCondExpression(resolvedExpr, opts);
+    }
+  }
+  const prefixMatch = resolvedExpr.match(/^(seed|keyword|regex|cell|db|sql|cond|v|var|random|calc|max|min|exists|empty)\s*:\s*([\s\S]+)$/i);
   if (prefixMatch) {
-    return evaluateConditionString(prefixMatch[1]!, prefixMatch[2]!, options);
+    const prefix = prefixMatch[1]!.toLowerCase();
+    const rest = prefixMatch[2]!;
+    if (prefix === 'cond') {
+      return evaluateCondExpression(rest, opts);
+    }
+    if (
+      prefix === 'v' || prefix === 'var' || prefix === 'random' || prefix === 'calc' ||
+      prefix === 'max' || prefix === 'min' || prefix === 'exists' || prefix === 'empty'
+    ) {
+      return evaluateCondExpression(resolvedExpr, opts);
+    }
+    return evaluateConditionString(prefix, rest, opts);
   }
   if (resolvedExpr.startsWith('db.')) {
-    return evaluateConditionString('db', resolvedExpr, options);
+    return evaluateConditionString('db', resolvedExpr, opts);
   }
-  if (/^\/.+\/[dgimsuvy]*$/.test(resolvedExpr)) {
-    return evaluateConditionString('regex', resolvedExpr, options);
+  if (/^\/.+\/[dgimsuvy]*$/s.test(resolvedExpr)) {
+    return evaluateConditionString('regex', resolvedExpr, opts);
+  }
+  if (isBareComparisonCandidate(resolvedExpr)) {
+    return evaluateCondExpression(resolvedExpr, opts);
   }
   return evaluateSeedExpression(resolvedExpr, seedText, plotText);
 }
@@ -1374,7 +2250,7 @@ const BRACKET_IF_SYNTAX: IfSyntaxSpec = {
 };
 
 const ANGLE_IF_SYNTAX: IfSyntaxSpec = {
-  openRe: /<if\s+(seed|cell|cond|db|sql|keyword|regex)\s*=\s*"([^"]*)"\s*>/i,
+  openRe: /<if\s+(seed|cell|cond|db|sql|keyword|regex|var|random|calc|max|min|exists|empty)\s*=\s*"([^"]*)"\s*>/i,
   elseRe: /<else>/i,
   closeRe: /<\/if>/i,
 };
@@ -1386,7 +2262,10 @@ function evaluateIfBlocksForSyntax(
   options: IfBlockEvalOptions,
   depth: number,
 ): string {
-  const maxDepth = options.maxNestingDepth ?? 10;
+  const maxDepth =
+    options.maxNestingDepth !== undefined && Number.isFinite(options.maxNestingDepth) && options.maxNestingDepth >= 0
+      ? Math.floor(options.maxNestingDepth)
+      : 10;
   if (depth > maxDepth) {
     (options.logger ?? NOOP_LOGGER).warn(`[template-vars] exceeded max if nesting depth (${maxDepth})`);
     return text;
@@ -1488,7 +2367,8 @@ export function evaluateIfBlocks(
   options: IfBlockEvalOptions = {},
 ): string {
   if (!text) return '';
-  let output = evaluateIfBlocksForSyntax(text, BRACKET_IF_SYNTAX, true, options, 0);
-  output = evaluateIfBlocksForSyntax(output, ANGLE_IF_SYNTAX, false, options, 0);
+  const normalized = normalizeIfOptions(options);
+  let output = evaluateIfBlocksForSyntax(text, BRACKET_IF_SYNTAX, true, normalized, 0);
+  output = evaluateIfBlocksForSyntax(output, ANGLE_IF_SYNTAX, false, normalized, 0);
   return output;
 }

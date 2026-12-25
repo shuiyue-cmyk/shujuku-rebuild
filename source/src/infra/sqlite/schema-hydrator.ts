@@ -47,8 +47,58 @@ CREATE TABLE IF NOT EXISTS ${UDB_SHEET_META_TABLE} (
   source_data_json TEXT NOT NULL,
   update_config_json TEXT NOT NULL,
   export_config_json TEXT NOT NULL,
-  content_header_json TEXT NOT NULL
+  content_header_json TEXT NOT NULL,
+  seed_rows_json TEXT,
+  extra_json TEXT,
+  row_order_json TEXT
 );`.trim();
+
+const SHEET_META_OPTIONAL_COLUMNS: readonly string[] = [
+  'seed_rows_json',
+  'extra_json',
+  'row_order_json',
+];
+
+/** Column names present in the sheet-meta table (existing DBs may predate optional columns). */
+function existingSheetMetaColumns(engine: ISqliteEngine): Set<string> {
+  const result = engine.query(`PRAGMA table_info(${quoteSqlIdentifier(UDB_SHEET_META_TABLE)});`);
+  return new Set(result.values.map(row => String(row[1] ?? '')));
+}
+
+/** Adds optional meta columns to pre-existing `_udb_sheet_meta` tables in place. */
+function ensureSheetMetaColumns(engine: ISqliteEngine, present: ReadonlySet<string>): void {
+  for (const column of SHEET_META_OPTIONAL_COLUMNS) {
+    if (!present.has(column)) {
+      engine.run(`ALTER TABLE ${quoteSqlIdentifier(UDB_SHEET_META_TABLE)} ADD COLUMN ${quoteSqlIdentifier(column)} TEXT;`);
+    }
+  }
+}
+
+const KNOWN_SHEET_META_KEYS: ReadonlySet<string> = new Set([
+  'uid',
+  'name',
+  'sourceData',
+  'content',
+  'updateConfig',
+  'exportConfig',
+  'orderNo',
+  'seedRows',
+]);
+
+function extractSheetExtraFields(sheet: TableSheet): Record<string, unknown> | null {
+  const raw = sheet as unknown as Record<string, unknown>;
+  const extra: Record<string, unknown> = {};
+  let hasExtra = false;
+  for (const key of Object.keys(raw)) {
+    if (KNOWN_SHEET_META_KEYS.has(key)) continue;
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const value = raw[key];
+    if (value === undefined) continue;
+    extra[key] = value;
+    hasExtra = true;
+  }
+  return hasExtra ? extra : null;
+}
 
 const CREATE_CATALOG_META_SQL = `
 CREATE TABLE IF NOT EXISTS ${UDB_CATALOG_META_TABLE} (
@@ -102,6 +152,104 @@ function normalizeHeaderRow(sheet: TableSheet): TableRow {
     return ['row_id'];
   }
   return firstRow.map(cell => (cell === undefined ? null : cell));
+}
+
+function isEmptyRowIdCell(value: TableCellValue | undefined): boolean {
+  return value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+}
+
+/**
+ * Legacy repairs applied to *copies* of a sheet's header+rows before INSERT
+ * (port of baseline `d681465c` canonical-row-normalizer semantics):
+ * - exact trailing `'auto_merged'` cell created by the old merge writer;
+ * - orphan identity column (`row_id` header followed by an empty placeholder
+ *   column with trailing values shifted one cell right);
+ * - empty/duplicate `row_id` values renumbered to unused ids so PK inserts
+ *   cannot collide and no business row is lost.
+ */
+export function repairSheetRowsForHydration(
+  headersIn: readonly TableCellValue[],
+  rowsIn: readonly (readonly TableCellValue[])[],
+): { headers: TableRow; rows: TableRow[] } {
+  const headers: TableRow = headersIn.map(cell => (cell === undefined ? null : cell));
+  const rows: TableRow[] = rowsIn.map(row => row.map(cell => (cell === undefined ? null : cell)));
+
+  for (const row of rows) {
+    if (row.length === headers.length + 1 && row[row.length - 1] === 'auto_merged') {
+      row.pop();
+    }
+  }
+
+  const headerProbe = headers[0];
+  const orphanCell = headers.length >= 2 ? headers[1] : undefined;
+  if (
+    headers.length >= 2 &&
+    typeof headerProbe === 'string' &&
+    headerProbe === 'row_id' &&
+    (orphanCell === null || orphanCell === undefined || (typeof orphanCell === 'string' && orphanCell.trim() === ''))
+  ) {
+    const fullWidthRows = rows.filter(row => row.length === headers.length);
+    const ambiguous = fullWidthRows.some(row => !isEmptyRowIdCell(row[1]) && !isEmptyRowIdCell(row[row.length - 1]));
+    if (!ambiguous) {
+      for (const row of fullWidthRows) {
+        if (!isEmptyRowIdCell(row[1])) {
+          row.pop();
+        } else {
+          row.splice(1, 1);
+        }
+      }
+      headers.splice(1, 1);
+    }
+  }
+
+  const usedIds = new Set<string>();
+  let maxNumericId = 0;
+  for (const row of rows) {
+    if (isEmptyRowIdCell(row[0])) continue;
+    const id = String(row[0]).trim();
+    usedIds.add(id);
+    if (/^\d+$/.test(id)) {
+      maxNumericId = Math.max(maxNumericId, Number(id));
+    }
+  }
+  let nextId = maxNumericId + 1;
+  const allocateId = (): string => {
+    while (usedIds.has(String(nextId))) {
+      nextId += 1;
+    }
+    const assigned = String(nextId);
+    usedIds.add(assigned);
+    nextId += 1;
+    return assigned;
+  };
+  const seenIds = new Set<string>();
+  for (const row of rows) {
+    if (isEmptyRowIdCell(row[0])) {
+      const assigned = allocateId();
+      row[0] = /^\d+$/.test(assigned) ? Number(assigned) : assigned;
+      seenIds.add(assigned);
+      continue;
+    }
+    const id = String(row[0]).trim();
+    if (seenIds.has(id)) {
+      const assigned = allocateId();
+      row[0] = /^\d+$/.test(assigned) ? Number(assigned) : assigned;
+      seenIds.add(assigned);
+    } else {
+      seenIds.add(id);
+      row[0] = id;
+    }
+  }
+
+  return { headers, rows };
+}
+
+interface EngineRunMany {
+  runMany(sql: string, paramsList: readonly (readonly SqlCellValue[])[]): number;
+}
+
+function hasRunMany(engine: ISqliteEngine): engine is ISqliteEngine & EngineRunMany {
+  return typeof (engine as { runMany?: unknown }).runMany === 'function';
 }
 
 function normalizeCellForSql(value: TableCellValue | undefined, isRowId: boolean): SqlCellValue {
@@ -312,6 +460,7 @@ export function hydrateCatalogToSqlite(
 
     engine.run(CREATE_SHEET_META_SQL);
     engine.run(CREATE_CATALOG_META_SQL);
+    ensureSheetMetaColumns(engine, existingSheetMetaColumns(engine));
 
     if (!clearExisting) {
       engine.run(`DELETE FROM ${UDB_SHEET_META_TABLE};`);
@@ -329,7 +478,8 @@ export function hydrateCatalogToSqlite(
         throw new Error(`Missing resolved physical table name for sheet: ${sheetKey}`);
       }
 
-      const headers = normalizeHeaderRow(sheet);
+      const rawHeaders = normalizeHeaderRow(sheet);
+      const { headers, rows: dataRows } = repairSheetRowsForHydration(rawHeaders, sheet.content.slice(1));
       const { ddl: effectiveDdl, usedFallback } = buildEffectiveSheetDdl(
         sheetKey,
         sheet,
@@ -348,16 +498,20 @@ export function hydrateCatalogToSqlite(
       const columnPairs = resolveColumnPairs(headers, physicalColumns, effectiveDdl);
 
       let rowCount = 0;
-      const dataRows = sheet.content.slice(1);
       if (dataRows.length > 0 && columnPairs.length > 0) {
         const quotedCols = columnPairs.map(pair => quoteSqlIdentifier(pair.sqlName)).join(', ');
         const placeholders = columnPairs.map(() => '?').join(', ');
         const insertSql = `INSERT INTO ${quoteSqlIdentifier(physicalTableName)} (${quotedCols}) VALUES (${placeholders});`;
-
-        for (const row of dataRows) {
-          const params = columnPairs.map(pair => normalizeCellForSql(row[pair.headerIndex], pair.isRowId));
-          engine.run(insertSql, params);
-          rowCount += 1;
+        const paramsList = dataRows.map(row =>
+          columnPairs.map(pair => normalizeCellForSql(row[pair.headerIndex], pair.isRowId)),
+        );
+        if (hasRunMany(engine)) {
+          rowCount = engine.runMany(insertSql, paramsList);
+        } else {
+          for (const params of paramsList) {
+            engine.run(insertSql, params);
+            rowCount += 1;
+          }
         }
       }
 
@@ -371,6 +525,10 @@ export function hydrateCatalogToSqlite(
       });
 
       const originalDdl = sheet.sourceData.ddl ?? null;
+      const rowOrderIds = dataRows.map(row => {
+        const id = row[0];
+        return id === null || id === undefined ? '' : String(id).trim();
+      });
       engine.run(
         `INSERT INTO ${UDB_SHEET_META_TABLE} (
           sheet_key,
@@ -382,8 +540,11 @@ export function hydrateCatalogToSqlite(
           source_data_json,
           update_config_json,
           export_config_json,
-          content_header_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          content_header_json,
+          seed_rows_json,
+          extra_json,
+          row_order_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
         [
           sheetKey,
           sheet.uid,
@@ -395,6 +556,9 @@ export function hydrateCatalogToSqlite(
           JSON.stringify(sheet.updateConfig),
           JSON.stringify(sheet.exportConfig),
           JSON.stringify(headers),
+          sheet.seedRows !== undefined ? JSON.stringify(sheet.seedRows) : null,
+          JSON.stringify(extractSheetExtraFields(sheet)),
+          JSON.stringify(rowOrderIds),
         ],
       );
     }
@@ -462,6 +626,47 @@ export function querySheetRows(
   });
 }
 
+/** Reorders extracted rows to the catalog order recorded at hydration time. */
+function restoreRowOrder(rows: TableRow[], rowOrderRaw: SqlCellValue | undefined): TableRow[] {
+  if (typeof rowOrderRaw !== 'string' || !rowOrderRaw.trim() || rows.length === 0) {
+    return rows;
+  }
+  let order: unknown;
+  try {
+    order = JSON.parse(rowOrderRaw);
+  } catch {
+    return rows;
+  }
+  if (!Array.isArray(order)) return rows;
+
+  const buckets = new Map<string, TableRow[]>();
+  for (const row of rows) {
+    const id = row[0] === null || row[0] === undefined ? '' : String(row[0]).trim();
+    const bucket = buckets.get(id);
+    if (bucket) {
+      bucket.push(row);
+    } else {
+      buckets.set(id, [row]);
+    }
+  }
+
+  const reordered: TableRow[] = [];
+  for (const rawId of order) {
+    const bucket = buckets.get(String(rawId).trim());
+    const nextRow = bucket?.shift();
+    if (nextRow) {
+      reordered.push(nextRow);
+    }
+  }
+  const placed = new Set<TableRow>(reordered);
+  for (const row of rows) {
+    if (!placed.has(row)) {
+      reordered.push(row);
+    }
+  }
+  return reordered.length === rows.length ? reordered : rows;
+}
+
 function parseJsonField<T>(raw: SqlCellValue | undefined, label: string): T {
   if (typeof raw !== 'string') {
     throw new Error(`Invalid SQLite metadata field "${label}": expected JSON string.`);
@@ -490,6 +695,10 @@ export function extractCatalogFromSqlite(engine: ISqliteEngine): TableCatalog {
   const mate = parseJsonField<TableMate>(mateRow[0], 'mate');
   const catalog: TableCatalog = { mate };
 
+  const presentColumns = existingSheetMetaColumns(engine);
+  const optionalSelect = SHEET_META_OPTIONAL_COLUMNS
+    .map(column => (presentColumns.has(column) ? column : `NULL AS ${column}`))
+    .join(',\n      ');
   const metaResult = engine.query(
     `SELECT
       sheet_key,
@@ -501,7 +710,8 @@ export function extractCatalogFromSqlite(engine: ISqliteEngine): TableCatalog {
       source_data_json,
       update_config_json,
       export_config_json,
-      content_header_json
+      content_header_json,
+      ${optionalSelect}
     FROM ${UDB_SHEET_META_TABLE}
     ORDER BY order_no ASC, sheet_key ASC;`,
   );
@@ -532,7 +742,8 @@ export function extractCatalogFromSqlite(engine: ISqliteEngine): TableCatalog {
       }
     }
 
-    const dataRows = querySheetRows(engine, physicalTableName, headerRow, effectiveDdl);
+    const queriedRows = querySheetRows(engine, physicalTableName, headerRow, effectiveDdl);
+    const dataRows = restoreRowOrder(queriedRows, row[12]);
     const sheet: TableSheet = {
       uid,
       name,
@@ -542,6 +753,35 @@ export function extractCatalogFromSqlite(engine: ISqliteEngine): TableCatalog {
       exportConfig,
       orderNo,
     };
+
+    const seedRowsRaw = row[10];
+    if (typeof seedRowsRaw === 'string' && seedRowsRaw.trim()) {
+      try {
+        const parsedSeedRows: unknown = JSON.parse(seedRowsRaw);
+        if (Array.isArray(parsedSeedRows)) {
+          sheet.seedRows = parsedSeedRows as TableRow[];
+        }
+      } catch {
+        // Corrupt seed metadata must not break catalog extraction.
+      }
+    }
+
+    const extraRaw = row[11];
+    if (typeof extraRaw === 'string' && extraRaw.trim()) {
+      try {
+        const parsedExtra: unknown = JSON.parse(extraRaw);
+        if (parsedExtra !== null && typeof parsedExtra === 'object' && !Array.isArray(parsedExtra)) {
+          const target = sheet as unknown as Record<string, unknown>;
+          for (const key of Object.keys(parsedExtra as Record<string, unknown>)) {
+            if (KNOWN_SHEET_META_KEYS.has(key)) continue;
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+            target[key] = (parsedExtra as Record<string, unknown>)[key];
+          }
+        }
+      } catch {
+        // Corrupt extra metadata must not break catalog extraction.
+      }
+    }
 
     catalog[sheetKey] = sheet;
   }

@@ -97,7 +97,41 @@ export class UnifiedChatPersistence {
   ): LoadedChatMetaResult {
     const v3Meta = this.metaStore.readChatMeta(chat);
     if (v3Meta !== null) {
-      return { meta: v3Meta, source: 'udb_v3' };
+      // A previously written (possibly empty) `udb_v3_meta` must not shadow
+      // legacy scoped config / sheet guides that only exist in the
+      // authoritative `chatMetadata` or `chat[0]` legacy fields. Merge
+      // legacy values into slots/sections the v3 meta is missing; slots the
+      // user explicitly cleared (tombstones) stay suppressed.
+      const legacyMeta = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
+      if (legacyMeta === null) {
+        return { meta: v3Meta, source: 'udb_v3' };
+      }
+      const suppressed = new Set<string>(this.metaStore.readLegacyTombstones(chat));
+      const scopedConfigs: Record<string, Record<string, unknown>> = { ...v3Meta.scopedConfigs };
+      for (const [tag, config] of Object.entries(legacyMeta.scopedConfigs)) {
+        if (suppressed.has(tag)) continue;
+        const existing = scopedConfigs[tag];
+        scopedConfigs[tag] = existing ? { ...config, ...existing } : { ...config };
+      }
+      const sheetGuides = { ...v3Meta.sheetGuides };
+      for (const [tag, guide] of Object.entries(legacyMeta.sheetGuides)) {
+        if (suppressed.has(tag)) continue;
+        if (!sheetGuides[tag]) {
+          sheetGuides[tag] = guide;
+        }
+      }
+      return {
+        meta: {
+          ...v3Meta,
+          scopedConfigs,
+          sheetGuides,
+          isolationTags: Array.from(new Set([
+            ...v3Meta.isolationTags,
+            ...legacyMeta.isolationTags.filter(tag => !suppressed.has(tag)),
+          ])).sort((a, b) => a.localeCompare(b)),
+        },
+        source: 'udb_v3',
+      };
     }
 
     const legacyMeta = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
@@ -119,14 +153,50 @@ export class UnifiedChatPersistence {
     upToMessageIndex?: number,
   ): Promise<ReplayChatResult> {
     const key = normalizeLegacyIsolationCode(isolationKey);
+
+    // Cleared slots stay cleared: a tombstone suppresses legacy fallback
+    // even when no `udb_v3` frames remain (purge deleted them + meta).
+    if (this.isLegacySuppressed(chat, key)) {
+      return {
+        found: false,
+        source: 'empty',
+        catalog: null,
+        lastFrameMessageIndex: null,
+        lastSnapshotMessageIndex: null,
+        lastSeq: 0,
+        deltasSinceSnapshot: 0,
+        framesReplayed: 0,
+        vectorMirror: null,
+        warnings: [],
+      };
+    }
+
     let v3Warnings: readonly string[] = [];
 
-    if (this.journalStore.hasV3Frames(chat, key)) {
+    if (this.journalStore.hasV3Frames(chat, key, upToMessageIndex)) {
       const v3Result = this.journalStore.replayUpTo(chat, key, upToMessageIndex);
       if (v3Result.found) {
         return v3Result;
       }
+      // v3 frames exist in range but none replay (corrupt / delta-only):
+      // surface an explicit empty state instead of silently masking the
+      // damage with older legacy data.
       v3Warnings = v3Result.warnings;
+      return {
+        found: false,
+        source: 'empty',
+        catalog: null,
+        lastFrameMessageIndex: null,
+        lastSnapshotMessageIndex: null,
+        lastSeq: 0,
+        deltasSinceSnapshot: 0,
+        framesReplayed: 0,
+        vectorMirror: v3Result.vectorMirror,
+        warnings: [
+          ...v3Warnings,
+          `[UnifiedChatPersistence] udb_v3 frames exist for slot "${key}" but no active snapshot could be replayed; refusing legacy fallback.`,
+        ],
+      };
     }
 
     const legacySlot = await this.legacyImporter.importChatSlot(chat, key, upToMessageIndex);
@@ -198,37 +268,106 @@ export class UnifiedChatPersistence {
     options: CommitFrameOptions,
   ): CommitFrameResult {
     const key = normalizeLegacyIsolationCode(isolationKey);
+    const chatMetadata = options.chatMetadata ?? null;
+    const activeChatId = options.activeChatId ?? null;
     const result = this.journalStore.commitCatalogAtFloor(chat, messageIndex, key, nextCatalog, options);
 
     if (result.written) {
       const existingMeta = this.metaStore.readChatMeta(chat);
-      if (existingMeta === null && this.legacyImporter.hasLegacyChatData(chat)) {
+      const hasLegacy = this.legacyImporter.hasLegacyChatData(chat, chatMetadata, activeChatId);
+      if (existingMeta === null && hasLegacy) {
         const now = this.clock.now();
-        const extracted = this.legacyImporter.extractLegacyChatMeta(chat);
-        const tagSet = new Set<string>(this.listAllIsolationKeys(chat));
-        if (extracted) {
+        const extracted = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
+        if (extracted === null) {
+          // No scoped config / guide exists in either source we could see
+          // (authoritative chatMetadata was consulted when provided). Pin a
+          // migration marker meta; `loadChatMeta` still merges any legacy
+          // fill-missing values, so this cannot permanently shadow config.
+          const tagSet = new Set<string>(this.listAllIsolationKeys(chat));
+          if (key) {
+            tagSet.add(key);
+          }
+          const meta: UdbV3ChatMeta = {
+            v: UDB_V3_FORMAT_VERSION,
+            updatedAt: now,
+            isolationTags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
+            scopedConfigs: {},
+            sheetGuides: {},
+            migratedFromLegacyAt: now,
+            legacySuppressedSlots: this.metaStore.readLegacyTombstones(chat).filter(slot => slot !== key),
+          };
+          this.metaStore.writeChatMeta(chat, meta);
+        } else {
+          const tagSet = new Set<string>(this.listAllIsolationKeys(chat));
           for (const tag of extracted.isolationTags) {
             tagSet.add(tag);
           }
+          if (key) {
+            tagSet.add(key);
+          }
+          const meta: UdbV3ChatMeta = {
+            v: UDB_V3_FORMAT_VERSION,
+            updatedAt: now,
+            isolationTags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
+            scopedConfigs: extracted.scopedConfigs,
+            sheetGuides: extracted.sheetGuides,
+            migratedFromLegacyAt: extracted.migratedFromLegacyAt ?? now,
+            legacySuppressedSlots: this.metaStore.readLegacyTombstones(chat).filter(slot => slot !== key),
+          };
+          this.metaStore.writeChatMeta(chat, meta);
         }
-        if (key) {
-          tagSet.add(key);
-        }
-        const meta: UdbV3ChatMeta = {
-          v: UDB_V3_FORMAT_VERSION,
-          updatedAt: now,
-          isolationTags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
-          scopedConfigs: extracted ? extracted.scopedConfigs : {},
-          sheetGuides: extracted ? extracted.sheetGuides : {},
-          migratedFromLegacyAt: extracted?.migratedFromLegacyAt ?? now,
-        };
-        this.metaStore.writeChatMeta(chat, meta);
-      } else if (key) {
+      } else if (existingMeta === null && !hasLegacy && key) {
+        // Genuinely new chat: registering the tag (meta may stay minimal).
+        this.metaStore.registerIsolationTag(chat, key);
+      } else if (existingMeta !== null && key) {
         this.metaStore.registerIsolationTag(chat, key);
       }
     }
 
     return result;
+  }
+
+  /** True when the slot was explicitly cleared and legacy fallback is suppressed. */
+  isLegacySuppressed(chat: readonly ChatMessageRecord[], isolationKey: string): boolean {
+    const key = normalizeLegacyIsolationCode(isolationKey);
+    return this.metaStore.isLegacySuppressed(chat, key) || this.journalStore.isLegacySuppressed(chat, key);
+  }
+
+  /**
+   * Tombstones a slot against legacy resurrection without touching frames.
+   * Purge flows should call this (or {@link clearSlot}) before deleting
+   * `udb_v3` frames/meta so the cleared state survives reload.
+   */
+  suppressLegacySlot(chat: ChatMessageRecord[], isolationKey: string): boolean {
+    const key = normalizeLegacyIsolationCode(isolationKey);
+    return this.metaStore.suppressLegacySlot(chat, key);
+  }
+
+  /** Alias for {@link suppressLegacySlot}. */
+  markSlotCleared(chat: ChatMessageRecord[], isolationKey: string): boolean {
+    return this.suppressLegacySlot(chat, isolationKey);
+  }
+
+  /** Removes a slot tombstone (next v3 write would also clear it). */
+  unsuppressLegacySlot(chat: ChatMessageRecord[], isolationKey: string): boolean {
+    const key = normalizeLegacyIsolationCode(isolationKey);
+    return this.metaStore.unsuppressLegacySlot(chat, key);
+  }
+
+  /**
+   * Clears all `udb_v3` frames for a slot and tombstones it against legacy
+   * resurrection. Returns the number of floor envelopes modified.
+   */
+  clearSlot(chat: ChatMessageRecord[], isolationKey: string): number {
+    const key = normalizeLegacyIsolationCode(isolationKey);
+    const modified = this.journalStore.clearIsolationSlot(chat, key);
+    this.metaStore.suppressLegacySlot(chat, key);
+    return modified;
+  }
+
+  /** Alias for {@link clearSlot}. */
+  purgeIsolationSlot(chat: ChatMessageRecord[], isolationKey: string): number {
+    return this.clearSlot(chat, isolationKey);
   }
 
   /**

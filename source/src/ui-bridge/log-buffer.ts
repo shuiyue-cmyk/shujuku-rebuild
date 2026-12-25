@@ -19,7 +19,14 @@ export interface UiLogEntry {
 
 export type UiLogSubscriber = (entry: UiLogEntry) => void;
 
-export const DEFAULT_UI_LOG_BUFFER_CAPACITY = 500;
+export interface UiLogClearRecord {
+  readonly at: number;
+  readonly reason: string;
+}
+
+const MAX_CLEAR_HISTORY = 20;
+
+export const DEFAULT_UI_LOG_BUFFER_CAPACITY = 50000;
 
 export interface UiLogBufferOptions {
   readonly capacity?: number;
@@ -46,13 +53,13 @@ const SENSITIVE_HEADER_LINE_RE =
   /^([^\S\r\n]*(?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)(.+)$/gim;
 
 const SENSITIVE_HEADER_INLINE_RE =
-  /(^|[\r\n,;{\s"']|\\[nr])((?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)((?:bearer|basic)[^\S\r\n]+[^\s"',;}\r\n\\]+|[^\s"',;}\r\n\\]+)/gi;
+  /(^|[\r\n,;{\s"'(\[]|\\[nr])((?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)((?:bearer|basic)[^\S\r\n]+[^\s"',;}\r\n\\]+|[^\s"',;}\r\n\\]+)/gi;
 
 const SENSITIVE_JSON_STRING_KV_RE =
   /("(?:[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie|set-cookie)|key|auth|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi;
 
 const SENSITIVE_PLAIN_KV_RE =
-  /\b([A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie)|key|auth)\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n\\]+)/gi;
+  /\b([A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie)|key|auth|x-opencode-session)\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n\\]+)/gi;
 
 const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)[^\S\r\n]*=[^\S\r\n]*)([^&#\s"',;}<>\\]+)/gi;
@@ -109,9 +116,9 @@ function redactStringSecrets(text: string): string {
     .replace(SENSITIVE_HEADER_INLINE_RE, (_match, lead: string, prefix: string, val: string) => {
       return `${lead}${prefix}${maskSchemeOrValue(val)}`;
     })
-    // 5. Bare Bearer tokens (any length) and long Basic tokens
+    // 5. Bare Bearer / Basic tokens (any non-empty token length)
     .replace(/\b(bearer)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
-    .replace(/\b(basic)[^\S\r\n]+[a-z0-9._~+/=-]{12,}/gi, '$1 ***')
+    .replace(/\b(basic)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
     // 6. JSON quoted key-value pairs
     .replace(SENSITIVE_JSON_STRING_KV_RE, (_match, prefix: string, val: string, quote: string) => {
       if (!val.trim()) return `${prefix}${val}${quote}`;
@@ -181,7 +188,7 @@ function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unkn
   if (value === null || value === undefined || typeof value !== 'object') {
     return value;
   }
-  if (depth > 5) {
+  if (depth > 6) {
     return '[Truncated]';
   }
   if (seen.has(value)) {
@@ -269,13 +276,15 @@ export class UiLogBuffer implements Logger {
   private warnCaptureEnabled: boolean;
   private readonly subscribers = new Set<UiLogSubscriber>();
   private readonly clearSubscribers = new Set<() => void>();
+  private readonly clearHistory: UiLogClearRecord[] = [];
 
   constructor(options: UiLogBufferOptions = {}) {
     const rawCap = Math.floor(options.capacity ?? DEFAULT_UI_LOG_BUFFER_CAPACITY);
     this.capacity = Number.isFinite(rawCap) && rawCap > 0 ? rawCap : DEFAULT_UI_LOG_BUFFER_CAPACITY;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.debugEnabled = options.debugEnabled === true;
-    this.warnCaptureEnabled = options.warnCaptureEnabled !== false;
+    // Warn capture defaults OFF; the dev-options store enables it explicitly from settings.
+    this.warnCaptureEnabled = options.warnCaptureEnabled === true;
     this.entries = new Array<UiLogEntry | undefined>(this.capacity);
   }
 
@@ -330,7 +339,11 @@ export class UiLogBuffer implements Logger {
     return this.count;
   }
 
-  clear(): void {
+  clear(reason?: string): void {
+    this.clearHistory.push({ at: this.clock.now(), reason: reason?.trim() ? reason.trim() : 'logBuffer.clear' });
+    if (this.clearHistory.length > MAX_CLEAR_HISTORY) {
+      this.clearHistory.splice(0, this.clearHistory.length - MAX_CLEAR_HISTORY);
+    }
     this.entries = new Array<UiLogEntry | undefined>(this.capacity);
     this.writeIndex = 0;
     this.count = 0;
@@ -341,6 +354,11 @@ export class UiLogBuffer implements Logger {
         // Subscriber failures must not break buffer clearing.
       }
     }
+  }
+
+  /** Recent buffer-clear audit trail (newest last, capped at 20). */
+  getClearHistory(): readonly UiLogClearRecord[] {
+    return this.clearHistory.slice();
   }
 
   subscribe(listener: UiLogSubscriber): () => void {

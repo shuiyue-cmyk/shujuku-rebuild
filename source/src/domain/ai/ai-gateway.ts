@@ -34,6 +34,7 @@ import {
 import { fetchOpencodeGoUsage as fetchOpencodeGoUsageFn } from './opencode-go-usage';
 import {
   ProviderResponseError,
+  assertSafeHttpEndpoint,
   buildProtocolRequest,
   buildTavernProxyRequest,
   parseProtocolJsonResponse,
@@ -42,13 +43,41 @@ import {
   sanitizeProviderErrorText,
 } from './protocol-adapter';
 import { applyExtraPrompts } from './scope-guard';
-import { trimMessagesToContextLimit } from './token-trimmer';
+import { estimateTextTokens, trimMessagesToContextLimit } from './token-trimmer';
 
-const DEFAULT_MAX_RETRIES = 2;
+// Legacy `d681465c` semantics: the gateway itself never retries by default;
+// retry ownership belongs to callers (avoids 3x3=9 request stacking).
+const DEFAULT_MAX_RETRIES = 0;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
 const DEFAULT_RETRY_MAX_DELAY_MS = 4_000;
 const CONNECTION_TEST_TIMEOUT_MS = 60_000;
 const CONNECTION_TEST_MAX_TOKENS = 1024;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
+const NON_STREAM_MIN_TIMEOUT_MS = 120_000;
+const NON_STREAM_TOKENS_PER_SECOND = 20;
+
+function resolveNonStreamTimeoutMs(maxTokens: number): number {
+  const budget =
+    Number.isFinite(maxTokens) && maxTokens > 0
+      ? Math.ceil(maxTokens / NON_STREAM_TOKENS_PER_SECOND) * 1000
+      : 0;
+  return Math.max(NON_STREAM_MIN_TIMEOUT_MS, budget);
+}
+
+function resolveTimeoutOverride(...values: Array<number | undefined>): number | undefined {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return Math.floor(value);
+    }
+  }
+  return undefined;
+}
+
+function createTimeoutError(timeoutMs: number): Error {
+  const error = new Error(`内部 AI 请求超时（${Math.round(timeoutMs / 1000)}s 无响应），已中断。`);
+  error.name = 'TimeoutError';
+  return error;
+}
 
 const RETRYABLE_NETWORK_CODES =
   /^(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN|UND_ERR_[A-Z_]+)$/;
@@ -101,7 +130,12 @@ export interface AiCallLogStartEvent {
   readonly url: string;
   readonly model: string;
   readonly requestHeaders: Readonly<Record<string, string>>;
-  readonly requestMessages: readonly { readonly role: string; readonly content: string }[];
+  readonly requestMessages: readonly {
+    readonly role: string;
+    readonly content: string;
+    readonly toolCalls?: unknown;
+    readonly toolCallId?: string;
+  }[];
   readonly requestBody?: unknown;
 }
 
@@ -109,7 +143,13 @@ export interface AiCallLogFinishEvent {
   readonly logId: string;
   readonly status: 'success' | 'error' | 'aborted';
   readonly httpStatus?: number;
+  /** Extracted assistant text. */
+  readonly responseText?: string;
+  /** Extracted native tool calls, when any. */
+  readonly responseToolCalls?: unknown[];
+  /** Raw provider payload (JSON/SSE), secret-redacted. Alias of `rawResponse`. */
   readonly responseRawText?: string;
+  readonly rawResponse?: string;
   readonly reasoningText?: string;
   readonly usage?: {
     readonly promptTokens?: number;
@@ -132,6 +172,12 @@ export interface AiGatewayOptions {
   readonly retryBaseDelayMs?: number;
   readonly retryMaxDelayMs?: number;
   readonly defaultMaxRetries?: number;
+  /** Overall timeout for non-streaming attempts in ms; 0 disables. Default derives from maxTokens (min 120s). */
+  readonly timeoutMs?: number;
+  /** Alias for `timeoutMs`. */
+  readonly requestTimeoutMs?: number;
+  /** Idle timeout between streaming chunks in ms; 0 disables. Default 120s. */
+  readonly streamIdleTimeoutMs?: number;
   readonly onCallLogStart?: (event: AiCallLogStartEvent) => void;
   readonly onCallLogFinish?: (event: AiCallLogFinishEvent) => void;
 }
@@ -146,6 +192,8 @@ export class AiGatewayService implements IAiGateway {
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private readonly defaultMaxRetries: number;
+  private readonly timeoutMsOverride: number | undefined;
+  private readonly streamIdleTimeoutMs: number;
   private readonly rateLimiter: PresetRateLimiter;
   private readonly concurrencyLimiter: PresetConcurrencyLimiter;
   private readonly callLogBuffer: ApiCallLogBuffer;
@@ -174,6 +222,9 @@ export class AiGatewayService implements IAiGateway {
       typeof options.defaultMaxRetries === 'number' && Number.isFinite(options.defaultMaxRetries) && options.defaultMaxRetries >= 0
         ? Math.floor(options.defaultMaxRetries)
         : DEFAULT_MAX_RETRIES;
+    this.timeoutMsOverride = resolveTimeoutOverride(options.timeoutMs, options.requestTimeoutMs);
+    this.streamIdleTimeoutMs =
+      resolveTimeoutOverride(options.streamIdleTimeoutMs) ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 
     this.rateLimiter = new PresetRateLimiter({
       clock: this.clock,
@@ -202,6 +253,11 @@ export class AiGatewayService implements IAiGateway {
     if (!preset.endpoint.trim()) {
       throw new Error(`API preset "${preset.name}" is missing an endpoint URL.`);
     }
+    // SSRF guard on every AI call (including connection tests and the tavern
+    // proxy channel, where `preset.endpoint` is the upstream reverse-proxy URL).
+    assertSafeHttpEndpoint(preset.endpoint);
+
+    const bypassLimits = request.isConnectionTest === true || request.bypassRateAndConcurrency === true;
 
     const withPrompts = applyExtraPrompts(
       request.messages,
@@ -214,10 +270,19 @@ export class AiGatewayService implements IAiGateway {
     const temperature = request.temperature ?? preset.temperature;
     const stream = request.stream ?? preset.stream;
 
+    const toolsTokens =
+      request.tools && request.tools.length > 0
+        ? estimateTextTokens(JSON.stringify(request.tools))
+        : 0;
     const preparedMessages =
       preset.contextLimitTokens > 0
-        ? trimMessagesToContextLimit(withPrompts, preset.contextLimitTokens, maxTokens)
+        ? trimMessagesToContextLimit(withPrompts, preset.contextLimitTokens, maxTokens, { toolsTokens })
         : withPrompts;
+
+    const nonStreamTimeoutMs =
+      resolveTimeoutOverride(request.timeoutMs) ?? this.timeoutMsOverride ?? resolveNonStreamTimeoutMs(maxTokens);
+    const streamIdleTimeoutMs =
+      resolveTimeoutOverride(request.streamIdleTimeoutMs) ?? this.streamIdleTimeoutMs;
 
     const logId = this.callLogBuffer.startEntry({
       namespace: request.isConnectionTest ? 'connection-test' : request.namespace,
@@ -236,6 +301,8 @@ export class AiGatewayService implements IAiGateway {
         ? Math.floor(request.maxRetries)
         : this.defaultMaxRetries;
     let lastHttpStatus: number | undefined;
+    let lastChannel: 'direct' | 'tavern' | undefined;
+    let lastRawErrorText: string | undefined;
     let emittedStart = false;
 
     const emitStart = (
@@ -259,7 +326,12 @@ export class AiGatewayService implements IAiGateway {
           url,
           model: preset.model,
           requestHeaders,
-          requestMessages: preparedMessages.map(m => ({ role: m.role, content: m.content })),
+          requestMessages: preparedMessages.map(m => ({
+            role: m.role,
+            content: m.content,
+            ...(m.toolCalls !== undefined ? { toolCalls: m.toolCalls } : {}),
+            ...(m.toolCallId !== undefined ? { toolCallId: m.toolCallId } : {}),
+          })),
           requestBody,
         });
       } catch {
@@ -277,41 +349,45 @@ export class AiGatewayService implements IAiGateway {
     };
 
     try {
-      const result = await this.concurrencyLimiter.run(
-        presetKey,
-        preset.maxConcurrency,
-        async () => {
+      const executeAttempts = async (): Promise<AiCompletionResult> => {
           let lastError: unknown;
           for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
             if (request.signal?.aborted) {
               throw createAbortError(request.signal);
             }
 
-            const effectiveRpm = preset.publicServiceMode
-              ? (preset.rateLimitRpm > 0 ? Math.min(preset.rateLimitRpm, 3) : 3)
-              : preset.rateLimitRpm;
-
-            await this.rateLimiter.acquire(presetKey, effectiveRpm, request.signal);
+            if (!bypassLimits) {
+              const effectiveRpm = preset.publicServiceMode
+                ? (preset.rateLimitRpm > 0 ? Math.min(preset.rateLimitRpm, 3) : 3)
+                : preset.rateLimitRpm;
+              await this.rateLimiter.acquire(presetKey, effectiveRpm, request.signal);
+            }
 
             const useTavernProxy =
               this.getHostRequestHeaders !== undefined && preset.sendChannel !== 'direct';
 
+            lastChannel = useTavernProxy ? 'tavern' : 'direct';
+
+            const sharedOptions = {
+              stream,
+              temperature,
+              maxTokens,
+              namespace: request.namespace,
+              expectJson: request.expectJson,
+              topP: request.topP,
+              tools: request.tools,
+              toolChoice: request.toolChoice,
+              includeStreamUsage: request.includeStreamUsage ?? true,
+              promptCacheKey: request.promptCacheKey,
+              sessionScope: request.sessionScope,
+              sessionSubScope: request.sessionSubScope,
+            };
             const protocolRequest = useTavernProxy
               ? buildTavernProxyRequest(preset, preparedMessages, {
-                  stream,
-                  temperature,
-                  maxTokens,
-                  namespace: request.namespace,
-                  expectJson: request.expectJson,
+                  ...sharedOptions,
                   hostRequestHeaders: this.getHostRequestHeaders?.() ?? {},
                 })
-              : buildProtocolRequest(preset, preparedMessages, {
-                  stream,
-                  temperature,
-                  maxTokens,
-                  namespace: request.namespace,
-                  expectJson: request.expectJson,
-                });
+              : buildProtocolRequest(preset, preparedMessages, sharedOptions);
 
             emitStart(
               useTavernProxy ? 'tavern' : 'direct',
@@ -319,6 +395,35 @@ export class AiGatewayService implements IAiGateway {
               protocolRequest.headers,
               protocolRequest.body,
             );
+
+            // Per-attempt timeout guard: external abort always wins; a fired
+            // timer surfaces as a retryable TimeoutError, never a bare abort.
+            const attemptController = new AbortController();
+            let timedOut = false;
+            let activeTimeoutMs = stream ? streamIdleTimeoutMs : nonStreamTimeoutMs;
+            let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+            const armTimeout = (ms: number): void => {
+              if (timeoutTimer !== undefined) {
+                globalThis.clearTimeout(timeoutTimer);
+                timeoutTimer = undefined;
+              }
+              activeTimeoutMs = ms;
+              if (ms > 0) {
+                timeoutTimer = globalThis.setTimeout(() => {
+                  timedOut = true;
+                  attemptController.abort();
+                }, ms);
+              }
+            };
+            armTimeout(activeTimeoutMs);
+            const onExternalAbort = (): void => {
+              attemptController.abort(request.signal?.reason);
+            };
+            if (request.signal?.aborted) {
+              onExternalAbort();
+            } else if (request.signal) {
+              request.signal.addEventListener('abort', onExternalAbort, { once: true });
+            }
 
             try {
               const response = await this.fetchFn(
@@ -329,7 +434,7 @@ export class AiGatewayService implements IAiGateway {
                       redirect: 'error',
                       headers: protocolRequest.headers,
                       body: JSON.stringify(protocolRequest.body),
-                      signal: request.signal,
+                      signal: attemptController.signal,
                     }
                   : {
                       method: 'POST',
@@ -337,7 +442,7 @@ export class AiGatewayService implements IAiGateway {
                       credentials: 'omit',
                       headers: protocolRequest.headers,
                       body: JSON.stringify(protocolRequest.body),
-                      signal: request.signal,
+                      signal: attemptController.signal,
                     },
               );
 
@@ -346,8 +451,9 @@ export class AiGatewayService implements IAiGateway {
               if (!response.ok) {
                 const rawErrorBody = await response.text().catch((): string => '');
                 const sanitized = sanitizeProviderErrorText(rawErrorBody);
+                lastRawErrorText = sanitized;
                 throw new ProviderResponseError(
-                  `API request failed (${response.status}): ${sanitized}`,
+                  `API请求失败: ${response.status} ${sanitized}`,
                   {
                     status: response.status,
                     providerMessage: sanitized,
@@ -363,22 +469,43 @@ export class AiGatewayService implements IAiGateway {
                 ? (customFormat === 'claude_messages' ? 'claude_messages' : 'openai_compat')
                 : customFormat;
 
+              if (stream) {
+                armTimeout(streamIdleTimeoutMs);
+              }
               const parsed = stream
-                ? await parseProtocolSseStream(responseProtocol, response, request.onToken, streamFormat)
-                : await this.parseJsonResponse(responseProtocol, response);
+                ? await parseProtocolSseStream(responseProtocol, response, request.onToken, {
+                    customApiFormat: streamFormat,
+                    allowEmpty: request.isConnectionTest === true,
+                    includeRawText: true,
+                    ...(streamIdleTimeoutMs > 0
+                      ? { onProgress: () => armTimeout(streamIdleTimeoutMs) }
+                      : {}),
+                  })
+                : await this.parseJsonResponse(responseProtocol, response, {
+                    allowEmpty: request.isConnectionTest === true,
+                  });
 
               const durationMs = Math.max(0, this.clock.now() - startTime);
+              const sanitizedRaw = sanitizeProviderErrorText(parsed.rawText ?? '');
+              const responseToolCalls =
+                parsed.toolCalls && parsed.toolCalls.length > 0 ? [...parsed.toolCalls] : undefined;
               this.callLogBuffer.finishEntry(logId, {
                 status: 'success',
                 durationMs,
                 usage: parsed.usage,
                 responseChars: parsed.content.length,
+                responseText: parsed.content,
+                ...(responseToolCalls ? { responseToolCalls } : {}),
+                ...(sanitizedRaw ? { rawResponse: sanitizedRaw } : {}),
+                ...(lastChannel ? { channel: lastChannel } : {}),
               });
               emitFinish({
                 logId,
                 status: 'success',
                 httpStatus: lastHttpStatus,
-                responseRawText: parsed.content,
+                responseText: parsed.content,
+                ...(responseToolCalls ? { responseToolCalls } : {}),
+                ...(sanitizedRaw ? { responseRawText: sanitizedRaw, rawResponse: sanitizedRaw } : {}),
                 ...(parsed.reasoningContent !== undefined ? { reasoningText: parsed.reasoningContent } : {}),
                 ...(parsed.usage !== undefined
                   ? {
@@ -395,6 +522,7 @@ export class AiGatewayService implements IAiGateway {
               return {
                 content: parsed.content,
                 ...(parsed.reasoningContent !== undefined ? { reasoningContent: parsed.reasoningContent } : {}),
+                ...(parsed.toolCalls && parsed.toolCalls.length > 0 ? { toolCalls: parsed.toolCalls } : {}),
                 model: preset.model,
                 protocol: preset.protocol,
                 ...(parsed.usage !== undefined ? { usage: parsed.usage } : {}),
@@ -403,21 +531,34 @@ export class AiGatewayService implements IAiGateway {
                 logId,
               };
             } catch (err: unknown) {
-              lastError = err;
-              if (attempt >= maxRetries || !isRetryableError(err, request.signal)) {
-                throw err;
+              let mappedError: unknown = err;
+              if (request.signal?.aborted) {
+                mappedError = createAbortError(request.signal);
+              } else if (timedOut) {
+                mappedError = createTimeoutError(activeTimeoutMs);
+              }
+              lastError = mappedError;
+              if (attempt >= maxRetries || !isRetryableError(mappedError, request.signal)) {
+                throw mappedError;
               }
               const delayMs = this.computeBackoffMs(attempt);
               this.logger.warn(
                 `AI request failed (attempt ${attempt + 1}/${maxRetries + 1}), retrying in ${delayMs}ms`,
               );
               await this.sleep(delayMs, request.signal);
+            } finally {
+              if (timeoutTimer !== undefined) {
+                globalThis.clearTimeout(timeoutTimer);
+              }
+              request.signal?.removeEventListener('abort', onExternalAbort);
             }
           }
           throw lastError ?? new Error('AI request failed after retries.');
-        },
-        request.signal,
-      );
+      };
+
+      const result = bypassLimits
+        ? await executeAttempts()
+        : await this.concurrencyLimiter.run(presetKey, preset.maxConcurrency, executeAttempts, request.signal);
 
       return result;
     } catch (err: unknown) {
@@ -429,11 +570,14 @@ export class AiGatewayService implements IAiGateway {
         status: aborted ? 'aborted' : 'error',
         durationMs,
         errorMessage: sanitizedError,
+        ...(lastRawErrorText ? { rawResponse: lastRawErrorText } : {}),
+        ...(lastChannel ? { channel: lastChannel } : {}),
       });
       emitFinish({
         logId,
         status: aborted ? 'aborted' : 'error',
         ...(lastHttpStatus !== undefined ? { httpStatus: lastHttpStatus } : {}),
+        ...(lastRawErrorText ? { responseRawText: lastRawErrorText, rawResponse: lastRawErrorText } : {}),
         error: sanitizedError,
         durationMs,
       });
@@ -444,7 +588,7 @@ export class AiGatewayService implements IAiGateway {
   async testConnection(
     preset: ApiPresetConfig,
     signal?: AbortSignal,
-  ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; error?: string }> {
+  ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; note?: string; error?: string }> {
     const startTime = this.clock.now();
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), CONNECTION_TEST_TIMEOUT_MS);
@@ -476,11 +620,15 @@ export class AiGatewayService implements IAiGateway {
         isConnectionTest: true,
         signal: controller.signal,
       });
+      const reply = result.content.trim();
       return {
         ok: true,
         latencyMs: Math.max(0, this.clock.now() - startTime),
         model: result.model,
-        reply: result.content.trim(),
+        reply,
+        ...(reply
+          ? {}
+          : { note: '已接通，但模型没有返回正文（思考可能占满了回复长度，或模型只返回了思考内容）。' }),
       };
     } catch (err: unknown) {
       const latencyMs = Math.max(0, this.clock.now() - startTime);
@@ -553,6 +701,7 @@ export class AiGatewayService implements IAiGateway {
   private async parseJsonResponse(
     protocol: ApiPresetConfig['protocol'],
     response: Response,
+    options?: { allowEmpty?: boolean },
   ) {
     const rawText = await response.text();
     let json: unknown;
@@ -565,6 +714,6 @@ export class AiGatewayService implements IAiGateway {
         providerMessage: sanitizeProviderErrorText(rawText),
       });
     }
-    return parseProtocolJsonResponse(protocol, json);
+    return parseProtocolJsonResponse(protocol, json, { allowEmpty: options?.allowEmpty, rawText });
   }
 }

@@ -344,7 +344,7 @@ describe('UdbV3JournalStore', () => {
     expect(deltaStore.replayUpTo(deltaChat, '').catalog).toEqual(current);
   });
 
-  it('records swipeId on write, skips inactive swipe frames on replay, and stays compatible with legacy frames lacking swipeId', () => {
+  it('shares one frame per floor across swipes (baseline semantics): swipeId is diagnostic only', () => {
     const store = new UdbV3JournalStore({ snapshotInterval: 10, clock: createClock() });
     const chat = createChat(3);
     chat[0]!.swipe_id = 0;
@@ -362,21 +362,22 @@ describe('UdbV3JournalStore', () => {
     store.commitCatalogAtFloor(chat, 1, '', swipe0Catalog, { source: 'auto_fill' });
     expect(store.readSlotFrame(chat[1], '')?.swipeId).toBe(0);
 
-    // Switching floor 1 to swipe 2 skips the swipe-0 delta cleanly
+    // Switching floor 1 to another swipe keeps the floor's shared history
+    // (d681465c: one frame per floor for all swipes) — no data loss.
     chat[1]!.swipe_id = 2;
     const afterSwipe = store.replayUpTo(chat, '', 1);
     expect(afterSwipe.found).toBe(true);
-    expect((afterSwipe.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('地点1');
+    expect((afterSwipe.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('SWIPE_0_LOC');
 
-    // Old frame without swipeId remains active regardless of message.swipe_id
+    // Old frame without swipeId also remains active regardless of swipe_id.
     const rawEnv = chat[0]![UDB_V3_MESSAGE_FIELD] as Record<string, Record<string, unknown>>;
     delete rawEnv['']!['swipeId'];
     chat[0]!.swipe_id = 3;
     const legacyCompatible = store.replayUpTo(chat, '', 1);
     expect(legacyCompatible.found).toBe(true);
-    expect((legacyCompatible.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('地点1');
+    expect((legacyCompatible.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('SWIPE_0_LOC');
 
-    // Switching floor 1 back to swipe 0 restores swipe-0 delta
+    // Switching floor 1 back to swipe 0 still sees the same shared floor data.
     chat[1]!.swipe_id = 0;
     const restored = store.replayUpTo(chat, '', 1);
     expect((restored.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('SWIPE_0_LOC');

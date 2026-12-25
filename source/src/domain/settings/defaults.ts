@@ -49,6 +49,48 @@ export const VALID_SCOPE_GUARD_TARGETS: ReadonlySet<string> = new Set<ScopeGuard
   SCOPE_GUARD_TARGET_KEYS,
 );
 
+/** TT `custom_prompt_post_processing` whitelist (baseline d681465c). Explicit `''` = pass-through. */
+export const VALID_PROMPT_POST_PROCESSING: ReadonlySet<string> = new Set<string>([
+  '',
+  'merge',
+  'semi',
+  'strict',
+  'single',
+  'merge_tools',
+  'semi_tools',
+  'strict_tools',
+]);
+
+export const DEFAULT_PROMPT_POST_PROCESSING = 'strict';
+
+/**
+ * Normalizes `promptPostProcessing` per baseline semantics: explicit `''`
+ * preserved; missing / non-string / non-whitelisted values fall back to
+ * `'strict'` (TT fail-fasts on illegal values, so the client must sanitize).
+ */
+export function normalizePromptPostProcessing(value: unknown): string {
+  if (typeof value !== 'string') {
+    return DEFAULT_PROMPT_POST_PROCESSING;
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    return '';
+  }
+  return VALID_PROMPT_POST_PROCESSING.has(trimmed) ? trimmed : DEFAULT_PROMPT_POST_PROCESSING;
+}
+
+/**
+ * Canonical reader for the `discardUnauthorizedTableEditsEnabled` section
+ * flag: default `true`, only an explicit `false` disables it (baseline
+ * `!== false` semantics shared by UI and backend).
+ */
+export function isDiscardUnauthorizedTableEditsEnabled(sections: unknown): boolean {
+  if (!isPlainRecord(sections)) {
+    return true;
+  }
+  return sections['discardUnauthorizedTableEditsEnabled'] !== false;
+}
+
 /**
  * Recursively clones plain data structures without relying on ES2022-only
  * globals such as `structuredClone`. Preserves `undefined` properties inside
@@ -239,10 +281,7 @@ export function createDefaultApiPreset(overrides?: Partial<ApiPresetConfig>): Ap
     customHeaders: baseHeaders,
     extraPrompts,
     sendChannel: overrides?.sendChannel ?? 'tavern',
-    promptPostProcessing:
-      overrides?.promptPostProcessing !== undefined
-        ? overrides.promptPostProcessing
-        : 'strict',
+    promptPostProcessing: normalizePromptPostProcessing(overrides?.promptPostProcessing),
   };
 
   return preset;
@@ -372,7 +411,8 @@ export function createDefaultProfileSettings(): ProfileSettingsState {
     activeTemplatePresetName: '',
     tableUpdateLocks: {},
     specialIndexLocks: {},
-    sections: {},
+    // Baseline default: discard unauthorized table edits is ON unless explicitly disabled.
+    sections: { discardUnauthorizedTableEditsEnabled: true },
   };
 }
 

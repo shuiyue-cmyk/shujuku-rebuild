@@ -14,6 +14,7 @@ import {
   createEmptySheet,
   deepCloneSheet,
   deepCloneTableCatalog,
+  getSortedSheets,
   isSheetKey,
   type GlobalInjectionConfig,
   type PlacementConfig,
@@ -27,6 +28,16 @@ import {
   type TableSheet,
 } from '../../core/table-model';
 import { normalizeSqlStructure, splitSqlStatements } from '../../core/sql-normalizer';
+import {
+  decodeSqlIdentifier,
+  mapSqlColumnIdentifiers,
+  resolvePhysicalTableNames,
+} from '../../core/sheet-identity';
+import {
+  matchesDDLColumnHeader,
+  parseDDLColumnComments,
+  parseDDLTableName,
+} from '../../core/sql-ddl';
 import { UDB_V3_FORMAT_VERSION, type UdbV3ChatMeta, type UdbV3ChatSheetGuide, type UdbV3SheetGuideEntry } from '../persistence/types';
 import { extractCatalogFromSqlite, hydrateCatalogToSqlite } from '../sqlite/schema-hydrator';
 import { SqliteEngine } from '../sqlite/sqlite-engine';
@@ -248,6 +259,41 @@ function normalizeExportConfig(raw: unknown, fallbackName: string): SheetExportC
   return cfg;
 }
 
+/**
+ * Baseline legacy row repairs on freshly-built content copies:
+ * trailing `auto_merged` markers, and the orphan identity column pattern
+ * (`row_id` header + empty placeholder column with values shifted right).
+ */
+function repairLegacySheetContent(content: TableRow[]): void {
+  const header = content[0];
+  if (!header) return;
+  for (let i = 1; i < content.length; i += 1) {
+    const row = content[i];
+    if (row && row.length === header.length + 1 && row[row.length - 1] === 'auto_merged') {
+      row.pop();
+    }
+  }
+  if (header.length < 2 || header[0] !== 'row_id') return;
+  const orphan = header[1];
+  const orphanIsPlaceholder = orphan === null || orphan === undefined
+    || (typeof orphan === 'string' && orphan.trim() === '');
+  if (!orphanIsPlaceholder) return;
+  const isEmptyCell = (value: TableCellValue | undefined): boolean =>
+    value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+  const fullWidthRows = content.slice(1).filter(row => row.length === header.length);
+  if (fullWidthRows.some(row => !isEmptyCell(row[1]) && !isEmptyCell(row[row.length - 1]))) {
+    return;
+  }
+  for (const row of fullWidthRows) {
+    if (!isEmptyCell(row[1])) {
+      row.pop();
+    } else {
+      row.splice(1, 1);
+    }
+  }
+  header.splice(1, 1);
+}
+
 function normalizeSheet(sheetKey: string, raw: unknown, fallbackOrderNo = 0): TableSheet | null {
   if (!isRecord(raw)) return null;
   const uid = typeof raw['uid'] === 'string' && raw['uid'].trim() ? raw['uid'] : sheetKey;
@@ -262,6 +308,7 @@ function normalizeSheet(sheetKey: string, raw: unknown, fallbackOrderNo = 0): Ta
   if (content[0] && content[0].length === 0) {
     content[0] = ['row_id'];
   }
+  repairLegacySheetContent(content);
 
   const sheet: TableSheet = {
     uid,
@@ -386,7 +433,9 @@ function isEntryAfterCutoff(
 ): boolean {
   if (!cutoff) return true;
   if (messageIndex !== cutoff.messageIndex) return messageIndex > cutoff.messageIndex;
-  return seq >= cutoff.seq;
+  // Baseline: the cutoff entry itself is already absorbed by the transition
+  // checkpoint; only strictly later entries replay.
+  return seq > cutoff.seq;
 }
 
 function extractPackRefs(raw: unknown): LegacyVectorPackRef[] {
@@ -992,6 +1041,536 @@ function mergeLegacyGuideContainers(
   return merged;
 }
 
+// ─── Legacy SQL alias rebinding (baseline sql-read-resolver semantics) ─────
+
+function normalizeAliasKey(name: unknown): string {
+  return decodeSqlIdentifier(typeof name === 'string' ? name : String(name ?? ''))
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase();
+}
+
+interface TableAliasMaps {
+  readonly aliases: Map<string, string>;
+  readonly conflicts: Set<string>;
+}
+
+function buildTableAliasMaps(catalog: TableCatalog): TableAliasMaps {
+  const aliases = new Map<string, string>();
+  const conflicts = new Set<string>();
+  const physicalNames = resolvePhysicalTableNames(catalog);
+  const addAlias = (alias: unknown, physicalName: string): void => {
+    const key = normalizeAliasKey(alias);
+    if (!key || conflicts.has(key)) return;
+    const existing = aliases.get(key);
+    if (existing && existing !== physicalName) {
+      aliases.delete(key);
+      conflicts.add(key);
+      return;
+    }
+    aliases.set(key, physicalName);
+  };
+  for (const [sheetKey, physicalName] of physicalNames) {
+    const sheet = getSheetFromCatalog(catalog, sheetKey);
+    if (!sheet) continue;
+    addAlias(parseDDLTableName(sheet.sourceData.ddl ?? ''), physicalName);
+    addAlias(physicalName, physicalName);
+    for (const declared of sheet.sourceData.tableAliases ?? []) {
+      addAlias(declared, physicalName);
+    }
+    addAlias(sheetKey, physicalName);
+    addAlias(sheet.uid, physicalName);
+    addAlias(sheet.name, physicalName);
+  }
+  return { aliases, conflicts };
+}
+
+function buildColumnAliasMapForSheet(
+  sheet: TableSheet,
+  physicalColumns: readonly string[],
+  ddl?: string,
+): Map<string, string> {
+  const aliases = new Map<string, string>();
+  const conflicts = new Set<string>();
+  const comments = ddl ? parseDDLColumnComments(ddl) : new Map<string, string>();
+  const addColumnAlias = (alias: unknown, target: string): void => {
+    const key = normalizeAliasKey(alias);
+    if (!key) return;
+    const targetKey = target.toLowerCase();
+    if (key === targetKey || conflicts.has(key)) return;
+    const existing = aliases.get(key);
+    if (existing && existing.toLowerCase() !== targetKey) {
+      aliases.delete(key);
+      conflicts.add(key);
+      return;
+    }
+    aliases.set(key, target);
+  };
+
+  const headers = (sheet.content[0] ?? []).map(cell => (cell === null || cell === undefined ? '' : String(cell)));
+  const { mappings } = mapSqlColumnIdentifiers(headers);
+  const slugByIndex = new Map(mappings.map(m => [m.index, m.sqlName]));
+  for (const col of physicalColumns) {
+    addColumnAlias(col, col);
+    const comment = comments.get(col) ?? null;
+    if (comment) addColumnAlias(comment, col);
+    for (let i = 0; i < headers.length; i += 1) {
+      const header = headers[i] ?? '';
+      if (header && matchesDDLColumnHeader(col, comment, header)) {
+        addColumnAlias(header, col);
+        const slug = slugByIndex.get(i);
+        if (slug) addColumnAlias(slug, col);
+      }
+    }
+  }
+  // Headers without DDL matches still contribute their slug mapping.
+  for (const mapping of mappings) {
+    const physical = physicalColumns.find(col => col.toLowerCase() === mapping.sqlName.toLowerCase());
+    if (!physical) continue;
+    if (mapping.displayName) addColumnAlias(mapping.displayName, physical);
+    addColumnAlias(mapping.sqlName, physical);
+  }
+  // Positional pairing (hydrator pass-3 semantics): when header count equals
+  // physical column count, index-aligned display names are aliases even when
+  // authored DDL uses unrelated English column names without comments.
+  if (headers.length === physicalColumns.length && headers.length > 0) {
+    headers.forEach((header, idx) => {
+      const physical = physicalColumns[idx]!;
+      if (header) addColumnAlias(header, physical);
+      const slug = slugByIndex.get(idx);
+      if (slug) addColumnAlias(slug, physical);
+    });
+  }
+  // Declared historical column aliases: { currentHeaderOrSql: [oldNames] }.
+  const declared = sheet.sourceData.columnAliases;
+  if (declared) {
+    for (const [sourceColumn, historicalAliases] of Object.entries(declared)) {
+      const sourceKey = normalizeAliasKey(sourceColumn);
+      const target = aliases.get(sourceKey)
+        ?? physicalColumns.find(col => col.toLowerCase() === sourceKey);
+      if (!target) continue;
+      for (const alias of historicalAliases) {
+        addColumnAlias(alias, target);
+      }
+    }
+  }
+  return aliases;
+}
+
+interface SqlToken {
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+  readonly kind: 'word' | 'quoted' | 'other';
+}
+
+function tokenizeSqlForRebind(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  const isWordStart = (ch: string): boolean => /[A-Za-z_]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+  const isWordChar = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const start = i;
+    if (/\s/.test(ch)) {
+      while (i < sql.length && /\s/.test(sql[i]!)) i += 1;
+      tokens.push({ text: sql.slice(start, i), start, end: i, kind: 'other' });
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      while (i < sql.length && sql[i] !== '\n') i += 1;
+      tokens.push({ text: sql.slice(start, i), start, end: i, kind: 'other' });
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      i = close === -1 ? sql.length : close + 2;
+      tokens.push({ text: sql.slice(start, i), start, end: i, kind: 'other' });
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ text: sql.slice(start, i), start, end: i, kind: quote === "'" ? 'other' : 'quoted' });
+      continue;
+    }
+    if (ch === '[') {
+      const close = sql.indexOf(']', i + 1);
+      i = close === -1 ? sql.length : close + 1;
+      tokens.push({ text: sql.slice(start, i), start, end: i, kind: 'quoted' });
+      continue;
+    }
+    if (isWordStart(ch)) {
+      i += 1;
+      while (i < sql.length && isWordChar(sql[i]!)) i += 1;
+      tokens.push({ text: sql.slice(start, i), start, end: i, kind: 'word' });
+      continue;
+    }
+    i += 1;
+    tokens.push({ text: sql.slice(start, i), start, end: i, kind: 'other' });
+  }
+  return tokens;
+}
+
+function formatReboundIdentifier(originalText: string, replacement: string): string {
+  if (originalText.startsWith('"')) {
+    return `"${replacement.split('"').join('""')}"`;
+  }
+  if (originalText.startsWith('`')) {
+    return `\`${replacement.split('`').join('``')}\``;
+  }
+  if (originalText.startsWith('[')) {
+    return `[${replacement.split(']').join(']]')}]`;
+  }
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(replacement)
+    ? replacement
+    : `"${replacement.split('"').join('""')}"`;
+}
+
+const SQL_NON_COLUMN_KEYWORDS: ReadonlySet<string> = new Set([
+  'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'LIKE', 'BETWEEN', 'CASE', 'WHEN',
+  'THEN', 'ELSE', 'END', 'ASC', 'DESC', 'LIMIT', 'OFFSET', 'TRUE', 'FALSE',
+]);
+
+/**
+ * Rebinds historical table/column identifiers in mutation SQL to the current
+ * physical names (pragmatic port of baseline table/column alias registries):
+ * table references after INTO/FROM/JOIN/UPDATE and qualified prefixes;
+ * column references in INSERT column lists, UPDATE SET targets, qualified
+ * refs, and WHERE/RETURNING/ORDER BY bare refs. String literals and values
+ * are never touched; ambiguous aliases are left alone (SQLite fails loudly).
+ */
+function rebindLegacySqlStatement(
+  sql: string,
+  tableAliases: ReadonlyMap<string, string>,
+  columnAliasesByPhysical: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  extraTableAlias?: { alias: string; physicalName: string },
+): string {
+  const aliases = new Map(tableAliases);
+  if (extraTableAlias) {
+    aliases.set(normalizeAliasKey(extraTableAlias.alias), extraTableAlias.physicalName);
+  }
+  const tokens = tokenizeSqlForRebind(sql);
+  const sigIndexes: number[] = [];
+  tokens.forEach((token, idx) => {
+    if (token.kind !== 'other') sigIndexes.push(idx);
+    else if (token.text.trim() !== '' && !token.text.startsWith('--') && !token.text.startsWith('/*')) sigIndexes.push(idx);
+  });
+  const sigToken = (pos: number): SqlToken | undefined =>
+    pos >= 0 && pos < sigIndexes.length ? tokens[sigIndexes[pos]!] : undefined;
+  const sigText = (pos: number): string => sigToken(pos)?.text ?? '';
+  const sigUpper = (pos: number): string => sigText(pos).toUpperCase();
+  const decode = (token: SqlToken): string => decodeSqlIdentifier(token.text);
+
+  const replacements = new Map<number, string>();
+  const setReplacement = (pos: number, replacement: string): void => {
+    const token = sigToken(pos);
+    if (!token) return;
+    replacements.set(sigIndexes[pos]!, formatReboundIdentifier(token.text, replacement));
+  };
+
+  // Locate mutation target table (first significant table position).
+  let targetPos = -1;
+  let statementKind = '';
+  for (let pos = 0; pos < sigIndexes.length; pos += 1) {
+    const upper = sigUpper(pos);
+    if (pos === 0 && (upper === 'INSERT' || upper === 'REPLACE')) {
+      statementKind = upper;
+      let p = pos + 1;
+      if (sigUpper(p) === 'OR') p += 2;
+      if (sigUpper(p) === 'INTO') targetPos = p + 1;
+      break;
+    }
+    if (pos === 0 && upper === 'UPDATE') {
+      statementKind = upper;
+      let p = pos + 1;
+      if (sigUpper(p) === 'OR') p += 2;
+      targetPos = p;
+      break;
+    }
+    if (pos === 0 && upper === 'DELETE') {
+      statementKind = upper;
+      if (sigUpper(pos + 1) === 'FROM') targetPos = pos + 2;
+      break;
+    }
+  }
+
+  let targetPhysical: string | null = null;
+  if (targetPos >= 0) {
+    const token = sigToken(targetPos);
+    if (token) {
+      const physical = aliases.get(normalizeAliasKey(decode(token)));
+      if (physical) {
+        targetPhysical = physical;
+        setReplacement(targetPos, physical);
+      } else {
+        targetPhysical = decode(token);
+      }
+    }
+  }
+
+  // Other table references (FROM/JOIN) and qualified prefixes anywhere.
+  for (let pos = 0; pos < sigIndexes.length; pos += 1) {
+    const upper = sigUpper(pos);
+    if (upper === 'FROM' || upper === 'JOIN') {
+      const token = sigToken(pos + 1);
+      if (token && token.text !== '(') {
+        const physical = aliases.get(normalizeAliasKey(decode(token)));
+        if (physical) setReplacement(pos + 1, physical);
+      }
+    }
+    if (sigText(pos + 1) === '.' && pos + 2 < sigIndexes.length) {
+      const token = sigToken(pos);
+      if (token) {
+        const physical = aliases.get(normalizeAliasKey(decode(token)));
+        if (physical && pos !== targetPos) setReplacement(pos, physical);
+      }
+    }
+  }
+
+  const columnAliases = targetPhysical
+    ? columnAliasesByPhysical.get(targetPhysical.toLowerCase())
+    : undefined;
+  if (columnAliases && columnAliases.size > 0) {
+    const rebindColumnAt = (pos: number): void => {
+      const token = sigToken(pos);
+      if (!token) return;
+      if (token.kind === 'word' && SQL_NON_COLUMN_KEYWORDS.has(token.text.toUpperCase())) return;
+      if (sigText(pos + 1) === '(') return;
+      if (sigText(pos + 1) === '.') return;
+      const physical = columnAliases.get(normalizeAliasKey(decode(token)));
+      if (physical) setReplacement(pos, physical);
+    };
+
+    // INSERT column list: '(' right after the target table.
+    if (statementKind === 'INSERT' || statementKind === 'REPLACE') {
+      let p = targetPos + 1;
+      if (sigText(p) === '(') {
+        p += 1;
+        let depth = 1;
+        while (p < sigIndexes.length && depth > 0) {
+          const text = sigText(p);
+          if (text === '(') depth += 1;
+          else if (text === ')') depth -= 1;
+          else if (depth === 1 && text !== ',') rebindColumnAt(p);
+          p += 1;
+        }
+      }
+    }
+
+    for (let pos = 0; pos < sigIndexes.length; pos += 1) {
+      const upper = sigUpper(pos);
+      // Qualified column refs: alias.column / physical.column
+      if (sigText(pos + 1) === '.' && pos + 2 < sigIndexes.length) {
+        const qualifier = sigToken(pos);
+        if (qualifier) {
+          const qualifierPhysical = aliases.get(normalizeAliasKey(decode(qualifier)))
+            ?? decode(qualifier);
+          if (qualifierPhysical.toLowerCase() === targetPhysical?.toLowerCase()) {
+            rebindColumnAt(pos + 2);
+          }
+        }
+      }
+      if (statementKind === 'UPDATE' && upper === 'SET') {
+        let p = pos + 1;
+        while (p < sigIndexes.length) {
+          const clause = sigUpper(p);
+          if (clause === 'WHERE' || clause === 'RETURNING' || clause === 'ORDER' || clause === 'LIMIT' || sigText(p) === ';') break;
+          // Both assignment targets and RHS expressions reference columns.
+          rebindColumnAt(p);
+          p += 1;
+        }
+      }
+      if (upper === 'WHERE' || upper === 'RETURNING' || upper === 'ORDER') {
+        let p = pos + 1;
+        while (p < sigIndexes.length) {
+          const clause = sigUpper(p);
+          if (p > pos + 1 && (clause === 'GROUP' || clause === 'LIMIT' || clause === 'RETURNING' || sigText(p) === ';')) break;
+          const token = sigToken(p);
+          if (token && token.text !== '(' && token.text !== ')') {
+            if (sigText(p + 1) === '.') {
+              p += 2;
+              continue;
+            }
+            rebindColumnAt(p);
+          }
+          p += 1;
+        }
+      }
+    }
+  }
+
+  if (replacements.size === 0) return sql;
+  let result = '';
+  let cursor = 0;
+  const ordered = Array.from(replacements.entries()).sort((a, b) => a[0] - b[0]);
+  for (const [tokenIdx, text] of ordered) {
+    const token = tokens[tokenIdx]!;
+    result += sql.slice(cursor, token.start) + text;
+    cursor = token.end;
+  }
+  result += sql.slice(cursor);
+  return result;
+}
+
+// ─── Legacy `table_edit_dsl` replay (baseline semantics) ────────────────────
+
+function extractTableEditDslCommands(text: string): string[] {
+  const commands: string[] = [];
+  const pattern = /(?:insertRow|updateRow|deleteRow)\s*\(/g;
+  let searchStart = 0;
+  for (;;) {
+    pattern.lastIndex = searchStart;
+    const match = pattern.exec(text);
+    if (!match) break;
+    const openParen = text.indexOf('(', match.index);
+    if (openParen === -1) break;
+    let depth = 0;
+    let inString = false;
+    let stringChar = '';
+    let escaped = false;
+    let commandEnd = -1;
+    for (let i = openParen; i < text.length; i += 1) {
+      const ch = text[i]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === stringChar) inString = false;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inString = true;
+        stringChar = ch;
+        continue;
+      }
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          commandEnd = i + 1;
+          break;
+        }
+      }
+    }
+    if (commandEnd === -1) break;
+    const command = text.slice(match.index, commandEnd).trim().replace(/;$/, '');
+    if (command) commands.push(command);
+    searchStart = commandEnd;
+  }
+  return commands;
+}
+
+function parseDslArgs(argsString: string): unknown[] | null {
+  try {
+    const firstBracket = argsString.indexOf('{');
+    if (firstBracket === -1) {
+      const parsed: unknown = JSON.parse(`[${argsString}]`);
+      return Array.isArray(parsed) ? parsed : null;
+    }
+    const paramsPart = argsString.slice(0, firstBracket).trim();
+    const jsonPart = argsString.slice(firstBracket);
+    const initialParsed: unknown = JSON.parse(`[${paramsPart.replace(/,$/, '')}]`);
+    const objectParsed: unknown = JSON.parse(jsonPart);
+    if (!Array.isArray(initialParsed)) return null;
+    return [...initialParsed, objectParsed];
+  } catch {
+    return null;
+  }
+}
+
+function allocateDslRowId(sheet: TableSheet): string {
+  const used = new Set<string>();
+  for (let i = 1; i < sheet.content.length; i += 1) {
+    const cell = sheet.content[i]?.[0];
+    if (cell !== null && cell !== undefined) used.add(String(cell).trim());
+  }
+  let candidate = sheet.content.length;
+  while (used.has(String(candidate))) candidate += 1;
+  return String(candidate);
+}
+
+function applyTableEditDslToCatalog(
+  catalog: TableCatalog,
+  text: string,
+  warnings: string[],
+  contextLabel: string,
+): void {
+  const commands = extractTableEditDslCommands(text);
+  if (commands.length === 0) {
+    if (text.trim()) {
+      warnings.push(`${contextLabel}: table_edit_dsl contained no insertRow/updateRow/deleteRow commands.`);
+    }
+    return;
+  }
+  const sheetKeys = getSortedSheets(catalog).map(entry => entry.sheetKey);
+  for (const commandLine of commands) {
+    const match = commandLine.match(/^(insertRow|deleteRow|updateRow)\s*\((.*)\)$/s);
+    if (!match) continue;
+    const command = match[1]!;
+    const args = parseDslArgs(match[2]!);
+    if (!args) {
+      warnings.push(`${contextLabel}: table_edit_dsl command arguments could not be parsed: ${commandLine.slice(0, 80)}`);
+      continue;
+    }
+    const tableIndex = Number(args[0]);
+    const sheetKey = Number.isInteger(tableIndex) ? sheetKeys[tableIndex] : undefined;
+    const sheet = sheetKey ? getSheetFromCatalog(catalog, sheetKey) : null;
+    if (!sheet) continue;
+
+    if (sheet.content.length === 1 && sheet.seedRows && sheet.seedRows.length > 0) {
+      const headerRow = sheet.content[0] ? sheet.content[0].slice() : ['row_id'];
+      sheet.content = [headerRow, ...sheet.seedRows.map(row => row.slice())];
+    }
+
+    if (command === 'insertRow') {
+      const data = args[1];
+      const headers = sheet.content[0] ? sheet.content[0].slice(1) : [];
+      const row: TableRow = [allocateDslRowId(sheet)];
+      headers.forEach((header, colIndex) => {
+        let value: unknown;
+        if (Array.isArray(data)) {
+          value = data[colIndex];
+        } else if (isRecord(data)) {
+          value = data[String(colIndex)] ?? data[String(header)];
+        }
+        row.push(toCellValue(value ?? ''));
+      });
+      sheet.content.push(row);
+    } else if (command === 'deleteRow') {
+      const rowIndex = Number(args[1]);
+      if (Number.isFinite(rowIndex) && sheet.content.length > rowIndex + 1) {
+        sheet.content.splice(rowIndex + 1, 1);
+      }
+    } else if (command === 'updateRow') {
+      const rowIndex = Number(args[1]);
+      const data = args[2];
+      const row = Number.isFinite(rowIndex) ? sheet.content[rowIndex + 1] : undefined;
+      if (!row || !isRecord(data)) continue;
+      for (const [key, value] of Object.entries(data)) {
+        const numericIndex = Number.parseInt(key, 10);
+        let colIndex = Number.isFinite(numericIndex) && String(numericIndex) === key ? numericIndex : -1;
+        if (colIndex < 0) {
+          const headerRow = sheet.content[0] ?? [];
+          colIndex = headerRow.findIndex(header => String(header) === key) - 1;
+        }
+        if (colIndex < 0) continue;
+        row[colIndex + 1] = toCellValue(value);
+      }
+    }
+  }
+}
+
 /**
  * Strictly read-only importer for all legacy `TavernDB_ACU_*` chat formats.
  */
@@ -1109,6 +1688,23 @@ export class LegacyChatImporter {
     if (rawScoped) {
       for (const [sectionKey, sectionVal] of Object.entries(rawScoped)) {
         if (sectionKey === 'version') continue;
+        if (sectionKey === 'flightModeByIsolationKey' && isRecord(sectionVal)) {
+          // Legacy layout: one flat map keyed by isolation code. Split it so
+          // `scopedConfigs[code].flightModeByIsolationKey[code]` resolves for
+          // non-default codes (previously everything landed under `''`).
+          for (const [tagKey, state] of Object.entries(sectionVal)) {
+            const normalizedTag = normalizeLegacyIsolationCode(tagKey);
+            isolationTags.add(normalizedTag);
+            const target = scopedConfigs[normalizedTag] ?? {};
+            const existingMap = isRecord(target['flightModeByIsolationKey'])
+              ? target['flightModeByIsolationKey'] as Record<string, unknown>
+              : {};
+            existingMap[normalizedTag] = deepCloneJson(state);
+            target['flightModeByIsolationKey'] = existingMap;
+            scopedConfigs[normalizedTag] = target;
+          }
+          continue;
+        }
         if (isRecord(sectionVal)) {
           // Legacy layout may be `{ [section]: { [tag]: payload } }` or `{ [tag]: payload }`
           const looksLikeTagMap = sectionKey === 'template' || sectionKey === 'plot' || sectionKey === 'range' || sectionKey === 'tags';
@@ -1287,20 +1883,40 @@ export class LegacyChatImporter {
       }
     }
 
+    let v2VectorMirror: LegacyVectorMirrorInfo | null = null;
     if (hasV2) {
       const v2Result = await this.importEra3V2Frames(chat, normalizedKey, upperBound, warnings);
-      if (v2Result.catalog !== null || v2Result.vectorMirror !== null) {
+      if (v2Result.catalog !== null) {
         return v2Result;
       }
-      // Fall through if V2 frames had no reconstructable base yet but V1/flat data exists
+      // V2 had no reconstructable catalog (a lone vector mirror is not a
+      // table state): keep its mirror and fall through to Era2/Era1 data.
+      v2VectorMirror = v2Result.vectorMirror;
     }
 
     if (hasIsolatedV1) {
-      return this.importEra2IsolatedV1(chat, normalizedKey, upperBound, warnings);
+      const era2 = this.importEra2IsolatedV1(chat, normalizedKey, upperBound, warnings);
+      return era2.vectorMirror !== null || v2VectorMirror === null
+        ? era2
+        : { ...era2, vectorMirror: v2VectorMirror };
     }
 
     if (hasLegacyFlat) {
-      return this.importEra1Flat(chat, normalizedKey, upperBound, warnings);
+      const era1 = this.importEra1Flat(chat, normalizedKey, upperBound, warnings);
+      return era1.vectorMirror !== null || v2VectorMirror === null
+        ? era1
+        : { ...era1, vectorMirror: v2VectorMirror };
+    }
+
+    if (v2VectorMirror !== null) {
+      return {
+        isolationKey: normalizedKey,
+        era: 'empty',
+        catalog: null,
+        sourceMessageIndices: [],
+        vectorMirror: v2VectorMirror,
+        warnings,
+      };
     }
 
     return {
@@ -1441,6 +2057,56 @@ export class LegacyChatImporter {
       }
     }
 
+    if (!catalog && frameEntries.length > 0) {
+      // Baseline replacement anchor: the last complete `data_replace` is a
+      // self-sufficient post-state even without any full checkpoint.
+      let anchor: {
+        messageIndex: number;
+        seq: number;
+        operationIndex: number;
+        data: Record<string, unknown>;
+      } | null = null;
+      for (const ref of frameEntries) {
+        const { entries } = normalizeLogEntries(ref.frame['logEntries']);
+        const ordered = entries.slice().sort(
+          (a, b) => Number(a['seq'] ?? 0) - Number(b['seq'] ?? 0),
+        );
+        for (const entry of ordered) {
+          const ops = Array.isArray(entry['operations']) ? entry['operations'] : [];
+          const seq = Number.isInteger(entry['seq']) ? Number(entry['seq']) : 0;
+          ops.forEach((opRaw: unknown, operationIndex: number) => {
+            if (!isRecord(opRaw) || opRaw['kind'] !== 'data_replace') return;
+            const data = opRaw['data'];
+            if (!isRecord(data)) return;
+            if (!Object.keys(data).some(isSheetKey)) return;
+            anchor = { messageIndex: ref.messageIndex, seq, operationIndex, data };
+          });
+        }
+      }
+      if (anchor) {
+        const foundAnchor = anchor as {
+          messageIndex: number;
+          seq: number;
+          operationIndex: number;
+          data: Record<string, unknown>;
+        };
+        const anchorCatalog = normalizeCatalog(foundAnchor.data);
+        if (anchorCatalog) {
+          catalog = anchorCatalog;
+          transitionCutoff = {
+            messageIndex: foundAnchor.messageIndex,
+            seq: foundAnchor.seq,
+            operationIndex: foundAnchor.operationIndex,
+          };
+          startMessageIndex = foundAnchor.messageIndex;
+          sourceIndices.add(foundAnchor.messageIndex);
+          warnings.push(
+            `Using last data_replace at msg ${foundAnchor.messageIndex} seq ${foundAnchor.seq} op ${foundAnchor.operationIndex} as replacement anchor (no full/transition checkpoint).`,
+          );
+        }
+      }
+    }
+
     // Even if transition checkpoint exists, scan for a strictly newer full checkpoint beyond cutoff
     if (transitionCutoff) {
       let minFullMessageIndex = transitionCutoff.messageIndex;
@@ -1461,37 +2127,143 @@ export class LegacyChatImporter {
     }
 
     let sqliteEngine: ISqliteEngine | null = null;
+    // Single-session replay state: one engine hydrated once per catalog
+    // version; SQL ops run mutation-only and extract lazily when a non-SQL
+    // op (or the end of replay) needs the catalog. This replaces the old
+    // hydrate+extract-per-operation O(N) behaviour.
+    let sqlVersion = 0;
+    let hydratedSqlVersion = -1;
+    let sqlDirty = false;
+    let sqlSeedRowsMap = new Map<string, TableRow[]>();
+    const historicalTableAliases = new Map<string, string>();
+    const historicalTableConflicts = new Set<string>();
+    const registerHistoricalAliases = (sourceCatalog: TableCatalog | null): void => {
+      if (!sourceCatalog) return;
+      let built: TableAliasMaps;
+      try {
+        built = buildTableAliasMaps(sourceCatalog);
+      } catch {
+        return;
+      }
+      for (const key of built.conflicts) {
+        historicalTableConflicts.add(key);
+        historicalTableAliases.delete(key);
+      }
+      for (const [alias, physical] of built.aliases) {
+        if (historicalTableConflicts.has(alias)) continue;
+        const existing = historicalTableAliases.get(alias);
+        if (existing && existing !== physical) {
+          historicalTableAliases.delete(alias);
+          historicalTableConflicts.add(alias);
+          continue;
+        }
+        historicalTableAliases.set(alias, physical);
+      }
+    };
+    registerHistoricalAliases(catalog);
+
+    const flushSqlBeforeNonSqlOp = (): TableCatalog => {
+      if (!sqlDirty || !sqliteEngine || !catalog) {
+        return catalog as TableCatalog;
+      }
+      const extracted = extractCatalogFromSqlite(sqliteEngine);
+      restoreSeedRowsMap(extracted, sqlSeedRowsMap);
+      sqlDirty = false;
+      catalog = extracted;
+      sqlVersion += 1;
+      registerHistoricalAliases(catalog);
+      return catalog;
+    };
+
     try {
       const executeSqlStatements = async (
         targetCatalog: TableCatalog,
         statements: readonly string[],
         paramsList: readonly (readonly LegacySqlBindValue[])[] | undefined,
         contextLabel: string,
+        sheetKey?: string,
+        historicalTableName?: string,
       ): Promise<TableCatalog> => {
         if (statements.length === 0) return targetCatalog;
 
-        const seedRowsMap = extractSeedRowsMap(targetCatalog);
         if (!sqliteEngine) {
           sqliteEngine = this.createSqliteEngine();
           await sqliteEngine.init();
         }
         const engine = sqliteEngine;
 
-        try {
-          hydrateCatalogToSqlite(engine, targetCatalog, {
-            legacyReplayMode: true,
-            clearExisting: true,
-            logger: this.logger,
-          });
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          warnings.push(`${contextLabel}: legacyReplayMode hydration failed (${msg}); retrying without PK downgrade.`);
-          hydrateCatalogToSqlite(engine, targetCatalog, {
-            legacyReplayMode: false,
-            clearExisting: true,
-            logger: this.logger,
-          });
+        // Hydrate only when the catalog changed since the last hydration and
+        // the engine is not already ahead (unextracted SQL results).
+        if (!sqlDirty && hydratedSqlVersion !== sqlVersion) {
+          sqlSeedRowsMap = extractSeedRowsMap(targetCatalog);
+          try {
+            hydrateCatalogToSqlite(engine, targetCatalog, {
+              legacyReplayMode: true,
+              clearExisting: true,
+              logger: this.logger,
+            });
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            warnings.push(`${contextLabel}: legacyReplayMode hydration failed (${msg}); retrying without PK downgrade.`);
+            hydrateCatalogToSqlite(engine, targetCatalog, {
+              legacyReplayMode: false,
+              clearExisting: true,
+              logger: this.logger,
+            });
+          }
+          hydratedSqlVersion = sqlVersion;
         }
+
+        // Alias maps from the catalog state aliases were written against
+        // (when sqlDirty, `catalog` is the last extracted state; historical
+        // registry fills in names captured before renames).
+        const aliasSource = sqlDirty && catalog ? catalog : targetCatalog;
+        let freshAliases = new Map<string, string>();
+        let freshConflicts = new Set<string>();
+        try {
+          const built = buildTableAliasMaps(aliasSource);
+          freshAliases = built.aliases;
+          freshConflicts = built.conflicts;
+        } catch {
+          freshAliases = new Map(historicalTableAliases);
+        }
+        const mergedAliases = new Map<string, string>(historicalTableAliases);
+        for (const [alias, physical] of freshAliases) {
+          if (!historicalTableConflicts.has(alias) && !freshConflicts.has(alias)) {
+            mergedAliases.set(alias, physical);
+          }
+        }
+        for (const conflict of freshConflicts) {
+          mergedAliases.delete(conflict);
+        }
+        registerHistoricalAliases(aliasSource);
+
+        const columnAliasesByPhysical = new Map<string, Map<string, string>>();
+        try {
+          const physicalNames = resolvePhysicalTableNames(aliasSource);
+          for (const [key, physical] of physicalNames) {
+            const sheet = getSheetFromCatalog(aliasSource, key);
+            if (!sheet) continue;
+            let physicalColumns: string[] = [];
+            try {
+              physicalColumns = engine.getTableColumns(physical).map(c => c.name);
+            } catch {
+              physicalColumns = [];
+            }
+            if (physicalColumns.length === 0) continue;
+            columnAliasesByPhysical.set(
+              physical.toLowerCase(),
+              buildColumnAliasMapForSheet(sheet, physicalColumns, sheet.sourceData.ddl),
+            );
+          }
+        } catch {
+          columnAliasesByPhysical.clear();
+        }
+
+        const extraPhysical = sheetKey ? mergedAliases.get(normalizeAliasKey(sheetKey)) : undefined;
+        const extraTableAlias = historicalTableName && extraPhysical
+          ? { alias: historicalTableName, physicalName: extraPhysical }
+          : undefined;
 
         engine.transaction(() => {
           for (let sIdx = 0; sIdx < statements.length; sIdx += 1) {
@@ -1501,20 +2273,34 @@ export class LegacyChatImporter {
             const rawParams = paramsList && sIdx < paramsList.length ? paramsList[sIdx] : undefined;
             const boundParams = toSqlBindParams(rawParams);
 
+            const runStatement = (stmt: string): void => {
+              const rebound = rebindLegacySqlStatement(
+                stmt,
+                mergedAliases,
+                columnAliasesByPhysical,
+                extraTableAlias && extraTableAlias.physicalName
+                  ? extraTableAlias
+                  : undefined,
+              );
+              if (boundParams && boundParams.length > 0) {
+                engine.run(rebound, boundParams);
+              } else {
+                engine.run(rebound);
+              }
+            };
+
             if (boundParams && boundParams.length > 0) {
-              engine.run(normalizedSql, boundParams);
+              runStatement(normalizedSql);
             } else {
-              const split = splitSqlStatements(normalizedSql);
-              for (const stmt of split) {
-                engine.run(stmt);
+              for (const stmt of splitSqlStatements(normalizedSql)) {
+                runStatement(stmt);
               }
             }
           }
         });
 
-        const nextCatalog = extractCatalogFromSqlite(engine);
-        restoreSeedRowsMap(nextCatalog, seedRowsMap);
-        return nextCatalog;
+        sqlDirty = true;
+        return targetCatalog;
       };
 
       const applyOperation = async (
@@ -1525,6 +2311,9 @@ export class LegacyChatImporter {
         opIndex: number,
       ): Promise<TableCatalog> => {
         const kind = op['kind'];
+        if (kind !== 'sql_batch' && kind !== 'sql_sheet_batch' && sqlDirty) {
+          current = flushSqlBeforeNonSqlOp();
+        }
         switch (kind) {
           case 'row_upsert': {
             const sheetKey = typeof op['sheetKey'] === 'string' ? op['sheetKey'] : '';
@@ -1536,6 +2325,7 @@ export class LegacyChatImporter {
             }
             const cells = Array.isArray(op['cells']) ? op['cells'].map(toCellValue) : [rowId];
             applyRowUpsert(sheet, rowId, cells);
+            sqlVersion += 1;
             return current;
           }
           case 'row_delete': {
@@ -1547,6 +2337,7 @@ export class LegacyChatImporter {
               return current;
             }
             applyRowDelete(sheet, rowId);
+            sqlVersion += 1;
             return current;
           }
           case 'meta_update': {
@@ -1559,6 +2350,8 @@ export class LegacyChatImporter {
             if (isRecord(op['meta'])) {
               applyMetaUpdate(sheet, op['meta'], warnings, sheetKey);
             }
+            sqlVersion += 1;
+            registerHistoricalAliases(current);
             return current;
           }
           case 'sheet_replace': {
@@ -1569,6 +2362,8 @@ export class LegacyChatImporter {
               return current;
             }
             current[sheetKey] = sheet;
+            sqlVersion += 1;
+            registerHistoricalAliases(current);
             return current;
           }
           case 'data_replace': {
@@ -1577,10 +2372,25 @@ export class LegacyChatImporter {
               warnings.push(`msg ${messageIndex} seq ${seq} op ${opIndex}: data_replace skipped (invalid catalog).`);
               return current;
             }
+            sqlVersion += 1;
+            registerHistoricalAliases(replaced);
             return replaced;
           }
           case 'sheet_schema_migrate': {
             applySchemaMigrationOp(current, op, warnings);
+            sqlVersion += 1;
+            registerHistoricalAliases(current);
+            return current;
+          }
+          case 'table_edit_dsl': {
+            const text = typeof op['text'] === 'string' ? op['text'] : '';
+            applyTableEditDslToCatalog(
+              current,
+              text,
+              warnings,
+              `msg ${messageIndex} seq ${seq} op ${opIndex} (table_edit_dsl)`,
+            );
+            sqlVersion += 1;
             return current;
           }
           case 'sql_batch':
@@ -1591,16 +2401,20 @@ export class LegacyChatImporter {
             const rawParams = Array.isArray(op['params'])
               ? (op['params'] as readonly (readonly LegacySqlBindValue[])[])
               : undefined;
+            const opSheetKey = typeof op['sheetKey'] === 'string' ? op['sheetKey'] : undefined;
+            const opTableName = typeof op['tableName'] === 'string' ? op['tableName'] : undefined;
             try {
               return await executeSqlStatements(
                 current,
                 rawStatements,
                 rawParams,
                 `msg ${messageIndex} seq ${seq} op ${opIndex} (${String(kind)})`,
+                opSheetKey,
+                opTableName,
               );
             } catch (err: unknown) {
               const errMsg = err instanceof Error ? err.message : String(err);
-              warnings.push(`msg ${messageIndex} seq ${seq} op ${opIndex}: SQL replay failed (${errMsg}).`);
+              warnings.push(`msg ${messageIndex} seq ${seq} op ${opIndex}: SQL replay failed (${errMsg}); migration for this operation is incomplete.`);
               return current;
             }
           }
@@ -1635,7 +2449,9 @@ export class LegacyChatImporter {
         // (skip if already strictly absorbed by a transition checkpoint)
         for (const cp of untimedPerSheet) {
           if (transitionCutoff && ref.messageIndex <= transitionCutoff.messageIndex) continue;
+          catalog = flushSqlBeforeNonSqlOp();
           applyPerSheetCheckpoint(catalog, cp, warnings);
+          sqlVersion += 1;
           sourceIndices.add(ref.messageIndex);
         }
 
@@ -1667,8 +2483,12 @@ export class LegacyChatImporter {
             const cp = timedPerSheet[timedCursor]!;
             const afterSeq = cp.timeline?.afterSeq ?? 0;
             if (afterSeq >= nextSeq) break;
-            if (!activeCutoff || ref.messageIndex > activeCutoff.messageIndex || afterSeq > activeCutoff.seq) {
-              applyPerSheetCheckpoint(catalog!, cp, warnings);
+            // Baseline frame-artifact rule: the whole cutoff floor (incl.
+            // timed per-sheet checkpoints) is absorbed by the transition root.
+            if (!activeCutoff || ref.messageIndex > activeCutoff.messageIndex) {
+              catalog = flushSqlBeforeNonSqlOp();
+              applyPerSheetCheckpoint(catalog, cp, warnings);
+              sqlVersion += 1;
               sourceIndices.add(ref.messageIndex);
             }
             timedCursor += 1;
@@ -1679,17 +2499,21 @@ export class LegacyChatImporter {
           const seq = Number.isInteger(entry['seq']) ? Number(entry['seq']) : 0;
           flushTimedBefore(seq);
 
-          if (!isEntryAfterCutoff(ref.messageIndex, seq, transitionCutoff)) {
-            continue;
-          }
-
           const rawOps = Array.isArray(entry['operations']) ? entry['operations'] : [];
           const rawPatches = rawOps.length === 0 && Array.isArray(entry['patches']) ? entry['patches'] : [];
-          const opsToRun = rawOps.length > 0 ? rawOps : rawPatches;
+          const isOperationsPath = rawOps.length > 0;
+          if (!isOperationsPath && !isEntryAfterCutoff(ref.messageIndex, seq, transitionCutoff)) {
+            // Legacy patches are entry-granular in the baseline: the cutoff
+            // entry itself is already absorbed (`seq > cutoff.seq` only).
+            continue;
+          }
+          const opsToRun = isOperationsPath ? rawOps : rawPatches;
 
           let entryApplied = false;
           for (let opIdx = 0; opIdx < opsToRun.length; opIdx += 1) {
-            if (!isOperationAfterCutoff(ref.messageIndex, seq, opIdx, transitionCutoff)) {
+            // Operations path is op-granular: lexicographic
+            // (messageIndex, seq, operationIndex) > cutoff.
+            if (isOperationsPath && !isOperationAfterCutoff(ref.messageIndex, seq, opIdx, transitionCutoff)) {
               continue;
             }
             const rawOp = opsToRun[opIdx];
@@ -1704,6 +2528,10 @@ export class LegacyChatImporter {
 
         // Flush remaining timed per-sheet checkpoints whose afterSeq >= all log entry seqs
         flushTimedBefore(Number.POSITIVE_INFINITY);
+      }
+
+      if (sqlDirty && catalog) {
+        catalog = flushSqlBeforeNonSqlOp();
       }
     } finally {
       if (sqliteEngine) {

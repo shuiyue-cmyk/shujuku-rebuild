@@ -302,7 +302,8 @@ describe('api-preset-manager', () => {
     const deleted = deleteApiPresetInProfile(draft, 'a');
     expect(deleted.deleted).toBe(true);
     expect(deleted.clearedRoles).toEqual(['table', 'plot']);
-    expect(draft.activeApiPresetId).toBe('');
+    // Deleting the active preset re-projects to the first remaining preset.
+    expect(draft.activeApiPresetId).toBe('b');
     expect(draft.featurePresetIds.table).toBeUndefined();
     expect(draft.featurePresetIds.plot).toBeUndefined();
     expect(draft.featurePresetIds.recall).toBe('b');

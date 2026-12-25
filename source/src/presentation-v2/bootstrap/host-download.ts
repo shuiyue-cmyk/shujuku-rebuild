@@ -5,7 +5,9 @@
  */
 import { getAcuHostDocument } from './host-document';
 
-export const DOWNLOAD_REVOKE_DELAY_MS_ACU = 1000;
+/** WebView2 can cancel a just-started download when the blob URL is revoked
+ *  too eagerly; keep the URL alive well past click initiation. */
+export const DOWNLOAD_REVOKE_DELAY_MS_ACU = 3000;
 
 export function downloadTextToHost_ACU(filename: string, text: string, type = 'application/json'): void {
   const blob = new Blob([text], { type });

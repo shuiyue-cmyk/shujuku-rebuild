@@ -16,6 +16,7 @@ import {
   VALID_SCOPE_GUARD_TARGETS,
   isPlainRecord,
   normalizeApiProtocol,
+  normalizePromptPostProcessing,
   normalizeReasoningEffort,
 } from './defaults';
 
@@ -207,12 +208,71 @@ function normalizeCustomHeaders(raw: unknown): Record<string, string> {
 }
 
 function sanitizePresetIdSegment(input: string): string {
-  const cleaned = input
+  return input
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '_')
     .replace(/^_+|_+$/g, '');
-  return cleaned || 'default';
+}
+
+/** Stable FNV-1a hash (hex) so distinct non-ASCII names never collide. */
+function stableNameHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+const NON_ASCII_RE = /[^\x00-\x7F]/;
+
+/**
+ * Derives a preset ID from a display name. Pure-ASCII names keep the legacy
+ * `preset_<sanitized>` form; names containing non-ASCII characters (e.g.
+ * Chinese) get a stable hash suffix so distinct names never collapse to a
+ * single `preset_default`.
+ */
+export function generateApiPresetIdFromName(name: string): string {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  const segment = sanitizePresetIdSegment(trimmed);
+  if (segment && !NON_ASCII_RE.test(trimmed)) {
+    return `preset_${segment}`;
+  }
+  if (segment) {
+    return `preset_${segment}_${stableNameHash(trimmed)}`;
+  }
+  return `preset_p_${stableNameHash(trimmed || 'preset')}`;
+}
+
+/** Returns `desiredId`, or a `_2`/`_3`… suffixed variant not present in `presets`. */
+export function makeUniqueApiPresetId(
+  presets: readonly ApiPresetConfig[],
+  desiredId: string,
+): string {
+  const taken = new Set(presets.map(preset => preset.id));
+  if (!taken.has(desiredId)) {
+    return desiredId;
+  }
+  for (let suffix = 2; suffix < 10000; suffix += 1) {
+    const candidate = `${desiredId}_${suffix}`;
+    if (!taken.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${desiredId}_${stableNameHash(desiredId)}`;
+}
+
+/** Finds a preset by exact `id` first, then by exact `name` (case-accurate). */
+export function findApiPresetByIdOrName(
+  presets: readonly ApiPresetConfig[],
+  ref: string | undefined | null,
+): ApiPresetConfig | null {
+  const trimmed = typeof ref === 'string' ? ref.trim() : '';
+  if (!trimmed) {
+    return null;
+  }
+  return presets.find(preset => preset.id === trimmed || preset.name === trimmed) ?? null;
 }
 
 /**
@@ -279,7 +339,8 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   const rawName = readString(record, ['name', 'label', 'title'])?.trim() ?? '';
   const trimmedFallbackId = typeof fallbackId === 'string' ? fallbackId.trim() : '';
 
-  const id = rawId || trimmedFallbackId || (rawName ? `preset_${sanitizePresetIdSegment(rawName)}` : 'preset_default');
+  const id =
+    rawId || trimmedFallbackId || (rawName ? generateApiPresetIdFromName(rawName) : 'preset_default');
   const name = rawName || id;
 
   const customApiFormat = readStringFromSources(record, nested, [
@@ -389,13 +450,14 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
       ? normalizeExtraPromptsConfig(nested['extraPrompts'] ?? nested['extra_prompts'], nested)
       : primaryExtra;
 
-  const rawPromptPostProcessing = readStringFromSources(record, nested, [
-    'promptPostProcessing',
-    'prompt_post_processing',
-  ]);
-  // Explicit '' means "unselected / pass-through" and MUST be preserved; only undefined defaults to 'strict'.
-  const promptPostProcessing =
-    rawPromptPostProcessing !== undefined ? rawPromptPostProcessing.trim() : 'strict';
+  const rawPromptPostProcessing =
+    record['promptPostProcessing'] ??
+    record['prompt_post_processing'] ??
+    nested?.['promptPostProcessing'] ??
+    nested?.['prompt_post_processing'];
+  // Explicit '' means "unselected / pass-through" and MUST be preserved;
+  // missing/non-string/illegal values fall back to 'strict' (TT fail-fast guard).
+  const promptPostProcessing = normalizePromptPostProcessing(rawPromptPostProcessing);
 
   const sendChannelRaw = readStringFromSources(record, nested, [
     'sendChannel',
@@ -466,67 +528,424 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   return normalized;
 }
 
+export interface ResolveEffectiveApiPresetOptions {
+  /** Chat key used to project the chat-bound preset (`sections.apiPresetBindingsByChat`). */
+  readonly chatKey?: string;
+}
+
+/**
+ * Reads the preset reference bound to `chatKey` from
+ * `sections.apiPresetBindingsByChat` (string or `{presetName|presetId|id|name}`
+ * entries), falling back to a singular `sections.chatApiPresetBinding` record.
+ */
+export function readChatBoundPresetRef(
+  sections: Readonly<Record<string, unknown>>,
+  chatKey: string | undefined | null,
+): string | undefined {
+  const key = typeof chatKey === 'string' ? chatKey.trim() : '';
+  if (!key || !isPlainRecord(sections)) {
+    return undefined;
+  }
+  const pickRef = (entry: unknown): string | undefined => {
+    if (typeof entry === 'string') {
+      const trimmed = entry.trim();
+      return trimmed || undefined;
+    }
+    if (isPlainRecord(entry)) {
+      for (const refKey of ['presetId', 'id', 'presetName', 'name']) {
+        const value = entry[refKey];
+        if (typeof value === 'string' && value.trim()) {
+          return value.trim();
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const bindings = sections['apiPresetBindingsByChat'];
+  if (isPlainRecord(bindings) && Object.prototype.hasOwnProperty.call(bindings, key)) {
+    const ref = pickRef(bindings[key]);
+    if (ref) return ref;
+  }
+
+  const singular = sections['chatApiPresetBinding'];
+  if (isPlainRecord(singular)) {
+    const singularChatKey =
+      typeof singular['chatKey'] === 'string' ? singular['chatKey'].trim() : '';
+    if (!singularChatKey || singularChatKey === key) {
+      return pickRef(singular);
+    }
+  }
+  return undefined;
+}
+
+/** Resolves the preset bound to a chat, matched by both `id` and `name`. */
+export function resolveChatBoundApiPreset(
+  profile: ProfileSettingsState,
+  chatKey: string | undefined | null,
+): ApiPresetConfig | null {
+  return findApiPresetByIdOrName(profile.apiPresets, readChatBoundPresetRef(profile.sections, chatKey));
+}
+
+/** Resolves the profile's star/default preset (`sections.defaultApiPresetName`) by id or name. */
+export function resolveDefaultApiPreset(profile: ProfileSettingsState): ApiPresetConfig | null {
+  const ref = profile.sections['defaultApiPresetName'];
+  return findApiPresetByIdOrName(profile.apiPresets, typeof ref === 'string' ? ref : undefined);
+}
+
 /**
  * Resolves the effective API preset for an optional feature role or explicit
- * preset ID.
+ * preset ID. Every reference (explicit, role, chat binding, active, default)
+ * is matched by both `id` and `name` so callers storing either never miss.
  *
  * Resolution order:
- * 1. `explicitPresetId` (when found)
+ * 1. `explicitPresetId` (by id or name, when found)
  * 2. `profile.featurePresetIds[role]` (when found)
- * 3. `profile.activeApiPresetId` (when found)
- * 4. First preset in `profile.apiPresets`, or `null` when empty.
+ * 3. Chat-bound preset via `options.chatKey` (when found)
+ * 4. `profile.activeApiPresetId` (when found)
+ * 5. `sections.defaultApiPresetName` (when found)
+ * 6. First preset in `profile.apiPresets`, or `null` when empty.
  */
 export function resolveEffectiveApiPreset(
   profile: ProfileSettingsState,
   role?: FeaturePresetRole,
   explicitPresetId?: string,
+  options?: ResolveEffectiveApiPresetOptions,
 ): ApiPresetConfig | null {
   const presets = profile.apiPresets;
   if (presets.length === 0) {
     return null;
   }
 
-  const findById = (id: string | undefined): ApiPresetConfig | null => {
-    const trimmed = typeof id === 'string' ? id.trim() : '';
-    if (!trimmed) return null;
-    return presets.find(preset => preset.id === trimmed) ?? null;
-  };
-
-  const findByIdOrName = (target: string | undefined): ApiPresetConfig | null => {
-    const trimmed = typeof target === 'string' ? target.trim() : '';
-    if (!trimmed) return null;
-    return presets.find(preset => preset.id === trimmed || preset.name === trimmed) ?? null;
-  };
-
   if (explicitPresetId) {
-    const explicit = findById(explicitPresetId);
+    const explicit = findApiPresetByIdOrName(presets, explicitPresetId);
     if (explicit) return explicit;
   }
 
   if (role) {
-    const rolePreset = findByIdOrName(profile.featurePresetIds[role]);
+    const rolePreset = findApiPresetByIdOrName(presets, profile.featurePresetIds[role]);
     if (rolePreset) return rolePreset;
   }
 
-  const active = findById(profile.activeApiPresetId);
+  if (options?.chatKey) {
+    const chatPreset = resolveChatBoundApiPreset(profile, options.chatKey);
+    if (chatPreset) return chatPreset;
+  }
+
+  const active = findApiPresetByIdOrName(presets, profile.activeApiPresetId);
   if (active) return active;
+
+  const defaultPreset = resolveDefaultApiPreset(profile);
+  if (defaultPreset) return defaultPreset;
 
   return presets[0] ?? null;
 }
 
+/** Convenience wrapper projecting the chat-bound preset into runtime resolution. */
+export function resolveEffectiveApiPresetForChat(
+  profile: ProfileSettingsState,
+  chatKey: string,
+  role?: FeaturePresetRole,
+  explicitPresetId?: string,
+): ApiPresetConfig | null {
+  return resolveEffectiveApiPreset(profile, role, explicitPresetId, { chatKey });
+}
+
+export interface ApiPresetRefTarget {
+  readonly id: string;
+  readonly name: string;
+}
+
+function refValueMatches(value: unknown, target: ApiPresetRefTarget): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed !== '' && (trimmed === target.id || trimmed === target.name);
+}
+
+function remapRefValue(
+  value: unknown,
+  oldTarget: ApiPresetRefTarget,
+  newTarget: ApiPresetRefTarget,
+): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed === oldTarget.id) return newTarget.id;
+  if (trimmed === oldTarget.name) return newTarget.name;
+  return undefined;
+}
+
+type PresetRefPath = readonly string[];
+
+const PRESET_REF_SECTION_PATHS: readonly PresetRefPath[] = [
+  ['tableApiPreset'],
+  ['plotApiPreset'],
+  ['defaultApiPresetName'],
+  ['contentOptimizationSettings', 'apiPreset'],
+  ['supportAssistantSettings', 'apiPresetName'],
+  ['supportAssistantSettings', 'apiPreset'],
+  ['plotSettings', 'agentWorldbookControl', 'agentApiPreset'],
+  ['plotSettings', 'agentWorldbookControl', 'agentSkillApiPreset'],
+  ['tokenSavings', 'compressionPreset'],
+  ['tokenSavings', 'auditPreset'],
+];
+
+function getSectionPathValue(sections: Readonly<Record<string, unknown>>, path: PresetRefPath): unknown {
+  let current: unknown = sections;
+  for (const key of path) {
+    if (!isPlainRecord(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function setSectionPathValue(
+  sections: Record<string, unknown>,
+  path: PresetRefPath,
+  value: unknown,
+): boolean {
+  let current: Record<string, unknown> = sections;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const next = current[path[i]!];
+    if (!isPlainRecord(next)) return false;
+    current = next;
+  }
+  current[path[path.length - 1]!] = value;
+  return true;
+}
+
+function remapBindings(
+  sections: Record<string, unknown>,
+  oldTarget: ApiPresetRefTarget,
+  newTarget: ApiPresetRefTarget,
+  now: number,
+): void {
+  const bindings = sections['apiPresetBindingsByChat'];
+  if (!isPlainRecord(bindings)) return;
+  const nextBindings: Record<string, unknown> = {};
+  for (const [chatKey, entry] of Object.entries(bindings)) {
+    if (typeof entry === 'string') {
+      nextBindings[chatKey] = remapRefValue(entry, oldTarget, newTarget) ?? entry;
+    } else if (isPlainRecord(entry)) {
+      const remappedName = remapRefValue(entry['presetName'] ?? entry['name'], oldTarget, newTarget);
+      const remappedId = remapRefValue(entry['presetId'] ?? entry['id'], oldTarget, newTarget);
+      const byName =
+        remappedName !== undefined && (entry['presetName'] !== undefined || entry['name'] !== undefined);
+      const byId =
+        remappedId !== undefined && (entry['presetId'] !== undefined || entry['id'] !== undefined);
+      if (byName || byId) {
+        nextBindings[chatKey] = {
+          ...entry,
+          ...(entry['presetName'] !== undefined ? { presetName: newTarget.name } : {}),
+          ...(entry['name'] !== undefined && entry['presetId'] === undefined ? { name: newTarget.name } : {}),
+          ...(entry['presetId'] !== undefined ? { presetId: newTarget.id } : {}),
+          updatedAt: now,
+        };
+      } else {
+        nextBindings[chatKey] = entry;
+      }
+    } else {
+      nextBindings[chatKey] = entry;
+    }
+  }
+  sections['apiPresetBindingsByChat'] = nextBindings;
+}
+
+function clearBindings(sections: Record<string, unknown>, target: ApiPresetRefTarget): void {
+  const bindings = sections['apiPresetBindingsByChat'];
+  if (!isPlainRecord(bindings)) return;
+  const nextBindings: Record<string, unknown> = {};
+  for (const [chatKey, entry] of Object.entries(bindings)) {
+    const refs: unknown[] =
+      typeof entry === 'string'
+        ? [entry]
+        : isPlainRecord(entry)
+          ? [entry['presetName'], entry['name'], entry['presetId'], entry['id']]
+          : [];
+    if (!refs.some(ref => refValueMatches(ref, target))) {
+      nextBindings[chatKey] = entry;
+    }
+  }
+  sections['apiPresetBindingsByChat'] = nextBindings;
+}
+
+function remapPresetMirrorArray(
+  sections: Record<string, unknown>,
+  oldTarget: ApiPresetRefTarget,
+  newTarget: ApiPresetRefTarget,
+): void {
+  const mirror = sections['apiPresets'];
+  if (!Array.isArray(mirror)) return;
+  sections['apiPresets'] = mirror.map(entry => {
+    if (!isPlainRecord(entry)) return entry;
+    const idMatch = entry['id'] === oldTarget.id;
+    const nameMatch = entry['name'] === oldTarget.name;
+    if (!idMatch && !nameMatch) return entry;
+    return {
+      ...entry,
+      ...(idMatch || entry['id'] === oldTarget.name ? { id: newTarget.id } : {}),
+      ...(nameMatch || entry['name'] === oldTarget.id ? { name: newTarget.name } : {}),
+    };
+  });
+}
+
+function clearPresetMirrorArray(sections: Record<string, unknown>, target: ApiPresetRefTarget): void {
+  const mirror = sections['apiPresets'];
+  if (!Array.isArray(mirror)) return;
+  sections['apiPresets'] = mirror.filter(entry => {
+    if (!isPlainRecord(entry)) return true;
+    return !(refValueMatches(entry['id'], target) || refValueMatches(entry['name'], target));
+  });
+}
+
 /**
- * Inserts or updates an API preset in a mutable profile draft.
- * Automatically activates the first inserted preset if none is active.
+ * Remaps every section-level preset reference from `oldTarget` to `newTarget`
+ * (legacy slots, nested agent/optimization/support paths, per-sheet/per-task
+ * overrides, chat bindings, and the legacy `apiPresets` mirror).
+ */
+export function renameApiPresetReferencesInSections(
+  sections: Record<string, unknown>,
+  oldTarget: ApiPresetRefTarget,
+  newTarget: ApiPresetRefTarget,
+  now: number = Date.now(),
+): void {
+  for (const path of PRESET_REF_SECTION_PATHS) {
+    const current = getSectionPathValue(sections, path);
+    const remapped = remapRefValue(current, oldTarget, newTarget);
+    if (remapped !== undefined) {
+      setSectionPathValue(sections, path, remapped);
+    }
+  }
+  for (const mapKey of ['tableApiPresetOverridesByName', 'plotTaskApiPresetOverridesById']) {
+    const map = sections[mapKey];
+    if (!isPlainRecord(map)) continue;
+    const nextMap: Record<string, unknown> = {};
+    for (const [entryKey, value] of Object.entries(map)) {
+      nextMap[entryKey] = remapRefValue(value, oldTarget, newTarget) ?? value;
+    }
+    sections[mapKey] = nextMap;
+  }
+  remapBindings(sections, oldTarget, newTarget, now);
+  remapPresetMirrorArray(sections, oldTarget, newTarget);
+}
+
+/**
+ * Clears every section-level preset reference pointing at `target`
+ * (single-value slots become `''`, override/binding entries are removed,
+ * legacy mirror entries are dropped).
+ */
+export function clearApiPresetReferencesInSections(
+  sections: Record<string, unknown>,
+  target: ApiPresetRefTarget,
+): void {
+  for (const path of PRESET_REF_SECTION_PATHS) {
+    if (refValueMatches(getSectionPathValue(sections, path), target)) {
+      setSectionPathValue(sections, path, '');
+    }
+  }
+  for (const mapKey of ['tableApiPresetOverridesByName', 'plotTaskApiPresetOverridesById']) {
+    const map = sections[mapKey];
+    if (!isPlainRecord(map)) continue;
+    const nextMap: Record<string, unknown> = {};
+    for (const [entryKey, value] of Object.entries(map)) {
+      if (!refValueMatches(value, target)) {
+        nextMap[entryKey] = value;
+      }
+    }
+    sections[mapKey] = nextMap;
+  }
+  clearBindings(sections, target);
+  clearPresetMirrorArray(sections, target);
+}
+
+/** Clears `keywordApiPreset` in a vector-memory config record when it points at `target`. */
+export function clearApiPresetReferenceInVectorConfig(
+  config: Record<string, unknown> | null | undefined,
+  target: ApiPresetRefTarget,
+): boolean {
+  if (!config || !refValueMatches(config['keywordApiPreset'], target)) {
+    return false;
+  }
+  config['keywordApiPreset'] = '';
+  return true;
+}
+
+/** Remaps `keywordApiPreset` in a vector-memory config record on rename. */
+export function renameApiPresetReferenceInVectorConfig(
+  config: Record<string, unknown> | null | undefined,
+  oldTarget: ApiPresetRefTarget,
+  newTarget: ApiPresetRefTarget,
+): boolean {
+  if (!config) return false;
+  const remapped = remapRefValue(config['keywordApiPreset'], oldTarget, newTarget);
+  if (remapped === undefined) return false;
+  config['keywordApiPreset'] = remapped;
+  return true;
+}
+
+/** Builds the legacy `sections.apiConfig` mirror for a preset (runtime projection). */
+export function buildLegacyApiConfigMirror(preset: ApiPresetConfig): Record<string, unknown> {
+  const requestHeaders =
+    preset.requestHeadersRaw !== undefined
+      ? preset.requestHeadersRaw
+      : Object.entries(preset.customHeaders)
+          .map(([key, value]) => `${key}: ${value}`)
+          .join('\n');
+  return {
+    url: preset.endpoint,
+    apiKey: preset.apiKey,
+    model: preset.model,
+    max_tokens: preset.maxTokens,
+    temperature: preset.temperature,
+    ...(preset.customApiFormat ? { customApiFormat: preset.customApiFormat } : {}),
+    sendChannel: preset.sendChannel ?? 'tavern',
+    promptPostProcessing: preset.promptPostProcessing ?? 'strict',
+    streamingEnabled: preset.stream,
+    reasoningEffort: preset.reasoningEffort,
+    ...(requestHeaders ? { requestHeaders } : {}),
+    ...(preset.bodyParams ? { bodyParams: preset.bodyParams } : {}),
+    ...(preset.excludeBodyParams ? { excludeBodyParams: preset.excludeBodyParams } : {}),
+  };
+}
+
+/**
+ * Inserts or updates an API preset in a mutable profile draft. Updates match
+ * by `id` first, then by exact `name` (preserving the existing ID so
+ * `featurePresetIds`/`activeApiPresetId` references stay valid). Renaming via
+ * upsert cascades section references. Automatically activates the first
+ * inserted preset if none is active.
  */
 export function upsertApiPresetInProfile(
   draftProfile: MutableProfileDraft,
   preset: ApiPresetConfig,
 ): { updated: boolean; preset: ApiPresetConfig } {
-  const normalized = normalizeApiPreset(preset);
-  const existingIndex = draftProfile.apiPresets.findIndex(item => item.id === normalized.id);
+  const normalizedRaw = normalizeApiPreset(preset);
+  let normalized = normalizedRaw;
+  let existingIndex = draftProfile.apiPresets.findIndex(item => item.id === normalizedRaw.id);
+
+  if (existingIndex === -1) {
+    const byNameIndex = draftProfile.apiPresets.findIndex(item => item.name === normalizedRaw.name);
+    if (byNameIndex >= 0) {
+      existingIndex = byNameIndex;
+      normalized = { ...normalizedRaw, id: draftProfile.apiPresets[byNameIndex]!.id };
+    }
+  }
 
   if (existingIndex >= 0) {
+    const existing = draftProfile.apiPresets[existingIndex]!;
     draftProfile.apiPresets[existingIndex] = normalized;
+    if (existing.name !== normalized.name) {
+      const oldTarget: ApiPresetRefTarget = { id: existing.id, name: existing.name };
+      const newTarget: ApiPresetRefTarget = { id: normalized.id, name: normalized.name };
+      for (const role of FEATURE_PRESET_ROLES) {
+        if (draftProfile.featurePresetIds[role] === existing.name) {
+          draftProfile.featurePresetIds[role] = normalized.id;
+        }
+      }
+      if (draftProfile.activeApiPresetId === existing.name) {
+        draftProfile.activeApiPresetId = normalized.id;
+      }
+      renameApiPresetReferencesInSections(draftProfile.sections, oldTarget, newTarget);
+    }
     return { updated: true, preset: normalized };
   }
 
@@ -537,35 +956,163 @@ export function upsertApiPresetInProfile(
   return { updated: false, preset: normalized };
 }
 
+export interface RenameApiPresetResult {
+  readonly renamed: boolean;
+  readonly oldId: string;
+  readonly oldName: string;
+  readonly newId: string;
+  readonly newName: string;
+  readonly updatedRoles: FeaturePresetRole[];
+}
+
 /**
- * Deletes an API preset from a mutable profile draft and cleanly removes any
- * orphaned `activeApiPresetId` and `featurePresetIds` references.
+ * Renames a preset (matched by id or name) and atomically remaps every
+ * reference: `activeApiPresetId`, `featurePresetIds`, section slots, chat
+ * bindings, overrides, the legacy mirror, and optionally the vector config.
+ * When the preset ID equals the old name (name-as-ID UI style), the ID follows
+ * the new name so references stay consistent.
+ */
+export function renameApiPresetInProfile(
+  draftProfile: MutableProfileDraft,
+  presetRef: string,
+  newName: string,
+  options?: {
+    readonly now?: number;
+    readonly vectorMemoryConfig?: Record<string, unknown> | null;
+  },
+): RenameApiPresetResult {
+  const trimmedNewName = typeof newName === 'string' ? newName.trim() : '';
+  const target = findApiPresetByIdOrName(draftProfile.apiPresets, presetRef);
+  if (!target || !trimmedNewName || trimmedNewName === target.name) {
+    return {
+      renamed: false,
+      oldId: target?.id ?? '',
+      oldName: target?.name ?? '',
+      newId: target?.id ?? '',
+      newName: trimmedNewName,
+      updatedRoles: [],
+    };
+  }
+
+  const oldTarget: ApiPresetRefTarget = { id: target.id, name: target.name };
+  const newId = target.id === target.name ? trimmedNewName : target.id;
+  const newTarget: ApiPresetRefTarget = { id: newId, name: trimmedNewName };
+
+  const index = draftProfile.apiPresets.findIndex(item => item.id === target.id);
+  draftProfile.apiPresets[index] = { ...target, id: newId, name: trimmedNewName };
+
+  const remappedActive = remapRefValue(draftProfile.activeApiPresetId, oldTarget, newTarget);
+  if (remappedActive !== undefined) {
+    draftProfile.activeApiPresetId = remappedActive;
+  }
+
+  const updatedRoles: FeaturePresetRole[] = [];
+  for (const role of FEATURE_PRESET_ROLES) {
+    const remapped = remapRefValue(draftProfile.featurePresetIds[role], oldTarget, newTarget);
+    if (remapped !== undefined) {
+      draftProfile.featurePresetIds[role] = remapped;
+      updatedRoles.push(role);
+    }
+  }
+
+  renameApiPresetReferencesInSections(
+    draftProfile.sections,
+    oldTarget,
+    newTarget,
+    options?.now ?? Date.now(),
+  );
+  renameApiPresetReferenceInVectorConfig(options?.vectorMemoryConfig ?? null, oldTarget, newTarget);
+
+  return { renamed: true, oldId: oldTarget.id, oldName: oldTarget.name, newId, newName: trimmedNewName, updatedRoles };
+}
+
+/**
+ * Marks a preset (matched by id or name) as the star/default preset by writing
+ * `sections.defaultApiPresetName`. Never touches `activeApiPresetId`.
+ */
+export function setDefaultApiPresetInProfile(
+  draftProfile: MutableProfileDraft,
+  presetRef: string,
+): boolean {
+  const target = findApiPresetByIdOrName(draftProfile.apiPresets, presetRef);
+  if (!target) {
+    return false;
+  }
+  draftProfile.sections['defaultApiPresetName'] = target.name;
+  return true;
+}
+
+export interface DeleteApiPresetResult {
+  readonly deleted: boolean;
+  readonly clearedRoles: FeaturePresetRole[];
+  readonly deletedPresetId?: string;
+  readonly deletedPresetName?: string;
+  readonly wasActive?: boolean;
+}
+
+/**
+ * Deletes a preset (matched by id or name) from a mutable profile draft.
+ * `activeApiPresetId` is only re-projected when the deleted preset was active
+ * (falling back to the default preset, then the first remaining preset);
+ * otherwise it is left untouched. All `featurePresetIds`, section, binding,
+ * override, mirror, and (optionally) vector-config references are cleared.
  */
 export function deleteApiPresetInProfile(
   draftProfile: MutableProfileDraft,
-  presetId: string,
-): { deleted: boolean; clearedRoles: FeaturePresetRole[] } {
-  const targetId = presetId.trim();
-  const index = draftProfile.apiPresets.findIndex(item => item.id === targetId);
-  if (index === -1) {
+  presetRef: string,
+  options?: { readonly vectorMemoryConfig?: Record<string, unknown> | null },
+): DeleteApiPresetResult {
+  const target = findApiPresetByIdOrName(draftProfile.apiPresets, presetRef);
+  if (!target) {
     return { deleted: false, clearedRoles: [] };
   }
 
-  draftProfile.apiPresets.splice(index, 1);
+  const targetRef: ApiPresetRefTarget = { id: target.id, name: target.name };
+  const wasActive = refValueMatches(draftProfile.activeApiPresetId, targetRef);
+  const defaultRefRaw = draftProfile.sections['defaultApiPresetName'];
+  const defaultRef = typeof defaultRefRaw === 'string' ? defaultRefRaw : '';
 
-  if (draftProfile.activeApiPresetId === targetId) {
-    draftProfile.activeApiPresetId = '';
-  }
+  const index = draftProfile.apiPresets.findIndex(item => item.id === target.id);
+  draftProfile.apiPresets.splice(index, 1);
 
   const clearedRoles: FeaturePresetRole[] = [];
   for (const role of FEATURE_PRESET_ROLES) {
-    if (draftProfile.featurePresetIds[role] === targetId) {
+    if (refValueMatches(draftProfile.featurePresetIds[role], targetRef)) {
       delete draftProfile.featurePresetIds[role];
       clearedRoles.push(role);
     }
   }
 
-  return { deleted: true, clearedRoles };
+  clearApiPresetReferencesInSections(draftProfile.sections, targetRef);
+  clearApiPresetReferenceInVectorConfig(options?.vectorMemoryConfig ?? null, targetRef);
+
+  const remaining = draftProfile.apiPresets;
+  if (refValueMatches(defaultRef, targetRef)) {
+    draftProfile.sections['defaultApiPresetName'] = remaining[0]?.name ?? '';
+  }
+
+  if (wasActive) {
+    const fallback =
+      findApiPresetByIdOrName(remaining, defaultRef) ?? remaining[0] ?? null;
+    // `findApiPresetByIdOrName` may return the deleted preset's replacement only
+    // when default pointed elsewhere; guard against a stale default ref.
+    const safeFallback =
+      fallback && fallback.id !== target.id && fallback.name !== target.name ? fallback : (remaining[0] ?? null);
+    draftProfile.activeApiPresetId = safeFallback?.id ?? '';
+    if (safeFallback) {
+      draftProfile.sections['apiConfig'] = buildLegacyApiConfigMirror(safeFallback);
+    } else {
+      delete draftProfile.sections['apiConfig'];
+    }
+  }
+
+  return {
+    deleted: true,
+    clearedRoles,
+    deletedPresetId: target.id,
+    deletedPresetName: target.name,
+    wasActive,
+  };
 }
 
 /**

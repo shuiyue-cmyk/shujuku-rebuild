@@ -42,6 +42,8 @@ interface MountedState {
   root: HTMLElement;
   /** 主题跟随（界面风格 / 颜色模式 / 系统明暗）的监听，销毁时一并停掉。 */
   themeScope: EffectScope;
+  /** appearance `$subscribe` 的退订函数，销毁时调用，避免重复 mount 累积订阅。 */
+  unsubscribeAppearance: () => void;
 }
 
 let state: MountedState | null = null;
@@ -124,11 +126,11 @@ function ensureMounted(): MountedState {
   });
 
   applyAppearance(appearanceStore.uiScaleOption);
-  appearanceStore.$subscribe(() => applyAppearance(appearanceStore.uiScaleOption));
+  const unsubscribeAppearance = appearanceStore.$subscribe(() => applyAppearance(appearanceStore.uiScaleOption));
 
   const vueApp = mountRootApp(root, pinia, doc);
 
-  state = { vueApp, pinia, root, themeScope };
+  state = { vueApp, pinia, root, themeScope, unsubscribeAppearance };
   getUiLogger().debug(`[ACU-V2] app mounted into ${source} (id=#${ROOT_ID}, width=${hostWidth}px)`);
   return state;
 }
@@ -174,6 +176,11 @@ export function closeAcuV2App(): void {
 /** 仅供测试使用：销毁应用并重置内部状态。 */
 export function __resetAcuV2MountForTests(): void {
   if (state) {
+    try {
+      state.unsubscribeAppearance();
+    } catch {
+      /* swallow */
+    }
     try {
       state.vueApp.unmount();
     } catch {

@@ -26,6 +26,13 @@ import type {
 export const UDB_V3_FORMAT_VERSION = 3 as const;
 export const UDB_V3_MESSAGE_FIELD = 'udb_v3' as const;
 export const UDB_V3_CHAT_META_FIELD = 'udb_v3_meta' as const;
+/**
+ * Legacy-suppression tombstones also mirrored to this dedicated `chat[0]`
+ * field so they survive a wholesale deletion/rewrite of `udb_v3_meta`
+ * (e.g. purge flows that drop the meta anchor but must keep "cleared"
+ * semantics preventing `TavernDB_ACU_*` resurrection on reload).
+ */
+export const UDB_V3_LEGACY_TOMBSTONE_FIELD = 'udb_v3_legacy_tombstones' as const;
 export const DEFAULT_UDB_V3_SNAPSHOT_INTERVAL = 12;
 
 export type UdbV3MutationSource =
@@ -169,6 +176,13 @@ export interface UdbV3ChatMeta {
   readonly scopedConfigs: Record<string, Record<string, unknown>>;
   readonly sheetGuides: Record<string, UdbV3ChatSheetGuide>;
   readonly migratedFromLegacyAt?: number;
+  /**
+   * Isolation slots explicitly cleared by the user. While a slot is listed
+   * here, loaders must NOT fall back to legacy `TavernDB_ACU_*` data for it
+   * (prevents cleared chats from resurrecting on reload). Writing a new
+   * `udb_v3` frame for the slot removes it from this list.
+   */
+  readonly legacySuppressedSlots?: readonly string[];
 }
 
 // ─── Replay & Commit Results ────────────────────────────────────────────────

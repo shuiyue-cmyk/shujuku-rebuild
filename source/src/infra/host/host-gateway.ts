@@ -20,6 +20,11 @@ import type {
   WorldbookEntryRecord,
 } from '../../core/contracts';
 import { NOOP_LOGGER, SYSTEM_CLOCK } from '../../core/contracts';
+import {
+  loadVerifiedHostWorldInfoModule,
+  type HostWorldInfoModule,
+  type HostWorldInfoModuleImporter,
+} from './host-world-info-module';
 
 /** Default maximum duration (ms) a coalesced chat save may be deferred within a window. */
 export const CHAT_SAVE_COALESCE_DEFER_MAX_MS = 120_000;
@@ -29,6 +34,14 @@ export interface HostGatewayOptions {
   readonly logger?: Logger;
   readonly clock?: Clock;
   readonly coalesceDeferMaxMs?: number;
+  /** Test seam: replaces the dynamic import of the host world-info module. */
+  readonly importWorldInfoModule?: HostWorldInfoModuleImporter;
+}
+
+/** Expected identity of the character a worldbook binding targets (anti-switch guard). */
+export interface ExpectedCharacterIdentity {
+  readonly avatar?: unknown;
+  readonly name?: unknown;
 }
 
 // Invisible formatting chars: zero-width/bidi/joiners/BOM + variation selectors
@@ -199,23 +212,32 @@ export function resolveWorldbookNameFromList(
   return null;
 }
 
+/**
+ * Host worldbook names must never be trimmed: a real book whose name carries
+ * leading/trailing spaces would silently miss on `loadWorldInfo` after trim.
+ * Only pure-whitespace / non-string values are dropped; raw names are kept.
+ */
+function dedupeRawWorldbookNames(values: readonly unknown[], exclude?: string | null): string[] {
+  const seen = new Set<string>();
+  if (exclude !== null && exclude !== undefined) seen.add(exclude);
+  const out: string[] = [];
+  for (const item of values) {
+    if (typeof item !== 'string') continue;
+    if (item.trim().length === 0 || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
 function normalizeCharacterWorldbookBinding(raw: unknown): CharacterWorldbookBinding {
   if (!isRecord(raw)) {
     return { primary: null, additional: [] };
   }
-  const primaryRaw = typeof raw['primary'] === 'string' ? raw['primary'].trim() : '';
-  const primary = primaryRaw.length > 0 ? primaryRaw : null;
+  const primaryRaw = typeof raw['primary'] === 'string' ? raw['primary'] : '';
+  const primary = primaryRaw.trim().length > 0 ? primaryRaw : null;
   const additionalRaw = Array.isArray(raw['additional']) ? raw['additional'] : [];
-  const seen = new Set<string>();
-  const additional: string[] = [];
-  for (const item of additionalRaw) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    additional.push(trimmed);
-  }
-  return { primary, additional };
+  return { primary, additional: dedupeRawWorldbookNames(additionalRaw, primary) };
 }
 
 function normalizeWorldbookEntry(rawEntry: unknown, fallbackUid: number | string): WorldbookEntryRecord {
@@ -377,6 +399,64 @@ function toFlatLorebookEntry(entry: Partial<WorldbookEntryRecord>): Record<strin
   return base;
 }
 
+/**
+ * Converts a `WorldbookEntryRecord` patch to TavernHelper's new nested
+ * `WorldbookEntry` shape (`strategy`/`position`/`recursion` objects).
+ * Equivalent to the baseline `oldPatchToNewPatch` mapping, adapted to the
+ * record fields: only fields actually present on the patch are emitted.
+ */
+function toNewWorldbookEntry(entry: Partial<WorldbookEntryRecord>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (entry.uid !== undefined) out['uid'] = entry.uid;
+  if (entry.comment !== undefined) out['name'] = entry.comment;
+  if (entry.enabled !== undefined) out['enabled'] = entry.enabled;
+  if (entry.content !== undefined) out['content'] = entry.content;
+
+  const strategy: Record<string, unknown> = {};
+  if (entry.constant !== undefined || entry.selective !== undefined) {
+    strategy['type'] = entry.constant === true ? 'constant' : 'selective';
+  }
+  if (entry.keys !== undefined) strategy['keys'] = [...entry.keys];
+  if (entry.secondaryKeys !== undefined) {
+    strategy['keys_secondary'] = { keys: [...entry.secondaryKeys] };
+  }
+  if (Object.keys(strategy).length > 0) out['strategy'] = strategy;
+
+  const position: Record<string, unknown> = {};
+  if (typeof entry.position === 'string') {
+    if (entry.position.startsWith('at_depth_as_')) {
+      position['type'] = 'at_depth';
+      position['role'] = entry.position.slice('at_depth_as_'.length);
+    } else {
+      position['type'] = entry.position;
+    }
+  } else if (typeof entry.position === 'number') {
+    if (entry.position === 4) {
+      position['type'] = 'at_depth';
+      const roleName =
+        typeof entry.role === 'string'
+          ? entry.role
+          : typeof entry.role === 'number'
+            ? (NATIVE_ROLE_TO_NAME[entry.role] ?? 'system')
+            : 'system';
+      position['role'] = roleName;
+    } else {
+      const mapped = NATIVE_POSITION_TO_STRING[entry.position];
+      if (mapped !== undefined) position['type'] = mapped;
+    }
+  }
+  if (entry.depth !== undefined) position['depth'] = entry.depth;
+  if (entry.order !== undefined) position['order'] = entry.order;
+  if (Object.keys(position).length > 0) out['position'] = position;
+
+  const recursion: Record<string, unknown> = {};
+  if (entry.excludeRecursion !== undefined) recursion['prevent_incoming'] = entry.excludeRecursion;
+  if (entry.preventRecursion !== undefined) recursion['prevent_outgoing'] = entry.preventRecursion;
+  if (Object.keys(recursion).length > 0) out['recursion'] = recursion;
+
+  return out;
+}
+
 function buildNativeEntryDefaults(): Record<string, unknown> {
   return {
     key: [],
@@ -458,6 +538,9 @@ export class TauriTavernHostGateway implements IHostGateway {
   private readonly logger: Logger;
   private readonly clock: Clock;
   private readonly coalesceDeferMaxMs: number;
+  private readonly importWorldInfoModuleFn: HostWorldInfoModuleImporter | undefined;
+  private verifiedWorldInfoModule: HostWorldInfoModule | null = null;
+  private worldInfoModulePromise: Promise<HostWorldInfoModule | null> | null = null;
 
   private coalesceDepth = 0;
   private dirtySeq = 0;
@@ -475,6 +558,7 @@ export class TauriTavernHostGateway implements IHostGateway {
     this.logger = options.logger ?? NOOP_LOGGER;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.coalesceDeferMaxMs = options.coalesceDeferMaxMs ?? CHAT_SAVE_COALESCE_DEFER_MAX_MS;
+    this.importWorldInfoModuleFn = options.importWorldInfoModule;
   }
 
   // ── Internal host resolution ───────────────────────────────────────────────
@@ -1206,6 +1290,109 @@ export class TauriTavernHostGateway implements IHostGateway {
 
   // ── Worldbook bridge ───────────────────────────────────────────────────────
 
+  /**
+   * Native whole-book write: `saveWorldInfo(name, data, true)` followed by a
+   * host list refresh. Without `updateWorldInfoList()` a newly created book
+   * stays invisible in the host list (and in `listWorldbooks()` snapshots)
+   * until reload. A refresh failure is logged but does not fail the save.
+   */
+  private async saveNativeWorldInfo(
+    ctx: Record<string, unknown>,
+    name: string,
+    data: Record<string, unknown>,
+  ): Promise<boolean> {
+    const saveFn = getFn(ctx, 'saveWorldInfo');
+    if (!saveFn) return false;
+    try {
+      await saveFn.call(ctx, name, data, true);
+    } catch (error) {
+      this.logger.warn(`[HostGateway] native saveWorldInfo("${name}") failed:`, errorMessage(error));
+      return false;
+    }
+    const updateFn = getFn(ctx, 'updateWorldInfoList');
+    if (updateFn) {
+      try {
+        await updateFn.call(ctx);
+      } catch (error) {
+        this.logger.warn('[HostGateway] updateWorldInfoList failed after save:', errorMessage(error));
+      }
+    }
+    return true;
+  }
+
+  /** Identity-verified host world-info module (cached per instance; failures retry). */
+  private loadVerifiedWorldInfoModule(): Promise<HostWorldInfoModule | null> {
+    if (this.verifiedWorldInfoModule) return Promise.resolve(this.verifiedWorldInfoModule);
+    if (this.worldInfoModulePromise) return this.worldInfoModulePromise;
+    const task = (async (): Promise<HostWorldInfoModule | null> => {
+      const win = this.resolveWindow();
+      const ctx = this.resolveContext();
+      const loaded = await loadVerifiedHostWorldInfoModule(win, ctx ? ctx['loadWorldInfo'] : undefined, {
+        ...(this.importWorldInfoModuleFn ? { importer: this.importWorldInfoModuleFn } : {}),
+      });
+      if (loaded) {
+        this.verifiedWorldInfoModule = loaded;
+      } else {
+        this.worldInfoModulePromise = null;
+      }
+      return loaded;
+    })();
+    this.worldInfoModulePromise = task;
+    return task;
+  }
+
+  /** Reads `world_info.charLore[].extraBooks` for an avatar base name; `null` when no entry exists. */
+  private readCharLoreExtraBooks(mod: HostWorldInfoModule, avatarBase: string): string[] | null {
+    const charLore = mod.world_info.charLore;
+    if (!Array.isArray(charLore)) return null;
+    for (const item of charLore) {
+      if (item && item.name === avatarBase) {
+        return Array.isArray(item.extraBooks) ? [...item.extraBooks] : [];
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Current single-character identity (avatar + name), or `null` in group
+   * chat / when no character is open. Used as the anti-switch guard around
+   * `rebindCharWorldbooks('current', …)` whose target is resolved at call time.
+   */
+  private getCurrentSingleCharacterIdentity(): { avatar: string; name: string } | null {
+    const ctx = this.resolveContext();
+    if (!ctx) return null;
+    if (normalizeIdentifier(ctx['groupId']) !== null) return null;
+    const raw = this.resolveRawCharacterObject();
+    if (!raw) return null;
+    const avatar = typeof raw['avatar'] === 'string' ? raw['avatar'] : '';
+    const nested = isRecord(raw['data']) ? raw['data'] : null;
+    const nameRaw = getOwnString(raw, 'name') ?? getOwnString(nested, 'name') ?? '';
+    if (!avatar.trim() || !nameRaw.trim()) return null;
+    return { avatar, name: nameRaw.trim() };
+  }
+
+  private isSameCharacterIdentity(expected: { avatar: string; name: string }): boolean {
+    const current = this.getCurrentSingleCharacterIdentity();
+    if (current === null) return false;
+    // Compare only the identity fields the caller actually supplied.
+    if (expected.avatar.trim() && current.avatar !== expected.avatar) return false;
+    if (expected.name.trim() && current.name !== expected.name.trim()) return false;
+    return expected.avatar.trim().length > 0 || expected.name.trim().length > 0;
+  }
+
+  private normalizeExpectedIdentity(
+    expected: ExpectedCharacterIdentity | string | null | undefined,
+  ): { avatar: string; name: string } | null {
+    if (expected === null || expected === undefined) return null;
+    if (typeof expected === 'string') {
+      return expected.trim() ? { avatar: expected.trim(), name: '' } : null;
+    }
+    const avatar = typeof expected.avatar === 'string' ? expected.avatar : '';
+    const name = typeof expected.name === 'string' ? expected.name.trim() : '';
+    if (!avatar.trim() && !name) return null;
+    return { avatar, name };
+  }
+
   isWorldbookAvailable(): boolean {
     const helper = this.resolveTavernHelper();
     if (getFn(helper, 'getLorebookEntries') || getFn(helper, 'getWorldbook')) {
@@ -1319,8 +1506,28 @@ export class TauriTavernHostGateway implements IHostGateway {
         : isRecord(character['extensions'])
           ? character['extensions']
           : null;
+      // Primary book: raw name preserved (never trimmed).
       const worldRaw = getOwnString(extObj, 'world');
-      const primary = worldRaw && worldRaw.trim().length > 0 ? worldRaw.trim() : null;
+      const primary = worldRaw && worldRaw.trim().length > 0 ? worldRaw : null;
+
+      // Additional books (authoritative): the host module's
+      // `world_info.charLore[].extraBooks` for the current avatar. This is
+      // the only slot the ST/TT injection engine reads; books the user
+      // attached manually in the host UI live here, not on the character card.
+      const avatarRaw = typeof character['avatar'] === 'string' ? character['avatar'] : '';
+      const avatarBase = avatarRaw.replace(/\.[^.]+$/, '');
+      const mod = avatarBase ? await this.loadVerifiedWorldInfoModule() : null;
+      if (mod) {
+        const extraBooks = this.readCharLoreExtraBooks(mod, avatarBase);
+        if (extraBooks !== null) {
+          return { primary, additional: dedupeRawWorldbookNames(extraBooks, primary) };
+        }
+        // Module verified but no charLore entry yet: no auxiliary books.
+        return { primary, additional: [] };
+      }
+
+      // Module unavailable: fall back to legacy card fields (read-only compat
+      // for books recorded by older builds; never written by this gateway).
       const additionalCandidates: unknown[] = [];
       for (const source of [extObj, dataObj, character]) {
         if (!source) continue;
@@ -1331,15 +1538,7 @@ export class TauriTavernHostGateway implements IHostGateway {
           }
         }
       }
-      const seen = new Set<string>(primary ? [primary] : []);
-      const additional: string[] = [];
-      for (const item of additionalCandidates) {
-        if (typeof item !== 'string') continue;
-        const trimmed = item.trim();
-        if (!trimmed || seen.has(trimmed)) continue;
-        seen.add(trimmed);
-        additional.push(trimmed);
-      }
+      const additional = dedupeRawWorldbookNames(additionalCandidates, primary);
       if (primary !== null || additional.length > 0) {
         return { primary, additional };
       }
@@ -1481,13 +1680,7 @@ export class TauriTavernHostGateway implements IHostGateway {
         nextEntries[key] = { ...existing, ...toNativeEntryPatch(entry), uid: entry.uid };
       }
       const nextData = { ...loaded.data, entries: nextEntries };
-      try {
-        await saveFn.call(ctx, loaded.name, nextData);
-        return true;
-      } catch (error) {
-        this.logger.warn('[HostGateway] native saveWorldInfo failed (set):', errorMessage(error));
-        return false;
-      }
+      return this.saveNativeWorldInfo(ctx, loaded.name, nextData);
     }
 
     this.logger.warn('[HostGateway] setWorldbookEntries is unavailable.');
@@ -1533,13 +1726,7 @@ export class TauriTavernHostGateway implements IHostGateway {
         nextEntries[key] = { ...buildNativeEntryDefaults(), ...toNativeEntryPatch(entry), uid };
       }
       const nextData = { ...loaded.data, entries: nextEntries };
-      try {
-        await saveFn.call(ctx, loaded.name, nextData);
-        return true;
-      } catch (error) {
-        this.logger.warn('[HostGateway] native saveWorldInfo failed (create):', errorMessage(error));
-        return false;
-      }
+      return this.saveNativeWorldInfo(ctx, loaded.name, nextData);
     }
 
     this.logger.warn('[HostGateway] createWorldbookEntries is unavailable.');
@@ -1573,13 +1760,7 @@ export class TauriTavernHostGateway implements IHostGateway {
         delete nextEntries[String(uid)];
       }
       const nextData = { ...loaded.data, entries: nextEntries };
-      try {
-        await saveFn.call(ctx, loaded.name, nextData);
-        return true;
-      } catch (error) {
-        this.logger.warn('[HostGateway] native saveWorldInfo failed (delete):', errorMessage(error));
-        return false;
-      }
+      return this.saveNativeWorldInfo(ctx, loaded.name, nextData);
     }
 
     this.logger.warn('[HostGateway] deleteWorldbookEntries is unavailable.');
@@ -1615,20 +1796,22 @@ export class TauriTavernHostGateway implements IHostGateway {
     bookName: string,
     entries: readonly Partial<WorldbookEntryRecord>[] = [],
   ): Promise<boolean> {
-    const trimmedName = bookName.trim();
-    if (!trimmedName) return false;
+    // Raw name semantics: only emptiness is judged on the trimmed value;
+    // the book is created under the exact name the caller passed.
+    if (!bookName.trim()) return false;
+    const rawName = bookName;
 
     const helper = this.resolveTavernHelper();
     const createLorebookFn = getFn(helper, 'createLorebook');
     if (helper && createLorebookFn) {
       try {
-        await createLorebookFn.call(helper, trimmedName);
+        await createLorebookFn.call(helper, rawName);
         if (entries.length > 0) {
-          return await this.createWorldbookEntries(trimmedName, entries);
+          return await this.createWorldbookEntries(rawName, entries);
         }
         return true;
       } catch (error) {
-        this.logger.warn(`[HostGateway] createLorebook("${trimmedName}") failed:`, errorMessage(error));
+        this.logger.warn(`[HostGateway] createLorebook("${rawName}") failed:`, errorMessage(error));
         return false;
       }
     }
@@ -1636,10 +1819,13 @@ export class TauriTavernHostGateway implements IHostGateway {
     const createWorldbookFn = getFn(helper, 'createWorldbook');
     if (helper && createWorldbookFn) {
       try {
-        await createWorldbookFn.call(helper, trimmedName, entries.map(toFlatLorebookEntry));
+        // New nested API requires strategy/position/recursion objects; the
+        // legacy flat shape would be stored as null fields. A `false` return
+        // means "existing book replaced", which is still success here.
+        await createWorldbookFn.call(helper, rawName, entries.map(toNewWorldbookEntry));
         return true;
       } catch (error) {
-        this.logger.warn(`[HostGateway] createWorldbook("${trimmedName}") failed:`, errorMessage(error));
+        this.logger.warn(`[HostGateway] createWorldbook("${rawName}") failed:`, errorMessage(error));
         return false;
       }
     }
@@ -1660,94 +1846,109 @@ export class TauriTavernHostGateway implements IHostGateway {
           uid,
         };
       }
-      try {
-        await saveFn.call(ctx, trimmedName, { entries: nativeEntries });
-        return true;
-      } catch (error) {
-        this.logger.warn(`[HostGateway] native saveWorldInfo("${trimmedName}") failed (createWorldbook):`, errorMessage(error));
-        return false;
-      }
+      return this.saveNativeWorldInfo(ctx, rawName, { entries: nativeEntries });
     }
 
     this.logger.warn('[HostGateway] createWorldbook is unavailable.');
     return false;
   }
 
-  async bindWorldbookToCharacter(bookName: string): Promise<boolean> {
-    const trimmedName = bookName.trim();
-    if (!trimmedName) return false;
+  async bindWorldbookToCharacter(
+    bookName: string,
+    expectedCharacter?: ExpectedCharacterIdentity | string | null,
+  ): Promise<boolean> {
+    if (!bookName.trim()) return false;
+    // Resolve to the host's exact raw name (spaces preserved); fall back to
+    // the caller's raw name when the book is not in the host list yet.
+    const resolvedName = (await this.resolveRawWorldbookName(bookName)) ?? bookName;
+
+    // Anti-switch guard: TavernHelper's 'current' and the host module both
+    // target the character open at execution time. Snapshot the identity on
+    // entry (or trust the caller's expectation) and re-verify before every
+    // write; a switch mid-flight aborts instead of binding to the wrong card.
+    const expected = this.normalizeExpectedIdentity(expectedCharacter) ??
+      this.getCurrentSingleCharacterIdentity();
+    if (expectedCharacter != null && expected && !this.isSameCharacterIdentity(expected)) {
+      this.logger.warn('[HostGateway] bindWorldbookToCharacter aborted: character switched before binding.');
+      return false;
+    }
 
     const current = await this.getCharacterWorldbookBinding();
-    if (current.primary === trimmedName || current.additional.includes(trimmedName)) {
+    if (current.primary === resolvedName || current.additional.includes(resolvedName)) {
       return true;
     }
-    const nextAdditional = [...current.additional, trimmedName];
+    if (expected && !this.isSameCharacterIdentity(expected)) {
+      this.logger.warn('[HostGateway] bindWorldbookToCharacter aborted: character switched during binding lookup.');
+      return false;
+    }
 
     const helper = this.resolveTavernHelper();
     const rebindFn = getFn(helper, 'rebindCharWorldbooks');
-    if (helper && rebindFn) {
+    const getNamesFn = getFn(helper, 'getCharWorldbookNames');
+    if (helper && rebindFn && getNamesFn) {
       try {
+        const freshRaw: unknown = await getNamesFn.call(helper, 'current');
+        const fresh = normalizeCharacterWorldbookBinding(freshRaw);
+        if (fresh.primary === resolvedName || fresh.additional.includes(resolvedName)) {
+          return true;
+        }
+        if (expected && !this.isSameCharacterIdentity(expected)) {
+          this.logger.warn('[HostGateway] bindWorldbookToCharacter aborted: character switched before rebind.');
+          return false;
+        }
         await rebindFn.call(helper, 'current', {
-          primary: current.primary,
-          additional: nextAdditional,
+          primary: fresh.primary,
+          additional: dedupeRawWorldbookNames([...fresh.additional, resolvedName], fresh.primary),
         });
-        return true;
+        // Verify the write landed instead of reporting fake success.
+        const verifyRaw: unknown = await getNamesFn.call(helper, 'current');
+        const verify = normalizeCharacterWorldbookBinding(verifyRaw);
+        if (verify.primary === resolvedName || verify.additional.includes(resolvedName)) {
+          return true;
+        }
+        this.logger.warn(`[HostGateway] rebindCharWorldbooks("${resolvedName}") did not persist the binding.`);
+        return false;
       } catch (error) {
-        this.logger.warn(`[HostGateway] rebindCharWorldbooks("${trimmedName}") failed:`, errorMessage(error));
+        this.logger.warn(`[HostGateway] rebindCharWorldbooks("${resolvedName}") failed:`, errorMessage(error));
         return false;
       }
     }
 
-    const setCharLorebooksFn = getFn(helper, 'setCharLorebooks');
-    if (helper && setCharLorebooksFn) {
-      try {
-        await setCharLorebooksFn.call(helper, {
-          primary: current.primary,
-          additional: nextAdditional,
-        });
-        return true;
-      } catch (error) {
-        this.logger.warn(`[HostGateway] setCharLorebooks("${trimmedName}") failed:`, errorMessage(error));
-        return false;
-      }
+    // Bare TT / ST (no TavernHelper): write through the host's own
+    // world-info module (`world_info.charLore`), the only slot the host
+    // injection engine reads. Never fake success via card extension fields.
+    const mod = await this.loadVerifiedWorldInfoModule();
+    if (!mod) {
+      this.logger.warn(
+        '[HostGateway] bindWorldbookToCharacter unavailable: verified host world-info module not loaded; book must be attached manually in the host UI.',
+      );
+      return false;
     }
-
-    const ctx = this.resolveContext();
-    const character = this.resolveRawCharacterObject();
-    if (character) {
-      const dataObj = isRecord(character['data']) ? character['data'] : null;
-      const extObj = dataObj && isRecord(dataObj['extensions'])
-        ? dataObj['extensions']
-        : isRecord(character['extensions'])
-          ? character['extensions']
-          : null;
-      const writeExtFn = getFn(ctx, 'writeExtensionField');
-      if (ctx && writeExtFn) {
-        try {
-          await writeExtFn.call(ctx, this.getCharacterId(), 'extra_books', nextAdditional);
-          if (extObj) {
-            extObj['extra_books'] = nextAdditional;
-          }
-          return true;
-        } catch (error) {
-          this.logger.warn(`[HostGateway] writeExtensionField extra_books failed:`, errorMessage(error));
-          return false;
-        }
-      }
-      const saveCharFn = getFn(ctx, 'saveCharacter');
-      if (ctx && saveCharFn && extObj) {
-        try {
-          extObj['extra_books'] = nextAdditional;
-          await saveCharFn.call(ctx);
-          return true;
-        } catch (error) {
-          this.logger.warn(`[HostGateway] saveCharacter extra_books failed:`, errorMessage(error));
-          return false;
-        }
-      }
+    const identity = expected ?? this.getCurrentSingleCharacterIdentity();
+    const rawCharacter = this.resolveRawCharacterObject();
+    const avatar =
+      (identity && identity.avatar.trim() ? identity.avatar : '') ||
+      (rawCharacter && typeof rawCharacter['avatar'] === 'string' ? rawCharacter['avatar'] : '');
+    if (!avatar.trim()) {
+      this.logger.warn('[HostGateway] bindWorldbookToCharacter aborted: current character avatar unresolved.');
+      return false;
     }
-
-    this.logger.warn('[HostGateway] bindWorldbookToCharacter is unavailable.');
+    const avatarBase = avatar.replace(/\.[^.]+$/, '');
+    const before = this.readCharLoreExtraBooks(mod, avatarBase) ?? [];
+    if (before.includes(resolvedName)) return true;
+    if (expected && !this.isSameCharacterIdentity(expected)) {
+      this.logger.warn('[HostGateway] bindWorldbookToCharacter aborted: character switched before auxiliary bind.');
+      return false;
+    }
+    try {
+      await mod.charUpdateAddAuxWorld(avatar, resolvedName);
+    } catch (error) {
+      this.logger.warn(`[HostGateway] charUpdateAddAuxWorld("${resolvedName}") failed:`, errorMessage(error));
+      return false;
+    }
+    const persisted = this.readCharLoreExtraBooks(mod, avatarBase) ?? [];
+    if (persisted.includes(resolvedName)) return true;
+    this.logger.warn(`[HostGateway] charUpdateAddAuxWorld("${resolvedName}") did not persist into charLore.extraBooks.`);
     return false;
   }
 }

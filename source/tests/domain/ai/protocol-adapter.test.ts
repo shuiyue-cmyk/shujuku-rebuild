@@ -138,10 +138,17 @@ describe('protocol-adapter', () => {
       const highReq = buildProtocolRequest(
         makePreset({ reasoningEffort: 'high', stream: true }),
         [{ role: 'user', content: 'hi' }],
+        { includeStreamUsage: true },
       );
       expect(highReq.body.reasoning_effort).toBe('high');
       expect(highReq.body.stream).toBe(true);
       expect(highReq.body.stream_options).toEqual({ include_usage: true });
+
+      const defaultStreamReq = buildProtocolRequest(
+        makePreset({ reasoningEffort: 'high', stream: true }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(defaultStreamReq.body.stream_options).toBeUndefined();
     });
 
     it('builds Anthropic request extracting leading system and mapping thinking', () => {
@@ -185,9 +192,10 @@ describe('protocol-adapter', () => {
           content: [{ type: 'text', text: 'a1' }],
         },
       ]);
-      expect(req.body.thinking).toEqual({ type: 'enabled', budget_tokens: 4096 });
-      // Anthropic disallows non-1 temperature when thinking is enabled
-      expect('temperature' in req.body).toBe(false);
+      // Modern Claude control: output_config.effort (legacy d681465c), no budget_tokens thinking.
+      expect(req.body.output_config).toEqual({ effort: 'medium' });
+      expect(req.body.thinking).toBeUndefined();
+      expect(req.body.temperature).toBe(0.5);
 
       const disabledReq = buildProtocolRequest(
         makePreset({
@@ -259,7 +267,7 @@ describe('protocol-adapter', () => {
       );
       expect(
         (reqDisabled.body.generationConfig as Record<string, unknown>).thinkingConfig,
-      ).toEqual({ thinkingBudget: 0 });
+      ).toBeUndefined();
     });
 
     it('builds TauriTavern proxy request with CSRF headers and exact custom-connection body', () => {
@@ -404,7 +412,7 @@ describe('protocol-adapter', () => {
       expect(parsed).toEqual({
         content: 'final reply',
         reasoningContent: 'step 1',
-        finishReason: 'end_turn',
+        finishReason: 'stop',
         usage: {
           promptTokens: 80,
           completionTokens: 40,
@@ -438,7 +446,7 @@ describe('protocol-adapter', () => {
       expect(parsed).toEqual({
         content: 'visible reply',
         reasoningContent: 'internal',
-        finishReason: 'STOP',
+        finishReason: 'stop',
         usage: {
           promptTokens: 60,
           completionTokens: 25,
@@ -506,7 +514,7 @@ describe('protocol-adapter', () => {
       expect(parsed).toEqual({
         content: 'Hi Claude',
         reasoningContent: 'hmm',
-        finishReason: 'end_turn',
+        finishReason: 'stop',
         usage: { promptTokens: 50, completionTokens: 15, totalTokens: 65 },
       });
     });
@@ -524,7 +532,7 @@ describe('protocol-adapter', () => {
       expect(parsed).toEqual({
         content: 'Gemini',
         reasoningContent: 'plan',
-        finishReason: 'STOP',
+        finishReason: 'stop',
         usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
       });
     });
@@ -820,7 +828,8 @@ describe('protocol-adapter', () => {
         }),
         [{ role: 'user', content: 'hi' }],
       );
-      expect(geminiNeonUltra.body.reasoning_effort).toBe('xhigh');
+      // Legacy tavern adaptation: ultra maps to max for non-Argon Gemini models.
+      expect(geminiNeonUltra.body.reasoning_effort).toBe('max');
     });
 
     it('omits illegal Claude thinking budget when maxTokens <= 1024 and attaches Bearer for third-party proxies', () => {
@@ -943,22 +952,19 @@ describe('protocol-adapter', () => {
       expect(parsed).toEqual({
         content: 'Gem Inter',
         reasoningContent: 'thinking...',
-        finishReason: 'completed',
+        finishReason: 'stop',
         usage: { promptTokens: 18, completionTokens: 7, totalTokens: 25 },
       });
     });
 
-    it('extracts fallback output text from interaction.complete when no deltas arrived', async () => {
+    it('rejects interaction.complete with incomplete status as truncated output', async () => {
       const res = makeSseResponse([
         'event: interaction.complete\ndata: {"event_type":"interaction.complete","interaction":{"status":"incomplete","outputs":[{"type":"text","text":"Fallback reply"}],"usage":{"input_tokens":10,"output_tokens":4}}}\n\n',
       ]);
 
-      const parsed = await parseProtocolSseStream('gemini', res, undefined, 'gemini_interactions');
-      expect(parsed).toEqual({
-        content: 'Fallback reply',
-        finishReason: 'length',
-        usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 },
-      });
+      await expect(parseProtocolSseStream('gemini', res, undefined, 'gemini_interactions')).rejects.toThrow(
+        ProviderResponseError,
+      );
     });
   });
 });

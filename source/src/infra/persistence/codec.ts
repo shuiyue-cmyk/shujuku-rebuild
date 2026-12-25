@@ -84,7 +84,17 @@ export function deepCloneValue<T>(value: T): T {
   for (const key of Object.keys(value as Record<string, unknown>)) {
     const entry = (value as Record<string, unknown>)[key];
     if (entry !== undefined) {
-      cloned[key] = deepCloneValue(entry);
+      // `__proto__` must become an own data property, never a prototype set.
+      if (key === '__proto__') {
+        Object.defineProperty(cloned, key, {
+          value: deepCloneValue(entry),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        cloned[key] = deepCloneValue(entry);
+      }
     }
   }
   return cloned as T;
@@ -341,6 +351,8 @@ export function decodeCatalogCompact(compact: UdbV3CompactCatalog): TableCatalog
     mate: cloneMate(compact.mate),
   };
   for (const compactSheet of compact.sheets) {
+    // Corrupt frames must never overwrite `mate` or pollute prototypes.
+    if (!isSheetKey(compactSheet.sheetKey)) continue;
     catalog[compactSheet.sheetKey] = decodeSheetCompact(compactSheet);
   }
   return catalog;
@@ -767,12 +779,14 @@ export function applyDeltaToCatalog(base: TableCatalog, delta: UdbV3DeltaPayload
 
   if (delta.droppedSheetKeys) {
     for (const sheetKey of delta.droppedSheetKeys) {
+      if (!isSheetKey(sheetKey)) continue;
       delete next[sheetKey];
     }
   }
 
   if (delta.addedSheets) {
     for (const compactSheet of delta.addedSheets) {
+      if (!isSheetKey(compactSheet.sheetKey)) continue;
       next[compactSheet.sheetKey] = decodeSheetCompact(compactSheet);
     }
   }
@@ -786,6 +800,7 @@ export function applyDeltaToCatalog(base: TableCatalog, delta: UdbV3DeltaPayload
 
   if (delta.sheets) {
     for (const sheetDelta of delta.sheets) {
+      if (!isSheetKey(sheetDelta.sheetKey)) continue;
       const entry = next[sheetDelta.sheetKey];
       if (!entry || typeof entry !== 'object' || !('content' in entry)) {
         continue;

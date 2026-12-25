@@ -249,7 +249,9 @@ export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
     max_tokens: Math.max(1, Math.floor(Number(draft.max_tokens) || 60000)),
     ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
     ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
-    temperature: Number.isFinite(Number(draft.temperature)) ? Number(draft.temperature) : 1,
+    temperature: Number.isFinite(Number(draft.temperature))
+      ? Math.min(2, Math.max(0, Number(draft.temperature)))
+      : 1,
     bodyParams: draft.bodyParams || '',
     excludeBodyParams: draft.excludeBodyParams || '',
     requestHeaders: draft.requestHeaders || '',

@@ -53,6 +53,10 @@ export interface FinishCallLogUpdate {
   readonly usage?: AiUsageMetadata;
   readonly errorMessage?: string;
   readonly responseChars?: number;
+  readonly responseText?: string;
+  readonly responseToolCalls?: unknown[];
+  readonly rawResponse?: string;
+  readonly channel?: 'direct' | 'tavern';
 }
 
 export interface ApiCallLogBufferOptions {
@@ -122,6 +126,10 @@ export class ApiCallLogBuffer {
       ...(update.usage !== undefined ? { usage: update.usage } : {}),
       ...(update.errorMessage !== undefined ? { errorMessage: update.errorMessage } : {}),
       ...(update.responseChars !== undefined ? { responseChars: update.responseChars } : {}),
+      ...(update.responseText !== undefined ? { responseText: update.responseText } : {}),
+      ...(update.responseToolCalls !== undefined ? { responseToolCalls: update.responseToolCalls } : {}),
+      ...(update.rawResponse !== undefined ? { rawResponse: update.rawResponse } : {}),
+      ...(update.channel !== undefined ? { channel: update.channel } : {}),
     };
   }
 

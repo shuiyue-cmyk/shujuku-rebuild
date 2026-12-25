@@ -232,6 +232,35 @@ export async function decodeInlineWasmBinary(
   return bytes;
 }
 
+// Decoded global inline WASM is immutable per bundle; cache the decode (+gzip)
+// so repeated engine construction never re-decodes the ~1.5MB payload.
+let cachedGlobalInlineWasm: Promise<Uint8Array | null> | null = null;
+
+/**
+ * Returns the decoded inline WASM from `globalThis.__ACU_SQLITE_WASM_BASE64__`,
+ * decoding at most once per process. Each call returns a defensive copy.
+ */
+export async function decodeGlobalInlineWasmBinary(
+  options: DecodeInlineWasmOptions = {},
+): Promise<Uint8Array | null> {
+  if (!cachedGlobalInlineWasm) {
+    const pending = decodeInlineWasmBinary(undefined, { ...options, allowGlobalFallback: true });
+    cachedGlobalInlineWasm = pending.catch((error: unknown) => {
+      if (cachedGlobalInlineWasm === pending) {
+        cachedGlobalInlineWasm = null;
+      }
+      throw error;
+    });
+  }
+  const decoded = await cachedGlobalInlineWasm;
+  return decoded ? decoded.slice() : null;
+}
+
+/** Test hook: drops the cached global inline WASM decode. */
+export function clearCachedGlobalInlineWasmForTests(): void {
+  cachedGlobalInlineWasm = null;
+}
+
 function resolveFromExplicitOverride(
   fileName: string,
   options: WasmLocatorOptions,

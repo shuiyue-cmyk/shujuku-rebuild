@@ -8,6 +8,7 @@
 
 import { NOOP_LOGGER, SYSTEM_CLOCK } from '../../core/contracts';
 import type { ChatMessageRecord, Clock, ISqliteEngine, Logger } from '../../core/contracts';
+import { isSheetKey } from '../../core/table-model';
 import type { TableCatalog } from '../../core/table-model';
 import { hydrateCatalogToSqlite } from '../sqlite/schema-hydrator';
 import {
@@ -21,7 +22,9 @@ import {
 } from './codec';
 import {
   DEFAULT_UDB_V3_SNAPSHOT_INTERVAL,
+  UDB_V3_CHAT_META_FIELD,
   UDB_V3_FORMAT_VERSION,
+  UDB_V3_LEGACY_TOMBSTONE_FIELD,
   UDB_V3_MESSAGE_FIELD,
 } from './types';
 import type {
@@ -47,9 +50,20 @@ export interface UdbV3JournalStoreOptions {
 export interface CommitFrameOptions {
   readonly source: UdbV3MutationSource;
   readonly forceSnapshot?: boolean;
+  /**
+   * Caller-supplied in-memory prior state. Only used when no replayable
+   * prior state exists before the target floor; when prior replay exists it
+   * is authoritative for delta computation (same-floor multi-group commits
+   * must diff against pre-floor replay, never against the caller's latest
+   * in-memory catalog, or earlier groups on the same floor would vanish).
+   */
   readonly previousCatalog?: TableCatalog | null;
   readonly vectorMirror?: UdbV3VectorMirrorRef;
   readonly skipIfUnchanged?: boolean;
+  /** Authoritative host `chatMetadata` forwarded to legacy meta extraction on first write. */
+  readonly chatMetadata?: Record<string, unknown> | null;
+  /** Active chat id for `chatMetadata` owner (`__chatId`) validation on first write. */
+  readonly activeChatId?: string | null;
 }
 
 function normalizeIsolationKey(code?: string | null): string {
@@ -84,6 +98,7 @@ function isValidCompactSheet(value: unknown): value is UdbV3CompactSheet {
   if (!isPlainObject(value)) return false;
   return (
     typeof value.sheetKey === 'string' &&
+    isSheetKey(value.sheetKey) &&
     typeof value.uid === 'string' &&
     typeof value.name === 'string' &&
     Array.isArray(value.headers) &&
@@ -103,7 +118,7 @@ function isValidDeltaPayload(value: unknown): value is UdbV3DeltaPayload {
   if (value.sheets !== undefined) {
     if (!Array.isArray(value.sheets)) return false;
     for (const item of value.sheets) {
-      if (!isPlainObject(item) || typeof item.sheetKey !== 'string') {
+      if (!isPlainObject(item) || typeof item.sheetKey !== 'string' || !isSheetKey(item.sheetKey)) {
         return false;
       }
       if (item.upsertRows !== undefined && !Array.isArray(item.upsertRows)) return false;
@@ -118,7 +133,7 @@ function isValidDeltaPayload(value: unknown): value is UdbV3DeltaPayload {
   }
   if (value.droppedSheetKeys !== undefined) {
     if (!Array.isArray(value.droppedSheetKeys)) return false;
-    if (!value.droppedSheetKeys.every(key => typeof key === 'string')) return false;
+    if (!value.droppedSheetKeys.every(key => typeof key === 'string' && isSheetKey(key))) return false;
   }
   if (value.matePatch !== undefined && !isPlainObject(value.matePatch)) {
     return false;
@@ -146,15 +161,55 @@ function getMessageSwipeId(message: ChatMessageRecord | undefined): number | und
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
 }
 
-function isFrameActiveForMessage(frame: UdbV3SlotFrame, message: ChatMessageRecord | undefined): boolean {
-  if (typeof frame.swipeId !== 'number' || !Number.isFinite(frame.swipeId)) {
-    return true;
+/**
+ * Baseline (`d681465c`) swipe semantics: every swipe of a floor shares that
+ * floor's single table frame. `swipeId` is recorded on write for diagnostics
+ * only and must never filter replay — filtering caused cross-branch loss
+ * (swipe away ⇒ floor data vanishes; swipe back ⇒ overwritten frame gone).
+ */
+function readTombstoneSlots(chat: readonly ChatMessageRecord[]): string[] {
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const anchor = chat[0];
+  if (!anchor || typeof anchor !== 'object') return [];
+  const slots = new Set<string>();
+  const separate = anchor[UDB_V3_LEGACY_TOMBSTONE_FIELD];
+  if (Array.isArray(separate)) {
+    for (const item of separate) {
+      if (typeof item === 'string') slots.add(item.trim());
+    }
   }
-  const messageSwipeId = getMessageSwipeId(message);
-  if (messageSwipeId === undefined) {
-    return true;
+  const meta = anchor[UDB_V3_CHAT_META_FIELD];
+  if (isPlainObject(meta)) {
+    for (const field of ['legacySuppressedSlots', 'clearedSlots', 'legacySuppressedIsolationKeys']) {
+      const list = meta[field];
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === 'string') slots.add(item.trim());
+        }
+      }
+    }
   }
-  return frame.swipeId === messageSwipeId;
+  return Array.from(slots);
+}
+
+function writeTombstoneSlots(chat: ChatMessageRecord[], slots: readonly string[]): void {
+  if (!Array.isArray(chat) || chat.length === 0) return;
+  const anchor = chat[0];
+  if (!anchor || typeof anchor !== 'object') return;
+  const deduped = Array.from(new Set(slots.map(slot => slot.trim()))).sort();
+  if (deduped.length === 0) {
+    delete anchor[UDB_V3_LEGACY_TOMBSTONE_FIELD];
+  } else {
+    anchor[UDB_V3_LEGACY_TOMBSTONE_FIELD] = deduped;
+  }
+  const meta = anchor[UDB_V3_CHAT_META_FIELD];
+  if (isPlainObject(meta)) {
+    if (deduped.length === 0) {
+      delete meta['legacySuppressedSlots'];
+    } else {
+      meta['legacySuppressedSlots'] = deduped.slice();
+    }
+  }
 }
 
 export class UdbV3JournalStore {
@@ -171,20 +226,31 @@ export class UdbV3JournalStore {
     this.logger = options.logger ?? NOOP_LOGGER;
   }
 
-  hasV3Frames(chat: readonly ChatMessageRecord[], isolationKey?: string): boolean {
+  hasV3Frames(
+    chat: readonly ChatMessageRecord[],
+    isolationKey?: string,
+    upToMessageIndex?: number,
+  ): boolean {
     if (!Array.isArray(chat) || chat.length === 0) {
+      return false;
+    }
+    const maxIndex = upToMessageIndex === undefined
+      ? chat.length - 1
+      : Math.min(chat.length - 1, Math.floor(upToMessageIndex));
+    if (maxIndex < 0) {
       return false;
     }
     if (isolationKey !== undefined) {
       const key = normalizeIsolationKey(isolationKey);
-      for (const message of chat) {
-        if (this.readSlotFrame(message, key) !== null) {
+      for (let i = 0; i <= maxIndex; i += 1) {
+        if (this.readSlotFrame(chat[i], key) !== null) {
           return true;
         }
       }
       return false;
     }
-    for (const message of chat) {
+    for (let i = 0; i <= maxIndex; i += 1) {
+      const message = chat[i];
       const envelope = getEnvelope(message);
       if (!envelope) continue;
       for (const key of Object.keys(envelope)) {
@@ -194,6 +260,15 @@ export class UdbV3JournalStore {
       }
     }
     return false;
+  }
+
+  /** Isolation slots tombstoned against legacy resurrection (cleared chats). */
+  readLegacyTombstones(chat: readonly ChatMessageRecord[]): string[] {
+    return readTombstoneSlots(chat);
+  }
+
+  isLegacySuppressed(chat: readonly ChatMessageRecord[], isolationKey?: string | null): boolean {
+    return readTombstoneSlots(chat).includes(normalizeIsolationKey(isolationKey));
   }
 
   listIsolationKeys(chat: readonly ChatMessageRecord[]): string[] {
@@ -326,9 +401,6 @@ export class UdbV3JournalStore {
         warnings.push(`Ignored corrupt udb_v3 frame at floor ${i} for slot "${key}".`);
         continue;
       }
-      if (!isFrameActiveForMessage(frame, message)) {
-        continue;
-      }
       if (frame.kind === 'delta') {
         orphanDeltaCount += 1;
         continue;
@@ -387,9 +459,6 @@ export class UdbV3JournalStore {
         if (!warnings.some(w => w.includes(`floor ${i} `))) {
           warnings.push(`Ignored corrupt udb_v3 frame at floor ${i} for slot "${key}".`);
         }
-        continue;
-      }
-      if (!isFrameActiveForMessage(frame, message)) {
         continue;
       }
       if (frame.kind === 'delta') {
@@ -467,8 +536,13 @@ export class UdbV3JournalStore {
 
     const forceSnapshot = options.forceSnapshot === true;
     const skipIfUnchanged = options.skipIfUnchanged !== false;
-    const baselineCatalog =
-      options.previousCatalog !== undefined ? options.previousCatalog : priorReplay.catalog;
+    // Delta baseline is ALWAYS the pre-target-floor replay audited above.
+    // Trusting caller `previousCatalog` breaks same-floor multi-group commits:
+    // group 2 diffs against group 1's in-memory state but overwrites group 1's
+    // frame, so replay (pre-floor base + group2-only delta) loses group 1.
+    const baselineCatalog = priorReplay.catalog !== null
+      ? priorReplay.catalog
+      : (options.previousCatalog ?? null);
 
     let frameKind: 'snap' | 'delta' | 'noop' = 'snap';
     let reason: string | undefined;
@@ -493,7 +567,7 @@ export class UdbV3JournalStore {
         const vectorMirrorChanged =
           options.vectorMirror !== undefined &&
           !canonicalEqual(options.vectorMirror, priorReplay.vectorMirror);
-        if (skipIfUnchanged && !vectorMirrorChanged) {
+        if (skipIfUnchanged && !vectorMirrorChanged && existingAtTarget === null) {
           return {
             written: false,
             kind: 'noop',
@@ -503,9 +577,18 @@ export class UdbV3JournalStore {
             reason: 'unchanged',
           };
         }
-        frameKind = vectorMirrorChanged ? 'delta' : 'snap';
-        deltaPayload = vectorMirrorChanged ? {} : undefined;
-        reason = vectorMirrorChanged ? 'vector_mirror_updated' : 'skip_if_unchanged_false';
+        if (existingAtTarget !== null && !vectorMirrorChanged) {
+          // An existing frame at this floor would otherwise keep replaying
+          // stale state; replace it with an empty delta over the pre-floor
+          // base so replay yields exactly `nextCatalog`.
+          frameKind = 'delta';
+          deltaPayload = {};
+          reason = 'supersede_existing_frame_at_floor';
+        } else {
+          frameKind = vectorMirrorChanged ? 'delta' : 'snap';
+          deltaPayload = vectorMirrorChanged ? {} : undefined;
+          reason = vectorMirrorChanged ? 'vector_mirror_updated' : 'skip_if_unchanged_false';
+        }
       } else if (diff.status === 'requires_snapshot') {
         frameKind = 'snap';
         reason = diff.reason;
@@ -557,8 +640,20 @@ export class UdbV3JournalStore {
     const envelope: UdbV3MessageEnvelope = isPlainObject(existingEnvelope)
       ? (existingEnvelope as UdbV3MessageEnvelope)
       : {};
-    envelope[key] = frame;
+    // defineProperty so a `__proto__` isolation key cannot hit the setter.
+    Object.defineProperty(envelope, key, {
+      value: frame,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
     targetMessage[UDB_V3_MESSAGE_FIELD] = envelope;
+
+    // A fresh v3 write supersedes any cleared-slot tombstone for this slot.
+    const tombstones = readTombstoneSlots(chat);
+    if (tombstones.includes(key)) {
+      writeTombstoneSlots(chat, tombstones.filter(slot => slot !== key));
+    }
 
     const serializedBytes = utf8ByteLength(JSON.stringify(frame));
     const result: {
@@ -598,6 +693,14 @@ export class UdbV3JournalStore {
         delete message[UDB_V3_MESSAGE_FIELD];
       }
       modified += 1;
+    }
+
+    // Clearing a slot is an explicit user intent: tombstone it so legacy
+    // `TavernDB_ACU_*` data cannot resurrect on the next load. A later v3
+    // commit for this slot removes the tombstone again.
+    const tombstones = readTombstoneSlots(chat);
+    if (!tombstones.includes(key)) {
+      writeTombstoneSlots(chat, [...tombstones, key]);
     }
 
     return modified;

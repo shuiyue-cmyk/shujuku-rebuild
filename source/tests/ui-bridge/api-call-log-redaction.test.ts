@@ -178,7 +178,7 @@ describe('log-buffer redaction helpers', () => {
 });
 
 describe('UiApiCallLogStore adversarial redaction', () => {
-  it('parses string requestHeaders by line and redacts tavern proxy payloads, headers, messages, and URLs', () => {
+  it('parses string requestHeaders by line and redacts tavern proxy payloads, headers, messages, and URLs', async () => {
     const store = new UiApiCallLogStore(50);
     const includeHeaders = [
       'Authorization: Bearer sk-ant-api03-SUPERSECRETANTHROPIC99999',
@@ -247,7 +247,8 @@ describe('UiApiCallLogStore adversarial redaction', () => {
     assertNoSecrets(json);
     expect(json).toContain('Bearer ***');
 
-    // Immediately persisted in localStorage, already clean
+    // Persisted after flush (writes are debounced/async), already clean
+    await store.flushPersistence();
     const persisted = localStorage.getItem(STORAGE_KEY_ENTRIES) ?? '';
     expect(persisted.length).toBeGreaterThan(0);
     assertNoSecrets(persisted);
@@ -282,7 +283,7 @@ describe('UiApiCallLogStore adversarial redaction', () => {
     assertNoSecrets(serialized);
   });
 
-  it('re-sanitizes dirty legacy localStorage entries on construction and overwrites localStorage', () => {
+  it('re-sanitizes dirty legacy localStorage entries on construction and overwrites localStorage', async () => {
     const dirtyEntries = [
       {
         id: 7,
@@ -319,6 +320,7 @@ describe('UiApiCallLogStore adversarial redaction', () => {
     assertNoSecrets(inMemory);
     expect(inMemory).toContain('Bearer ***');
 
+    await store.flushPersistence();
     const overwritten = localStorage.getItem(STORAGE_KEY_ENTRIES) ?? '';
     assertNoSecrets(overwritten);
     expect(overwritten).toContain('Bearer ***');

@@ -5,7 +5,7 @@ import {
   sanitizeHeaderLinesText,
   type UiLogEntry,
 } from '../../ui-bridge/log-buffer';
-import { getUiBridge, getUiLogBuffer } from '../../ui-bridge/runtime-context';
+import { getUiApiCallLogStore, getUiBridge, getUiLogBuffer } from '../../ui-bridge/runtime-context';
 import { useToastStore } from '../stores/toast-store';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
 import { buildPrivateDebugSections, type DebugLogRecord, type DebugPrivacyMode } from './debug-export-privacy';
@@ -20,12 +20,80 @@ function readBuildGlobal(key: string): string {
   return 'unknown';
 }
 
+// Dot access (cast erased at compile time) so the rollup replace plugin can
+// inline `globalThis.__ACU_BUILD_VERSION__` / `__ACU_BUILD_STAMP__` literals.
+// Dynamic `globalThis[key]` reads are never replaced and always miss.
 function getBuildStamp(): string {
-  return readBuildGlobal('__ACU_BUILD_STAMP__');
+  try {
+    const raw = (globalThis as Record<string, unknown>).__ACU_BUILD_STAMP__;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  } catch {
+    // Ignore global read errors.
+  }
+  return 'unknown';
 }
 
 function getPluginVersion(): string {
-  return readBuildGlobal('__ACU_BUILD_VERSION__');
+  try {
+    const raw = (globalThis as Record<string, unknown>).__ACU_BUILD_VERSION__;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  } catch {
+    // Ignore global read errors.
+  }
+  return 'unknown';
+}
+
+function readLastWorldbookDebugSnapshot(): unknown {
+  try {
+    const raw = (globalThis as Record<string, unknown>)['__ACU_DEBUG_LAST_WORLDBOOK__'];
+    return raw ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function buildRichLastApiBody(): {
+  messages: unknown[];
+  stream: boolean;
+  custom_api_format?: string;
+  model: string;
+  status: string;
+  startedAt: number;
+  max_tokens?: number;
+  temperature?: number;
+  top_p?: number;
+} | null {
+  try {
+    const entries = getUiApiCallLogStore().getEntries();
+    const last = entries.length > 0 ? entries[entries.length - 1] : undefined;
+    if (!last) return null;
+    let bodyRecord: Record<string, unknown> | null = null;
+    if (last.requestBodyText) {
+      try {
+        const parsed: unknown = JSON.parse(last.requestBodyText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          bodyRecord = parsed as Record<string, unknown>;
+        }
+      } catch {
+        bodyRecord = null;
+      }
+    }
+    const messages = last.requestMessages ?? (Array.isArray(bodyRecord?.['messages']) ? bodyRecord['messages'] : []);
+    const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    return {
+      messages: messages as unknown[],
+      stream: last.stream === true,
+      ...(last.format ? { custom_api_format: last.format } : {}),
+      model: last.model,
+      status: last.status,
+      startedAt: last.startedAt,
+      ...(finite(bodyRecord?.['max_tokens']) !== undefined ? { max_tokens: finite(bodyRecord?.['max_tokens']) } : {}),
+      ...(finite(bodyRecord?.['temperature']) !== undefined ? { temperature: finite(bodyRecord?.['temperature']) } : {}),
+      ...(finite(bodyRecord?.['top_p']) !== undefined ? { top_p: finite(bodyRecord?.['top_p']) } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function detectHostKind(): string {
@@ -148,7 +216,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
   const bridge = getUiBridge();
   const settingsSnapshot = bridge ? bridge.runtime.services.settings.getSnapshot() : null;
   const activeProfile = settingsSnapshot?.profile ?? null;
-  const activePreset = bridge ? bridge.runtime.services.settings.resolveApiPreset('table') : null;
+  const activePreset = bridge ? bridge.runtime.services.settings.resolveApiPreset() : null;
   const tableCatalog = bridge ? (bridge.runtime.services.table.getCatalog() as Record<string, unknown> | null) : null;
   const chatId = bridge ? (bridge.runtime.services.host.getChatId() ?? '') : '';
   const apiCallLogs = bridge ? bridge.runtime.services.ai.getCallLogs() : [];
@@ -203,6 +271,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
 
   const settingsRecord: Record<string, unknown> = activeProfile
     ? {
+        ...activeProfile.sections,
         autoUpdateEnabled: activeProfile.autoFill.enabled,
         autoUpdateFrequency: activeProfile.autoFill.updateFrequency,
         autoUpdateThreshold: activeProfile.autoFill.floorThreshold,
@@ -210,12 +279,17 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
         skipUpdateFloors: activeProfile.autoFill.skipFloors,
         activeApiPresetId: activeProfile.activeApiPresetId,
         activeTemplatePresetName: activeProfile.activeTemplatePresetName,
-        ...activeProfile.sections,
+        featurePresetIds: { ...activeProfile.featurePresetIds },
+        apiPresets:
+          activeProfile.apiPresets.length > 0
+            ? activeProfile.apiPresets
+            : activeProfile.sections['apiPresets'],
       }
     : {};
 
   const lastApiCall = apiCallLogs.length > 0 ? apiCallLogs[apiCallLogs.length - 1] : null;
-  const lastApiBody = lastApiCall
+  const richLastApiBody = buildRichLastApiBody();
+  const lastApiBody = richLastApiBody ?? (lastApiCall
     ? {
         messages: [] as unknown[],
         stream: false,
@@ -223,8 +297,13 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
         model: lastApiCall.model,
         status: lastApiCall.status,
       }
-    : null;
-  const lastApiBodyAt = lastApiCall ? new Date(lastApiCall.timestamp).toISOString() : null;
+    : null);
+  const lastApiBodyAt = richLastApiBody
+    ? new Date(richLastApiBody.startedAt).toISOString()
+    : lastApiCall
+      ? new Date(lastApiCall.timestamp).toISOString()
+      : null;
+  const lastWorldbookDebug = readLastWorldbookDebugSnapshot();
 
   if (meta.privacyMode !== 'full') {
     return {
@@ -235,7 +314,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
       clearHistory: clearHistoryRecords.map(({ at }) => ({ at })),
       apiCallLogCount: apiCallLogs.length,
       perfSpanCount: perfSpans.length,
-      ...buildPrivateDebugSections(logs, settingsRecord, tableCatalog, lastApiBody, null),
+      ...buildPrivateDebugSections(logs, settingsRecord, tableCatalog, lastApiBody, lastWorldbookDebug),
     };
   }
 
@@ -269,7 +348,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     meta,
     env,
     settingsSnapshot: maskSensitiveFields(settingsRecord),
-    worldbookDebug: null as unknown,
+    worldbookDebug: lastWorldbookDebug !== null && lastWorldbookDebug !== undefined ? maskSensitiveFields(lastWorldbookDebug) : null,
     lastApiBody: lastApiBody ? maskSensitiveFields(lastApiBody) : null,
     lastApiBodyAt,
     apiCallLogs: maskSensitiveFields(apiCallLogs),
@@ -318,10 +397,10 @@ export function useDebugPanel() {
     try {
       const logs = buffer.getEntries().map(toDebugLogRecord);
       if (logs.length > 0) {
+        clearHistoryRecords.push({ at: Date.now(), reason: 'debugPanel.stopDebug.autoExport' });
         const payload = buildDebugExportPayload_ACU(logs);
         downloadJsonToHost_ACU(debugExportFilename_ACU(), payload);
-        clearHistoryRecords.push({ at: Date.now(), reason: 'debugPanel.stopDebug.autoExport' });
-        buffer.clear();
+        buffer.clear('debugPanel.stopDebug.autoExport');
         toast.success(`Debug 采集已停止，已生成 ${payload.logCount} 条日志的导出文件并交给浏览器下载（请在下载列表确认）。`);
       } else {
         toast.success('Debug 采集已停止（无日志可导出）。');
@@ -343,9 +422,16 @@ export function useDebugPanel() {
       toast.warning('请先开启 Debug 采集再导出。');
       return;
     }
-    const payload = buildDebugExportPayload_ACU(buffer.getEntries().map(toDebugLogRecord));
-    downloadJsonToHost_ACU(debugExportFilename_ACU(), payload);
-    toast.success(`已生成 ${payload.logCount} 条日志的导出文件并交给浏览器下载（请在下载列表确认）。`);
+    try {
+      const payload = buildDebugExportPayload_ACU(buffer.getEntries().map(toDebugLogRecord));
+      downloadJsonToHost_ACU(debugExportFilename_ACU(), payload);
+      toast.success(`已生成 ${payload.logCount} 条日志的导出文件并交给浏览器下载（请在下载列表确认）。`);
+    } catch (e) {
+      toast.warning(
+        `Debug 数据导出失败：${maskSensitiveLogText((e as Error)?.message || '未知错误')}。日志缓冲区已保留，可重试导出。`,
+        { muteable: false, durationMs: 8000 },
+      );
+    }
   }
 
   onMounted(() => {

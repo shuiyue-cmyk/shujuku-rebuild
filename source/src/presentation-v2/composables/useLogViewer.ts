@@ -74,7 +74,6 @@ export function useLogViewer() {
   const autoScroll = ref(true);
   const debugLogEnabled = ref(buffer.isDebugEnabled());
   const message = ref<LogViewerMessage | null>(null);
-  const clearHistory: Array<{ at: number; reason: string }> = [];
   let unsubscribe: (() => void) | null = null;
   let unsubscribeClear: (() => void) | null = null;
   let rafId: number | null = null;
@@ -154,8 +153,7 @@ export function useLogViewer() {
   }
 
   function clearAll(): void {
-    clearHistory.push({ at: Date.now(), reason: 'logViewer.clearAll' });
-    buffer.clear();
+    buffer.clear('logViewer.clearAll');
     pendingBuf.length = 0;
     pendingCount.value = 0;
     pendingAppend.length = 0;
@@ -176,7 +174,7 @@ export function useLogViewer() {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     downloadJsonToHost_ACU(`acu-logs-${stamp}.json`, {
       exportedAt: new Date().toISOString(),
-      clearHistory,
+      clearHistory: buffer.getClearHistory().map(record => ({ at: record.at, reason: record.reason })),
       logs: exportData,
     });
     message.value = null;

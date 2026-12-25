@@ -76,6 +76,8 @@ export interface ApiPresetConfig {
   readonly jsonFormatOutput?: boolean;
   readonly uniqueSessionHeaderEnabled?: boolean;
   readonly uniqueSessionHeaderName?: string;
+  /** Sampling top-p override; adapters fall back to the legacy 0.95 default (direct Claude excluded). */
+  readonly topP?: number;
 }
 
 export type FeaturePresetRole =
@@ -210,9 +212,55 @@ export interface MutableSettingsDraft {
 
 export type AiMessageRole = 'system' | 'user' | 'assistant';
 
+/** Normalized native tool call (arguments always a JSON string). */
+export interface AiToolCall {
+  readonly id?: string;
+  readonly type: 'function';
+  /** Flat legacy shape, mirrored for consumers expecting `{ id, name, arguments }`. */
+  readonly name: string;
+  readonly arguments: string;
+  /** Nested OpenAI shape, mirrored for consumers expecting `tool_calls[].function`. */
+  readonly function: {
+    readonly name: string;
+    readonly arguments: string;
+  };
+}
+
+/** Canonical tool definition accepted by all protocol adapters (OpenAI nested or flat shape). */
+export interface AiToolDefinition {
+  readonly type?: 'function';
+  readonly function?: {
+    readonly name: string;
+    readonly description?: string;
+    readonly parameters?: unknown;
+    readonly strict?: boolean;
+  };
+  readonly name?: string;
+  readonly description?: string;
+  readonly parameters?: unknown;
+  readonly strict?: boolean;
+}
+
+export type AiToolChoice =
+  | 'auto'
+  | 'none'
+  | 'required'
+  | string
+  | {
+      readonly type?: string;
+      readonly function?: { readonly name?: string };
+      readonly name?: string;
+    };
+
 export interface AiChatMessage {
   readonly role: AiMessageRole;
   readonly content: string;
+  /** Native tool calls attached to an assistant message (multi-round tool flows). */
+  readonly toolCalls?: readonly AiToolCall[];
+  /** Tool-result correlation id; serialized as a tool/function result message per protocol. */
+  readonly toolCallId?: string;
+  /** Marks worldbook/trimmable content that context-limit trimming may drop first. */
+  readonly trimmable?: boolean;
 }
 
 export interface AiUsageMetadata {
@@ -238,11 +286,31 @@ export interface AiCompletionRequest {
   readonly maxRetries?: number;
   readonly isConnectionTest?: boolean;
   readonly expectJson?: boolean;
+  /** Native tool definitions (e.g. table_sql / table_fill_done); serialized per protocol. */
+  readonly tools?: readonly AiToolDefinition[];
+  readonly toolChoice?: AiToolChoice;
+  /** Sampling top-p override; undefined keeps the legacy 0.95 default (direct Claude excluded). */
+  readonly topP?: number;
+  /** Request `stream_options.include_usage` (tavern custom_include_body / direct OpenAI). Defaults to true at the gateway. */
+  readonly includeStreamUsage?: boolean;
+  /** OpenAI-compatible prompt cache routing key; only `[A-Za-z0-9_-]` values are sent. */
+  readonly promptCacheKey?: string;
+  /** Unique-session scope (character card / chat key) for the unique session header seed. */
+  readonly sessionScope?: string;
+  /** Unique-session sub-scope (fill group / sheet set, continuation stage/task). */
+  readonly sessionSubScope?: string;
+  /** Overall timeout for non-streaming attempts in ms; 0 disables. Defaults derive from maxTokens (min 120s). */
+  readonly timeoutMs?: number;
+  /** Idle timeout between streaming chunks in ms; 0 disables. Default 120s. */
+  readonly streamIdleTimeoutMs?: number;
+  /** Skips both the rate limiter and concurrency queue (connection tests always bypass). */
+  readonly bypassRateAndConcurrency?: boolean;
 }
 
 export interface AiCompletionResult {
   readonly content: string;
   readonly reasoningContent?: string;
+  readonly toolCalls?: readonly AiToolCall[];
   readonly model: string;
   readonly protocol: ApiProtocolFormat;
   readonly usage?: AiUsageMetadata;
@@ -266,6 +334,13 @@ export interface AiCallLogEntry {
   readonly errorMessage?: string;
   readonly requestMessageCount: number;
   readonly responseChars?: number;
+  /** Extracted assistant text (reply preview / detail tab). */
+  readonly responseText?: string;
+  /** Extracted native tool calls, when the model emitted any. */
+  readonly responseToolCalls?: unknown[];
+  /** Raw provider payload (JSON or SSE text), always secret-redacted before storage. */
+  readonly rawResponse?: string;
+  readonly channel?: 'direct' | 'tavern';
 }
 
 export interface OpencodeGoUsageMeter {
@@ -285,7 +360,12 @@ export interface IAiGateway extends Disposable {
   testConnection(
     preset: ApiPresetConfig,
     signal?: AbortSignal,
-  ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; error?: string }>;
+  ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; note?: string; error?: string }>;
+  /**
+   * Returns usage meters for OpenCode Go endpoints, `null` for non-Go/unsafe endpoints.
+   * Throws a descriptive Error for HTTP/auth/format/timeout failures so callers can
+   * distinguish "not a Go endpoint" from "query failed".
+   */
   fetchOpencodeGoUsage(endpointUrl: string, apiKey: string, signal?: AbortSignal): Promise<OpencodeGoUsage | null>;
   getCallLogs(): readonly AiCallLogEntry[];
   clearCallLogs(): void;

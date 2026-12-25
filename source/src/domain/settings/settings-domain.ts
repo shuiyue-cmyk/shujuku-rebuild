@@ -29,10 +29,19 @@ import type {
   TemplatePresetRecord,
 } from '../contracts';
 import {
+  FEATURE_PRESET_ROLES,
+  buildLegacyApiConfigMirror,
   deleteApiPresetInProfile,
+  findApiPresetByIdOrName,
   isFeaturePresetRole,
+  makeUniqueApiPresetId,
   normalizeApiPreset,
+  renameApiPresetInProfile,
+  renameApiPresetReferenceInVectorConfig,
+  resolveChatBoundApiPreset,
+  resolveDefaultApiPreset,
   resolveEffectiveApiPreset,
+  setDefaultApiPresetInProfile,
   upsertApiPresetInProfile,
 } from './api-preset-manager';
 import {
@@ -48,11 +57,50 @@ import {
   isPlainRecord,
   isReservedIsolationCode,
   normalizeIsolationCode,
+  normalizeReasoningEffort,
   normalizeStoredTableLockBucket,
 } from './defaults';
 import { normalizeTemplatePreset, resolveActiveTemplateJson } from './template-preset-manager';
 
 const SETTINGS_QUEUE_KEY = 'settings-write';
+
+/**
+ * One-shot legacy auto-heal marker, persisted in each profile's `sections`
+ * under this key. Once stamped, startup never rescans the legacy namespace,
+ * so user-deleted presets/templates/locks are never resurrected.
+ */
+export const LEGACY_AUTO_HEAL_MARKER_KEY = '__udbLegacyAutoHeal';
+export const LEGACY_AUTO_HEAL_VERSION = 1;
+
+function hasLegacyAutoHealDoneInSections(sections: Readonly<Record<string, unknown>>): boolean {
+  const marker = sections[LEGACY_AUTO_HEAL_MARKER_KEY];
+  if (!isPlainRecord(marker)) return false;
+  const version = Number(marker['version']);
+  return marker['done'] === true && Number.isFinite(version) && version >= LEGACY_AUTO_HEAL_VERSION;
+}
+
+function snapshotHasLegacyAutoHealDone(snapshot: SettingsSnapshot): boolean {
+  return Object.values(snapshot.profiles).some(profile =>
+    hasLegacyAutoHealDoneInSections(profile.sections),
+  );
+}
+
+function stampLegacyAutoHealDone(snapshot: SettingsSnapshot): SettingsSnapshot {
+  const profiles: Record<string, ProfileSettingsState> = {};
+  for (const [code, profile] of Object.entries(snapshot.profiles)) {
+    profiles[code] = hasLegacyAutoHealDoneInSections(profile.sections)
+      ? profile
+      : {
+          ...profile,
+          sections: {
+            ...profile.sections,
+            [LEGACY_AUTO_HEAL_MARKER_KEY]: { version: LEGACY_AUTO_HEAL_VERSION, done: true },
+          },
+        };
+  }
+  const activeProfile = profiles[snapshot.activeIsolationCode] ?? profiles['']!;
+  return { ...snapshot, profile: activeProfile, profiles };
+}
 
 const KNOWN_LEGACY_PROFILE_KEYS: ReadonlySet<string> = new Set([
   'version',
@@ -326,15 +374,41 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
   const rawPresets = raw['apiPresets'] ?? raw['apiConfigPresets'] ?? raw['api_presets'];
   const apiPresets: ApiPresetConfig[] = [];
   const seenIds = new Set<string>();
+  // Legacy global fallbacks (baseline: preset inherits global streaming/reasoning when unset).
+  const legacyStreamingEnabled =
+    typeof raw['streamingEnabled'] === 'boolean' ? raw['streamingEnabled'] : undefined;
+  const legacyReasoningRaw = raw['reasoningEffort'];
   if (Array.isArray(rawPresets)) {
     for (let i = 0; i < rawPresets.length; i += 1) {
       const item = rawPresets[i];
       if (!isPlainRecord(item)) continue;
-      const preset = normalizeApiPreset(item, `preset_${i + 1}`);
+      let preset = normalizeApiPreset(item, `preset_${i + 1}`);
+      const nestedCfg = isPlainRecord(item['apiConfig']) ? item['apiConfig'] : null;
+      const presetHasField = (keys: readonly string[]): boolean =>
+        keys.some(key => key in item || (nestedCfg !== null && key in nestedCfg));
+      if (
+        legacyStreamingEnabled !== undefined &&
+        !presetHasField(['stream', 'streaming', 'streamingEnabled'])
+      ) {
+        preset = { ...preset, stream: legacyStreamingEnabled };
+      }
+      if (
+        legacyReasoningRaw !== undefined &&
+        !presetHasField(['reasoningEffort', 'reasoning_effort'])
+      ) {
+        preset = { ...preset, reasoningEffort: normalizeReasoningEffort(legacyReasoningRaw) };
+      }
       if (seenIds.has(preset.id)) {
         const existingIdx = apiPresets.findIndex(p => p.id === preset.id);
-        if (existingIdx >= 0) {
+        const existing = existingIdx >= 0 ? apiPresets[existingIdx] : undefined;
+        if (existing && existing.name === preset.name) {
+          // Same preset re-normalized (idempotent rewrite): update in place.
           apiPresets[existingIdx] = preset;
+        } else {
+          // Distinct presets must never silently overwrite each other.
+          const uniquePreset = { ...preset, id: makeUniqueApiPresetId(apiPresets, preset.id) };
+          seenIds.add(uniquePreset.id);
+          apiPresets.push(uniquePreset);
         }
       } else {
         seenIds.add(preset.id);
@@ -376,7 +450,7 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
       autoFillSource = raw;
     }
   }
-  const autoFill = normalizeAutoFill(autoFillSource, base.autoFill);
+  let autoFill = normalizeAutoFill(autoFillSource, base.autoFill);
 
   const rawTemplateName =
     raw['activeTemplatePresetName'] ??
@@ -401,6 +475,38 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
     if (Array.isArray(rawPresets) && rawPresets.length > 0) {
       sections['apiPresets'] = deepCloneValue(rawPresets);
     }
+  }
+
+  // Canonical section defaults / legacy de-shadowing (single-source-of-truth):
+  if (sections['discardUnauthorizedTableEditsEnabled'] === undefined) {
+    sections['discardUnauthorizedTableEditsEnabled'] = true;
+  }
+  const sectionMinResponseRaw = sections['tableFillMinResponseLength'];
+  if (sectionMinResponseRaw !== undefined) {
+    const autoFillExplicit =
+      isPlainRecord(autoFillSource) &&
+      ('minResponseLength' in autoFillSource || 'tableFillMinResponseLength' in autoFillSource);
+    const parsedSectionMin =
+      typeof sectionMinResponseRaw === 'number'
+        ? sectionMinResponseRaw
+        : typeof sectionMinResponseRaw === 'string' && sectionMinResponseRaw.trim() !== ''
+          ? Number(sectionMinResponseRaw)
+          : NaN;
+    if (!autoFillExplicit && Number.isFinite(parsedSectionMin) && parsedSectionMin >= 0) {
+      autoFill = { ...autoFill, minResponseLength: Math.trunc(parsedSectionMin) };
+    }
+    delete sections['tableFillMinResponseLength'];
+  }
+  const topRetainLayers = sections['retainRecentLayers'];
+  const dataManagementRaw = sections['dataManagement'];
+  const dataManagement = isPlainRecord(dataManagementRaw) ? dataManagementRaw : null;
+  const dmRetainLayers = dataManagement?.['retainRecentLayers'];
+  if (typeof topRetainLayers === 'number' && Number.isFinite(topRetainLayers)) {
+    if (typeof dmRetainLayers !== 'number' || !Number.isFinite(dmRetainLayers)) {
+      sections['dataManagement'] = { ...(dataManagement ?? {}), retainRecentLayers: topRetainLayers };
+    }
+  } else if (typeof dmRetainLayers === 'number' && Number.isFinite(dmRetainLayers)) {
+    sections['retainRecentLayers'] = dmRetainLayers;
   }
 
   const rawVersion = Number(raw['version']);
@@ -500,7 +606,7 @@ function normalizeVnextSnapshot(raw: Record<string, unknown>, warnings?: string[
   const apiPresetRevision =
     Number.isFinite(rawRevision) && rawRevision >= 0 ? Math.trunc(rawRevision) : 0;
 
-  return {
+  const normalizedSnapshot: SettingsSnapshot = {
     version,
     globalMeta: normalizedGlobalMeta,
     activeIsolationCode,
@@ -511,6 +617,15 @@ function normalizeVnextSnapshot(raw: Record<string, unknown>, warnings?: string[
     apiPresetRevision,
     migratedFromLegacy: Boolean(raw['migratedFromLegacy']),
   };
+
+  const rawHealVersion = Number(raw['legacyAutoHealVersion']);
+  if (
+    raw['legacyAutoHealDone'] === true ||
+    (Number.isFinite(rawHealVersion) && rawHealVersion >= LEGACY_AUTO_HEAL_VERSION)
+  ) {
+    return stampLegacyAutoHealDone(normalizedSnapshot);
+  }
+  return normalizedSnapshot;
 }
 
 function convertLegacyBundleToSnapshot(
@@ -570,7 +685,9 @@ function convertLegacyBundleToSnapshot(
 
   const templatePresets = normalizeTemplatePresetsMap(bundle.templatePresets);
 
-  return {
+  // First migration already reflects legacy state; mark heal as done so later
+  // loads never resurrect entries the user deletes afterwards.
+  return stampLegacyAutoHealDone({
     version: SETTINGS_SNAPSHOT_VERSION,
     globalMeta,
     activeIsolationCode: activeCode,
@@ -580,7 +697,7 @@ function convertLegacyBundleToSnapshot(
     templatePresets,
     apiPresetRevision: 0,
     migratedFromLegacy: true,
-  };
+  });
 }
 
 function toMutableProfileDraft(profile: ProfileSettingsState): MutableSettingsDraft['profiles'][string] {
@@ -663,6 +780,24 @@ function profileNeedsApiPresetHeal(
   return loadedProfile.apiPresets.some(preset => preset.endpoint.trim().length === 0);
 }
 
+function healMissingFeaturePresetIds(
+  loadedProfile: ProfileSettingsState,
+  legacyProfile: ProfileSettingsState,
+  availablePresets: readonly ApiPresetConfig[],
+): Partial<Record<FeaturePresetRole, string>> {
+  const merged: Partial<Record<FeaturePresetRole, string>> = { ...loadedProfile.featurePresetIds };
+  for (const role of FEATURE_PRESET_ROLES) {
+    if (merged[role]) continue;
+    const legacyRef = legacyProfile.featurePresetIds[role];
+    if (!legacyRef) continue;
+    const resolvedId = resolvePresetIdByRef(availablePresets, legacyRef);
+    if (resolvedId) {
+      merged[role] = resolvedId;
+    }
+  }
+  return merged;
+}
+
 function healProfileApiPresetsFromLegacy(
   loadedProfile: ProfileSettingsState,
   legacyProfile: ProfileSettingsState,
@@ -726,6 +861,7 @@ function healProfileApiPresetsFromLegacy(
     ...loadedProfile,
     apiPresets: healedPresets,
     activeApiPresetId: nextActiveId,
+    featurePresetIds: healMissingFeaturePresetIds(loadedProfile, legacyProfile, healedPresets),
     sections: nextSections,
   };
 }
@@ -764,18 +900,28 @@ export class SettingsDomainService implements ISettingsDomain {
       if (isPlainRecord(existingRaw)) {
         let loaded = normalizeVnextSnapshot(existingRaw, warnings);
 
-        // Auto-heal legacy-migrated snapshots whose API presets, templatePresets, or
-        // two-level specialIndexLocks were lost on an earlier build.
-        if (loaded.migratedFromLegacy) {
+        // One-shot auto-heal for legacy-migrated snapshots damaged by earlier
+        // builds. Guarded by a persisted marker: once stamped, startup never
+        // rescans legacy, so user-deleted entries are never resurrected.
+        if (loaded.migratedFromLegacy && !snapshotHasLegacyAutoHealDone(loaded)) {
+          let healedAny = false;
+          let healedApiPresets = false;
+          const healedProfiles: Record<string, ProfileSettingsState> = { ...loaded.profiles };
+          let nextTemplatePresets = loaded.templatePresets;
+
           const legacyRaw = await this.storageBridge.readLegacySettingsRaw();
           if (legacyRaw !== null) {
             const migrated = this.legacyMigrator.migrateFromRawNamespace(legacyRaw);
             if (migrated.found) {
               const legacySnapshot = convertLegacyBundleToSnapshot(migrated, warnings);
-              let healedAny = false;
-              let healedApiPresets = false;
-              const healedProfiles: Record<string, ProfileSettingsState> = { ...loaded.profiles };
-              let nextTemplatePresets = loaded.templatePresets;
+
+              if (
+                Object.keys(loaded.templatePresets).length === 0 &&
+                Object.keys(legacySnapshot.templatePresets).length > 0
+              ) {
+                nextTemplatePresets = deepCloneValue(legacySnapshot.templatePresets);
+                healedAny = true;
+              }
 
               for (const [code, legacyProfile] of Object.entries(legacySnapshot.profiles)) {
                 const currentProfile = healedProfiles[code];
@@ -792,6 +938,17 @@ export class SettingsDomainService implements ISettingsDomain {
                   updatedProfile = healProfileApiPresetsFromLegacy(updatedProfile, legacyProfile);
                   healedAny = true;
                   healedApiPresets = true;
+                } else {
+                  const mergedFeatureIds = healMissingFeaturePresetIds(
+                    updatedProfile,
+                    legacyProfile,
+                    updatedProfile.apiPresets,
+                  );
+                  if (JSON.stringify(mergedFeatureIds) !== JSON.stringify(updatedProfile.featurePresetIds)) {
+                    updatedProfile = { ...updatedProfile, featurePresetIds: mergedFeatureIds };
+                    healedAny = true;
+                    healedApiPresets = true;
+                  }
                 }
                 if (
                   Object.keys(updatedProfile.specialIndexLocks).length === 0 &&
@@ -803,44 +960,53 @@ export class SettingsDomainService implements ISettingsDomain {
                   };
                   healedAny = true;
                 }
+                const legacyActiveTemplateName = legacyProfile.activeTemplatePresetName.trim();
+                if (!updatedProfile.activeTemplatePresetName.trim() && legacyActiveTemplateName) {
+                  const legacyTemplate = legacySnapshot.templatePresets[legacyActiveTemplateName];
+                  if (legacyTemplate || nextTemplatePresets[legacyActiveTemplateName]) {
+                    if (!nextTemplatePresets[legacyActiveTemplateName] && legacyTemplate) {
+                      nextTemplatePresets = {
+                        ...nextTemplatePresets,
+                        [legacyActiveTemplateName]: deepCloneValue(legacyTemplate),
+                      };
+                    }
+                    updatedProfile = {
+                      ...updatedProfile,
+                      activeTemplatePresetName: legacyActiveTemplateName,
+                    };
+                    healedAny = true;
+                  }
+                }
                 healedProfiles[code] = updatedProfile;
               }
-
-              if (
-                Object.keys(loaded.templatePresets).length === 0 &&
-                Object.keys(legacySnapshot.templatePresets).length > 0
-              ) {
-                nextTemplatePresets = deepCloneValue(legacySnapshot.templatePresets);
-                healedAny = true;
-              }
-
-              if (healedAny) {
-                const activeProfile =
-                  healedProfiles[loaded.activeIsolationCode] ?? createDefaultProfileSettings();
-                healedProfiles[loaded.activeIsolationCode] = activeProfile;
-                loaded = {
-                  ...loaded,
-                  profile: activeProfile,
-                  profiles: healedProfiles,
-                  templatePresets: nextTemplatePresets,
-                  apiPresetRevision: healedApiPresets
-                    ? loaded.apiPresetRevision + 1
-                    : loaded.apiPresetRevision,
-                };
-                try {
-                  const persisted = await this.storageBridge.writeVnextSettings(loaded);
-                  if (!persisted) {
-                    this.logger.warn('[SettingsDomain] Failed to persist auto-healed vnext settings.');
-                  }
-                } catch (error: unknown) {
-                  this.logger.warn(
-                    '[SettingsDomain] Error persisting auto-healed vnext settings:',
-                    errorMessage(error),
-                  );
-                }
-                this.logger.warn('[SettingsDomain] Auto-healed legacy-migrated settings from read-only legacy namespace.');
-              }
             }
+          }
+
+          const activeProfile =
+            healedProfiles[loaded.activeIsolationCode] ?? createDefaultProfileSettings();
+          healedProfiles[loaded.activeIsolationCode] = activeProfile;
+          loaded = stampLegacyAutoHealDone({
+            ...loaded,
+            profile: activeProfile,
+            profiles: healedProfiles,
+            templatePresets: nextTemplatePresets,
+            apiPresetRevision: healedApiPresets
+              ? loaded.apiPresetRevision + 1
+              : loaded.apiPresetRevision,
+          });
+          try {
+            const persisted = await this.storageBridge.writeVnextSettings(loaded);
+            if (!persisted) {
+              this.logger.warn('[SettingsDomain] Failed to persist auto-healed vnext settings.');
+            }
+          } catch (error: unknown) {
+            this.logger.warn(
+              '[SettingsDomain] Error persisting auto-healed vnext settings:',
+              errorMessage(error),
+            );
+          }
+          if (healedAny) {
+            this.logger.warn('[SettingsDomain] Auto-healed legacy-migrated settings from read-only legacy namespace.');
           }
         }
 
@@ -1033,8 +1199,170 @@ export class SettingsDomainService implements ISettingsDomain {
     return resolveEffectiveApiPreset(this.snapshot.profile, role, explicitPresetId);
   }
 
+  /**
+   * Resolves the effective preset for a specific chat, projecting the
+   * chat-bound preset (`sections.apiPresetBindingsByChat`) into runtime
+   * resolution after explicit/feature bindings. Matches by id or name.
+   */
+  resolveApiPresetForChat(
+    chatKey: string,
+    role?: FeaturePresetRole,
+    explicitPresetId?: string,
+  ): ApiPresetConfig | null {
+    return resolveEffectiveApiPreset(this.snapshot.profile, role, explicitPresetId, { chatKey });
+  }
+
+  /** Returns the preset bound to `chatKey`, or `null` when unbound/unknown. */
+  resolveChatBoundApiPreset(chatKey: string): ApiPresetConfig | null {
+    return resolveChatBoundApiPreset(this.snapshot.profile, chatKey);
+  }
+
+  /** Returns the star/default preset (`sections.defaultApiPresetName`), if any. */
+  resolveDefaultApiPreset(): ApiPresetConfig | null {
+    return resolveDefaultApiPreset(this.snapshot.profile);
+  }
+
   listApiPresets(): readonly ApiPresetConfig[] {
     return this.snapshot.profile.apiPresets;
+  }
+
+  /**
+   * Projects the chat-bound preset (falling back to the star/default preset)
+   * onto `activeApiPresetId` + the legacy `sections.apiConfig` mirror, so
+   * runtime resolution and legacy readers agree after a chat switch.
+   * No-op (no write) when nothing is bound or already projected.
+   */
+  async projectChatBoundApiPreset(chatKey: string): Promise<SettingsWriteResult> {
+    const profile = this.snapshot.profile;
+    const target =
+      resolveChatBoundApiPreset(profile, chatKey) ?? resolveDefaultApiPreset(profile);
+    if (!target) {
+      return { ok: true, persisted: false, snapshot: this.snapshot };
+    }
+    const mirror = buildLegacyApiConfigMirror(target);
+    const currentMirror = profile.sections['apiConfig'];
+    const mirrorMatches =
+      isPlainRecord(currentMirror) &&
+      currentMirror['url'] === mirror['url'] &&
+      currentMirror['model'] === mirror['model'];
+    if (profile.activeApiPresetId === target.id && mirrorMatches) {
+      return { ok: true, persisted: false, snapshot: this.snapshot };
+    }
+    return this.withWrite(draft => {
+      const code = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+      const draftProfile = draft.profiles[code];
+      if (!draftProfile) return;
+      draftProfile.activeApiPresetId = target.id;
+      draftProfile.sections['apiConfig'] = mirror;
+    });
+  }
+
+  /**
+   * Binds a preset to a chat (`sections.apiPresetBindingsByChat[chatKey]`)
+   * and projects it as the active preset. Matched by id or name.
+   */
+  async setActiveApiPresetForChat(
+    chatKey: string,
+    presetRef: string,
+  ): Promise<SettingsWriteResult> {
+    const key = typeof chatKey === 'string' ? chatKey.trim() : '';
+    const target = findApiPresetByIdOrName(this.snapshot.profile.apiPresets, presetRef);
+    if (!key) {
+      return {
+        ok: false,
+        persisted: false,
+        snapshot: this.snapshot,
+        error: 'Chat key is required to bind an API preset.',
+      };
+    }
+    if (!target) {
+      return {
+        ok: false,
+        persisted: false,
+        snapshot: this.snapshot,
+        error: `API preset "${presetRef}" was not found.`,
+      };
+    }
+    const now = this.clock.now();
+    return this.withWrite(draft => {
+      const code = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+      const draftProfile = draft.profiles[code];
+      if (!draftProfile) return;
+      const existingBindings = isPlainRecord(draftProfile.sections['apiPresetBindingsByChat'])
+        ? (draftProfile.sections['apiPresetBindingsByChat'] as Record<string, unknown>)
+        : {};
+      draftProfile.sections['apiPresetBindingsByChat'] = {
+        ...existingBindings,
+        [key]: { presetName: target.name, presetId: target.id, updatedAt: now },
+      };
+      draftProfile.activeApiPresetId = target.id;
+      draftProfile.sections['apiConfig'] = buildLegacyApiConfigMirror(target);
+    });
+  }
+
+  /**
+   * Sets the star/default preset (`sections.defaultApiPresetName`) without
+   * touching `activeApiPresetId` or the current chat's projection.
+   */
+  async setDefaultApiPreset(presetRef: string): Promise<SettingsWriteResult> {
+    if (!findApiPresetByIdOrName(this.snapshot.profile.apiPresets, presetRef)) {
+      return {
+        ok: false,
+        persisted: false,
+        snapshot: this.snapshot,
+        error: `API preset "${presetRef}" was not found.`,
+      };
+    }
+    return this.withWrite(draft => {
+      const code = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+      const profile = draft.profiles[code];
+      if (!profile) return;
+      setDefaultApiPresetInProfile(profile, presetRef);
+    });
+  }
+
+  /** Alias for {@link setDefaultApiPreset}. */
+  async setDefaultPreset(presetRef: string): Promise<SettingsWriteResult> {
+    return this.setDefaultApiPreset(presetRef);
+  }
+
+  /**
+   * Renames a preset (by id or name) and cascade-updates `featurePresetIds`,
+   * section slots, chat bindings, overrides, the legacy mirror, and the
+   * vector-memory `keywordApiPreset` reference.
+   */
+  async renameApiPreset(presetRef: string, newName: string): Promise<SettingsWriteResult> {
+    const target = findApiPresetByIdOrName(this.snapshot.profile.apiPresets, presetRef);
+    if (!target) {
+      return {
+        ok: false,
+        persisted: false,
+        snapshot: this.snapshot,
+        error: `API preset "${presetRef}" was not found.`,
+      };
+    }
+    const trimmedNewName = typeof newName === 'string' ? newName.trim() : '';
+    if (!trimmedNewName) {
+      return {
+        ok: false,
+        persisted: false,
+        snapshot: this.snapshot,
+        error: 'New API preset name cannot be empty.',
+      };
+    }
+    if (trimmedNewName === target.name) {
+      return { ok: true, persisted: false, snapshot: this.snapshot };
+    }
+    const now = this.clock.now();
+    return this.withWrite(draft => {
+      const code = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+      const profile = draft.profiles[code];
+      if (!profile) return;
+      renameApiPresetInProfile(profile, presetRef, trimmedNewName, {
+        now,
+        vectorMemoryConfig: draft.globalMeta.vectorMemoryConfigGlobal,
+      });
+    });
   }
 
   async upsertApiPreset(preset: ApiPresetConfig): Promise<SettingsWriteResult> {
@@ -1044,16 +1372,34 @@ export class SettingsDomainService implements ISettingsDomain {
       if (!draft.profiles[code]) {
         draft.profiles[code] = toMutableProfileDraft(createDefaultProfileSettings());
       }
-      upsertApiPresetInProfile(draft.profiles[code]!, normalized);
+      const profile = draft.profiles[code]!;
+      const existing =
+        profile.apiPresets.find(item => item.id === normalized.id) ??
+        profile.apiPresets.find(item => item.name === normalized.name);
+      const result = upsertApiPresetInProfile(profile, normalized);
+      if (existing && result.updated && existing.name !== result.preset.name) {
+        renameApiPresetReferenceInVectorConfig(
+          draft.globalMeta.vectorMemoryConfigGlobal,
+          { id: existing.id, name: existing.name },
+          { id: result.preset.id, name: result.preset.name },
+        );
+      }
     });
   }
 
+  /**
+   * Deletes a preset (by id or name). `activeApiPresetId` is only re-projected
+   * when the deleted preset was active; otherwise it is preserved. Stale
+   * feature/section/binding/vector references are cleared.
+   */
   async deleteApiPreset(presetId: string): Promise<SettingsWriteResult> {
     return this.withWrite(draft => {
       const code = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
       const profile = draft.profiles[code];
       if (!profile) return;
-      deleteApiPresetInProfile(profile, presetId);
+      deleteApiPresetInProfile(profile, presetId, {
+        vectorMemoryConfig: draft.globalMeta.vectorMemoryConfigGlobal,
+      });
     });
   }
 

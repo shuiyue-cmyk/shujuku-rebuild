@@ -3,6 +3,8 @@
  */
 
 export {
+  clearCachedGlobalInlineWasmForTests,
+  decodeGlobalInlineWasmBinary,
   decodeInlineWasmBase64,
   decodeInlineWasmBinary,
   resolveSqlWasmUrl,
@@ -26,6 +28,7 @@ export {
   extractCatalogFromSqlite,
   hydrateCatalogToSqlite,
   querySheetRows,
+  repairSheetRowsForHydration,
 } from './schema-hydrator';
 export type {
   HydrateOptions,

@@ -92,6 +92,7 @@ function summarizeWorldbook(scan: unknown) {
 const SAFE_LOG_TAGS = new Set([
   'API', 'SQL', 'ORM', 'ACU-V2', 'UDB-V3', 'ChatGateway', 'SqlTableService', 'WorldbookGateway',
   'V2 Persist', '导入', '填表', '剧情推进', '正文优化', '条件模板', 'Agent世界书', '全局',
+  '插件启动', 'API预设', 'SettingsDomain', 'HostEventRouter', 'UnbirthDB', 'AiGateway',
 ]);
 
 function summarizeLog(entry: DebugLogRecord) {

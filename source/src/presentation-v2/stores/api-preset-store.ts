@@ -95,6 +95,8 @@ interface ApiPresetState {
   currentConfigReady: boolean;
   currentConfigLabel: string;
   currentChatKey: string;
+  /** Last settings-write failure message ('' when the last write succeeded). */
+  lastWriteError: string;
   modelOptions: string[];
   modelLoadStatus: 'idle' | 'loading' | 'success' | 'error';
   modelLoadError: string;
@@ -298,12 +300,24 @@ function readPresetsFromRuntime(): AcuV2ApiPreset[] {
   const bridge = getUiBridge();
   if (!bridge) return clone(fallbackPresets);
 
+  // An in-flight preset write stages its sections optimistically; honor it so
+  // synchronous refreshes after save/rename/delete see the new list at once.
+  const activeCode = bridge.runtime.services.settings.getActiveIsolationCode();
+  const pending = bridge.pendingSections?.get(`${activeCode}::${SECTION_API_PRESETS}`);
+  if (pending && Array.isArray(pending.value)) {
+    return clone(pending.value as AcuV2ApiPreset[]);
+  }
+  // Domain `profile.apiPresets` is authoritative (settings.upsert/deleteApiPreset
+  // only mutate it); the legacy sections mirror is a fallback for un-migrated data.
+  const domainPresets = bridge.runtime.services.settings.listApiPresets();
+  if (domainPresets.length > 0) {
+    return domainPresets.map(fromVnextPreset);
+  }
   const sectionList = readSectionFromSettings<unknown>(SECTION_API_PRESETS, undefined);
   if (Array.isArray(sectionList) && sectionList.length > 0) {
     return clone(sectionList as AcuV2ApiPreset[]);
   }
-  const domainPresets = bridge.runtime.services.settings.listApiPresets();
-  return domainPresets.map(fromVnextPreset);
+  return [];
 }
 
 function readDefaultPresetName(): string {
@@ -375,20 +389,146 @@ function resolveCurrentConfigStatus(): { ready: boolean; label: string } {
   return { ready: false, label: '当前 API 配置不完整' };
 }
 
-function persistPresetsAndMeta(
+interface PresetRefOp {
+  readonly kind: 'rename' | 'delete';
+  /** Old preset name (refs in sections are stored by name). */
+  readonly oldName: string;
+  /** Old domain preset id when it differs from the name (refs may store ids). */
+  readonly oldId?: string;
+  readonly newName?: string;
+}
+
+interface PersistPresetsOptions {
+  /** When set, project this preset as the runtime `activeApiPresetId` ('' = none). */
+  readonly activePresetName?: string;
+  /** When true, leave `activeApiPresetId` untouched (mapped through the ref op). */
+  readonly preserveActiveApiPresetId?: boolean;
+  readonly renamedPreset?: PresetRefOp;
+  readonly deletedPresetName?: string;
+  readonly deletedPresetId?: string;
+}
+
+const EMPTY_API_CONFIG: AcuV2ApiConfig = { url: '', apiKey: '', model: '' };
+
+let persistInFlightCount = 0;
+
+function isPlainSectionRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Rewrites (rename) or clears (delete) every preset-name/id reference held in
+ * profile sections + global vector config: feature bindings of table/plot/
+ * optimization/vector, per-table/per-task overrides, token-savings presets.
+ */
+function applyPresetRefOpToDraft(
+  draft: {
+    globalMeta: { vectorMemoryConfigGlobal: Record<string, unknown> | null };
+    sections: Record<string, unknown>;
+    featurePresetIds: Partial<Record<string, string>>;
+  },
+  op: PresetRefOp,
+): void {
+  const candidates = new Set<string>([op.oldName]);
+  if (op.oldId && op.oldId !== op.oldName) candidates.add(op.oldId);
+  const replacement = op.kind === 'rename' ? (op.newName ?? op.oldName) : '';
+  const mapValue = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!candidates.has(trimmed)) return undefined;
+    return replacement === '' ? '' : replacement;
+  };
+
+  for (const role of FEATURE_PRESET_ROLES) {
+    const mapped = mapValue(draft.featurePresetIds[role]);
+    if (mapped === undefined) continue;
+    if (mapped === '') delete draft.featurePresetIds[role];
+    else draft.featurePresetIds[role] = mapped;
+  }
+
+  const scalarKeys = ['tableApiPreset', 'plotApiPreset'] as const;
+  for (const key of scalarKeys) {
+    const mapped = mapValue(draft.sections[key]);
+    if (mapped !== undefined) draft.sections[key] = mapped;
+  }
+
+  const objectField = (sectionKey: string, field: string): void => {
+    const record = draft.sections[sectionKey];
+    if (!isPlainSectionRecord(record)) return;
+    const mapped = mapValue(record[field]);
+    if (mapped !== undefined) record[field] = mapped;
+  };
+  objectField('contentOptimizationSettings', 'apiPreset');
+  objectField('contentOptimization', 'apiPreset');
+  objectField('tokenSavings', 'compressionPreset');
+  objectField('tokenSavings', 'auditPreset');
+  objectField('vectorMemoryConfigGlobal', 'keywordApiPreset');
+  objectField('continuationSettings', 'fixedApiPresetName');
+
+  const vectorGlobal = draft.globalMeta.vectorMemoryConfigGlobal;
+  if (isPlainSectionRecord(vectorGlobal)) {
+    const mapped = mapValue(vectorGlobal['keywordApiPreset']);
+    if (mapped !== undefined) vectorGlobal['keywordApiPreset'] = mapped;
+  }
+
+  const mapOfRefs = (sectionKey: string): void => {
+    const record = draft.sections[sectionKey];
+    if (!isPlainSectionRecord(record)) return;
+    for (const [key, value] of Object.entries(record)) {
+      const mapped = mapValue(value);
+      if (mapped === undefined) continue;
+      if (mapped === '') delete record[key];
+      else record[key] = mapped;
+    }
+  };
+  mapOfRefs('tableApiPresetOverridesByName');
+  mapOfRefs('plotTaskApiPresetOverridesById');
+
+  const continuation = draft.sections['continuationSettings'];
+  if (isPlainSectionRecord(continuation) && isPlainSectionRecord(continuation['agentApiPresets'])) {
+    const agentPresets = continuation['agentApiPresets'] as Record<string, unknown>;
+    for (const value of Object.values(agentPresets)) {
+      if (!isPlainSectionRecord(value) || value['mode'] !== 'fixed') continue;
+      const mapped = mapValue(value['presetName']);
+      if (mapped !== undefined) value['presetName'] = mapped;
+    }
+  }
+}
+
+function mapRefThroughOp(ref: string, op?: PresetRefOp): string {
+  if (!op || !ref) return ref;
+  const candidates = new Set<string>([op.oldName]);
+  if (op.oldId && op.oldId !== op.oldName) candidates.add(op.oldId);
+  if (!candidates.has(ref)) return ref;
+  return op.kind === 'rename' ? (op.newName ?? ref) : '';
+}
+
+async function persistPresetsAndMeta(
   presets: AcuV2ApiPreset[],
   defaultName: string,
   bindings: Record<string, AcuV2ApiPresetBinding>,
   currentConfig?: AcuV2ApiConfig,
-  options?: { activePresetName?: string; deletedPresetName?: string },
-): void {
+  options?: PersistPresetsOptions,
+): Promise<ApiPresetWriteResult> {
+  const prevFallback = {
+    presets: clone(fallbackPresets),
+    defaultName: fallbackDefaultName,
+    bindings: clone(fallbackBindings),
+    currentConfig: clone(fallbackCurrentConfig),
+  };
+  const rollbackFallback = (): void => {
+    fallbackPresets = prevFallback.presets;
+    fallbackDefaultName = prevFallback.defaultName;
+    fallbackBindings = prevFallback.bindings;
+    fallbackCurrentConfig = prevFallback.currentConfig;
+  };
   fallbackPresets = clone(presets);
   fallbackDefaultName = defaultName;
   fallbackBindings = clone(bindings);
   if (currentConfig) fallbackCurrentConfig = clone(currentConfig);
 
   const bridge = getUiBridge();
-  if (!bridge) return;
+  if (!bridge) return { ok: true };
 
   const settings = bridge.runtime.services.settings;
   const activeCode = settings.getActiveIsolationCode();
@@ -397,14 +537,28 @@ function persistPresetsAndMeta(
   const nextConfig = currentConfig ? clone(currentConfig) : undefined;
   const vnextPresets = nextPresets.map(toVnextPreset);
 
-  const desiredActiveName = options?.activePresetName ?? defaultName;
-  const matchedActive = desiredActiveName
-    ? vnextPresets.find(p => p.name === desiredActiveName || p.id === desiredActiveName)
-    : undefined;
-  const resolvedActiveId =
-    matchedActive?.id ??
-    (defaultName ? vnextPresets.find(p => p.name === defaultName || p.id === defaultName)?.id : '') ??
-    '';
+  const refOp: PresetRefOp | undefined =
+    options?.renamedPreset ??
+    (options?.deletedPresetName
+      ? { kind: 'delete', oldName: options.deletedPresetName, ...(options.deletedPresetId ? { oldId: options.deletedPresetId } : {}) }
+      : undefined);
+
+  let resolvedActiveId: string;
+  if (options?.preserveActiveApiPresetId === true) {
+    const currentActiveId = settings.getActiveProfile().activeApiPresetId;
+    const mapped = mapRefThroughOp(currentActiveId, refOp);
+    const found = mapped ? vnextPresets.find(p => p.id === mapped || p.name === mapped) : undefined;
+    resolvedActiveId = found?.id ?? (mapped && !refOp ? mapped : '');
+  } else if (options?.activePresetName !== undefined) {
+    const desired = options.activePresetName;
+    const matched = desired ? vnextPresets.find(p => p.name === desired || p.id === desired) : undefined;
+    resolvedActiveId = matched?.id ?? '';
+  } else {
+    const matchedDefault = defaultName
+      ? vnextPresets.find(p => p.name === defaultName || p.id === defaultName)
+      : undefined;
+    resolvedActiveId = matchedDefault?.id ?? '';
+  }
 
   const stagedEntries: Array<{ cacheKey: string; seq: number }> = [];
   const stagePending = (sectionKey: string, value: unknown): void => {
@@ -421,32 +575,65 @@ function persistPresetsAndMeta(
     stagePending(SECTION_API_CONFIG, nextConfig);
   }
 
-  void settings.withWrite(draft => {
-    const profile = draft.profiles[activeCode];
-    if (!profile) return;
-    profile.apiPresets = vnextPresets;
-    profile.activeApiPresetId = resolvedActiveId;
-    if (options?.deletedPresetName) {
-      for (const role of FEATURE_PRESET_ROLES) {
-        if (profile.featurePresetIds[role] === options.deletedPresetName) {
-          delete profile.featurePresetIds[role];
-        }
+  persistInFlightCount += 1;
+  try {
+    const result = await settings.withWrite(draft => {
+      const profile = draft.profiles[activeCode];
+      if (!profile) return;
+      profile.apiPresets = vnextPresets;
+      profile.activeApiPresetId = resolvedActiveId;
+      if (refOp) {
+        applyPresetRefOpToDraft(
+          {
+            globalMeta: draft.globalMeta as { vectorMemoryConfigGlobal: Record<string, unknown> | null },
+            sections: profile.sections,
+            featurePresetIds: profile.featurePresetIds as Partial<Record<string, string>>,
+          },
+          refOp,
+        );
       }
+      profile.sections[SECTION_API_PRESETS] = nextPresets;
+      profile.sections[SECTION_DEFAULT_API_PRESET] = defaultName;
+      profile.sections[SECTION_API_BINDINGS] = nextBindings;
+      if (nextConfig) {
+        profile.sections[SECTION_API_CONFIG] = nextConfig;
+      }
+    });
+    if (!result.ok) {
+      rollbackFallback();
+      return { ok: false, error: result.error || '设置保存失败。' };
     }
-    profile.sections[SECTION_API_PRESETS] = nextPresets;
-    profile.sections[SECTION_DEFAULT_API_PRESET] = defaultName;
-    profile.sections[SECTION_API_BINDINGS] = nextBindings;
-    if (nextConfig) {
-      profile.sections[SECTION_API_CONFIG] = nextConfig;
-    }
-  }).finally(() => {
+    return { ok: true };
+  } catch (error) {
+    rollbackFallback();
+    return { ok: false, error: error instanceof Error ? error.message : '设置保存失败。' };
+  } finally {
+    persistInFlightCount = Math.max(0, persistInFlightCount - 1);
     for (const entry of stagedEntries) {
       const latest = bridge.pendingSections.get(entry.cacheKey);
       if (latest && latest.seq === entry.seq) {
         bridge.pendingSections.delete(entry.cacheKey);
       }
     }
-  });
+  }
+}
+
+/** Domain preset id for a UI preset name, when the bridge is bound. */
+function readDomainPresetIdByName(name: string): string | undefined {
+  const bridge = getUiBridge();
+  if (!bridge || !name) return undefined;
+  return bridge.runtime.services.settings.listApiPresets().find(p => p.name === name)?.id;
+}
+
+/** Name of the preset currently projected as runtime-active, if resolvable. */
+function readNativeActivePresetName(presets: AcuV2ApiPreset[]): string {
+  const bridge = getUiBridge();
+  if (!bridge) return '';
+  const activeId = bridge.runtime.services.settings.getActiveProfile().activeApiPresetId;
+  if (!activeId) return '';
+  const domain = bridge.runtime.services.settings.listApiPresets().find(p => p.id === activeId);
+  if (domain && findPresetByName(presets, domain.name)) return domain.name;
+  return findPresetByName(presets, activeId)?.name ?? '';
 }
 
 function normalizeStatusCustomApiFormat(value: unknown): string {
@@ -506,6 +693,41 @@ function buildDirectUnreachableHint(url: string, reason: string): string {
   return `数据库直接发送连不上 ${host}：${reason || '网络错误'}。多半是该服务商不允许网页直接访问（跨域），可在 API 预设里改回「经酒馆转接发送」。`;
 }
 
+// Guards auto-projection (triggered from refresh) against loops when a write
+// fails or a test double never updates the snapshot.
+let autoProjectionKey = '';
+let autoProjectionInFlight = false;
+
+// Per-store-instance model-list probe cache (success-only, 5 min TTL) and
+// in-flight dedup. Failure results are intentionally not cached so an
+// explicit retry after fixing trust/endpoint always re-probes.
+interface ModelListCacheEntry {
+  readonly at: number;
+  readonly models: string[];
+}
+const MODEL_LIST_CACHE_TTL_MS = 5 * 60 * 1000;
+const MODEL_LIST_CACHE_CAP = 50;
+const modelListCacheByStore = new WeakMap<object, Map<string, ModelListCacheEntry>>();
+const modelListInflightByStore = new WeakMap<object, Map<string, Promise<boolean>>>();
+
+function fingerprintForModelCacheKey(secret: string): string {
+  let hash = 5381;
+  for (let i = 0; i < secret.length; i += 1) {
+    hash = ((hash << 5) + hash + secret.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(16);
+}
+
+function modelListCacheKeyFor(
+  apiConfig: Partial<Omit<AcuV2ApiConfig, 'customApiFormat'>> & { customApiFormat?: string },
+): string {
+  const url = String(apiConfig.url ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const format = String(apiConfig.customApiFormat ?? 'openai_compat').trim() || 'openai_compat';
+  const channel = apiConfig.sendChannel === 'direct' ? 'direct' : 'tavern';
+  const keyFingerprint = fingerprintForModelCacheKey(String(apiConfig.apiKey ?? ''));
+  return `${url}\n${format}\n${channel}\n${keyFingerprint}`;
+}
+
 export const useApiPresetStore = defineStore('acu-v2-api-presets', {
   state: (): ApiPresetState => ({
     presets: [],
@@ -515,6 +737,7 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
     currentConfigReady: false,
     currentConfigLabel: '当前 API 配置不完整',
     currentChatKey: getCurrentChatId(),
+    lastWriteError: '',
     modelOptions: [],
     modelLoadStatus: 'idle',
     modelLoadError: '',
@@ -533,7 +756,16 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
   },
   actions: {
     refreshFromSettings(): void {
+      const previousChatKey = this.currentChatKey;
       this.currentChatKey = getCurrentChatId();
+      const chatChanged =
+        previousChatKey !== this.currentChatKey && !(previousChatKey === '' && this.currentChatKey === '');
+      if (chatChanged) {
+        // Cross-chat stickiness caused the page to show/actually use the previous
+        // chat's selection; an unbound new chat falls back to the star default.
+        this.selectedPresetName = '';
+        autoProjectionKey = '';
+      }
       this.presets = readPresetsFromRuntime();
       const rawDefault = readDefaultPresetName();
       this.defaultApiPresetName = findPresetByName(this.presets, rawDefault) ? rawDefault : '';
@@ -549,25 +781,96 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       const currentConfig = resolveCurrentConfigStatus();
       this.currentConfigReady = currentConfig.ready;
       this.currentConfigLabel = currentConfig.label;
+      this.maybeAutoProjectBoundPreset(chatChanged);
     },
     applyWriteResult(result: ApiPresetWriteResult): boolean {
+      this.lastWriteError = result.ok ? '' : (result.error || '设置保存失败。');
       this.refreshFromSettings();
       return result.ok === true;
     },
-    setDefaultPreset(name: string): boolean {
+    maybeAutoProjectBoundPreset(chatChanged: boolean): void {
+      const bridge = getUiBridge();
+      if (!bridge || autoProjectionInFlight || persistInFlightCount > 0) return;
+      if (this.presets.length === 0) return;
+      const targetName = this.activePresetName;
+      if (!targetName) return;
+      const targetPreset = findPresetByName(this.presets, targetName);
+      if (!targetPreset) return;
+      const profile = bridge.runtime.services.settings.getActiveProfile();
+      const domainPresets = bridge.runtime.services.settings.listApiPresets();
+      const domainTarget = domainPresets.find(p => p.name === targetName || p.id === targetName);
+      const targetId = domainTarget?.id ?? targetName;
+      if (profile.activeApiPresetId === targetId && !chatChanged) return;
+      const key = `${profile.activeApiPresetId}::${this.currentChatKey}::${targetName}`;
+      if (autoProjectionKey === key) return;
+      autoProjectionKey = key;
+      autoProjectionInFlight = true;
+      void this.projectBoundPresetForCurrentChat()
+        .catch((): undefined => undefined)
+        .finally(() => {
+          autoProjectionInFlight = false;
+        });
+    },
+    /**
+     * Projects the current chat's bound preset (or the star default when the
+     * chat is unbound) into the runtime settings: `activeApiPresetId` +
+     * `sections.apiConfig`. This is the write that makes displayed == executed.
+     */
+    async projectBoundPresetForCurrentChat(): Promise<boolean> {
+      const chatKey = getCurrentChatId();
+      const presets = readPresetsFromRuntime();
+      if (presets.length === 0) {
+        this.refreshFromSettings();
+        return true;
+      }
+      const bindings = readBindings();
+      const boundName = chatKey ? (bindings[chatKey]?.presetName ?? '') : '';
+      const boundPreset = boundName ? findPresetByName(presets, boundName) : null;
+      const rawDefault = readDefaultPresetName();
+      const defaultPreset = rawDefault ? findPresetByName(presets, rawDefault) : null;
+      const targetPreset = boundPreset ?? defaultPreset;
+      const bridge = getUiBridge();
+      if (bridge && targetPreset) {
+        const domainTarget = bridge.runtime.services.settings
+          .listApiPresets()
+          .find(p => p.name === targetPreset.name || p.id === targetPreset.name);
+        const profile = bridge.runtime.services.settings.getActiveProfile();
+        const currentConfig = readCurrentConfig();
+        const configMatches =
+          currentConfig.url === targetPreset.apiConfig.url &&
+          currentConfig.model === targetPreset.apiConfig.model &&
+          currentConfig.apiKey === targetPreset.apiConfig.apiKey;
+        if (domainTarget && profile.activeApiPresetId === domainTarget.id && configMatches) {
+          this.refreshFromSettings();
+          return true;
+        }
+      }
+      if (!bridge) {
+        if (targetPreset) fallbackCurrentConfig = clone(targetPreset.apiConfig);
+        this.refreshFromSettings();
+        return true;
+      }
+      const defaultName = defaultPreset?.name ?? '';
+      const result = await persistPresetsAndMeta(presets, defaultName, bindings, targetPreset?.apiConfig ?? clone(EMPTY_API_CONFIG), {
+        activePresetName: targetPreset?.name ?? '',
+      });
+      return this.applyWriteResult(result);
+    },
+    async setDefaultPreset(name: string): Promise<boolean> {
       const target = String(name ?? '').trim();
       const presets = readPresetsFromRuntime();
       if (target && !findPresetByName(presets, target)) {
         return this.applyWriteResult({ ok: false, error: `Preset "${target}" not found.` });
       }
       const bindings = readBindings();
-      const preset = findPresetByName(presets, target);
-      persistPresetsAndMeta(presets, target, bindings, preset?.apiConfig, {
-        activePresetName: this.selectedPresetName || target,
+      // Setting the star default only writes the default name: the current
+      // chat's runtime-active preset and sections.apiConfig stay untouched.
+      const result = await persistPresetsAndMeta(presets, target, bindings, undefined, {
+        preserveActiveApiPresetId: true,
       });
-      return this.applyWriteResult({ ok: true });
+      return this.applyWriteResult(result);
     },
-    setActivePresetForCurrentChat(name: string): boolean {
+    async setActivePresetForCurrentChat(name: string): Promise<boolean> {
       const chatKey = getCurrentChatId();
       const target = String(name ?? '').trim();
       const presets = readPresetsFromRuntime();
@@ -580,17 +883,26 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
         else delete bindings[chatKey];
       }
       let defaultName = readDefaultPresetName();
+      if (!defaultName || !findPresetByName(presets, defaultName)) defaultName = '';
       if (!chatKey && target && !defaultName) {
         defaultName = target;
       }
+      const prevSelected = this.selectedPresetName;
       this.selectedPresetName = target;
       const preset = findPresetByName(presets, target);
-      persistPresetsAndMeta(presets, defaultName, bindings, preset?.apiConfig, {
-        activePresetName: target || defaultName,
-      });
-      return this.applyWriteResult({ ok: true });
+      const projectedPreset = preset ?? (defaultName ? findPresetByName(presets, defaultName) : null);
+      const result = await persistPresetsAndMeta(
+        presets,
+        defaultName,
+        bindings,
+        projectedPreset?.apiConfig ?? clone(EMPTY_API_CONFIG),
+        { activePresetName: projectedPreset?.name ?? '' },
+      );
+      if (!result.ok) this.selectedPresetName = prevSelected;
+      autoProjectionKey = '';
+      return this.applyWriteResult(result);
     },
-    savePreset(presetInput: AcuV2ApiPreset, originalName = ''): boolean {
+    async savePreset(presetInput: AcuV2ApiPreset, originalName = ''): Promise<boolean> {
       const newName = String(presetInput?.name ?? '').trim();
       if (!newName) return this.applyWriteResult({ ok: false, error: '预设名称不能为空。' });
       const oldName = String(originalName ?? '').trim();
@@ -600,6 +912,18 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       if (idxByNew >= 0 && newName !== oldName) {
         return this.applyWriteResult({ ok: false, error: `预设 "${newName}" 已存在。` });
       }
+
+      const chatKey = getCurrentChatId();
+      const bindingsBefore = readBindings();
+      const boundBefore = chatKey ? (bindingsBefore[chatKey]?.presetName ?? '') : '';
+      const displayedBefore = resolveDisplayedActivePresetName(
+        presets,
+        readDefaultPresetName(),
+        chatKey,
+        this.selectedPresetName,
+      );
+      const nativeActiveBefore = readNativeActivePresetName(presets);
+      const oldDomainId = oldName ? readDomainPresetIdByName(oldName) : undefined;
 
       const normalized: AcuV2ApiPreset = {
         ...clone(presetInput),
@@ -619,29 +943,55 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       }
 
       let defaultName = readDefaultPresetName();
-      if (!defaultName) {
+      if (oldName && oldName !== newName && defaultName === oldName) {
+        defaultName = newName;
+      } else if (!defaultName || !findPresetByName(presets, defaultName)) {
         defaultName = newName;
       }
       const bindings = readBindings();
-      if (oldName && oldName !== newName) {
+      const isRename = Boolean(oldName && oldName !== newName);
+      if (isRename) {
         if (defaultName === oldName) defaultName = newName;
         for (const [k, v] of Object.entries(bindings)) {
           if (v.presetName === oldName) bindings[k] = { presetName: newName, updatedAt: Date.now() };
         }
-        if (this.selectedPresetName === oldName) {
-          this.selectedPresetName = newName;
-        }
       }
-      const chatKey = getCurrentChatId();
-      if (!chatKey || !this.selectedPresetName || this.selectedPresetName === oldName) {
+
+      // Baseline auto-select semantics: only project/bind the saved preset when
+      // it is (or becomes) the current chat's displayed/active preset.
+      const shouldProject = isRename
+        ? boundBefore === oldName || boundBefore === newName || displayedBefore === oldName || displayedBefore === newName || nativeActiveBefore === oldName
+        : !boundBefore || boundBefore === newName || displayedBefore === newName || !displayedBefore || nativeActiveBefore === newName;
+      if (shouldProject && !isRename && chatKey && (!boundBefore || boundBefore === newName)) {
+        bindings[chatKey] = { presetName: newName, updatedAt: Date.now() };
+      }
+
+      const preservedActiveName = isRename && nativeActiveBefore === oldName
+        ? newName
+        : nativeActiveBefore || displayedBefore;
+      const prevSelected = this.selectedPresetName;
+      if (shouldProject) {
+        this.selectedPresetName = newName;
+      } else if (isRename && this.selectedPresetName === oldName) {
         this.selectedPresetName = newName;
       }
-      persistPresetsAndMeta(presets, defaultName, bindings, normalized.apiConfig, {
-        activePresetName: newName,
-      });
-      return this.applyWriteResult({ ok: true });
+
+      const result = await persistPresetsAndMeta(
+        presets,
+        defaultName,
+        bindings,
+        shouldProject ? normalized.apiConfig : undefined,
+        {
+          activePresetName: shouldProject ? newName : preservedActiveName,
+          ...(isRename
+            ? { renamedPreset: { kind: 'rename' as const, oldName, newName, ...(oldDomainId ? { oldId: oldDomainId } : {}) } }
+            : {}),
+        },
+      );
+      if (!result.ok) this.selectedPresetName = prevSelected;
+      return this.applyWriteResult(result);
     },
-    saveCurrentConfigAsPreset(name: string): boolean {
+    async saveCurrentConfigAsPreset(name: string): Promise<boolean> {
       const target = String(name ?? '').trim();
       if (!target) return this.applyWriteResult({ ok: false, error: '预设名称不能为空。' });
       const current = readCurrentConfig();
@@ -651,27 +1001,58 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
         apiConfig: current,
       });
     },
-    deletePreset(name: string): boolean {
+    async deletePreset(name: string): Promise<boolean> {
       const target = String(name ?? '').trim();
-      if (!target) return this.applyWriteResult({ ok: false });
+      if (!target) return this.applyWriteResult({ ok: false, error: '预设名称不能为空。' });
       const presets = readPresetsFromRuntime();
       const next = presets.filter(p => p.name !== target);
-      if (next.length === presets.length) return this.applyWriteResult({ ok: false });
+      if (next.length === presets.length) {
+        return this.applyWriteResult({ ok: false, error: `预设 "${target}" 不存在。` });
+      }
+
+      const chatKey = getCurrentChatId();
+      const bindingsBefore = readBindings();
+      const boundBefore = chatKey ? (bindingsBefore[chatKey]?.presetName ?? '') : '';
+      const nativeActiveBefore = readNativeActivePresetName(presets);
+      const wasBoundActive = boundBefore === target;
+      const wasNativeActive = nativeActiveBefore === target;
+      const deletedDomainId = readDomainPresetIdByName(target);
 
       let defaultName = readDefaultPresetName();
-      if (defaultName === target) defaultName = '';
+      if (defaultName === target) defaultName = next[0]?.name ?? '';
+      if (defaultName && !findPresetByName(next, defaultName)) defaultName = next[0]?.name ?? '';
+
       const bindings = readBindings();
       for (const [k, v] of Object.entries(bindings)) {
         if (v.presetName === target) delete bindings[k];
       }
+      const fallbackName = defaultName || next[0]?.name || '';
+      const fallbackPreset = fallbackName ? findPresetByName(next, fallbackName) : null;
+      const shouldReproject = wasBoundActive || wasNativeActive;
+      if (wasBoundActive && chatKey && fallbackName) {
+        bindings[chatKey] = { presetName: fallbackName, updatedAt: Date.now() };
+      }
+      const prevSelected = this.selectedPresetName;
       if (this.selectedPresetName === target) {
         this.selectedPresetName = '';
       }
-      persistPresetsAndMeta(next, defaultName, bindings, undefined, {
-        activePresetName: this.selectedPresetName || defaultName,
-        deletedPresetName: target,
-      });
-      return this.applyWriteResult({ ok: true });
+      const preservedActiveName = nativeActiveBefore && nativeActiveBefore !== target
+        ? nativeActiveBefore
+        : resolveDisplayedActivePresetName(next, defaultName, chatKey, this.selectedPresetName);
+      const result = await persistPresetsAndMeta(
+        next,
+        defaultName,
+        bindings,
+        shouldReproject ? (fallbackPreset?.apiConfig ?? clone(EMPTY_API_CONFIG)) : undefined,
+        {
+          activePresetName: shouldReproject ? fallbackName : preservedActiveName,
+          deletedPresetName: target,
+          ...(deletedDomainId ? { deletedPresetId: deletedDomainId } : {}),
+        },
+      );
+      if (!result.ok) this.selectedPresetName = prevSelected;
+      autoProjectionKey = '';
+      return this.applyWriteResult(result);
     },
     async testConnectionForConfig(
       apiConfig: Partial<AcuV2ApiConfig>,
@@ -688,6 +1069,15 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       const cfg = normalizeConfig(apiConfig);
       if (!cfg.url.trim() || !cfg.model.trim()) {
         return { ok: false, elapsedMs: 0, error: 'API 地址或模型名不能为空。' };
+      }
+      try {
+        assertSafeHttpEndpoint(cfg.url.trim());
+      } catch (error) {
+        return {
+          ok: false,
+          elapsedMs: 0,
+          error: error instanceof Error ? error.message : '端点地址不安全，请检查 URL。',
+        };
       }
       if (!bridge) {
         return { ok: false, elapsedMs: 0, error: '运行时未绑定（ui-bridge 未初始化）。' };
@@ -739,6 +1129,76 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       this.modelLoadError = '';
     },
     async loadModelsForConfig(
+      apiConfig: Partial<Omit<AcuV2ApiConfig, 'customApiFormat'>> & { customApiFormat?: string },
+      options?: { force?: boolean },
+    ): Promise<boolean> {
+      const cacheKey = modelListCacheKeyFor(apiConfig);
+      let cache = modelListCacheByStore.get(this);
+      if (!cache) {
+        cache = new Map<string, ModelListCacheEntry>();
+        modelListCacheByStore.set(this, cache);
+      }
+      let inflight = modelListInflightByStore.get(this);
+      if (!inflight) {
+        inflight = new Map<string, Promise<boolean>>();
+        modelListInflightByStore.set(this, inflight);
+      }
+      const generationAtStart = this.modelListGeneration;
+      const readFreshCache = (): string[] | null => {
+        const hit = cache.get(cacheKey);
+        if (!hit) return null;
+        if (Date.now() - hit.at >= MODEL_LIST_CACHE_TTL_MS) {
+          cache.delete(cacheKey);
+          return null;
+        }
+        return [...hit.models];
+      };
+
+      if (options?.force !== true) {
+        const cachedModels = readFreshCache();
+        if (cachedModels) {
+          if (generationAtStart !== this.modelListGeneration) return false;
+          this.modelOptions = cachedModels;
+          this.modelLoadStatus = 'success';
+          this.modelLoadError = '';
+          return true;
+        }
+        const existing = inflight.get(cacheKey);
+        if (existing) {
+          await existing.catch(() => false);
+          if (generationAtStart !== this.modelListGeneration) return false;
+          const settledModels = readFreshCache();
+          if (settledModels) {
+            this.modelOptions = settledModels;
+            this.modelLoadStatus = 'success';
+            this.modelLoadError = '';
+            return true;
+          }
+          if (this.modelLoadStatus === 'success' && this.modelOptions.length > 0) return true;
+        }
+      }
+
+      const pending = this.loadModelsForConfigUncached(apiConfig);
+      inflight.set(cacheKey, pending);
+      try {
+        const result = await pending;
+        if (
+          result &&
+          generationAtStart === this.modelListGeneration &&
+          this.modelLoadStatus === 'success'
+        ) {
+          cache.set(cacheKey, { at: Date.now(), models: [...this.modelOptions] });
+          if (cache.size > MODEL_LIST_CACHE_CAP) {
+            const oldest = cache.keys().next();
+            if (!oldest.done) cache.delete(oldest.value);
+          }
+        }
+        return result;
+      } finally {
+        if (inflight.get(cacheKey) === pending) inflight.delete(cacheKey);
+      }
+    },
+    async loadModelsForConfigUncached(
       apiConfig: Partial<Omit<AcuV2ApiConfig, 'customApiFormat'>> & { customApiFormat?: string },
     ): Promise<boolean> {
       const generation = this.modelListGeneration;

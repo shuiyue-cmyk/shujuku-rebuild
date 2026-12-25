@@ -57,14 +57,78 @@ function resolveWindow(explicit?: Record<string, unknown> | null): Record<string
   return null;
 }
 
-function readBuildStamp(): string {
+/**
+ * Build metadata readers. The dot-access expressions below are matched
+ * literally by the rollup `@rollup/plugin-replace` build step and inlined as
+ * string constants; computed-property access (`win['__ACU_BUILD_STAMP__']`)
+ * would silently miss the replacement and always fall back. The dynamic
+ * window read remains as a secondary source for dev/tests.
+ */
+export function readBuildStamp(): string {
+  try {
+    const stamp = (globalThis as unknown as Record<string, unknown>).__ACU_BUILD_STAMP__;
+    if (typeof stamp === 'string' && stamp.trim().length > 0) return stamp.trim();
+  } catch {
+    // fall through to window fallback
+  }
   const win = resolveWindow();
   const raw = win ? win['__ACU_BUILD_STAMP__'] : undefined;
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : 'dev';
 }
 
+export function readBuildVersion(): string {
+  try {
+    const version = (globalThis as unknown as Record<string, unknown>).__ACU_BUILD_VERSION__;
+    if (typeof version === 'string' && version.trim().length > 0) return version.trim();
+  } catch {
+    // fall through to window fallback
+  }
+  const win = resolveWindow();
+  const raw = win ? win['__ACU_BUILD_VERSION__'] : undefined;
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : 'unknown';
+}
+
+const TAURI_VERSION_CACHE_KEY = '__ACU_TAURI_VERSION__';
+
+/** Synchronous read of the host version cached by any successful `readTauriVersion`. */
+export function readCachedTauriVersion(win?: Record<string, unknown> | null): string {
+  try {
+    const target = resolveWindow(win);
+    const raw = target ? target[TAURI_VERSION_CACHE_KEY] : undefined;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : 'unavailable';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+function stashTauriVersion(target: Record<string, unknown>, version: string): void {
+  try {
+    target[TAURI_VERSION_CACHE_KEY] = version;
+  } catch {
+    // cache failure must not break the read path
+  }
+  try {
+    (globalThis as unknown as Record<string, unknown>)[TAURI_VERSION_CACHE_KEY] = version;
+  } catch {
+    // ignore
+  }
+}
+
+const HOST_TOAST_DEDUP_WINDOW_MS = 4_000;
+const hostToastDedupByDocument = new WeakMap<Document, Map<string, number>>();
+
+const HOST_TOAST_KIND_ACCENT: Readonly<Record<UiToastKind, string>> = {
+  info: '#539bf5',
+  success: '#3fb68b',
+  warning: '#d29922',
+  error: '#e5534b',
+};
+
 /**
  * Renders a lightweight DOM fallback toast styled with `ACU_HOST_SURFACE_CLASS`.
+ * Uses the shared theme tokens (`--acu-bg-1`/`--acu-text-1`/`--acu-accent`),
+ * a kind accent bar, safe-area-aware positioning, and short-window dedupe
+ * (identical kind+text within 4s collapses to the first toast).
  * Returns `false` if no DOM document is available or rendering fails.
  */
 export function showHostToast(payload: UiToastPayload, doc?: Document | null): boolean {
@@ -84,8 +148,8 @@ export function showHostToast(payload: UiToastPayload, doc?: Document | null): b
       container.setAttribute('aria-live', 'polite');
       container.style.cssText = [
         'position:fixed',
-        'top:16px',
-        'right:16px',
+        'top:calc(12px + env(safe-area-inset-top, 0px))',
+        'right:calc(12px + env(safe-area-inset-right, 0px))',
         'z-index:2147483640',
         'display:flex',
         'flex-direction:column',
@@ -95,6 +159,21 @@ export function showHostToast(payload: UiToastPayload, doc?: Document | null): b
       parent.appendChild(container);
     }
 
+    // Short-window dedupe: identical kind+text inside the window is shown once.
+    const dedupKey = `${payload.kind}\n${payload.text}`;
+    const now = Date.now();
+    let dedupSeen = hostToastDedupByDocument.get(targetDoc);
+    if (!dedupSeen) {
+      dedupSeen = new Map<string, number>();
+      hostToastDedupByDocument.set(targetDoc, dedupSeen);
+    }
+    const lastShownAt = dedupSeen.get(dedupKey);
+    if (lastShownAt !== undefined && now - lastShownAt < HOST_TOAST_DEDUP_WINDOW_MS) {
+      return true;
+    }
+    dedupSeen.set(dedupKey, now);
+
+    const accent = HOST_TOAST_KIND_ACCENT[payload.kind];
     const toast = targetDoc.createElement('div');
     toast.className = `acu-toast acu-toast--${payload.kind} ${ACU_HOST_SURFACE_CLASS}`;
     toast.setAttribute('role', payload.kind === 'error' ? 'alert' : 'status');
@@ -107,8 +186,10 @@ export function showHostToast(payload: UiToastPayload, doc?: Document | null): b
       'line-height:1.4',
       'max-width:360px',
       'box-shadow:0 4px 12px rgba(0,0,0,0.2)',
-      'background:rgba(30,30,36,0.94)',
-      'color:#f4f4f6',
+      'background:var(--acu-bg-1, rgba(30,30,36,0.94))',
+      'color:var(--acu-text-1, #f4f4f6)',
+      'border:1px solid var(--acu-accent, rgba(255,255,255,0.18))',
+      `border-left:3px solid ${accent}`,
       'display:flex',
       'align-items:center',
       'gap:8px',
@@ -355,7 +436,15 @@ export function getTauriReadyState(win?: Record<string, unknown> | null): TauriR
   const target = resolveWindow(win);
   if (!target) return { ready: false, promise: null };
   const tauri = isRecord(target['__TAURITAVERN__']) ? target['__TAURITAVERN__'] : null;
-  const candidate = (tauri ? tauri['ready'] : undefined) ?? target['__TAURITAVERN_MAIN_READY__'];
+  const first = tauri ? tauri['ready'] : undefined;
+  const firstIsPromise =
+    first !== null &&
+    typeof first === 'object' &&
+    'then' in first &&
+    typeof (first as { then?: unknown }).then === 'function';
+  // `ready: false` is a boolean placeholder, not absence: fall back to the
+  // main-ready flag with `||` semantics (never `??`, which would pin `false`).
+  const candidate = firstIsPromise ? first : (first || target['__TAURITAVERN_MAIN_READY__']);
   if (candidate !== null && typeof candidate === 'object' && 'then' in candidate) {
     const thenFn = (candidate as { then?: unknown }).then;
     if (typeof thenFn === 'function') {
@@ -397,12 +486,18 @@ export async function awaitTauriReady(
   if (ready) return true;
   if (!promise) return false;
 
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
   const outcome: 'resolved' | 'rejected' | 'timeout' = await Promise.race([
     promise.then(() => 'resolved' as const, () => 'rejected' as const),
     new Promise<'timeout'>(resolve => {
-      globalThis.setTimeout(() => resolve('timeout'), Math.max(0, timeoutMs));
+      timer = globalThis.setTimeout(() => resolve('timeout'), Math.max(0, timeoutMs));
     }),
-  ]);
+  ]).finally(() => {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+      timer = null;
+    }
+  });
   if (outcome === 'resolved') return true;
   if (outcome === 'rejected') return false;
   return getTauriReadyState(target).ready;
@@ -487,7 +582,10 @@ export async function readTauriVersion(
         if (response && response.ok !== false && typeof response.json === 'function') {
           const info: unknown = await response.json();
           const version = extractTauriVersionField(info);
-          if (version) return version;
+          if (version) {
+            stashTauriVersion(target, version);
+            return version;
+          }
         }
       } finally {
         if (timer !== null) {
@@ -508,7 +606,9 @@ export async function readTauriVersion(
 
   try {
     const info: unknown = await safeInvoke.call(invokeObj, 'get_client_version');
-    return extractTauriVersionField(info);
+    const version = extractTauriVersionField(info);
+    if (version) stashTauriVersion(target, version);
+    return version;
   } catch {
     return null;
   }
@@ -557,9 +657,42 @@ export function readPanelRuntimeSnapshot(
   return { profile, runtime, manager };
 }
 
+function escapeHostVersionHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Builds the modal upgrade warning body (three-part version labelling:
+ * host / extension / required baseline) with the concrete 2.4.0 risks.
+ */
+export function buildTauriVersionWarningHtml(
+  currentVersion: string,
+  requiredVersion: string = REQUIRED_TAURITAVERN_VERSION,
+  extensionVersion: string = readBuildVersion(),
+): string {
+  const current = escapeHostVersionHtml(String(currentVersion || '未知'));
+  const required = escapeHostVersionHtml(String(requiredVersion || ''));
+  const extension = escapeHostVersionHtml(String(extensionVersion || '未知'));
+  return [
+    '<h3>建议升级 TauriTavern</h3>',
+    `<p>宿主版本（TauriTavern）：<b>${current}</b>；扩展版本（UnbirthDB）：<b>${extension}</b>；本插件适配与验证的要求基线：<b>${required}</b>。</p>`,
+    '<p>检测到宿主版本低于要求基线。TauriTavern 2.4.0 修复了两个会影响你的问题：一是扩展的确认框不弹出、被直接当作「确定」执行；二是 Android 上的证书安全漏洞（RUSTSEC-2026-0381，可能让连接 API 时的加密被冒充）。更早的版本还可能出现楼层识别偏差、填表或追平异常。</p>',
+    `<p>请把宿主升级到 <b>${required}</b> 或更高版本后重新加载页面（扩展不用动）。可在 TauriTavern 内检查更新，或从官方 Releases 下载：<br>github.com/Darkatse/TauriTavern/releases</p>`,
+  ].join('');
+}
+
 /**
  * On TauriTavern runtimes, reads the client version once per window lifecycle
  * and displays an upgrade notice if strictly lower than `requiredVersion` (`2.4.0`).
+ * Prefers the modal `callGenericPopup` (baseline semantics) and only falls
+ * back to a toast when the popup API is unavailable. The window is marked
+ * notified only after a successful read (compliant or actually reminded);
+ * a transient read failure leaves it unmarked so a later call can retry.
  * Fail-open, non-blocking, silent on non-TT runtimes or compliant versions.
  */
 export async function notifyTauriVersionIfOutdated(
@@ -572,37 +705,55 @@ export async function notifyTauriVersionIfOutdated(
   if (!options?.force && notifiedTauriWindows.has(target)) {
     return false;
   }
-  notifiedTauriWindows.add(target);
 
   try {
     const version = await readTauriVersion(target, options?.fetchFn);
     const required = options?.requiredVersion ?? REQUIRED_TAURITAVERN_VERSION;
+    if (version === null) {
+      // Transient read failure: do not burn the once-per-window reminder.
+      return false;
+    }
     if (!isTauriVersionOutdated(version, required)) {
+      notifiedTauriWindows.add(target);
       return false;
     }
 
-    const text = `检测到当前 TauriTavern 版本 (${version}) 低于推荐最低版本 (${required})，部分功能可能受限，建议尽快升级。`;
-    options?.logger?.warn(`[TauriTavern版本检查] ${text}`);
+    const plainText = `检测到当前 TauriTavern 版本 (${version}) 低于要求基线 (${required})。2.4.0 修复了扩展确认框不弹出被当作「确定」执行、以及 Android 证书漏洞 (RUSTSEC-2026-0381) 等问题，请尽快升级宿主 (github.com/Darkatse/TauriTavern/releases)，扩展不用动。`;
+    options?.logger?.warn(`[TauriTavern版本检查] ${plainText}`);
 
-    const payload: UiToastPayload = {
-      kind: 'warning',
-      text,
-      durationMs: 8_000,
-    };
-    if (options?.surfaceRegistry) {
-      options.surfaceRegistry.showToast(payload, options.doc);
-    } else if (!showHostToast(payload, options?.doc)) {
-      const st = isRecord(target['SillyTavern']) ? target['SillyTavern'] : null;
-      const getContext = st && typeof st['getContext'] === 'function' ? st['getContext'] : null;
-      const ctx = getContext ? (getContext as () => unknown).call(st) : null;
-      const popup = isRecord(ctx) && typeof ctx['callGenericPopup'] === 'function'
-        ? (ctx['callGenericPopup'] as (content: string, type?: number) => unknown)
-        : null;
-      if (popup) {
-        void popup.call(ctx, text, 1);
+    // Modal first (baseline): an 8s toast is too easy to miss for a
+    // confirmation-bypass security issue.
+    const st = isRecord(target['SillyTavern']) ? target['SillyTavern'] : null;
+    const getContext = st && typeof st['getContext'] === 'function' ? st['getContext'] : null;
+    let ctx: unknown = null;
+    try {
+      ctx = getContext ? (getContext as () => unknown).call(st) : null;
+    } catch {
+      ctx = null;
+    }
+    const popup = isRecord(ctx) && typeof ctx['callGenericPopup'] === 'function'
+      ? (ctx['callGenericPopup'] as (content: string, type?: number, input?: string) => unknown)
+      : null;
+    if (popup && isRecord(ctx)) {
+      const popupTypeRaw = isRecord(ctx['POPUP_TYPE']) ? ctx['POPUP_TYPE']['TEXT'] : undefined;
+      const popupType = typeof popupTypeRaw === 'number' ? popupTypeRaw : 1;
+      try {
+        void popup.call(ctx, buildTauriVersionWarningHtml(version, required), popupType, '');
+        notifiedTauriWindows.add(target);
+        return true;
+      } catch {
+        // fall through to toast
       }
     }
-    return true;
+
+    const shown = options?.surfaceRegistry
+      ? options.surfaceRegistry.showToast({ kind: 'warning', text: plainText, durationMs: 15_000 }, options.doc)
+      : showHostToast({ kind: 'warning', text: plainText, durationMs: 15_000 }, options?.doc);
+    if (shown) {
+      notifiedTauriWindows.add(target);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

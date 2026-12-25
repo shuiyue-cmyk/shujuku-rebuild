@@ -129,26 +129,48 @@ function stableNumericId(rawId: string, fallbackIndex: number): number {
   return fallbackIndex + 100_000;
 }
 
+/** One-line reply preview: response body first, then native tool-call names. */
+export function apiCallLogPreviewText_ACU(entry: ApiCallLogEntry_ACU): string {
+  if (entry.responseText) {
+    const singleLine = entry.responseText.replace(/\s+/g, ' ').trim();
+    if (singleLine) return singleLine.length > 120 ? `${singleLine.slice(0, 120)}…` : singleLine;
+  }
+  if (entry.responseToolCalls?.length) {
+    return `工具调用：${entry.responseToolCalls.map(c => c.name).join(', ')}`;
+  }
+  return '';
+}
+
 function mapVnextCallLog(entry: AiCallLogEntry, index: number): ApiCallLogEntry_ACU {
   const finishedAt = entry.durationMs !== undefined ? entry.timestamp + entry.durationMs : undefined;
+  // Domain summary logs may carry richer fields (channel/responseText/toolCalls);
+  // read them defensively so the fallback never invents a wrong channel or body.
+  const extra = entry as AiCallLogEntry & Record<string, unknown>;
+  const channel: ApiCallChannel_ACU =
+    extra.channel === 'direct' || extra.channel === 'tavern' ? extra.channel : 'tavern';
+  const responseText = typeof extra.responseText === 'string' ? extra.responseText : undefined;
+  const reasoningText = typeof extra.reasoningText === 'string' ? extra.reasoningText : undefined;
+  const responseToolCalls = Array.isArray(extra.responseToolCalls) ? extra.responseToolCalls : undefined;
   return sanitizeApiCallLogEntry({
     id: stableNumericId(entry.id, index),
     startedAt: entry.timestamp,
     ...(finishedAt !== undefined ? { finishedAt } : {}),
     ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
     status: entry.status,
-    channel: 'direct',
+    channel,
     kind: 'chat',
     source: entry.namespace || 'default',
     ...(entry.presetName ? { presetName: entry.presetName } : {}),
     model: entry.model || '',
     format: entry.protocol,
-    stream: false,
+    stream: extra.stream === true,
     method: 'POST',
     url: maskSensitiveLogText(entry.endpointHost || ''),
     requestHeaders: [],
     requestBodyText: `${entry.requestMessageCount} message(s)`,
-    ...(entry.responseChars !== undefined ? { responseText: `[${entry.responseChars} chars]` } : {}),
+    ...(responseText !== undefined ? { responseText } : {}),
+    ...(reasoningText !== undefined ? { reasoningText } : {}),
+    ...(responseToolCalls !== undefined ? { responseToolCalls: responseToolCalls as ApiCallToolCall_ACU[] } : {}),
     ...(entry.errorMessage ? { error: maskSensitiveLogText(entry.errorMessage) } : {}),
     ...(entry.usage
       ? {
@@ -271,6 +293,9 @@ export function useApiCallLogViewer() {
     const needle = debouncedKeyword.value.trim().toLowerCase();
     if (!needle) return true;
     const messageText = (entry.requestMessages || []).map(msg => msg.content).join(' ');
+    const toolCallText = (entry.responseToolCalls || [])
+      .map(call => `${call.name} ${call.arguments}`)
+      .join(' ');
     const haystacks = [
       entry.source,
       entry.presetName || '',
@@ -279,6 +304,8 @@ export function useApiCallLogViewer() {
       entry.format || '',
       entry.error || '',
       entry.responseText || '',
+      entry.reasoningText || '',
+      toolCallText,
       entry.responseRawText || '',
       entry.requestBodyText || '',
       messageText,

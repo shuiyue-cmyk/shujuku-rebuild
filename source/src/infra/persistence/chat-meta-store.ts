@@ -8,7 +8,11 @@
 import { NOOP_LOGGER, SYSTEM_CLOCK } from '../../core/contracts';
 import type { ChatMessageRecord, Clock, Logger } from '../../core/contracts';
 import { deepCloneValue, isPlainObject } from './codec';
-import { UDB_V3_CHAT_META_FIELD, UDB_V3_FORMAT_VERSION } from './types';
+import {
+  UDB_V3_CHAT_META_FIELD,
+  UDB_V3_FORMAT_VERSION,
+  UDB_V3_LEGACY_TOMBSTONE_FIELD,
+} from './types';
 import type { UdbV3ChatMeta, UdbV3ChatSheetGuide, UdbV3SheetGuideEntry } from './types';
 
 export interface UdbChatMetaStoreOptions {
@@ -34,6 +38,21 @@ function isValidChatSheetGuide(value: unknown): value is UdbV3ChatSheetGuide {
   return value.sheets.every(entry => isValidSheetGuideEntry(entry));
 }
 
+const DANGEROUS_META_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isDangerousMetaKey(key: string): boolean {
+  return DANGEROUS_META_KEYS.has(key);
+}
+
+function filterDangerousKeyRecord<T>(record: Readonly<Record<string, T>>): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const key of Object.keys(record)) {
+    if (isDangerousMetaKey(key)) continue;
+    out[key] = record[key] as T;
+  }
+  return out;
+}
+
 function normalizeTagList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -42,6 +61,21 @@ function normalizeTagList(raw: unknown): string[] {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
     if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/** Like {@link normalizeTagList} but keeps the default slot `''`. */
+function normalizeSlotList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (seen.has(trimmed)) continue;
     seen.add(trimmed);
     result.push(trimmed);
   }
@@ -94,6 +128,7 @@ export class UdbChatMetaStore {
     const scopedConfigs: Record<string, Record<string, unknown>> = {};
     if (isPlainObject(raw.scopedConfigs)) {
       for (const key of Object.keys(raw.scopedConfigs)) {
+        if (isDangerousMetaKey(key)) continue;
         const entry = raw.scopedConfigs[key];
         if (isPlainObject(entry)) {
           scopedConfigs[key] = deepCloneValue(entry);
@@ -104,6 +139,7 @@ export class UdbChatMetaStore {
     const sheetGuides: Record<string, UdbV3ChatSheetGuide> = {};
     if (isPlainObject(raw.sheetGuides)) {
       for (const key of Object.keys(raw.sheetGuides)) {
+        if (isDangerousMetaKey(key)) continue;
         const entry = raw.sheetGuides[key];
         if (isValidChatSheetGuide(entry)) {
           sheetGuides[key] = deepCloneValue(entry);
@@ -118,6 +154,7 @@ export class UdbChatMetaStore {
       scopedConfigs: Record<string, Record<string, unknown>>;
       sheetGuides: Record<string, UdbV3ChatSheetGuide>;
       migratedFromLegacyAt?: number;
+      legacySuppressedSlots?: string[];
     } = {
       v: UDB_V3_FORMAT_VERSION,
       updatedAt: raw.updatedAt,
@@ -131,6 +168,18 @@ export class UdbChatMetaStore {
       Number.isFinite(raw.migratedFromLegacyAt)
     ) {
       meta.migratedFromLegacyAt = raw.migratedFromLegacyAt;
+    }
+
+    // Tombstones live in the meta field and, for purge-survival, also in the
+    // dedicated `chat[0]` field; accept either (plus legacy aliases on read).
+    const suppressed = new Set<string>([
+      ...normalizeSlotList(raw.legacySuppressedSlots),
+      ...normalizeSlotList(raw.clearedSlots),
+      ...normalizeSlotList(raw.legacySuppressedIsolationKeys),
+      ...this.readSeparateTombstoneList(chat),
+    ]);
+    if (suppressed.size > 0) {
+      meta.legacySuppressedSlots = Array.from(suppressed).sort();
     }
 
     return meta;
@@ -152,12 +201,13 @@ export class UdbChatMetaStore {
       scopedConfigs: Record<string, Record<string, unknown>>;
       sheetGuides: Record<string, UdbV3ChatSheetGuide>;
       migratedFromLegacyAt?: number;
+      legacySuppressedSlots?: string[];
     } = {
       v: UDB_V3_FORMAT_VERSION,
       updatedAt: meta.updatedAt,
       isolationTags: normalizeTagList(meta.isolationTags),
-      scopedConfigs: deepCloneValue(meta.scopedConfigs),
-      sheetGuides: deepCloneValue(meta.sheetGuides),
+      scopedConfigs: deepCloneValue(filterDangerousKeyRecord(meta.scopedConfigs)),
+      sheetGuides: deepCloneValue(filterDangerousKeyRecord(meta.sheetGuides)),
     };
 
     if (
@@ -165,6 +215,15 @@ export class UdbChatMetaStore {
       Number.isFinite(meta.migratedFromLegacyAt)
     ) {
       cloned.migratedFromLegacyAt = meta.migratedFromLegacyAt;
+    }
+
+    // Preserve existing tombstones unless the caller explicitly supplied a
+    // replacement list, so generic meta rewrites never resurrect legacy data.
+    const nextSuppressed = meta.legacySuppressedSlots !== undefined
+      ? normalizeSlotList(meta.legacySuppressedSlots)
+      : normalizeSlotList(this.readChatMeta(chat)?.legacySuppressedSlots ?? this.readSeparateTombstoneList(chat));
+    if (nextSuppressed.length > 0) {
+      cloned.legacySuppressedSlots = nextSuppressed;
     }
 
     anchor[UDB_V3_CHAT_META_FIELD] = cloned;
@@ -273,6 +332,83 @@ export class UdbChatMetaStore {
     const meta = this.readChatMeta(chat);
     if (!meta) return [];
     return meta.isolationTags.slice();
+  }
+
+  private readSeparateTombstoneList(chat: readonly ChatMessageRecord[]): string[] {
+    if (!Array.isArray(chat) || chat.length === 0) return [];
+    const anchor = chat[0];
+    if (!anchor || typeof anchor !== 'object') return [];
+    return normalizeSlotList(anchor[UDB_V3_LEGACY_TOMBSTONE_FIELD]);
+  }
+
+  private writeSeparateTombstoneList(chat: ChatMessageRecord[], slots: readonly string[]): void {
+    if (!Array.isArray(chat) || chat.length === 0) return;
+    const anchor = chat[0];
+    if (!anchor || typeof anchor !== 'object') return;
+    const normalized = normalizeSlotList(slots);
+    if (normalized.length === 0) {
+      delete anchor[UDB_V3_LEGACY_TOMBSTONE_FIELD];
+    } else {
+      anchor[UDB_V3_LEGACY_TOMBSTONE_FIELD] = normalized;
+    }
+  }
+
+  /** Union of tombstoned isolation slots from both storage locations. */
+  readLegacyTombstones(chat: readonly ChatMessageRecord[]): string[] {
+    const fromMeta = normalizeSlotList(this.readChatMeta(chat)?.legacySuppressedSlots);
+    const merged = new Set<string>([...fromMeta, ...this.readSeparateTombstoneList(chat)]);
+    return Array.from(merged).sort();
+  }
+
+  isLegacySuppressed(chat: readonly ChatMessageRecord[], isolationKey?: string | null): boolean {
+    const key = this.normalizeIsolationKey(isolationKey);
+    return this.readLegacyTombstones(chat).includes(key);
+  }
+
+  /**
+   * Records a cleared-slot tombstone in both `udb_v3_meta` and the dedicated
+   * `chat[0]` field (survives meta deletion). Loaders must not fall back to
+   * legacy data for suppressed slots until a new v3 frame is written.
+   */
+  suppressLegacySlot(chat: ChatMessageRecord[], isolationKey: string | null | undefined): boolean {
+    if (!Array.isArray(chat) || chat.length === 0 || !chat[0]) {
+      return false;
+    }
+    const key = this.normalizeIsolationKey(isolationKey);
+    const current = this.readOrCreateMeta(chat);
+    const merged = new Set<string>([
+      ...normalizeSlotList(current.legacySuppressedSlots),
+      ...this.readSeparateTombstoneList(chat),
+      key,
+    ]);
+    const next: UdbV3ChatMeta = {
+      ...current,
+      updatedAt: this.clock.now(),
+      legacySuppressedSlots: Array.from(merged).sort(),
+    };
+    const wroteMeta = this.writeChatMeta(chat, next);
+    this.writeSeparateTombstoneList(chat, Array.from(merged).sort());
+    return wroteMeta;
+  }
+
+  /** Removes a slot tombstone (a fresh v3 write supersedes the suppression). */
+  unsuppressLegacySlot(chat: ChatMessageRecord[], isolationKey: string | null | undefined): boolean {
+    if (!Array.isArray(chat) || chat.length === 0 || !chat[0]) {
+      return false;
+    }
+    const key = this.normalizeIsolationKey(isolationKey);
+    const remaining = this.readLegacyTombstones(chat).filter(slot => slot !== key);
+    this.writeSeparateTombstoneList(chat, remaining);
+    const current = this.readChatMeta(chat);
+    if (current) {
+      const next: UdbV3ChatMeta = {
+        ...current,
+        updatedAt: this.clock.now(),
+        legacySuppressedSlots: remaining,
+      };
+      return this.writeChatMeta(chat, next);
+    }
+    return true;
   }
 
   markMigratedFromLegacy(chat: ChatMessageRecord[], timestamp?: number): boolean {

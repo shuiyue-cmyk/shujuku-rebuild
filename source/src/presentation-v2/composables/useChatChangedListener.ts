@@ -64,11 +64,30 @@ export function useChatChangedListener(): void {
       rebuildTimer = null;
       try {
         usePlotPresetStore().refreshFromSettings();
-        useApiPresetStore().refreshFromSettings();
       } catch (e) {
         logger.warn('[ACU-V2] CHAT_CHANGED refresh stores failed', e);
       }
-      chatChangedTick.value += 1;
+      const finishRefresh = (): void => {
+        try {
+          useApiPresetStore().refreshFromSettings();
+        } catch (e) {
+          logger.warn('[ACU-V2] CHAT_CHANGED refresh api preset store failed', e);
+        }
+        chatChangedTick.value += 1;
+      };
+      try {
+        // Project the new chat's bound preset (or star default) into the runtime
+        // settings so fill/plot/optimization execute what the API page displays.
+        void useApiPresetStore()
+          .projectBoundPresetForCurrentChat()
+          .catch(e => {
+            logger.warn('[ACU-V2] CHAT_CHANGED project bound api preset failed', e);
+          })
+          .finally(finishRefresh);
+      } catch (e) {
+        logger.warn('[ACU-V2] CHAT_CHANGED project bound api preset failed', e);
+        finishRefresh();
+      }
     }, 0);
   }
 

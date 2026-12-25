@@ -95,20 +95,20 @@ describe('opencode-go-usage', () => {
       });
     });
 
-    it('returns null cleanly on 403 or invalid payload', async () => {
+    it('throws descriptive errors on 403 or invalid payload', async () => {
       const fetch403 = vi.fn(async () => new Response('Forbidden', { status: 403 }));
-      expect(
-        await fetchOpencodeGoUsage('https://opencode.ai/zen/go/v1', 'key', { fetchFn: fetch403 }),
-      ).toBeNull();
+      await expect(
+        fetchOpencodeGoUsage('https://opencode.ai/zen/go/v1', 'key', { fetchFn: fetch403 }),
+      ).rejects.toThrow('没有订阅 OpenCode Go');
 
       const fetchMalformed = vi.fn(
         async () => new Response(JSON.stringify({ usage: {} }), { status: 200 }),
       );
-      expect(
-        await fetchOpencodeGoUsage('https://opencode.ai/zen/go/v1', 'key', {
+      await expect(
+        fetchOpencodeGoUsage('https://opencode.ai/zen/go/v1', 'key', {
           fetchFn: fetchMalformed,
         }),
-      ).toBeNull();
+      ).rejects.toThrow('返回格式无法识别');
     });
   });
 });

@@ -227,6 +227,12 @@ export interface CoalescedSchedulerOptions {
   readonly maxWaitMs?: number;
   readonly timer?: TimerAdapter;
   readonly clock?: Clock;
+  /**
+   * Receives task failures from the timer-driven path, where no caller awaits
+   * the execution promise. Without it, timer-path failures are swallowed
+   * instead of surfacing as unhandled rejections.
+   */
+  readonly onError?: (error: unknown) => void;
 }
 
 /**
@@ -239,6 +245,7 @@ export class CoalescedScheduler {
   private readonly maxWaitMs: number | undefined;
   private readonly timer: TimerAdapter;
   private readonly clock: Clock;
+  private readonly onError: ((error: unknown) => void) | undefined;
   private readonly task: () => void | Promise<void>;
 
   private timerHandle: unknown = null;
@@ -253,6 +260,7 @@ export class CoalescedScheduler {
     this.maxWaitMs = options.maxWaitMs !== undefined ? Math.max(0, options.maxWaitMs) : undefined;
     this.timer = options.timer ?? DEFAULT_TIMER;
     this.clock = options.clock ?? SYSTEM_CLOCK;
+    this.onError = options.onError;
   }
 
   get isPending(): boolean {
@@ -279,7 +287,9 @@ export class CoalescedScheduler {
     this.timerHandle = this.timer.setTimeout(() => {
       this.hasTimer = false;
       this.timerHandle = null;
-      void this.executePending();
+      this.executePending().catch((error: unknown) => {
+        this.onError?.(error);
+      });
     }, waitMs);
   }
 

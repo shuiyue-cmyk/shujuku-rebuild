@@ -253,6 +253,247 @@ function unwrapLegacyTemplateStr(raw: unknown): string | null {
   return current;
 }
 
+/** cyrb53-style double hash -> deterministic hex suffix for non-ASCII names. */
+function stablePresetHashHex(text: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function sanitizePresetSlug(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function presetFieldText(preset: Readonly<Record<string, unknown>>, field: string): string {
+  const value = preset[field];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+interface PresetIdAssignment {
+  readonly byName: Map<string, string>;
+  readonly byPreviousId: Map<string, string>;
+  readonly changedCount: number;
+}
+
+/**
+ * Assigns deterministic, collision-free ids to legacy API presets. Legacy
+ * presets carry only a display `name` (often non-ASCII), which used to slug
+ * to `preset_default` for every Chinese name and overwrite each other.
+ * ASCII names keep a readable slug; non-ASCII/empty slugs get a stable hash
+ * of name+endpoint+model; remaining collisions get deterministic `_2`… suffixes.
+ */
+function assignLegacyPresetIds(settings: Record<string, unknown>): PresetIdAssignment {
+  const byName = new Map<string, string>();
+  const byPreviousId = new Map<string, string>();
+  const byIdentity = new Map<string, string>();
+  const usedIds = new Set<string>();
+  let changedCount = 0;
+
+  const collections: unknown[] = [
+    settings['apiPresets'],
+    settings['apiConfigPresets'],
+    settings['api_presets'],
+    isRecord(settings['sections']) ? settings['sections']['apiPresets'] : undefined,
+  ];
+
+  collections.forEach((collection, collectionIndex) => {
+    if (!Array.isArray(collection)) return;
+    collection.forEach((item: unknown, index: number) => {
+      if (!isRecord(item)) return;
+      const name = presetFieldText(item, 'name') || presetFieldText(item, 'label') || presetFieldText(item, 'title');
+      const nested = isRecord(item['apiConfig']) ? item['apiConfig'] : null;
+      const endpoint = presetFieldText(item, 'endpoint') || (nested ? presetFieldText(nested, 'endpoint') : '');
+      const model = presetFieldText(item, 'model') || (nested ? presetFieldText(nested, 'model') : '');
+      const previousId = presetFieldText(item, 'id') || presetFieldText(item, 'presetId');
+      const identityKey = `${name}|${endpoint}|${model}`;
+
+      let assignedId: string;
+      const mirroredId = collectionIndex > 0 ? byIdentity.get(identityKey) : undefined;
+      if (mirroredId && !previousId) {
+        // Sections mirror collections carry copies of the same presets:
+        // reuse the id assigned in the primary collection for consistency.
+        assignedId = mirroredId;
+      } else if (previousId && !usedIds.has(previousId)) {
+        assignedId = previousId;
+      } else {
+        const slug = sanitizePresetSlug(name);
+        const base = slug
+          ? `preset_${slug}`
+          : `preset_${stablePresetHashHex(`${name}|${endpoint}|${model}|${index}`)}`;
+        assignedId = base;
+        let suffix = 2;
+        while (usedIds.has(assignedId)) {
+          assignedId = `${base}_${suffix}`;
+          suffix += 1;
+        }
+      }
+      usedIds.add(assignedId);
+      if (item['id'] !== assignedId) {
+        item['id'] = assignedId;
+        changedCount += 1;
+      }
+      if (name && !byName.has(name)) {
+        byName.set(name, assignedId);
+      }
+      if (previousId && !byPreviousId.has(previousId)) {
+        byPreviousId.set(previousId, assignedId);
+      }
+      if (!byIdentity.has(identityKey)) {
+        byIdentity.set(identityKey, assignedId);
+      }
+    });
+  });
+
+  return { byName, byPreviousId, changedCount };
+}
+
+/**
+ * Legacy global `streamingEnabled` / `reasoningEffort` fallbacks: presets
+ * that never set them inherit the old profile-level values (baseline
+ * `api-call.ts` semantics) instead of hard defaults.
+ */
+function applyLegacyGlobalPresetFallbacks(settings: Record<string, unknown>): void {
+  const hasStreaming = hasOwn(settings, 'streamingEnabled');
+  const hasReasoning = hasOwn(settings, 'reasoningEffort');
+  if (!hasStreaming && !hasReasoning) return;
+  const collections: unknown[] = [
+    settings['apiPresets'],
+    settings['apiConfigPresets'],
+    settings['api_presets'],
+  ];
+  for (const collection of collections) {
+    if (!Array.isArray(collection)) continue;
+    for (const item of collection) {
+      if (!isRecord(item)) continue;
+      const nested = isRecord(item['apiConfig']) ? item['apiConfig'] : null;
+      const hasStreamField = hasOwn(item, 'stream') || hasOwn(item, 'streaming') || hasOwn(item, 'streamingEnabled')
+        || (nested !== null && (hasOwn(nested, 'stream') || hasOwn(nested, 'streaming') || hasOwn(nested, 'streamingEnabled')));
+      if (hasStreaming && !hasStreamField) {
+        item['streamingEnabled'] = deepCloneValue(settings['streamingEnabled']);
+      }
+      const hasReasoningField = hasOwn(item, 'reasoningEffort') || hasOwn(item, 'reasoning_effort')
+        || (nested !== null && (hasOwn(nested, 'reasoningEffort') || hasOwn(nested, 'reasoning_effort')));
+      if (hasReasoning && !hasReasoningField) {
+        item['reasoningEffort'] = deepCloneValue(settings['reasoningEffort']);
+      }
+    }
+  }
+}
+
+function remapPresetReference(value: unknown, assignment: PresetIdAssignment): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  return assignment.byPreviousId.get(trimmed) ?? assignment.byName.get(trimmed) ?? value;
+}
+
+/** Rewrites legacy preset name/id references to the newly assigned ids. */
+function remapLegacyPresetReferences(settings: Record<string, unknown>, assignment: PresetIdAssignment): void {
+  // `defaultApiPresetName` is intentionally NOT remapped: it is a
+  // name-semantic legacy field preserved verbatim in sections downstream.
+  for (const field of ['activeApiPresetId', 'selectedApiPresetId', 'currentApiPresetId'] as const) {
+    if (hasOwn(settings, field)) {
+      settings[field] = remapPresetReference(settings[field], assignment);
+    }
+  }
+  for (const field of ['featurePresetIds', 'featureApiPresetIds', 'rolePresetIds'] as const) {
+    const roles = settings[field];
+    if (!isRecord(roles)) continue;
+    for (const role of Object.keys(roles)) {
+      roles[role] = remapPresetReference(roles[role], assignment);
+    }
+  }
+  // Legacy name-based bindings (downstream resolves id-or-name).
+  if (hasOwn(settings, 'tableApiPreset')) {
+    settings['tableApiPreset'] = remapPresetReference(settings['tableApiPreset'], assignment);
+  }
+  if (hasOwn(settings, 'plotApiPreset')) {
+    settings['plotApiPreset'] = remapPresetReference(settings['plotApiPreset'], assignment);
+  }
+  const contentOpt = settings['contentOptimizationSettings'];
+  if (isRecord(contentOpt) && hasOwn(contentOpt, 'apiPreset')) {
+    contentOpt['apiPreset'] = remapPresetReference(contentOpt['apiPreset'], assignment);
+  }
+  const support = settings['supportAssistantSettings'];
+  if (isRecord(support)) {
+    if (hasOwn(support, 'apiPresetName')) {
+      support['apiPresetName'] = remapPresetReference(support['apiPresetName'], assignment);
+    }
+    if (hasOwn(support, 'apiPreset')) {
+      support['apiPreset'] = remapPresetReference(support['apiPreset'], assignment);
+    }
+  }
+  const plot = settings['plotSettings'];
+  if (isRecord(plot)) {
+    const agentControl = plot['agentWorldbookControl'];
+    if (isRecord(agentControl)) {
+      if (hasOwn(agentControl, 'agentApiPreset')) {
+        agentControl['agentApiPreset'] = remapPresetReference(agentControl['agentApiPreset'], assignment);
+      }
+      if (hasOwn(agentControl, 'agentSkillApiPreset')) {
+        agentControl['agentSkillApiPreset'] = remapPresetReference(agentControl['agentSkillApiPreset'], assignment);
+      }
+    }
+  }
+}
+
+/**
+ * Migrates legacy `d681465c` Agent state (`plotSettings.agentWorldbookControl*`,
+ * prompt templates, top-level favorite worldbooks) into the vnext `sections`
+ * keys current readers consult. Legacy keys are preserved untouched.
+ */
+function migrateLegacyAgentSections(settings: Record<string, unknown>): void {
+  const plot = isRecord(settings['plotSettings']) ? settings['plotSettings'] : null;
+  const hasAgentLegacy = plot !== null && (
+    hasOwn(plot, 'agentWorldbookControl') ||
+    hasOwn(plot, 'agentWorldbookControlSnapshot') ||
+    hasOwn(plot, 'agentPromptTemplates') ||
+    hasOwn(plot, 'agentPromptTemplateDefaults')
+  );
+  const favoritesSource = hasOwn(settings, 'agentFavoriteWorldbooks')
+    ? settings['agentFavoriteWorldbooks']
+    : hasOwn(settings, 'favoriteWorldbooks')
+      ? settings['favoriteWorldbooks']
+      : plot !== null && hasOwn(plot, 'agentFavoriteWorldbooks')
+        ? plot['agentFavoriteWorldbooks']
+        : undefined;
+  if (!hasAgentLegacy && favoritesSource === undefined) {
+    return;
+  }
+
+  const sections: Record<string, unknown> = isRecord(settings['sections'])
+    ? settings['sections']
+    : {};
+  settings['sections'] = sections;
+
+  const copyIfAbsent = (sectionKey: string, source: unknown): void => {
+    if (source === undefined) return;
+    if (hasOwn(sections, sectionKey) && sections[sectionKey] !== undefined) return;
+    sections[sectionKey] = deepCloneValue(source);
+  };
+
+  if (plot !== null) {
+    copyIfAbsent('agentWorldbookControl', plot['agentWorldbookControl']);
+    copyIfAbsent('agentWorldbookControlSnapshot', plot['agentWorldbookControlSnapshot']);
+    copyIfAbsent(
+      'agentPromptTemplateDefaults',
+      hasOwn(plot, 'agentPromptTemplates') ? plot['agentPromptTemplates'] : plot['agentPromptTemplateDefaults'],
+    );
+  }
+  copyIfAbsent('favoriteWorldbooks', favoritesSource);
+}
+
 function normalizeLegacyTemplatePresetsContainer(
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -511,6 +752,19 @@ export class LegacySettingsMigrator {
           template = parsedLegacyTpl.value;
           usedSingleStoreFallback = true;
         }
+      }
+
+      // Deterministic collision-free preset ids + legacy Agent state migration.
+      if (settings !== null) {
+        applyLegacyGlobalPresetFallbacks(settings);
+        const assignment = assignLegacyPresetIds(settings);
+        if (assignment.changedCount > 0) {
+          remapLegacyPresetReferences(settings, assignment);
+          warnings.push(
+            `Assigned deterministic unique ids to ${assignment.changedCount} legacy API preset(s) in slot "${isolationKey || 'default'}" (non-ASCII names would otherwise collide).`,
+          );
+        }
+        migrateLegacyAgentSections(settings);
       }
 
       // Only emit profile entries that have data or were explicitly listed in globalMeta

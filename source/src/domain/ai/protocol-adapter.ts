@@ -9,6 +9,9 @@
 import { parse as parseYaml } from 'yaml';
 import type {
   AiChatMessage,
+  AiToolCall,
+  AiToolChoice,
+  AiToolDefinition,
   AiUsageMetadata,
   ApiPresetConfig,
   ApiProtocolFormat,
@@ -36,16 +39,6 @@ const GEMINI_SAFETY_CATEGORIES = [
   'HARM_CATEGORY_DANGEROUS_CONTENT',
   'HARM_CATEGORY_CIVIC_INTEGRITY',
 ] as const;
-
-const THINKING_BUDGET_BY_EFFORT: Readonly<Record<string, number>> = {
-  minimal: 1024,
-  low: 2048,
-  medium: 4096,
-  high: 8192,
-  xhigh: 16384,
-  max: 24576,
-  ultra: 32768,
-};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -123,7 +116,7 @@ export function sanitizeProviderErrorText(
       (_m, lead: string, prefix: string, val: string) => `${lead}${prefix}${maskScheme(val)}`,
     )
     .replace(/\b(bearer)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
-    .replace(/\b(basic)[^\S\r\n]+[a-z0-9._~+/=-]{12,}/gi, '$1 ***')
+    .replace(/\b(basic)[^\S\r\n]+[^\s"',;}\r\n\\]+/gi, '$1 ***')
     .replace(
       /("(?:[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie|set-cookie)|key|auth|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi,
       (_m, prefix: string, val: string, quote: string) =>
@@ -225,11 +218,332 @@ export function detectEmbeddedProviderError(payload: unknown, defaultStatus = 50
     detail = payload.message.trim();
   }
 
-  return new ProviderResponseError(`API request failed: ${detail}`, {
+  return new ProviderResponseError(`API请求失败: ${detail}`, {
     status: defaultStatus,
     retryable: false,
     providerMessage: detail,
   });
+}
+
+// ─── Safe HTTP Endpoint (SSRF guard, mirrored from the ui-bridge facade) ────
+
+function isDisallowedIpv4Address(host: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  if (a === 10) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 0) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function normalizeMappedIpv6Host(host: string): string {
+  const lower = host.toLowerCase();
+  if (!lower.startsWith('::ffff:')) return lower;
+  const suffix = lower.slice('::ffff:'.length);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(suffix)) {
+    return suffix;
+  }
+  if (/^[0-9a-f:]+$/i.test(suffix) && suffix.includes(':')) {
+    const groups = suffix.split(':').filter(Boolean);
+    if (groups.length === 2 && groups[0] && groups[1]) {
+      const hi = Number.parseInt(groups[0], 16);
+      const lo = Number.parseInt(groups[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+    }
+  }
+  return suffix;
+}
+
+/**
+ * Throws when `endpoint` is empty, uses an unsafe scheme, contains backslashes,
+ * uses protocol-relative syntax, uses non-loopback `http://`, or targets
+ * private/link-local/multicast IPv4 addresses. Same-origin relative paths
+ * (`/path`, `./path`) are allowed so TT tavern-proxy paths stay clean.
+ */
+export function assertSafeHttpEndpoint(endpoint: string): void {
+  const raw = String(endpoint ?? '').trim();
+  if (!raw) {
+    throw new Error('Endpoint URL is empty.');
+  }
+  if (raw.includes('\\')) {
+    throw new Error('Endpoint URL must not contain backslashes.');
+  }
+  if (raw.startsWith('//') || raw.startsWith('/\\')) {
+    throw new Error('Protocol-relative URLs are not allowed.');
+  }
+  if (!/^https?:/i.test(raw)) {
+    const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (schemeMatch) {
+      throw new Error(`Unsupported endpoint protocol "${schemeMatch[1]}". Only http: and https: are allowed.`);
+    }
+    return;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('Endpoint URL is not a valid absolute URL.');
+  }
+  if (!url.hostname) {
+    throw new Error('Endpoint URL must include a hostname.');
+  }
+
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+
+  if (url.protocol === 'http:' && !isLoopback) {
+    throw new Error('Plain http:// endpoints are only permitted for localhost.');
+  }
+
+  const numericHost = normalizeMappedIpv6Host(host);
+  if (!isLoopback && isDisallowedIpv4Address(numericHost)) {
+    throw new Error(`Private or reserved IP endpoint "${host}" is not permitted.`);
+  }
+}
+
+function assertSafePresetEndpoint(preset: Pick<ApiPresetConfig, 'endpoint'>): void {
+  const raw = typeof preset.endpoint === 'string' ? preset.endpoint.trim() : '';
+  if (raw) {
+    assertSafeHttpEndpoint(raw);
+  }
+}
+
+// ─── Finish-Reason Normalization & Incomplete Detection ─────────────────────
+
+const INCOMPLETE_FINISH_REASONS: ReadonlySet<string> = new Set([
+  'length',
+  'content_filter',
+]);
+
+/**
+ * Normalizes provider finish/stop reasons to `length | content_filter |
+ * tool_calls | stop` (unknown values are lowercased and passed through).
+ */
+export function normalizeFinishReason(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const value = raw.trim();
+  const lower = value.toLowerCase();
+  if (
+    lower === 'length' ||
+    lower === 'max_tokens' ||
+    lower === 'model_context_window_exceeded' ||
+    value === 'MAX_TOKENS' ||
+    lower === 'response.incomplete' ||
+    lower === 'interaction.incomplete' ||
+    lower === 'incomplete'
+  ) {
+    return 'length';
+  }
+  if (
+    lower === 'content_filter' ||
+    lower === 'refusal' ||
+    lower === 'safety' ||
+    lower === 'recitation' ||
+    lower === 'blocklist' ||
+    lower === 'prohibited_content' ||
+    lower === 'spii' ||
+    lower === 'image_safety' ||
+    lower === 'image_prohibited_content' ||
+    lower === 'image_recitation' ||
+    lower === 'blocked' ||
+    lower === 'prompt_feedback_blocked'
+  ) {
+    return 'content_filter';
+  }
+  if (lower === 'tool_calls' || lower === 'tool_use' || lower === 'function_call') {
+    return 'tool_calls';
+  }
+  if (
+    lower === 'stop' ||
+    lower === 'end_turn' ||
+    lower === 'completed' ||
+    lower === 'complete' ||
+    lower === 'finished' ||
+    lower === 'success'
+  ) {
+    return 'stop';
+  }
+  return lower;
+}
+
+/** True for finishes that mean the model output was cut off or filtered. */
+export function isIncompleteFinishReason(raw: unknown): boolean {
+  const normalized = normalizeFinishReason(raw);
+  return normalized !== undefined && INCOMPLETE_FINISH_REASONS.has(normalized);
+}
+
+// ─── Gemini Model Parsing (legacy `d681465c` semantics) ──────────────────────
+
+export interface ParsedGeminiModel {
+  readonly version: readonly [number, number];
+  readonly name: string;
+}
+
+/**
+ * Parses a Gemini model name (`relay/gemini-4-argon`, `gemini-3.6-flash-lite`)
+ * into `[major, minor]` plus the family name after the version segment.
+ */
+export function parseGeminiModel(model: unknown): ParsedGeminiModel | null {
+  const text = String(model ?? '').trim().toLowerCase();
+  const match = /gemini-(\d+)(?:\.(\d+))?-([^/\s]+)/.exec(text);
+  if (!match || !match[1] || !match[3]) return null;
+  return { version: [Number(match[1]), Number(match[2] ?? 0)], name: match[3] };
+}
+
+function isGeminiFamily(gemini: ParsedGeminiModel, family: string): boolean {
+  return gemini.name === family || gemini.name.startsWith(`${family}-`);
+}
+
+/**
+ * Gemini 3.6+, 3.5 Flash-Lite and later reject requests ending with a model
+ * turn (Gemini 4 Argon returns 400 "Requests ending with a model turn are not
+ * supported"); the TT custom channel does not rewrite these, so senders must.
+ */
+export function geminiRejectsTrailingModelTurn(model: unknown): boolean {
+  const gemini = parseGeminiModel(model);
+  if (!gemini) return false;
+  const [major, minor] = gemini.version;
+  return major > 3 || (major === 3 && minor >= 6) || (major === 3 && minor === 5 && isGeminiFamily(gemini, 'flash-lite'));
+}
+
+/**
+ * Tavern-proxy Gemini reasoning adaptation: Argon only accepts
+ * low/medium/high; ultra is not a Gemini tier and maps to max elsewhere.
+ */
+export function adaptGeminiReasoningEffort(effort: string, model: unknown): string {
+  const gemini = parseGeminiModel(model);
+  if (gemini && gemini.version[0] === 4 && isGeminiFamily(gemini, 'argon')) {
+    if (effort === 'minimal') return 'low';
+    if (effort === 'xhigh' || effort === 'max' || effort === 'ultra') return 'high';
+    return effort;
+  }
+  return effort === 'ultra' ? 'max' : effort;
+}
+
+/**
+ * Rewrites a trailing plain-text `assistant` prefill message to `user` when the
+ * model rejects trailing model turns. Applied after non-prefill support so the
+ * rewrite is never swallowed by it.
+ */
+export function rewriteTrailingAssistantForGemini(
+  messages: readonly AiChatMessage[],
+  model: unknown,
+): AiChatMessage[] {
+  if (!geminiRejectsTrailingModelTurn(model) || messages.length === 0) {
+    return messages.map(m => ({ ...m }));
+  }
+  const lastIndex = messages.length - 1;
+  const last = messages[lastIndex];
+  if (!last || last.role !== 'assistant' || last.toolCalls) {
+    return messages.map(m => ({ ...m }));
+  }
+  return messages.map((m, index) => (index === lastIndex ? { ...m, role: 'user' as const } : { ...m }));
+}
+
+// ─── Native Tools: canonicalization & per-protocol conversion ───────────────
+
+interface CanonicalTool {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: unknown;
+  readonly strict?: boolean;
+}
+
+function canonicalTools(tools: readonly AiToolDefinition[] | undefined): CanonicalTool[] {
+  if (!Array.isArray(tools)) return [];
+  const result: CanonicalTool[] = [];
+  for (const tool of tools) {
+    if (!isRecord(tool)) continue;
+    const fn = isRecord(tool.function) ? tool.function : undefined;
+    const name = typeof fn?.name === 'string' && fn.name.trim()
+      ? fn.name.trim()
+      : typeof tool.name === 'string' && tool.name.trim()
+        ? tool.name.trim()
+        : '';
+    if (!name) continue;
+    const description = typeof fn?.description === 'string'
+      ? fn.description
+      : typeof tool.description === 'string'
+        ? tool.description
+        : undefined;
+    const parameters = fn && 'parameters' in fn ? fn.parameters : tool.parameters;
+    const strict = typeof fn?.strict === 'boolean'
+      ? fn.strict
+      : typeof tool.strict === 'boolean'
+        ? tool.strict
+        : undefined;
+    result.push({
+      name,
+      ...(description !== undefined ? { description } : {}),
+      ...(parameters !== undefined ? { parameters } : {}),
+      ...(strict !== undefined ? { strict } : {}),
+    });
+  }
+  return result;
+}
+
+function toolChoiceName(choice: AiToolChoice | undefined): string | null {
+  if (!isRecord(choice)) return null;
+  if (isRecord(choice.function) && typeof choice.function.name === 'string' && choice.function.name.trim()) {
+    return choice.function.name.trim();
+  }
+  if (typeof choice.name === 'string' && choice.name.trim()) {
+    return choice.name.trim();
+  }
+  return null;
+}
+
+function makeToolCall(id: unknown, name: unknown, args: unknown): AiToolCall | null {
+  if (typeof name !== 'string' || !name.trim()) return null;
+  const argumentsText = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+  const callId = typeof id === 'string' && id.length > 0 ? id : undefined;
+  return {
+    ...(callId ? { id: callId } : {}),
+    type: 'function',
+    name: name.trim(),
+    arguments: argumentsText,
+    function: { name: name.trim(), arguments: argumentsText },
+  };
+}
+
+function openAiToolDefinitions(tools: readonly CanonicalTool[]): Array<Record<string, unknown>> {
+  return tools.map(tool => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      ...(tool.description !== undefined ? { description: tool.description } : {}),
+      ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+      ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+    },
+  }));
+}
+
+function responsesToolDefinitions(tools: readonly CanonicalTool[]): Array<Record<string, unknown>> {
+  return tools.map(tool => ({
+    type: 'function',
+    name: tool.name,
+    ...(tool.description !== undefined ? { description: tool.description } : {}),
+    parameters: tool.parameters ?? { type: 'object' },
+    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+  }));
+}
+
+function claudeToolDefinitions(tools: readonly CanonicalTool[]): Array<Record<string, unknown>> {
+  return tools.map(tool => ({
+    name: tool.name,
+    ...(tool.description !== undefined ? { description: tool.description } : {}),
+    input_schema: tool.parameters ?? { type: 'object' },
+  }));
 }
 
 // ─── Pure Sync SHA-256 for Deterministic Session UUIDs ──────────────────────
@@ -470,6 +784,7 @@ export function buildUniqueSessionHeader(
   model: string,
   existingHeaders: Readonly<Record<string, string>>,
   sessionScope?: string,
+  sessionSubScope?: string,
 ): Record<string, string> {
   const result: Record<string, string> = { ...existingHeaders };
   if (preset.uniqueSessionHeaderEnabled !== true) {
@@ -489,9 +804,10 @@ export function buildUniqueSessionHeader(
     stripTrailingSlashes(preset.endpoint).toLowerCase() ||
     'global';
   const featureKey = resolveUniqueSessionFeatureKey(namespace);
-  const normalizedModel = normalizeModelForSession(model);
+  const subScope = (sessionSubScope ?? '').trim().toLowerCase();
+  void model;
   result[headerName] = formatDeterministicUuid(
-    `unbirthdb-session:v1\0${scope}\0${featureKey}\0${normalizedModel}`,
+    `unbirthdb-session:v1\0${scope}\0${featureKey}\0${subScope}`,
   );
   return result;
 }
@@ -505,16 +821,17 @@ export function applyNonPrefillSupport(
   enabled?: boolean,
 ): AiChatMessage[] {
   if (enabled !== true) {
-    return messages.map(m => ({ role: m.role, content: m.content }));
+    return messages.map(m => ({ ...m }));
   }
   return messages.map(m => {
-    if (m.role.toLowerCase() === 'assistant') {
+    if (m.role.toLowerCase() === 'assistant' && !m.toolCalls && !m.toolCallId) {
       return {
-        role: 'user',
+        ...m,
+        role: 'user' as const,
         content: `助手：\n${m.content}`,
       };
     }
-    return { role: m.role, content: m.content };
+    return { ...m };
   });
 }
 
@@ -528,6 +845,14 @@ export interface ProtocolRequestOptions {
   readonly namespace?: string;
   readonly expectJson?: boolean;
   readonly sessionScope?: string;
+  readonly sessionSubScope?: string;
+  /** Native tool definitions in (OpenAI nested) or flat shape; converted per protocol. */
+  readonly tools?: readonly AiToolDefinition[];
+  readonly toolChoice?: AiToolChoice;
+  /** Injects `stream_options.include_usage` where the protocol supports it. */
+  readonly includeStreamUsage?: boolean;
+  /** OpenAI-compatible prompt cache key (`[A-Za-z0-9_-]` only). */
+  readonly promptCacheKey?: string;
 }
 
 export interface TavernProxyRequestOptions extends ProtocolRequestOptions {
@@ -598,6 +923,7 @@ export function buildCustomIncludeHeaderLines(options: {
   readonly uniqueSessionHeaderEnabled?: boolean;
   readonly uniqueSessionHeaderName?: string;
   readonly sessionScope?: string;
+  readonly sessionSubScope?: string;
 }): string {
   const entries = new Map<string, [string, string]>();
   const sanitizedKey = sanitizeHeaderValue(options.apiKey);
@@ -668,6 +994,7 @@ export function buildCustomIncludeHeaderLines(options: {
       options.model ?? '',
       existingRecord,
       options.sessionScope,
+      options.sessionSubScope,
     );
     for (const [key, value] of Object.entries(withUnique)) {
       const lower = key.toLowerCase();
@@ -688,12 +1015,35 @@ export function buildCustomIncludeHeaderLines(options: {
   return Array.from(entries.values(), ([k, v]) => `${k}: ${v}`).join('\n');
 }
 
+/** Strict `Key: Value` parser for the direct-send path: malformed lines throw instead of being silently dropped. */
+export function parseHeaderLinesStrict(raw: string | undefined): Array<[string, string]> {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return [];
+  }
+  const headers: Array<[string, string]> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon < 1) {
+      throw new Error(`附加请求标头格式无效（应为 Header: Value）：${trimmed.slice(0, 40)}`);
+    }
+    const key = trimmed.slice(0, colon).trim();
+    if (!key) {
+      throw new Error(`附加请求标头格式无效（应为 Header: Value）：${trimmed.slice(0, 40)}`);
+    }
+    headers.push([key, sanitizeHeaderValue(trimmed.slice(colon + 1))]);
+  }
+  return headers;
+}
+
 function finalizeDirectHeaders(
   defaults: Readonly<Record<string, string>>,
   preset: ApiPresetConfig,
   options: ProtocolRequestOptions,
 ): Record<string, string> {
-  const merged = mergeHeaders(defaults, preset.customHeaders);
+  const fromRaw = Object.fromEntries(parseHeaderLinesStrict(preset.requestHeadersRaw));
+  const merged = mergeHeaders(mergeHeaders(defaults, fromRaw), preset.customHeaders);
   const withOpencode = buildOpencodeSessionHeader(
     preset.endpoint,
     options.namespace,
@@ -706,6 +1056,7 @@ function finalizeDirectHeaders(
     preset.model,
     withOpencode,
     options.sessionScope,
+    options.sessionSubScope,
   );
   return preset.publicServiceMode === true
     ? stripManagedClientHeaders(withUnique)
@@ -788,22 +1139,23 @@ function parseIncludeBodyObject(raw: string | undefined): Record<string, unknown
       // Fall through to YAML parser.
     }
   }
+  let parsed: unknown;
   try {
-    const parsed = parseYaml(trimmed) as unknown;
-    if (isRecord(parsed)) return parsed;
-    if (Array.isArray(parsed)) {
-      const merged: Record<string, unknown> = {};
-      for (const item of parsed) {
-        if (isRecord(item)) {
-          Object.assign(merged, item);
-        }
-      }
-      return merged;
-    }
+    parsed = parseYaml(trimmed) as unknown;
   } catch {
-    return {};
+    throw new Error('附加主体参数不是合法的 YAML，数据库直接发送未发出请求。');
   }
-  return {};
+  if (isRecord(parsed)) return parsed;
+  if (Array.isArray(parsed)) {
+    const merged: Record<string, unknown> = {};
+    for (const item of parsed) {
+      if (isRecord(item)) {
+        Object.assign(merged, item);
+      }
+    }
+    return merged;
+  }
+  throw new Error('附加主体参数必须是 YAML 对象，数据库直接发送未发出请求。');
 }
 
 function parseExcludeBodyKeys(raw: string | undefined): string[] {
@@ -961,14 +1313,6 @@ function resolveReasoningEffort(effort: ReasoningEffort): ReasoningEffort {
   return effort;
 }
 
-function resolveThinkingBudget(effort: string, maxTokens: number): number {
-  const raw = THINKING_BUDGET_BY_EFFORT[effort] ?? 4096;
-  if (maxTokens > 1024 && raw >= maxTokens) {
-    return Math.max(1024, maxTokens - 1);
-  }
-  return raw;
-}
-
 function parseGeminiMajorVersion(model: string): number | null {
   const match = model.toLowerCase().match(/gemini-(\d+)/);
   if (!match || !match[1]) return null;
@@ -1009,7 +1353,7 @@ function resolveTavernReasoningControl(
     ? normalized
     : 'medium';
   if (format === 'gemini_generate_content' || format === 'gemini_interactions') {
-    return { effort: resolveGeminiThinkingLevel(effort, model) };
+    return { effort: adaptGeminiReasoningEffort(effort, model) };
   }
   if (format === 'claude_messages') {
     const claudeEffort = effort === 'minimal' ? 'low' : effort === 'ultra' ? 'max' : effort;
@@ -1051,6 +1395,10 @@ function buildOpenAiResponsesRequest(
 
   const input: Array<Record<string, unknown>> = [];
   for (const msg of messages) {
+    if (msg.toolCallId) {
+      input.push({ type: 'function_call_output', call_id: msg.toolCallId, output: msg.content });
+      continue;
+    }
     if (msg.role === 'assistant') {
       if (msg.content.trim().length > 0) {
         input.push({
@@ -1058,6 +1406,16 @@ function buildOpenAiResponsesRequest(
           role: 'assistant',
           content: [{ type: 'output_text', text: msg.content }],
         });
+      }
+      if (msg.toolCalls) {
+        for (const call of msg.toolCalls) {
+          input.push({
+            type: 'function_call',
+            ...(call.id ? { call_id: call.id, id: call.id } : {}),
+            name: call.function.name,
+            arguments: call.function.arguments,
+          });
+        }
       }
       continue;
     }
@@ -1075,14 +1433,24 @@ function buildOpenAiResponsesRequest(
     temperature,
     max_output_tokens: maxTokens,
   };
-  if (options.topP !== undefined) {
-    body.top_p = options.topP;
-  }
+  body.top_p = options.topP ?? preset.topP ?? 0.95;
   const effort = resolveReasoningEffort(preset.reasoningEffort);
   if (effort === 'false') {
-    body.reasoning = { effort: isOpencodeGoEndpoint(preset.endpoint) ? 'none' : 'minimal' };
+    body.reasoning = { effort: 'none' };
   } else if (effort !== 'auto') {
     body.reasoning = { effort };
+  }
+
+  const tools = canonicalTools(options.tools);
+  if (tools.length > 0) {
+    body.tools = responsesToolDefinitions(tools);
+    if (options.toolChoice !== undefined) {
+      const name = toolChoiceName(options.toolChoice);
+      body.tool_choice = name ? { type: 'function', name } : options.toolChoice;
+    }
+  }
+  if (options.promptCacheKey && /^[A-Za-z0-9_-]+$/.test(options.promptCacheKey)) {
+    body.prompt_cache_key = options.promptCacheKey;
   }
 
   if (preset.jsonFormatOutput === true && options.expectJson === true) {
@@ -1117,11 +1485,25 @@ function buildGeminiInteractionsRequest(
   const systemParts: string[] = [];
   const input: Array<Record<string, unknown>> = [];
   for (const msg of messages) {
+    if (msg.toolCallId) {
+      input.push({ type: 'function_result', tool_call_id: msg.toolCallId, content: [{ type: 'text', text: msg.content }] });
+      continue;
+    }
     if (msg.role === 'system') {
       if (msg.content.trim().length > 0) systemParts.push(msg.content.trim());
     } else if (msg.role === 'assistant') {
       if (msg.content.trim().length > 0) {
         input.push({ type: 'model_output', content: [{ type: 'text', text: msg.content }] });
+      }
+      if (msg.toolCalls) {
+        for (const call of msg.toolCalls) {
+          input.push({
+            type: 'function_call',
+            ...(call.id ? { id: call.id, call_id: call.id } : {}),
+            name: call.function.name,
+            arguments: call.function.arguments,
+          });
+        }
       }
     } else {
       input.push({ type: 'user_input', content: [{ type: 'text', text: msg.content }] });
@@ -1136,11 +1518,20 @@ function buildGeminiInteractionsRequest(
   if (effort !== 'auto' && effort !== 'false') {
     generationConfig.thinking_level = resolveGeminiThinkingLevel(effort, preset.model);
   }
+  const tools = canonicalTools(options.tools);
+  if (tools.length > 0) {
+    if (options.toolChoice === 'none' || options.toolChoice === 'auto') {
+      generationConfig.tool_choice = options.toolChoice;
+    } else if (options.toolChoice === 'required') {
+      generationConfig.tool_choice = 'any';
+    }
+  }
 
   const body: Record<string, unknown> = {
     model: preset.model.replace(/^models\//, ''),
     input,
     stream,
+    ...(tools.length > 0 ? { tools: responsesToolDefinitions(tools) } : {}),
     ...(systemParts.length > 0 ? { system_instruction: systemParts.join('\n\n') } : {}),
     ...(Object.keys(generationConfig).length > 0 ? { generation_config: generationConfig } : {}),
   };
@@ -1177,16 +1568,38 @@ function buildOpenAiRequest(
 
   const body: Record<string, unknown> = {
     model,
-    messages: messages.map(m => ({ role: m.role, content: m.content })),
+    messages: messages.map(m => {
+      if (m.toolCallId) {
+        return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
+      }
+      const base: Record<string, unknown> = { role: m.role, content: m.content };
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        base.tool_calls = m.toolCalls.map(call => ({
+          ...(call.id ? { id: call.id } : {}),
+          type: 'function',
+          function: { name: call.function.name, arguments: call.function.arguments },
+        }));
+      }
+      return base;
+    }),
     max_tokens: maxTokens,
     temperature,
     stream,
   };
-  if (options.topP !== undefined) {
-    body.top_p = options.topP;
-  }
-  if (stream) {
+  body.top_p = options.topP ?? preset.topP ?? 0.95;
+  if (stream && options.includeStreamUsage === true) {
     body.stream_options = { include_usage: true };
+  }
+
+  const tools = canonicalTools(options.tools);
+  if (tools.length > 0) {
+    body.tools = openAiToolDefinitions(tools);
+    if (options.toolChoice !== undefined) {
+      body.tool_choice = options.toolChoice;
+    }
+  }
+  if (options.promptCacheKey && /^[A-Za-z0-9_-]+$/.test(options.promptCacheKey)) {
+    body.prompt_cache_key = options.promptCacheKey;
   }
 
   const effort = resolveReasoningEffort(preset.reasoningEffort);
@@ -1228,18 +1641,44 @@ function buildAnthropicRequest(
   const apiKey = sanitizeHeaderValue(preset.apiKey);
 
   const { system, rest } = splitLeadingSystemMessages(messages);
-  const mergedMessages: Array<{ role: 'user' | 'assistant'; content: Array<{ type: 'text'; text: string }> }> = [];
-  for (const message of rest) {
-    if (message.content.length === 0) continue;
-    const role: 'user' | 'assistant' = message.role === 'assistant' ? 'assistant' : 'user';
+  type AnthropicBlock =
+    | { type: 'text'; text: string }
+    | { type: 'tool_use'; id: string; name: string; input: unknown }
+    | { type: 'tool_result'; tool_use_id: string; content: string };
+  const mergedMessages: Array<{ role: 'user' | 'assistant'; content: AnthropicBlock[] }> = [];
+  const pushBlock = (role: 'user' | 'assistant', block: AnthropicBlock): void => {
     const last = mergedMessages[mergedMessages.length - 1];
     if (last && last.role === role) {
-      last.content.push({ type: 'text', text: message.content });
+      last.content.push(block);
     } else {
-      mergedMessages.push({
-        role,
-        content: [{ type: 'text', text: message.content }],
-      });
+      mergedMessages.push({ role, content: [block] });
+    }
+  };
+  for (const message of rest) {
+    if (message.toolCallId) {
+      pushBlock('user', { type: 'tool_result', tool_use_id: message.toolCallId, content: message.content });
+      continue;
+    }
+    if (message.content.length === 0 && !(message.toolCalls && message.toolCalls.length > 0)) continue;
+    const role: 'user' | 'assistant' = message.role === 'assistant' ? 'assistant' : 'user';
+    if (message.content.length > 0) {
+      pushBlock(role, { type: 'text', text: message.content });
+    }
+    if (message.toolCalls) {
+      for (const call of message.toolCalls) {
+        let input: unknown = {};
+        try {
+          input = JSON.parse(call.function.arguments || '{}') as unknown;
+        } catch {
+          input = {};
+        }
+        pushBlock('assistant', {
+          type: 'tool_use',
+          id: call.id ?? '',
+          name: call.function.name,
+          input,
+        });
+      }
     }
   }
 
@@ -1253,20 +1692,45 @@ function buildAnthropicRequest(
     body.system = system.map(text => ({ type: 'text', text }));
   }
 
+  // Modern Claude control (legacy `d681465c`): output_config.effort carries the
+  // tier; OpenCode Go non-Claude models additionally need thinking: adaptive.
   const effort = resolveReasoningEffort(preset.reasoningEffort);
-  let thinkingEnabled = false;
   if (effort === 'false') {
     body.thinking = { type: 'disabled' };
-  } else if (effort !== 'auto' && maxTokens > 1024) {
-    thinkingEnabled = true;
-    body.thinking = {
-      type: 'enabled',
-      budget_tokens: resolveThinkingBudget(effort, maxTokens),
-    };
+  } else if (effort !== 'auto') {
+    const claudeEffort = effort === 'minimal' ? 'low' : effort === 'ultra' ? 'max' : effort;
+    body.output_config = { effort: claudeEffort };
+    if (isOpencodeGoEndpoint(preset.endpoint) && !/claude/i.test(model)) {
+      body.thinking = { type: 'adaptive' };
+    }
   }
 
-  if (!thinkingEnabled && Number.isFinite(temperature) && temperature !== 1) {
+  const tools = canonicalTools(options.tools);
+  if (tools.length > 0) {
+    body.tools = claudeToolDefinitions(tools);
+    if (options.toolChoice !== undefined) {
+      const name = toolChoiceName(options.toolChoice);
+      if (name) {
+        body.tool_choice = { type: 'tool', name };
+      } else if (options.toolChoice === 'none') {
+        body.tool_choice = { type: 'none' };
+      } else if (options.toolChoice === 'required') {
+        body.tool_choice = { type: 'any' };
+      } else {
+        body.tool_choice = { type: 'auto' };
+      }
+    }
+  }
+
+  // Legacy direct Claude: temperature only when != 1, else top_p when != 1
+  // (new Claude models reject temperature + top_p together).
+  if (Number.isFinite(temperature) && temperature !== 1) {
     body.temperature = temperature;
+  } else {
+    const topP = options.topP ?? preset.topP;
+    if (topP !== undefined && Number.isFinite(topP) && topP !== 1) {
+      body.top_p = topP;
+    }
   }
 
   const defaultHeaders: Record<string, string> = {
@@ -1301,17 +1765,46 @@ function buildGeminiRequest(
   const apiKey = sanitizeHeaderValue(preset.apiKey);
 
   const { system, rest } = splitLeadingSystemMessages(messages);
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-  for (const message of rest) {
-    const role: 'user' | 'model' = message.role === 'assistant' ? 'model' : 'user';
+  type GeminiPart =
+    | { text: string }
+    | { functionCall: { name: string; args: unknown; id?: string } }
+    | { functionResponse: { name?: string; response: { result: string }; id: string } };
+  const contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = [];
+  const pushPart = (role: 'user' | 'model', part: GeminiPart): void => {
     const last = contents[contents.length - 1];
     if (last && last.role === role) {
-      last.parts.push({ text: message.content });
+      last.parts.push(part);
     } else {
-      contents.push({
-        role,
-        parts: [{ text: message.content }],
+      contents.push({ role, parts: [part] });
+    }
+  };
+  for (const message of rest) {
+    if (message.toolCallId) {
+      pushPart('user', {
+        functionResponse: { response: { result: message.content }, id: message.toolCallId },
       });
+      continue;
+    }
+    const role: 'user' | 'model' = message.role === 'assistant' ? 'model' : 'user';
+    if (message.content.length > 0) {
+      pushPart(role, { text: message.content });
+    }
+    if (message.toolCalls) {
+      for (const call of message.toolCalls) {
+        let args: unknown = {};
+        try {
+          args = JSON.parse(call.function.arguments || '{}') as unknown;
+        } catch {
+          args = {};
+        }
+        pushPart('model', {
+          functionCall: {
+            name: call.function.name,
+            args,
+            ...(call.id ? { id: call.id } : {}),
+          },
+        });
+      }
     }
   }
 
@@ -1319,13 +1812,12 @@ function buildGeminiRequest(
     maxOutputTokens: maxTokens,
     temperature,
   };
-  if (options.topP !== undefined) {
-    generationConfig.topP = options.topP;
-  }
+  generationConfig.topP = options.topP ?? preset.topP ?? 0.95;
 
   const effort = resolveReasoningEffort(preset.reasoningEffort);
   if (effort === 'false') {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    // Legacy: boolean false omits thinkingConfig entirely (Gemini 2.5 Pro
+    // rejects thinkingBudget: 0; Gemini 3 uses thinkingLevel instead).
   } else if (effort !== 'auto') {
     const major = parseGeminiMajorVersion(preset.model);
     if (major === null || major >= 3) {
@@ -1345,6 +1837,33 @@ function buildGeminiRequest(
   };
   if (system.length > 0) {
     body.systemInstruction = { parts: [{ text: system.join('\n\n') }] };
+  }
+
+  const tools = canonicalTools(options.tools);
+  if (tools.length > 0) {
+    body.tools = [
+      {
+        function_declarations: tools.map(tool => ({
+          name: tool.name,
+          ...(tool.description !== undefined ? { description: tool.description } : {}),
+          parameters: tool.parameters ?? { type: 'object' },
+        })),
+      },
+    ];
+    const mode =
+      options.toolChoice === 'none'
+        ? 'NONE'
+        : options.toolChoice === 'required' || toolChoiceName(options.toolChoice)
+          ? 'ANY'
+          : options.toolChoice === 'auto'
+            ? 'AUTO'
+            : null;
+    if (mode) {
+      const name = toolChoiceName(options.toolChoice);
+      body.toolConfig = {
+        functionCallingConfig: { mode, ...(name ? { allowedFunctionNames: [name] } : {}) },
+      };
+    }
   }
 
   const defaultHeaders: Record<string, string> = {
@@ -1381,7 +1900,12 @@ export function buildTavernProxyRequest(
   const customApiFormat = resolveCustomApiFormat(preset);
   const sanitizedKey = sanitizeHeaderValue(preset.apiKey);
 
-  const preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+  assertSafePresetEndpoint(preset);
+
+  let preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+  if (customApiFormat === 'gemini_generate_content' || customApiFormat === 'gemini_interactions') {
+    preparedMessages = rewriteTrailingAssistantForGemini(preparedMessages, preset.model);
+  }
 
   const includeHeaders = buildCustomIncludeHeaderLines({
     endpoint: preset.endpoint,
@@ -1395,6 +1919,7 @@ export function buildTavernProxyRequest(
     uniqueSessionHeaderEnabled: preset.uniqueSessionHeaderEnabled,
     uniqueSessionHeaderName: preset.uniqueSessionHeaderName,
     sessionScope: options.sessionScope,
+    sessionSubScope: options.sessionSubScope,
   });
 
   const promptPostProcessing =
@@ -1412,6 +1937,12 @@ export function buildTavernProxyRequest(
   if (reasoningControl.thinking) {
     extraPluginFields.thinking = reasoningControl.thinking;
   }
+  if (options.promptCacheKey && /^[A-Za-z0-9_-]+$/.test(options.promptCacheKey)) {
+    extraPluginFields.prompt_cache_key = options.promptCacheKey;
+  }
+  if (stream && options.includeStreamUsage === true) {
+    extraPluginFields.stream_options = { include_usage: true };
+  }
 
   const includeBody = composeTavernIncludeBody(
     preset.bodyParams,
@@ -1421,12 +1952,26 @@ export function buildTavernProxyRequest(
     extraPluginFields,
   );
 
+  const tavernTools = canonicalTools(options.tools);
   const body: Record<string, unknown> = {
-    messages: preparedMessages.map(m => ({ role: m.role, content: m.content })),
-    model: preset.model,
+    messages: preparedMessages.map(m => {
+      if (m.toolCallId) {
+        return { role: 'tool', tool_call_id: m.toolCallId, content: m.content };
+      }
+      const entry: Record<string, unknown> = { role: m.role, content: m.content };
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        entry.tool_calls = m.toolCalls.map(call => ({
+          ...(call.id ? { id: call.id } : {}),
+          type: 'function',
+          function: { name: call.function.name, arguments: call.function.arguments },
+        }));
+      }
+      return entry;
+    }),
+    model: preset.model.replace(/^models\//, ''),
     max_tokens: maxTokens,
     temperature,
-    ...(options.topP !== undefined ? { top_p: options.topP } : {}),
+    top_p: options.topP ?? preset.topP ?? 0.95,
     stream,
     chat_completion_source: 'custom',
     type: 'quiet',
@@ -1447,6 +1992,12 @@ export function buildTavernProxyRequest(
     custom_include_headers: includeHeaders,
     custom_include_body: includeBody,
     custom_exclude_body: normalizeExcludeBodyForTavern(preset.excludeBodyParams),
+    ...(tavernTools.length > 0 ? { tools: openAiToolDefinitions(tavernTools) } : {}),
+    ...(options.toolChoice !== undefined &&
+    options.toolChoice !== null &&
+    (typeof options.toolChoice === 'string' || typeof options.toolChoice === 'object')
+      ? { tool_choice: options.toolChoice }
+      : {}),
   };
 
   const headers = mergeHeaders(options.hostRequestHeaders ?? {}, {
@@ -1508,7 +2059,7 @@ export function buildDirectModelListRequest(
     setHeader('Authorization', `Bearer ${sanitizedKey}`);
   }
 
-  for (const [key, value] of parseHeaderLines(extraHeadersRaw)) {
+  for (const [key, value] of parseHeaderLinesStrict(extraHeadersRaw)) {
     setHeader(key, value);
   }
 
@@ -1533,7 +2084,15 @@ export function buildProtocolRequest(
   messages: readonly AiChatMessage[],
   options: ProtocolRequestOptions = {},
 ): ProtocolRequest {
-  const preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+  assertSafePresetEndpoint(preset);
+  let preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+  if (
+    preset.customApiFormat === 'gemini_interactions' ||
+    preset.customApiFormat === 'gemini_generate_content' ||
+    preset.protocol === 'gemini'
+  ) {
+    preparedMessages = rewriteTrailingAssistantForGemini(preparedMessages, preset.model);
+  }
   if (preset.customApiFormat === 'openai_responses') {
     return buildOpenAiResponsesRequest(preset, preparedMessages, options);
   }
@@ -1556,8 +2115,57 @@ export function buildProtocolRequest(
 export interface ParsedProtocolResponse {
   readonly content: string;
   readonly reasoningContent?: string;
+  readonly toolCalls?: readonly AiToolCall[];
   readonly usage?: AiUsageMetadata;
+  /** Normalized to `length | content_filter | tool_calls | stop` when derivable. */
   readonly finishReason?: string;
+  /** Raw provider payload text (JSON or accumulated SSE), when the caller supplies it. */
+  readonly rawText?: string;
+}
+
+export interface ParseProtocolResponseOptions {
+  /** Connection tests may legitimately receive thinking-only/empty replies. */
+  readonly allowEmpty?: boolean;
+  readonly rawText?: string;
+}
+
+function finalizeParsedResponse(
+  result: {
+    content: string;
+    reasoningContent?: string;
+    toolCalls?: AiToolCall[];
+    usage?: AiUsageMetadata;
+    finishReason?: string;
+  },
+  options?: ParseProtocolResponseOptions,
+): ParsedProtocolResponse {
+  const toolCalls = result.toolCalls && result.toolCalls.length > 0 ? result.toolCalls : undefined;
+  const normalizedFinish = normalizeFinishReason(result.finishReason);
+  if (normalizedFinish && INCOMPLETE_FINISH_REASONS.has(normalizedFinish)) {
+    throw new ProviderResponseError('模型输出不完整（因长度限制或安全过滤被截断）', {
+      status: 502,
+      retryable: true,
+      providerMessage: `finish_reason=${result.finishReason ?? normalizedFinish}`,
+    });
+  }
+  if (!result.content && !toolCalls && options?.allowEmpty !== true) {
+    throw new ProviderResponseError('响应内容为空（模型未返回正文或工具调用）', {
+      status: 502,
+      retryable: true,
+      providerMessage: 'empty assistant response',
+    });
+  }
+  const finishReason = toolCalls && (!normalizedFinish || normalizedFinish === 'stop')
+    ? 'tool_calls'
+    : normalizedFinish ?? result.finishReason;
+  return {
+    content: result.content,
+    ...(result.reasoningContent ? { reasoningContent: result.reasoningContent } : {}),
+    ...(toolCalls ? { toolCalls } : {}),
+    ...(result.usage ? { usage: result.usage } : {}),
+    ...(finishReason ? { finishReason } : {}),
+    ...(options?.rawText !== undefined ? { rawText: options.rawText } : {}),
+  };
 }
 
 /**
@@ -1660,18 +2268,20 @@ function mergeUsage(
 export function parseProtocolJsonResponse(
   protocol: ApiProtocolFormat,
   json: unknown,
+  options?: ParseProtocolResponseOptions,
 ): ParsedProtocolResponse {
   const embeddedError = detectEmbeddedProviderError(json);
   if (embeddedError) {
     throw embeddedError;
   }
   if (!isRecord(json)) {
-    return { content: '' };
+    return finalizeParsedResponse({ content: '' }, options);
   }
 
   if (protocol === 'anthropic') {
     let content = '';
     let reasoningContent = '';
+    const toolCalls: AiToolCall[] = [];
     if (Array.isArray(json.content)) {
       for (const block of json.content) {
         if (!isRecord(block)) continue;
@@ -1679,17 +2289,24 @@ export function parseProtocolJsonResponse(
           content += block.text;
         } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
           reasoningContent += block.thinking;
+        } else if (block.type === 'tool_use') {
+          const call = makeToolCall(block.id, block.name, block.input);
+          if (call) toolCalls.push(call);
         }
       }
     }
     const usage = extractUsageMetadata(json.usage);
     const finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
-    return {
-      content,
-      ...(reasoningContent ? { reasoningContent } : {}),
-      ...(usage ? { usage } : {}),
-      ...(finishReason ? { finishReason } : {}),
-    };
+    return finalizeParsedResponse(
+      {
+        content,
+        ...(reasoningContent ? { reasoningContent } : {}),
+        ...(toolCalls.length ? { toolCalls } : {}),
+        ...(usage ? { usage } : {}),
+        ...(finishReason ? { finishReason } : {}),
+      },
+      options,
+    );
   }
 
   if (protocol === 'gemini') {
@@ -1700,6 +2317,7 @@ export function parseProtocolJsonResponse(
       : Array.isArray(json.outputs)
         ? json.outputs
         : null;
+    const stepToolCalls: AiToolCall[] = [];
     if (steps && !Array.isArray(json.candidates)) {
       for (const step of steps) {
         if (!isRecord(step)) continue;
@@ -1707,6 +2325,13 @@ export function parseProtocolJsonResponse(
           content += textFromContent(step.content);
         } else if (step.type === 'text' && typeof step.text === 'string') {
           content += step.text;
+        } else if (step.type === 'function_call') {
+          const call = makeToolCall(
+            step.id ?? step.call_id,
+            step.name,
+            step.arguments ?? step.args ?? step.input,
+          );
+          if (call) stepToolCalls.push(call);
         }
       }
       const usage = extractUsageMetadata(json.usage);
@@ -1716,19 +2341,31 @@ export function parseProtocolJsonResponse(
           : typeof json.status === 'string'
             ? json.status
             : undefined;
-      return {
-        content,
-        ...(usage ? { usage } : {}),
-        ...(finishReason ? { finishReason } : {}),
-      };
+      return finalizeParsedResponse(
+        {
+          content,
+          ...(stepToolCalls.length ? { toolCalls: stepToolCalls } : {}),
+          ...(usage ? { usage } : {}),
+          ...(finishReason ? { finishReason } : {}),
+        },
+        options,
+      );
     }
 
     const candidates = Array.isArray(json.candidates) ? json.candidates : [];
     const firstCandidate = isRecord(candidates[0]) ? candidates[0] : undefined;
     const candidateContent = isRecord(firstCandidate?.content) ? firstCandidate.content : undefined;
     const parts = Array.isArray(candidateContent?.parts) ? candidateContent.parts : [];
+    const toolCalls: AiToolCall[] = [];
     for (const part of parts) {
-      if (!isRecord(part) || typeof part.text !== 'string') continue;
+      if (!isRecord(part)) continue;
+      const fnCall = isRecord(part.functionCall) ? part.functionCall : isRecord(part.function_call) ? part.function_call : undefined;
+      if (fnCall) {
+        const call = makeToolCall(fnCall.id, fnCall.name, fnCall.args ?? fnCall.arguments);
+        if (call) toolCalls.push(call);
+        continue;
+      }
+      if (typeof part.text !== 'string') continue;
       if (part.thought === true) {
         reasoningContent += part.text;
       } else {
@@ -1736,20 +2373,34 @@ export function parseProtocolJsonResponse(
       }
     }
     const usage = extractUsageMetadata(json.usageMetadata);
-    const finishReason =
-      typeof firstCandidate?.finishReason === 'string' ? firstCandidate.finishReason : undefined;
-    return {
-      content,
-      ...(reasoningContent ? { reasoningContent } : {}),
-      ...(usage ? { usage } : {}),
-      ...(finishReason ? { finishReason } : {}),
-    };
+    const promptFeedback = isRecord(json.promptFeedback) ? json.promptFeedback : undefined;
+    const blockReason =
+      typeof promptFeedback?.blockReason === 'string' && promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED'
+        ? promptFeedback.blockReason
+        : undefined;
+    const finishReason = blockReason
+      ? 'content_filter'
+      : typeof firstCandidate?.finishReason === 'string'
+        ? firstCandidate.finishReason
+        : undefined;
+    return finalizeParsedResponse(
+      {
+        content,
+        ...(reasoningContent ? { reasoningContent } : {}),
+        ...(toolCalls.length ? { toolCalls } : {}),
+        ...(usage ? { usage } : {}),
+        ...(finishReason ? { finishReason } : {}),
+      },
+      options,
+    );
   }
 
   // OpenAI / custom (supports both chat completions and Responses API payloads)
   if (!Array.isArray(json.choices) && (Array.isArray(json.output) || typeof json.output_text === 'string')) {
     let content = '';
     let reasoningContent = '';
+    let refused = false;
+    const toolCalls: AiToolCall[] = [];
     if (Array.isArray(json.output)) {
       for (const item of json.output) {
         if (!isRecord(item)) continue;
@@ -1761,10 +2412,16 @@ export function parseProtocolJsonResponse(
           }
         } else if (item.type === 'message' && Array.isArray(item.content)) {
           for (const part of item.content) {
-            if (isRecord(part) && (part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string') {
+            if (!isRecord(part)) continue;
+            if ((part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string') {
               content += part.text;
+            } else if (part.type === 'refusal') {
+              refused = true;
             }
           }
+        } else if (item.type === 'function_call') {
+          const call = makeToolCall(item.call_id ?? item.id, item.name, item.arguments);
+          if (call) toolCalls.push(call);
         }
       }
     }
@@ -1772,13 +2429,22 @@ export function parseProtocolJsonResponse(
       content = json.output_text;
     }
     const usage = extractUsageMetadata(json.usage);
-    const finishReason = json.status === 'incomplete' ? 'length' : 'stop';
-    return {
-      content,
-      ...(reasoningContent ? { reasoningContent } : {}),
-      ...(usage ? { usage } : {}),
-      finishReason,
-    };
+    const incompleteDetails = isRecord(json.incomplete_details) ? json.incomplete_details : undefined;
+    const finishReason = refused || incompleteDetails?.reason === 'content_filter'
+      ? 'content_filter'
+      : json.status === 'incomplete'
+        ? 'length'
+        : 'stop';
+    return finalizeParsedResponse(
+      {
+        content,
+        ...(reasoningContent ? { reasoningContent } : {}),
+        ...(toolCalls.length ? { toolCalls } : {}),
+        ...(usage ? { usage } : {}),
+        finishReason,
+      },
+      options,
+    );
   }
 
   const choices = Array.isArray(json.choices) ? json.choices : [];
@@ -1791,16 +2457,29 @@ export function parseProtocolJsonResponse(
       : typeof message?.reasoning === 'string'
         ? message.reasoning
         : '';
+  const toolCalls: AiToolCall[] = [];
+  if (message && Array.isArray(message.tool_calls)) {
+    for (const rawCall of message.tool_calls) {
+      if (!isRecord(rawCall)) continue;
+      const fn = isRecord(rawCall.function) ? rawCall.function : undefined;
+      const call = makeToolCall(rawCall.id, fn?.name ?? rawCall.name, fn?.arguments ?? rawCall.arguments);
+      if (call) toolCalls.push(call);
+    }
+  }
   const usage = extractUsageMetadata(json.usage);
   const finishReason =
     typeof firstChoice?.finish_reason === 'string' ? firstChoice.finish_reason : undefined;
 
-  return {
-    content,
-    ...(reasoningContent ? { reasoningContent } : {}),
-    ...(usage ? { usage } : {}),
-    ...(finishReason ? { finishReason } : {}),
-  };
+  return finalizeParsedResponse(
+    {
+      content,
+      ...(reasoningContent ? { reasoningContent } : {}),
+      ...(toolCalls.length ? { toolCalls } : {}),
+      ...(usage ? { usage } : {}),
+      ...(finishReason ? { finishReason } : {}),
+    },
+    options,
+  );
 }
 
 /**
@@ -1808,26 +2487,105 @@ export function parseProtocolJsonResponse(
  * Anthropic, Gemini generateContent, and Gemini Interactions.
  * Calls `onToken` for each decoded text delta chunk as it arrives.
  */
+export interface ParseSseStreamOptions {
+  readonly customApiFormat?: string;
+  readonly allowEmpty?: boolean;
+  /** Include the accumulated raw SSE text on the result (gateway call logging). */
+  readonly includeRawText?: boolean;
+  /** Called for every raw chunk read; stream callers re-arm idle timeouts from it. */
+  readonly onProgress?: () => void;
+}
+
+interface AssemblingToolCall {
+  id?: string;
+  name: string;
+  arguments: string;
+}
+
 export async function parseProtocolSseStream(
   protocol: ApiProtocolFormat,
   response: Response,
   onToken?: (chunk: string) => void,
-  customApiFormat?: string,
+  customApiFormatOrOptions?: string | ParseSseStreamOptions,
 ): Promise<ParsedProtocolResponse> {
+  const streamOptions: ParseSseStreamOptions =
+    typeof customApiFormatOrOptions === 'string'
+      ? { customApiFormat: customApiFormatOrOptions }
+      : customApiFormatOrOptions ?? {};
+  const customApiFormat = streamOptions.customApiFormat;
+  const allowEmpty = streamOptions.allowEmpty === true;
+
   if (!response.body) {
-    return { content: '' };
+    return finalizeParsedResponse({ content: '' }, { allowEmpty });
   }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
 
   let buffer = '';
+  let rawText = '';
   let currentEvent = '';
   let content = '';
   let reasoningContent = '';
   let usage: AiUsageMetadata | undefined;
   let finishReason: string | undefined;
   let stopped = false;
+  let sawTerminal = false;
+  const openAiToolParts = new Map<number, AssemblingToolCall>();
+  const anthropicToolBlocks = new Map<number, AssemblingToolCall>();
+  const responsesToolCallsByKey = new Map<string, AssemblingToolCall>();
+  const directToolCalls: AiToolCall[] = [];
+
+  const registerResponsesToolCall = (
+    key: string | undefined,
+    id: unknown,
+    name: unknown,
+    args: unknown,
+  ): AssemblingToolCall | undefined => {
+    const resolvedKey = key && key.length > 0 ? key : typeof id === 'string' && id.length > 0 ? id : '';
+    if (!resolvedKey) return undefined;
+    let entry = responsesToolCallsByKey.get(resolvedKey);
+    if (!entry && typeof id === 'string' && id.length > 0) {
+      entry = responsesToolCallsByKey.get(id);
+    }
+    if (!entry) {
+      entry = {
+        ...(typeof id === 'string' && id.length > 0 ? { id } : {}),
+        name: typeof name === 'string' ? name : '',
+        arguments: typeof args === 'string' ? args : args !== undefined ? JSON.stringify(args ?? {}) : '',
+      };
+      responsesToolCallsByKey.set(resolvedKey, entry);
+      if (typeof id === 'string' && id.length > 0) {
+        responsesToolCallsByKey.set(id, entry);
+      }
+      return entry;
+    }
+    responsesToolCallsByKey.set(resolvedKey, entry);
+    if (typeof id === 'string' && id.length > 0) {
+      if (!entry.id) entry.id = id;
+      responsesToolCallsByKey.set(id, entry);
+    }
+    if (typeof name === 'string' && name.length > 0 && !entry.name) entry.name = name;
+    if (typeof args === 'string' && args.length > 0 && entry.arguments.length === 0) entry.arguments = args;
+    return entry;
+  };
+
+  const collectToolCalls = (): AiToolCall[] => {
+    const calls: AiToolCall[] = [...directToolCalls];
+    const pushAssembled = (entry: AssemblingToolCall): void => {
+      const call = makeToolCall(entry.id, entry.name, entry.arguments);
+      if (call) calls.push(call);
+    };
+    for (const entry of openAiToolParts.values()) pushAssembled(entry);
+    for (const entry of anthropicToolBlocks.values()) pushAssembled(entry);
+    const seen = new Set<AssemblingToolCall>();
+    for (const entry of responsesToolCallsByKey.values()) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      pushAssembled(entry);
+    }
+    return calls;
+  };
 
   const extractResponsesOutputText = (responsePayload: Record<string, unknown>): string => {
     let text = '';
@@ -1876,6 +2634,7 @@ export async function parseProtocolSseStream(
     const trimmed = dataPayload.trim();
     if (!trimmed || trimmed === '[DONE]') {
       if (trimmed === '[DONE]') {
+        sawTerminal = true;
         stopped = true;
       }
       return;
@@ -1921,6 +2680,51 @@ export async function parseProtocolSseStream(
         }
         return;
       }
+      if (
+        eventType === 'response.output_item.added' ||
+        eventType === 'response.output_item.done'
+      ) {
+        const item = isRecord(parsed.item) ? parsed.item : undefined;
+        if (item?.type === 'function_call') {
+          const key =
+            typeof parsed.output_index === 'number'
+              ? `idx:${parsed.output_index}`
+              : typeof item.call_id === 'string'
+                ? item.call_id
+                : typeof item.id === 'string'
+                  ? item.id
+                  : undefined;
+          registerResponsesToolCall(key, item.call_id ?? item.id, item.name, item.arguments);
+        }
+        return;
+      }
+      if (eventType === 'response.function_call_arguments.delta') {
+        const key =
+          typeof parsed.item_id === 'string'
+            ? parsed.item_id
+            : typeof parsed.output_index === 'number'
+              ? `idx:${parsed.output_index}`
+              : undefined;
+        const existing = key ? responsesToolCallsByKey.get(key) : undefined;
+        if (existing && typeof parsed.delta === 'string') {
+          existing.arguments += parsed.delta;
+        } else if (typeof parsed.delta === 'string') {
+          const entry = registerResponsesToolCall(key, parsed.item_id, undefined, parsed.delta);
+          if (entry && entry.arguments !== parsed.delta) entry.arguments += parsed.delta;
+        }
+        return;
+      }
+      if (eventType === 'response.function_call_arguments.done') {
+        const key =
+          typeof parsed.item_id === 'string'
+            ? parsed.item_id
+            : typeof parsed.output_index === 'number'
+              ? `idx:${parsed.output_index}`
+              : undefined;
+        const entry = registerResponsesToolCall(key, parsed.item_id, parsed.name, parsed.arguments);
+        if (entry && typeof parsed.arguments === 'string') entry.arguments = parsed.arguments;
+        return;
+      }
       if (eventType === 'response.completed' || eventType === 'response.incomplete') {
         const respObj = isRecord(parsed.response) ? parsed.response : undefined;
         usage = mergeUsage(usage, extractUsageMetadata(respObj?.usage ?? parsed.usage));
@@ -1939,6 +2743,18 @@ export async function parseProtocolSseStream(
             onToken?.(fallbackText);
           }
         }
+        if (respObj && Array.isArray(respObj.output) && responsesToolCallsByKey.size === 0) {
+          for (const item of respObj.output) {
+            if (!isRecord(item) || item.type !== 'function_call') continue;
+            const call = makeToolCall(item.call_id ?? item.id, item.name, item.arguments);
+            if (call) directToolCalls.push(call);
+          }
+        }
+        const details = isRecord(respObj?.incomplete_details) ? respObj.incomplete_details : undefined;
+        if (details?.reason === 'content_filter') {
+          finishReason = 'content_filter';
+        }
+        sawTerminal = true;
         stopped = true;
         return;
       }
@@ -1953,12 +2769,30 @@ export async function parseProtocolSseStream(
       eventType === 'content.delta' ||
       eventType === 'interaction.complete' ||
       eventType === 'interaction.completed' ||
+      eventType === 'interaction.incomplete' ||
       eventType === 'step.start' ||
       eventType === 'step.delta'
     ) {
       if (eventType === 'content.delta') {
         const delta = isRecord(parsed.delta) ? parsed.delta : undefined;
-        if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+        if (delta?.type === 'function_call') {
+          const call = makeToolCall(
+            delta.id ?? delta.call_id,
+            delta.name,
+            delta.arguments ?? delta.args,
+          );
+          if (call) {
+            directToolCalls.push(call);
+          } else if (typeof delta.arguments === 'string' && delta.arguments.length > 0) {
+            const entry = registerResponsesToolCall(
+              typeof delta.id === 'string' ? delta.id : 'interactions-tool',
+              delta.id ?? delta.call_id,
+              delta.name,
+              delta.arguments,
+            );
+            void entry;
+          }
+        } else if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
           content += delta.text;
           onToken?.(delta.text);
         } else if (delta?.type === 'thought' || delta?.type === 'thought_summary') {
@@ -1983,17 +2817,50 @@ export async function parseProtocolSseStream(
               onToken?.(block.text);
             }
           }
+        } else if (step?.type === 'function_call') {
+          registerResponsesToolCall(
+            typeof step.id === 'string' ? step.id : typeof step.call_id === 'string' ? step.call_id : 'interactions-tool',
+            step.id ?? step.call_id,
+            step.name,
+            step.arguments ?? step.args,
+          );
         }
         return;
       }
       if (eventType === 'step.delta') {
         const delta = isRecord(parsed.delta) ? parsed.delta : undefined;
-        if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+        if (delta?.type === 'function_call') {
+          const key =
+            typeof delta.id === 'string'
+              ? delta.id
+              : typeof delta.call_id === 'string'
+                ? delta.call_id
+                : 'interactions-tool';
+          const existing = responsesToolCallsByKey.get(key);
+          const fragment =
+            typeof delta.arguments === 'string'
+              ? delta.arguments
+              : typeof delta.text === 'string'
+                ? delta.text
+                : undefined;
+          if (existing) {
+            if (fragment) existing.arguments += fragment;
+            if (typeof delta.name === 'string' && !existing.name) existing.name = delta.name;
+          } else {
+            registerResponsesToolCall(key, delta.id ?? delta.call_id, delta.name, fragment ?? delta.args);
+          }
+        } else if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
           content += delta.text;
           onToken?.(delta.text);
         } else if (delta?.type === 'thought' && typeof delta.text === 'string' && delta.text.length > 0) {
           reasoningContent += delta.text;
         }
+        return;
+      }
+      if (eventType === 'interaction.incomplete') {
+        finishReason = 'length';
+        sawTerminal = true;
+        stopped = true;
         return;
       }
       if (eventType === 'interaction.complete' || eventType === 'interaction.completed') {
@@ -2014,6 +2881,7 @@ export async function parseProtocolSseStream(
             onToken?.(fallbackText);
           }
         }
+        sawTerminal = true;
         stopped = true;
         return;
       }
@@ -2026,6 +2894,19 @@ export async function parseProtocolSseStream(
       if (eventType === 'message_start') {
         const message = isRecord(parsed.message) ? parsed.message : undefined;
         usage = mergeUsage(usage, extractUsageMetadata(message?.usage));
+      } else if (eventType === 'content_block_start') {
+        const block = isRecord(parsed.content_block) ? parsed.content_block : undefined;
+        const blockIndex = typeof parsed.index === 'number' ? parsed.index : anthropicToolBlocks.size;
+        if (block?.type === 'tool_use') {
+          anthropicToolBlocks.set(blockIndex, {
+            ...(typeof block.id === 'string' && block.id.length > 0 ? { id: block.id } : {}),
+            name: typeof block.name === 'string' ? block.name : '',
+            arguments:
+              block.input !== undefined && !(isRecord(block.input) && Object.keys(block.input).length === 0)
+                ? JSON.stringify(block.input)
+                : '',
+          });
+        }
       } else if (eventType === 'content_block_delta') {
         const delta = isRecord(parsed.delta) ? parsed.delta : undefined;
         if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
@@ -2037,14 +2918,28 @@ export async function parseProtocolSseStream(
           delta.thinking.length > 0
         ) {
           reasoningContent += delta.thinking;
+        } else if (
+          delta?.type === 'input_json_delta' &&
+          typeof delta.partial_json === 'string' &&
+          delta.partial_json.length > 0
+        ) {
+          const blockIndex = typeof parsed.index === 'number' ? parsed.index : 0;
+          let entry = anthropicToolBlocks.get(blockIndex);
+          if (!entry) {
+            entry = { name: '', arguments: '' };
+            anthropicToolBlocks.set(blockIndex, entry);
+          }
+          entry.arguments += delta.partial_json;
         }
       } else if (eventType === 'message_delta') {
         const delta = isRecord(parsed.delta) ? parsed.delta : undefined;
         if (typeof delta?.stop_reason === 'string') {
           finishReason = delta.stop_reason;
+          sawTerminal = true;
         }
         usage = mergeUsage(usage, extractUsageMetadata(parsed.usage));
       } else if (eventType === 'message_stop') {
+        sawTerminal = true;
         stopped = true;
       }
       return;
@@ -2056,7 +2951,14 @@ export async function parseProtocolSseStream(
       const candidateContent = isRecord(firstCandidate?.content) ? firstCandidate.content : undefined;
       const parts = Array.isArray(candidateContent?.parts) ? candidateContent.parts : [];
       for (const part of parts) {
-        if (!isRecord(part) || typeof part.text !== 'string' || part.text.length === 0) continue;
+        if (!isRecord(part)) continue;
+        const fnCall = isRecord(part.functionCall) ? part.functionCall : isRecord(part.function_call) ? part.function_call : undefined;
+        if (fnCall) {
+          const call = makeToolCall(fnCall.id, fnCall.name, fnCall.args ?? fnCall.arguments);
+          if (call) directToolCalls.push(call);
+          continue;
+        }
+        if (typeof part.text !== 'string' || part.text.length === 0) continue;
         if (part.thought === true) {
           reasoningContent += part.text;
         } else {
@@ -2066,6 +2968,15 @@ export async function parseProtocolSseStream(
       }
       if (typeof firstCandidate?.finishReason === 'string') {
         finishReason = firstCandidate.finishReason;
+        sawTerminal = true;
+      }
+      const promptFeedback = isRecord(parsed.promptFeedback) ? parsed.promptFeedback : undefined;
+      if (
+        typeof promptFeedback?.blockReason === 'string' &&
+        promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED'
+      ) {
+        finishReason = 'content_filter';
+        sawTerminal = true;
       }
       usage = mergeUsage(usage, extractUsageMetadata(parsed.usageMetadata));
       return;
@@ -2084,8 +2995,28 @@ export async function parseProtocolSseStream(
     } else if (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) {
       reasoningContent += delta.reasoning;
     }
+    if (delta && Array.isArray(delta.tool_calls)) {
+      delta.tool_calls.forEach((rawCall: unknown, position: number) => {
+        if (!isRecord(rawCall)) return;
+        const fn = isRecord(rawCall.function) ? rawCall.function : undefined;
+        const index =
+          typeof rawCall.index === 'number' && Number.isFinite(rawCall.index) ? rawCall.index : position;
+        let entry = openAiToolParts.get(index);
+        if (!entry) {
+          entry = { name: '', arguments: '' };
+          openAiToolParts.set(index, entry);
+        }
+        if (typeof rawCall.id === 'string' && rawCall.id.length > 0 && !entry.id) entry.id = rawCall.id;
+        if (typeof fn?.name === 'string' && fn.name.length > 0 && !entry.name) entry.name = fn.name;
+        if (typeof fn?.arguments === 'string') entry.arguments += fn.arguments;
+        else if (fn && 'arguments' in fn && fn.arguments !== undefined) {
+          entry.arguments += JSON.stringify(fn.arguments ?? {});
+        }
+      });
+    }
     if (typeof firstChoice?.finish_reason === 'string') {
       finishReason = firstChoice.finish_reason;
+      sawTerminal = true;
     }
     usage = mergeUsage(usage, extractUsageMetadata(parsed.usage));
   };
@@ -2116,11 +3047,20 @@ export async function parseProtocolSseStream(
     while (!stopped) {
       const { value, done } = await reader.read();
       if (done) {
-        buffer += decoder.decode();
+        const tail = decoder.decode();
+        rawText += tail;
+        buffer += tail;
         processBuffer(true);
         break;
       }
-      buffer += decoder.decode(value, { stream: true });
+      try {
+        streamOptions.onProgress?.();
+      } catch {
+        // Progress observers must not break stream parsing.
+      }
+      const decoded = decoder.decode(value, { stream: true });
+      rawText += decoded;
+      buffer += decoded;
       processBuffer(false);
     }
   } finally {
@@ -2136,10 +3076,26 @@ export async function parseProtocolSseStream(
     }
   }
 
-  return {
-    content,
-    ...(reasoningContent ? { reasoningContent } : {}),
-    ...(usage ? { usage } : {}),
-    ...(finishReason ? { finishReason } : {}),
-  };
+  if (!sawTerminal) {
+    throw new ProviderResponseError('流式响应未收到结束标记（可能被网络中断或截断）', {
+      status: 502,
+      retryable: true,
+      providerMessage: 'stream ended without terminal marker',
+    });
+  }
+
+  const toolCalls = collectToolCalls();
+  return finalizeParsedResponse(
+    {
+      content,
+      ...(reasoningContent ? { reasoningContent } : {}),
+      ...(toolCalls.length ? { toolCalls } : {}),
+      ...(usage ? { usage } : {}),
+      ...(finishReason ? { finishReason } : {}),
+    },
+    {
+      allowEmpty,
+      rawText: streamOptions.includeRawText === true && rawText.length > 0 ? rawText : undefined,
+    },
+  );
 }

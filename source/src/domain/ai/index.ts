@@ -21,7 +21,9 @@ export {
 export {
   estimateTextTokens,
   estimateMessagesTokens,
+  effectiveContextBudgetTokens,
   trimMessagesToContextLimit,
+  type TrimMessagesOptions,
 } from './token-trimmer';
 
 export {
@@ -46,6 +48,13 @@ export {
   isRetryableHttpStatus,
   stripManagedClientHeaders,
   applyNonPrefillSupport,
+  assertSafeHttpEndpoint,
+  normalizeFinishReason,
+  isIncompleteFinishReason,
+  parseGeminiModel,
+  geminiRejectsTrailingModelTurn,
+  adaptGeminiReasoningEffort,
+  rewriteTrailingAssistantForGemini,
   buildOpencodeSessionHeader,
   buildUniqueSessionHeader,
   buildCustomIncludeHeaderLines,
@@ -55,6 +64,7 @@ export {
   detectEmbeddedProviderError,
   formatFromProtocol,
   parseHeaderLines,
+  parseHeaderLinesStrict,
   resolveCustomApiFormat,
   usesAnthropicApiKey,
   usesGoogleGeminiApiKey,
@@ -66,9 +76,14 @@ export {
   type TavernProxyRequestOptions,
   type ProtocolRequest,
   type ParsedProtocolResponse,
+  type ParsedGeminiModel,
+  type ParseProtocolResponseOptions,
+  type ParseSseStreamOptions,
 } from './protocol-adapter';
 
 export {
   AiGatewayService,
   type AiGatewayOptions,
+  type AiCallLogStartEvent,
+  type AiCallLogFinishEvent,
 } from './ai-gateway';

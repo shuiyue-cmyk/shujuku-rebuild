@@ -13,7 +13,9 @@ import type {
   TemplatePresetRecord,
 } from '../contracts';
 import {
+  findApiPresetByIdOrName,
   isFeaturePresetRole,
+  makeUniqueApiPresetId,
   normalizeApiPreset,
   upsertApiPresetInProfile,
 } from './api-preset-manager';
@@ -126,11 +128,180 @@ function createMutableProfileDraft(): MutableSettingsDraft['profiles'][string] {
   };
 }
 
+const CREDENTIAL_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'api-key',
+  'cookie',
+  'set-cookie',
+  'x-auth-token',
+  'x-access-token',
+  'x-session-token',
+  'x-csrf-token',
+]);
+
+function normalizeKeyForMatch(key: string): string {
+  return key.trim().toLowerCase().replace(/[-_\s]/g, '');
+}
+
+function isCredentialHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (CREDENTIAL_HEADER_NAMES.has(lower)) {
+    return true;
+  }
+  return (
+    /(^|[-_])(api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|passwd|credential)([-_]|$)/.test(lower) ||
+    lower.endsWith('-token') ||
+    lower.endsWith('_token')
+  );
+}
+
+/** True for field keys whose string values are credentials (apiKey, embeddingApiKey, *token, *secret, authorization, …). */
+function isCredentialFieldKey(key: string): boolean {
+  const normalized = normalizeKeyForMatch(key);
+  if (normalized === 'apikey' || normalized.endsWith('apikey')) return true;
+  if (normalized === 'authorization' || normalized === 'proxyauthorization') return true;
+  if (normalized === 'cookie' || normalized === 'setcookie') return true;
+  if (normalized === 'password' || normalized.endsWith('password') || normalized.endsWith('passwd')) return true;
+  if (normalized.endsWith('secret')) return true;
+  if (normalized.endsWith('token')) return true;
+  return false;
+}
+
+function isHeaderFieldKey(key: string): boolean {
+  const normalized = normalizeKeyForMatch(key);
+  return (
+    normalized === 'customheaders' ||
+    normalized === 'requestheaders' ||
+    normalized === 'requestheadersraw' ||
+    normalized === 'customincludeheaders' ||
+    normalized === 'headers'
+  );
+}
+
+function maskCredentialHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    out[key] = isCredentialHeaderName(key) ? '' : value;
+  }
+  return out;
+}
+
+/** Line-wise credential scrubbing for raw `Key: Value` header text (also handles JSON-object header text). */
+export function scrubHeaderText(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isPlainRecord(parsed)) {
+        const scrubbed: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(parsed)) {
+          scrubbed[key] = isCredentialHeaderName(key) ? '' : value;
+        }
+        return JSON.stringify(scrubbed);
+      }
+    } catch {
+      // Fall through to line-wise scrubbing.
+    }
+  }
+  return text
+    .split(/\r?\n/)
+    .map(line => {
+      const clean = line.trim();
+      if (!clean) return line;
+      const jsonMatch = clean.match(/^"([^"]+)"\s*:\s*(.*)$/);
+      if (jsonMatch && isCredentialHeaderName(jsonMatch[1]!)) {
+        return `"${jsonMatch[1]}": ""`;
+      }
+      const colonIdx = clean.indexOf(':');
+      if (colonIdx >= 1) {
+        const key = clean.slice(0, colonIdx).replace(/^["']|["']$/g, '').trim();
+        if (isCredentialHeaderName(key)) {
+          return `${key}:`;
+        }
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+/**
+ * Deep-clones a value while redacting credential-like string fields at any
+ * depth: `*apiKey*`, `*token` (but not numeric thresholds), `*secret*`,
+ * passwords, Authorization/Cookie fields, and credential headers inside
+ * header records/raw header text. Used for `includeApiKeys: false` exports.
+ */
+export function redactSecretsDeep<T>(value: T): T {
+  const seen = new WeakMap<object, unknown>();
+  const scrub = (input: unknown): unknown => {
+    if (input === null || typeof input !== 'object') {
+      return input;
+    }
+    const obj = input as object;
+    if (seen.has(obj)) {
+      return seen.get(obj);
+    }
+    if (Array.isArray(input)) {
+      const out: unknown[] = [];
+      seen.set(obj, out);
+      for (let i = 0; i < input.length; i += 1) {
+        out.push(scrub(input[i]));
+      }
+      return out;
+    }
+    if (!isPlainRecord(input)) {
+      return deepCloneValue(input, seen);
+    }
+    const out: Record<string, unknown> = {};
+    seen.set(obj, out);
+    for (const [key, entryValue] of Object.entries(input)) {
+      if (isHeaderFieldKey(key)) {
+        if (typeof entryValue === 'string') {
+          out[key] = scrubHeaderText(entryValue);
+          continue;
+        }
+        if (isPlainRecord(entryValue)) {
+          const headers: Record<string, string> = {};
+          for (const [headerKey, headerValue] of Object.entries(entryValue)) {
+            headers[headerKey] = typeof headerValue === 'string' ? headerValue : String(headerValue ?? '');
+          }
+          out[key] = maskCredentialHeaders(headers);
+          continue;
+        }
+      }
+      if (
+        isCredentialFieldKey(key) &&
+        (typeof entryValue === 'string' || typeof entryValue === 'number')
+      ) {
+        out[key] = '';
+        continue;
+      }
+      out[key] = scrub(entryValue);
+    }
+    return out;
+  };
+  return scrub(value) as T;
+}
+
 function redactApiPreset(preset: ApiPresetConfig, includeApiKeys: boolean): ApiPresetConfig {
+  if (includeApiKeys) {
+    return {
+      ...preset,
+      customHeaders: { ...preset.customHeaders },
+      extraPrompts: {
+        scopeGuardTargets: [...preset.extraPrompts.scopeGuardTargets],
+        safetyReviewTargets: [...preset.extraPrompts.safetyReviewTargets],
+      },
+    };
+  }
   return {
     ...preset,
-    apiKey: includeApiKeys ? preset.apiKey : '',
-    customHeaders: { ...preset.customHeaders },
+    apiKey: '',
+    customHeaders: maskCredentialHeaders({ ...preset.customHeaders }),
+    ...(preset.requestHeadersRaw !== undefined
+      ? { requestHeadersRaw: scrubHeaderText(preset.requestHeadersRaw) }
+      : {}),
     extraPrompts: {
       scopeGuardTargets: [...preset.extraPrompts.scopeGuardTargets],
       safetyReviewTargets: [...preset.extraPrompts.safetyReviewTargets],
@@ -280,7 +451,7 @@ export function exportCombinedSettingsBundle(
       activeTemplatePresetName: profile.activeTemplatePresetName,
       tableUpdateLocks: deepCloneValue(profile.tableUpdateLocks),
       specialIndexLocks: deepCloneValue(profile.specialIndexLocks),
-      sections: deepCloneValue(profile.sections),
+      sections: includeApiKeys ? deepCloneValue(profile.sections) : redactSecretsDeep(profile.sections),
     };
   }
 
@@ -294,7 +465,7 @@ export function exportCombinedSettingsBundle(
     version: snapshot.version,
     activeIsolationCode: snapshot.activeIsolationCode,
     apiKeysIncluded: includeApiKeys,
-    globalMeta: deepCloneValue(snapshot.globalMeta),
+    globalMeta: includeApiKeys ? deepCloneValue(snapshot.globalMeta) : redactSecretsDeep(snapshot.globalMeta),
     profiles: profilesOut,
     customTemplates: { ...snapshot.customTemplates },
     templatePresets: templatePresetsOut,
@@ -304,17 +475,19 @@ export function exportCombinedSettingsBundle(
 function importProfilePresetsAndFields(
   target: MutableSettingsDraft['profiles'][string],
   rawProfile: Readonly<Record<string, unknown>>,
-  bundleRedacted: boolean,
+  preserveExistingKeys: boolean,
   warnings: string[],
   label: string,
 ): number {
   let importedPresets = 0;
 
   if (Array.isArray(rawProfile['apiPresets'])) {
-    const existingKeysById = new Map<string, string>();
+    const existingById = new Map<string, ApiPresetConfig>();
+    const existingByName = new Map<string, ApiPresetConfig>();
     for (const existing of target.apiPresets) {
-      if (existing.apiKey) {
-        existingKeysById.set(existing.id, existing.apiKey);
+      existingById.set(existing.id, existing);
+      if (existing.name && !existingByName.has(existing.name)) {
+        existingByName.set(existing.name, existing);
       }
     }
 
@@ -324,12 +497,39 @@ function importProfilePresetsAndFields(
         warnings.push(`Skipped invalid API preset at ${label}.apiPresets[${i}].`);
         continue;
       }
-      let normalized = normalizeApiPreset(rawPreset);
-      if (bundleRedacted && !normalized.apiKey && existingKeysById.has(normalized.id)) {
-        normalized = {
-          ...normalized,
-          apiKey: existingKeysById.get(normalized.id)!,
-        };
+      let normalized = normalizeApiPreset(rawPreset, `preset_${i + 1}`);
+      // Never let two distinct presets collapse onto one generated ID (e.g.
+      // non-ASCII names). An explicitly imported ID matching an existing
+      // preset is a rename/update of that preset, not a collision.
+      const hasExplicitId = typeof rawPreset['id'] === 'string' && rawPreset['id'].trim() !== '';
+      const idCollision = target.apiPresets.find(p => p.id === normalized.id);
+      if (!hasExplicitId && idCollision && idCollision.name !== normalized.name) {
+        normalized = { ...normalized, id: makeUniqueApiPresetId(target.apiPresets, normalized.id) };
+      }
+      if (preserveExistingKeys) {
+        const existing = existingById.get(normalized.id) ?? existingByName.get(normalized.name);
+        if (existing) {
+          const mergedHeaders: Record<string, string> = { ...normalized.customHeaders };
+          for (const [headerKey, headerValue] of Object.entries(existing.customHeaders)) {
+            if (!isCredentialHeaderName(headerKey)) continue;
+            const presentKey = Object.keys(mergedHeaders).find(
+              key => key.toLowerCase() === headerKey.toLowerCase() && mergedHeaders[key],
+            );
+            if (!presentKey) {
+              mergedHeaders[headerKey] = headerValue;
+            }
+          }
+          normalized = {
+            ...normalized,
+            apiKey: normalized.apiKey || existing.apiKey,
+            customHeaders: mergedHeaders,
+            ...(normalized.requestHeadersRaw?.trim()
+              ? {}
+              : existing.requestHeadersRaw !== undefined
+                ? { requestHeadersRaw: existing.requestHeadersRaw }
+                : {}),
+          };
+        }
       }
       upsertApiPresetInProfile(target, normalized);
       importedPresets += 1;
@@ -338,10 +538,15 @@ function importProfilePresetsAndFields(
 
   if (typeof rawProfile['activeApiPresetId'] === 'string') {
     const candidate = rawProfile['activeApiPresetId'].trim();
-    if (!candidate || target.apiPresets.some(p => p.id === candidate)) {
-      target.activeApiPresetId = candidate;
+    if (!candidate) {
+      target.activeApiPresetId = '';
     } else {
-      warnings.push(`Ignored unknown activeApiPresetId "${candidate}" in ${label}.`);
+      const matched = findApiPresetByIdOrName(target.apiPresets, candidate);
+      if (matched) {
+        target.activeApiPresetId = matched.id;
+      } else {
+        warnings.push(`Ignored unknown activeApiPresetId "${candidate}" in ${label}.`);
+      }
     }
   }
 
@@ -350,6 +555,9 @@ function importProfilePresetsAndFields(
       if (!isFeaturePresetRole(role)) continue;
       if (typeof id === 'string' && id.trim()) {
         target.featurePresetIds[role as FeaturePresetRole] = id.trim();
+      } else if (id === null || typeof id === 'string') {
+        // Explicit empty/null means "unbind this role" on import.
+        delete target.featurePresetIds[role as FeaturePresetRole];
       }
     }
   }
@@ -421,7 +629,9 @@ export function importCombinedSettingsBundle(
     return { importedPresets: 0, importedTemplates: 0, warnings };
   }
 
-  const bundleRedacted = bundle['apiKeysIncluded'] === false;
+  // Conservative: only a bundle explicitly flagged `apiKeysIncluded: true`
+  // may overwrite existing keys with empty values; missing/false preserves them.
+  const preserveExistingKeys = bundle['apiKeysIncluded'] !== true;
   let importedPresets = 0;
   let importedTemplates = 0;
 
@@ -436,7 +646,22 @@ export function importCombinedSettingsBundle(
     if (gm['vectorMemoryConfigGlobal'] === null) {
       draft.globalMeta.vectorMemoryConfigGlobal = null;
     } else if (isPlainRecord(gm['vectorMemoryConfigGlobal'])) {
-      draft.globalMeta.vectorMemoryConfigGlobal = deepCloneValue(gm['vectorMemoryConfigGlobal']);
+      const importedVector = deepCloneValue(gm['vectorMemoryConfigGlobal']) as Record<string, unknown>;
+      const existingVector = draft.globalMeta.vectorMemoryConfigGlobal;
+      if (preserveExistingKeys && isPlainRecord(existingVector)) {
+        for (const [key, value] of Object.entries(existingVector)) {
+          const importedValue = importedVector[key];
+          if (
+            isCredentialFieldKey(key) &&
+            (importedValue === undefined || importedValue === '' || importedValue === null) &&
+            typeof value === 'string' &&
+            value !== ''
+          ) {
+            importedVector[key] = value;
+          }
+        }
+      }
+      draft.globalMeta.vectorMemoryConfigGlobal = importedVector;
     }
     if (Array.isArray(gm['isolationCodeList'])) {
       const merged = new Set<string>(draft.globalMeta.isolationCodeList);
@@ -470,7 +695,7 @@ export function importCombinedSettingsBundle(
       importedPresets += importProfilePresetsAndFields(
         draft.profiles[code]!,
         rawProfile,
-        bundleRedacted,
+        preserveExistingKeys,
         warnings,
         `profiles["${code}"]`,
       );
@@ -484,7 +709,7 @@ export function importCombinedSettingsBundle(
     importedPresets += importProfilePresetsAndFields(
       draft.profiles[targetCode]!,
       bundle,
-      bundleRedacted,
+      preserveExistingKeys,
       warnings,
       'root',
     );

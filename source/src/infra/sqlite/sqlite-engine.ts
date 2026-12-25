@@ -20,7 +20,7 @@ import type {
 import { NOOP_LOGGER } from '../../core/contracts';
 import { quoteSqlIdentifier } from '../../core/sheet-identity';
 import { splitSqlStatements, validateReadOnlySql } from '../../core/sql-normalizer';
-import { decodeInlineWasmBinary, resolveSqlWasmUrl } from './wasm-locator';
+import { decodeGlobalInlineWasmBinary, resolveSqlWasmUrl } from './wasm-locator';
 
 export class SqliteRuntimeUnavailableError extends Error {
   readonly causeError?: unknown;
@@ -55,7 +55,9 @@ export interface SqliteEngineOptions {
   readonly locateFile?: (file: string) => string;
   /**
    * Explicitly opt in to reading `globalThis.__ACU_SQLITE_WASM_BASE64__` when
-   * `wasmBinary` and `sqlJsLoader` are not provided. Defaults to `false`.
+   * `wasmBinary` and `sqlJsLoader` are not provided. Defaults to `true`
+   * (set `false` to force the `locateFile` path); in `wasm` bundle mode a
+   * missing inline binary fails loudly either way.
    */
   readonly allowGlobalWasmBase64?: boolean;
   /** Enforce `PRAGMA foreign_keys = ON` on open/init. Defaults to `true`. */
@@ -91,6 +93,42 @@ function toMutableParams(
   return params.slice();
 }
 
+// ─── Module-level shared sql.js runtime ─────────────────────────────────────
+// Baseline `d681465c` shared one initialized runtime across all engines;
+// without it every legacy-migration engine re-decoded the ~1.5MB inline WASM
+// and re-ran `initSqlJs` (WebView stalls on multi-slot chats). The cache is
+// keyed by loader/binary/locateFile identity; failures evict so retries work.
+
+const sharedRuntimePromises = new Map<string, Promise<SqlJsStatic>>();
+const sharedIdentityIds = new WeakMap<object, number>();
+let sharedIdentitySeq = 0;
+
+function identityId(value: object): number {
+  const existing = sharedIdentityIds.get(value);
+  if (existing !== undefined) return existing;
+  sharedIdentitySeq += 1;
+  sharedIdentityIds.set(value, sharedIdentitySeq);
+  return sharedIdentitySeq;
+}
+
+function runtimeCacheKey(options: SqliteEngineOptions): string {
+  const loaderPart = options.sqlJsLoader ? `loader:${identityId(options.sqlJsLoader)}` : 'loader:default';
+  const wasmPart = options.wasmBinary ? `wasm:${identityId(options.wasmBinary)}` : 'wasm:none';
+  const locatePart = options.locateFile ? `locate:${identityId(options.locateFile)}` : 'locate:default';
+  const globalPart = options.allowGlobalWasmBase64 === false ? 'global:off' : 'global:on';
+  return `${loaderPart}|${wasmPart}|${locatePart}|${globalPart}`;
+}
+
+function readInjectedEngineKind(): string | null {
+  try {
+    // Dot access is required so Rollup replace injects the engine kind in bundle builds.
+    const kind = (globalThis as { __ACU_SQLITE_ENGINE__?: string }).__ACU_SQLITE_ENGINE__;
+    return typeof kind === 'string' && kind.trim() ? kind.trim().toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 export class SqliteEngine implements ISqliteEngine {
   private readonly options: SqliteEngineOptions;
   private readonly logger: Logger;
@@ -115,26 +153,35 @@ export class SqliteEngine implements ISqliteEngine {
       return this.sqlJs;
     }
 
-    if (this.options.sqlJsLoader) {
+    const cacheKey = runtimeCacheKey(this.options);
+    const cached = sharedRuntimePromises.get(cacheKey);
+    if (cached) {
       try {
-        const runtime = await this.options.sqlJsLoader();
-        this.sqlJs = runtime;
-        return runtime;
-      } catch (error) {
-        throw new SqliteRuntimeUnavailableError(
-          `Custom sql.js loader failed: ${toErrorMessage(error)}`,
-          error,
-        );
+        this.sqlJs = await cached;
+        return this.sqlJs;
+      } catch {
+        // Evicted below by the owning promise chain; fall through to rebuild.
       }
     }
 
-    if (typeof initSqlJs !== 'function') {
-      throw new SqliteRuntimeUnavailableError(
-        'sql.js runtime unavailable: initSqlJs is not a function.',
-      );
-    }
+    const buildPromise = (async (): Promise<SqlJsStatic> => {
+      if (this.options.sqlJsLoader) {
+        try {
+          return await this.options.sqlJsLoader();
+        } catch (error) {
+          throw new SqliteRuntimeUnavailableError(
+            `Custom sql.js loader failed: ${toErrorMessage(error)}`,
+            error,
+          );
+        }
+      }
 
-    try {
+      if (typeof initSqlJs !== 'function') {
+        throw new SqliteRuntimeUnavailableError(
+          'sql.js runtime unavailable: initSqlJs is not a function.',
+        );
+      }
+
       const locateFile =
         this.options.locateFile ??
         ((file: string) => {
@@ -148,17 +195,38 @@ export class SqliteEngine implements ISqliteEngine {
 
       if (this.options.wasmBinary) {
         config.wasmBinary = this.options.wasmBinary;
-      } else if (this.options.allowGlobalWasmBase64 === true) {
-        const decoded = await decodeInlineWasmBinary(undefined, {
-          allowGlobalFallback: true,
+      } else if (this.options.allowGlobalWasmBase64 !== false) {
+        const decoded = await decodeGlobalInlineWasmBinary({
           logger: this.logger,
         });
         if (decoded) {
           config.wasmBinary = decoded;
+        } else if (readInjectedEngineKind() === 'wasm') {
+          // Single-file wasm builds must never silently degrade to a
+          // network `locateFile` fetch (ambiguous 404s in WebView2).
+          throw new SqliteRuntimeUnavailableError(
+            'Inline SQLite WASM binary (__ACU_SQLITE_WASM_BASE64__) is missing in a wasm-engine bundle.',
+          );
         }
+      } else if (readInjectedEngineKind() === 'wasm' && !this.options.locateFile) {
+        throw new SqliteRuntimeUnavailableError(
+          'Inline SQLite WASM binary (__ACU_SQLITE_WASM_BASE64__) is missing in a wasm-engine bundle.',
+        );
       }
 
-      const runtime = await initSqlJs(config);
+      return (await initSqlJs(config)) as SqlJsStatic;
+    })();
+
+    const tracked = buildPromise.catch((error: unknown) => {
+      if (sharedRuntimePromises.get(cacheKey) === tracked) {
+        sharedRuntimePromises.delete(cacheKey);
+      }
+      throw error;
+    });
+    sharedRuntimePromises.set(cacheKey, tracked);
+
+    try {
+      const runtime = await tracked;
       this.sqlJs = runtime;
       return runtime;
     } catch (error) {
@@ -325,6 +393,13 @@ export class SqliteEngine implements ISqliteEngine {
     const db = this.requireDb();
     db.run(sql, toMutableParams(params));
     const changes = db.getRowsModified();
+    // `last_insert_rowid()` is only meaningful after INSERT/REPLACE; querying
+    // it after every UPDATE/DELETE (stale value) doubles per-row cost in bulk
+    // hydration paths for no benefit.
+    const keyword = sql.trim().toUpperCase();
+    if (!keyword.startsWith('INSERT') && !keyword.startsWith('REPLACE')) {
+      return { changes };
+    }
     const rowidResult = db.exec('SELECT last_insert_rowid();');
     const rawRowid = rowidResult[0]?.values[0]?.[0];
     const lastInsertRowid =
@@ -334,6 +409,32 @@ export class SqliteEngine implements ISqliteEngine {
       return { changes, lastInsertRowid };
     }
     return { changes };
+  }
+
+  /**
+   * Executes one prepared statement for many parameter rows (single
+   * prepare/bind/reset loop, no per-row `last_insert_rowid` query).
+   * Transaction management stays with the caller. Returns rows executed.
+   */
+  runMany(sql: string, paramsList: readonly (readonly SqlCellValue[])[]): number {
+    const db = this.requireDb();
+    if (paramsList.length === 0) {
+      return 0;
+    }
+    const stmt = db.prepare(sql);
+    let executed = 0;
+    try {
+      for (const params of paramsList) {
+        const mutable = toMutableParams(params) ?? [];
+        stmt.run(mutable);
+        executed += 1;
+      }
+      return executed;
+    } catch (error) {
+      throw new Error(`runMany failed after ${executed} row(s): ${toErrorMessage(error)}`);
+    } finally {
+      stmt.free();
+    }
   }
 
   runBatch(statements: readonly string[]): BatchResult {

@@ -466,9 +466,10 @@ describe('TauriTavernHostGateway', () => {
       expect(gw.isWorldbookAvailable()).toBe(true);
       expect(await gw.listWorldbooks()).toEqual([realName]);
       expect(await gw.resolveRawWorldbookName('Lore')).toBe(realName);
+      // Binding names keep their raw form (never trimmed); only empty/dupes drop.
       expect(await gw.getCharacterWorldbookBinding()).toEqual({
-        primary: realName.trim(),
-        additional: ['Extra'],
+        primary: realName,
+        additional: [' Extra ', 'Extra'],
       });
 
       const entries = await gw.getWorldbookEntries('Lore');
@@ -640,9 +641,10 @@ describe('TauriTavernHostGateway', () => {
       expect(await gw.bindWorldbookToCharacter('NewBook')).toBe(false);
     });
 
-    it('supports setExtensionPrompt, bare-TT world_names, extra_books, createWorldbook, and bindWorldbookToCharacter', async () => {
+    it('supports setExtensionPrompt, bare-TT world_names, legacy extra_books read, createWorldbook, and bindWorldbookToCharacter failure without a verified host module', async () => {
       const setExtensionPrompt = vi.fn();
       const saveWorldInfo = vi.fn(async () => {});
+      const updateWorldInfoList = vi.fn(async () => {});
       const saveCharacter = vi.fn(async () => {});
       const character: Record<string, unknown> = {
         name: 'Alice',
@@ -659,6 +661,7 @@ describe('TauriTavernHostGateway', () => {
         world_names: ['PrimaryBook', 'ExtraOne', 'ExtraTwo'],
         setExtensionPrompt,
         saveWorldInfo,
+        updateWorldInfoList,
         saveCharacter,
       });
       const gw = new TauriTavernHostGateway({ getWindow: () => win });
@@ -680,13 +683,16 @@ describe('TauriTavernHostGateway', () => {
             '0': expect.objectContaining({ comment: 'Seed', content: 'Body', uid: 0 }),
           }),
         }),
+        true,
       );
+      expect(updateWorldInfoList).toHaveBeenCalledTimes(1);
 
-      expect(await gw.bindWorldbookToCharacter('CreatedBook')).toBe(true);
-      expect(saveCharacter).toHaveBeenCalledTimes(1);
-      expect(await gw.getCharacterWorldbookBinding()).toEqual({
-        primary: 'PrimaryBook',
-        additional: ['ExtraOne', 'CreatedBook'],
+      // No TavernHelper and no verified host world-info module in this mock:
+      // binding must fail honestly instead of faking success via extra_books.
+      expect(await gw.bindWorldbookToCharacter('CreatedBook')).toBe(false);
+      expect(saveCharacter).not.toHaveBeenCalled();
+      expect(character['data']).toMatchObject({
+        extensions: { extra_books: ['ExtraOne'] },
       });
     });
   });

@@ -15,7 +15,7 @@
  * 5) 主容器长期缺失时走备用入口：挂 wandButton 同宿主 #leftSendForm 旁。
  * 任一路径成功即一次性注入（重复进入幂等）；双锚点缺失则放弃并记错。
  */
-import { getUiLogger, isTauriRuntime, readPanelRuntimeSnapshot } from '../../ui-bridge';
+import { awaitTauriReady, getUiLogger, isTauriRuntime, readPanelRuntimeSnapshot } from '../../ui-bridge';
 import { getAcuHostDocument, getAcuHostWindow, getAcuHostSource } from './host-document';
 import { openAcuV2App } from './mount';
 
@@ -51,21 +51,42 @@ function resolveHostWindowRecord(): Record<string, unknown> | null {
 
 async function awaitTauriReadyBounded(win: Record<string, unknown> | null, timeoutMs: number): Promise<void> {
   if (!win) return;
-  const tauri = isRecord(win['__TAURITAVERN__']) ? win['__TAURITAVERN__'] : null;
-  const candidate = (tauri ? tauri['ready'] : undefined) ?? win['__TAURITAVERN_MAIN_READY__'];
-  if (!candidate || typeof candidate !== 'object' || !('then' in candidate)) return;
-  const thenFn = (candidate as { then?: unknown }).then;
-  if (typeof thenFn !== 'function') return;
-  await Promise.race([
-    (candidate as Promise<unknown>).then((): void => undefined, (): void => undefined),
-    new Promise<void>(resolve => {
-      globalThis.setTimeout(resolve, Math.max(0, timeoutMs));
-    }),
-  ]);
+  // Shared `getTauriReadyState` semantics: a boolean `ready: false`
+  // placeholder falls back to `__TAURITAVERN_MAIN_READY__` (never `??`).
+  await awaitTauriReady(win, Math.max(0, timeoutMs)).catch(() => false);
+}
+
+type HostAppReadyEventSource = {
+  once?: (event: string, cb: () => void) => void;
+  on?: (event: string, cb: () => void) => void;
+  removeListener?: (event: string, cb: () => void) => void;
+  off?: (event: string, cb: () => void) => void;
+};
+
+let appReadyFallbackACU: {
+  eventSource: HostAppReadyEventSource;
+  eventName: string;
+  handler: () => void;
+} | null = null;
+
+/** Removes the `on`-fallback APP_READY listener once the button is installed. */
+function unsubscribeAppReadyFallback_ACU(): void {
+  const pending = appReadyFallbackACU;
+  appReadyFallbackACU = null;
+  if (!pending) return;
+  try {
+    if (typeof pending.eventSource.removeListener === 'function') {
+      pending.eventSource.removeListener(pending.eventName, pending.handler);
+    } else if (typeof pending.eventSource.off === 'function') {
+      pending.eventSource.off(pending.eventName, pending.handler);
+    }
+  } catch {
+    // 宿主事件源注销失败不影响按钮已安装的事实。
+  }
 }
 
 function readHostEventContext(): {
-  eventSource?: { once?: (event: string, cb: () => void) => void; on?: (event: string, cb: () => void) => void };
+  eventSource?: HostAppReadyEventSource;
   eventTypes?: Record<string, string>;
 } | null {
   const hostWin = resolveHostWindowRecord();
@@ -77,7 +98,7 @@ function readHostEventContext(): {
       if (isRecord(ctx)) {
         return {
           eventSource: isRecord(ctx['eventSource'])
-            ? (ctx['eventSource'] as { once?: (event: string, cb: () => void) => void; on?: (event: string, cb: () => void) => void })
+            ? (ctx['eventSource'] as HostAppReadyEventSource)
             : undefined,
           eventTypes: isRecord(ctx['eventTypes'])
             ? (ctx['eventTypes'] as Record<string, string>)
@@ -123,6 +144,9 @@ function subscribeAppReadyOnce_ACU(): void {
       eventSource.once(appReady, handler);
     } else if (typeof eventSource.on === 'function') {
       eventSource.on(appReady, handler);
+      // `on` has no once semantics: remember the triple so it can be removed
+      // after successful injection instead of lingering on the host forever.
+      appReadyFallbackACU = { eventSource, eventName: appReady, handler };
     }
   } catch {
     // 事件源不可用：交给 MutationObserver + 短轮询兜底。
@@ -239,6 +263,7 @@ function insertFallbackOrGiveUp_ACU(): void {
 function markMenuButtonInstalled_ACU(where: string): void {
   menuButtonInstalled_ACU = true;
   disconnectMenuButtonObserver_ACU();
+  unsubscribeAppReadyFallback_ACU();
   const logger = getUiLogger();
   logger.debug(`[ACU-V2] menu button registered into ${where}`);
   try {

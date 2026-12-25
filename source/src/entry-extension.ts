@@ -27,7 +27,11 @@ import {
   normalizeScriptUrl,
   notifyTableFillRunEnded,
   notifyTauriVersionIfOutdated,
+  readBuildStamp,
+  readBuildVersion,
+  showHostToast,
   waitForHostReady,
+  type ApiCallToolCall,
 } from './ui-bridge';
 
 const APP_V2_ROOT_ID = 'acu-app-v2';
@@ -135,6 +139,19 @@ function installGlobalErrorCapture(logBuffer: UiLogBuffer): void {
 // Install global error capture at module top level so early bootstrap failures are captured.
 installGlobalErrorCapture(topLevelLogBuffer);
 
+// Publish build metadata on the global slot so dynamic readers (Debug export)
+// observe the same values the build-badge/watermark path uses. The readers
+// themselves use literal dot access so the rollup replace step inlines them.
+try {
+  const buildGlobals = globalThis as unknown as Record<string, unknown>;
+  const buildVersion = readBuildVersion();
+  if (buildVersion !== 'unknown') buildGlobals['__ACU_BUILD_VERSION__'] = buildVersion;
+  const buildStamp = readBuildStamp();
+  if (buildStamp !== 'dev') buildGlobals['__ACU_BUILD_STAMP__'] = buildStamp;
+} catch {
+  // Build metadata is diagnostic only; never block startup on it.
+}
+
 async function extensionMain(): Promise<void> {
   const hostWin = resolveHostWindow();
   const hostDoc = (hostWin['document'] as Document | undefined) ?? null;
@@ -191,7 +208,20 @@ async function extensionMain(): Promise<void> {
             ...(event.channel === 'tavern' ? { proxyPath: event.url } : {}),
             model: event.model,
             requestHeaders: Object.entries(event.requestHeaders).map(([name, value]) => ({ name, value })),
-            requestMessages: event.requestMessages.map(m => ({ role: m.role, content: m.content })),
+            requestMessages: event.requestMessages.map(m => {
+              const rec = m as unknown as Record<string, unknown>;
+              const toolCallsRaw = Array.isArray(rec['toolCalls']) ? rec['toolCalls'] : rec['tool_calls'];
+              const toolCallIdRaw =
+                typeof rec['toolCallId'] === 'string' ? rec['toolCallId'] : rec['tool_call_id'];
+              return {
+                role: m.role,
+                content: m.content,
+                ...(Array.isArray(toolCallsRaw)
+                  ? { toolCalls: toolCallsRaw as unknown as ApiCallToolCall[] }
+                  : {}),
+                ...(typeof toolCallIdRaw === 'string' ? { toolCallId: toolCallIdRaw } : {}),
+              };
+            }),
             requestBody: event.requestBody,
           });
           uiLogIdMap.set(event.logId, uiId);
@@ -200,9 +230,23 @@ async function extensionMain(): Promise<void> {
           const uiId = uiLogIdMap.get(event.logId);
           if (uiId === undefined) return;
           uiLogIdMap.delete(event.logId);
+          // Cross-wave contract (W1-E domain/ai): the finish event may carry
+          // `responseText` / `responseToolCalls`; forward them when present.
+          // Until the gateway emits them, `responseRawText` holds the parsed
+          // content, so it doubles as the reply-text fallback for previews.
+          const finishRec = event as unknown as Record<string, unknown>;
+          const responseToolCallsRaw = finishRec['responseToolCalls'];
+          const responseText =
+            typeof finishRec['responseText'] === 'string'
+              ? (finishRec['responseText'] as string)
+              : event.responseRawText;
           apiCallLogStore.finish(uiId, {
             status: event.status,
             ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
+            ...(responseText !== undefined ? { responseText } : {}),
+            ...(Array.isArray(responseToolCallsRaw)
+              ? { responseToolCalls: responseToolCallsRaw as unknown as ApiCallToolCall[] }
+              : {}),
             ...(event.responseRawText !== undefined ? { responseRawText: event.responseRawText } : {}),
             ...(event.reasoningText !== undefined ? { reasoningText: event.reasoningText } : {}),
             ...(event.usage !== undefined ? { usage: event.usage } : {}),
@@ -213,31 +257,54 @@ async function extensionMain(): Promise<void> {
     });
     bindUiBridge(runtime, { logBuffer, apiCallLogStore, surfaceRegistry });
 
-    // 4. Apply saved theme to host surfaces, install build badge once, register v2 UI shell & hooks.
+    // 4. Apply saved theme to host surfaces and install the build badge.
+    //    (Badge stays hidden until the panel first opens.)
     applySavedThemeToHostSurfaces_ACU();
     try {
       installGlobalBuildBadge(hostDoc);
     } catch {
       // Watermark failure must never block startup.
     }
-    bootstrapAcuV2();
 
-    // Non-blocking TauriTavern version gate check AFTER theme/v2 shell mount.
-    void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
-
-    // 5. Start runtime: legacy settings migration → sql.js init → active chat session
-    //    (still mounts AutoCardUpdaterAPI even when chat length is 0 and tracks CHAT_CHANGED)
-    //    → HostEventRouter & CompletionCompatController → window.AutoCardUpdaterAPI.
+    // 5. Start runtime FIRST: legacy settings migration → sql.js init → active
+    //    chat session (still mounts AutoCardUpdaterAPI even when chat length
+    //    is 0 and tracks CHAT_CHANGED) → HostEventRouter &
+    //    CompletionCompatController → window.AutoCardUpdaterAPI. The v2 shell
+    //    (menu button + surface hooks) is only registered after a successful
+    //    start so a failed boot never leaves a clickable button bound to a
+    //    half-initialized runtime.
     await runtime.start();
+
+    // 6. Register v2 UI shell & hooks, then run the non-blocking TauriTavern
+    //    version gate check AFTER theme/v2 shell mount.
+    bootstrapAcuV2();
+    void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
   } catch (error: unknown) {
-    if (!isPreviousInstanceDomRootAlive(hostWin)) {
-      releaseInstanceMark(hostWin);
+    const detail = formatThrownError(error);
+    logBuffer.error(`[插件启动] 初始化失败: ${detail}`);
+    try {
+      showHostToast(
+        {
+          kind: 'error',
+          text: 'UnbirthDB 初始化失败，功能暂不可用。请打开 Debug 面板导出日志后反馈（启动失败已记入日志）。',
+          durationMs: 8_000,
+        },
+        hostDoc,
+      );
+    } catch {
+      // Toast is best-effort; the log buffer entry above is the durable record.
     }
+    releaseInstanceMark(hostWin);
     throw error;
   }
 }
 
 extensionMain().catch((error: unknown) => {
   const detail = formatThrownError(error);
+  try {
+    topLevelLogBuffer.error(`[插件启动] 初始化失败: ${detail}`);
+  } catch {
+    // Logging must never mask the console report.
+  }
   console.error(`[UnbirthDB][插件启动] 初始化失败: ${detail}`);
 });

@@ -92,8 +92,10 @@ export interface FetchOpencodeGoUsageOptions {
 
 /**
  * Fetches OpenCode Go subscription usage meters (`rolling`, `weekly`, `monthly`).
- * Returns `null` for non-Go endpoints, unsafe URLs, HTTP errors (e.g. 401/403),
- * or unrecognizable response shapes.
+ * Returns `null` only for non-Go endpoints and unsafe (non-strict-HTTPS) URLs.
+ * HTTP/auth/format/timeout failures throw descriptive errors so callers can
+ * distinguish "not a Go endpoint" from "query failed" (parity with the
+ * ui-bridge facade implementation).
  */
 export async function fetchOpencodeGoUsage(
   endpointUrl: string,
@@ -141,28 +143,37 @@ export async function fetchOpencodeGoUsage(
       },
     });
 
+    if (response.status === 401) {
+      throw new Error('API 密钥无效');
+    }
+    if (response.status === 403) {
+      throw new Error('这个密钥所在的账号没有订阅 OpenCode Go');
+    }
     if (!response.ok) {
-      return null;
+      throw new Error(`查询失败（HTTP ${response.status}）`);
     }
 
     const body: unknown = await response.json().catch((): null => null);
     if (!isRecord(body) || !isRecord(body.usage)) {
-      return null;
+      throw new Error('返回格式无法识别，接口可能已变更');
     }
 
     const rolling = parseMeter(body.usage.rolling);
     const weekly = parseMeter(body.usage.weekly);
     const monthly = parseMeter(body.usage.monthly);
     if (!rolling || !weekly || !monthly) {
-      return null;
+      throw new Error('返回格式无法识别，接口可能已变更');
     }
 
     return { rolling, weekly, monthly };
-  } catch {
-    if (timedOut || options.signal?.aborted) {
-      return null;
+  } catch (err: unknown) {
+    if (timedOut) {
+      throw new Error('查询超时');
     }
-    return null;
+    if (options.signal?.aborted) {
+      throw err instanceof Error ? err : new Error('Operation aborted');
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onExternalAbort);
