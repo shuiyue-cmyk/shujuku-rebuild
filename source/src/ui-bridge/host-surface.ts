@@ -6,7 +6,7 @@
  * Zero legacy imports, zero `any`.
  */
 
-import { ACU_HOST_SURFACE_CLASS } from './constants';
+import { ACU_HOST_SURFACE_CLASS, TT_MOBILE_SURFACE, applyTtMobileSurface } from './constants';
 
 export type UiToastKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -80,6 +80,7 @@ export function showHostToast(payload: UiToastPayload, doc?: Document | null): b
       container = targetDoc.createElement('div');
       container.id = HOST_TOAST_CONTAINER_ID;
       container.className = `acu-host-toast-container ${ACU_HOST_SURFACE_CLASS}`;
+      applyTtMobileSurface(container, TT_MOBILE_SURFACE.Backdrop);
       container.setAttribute('aria-live', 'polite');
       container.style.cssText = [
         'position:fixed',

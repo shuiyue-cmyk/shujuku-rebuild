@@ -124,6 +124,133 @@ function ensureSheetDdl(sheet: any, sheetKey: string): TableSheet {
   return next;
 }
 
+function hasNonEmptyCell(value: unknown): boolean {
+  return value !== null && value !== undefined && String(value).trim().length > 0;
+}
+
+function getHeaderList(sheet: unknown): string[] {
+  if (!sheet || typeof sheet !== 'object') return [];
+  const content = (sheet as { content?: unknown }).content;
+  if (!Array.isArray(content) || !Array.isArray(content[0])) return [];
+  return content[0].map(cell => String(cell ?? '').trim());
+}
+
+function collectDestructiveSchemaChanges(
+  baseData: Record<string, any> | null,
+  nextData: Record<string, any>,
+): VisualizerDestructiveSchemaChangeSummary {
+  const sheets: VisualizerDestructiveSchemaChangeSummary['sheets'] = [];
+  if (!baseData) return { sheets };
+
+  for (const [sheetKey, baseSheet] of Object.entries(baseData)) {
+    if (!sheetKey.startsWith('sheet_') || !baseSheet || typeof baseSheet !== 'object') continue;
+    const nextSheet = nextData[sheetKey];
+    if (!nextSheet || typeof nextSheet !== 'object') continue;
+    const baseContent = Array.isArray(baseSheet.content) ? baseSheet.content : [];
+    const baseHeaders = getHeaderList(baseSheet);
+    const nextHeaders = getHeaderList(nextSheet);
+    const nextHeaderSet = new Set(nextHeaders.map(h => h.toLowerCase()));
+    const droppedColumns: Array<{ physicalName: string; displayHeader: string; index: number }> = [];
+    let maxAffectedRows = 0;
+
+    for (let colIdx = 1; colIdx < baseHeaders.length; colIdx += 1) {
+      const header = baseHeaders[colIdx] ?? '';
+      if (!header || nextHeaderSet.has(header.toLowerCase())) continue;
+      let affected = 0;
+      for (let rowIdx = 1; rowIdx < baseContent.length; rowIdx += 1) {
+        const row = baseContent[rowIdx];
+        if (Array.isArray(row) && hasNonEmptyCell(row[colIdx])) {
+          affected += 1;
+        }
+      }
+      if (affected > 0) {
+        droppedColumns.push({
+          physicalName: header,
+          displayHeader: header,
+          index: colIdx,
+        });
+        if (affected > maxAffectedRows) maxAffectedRows = affected;
+      }
+    }
+
+    if (droppedColumns.length > 0) {
+      sheets.push({
+        sheetKey,
+        tableName: String(baseSheet.name || sheetKey),
+        droppedColumns,
+        affectedRowCount: maxAffectedRows,
+      });
+    }
+  }
+  return { sheets };
+}
+
+function collectSchemaMigrationAmbiguities(
+  baseData: Record<string, any> | null,
+  nextData: Record<string, any>,
+): VisualizerSchemaMigrationChoiceSummary[] {
+  const summaries: VisualizerSchemaMigrationChoiceSummary[] = [];
+  if (!baseData) return summaries;
+
+  for (const [sheetKey, baseSheet] of Object.entries(baseData)) {
+    if (!sheetKey.startsWith('sheet_') || !baseSheet || typeof baseSheet !== 'object') continue;
+    const nextSheet = nextData[sheetKey];
+    if (!nextSheet || typeof nextSheet !== 'object') continue;
+    const baseHeaders = getHeaderList(baseSheet).slice(1);
+    const nextHeaders = getHeaderList(nextSheet).slice(1);
+    if (baseHeaders.length === 0 || nextHeaders.length === 0) continue;
+    const baseSet = new Set(baseHeaders.map(h => h.toLowerCase()));
+    const nextSet = new Set(nextHeaders.map(h => h.toLowerCase()));
+    const removed = baseHeaders.filter(h => h && !nextSet.has(h.toLowerCase()));
+    const added = nextHeaders.filter(h => h && !baseSet.has(h.toLowerCase()));
+    if (removed.length > 0 && added.length > 0) {
+      summaries.push({
+        sheetKey,
+        message: `表「${String(baseSheet.name || sheetKey)}」同时移除了列（${removed.join('、')}）并新增了列（${added.join('、')}），请选择迁移方式。`,
+        choices: [
+          { id: 'rebase', label: '按位置重映射保留历史数据' },
+          { id: 'drop_and_add', label: '删除旧列并添加新空列' },
+        ],
+        rebaseChoiceId: 'rebase',
+      });
+    }
+  }
+  return summaries;
+}
+
+async function syncWorldbookAfterVisualizerSave(): Promise<void> {
+  const bridge = getUiBridge();
+  if (!bridge) return;
+  const host = bridge.runtime.services.host;
+  if (!host.isWorldbookAvailable()) return;
+  const catalog = bridge.runtime.services.table.getCatalog();
+  if (!catalog) return;
+  try {
+    const settings = bridge.runtime.services.settings;
+    const sections = settings.getActiveProfile().sections;
+    const wbCfg = sections['worldbookConfig'];
+    const wbRecord = wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)
+      ? (wbCfg as Record<string, unknown>)
+      : undefined;
+    const rawTarget = typeof wbRecord?.['injectionTarget'] === 'string' && wbRecord['injectionTarget'].trim()
+      ? wbRecord['injectionTarget'].trim()
+      : 'character';
+    const resolvedBook = rawTarget === 'character'
+      ? (await host.getCharacterWorldbookBinding()).primary
+      : rawTarget;
+    if (resolvedBook) {
+      const isolationKey = settings.getActiveIsolationCode();
+      await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+        catalog,
+        resolvedBook,
+        { isolationKey },
+      );
+    }
+  } catch (syncErr) {
+    getUiLogger().warn('[UDB-V3 Visualizer] worldbook sync failed:', syncErr);
+  }
+}
+
 export function useVisualizerSave(interactions: VisualizerSaveInteractions = {}) {
   const visualizer = useVisualizerStore();
   const toastStore = useToastStore();
@@ -161,6 +288,27 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
     return true;
   }
 
+  async function confirmSchemaChangesIfNeeded(orderedData: Record<string, any>): Promise<boolean> {
+    const bridge = getUiBridge();
+    const baseData = (visualizer.templateBaseData as Record<string, any> | null)
+      ?? (bridge?.runtime.services.table.getCatalog() as Record<string, any> | null);
+
+    const destructiveSummary = collectDestructiveSchemaChanges(baseData, orderedData);
+    if (destructiveSummary.sheets.length > 0 && interactions.confirmDestructiveSchemaChange) {
+      const confirmed = await interactions.confirmDestructiveSchemaChange(destructiveSummary);
+      if (!confirmed) return false;
+    }
+
+    const ambiguities = collectSchemaMigrationAmbiguities(baseData, orderedData);
+    if (ambiguities.length > 0 && interactions.requestSchemaMigrationChoice) {
+      for (const ambiguity of ambiguities) {
+        const choice = await interactions.requestSchemaMigrationChoice(ambiguity);
+        if (choice === null) return false;
+      }
+    }
+    return true;
+  }
+
   async function saveDataToCurrentMessage(): Promise<boolean> {
     return runSaving(async () => {
       if (!visualizerDraftBelongsToCurrentChat(visualizer)) {
@@ -175,11 +323,15 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         return false;
       }
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder);
+      if (!(await confirmSchemaChangesIfNeeded(orderedData))) {
+        return false;
+      }
       const ok = await persistAllSheets(orderedData, []);
       if (!ok) return false;
       if (visualizer.lockDirty) {
         await saveLockDrafts(visualizer.tableLockDrafts, orderedData);
       }
+      await syncWorldbookAfterVisualizerSave();
       visualizer.markSaved('data');
       toastStore.success('数据增量已保存到当前消息。', { muteable: false });
       return true;
@@ -196,12 +348,16 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         (visualizer.deletedSheetKeys || []).filter(key => typeof key === 'string' && key.startsWith('sheet_')),
       )];
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder);
+      if (!(await confirmSchemaChangesIfNeeded(orderedData))) {
+        return false;
+      }
       const ok = await persistAllSheets(orderedData, deletedSheetKeys);
       if (!ok) return false;
       if (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0) {
         await saveLockDrafts(visualizer.tableLockDrafts, orderedData);
       }
       migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
+      await syncWorldbookAfterVisualizerSave();
       visualizer.markSaved('template-chat');
       toastStore.success(
         deletedSheetKeys.length > 0

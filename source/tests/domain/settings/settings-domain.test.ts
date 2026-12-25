@@ -12,6 +12,7 @@ import {
   getLegacyProfileTemplateKey,
 } from '../../../src/infra/migration/legacy-types';
 import {
+  DEFAULT_TABLE_TEMPLATE_JSON,
   SettingsDomainService,
   createDefaultApiPreset,
   createDefaultAutoFillSettings,
@@ -324,7 +325,7 @@ describe('SettingsDomainService', () => {
     await service.deleteTemplatePreset('MainTpl');
     expect(service.listTemplatePresets()).toHaveLength(0);
     expect(service.getActiveProfile().activeTemplatePresetName).toBe('');
-    expect(service.getActiveTemplateJson()).toBe('');
+    expect(service.getActiveTemplateJson()).toBe(DEFAULT_TABLE_TEMPLATE_JSON);
 
     unsubscribe();
     const countBefore = received.length;
@@ -600,6 +601,148 @@ describe('SettingsDomainService', () => {
     });
     expect(snapshot.profiles['']?.sections['legacyGlobalMetaExtra']).toEqual({
       customGlobalFlag: 'kept',
+    });
+  });
+
+  it('migrates legacy { version: 1, presets: { ... } } templatePresets with double-encoded templateStr and two-level specialIndexLocks', async () => {
+    const innerTpl = JSON.stringify({ mate: { type: 'chatSheets', version: 2 }, sheet_x: { uid: 'sheet_x' } });
+    const doubleEncodedTpl = JSON.stringify(innerTpl);
+    const legacyNamespace: Record<string, unknown> = {
+      [LEGACY_STORAGE_KEY_TEMPLATE_PRESETS]: JSON.stringify({
+        version: 1,
+        presets: {
+          双层模板: {
+            templateStr: doubleEncodedTpl,
+            updatedAt: 1700000500000,
+          },
+        },
+      }),
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        specialIndexLocks: {
+          'chat-1::': { sheet_3NoMc1wI: true, sheet_other: false },
+        },
+      }),
+    };
+    const extSettings: Record<string, unknown> = { [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace };
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const snapshot = await service.load();
+
+    expect(snapshot.globalMeta.plotEnabledGlobal).toBe(true);
+    expect(snapshot.templatePresets['双层模板']).toEqual({
+      name: '双层模板',
+      templateJson: innerTpl,
+      updatedAt: 1700000500000,
+    });
+    expect(snapshot.profile.specialIndexLocks).toEqual({
+      'chat-1::': { sheet_3NoMc1wI: true, sheet_other: false },
+    });
+  });
+
+  it('auto-heals empty templatePresets and specialIndexLocks from read-only legacy namespace', async () => {
+    const innerTpl = JSON.stringify({ mate: { type: 'chatSheets', version: 2 } });
+    const legacyNamespace: Record<string, unknown> = {
+      [LEGACY_STORAGE_KEY_TEMPLATE_PRESETS]: JSON.stringify({
+        version: 1,
+        presets: {
+          HealedTpl: {
+            templateStr: JSON.stringify(innerTpl),
+            updatedAt: 1700000900000,
+          },
+        },
+      }),
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        specialIndexLocks: {
+          'chat-9::': { sheet_3NoMc1wI: true },
+        },
+      }),
+    };
+    const legacyBefore = JSON.stringify(legacyNamespace);
+    const brokenVnextSnapshot = {
+      version: 1,
+      globalMeta: {
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        summaryVectorIndexModeGlobal: false,
+        plotEnabledGlobal: true,
+        vectorMemoryConfigGlobal: null,
+      },
+      activeIsolationCode: '',
+      profiles: {
+        '': {
+          version: 1,
+          apiPresets: [],
+          activeApiPresetId: '',
+          featurePresetIds: {},
+          autoFill: createDefaultAutoFillSettings(),
+          activeTemplatePresetName: '',
+          tableUpdateLocks: {},
+          specialIndexLocks: {},
+          sections: {},
+        },
+      },
+      customTemplates: {},
+      templatePresets: {},
+      apiPresetRevision: 0,
+      migratedFromLegacy: true,
+    };
+    const extSettings: Record<string, unknown> = {
+      [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace,
+      [VNEXT_SETTINGS_NAMESPACE]: brokenVnextSnapshot,
+    };
+
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const healed = await service.load();
+
+    expect(healed.templatePresets['HealedTpl']?.templateJson).toBe(innerTpl);
+    expect(healed.profile.specialIndexLocks).toEqual({
+      'chat-9::': { sheet_3NoMc1wI: true },
+    });
+    expect(healed.apiPresetRevision).toBe(0);
+    expect(JSON.stringify(extSettings[LEGACY_SETTINGS_NAMESPACE])).toBe(legacyBefore);
+  });
+
+  it('migrates legacy named feature preset references to featurePresetIds without overriding explicit bindings', async () => {
+    const legacyNamespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        apiPresets: [
+          { id: 'p_table', name: '填表预设', apiUrl: 'https://t.example.com' },
+          { id: 'p_plot', name: '剧情预设', apiUrl: 'https://p.example.com' },
+          { id: 'p_opt', name: '优化预设', apiUrl: 'https://o.example.com' },
+          { id: 'p_agent', name: 'Agent预设', apiUrl: 'https://a.example.com' },
+          { id: 'p_skill', name: 'Skill预设', apiUrl: 'https://s.example.com' },
+          { id: 'p_support', name: '助手预设', apiUrl: 'https://sup.example.com' },
+          { id: 'p_override', name: '显式覆盖', apiUrl: 'https://ov.example.com' },
+        ],
+        featurePresetIds: {
+          plot: 'p_override',
+        },
+        tableApiPreset: '填表预设',
+        plotApiPreset: '剧情预设',
+        contentOptimizationSettings: { apiPreset: '优化预设' },
+        plotSettings: {
+          agentWorldbookControl: {
+            agentApiPreset: 'Agent预设',
+            agentSkillApiPreset: 'Skill预设',
+          },
+        },
+        supportAssistantSettings: { apiPresetName: '助手预设' },
+      }),
+    };
+    const extSettings: Record<string, unknown> = { [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace };
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const snapshot = await service.load();
+
+    expect(snapshot.profile.featurePresetIds).toEqual({
+      table: 'p_table',
+      plot: 'p_override',
+      optimization: 'p_opt',
+      agent: 'p_agent',
+      agentSkill: 'p_skill',
+      supportAssistant: 'p_support',
     });
   });
 });

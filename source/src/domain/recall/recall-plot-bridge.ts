@@ -1,7 +1,7 @@
 /**
  * domain/recall/recall-plot-bridge.ts — Pure bridge helpers deciding whether a
  * plot progression task can be delegated to chronicle recall and formatting the
- * recalled index codes into the task's expected XML tag block.
+ * recalled index codes into the task's expected XML tag block or final directive.
  *
  * Zero global mutable state, zero legacy imports.
  */
@@ -62,8 +62,14 @@ function cleanCodes(codes: readonly string[]): string[] {
 }
 
 /**
- * Formats index codes as `<recall>AM0001, AM0005</recall>` (or empty string
- * when no valid codes are provided).
+ * Formats index codes as newline-separated:
+ * ```
+ * <recall>
+ * CODE1
+ * CODE2
+ * </recall>
+ * ```
+ * (or empty string when no valid codes are provided).
  */
 export function buildRecallTagBlock(
   codes: readonly string[],
@@ -74,7 +80,38 @@ export function buildRecallTagBlock(
     return '';
   }
   const resolvedTag = tagName.trim() || RECALL_PLOT_TASK_TAG;
-  return `<${resolvedTag}>${cleaned.join(', ')}</${resolvedTag}>`;
+  return `<${resolvedTag}>\n${cleaned.join('\n')}\n</${resolvedTag}>`;
+}
+
+/**
+ * Renders the final injection message for standalone decision recall mode by
+ * replacing `$8` / `{{input}}` / `{{userInput}}` with `userInput` and
+ * `{{recall}}` with the formatted `<recall>\n...\n</recall>` block.
+ */
+export function buildDecisionRecallFinalMessage(
+  directive: string,
+  userInput: string,
+  codes: readonly string[],
+  tagName: string = RECALL_PLOT_TASK_TAG,
+): string {
+  const recallBlock = buildRecallTagBlock(codes, tagName);
+  const template = String(directive ?? '');
+  if (!template.trim()) {
+    return recallBlock;
+  }
+
+  const safeInput = String(userInput ?? '');
+  const hasRecallToken = /\{\{\s*recall\s*\}\}/i.test(template);
+  let rendered = template
+    .replace(/\$8(?![0-9A-Za-z_])/g, () => safeInput)
+    .replace(/\{\{\s*(?:input|userInput)\s*\}\}/gi, () => safeInput)
+    .replace(/\{\{\s*recall\s*\}\}/gi, () => recallBlock);
+
+  if (!hasRecallToken && recallBlock) {
+    rendered = `${rendered.trimEnd()}\n${recallBlock}`;
+  }
+
+  return rendered.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /**

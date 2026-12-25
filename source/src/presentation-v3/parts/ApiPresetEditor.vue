@@ -637,6 +637,7 @@ async function loadModelsForActive(): Promise<void> {
     apiKey: draft.apiKey,
     customApiFormat: draft.customApiFormat,
     sendChannel: draft.sendChannel,
+    requestHeaders: draft.requestHeaders,
   });
 }
 

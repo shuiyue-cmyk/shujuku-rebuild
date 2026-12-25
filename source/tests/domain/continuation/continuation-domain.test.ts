@@ -3,10 +3,13 @@ import { EpochGuard } from '../../../src/core/concurrency';
 import type { Clock } from '../../../src/core/contracts';
 import type { AiCompletionRequest, AiCompletionResult, IAiGateway } from '../../../src/domain/contracts';
 import {
+  CONTINUATION_CHAT_EXTRA_KEY,
   ContinuationDomainService,
+  ContinuationHostGenerationBridge,
   OutlineValidationError,
   compactTurnHistory,
   isResumableSession,
+  validateContinuationLoopTags,
 } from '../../../src/domain/continuation';
 import type { ContinuationSessionState, StageOutline } from '../../../src/domain/m5-contracts';
 
@@ -458,5 +461,166 @@ describe('ContinuationDomainService', () => {
     expect(domain.listSessions()).toHaveLength(0);
     expect(domain.listMaterials()).toHaveLength(0);
     expect(domain.getSession(session.sessionId)).toBeNull();
+  });
+
+  it('isolates sessions/materials by chatId, persists/loads chat[0].extra, and repairs pending materials', async () => {
+    const chatMessages: Array<Record<string, unknown>> = [{ is_user: false, mes: 'Welcome', extra: {} }];
+    let currentChatId = 'chat-A';
+    const host = {
+      isHostReady: () => true,
+      getChat: () => chatMessages as never[],
+      getChatLength: () => chatMessages.length,
+      getChatId: () => currentChatId,
+      getCharacterId: () => null,
+      getUserName: () => 'User',
+      getPersonaDescription: () => '',
+      getCurrentCharacter: () => null,
+      getExtensionSettings: () => null,
+      saveSettingsDebounced: vi.fn(),
+      saveChat: vi.fn(async () => true),
+      beginCoalescedSaveWindow: () => async () => {},
+      onPostChatSave: () => () => {},
+      setChatMessages: vi.fn(async (msgs: readonly Record<string, unknown>[]) => {
+        chatMessages.splice(0, chatMessages.length, ...msgs);
+        return true;
+      }),
+      deleteLastMessage: vi.fn(async () => true),
+      stopGeneration: vi.fn(),
+      getRequestHeaders: () => ({}),
+      onHostEvent: () => () => {},
+      emitHostEvent: vi.fn(),
+      isWorldbookAvailable: () => false,
+      listWorldbooks: async () => [],
+      resolveRawWorldbookName: async () => null,
+      getCharacterWorldbookBinding: async () => ({ primary: null, additional: [] }),
+      getWorldbookEntries: async () => [],
+      setWorldbookEntries: async () => false,
+      createWorldbookEntries: async () => false,
+      deleteWorldbookEntries: async () => false,
+    };
+
+    const aiGateway = createMockAiGateway(async () => makeCompletion('自动补足的世界观设定内容'));
+    const domain = new ContinuationDomainService({ aiGateway, host: host as never });
+
+    const sA = domain.createSession({ chatId: 'chat-A', seedOutlines: [makeOutline(0, 'A阶段', 2)] });
+    domain.upsertMaterial({ id: 'mA', moduleKey: 'world', title: 'A设定', content: 'A内容', updatedAt: 1 }, 'chat-A');
+    domain.upsertMaterial({ id: 'mB', moduleKey: 'world', title: 'B设定', content: 'B内容', updatedAt: 2 }, 'chat-B');
+
+    expect(domain.listMaterials(undefined, 'chat-A').map(m => m.id)).toEqual(['mA']);
+    expect(domain.listMaterials(undefined, 'chat-B').map(m => m.id)).toEqual(['mB']);
+
+    // Repair missing 'characters' module for chat-A
+    const repaired = await domain.repairPendingMaterials(sA.sessionId, ['world', 'characters']);
+    expect(repaired.repaired).toEqual(['characters']);
+    expect(domain.listMaterials('characters', 'chat-A')).toHaveLength(1);
+
+    // Persist to chat[0].extra.udb_v3_continuation and restore in fresh domain instance
+    expect(await domain.persistToHost('chat-A')).toBe(true);
+    const extra = chatMessages[0]?.['extra'] as Record<string, unknown>;
+    expect(extra[CONTINUATION_CHAT_EXTRA_KEY]).toBeDefined();
+
+    const restoredDomain = new ContinuationDomainService({ aiGateway, host: host as never });
+    const loaded = restoredDomain.loadFromHost('chat-A');
+    expect(loaded.sessionsLoaded).toBe(1);
+    expect(loaded.materialsLoaded).toBe(2);
+    expect(restoredDomain.getSession(sA.sessionId)?.outlines[0]?.title).toBe('A阶段');
+  });
+});
+
+describe('ContinuationHostGenerationBridge', () => {
+  it('validates loopTags/minGenerationTokens, triggers retry delete+regenerate, exhausts cleanly, and auto-continues', async () => {
+    expect(validateContinuationLoopTags('<story>hello</story>', 'story')).toBe(true);
+    expect(validateContinuationLoopTags('plain text', 'story')).toBe(false);
+
+    const deleteLastMessage = vi.fn(async () => true);
+    const triggerRegenerate = vi.fn(() => true);
+    const onTurnConfirmed = vi.fn();
+    const onTurnRetry = vi.fn();
+    const onTurnExhausted = vi.fn();
+    const onAutoContinue = vi.fn();
+
+    const bridge = new ContinuationHostGenerationBridge({
+      host: {
+        getChatId: () => 'chat-b',
+        getChat: () => [],
+        deleteLastMessage,
+        triggerRegenerate,
+      } as never,
+      estimateTokens: (t) => t.length,
+      onTurnConfirmed,
+      onTurnRetry,
+      onTurnExhausted,
+      onAutoContinue,
+      schedule: (fn) => {
+        fn();
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      },
+    });
+
+    bridge.armPendingTurn({
+      chatId: 'chat-b',
+      sessionId: 's1',
+      stageIndex: 0,
+      turnIndex: 0,
+      attemptId: 'a1',
+      loopTags: 'story',
+      minGenerationTokens: 10,
+      retryDelaySeconds: 0,
+      generationRetryLimit: 1,
+      retryCount: 0,
+      autoNextStage: true,
+      maxAutomaticStages: 2,
+      loopDelaySeconds: 0,
+    });
+
+    expect(bridge.claimsGenerationEnded({ chatId: 'chat-b' })).toBe(true);
+    expect(bridge.claimsGenerationEnded({ chatId: 'chat-b', quietLike: true })).toBe(false);
+    expect(bridge.onGenerationStarted({ chatId: 'chat-b' })).toBe(true);
+
+    // 1. Missing loopTags -> retry scheduled (deleteLastMessage + triggerRegenerate)
+    const retryRes = await bridge.onGenerationEnded({ chatId: 'chat-b', generatedText: 'no tags here' });
+    expect(retryRes.action).toBe('retry_scheduled');
+    if (retryRes.action === 'retry_scheduled') {
+      expect(retryRes.reason).toBe('missing_tags');
+      expect(retryRes.retryCount).toBe(1);
+    }
+    expect(deleteLastMessage).toHaveBeenCalledTimes(1);
+    expect(onTurnRetry).toHaveBeenCalledTimes(1);
+
+    // 2. Valid tags & sufficient tokens -> confirmed + autoContinue
+    const confirmRes = await bridge.onGenerationEnded({
+      chatId: 'chat-b',
+      generatedText: '<story>A sufficiently long continuation reply.</story>',
+    });
+    expect(confirmRes.action).toBe('confirmed');
+    if (confirmRes.action === 'confirmed') {
+      expect(confirmRes.autoContinue).toBe(true);
+    }
+    expect(onTurnConfirmed).toHaveBeenCalledTimes(1);
+    expect(onAutoContinue).toHaveBeenCalledTimes(1);
+
+    // 3. Exhaustion test
+    bridge.armPendingTurn({
+      chatId: 'chat-b',
+      sessionId: 's1',
+      stageIndex: 0,
+      turnIndex: 1,
+      attemptId: 'a2',
+      loopTags: '',
+      minGenerationTokens: 50,
+      retryDelaySeconds: 0,
+      generationRetryLimit: 0,
+      retryCount: 0,
+      autoNextStage: false,
+      maxAutomaticStages: 2,
+      loopDelaySeconds: 0,
+    });
+    const exRes = await bridge.onGenerationEnded({ chatId: 'chat-b', generatedText: 'short', tokenCount: 5 });
+    expect(exRes.action).toBe('exhausted');
+    if (exRes.action === 'exhausted') {
+      expect(exRes.reason).toBe('short_generation');
+    }
+    expect(onTurnExhausted).toHaveBeenCalledTimes(1);
+    bridge.dispose();
   });
 });

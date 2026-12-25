@@ -147,6 +147,7 @@ describe('api-preset-manager', () => {
         safetyReviewTargets: ['summary'],
       },
       promptPostProcessing: 'merge',
+      sendChannel: 'tavern',
     });
   });
 
@@ -183,7 +184,7 @@ describe('api-preset-manager', () => {
     expect(preset.temperature).toBe(2);
     expect(preset.maxTokens).toBe(8192);
     expect(preset.contextLimitTokens).toBe(200000);
-    expect(preset.maxConcurrency).toBe(1);
+    expect(preset.maxConcurrency).toBe(0);
     expect(preset.rateLimitRpm).toBe(0);
     expect(preset.customHeaders).toEqual({ 'anthropic-version': '2023-06-01' });
     expect(preset.extraPrompts.scopeGuardTargets).toEqual(['fill', 'agent']);
@@ -201,7 +202,35 @@ describe('api-preset-manager', () => {
     expect(fallback.id).toBe('fallback_id');
     expect(fallback.name).toBe('fallback_id');
     expect(fallback.protocol).toBe('openai');
-    expect(fallback.temperature).toBe(0.7);
+    expect(fallback.temperature).toBe(1);
+    expect(fallback.maxTokens).toBe(60000);
+    expect(fallback.maxConcurrency).toBe(0);
+    expect(fallback.stream).toBe(false);
+    expect(fallback.sendChannel).toBe('tavern');
+    expect(fallback.promptPostProcessing).toBe('strict');
+  });
+
+  it('aligns default API preset bounds with d681465c and preserves explicit empty promptPostProcessing', () => {
+    const def = createDefaultApiPreset();
+    expect(def.stream).toBe(false);
+    expect(def.temperature).toBe(1.0);
+    expect(def.maxTokens).toBe(60000);
+    expect(def.maxConcurrency).toBe(0);
+    expect(def.sendChannel).toBe('tavern');
+    expect(def.promptPostProcessing).toBe('strict');
+
+    const explicitEmpty = normalizeApiPreset({
+      name: 'Passthrough',
+      promptPostProcessing: '',
+      maxConcurrency: '',
+    });
+    expect(explicitEmpty.promptPostProcessing).toBe('');
+    expect(explicitEmpty.maxConcurrency).toBe(0);
+    expect(explicitEmpty.stream).toBe(false);
+    expect(explicitEmpty.sendChannel).toBe('tavern');
+
+    const defaultEmpty = createDefaultApiPreset({ promptPostProcessing: '' });
+    expect(defaultEmpty.promptPostProcessing).toBe('');
   });
 
   it('resolves effective API preset by explicit id, role, active id, and fallback', () => {

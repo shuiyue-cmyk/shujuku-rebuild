@@ -1,9 +1,10 @@
 /**
  * domain/continuation/outline-planner.ts — Stage outline validation, AI response
- * parsing (JSON or structured markdown), and outline planning via IAiGateway.
+ * parsing (XML tag protocol first per `d681465c`, then JSON and structured markdown),
+ * and outline planning via IAiGateway with resolved preset & custom outlinePrompt.
  *
  * Uses the `cont-<sessionId>` namespace so scope-guard automatically resolves
- * target `'continuation'`. Zero globals, zero legacy dependencies.
+ * target `'continuation'`. Zero globals, zero `any`, zero `replaceAll`.
  */
 
 import type { AiChatMessage, IAiGateway } from '../contracts';
@@ -31,6 +32,8 @@ export interface PlanStageOutlineOptions {
   readonly stageIndex: number;
   readonly prompt: string;
   readonly materialsText?: string;
+  readonly outlinePrompt?: string;
+  readonly presetId?: string;
   readonly aiGateway: IAiGateway;
   readonly signal?: AbortSignal;
 }
@@ -44,8 +47,94 @@ const VALID_STAGE_STATUSES: ReadonlySet<ContinuationStageStatus> = new Set([
   'failed',
 ]);
 
+export const DEFAULT_OUTLINE_SYSTEM_PROMPT = [
+  '你是结构化剧情续写大纲规划器。请严格使用以下 XML 标签协议输出本阶段大纲：',
+  '<stage_title>阶段标题</stage_title>',
+  '<stage_goal>阶段目标</stage_goal>',
+  '<node>',
+  '  <node_title>节点标题</node_title>',
+  '  <node_goal>节点目标</node_goal>',
+  '  <turn pacing="setup" function="daily_bond" mainline="step" time="same_day">本轮推进目标</turn>',
+  '</node>',
+  '请确保 <stage_title>、<stage_goal> 非空，且至少包含 1 个 <turn> 节拍。',
+].join('\n');
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stripReasoningBlocks(text: string): string {
+  return text
+    .replace(/<(?:thinking|think|thought|Analysis)(?:\s[^>]*)?>[\s\S]*?<\/(?:thinking|think|thought|Analysis)\s*>/gi, '')
+    .trim();
+}
+
+function readXmlTag(text: string, tag: string): string {
+  const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}\\s*>`, 'i');
+  const match = regex.exec(text);
+  return match && typeof match[1] === 'string' ? match[1].trim() : '';
+}
+
+function readXmlTagEntries(text: string, tag: string): string[] {
+  const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}\\s*>`, 'gi');
+  const results: string[] = [];
+  let match: RegExpExecArray | null = regex.exec(text);
+  while (match !== null) {
+    const inner = (match[1] ?? '').trim();
+    if (inner) results.push(inner);
+    match = regex.exec(text);
+  }
+  return results;
+}
+
+/**
+ * Parses `d681465c`'s XML outline tag protocol:
+ * `<stage_title>`, `<stage_goal>`, `<node>` (`<node_title>`, `<node_goal>`, `<turn>`).
+ */
+export function parseOutlineFromXmlTags(rawText: string, stageIndex: number): StageOutline | null {
+  const cleaned = stripReasoningBlocks(rawText);
+  if (!cleaned) return null;
+
+  const title = readXmlTag(cleaned, 'stage_title');
+  const goal = readXmlTag(cleaned, 'stage_goal');
+  const nodeBlocks = readXmlTagEntries(cleaned, 'node');
+
+  const beats: string[] = [];
+  for (const nodeBlock of nodeBlocks) {
+    const nodeTitle = readXmlTag(nodeBlock, 'node_title');
+    const nodeGoal = readXmlTag(nodeBlock, 'node_goal');
+    const turnBlocks = readXmlTagEntries(nodeBlock, 'turn');
+    if (turnBlocks.length > 0) {
+      for (const turnGoal of turnBlocks) {
+        beats.push(nodeTitle ? `${nodeTitle}: ${turnGoal}` : turnGoal);
+      }
+    } else if (nodeGoal) {
+      beats.push(nodeTitle ? `${nodeTitle}: ${nodeGoal}` : nodeGoal);
+    } else if (nodeTitle) {
+      beats.push(nodeTitle);
+    }
+  }
+
+  // Fallback for bare <turn> elements without <node> wrapper
+  if (beats.length === 0) {
+    const bareTurns = readXmlTagEntries(cleaned, 'turn');
+    for (const turnGoal of bareTurns) {
+      beats.push(turnGoal);
+    }
+  }
+
+  if (!title && !goal && beats.length === 0) {
+    return null;
+  }
+
+  return {
+    stageIndex,
+    title,
+    goal,
+    beats,
+    targetTurns: beats.length,
+    status: 'awaiting_review',
+  };
 }
 
 function normalizeBeats(raw: unknown): string[] {
@@ -91,9 +180,9 @@ function extractJsonCandidates(rawText: string): string[] {
 }
 
 function parseOutlineFromJsonObject(obj: Record<string, unknown>, stageIndex: number): StageOutline | null {
-  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
-  const goal = typeof obj.goal === 'string' ? obj.goal.trim() : '';
-  const beats = normalizeBeats(obj.beats);
+  const title = typeof obj['title'] === 'string' ? obj['title'].trim() : '';
+  const goal = typeof obj['goal'] === 'string' ? obj['goal'].trim() : '';
+  const beats = normalizeBeats(obj['beats']);
 
   if (title.length === 0 && goal.length === 0 && beats.length === 0) {
     return null;
@@ -101,8 +190,8 @@ function parseOutlineFromJsonObject(obj: Record<string, unknown>, stageIndex: nu
 
   let targetTurns: number;
   const rawTurns = Object.prototype.hasOwnProperty.call(obj, 'targetTurns')
-    ? obj.targetTurns
-    : obj.target_turns;
+    ? obj['targetTurns']
+    : obj['target_turns'];
 
   if (typeof rawTurns === 'number' && Number.isFinite(rawTurns)) {
     targetTurns = Math.trunc(rawTurns);
@@ -113,7 +202,7 @@ function parseOutlineFromJsonObject(obj: Record<string, unknown>, stageIndex: nu
     targetTurns = beats.length;
   }
 
-  const rawStatus = obj.status;
+  const rawStatus = obj['status'];
   const status: ContinuationStageStatus =
     typeof rawStatus === 'string' && VALID_STAGE_STATUSES.has(rawStatus as ContinuationStageStatus)
       ? (rawStatus as ContinuationStageStatus)
@@ -255,14 +344,23 @@ export function validateStageOutline(outline: StageOutline): OutlineValidationRe
 }
 
 /**
- * Parses a `StageOutline` from either a JSON block (fenced or raw) or
- * structured markdown text. Returns `null` when no outline can be extracted.
+ * Parses a `StageOutline` prioritizing:
+ * 1. `d681465c` XML tags (`<stage_title>`, `<stage_goal>`, `<node>`, `<turn>`)
+ * 2. JSON object (fenced or bare)
+ * 3. Structured Markdown list
  */
 export function parseOutlineFromAiResponse(rawText: string, stageIndex: number): StageOutline | null {
   if (typeof rawText !== 'string' || rawText.trim().length === 0) {
     return null;
   }
 
+  // 1. XML tag protocol (primary per d681465c)
+  const xmlOutline = parseOutlineFromXmlTags(rawText, stageIndex);
+  if (xmlOutline !== null) {
+    return xmlOutline;
+  }
+
+  // 2. JSON fallback
   const jsonCandidates = extractJsonCandidates(rawText);
   for (const candidate of jsonCandidates) {
     try {
@@ -274,21 +372,22 @@ export function parseOutlineFromAiResponse(rawText: string, stageIndex: number):
         }
       }
     } catch {
-      // Fall through to next candidate or markdown parser.
+      // Fall through to markdown parser.
     }
   }
 
+  // 3. Markdown list fallback
   return parseOutlineFromMarkdown(rawText, stageIndex);
 }
 
 /**
  * Requests a stage outline from `aiGateway` using the `cont-<sessionId>`
- * namespace, then parses and validates the resulting `StageOutline`.
+ * namespace, forwarding optional `presetId` and custom `outlinePrompt`.
  */
 export async function planContinuationStageOutline(
   options: PlanStageOutlineOptions,
 ): Promise<StageOutline> {
-  const { sessionId, stageIndex, prompt, materialsText, aiGateway, signal } = options;
+  const { sessionId, stageIndex, prompt, materialsText, outlinePrompt, presetId, aiGateway, signal } = options;
 
   const userSections: string[] = [];
   if (materialsText && materialsText.trim().length > 0) {
@@ -296,15 +395,12 @@ export async function planContinuationStageOutline(
   }
   userSections.push(`## Planning Request (Stage ${stageIndex})\n${prompt.trim()}`);
 
+  const systemPrompt = outlinePrompt?.trim() || DEFAULT_OUTLINE_SYSTEM_PROMPT;
+
   const messages: AiChatMessage[] = [
     {
       role: 'system',
-      content: [
-        'You are a structured story continuation outline planner.',
-        'Respond ONLY with a JSON object containing:',
-        '{ "title": string, "goal": string, "beats": string[], "targetTurns": number }',
-        'Ensure title and goal are non-empty, beats has at least 1 item, and targetTurns is an integer >= 1.',
-      ].join('\n'),
+      content: systemPrompt,
     },
     {
       role: 'user',
@@ -315,6 +411,7 @@ export async function planContinuationStageOutline(
   const completion = await aiGateway.complete({
     namespace: `cont-${sessionId}`,
     role: 'continuation',
+    ...(presetId ? { presetId } : {}),
     messages,
     signal,
   });

@@ -138,6 +138,25 @@ function hasOwnSlot(envelope: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(envelope, key);
 }
 
+function getMessageSwipeId(message: ChatMessageRecord | undefined): number | undefined {
+  if (!message || typeof message !== 'object') {
+    return undefined;
+  }
+  const raw = message.swipe_id;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+}
+
+function isFrameActiveForMessage(frame: UdbV3SlotFrame, message: ChatMessageRecord | undefined): boolean {
+  if (typeof frame.swipeId !== 'number' || !Number.isFinite(frame.swipeId)) {
+    return true;
+  }
+  const messageSwipeId = getMessageSwipeId(message);
+  if (messageSwipeId === undefined) {
+    return true;
+  }
+  return frame.swipeId === messageSwipeId;
+}
+
 export class UdbV3JournalStore {
   private readonly snapshotInterval: number;
   private readonly clock: Clock;
@@ -307,6 +326,9 @@ export class UdbV3JournalStore {
         warnings.push(`Ignored corrupt udb_v3 frame at floor ${i} for slot "${key}".`);
         continue;
       }
+      if (!isFrameActiveForMessage(frame, message)) {
+        continue;
+      }
       if (frame.kind === 'delta') {
         orphanDeltaCount += 1;
         continue;
@@ -365,6 +387,9 @@ export class UdbV3JournalStore {
         if (!warnings.some(w => w.includes(`floor ${i} `))) {
           warnings.push(`Ignored corrupt udb_v3 frame at floor ${i} for slot "${key}".`);
         }
+        continue;
+      }
+      if (!isFrameActiveForMessage(frame, message)) {
         continue;
       }
       if (frame.kind === 'delta') {
@@ -497,6 +522,7 @@ export class UdbV3JournalStore {
       seq: number;
       createdAt: number;
       source: UdbV3MutationSource;
+      swipeId: number;
       changedSheetKeys?: readonly string[];
       vectorMirror?: UdbV3VectorMirrorRef;
     } = {
@@ -504,6 +530,7 @@ export class UdbV3JournalStore {
       seq: nextSeq,
       createdAt: this.clock.now(),
       source: options.source,
+      swipeId: getMessageSwipeId(targetMessage) ?? 0,
     };
 
     if (changedSheetKeys && changedSheetKeys.length > 0) {

@@ -690,4 +690,106 @@ describe('TauriTavernHostGateway', () => {
       });
     });
   });
+
+  describe('extended optional host capabilities and async event passthrough', () => {
+    it('supports getChatMetadata, getCharacterAvatar, getTokenCountAsync (with fallback), and emitMessageUpdated', async () => {
+      const eventSource = createEventSource();
+      const metadata = { TavernDB_ACU_ScopedConfig: { version: 1 } };
+      const getTokenCountAsync = vi.fn().mockResolvedValue(42.2);
+      const { win } = createMockHost({
+        chatMetadata: metadata,
+        getTokenCountAsync,
+        eventSource,
+        eventTypes: { MESSAGE_UPDATED: 'message_updated' },
+      });
+      const gw = new TauriTavernHostGateway({ getWindow: () => win });
+
+      expect(gw.getChatMetadata()).toBe(metadata);
+      expect(gw.getCharacterAvatar()).toBe('alice.png');
+      expect(await gw.getTokenCountAsync('hello world')).toBe(43);
+      expect(getTokenCountAsync).toHaveBeenCalledWith('hello world');
+
+      gw.emitMessageUpdated(3);
+      expect(eventSource.emit).toHaveBeenCalledWith('message_updated', 3);
+
+      // Fallback estimate when host tokenizer is unavailable
+      const fallbackGw = new TauriTavernHostGateway({
+        getWindow: () => ({ SillyTavern: { getContext: () => ({}) } }),
+      });
+      expect(await fallbackGw.getTokenCountAsync('abcdef')).toBe(4);
+      expect(await fallbackGw.getTokenCountAsync('')).toBe(0);
+    });
+
+    it('supports textarea read/write, triggerSend, and triggerRegenerate with fallback', () => {
+      const dispatched: unknown[] = [];
+      let textValue = 'initial';
+      const sendClick = vi.fn();
+      const regenTrigger = vi.fn();
+      const textareaEl = {
+        dispatchEvent: vi.fn((ev: unknown) => {
+          dispatched.push(ev);
+          return true;
+        }),
+      };
+      const fakeJq = vi.fn((selector: string) => {
+        if (selector === '#send_textarea') {
+          return {
+            length: 1,
+            0: textareaEl,
+            val: (next?: string) => {
+              if (next !== undefined) textValue = next;
+              return textValue;
+            },
+            trigger: vi.fn(),
+          };
+        }
+        if (selector === '#send_but') {
+          return { length: 1, click: sendClick };
+        }
+        if (selector === '#option_regenerate') {
+          return { length: 1, trigger: regenTrigger };
+        }
+        return { length: 0 };
+      });
+      const { win } = createMockHost({}, { jQuery: fakeJq });
+      const gw = new TauriTavernHostGateway({ getWindow: () => win });
+
+      expect(gw.getSendTextareaValue()).toBe('initial');
+      expect(gw.setSendTextareaValue('updated')).toBe(true);
+      expect(textValue).toBe('updated');
+      expect(dispatched).toHaveLength(1);
+      expect(gw.triggerSend()).toBe(true);
+      expect(sendClick).toHaveBeenCalledTimes(1);
+      expect(gw.triggerRegenerate()).toBe(true);
+      expect(regenTrigger).toHaveBeenCalledWith('click');
+
+      // Fallback to context.generate('regenerate') when #option_regenerate missing
+      const generate = vi.fn();
+      const { win: fallbackWin } = createMockHost({ generate });
+      const fallbackGw = new TauriTavernHostGateway({ getWindow: () => fallbackWin });
+      expect(fallbackGw.triggerRegenerate()).toBe(true);
+      expect(generate).toHaveBeenCalledWith('regenerate');
+    });
+
+    it('passes async listener function directly so eventSource receives its returned Promise', async () => {
+      let registeredFn: ((...args: unknown[]) => unknown) | null = null;
+      const eventSource = {
+        on: vi.fn((_event: string, fn: (...args: unknown[]) => unknown) => {
+          registeredFn = fn;
+        }),
+        removeListener: vi.fn(),
+        emit: vi.fn(),
+      };
+      const { win } = createMockHost({ eventSource });
+      const gw = new TauriTavernHostGateway({ getWindow: () => win });
+      const asyncListener = vi.fn(async (payload: unknown) => `ok:${String(payload)}`);
+
+      gw.onHostEvent('TEST_EVENT', asyncListener);
+      expect(registeredFn).toBe(asyncListener);
+      const result = registeredFn!('42');
+      expect(result).toBeInstanceOf(Promise);
+      expect(await result).toBe('ok:42');
+      gw.dispose();
+    });
+  });
 });

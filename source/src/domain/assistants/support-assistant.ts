@@ -6,7 +6,13 @@
  */
 
 import { NOOP_LOGGER, type Logger } from '../../core/contracts';
-import type { AiChatMessage, IAiGateway, ISettingsDomain } from '../contracts';
+import type {
+  AiChatMessage,
+  ApiPresetConfig,
+  ApiProtocolFormat,
+  IAiGateway,
+  ISettingsDomain,
+} from '../contracts';
 import type {
   ISupportAssistantDomain,
   SupportAssistantSettings,
@@ -73,6 +79,12 @@ function normalizeCustomApiFormat(value: unknown): SupportCustomApiFormat {
     : 'openai_compat';
 }
 
+function protocolFromSupportFormat(format: SupportCustomApiFormat): ApiProtocolFormat {
+  if (format === 'claude_messages') return 'anthropic';
+  if (format === 'gemini_interactions' || format === 'gemini_generate_content') return 'gemini';
+  return 'openai';
+}
+
 function isSensitiveKey(key: string): boolean {
   const normalized = key.replace(/[-_\s]/g, '').toLowerCase();
   if (SENSITIVE_KEY_EXACT.has(normalized)) return true;
@@ -88,6 +100,7 @@ export function createDefaultSupportAssistantSettings(): SupportAssistantSetting
       apiKey: '',
       model: '',
       customApiFormat: 'openai_compat',
+      sendChannel: 'tavern',
       maxTokens: 4096,
       temperature: 0.3,
     },
@@ -108,6 +121,7 @@ export function normalizeSupportAssistantSettings(raw: unknown): SupportAssistan
       apiKey: typeof customSrc.apiKey === 'string' ? customSrc.apiKey.trim() : '',
       model: typeof customSrc.model === 'string' ? customSrc.model.trim() : '',
       customApiFormat: normalizeCustomApiFormat(customSrc.customApiFormat),
+      sendChannel: customSrc.sendChannel === 'direct' ? 'direct' : 'tavern',
       maxTokens: Math.trunc(clampFiniteNumber(customSrc.maxTokens, defaults.customApiConfig.maxTokens, 256, 65536)),
       temperature: Number(clampFiniteNumber(customSrc.temperature, defaults.customApiConfig.temperature, 0, 2).toFixed(2)),
     },
@@ -327,11 +341,41 @@ export class SupportAssistantService implements ISupportAssistantDomain {
     const consultedSet = new Set<string>();
     const attemptedMissingSet = new Set<string>();
 
+    const customCfg = supportSettings.customApiConfig;
+    const presetOverride: ApiPresetConfig | undefined =
+      supportSettings.apiSource === 'custom'
+        ? {
+            id: '__support_custom__',
+            name: 'Support Assistant Custom',
+            protocol: protocolFromSupportFormat(customCfg.customApiFormat),
+            endpoint: customCfg.url,
+            apiKey: customCfg.apiKey,
+            model: customCfg.model,
+            customApiFormat: customCfg.customApiFormat,
+            sendChannel: customCfg.sendChannel === 'direct' ? 'direct' : 'tavern',
+            stream: false,
+            reasoningEffort: 'auto',
+            temperature: customCfg.temperature,
+            maxTokens: customCfg.maxTokens,
+            contextLimitTokens: 0,
+            maxConcurrency: 0,
+            rateLimitRpm: 0,
+            customHeaders: {},
+            extraPrompts: { scopeGuardTargets: [], safetyReviewTargets: [] },
+          }
+        : undefined;
+    const presetId =
+      supportSettings.apiSource === 'preset' && supportSettings.apiPresetName
+        ? supportSettings.apiPresetName
+        : undefined;
+
     try {
       for (let round = 0; round <= this.maxToolRounds; round += 1) {
         const completion = await this.aiGateway.complete({
           namespace: 'support-assistant',
           role: 'supportAssistant',
+          ...(presetOverride !== undefined ? { presetOverride } : {}),
+          ...(presetId !== undefined ? { presetId } : {}),
           messages,
           signal: request.signal,
         });

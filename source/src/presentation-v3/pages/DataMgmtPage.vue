@@ -226,7 +226,7 @@ async function onImportTableCheckpoint(file: File): Promise<void> {
   const scope = flow.captureActionScope();
   const checkpoint = await flow.parseTableCheckpoint(file);
   if (!checkpoint) return;
-  const sourceStorageMode = checkpoint.source.storageMode;
+  const sourceStorageMode = checkpoint.source?.storageMode ?? 'sqlite';
   const targetStorageMode = flow.getCheckpointTargetStorageMode();
   const restoredUpToAiFloor = await dialogStore.prompt({
     title: '这份数据覆盖到第几楼',

@@ -1,13 +1,16 @@
 /**
  * domain/recall/model-recall-engine.ts — Batched decision-model chronicle recall.
  *
- * Splits candidate rows into batches, executes them with bounded concurrency,
- * supports multi-run voting (`judgeRuns > 1`) and per-batch retries (`maxRetries`),
- * parses index codes from `<recall>...</recall>` blocks, JSON arrays, or explicit
- * matching codes, pins the latest `localFixedCount` rows, and returns hits ordered
- * chronologically.
+ * For `openrouter`, `siliconflow`, `aihubmix`, and `custom` decision endpoints,
+ * delegates directly to `DecisionApiClient` (raw POST, never `/chat/completions`),
+ * averages 1–5 weighted probability scores across `judgeRuns`, stops early on fatal
+ * HTTP statuses (401/402/403/404), always pins the latest 5 rows (independent of
+ * `localFixedCount`), short-circuits when `poolRows.length <= maxRecallCount`, and
+ * degrades gracefully to the latest 5 rows when API key is missing or all batches fail.
  *
- * Zero global mutable state, zero legacy imports.
+ * When provider is `default_preset`, falls back to chat-model voting via `IAiGateway`.
+ *
+ * Zero global mutable state, zero `any`, zero legacy imports.
  */
 
 import { mapWithBoundedConcurrency } from '../../core/concurrency';
@@ -17,7 +20,14 @@ import type {
   RecallHit,
 } from '../m4-contracts';
 import {
-  buildRecallPresetOverride,
+  buildDecisionRecallState,
+  DecisionApiClient,
+  decisionRecallLevelLabel,
+} from './decision-api-client';
+import { cleanFloorTextForRecall } from './local-recall-engine';
+import {
+  DEFAULT_MODEL_FIXED_COUNT,
+  resolveRecallDecisionEndpoint,
   type ExtendedChronicleRecallSettings,
 } from './recall-settings';
 
@@ -26,9 +36,13 @@ import {
 export interface ModelChronicleRecallOptions {
   readonly userInput: string;
   readonly recentMessages?: readonly string[];
+  readonly worldbookText?: string;
+  readonly candidateRowKeys?: ReadonlySet<string>;
   readonly rows: readonly ChronicleRecallRow[];
   readonly settings: ExtendedChronicleRecallSettings;
-  readonly aiGateway: IAiGateway;
+  readonly aiGateway?: IAiGateway;
+  readonly decisionClient?: DecisionApiClient;
+  readonly fetchFn?: typeof fetch;
   readonly signal?: AbortSignal;
 }
 
@@ -108,6 +122,7 @@ function formatRowForPrompt(
 function buildBatchMessages(
   userInput: string,
   recentMessages: readonly string[],
+  worldbookText: string,
   batchRows: readonly ChronicleRecallRow[],
   settings: ExtendedChronicleRecallSettings,
 ): AiChatMessage[] {
@@ -118,6 +133,9 @@ function buildBatchMessages(
   ].join('\n');
 
   const parts: string[] = [];
+  if (worldbookText.trim()) {
+    parts.push(`【世界书参考】\n${worldbookText.trim()}`);
+  }
   const floors = recentMessages.map(msg => msg.trim()).filter(Boolean);
   if (floors.length > 0) {
     parts.push(`【最近前文】\n${floors.join('\n\n')}`);
@@ -184,11 +202,8 @@ function escapeRegExp(value: string): string {
 }
 
 /**
- * Extracts canonical index codes matching `batchRows` from a model response.
- * Supports:
- * 1. `<recall>CODE1, CODE2</recall>` XML tag blocks
- * 2. JSON arrays (bare, fenced, or embedded)
- * 3. Explicit index code mentions matching known rows
+ * Extracts canonical index codes matching `knownRows` from a chat-model response.
+ * Supports `<recall>...</recall>` blocks, JSON arrays, and explicit code mentions.
  */
 export function parseRecalledIndexCodes(
   responseText: string,
@@ -205,7 +220,6 @@ export function parseRecalledIndexCodes(
 
   const matched = new Set<string>();
 
-  // Strategy 1: <recall>...</recall> blocks
   let foundTagBlock = false;
   RECALL_TAG_BLOCK_PATTERN.lastIndex = 0;
   let tagMatch: RegExpExecArray | null;
@@ -214,7 +228,6 @@ export function parseRecalledIndexCodes(
     const body = (tagMatch[1] ?? '').trim();
     if (!body) continue;
 
-    // Nested JSON inside <recall>
     const jsonCodes = tryExtractCodesFromJson(body, knownCodes);
     if (jsonCodes !== null) {
       for (const code of jsonCodes) matched.add(code);
@@ -230,7 +243,6 @@ export function parseRecalledIndexCodes(
     return Array.from(matched);
   }
 
-  // Strategy 2: JSON array in markdown code fence, whole text, or bracket slice
   const trimmed = responseText.trim();
   const directJson = tryExtractCodesFromJson(trimmed, knownCodes);
   if (directJson !== null) {
@@ -256,7 +268,6 @@ export function parseRecalledIndexCodes(
     }
   }
 
-  // Strategy 3: explicit index code tokens appearing in plain text
   for (const [normCode, canonical] of knownCodes.entries()) {
     const pattern = new RegExp(`(^|[^a-z0-9_])${escapeRegExp(normCode)}([^a-z0-9_]|$)`, 'i');
     if (pattern.test(trimmed.normalize('NFKC'))) {
@@ -275,7 +286,14 @@ interface BatchTask {
   readonly runIndex: number;
 }
 
-interface BatchTaskResult {
+interface DecisionBatchTaskResult {
+  readonly ok: boolean;
+  readonly fatal: boolean;
+  readonly scores: Map<string, number>;
+  readonly error?: string;
+}
+
+interface GatewayBatchTaskResult {
   readonly batchIndex: number;
   readonly ok: boolean;
   readonly selectedCodes: readonly string[];
@@ -283,8 +301,8 @@ interface BatchTaskResult {
 }
 
 /**
- * Executes batched decision-model chronicle recall with bounded concurrency,
- * multi-run voting, and per-batch retries.
+ * Executes batched decision-model chronicle recall.
+ * Always pins the latest `DEFAULT_MODEL_FIXED_COUNT` (5) rows — never reuses `localFixedCount`.
  */
 export async function runModelChronicleRecall(
   options: ModelChronicleRecallOptions,
@@ -298,11 +316,21 @@ export async function runModelChronicleRecall(
     return { hits: [] };
   }
 
-  const fixedCount = Math.max(0, Math.floor(options.settings.localFixedCount));
   const maxRecallCount = Math.max(0, Math.floor(options.settings.maxRecallCount));
-  const splitIndex = Math.max(0, ordered.length - fixedCount);
+  // Model recall always pins the latest 5 chronicle rows (independent of localFixedCount).
+  const splitIndex = Math.max(0, ordered.length - DEFAULT_MODEL_FIXED_COUNT);
   const fixedRows = ordered.slice(splitIndex);
-  const poolRows = ordered.slice(0, splitIndex);
+  let poolRows = ordered.slice(0, splitIndex);
+
+  // Optional crossfire / vector candidate pool narrowing
+  if (options.candidateRowKeys && options.candidateRowKeys.size > 0) {
+    const narrowed = poolRows.filter(
+      row => options.candidateRowKeys!.has(row.rowId) || options.candidateRowKeys!.has(row.indexCode),
+    );
+    if (narrowed.length > 0) {
+      poolRows = narrowed;
+    }
+  }
 
   const fixedHits: RecallHit[] = fixedRows.map(row => ({
     row,
@@ -315,11 +343,99 @@ export async function runModelChronicleRecall(
     return { hits: fixedHits };
   }
 
+  // Short-circuit: if candidate pool fits within maxRecallCount, skip scoring requests.
+  if (poolRows.length <= maxRecallCount) {
+    const allPoolHits: RecallHit[] = poolRows.map(row => ({
+      row,
+      score: 5,
+      pinned: false,
+      reasons: ['候选未超上限，直接保留'],
+    }));
+    const combined = [...allPoolHits, ...fixedHits].sort(
+      (a, b) => a.row.rowIndex - b.row.rowIndex,
+    );
+    return { hits: combined };
+  }
+
+  const cleanedFloors = (options.recentMessages ?? [])
+    .map(msg => cleanFloorTextForRecall(msg))
+    .filter(Boolean);
+  const worldbookText = String(options.worldbookText ?? '').trim();
+
+  const resolvedEndpoint = resolveRecallDecisionEndpoint(options.settings);
+  if (resolvedEndpoint !== null) {
+    return runDecisionEndpointRecall(
+      options,
+      resolvedEndpoint,
+      fixedHits,
+      poolRows,
+      cleanedFloors,
+      worldbookText,
+      maxRecallCount,
+    );
+  }
+
+  // Fallback for explicit `default_preset` chat-model recall mode
+  if (!options.aiGateway) {
+    return {
+      hits: fixedHits,
+      error: 'AI 网关不可用，已降级保留最新固定纪要。',
+    };
+  }
+
+  return runGatewayPresetRecall(
+    options,
+    options.aiGateway,
+    fixedHits,
+    poolRows,
+    cleanedFloors,
+    worldbookText,
+    maxRecallCount,
+  );
+}
+
+async function runDecisionEndpointRecall(
+  options: ModelChronicleRecallOptions,
+  endpoint: NonNullable<ReturnType<typeof resolveRecallDecisionEndpoint>>,
+  fixedHits: readonly RecallHit[],
+  poolRows: readonly ChronicleRecallRow[],
+  cleanedFloors: readonly string[],
+  worldbookText: string,
+  maxRecallCount: number,
+): Promise<ModelChronicleRecallResult> {
+  if (!endpoint.url) {
+    return {
+      hits: [...fixedHits],
+      error: '未配置决策召回接口地址，已降级保留最新固定纪要。',
+    };
+  }
+  if (!endpoint.apiKey) {
+    return {
+      hits: [...fixedHits],
+      error: '未填写决策召回 API Key，已降级保留最新固定纪要。',
+    };
+  }
+  if (!endpoint.model) {
+    return {
+      hits: [...fixedHits],
+      error: '未配置决策召回模型名称，已降级保留最新固定纪要。',
+    };
+  }
+
+  const client = options.decisionClient ?? new DecisionApiClient({
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+  });
+  const scoringContent = options.settings.scoringContent === 'summary' ? 'summary' : 'full';
+  const state = buildDecisionRecallState({
+    aiFloors: cleanedFloors,
+    userInput: options.userInput,
+    ...(worldbookText ? { worldbook: worldbookText } : {}),
+  });
+
   const batches = chunkRows(poolRows, options.settings.batchSize);
   const judgeRuns = Math.max(1, Math.floor(options.settings.judgeRuns));
   const concurrency = Math.max(1, Math.floor(options.settings.concurrency));
   const maxRetries = Math.max(0, Math.floor(options.settings.maxRetries));
-  const recentMessages = options.recentMessages ?? [];
 
   const tasks: BatchTask[] = [];
   for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
@@ -330,29 +446,202 @@ export async function runModelChronicleRecall(
     }
   }
 
-  const taskResults = await mapWithBoundedConcurrency<BatchTask, BatchTaskResult>(
+  const fatalController = new AbortController();
+  const onExternalAbort = (): void => {
+    if (!fatalController.signal.aborted) {
+      fatalController.abort(options.signal?.reason);
+    }
+  };
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  let fatalError: string | undefined;
+  let taskResults: DecisionBatchTaskResult[];
+  try {
+    taskResults = await mapWithBoundedConcurrency<BatchTask, DecisionBatchTaskResult>(
+      tasks,
+      concurrency,
+      async (task, _index, taskSignal) => {
+        let lastErrorMessage = '决策召回请求失败。';
+        for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+          if (options.signal?.aborted) {
+            throw createAbortError(options.signal);
+          }
+          if (fatalController.signal.aborted) {
+            return {
+              ok: false,
+              fatal: true,
+              scores: new Map<string, number>(),
+              ...(fatalError !== undefined ? { error: fatalError } : {}),
+            };
+          }
+
+          const res = await client.scoreRecallBatch(
+            {
+              url: endpoint.url,
+              apiKey: endpoint.apiKey,
+              model: endpoint.model,
+              signal: taskSignal,
+            },
+            state,
+            task.batchRows,
+            scoringContent,
+          );
+
+          if (res.aborted) {
+            if (options.signal?.aborted) {
+              throw createAbortError(options.signal);
+            }
+            return {
+              ok: false,
+              fatal: true,
+              scores: new Map<string, number>(),
+              ...(fatalError !== undefined ? { error: fatalError } : {}),
+            };
+          }
+
+          if (res.ok) {
+            return {
+              ok: true,
+              fatal: false,
+              scores: res.scores,
+            };
+          }
+
+          lastErrorMessage = res.error ?? lastErrorMessage;
+          if (res.fatal) {
+            if (fatalError === undefined) {
+              fatalError = lastErrorMessage;
+            }
+            fatalController.abort(new Error(lastErrorMessage));
+            return {
+              ok: false,
+              fatal: true,
+              scores: new Map<string, number>(),
+              error: lastErrorMessage,
+            };
+          }
+        }
+
+        return {
+          ok: false,
+          fatal: false,
+          scores: new Map<string, number>(),
+          error: lastErrorMessage,
+        };
+      },
+      fatalController.signal,
+    );
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw createAbortError(options.signal);
+    }
+    if (fatalError !== undefined) {
+      return { hits: [...fixedHits], error: fatalError };
+    }
+    throw error;
+  } finally {
+    options.signal?.removeEventListener('abort', onExternalAbort);
+  }
+
+  const scoreSumByRowId = new Map<string, number>();
+  const scoreCountByRowId = new Map<string, number>();
+  let totalSuccess = 0;
+  let firstError: string | undefined = fatalError;
+
+  for (const res of taskResults) {
+    if (!res.ok) {
+      if (firstError === undefined && res.error) {
+        firstError = res.error;
+      }
+      continue;
+    }
+    totalSuccess += 1;
+    for (const [rowId, score] of res.scores.entries()) {
+      scoreSumByRowId.set(rowId, (scoreSumByRowId.get(rowId) ?? 0) + score);
+      scoreCountByRowId.set(rowId, (scoreCountByRowId.get(rowId) ?? 0) + 1);
+    }
+  }
+
+  if (totalSuccess === 0) {
+    return {
+      hits: [...fixedHits],
+      error: firstError ?? '决策召回全部批次失败，已降级保留最新固定纪要。',
+    };
+  }
+
+  const scoredHits: RecallHit[] = [];
+  for (const row of poolRows) {
+    const count = scoreCountByRowId.get(row.rowId) ?? 0;
+    if (count === 0) continue;
+    const avgScore = (scoreSumByRowId.get(row.rowId) ?? 0) / count;
+    const label = decisionRecallLevelLabel(avgScore);
+    scoredHits.push({
+      row,
+      score: avgScore,
+      pinned: false,
+      reasons: [`${avgScore.toFixed(2)} 分 · ${label}`],
+    });
+  }
+
+  scoredHits.sort(
+    (a, b) => b.score - a.score || b.row.rowIndex - a.row.rowIndex,
+  );
+
+  const selectedNonPinned = scoredHits.slice(0, maxRecallCount);
+  const combined = [...fixedHits, ...selectedNonPinned].sort(
+    (a, b) => a.row.rowIndex - b.row.rowIndex,
+  );
+
+  return firstError !== undefined
+    ? { hits: combined, error: firstError }
+    : { hits: combined };
+}
+
+async function runGatewayPresetRecall(
+  options: ModelChronicleRecallOptions,
+  aiGateway: IAiGateway,
+  fixedHits: readonly RecallHit[],
+  poolRows: readonly ChronicleRecallRow[],
+  cleanedFloors: readonly string[],
+  worldbookText: string,
+  maxRecallCount: number,
+): Promise<ModelChronicleRecallResult> {
+  const batches = chunkRows(poolRows, options.settings.batchSize);
+  const judgeRuns = Math.max(1, Math.floor(options.settings.judgeRuns));
+  const concurrency = Math.max(1, Math.floor(options.settings.concurrency));
+  const maxRetries = Math.max(0, Math.floor(options.settings.maxRetries));
+
+  const tasks: BatchTask[] = [];
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+    const batchRows = batches[batchIndex];
+    if (!batchRows || batchRows.length === 0) continue;
+    for (let runIndex = 0; runIndex < judgeRuns; runIndex += 1) {
+      tasks.push({ batchIndex, batchRows, runIndex });
+    }
+  }
+
+  const taskResults = await mapWithBoundedConcurrency<BatchTask, GatewayBatchTaskResult>(
     tasks,
     concurrency,
     async (task, _index, taskSignal) => {
       const messages = buildBatchMessages(
         options.userInput,
-        recentMessages,
+        cleanedFloors,
+        worldbookText,
         task.batchRows,
         options.settings,
       );
 
-      const presetOverride = buildRecallPresetOverride(options.settings);
       let lastErrorMessage = '模型召回请求失败。';
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (taskSignal?.aborted) {
           throw createAbortError(taskSignal);
         }
         try {
-          const response = await options.aiGateway.complete({
+          const response = await aiGateway.complete({
             namespace: 'decision-recall',
             role: 'recall',
             presetId: options.settings.presetId,
-            ...(presetOverride ? { presetOverride } : {}),
             messages,
             signal: taskSignal,
             maxRetries: 0,
@@ -384,7 +673,6 @@ export async function runModelChronicleRecall(
     options.signal,
   );
 
-  // Tally successful runs per batch and votes per canonical row code
   const successfulRunsByBatch = new Map<number, number>();
   const batchIndexByCode = new Map<string, number>();
   const rowByCode = new Map<string, ChronicleRecallRow>();
@@ -420,7 +708,7 @@ export async function runModelChronicleRecall(
 
   if (totalSuccess === 0) {
     return {
-      hits: fixedHits,
+      hits: [...fixedHits],
       error: firstError ?? '模型召回全部批次失败。',
     };
   }

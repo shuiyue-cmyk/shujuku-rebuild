@@ -985,11 +985,16 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
     expect(api.clearManualSelectedTables()).toBe(true);
     expect(api.getManualSelectedTables()).toEqual({ selectedTables: [], hasManualSelection: false });
 
-    // Agent prompt config
-    expect(await api.setAgentContextSettings({ maxCandidates: 20 })).toBe(true);
-    expect((await api.getAgentContextSettings() as { maxCandidates: number }).maxCandidates).toBe(20);
+    // Agent prompt config (10-field structure aligned with d681465c)
+    expect(await api.setAgentContextSettings({ decisionWorldbookCandidateLimit: 20 })).toBe(true);
+    const updatedAgentCtx = (await api.getAgentContextSettings()) as Record<string, number>;
+    expect(updatedAgentCtx['decisionWorldbookCandidateLimit']).toBe(20);
+    expect(Object.keys(updatedAgentCtx)).toHaveLength(10);
     expect(await api.resetAgentContextSettings()).toBe(true);
-    expect((await api.getAgentPromptConfig() as { contextSettings: { maxCandidates: number } }).contextSettings.maxCandidates).toBe(12);
+    expect(
+      ((await api.getAgentPromptConfig()) as { contextSettings: { decisionWorldbookCandidateLimit: number } })
+        .contextSettings.decisionWorldbookCandidateLimit,
+    ).toBe(100);
 
     // Template presets
     const importedTpl = (await api.importTemplateFromData(createSampleCatalog(), {
@@ -1127,11 +1132,14 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
     expect(await api.reoptimizeMessage(1)).toBe(true);
     expect(api.cancelContentOptimization('user')).toBe(true);
 
-    // Data admin & udb_v3 compatibility stubs
+    // Data admin & udb_v3 compatibility stubs (without DOM, export* returns serialized JSON)
     expect(await api.importTemplate({ templateData: createSampleCatalog(), presetName: 'admin_tpl' })).toBe(true);
-    expect(await api.exportTemplate()).toBe(true);
-    expect(await api.exportJsonData()).toBe(true);
-    expect(await api.exportCombinedSettings()).toBe(true);
+    const exportedTpl = await api.exportTemplate();
+    expect(typeof exportedTpl === 'string' && JSON.parse(exportedTpl)).toBeTruthy();
+    const exportedData = await api.exportJsonData();
+    expect(typeof exportedData === 'string' && JSON.parse(exportedData)).toBeTruthy();
+    const exportedCombined = await api.exportCombinedSettings();
+    expect(typeof exportedCombined === 'string' && JSON.parse(exportedCombined)).toBeTruthy();
     expect(await api.importCombinedSettings({ format: 'udb_v3_combined_settings', templatePresets: {} })).toBe(true);
     expect(await api.overrideWithTemplate(createSampleCatalog())).toBe(true);
     expect(await api.resetTemplate()).toBe(true);
@@ -1141,5 +1149,51 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
     expect(((await api.commitSeedMigration('p1', { confirm: true })) as { success: boolean; format: string }).format).toBe('udb_v3');
     expect(((await api.rollbackSeedMigration('p1')) as { success: boolean; format: string }).format).toBe('udb_v3');
     expect(((await api.commitV2Recovery('p1', { confirmOrphanDataReplace: true })) as { success: boolean; format: string }).format).toBe('udb_v3');
+  });
+
+  it('wires triggerUpdate/manualUpdate to runFillBatch, chat-scoped template presets to ChatMetaStore, and reoptimizeMessage writeback', async () => {
+    const harness = await createTestHarness();
+    disposers.push(harness.cleanup);
+    await harness.seedInitialCatalog();
+    const created = createAutoCardUpdaterApi(harness.services);
+    disposers.push(() => created.dispose());
+    const api = created.api;
+    const services = harness.services;
+    const runFillBatchSpy = vi.fn(async () => ({ ok: true, epoch: 1, groupsProcessed: 1, results: [] }));
+    (services.table as unknown as Record<string, unknown>)['runFillBatch'] = runFillBatchSpy;
+
+    expect(await api.triggerUpdate()).toBe(true);
+    expect(runFillBatchSpy).toHaveBeenCalledWith({ mode: 'manual' });
+    expect(await api.manualUpdate()).toBe(true);
+    expect(runFillBatchSpy).toHaveBeenCalledTimes(2);
+
+    // Chat-scoped template preset writes to chat[0].udb_v3_meta instead of mutating global profile
+    const globalBefore = services.settings.getActiveProfile().activeTemplatePresetName;
+    await api.importTemplateFromData(createSampleCatalog(), { presetName: 'chat_tpl', scope: 'global' });
+    const chatRes = (await api.switchTemplatePreset('chat_tpl', { scope: 'chat' })) as { success: boolean; scope: string };
+    expect(chatRes.success).toBe(true);
+    expect(chatRes.scope).toBe('chat');
+    expect(services.settings.getActiveProfile().activeTemplatePresetName).toBe(globalBefore);
+    const meta = services.host.getChat()[0]?.['udb_v3_meta'] as { scopedConfigs?: Record<string, Record<string, unknown>> } | undefined;
+    expect(meta?.scopedConfigs?.[services.settings.getActiveIsolationCode()]?.['activeTemplatePresetName']).toBe('chat_tpl');
+
+    // reoptimizeMessage writes back selectedContent to chat[idx].mes and saves chat
+    const saveSpy = vi.spyOn(services.host, 'saveChat');
+    const optSpy = vi.spyOn(services.optimization, 'optimizeContent').mockResolvedValueOnce({
+      status: 'ok',
+      originalContent: services.host.getChat()[1]?.mes ?? '',
+      candidates: [],
+      selectedContent: '重新优化后的正文内容',
+    });
+    expect(await api.reoptimizeMessage(1)).toBe(true);
+    expect(optSpy).toHaveBeenCalledTimes(1);
+    expect(services.host.getChat()[1]?.mes).toBe('重新优化后的正文内容');
+    expect(saveSpy).toHaveBeenCalled();
+
+    // cancelContentOptimization invokes cancelContentOptimization if present
+    const cancelSpy = vi.fn();
+    (services.optimization as unknown as Record<string, unknown>)['cancelContentOptimization'] = cancelSpy;
+    expect(api.cancelContentOptimization('user_stop')).toBe(true);
+    expect(cancelSpy).toHaveBeenCalledWith('user_stop');
   });
 });

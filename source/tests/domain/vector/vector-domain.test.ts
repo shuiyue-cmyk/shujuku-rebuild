@@ -718,3 +718,143 @@ describe('formatVectorApiErrors', () => {
     expect(formatted[4]).toBe('“重排URL”和“重排模型名”需要同时填写，或者同时留空');
   });
 });
+
+describe('Wave 1-4 Vector / Crossfire regressions', () => {
+  it('merges summaryVectorIndexModeGlobal into enabled, auto-enables rerank when endpoint+model present, and aligns limits', () => {
+    const { settings } = createFakeSettings({
+      enabled: false,
+      rerankEnabled: false,
+      rerankEndpoint: 'https://rerank.example.com/v1',
+      rerankModel: 'bge-reranker-v2-m3',
+      rerankInstruction: '按剧情因果相关性排序',
+      hybridRetrievalEnabled: false,
+    });
+    const origGetSnapshot = settings.getSnapshot.bind(settings);
+    settings.getSnapshot = () => ({
+      ...origGetSnapshot(),
+      globalMeta: {
+        ...origGetSnapshot().globalMeta,
+        summaryVectorIndexModeGlobal: true,
+      },
+    });
+
+    const service = new VectorDomainService({ settings });
+    const cfg = service.getConfig();
+    expect(cfg.enabled).toBe(true);
+    expect(cfg.rerankEnabled).toBe(true);
+    expect(cfg.topK).toBe(200);
+    expect(cfg.minScore).toBe(0.35);
+    expect(cfg.rerankBatchSize).toBe(300);
+    expect(cfg.hybridRetrievalEnabled).toBe(false);
+    expect(cfg.rerankInstruction).toBe('按剧情因果相关性排序');
+  });
+
+  it('sends rerankInstruction with credentials omit & redirect error, and formats CORS TypeError clearly', async () => {
+    const captured: Array<{ url: string; init: RequestInit; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      captured.push({
+        url: String(input),
+        init: init ?? {},
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.9 }] }), { status: 200 });
+    });
+
+    const client = new VectorHttpClient({ fetchFn: fetchMock });
+    const { settings } = createFakeSettings({
+      enabled: true,
+      rerankEndpoint: 'https://rerank.example.com/v1',
+      rerankModel: 'bge-reranker',
+      rerankInstruction: '关注人物承诺与伏笔',
+    });
+    const service = new VectorDomainService({ settings, httpClient: client });
+    const scores = await client.rerankDocuments('查询', ['文档一'], service.getConfig());
+    expect(scores).toEqual([0.9]);
+    expect(captured[0]?.init.credentials).toBe('omit');
+    expect(captured[0]?.init.redirect).toBe('error');
+    expect(captured[0]?.body['instruction']).toBe('关注人物承诺与伏笔');
+
+    const corsClient = new VectorHttpClient({
+      fetchFn: vi.fn<typeof fetch>(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    });
+    await expect(
+      corsClient.embedTexts(['hello'], {
+        ...service.getConfig(),
+        embeddingEndpoint: 'https://blocked.example.com/v1',
+        embeddingModel: 'embed-m',
+      }),
+    ).rejects.toThrow(/CORS/);
+  });
+
+  it('writes crossfire summary index to worldbook with 8s dedup and deletes external file on deleteScopeIndex', async () => {
+    const entries: Array<Record<string, unknown>> = [];
+    const mockHost = {
+      isWorldbookAvailable: () => true,
+      getWorldbookEntries: vi.fn(async () => entries as never[]),
+      setWorldbookEntries: vi.fn(async (_book: string, updated: readonly Record<string, unknown>[]) => {
+        entries.splice(0, entries.length, ...updated);
+        return true;
+      }),
+      createWorldbookEntries: vi.fn(async (_book: string, created: readonly Record<string, unknown>[]) => {
+        entries.push(...created);
+        return true;
+      }),
+    };
+    const deletedPaths: string[] = [];
+    const externalStore = {
+      writeJson: vi.fn(async () => ({ ok: true, byteLength: 10 })),
+      readJson: vi.fn(async () => null),
+      deleteFile: vi.fn(async (p: string) => {
+        deletedPaths.push(p);
+        return true;
+      }),
+    };
+    let now = 1000;
+    const { settings } = createFakeSettings({
+      enabled: true,
+      summaryIndexKeywordMinRows: 2,
+      embeddingEndpoint: 'https://api.example.com/v1',
+      embeddingModel: 'embed-1',
+    });
+
+    const service = new VectorDomainService({
+      settings,
+      host: mockHost as never,
+      externalStore,
+      clock: { now: () => now },
+    });
+
+    // Below min rows -> skipped
+    const below = await service.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'MainBook',
+      hits: [{ rowKey: 'AM0001', text: '码头约定', score: 0.9, vectorScore: 0.9, lexicalScore: 0.5 }],
+      totalRowCount: 1,
+    });
+    expect(below.skippedReason).toBe('below_min_rows');
+
+    // First write creates TavernDB-ACU-CustomExport-纪要索引
+    const first = await service.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'MainBook',
+      hits: [{ rowKey: 'AM0001', text: '码头约定', score: 0.9, vectorScore: 0.9, lexicalScore: 0.5 }],
+      totalRowCount: 5,
+    });
+    expect(first.ok).toBe(true);
+    expect(mockHost.createWorldbookEntries).toHaveBeenCalledTimes(1);
+    expect(entries[0]?.['comment']).toBe('TavernDB-ACU-CustomExport-纪要索引');
+
+    // Within 8s same content -> deduplicated
+    now += 4000;
+    const dup = await service.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'MainBook',
+      hits: [{ rowKey: 'AM0001', text: '码头约定', score: 0.9, vectorScore: 0.9, lexicalScore: 0.5 }],
+      totalRowCount: 5,
+    });
+    expect(dup.skippedReason).toBe('deduplicated');
+
+    // deleteScopeIndex removes external file
+    expect(await service.deleteScopeIndex('chat-del', 'slot-a')).toBe(true);
+    expect(deletedPaths.length).toBeGreaterThanOrEqual(1);
+  });
+});

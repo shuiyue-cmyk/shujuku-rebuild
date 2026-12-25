@@ -468,7 +468,7 @@ describe('HostEventRouter', () => {
     expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
     expect(h.epochGuard.current()).toBe(1);
     const mutatedSpan = h.tracer.getRecentSpans().find(s => s.name === 'event.chat_mutated');
-    expect(mutatedSpan?.meta?.['reason']).toBe('edited');
+    expect(mutatedSpan?.meta?.['reason']).toBe('deleted');
   });
 
   it('GENERATION_ENDED waits for bounded floor materialization then executes auto-fill, worldbook sync, vector sync, and optimization', async () => {
@@ -640,10 +640,11 @@ describe('HostEventRouter', () => {
     expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
     expect(h.worldbook.syncCatalogToWorldbook).not.toHaveBeenCalled();
     expect(h.vector.syncChronicleIndex).not.toHaveBeenCalled();
-    expect(h.optimization.optimizeContent).not.toHaveBeenCalled();
+    // In decoupled sequential auto-apply mode, optimization ran BEFORE runFillBatch.
+    expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(1);
   });
 
-  it('MESSAGE_SENT runs standalone recall and pauses plot when recall.isStandaloneActive() is true', async () => {
+  it('MESSAGE_SENT only records user send timestamp and message index (never invokes pre-gen)', async () => {
     const h = createHarness({
       chat: [{ name: 'User', is_user: true, mes: '你还记得上次的约定吗？' }],
       standaloneRecall: true,
@@ -659,11 +660,33 @@ describe('HostEventRouter', () => {
 
     await h.router.handleMessageSent(0);
 
+    expect(h.recall.runRecall).not.toHaveBeenCalled();
+    expect(h.plot.runPlotProgression).not.toHaveBeenCalled();
+    expect(h.router.getGenerationState().lastUserMessageIndex).toBe(0);
+    expect(h.router.getGenerationState().lastUserSendAt).toBeGreaterThan(0);
+  });
+
+  it('GENERATION_AFTER_COMMANDS runs standalone recall when recall.isStandaloneActive() is true', async () => {
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '你还记得上次的约定吗？' }],
+      standaloneRecall: true,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: {
+          ...snap.globalMeta,
+          plotEnabledGlobal: true,
+        },
+      }),
+    });
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
     expect(h.recall.runRecall).toHaveBeenCalledTimes(1);
     expect(h.plot.runPlotProgression).not.toHaveBeenCalled();
   });
 
-  it('MESSAGE_SENT runs plot progression when plot is enabled and standalone recall is inactive', async () => {
+  it('GENERATION_AFTER_COMMANDS runs plot progression when plot is enabled and standalone recall is inactive', async () => {
     const h = createHarness({
       chat: [{ name: 'User', is_user: true, mes: '我们出发去山谷。' }],
       standaloneRecall: false,
@@ -677,7 +700,7 @@ describe('HostEventRouter', () => {
     });
     h.router.start();
 
-    await h.router.handleMessageSent(0);
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
 
     expect(h.recall.runRecall).not.toHaveBeenCalled();
     expect(h.plot.runPlotProgression).toHaveBeenCalledTimes(1);
@@ -814,14 +837,17 @@ describe('HostEventRouter', () => {
     await router.handleGenerationAfterCommands({ agentResume: true });
     expect(h.recall.runRecall).not.toHaveBeenCalled();
 
-    // Valid pre-gen trigger
-    await router.handleGenerationAfterCommands('normal', {}, false);
-    // Deduped when MESSAGE_SENT also fires in same turn
+    // Valid pre-gen trigger (Strategy 1 writes back directly without duplicate setExtensionPrompt)
+    const params: Record<string, unknown> = {};
+    await router.handleGenerationAfterCommands('normal', params, false);
+    // MESSAGE_SENT does not re-trigger pre-gen
     await router.handleMessageSent(0);
 
     expect(h.recall.runRecall).toHaveBeenCalledTimes(1);
-    expect(setExtensionPrompt).toHaveBeenCalledWith('udb_recall', '<recall>AM0001</recall>', 1, 4);
-    expect(completionCompat.setTurnPromptInjection).toHaveBeenCalledWith('<recall>AM0001</recall>');
+    expect(params['prompt']).toBe('回顾一下我们刚才的约定。\n\n<recall>AM0001</recall>');
+    expect(h.host.getChat()[0]?.mes).toBe('回顾一下我们刚才的约定。\n\n<recall>AM0001</recall>');
+    expect(setExtensionPrompt).not.toHaveBeenCalledWith('udb_recall', '<recall>AM0001</recall>', 1, 4);
+    expect(completionCompat.setTurnPromptInjection).not.toHaveBeenCalledWith('<recall>AM0001</recall>');
 
     // CHAT_CHANGED pauses running continuation sessions and clears extension prompts
     await router.handleChatChanged('chat_002');
@@ -886,5 +912,292 @@ describe('HostEventRouter', () => {
     expect(h.router.getGenerationState().lastAutoFillEchoFingerprint).toBe(
       `1:${'润色后的回复内容。'.length}:润色后的回复内容。`,
     );
+  });
+
+  it('GENERATION_AFTER_COMMANDS returns a Promise so host awaits planning before sending', async () => {
+    let resolvePlot!: () => void;
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '出发' }],
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, plotEnabledGlobal: true },
+      }),
+    });
+    vi.mocked(h.plot.runPlotProgression).mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolvePlot = () =>
+            resolve({
+              status: 'ok',
+              presetName: 'default',
+              taskResults: [],
+              mergedTags: {},
+              finalInjectionText: '<plot>PLAN</plot>',
+              durationMs: 5,
+            });
+        }),
+    );
+
+    let capturedReturn: unknown;
+    const origOnHostEvent = h.host.onHostEvent;
+    h.host.onHostEvent = (eventName, listener, opts) => {
+      if (eventName === HOST_EVENT_NAMES.GENERATION_AFTER_COMMANDS) {
+        return origOnHostEvent(eventName, (...args) => {
+          capturedReturn = listener(...args);
+          return capturedReturn;
+        }, opts);
+      }
+      return origOnHostEvent(eventName, listener, opts);
+    };
+
+    h.router.start();
+    const params: Record<string, unknown> = {};
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_AFTER_COMMANDS, 'normal', params, false);
+    expect(capturedReturn).toBeInstanceOf(Promise);
+
+    let settled = false;
+    void (capturedReturn as Promise<void>).then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    resolvePlot();
+    await (capturedReturn as Promise<void>);
+    expect(settled).toBe(true);
+    expect(params['prompt']).toBe('出发\n\n<plot>PLAN</plot>');
+  });
+
+  it('Strategy 1 aborts, stops generation, deletes new user floor, and restores textarea on failed/exhausted planning', async () => {
+    const userMsg = { name: 'User', is_user: true, mes: '危险的请求' };
+    const h = createHarness({
+      chat: [userMsg],
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, plotEnabledGlobal: true },
+      }),
+    });
+    let textarea = '';
+    h.host.getSendTextareaValue = () => textarea;
+    h.host.setSendTextareaValue = vi.fn((val: string) => {
+      textarea = val;
+      return true;
+    });
+    vi.mocked(h.plot.runPlotProgression).mockResolvedValueOnce({
+      status: 'error',
+      presetName: 'default',
+      taskResults: [],
+      mergedTags: {},
+      finalInjectionText: '',
+      durationMs: 10,
+      apiRetriesExhausted: true,
+    });
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(h.host.stopGeneration).toHaveBeenCalledTimes(1);
+    expect(h.host.deleteLastMessage).toHaveBeenCalledTimes(1);
+    expect(textarea).toBe('危险的请求');
+
+    // Self-stop within 2s does NOT flip wasStoppedByUser
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STOPPED);
+    expect(h.router.getGenerationState().wasStoppedByUser).toBe(false);
+  });
+
+  it('Strategy 2 writes planned text to textarea and stops+marks retry on manual abort', async () => {
+    const h = createHarness({
+      chat: [{ name: 'AI', is_user: false, mes: '上一轮回复' }],
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, plotEnabledGlobal: true },
+      }),
+    });
+    let textarea = '前往森林';
+    h.host.getSendTextareaValue = () => textarea;
+    h.host.setSendTextareaValue = vi.fn((val: string) => {
+      textarea = val;
+      return true;
+    });
+    vi.mocked(h.plot.runPlotProgression).mockResolvedValueOnce({
+      status: 'ok',
+      presetName: 'default',
+      taskResults: [],
+      mergedTags: {},
+      finalInjectionText: '<plot>森林伏击</plot>',
+      durationMs: 5,
+    });
+    h.router.start();
+
+    const params: Record<string, unknown> = {};
+    await h.router.handleGenerationAfterCommands('normal', params, false);
+    expect(textarea).toBe('前往森林\n\n<plot>森林伏击</plot>');
+    expect(params['prompt']).toBe('前往森林\n\n<plot>森林伏击</plot>');
+
+    // Manual abort -> stopGeneration + markStoppedSendForRetry
+    vi.mocked(h.plot.runPlotProgression).mockResolvedValueOnce({
+      status: 'aborted',
+      presetName: 'default',
+      taskResults: [],
+      mergedTags: {},
+      finalInjectionText: '',
+      durationMs: 5,
+    });
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+    expect(h.host.stopGeneration).toHaveBeenCalledTimes(1);
+    expect(h.router.getGenerationState().stoppedSendRetry).toBe(true);
+  });
+
+  it('Crossfire vector recall runs BEFORE planning and stops generation on failure', async () => {
+    const order: string[] = [];
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: [{ name: 'AI', is_user: false, mes: '上一楼' }],
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: {
+          ...snap.globalMeta,
+          summaryVectorIndexModeGlobal: true,
+          plotEnabledGlobal: true,
+        },
+        profile: {
+          ...snap.profile,
+          sections: {
+            ...snap.profile.sections,
+            worldbookConfig: { autoSync: true, targetBook: 'main_wb' },
+          },
+        },
+      }),
+    });
+    const writeCrossfire = vi.fn(async () => {
+      order.push('crossfire_write');
+      return { ok: true };
+    });
+    (h.vector as unknown as Record<string, unknown>)['writeCrossfireSummaryIndexToWorldbook'] = writeCrossfire;
+    vi.mocked(h.vector.search).mockImplementationOnce(async () => {
+      order.push('vector_search');
+      return { ok: true, hits: [{ rowKey: 'AM0001', text: '旧约定', score: 0.9, vectorScore: 0.9, lexicalScore: 0 }], durationMs: 1 };
+    });
+    vi.mocked(h.plot.runPlotProgression).mockImplementationOnce(async () => {
+      order.push('plot');
+      return { status: 'ok', presetName: 'default', taskResults: [], mergedTags: {}, finalInjectionText: '', durationMs: 1 };
+    });
+
+    const router = new HostEventRouter({
+      host: h.host,
+      table: h.table,
+      settings: h.settings,
+      worldbook: h.worldbook,
+      recall: h.recall,
+      plot: h.plot,
+      vector: h.vector,
+      optimization: h.optimization,
+      continuation: h.continuation,
+      epochGuard: h.epochGuard,
+      tracer: h.tracer,
+      onNotice,
+      timer: h.timer,
+      sleep: async () => {},
+    });
+    router.start();
+
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    expect(order).toEqual(['vector_search', 'crossfire_write', 'plot']);
+
+    // Vector failure stops generation & notifies & skips plot
+    vi.mocked(h.vector.search).mockResolvedValueOnce({
+      ok: false,
+      hits: [],
+      durationMs: 1,
+      error: 'embedding down',
+    });
+    vi.mocked(h.plot.runPlotProgression).mockClear();
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    expect(h.host.stopGeneration).toHaveBeenCalledTimes(1);
+    expect(router.getGenerationState().stoppedSendRetry).toBe(true);
+    expect(onNotice).toHaveBeenCalledWith('error', expect.any(String), '交火召回失败');
+    expect(h.plot.runPlotProgression).not.toHaveBeenCalled();
+
+    router.dispose();
+  });
+
+  it('decouples optimization from auto-fill across parallelMode and manual review modes', async () => {
+    const onManualOptimizationReview = vi.fn();
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: 'Hi' },
+        { name: 'AI', is_user: false, mes: '足够长度的AI正文回复内容用于测试解耦调度。' },
+      ],
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      settingsMutator: snap => ({
+        ...snap,
+        profile: {
+          ...snap.profile,
+          autoFill: {
+            enabled: false,
+            updateFrequency: 1,
+            floorThreshold: 0,
+            tokenThreshold: 0,
+            minResponseLength: 5,
+            skipFloors: 0,
+            batchSize: 1,
+          },
+          sections: {
+            contentOptimizationSettings: { enabled: true, autoApply: false },
+          },
+        },
+      }),
+    });
+    const router = new HostEventRouter({
+      host: h.host,
+      table: h.table,
+      settings: h.settings,
+      worldbook: h.worldbook,
+      recall: h.recall,
+      plot: h.plot,
+      vector: h.vector,
+      optimization: h.optimization,
+      continuation: h.continuation,
+      epochGuard: h.epochGuard,
+      tracer: h.tracer,
+      onManualOptimizationReview,
+      timer: h.timer,
+      sleep: async () => {},
+    });
+    router.start();
+
+    await router.handleGenerationEnded();
+    expect(onManualOptimizationReview).toHaveBeenCalledTimes(1);
+    expect(h.table.runFillBatch).not.toHaveBeenCalled();
+    router.dispose();
+  });
+
+  it('bypasses debounce and refreshes worldbook immediately on MESSAGE_DELETED after regenerate start', async () => {
+    const h = createHarness({
+      mutationDebounceMs: 500,
+      settingsMutator: snap => ({
+        ...snap,
+        profile: {
+          ...snap.profile,
+          sections: {
+            worldbookConfig: { autoSync: true, targetBook: 'main_wb' },
+          },
+        },
+      }),
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'regenerate', {}, false);
+    expect(h.router.getGenerationState().regenerateAwaitingDeletion).toBe(true);
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.MESSAGE_DELETED);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Executed immediately WITHOUT advancing the 500ms debounce timer!
+    expect(h.router.getGenerationState().regenerateAwaitingDeletion).toBe(false);
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+    expect(h.worldbook.syncCatalogToWorldbook).toHaveBeenCalled();
   });
 });

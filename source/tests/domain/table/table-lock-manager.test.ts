@@ -316,4 +316,53 @@ describe('summary-timeline', () => {
     const ids = sheet.content.slice(1).map(r => r[0]);
     expect(new Set(ids).size).toBe(3);
   });
+
+  it('returns structured revertedLockItems for blocked row/col/cell/special_index violations', () => {
+    const prevSheet = createEmptySheet({
+      uid: 'sheet_summary',
+      name: '总结表',
+      headers: ['row_id', '编码索引', '内容', '备注'],
+      orderNo: 0,
+    });
+    prevSheet.content.push([1, 'AM0001', '原内容', '原备注']);
+    prevSheet.content.push([2, 'AM0002', '第二行', '备注二']);
+    const previous: TableCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        },
+      },
+      sheet_summary: prevSheet,
+    };
+
+    const candSheet = createEmptySheet({
+      uid: 'sheet_summary',
+      name: '总结表',
+      headers: ['row_id', '编码索引', '内容', '备注'],
+      orderNo: 0,
+    });
+    candSheet.content.push([1, 'AM0001', '改动内容', '改动备注']);
+    candSheet.content.push([2, 'AM9999', '第二行', '备注二']);
+    const candidate: TableCatalog = {
+      ...previous,
+      sheet_summary: candSheet,
+    };
+
+    const enforced = enforceLocksOnCatalogDiff(
+      previous,
+      candidate,
+      {
+        sheet_summary: { v: 2, rowIds: ['1'], colNames: [], cells: [] },
+      },
+      { sheet_summary: true },
+    );
+
+    expect(enforced.violationsBlocked).toBeGreaterThanOrEqual(3);
+    expect(enforced.revertedLockItems.some(i => i.kind === 'row' && i.target === '1')).toBe(true);
+    expect(enforced.revertedLockItems.some(i => i.kind === 'special_index' && i.target === '2:编码索引')).toBe(true);
+  });
 });

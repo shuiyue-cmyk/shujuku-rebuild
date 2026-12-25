@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  LEGACY_STORAGE_KEY_TEMPLATE_PRESETS,
   LegacySettingsMigrator,
   decodeLegacyProfileKey,
   getLegacyProfileSettingsKey,
@@ -129,5 +130,34 @@ describe('LegacySettingsMigrator', () => {
       plotSettings: { enabled: true, maxTokens: 1200 },
     });
     expect(defaultProfile!.template).toContain('旧表');
+  });
+
+  it('unwraps legacy { version: 1, presets: { ... } } templatePresets with double-encoded templateStr', () => {
+    const inner = JSON.stringify({ mate: { type: 'chatSheets', version: 2 } });
+    const migrator = new LegacySettingsMigrator();
+    const bundle = migrator.migrateFromRawNamespace(
+      deepFreeze({
+        [LEGACY_STORAGE_KEY_TEMPLATE_PRESETS]: JSON.stringify({
+          version: 1,
+          presets: {
+            LegacyPreset: {
+              templateStr: JSON.stringify(inner),
+              updatedAt: 1700001234000,
+            },
+          },
+        }),
+      }),
+    );
+
+    expect(bundle.found).toBe(true);
+    expect(bundle.templatePresets).toEqual({
+      version: 1,
+      presets: {
+        LegacyPreset: {
+          templateStr: inner,
+          updatedAt: 1700001234000,
+        },
+      },
+    });
   });
 });

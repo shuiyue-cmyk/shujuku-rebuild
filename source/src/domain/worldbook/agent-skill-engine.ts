@@ -6,7 +6,7 @@
  * Zero global mutable state, zero legacy imports.
  */
 
-import { KeyedAsyncQueue } from '../../core/concurrency';
+import { KeyedAsyncQueue, mapWithBoundedConcurrency } from '../../core/concurrency';
 import {
   NOOP_LOGGER,
   SYSTEM_CLOCK,
@@ -15,7 +15,7 @@ import {
   type Logger,
   type WorldbookEntryRecord,
 } from '../../core/contracts';
-import type { IAiGateway } from '../contracts';
+import type { AiChatMessage, IAiGateway, ISettingsDomain } from '../contracts';
 import type {
   AgentDecisionRequest,
   AgentDecisionResult,
@@ -37,9 +37,43 @@ import {
 
 export interface AgentWorldbookEngineDeps {
   readonly host: IHostGateway;
+  readonly settings?: ISettingsDomain;
   readonly aiGateway?: IAiGateway;
   readonly clock?: Clock;
   readonly logger?: Logger;
+}
+
+export interface TemporaryGreenlightSnapshot {
+  readonly bookName: string;
+  readonly uid: number | string;
+  readonly previousEnabled: boolean;
+  readonly previousConstant: boolean;
+}
+
+interface ResolvedAgentControlConfig {
+  readonly agentApiPreset?: string;
+  readonly agentSkillApiPreset?: string;
+  readonly agentDecisionConcurrency: number;
+  readonly maxSkillifyConcurrency: number;
+  readonly decisionWorldbookCandidateLimit?: number;
+  readonly decisionRecentContextCharLimit?: number;
+  readonly decisionPromptSegments?: readonly AiChatMessage[];
+  readonly skillifyPromptSegments?: readonly AiChatMessage[];
+}
+
+function parseCustomPromptMessages(raw: unknown): AiChatMessage[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: AiChatMessage[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const content = typeof item['content'] === 'string' ? item['content'].trim() : '';
+    if (!content) continue;
+    const roleRaw = typeof item['role'] === 'string' ? item['role'].trim().toLowerCase() : 'user';
+    const role: AiChatMessage['role'] =
+      roleRaw === 'system' ? 'system' : roleRaw === 'assistant' ? 'assistant' : 'user';
+    out.push({ role, content });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function dedupeBookNames(bookNames: readonly string[]): string[] {
@@ -106,6 +140,7 @@ function formatErrorMessage(error: unknown): string {
 
 export class AgentWorldbookEngine {
   private readonly host: IHostGateway;
+  private readonly settings: ISettingsDomain | undefined;
   private readonly aiGateway: IAiGateway | undefined;
   private readonly clock: Clock;
   private readonly logger: Logger;
@@ -113,9 +148,162 @@ export class AgentWorldbookEngine {
 
   constructor(deps: AgentWorldbookEngineDeps) {
     this.host = deps.host;
+    this.settings = deps.settings;
     this.aiGateway = deps.aiGateway;
     this.clock = deps.clock ?? SYSTEM_CLOCK;
     this.logger = deps.logger ?? NOOP_LOGGER;
+  }
+
+  private readControlConfig(): ResolvedAgentControlConfig {
+    const section = this.settings?.getActiveProfile().sections['agentWorldbookControl'];
+    if (!isPlainRecord(section)) {
+      return {
+        agentDecisionConcurrency: 1,
+        maxSkillifyConcurrency: 1,
+      };
+    }
+
+    const matchPresetId = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string') return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      const presets = this.settings?.listApiPresets() ?? [];
+      const found = presets.find(p => p.id === trimmed || p.name === trimmed);
+      return found ? found.id : trimmed;
+    };
+
+    const rawDecisionConc = Number(section['agentDecisionConcurrency']);
+    const rawSkillifyConc = Number(section['maxSkillifyConcurrency']);
+    const ctx = isPlainRecord(section['contextSettings']) ? section['contextSettings'] : null;
+    const rawCandLimit = ctx ? Number(ctx['decisionWorldbookCandidateLimit']) : NaN;
+    const rawRecentLimit = ctx ? Number(ctx['decisionRecentContextCharLimit']) : NaN;
+
+    const prompts = isPlainRecord(section['promptTemplates']) ? section['promptTemplates'] : null;
+    const decisionPromptSegments = parseCustomPromptMessages(
+      section['decisionPromptSegments'] ?? prompts?.['decision'],
+    );
+    const skillifyPromptSegments = parseCustomPromptMessages(
+      section['skillifyPromptSegments'] ?? prompts?.['skillify'],
+    );
+
+    const agentApiPreset = matchPresetId(section['agentApiPreset']);
+    const agentSkillApiPreset = matchPresetId(section['agentSkillApiPreset']);
+
+    return {
+      ...(agentApiPreset ? { agentApiPreset } : {}),
+      ...(agentSkillApiPreset ? { agentSkillApiPreset } : {}),
+      agentDecisionConcurrency: Number.isFinite(rawDecisionConc) && rawDecisionConc > 0 ? Math.floor(rawDecisionConc) : 1,
+      maxSkillifyConcurrency: Number.isFinite(rawSkillifyConc) && rawSkillifyConc > 0 ? Math.floor(rawSkillifyConc) : 1,
+      ...(Number.isFinite(rawCandLimit) && rawCandLimit > 0 ? { decisionWorldbookCandidateLimit: Math.floor(rawCandLimit) } : {}),
+      ...(Number.isFinite(rawRecentLimit) && rawRecentLimit > 0 ? { decisionRecentContextCharLimit: Math.floor(rawRecentLimit) } : {}),
+      ...(decisionPromptSegments ? { decisionPromptSegments } : {}),
+      ...(skillifyPromptSegments ? { skillifyPromptSegments } : {}),
+    };
+  }
+
+  /**
+   * Formats agent-selected skill worldbook entries into a clean prompt block
+   * ready to inject into the main model request.
+   */
+  buildSelectedEntriesPromptBlock(selectedEntries: readonly CollectedWorldbookEntry[]): string {
+    if (!selectedEntries || selectedEntries.length === 0) return '';
+    const chunks: string[] = [];
+    for (const item of selectedEntries) {
+      const content = item.entry.content.trim();
+      if (!content) continue;
+      chunks.push(`[${item.bookName} | ${item.displayLabel}]\n${content}`);
+    }
+    if (chunks.length === 0) return '';
+    return `<agentSelectedWorldbook>\n${chunks.join('\n\n')}\n</agentSelectedWorldbook>`;
+  }
+
+  /**
+   * Temporarily enables selected entries as constant (blue-light) so the host
+   * injects them for the upcoming main-model generation. Returns snapshots that
+   * must be passed to `restoreTemporaryGreenlights()` afterwards.
+   */
+  async grantTemporaryGreenlights(
+    selectedEntries: readonly CollectedWorldbookEntry[],
+  ): Promise<TemporaryGreenlightSnapshot[]> {
+    if (!this.host.isWorldbookAvailable() || selectedEntries.length === 0) {
+      return [];
+    }
+
+    const byBook = new Map<string, CollectedWorldbookEntry[]>();
+    for (const item of selectedEntries) {
+      const list = byBook.get(item.bookName) ?? [];
+      list.push(item);
+      byBook.set(item.bookName, list);
+    }
+
+    const snapshots: TemporaryGreenlightSnapshot[] = [];
+    for (const [bookName, items] of byBook.entries()) {
+      await this.queue.enqueue(`book:${bookName}`, async () => {
+        const rawBookName = await this.host.resolveRawWorldbookName(bookName);
+        if (!rawBookName) return;
+        const entries = await this.host.getWorldbookEntries(rawBookName);
+        const uidSet = new Set(items.map(i => String(i.entry.uid)));
+        const updates: WorldbookEntryRecord[] = [];
+        for (const entry of entries) {
+          if (!uidSet.has(String(entry.uid))) continue;
+          snapshots.push({
+            bookName: rawBookName,
+            uid: entry.uid,
+            previousEnabled: entry.enabled,
+            previousConstant: entry.constant,
+          });
+          updates.push({
+            ...entry,
+            enabled: true,
+            constant: true,
+          });
+        }
+        if (updates.length > 0) {
+          await this.host.setWorldbookEntries(rawBookName, updates);
+        }
+      });
+    }
+    return snapshots;
+  }
+
+  /**
+   * Reverts entries previously enabled by `grantTemporaryGreenlights()`.
+   */
+  async restoreTemporaryGreenlights(
+    snapshots: readonly TemporaryGreenlightSnapshot[],
+  ): Promise<number> {
+    if (!this.host.isWorldbookAvailable() || snapshots.length === 0) {
+      return 0;
+    }
+
+    const byBook = new Map<string, TemporaryGreenlightSnapshot[]>();
+    for (const snap of snapshots) {
+      const list = byBook.get(snap.bookName) ?? [];
+      list.push(snap);
+      byBook.set(snap.bookName, list);
+    }
+
+    let restored = 0;
+    for (const [bookName, items] of byBook.entries()) {
+      restored += await this.queue.enqueue(`book:${bookName}`, async () => {
+        const entries = await this.host.getWorldbookEntries(bookName);
+        const snapByUid = new Map(items.map(s => [String(s.uid), s]));
+        const updates: WorldbookEntryRecord[] = [];
+        for (const entry of entries) {
+          const snap = snapByUid.get(String(entry.uid));
+          if (!snap) continue;
+          updates.push({
+            ...entry,
+            enabled: snap.previousEnabled,
+            constant: snap.previousConstant,
+          });
+        }
+        if (updates.length === 0) return 0;
+        const ok = await this.host.setWorldbookEntries(bookName, updates);
+        return ok ? updates.length : 0;
+      });
+    }
+    return restored;
   }
 
   /**
@@ -162,6 +350,13 @@ export class AgentWorldbookEngine {
           }
 
           if (!entry.enabled) {
+            localSkipped += 1;
+            continue;
+          }
+
+          // Never take over blue-light (constant) entries or keywordless entries.
+          const hasKeywords = Array.isArray(entry.keys) && entry.keys.some(k => typeof k === 'string' && k.trim().length > 0);
+          if (entry.constant === true || !hasKeywords) {
             localSkipped += 1;
             continue;
           }
@@ -394,69 +589,86 @@ export class AgentWorldbookEngine {
       return true;
     });
 
+    const controlCfg = this.readControlConfig();
     let updated = 0;
     let failed = 0;
     const errors: string[] = [];
 
-    for (const entry of targets) {
-      if (signal?.aborted) {
-        failed += 1;
-        errors.push(`Aborted before skillifying entry ${entry.uid}`);
-        break;
-      }
-
-      try {
-        const displayLabel = buildWorldbookEntryDisplayLabel(entry);
-        const completion = await this.aiGateway.complete({
-          namespace: 'agent-skillify',
-          role: 'agent',
-          signal,
-          messages: [
-            {
-              role: 'system',
-              content:
-                'Convert the worldbook entry into a concise skill descriptor. Respond ONLY with a JSON object: {"skillName": string, "summary": string, "triggers": string[]}.',
-            },
-            {
-              role: 'user',
-              content: `Entry UID: ${entry.uid}\nTitle: ${displayLabel}\nKeys: ${entry.keys.join(', ')}\nContent:\n${entry.content}`,
-            },
-          ],
-        });
-
-        const parsed = extractJsonObject(completion.content);
-        if (!parsed) {
-          failed += 1;
-          errors.push(`Invalid JSON response for entry ${entry.uid}`);
-          continue;
+    const outcomes = await mapWithBoundedConcurrency(
+      targets,
+      controlCfg.maxSkillifyConcurrency,
+      async (entry, _idx, activeSignal) => {
+        if (activeSignal?.aborted) {
+          return { ok: false, error: `Aborted before skillifying entry ${entry.uid}` };
         }
 
-        const skillName =
-          typeof parsed.skillName === 'string' && parsed.skillName.trim().length > 0
-            ? parsed.skillName.trim()
-            : displayLabel;
-        const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
-        const triggers = toStringArray(parsed.triggers);
+        try {
+          const displayLabel = buildWorldbookEntryDisplayLabel(entry);
+          const userPayload = `Entry UID: ${entry.uid}\nTitle: ${displayLabel}\nKeys: ${entry.keys.join(', ')}\nContent:\n${entry.content}`;
+          const messages: AiChatMessage[] = controlCfg.skillifyPromptSegments
+            ? [
+                ...controlCfg.skillifyPromptSegments,
+                { role: 'user', content: userPayload },
+              ]
+            : [
+                {
+                  role: 'system',
+                  content:
+                    'Convert the worldbook entry into a concise skill descriptor. Respond ONLY with a JSON object: {"skillName": string, "summary": string, "triggers": string[]}.',
+                },
+                {
+                  role: 'user',
+                  content: userPayload,
+                },
+              ];
 
-        const meta: AgentSkillMeta = {
-          version: 1,
-          skillName,
-          summary,
-          triggers,
-          updatedAt: this.clock.now(),
-          updatedBy: 'ai',
-        };
+          const completion = await this.aiGateway!.complete({
+            namespace: 'agent-skillify',
+            role: 'agent',
+            presetId: controlCfg.agentSkillApiPreset ?? controlCfg.agentApiPreset,
+            signal: activeSignal,
+            messages,
+          });
 
-        const saved = await this.saveSkillMeta(rawBookName, entry.uid, meta);
-        if (saved) {
-          updated += 1;
-        } else {
-          failed += 1;
-          errors.push(`Failed to persist skill meta for entry ${entry.uid}`);
+          const parsed = extractJsonObject(completion.content);
+          if (!parsed) {
+            return { ok: false, error: `Invalid JSON response for entry ${entry.uid}` };
+          }
+
+          const skillName =
+            typeof parsed.skillName === 'string' && parsed.skillName.trim().length > 0
+              ? parsed.skillName.trim()
+              : displayLabel;
+          const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+          const triggers = toStringArray(parsed.triggers);
+
+          const meta: AgentSkillMeta = {
+            version: 1,
+            skillName,
+            summary,
+            triggers,
+            updatedAt: this.clock.now(),
+            updatedBy: 'ai',
+          };
+
+          const saved = await this.saveSkillMeta(rawBookName, entry.uid, meta);
+          if (saved) {
+            return { ok: true, error: undefined };
+          }
+          return { ok: false, error: `Failed to persist skill meta for entry ${entry.uid}` };
+        } catch (error) {
+          return { ok: false, error: `Entry ${entry.uid}: ${formatErrorMessage(error)}` };
         }
-      } catch (error) {
+      },
+      signal,
+    );
+
+    for (const outcome of outcomes) {
+      if (outcome.ok) {
+        updated += 1;
+      } else {
         failed += 1;
-        errors.push(`Entry ${entry.uid}: ${formatErrorMessage(error)}`);
+        if (outcome.error) errors.push(outcome.error);
       }
     }
 
@@ -548,16 +760,36 @@ export class AgentWorldbookEngine {
       };
     }
 
-    const catalogLines = skillCandidates.map(item =>
+    const controlCfg = this.readControlConfig();
+    const limitedCandidates =
+      controlCfg.decisionWorldbookCandidateLimit !== undefined
+        ? skillCandidates.slice(0, controlCfg.decisionWorldbookCandidateLimit)
+        : skillCandidates;
+
+    const recentContextText = request.recentContext
+      ? controlCfg.decisionRecentContextCharLimit !== undefined
+        ? request.recentContext.slice(-controlCfg.decisionRecentContextCharLimit)
+        : request.recentContext
+      : '';
+
+    const catalogLines = limitedCandidates.map(item =>
       `- uid="${item.entry.uid}" | book="${item.bookName}" | skill="${item.meta.skillName}" | triggers=[${item.meta.triggers.join(', ')}] | summary="${item.meta.summary}"`,
     );
 
-    try {
-      const completion = await this.aiGateway.complete({
-        namespace: 'agent-decision',
-        role: 'agent',
-        signal: request.signal,
-        messages: [
+    const userMessageContent = [
+      `User input:\n${request.userInput}`,
+      recentContextText ? `Recent context:\n${recentContextText}` : '',
+      `Available skills:\n${catalogLines.join('\n')}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const messages: AiChatMessage[] = controlCfg.decisionPromptSegments
+      ? [
+          ...controlCfg.decisionPromptSegments,
+          { role: 'user', content: userMessageContent },
+        ]
+      : [
           {
             role: 'system',
             content:
@@ -565,15 +797,17 @@ export class AgentWorldbookEngine {
           },
           {
             role: 'user',
-            content: [
-              `User input:\n${request.userInput}`,
-              request.recentContext ? `Recent context:\n${request.recentContext}` : '',
-              `Available skills:\n${catalogLines.join('\n')}`,
-            ]
-              .filter(Boolean)
-              .join('\n\n'),
+            content: userMessageContent,
           },
-        ],
+        ];
+
+    try {
+      const completion = await this.aiGateway.complete({
+        namespace: 'agent-decision',
+        role: 'agent',
+        presetId: controlCfg.agentApiPreset,
+        signal: request.signal,
+        messages,
       });
 
       const parsed = extractJsonObject(completion.content);

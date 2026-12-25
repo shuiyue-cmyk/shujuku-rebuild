@@ -20,6 +20,34 @@ import {
   isPlainRecord,
 } from './helpers';
 
+function triggerJsonDownloadOrReturn(json: string, filename: string): boolean | string {
+  const doc = typeof document !== 'undefined' ? document : null;
+  const urlApi = typeof URL !== 'undefined' ? URL : null;
+  const hasDom = Boolean(
+    doc
+    && typeof doc.createElement === 'function'
+    && doc.body
+    && typeof Blob !== 'undefined'
+    && urlApi
+    && typeof urlApi.createObjectURL === 'function',
+  );
+  if (!hasDom || !doc || !urlApi) {
+    return json;
+  }
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const href = urlApi.createObjectURL(blob);
+  const link = doc.createElement('a');
+  link.href = href;
+  link.download = filename;
+  doc.body.appendChild(link);
+  link.click();
+  link.remove();
+  if (typeof urlApi.revokeObjectURL === 'function') {
+    globalThis.setTimeout(() => urlApi.revokeObjectURL(href), 100);
+  }
+  return true;
+}
+
 export function createDataAdminApi(
   services: UdbAppServices,
   notifyTableUpdate: (persisted: boolean) => void,
@@ -55,11 +83,10 @@ export function createDataAdminApi(
       }
     },
 
-    async exportTemplate(_options?: unknown): Promise<boolean> {
+    async exportTemplate(_options?: unknown): Promise<boolean | string> {
       try {
-        // Export active template JSON without throwing; caller can read via getTableTemplate()
-        void services.settings.getActiveTemplateJson();
-        return true;
+        const json = services.settings.getActiveTemplateJson() || '{}';
+        return triggerJsonDownloadOrReturn(json, `unbirthdb-template-${Date.now()}.json`);
       } catch {
         return false;
       }
@@ -105,10 +132,11 @@ export function createDataAdminApi(
       }
     },
 
-    async exportJsonData(): Promise<boolean> {
+    async exportJsonData(): Promise<boolean | string> {
       try {
-        void services.table.getCatalog();
-        return true;
+        const catalog = services.table.getCatalog();
+        const json = JSON.stringify(catalog ?? {}, null, 2);
+        return triggerJsonDownloadOrReturn(json, `unbirthdb-data-${Date.now()}.json`);
       } catch {
         return false;
       }
@@ -131,10 +159,11 @@ export function createDataAdminApi(
       }
     },
 
-    async exportCombinedSettings(): Promise<boolean> {
+    async exportCombinedSettings(): Promise<boolean | string> {
       try {
-        void exportCombinedSettingsBundle(services.settings.getSnapshot(), { includeApiKeys: false });
-        return true;
+        const bundle = exportCombinedSettingsBundle(services.settings.getSnapshot(), { includeApiKeys: false });
+        const json = JSON.stringify(bundle, null, 2);
+        return triggerJsonDownloadOrReturn(json, `unbirthdb-settings-${Date.now()}.json`);
       } catch {
         return false;
       }

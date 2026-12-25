@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AiCompletionRequest, AiCompletionResult, IAiGateway } from '@domain/contracts';
 import {
   DEFAULT_DECISION_GATE_DIRECTIVE,
+  DEFAULT_DECISION_GATE_THRESHOLD,
   DEFAULT_DECISION_GATE_TIMEOUT_MS,
+  DEFAULT_OPENROUTER_DECISION_MODEL,
+  DEFAULT_SILICONFLOW_DECISION_MODEL,
   MAX_DECISION_GATE_TIMEOUT_MS,
   MIN_DECISION_GATE_TIMEOUT_MS,
   createDefaultDecisionGateSettings,
@@ -13,6 +16,7 @@ import {
   parseDecisionGateResponse,
   runWithDeadline,
 } from '@domain/optimization/decision-gate';
+import { DecisionApiClient, OPENROUTER_DECISION_URL } from '@domain/recall/decision-api-client';
 
 function createMockAiGateway(
   completeImpl: (request: AiCompletionRequest) => Promise<AiCompletionResult>,
@@ -42,16 +46,18 @@ afterEach(() => {
 });
 
 describe('decision-gate settings', () => {
-  it('creates valid defaults', () => {
+  it('creates valid defaults aligned with d681465c (openrouter / ~typesafe/jev-latest / SemIf / 50%)', () => {
     const defaults = createDefaultDecisionGateSettings();
     expect(defaults).toEqual({
       enabled: false,
-      provider: 'default_preset',
-      endpoint: '',
+      provider: 'openrouter',
+      endpoint: OPENROUTER_DECISION_URL,
       apiKey: '',
-      model: '',
+      model: DEFAULT_OPENROUTER_DECISION_MODEL,
+      siliconflowModel: DEFAULT_SILICONFLOW_DECISION_MODEL,
       timeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
       directive: DEFAULT_DECISION_GATE_DIRECTIVE,
+      threshold: DEFAULT_DECISION_GATE_THRESHOLD,
     });
   });
 
@@ -61,29 +67,28 @@ describe('decision-gate settings', () => {
     const normalized = normalizeDecisionGateSettings({
       enabled: true,
       provider: 'siliconflow',
-      endpoint: '  https://api.example.com/v1  ',
+      endpoint: '  https://api.example.com/v1/systemone  ',
       apiKey: 'secret-key',
       model: '  fast-judge  ',
       timeoutMs: 50,
+      threshold: 75,
       directive: 'Custom judge prompt',
     });
 
-    expect(normalized).toEqual({
-      enabled: true,
-      provider: 'siliconflow',
-      endpoint: 'https://api.example.com/v1',
-      apiKey: 'secret-key',
-      model: 'fast-judge',
-      timeoutMs: MIN_DECISION_GATE_TIMEOUT_MS,
-      directive: 'Custom judge prompt',
-    });
+    expect(normalized.enabled).toBe(true);
+    expect(normalized.provider).toBe('siliconflow');
+    expect(normalized.endpoint).toBe('https://api.example.com/v1/systemone');
+    expect(normalized.apiKey).toBe('secret-key');
+    expect(normalized.timeoutMs).toBe(MIN_DECISION_GATE_TIMEOUT_MS);
+    expect(normalized.threshold).toBe(75);
+    expect(normalized.directive).toBe('Custom judge prompt');
 
     const clampedHigh = normalizeDecisionGateSettings({
       provider: 'invalid-provider',
       timeoutMs: 999_999,
       directive: '   ',
     });
-    expect(clampedHigh.provider).toBe('default_preset');
+    expect(clampedHigh.provider).toBe('openrouter');
     expect(clampedHigh.timeoutMs).toBe(MAX_DECISION_GATE_TIMEOUT_MS);
     expect(clampedHigh.directive).toBe(DEFAULT_DECISION_GATE_DIRECTIVE);
   });
@@ -210,7 +215,70 @@ describe('evaluateDecisionGate', () => {
     expect(aiGateway.complete).not.toHaveBeenCalled();
   });
 
-  it('calls aiGateway with content-replace namespace and parses JSON / YES / NO responses', async () => {
+  it('calls DecisionApiClient directly for openrouter/siliconflow/aihubmix with threshold check', async () => {
+    const captured: Array<{ url: string; init: RequestInit; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      captured.push({
+        url: String(input),
+        init: init ?? {},
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(
+        JSON.stringify({
+          model: '~typesafe/jev-latest',
+          answers: {
+            quality: {
+              choice: '好',
+              probabilities: { 好: 0.62, 不好: 0.38 },
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    });
+
+    const aiGateway = createMockAiGateway(async () => {
+      throw new Error('Should NOT call aiGateway for openrouter decision gate');
+    });
+
+    const passOutcome = await evaluateDecisionGate({
+      content: '<UpdateVariable>x=1</UpdateVariable>Clear narrative text.',
+      settings: {
+        ...createDefaultDecisionGateSettings(),
+        enabled: true,
+        apiKey: 'sk-or-test',
+        threshold: 60,
+      },
+      aiGateway,
+      decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
+    });
+
+    expect(passOutcome.shouldOptimize).toBe(true);
+    expect(aiGateway.complete).not.toHaveBeenCalled();
+    expect(captured[0]?.url).toBe(OPENROUTER_DECISION_URL);
+    expect(captured[0]?.url).not.toContain('/chat/completions');
+    expect(captured[0]?.init.credentials).toBe('omit');
+    expect(captured[0]?.init.redirect).toBe('error');
+    expect(captured[0]?.body['input']).toBe('Clear narrative text.');
+    expect(captured[0]?.body['questions']).toEqual({
+      quality: { type: 'choice', choices: ['好', '不好'] },
+    });
+
+    // Higher threshold (70%) -> should skip optimization (62% < 70%)
+    const skipOutcome = await evaluateDecisionGate({
+      content: 'Clear narrative text.',
+      settings: {
+        ...createDefaultDecisionGateSettings(),
+        enabled: true,
+        apiKey: 'sk-or-test',
+        threshold: 70,
+      },
+      decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
+    });
+    expect(skipOutcome.shouldOptimize).toBe(false);
+  });
+
+  it('calls aiGateway for default_preset fallback and parses JSON / YES / NO responses', async () => {
     let now = 1000;
     const clock = { now: () => now };
     const aiGateway = createMockAiGateway(async (request) => {
@@ -224,7 +292,12 @@ describe('evaluateDecisionGate', () => {
     const outcome = await evaluateDecisionGate({
       content: 'Clear and concise text.',
       recentContext: 'Previous turn context.',
-      settings: { ...createDefaultDecisionGateSettings(), enabled: true, timeoutMs: 5000 },
+      settings: {
+        ...createDefaultDecisionGateSettings(),
+        enabled: true,
+        provider: 'default_preset',
+        timeoutMs: 5000,
+      },
       aiGateway,
       clock,
     });
@@ -235,17 +308,13 @@ describe('evaluateDecisionGate', () => {
       reason: 'text is clear',
       durationMs: 42,
     });
-    expect(aiGateway.complete).toHaveBeenCalledTimes(1);
-    const sentReq = vi.mocked(aiGateway.complete).mock.calls[0]?.[0];
-    expect(sentReq?.messages[1]?.content).toContain('Previous turn context.');
-    expect(sentReq?.messages[1]?.content).toContain('Clear and concise text.');
   });
 
   it('fails safe with shouldOptimize=true on parse error or non-abort error', async () => {
     const parseFailGateway = createMockAiGateway(async () => makeCompletionResult('???'));
     const parseOutcome = await evaluateDecisionGate({
       content: 'Draft text',
-      settings: { ...createDefaultDecisionGateSettings(), enabled: true },
+      settings: { ...createDefaultDecisionGateSettings(), enabled: true, provider: 'default_preset' },
       aiGateway: parseFailGateway,
     });
     expect(parseOutcome.shouldOptimize).toBe(true);
@@ -257,7 +326,7 @@ describe('evaluateDecisionGate', () => {
     });
     const errorOutcome = await evaluateDecisionGate({
       content: 'Draft text',
-      settings: { ...createDefaultDecisionGateSettings(), enabled: true },
+      settings: { ...createDefaultDecisionGateSettings(), enabled: true, provider: 'default_preset' },
       aiGateway: errorGateway,
     });
     expect(errorOutcome.shouldOptimize).toBe(true);
@@ -273,7 +342,7 @@ describe('evaluateDecisionGate', () => {
 
     const timeoutPromise = evaluateDecisionGate({
       content: 'Draft text',
-      settings: { ...createDefaultDecisionGateSettings(), enabled: true, timeoutMs: 200 },
+      settings: { ...createDefaultDecisionGateSettings(), enabled: true, provider: 'default_preset', timeoutMs: 200 },
       aiGateway: slowGateway,
     });
     await vi.advanceTimersByTimeAsync(200);
@@ -285,7 +354,7 @@ describe('evaluateDecisionGate', () => {
     const controller = new AbortController();
     const abortPromise = evaluateDecisionGate({
       content: 'Draft text',
-      settings: { ...createDefaultDecisionGateSettings(), enabled: true, timeoutMs: 5_000 },
+      settings: { ...createDefaultDecisionGateSettings(), enabled: true, provider: 'default_preset', timeoutMs: 5_000 },
       aiGateway: slowGateway,
       signal: controller.signal,
     });

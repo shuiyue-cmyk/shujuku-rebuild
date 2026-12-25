@@ -34,13 +34,8 @@ interface PersistedShape {
 }
 
 function applyWarnLogEnabled(enabled: boolean): void {
-  // vnext UiLogBuffer always captures warn/error; toggling this mirrors debug/verbose interest
-  // only when explicitly turned on without shutting down an already-active debug session.
   const buffer = getUiLogBuffer();
-  if (enabled && !buffer.isDebugEnabled()) {
-    // Keep buffer warn capture enabled (already unconditional in UiLogBuffer).
-    return;
-  }
+  buffer.setWarnCaptureEnabled(enabled === true);
 }
 
 function loadFromStorage(): DevOptionsState {

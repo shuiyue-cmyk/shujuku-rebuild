@@ -3,6 +3,13 @@
  * completion compatibility controller supporting both chat-completion (`openai`)
  * and text-completion (`textgenerationwebui`, etc.) modes without double-evaluation.
  *
+ * - Gates template expansion on `promptTemplateSettings.enabled === true`.
+ * - Supports multimodal message arrays (`part.type === 'text'`).
+ * - Expands `negative_prompt` & checks context budget via `host.getTokenCountAsync`.
+ * - Supports `GROUP_WRAPPER_STARTED`/`GROUP_WRAPPER_FINISHED` batch approval reuse
+ *   and `MAIN_API_CHANGED` abort/notify.
+ * - Fail-closed `worldbooksFiltered` check when Agent worldbook control is enabled.
+ *
  * Explicit DI, instance-scoped state, exact descriptor restore on `dispose()`.
  * Zero global mutable business singletons, zero side-effect imports, zero legacy imports.
  */
@@ -28,6 +35,8 @@ export const COMPLETION_INTERCEPTOR_NAME = 'unbirthDBPrepareCompletion';
 
 export const COMPLETION_COMPAT_EVENT_NAMES = {
   MAIN_API_CHANGED: 'main_api_changed',
+  GROUP_WRAPPER_STARTED: 'group_wrapper_started',
+  GROUP_WRAPPER_FINISHED: 'group_wrapper_finished',
   GENERATION_AFTER_COMMANDS: 'generation_after_commands',
   CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
   GENERATE_AFTER_DATA: 'generate_after_data',
@@ -35,6 +44,19 @@ export const COMPLETION_COMPAT_EVENT_NAMES = {
 } as const;
 
 export type CompletionCompatEventKey = keyof typeof COMPLETION_COMPAT_EVENT_NAMES;
+
+const MODE_CHANGE_NOTICE = '正文补全模式已切换，本轮发送将停止。输入会保留，可重试本轮。';
+const WORLDBOOK_CONFIRMATION_NOTICE = '未能确认本轮世界书放行范围。这次发送已停止，请重试。';
+const BUDGET_OVERFLOW_NOTICE = '展开数据库提示词后超出当前模型的上下文上限。这次发送已停止，请缩短提示词或调大上下文后重试。';
+const BACKENDS_WITHOUT_NEGATIVE_PROMPT: ReadonlySet<string> = new Set([
+  'generic',
+  'vllm',
+  'featherless',
+  'infermaticai',
+  'togetherai',
+  'openrouter',
+  'ollama',
+]);
 
 export interface LoadedWorldbooksPayload {
   globalLore?: unknown[];
@@ -57,12 +79,10 @@ export interface CompletionCompatControllerOptions {
   readonly logger?: Logger;
   readonly rng?: () => number;
   readonly eventTypes?: Readonly<Partial<Record<CompletionCompatEventKey, string>>>;
-  /**
-   * Optional resolver returning blocked worldbook entry keys formatted as
-   * `${world}\0${uid}`. Applied on `WORLDINFO_ENTRIES_LOADED` in
-   * `textgenerationwebui` text-completion mode.
-   */
   readonly resolveBlockedWorldbookEntries?: BlockedWorldbookEntriesResolver;
+  readonly isAgentControlEnabled?: () => boolean;
+  readonly onNotify?: (message: string) => void;
+  readonly onStop?: (message: string) => void;
 }
 
 interface InstalledGlobalDescriptor {
@@ -70,6 +90,15 @@ interface InstalledGlobalDescriptor {
   readonly name: string;
   readonly hadOwnProperty: boolean;
   readonly previousDescriptor: PropertyDescriptor | undefined;
+}
+
+interface GroupBatchState {
+  readonly id: unknown;
+  readonly trigger: string | undefined;
+  readonly mode: string;
+  modeChanged: boolean;
+  stopped: boolean;
+  blockedKeys: ReadonlySet<string> | null;
 }
 
 type GenerateInterceptorFn = (
@@ -209,14 +238,6 @@ function restoreGlobalProperty(record: InstalledGlobalDescriptor): void {
   }
 }
 
-function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
-  return (
-    value !== null
-    && typeof value === 'object'
-    && typeof (value as { then?: unknown }).then === 'function'
-  );
-}
-
 function buildWorldbookBlockKey(entry: Record<string, unknown>): string | null {
   const world = entry['world'];
   const uid = entry['uid'];
@@ -249,15 +270,21 @@ export class CompletionCompatController implements Disposable {
   private readonly rng: () => number;
   private readonly explicitEventTypes: Readonly<Partial<Record<CompletionCompatEventKey, string>>> | undefined;
   private readonly resolveBlockedWorldbookEntries: BlockedWorldbookEntriesResolver | undefined;
+  private readonly isAgentControlEnabled: (() => boolean) | undefined;
+  private readonly onNotify: ((message: string) => void) | undefined;
+  private readonly onStop: ((message: string) => void) | undefined;
 
   private installedDescriptors: InstalledGlobalDescriptor[] = [];
   private unsubscribers: Array<() => void> = [];
   private evalContext = new TemplateEvalContext();
   private currentMainApi: string | null = null;
   private turnMainApi: string | null = null;
+  private turnBudget = 0;
   private pendingTurnPromptInjection: string | null = null;
   private pendingBlockedWorldbookKeys: ReadonlySet<string> | null = null;
   private turnBlockedKeysExplicit = false;
+  private worldbooksFiltered = true;
+  private groupBatch: GroupBatchState | null = null;
   private running = false;
   private disposed = false;
 
@@ -271,6 +298,9 @@ export class CompletionCompatController implements Disposable {
     this.rng = options.rng ?? Math.random;
     this.explicitEventTypes = options.eventTypes;
     this.resolveBlockedWorldbookEntries = options.resolveBlockedWorldbookEntries;
+    this.isAgentControlEnabled = options.isAgentControlEnabled;
+    this.onNotify = options.onNotify;
+    this.onStop = options.onStop;
   }
 
   start(): void {
@@ -314,9 +344,12 @@ export class CompletionCompatController implements Disposable {
 
     this.evalContext.clear();
     this.turnMainApi = null;
+    this.turnBudget = 0;
     this.pendingTurnPromptInjection = null;
     this.pendingBlockedWorldbookKeys = null;
     this.turnBlockedKeysExplicit = false;
+    this.worldbooksFiltered = true;
+    this.groupBatch = null;
   }
 
   setTurnPromptInjection(text: string | null): void {
@@ -332,12 +365,14 @@ export class CompletionCompatController implements Disposable {
     if (this.disposed) return;
     this.pendingBlockedWorldbookKeys = new Set(keys);
     this.turnBlockedKeysExplicit = true;
+    this.worldbooksFiltered = keys.size === 0;
   }
 
   clearTurnInjections(): void {
     this.pendingTurnPromptInjection = null;
     this.pendingBlockedWorldbookKeys = null;
     this.turnBlockedKeysExplicit = false;
+    this.worldbooksFiltered = true;
   }
 
   getPendingTurnPromptInjection(): string | null {
@@ -363,20 +398,62 @@ export class CompletionCompatController implements Disposable {
     this.disposed = true;
   }
 
+  private isPromptTemplateEnabled(): boolean {
+    if (typeof this.settings?.getActiveProfile !== 'function') return true;
+    const sections = this.settings.getActiveProfile().sections;
+    const raw = sections['promptTemplateSettings'];
+    if (!isRecord(raw)) return true;
+    return raw['enabled'] !== false;
+  }
+
+  private isAgentModeActive(): boolean {
+    if (this.isAgentControlEnabled) {
+      return this.isAgentControlEnabled();
+    }
+    if (typeof this.settings?.getActiveProfile !== 'function') return false;
+    const section = this.settings.getActiveProfile().sections['agentWorldbookControl'];
+    if (section === 'agent') return true;
+    if (isRecord(section) && section['mode'] === 'agent') return true;
+    return false;
+  }
+
+  private stopGenerationWithNotice(message: string, abort?: (immediately: boolean) => void): void {
+    if (this.groupBatch) {
+      this.groupBatch.stopped = true;
+    }
+    abort?.(true);
+    this.host.stopGeneration();
+    this.onNotify?.(message);
+    this.onStop?.(message);
+  }
+
   private installInterceptor(): void {
     const interceptor: GenerateInterceptorFn = async (
       _chat: unknown[],
-      _contextSize: number,
-      _abort: (immediately: boolean) => void,
+      contextSize: number,
+      abort: (immediately: boolean) => void,
       _type?: string,
     ): Promise<void> => {
-      // Interceptor runs before `gad`/`ccsr`/`worldbooksLoaded`. Do not abort host generation;
-      // capture turn API mode and pre-resolve blocked worldbook entries for text-completion mode.
       if (this.disposed) return;
+      if (this.groupBatch?.stopped) {
+        abort(true);
+        return;
+      }
+
       const effectiveMode = this.resolveEffectiveMainApi();
       this.turnMainApi = effectiveMode;
-      if (!this.turnBlockedKeysExplicit) {
-        this.pendingBlockedWorldbookKeys = null;
+      this.turnBudget = Number.isFinite(contextSize) && contextSize > 0 ? contextSize : 0;
+
+      if (this.hasTurnModeChanged()) {
+        this.stopGenerationWithNotice(MODE_CHANGE_NOTICE, abort);
+        return;
+      }
+
+      const agentActive = this.isAgentModeActive();
+      if (!this.turnBlockedKeysExplicit && this.groupBatch?.blockedKeys) {
+        this.pendingBlockedWorldbookKeys = this.groupBatch.blockedKeys;
+        this.worldbooksFiltered = this.groupBatch.blockedKeys.size === 0;
+        return;
       }
 
       if (
@@ -388,11 +465,42 @@ export class CompletionCompatController implements Disposable {
           const blocked = await this.resolveBlockedWorldbookEntries();
           if (this.disposed || this.hasTurnModeChanged()) return;
           this.pendingBlockedWorldbookKeys = blocked;
+          if (this.groupBatch) {
+            this.groupBatch.blockedKeys = blocked;
+          }
+          if (agentActive && blocked.size > 0) {
+            const eventTypes = readDynamicEventTypes(this.host, this.getWindow);
+            const hasWorldinfoEvent = Boolean(
+              this.explicitEventTypes?.['WORLDINFO_ENTRIES_LOADED']
+              || eventTypes?.['WORLDINFO_ENTRIES_LOADED'],
+            );
+            this.worldbooksFiltered = !hasWorldinfoEvent ? false : false;
+            if (!hasWorldinfoEvent) {
+              this.stopGenerationWithNotice(WORLDBOOK_CONFIRMATION_NOTICE, abort);
+              return;
+            }
+          } else {
+            this.worldbooksFiltered = blocked.size === 0;
+          }
         } catch (error: unknown) {
           this.logger.warn(
             `[CompletionCompat] Failed to resolve blocked worldbook entries: ${errorMessage(error)}`,
           );
+          if (agentActive) {
+            this.worldbooksFiltered = false;
+            this.stopGenerationWithNotice(WORLDBOOK_CONFIRMATION_NOTICE, abort);
+          }
+          return;
         }
+      } else if (agentActive && effectiveMode === 'textgenerationwebui' && !this.turnBlockedKeysExplicit) {
+        // Fail-closed: Agent enabled in text-completion mode with no resolver.
+        this.worldbooksFiltered = false;
+        this.stopGenerationWithNotice(WORLDBOOK_CONFIRMATION_NOTICE, abort);
+        return;
+      } else if (this.pendingBlockedWorldbookKeys && this.pendingBlockedWorldbookKeys.size > 0) {
+        this.worldbooksFiltered = false;
+      } else {
+        this.worldbooksFiltered = true;
       }
     };
 
@@ -428,7 +536,7 @@ export class CompletionCompatController implements Disposable {
 
     const subscribe = (
       key: CompletionCompatEventKey,
-      listener: (...args: unknown[]) => void,
+      listener: (...args: unknown[]) => void | Promise<void> | unknown,
       options?: HostEventSubscribeOptions,
     ): void => {
       const unsub = this.host.onHostEvent(resolveName(key), listener, options);
@@ -438,6 +546,12 @@ export class CompletionCompatController implements Disposable {
     subscribe('MAIN_API_CHANGED', (arg) => {
       this.handleMainApiChanged(arg);
     }, { priority: 'last' });
+    subscribe('GROUP_WRAPPER_STARTED', (payload) => {
+      this.handleGroupWrapperStarted(payload);
+    }, { priority: 'last' });
+    subscribe('GROUP_WRAPPER_FINISHED', (payload) => {
+      this.handleGroupWrapperFinished(payload);
+    }, { priority: 'last' });
     subscribe('GENERATION_AFTER_COMMANDS', () => {
       this.handleGenerationAfterCommands();
     });
@@ -445,7 +559,7 @@ export class CompletionCompatController implements Disposable {
       this.handleChatCompletionSettingsReady(request);
     }, { priority: 'last' });
     subscribe('GENERATE_AFTER_DATA', (request) => {
-      this.handleGenerateAfterData(request);
+      return this.handleGenerateAfterData(request);
     }, { priority: 'last' });
     subscribe('WORLDINFO_ENTRIES_LOADED', (books) => {
       this.handleWorldInfoEntriesLoaded(books);
@@ -476,10 +590,43 @@ export class CompletionCompatController implements Disposable {
     }
     if (!next) return;
     this.currentMainApi = next;
+    if (this.groupBatch && next !== this.groupBatch.mode) {
+      this.groupBatch.modeChanged = true;
+    }
     if (previous !== null && previous !== next) {
       if (!this.turnBlockedKeysExplicit) {
         this.pendingBlockedWorldbookKeys = null;
       }
+      if (this.turnMainApi !== null && this.turnMainApi !== next) {
+        this.stopGenerationWithNotice(MODE_CHANGE_NOTICE);
+      }
+    }
+  }
+
+  private handleGroupWrapperStarted(payload: unknown): void {
+    if (this.disposed) return;
+    const rec = isRecord(payload) ? payload : {};
+    if (rec['type'] === 'quiet') return;
+    const mode = this.resolveEffectiveMainApi();
+    if (mode !== 'openai' && mode !== 'textgenerationwebui') return;
+    const ctx = readHostContext(this.getWindow());
+    this.groupBatch = {
+      id: rec['selected_group'] ?? ctx?.['groupId'],
+      trigger: typeof rec['type'] === 'string' ? rec['type'] : undefined,
+      mode,
+      modeChanged: false,
+      stopped: false,
+      blockedKeys: this.pendingBlockedWorldbookKeys ? new Set(this.pendingBlockedWorldbookKeys) : null,
+    };
+  }
+
+  private handleGroupWrapperFinished(payload: unknown): void {
+    if (this.disposed || !this.groupBatch) return;
+    const rec = isRecord(payload) ? payload : {};
+    const ctx = readHostContext(this.getWindow());
+    const id = rec['selected_group'] ?? ctx?.['groupId'];
+    if (id === this.groupBatch.id && rec['type'] === this.groupBatch.trigger) {
+      this.groupBatch = null;
     }
   }
 
@@ -487,9 +634,13 @@ export class CompletionCompatController implements Disposable {
     if (this.disposed) return;
     this.evalContext = new TemplateEvalContext();
     this.turnMainApi = this.resolveEffectiveMainApi();
+    this.turnBudget = 0;
     if (!this.turnBlockedKeysExplicit) {
-      this.pendingBlockedWorldbookKeys = null;
+      this.pendingBlockedWorldbookKeys = this.groupBatch?.blockedKeys
+        ? new Set(this.groupBatch.blockedKeys)
+        : null;
     }
+    this.worldbooksFiltered = !this.pendingBlockedWorldbookKeys || this.pendingBlockedWorldbookKeys.size === 0;
   }
 
   private isChatCompletionMode(): boolean {
@@ -513,8 +664,8 @@ export class CompletionCompatController implements Disposable {
     ) {
       try {
         const result = this.resolveBlockedWorldbookEntries();
-        if (!isPromiseLike(result)) {
-          blocked = result;
+        if (result instanceof Set || (result !== null && typeof result === 'object' && 'has' in result)) {
+          blocked = result as ReadonlySet<string>;
         }
       } catch (error: unknown) {
         this.logger.warn(
@@ -523,7 +674,10 @@ export class CompletionCompatController implements Disposable {
         return;
       }
     }
-    if (!blocked || blocked.size === 0) return;
+    if (!blocked || blocked.size === 0) {
+      this.worldbooksFiltered = true;
+      return;
+    }
     if (api !== 'textgenerationwebui' && api !== 'openai' && api !== null) return;
 
     const payload = books as LoadedWorldbooksPayload;
@@ -543,6 +697,7 @@ export class CompletionCompatController implements Disposable {
         }
       }
     }
+    this.worldbooksFiltered = true;
   }
 
   private handleChatCompletionSettingsReady(request: unknown): void {
@@ -557,7 +712,17 @@ export class CompletionCompatController implements Disposable {
       const injection = this.pendingTurnPromptInjection;
       this.pendingTurnPromptInjection = null;
       const alreadyPresent = messages.some(
-        (m) => isRecord(m) && typeof m['content'] === 'string' && m['content'].includes(injection),
+        (m) => {
+          if (!isRecord(m)) return false;
+          const content = m['content'];
+          if (typeof content === 'string') return content.includes(injection);
+          if (Array.isArray(content)) {
+            return content.some(
+              part => isRecord(part) && part['type'] === 'text' && typeof part['text'] === 'string' && part['text'].includes(injection),
+            );
+          }
+          return false;
+        },
       );
       if (!alreadyPresent) {
         let insertIndex = messages.length;
@@ -572,45 +737,119 @@ export class CompletionCompatController implements Disposable {
       }
     }
 
-    for (const msg of messages) {
-      if (!isRecord(msg)) continue;
-      const content = msg['content'];
-      if (typeof content !== 'string' || !hasTemplateSyntax(content)) continue;
-      msg['content'] = this.evaluateText(content);
-    }
-  }
-
-  private handleGenerateAfterData(request: unknown): void {
-    if (this.disposed || !isRecord(request)) return;
-    if (this.hasTurnModeChanged()) return;
-
-    const prompt = request['prompt'];
-    if (typeof prompt === 'string') {
-      let nextPrompt = prompt;
-      if (this.pendingTurnPromptInjection) {
-        const injection = this.pendingTurnPromptInjection;
-        this.pendingTurnPromptInjection = null;
-        if (!nextPrompt.includes(injection)) {
-          nextPrompt = nextPrompt.length > 0 ? `${nextPrompt}\n\n${injection}` : injection;
-        }
-      }
-      // Non-OpenAI textgen modes (e.g. textgenerationwebui) deliver a single prompt string.
-      if (hasTemplateSyntax(nextPrompt)) {
-        nextPrompt = this.evaluateText(nextPrompt);
-      }
-      request['prompt'] = nextPrompt;
+    if (!this.isPromptTemplateEnabled()) {
       return;
     }
 
-    // When `prompt` is an array of messages in OpenAI mode, leave it untouched so
-    // `CHAT_COMPLETION_SETTINGS_READY` handles evaluation without double-evaluating `<random>`.
+    for (const msg of messages) {
+      if (!isRecord(msg)) continue;
+      const content = msg['content'];
+      if (typeof content === 'string') {
+        if (hasTemplateSyntax(content)) {
+          msg['content'] = this.evaluateText(content);
+        }
+      } else if (Array.isArray(content)) {
+        for (const part of content) {
+          if (!isRecord(part) || part['type'] !== 'text') continue;
+          const text = part['text'];
+          if (typeof text === 'string' && hasTemplateSyntax(text)) {
+            part['text'] = this.evaluateText(text);
+          }
+        }
+      }
+    }
+  }
+
+  private handleGenerateAfterData(request: unknown): void | Promise<void> {
+    if (this.disposed || !isRecord(request)) return;
+    if (this.hasTurnModeChanged()) {
+      this.stopGenerationWithNotice(MODE_CHANGE_NOTICE);
+      return;
+    }
+    if (this.isAgentModeActive() && !this.worldbooksFiltered) {
+      this.stopGenerationWithNotice(WORLDBOOK_CONFIRMATION_NOTICE);
+      return;
+    }
+
+    const prompt = request['prompt'];
+    if (typeof prompt !== 'string') {
+      // Array prompts in OpenAI mode are evaluated on `CHAT_COMPLETION_SETTINGS_READY`.
+      return;
+    }
+
+    let nextPrompt = prompt;
+    if (this.pendingTurnPromptInjection) {
+      const injection = this.pendingTurnPromptInjection;
+      this.pendingTurnPromptInjection = null;
+      if (!nextPrompt.includes(injection)) {
+        nextPrompt = nextPrompt.length > 0 ? `${nextPrompt}\n\n${injection}` : injection;
+      }
+    }
+
+    const templateEnabled = this.isPromptTemplateEnabled();
+    const expandedPrompt = templateEnabled && hasTemplateSyntax(nextPrompt)
+      ? this.evaluateText(nextPrompt)
+      : nextPrompt;
+
+    const apiType = typeof request['api_type'] === 'string' ? request['api_type'].trim().toLowerCase() : '';
+    const originalNegative = request['negative_prompt'];
+    const shouldExpandNegative = templateEnabled
+      && typeof originalNegative === 'string'
+      && !BACKENDS_WITHOUT_NEGATIVE_PROMPT.has(apiType);
+    const expandedNegative = shouldExpandNegative
+      ? (originalNegative === prompt
+          ? expandedPrompt
+          : (hasTemplateSyntax(originalNegative) ? this.evaluateText(originalNegative) : originalNegative))
+      : undefined;
+
+    const needsBudgetCheck = templateEnabled
+      && this.turnBudget > 0
+      && typeof this.host.getTokenCountAsync === 'function'
+      && (expandedPrompt !== prompt || (typeof originalNegative === 'string' && typeof expandedNegative === 'string' && expandedNegative !== originalNegative));
+
+    if (!needsBudgetCheck) {
+      request['prompt'] = expandedPrompt;
+      if (expandedNegative !== undefined) {
+        request['negative_prompt'] = expandedNegative;
+      }
+      return;
+    }
+
+    return (async (): Promise<void> => {
+      const getTokenCount = this.host.getTokenCountAsync!;
+      const pairs: Array<[unknown, unknown]> = [
+        [prompt, expandedPrompt],
+        [originalNegative, expandedNegative],
+      ];
+      for (const [original, expanded] of pairs) {
+        if (typeof original !== 'string' || typeof expanded !== 'string' || expanded === original) {
+          continue;
+        }
+        try {
+          const expandedTokens = await getTokenCount(expanded);
+          if (this.disposed) return;
+          if (expandedTokens > this.turnBudget) {
+            const originalTokens = await getTokenCount(original);
+            if (this.disposed) return;
+            if (expandedTokens > originalTokens) {
+              this.stopGenerationWithNotice(BUDGET_OVERFLOW_NOTICE);
+              return;
+            }
+          }
+        } catch (error: unknown) {
+          this.logger.warn(`[CompletionCompat] Token budget check failed: ${errorMessage(error)}`);
+        }
+      }
+
+      request['prompt'] = expandedPrompt;
+      if (expandedNegative !== undefined) {
+        request['negative_prompt'] = expandedNegative;
+      }
+    })();
   }
 
   private evaluateText(text: string): string {
     if (!text) return text;
-
-    // Access settings to keep explicit DI contract active if host options are consulted later.
-    void this.settings;
 
     const catalog = this.table.getCatalog() ?? undefined;
     const canReadSql = Boolean(

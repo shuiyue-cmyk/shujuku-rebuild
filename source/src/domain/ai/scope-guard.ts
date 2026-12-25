@@ -49,6 +49,9 @@ export function resolveScopeGuardTarget(namespace?: string): ScopeGuardTarget | 
   if (namespace.startsWith('cont-')) {
     return 'continuation';
   }
+  if (namespace === 'token-savings' || namespace.startsWith('token-savings:')) {
+    return 'tokenSavings';
+  }
   if (Object.prototype.hasOwnProperty.call(NAMESPACE_TARGETS, namespace)) {
     return NAMESPACE_TARGETS[namespace] ?? null;
   }

@@ -1,36 +1,44 @@
 import { describe, expect, it } from 'vitest';
 import {
   BUILTIN_TIME_RECALL_PRESET_ID,
+  DEFAULT_PLOT_CONTEXT_TURNS,
+  DEFAULT_PLOT_MAX_RETRIES,
   createBuiltinPlotPresets,
   createBuiltinTimeRecallPreset,
   exportPlotPresetJson,
   importPlotPresetJson,
   normalizePlotPreset,
   normalizePlotTask,
+  sanitizePlotId,
 } from '../../../src/domain/plot';
 
 describe('plot-presets', () => {
   describe('built-in "时间召回" preset', () => {
-    it('creates a two-stage preset with recall task feeding stage 2 plot task', () => {
+    it('ports full built-in promptGroup (including assistant prefills), finalSystemDirective, and d681465c defaults', () => {
       const preset = createBuiltinTimeRecallPreset();
 
       expect(preset.id).toBe(BUILTIN_TIME_RECALL_PRESET_ID);
       expect(preset.name).toBe('时间召回');
       expect(preset.builtin).toBe(true);
-      expect(preset.tasks.length).toBe(2);
+      expect(preset.rateLimitMs).toBe(0);
+      expect(preset.contextTurns).toBe(DEFAULT_PLOT_CONTEXT_TURNS);
+      expect(preset.contextTurns).toBe(3);
+      expect(preset.rateMain).toBe(1);
+      expect(preset.ratePersonal).toBe(1);
+      expect(preset.rateErotic).toBe(1);
+      expect(preset.rateCuckold).toBe(1);
+      expect(preset.finalSystemDirective).toContain('<本轮用户输入>\n$8\n</本轮用户输入>');
+      expect(preset.finalSystemDirective).toContain('[时间约束词]');
+      expect(preset.tasks.length).toBe(1);
 
-      const stage1 = preset.tasks[0]!;
-      const stage2 = preset.tasks[1]!;
-
-      expect(stage1.stage).toBe(1);
-      expect(stage1.extractTags).toBe('recall');
-      expect(stage1.enabled).toBe(true);
-
-      expect(stage2.stage).toBe(2);
-      expect(stage2.prompt).toContain('<recall>');
-      expect(stage2.prompt).toContain('{{recall}}');
-      expect(stage2.extractTags).toBe('plot');
-      expect(stage2.enabled).toBe(true);
+      const mainTask = preset.tasks[0]!;
+      expect(mainTask.id).toBe('defaultPlotTask');
+      expect(mainTask.extractTags).toBe('recall');
+      expect(mainTask.maxRetries).toBe(DEFAULT_PLOT_MAX_RETRIES);
+      expect(mainTask.maxRetries).toBe(3);
+      expect(mainTask.promptGroup?.some(seg => seg.role === 'assistant')).toBe(true);
+      expect(mainTask.promptGroup?.some(seg => seg.content.includes('$5'))).toBe(true);
+      expect(mainTask.promptGroup?.some(seg => seg.content.includes('$8'))).toBe(true);
     });
 
     it('returns fresh cloned instances on each call', () => {
@@ -45,6 +53,20 @@ describe('plot-presets', () => {
     });
   });
 
+  describe('sanitizePlotId Unicode safety', () => {
+    it('never collapses distinct pure-Chinese preset names to plot_preset', () => {
+      const idA = sanitizePlotId('预设甲', 'plot_preset');
+      const idB = sanitizePlotId('预设乙', 'plot_preset');
+      const idSymA = sanitizePlotId('!!!', 'plot_preset');
+      const idSymB = sanitizePlotId('???', 'plot_preset');
+
+      expect(idA).not.toBe('plot_preset');
+      expect(idB).not.toBe('plot_preset');
+      expect(idA).not.toBe(idB);
+      expect(idSymA).not.toBe(idSymB);
+    });
+  });
+
   describe('normalizePlotTask', () => {
     it('rejects non-object and empty objects', () => {
       expect(normalizePlotTask(null)).toBeNull();
@@ -54,7 +76,7 @@ describe('plot-presets', () => {
       expect(normalizePlotTask({})).toBeNull();
     });
 
-    it('normalizes legacy task fields (phase, content, apiPresetId, minLength, allowEmptyTags)', () => {
+    it('normalizes legacy task fields (phase, content, apiPresetId, minLength, allowEmptyTags, maxRetries)', () => {
       const task = normalizePlotTask(
         {
           name: 'Legacy Task',
@@ -85,9 +107,10 @@ describe('plot-presets', () => {
       expect(task?.allowEmptyTags).toBe(true);
       expect(task?.presetId).toBe('preset-fast');
       expect(task?.minResponseLength).toBe(42);
+      expect(task?.maxRetries).toBe(3);
     });
 
-    it('extracts system and user prompts from legacy promptGroup when prompt is missing', () => {
+    it('preserves full promptGroup (including assistant prefills) while deriving system/user prompts', () => {
       const task = normalizePlotTask({
         id: 'group_task',
         name: 'Grouped Prompt',
@@ -102,6 +125,8 @@ describe('plot-presets', () => {
 
       expect(task?.systemPrompt).toBe('System instruction');
       expect(task?.prompt).toBe('First user block\n\nSecond user block');
+      expect(task?.promptGroup).toHaveLength(4);
+      expect(task?.promptGroup?.[1]).toEqual({ role: 'assistant', content: 'Acknowledge' });
     });
 
     it('uses fallbackIndex for default id and order', () => {
@@ -157,9 +182,9 @@ describe('plot-presets', () => {
       if (imported.ok) {
         expect(imported.preset.id).toBe(original.id);
         expect(imported.preset.name).toBe(original.name);
-        expect(imported.preset.tasks).toHaveLength(2);
+        expect(imported.preset.tasks).toHaveLength(1);
         expect(imported.preset.tasks[0]?.extractTags).toBe('recall');
-        expect(imported.preset.tasks[1]?.stage).toBe(2);
+        expect(imported.preset.finalSystemDirective).toContain('[时间约束词]');
       }
     });
 

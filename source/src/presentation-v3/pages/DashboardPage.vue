@@ -191,7 +191,7 @@ async function handleToggleChange(key: string, value: boolean): Promise<void> {
     await toggleFlightMode(value);
     return;
   }
-  dashboard.setToggle(key, value);
+  await dashboard.setToggle(key, value);
   if (key === 'plotEnabled' || key === 'decisionRecallEnabled') {
     plotStore.refreshFromSettings();
     useDecisionRecallStore().refreshFromSettings();

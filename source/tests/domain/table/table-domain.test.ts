@@ -723,10 +723,147 @@ deleteRow(0, 1)
     expect(fullPrompt).not.toContain('<think>secret</think>');
     expect(fullPrompt).toContain('[1,"林风"]');
 
-    // onFillRunEnded must still fire in finally when AI throws
+    // onFillRunEnded must still fire in finally when AI throws across retries
     failAi = true;
-    await expect(service.runFillBatch({ mode: 'manual' })).rejects.toThrow('AI boom');
+    const failedBatch = await service.runFillBatch({ mode: 'manual', maxRetries: 2 });
+    expect(failedBatch.ok).toBe(false);
+    expect(failedBatch.results[0]?.error).toBe('AI boom');
     expect(fillEndedCount).toBe(2);
+  });
+
+  it('retries on short output, missing <tableEdit>, and SQL error; discards unauthorized edits when enabled', async () => {
+    const chat: ChatMessageRecord[] = [
+      { name: 'User', is_user: true, mes: 'Go' },
+      { name: 'AI', is_user: false, mes: 'Updated hero.' },
+    ];
+    const mockHost = createMockHost('retry_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+    await service.loadChatSession('');
+    await service.upsertSheet('sheet_chars', makeSheet('sheet_chars', '角色表', ['row_id', '姓名'], [[1, '林风']]));
+    const charsPhysical = engine.getTableNames(false)[0]!;
+    const charsNameCol = engine.getTableColumns(charsPhysical)[1]!.name;
+    const replies = [
+      'short', // fails minResponseLength
+      'no tableEdit tags at all here, long enough response', // fails missing <tableEdit>
+      `<tableEdit>INSERT INTO unauthorized_tbl (x) VALUES (1); INSERT INTO ${charsPhysical} (row_id, ${charsNameCol}) VALUES (2, '叶凡');</tableEdit>`,
+    ];
+    let callIdx = 0;
+    const mockAi: IAiGateway = {
+      complete: async (): Promise<AiCompletionResult> => ({
+        content: replies[Math.min(callIdx++, replies.length - 1)]!,
+        model: 'mock',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: `log_${callIdx}`,
+      }),
+      testConnection: async () => ({ ok: true, latencyMs: 1, model: 'mock' }),
+      fetchOpencodeGoUsage: async () => null,
+      getCallLogs: () => [],
+      clearCallLogs: () => {},
+      dispose: () => {},
+    };
+    const service2 = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine, aiGateway: mockAi }),
+    );
+    await service2.loadChatSession('');
+
+    const missingTagDirect = await service2.applyAiFillResponse('plain text without tag');
+    expect(missingTagDirect.ok).toBe(false);
+    expect(missingTagDirect.error).toContain('<tableEdit>');
+
+    const res = await service2.runFillBatch({
+      mode: 'manual',
+      maxRetries: 3,
+      minResponseLength: 10,
+      discardUnauthorizedTableEdits: true,
+    });
+    expect(res.ok).toBe(true);
+    expect(callIdx).toBe(3);
+    const sheet = service2.getCatalog()?.['sheet_chars'] as { content: unknown[][] };
+    expect(sheet.content.some(row => row[1] === '叶凡')).toBe(true);
+  });
+
+  it('supports batchUpdateRows, pruneFramesBeyondRetainLayers, and flight mode lifecycle', async () => {
+    const chat: ChatMessageRecord[] = [
+      { name: 'AI', is_user: false, mes: 'F1' },
+      { name: 'AI', is_user: false, mes: 'F2' },
+      { name: 'AI', is_user: false, mes: 'F3' },
+      { name: 'AI', is_user: false, mes: 'F4' },
+    ];
+    const mockHost = createMockHost('flight_prune_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+    await service.loadChatSession('');
+
+    await service.upsertSheet(
+      'sheet_chronicle',
+      makeSheet('sheet_chronicle', '纪要表', ['row_id', '事件'], [[1, '事件1'], [2, '事件2']]),
+      0,
+    );
+    await service.insertRow('sheet_chronicle', [3, '事件3'], 1);
+    await service.batchUpdateRows(
+      'sheet_chronicle',
+      [
+        { rowId: '1', values: [1, '事件1-改'] },
+        { rowId: '2', values: [2, '事件2-改'] },
+      ],
+      2,
+    );
+    const afterBatch = service.getCatalog()?.['sheet_chronicle'] as { content: unknown[][] };
+    expect(afterBatch.content[1]?.[1]).toBe('事件1-改');
+    expect(afterBatch.content[2]?.[1]).toBe('事件2-改');
+
+    // Prune keeping only last 2 AI floors (boundary at idx 2)
+    const pruned = await service.pruneFramesBeyondRetainLayers(2);
+    expect(pruned.prunedCount).toBe(2);
+    expect(pruned.promotedBoundaryIndex).toBe(2);
+    expect(chat[0]?.['udb_v3']).toBeUndefined();
+    expect(chat[1]?.['udb_v3']).toBeUndefined();
+
+    // Enable flight mode
+    const enabled = await service.transitionFlightMode(true, { messageIndex: 3 });
+    expect(enabled.ok).toBe(true);
+    expect(enabled.state.enabled).toBe(true);
+    expect(service.getCatalog()?.[enabled.state.bigSummarySheetKey]).toBeDefined();
+
+    // Insert big summary row -> hides pre-existing chronicle rows [1, 2, 3]
+    await service.insertRow(enabled.state.bigSummarySheetKey, [1, '第一阶段', '阶段总结'], 3);
+    expect(service.getHiddenChronicleRowIds()).toEqual(['1', '2', '3']);
+
+    // Disable flight mode -> clears big summary sheet and hiddenRowIds
+    const disabled = await service.transitionFlightMode(false, { messageIndex: 3 });
+    expect(disabled.ok).toBe(true);
+    expect(service.getFlightModeState().enabled).toBe(false);
+    expect(service.getHiddenChronicleRowIds()).toEqual([]);
+    expect(service.getCatalog()?.[enabled.state.bigSummarySheetKey]).toBeUndefined();
+  });
+
+  it('rejects enabling flight mode when visible chronicle rows exceed 15', async () => {
+    const chat: ChatMessageRecord[] = [{ name: 'AI', is_user: false, mes: 'F1' }];
+    const mockHost = createMockHost('flight_limit_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+    await service.loadChatSession('');
+    const rows = Array.from({ length: 16 }, (_, idx) => [idx + 1, `事件${idx + 1}`]);
+    await service.upsertSheet(
+      'sheet_chronicle',
+      makeSheet('sheet_chronicle', '纪要表', ['row_id', '事件'], rows),
+    );
+
+    const res = await service.transitionFlightMode(true);
+    expect(res.ok).toBe(false);
+    expect(res.reason).toBe('too_many_visible_chronicle_rows');
+    expect(res.visibleCount).toBe(16);
   });
 
   it('deleteDataInFloorRange removes only requested floors and preserves outside floors without wiping other rows', async () => {

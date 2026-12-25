@@ -626,7 +626,12 @@ export function useVectorIndexConfig() {
       const chatId = getCurrentChatId();
       const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
       if (bridge && chatId) {
-        bridge.runtime.services.vector.clearScopeCache(chatId, isolationKey);
+        const vec = bridge.runtime.services.vector;
+        if (typeof vec.deleteScopeIndex === 'function') {
+          await vec.deleteScopeIndex(chatId, isolationKey);
+        } else {
+          vec.clearScopeCache(chatId, isolationKey);
+        }
       }
       displayRowCount.value = 0;
       displayChunkCount.value = 0;

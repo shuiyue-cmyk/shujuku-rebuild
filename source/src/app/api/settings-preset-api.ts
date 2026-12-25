@@ -9,6 +9,7 @@
 
 import { getSortedSheets } from '../../core/table-model';
 import { normalizeTemplatePreset, resolveActiveTemplateJson } from '../../domain/settings/template-preset-manager';
+import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
 import type { PublicApiMethod, UdbAppServices, UiLauncherHooks } from '../contracts';
 import { deepClonePlainValue, isPlainRecord } from './helpers';
 
@@ -16,9 +17,16 @@ const AGENT_PROMPT_CONFIG_SECTION = 'agentPromptConfig';
 const MANUAL_SELECTION_SECTION = 'manualSelectedTables';
 
 export interface AgentContextSettingsDto {
-  readonly recentTurnLimit: number;
-  readonly maxWorldbookChars: number;
-  readonly maxCandidates: number;
+  readonly decisionRecentContextCharLimit: number;
+  readonly decisionPreviousPlotCharLimit: number;
+  readonly decisionWorldbookContentPreviewLimit: number;
+  readonly decisionWorldbookCandidateLimit: number;
+  readonly skillifyContentPreviewLimit: number;
+  readonly skillifyMaxEntries: number;
+  readonly plotWorldbookScanMessageLimit: number;
+  readonly agentAiMaxRetries: number;
+  readonly greenlightMinTkBudget: number;
+  readonly greenlightMaxTkBudget: number;
 }
 
 export interface AgentPromptSegmentDto {
@@ -46,11 +54,31 @@ interface StoredManualSelection {
 
 function createDefaultAgentContextSettings(): AgentContextSettingsDto {
   return {
-    recentTurnLimit: 6,
-    maxWorldbookChars: 8000,
-    maxCandidates: 12,
+    decisionRecentContextCharLimit: 2,
+    decisionPreviousPlotCharLimit: 1,
+    decisionWorldbookContentPreviewLimit: 1000,
+    decisionWorldbookCandidateLimit: 100,
+    skillifyContentPreviewLimit: 1200,
+    skillifyMaxEntries: 100,
+    plotWorldbookScanMessageLimit: 3,
+    agentAiMaxRetries: 2,
+    greenlightMinTkBudget: 20000,
+    greenlightMaxTkBudget: 80000,
   };
 }
+
+const AGENT_CONTEXT_MIN_LIMITS: Readonly<Record<keyof AgentContextSettingsDto, number>> = {
+  decisionRecentContextCharLimit: 1,
+  decisionPreviousPlotCharLimit: 1,
+  decisionWorldbookContentPreviewLimit: 200,
+  decisionWorldbookCandidateLimit: 1,
+  skillifyContentPreviewLimit: 200,
+  skillifyMaxEntries: 1,
+  plotWorldbookScanMessageLimit: 1,
+  agentAiMaxRetries: 0,
+  greenlightMinTkBudget: 0,
+  greenlightMaxTkBudget: 0,
+};
 
 function createDefaultDecisionSegments(): AgentPromptSegmentDto[] {
   return [
@@ -80,15 +108,25 @@ function normalizeContextSettings(raw: unknown): AgentContextSettingsDto {
   const defaults = createDefaultAgentContextSettings();
   if (!isPlainRecord(raw)) return defaults;
 
-  const readInt = (key: string, fallback: number): number => {
+  const readInt = (key: keyof AgentContextSettingsDto): number => {
+    const fallback = defaults[key];
+    const min = AGENT_CONTEXT_MIN_LIMITS[key];
     const num = Number(raw[key]);
-    return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : fallback;
+    if (!Number.isFinite(num)) return fallback;
+    return Math.max(min, Math.trunc(num));
   };
 
   return {
-    recentTurnLimit: readInt('recentTurnLimit', defaults.recentTurnLimit),
-    maxWorldbookChars: readInt('maxWorldbookChars', defaults.maxWorldbookChars),
-    maxCandidates: readInt('maxCandidates', defaults.maxCandidates),
+    decisionRecentContextCharLimit: readInt('decisionRecentContextCharLimit'),
+    decisionPreviousPlotCharLimit: readInt('decisionPreviousPlotCharLimit'),
+    decisionWorldbookContentPreviewLimit: readInt('decisionWorldbookContentPreviewLimit'),
+    decisionWorldbookCandidateLimit: readInt('decisionWorldbookCandidateLimit'),
+    skillifyContentPreviewLimit: readInt('skillifyContentPreviewLimit'),
+    skillifyMaxEntries: readInt('skillifyMaxEntries'),
+    plotWorldbookScanMessageLimit: readInt('plotWorldbookScanMessageLimit'),
+    agentAiMaxRetries: readInt('agentAiMaxRetries'),
+    greenlightMinTkBudget: readInt('greenlightMinTkBudget'),
+    greenlightMaxTkBudget: readInt('greenlightMaxTkBudget'),
   };
 }
 
@@ -251,18 +289,45 @@ export function createSettingsPresetApi(
     }
 
     const isolationCode = services.settings.getActiveIsolationCode();
+    if (scope === 'chat') {
+      const chat = services.host.getChat();
+      if (!Array.isArray(chat) || chat.length === 0) {
+        return {
+          success: false,
+          scope,
+          message: 'No active chat message to attach chat-scoped template preset.',
+          error: 'empty_chat',
+        };
+      }
+      const metaStore = new UdbChatMetaStore();
+      const existing = metaStore.getScopedConfig(chat, isolationCode) ?? {};
+      const preset = name ? snapshot.templatePresets[name] : undefined;
+      const updated = metaStore.setScopedConfig(chat, isolationCode, {
+        ...existing,
+        activeTemplatePresetName: name,
+        ...(preset ? { templateJson: preset.templateJson } : {}),
+      });
+      if (!updated) {
+        return {
+          success: false,
+          scope,
+          message: `Failed to bind chat template preset: ${displayName}`,
+          error: 'write_failed',
+        };
+      }
+      await services.host.saveChat();
+      return {
+        success: true,
+        scope,
+        message: `当前聊天模板预设已切换：${displayName}`,
+        runtimeReady: services.table.isSqlReadReady(),
+      };
+    }
+
     const writeResult = await services.settings.withWrite(draft => {
       const profile = draft.profiles[isolationCode];
       if (!profile) return;
-      if (scope === 'global') {
-        profile.activeTemplatePresetName = name;
-      } else {
-        const preset = name ? draft.templatePresets[name] : undefined;
-        if (preset) {
-          draft.customTemplates[isolationCode] = preset.templateJson;
-        }
-        profile.activeTemplatePresetName = name;
-      }
+      profile.activeTemplatePresetName = name;
     });
 
     if (!writeResult.ok) {
@@ -277,7 +342,7 @@ export function createSettingsPresetApi(
     return {
       success: true,
       scope,
-      message: `${scope === 'global' ? '全局模板预设' : '当前聊天模板预设'}已切换：${displayName}`,
+      message: `全局模板预设已切换：${displayName}`,
       runtimeReady: services.table.isSqlReadReady(),
     };
   };
@@ -474,15 +539,13 @@ export function createSettingsPresetApi(
     async setAgentContextSettings(patch: unknown): Promise<boolean> {
       if (!isPlainRecord(patch)) return false;
       const current = readAgentPromptConfigFromSettings();
-      const nextBase: Record<string, number> = {
-        recentTurnLimit: current.contextSettings.recentTurnLimit,
-        maxWorldbookChars: current.contextSettings.maxWorldbookChars,
-        maxCandidates: current.contextSettings.maxCandidates,
+      const nextBase: Record<keyof AgentContextSettingsDto, number> = {
+        ...current.contextSettings,
       };
-      for (const key of Object.keys(nextBase)) {
+      for (const key of Object.keys(nextBase) as (keyof AgentContextSettingsDto)[]) {
         if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
         const num = Number(patch[key]);
-        if (!Number.isFinite(num) || num < 0) return false;
+        if (!Number.isFinite(num) || num < AGENT_CONTEXT_MIN_LIMITS[key]) return false;
         nextBase[key] = Math.trunc(num);
       }
       writeAgentPromptConfig({

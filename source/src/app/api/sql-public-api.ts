@@ -621,7 +621,8 @@ export function createSqlPublicApi(
       if (args.strictDml) {
         assertStrictDmlWhitelist(cleanedSql, 'executeSqlBatch');
       }
-      const result = await services.table.executeRawSql(cleanedSql, {
+      const resolvedSql = rewriteTableAliasesInSql(cleanedSql, services.table.getCatalog());
+      const result = await services.table.executeRawSql(resolvedSql, {
         source: 'raw_sql',
         enforceLocks: args.enforceLocks,
       });
@@ -708,7 +709,8 @@ export function createSqlPublicApi(
         const args = parseSqlArgs(sqlOrOptions, params, options, 'executeSql');
         attemptedSql = args.sql;
         if (isReadOnlySqlStatement(args.sql)) {
-          const query = buildLimitedReadSql(args.sql, args.params, args.limit, args.offset ?? 0);
+          const resolvedSql = rewriteTableAliasesInSql(args.sql, services.table.getCatalog());
+          const query = buildLimitedReadSql(resolvedSql, args.params, args.limit, args.offset ?? 0);
           const result = services.table.queryReadOnly(query.sql, query.params);
           return {
             type: 'query',

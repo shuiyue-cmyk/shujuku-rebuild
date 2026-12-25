@@ -153,7 +153,7 @@ export interface WorldbookEntryRecord {
   raw?: Record<string, unknown>;
 }
 
-export type HostEventListener = (...args: unknown[]) => void;
+export type HostEventListener = (...args: unknown[]) => void | Promise<void> | unknown;
 
 export type HostEventPriority = 'normal' | 'first' | 'last';
 
@@ -202,4 +202,12 @@ export interface IHostGateway extends Disposable {
   setExtensionPrompt?(key: string, value: string, position?: number, depth?: number): void;
   createWorldbook?(bookName: string, entries?: readonly Partial<WorldbookEntryRecord>[]): Promise<boolean>;
   bindWorldbookToCharacter?(bookName: string): Promise<boolean>;
+  getChatMetadata?(): Record<string, unknown> | null;
+  getCharacterAvatar?(): string | null;
+  getTokenCountAsync?(text: string): Promise<number>;
+  emitMessageUpdated?(messageIndex: number): void;
+  getSendTextareaValue?(): string;
+  setSendTextareaValue?(value: string): boolean;
+  triggerSend?(): boolean;
+  triggerRegenerate?(): boolean;
 }

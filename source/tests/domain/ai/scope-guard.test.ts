@@ -21,9 +21,11 @@ describe('scope-guard', () => {
       expect(resolveScopeGuardTarget('token-savings')).toBe('tokenSavings');
     });
 
-    it('maps dynamic cont-* namespaces to continuation', () => {
+    it('maps dynamic cont-* and token-savings:* namespaces accurately', () => {
       expect(resolveScopeGuardTarget('cont-123')).toBe('continuation');
       expect(resolveScopeGuardTarget('cont-abc-def')).toBe('continuation');
+      expect(resolveScopeGuardTarget('token-savings:compress')).toBe('tokenSavings');
+      expect(resolveScopeGuardTarget('token-savings:audit')).toBe('tokenSavings');
     });
 
     it('returns null for unknown, empty, omitted, or prototype-key namespaces', () => {

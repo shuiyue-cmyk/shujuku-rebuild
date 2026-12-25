@@ -87,15 +87,20 @@ export class UnifiedChatPersistence {
 
   /**
    * Loads chat-level metadata from `chat[0].udb_v3_meta`, falling back read-only
-   * to legacy `chat[0]` scoped config / sheet guides when absent.
+   * to legacy `chatMetadata` (authoritative, validated against `*_chatId`) and
+   * `chat[0]` scoped config / sheet guides when absent.
    */
-  loadChatMeta(chat: readonly ChatMessageRecord[]): LoadedChatMetaResult {
+  loadChatMeta(
+    chat: readonly ChatMessageRecord[],
+    chatMetadata?: Record<string, unknown> | null,
+    activeChatId?: string | null,
+  ): LoadedChatMetaResult {
     const v3Meta = this.metaStore.readChatMeta(chat);
     if (v3Meta !== null) {
       return { meta: v3Meta, source: 'udb_v3' };
     }
 
-    const legacyMeta = this.legacyImporter.extractLegacyChatMeta(chat);
+    const legacyMeta = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
     if (legacyMeta !== null) {
       return { meta: legacyMeta, source: 'legacy_migrated' };
     }

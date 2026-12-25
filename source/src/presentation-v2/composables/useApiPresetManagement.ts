@@ -75,7 +75,7 @@ function normalizePresetMaxConcurrency(raw: unknown): number | undefined {
 function normalizeUniqueSessionHeaderName(raw: unknown): string {
   const value = String(raw ?? '').trim().toLowerCase();
   if (!value) return '';
-  return /^[a-z0-9-]+$/.test(value) ? value : '';
+  return /^[a-z0-9_-]+$/i.test(value) ? value : '';
 }
 
 function createEmptyTargetMap(): ExtraPromptsTargetMap_ACU {

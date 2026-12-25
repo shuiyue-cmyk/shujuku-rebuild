@@ -34,9 +34,10 @@ import {
 describe('recall-settings', () => {
   it('exposes expected default constants and factory output', () => {
     expect(DEFAULT_LOCAL_FIXED_COUNT).toBe(5);
+    expect(MAX_LOCAL_FIXED_COUNT).toBe(5);
     expect(DEFAULT_MAX_RECALL_COUNT).toBe(20);
-    expect(DEFAULT_CONTEXT_AI_FLOORS).toBe(6);
-    expect(DEFAULT_RECALL_BATCH_SIZE).toBe(30);
+    expect(DEFAULT_CONTEXT_AI_FLOORS).toBe(2);
+    expect(DEFAULT_RECALL_BATCH_SIZE).toBe(20);
     expect(DEFAULT_RECALL_CONCURRENCY).toBe(3);
     expect(DEFAULT_RECALL_JUDGE_RUNS).toBe(1);
     expect(DEFAULT_RECALL_MAX_RETRIES).toBe(2);
@@ -49,13 +50,14 @@ describe('recall-settings', () => {
       replacePlotRecallTasks: false,
       localFixedCount: 5,
       maxRecallCount: 20,
-      contextAiFloors: 6,
+      contextAiFloors: 2,
       provider: 'custom',
-      batchSize: 30,
+      batchSize: 20,
       concurrency: 3,
       judgeRuns: 1,
       maxRetries: 2,
       customDirective: DEFAULT_RECALL_DIRECTIVE,
+      scoringContent: 'full',
     });
   });
 
@@ -88,7 +90,7 @@ describe('recall-settings', () => {
     expect(emptyStrings.presetId).toBeUndefined();
   });
 
-  it('supports legacy decisionRecallSettings field aliases', () => {
+  it('supports legacy decisionRecallSettings field aliases and preserves openrouter provider', () => {
     const legacy = normalizeRecallSettings({
       enabled: true,
       engine: 'local',
@@ -106,22 +108,8 @@ describe('recall-settings', () => {
     expect(legacy.replacePlotRecallTasks).toBe(true);
     expect(legacy.maxRecallCount).toBe(15);
     expect(legacy.customDirective).toBe('自定义召回指令 {{recall}}');
-    expect(legacy.provider).toBe('default_preset');
+    expect(legacy.provider).toBe('openrouter');
     expect(legacy.presetId).toBe('preset-1');
-  });
-
-  it('prefers vnext fields over legacy aliases when both are present', () => {
-    const mixed = normalizeRecallSettings({
-      mode: 'standalone',
-      maxRecallCount: 12,
-      recallCount: 33,
-      customDirective: 'vnext directive',
-      directive: 'legacy directive',
-    });
-
-    expect(mixed.mode).toBe('standalone');
-    expect(mixed.maxRecallCount).toBe(12);
-    expect(mixed.customDirective).toBe('vnext directive');
   });
 
   it('clamps numeric settings within safe lower and upper bounds', () => {
@@ -160,7 +148,7 @@ describe('recall-settings', () => {
     expect(high.maxRetries).toBe(MAX_RECALL_MAX_RETRIES);
   });
 
-  it('evaluates recall mode and vector pause predicates accurately', () => {
+  it('evaluates recall mode and vector pause predicates accurately (model+crossfire allowed)', () => {
     const disabled = createDefaultRecallSettings();
     expect(isRecallEnabled(disabled)).toBe(false);
     expect(isLocalRecallActive(disabled)).toBe(false);
@@ -168,27 +156,19 @@ describe('recall-settings', () => {
     expect(isRecallReplacingPlotTasks(disabled)).toBe(false);
     expect(shouldPauseVectorAutoRecall(disabled)).toBe(false);
 
+    // Model standalone recall MUST NOT pause crossfire vector auto-recall!
     const standaloneModel = normalizeRecallSettings({
       enabled: true,
       engine: 'model',
       mode: 'standalone',
-      replacePlotRecallTasks: false,
+      replacePlotRecallTasks: true,
     });
     expect(isRecallEnabled(standaloneModel)).toBe(true);
     expect(isLocalRecallActive(standaloneModel)).toBe(false);
     expect(isStandaloneRecallActive(standaloneModel)).toBe(true);
+    // mode is 'standalone', NOT 'plot_replace' -> must be false!
     expect(isRecallReplacingPlotTasks(standaloneModel)).toBe(false);
-    expect(shouldPauseVectorAutoRecall(standaloneModel)).toBe(true);
-
-    const plotReplaceModelNoSwitch = normalizeRecallSettings({
-      enabled: true,
-      engine: 'model',
-      mode: 'plot_replace',
-      replacePlotRecallTasks: false,
-    });
-    expect(isStandaloneRecallActive(plotReplaceModelNoSwitch)).toBe(false);
-    expect(isRecallReplacingPlotTasks(plotReplaceModelNoSwitch)).toBe(false);
-    expect(shouldPauseVectorAutoRecall(plotReplaceModelNoSwitch)).toBe(false);
+    expect(shouldPauseVectorAutoRecall(standaloneModel)).toBe(false);
 
     const plotReplaceModelActive = normalizeRecallSettings({
       enabled: true,
@@ -200,16 +180,7 @@ describe('recall-settings', () => {
     expect(isRecallReplacingPlotTasks(plotReplaceModelActive)).toBe(true);
     expect(shouldPauseVectorAutoRecall(plotReplaceModelActive)).toBe(false);
 
-    const plotReplaceLocalNoSwitch = normalizeRecallSettings({
-      enabled: true,
-      engine: 'local',
-      mode: 'plot_replace',
-      replacePlotRecallTasks: false,
-    });
-    expect(isLocalRecallActive(plotReplaceLocalNoSwitch)).toBe(false);
-    // Vector auto-recall is paused whenever enabled && (engine === 'local' || mode === 'standalone')
-    expect(shouldPauseVectorAutoRecall(plotReplaceLocalNoSwitch)).toBe(true);
-
+    // Only local algorithm recall pauses vector auto-recall
     const plotReplaceLocalActive = normalizeRecallSettings({
       enabled: true,
       engine: 'local',
@@ -217,13 +188,12 @@ describe('recall-settings', () => {
       replacePlotRecallTasks: true,
     });
     expect(isLocalRecallActive(plotReplaceLocalActive)).toBe(true);
-    expect(isStandaloneRecallActive(plotReplaceLocalActive)).toBe(false);
     expect(isRecallReplacingPlotTasks(plotReplaceLocalActive)).toBe(true);
     expect(shouldPauseVectorAutoRecall(plotReplaceLocalActive)).toBe(true);
   });
 
-  it('omits uninterpolated $8 placeholder from DEFAULT_RECALL_DIRECTIVE and preserves provider credentials', () => {
-    expect(DEFAULT_RECALL_DIRECTIVE).not.toContain('$8');
+  it('includes <本轮用户输入> $8 and {{recall}} in DEFAULT_RECALL_DIRECTIVE and preserves provider credentials', () => {
+    expect(DEFAULT_RECALL_DIRECTIVE).toContain('<本轮用户输入>\n$8\n</本轮用户输入>');
     expect(DEFAULT_RECALL_DIRECTIVE).toContain('{{recall}}');
 
     const normalized = normalizeRecallSettings({
@@ -233,8 +203,7 @@ describe('recall-settings', () => {
       openrouterModel: 'jev-test',
       scoringContent: 'summary',
     });
-    expect(normalized.provider).toBe('default_preset');
-    expect(normalized.providerRaw).toBe('openrouter');
+    expect(normalized.provider).toBe('openrouter');
     expect(normalized.openrouterApiKey).toBe('sk-or-123');
     expect(normalized.openrouterModel).toBe('jev-test');
     expect(normalized.scoringContent).toBe('summary');

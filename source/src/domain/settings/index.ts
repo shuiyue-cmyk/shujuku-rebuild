@@ -34,11 +34,18 @@ export {
 } from './api-preset-manager';
 
 export {
+  DEFAULT_TABLE_TEMPLATE_JSON,
+  DEFAULT_TABLE_TEMPLATE_OBJECT,
+  getDefaultTableTemplateJson,
+} from './default-table-template';
+
+export {
   COMBINED_SETTINGS_BUNDLE_FORMAT,
   exportCombinedSettingsBundle,
   importCombinedSettingsBundle,
   normalizeTemplatePreset,
   resolveActiveTemplateJson,
+  unwrapTemplateJsonString,
   type ExportCombinedSettingsOptions,
   type ImportCombinedSettingsResult,
 } from './template-preset-manager';

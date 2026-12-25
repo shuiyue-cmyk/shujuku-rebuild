@@ -453,6 +453,11 @@ function collectSqlStatements(text: string): string[] {
   return statements;
 }
 
+export interface ExtractTableEditOptions {
+  /** When true (default), if multiple `<tableEdit>` blocks appear, only the last complete block is parsed. */
+  readonly lastPairOnly?: boolean;
+}
+
 /**
  * Extracts SQL statements and legacy DSL commands from an AI response.
  * Supports:
@@ -461,12 +466,16 @@ function collectSqlStatements(text: string): string[] {
  * - `<!-- SQL -->` markers followed by SQL statements
  * - legacy `insertRow(sheetIdx, {...})`, `updateRow(sheetIdx, rowIdx, {...})`, `deleteRow(sheetIdx, rowIdx)`
  */
-export function extractTableEditBlocks(rawResponse: string): ExtractedTableEditBlocks {
+export function extractTableEditBlocks(
+  rawResponse: string,
+  options: ExtractTableEditOptions = {},
+): ExtractedTableEditBlocks {
   const source = typeof rawResponse === 'string' ? rawResponse : '';
   if (!source.trim()) {
     return { sqlStatements: [], dslCommands: [], rawBlocks: [] };
   }
 
+  const lastPairOnly = options.lastPairOnly !== false;
   const rawBlocks: string[] = [];
   const sqlStatements: string[] = [];
   const dslCommands: ParsedDslCommand[] = [];
@@ -488,12 +497,27 @@ export function extractTableEditBlocks(rawResponse: string): ExtractedTableEditB
 
   // 1. `<tableEdit>...</tableEdit>` blocks
   const tableEditRegex = /<tableEdit\b[^>]*>([\s\S]*?)<\/tableEdit>/gi;
+  const tableEditMatches: Array<{ full: string; inner: string; start: number; end: number }> = [];
   let editMatch: RegExpExecArray | null;
   while ((editMatch = tableEditRegex.exec(source)) !== null) {
-    const inner = editMatch[1] ?? '';
-    rawBlocks.push(editMatch[0]);
+    tableEditMatches.push({
+      full: editMatch[0],
+      inner: editMatch[1] ?? '',
+      start: editMatch.index,
+      end: editMatch.index + editMatch[0].length,
+    });
+    // Mask ALL `<tableEdit>` blocks so discarded earlier blocks never leak into standalone fence parsing.
     consumedRanges.push([editMatch.index, editMatch.index + editMatch[0].length]);
-    processBlockContent(inner);
+  }
+
+  if (tableEditMatches.length > 0) {
+    const selected = lastPairOnly
+      ? [tableEditMatches[tableEditMatches.length - 1]!]
+      : tableEditMatches;
+    for (const matched of selected) {
+      rawBlocks.push(matched.full);
+      processBlockContent(matched.inner);
+    }
   }
 
   // Mask consumed `<tableEdit>` ranges so nested fences aren't double-parsed.

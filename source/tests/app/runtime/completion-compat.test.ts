@@ -138,9 +138,27 @@ function createMinimalSettingsDomain(): ISettingsDomain {
     getSnapshot: () => {
       throw new Error('unused');
     },
-    getActiveProfile: () => {
-      throw new Error('unused');
-    },
+    getActiveProfile: () => ({
+      version: 1,
+      apiPresets: [],
+      activeApiPresetId: '',
+      featurePresetIds: {},
+      autoFill: {
+        enabled: false,
+        updateFrequency: 1,
+        floorThreshold: 0,
+        tokenThreshold: 0,
+        minResponseLength: 0,
+        skipFloors: 0,
+        batchSize: 1,
+      },
+      activeTemplatePresetName: '',
+      tableUpdateLocks: {},
+      specialIndexLocks: {},
+      sections: {
+        promptTemplateSettings: { enabled: true },
+      },
+    }),
     getActiveIsolationCode: () => '',
     withWrite: async () => {
       throw new Error('unused');
@@ -521,6 +539,148 @@ describe('CompletionCompatController', () => {
     controller.clearTurnInjections();
     expect(controller.getPendingTurnPromptInjection()).toBeNull();
     expect(controller.getPendingBlockedWorldbookKeys()).toBeNull();
+
+    controller.dispose();
+  });
+
+  it('skips template expansion when promptTemplateSettings.enabled is false and supports multimodal message arrays', () => {
+    const bus = createMockEventBus();
+    let templateEnabled = false;
+    const settings = createMinimalSettingsDomain();
+    const origGetActiveProfile = settings.getActiveProfile;
+    settings.getActiveProfile = () => ({
+      ...origGetActiveProfile(),
+      sections: { promptTemplateSettings: { enabled: templateEnabled } },
+    });
+
+    const controller = new CompletionCompatController({
+      getWindow: () => ({
+        SillyTavern: {
+          getContext: () => ({
+            mainApi: 'openai',
+            eventTypes: {
+              MAIN_API_CHANGED: 'apiChanged',
+              GENERATION_AFTER_COMMANDS: 'gac',
+              CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+              GENERATE_AFTER_DATA: 'gad',
+            },
+          }),
+        },
+      }),
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings,
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    bus.emit('gac');
+    controller.setTurnPromptInjection('RecallText');
+    const disabledReq = {
+      messages: [
+        { role: 'user', content: '<random min="5" max="5" />' },
+      ],
+    };
+    bus.emit('ccsr', disabledReq);
+    // Template NOT expanded because disabled, but turn injection STILL applied!
+    expect(disabledReq.messages[1]?.content).toBe('<random min="5" max="5" />');
+    expect(disabledReq.messages[0]?.content).toBe('RecallText');
+
+    // Enable template and verify multimodal text part expansion
+    templateEnabled = true;
+    bus.emit('gac');
+    const multimodalReq = {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Roll=<random min="9" max="9" />' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+          ],
+        },
+      ],
+    };
+    bus.emit('ccsr', multimodalReq);
+    expect((multimodalReq.messages[0]?.content as Array<{ text?: string }>)[0]?.text).toBe('Roll=9');
+
+    controller.dispose();
+  });
+
+  it('expands negative_prompt on supported backends, checks token budget overflow, and fails closed when agent worldbooks are unfiltered', async () => {
+    const bus = createMockEventBus();
+    const onStop = vi.fn();
+    let tokenCountMode: 'ok' | 'overflow' = 'ok';
+    const hostWithTokens = {
+      ...bus.host,
+      getTokenCountAsync: async (text: string) => {
+        if (tokenCountMode === 'overflow') {
+          return text.includes('<random') ? 10 : 5000;
+        }
+        return 10;
+      },
+    };
+    const settings = createMinimalSettingsDomain();
+    const controller = new CompletionCompatController({
+      getWindow: () => ({
+        SillyTavern: {
+          getContext: () => ({
+            mainApi: 'textgenerationwebui',
+            eventTypes: {
+              MAIN_API_CHANGED: 'apiChanged',
+              GENERATION_AFTER_COMMANDS: 'gac',
+              CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+              GENERATE_AFTER_DATA: 'gad',
+              WORLDINFO_ENTRIES_LOADED: 'worldinfo',
+            },
+          }),
+        },
+      }),
+      host: hostWithTokens,
+      table: createMockTableDomain(),
+      settings,
+      onStop,
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    const interceptor = (globalThis as Record<string, unknown>)[COMPLETION_INTERCEPTOR_NAME] as (
+      chat: unknown[],
+      budget: number,
+      abort: (immediately: boolean) => void,
+      type?: string,
+    ) => Promise<void>;
+
+    bus.emit('gac');
+    await interceptor([], 1000, () => {}, 'normal');
+    const reqSupported = {
+      api_type: 'koboldcpp',
+      prompt: 'P=<random min="3" max="3" />',
+      negative_prompt: 'N=<random min="4" max="4" />',
+    };
+    bus.emit('gad', reqSupported);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(reqSupported.prompt).toBe('P=3');
+    expect(reqSupported.negative_prompt).toBe('N=4');
+
+    // ollama skips negative_prompt expansion
+    bus.emit('gac');
+    await interceptor([], 1000, () => {}, 'normal');
+    const reqOllama = {
+      api_type: 'ollama',
+      prompt: 'P=<random min="3" max="3" />',
+      negative_prompt: 'N=<random min="4" max="4" />',
+    };
+    bus.emit('gad', reqOllama);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(reqOllama.negative_prompt).toBe('N=<random min="4" max="4" />');
+
+    // Budget overflow triggers stop
+    tokenCountMode = 'overflow';
+    bus.emit('gac');
+    await interceptor([], 1000, () => {}, 'normal');
+    bus.emit('gad', { api_type: 'koboldcpp', prompt: 'P=<random min="3" max="3" />' });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(onStop).toHaveBeenCalledTimes(1);
 
     controller.dispose();
   });

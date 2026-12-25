@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   COMBINED_SETTINGS_BUNDLE_FORMAT,
+  DEFAULT_TABLE_TEMPLATE_JSON,
+  DEFAULT_TABLE_TEMPLATE_OBJECT,
   createDefaultApiPreset,
   createDefaultSettingsSnapshot,
   exportCombinedSettingsBundle,
+  getDefaultTableTemplateJson,
   importCombinedSettingsBundle,
   normalizeTemplatePreset,
   resolveActiveTemplateJson,
+  unwrapTemplateJsonString,
 } from '../../../src/domain/settings';
 import type { MutableSettingsDraft, SettingsSnapshot } from '../../../src/domain/contracts';
 
@@ -129,9 +133,61 @@ describe('template-preset-manager', () => {
     };
     expect(resolveActiveTemplateJson(noActivePreset)).toBe('{"sheets":["custom_default"]}');
 
-    // 4. default empty string when nothing present
+    // 4. built-in 8-sheet default template JSON when nothing present
     const emptySnapshot = createDefaultSettingsSnapshot();
-    expect(resolveActiveTemplateJson(emptySnapshot)).toBe('');
+    const fallbackJson = resolveActiveTemplateJson(emptySnapshot);
+    expect(fallbackJson).toBe(DEFAULT_TABLE_TEMPLATE_JSON);
+    expect(getDefaultTableTemplateJson()).toBe(DEFAULT_TABLE_TEMPLATE_JSON);
+    const parsedDefault = JSON.parse(fallbackJson) as Record<string, unknown>;
+    const sheetKeys = Object.keys(parsedDefault).filter(k => k !== 'mate');
+    expect(sheetKeys).toHaveLength(8);
+    expect(Object.keys(DEFAULT_TABLE_TEMPLATE_OBJECT).filter(k => k !== 'mate')).toHaveLength(8);
+  });
+
+  it('unwraps up to 2 layers of JSON string encoding on templateStr and resolves cleanly', () => {
+    const inner = JSON.stringify({ mate: { type: 'chatSheets', version: 2 }, sheet_a: { uid: 'sheet_a' } });
+    const doubleEncoded = JSON.stringify(inner);
+    expect(unwrapTemplateJsonString(doubleEncoded)).toBe(inner);
+
+    const normalized = normalizeTemplatePreset(
+      { templateStr: doubleEncoded, updatedAt: 12345 },
+      'Legacy Double',
+    );
+    expect(normalized).toEqual({
+      name: 'Legacy Double',
+      templateJson: inner,
+      updatedAt: 12345,
+    });
+
+    const snapshot = createDefaultSettingsSnapshot();
+    expect(resolveActiveTemplateJson(snapshot, doubleEncoded)).toBe(inner);
+  });
+
+  it('preserves two-level specialIndexLocks across export/import combined bundles', () => {
+    const snapshot = makeSnapshot();
+    const withLocks: SettingsSnapshot = {
+      ...snapshot,
+      profile: {
+        ...snapshot.profile,
+        specialIndexLocks: {
+          'chat-1::': { sheet_3NoMc1wI: true },
+        },
+      },
+      profiles: {
+        '': {
+          ...snapshot.profile,
+          specialIndexLocks: {
+            'chat-1::': { sheet_3NoMc1wI: true },
+          },
+        },
+      },
+    };
+    const exported = exportCombinedSettingsBundle(withLocks);
+    const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+    importCombinedSettingsBundle(draft, exported);
+    expect(draft.profiles['']!.specialIndexLocks).toEqual({
+      'chat-1::': { sheet_3NoMc1wI: true },
+    });
   });
 
   it('exports combined settings bundle with API key redaction by default', () => {

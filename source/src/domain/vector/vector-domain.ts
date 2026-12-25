@@ -6,7 +6,7 @@
  * Zero global mutable state, zero legacy imports.
  */
 
-import { NOOP_LOGGER, SYSTEM_CLOCK, type Clock, type Logger } from '../../core/contracts';
+import { NOOP_LOGGER, SYSTEM_CLOCK, type Clock, type IHostGateway, type Logger, type WorldbookEntryRecord } from '../../core/contracts';
 import {
   getSortedSheets,
   type TableCatalog,
@@ -22,9 +22,49 @@ import type {
   VectorChunkRecord,
   VectorEmbeddingIdentity,
   VectorMemoryConfig,
+  VectorSearchHit,
   VectorSearchResult,
   VectorSyncResult,
 } from '../m5-contracts';
+
+export const CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME = 'TavernDB-ACU-CustomExport-纪要索引';
+export const CROSSFIRE_SUMMARY_INDEX_DEDUP_MS = 8_000;
+
+/**
+ * Formats crossfire vector search hits and recent fixed rows as a clean Markdown
+ * summary index suitable for overwriting `TavernDB-ACU-CustomExport-纪要索引`.
+ */
+export function formatCrossfireSummaryIndexMarkdown(
+  hits: readonly VectorSearchHit[],
+  recentFixedRows: readonly { readonly rowKey: string; readonly text: string }[] = [],
+): string {
+  const seen = new Set<string>();
+  const sections: string[] = [];
+
+  for (const hit of hits) {
+    if (seen.has(hit.rowKey)) continue;
+    seen.add(hit.rowKey);
+    const body = hit.text.trim();
+    if (body) {
+      sections.push(`- [${hit.rowKey}] ${body.replace(/\r?\n/g, ' | ')}`);
+    }
+  }
+
+  for (const row of recentFixedRows) {
+    if (seen.has(row.rowKey)) continue;
+    seen.add(row.rowKey);
+    const body = row.text.trim();
+    if (body) {
+      sections.push(`- [${row.rowKey}] ${body.replace(/\r?\n/g, ' | ')}`);
+    }
+  }
+
+  if (sections.length === 0) {
+    return '';
+  }
+
+  return `# 纪要索引（交火检索）\n\n${sections.join('\n')}`;
+}
 import { VectorHttpClient } from './embedding-rerank-client';
 import { rankHybridHits } from './hybrid-retrieval';
 import {
@@ -179,6 +219,7 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 export interface VectorDomainDeps {
   readonly settings?: ISettingsDomain;
   readonly recallDomain?: IRecallDomain;
+  readonly host?: IHostGateway;
   readonly httpClient?: VectorHttpClient;
   readonly indexStore?: VectorIndexStore;
   readonly externalStore?: IExternalVectorFileStore;
@@ -188,20 +229,23 @@ export interface VectorDomainDeps {
 
 /**
  * Orchestrates vector chronicle indexing, recall-pause gating, hybrid retrieval,
- * optional reranking, and external pack mirror tracking.
+ * optional reranking, crossfire worldbook summary index writing, and external pack mirror tracking.
  */
 export class VectorDomainService implements IVectorDomain {
   private readonly settings: ISettingsDomain | undefined;
   private readonly recallDomain: IRecallDomain | undefined;
+  private readonly host: IHostGateway | undefined;
   private readonly httpClient: VectorHttpClient;
   private readonly indexStore: VectorIndexStore;
   private readonly clock: Clock;
   private readonly logger: Logger;
+  private readonly lastSummaryIndexWrite = new Map<string, { readonly hash: string; readonly at: number }>();
   private disposed = false;
 
   constructor(deps: VectorDomainDeps = {}) {
     this.settings = deps.settings;
     this.recallDomain = deps.recallDomain;
+    this.host = deps.host;
     this.clock = deps.clock ?? SYSTEM_CLOCK;
     this.logger = deps.logger ?? NOOP_LOGGER;
     this.httpClient = deps.httpClient ?? new VectorHttpClient({ logger: this.logger });
@@ -219,6 +263,8 @@ export class VectorDomainService implements IVectorDomain {
 
   /**
    * Returns normalized vector memory configuration without mutating persisted settings.
+   * Merges `globalMeta.summaryVectorIndexModeGlobal` into `enabled` and auto-enables
+   * `rerankEnabled` whenever both `rerankEndpoint` and `rerankModel` are non-empty.
    */
   getConfig(): VectorMemoryConfig {
     if (!this.settings) {
@@ -226,7 +272,14 @@ export class VectorDomainService implements IVectorDomain {
     }
     const snapshot = this.settings.getSnapshot();
     const rawGlobal = snapshot?.globalMeta?.vectorMemoryConfigGlobal;
-    return normalizeVectorMemoryConfig(rawGlobal);
+    const normalized = normalizeVectorMemoryConfig(rawGlobal);
+    const hasRerankTarget =
+      normalized.rerankEndpoint.trim().length > 0 && normalized.rerankModel.trim().length > 0;
+    return {
+      ...normalized,
+      enabled: Boolean(snapshot?.globalMeta?.summaryVectorIndexModeGlobal) || normalized.enabled,
+      rerankEnabled: normalized.rerankEnabled || hasRerankTarget,
+    };
   }
 
   /**
@@ -459,6 +512,8 @@ export class VectorDomainService implements IVectorDomain {
         throw new Error('Embedding endpoint returned no vector for query');
       }
 
+      const effectiveLexicalWeight = config.hybridRetrievalEnabled === false ? 0 : config.lexicalWeight;
+
       const canRerank =
         config.rerankEnabled
         && config.rerankEndpoint.trim().length > 0
@@ -473,7 +528,7 @@ export class VectorDomainService implements IVectorDomain {
           topK: candidatePoolSize,
           minScore: 0,
           vectorWeight: config.vectorWeight,
-          lexicalWeight: config.lexicalWeight,
+          lexicalWeight: effectiveLexicalWeight,
         });
 
         const chunkByRowKey = new Map<string, VectorChunkRecord>();
@@ -504,7 +559,7 @@ export class VectorDomainService implements IVectorDomain {
               topK: effectiveTopK,
               minScore: config.minScore,
               vectorWeight: config.vectorWeight,
-              lexicalWeight: config.lexicalWeight,
+              lexicalWeight: effectiveLexicalWeight,
               rerankScores,
             });
             return {
@@ -529,7 +584,7 @@ export class VectorDomainService implements IVectorDomain {
         topK: effectiveTopK,
         minScore: config.minScore,
         vectorWeight: config.vectorWeight,
-        lexicalWeight: config.lexicalWeight,
+        lexicalWeight: effectiveLexicalWeight,
       });
 
       return {
@@ -573,8 +628,91 @@ export class VectorDomainService implements IVectorDomain {
     this.indexStore.clearScope(normalizeVectorScope(chatId, isolationKey));
   }
 
+  async deleteScopeIndex(chatId: string, isolationKey: string): Promise<boolean> {
+    return this.indexStore.deleteScope(normalizeVectorScope(chatId, isolationKey));
+  }
+
+  /**
+   * Overwrites the `TavernDB-ACU-CustomExport-纪要索引` entry in `targetBook` with
+   * the formatted crossfire summary index markdown. Enforces an 8-second content dedup
+   * window and honors `summaryIndexKeywordMinRows`.
+   */
+  async writeCrossfireSummaryIndexToWorldbook(options: {
+    readonly targetBook: string;
+    readonly hits: readonly VectorSearchHit[];
+    readonly recentFixedRows?: readonly { readonly rowKey: string; readonly text: string }[];
+    readonly totalRowCount?: number;
+    readonly force?: boolean;
+  }): Promise<{ readonly ok: boolean; readonly skippedReason?: string }> {
+    if (!this.host || !this.host.isWorldbookAvailable()) {
+      return { ok: false, skippedReason: 'worldbook_unavailable' };
+    }
+    const config = this.getConfig();
+    const minRows = config.summaryIndexKeywordMinRows ?? 0;
+    if (
+      !options.force
+      && options.totalRowCount !== undefined
+      && minRows > 0
+      && options.totalRowCount < minRows
+    ) {
+      return { ok: true, skippedReason: 'below_min_rows' };
+    }
+
+    const markdown = formatCrossfireSummaryIndexMarkdown(options.hits, options.recentFixedRows);
+    if (!markdown) {
+      return { ok: true, skippedReason: 'empty_content' };
+    }
+
+    const hash = computeFingerprintHex(markdown);
+    const now = this.clock.now();
+    const last = this.lastSummaryIndexWrite.get(options.targetBook);
+    if (
+      !options.force
+      && last
+      && last.hash === hash
+      && now - last.at < CROSSFIRE_SUMMARY_INDEX_DEDUP_MS
+    ) {
+      return { ok: true, skippedReason: 'deduplicated' };
+    }
+
+    const entries = await this.host.getWorldbookEntries(options.targetBook);
+    const existing = entries.find(entry => entry.comment === CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME);
+    let written = false;
+
+    if (existing) {
+      const updatedEntry: WorldbookEntryRecord = {
+        ...existing,
+        content: markdown,
+        enabled: true,
+        constant: true,
+      };
+      written = await this.host.setWorldbookEntries(options.targetBook, [updatedEntry]);
+    } else {
+      written = await this.host.createWorldbookEntries(options.targetBook, [
+        {
+          comment: CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME,
+          content: markdown,
+          keys: [],
+          secondaryKeys: [],
+          constant: true,
+          enabled: true,
+          selective: false,
+          order: 100,
+          position: 'before_character_definition',
+        },
+      ]);
+    }
+
+    if (written) {
+      this.lastSummaryIndexWrite.set(options.targetBook, { hash, at: now });
+      return { ok: true };
+    }
+    return { ok: false, skippedReason: 'write_failed' };
+  }
+
   dispose(): void {
     this.disposed = true;
     this.indexStore.clearAll();
+    this.lastSummaryIndexWrite.clear();
   }
 }

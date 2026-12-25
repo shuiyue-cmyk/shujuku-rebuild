@@ -5,7 +5,11 @@
  * + `services.host` + `services.ai` 协作，未绑定 ui-bridge 时优雅降级为内存态。
  */
 import { defineStore } from 'pinia';
+import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP } from '../../domain/optimization';
 import {
+  DEFAULT_DECISION_MODEL,
+  DEFAULT_DECISION_THRESHOLD,
+  DEFAULT_SILICONFLOW_DECISION_MODEL,
   assertSafeHttpEndpoint,
   getUiBridge,
   getUiLogger,
@@ -71,23 +75,23 @@ const SILICONFLOW_DECISION_MODELS: readonly DecisionModelOption[] = [
   { id: 'Kev-4B', label: 'Kev-4B（较慢）' },
 ];
 
+const DECISION_TEST_TIMEOUT_MS = 30_000;
+
 function buildDefaultPromptGroup(): ContentReplacePromptSegment[] {
-  return [
-    {
-      role: 'SYSTEM',
-      content: '你是专业的小说正文润色助手。请保持原有剧情、人设和设定不变，只优化文笔、节奏与细节描写。',
-      deletable: false,
-      mainSlot: 'A',
-      isMain: true,
-    },
-    {
-      role: 'USER',
-      content: '请润色以下正文：\n$CONTENT',
-      deletable: true,
-      mainSlot: 'B',
-      isMain2: true,
-    },
-  ];
+  const contentIdx = DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP.findIndex(seg =>
+    /\$CONTENT\b/.test(seg.content),
+  );
+  return DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP.map((seg, index) => {
+    const isSlotA = index === 0;
+    const isSlotB = contentIdx >= 0 ? index === contentIdx : index === 1;
+    return {
+      role: seg.role.toUpperCase(),
+      content: seg.content,
+      deletable: !isSlotA,
+      ...(isSlotA ? { mainSlot: 'A' as const, isMain: true } : {}),
+      ...(isSlotB && !isSlotA ? { mainSlot: 'B' as const, isMain2: true } : {}),
+    };
+  });
 }
 
 function normalizeDecisionGate(raw: unknown): DecisionGateConfig {
@@ -95,16 +99,18 @@ function normalizeDecisionGate(raw: unknown): DecisionGateConfig {
   const thresholdRaw = Number(src['threshold']);
   const threshold = Number.isFinite(thresholdRaw)
     ? Math.min(100, Math.max(0, Math.round(thresholdRaw)))
-    : 50;
+    : DEFAULT_DECISION_THRESHOLD;
   return {
     enabled: src['enabled'] === true,
     provider: src['provider'] === 'siliconflow' ? 'siliconflow' : 'openrouter',
     apiKey: typeof src['apiKey'] === 'string' ? src['apiKey'].trim() : '',
-    model: typeof src['model'] === 'string' ? src['model'].trim() : '',
+    model: typeof src['model'] === 'string' && src['model'].trim()
+      ? src['model'].trim()
+      : DEFAULT_DECISION_MODEL,
     siliconflowApiKey: typeof src['siliconflowApiKey'] === 'string' ? src['siliconflowApiKey'].trim() : '',
     siliconflowModel: typeof src['siliconflowModel'] === 'string' && src['siliconflowModel'].trim()
       ? src['siliconflowModel'].trim()
-      : 'SemIf',
+      : DEFAULT_SILICONFLOW_DECISION_MODEL,
     threshold,
   };
 }
@@ -520,16 +526,25 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       if (this.busyAction) return;
       this.busyAction = 'decision-test';
       this.testOutput = '正在请求决策模型...';
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, DECISION_TEST_TIMEOUT_MS);
       try {
         const endpoint = isSf
           ? 'https://api.siliconflow.cn/v1/systemone'
           : 'https://openrouter.ai/api/alpha/decisions';
         assertSafeHttpEndpoint(endpoint);
         const model = isSf
-          ? (this.decisionGate.siliconflowModel || 'SemIf')
-          : (this.decisionGate.model || '~typesafe/jev-latest');
+          ? (this.decisionGate.siliconflowModel || DEFAULT_SILICONFLOW_DECISION_MODEL)
+          : (this.decisionGate.model || DEFAULT_DECISION_MODEL);
         const response = await fetch(endpoint, {
           method: 'POST',
+          credentials: 'omit',
+          redirect: 'error',
+          signal: controller.signal,
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`,
@@ -562,10 +577,11 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         clearMessageAndToast(this, 'success', '判定测试完成。', { muteable: false });
       } catch (e) {
         getUiLogger().error('[ACU-V2] decision test failed', e);
-        const msg = e instanceof Error ? e.message : '未知错误';
+        const msg = timedOut ? '决策测试请求超时（30 秒内无响应）。' : (e instanceof Error ? e.message : '未知错误');
         this.testOutput = `判定测试失败：${msg}`;
         setMessage(this, 'error', `判定测试失败：${msg}`);
       } finally {
+        globalThis.clearTimeout(timer);
         this.busyAction = '';
       }
     },

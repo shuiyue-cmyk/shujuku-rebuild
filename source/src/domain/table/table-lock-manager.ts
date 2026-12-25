@@ -17,7 +17,7 @@ import {
   type TableRow,
   type TableSheet,
 } from '../../core/table-model';
-import type { TableLockBucket } from '../contracts';
+import type { RevertedLockItem, TableLockBucket } from '../contracts';
 import { getSummaryIndexColumnIndex, isSummaryOrChronicleSheet } from './summary-timeline';
 
 const CELL_LOCK_SEPARATOR = '\u0000';
@@ -306,6 +306,7 @@ export function resolveLockStateForSheet(
 export interface EnforceLocksResult {
   readonly catalog: TableCatalog;
   readonly violationsBlocked: number;
+  readonly revertedLockItems: readonly RevertedLockItem[];
 }
 
 function normalizeRowId(row: readonly TableCellValue[] | undefined): string | null {
@@ -376,6 +377,7 @@ export function enforceLocksOnCatalogDiff(
 ): EnforceLocksResult {
   const nextCatalog = deepCloneTableCatalog(candidate);
   let violationsBlocked = 0;
+  const revertedLockItems: RevertedLockItem[] = [];
 
   for (const sheetKey of Object.keys(previous)) {
     if (!isSheetKey(sheetKey)) continue;
@@ -417,6 +419,12 @@ export function enforceLocksOnCatalogDiff(
         if (protectedRowIds.has(id) || cellProtectedRowIds.has(id)) {
           rowsToRestore.push(prevRow.slice());
           violationsBlocked += 1;
+          revertedLockItems.push({
+            sheetKey,
+            sheetName: prevSheet.name,
+            kind: protectedRowIds.has(id) ? 'row' : 'cell',
+            target: id,
+          });
         }
       }
       if (rowsToRestore.length > 0) {
@@ -453,6 +461,12 @@ export function enforceLocksOnCatalogDiff(
         candSheet.content.push(aligned);
         restoredRowIds.add(rowId);
         violationsBlocked += 1;
+        revertedLockItems.push({
+          sheetKey,
+          sheetName: prevSheet.name,
+          kind: 'row',
+          target: rowId,
+        });
         continue;
       }
 
@@ -468,6 +482,12 @@ export function enforceLocksOnCatalogDiff(
         if (!cellsEqual(prevRow[prevColIdx], candRow[c])) {
           candRow[c] = prevRow[prevColIdx] ?? null;
           violationsBlocked += 1;
+          revertedLockItems.push({
+            sheetKey,
+            sheetName: prevSheet.name,
+            kind: 'row',
+            target: rowId,
+          });
         }
       }
       restoredRowIds.add(rowId);
@@ -491,6 +511,12 @@ export function enforceLocksOnCatalogDiff(
         if (!cellsEqual(prevRow[prevColIdx], candRow[candColIdx])) {
           candRow[candColIdx] = prevRow[prevColIdx] ?? null;
           violationsBlocked += 1;
+          revertedLockItems.push({
+            sheetKey,
+            sheetName: prevSheet.name,
+            kind: 'col',
+            target: colName,
+          });
         }
       }
     }
@@ -511,6 +537,12 @@ export function enforceLocksOnCatalogDiff(
         candSheet.content.push(aligned);
         restoredRowIds.add(rowId);
         violationsBlocked += 1;
+        revertedLockItems.push({
+          sheetKey,
+          sheetName: prevSheet.name,
+          kind: 'cell',
+          target: `${rowId}:${colName}`,
+        });
         continue;
       }
 
@@ -522,6 +554,12 @@ export function enforceLocksOnCatalogDiff(
       if (!cellsEqual(prevRow[prevColIdx], candRow[candColIdx])) {
         candRow[candColIdx] = prevRow[prevColIdx] ?? null;
         violationsBlocked += 1;
+        revertedLockItems.push({
+          sheetKey,
+          sheetName: prevSheet.name,
+          kind: 'cell',
+          target: `${rowId}:${colName}`,
+        });
       }
     }
 
@@ -545,11 +583,17 @@ export function enforceLocksOnCatalogDiff(
           if (!cellsEqual(prevVal, candRow[candSummaryColIdx])) {
             candRow[candSummaryColIdx] = prevVal ?? null;
             violationsBlocked += 1;
+            revertedLockItems.push({
+              sheetKey,
+              sheetName: prevSheet.name,
+              kind: 'special_index',
+              target: `${rowId}:${summaryColName}`,
+            });
           }
         }
       }
     }
   }
 
-  return { catalog: nextCatalog, violationsBlocked };
+  return { catalog: nextCatalog, violationsBlocked, revertedLockItems };
 }

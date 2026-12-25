@@ -19,6 +19,8 @@ export const LEGACY_SETTINGS_FALLBACK_NAMESPACES: readonly string[] = [
 
 const DEFAULT_IDB_DATABASE_NAME = 'udb_v3_config';
 const DEFAULT_IDB_STORE_NAME = 'kv';
+export const LEGACY_IDB_DATABASE_NAME = 'shujuku_v120_config_v1';
+export const LEGACY_IDB_STORE_NAME = 'kv';
 
 export interface SettingsStorageBridgeOptions {
   readonly host: IHostGateway;
@@ -187,31 +189,145 @@ export class SettingsStorageBridge implements Disposable {
   }
 
   /**
+   * Strictly read-only fallback against the historical `shujuku_v120_config_v1`
+   * IndexedDB database (`kv` objectStore). Never creates object stores or
+   * mutates legacy records.
+   */
+  private async readLegacyFromIdb(): Promise<Record<string, unknown> | null> {
+    if (!this.indexedDb) return null;
+    const factory = this.indexedDb;
+    let db: IDBDatabase | null = null;
+    let createdDuringOpen = false;
+    try {
+      db = await new Promise<IDBDatabase | null>((resolve, reject) => {
+        try {
+          const req = factory.open(LEGACY_IDB_DATABASE_NAME);
+          req.onupgradeneeded = () => {
+            createdDuringOpen = true;
+            try {
+              req.transaction?.abort();
+            } catch {
+              // Ignore abort errors on non-existent legacy DBs.
+            }
+          };
+          req.onsuccess = () => {
+            if (createdDuringOpen) {
+              try {
+                req.result.close();
+              } catch {
+                // Ignore close errors.
+              }
+              resolve(null);
+              return;
+            }
+            resolve(req.result);
+          };
+          req.onerror = () => {
+            if (createdDuringOpen) {
+              resolve(null);
+              return;
+            }
+            reject(req.error ?? new Error('Legacy IndexedDB open failed'));
+          };
+        } catch (error) {
+          reject(error);
+        }
+      });
+
+      if (!db || !db.objectStoreNames.contains(LEGACY_IDB_STORE_NAME)) {
+        return null;
+      }
+
+      const tx = db.transaction(LEGACY_IDB_STORE_NAME, 'readonly');
+      const store = tx.objectStore(LEGACY_IDB_STORE_NAME);
+      const out: Record<string, unknown> = {};
+
+      if (typeof store.getAllKeys === 'function' && typeof store.getAll === 'function') {
+        const [keys, values] = await Promise.all([
+          requestToPromise(store.getAllKeys()),
+          requestToPromise(store.getAll()),
+        ]);
+        for (let i = 0; i < keys.length; i += 1) {
+          const k = keys[i];
+          if (typeof k === 'string') {
+            out[k] = values[i];
+          }
+        }
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) {
+              resolve();
+              return;
+            }
+            if (typeof cursor.key === 'string') {
+              out[cursor.key] = cursor.value;
+            }
+            cursor.continue();
+          };
+          cursorReq.onerror = () => reject(cursorReq.error ?? new Error('Legacy IndexedDB cursor failed'));
+        });
+      }
+
+      if (Object.keys(out).length === 0) {
+        return null;
+      }
+
+      // If legacy namespace object itself was stored as a single KV entry, unwrap it directly.
+      for (const ns of LEGACY_SETTINGS_FALLBACK_NAMESPACES) {
+        if (Object.prototype.hasOwnProperty.call(out, ns) && isRecord(out[ns]) && Object.keys(out).length === 1) {
+          return cloneReadOnlyRecord(out[ns] as Record<string, unknown>);
+        }
+      }
+
+      return cloneReadOnlyRecord(out);
+    } catch (error) {
+      this.logger.warn('[StorageBridge] Legacy IndexedDB read failed:', errorMessage(error));
+      return null;
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+  }
+
+  /**
    * Strictly read-only access to legacy settings.
    *
    * Reads `extensionSettings[LEGACY_SETTINGS_NAMESPACE]` (or, if absent, the
    * historical nested `extensionSettings.__userscripts[LEGACY_SETTINGS_NAMESPACE]`
-   * container without creating or modifying it) and returns a detached clone so
-   * callers cannot mutate legacy data.
+   * container without creating or modifying it), falling back read-only to the
+   * historical `shujuku_v120_config_v1` IndexedDB database when injected, and
+   * returns a detached clone so callers cannot mutate legacy data.
    */
   async readLegacySettingsRaw(): Promise<Record<string, unknown> | null> {
     const extSettings = this.host.getExtensionSettings();
-    if (!extSettings) return null;
+    if (extSettings) {
+      const userscripts =
+        Object.prototype.hasOwnProperty.call(extSettings, '__userscripts') && isRecord(extSettings['__userscripts'])
+          ? extSettings['__userscripts']
+          : null;
 
-    const userscripts =
-      Object.prototype.hasOwnProperty.call(extSettings, '__userscripts') && isRecord(extSettings['__userscripts'])
-        ? extSettings['__userscripts']
-        : null;
+      for (const ns of LEGACY_SETTINGS_FALLBACK_NAMESPACES) {
+        if (userscripts && Object.prototype.hasOwnProperty.call(userscripts, ns)) {
+          const nested = userscripts[ns];
+          if (isRecord(nested)) return cloneReadOnlyRecord(nested);
+        }
+        if (Object.prototype.hasOwnProperty.call(extSettings, ns)) {
+          const direct = extSettings[ns];
+          if (isRecord(direct)) return cloneReadOnlyRecord(direct);
+        }
+      }
+    }
 
-    for (const ns of LEGACY_SETTINGS_FALLBACK_NAMESPACES) {
-      if (userscripts && Object.prototype.hasOwnProperty.call(userscripts, ns)) {
-        const nested = userscripts[ns];
-        if (isRecord(nested)) return cloneReadOnlyRecord(nested);
-      }
-      if (Object.prototype.hasOwnProperty.call(extSettings, ns)) {
-        const direct = extSettings[ns];
-        if (isRecord(direct)) return cloneReadOnlyRecord(direct);
-      }
+    if (this.indexedDb) {
+      return this.readLegacyFromIdb();
     }
 
     return null;

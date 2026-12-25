@@ -13,11 +13,11 @@ import type { VectorEmbeddingIdentity, VectorMemoryConfig } from '../m5-contract
 export const DEFAULT_VECTOR_SCOPE_SLOT = 'default';
 export const DEFAULT_VECTOR_SOURCE_TEXT_VERSION = 1;
 
-export const DEFAULT_VECTOR_TOP_K = 8;
+export const DEFAULT_VECTOR_TOP_K = 200;
 export const MIN_VECTOR_TOP_K = 1;
-export const MAX_VECTOR_TOP_K = 100;
+export const MAX_VECTOR_TOP_K = 500;
 
-export const DEFAULT_VECTOR_MIN_SCORE = 0.2;
+export const DEFAULT_VECTOR_MIN_SCORE = 0.35;
 export const MIN_VECTOR_MIN_SCORE = 0;
 export const MAX_VECTOR_MIN_SCORE = 1;
 
@@ -30,9 +30,14 @@ export const DEFAULT_VECTOR_BATCH_SIZE = 16;
 export const MIN_VECTOR_BATCH_SIZE = 1;
 export const MAX_VECTOR_BATCH_SIZE = 256;
 
-export const DEFAULT_RERANK_BATCH_SIZE = 16;
+export const DEFAULT_RERANK_BATCH_SIZE = 300;
 export const MIN_RERANK_BATCH_SIZE = 1;
-export const MAX_RERANK_BATCH_SIZE = 128;
+export const MAX_RERANK_BATCH_SIZE = 500;
+
+export const DEFAULT_RECENT_FIXED_INJECT_COUNT = 50;
+export const DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS = 100;
+export const DEFAULT_RECALL_CANDIDATE_LIMIT = 200;
+export const DEFAULT_VECTOR_NAMESPACE = 'default';
 
 // ─── Internal Helpers ───────────────────────────────────────────────────────
 
@@ -239,6 +244,12 @@ export function createDefaultVectorMemoryConfig(): VectorMemoryConfig {
     lexicalWeight: DEFAULT_VECTOR_LEXICAL_WEIGHT,
     vectorWeight: DEFAULT_VECTOR_EMBEDDING_WEIGHT,
     batchSize: DEFAULT_VECTOR_BATCH_SIZE,
+    rerankInstruction: '',
+    hybridRetrievalEnabled: true,
+    recentFixedInjectCount: DEFAULT_RECENT_FIXED_INJECT_COUNT,
+    summaryIndexKeywordMinRows: DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS,
+    recallCandidateLimit: DEFAULT_RECALL_CANDIDATE_LIMIT,
+    vectorNamespace: DEFAULT_VECTOR_NAMESPACE,
   };
 }
 
@@ -295,6 +306,27 @@ export function normalizeVectorMemoryConfig(raw: unknown): VectorMemoryConfig {
       MIN_VECTOR_BATCH_SIZE,
       MAX_VECTOR_BATCH_SIZE,
     ),
+    rerankInstruction: readTrimmedString(source['rerankInstruction']),
+    hybridRetrievalEnabled: source['hybridRetrievalEnabled'] !== false,
+    recentFixedInjectCount: readBoundedInt(
+      source['recentFixedInjectCount'],
+      DEFAULT_RECENT_FIXED_INJECT_COUNT,
+      0,
+      1000,
+    ),
+    summaryIndexKeywordMinRows: readBoundedInt(
+      source['summaryIndexKeywordMinRows'],
+      DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS,
+      0,
+      10000,
+    ),
+    recallCandidateLimit: readBoundedInt(
+      source['recallCandidateLimit'],
+      DEFAULT_RECALL_CANDIDATE_LIMIT,
+      1,
+      5000,
+    ),
+    vectorNamespace: readTrimmedString(source['vectorNamespace']) || DEFAULT_VECTOR_NAMESPACE,
   };
 }
 

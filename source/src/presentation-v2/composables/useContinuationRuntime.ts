@@ -12,6 +12,7 @@ import {
   type ContinuationTaskStatus,
   type StageOutline,
 } from '../../domain/m5-contracts';
+import { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
 import {
   getCurrentChatId,
   getUiBridge,
@@ -591,6 +592,87 @@ export function useContinuationRuntime() {
         sessionId,
         async (instruction: string, signal: AbortSignal) => {
           try {
+            const host = bridge.runtime.services.host;
+            // Prefer native SillyTavern host send chain when input/send controls are available.
+            if (
+              host.isHostReady()
+              && typeof host.setSendTextareaValue === 'function'
+              && typeof host.triggerSend === 'function'
+            ) {
+              const chatId = host.getChatId() ?? '';
+              const genBridge = new ContinuationHostGenerationBridge({ host });
+              const sent = host.setSendTextareaValue(instruction) && host.triggerSend();
+              if (sent) {
+                const attemptId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                genBridge.armPendingTurn({
+                  chatId,
+                  sessionId,
+                  stageIndex: currentSession.value?.currentStageIndex ?? 0,
+                  turnIndex: currentSession.value?.currentTurnInStage ?? 0,
+                  attemptId,
+                  loopTags: currentSettings.value.loopTags,
+                  minGenerationTokens: currentSettings.value.minGenerationTokens,
+                  retryDelaySeconds: currentSettings.value.retryDelaySeconds,
+                  generationRetryLimit: currentSettings.value.generationRetryLimit,
+                  retryCount: 0,
+                  autoNextStage: currentSettings.value.autoNextStage,
+                  maxAutomaticStages: currentSettings.value.maxAutomaticStages,
+                  loopDelaySeconds: currentSettings.value.loopDelaySeconds,
+                });
+                const hostResult = await new Promise<{ ok: boolean; output?: string; error?: string }>((resolve) => {
+                  const finish = (outcome: { ok: boolean; output?: string; error?: string }): void => {
+                    cleanup();
+                    genBridge.dispose();
+                    resolve(outcome);
+                  };
+                  const onAbort = (): void => {
+                    void genBridge.onGenerationStopped({ chatId });
+                    finish({ ok: false, error: '续写任务已终止。' });
+                  };
+                  if (signal.aborted) {
+                    finish({ ok: false, error: '续写任务已终止。' });
+                    return;
+                  }
+                  const offEnded = typeof host.onHostEvent === 'function'
+                    ? host.onHostEvent('GENERATION_ENDED', () => {
+                        void genBridge.onGenerationEnded({ chatId }).then(res => {
+                          if (res.action === 'confirmed') {
+                            const chat = host.getChat();
+                            let latest = '';
+                            for (let i = chat.length - 1; i >= 0; i -= 1) {
+                              const msg = chat[i];
+                              if (msg && !msg.is_user && !msg.is_system) {
+                                latest = String(msg.mes ?? '');
+                                break;
+                              }
+                            }
+                            finish({ ok: true, output: latest });
+                          } else if (res.action === 'exhausted') {
+                            finish({ ok: false, error: `续写生成校验耗尽（${res.reason}）。` });
+                          }
+                        });
+                      })
+                    : () => {};
+                  const offStopped = typeof host.onHostEvent === 'function'
+                    ? host.onHostEvent('GENERATION_STOPPED', () => {
+                        void genBridge.onGenerationStopped({ chatId }).then(() => {
+                          finish({ ok: false, error: '宿主生成已停止。' });
+                        });
+                      })
+                    : () => {};
+                  const cleanup = (): void => {
+                    signal.removeEventListener('abort', onAbort);
+                    offEnded();
+                    offStopped();
+                  };
+                  signal.addEventListener('abort', onAbort, { once: true });
+                });
+                return hostResult;
+              }
+              genBridge.dispose();
+            }
+
+            // Fallback to internal AI gateway when host send controls are unavailable.
             const completion = await bridge.runtime.services.ai.complete({
               namespace: `cont-turn-${sessionId}`,
               role: 'continuation',
@@ -610,7 +692,6 @@ export function useContinuationRuntime() {
             if (!text) {
               return { ok: false, error: 'AI 未返回有效续写正文。' };
             }
-            const host = bridge.runtime.services.host;
             if (host.isHostReady()) {
               try {
                 const existing = host.getChat();
@@ -650,8 +731,46 @@ export function useContinuationRuntime() {
 
   async function repairPendingMaterials(modules: readonly string[]): Promise<boolean> {
     if (!modules.length) return false;
-    toast.info(`已记录待补足模块：${modules.join('、')}`);
-    return true;
+    const bridge = getUiBridge();
+    if (!bridge || !currentSession.value) {
+      toast.warning('当前没有活动的续写会话，无法补足资料。', { muteable: false });
+      return false;
+    }
+    const cont = bridge.runtime.services.continuation as unknown as {
+      repairPendingMaterials?: (
+        sessionId: string,
+        moduleKeys: readonly string[],
+      ) => Promise<{ repaired: readonly string[]; failed: readonly string[] }>;
+    };
+    if (typeof cont.repairPendingMaterials !== 'function') {
+      toast.warning('当前续写服务不支持自动补足资料。', { muteable: false });
+      return false;
+    }
+    busy.value = true;
+    try {
+      const result = await cont.repairPendingMaterials(currentSession.value.sessionId, modules);
+      notifyContinuationSessionChanged();
+      if (result.failed.length > 0) {
+        toast.warning(
+          `资料补足完成：成功 ${result.repaired.length} 项，失败 ${result.failed.length} 项（${result.failed.join('、')}）。`,
+          { muteable: false },
+        );
+      } else {
+        toast.success(
+          result.repaired.length > 0
+            ? `已补足资料模块：${result.repaired.join('、')}`
+            : '所选资料模块均已就绪，无需补足。',
+          { muteable: false },
+        );
+      }
+      return result.failed.length === 0;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '资料补足失败';
+      toast.error(msg, { muteable: false });
+      return false;
+    } finally {
+      busy.value = false;
+    }
   }
 
   async function stopTask(): Promise<void> {
@@ -680,9 +799,13 @@ export function useContinuationRuntime() {
     await continueTask();
   }
 
-  async function acceptOutline(outline: unknown): Promise<boolean> {
+  async function acceptOutline(
+    outline: unknown,
+    options: { autoContinue?: boolean } = {},
+  ): Promise<boolean> {
     const bridge = getUiBridge();
     if (!bridge || !currentSession.value) return false;
+    let approvedOk = false;
     busy.value = true;
     try {
       const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
@@ -699,7 +822,7 @@ export function useContinuationRuntime() {
       const approved = bridge.runtime.services.continuation.approveOutline(currentSession.value.sessionId);
       currentSession.value = approved;
       notifyContinuationSessionChanged();
-      return true;
+      approvedOk = true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : '确认大纲失败';
       toast.error(msg, { muteable: false });
@@ -707,6 +830,10 @@ export function useContinuationRuntime() {
     } finally {
       busy.value = false;
     }
+    if (approvedOk && options.autoContinue) {
+      return continueTask();
+    }
+    return approvedOk;
   }
 
   async function abandonAndCreate(newOriginInstruction: string): Promise<boolean> {

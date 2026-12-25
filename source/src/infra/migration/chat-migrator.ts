@@ -919,6 +919,79 @@ function applyPerSheetCheckpoint(catalog: TableCatalog, cp: LegacySheetCheckpoin
   catalog[cp.sheetKey] = sheet;
 }
 
+function getChatMetadataOwnerField(field: string): string {
+  return `${field}__chatId`;
+}
+
+function shouldUseChatMetadataField(
+  chatMetadata: Record<string, unknown> | null | undefined,
+  field: string,
+  activeChatId: string | null | undefined,
+): Record<string, unknown> | null {
+  if (!chatMetadata || !isRecord(chatMetadata)) return null;
+  const container = safeJsonParseObject(chatMetadata[field]);
+  if (!container) return null;
+  const normalizedActiveId = typeof activeChatId === 'string' ? activeChatId.trim() : '';
+  if (!normalizedActiveId) return container;
+  const ownerRaw = chatMetadata[getChatMetadataOwnerField(field)];
+  const owner = typeof ownerRaw === 'string' ? ownerRaw.trim() : String(ownerRaw ?? '').trim();
+  if (owner && owner !== normalizedActiveId) {
+    return null;
+  }
+  return container;
+}
+
+function mergeObjectSlots(
+  target: Record<string, unknown>,
+  fallback: Readonly<Record<string, unknown>>,
+): void {
+  for (const [key, value] of Object.entries(fallback)) {
+    if (!hasOwn(target, key)) {
+      target[key] = deepCloneJson(value);
+    }
+  }
+}
+
+function mergeLegacyScopedConfigContainers(
+  metadataContainer: Record<string, unknown> | null,
+  legacyContainer: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!metadataContainer && !legacyContainer) return null;
+  if (!metadataContainer) return deepCloneJson(legacyContainer);
+  if (!legacyContainer) return deepCloneJson(metadataContainer);
+
+  const merged = deepCloneJson(metadataContainer);
+  for (const [key, value] of Object.entries(legacyContainer)) {
+    if (key === 'version') continue;
+    const targetValue = merged[key];
+    if (isRecord(value) && isRecord(targetValue)) {
+      mergeObjectSlots(targetValue, value);
+    } else if (!hasOwn(merged, key)) {
+      merged[key] = deepCloneJson(value);
+    }
+  }
+  return merged;
+}
+
+function mergeLegacyGuideContainers(
+  metadataContainer: Record<string, unknown> | null,
+  legacyContainer: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!metadataContainer && !legacyContainer) return null;
+  if (!metadataContainer) return deepCloneJson(legacyContainer);
+  if (!legacyContainer) return deepCloneJson(metadataContainer);
+
+  const merged = deepCloneJson(metadataContainer);
+  const legacyTags = legacyContainer['tags'];
+  if (isRecord(legacyTags)) {
+    if (!isRecord(merged['tags'])) {
+      merged['tags'] = {};
+    }
+    mergeObjectSlots(merged['tags'] as Record<string, unknown>, legacyTags);
+  }
+  return merged;
+}
+
 /**
  * Strictly read-only importer for all legacy `TavernDB_ACU_*` chat formats.
  */
@@ -933,7 +1006,18 @@ export class LegacyChatImporter {
     this.clock = options.clock ?? SYSTEM_CLOCK;
   }
 
-  hasLegacyChatData(chat: readonly ChatMessageRecord[]): boolean {
+  hasLegacyChatData(
+    chat: readonly ChatMessageRecord[],
+    chatMetadata?: Record<string, unknown> | null,
+    activeChatId?: string | null,
+  ): boolean {
+    if (
+      shouldUseChatMetadataField(chatMetadata, LEGACY_CHAT_SCOPED_CONFIG_FIELD, activeChatId) ||
+      shouldUseChatMetadataField(chatMetadata, LEGACY_CHAT_SHEET_GUIDE_FIELD, activeChatId) ||
+      shouldUseChatMetadataField(chatMetadata, LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD, activeChatId)
+    ) {
+      return true;
+    }
     if (!Array.isArray(chat) || chat.length === 0) return false;
     const first = chat[0];
     if (first && isRecord(first)) {
@@ -992,14 +1076,25 @@ export class LegacyChatImporter {
     return result;
   }
 
-  extractLegacyChatMeta(chat: readonly ChatMessageRecord[]): UdbV3ChatMeta | null {
-    if (!Array.isArray(chat) || chat.length === 0) return null;
-    const first = chat[0];
-    if (!first || !isRecord(first)) return null;
+  extractLegacyChatMeta(
+    chat: readonly ChatMessageRecord[],
+    chatMetadata?: Record<string, unknown> | null,
+    activeChatId?: string | null,
+  ): UdbV3ChatMeta | null {
+    const first = Array.isArray(chat) && chat.length > 0 && isRecord(chat[0]) ? chat[0] : null;
 
-    const rawScoped = safeJsonParseObject(first[LEGACY_CHAT_SCOPED_CONFIG_FIELD]);
-    const rawGuide = safeJsonParseObject(first[LEGACY_CHAT_SHEET_GUIDE_FIELD]);
-    const rawHeaderGuide = safeJsonParseObject(first[LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD]);
+    const metaScoped = shouldUseChatMetadataField(chatMetadata, LEGACY_CHAT_SCOPED_CONFIG_FIELD, activeChatId);
+    const metaGuide = shouldUseChatMetadataField(chatMetadata, LEGACY_CHAT_SHEET_GUIDE_FIELD, activeChatId);
+    const metaHeaderGuide = shouldUseChatMetadataField(chatMetadata, LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD, activeChatId);
+
+    const legacyScoped = first ? safeJsonParseObject(first[LEGACY_CHAT_SCOPED_CONFIG_FIELD]) : null;
+    const legacyGuide = first ? safeJsonParseObject(first[LEGACY_CHAT_SHEET_GUIDE_FIELD]) : null;
+    const legacyHeaderGuide = first ? safeJsonParseObject(first[LEGACY_CHAT_TABLE_HEADER_GUIDE_FIELD]) : null;
+
+    // Metadata is authoritative; chat[0] only fills missing legacy keys/tag slots.
+    const rawScoped = mergeLegacyScopedConfigContainers(metaScoped, legacyScoped);
+    const rawGuide = mergeLegacyGuideContainers(metaGuide, legacyGuide);
+    const rawHeaderGuide = mergeLegacyGuideContainers(metaHeaderGuide, legacyHeaderGuide);
 
     if (!rawScoped && !rawGuide && !rawHeaderGuide) {
       return null;

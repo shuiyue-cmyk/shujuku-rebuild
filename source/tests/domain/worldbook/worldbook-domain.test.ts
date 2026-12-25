@@ -125,7 +125,7 @@ describe('worldbook/worldbook-domain', () => {
       binding: { primary: 'BoundBook', additional: [] },
       books: {
         BoundBook: [
-          makeEntry({ uid: 1, comment: '城市设定', content: '王都介绍', enabled: true, constant: true, keys: ['王都'] }),
+          makeEntry({ uid: 1, comment: '城市设定', content: '王都介绍', enabled: true, constant: false, keys: ['王都'] }),
         ],
       },
     });
@@ -189,5 +189,51 @@ describe('worldbook/worldbook-domain', () => {
     expect(state.books.get('BoundBook')![0]!.enabled).toBe(true);
 
     domain.dispose();
+  });
+
+  it('supports enabledEntriesByBook allowlist, excludeOutlineAndSummaryIndex, setOutlineEntryEnabled, and safe resolveInjectionTarget', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: null, additional: [] },
+      books: {
+        OtherBook: [makeEntry({ uid: 99, comment: 'Other', content: 'Should never be fallback', constant: true })],
+        MainBook: [
+          makeEntry({ uid: 1, comment: 'Allowed', content: 'Keep me', constant: true }),
+          makeEntry({ uid: 2, comment: 'Blocked', content: 'Drop me', constant: true }),
+          makeEntry({ uid: 3, comment: 'TavernDB-ACU-OutlineTable', content: 'Outline', constant: true }),
+          makeEntry({ uid: 4, comment: 'TavernDB-ACU-CustomExport-纪要索引', content: 'Idx', constant: true }),
+        ],
+      },
+    });
+    const settings = createMockSettings();
+    const domain = new WorldbookDomainService({ host, settings });
+
+    // No character binding -> MUST return null, never fall back to listWorldbooks()[0]
+    expect(await domain.resolveInjectionTarget('character')).toBeNull();
+    expect(await domain.resolveInjectionTarget()).toBeNull();
+    expect(await domain.resolveInjectionTarget('MainBook')).toBe('MainBook');
+
+    const filtered = await domain.collectWorldbookContext({
+      sourceMode: 'manual',
+      manualBookNames: ['MainBook'],
+      includeConstantEntries: true,
+      includeKeywordEntries: true,
+      excludeDatabaseGenerated: false,
+      enabledEntriesByBook: { MainBook: [1, 3, 4] },
+      excludeOutlineAndSummaryIndex: true,
+    });
+    expect(filtered.entries.map(e => e.entry.uid)).toEqual([1]);
+
+    const bound = createMockHost({
+      binding: { primary: 'MainBook', additional: [] },
+      books: { MainBook: state.books.get('MainBook')! },
+    });
+    const boundDomain = new WorldbookDomainService({ host: bound.host, settings });
+    await boundDomain.setOutlineEntryEnabled(false);
+    expect(bound.state.books.get('MainBook')?.find(e => e.uid === 3)?.enabled).toBe(false);
+    await boundDomain.setOutlineEntryEnabled(true);
+    expect(bound.state.books.get('MainBook')?.find(e => e.uid === 3)?.enabled).toBe(true);
+
+    domain.dispose();
+    boundDomain.dispose();
   });
 });

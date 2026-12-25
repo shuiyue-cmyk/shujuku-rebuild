@@ -285,7 +285,11 @@ export class AiGatewayService implements IAiGateway {
               throw createAbortError(request.signal);
             }
 
-            await this.rateLimiter.acquire(presetKey, preset.rateLimitRpm, request.signal);
+            const effectiveRpm = preset.publicServiceMode
+              ? (preset.rateLimitRpm > 0 ? Math.min(preset.rateLimitRpm, 3) : 3)
+              : preset.rateLimitRpm;
+
+            await this.rateLimiter.acquire(presetKey, effectiveRpm, request.signal);
 
             const useTavernProxy =
               this.getHostRequestHeaders !== undefined && preset.sendChannel !== 'direct';
@@ -296,6 +300,7 @@ export class AiGatewayService implements IAiGateway {
                   temperature,
                   maxTokens,
                   namespace: request.namespace,
+                  expectJson: request.expectJson,
                   hostRequestHeaders: this.getHostRequestHeaders?.() ?? {},
                 })
               : buildProtocolRequest(preset, preparedMessages, {
@@ -303,6 +308,7 @@ export class AiGatewayService implements IAiGateway {
                   temperature,
                   maxTokens,
                   namespace: request.namespace,
+                  expectJson: request.expectJson,
                 });
 
             emitStart(
@@ -351,9 +357,12 @@ export class AiGatewayService implements IAiGateway {
               const responseProtocol = useTavernProxy
                 ? (stream && customFormat === 'claude_messages' ? 'anthropic' : 'openai')
                 : preset.protocol;
+              const streamFormat = useTavernProxy
+                ? (customFormat === 'claude_messages' ? 'claude_messages' : 'openai_compat')
+                : customFormat;
 
               const parsed = stream
-                ? await parseProtocolSseStream(responseProtocol, response, request.onToken)
+                ? await parseProtocolSseStream(responseProtocol, response, request.onToken, streamFormat)
                 : await this.parseJsonResponse(responseProtocol, response);
 
               const durationMs = Math.max(0, this.clock.now() - startTime);

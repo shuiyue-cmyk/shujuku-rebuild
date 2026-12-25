@@ -301,10 +301,18 @@ export class VectorHttpClient {
         throw createAbortError();
       }
       const batch = documents.slice(start, start + batchSize);
+      const rerankInstruction = config.rerankInstruction?.trim() ?? '';
+      const requestBody: Record<string, unknown> = {
+        model,
+        query,
+        documents: batch,
+        top_n: batch.length,
+        ...(rerankInstruction ? { instruction: rerankInstruction } : {}),
+      };
       const payload = await this.postJson(
         url,
         headers,
-        { model, query, documents: batch, top_n: batch.length },
+        requestBody,
         signal,
       );
       const batchScores = parseRerankBatchResponse(payload, batch.length);
@@ -348,6 +356,8 @@ export class VectorHttpClient {
     try {
       const response = await fetchImpl(url, {
         method: 'POST',
+        credentials: 'omit',
+        redirect: 'error',
         headers,
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -372,6 +382,11 @@ export class VectorHttpClient {
       }
       if (signal?.aborted) {
         throw createAbortError();
+      }
+      if (error instanceof TypeError) {
+        throw new Error(
+          `向量/重排接口网络请求被拦截或不可达（可能为跨域 CORS 限制或地址错误）：${url}（原始错误：${error.message}）`,
+        );
       }
       throw error;
     } finally {

@@ -83,6 +83,7 @@ export type FeaturePresetRole =
   | 'plot'
   | 'recall'
   | 'agent'
+  | 'agentSkill'
   | 'optimization'
   | 'continuation'
   | 'templateAssistant'
@@ -129,7 +130,7 @@ export interface ProfileSettingsState {
   readonly autoFill: AutoFillSettings;
   readonly activeTemplatePresetName: string;
   readonly tableUpdateLocks: Readonly<Record<string, Readonly<Record<string, TableLockBucket>>>>;
-  readonly specialIndexLocks: Readonly<Record<string, boolean>>;
+  readonly specialIndexLocks: Readonly<Record<string, boolean | Readonly<Record<string, boolean>>>>;
   /** Preserved domain-specific configuration sections (worldbook, plot, recall, vector, optimization, continuation, support, dev, etc.). */
   readonly sections: Readonly<Record<string, unknown>>;
 }
@@ -198,7 +199,7 @@ export interface MutableSettingsDraft {
     };
     activeTemplatePresetName: string;
     tableUpdateLocks: Record<string, Record<string, TableLockBucket>>;
-    specialIndexLocks: Record<string, boolean>;
+    specialIndexLocks: Record<string, boolean | Record<string, boolean>>;
     sections: Record<string, unknown>;
   }>;
   customTemplates: Record<string, string>;
@@ -236,6 +237,7 @@ export interface AiCompletionRequest {
   readonly onToken?: (chunk: string) => void;
   readonly maxRetries?: number;
   readonly isConnectionTest?: boolean;
+  readonly expectJson?: boolean;
 }
 
 export interface AiCompletionResult {
@@ -330,6 +332,8 @@ export interface FillGroupPlan {
   readonly sheetKeys: readonly string[];
   readonly batchSize: number;
   readonly contextDepth: number;
+  readonly groupId?: string;
+  readonly presetId?: string;
 }
 
 export interface ManualFillWave {
@@ -339,12 +343,20 @@ export interface ManualFillWave {
   readonly sheetKeys: readonly string[];
 }
 
+export interface RevertedLockItem {
+  readonly sheetKey: string;
+  readonly sheetName: string;
+  readonly kind: 'row' | 'col' | 'cell' | 'special_index';
+  readonly target: string;
+}
+
 export interface TableSqlApplyResult {
   readonly ok: boolean;
   readonly statementsExecuted: number;
   readonly totalChanges: number;
   readonly changedSheetKeys: readonly string[];
   readonly lockedViolationsBlocked: number;
+  readonly revertedLockItems?: readonly RevertedLockItem[];
   readonly commitResult?: CommitFrameResult;
   readonly error?: string;
 }
@@ -364,4 +376,24 @@ export interface ITableDomain extends Disposable {
   applyAiFillResponse(rawResponse: string, options?: { targetSheetKeys?: readonly string[]; messageIndex?: number; source?: UdbV3MutationSource }): Promise<TableSqlApplyResult>;
   onTableUpdated(listener: (event: TableUpdateEvent) => void): () => void;
   onFillStart(listener: (event: TableFillStartEvent) => void): () => void;
+  getFlightModeState?(): {
+    readonly enabled: boolean;
+    readonly enabledAt: number;
+    readonly hiddenRowIds: readonly string[];
+    readonly bigSummarySheetKey: string;
+  };
+  transitionFlightMode?(
+    enabled: boolean,
+    options?: { readonly messageIndex?: number },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly state: {
+      readonly enabled: boolean;
+      readonly enabledAt: number;
+      readonly hiddenRowIds: readonly string[];
+      readonly bigSummarySheetKey: string;
+    };
+    readonly reason?: string;
+    readonly visibleCount?: number;
+  }>;
 }

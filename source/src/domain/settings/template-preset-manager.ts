@@ -26,6 +26,30 @@ import {
   normalizeIsolationCode,
   normalizeStoredTableLockBucket,
 } from './defaults';
+import { DEFAULT_TABLE_TEMPLATE_JSON } from './default-table-template';
+
+/**
+ * Unwraps up to 2 layers of JSON-string encoding (legacy `DEFAULT_TABLE_TEMPLATE_ACU`
+ * and `templateStr` entries store `JSON.stringify(innerJson)`).
+ */
+export function unwrapTemplateJsonString(raw: string): string {
+  let current = raw;
+  for (let depth = 0; depth < 2; depth += 1) {
+    const trimmed = current.trim();
+    if (!trimmed) return '';
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        current = parsed;
+        continue;
+      }
+      break;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
 
 export const COMBINED_SETTINGS_BUNDLE_FORMAT = 'udb_v3_combined_settings';
 
@@ -126,12 +150,13 @@ export function normalizeTemplatePreset(
   const trimmedFallback = typeof fallbackName === 'string' ? fallbackName.trim() : '';
 
   if (typeof raw === 'string') {
-    if (!trimmedFallback || !raw.trim()) {
+    const unwrapped = unwrapTemplateJsonString(raw);
+    if (!trimmedFallback || !unwrapped.trim()) {
       return null;
     }
     return {
       name: trimmedFallback,
-      templateJson: raw,
+      templateJson: unwrapped,
       updatedAt: 0,
     };
   }
@@ -150,17 +175,19 @@ export function normalizeTemplatePreset(
 
   let templateJson = '';
   if (typeof raw['templateJson'] === 'string') {
-    templateJson = raw['templateJson'];
+    templateJson = unwrapTemplateJsonString(raw['templateJson']);
   } else if (typeof raw['template'] === 'string') {
-    templateJson = raw['template'];
+    templateJson = unwrapTemplateJsonString(raw['template']);
   } else if (typeof raw['content'] === 'string') {
-    templateJson = raw['content'];
+    templateJson = unwrapTemplateJsonString(raw['content']);
   } else if (isPlainRecord(raw['templateJson'])) {
     templateJson = JSON.stringify(raw['templateJson']);
   } else if (isPlainRecord(raw['template'])) {
     templateJson = JSON.stringify(raw['template']);
   } else if (typeof raw['templateStr'] === 'string') {
-    templateJson = raw['templateStr'];
+    templateJson = unwrapTemplateJsonString(raw['templateStr']);
+  } else if (isPlainRecord(raw['templateStr'])) {
+    templateJson = JSON.stringify(raw['templateStr']);
   }
 
   if (!templateJson.trim()) {
@@ -194,14 +221,17 @@ export function normalizeTemplatePreset(
  * 1. Chat-scoped template override (when non-empty)
  * 2. Active template preset from `snapshot.templatePresets`
  * 3. Active profile's `customTemplates[snapshot.activeIsolationCode]`
- * 4. Default empty string `''`
+ * 4. Built-in 8-sheet `DEFAULT_TABLE_TEMPLATE_JSON`
  */
 export function resolveActiveTemplateJson(
   snapshot: SettingsSnapshot,
   chatScopedTemplateJson?: string | null,
 ): string {
   if (typeof chatScopedTemplateJson === 'string' && chatScopedTemplateJson.trim().length > 0) {
-    return chatScopedTemplateJson;
+    const unwrapped = unwrapTemplateJsonString(chatScopedTemplateJson);
+    if (unwrapped.trim().length > 0) {
+      return unwrapped;
+    }
   }
 
   const activePresetName = snapshot.profile.activeTemplatePresetName.trim();
@@ -211,16 +241,22 @@ export function resolveActiveTemplateJson(
   ) {
     const preset = snapshot.templatePresets[activePresetName];
     if (preset && preset.templateJson.trim().length > 0) {
-      return preset.templateJson;
+      const unwrapped = unwrapTemplateJsonString(preset.templateJson);
+      if (unwrapped.trim().length > 0) {
+        return unwrapped;
+      }
     }
   }
 
   const profileCustomTemplate = snapshot.customTemplates[snapshot.activeIsolationCode];
   if (typeof profileCustomTemplate === 'string' && profileCustomTemplate.trim().length > 0) {
-    return profileCustomTemplate;
+    const unwrapped = unwrapTemplateJsonString(profileCustomTemplate);
+    if (unwrapped.trim().length > 0) {
+      return unwrapped;
+    }
   }
 
-  return '';
+  return DEFAULT_TABLE_TEMPLATE_JSON;
 }
 
 /**
@@ -243,7 +279,7 @@ export function exportCombinedSettingsBundle(
       autoFill: { ...profile.autoFill },
       activeTemplatePresetName: profile.activeTemplatePresetName,
       tableUpdateLocks: deepCloneValue(profile.tableUpdateLocks),
-      specialIndexLocks: { ...profile.specialIndexLocks },
+      specialIndexLocks: deepCloneValue(profile.specialIndexLocks),
       sections: deepCloneValue(profile.sections),
     };
   }
@@ -348,6 +384,16 @@ function importProfilePresetsAndFields(
     for (const [key, value] of Object.entries(rawProfile['specialIndexLocks'])) {
       if (typeof value === 'boolean') {
         target.specialIndexLocks[key] = value;
+      } else if (isPlainRecord(value)) {
+        const inner: Record<string, boolean> = {};
+        for (const [sheetKey, locked] of Object.entries(value)) {
+          if (typeof locked === 'boolean') {
+            inner[sheetKey] = locked;
+          }
+        }
+        if (Object.keys(inner).length > 0) {
+          target.specialIndexLocks[key] = inner;
+        }
       }
     }
   }

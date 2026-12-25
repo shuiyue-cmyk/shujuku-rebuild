@@ -73,14 +73,14 @@ function toSkillMetaUpdatedBy(value: unknown): AgentSkillMeta['updatedBy'] | nul
 export function createWorldbookPlotApi(services: UdbAppServices): Record<string, PublicApiMethod> {
   const resolveTargetWorldbookName = async (): Promise<string | null> => {
     if (!services.host.isWorldbookAvailable()) return null;
+    if (typeof services.worldbook.resolveInjectionTarget === 'function') {
+      return services.worldbook.resolveInjectionTarget();
+    }
     const binding = await services.host.getCharacterWorldbookBinding();
     if (binding.primary && binding.primary.trim()) {
       return binding.primary.trim();
     }
-    const firstAdditional = binding.additional.find(name => name.trim().length > 0);
-    if (firstAdditional) return firstAdditional.trim();
-    const books = await services.host.listWorldbooks();
-    return books[0] ?? null;
+    return null;
   };
 
   const resolveBoundWorldbookNames = async (): Promise<string[]> => {
@@ -110,7 +110,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     );
   };
 
-  const activatePlotPreset = async (presetName: unknown): Promise<boolean> => {
+  const activatePlotPreset = async (presetName: unknown, scope: 'global' | 'chat'): Promise<boolean> => {
     if (presetName === undefined || presetName === null) return false;
     const name = String(presetName).trim();
     if (!name) return false;
@@ -118,9 +118,24 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     if (!preset) return false;
 
     const isolationCode = services.settings.getActiveIsolationCode();
+    const chatId = services.host.getChatId()?.trim() ?? '';
+
     const res = await services.settings.withWrite(draft => {
       const profile = draft.profiles[isolationCode];
       if (!profile) return;
+      const existingPlotSettings = isPlainRecord(profile.sections['plotSettings'])
+        ? { ...profile.sections['plotSettings'] }
+        : {};
+      if (scope === 'chat' && chatId) {
+        const existingBindings = isPlainRecord(existingPlotSettings['plotPresetBindingsByChat'])
+          ? { ...(existingPlotSettings['plotPresetBindingsByChat'] as Record<string, unknown>) }
+          : {};
+        existingBindings[chatId] = preset.name;
+        existingPlotSettings['plotPresetBindingsByChat'] = existingBindings;
+        profile.sections['plotSettings'] = existingPlotSettings;
+        return;
+      }
+
       const existingSection = isPlainRecord(profile.sections[PLOT_PRESETS_SETTINGS_SECTION])
         ? profile.sections[PLOT_PRESETS_SETTINGS_SECTION]
         : {};
@@ -132,6 +147,16 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         activePresetId: preset.id,
         presets: existingPresets,
       };
+      existingPlotSettings['activePresetId'] = preset.id;
+      existingPlotSettings['presetName'] = preset.name;
+      if (chatId) {
+        const existingBindings = isPlainRecord(existingPlotSettings['plotPresetBindingsByChat'])
+          ? { ...(existingPlotSettings['plotPresetBindingsByChat'] as Record<string, unknown>) }
+          : {};
+        existingBindings[chatId] = preset.name;
+        existingPlotSettings['plotPresetBindingsByChat'] = existingBindings;
+      }
+      profile.sections['plotSettings'] = existingPlotSettings;
     });
     return res.ok;
   };
@@ -196,7 +221,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     }
 
     if (switchTo) {
-      await activatePlotPreset(finalName);
+      await activatePlotPreset(finalName, 'global');
     }
 
     return {
@@ -219,11 +244,11 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     },
 
     switchPlotPreset(presetName: unknown): Promise<boolean> {
-      return activatePlotPreset(presetName);
+      return activatePlotPreset(presetName, 'global');
     },
 
     injectPlotPresetToCurrentChat(presetName: unknown): Promise<boolean> {
-      return activatePlotPreset(presetName);
+      return activatePlotPreset(presetName, 'chat');
     },
 
     getPlotPresetDetails(presetName: unknown): PlotPresetConfig | null {
@@ -306,9 +331,11 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           }
           const catalog = createMinimalCatalogFromRaw(rawTemplate as Record<string, unknown>);
           const chat = services.host.getChat();
-          const targetIndex = chat.length > 0 ? 0 : 0;
+          if (!Array.isArray(chat) || chat.length === 0) {
+            throw new Error('Cannot inject template into an empty chat.');
+          }
           const isolationKey = services.table.getSessionState().isolationKey || services.settings.getActiveIsolationCode();
-          const commit = services.persistence.commitSlot(chat, targetIndex, isolationKey, catalog, {
+          const commit = services.persistence.commitSlot(chat, 0, isolationKey, catalog, {
             source: 'import',
             forceSnapshot: true,
             skipIfUnchanged: false,
@@ -528,6 +555,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
 
     async refreshDataAndWorldbook(): Promise<boolean> {
       try {
+        await services.table.loadChatSession();
         const catalog = services.table.getCatalog();
         if (!catalog) return false;
         const targetBook = await resolveTargetWorldbookName();
@@ -554,15 +582,30 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           content: msg.mes,
           bypassGate: true,
         });
-        return res.status === 'ok';
+        if (res.status !== 'ok') return false;
+        if (typeof res.selectedContent === 'string' && res.selectedContent.length > 0) {
+          msg.mes = res.selectedContent;
+          if (typeof services.host.emitMessageUpdated === 'function') {
+            services.host.emitMessageUpdated(idx);
+          } else {
+            await services.host.setChatMessages(chat, { refresh: 'affected' });
+          }
+          await services.host.saveChat();
+        }
+        return true;
       } catch {
         return false;
       }
     },
 
-    cancelContentOptimization(_reason?: unknown): boolean {
+    cancelContentOptimization(reason?: unknown): boolean {
       try {
-        services.optimization.stopAutoCompression();
+        const msg = typeof reason === 'string' ? reason : undefined;
+        if (typeof services.optimization.cancelContentOptimization === 'function') {
+          services.optimization.cancelContentOptimization(msg);
+        } else {
+          services.optimization.stopAutoCompression();
+        }
         return true;
       } catch {
         return false;
@@ -581,8 +624,12 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       }
     },
 
-    async setOutlineEntryEnabled(_enabled?: unknown): Promise<boolean> {
+    async setOutlineEntryEnabled(enabled?: unknown): Promise<boolean> {
       try {
+        const flag = Boolean(enabled);
+        if (typeof services.worldbook.setOutlineEntryEnabled === 'function') {
+          return await services.worldbook.setOutlineEntryEnabled(flag);
+        }
         const catalog = services.table.getCatalog();
         if (!catalog) return true;
         const targetBook = await resolveTargetWorldbookName();

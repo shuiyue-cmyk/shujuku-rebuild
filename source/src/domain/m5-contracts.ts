@@ -35,6 +35,12 @@ export interface VectorMemoryConfig {
   readonly lexicalWeight: number;
   readonly vectorWeight: number;
   readonly batchSize: number;
+  readonly rerankInstruction?: string;
+  readonly hybridRetrievalEnabled?: boolean;
+  readonly recentFixedInjectCount?: number;
+  readonly summaryIndexKeywordMinRows?: number;
+  readonly recallCandidateLimit?: number;
+  readonly vectorNamespace?: string;
 }
 
 export interface VectorChunkRecord {
@@ -97,11 +103,12 @@ export interface IVectorDomain extends Disposable {
   }): Promise<VectorSearchResult>;
   getPackRefs(chatId: string, isolationKey: string): readonly UdbV3VectorPackRef[];
   clearScopeCache(chatId: string, isolationKey: string): void;
+  deleteScopeIndex?(chatId: string, isolationKey: string): Promise<boolean>;
 }
 
 // ─── Content Optimization & Token Savings Contracts ─────────────────────────
 
-export type DecisionGateProvider = 'custom' | 'siliconflow' | 'aihubmix' | 'default_preset';
+export type DecisionGateProvider = 'custom' | 'openrouter' | 'siliconflow' | 'aihubmix' | 'default_preset';
 
 export interface DecisionGateSettings {
   readonly enabled: boolean;
@@ -111,6 +118,8 @@ export interface DecisionGateSettings {
   readonly model: string;
   readonly timeoutMs: number;
   readonly directive: string;
+  readonly threshold?: number;
+  readonly siliconflowModel?: string;
 }
 
 export interface DecisionGateOutcome {
@@ -124,6 +133,18 @@ export interface ContentOptimizationSettings {
   readonly enabled: boolean;
   readonly autoApply: boolean;
   readonly parallelCount: number;
+  readonly parallelMode?: boolean;
+  readonly seamlessMode?: boolean;
+  readonly showDiff?: boolean;
+  readonly ignoreMvuUpdate?: boolean;
+  readonly maxOptimizations?: number;
+  readonly loopCount?: number;
+  readonly retryCount?: number;
+  readonly extractTags?: string;
+  readonly excludeTags?: string;
+  readonly extractRules?: string;
+  readonly excludeRules?: string;
+  readonly promptGroup?: readonly { readonly role: 'system' | 'user' | 'assistant'; readonly content: string }[];
   readonly minContentLength: number;
   readonly presetId?: string;
   readonly systemPrompt: string;
@@ -181,6 +202,7 @@ export interface IOptimizationDomain extends Disposable {
     signal?: AbortSignal;
   }): Promise<ChronicleCompressionBatchResult>;
   stopAutoCompression(): void;
+  cancelContentOptimization?(reason?: string): void;
 }
 
 // ─── Smart Continuation Contracts ───────────────────────────────────────────
@@ -314,6 +336,7 @@ export interface SupportAssistantSettings {
     readonly apiKey: string;
     readonly model: string;
     readonly customApiFormat: SupportCustomApiFormat;
+    readonly sendChannel?: 'tavern' | 'direct';
     readonly maxTokens: number;
     readonly temperature: number;
   };

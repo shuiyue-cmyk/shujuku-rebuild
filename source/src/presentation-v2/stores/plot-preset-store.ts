@@ -40,12 +40,13 @@ const SECTION_PLOT_SETTINGS = 'plotSettings';
 const SECTION_PLOT_API_PRESET = 'plotApiPreset';
 const SECTION_PLOT_TASK_OVERRIDES = 'plotTaskApiPresetOverridesById';
 const SECTION_PLOT_BINDINGS = 'plotPresetBindingsByChat';
+const SECTION_PLOT_BINDINGS_LEGACY = 'plotPresetBindings';
 
 const DEFAULT_PLOT_RATES: Record<PlotRateField, number> = {
   rateMain: 1,
   ratePersonal: 1,
   rateErotic: 0,
-  rateCuckold: 0,
+  rateCuckold: 1,
   recallCount: 20,
 };
 
@@ -92,12 +93,42 @@ function ensurePlotShape(plot: Record<string, any>): Record<string, any> {
   return plot;
 }
 
-function writePlotSettingsObj(next: Record<string, any>): boolean {
+function writePlotSettingsObj(next: Record<string, any>): Promise<boolean> {
   fallbackPlotSettings = clone(next);
   const bridge = getUiBridge();
+  if (!bridge) return Promise.resolve(true);
+  return writeSectionToSettings(SECTION_PLOT_SETTINGS, () => clone(next), {});
+}
+
+function readPlotEnabledAuthoritative(plot: Record<string, any>): boolean {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return typeof plot['enabled'] === 'boolean' ? plot['enabled'] : true;
+  }
+  const globalVal = bridge.runtime.services.settings.getSnapshot().globalMeta.plotEnabledGlobal;
+  if (typeof globalVal === 'boolean') return globalVal;
+  return typeof plot['enabled'] === 'boolean' ? plot['enabled'] : true;
+}
+
+async function writePlotEnabledBiDirectional(enabled: boolean): Promise<boolean> {
+  const next = enabled === true;
+  fallbackPlotSettings = { ...fallbackPlotSettings, enabled: next };
+  const bridge = getUiBridge();
   if (!bridge) return true;
-  void writeSectionToSettings(SECTION_PLOT_SETTINGS, () => clone(next), {});
-  return true;
+  const settings = bridge.runtime.services.settings;
+  const activeCode = settings.getActiveIsolationCode();
+  const res = await settings.withWrite(draft => {
+    draft.globalMeta.plotEnabledGlobal = next;
+    const profile = draft.profiles[activeCode];
+    if (!profile) return;
+    const current = profile.sections[SECTION_PLOT_SETTINGS];
+    const obj = current && typeof current === 'object' && !Array.isArray(current)
+      ? { ...(current as Record<string, unknown>) }
+      : {};
+    obj['enabled'] = next;
+    profile.sections[SECTION_PLOT_SETTINGS] = obj;
+  });
+  return res.ok;
 }
 
 function readPageApiPreset(): string {
@@ -118,25 +149,41 @@ function readTaskOverrides(): Record<string, string> {
   return cleaned;
 }
 
-function readChatBindings(): Record<string, string> {
-  const raw = getUiBridge()
-    ? readSectionFromSettings<unknown>(SECTION_PLOT_BINDINGS, {})
-    : fallbackChatBindings;
+function extractBindingsMap(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof v === 'string' && v.trim()) out[k] = v.trim();
     else if (v && typeof v === 'object' && typeof (v as { presetName?: unknown }).presetName === 'string') {
-      out[k] = String((v as { presetName: string }).presetName).trim();
+      const name = String((v as { presetName: string }).presetName).trim();
+      if (name) out[k] = name;
     }
   }
   return out;
 }
 
-function writeChatBindings(bindings: Record<string, string>): void {
+function readChatBindings(): Record<string, string> {
+  if (!getUiBridge()) return { ...fallbackChatBindings };
+  const legacyRaw = readSectionFromSettings<unknown>(SECTION_PLOT_BINDINGS_LEGACY, undefined);
+  const currentRaw = readSectionFromSettings<unknown>(SECTION_PLOT_BINDINGS, undefined);
+  return {
+    ...extractBindingsMap(legacyRaw),
+    ...extractBindingsMap(currentRaw),
+  };
+}
+
+function writeChatBindings(bindings: Record<string, string>): Promise<boolean> {
   fallbackChatBindings = { ...bindings };
-  if (!getUiBridge()) return;
-  void writeSectionToSettings(SECTION_PLOT_BINDINGS, () => ({ ...bindings }), {});
+  const bridge = getUiBridge();
+  if (!bridge) return Promise.resolve(true);
+  const settings = bridge.runtime.services.settings;
+  const activeCode = settings.getActiveIsolationCode();
+  return settings.withWrite(draft => {
+    const profile = draft.profiles[activeCode];
+    if (!profile) return;
+    profile.sections[SECTION_PLOT_BINDINGS] = { ...bindings };
+    profile.sections[SECTION_PLOT_BINDINGS_LEGACY] = { ...bindings };
+  }).then(res => res.ok);
 }
 
 function readPresetList(plot?: Record<string, any>): AcuV2PlotPreset[] {
@@ -258,7 +305,9 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
   actions: {
     refreshFromSettings(): void {
       const plot = readPlotSettingsObj();
-      this.enabled = plot['enabled'] === true;
+      const authoritativeEnabled = readPlotEnabledAuthoritative(plot);
+      plot['enabled'] = authoritativeEnabled;
+      this.enabled = authoritativeEnabled;
       this.pendingDisguiseEnabled = plot['pendingDisguiseEnabled'] === true;
       this.presets = readPresetList(plot);
       const defaultName = normalizeSelectionValue(plot['lastUsedPresetName']);
@@ -273,16 +322,31 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       this.taskApiOverrides = readTaskOverrides();
     },
 
-    setPendingDisguiseEnabled(enabled: boolean): void {
+    async setEnabled(enabled: boolean): Promise<boolean> {
+      const next = enabled === true;
+      const prev = this.enabled;
+      this.enabled = next;
+      const ok = await writePlotEnabledBiDirectional(next);
+      if (!ok) {
+        this.enabled = prev;
+        useToastStore().error('剧情推进开关保存失败，已撤销本次修改。', { muteable: false });
+      }
+      return ok;
+    },
+
+    async setPendingDisguiseEnabled(enabled: boolean): Promise<boolean> {
       const next = enabled === true;
       const plot = readPlotSettingsObj();
       const prev = plot['pendingDisguiseEnabled'] === true;
       plot['pendingDisguiseEnabled'] = next;
       this.pendingDisguiseEnabled = next;
-      if (!writePlotSettingsObj(plot)) {
+      const ok = await writePlotSettingsObj(plot);
+      if (!ok) {
         this.pendingDisguiseEnabled = prev;
+        fallbackPlotSettings = { ...fallbackPlotSettings, pendingDisguiseEnabled: prev };
         useToastStore().error('剧情推进设置保存失败，已撤销本次修改。', { muteable: false });
       }
+      return ok;
     },
 
     setActivePresetForCurrentChat(name: string): boolean {
@@ -293,11 +357,15 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       if (chatKey) {
         if (normalized) bindings[chatKey] = normalized;
         else delete bindings[chatKey];
-        writeChatBindings(bindings);
+        void writeChatBindings(bindings).then(ok => {
+          if (!ok) useToastStore().error('剧情推进绑定保存失败。', { muteable: false });
+        });
       } else {
         const plot = readPlotSettingsObj();
         plot['lastUsedPresetName'] = normalized;
-        writePlotSettingsObj(plot);
+        void writePlotSettingsObj(plot).then(ok => {
+          if (!ok) useToastStore().error('剧情推进设置保存失败。', { muteable: false });
+        });
       }
       this.refreshFromSettings();
       syncActivePresetToDomain(this.activePresetName || this.defaultPresetName || 'builtin_time_recall');
@@ -308,7 +376,9 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const plot = readPlotSettingsObj();
       if (isDefaultSelection(name)) {
         plot['lastUsedPresetName'] = '';
-        writePlotSettingsObj(plot);
+        void writePlotSettingsObj(plot).then(ok => {
+          if (!ok) useToastStore().error('剧情推进默认预设保存失败。', { muteable: false });
+        });
         this.refreshFromSettings();
         syncActivePresetToDomain('builtin_time_recall');
         return true;
@@ -316,7 +386,9 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const idx = findPresetIndex(this.presets, name);
       if (idx < 0) return false;
       plot['lastUsedPresetName'] = this.presets[idx]!.name;
-      writePlotSettingsObj(plot);
+      void writePlotSettingsObj(plot).then(ok => {
+        if (!ok) useToastStore().error('剧情推进默认预设保存失败。', { muteable: false });
+      });
       this.refreshFromSettings();
       syncActivePresetToDomain(this.presets[idx]!.name);
       return true;
@@ -326,8 +398,20 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const next = String(name || '').trim();
       fallbackPageApiPreset = next;
       this.pageApiPresetName = next;
-      if (getUiBridge()) {
-        void writeSectionToSettings(SECTION_PLOT_API_PRESET, () => next, '');
+      const bridge = getUiBridge();
+      if (bridge) {
+        const settings = bridge.runtime.services.settings;
+        const activeCode = settings.getActiveIsolationCode();
+        void settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          profile.sections[SECTION_PLOT_API_PRESET] = next;
+          if (next) {
+            profile.featurePresetIds.plot = next;
+          } else {
+            delete profile.featurePresetIds.plot;
+          }
+        });
       }
     },
 
@@ -348,7 +432,8 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
     savePreset(preset: AcuV2PlotPreset, originalName = ''): boolean {
       const newName = String(preset.name || '').trim();
       if (!newName) return false;
-      const plot = readPlotSettingsObj();
+      const prevPlot = readPlotSettingsObj();
+      const plot = clone(prevPlot);
       const list = Array.isArray(plot['promptPresets']) ? (plot['promptPresets'] as any[]) : [];
       const oldName = String(originalName || '').trim();
       const idxByNew = list.findIndex((p: any) => p?.name === newName);
@@ -377,19 +462,26 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
             changed = true;
           }
         }
-        if (changed) writeChatBindings(bindings);
+        if (changed) void writeChatBindings(bindings);
       }
 
-      const saved = writePlotSettingsObj(plot);
+      void writePlotSettingsObj(plot).then(ok => {
+        if (!ok) {
+          fallbackPlotSettings = clone(prevPlot);
+          this.refreshFromSettings();
+          useToastStore().error('剧情推进预设保存失败，已撤销本次修改。', { muteable: false });
+        }
+      });
       syncPresetToDomain(normalized);
       this.refreshFromSettings();
-      return saved;
+      return true;
     },
 
     deletePreset(name: string): boolean {
       const target = String(name || '').trim();
       if (!target) return false;
-      const plot = readPlotSettingsObj();
+      const prevPlot = readPlotSettingsObj();
+      const plot = clone(prevPlot);
       const list = Array.isArray(plot['promptPresets']) ? (plot['promptPresets'] as any[]) : [];
       const before = list.length;
       plot['promptPresets'] = list.filter((p: any) => p?.name !== target);
@@ -404,13 +496,19 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
           changed = true;
         }
       }
-      if (changed) writeChatBindings(bindings);
+      if (changed) void writeChatBindings(bindings);
 
-      const saved = writePlotSettingsObj(plot);
+      void writePlotSettingsObj(plot).then(ok => {
+        if (!ok) {
+          fallbackPlotSettings = clone(prevPlot);
+          this.refreshFromSettings();
+          useToastStore().error('剧情推进预设删除失败，已撤销本次修改。', { muteable: false });
+        }
+      });
       const bridge = getUiBridge();
       if (bridge) void bridge.runtime.services.plot.deletePreset(target);
       this.refreshFromSettings();
-      return saved;
+      return true;
     },
 
     listImportConflicts(json: string): string[] | null {
@@ -437,7 +535,8 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const presetPayloads = normalizeImportedPresetPayloads(parsed);
       if (presetPayloads.length === 0) return null;
 
-      const plot = readPlotSettingsObj();
+      const prevPlot = readPlotSettingsObj();
+      const plot = clone(prevPlot);
       const list = Array.isArray(plot['promptPresets']) ? (plot['promptPresets'] as any[]) : [];
       let firstImportedName = '';
 
@@ -453,9 +552,15 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
 
       if (!firstImportedName) return null;
       plot['promptPresets'] = list;
-      const saved = writePlotSettingsObj(plot);
+      void writePlotSettingsObj(plot).then(ok => {
+        if (!ok) {
+          fallbackPlotSettings = clone(prevPlot);
+          this.refreshFromSettings();
+          useToastStore().error('剧情推进预设导入保存失败，已撤销本次修改。', { muteable: false });
+        }
+      });
       this.refreshFromSettings();
-      return saved ? firstImportedName : null;
+      return firstImportedName;
     },
 
     exportPresetAsJson(name: string): string | null {

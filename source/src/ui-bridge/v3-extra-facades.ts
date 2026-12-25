@@ -232,10 +232,20 @@ function normalizeRecallWorldbookConfig(raw: unknown): DecisionRecallWorldbookCo
   return { source, manualSelection, enabledEntries };
 }
 
+function resolveRecallCharacterKey(host: {
+  getCharacterAvatar?: () => string | null;
+  getCharacterId: () => string | null;
+}): string {
+  const avatar = typeof host.getCharacterAvatar === 'function' ? host.getCharacterAvatar() : null;
+  const charId = host.getCharacterId();
+  return String(avatar || charId || '').trim() || '__default__';
+}
+
 /**
  * Returns the active character's decision-recall worldbook selection config,
  * persisted under `sections.characterSettings[charKey].decisionRecallWorldbookConfig`
- * (kept strictly separate from form-fill's `worldbookConfig`).
+ * (kept strictly separate from form-fill's `worldbookConfig`), with read-only
+ * fallback to legacy `chatId` keys.
  */
 export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbookConfig {
   const bridge = getUiBridge();
@@ -244,7 +254,9 @@ export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbo
     return normalizeRecallWorldbookConfig(saved);
   }
   const runtimeMap = getRecallWorldbookConfigMap(bridge.runtime);
-  const charKey = String(bridge.runtime.services.host.getChatId() ?? '').trim() || '__default__';
+  const host = bridge.runtime.services.host;
+  const charKey = resolveRecallCharacterKey(host);
+  const legacyChatKey = String(host.getChatId() ?? '').trim();
   const existing = runtimeMap.get(charKey);
   const rawCharSettings = readSectionFromSettings<unknown>('characterSettings', undefined);
   const charSettings = rawCharSettings && typeof rawCharSettings === 'object' && !Array.isArray(rawCharSettings)
@@ -258,11 +270,25 @@ export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbo
     return existing;
   }
 
-  const saved = existingCharEntry?.['decisionRecallWorldbookConfig']
+  if (existingCharEntry && existingCharEntry['decisionRecallWorldbookConfig'] !== undefined) {
+    const normalized = normalizeRecallWorldbookConfig(existingCharEntry['decisionRecallWorldbookConfig']);
+    runtimeMap.set(charKey, normalized);
+    return normalized;
+  }
+
+  const legacyChatEntry =
+    legacyChatKey
+    && legacyChatKey !== charKey
+    && charSettings[legacyChatKey]
+    && typeof charSettings[legacyChatKey] === 'object'
+    && !Array.isArray(charSettings[legacyChatKey])
+      ? (charSettings[legacyChatKey] as Record<string, unknown>)
+      : null;
+
+  const fallbackSaved =
+    legacyChatEntry?.['decisionRecallWorldbookConfig']
     ?? readSectionFromSettings<unknown>('decisionRecallWorldbookConfig', undefined);
-  const normalized = normalizeRecallWorldbookConfig(saved);
-  runtimeMap.set(charKey, normalized);
-  return normalized;
+  return normalizeRecallWorldbookConfig(fallbackSaved);
 }
 
 /**
@@ -274,7 +300,7 @@ export async function saveDecisionRecallWorldbookConfig(
 ): Promise<boolean> {
   const bridge = getUiBridge();
   if (!bridge) return false;
-  const charKey = String(bridge.runtime.services.host.getChatId() ?? '').trim() || '__default__';
+  const charKey = resolveRecallCharacterKey(bridge.runtime.services.host);
   const normalized = normalizeRecallWorldbookConfig(cfg);
   getRecallWorldbookConfigMap(bridge.runtime).set(charKey, normalized);
   return writeSectionToSettings<Record<string, unknown>>(
@@ -1290,22 +1316,92 @@ export async function replaceChronicleContentsIfUnchanged(
     rowMap.set(String(row[0] ?? ''), [...row]);
   }
 
+  const updates: Array<{ rowId: string; values: TableCellValue[] }> = [];
   for (const change of replacements) {
     const row = rowMap.get(change.id);
     if (!row || String(row[columnIndex] ?? '') !== change.original) {
       throw new Error('所选纪要原文已变更，已取消替换。');
     }
-  }
-
-  for (const change of replacements) {
-    if (isCurrent?.() === false) {
-      throw new Error('纪要自动压缩已停止。');
-    }
-    const row = rowMap.get(change.id)!;
     const nextRow = [...row];
     nextRow[columnIndex] = change.replacement;
-    await tableService.updateRow(scope.sheetKey, change.id, nextRow);
+    updates.push({ rowId: change.id, values: nextRow });
   }
+
+  if (isCurrent?.() === false) {
+    throw new Error('纪要自动压缩已停止。');
+  }
+
+  const batchCapable = tableService as unknown as {
+    batchUpdateRows?: (
+      sheetKey: string,
+      items: readonly { rowId: string; values: readonly TableCellValue[] }[],
+    ) => Promise<unknown>;
+  };
+  if (typeof batchCapable.batchUpdateRows === 'function') {
+    await batchCapable.batchUpdateRows(scope.sheetKey, updates);
+  } else {
+    for (const item of updates) {
+      if (isCurrent?.() === false) {
+        throw new Error('纪要自动压缩已停止。');
+      }
+      await tableService.updateRow(scope.sheetKey, item.rowId, item.values);
+    }
+  }
+
+  // Sync updated chronicle catalog back to target worldbook and vector index.
+  const updatedCatalog = tableService.getCatalog();
+  if (updatedCatalog) {
+    const host = bridge.runtime.services.host;
+    const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+    if (host.isWorldbookAvailable()) {
+      try {
+        const wbCfg = readSectionFromSettings<unknown>('worldbookConfig', undefined);
+        const wbRecord = wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)
+          ? (wbCfg as Record<string, unknown>)
+          : undefined;
+        const rawTarget = typeof wbRecord?.['injectionTarget'] === 'string' && wbRecord['injectionTarget'].trim()
+          ? wbRecord['injectionTarget'].trim()
+          : 'character';
+        const resolvedBook = rawTarget === 'character'
+          ? (await host.getCharacterWorldbookBinding()).primary
+          : rawTarget;
+        if (resolvedBook) {
+          await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+            updatedCatalog,
+            resolvedBook,
+            { isolationKey },
+          );
+        }
+      } catch (syncErr) {
+        getUiLogger().warn('[ui-bridge] 纪要压缩后同步世界书失败:', syncErr);
+      }
+    }
+    try {
+      await bridge.runtime.services.vector.syncChronicleIndex({
+        chatId: scope.chatKey,
+        isolationKey,
+        catalog: updatedCatalog,
+      });
+    } catch (vecErr) {
+      getUiLogger().warn('[ui-bridge] 纪要压缩后同步向量索引失败:', vecErr);
+    }
+  }
+}
+
+async function resolveTokenCount(text: string): Promise<{ count: number; estimated: boolean }> {
+  const bridge = getUiBridge();
+  const host = bridge?.runtime.services.host;
+  if (host && typeof host.getTokenCountAsync === 'function') {
+    try {
+      const count = await host.getTokenCountAsync(text);
+      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+        return { count: Math.ceil(count), estimated: false };
+      }
+    } catch {
+      // Fall back to local estimator when host tokenizer fails.
+    }
+  }
+  return { count: estimateTextTokens(text), estimated: true };
 }
 
 async function previewSingleTokenSavingsItem(
@@ -1322,7 +1418,8 @@ async function previewSingleTokenSavingsItem(
     return { item, skipped: '运行时未初始化' };
   }
   const ai = bridge.runtime.services.ai;
-  const before = estimateTextTokens(item.original);
+  const beforeRes = await resolveTokenCount(item.original);
+  const before = beforeRes.count;
 
   let compressionText = '';
   try {
@@ -1347,7 +1444,8 @@ async function previewSingleTokenSavingsItem(
   }
 
   const candidateText = compressionText;
-  const after = estimateTextTokens(candidateText);
+  const afterRes = await resolveTokenCount(candidateText);
+  const after = afterRes.count;
   if (after >= before) {
     return { item, skipped: '未节省 Token' };
   }
@@ -1383,7 +1481,7 @@ async function previewSingleTokenSavingsItem(
       text: candidateText,
       before,
       after,
-      estimated: true,
+      estimated: beforeRes.estimated || afterRes.estimated,
     },
   };
 }

@@ -226,26 +226,24 @@ export function createDefaultApiPreset(overrides?: Partial<ApiPresetConfig>): Ap
     endpoint: overrides?.endpoint ?? '',
     apiKey: overrides?.apiKey ?? '',
     model: overrides?.model ?? '',
-    stream: overrides?.stream ?? true,
+    stream: overrides?.stream ?? false,
     reasoningEffort:
       overrides?.reasoningEffort !== undefined
         ? normalizeReasoningEffort(overrides.reasoningEffort)
         : 'auto',
-    temperature: overrides?.temperature ?? 0.7,
-    maxTokens: overrides?.maxTokens ?? 4096,
+    temperature: overrides?.temperature ?? 1.0,
+    maxTokens: overrides?.maxTokens ?? 60000,
     contextLimitTokens: overrides?.contextLimitTokens ?? 0,
-    maxConcurrency: overrides?.maxConcurrency ?? 4,
+    maxConcurrency: overrides?.maxConcurrency ?? 0,
     rateLimitRpm: overrides?.rateLimitRpm ?? 0,
     customHeaders: baseHeaders,
     extraPrompts,
+    sendChannel: overrides?.sendChannel ?? 'tavern',
+    promptPostProcessing:
+      overrides?.promptPostProcessing !== undefined
+        ? overrides.promptPostProcessing
+        : 'strict',
   };
-
-  if (typeof overrides?.promptPostProcessing === 'string' && overrides.promptPostProcessing.length > 0) {
-    return {
-      ...preset,
-      promptPostProcessing: overrides.promptPostProcessing,
-    };
-  }
 
   return preset;
 }

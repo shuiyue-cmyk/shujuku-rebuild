@@ -503,6 +503,8 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
                 : this.settings.customApiConfig.customApiFormat.startsWith('gemini_')
                   ? 'gemini'
                   : 'openai',
+              customApiFormat: this.settings.customApiConfig.customApiFormat,
+              sendChannel: this.settings.customApiConfig.sendChannel,
               endpoint: this.settings.customApiConfig.url,
               apiKey: this.settings.customApiConfig.apiKey,
               model: this.settings.customApiConfig.model,

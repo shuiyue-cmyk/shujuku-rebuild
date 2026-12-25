@@ -133,8 +133,8 @@ describe('ui-bridge constants', () => {
     expect(TT_MOBILE_SURFACE_ATTR).toBe('data-tt-mobile-surface');
     expect(DEFAULT_AUTO_UPDATE_FREQUENCY).toBe(1);
     expect(DEFAULT_AUTO_UPDATE_THRESHOLD).toBe(3);
-    expect(DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD).toBe(0);
-    expect(DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH).toBe(50);
+    expect(DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD).toBe(500);
+    expect(DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH).toBe(500);
     expect(DECISION_PROVIDER_LABELS.openrouter).toBe('OpenRouter');
     expect(DECISION_RECALL_PROVIDER_LABELS.aihubmix).toBe('AIHubMix');
     expect(SUPPORT_CUSTOM_API_FORMAT_OPTIONS.length).toBeGreaterThanOrEqual(5);
@@ -166,6 +166,19 @@ describe('UiLogBuffer', () => {
     buffer.info('i1', { apiKey: 'sk-1234567890abcdef1234' });
     buffer.warn('w1');
     buffer.error('e1', 'Bearer sk-9999999999abcdef9999');
+
+    // warnCaptureEnabled=false suppresses warn when debugEnabled=false
+    const warnGated = new UiLogBuffer({ capacity: 10 });
+    warnGated.setWarnCaptureEnabled(false);
+    warnGated.warn('suppressed-warn');
+    expect(warnGated.getCount()).toBe(0);
+    warnGated.setDebugEnabled(true);
+    warnGated.warn('debug-session-warn');
+    expect(warnGated.getCount()).toBe(1);
+    warnGated.setDebugEnabled(false);
+    warnGated.setWarnCaptureEnabled(true);
+    warnGated.warn('enabled-warn');
+    expect(warnGated.getCount()).toBe(2);
 
     // Ring capacity is 3 -> d1 evicted
     const entries = buffer.getEntries();
@@ -213,6 +226,8 @@ describe('UiSurfaceRegistry & host-surface helpers', () => {
 
     // DOM fallback
     expect(registry.showToast({ kind: 'info', text: 'fallback toast', durationMs: 0 }, document)).toBe(true);
+    const toastContainer = document.getElementById('acu-host-toast-container');
+    expect(toastContainer?.getAttribute(TT_MOBILE_SURFACE_ATTR)).toBe(TT_MOBILE_SURFACE.Backdrop);
     const toastEl = document.querySelector(`.acu-toast.${ACU_HOST_SURFACE_CLASS}`);
     expect(toastEl).not.toBeNull();
     expect(toastEl?.textContent).toContain('fallback toast');
@@ -438,8 +453,9 @@ describe('runtime-context & v3-facades', () => {
     }
   });
 
-  it('aligns readFeatureGateSettings and isolates decisionRecallWorldbookConfig cache per chat without read side-effects', async () => {
+  it('aligns readFeatureGateSettings and keys decisionRecallWorldbookConfig by character with legacy chatId fallback', async () => {
     let activeChatId = 'chat-A';
+    let activeAvatar = 'char-A.png';
     const store: Record<string, unknown> = {};
     const win: Record<string, unknown> = {
       SillyTavern: {
@@ -448,6 +464,8 @@ describe('runtime-context & v3-facades', () => {
           get chatId() {
             return activeChatId;
           },
+          characterId: 0,
+          characters: [{ avatar: activeAvatar, name: 'Test' }],
           extensionSettings: store,
           eventSource: { on: () => {}, removeListener: () => {}, emit: () => {} },
           eventTypes: {
@@ -492,17 +510,42 @@ describe('runtime-context & v3-facades', () => {
         enabledEntries: { BookA: [1, 2] },
       });
 
-      // Switch chat: must not leak chat-A's cached config
-      activeChatId = 'chat-B';
-      const cfgB = getCurrentDecisionRecallWorldbookConfig();
-      expect(cfgB).toEqual({ source: 'active', manualSelection: [], enabledEntries: {} });
-
-      // Switch back: chat-A's persisted config is preserved
-      activeChatId = 'chat-A';
+      // Same character across a different chat shares its character-scoped config
+      activeChatId = 'chat-A2';
       expect(getCurrentDecisionRecallWorldbookConfig()).toEqual({
         source: 'manual',
         manualSelection: ['BookA'],
         enabledEntries: { BookA: [1, 2] },
+      });
+
+      // Different character must not leak char-A's config
+      activeAvatar = 'char-B.png';
+      activeChatId = 'chat-B';
+      expect(getCurrentDecisionRecallWorldbookConfig()).toEqual({
+        source: 'active',
+        manualSelection: [],
+        enabledEntries: {},
+      });
+
+      // Legacy chatId entry serves as read-only fallback when character key is absent
+      await runtime.services.settings.withWrite(draft => {
+        draft.profiles['']!.sections['characterSettings'] = {
+          ...(draft.profiles['']!.sections['characterSettings'] as Record<string, unknown>),
+          'legacy-chat-C': {
+            decisionRecallWorldbookConfig: {
+              source: 'character',
+              manualSelection: ['LegacyBook'],
+              enabledEntries: { LegacyBook: [9] },
+            },
+          },
+        };
+      });
+      activeAvatar = 'char-C.png';
+      activeChatId = 'legacy-chat-C';
+      expect(getCurrentDecisionRecallWorldbookConfig()).toEqual({
+        source: 'character',
+        manualSelection: ['LegacyBook'],
+        enabledEntries: { LegacyBook: [9] },
       });
     } finally {
       unbindUiBridge();

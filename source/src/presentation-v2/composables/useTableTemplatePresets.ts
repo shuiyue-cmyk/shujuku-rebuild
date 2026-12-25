@@ -166,6 +166,38 @@ function readChatOverrideForCurrentChat(): { overridden: boolean; presetName: st
   return { overridden: true, presetName: normalizePresetName(map[chatId]) };
 }
 
+function computeDestructiveTemplateBlockers(
+  currentCatalog: TableCatalog | null,
+  targetCatalog: TableCatalog | null,
+): string[] {
+  if (!currentCatalog || !targetCatalog) return [];
+  const blockers: string[] = [];
+  for (const [sheetKey, entry] of Object.entries(currentCatalog)) {
+    if (!sheetKey.startsWith('sheet_') || !entry || typeof entry !== 'object') continue;
+    const currentSheet = entry as { name?: unknown; content?: unknown };
+    const tableName = String(currentSheet.name || sheetKey);
+    const targetEntry = targetCatalog[sheetKey];
+    if (!targetEntry || typeof targetEntry !== 'object') {
+      blockers.push(`将删除表「${tableName}」（${sheetKey}）`);
+      continue;
+    }
+    const targetSheet = targetEntry as { content?: unknown };
+    const currentHeaders = Array.isArray(currentSheet.content) && Array.isArray(currentSheet.content[0])
+      ? currentSheet.content[0].slice(1).map(c => String(c ?? '').trim()).filter(Boolean)
+      : [];
+    const targetHeaders = new Set(
+      Array.isArray(targetSheet.content) && Array.isArray(targetSheet.content[0])
+        ? targetSheet.content[0].slice(1).map(c => String(c ?? '').trim().toLowerCase()).filter(Boolean)
+        : [],
+    );
+    const droppedCols = currentHeaders.filter(h => !targetHeaders.has(h.toLowerCase()));
+    if (droppedCols.length > 0) {
+      blockers.push(`表「${tableName}」将删除列：${droppedCols.join('、')}`);
+    }
+  }
+  return blockers;
+}
+
 export function useTableTemplatePresets() {
   const templateOperationController = new AbortController();
   if (getCurrentScope()) onScopeDispose(() => templateOperationController.abort());
@@ -294,7 +326,24 @@ export function useTableTemplatePresets() {
       const settings = bridge.runtime.services.settings;
       const activeCode = settings.getActiveIsolationCode();
 
-      const result = await applyChatTemplateWithDestructiveConfirmation(async () => {
+      const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
+        if (!confirmed && !readChatOverrideForCurrentChat().overridden) {
+          const snapshot = settings.getSnapshot();
+          const rawJson = normalized
+            ? snapshot.templatePresets[normalized]?.templateJson ?? ''
+            : settings.getActiveTemplateJson();
+          const blockers = computeDestructiveTemplateBlockers(
+            bridge.runtime.services.table.getCatalog(),
+            parseTemplateCatalogJson(rawJson),
+          );
+          if (blockers.length > 0) {
+            return {
+              saved: false,
+              blockers,
+              destructiveConfirmation: `confirm:${normalized}:${blockers.length}`,
+            };
+          }
+        }
         const writeResult = await settings.withWrite(draft => {
           const profile = draft.profiles[activeCode];
           if (!profile) return;
@@ -350,7 +399,24 @@ export function useTableTemplatePresets() {
       const activeCode = settings.getActiveIsolationCode();
       const chatId = bridge.runtime.services.host.getChatId() ?? '';
 
-      const result = await applyChatTemplateWithDestructiveConfirmation(async () => {
+      const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
+        if (!confirmed) {
+          const snapshot = settings.getSnapshot();
+          const rawJson = normalized
+            ? snapshot.templatePresets[normalized]?.templateJson ?? ''
+            : settings.getActiveTemplateJson();
+          const blockers = computeDestructiveTemplateBlockers(
+            bridge.runtime.services.table.getCatalog(),
+            parseTemplateCatalogJson(rawJson),
+          );
+          if (blockers.length > 0) {
+            return {
+              saved: false,
+              blockers,
+              destructiveConfirmation: `confirm:${normalized}:${blockers.length}`,
+            };
+          }
+        }
         const writeResult = await settings.withWrite(draft => {
           const profile = draft.profiles[activeCode];
           if (!profile || !chatId) return;

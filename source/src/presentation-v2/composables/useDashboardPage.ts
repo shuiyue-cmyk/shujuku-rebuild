@@ -78,6 +78,7 @@ export interface FlightModeTransitionResult_ACU {
   reason?: string;
   error?: string;
   enabled?: boolean;
+  visibleChronicleRowCount?: number;
 }
 
 export interface DashboardFlightModeOptions {
@@ -103,7 +104,7 @@ export interface DashboardPageState {
   contentReplaceGateEnabled: ComputedRef<boolean>;
   refresh: () => Promise<void>;
   setFlightMode: (enabled: boolean, options?: DashboardFlightModeOptions) => Promise<DashboardFlightModeResult>;
-  setToggle: (key: string, value: boolean) => void;
+  setToggle: (key: string, value: boolean) => Promise<void>;
 }
 
 let flightModeTransitionInFlight = false;
@@ -580,7 +581,9 @@ export function useDashboardPage(): DashboardPageState {
     const bridge = getUiBridge();
     const profile = bridge?.runtime.services.settings.getActiveProfile();
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
-    const flightEnabled = readSectionBool('flightMode', 'enabled', false);
+    const flightEnabled = bridge
+      ? bridge.runtime.services.table.getFlightModeState().enabled === true
+      : readSectionBool('flightMode', 'enabled', false);
     const uiPrefsRaw = readSectionFromSettings<unknown>('uiPreferences', undefined);
     const uiPrefsObj = uiPrefsRaw && typeof uiPrefsRaw === 'object' && !Array.isArray(uiPrefsRaw)
       ? (uiPrefsRaw as Record<string, unknown>)
@@ -739,22 +742,38 @@ export function useDashboardPage(): DashboardPageState {
     }
     flightModeTransitionInFlight = true;
     try {
+      const tableService = bridge.runtime.services.table;
+      const transition = await tableService.transitionFlightMode(enabled === true);
+      if (!transition.ok) {
+        return {
+          ok: false,
+          reason: transition.reason || 'commit_failed',
+          ...(transition.visibleCount !== undefined
+            ? { visibleChronicleRowCount: transition.visibleCount }
+            : {}),
+          error:
+            transition.reason === 'too_many_visible_chronicle_rows'
+              ? `飞行模式未开启：当前有 ${transition.visibleCount ?? 0} 条可见纪要，最多允许 15 条。`
+              : transition.reason === 'chronicle_not_found'
+                ? '未找到纪要表，无法开启飞行模式。'
+                : transition.reason === 'catalog_unavailable'
+                  ? '当前聊天没有可用的表格数据。'
+                  : transition.reason || '飞行模式切换失败。',
+        };
+      }
       const settings = bridge.runtime.services.settings;
       const activeCode = settings.getActiveIsolationCode();
-      const result = await settings.withWrite(draft => {
+      await settings.withWrite(draft => {
         const profile = draft.profiles[activeCode];
         if (!profile) return;
         const current = profile.sections.flightMode;
         const obj = current && typeof current === 'object' && !Array.isArray(current)
           ? { ...(current as Record<string, unknown>) }
           : {};
-        obj.enabled = enabled === true;
+        obj.enabled = transition.state.enabled === true;
         profile.sections.flightMode = obj;
       });
-      if (!result.ok) {
-        return { ok: false, reason: 'commit_failed', error: result.error || '飞行模式切换失败。' };
-      }
-      return { ok: true, enabled: enabled === true };
+      return { ok: true, enabled: transition.state.enabled === true };
     } catch (error) {
       return {
         ok: false,
@@ -770,7 +789,7 @@ export function useDashboardPage(): DashboardPageState {
     }
   }
 
-  function setToggle(key: string, value: boolean): void {
+  async function setToggle(key: string, value: boolean): Promise<void> {
     const next = Boolean(value);
     if (key === 'developerOptionsEnabled') {
       setDeveloperOptionsEnabled(next);
@@ -783,59 +802,65 @@ export function useDashboardPage(): DashboardPageState {
     const settings = bridge.runtime.services.settings;
     const activeCode = settings.getActiveIsolationCode();
 
-    void settings.withWrite(draft => {
-      const profile = draft.profiles[activeCode];
-      if (!profile) return;
-      if (key === 'autoUpdateEnabled') {
-        profile.autoFill.enabled = next;
-      } else if (key === 'plotEnabled') {
-        draft.globalMeta.plotEnabledGlobal = next;
-        const current = profile.sections.plotSettings;
-        const obj = current && typeof current === 'object' && !Array.isArray(current)
-          ? { ...(current as Record<string, unknown>) }
-          : {};
-        obj.enabled = next;
-        profile.sections.plotSettings = obj;
-      } else if (key === 'summaryVectorIndexModeEnabled') {
-        draft.globalMeta.summaryVectorIndexModeGlobal = next;
-      } else if (key === 'decisionRecallEnabled') {
-        const current = profile.sections.decisionRecallSettings;
-        const obj = current && typeof current === 'object' && !Array.isArray(current)
-          ? { ...(current as Record<string, unknown>) }
-          : {};
-        obj.enabled = next;
-        profile.sections.decisionRecallSettings = obj;
-      } else if (key === 'continuationPageEnabled') {
-        const current = profile.sections.continuationSettings;
-        const obj = current && typeof current === 'object' && !Array.isArray(current)
-          ? { ...(current as Record<string, unknown>) }
-          : {};
-        obj.enabled = next;
-        profile.sections.continuationSettings = obj;
-        profile.sections.continuationPageEnabled = next;
-      } else if (key === 'contentReplaceEnabled') {
-        const current = profile.sections.contentOptimizationSettings;
-        const obj = current && typeof current === 'object' && !Array.isArray(current)
-          ? { ...(current as Record<string, unknown>) }
-          : {};
-        obj.enabled = next;
-        profile.sections.contentOptimizationSettings = obj;
-      } else if (key === 'toastMuteEnabled') {
-        const current = profile.sections.uiPreferences;
-        const obj = current && typeof current === 'object' && !Array.isArray(current)
-          ? { ...(current as Record<string, unknown>) }
-          : {};
-        obj.toastMuteEnabled = next;
-        profile.sections.uiPreferences = obj;
-        profile.sections.toastMuteEnabled = next;
-      }
-    }).catch(error => {
+    try {
+      await settings.withWrite(draft => {
+        const profile = draft.profiles[activeCode];
+        if (!profile) return;
+        if (key === 'autoUpdateEnabled') {
+          profile.autoFill.enabled = next;
+        } else if (key === 'plotEnabled') {
+          draft.globalMeta.plotEnabledGlobal = next;
+          const current = profile.sections.plotSettings;
+          const obj = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          obj.enabled = next;
+          profile.sections.plotSettings = obj;
+        } else if (key === 'summaryVectorIndexModeEnabled') {
+          draft.globalMeta.summaryVectorIndexModeGlobal = next;
+          const currentVec = draft.globalMeta.vectorMemoryConfigGlobal;
+          const vecObj = currentVec && typeof currentVec === 'object' && !Array.isArray(currentVec)
+            ? { ...(currentVec as Record<string, unknown>) }
+            : {};
+          vecObj['enabled'] = next;
+          draft.globalMeta.vectorMemoryConfigGlobal = vecObj;
+        } else if (key === 'decisionRecallEnabled') {
+          const current = profile.sections.decisionRecallSettings;
+          const obj = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          obj.enabled = next;
+          profile.sections.decisionRecallSettings = obj;
+        } else if (key === 'continuationPageEnabled') {
+          const current = profile.sections.continuationSettings;
+          const obj = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          obj.enabled = next;
+          profile.sections.continuationSettings = obj;
+          profile.sections.continuationPageEnabled = next;
+        } else if (key === 'contentReplaceEnabled') {
+          const current = profile.sections.contentOptimizationSettings;
+          const obj = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          obj.enabled = next;
+          profile.sections.contentOptimizationSettings = obj;
+        } else if (key === 'toastMuteEnabled') {
+          const current = profile.sections.uiPreferences;
+          const obj = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          obj.toastMuteEnabled = next;
+          profile.sections.uiPreferences = obj;
+          profile.sections.toastMuteEnabled = next;
+        }
+      });
+    } catch (error) {
       logger.warn('[UDB-V3] dashboard toggle persist failed', error);
-    }).finally(() => {
+    } finally {
       dataRefreshTick.value += 1;
-    });
-
-    dataRefreshTick.value += 1;
+    }
   }
 
   return {

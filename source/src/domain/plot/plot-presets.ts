@@ -1,14 +1,285 @@
 /**
  * domain/plot/plot-presets.ts — Built-in plot progression presets, legacy-compatible
- * task/preset normalization, and strict JSON import/export helpers.
+ * task/preset normalization, Unicode-safe ID generation, and strict JSON import/export.
  *
- * Zero global mutable state, zero side effects, zero legacy imports.
+ * Zero global mutable state, zero side effects, zero `any`, zero `replaceAll`.
  */
 
-import type { PlotPresetConfig, PlotTaskConfig } from '../m4-contracts';
+import type { PlotPresetConfig, PlotPromptSegment, PlotTaskConfig } from '../m4-contracts';
 import { parseTagList } from './plot-tag-utils';
 
 export const BUILTIN_TIME_RECALL_PRESET_ID = 'builtin_time_recall';
+export const DEFAULT_PLOT_MAX_RETRIES = 3;
+export const DEFAULT_PLOT_CONTEXT_TURNS = 3;
+export const DEFAULT_PLOT_RECALL_COUNT = 25;
+
+export const DEFAULT_TIME_RECALL_FINAL_SYSTEM_DIRECTIVE = [
+  '以下是用户的本轮输入：',
+  '<本轮用户输入>',
+  '$8',
+  '</本轮用户输入>',
+  '',
+  '以下输入的代码为既定事实记忆的对应索引编码，并已按时间距离分组。注意，请参考这些过去记忆保持剧情连续性，不在正文里直接引用编码，并自然融入对应的时间约束词：',
+  '',
+  '[时间约束词]',
+  'now=刚刚|刚才|眼下|此刻|这会儿',
+  'today=今天早些时候|今天稍早|白天的时候|今天',
+  'days=这两天|这几天|近几天|前些天',
+  'weeks=前阵子|这阵子|早些时候',
+  'months=半个月前|上个月|之前|不久前|前些日子',
+  'seasons=几个月前|小半年前|当时|那阵子|上次',
+  'years=一年前|去年|前几年|这几年|几年前|那几年|好多个月前',
+  'old=很久以前|过去|那阵子|早些时候|当时|上次',
+  'unknown=有一次|曾经|某次|上次',
+  '',
+].join('\n');
+
+const TIME_RECALL_TASK_RULES = `<task_rules>
+You select AM from「已发生的事件概览」, group by time, output <match> then <recall>.
+
+==========================================
+HARD CONSTRAINTS
+==========================================
+- AM source: ONLY「已发生的事件概览」. Never invent. Never use AM from USER_INPUT/PREVIOUS_PLOT/背景设定.
+- required_count = min({zhaohui}, total_AM_in_概览). If 概览 empty, required_count=0.
+- <match> count = <recall> count = required_count. Same AM set.
+- Selection by content only. NEVER by time distance, NEVER by AM code order.
+- Time is computed AFTER selection is finalized.
+- Placeholders (X/N/XXXX/XdXhYm/YYYY-MM-DD/HH:MM) MUST be replaced with real computed values. Any residual placeholder = invalid.
+
+==========================================
+STEP 1: LIST ALL AM (mandatory output)
+==========================================
+First output ALL AM codes from 概览, comma separated:
+
+<all_am>
+AM0001, AM0002, AM0003, ...
+</all_am>
+
+This forces you to see the full set before picking.
+If 概览 empty → <all_am></all_am>. Never list selected only.
+
+==========================================
+STEP 2: SELF CHECK (mandatory output)
+==========================================
+<self_check>
+total_am=N
+required_count=N
+selection_basis=content_only
+time_computed=after_selection
+</self_check>
+N must be actual numbers.
+
+==========================================
+STEP 3: SELECT (priority order)
+==========================================
+
+For each AM, judge link type by CONTENT, not by time:
+
+[REAL LINK] — AM concretely affects current plot:
+- 因果链: cause/result/risk/obstacle/next action
+- 人物关系: trust/betrayal/promise/grudge/tension
+- 共同经历: shared past changes current interaction
+- 物品线索: evidence/clue/identity/anomaly
+- 矛盾挑战: challenges current claim/stance
+- 情感主题: trauma/fear/desire/value conflict
+- 地点延续: same place AND place still affects action
+
+[WEAK LINK] — indirect but concrete:
+- same character with known attitude/conflict
+- same relationship pair with prior tension/debt
+- same object/clue/location/organization thread
+- same unresolved plot thread
+
+[FALLBACK] — only to fill required_count:
+- same character / same pair / same object / same thread / same area
+- 类型 must be 补位召回
+
+Pick order: REAL LINK > WEAK LINK > FALLBACK, until count = required_count.
+
+Same keyword/name/place ALONE is NOT REAL LINK. It is WEAK LINK at best.
+
+==========================================
+STEP 4: TIME (only for selected AM)
+==========================================
+
+current_time_full = USER_INPUT time | PREVIOUS_PLOT last time | max(end_time in 概览)
+cur_date  = first YYYY-MM-DD in current_time_full
+cur_clock = HH:MM after cur_date
+
+For each selected AM:
+  start_date  = first YYYY-MM-DD in 时间跨度
+  start_clock = first HH:MM after start_date
+  end_date    = second YYYY-MM-DD if any, else = start_date
+  end_clock   = last HH:MM in 时间跨度
+  if end_date == start_date AND end_clock < start_clock:
+    end_date += 1 day
+  diff_min  = (cur_date − end_date)*1440 + (cur_clock − end_clock)
+  same_date = (cur_date == end_date)
+  // diff_min MUST include the date-difference term.
+  // date difference ≠ 0  ⇒  same_date=false  ⇒  NEVER now/today.
+
+If missing date/clock OR diff_min<0:
+  diff_min=NA, group=unknown, display=记不清时间.
+
+Else pick group (one-step, USE MINUTES DIRECTLY):
+
+  diff_min          | same_date | group     | display
+  ------------------+-----------+-----------+----------
+  0-120             | true      | now       | Xm
+  121-1440          | true      | today     | XhYm
+  0-1440            | false     | days      | XdXhYm
+  1441-7200         | any       | days      | XdXhYm
+  7201-30240        | any       | weeks     | XdXhYm
+  30241-86400       | any       | months    | XdXhYm
+  86401-259200      | any       | seasons   | XdXhYm
+  259201-2628000    | any       | years     | XdXhYm
+  2628001+          | any       | old       | XdXhYm
+
+Critical: now/today REQUIRE same_date=true. Any cross-day event starts at days minimum.
+Critical boundaries: 120=now,121=today | 1440=today,1441=days | 7200=days,7201=weeks | 30240=weeks,30241=months | 86400=months,86401=seasons | 259200=seasons,259201=years | 2628000=years,2628001=old.
+
+display computation:
+  now    → 数字m + "m"                                e.g. 45m
+  today  → 数字h + "h" + 数字m + "m"; write m even if 0   e.g. 3h0m / 3h20m
+  days~old → full:
+    d = diff_min // 1440
+    h = (diff_min % 1440) // 60
+    m = diff_min % 60
+    full = 数字d + "d" + 数字h + "h" + 数字m + "m"      e.g. 5d3h20m
+  unknown → 记不清时间
+- All d/h/m must be actual computed Arabic numbers; write 0 if 0 (e.g. 5d0h0m / 3h0m).
+- Never omit, never copy template literals like XdXhYm / XhYm.
+
+==========================================
+STEP 5: OUTPUT <match>
+==========================================
+
+Format (one line per AM):
+<match>
+AMxxxx | 类型 | diff_min=XXXX | group | display | 理由
+</match>
+
+类型 must be one of: 因果链 / 人物关系 / 共同经历 / 物品线索 / 矛盾挑战 / 情感主题 / 地点延续 / 补位召回
+
+理由 must state: 当前剧情具体问题 + this AM's concrete effect (or weak basis, or fallback basis).
+Bad 理由: only says "相关/有关/呼应剧情", only repeats 概览, uses time distance, invents facts.
+
+Consistency: diff_min + same_date MUST fit group by the table above. If mismatch, fix group.
+group=unknown → diff_min=NA, display=记不清时间, skip consistency check.
+
+==========================================
+STEP 6: OUTPUT <recall>
+==========================================
+
+Copy from <match>. For each AM line, put "AMxxxx | display" under its group.
+Do NOT copy 类型, diff_min, 理由.
+Output ONLY groups that contain ≥1 AM. Skip empty groups entirely; never skip AM lines.
+
+VALID group names (pick group ONLY from this list, never invent new):
+now / today / days / weeks / months / seasons / years / old / unknown
+
+<recall>
+now =
+AMxxxx | Xm
+days =
+AMxxxx | XdXhYm
+</recall>
+
+==========================================
+FULL OUTPUT TEMPLATE (example, empty groups omitted)
+==========================================
+
+<all_am>
+AM0001, AM0002, ...
+</all_am>
+
+<self_check>
+total_am=N
+required_count=N
+selection_basis=content_only
+time_computed=after_selection
+</self_check>
+
+<match>
+AMxxxx | 类型 | diff_min=XXXX | group | display | 理由
+AMxxxx | 类型 | diff_min=XXXX | group | display | 理由
+</match>
+
+<recall>
+now =
+AMxxxx | Xm
+days =
+AMxxxx | XdXhYm
+</recall>
+</task_rules>`;
+
+export const DEFAULT_TIME_RECALL_CONTEXT_EXCLUDE_RULES: readonly { readonly start: string; readonly end: string }[] = [
+  { start: '<disclaimer', end: '</disclaimer>' },
+  { start: '<JSONPatch', end: '</JSONPatch>' },
+  { start: '<Analysis', end: '</Analysis>' },
+  { start: '<UpdateVariable', end: '</UpdateVariable>' },
+  { start: '<tucao', end: '</tucao>' },
+  { start: '<StatusPlaceHolderImpl', end: '</StatusPlaceHolderImpl>' },
+  { start: '<summary', end: '</summary>' },
+  { start: '<options', end: '</options>' },
+  { start: '<thinking', end: '</thinking>' },
+  { start: '<think', end: '</think>' },
+  { start: '<thought', end: '</thought>' },
+  { start: '<review', end: '</review>' },
+  { start: '<refine', end: '</refine>' },
+  { start: '<dm_check', end: '</dm_check>' },
+  { start: '<supplement', end: '</supplement>' },
+];
+
+export const DEFAULT_TIME_RECALL_PROMPT_GROUP: readonly PlotPromptSegment[] = [
+  {
+    role: 'system',
+    content: '[RESET ROLE AND TASK,START NEW TASK]\n\n<role>\n你是天之音，记忆与时间的神明。你负责从纪要索引中召回相关记忆，并按时间距离分组。\n</role>',
+  },
+  {
+    role: 'assistant',
+    content: '叮咚，天之音上线！我会先认真核对<已发生的事件概览>内的 AM 编码和纪要概览~',
+  },
+  {
+    role: 'user',
+    content: [
+      '以下为本局故事信息：',
+      '',
+      '<story_context>',
+      '<背景设定>',
+      '<User基础设定>',
+      '$U',
+      '</User基础设定>',
+      '$C',
+      '$1',
+      '</背景设定>',
+      '<已发生的事件概览>',
+      '$5',
+      '</已发生的事件概览>',
+      '<前文剧情>',
+      '$7',
+      '</前文剧情>',
+      '</story_context>',
+      '',
+      '<user_input>',
+      '$8',
+      '</user_input>',
+    ].join('\n'),
+  },
+  {
+    role: 'system',
+    content: '收到~天之音已认真阅读资料，正在寻找记忆之间的关联！',
+  },
+  {
+    role: 'user',
+    content: TIME_RECALL_TASK_RULES,
+  },
+  {
+    role: 'assistant',
+    content: '收到，天之音开始执行！',
+  },
+];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -56,27 +327,68 @@ function readNonNegativeInt(value: unknown, fallback: number): number {
   return Math.floor(num);
 }
 
-function sanitizeId(raw: string, fallback: string): string {
-  const cleaned = raw.trim().replace(/[^\w-]+/g, '_').replace(/^_+|_+$/g, '');
-  return cleaned || fallback;
+function readFiniteNumber(value: unknown): number | undefined {
+  if (value === null || value === undefined || (typeof value === 'string' && !value.trim())) {
+    return undefined;
+  }
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) ? num : undefined;
 }
 
-function extractPromptsFromLegacyGroup(promptGroup: unknown): {
+function shortStableHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * Sanitizes preset/task identifiers while preserving Unicode letters & digits
+ * (including CJK characters) so distinct Chinese preset names never collide.
+ */
+export function sanitizePlotId(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const cleaned = trimmed
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+  if (cleaned.length > 0) {
+    return cleaned;
+  }
+  return `${fallback}_${shortStableHash(trimmed)}`;
+}
+
+function normalizePromptGroup(rawGroup: unknown): PlotPromptSegment[] | undefined {
+  if (!Array.isArray(rawGroup) || rawGroup.length === 0) return undefined;
+  const segments: PlotPromptSegment[] = [];
+  for (const item of rawGroup) {
+    if (!isPlainObject(item)) continue;
+    const content = typeof item['content'] === 'string' ? item['content'] : '';
+    if (!content.trim()) continue;
+    const rawRole = typeof item['role'] === 'string' ? item['role'].trim().toLowerCase() : 'user';
+    const role: PlotPromptSegment['role'] =
+      rawRole === 'system' ? 'system' : rawRole === 'assistant' ? 'assistant' : 'user';
+    segments.push({ role, content });
+  }
+  return segments.length > 0 ? segments : undefined;
+}
+
+function extractPromptsFromLegacyGroup(promptGroup: readonly PlotPromptSegment[] | undefined): {
   systemPrompt?: string;
   userPrompt?: string;
 } {
-  if (!Array.isArray(promptGroup)) return {};
+  if (!promptGroup || promptGroup.length === 0) return {};
   const systemParts: string[] = [];
   const userParts: string[] = [];
 
-  for (const item of promptGroup) {
-    if (!isPlainObject(item)) continue;
-    const content = typeof item.content === 'string' ? item.content.trim() : '';
+  for (const seg of promptGroup) {
+    const content = seg.content.trim();
     if (!content) continue;
-    const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : 'user';
-    if (role === 'system') {
+    if (seg.role === 'system') {
       systemParts.push(content);
-    } else if (role === 'user') {
+    } else if (seg.role === 'user') {
       userParts.push(content);
     }
   }
@@ -87,75 +399,56 @@ function extractPromptsFromLegacyGroup(promptGroup: unknown): {
   };
 }
 
+function serializeRulesField(raw: unknown): string | undefined {
+  if (typeof raw === 'string') {
+    return raw.trim().length > 0 ? raw : undefined;
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    try {
+      return JSON.stringify(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Creates the clean built-in "时间召回" two-stage preset:
- * - Stage 1: Recall task extracting `<recall>` memory references.
- * - Stage 2: Plot progression task consuming `{{recall}}` and outputting `<plot>`.
+ * Creates the built-in "时间召回" preset ported from `d681465c:defaults-json.js`
+ * with full multi-segment `promptGroup` (including `assistant` prefill segments),
+ * `finalSystemDirective`, `contextTurns: 3`, `rateMain..rateCuckold: 1`, and `maxRetries: 3`.
  */
 export function createBuiltinTimeRecallPreset(): PlotPresetConfig {
+  const promptGroupCopy = DEFAULT_TIME_RECALL_PROMPT_GROUP.map(seg => ({ ...seg }));
   return {
     id: BUILTIN_TIME_RECALL_PRESET_ID,
     name: '时间召回',
     builtin: true,
-    description: '两阶段内置预设：第一阶段召回与当前输入相关的历史纪要并按时间距离分组，第二阶段结合召回结果进行剧情推进规划。',
-    rateLimitMs: 1000,
-    contextTurns: 6,
-    injectTemplate: '<time_recall>\n{{recall}}\n</time_recall>\n\n<plot_progression>\n{{plot}}\n</plot_progression>',
+    description: '内置预设（v4.9）：天之音从已发生的事件概览中按内容筛选相关 AM 编码并按时间距离分组输出 <recall>。',
+    rateLimitMs: 0,
+    contextTurns: DEFAULT_PLOT_CONTEXT_TURNS,
+    recallCount: DEFAULT_PLOT_RECALL_COUNT,
+    rateMain: 1,
+    ratePersonal: 1,
+    rateErotic: 1,
+    rateCuckold: 1,
+    finalSystemDirective: DEFAULT_TIME_RECALL_FINAL_SYSTEM_DIRECTIVE,
+    contextExcludeRules: JSON.stringify(DEFAULT_TIME_RECALL_CONTEXT_EXCLUDE_RULES),
     tasks: [
       {
-        id: 'time_recall',
-        name: '时间召回',
+        id: 'defaultPlotTask',
+        name: '默认任务',
         enabled: true,
         stage: 1,
         order: 0,
-        systemPrompt: '你是记忆与时间整理助手。请根据当前用户输入与世界背景，筛选与之高度相关的历史纪要并按时间跨度分组输出。',
-        prompt: [
-          '请参考以下上下文，召回与当前剧情最相关的过往事件：',
-          '',
-          '<worldbook>',
-          '{{worldbook}}',
-          '</worldbook>',
-          '',
-          '<recent_messages>',
-          '{{recentMessages}}',
-          '</recent_messages>',
-          '',
-          '<user_input>',
-          '{{userInput}}',
-          '</user_input>',
-          '',
-          '请将筛选出的记忆按时间距离（now / today / days / weeks / months / unknown）分组，并严格包裹在 <recall>...</recall> 标签内输出。',
-        ].join('\n'),
+        systemPrompt: '',
+        prompt: TIME_RECALL_TASK_RULES,
+        promptGroup: promptGroupCopy,
         extractTags: 'recall',
-        extractInjectTags: 'recall',
-        allowEmptyTags: true,
-      },
-      {
-        id: 'plot_progression',
-        name: '剧情推进',
-        enabled: true,
-        stage: 2,
-        order: 0,
-        systemPrompt: '你是剧情推进规划助手。请综合召回记忆、世界观设定与当前输入，生成连贯且富有张力的下一步剧情推进建议。',
-        prompt: [
-          '以下是第一阶段召回的相关历史记忆：',
-          '<recall>',
-          '{{recall}}',
-          '</recall>',
-          '',
-          '<worldbook>',
-          '{{worldbook}}',
-          '</worldbook>',
-          '',
-          '<user_input>',
-          '{{userInput}}',
-          '</user_input>',
-          '',
-          '请基于上述记忆与当前输入，规划下一步的剧情发展、角色反应与伏笔衔接，并将结果包裹在 <plot>...</plot> 标签内输出。',
-        ].join('\n'),
-        extractTags: 'plot',
-        extractInjectTags: 'plot',
+        extractInjectTags: '',
         allowEmptyTags: false,
+        minResponseLength: 0,
+        maxRetries: DEFAULT_PLOT_MAX_RETRIES,
       },
     ],
   };
@@ -178,21 +471,22 @@ export function normalizePlotTask(
 ): PlotTaskConfig | null {
   if (!isPlainObject(raw)) return null;
 
-  const rawId = readOptionalString(raw.id);
-  const rawName = readOptionalString(raw.name);
-  const rawPrompt = readOptionalString(raw.prompt) ?? readOptionalString(raw.content);
-  const rawSystemPrompt = readOptionalString(raw.systemPrompt);
-  const rawExtractTags = readTagString(raw.extractTags);
-  const legacyPrompts = extractPromptsFromLegacyGroup(raw.promptGroup);
+  const rawId = readOptionalString(raw['id']);
+  const rawName = readOptionalString(raw['name']);
+  const rawPrompt = readOptionalString(raw['prompt']) ?? readOptionalString(raw['content']);
+  const rawSystemPrompt = readOptionalString(raw['systemPrompt']);
+  const rawExtractTags = readTagString(raw['extractTags']);
+  const promptGroup = normalizePromptGroup(raw['promptGroup']);
+  const legacyPrompts = extractPromptsFromLegacyGroup(promptGroup);
 
   const hasMeaningfulField =
-    rawId !== undefined ||
-    rawName !== undefined ||
-    rawPrompt !== undefined ||
-    legacyPrompts.userPrompt !== undefined ||
-    rawSystemPrompt !== undefined ||
-    legacyPrompts.systemPrompt !== undefined ||
-    (rawExtractTags !== undefined && rawExtractTags.length > 0);
+    rawId !== undefined
+    || rawName !== undefined
+    || rawPrompt !== undefined
+    || legacyPrompts.userPrompt !== undefined
+    || rawSystemPrompt !== undefined
+    || legacyPrompts.systemPrompt !== undefined
+    || (rawExtractTags !== undefined && rawExtractTags.length > 0);
 
   if (!hasMeaningfulField) {
     return null;
@@ -200,28 +494,32 @@ export function normalizePlotTask(
 
   const defaultId = `plot_task_${fallbackIndex + 1}`;
   const id = rawId
-    ? sanitizeId(rawId, defaultId)
+    ? sanitizePlotId(rawId, defaultId)
     : rawName
-      ? sanitizeId(rawName, defaultId)
+      ? sanitizePlotId(rawName, defaultId)
       : defaultId;
   const name = rawName ?? id;
-  const enabled = raw.enabled === undefined ? true : readBoolean(raw.enabled, true);
-  const stage = readPositiveInt(raw.stage ?? raw.phase, 1);
-  const order = readNonNegativeInt(raw.order, fallbackIndex);
+  const enabled = raw['enabled'] === undefined ? true : readBoolean(raw['enabled'], true);
+  const stage = readPositiveInt(raw['stage'] ?? raw['phase'], 1);
+  const order = readNonNegativeInt(raw['order'], fallbackIndex);
   const prompt = rawPrompt ?? legacyPrompts.userPrompt ?? '';
   const systemPrompt = rawSystemPrompt ?? legacyPrompts.systemPrompt;
   const extractTags = rawExtractTags ?? '';
-  const extractInjectTags = readTagString(raw.extractInjectTags);
-  const allowEmptyTags = raw.allowEmptyTags === undefined
+  const extractInjectTags = readTagString(raw['extractInjectTags']);
+  const allowEmptyTags = raw['allowEmptyTags'] === undefined
     ? undefined
-    : readBoolean(raw.allowEmptyTags, false);
-  const presetId = readOptionalString(raw.presetId) ?? readOptionalString(raw.apiPresetId);
-  const rawMinLen = raw.minResponseLength ?? raw.minLength;
+    : readBoolean(raw['allowEmptyTags'], false);
+  const presetId = readOptionalString(raw['presetId']) ?? readOptionalString(raw['apiPresetId']);
+  const rawMinLen = raw['minResponseLength'] ?? raw['minLength'];
   const minResponseLength = rawMinLen === undefined
     ? undefined
     : readNonNegativeInt(rawMinLen, 0);
+  const maxRetries = raw['maxRetries'] === undefined
+    ? DEFAULT_PLOT_MAX_RETRIES
+    : readNonNegativeInt(raw['maxRetries'], DEFAULT_PLOT_MAX_RETRIES);
+  const agentControl = isPlainObject(raw['agentControl']) ? { ...raw['agentControl'] } : undefined;
 
-  const normalized: PlotTaskConfig = {
+  return {
     id,
     name,
     enabled,
@@ -229,19 +527,21 @@ export function normalizePlotTask(
     order,
     prompt,
     ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+    ...(promptGroup !== undefined ? { promptGroup } : {}),
     extractTags,
     ...(extractInjectTags !== undefined && extractInjectTags.length > 0 ? { extractInjectTags } : {}),
     ...(allowEmptyTags !== undefined ? { allowEmptyTags } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
     ...(minResponseLength !== undefined ? { minResponseLength } : {}),
+    maxRetries,
+    ...(agentControl !== undefined ? { agentControl } : {}),
   };
-
-  return normalized;
 }
 
 /**
- * Normalizes an unknown raw preset object (including legacy `plotTasks`) into
- * a canonical `PlotPresetConfig`, or returns `null` if invalid.
+ * Normalizes an unknown raw preset object (including legacy `plotTasks` / `promptGroup` /
+ * `finalSystemDirective` / `rateMain..rateCuckold` / `contextExtractRules` / `replaceRules`)
+ * into a canonical `PlotPresetConfig`, or returns `null` if invalid.
  */
 export function normalizePlotPreset(
   raw: unknown,
@@ -249,15 +549,16 @@ export function normalizePlotPreset(
 ): PlotPresetConfig | null {
   if (!isPlainObject(raw)) return null;
 
-  const rawId = readOptionalString(raw.id) ?? readOptionalString(fallbackId);
-  const rawName = readOptionalString(raw.name);
-  const rawTasksCandidate = Array.isArray(raw.tasks)
-    ? raw.tasks
-    : Array.isArray(raw.plotTasks)
-      ? raw.plotTasks
+  const rawId = readOptionalString(raw['id']) ?? readOptionalString(fallbackId);
+  const rawName = readOptionalString(raw['name']);
+  const rawTasksCandidate = Array.isArray(raw['tasks'])
+    ? raw['tasks']
+    : Array.isArray(raw['plotTasks'])
+      ? raw['plotTasks']
       : undefined;
+  const topPromptGroup = normalizePromptGroup(raw['promptGroup']);
 
-  if (!rawId && !rawName && !rawTasksCandidate) {
+  if (!rawId && !rawName && !rawTasksCandidate && !topPromptGroup) {
     return null;
   }
 
@@ -269,21 +570,47 @@ export function normalizePlotPreset(
         tasks.push(normalized);
       }
     }
+  } else if (topPromptGroup) {
+    const fallbackTask = normalizePlotTask({
+      id: 'defaultPlotTask',
+      name: rawName ?? '默认任务',
+      enabled: true,
+      stage: 1,
+      order: 0,
+      promptGroup: topPromptGroup,
+      extractTags: raw['extractTags'],
+      extractInjectTags: raw['extractInjectTags'],
+      minLength: raw['minLength'],
+      maxRetries: isPlainObject(raw['loopSettings']) ? raw['loopSettings']['maxRetries'] : raw['maxRetries'],
+    }, 0);
+    if (fallbackTask) tasks.push(fallbackTask);
   }
 
-  const id = sanitizeId(rawId ?? rawName ?? 'plot_preset', 'plot_preset');
+  const id = sanitizePlotId(rawId ?? rawName ?? 'plot_preset', 'plot_preset');
   const name = rawName ?? id;
-  const builtin = raw.builtin === true ? true : undefined;
-  const description = readOptionalString(raw.description);
-  const rateLimitMs = raw.rateLimitMs === undefined
+  const builtin = raw['builtin'] === true ? true : undefined;
+  const description = readOptionalString(raw['description']);
+  const rateLimitMs = raw['rateLimitMs'] === undefined
     ? undefined
-    : readNonNegativeInt(raw.rateLimitMs, 0);
-  const contextTurns = raw.contextTurns === undefined
+    : readNonNegativeInt(raw['rateLimitMs'], 0);
+  const rawContextTurns = raw['contextTurns'] ?? raw['contextTurnCount'];
+  const contextTurns = rawContextTurns === undefined
     ? undefined
-    : readNonNegativeInt(raw.contextTurns, 0);
-  const injectTemplate = typeof raw.injectTemplate === 'string' && raw.injectTemplate.trim().length > 0
-    ? raw.injectTemplate
+    : readNonNegativeInt(rawContextTurns, DEFAULT_PLOT_CONTEXT_TURNS);
+  const injectTemplate = typeof raw['injectTemplate'] === 'string' && raw['injectTemplate'].trim().length > 0
+    ? raw['injectTemplate']
     : undefined;
+  const finalSystemDirective = typeof raw['finalSystemDirective'] === 'string' && raw['finalSystemDirective'].trim().length > 0
+    ? raw['finalSystemDirective']
+    : undefined;
+  const rateMain = readFiniteNumber(raw['rateMain']);
+  const ratePersonal = readFiniteNumber(raw['ratePersonal']);
+  const rateErotic = readFiniteNumber(raw['rateErotic']);
+  const rateCuckold = readFiniteNumber(raw['rateCuckold']);
+  const recallCount = raw['recallCount'] === undefined ? undefined : readPositiveInt(raw['recallCount'], DEFAULT_PLOT_RECALL_COUNT);
+  const contextExtractRules = serializeRulesField(raw['contextExtractRules']);
+  const contextExcludeRules = serializeRulesField(raw['contextExcludeRules']);
+  const replaceRules = Array.isArray(raw['replaceRules']) ? raw['replaceRules'].slice() : undefined;
 
   return {
     id,
@@ -294,6 +621,15 @@ export function normalizePlotPreset(
     ...(rateLimitMs !== undefined ? { rateLimitMs } : {}),
     ...(contextTurns !== undefined ? { contextTurns } : {}),
     ...(injectTemplate !== undefined ? { injectTemplate } : {}),
+    ...(finalSystemDirective !== undefined ? { finalSystemDirective } : {}),
+    ...(rateMain !== undefined ? { rateMain } : {}),
+    ...(ratePersonal !== undefined ? { ratePersonal } : {}),
+    ...(rateErotic !== undefined ? { rateErotic } : {}),
+    ...(rateCuckold !== undefined ? { rateCuckold } : {}),
+    ...(recallCount !== undefined ? { recallCount } : {}),
+    ...(contextExtractRules !== undefined ? { contextExtractRules } : {}),
+    ...(contextExcludeRules !== undefined ? { contextExcludeRules } : {}),
+    ...(replaceRules !== undefined ? { replaceRules } : {}),
   };
 }
 
@@ -321,10 +657,10 @@ export function importPlotPresetJson(
     return { ok: false, error: 'Preset JSON root must be an object' };
   }
 
-  const rawTasks = Array.isArray(parsed.tasks)
-    ? parsed.tasks
-    : Array.isArray(parsed.plotTasks)
-      ? parsed.plotTasks
+  const rawTasks = Array.isArray(parsed['tasks'])
+    ? parsed['tasks']
+    : Array.isArray(parsed['plotTasks'])
+      ? parsed['plotTasks']
       : null;
 
   if (!rawTasks) {

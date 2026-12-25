@@ -41,6 +41,55 @@ const CONCEPT_SYNONYM_GROUPS: readonly (readonly string[])[] = [
 
 const PARTICLE_EDGE_PATTERN = /^[的了着过吗呢吧啊]|[的了着过吗呢吧啊]$/;
 const INVALID_INDEX_CODE_PATTERN = /[<>\r\n]/;
+const NOISE_TAG_NAMES = [
+  'disclaimer',
+  'JSONPatch',
+  'Analysis',
+  'UpdateVariable',
+  'tucao',
+  'StatusPlaceHolderImpl',
+  'summary',
+  'options',
+  'thinking',
+  'think',
+  'thought',
+  'review',
+  'refine',
+  'dm_check',
+  'supplement',
+] as const;
+
+const NOISE_BLOCK_PATTERNS: readonly RegExp[] = NOISE_TAG_NAMES.map(
+  tag => new RegExp(`<${tag}(?:\\s[^>]*)?>[\\s\\S]*?</${tag}\\s*>`, 'gi'),
+);
+
+const HTML_TAG_PATTERN = /<\/?[a-zA-Z][\w:.-]*(?:\s[^<>]*|\/)?>/g;
+const LOCAL_RECALL_YIELD_INTERVAL_MS = 10;
+
+/**
+ * Strips reasoning/thinking blocks, status bars, MVU update blocks, and residual
+ * HTML tags from a recent AI floor before tokenizing for local recall.
+ */
+export function cleanFloorTextForRecall(text: string): string {
+  if (!text || typeof text !== 'string') return '';
+  let cleaned = text;
+  for (const pattern of NOISE_BLOCK_PATTERNS) {
+    cleaned = cleaned.replace(pattern, ' ');
+  }
+  cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, ' ');
+  cleaned = cleaned.replace(HTML_TAG_PATTERN, ' ');
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
+function yieldToHost(): Promise<void> {
+  return new Promise<void>(resolve => {
+    if (typeof setTimeout === 'function') {
+      setTimeout(resolve, 0);
+    } else {
+      resolve();
+    }
+  });
+}
 const TOKEN_SEGMENT_PATTERN = /[a-z0-9_]+|[\u3400-\u9fff]+|[\u3040-\u30ff\uac00-\ud7af]+/g;
 const LATIN_START_PATTERN = /^[a-z0-9_]/;
 const CODE_MENTION_PATTERN = /[a-z0-9_-]+/g;
@@ -353,7 +402,7 @@ function buildQuery(
   };
 
   const normalizedQuery = normalizeText(userInput).slice(-4096);
-  const floors = recentMessages.map(msg => normalizeText(msg).slice(-1200));
+  const floors = recentMessages.map(msg => normalizeText(cleanFloorTextForRecall(msg)).slice(-1200));
 
   visitTokens(normalizedQuery, word => {
     addTerm(word, 1.0, word, false, false);
@@ -699,6 +748,222 @@ export function runLocalChronicleRecall(
   for (const hit of scoredHits) {
     if (nonPinnedCount >= maxRecallCount) break;
     throwIfAborted(options.signal);
+
+    const sig = buildRowSignature(hit.row);
+    if (hit.score < 100 && acceptedSignatures.some(other => areSignaturesSimilar(sig, other))) {
+      continue;
+    }
+
+    acceptedSignatures.push(sig);
+    selectedHits.push(hit);
+    nonPinnedCount += 1;
+  }
+
+  selectedHits.sort((a, b) => a.row.rowIndex - b.row.rowIndex);
+  return { hits: selectedHits };
+}
+
+/**
+ * Asynchronous local chronicle recall that cleans recent AI floors and yields
+ * cooperatively to the host event loop every ~10ms while checking `AbortSignal`.
+ */
+export async function runLocalChronicleRecallAsync(
+  options: LocalChronicleRecallOptions,
+): Promise<LocalChronicleRecallResult> {
+  throwIfAborted(options.signal);
+
+  const parsed = readChronicleRowsFromCatalog(options.catalog);
+  if (parsed.error) {
+    return { hits: [], error: parsed.error };
+  }
+
+  const ordered = deduplicateAndOrderRows(parsed.rows);
+  if (ordered.length === 0) {
+    return { hits: [] };
+  }
+
+  const fixedCount = Math.max(0, Math.floor(options.fixedCount ?? DEFAULT_LOCAL_FIXED_COUNT));
+  const maxRecallCount = Math.max(0, Math.floor(options.maxRecallCount ?? DEFAULT_MAX_RECALL_COUNT));
+
+  const splitIndex = Math.max(0, ordered.length - fixedCount);
+  const fixedRows = ordered.slice(splitIndex);
+  const poolRows = ordered.slice(0, splitIndex);
+
+  const fixedHits: RecallHit[] = fixedRows.map(row => ({
+    row,
+    score: 0,
+    pinned: true,
+    reasons: ['最新固定'],
+  }));
+
+  if (poolRows.length === 0 || maxRecallCount === 0) {
+    return { hits: fixedHits };
+  }
+
+  let lastYieldAt = Date.now();
+  const maybeYield = async (): Promise<void> => {
+    throwIfAborted(options.signal);
+    if (Date.now() - lastYieldAt >= LOCAL_RECALL_YIELD_INTERVAL_MS) {
+      await yieldToHost();
+      throwIfAborted(options.signal);
+      lastYieldAt = Date.now();
+    }
+  };
+
+  const entityGroups = extractEntityAliasGroups(options.catalog, parsed.sheetKey);
+  const recentMessages = options.recentMessages ?? [];
+  const { terms, entities, normalizedQuery } = buildQuery(
+    options.userInput,
+    recentMessages,
+    entityGroups,
+  );
+  await maybeYield();
+
+  const mentionedCodes = new Set(normalizedQuery.match(CODE_MENTION_PATTERN) ?? []);
+  for (const [name, term] of entities) {
+    terms.set(`@${name}`, term);
+  }
+
+  interface CandidateDoc {
+    readonly row: ChronicleRecallRow;
+    readonly termHits: Map<string, number>;
+    readonly size: number;
+    readonly exactCode: boolean;
+  }
+
+  const docFrequency = new Map<string, number>();
+  const docs: CandidateDoc[] = [];
+  let totalSize = 0;
+
+  for (const row of poolRows) {
+    await maybeYield();
+
+    const termHits = new Map<string, number>();
+    let size = 0;
+    const fields = buildRowFields(row);
+
+    for (const [fieldText, fieldWeight] of fields) {
+      size += fieldText.length;
+      if (!fieldText) continue;
+
+      visitTokens(fieldText, word => {
+        if (terms.has(word)) {
+          termHits.set(word, (termHits.get(word) ?? 0) + fieldWeight);
+        }
+      });
+
+      for (const group of CONCEPT_SYNONYM_GROUPS) {
+        for (const synonym of group) {
+          if (terms.has(synonym) && synonym.length >= 2 && fieldText.includes(synonym)) {
+            const existing = termHits.get(synonym) ?? 0;
+            if (existing === 0) {
+              termHits.set(synonym, fieldWeight);
+            }
+          }
+        }
+      }
+    }
+
+    for (const [name] of entities) {
+      let bestFieldWeight = 0;
+      for (const [fieldText, fieldWeight] of fields) {
+        if (fieldText && fieldText.includes(name) && fieldWeight > bestFieldWeight) {
+          bestFieldWeight = fieldWeight;
+        }
+      }
+      if (bestFieldWeight > 0) {
+        termHits.set(`@${name}`, bestFieldWeight);
+      }
+    }
+
+    for (const key of termHits.keys()) {
+      docFrequency.set(key, (docFrequency.get(key) ?? 0) + 1);
+    }
+
+    totalSize += size;
+    const exactCode = mentionedCodes.has(normalizeText(row.indexCode));
+    if (termHits.size > 0 || exactCode) {
+      docs.push({ row, termHits, size, exactCode });
+    }
+  }
+
+  const avgSize = Math.max(1, totalSize / Math.max(1, poolRows.length));
+  const idfMap = new Map<string, number>();
+  for (const [key, freq] of docFrequency.entries()) {
+    idfMap.set(key, Math.log(1 + (poolRows.length + 1) / (freq + 0.5)));
+  }
+
+  const latestPoolRow = poolRows[poolRows.length - 1];
+  const latestPoolIndex = latestPoolRow ? latestPoolRow.rowIndex : 0;
+
+  const scoredHits: RecallHit[] = [];
+  for (const doc of docs) {
+    await maybeYield();
+
+    const evidence: Array<readonly [string, number]> = [];
+    let queryScore = 0;
+    let contextScore = 0;
+
+    for (const [key, weightedCount] of doc.termHits.entries()) {
+      const term = terms.get(key);
+      const idf = idfMap.get(key);
+      if (!term || idf === undefined) continue;
+
+      const contribution =
+        (term.weight * idf * (2.5 * weightedCount))
+        / (weightedCount + 1.5 * (0.4 + (0.6 * doc.size) / avgSize));
+
+      evidence.push([term.reason, contribution]);
+      if (term.context) {
+        contextScore += contribution;
+      } else {
+        queryScore += contribution;
+      }
+    }
+
+    if (!doc.exactCode && queryScore === 0 && doc.termHits.size < 2 && contextScore < 0.8) {
+      continue;
+    }
+
+    let finalScore = queryScore + (2 * contextScore) / (2 + contextScore);
+
+    const reasons: string[] = [];
+    evidence.sort((a, b) => b[1] - a[1]);
+    for (const [reason] of evidence) {
+      if (reasons.some(item => item.includes(reason) || reason.includes(item))) {
+        continue;
+      }
+      reasons.push(reason);
+      if (reasons.length >= 3) break;
+    }
+
+    if (doc.exactCode) {
+      reasons.unshift('编码命中');
+    }
+
+    const age = Math.max(0, latestPoolIndex - doc.row.rowIndex);
+    finalScore *= 1 + 0.08 / (1 + age / 25);
+    const boundedScore = doc.exactCode
+      ? 100 + Math.min(99, finalScore)
+      : Math.min(99, finalScore);
+
+    scoredHits.push({
+      row: doc.row,
+      score: boundedScore,
+      pinned: false,
+      reasons,
+    });
+  }
+
+  scoredHits.sort((a, b) => b.score - a.score || b.row.rowIndex - a.row.rowIndex);
+
+  const selectedHits: RecallHit[] = [...fixedHits];
+  const acceptedSignatures: Set<string>[] = fixedRows.map(buildRowSignature);
+
+  let nonPinnedCount = 0;
+  for (const hit of scoredHits) {
+    if (nonPinnedCount >= maxRecallCount) break;
+    await maybeYield();
 
     const sig = buildRowSignature(hit.row);
     if (hit.score < 100 && acceptedSignatures.some(other => areSignaturesSimilar(sig, other))) {

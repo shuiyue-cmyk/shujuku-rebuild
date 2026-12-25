@@ -7,7 +7,30 @@
 
 import type { IHostGateway, WorldbookEntryRecord } from '../../core/contracts';
 import type { CollectedWorldbookEntry, WorldbookReadConfig } from '../m4-contracts';
-import { buildWorldbookEntryDisplayLabel, isDatabaseGeneratedEntry } from './comment-meta';
+import {
+  buildWorldbookEntryDisplayLabel,
+  isDatabaseGeneratedEntry,
+  stripIsolationPrefix,
+} from './comment-meta';
+
+const OUTLINE_ENTRY_COMMENT = 'TavernDB-ACU-OutlineTable';
+const SUMMARY_INDEX_ENTRY_COMMENT = 'TavernDB-ACU-CustomExport-纪要索引';
+
+function isOutlineOrSummaryIndexEntry(entry: WorldbookEntryRecord): boolean {
+  const comment = typeof entry.comment === 'string' ? entry.comment.trim() : '';
+  if (!comment) return false;
+  const { baseComment } = stripIsolationPrefix(comment);
+  return (
+    comment === OUTLINE_ENTRY_COMMENT ||
+    baseComment === OUTLINE_ENTRY_COMMENT ||
+    comment.startsWith(OUTLINE_ENTRY_COMMENT) ||
+    baseComment.startsWith(OUTLINE_ENTRY_COMMENT) ||
+    comment === SUMMARY_INDEX_ENTRY_COMMENT ||
+    baseComment === SUMMARY_INDEX_ENTRY_COMMENT ||
+    comment.startsWith(SUMMARY_INDEX_ENTRY_COMMENT) ||
+    baseComment.startsWith(SUMMARY_INDEX_ENTRY_COMMENT)
+  );
+}
 
 function pushUnique(target: string[], seen: Set<string>, rawName: string | null | undefined): void {
   if (typeof rawName !== 'string') return;
@@ -116,9 +139,16 @@ export async function collectWorldbookEntries(
     if (budgetExceeded) break;
     const bookEntries = await host.getWorldbookEntries(bookName);
 
+    const enabledList = config.enabledEntriesByBook?.[bookName];
+    const allowedUidSet = Array.isArray(enabledList)
+      ? new Set(enabledList.map(id => String(id)))
+      : null;
+
     for (const entry of bookEntries) {
       if (!entry.enabled) continue;
+      if (allowedUidSet && !allowedUidSet.has(String(entry.uid))) continue;
       if (config.excludeDatabaseGenerated && isDatabaseGeneratedEntry(entry)) continue;
+      if (config.excludeOutlineAndSummaryIndex && isOutlineOrSummaryIndexEntry(entry)) continue;
 
       let matchedBy: 'constant' | 'keyword' | null = null;
       if (entry.constant) {

@@ -162,9 +162,21 @@ describe('Support settings & diagnostics redaction', () => {
     expect(normalized.apiSource).toBe('custom');
     expect(normalized.apiPresetName).toBe('fast-preset');
     expect(normalized.customApiConfig.customApiFormat).toBe('openai_compat');
+    expect(normalized.customApiConfig.sendChannel).toBe('tavern');
     expect(normalized.customApiConfig.maxTokens).toBe(65536);
     expect(normalized.customApiConfig.temperature).toBe(2);
     expect(normalized.includeDiagnostics).toBe(true);
+
+    const directNormalized = normalizeSupportAssistantSettings({
+      apiSource: 'custom',
+      customApiConfig: {
+        url: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-5',
+        customApiFormat: 'claude_messages',
+        sendChannel: 'direct',
+      },
+    });
+    expect(directNormalized.customApiConfig.sendChannel).toBe('direct');
   });
 
   it('recursively strips apiKey, authorization, token, cookie, and secret fields while keeping harmless metrics', () => {
@@ -308,6 +320,54 @@ describe('SupportAssistantService', () => {
     const resolved = service.getSettings();
     expect(resolved.includeDiagnostics).toBe(true);
     expect(resolved.apiPresetName).toBe('ui-primary');
+    service.dispose();
+  });
+
+  it('passes presetId when apiSource is preset', async () => {
+    const ai = createSequenceAiGateway(['Answer from preset.']);
+    const settings = createFakeSettingsDomain({
+      apiSource: 'preset',
+      apiPresetName: 'my-support-preset',
+    });
+    const service = new SupportAssistantService({ aiGateway: ai.gateway, settings });
+
+    const res = await service.ask({ question: 'How do locks work?' });
+    expect(res.ok).toBe(true);
+    expect(ai.requests[0]?.presetId).toBe('my-support-preset');
+    expect(ai.requests[0]?.presetOverride).toBeUndefined();
+    service.dispose();
+  });
+
+  it('passes full presetOverride derived from customApiConfig when apiSource is custom', async () => {
+    const ai = createSequenceAiGateway(['Answer from custom endpoint.']);
+    const settings = createFakeSettingsDomain({
+      apiSource: 'custom',
+      apiPresetName: 'ignored-preset-name',
+      customApiConfig: {
+        url: 'https://api.anthropic.com',
+        apiKey: 'sk-custom-support',
+        model: 'claude-sonnet-4-5',
+        customApiFormat: 'claude_messages',
+        sendChannel: 'direct',
+        maxTokens: 2048,
+        temperature: 0.4,
+      },
+    });
+    const service = new SupportAssistantService({ aiGateway: ai.gateway, settings });
+
+    const res = await service.ask({ question: 'Check custom API routing.' });
+    expect(res.ok).toBe(true);
+    expect(ai.requests[0]?.presetId).toBeUndefined();
+    expect(ai.requests[0]?.presetOverride).toMatchObject({
+      endpoint: 'https://api.anthropic.com',
+      apiKey: 'sk-custom-support',
+      model: 'claude-sonnet-4-5',
+      protocol: 'anthropic',
+      customApiFormat: 'claude_messages',
+      sendChannel: 'direct',
+      maxTokens: 2048,
+      temperature: 0.4,
+    });
     service.dispose();
   });
 });

@@ -24,6 +24,7 @@ export const DEFAULT_UI_LOG_BUFFER_CAPACITY = 500;
 export interface UiLogBufferOptions {
   readonly capacity?: number;
   readonly debugEnabled?: boolean;
+  readonly warnCaptureEnabled?: boolean;
   readonly clock?: Clock;
 }
 
@@ -124,7 +125,8 @@ function formatDetail(args: readonly unknown[]): string | undefined {
 /**
  * Bounded ring buffer implementing `Logger`.
  * - `debug` entries are only captured when `debugEnabled` is `true`.
- * - `info`, `warn`, and `error` entries are always captured.
+ * - `warn` entries are captured when `warnCaptureEnabled` is `true` or `debugEnabled` is `true`.
+ * - `info` and `error` entries are always captured.
  */
 export class UiLogBuffer implements Logger {
   private readonly capacity: number;
@@ -134,6 +136,7 @@ export class UiLogBuffer implements Logger {
   private count = 0;
   private nextId = 1;
   private debugEnabled: boolean;
+  private warnCaptureEnabled: boolean;
   private readonly subscribers = new Set<UiLogSubscriber>();
   private readonly clearSubscribers = new Set<() => void>();
 
@@ -142,6 +145,7 @@ export class UiLogBuffer implements Logger {
     this.capacity = Number.isFinite(rawCap) && rawCap > 0 ? rawCap : DEFAULT_UI_LOG_BUFFER_CAPACITY;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.debugEnabled = options.debugEnabled === true;
+    this.warnCaptureEnabled = options.warnCaptureEnabled !== false;
     this.entries = new Array<UiLogEntry | undefined>(this.capacity);
   }
 
@@ -151,6 +155,14 @@ export class UiLogBuffer implements Logger {
 
   setDebugEnabled(enabled: boolean): void {
     this.debugEnabled = enabled === true;
+  }
+
+  isWarnCaptureEnabled(): boolean {
+    return this.warnCaptureEnabled;
+  }
+
+  setWarnCaptureEnabled(enabled: boolean): void {
+    this.warnCaptureEnabled = enabled === true;
   }
 
   debug(message: string, ...args: unknown[]): void {
@@ -163,6 +175,7 @@ export class UiLogBuffer implements Logger {
   }
 
   warn(message: string, ...args: unknown[]): void {
+    if (!this.warnCaptureEnabled && !this.debugEnabled) return;
     this.record('warn', message, args);
   }
 

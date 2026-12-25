@@ -25,7 +25,7 @@ describe('worldbook/comment-meta', () => {
     expect(AGENT_TAKEOVER_META_END).toBe('ACU_AGENT_WORLDBOOK_TAKEOVER_META_END');
     expect(ACU_SKILL_META_START).toBe('ACU_SKILL_META_START');
     expect(ACU_SKILL_META_END).toBe('ACU_SKILL_META_END');
-    expect(DB_GENERATED_ENTRY_PREFIXES).toEqual(['TavernDB-ACU-', '外部导入-']);
+    expect(DB_GENERATED_ENTRY_PREFIXES).toEqual(['TavernDB-ACU-']);
   });
 
   it('creates fresh RegExp instances without shared lastIndex state', () => {
@@ -169,20 +169,68 @@ describe('worldbook/comment-meta', () => {
     expect(buildWorldbookEntryDisplayLabel({ comment: onlyMeta, uid: 7 })).toBe('条目 7');
   });
 
-  it('detects DB-generated entries across legacy, udb-table, and isolation keys', () => {
+  it('detects DB-generated entries across TavernDB-ACU, udb-table, and isolation keys while excluding 外部导入- and Agent meta', () => {
     expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-角色表', keys: [] })).toBe(true);
-    expect(isDatabaseGeneratedEntry({ comment: '外部导入-事件', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: '外部导入-事件', keys: [] })).toBe(false);
+    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-AgentWorldbookConfig', keys: [] })).toBe(false);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-TavernDB-ACU-AgentMeta', keys: [] })).toBe(false);
     expect(isDatabaseGeneratedEntry({ comment: 'udb-table-items', keys: [] })).toBe(true);
     expect(isDatabaseGeneratedEntry({ comment: 'Items', keys: ['udb-table-items'] })).toBe(true);
     expect(isDatabaseGeneratedEntry({ comment: 'Custom', keys: [], raw: { udbManaged: true } })).toBe(true);
     expect(isDatabaseGeneratedEntry({ comment: '用户手写世界书', keys: ['剑'] })).toBe(false);
 
-    // Isolation scoping
+    // Isolation scoping: canonical ACU-[iso]- AND legacy TavernDB-ACU-iso-
+    const slotACanon = { comment: 'ACU-[slotA]-TavernDB-ACU-角色表', keys: [] };
     const slotA = { comment: 'TavernDB-ACU-slotA-角色表', keys: [], raw: { udbManaged: true, udbIsolationKey: 'slotA' } };
     const slotB = { comment: 'TavernDB-ACU-slotB-角色表', keys: [], raw: { udbManaged: true, udbIsolationKey: 'slotB' } };
+    expect(isDatabaseGeneratedEntry(slotACanon, 'slotA')).toBe(true);
+    expect(isDatabaseGeneratedEntry(slotACanon, 'slotB')).toBe(false);
+    expect(isDatabaseGeneratedEntry(slotACanon, '')).toBe(false);
     expect(isDatabaseGeneratedEntry(slotA, 'slotA')).toBe(true);
     expect(isDatabaseGeneratedEntry(slotA, 'slotB')).toBe(false);
+    expect(isDatabaseGeneratedEntry(slotA, '')).toBe(false);
     expect(isDatabaseGeneratedEntry(slotB, 'slotB')).toBe(true);
     expect(isDatabaseGeneratedEntry(slotB)).toBe(true);
+  });
+
+  it('parses legacy d681465c skill and takeover metadata formats', () => {
+    const legacyTakeover = `<!-- ${AGENT_TAKEOVER_META_START}\n${JSON.stringify({
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      previousEnabled: true,
+      previousKeys: ['magic'],
+      previousType: 'keyword',
+      createdAt: 12345,
+      selectionSignature: 'sig',
+      commentHash: 'hash',
+    })}\n${AGENT_TAKEOVER_META_END} -->`;
+    expect(parseTakeoverMeta(legacyTakeover)).toEqual({
+      meta: {
+        version: 1,
+        kind: 'agent_worldbook_takeover',
+        originalEnabled: true,
+        originalConstant: false,
+        originalKeys: ['magic'],
+        takenOverAt: 12345,
+      },
+      unsupportedVersion: false,
+    });
+
+    const legacySkill = `<!-- ${ACU_SKILL_META_START}\n${JSON.stringify({
+      version: 1,
+      description: 'Elemental magic rules',
+      triggerWhen: 'fire, ice',
+      tk: 120,
+      updatedAt: 99999,
+      updatedBy: 'agent-skillify',
+    })}\n${ACU_SKILL_META_END} -->`;
+    expect(parseSkillMeta(legacySkill)).toEqual({
+      version: 1,
+      skillName: 'Elemental magic rules',
+      summary: 'Elemental magic rules',
+      triggers: ['fire', 'ice'],
+      updatedAt: 99999,
+      updatedBy: 'ai',
+    });
   });
 });

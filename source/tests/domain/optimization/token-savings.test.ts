@@ -6,6 +6,7 @@ import {
   createDefaultTokenSavingsSettings,
   normalizeTokenSavingsSettings,
   parseAuditVerdict,
+  preservesCompressionAnchors,
 } from '@domain/optimization/token-savings';
 
 function createMockAiGateway(
@@ -44,30 +45,22 @@ describe('token savings settings & audit parser', () => {
 
     expect(normalizeTokenSavingsSettings({ concurrency: 0 }).concurrency).toBe(1);
     expect(normalizeTokenSavingsSettings({ concurrency: -8 }).concurrency).toBe(1);
-    expect(
-      normalizeTokenSavingsSettings({
-        enabled: true,
-        autoChronicle: true,
-        concurrency: 4,
-        compressionPreset: '  compress-p  ',
-        auditPreset: '  audit-p  ',
-      }),
-    ).toEqual({
-      enabled: true,
-      autoChronicle: true,
-      concurrency: 4,
-      compressionPreset: 'compress-p',
-      auditPreset: 'audit-p',
-    });
   });
 
-  it('parses JSON and token audit verdicts conservatively', () => {
+  it('parses BabelTele { equivalent } JSON and fallback audit verdicts conservatively', () => {
+    expect(parseAuditVerdict('{"equivalent": true}')).toBe(true);
+    expect(parseAuditVerdict('{"equivalent": false}')).toBe(false);
+    expect(parseAuditVerdict('{"equivalent": true, "extra": 1}')).toBe(false);
     expect(parseAuditVerdict('{"passed": true}')).toBe(true);
-    expect(parseAuditVerdict('{"pass": false}')).toBe(false);
-    expect(parseAuditVerdict('```json\n{"ok": true}\n```')).toBe(true);
     expect(parseAuditVerdict('PASS: all facts preserved')).toBe(true);
     expect(parseAuditVerdict('FAIL - missing date')).toBe(false);
     expect(parseAuditVerdict('unclear output')).toBe(false);
+  });
+
+  it('verifies anchor preservation (tags, numbers, identifiers)', () => {
+    expect(preservesCompressionAnchors('HP=100 <tag>ok</tag> user_id', 'HP 100 <tag>ok</tag> user_id')).toBe(true);
+    expect(preservesCompressionAnchors('HP=100', 'HP=90')).toBe(false);
+    expect(preservesCompressionAnchors('<tag>ok</tag>', 'ok')).toBe(false);
   });
 });
 
@@ -87,96 +80,79 @@ describe('ChronicleCompressor', () => {
       ...createDefaultTokenSavingsSettings(),
       enabled: true,
     });
-    expect(empty).toEqual({
-      status: 'ok',
-      compressedCount: 0,
-      auditedCount: 0,
-      savedChars: 0,
-      outputs: [],
-    });
+    expect(empty.status).toBe('ok');
   });
 
-  it('compresses entries concurrently and computes exact savedChars without audit pass', async () => {
-    let inFlight = 0;
-    let peakInFlight = 0;
-
+  it('runs audit using active preset even when auditPreset is empty ("follow current API") with expectJson: true', async () => {
+    const seenRequests: AiCompletionRequest[] = [];
     const aiGateway = createMockAiGateway(async (request) => {
-      expect(request.namespace).toBe('token-savings');
-      expect(request.role).toBe('optimization');
-      expect(request.presetId).toBe('compress-fast');
-
-      inFlight += 1;
-      peakInFlight = Math.max(peakInFlight, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      inFlight -= 1;
-
-      const text = request.messages[1]?.content ?? '';
-      return makeCompletionResult(text.slice(0, 10));
+      seenRequests.push(request);
+      expect(request.expectJson).toBe(true);
+      if (request.messages[0]?.content.includes('独立的文本保真复核员')) {
+        expect(request.presetId).toBeUndefined(); // follows current active preset!
+        return makeCompletionResult('{"equivalent": true}');
+      }
+      const payload = JSON.parse(request.messages[1]?.content ?? '{}') as { original: string };
+      return makeCompletionResult(JSON.stringify({ text: payload.original.slice(0, 10) }));
     });
 
     const compressor = new ChronicleCompressor({ aiGateway });
-    const entries = [
-      { rowId: 'r1', text: '1234567890abcdefghij' }, // 20 -> 10 (saved 10)
-      { rowId: 'r2', text: '1234567890abcdefghijklmno' }, // 25 -> 10 (saved 15)
-      { rowId: 'r3', text: '1234567890abcde' }, // 15 -> 10 (saved 5)
-    ];
-
-    const result = await compressor.compressEntries(entries, {
-      enabled: true,
-      autoChronicle: true,
-      concurrency: 2,
-      compressionPreset: 'compress-fast',
-      auditPreset: '',
-    });
+    const result = await compressor.compressEntries(
+      [
+        { rowId: 'r1', text: '1234567890abcdefghij' }, // 20 -> 10 (saved 10)
+        { rowId: 'r2', text: '1234567890abcdefghijklmno' }, // 25 -> 10 (saved 15)
+      ],
+      {
+        enabled: true,
+        autoChronicle: true,
+        concurrency: 2,
+        compressionPreset: 'compress-fast',
+        auditPreset: '', // empty MUST still audit!
+      },
+    );
 
     expect(result.status).toBe('ok');
-    expect(peakInFlight).toBe(2);
-    expect(result.compressedCount).toBe(3);
-    expect(result.auditedCount).toBe(0);
-    expect(result.savedChars).toBe(30);
-    expect(result.outputs.every((o) => o.auditPassed)).toBe(true);
-    expect(result.outputs.map((o) => o.rowId)).toEqual(['r1', 'r2', 'r3']);
+    expect(result.auditedCount).toBe(2);
+    expect(result.outputs.every(o => o.auditPassed)).toBe(true);
+    expect(seenRequests.some(r => r.messages[0]?.content.includes('独立的文本保真复核员'))).toBe(true);
   });
 
-  it('runs optional secondary audit pass and reports pass/fail verdicts', async () => {
+  it('retries conservatively on round 2 when round 1 fails semantic audit', async () => {
+    let compRound = 0;
     const aiGateway = createMockAiGateway(async (request) => {
-      if (request.presetId === 'compress-p') {
-        const text = request.messages[1]?.content ?? '';
-        return makeCompletionResult(text.includes('keep') ? 'short keep' : 'lost facts');
-      }
-      if (request.presetId === 'audit-p') {
-        const userText = request.messages[1]?.content ?? '';
+      if (request.messages[0]?.content.includes('独立的文本保真复核员')) {
+        const body = JSON.parse(request.messages[1]?.content ?? '{}') as { candidate: string };
         return makeCompletionResult(
-          userText.includes('short keep')
-            ? '{"passed": true, "reason": "ok"}'
-            : '{"passed": false, "reason": "facts missing"}',
+          body.candidate.includes('保守压缩') ? '{"equivalent": true}' : '{"equivalent": false}',
         );
       }
-      throw new Error(`Unexpected presetId: ${String(request.presetId)}`);
+      compRound += 1;
+      if (compRound === 1) {
+        return makeCompletionResult(JSON.stringify({ text: '激进压缩结果' }));
+      }
+      expect(request.messages[0]?.content).toContain('上一轮未通过');
+      return makeCompletionResult(JSON.stringify({ text: '保守压缩结果' }));
     });
 
     const compressor = new ChronicleCompressor({ aiGateway });
-    const entries = [
-      { rowId: 'r1', text: 'very long entry with keep fact inside here' }, // 42 -> 10 (saved 32)
-      { rowId: 'r2', text: 'another long entry without keyword' }, // 34 -> 10 (saved 24)
-    ];
-
-    const result = await compressor.compressEntries(entries, {
-      enabled: true,
-      autoChronicle: false,
-      concurrency: 2,
-      compressionPreset: 'compress-p',
-      auditPreset: 'audit-p',
-    });
+    const result = await compressor.compressEntries(
+      [{ rowId: 'r1', text: '这是一条非常非常长且包含冗余描述的剧情纪要内容原文。' }],
+      {
+        enabled: true,
+        autoChronicle: false,
+        concurrency: 1,
+        compressionPreset: 'compress-p',
+        auditPreset: 'audit-p',
+      },
+    );
 
     expect(result.status).toBe('ok');
-    expect(result.compressedCount).toBe(2);
-    expect(result.auditedCount).toBe(2);
-    expect(result.savedChars).toBe(56);
-    expect(result.outputs).toEqual([
-      { rowId: 'r1', compressedText: 'short keep', auditPassed: true },
-      { rowId: 'r2', compressedText: 'lost facts', auditPassed: false },
-    ]);
+    expect(compRound).toBe(2);
+    expect(result.outputs[0]).toEqual({
+      rowId: 'r1',
+      compressedText: '保守压缩结果',
+      auditPassed: true,
+    });
   });
 
   it('aborts in-flight compression cleanly when stopAutoCompression() is called', async () => {

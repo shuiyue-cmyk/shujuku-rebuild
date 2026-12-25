@@ -1,8 +1,9 @@
 /**
  * domain/optimization/decision-gate.ts — Decision gate configuration, deadline runner,
+ * direct Decision/SystemOne client integration (`openrouter` / `siliconflow` / `aihubmix`),
  * response parser, and fail-safe evaluator for content optimization.
  *
- * Pure functions and types only. Zero global mutable state, zero legacy imports.
+ * Pure functions and types only. Zero global mutable state, zero `any`, zero `replaceAll`.
  */
 
 import { SYSTEM_CLOCK, type Clock } from '../../core/contracts';
@@ -12,26 +13,40 @@ import type {
   DecisionGateProvider,
   DecisionGateSettings,
 } from '../m5-contracts';
+import {
+  AIHUBMIX_DECISION_URL,
+  DecisionApiClient,
+  DEFAULT_AIHUBMIX_DECISION_MODEL,
+  DEFAULT_OPENROUTER_DECISION_MODEL,
+  DEFAULT_SILICONFLOW_DECISION_MODEL,
+  OPENROUTER_DECISIONS_URL_EXPORT,
+  SILICONFLOW_DECISION_URL,
+} from './decision-gate-urls';
 
-export type ExtendedDecisionGateProvider = DecisionGateProvider | 'openrouter';
+export {
+  DEFAULT_OPENROUTER_DECISION_MODEL,
+  DEFAULT_SILICONFLOW_DECISION_MODEL,
+  DEFAULT_AIHUBMIX_DECISION_MODEL,
+} from './decision-gate-urls';
+
+export type ExtendedDecisionGateProvider = DecisionGateProvider;
 
 export interface ExtendedDecisionGateSettings extends DecisionGateSettings {
   readonly rawProvider?: ExtendedDecisionGateProvider;
-  readonly threshold?: number;
+  readonly threshold: number;
   readonly openrouterApiKey?: string;
   readonly openrouterModel?: string;
   readonly siliconflowApiKey?: string;
   readonly siliconflowModel?: string;
+  readonly aihubmixApiKey?: string;
+  readonly aihubmixModel?: string;
   readonly customUrl?: string;
   readonly customApiKey?: string;
   readonly customModel?: string;
 }
 
-const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
-const SILICONFLOW_DECISIONS_URL = 'https://api.siliconflow.cn/v1/systemone';
-const AIHUBMIX_DECISIONS_URL = 'https://aihubmix.com/v1/systemone';
-
-export const DEFAULT_DECISION_GATE_TIMEOUT_MS = 10_000;
+export const DEFAULT_DECISION_GATE_THRESHOLD = 50;
+export const DEFAULT_DECISION_GATE_TIMEOUT_MS = 20_000;
 export const MIN_DECISION_GATE_TIMEOUT_MS = 100;
 export const MAX_DECISION_GATE_TIMEOUT_MS = 120_000;
 
@@ -43,9 +58,16 @@ export const DEFAULT_DECISION_GATE_DIRECTIVE = [
 
 const VALID_PROVIDERS: ReadonlySet<DecisionGateProvider> = new Set<DecisionGateProvider>([
   'custom',
+  'openrouter',
   'siliconflow',
   'aihubmix',
   'default_preset',
+]);
+
+const DIRECT_DECISION_PROVIDERS: ReadonlySet<DecisionGateProvider> = new Set<DecisionGateProvider>([
+  'openrouter',
+  'siliconflow',
+  'aihubmix',
 ]);
 
 const DEADLINE_TIMEOUT_ERROR_NAME = 'DeadlineTimeoutError';
@@ -66,7 +88,7 @@ function normalizeProvider(raw: unknown): DecisionGateProvider {
   if (typeof raw === 'string' && VALID_PROVIDERS.has(raw as DecisionGateProvider)) {
     return raw as DecisionGateProvider;
   }
-  return 'default_preset';
+  return 'openrouter';
 }
 
 function normalizeTimeoutMs(raw: unknown): number {
@@ -86,25 +108,37 @@ function normalizeTimeoutMs(raw: unknown): number {
   );
 }
 
+function normalizeThreshold(raw: unknown): number {
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return DEFAULT_DECISION_GATE_THRESHOLD;
+  }
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_DECISION_GATE_THRESHOLD;
+  }
+  return Math.min(100, Math.max(0, Math.round(numeric)));
+}
+
 /**
- * Creates a fresh default `DecisionGateSettings` object.
+ * Creates a fresh default `DecisionGateSettings` object aligned with `d681465c`:
+ * `provider: 'openrouter'`, `model: '~typesafe/jev-latest'`, `siliconflowModel: 'SemIf'`, `threshold: 50`.
  */
-export function createDefaultDecisionGateSettings(): DecisionGateSettings {
+export function createDefaultDecisionGateSettings(): ExtendedDecisionGateSettings {
   return {
     enabled: false,
-    provider: 'default_preset',
-    endpoint: '',
+    provider: 'openrouter',
+    endpoint: OPENROUTER_DECISIONS_URL_EXPORT,
     apiKey: '',
-    model: '',
+    model: DEFAULT_OPENROUTER_DECISION_MODEL,
+    siliconflowModel: DEFAULT_SILICONFLOW_DECISION_MODEL,
     timeoutMs: DEFAULT_DECISION_GATE_TIMEOUT_MS,
     directive: DEFAULT_DECISION_GATE_DIRECTIVE,
+    threshold: DEFAULT_DECISION_GATE_THRESHOLD,
   };
 }
 
 /**
- * Normalizes untrusted input into a valid `DecisionGateSettings` object.
- * Maps UI fields (`openrouter`, `threshold`, `openrouterApiKey/Model`,
- * `siliconflowApiKey/Model`, `customUrl/ApiKey/Model`) cleanly.
+ * Normalizes untrusted input into a valid `ExtendedDecisionGateSettings` object.
  */
 export function normalizeDecisionGateSettings(raw: unknown): ExtendedDecisionGateSettings {
   const defaults = createDefaultDecisionGateSettings();
@@ -112,59 +146,59 @@ export function normalizeDecisionGateSettings(raw: unknown): ExtendedDecisionGat
     return defaults;
   }
 
-  const rawProviderStr = typeof raw['provider'] === 'string' ? raw['provider'].trim() : '';
-  const isOpenRouter = rawProviderStr === 'openrouter';
-  const provider = normalizeProvider(isOpenRouter ? 'default_preset' : rawProviderStr);
-  const rawProvider: ExtendedDecisionGateProvider | undefined = isOpenRouter ? 'openrouter' : undefined;
+  const provider = normalizeProvider(raw['provider']);
 
   const openrouterApiKey = readString(raw['openrouterApiKey'], '');
   const openrouterModel = readTrimmedString(raw['openrouterModel'], '');
   const siliconflowApiKey = readString(raw['siliconflowApiKey'], '');
-  const siliconflowModel = readTrimmedString(raw['siliconflowModel'], '');
+  const siliconflowModel = readTrimmedString(raw['siliconflowModel'], DEFAULT_SILICONFLOW_DECISION_MODEL) || DEFAULT_SILICONFLOW_DECISION_MODEL;
+  const aihubmixApiKey = readString(raw['aihubmixApiKey'], '');
+  const aihubmixModel = readTrimmedString(raw['aihubmixModel'], '');
   const customUrl = readTrimmedString(raw['customUrl'], '');
   const customApiKey = readString(raw['customApiKey'], '');
   const customModel = readTrimmedString(raw['customModel'], '');
 
-  let endpoint = readTrimmedString(raw['endpoint'], defaults.endpoint);
-  let apiKey = readString(raw['apiKey'], defaults.apiKey);
-  let model = readTrimmedString(raw['model'], defaults.model);
+  let endpoint = readTrimmedString(raw['endpoint'], '');
+  let apiKey = readString(raw['apiKey'], '');
+  let model = readTrimmedString(raw['model'], '');
 
-  if (isOpenRouter) {
-    endpoint = endpoint || OPENROUTER_DECISIONS_URL;
+  if (provider === 'openrouter') {
+    endpoint = endpoint || OPENROUTER_DECISIONS_URL_EXPORT;
     apiKey = openrouterApiKey || apiKey;
-    model = openrouterModel || model;
+    model = openrouterModel || model || DEFAULT_OPENROUTER_DECISION_MODEL;
   } else if (provider === 'siliconflow') {
-    endpoint = endpoint || SILICONFLOW_DECISIONS_URL;
+    endpoint = endpoint || SILICONFLOW_DECISION_URL;
     apiKey = siliconflowApiKey || apiKey;
-    model = siliconflowModel || model;
+    model = siliconflowModel || model || DEFAULT_SILICONFLOW_DECISION_MODEL;
   } else if (provider === 'aihubmix') {
-    endpoint = endpoint || AIHUBMIX_DECISIONS_URL;
+    endpoint = endpoint || AIHUBMIX_DECISION_URL;
+    apiKey = aihubmixApiKey || apiKey;
+    model = aihubmixModel || model || DEFAULT_AIHUBMIX_DECISION_MODEL;
   } else if (provider === 'custom') {
     endpoint = customUrl || endpoint;
     apiKey = customApiKey || apiKey;
     model = customModel || model;
   }
 
-  const thresholdRaw = Number(raw['threshold']);
-  const threshold = Number.isFinite(thresholdRaw)
-    ? Math.min(100, Math.max(0, Math.round(thresholdRaw)))
-    : undefined;
-
+  const threshold = normalizeThreshold(raw['threshold']);
   const directiveRaw = readString(raw['directive'], '');
+
   return {
     enabled: typeof raw['enabled'] === 'boolean' ? raw['enabled'] : defaults.enabled,
     provider,
+    rawProvider: provider,
     endpoint,
     apiKey,
     model,
+    siliconflowModel,
     timeoutMs: normalizeTimeoutMs(raw['timeoutMs']),
     directive: directiveRaw.trim().length > 0 ? directiveRaw : defaults.directive,
-    ...(rawProvider !== undefined ? { rawProvider } : {}),
-    ...(threshold !== undefined ? { threshold } : {}),
+    threshold,
     ...(openrouterApiKey ? { openrouterApiKey } : {}),
     ...(openrouterModel ? { openrouterModel } : {}),
     ...(siliconflowApiKey ? { siliconflowApiKey } : {}),
-    ...(siliconflowModel ? { siliconflowModel } : {}),
+    ...(aihubmixApiKey ? { aihubmixApiKey } : {}),
+    ...(aihubmixModel ? { aihubmixModel } : {}),
     ...(customUrl ? { customUrl } : {}),
     ...(customApiKey ? { customApiKey } : {}),
     ...(customModel ? { customModel } : {}),
@@ -206,7 +240,6 @@ export interface LinkedAbortController {
 
 /**
  * Creates an `AbortController` linked to an optional external `AbortSignal`.
- * Call `dispose()` in a `finally` block to avoid leaking event listeners.
  */
 export function createLinkedAbortController(externalSignal?: AbortSignal): LinkedAbortController {
   const controller = new AbortController();
@@ -236,7 +269,6 @@ export function createLinkedAbortController(externalSignal?: AbortSignal): Linke
 
 /**
  * Executes an async operation with a hard deadline timer and an optional linked external abort signal.
- * Always cleans up timers and listeners in `finally`.
  */
 export async function runWithDeadline<T>(
   fn: (signal: AbortSignal) => Promise<T>,
@@ -298,7 +330,7 @@ function extractJsonCandidate(rawText: string): string {
 }
 
 /**
- * Parses a decision gate AI response from either JSON (`{ optimize: boolean, reason?: string }`)
+ * Parses a decision gate chat-AI response from either JSON (`{ optimize: boolean, reason?: string }`)
  * or a leading `YES` / `NO` line with optional reason. Returns `null` when unparseable.
  */
 export function parseDecisionGateResponse(
@@ -347,17 +379,16 @@ export function parseDecisionGateResponse(
 }
 
 function buildDecisionGatePresetOverride(
-  settings: ExtendedDecisionGateSettings,
+  settings: DecisionGateSettings,
 ): ApiPresetConfig | undefined {
   const endpoint = settings.endpoint.trim();
   const model = settings.model.trim();
   if (!endpoint || !model) {
     return undefined;
   }
-  const providerLabel = settings.rawProvider ?? settings.provider;
   return {
-    id: `decision-gate:${providerLabel}`,
-    name: `Decision Gate (${providerLabel})`,
+    id: `decision-gate:${settings.provider}`,
+    name: `Decision Gate (${settings.provider})`,
     protocol: 'openai',
     endpoint,
     apiKey: settings.apiKey,
@@ -375,18 +406,27 @@ function buildDecisionGatePresetOverride(
   };
 }
 
+function stripMvuBlocksForGate(text: string): string {
+  return text.replace(/<UpdateVariable(?:\s[^>]*)?>[\s\S]*?<\/UpdateVariable\s*>/gi, '').trim();
+}
+
 export interface EvaluateDecisionGateOptions {
   readonly content: string;
   readonly recentContext?: string;
-  readonly settings: ExtendedDecisionGateSettings;
-  readonly aiGateway: IAiGateway;
+  readonly settings: DecisionGateSettings;
+  readonly aiGateway?: IAiGateway;
+  readonly decisionClient?: DecisionApiClient;
+  readonly fetchFn?: typeof fetch;
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
 }
 
 /**
  * Evaluates whether a message should undergo content optimization.
- * Fails safe (`shouldOptimize: true`) on non-abort timeouts, errors, or unparseable responses.
+ * - For `openrouter` / `siliconflow` / `aihubmix`, calls `DecisionApiClient` directly
+ *   (POST raw decision URL, never `/chat/completions`) and checks `probabilities['好'] >= threshold / 100`.
+ * - For `custom` / `default_preset`, delegates to `IAiGateway`.
+ * - Always fails safe (`shouldOptimize: true`) on non-abort timeouts, errors, or unparseable responses.
  */
 export async function evaluateDecisionGate(
   options: EvaluateDecisionGateOptions,
@@ -407,13 +447,76 @@ export async function evaluateDecisionGate(
     throw createAbortError(signal);
   }
 
+  const startedAt = clock.now();
+
+  // Direct Decision/SystemOne providers
+  if (DIRECT_DECISION_PROVIDERS.has(settings.provider)) {
+    const apiKey = settings.apiKey.trim();
+    if (!apiKey) {
+      return {
+        shouldOptimize: true,
+        skipped: true,
+        reason: 'missing_api_key',
+        durationMs: Math.max(0, clock.now() - startedAt),
+      };
+    }
+
+    const client = options.decisionClient ?? new DecisionApiClient({
+      ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+      defaultTimeoutMs: settings.timeoutMs,
+    });
+    const threshold = normalizeThreshold(settings.threshold);
+    const cleaned = stripMvuBlocksForGate(content);
+
+    const verdict = await client.judgeContentQuality(
+      {
+        url: settings.endpoint.trim(),
+        apiKey,
+        model: settings.model.trim(),
+        timeoutMs: settings.timeoutMs,
+        ...(signal ? { signal } : {}),
+      },
+      cleaned,
+      threshold,
+    );
+
+    if (verdict.kind === 'error') {
+      if (verdict.aborted || signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      return {
+        shouldOptimize: true,
+        skipped: false,
+        reason: `error: ${verdict.message}`,
+        durationMs: Math.max(0, clock.now() - startedAt),
+      };
+    }
+
+    const pct = (verdict.goodProbability * 100).toFixed(1);
+    return {
+      shouldOptimize: verdict.replace,
+      skipped: false,
+      reason: `${verdict.choice}（好=${pct}%，阈值=${threshold}%）`,
+      durationMs: Math.max(0, clock.now() - startedAt),
+    };
+  }
+
+  // Fallback: custom / default_preset via IAiGateway
+  if (!aiGateway) {
+    return {
+      shouldOptimize: true,
+      skipped: false,
+      reason: 'error: AI gateway unavailable',
+      durationMs: Math.max(0, clock.now() - startedAt),
+    };
+  }
+
   const userParts: string[] = [];
   if (recentContext && recentContext.trim().length > 0) {
     userParts.push(`Recent context:\n${recentContext.trim()}`);
   }
   userParts.push(`Message to evaluate:\n${content}`);
 
-  const startedAt = clock.now();
   const presetOverride = buildDecisionGatePresetOverride(settings);
   try {
     const result = await runWithDeadline(

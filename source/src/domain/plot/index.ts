@@ -4,6 +4,13 @@
 
 export {
   BUILTIN_TIME_RECALL_PRESET_ID,
+  DEFAULT_PLOT_MAX_RETRIES,
+  DEFAULT_PLOT_CONTEXT_TURNS,
+  DEFAULT_PLOT_RECALL_COUNT,
+  DEFAULT_TIME_RECALL_FINAL_SYSTEM_DIRECTIVE,
+  DEFAULT_TIME_RECALL_CONTEXT_EXCLUDE_RULES,
+  DEFAULT_TIME_RECALL_PROMPT_GROUP,
+  sanitizePlotId,
   createBuiltinTimeRecallPreset,
   createBuiltinPlotPresets,
   normalizePlotTask,
@@ -16,7 +23,11 @@ export {
   PLOT_MARKER_START,
   PLOT_MARKER_END,
   parseTagList,
+  extractLastTagContent,
+  extractLastTagsFromText,
   extractTagsFromText,
+  hasClosedTagBlock,
+  unwrapUserInput,
   mergeExtractedTags,
   formatMergedPlotInjection,
   wrapPlotInjectionMarker,
@@ -31,17 +42,22 @@ export {
 
 export {
   DEFAULT_PLOT_CONCURRENCY,
+  resolvePlotTaskPresetId,
+  formatSummaryIndexFromCatalog,
   groupTasksByStage,
   interpolatePlotPrompt,
   executePlotStages,
   type PlotStageGroup,
+  type PlotRatesContext,
   type PlotPromptContext,
+  type PlotApiPresetResolutionInputs,
   type ExecutePlotStagesOptions,
   type ExecutePlotStagesResult,
 } from './plot-task-scheduler';
 
 export {
   PLOT_PRESETS_SETTINGS_SECTION,
+  PLOT_SETTINGS_SECTION,
   PlotDomainService,
   type PlotDomainOptions,
 } from './plot-domain';

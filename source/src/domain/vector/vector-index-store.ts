@@ -445,10 +445,18 @@ export class VectorIndexStore {
   }
 
   /**
-   * Removes cached state for a single scope and deletes its persisted scope
+   * Removes cached state for a single scope and asynchronously deletes its persisted scope
    * pointer, manifest, and unreferenced pack files from `externalStore`.
    */
   clearScope(scopeKey: string): void {
+    void this.deleteScope(scopeKey);
+  }
+
+  /**
+   * Removes cached state for a single scope AND awaits deletion of its persisted
+   * scope pointer, manifest, and unreferenced pack files from `externalStore`.
+   */
+  async deleteScope(scopeKey: string): Promise<boolean> {
     const cached = this.scopes.get(scopeKey);
     const trackedPacks = cached?.packRefs ?? this.scopePackRefs.get(scopeKey) ?? [];
     const trackedManifest = cached?.mirrorRef?.manifestPath ?? this.scopeManifestPaths.get(scopeKey);
@@ -457,7 +465,7 @@ export class VectorIndexStore {
     this.scopeManifestPaths.delete(scopeKey);
     this.scopePackRefs.delete(scopeKey);
 
-    if (!this.externalStore) return;
+    if (!this.externalStore) return true;
 
     const activePackHashes = new Set<string>();
     for (const entry of this.scopes.values()) {
@@ -478,12 +486,19 @@ export class VectorIndexStore {
       }
     }
 
-    for (const path of pathsToDelete) {
-      void store.deleteFile(path).catch((error: unknown) => {
+    let allOk = true;
+    const deleteTasks = pathsToDelete.map(async (path) => {
+      try {
+        const deleted = await store.deleteFile(path);
+        if (!deleted) allOk = false;
+      } catch (error) {
+        allOk = false;
         const message = error instanceof Error ? error.message : String(error);
         this.logger.warn('[VectorIndexStore] Failed to delete persisted vector key:', path, message);
-      });
-    }
+      }
+    });
+    await Promise.all(deleteTasks);
+    return allOk;
   }
 
   /**

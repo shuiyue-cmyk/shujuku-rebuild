@@ -174,12 +174,15 @@ export function useVectorApiConfig() {
     // 原先先改活引用再校验，校验失败时非法配置已生效，下一次任何保存都会把它落盘。
     const batchSize = normalizeRerankBatchSize(form.rerankBatchSize);
     form.rerankBatchSize = batchSize;
+    const rerankEndpoint = form.rerankEndpoint.trim();
+    const rerankModel = form.rerankModel.trim();
     const patch = {
       embeddingEndpoint: form.embeddingEndpoint.trim(),
       embeddingModel: form.embeddingModel.trim(),
       embeddingApiKey: form.embeddingApiKey,
-      rerankEndpoint: form.rerankEndpoint.trim(),
-      rerankModel: form.rerankModel.trim(),
+      rerankEndpoint,
+      rerankModel,
+      rerankEnabled: Boolean(rerankEndpoint && rerankModel),
       rerankApiKey: form.rerankApiKey,
       rerankInstruction: form.rerankInstruction.trim(),
       rerankBatchSize: batchSize,

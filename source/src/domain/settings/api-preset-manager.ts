@@ -24,6 +24,7 @@ export const FEATURE_PRESET_ROLES: readonly FeaturePresetRole[] = [
   'plot',
   'recall',
   'agent',
+  'agentSkill',
   'optimization',
   'continuation',
   'templateAssistant',
@@ -319,7 +320,7 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   ).trim();
 
   const stream =
-    readBooleanFromSources(record, nested, ['stream', 'streaming', 'streamingEnabled']) ?? true;
+    readBooleanFromSources(record, nested, ['stream', 'streaming', 'streamingEnabled']) ?? false;
   const reasoningEffort = normalizeReasoningEffort(
     record['reasoningEffort'] ??
       record['reasoning_effort'] ??
@@ -328,10 +329,10 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   );
 
   const rawTemp = readFiniteNumberFromSources(record, nested, ['temperature']);
-  const temperature = rawTemp !== undefined ? Math.min(2, Math.max(0, rawTemp)) : 0.7;
+  const temperature = rawTemp !== undefined ? Math.min(2, Math.max(0, rawTemp)) : 1.0;
 
   const rawMaxTokens = readFiniteNumberFromSources(record, nested, ['maxTokens', 'max_tokens']);
-  const maxTokens = rawMaxTokens !== undefined ? Math.max(0, Math.trunc(rawMaxTokens)) : 4096;
+  const maxTokens = rawMaxTokens !== undefined ? Math.max(0, Math.trunc(rawMaxTokens)) : 60000;
 
   const rawContextLimit = readFiniteNumberFromSources(record, nested, [
     'contextLimitTokens',
@@ -346,7 +347,7 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
     'max_concurrency',
     'concurrency',
   ]);
-  const maxConcurrency = rawConcurrency !== undefined ? Math.max(1, Math.trunc(rawConcurrency)) : 4;
+  const maxConcurrency = rawConcurrency !== undefined ? Math.max(0, Math.trunc(rawConcurrency)) : 0;
 
   const rawRateLimit = readFiniteNumberFromSources(record, nested, [
     'rateLimitRpm',
@@ -388,21 +389,19 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
       ? normalizeExtraPromptsConfig(nested['extraPrompts'] ?? nested['extra_prompts'], nested)
       : primaryExtra;
 
-  const promptPostProcessing = readStringFromSources(record, nested, [
+  const rawPromptPostProcessing = readStringFromSources(record, nested, [
     'promptPostProcessing',
     'prompt_post_processing',
-  ])?.trim();
+  ]);
+  // Explicit '' means "unselected / pass-through" and MUST be preserved; only undefined defaults to 'strict'.
+  const promptPostProcessing =
+    rawPromptPostProcessing !== undefined ? rawPromptPostProcessing.trim() : 'strict';
 
   const sendChannelRaw = readStringFromSources(record, nested, [
     'sendChannel',
     'send_channel',
   ])?.trim().toLowerCase();
-  const sendChannel: 'tavern' | 'direct' | undefined =
-    sendChannelRaw === 'direct'
-      ? 'direct'
-      : sendChannelRaw === 'tavern'
-        ? 'tavern'
-        : undefined;
+  const sendChannel: 'tavern' | 'direct' = sendChannelRaw === 'direct' ? 'direct' : 'tavern';
 
   const bodyParams = readStringFromSources(record, nested, ['bodyParams', 'body_params']);
   const excludeBodyParams = readStringFromSources(record, nested, [
@@ -450,8 +449,8 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
     rateLimitRpm,
     customHeaders,
     extraPrompts,
-    ...(promptPostProcessing ? { promptPostProcessing } : {}),
-    ...(sendChannel !== undefined ? { sendChannel } : {}),
+    promptPostProcessing,
+    sendChannel,
     ...(customApiFormat ? { customApiFormat } : {}),
     ...(bodyParams !== undefined && bodyParams.length > 0 ? { bodyParams } : {}),
     ...(excludeBodyParams !== undefined && excludeBodyParams.length > 0 ? { excludeBodyParams } : {}),

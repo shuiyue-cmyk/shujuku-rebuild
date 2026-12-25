@@ -223,4 +223,69 @@ describe('UnifiedChatPersistence', () => {
     expect(getSheet(fallback.catalog, 'sheet_hero').content[1]).toEqual([1, '艾莉丝', 125, '法师']);
     expect(snapshotLegacyFields(chat)).toBe(legacyBefore);
   });
+
+  it('prefers chatMetadata for legacy chat meta, fills missing slots from chat[0], and rejects mismatched __chatId owners', () => {
+    const persistence = new UnifiedChatPersistence({ clock: createFixedClock() });
+    const chat: ChatMessageRecord[] = [
+      {
+        name: 'System',
+        is_user: false,
+        mes: 'intro',
+        TavernDB_ACU_ScopedConfig: {
+          version: 1,
+          plot: {
+            '': { enabled: false, fromChat0: true },
+            fallbackTag: { enabled: true },
+          },
+        },
+        TavernDB_ACU_InternalSheetGuide: {
+          version: 2,
+          tags: {
+            fallbackTag: {
+              updatedAt: 10,
+              data: {
+                sheet_fb: { uid: 'sheet_fb', name: '兜底表', content: [['row_id', '名称']] },
+              },
+            },
+          },
+        },
+      },
+    ];
+
+    const matchingMetadata: Record<string, unknown> = {
+      TavernDB_ACU_ScopedConfig: {
+        version: 1,
+        plot: {
+          '': { enabled: true, fromMeta: true },
+        },
+      },
+      TavernDB_ACU_ScopedConfig__chatId: 'chat-owner-A',
+      TavernDB_ACU_InternalSheetGuide: {
+        version: 2,
+        tags: {
+          '': {
+            updatedAt: 20,
+            data: {
+              sheet_meta: { uid: 'sheet_meta', name: '元数据表', content: [['row_id', '名称']] },
+            },
+          },
+        },
+      },
+      TavernDB_ACU_InternalSheetGuide__chatId: 'chat-owner-A',
+    };
+
+    const matched = persistence.loadChatMeta(chat, matchingMetadata, 'chat-owner-A');
+    expect(matched.source).toBe('legacy_migrated');
+    expect(matched.meta?.scopedConfigs['']).toMatchObject({ plot: { enabled: true, fromMeta: true } });
+    expect(matched.meta?.scopedConfigs['fallbackTag']).toMatchObject({ plot: { enabled: true } });
+    expect(matched.meta?.sheetGuides['']?.sheets.map(s => s.sheetKey)).toEqual(['sheet_meta']);
+    expect(matched.meta?.sheetGuides['fallbackTag']?.sheets.map(s => s.sheetKey)).toEqual(['sheet_fb']);
+
+    // Mismatched activeChatId must reject chatMetadata to prevent cross-chat contamination
+    const mismatched = persistence.loadChatMeta(chat, matchingMetadata, 'chat-owner-B');
+    expect(mismatched.source).toBe('legacy_migrated');
+    expect(mismatched.meta?.scopedConfigs['']).toMatchObject({ plot: { enabled: false, fromChat0: true } });
+    expect(mismatched.meta?.sheetGuides['']).toBeUndefined();
+    expect(mismatched.meta?.sheetGuides['fallbackTag']?.sheets.map(s => s.sheetKey)).toEqual(['sheet_fb']);
+  });
 });

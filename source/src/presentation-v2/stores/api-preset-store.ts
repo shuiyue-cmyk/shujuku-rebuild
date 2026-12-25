@@ -148,7 +148,7 @@ function fromVnextPreset(preset: ApiPresetConfig): AcuV2ApiPreset {
     preset.requestHeadersRaw !== undefined
       ? preset.requestHeadersRaw
       : Object.keys(preset.customHeaders).length
-        ? JSON.stringify(preset.customHeaders)
+        ? Object.entries(preset.customHeaders).map(([k, v]) => `${k}: ${v}`).join('\n')
         : '';
 
   const apiConfig: AcuV2ApiConfig = {
@@ -159,7 +159,7 @@ function fromVnextPreset(preset: ApiPresetConfig): AcuV2ApiPreset {
     temperature: preset.temperature,
     customApiFormat,
     sendChannel: preset.sendChannel ?? 'tavern',
-    promptPostProcessing: preset.promptPostProcessing,
+    promptPostProcessing: preset.promptPostProcessing !== undefined ? preset.promptPostProcessing : 'strict',
     requestHeaders,
     bodyParams: preset.bodyParams ?? '',
     excludeBodyParams: preset.excludeBodyParams ?? '',
@@ -209,15 +209,37 @@ function toVnextPreset(preset: AcuV2ApiPreset): ApiPresetConfig {
   const streamingVal =
     typeof cfgRecord['streamingEnabled'] === 'boolean'
       ? cfgRecord['streamingEnabled']
-      : preset.streamingEnabled !== false;
+      : preset.streamingEnabled === true;
   const reasoningVal =
     typeof cfgRecord['reasoningEffort'] === 'string' && cfgRecord['reasoningEffort']
       ? cfgRecord['reasoningEffort']
       : preset.reasoningEffort;
   const requestHeadersRaw =
-    typeof cfg.requestHeaders === 'string' && cfg.requestHeaders.trim().length > 0
+    typeof cfg.requestHeaders === 'string'
       ? cfg.requestHeaders
       : undefined;
+  const rawMaxConcurrency: unknown =
+    cfg.maxConcurrency !== undefined && cfg.maxConcurrency !== ''
+      ? cfg.maxConcurrency
+      : preset.maxConcurrency;
+  const parsedMaxConcurrency = Number(rawMaxConcurrency);
+  const maxConcurrency =
+    rawMaxConcurrency === '' || rawMaxConcurrency === null || rawMaxConcurrency === undefined
+      ? 0
+      : (Number.isFinite(parsedMaxConcurrency) && parsedMaxConcurrency > 0 ? Math.floor(parsedMaxConcurrency) : 0);
+  const rawContextLimit: unknown =
+    cfg.contextLimitTokens !== undefined && cfg.contextLimitTokens !== ''
+      ? cfg.contextLimitTokens
+      : preset.contextLimitTokens;
+  const parsedContextLimit = Number(rawContextLimit);
+  const contextLimitTokens =
+    rawContextLimit === '' || rawContextLimit === null || rawContextLimit === undefined
+      ? 0
+      : (Number.isFinite(parsedContextLimit) && parsedContextLimit > 0 ? Math.floor(parsedContextLimit) : 0);
+  const promptPostProcessing =
+    cfg.promptPostProcessing !== undefined
+      ? cfg.promptPostProcessing
+      : 'strict';
 
   return normalizeApiPreset({
     id: preset.name,
@@ -230,18 +252,16 @@ function toVnextPreset(preset: AcuV2ApiPreset): ApiPresetConfig {
     model: cfg.model,
     stream: streamingVal,
     reasoningEffort: reasoningVal,
-    temperature: cfg.temperature,
-    maxTokens: cfg.max_tokens,
-    contextLimitTokens: cfg.contextLimitTokens || preset.contextLimitTokens || 0,
-    maxConcurrency: cfg.maxConcurrency || preset.maxConcurrency || 4,
+    temperature: cfg.temperature ?? 1,
+    maxTokens: cfg.max_tokens ?? 60000,
+    contextLimitTokens,
+    maxConcurrency,
     customHeaders: cfg.requestHeaders,
     ...(requestHeadersRaw !== undefined ? { requestHeadersRaw } : {}),
-    ...(cfg.bodyParams ? { bodyParams: cfg.bodyParams } : {}),
-    ...(cfg.excludeBodyParams ? { excludeBodyParams: cfg.excludeBodyParams } : {}),
+    ...(cfg.bodyParams !== undefined ? { bodyParams: cfg.bodyParams } : {}),
+    ...(cfg.excludeBodyParams !== undefined ? { excludeBodyParams: cfg.excludeBodyParams } : {}),
     extraPrompts: preset.extraPrompts ?? cfgRecord['extraPrompts'],
-    ...(cfg.promptPostProcessing !== undefined
-      ? { promptPostProcessing: cfg.promptPostProcessing }
-      : {}),
+    promptPostProcessing,
     ...(cfg.preserveMultipleSystem !== undefined
       ? { preserveMultipleSystem: cfg.preserveMultipleSystem }
       : {}),
@@ -257,7 +277,7 @@ function toVnextPreset(preset: AcuV2ApiPreset): ApiPresetConfig {
     ...(cfg.uniqueSessionHeaderEnabled !== undefined
       ? { uniqueSessionHeaderEnabled: cfg.uniqueSessionHeaderEnabled }
       : {}),
-    ...(cfg.uniqueSessionHeaderName
+    ...(cfg.uniqueSessionHeaderName !== undefined
       ? { uniqueSessionHeaderName: cfg.uniqueSessionHeaderName }
       : {}),
   });

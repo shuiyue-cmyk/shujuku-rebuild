@@ -51,7 +51,9 @@ import {
 } from '../contracts';
 import { CompletionCompatController } from './completion-compat';
 import { HostEventRouter } from './host-event-router';
+import { MvuAnalysisGate } from './mvu-analysis-gate';
 import { PerformanceTracer } from './performance-tracer';
+import { settlePlotDraft } from './plot-pending-disguise';
 
 export const DEFAULT_GLOBAL_API_NAME = 'AutoCardUpdaterAPI';
 
@@ -312,6 +314,8 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           sqliteEngine: c.resolve(APP_TOKENS.SqliteEngine),
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
+          worldbook: c.resolve(APP_TOKENS.WorldbookDomain),
+          getLastPlotHistory: () => c.resolve(APP_TOKENS.PlotDomain).getLastPlotHistory?.() ?? '',
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
         }),
@@ -343,6 +347,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         new RecallDomainService({
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           tableDomain: c.resolve(APP_TOKENS.TableDomain),
+          worldbookDomain: c.resolve(APP_TOKENS.WorldbookDomain),
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
@@ -379,6 +384,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         new VectorDomainService({
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           recallDomain: c.resolve(APP_TOKENS.RecallDomain),
+          host: c.resolve(APP_TOKENS.HostGateway),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
         }),
@@ -408,6 +414,8 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       c =>
         new ContinuationDomainService({
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
+          settings: c.resolve(APP_TOKENS.SettingsDomain),
+          host: c.resolve(APP_TOKENS.HostGateway),
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
@@ -473,19 +481,29 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   } else {
     container.register(
       APP_TOKENS.EventRouter,
-      c =>
-        new HostEventRouter({
-          host: c.resolve(APP_TOKENS.HostGateway),
+      c => {
+        const host = c.resolve(APP_TOKENS.HostGateway);
+        const optimization = c.resolve(APP_TOKENS.OptimizationDomain);
+        const mvuGate = new MvuAnalysisGate({
+          host,
+          getWindow,
+          clock: c.resolve(APP_TOKENS.Clock),
+          logger: c.resolve(APP_TOKENS.Logger),
+          getIgnoreMvuUpdate: () => optimization.getOptimizationSettings().ignoreMvuUpdate === true,
+        });
+        return new HostEventRouter({
+          host,
           table: c.resolve(APP_TOKENS.TableDomain),
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           worldbook: c.resolve(APP_TOKENS.WorldbookDomain),
           recall: c.resolve(APP_TOKENS.RecallDomain),
           plot: c.resolve(APP_TOKENS.PlotDomain),
           vector: c.resolve(APP_TOKENS.VectorDomain),
-          optimization: c.resolve(APP_TOKENS.OptimizationDomain),
+          optimization,
           continuation: c.resolve(APP_TOKENS.ContinuationDomain),
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
           tracer: c.resolve(APP_TOKENS.PerformanceTracer),
+          mvuGate,
           completionCompat: {
             setTurnPromptInjection: (text: string | null) => {
               completionCompatRef.current?.setTurnPromptInjection(text);
@@ -506,7 +524,8 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           mutationDebounceMs: options.mutationDebounceMs,
           sleep: options.sleep,
           timer: options.timer,
-        }),
+        });
+      },
     );
   }
 
@@ -541,8 +560,15 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
     settings: services.settings,
     sqliteEngine: services.sqliteEngine,
     logger,
+    isAgentControlEnabled: () => services.worldbook.getAgentControlMode() === 'agent',
+    resolveBlockedWorldbookEntries: () => {
+      const pending = completionCompatRef.current?.getPendingBlockedWorldbookKeys();
+      return pending ?? new Set<string>();
+    },
   });
   completionCompatRef.current = completionCompat;
+
+  let unsubPostChatSave: (() => void) | null = null;
 
   let status: AppLifecycleStatus = 'created';
   let startPromise: Promise<void> | null = null;
@@ -584,6 +610,16 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       // 4. Start host event router & completion compatibility interceptor.
       services.eventRouter.start();
       completionCompat.start();
+      if (!unsubPostChatSave && typeof services.host.onPostChatSave === 'function') {
+        unsubPostChatSave = services.host.onPostChatSave(persisted => {
+          if (!persisted) return;
+          settlePlotDraft({
+            host: services.host,
+            chatId: services.host.getChatId(),
+            isolationKey: services.settings.getActiveIsolationCode(),
+          });
+        });
+      }
 
       // 5. Optionally mount public API onto host window.
       if (shouldMountGlobal && options.publicApiFactory) {
@@ -650,6 +686,10 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       if (status === 'disposed') return;
       status = 'disposed';
 
+      if (unsubPostChatSave) {
+        unsubPostChatSave();
+        unsubPostChatSave = null;
+      }
       completionCompat.dispose();
       services.eventRouter.stop();
 

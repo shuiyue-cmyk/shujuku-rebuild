@@ -41,9 +41,13 @@ export {
 
 export {
   ProviderResponseError,
+  DEFAULT_UNIQUE_SESSION_HEADER_NAME,
   sanitizeProviderErrorText,
   isRetryableHttpStatus,
+  stripManagedClientHeaders,
+  applyNonPrefillSupport,
   buildOpencodeSessionHeader,
+  buildUniqueSessionHeader,
   buildCustomIncludeHeaderLines,
   buildProtocolRequest,
   buildTavernProxyRequest,

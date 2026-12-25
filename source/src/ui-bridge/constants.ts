@@ -27,8 +27,8 @@ const VALID_TT_MOBILE_SURFACES: ReadonlySet<string> = new Set<string>(
 
 export const DEFAULT_AUTO_UPDATE_FREQUENCY = 1;
 export const DEFAULT_AUTO_UPDATE_THRESHOLD = 3;
-export const DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD = 0;
-export const DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH = 50;
+export const DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD = 500;
+export const DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH = 500;
 
 export type DecisionProvider = 'openrouter' | 'siliconflow';
 

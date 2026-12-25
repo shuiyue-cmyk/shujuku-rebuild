@@ -193,4 +193,93 @@ describe('SettingsStorageBridge', () => {
     expect('__userscripts' in extEmpty).toBe(false);
     expect(LEGACY_SETTINGS_NAMESPACE in extEmpty).toBe(false);
   });
+
+  it('falls back read-only to shujuku_v120_config_v1 IndexedDB when extensionSettings lacks legacy data', async () => {
+    const legacyStore = new Map<string, unknown>([
+      ['shujuku_v120_global_meta_v1', JSON.stringify({ activeIsolationCode: 'idb-slot' })],
+      ['shujuku_v120_template_presets_v1', JSON.stringify({ version: 1, presets: { A: { templateStr: '{}' } } })],
+    ]);
+    const openedNames: string[] = [];
+    const fakeLegacyDb = {
+      objectStoreNames: { contains: (name: string) => name === 'kv' },
+      close: vi.fn(),
+      transaction: () => ({
+        objectStore: () => ({
+          getAllKeys: () => {
+            const req = {
+              result: Array.from(legacyStore.keys()),
+              error: null,
+              onsuccess: null as ((ev: Event) => unknown) | null,
+              onerror: null as ((ev: Event) => unknown) | null,
+            };
+            queueMicrotask(() => req.onsuccess?.(new Event('success')));
+            return req;
+          },
+          getAll: () => {
+            const req = {
+              result: Array.from(legacyStore.values()),
+              error: null,
+              onsuccess: null as ((ev: Event) => unknown) | null,
+              onerror: null as ((ev: Event) => unknown) | null,
+            };
+            queueMicrotask(() => req.onsuccess?.(new Event('success')));
+            return req;
+          },
+        }),
+      }),
+    };
+    const factory = {
+      open: (name: string) => {
+        openedNames.push(name);
+        const req = {
+          result: fakeLegacyDb,
+          error: null,
+          transaction: { abort: vi.fn() },
+          onupgradeneeded: null as ((ev: Event) => unknown) | null,
+          onsuccess: null as ((ev: Event) => unknown) | null,
+          onerror: null as ((ev: Event) => unknown) | null,
+        };
+        queueMicrotask(() => req.onsuccess?.(new Event('success')));
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const { host } = createHost({});
+    const bridge = new SettingsStorageBridge({ host, indexedDb: factory });
+    const legacy = await bridge.readLegacySettingsRaw();
+    expect(openedNames).toContain('shujuku_v120_config_v1');
+    expect(legacy).toEqual({
+      shujuku_v120_global_meta_v1: JSON.stringify({ activeIsolationCode: 'idb-slot' }),
+      shujuku_v120_template_presets_v1: JSON.stringify({ version: 1, presets: { A: { templateStr: '{}' } } }),
+    });
+    expect(fakeLegacyDb.close).toHaveBeenCalledTimes(1);
+    bridge.dispose();
+  });
+
+  it('does not create stores when legacy IndexedDB does not exist', async () => {
+    const abortSpy = vi.fn();
+    const factory = {
+      open: () => {
+        const req = {
+          result: { objectStoreNames: { contains: () => false }, close: vi.fn() },
+          error: null,
+          transaction: { abort: abortSpy },
+          onupgradeneeded: null as ((ev: Event) => unknown) | null,
+          onsuccess: null as ((ev: Event) => unknown) | null,
+          onerror: null as ((ev: Event) => unknown) | null,
+        };
+        queueMicrotask(() => {
+          req.onupgradeneeded?.(new Event('upgradeneeded'));
+          req.onerror?.(new Event('error'));
+        });
+        return req;
+      },
+    } as unknown as IDBFactory;
+
+    const { host } = createHost({});
+    const bridge = new SettingsStorageBridge({ host, indexedDb: factory });
+    expect(await bridge.readLegacySettingsRaw()).toBeNull();
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    bridge.dispose();
+  });
 });

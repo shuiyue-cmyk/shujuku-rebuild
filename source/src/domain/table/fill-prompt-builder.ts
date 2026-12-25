@@ -14,8 +14,9 @@ import { isAiFloor } from '../../core/ai-floor';
 import type { ChatMessageRecord } from '../../core/contracts';
 import { resolvePhysicalTableName } from '../../core/sheet-identity';
 import { generateFallbackDDL } from '../../core/sql-ddl';
-import { isSheetKey, type TableCatalog, type TableCellValue, type TableSheet } from '../../core/table-model';
+import { getSortedSheets, isSheetKey, type TableCatalog, type TableCellValue, type TableSheet } from '../../core/table-model';
 import type { AiChatMessage, AiMessageRole, FillGroupPlan } from '../contracts';
+import { filterFlightModeHiddenRows } from './flight-mode';
 
 export interface BoundaryRulePair {
   readonly start: string;
@@ -37,14 +38,21 @@ export interface BuildTableFillMessagesOptions {
   readonly chat: readonly ChatMessageRecord[];
   readonly physicalTableNames?: ReadonlyMap<string, string>;
   readonly contextDepth?: number;
-  readonly tableEditLastPairOnly?: boolean;
   readonly tableContextExtractRules?: readonly BoundaryRulePair[];
   readonly tableContextExcludeRules?: readonly BoundaryRulePair[];
   readonly charCardPrompt?: string | readonly CharCardPromptSegment[];
   readonly worldbookText?: string;
+  /** Worldbook text excluding DB-generated entries (`$9`). Falls back to `worldbookText` when omitted. */
+  readonly nonDbWorldbookText?: string;
+  /** Latest plot progression history text (`$6`). */
+  readonly lastPlotHistory?: string;
   readonly extraHint?: string;
   readonly userName?: string;
+  /** User persona description (`$U`, falling back to `userName` when empty). */
+  readonly personaDescription?: string;
   readonly characterDescription?: string;
+  /** Optional hidden chronicle row IDs from flight mode (filtered out of prompt projection). */
+  readonly hiddenChronicleRowIds?: readonly string[];
   /** Optional inclusive upper bound on `chat` message indices (used for catch-up waves). */
   readonly maxContextMessageIndex?: number;
 }
@@ -99,32 +107,83 @@ function safeResolvePhysicalName(
   }
 }
 
+function pushRulePair(
+  rules: BoundaryRulePair[],
+  seen: Set<string>,
+  start: string,
+  end: string,
+): void {
+  const s = start.trim();
+  const e = end.trim();
+  if (!s || !e) return;
+  const dedupKey = `${s}\u0000${e}`;
+  if (seen.has(dedupKey)) return;
+  seen.add(dedupKey);
+  rules.push({ start: s, end: e });
+}
+
+function expandTagTokens(tagsRaw: unknown): BoundaryRulePair[] {
+  const rawTokens: string[] = [];
+  if (typeof tagsRaw === 'string') {
+    for (const part of tagsRaw.split(/[,，;；\r\n]+/)) {
+      const trimmed = part.trim();
+      if (trimmed) rawTokens.push(trimmed);
+    }
+  } else if (Array.isArray(tagsRaw)) {
+    for (const item of tagsRaw) {
+      if (typeof item === 'string' && item.trim()) {
+        rawTokens.push(item.trim());
+      }
+    }
+  }
+
+  const pairs: BoundaryRulePair[] = [];
+  for (const token of rawTokens) {
+    // Strip wrapping angle brackets if caller passed `<tag>` instead of `tag`.
+    let tagName = token;
+    if (tagName.startsWith('<') && tagName.endsWith('>') && tagName.length > 2) {
+      tagName = tagName.slice(1, -1).trim();
+    }
+    if (tagName.startsWith('/')) {
+      tagName = tagName.slice(1).trim();
+    }
+    if (!tagName) continue;
+    pairs.push({ start: `<${tagName}>`, end: `</${tagName}>` });
+  }
+  return pairs;
+}
+
 /**
  * Parses boundary rule pairs safely from untrusted profile settings.
+ * Optionally merges `tagsRaw` (e.g. `tableContextExtractTags` / `tableContextExcludeTags`),
+ * expanding each tag name into `{ start: '<tag>', end: '</tag>' }`.
  */
-export function parseBoundaryRulePairs(raw: unknown): BoundaryRulePair[] {
-  if (!Array.isArray(raw)) return [];
+export function parseBoundaryRulePairs(raw: unknown, tagsRaw?: unknown): BoundaryRulePair[] {
   const rules: BoundaryRulePair[] = [];
   const seen = new Set<string>();
 
-  for (const item of raw) {
-    let start = '';
-    let end = '';
-    if (typeof item === 'string') {
-      const idx = item.indexOf('|');
-      if (idx > 0) {
-        start = item.slice(0, idx).trim();
-        end = item.slice(idx + 1).trim();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      let start = '';
+      let end = '';
+      if (typeof item === 'string') {
+        const idx = item.indexOf('|');
+        if (idx > 0) {
+          start = item.slice(0, idx).trim();
+          end = item.slice(idx + 1).trim();
+        }
+      } else if (isPlainRecord(item)) {
+        start = String(item['start'] ?? item['begin'] ?? item['open'] ?? '').trim();
+        end = String(item['end'] ?? item['close'] ?? item['finish'] ?? '').trim();
       }
-    } else if (isPlainRecord(item)) {
-      start = String(item['start'] ?? item['begin'] ?? item['open'] ?? '').trim();
-      end = String(item['end'] ?? item['close'] ?? item['finish'] ?? '').trim();
+      pushRulePair(rules, seen, start, end);
     }
-    if (!start || !end) continue;
-    const dedupKey = `${start}\u0000${end}`;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    rules.push({ start, end });
+  }
+
+  if (tagsRaw !== undefined && tagsRaw !== null) {
+    for (const pair of expandTagTokens(tagsRaw)) {
+      pushRulePair(rules, seen, pair.start, pair.end);
+    }
   }
 
   return rules;
@@ -242,14 +301,13 @@ export function applyContextBoundaryRules(
 }
 
 /**
- * Selects conversation messages respecting `tableEditLastPairOnly` or
- * AI-floor `contextDepth` (counted strictly with `isAiFloor`).
+ * Selects conversation messages respecting AI-floor `contextDepth`
+ * (counted strictly with `isAiFloor`).
  */
 export function selectContextMessages(
   chat: readonly ChatMessageRecord[],
   options: {
     readonly contextDepth?: number;
-    readonly tableEditLastPairOnly?: boolean;
     readonly maxContextMessageIndex?: number;
   } = {},
 ): ChatMessageRecord[] {
@@ -261,21 +319,6 @@ export function selectContextMessages(
   if (upperBound < 0) return [];
 
   const sliced = chat.slice(0, upperBound + 1);
-
-  if (options.tableEditLastPairOnly === true) {
-    let lastAiIdx = -1;
-    for (let i = sliced.length - 1; i >= 0; i -= 1) {
-      if (isAiFloor(sliced[i])) {
-        lastAiIdx = i;
-        break;
-      }
-    }
-    if (lastAiIdx === -1) {
-      return sliced.filter(msg => !msg.is_system).slice(-2);
-    }
-    const startIdx = lastAiIdx > 0 && sliced[lastAiIdx - 1]?.is_user ? lastAiIdx - 1 : lastAiIdx;
-    return sliced.slice(startIdx, lastAiIdx + 1);
-  }
 
   const rawDepth = options.contextDepth;
   const depth =
@@ -403,6 +446,31 @@ export function serializeTargetSheetsForFill(
   return sections.join('\n\n');
 }
 
+function serializeSingleSheetForPlaceholder(
+  sheetKey: string,
+  sheet: TableSheet,
+  physicalTableNames?: ReadonlyMap<string, string>,
+): string {
+  const physicalName = safeResolvePhysicalName(sheet, sheetKey, physicalTableNames);
+  const headers: readonly TableCellValue[] =
+    sheet.content[0] && sheet.content[0].length > 0 ? sheet.content[0] : ['row_id'];
+  const lines: string[] = [
+    `### Table: ${sheet.name} (${sheetKey})`,
+    `Physical table name: ${physicalName}`,
+    `Columns: ${formatCellList(headers)}`,
+  ];
+  const dataRows = sheet.content.slice(1);
+  if (dataRows.length === 0) {
+    lines.push('Rows (0): (empty)');
+  } else {
+    lines.push(`Rows (${dataRows.length}):`);
+    for (const row of dataRows) {
+      lines.push(`  ${formatCellList(row)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 interface SubstitutionResult {
   readonly text: string;
   readonly usedTables: boolean;
@@ -417,23 +485,37 @@ function substitutePlaceholders(
     readonly tablesText: string;
     readonly contextText: string;
     readonly worldbookText: string;
+    readonly nonDbWorldbookText: string;
+    readonly lastPlotHistory: string;
     readonly extraHint: string;
-    readonly userName: string;
+    readonly userLabel: string;
     readonly characterDescription: string;
+    readonly tableTextsByName: ReadonlyMap<string, string>;
   },
 ): SubstitutionResult {
   const usedTables = template.includes('$0');
   const usedContext = template.includes('$1');
-  const usedWorldbook = template.includes('$4');
+  const usedWorldbook = template.includes('$4') || template.includes('$9');
   const usedExtraHint = template.includes('$8');
 
-  const text = template
+  let text = template
     .split('$0').join(values.tablesText)
     .split('$1').join(values.contextText)
     .split('$4').join(values.worldbookText)
+    .split('$6').join(values.lastPlotHistory)
     .split('$8').join(values.extraHint)
-    .split('$U').join(values.userName)
+    .split('$9').join(values.nonDbWorldbookText)
+    .split('$U').join(values.userLabel)
     .split('$C').join(values.characterDescription);
+
+  if (text.includes('{{')) {
+    for (const [tableName, tableText] of values.tableTextsByName.entries()) {
+      const token = `{{${tableName}}}`;
+      if (text.includes(token)) {
+        text = text.split(token).join(tableText);
+      }
+    }
+  }
 
   return { text, usedTables, usedContext, usedWorldbook, usedExtraHint };
 }
@@ -481,16 +563,39 @@ function buildFallbackSupplementalBlocks(
  * Builds production-grade `AiChatMessage[]` for table-fill AI requests.
  */
 export function buildTableFillMessages(options: BuildTableFillMessagesOptions): AiChatMessage[] {
+  const effectiveCatalog =
+    options.hiddenChronicleRowIds && options.hiddenChronicleRowIds.length > 0
+      ? filterFlightModeHiddenRows(options.catalog, options.hiddenChronicleRowIds)
+      : options.catalog;
+
   const contextMessages = selectContextMessages(options.chat, {
     contextDepth: options.contextDepth ?? options.group.contextDepth,
-    tableEditLastPairOnly: options.tableEditLastPairOnly,
     maxContextMessageIndex: options.maxContextMessageIndex,
   });
+
+  const worldbookText = (options.worldbookText ?? '').trim();
+  const nonDbWorldbookText =
+    options.nonDbWorldbookText !== undefined
+      ? options.nonDbWorldbookText.trim()
+      : worldbookText;
+  const personaText = (options.personaDescription ?? '').trim();
+  const userNameText = (options.userName ?? '').trim();
+  const userLabel = personaText || userNameText;
+
+  const tableTextsByName = new Map<string, string>();
+  for (const { sheetKey, sheet } of getSortedSheets(effectiveCatalog)) {
+    if (sheet.name && !tableTextsByName.has(sheet.name)) {
+      tableTextsByName.set(
+        sheet.name,
+        serializeSingleSheetForPlaceholder(sheetKey, sheet, options.physicalTableNames),
+      );
+    }
+  }
 
   const values = {
     tablesText: serializeTargetSheetsForFill(
       options.group,
-      options.catalog,
+      effectiveCatalog,
       options.physicalTableNames,
     ),
     contextText: formatConversationContext(
@@ -498,10 +603,13 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
       options.tableContextExtractRules,
       options.tableContextExcludeRules,
     ),
-    worldbookText: (options.worldbookText ?? '').trim(),
+    worldbookText,
+    nonDbWorldbookText,
+    lastPlotHistory: (options.lastPlotHistory ?? '').trim(),
     extraHint: (options.extraHint ?? '').trim(),
-    userName: (options.userName ?? '').trim(),
+    userLabel,
     characterDescription: (options.characterDescription ?? '').trim(),
+    tableTextsByName,
   };
 
   // 1. User-configured segment array prompt (`charCardPrompt`)

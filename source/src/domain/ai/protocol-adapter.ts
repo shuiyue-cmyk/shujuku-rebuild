@@ -346,6 +346,147 @@ export function buildOpencodeSessionHeader(
   return result;
 }
 
+// ─── Managed Client Spoofing Headers (mirrored from client-header-presets.ts) ─
+
+/**
+ * Header names (lowercase) managed by client spoofing presets and stripped
+ * when `publicServiceMode === true`.
+ */
+const MANAGED_CLIENT_HEADER_KEYS: ReadonlySet<string> = new Set([
+  'user-agent',
+  'x-app',
+  'http-referer',
+  'x-title',
+  'x-openrouter-title',
+  'originator',
+  'app-code',
+  'anthropic-beta',
+  'session_id',
+  'version',
+]);
+
+const MANAGED_CLIENT_HEADER_PREFIXES: readonly string[] = [
+  'x-stainless-',
+  'x-client-',
+];
+
+function isManagedClientHeader(headerName: string): boolean {
+  const lower = headerName.trim().toLowerCase();
+  if (!lower) return false;
+  if (MANAGED_CLIENT_HEADER_KEYS.has(lower)) return true;
+  return MANAGED_CLIENT_HEADER_PREFIXES.some(prefix => lower.startsWith(prefix));
+}
+
+/**
+ * Returns a copy of `headers` with all managed client-spoofing headers removed
+ * (case-insensitive). Used when `preset.publicServiceMode === true`.
+ */
+export function stripManagedClientHeaders(
+  headers: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const cleaned: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (isManagedClientHeader(key)) continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
+// ─── Unique Session Header ──────────────────────────────────────────────────
+
+export const DEFAULT_UNIQUE_SESSION_HEADER_NAME = 'x-unbirthdb-session';
+
+const RESERVED_UNIQUE_SESSION_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy-authorization',
+  'host',
+  'content-type',
+  'content-length',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-goog-api-key',
+  'x-csrf-token',
+  'csrf-token',
+  'anthropic-version',
+  'anthropic-dangerous-direct-browser-access',
+]);
+
+function resolveUniqueSessionHeaderName(value: unknown): string {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) return DEFAULT_UNIQUE_SESSION_HEADER_NAME;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(trimmed)) return DEFAULT_UNIQUE_SESSION_HEADER_NAME;
+  if (RESERVED_UNIQUE_SESSION_HEADER_NAMES.has(trimmed.toLowerCase())) {
+    return DEFAULT_UNIQUE_SESSION_HEADER_NAME;
+  }
+  return trimmed;
+}
+
+function resolveUniqueSessionFeatureKey(namespace: string | undefined): string {
+  const raw = (namespace ?? '').trim().toLowerCase();
+  if (raw.startsWith('cont-')) return 'continuation';
+  return normalizeNamespace(raw) || 'default';
+}
+
+/**
+ * Returns a copy of `existingHeaders` with a deterministic session UUID header
+ * attached when `preset.uniqueSessionHeaderEnabled === true` and the caller
+ * did not already supply the same header (case-insensitive).
+ */
+export function buildUniqueSessionHeader(
+  preset: Pick<ApiPresetConfig, 'endpoint' | 'model' | 'uniqueSessionHeaderEnabled' | 'uniqueSessionHeaderName'>,
+  namespace: string | undefined,
+  model: string,
+  existingHeaders: Readonly<Record<string, string>>,
+  sessionScope?: string,
+): Record<string, string> {
+  const result: Record<string, string> = { ...existingHeaders };
+  if (preset.uniqueSessionHeaderEnabled !== true) {
+    return result;
+  }
+
+  const headerName = resolveUniqueSessionHeaderName(preset.uniqueSessionHeaderName);
+  const targetLower = headerName.toLowerCase();
+  for (const key of Object.keys(result)) {
+    if (key.toLowerCase() === targetLower) {
+      return result;
+    }
+  }
+
+  const scope =
+    (sessionScope ?? '').trim() ||
+    stripTrailingSlashes(preset.endpoint).toLowerCase() ||
+    'global';
+  const featureKey = resolveUniqueSessionFeatureKey(namespace);
+  const normalizedModel = normalizeModelForSession(model);
+  result[headerName] = formatDeterministicUuid(
+    `unbirthdb-session:v1\0${scope}\0${featureKey}\0${normalizedModel}`,
+  );
+  return result;
+}
+
+/**
+ * Rewrites `assistant` messages to `user` messages prefixed with `助手：\n`
+ * when `enabled === true` (for backends that do not support assistant prefill).
+ */
+export function applyNonPrefillSupport(
+  messages: readonly AiChatMessage[],
+  enabled?: boolean,
+): AiChatMessage[] {
+  if (enabled !== true) {
+    return messages.map(m => ({ role: m.role, content: m.content }));
+  }
+  return messages.map(m => {
+    if (m.role.toLowerCase() === 'assistant') {
+      return {
+        role: 'user',
+        content: `助手：\n${m.content}`,
+      };
+    }
+    return { role: m.role, content: m.content };
+  });
+}
+
 // ─── Request Building ───────────────────────────────────────────────────────
 
 export interface ProtocolRequestOptions {
@@ -354,6 +495,8 @@ export interface ProtocolRequestOptions {
   readonly maxTokens?: number;
   readonly topP?: number;
   readonly namespace?: string;
+  readonly expectJson?: boolean;
+  readonly sessionScope?: string;
 }
 
 export interface TavernProxyRequestOptions extends ProtocolRequestOptions {
@@ -420,6 +563,10 @@ export function buildCustomIncludeHeaderLines(options: {
   readonly requestHeadersRaw?: string;
   readonly customHeaders?: Readonly<Record<string, string>>;
   readonly includeBearerAuth?: boolean;
+  readonly publicServiceMode?: boolean;
+  readonly uniqueSessionHeaderEnabled?: boolean;
+  readonly uniqueSessionHeaderName?: string;
+  readonly sessionScope?: string;
 }): string {
   const entries = new Map<string, [string, string]>();
   const sanitizedKey = sanitizeHeaderValue(options.apiKey);
@@ -463,21 +610,126 @@ export function buildCustomIncludeHeaderLines(options: {
     entries.set(lower, [key, value]);
   }
 
-  const existingRecord: Record<string, string> = {};
+  let existingRecord: Record<string, string> = {};
   for (const [key, value] of entries.values()) {
     existingRecord[key] = value;
   }
-  const withSession = buildOpencodeSessionHeader(
+  const withOpencode = buildOpencodeSessionHeader(
     options.endpoint,
     options.namespace,
     options.model ?? '',
     existingRecord,
   );
-  if (withSession['x-opencode-session'] && !entries.has('x-opencode-session')) {
-    entries.set('x-opencode-session', ['x-opencode-session', withSession['x-opencode-session']]);
+  if (withOpencode['x-opencode-session'] && !entries.has('x-opencode-session')) {
+    entries.set('x-opencode-session', ['x-opencode-session', withOpencode['x-opencode-session']]);
+    existingRecord['x-opencode-session'] = withOpencode['x-opencode-session'];
+  }
+
+  if (options.uniqueSessionHeaderEnabled === true) {
+    const withUnique = buildUniqueSessionHeader(
+      {
+        endpoint: options.endpoint,
+        model: options.model ?? '',
+        uniqueSessionHeaderEnabled: true,
+        uniqueSessionHeaderName: options.uniqueSessionHeaderName,
+      },
+      options.namespace,
+      options.model ?? '',
+      existingRecord,
+      options.sessionScope,
+    );
+    for (const [key, value] of Object.entries(withUnique)) {
+      const lower = key.toLowerCase();
+      if (!entries.has(lower)) {
+        entries.set(lower, [key, value]);
+      }
+    }
+  }
+
+  if (options.publicServiceMode === true) {
+    for (const key of Array.from(entries.keys())) {
+      if (isManagedClientHeader(key)) {
+        entries.delete(key);
+      }
+    }
   }
 
   return Array.from(entries.values(), ([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+function finalizeDirectHeaders(
+  defaults: Readonly<Record<string, string>>,
+  preset: ApiPresetConfig,
+  options: ProtocolRequestOptions,
+): Record<string, string> {
+  const merged = mergeHeaders(defaults, preset.customHeaders);
+  const withOpencode = buildOpencodeSessionHeader(
+    preset.endpoint,
+    options.namespace,
+    preset.model,
+    merged,
+  );
+  const withUnique = buildUniqueSessionHeader(
+    preset,
+    options.namespace,
+    preset.model,
+    withOpencode,
+    options.sessionScope,
+  );
+  return preset.publicServiceMode === true
+    ? stripManagedClientHeaders(withUnique)
+    : withUnique;
+}
+
+function composeTavernIncludeBody(
+  rawBodyParams: string | undefined,
+  preset: ApiPresetConfig,
+  customApiFormat: string,
+  expectJson: boolean | undefined,
+): string {
+  const raw = rawBodyParams ?? '';
+  if (
+    preset.jsonFormatOutput !== true ||
+    expectJson !== true ||
+    (customApiFormat !== 'openai_compat' && customApiFormat !== 'openai_responses')
+  ) {
+    return raw;
+  }
+
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return JSON.stringify({ response_format: { type: 'json_object' } });
+  }
+
+  let parsed: unknown;
+  let parsedOk = false;
+  if (trimmed.startsWith('{')) {
+    try {
+      parsed = JSON.parse(trimmed) as unknown;
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+  }
+  if (!parsedOk) {
+    try {
+      parsed = parseYaml(trimmed) as unknown;
+      parsedOk = true;
+    } catch {
+      return raw;
+    }
+  }
+
+  if (!isRecord(parsed)) {
+    return raw;
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, 'response_format')) {
+    return raw;
+  }
+  return JSON.stringify({
+    response_format: { type: 'json_object' },
+    ...parsed,
+  });
 }
 
 function parseIncludeBodyObject(raw: string | undefined): Record<string, unknown> {
@@ -734,6 +986,10 @@ function buildOpenAiResponsesRequest(
     body.reasoning = { effort };
   }
 
+  if (preset.jsonFormatOutput === true && options.expectJson === true) {
+    body.response_format = { type: 'json_object' };
+  }
+
   const defaultHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -741,13 +997,7 @@ function buildOpenAiResponsesRequest(
     defaultHeaders.Authorization = `Bearer ${apiKey}`;
   }
 
-  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
-  const headers = buildOpencodeSessionHeader(
-    preset.endpoint,
-    options.namespace,
-    preset.model,
-    mergedHeaders,
-  );
+  const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
 
   return {
     url: resolveOpenAiResponsesUrl(preset.endpoint),
@@ -803,13 +1053,7 @@ function buildGeminiInteractionsRequest(
     defaultHeaders['x-goog-api-key'] = apiKey;
   }
 
-  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
-  const headers = buildOpencodeSessionHeader(
-    preset.endpoint,
-    options.namespace,
-    preset.model,
-    mergedHeaders,
-  );
+  const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
 
   return {
     url: resolveGeminiInteractionsUrl(preset.endpoint),
@@ -850,6 +1094,10 @@ function buildOpenAiRequest(
     body.reasoning_effort = effort;
   }
 
+  if (preset.jsonFormatOutput === true && options.expectJson === true) {
+    body.response_format = { type: 'json_object' };
+  }
+
   const defaultHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -857,13 +1105,7 @@ function buildOpenAiRequest(
     defaultHeaders.Authorization = `Bearer ${apiKey}`;
   }
 
-  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
-  const headers = buildOpencodeSessionHeader(
-    preset.endpoint,
-    options.namespace,
-    preset.model,
-    mergedHeaders,
-  );
+  const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
 
   return {
     url: resolveOpenAiUrl(preset.endpoint),
@@ -934,13 +1176,7 @@ function buildAnthropicRequest(
     defaultHeaders['x-api-key'] = apiKey;
   }
 
-  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
-  const headers = buildOpencodeSessionHeader(
-    preset.endpoint,
-    options.namespace,
-    preset.model,
-    mergedHeaders,
-  );
+  const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
 
   return {
     url: resolveAnthropicUrl(preset.endpoint),
@@ -1017,13 +1253,7 @@ function buildGeminiRequest(
     defaultHeaders['x-goog-api-key'] = apiKey;
   }
 
-  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
-  const headers = buildOpencodeSessionHeader(
-    preset.endpoint,
-    options.namespace,
-    preset.model,
-    mergedHeaders,
-  );
+  const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
 
   return {
     url: resolveGeminiUrl(preset.endpoint, preset.model, stream),
@@ -1047,6 +1277,8 @@ export function buildTavernProxyRequest(
   const customApiFormat = resolveCustomApiFormat(preset);
   const sanitizedKey = sanitizeHeaderValue(preset.apiKey);
 
+  const preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+
   const includeHeaders = buildCustomIncludeHeaderLines({
     endpoint: preset.endpoint,
     apiKey: sanitizedKey,
@@ -1055,15 +1287,26 @@ export function buildTavernProxyRequest(
     requestHeadersRaw: preset.requestHeadersRaw,
     customHeaders: preset.customHeaders,
     includeBearerAuth: true,
+    publicServiceMode: preset.publicServiceMode,
+    uniqueSessionHeaderEnabled: preset.uniqueSessionHeaderEnabled,
+    uniqueSessionHeaderName: preset.uniqueSessionHeaderName,
+    sessionScope: options.sessionScope,
   });
 
   const promptPostProcessing =
-    preset.promptPostProcessing !== undefined
-      ? preset.promptPostProcessing.trim()
-      : 'strict';
+    preset.promptPostProcessing === undefined
+      ? 'strict'
+      : preset.promptPostProcessing.trim();
+
+  const includeBody = composeTavernIncludeBody(
+    preset.bodyParams,
+    preset,
+    customApiFormat,
+    options.expectJson,
+  );
 
   const body: Record<string, unknown> = {
-    messages: messages.map(m => ({ role: m.role, content: m.content })),
+    messages: preparedMessages.map(m => ({ role: m.role, content: m.content })),
     model: preset.model,
     max_tokens: maxTokens,
     temperature,
@@ -1076,7 +1319,7 @@ export function buildTavernProxyRequest(
     include_reasoning: false,
     enable_web_search: false,
     request_images: false,
-    ...(promptPostProcessing ? { custom_prompt_post_processing: promptPostProcessing } : {}),
+    custom_prompt_post_processing: promptPostProcessing,
     preserve_multiple_system: preset.preserveMultipleSystem !== false,
     ...(customApiFormat === 'claude_messages' || customApiFormat === 'gemini_generate_content'
       ? { use_sysprompt: true }
@@ -1085,7 +1328,7 @@ export function buildTavernProxyRequest(
     proxy_password: sanitizedKey,
     custom_url: sanitizedKey ? '' : preset.endpoint,
     custom_include_headers: includeHeaders,
-    custom_include_body: preset.bodyParams ?? '',
+    custom_include_body: includeBody,
     custom_exclude_body: normalizeExcludeBodyForTavern(preset.excludeBodyParams),
   };
 
@@ -1116,20 +1359,21 @@ export function buildProtocolRequest(
   messages: readonly AiChatMessage[],
   options: ProtocolRequestOptions = {},
 ): ProtocolRequest {
+  const preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
   if (preset.customApiFormat === 'openai_responses') {
-    return buildOpenAiResponsesRequest(preset, messages, options);
+    return buildOpenAiResponsesRequest(preset, preparedMessages, options);
   }
   if (preset.customApiFormat === 'gemini_interactions') {
-    return buildGeminiInteractionsRequest(preset, messages, options);
+    return buildGeminiInteractionsRequest(preset, preparedMessages, options);
   }
   switch (preset.protocol) {
     case 'anthropic':
-      return buildAnthropicRequest(preset, messages, options);
+      return buildAnthropicRequest(preset, preparedMessages, options);
     case 'gemini':
-      return buildGeminiRequest(preset, messages, options);
+      return buildGeminiRequest(preset, preparedMessages, options);
     case 'openai':
     case 'custom':
-      return buildOpenAiRequest(preset, messages, options);
+      return buildOpenAiRequest(preset, preparedMessages, options);
   }
 }
 
@@ -1386,13 +1630,15 @@ export function parseProtocolJsonResponse(
 }
 
 /**
- * Parses an SSE streaming `Response` across OpenAI/custom, Anthropic, and Gemini.
+ * Parses an SSE streaming `Response` across OpenAI/custom, OpenAI Responses,
+ * Anthropic, Gemini generateContent, and Gemini Interactions.
  * Calls `onToken` for each decoded text delta chunk as it arrives.
  */
 export async function parseProtocolSseStream(
   protocol: ApiProtocolFormat,
   response: Response,
   onToken?: (chunk: string) => void,
+  customApiFormat?: string,
 ): Promise<ParsedProtocolResponse> {
   if (!response.body) {
     return { content: '' };
@@ -1402,11 +1648,55 @@ export async function parseProtocolSseStream(
   const decoder = new TextDecoder('utf-8');
 
   let buffer = '';
+  let currentEvent = '';
   let content = '';
   let reasoningContent = '';
   let usage: AiUsageMetadata | undefined;
   let finishReason: string | undefined;
   let stopped = false;
+
+  const extractResponsesOutputText = (responsePayload: Record<string, unknown>): string => {
+    let text = '';
+    if (Array.isArray(responsePayload.output)) {
+      for (const item of responsePayload.output) {
+        if (!isRecord(item)) continue;
+        if (item.type === 'message' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (
+              isRecord(part) &&
+              (part.type === 'output_text' || part.type === 'text') &&
+              typeof part.text === 'string'
+            ) {
+              text += part.text;
+            }
+          }
+        }
+      }
+    }
+    if (!text && typeof responsePayload.output_text === 'string') {
+      text = responsePayload.output_text;
+    }
+    return text;
+  };
+
+  const extractInteractionsOutputText = (container: Record<string, unknown>): string => {
+    const steps = Array.isArray(container.outputs)
+      ? container.outputs
+      : Array.isArray(container.steps)
+        ? container.steps
+        : null;
+    if (!steps) return '';
+    let text = '';
+    for (const step of steps) {
+      if (!isRecord(step)) continue;
+      if (step.type === 'model_output') {
+        text += textFromContent(step.content);
+      } else if (step.type === 'text' && typeof step.text === 'string') {
+        text += step.text;
+      }
+    }
+    return text;
+  };
 
   const processEventData = (dataPayload: string): void => {
     const trimmed = dataPayload.trim();
@@ -1432,8 +1722,133 @@ export async function parseProtocolSseStream(
       return;
     }
 
+    const eventType =
+      typeof parsed.type === 'string' && parsed.type.length > 0
+        ? parsed.type
+        : typeof parsed.event_type === 'string' && parsed.event_type.length > 0
+          ? parsed.event_type
+          : currentEvent;
+
+    // OpenAI Responses SSE format
+    if (customApiFormat === 'openai_responses' || eventType.startsWith('response.')) {
+      if (eventType === 'response.output_text.delta') {
+        if (typeof parsed.delta === 'string' && parsed.delta.length > 0) {
+          content += parsed.delta;
+          onToken?.(parsed.delta);
+        }
+        return;
+      }
+      if (
+        eventType === 'response.reasoning_summary_text.delta' ||
+        eventType === 'response.reasoning_text.delta'
+      ) {
+        if (typeof parsed.delta === 'string' && parsed.delta.length > 0) {
+          reasoningContent += parsed.delta;
+        }
+        return;
+      }
+      if (eventType === 'response.completed' || eventType === 'response.incomplete') {
+        const respObj = isRecord(parsed.response) ? parsed.response : undefined;
+        usage = mergeUsage(usage, extractUsageMetadata(respObj?.usage ?? parsed.usage));
+        const rawStatus = respObj?.status ?? parsed.status;
+        if (eventType === 'response.incomplete' || rawStatus === 'incomplete') {
+          finishReason = 'length';
+        } else if (rawStatus === 'completed') {
+          finishReason = 'stop';
+        } else if (typeof rawStatus === 'string' && rawStatus.length > 0) {
+          finishReason = rawStatus;
+        }
+        if (content.length === 0 && respObj) {
+          const fallbackText = extractResponsesOutputText(respObj);
+          if (fallbackText.length > 0) {
+            content += fallbackText;
+            onToken?.(fallbackText);
+          }
+        }
+        stopped = true;
+        return;
+      }
+      if (customApiFormat === 'openai_responses') {
+        return;
+      }
+    }
+
+    // Gemini Interactions SSE format
+    if (
+      customApiFormat === 'gemini_interactions' ||
+      eventType === 'content.delta' ||
+      eventType === 'interaction.complete' ||
+      eventType === 'interaction.completed' ||
+      eventType === 'step.start' ||
+      eventType === 'step.delta'
+    ) {
+      if (eventType === 'content.delta') {
+        const delta = isRecord(parsed.delta) ? parsed.delta : undefined;
+        if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+          content += delta.text;
+          onToken?.(delta.text);
+        } else if (delta?.type === 'thought' || delta?.type === 'thought_summary') {
+          const thoughtText =
+            typeof delta.text === 'string'
+              ? delta.text
+              : typeof delta.thought === 'string'
+                ? delta.thought
+                : textFromContent(delta.summary);
+          if (thoughtText.length > 0) {
+            reasoningContent += thoughtText;
+          }
+        }
+        return;
+      }
+      if (eventType === 'step.start') {
+        const step = isRecord(parsed.step) ? parsed.step : undefined;
+        if (step?.type === 'model_output' && Array.isArray(step.content)) {
+          for (const block of step.content) {
+            if (isRecord(block) && block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+              content += block.text;
+              onToken?.(block.text);
+            }
+          }
+        }
+        return;
+      }
+      if (eventType === 'step.delta') {
+        const delta = isRecord(parsed.delta) ? parsed.delta : undefined;
+        if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+          content += delta.text;
+          onToken?.(delta.text);
+        } else if (delta?.type === 'thought' && typeof delta.text === 'string' && delta.text.length > 0) {
+          reasoningContent += delta.text;
+        }
+        return;
+      }
+      if (eventType === 'interaction.complete' || eventType === 'interaction.completed') {
+        const interaction = isRecord(parsed.interaction) ? parsed.interaction : undefined;
+        usage = mergeUsage(usage, extractUsageMetadata(interaction?.usage ?? parsed.usage));
+        const rawStatus = interaction?.status ?? parsed.status;
+        if (rawStatus === 'incomplete' || rawStatus === 'requires_continuation') {
+          finishReason = 'length';
+        } else if (typeof rawStatus === 'string' && rawStatus.length > 0) {
+          finishReason = rawStatus;
+        }
+        if (content.length === 0) {
+          const fallbackText =
+            (interaction ? extractInteractionsOutputText(interaction) : '') ||
+            extractInteractionsOutputText(parsed);
+          if (fallbackText.length > 0) {
+            content += fallbackText;
+            onToken?.(fallbackText);
+          }
+        }
+        stopped = true;
+        return;
+      }
+      if (customApiFormat === 'gemini_interactions') {
+        return;
+      }
+    }
+
     if (protocol === 'anthropic') {
-      const eventType = typeof parsed.type === 'string' ? parsed.type : '';
       if (eventType === 'message_start') {
         const message = isRecord(parsed.message) ? parsed.message : undefined;
         usage = mergeUsage(usage, extractUsageMetadata(message?.usage));
@@ -1510,6 +1925,14 @@ export async function parseProtocolSseStream(
     }
     for (const line of lines) {
       if (stopped) break;
+      if (line.trim().length === 0) {
+        currentEvent = '';
+        continue;
+      }
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+        continue;
+      }
       if (!line.startsWith('data:')) continue;
       processEventData(line.slice(5));
     }

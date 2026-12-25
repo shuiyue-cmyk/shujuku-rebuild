@@ -223,6 +223,80 @@ function extractGlobalMeta(
   };
 }
 
+function unwrapLegacyTemplateStr(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    if (isRecord(raw)) {
+      try {
+        return JSON.stringify(raw);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  let current = raw.trim();
+  if (!current) return null;
+  for (let depth = 0; depth < 2; depth += 1) {
+    try {
+      const parsed: unknown = JSON.parse(current);
+      if (typeof parsed === 'string') {
+        const next = parsed.trim();
+        if (!next) return null;
+        current = next;
+        continue;
+      }
+      break;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function normalizeLegacyTemplatePresetsContainer(
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!hasOwn(raw, 'presets') || !isRecord(raw['presets'])) {
+    return raw;
+  }
+  const rawPresets = raw['presets'];
+  const normalizedPresets: Record<string, unknown> = {};
+  for (const [name, entry] of Object.entries(rawPresets)) {
+    const trimmedName = name.trim();
+    if (!trimmedName) continue;
+    if (typeof entry === 'string') {
+      const unwrapped = unwrapLegacyTemplateStr(entry);
+      if (unwrapped !== null) {
+        normalizedPresets[trimmedName] = { templateStr: unwrapped, updatedAt: 0 };
+      }
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    const clonedEntry = deepCloneValue(entry);
+    if (hasOwn(clonedEntry, 'templateStr')) {
+      const unwrapped = unwrapLegacyTemplateStr(clonedEntry['templateStr']);
+      if (unwrapped !== null) {
+        clonedEntry['templateStr'] = unwrapped;
+      }
+    } else if (hasOwn(clonedEntry, 'templateJson')) {
+      const unwrapped = unwrapLegacyTemplateStr(clonedEntry['templateJson']);
+      if (unwrapped !== null) {
+        clonedEntry['templateJson'] = unwrapped;
+      }
+    } else if (hasOwn(clonedEntry, 'template')) {
+      const unwrapped = unwrapLegacyTemplateStr(clonedEntry['template']);
+      if (unwrapped !== null) {
+        clonedEntry['template'] = unwrapped;
+      }
+    }
+    normalizedPresets[trimmedName] = clonedEntry;
+  }
+  return {
+    ...raw,
+    presets: normalizedPresets,
+  };
+}
+
 /**
  * Strictly read-only migrator for legacy `shujuku_v120_*` settings storage.
  */
@@ -283,8 +357,8 @@ export class LegacySettingsMigrator {
       const parsedPresets = parseLegacyJsonRecord(rawNamespace[LEGACY_STORAGE_KEY_TEMPLATE_PRESETS]);
       if (!parsedPresets.ok) {
         warnings.push(`Failed to parse "${LEGACY_STORAGE_KEY_TEMPLATE_PRESETS}": ${parsedPresets.error ?? 'unknown error'}.`);
-      } else {
-        templatePresets = parsedPresets.value;
+      } else if (parsedPresets.value !== null) {
+        templatePresets = normalizeLegacyTemplatePresetsContainer(parsedPresets.value);
       }
     }
 

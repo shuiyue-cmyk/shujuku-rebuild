@@ -13,6 +13,7 @@ import {
   type TableRow,
   type TableSheet,
 } from '../../core/table-model';
+import type { EpochToken } from '../../core/contracts';
 import {
   emptyLockBucket,
   getLockScopeKey,
@@ -176,6 +177,24 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
   const pendingSpecialLockOverlay = new Map<string, boolean>();
   let overlayLockSeq = 0;
   let overlaySpecialSeq = 0;
+  let suppressTableUpdateDepth = 0;
+
+  const isSkipNotifyOption = (source: unknown): boolean => {
+    if (!isPlainRecord(source)) return false;
+    return toBooleanOption(
+      source['skipNotify'] ?? source['silent'] ?? source['isSilent'] ?? source['suppressNotify'],
+    );
+  };
+
+  const withOptionalSuppressNotify = async <T>(suppress: boolean, fn: () => Promise<T>): Promise<T> => {
+    if (!suppress) return fn();
+    suppressTableUpdateDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      suppressTableUpdateDepth = Math.max(0, suppressTableUpdateDepth - 1);
+    }
+  };
 
   const currentLockScopeKey = (): string => {
     const session = services.table.getSessionState();
@@ -375,6 +394,7 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
 
   const subscribeToTableEvents = (): (() => void) => {
     const unsubUpdate = services.table.onTableUpdated(event => {
+      if (suppressTableUpdateDepth > 0) return;
       notifyTableUpdate(event.persisted);
     });
     const unsubFillStart = services.table.onFillStart(() => {
@@ -565,7 +585,42 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         return false;
       }
       notifyTableFillStart();
-      return true;
+      const runner = services.table as unknown as {
+        runFillBatch?: (req?: { mode?: 'manual' }) => Promise<{ ok: boolean; epoch: EpochToken; groupsProcessed: number }>;
+      };
+      if (typeof runner.runFillBatch !== 'function') {
+        return true;
+      }
+      try {
+        const result = await runner.runFillBatch({ mode: 'manual' });
+        if (!result.ok) {
+          return false;
+        }
+        const catalog = services.table.getCatalog();
+        const isolationKey = getActiveIsolationCode(services);
+        if (catalog) {
+          const targetBook = typeof services.worldbook.resolveInjectionTarget === 'function'
+            ? await services.worldbook.resolveInjectionTarget()
+            : null;
+          if (targetBook) {
+            await services.worldbook.syncCatalogToWorldbook(catalog, targetBook, { isolationKey });
+          }
+          const chatId = services.host.getChatId();
+          if (
+            chatId
+            && (services.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal || services.vector.getConfig().enabled)
+          ) {
+            await services.vector.syncChronicleIndex({
+              chatId,
+              isolationKey,
+              catalog,
+            });
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
     },
 
     async exportTableSnapshotsAtMessages(messageIndices: unknown): Promise<PublicTableHistoryResult> {
@@ -709,7 +764,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         }
         updatedRow[colEntry.headerIndex] = toTableCellValue(nextVal);
 
-        await services.table.updateRow(sheetKey, rowId, updatedRow);
+        const skipNotify = isSkipNotifyOption(opts);
+        await withOptionalSuppressNotify(skipNotify, () => services.table.updateRow(sheetKey, rowId, updatedRow));
         return true;
       } catch {
         return false;
@@ -785,7 +841,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         );
         if (lockViolation) return false;
 
-        await services.table.updateRow(sheetKey, rowId, updatedRow);
+        const skipNotify = isSkipNotifyOption(opts) || isSkipNotifyOption(rawData);
+        await withOptionalSuppressNotify(skipNotify, () => services.table.updateRow(sheetKey, rowId, updatedRow));
         return true;
       } catch {
         return false;
@@ -833,7 +890,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
           }
         }
 
-        await services.table.insertRow(sheetKey, newRow);
+        const skipNotify = isSkipNotifyOption(opts) || isSkipNotifyOption(rawData);
+        await withOptionalSuppressNotify(skipNotify, () => services.table.insertRow(sheetKey, newRow));
         return true;
       } catch {
         return false;
@@ -868,7 +926,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         const rowId = normalizeRowIdText(row?.[0]);
         if (!rowId) return false;
 
-        await services.table.deleteRow(sheetKey, rowId);
+        const skipNotify = isSkipNotifyOption(opts);
+        await withOptionalSuppressNotify(skipNotify, () => services.table.deleteRow(sheetKey, rowId));
         return true;
       } catch {
         return false;
@@ -1035,28 +1094,45 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
     getSpecialIndexLockEnabled(sheetKey: unknown): boolean | null {
       const key = typeof sheetKey === 'string' ? sheetKey.trim() : '';
       if (!key) return null;
-      const overlay = pendingSpecialLockOverlay.get(key);
+      const scopeKey = currentLockScopeKey();
+      const overlay = pendingSpecialLockOverlay.get(lockOverlayKey(scopeKey, key));
       if (overlay !== undefined) return overlay;
-      return services.settings.getActiveProfile().specialIndexLocks[key] !== false;
+      const locks = services.settings.getActiveProfile().specialIndexLocks;
+      const scopedEntry = locks[scopeKey];
+      if (isPlainRecord(scopedEntry) && typeof scopedEntry[key] === 'boolean') {
+        return scopedEntry[key] as boolean;
+      }
+      const flatEntry = locks[key];
+      if (typeof flatEntry === 'boolean') {
+        return flatEntry;
+      }
+      return true;
     },
 
     setSpecialIndexLockEnabled(sheetKey: unknown, enabled: unknown): boolean {
       const key = typeof sheetKey === 'string' ? sheetKey.trim() : '';
       if (!key) return false;
       const flag = Boolean(enabled);
+      const scopeKey = currentLockScopeKey();
+      const oKey = lockOverlayKey(scopeKey, key);
       const seq = ++overlaySpecialSeq;
       const isolationCode = services.settings.getActiveIsolationCode();
-      pendingSpecialLockOverlay.set(key, flag);
+      pendingSpecialLockOverlay.set(oKey, flag);
 
       void services.settings
         .withWrite(draft => {
           const profile = draft.profiles[isolationCode];
           if (!profile) return;
-          profile.specialIndexLocks[key] = flag;
+          const existing = profile.specialIndexLocks[scopeKey];
+          const scopeMap: Record<string, boolean> = isPlainRecord(existing)
+            ? { ...(existing as Record<string, boolean>) }
+            : {};
+          scopeMap[key] = flag;
+          profile.specialIndexLocks[scopeKey] = scopeMap;
         })
         .finally(() => {
           if (overlaySpecialSeq === seq) {
-            pendingSpecialLockOverlay.delete(key);
+            pendingSpecialLockOverlay.delete(oKey);
           }
         });
       return true;

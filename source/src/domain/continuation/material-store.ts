@@ -1,8 +1,8 @@
 /**
  * domain/continuation/material-store.ts — Instance-scoped continuation material
- * store, placeholder resolver, and read-only table catalog formatter.
+ * store isolated per `chatId`, placeholder resolver, and read-only table catalog formatter.
  *
- * Zero global mutable state, zero side-effect imports, zero legacy dependencies.
+ * Zero global mutable state, zero side-effect imports, zero `any`.
  */
 
 import { getSortedSheets, type TableCatalog, type TableCellValue } from '../../core/table-model';
@@ -20,12 +20,18 @@ export interface FormatCatalogSummaryOptions {
   readonly maxTotalChars?: number;
 }
 
+const DEFAULT_CHAT_SCOPE = '__default__';
 const DEFAULT_MAX_ROWS_PER_SHEET = 10;
 const DEFAULT_MAX_CELL_CHARS = 80;
 const DEFAULT_MAX_TOTAL_CHARS = 4000;
 
 const PLACEHOLDER_PATTERN = /\{\{\s*([^{}]+?)\s*\}\}/g;
 const MATERIAL_PREFIX = 'material:';
+
+function normalizeChatScope(chatId?: string | null): string {
+  const trimmed = typeof chatId === 'string' ? chatId.trim() : '';
+  return trimmed || DEFAULT_CHAT_SCOPE;
+}
 
 function cloneMaterial(material: ContinuationMaterial): ContinuationMaterial {
   return {
@@ -138,13 +144,31 @@ export function formatReadOnlyCatalogSummary(
 }
 
 /**
- * Instance-scoped store managing `ContinuationMaterial` entries used to build
- * continuation outlines and turn prompts.
+ * Instance-scoped store managing `ContinuationMaterial` entries isolated by `chatId`.
  */
 export class ContinuationMaterialStore {
-  private readonly materials = new Map<string, ContinuationMaterial>();
+  private activeChatScope: string = DEFAULT_CHAT_SCOPE;
+  private readonly materialsByChat = new Map<string, Map<string, ContinuationMaterial>>();
 
-  upsert(material: ContinuationMaterial): void {
+  private getScopeMap(chatId?: string | null, createIfMissing = false): Map<string, ContinuationMaterial> | undefined {
+    const scope = chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId);
+    let map = this.materialsByChat.get(scope);
+    if (!map && createIfMissing) {
+      map = new Map<string, ContinuationMaterial>();
+      this.materialsByChat.set(scope, map);
+    }
+    return map;
+  }
+
+  setActiveChat(chatId?: string | null): void {
+    this.activeChatScope = normalizeChatScope(chatId);
+  }
+
+  getActiveChat(): string {
+    return this.activeChatScope;
+  }
+
+  upsert(material: ContinuationMaterial, chatId?: string | null): void {
     const id = material.id.trim();
     if (id.length === 0) {
       throw new Error('Continuation material id must be a non-empty string');
@@ -154,7 +178,8 @@ export class ContinuationMaterialStore {
       throw new Error('Continuation material moduleKey must be a non-empty string');
     }
 
-    this.materials.set(
+    const map = this.getScopeMap(chatId, true)!;
+    map.set(
       id,
       cloneMaterial({
         id,
@@ -166,20 +191,24 @@ export class ContinuationMaterialStore {
     );
   }
 
-  remove(id: string): boolean {
-    return this.materials.delete(id);
+  remove(id: string, chatId?: string | null): boolean {
+    const map = this.getScopeMap(chatId, false);
+    return map ? map.delete(id) : false;
   }
 
-  get(id: string): ContinuationMaterial | null {
-    const entry = this.materials.get(id);
+  get(id: string, chatId?: string | null): ContinuationMaterial | null {
+    const map = this.getScopeMap(chatId, false);
+    const entry = map?.get(id);
     return entry ? cloneMaterial(entry) : null;
   }
 
-  list(moduleKey?: string): readonly ContinuationMaterial[] {
+  list(moduleKey?: string, chatId?: string | null): readonly ContinuationMaterial[] {
+    const map = this.getScopeMap(chatId, false);
+    if (!map) return [];
     const filterKey = moduleKey !== undefined ? moduleKey.trim() : undefined;
     const result: ContinuationMaterial[] = [];
 
-    for (const entry of this.materials.values()) {
+    for (const entry of map.values()) {
       if (filterKey === undefined || entry.moduleKey === filterKey) {
         result.push(cloneMaterial(entry));
       }
@@ -196,11 +225,37 @@ export class ContinuationMaterialStore {
     return result;
   }
 
-  clear(): void {
-    this.materials.clear();
+  exportSnapshot(chatId?: string | null): ContinuationMaterial[] {
+    return this.list(undefined, chatId).map(cloneMaterial);
   }
 
-  getModuleCompletionStatus(requiredModules: readonly string[]): readonly MaterialModuleStatus[] {
+  importSnapshot(chatId: string | null | undefined, materials: readonly ContinuationMaterial[]): void {
+    const scope = normalizeChatScope(chatId);
+    const nextMap = new Map<string, ContinuationMaterial>();
+    for (const item of materials) {
+      if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+      if (typeof item.moduleKey !== 'string' || !item.moduleKey.trim()) continue;
+      nextMap.set(item.id.trim(), cloneMaterial({
+        ...item,
+        id: item.id.trim(),
+        moduleKey: item.moduleKey.trim(),
+      }));
+    }
+    this.materialsByChat.set(scope, nextMap);
+  }
+
+  clear(chatId?: string | null): void {
+    if (chatId !== undefined) {
+      this.materialsByChat.delete(normalizeChatScope(chatId));
+      return;
+    }
+    this.materialsByChat.clear();
+  }
+
+  getModuleCompletionStatus(
+    requiredModules: readonly string[],
+    chatId?: string | null,
+  ): readonly MaterialModuleStatus[] {
     const seen = new Set<string>();
     const statuses: MaterialModuleStatus[] = [];
 
@@ -211,7 +266,7 @@ export class ContinuationMaterialStore {
       }
       seen.add(moduleKey);
 
-      const entries = this.list(moduleKey);
+      const entries = this.list(moduleKey, chatId);
       const complete = entries.some((entry) => entry.content.trim().length > 0);
       statuses.push({
         moduleKey,
@@ -223,7 +278,11 @@ export class ContinuationMaterialStore {
     return statuses;
   }
 
-  resolvePlaceholders(template: string, extras?: Readonly<Record<string, string>>): string {
+  resolvePlaceholders(
+    template: string,
+    extras?: Readonly<Record<string, string>>,
+    chatId?: string | null,
+  ): string {
     return template.replace(PLACEHOLDER_PATTERN, (fullMatch, rawToken: string) => {
       const token = rawToken.trim();
       if (token.startsWith(MATERIAL_PREFIX)) {
@@ -231,7 +290,7 @@ export class ContinuationMaterialStore {
         if (moduleKey.length === 0) {
           return fullMatch;
         }
-        const entries = this.list(moduleKey);
+        const entries = this.list(moduleKey, chatId);
         if (entries.length === 0) {
           return '';
         }

@@ -120,6 +120,7 @@ export interface UdbV3SlotFrameBase {
   readonly seq: number;
   readonly createdAt: number;
   readonly source: UdbV3MutationSource;
+  readonly swipeId?: number;
   readonly changedSheetKeys?: readonly string[];
   readonly vectorMirror?: UdbV3VectorMirrorRef;
 }

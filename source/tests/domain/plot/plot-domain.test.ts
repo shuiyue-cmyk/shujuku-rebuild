@@ -301,7 +301,7 @@ describe('PlotDomainService', () => {
     expect(result.finalInjectionText).toBe('');
   });
 
-  it('runs end-to-end 2-stage "时间召回" with recall delegated to IRecallDomain feeding stage 2 plot task', async () => {
+  it('runs end-to-end 2-stage custom preset with recall delegated to IRecallDomain feeding stage 2 plot task', async () => {
     const clock = createFakeClock(50_000);
     const recallDomain = createMockRecallDomain({
       standalone: false,
@@ -323,6 +323,31 @@ describe('PlotDomainService', () => {
       userInput: '推开酒馆木门',
       worldbookText: '城门外风雪交加',
       recentMessages: ['上一轮对话'],
+      presetOverride: {
+        id: 'two_stage_test',
+        name: '时间召回',
+        injectTemplate: '<time_recall>\n{{recall}}\n</time_recall>\n\n<plot_progression>\n{{plot}}\n</plot_progression>',
+        tasks: [
+          {
+            id: 'time_recall',
+            name: '时间召回',
+            enabled: true,
+            stage: 1,
+            order: 0,
+            prompt: '{{userInput}}',
+            extractTags: 'recall',
+          },
+          {
+            id: 'plot_progression',
+            name: '剧情推进',
+            enabled: true,
+            stage: 2,
+            order: 0,
+            prompt: '{{recall}}\n{{worldbook}}\n{{userInput}}',
+            extractTags: 'plot',
+          },
+        ],
+      },
     });
 
     expect(result.status).toBe('ok');
@@ -341,6 +366,72 @@ describe('PlotDomainService', () => {
     expect(result.finalInjectionText).toContain(
       '<plot_progression>\n酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。\n</plot_progression>',
     );
+    expect(service.getLastPlotHistory()).toBe(result.finalInjectionText);
+  });
+
+  it('deduplicates concurrent re-entry instead of aborting active run, and fails fast with failedStage/apiRetriesExhausted', async () => {
+    let runCount = 0;
+    const gateway = createMockAiGateway(async () => {
+      runCount += 1;
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return '<plot>Single run</plot>';
+    });
+    const service = new PlotDomainService({ aiGateway: gateway });
+    const preset: PlotPresetConfig = {
+      id: 'dedup_preset',
+      name: 'Dedup',
+      tasks: [{ id: 't1', name: 'T1', enabled: true, stage: 1, order: 0, prompt: '{{userInput}}', extractTags: 'plot' }],
+    };
+    const [r1, r2] = await Promise.all([
+      service.runPlotProgression({ userInput: 'first', presetOverride: preset }),
+      service.runPlotProgression({ userInput: 'second', presetOverride: preset }),
+    ]);
+    expect(runCount).toBe(1);
+    expect(r1.status).toBe('ok');
+    expect(r2.status).toBe('ok');
+
+    // Fail-fast on stage 1 error
+    let stage2Called = false;
+    const failGateway = createMockAiGateway(async (req) => {
+      if (req.messages[0]?.content.includes('STAGE2')) {
+        stage2Called = true;
+      }
+      return 'missing expected tags';
+    });
+    const failService = new PlotDomainService({ aiGateway: failGateway });
+    const failResult = await failService.runPlotProgression({
+      userInput: 'go',
+      presetOverride: {
+        id: 'fail_fast',
+        name: 'FailFast',
+        tasks: [
+          { id: 's1', name: 'S1', enabled: true, stage: 1, order: 0, prompt: 'STAGE1', extractTags: 'plot', maxRetries: 1 },
+          { id: 's2', name: 'S2', enabled: true, stage: 2, order: 0, prompt: 'STAGE2', extractTags: 'out', maxRetries: 0 },
+        ],
+      },
+    });
+    expect(failResult.status).toBe('error');
+    expect(failResult.failedStage).toBe(1);
+    expect(failResult.apiRetriesExhausted).toBe(true);
+    expect(stage2Called).toBe(false);
+    expect(failGateway.calls).toHaveLength(2); // 1 initial + 1 retry
+  });
+
+  it('reads/writes both plotPresets and plotSettings.promptPresets and supports deletion by name', async () => {
+    const settings = createInMemorySettings();
+    const gateway = createMockAiGateway(() => '<plot>ok</plot>');
+    const service = new PlotDomainService({ aiGateway: gateway, settings });
+
+    await service.upsertPreset({
+      id: 'cn_preset_id',
+      name: '中文剧情预设',
+      tasks: [{ id: 't1', name: 'T1', enabled: true, stage: 1, order: 0, prompt: 'hi', extractTags: 'plot' }],
+    });
+
+    const sec = settings.getActiveProfile().sections;
+    expect(Array.isArray((sec['plotSettings'] as Record<string, unknown>)['promptPresets'])).toBe(true);
+    expect(await service.deletePreset('中文剧情预设')).toBe(true);
+    expect(service.listPresets().some(p => p.id === 'cn_preset_id')).toBe(false);
   });
 
   it('reads plotSettings/plotPresetBindingsByChat and collects worldbook context when omitted', async () => {

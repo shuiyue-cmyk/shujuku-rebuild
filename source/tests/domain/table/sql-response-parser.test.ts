@@ -117,4 +117,23 @@ deleteRow(1, 0)
     );
     expect(result).toEqual({ valid: true, unauthorizedTables: [] });
   });
+
+  it('honors lastPairOnly on multiple <tableEdit> blocks and masks discarded blocks', () => {
+    const multi = [
+      '<tableEdit>```sql\nINSERT INTO t (a) VALUES (1);\n```</tableEdit>',
+      'middle prose',
+      '<tableEdit>INSERT INTO t (a) VALUES (2);</tableEdit>',
+    ].join('\n');
+
+    const lastOnly = extractTableEditBlocks(multi, { lastPairOnly: true });
+    expect(lastOnly.rawBlocks).toHaveLength(1);
+    expect(lastOnly.sqlStatements).toEqual(['INSERT INTO t (a) VALUES (2)']);
+
+    const allBlocks = extractTableEditBlocks(multi, { lastPairOnly: false });
+    expect(allBlocks.rawBlocks).toHaveLength(2);
+    expect(allBlocks.sqlStatements).toEqual([
+      'INSERT INTO t (a) VALUES (1)',
+      'INSERT INTO t (a) VALUES (2)',
+    ]);
+  });
 });

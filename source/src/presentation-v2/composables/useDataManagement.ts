@@ -95,11 +95,17 @@ export interface V2IsolationDiagnostic_ACU {
   sheetCount: number;
 }
 
+export interface TableCheckpointSourceMeta_ACU {
+  storageMode: 'native' | 'sqlite';
+  [key: string]: unknown;
+}
+
 export interface TableCheckpointFileV1_ACU {
   format: 'udb_v3_checkpoint' | 'tavern_db_checkpoint';
   version: number;
   exportedAt: string;
   isolationKey: string;
+  source: TableCheckpointSourceMeta_ACU;
   catalog: TableCatalog;
 }
 
@@ -293,6 +299,7 @@ export function useDataManagement() {
         version: 1,
         exportedAt: new Date().toISOString(),
         isolationKey,
+        source: { storageMode: 'sqlite' },
         catalog,
       };
       downloadJsonToHost_ACU(`TavernDB_checkpoint_${chatName}_${formatCheckpointExportTimestamp()}.json`, checkpoint);
@@ -445,11 +452,20 @@ export function useDataManagement() {
       if (!catalog || typeof catalog !== 'object' || !Object.keys(catalog).some(key => key.startsWith('sheet_'))) {
         throw new Error('Checkpoint 中未找到有效的表格数据（sheet_*）。');
       }
+      const rawSource = record.source && typeof record.source === 'object' && !Array.isArray(record.source)
+        ? (record.source as Record<string, unknown>)
+        : undefined;
+      const sourceStorageMode: 'native' | 'sqlite' =
+        rawSource?.['storageMode'] === 'native' ? 'native' : 'sqlite';
       return {
         format: record.format === 'udb_v3_checkpoint' ? 'udb_v3_checkpoint' : 'tavern_db_checkpoint',
         version: typeof record.version === 'number' ? record.version : 1,
         exportedAt: typeof record.exportedAt === 'string' ? record.exportedAt : new Date().toISOString(),
         isolationKey: typeof record.isolationKey === 'string' ? record.isolationKey : '',
+        source: {
+          ...(rawSource ?? {}),
+          storageMode: sourceStorageMode,
+        },
         catalog,
       };
     } catch (e: unknown) {
@@ -488,16 +504,18 @@ export function useDataManagement() {
       const tableDomain = bridge.runtime.services.table;
       const repaired = repairCatalogIntegrity(checkpoint.catalog);
       const checkpointSheets = getSortedSheets(repaired.catalog);
-      const checkpointKeys = new Set(checkpointSheets.map(item => item.sheetKey));
       const targetMessageIndex =
         options.restoredUpToAiFloor !== undefined
           ? resolveMessageIndexForAiFloor(options.restoredUpToAiFloor)
           : undefined;
 
-      const existingCatalog = tableDomain.getCatalog();
-      if (existingCatalog) {
-        for (const { sheetKey } of getSortedSheets(existingCatalog)) {
-          if (!checkpointKeys.has(sheetKey)) {
+      // Clear existing tables in the current isolation scope before importing checkpoint sheets.
+      if (hasFloorRangeOperations(tableDomain)) {
+        await tableDomain.purgeChatData();
+      } else {
+        const existingCatalog = tableDomain.getCatalog();
+        if (existingCatalog) {
+          for (const { sheetKey } of getSortedSheets(existingCatalog)) {
             await tableDomain.dropSheet(sheetKey, targetMessageIndex);
           }
         }
@@ -507,9 +525,37 @@ export function useDataManagement() {
         await tableDomain.upsertSheet(sheetKey, sheet, targetMessageIndex);
       }
 
+      // Sync restored catalog back to target worldbook.
+      const host = bridge.runtime.services.host;
+      const settings = bridge.runtime.services.settings;
+      const activeCode = settings.getActiveIsolationCode();
+      const restoredCatalog = tableDomain.getCatalog() ?? repaired.catalog;
+      if (host.isWorldbookAvailable()) {
+        try {
+          const sections = settings.getActiveProfile().sections;
+          const wbCfg = sections['worldbookConfig'];
+          const wbRecord = wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)
+            ? (wbCfg as Record<string, unknown>)
+            : undefined;
+          const rawTarget = typeof wbRecord?.['injectionTarget'] === 'string' && wbRecord['injectionTarget'].trim()
+            ? wbRecord['injectionTarget'].trim()
+            : 'character';
+          const resolvedBook = rawTarget === 'character'
+            ? (await host.getCharacterWorldbookBinding()).primary
+            : rawTarget;
+          if (resolvedBook) {
+            await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+              restoredCatalog,
+              resolvedBook,
+              { isolationKey: activeCode },
+            );
+          }
+        } catch (syncErr) {
+          logger.warn('[UDB-V3] worldbook sync after restoreTableCheckpoint failed', syncErr);
+        }
+      }
+
       if (options.restoredUpToAiFloor !== undefined) {
-        const settings = bridge.runtime.services.settings;
-        const activeCode = settings.getActiveIsolationCode();
         await settings.withWrite(draft => {
           const profile = draft.profiles[activeCode];
           if (!profile) return;
@@ -701,6 +747,7 @@ export function useDataManagement() {
         : {};
       obj.retainRecentLayers = normalized;
       profile.sections.dataManagement = obj;
+      profile.sections.retainRecentLayers = normalized;
     });
     message.value = null;
   }

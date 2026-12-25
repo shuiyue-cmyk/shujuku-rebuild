@@ -20,20 +20,29 @@ export interface AutoFillEvaluationInput {
   readonly latestMessage: ChatMessageRecord | undefined;
   readonly latestFloorIndex: number;
   readonly lastFilledFloorIndex: number;
-  readonly recentMessageChars: number;
+  /** Optional total count of AI floors in chat (defaults to `latestFloorIndex`). */
+  readonly totalAiFloorCount?: number;
+  /** Per-sheet last tracked AI floor count (takes precedence over `lastFilledFloorIndex`). */
+  readonly sheetLastTrackedAiFloorMap?: Readonly<Record<string, number>>;
+  /** Optional explicit latest AI reply character count (defaults to `latestMessage.mes.trim().length`). */
+  readonly latestAiReplyChars?: number;
+  /** Legacy field retained for callers passing recent message aggregate chars; no longer drives `tokenThreshold`. */
+  readonly recentMessageChars?: number;
   readonly settings: AutoFillSettings;
   readonly catalog: TableCatalog;
   readonly recentEchoFingerprint?: string | null;
   readonly lastEchoFingerprint?: string | null;
 }
 
-const DEFAULT_GROUP_BATCH_SIZE = 1;
-const DEFAULT_GROUP_CONTEXT_DEPTH = 10;
-
-function estimateTokensFromChars(chars: number): number {
-  if (!Number.isFinite(chars) || chars <= 0) return 0;
-  return Math.ceil(chars / 4);
+export interface BuildFillGroupPlansOptions {
+  readonly defaultContextDepth?: number;
+  readonly defaultBatchSize?: number;
+  readonly presetIdBySheetName?: Readonly<Record<string, string>>;
+  readonly fallbackPresetId?: string;
 }
+
+const DEFAULT_GROUP_BATCH_SIZE = 1;
+const DEFAULT_GROUP_CONTEXT_DEPTH = 3;
 
 function resolveSheetUpdateFrequency(sheet: TableSheet, settings: AutoFillSettings): number {
   const perSheet = sheet.updateConfig.updateFrequency;
@@ -48,9 +57,36 @@ function resolveSheetSkipFloors(sheet: TableSheet, settings: AutoFillSettings): 
   return Math.max(0, Math.floor(settings.skipFloors) || 0);
 }
 
+function readSheetGroupId(sheet: TableSheet): string | undefined {
+  const updateCfg = sheet.updateConfig as unknown as Record<string, unknown>;
+  const rawUpdateGroup = updateCfg['groupId'];
+  if (typeof rawUpdateGroup === 'number' && Number.isFinite(rawUpdateGroup) && rawUpdateGroup >= 0) {
+    return String(Math.trunc(rawUpdateGroup));
+  }
+  if (typeof rawUpdateGroup === 'string' && rawUpdateGroup.trim().length > 0 && rawUpdateGroup.trim() !== '-1') {
+    return rawUpdateGroup.trim();
+  }
+  const exportCfg = sheet.exportConfig as unknown as Record<string, unknown>;
+  const rawExportGroup = exportCfg['groupId'];
+  if (typeof rawExportGroup === 'number' && Number.isFinite(rawExportGroup) && rawExportGroup >= 0) {
+    return String(Math.trunc(rawExportGroup));
+  }
+  if (typeof rawExportGroup === 'string' && rawExportGroup.trim().length > 0 && rawExportGroup.trim() !== '-1') {
+    return rawExportGroup.trim();
+  }
+  return undefined;
+}
+
 /**
  * Evaluates whether auto-fill should trigger for the latest message and
  * returns the exact list of eligible `sheet_*` keys.
+ *
+ * Semantics aligned with `d681465c:update-scheduler.ts`:
+ * - `floorThreshold` (`autoUpdateThreshold`) is the default context depth, NOT a floor gate.
+ * - `tokenThreshold` (`autoUpdateTokenThreshold`) gates on latest single AI reply char count.
+ * - `skipFloors` (`skipUpdateFloors`) skips the trailing N AI floors (`totalAi - skipFloors`).
+ * - Each sheet independently tracks `lastTrackedAiFloor` in AI-floor units.
+ * - `minResponseLength` (`tableFillMinResponseLength`) validates the fill AI's output in `table-domain.ts`.
  */
 export function evaluateAutoFillEligibility(
   input: AutoFillEvaluationInput,
@@ -91,37 +127,12 @@ export function evaluateAutoFillEligibility(
   }
 
   const responseText = typeof latest.mes === 'string' ? latest.mes.trim() : '';
-  const minResponseLength = Math.max(0, Math.floor(input.settings.minResponseLength) || 0);
-  if (minResponseLength > 0 && responseText.length < minResponseLength) {
-    return {
-      shouldFill: false,
-      reason: 'response_too_short',
-      eligibleSheetKeys: [],
-    };
-  }
-
-  const globalSkipFloors = Math.max(0, Math.floor(input.settings.skipFloors) || 0);
-  if (globalSkipFloors > 0 && input.latestFloorIndex < globalSkipFloors) {
-    return {
-      shouldFill: false,
-      reason: 'within_skip_floors',
-      eligibleSheetKeys: [],
-    };
-  }
-
-  const floorThreshold = Math.max(0, Math.floor(input.settings.floorThreshold) || 0);
-  const floorDelta = Math.max(0, input.latestFloorIndex - input.lastFilledFloorIndex);
-  if (floorThreshold > 0 && input.latestFloorIndex < floorThreshold) {
-    return {
-      shouldFill: false,
-      reason: 'floor_threshold_not_met',
-      eligibleSheetKeys: [],
-    };
-  }
-
+  const latestAiReplyChars =
+    input.latestAiReplyChars !== undefined && Number.isFinite(input.latestAiReplyChars)
+      ? Math.max(0, Math.floor(input.latestAiReplyChars))
+      : responseText.length;
   const tokenThreshold = Math.max(0, Math.floor(input.settings.tokenThreshold) || 0);
-  const estimatedTokens = estimateTokensFromChars(input.recentMessageChars);
-  if (tokenThreshold > 0 && estimatedTokens < tokenThreshold) {
+  if (tokenThreshold > 0 && latestAiReplyChars < tokenThreshold) {
     return {
       shouldFill: false,
       reason: 'token_threshold_not_met',
@@ -138,6 +149,15 @@ export function evaluateAutoFillEligibility(
     };
   }
 
+  const totalAiFloorCount = Math.max(
+    0,
+    Math.floor(
+      input.totalAiFloorCount !== undefined && Number.isFinite(input.totalAiFloorCount)
+        ? input.totalAiFloorCount
+        : input.latestFloorIndex,
+    ) || 0,
+  );
+
   const eligibleSheetKeys: string[] = [];
   let blockedByFrequency = false;
   let blockedBySkipFloors = false;
@@ -147,13 +167,23 @@ export function evaluateAutoFillEligibility(
     if (frequency === 0) continue;
 
     const skipFloors = resolveSheetSkipFloors(sheet, input.settings);
-    if (skipFloors > 0 && input.latestFloorIndex < skipFloors) {
-      blockedBySkipFloors = true;
-      continue;
-    }
+    const effectiveAiFloorCount = Math.max(0, totalAiFloorCount - skipFloors);
 
-    if (floorDelta < frequency) {
-      blockedByFrequency = true;
+    const perSheetLastRaw = input.sheetLastTrackedAiFloorMap?.[sheetKey];
+    const sheetLastTrackedAiFloor =
+      perSheetLastRaw !== undefined && Number.isFinite(perSheetLastRaw)
+        ? Math.max(0, Math.floor(perSheetLastRaw))
+        : Math.max(0, Math.floor(input.lastFilledFloorIndex) || 0);
+
+    const effectiveDelta = Math.max(0, effectiveAiFloorCount - sheetLastTrackedAiFloor);
+    if (effectiveDelta < frequency) {
+      if (skipFloors > 0 && totalAiFloorCount - sheetLastTrackedAiFloor >= frequency) {
+        blockedBySkipFloors = true;
+      } else if (skipFloors > 0 && effectiveAiFloorCount === 0) {
+        blockedBySkipFloors = true;
+      } else {
+        blockedByFrequency = true;
+      }
       continue;
     }
 
@@ -161,11 +191,13 @@ export function evaluateAutoFillEligibility(
   }
 
   if (eligibleSheetKeys.length === 0) {
-    const reason = blockedByFrequency
-      ? 'frequency_not_met'
-      : blockedBySkipFloors
-        ? 'within_skip_floors'
-        : 'no_eligible_sheets';
+    const reason = blockedBySkipFloors && !blockedByFrequency
+      ? 'within_skip_floors'
+      : blockedByFrequency
+        ? 'frequency_not_met'
+        : blockedBySkipFloors
+          ? 'within_skip_floors'
+          : 'no_eligible_sheets';
     return {
       shouldFill: false,
       reason,
@@ -181,22 +213,35 @@ export function evaluateAutoFillEligibility(
 }
 
 /**
- * Groups sheets cleanly by effective `updateConfig.batchSize` and
- * `updateConfig.contextDepth` while preserving sorted sheet order.
+ * Groups sheets cleanly by effective `updateConfig.batchSize`,
+ * `updateConfig.contextDepth` (falling back to `floorThreshold` / default 3),
+ * `groupId`, and resolved sheet-level `presetId` while preserving sorted sheet order.
  */
 export function buildFillGroupPlans(
   catalog: TableCatalog,
   targetSheetKeys?: readonly string[],
+  options: BuildFillGroupPlansOptions = {},
 ): FillGroupPlan[] {
   const targetSet =
     targetSheetKeys && targetSheetKeys.length > 0 ? new Set(targetSheetKeys) : null;
   const sortedSheets = getSortedSheets(catalog);
+
+  const defaultBatch =
+    options.defaultBatchSize !== undefined && Number.isFinite(options.defaultBatchSize) && options.defaultBatchSize > 0
+      ? Math.floor(options.defaultBatchSize)
+      : DEFAULT_GROUP_BATCH_SIZE;
+  const defaultDepth =
+    options.defaultContextDepth !== undefined && Number.isFinite(options.defaultContextDepth) && options.defaultContextDepth > 0
+      ? Math.floor(options.defaultContextDepth)
+      : DEFAULT_GROUP_CONTEXT_DEPTH;
 
   const groups = new Map<
     string,
     {
       batchSize: number;
       contextDepth: number;
+      groupId?: string;
+      presetId?: string;
       sheetKeys: string[];
     }
   >();
@@ -209,16 +254,31 @@ export function buildFillGroupPlans(
     const batchSize =
       Number.isFinite(rawBatch) && rawBatch > 0
         ? Math.floor(rawBatch)
-        : DEFAULT_GROUP_BATCH_SIZE;
+        : defaultBatch;
     const contextDepth =
       Number.isFinite(rawDepth) && rawDepth > 0
         ? Math.floor(rawDepth)
-        : DEFAULT_GROUP_CONTEXT_DEPTH;
+        : defaultDepth;
 
-    const groupKey = `batch:${batchSize}|depth:${contextDepth}`;
+    const groupId = readSheetGroupId(sheet);
+    const overridePreset = options.presetIdBySheetName?.[sheet.name]?.trim();
+    const fallbackPreset = options.fallbackPresetId?.trim();
+    const presetId = (overridePreset && overridePreset.length > 0 ? overridePreset : fallbackPreset) || undefined;
+
+    const keyParts = [`batch:${batchSize}`, `depth:${contextDepth}`];
+    if (groupId !== undefined) keyParts.push(`group:${groupId}`);
+    if (presetId !== undefined) keyParts.push(`preset:${presetId}`);
+    const groupKey = keyParts.join('|');
+
     let group = groups.get(groupKey);
     if (!group) {
-      group = { batchSize, contextDepth, sheetKeys: [] };
+      group = {
+        batchSize,
+        contextDepth,
+        ...(groupId !== undefined ? { groupId } : {}),
+        ...(presetId !== undefined ? { presetId } : {}),
+        sheetKeys: [],
+      };
       groups.set(groupKey, group);
     }
     group.sheetKeys.push(sheetKey);
@@ -231,6 +291,8 @@ export function buildFillGroupPlans(
       sheetKeys: group.sheetKeys,
       batchSize: group.batchSize,
       contextDepth: group.contextDepth,
+      ...(group.groupId !== undefined ? { groupId: group.groupId } : {}),
+      ...(group.presetId !== undefined ? { presetId: group.presetId } : {}),
     });
   }
   return plans;

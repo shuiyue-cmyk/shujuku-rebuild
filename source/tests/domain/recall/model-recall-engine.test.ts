@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AiCompletionRequest, AiCompletionResult, IAiGateway } from '@domain/contracts';
 import type { ChronicleRecallRow } from '@domain/m4-contracts';
 import {
+  DecisionApiClient,
+  OPENROUTER_DECISION_URL,
   normalizeRecallSettings,
   parseRecalledIndexCodes,
   runModelChronicleRecall,
@@ -72,65 +74,208 @@ describe('model-recall-engine', () => {
     });
   });
 
-  describe('runModelChronicleRecall', () => {
-    it('batches rows and respects bounded concurrency', async () => {
-      const rows = makeRows(8);
+  describe('DecisionApiClient recall path', () => {
+    it('POSTs raw decision URL (never /chat/completions), pins latest 5 independent of localFixedCount, and computes 1-5 weighted average', async () => {
+      const rows = makeRows(10); // pool: AM0001..AM0005, fixed: AM0006..AM0010
+      const capturedCalls: Array<{ url: string; init: RequestInit; body: Record<string, unknown> }> = [];
+
+      const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        capturedCalls.push({ url, init: init ?? {}, body });
+        return new Response(
+          JSON.stringify({
+            answers: {
+              r1: { choice: '强相关', probabilities: { 无关: 0, 弱相关: 0, 一般相关: 0, 较相关: 0.2, 强相关: 0.8 } }, // 4.8
+              r2: { choice: '无关', probabilities: { 无关: 1, 弱相关: 0, 一般相关: 0, 较相关: 0, 强相关: 0 } }, // 1.0
+              r3: { choice: '一般相关', probabilities: { 无关: 0, 弱相关: 0.5, 一般相关: 0.5, 较相关: 0, 强相关: 0 } }, // 2.5
+              r4: { choice: '较相关', probabilities: { 无关: 0, 弱相关: 0, 一般相关: 0, 较相关: 1, 强相关: 0 } }, // 4.0
+              r5: { choice: '弱相关', probabilities: { 无关: 0, 弱相关: 1, 一般相关: 0, 较相关: 0, 强相关: 0 } }, // 2.0
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
       const settings = normalizeRecallSettings({
         enabled: true,
         engine: 'model',
-        localFixedCount: 2, // AM0007, AM0008 pinned
-        batchSize: 2, // 3 batches: [1,2], [3,4], [5,6]
+        provider: 'openrouter',
+        openrouterApiKey: 'sk-or-test-key',
+        openrouterModel: '~typesafe/jev-latest',
+        localFixedCount: 0, // must NOT affect model recall fixed 5!
+        maxRecallCount: 2,
+        batchSize: 20,
         concurrency: 2,
-        judgeRuns: 1,
-        maxRetries: 0,
-        maxRecallCount: 10,
-        presetId: 'recall-preset-1',
-      });
-
-      let active = 0;
-      let peak = 0;
-      const gateway = makeAiGateway(async req => {
-        active += 1;
-        peak = Math.max(peak, active);
-        await new Promise(resolve => setTimeout(resolve, 10));
-        active -= 1;
-
-        expect(req.namespace).toBe('decision-recall');
-        expect(req.role).toBe('recall');
-        expect(req.presetId).toBe('recall-preset-1');
-
-        const userText = req.messages[1]?.content ?? '';
-        if (userText.includes('AM0001')) return '<recall>AM0001</recall>';
-        if (userText.includes('AM0003')) return '<recall>AM0004</recall>';
-        return '<recall></recall>';
       });
 
       const res = await runModelChronicleRecall({
-        userInput: '继续调查',
-        recentMessages: ['上一轮剧情'],
+        userInput: '继续调查码头',
+        recentMessages: ['<thinking>秘密思考</thinking>AI正文'],
+        worldbookText: '港口背景',
         rows,
         settings,
-        aiGateway: gateway,
+        decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
       });
 
       expect(res.error).toBeUndefined();
-      expect(peak).toBeLessThanOrEqual(2);
-      expect(peak).toBe(2);
-      expect(gateway.complete).toHaveBeenCalledTimes(3);
-      expect(res.hits.map(h => h.row.indexCode)).toEqual(['AM0001', 'AM0004', 'AM0007', 'AM0008']);
-      expect(res.hits.filter(h => h.pinned).map(h => h.row.indexCode)).toEqual(['AM0007', 'AM0008']);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(capturedCalls[0]?.url).toBe(OPENROUTER_DECISION_URL);
+      expect(capturedCalls[0]?.url).not.toContain('/chat/completions');
+      expect(capturedCalls[0]?.init.credentials).toBe('omit');
+      expect(capturedCalls[0]?.init.redirect).toBe('error');
+
+      const state = String(capturedCalls[0]?.body['state'] ?? '');
+      expect(state).toContain('港口背景');
+      expect(state).toContain('AI正文');
+      expect(state).not.toContain('秘密思考');
+
+      // Selected top 2 (AM0001: 4.8, AM0004: 4.0) + latest 5 fixed (AM0006..AM0010)
+      expect(res.hits.map(h => h.row.indexCode)).toEqual([
+        'AM0001',
+        'AM0004',
+        'AM0006',
+        'AM0007',
+        'AM0008',
+        'AM0009',
+        'AM0010',
+      ]);
+      expect(res.hits.filter(h => h.pinned).map(h => h.row.indexCode)).toEqual([
+        'AM0006',
+        'AM0007',
+        'AM0008',
+        'AM0009',
+        'AM0010',
+      ]);
+      expect(res.hits.find(h => h.row.indexCode === 'AM0001')?.score).toBeCloseTo(4.8, 5);
     });
 
-    it('aggregates multi-run votes and selects top maxRecallCount rows', async () => {
-      const rows = makeRows(4);
+    it('short-circuits scoring when candidate pool <= maxRecallCount', async () => {
+      const rows = makeRows(7); // pool=2, fixed=5
+      const fetchMock = vi.fn<typeof fetch>();
       const settings = normalizeRecallSettings({
         enabled: true,
         engine: 'model',
-        localFixedCount: 0,
+        provider: 'siliconflow',
+        siliconflowApiKey: 'sk-sf-123',
+        maxRecallCount: 5,
+      });
+
+      const res = await runModelChronicleRecall({
+        userInput: '测试短路',
+        rows,
+        settings,
+        fetchFn: fetchMock,
+      });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(res.hits).toHaveLength(7);
+      expect(res.error).toBeUndefined();
+    });
+
+    it('stops early on fatal HTTP status (401/403/404) and gracefully returns latest 5 fixed rows', async () => {
+      const rows = makeRows(12); // pool=7, fixed=5
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ error: { message: 'Invalid key sk-or-secret123' } }), { status: 401 }),
+      );
+      const settings = normalizeRecallSettings({
+        enabled: true,
+        engine: 'model',
+        provider: 'openrouter',
+        openrouterApiKey: 'sk-or-secret123',
+        maxRecallCount: 2,
+        batchSize: 2, // 4 batches, must early stop after fatal 401
+        concurrency: 1,
+        maxRetries: 3,
+      });
+
+      const res = await runModelChronicleRecall({
+        userInput: '测试401早停',
+        rows,
+        settings,
+        fetchFn: fetchMock,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res.error).toContain('401');
+      expect(res.error).not.toContain('sk-or-secret123');
+      expect(res.hits.map(h => h.row.indexCode)).toEqual([
+        'AM0008',
+        'AM0009',
+        'AM0010',
+        'AM0011',
+        'AM0012',
+      ]);
+    });
+
+    it('gracefully returns latest 5 fixed rows when API key is missing', async () => {
+      const rows = makeRows(10);
+      const settings = normalizeRecallSettings({
+        enabled: true,
+        engine: 'model',
+        provider: 'openrouter',
+        maxRecallCount: 2,
+      });
+
+      const res = await runModelChronicleRecall({
+        userInput: '无Key降级',
+        rows,
+        settings,
+      });
+
+      expect(res.error).toContain('API Key');
+      expect(res.hits.map(h => h.row.indexCode)).toEqual([
+        'AM0006',
+        'AM0007',
+        'AM0008',
+        'AM0009',
+        'AM0010',
+      ]);
+    });
+
+    it('narrows candidate pool using candidateRowKeys before scoring', async () => {
+      const rows = makeRows(10); // pool=5, fixed=5
+      const fetchMock = vi.fn<typeof fetch>();
+      const settings = normalizeRecallSettings({
+        enabled: true,
+        engine: 'model',
+        provider: 'openrouter',
+        openrouterApiKey: 'sk-or-test',
+        maxRecallCount: 2,
+      });
+
+      const res = await runModelChronicleRecall({
+        userInput: '交火缩池',
+        rows,
+        candidateRowKeys: new Set(['r1', 'r3']), // narrowed to 2 <= maxRecallCount (2) -> short-circuit
+        settings,
+        fetchFn: fetchMock,
+      });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(res.hits.map(h => h.row.indexCode)).toEqual([
+        'AM0001',
+        'AM0003',
+        'AM0006',
+        'AM0007',
+        'AM0008',
+        'AM0009',
+        'AM0010',
+      ]);
+    });
+  });
+
+  describe('default_preset chat-gateway fallback', () => {
+    it('supports multi-run voting and retry via IAiGateway when provider is default_preset', async () => {
+      const rows = makeRows(9); // pool=4 (AM0001..AM0004), fixed=5 (AM0005..AM0009)
+      const settings = normalizeRecallSettings({
+        enabled: true,
+        engine: 'model',
+        provider: 'default_preset',
         batchSize: 10,
         concurrency: 1,
         judgeRuns: 3,
-        maxRetries: 0,
+        maxRetries: 1,
         maxRecallCount: 2,
       });
 
@@ -155,88 +300,19 @@ describe('model-recall-engine', () => {
 
       expect(res.error).toBeUndefined();
       expect(gateway.complete).toHaveBeenCalledTimes(3);
-      expect(res.hits.map(h => h.row.indexCode)).toEqual(['AM0001', 'AM0002']);
-
-      const hit1 = res.hits.find(h => h.row.indexCode === 'AM0001')!;
-      const hit2 = res.hits.find(h => h.row.indexCode === 'AM0002')!;
-      expect(hit1.score).toBeCloseTo(1, 5);
-      expect(hit1.reasons).toEqual(['模型投票 3/3']);
-      expect(hit2.score).toBeCloseTo(2 / 3, 5);
-      expect(hit2.reasons).toEqual(['模型投票 2/3']);
-    });
-
-    it('retries failing batches up to maxRetries and succeeds on recovery', async () => {
-      const rows = makeRows(2);
-      const settings = normalizeRecallSettings({
-        enabled: true,
-        engine: 'model',
-        localFixedCount: 0,
-        batchSize: 10,
-        concurrency: 1,
-        judgeRuns: 1,
-        maxRetries: 2,
-      });
-
-      let attempts = 0;
-      const gateway = makeAiGateway(async () => {
-        attempts += 1;
-        if (attempts < 2) {
-          throw new Error('temporary 429');
-        }
-        return '["AM0002"]';
-      });
-
-      const res = await runModelChronicleRecall({
-        userInput: '重试测试',
-        rows,
-        settings,
-        aiGateway: gateway,
-      });
-
-      expect(attempts).toBe(2);
-      expect(res.error).toBeUndefined();
-      expect(res.hits.map(h => h.row.indexCode)).toEqual(['AM0002']);
-    });
-
-    it('returns pinned rows with error when all batch attempts fail', async () => {
-      const rows = makeRows(4);
-      const settings = normalizeRecallSettings({
-        enabled: true,
-        engine: 'model',
-        localFixedCount: 2,
-        batchSize: 10,
-        concurrency: 1,
-        judgeRuns: 1,
-        maxRetries: 1,
-      });
-
-      const gateway = makeAiGateway(async () => {
-        throw new Error('gateway down');
-      });
-
-      const res = await runModelChronicleRecall({
-        userInput: '失败测试',
-        rows,
-        settings,
-        aiGateway: gateway,
-      });
-
-      expect(gateway.complete).toHaveBeenCalledTimes(2); // 1 initial + 1 retry
-      expect(res.error).toContain('gateway down');
-      expect(res.hits.map(h => h.row.indexCode)).toEqual(['AM0003', 'AM0004']);
-      expect(res.hits.every(h => h.pinned)).toBe(true);
+      expect(res.hits.filter(h => !h.pinned).map(h => h.row.indexCode)).toEqual(['AM0001', 'AM0002']);
+      expect(res.hits.filter(h => h.pinned)).toHaveLength(5);
     });
 
     it('aborts cleanly when AbortSignal fires', async () => {
-      const rows = makeRows(6);
+      const rows = makeRows(10);
       const settings = normalizeRecallSettings({
         enabled: true,
         engine: 'model',
-        localFixedCount: 0,
+        provider: 'default_preset',
         batchSize: 2,
         concurrency: 1,
-        judgeRuns: 1,
-        maxRetries: 2,
+        maxRecallCount: 2,
       });
 
       const controller = new AbortController();

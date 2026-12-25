@@ -12,6 +12,7 @@ import { isAiFloor } from '../../core/ai-floor';
 import {
   EpochGuard,
   KeyedAsyncQueue,
+  mapWithBoundedConcurrency,
   StaleEpochError,
 } from '../../core/concurrency';
 import {
@@ -77,18 +78,33 @@ import type {
   IAiGateway,
   ISettingsDomain,
   ITableDomain,
+  RevertedLockItem,
   TableFillStartEvent,
   TableLockBucket,
   TableSessionState,
   TableSqlApplyResult,
   TableUpdateEvent,
 } from '../contracts';
+import type { IWorldbookDomain, WorldbookReadConfig, WorldbookSourceMode } from '../m4-contracts';
 import { buildFillGroupPlans } from './fill-planner';
 import {
   buildTableFillMessages,
   parseBoundaryRulePairs,
   parseCharCardPrompt,
 } from './fill-prompt-builder';
+import {
+  buildFlightModeBigSummarySheet,
+  canEnableFlightMode,
+  createDisabledFlightModeState,
+  findChronicleSheetKey,
+  FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY,
+  FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME,
+  FLIGHT_MODE_META_FIELD,
+  getHiddenChronicleRowIdsAfterBigSummaryInsert,
+  normalizeFlightModeState,
+  type FlightModeState,
+  type FlightModeTransitionResult,
+} from './flight-mode';
 import {
   extractTableEditBlocks,
   validateSqlTargetTables,
@@ -124,6 +140,8 @@ export interface TableDomainServiceOptions {
   readonly sqliteEngine: ISqliteEngine;
   readonly settings?: ISettingsDomain;
   readonly aiGateway?: IAiGateway;
+  readonly worldbook?: IWorldbookDomain;
+  readonly getLastPlotHistory?: () => string;
   readonly clock?: Clock;
   readonly logger?: Logger;
 }
@@ -135,11 +153,28 @@ export interface RunFillBatchRequest {
   readonly messageIndex?: number;
   readonly source?: UdbV3MutationSource;
   readonly signal?: AbortSignal;
-  readonly buildMessages?: (group: FillGroupPlan, catalog: TableCatalog) => readonly AiChatMessage[];
+  readonly buildMessages?: (group: FillGroupPlan, catalog: TableCatalog) => readonly AiChatMessage[] | Promise<readonly AiChatMessage[]>;
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly presetId?: string;
+  readonly maxConcurrentGroups?: number;
+  readonly maxRetries?: number;
+  readonly discardUnauthorizedTableEdits?: boolean;
+  readonly minResponseLength?: number;
 }
+
+export interface BatchRowUpdateItem {
+  readonly rowId: string;
+  readonly values: readonly TableCellValue[];
+}
+
+export interface PruneFramesResult {
+  readonly prunedCount: number;
+  readonly promotedBoundaryIndex: number | null;
+}
+
+const MISSING_TABLE_EDIT_ERROR = 'AI响应中未找到完整有效的 <tableEdit> 标签';
+const DEFAULT_TABLE_MAX_RETRIES = 3;
 
 export interface RunFillBatchResult {
   readonly ok: boolean;
@@ -394,12 +429,90 @@ function applyDslRowData(
   }
 }
 
+function resolveSpecialIndexLocksForScope(
+  rawLocks: Readonly<Record<string, boolean | Readonly<Record<string, boolean>>>> | undefined,
+  scopeKey: string,
+): Record<string, boolean> {
+  if (!rawLocks || !isPlainObject(rawLocks)) {
+    return {};
+  }
+  const scoped = rawLocks[scopeKey];
+  if (isPlainObject(scoped)) {
+    const out: Record<string, boolean> = {};
+    for (const [sheetKey, val] of Object.entries(scoped)) {
+      if (typeof val === 'boolean') {
+        out[sheetKey] = val;
+      }
+    }
+    return out;
+  }
+  // Backwards-compatible flat legacy format: `{ [sheetKey]: boolean }`
+  const flat: Record<string, boolean> = {};
+  for (const [key, val] of Object.entries(rawLocks)) {
+    if (typeof val === 'boolean') {
+      flat[key] = val;
+    }
+  }
+  return flat;
+}
+
+function parseWorldbookReadConfigFromSection(raw: unknown): WorldbookReadConfig | null {
+  if (!isPlainObject(raw)) return null;
+  const sourceRaw = typeof raw['source'] === 'string' ? raw['source'] : typeof raw['sourceMode'] === 'string' ? raw['sourceMode'] : 'character';
+  const sourceMode: WorldbookSourceMode =
+    sourceRaw === 'manual' || sourceRaw === 'chat' || sourceRaw === 'character'
+      ? sourceRaw
+      : 'character';
+
+  const manualBooksRaw = raw['manualSelection'] ?? raw['manualBookNames'];
+  const manualBookNames: string[] = [];
+  if (Array.isArray(manualBooksRaw)) {
+    for (const item of manualBooksRaw) {
+      if (typeof item === 'string' && item.trim()) {
+        manualBookNames.push(item.trim());
+      }
+    }
+  }
+
+  const enabledEntriesRaw = raw['enabledEntries'] ?? raw['enabledEntriesByBook'];
+  let enabledEntriesByBook: Record<string, (number | string)[]> | undefined;
+  if (isPlainObject(enabledEntriesRaw)) {
+    enabledEntriesByBook = {};
+    for (const [bookName, uids] of Object.entries(enabledEntriesRaw)) {
+      if (Array.isArray(uids)) {
+        enabledEntriesByBook[bookName] = uids.filter(
+          (id): id is number | string => typeof id === 'number' || typeof id === 'string',
+        );
+      }
+    }
+  }
+
+  const maxCharsRaw = Number(raw['maxTotalChars']);
+  const includeConstant = raw['includeConstantEntries'] !== false;
+  const includeKeyword = raw['includeKeywordEntries'] !== false;
+  const excludeDb = raw['excludeDatabaseGenerated'] === true;
+  const excludeOutlineAndSummaryIndex = raw['excludeOutlineAndSummaryIndex'] === true;
+
+  return {
+    sourceMode,
+    manualBookNames,
+    includeConstantEntries: includeConstant,
+    includeKeywordEntries: includeKeyword,
+    excludeDatabaseGenerated: excludeDb,
+    ...(Number.isFinite(maxCharsRaw) && maxCharsRaw >= 0 ? { maxTotalChars: Math.floor(maxCharsRaw) } : {}),
+    ...(enabledEntriesByBook !== undefined ? { enabledEntriesByBook } : {}),
+    ...(excludeOutlineAndSummaryIndex ? { excludeOutlineAndSummaryIndex: true } : {}),
+  };
+}
+
 export class TableDomainService implements ITableDomain {
   private readonly host: IHostGateway;
   private readonly persistence: UnifiedChatPersistence;
   private readonly sqliteEngine: ISqliteEngine;
   private readonly settings: ISettingsDomain | undefined;
   private readonly aiGateway: IAiGateway | undefined;
+  private readonly worldbook: IWorldbookDomain | undefined;
+  private readonly getLastPlotHistory: (() => string) | undefined;
   private readonly clock: Clock;
   private readonly logger: Logger;
   private readonly metaStore: UdbChatMetaStore;
@@ -431,6 +544,8 @@ export class TableDomainService implements ITableDomain {
     this.sqliteEngine = options.sqliteEngine;
     this.settings = options.settings;
     this.aiGateway = options.aiGateway;
+    this.worldbook = options.worldbook;
+    this.getLastPlotHistory = options.getLastPlotHistory;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.metaStore = new UdbChatMetaStore({ clock: this.clock, logger: this.logger });
@@ -482,10 +597,206 @@ export class TableDomainService implements ITableDomain {
     const profile = this.settings.getActiveProfile();
     const scopeKey = getLockScopeKey(this.state.chatId, this.state.isolationKey);
     const locksBySheetKey = profile.tableUpdateLocks[scopeKey] ?? {};
+    const specialIndexLocks = resolveSpecialIndexLocksForScope(profile.specialIndexLocks, scopeKey);
     return {
       locksBySheetKey,
-      specialIndexLocks: profile.specialIndexLocks,
+      specialIndexLocks,
     };
+  }
+
+  private async persistFlightModeState(nextState: FlightModeState): Promise<void> {
+    const chat = this.host.getChat();
+    const isolationKey = this.state.isolationKey;
+
+    if (chat.length > 0 && chat[0]) {
+      const existingScoped = this.metaStore.getScopedConfig(chat, isolationKey) ?? {};
+      const existingMap = isPlainObject(existingScoped[FLIGHT_MODE_META_FIELD])
+        ? { ...(existingScoped[FLIGHT_MODE_META_FIELD] as Record<string, unknown>) }
+        : {};
+      existingMap[isolationKey] = deepCloneValue(nextState);
+      this.metaStore.setScopedConfig(chat, isolationKey, {
+        ...existingScoped,
+        [FLIGHT_MODE_META_FIELD]: existingMap,
+      });
+      this.chatMeta = this.metaStore.readChatMeta(chat);
+    }
+
+    if (this.settings) {
+      const activeIso = this.settings.getActiveIsolationCode();
+      await this.settings.withWrite(draft => {
+        const profile = draft.profiles[activeIso];
+        if (!profile) return;
+        const currentMap = isPlainObject(profile.sections[FLIGHT_MODE_META_FIELD])
+          ? { ...(profile.sections[FLIGHT_MODE_META_FIELD] as Record<string, unknown>) }
+          : {};
+        currentMap[isolationKey] = deepCloneValue(nextState);
+        profile.sections[FLIGHT_MODE_META_FIELD] = currentMap;
+      }).catch((err: unknown): void => {
+        this.logger.warn(
+          `[TableDomainService] Failed syncing flight mode state to profile view: ${toErrorMessage(err)}`,
+        );
+      });
+    }
+  }
+
+  getFlightModeState(): FlightModeState {
+    const chat = this.host.getChat();
+    const isolationKey = this.state.isolationKey;
+
+    const scoped = this.metaStore.getScopedConfig(chat, isolationKey);
+    if (scoped && isPlainObject(scoped[FLIGHT_MODE_META_FIELD])) {
+      const rawMap = scoped[FLIGHT_MODE_META_FIELD] as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(rawMap, isolationKey)) {
+        return normalizeFlightModeState(rawMap[isolationKey]);
+      }
+    }
+
+    const profileSections = this.settings?.getActiveProfile().sections;
+    if (profileSections && isPlainObject(profileSections[FLIGHT_MODE_META_FIELD])) {
+      const rawMap = profileSections[FLIGHT_MODE_META_FIELD] as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(rawMap, isolationKey)) {
+        return normalizeFlightModeState(rawMap[isolationKey]);
+      }
+    }
+
+    return createDisabledFlightModeState();
+  }
+
+  getHiddenChronicleRowIds(): string[] {
+    const state = this.getFlightModeState();
+    return state.enabled ? state.hiddenRowIds.slice() : [];
+  }
+
+  async transitionFlightMode(
+    enabled: boolean,
+    options: { readonly messageIndex?: number } = {},
+  ): Promise<FlightModeTransitionResult> {
+    this.assertReady();
+    const capturedEpoch = this.epochGuard.current();
+
+    return this.enqueueSessionMutation<FlightModeTransitionResult>(
+      capturedEpoch,
+      async (): Promise<FlightModeTransitionResult> => {
+        const currentState = this.getFlightModeState();
+        const previousCatalog = this.state.catalog
+          ? deepCloneTableCatalog(this.state.catalog)
+          : null;
+
+        if (!previousCatalog) {
+          return {
+            ok: false,
+            state: currentState,
+            reason: 'catalog_unavailable',
+          };
+        }
+
+        if (enabled) {
+          if (currentState.enabled) {
+            return { ok: false, state: currentState, reason: 'already_enabled' };
+          }
+          const check = canEnableFlightMode(previousCatalog, currentState);
+          if (!check.canEnable) {
+            return {
+              ok: false,
+              state: currentState,
+              reason: check.reason,
+              visibleCount: check.visibleChronicleRowCount,
+            };
+          }
+          const chronicleKey = findChronicleSheetKey(previousCatalog);
+          const chronicleSheet = chronicleKey ? getSheetFromCatalog(previousCatalog, chronicleKey) : null;
+          if (!chronicleKey || !chronicleSheet) {
+            return { ok: false, state: currentState, reason: 'chronicle_not_found' };
+          }
+
+          const templateArchive = deepCloneTableCatalog(previousCatalog);
+          const chronicleExportConfigArchive = deepCloneValue(chronicleSheet.exportConfig);
+          const nextCatalog = deepCloneTableCatalog(previousCatalog);
+          const bigSummarySheet = buildFlightModeBigSummarySheet(chronicleSheet, nextCatalog);
+
+          const existingByName = getSortedSheets(nextCatalog).find(
+            entry => entry.sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME,
+          );
+          const bigSummarySheetKey = existingByName
+            ? existingByName.sheetKey
+            : FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
+          nextCatalog[bigSummarySheetKey] = bigSummarySheet;
+
+          const nextState: FlightModeState = {
+            enabled: true,
+            enabledAt: this.clock.now(),
+            hiddenRowIds: currentState.hiddenRowIds.slice(),
+            bigSummarySheetKey,
+            archive: {
+              chronicleExportConfig: chronicleExportConfigArchive,
+              templateCatalog: templateArchive,
+            },
+          };
+
+          this.sqliteEngine.transaction(() => {
+            hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+          });
+          await this.persistFlightModeState(nextState);
+          await this.commitCatalogAndNotify(
+            capturedEpoch,
+            previousCatalog,
+            nextCatalog,
+            'system',
+            options.messageIndex,
+            false,
+          );
+          return { ok: true, state: nextState, visibleCount: check.visibleChronicleRowCount };
+        }
+
+        // Disable flight mode
+        if (!currentState.enabled) {
+          return { ok: false, state: currentState, reason: 'already_disabled' };
+        }
+
+        const nextCatalog = deepCloneTableCatalog(previousCatalog);
+        const bigSummaryKey = currentState.bigSummarySheetKey || FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
+        if (Object.prototype.hasOwnProperty.call(nextCatalog, bigSummaryKey)) {
+          delete nextCatalog[bigSummaryKey];
+        }
+        // Also remove any sheet named `大总结` matching our flight-mode key
+        for (const { sheetKey, sheet } of getSortedSheets(nextCatalog)) {
+          if (sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME && sheet.uid === FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY) {
+            delete nextCatalog[sheetKey];
+          }
+        }
+
+        const archive = currentState.archive;
+        if (archive?.chronicleExportConfig) {
+          const chronicleKey = findChronicleSheetKey(nextCatalog);
+          const chronicleSheet = chronicleKey ? getSheetFromCatalog(nextCatalog, chronicleKey) : null;
+          if (chronicleSheet) {
+            chronicleSheet.exportConfig = deepCloneValue(archive.chronicleExportConfig);
+          }
+        }
+        if (archive?.templateCatalog) {
+          for (const { sheetKey, sheet } of getSortedSheets(archive.templateCatalog)) {
+            if (!getSheetFromCatalog(nextCatalog, sheetKey)) {
+              nextCatalog[sheetKey] = deepCloneSheet(sheet);
+            }
+          }
+        }
+
+        const nextState: FlightModeState = createDisabledFlightModeState();
+        this.sqliteEngine.transaction(() => {
+          hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+        });
+        await this.persistFlightModeState(nextState);
+        await this.commitCatalogAndNotify(
+          capturedEpoch,
+          previousCatalog,
+          nextCatalog,
+          'system',
+          options.messageIndex,
+          false,
+        );
+        return { ok: true, state: nextState };
+      },
+    );
   }
 
   private emitTableUpdated(event: TableUpdateEvent): void {
@@ -519,6 +830,9 @@ export class TableDomainService implements ITableDomain {
   }
 
   private resolveFillPresetId(group: FillGroupPlan, catalog: TableCatalog): string | undefined {
+    if (group.presetId && group.presetId.trim().length > 0) {
+      return group.presetId.trim();
+    }
     if (!this.settings) return undefined;
     const profile = this.settings.getActiveProfile();
     const sections = profile.sections;
@@ -546,25 +860,85 @@ export class TableDomainService implements ITableDomain {
     return fallbackPreset;
   }
 
-  private buildConfiguredFillMessages(group: FillGroupPlan, catalog: TableCatalog): AiChatMessage[] {
+  private resolvePresetIdBySheetNameMap(): Record<string, string> {
+    if (!this.settings) return {};
+    const sections = this.settings.getActiveProfile().sections;
+    const presets = this.settings.listApiPresets();
+    const overridesRaw = sections['tableApiPresetOverridesByName'];
+    if (!isPlainObject(overridesRaw)) return {};
+
+    const out: Record<string, string> = {};
+    for (const [sheetName, raw] of Object.entries(overridesRaw)) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const matched = presets.find(preset => preset.id === trimmed || preset.name === trimmed);
+      out[sheetName] = matched ? matched.id : trimmed;
+    }
+    return out;
+  }
+
+  private async buildConfiguredFillMessages(group: FillGroupPlan, catalog: TableCatalog): Promise<AiChatMessage[]> {
     const sections = this.settings?.getActiveProfile().sections;
     const charCardPrompt = sections ? parseCharCardPrompt(sections['charCardPrompt']) : undefined;
-    const extractRules = sections ? parseBoundaryRulePairs(sections['tableContextExtractRules']) : undefined;
-    const excludeRules = sections ? parseBoundaryRulePairs(sections['tableContextExcludeRules']) : undefined;
-    const lastPairOnly = sections ? sections['tableEditLastPairOnly'] === true : false;
+    const extractRules = sections
+      ? parseBoundaryRulePairs(sections['tableContextExtractRules'], sections['tableContextExtractTags'])
+      : undefined;
+    const excludeRules = sections
+      ? parseBoundaryRulePairs(sections['tableContextExcludeRules'], sections['tableContextExcludeTags'])
+      : undefined;
+
+    const chat = this.host.getChat();
+    let worldbookText = '';
+    let nonDbWorldbookText = '';
+
+    if (this.worldbook && sections) {
+      const wbConfig = parseWorldbookReadConfigFromSection(sections['worldbookConfig']);
+      if (wbConfig) {
+        const recentMatchText = chat
+          .slice(-Math.max(2, (group.contextDepth || 3) * 2))
+          .map(msg => (typeof msg.mes === 'string' ? msg.mes : ''))
+          .join('\n');
+        try {
+          const collected = await this.worldbook.collectWorldbookContext(wbConfig, recentMatchText);
+          worldbookText = collected.formattedText;
+          if (wbConfig.excludeDatabaseGenerated) {
+            nonDbWorldbookText = worldbookText;
+          } else {
+            const nonDbCollected = await this.worldbook.collectWorldbookContext(
+              { ...wbConfig, excludeDatabaseGenerated: true },
+              recentMatchText,
+            );
+            nonDbWorldbookText = nonDbCollected.formattedText;
+          }
+        } catch (error: unknown) {
+          this.logger.warn(
+            `[TableDomainService] Failed collecting worldbook context for fill: ${toErrorMessage(error)}`,
+          );
+        }
+      }
+    }
+
+    const lastPlotHistory = this.getLastPlotHistory?.() ?? '';
+    const personaDescription = this.host.getPersonaDescription();
+    const hiddenChronicleRowIds = this.getHiddenChronicleRowIds();
 
     return buildTableFillMessages({
       group,
       catalog,
-      chat: this.host.getChat(),
+      chat,
       physicalTableNames: this.physicalTableNames,
       contextDepth: group.contextDepth,
-      tableEditLastPairOnly: lastPairOnly,
       tableContextExtractRules: extractRules,
       tableContextExcludeRules: excludeRules,
       charCardPrompt,
+      worldbookText,
+      nonDbWorldbookText,
+      lastPlotHistory,
       userName: this.host.getUserName(),
+      personaDescription,
       characterDescription: this.host.getCurrentCharacter()?.description,
+      hiddenChronicleRowIds,
     });
   }
 
@@ -840,6 +1214,7 @@ export class TableDomainService implements ITableDomain {
       messageIndex?: number;
       source: UdbV3MutationSource;
       enforceLocks: boolean;
+      discardUnauthorizedTableEdits?: boolean;
     },
   ): Promise<TableSqlApplyResult> {
     return this.enqueueSessionMutation<TableSqlApplyResult>(
@@ -872,27 +1247,44 @@ export class TableDomainService implements ITableDomain {
         }
       }
 
-      if (statements.length > 0) {
-        const validation = validateSqlTargetTables(statements, allowedPhysicalNames);
-        if (!validation.valid) {
-          return {
-            ok: false,
-            statementsExecuted: 0,
-            totalChanges: 0,
-            changedSheetKeys: [],
-            lockedViolationsBlocked: 0,
-            error: `Unauthorized or forbidden SQL target(s): ${validation.unauthorizedTables.join(', ')}`,
-          };
+      let executableStatements: string[] = statements.slice();
+      if (executableStatements.length > 0) {
+        if (options.discardUnauthorizedTableEdits) {
+          const kept: string[] = [];
+          for (const stmt of executableStatements) {
+            const stmtCheck = validateSqlTargetTables([stmt], allowedPhysicalNames);
+            if (stmtCheck.valid) {
+              kept.push(stmt);
+            } else {
+              this.logger.warn(
+                `[TableDomainService] Discarded unauthorized SQL statement targeting: ${stmtCheck.unauthorizedTables.join(', ')}`,
+              );
+            }
+          }
+          executableStatements = kept;
+        } else {
+          const validation = validateSqlTargetTables(executableStatements, allowedPhysicalNames);
+          if (!validation.valid) {
+            return {
+              ok: false,
+              statementsExecuted: 0,
+              totalChanges: 0,
+              changedSheetKeys: [],
+              lockedViolationsBlocked: 0,
+              error: `Unauthorized or forbidden SQL target(s): ${validation.unauthorizedTables.join(', ')}`,
+            };
+          }
         }
       }
 
-      if (statements.length === 0 && dslCommands.length === 0) {
+      if (executableStatements.length === 0 && dslCommands.length === 0) {
         return {
           ok: true,
           statementsExecuted: 0,
           totalChanges: 0,
           changedSheetKeys: [],
           lockedViolationsBlocked: 0,
+          revertedLockItems: [],
         };
       }
 
@@ -901,14 +1293,15 @@ export class TableDomainService implements ITableDomain {
       let statementsExecuted = 0;
       let totalChanges = 0;
       let lockedViolationsBlocked = 0;
+      let revertedLockItems: readonly RevertedLockItem[] = [];
       let finalCatalog: TableCatalog;
 
       try {
         finalCatalog = this.sqliteEngine.transaction(() => {
           let needsRehydrate = false;
 
-          if (statements.length > 0) {
-            const batchResult = this.sqliteEngine.runBatch(statements);
+          if (executableStatements.length > 0) {
+            const batchResult = this.sqliteEngine.runBatch(executableStatements);
             statementsExecuted += batchResult.statementsExecuted;
             totalChanges += batchResult.totalChanges;
           }
@@ -938,6 +1331,7 @@ export class TableDomainService implements ITableDomain {
             );
             candidateCatalog = lockCheck.catalog;
             lockedViolationsBlocked = lockCheck.violationsBlocked;
+            revertedLockItems = lockCheck.revertedLockItems;
             if (lockedViolationsBlocked > 0) {
               needsRehydrate = true;
             }
@@ -976,6 +1370,22 @@ export class TableDomainService implements ITableDomain {
         };
       }
 
+      // Flight mode: hide chronicle rows consumed by a newly inserted big-summary row.
+      const currentFlightState = this.getFlightModeState();
+      if (currentFlightState.enabled) {
+        const nextHiddenIds = getHiddenChronicleRowIdsAfterBigSummaryInsert(
+          previousCatalog,
+          finalCatalog,
+          currentFlightState,
+        );
+        if (nextHiddenIds !== null) {
+          await this.persistFlightModeState({
+            ...currentFlightState,
+            hiddenRowIds: nextHiddenIds,
+          });
+        }
+      }
+
       const { commitResult, changedSheetKeys } = await this.commitCatalogAndNotify(
         capturedEpoch,
         previousCatalog,
@@ -991,6 +1401,7 @@ export class TableDomainService implements ITableDomain {
         totalChanges,
         changedSheetKeys,
         lockedViolationsBlocked,
+        revertedLockItems,
         commitResult,
       };
     });
@@ -1022,11 +1433,35 @@ export class TableDomainService implements ITableDomain {
       targetSheetKeys?: readonly string[];
       messageIndex?: number;
       source?: UdbV3MutationSource;
+      lastPairOnly?: boolean;
+      discardUnauthorizedTableEdits?: boolean;
     } = {},
   ): Promise<TableSqlApplyResult> {
     this.assertReady();
     const capturedEpoch = this.epochGuard.current();
-    const extracted = extractTableEditBlocks(rawResponse);
+    const sections = this.settings?.getActiveProfile().sections;
+    const lastPairOnly =
+      options.lastPairOnly !== undefined
+        ? options.lastPairOnly
+        : sections
+          ? sections['tableEditLastPairOnly'] !== false
+          : true;
+    const discardUnauthorizedTableEdits =
+      options.discardUnauthorizedTableEdits !== undefined
+        ? options.discardUnauthorizedTableEdits
+        : sections?.['discardUnauthorizedTableEditsEnabled'] === true;
+
+    const extracted = extractTableEditBlocks(rawResponse, { lastPairOnly });
+    if (extracted.rawBlocks.length === 0) {
+      return {
+        ok: false,
+        statementsExecuted: 0,
+        totalChanges: 0,
+        changedSheetKeys: [],
+        lockedViolationsBlocked: 0,
+        error: MISSING_TABLE_EDIT_ERROR,
+      };
+    }
 
     return this.executeSqlAndDslInternal(
       capturedEpoch,
@@ -1037,6 +1472,7 @@ export class TableDomainService implements ITableDomain {
         messageIndex: options.messageIndex,
         source: options.source ?? 'auto_fill',
         enforceLocks: true,
+        discardUnauthorizedTableEdits,
       },
     );
   }
@@ -1085,6 +1521,21 @@ export class TableDomainService implements ITableDomain {
         hydrateCatalogToSqlite(this.sqliteEngine, finalCatalog, { logger: this.logger });
       });
 
+      const currentFlightState = this.getFlightModeState();
+      if (currentFlightState.enabled) {
+        const nextHiddenIds = getHiddenChronicleRowIdsAfterBigSummaryInsert(
+          previousCatalog,
+          finalCatalog,
+          currentFlightState,
+        );
+        if (nextHiddenIds !== null) {
+          await this.persistFlightModeState({
+            ...currentFlightState,
+            hiddenRowIds: nextHiddenIds,
+          });
+        }
+      }
+
       const { commitResult } = await this.commitCatalogAndNotify(
         capturedEpoch,
         previousCatalog,
@@ -1095,6 +1546,171 @@ export class TableDomainService implements ITableDomain {
       );
       return commitResult;
     });
+  }
+
+  async batchUpdateRows(
+    sheetKey: string,
+    updates: readonly BatchRowUpdateItem[],
+    messageIndex?: number,
+  ): Promise<CommitFrameResult> {
+    this.assertReady();
+    const capturedEpoch = this.epochGuard.current();
+
+    return this.enqueueSessionMutation(capturedEpoch, async () => {
+      const previousCatalog = this.state.catalog
+        ? deepCloneTableCatalog(this.state.catalog)
+        : null;
+      if (!previousCatalog) {
+        throw new TableMutationError(`Cannot batch update rows: catalog is empty (sheet "${sheetKey}").`);
+      }
+
+      const nextCatalog = deepCloneTableCatalog(previousCatalog);
+      const sheet = getSheetFromCatalog(nextCatalog, sheetKey);
+      if (!sheet) {
+        throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
+      }
+
+      const headers = sheet.content[0] ?? ['row_id'];
+      const rowIndexById = new Map<string, number>();
+      for (let r = 1; r < sheet.content.length; r += 1) {
+        const id = normalizeRowId(sheet.content[r]?.[0]);
+        if (id && !rowIndexById.has(id)) {
+          rowIndexById.set(id, r);
+        }
+      }
+
+      let updatedCount = 0;
+      for (const item of updates) {
+        const targetId = String(item.rowId).trim();
+        const foundIdx = rowIndexById.get(targetId);
+        if (foundIdx === undefined) {
+          throw new TableMutationError(`Row "${targetId}" not found in sheet "${sheetKey}".`);
+        }
+        const updatedRow = item.values.slice();
+        if (normalizeRowId(updatedRow[0]) === null) {
+          updatedRow[0] = sheet.content[foundIdx]?.[0] ?? targetId;
+        }
+        while (updatedRow.length < headers.length) {
+          updatedRow.push(null);
+        }
+        sheet.content[foundIdx] = updatedRow;
+        updatedCount += 1;
+      }
+
+      if (updatedCount > 0) {
+        this.sqliteEngine.transaction(() => {
+          hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+        });
+      }
+
+      const { commitResult } = await this.commitCatalogAndNotify(
+        capturedEpoch,
+        previousCatalog,
+        nextCatalog,
+        'manual_crud',
+        messageIndex,
+        true,
+      );
+      return commitResult;
+    });
+  }
+
+  async pruneFramesBeyondRetainLayers(retainCount: number): Promise<PruneFramesResult> {
+    this.assertReady();
+    const limit = Math.floor(retainCount);
+    if (!Number.isFinite(limit) || limit <= 0) {
+      return { prunedCount: 0, promotedBoundaryIndex: null };
+    }
+    const capturedEpoch = this.epochGuard.current();
+
+    return this.enqueueSessionMutation<PruneFramesResult>(
+      capturedEpoch,
+      async (): Promise<PruneFramesResult> => {
+        const chat = this.host.getChat();
+        const isolationKey = this.state.isolationKey;
+        if (chat.length === 0) {
+          return { prunedCount: 0, promotedBoundaryIndex: null };
+        }
+
+        const aiFloorIndices: number[] = [];
+        for (let i = 0; i < chat.length; i += 1) {
+          if (isAiFloor(chat[i])) {
+            aiFloorIndices.push(i);
+          }
+        }
+        if (aiFloorIndices.length <= limit) {
+          return { prunedCount: 0, promotedBoundaryIndex: null };
+        }
+
+        const boundaryMessageIndex = aiFloorIndices[aiFloorIndices.length - limit]!;
+
+        // Collect all frame indices in this isolation slot
+        const frameIndices: number[] = [];
+        for (let i = 0; i < chat.length; i += 1) {
+          const envelope = getMessageEnvelope(chat[i]);
+          if (!envelope || !Object.prototype.hasOwnProperty.call(envelope, isolationKey)) continue;
+          const rawFrame = envelope[isolationKey];
+          if (isPlainObject(rawFrame) && rawFrame['v'] === UDB_V3_FORMAT_VERSION) {
+            frameIndices.push(i);
+          }
+        }
+
+        const olderIndices = frameIndices.filter(idx => idx < boundaryMessageIndex);
+        if (olderIndices.length === 0) {
+          return { prunedCount: 0, promotedBoundaryIndex: null };
+        }
+
+        // Compute the catalog state up to (and including) boundaryMessageIndex to guarantee a valid snap root.
+        const replayAtBoundary = await this.persistence.loadSlot(chat, isolationKey, boundaryMessageIndex);
+        this.epochGuard.assertCurrent(
+          capturedEpoch,
+          `pruneFramesBeyondRetainLayers superseded (epoch ${capturedEpoch}).`,
+        );
+
+        let promotedBoundaryIndex: number | null = null;
+        if (replayAtBoundary.found && replayAtBoundary.catalog !== null) {
+          const boundaryEnv = getMessageEnvelope(chat[boundaryMessageIndex]);
+          const existingBoundaryFrame = boundaryEnv?.[isolationKey];
+          const alreadySnap =
+            isPlainObject(existingBoundaryFrame) &&
+            existingBoundaryFrame['v'] === UDB_V3_FORMAT_VERSION &&
+            existingBoundaryFrame['kind'] === 'snap';
+
+          if (!alreadySnap) {
+            this.persistence.commitSlot(
+              chat,
+              boundaryMessageIndex,
+              isolationKey,
+              replayAtBoundary.catalog,
+              {
+                source: 'system',
+                forceSnapshot: true,
+                skipIfUnchanged: false,
+              },
+            );
+            promotedBoundaryIndex = boundaryMessageIndex;
+          }
+        }
+
+        let prunedCount = 0;
+        for (const idx of olderIndices) {
+          const msg = chat[idx];
+          const envelope = getMessageEnvelope(msg);
+          if (!envelope || !Object.prototype.hasOwnProperty.call(envelope, isolationKey)) continue;
+          delete envelope[isolationKey];
+          if (msg && Object.keys(envelope).length === 0) {
+            delete msg[UDB_V3_MESSAGE_FIELD];
+          }
+          prunedCount += 1;
+        }
+
+        if (prunedCount > 0 || promotedBoundaryIndex !== null) {
+          await this.host.saveChat();
+        }
+
+        return { prunedCount, promotedBoundaryIndex };
+      },
+    );
   }
 
   async updateRow(
@@ -1899,16 +2515,52 @@ export class TableDomainService implements ITableDomain {
       throw new TableMutationError('Cannot run fill batch: no table catalog is loaded.');
     }
 
+    const sections = this.settings?.getActiveProfile().sections;
+    const autoFillFloorThreshold = this.settings?.getActiveProfile().autoFill.floorThreshold ?? 3;
+    const defaultContextDepth =
+      Number.isFinite(autoFillFloorThreshold) && autoFillFloorThreshold > 0
+        ? Math.floor(autoFillFloorThreshold)
+        : 3;
+
     const plans =
       request.groups && request.groups.length > 0
         ? request.groups
-        : buildFillGroupPlans(initialCatalog, request.targetSheetKeys);
+        : buildFillGroupPlans(initialCatalog, request.targetSheetKeys, {
+            defaultContextDepth,
+            presetIdBySheetName: this.resolvePresetIdBySheetNameMap(),
+            fallbackPresetId:
+              typeof sections?.['tableApiPreset'] === 'string'
+                ? sections['tableApiPreset']
+                : undefined,
+          });
 
     const mode = request.mode ?? 'manual';
     const source: UdbV3MutationSource =
       request.source ??
       (mode === 'auto' ? 'auto_fill' : mode === 'group' ? 'group_fill' : 'manual_fill');
     const allTargetKeys = Array.from(new Set(plans.flatMap(plan => plan.sheetKeys)));
+
+    const rawConcurrency = request.maxConcurrentGroups ?? Number(sections?.['maxConcurrentGroups']);
+    const maxConcurrentGroups =
+      Number.isFinite(rawConcurrency) && rawConcurrency > 0 ? Math.floor(rawConcurrency) : 1;
+
+    const rawMaxRetries = request.maxRetries ?? Number(sections?.['tableMaxRetries']);
+    const maxRetries =
+      Number.isFinite(rawMaxRetries) && rawMaxRetries >= 1
+        ? Math.floor(rawMaxRetries)
+        : DEFAULT_TABLE_MAX_RETRIES;
+
+    const rawMinRespLen =
+      request.minResponseLength ??
+      Number(sections?.['tableFillMinResponseLength'] ?? this.settings?.getActiveProfile().autoFill.minResponseLength ?? 0);
+    const minResponseLength =
+      Number.isFinite(rawMinRespLen) && rawMinRespLen > 0 ? Math.floor(rawMinRespLen) : 0;
+
+    const lastPairOnly = sections ? sections['tableEditLastPairOnly'] !== false : true;
+    const discardUnauthorizedTableEdits =
+      request.discardUnauthorizedTableEdits !== undefined
+        ? request.discardUnauthorizedTableEdits
+        : sections?.['discardUnauthorizedTableEditsEnabled'] === true;
 
     this.emitFillStart({
       chatId: this.state.chatId,
@@ -1918,59 +2570,140 @@ export class TableDomainService implements ITableDomain {
     });
 
     const endSaveWindow = this.host.beginCoalescedSaveWindow();
-    const results: TableSqlApplyResult[] = [];
-    let groupsProcessed = 0;
 
     try {
-      for (const group of plans) {
-        this.epochGuard.assertCurrent(
-          capturedEpoch,
-          `Fill batch aborted before group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
-        );
+      const results = await mapWithBoundedConcurrency(
+        plans,
+        maxConcurrentGroups,
+        async (group, _index, signal): Promise<TableSqlApplyResult> => {
+          this.epochGuard.assertCurrent(
+            capturedEpoch,
+            `Fill batch aborted before group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
+          );
 
-        const activeCatalog = this.state.catalog
-          ? deepCloneTableCatalog(this.state.catalog)
-          : initialCatalog;
-        const messages = request.buildMessages
-          ? request.buildMessages(group, activeCatalog)
-          : this.buildConfiguredFillMessages(group, activeCatalog);
-        const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, activeCatalog);
+          let lastResult: TableSqlApplyResult = {
+            ok: false,
+            statementsExecuted: 0,
+            totalChanges: 0,
+            changedSheetKeys: [],
+            lockedViolationsBlocked: 0,
+            error: 'Fill group did not run.',
+          };
+          let lastErrorFeedback = '';
 
-        const completion = await this.aiGateway.complete({
-          messages,
-          namespace: 'table-fill',
-          role: 'table',
-          presetId: effectivePresetId,
-          temperature: request.temperature,
-          maxTokens: request.maxTokens,
-          signal: request.signal,
-        });
+          for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+            this.epochGuard.assertCurrent(
+              capturedEpoch,
+              `Fill batch aborted before attempt ${attempt} of group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
+            );
 
-        this.epochGuard.assertCurrent(
-          capturedEpoch,
-          `Fill batch aborted after AI completion for group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
-        );
+            const activeCatalog = this.state.catalog
+              ? deepCloneTableCatalog(this.state.catalog)
+              : initialCatalog;
+            const baseMessages = request.buildMessages
+              ? await request.buildMessages(group, activeCatalog)
+              : await this.buildConfiguredFillMessages(group, activeCatalog);
+            const messages: AiChatMessage[] = lastErrorFeedback
+              ? [
+                  ...baseMessages,
+                  {
+                    role: 'user',
+                    content: `上一次填表输出存在错误：${lastErrorFeedback}\n请严格修正后重新输出完整的 <tableEdit>...</tableEdit> SQL 语句。`,
+                  },
+                ]
+              : baseMessages.slice();
+            const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, activeCatalog);
 
-        const extracted = extractTableEditBlocks(completion.content);
-        const applyResult = await this.executeSqlAndDslInternal(
-          capturedEpoch,
-          extracted.sqlStatements,
-          extracted.dslCommands,
-          {
-            targetSheetKeys: group.sheetKeys,
-            messageIndex: request.messageIndex,
-            source,
-            enforceLocks: true,
-          },
-        );
-        results.push(applyResult);
-        groupsProcessed += 1;
-      }
+            let completionContent: string;
+            try {
+              const completion = await this.aiGateway!.complete({
+                messages,
+                namespace: 'table-fill',
+                role: 'table',
+                presetId: effectivePresetId,
+                temperature: request.temperature,
+                maxTokens: request.maxTokens,
+                signal: signal ?? request.signal,
+              });
+              completionContent = completion.content ?? '';
+            } catch (error: unknown) {
+              if (error instanceof StaleEpochError) {
+                throw error;
+              }
+              const errMsg = toErrorMessage(error);
+              lastErrorFeedback = errMsg;
+              lastResult = {
+                ok: false,
+                statementsExecuted: 0,
+                totalChanges: 0,
+                changedSheetKeys: [],
+                lockedViolationsBlocked: 0,
+                error: errMsg,
+              };
+              continue;
+            }
+
+            this.epochGuard.assertCurrent(
+              capturedEpoch,
+              `Fill batch aborted after AI completion for group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
+            );
+
+            if (minResponseLength > 0 && completionContent.trim().length < minResponseLength) {
+              const errMsg = `填表 AI 输出长度不足（${completionContent.trim().length} < ${minResponseLength}）`;
+              lastErrorFeedback = errMsg;
+              lastResult = {
+                ok: false,
+                statementsExecuted: 0,
+                totalChanges: 0,
+                changedSheetKeys: [],
+                lockedViolationsBlocked: 0,
+                error: errMsg,
+              };
+              continue;
+            }
+
+            const extracted = extractTableEditBlocks(completionContent, { lastPairOnly });
+            if (extracted.rawBlocks.length === 0) {
+              lastErrorFeedback = MISSING_TABLE_EDIT_ERROR;
+              lastResult = {
+                ok: false,
+                statementsExecuted: 0,
+                totalChanges: 0,
+                changedSheetKeys: [],
+                lockedViolationsBlocked: 0,
+                error: MISSING_TABLE_EDIT_ERROR,
+              };
+              continue;
+            }
+
+            const applyResult = await this.executeSqlAndDslInternal(
+              capturedEpoch,
+              extracted.sqlStatements,
+              extracted.dslCommands,
+              {
+                targetSheetKeys: group.sheetKeys,
+                messageIndex: request.messageIndex,
+                source,
+                enforceLocks: true,
+                discardUnauthorizedTableEdits,
+              },
+            );
+            lastResult = applyResult;
+            if (applyResult.ok) {
+              return applyResult;
+            }
+            lastErrorFeedback = applyResult.error ?? 'SQL 执行失败';
+          }
+
+          return lastResult;
+        },
+        request.signal,
+      );
 
       return {
         ok: results.every(r => r.ok),
         epoch: capturedEpoch,
-        groupsProcessed,
+        groupsProcessed: results.length,
         results,
       };
     } finally {

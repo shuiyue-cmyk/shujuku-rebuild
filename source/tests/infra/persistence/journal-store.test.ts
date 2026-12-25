@@ -343,4 +343,42 @@ describe('UdbV3JournalStore', () => {
     expect(deltaBytes).toBeLessThan(snapBytes * 0.3);
     expect(deltaStore.replayUpTo(deltaChat, '').catalog).toEqual(current);
   });
+
+  it('records swipeId on write, skips inactive swipe frames on replay, and stays compatible with legacy frames lacking swipeId', () => {
+    const store = new UdbV3JournalStore({ snapshotInterval: 10, clock: createClock() });
+    const chat = createChat(3);
+    chat[0]!.swipe_id = 0;
+    chat[1]!.swipe_id = 0;
+    chat[2]!.swipe_id = 1;
+
+    const baseCatalog = createStoryCatalog(2);
+    store.commitCatalogAtFloor(chat, 0, '', baseCatalog, { source: 'manual_fill' });
+    const f0 = store.readSlotFrame(chat[0], '');
+    expect(f0?.swipeId).toBe(0);
+
+    // Floor 1 delta committed under swipe 0
+    const swipe0Catalog = deepCloneTableCatalog(baseCatalog);
+    (swipe0Catalog.sheet_characters as TableSheet).content[1]![2] = 'SWIPE_0_LOC';
+    store.commitCatalogAtFloor(chat, 1, '', swipe0Catalog, { source: 'auto_fill' });
+    expect(store.readSlotFrame(chat[1], '')?.swipeId).toBe(0);
+
+    // Switching floor 1 to swipe 2 skips the swipe-0 delta cleanly
+    chat[1]!.swipe_id = 2;
+    const afterSwipe = store.replayUpTo(chat, '', 1);
+    expect(afterSwipe.found).toBe(true);
+    expect((afterSwipe.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('地点1');
+
+    // Old frame without swipeId remains active regardless of message.swipe_id
+    const rawEnv = chat[0]![UDB_V3_MESSAGE_FIELD] as Record<string, Record<string, unknown>>;
+    delete rawEnv['']!['swipeId'];
+    chat[0]!.swipe_id = 3;
+    const legacyCompatible = store.replayUpTo(chat, '', 1);
+    expect(legacyCompatible.found).toBe(true);
+    expect((legacyCompatible.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('地点1');
+
+    // Switching floor 1 back to swipe 0 restores swipe-0 delta
+    chat[1]!.swipe_id = 0;
+    const restored = store.replayUpTo(chat, '', 1);
+    expect((restored.catalog!.sheet_characters as TableSheet).content[1]![2]).toBe('SWIPE_0_LOC');
+  });
 });

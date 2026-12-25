@@ -173,6 +173,7 @@ export function useManualUpdate(): ManualUpdateState {
   const manualUpdateBusy = ref(false);
   const catchUpBusy = ref(false);
   const refreshTick = ref(0);
+  const refillBackupCatalog = ref<TableCatalog | null>(null);
   let abortController: AbortController | null = null;
   let progressToastId: string | null = null;
 
@@ -244,7 +245,7 @@ export function useManualUpdate(): ManualUpdateState {
     return getUiBridge()?.runtime.services.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal === true;
   });
 
-  const canRestoreManualRefill = computed(() => false);
+  const canRestoreManualRefill = computed(() => refillBackupCatalog.value !== null);
   const manualRefillResumeLabel = computed(() => '');
 
   function refresh(): void {
@@ -348,7 +349,6 @@ export function useManualUpdate(): ManualUpdateState {
     const charCardPrompt = parseCharCardPrompt(sections['charCardPrompt']);
     const extractRules = parseBoundaryRulePairs(sections['tableContextExtractRules']);
     const excludeRules = parseBoundaryRulePairs(sections['tableContextExcludeRules']);
-    const lastPairOnly = sections['tableEditLastPairOnly'] === true;
     const userName = host.getUserName();
     const characterDescription = host.getCurrentCharacter()?.description;
 
@@ -362,7 +362,6 @@ export function useManualUpdate(): ManualUpdateState {
         catalog: activeCatalog,
         chat,
         contextDepth: depth,
-        tableEditLastPairOnly: lastPairOnly,
         tableContextExtractRules: extractRules,
         tableContextExcludeRules: excludeRules,
         charCardPrompt,
@@ -393,6 +392,27 @@ export function useManualUpdate(): ManualUpdateState {
 
     let totalStatements = 0;
     let totalChanges = 0;
+    let backupSnapshot: TableCatalog | null = null;
+    if (mode === 'manual') {
+      backupSnapshot = JSON.parse(JSON.stringify(catalog)) as TableCatalog;
+      refillBackupCatalog.value = backupSnapshot;
+    }
+
+    const restoreBackupIfNeeded = async (): Promise<boolean> => {
+      if (mode !== 'manual' || !backupSnapshot || totalStatements > 0 || totalChanges > 0) {
+        return false;
+      }
+      try {
+        for (const { sheetKey, sheet } of getSortedSheets(backupSnapshot)) {
+          await tableDomain.upsertSheet(sheetKey, sheet);
+        }
+        refillBackupCatalog.value = null;
+        return true;
+      } catch (restoreErr) {
+        logger.warn('[UDB-V3] manual refill backup restore failed', restoreErr);
+        return false;
+      }
+    };
 
     try {
       if (hasRunFillBatch(tableDomain)) {
@@ -422,21 +442,43 @@ export function useManualUpdate(): ManualUpdateState {
             }
           }
         } else {
-          const fillResult = await tableDomain.runFillBatch({
-            mode: 'manual',
-            targetSheetKeys: targetKeys,
-            source: 'manual_fill',
-            signal: abortController.signal,
-            buildMessages: (group, activeCatalog) => buildMessagesForFill(group, activeCatalog),
-          });
-          for (const res of fillResult.results) {
-            totalStatements += res.statementsExecuted;
-            totalChanges += res.totalChanges;
+          const batchSize = Math.max(1, Math.floor(manualBatchSize.value) || 1);
+          const keyBatches: string[][] = [];
+          for (let i = 0; i < targetKeys.length; i += batchSize) {
+            keyBatches.push(targetKeys.slice(i, i + batchSize));
           }
-          if (!fillResult.ok) {
-            const firstError = fillResult.results.find(r => !r.ok)?.error;
-            finishToast('error', firstError || '手动填表失败。');
-            return;
+          for (let batchIdx = 0; batchIdx < keyBatches.length; batchIdx += 1) {
+            const batchKeys = keyBatches[batchIdx]!;
+            if (abortController.signal.aborted) {
+              const restored = await restoreBackupIfNeeded();
+              finishToast(
+                'warning',
+                restored ? '手动填表任务已终止，已恢复执行前备份。' : '手动填表任务已由用户终止。',
+              );
+              return;
+            }
+            const fillResult = await tableDomain.runFillBatch({
+              mode: 'manual',
+              targetSheetKeys: batchKeys,
+              source: 'manual_fill',
+              signal: abortController.signal,
+              buildMessages: (group, activeCatalog) => buildMessagesForFill(group, activeCatalog),
+            });
+            for (const res of fillResult.results) {
+              totalStatements += res.statementsExecuted;
+              totalChanges += res.totalChanges;
+            }
+            if (!fillResult.ok) {
+              const restored = await restoreBackupIfNeeded();
+              const firstError = fillResult.results.find(r => !r.ok)?.error;
+              finishToast(
+                'error',
+                restored
+                  ? `${firstError || '手动填表失败'}（已自动恢复执行前备份）`
+                  : (firstError || `手动填表第 ${batchIdx + 1} 批失败。`),
+              );
+              return;
+            }
           }
         }
       } else {
@@ -458,31 +500,55 @@ export function useManualUpdate(): ManualUpdateState {
           source: mode === 'catch_up' ? 'auto_fill' : 'manual_fill',
         });
         if (!applyResult.ok) {
-          finishToast('error', applyResult.error || '手动填表失败。');
+          const restored = await restoreBackupIfNeeded();
+          finishToast(
+            'error',
+            restored
+              ? `${applyResult.error || '手动填表失败'}（已自动恢复执行前备份）`
+              : (applyResult.error || '手动填表失败。'),
+          );
           return;
         }
         totalStatements = applyResult.statementsExecuted;
         totalChanges = applyResult.totalChanges;
       }
 
-      // Sync updated catalog back to target worldbook (resolving 'character' sentinel).
+      if (mode === 'manual') {
+        refillBackupCatalog.value = null;
+      }
+
+      // Sync updated catalog back to target worldbook (resolving 'character' sentinel) and vector index.
       const updatedCatalog = tableDomain.getCatalog();
-      if (updatedCatalog && host.isWorldbookAvailable()) {
-        try {
-          const rawTarget = readInjectionTargetSetting(sections);
-          const resolvedBook = rawTarget === 'character'
-            ? (await host.getCharacterWorldbookBinding()).primary
-            : rawTarget;
-          if (resolvedBook) {
-            const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
-            await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
-              updatedCatalog,
-              resolvedBook,
-              { isolationKey },
-            );
+      if (updatedCatalog) {
+        const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+        if (host.isWorldbookAvailable()) {
+          try {
+            const rawTarget = readInjectionTargetSetting(sections);
+            const resolvedBook = rawTarget === 'character'
+              ? (await host.getCharacterWorldbookBinding()).primary
+              : rawTarget;
+            if (resolvedBook) {
+              await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+                updatedCatalog,
+                resolvedBook,
+                { isolationKey },
+              );
+            }
+          } catch (syncErr) {
+            logger.warn('[UDB-V3] worldbook sync after manual fill failed', syncErr);
           }
-        } catch (syncErr) {
-          logger.warn('[UDB-V3] worldbook sync after manual fill failed', syncErr);
+        }
+        const chatId = host.getChatId() ?? '';
+        if (chatId) {
+          try {
+            await bridge.runtime.services.vector.syncChronicleIndex({
+              chatId,
+              isolationKey,
+              catalog: updatedCatalog,
+            });
+          } catch (vecErr) {
+            logger.warn('[UDB-V3] vector sync after manual fill failed', vecErr);
+          }
         }
       }
 
@@ -493,11 +559,16 @@ export function useManualUpdate(): ManualUpdateState {
           : `手动填表完成，共执行 ${totalStatements} 条 SQL（${totalChanges} 行受影响）。`,
       );
     } catch (error) {
+      const restored = await restoreBackupIfNeeded();
       if (abortController?.signal.aborted) {
-        finishToast('warning', '手动填表任务已由用户终止。');
+        finishToast(
+          'warning',
+          restored ? '手动填表任务已终止，已恢复执行前备份。' : '手动填表任务已由用户终止。',
+        );
       } else {
         logger.error('[UDB-V3] manual update failed', error);
-        finishToast('error', error instanceof Error ? error.message : '手动填表执行异常。');
+        const msg = error instanceof Error ? error.message : '手动填表执行异常。';
+        finishToast('error', restored ? `${msg}（已自动恢复执行前备份）` : msg);
       }
     } finally {
       abortController = null;
@@ -540,7 +611,28 @@ export function useManualUpdate(): ManualUpdateState {
   }
 
   async function restoreManualRefill(): Promise<void> {
-    toast.info('当前没有可恢复的重填状态。');
+    const backup = refillBackupCatalog.value;
+    if (!backup) {
+      toast.info('当前没有可恢复的重填状态。');
+      return;
+    }
+    const bridge = getUiBridge();
+    if (!bridge) {
+      toast.error('运行时未绑定，无法恢复备份。');
+      return;
+    }
+    try {
+      const tableDomain = bridge.runtime.services.table;
+      for (const { sheetKey, sheet } of getSortedSheets(backup)) {
+        await tableDomain.upsertSheet(sheetKey, sheet);
+      }
+      refillBackupCatalog.value = null;
+      refresh();
+      toast.success('已恢复手动重填前的表格备份。', { muteable: false });
+    } catch (error) {
+      logger.error('[UDB-V3] restoreManualRefill failed', error);
+      toast.error(`恢复重填备份失败：${error instanceof Error ? error.message : '未知错误'}`, { muteable: false });
+    }
   }
 
   async function runManualCatchUp(): Promise<void> {

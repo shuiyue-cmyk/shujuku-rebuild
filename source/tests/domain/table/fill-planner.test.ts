@@ -53,7 +53,7 @@ function makeCatalog(): TableCatalog {
 }
 
 describe('fill-planner', () => {
-  it('gates auto-fill on enabled flag, message role, echo fingerprint, length, and thresholds', () => {
+  it('gates auto-fill on enabled flag, message role, echo fingerprint, and latest single AI reply tokenThreshold (floorThreshold no longer blocks)', () => {
     const catalog = makeCatalog();
     const aiMsg = { name: 'AI', is_user: false, is_system: false, mes: '这是一段足够长的AI回复文本，用于触发自动填表逻辑。' };
 
@@ -63,7 +63,6 @@ describe('fill-planner', () => {
         latestMessage: aiMsg,
         latestFloorIndex: 5,
         lastFilledFloorIndex: 4,
-        recentMessageChars: 200,
         settings: makeSettings(),
         catalog,
       }),
@@ -75,7 +74,6 @@ describe('fill-planner', () => {
         latestMessage: { name: 'User', is_user: true, mes: aiMsg.mes },
         latestFloorIndex: 5,
         lastFilledFloorIndex: 4,
-        recentMessageChars: 200,
         settings: makeSettings(),
         catalog,
       }),
@@ -87,7 +85,6 @@ describe('fill-planner', () => {
         latestMessage: aiMsg,
         latestFloorIndex: 5,
         lastFilledFloorIndex: 4,
-        recentMessageChars: 200,
         settings: makeSettings(),
         catalog,
         recentEchoFingerprint: 'fp-123',
@@ -95,29 +92,73 @@ describe('fill-planner', () => {
       }),
     ).toEqual({ shouldFill: false, reason: 'echo_guard_duplicate', eligibleSheetKeys: [] });
 
+    // `tokenThreshold` gates strictly on latest single AI reply char count (not aggregate recentMessageChars / 4)
     expect(
       evaluateAutoFillEligibility({
         enabled: true,
-        latestMessage: { name: 'AI', is_user: false, mes: '太短' },
+        latestMessage: { name: 'AI', is_user: false, mes: '短回复' },
         latestFloorIndex: 5,
         lastFilledFloorIndex: 4,
-        recentMessageChars: 200,
-        settings: makeSettings({ minResponseLength: 20 }),
+        recentMessageChars: 99999,
+        settings: makeSettings({ tokenThreshold: 20 }),
         catalog,
       }),
-    ).toEqual({ shouldFill: false, reason: 'response_too_short', eligibleSheetKeys: [] });
+    ).toEqual({ shouldFill: false, reason: 'token_threshold_not_met', eligibleSheetKeys: [] });
 
-    expect(
-      evaluateAutoFillEligibility({
-        enabled: true,
-        latestMessage: aiMsg,
-        latestFloorIndex: 2,
-        lastFilledFloorIndex: 1,
-        recentMessageChars: 200,
-        settings: makeSettings({ floorThreshold: 4 }),
-        catalog,
-      }),
-    ).toEqual({ shouldFill: false, reason: 'floor_threshold_not_met', eligibleSheetKeys: [] });
+    // `floorThreshold` (autoUpdateThreshold) is default context depth and MUST NOT block early floors
+    const floorOne = evaluateAutoFillEligibility({
+      enabled: true,
+      latestMessage: aiMsg,
+      latestFloorIndex: 1,
+      lastFilledFloorIndex: 0,
+      settings: makeSettings({ floorThreshold: 3, tokenThreshold: 10 }),
+      catalog,
+    });
+    expect(floorOne).toEqual({
+      shouldFill: true,
+      reason: 'eligible',
+      eligibleSheetKeys: ['sheet_chars', 'sheet_chronicle'],
+    });
+  });
+
+  it('tracks skipFloors as trailing AI floors and supports per-sheet sheetLastTrackedAiFloorMap', () => {
+    const catalog = makeCatalog();
+    const aiMsg = { name: 'AI', is_user: false, is_system: false, mes: '这是一段足够长的AI回复文本，用于触发自动填表逻辑。' };
+
+    const result = evaluateAutoFillEligibility({
+      enabled: true,
+      latestMessage: aiMsg,
+      latestFloorIndex: 10,
+      lastFilledFloorIndex: 0,
+      totalAiFloorCount: 5,
+      sheetLastTrackedAiFloorMap: {
+        sheet_chars: 2,
+        sheet_items: 2,
+        sheet_chronicle: 3,
+      },
+      settings: makeSettings({ skipFloors: 2, tokenThreshold: 10 }),
+      catalog,
+    });
+    expect(result).toEqual({
+      shouldFill: true,
+      reason: 'eligible',
+      eligibleSheetKeys: ['sheet_chars'],
+    });
+
+    const skipped = evaluateAutoFillEligibility({
+      enabled: true,
+      latestMessage: aiMsg,
+      latestFloorIndex: 4,
+      lastFilledFloorIndex: 0,
+      totalAiFloorCount: 2,
+      settings: makeSettings({ skipFloors: 2, tokenThreshold: 10 }),
+      catalog,
+    });
+    expect(skipped).toEqual({
+      shouldFill: false,
+      reason: 'within_skip_floors',
+      eligibleSheetKeys: [],
+    });
   });
 
   it('selects only sheets meeting per-sheet updateFrequency', () => {
@@ -129,8 +170,7 @@ describe('fill-planner', () => {
       latestMessage: aiMsg,
       latestFloorIndex: 5,
       lastFilledFloorIndex: 4,
-      recentMessageChars: 400,
-      settings: makeSettings({ tokenThreshold: 50 }),
+      settings: makeSettings({ tokenThreshold: 10 }),
       catalog,
     });
     expect(deltaOne).toEqual({
@@ -144,8 +184,7 @@ describe('fill-planner', () => {
       latestMessage: aiMsg,
       latestFloorIndex: 6,
       lastFilledFloorIndex: 4,
-      recentMessageChars: 400,
-      settings: makeSettings({ tokenThreshold: 50 }),
+      settings: makeSettings({ tokenThreshold: 10 }),
       catalog,
     });
     expect(deltaTwo).toEqual({
@@ -181,6 +220,24 @@ describe('fill-planner', () => {
         batchSize: 2,
         contextDepth: 8,
       },
+    ]);
+
+    const splitByPreset = buildFillGroupPlans(catalog, undefined, {
+      presetIdBySheetName: { 角色表: 'preset-a', 物品表: 'preset-b' },
+      defaultContextDepth: 3,
+    });
+    expect(splitByPreset.map(p => p.groupKey)).toEqual([
+      'batch:2|depth:8|preset:preset-a',
+      'batch:2|depth:8|preset:preset-b',
+      'batch:1|depth:16',
+    ]);
+
+    const chars = catalog['sheet_chars'] as unknown as { updateConfig: Record<string, unknown> };
+    chars.updateConfig['groupId'] = 7;
+    const splitByGroup = buildFillGroupPlans(catalog, ['sheet_chars', 'sheet_items']);
+    expect(splitByGroup.map(p => p.groupKey)).toEqual([
+      'batch:2|depth:8|group:7',
+      'batch:2|depth:8',
     ]);
   });
 

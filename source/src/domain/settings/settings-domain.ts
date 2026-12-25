@@ -169,17 +169,87 @@ function normalizeTableUpdateLocks(
   return result;
 }
 
-function normalizeSpecialIndexLocks(raw: unknown): Record<string, boolean> {
+function normalizeSpecialIndexLocks(
+  raw: unknown,
+): Record<string, boolean | Record<string, boolean>> {
   if (!isPlainRecord(raw)) {
     return {};
   }
-  const result: Record<string, boolean> = {};
+  const result: Record<string, boolean | Record<string, boolean>> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (typeof value === 'boolean') {
       result[key] = value;
+    } else if (isPlainRecord(value)) {
+      // Legacy d681465c two-level structure: Record<scopeKey, Record<sheetKey, boolean>>
+      const inner: Record<string, boolean> = {};
+      for (const [sheetKey, locked] of Object.entries(value)) {
+        if (typeof locked === 'boolean') {
+          inner[sheetKey] = locked;
+        }
+      }
+      if (Object.keys(inner).length > 0) {
+        result[key] = inner;
+      }
     }
   }
   return result;
+}
+
+function resolvePresetIdByRef(
+  apiPresets: readonly ApiPresetConfig[],
+  ref: unknown,
+): string | null {
+  if (typeof ref !== 'string') return null;
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  const matched = apiPresets.find(preset => preset.id === trimmed || preset.name === trimmed);
+  return matched ? matched.id : null;
+}
+
+function backfillLegacyFeaturePresetIds(
+  raw: Readonly<Record<string, unknown>>,
+  apiPresets: readonly ApiPresetConfig[],
+  featurePresetIds: Partial<Record<FeaturePresetRole, string>>,
+): void {
+  if (apiPresets.length === 0) return;
+
+  const assignIfAbsent = (role: FeaturePresetRole, ref: unknown): void => {
+    if (featurePresetIds[role]) return;
+    const resolvedId = resolvePresetIdByRef(apiPresets, ref);
+    if (resolvedId) {
+      featurePresetIds[role] = resolvedId;
+    }
+  };
+
+  assignIfAbsent('table', raw['tableApiPreset']);
+  assignIfAbsent('plot', raw['plotApiPreset']);
+
+  const contentOpt = isPlainRecord(raw['contentOptimizationSettings'])
+    ? raw['contentOptimizationSettings']
+    : null;
+  if (contentOpt) {
+    assignIfAbsent('optimization', contentOpt['apiPreset']);
+  }
+
+  const plotSettings = isPlainRecord(raw['plotSettings']) ? raw['plotSettings'] : null;
+  const agentControl =
+    plotSettings && isPlainRecord(plotSettings['agentWorldbookControl'])
+      ? plotSettings['agentWorldbookControl']
+      : null;
+  if (agentControl) {
+    assignIfAbsent('agent', agentControl['agentApiPreset']);
+    assignIfAbsent('agentSkill', agentControl['agentSkillApiPreset']);
+  }
+
+  const supportSettings = isPlainRecord(raw['supportAssistantSettings'])
+    ? raw['supportAssistantSettings']
+    : null;
+  if (supportSettings) {
+    assignIfAbsent(
+      'supportAssistant',
+      supportSettings['apiPresetName'] ?? supportSettings['apiPreset'],
+    );
+  }
 }
 
 function normalizeFeaturePresetIds(raw: unknown): Partial<Record<FeaturePresetRole, string>> {
@@ -289,6 +359,7 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
   const featurePresetIds = normalizeFeaturePresetIds(
     raw['featurePresetIds'] ?? raw['featureApiPresetIds'] ?? raw['rolePresetIds'],
   );
+  backfillLegacyFeaturePresetIds(raw, apiPresets, featurePresetIds);
 
   let autoFillSource: unknown = raw['autoFill'] ?? raw['autoFillSettings'] ?? raw['autoUpdateSettings'];
   if (!isPlainRecord(autoFillSource) && preserveUnknownAsSections) {
@@ -355,8 +426,10 @@ function normalizeTemplatePresetsMap(raw: unknown): Record<string, TemplatePrese
   if (!isPlainRecord(raw)) {
     return {};
   }
+  // Legacy d681465c shape: { version: 1, presets: { [name]: { templateStr, updatedAt } } }
+  const source = isPlainRecord(raw['presets']) ? raw['presets'] : raw;
   const result: Record<string, TemplatePresetRecord> = {};
-  for (const [key, value] of Object.entries(raw)) {
+  for (const [key, value] of Object.entries(source)) {
     const normalized = normalizeTemplatePreset(value, key);
     if (normalized) {
       result[normalized.name] = normalized;
@@ -519,7 +592,7 @@ function toMutableProfileDraft(profile: ProfileSettingsState): MutableSettingsDr
     autoFill: { ...profile.autoFill },
     activeTemplatePresetName: profile.activeTemplatePresetName,
     tableUpdateLocks: deepCloneValue(profile.tableUpdateLocks),
-    specialIndexLocks: { ...profile.specialIndexLocks },
+    specialIndexLocks: deepCloneValue(profile.specialIndexLocks),
     sections: deepCloneValue(profile.sections),
   };
 }
@@ -691,7 +764,8 @@ export class SettingsDomainService implements ISettingsDomain {
       if (isPlainRecord(existingRaw)) {
         let loaded = normalizeVnextSnapshot(existingRaw, warnings);
 
-        // Auto-heal legacy-migrated snapshots whose API presets lost nested apiConfig.url on an earlier build.
+        // Auto-heal legacy-migrated snapshots whose API presets, templatePresets, or
+        // two-level specialIndexLocks were lost on an earlier build.
         if (loaded.migratedFromLegacy) {
           const legacyRaw = await this.storageBridge.readLegacySettingsRaw();
           if (legacyRaw !== null) {
@@ -699,7 +773,9 @@ export class SettingsDomainService implements ISettingsDomain {
             if (migrated.found) {
               const legacySnapshot = convertLegacyBundleToSnapshot(migrated, warnings);
               let healedAny = false;
+              let healedApiPresets = false;
               const healedProfiles: Record<string, ProfileSettingsState> = { ...loaded.profiles };
+              let nextTemplatePresets = loaded.templatePresets;
 
               for (const [code, legacyProfile] of Object.entries(legacySnapshot.profiles)) {
                 const currentProfile = healedProfiles[code];
@@ -707,13 +783,35 @@ export class SettingsDomainService implements ISettingsDomain {
                   if (legacyProfile.apiPresets.some(preset => preset.endpoint.trim().length > 0)) {
                     healedProfiles[code] = deepCloneValue(legacyProfile);
                     healedAny = true;
+                    healedApiPresets = true;
                   }
                   continue;
                 }
-                if (profileNeedsApiPresetHeal(currentProfile, legacyProfile)) {
-                  healedProfiles[code] = healProfileApiPresetsFromLegacy(currentProfile, legacyProfile);
+                let updatedProfile = currentProfile;
+                if (profileNeedsApiPresetHeal(updatedProfile, legacyProfile)) {
+                  updatedProfile = healProfileApiPresetsFromLegacy(updatedProfile, legacyProfile);
+                  healedAny = true;
+                  healedApiPresets = true;
+                }
+                if (
+                  Object.keys(updatedProfile.specialIndexLocks).length === 0 &&
+                  Object.keys(legacyProfile.specialIndexLocks).length > 0
+                ) {
+                  updatedProfile = {
+                    ...updatedProfile,
+                    specialIndexLocks: deepCloneValue(legacyProfile.specialIndexLocks),
+                  };
                   healedAny = true;
                 }
+                healedProfiles[code] = updatedProfile;
+              }
+
+              if (
+                Object.keys(loaded.templatePresets).length === 0 &&
+                Object.keys(legacySnapshot.templatePresets).length > 0
+              ) {
+                nextTemplatePresets = deepCloneValue(legacySnapshot.templatePresets);
+                healedAny = true;
               }
 
               if (healedAny) {
@@ -724,7 +822,10 @@ export class SettingsDomainService implements ISettingsDomain {
                   ...loaded,
                   profile: activeProfile,
                   profiles: healedProfiles,
-                  apiPresetRevision: loaded.apiPresetRevision + 1,
+                  templatePresets: nextTemplatePresets,
+                  apiPresetRevision: healedApiPresets
+                    ? loaded.apiPresetRevision + 1
+                    : loaded.apiPresetRevision,
                 };
                 try {
                   const persisted = await this.storageBridge.writeVnextSettings(loaded);
@@ -737,7 +838,7 @@ export class SettingsDomainService implements ISettingsDomain {
                     errorMessage(error),
                   );
                 }
-                this.logger.warn('[SettingsDomain] Auto-healed API presets from read-only legacy settings.');
+                this.logger.warn('[SettingsDomain] Auto-healed legacy-migrated settings from read-only legacy namespace.');
               }
             }
           }

@@ -20,7 +20,8 @@ import type {
   WorldbookReadConfig,
   WorldbookSyncResult,
 } from '../m4-contracts';
-import { AgentWorldbookEngine } from './agent-skill-engine';
+import { AgentWorldbookEngine, type TemporaryGreenlightSnapshot } from './agent-skill-engine';
+import { stripIsolationPrefix } from './comment-meta';
 import { WorldbookInjectionEngine } from './injection-engine';
 import { collectWorldbookEntries, resolveTargetWorldbooks } from './read-scope';
 
@@ -68,6 +69,7 @@ export class WorldbookDomainService implements IWorldbookDomain {
     });
     this.agentEngine = new AgentWorldbookEngine({
       host: deps.host,
+      settings: deps.settings,
       aiGateway: deps.aiGateway,
       clock: deps.clock,
       logger: deps.logger,
@@ -92,12 +94,116 @@ export class WorldbookDomainService implements IWorldbookDomain {
     return collectWorldbookEntries(this.host, config, matchText);
   }
 
+  private readOutlineEntryEnabled(): boolean {
+    if (!this.settings) return true;
+    const sections = this.settings.getActiveProfile().sections;
+    const wbCfg = sections['worldbookConfig'];
+    if (wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)) {
+      const rec = wbCfg as Record<string, unknown>;
+      if (typeof rec['outlineEntryEnabled'] === 'boolean') {
+        return rec['outlineEntryEnabled'];
+      }
+      if (rec['zeroTkOccupyMode'] === true) {
+        return false;
+      }
+    }
+    if (typeof sections['outlineEntryEnabled'] === 'boolean') {
+      return sections['outlineEntryEnabled'];
+    }
+    return true;
+  }
+
+  async resolveInjectionTarget(rawTarget?: string): Promise<string | null> {
+    if (!this.host.isWorldbookAvailable()) return null;
+
+    const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+    let candidate: string | null = null;
+
+    if (!target || target === 'character') {
+      const binding = await this.host.getCharacterWorldbookBinding();
+      candidate = binding.primary && binding.primary.trim() ? binding.primary.trim() : null;
+    } else {
+      candidate = target;
+    }
+
+    if (!candidate) {
+      return null;
+    }
+
+    // Verify the worldbook actually exists; NEVER fall back to listWorldbooks()[0].
+    const resolved = await this.host.resolveRawWorldbookName(candidate);
+    return resolved && resolved.trim() ? resolved.trim() : null;
+  }
+
+  async setOutlineEntryEnabled(enabled: boolean): Promise<boolean> {
+    if (this.settings) {
+      const iso = this.settings.getActiveIsolationCode();
+      await this.settings.withWrite(draft => {
+        const profile = draft.profiles[iso];
+        if (!profile) return;
+        const wbRaw = profile.sections['worldbookConfig'];
+        const wbCfg =
+          wbRaw && typeof wbRaw === 'object' && !Array.isArray(wbRaw)
+            ? { ...(wbRaw as Record<string, unknown>) }
+            : {};
+        wbCfg['outlineEntryEnabled'] = Boolean(enabled);
+        profile.sections['worldbookConfig'] = wbCfg;
+        profile.sections['outlineEntryEnabled'] = Boolean(enabled);
+      });
+    }
+
+    const targetBook = await this.resolveInjectionTarget();
+    if (!targetBook) return true;
+
+    const entries = await this.host.getWorldbookEntries(targetBook);
+    const updates = entries
+      .filter(entry => {
+        const { baseComment } = stripIsolationPrefix(entry.comment);
+        return (
+          entry.comment === 'TavernDB-ACU-OutlineTable' ||
+          baseComment === 'TavernDB-ACU-OutlineTable'
+        );
+      })
+      .map(entry => ({ ...entry, enabled: Boolean(enabled) }));
+
+    if (updates.length === 0) return true;
+    return this.host.setWorldbookEntries(targetBook, updates);
+  }
+
   syncCatalogToWorldbook(
     catalog: TableCatalog,
     targetBook: string,
-    options?: { isolationKey?: string; suppressInGreeting?: boolean },
+    options?: {
+      isolationKey?: string;
+      suppressInGreeting?: boolean;
+      outlineEntryEnabled?: boolean;
+      hiddenChronicleRowIds?: readonly string[];
+      includeCombinedReadableExport?: boolean;
+    },
   ): Promise<WorldbookSyncResult> {
-    return this.injectionEngine.syncCatalogToWorldbook(catalog, targetBook, options);
+    return this.injectionEngine.syncCatalogToWorldbook(catalog, targetBook, {
+      ...options,
+      outlineEntryEnabled:
+        options?.outlineEntryEnabled !== undefined
+          ? options.outlineEntryEnabled
+          : this.readOutlineEntryEnabled(),
+    });
+  }
+
+  buildSelectedEntriesPromptBlock(selectedEntries: readonly CollectedWorldbookEntry[]): string {
+    return this.agentEngine.buildSelectedEntriesPromptBlock(selectedEntries);
+  }
+
+  grantTemporaryGreenlights(
+    selectedEntries: readonly CollectedWorldbookEntry[],
+  ): Promise<TemporaryGreenlightSnapshot[]> {
+    return this.agentEngine.grantTemporaryGreenlights(selectedEntries);
+  }
+
+  restoreTemporaryGreenlights(
+    snapshots: readonly TemporaryGreenlightSnapshot[],
+  ): Promise<number> {
+    return this.agentEngine.restoreTemporaryGreenlights(snapshots);
   }
 
   deleteAllGeneratedEntries(targetBook: string, isolationKey?: string): Promise<number> {

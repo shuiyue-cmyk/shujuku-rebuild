@@ -5,9 +5,11 @@ import {
   buildOpencodeSessionHeader,
   buildProtocolRequest,
   buildTavernProxyRequest,
+  buildUniqueSessionHeader,
   parseProtocolJsonResponse,
   parseProtocolSseStream,
   sanitizeProviderErrorText,
+  stripManagedClientHeaders,
 } from '@domain/ai';
 
 function makePreset(overrides: Partial<ApiPresetConfig> = {}): ApiPresetConfig {
@@ -536,6 +538,272 @@ describe('protocol-adapter', () => {
       expect(sanitized).not.toContain('abc123');
       expect(sanitized).not.toContain('sk-1234567890abcdefgh');
       expect(sanitized).not.toContain('AIzaSy1234567890abcdef');
+    });
+  });
+
+  describe('publicServiceMode client header stripping', () => {
+    it('strips managed spoofing headers from direct and tavern proxy requests', () => {
+      const spoofingHeaders = {
+        'User-Agent': 'claude-cli/2.1.332',
+        'X-Stainless-Lang': 'js',
+        'x-stainless-os': 'Windows',
+        'anthropic-beta': 'interleaved-thinking-2025-05-14',
+        'x-app': 'cli',
+        'HTTP-Referer': 'https://opencode.ai/',
+        'X-Title': 'opencode',
+        'X-OpenRouter-Title': 'OpenClaw',
+        originator: 'codex_cli_rs',
+        'APP-Code': 'DMCY9912',
+        session_id: 'spoof-session',
+        version: '1.0.0',
+        'X-Client-Name': 'fake-cli',
+        'X-Keep-Me': 'ok',
+      };
+
+      const directCleaned = stripManagedClientHeaders(spoofingHeaders);
+      expect(directCleaned).toEqual({ 'X-Keep-Me': 'ok' });
+
+      const directReq = buildProtocolRequest(
+        makePreset({
+          publicServiceMode: true,
+          customHeaders: spoofingHeaders,
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(directReq.headers['X-Keep-Me']).toBe('ok');
+      expect(directReq.headers.Authorization).toBe('Bearer sk-test-secret-1234567890abcdef');
+      expect(directReq.headers['User-Agent']).toBeUndefined();
+      expect(directReq.headers['X-Stainless-Lang']).toBeUndefined();
+      expect(directReq.headers['anthropic-beta']).toBeUndefined();
+      expect(directReq.headers['x-app']).toBeUndefined();
+      expect(directReq.headers['HTTP-Referer']).toBeUndefined();
+      expect(directReq.headers['X-Title']).toBeUndefined();
+      expect(directReq.headers['originator']).toBeUndefined();
+      expect(directReq.headers['session_id']).toBeUndefined();
+      expect(directReq.headers['version']).toBeUndefined();
+      expect(directReq.headers['X-Client-Name']).toBeUndefined();
+
+      const tavernReq = buildTavernProxyRequest(
+        makePreset({
+          publicServiceMode: true,
+          requestHeadersRaw: Object.entries(spoofingHeaders)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join('\n'),
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      const includeLines = String(tavernReq.body.custom_include_headers);
+      expect(includeLines).toContain('Authorization: Bearer sk-test-secret-1234567890abcdef');
+      expect(includeLines).toContain('X-Keep-Me: ok');
+      expect(includeLines.toLowerCase()).not.toContain('user-agent:');
+      expect(includeLines.toLowerCase()).not.toContain('x-stainless-');
+      expect(includeLines.toLowerCase()).not.toContain('anthropic-beta:');
+      expect(includeLines.toLowerCase()).not.toContain('x-app:');
+      expect(includeLines.toLowerCase()).not.toContain('http-referer:');
+      expect(includeLines.toLowerCase()).not.toContain('x-title:');
+      expect(includeLines.toLowerCase()).not.toContain('originator:');
+      expect(includeLines.toLowerCase()).not.toContain('session_id:');
+      expect(includeLines.toLowerCase()).not.toContain('version:');
+      expect(includeLines.toLowerCase()).not.toContain('x-client-');
+    });
+  });
+
+  describe('uniqueSessionHeader', () => {
+    it('attaches deterministic UUID header when enabled and respects manual override', () => {
+      const preset = makePreset({
+        uniqueSessionHeaderEnabled: true,
+      });
+      const h1 = buildUniqueSessionHeader(preset, 'table-fill', 'gpt-4o', {});
+      const h2 = buildUniqueSessionHeader(preset, 'table-fill', 'gpt-4o', {});
+      const hDiffNs = buildUniqueSessionHeader(preset, 'plot', 'gpt-4o', {});
+      expect(h1['x-unbirthdb-session']).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(h1['x-unbirthdb-session']).toBe(h2['x-unbirthdb-session']);
+      expect(h1['x-unbirthdb-session']).not.toBe(hDiffNs['x-unbirthdb-session']);
+
+      const manual = buildUniqueSessionHeader(preset, 'table-fill', 'gpt-4o', {
+        'X-UnbirthDB-Session': 'manual-value',
+      });
+      expect(manual['X-UnbirthDB-Session']).toBe('manual-value');
+      expect(manual['x-unbirthdb-session']).toBeUndefined();
+
+      const customNameReq = buildProtocolRequest(
+        makePreset({
+          uniqueSessionHeaderEnabled: true,
+          uniqueSessionHeaderName: 'X-Custom-Session',
+        }),
+        [{ role: 'user', content: 'hi' }],
+        { namespace: 'table-fill', sessionScope: 'card-abc' },
+      );
+      expect(customNameReq.headers['X-Custom-Session']).toMatch(/^[0-9a-f-]{36}$/);
+
+      const tavernReq = buildTavernProxyRequest(
+        makePreset({
+          uniqueSessionHeaderEnabled: true,
+          uniqueSessionHeaderName: 'X-Tavern-Session',
+        }),
+        [{ role: 'user', content: 'hi' }],
+        { namespace: 'plot', sessionScope: 'card-abc' },
+      );
+      expect(String(tavernReq.body.custom_include_headers)).toMatch(/X-Tavern-Session: [0-9a-f-]{36}/);
+
+      const tavernOverride = buildTavernProxyRequest(
+        makePreset({
+          uniqueSessionHeaderEnabled: true,
+          uniqueSessionHeaderName: 'X-Tavern-Session',
+          requestHeadersRaw: 'x-tavern-session: manual-tavern',
+        }),
+        [{ role: 'user', content: 'hi' }],
+        { namespace: 'plot' },
+      );
+      expect(String(tavernOverride.body.custom_include_headers)).toContain('x-tavern-session: manual-tavern');
+      expect(String(tavernOverride.body.custom_include_headers).match(/x-tavern-session:/gi)).toHaveLength(1);
+    });
+  });
+
+  describe('nonPrefillSupport & jsonFormatOutput & promptPostProcessing', () => {
+    it('rewrites assistant messages to user with 助手： prefix when nonPrefillSupport is enabled', () => {
+      const msgs = [
+        { role: 'system' as const, content: 'sys' },
+        { role: 'user' as const, content: 'hello' },
+        { role: 'assistant' as const, content: 'partial answer' },
+      ];
+      const directReq = buildProtocolRequest(makePreset({ nonPrefillSupport: true }), msgs);
+      expect(directReq.body.messages).toEqual([
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hello' },
+        { role: 'user', content: '助手：\npartial answer' },
+      ]);
+
+      const tavernReq = buildTavernProxyRequest(makePreset({ nonPrefillSupport: true }), msgs);
+      expect(tavernReq.body.messages).toEqual([
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hello' },
+        { role: 'user', content: '助手：\npartial answer' },
+      ]);
+    });
+
+    it('attaches response_format json_object when jsonFormatOutput && expectJson unless overridden', () => {
+      const preset = makePreset({ jsonFormatOutput: true });
+      const offReq = buildProtocolRequest(preset, [{ role: 'user', content: 'hi' }]);
+      expect(offReq.body.response_format).toBeUndefined();
+
+      const openaiReq = buildProtocolRequest(preset, [{ role: 'user', content: 'hi' }], { expectJson: true });
+      expect(openaiReq.body.response_format).toEqual({ type: 'json_object' });
+
+      const overrideReq = buildProtocolRequest(
+        makePreset({
+          jsonFormatOutput: true,
+          bodyParams: 'response_format:\n  type: json_schema',
+        }),
+        [{ role: 'user', content: 'hi' }],
+        { expectJson: true },
+      );
+      expect(overrideReq.body.response_format).toEqual({ type: 'json_schema' });
+
+      const responsesReq = buildProtocolRequest(
+        makePreset({ customApiFormat: 'openai_responses', jsonFormatOutput: true }),
+        [{ role: 'user', content: 'hi' }],
+        { expectJson: true },
+      );
+      expect(responsesReq.body.response_format).toEqual({ type: 'json_object' });
+
+      const tavernReq = buildTavernProxyRequest(
+        makePreset({ jsonFormatOutput: true, bodyParams: 'top_k: 40' }),
+        [{ role: 'user', content: 'hi' }],
+        { expectJson: true },
+      );
+      expect(JSON.parse(String(tavernReq.body.custom_include_body))).toEqual({
+        response_format: { type: 'json_object' },
+        top_k: 40,
+      });
+
+      const tavernOverride = buildTavernProxyRequest(
+        makePreset({ jsonFormatOutput: true, bodyParams: 'response_format:\n  type: text' }),
+        [{ role: 'user', content: 'hi' }],
+        { expectJson: true },
+      );
+      expect(String(tavernOverride.body.custom_include_body)).toBe('response_format:\n  type: text');
+    });
+
+    it('preserves empty string promptPostProcessing verbatim in tavern proxy request', () => {
+      const emptyReq = buildTavernProxyRequest(
+        makePreset({ promptPostProcessing: '' }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect('custom_prompt_post_processing' in emptyReq.body).toBe(true);
+      expect(emptyReq.body.custom_prompt_post_processing).toBe('');
+
+      const defaultReq = buildTavernProxyRequest(
+        makePreset({ promptPostProcessing: undefined }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(defaultReq.body.custom_prompt_post_processing).toBe('strict');
+    });
+  });
+
+  describe('parseProtocolSseStream — openai_responses & gemini_interactions', () => {
+    it('parses openai_responses SSE deltas, reasoning, and completion usage', async () => {
+      const tokens: string[] = [];
+      const res = makeSseResponse([
+        'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"Plan "}\n\n',
+        'event: response.reasoning_text.delta\ndata: {"type":"response.reasoning_text.delta","delta":"details"}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hello "}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Responses"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20}}}\n\n',
+      ]);
+
+      const parsed = await parseProtocolSseStream(
+        'openai',
+        res,
+        chunk => tokens.push(chunk),
+        'openai_responses',
+      );
+      expect(tokens).toEqual(['Hello ', 'Responses']);
+      expect(parsed).toEqual({
+        content: 'Hello Responses',
+        reasoningContent: 'Plan details',
+        finishReason: 'stop',
+        usage: { promptTokens: 14, completionTokens: 6, totalTokens: 20 },
+      });
+    });
+
+    it('parses gemini_interactions content.delta and interaction.complete SSE events', async () => {
+      const tokens: string[] = [];
+      const res = makeSseResponse([
+        'event: content.delta\ndata: {"event_type":"content.delta","delta":{"type":"thought","text":"thinking..."}}\n\n',
+        'event: content.delta\ndata: {"event_type":"content.delta","delta":{"type":"text","text":"Gem "}}\n\n',
+        'event: content.delta\ndata: {"event_type":"content.delta","delta":{"type":"text","text":"Inter"}}\n\n',
+        'event: interaction.complete\ndata: {"event_type":"interaction.complete","interaction":{"status":"completed","usage":{"total_input_tokens":18,"total_output_tokens":7}}}\n\n',
+      ]);
+
+      const parsed = await parseProtocolSseStream(
+        'gemini',
+        res,
+        chunk => tokens.push(chunk),
+        'gemini_interactions',
+      );
+      expect(tokens).toEqual(['Gem ', 'Inter']);
+      expect(parsed).toEqual({
+        content: 'Gem Inter',
+        reasoningContent: 'thinking...',
+        finishReason: 'completed',
+        usage: { promptTokens: 18, completionTokens: 7, totalTokens: 25 },
+      });
+    });
+
+    it('extracts fallback output text from interaction.complete when no deltas arrived', async () => {
+      const res = makeSseResponse([
+        'event: interaction.complete\ndata: {"event_type":"interaction.complete","interaction":{"status":"incomplete","outputs":[{"type":"text","text":"Fallback reply"}],"usage":{"input_tokens":10,"output_tokens":4}}}\n\n',
+      ]);
+
+      const parsed = await parseProtocolSseStream('gemini', res, undefined, 'gemini_interactions');
+      expect(parsed).toEqual({
+        content: 'Fallback reply',
+        finishReason: 'length',
+        usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 },
+      });
     });
   });
 });

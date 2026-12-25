@@ -21,6 +21,7 @@ import {
   type TableSheet,
 } from '../../core/table-model';
 import type { WorldbookSyncResult } from '../m4-contracts';
+import { filterFlightModeHiddenRows } from '../table/flight-mode';
 import { isDatabaseGeneratedEntry } from './comment-meta';
 
 export interface WorldbookInjectionEngineDeps {
@@ -72,9 +73,26 @@ function parseKeywords(raw: string): string[] {
   return out;
 }
 
-function buildEntryPrefix(isolationKey?: string): string {
+function buildIsolationPrefix(isolationKey?: string): string {
   const normalized = (isolationKey ?? '').trim();
-  return normalized ? `TavernDB-ACU-${normalized}-` : 'TavernDB-ACU-';
+  return normalized ? `ACU-[${normalized}]-` : '';
+}
+
+function buildEntryPrefix(isolationKey?: string): string {
+  return `${buildIsolationPrefix(isolationKey)}TavernDB-ACU-`;
+}
+
+function isOutlineTableSheet(sheet: TableSheet): boolean {
+  const name = sheet.name.trim();
+  return name === '大纲表' || name === '总体大纲';
+}
+
+function isSummaryTableSheet(sheet: TableSheet): boolean {
+  return sheet.name.trim() === '总结表';
+}
+
+function isImportantPersonsTableSheet(sheet: TableSheet): boolean {
+  return sheet.name.trim() === '重要人物表';
 }
 
 function renderMarkdownTable(headers: readonly string[], rows: readonly (readonly TableCellValue[])[]): string {
@@ -94,11 +112,19 @@ function renderRowDetail(headers: readonly string[], row: readonly TableCellValu
     .join('\n');
 }
 
+/**
+ * Applies `$1` (function callback to prevent `$&`/`$$` expansion) and `{{var}}` placeholders.
+ */
 function applyTemplate(
   template: string,
   vars: Readonly<Record<string, string>>,
 ): string {
-  return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (match, rawKey: string) => {
+  let result = template;
+  const primaryValue = vars['content'] ?? vars['table'] ?? vars['row'] ?? '';
+  if (result.includes('$1')) {
+    result = result.replace(/\$1/g, () => primaryValue);
+  }
+  return result.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (match, rawKey: string) => {
     const key = rawKey.trim();
     return Object.prototype.hasOwnProperty.call(vars, key) ? (vars[key] ?? '') : match;
   });
@@ -207,15 +233,26 @@ export class WorldbookInjectionEngine {
 
   /**
    * Renders desired worldbook entry drafts for a single sheet according to its
-   * `exportConfig`.
+   * `exportConfig` and special-table conventions (`大纲表`, `总结表`, `重要人物表`).
+   * Empty tables (0 data rows) produce no entries.
    */
-  renderSheetEntries(sheet: TableSheet, isolationKey?: string): WorldbookEntryDraft[] {
+  renderSheetEntries(
+    sheet: TableSheet,
+    isolationKey?: string,
+    options?: { readonly outlineEntryEnabled?: boolean },
+  ): WorldbookEntryDraft[] {
     const cfg = sheet.exportConfig;
     if (!cfg.enabled || cfg.injectIntoWorldbook === false) {
       return [];
     }
 
     const projected = this.projectSheetForWorldbook(sheet);
+    // Never emit empty worldbook entries for 0-row tables.
+    if (projected.rows.length === 0) {
+      return [];
+    }
+
+    const isoPrefix = buildIsolationPrefix(isolationKey);
     const prefix = buildEntryPrefix(isolationKey);
     const normalizedIso = (isolationKey ?? '').trim();
     const baseEntryName = cfg.entryName.trim() || sheet.name;
@@ -225,9 +262,287 @@ export class WorldbookInjectionEngine {
     const selective = entryType === 'selective';
     const preventRecursion = Boolean(cfg.preventRecursion);
     const mainPlacement = normalizePlacement(cfg.entryPlacement);
-    const template = cfg.injectionTemplate.trim();
+    const template = (cfg.sqlInjectionTemplate?.trim() || cfg.injectionTemplate.trim());
 
     const drafts: WorldbookEntryDraft[] = [];
+
+    // Special 1: Outline table (`TavernDB-ACU-OutlineTable`) respecting `outlineEntryEnabled`
+    if (isOutlineTableSheet(sheet)) {
+      const outlineEnabled = options?.outlineEntryEnabled !== false;
+      const tableText = renderMarkdownTable(projected.headers, projected.rows);
+      const content = template
+        ? applyTemplate(template, {
+            sheetName: sheet.name,
+            entryName: baseEntryName,
+            headers: projected.headers.join(' | '),
+            table: tableText,
+            content: tableText,
+          })
+        : tableText;
+      const placement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
+      drafts.push({
+        comment: `${isoPrefix}TavernDB-ACU-OutlineTable`,
+        content,
+        keys: configuredKeywords.slice(),
+        secondaryKeys: [],
+        constant: true,
+        enabled: outlineEnabled,
+        selective: false,
+        order: placement.order,
+        position: placement.position,
+        depth: placement.depth,
+        preventRecursion,
+        excludeRecursion: preventRecursion,
+        raw: {
+          udbManaged: true,
+          udbRole: 'outline',
+          udbSheetUid: sheet.uid,
+          udbSheetName: sheet.name,
+          udbIsolationKey: normalizedIso,
+        },
+      });
+      return drafts;
+    }
+
+    // Special 2: Summary table (`MemoryStart` / `总结条目N` / `MemoryEnd` + optional `纪要索引`)
+    if (isSummaryTableSheet(sheet)) {
+      const summaryPlacement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
+      const keywordColIdx = projected.headers.indexOf('编码索引');
+      const rowDrafts: WorldbookEntryDraft[] = [];
+
+      for (let i = 0; i < projected.rows.length; i += 1) {
+        const row = projected.rows[i]!;
+        const keywords = keywordColIdx >= 0 ? parseKeywords(formatCell(row[keywordColIdx])) : configuredKeywords.slice();
+        if (keywords.length === 0) continue;
+        const rowLine = `| ${projected.headers.map((_, idx) => formatCell(row[idx])).join(' | ')} |\n`;
+        const content = template
+          ? applyTemplate(template, {
+              sheetName: sheet.name,
+              entryName: baseEntryName,
+              rowId: projected.rowIds[i] ?? String(i + 1),
+              headers: projected.headers.join(' | '),
+              row: rowLine,
+              content: rowLine,
+              table: rowLine,
+            })
+          : rowLine;
+        rowDrafts.push({
+          comment: `${isoPrefix}总结条目${i + 1}`,
+          content,
+          keys: keywords,
+          secondaryKeys: [],
+          constant: false,
+          enabled: true,
+          selective: false,
+          order: summaryPlacement.order,
+          position: summaryPlacement.position,
+          depth: summaryPlacement.depth,
+          preventRecursion,
+          excludeRecursion: preventRecursion,
+          raw: {
+            udbManaged: true,
+            udbRole: 'row',
+            udbSheetUid: sheet.uid,
+            udbSheetName: sheet.name,
+            udbIsolationKey: normalizedIso,
+            udbRowId: projected.rowIds[i] ?? String(i + 1),
+          },
+        });
+      }
+
+      if (rowDrafts.length > 0) {
+        drafts.push({
+          comment: `${isoPrefix}TavernDB-ACU-MemoryStart`,
+          content: '<memory>',
+          keys: [],
+          secondaryKeys: [],
+          constant: true,
+          enabled: true,
+          selective: false,
+          order: summaryPlacement.order,
+          position: summaryPlacement.position,
+          depth: summaryPlacement.depth,
+          preventRecursion,
+          excludeRecursion: preventRecursion,
+          raw: {
+            udbManaged: true,
+            udbRole: 'memory_start',
+            udbSheetUid: sheet.uid,
+            udbSheetName: sheet.name,
+            udbIsolationKey: normalizedIso,
+          },
+        });
+        drafts.push(...rowDrafts);
+        drafts.push({
+          comment: `${isoPrefix}TavernDB-ACU-MemoryEnd`,
+          content: '</memory>',
+          keys: [],
+          secondaryKeys: [],
+          constant: true,
+          enabled: true,
+          selective: false,
+          order: summaryPlacement.order + 2,
+          position: summaryPlacement.position,
+          depth: summaryPlacement.depth,
+          preventRecursion,
+          excludeRecursion: preventRecursion,
+          raw: {
+            udbManaged: true,
+            udbRole: 'memory_end',
+            udbSheetUid: sheet.uid,
+            udbSheetName: sheet.name,
+            udbIsolationKey: normalizedIso,
+          },
+        });
+      }
+
+      if (cfg.extraIndexEnabled) {
+        const idxPlacement = normalizePlacement(cfg.fixedIndexPlacement ?? cfg.extraIndexPlacement);
+        const indexCols = cfg.extraIndexColumns.map(c => c.trim()).filter(Boolean);
+        const idxHeaders = indexCols.length > 0
+          ? indexCols.filter(c => projected.headers.includes(c))
+          : projected.headers.slice();
+        if (idxHeaders.length > 0) {
+          const idxIndices = idxHeaders.map(h => projected.headers.indexOf(h));
+          const idxRows = projected.rows.map(row => idxIndices.map(i => row[i] ?? null));
+          const idxTable = renderMarkdownTable(idxHeaders, idxRows);
+          const idxTpl = cfg.extraIndexInjectionTemplate.trim();
+          const idxContent = idxTpl
+            ? applyTemplate(idxTpl, {
+                sheetName: sheet.name,
+                entryName: '纪要索引',
+                headers: idxHeaders.join(' | '),
+                table: idxTable,
+                content: idxTable,
+              })
+            : idxTable;
+          drafts.push({
+            comment: `${isoPrefix}TavernDB-ACU-CustomExport-纪要索引`,
+            content: idxContent,
+            keys: [],
+            secondaryKeys: [],
+            constant: true,
+            enabled: options?.outlineEntryEnabled !== false,
+            selective: false,
+            order: idxPlacement.order,
+            position: idxPlacement.position,
+            depth: idxPlacement.depth,
+            preventRecursion,
+            excludeRecursion: preventRecursion,
+            raw: {
+              udbManaged: true,
+              udbRole: 'extra_index',
+              udbSheetUid: sheet.uid,
+              udbSheetName: sheet.name,
+              udbIsolationKey: normalizedIso,
+            },
+          });
+        }
+      }
+      return drafts;
+    }
+
+    // Special 3: Important Persons table (`PersonsHeader` / `重要人物条目N` / `ImportantPersonsIndex`)
+    if (isImportantPersonsTableSheet(sheet)) {
+      const entryPlacement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
+      const indexPlacement = normalizePlacement(cfg.fixedIndexPlacement ?? cfg.extraIndexPlacement);
+      const nameColIdx = projected.headers.indexOf('姓名') !== -1
+        ? projected.headers.indexOf('姓名')
+        : projected.headers.indexOf('角色名');
+
+      const personNames: string[] = [];
+      const rowDrafts: WorldbookEntryDraft[] = [];
+
+      for (let i = 0; i < projected.rows.length; i += 1) {
+        const row = projected.rows[i]!;
+        const rawName = nameColIdx >= 0 ? formatCell(row[nameColIdx]).trim() : formatCell(row[0]).trim();
+        const keys = parseKeywords(rawName);
+        if (keys.length === 0) continue;
+        personNames.push(rawName);
+
+        const defaultContent = renderRowDetail(projected.headers, row);
+        const content = template
+          ? applyTemplate(template, {
+              sheetName: sheet.name,
+              entryName: baseEntryName,
+              rowId: projected.rowIds[i] ?? String(i + 1),
+              headers: projected.headers.join(' | '),
+              row: defaultContent,
+              content: defaultContent,
+              table: renderMarkdownTable(projected.headers, [row]),
+            })
+          : defaultContent;
+        rowDrafts.push({
+          comment: `${isoPrefix}重要人物条目${i + 1}`,
+          content,
+          keys,
+          secondaryKeys: [],
+          constant: false,
+          enabled: true,
+          selective: false,
+          order: entryPlacement.order + i,
+          position: entryPlacement.position,
+          depth: entryPlacement.depth,
+          preventRecursion,
+          excludeRecursion: preventRecursion,
+          raw: {
+            udbManaged: true,
+            udbRole: 'row',
+            udbSheetUid: sheet.uid,
+            udbSheetName: sheet.name,
+            udbIsolationKey: normalizedIso,
+            udbRowId: projected.rowIds[i] ?? String(i + 1),
+          },
+        });
+      }
+
+      if (rowDrafts.length > 0) {
+        drafts.push({
+          comment: `${isoPrefix}TavernDB-ACU-PersonsHeader`,
+          content: `| ${projected.headers.join(' | ')} |`,
+          keys: [`${isoPrefix}TavernDB-ACU-PersonsHeader-Key`],
+          secondaryKeys: [],
+          constant: true,
+          enabled: true,
+          selective: false,
+          order: entryPlacement.order,
+          position: entryPlacement.position,
+          depth: entryPlacement.depth,
+          preventRecursion,
+          excludeRecursion: preventRecursion,
+          raw: {
+            udbManaged: true,
+            udbRole: 'persons_header',
+            udbSheetUid: sheet.uid,
+            udbSheetName: sheet.name,
+            udbIsolationKey: normalizedIso,
+          },
+        });
+        drafts.push(...rowDrafts);
+        drafts.push({
+          comment: `${isoPrefix}TavernDB-ACU-ImportantPersonsIndex`,
+          content: `重要人物索引：${personNames.join('、')}`,
+          keys: [],
+          secondaryKeys: [],
+          constant: true,
+          enabled: true,
+          selective: false,
+          order: indexPlacement.order,
+          position: indexPlacement.position,
+          depth: indexPlacement.depth,
+          preventRecursion,
+          excludeRecursion: preventRecursion,
+          raw: {
+            udbManaged: true,
+            udbRole: 'persons_index',
+            udbSheetUid: sheet.uid,
+            udbSheetName: sheet.name,
+            udbIsolationKey: normalizedIso,
+          },
+        });
+      }
+      return drafts;
+    }
 
     if (cfg.splitByRow) {
       const usedRowLabels = new Set<string>();
@@ -440,7 +755,13 @@ export class WorldbookInjectionEngine {
   async syncCatalogToWorldbook(
     catalog: TableCatalog,
     targetBook: string,
-    options?: { isolationKey?: string; suppressInGreeting?: boolean },
+    options?: {
+      isolationKey?: string;
+      suppressInGreeting?: boolean;
+      outlineEntryEnabled?: boolean;
+      hiddenChronicleRowIds?: readonly string[];
+      includeCombinedReadableExport?: boolean;
+    },
   ): Promise<WorldbookSyncResult> {
     if (!this.host.isWorldbookAvailable()) {
       return {
@@ -467,6 +788,10 @@ export class WorldbookInjectionEngine {
 
     const isolationKey = options?.isolationKey;
     const suppressInGreeting = Boolean(options?.suppressInGreeting);
+    const effectiveCatalog =
+      options?.hiddenChronicleRowIds && options.hiddenChronicleRowIds.length > 0
+        ? filterFlightModeHiddenRows(catalog, options.hiddenChronicleRowIds)
+        : catalog;
 
     const existingEntries = await this.host.getWorldbookEntries(rawBookName);
     const managedByComment = new Map<string, WorldbookEntryRecord>();
@@ -487,9 +812,25 @@ export class WorldbookInjectionEngine {
     }
 
     const desiredEntries: WorldbookEntryDraft[] = [];
-    for (const { sheet } of getSortedSheets(catalog)) {
-      const sheetDrafts = this.renderSheetEntries(sheet, isolationKey);
+    const combinedSections: string[] = [];
+
+    for (const { sheet } of getSortedSheets(effectiveCatalog)) {
+      const sheetDrafts = this.renderSheetEntries(sheet, isolationKey, {
+        outlineEntryEnabled: options?.outlineEntryEnabled,
+      });
       if (sheetDrafts.length === 0) continue;
+
+      if (
+        options?.includeCombinedReadableExport &&
+        !isOutlineTableSheet(sheet) &&
+        !isSummaryTableSheet(sheet) &&
+        !isImportantPersonsTableSheet(sheet)
+      ) {
+        const projected = this.projectSheetForWorldbook(sheet);
+        if (projected.rows.length > 0) {
+          combinedSections.push(`## ${sheet.name}\n${renderMarkdownTable(projected.headers, projected.rows)}`);
+        }
+      }
 
       const rowDrafts = sheetDrafts.filter(d => d.raw.udbRole === 'row');
       const otherDrafts = sheetDrafts.filter(d => d.raw.udbRole !== 'row');
@@ -510,6 +851,60 @@ export class WorldbookInjectionEngine {
         if (suppressInGreeting) draft.enabled = false;
         desiredEntries.push(draft);
       }
+    }
+
+    if (options?.includeCombinedReadableExport && combinedSections.length > 0) {
+      const isoPrefix = buildIsolationPrefix(isolationKey);
+      const normalizedIso = (isolationKey ?? '').trim();
+      const readablePlacement = normalizePlacement(effectiveCatalog.mate.globalInjectionConfig.readableEntryPlacement);
+      const wrapperPlacement = normalizePlacement(effectiveCatalog.mate.globalInjectionConfig.wrapperPlacement);
+      const wrapperStartOrder = this.allocConsecutiveOrderBlock(usedOrders, wrapperPlacement.order, 3);
+
+      desiredEntries.push({
+        comment: `${isoPrefix}TavernDB-ACU-WrapperStart`,
+        content: '<tableData>',
+        keys: [],
+        secondaryKeys: [],
+        constant: true,
+        enabled: !suppressInGreeting,
+        selective: false,
+        order: wrapperStartOrder,
+        position: wrapperPlacement.position,
+        depth: wrapperPlacement.depth,
+        preventRecursion: true,
+        excludeRecursion: true,
+        raw: { udbManaged: true, udbRole: 'wrapper_start', udbIsolationKey: normalizedIso },
+      });
+      desiredEntries.push({
+        comment: `${isoPrefix}TavernDB-ACU-ReadableDataTable`,
+        content: combinedSections.join('\n\n'),
+        keys: [],
+        secondaryKeys: [],
+        constant: true,
+        enabled: !suppressInGreeting,
+        selective: false,
+        order: wrapperStartOrder + 1,
+        position: readablePlacement.position,
+        depth: readablePlacement.depth,
+        preventRecursion: true,
+        excludeRecursion: true,
+        raw: { udbManaged: true, udbRole: 'readable_table', udbIsolationKey: normalizedIso },
+      });
+      desiredEntries.push({
+        comment: `${isoPrefix}TavernDB-ACU-WrapperEnd`,
+        content: '</tableData>',
+        keys: [],
+        secondaryKeys: [],
+        constant: true,
+        enabled: !suppressInGreeting,
+        selective: false,
+        order: wrapperStartOrder + 2,
+        position: wrapperPlacement.position,
+        depth: wrapperPlacement.depth,
+        preventRecursion: true,
+        excludeRecursion: true,
+        raw: { udbManaged: true, udbRole: 'wrapper_end', udbIsolationKey: normalizedIso },
+      });
     }
 
     const seenDesiredComments = new Set<string>();

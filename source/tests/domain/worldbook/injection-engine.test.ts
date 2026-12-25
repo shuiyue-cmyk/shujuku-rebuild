@@ -229,4 +229,62 @@ describe('worldbook/injection-engine', () => {
     const remaining = state.books.get('MainBook')!;
     expect(remaining.map(e => e.uid)).toEqual([1, 3]);
   });
+
+  it('skips empty tables, supports $1 template safely without $& expansion, and exports special tables + combined Wrapper/ReadableDataTable', async () => {
+    const { host, state } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const emptySheet = createEmptySheet({ uid: 's-empty', name: '空表', headers: ['row_id', '字段'] });
+    emptySheet.exportConfig.enabled = true;
+    expect(engine.renderSheetEntries(emptySheet)).toHaveLength(0);
+
+    const outline = createEmptySheet({ uid: 's-out', name: '大纲表', headers: ['row_id', '章节'] });
+    outline.content.push([1, '第一章 $& 原样']);
+    outline.exportConfig.enabled = true;
+    outline.exportConfig.sqlInjectionTemplate = '<outline>\n$1\n</outline>';
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.exportConfig.enabled = true;
+    summary.exportConfig.extraIndexEnabled = true;
+
+    const persons = createEmptySheet({ uid: 's-per', name: '重要人物表', headers: ['row_id', '姓名', '身份'] });
+    persons.content.push([1, '林风', '主角']);
+    persons.exportConfig.enabled = true;
+
+    const normal = createEmptySheet({ uid: 's-norm', name: '背包表', headers: ['row_id', '物品'] });
+    normal.content.push([1, '飞剑']);
+    normal.exportConfig.enabled = true;
+
+    const catalog = makeCatalog({
+      sheet_empty: emptySheet,
+      sheet_outline: outline,
+      sheet_summary: summary,
+      sheet_persons: persons,
+      sheet_normal: normal,
+    });
+
+    const res = await engine.syncCatalogToWorldbook(catalog, 'MainBook', {
+      outlineEntryEnabled: false,
+      includeCombinedReadableExport: true,
+    });
+    expect(res.ok).toBe(true);
+
+    const entries = state.books.get('MainBook')!;
+    const comments = entries.map(e => e.comment);
+    expect(comments).not.toContain('TavernDB-ACU-空表');
+    expect(comments).toContain('TavernDB-ACU-OutlineTable');
+    expect(entries.find(e => e.comment === 'TavernDB-ACU-OutlineTable')?.enabled).toBe(false);
+    expect(entries.find(e => e.comment === 'TavernDB-ACU-OutlineTable')?.content).toContain('第一章 $& 原样');
+    expect(comments).toContain('TavernDB-ACU-MemoryStart');
+    expect(comments).toContain('总结条目1');
+    expect(comments).toContain('TavernDB-ACU-MemoryEnd');
+    expect(comments).toContain('TavernDB-ACU-CustomExport-纪要索引');
+    expect(comments).toContain('TavernDB-ACU-PersonsHeader');
+    expect(comments).toContain('重要人物条目1');
+    expect(comments).toContain('TavernDB-ACU-ImportantPersonsIndex');
+    expect(comments).toContain('TavernDB-ACU-WrapperStart');
+    expect(comments).toContain('TavernDB-ACU-ReadableDataTable');
+    expect(comments).toContain('TavernDB-ACU-WrapperEnd');
+  });
 });

@@ -230,5 +230,39 @@ describe('outline-planner', () => {
         }),
       ).rejects.toThrow(/goal/i);
     });
+
+    it('parses d681465c XML outline tags and forwards presetId & custom outlinePrompt', async () => {
+      let capturedReq: AiCompletionRequest | undefined;
+      const aiGateway = createMockAiGateway((req) => {
+        capturedReq = req;
+        return makeCompletion([
+          '<thinking>先规划两个节点</thinking>',
+          '<stage_title>暗夜潜行</stage_title>',
+          '<stage_goal>潜入档案馆取出密信</stage_goal>',
+          '<node>',
+          '  <node_title>外围渗透</node_title>',
+          '  <node_goal>避开守卫</node_goal>',
+          '  <turn pacing="setup" function="preparation" mainline="step" time="same_day">翻越西侧矮墙</turn>',
+          '  <turn pacing="pressure" function="conflict" mainline="step" time="continuous">撬开侧门暗锁</turn>',
+          '</node>',
+        ].join('\n'));
+      });
+
+      const outline = await planContinuationStageOutline({
+        sessionId: 'xml-1',
+        stageIndex: 0,
+        prompt: '规划阶段',
+        outlinePrompt: '自定义大纲系统提示词',
+        presetId: 'preset-outline-1',
+        aiGateway,
+      });
+
+      expect(capturedReq?.presetId).toBe('preset-outline-1');
+      expect(capturedReq?.messages[0]?.content).toBe('自定义大纲系统提示词');
+      expect(outline.title).toBe('暗夜潜行');
+      expect(outline.goal).toBe('潜入档案馆取出密信');
+      expect(outline.beats).toEqual(['外围渗透: 翻越西侧矮墙', '外围渗透: 撬开侧门暗锁']);
+      expect(outline.targetTurns).toBe(2);
+    });
   });
 });

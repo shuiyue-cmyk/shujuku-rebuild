@@ -19,6 +19,8 @@ export interface WorldbookReadConfig {
   readonly includeKeywordEntries: boolean;
   readonly excludeDatabaseGenerated: boolean;
   readonly maxTotalChars?: number;
+  readonly enabledEntriesByBook?: Readonly<Record<string, readonly (number | string)[]>>;
+  readonly excludeOutlineAndSummaryIndex?: boolean;
 }
 
 export interface CollectedWorldbookEntry {
@@ -105,13 +107,15 @@ export interface IWorldbookDomain extends Disposable {
     signal?: AbortSignal,
   ): Promise<{ updated: number; failed: number; errors: readonly string[] }>;
   evaluateAgentDecision(request: AgentDecisionRequest): Promise<AgentDecisionResult>;
+  setOutlineEntryEnabled?(enabled: boolean): Promise<boolean>;
+  resolveInjectionTarget?(rawTarget?: string): Promise<string | null>;
 }
 
 // ─── Chronicle Recall Contracts ─────────────────────────────────────────────
 
 export type RecallEngineType = 'local' | 'model';
 export type RecallMode = 'standalone' | 'plot_replace';
-export type RecallProvider = 'custom' | 'siliconflow' | 'aihubmix' | 'default_preset';
+export type RecallProvider = 'custom' | 'openrouter' | 'siliconflow' | 'aihubmix' | 'default_preset';
 
 export interface ChronicleRecallSettings {
   readonly enabled: boolean;
@@ -128,6 +132,10 @@ export interface ChronicleRecallSettings {
   readonly maxRetries: number;
   readonly customDirective: string;
   readonly presetId?: string;
+  readonly scoringContent?: 'full' | 'summary';
+  readonly endpoint?: string;
+  readonly apiKey?: string;
+  readonly model?: string;
 }
 
 export interface ChronicleRecallRow {
@@ -206,6 +214,11 @@ export interface IRecallDomain extends Disposable {
 
 // ─── Plot Progression Contracts ─────────────────────────────────────────────
 
+export interface PlotPromptSegment {
+  readonly role: 'system' | 'user' | 'assistant';
+  readonly content: string;
+}
+
 export interface PlotTaskConfig {
   readonly id: string;
   readonly name: string;
@@ -214,11 +227,14 @@ export interface PlotTaskConfig {
   readonly order: number;
   readonly prompt: string;
   readonly systemPrompt?: string;
+  readonly promptGroup?: readonly PlotPromptSegment[];
   readonly extractTags: string;
   readonly extractInjectTags?: string;
   readonly allowEmptyTags?: boolean;
   readonly presetId?: string;
   readonly minResponseLength?: number;
+  readonly maxRetries?: number;
+  readonly agentControl?: Readonly<Record<string, unknown>>;
 }
 
 export interface PlotPresetConfig {
@@ -230,6 +246,15 @@ export interface PlotPresetConfig {
   readonly rateLimitMs?: number;
   readonly contextTurns?: number;
   readonly injectTemplate?: string;
+  readonly finalSystemDirective?: string;
+  readonly rateMain?: number;
+  readonly ratePersonal?: number;
+  readonly rateErotic?: number;
+  readonly rateCuckold?: number;
+  readonly recallCount?: number;
+  readonly contextExtractRules?: string;
+  readonly contextExcludeRules?: string;
+  readonly replaceRules?: readonly unknown[];
 }
 
 export interface PlotTaskRunResult {
@@ -262,6 +287,9 @@ export interface PlotRunResult {
   readonly finalInjectionText: string;
   readonly durationMs: number;
   readonly error?: string;
+  readonly failedStage?: number;
+  readonly apiRetriesExhausted?: boolean;
+  readonly blocked?: boolean;
 }
 
 export interface IPlotDomain extends Disposable {
@@ -271,4 +299,6 @@ export interface IPlotDomain extends Disposable {
   deletePreset(presetId: string): Promise<boolean>;
   runPlotProgression(request: PlotRunRequest): Promise<PlotRunResult>;
   abortActiveRun(): void;
+  getLastPlotHistory?(): string;
+  savePlotToHistory?(text: string, messageIndex?: number): void;
 }

@@ -33,6 +33,7 @@ import {
 const APP_V2_ROOT_ID = 'acu-app-v2';
 const HOST_READY_TIMEOUT_MS = 15_000;
 const ERROR_CAPTURE_FLAG = '__ACU_GLOBAL_ERROR_CAPTURE_INSTALLED__';
+const topLevelLogBuffer = new UiLogBuffer();
 
 function resolveHostWindow(): Record<string, unknown> {
   try {
@@ -131,10 +132,13 @@ function installGlobalErrorCapture(logBuffer: UiLogBuffer): void {
   });
 }
 
+// Install global error capture at module top level so early bootstrap failures are captured.
+installGlobalErrorCapture(topLevelLogBuffer);
+
 async function extensionMain(): Promise<void> {
   const hostWin = resolveHostWindow();
   const hostDoc = (hostWin['document'] as Document | undefined) ?? null;
-  const logBuffer = new UiLogBuffer();
+  const logBuffer = topLevelLogBuffer;
   const apiCallLogStore = new UiApiCallLogStore();
   const surfaceRegistry = new UiSurfaceRegistry();
 
@@ -144,86 +148,87 @@ async function extensionMain(): Promise<void> {
     return;
   }
 
-  // 2. Global error capture bound to the explicit UI log buffer.
-  installGlobalErrorCapture(logBuffer);
   try {
-    installGlobalBuildBadge(hostDoc);
-  } catch {
-    // Watermark failure must never block startup.
-  }
+    // 2. Await SillyTavern / TauriTavern host readiness (never polls TavernHelper).
+    const ready = await waitForHostReady(hostWin, HOST_READY_TIMEOUT_MS);
+    if (!ready) {
+      releaseInstanceMark(hostWin);
+      logBuffer.warn(
+        '[插件启动] 等待宿主（SillyTavern/TauriTavern）就绪超时，初始化中止；已释放实例互斥标记，下次启动可重试。',
+      );
+      return;
+    }
 
-  // 3. Await SillyTavern / TauriTavern host readiness (never polls TavernHelper).
-  const ready = await waitForHostReady(hostWin, HOST_READY_TIMEOUT_MS);
-  if (!ready) {
-    releaseInstanceMark(hostWin);
-    logBuffer.warn(
-      '[插件启动] 等待宿主（SillyTavern/TauriTavern）就绪超时，初始化中止；已释放实例互斥标记，下次启动可重试。',
-    );
-    return;
-  }
+    logBuffer.debug('[插件启动] 宿主 API 已就绪，开始初始化 vnext 运行时...');
 
-  logBuffer.debug('[插件启动] 宿主 API 已就绪，开始初始化 vnext 运行时...');
+    const uiLogger = createUiLogger(logBuffer);
 
-  const uiLogger = createUiLogger(logBuffer);
-  // Non-blocking TauriTavern version gate check (silent on non-TT or >= 2.4.0).
-  void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
-
-  // 4. Construct vnext application runtime and bind the UI bridge.
-  const uiLogIdMap = new Map<string, number>();
-  const runtime = createUdbApp({
-    getWindow: () => hostWin,
-    logger: uiLogger,
-    onFillRunEnded: () => {
-      notifyTableFillRunEnded();
-    },
-    onAiCallLog: {
-      onStart: event => {
-        const uiId = apiCallLogStore.start({
-          channel: event.channel,
-          kind: event.kind,
-          source: event.source,
-          presetName: event.presetName,
-          format: event.format,
-          stream: event.stream,
-          method: event.method,
-          url: event.url,
-          model: event.model,
-          requestHeaders: Object.entries(event.requestHeaders).map(([name, value]) => ({ name, value })),
-          requestMessages: event.requestMessages.map(m => ({ role: m.role, content: m.content })),
-          requestBody: event.requestBody,
-        });
-        uiLogIdMap.set(event.logId, uiId);
+    // 3. Construct vnext application runtime and bind the UI bridge.
+    const uiLogIdMap = new Map<string, number>();
+    const runtime = createUdbApp({
+      getWindow: () => hostWin,
+      indexedDb: (hostWin['indexedDB'] as IDBFactory | undefined) ?? globalThis.indexedDB ?? null,
+      logger: uiLogger,
+      onFillRunEnded: () => {
+        notifyTableFillRunEnded();
       },
-      onFinish: event => {
-        const uiId = uiLogIdMap.get(event.logId);
-        if (uiId === undefined) return;
-        uiLogIdMap.delete(event.logId);
-        apiCallLogStore.finish(uiId, {
-          status: event.status,
-          ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
-          ...(event.responseRawText !== undefined ? { responseRawText: event.responseRawText } : {}),
-          ...(event.reasoningText !== undefined ? { reasoningText: event.reasoningText } : {}),
-          ...(event.usage !== undefined ? { usage: event.usage } : {}),
-          ...(event.error !== undefined ? { error: event.error } : {}),
-        });
+      onAiCallLog: {
+        onStart: event => {
+          const uiId = apiCallLogStore.start({
+            channel: event.channel,
+            kind: event.kind,
+            source: event.source,
+            presetName: event.presetName,
+            format: event.format,
+            stream: event.stream,
+            method: event.method,
+            url: event.url,
+            model: event.model,
+            requestHeaders: Object.entries(event.requestHeaders).map(([name, value]) => ({ name, value })),
+            requestMessages: event.requestMessages.map(m => ({ role: m.role, content: m.content })),
+            requestBody: event.requestBody,
+          });
+          uiLogIdMap.set(event.logId, uiId);
+        },
+        onFinish: event => {
+          const uiId = uiLogIdMap.get(event.logId);
+          if (uiId === undefined) return;
+          uiLogIdMap.delete(event.logId);
+          apiCallLogStore.finish(uiId, {
+            status: event.status,
+            ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
+            ...(event.responseRawText !== undefined ? { responseRawText: event.responseRawText } : {}),
+            ...(event.reasoningText !== undefined ? { reasoningText: event.reasoningText } : {}),
+            ...(event.usage !== undefined ? { usage: event.usage } : {}),
+            ...(event.error !== undefined ? { error: event.error } : {}),
+          });
+        },
       },
-    },
-  });
-  bindUiBridge(runtime, { logBuffer, apiCallLogStore, surfaceRegistry });
+    });
+    bindUiBridge(runtime, { logBuffer, apiCallLogStore, surfaceRegistry });
 
-  // 5. Apply saved theme to host surfaces, install badge, register v2 UI shell & hooks.
-  applySavedThemeToHostSurfaces_ACU();
-  try {
-    installGlobalBuildBadge(hostDoc);
-  } catch {
-    // Ignore non-fatal badge errors.
+    // 4. Apply saved theme to host surfaces, install build badge once, register v2 UI shell & hooks.
+    applySavedThemeToHostSurfaces_ACU();
+    try {
+      installGlobalBuildBadge(hostDoc);
+    } catch {
+      // Watermark failure must never block startup.
+    }
+    bootstrapAcuV2();
+
+    // Non-blocking TauriTavern version gate check AFTER theme/v2 shell mount.
+    void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
+
+    // 5. Start runtime: legacy settings migration → sql.js init → active chat session
+    //    (still mounts AutoCardUpdaterAPI even when chat length is 0 and tracks CHAT_CHANGED)
+    //    → HostEventRouter & CompletionCompatController → window.AutoCardUpdaterAPI.
+    await runtime.start();
+  } catch (error: unknown) {
+    if (!isPreviousInstanceDomRootAlive(hostWin)) {
+      releaseInstanceMark(hostWin);
+    }
+    throw error;
   }
-  bootstrapAcuV2();
-
-  // 6. Start runtime: legacy settings migration → sql.js init → active chat session
-  //    (still mounts AutoCardUpdaterAPI even when chat length is 0 and tracks CHAT_CHANGED)
-  //    → HostEventRouter & CompletionCompatController → window.AutoCardUpdaterAPI.
-  await runtime.start();
 }
 
 extensionMain().catch((error: unknown) => {

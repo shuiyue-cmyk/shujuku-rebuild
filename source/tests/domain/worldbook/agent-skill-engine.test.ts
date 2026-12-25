@@ -9,7 +9,7 @@ import {
 import { createMockAiGateway, createMockHost, makeEntry } from './test-helpers';
 
 describe('worldbook/agent-skill-engine', () => {
-  it('performs takeover and exact restore round-trip while skipping DB entries and disabled entries', async () => {
+  it('performs takeover and exact restore round-trip on green-light keyword entries while skipping blue-light, keywordless, DB, and disabled entries', async () => {
     const fixedNow = 1700001234000;
     const { host, state } = createMockHost({
       books: {
@@ -19,7 +19,7 @@ describe('worldbook/agent-skill-engine', () => {
             comment: '王国历史',
             content: '建国三百年',
             enabled: true,
-            constant: true,
+            constant: false,
             keys: ['王国', '历史'],
           }),
           makeEntry({
@@ -36,6 +36,20 @@ describe('worldbook/agent-skill-engine', () => {
             constant: true,
             keys: [],
           }),
+          makeEntry({
+            uid: 4,
+            comment: '蓝灯常驻规则',
+            enabled: true,
+            constant: true,
+            keys: ['常驻'],
+          }),
+          makeEntry({
+            uid: 5,
+            comment: '无关键词绿灯',
+            enabled: true,
+            constant: false,
+            keys: [],
+          }),
         ],
       },
     });
@@ -48,7 +62,7 @@ describe('worldbook/agent-skill-engine', () => {
     const takeover = await engine.takeoverWorldbooks(['LoreBook']);
     expect(takeover.ok).toBe(true);
     expect(takeover.updated).toBe(1);
-    expect(takeover.skipped).toBe(2);
+    expect(takeover.skipped).toBe(4);
 
     const afterTakeover = state.books.get('LoreBook')!;
     const takenEntry = afterTakeover.find(e => e.uid === 1)!;
@@ -57,31 +71,66 @@ describe('worldbook/agent-skill-engine', () => {
       version: 1,
       kind: 'agent_worldbook_takeover',
       originalEnabled: true,
-      originalConstant: true,
+      originalConstant: false,
       originalKeys: ['王国', '历史'],
       takenOverAt: fixedNow,
     });
 
-    // DB entry and already-disabled entry untouched
+    // DB, disabled, blue-light constant, and keywordless entries untouched
     expect(afterTakeover.find(e => e.uid === 2)?.enabled).toBe(false);
     expect(afterTakeover.find(e => e.uid === 3)?.enabled).toBe(true);
+    expect(afterTakeover.find(e => e.uid === 4)?.enabled).toBe(true);
+    expect(afterTakeover.find(e => e.uid === 5)?.enabled).toBe(true);
 
     // Mutate runtime fields before restoring to ensure original values are faithfully restored
-    takenEntry.constant = false;
+    takenEntry.constant = true;
     takenEntry.keys = ['mutated'];
     await host.setWorldbookEntries('LoreBook', [takenEntry]);
 
     const restore = await engine.restoreWorldbooks(['LoreBook']);
     expect(restore.ok).toBe(true);
     expect(restore.updated).toBe(1);
-    expect(restore.skipped).toBe(2);
+    expect(restore.skipped).toBe(4);
 
     const afterRestore = state.books.get('LoreBook')!;
     const restored = afterRestore.find(e => e.uid === 1)!;
     expect(restored.comment).toBe('王国历史');
     expect(restored.enabled).toBe(true);
-    expect(restored.constant).toBe(true);
+    expect(restored.constant).toBe(false);
     expect(restored.keys).toEqual(['王国', '历史']);
+  });
+
+  it('builds selected entry prompt block and supports grant/restore temporary greenlights', async () => {
+    const { host, state } = createMockHost({
+      books: {
+        MainBook: [
+          makeEntry({ uid: 1, comment: '火球术', content: '造成灼烧伤害', enabled: false, constant: false, keys: ['火球'] }),
+        ],
+      },
+    });
+    const engine = new AgentWorldbookEngine({ host });
+    const selected = [
+      {
+        bookName: 'MainBook',
+        entry: state.books.get('MainBook')![0]!,
+        displayLabel: '火球术',
+        matchedBy: 'agent_skill' as const,
+      },
+    ];
+
+    const promptBlock = engine.buildSelectedEntriesPromptBlock(selected);
+    expect(promptBlock).toContain('<agentSelectedWorldbook>');
+    expect(promptBlock).toContain('造成灼烧伤害');
+
+    const snapshots = await engine.grantTemporaryGreenlights(selected);
+    expect(snapshots).toHaveLength(1);
+    expect(state.books.get('MainBook')![0]?.enabled).toBe(true);
+    expect(state.books.get('MainBook')![0]?.constant).toBe(true);
+
+    const restoredCount = await engine.restoreTemporaryGreenlights(snapshots);
+    expect(restoredCount).toBe(1);
+    expect(state.books.get('MainBook')![0]?.enabled).toBe(false);
+    expect(state.books.get('MainBook')![0]?.constant).toBe(false);
   });
 
   it('skips entries with unsupported takeover meta version during takeover and restore', async () => {

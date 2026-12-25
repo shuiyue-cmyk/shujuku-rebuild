@@ -158,6 +158,26 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     debugStartedAt: new Date(effectiveStart).toISOString(),
     privacyMode: debugPrivacyMode_ACU.value,
   };
+  const rawCharCardPrompt = activeProfile?.sections['charCardPrompt'];
+  const formFillPromptLength = (() => {
+    if (typeof rawCharCardPrompt === 'string') return rawCharCardPrompt.length;
+    if (Array.isArray(rawCharCardPrompt)) {
+      return rawCharCardPrompt.reduce((sum, item) => {
+        if (item && typeof item === 'object' && typeof (item as Record<string, unknown>)['content'] === 'string') {
+          return sum + String((item as Record<string, unknown>)['content']).length;
+        }
+        return sum;
+      }, 0);
+    }
+    return 0;
+  })();
+  const rawWbCfg = activeProfile?.sections['worldbookConfig'];
+  const worldbookSource =
+    rawWbCfg && typeof rawWbCfg === 'object' && !Array.isArray(rawWbCfg) && typeof (rawWbCfg as Record<string, unknown>)['source'] === 'string'
+      ? String((rawWbCfg as Record<string, unknown>)['source'])
+      : '';
+  const nonPrefillSupport = activePreset?.nonPrefillSupport === true;
+
   const runtimeEnv = {
     host: meta.host,
     hostVersion: meta.hostVersion,
@@ -167,8 +187,8 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     streamingEnabled: activePreset?.stream === true,
     streamingEnabledGlobal: activePreset?.stream === true,
     streamingEnabledPreset: activePreset ? activePreset.stream === true : undefined,
-    formFillPromptLength: 0,
-    nonPrefillSupport: false,
+    formFillPromptLength,
+    nonPrefillSupport,
     plotEnabled: settingsSnapshot?.globalMeta.plotEnabledGlobal === true,
   };
 
@@ -217,8 +237,8 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     reasoningEffortPreset: activePreset?.reasoningEffort,
     reasoningEffortGlobal: activePreset?.reasoningEffort,
     activePresetName: activePreset?.name ?? '',
-    worldbookSource: '',
-    nonPrefillSupportPreset: undefined as boolean | undefined,
+    worldbookSource,
+    nonPrefillSupportPreset: activePreset ? activePreset.nonPrefillSupport === true : undefined,
     apiMode: 'custom',
     apiConfig: {
       url: activePreset?.endpoint ? maskSensitiveString(activePreset.endpoint) : '',

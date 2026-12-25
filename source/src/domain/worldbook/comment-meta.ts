@@ -15,8 +15,12 @@ export const AGENT_TAKEOVER_META_END = 'ACU_AGENT_WORLDBOOK_TAKEOVER_META_END';
 export const ACU_SKILL_META_START = 'ACU_SKILL_META_START';
 export const ACU_SKILL_META_END = 'ACU_SKILL_META_END';
 
-export const DB_GENERATED_ENTRY_PREFIXES = ['TavernDB-ACU-', '外部导入-'] as const;
+export const DB_GENERATED_ENTRY_PREFIXES = ['TavernDB-ACU-'] as const;
 export const UDB_GENERATED_KEY_PREFIX = 'udb-table-';
+export const EXTERNAL_IMPORT_ENTRY_PREFIX = '外部导入-';
+export const AGENT_META_ENTRY_PREFIX = 'TavernDB-ACU-Agent';
+
+const CANONICAL_ISOLATION_PREFIX_PATTERN = /^ACU-\[([^\]]+)\]-(.*)$/;
 
 /**
  * Factory returning a fresh RegExp instance each call so stateful `lastIndex`
@@ -53,6 +57,25 @@ function isValidTakeoverMeta(value: unknown): value is AgentTakeoverMeta {
   return true;
 }
 
+function normalizeLegacyTakeoverMeta(value: unknown): AgentTakeoverMeta | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.version !== 1) return null;
+  if (value.kind !== 'agent_worldbook_takeover') return null;
+  if (typeof value.previousEnabled !== 'boolean') return null;
+  if (!Array.isArray(value.previousKeys)) return null;
+  if (!value.previousKeys.every((k): k is string => typeof k === 'string')) return null;
+  const previousType = typeof value.previousType === 'string' ? value.previousType.trim().toLowerCase() : '';
+  const createdAt = typeof value.createdAt === 'number' && Number.isFinite(value.createdAt) ? value.createdAt : 0;
+  return {
+    version: 1,
+    kind: 'agent_worldbook_takeover',
+    originalEnabled: value.previousEnabled,
+    originalConstant: previousType === 'constant',
+    originalKeys: value.previousKeys.slice(),
+    takenOverAt: createdAt,
+  };
+}
+
 function isValidSkillMeta(value: unknown): value is AgentSkillMeta {
   if (!isPlainRecord(value)) return false;
   if (value.version !== 1) return false;
@@ -65,6 +88,32 @@ function isValidSkillMeta(value: unknown): value is AgentSkillMeta {
     return false;
   }
   return true;
+}
+
+function normalizeLegacySkillMeta(value: unknown): AgentSkillMeta | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.version !== 1) return null;
+  if (typeof value.description !== 'string') return null;
+  if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) return null;
+  const updatedByRaw = value.updatedBy;
+  if (updatedByRaw !== 'manual' && updatedByRaw !== 'agent-skillify') return null;
+  const description = value.description.trim();
+  const triggerWhen = typeof value.triggerWhen === 'string' ? value.triggerWhen.trim() : '';
+  const triggers = triggerWhen
+    ? triggerWhen.split(/[,，;；\n]/).map(t => t.trim()).filter(Boolean)
+    : [];
+  const skillName =
+    typeof value.skillName === 'string' && value.skillName.trim().length > 0
+      ? value.skillName.trim()
+      : description.slice(0, 48);
+  return {
+    version: 1,
+    skillName,
+    summary: description,
+    triggers,
+    updatedAt: value.updatedAt,
+    updatedBy: updatedByRaw === 'agent-skillify' ? 'ai' : 'manual',
+  };
 }
 
 export interface ParsedTakeoverMeta {
@@ -102,6 +151,10 @@ export function parseTakeoverMeta(comment: unknown): ParsedTakeoverMeta {
           },
           unsupportedVersion: false,
         };
+      }
+      const legacy = normalizeLegacyTakeoverMeta(parsed);
+      if (legacy) {
+        return { meta: legacy, unsupportedVersion: false };
       }
     } catch {
       // Malformed JSON inside marker block -> fall through as unsupported.
@@ -185,6 +238,10 @@ export function parseSkillMeta(comment: unknown): AgentSkillMeta | null {
           updatedBy: parsed.updatedBy,
         };
       }
+      const legacy = normalizeLegacySkillMeta(parsed);
+      if (legacy) {
+        return legacy;
+      }
     } catch {
       // Ignore malformed skill metadata block.
     }
@@ -237,11 +294,33 @@ export function buildWorldbookEntryDisplayLabel(
 }
 
 /**
+ * Strips an optional `ACU-[<iso>]-` isolation prefix from a worldbook entry comment.
+ */
+export function stripIsolationPrefix(comment: string): {
+  readonly isolationKey: string | null;
+  readonly baseComment: string;
+} {
+  const match = CANONICAL_ISOLATION_PREFIX_PATTERN.exec(comment);
+  if (match && match[1] !== undefined && match[2] !== undefined) {
+    return {
+      isolationKey: match[1].trim(),
+      baseComment: match[2],
+    };
+  }
+  return {
+    isolationKey: null,
+    baseComment: comment,
+  };
+}
+
+/**
  * Determines whether a worldbook entry was generated/managed by UnbirthDB
- * (recognizes legacy `TavernDB-ACU-`, `外部导入-`, and vnext `udb-table-` markers).
+ * (recognizes `TavernDB-ACU-` and vnext `udb-table-` markers, while explicitly
+ * excluding `外部导入-` user imports and `TavernDB-ACU-Agent*` meta entries).
  *
- * When `isolationKey` is provided, matches only entries belonging to that
- * isolation slot (`''` matches unisolated default entries).
+ * Isolation prefix matching supports both canonical `ACU-[${iso}]-` and legacy
+ * `TavernDB-ACU-${iso}-`. When `isolationKey === ''`, explicitly returns `false`
+ * for any entry carrying an isolation prefix or non-empty `raw.udbIsolationKey`.
  */
 export function isDatabaseGeneratedEntry(
   entry: Pick<WorldbookEntryRecord, 'comment' | 'keys' | 'raw'>,
@@ -251,8 +330,23 @@ export function isDatabaseGeneratedEntry(
   const keys = Array.isArray(entry.keys) ? entry.keys : [];
   const raw = isPlainRecord(entry.raw) ? entry.raw : null;
 
-  const hasLegacyPrefix = DB_GENERATED_ENTRY_PREFIXES.some(prefix => comment.startsWith(prefix));
-  const hasUdbCommentPrefix = comment.startsWith(UDB_GENERATED_KEY_PREFIX);
+  const { isolationKey: parsedIsoPrefix, baseComment } = stripIsolationPrefix(comment);
+
+  // Never treat external imports or Agent meta entries as DB-generated table entries.
+  if (
+    comment.startsWith(EXTERNAL_IMPORT_ENTRY_PREFIX) ||
+    baseComment.startsWith(EXTERNAL_IMPORT_ENTRY_PREFIX) ||
+    comment.startsWith(AGENT_META_ENTRY_PREFIX) ||
+    baseComment.startsWith(AGENT_META_ENTRY_PREFIX)
+  ) {
+    return false;
+  }
+
+  const hasLegacyPrefix = DB_GENERATED_ENTRY_PREFIXES.some(
+    prefix => comment.startsWith(prefix) || baseComment.startsWith(prefix),
+  );
+  const hasUdbCommentPrefix =
+    comment.startsWith(UDB_GENERATED_KEY_PREFIX) || baseComment.startsWith(UDB_GENERATED_KEY_PREFIX);
   const hasUdbKeyPrefix = keys.some(k => typeof k === 'string' && k.trim().startsWith(UDB_GENERATED_KEY_PREFIX));
   const hasManagedFlag = raw?.udbManaged === true || raw?.acuManaged === true;
 
@@ -267,10 +361,17 @@ export function isDatabaseGeneratedEntry(
   const normalizedKey = isolationKey.trim();
 
   if (raw && typeof raw.udbIsolationKey === 'string') {
-    return raw.udbIsolationKey.trim() === normalizedKey;
+    const rawIso = raw.udbIsolationKey.trim();
+    if (normalizedKey.length === 0) {
+      return rawIso.length === 0 && parsedIsoPrefix === null;
+    }
+    return rawIso === normalizedKey;
   }
 
   if (normalizedKey.length > 0) {
+    if (parsedIsoPrefix !== null) {
+      return parsedIsoPrefix === normalizedKey;
+    }
     const taggedLegacyMatch = DB_GENERATED_ENTRY_PREFIXES.some(prefix =>
       comment.startsWith(`${prefix}${normalizedKey}-`),
     );
@@ -281,6 +382,9 @@ export function isDatabaseGeneratedEntry(
     return taggedLegacyMatch || taggedUdbCommentMatch || taggedUdbKeyMatch;
   }
 
-  // Unisolated default slot: accepts generated entries with no explicit isolation key in raw.
+  // Unisolated default slot (`''`): explicitly reject any entry carrying an isolation prefix.
+  if (parsedIsoPrefix !== null && parsedIsoPrefix.length > 0) {
+    return false;
+  }
   return true;
 }

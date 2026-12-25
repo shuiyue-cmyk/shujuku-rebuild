@@ -414,4 +414,104 @@ describe('AiGatewayService', () => {
     expect(result.content).toBe('AB');
     expect(gateway.getCallLogs()[0]?.responseChars).toBe(2);
   });
+
+  it('caps effective rate limit to 3 RPM when publicServiceMode is enabled', async () => {
+    let now = 0;
+    const sleepCalls: number[] = [];
+    const gateway = new AiGatewayService({
+      clock: { now: () => now },
+      sleep: async ms => {
+        sleepCalls.push(ms);
+        now += ms;
+      },
+      fetchFn: async () => makeOpenAiOkResponse('ok'),
+    });
+
+    const preset = makePreset({ publicServiceMode: true, rateLimitRpm: 10 });
+    for (let i = 0; i < 4; i += 1) {
+      await gateway.complete({ presetOverride: preset, messages: [{ role: 'user', content: String(i) }] });
+    }
+    expect(sleepCalls).toEqual([60_000]);
+
+    const lowerSleepCalls: number[] = [];
+    let lowerNow = 0;
+    const lowerGateway = new AiGatewayService({
+      clock: { now: () => lowerNow },
+      sleep: async ms => {
+        lowerSleepCalls.push(ms);
+        lowerNow += ms;
+      },
+      fetchFn: async () => makeOpenAiOkResponse('ok'),
+    });
+    const lowerPreset = makePreset({ publicServiceMode: true, rateLimitRpm: 2 });
+    for (let i = 0; i < 3; i += 1) {
+      await lowerGateway.complete({ presetOverride: lowerPreset, messages: [{ role: 'user', content: String(i) }] });
+    }
+    expect(lowerSleepCalls).toEqual([60_000]);
+  });
+
+  it('passes customApiFormat into direct SSE parsing for openai_responses and gemini_interactions', async () => {
+    const encoder = new TextEncoder();
+    const responsesTokens: string[] = [];
+    const gateway = new AiGatewayService({
+      fetchFn: async url => {
+        if (String(url).includes('/responses')) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode('data: {"type":"response.output_text.delta","delta":"Resp"}\n\n'),
+              );
+              controller.enqueue(
+                encoder.encode('data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n'),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode('data: {"event_type":"content.delta","delta":{"type":"text","text":"Inter"}}\n\n'),
+            );
+            controller.enqueue(
+              encoder.encode('data: {"event_type":"interaction.complete","interaction":{"status":"completed","usage":{"total_input_tokens":6,"total_output_tokens":3}}}\n\n'),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      },
+    });
+
+    const respRes = await gateway.complete({
+      presetOverride: makePreset({
+        sendChannel: 'direct',
+        customApiFormat: 'openai_responses',
+        endpoint: 'https://api.openai.com/v1',
+        stream: true,
+        jsonFormatOutput: true,
+      }),
+      expectJson: true,
+      messages: [{ role: 'user', content: 'hi' }],
+      onToken: chunk => responsesTokens.push(chunk),
+    });
+    expect(responsesTokens).toEqual(['Resp']);
+    expect(respRes.content).toBe('Resp');
+    expect(respRes.usage).toEqual({ promptTokens: 5, completionTokens: 2, totalTokens: 7 });
+
+    const interRes = await gateway.complete({
+      presetOverride: makePreset({
+        protocol: 'gemini',
+        sendChannel: 'direct',
+        customApiFormat: 'gemini_interactions',
+        endpoint: 'https://generativelanguage.googleapis.com',
+        model: 'gemini-3-pro',
+        stream: true,
+      }),
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(interRes.content).toBe('Inter');
+    expect(interRes.usage).toEqual({ promptTokens: 6, completionTokens: 3, totalTokens: 9 });
+  });
 });

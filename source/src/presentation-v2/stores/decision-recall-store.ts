@@ -25,8 +25,10 @@ import {
   readSectionFromSettings,
   writeSectionToSettings,
 } from '../../ui-bridge';
+import { isAiFloor } from '../../core/ai-floor';
+import { decisionRecallLevelLabel } from '../../domain/recall/decision-api-client';
 import { canPlotTaskUseRecall } from '../../domain/recall/recall-plot-bridge';
-import { readChronicleRowsFromCatalog } from '../../domain/recall/local-recall-engine';
+import { cleanFloorTextForRecall, readChronicleRowsFromCatalog } from '../../domain/recall/local-recall-engine';
 import { DEFAULT_RECALL_DIRECTIVE, type ExtendedChronicleRecallSettings } from '../../domain/recall/recall-settings';
 import { normalizePlotTask } from '../../domain/plot/plot-presets';
 import { useToastStore } from './toast-store';
@@ -124,7 +126,7 @@ function createDefaultSettings(): DecisionRecallSettings {
     recallCount: DEFAULT_DECISION_RECALL_COUNT,
     maxRecallCount: DEFAULT_DECISION_RECALL_COUNT,
     contextAiFloors: DECISION_RECALL_CONTEXT_AI_FLOORS,
-    scoringContent: 'summary',
+    scoringContent: 'full',
     provider: 'custom',
     customUrl: '',
     customApiUrl: '',
@@ -183,7 +185,7 @@ function normalizeSettings(raw: unknown): DecisionRecallSettings {
     recallCount,
     maxRecallCount: recallCount,
     contextAiFloors: clampInt(src['contextAiFloors'], defaults.contextAiFloors, 0, DECISION_RECALL_MAX_CONTEXT_AI_FLOORS),
-    scoringContent: src['scoringContent'] === 'full' ? 'full' : 'summary',
+    scoringContent: src['scoringContent'] === 'summary' ? 'summary' : 'full',
     provider,
     customUrl,
     customApiUrl: customUrl,
@@ -271,6 +273,25 @@ function readSettingsFromRuntime(): DecisionRecallSettings {
 }
 
 function readPlotTaskStatus(): DecisionRecallPlotTaskStatus_ACU {
+  const bridge = getUiBridge();
+  if (bridge) {
+    const plotEnabledGlobal = bridge.runtime.services.settings.getSnapshot().globalMeta.plotEnabledGlobal;
+    const plotSection = readSectionFromSettings<Record<string, unknown> | undefined>(SECTION_PLOT, undefined);
+    const plotEnabled = typeof plotEnabledGlobal === 'boolean'
+      ? plotEnabledGlobal
+      : (plotSection?.['enabled'] !== false);
+    const activePreset = bridge.runtime.services.plot.getActivePreset();
+    const matchedTaskNames: string[] = [];
+    for (const task of activePreset.tasks) {
+      if (task.enabled !== false && canPlotTaskUseRecall({ ...task })) {
+        matchedTaskNames.push(task.name || task.id);
+      }
+    }
+    return {
+      plotEnabled,
+      matchedTaskNames,
+    };
+  }
   const plot = readSectionFromSettings<Record<string, unknown> | undefined>(SECTION_PLOT, undefined);
   const rawTasks = Array.isArray(plot?.['plotTasks']) ? plot['plotTasks'] : [];
   const matchedTaskNames: string[] = [];
@@ -293,10 +314,7 @@ function sanitizeErrorText(error: unknown, apiKey: string): string {
 }
 
 function decisionLevelLabel(score: number): string {
-  if (score >= 0.8) return '强相关';
-  if (score >= 0.5) return '相关';
-  if (score >= 0.25) return '弱相关';
-  return '边缘';
+  return decisionRecallLevelLabel(score);
 }
 
 export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResultLike): string {
@@ -418,9 +436,9 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       if (this.settings.engine === 'local' || this.settings.provider !== 'openrouter' || this.modelsLoading) return;
       this.modelsLoading = true;
       try {
-        const url = 'https://openrouter.ai/api/v1/models';
+        const url = 'https://openrouter.ai/api/v1/models?output_modalities=decisions';
         assertSafeHttpEndpoint(url);
-        const response = await fetch(url, { method: 'GET' });
+        const response = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'error' });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const json = (await response.json()) as { data?: Array<{ id?: string; name?: string }> };
         this.openrouterModels = Array.isArray(json.data)
@@ -494,8 +512,25 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
         };
         const catalog = bridge.runtime.services.table.getCatalog();
         const candidateRows = readChronicleRowsFromCatalog(catalog).rows;
+        const recentFloorLimit = Math.max(0, Math.floor(this.settings.contextAiFloors));
+        const recentMessages: string[] = [];
+        if (recentFloorLimit > 0) {
+          const chat = bridge.runtime.services.host.getChat();
+          const cleanedAiFloors: string[] = [];
+          for (let i = chat.length - 1; i >= 0 && cleanedAiFloors.length < recentFloorLimit; i -= 1) {
+            const msg = chat[i];
+            if (!isAiFloor(msg)) continue;
+            const cleaned = cleanFloorTextForRecall(String(msg?.mes ?? ''));
+            if (cleaned) {
+              cleanedAiFloors.push(cleaned);
+            }
+          }
+          cleanedAiFloors.reverse();
+          recentMessages.push(...cleanedAiFloors);
+        }
         const result = await bridge.runtime.services.recall.runRecall({
           userInput,
+          recentMessages,
           settingsOverride,
           signal: controller.signal,
           dryRun: true,

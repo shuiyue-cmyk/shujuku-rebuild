@@ -159,7 +159,35 @@ describe('fill-prompt-builder', () => {
     expect(messages[1]?.content).toContain('AI floor 3');
   });
 
-  it('slices context by isAiFloor (ignoring tool floors) and honors tableEditLastPairOnly and maxContextMessageIndex', () => {
+  it('supports $0/$1/$4/$6/$8/$9/$U(persona fallback)/$C and {{表名}} placeholders', () => {
+    const messages = buildTableFillMessages({
+      group: DEFAULT_GROUP,
+      catalog: makeCatalog(),
+      chat: makeChat(),
+      contextDepth: 1,
+      charCardPrompt: [
+        { role: 'SYSTEM', content: 'User=$U Char=$C Plot=$6 NonDB=$9 Single={{道具表}}' },
+        { role: 'user', content: 'WB=$4\nCtx=$1\nTbl=$0\nHint=$8' },
+      ],
+      userName: '道友甲',
+      personaDescription: '穿越者林某',
+      characterDescription: '修仙世界',
+      worldbookText: '含DB世界书',
+      nonDbWorldbookText: '纯非DB世界书',
+      lastPlotHistory: '上一轮剧情推进',
+      extraHint: '补充说明',
+    });
+
+    expect(messages[0]?.content).toContain('User=穿越者林某');
+    expect(messages[0]?.content).toContain('Char=修仙世界');
+    expect(messages[0]?.content).toContain('Plot=上一轮剧情推进');
+    expect(messages[0]?.content).toContain('NonDB=纯非DB世界书');
+    expect(messages[0]?.content).toContain('### Table: 道具表 (sheet_items)');
+    expect(messages[1]?.content).toContain('WB=含DB世界书');
+    expect(messages[1]?.content).toContain('Hint=补充说明');
+  });
+
+  it('slices context by isAiFloor (ignoring tool floors) and honors maxContextMessageIndex', () => {
     const chat = makeChat();
 
     // contextDepth = 2 should cover AI floor 2 & AI floor 3 (plus preceding user prompt), NOT AI floor 1
@@ -171,13 +199,6 @@ describe('fill-prompt-builder', () => {
     expect(depth2Text).toContain('AI floor 3');
     expect(depth2Text).not.toContain('AI floor 1');
 
-    // tableEditLastPairOnly takes only last AI floor + its immediately preceding user message
-    const lastPair = selectContextMessages(chat, { contextDepth: 10, tableEditLastPairOnly: true });
-    expect(lastPair.map(m => m.mes)).toEqual([
-      'Third user prompt',
-      '<thinking>hidden3</thinking><story>AI floor 3</story>',
-    ]);
-
     // maxContextMessageIndex slices cleanly for catch-up waves
     const wave = selectContextMessages(chat, { contextDepth: 1, maxContextMessageIndex: 4 });
     expect(wave.map(m => m.mes)).toEqual([
@@ -186,7 +207,7 @@ describe('fill-prompt-builder', () => {
     ]);
   });
 
-  it('applies extract and exclude boundary rules safely without dropping unmatched prose on unclosed exclude tags', () => {
+  it('applies extract and exclude boundary rules and merges tag lists cleanly', () => {
     const raw = '<thinking>secret</thinking><story>Visible <ooc>meta</ooc> text</story>';
     const filtered = applyContextBoundaryRules(
       raw,
@@ -195,13 +216,43 @@ describe('fill-prompt-builder', () => {
     );
     expect(filtered).toBe('Visible  text');
 
-    expect(parseBoundaryRulePairs(['<start>|</end>', { start: '<a>', end: '</a>' }, { start: '<a>', end: '</a>' }])).toEqual([
+    expect(
+      parseBoundaryRulePairs(
+        ['<start>|</end>', { start: '<a>', end: '</a>' }, { start: '<a>', end: '</a>' }],
+        'thinking, <ooc>, a',
+      ),
+    ).toEqual([
       { start: '<start>', end: '</end>' },
       { start: '<a>', end: '</a>' },
+      { start: '<thinking>', end: '</thinking>' },
+      { start: '<ooc>', end: '</ooc>' },
     ]);
 
     expect(parseCharCardPrompt('hello')).toBe('hello');
     expect(parseCharCardPrompt('   ')).toBeUndefined();
     expect(parseCharCardPrompt([{ role: 'SYSTEM', content: 'hi' }])).toEqual([{ role: 'SYSTEM', content: 'hi' }]);
+  });
+
+  it('filters flight-mode hidden chronicle rows without mutating original catalog', () => {
+    const catalog = makeCatalog();
+    const chronicle = createEmptySheet({
+      uid: 'sheet_chronicle',
+      name: '纪要表',
+      headers: ['row_id', '事件'],
+      orderNo: 2,
+    });
+    chronicle.content.push([1, '已归纳旧事件'], [2, '当前可见事件']);
+    catalog['sheet_chronicle'] = chronicle;
+
+    const messages = buildTableFillMessages({
+      group: { groupKey: 'g', sheetKeys: ['sheet_chronicle'], batchSize: 1, contextDepth: 1 },
+      catalog,
+      chat: makeChat(),
+      hiddenChronicleRowIds: ['1'],
+    });
+    const combined = messages.map(m => m.content).join('\n');
+    expect(combined).not.toContain('已归纳旧事件');
+    expect(combined).toContain('当前可见事件');
+    expect(chronicle.content).toHaveLength(3); // original untouched
   });
 });

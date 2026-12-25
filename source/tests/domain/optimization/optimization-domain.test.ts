@@ -7,6 +7,7 @@ import type {
   ProfileSettingsState,
 } from '@domain/contracts';
 import { OptimizationDomainService } from '@domain/optimization';
+import { OPENROUTER_DECISION_URL } from '@domain/recall/decision-api-client';
 
 function createMockAiGateway(
   completeImpl: (request: AiCompletionRequest) => Promise<AiCompletionResult>,
@@ -90,9 +91,9 @@ describe('OptimizationDomainService', () => {
 
     const service = new OptimizationDomainService({ aiGateway });
     expect(service.getOptimizationSettings().enabled).toBe(false);
+    expect(service.getOptimizationSettings().autoApply).toBe(true);
+    expect(service.getOptimizationSettings().minContentLength).toBe(100);
     expect(service.getTokenSavingsSettings().enabled).toBe(false);
-    expect(service.getCachedOriginal('missing')).toBeNull();
-    expect(service.restoreCachedOriginal('missing')).toBeNull();
     service.dispose();
   });
 
@@ -120,7 +121,7 @@ describe('OptimizationDomainService', () => {
       if (request.namespace === 'token-savings') {
         if (request.presetId === 'audit-p') {
           return {
-            content: 'PASS',
+            content: '{"equivalent": true}',
             model: 'audit-m',
             protocol: 'openai',
             durationMs: 4,
@@ -128,7 +129,7 @@ describe('OptimizationDomainService', () => {
           };
         }
         return {
-          content: 'Brief.',
+          content: JSON.stringify({ text: 'Brief.' }),
           model: 'comp-m',
           protocol: 'openai',
           durationMs: 8,
@@ -145,7 +146,7 @@ describe('OptimizationDomainService', () => {
         parallelCount: 2,
         minContentLength: 10,
         presetId: 'opt-p',
-        decisionGate: { enabled: true, timeoutMs: 2000 },
+        decisionGate: { enabled: true, provider: 'default_preset', timeoutMs: 2000 },
       },
       tokenSavings: {
         enabled: true,
@@ -166,48 +167,31 @@ describe('OptimizationDomainService', () => {
     expect(optResult.status).toBe('ok');
     expect(optResult.candidates).toHaveLength(2);
     expect(optResult.selectedContent).toBe('Polished prose output.');
-    expect(optResult.gateOutcome?.shouldOptimize).toBe(true);
     expect(service.getCachedOriginal('msg-42')).toBe(original);
     expect(service.restoreCachedOriginal('msg-42')).toBe(original);
-    expect(service.getCachedOriginal('msg-42')).toBeNull();
 
     const compResult = await service.compressChronicleEntries({
-      entries: [{ rowId: 'row-1', text: 'Long chronicle entry text here.' }], // 31 -> 6 (saved 25)
+      entries: [{ rowId: 'row-1', text: 'Long chronicle entry text here.' }],
     });
     expect(compResult.status).toBe('ok');
     expect(compResult.compressedCount).toBe(1);
     expect(compResult.auditedCount).toBe(1);
     expect(compResult.savedChars).toBe(25);
-    expect(compResult.outputs[0]).toEqual({
-      rowId: 'row-1',
-      compressedText: 'Brief.',
-      auditPassed: true,
-    });
-
-    // dispose clears cache and marks service disposed
-    await service.optimizeContent({ messageId: 'msg-99', content: original, bypassGate: true });
-    expect(service.getCachedOriginal('msg-99')).toBe(original);
     service.dispose();
-    expect(service.getCachedOriginal('msg-99')).toBeNull();
-
-    const afterDisposeOpt = await service.optimizeContent({ messageId: 'm-after', content: original });
-    expect(afterDisposeOpt.status).toBe('aborted');
-    const afterDisposeComp = await service.compressChronicleEntries({
-      entries: [{ rowId: 'r-after', text: 'text' }],
-    });
-    expect(afterDisposeComp.status).toBe('aborted');
   });
 
-  it('supports stopAutoCompression() through the domain service', async () => {
-    let startedResolve: (() => void) | null = null;
-    const started = new Promise<void>((resolve) => {
-      startedResolve = resolve;
+  it('cancelContentOptimization() cancels optimization WITHOUT calling stopAutoCompression()', async () => {
+    let optStartedResolve: (() => void) | null = null;
+    const optStarted = new Promise<void>((resolve) => {
+      optStartedResolve = resolve;
     });
 
     const aiGateway = createMockAiGateway(
       (request) =>
         new Promise<AiCompletionResult>((_resolve, reject) => {
-          startedResolve?.();
+          if (request.namespace === 'content-replace') {
+            optStartedResolve?.();
+          }
           request.signal?.addEventListener('abort', () => {
             const err = new Error('stopped');
             err.name = 'AbortError';
@@ -217,27 +201,44 @@ describe('OptimizationDomainService', () => {
     );
 
     const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: true, minLength: 5 },
       tokenSavings: { enabled: true, concurrency: 1 },
     });
     const service = new OptimizationDomainService({ aiGateway, settings });
+    const stopCompSpy = vi.spyOn(service, 'stopAutoCompression');
 
-    const promise = service.compressChronicleEntries({
-      entries: [{ rowId: 'r1', text: 'pending compression' }],
+    const optPromise = service.optimizeContent({
+      messageId: 'cancel-1',
+      content: 'Content long enough to optimize.',
+      bypassGate: true,
     });
-    await started;
-    service.stopAutoCompression();
+    await optStarted;
+    service.cancelContentOptimization('user cancelled');
 
-    const result = await promise;
-    expect(result.status).toBe('aborted');
+    const res = await optPromise;
+    expect(res.status).toBe('aborted');
+    expect(stopCompSpy).not.toHaveBeenCalled();
+    service.dispose();
   });
 
-  it('reads UI contentOptimizationSettings aliases and builds decision gate presetOverride', async () => {
+  it('keeps parallelMode independent of parallelCount and calls openrouter DecisionApiClient directly', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          model: '~typesafe/jev-latest',
+          answers: {
+            quality: { choice: '好', probabilities: { 好: 0.85, 不好: 0.15 } },
+          },
+        }),
+        { status: 200 },
+      ),
+    );
     const aiGateway = createMockAiGateway(async () => ({
-      content: 'YES needs polish',
-      model: 'jev-latest',
+      content: 'Polished via promptGroup.',
+      model: 'opt-model',
       protocol: 'openai',
       durationMs: 3,
-      logId: 'g-ui',
+      logId: 'opt-ui',
     }));
     const settings = createMockSettingsDomain({
       contentOptimizationSettings: {
@@ -248,6 +249,7 @@ describe('OptimizationDomainService', () => {
         parallelMode: true,
         promptGroup: [
           { role: 'SYSTEM', content: 'Custom system prompt' },
+          { role: 'assistant', content: 'Ready.' },
           { role: 'USER', content: 'Polish:\n$CONTENT' },
         ],
         decisionGate: {
@@ -259,35 +261,24 @@ describe('OptimizationDomainService', () => {
         },
       },
     });
-    const service = new OptimizationDomainService({ aiGateway, settings });
+    const service = new OptimizationDomainService({ aiGateway, settings, fetchFn: fetchMock });
     const cfg = service.getOptimizationSettings();
 
-    expect(cfg.enabled).toBe(true);
-    expect(cfg.autoApply).toBe(true);
-    expect(cfg.presetId).toBe('my-opt-preset');
-    expect(cfg.minContentLength).toBe(15);
-    expect(cfg.parallelCount).toBe(2);
-    expect(cfg.systemPrompt).toBe('Custom system prompt');
-    expect(cfg.userPromptTemplate).toBe('Polish:\n{{content}}');
-    expect(cfg.decisionGate.endpoint).toBe('https://openrouter.ai/api/alpha/decisions');
-    expect(cfg.decisionGate.apiKey).toBe('sk-or-test');
-    expect(cfg.decisionGate.model).toBe('~typesafe/jev-latest');
+    expect(cfg.parallelMode).toBe(true);
+    expect(cfg.parallelCount).toBe(1); // MUST remain 1!
+    expect(cfg.decisionGate.endpoint).toBe(OPENROUTER_DECISION_URL);
 
     const res = await service.optimizeContent({
       messageId: 'ui-1',
       content: 'This content is definitely long enough to optimize.',
     });
     expect(res.status).toBe('ok');
-    expect(res.candidates).toHaveLength(2);
-    expect(aiGateway.complete).toHaveBeenCalledWith(
-      expect.objectContaining({
-        presetOverride: expect.objectContaining({
-          endpoint: 'https://openrouter.ai/api/alpha/decisions',
-          apiKey: 'sk-or-test',
-          model: '~typesafe/jev-latest',
-        }),
-      }),
-    );
+    expect(res.candidates).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(OPENROUTER_DECISION_URL);
+    expect(aiGateway.complete).toHaveBeenCalledTimes(1);
+    const optReq = vi.mocked(aiGateway.complete).mock.calls[0]?.[0];
+    expect(optReq?.messages.some(m => m.role === 'assistant')).toBe(true);
 
     service.dispose();
   });

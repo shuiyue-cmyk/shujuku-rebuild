@@ -667,6 +667,190 @@ export class TauriTavernHostGateway implements IHostGateway {
     };
   }
 
+  getChatMetadata(): Record<string, unknown> | null {
+    const ctx = this.resolveContext();
+    if (!ctx) return null;
+    const metadata = ctx['chatMetadata'];
+    return isRecord(metadata) ? metadata : null;
+  }
+
+  getCharacterAvatar(): string | null {
+    const ctx = this.resolveContext();
+    if (ctx) {
+      const fromOpen = this.getOpenCharacterAvatar(ctx);
+      if (fromOpen !== null) return fromOpen;
+    }
+    const raw = this.resolveRawCharacterObject();
+    if (!raw) return null;
+    return normalizeIdentifier(raw['avatar']);
+  }
+
+  async getTokenCountAsync(text: string): Promise<number> {
+    const content = typeof text === 'string' ? text : String(text ?? '');
+    if (!content) return 0;
+
+    const ctx = this.resolveContext();
+    const counter = getFn(ctx, 'getTokenCountAsync');
+    if (ctx && counter) {
+      try {
+        const counted = await counter.call(ctx, content);
+        if (typeof counted === 'number' && Number.isFinite(counted) && counted >= 0) {
+          return Math.ceil(counted);
+        }
+      } catch (error) {
+        this.logger.warn('[HostGateway] getTokenCountAsync failed, falling back to estimate:', errorMessage(error));
+      }
+    }
+
+    // Fallback aligned with legacy token-counter.ts (1.5 chars/token).
+    return Math.ceil(content.length / 1.5);
+  }
+
+  emitMessageUpdated(messageIndex: number): void {
+    this.emitHostEvent('MESSAGE_UPDATED', messageIndex);
+  }
+
+  private resolveQuerySelector(selector: string): Record<string, unknown> | null {
+    const win = this.resolveWindow();
+    const jq = getFn(win, 'jQuery') ?? getFn(win, '$');
+    if (win && jq) {
+      try {
+        const result = jq.call(win, selector);
+        if (isRecord(result) && typeof result['length'] === 'number' && result['length'] > 0) {
+          return result;
+        }
+      } catch {
+        // Fall through to native document querySelector.
+      }
+    }
+
+    const doc = win && isRecord(win['document']) ? win['document'] : null;
+    const querySelector = getFn(doc, 'querySelector');
+    if (doc && querySelector) {
+      try {
+        const el = querySelector.call(doc, selector);
+        if (isRecord(el)) {
+          return el;
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  getSendTextareaValue(): string {
+    try {
+      const target = this.resolveQuerySelector('#send_textarea');
+      if (!target) return '';
+      const valFn = getFn(target, 'val');
+      if (valFn) {
+        return String(valFn.call(target) ?? '');
+      }
+      return typeof target['value'] === 'string' ? target['value'] : '';
+    } catch {
+      return '';
+    }
+  }
+
+  setSendTextareaValue(value: string): boolean {
+    try {
+      const target = this.resolveQuerySelector('#send_textarea');
+      if (!target) return false;
+      const valFn = getFn(target, 'val');
+      if (valFn) {
+        valFn.call(target, value);
+        const firstEl = isRecord(target[0]) ? target[0] : null;
+        const dispatchFn = getFn(firstEl, 'dispatchEvent');
+        const win = this.resolveWindow();
+        const eventCtor =
+          (firstEl && isRecord(firstEl['ownerDocument']) && isRecord(firstEl['ownerDocument']['defaultView'])
+            ? firstEl['ownerDocument']['defaultView']['Event']
+            : undefined) ??
+          (win ? win['Event'] : undefined) ??
+          (typeof Event === 'function' ? Event : undefined);
+        if (firstEl && dispatchFn && typeof eventCtor === 'function') {
+          const ev = new (eventCtor as new (type: string, init?: { bubbles?: boolean }) => unknown)('input', {
+            bubbles: true,
+          });
+          dispatchFn.call(firstEl, ev);
+          return true;
+        }
+        const triggerFn = getFn(target, 'trigger');
+        if (triggerFn) {
+          triggerFn.call(target, 'input');
+          return true;
+        }
+        return false;
+      }
+
+      if ('value' in target) {
+        target['value'] = value;
+        const dispatchFn = getFn(target, 'dispatchEvent');
+        const eventCtor = typeof Event === 'function' ? Event : undefined;
+        if (dispatchFn && eventCtor) {
+          dispatchFn.call(target, new eventCtor('input', { bubbles: true }));
+        }
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  triggerSend(): boolean {
+    try {
+      const button = this.resolveQuerySelector('#send_but');
+      if (!button) return false;
+      const clickFn = getFn(button, 'click');
+      if (!clickFn) return false;
+      clickFn.call(button);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  triggerRegenerate(): boolean {
+    try {
+      const button = this.resolveQuerySelector('#option_regenerate');
+      if (button) {
+        const triggerFn = getFn(button, 'trigger');
+        if (triggerFn) {
+          triggerFn.call(button, 'click');
+          return true;
+        }
+        const clickFn = getFn(button, 'click');
+        if (clickFn) {
+          clickFn.call(button);
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to host generate('regenerate').
+    }
+
+    try {
+      const ctx = this.resolveContext();
+      const ctxGenerate = getFn(ctx, 'generate');
+      if (ctx && ctxGenerate) {
+        void ctxGenerate.call(ctx, 'regenerate');
+        return true;
+      }
+      const win = this.resolveWindow();
+      const winGenerate = getFn(win, 'Generate');
+      if (win && winGenerate) {
+        void winGenerate.call(win, 'regenerate');
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
   getExtensionSettings(): Record<string, unknown> | null {
     const ctx = this.resolveContext();
     if (!ctx) return null;

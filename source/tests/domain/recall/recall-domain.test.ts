@@ -8,9 +8,11 @@ import type { PlotTaskLike } from '@domain/m4-contracts';
 import {
   RECALL_SETTINGS_SECTION_KEY,
   RecallDomainService,
+  buildDecisionRecallFinalMessage,
   buildRecallPlotTaskResponse,
   buildRecallTagBlock,
   canPlotTaskUseRecall,
+  cleanFloorTextForRecall,
   splitCsvTags,
 } from '@domain/recall';
 
@@ -121,11 +123,24 @@ describe('recall-plot-bridge & RecallDomainService', () => {
       })).toBe(false);
     });
 
-    it('formats tag blocks and respects allowEmptyTags and tag casing', () => {
+    it('formats newline-separated tag blocks, final directive message, and cleans AI floor noise', () => {
       expect(buildRecallTagBlock(['AM0001', ' AM0005 ', 'AM0001', 'BAD<TAG>'])).toBe(
-        '<recall>AM0001, AM0005</recall>',
+        '<recall>\nAM0001\nAM0005\n</recall>',
       );
       expect(buildRecallTagBlock([])).toBe('');
+
+      const finalMsg = buildDecisionRecallFinalMessage(
+        '用户输入：\n<本轮用户输入>\n$8\n</本轮用户输入>\n{{recall}}',
+        '推开木门',
+        ['AM0001', 'AM0005'],
+      );
+      expect(finalMsg).toContain('<本轮用户输入>\n推开木门\n</本轮用户输入>');
+      expect(finalMsg).toContain('<recall>\nAM0001\nAM0005\n</recall>');
+
+      const cleaned = cleanFloorTextForRecall(
+        '<thinking>推理</thinking><UpdateVariable>x=1</UpdateVariable><div class="stat">正文内容</div>',
+      );
+      expect(cleaned).toBe('正文内容');
 
       const taskKeepEmpty: PlotTaskLike = {
         extractTags: 'Recall',
@@ -136,7 +151,7 @@ describe('recall-plot-bridge & RecallDomainService', () => {
         allowEmptyTags: false,
       };
 
-      expect(buildRecallPlotTaskResponse(taskKeepEmpty, ['AM0002'])).toBe('<Recall>AM0002</Recall>');
+      expect(buildRecallPlotTaskResponse(taskKeepEmpty, ['AM0002'])).toBe('<Recall>\nAM0002\n</Recall>');
       expect(buildRecallPlotTaskResponse(taskKeepEmpty, [])).toBe('<Recall></Recall>');
       expect(buildRecallPlotTaskResponse(taskDropEmpty, [])).toBe('');
     });
@@ -185,7 +200,8 @@ describe('recall-plot-bridge & RecallDomainService', () => {
       expect(res.status).toBe('ok');
       expect(res.engine).toBe('local');
       expect(res.codes).toEqual(['AM0001', 'AM0003']);
-      expect(res.formattedBlock).toBe('<recall>AM0001, AM0003</recall>');
+      expect(res.formattedBlock).toContain('<recall>\nAM0001\nAM0003\n</recall>');
+      expect(res.formattedBlock).toContain('<本轮用户输入>\n还记得码头上的誓言吗\n</本轮用户输入>');
       expect(settings.withWrite).not.toHaveBeenCalled();
     });
 
@@ -219,7 +235,7 @@ describe('recall-plot-bridge & RecallDomainService', () => {
       });
       expect(hitOutcome.kind).toBe('done');
       if (hitOutcome.kind === 'done') {
-        expect(hitOutcome.rawResponse).toBe('<Recall>AM0003</Recall>');
+        expect(hitOutcome.rawResponse).toBe('<Recall>\nAM0003\n</Recall>');
         expect(hitOutcome.result.codes).toEqual(['AM0003']);
       }
 
@@ -243,10 +259,11 @@ describe('recall-plot-bridge & RecallDomainService', () => {
       expect(abortOutcome).toEqual({ kind: 'aborted' });
     });
 
-    it('returns error when model engine runs without injected aiGateway', async () => {
+    it('returns error when model engine runs with default_preset without injected aiGateway', async () => {
       const settings = makeSettingsDomain({
         enabled: true,
         engine: 'model',
+        provider: 'default_preset',
       });
       const service = new RecallDomainService({ settings });
 

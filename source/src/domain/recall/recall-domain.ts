@@ -2,7 +2,7 @@
  * domain/recall/recall-domain.ts — Chronicle Recall Domain Service implementing
  * `IRecallDomain` with explicit dependency injection.
  *
- * Zero global mutable state, zero legacy imports.
+ * Zero global mutable state, zero `any`, zero legacy imports.
  */
 
 import { NOOP_LOGGER, SYSTEM_CLOCK, type Clock, type Logger } from '../../core/contracts';
@@ -11,17 +11,21 @@ import type { IAiGateway, ISettingsDomain, ITableDomain } from '../contracts';
 import type {
   ChronicleRecallSettings,
   IRecallDomain,
+  IWorldbookDomain,
   PlotTaskLike,
   RecallEngineType,
   RecallPlotTaskOutcome,
   RecallRunResult,
+  WorldbookReadConfig,
 } from '../m4-contracts';
+import type { DecisionApiClient } from './decision-api-client';
 import {
   readChronicleRowsFromCatalog,
-  runLocalChronicleRecall,
+  runLocalChronicleRecallAsync,
 } from './local-recall-engine';
 import { runModelChronicleRecall } from './model-recall-engine';
 import {
+  buildDecisionRecallFinalMessage,
   buildRecallPlotTaskResponse,
   buildRecallTagBlock,
   canPlotTaskUseRecall,
@@ -31,7 +35,9 @@ import {
   isRecallReplacingPlotTasks,
   isStandaloneRecallActive,
   normalizeRecallSettings,
+  resolveRecallDecisionEndpoint,
   shouldPauseVectorAutoRecall,
+  type ExtendedChronicleRecallSettings,
 } from './recall-settings';
 
 export const RECALL_SETTINGS_SECTION_KEY = 'decisionRecallSettings';
@@ -39,7 +45,11 @@ export const RECALL_SETTINGS_SECTION_KEY = 'decisionRecallSettings';
 export interface RecallDomainDeps {
   readonly settings?: ISettingsDomain;
   readonly tableDomain?: ITableDomain;
+  readonly worldbookDomain?: IWorldbookDomain;
   readonly aiGateway?: IAiGateway;
+  readonly decisionClient?: DecisionApiClient;
+  readonly fetchFn?: typeof fetch;
+  readonly candidatePoolProvider?: (userInput: string) => Promise<ReadonlySet<string> | undefined> | ReadonlySet<string> | undefined;
   readonly clock?: Clock;
   readonly logger?: Logger;
 }
@@ -69,7 +79,11 @@ function sliceRecentMessages(
 export class RecallDomainService implements IRecallDomain {
   private readonly settingsDomain: ISettingsDomain | undefined;
   private readonly tableDomain: ITableDomain | undefined;
+  private readonly worldbookDomain: IWorldbookDomain | undefined;
   private readonly aiGateway: IAiGateway | undefined;
+  private readonly decisionClient: DecisionApiClient | undefined;
+  private readonly fetchFn: typeof fetch | undefined;
+  private readonly candidatePoolProvider: RecallDomainDeps['candidatePoolProvider'];
   private readonly clock: Clock;
   private readonly logger: Logger;
   private disposed = false;
@@ -77,7 +91,11 @@ export class RecallDomainService implements IRecallDomain {
   constructor(deps: RecallDomainDeps = {}) {
     this.settingsDomain = deps.settings;
     this.tableDomain = deps.tableDomain;
+    this.worldbookDomain = deps.worldbookDomain;
     this.aiGateway = deps.aiGateway;
+    this.decisionClient = deps.decisionClient;
+    this.fetchFn = deps.fetchFn;
+    this.candidatePoolProvider = deps.candidatePoolProvider;
     this.clock = deps.clock ?? SYSTEM_CLOCK;
     this.logger = deps.logger ?? NOOP_LOGGER;
   }
@@ -117,22 +135,22 @@ export class RecallDomainService implements IRecallDomain {
   }): Promise<RecallRunResult> {
     const startedAt = this.clock.now();
     const baseSettings = this.getSettings();
-    const settings = options.settingsOverride
+    const settings: ExtendedChronicleRecallSettings = options.settingsOverride
       ? normalizeRecallSettings({ ...baseSettings, ...options.settingsOverride })
-      : baseSettings;
+      : normalizeRecallSettings(baseSettings);
 
     const engine: RecallEngineType = settings.engine;
 
     if (options.signal?.aborted) {
-      return this.buildResult('aborted', engine, [], startedAt);
+      return this.buildResult('aborted', engine, [], startedAt, settings, options.userInput);
     }
 
     if (this.disposed) {
-      return this.buildResult('disabled', engine, [], startedAt);
+      return this.buildResult('disabled', engine, [], startedAt, settings, options.userInput);
     }
 
     if (!settings.enabled && !options.dryRun) {
-      return this.buildResult('disabled', engine, [], startedAt);
+      return this.buildResult('disabled', engine, [], startedAt, settings, options.userInput);
     }
 
     const catalog =
@@ -144,7 +162,7 @@ export class RecallDomainService implements IRecallDomain {
 
     try {
       if (engine === 'local') {
-        const localResult = runLocalChronicleRecall({
+        const localResult = await runLocalChronicleRecallAsync({
           userInput: options.userInput,
           recentMessages,
           catalog,
@@ -154,56 +172,87 @@ export class RecallDomainService implements IRecallDomain {
         });
 
         if (localResult.error && localResult.hits.length === 0) {
-          return this.buildResult('error', engine, [], startedAt, localResult.error);
+          return this.buildResult('error', engine, [], startedAt, settings, options.userInput, localResult.error);
         }
         if (localResult.hits.length === 0) {
-          return this.buildResult('empty', engine, [], startedAt);
+          return this.buildResult('empty', engine, [], startedAt, settings, options.userInput);
         }
-        return this.buildResult('ok', engine, localResult.hits, startedAt, localResult.error);
+        return this.buildResult('ok', engine, localResult.hits, startedAt, settings, options.userInput, localResult.error);
       }
 
       // Decision-model recall engine
       const parsedRows = readChronicleRowsFromCatalog(catalog);
       if (parsedRows.error && parsedRows.rows.length === 0) {
-        return this.buildResult('error', engine, [], startedAt, parsedRows.error);
+        return this.buildResult('error', engine, [], startedAt, settings, options.userInput, parsedRows.error);
       }
       if (parsedRows.rows.length === 0) {
-        return this.buildResult('empty', engine, [], startedAt);
+        return this.buildResult('empty', engine, [], startedAt, settings, options.userInput);
       }
-      if (!this.aiGateway) {
+
+      const resolvedEndpoint = resolveRecallDecisionEndpoint(settings);
+      if (resolvedEndpoint === null && !this.aiGateway) {
         return this.buildResult(
           'error',
           engine,
           [],
           startedAt,
+          settings,
+          options.userInput,
           'AI 网关不可用，无法执行模型召回。',
         );
       }
+
+      let worldbookText: string | undefined;
+      if (this.worldbookDomain && settings.decisionRecallWorldbookConfig) {
+        const wbCfg = settings.decisionRecallWorldbookConfig;
+        const readConfig: WorldbookReadConfig = {
+          sourceMode: wbCfg.source ?? 'character',
+          manualBookNames: wbCfg.manualSelection ? [...wbCfg.manualSelection] : [],
+          includeConstantEntries: true,
+          includeKeywordEntries: true,
+          excludeDatabaseGenerated: true,
+          excludeOutlineAndSummaryIndex: true,
+          ...(wbCfg.enabledEntries ? { enabledEntriesByBook: wbCfg.enabledEntries } : {}),
+        };
+        const matchText = [options.userInput, ...recentMessages].join('\n');
+        const collected = await this.worldbookDomain.collectWorldbookContext(readConfig, matchText);
+        if (collected.formattedText.trim()) {
+          worldbookText = collected.formattedText;
+        }
+      }
+
+      const candidateRowKeys = this.candidatePoolProvider
+        ? await this.candidatePoolProvider(options.userInput)
+        : undefined;
 
       const modelResult = await runModelChronicleRecall({
         userInput: options.userInput,
         recentMessages,
         rows: parsedRows.rows,
         settings,
-        aiGateway: this.aiGateway,
+        ...(worldbookText !== undefined ? { worldbookText } : {}),
+        ...(candidateRowKeys !== undefined ? { candidateRowKeys } : {}),
+        ...(this.aiGateway ? { aiGateway: this.aiGateway } : {}),
+        ...(this.decisionClient ? { decisionClient: this.decisionClient } : {}),
+        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
         signal: options.signal,
       });
 
       if (modelResult.error && modelResult.hits.length === 0) {
-        return this.buildResult('error', engine, [], startedAt, modelResult.error);
+        return this.buildResult('error', engine, [], startedAt, settings, options.userInput, modelResult.error);
       }
       if (modelResult.hits.length === 0) {
-        return this.buildResult('empty', engine, [], startedAt);
+        return this.buildResult('empty', engine, [], startedAt, settings, options.userInput);
       }
-      return this.buildResult('ok', engine, modelResult.hits, startedAt, modelResult.error);
+      return this.buildResult('ok', engine, modelResult.hits, startedAt, settings, options.userInput, modelResult.error);
     } catch (error) {
       if (isAbortError(error, options.signal)) {
         this.logger.debug('[RecallDomain] Recall aborted');
-        return this.buildResult('aborted', engine, [], startedAt);
+        return this.buildResult('aborted', engine, [], startedAt, settings, options.userInput);
       }
       const message = error instanceof Error ? error.message : String(error);
       this.logger.warn('[RecallDomain] Recall failed:', message);
-      return this.buildResult('error', engine, [], startedAt, message);
+      return this.buildResult('error', engine, [], startedAt, settings, options.userInput, message);
     }
   }
 
@@ -246,10 +295,15 @@ export class RecallDomainService implements IRecallDomain {
     engine: RecallEngineType,
     selected: RecallRunResult['selected'],
     startedAt: number,
+    settings: ExtendedChronicleRecallSettings,
+    userInput: string,
     error?: string,
   ): RecallRunResult {
     const codes = selected.map(hit => hit.row.indexCode);
-    const formattedBlock = buildRecallTagBlock(codes);
+    const formattedBlock =
+      settings.mode === 'standalone' && status === 'ok'
+        ? buildDecisionRecallFinalMessage(settings.customDirective, userInput, codes)
+        : buildRecallTagBlock(codes);
     const durationMs = Math.max(0, this.clock.now() - startedAt);
     return {
       status,
