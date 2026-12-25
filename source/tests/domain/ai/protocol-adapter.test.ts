@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ApiPresetConfig } from '@domain/contracts';
 import {
   ProviderResponseError,
+  assertSafeHttpEndpoint,
   buildDirectModelListRequest,
   buildOpencodeSessionHeader,
   buildProtocolRequest,
@@ -535,6 +536,60 @@ describe('protocol-adapter', () => {
         finishReason: 'stop',
         usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
       });
+    });
+  });
+
+  describe('assertSafeHttpEndpoint (W6-B LAN relaxation)', () => {
+    it('allows http/https LAN, loopback, .local/.lan, IPv6 ULA/link-local, public http, and relative paths', () => {
+      const allowed = [
+        'https://api.example.com/v1',
+        'http://192.168.1.10:3000/v1',
+        'http://10.0.0.5:8080/v1',
+        'http://172.16.0.2:11434/v1',
+        'https://192.168.1.5/v1',
+        'https://10.0.0.1/v1',
+        'http://my-relay.example.com/v1',
+        'http://localhost:8080/v1',
+        'http://127.0.0.1:11434/v1',
+        'http://[::1]:8080/v1',
+        'http://[fd00::1]:8080/v1',
+        'http://[fc00::1]:8080/v1',
+        'http://[fe80::1]:8080/v1',
+        'http://printer.local:3000/v1',
+        'http://relay.lan/v1',
+        'http://[::ffff:192.168.1.10]:3000/v1',
+        // Existing domain-layer behavior: embedded credentials are allowed
+        // here (redacted in logs); the ui-bridge facade stays strict.
+        'https://user:pass@api.example.com/v1',
+        '/api/backends/chat-completions/generate',
+        './relative/path',
+      ];
+      for (const url of allowed) {
+        expect(() => assertSafeHttpEndpoint(url), url).not.toThrow();
+      }
+    });
+
+    it('blocks dangerous schemes, metadata endpoints, and reserved ranges', () => {
+      const blocked = [
+        'javascript:alert(1)',
+        'file:///etc/passwd',
+        'data:text/plain;base64,SGVsbG8=',
+        'vbscript:msgbox(1)',
+        'ftp://example.com/v1',
+        'http://169.254.169.254/latest/meta-data/',
+        'https://169.254.169.254/v1',
+        'http://metadata.google.internal/computeMetadata/v1/',
+        'https://metadata.google.internal./v1',
+        'http://[::ffff:169.254.169.254]/v1',
+        'http://0.0.0.0/v1',
+        'http://224.0.0.1/v1',
+        'http://[::]/v1',
+        '//evil.example.com/v1',
+        '',
+      ];
+      for (const url of blocked) {
+        expect(() => assertSafeHttpEndpoint(url), url).toThrow();
+      }
     });
   });
 

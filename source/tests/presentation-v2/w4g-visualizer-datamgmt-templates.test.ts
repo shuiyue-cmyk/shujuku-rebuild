@@ -16,7 +16,10 @@ import {
   type TableCheckpointFileV1_ACU,
 } from '../../src/presentation-v2/composables/useDataManagement';
 import { useTableTemplatePresets } from '../../src/presentation-v2/composables/useTableTemplatePresets';
-import { runFollowGlobalTemplateFlow_ACU } from '../../src/presentation-v2/composables/templateFollowGlobalFlow';
+import {
+  parseTemplateCatalogJson,
+  runFollowGlobalTemplateFlow_ACU,
+} from '../../src/presentation-v2/composables/templateFollowGlobalFlow';
 import { ensureTemplateRecoveryReady_ACU } from '../../src/presentation-v2/composables/useTemplateRecoveryGuard';
 import { useVisualizerSave } from '../../src/presentation-v2/composables/visualizer/useVisualizerSave';
 import { useVisualizerData } from '../../src/presentation-v2/composables/visualizer/useVisualizerData';
@@ -347,6 +350,90 @@ describe('W4-G visualizer / datamgmt / templates', () => {
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(readOverride(runtime)[CHAT_ID]).toBeUndefined();
     expect(runtime.services.table.getCatalog()?.['sheet_a']).toBeDefined();
+  });
+
+  it('parseTemplateCatalogJson unwraps double-encoded JSON and fills legacy mate defaults', () => {
+    const sheet = createSheet({ content: [['row_id', 'Name']] });
+    const catalogWithoutMate: Record<string, unknown> = { sheet_a: JSON.parse(JSON.stringify(sheet)) as unknown };
+
+    const single = parseTemplateCatalogJson(JSON.stringify(catalogWithoutMate));
+    expect(single?.['sheet_a']).toBeDefined();
+    expect(single?.mate.globalInjectionConfig).toEqual({
+      readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+      wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+    });
+
+    const doubleEncoded = JSON.stringify(JSON.stringify(catalogWithoutMate));
+    const parsed = parseTemplateCatalogJson(doubleEncoded);
+    expect(parsed?.['sheet_a']).toBeDefined();
+    expect(parsed?.mate.type).toBe('chatSheets');
+    expect(parsed?.mate.globalInjectionConfig).toEqual({
+      readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+      wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+    });
+
+    // Explicit mate placements are honored verbatim; only missing fields fill.
+    const explicit = parseTemplateCatalogJson(JSON.stringify({
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_char', depth: 5, order: 123 },
+        },
+      },
+      sheet_a: JSON.parse(JSON.stringify(sheet)) as unknown,
+    }));
+    expect(explicit?.mate.globalInjectionConfig.readableEntryPlacement).toEqual({
+      position: 'before_char',
+      depth: 5,
+      order: 123,
+    });
+    expect(explicit?.mate.globalInjectionConfig.wrapperPlacement).toEqual({
+      position: 'before_character_definition',
+      depth: 2,
+      order: 99980,
+    });
+
+    expect(parseTemplateCatalogJson('')).toBeNull();
+    expect(parseTemplateCatalogJson(JSON.stringify(JSON.stringify({ hello: 'world' })))).toBeNull();
+    expect(parseTemplateCatalogJson('not json')).toBeNull();
+  });
+
+  it('follow-global applies a double-encoded global template without mate', async () => {
+    harness = await setupRuntime();
+    const { runtime } = harness;
+    const dialog = useDialogStore();
+    const toast = useToastStore();
+    vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
+    await runtime.services.table.upsertSheet('sheet_a', createSheet());
+    const globalSheet = createSheet({
+      uid: 'sheet_g',
+      name: 'GlobalSheet',
+      content: [['row_id', 'Other']],
+      sourceData: {
+        note: '', initNode: '', deleteNode: '', updateNode: '', insertNode: '',
+        ddl: 'CREATE TABLE sheet_g (row_id INTEGER PRIMARY KEY, other TEXT)',
+      },
+    } as never);
+    const catalogWithoutMate = {
+      sheet_g: JSON.parse(JSON.stringify(globalSheet)) as unknown,
+    };
+    await runtime.services.settings.upsertTemplatePreset({
+      name: 'DoubleG',
+      templateJson: JSON.stringify(JSON.stringify(catalogWithoutMate)),
+      updatedAt: 1,
+    });
+    await runtime.services.settings.withWrite(draft => {
+      const profile = draft.profiles['']!;
+      profile.activeTemplatePresetName = 'DoubleG';
+      profile.sections['chatTemplateOverrides'] = { [CHAT_ID]: 'OldPreset' };
+    });
+    const followed = await runFollowGlobalTemplateFlow_ACU({ dialogStore: dialog, toast });
+    expect(followed).toBe(true);
+    expect(readOverride(runtime)[CHAT_ID]).toBeUndefined();
+    const catalog = runtime.services.table.getCatalog();
+    expect(catalog?.['sheet_g']).toBeDefined();
+    expect(catalog?.mate.globalInjectionConfig.readableEntryPlacement.order).toBe(99981);
   });
 
   it('global preset switch cancelled at confirmation is not surfaced as an error and rolls nothing', async () => {

@@ -19,8 +19,8 @@ import {
   getWorldbookSnapshotEntryForDisplay_ACU,
   isWorldbookEntryConstant,
   loadWorldbookEntriesByNames,
-  parseUiSkillMetaFromComment,
   readAgentSnapshotFromSettings,
+  resolveUiSkillMetaForEntry,
   resolveWorldbookEntryTakeoverState_ACU,
   toNumericWorldbookUid,
   type WorldbookEntryDisplayGroup_ACU,
@@ -149,7 +149,10 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
         const entries = Array.isArray(entriesByBook[bookName]) ? entriesByBook[bookName] : [];
         const items = entries.flatMap((entry): AgentWorldbookEntryItem[] => {
           const comment = String(entry.comment ?? '');
-          const skillMeta = parseUiSkillMetaFromComment(comment);
+          // Sidecar storage first (`agentWorldbookSkillMetas`), legacy
+          // embedded comment block as fallback — new writes never pollute
+          // the visible entry title.
+          const skillMeta = resolveUiSkillMetaForEntry(bookName, entry);
           const snapshotEntry = getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry);
           if (!isAgentWorldbookEntryVisible_ACU(entry, skillMeta, snapshotEntry)) {
             return [];
@@ -246,7 +249,9 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   }
 
   function updateEntrySkillMetaLocal(bookName: string, uid: number, comment: string): void {
-    const skillMeta = parseUiSkillMetaFromComment(comment);
+    // After a sidecar save/delete the refreshed comment is clean, so resolve
+    // through sidecar storage first (legacy embedded block as fallback).
+    const skillMeta = resolveUiSkillMetaForEntry(bookName, { uid, comment });
     groups.value = groups.value.map(group => {
       if (group.bookName !== bookName) return group;
       return {

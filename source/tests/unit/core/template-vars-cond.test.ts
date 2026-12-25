@@ -527,3 +527,163 @@ describe('evaluateCondExpression sql: trailing comparisons against a real Sqlite
     expect(updated.lastInsertRowid).toBeUndefined();
   });
 });
+
+// ─── W6-A #55: token-aware NameMapper.translateSql ───────────────────────────
+
+describe('NameMapper.translateSql — token-aware safety (W6-A #55)', () => {
+  function buildEnemySheet(): TableSheet {
+    const sheet = createEmptySheet({
+      uid: 'sheet_enemies',
+      name: '敌人表',
+      headers: ['row_id', '姓名', '等级'],
+      orderNo: 2,
+      ddl: `CREATE TABLE direnbiao ( -- 敌人表
+        row_id INTEGER PRIMARY KEY, -- 行号
+        enemy_name TEXT, -- 姓名
+        deng_ji INTEGER -- 等级
+      );`,
+    });
+    return sheet as TableSheet;
+  }
+
+  function buildTwoTableCatalog(): TableCatalog {
+    const catalog = buildTestCatalog();
+    catalog['sheet_enemies'] = buildEnemySheet();
+    return catalog;
+  }
+
+  it('protects AS aliases (bare and quoted) from column translation', () => {
+    const mapper = NameMapper.fromCatalog(buildTestCatalog());
+    expect(mapper.translateSql('SELECT 姓名 AS 生命值 FROM 角色表')).toBe(
+      'SELECT xing_ming AS 生命值 FROM juesebiao',
+    );
+    expect(mapper.translateSql('SELECT 姓名 AS "生命值" FROM 角色表')).toBe(
+      'SELECT xing_ming AS "生命值" FROM juesebiao',
+    );
+  });
+
+  it('protects implicit SELECT output aliases', () => {
+    const mapper = NameMapper.fromCatalog(buildTestCatalog());
+    expect(mapper.translateSql('SELECT 姓名 生命值 FROM 角色表')).toBe(
+      'SELECT xing_ming 生命值 FROM juesebiao',
+    );
+    expect(mapper.translateSql('SELECT COUNT(*) 姓名 FROM 角色表')).toBe(
+      'SELECT COUNT(*) 姓名 FROM juesebiao',
+    );
+    // Operands after operators are not aliases and still translate.
+    expect(mapper.translateSql('SELECT 生命值 + 生命值 FROM 角色表')).toBe(
+      'SELECT sheng_ming_zhi + sheng_ming_zhi FROM juesebiao',
+    );
+  });
+
+  it('translates qualified references through their qualifier and fails closed on unknown qualified columns', () => {
+    const mapper = NameMapper.fromCatalog(buildTestCatalog());
+    expect(mapper.translateSql('SELECT 角色表.姓名 FROM 角色表')).toBe('SELECT juesebiao.xing_ming FROM juesebiao');
+    expect(mapper.translateSql('SELECT juesebiao.生命值 FROM 角色表')).toBe('SELECT juesebiao.sheng_ming_zhi FROM juesebiao');
+    expect(mapper.translateSql('SELECT 角色表.不存在列 FROM 角色表')).toBe('SELECT juesebiao.不存在列 FROM juesebiao');
+    expect(mapper.translateSql('SELECT r.姓名 FROM 角色表 r')).toBe('SELECT r.xing_ming FROM juesebiao r');
+  });
+
+  it('does not corrupt identifiers that merely contain a display name as a substring', () => {
+    const mapper = NameMapper.fromCatalog(buildTestCatalog());
+    expect(mapper.translateSql('SELECT 姓名表 FROM 角色表')).toBe('SELECT 姓名表 FROM juesebiao');
+    expect(mapper.translateSql('SELECT my姓名 FROM 角色表')).toBe('SELECT my姓名 FROM juesebiao');
+  });
+
+  it('fails closed on unqualified columns owned by multiple referenced tables, but disambiguates by FROM/qualifier', () => {
+    const mapper = NameMapper.fromCatalog(buildTwoTableCatalog());
+    // 姓名 exists in both tables with different physicals: no silent pick.
+    expect(mapper.translateSql('SELECT 姓名 FROM 角色表 JOIN 敌人表')).toBe(
+      'SELECT 姓名 FROM juesebiao JOIN direnbiao',
+    );
+    // Single referenced table disambiguates contextually.
+    expect(mapper.translateSql('SELECT 姓名 FROM 角色表')).toBe('SELECT xing_ming FROM juesebiao');
+    expect(mapper.translateSql('SELECT 姓名 FROM 敌人表')).toBe('SELECT enemy_name FROM direnbiao');
+    // Qualifier disambiguates explicitly.
+    expect(mapper.translateSql('SELECT 敌人表.姓名 FROM 角色表 JOIN 敌人表')).toBe(
+      'SELECT direnbiao.enemy_name FROM juesebiao JOIN direnbiao',
+    );
+    // Fragment without FROM and without a unique owner also fails closed.
+    expect(mapper.translateSql('SELECT 姓名')).toBe('SELECT 姓名');
+    // tableHints resolve ORM-style fragments against their own table.
+    expect(mapper.translateSql('姓名 > 0', { tableHints: ['direnbiao'] })).toBe('enemy_name > 0');
+  });
+
+  it('translates quoted identifiers while preserving their quote style', () => {
+    const mapper = NameMapper.fromCatalog(buildTestCatalog());
+    expect(mapper.translateSql('SELECT "姓名", [生命值] FROM "角色表"')).toBe(
+      'SELECT "xing_ming", [sheng_ming_zhi] FROM "juesebiao"',
+    );
+  });
+
+  it('keeps SQL keywords and function names intact while translating their arguments', () => {
+    const mapper = NameMapper.fromCatalog(buildTestCatalog());
+    expect(mapper.translateSql('SELECT SUM(生命值) FROM 角色表 ORDER BY 生命值 DESC')).toBe(
+      'SELECT SUM(sheng_ming_zhi) FROM juesebiao ORDER BY sheng_ming_zhi DESC',
+    );
+    expect(mapper.translateSql('SELECT COUNT(*) FROM 角色表 WHERE 姓名 = \'x\'')).toBe(
+      "SELECT COUNT(*) FROM juesebiao WHERE xing_ming = 'x'",
+    );
+  });
+
+  it('supports declared tableAliases and columnAliases from sourceData', () => {
+    const catalog = buildTestCatalog();
+    const sheet = catalog['sheet_characters'] as TableSheet;
+    sheet.sourceData.tableAliases = ['旧角色表'];
+    sheet.sourceData.columnAliases = { xing_ming: ['旧名字'] };
+    const mapper = NameMapper.fromCatalog(catalog);
+    expect(mapper.resolveTableName('旧角色表')).toBe('juesebiao');
+    expect(mapper.resolveColumnName('juesebiao', '旧名字')).toBe('xing_ming');
+    expect(mapper.translateSql('SELECT 旧名字 FROM 旧角色表')).toBe('SELECT xing_ming FROM juesebiao');
+  });
+
+  it('resolves pinyin slugs to authored physical columns (fromCatalog and fromDDLs)', () => {
+    const sheet = createEmptySheet({
+      uid: 'sheet_slug',
+      name: '角色表',
+      headers: ['row_id', '姓名'],
+      orderNo: 1,
+      ddl: `CREATE TABLE juesebiao ( -- 角色表
+        row_id INTEGER PRIMARY KEY, -- 行号
+        name TEXT -- 姓名
+      );`,
+    });
+    const catalog: TableCatalog = {
+      mate: buildTestCatalog().mate,
+      sheet_slug: sheet as TableSheet,
+    };
+    const fromCatalog = NameMapper.fromCatalog(catalog);
+    expect(fromCatalog.translateSql('SELECT xing_ming FROM 角色表')).toBe('SELECT name FROM juesebiao');
+
+    const fromDDLs = NameMapper.fromDDLs(new Map([['juesebiao', (sheet as TableSheet).sourceData.ddl!]]));
+    expect(fromDDLs.translateSql('SELECT xing_ming FROM 角色表')).toBe('SELECT name FROM juesebiao');
+  });
+
+  it('fails closed when a declared table alias is claimed by two tables', () => {
+    const catalog = buildTwoTableCatalog();
+    (catalog['sheet_characters'] as TableSheet).sourceData.tableAliases = ['共享表'];
+    (catalog['sheet_enemies'] as TableSheet).sourceData.tableAliases = ['共享表'];
+    const mapper = NameMapper.fromCatalog(catalog);
+    expect(mapper.resolveTableName('共享表')).toBe('共享表');
+    expect(mapper.translateSql('SELECT * FROM 共享表')).toBe('SELECT * FROM 共享表');
+  });
+
+  it('matches multi-word display names as phrases', () => {
+    const sheet = createEmptySheet({
+      uid: 'sheet_phrase',
+      name: '角色表',
+      headers: ['row_id', '生命 当前值'],
+      orderNo: 1,
+      ddl: `CREATE TABLE juesebiao ( -- 角色表
+        row_id INTEGER PRIMARY KEY, -- 行号
+        sheng_ming_zhi INTEGER -- 生命 当前值
+      );`,
+    });
+    const catalog: TableCatalog = {
+      mate: buildTestCatalog().mate,
+      sheet_phrase: sheet as TableSheet,
+    };
+    const mapper = NameMapper.fromCatalog(catalog);
+    expect(mapper.translateSql('SELECT 生命 当前值 FROM 角色表')).toBe('SELECT sheng_ming_zhi FROM juesebiao');
+  });
+});

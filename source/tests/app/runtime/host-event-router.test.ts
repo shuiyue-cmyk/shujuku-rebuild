@@ -2318,3 +2318,329 @@ describe('HostEventRouter W5-A fixes', () => {
     expect(textarea).toBe('我要推门进去');
   });
 });
+
+// ─── Wave 6-G regression tests (#47 vector dirty flush, #56 scoped
+// MESSAGE_EDITED abort, #73 mobile `key || code`, sidecar skill meta) ────────
+
+function buildChatWithLatestAiAt(latestAiIndex: number): ChatMessageRecord[] {
+  const chat: ChatMessageRecord[] = [{ name: 'User', is_user: true, mes: '开始' }];
+  for (let i = 1; i <= latestAiIndex; i += 1) {
+    chat.push({ name: 'AI', is_user: false, mes: `第 ${i} 楼 AI 回复正文，长度足够触发自动填表。` });
+  }
+  return chat;
+}
+
+async function startInFlightFillHarness(latestAiIndex: number) {
+  let releaseFill!: () => void;
+  const fillGate = new Promise<void>(resolve => {
+    releaseFill = resolve;
+  });
+  const h = createHarness({
+    chat: buildChatWithLatestAiAt(latestAiIndex),
+    endedDebounceMs: 0,
+    settingsMutator: autoFillSettingsMutator,
+  });
+  vi.mocked(h.optimization.getTokenSavingsSettings).mockReturnValue({
+    enabled: false,
+    autoChronicle: false,
+    concurrency: 1,
+    compressionPreset: '',
+    auditPreset: '',
+  } as never);
+  vi.mocked(h.table.runFillBatch).mockImplementationOnce(async () => {
+    await fillGate;
+    return { ok: true, epoch: 1, groupsProcessed: 1, results: [] };
+  });
+  h.router.start();
+  h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+  const ended = h.router.handleGenerationEnded();
+  await flushMicrotasks(30);
+  expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+  const getFillSignal = (): AbortSignal | undefined => {
+    const call = vi.mocked(h.table.runFillBatch).mock.calls[0] as unknown as
+      | [{ readonly signal?: AbortSignal }]
+      | undefined;
+    return call?.[0]?.signal;
+  };
+  expect(getFillSignal()).toBeInstanceOf(AbortSignal);
+  return { h, ended, releaseFill: () => releaseFill(), getFillSignal };
+}
+
+describe('HostEventRouter W6-G fixes', () => {
+  it('#47: deleted/swiped floors flush the vector chronicle index after reload; edited floors do not', async () => {
+    const h = createHarness({ vectorEnabled: true });
+    h.router.start();
+
+    await h.router.handleChatMutated('deleted');
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+    expect(h.vector.syncChronicleIndex).toHaveBeenCalledTimes(1);
+    expect(h.vector.syncChronicleIndex).toHaveBeenCalledWith({
+      chatId: 'chat_001',
+      isolationKey: h.settings.getActiveIsolationCode(),
+      catalog: expect.anything(),
+    });
+
+    await h.router.handleChatMutated('swiped');
+    expect(h.vector.syncChronicleIndex).toHaveBeenCalledTimes(2);
+
+    // 'edited' never triggers the deleted/swiped dirty flush.
+    await h.router.handleChatMutated('edited');
+    expect(h.vector.syncChronicleIndex).toHaveBeenCalledTimes(2);
+  });
+
+  it('#47: flush is skipped when vector mode is disabled or flight mode is active, and sync failures are caught', async () => {
+    const disabled = createHarness({
+      vectorEnabled: false,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, summaryVectorIndexModeGlobal: false },
+      }),
+    });
+    disabled.router.start();
+    await disabled.router.handleChatMutated('deleted');
+    expect(disabled.table.loadChatSession).toHaveBeenCalledTimes(1);
+    expect(disabled.vector.syncChronicleIndex).not.toHaveBeenCalled();
+
+    const flight = createHarness({ vectorEnabled: true });
+    (flight.table as unknown as Record<string, unknown>)['getFlightModeState'] = () => ({ enabled: true });
+    flight.router.start();
+    await flight.router.handleChatMutated('deleted');
+    expect(flight.vector.syncChronicleIndex).not.toHaveBeenCalled();
+
+    const failing = createHarness({ vectorEnabled: true });
+    vi.mocked(failing.vector.syncChronicleIndex).mockRejectedValueOnce(new Error('embedding down'));
+    failing.router.start();
+    await expect(failing.router.handleChatMutated('deleted')).resolves.toBeUndefined();
+    await flushMicrotasks(10);
+    expect(failing.vector.syncChronicleIndex).toHaveBeenCalledTimes(1);
+  });
+
+  it('#56: editing an unrelated older floor does not abort the in-flight fill, and the reload is deferred until it settles', async () => {
+    const { h, ended, releaseFill, getFillSignal } = await startInFlightFillHarness(20);
+    const epochBefore = h.epochGuard.current();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.MESSAGE_EDITED, 2);
+    h.timer.advanceBy(150);
+    await flushMicrotasks(20);
+
+    // Old-floor edit: no abort signal, no epoch advance, no reload yet.
+    expect(getFillSignal()?.aborted).toBe(false);
+    expect(h.epochGuard.current()).toBe(epochBefore);
+    expect(h.table.loadChatSession).not.toHaveBeenCalled();
+
+    // The in-flight fill completes normally (post-fill worldbook sync intact).
+    releaseFill();
+    await ended;
+    await flushMicrotasks(20);
+    expect(h.worldbook.syncCatalogToWorldbook).toHaveBeenCalled();
+
+    // The deferred edited reload now runs after the debounce window.
+    h.timer.advanceBy(150);
+    await flushMicrotasks(20);
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+    expect(h.epochGuard.current()).toBe(epochBefore + 1);
+  });
+
+  it('#56: editing the target/latest AI floor aborts the in-flight fill', async () => {
+    const { h, ended, releaseFill, getFillSignal } = await startInFlightFillHarness(20);
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.MESSAGE_EDITED, 20);
+    h.timer.advanceBy(150);
+    await flushMicrotasks(20);
+
+    expect(getFillSignal()?.aborted).toBe(true);
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+
+    // Epoch advanced by the mutation: post-fill syncs are dropped as stale.
+    // (The one sync so far came from the mutation reload's own worldbook
+    // refresh; completing the aborted fill must not add a post-fill sync.)
+    const syncCallsAfterAbort = vi.mocked(h.worldbook.syncCatalogToWorldbook).mock.calls.length;
+    releaseFill();
+    await ended;
+    expect(vi.mocked(h.worldbook.syncCatalogToWorldbook).mock.calls.length).toBe(syncCallsAfterAbort);
+  });
+
+  it('#56: MESSAGE_EDITED without an index fails closed and aborts the in-flight fill', async () => {
+    const { h, ended, releaseFill, getFillSignal } = await startInFlightFillHarness(20);
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.MESSAGE_EDITED);
+    h.timer.advanceBy(150);
+    await flushMicrotasks(20);
+
+    expect(getFillSignal()?.aborted).toBe(true);
+
+    releaseFill();
+    await ended;
+  });
+
+  it('#73: send intent is captured from `code` when `key` is empty (mobile keyboards)', async () => {
+    const keydownHandlers: Array<(event: Event) => void> = [];
+    const fakeDoc = {
+      addEventListener: (type: string, fn: (event: Event) => void): void => {
+        if (type === 'keydown') keydownHandlers.push(fn);
+      },
+      removeEventListener: (): void => undefined,
+    };
+    const h = createHarness({ getWindow: () => ({ document: fakeDoc }) });
+    h.router.start();
+
+    expect(keydownHandlers).toHaveLength(1);
+    const handler = keydownHandlers[0];
+    const dispatch = (init: Record<string, unknown>): void => {
+      handler?.({ target: { id: 'send_textarea' }, ...init } as unknown as Event);
+    };
+
+    // Empty `key` + `code: 'Enter'` (mobile WebView) still marks send intent.
+    dispatch({ key: '', code: 'Enter', shiftKey: false, isComposing: false, keyCode: 13 });
+    expect(h.router.getGenerationState().lastUserSendAt).toBe(1_000_000);
+
+    // A non-Enter code does not refresh the intent timestamp.
+    h.advanceClock(10);
+    dispatch({ key: '', code: 'KeyA', shiftKey: false, isComposing: false, keyCode: 65 });
+    expect(h.router.getGenerationState().lastUserSendAt).toBe(1_000_000);
+
+    // Legacy `key: 'Enter'` path keeps working.
+    dispatch({ key: 'Enter', code: '', shiftKey: false, isComposing: false, keyCode: 13 });
+    expect(h.router.getGenerationState().lastUserSendAt).toBe(1_000_010);
+
+    // Numpad Enter via `code` works too.
+    h.advanceClock(10);
+    dispatch({ key: '', code: 'NumpadEnter', shiftKey: false, isComposing: false, keyCode: 13 });
+    expect(h.router.getGenerationState().lastUserSendAt).toBe(1_000_020);
+  });
+
+  it('sidecar skill meta: getStoredSkillMeta entries are recognized as Agent-controlled in the blockedKeys scan', async () => {
+    const skillComment = `<!-- ACU_SKILL_META_START\n${JSON.stringify({
+      version: 1,
+      skillName: 'skill-a',
+      summary: 'A',
+      triggers: ['a'],
+      updatedAt: 1,
+      updatedBy: 'manual',
+    })}\nACU_SKILL_META_END -->`;
+    const makeEntry = (uid: number, comment: string) => ({
+      uid,
+      comment,
+      content: `content-${uid}`,
+      keys: [],
+      secondaryKeys: [],
+      constant: false,
+      enabled: true,
+      selective: false,
+      order: 1,
+      position: 0,
+    });
+    const completionCompat = {
+      setTurnPromptInjection: vi.fn(),
+      setTurnBlockedWorldbookKeys: vi.fn(),
+      clearTurnInjections: vi.fn(),
+    };
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '打开山门' }],
+      endedDebounceMs: 0,
+      completionCompat,
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    // uid 1: legacy comment meta (selected). uid 2: clean comment, sidecar
+    // meta only. uid 3: clean comment, no meta anywhere.
+    vi.mocked(h.host.getWorldbookEntries).mockResolvedValue([
+      makeEntry(1, skillComment),
+      makeEntry(2, 'clean comment two'),
+      makeEntry(3, 'clean comment three'),
+    ] as never);
+    const getStoredSkillMeta = vi.fn((bookName: string, uid: number | string) =>
+      String(uid) === '2'
+        ? { version: 1, skillName: 'sidecar-skill', summary: 'S', triggers: ['side'], updatedAt: 1, updatedBy: 'manual' }
+        : null);
+    (h.worldbook as unknown as Record<string, unknown>)['getStoredSkillMeta'] = getStoredSkillMeta;
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockResolvedValueOnce({
+      ok: true,
+      greenlightGranted: true,
+      selectedEntries: [
+        { bookName: 'main_wb', entry: makeEntry(1, skillComment), displayLabel: 'A', matchedBy: 'agent_skill' },
+      ],
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(getStoredSkillMeta).toHaveBeenCalledWith('main_wb', 2);
+    expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenCalledWith(
+      new Set(['main_wb\u00002']),
+    );
+  });
+
+  it('sidecar skill meta: sections.agentWorldbookSkillMetas entries are recognized in the blockedKeys scan', async () => {
+    const skillComment = `<!-- ACU_SKILL_META_START\n${JSON.stringify({
+      version: 1,
+      skillName: 'skill-a',
+      summary: 'A',
+      triggers: ['a'],
+      updatedAt: 1,
+      updatedBy: 'manual',
+    })}\nACU_SKILL_META_END -->`;
+    const makeEntry = (uid: number, comment: string) => ({
+      uid,
+      comment,
+      content: `content-${uid}`,
+      keys: [],
+      secondaryKeys: [],
+      constant: false,
+      enabled: true,
+      selective: false,
+      order: 1,
+      position: 0,
+    });
+    const completionCompat = {
+      setTurnPromptInjection: vi.fn(),
+      setTurnBlockedWorldbookKeys: vi.fn(),
+      clearTurnInjections: vi.fn(),
+    };
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '打开山门' }],
+      endedDebounceMs: 0,
+      completionCompat,
+      settingsMutator: snap => ({
+        ...snap,
+        profile: {
+          ...snap.profile,
+          sections: {
+            ...snap.profile.sections,
+            agentWorldbookSkillMetas: {
+              main_wb: {
+                '2': {
+                  version: 1,
+                  skillName: 'sidecar-skill',
+                  summary: 'S',
+                  triggers: ['side'],
+                  updatedAt: 1,
+                  updatedBy: 'manual',
+                },
+              },
+            },
+          },
+        },
+      }),
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    vi.mocked(h.host.getWorldbookEntries).mockResolvedValue([
+      makeEntry(1, skillComment),
+      makeEntry(2, 'clean comment two'),
+      makeEntry(3, 'clean comment three'),
+    ] as never);
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockResolvedValueOnce({
+      ok: true,
+      greenlightGranted: true,
+      selectedEntries: [
+        { bookName: 'main_wb', entry: makeEntry(1, skillComment), displayLabel: 'A', matchedBy: 'agent_skill' },
+      ],
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenCalledWith(
+      new Set(['main_wb\u00002']),
+    );
+  });
+});

@@ -129,6 +129,34 @@ function readInjectedEngineKind(): string | null {
   }
 }
 
+/**
+ * Builds the readable batch-failure diagnostic (restored from baseline
+ * `第 N 条语句失败: ... → ...` reporting, keeping the English `Statement #N
+ * failed` prefix existing callers/tests match on). The raw SQLite message is
+ * always preserved verbatim (e.g. `UNIQUE constraint failed: t.row_id`,
+ * `datatype mismatch`); for UNIQUE conflicts an explicit Chinese explanation
+ * and remedy are appended.
+ */
+function formatBatchStatementFailure(statementIndex: number, stmt: string, errMsg: string): string {
+  const base = `Statement #${statementIndex} failed （第 ${statementIndex} 条语句失败）: ${stmt} -> ${errMsg}`;
+  const uniqueMatch = /UNIQUE constraint failed:\s*(.+)/i.exec(errMsg);
+  if (!uniqueMatch) return base;
+  const conflictedColumns = uniqueMatch[1]!.trim();
+  if (/(?:^|\.)row_id(?:\s|,|$)/i.test(conflictedColumns)) {
+    return (
+      `${base}；` +
+      `唯一约束冲突（${conflictedColumns}）：该 row_id（行号）已存在，INSERT 与已有行主键重复。` +
+      `建议：改用 UPDATE ... WHERE row_id = <该行号> 更新已有行，或改用 INSERT OR REPLACE INTO ... 并显式提供目标 row_id/唯一键；` +
+      `若确为新增行，请不要手写 row_id，改为不填写该列、由系统分配新 row_id。`
+    );
+  }
+  return (
+    `${base}；` +
+    `冲突来源：本批次前序语句或已有数据与本条语句命中同一 UNIQUE 键（${conflictedColumns}）。` +
+    `建议：检查是否重复插入同一业务键；若该行已存在请改用 UPDATE 更新已有行，或改用 INSERT OR REPLACE ... 覆盖既有行。`
+  );
+}
+
 export class SqliteEngine implements ISqliteEngine {
   private readonly options: SqliteEngineOptions;
   private readonly logger: Logger;
@@ -487,7 +515,7 @@ export class SqliteEngine implements ISqliteEngine {
           db.run(stmt);
           executed += 1;
         } catch (error) {
-          throw new Error(`Statement #${i + 1} failed: ${stmt} -> ${toErrorMessage(error)}`);
+          throw new Error(formatBatchStatementFailure(i + 1, stmt, toErrorMessage(error)));
         }
       }
 

@@ -14,6 +14,7 @@ import type {
 import type { IWorldbookDomain, WorldbookReadConfig } from '@domain/m4-contracts';
 import {
   buildFillGroupPlans,
+  buildFlightModeBigSummarySheet,
   buildTableFillMessages,
   extractTableEditBlocks,
   extractTableEditBlocksFromNativeToolCalls,
@@ -286,6 +287,90 @@ describe('wave2 pure helpers', () => {
     expect(getHiddenChronicleRowIdsAfterBigSummaryInsert(before, rewritten, state)).toEqual(['1', '2']);
     const unchanged = catalogWith([[1, '阶段1', '旧总结']], [[1, '事件1'], [2, '事件2']]);
     expect(getHiddenChronicleRowIdsAfterBigSummaryInsert(before, unchanged, state)).toBeNull();
+  });
+
+  it('builds the legacy 2-column flight_big_summary sheet (d681465c sheet-def)', () => {
+    const chronicle = makeSheet('sheet_chronicle', '纪要表', ['row_id', '事件'], [[1, '事件1']], 3);
+    const catalog: TableCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        },
+      },
+      sheet_chronicle: chronicle,
+    };
+    const sheet = buildFlightModeBigSummarySheet(chronicle, catalog);
+    expect(sheet.uid).toBe('sheet_acu_flight_big_summary');
+    expect(sheet.name).toBe('大总结');
+    expect(sheet.content).toEqual([['row_id', '总结']]);
+    expect(sheet.sourceData.ddl).toContain('CREATE TABLE flight_big_summary');
+    expect(sheet.sourceData.ddl).toContain('summary_text TEXT NOT NULL');
+    expect(sheet.sourceData.ddl).not.toContain('time_span');
+    expect(sheet.sourceData.insertNode).toContain('无需写纪要引用范围');
+    expect(sheet.orderNo).toBe(4);
+    expect(sheet.exportConfig.entryName).toBe('大总结');
+    expect(sheet.exportConfig.entryPlacement).toEqual({
+      position: 'at_depth_as_system',
+      depth: 1000,
+      order: 10010,
+    });
+  });
+
+  it('hides chronicle rows after a 2-column big-summary insert, preserving same-round rows', () => {
+    const catalogWith = (
+      summaryRows: (string | number | null)[][],
+      chronicleRows: (string | number | null)[][],
+    ): TableCatalog => ({
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        },
+      },
+      sheet_big: makeSheet('sheet_big', '大总结', ['row_id', '总结'], summaryRows),
+      sheet_chronicle: makeSheet('sheet_chronicle', '纪要表', ['row_id', '事件'], chronicleRows, 1),
+    });
+    const state: FlightModeState = {
+      enabled: true,
+      enabledAt: 1,
+      hiddenRowIds: [],
+      bigSummarySheetKey: 'sheet_big',
+    };
+    const before = catalogWith([], [[1, '事件1'], [2, '事件2']]);
+    // Row 3 was written in the same round as the summary: it must stay visible.
+    const after = catalogWith([[1, '第一阶段完整总结']], [[1, '事件1'], [2, '事件2'], [3, '同轮新事件']]);
+    expect(getHiddenChronicleRowIdsAfterBigSummaryInsert(before, after, state)).toEqual(['1', '2']);
+    const unchanged = catalogWith([], [[1, '事件1'], [2, '事件2']]);
+    expect(getHiddenChronicleRowIdsAfterBigSummaryInsert(before, unchanged, state)).toBeNull();
+  });
+
+  it('fills legacy global injection defaults when a parsed flight catalog has no mate', () => {
+    const sheet = makeSheet('sheet_chronicle', '纪要表', ['row_id', '事件'], []);
+    const parsed = parseLegacyFlightTemplateCatalog({
+      templateScope: { sheet_chronicle: sheet },
+    });
+    expect(parsed?.sheet_chronicle).toBeDefined();
+    expect(parsed?.mate.globalInjectionConfig).toEqual({
+      readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+      wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+    });
+  });
+
+  it('parses double-encoded legacy flight templateScope strings', () => {
+    const sheet = makeSheet('sheet_chronicle', '纪要表', ['row_id', '事件'], []);
+    const catalog = { sheet_chronicle: sheet };
+    const parsed = parseLegacyFlightTemplateCatalog({
+      templateScope: JSON.stringify(JSON.stringify(catalog)),
+    });
+    expect(parsed?.sheet_chronicle).toBeDefined();
+    expect(parsed?.mate.globalInjectionConfig.readableEntryPlacement.order).toBe(99981);
   });
 
   it('parses legacy flight archives (templateScope.templateStr) and preserves legacy fields', () => {
@@ -883,7 +968,7 @@ describe('wave2 TableDomainService integration', () => {
     await service.upsertSheet('sheet_chronicle', chronicle);
     const enabled = await service.transitionFlightMode(true);
     expect(enabled.ok).toBe(true);
-    await service.insertRow(enabled.state.bigSummarySheetKey, [1, '阶段', '总结'], chat.length - 1);
+    await service.insertRow(enabled.state.bigSummarySheetKey, [1, '阶段总结'], chat.length - 1);
     expect(service.getHiddenChronicleRowIds()).toEqual(['1', '2']);
 
     const group = { groupKey: 'g', sheetKeys: ['sheet_chars', 'sheet_chronicle'], batchSize: 1, contextDepth: 2 };

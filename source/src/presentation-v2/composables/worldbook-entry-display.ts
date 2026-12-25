@@ -89,6 +89,8 @@ export interface WorldbookEntryDisplayView_ACU {
 }
 
 export const AGENT_SNAPSHOT_SECTION_KEY = 'agentWorldbookControlSnapshot';
+/** Mirrors `AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY` in the domain engine. */
+export const AGENT_SKILL_METAS_SECTION_KEY = 'agentWorldbookSkillMetas';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -154,19 +156,117 @@ export function getDisplayLabel(comment: unknown, uid: number | string): string 
   });
 }
 
+export function toWorldbookSkillMeta_ACU(parsed: AgentSkillMeta): WorldbookSkillMeta_ACU {
+  return {
+    version: 1,
+    skillName: parsed.skillName,
+    summary: parsed.summary,
+    triggers: parsed.triggers.slice(),
+    description: parsed.summary,
+    triggerWhen: parsed.triggers.join('、'),
+    updatedAt: parsed.updatedAt,
+    updatedBy: parsed.updatedBy,
+  };
+}
+
+function parseStoredUiSkillMeta(value: unknown): AgentSkillMeta | null {
+  if (!isPlainRecord(value) || value.version !== 1) return null;
+  const updatedAt = value.updatedAt;
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return null;
+  const updatedByRaw = value.updatedBy;
+  const updatedBy: AgentSkillMeta['updatedBy'] | null =
+    updatedByRaw === 'manual' || updatedByRaw === 'ai' || updatedByRaw === 'import'
+      ? updatedByRaw
+      : updatedByRaw === 'agent-skillify'
+        ? 'ai'
+        : null;
+  if (!updatedBy) return null;
+  const summary = typeof value.summary === 'string'
+    ? value.summary
+    : typeof value.description === 'string'
+      ? value.description
+      : null;
+  if (summary === null) return null;
+  let triggers: string[] = [];
+  if (Array.isArray(value.triggers)) {
+    triggers = value.triggers.map(t => String(t ?? '').trim()).filter(Boolean);
+  } else if (typeof value.triggerWhen === 'string') {
+    triggers = value.triggerWhen.split(/[,，;；\n]/).map(t => t.trim()).filter(Boolean);
+  }
+  return {
+    version: 1,
+    skillName: typeof value.skillName === 'string' && value.skillName.trim()
+      ? value.skillName.trim()
+      : summary.trim().slice(0, 48),
+    summary: summary.trim(),
+    triggers,
+    updatedAt,
+    updatedBy,
+  };
+}
+
+/**
+ * Reads the sidecar Skill-meta map (`agentWorldbookSkillMetas`) from
+ * settings: `{ [bookName]: { [uid]: meta } }`, validated and converted to
+ * the UI meta shape. Returns `{}` when no bridge/settings are available.
+ */
+export function readSidecarSkillMetasFromSettings(): Record<string, Record<string, WorldbookSkillMeta_ACU>> {
+  const raw = readSectionFromSettings<unknown>(AGENT_SKILL_METAS_SECTION_KEY, null);
+  const result: Record<string, Record<string, WorldbookSkillMeta_ACU>> = {};
+  if (!isPlainRecord(raw)) return result;
+  for (const [bookName, byUid] of Object.entries(raw)) {
+    if (!isPlainRecord(byUid)) continue;
+    const bucket: Record<string, WorldbookSkillMeta_ACU> = {};
+    for (const [uid, metaRaw] of Object.entries(byUid)) {
+      const parsed = parseStoredUiSkillMeta(metaRaw);
+      if (parsed) bucket[uid] = toWorldbookSkillMeta_ACU(parsed);
+    }
+    if (Object.keys(bucket).length > 0) result[bookName] = bucket;
+  }
+  return result;
+}
+
+/**
+ * Sidecar Skill meta for `(bookName, uid)`, matching the raw and trimmed
+ * book name and `String(uid)`. Legacy comment blocks are not consulted.
+ */
+export function getStoredUiSkillMeta(
+  bookName: string,
+  uid: number | string,
+): WorldbookSkillMeta_ACU | null {
+  const map = readSidecarSkillMetasFromSettings();
+  const uidKey = String(uid);
+  const exact = map[bookName]?.[uidKey];
+  if (exact) return exact;
+  const trimmedBook = String(bookName ?? '').trim();
+  for (const key of Object.keys(map)) {
+    if (key.trim() !== trimmedBook) continue;
+    const hit = map[key]?.[uidKey];
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Entry Skill meta for display: sidecar storage first, then the legacy
+ * embedded-comment fallback (`parseUiSkillMetaFromComment`).
+ */
+export function resolveUiSkillMetaForEntry(
+  bookName: string,
+  entry: unknown,
+): WorldbookSkillMeta_ACU | null {
+  const uid = isPlainRecord(entry) ? entry.uid : undefined;
+  if (typeof uid === 'number' || typeof uid === 'string') {
+    const stored = getStoredUiSkillMeta(bookName, uid);
+    if (stored) return stored;
+  }
+  return parseUiSkillMetaFromComment(getEntryCommentText(entry));
+}
+
 export function parseUiSkillMetaFromComment(comment: unknown): WorldbookSkillMeta_ACU | null {
   const parsed: AgentSkillMeta | null = parseSkillMeta(comment);
   if (parsed) {
-    return {
-      version: 1,
-      skillName: parsed.skillName,
-      summary: parsed.summary,
-      triggers: parsed.triggers.slice(),
-      description: parsed.summary,
-      triggerWhen: parsed.triggers.join('、'),
-      updatedAt: parsed.updatedAt,
-      updatedBy: parsed.updatedBy,
-    };
+    return toWorldbookSkillMeta_ACU(parsed);
   }
 
   // Fallback for legacy skill meta JSON blocks using { description, triggerWhen }.
@@ -339,12 +439,19 @@ export function buildWorldbookEntryDisplayView_ACU(
   const comment = getEntryCommentText(entry);
   const parsedTakeover = parseTakeoverMeta(comment);
   const takeoverMeta = parsedTakeover.meta;
-  // Snapshot originals only apply while the entry is actually taken over
-  // (valid takeover meta, or an unsupported-version block we must not
-  // touch). A stale snapshot record without meta must not override the
-  // live entry state — the entry may have been restored externally.
+  // Snapshot originals only apply while the entry is actually taken over.
+  // Legacy entries carry an embedded takeover meta block; sidecar takeover
+  // stores the record ONLY in `agentWorldbookControlSnapshot` (clean
+  // comment), so a snapshot record trusted by the same live-state rules as
+  // `resolveWorldbookEntryTakeoverState_ACU` (disabled, or greenlit
+  // enabled+constant) activates snapshot originals. A stale snapshot record
+  // for an enabled non-constant entry must not override the live state —
+  // the entry may have been restored externally.
   const useSnapshot = snapshotEntry !== undefined
-    && (takeoverMeta !== null || parsedTakeover.unsupportedVersion);
+    && (takeoverMeta !== null
+      || parsedTakeover.unsupportedVersion
+      || rec.enabled === false
+      || (rec.enabled !== false && isWorldbookEntryConstant(rec)));
   const activeSnapshot = useSnapshot ? snapshotEntry : undefined;
   const enabled = activeSnapshot
     ? activeSnapshot.previousEnabled

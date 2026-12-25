@@ -32,6 +32,8 @@ import {
 import type { MutableSettingsDraft, ProfileSettingsState, SettingsSnapshot } from '../../../../src/domain/contracts';
 import {
   isBodyFieldKey,
+  isLegacyCombinedSettingsBundle,
+  parseLegacyCombinedSettingsBundle,
   redactSecretsDeep,
   scrubBodyText,
 } from '../../../../src/domain/settings/template-preset-manager';
@@ -753,5 +755,157 @@ describe('W1-D import hardening', () => {
     const names = draft.profiles['']!.apiPresets.map(p => p.name);
     expect(names).toEqual(expect.arrayContaining(['酒馆转接', '直连DeepSeek']));
     expect(new Set(draft.profiles['']!.apiPresets.map(p => p.id)).size).toBe(2);
+  });
+});
+
+describe('W6-C #4 legacy d681465c combined settings import', () => {
+  const legacyTemplate = {
+    mate: { type: 'chatSheets', version: 2 },
+    sheet_chars: {
+      uid: 'sheet_chars',
+      name: '角色表',
+      content: [['row_id', '姓名']],
+    },
+  };
+
+  it('imports the 4-field master bundle completely into the active profile', () => {
+    const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+    draft.profiles['']!.sections['dataManagement'] = { keepMe: 1 };
+    const bundle = {
+      prompt: [
+        { role: 'SYSTEM', content: '系统提示', deletable: true, pinned: false },
+        { role: 'USER', content: '用户提示' },
+      ],
+      template: legacyTemplate,
+      deleteStartFloor: 3,
+      deleteEndFloor: 9,
+    };
+    const bundleBefore = JSON.parse(JSON.stringify(bundle)) as unknown;
+
+    const result = importCombinedSettingsBundle(draft, bundle);
+
+    expect(result.warnings).toEqual([]);
+    expect(result.importedTemplates).toBe(1);
+    expect(draft.profiles['']!.sections['charCardPrompt']).toEqual(bundle.prompt);
+    expect(draft.profiles['']!.sections['deleteStartFloor']).toBe(3);
+    expect(draft.profiles['']!.sections['deleteEndFloor']).toBe(9);
+    expect(draft.profiles['']!.sections['dataManagement']).toMatchObject({
+      keepMe: 1,
+      deleteStartFloor: 3,
+      deleteEndFloor: 9,
+    });
+    expect(JSON.parse(draft.customTemplates['']!)).toEqual(legacyTemplate);
+    // Import must not mutate the source bundle.
+    expect(bundle).toEqual(bundleBefore);
+  });
+
+  it('imports promptGroup/tableTemplate variants, assistant segments and retain settings', () => {
+    const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+    const result = importCombinedSettingsBundle(draft, {
+      promptGroup: [{ role: 'USER', content: '组提示词' }],
+      tableTemplate: legacyTemplate,
+      templateAssistantPromptSegments: [
+        { role: 'assistant', content: '助手提示', deletable: false },
+        { role: 'bogus', content: '   ' },
+        { content: '无角色段' },
+      ],
+      retainRecentLayers: 7,
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.importedTemplates).toBe(1);
+    expect(draft.profiles['']!.sections['charCardPrompt']).toEqual([
+      { role: 'USER', content: '组提示词' },
+    ]);
+    expect(draft.profiles['']!.sections['templateAssistantPromptSegments']).toEqual([
+      { role: 'assistant', content: '助手提示', deletable: false, pinned: false },
+      { role: 'SYSTEM', content: '无角色段', deletable: true, pinned: false },
+    ]);
+    expect(draft.profiles['']!.sections['retainRecentLayers']).toBe(7);
+    expect(asRec(draft.profiles['']!.sections['dataManagement'])['retainRecentLayers']).toBe(7);
+    expect(JSON.parse(draft.customTemplates['']!)).toEqual(legacyTemplate);
+  });
+
+  it('accepts a string prompt and a JSON-string template, and nulls a missing floor bound', () => {
+    const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+    const result = importCombinedSettingsBundle(draft, {
+      prompt: '纯文本提示词',
+      template: JSON.stringify(legacyTemplate),
+      deleteEndFloor: 5,
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(draft.profiles['']!.sections['charCardPrompt']).toEqual([
+      { role: 'USER', content: '纯文本提示词' },
+    ]);
+    expect(JSON.parse(draft.customTemplates['']!)).toEqual(legacyTemplate);
+    expect(draft.profiles['']!.sections['deleteStartFloor']).toBeNull();
+    expect(draft.profiles['']!.sections['deleteEndFloor']).toBe(5);
+    expect(asRec(draft.profiles['']!.sections['dataManagement'])['deleteStartFloor']).toBeNull();
+  });
+
+  it('targets the active isolation profile and creates it when missing', () => {
+    const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+    draft.globalMeta.activeIsolationCode = 'iso1';
+    const result = importCombinedSettingsBundle(draft, {
+      prompt: [{ role: 'USER', content: '隔离提示' }],
+      template: legacyTemplate,
+      deleteStartFloor: 2,
+      deleteEndFloor: 4,
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(draft.profiles['iso1']!.sections['charCardPrompt']).toEqual([
+      { role: 'USER', content: '隔离提示' },
+    ]);
+    expect(JSON.parse(draft.customTemplates['iso1']!)).toEqual(legacyTemplate);
+    expect(draft.profiles['']!.sections['charCardPrompt']).toBeUndefined();
+  });
+
+  it('rolls back atomically with an explicit error for invalid legacy bundles', () => {
+    const invalidBundles: unknown[] = [
+      { prompt: [{ role: 'USER', content: 'x' }], template: null, deleteStartFloor: 2 },
+      { prompt: [{ role: 'USER', content: 'x' }] },
+      { prompt: 42, template: legacyTemplate },
+      { prompt: [{ role: 'USER', content: 'x' }], template: {} },
+      { prompt: [{ role: 'USER', content: 'x' }], template: legacyTemplate, deleteStartFloor: { bad: true } },
+    ];
+    for (const bundle of invalidBundles) {
+      const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+      draft.profiles['']!.sections['charCardPrompt'] = [{ role: 'USER', content: '原提示' }];
+      const draftBefore = JSON.parse(JSON.stringify(draft)) as unknown;
+
+      const result = importCombinedSettingsBundle(draft, bundle);
+
+      expect(result.importedPresets).toBe(0);
+      expect(result.importedTemplates).toBe(0);
+      expect(result.warnings.some(w => w.includes('Invalid legacy combined settings bundle'))).toBe(true);
+      expect(JSON.parse(JSON.stringify(draft))).toEqual(draftBefore);
+    }
+  });
+
+  it('rejects unrecognized and empty objects with an explicit warning instead of silent success', () => {
+    for (const bundle of [{}, { foo: 1, bar: 2 }, { format: 'something-else' }]) {
+      const draft = makeDraftFromSnapshot(createDefaultSettingsSnapshot());
+      const draftBefore = JSON.parse(JSON.stringify(draft)) as unknown;
+      const result = importCombinedSettingsBundle(draft, bundle);
+      expect(result.importedPresets).toBe(0);
+      expect(result.importedTemplates).toBe(0);
+      expect(result.warnings.some(w => w.includes('Unrecognized settings bundle'))).toBe(true);
+      expect(JSON.parse(JSON.stringify(draft))).toEqual(draftBefore);
+    }
+  });
+
+  it('exposes a pure parser that detects legacy bundles without consuming modern ones', () => {
+    const legacy = parseLegacyCombinedSettingsBundle({
+      promptGroup: [{ role: 'USER', content: 'x' }],
+      tableTemplate: legacyTemplate,
+    });
+    expect(legacy.detected).toBe(true);
+    expect(legacy.error).toBeNull();
+    expect(legacy.plan?.templateJson).toBe(JSON.stringify(legacyTemplate));
+    expect(isLegacyCombinedSettingsBundle({ prompt: [], template: legacyTemplate })).toBe(true);
+    expect(isLegacyCombinedSettingsBundle({ profiles: { '': {} } })).toBe(false);
+    expect(isLegacyCombinedSettingsBundle('nope')).toBe(false);
   });
 });

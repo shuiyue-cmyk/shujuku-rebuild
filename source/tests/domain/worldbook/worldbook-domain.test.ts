@@ -3,10 +3,10 @@ import { createEmptySheet, type TableCatalog, type TableSheet } from '../../../s
 import {
   AGENT_WORLDBOOK_CONTROL_SECTION_KEY,
   AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
+  AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY,
   computeCommentHash,
   embedSkillMeta,
   parseTakeoverMeta,
-  stripSkillMeta,
   WorldbookDomainService,
 } from '../../../src/domain/worldbook';
 import { createMockHost, createMockSettings, makeEntry } from './test-helpers';
@@ -200,7 +200,7 @@ describe('worldbook/worldbook-domain', () => {
             previousEnabled: true,
             previousKeys: ['王都'],
             previousType: 'selective',
-            commentHash: computeCommentHash(stripSkillMeta(skillifiedComment)),
+            commentHash: computeCommentHash('城市设定'),
           },
         ],
       },
@@ -208,7 +208,17 @@ describe('worldbook/worldbook-domain', () => {
 
     const taken = state.books.get('BoundBook')!.find(e => e.uid === 1)!;
     expect(taken.enabled).toBe(false);
-    expect(parseTakeoverMeta(taken.comment).meta?.originalEnabled).toBe(true);
+    // Sidecar takeover: clean visible title, no embedded markers, Skill meta
+    // migrated into `agentWorldbookSkillMetas`.
+    expect(taken.comment).toBe('城市设定');
+    expect(taken.comment).not.toContain('ACU_SKILL_META_START');
+    expect(taken.comment).not.toContain('ACU_AGENT_WORLDBOOK_TAKEOVER_META_START');
+    expect(parseTakeoverMeta(taken.comment).meta).toBeNull();
+    expect(domain.getStoredSkillMeta('BoundBook', 1)?.summary).toBe('王都介绍');
+    expect(domain.resolveEntrySkillMeta(' BoundBook ', taken)?.skillName).toBe('城市设定');
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]).toMatchObject({
+      BoundBook: { '1': { skillName: '城市设定', summary: '王都介绍' } },
+    });
     // Unskillified native entry untouched
     expect(state.books.get('BoundBook')!.find(e => e.uid === 2)!.enabled).toBe(true);
 
@@ -231,7 +241,8 @@ describe('worldbook/worldbook-domain', () => {
 
     const restored = state.books.get('BoundBook')!.find(e => e.uid === 1)!;
     expect(restored.enabled).toBe(true);
-    expect(restored.comment).toBe(skillifiedComment);
+    expect(restored.comment).toBe('城市设定');
+    expect(domain.resolveEntrySkillMeta('BoundBook', restored)?.summary).toBe('王都介绍');
 
     domain.dispose();
   });
@@ -469,5 +480,132 @@ describe('worldbook/worldbook-domain', () => {
     expect(chatMetaContent).not.toContain('隐藏纪要正文');
     expect(chatMetaContent).toContain('可见纪要正文');
     chatMetaDomain.dispose();
+  });
+
+  it('#43: disabling Agent skips snapshot entries with missing commentHash and records missingCommentHash', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: 'BoundBook', additional: [] },
+      books: {
+        BoundBook: [
+          makeEntry({ uid: 1, comment: '用户标题', content: '正文', enabled: false, constant: false, keys: ['user-key'] }),
+        ],
+      },
+    });
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_CONTROL_SECTION_KEY]: { mode: 'agent', enabled: true },
+      [AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]: {
+        active: true,
+        selectionSignature: 'BoundBook',
+        updatedAt: 1,
+        books: {
+          BoundBook: [{
+            uid: 1,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: ['original-key'],
+            previousType: 'selective',
+            // deliberately no commentHash
+          }],
+        },
+      },
+    });
+    const domain = new WorldbookDomainService({ host, settings, clock: { now: () => 77 } });
+
+    const res = await domain.setAgentControlMode('disabled');
+    expect(res.updated).toBe(0);
+    const withReasons = res as typeof res & {
+      skippedReasons?: readonly { bookName: string; uid: number | string; reason: string }[];
+    };
+    expect(withReasons.skippedReasons).toEqual([
+      { bookName: 'BoundBook', uid: 1, reason: 'missingCommentHash' },
+    ]);
+    const untouched = state.books.get('BoundBook')![0]!;
+    expect(untouched.enabled).toBe(false);
+    expect(untouched.keys).toEqual(['user-key']);
+    expect(untouched.comment).toBe('用户标题');
+
+    domain.dispose();
+  });
+
+  it('rollbackAgentWorldbookSnapshotRestore reverts a restore only when the live entry still matches the restored patch', async () => {
+    const skillComment = embedSkillMeta('回滚条目', {
+      version: 1,
+      skillName: '回滚技能',
+      summary: 'rollback summary',
+      triggers: ['rollback'],
+      updatedAt: 10,
+      updatedBy: 'ai',
+    });
+    const { host, state } = createMockHost({
+      binding: { primary: 'BoundBook', additional: [] },
+      books: {
+        BoundBook: [
+          makeEntry({ uid: 1, comment: skillComment, content: '正文', enabled: true, constant: false, keys: ['orig-key'] }),
+        ],
+      },
+    });
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_CONTROL_SECTION_KEY]: { mode: 'disabled', enabled: false },
+    });
+    const domain = new WorldbookDomainService({ host, settings, clock: { now: () => 1234 } });
+
+    await domain.setAgentControlMode('agent', { bookNames: ['BoundBook'] });
+    const takenOver = state.books.get('BoundBook')![0]!;
+    expect(takenOver.enabled).toBe(false);
+    expect(takenOver.comment).toBe('回滚条目');
+
+    // Pre-image (taken-over state) + restored patch (baseline state).
+    const rollbackPatch = {
+      uid: 1,
+      comment: takenOver.comment,
+      enabled: takenOver.enabled,
+      keys: takenOver.keys.slice(),
+      type: 'selective',
+    };
+    const disableRes = await domain.setAgentControlMode('disabled', { bookNames: ['BoundBook'] });
+    expect(disableRes.updated).toBe(1);
+    const restored = state.books.get('BoundBook')![0]!;
+    expect(restored.enabled).toBe(true);
+    expect(restored.comment).toBe('回滚条目');
+    const restoredPatch = {
+      uid: 1,
+      comment: restored.comment,
+      enabled: restored.enabled,
+      keys: restored.keys.slice(),
+      type: 'selective',
+    };
+
+    // Live entry still matches the restored patch -> rollback succeeds.
+    const rolledBack = await domain.rollbackAgentWorldbookSnapshotRestore(
+      { BoundBook: [rollbackPatch] },
+      { BoundBook: [restoredPatch] },
+    );
+    expect(rolledBack).toBe(true);
+    const afterRollback = state.books.get('BoundBook')![0]!;
+    expect(afterRollback.enabled).toBe(false);
+    expect(afterRollback.comment).toBe('回滚条目');
+
+    // Concurrent edit after restore: rollback must refuse to overwrite it.
+    await host.setWorldbookEntries('BoundBook', [{
+      ...afterRollback,
+      enabled: true,
+      keys: ['user-new-key'],
+    }]);
+    const conflicted = await domain.rollbackAgentWorldbookSnapshotRestore(
+      { BoundBook: [rollbackPatch] },
+      { BoundBook: [restoredPatch] },
+    );
+    expect(conflicted).toBe(false);
+    expect(state.books.get('BoundBook')![0]?.keys).toEqual(['user-new-key']);
+    expect(state.books.get('BoundBook')![0]?.enabled).toBe(true);
+
+    // Restored patches supplied but missing for the book -> failure, no write.
+    const missingRestored = await domain.rollbackAgentWorldbookSnapshotRestore(
+      { BoundBook: [rollbackPatch] },
+      {},
+    );
+    expect(missingRestored).toBe(false);
+
+    domain.dispose();
   });
 });

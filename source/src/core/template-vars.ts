@@ -19,15 +19,18 @@ import {
   type SqlCellValue,
 } from './contracts';
 import {
+  canonicalizeDisplayName,
   decodeSqlIdentifier,
   formatSqlIdentifier,
   mapSqlColumnIdentifiers,
   resolvePhysicalTableNames,
+  toSqlIdentifierBase,
 } from './sheet-identity';
 import {
   parseDDLChineseName,
   parseDDLColumnComments,
   parseDDLColumnInfos,
+  parseDDLTableName,
 } from './sql-ddl';
 import {
   normalizeSqlStructure,
@@ -41,6 +44,156 @@ import {
 
 // ─── NameMapper ─────────────────────────────────────────────────────────────
 
+export interface TranslateSqlOptions {
+  /**
+   * Physical/display table names the SQL fragment is known to operate on
+   * (e.g. an ORM chain's table). Used to disambiguate unqualified column
+   * display names without guessing across unrelated tables.
+   */
+  readonly tableHints?: readonly string[];
+}
+
+interface DeclaredColumnIdentity {
+  readonly physical: string;
+  readonly display: string | null;
+}
+
+/**
+ * Resolves a declared `columnAliases` source column (current physical name or
+ * current display name) to exactly one physical column identity. Returns null
+ * when the source matches nothing or matches multiple distinct columns.
+ */
+function resolveDeclaredColumnTarget(
+  sourceColumn: string,
+  identities: readonly DeclaredColumnIdentity[],
+): string | null {
+  const source = decodeSqlIdentifier(sourceColumn.trim());
+  if (!source) return null;
+  const unique = (candidates: readonly DeclaredColumnIdentity[]): string | null => {
+    const physicals = new Set(candidates.map(c => c.physical));
+    return physicals.size === 1 ? [...physicals][0]! : null;
+  };
+  const byPhysical = identities.filter(c => c.physical === source);
+  if (byPhysical.length > 0) return unique(byPhysical);
+  const byDisplay = identities.filter(c => c.display !== null && c.display === source);
+  if (byDisplay.length > 0) return unique(byDisplay);
+  const lower = source.toLowerCase();
+  const byPhysicalInsensitive = identities.filter(c => c.physical.toLowerCase() === lower);
+  if (byPhysicalInsensitive.length > 0) return unique(byPhysicalInsensitive);
+  const canonical = canonicalizeDisplayName(source);
+  if (!canonical) return null;
+  const byCanonical = identities.filter(c =>
+    (c.display !== null && canonicalizeDisplayName(c.display) === canonical) ||
+    canonicalizeDisplayName(c.physical) === canonical,
+  );
+  return byCanonical.length > 0 ? unique(byCanonical) : null;
+}
+
+/** Collects every known alias for a sheet's physical table (declared tableAliases, sheet key, uid, authored DDL name, DDL display comment). */
+function collectSheetTableAliases(sheetKey: string, sheet: TableSheet, ddl?: string): string[] {
+  const aliases: string[] = [sheetKey, sheet.uid];
+  if (ddl) {
+    const ddlName = parseDDLTableName(ddl);
+    if (ddlName) aliases.push(decodeSqlIdentifier(ddlName));
+    const ddlDisplay = parseDDLChineseName(ddl);
+    if (ddlDisplay) aliases.push(ddlDisplay);
+  }
+  for (const alias of sheet.sourceData.tableAliases ?? []) {
+    if (typeof alias === 'string') aliases.push(alias);
+  }
+  return aliases;
+}
+
+interface SqlToken {
+  readonly kind: 'word' | 'quoted' | 'string' | 'comment' | 'other';
+  readonly text: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function isSqlWordStartChar(ch: string): boolean {
+  return /[A-Za-z_]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+}
+
+function isSqlWordPartChar(ch: string): boolean {
+  return /[A-Za-z0-9_$]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+}
+
+function isSingleSqlWordToken(text: string): boolean {
+  if (!text) return false;
+  const chars = [...text];
+  return chars.every((ch, index) => (index === 0 ? isSqlWordStartChar(ch) : isSqlWordPartChar(ch)));
+}
+
+/** Lossless SQL tokenizer: concatenating token texts reproduces the input exactly. */
+function tokenizeSql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const start = i;
+    if (ch === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i + 2);
+      i = nl < 0 ? sql.length : nl;
+      tokens.push({ kind: 'comment', text: sql.slice(start, i), start, end: i });
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      i = close < 0 ? sql.length : close + 2;
+      tokens.push({ kind: 'comment', text: sql.slice(start, i), start, end: i });
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: 'string', text: sql.slice(start, i), start, end: i });
+      continue;
+    }
+    if (ch === '"' || ch === '`' || ch === '[') {
+      const close = ch === '[' ? ']' : ch;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === close) {
+          if (sql[i + 1] === close) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: 'quoted', text: sql.slice(start, i), start, end: i });
+      continue;
+    }
+    if (isSqlWordStartChar(ch)) {
+      i += 1;
+      while (i < sql.length && isSqlWordPartChar(sql[i]!)) i += 1;
+      tokens.push({ kind: 'word', text: sql.slice(start, i), start, end: i });
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      while (i < sql.length && /\s/.test(sql[i]!)) i += 1;
+      tokens.push({ kind: 'other', text: sql.slice(start, i), start, end: i });
+      continue;
+    }
+    i += 1;
+    tokens.push({ kind: 'other', text: ch, start, end: i });
+  }
+  return tokens;
+}
+
 /**
  * Bidirectional mapper between display/Chinese table & column names and
  * SQLite physical identifiers. Completely instance-scoped (no singletons).
@@ -50,34 +203,89 @@ export class NameMapper {
   private readonly columnNameMap = new Map<string, string>();
   private readonly reverseTableMap = new Map<string, string>();
   private readonly reverseColumnMap = new Map<string, string>();
+  /** Aliases that pointed at two different physical names; permanently fail-closed (never translated). */
+  private readonly ambiguousTableAliases = new Set<string>();
+  private readonly ambiguousColumnAliases = new Set<string>();
 
   get tableCount(): number {
     return this.reverseTableMap.size;
   }
 
-  registerTable(physicalTableName: string, displayTableName?: string): void {
+  private addTableAlias(alias: string, physical: string): void {
+    const key = (alias ?? '').trim();
+    if (!key || key === physical) return;
+    if (this.ambiguousTableAliases.has(key)) return;
+    const existing = this.tableNameMap.get(key);
+    if (existing && existing !== physical) {
+      this.tableNameMap.delete(key);
+      this.ambiguousTableAliases.add(key);
+      return;
+    }
+    this.tableNameMap.set(key, physical);
+  }
+
+  private addColumnAlias(table: string, physical: string, aliasRaw: string): void {
+    const alias = (aliasRaw ?? '').trim();
+    if (!alias || alias === physical) return;
+    const key = `${table}.${alias}`;
+    if (this.ambiguousColumnAliases.has(key)) return;
+    const existing = this.columnNameMap.get(key);
+    if (existing && existing !== physical) {
+      this.columnNameMap.delete(key);
+      this.ambiguousColumnAliases.add(key);
+      return;
+    }
+    this.columnNameMap.set(key, physical);
+  }
+
+  registerTable(physicalTableName: string, displayTableName?: string, aliases?: readonly string[]): void {
     const physical = physicalTableName.trim();
     if (!physical) return;
     const display = displayTableName?.trim();
     if (display && display !== physical) {
-      this.tableNameMap.set(display, physical);
+      this.addTableAlias(display, physical);
       this.reverseTableMap.set(physical, display);
     } else if (!this.reverseTableMap.has(physical)) {
       this.reverseTableMap.set(physical, display || physical);
     }
+    for (const alias of aliases ?? []) {
+      this.addTableAlias(alias, physical);
+    }
   }
 
-  registerColumn(physicalTableName: string, physicalColumnName: string, displayColumnName?: string): void {
+  /** Registers an additional alias (declared `tableAliases`, sheet key, authored DDL name, ...) for a physical table. */
+  registerTableAlias(physicalTableName: string, alias: string): void {
+    const physical = physicalTableName.trim();
+    if (physical) this.addTableAlias(alias, physical);
+  }
+
+  registerColumn(
+    physicalTableName: string,
+    physicalColumnName: string,
+    displayColumnName?: string,
+    aliases?: readonly string[],
+  ): void {
     const table = physicalTableName.trim();
     const physical = physicalColumnName.trim();
     if (!table || !physical) return;
     const display = displayColumnName?.trim();
     if (display && display !== physical && physical !== 'row_id') {
-      this.columnNameMap.set(`${table}.${display}`, physical);
+      this.addColumnAlias(table, physical, display);
       this.reverseColumnMap.set(`${table}.${physical}`, display);
     } else if (!this.reverseColumnMap.has(`${table}.${physical}`)) {
       this.reverseColumnMap.set(`${table}.${physical}`, display || physical);
     }
+    for (const alias of aliases ?? []) {
+      this.registerColumnAlias(table, physical, alias);
+    }
+  }
+
+  /** Registers an additional alias (declared `columnAliases`, pinyin slug, ...) for a physical column. */
+  registerColumnAlias(physicalTableName: string, physicalColumnName: string, alias: string): void {
+    const table = physicalTableName.trim();
+    const physical = physicalColumnName.trim();
+    if (!table || !physical || physical === 'row_id') return;
+    this.addColumnAlias(table, physical, alias);
   }
 
   /** Builds a `NameMapper` from `physicalTableName -> DDL` entries. */
@@ -89,12 +297,22 @@ export class NameMapper {
 
       const chineseTable = parseDDLChineseName(ddl);
       mapper.registerTable(table, chineseTable ?? undefined);
+      const authoredTableName = parseDDLTableName(ddl);
+      if (authoredTableName) {
+        mapper.registerTableAlias(table, decodeSqlIdentifier(authoredTableName));
+      }
 
       const comments = parseDDLColumnComments(ddl);
       for (const [colName, comment] of comments) {
         const cleanCol = decodeSqlIdentifier(colName);
         if (comment && cleanCol !== 'row_id') {
           mapper.registerColumn(table, cleanCol, comment);
+          // Deterministic pinyin slug of the display name (fallback-DDL slug)
+          // also resolves to the authored physical column.
+          const slug = toSqlIdentifierBase(comment);
+          if (slug && slug !== cleanCol) {
+            mapper.registerColumnAlias(table, cleanCol, slug);
+          }
         }
       }
 
@@ -119,9 +337,16 @@ export class NameMapper {
       const physicalTable = resolved.get(key);
       if (!physicalTable) continue;
 
-      mapper.registerTable(physicalTable, sheet.name);
+      const ddl = sheet.sourceData.ddl?.trim() || '';
+      // Declared table aliases plus sheet key / uid / authored DDL name and
+      // DDL display comment all resolve to the physical table (conflict-safe:
+      // an alias claimed by two tables is dropped and never translated).
+      mapper.registerTable(
+        physicalTable,
+        sheet.name,
+        collectSheetTableAliases(key, sheet, ddl || undefined),
+      );
 
-      const ddl = sheet.sourceData.ddl?.trim();
       if (ddl) {
         const normalizedDdl = normalizeSqlStructure(ddl);
         const comments = parseDDLColumnComments(normalizedDdl);
@@ -131,8 +356,48 @@ export class NameMapper {
             mapper.registerColumn(physicalTable, cleanCol, comment);
           }
         }
-        for (const col of parseDDLColumnInfos(normalizedDdl)) {
+        const columnInfos = parseDDLColumnInfos(normalizedDdl);
+        for (const col of columnInfos) {
           mapper.registerColumn(physicalTable, decodeSqlIdentifier(col.sqlName));
+        }
+
+        const identities: DeclaredColumnIdentity[] = columnInfos.map(col => ({
+          physical: decodeSqlIdentifier(col.sqlName),
+          display: col.comment,
+        }));
+
+        // Pinyin fallback slugs: the deterministic slug of each full header
+        // row (one batch computation, collision suffixes included) resolves
+        // to the physical column whose display/physical name matches the header.
+        const headers = sheet.content[0];
+        if (Array.isArray(headers) && headers.length > 0) {
+          const { mappings } = mapSqlColumnIdentifiers(headers);
+          for (const mapping of mappings) {
+            if (mapping.isRowId) continue;
+            const candidates = identities.filter(identity =>
+              (identity.display !== null && identity.display !== '' &&
+                canonicalizeDisplayName(identity.display) === mapping.canonicalName) ||
+              canonicalizeDisplayName(identity.physical) === mapping.canonicalName,
+            );
+            const physicals = new Set(candidates.map(c => c.physical));
+            if (physicals.size === 1) {
+              mapper.registerColumnAlias(physicalTable, [...physicals][0]!, mapping.sqlName);
+            }
+          }
+        }
+
+        // Declared historical column aliases: { currentHeaderOrSql: [oldNames] }.
+        const declaredAliases = sheet.sourceData.columnAliases;
+        if (declaredAliases) {
+          for (const [sourceColumn, historicalAliases] of Object.entries(declaredAliases)) {
+            const target = resolveDeclaredColumnTarget(sourceColumn, identities);
+            if (!target) continue;
+            for (const alias of historicalAliases) {
+              if (typeof alias === 'string') {
+                mapper.registerColumnAlias(physicalTable, target, alias);
+              }
+            }
+          }
         }
       } else {
         const headers = sheet.content[0];
@@ -145,6 +410,21 @@ export class NameMapper {
               mapping.isRowId ? undefined : mapping.displayName,
             );
           }
+          const identities: DeclaredColumnIdentity[] = mappings
+            .filter(mapping => !mapping.isRowId)
+            .map(mapping => ({ physical: mapping.sqlName, display: mapping.displayName }));
+          const declaredAliases = sheet.sourceData.columnAliases;
+          if (declaredAliases) {
+            for (const [sourceColumn, historicalAliases] of Object.entries(declaredAliases)) {
+              const target = resolveDeclaredColumnTarget(sourceColumn, identities);
+              if (!target) continue;
+              for (const alias of historicalAliases) {
+                if (typeof alias === 'string') {
+                  mapper.registerColumnAlias(physicalTable, target, alias);
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -155,9 +435,12 @@ export class NameMapper {
   resolveTableName(name: string): string {
     if (!name) return name;
     const trimmed = decodeSqlIdentifier(name.trim());
+    if (this.ambiguousTableAliases.has(trimmed)) return trimmed;
     const mapped = this.tableNameMap.get(trimmed);
     if (mapped) return mapped;
     if (this.reverseTableMap.has(trimmed)) return trimmed;
+    const insensitive = this.lookupTablePhysical(trimmed);
+    if (insensitive) return insensitive;
     return trimmed;
   }
 
@@ -165,9 +448,12 @@ export class NameMapper {
     if (!columnName) return columnName;
     const table = this.resolveTableName(tableName);
     const trimmed = decodeSqlIdentifier(columnName.trim());
+    if (this.ambiguousColumnAliases.has(`${table}.${trimmed}`)) return trimmed;
     const mapped = this.columnNameMap.get(`${table}.${trimmed}`);
     if (mapped) return mapped;
     if (this.reverseColumnMap.has(`${table}.${trimmed}`)) return trimmed;
+    const insensitive = this.lookupColumnPhysical(table, trimmed);
+    if (insensitive) return insensitive;
     return trimmed;
   }
 
@@ -178,8 +464,93 @@ export class NameMapper {
     return (
       this.columnNameMap.has(`${table}.${trimmed}`) ||
       this.reverseColumnMap.has(`${table}.${trimmed}`) ||
-      trimmed === 'row_id'
+      trimmed === 'row_id' ||
+      this.lookupColumnPhysical(table, trimmed) !== null
     );
+  }
+
+  /** Exact (then ASCII case-insensitive) table-alias → physical lookup; ambiguous aliases yield null. */
+  private lookupTablePhysical(alias: string): string | null {
+    if (!alias || this.ambiguousTableAliases.has(alias)) return null;
+    const exact = this.tableNameMap.get(alias);
+    if (exact) return exact;
+    if (this.reverseTableMap.has(alias)) return alias;
+    const lower = alias.toLowerCase();
+    const found = new Set<string>();
+    for (const [key, physical] of this.tableNameMap) {
+      if (key.toLowerCase() === lower) found.add(physical);
+    }
+    for (const physical of this.reverseTableMap.keys()) {
+      if (physical.toLowerCase() === lower) found.add(physical);
+    }
+    // An ambiguous alias differing only in case poisons the insensitive match too.
+    for (const ambiguous of this.ambiguousTableAliases) {
+      if (ambiguous.toLowerCase() === lower) return null;
+    }
+    return found.size === 1 ? [...found][0]! : null;
+  }
+
+  /** Exact (then ASCII case-insensitive) column-alias → physical lookup within one table; ambiguous yields null. */
+  private lookupColumnPhysical(table: string, alias: string): string | null {
+    if (!alias) return null;
+    const key = `${table}.${alias}`;
+    if (this.ambiguousColumnAliases.has(key)) return null;
+    const exact = this.columnNameMap.get(key);
+    if (exact) return exact;
+    const lower = alias.toLowerCase();
+    const found = new Set<string>();
+    for (const [entryKey, physical] of this.columnNameMap) {
+      const dotIdx = entryKey.indexOf('.');
+      if (dotIdx < 0) continue;
+      if (entryKey.slice(0, dotIdx) === table && entryKey.slice(dotIdx + 1).toLowerCase() === lower) {
+        found.add(physical);
+      }
+    }
+    for (const ambiguous of this.ambiguousColumnAliases) {
+      const dotIdx = ambiguous.indexOf('.');
+      if (dotIdx >= 0 && ambiguous.slice(0, dotIdx) === table &&
+        ambiguous.slice(dotIdx + 1).toLowerCase() === lower) {
+        return null;
+      }
+    }
+    return found.size === 1 ? [...found][0]! : null;
+  }
+
+  /** Distinct physical columns any table unambiguously maps `alias` to (exact match, else case-insensitive). */
+  private columnPhysicalsForAlias(alias: string): Set<string> {
+    const found = new Set<string>();
+    for (const [entryKey, physical] of this.columnNameMap) {
+      const dotIdx = entryKey.indexOf('.');
+      if (dotIdx >= 0 && entryKey.slice(dotIdx + 1) === alias) found.add(physical);
+    }
+    if (found.size === 0 && /[A-Za-z]/.test(alias)) {
+      const lower = alias.toLowerCase();
+      for (const [entryKey, physical] of this.columnNameMap) {
+        const dotIdx = entryKey.indexOf('.');
+        if (dotIdx >= 0 && entryKey.slice(dotIdx + 1).toLowerCase() === lower) found.add(physical);
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Resolves an unqualified column alias. Referenced-table candidates win; a
+   * name owned by multiple referenced tables (with different physicals) is
+   * ambiguous and resolves to null (fail-closed — left for SQLite to reject)
+   * instead of silently picking one table's column.
+   */
+  private resolveUnqualifiedColumn(alias: string, referencedTables: ReadonlySet<string>): string | null {
+    if (referencedTables.size > 0) {
+      const found = new Set<string>();
+      for (const table of referencedTables) {
+        const physical = this.lookupColumnPhysical(table, alias);
+        if (physical) found.add(physical);
+      }
+      if (found.size === 1) return [...found][0]!;
+      if (found.size > 1) return null;
+    }
+    const globals = this.columnPhysicalsForAlias(alias);
+    return globals.size === 1 ? [...globals][0]! : null;
   }
 
   getChineseTableName(englishName: string): string {
@@ -195,82 +566,422 @@ export class NameMapper {
   }
 
   /**
-   * Translates display/Chinese table and column names in SQL outside string
-   * literals (`'...'`) and comments (`--`, `/* *\/`). Longest names match first.
+   * Translates display/Chinese table and column names in SQL token-by-token.
+   * String literals and comments are never touched. Identifier tokens are
+   * matched whole (never by substring), `AS` aliases and implicit SELECT
+   * output aliases are protected, qualified `table.column` references resolve
+   * through their qualifier's table, and an unqualified column name owned by
+   * multiple referenced tables with different physical columns is left
+   * untouched (fail-closed) rather than silently rewritten to the wrong one.
    */
-  translateSql(sql: string): string {
+  translateSql(sql: string, options: TranslateSqlOptions = {}): string {
     if (!sql) return sql;
+    const tokens = tokenizeSql(sql);
 
-    // Split SQL into protected segments (strings/comments) and translatable code segments
-    const segments: Array<{ protected: boolean; text: string }> = [];
-    let codeStart = 0;
+    // Significant tokens: everything except whitespace-only runs and comments.
+    const sig: number[] = [];
+    tokens.forEach((token, idx) => {
+      if (token.kind === 'comment') return;
+      if (token.kind === 'other' && /^\s*$/.test(token.text)) return;
+      sig.push(idx);
+    });
+    const sigToken = (pos: number): SqlToken | undefined =>
+      (pos >= 0 && pos < sig.length ? tokens[sig[pos]!] : undefined);
+    const sigText = (pos: number): string => sigToken(pos)?.text ?? '';
+    const sigUpper = (pos: number): string => sigText(pos).toUpperCase();
+    const decodedAt = (pos: number): string => {
+      const token = sigToken(pos);
+      if (!token) return '';
+      return token.kind === 'quoted' ? decodeSqlIdentifier(token.text) : token.text;
+    };
+    // Paren depth of the context containing each significant token.
+    const depthAt: number[] = new Array<number>(sig.length).fill(0);
+    {
+      let depth = 0;
+      for (let pos = 0; pos < sig.length; pos += 1) {
+        if (sigText(pos) === ')') {
+          depth = Math.max(0, depth - 1);
+          depthAt[pos] = depth;
+        } else {
+          depthAt[pos] = depth;
+          if (sigText(pos) === '(') depth += 1;
+        }
+      }
+    }
 
-    for (let i = 0; i < sql.length; ) {
-      const ch = sql[i]!;
-      const next = sql[i + 1];
+    const GUARD_KEYWORDS = new Set([
+      'SELECT', 'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'JOIN',
+      'LEFT', 'RIGHT', 'INNER', 'OUTER', 'FULL', 'CROSS', 'ON', 'USING', 'UNION', 'EXCEPT',
+      'INTERSECT', 'AS', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'LIKE', 'GLOB', 'MATCH',
+      'REGEXP', 'BETWEEN', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'ASC', 'DESC', 'DISTINCT',
+      'ALL', 'BY', 'SET', 'VALUES', 'INTO', 'UPDATE', 'DELETE', 'INSERT', 'REPLACE', 'WITH',
+      'RECURSIVE', 'OVER', 'PARTITION', 'WINDOW', 'FILTER', 'RETURNING', 'COLLATE', 'ESCAPE',
+      'INDEXED', 'FIRST', 'LAST', 'NULLS', 'TRUE', 'FALSE', 'CAST', 'CURRENT_DATE',
+      'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'BEGIN', 'COMMIT', 'ROLLBACK', 'CREATE', 'TABLE',
+      'DROP', 'ALTER', 'PRAGMA', 'EXPLAIN', 'PLAN', 'QUERY',
+    ]);
+    const TABLE_ALIAS_STOP = new Set([
+      'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'JOIN', 'LEFT', 'RIGHT', 'FULL',
+      'INNER', 'OUTER', 'CROSS', 'NATURAL', 'ON', 'USING', 'UNION', 'EXCEPT', 'INTERSECT',
+      'WINDOW', 'RETURNING', 'SET', 'VALUES', 'INDEXED', 'NOT',
+    ]);
 
-      let end = -1;
-      if (ch === "'") {
-        end = i + 1;
-        while (end < sql.length) {
-          if (sql[end] === "'") {
-            if (sql[end + 1] === "'") {
-              end += 2;
-              continue;
+    const referencedTables = new Set<string>();
+    const tablePositionTokens = new Set<number>();
+    const protectedTokens = new Set<number>();
+    // Implicit-alias protection is heuristic (a trailing projection word may
+    // instead be a multi-word display name); phrase matching may override it,
+    // but single-token translation always respects it.
+    const implicitAliasTokens = new Set<number>();
+    const qualifierToTable = new Map<string, string>();
+
+    const protectTableAliasAfter = (tablePos: number, physical: string | null): void => {
+      let aliasPos = tablePos + 1;
+      if (sigUpper(aliasPos) === 'AS') aliasPos += 1;
+      const aliasToken = sigToken(aliasPos);
+      if (!aliasToken) return;
+      if (aliasToken.kind !== 'word' && aliasToken.kind !== 'quoted') return;
+      if (depthAt[aliasPos] !== depthAt[tablePos]) return;
+      if (aliasToken.kind === 'word' && TABLE_ALIAS_STOP.has(aliasToken.text.toUpperCase())) return;
+      protectedTokens.add(aliasPos);
+      if (physical) qualifierToTable.set(decodedAt(aliasPos), physical);
+    };
+
+    const registerTableRefAt = (pos: number): string | null => {
+      const token = sigToken(pos);
+      if (!token || token.text === '(') return null;
+      if (token.kind !== 'word' && token.kind !== 'quoted') return null;
+      tablePositionTokens.add(pos);
+      const physical = this.lookupTablePhysical(decodedAt(pos));
+      if (physical) referencedTables.add(physical);
+      protectTableAliasAfter(pos, physical);
+      return physical;
+    };
+
+    // Table references after FROM / JOIN / INTO / UPDATE, plus subquery
+    // aliases after a parenthesized FROM/JOIN target.
+    for (let pos = 0; pos < sig.length; pos += 1) {
+      const token = sigToken(pos)!;
+      // Qualified prefixes anywhere also reference their table.
+      if ((token.kind === 'word' || token.kind === 'quoted') && sigText(pos + 1) === '.') {
+        const physical = this.lookupTablePhysical(decodedAt(pos));
+        if (physical) referencedTables.add(physical);
+      }
+      if (token.kind !== 'word') continue;
+      const upper = token.text.toUpperCase();
+      if (upper !== 'FROM' && upper !== 'JOIN' && upper !== 'INTO' && upper !== 'UPDATE') continue;
+      let targetPos = pos + 1;
+      if (upper === 'UPDATE' && sigUpper(targetPos) === 'OR') targetPos += 2;
+      const target = sigToken(targetPos);
+      if (!target) continue;
+      if (target.text === '(') {
+        // Derived table: protect the implicit alias after the matching `)`.
+        let depth = 0;
+        let closePos = -1;
+        for (let q = targetPos; q < sig.length; q += 1) {
+          if (sigText(q) === '(') depth += 1;
+          else if (sigText(q) === ')') {
+            depth -= 1;
+            if (depth === 0) {
+              closePos = q;
+              break;
             }
-            end += 1;
+          }
+        }
+        if (closePos >= 0) {
+          const aliasPos = sigUpper(closePos + 1) === 'AS' ? closePos + 2 : closePos + 1;
+          const aliasToken = sigToken(aliasPos);
+          if (aliasToken && (aliasToken.kind === 'word' || aliasToken.kind === 'quoted') &&
+            depthAt[aliasPos] === depthAt[targetPos] &&
+            !(aliasToken.kind === 'word' && TABLE_ALIAS_STOP.has(aliasToken.text.toUpperCase()))) {
+            protectedTokens.add(aliasPos);
+          }
+        }
+        continue;
+      }
+      registerTableRefAt(targetPos);
+    }
+
+    // FROM-list comma continuations (`FROM a, b`) reference further tables.
+    const CLAUSE_TERMINATORS = new Set([
+      'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'WINDOW', 'RETURNING',
+      'UNION', 'EXCEPT', 'INTERSECT',
+    ]);
+    for (let pos = 0; pos < sig.length; pos += 1) {
+      if (sigText(pos) !== ',') continue;
+      const depth = depthAt[pos]!;
+      let inFromList = false;
+      for (let p = pos - 1; p >= 0; p -= 1) {
+        if (depthAt[p]! < depth) break;
+        if (sigText(p) === ';') break;
+        if (depthAt[p] !== depth) continue;
+        const token = sigToken(p)!;
+        if (token.kind !== 'word') continue;
+        const upper = token.text.toUpperCase();
+        if (upper === 'FROM') {
+          inFromList = true;
+          break;
+        }
+        if (CLAUSE_TERMINATORS.has(upper)) break;
+      }
+      if (inFromList) registerTableRefAt(pos + 1);
+    }
+
+    for (const hint of options.tableHints ?? []) {
+      const physical = this.lookupTablePhysical(decodeSqlIdentifier(String(hint ?? '').trim()));
+      if (physical) referencedTables.add(physical);
+    }
+
+    // `AS <alias>` is always a definition, never a column/table reference.
+    for (let pos = 0; pos < sig.length; pos += 1) {
+      const token = sigToken(pos)!;
+      if (token.kind !== 'word' || token.text.toUpperCase() !== 'AS') continue;
+      const aliasToken = sigToken(pos + 1);
+      if (aliasToken && (aliasToken.kind === 'word' || aliasToken.kind === 'quoted')) {
+        protectedTokens.add(pos + 1);
+      }
+    }
+
+    // CTE definition names (`WITH x AS (...)`, `..., y AS (...)`): the name
+    // token before `AS (` at clause level is a definition, not a reference.
+    for (let pos = 0; pos < sig.length; pos += 1) {
+      const token = sigToken(pos)!;
+      if (token.kind !== 'word' && token.kind !== 'quoted') continue;
+      if (sigUpper(pos + 1) !== 'AS' || sigText(pos + 2) !== '(') continue;
+      protectedTokens.add(pos);
+    }
+
+    // Implicit SELECT output aliases: within each projection, a trailing
+    // word/quoted token after a complete operand expression names the output
+    // column and must never be rewritten to a physical column.
+    const SELECT_TERMINATORS = new Set([
+      'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'WINDOW',
+      'UNION', 'EXCEPT', 'INTERSECT', 'RETURNING',
+    ]);
+    const OPERAND_PREFIX_KEYWORDS = new Set([
+      'AND', 'OR', 'IN', 'IS', 'LIKE', 'GLOB', 'MATCH', 'REGEXP', 'BETWEEN', 'ESCAPE',
+      'COLLATE', 'NOT', 'THEN', 'ELSE', 'WHEN',
+    ]);
+    const ALIAS_STOPWORDS = new Set(['END', 'ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'COLLATE']);
+    for (let pos = 0; pos < sig.length; pos += 1) {
+      const token = sigToken(pos)!;
+      if (token.kind !== 'word' || token.text.toUpperCase() !== 'SELECT') continue;
+      const baseDepth = depthAt[pos]!;
+      let segStart = pos + 1;
+      if (sigUpper(segStart) === 'DISTINCT' || sigUpper(segStart) === 'ALL') segStart += 1;
+      const segments: Array<{ start: number; end: number }> = [];
+      let scan = segStart;
+      for (; scan < sig.length; scan += 1) {
+        const depth = depthAt[scan]!;
+        if (depth < baseDepth) break;
+        if (depth !== baseDepth) continue;
+        if (sigText(scan) === ',') {
+          segments.push({ start: segStart, end: scan });
+          segStart = scan + 1;
+          continue;
+        }
+        if (sigText(scan) === ';') break;
+        const scanToken = sigToken(scan)!;
+        if (scanToken.kind === 'word' && SELECT_TERMINATORS.has(scanToken.text.toUpperCase())) break;
+      }
+      segments.push({ start: segStart, end: scan });
+      for (const segment of segments) {
+        if (segment.end - segment.start < 2) continue;
+        let hasAs = false;
+        for (let i = segment.start; i < segment.end; i += 1) {
+          if (depthAt[i] === baseDepth && sigToken(i)!.kind === 'word' && sigUpper(i) === 'AS') {
+            hasAs = true;
             break;
           }
-          end += 1;
         }
-      } else if (ch === '-' && next === '-') {
-        const nl = sql.indexOf('\n', i + 2);
-        end = nl < 0 ? sql.length : nl;
-      } else if (ch === '/' && next === '*') {
-        const close = sql.indexOf('*/', i + 2);
-        end = close < 0 ? sql.length : close + 2;
-      }
-
-      if (end > i) {
-        if (i > codeStart) {
-          segments.push({ protected: false, text: sql.slice(codeStart, i) });
+        if (hasAs) continue;
+        const lastPos = segment.end - 1;
+        const lastToken = sigToken(lastPos)!;
+        if (lastToken.kind !== 'word' && lastToken.kind !== 'quoted') continue;
+        if (lastToken.kind === 'word' && ALIAS_STOPWORDS.has(lastToken.text.toUpperCase())) continue;
+        const prevToken = sigToken(lastPos - 1)!;
+        if (prevToken.text === '.') continue;
+        if (prevToken.kind === 'word' && OPERAND_PREFIX_KEYWORDS.has(prevToken.text.toUpperCase())) continue;
+        if (prevToken.kind === 'other' &&
+          (prevToken.text === '(' || '+-*/%=<>|&~!?:'.includes(prevToken.text))) {
+          continue;
         }
-        segments.push({ protected: true, text: sql.slice(i, end) });
-        i = end;
-        codeStart = end;
-      } else {
-        i += 1;
+        implicitAliasTokens.add(lastPos);
       }
     }
-    if (codeStart < sql.length) {
-      segments.push({ protected: false, text: sql.slice(codeStart) });
+
+    // Multi-word display names (whitespace-separated word tokens) match as a
+    // phrase, longest first — the token-aware equivalent of legacy
+    // longest-name-first substring replacement.
+    const phraseWordsOf = (display: string): string[] | null => {
+      const words = display.trim().split(/\s+/).filter(Boolean);
+      if (words.length < 2) return null;
+      return words.every(isSingleSqlWordToken) ? words : null;
+    };
+    const tablePhrases: Array<{ display: string; words: string[] }> = [];
+    for (const display of this.tableNameMap.keys()) {
+      const words = phraseWordsOf(display);
+      if (words) tablePhrases.push({ display: words.join(' '), words });
+    }
+    tablePhrases.sort((a, b) => b.words.length - a.words.length || b.display.length - a.display.length);
+    const columnPhraseDisplays = new Set<string>();
+    for (const entryKey of this.columnNameMap.keys()) {
+      const dotIdx = entryKey.indexOf('.');
+      if (dotIdx >= 0) columnPhraseDisplays.add(entryKey.slice(dotIdx + 1));
+    }
+    const columnPhrases: Array<{ display: string; words: string[] }> = [];
+    for (const display of columnPhraseDisplays) {
+      const words = phraseWordsOf(display);
+      if (words) columnPhrases.push({ display: words.join(' '), words });
+    }
+    columnPhrases.sort((a, b) => b.words.length - a.words.length || b.display.length - a.display.length);
+
+    const phraseMatchesAt = (pos: number, words: readonly string[]): boolean => {
+      if (pos + words.length > sig.length) return false;
+      for (let i = 0; i < words.length; i += 1) {
+        const token = sigToken(pos + i)!;
+        if (token.kind !== 'word' || token.text !== words[i]) return false;
+        if (protectedTokens.has(pos + i)) return false;
+        if (i > 0) {
+          const prev = sigToken(pos + i - 1)!;
+          if (!/^\s+$/.test(sql.slice(prev.end, token.start))) return false;
+        }
+      }
+      return true;
+    };
+
+    const replacements = new Map<number, string>();
+    const consumed = new Set<number>();
+    const formatReplacement = (token: SqlToken, physical: string): string => {
+      if (token.kind === 'quoted') {
+        const quote = token.text[0]!;
+        if (quote === '[') return `[${physical.replace(/]/g, ']]')}]`;
+        return `${quote}${physical.split(quote).join(quote + quote)}${quote}`;
+      }
+      return formatSqlIdentifier(physical);
+    };
+    const applyPhrase = (pos: number, wordCount: number, physical: string): void => {
+      const first = sigToken(pos)!;
+      replacements.set(sig[pos]!, formatReplacement(first, physical));
+      for (let i = 0; i < wordCount; i += 1) {
+        consumed.add(pos + i);
+        if (i > 0) replacements.set(sig[pos + i]!, '');
+      }
+      // Blank the whitespace separators between phrase tokens so no stray
+      // double spaces remain where the phrase used to be.
+      const firstTokenIdx = sig[pos]!;
+      const lastTokenIdx = sig[pos + wordCount - 1]!;
+      for (let idx = firstTokenIdx + 1; idx < lastTokenIdx; idx += 1) {
+        if (tokens[idx]!.kind === 'other') replacements.set(idx, '');
+      }
+    };
+
+    for (let pos = 0; pos < sig.length; pos += 1) {
+      if (consumed.has(pos)) continue;
+      const token = sigToken(pos)!;
+      if (token.kind !== 'word' && token.kind !== 'quoted') continue;
+      if (protectedTokens.has(pos)) continue;
+      if (implicitAliasTokens.has(pos)) continue;
+      const prevText = sigText(pos - 1);
+      const nextText = sigText(pos + 1);
+
+      // Multi-word phrase names in unqualified position.
+      if (token.kind === 'word' && prevText !== '.' && nextText !== '.') {
+        let applied = false;
+        if (tablePositionTokens.has(pos)) {
+          for (const phrase of tablePhrases) {
+            if (!phraseMatchesAt(pos, phrase.words)) continue;
+            const physical = this.lookupTablePhysical(phrase.display);
+            if (physical) {
+              applyPhrase(pos, phrase.words.length, physical);
+              applied = true;
+            }
+            break;
+          }
+        } else {
+          for (const phrase of columnPhrases) {
+            if (!phraseMatchesAt(pos, phrase.words)) continue;
+            const physical = this.resolveUnqualifiedColumn(phrase.display, referencedTables);
+            if (physical) {
+              applyPhrase(pos, phrase.words.length, physical);
+              applied = true;
+            }
+            break;
+          }
+          if (!applied) {
+            for (const phrase of tablePhrases) {
+              if (!phraseMatchesAt(pos, phrase.words)) continue;
+              const physical = this.lookupTablePhysical(phrase.display);
+              if (physical) {
+                applyPhrase(pos, phrase.words.length, physical);
+                applied = true;
+              }
+              break;
+            }
+          }
+        }
+        if (applied) continue;
+      }
+
+      // Function-name position (`COUNT(`, `COALESCE(` ...) is never a column.
+      if (nextText === '(') continue;
+      if (token.kind === 'word' && GUARD_KEYWORDS.has(token.text.toUpperCase())) continue;
+      const decoded = decodedAt(pos);
+
+      if (nextText === '.') {
+        // Qualifier position: translate only known table names; FROM aliases
+        // and CTE names shadow any catalog name and stay untouched.
+        if (qualifierToTable.has(decoded)) continue;
+        const physical = this.lookupTablePhysical(decoded);
+        if (physical && physical !== decoded) {
+          replacements.set(sig[pos]!, formatReplacement(token, physical));
+        }
+        continue;
+      }
+
+      if (prevText === '.') {
+        // Column position after a qualifier: resolve through that qualifier's
+        // table only — never borrow another table's same-named column.
+        const qualifierDecoded = decodedAt(pos - 2);
+        const viaAlias = qualifierToTable.get(qualifierDecoded);
+        const physicalTable = viaAlias ?? this.lookupTablePhysical(qualifierDecoded);
+        if (physicalTable) {
+          const physical = this.lookupColumnPhysical(physicalTable, decoded);
+          if (physical && physical !== decoded) {
+            replacements.set(sig[pos]!, formatReplacement(token, physical));
+          }
+          continue;
+        }
+        const physical = this.resolveUnqualifiedColumn(decoded, referencedTables);
+        if (physical && physical !== decoded) {
+          replacements.set(sig[pos]!, formatReplacement(token, physical));
+        }
+        continue;
+      }
+
+      if (tablePositionTokens.has(pos)) {
+        const physical = this.lookupTablePhysical(decoded);
+        if (physical && physical !== decoded) {
+          replacements.set(sig[pos]!, formatReplacement(token, physical));
+        }
+        continue;
+      }
+
+      // General position: columns first (contextually disambiguated), then
+      // table names anywhere (legacy behavior for bare table references).
+      const columnPhysical = this.resolveUnqualifiedColumn(decoded, referencedTables);
+      if (columnPhysical && columnPhysical !== decoded) {
+        replacements.set(sig[pos]!, formatReplacement(token, columnPhysical));
+        continue;
+      }
+      const tablePhysical = this.lookupTablePhysical(decoded);
+      if (tablePhysical && tablePhysical !== decoded) {
+        replacements.set(sig[pos]!, formatReplacement(token, tablePhysical));
+      }
     }
 
-    const sortedTables = [...this.tableNameMap.entries()].sort((a, b) => b[0].length - a[0].length);
-    const sortedColumns = [...this.columnNameMap.entries()]
-      .map(([key, physical]) => {
-        const dotIdx = key.indexOf('.');
-        return { display: key.slice(dotIdx + 1), physical };
-      })
-      .sort((a, b) => b.display.length - a.display.length);
-
-    return segments
-      .map(seg => {
-        if (seg.protected) return seg.text;
-        let out = seg.text;
-        for (const [display, physical] of sortedTables) {
-          if (out.includes(display)) {
-            out = out.split(display).join(physical);
-          }
-        }
-        for (const { display, physical } of sortedColumns) {
-          if (out.includes(display)) {
-            out = out.split(display).join(physical);
-          }
-        }
-        return out;
-      })
-      .join('');
+    if (replacements.size === 0) return sql;
+    return tokens.map((token, idx) => replacements.get(idx) ?? token.text).join('');
   }
 }
 
@@ -1356,7 +2067,7 @@ function executeOrmChain(
         if (rawExpr.includes(';')) {
           return { ok: false, error: '[ORM] having expression must not contain a semicolon' };
         }
-        havingExpr = options.nameMapper.translateSql(rawExpr.trim());
+        havingExpr = options.nameMapper.translateSql(rawExpr.trim(), { tableHints: [physicalTable] });
         break;
       }
       case 'orderBy': {
@@ -1443,7 +2154,7 @@ function executeOrmChain(
     case 'value': {
       const rawExpr = String(terminal.args[0] ?? '').trim();
       if (!rawExpr) return { ok: false, error: 'ORM value() requires an expression argument' };
-      const translatedExpr = options.nameMapper.translateSql(rawExpr);
+      const translatedExpr = options.nameMapper.translateSql(rawExpr, { tableHints: [physicalTable] });
       sql = `SELECT ${translatedExpr} FROM ${quotedTable}${whereSql}${groupHavingSql}${orderClause}${limitOffsetSql()}`;
       resultKind = 'value';
       break;

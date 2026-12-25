@@ -116,6 +116,45 @@ describe('SqliteEngine (real sql.js WASM)', () => {
     ]);
   });
 
+  it('adds Chinese diagnostics and UNIQUE guidance to batch failures while preserving raw SQLite messages (W6-A #61)', async () => {
+    const engine = await createOpenEngine();
+    engine.run('CREATE TABLE items2 (row_id INTEGER PRIMARY KEY, code TEXT UNIQUE);');
+    engine.run("INSERT INTO items2 (row_id, code) VALUES (1, 'A');");
+
+    const capture = (statements: string[]): string => {
+      try {
+        engine.runBatch(statements);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      return '';
+    };
+
+    // Duplicate row_id: raw SQLite text preserved + Chinese remedy (UPDATE / INSERT OR REPLACE).
+    const rowIdError = capture(["INSERT INTO items2 (row_id, code) VALUES (1, 'B');"]);
+    expect(rowIdError).toContain('Statement #1 failed');
+    expect(rowIdError).toContain('第 1 条语句失败');
+    expect(rowIdError).toContain('UNIQUE constraint failed: items2.row_id');
+    expect(rowIdError).toContain('row_id');
+    expect(rowIdError).toContain('UPDATE');
+    expect(rowIdError).toContain('INSERT OR REPLACE');
+
+    // Duplicate unique business key: guidance mentions the conflicted key.
+    const codeError = capture(["INSERT INTO items2 (row_id, code) VALUES (2, 'A');"]);
+    expect(codeError).toContain('UNIQUE constraint failed: items2.code');
+    expect(codeError).toContain('items2.code');
+    expect(codeError).toContain('INSERT OR REPLACE');
+    expect(codeError).toContain('更新已有行');
+
+    // Non-UNIQUE failures keep the raw message verbatim (e.g. datatype mismatch).
+    const mismatchError = capture(["INSERT INTO items2 (row_id, code) VALUES ('not-a-number', 'C');"]);
+    expect(mismatchError).toContain('Statement #1 failed');
+    expect(mismatchError).toContain('datatype mismatch');
+
+    // Failed batches rolled back: only the seed row remains.
+    expect(engine.query('SELECT row_id, code FROM items2 ORDER BY row_id ASC;').values).toEqual([[1, 'A']]);
+  });
+
   it('supports nested transactions via savepoints with partial rollback', async () => {
     const engine = await createOpenEngine();
     engine.run('CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT NOT NULL);');

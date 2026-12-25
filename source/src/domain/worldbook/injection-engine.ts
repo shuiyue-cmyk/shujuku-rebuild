@@ -20,8 +20,15 @@ import {
   type TableCellValue,
   type TableSheet,
 } from '../../core/table-model';
+import {
+  getFixedPlacementDefaultsForTable,
+  type FixedPlacementDefaults,
+} from '../../infra/persistence/codec';
 import type { WorldbookSyncResult } from '../m4-contracts';
 import { filterFlightModeHiddenRows } from '../table/flight-mode';
+
+export { getFixedPlacementDefaultsForTable };
+export type { FixedPlacementDefaults };
 import {
   isDatabaseGeneratedEntry,
   isProtectedAgentEntry,
@@ -58,6 +65,39 @@ export interface WorldbookEntryDraft {
 }
 
 const DEFAULT_ORDER = 10000;
+
+/** Legacy `d681465c` generic entry placement default. */
+export const DEFAULT_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 2,
+  order: 10000,
+};
+
+/** Legacy `d681465c` generic extra-index placement default (order 10010). */
+export const DEFAULT_EXTRA_INDEX_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 2,
+  order: 10010,
+};
+
+/** Legacy `d681465c` global readable-entry placement (mate 99981). */
+export const LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99981,
+};
+
+/** Legacy `d681465c` global wrapper placement (mate 99980). */
+export const LEGACY_GLOBAL_WRAPPER_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99980,
+};
+
+function isGlobalDataTableName(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed === '全局数据表' || trimmed === '全局表';
+}
 
 function formatCell(value: TableCellValue | undefined): string {
   if (value === null || value === undefined) return '';
@@ -192,16 +232,53 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-function normalizePlacement(placement: PlacementConfig): {
+/**
+ * Resolves a placement against `fallback` field by field: present fields
+ * (including explicit legacy aliases such as `before_char`) are honored
+ * verbatim, and only missing/invalid fields fall back. The fallback is the
+ * per-context legacy default (per-table fixed pair for special tables,
+ * generic entry/extra-index defaults otherwise, legacy global pair for the
+ * combined readable export) — never a flat `at_depth_as_system`/2/10000 for
+ * every context.
+ */
+function normalizePlacement(
+  placement: PlacementConfig | undefined | null,
+  fallback: PlacementConfig = DEFAULT_ENTRY_PLACEMENT,
+): {
   position: string;
   depth: number;
   order: number;
 } {
+  const raw: PlacementConfig | Record<string, unknown> =
+    placement !== null && typeof placement === 'object' ? placement : {};
+  const positionRaw = raw['position'];
+  const depthRaw = raw['depth'];
+  const orderRaw = raw['order'];
+  const depthValue = typeof depthRaw === 'number'
+    ? depthRaw
+    : (typeof depthRaw === 'string' && depthRaw.trim() !== '' ? Number(depthRaw) : Number.NaN);
+  const orderValue = typeof orderRaw === 'number'
+    ? orderRaw
+    : (typeof orderRaw === 'string' && orderRaw.trim() !== '' ? Number(orderRaw) : Number.NaN);
   return {
-    position: placement.position || 'at_depth_as_system',
-    depth: Number.isFinite(placement.depth) ? placement.depth : 2,
-    order: Number.isFinite(placement.order) ? Math.floor(placement.order) : DEFAULT_ORDER,
+    position: typeof positionRaw === 'string' && positionRaw.trim() !== ''
+      ? positionRaw
+      : fallback.position,
+    depth: Number.isFinite(depthValue) ? depthValue : fallback.depth,
+    order: Number.isFinite(orderValue) ? Math.floor(orderValue) : fallback.order,
   };
+}
+
+/**
+ * Resolves a fixed (special-table) placement: fully honored when present,
+ * filled field-by-field from the table's legacy fixed defaults when missing.
+ */
+function resolveFixedPlacement(
+  placement: PlacementConfig | undefined | null,
+  defaults: FixedPlacementDefaults,
+  kind: 'entry' | 'index',
+): { position: string; depth: number; order: number } {
+  return normalizePlacement(placement, defaults[kind]);
 }
 
 const MANAGED_RAW_COMPARE_KEYS = [
@@ -332,7 +409,12 @@ export class WorldbookInjectionEngine {
     const constant = entryType !== 'keyword' && entryType !== 'selective';
     const selective = entryType === 'selective';
     const preventRecursion = Boolean(cfg.preventRecursion);
-    const mainPlacement = normalizePlacement(cfg.entryPlacement);
+    const fixedDefaults = getFixedPlacementDefaultsForTable(sheet.name);
+    const isGlobalTable = isGlobalDataTableName(sheet.name);
+    const mainPlacement = normalizePlacement(
+      cfg.entryPlacement,
+      isGlobalTable ? fixedDefaults.entry : DEFAULT_ENTRY_PLACEMENT,
+    );
     const template = (cfg.sqlInjectionTemplate?.trim() || cfg.injectionTemplate.trim());
 
     const drafts: WorldbookEntryDraft[] = [];
@@ -352,7 +434,7 @@ export class WorldbookInjectionEngine {
             content: tableText,
           }, this.logger)
         : tableText;
-      const placement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
+      const placement = resolveFixedPlacement(cfg.fixedEntryPlacement, fixedDefaults, 'entry');
       drafts.push({
         comment: `${isoPrefix}TavernDB-ACU-OutlineTable`,
         content,
@@ -379,8 +461,8 @@ export class WorldbookInjectionEngine {
 
     // Special 2: Summary table (`MemoryStart` / `总结条目N` / `MemoryEnd` + optional `纪要索引`)
     if (isSummaryTableSheet(sheet)) {
-      const summaryPlacement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
-      const indexPlacement = normalizePlacement(cfg.fixedIndexPlacement ?? cfg.extraIndexPlacement);
+      const summaryPlacement = resolveFixedPlacement(cfg.fixedEntryPlacement, fixedDefaults, 'entry');
+      const indexPlacement = resolveFixedPlacement(cfg.fixedIndexPlacement, fixedDefaults, 'index');
       const keywordColIdx = projected.headers.indexOf('编码索引');
       if (keywordColIdx < 0) {
         // Legacy throws here; as a safe fallback we log and emit nothing for
@@ -488,7 +570,7 @@ export class WorldbookInjectionEngine {
       }
 
       if (cfg.extraIndexEnabled) {
-        const idxPlacement = normalizePlacement(cfg.fixedIndexPlacement ?? cfg.extraIndexPlacement);
+        const idxPlacement = resolveFixedPlacement(cfg.fixedIndexPlacement, fixedDefaults, 'index');
         const indexCols = cfg.extraIndexColumns.map(c => c.trim()).filter(Boolean);
         const idxHeaders = indexCols.length > 0
           ? indexCols.filter(c => projected.headers.includes(c))
@@ -535,8 +617,8 @@ export class WorldbookInjectionEngine {
 
     // Special 3: Important Persons table (`PersonsHeader` / `重要人物条目N` / `ImportantPersonsIndex`)
     if (isImportantPersonsTableSheet(sheet)) {
-      const entryPlacement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
-      const indexPlacement = normalizePlacement(cfg.fixedIndexPlacement ?? cfg.extraIndexPlacement);
+      const entryPlacement = resolveFixedPlacement(cfg.fixedEntryPlacement, fixedDefaults, 'entry');
+      const indexPlacement = resolveFixedPlacement(cfg.fixedIndexPlacement, fixedDefaults, 'index');
       const nameColIdx = projected.headers.indexOf('姓名') !== -1
         ? projected.headers.indexOf('姓名')
         : projected.headers.indexOf('角色名');
@@ -744,7 +826,10 @@ export class WorldbookInjectionEngine {
     }
 
     if (cfg.extraIndexEnabled) {
-      const indexEntryName = cfg.extraIndexEntryName.trim() || `${baseEntryName}-索引`;
+      // Legacy default (`d681465c` buildDefaultExportConfig): `${tableName}-索引`
+      // when the configured extra-index entry name is empty.
+      const indexEntryName = cfg.extraIndexEntryName.trim()
+        || `${sheet.name.trim() || baseEntryName}-索引`;
       const requestedCols = cfg.extraIndexColumns
         .map(c => c.trim())
         .filter(c => c.length > 0 && c !== 'row_id');
@@ -784,7 +869,10 @@ export class WorldbookInjectionEngine {
               content: indexTable,
             }, this.logger)
           : indexTable;
-        const indexPlacement = normalizePlacement(cfg.extraIndexPlacement);
+        const indexPlacement = normalizePlacement(
+          cfg.extraIndexPlacement,
+          isGlobalTable ? fixedDefaults.index : DEFAULT_EXTRA_INDEX_PLACEMENT,
+        );
 
         drafts.push({
           comment: `${prefix}${indexEntryName}`,
@@ -1028,8 +1116,14 @@ export class WorldbookInjectionEngine {
     if (options?.includeCombinedReadableExport && combinedSections.length > 0) {
       const isoPrefix = buildIsolationPrefix(isolationKey);
       const normalizedIso = (isolationKey ?? '').trim();
-      const readablePlacement = normalizePlacement(effectiveCatalog.mate.globalInjectionConfig.readableEntryPlacement);
-      const wrapperPlacement = normalizePlacement(effectiveCatalog.mate.globalInjectionConfig.wrapperPlacement);
+      const readablePlacement = normalizePlacement(
+        effectiveCatalog.mate.globalInjectionConfig?.readableEntryPlacement,
+        LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT,
+      );
+      const wrapperPlacement = normalizePlacement(
+        effectiveCatalog.mate.globalInjectionConfig?.wrapperPlacement,
+        LEGACY_GLOBAL_WRAPPER_PLACEMENT,
+      );
       const wrapperStartOrder = this.allocConsecutiveOrderBlock(usedOrders, wrapperPlacement.order, 3);
 
       desiredEntries.push({

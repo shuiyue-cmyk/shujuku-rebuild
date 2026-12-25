@@ -464,15 +464,15 @@ describe('W2-D recall regressions', () => {
       expect(builtin.error).toContain('API Key');
     });
 
-    it('rejects unsafe/userinfo URLs without calling fetch, and sanitizes keys', async () => {
+    it('rejects cloud-metadata/userinfo URLs without calling fetch, allows LAN relays, and sanitizes keys', async () => {
       const fetchMock = vi.fn<typeof fetch>();
       const client = new DecisionApiClient({ fetchFn: fetchMock });
-      const privateUrl = await client.postDecisionJson(
-        { url: 'https://192.168.1.10/decide', apiKey: 'k', model: 'm', provider: 'custom' },
+      const metadataUrl = await client.postDecisionJson(
+        { url: 'http://169.254.169.254/latest/meta-data', apiKey: 'k', model: 'm', provider: 'custom' },
         {},
       );
-      expect(privateUrl.ok).toBe(false);
-      expect(privateUrl.error).toContain('Private');
+      expect(metadataUrl.ok).toBe(false);
+      expect(metadataUrl.error).toMatch(/metadata|Link-local|Cloud|169\.254/i);
       const userinfo = await client.postDecisionJson(
         { url: 'https://user:pass@example.com/decide', apiKey: 'k', model: 'm', provider: 'custom' },
         {},
@@ -480,6 +480,15 @@ describe('W2-D recall regressions', () => {
       expect(userinfo.error).toContain('Key 栏');
       expect(fetchMock).not.toHaveBeenCalled();
       expect(sanitizeDecisionApiKey('sk-ab\r\ncd\0ef ')).toBe('sk-abcdef');
+
+      // LAN self-hosted relays (e.g. TauriTavern local OneAPI/Ollama) are allowed.
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ answers: {} }), { status: 200 }));
+      const lanUrl = await client.postDecisionJson(
+        { url: 'http://192.168.1.10:3000/decide', apiKey: 'k', model: 'm', provider: 'custom' },
+        {},
+      );
+      expect(lanUrl.ok).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it('OpenRouter model list keeps only decision models and marks free pricing', async () => {

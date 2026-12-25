@@ -3,7 +3,14 @@ import type { ChatMessageRecord } from '@core/contracts';
 import { createEmptySheet, deepCloneTableCatalog } from '@core/table-model';
 import type { TableCatalog, TableMate, TableSheet } from '@core/table-model';
 import { LegacySettingsMigrator, getLegacyProfileSettingsKey } from '@infra/migration';
-import { LegacyChatImporter } from '@infra/migration/chat-migrator';
+import { LegacyChatImporter, repairLegacyAutoMergedRowTails } from '@infra/migration/chat-migrator';
+import {
+  LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT,
+  LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT,
+  LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT,
+  applyLegacyAgentWorldbookStateToSettings,
+  extractLegacyAgentWorldbookState,
+} from '@infra/migration/settings-migrator';
 import { UnifiedChatPersistence } from '@infra/migration/unified-chat-loader';
 import { UdbV3JournalStore } from '@infra/persistence/journal-store';
 import { UDB_V3_FORMAT_VERSION } from '@infra/persistence/types';
@@ -52,6 +59,16 @@ function createChat(count: number): ChatMessageRecord[] {
     chat.push({ name: i % 2 === 0 ? 'User' : 'Assistant', is_user: i % 2 === 0, mes: `m${i}` });
   }
   return chat;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(entry);
+    }
+    Object.freeze(value);
+  }
+  return value;
 }
 
 function rawSheet(sheetKey: string, name: string, rows: unknown[], orderNo = 0): Record<string, unknown> {
@@ -735,5 +752,282 @@ describe('W1-C sqlite engine: shared runtime + runMany (P1-2/P1-3)', () => {
       a.dispose();
       b.dispose();
     }
+  });
+});
+
+describe('W6-C #9 seedRows auto_merged overflow repair', () => {
+  it('repairs BOTH content and seedRows tails while leaving other widths untouched', () => {
+    const data: Record<string, unknown> = {
+      mate: { type: 'chatSheets', version: 2 },
+      sheet_chars: {
+        content: [
+          ['row_id', '姓名', '位置'],
+          ['1', '林黛玉', '潇湘馆', 'auto_merged'],
+          ['2', '薛宝钗', '蘅芜苑'],
+          ['3', '宽行', 'x', 'extra', 'auto_merged'],
+        ],
+        seedRows: [
+          ['seed_1', '种子甲', '种子地', 'auto_merged'],
+          ['seed_2', '种子乙', '种子地二'],
+        ],
+      },
+      sheet_empty: { content: [['row_id']], seedRows: [] },
+    };
+
+    const changed = repairLegacyAutoMergedRowTails(data);
+
+    expect(changed).toEqual(['sheet_chars']);
+    const sheet = data['sheet_chars'] as { content: string[][]; seedRows: string[][] };
+    expect(sheet.content).toEqual([
+      ['row_id', '姓名', '位置'],
+      ['1', '林黛玉', '潇湘馆'],
+      ['2', '薛宝钗', '蘅芜苑'],
+      ['3', '宽行', 'x', 'extra', 'auto_merged'],
+    ]);
+    expect(sheet.seedRows).toEqual([
+      ['seed_1', '种子甲', '种子地'],
+      ['seed_2', '种子乙', '种子地二'],
+    ]);
+    // Idempotent: a second pass changes nothing.
+    expect(repairLegacyAutoMergedRowTails(data)).toEqual([]);
+  });
+
+  it('repairs seedRows during LegacyChatImporter Era1 import', async () => {
+    const importer = new LegacyChatImporter({ createSqliteEngine: () => new SqliteEngine(), clock: fixedClock });
+    const sheet = rawSheet('sheet_chars', '角色表', [
+      ['row_id', '姓名', '位置'],
+      ['1', '林黛玉', '潇湘馆', 'auto_merged'],
+    ]);
+    sheet['seedRows'] = [
+      ['seed_1', '种子角色', '种子地', 'auto_merged'],
+      ['seed_2', '种子二号', '种子地二'],
+    ];
+    const chat: ChatMessageRecord[] = [
+      { name: 'System', is_user: false, mes: 'init' },
+      { name: 'AI', is_user: false, mes: 'floor1', TavernDB_ACU_Data: { sheet_chars: sheet } },
+    ];
+
+    const slot = await importer.importChatSlot(chat, '');
+    const imported = slot.catalog!['sheet_chars'] as TableSheet;
+    expect(imported.content).toEqual([
+      ['row_id', '姓名', '位置'],
+      ['1', '林黛玉', '潇湘馆'],
+    ]);
+    expect(imported.seedRows).toEqual([
+      ['seed_1', '种子角色', '种子地'],
+      ['seed_2', '种子二号', '种子地二'],
+    ]);
+    // Input chat rows are not mutated by the repair.
+    const sourceRows = (sheet['content'] as string[][])[1]!;
+    expect(sourceRows[sourceRows.length - 1]).toBe('auto_merged');
+  });
+
+  it('repairs seedRows in TableHeaderGuide sheet-guide entries', () => {
+    const importer = new LegacyChatImporter({ createSqliteEngine: () => new SqliteEngine(), clock: fixedClock });
+    const chat: ChatMessageRecord[] = [
+      {
+        name: 'System',
+        is_user: false,
+        mes: 'init',
+        TavernDB_ACU_TableHeaderGuide: {
+          version: 1,
+          tags: {
+            '': {
+              headers: [
+                {
+                  uid: 'sheet_chars',
+                  name: '角色表',
+                  headers: ['row_id', '姓名', '位置'],
+                  seedRows: [['seed_1', '种子角色', '种子地', 'auto_merged']],
+                },
+              ],
+            },
+          },
+        },
+      },
+    ];
+
+    const meta = importer.extractLegacyChatMeta(chat);
+    expect(meta?.sheetGuides['']?.sheets[0]?.seedRows).toEqual([
+      ['seed_1', '种子角色', '种子地'],
+    ]);
+  });
+});
+
+describe('W6-C #42 legacy Agent worldbook hidden-entry migration', () => {
+  const controlV2 = {
+    mode: 'agent',
+    agentApiPreset: '深求',
+    worldbookScope: { source: 'manual', manualSelection: ['书A'] },
+  };
+  const snapshotV2 = {
+    active: true,
+    selectionSignature: 'sig-a',
+    createdAt: 5,
+    books: {
+      书A: [{ uid: 1, previousEnabled: true, previousKeys: ['k1'] }],
+    },
+  };
+  function configEntry(uid: number, updatedAt: number, control: unknown, snapshot?: unknown): Record<string, unknown> {
+    return {
+      uid,
+      comment: LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT,
+      content: JSON.stringify({
+        version: 2,
+        kind: 'agent_worldbook_state',
+        updatedAt,
+        identity: { marker: LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT, stateEntryUid: uid, hostBookName: '书A' },
+        control,
+        ...(snapshot !== undefined ? { snapshot } : {}),
+      }),
+    };
+  }
+
+  it('extracts v2 control + takeover snapshot + greenlight refs read-only from frozen entries', () => {
+    const entries = deepFreeze([
+      configEntry(7, 100, controlV2, snapshotV2),
+      {
+        // Stale standalone snapshot must not shadow the usable v2 snapshot.
+        uid: 8,
+        comment: LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT,
+        content: JSON.stringify({ active: true, books: { 旧书: [{ uid: 9 }] } }),
+      },
+      {
+        uid: 10,
+        comment: LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT,
+        content: JSON.stringify([
+          { bookName: '书A', uid: 1, reason: 'ok' },
+          { bookName: '书A', uid: 1, reason: 'dup' },
+          { uid: 2 },
+        ]),
+      },
+      { uid: 11, comment: '普通条目', content: 'hello' },
+    ]);
+
+    const state = extractLegacyAgentWorldbookState(entries, { hostBookName: '书A' });
+
+    expect(state).not.toBeNull();
+    expect(state!.control).toEqual(controlV2);
+    expect(state!.snapshot).toEqual(snapshotV2);
+    expect(state!.finalGenerationGreenlights).toEqual([
+      { bookName: '书A', uid: 1, reason: 'ok' },
+      { bookName: '书A', uid: 2 },
+    ]);
+    expect(state!.agentFinalGenerationGreenlights).toEqual(state!.finalGenerationGreenlights);
+    expect(state!.hostBookName).toBe('书A');
+    expect(state!.updatedAt).toBe(100);
+    expect(state!.duplicateCount).toBe(0);
+  });
+
+  it('selects the best duplicate config candidate (identity uid agreement + newest wins)', () => {
+    const entries = [
+      configEntry(1, 1, { mode: 'passive' }, snapshotV2),
+      configEntry(2, 9, { mode: 'agent', agentApiPreset: '新预设' }, snapshotV2),
+    ];
+    const state = extractLegacyAgentWorldbookState(entries);
+    expect(state!.control).toEqual({ mode: 'agent', agentApiPreset: '新预设' });
+    expect(state!.duplicateCount).toBe(1);
+    expect(state!.updatedAt).toBe(9);
+  });
+
+  it('extracts v1 config plus a standalone wrapped snapshot and object-wrapped greenlights', () => {
+    const entries = [
+      {
+        uid: 3,
+        comment: LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT,
+        content: JSON.stringify({
+          version: 1,
+          kind: 'agent_worldbook_config',
+          updatedAt: 42,
+          control: { mode: 'passive', agentSkillApiPreset: '技能预设' },
+        }),
+      },
+      {
+        uid: 4,
+        comment: LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT,
+        content: JSON.stringify({ snapshot: snapshotV2 }),
+      },
+      {
+        uid: 5,
+        comment: LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT,
+        content: JSON.stringify({ greenlights: [{ bookName: '书B', uid: 'u-1' }] }),
+      },
+    ];
+
+    const state = extractLegacyAgentWorldbookState(entries);
+    expect(state!.control).toEqual({ mode: 'passive', agentSkillApiPreset: '技能预设' });
+    expect(state!.snapshot).toEqual(snapshotV2);
+    expect(state!.finalGenerationGreenlights).toEqual([{ bookName: '书B', uid: 'u-1' }]);
+  });
+
+  it('returns null when no Agent state is present', () => {
+    expect(extractLegacyAgentWorldbookState([])).toBeNull();
+    expect(extractLegacyAgentWorldbookState(null)).toBeNull();
+    expect(extractLegacyAgentWorldbookState([{ uid: 1, comment: '无关', content: '{}' }])).toBeNull();
+    expect(extractLegacyAgentWorldbookState('not-entries')).toBeNull();
+  });
+
+  it('applies extracted state copy-if-absent without overwriting migrated Agent state', () => {
+    const state = extractLegacyAgentWorldbookState([
+      configEntry(7, 100, controlV2, snapshotV2),
+    ]);
+    const settings: Record<string, unknown> = {
+      sections: { agentWorldbookControl: { mode: 'passive' } },
+    };
+    expect(applyLegacyAgentWorldbookStateToSettings(settings, state)).toBe(true);
+    const sections = settings['sections'] as Record<string, unknown>;
+    expect(sections['agentWorldbookControl']).toEqual({ mode: 'passive' });
+    expect(sections['agentWorldbookControlSnapshot']).toEqual(snapshotV2);
+  });
+
+  it('integrates into LegacySettingsMigrator via per-book worldbook entries (read-only)', () => {
+    const entriesByBook = deepFreeze({ 书A: [configEntry(7, 100, controlV2, snapshotV2)] });
+    const namespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: { sections: {} },
+    };
+    const bundle = new LegacySettingsMigrator().migrateFromRawNamespace(namespace, {
+      agentWorldbookEntriesByBook: entriesByBook,
+    });
+    const sections = bundle.profiles['']!.settings!['sections'] as Record<string, unknown>;
+    expect(sections['agentWorldbookControl']).toEqual(controlV2);
+    expect(sections['agentWorldbookControlSnapshot']).toEqual(snapshotV2);
+  });
+
+  it('integrates entries embedded in the raw namespace and records the source key', () => {
+    const namespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: {},
+      agentWorldbookEntries: [configEntry(7, 100, controlV2, snapshotV2)],
+    };
+    const bundle = new LegacySettingsMigrator().migrateFromRawNamespace(namespace);
+    expect(bundle.found).toBe(true);
+    expect(bundle.sourceKeysRead).toContain('agentWorldbookEntries');
+    const sections = bundle.profiles['']!.settings!['sections'] as Record<string, unknown>;
+    expect(sections['agentWorldbookControl']).toEqual(controlV2);
+    expect(sections['agentWorldbookControlSnapshot']).toEqual(snapshotV2);
+  });
+
+  it('does not overwrite plotSettings-migrated Agent control, but fills the missing snapshot', () => {
+    const namespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: {
+        plotSettings: { agentWorldbookControl: { mode: 'passive' } },
+      },
+    };
+    const migrator = new LegacySettingsMigrator({
+      agentWorldbookEntries: [configEntry(7, 100, controlV2, snapshotV2)],
+    });
+    const bundle = migrator.migrateFromRawNamespace(namespace);
+    const sections = bundle.profiles['']!.settings!['sections'] as Record<string, unknown>;
+    expect(sections['agentWorldbookControl']).toEqual({ mode: 'passive' });
+    expect(sections['agentWorldbookControlSnapshot']).toEqual(snapshotV2);
+  });
+
+  it('synthesizes a default-slot profile when only hidden Agent entries exist', () => {
+    const bundle = new LegacySettingsMigrator().migrateFromRawNamespace({}, {
+      agentWorldbookEntries: [configEntry(7, 100, controlV2, snapshotV2)],
+    });
+    expect(bundle.found).toBe(true);
+    const sections = bundle.profiles['']!.settings!['sections'] as Record<string, unknown>;
+    expect(sections['agentWorldbookControl']).toEqual(controlV2);
+    expect(sections['agentWorldbookControlSnapshot']).toEqual(snapshotV2);
   });
 });

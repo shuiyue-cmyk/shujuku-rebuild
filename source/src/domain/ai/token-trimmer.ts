@@ -3,9 +3,12 @@
  * context-limit message trimming.
  *
  * Semantics restored from `d681465c` (`context-limit-trimmer.ts`): when a preset
- * `contextLimitTokens` is exceeded, trimmable content is shed FIRST; conversation
- * messages are only a fallback and the output reserve may never consume the whole
- * budget (the legacy default `maxTokens: 60000` against `contextLimitTokens: 32768`
+ * `contextLimitTokens` is exceeded, trimmable content is shed FIRST — the 5-tier
+ * worldbook priority random minimal reduction (`agent_skill` → extra greenlight
+ * → main greenlight → extra bluelight → main bluelight) when structured tier
+ * metadata is provided, otherwise `trimmable` blocks; conversation messages are
+ * only a fallback and the output reserve may never consume the whole budget
+ * (the legacy default `maxTokens: 60000` against `contextLimitTokens: 32768`
  * used to collapse the budget to 0 and keep only the last message).
  *
  * Pure functions only. Zero global mutable state.
@@ -93,9 +96,244 @@ function stripLargestTrimmableSegment(content: string): string | null {
   return `${content.slice(0, best.index)}${content.slice(best.index + best.length)}`;
 }
 
+// ─── 5-tier worldbook priority trimming (legacy `d681465c` semantics) ───────
+
+/**
+ * Worldbook trim tiers in drop order (least valuable first):
+ * `agent_skill` (agent-greenlit entries) → extra greenlight → main-book
+ * greenlight → extra bluelight (constant) → main-book bluelight (constant,
+ * dropped last). Mirrors legacy `ContextTrimTier_ACU`.
+ */
+export type ContextTrimTier =
+  | 'agent_skill'
+  | 'additional_green'
+  | 'primary_green'
+  | 'additional_blue'
+  | 'primary_blue';
+
+export const CONTEXT_TRIM_TIER_ORDER: readonly ContextTrimTier[] = [
+  'agent_skill',
+  'additional_green',
+  'primary_green',
+  'additional_blue',
+  'primary_blue',
+];
+
+export const CONTEXT_TRIM_TIER_LABELS: Readonly<Record<ContextTrimTier, string>> = {
+  agent_skill: 'Agent Skill',
+  additional_green: '附加绿灯',
+  primary_green: '主书绿灯',
+  additional_blue: '附加蓝灯',
+  primary_blue: '主书蓝灯',
+};
+
+const CONTEXT_TRIM_TIER_SET: ReadonlySet<string> = new Set(CONTEXT_TRIM_TIER_ORDER);
+
+function isContextTrimTier(value: unknown): value is ContextTrimTier {
+  return typeof value === 'string' && CONTEXT_TRIM_TIER_SET.has(value);
+}
+
+export interface TierTrimItem {
+  readonly id: string;
+  readonly tokens: number;
+}
+
+/**
+ * A chat message carrying structured worldbook tier metadata at runtime
+ * (`worldbookTier`, or the legacy alias field `trimTier`). The canonical
+ * typed path is `TrimMessagesOptions.worldbookTiers`; runtime fields are
+ * honored for callers that tag rendered worldbook messages directly.
+ */
+export interface AiChatMessageWithWorldbookTier extends AiChatMessage {
+  readonly worldbookTier?: ContextTrimTier;
+  readonly trimTier?: ContextTrimTier;
+}
+
+function readRuntimeWorldbookTier(message: AiChatMessage): ContextTrimTier | undefined {
+  const record = message as unknown as Record<string, unknown>;
+  const primary = record['worldbookTier'];
+  if (isContextTrimTier(primary)) return primary;
+  const alias = record['trimTier'];
+  return isContextTrimTier(alias) ? alias : undefined;
+}
+
+function pickRandomIndex(length: number, rng: () => number): number {
+  if (length <= 1) return 0;
+  const raw = Number(rng());
+  const clamped = Number.isFinite(raw) ? Math.min(0.999999999999, Math.max(0, raw)) : 0;
+  return Math.floor(clamped * length);
+}
+
+/**
+ * Within one tier, picks the FEWEST entries whose combined tokens reach
+ * `neededTokens`, choosing randomly among minimal combinations (legacy
+ * `selectMinimalRandomDropsForTier_ACU`). If the whole tier cannot reach
+ * `neededTokens`, every positive-token item is returned.
+ */
+export function selectMinimalRandomDropsForTier(
+  items: readonly TierTrimItem[],
+  neededTokens: number,
+  rng: () => number = Math.random,
+): string[] {
+  if (!Array.isArray(items) || items.length === 0 || !Number.isFinite(neededTokens) || neededTokens <= 0) {
+    return [];
+  }
+  const positive = items.filter(item => item && item.id && Number.isFinite(item.tokens) && item.tokens > 0);
+  if (positive.length === 0) return [];
+
+  const totalTokens = positive.reduce((sum, item) => sum + item.tokens, 0);
+  if (totalTokens <= neededTokens) {
+    return positive.map(item => item.id);
+  }
+
+  const desc = [...positive].sort((a, b) => b.tokens - a.tokens);
+  let kMin = 0;
+  let acc = 0;
+  for (const item of desc) {
+    acc += item.tokens;
+    kMin += 1;
+    if (acc >= neededTokens) break;
+  }
+
+  if (kMin <= 1) {
+    const singles = desc.filter(item => item.tokens >= neededTokens);
+    const chosen = singles[pickRandomIndex(singles.length, rng)];
+    return chosen ? [chosen.id] : [];
+  }
+
+  if (kMin === 2) {
+    const asc = [...positive].sort((a, b) => a.tokens - b.tokens);
+    const n = asc.length;
+    const minPartner = new Array<number>(n).fill(n);
+    let right = n - 1;
+    let totalPairs = 0;
+    for (let i = 0; i < n - 1; i += 1) {
+      const current = asc[i];
+      if (!current) continue;
+      while (right > i + 1) {
+        const partner = asc[right - 1];
+        if (!partner || current.tokens + partner.tokens < neededTokens) break;
+        right -= 1;
+      }
+      const startJ = Math.max(i + 1, right);
+      const startItem = asc[startJ];
+      if (startItem && current.tokens + startItem.tokens >= neededTokens) {
+        minPartner[i] = startJ;
+        totalPairs += n - startJ;
+      }
+    }
+    if (totalPairs > 0) {
+      let targetRank = pickRandomIndex(totalPairs, rng);
+      for (let i = 0; i < n - 1; i += 1) {
+        const minPartnerValue = minPartner[i] ?? n;
+        const count = minPartnerValue < n ? n - minPartnerValue : 0;
+        if (targetRank < count) {
+          const j = minPartnerValue + targetRank;
+          const first = asc[i];
+          const second = asc[j];
+          if (first && second) return [first.id, second.id];
+          break;
+        }
+        targetRank -= count;
+      }
+    }
+    const first = desc[0];
+    const second = desc[1];
+    return first && second ? [first.id, second.id] : [];
+  }
+
+  const pool = [...desc];
+  const picked: string[] = [];
+  let remainingNeeded = neededTokens;
+  for (let slotsLeft = kMin; slotsLeft > 0; slotsLeft -= 1) {
+    const extraNeeded = slotsLeft - 1;
+    let topOthers = 0;
+    for (let idx = 0; idx < extraNeeded; idx += 1) {
+      topOthers += pool[idx]?.tokens ?? 0;
+    }
+    const feasibleIndices: number[] = [];
+    for (let idx = 0; idx < pool.length; idx += 1) {
+      const candidateTokens = pool[Math.max(idx, extraNeeded)]?.tokens ?? 0;
+      if (topOthers + candidateTokens >= remainingNeeded) {
+        feasibleIndices.push(idx);
+      }
+    }
+    const chosenPos = feasibleIndices.length > 0
+      ? feasibleIndices[pickRandomIndex(feasibleIndices.length, rng)] ?? 0
+      : 0;
+    const chosen = pool[chosenPos];
+    if (!chosen) break;
+    pool.splice(chosenPos, 1);
+    picked.push(chosen.id);
+    remainingNeeded = Math.max(0, remainingNeeded - chosen.tokens);
+  }
+  return picked;
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeBookNameForMatch(value: unknown): string {
+  return String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/** Stable identity of a worldbook entry for trim bookkeeping (`book\0uid`). */
+export function getWorldbookEntryTrimKey(entry: unknown): string {
+  if (!isRecordValue(entry)) return '\u0000';
+  const bookName = String(entry['bookName'] ?? entry['book'] ?? '').trim();
+  const uid = String(entry['uid'] ?? '').trim();
+  return `${bookName}\u0000${uid}`;
+}
+
+/**
+ * Classifies a worldbook entry into its trim tier (legacy
+ * `classifyWorldbookEntryForTrim_ACU`): agent-greenlit entries first, then
+ * primary-book vs additional-book × constant (blue) vs keyword (green).
+ * Database-generated entries are never trimmable (`null`).
+ */
+export function classifyWorldbookEntryForTrim(
+  entry: unknown,
+  primaryBookName: string | null | undefined,
+  agentGreenlightKeys: ReadonlySet<string>,
+): ContextTrimTier | null {
+  if (!isRecordValue(entry)) return null;
+  if (entry['isDatabaseGenerated'] === true || entry['databaseGenerated'] === true) return null;
+  const key = getWorldbookEntryTrimKey(entry);
+  if (agentGreenlightKeys.has(key)) return 'agent_skill';
+  const primaryNorm = normalizeBookNameForMatch(primaryBookName ?? '');
+  const entryBookNorm = normalizeBookNameForMatch(entry['bookName'] ?? entry['book'] ?? '');
+  const isPrimary = primaryNorm.length > 0 && entryBookNorm === primaryNorm;
+  const isConstant = String(entry['type'] ?? '').trim().toLowerCase() === 'constant';
+  if (isPrimary) return isConstant ? 'primary_blue' : 'primary_green';
+  return isConstant ? 'additional_blue' : 'additional_green';
+}
+
+// Legacy `_ACU`-suffixed aliases (deterministic constants/functions, not state).
+export type ContextTrimTier_ACU = ContextTrimTier;
+export const CONTEXT_TRIM_TIER_ORDER_ACU: readonly ContextTrimTier[] = CONTEXT_TRIM_TIER_ORDER;
+export const CONTEXT_TRIM_TIER_LABELS_ACU: Readonly<Record<ContextTrimTier, string>> = CONTEXT_TRIM_TIER_LABELS;
+export const selectMinimalRandomDropsForTier_ACU = selectMinimalRandomDropsForTier;
+export const classifyWorldbookEntryForTrim_ACU = classifyWorldbookEntryForTrim;
+export const getWorldbookEntryTrimKey_ACU = getWorldbookEntryTrimKey;
+
 export interface TrimMessagesOptions {
   /** Estimated tokens already committed to tool definitions; deducted from the budget. */
   readonly toolsTokens?: number;
+  /**
+   * Structured worldbook tier metadata. Either a map from ORIGINAL message
+   * index to tier, or a parallel array indexed the same way. When present
+   * for any message, whole tiered messages are shed tier-by-tier
+   * (`agent_skill` first … `primary_blue` last) with minimal random drops
+   * per tier before the `trimmable`-flag fallback runs. Runtime
+   * `worldbookTier`/`trimTier` fields on messages are honored too; the
+   * explicit option wins over runtime fields.
+   */
+  readonly worldbookTiers?:
+    | ReadonlyMap<number, ContextTrimTier>
+    | readonly (ContextTrimTier | undefined | null)[];
+  /** Random source for minimal-drop selection within a tier. Default `Math.random`. */
+  readonly rng?: () => number;
 }
 
 /**
@@ -103,8 +341,16 @@ export interface TrimMessagesOptions {
  * 1. Marked trimmable segments (`<!-- trimmable -->...<!-- /trimmable -->` /
  *    `<trimmable>...</trimmable>`) are stripped largest-first, preserving the
  *    surrounding task text.
- * 2. Whole messages flagged `trimmable` (worldbook blobs) are dropped next.
- * 3. Only then are oldest history messages shed, preserving the leading system
+ * 2. When structured worldbook tier metadata is provided (options
+ *    `worldbookTiers` or runtime `worldbookTier`/`trimTier` fields), whole
+ *    tiered messages are shed tier-by-tier in `CONTEXT_TRIM_TIER_ORDER`
+ *    (`agent_skill` → extra greenlight → main greenlight → extra bluelight
+ *    → main bluelight), dropping the fewest messages that reach the needed
+ *    reduction (random among minimal combinations). Without tier metadata
+ *    this stage is skipped entirely.
+ * 3. Whole messages flagged `trimmable` (worldbook blobs) are dropped next,
+ *    largest first.
+ * 4. Only then are oldest history messages shed, preserving the leading system
  *    block, the first task message when it fits alongside the tail, and the
  *    most recent turns. If nothing can fit, the leading system block plus the
  *    first/last messages are sent as-is (legacy "send anyway" semantics)
@@ -136,6 +382,20 @@ export function trimMessagesToContextLimit(
   }
 
   let working: AiChatMessage[] = messages.map(m => ({ ...m }));
+  // Original-index alignment for tier metadata (stage 2 below splices both).
+  const origIndices: number[] = messages.map((_m, index) => index);
+  const tierByOriginalIndex: readonly (ContextTrimTier | undefined)[] = messages.map((message, index) => {
+    const fromOptions = options?.worldbookTiers;
+    if (fromOptions instanceof Map) {
+      const mapped = fromOptions.get(index);
+      if (isContextTrimTier(mapped)) return mapped;
+    } else if (Array.isArray(fromOptions)) {
+      const mapped = fromOptions[index];
+      if (isContextTrimTier(mapped)) return mapped;
+    }
+    return readRuntimeWorldbookTier(message);
+  });
+  const rng = options?.rng ?? Math.random;
   if (estimateMessagesTokens(working) <= budget) {
     return working;
   }
@@ -167,7 +427,42 @@ export function trimMessagesToContextLimit(
     }
   }
 
-  // Stage 2: drop whole messages flagged trimmable, largest first.
+  // Stage 2: 5-tier worldbook trimming when structured tier metadata exists.
+  // Per tier (drop order), shed the fewest messages that cover the remaining
+  // overage, randomly chosen among minimal combinations (legacy semantics).
+  if (tierByOriginalIndex.some(tier => tier !== undefined)) {
+    for (const tier of CONTEXT_TRIM_TIER_ORDER) {
+      if (estimateMessagesTokens(working) <= budget) {
+        return working;
+      }
+      const items: TierTrimItem[] = [];
+      for (let position = 0; position < working.length; position += 1) {
+        const originalIndex = origIndices[position];
+        if (originalIndex === undefined || tierByOriginalIndex[originalIndex] !== tier) continue;
+        const msg = working[position];
+        if (!msg) continue;
+        const tokens = messageTokens(msg);
+        if (tokens > 0) items.push({ id: String(position), tokens });
+      }
+      if (items.length === 0) continue;
+      const needed = estimateMessagesTokens(working) - budget;
+      if (needed <= 0) return working;
+      const picked = selectMinimalRandomDropsForTier(items, needed, rng);
+      const dropPositions = picked
+        .map(id => Number(id))
+        .filter(position => Number.isInteger(position) && position >= 0 && position < working.length)
+        .sort((a, b) => b - a);
+      for (const position of dropPositions) {
+        working.splice(position, 1);
+        origIndices.splice(position, 1);
+      }
+      if (working.length === 0 || estimateMessagesTokens(working) <= budget) {
+        return working;
+      }
+    }
+  }
+
+  // Stage 3: drop whole messages flagged trimmable, largest first.
   for (;;) {
     let bestIndex = -1;
     let bestTokens = 0;
@@ -182,12 +477,13 @@ export function trimMessagesToContextLimit(
     }
     if (bestIndex < 0) break;
     working.splice(bestIndex, 1);
+    origIndices.splice(bestIndex, 1);
     if (working.length === 0 || estimateMessagesTokens(working) <= budget) {
       return working;
     }
   }
 
-  // Stage 3: shed oldest history, preserving leading system + first task + tail.
+  // Stage 4: shed oldest history, preserving leading system + first task + tail.
   let leadingSystemEnd = 0;
   while (leadingSystemEnd < working.length) {
     const msg = working[leadingSystemEnd];

@@ -6,7 +6,13 @@
  */
 
 import { decodeSqlIdentifier } from '../../core/sheet-identity';
-import { normalizeSqlStructure, splitSqlStatements } from '../../core/sql-normalizer';
+import {
+  normalizeSqlParenBalance,
+  normalizeSqlQuoteLookalikes,
+  normalizeSqlStructure,
+  normalizeStatementValues,
+  splitSqlStatements,
+} from '../../core/sql-normalizer';
 import type { TableCellValue } from '../../core/table-model';
 import type { AiToolCall, AiToolDefinition } from '../contracts';
 
@@ -353,6 +359,503 @@ function quoteUnquotedKeysOutsideStrings(text: string): string {
   return result;
 }
 
+// ─── Multi-stage JSON sanitization pipeline (legacy DSL tolerance) ──────────
+// Restored from baseline `sanitizeJsonPipeline_ACU` + `coerceLooseRowObject_ACU`
+// (service/ai/prompt-builder/json-sanitizer.ts), adapted to this parser's
+// DSL row objects. Stages only rewrite text outside string literals (or, for
+// the escape/control layers, inside them in ways that preserve their content).
+
+function nextNonWhitespaceMeta(text: string, startIndex: number): { char: string; index: number } {
+  for (let i = startIndex; i < text.length; i += 1) {
+    if (!/\s/.test(text[i]!)) return { char: text[i]!, index: i };
+  }
+  return { char: '', index: -1 };
+}
+
+function isLikelyJsonValueStart(char: string): boolean {
+  return char !== '' && (
+    char === '"' ||
+    char === '{' ||
+    char === '[' ||
+    char === '-' ||
+    /\d/.test(char) ||
+    char === 't' ||
+    char === 'f' ||
+    char === 'n'
+  );
+}
+
+function isLikelyStringCloser(
+  text: string,
+  quoteIndex: number,
+  stringKind: string | null,
+  containerType: string | null,
+): boolean {
+  const nextMeta = nextNonWhitespaceMeta(text, quoteIndex + 1);
+  const nextChar = nextMeta.char;
+  if (!nextChar) return stringKind !== 'key';
+  if (stringKind === 'key') return nextChar === ':';
+  if (nextChar === '}' || nextChar === ']') return true;
+  if (nextChar !== ',') return false;
+  const afterComma = nextNonWhitespaceMeta(text, nextMeta.index + 1).char;
+  if (!afterComma) return true;
+  if (containerType === 'object') return afterComma === '"' || afterComma === '}';
+  if (containerType === 'array') return afterComma === ']' || isLikelyJsonValueStart(afterComma);
+  return isLikelyJsonValueStart(afterComma) || afterComma === '}' || afterComma === ']';
+}
+
+/** Fullwidth/CJK corner quotes used as JSON delimiters become `"`. Inside `"..."` strings they are content and stay. */
+function normalizeJsonQuotesLayer(jsonStr: string): string {
+  if (!jsonStr) return jsonStr;
+  let result = '';
+  let inString = false;
+  for (let index = 0; index < jsonStr.length; index += 1) {
+    const char = jsonStr[index]!;
+    if (inString) {
+      result += char;
+      if (char === '\\' && index + 1 < jsonStr.length) {
+        result += jsonStr[index + 1]!;
+        index += 1;
+        continue;
+      }
+      if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      result += char;
+      continue;
+    }
+    result += /[＂「」『』]/.test(char) ? '"' : char;
+  }
+  return result;
+}
+
+interface JsonContainerFrame {
+  readonly type: 'object' | 'array';
+  expecting: string;
+}
+
+/** Escapes bare `"` characters that appear inside a string value but are not its closer. */
+function escapeUnescapedQuotesLayer(jsonStr: string): string {
+  let result = '';
+  let inString = false;
+  let escapeNext = false;
+  let currentStringKind: string | null = null;
+  const containerStack: JsonContainerFrame[] = [];
+  const topContainer = (): JsonContainerFrame | null => (containerStack.length > 0 ? containerStack[containerStack.length - 1]! : null);
+  const markParentValueCompleted = (): void => {
+    const parent = topContainer();
+    if (parent) parent.expecting = 'commaOrEnd';
+  };
+
+  for (let i = 0; i < jsonStr.length; i += 1) {
+    const char = jsonStr[i]!;
+    if (escapeNext) {
+      result += char;
+      escapeNext = false;
+      continue;
+    }
+    if (inString) {
+      if (char === '\\') {
+        result += char;
+        escapeNext = true;
+        continue;
+      }
+      if (char === '"') {
+        const top = topContainer();
+        if (isLikelyStringCloser(jsonStr, i, currentStringKind, top?.type ?? null)) {
+          result += char;
+          inString = false;
+          if (currentStringKind === 'key' && top && top.type === 'object') {
+            top.expecting = 'colon';
+          } else {
+            markParentValueCompleted();
+          }
+          currentStringKind = null;
+        } else {
+          result += '\\"';
+        }
+        continue;
+      }
+      result += char;
+      continue;
+    }
+    if (char === '"') {
+      result += char;
+      inString = true;
+      const top = topContainer();
+      currentStringKind = top && top.type === 'object' && (top.expecting === 'key' || top.expecting === 'keyOrEnd') ? 'key' : 'value';
+      continue;
+    }
+    if (char === '{') {
+      result += char;
+      containerStack.push({ type: 'object', expecting: 'keyOrEnd' });
+      continue;
+    }
+    if (char === '[') {
+      result += char;
+      containerStack.push({ type: 'array', expecting: 'valueOrEnd' });
+      continue;
+    }
+    if (char === ':') {
+      result += char;
+      const top = topContainer();
+      if (top && top.type === 'object') top.expecting = 'value';
+      continue;
+    }
+    if (char === ',') {
+      result += char;
+      const top = topContainer();
+      if (top && top.type === 'object') top.expecting = 'key';
+      if (top && top.type === 'array') top.expecting = 'value';
+      continue;
+    }
+    if (char === '}' || char === ']') {
+      result += char;
+      containerStack.pop();
+      markParentValueCompleted();
+      continue;
+    }
+    result += char;
+  }
+  return result;
+}
+
+/** Converts literal control characters inside string values to JSON escapes. */
+function sanitizeJsonControlCharsLayer(jsonStr: string): string {
+  if (!jsonStr) return jsonStr;
+  let result = '';
+  let inString = false;
+  let escapeNext = false;
+  for (let i = 0; i < jsonStr.length; i += 1) {
+    const char = jsonStr[i]!;
+    if (escapeNext) {
+      result += char;
+      escapeNext = false;
+      continue;
+    }
+    if (char === '\\') {
+      result += char;
+      if (inString) escapeNext = true;
+      continue;
+    }
+    if (char === '"') {
+      result += char;
+      inString = !inString;
+      continue;
+    }
+    if (inString && char === '\n') {
+      result += '\\n';
+      continue;
+    }
+    if (inString && char === '\r') {
+      result += '\\r';
+      continue;
+    }
+    if (inString && char === '\t') {
+      result += '\\t';
+      continue;
+    }
+    if (inString && char === '\0') {
+      result += '\\u0000';
+      continue;
+    }
+    result += char;
+  }
+  return result;
+}
+
+function removeJsonTrailingCommasLayer(jsonStr: string): string {
+  if (!jsonStr) return jsonStr;
+  let result = '';
+  let inString = false;
+  let escapeNext = false;
+  for (let i = 0; i < jsonStr.length; i += 1) {
+    const char = jsonStr[i]!;
+    if (escapeNext) {
+      result += char;
+      escapeNext = false;
+      continue;
+    }
+    if (char === '\\') {
+      result += char;
+      if (inString) escapeNext = true;
+      continue;
+    }
+    if (char === '"') {
+      result += char;
+      inString = !inString;
+      continue;
+    }
+    if (!inString && char === ',') {
+      const nextChar = nextNonWhitespaceMeta(jsonStr, i + 1).char;
+      if (nextChar === '}' || nextChar === ']') continue;
+    }
+    result += char;
+  }
+  return result;
+}
+
+/**
+ * Quotes bare numeric object keys (`{0: ...}`, `, -1: ...`) outside string
+ * literals. Runs before the quote-escaping layer so numeric keys following a
+ * string value are not mistaken for unescaped inner quotes.
+ */
+function fixJsonNumericKeysLayer(jsonStr: string): string {
+  if (!jsonStr) return jsonStr;
+  let result = '';
+  let inString = false;
+  let escapeNext = false;
+  for (let i = 0; i < jsonStr.length;) {
+    const char = jsonStr[i]!;
+    if (inString) {
+      result += char;
+      if (escapeNext) escapeNext = false;
+      else if (char === '\\') escapeNext = true;
+      else if (char === '"') inString = false;
+      i += 1;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      result += char;
+      i += 1;
+      continue;
+    }
+    if (char === '-' || /\d/.test(char)) {
+      let prevIdx = result.length - 1;
+      while (prevIdx >= 0 && /\s/.test(result[prevIdx]!)) prevIdx -= 1;
+      const prevChar = prevIdx >= 0 ? result[prevIdx]! : '';
+      let end = i;
+      if (jsonStr[end] === '-') end += 1;
+      let digitCount = 0;
+      while (end < jsonStr.length && /\d/.test(jsonStr[end]!)) {
+        end += 1;
+        digitCount += 1;
+      }
+      let colonIdx = end;
+      while (colonIdx < jsonStr.length && /\s/.test(jsonStr[colonIdx]!)) colonIdx += 1;
+      if (digitCount > 0 && (prevChar === '{' || prevChar === ',') && jsonStr[colonIdx] === ':') {
+        result += `"${jsonStr.slice(i, end)}"`;
+        i = end;
+        continue;
+      }
+    }
+    result += char;
+    i += 1;
+  }
+  return result;
+}
+
+export interface SanitizeJsonPipelineResult {
+  readonly success: boolean;
+  readonly result: string;
+  readonly layersApplied: string[];
+  readonly error: string | null;
+}
+
+/**
+ * Runs the legacy multi-stage JSON sanitization pipeline: quote normalization,
+ * unescaped-quote escaping, control-character sanitization, trailing-comma
+ * removal, and numeric-key quoting. Exported for DSL-object recovery and tests.
+ */
+export function sanitizeJsonPipeline(jsonStr: string): SanitizeJsonPipelineResult {
+  if (typeof jsonStr !== 'string') {
+    return { success: false, result: jsonStr, layersApplied: [], error: 'Input is not a string' };
+  }
+  const layersApplied: string[] = [];
+  let current = jsonStr;
+
+  const normalizedQuotes = normalizeJsonQuotesLayer(current);
+  if (normalizedQuotes !== current) layersApplied.push('normalizeQuotes');
+  current = normalizedQuotes;
+
+  // Numeric keys first: quoting them before quote-escaping keeps a following
+  // string value's closer recognizable (baseline order escaped first).
+  const fixedNumericKeys = fixJsonNumericKeysLayer(current);
+  if (fixedNumericKeys !== current) layersApplied.push('fixNumericKeys');
+  current = fixedNumericKeys;
+
+  const escapedQuotes = escapeUnescapedQuotesLayer(current);
+  if (escapedQuotes !== current) layersApplied.push('escapeUnescapedQuotes');
+  current = escapedQuotes;
+
+  const sanitizedControlChars = sanitizeJsonControlCharsLayer(current);
+  if (sanitizedControlChars !== current) layersApplied.push('sanitizeControlChars');
+  current = sanitizedControlChars;
+
+  const withoutTrailingCommas = removeJsonTrailingCommasLayer(current);
+  if (withoutTrailingCommas !== current) layersApplied.push('removeTrailingCommas');
+  current = withoutTrailingCommas;
+
+  return { success: true, result: current, layersApplied, error: null };
+}
+
+function splitTopLevelSegments(text: string, delimiterChar = ','): string[] {
+  if (!text) return [];
+  const segments: string[] = [];
+  let current = '';
+  let inString = false;
+  let escapeNext = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i]!;
+    if (escapeNext) {
+      current += char;
+      escapeNext = false;
+      continue;
+    }
+    if (char === '\\') {
+      current += char;
+      if (inString) escapeNext = true;
+      continue;
+    }
+    if (char === '"') {
+      current += char;
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (char === '{') braceDepth += 1;
+      else if (char === '}') braceDepth = Math.max(0, braceDepth - 1);
+      else if (char === '[') bracketDepth += 1;
+      else if (char === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (char === '(') parenDepth += 1;
+      else if (char === ')') parenDepth = Math.max(0, parenDepth - 1);
+      else if (char === delimiterChar && braceDepth === 0 && bracketDepth === 0 && parenDepth === 0) {
+        if (current.trim()) segments.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+    current += char;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function findTopLevelDelimiterIndex(text: string, delimiterChar = ':'): number {
+  if (!text) return -1;
+  let inString = false;
+  let escapeNext = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i]!;
+    if (escapeNext) {
+      escapeNext = false;
+      continue;
+    }
+    if (char === '\\') {
+      if (inString) escapeNext = true;
+      continue;
+    }
+    if (char === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (char === '{') braceDepth += 1;
+      else if (char === '}') braceDepth = Math.max(0, braceDepth - 1);
+      else if (char === '[') bracketDepth += 1;
+      else if (char === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (char === '(') parenDepth += 1;
+      else if (char === ')') parenDepth = Math.max(0, parenDepth - 1);
+      else if (char === delimiterChar && braceDepth === 0 && bracketDepth === 0 && parenDepth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+interface LooseJsonValueResult {
+  readonly success: boolean;
+  readonly value: unknown;
+}
+
+function tryParseLooseJsonValue(rawValue: unknown): LooseJsonValueResult {
+  if (typeof rawValue !== 'string') return { success: true, value: rawValue };
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { success: false, value: null };
+  const normalizedValue = trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2
+    ? `"${trimmed.slice(1, -1)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/\t/g, '\\t')}"`
+    : trimmed;
+  const wrappedValue = `[${normalizedValue}]`;
+  try {
+    return { success: true, value: (JSON.parse(wrappedValue) as unknown[])[0] };
+  } catch {
+    const sanitizedWrapped = sanitizeJsonPipeline(wrappedValue);
+    if (sanitizedWrapped.success) {
+      try {
+        return { success: true, value: (JSON.parse(sanitizedWrapped.result) as unknown[])[0] };
+      } catch {
+        return { success: false, value: null };
+      }
+    }
+    return { success: false, value: null };
+  }
+}
+
+function parseLooseObjectKey(rawKey: string): string | null {
+  const trimmed = typeof rawKey === 'string' ? rawKey.trim() : '';
+  if (!trimmed) return null;
+  if (/^-?\d+$/.test(trimmed)) return trimmed;
+  const parsedKey = tryParseLooseJsonValue(trimmed);
+  if (parsedKey.success && (typeof parsedKey.value === 'string' || typeof parsedKey.value === 'number')) {
+    return String(parsedKey.value);
+  }
+  return trimmed.replace(/^["']|["']$/g, '');
+}
+
+/**
+ * Segment-wise loose row-object recovery (baseline `coerceLooseRowObject_ACU`):
+ * splits top-level `key: value` segments and parses each side tolerantly.
+ * Returns null when any segment cannot be recovered — never guesses.
+ */
+function coerceLooseRowObject(jsonStr: string): Record<string, TableCellValue> | null {
+  if (typeof jsonStr !== 'string') return null;
+  const trimmed = jsonStr.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  const body = trimmed.slice(1, -1).trim();
+  if (!body) return {};
+  const segments = splitTopLevelSegments(body, ',').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const result: Record<string, TableCellValue> = {};
+  let nextAutoKey = 0;
+  for (const segment of segments) {
+    const colonIndex = findTopLevelDelimiterIndex(segment, ':');
+    if (colonIndex !== -1) {
+      const parsedKey = parseLooseObjectKey(segment.slice(0, colonIndex));
+      const parsedValue = tryParseLooseJsonValue(segment.slice(colonIndex + 1));
+      if (!parsedKey || !parsedValue.success) return null;
+      if (parsedKey === '__proto__' || parsedKey === 'constructor' || parsedKey === 'prototype') continue;
+      result[parsedKey] = coerceCellValue(parsedValue.value);
+      const numericKey = Number.parseInt(parsedKey, 10);
+      if (!Number.isNaN(numericKey) && String(numericKey) === parsedKey) {
+        nextAutoKey = Math.max(nextAutoKey, numericKey + 1);
+      }
+      continue;
+    }
+    const parsedValue = tryParseLooseJsonValue(segment);
+    if (!parsedValue.success) return null;
+    while (Object.prototype.hasOwnProperty.call(result, String(nextAutoKey))) {
+      nextAutoKey += 1;
+    }
+    result[String(nextAutoKey)] = coerceCellValue(parsedValue.value);
+    nextAutoKey += 1;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 /**
  * Safely parses a JSON or relaxed JS-object literal (single-quoted strings,
  * unquoted identifier keys, trailing commas) without `eval` or `Function`.
@@ -442,9 +945,31 @@ function parseRowDataObject(rawObject: string): Record<string, TableCellValue> |
   // Quote unquoted keys after `{` or `,` and strip trailing commas — only
   // OUTSIDE double-quoted strings, so legitimate cell values such as
   // `"a, b: c"` are never rewritten into invalid JSON.
-  normalized = quoteUnquotedKeysOutsideStrings(normalized);
+  const relaxed = attemptJson(quoteUnquotedKeysOutsideStrings(normalized));
+  if (relaxed) return relaxed;
 
-  return attemptJson(normalized);
+  // Multi-stage sanitization pipeline (baseline sanitizeJsonPipeline_ACU):
+  // fullwidth quote delimiters, bare inner quotes, literal control
+  // characters in values, trailing commas, and numeric keys.
+  const pipedRelaxed = sanitizeJsonPipeline(normalized);
+  if (pipedRelaxed.success) {
+    const recovered = attemptJson(pipedRelaxed.result);
+    if (recovered) return recovered;
+  }
+  const pipedRaw = sanitizeJsonPipeline(trimmed);
+  if (pipedRaw.success) {
+    const recovered = attemptJson(pipedRaw.result);
+    if (recovered) return recovered;
+  }
+
+  // Segment-wise loose-object recovery (baseline coerceLooseRowObject_ACU),
+  // first on the raw text, then on its sanitized form.
+  const looseRaw = coerceLooseRowObject(trimmed);
+  if (looseRaw) return looseRaw;
+  if (pipedRaw.success) {
+    return coerceLooseRowObject(pipedRaw.result);
+  }
+  return null;
 }
 
 function parseDslCommandsFromText(text: string): { commands: ParsedDslCommand[]; remainingText: string } {
@@ -513,14 +1038,25 @@ function parseDslCommandsFromText(text: string): { commands: ParsedDslCommand[];
 function collectSqlStatements(text: string): string[] {
   const withoutComments = stripHtmlCommentsOutsideSqlStrings(text, true);
   const normalized = normalizeSqlStructure(withoutComments);
-  const parts = splitSqlStatements(normalized);
+  // Whole-text quote-lookalike repair first: curly/fullwidth delimiters must
+  // become ASCII before splitting so semicolons inside quoted values do not
+  // cut statements apart. The repair is a no-op whenever ASCII quotes are
+  // already in use as delimiters (legacy content stays untouched).
+  const quoteRepaired = normalizeSqlQuoteLookalikes(normalized);
+  const parts = splitSqlStatements(quoteRepaired);
   const statements: string[] = [];
 
   for (const part of parts) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     if (SQL_DML_START_PATTERN.test(trimmed)) {
-      statements.push(trimmed);
+      // Per-statement tolerance (baseline restricted-DML pipeline): repair
+      // remaining quote lookalikes and trailing surplus `)`s, then normalize
+      // constrained values (code_index NFKC + uppercase).
+      const repaired = normalizeStatementValues(
+        normalizeSqlParenBalance(normalizeSqlQuoteLookalikes(trimmed)),
+      );
+      statements.push(repaired);
     }
   }
 
@@ -872,7 +1408,9 @@ export function validateSqlTargetTables(
   const unauthorized = new Set<string>();
 
   for (const rawStmt of statements) {
-    const normalized = normalizeSqlStructure(rawStmt);
+    const normalized = normalizeSqlParenBalance(
+      normalizeSqlQuoteLookalikes(normalizeSqlStructure(rawStmt)),
+    );
     const cleaned = stripCommentsAndStringLiterals(normalized).trim();
     if (!cleaned) continue;
 

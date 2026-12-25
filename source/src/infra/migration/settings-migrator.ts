@@ -25,6 +25,21 @@ import {
 
 export interface LegacySettingsMigratorOptions {
   readonly logger?: Logger;
+  /** Legacy hidden Agent worldbook entries (flat array or per-book map), read-only. */
+  readonly agentWorldbookEntries?: unknown;
+  readonly worldbookEntries?: unknown;
+  readonly legacyAgentWorldbookEntries?: unknown;
+  readonly agentWorldbookEntriesByBook?: Readonly<Record<string, unknown>>;
+  readonly worldbookEntriesByBook?: Readonly<Record<string, unknown>>;
+}
+
+export interface LegacySettingsMigrationCallOptions {
+  readonly agentWorldbookEntries?: unknown;
+  readonly worldbookEntries?: unknown;
+  readonly legacyAgentWorldbookEntries?: unknown;
+  readonly agentWorldbookEntriesByBook?: Readonly<Record<string, unknown>>;
+  readonly worldbookEntriesByBook?: Readonly<Record<string, unknown>>;
+  readonly hostBookName?: string;
 }
 
 const KNOWN_GLOBAL_META_KEYS: ReadonlySet<string> = new Set([
@@ -496,6 +511,403 @@ function migrateLegacyAgentSections(settings: Record<string, unknown>): void {
   copyIfAbsent('favoriteWorldbooks', favoritesSource);
 }
 
+// ─── Legacy Agent worldbook hidden-entry migration (one-time, read-only) ────
+//
+// Pre-rewrite builds stored the per-card Agent worldbook state in hidden
+// worldbook entries instead of settings:
+//   - `TavernDB-ACU-AgentWorldbookConfig` — JSON meta discriminated by
+//     `kind`: v2 `agent_worldbook_state` `{control, snapshot, identity}` or
+//     v1 `agent_worldbook_config` `{control}` (legacy).
+//   - `TavernDB-ACU-AgentWorldbookSnapshot` — takeover snapshot payloads
+//     (direct snapshot object or wrapped `{snapshot}`).
+//   - `TavernDB-ACU-AgentFinalGenerationGreenlights` — final-generation
+//     greenlight refs `[{bookName, uid, reason?}]`.
+// Extraction below is pure and read-only: legacy entries are never mutated,
+// and the result is only copied into `sections` keys that have no migrated
+// Agent state yet (per-key copy-if-absent, like `migrateLegacyAgentSections`).
+
+export const LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT = 'TavernDB-ACU-AgentWorldbookConfig' as const;
+export const LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT = 'TavernDB-ACU-AgentWorldbookSnapshot' as const;
+export const LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT =
+  'TavernDB-ACU-AgentFinalGenerationGreenlights' as const;
+
+export interface LegacyAgentWorldbookState {
+  readonly control: Readonly<Record<string, unknown>> | null;
+  readonly snapshot: Readonly<Record<string, unknown>> | null;
+  readonly finalGenerationGreenlights: readonly Record<string, unknown>[];
+  /** Alias of {@link LegacyAgentWorldbookState.finalGenerationGreenlights} (legacy naming). */
+  readonly agentFinalGenerationGreenlights: readonly Record<string, unknown>[];
+  readonly updatedAt: number;
+  readonly hostBookName: string;
+  readonly sourceBookName: string;
+  readonly duplicateCount: number;
+}
+
+export interface ExtractLegacyAgentWorldbookStateOptions {
+  readonly hostBookName?: string;
+}
+
+const LEGACY_AGENT_CONTROL_KEYS: ReadonlySet<string> = new Set([
+  'mode',
+  'enabled',
+  'agentPlotExecutionMode',
+  'worldbookScope',
+  'scopeMode',
+  'agentApiPreset',
+  'agentSkillApiPreset',
+  'skillMetadataPolicy',
+  'managedEntryPrefix',
+  'finalInjectionMode',
+  'restoreOnDisable',
+  'agentDecisionConcurrency',
+  'maxSkillifyConcurrency',
+  'contextSettings',
+  'contextSettingsConfigured',
+  'agentDecisionPromptSegments',
+  'agentSkillifyPromptSegments',
+  'maxEntriesPerChannel',
+]);
+
+interface FlatAgentEntry {
+  readonly entry: Readonly<Record<string, unknown>>;
+  readonly bookName: string;
+  readonly index: number;
+}
+
+function isAgentEntryLike(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const hasContent = hasOwn(value, 'content');
+  const hasComment = typeof value['comment'] === 'string';
+  const hasName = typeof value['name'] === 'string';
+  return (hasContent && (hasComment || hasName || hasOwn(value, 'uid')))
+    || (hasComment && hasOwn(value, 'uid'));
+}
+
+function flattenAgentWorldbookEntries(input: unknown, bookContext = '', out: FlatAgentEntry[] = []): FlatAgentEntry[] {
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (isRecord(item) && Array.isArray(item['entries'])
+        && (typeof item['name'] === 'string' || typeof item['bookName'] === 'string')) {
+        const nestedBook = typeof item['bookName'] === 'string' && item['bookName'].trim()
+          ? item['bookName'].trim()
+          : String(item['name']).trim();
+        flattenAgentWorldbookEntries(item['entries'], nestedBook, out);
+      } else if (isAgentEntryLike(item)) {
+        out.push({ entry: item, bookName: bookContext, index: out.length });
+      }
+    }
+    return out;
+  }
+  if (isAgentEntryLike(input)) {
+    out.push({ entry: input, bookName: bookContext, index: out.length });
+    return out;
+  }
+  if (isRecord(input)) {
+    // Per-book map: { [bookName]: entries[] | entry }
+    for (const [bookName, value] of Object.entries(input)) {
+      flattenAgentWorldbookEntries(value, bookName, out);
+    }
+  }
+  return out;
+}
+
+function agentEntryComment(entry: Readonly<Record<string, unknown>>): string {
+  if (typeof entry['comment'] === 'string' && entry['comment'].trim()) return entry['comment'].trim();
+  if (typeof entry['name'] === 'string') return entry['name'].trim();
+  return '';
+}
+
+function parseLegacyAgentEntryContent(raw: unknown): unknown {
+  if (Array.isArray(raw)) return deepCloneValue(raw);
+  if (isRecord(raw)) return deepCloneValue(raw);
+  if (typeof raw !== 'string') return null;
+  let current: unknown = raw.trim();
+  if (current === '') return null;
+  for (let depth = 0; depth < MAX_JSON_UNWRAP_DEPTH; depth += 1) {
+    if (typeof current !== 'string') break;
+    try {
+      current = JSON.parse(current) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return current === null ? null : current;
+}
+
+function hasValidAgentUid(uid: unknown): uid is string | number {
+  return uid !== null && uid !== undefined && String(uid).trim() !== '';
+}
+
+function finiteUpdatedAt(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
+}
+
+function isUsableAgentSnapshot(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  if (value['active'] === true) return true;
+  const books = value['books'];
+  return isRecord(books) && Object.keys(books).length > 0;
+}
+
+interface AgentConfigCandidate {
+  readonly control: Readonly<Record<string, unknown>>;
+  readonly snapshot: Readonly<Record<string, unknown>> | null;
+  readonly updatedAt: number;
+  readonly score: number;
+  readonly index: number;
+  readonly hostBookName: string;
+}
+
+interface AgentSnapshotCandidate {
+  readonly snapshot: Readonly<Record<string, unknown>>;
+  readonly updatedAt: number;
+  readonly score: number;
+  readonly index: number;
+}
+
+function normalizeAgentGreenlightRefs(rawRefs: readonly unknown[], bookContext: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  for (const rawRef of rawRefs) {
+    if (!isRecord(rawRef)) continue;
+    const uid = rawRef['uid'];
+    if (!hasValidAgentUid(uid)) continue;
+    const bookName = typeof rawRef['bookName'] === 'string' && rawRef['bookName'].trim()
+      ? rawRef['bookName'].trim()
+      : typeof rawRef['book'] === 'string' && rawRef['book'].trim()
+        ? rawRef['book'].trim()
+        : bookContext;
+    const dedupeKey = `${bookName}\u0000${String(uid)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const ref: Record<string, unknown> = {};
+    if (bookName) ref['bookName'] = bookName;
+    ref['uid'] = uid;
+    if (typeof rawRef['reason'] === 'string' && rawRef['reason'].trim()) {
+      ref['reason'] = rawRef['reason'].trim();
+    }
+    out.push(ref);
+  }
+  return out;
+}
+
+function extractLegacyAgentWorldbookStateFromInputs(
+  inputs: readonly unknown[],
+  options: ExtractLegacyAgentWorldbookStateOptions = {},
+): LegacyAgentWorldbookState | null {
+  const flat: FlatAgentEntry[] = [];
+  for (const input of inputs) {
+    if (input !== undefined && input !== null) {
+      flattenAgentWorldbookEntries(input, '', flat);
+    }
+  }
+  if (flat.length === 0) return null;
+
+  const optionHost = typeof options.hostBookName === 'string' ? options.hostBookName.trim() : '';
+  const configCandidates: AgentConfigCandidate[] = [];
+  const snapshotCandidates: AgentSnapshotCandidate[] = [];
+  const greenlightRefs: Record<string, unknown>[] = [];
+  const greenlightSeen = new Set<string>();
+
+  for (const { entry, bookName, index } of flat) {
+    const comment = agentEntryComment(entry);
+    const isConfigComment = comment === LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT
+      || comment.startsWith(LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT);
+    const isSnapshotComment = comment === LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT
+      || comment.startsWith(LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT);
+    const isGreenlightComment = comment === LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT
+      || comment.startsWith(LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT);
+    const contextHost = optionHost || bookName;
+    const parsed = parseLegacyAgentEntryContent(entry['content']);
+    const content = isRecord(parsed) ? parsed : null;
+
+    // ── Config / state meta candidates (master scoring: v2 > legacy comment
+    //    match > identity host/uid agreement, then newest updatedAt) ──
+    if (content !== null) {
+      const kind = typeof content['kind'] === 'string' ? content['kind'] : '';
+      const version = content['version'];
+      let control: Readonly<Record<string, unknown>> | null = null;
+      let metaSnapshot: Readonly<Record<string, unknown>> | null = null;
+      let isV2State = false;
+      let recognizedMeta = false;
+
+      if (version === 2 && kind === 'agent_worldbook_state') {
+        if (isRecord(content['control'])) {
+          control = content['control'];
+          metaSnapshot = isRecord(content['snapshot']) ? content['snapshot'] : null;
+          isV2State = true;
+          recognizedMeta = true;
+        }
+      } else if (version === 1 && kind === 'agent_worldbook_config') {
+        if (isRecord(content['control'])) {
+          control = content['control'];
+          recognizedMeta = true;
+        }
+      } else if (isConfigComment) {
+        // Direct/wrapped control payloads carried by a config-comment entry.
+        if (isRecord(content['control']) && Object.keys(content['control']).length > 0) {
+          control = content['control'];
+          metaSnapshot = isRecord(content['snapshot']) ? content['snapshot'] : null;
+          recognizedMeta = true;
+        } else if (Object.keys(content).some(key => LEGACY_AGENT_CONTROL_KEYS.has(key))) {
+          control = content;
+          recognizedMeta = true;
+        }
+      }
+
+      if (recognizedMeta && control !== null) {
+        let score = 10;
+        if (isV2State) score += 20;
+        if (comment === LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT) score += 5;
+        else if (isConfigComment) score += 2;
+        let identityHost = '';
+        const identity = isRecord(content['identity']) ? content['identity'] : null;
+        if (identity !== null) {
+          if (typeof identity['hostBookName'] === 'string') identityHost = identity['hostBookName'].trim();
+          const identityUid = identity['stateEntryUid'];
+          const entryUid = entry['uid'];
+          if (identityUid !== undefined && hasValidAgentUid(identityUid) && hasValidAgentUid(entryUid)) {
+            score += String(identityUid) === String(entryUid) ? 50 : -40;
+          }
+        }
+        if (identityHost && contextHost && identityHost === contextHost) score += 30;
+        configCandidates.push({
+          control,
+          snapshot: metaSnapshot,
+          updatedAt: finiteUpdatedAt(content['updatedAt']),
+          score,
+          index,
+          hostBookName: identityHost || contextHost,
+        });
+      }
+    }
+
+    // ── Standalone takeover snapshot candidates ──
+    if (content !== null) {
+      const kind = typeof content['kind'] === 'string' ? content['kind'] : '';
+      const looksLikeSnapshot = isSnapshotComment
+        || kind === 'agent_worldbook_snapshot'
+        || isUsableAgentSnapshot(content)
+        || (isRecord(content['snapshot']) && isUsableAgentSnapshot(content['snapshot']));
+      if (looksLikeSnapshot) {
+        const inner = isRecord(content['snapshot']) ? content['snapshot'] : content;
+        if (isUsableAgentSnapshot(inner)) {
+          let score = 10;
+          if (comment === LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT) score += 5;
+          if (isRecord(content['snapshot'])) score += 5;
+          snapshotCandidates.push({
+            snapshot: inner,
+            updatedAt: Math.max(finiteUpdatedAt(content['updatedAt']), finiteUpdatedAt(inner['updatedAt'])),
+            score,
+            index,
+          });
+        }
+      }
+    }
+
+    // ── Final-generation greenlight refs ──
+    if (isGreenlightComment) {
+      let rawRefs: unknown[] = [];
+      if (Array.isArray(parsed)) {
+        rawRefs = parsed;
+      } else if (content !== null) {
+        for (const field of ['greenlights', 'refs', 'finalGenerationGreenlights', 'agentFinalGenerationGreenlights', 'items', 'entries'] as const) {
+          if (Array.isArray(content[field])) {
+            rawRefs = content[field] as unknown[];
+            break;
+          }
+        }
+        if (rawRefs.length === 0 && hasValidAgentUid(content['uid'])) {
+          rawRefs = [content];
+        }
+      }
+      for (const ref of normalizeAgentGreenlightRefs(rawRefs, contextHost)) {
+        const key = `${String(ref['bookName'] ?? '')}\u0000${String(ref['uid'])}`;
+        if (!greenlightSeen.has(key)) {
+          greenlightSeen.add(key);
+          greenlightRefs.push(ref);
+        }
+      }
+    }
+  }
+
+  configCandidates.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt) || (a.index - b.index));
+  snapshotCandidates.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt) || (a.index - b.index));
+
+  const bestConfig = configCandidates[0] ?? null;
+  const bestSnapshot = snapshotCandidates[0] ?? null;
+  const configSnapshot = bestConfig?.snapshot ?? null;
+  const effectiveSnapshot: Readonly<Record<string, unknown>> | null = isUsableAgentSnapshot(configSnapshot)
+    ? configSnapshot
+    : (bestSnapshot?.snapshot ?? configSnapshot);
+
+  if (bestConfig === null && effectiveSnapshot === null && greenlightRefs.length === 0) {
+    return null;
+  }
+
+  const refsCopy: Record<string, unknown>[] = greenlightRefs.map(ref => deepCloneValue(ref));
+  return {
+    control: bestConfig !== null ? deepCloneValue(bestConfig.control) : null,
+    snapshot: effectiveSnapshot !== null ? deepCloneValue(effectiveSnapshot) : null,
+    finalGenerationGreenlights: refsCopy,
+    agentFinalGenerationGreenlights: refsCopy,
+    updatedAt: Math.max(bestConfig?.updatedAt ?? 0, bestSnapshot?.updatedAt ?? 0),
+    hostBookName: bestConfig?.hostBookName ?? optionHost,
+    sourceBookName: bestConfig?.hostBookName ?? optionHost,
+    duplicateCount: Math.max(0, configCandidates.length - (bestConfig !== null ? 1 : 0)),
+  };
+}
+
+/**
+ * Pure, read-only extraction of legacy Agent worldbook state from hidden
+ * worldbook entries (flat entry array, per-book map, or a single entry).
+ * Returns `null` when no config/snapshot/greenlight state is present.
+ * Inputs are never mutated.
+ */
+export function extractLegacyAgentWorldbookState(
+  entries: unknown,
+  options: ExtractLegacyAgentWorldbookStateOptions = {},
+): LegacyAgentWorldbookState | null {
+  return extractLegacyAgentWorldbookStateFromInputs([entries], options);
+}
+
+/** Alias matching the legacy `readAgentWorldbookStateFromWorldbooks` naming. */
+export const extractLegacyAgentStateFromWorldbookEntries = extractLegacyAgentWorldbookState;
+
+/**
+ * Copies extracted legacy Agent state into a profile `settings` object's
+ * `sections`, per-key copy-if-absent: existing migrated Agent state always
+ * wins and legacy `plotSettings` keys are left untouched. Returns whether
+ * any section was written.
+ */
+export function applyLegacyAgentWorldbookStateToSettings(
+  settings: Record<string, unknown>,
+  state: LegacyAgentWorldbookState | null,
+): boolean {
+  if (state === null) return false;
+  const sections: Record<string, unknown> = isRecord(settings['sections'])
+    ? settings['sections']
+    : {};
+  settings['sections'] = sections;
+
+  let changed = false;
+  const copyIfAbsent = (sectionKey: string, source: unknown): void => {
+    if (source === undefined || source === null) return;
+    if (hasOwn(sections, sectionKey) && sections[sectionKey] !== undefined) return;
+    sections[sectionKey] = deepCloneValue(source);
+    changed = true;
+  };
+
+  copyIfAbsent('agentWorldbookControl', state.control ?? undefined);
+  copyIfAbsent('agentWorldbookControlSnapshot', state.snapshot ?? undefined);
+  if (state.finalGenerationGreenlights.length > 0) {
+    copyIfAbsent('finalGenerationGreenlights', state.finalGenerationGreenlights);
+    copyIfAbsent('agentFinalGenerationGreenlights', state.agentFinalGenerationGreenlights);
+  }
+  return changed;
+}
+
 function normalizeLegacyTemplatePresetsContainer(
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -545,12 +957,23 @@ function normalizeLegacyTemplatePresetsContainer(
  */
 export class LegacySettingsMigrator {
   private readonly logger: Logger;
+  private readonly constructorAgentEntries: readonly unknown[];
 
   constructor(options: LegacySettingsMigratorOptions = {}) {
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.constructorAgentEntries = [
+      options.agentWorldbookEntries,
+      options.worldbookEntries,
+      options.legacyAgentWorldbookEntries,
+      options.agentWorldbookEntriesByBook,
+      options.worldbookEntriesByBook,
+    ];
   }
 
-  migrateFromRawNamespace(rawNamespace: Readonly<Record<string, unknown>> | null): MigratedSettingsBundle {
+  migrateFromRawNamespace(
+    rawNamespace: Readonly<Record<string, unknown>> | null,
+    callOptions: LegacySettingsMigrationCallOptions = {},
+  ): MigratedSettingsBundle {
     if (!rawNamespace || !isRecord(rawNamespace)) {
       return {
         found: false,
@@ -573,10 +996,60 @@ export class LegacySettingsMigrator {
       }
     };
 
+    // 0. Legacy Agent worldbook hidden entries (read-only; constructor/call
+    //    options first, then entries embedded in the raw namespace itself).
+    const agentEntryInputs: unknown[] = [
+      callOptions.agentWorldbookEntries,
+      callOptions.worldbookEntries,
+      callOptions.legacyAgentWorldbookEntries,
+      callOptions.agentWorldbookEntriesByBook,
+      callOptions.worldbookEntriesByBook,
+      ...this.constructorAgentEntries,
+    ];
+    const agentSourceKeys: string[] = [];
+    const embeddedAgentKeys: string[] = [
+      'agentWorldbookEntries',
+      'legacyAgentWorldbookEntries',
+      'worldbookEntries',
+      'agentEntries',
+      LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT,
+      LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT,
+      LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT,
+    ];
+    for (const key of Object.keys(rawNamespace)) {
+      const lowerKey = key.toLowerCase();
+      const isEmbeddedAgentKey = embeddedAgentKeys.includes(key)
+        || ((lowerKey.includes('agentworldbook') || lowerKey.includes('agententries'))
+          && lowerKey.includes('entr'));
+      if (!isEmbeddedAgentKey) continue;
+      const embeddedValue = rawNamespace[key];
+      if (embeddedValue === undefined || embeddedValue === null) continue;
+      agentSourceKeys.push(key);
+      // A bare meta/content value stored directly under a hidden-entry
+      // comment key is wrapped as a single entry carrying that comment.
+      if (embeddedAgentKeys.includes(key)
+        && (key === LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT
+          || key === LEGACY_AGENT_WORLDBOOK_SNAPSHOT_COMMENT
+          || key === LEGACY_AGENT_FINAL_GENERATION_GREENLIGHTS_COMMENT)
+        && !Array.isArray(embeddedValue)
+        && !isAgentEntryLike(embeddedValue)) {
+        agentEntryInputs.push([{ comment: key, content: embeddedValue }]);
+      } else {
+        agentEntryInputs.push(embeddedValue);
+      }
+    }
+    const extractedAgentState = extractLegacyAgentWorldbookStateFromInputs(agentEntryInputs, {
+      ...(typeof callOptions.hostBookName === 'string' ? { hostBookName: callOptions.hostBookName } : {}),
+    });
+
     // 1. Global Meta
     const globalMetaResult = extractGlobalMeta(rawNamespace, sourceKeysRead, warnings);
     for (const key of sourceKeysRead) seenSourceKeys.add(key);
     let anyLegacyKeyFound = globalMetaResult.found;
+    if (agentSourceKeys.length > 0 || extractedAgentState !== null) {
+      anyLegacyKeyFound = true;
+      for (const key of agentSourceKeys) recordSourceKey(key);
+    }
     const globalMeta = globalMetaResult.meta;
 
     // 2. Standalone plotSettings
@@ -756,6 +1229,22 @@ export class LegacySettingsMigrator {
         }
       }
 
+      // One-time Agent state from hidden worldbook entries: synthesize a
+      // default-slot settings shell only when no settings exist at all, so
+      // the extracted state has somewhere read-only-migrated to land.
+      const agentStateHasData = extractedAgentState !== null && (
+        extractedAgentState.control !== null
+        || extractedAgentState.snapshot !== null
+        || extractedAgentState.finalGenerationGreenlights.length > 0
+      );
+      if (settings === null && isolationKey === '' && agentStateHasData) {
+        settings = {};
+        usedSingleStoreFallback = true;
+        for (const key of agentSourceKeys) {
+          if (!entrySourceKeys.includes(key)) entrySourceKeys.push(key);
+        }
+      }
+
       // Deterministic collision-free preset ids + legacy Agent state migration.
       if (settings !== null) {
         applyLegacyGlobalPresetFallbacks(settings);
@@ -767,6 +1256,11 @@ export class LegacySettingsMigrator {
           );
         }
         migrateLegacyAgentSections(settings);
+        // Hidden-entry Agent state fills only sections with no migrated
+        // Agent state yet (legacy entries themselves are never mutated).
+        if (extractedAgentState !== null) {
+          applyLegacyAgentWorldbookStateToSettings(settings, extractedAgentState);
+        }
       }
 
       // Only emit profile entries that have data or were explicitly listed in globalMeta

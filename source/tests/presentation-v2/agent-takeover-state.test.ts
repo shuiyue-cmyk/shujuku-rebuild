@@ -14,8 +14,10 @@ import { useAgentWorldbookEntries } from '../../src/presentation-v2/composables/
 import { usePlotWorldbookAgentControl } from '../../src/presentation-v2/composables/usePlotWorldbookAgentControl';
 import {
   buildWorldbookEntryDisplayView_ACU,
+  getStoredUiSkillMeta,
   isWorldbookEntryVisibleForPageUI_ACU,
   readAgentSnapshotFromSettings,
+  resolveUiSkillMetaForEntry,
   resolveWorldbookEntryTakeoverState_ACU,
 } from '../../src/presentation-v2/composables/worldbook-entry-display';
 import { useToastStore } from '../../src/presentation-v2/stores/toast-store';
@@ -94,6 +96,40 @@ describe('presentation-v2/agent-takeover-state regressions', () => {
     // Page UI visibility keeps taken-over entry visible even without snapshot index.
     const emptySnapshotIndex = new Map<string, Map<string, { uid: number | string; previousEnabled: boolean; previousType: string; previousKeys: string[] }>>();
     expect(isWorldbookEntryVisibleForPageUI_ACU('Lore', takenOverEntry, emptySnapshotIndex)).toBe(true);
+
+    // Sidecar takeover (clean comment, snapshot-only record) resolves the
+    // same badges/originals without any embedded takeover block.
+    const sidecarTakenEntry = makeEntry({
+      uid: 10,
+      comment: '火焰魔法',
+      enabled: false,
+      constant: false,
+      keys: [],
+    });
+    const snapshotEntry = {
+      uid: 10,
+      takeoverStatus: 'applied',
+      previousEnabled: true,
+      previousType: 'selective',
+      previousKeys: ['火焰'],
+    };
+    expect(sidecarTakenEntry.comment).not.toContain('ACU_AGENT_WORLDBOOK_TAKEOVER_META_START');
+    expect(resolveWorldbookEntryTakeoverState_ACU(sidecarTakenEntry, true, snapshotEntry)).toBe('taken_over');
+    expect(buildWorldbookEntryDisplayView_ACU(sidecarTakenEntry, snapshotEntry)).toEqual({
+      enabled: true,
+      type: 'selective',
+      keys: ['火焰'],
+      isConstant: false,
+      disabled: false,
+    });
+    const sidecarGreenlit = makeEntry({
+      uid: 10,
+      comment: '火焰魔法',
+      enabled: true,
+      constant: true,
+      keys: [],
+    });
+    expect(resolveWorldbookEntryTakeoverState_ACU(sidecarGreenlit, true, snapshotEntry)).toBe('final_greenlight');
 
     // Genuinely disabled entry without snapshotEntry or takeover meta remains 'initial_disabled'.
     const genuineDisabled = makeEntry({
@@ -185,9 +221,22 @@ describe('presentation-v2/agent-takeover-state regressions', () => {
     expect(control.snapshot.value.active).toBe(true);
     expect(readAgentSnapshotFromSettings().books['MainBook']).toHaveLength(1);
 
+    // Sidecar takeover: the visible entry title stays clean (no embedded
+    // Skill/Takeover markers) while meta lives in settings sidecar storage.
+    const takenHostEntry = state.books.get('MainBook')?.find(e => e.uid === 1);
+    expect(takenHostEntry?.comment).toBe('王国历史');
+    expect(takenHostEntry?.comment).not.toContain('ACU_SKILL_META_START');
+    expect(takenHostEntry?.comment).not.toContain('ACU_AGENT_WORLDBOOK_TAKEOVER_META_START');
+    expect(getStoredUiSkillMeta('MainBook', 1)?.description).toBe('建国三百年');
+    expect(resolveUiSkillMetaForEntry(' MainBook ', takenHostEntry)?.triggerWhen).toBe('王国');
+
     // UI shows taken_over, NOT initial_disabled; native & blue-light entries remain enabled
     await entriesApi.loadEntries();
-    expect(entriesApi.groups.value[0]?.entries.find(e => e.uid === 1)?.agentTakeoverState).toBe('taken_over');
+    const takenUiEntry = entriesApi.groups.value[0]?.entries.find(e => e.uid === 1);
+    expect(takenUiEntry?.agentTakeoverState).toBe('taken_over');
+    expect(takenUiEntry?.hasSkill).toBe(true);
+    expect(takenUiEntry?.skillMeta?.description).toBe('建国三百年');
+    expect(takenUiEntry?.label).toBe('王国历史');
     expect(entriesApi.groups.value[0]?.entries.find(e => e.uid === 2)?.agentTakeoverState).toBe('native');
     expect(entriesApi.groups.value[0]?.entries.find(e => e.uid === 3)?.agentTakeoverState).toBe('native');
     expect(state.books.get('MainBook')?.find(e => e.uid === 2)?.enabled).toBe(true);
@@ -210,7 +259,12 @@ describe('presentation-v2/agent-takeover-state regressions', () => {
     });
 
     await entriesApi.loadEntries();
-    expect(entriesApi.groups.value[0]?.entries.find(e => e.uid === 1)?.agentTakeoverState).toBe('skill_ready');
+    const restoredUiEntry = entriesApi.groups.value[0]?.entries.find(e => e.uid === 1);
+    expect(restoredUiEntry?.agentTakeoverState).toBe('skill_ready');
+    // Skill meta still resolves from sidecar after restore; title is clean.
+    expect(restoredUiEntry?.hasSkill).toBe(true);
+    expect(restoredUiEntry?.skillMeta?.description).toBe('建国三百年');
+    expect(state.books.get('MainBook')?.find(e => e.uid === 1)?.comment).toBe('王国历史');
 
     // When restore actually fails (failed > 0 / ok: false), warning toast IS emitted.
     await control.setMode('agent');

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_WORLDBOOK_CONTROL_SECTION_KEY,
   AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
+  AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY,
   embedSkillMeta,
   embedTakeoverMeta,
   WorldbookDomainService,
@@ -258,8 +259,15 @@ describe('w4b worldbook/agent/favorites regressions', () => {
     expect(requests).toHaveLength(3);
     expect(control.skillifyBatchStats.value).toMatchObject({ remaining: 0, truncated: false });
     expect(control.skillifyCursor.value).toBeUndefined();
-    expect(state.books.get('Book')?.find(e => e.uid === 1)?.comment).toContain('自动摘要');
-    expect(state.books.get('Book')?.find(e => e.uid === 3)?.comment).toContain('自动摘要');
+    // Skillify writes sidecar storage only: visible titles stay clean.
+    expect(state.books.get('Book')?.find(e => e.uid === 1)?.comment).toBe('条目一');
+    expect(state.books.get('Book')?.find(e => e.uid === 3)?.comment).toBe('条目三');
+    expect(state.books.get('Book')?.find(e => e.uid === 1)?.comment).not.toContain('ACU_SKILL_META_START');
+    expect(worldbook.getStoredSkillMeta('Book', 1)?.summary).toBe('自动摘要');
+    expect(worldbook.getStoredSkillMeta('Book', 3)?.summary).toBe('自动摘要');
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]).toMatchObject({
+      Book: { '1': { summary: '自动摘要' }, '3': { summary: '自动摘要' } },
+    });
 
     worldbook.dispose();
   });
@@ -837,8 +845,10 @@ describe('w4b worldbook/agent/favorites regressions', () => {
     expect(requests).toHaveLength(2);
     expect(control.skillifyBatchStats.value).toMatchObject({ remaining: 1, truncated: true });
     expect(control.skillifyCursor.value).toEqual({ bookName: 'BookA', uid: '2' });
-    expect(state.books.get('BookA')?.find(e => e.uid === 1)?.comment).toContain('自动摘要');
-    expect(state.books.get('BookA')?.find(e => e.uid === 2)?.comment).toContain('自动摘要');
+    expect(state.books.get('BookA')?.find(e => e.uid === 1)?.comment).toBe('A一');
+    expect(state.books.get('BookA')?.find(e => e.uid === 2)?.comment).toBe('A二');
+    expect(worldbook.getStoredSkillMeta('BookA', 1)?.summary).toBe('自动摘要');
+    expect(worldbook.getStoredSkillMeta('BookA', 2)?.summary).toBe('自动摘要');
     expect(state.books.get('BookA')?.find(e => e.uid === 3)?.comment).toBe('A三');
     expect(state.books.get('BookB')?.find(e => e.uid === 1)?.comment).toBe('B一');
     expect(state.books.get('BookB')?.find(e => e.uid === 2)?.comment).toBe('B二');

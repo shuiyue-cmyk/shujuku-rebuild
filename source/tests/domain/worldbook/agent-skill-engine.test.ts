@@ -5,9 +5,11 @@ import {
   AGENT_TAKEOVER_META_END,
   AGENT_TAKEOVER_META_START,
   AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
+  AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY,
   AgentWorldbookEngine,
   computeCommentHash,
   embedSkillMeta,
+  embedTakeoverMeta,
   parseSkillMeta,
   parseTakeoverMeta,
   stripSkillMeta,
@@ -108,15 +110,21 @@ describe('worldbook/agent-skill-engine', () => {
     const takenKeywordless = afterTakeover.find(e => e.uid === 6)!;
     expect(takenEntry.enabled).toBe(false);
     expect(takenKeywordless.enabled).toBe(false);
-    expect(parseTakeoverMeta(takenEntry.comment).meta).toEqual({
-      version: 1,
-      kind: 'agent_worldbook_takeover',
-      originalEnabled: true,
-      originalConstant: false,
-      originalKeys: ['王国', '历史'],
-      takenOverAt: fixedNow,
-      originalType: 'keyword',
-      commentHash: computeCommentHash(stripSkillMeta(skillifiedComment)),
+    // Sidecar takeover: NO takeover/skill markers in the visible entry title.
+    expect(takenEntry.comment).toBe('王国历史');
+    expect(takenEntry.comment).not.toContain('ACU_SKILL_META_START');
+    expect(takenEntry.comment).not.toContain('ACU_AGENT_WORLDBOOK_TAKEOVER_META_START');
+    expect(parseTakeoverMeta(takenEntry.comment).meta).toBeNull();
+    expect(parseSkillMeta(takenEntry.comment)).toBeNull();
+    // Legacy Skill meta was migrated to sidecar storage before stripping.
+    expect(engine.getStoredSkillMeta('LoreBook', 1)?.skillName).toBe('王国历史');
+    expect(engine.getStoredSkillMeta(' LoreBook ', '6')?.summary).toBe('没有传统关键词但已Skill化');
+    expect(engine.resolveEntrySkillMeta('LoreBook', takenEntry)?.triggers).toEqual(['王国', '历史']);
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]).toMatchObject({
+      LoreBook: {
+        '1': { skillName: '王国历史', summary: '建国历史设定' },
+        '6': { skillName: '无关键词技能' },
+      },
     });
 
     // Snapshot persisted with both newly taken-over entries
@@ -132,7 +140,7 @@ describe('worldbook/agent-skill-engine', () => {
             previousEnabled: true,
             previousKeys: ['王国', '历史'],
             previousType: 'selective',
-            commentHash: computeCommentHash(stripSkillMeta(skillifiedComment)),
+            commentHash: computeCommentHash('王国历史'),
           },
           {
             uid: 6,
@@ -140,7 +148,7 @@ describe('worldbook/agent-skill-engine', () => {
             previousEnabled: true,
             previousKeys: [],
             previousType: 'selective',
-            commentHash: computeCommentHash(stripSkillMeta(skillifiedKeywordlessComment)),
+            commentHash: computeCommentHash('无关键词但已Skill化'),
           },
         ],
       },
@@ -179,13 +187,16 @@ describe('worldbook/agent-skill-engine', () => {
 
     const afterRestore = state.books.get('LoreBook')!;
     const restored = afterRestore.find(e => e.uid === 1)!;
-    expect(restored.comment).toBe(skillifiedComment);
+    // Restored title stays clean; Skill meta survives in sidecar storage.
+    expect(restored.comment).toBe('王国历史');
+    expect(restored.comment).not.toContain('ACU_SKILL_META_START');
+    expect(engine.resolveEntrySkillMeta('LoreBook', restored)?.summary).toBe('建国历史设定');
     expect(restored.enabled).toBe(true);
     expect(restored.constant).toBe(false);
     expect(restored.keys).toEqual(['王国', '历史']);
 
     const restoredKeywordless = afterRestore.find(e => e.uid === 6)!;
-    expect(restoredKeywordless.comment).toBe(skillifiedKeywordlessComment);
+    expect(restoredKeywordless.comment).toBe('无关键词但已Skill化');
     expect(restoredKeywordless.enabled).toBe(true);
     expect(restoredKeywordless.constant).toBe(false);
     expect(restoredKeywordless.keys).toEqual([]);
@@ -318,7 +329,8 @@ describe('worldbook/agent-skill-engine', () => {
         ],
       },
     });
-    const engine = new AgentWorldbookEngine({ host });
+    const settings = createMockSettings();
+    const engine = new AgentWorldbookEngine({ host, settings });
 
     const saved = await engine.saveSkillMeta('BookA', 1, {
       version: 1,
@@ -329,7 +341,14 @@ describe('worldbook/agent-skill-engine', () => {
       updatedBy: 'manual',
     });
     expect(saved).toBe(true);
-    expect(parseSkillMeta(state.books.get('BookA')?.[0]?.comment)?.skillName).toBe('Sword Art');
+    // Sidecar only: the visible entry title is NEVER polluted.
+    expect(state.books.get('BookA')?.[0]?.comment).toBe('Entry 1');
+    expect(parseSkillMeta(state.books.get('BookA')?.[0]?.comment)).toBeNull();
+    expect(engine.getStoredSkillMeta('BookA', 1)?.skillName).toBe('Sword Art');
+    expect(engine.getStoredSkillMeta(' BookA ', '1')?.summary).toBe('Blade combat rules');
+    expect(
+      engine.resolveEntrySkillMeta('BookA', state.books.get('BookA')![0]!)?.triggers,
+    ).toEqual(['sword', 'duel']);
 
     await engine.saveSkillMeta('BookA', 2, {
       version: 1,
@@ -340,14 +359,20 @@ describe('worldbook/agent-skill-engine', () => {
       updatedBy: 'manual',
     });
 
+    expect(state.books.get('BookA')?.[1]?.comment).toBe('Entry 2');
+    expect(engine.getStoredSkillMeta('BookA', 2)?.skillName).toBe('Shield Art');
+
     const deleted = await engine.deleteSkillMeta('BookA', 1);
     expect(deleted).toBe(true);
-    expect(parseSkillMeta(state.books.get('BookA')?.[0]?.comment)).toBeNull();
-    expect(parseSkillMeta(state.books.get('BookA')?.[1]?.comment)?.skillName).toBe('Shield Art');
+    expect(engine.getStoredSkillMeta('BookA', 1)).toBeNull();
+    expect(engine.resolveEntrySkillMeta('BookA', state.books.get('BookA')![0]!)).toBeNull();
+    expect(engine.getStoredSkillMeta('BookA', 2)?.skillName).toBe('Shield Art');
 
     const cleared = await engine.clearSkillMetas(['BookA']);
     expect(cleared).toBe(1);
-    expect(parseSkillMeta(state.books.get('BookA')?.[1]?.comment)).toBeNull();
+    expect(engine.getStoredSkillMeta('BookA', 2)).toBeNull();
+    expect(state.books.get('BookA')?.[1]?.comment).toBe('Entry 2');
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]).toEqual({});
   });
 
   it('skillifies entries via IAiGateway with namespace agent-skillify and role agent', async () => {
@@ -364,8 +389,10 @@ describe('worldbook/agent-skill-engine', () => {
       '```json\n{"skillName":"Dragon Breath","summary":"Rules for dragon fire breath.","triggers":["龙息","火焰"]}\n```',
     );
 
+    const settings = createMockSettings();
     const engine = new AgentWorldbookEngine({
       host,
+      settings,
       aiGateway,
       clock: { now: () => 55555 },
     });
@@ -378,7 +405,10 @@ describe('worldbook/agent-skill-engine', () => {
     expect(requests[0]?.role).toBe('agent');
 
     const updated = state.books.get('LoreBook')?.find(e => e.uid === 1)!;
-    expect(parseSkillMeta(updated.comment)).toEqual({
+    expect(updated.comment).toBe('龙息术');
+    expect(updated.comment).not.toContain('ACU_SKILL_META_START');
+    expect(parseSkillMeta(updated.comment)).toBeNull();
+    expect(engine.resolveEntrySkillMeta('LoreBook', updated)).toEqual({
       version: 1,
       skillName: 'Dragon Breath',
       summary: 'Rules for dragon fire breath.',
@@ -411,7 +441,7 @@ describe('worldbook/agent-skill-engine', () => {
       return '{}';
     });
 
-    const engine = new AgentWorldbookEngine({ host, aiGateway });
+    const engine = new AgentWorldbookEngine({ host, aiGateway, settings: createMockSettings() });
     await engine.saveSkillMeta('MainBook', 1, {
       version: 1,
       skillName: 'Dragon Breath',
@@ -636,21 +666,26 @@ describe('worldbook/agent-skill-engine', () => {
     const { aiGateway, requests } = createMockAiGateway(async () =>
       JSON.stringify({ skillName: '新技能', summary: '新描述', triggers: ['新词'] }),
     );
-    const engine = new AgentWorldbookEngine({ host, aiGateway });
+    const engine = new AgentWorldbookEngine({ host, aiGateway, settings: createMockSettings() });
 
     const res = await engine.skillifyEntries('LoreBook');
     expect(res.updated).toBe(1);
     expect(res.failed).toBe(0);
     expect(res.skipped).toBe(1);
     expect(requests).toHaveLength(1);
-    expect(parseSkillMeta(state.books.get('LoreBook')!.find(e => e.uid === 1)?.comment)?.summary)
-      .toBe('用户精心手写的描述');
+    // Legacy embedded manual meta is recognised via fallback and untouched.
+    const manualEntry = state.books.get('LoreBook')!.find(e => e.uid === 1)!;
+    expect(engine.resolveEntrySkillMeta('LoreBook', manualEntry)?.summary).toBe('用户精心手写的描述');
+    expect(manualEntry.comment).toBe(manualSkill);
 
-    // Explicit selection is a deliberate overwrite request.
+    // Explicit selection is a deliberate overwrite request: sidecar now holds
+    // the new meta and the legacy block is stripped from the title.
     const explicit = await engine.skillifyEntries('LoreBook', [1]);
     expect(explicit.updated).toBe(1);
-    expect(parseSkillMeta(state.books.get('LoreBook')!.find(e => e.uid === 1)?.comment)?.summary)
-      .toBe('新描述');
+    const overwritten = state.books.get('LoreBook')!.find(e => e.uid === 1)!;
+    expect(overwritten.comment).toBe('手写技能');
+    expect(overwritten.comment).not.toContain('ACU_SKILL_META_START');
+    expect(engine.resolveEntrySkillMeta('LoreBook', overwritten)?.summary).toBe('新描述');
   });
 
   it('skillify batches with a resumable cursor, caps content preview, passes maxRetries, and parses legacy description/triggerWhen after a bad first response', async () => {
@@ -693,7 +728,9 @@ describe('worldbook/agent-skill-engine', () => {
     expect(firstSent).toContain('0123456789');
     expect(firstSent).not.toContain('0123456789ABCDE');
 
-    const meta1 = parseSkillMeta(state.books.get('LoreBook')!.find(e => e.uid === 1)?.comment);
+    const entry1 = state.books.get('LoreBook')!.find(e => e.uid === 1)!;
+    expect(entry1.comment).toBe('条目一');
+    const meta1 = engine.resolveEntrySkillMeta('LoreBook', entry1);
     expect(meta1?.summary).toBe('火系法术规则说明');
     expect(meta1?.triggers).toEqual(['火焰', '喷火']);
     expect(meta1?.skillName).toBe('火系法术规则说明');
@@ -728,6 +765,8 @@ describe('worldbook/agent-skill-engine', () => {
 
     expect(await engine.deleteSkillMeta('LoreBook', 1)).toBe(true);
     const afterDelete = state.books.get('LoreBook')![0]!;
+    expect(afterDelete.comment).toBe('王国历史');
+    expect(engine.getStoredSkillMeta('LoreBook', 1)).toBeNull();
     expect(afterDelete.enabled).toBe(true);
     expect(afterDelete.constant).toBe(false);
     expect(afterDelete.keys).toEqual(['王国']);
@@ -752,10 +791,16 @@ describe('worldbook/agent-skill-engine', () => {
     await engine.takeoverWorldbooks(['LoreBook']);
     const takenAgain = state.books.get('LoreBook')![0]!;
     expect(takenAgain.enabled).toBe(false);
-    await host.setWorldbookEntries('LoreBook', [{
-      ...takenAgain,
-      comment: stripSkillMeta(takenAgain.comment),
-    }]);
+    expect(takenAgain.comment).toBe('王国历史');
+    // Simulate an external sidecar deletion (the new storage location):
+    // strip the settings entry directly, bypassing deleteSkillMeta.
+    await settings.withWrite(draft => {
+      const profile = draft.profiles[settings.getActiveIsolationCode()]!;
+      const section = { ...(profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY] as Record<string, Record<string, unknown>>) };
+      delete section['LoreBook'];
+      profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY] = section;
+    });
+    expect(engine.getStoredSkillMeta('LoreBook', 1)).toBeNull();
     const reconcile = await engine.takeoverWorldbooks(['LoreBook']);
     expect(reconcile.ok).toBe(true);
     const reconciled = state.books.get('LoreBook')![0]!;
@@ -788,10 +833,13 @@ describe('worldbook/agent-skill-engine', () => {
     }]);
     const restore = await engine.restoreWorldbooks(['LoreBook']);
     const after = state.books.get('LoreBook')![0]!;
-    // Fingerprint mismatch: left disabled with meta + snapshot intact.
+    // Fingerprint mismatch: left disabled, user edit preserved, snapshot intact.
     expect(restore.updated).toBe(0);
     expect(after.enabled).toBe(false);
-    expect(parseTakeoverMeta(after.comment).meta).not.toBeNull();
+    expect(after.comment).toContain('用户追加备注');
+    expect(restore.skippedReasons).toEqual([
+      { bookName: 'LoreBook', uid: 1, reason: 'commentChanged' },
+    ]);
     const snapshot = settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] as {
       books: Record<string, unknown[]>;
     };
@@ -848,5 +896,243 @@ describe('worldbook/agent-skill-engine', () => {
     const res = await engine.skillifyEntries('LoreBook');
     expect(res.updated).toBe(1);
     expect(requests[0]!.messages.map(m => m.content).join('\n')).toContain('LEGACY-CUSTOM-SKILLIFY');
+  });
+
+  it('resolveEntrySkillMeta: sidecar wins over legacy block, legacy-only fallback still reads, save strips legacy block', async () => {
+    const legacyComment = embedSkillMeta('旧标题条目', {
+      version: 1,
+      skillName: 'LegacySkill',
+      summary: 'legacy summary',
+      triggers: ['legacy'],
+      updatedAt: 10,
+      updatedBy: 'ai',
+    });
+    const { host, state } = createMockHost({
+      books: { LoreBook: [makeEntry({ uid: 7, comment: legacyComment, content: '正文' })] },
+    });
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]: {
+        LoreBook: {
+          '7': {
+            version: 1,
+            skillName: 'SidecarSkill',
+            summary: 'sidecar summary',
+            triggers: ['sidecar'],
+            updatedAt: 20,
+            updatedBy: 'manual',
+          },
+        },
+      },
+    });
+    const engine = new AgentWorldbookEngine({ host, settings });
+    const entry = state.books.get('LoreBook')![0]!;
+
+    // Sidecar (storage) takes precedence over the embedded legacy block.
+    expect(engine.getStoredSkillMeta('LoreBook', 7)?.skillName).toBe('SidecarSkill');
+    expect(engine.resolveEntrySkillMeta('LoreBook', entry)?.skillName).toBe('SidecarSkill');
+
+    // Saving a fresh meta strips the legacy block; title becomes clean.
+    const saved = await engine.saveSkillMeta('LoreBook', 7, {
+      version: 1,
+      skillName: 'NewSkill',
+      summary: 'new summary',
+      triggers: ['new'],
+      updatedAt: 30,
+      updatedBy: 'manual',
+    });
+    expect(saved).toBe(true);
+    const afterSave = state.books.get('LoreBook')![0]!;
+    expect(afterSave.comment).toBe('旧标题条目');
+    expect(engine.resolveEntrySkillMeta('LoreBook', afterSave)?.skillName).toBe('NewSkill');
+
+    // Legacy-only entry (no sidecar): resolve falls back to the embedded block.
+    const legacyOnly = makeEntry({ uid: 8, comment: legacyComment });
+    expect(engine.getStoredSkillMeta('LoreBook', 8)).toBeNull();
+    expect(engine.resolveEntrySkillMeta('LoreBook', legacyOnly)?.skillName).toBe('LegacySkill');
+  });
+
+  it('restores snapshot-only taken-over entries (clean comment) and legacy-only taken-over entries, migrating legacy Skill meta on legacy restore', async () => {
+    // Snapshot-only: sidecar Skill meta + snapshot record, clean disabled entry.
+    const cleanHash = computeCommentHash('快照条目');
+    const snapshotSettings = createMockSettings({
+      [AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]: {
+        LoreBook: {
+          '3': {
+            version: 1,
+            skillName: '快照条目',
+            summary: 'snap summary',
+            triggers: ['snap'],
+            updatedAt: 5,
+            updatedBy: 'ai',
+          },
+        },
+      },
+      [AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]: {
+        active: true,
+        selectionSignature: 'LoreBook',
+        updatedAt: 6,
+        books: {
+          LoreBook: [{
+            uid: 3,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: ['snap-key'],
+            previousType: 'selective',
+            commentHash: cleanHash,
+          }],
+        },
+      },
+    });
+    const snapHost = createMockHost({
+      books: { LoreBook: [makeEntry({ uid: 3, comment: '快照条目', content: '正文', enabled: false, constant: false, keys: ['changed'] })] },
+    });
+    const snapEngine = new AgentWorldbookEngine({ host: snapHost.host, settings: snapshotSettings });
+    const snapRestore = await snapEngine.restoreWorldbooks(['LoreBook']);
+    expect(snapRestore.updated).toBe(1);
+    const snapRestored = snapHost.state.books.get('LoreBook')![0]!;
+    expect(snapRestored.enabled).toBe(true);
+    expect(snapRestored.comment).toBe('快照条目');
+    expect(snapRestored.keys).toEqual(['snap-key']);
+    expect(snapEngine.resolveEntrySkillMeta('LoreBook', snapRestored)?.summary).toBe('snap summary');
+
+    // Legacy-only: both blocks embedded (upgrading user), no snapshot/sidecar.
+    const legacySkillComment = embedSkillMeta('遗留条目', {
+      version: 1,
+      skillName: '遗留技能',
+      summary: 'legacy restore summary',
+      triggers: ['legacy-restore'],
+      updatedAt: 10,
+      updatedBy: 'ai',
+    });
+    const legacyTakenComment = embedTakeoverMeta(legacySkillComment, {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: false,
+      originalKeys: ['legacy-key'],
+      takenOverAt: 20,
+      originalType: 'keyword',
+      commentHash: computeCommentHash(stripSkillMeta(legacySkillComment)),
+    });
+    const legacyHost = createMockHost({
+      books: { LoreBook: [makeEntry({ uid: 4, comment: legacyTakenComment, content: '正文', enabled: false, constant: false, keys: ['changed'] })] },
+    });
+    const legacySettings = createMockSettings();
+    const legacyEngine = new AgentWorldbookEngine({ host: legacyHost.host, settings: legacySettings });
+    const legacyRestore = await legacyEngine.restoreWorldbooks(['LoreBook']);
+    expect(legacyRestore.updated).toBe(1);
+    const legacyRestored = legacyHost.state.books.get('LoreBook')![0]!;
+    expect(legacyRestored.enabled).toBe(true);
+    expect(legacyRestored.keys).toEqual(['legacy-key']);
+    expect(legacyRestored.comment).toBe('遗留条目');
+    expect(legacyRestored.comment).not.toContain('ACU_SKILL_META_START');
+    expect(legacyRestored.comment).not.toContain('ACU_AGENT_WORLDBOOK_TAKEOVER_META_START');
+    // Skill meta migrated to sidecar during the legacy restore.
+    expect(legacyEngine.resolveEntrySkillMeta('LoreBook', legacyRestored)?.summary)
+      .toBe('legacy restore summary');
+  });
+
+  it('#43: restore skips snapshot/legacy entries with missing commentHash instead of overwriting them', async () => {
+    // Snapshot record without commentHash (pre-fingerprint snapshot).
+    const { host, state } = createMockHost({
+      books: {
+        LoreBook: [makeEntry({ uid: 1, comment: '用户改过的标题', content: '正文', enabled: false, constant: false, keys: ['user-key'] })],
+      },
+    });
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]: {
+        active: true,
+        selectionSignature: 'LoreBook',
+        updatedAt: 1,
+        books: {
+          LoreBook: [{
+            uid: 1,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: ['original-key'],
+            previousType: 'selective',
+          }],
+        },
+      },
+    });
+    const engine = new AgentWorldbookEngine({ host, settings });
+    const res = await engine.restoreWorldbooks(['LoreBook']);
+    expect(res.updated).toBe(0);
+    expect(res.skipped).toBe(1);
+    expect(res.skippedReasons).toEqual([
+      { bookName: 'LoreBook', uid: 1, reason: 'missingCommentHash' },
+    ]);
+    const untouched = state.books.get('LoreBook')![0]!;
+    expect(untouched.enabled).toBe(false);
+    expect(untouched.keys).toEqual(['user-key']);
+    expect(untouched.comment).toBe('用户改过的标题');
+
+    // Legacy embedded takeover meta without commentHash: same strict skip.
+    const legacyTakenNoHash = embedTakeoverMeta('遗留无指纹条目', {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: false,
+      originalKeys: ['original-key'],
+      takenOverAt: 20,
+    });
+    const legacyHost = createMockHost({
+      books: { LoreBook: [makeEntry({ uid: 2, comment: legacyTakenNoHash, content: '正文', enabled: false, keys: ['user-key'] })] },
+    });
+    const legacyEngine = new AgentWorldbookEngine({ host: legacyHost.host, settings: createMockSettings() });
+    const legacyRes = await legacyEngine.restoreWorldbooks(['LoreBook']);
+    expect(legacyRes.updated).toBe(0);
+    expect(legacyRes.skippedReasons).toEqual([
+      { bookName: 'LoreBook', uid: 2, reason: 'missingCommentHash' },
+    ]);
+    expect(legacyHost.state.books.get('LoreBook')![0]?.comment).toBe(legacyTakenNoHash);
+    expect(legacyHost.state.books.get('LoreBook')![0]?.enabled).toBe(false);
+  });
+
+  it('#50: placeholder protection uses random collision-checked nonce tokens preserving literal token-like text', () => {
+    const { host } = createMockHost({ books: { LoreBook: [] } });
+    const engine = new AgentWorldbookEngine({ host });
+
+    const deterministicLiteral = '__ACU_AGENT_PLACEHOLDER_0_0__';
+    const rendered = engine.renderAgentPromptSegments(
+      [{ role: 'user', content: `literal:${deterministicLiteral} value:{{agent.userMessage}}` }],
+      { 'agent.userMessage': `hello ${deterministicLiteral}` },
+    );
+    expect(rendered).toHaveLength(1);
+    expect(rendered[0]!.content).toContain(deterministicLiteral);
+    expect(rendered[0]!.content).toContain('hello ');
+    expect(rendered[0]!.content).not.toContain('{{agent.userMessage}}');
+    // The internal protection token must not leak into the rendered output.
+    expect(rendered[0]!.content).not.toMatch(/__ACU_AGENT_PLACEHOLDER_[0-9a-f]{8,}(_\d+_\d+)+__/);
+
+    // Collision-checked: a segment that already contains the exact token a
+    // stubbed randomUUID would produce must regenerate a different token.
+    const originalCrypto = globalThis.crypto;
+    let uuidCall = 0;
+    const collidingNonce = 'deadbeefcafe';
+    const collidingToken = `__ACU_AGENT_PLACEHOLDER_${collidingNonce}_0_0__`;
+    try {
+      Object.defineProperty(globalThis, 'crypto', {
+        configurable: true,
+        value: {
+          randomUUID: (): string => {
+            uuidCall += 1;
+            return uuidCall === 1 ? collidingNonce : `safe${uuidCall}nonce`;
+          },
+        },
+      });
+      const collisionRendered = engine.renderAgentPromptSegments(
+        [{ role: 'user', content: `keep:${collidingToken} replace:{{agent.userMessage}}` }],
+        { 'agent.userMessage': 'REPLACED' },
+      );
+      expect(collisionRendered[0]!.content).toContain(collidingToken);
+      expect(collisionRendered[0]!.content).toContain('REPLACED');
+      expect(uuidCall).toBeGreaterThan(1);
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', {
+        configurable: true,
+        value: originalCrypto,
+      });
+    }
   });
 });

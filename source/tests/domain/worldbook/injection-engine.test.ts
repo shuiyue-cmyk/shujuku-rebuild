@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { createEmptySheet, type TableCatalog, type TableSheet } from '../../../src/core/table-model';
 import { WorldbookInjectionEngine } from '../../../src/domain/worldbook';
+import {
+  decodeCatalogCompact,
+  encodeCatalogCompact,
+  getFixedPlacementDefaultsForTable,
+} from '../../../src/infra/persistence/codec';
 import { createMockHost, makeEntry } from './test-helpers';
+
+function stripExportKeys(sheet: TableSheet, keys: readonly string[]): void {
+  const cfg = sheet.exportConfig as unknown as Record<string, unknown>;
+  for (const key of keys) {
+    delete cfg[key];
+  }
+}
 
 function makeCatalog(sheets: Record<string, TableSheet>): TableCatalog {
   return {
@@ -463,5 +475,192 @@ describe('worldbook/injection-engine', () => {
     persons.content.push([1, '001', '弟子']);
     persons.exportConfig.enabled = true;
     expect(engine.renderSheetEntries(persons)).toEqual([]);
+  });
+
+  it('resolves legacy per-table fixed defaults when fixed placements are missing', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.exportConfig.enabled = true;
+    stripExportKeys(summary, ['fixedEntryPlacement', 'fixedIndexPlacement']);
+    const summaryDrafts = engine.renderSheetEntries(summary);
+    const summaryRow = summaryDrafts.find(d => d.raw.udbRole === 'row')!;
+    expect(summaryRow.order).toBe(99987);
+    expect(summaryRow.depth).toBe(9999);
+    expect(summaryRow.position).toBe('at_depth_as_system');
+    const memoryStart = summaryDrafts.find(d => d.raw.udbRole === 'memory_start')!;
+    expect(memoryStart.order).toBe(99986);
+    expect(memoryStart.depth).toBe(9999);
+
+    const persons = createEmptySheet({ uid: 's-per', name: '重要人物表', headers: ['row_id', '姓名', '身份'] });
+    persons.content.push([1, '林风', '主角']);
+    persons.exportConfig.enabled = true;
+    stripExportKeys(persons, ['fixedEntryPlacement', 'fixedIndexPlacement']);
+    const personDrafts = engine.renderSheetEntries(persons);
+    const personRow = personDrafts.find(d => d.raw.udbRole === 'row')!;
+    expect(personRow.order).toBe(99983);
+    expect(personRow.depth).toBe(10000);
+    const personsHeader = personDrafts.find(d => d.raw.udbRole === 'persons_header')!;
+    expect(personsHeader.order).toBe(99982);
+    const personsIndex = personDrafts.find(d => d.raw.udbRole === 'persons_index')!;
+    expect(personsIndex.order).toBe(99984);
+
+    const outline = createEmptySheet({ uid: 's-out', name: '总体大纲', headers: ['row_id', '章节'] });
+    outline.content.push([1, '第一章']);
+    outline.exportConfig.enabled = true;
+    stripExportKeys(outline, ['fixedEntryPlacement', 'fixedIndexPlacement']);
+    const outlineDrafts = engine.renderSheetEntries(outline);
+    expect(outlineDrafts[0]?.order).toBe(99985);
+    expect(outlineDrafts[0]?.depth).toBe(9998);
+    expect(outlineDrafts[0]?.position).toBe('at_depth_as_system');
+  });
+
+  it('honors explicit fixed placements verbatim and fills only missing fields', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.exportConfig.enabled = true;
+    // Flat 10000 here is an explicit present placement: must not be overridden.
+    summary.exportConfig.fixedEntryPlacement = { position: 'at_depth_as_system', depth: 2, order: 10000 };
+    const flatRow = engine.renderSheetEntries(summary).find(d => d.raw.udbRole === 'row')!;
+    expect(flatRow.order).toBe(10000);
+    expect(flatRow.depth).toBe(2);
+
+    // Partial placement: order honored, position/depth from the per-table default.
+    summary.exportConfig.fixedEntryPlacement = { order: 4242 } as TableSheet['exportConfig']['fixedEntryPlacement'];
+    const partialRow = engine.renderSheetEntries(summary).find(d => d.raw.udbRole === 'row')!;
+    expect(partialRow.order).toBe(4242);
+    expect(partialRow.depth).toBe(9999);
+    expect(partialRow.position).toBe('at_depth_as_system');
+  });
+
+  it('resolves global-table defaults when entry placement is missing and names extra indexes by table', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const global = createEmptySheet({ uid: 's-g', name: '全局表', headers: ['row_id', '状态'] });
+    global.content.push([1, '平静']);
+    global.exportConfig.enabled = true;
+    stripExportKeys(global, ['entryPlacement']);
+    const globalDrafts = engine.renderSheetEntries(global);
+    expect(globalDrafts[0]?.order).toBe(99981);
+    expect(globalDrafts[0]?.position).toBe('before_character_definition');
+    expect(globalDrafts[0]?.depth).toBe(2);
+
+    const npc = createEmptySheet({ uid: 's-npc', name: 'NPC表', headers: ['row_id', '名字'] });
+    npc.content.push(['r1', 'Bob']);
+    npc.exportConfig.enabled = true;
+    npc.exportConfig.entryName = 'NPC档案';
+    npc.exportConfig.extraIndexEnabled = true;
+    npc.exportConfig.extraIndexEntryName = '';
+    npc.exportConfig.extraIndexColumns = ['名字'];
+    const npcDrafts = engine.renderSheetEntries(npc);
+    expect(npcDrafts.map(d => d.comment)).toContain('TavernDB-ACU-NPC表-索引');
+  });
+
+  it('falls back to legacy global placements for the combined readable export when mate config is missing', async () => {
+    const { host, state } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const normal = createEmptySheet({ uid: 's-norm', name: '背包表', headers: ['row_id', '物品'] });
+    normal.content.push([1, '飞剑']);
+    normal.exportConfig.enabled = true;
+    const catalog = makeCatalog({ sheet_normal: normal });
+    (catalog.mate as unknown as { globalInjectionConfig?: unknown }).globalInjectionConfig = undefined;
+
+    const res = await engine.syncCatalogToWorldbook(catalog, 'MainBook', {
+      includeCombinedReadableExport: true,
+    });
+    expect(res.ok).toBe(true);
+    const entries = state.books.get('MainBook')!;
+    const readable = entries.find(e => e.comment === 'TavernDB-ACU-ReadableDataTable')!;
+    expect(readable.order).toBe(99981);
+    expect(readable.position).toBe('before_character_definition');
+    const wrapperStart = entries.find(e => e.comment === 'TavernDB-ACU-WrapperStart')!;
+    expect(wrapperStart.order).toBe(99980);
+    expect(wrapperStart.position).toBe('before_character_definition');
+  });
+});
+
+describe('per-table fixed placement defaults & codec decode (W6-D #41)', () => {
+  it('maps special tables to their exact d681465c fixed defaults', () => {
+    expect(getFixedPlacementDefaultsForTable('全局数据表')).toEqual({
+      entry: { position: 'before_character_definition', depth: 2, order: 99981 },
+      index: { position: 'before_character_definition', depth: 2, order: 99982 },
+    });
+    expect(getFixedPlacementDefaultsForTable('全局表')).toEqual(
+      getFixedPlacementDefaultsForTable('全局数据表'),
+    );
+    expect(getFixedPlacementDefaultsForTable('总结表')).toEqual({
+      entry: { position: 'at_depth_as_system', depth: 9999, order: 99987 },
+      index: { position: 'at_depth_as_system', depth: 9999, order: 99988 },
+    });
+    expect(getFixedPlacementDefaultsForTable('纪要表')).toEqual(
+      getFixedPlacementDefaultsForTable('总结表'),
+    );
+    expect(getFixedPlacementDefaultsForTable('总体大纲')).toEqual({
+      entry: { position: 'at_depth_as_system', depth: 9998, order: 99985 },
+      index: { position: 'at_depth_as_system', depth: 9998, order: 99986 },
+    });
+    expect(getFixedPlacementDefaultsForTable('重要人物表')).toEqual({
+      entry: { position: 'at_depth_as_system', depth: 10000, order: 99983 },
+      index: { position: 'at_depth_as_system', depth: 10000, order: 99984 },
+    });
+    expect(getFixedPlacementDefaultsForTable('任意表')).toEqual({
+      entry: { position: 'at_depth_as_system', depth: 2, order: 99990 },
+      index: { position: 'at_depth_as_system', depth: 2, order: 99991 },
+    });
+  });
+
+  it('decodes legacy compact frames missing fixed placements to per-table defaults', () => {
+    const global = createEmptySheet({ uid: 's-g', name: '全局数据表', headers: ['row_id', '状态'] });
+    global.content.push([1, '平静']);
+    const catalog = makeCatalog({ sheet_global: global });
+    const compact = encodeCatalogCompact(catalog);
+    const compactSheet = compact.sheets[0]!;
+    const exportRecord = compactSheet.exportConfig as unknown as Record<string, unknown>;
+    delete exportRecord['fixedEntryPlacement'];
+    delete exportRecord['fixedIndexPlacement'];
+    delete exportRecord['extraIndexEntryName'];
+
+    const decoded = decodeCatalogCompact(compact).sheet_global as TableSheet;
+    expect(decoded.exportConfig.fixedEntryPlacement).toEqual({
+      position: 'before_character_definition',
+      depth: 2,
+      order: 99981,
+    });
+    expect(decoded.exportConfig.fixedIndexPlacement).toEqual({
+      position: 'before_character_definition',
+      depth: 2,
+      order: 99982,
+    });
+    expect(decoded.exportConfig.extraIndexEntryName).toBe('全局数据表-索引');
+  });
+
+  it('honors explicit compact placements verbatim and fills only missing fields', () => {
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.exportConfig.fixedEntryPlacement = { position: 'before_char', depth: 7, order: 31337 };
+    const catalog = makeCatalog({ sheet_summary: summary });
+    const decoded = decodeCatalogCompact(encodeCatalogCompact(catalog)).sheet_summary as TableSheet;
+    expect(decoded.exportConfig.fixedEntryPlacement).toEqual({
+      position: 'before_char',
+      depth: 7,
+      order: 31337,
+    });
+
+    const compact2 = encodeCatalogCompact(catalog);
+    const export2 = compact2.sheets[0]!.exportConfig as unknown as Record<string, unknown>;
+    export2['fixedEntryPlacement'] = { order: 777 };
+    const decoded2 = decodeCatalogCompact(compact2).sheet_summary as TableSheet;
+    expect(decoded2.exportConfig.fixedEntryPlacement).toEqual({
+      position: 'at_depth_as_system',
+      depth: 9999,
+      order: 777,
+    });
   });
 });

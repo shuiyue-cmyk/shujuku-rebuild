@@ -186,6 +186,10 @@ interface TableFlightModeReader {
   getFlightModeState(): { enabled?: boolean; active?: boolean };
 }
 
+interface WorldbookStoredSkillMetaReader {
+  getStoredSkillMeta?: (bookName: string, uid: number | string) => unknown;
+}
+
 interface TableBatchUpdater {
   batchUpdateRows(
     sheetKey: string,
@@ -402,6 +406,70 @@ function extractChatIdArg(args: readonly unknown[]): string | undefined {
 function extractMessageIndexArg(arg: unknown): number | undefined {
   if (typeof arg === 'number' && Number.isInteger(arg) && arg >= 0) {
     return arg;
+  }
+  return undefined;
+}
+
+function extractEditedMessageIndex(args: readonly unknown[]): number | undefined {
+  for (const candidate of args) {
+    const direct = extractMessageIndexArg(candidate);
+    if (direct !== undefined) return direct;
+    if (isRecord(candidate)) {
+      for (const key of ['messageIndex', 'messageId', 'message_id', 'floorIndex', 'index', 'id']) {
+        const value = candidate[key];
+        const numeric = extractMessageIndexArg(value);
+        if (numeric !== undefined) return numeric;
+        if (typeof value === 'string' && value.trim().length > 0) {
+          const parsed = Number(value);
+          if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function isPresentStoredSkillMeta(value: unknown): boolean {
+  return value !== null && value !== undefined && value !== false;
+}
+
+function lookupStoredSkillMetaFromSections(
+  sections: Readonly<Record<string, unknown>>,
+  entryBook: string,
+  uid: number | string,
+): unknown {
+  const raw = sections['agentWorldbookSkillMetas'];
+  const uidStr = String(uid);
+  const bookTrimmed = entryBook.trim();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!isRecord(item)) continue;
+      if (String(item['uid'] ?? '') !== uidStr) continue;
+      const itemBook = typeof item['bookName'] === 'string' ? item['bookName'].trim() : '';
+      if (itemBook.length > 0 && itemBook !== entryBook && itemBook !== bookTrimmed) continue;
+      return item['meta'] !== undefined ? item['meta'] : item;
+    }
+    return undefined;
+  }
+  if (!isRecord(raw)) return undefined;
+  for (const key of [`${entryBook}\u0000${uidStr}`, `${entryBook}:${uidStr}`, `${entryBook}/${uidStr}`, uidStr]) {
+    if (Object.prototype.hasOwnProperty.call(raw, key)) return raw[key];
+  }
+  const byBook = raw[entryBook] ?? (bookTrimmed !== entryBook ? raw[bookTrimmed] : undefined);
+  if (isRecord(byBook) && Object.prototype.hasOwnProperty.call(byBook, uidStr)) {
+    return byBook[uidStr];
+  }
+  if (Array.isArray(byBook)) {
+    for (const item of byBook) {
+      if (!isRecord(item)) continue;
+      if (String(item['uid'] ?? '') !== uidStr) continue;
+      return item['meta'] !== undefined ? item['meta'] : item;
+    }
+  }
+  const byUid = raw[uidStr];
+  if (isRecord(byUid)) {
+    if (Object.prototype.hasOwnProperty.call(byUid, entryBook)) return byUid[entryBook];
+    if (Object.prototype.hasOwnProperty.call(byUid, bookTrimmed)) return byUid[bookTrimmed];
   }
   return undefined;
 }
@@ -775,6 +843,11 @@ export class HostEventRouter implements IHostEventRouter {
   private activePreGenAbort: AbortController | null = null;
   private planningInFlight = false;
   private activeCompressionAbort: AbortController | null = null;
+  private activeFillFloorIndex: number | null = null;
+  private activeCompressionFloorIndex: number | null = null;
+  private pendingEditedIndex: number | undefined = undefined;
+  private pendingDeferredEditedReload = false;
+  private pendingDeferredEditedIndex: number | undefined = undefined;
   private lastAgentApprovals: AgentApprovalSnapshot | null = null;
 
   constructor(options: HostEventRouterOptions) {
@@ -824,8 +897,10 @@ export class HostEventRouter implements IHostEventRouter {
     this.mutationScheduler = new CoalescedScheduler(
       () => {
         const reason = this.pendingMutationReason ?? 'edited';
+        const editedIndex = this.pendingEditedIndex;
         this.pendingMutationReason = null;
-        return this.handleChatMutated(reason);
+        this.pendingEditedIndex = undefined;
+        return this.handleChatMutated(reason, editedIndex);
       },
       {
         delayMs: mutationDebounceMs,
@@ -1095,7 +1170,8 @@ export class HostEventRouter implements IHostEventRouter {
     const onKeydown = (event: Event): void => {
       const ke = event as KeyboardEvent;
       if (ke.isComposing || ke.keyCode === 229 || ke.shiftKey) return;
-      if (ke.key !== 'Enter' && ke.key !== 'NumpadEnter') return;
+      const key = ke.key || ke.code;
+      if (key !== 'Enter' && key !== 'NumpadEnter') return;
       if (isRecordWithId(event.target, 'send_textarea')) {
         this.lastUserSendAt = this.clock.now();
         this.userSendIntentConsumed = false;
@@ -1182,8 +1258,9 @@ export class HostEventRouter implements IHostEventRouter {
     subscribe('MESSAGE_SWIPED', () => {
       this.scheduleChatMutation('swiped');
     });
-    subscribe('MESSAGE_EDITED', () => {
-      this.scheduleChatMutation('edited');
+    subscribe('MESSAGE_EDITED', (...args) => {
+      const editedIndex = extractEditedMessageIndex(args);
+      this.scheduleChatMutation('edited', editedIndex);
     });
   }
 
@@ -1192,12 +1269,17 @@ export class HostEventRouter implements IHostEventRouter {
     this.running = false;
     this.mutationScheduler.cancel();
     this.pendingMutationReason = null;
+    this.pendingEditedIndex = undefined;
+    this.pendingDeferredEditedReload = false;
+    this.pendingDeferredEditedIndex = undefined;
     this.cancelPendingEnded();
     this.activePreGenAbort?.abort();
     this.activePreGenAbort = null;
     this.activeCompressionAbort?.abort();
     this.activeCompressionAbort = null;
+    this.activeCompressionFloorIndex = null;
     this.abortActiveFill();
+    this.activeFillFloorIndex = null;
     try {
       if (typeof this.mvuGate?.dispose === 'function') {
         this.mvuGate.dispose();
@@ -1253,6 +1335,11 @@ export class HostEventRouter implements IHostEventRouter {
 
       this.mutationScheduler.cancel();
       this.pendingMutationReason = null;
+      this.pendingEditedIndex = undefined;
+      this.pendingDeferredEditedReload = false;
+      this.pendingDeferredEditedIndex = undefined;
+      this.activeFillFloorIndex = null;
+      this.activeCompressionFloorIndex = null;
 
       this.activeGenerations.length = 0;
       this.wasStoppedByUser = false;
@@ -1992,7 +2079,22 @@ export class HostEventRouter implements IHostEventRouter {
             entries = [];
           }
           for (const entry of entries) {
-            if (!parseSkillMeta(entry.comment)) continue;
+            let hasStoredSkillMeta = isPresentStoredSkillMeta(
+              lookupStoredSkillMetaFromSections(params.sections, entryBook, entry.uid),
+            );
+            if (!hasStoredSkillMeta) {
+              try {
+                const reader = this.worldbook as IWorldbookDomain & WorldbookStoredSkillMetaReader;
+                if (typeof reader.getStoredSkillMeta === 'function') {
+                  hasStoredSkillMeta = isPresentStoredSkillMeta(
+                    await reader.getStoredSkillMeta(entryBook, entry.uid),
+                  );
+                }
+              } catch {
+                hasStoredSkillMeta = false;
+              }
+            }
+            if (!hasStoredSkillMeta && !parseSkillMeta(entry.comment)) continue;
             const uid = String(entry.uid).trim();
             if (seenUids.has(uid)) continue;
             seenUids.add(uid);
@@ -2496,6 +2598,7 @@ export class HostEventRouter implements IHostEventRouter {
 
         const controller = new AbortController();
         this.activeFillAbort = controller;
+        this.activeFillFloorIndex = floorIndex;
         this.fillInFlight = true;
 
         try {
@@ -2610,6 +2713,7 @@ export class HostEventRouter implements IHostEventRouter {
           this.fillInFlight = false;
           if (this.activeFillAbort === controller) {
             this.activeFillAbort = null;
+            this.activeFillFloorIndex = null;
           }
           if (this.pendingFillRerun && !this.disposed && this.epochGuard.isCurrent(capturedEpoch)) {
             this.pendingFillRerun = false;
@@ -2626,6 +2730,7 @@ export class HostEventRouter implements IHostEventRouter {
               generationSeq: this.foregroundGenerationSeq,
             });
           }
+          this.maybeRunDeferredEditedReload();
         }
       };
 
@@ -2696,6 +2801,7 @@ export class HostEventRouter implements IHostEventRouter {
     const controller = new AbortController();
     this.activeCompressionAbort?.abort();
     this.activeCompressionAbort = controller;
+    this.activeCompressionFloorIndex = floorIndex;
     const isCurrent = (): boolean =>
       !this.disposed
       && !controller.signal.aborted
@@ -2780,23 +2886,50 @@ export class HostEventRouter implements IHostEventRouter {
     } finally {
       if (this.activeCompressionAbort === controller) {
         this.activeCompressionAbort = null;
+        this.activeCompressionFloorIndex = null;
       }
+      this.maybeRunDeferredEditedReload();
     }
   }
 
-  async handleChatMutated(reason: 'deleted' | 'swiped' | 'edited'): Promise<void> {
+  async handleChatMutated(reason: 'deleted' | 'swiped' | 'edited', editedIndex?: number): Promise<void> {
     if (this.disposed) return;
     this.mutationScheduler.cancel();
     this.pendingMutationReason = null;
+    this.pendingEditedIndex = undefined;
 
     const span = this.tracer.startSpan('event.chat_mutated', { reason });
     const extraMeta: Record<string, unknown> = {};
 
     try {
+      // Editing an unrelated older floor must not kill an in-flight auto-fill
+      // or background compression targeting a newer floor: defer the reload
+      // (and its epoch advance) until that work has settled instead.
+      if (
+        reason === 'edited'
+        && editedIndex !== undefined
+        && !this.shouldAbortInFlightForEditedIndex(editedIndex)
+        && this.hasInFlightFillOrCompression()
+      ) {
+        this.pendingDeferredEditedReload = true;
+        this.pendingDeferredEditedIndex = editedIndex;
+        extraMeta['deferredEditedReload'] = true;
+        extraMeta['editedIndex'] = editedIndex;
+        return;
+      }
+      this.pendingDeferredEditedReload = false;
+      this.pendingDeferredEditedIndex = undefined;
+
       this.cancelPendingEnded();
-      this.activeCompressionAbort?.abort();
-      this.activeCompressionAbort = null;
-      this.abortActiveFill();
+      const shouldAbortInFlight = reason !== 'edited'
+        || editedIndex === undefined
+        || this.shouldAbortInFlightForEditedIndex(editedIndex);
+      if (shouldAbortInFlight) {
+        this.activeCompressionAbort?.abort();
+        this.activeCompressionAbort = null;
+        this.activeCompressionFloorIndex = null;
+        this.abortActiveFill();
+      }
       const nextEpoch = this.epochGuard.advance();
       extraMeta['epoch'] = nextEpoch;
 
@@ -2823,6 +2956,38 @@ export class HostEventRouter implements IHostEventRouter {
 
       if (!this.disposed && this.epochGuard.isCurrent(nextEpoch)) {
         await this.refreshTargetWorldbook();
+      }
+
+      // Deleted/swiped floors must not leave stale chronicle vectors behind:
+      // after the rollback reload, flush the vector index for the reloaded
+      // catalog (best-effort and non-blocking, mirroring the baseline dirty
+      // flush queue; failures are logged and never fail the mutation).
+      if (
+        (reason === 'deleted' || reason === 'swiped')
+        && !this.disposed
+        && this.epochGuard.isCurrent(nextEpoch)
+        && !isFlightModeActive(this.table)
+      ) {
+        try {
+          const vectorEnabled = this.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal === true
+            || this.vector.getConfig().enabled === true;
+          const chatId = this.host.getChatId();
+          const isolationKey = this.settings.getActiveIsolationCode();
+          const catalog = this.table.getCatalog();
+          if (vectorEnabled && chatId && catalog && typeof this.vector.syncChronicleIndex === 'function') {
+            extraMeta['vectorSyncQueued'] = true;
+            void (async (): Promise<void> => {
+              try {
+                if (this.disposed || !this.epochGuard.isCurrent(nextEpoch)) return;
+                await this.vector.syncChronicleIndex({ chatId, isolationKey, catalog });
+              } catch (error: unknown) {
+                this.logger.warn(`[HostEventRouter] Vector index sync after ${reason} failed: ${errorMessage(error)}`);
+              }
+            })();
+          }
+        } catch (error: unknown) {
+          this.logger.warn(`[HostEventRouter] Vector index sync after ${reason} failed: ${errorMessage(error)}`);
+        }
       }
     } catch (error: unknown) {
       extraMeta['error'] = errorMessage(error);
@@ -2933,6 +3098,8 @@ export class HostEventRouter implements IHostEventRouter {
     this.cancelPendingEnded();
     this.activePreGenAbort?.abort();
     this.activeCompressionAbort?.abort();
+    this.activeCompressionAbort = null;
+    this.activeCompressionFloorIndex = null;
     if (typeof this.mvuGate?.cancelPendingWait === 'function') {
       this.mvuGate.cancelPendingWait('invalidated');
     }
@@ -2985,12 +3152,13 @@ export class HostEventRouter implements IHostEventRouter {
     }
   }
 
-  private scheduleChatMutation(reason: 'deleted' | 'swiped' | 'edited'): void {
+  private scheduleChatMutation(reason: 'deleted' | 'swiped' | 'edited', editedIndex?: number): void {
     if (this.disposed) return;
     this.cancelPendingEnded();
     // Sticky 'deleted' priority: never overwritten by subsequent 'swiped' or 'edited'.
     if (this.pendingMutationReason !== 'deleted') {
       this.pendingMutationReason = reason;
+      this.pendingEditedIndex = reason === 'edited' ? editedIndex : undefined;
     }
     this.mutationScheduler.schedule();
   }
@@ -2999,7 +3167,41 @@ export class HostEventRouter implements IHostEventRouter {
     if (this.activeFillAbort) {
       this.activeFillAbort.abort();
       this.activeFillAbort = null;
+      this.activeFillFloorIndex = null;
     }
+  }
+
+  private hasInFlightFillOrCompression(): boolean {
+    return this.fillInFlight || this.activeFillAbort !== null || this.activeCompressionAbort !== null;
+  }
+
+  private getLatestAiFloorIndex(): number {
+    try {
+      const chat = this.host.getChat();
+      for (let i = chat.length - 1; i >= 0; i -= 1) {
+        const msg = chat[i];
+        if (msg && isAiFloor(msg)) return i;
+      }
+    } catch {
+      return -1;
+    }
+    return -1;
+  }
+
+  private shouldAbortInFlightForEditedIndex(editedIndex: number): boolean {
+    if (editedIndex >= this.getLatestAiFloorIndex()) return true;
+    if (this.activeFillFloorIndex !== null && editedIndex >= this.activeFillFloorIndex) return true;
+    if (this.activeCompressionFloorIndex !== null && editedIndex >= this.activeCompressionFloorIndex) return true;
+    return false;
+  }
+
+  private maybeRunDeferredEditedReload(): void {
+    if (this.disposed || !this.pendingDeferredEditedReload) return;
+    if (this.hasInFlightFillOrCompression() || this.pendingFillRerun) return;
+    const editedIndex = this.pendingDeferredEditedIndex;
+    this.pendingDeferredEditedReload = false;
+    this.pendingDeferredEditedIndex = undefined;
+    this.scheduleChatMutation('edited', editedIndex);
   }
 
   private async waitForLatestAiFloor(

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractTableEditBlocks,
+  sanitizeJsonPipeline,
   validateSqlTargetTables,
-} from '@domain/table';
+} from '@domain/table/sql-response-parser';
 
 describe('sql-response-parser', () => {
   it('extracts SQL statements from <tableEdit>, strips HTML comments outside strings, and normalizes fullwidth syntax', () => {
@@ -178,5 +179,86 @@ deleteRow(1, 0)
       'INSERT INTO t (a) VALUES (1)',
       'INSERT INTO t (a) VALUES (2)',
     ]);
+  });
+
+  it('repairs curly/fullwidth quote delimiters and trailing surplus parens in <tableEdit> SQL (W6-A #54)', () => {
+    const curly = '<tableEdit>\nINSERT INTO t (a, b) VALUES (‘x;y’, 1);\n</tableEdit>';
+    expect(extractTableEditBlocks(curly).sqlStatements).toEqual([
+      "INSERT INTO t (a, b) VALUES ('x;y', 1)",
+    ]);
+
+    const doubleCurly = '<tableEdit>INSERT INTO t (a) VALUES (“v”);</tableEdit>';
+    expect(extractTableEditBlocks(doubleCurly).sqlStatements).toEqual([
+      "INSERT INTO t (a) VALUES ('v')",
+    ]);
+
+    const fullwidth = '<tableEdit>INSERT INTO t (a) VALUES (＇v＇);</tableEdit>';
+    expect(extractTableEditBlocks(fullwidth).sqlStatements).toEqual([
+      "INSERT INTO t (a) VALUES ('v')",
+    ]);
+
+    const extraParen = "<tableEdit>INSERT INTO t (a) VALUES ('x'));</tableEdit>";
+    expect(extractTableEditBlocks(extraParen).sqlStatements).toEqual([
+      "INSERT INTO t (a) VALUES ('x')",
+    ]);
+  });
+
+  it('still never executes standalone fences with curly-quoted SQL outside <tableEdit> (gate intact)', () => {
+    const response = '```sql\nINSERT INTO t (a) VALUES (‘x’);\n```';
+    const extracted = extractTableEditBlocks(response);
+    expect(extracted.sqlStatements).toEqual([]);
+    expect(extracted.rawBlocks).toEqual([]);
+  });
+
+  it('normalizes code_index values in extracted INSERT/UPDATE statements (W6-A #54)', () => {
+    const response = [
+      '<tableEdit>',
+      "INSERT INTO chronicle (code_index, summary) VALUES ('am0007', 's');",
+      "UPDATE chronicle SET code_index = 'ａｍ０００８' WHERE row_id = 1;",
+      '</tableEdit>',
+    ].join('\n');
+    expect(extractTableEditBlocks(response).sqlStatements).toEqual([
+      "INSERT INTO chronicle (code_index, summary) VALUES ('AM0007', 's')",
+      "UPDATE chronicle SET code_index = 'AM0008' WHERE row_id = 1",
+    ]);
+  });
+
+  it('validates targets after quote repair without flagging string contents', () => {
+    const allowed = new Set(['t']);
+    expect(validateSqlTargetTables(['INSERT INTO t (a) VALUES (‘x’)'], allowed)).toEqual({
+      valid: true,
+      unauthorizedTables: [],
+    });
+    expect(validateSqlTargetTables(['INSERT INTO _udb_x (a) VALUES (‘1’)'], allowed).valid).toBe(false);
+  });
+
+  it('sanitizeJsonPipeline applies the legacy multi-stage layers', () => {
+    const result = sanitizeJsonPipeline('{＂0＂: ＂a＂, -1: "b",}');
+    expect(result.success).toBe(true);
+    expect(JSON.parse(result.result)).toEqual({ '0': 'a', '-1': 'b' });
+    expect(result.layersApplied).toContain('normalizeQuotes');
+    expect(result.layersApplied).toContain('removeTrailingCommas');
+    expect(result.layersApplied).toContain('fixNumericKeys');
+  });
+
+  it('recovers legacy DSL row objects through the JSON pipeline (fullwidth quotes, inner quotes, control chars, negative numeric keys)', () => {
+    const response = [
+      '<tableEdit>',
+      'insertRow(0, {＂0＂: ＂萧炎＂, ＂1＂: ＂斗师＂})',
+      'insertRow(0, {"0": "他说"你好"吗"})',
+      'insertRow(0, {"0": "第一行\n第二行, 含逗号"})',
+      'insertRow(0, {-1: "x", "0": "y"})',
+      'insertRow(0, {「0」: 「美杜莎」})',
+      '</tableEdit>',
+    ].join('\n');
+
+    const extracted = extractTableEditBlocks(response);
+    expect(extracted.sqlStatements).toEqual([]);
+    expect(extracted.dslCommands).toHaveLength(5);
+    expect(extracted.dslCommands[0]).toMatchObject({ kind: 'insertRow', rowData: { '0': '萧炎', '1': '斗师' } });
+    expect(extracted.dslCommands[1]).toMatchObject({ rowData: { '0': '他说"你好"吗' } });
+    expect(extracted.dslCommands[2]).toMatchObject({ rowData: { '0': '第一行\n第二行, 含逗号' } });
+    expect(extracted.dslCommands[3]).toMatchObject({ rowData: { '-1': 'x', '0': 'y' } });
+    expect(extracted.dslCommands[4]).toMatchObject({ rowData: { '0': '美杜莎' } });
   });
 });

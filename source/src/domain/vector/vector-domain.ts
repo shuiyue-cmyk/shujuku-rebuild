@@ -63,6 +63,7 @@ import {
   createDefaultVectorFileStore,
   VectorIndexStore,
   type ChronicleRowInput,
+  type LegacyVectorHotCacheReader,
   type VectorScopeInspection,
 } from './vector-index-store';
 
@@ -528,7 +529,17 @@ export interface VectorDomainDeps {
   readonly host?: IHostGateway;
   readonly httpClient?: VectorHttpClient;
   readonly indexStore?: VectorIndexStore;
+  /** Remote/authoritative tier (e.g. ST files store); defaults to the local IndexedDB store. */
   readonly externalStore?: IExternalVectorFileStore;
+  /**
+   * Local hot-cache tier composed dual-tier with `externalStore`
+   * (pass `null` to disable). When `externalStore` is an ST files store
+   * and this is omitted, `VectorIndexStore` pairs it with the browser
+   * `udb-vector-index` IndexedDB tier automatically.
+   */
+  readonly hotCacheStore?: IExternalVectorFileStore | null;
+  /** Read-only legacy `TavernDB_ACU_VectorHotCache` migration source for scope hydration. */
+  readonly legacyHotCacheReader?: LegacyVectorHotCacheReader;
   /**
    * Wave 1 AI gateway used for keyword generation. The composition root
    * (Wave 3 `bootstrap-container`) should inject it; without it keyword
@@ -582,6 +593,8 @@ export class VectorDomainService implements IVectorDomain {
       });
       this.indexStore = new VectorIndexStore({
         externalStore,
+        ...(deps.hotCacheStore !== undefined ? { hotCacheStore: deps.hotCacheStore } : {}),
+        ...(deps.legacyHotCacheReader !== undefined ? { legacyHotCacheReader: deps.legacyHotCacheReader } : {}),
         clock: this.clock,
         logger: this.logger,
       });

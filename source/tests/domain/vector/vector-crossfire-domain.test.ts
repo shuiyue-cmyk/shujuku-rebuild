@@ -3,24 +3,35 @@ import type { ApiPresetConfig, IAiGateway, ISettingsDomain, SettingsSnapshot } f
 import type { IExternalVectorFileStore, VectorChunkRecord, VectorMemoryConfig } from '@domain/m5-contracts';
 import {
   buildKeywordsQueryText,
+  canonicalVectorNamespace,
   chunkTextBySentenceCount,
+  convertLegacyVectorHotCacheRecords,
   countChronicleRows,
   createDefaultVectorFileStore,
+  createDefaultVectorMemoryConfig,
+  createDualTierVectorFileStore,
   createIndexedDbVectorFileStore,
   createInMemoryVectorFileStore,
+  createLegacyIndexedDbHotCacheReader,
+  createStFilesVectorExternalStore,
+  DEFAULT_VECTOR_NAMESPACE,
   extractChronicleRows,
   formatCrossfireSummaryIndexMarkdown,
   getCrossfireSummaryIndexEntryComment,
+  isDefaultVectorNamespace,
   migrateLegacyLocalStorageVectorKeys,
   normalizeVectorMemoryConfig,
   normalizeVectorScope,
   parseKeywordsFromAiReply,
   rankHybridHits,
+  StFilesVectorExternalStore,
   validateVectorMemoryConfig,
   VectorDomainService,
   VectorHttpClient,
   VectorIndexStore,
+  type LegacyVectorHotCacheReader,
   type LegacyVectorStorageLike,
+  type StFilesFetchFn,
   type VectorIdbDatabaseLike,
   type VectorIdbRequestLike,
   type VectorIndexedDbFactoryLike,
@@ -1102,6 +1113,7 @@ describe('BM25 and config normalization', () => {
   it('non-default vectorNamespace partitions the scope while default keeps the legacy shape', () => {
     expect(normalizeVectorScope('chat-1', 'slotA')).toBe('chat-1::slotA');
     expect(normalizeVectorScope('chat-1', 'slotA', 'default')).toBe('chat-1::slotA');
+    expect(normalizeVectorScope('chat-1', 'slotA', 'chat')).toBe('chat-1::slotA');
     expect(normalizeVectorScope('chat-1', 'slotA', 'archive')).toBe('archive::chat-1::slotA');
   });
 });
@@ -1166,5 +1178,525 @@ describe('extended config plumbing', () => {
     });
     const vectors = await client.embedTexts(['x'], config);
     expect(vectors[0]?.length).toBe(2);
+  });
+});
+
+// ─── Wave 6-F: ST remote files + dual-tier + legacy IDB migration + namespace ─
+
+function decodeBase64Utf8(base64: string): string {
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+interface RecordedStCall {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body: unknown;
+}
+
+function createFakeStServer(): {
+  files: Map<string, unknown>;
+  calls: RecordedStCall[];
+  fetchFn: StFilesFetchFn;
+} {
+  const files = new Map<string, unknown>();
+  const calls: RecordedStCall[] = [];
+  const fetchFn: StFilesFetchFn = async (input, init) => {
+    const method = init?.method ?? 'GET';
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : undefined;
+    calls.push({ url: input, method, headers, body });
+    const url = new URL(input, 'http://localhost');
+    if (method === 'POST' && url.pathname === '/api/files/upload') {
+      const payload = body as { name: string; data: string };
+      files.set(payload.name, JSON.parse(decodeBase64Utf8(payload.data)) as unknown);
+      return new Response('{}', { status: 200 });
+    }
+    if (method === 'GET' && url.pathname.startsWith('/user/files/')) {
+      const key = decodeURIComponent(url.pathname.slice('/user/files/'.length));
+      if (!files.has(key)) return new Response('not found', { status: 404 });
+      return new Response(JSON.stringify(files.get(key)), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (method === 'POST' && url.pathname === '/api/files/delete') {
+      const payload = body as { path: string };
+      const key = payload.path.replace(/^\//, '').replace(/^user\/files\//, '').replace(/^files\//, '');
+      return files.delete(key) ? new Response('{}', { status: 200 }) : new Response('not found', { status: 404 });
+    }
+    return new Response('unhandled', { status: 500 });
+  };
+  return { files, calls, fetchFn };
+}
+
+function legacyChunkRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    key: 'idx-new::sheet:r1::ck1',
+    chatKey: 'chat-1',
+    isolationKey: 'default',
+    sourceTableKey: 'sheet_custom',
+    indexId: 'idx-new',
+    checkpointId: 'cp1',
+    writeGeneration: 'gen1',
+    chunkKey: 'ck1',
+    chunkId: 'sheet:r1',
+    rowKey: 'r1',
+    embeddingModel: 'embed-v1',
+    dimension: 2,
+    checksum: '',
+    byteSize: 10,
+    createdAt: 100,
+    updatedAt: 200,
+    lastAccessAt: 210,
+    chunk: {
+      chunkId: 'sheet:r1',
+      rowKey: 'r1',
+      rowOrder: 0,
+      text: '银色怀表',
+      vector: [1, 0],
+      sequence: 0,
+      textHash: 'h1',
+    },
+    ...overrides,
+  };
+}
+
+describe('ST files vector external store', () => {
+  it('uploads base64 JSON via /api/files/upload with host CSRF headers and downloads from /user/files', async () => {
+    const server = createFakeStServer();
+    const store = new StFilesVectorExternalStore({
+      fetchFn: server.fetchFn,
+      host: { getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-1' }) },
+      now: () => 1234,
+    });
+
+    const data = { version: 1, chunks: [{ text: '中文纪要 🕰️' }] };
+    const written = await store.writeJson('udb_vectors/packs/abc.json', data);
+    expect(written.ok).toBe(true);
+    expect(written.byteLength).toBeGreaterThan(0);
+
+    const uploadCall = server.calls.find(call => call.url === '/api/files/upload');
+    expect(uploadCall?.method).toBe('POST');
+    expect(uploadCall?.headers['X-CSRF-Token']).toBe('csrf-1');
+    expect(uploadCall?.headers['Content-Type']).toBe('application/json');
+    const uploadBody = uploadCall?.body as { name: string; data: string };
+    expect(uploadBody.name).toBe('udb_vectors/packs/abc.json');
+    expect(JSON.parse(decodeBase64Utf8(uploadBody.data)) as unknown).toEqual(data);
+
+    const readBack = await store.readJson('udb_vectors/packs/abc.json');
+    expect(readBack).toEqual(data);
+    const getCall = server.calls.find(call => call.method === 'GET');
+    expect(getCall?.url).toBe('/user/files/udb_vectors/packs/abc.json?t=1234');
+  });
+
+  it('factory mirrors the class; getRequestHeaders callback works and defaults are sane', async () => {
+    const server = createFakeStServer();
+    const store = createStFilesVectorExternalStore({
+      fetchFn: server.fetchFn,
+      getRequestHeaders: () => ({ Authorization: 'Bearer x' }),
+    });
+    expect(store).toBeInstanceOf(StFilesVectorExternalStore);
+    await store.writeJson('a/b.json', { ok: 1 });
+    const uploadCall = server.calls[0];
+    expect(uploadCall?.headers['Authorization']).toBe('Bearer x');
+
+    const noHost = new StFilesVectorExternalStore({ fetchFn: server.fetchFn });
+    await noHost.writeJson('a/c.json', { ok: 2 });
+    const secondUpload = server.calls.filter(call => call.url === '/api/files/upload')[1];
+    expect(secondUpload?.headers['Content-Type']).toBe('application/json');
+    expect(secondUpload?.headers['X-CSRF-Token']).toBeUndefined();
+  });
+
+  it('reports upload/read failures without throwing (500, 404, malformed JSON)', async () => {
+    const failing = new StFilesVectorExternalStore({
+      fetchFn: async () => new Response('boom', { status: 500 }),
+    });
+    const written = await failing.writeJson('x/y.json', { a: 1 });
+    expect(written.ok).toBe(false);
+    expect(written.error).toContain('500');
+    expect(await failing.readJson('x/y.json')).toBeNull();
+
+    const malformed = new StFilesVectorExternalStore({
+      fetchFn: async () => new Response('not json', { status: 200 }),
+    });
+    expect(await malformed.readJson('x/y.json')).toBeNull();
+
+    const offline = new StFilesVectorExternalStore({
+      fetchFn: async () => { throw new TypeError('network down'); },
+    });
+    expect((await offline.writeJson('x/y.json', { a: 1 })).ok).toBe(false);
+    expect(await offline.readJson('x/y.json')).toBeNull();
+    expect(await offline.deleteFile('x/y.json')).toBe(false);
+  });
+
+  it('deletes via /api/files/delete candidate bodies and only trusts probe-confirmed 404 absence', async () => {
+    const server = createFakeStServer();
+    const store = new StFilesVectorExternalStore({
+      fetchFn: server.fetchFn,
+      host: { getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-1' }) },
+    });
+    await store.writeJson('udb_vectors/packs/del.json', { v: 1 });
+    expect(await store.deleteFile('udb_vectors/packs/del.json')).toBe(true);
+    expect(server.files.has('udb_vectors/packs/del.json')).toBe(false);
+    const deleteCalls = server.calls.filter(call => call.url === '/api/files/delete');
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0]?.headers['X-CSRF-Token']).toBe('csrf-1');
+    expect(deleteCalls[0]?.body).toEqual({ path: 'user/files/udb_vectors/packs/del.json' });
+
+    // All delete candidates 404 + probe says the file is still there => must not claim success.
+    const stillThere = new StFilesVectorExternalStore({
+      fetchFn: async (_input, init) => {
+        if ((init?.method ?? 'GET') === 'POST') return new Response('nope', { status: 404 });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    expect(await stillThere.deleteFile('udb_vectors/packs/ghost.json')).toBe(false);
+
+    // All delete candidates 404 + probe confirms absence => success.
+    const gone = new StFilesVectorExternalStore({
+      fetchFn: async () => new Response('nope', { status: 404 }),
+    });
+    expect(await gone.deleteFile('udb_vectors/packs/ghost.json')).toBe(true);
+  });
+
+  it('refuses unsafe paths without issuing requests', async () => {
+    let fetchCount = 0;
+    const store = new StFilesVectorExternalStore({
+      fetchFn: async () => { fetchCount += 1; return new Response('{}', { status: 200 }); },
+    });
+    expect((await store.writeJson('../secret.json', { a: 1 })).ok).toBe(false);
+    expect(await store.readJson('a/../b.json')).toBeNull();
+    expect(await store.deleteFile('a\\b.json')).toBe(false);
+    expect(fetchCount).toBe(0);
+  });
+});
+
+describe('dual-tier vector storage (ST remote + local hot cache)', () => {
+  const chunk: VectorChunkRecord = {
+    chunkId: 'sheet:r1',
+    rowKey: 'r1',
+    rowOrder: 0,
+    text: '银色怀表',
+    vector: new Float32Array([1, 0]),
+    textHash: 'h1',
+  };
+
+  it('VectorIndexStore persists to both ST remote files and the hot cache, then loads offline from hot', async () => {
+    const server = createFakeStServer();
+    const remote = new StFilesVectorExternalStore({ fetchFn: server.fetchFn, host: { getRequestHeaders: () => ({}) } });
+    const hot = createInMemoryVectorFileStore();
+    const writer = new VectorIndexStore({ externalStore: remote, hotCacheStore: hot });
+    expect(writer.hasRemoteTier()).toBe(true);
+    expect(writer.hasHotCacheTier()).toBe(true);
+
+    await writer.upsertScopeState('chat-1::default', [chunk], 'sheet_custom');
+    expect(Array.from(server.files.keys()).some(path => path.startsWith('udb_vectors/packs/'))).toBe(true);
+    expect(Array.from(server.files.keys()).some(path => path.startsWith('udb_vectors/scopes/'))).toBe(true);
+    expect(await hot.listPaths?.('udb_vectors/scopes/')).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^udb_vectors\/scopes\/.+\.json$/)]),
+    );
+
+    // Remote goes offline: a fresh store must still hydrate from the hot tier.
+    const offlineRemote = new StFilesVectorExternalStore({
+      fetchFn: async () => { throw new TypeError('offline'); },
+    });
+    const reader = new VectorIndexStore({ externalStore: offlineRemote, hotCacheStore: hot });
+    const loaded = await reader.loadScopeFromExternalStore('chat-1::default');
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.textHash).toBe('h1');
+  });
+
+  it('remote failure during upsert degrades to the local hot cache instead of throwing', async () => {
+    const offlineRemote = new StFilesVectorExternalStore({
+      fetchFn: async () => { throw new TypeError('offline'); },
+    });
+    const hot = createInMemoryVectorFileStore();
+    const indexStore = new VectorIndexStore({ externalStore: offlineRemote, hotCacheStore: hot });
+    const mirror = await indexStore.upsertScopeState('chat-1::default', [chunk], 'sheet_custom');
+    expect(mirror.packRefs).toHaveLength(1);
+    expect(indexStore.getScopeChunks('chat-1::default')).toHaveLength(1);
+
+    const reloaded = await new VectorIndexStore({ externalStore: offlineRemote, hotCacheStore: hot })
+      .loadScopeFromExternalStore('chat-1::default');
+    expect(reloaded).toHaveLength(1);
+  });
+
+  it('back-fills the hot cache from the remote tier on a hot miss', async () => {
+    const server = createFakeStServer();
+    const remote = new StFilesVectorExternalStore({ fetchFn: server.fetchFn });
+    const writer = new VectorIndexStore({ externalStore: remote, hotCacheStore: createInMemoryVectorFileStore() });
+    await writer.upsertScopeState('chat-1::default', [chunk], 'sheet_custom');
+
+    const coldHot = createInMemoryVectorFileStore();
+    const reader = new VectorIndexStore({ externalStore: remote, hotCacheStore: coldHot });
+    const callsBefore = server.calls.filter(call => call.method === 'GET').length;
+    const loaded = await reader.loadScopeFromExternalStore('chat-1::default');
+    expect(loaded).toHaveLength(1);
+    expect(server.calls.filter(call => call.method === 'GET').length).toBeGreaterThan(callsBefore);
+    expect(await coldHot.listPaths?.('udb_vectors/scopes/')).toHaveLength(1);
+  });
+
+  it('auto-pairs an ST remote tier with an injected IndexedDB hot cache', async () => {
+    const server = createFakeStServer();
+    const { factory, backing } = createFakeIndexedDb();
+    const remote = new StFilesVectorExternalStore({ fetchFn: server.fetchFn });
+    const writer = new VectorIndexStore({ externalStore: remote, hotCacheIndexedDB: factory });
+    expect(writer.hasHotCacheTier()).toBe(true);
+    await writer.upsertScopeState('chat-1::default', [chunk], 'sheet_custom');
+    expect(backing.size).toBeGreaterThan(0);
+    expect(server.files.size).toBeGreaterThan(0);
+
+    const offlineRemote = new StFilesVectorExternalStore({
+      fetchFn: async () => { throw new TypeError('offline'); },
+    });
+    const loaded = await new VectorIndexStore({ externalStore: offlineRemote, hotCacheIndexedDB: factory })
+      .loadScopeFromExternalStore('chat-1::default');
+    expect(loaded).toHaveLength(1);
+  });
+
+  it('createDualTierVectorFileStore tolerates either tier failing on write/read/delete', async () => {
+    const hot = createInMemoryVectorFileStore();
+    const remoteDown: IExternalVectorFileStore = {
+      async writeJson() { return { ok: false, byteLength: 0, error: 'remote down' }; },
+      async readJson() { return null; },
+      async deleteFile() { return false; },
+    };
+    const dual = createDualTierVectorFileStore(remoteDown, hot);
+    expect(dual).toBeInstanceOf(Object);
+    const written = await dual.writeJson('p/a.json', { v: 1 });
+    expect(written.ok).toBe(true);
+    expect(await dual.readJson('p/a.json')).toEqual({ v: 1 });
+    expect(await dual.listPaths('p/')).toEqual(['p/a.json']);
+    expect(await dual.deleteFile('p/a.json')).toBe(true);
+    expect(await dual.deleteFile('p/a.json')).toBe(false);
+
+    const remoteFiles = new Map<string, unknown>();
+    const remoteOk: IExternalVectorFileStore = {
+      async writeJson(path, data) { remoteFiles.set(path, data); return { ok: true, byteLength: 3 }; },
+      async readJson<T = unknown>(path: string) { return (remoteFiles.get(path) as T | undefined) ?? null; },
+      async deleteFile(path) { return remoteFiles.delete(path); },
+    };
+    const hotDown: IExternalVectorFileStore = {
+      async writeJson() { return { ok: false, byteLength: 0, error: 'hot down' }; },
+      async readJson() { return null; },
+      async deleteFile() { return false; },
+    };
+    const dualRemoteOnly = createDualTierVectorFileStore(remoteOk, hotDown);
+    expect((await dualRemoteOnly.writeJson('p/b.json', { v: 2 })).ok).toBe(true);
+    expect(await dualRemoteOnly.readJson('p/b.json')).toEqual({ v: 2 });
+    expect(await dualRemoteOnly.deleteFile('p/b.json')).toBe(true);
+
+    const bothDown = createDualTierVectorFileStore(remoteDown, hotDown);
+    const failed = await bothDown.writeJson('p/c.json', { v: 3 });
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toBeTruthy();
+  });
+});
+
+describe('legacy TavernDB_ACU_VectorHotCache read-only migration', () => {
+  it('converts only scope-matching records from the newest generation, sorted and deduped', () => {
+    const records: unknown[] = [
+      // Older generation: must be excluded in favour of idx-new.
+      legacyChunkRecord({
+        key: 'idx-old::sheet:r1::ck1',
+        indexId: 'idx-old',
+        createdAt: 40,
+        updatedAt: 50,
+        lastAccessAt: 55,
+        chunk: { chunkId: 'sheet:r1', rowKey: 'r1', rowOrder: 0, text: '旧版本', vector: [9, 9], textHash: 'hold' },
+      }),
+      legacyChunkRecord(),
+      legacyChunkRecord({
+        key: 'idx-new::sheet:r2::ck1',
+        chunkId: 'sheet:r2',
+        rowKey: 'r2',
+        chunk: { chunkId: 'sheet:r2', rowKey: 'r2', rowOrder: 1, text: '第二行', vector: 'AAAAPwAAAAA=', sequence: 1 },
+      }),
+      // Other chat: excluded.
+      legacyChunkRecord({ key: 'idx-new::sheet:r9::ck1', chatKey: 'chat-2' }),
+      // Other isolation slot: excluded.
+      legacyChunkRecord({ key: 'idx-new::sheet:r8::ck1', isolationKey: 'slotB' }),
+    ];
+
+    const converted = convertLegacyVectorHotCacheRecords(records, 'chat-1::default');
+    expect(converted).not.toBeNull();
+    expect(converted?.sourceTableKey).toBe('sheet_custom');
+    expect(converted?.chunks.map(c => c.rowKey)).toEqual(['r1', 'r2']);
+    expect(converted?.chunks[0]?.textHash).toBe('h1');
+    expect(Array.from(converted?.chunks[0]?.vector ?? [])).toEqual([1, 0]);
+    // r2 has no textHash in the legacy chunk: one is derived, vector f32b64 decoded.
+    expect(converted?.chunks[1]?.textHash).toBeTruthy();
+    expect(Array.from(converted?.chunks[1]?.vector ?? [])).toEqual([0.5, 0]);
+
+    // Empty isolation in legacy records normalizes to the default slot.
+    const emptyIso = convertLegacyVectorHotCacheRecords(
+      [legacyChunkRecord({ isolationKey: '' })],
+      'chat-1::default',
+    );
+    expect(emptyIso?.chunks).toHaveLength(1);
+
+    // Namespaced scope parses back to its slot.
+    const namespaced = convertLegacyVectorHotCacheRecords(
+      [legacyChunkRecord({ isolationKey: 'slotA' })],
+      'archive::chat-1::slotA',
+    );
+    expect(namespaced?.chunks).toHaveLength(1);
+
+    expect(convertLegacyVectorHotCacheRecords([], 'chat-1::default')).toBeNull();
+    expect(convertLegacyVectorHotCacheRecords(records, 'chat-unknown::default')).toBeNull();
+  });
+
+  it('migrates on read miss into the new hot cache exactly once and never touches legacy data', async () => {
+    const legacyRecords: unknown[] = [legacyChunkRecord()];
+    let legacyCalls = 0;
+    const reader: LegacyVectorHotCacheReader = {
+      async loadScopeChunks(scopeKey) {
+        legacyCalls += 1;
+        return convertLegacyVectorHotCacheRecords(legacyRecords, scopeKey);
+      },
+    };
+    const hot = createInMemoryVectorFileStore();
+    const indexStore = new VectorIndexStore({ hotCacheStore: hot, legacyHotCacheReader: reader });
+
+    const loaded = await indexStore.loadScopeFromExternalStore('chat-1::default');
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.rowKey).toBe('r1');
+    expect(legacyCalls).toBe(1);
+
+    // Second load on the same instance hits the migrated manifest, not legacy again.
+    await indexStore.loadScopeFromExternalStore('chat-1::default');
+    expect(legacyCalls).toBe(1);
+
+    // A fresh instance over the same hot cache hydrates from the migrated
+    // manifest without consulting legacy at all.
+    const fresh = new VectorIndexStore({ hotCacheStore: hot, legacyHotCacheReader: reader });
+    const reloaded = await fresh.loadScopeFromExternalStore('chat-1::default');
+    expect(reloaded).toHaveLength(1);
+    expect(legacyCalls).toBe(1);
+
+    // Legacy source records are untouched (read-only).
+    expect(legacyRecords).toEqual([legacyChunkRecord()]);
+  });
+
+  it('does not consult legacy when the new store already has the scope', async () => {
+    const hot = createInMemoryVectorFileStore();
+    const writer = new VectorIndexStore({ hotCacheStore: hot });
+    await writer.upsertScopeState('chat-1::default', [{
+      chunkId: 'sheet:r1', rowKey: 'r1', rowOrder: 0, text: '已有', vector: new Float32Array([1, 0]), textHash: 'h1',
+    }], 'sheet_custom');
+
+    let legacyCalls = 0;
+    const reader: LegacyVectorHotCacheReader = {
+      async loadScopeChunks() { legacyCalls += 1; return null; },
+    };
+    const loaded = await new VectorIndexStore({ hotCacheStore: hot, legacyHotCacheReader: reader })
+      .loadScopeFromExternalStore('chat-1::default');
+    expect(loaded).toHaveLength(1);
+    expect(legacyCalls).toBe(0);
+  });
+
+  it('survives a throwing legacy reader and an empty result', async () => {
+    const throwing: LegacyVectorHotCacheReader = {
+      async loadScopeChunks() { throw new Error('legacy boom'); },
+    };
+    const indexStore = new VectorIndexStore({
+      hotCacheStore: createInMemoryVectorFileStore(),
+      legacyHotCacheReader: throwing,
+    });
+    await expect(indexStore.loadScopeFromExternalStore('chat-1::default')).resolves.toEqual([]);
+  });
+
+  it('reads the legacy IndexedDB through a structural factory (databases() gate + getAllKeys scan)', async () => {
+    const backing = new Map<string, unknown>();
+    const seed = legacyChunkRecord();
+    backing.set(String(seed['key']), seed);
+    class LegacyFakeStore {
+      get(key: string): VectorIdbRequestLike<unknown> {
+        return new FakeIdbRequest<unknown>().succeed(backing.get(key));
+      }
+      put(value: unknown, key?: string): VectorIdbRequestLike<unknown> {
+        const k = key ?? String((value as Record<string, unknown> | null)?.['key'] ?? '');
+        backing.set(k, value);
+        return new FakeIdbRequest<unknown>().succeed(k);
+      }
+      delete(key: string): VectorIdbRequestLike<undefined> {
+        backing.delete(key);
+        return new FakeIdbRequest<undefined>().succeed(undefined);
+      }
+      getAllKeys(): VectorIdbRequestLike<readonly string[]> {
+        return new FakeIdbRequest<readonly string[]>().succeed(Array.from(backing.keys()));
+      }
+    }
+    const legacyStore = new LegacyFakeStore();
+    const legacyDb: VectorIdbDatabaseLike = {
+      transaction: () => ({ objectStore: () => legacyStore }),
+      createObjectStore: () => legacyStore,
+    };
+    let openCount = 0;
+    const factory: VectorIndexedDbFactoryLike = {
+      open: () => {
+        openCount += 1;
+        const request = new FakeIdbRequest<VectorIdbDatabaseLike>();
+        request.result = legacyDb;
+        queueMicrotask(() => request.onsuccess?.());
+        return request;
+      },
+      databases: async () => [{ name: 'TavernDB_ACU_VectorHotCache' }],
+    };
+
+    const reader = createLegacyIndexedDbHotCacheReader({ indexedDB: factory });
+    const data = await reader.loadScopeChunks('chat-1::default');
+    expect(data?.chunks).toHaveLength(1);
+    expect(data?.chunks[0]?.text).toBe('银色怀表');
+    expect(openCount).toBe(1);
+    // Read-only: the fake backing is byte-identical afterwards.
+    expect(backing.get(String(seed['key']))).toEqual(seed);
+
+    // End-to-end through VectorIndexStore.legacyIndexedDB.
+    const indexStore = new VectorIndexStore({
+      hotCacheStore: createInMemoryVectorFileStore(),
+      legacyIndexedDB: factory,
+    });
+    const loaded = await indexStore.loadScopeFromExternalStore('chat-1::default');
+    expect(loaded).toHaveLength(1);
+
+    // databases() reporting absence must short-circuit without opening.
+    const absentFactory: VectorIndexedDbFactoryLike = {
+      open: () => { throw new Error('must not open'); },
+      databases: async () => [{ name: 'some-other-db' }],
+    };
+    const absentReader = createLegacyIndexedDbHotCacheReader({ indexedDB: absentFactory });
+    expect(await absentReader.loadScopeChunks('chat-1::default')).toBeNull();
+  });
+});
+
+describe('vectorNamespace default chat/default unification', () => {
+  it("DEFAULT_VECTOR_NAMESPACE is 'chat' (baseline d681465c)", () => {
+    expect(DEFAULT_VECTOR_NAMESPACE).toBe('chat');
+    expect(createDefaultVectorMemoryConfig().vectorNamespace).toBe('chat');
+  });
+
+  it("'chat', 'default' and empty all canonicalize to the same scope partition", () => {
+    const canonical = 'chat-1::slotA';
+    expect(normalizeVectorScope('chat-1', 'slotA')).toBe(canonical);
+    expect(normalizeVectorScope('chat-1', 'slotA', '')).toBe(canonical);
+    expect(normalizeVectorScope('chat-1', 'slotA', 'chat')).toBe(canonical);
+    expect(normalizeVectorScope('chat-1', 'slotA', 'default')).toBe(canonical);
+    expect(normalizeVectorScope('chat-1', 'slotA', '  chat  ')).toBe(canonical);
+    expect(normalizeVectorScope('chat-1', 'slotA', '  default  ')).toBe(canonical);
+    expect(normalizeVectorScope('chat-1', 'slotA', 'archive')).toBe('archive::chat-1::slotA');
+  });
+
+  it("config normalization maps legacy 'default' to 'chat' and preserves custom namespaces", () => {
+    expect(normalizeVectorMemoryConfig({ vectorNamespace: 'default' }).vectorNamespace).toBe('chat');
+    expect(normalizeVectorMemoryConfig({ vectorNamespace: 'chat' }).vectorNamespace).toBe('chat');
+    expect(normalizeVectorMemoryConfig({ vectorNamespace: '  ' }).vectorNamespace).toBe('chat');
+    expect(normalizeVectorMemoryConfig({}).vectorNamespace).toBe('chat');
+    expect(normalizeVectorMemoryConfig({ vectorNamespace: ' archive ' }).vectorNamespace).toBe('archive');
+    expect(canonicalVectorNamespace('default')).toBe('chat');
+    expect(canonicalVectorNamespace('')).toBe('chat');
+    expect(isDefaultVectorNamespace('default')).toBe(true);
+    expect(isDefaultVectorNamespace('chat')).toBe(true);
+    expect(isDefaultVectorNamespace('archive')).toBe(false);
   });
 });

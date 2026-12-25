@@ -37,7 +37,21 @@ export const MAX_RERANK_BATCH_SIZE = 500;
 export const DEFAULT_RECENT_FIXED_INJECT_COUNT = 50;
 export const DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS = 100;
 export const DEFAULT_RECALL_CANDIDATE_LIMIT = 1000;
-export const DEFAULT_VECTOR_NAMESPACE = 'default';
+export const DEFAULT_VECTOR_NAMESPACE = 'chat';
+/** Rewrite-era default namespace; canonicalized to {@link DEFAULT_VECTOR_NAMESPACE} everywhere. */
+export const LEGACY_DEFAULT_VECTOR_NAMESPACE = 'default';
+
+/** True for every spelling of the canonical default vector namespace (`'chat'`, legacy `'default'`, empty). */
+export function isDefaultVectorNamespace(vectorNamespace?: string): boolean {
+  const namespace = String(vectorNamespace ?? '').trim();
+  return namespace === '' || namespace === DEFAULT_VECTOR_NAMESPACE || namespace === LEGACY_DEFAULT_VECTOR_NAMESPACE;
+}
+
+/** Canonicalizes any default-namespace spelling (`''`/`'default'`) to `'chat'`; other namespaces pass through trimmed. */
+export function canonicalVectorNamespace(vectorNamespace?: string): string {
+  const namespace = String(vectorNamespace ?? '').trim();
+  return isDefaultVectorNamespace(namespace) ? DEFAULT_VECTOR_NAMESPACE : namespace;
+}
 
 export const DEFAULT_BM25_CANDIDATE_LIMIT = 1000;
 export const DEFAULT_RRF_K = 60;
@@ -467,7 +481,7 @@ export function normalizeVectorMemoryConfig(raw: unknown): ExtendedVectorMemoryC
       10000,
     ),
     recallCandidateLimit,
-    vectorNamespace: readTrimmedString(source['vectorNamespace']) || DEFAULT_VECTOR_NAMESPACE,
+    vectorNamespace: canonicalVectorNamespace(readTrimmedString(source['vectorNamespace'])),
     keywordGenerationEnabled: source['keywordGenerationEnabled'] === true,
     keywordApiPreset: readTrimmedString(source['keywordApiPreset']),
     keywordContextPairCount: readBoundedInt(
@@ -600,7 +614,10 @@ export function validateVectorMemoryConfig(config: ExtendedVectorMemoryConfig): 
  * Optional `vectorNamespace` partitions the scope (`ns::chatId::slot`) for
  * every non-default namespace, wiring the previously inert namespace field.
  * The default namespace keeps the legacy `chatId::slot` shape so existing
- * persisted indexes remain addressable.
+ * persisted indexes remain addressable. BOTH `'chat'` (baseline `d681465c`
+ * default) and the rewrite-era `'default'` (and empty) denote that same
+ * canonical default namespace, so migrated and rewrite-era configs route
+ * to the exact same scope partition instead of splitting user indexes.
  */
 export function normalizeVectorScope(chatId: string, isolationKey: string, vectorNamespace?: string): string {
   const normalizedChatId = String(chatId ?? '').trim();
@@ -608,7 +625,7 @@ export function normalizeVectorScope(chatId: string, isolationKey: string, vecto
   const slot = trimmedIsolation.length > 0 ? trimmedIsolation : DEFAULT_VECTOR_SCOPE_SLOT;
   const namespace = String(vectorNamespace ?? '').trim();
   const base = `${normalizedChatId}::${slot}`;
-  return namespace && namespace !== DEFAULT_VECTOR_NAMESPACE ? `${namespace}::${base}` : base;
+  return !isDefaultVectorNamespace(namespace) ? `${namespace}::${base}` : base;
 }
 
 /**

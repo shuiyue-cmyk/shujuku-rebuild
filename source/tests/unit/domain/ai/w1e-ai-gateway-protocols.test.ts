@@ -24,6 +24,13 @@ import {
   trimMessagesToContextLimit,
   type AiCallLogFinishEvent,
 } from '@domain/ai';
+import {
+  CONTEXT_TRIM_TIER_ORDER,
+  classifyWorldbookEntryForTrim,
+  getWorldbookEntryTrimKey,
+  selectMinimalRandomDropsForTier,
+  type AiChatMessageWithWorldbookTier,
+} from '@domain/ai/token-trimmer';
 
 function makePreset(overrides: Partial<ApiPresetConfig> = {}): ApiPresetConfig {
   return {
@@ -150,6 +157,81 @@ describe('token-trimmer context limit (P0-1)', () => {
     const sent = JSON.stringify(sentBody?.messages ?? []);
     expect(sent).toContain('FILL-TASK-PAYLOAD');
     expect(sent).toContain('tail');
+  });
+
+  it('5-tier trimming drops agent_skill before primary_blue (options metadata)', () => {
+    const agentMsg = `AGENT-SKILL-${'A'.repeat(388)}`;
+    const blueMsg = `PRIMARY-BLUE-${'B'.repeat(387)}`;
+    const messages = [
+      { role: 'system' as const, content: 'sys' },
+      { role: 'user' as const, content: 'THE-TASK' },
+      { role: 'user' as const, content: agentMsg },
+      { role: 'user' as const, content: blueMsg },
+    ];
+    const trimmed = trimMessagesToContextLimit(messages, 150, 0, {
+      worldbookTiers: [undefined, undefined, 'agent_skill', 'primary_blue'],
+      rng: () => 0,
+    });
+    const contents = trimmed.map(m => m.content);
+    expect(contents).toContain('THE-TASK');
+    expect(contents.join(' ')).not.toContain('AGENT-SKILL');
+    expect(contents.join(' ')).toContain('PRIMARY-BLUE');
+  });
+
+  it('tier stage beats trimmable-largest fallback; runtime worldbookTier field honored', () => {
+    const messages: AiChatMessageWithWorldbookTier[] = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'THE-TASK' },
+      { role: 'user', content: `AGENT-${'G'.repeat(194)}`, worldbookTier: 'agent_skill' },
+      { role: 'user', content: `BLUE-${'B'.repeat(795)}`, worldbookTier: 'primary_blue', trimmable: true },
+    ];
+    const trimmed = trimMessagesToContextLimit(messages, 230, 0, { rng: () => 0 });
+    const joined = trimmed.map(m => m.content).join(' ');
+    expect(joined).not.toContain('AGENT-');
+    expect(joined).toContain('BLUE-');
+    expect(joined).toContain('THE-TASK');
+  });
+
+  it('classifies worldbook entries into the legacy 5 tiers', () => {
+    expect(CONTEXT_TRIM_TIER_ORDER).toEqual([
+      'agent_skill',
+      'additional_green',
+      'primary_green',
+      'additional_blue',
+      'primary_blue',
+    ]);
+    const agentEntry = { bookName: 'Main', uid: 'a1', type: '' };
+    const agentKeys = new Set([getWorldbookEntryTrimKey(agentEntry)]);
+    expect(classifyWorldbookEntryForTrim(agentEntry, 'Main', agentKeys)).toBe('agent_skill');
+    expect(classifyWorldbookEntryForTrim({ bookName: 'Main', uid: '1', type: 'constant' }, 'Main', new Set())).toBe('primary_blue');
+    expect(classifyWorldbookEntryForTrim({ bookName: 'Main', uid: '2', type: '' }, 'Main', new Set())).toBe('primary_green');
+    expect(classifyWorldbookEntryForTrim({ bookName: 'Extra', uid: '3', type: 'constant' }, 'Main', new Set())).toBe('additional_blue');
+    expect(classifyWorldbookEntryForTrim({ book: 'Extra', uid: '4' }, 'Main', new Set())).toBe('additional_green');
+    expect(
+      classifyWorldbookEntryForTrim({ bookName: 'Main', uid: '5', databaseGenerated: true }, 'Main', new Set()),
+    ).toBeNull();
+  });
+
+  it('selects fewest-token-sufficient drops per tier, random among minimal combos', () => {
+    const items = [
+      { id: 'a', tokens: 10 },
+      { id: 'b', tokens: 10 },
+      { id: 'c', tokens: 10 },
+      { id: 'd', tokens: 10 },
+    ];
+    // Needed 15 → minimal is any pair; rng pins which pair.
+    expect(selectMinimalRandomDropsForTier(items, 15, () => 0)).toEqual(['a', 'b']);
+    expect(selectMinimalRandomDropsForTier(items, 15, () => 0.999)).toEqual(['c', 'd']);
+    // One big item beats two small ones (fewest count wins).
+    const mixed = [
+      { id: 'small1', tokens: 10 },
+      { id: 'big', tokens: 100 },
+      { id: 'small2', tokens: 10 },
+    ];
+    expect(selectMinimalRandomDropsForTier(mixed, 50, () => 0)).toEqual(['big']);
+    // Whole tier cannot cover the need → all positive items drop.
+    expect(selectMinimalRandomDropsForTier(items, 40, () => 0)).toEqual(['a', 'b', 'c', 'd']);
+    expect(selectMinimalRandomDropsForTier(items, 0, () => 0)).toEqual([]);
   });
 });
 
@@ -850,28 +932,45 @@ describe('gateway limiters, timeout, retries (P1)', () => {
 // ─── P1/P2: SSRF, top_p, session scope, prompt cache, misc legacy parity ────
 
 describe('SSRF guard, top_p, session scope, prompt cache (P1/P2)', () => {
-  it('enforces assertSafeHttpEndpoint semantics', () => {
+  it('enforces assertSafeHttpEndpoint semantics (W6-B LAN relaxation)', () => {
+    // Public https and LAN/self-hosted http are all allowed on TauriTavern.
     expect(() => assertSafeHttpEndpoint('https://api.example.com/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('http://localhost:8080/v1')).not.toThrow();
+    expect(() => assertSafeHttpEndpoint('http://192.168.1.10:3000/v1')).not.toThrow();
+    expect(() => assertSafeHttpEndpoint('http://10.0.0.5:8080/v1')).not.toThrow();
+    expect(() => assertSafeHttpEndpoint('http://172.16.0.2:11434/v1')).not.toThrow();
+    expect(() => assertSafeHttpEndpoint('https://192.168.1.5/v1')).not.toThrow();
+    expect(() => assertSafeHttpEndpoint('http://my-relay.example.com/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('/api/backends/chat-completions/generate')).not.toThrow();
-    expect(() => assertSafeHttpEndpoint('http://api.example.com/v1')).toThrow();
-    expect(() => assertSafeHttpEndpoint('https://192.168.1.5/v1')).toThrow();
-    expect(() => assertSafeHttpEndpoint('https://10.0.0.1/v1')).toThrow();
+    // Existing domain-layer credential-in-URL behavior is preserved (allowed;
+    // the ui-bridge facade layer remains the strict credential gate).
+    expect(() => assertSafeHttpEndpoint('https://user:pass@api.example.com/v1')).not.toThrow();
+    // Dangerous schemes and metadata endpoints stay blocked.
     expect(() => assertSafeHttpEndpoint('javascript:alert(1)')).toThrow();
+    expect(() => assertSafeHttpEndpoint('file:///etc/passwd')).toThrow();
+    expect(() => assertSafeHttpEndpoint('data:text/plain;base64,SGVsbG8=')).toThrow();
+    expect(() => assertSafeHttpEndpoint('http://169.254.169.254/latest/meta-data/')).toThrow();
+    expect(() => assertSafeHttpEndpoint('https://metadata.google.internal/computeMetadata/v1/')).toThrow();
   });
 
-  it('gateway rejects unsafe endpoints before fetching (complete and testConnection)', async () => {
+  it('gateway allows LAN http endpoints but rejects metadata endpoints before fetching', async () => {
     const fetchFn = vi.fn(async () => openAiOk('ok'));
     const gateway = new AiGatewayService({ fetchFn });
+    const lanResult = await gateway.complete({
+      presetOverride: makePreset({ endpoint: 'http://192.168.1.10:3000/v1' }),
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(lanResult.content).toBe('ok');
+    expect(fetchFn).toHaveBeenCalledTimes(1);
     await expect(
       gateway.complete({
-        presetOverride: makePreset({ endpoint: 'http://192.168.1.5/v1' }),
+        presetOverride: makePreset({ endpoint: 'http://169.254.169.254/latest/meta-data/' }),
         messages: [{ role: 'user', content: 'hi' }],
       }),
     ).rejects.toThrow();
-    const res = await gateway.testConnection(makePreset({ endpoint: 'http://example.com/v1' }));
+    const res = await gateway.testConnection(makePreset({ endpoint: 'http://metadata.google.internal/v1' }));
     expect(res.ok).toBe(false);
-    expect(fetchFn).not.toHaveBeenCalled();
+    expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
   it('restores the legacy default top_p 0.95 (direct Claude excluded)', () => {

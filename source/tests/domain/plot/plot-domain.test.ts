@@ -19,6 +19,14 @@ import {
   BUILTIN_TIME_RECALL_PRESET_ID,
   PlotDomainService,
 } from '../../../src/domain/plot';
+import {
+  LEGACY_TIME_RECALL_TAIL_CONTENT,
+  USER_PREFILL_CONTENT,
+  createBuiltinTimeRecallPreset,
+  normalizePlotPreset,
+  upgradeTimeRecallPrefill,
+  upgradeTimeRecallPromptGroup,
+} from '../../../src/domain/plot/plot-presets';
 
 function createFakeClock(initial = 1_000): Clock & { advance(ms: number): void } {
   let now = initial;
@@ -496,5 +504,124 @@ describe('PlotDomainService', () => {
     expect(result.status).toBe('ok');
     expect(collectWorldbookContext).toHaveBeenCalledTimes(1);
     expect(result.finalInjectionText).toContain('Done');
+  });
+});
+
+describe('time-recall user prefill upgrade (W6-B #68)', () => {
+  const legacyTail = { role: 'assistant' as const, content: LEGACY_TIME_RECALL_TAIL_CONTENT };
+
+  it('built-in time-recall preset ends with the user prefill, not the assistant tail', () => {
+    const preset = createBuiltinTimeRecallPreset();
+    const group = preset.tasks[0]?.promptGroup ?? [];
+    const tail = group[group.length - 1];
+    expect(tail?.role).toBe('user');
+    expect(tail?.content).toBe(USER_PREFILL_CONTENT);
+    expect(tail?.content).toContain('我已经完成了思考。');
+    expect(tail?.content).toContain('让我开始我的任务。');
+    expect(group.map(seg => seg.content)).not.toContain(LEGACY_TIME_RECALL_TAIL_CONTENT);
+  });
+
+  it('upgradeTimeRecallPromptGroup rewrites only the legacy tail and preserves metadata', () => {
+    const group = [
+      { role: 'system' as const, content: 'SYS' },
+      { ...legacyTail, deletable: true },
+    ];
+    const upgraded = upgradeTimeRecallPromptGroup(group);
+    expect(upgraded).not.toBeNull();
+    expect(upgraded?.[0]).toEqual({ role: 'system', content: 'SYS' });
+    expect(upgraded?.[1]?.role).toBe('user');
+    expect(upgraded?.[1]?.content).toBe(USER_PREFILL_CONTENT);
+    expect((upgraded?.[1] as Record<string, unknown>)['deletable']).toBe(true);
+    // Original untouched; re-running is a no-op (idempotent null).
+    expect(group[1]?.role).toBe('assistant');
+    expect(upgraded && upgradeTimeRecallPromptGroup(upgraded)).toBeNull();
+  });
+
+  it('does not upgrade non-legacy tails or locked main-slot tails', () => {
+    expect(upgradeTimeRecallPromptGroup([
+      { role: 'system', content: 'SYS' },
+      { role: 'assistant', content: '收到，我将充分描绘主人的意志' },
+    ])).toBeNull();
+    expect(upgradeTimeRecallPromptGroup([
+      { role: 'system', content: 'SYS' },
+      { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT, mainSlot: 'B' },
+    ])).toBeNull();
+  });
+
+  it('upgradeTimeRecallPrefill upgrades tasks[].promptGroup without mutating the holder', () => {
+    const holder: Record<string, unknown> = {
+      name: '时间召回',
+      tasks: [
+        {
+          id: 'defaultPlotTask',
+          promptGroup: [
+            { role: 'system', content: 'SYS' },
+            { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT },
+          ],
+        },
+      ],
+    };
+    const upgraded = upgradeTimeRecallPrefill(holder);
+    expect(upgraded).not.toBeNull();
+    const tasks = upgraded?.['tasks'] as Array<Record<string, unknown>>;
+    const group = tasks[0]?.['promptGroup'] as Array<Record<string, unknown>>;
+    expect(group[1]?.['role']).toBe('user');
+    expect(group[1]?.['content']).toBe(USER_PREFILL_CONTENT);
+    const origTasks = holder['tasks'] as Array<Record<string, unknown>>;
+    const origGroup = origTasks[0]?.['promptGroup'] as Array<Record<string, unknown>>;
+    expect(origGroup[1]?.['role']).toBe('assistant');
+    // Already-upgraded holder → null (legacy idempotent migration semantics).
+    expect(upgraded && upgradeTimeRecallPrefill(upgraded)).toBeNull();
+  });
+
+  it('upgradeTimeRecallPrefill recurses into promptPresets and top-level promptGroup holders', () => {
+    const settingsHolder: Record<string, unknown> = {
+      lastUsedPresetName: '时间召回',
+      promptPresets: [
+        {
+          name: '时间召回',
+          promptGroup: [
+            { role: 'system', content: 'SYS' },
+            { role: 'assistant', content: USER_PREFILL_CONTENT },
+          ],
+        },
+        { name: '别的预设', promptGroup: [{ role: 'user', content: 'hi' }] },
+      ],
+    };
+    const upgraded = upgradeTimeRecallPrefill(settingsHolder);
+    expect(upgraded).not.toBeNull();
+    const presets = upgraded?.['promptPresets'] as Array<Record<string, unknown>>;
+    const group = presets[0]?.['promptGroup'] as Array<Record<string, unknown>>;
+    expect(group[1]?.['role']).toBe('user');
+    expect(group[1]?.['content']).toBe(USER_PREFILL_CONTENT);
+    expect(presets[1]).toBe((settingsHolder['promptPresets'] as unknown[])[1]);
+  });
+
+  it('normalizePlotPreset automatically upgrades legacy presets and keeps prefill out of derived prompt', () => {
+    const normalized = normalizePlotPreset({
+      id: 'legacy_recall',
+      name: '时间召回',
+      tasks: [
+        {
+          id: 't1',
+          name: 'T1',
+          promptGroup: [
+            { role: 'system', content: 'SYS-RULES' },
+            { role: 'user', content: 'TASK-BODY' },
+            { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT },
+          ],
+          extractTags: 'recall',
+        },
+      ],
+    });
+    expect(normalized).not.toBeNull();
+    const group = normalized?.tasks[0]?.promptGroup ?? [];
+    const tail = group[group.length - 1];
+    expect(tail?.role).toBe('user');
+    expect(tail?.content).toBe(USER_PREFILL_CONTENT);
+    // Derived legacy prompt contains task text, not the send-time prefill blob.
+    expect(normalized?.tasks[0]?.prompt).toContain('TASK-BODY');
+    expect(normalized?.tasks[0]?.prompt).not.toContain('我已经完成了思考。');
+    expect(normalized?.tasks[0]?.prompt).not.toContain(LEGACY_TIME_RECALL_TAIL_CONTENT);
   });
 });

@@ -8,7 +8,7 @@
  * removed. Clearing the setting alone would leave the badge claiming
  * "following global" while the table structure still uses the old override.
  */
-import type { TableCatalog } from '../../core/table-model';
+import type { PlacementConfig, TableCatalog } from '../../core/table-model';
 import type { ApplyTemplateCatalogOptions, ApplyTemplateCatalogResult } from '../../domain/table/table-domain';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { ensureTemplateRecoveryReady_ACU } from './useTemplateRecoveryGuard';
@@ -52,31 +52,105 @@ function hasApplyTemplateCatalog(table: unknown): table is TemplateApplicableTab
   );
 }
 
-function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
+/** Legacy `d681465c` global injection defaults (mate.js: 99981 readable / 99980 wrapper). */
+const LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99981,
+};
+const LEGACY_GLOBAL_WRAPPER_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99980,
+};
+
+/**
+ * Fills only missing placement fields from `fallback`; present fields are
+ * honored verbatim (including legacy `before_char` aliases).
+ */
+function resolvePlacementConfig(raw: unknown, fallback: PlacementConfig): PlacementConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...fallback };
+  }
+  const record = raw as Record<string, unknown>;
+  const positionRaw = record['position'];
+  const depthRaw = record['depth'];
+  const orderRaw = record['order'];
+  const depthValue = typeof depthRaw === 'number'
+    ? depthRaw
+    : (typeof depthRaw === 'string' && depthRaw.trim() !== '' ? Number(depthRaw) : Number.NaN);
+  const orderValue = typeof orderRaw === 'number'
+    ? orderRaw
+    : (typeof orderRaw === 'string' && orderRaw.trim() !== '' ? Number(orderRaw) : Number.NaN);
+  return {
+    position: typeof positionRaw === 'string' && positionRaw.trim() !== ''
+      ? positionRaw
+      : fallback.position,
+    depth: Number.isFinite(depthValue) ? depthValue : fallback.depth,
+    order: Number.isFinite(orderValue) ? orderValue : fallback.order,
+  };
+}
+
+/**
+ * Parses a template JSON string into a catalog, unwrapping legacy
+ * double-encoded payloads (where one `JSON.parse` yields a string that
+ * itself parses to the catalog object) up to 3 levels. When `mate` is
+ * missing/invalid it is rebuilt with the legacy `d681465c` global injection
+ * defaults (99981/99980, `before_character_definition`); when `mate` exists
+ * its fields are preserved and only missing global-injection fields are
+ * filled, so explicit user placements stay verbatim.
+ */
+export function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
   if (!rawJson || !rawJson.trim()) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const record = parsed as Record<string, unknown>;
-    if (!Object.keys(record).some(key => key.startsWith('sheet_'))) return null;
-    if (!record['mate'] || typeof record['mate'] !== 'object') {
-      return {
-        mate: {
-          type: 'chatSheets',
-          version: 1,
-          updateConfigUiSentinel: -1,
-          globalInjectionConfig: {
-            readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-            wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-          },
-        },
-        ...record,
-      } as TableCatalog;
+    parsed = JSON.parse(rawJson) as unknown;
+    for (let depth = 0; depth < 2 && typeof parsed === 'string'; depth += 1) {
+      const inner = (parsed as string).trim();
+      if (!inner) return null;
+      parsed = JSON.parse(inner) as unknown;
     }
-    return record as TableCatalog;
   } catch {
     return null;
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (!Object.keys(record).some(key => key.startsWith('sheet_'))) return null;
+
+  const rawMate = record['mate'];
+  const mateRecord: Record<string, unknown> =
+    rawMate && typeof rawMate === 'object' && !Array.isArray(rawMate)
+      ? { ...(rawMate as Record<string, unknown>) }
+      : {
+          type: 'chatSheets',
+          version: 1,
+          updateConfigUiSentinel: -1,
+        };
+  if (typeof mateRecord['type'] !== 'string' || mateRecord['type'].trim() === '') {
+    mateRecord['type'] = 'chatSheets';
+  }
+  if (typeof mateRecord['version'] !== 'number' || !Number.isFinite(mateRecord['version'])) {
+    mateRecord['version'] = 1;
+  }
+  if (typeof mateRecord['updateConfigUiSentinel'] !== 'number' || !Number.isFinite(mateRecord['updateConfigUiSentinel'])) {
+    mateRecord['updateConfigUiSentinel'] = -1;
+  }
+  const rawGlobal = mateRecord['globalInjectionConfig'];
+  const globalRecord: Record<string, unknown> =
+    rawGlobal && typeof rawGlobal === 'object' && !Array.isArray(rawGlobal)
+      ? (rawGlobal as Record<string, unknown>)
+      : {};
+  mateRecord['globalInjectionConfig'] = {
+    readableEntryPlacement: resolvePlacementConfig(
+      globalRecord['readableEntryPlacement'],
+      LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT,
+    ),
+    wrapperPlacement: resolvePlacementConfig(
+      globalRecord['wrapperPlacement'],
+      LEGACY_GLOBAL_WRAPPER_PLACEMENT,
+    ),
+  };
+  return { ...record, mate: mateRecord } as unknown as TableCatalog;
 }
 
 function readCurrentChatOverride(): { overridden: boolean } {

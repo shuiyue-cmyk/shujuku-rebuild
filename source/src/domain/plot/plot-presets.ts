@@ -308,6 +308,30 @@ export const DEFAULT_TIME_RECALL_CONTEXT_EXCLUDE_RULES: readonly { readonly star
   { start: '<supplement', end: '</supplement>' },
 ];
 
+/**
+ * Trailing `user` prefill content (legacy `USER_PREFILL_CONTENT_ACU`, verbatim):
+ * the message TEXT embeds two fake assistant JSON turns; the segment's own
+ * `role: 'user'` is what keeps gateways/Gemini from rejecting a trailing
+ * assistant prefill with 400 errors.
+ */
+export const USER_PREFILL_CONTENT = String.raw`{
+                "role": "assistant",
+                "content": "<thinking>我已经完成了思考。\n</thinking>"
+            },
+{
+                "role": "assistant",
+                "content": "<thinking>让我开始我的任务。\n</thinking>"
+            }`;
+
+/** Legacy `_ACU`-suffixed alias (deterministic constant, not state). */
+export const USER_PREFILL_CONTENT_ACU = USER_PREFILL_CONTENT;
+
+/** Legacy trailing assistant tail of the built-in time-recall preset. */
+export const LEGACY_TIME_RECALL_TAIL_CONTENT = '收到，天之音开始执行！';
+
+/** Legacy `_ACU`-suffixed alias (deterministic constant, not state). */
+export const LEGACY_TIME_RECALL_TAIL_CONTENT_ACU = LEGACY_TIME_RECALL_TAIL_CONTENT;
+
 export const DEFAULT_TIME_RECALL_PROMPT_GROUP: readonly PlotPromptSegment[] = [
   {
     role: 'system',
@@ -352,8 +376,8 @@ export const DEFAULT_TIME_RECALL_PROMPT_GROUP: readonly PlotPromptSegment[] = [
     content: TIME_RECALL_TASK_RULES,
   },
   {
-    role: 'assistant',
-    content: '收到，天之音开始执行！',
+    role: 'user',
+    content: USER_PREFILL_CONTENT,
   },
 ];
 
@@ -438,6 +462,106 @@ export function sanitizePlotId(raw: string, fallback: string): string {
 
 const PROMPT_SEGMENT_KNOWN_KEYS: ReadonlySet<string> = new Set(['role', 'content']);
 
+/**
+ * Legacy time-recall tail: trailing `assistant` segment whose content is the
+ * old built-in tail text (or the prefill blob stored under the wrong role),
+ * excluding locked/main-slot segments (legacy `isLegacyTail_ACU` semantics).
+ */
+function isLegacyTimeRecallTail(segment: unknown): boolean {
+  if (!isPlainObject(segment)) return false;
+  const role = typeof segment['role'] === 'string' ? segment['role'].toLowerCase() : '';
+  const content = segment['content'];
+  return role === 'assistant'
+    && (content === LEGACY_TIME_RECALL_TAIL_CONTENT || content === USER_PREFILL_CONTENT)
+    && !segment['mainSlot'] && !segment['isMain'] && !segment['isMain2'];
+}
+
+function isUpgradedTimeRecallTail(segment: unknown): boolean {
+  if (!isPlainObject(segment)) return false;
+  const role = typeof segment['role'] === 'string' ? segment['role'].toLowerCase() : '';
+  return role === 'user' && segment['content'] === USER_PREFILL_CONTENT;
+}
+
+/**
+ * Upgrades a prompt group's legacy trailing assistant prefill to the `user`
+ * prefill (`USER_PREFILL_CONTENT`), preserving every other segment and all
+ * trailing-segment metadata. Returns `null` when nothing needs upgrading
+ * (already-upgraded tail, non-legacy tail, or empty group) so callers stay
+ * idempotent. The exact legacy tail text is time-recall-specific, so a tail
+ * match is sufficient in this schema (`tasks[].promptGroup`).
+ */
+export function upgradeTimeRecallPromptGroup(
+  group: readonly PlotPromptSegmentLike[],
+): PlotPromptSegmentLike[] | null {
+  if (group.length === 0) return null;
+  const tail = group[group.length - 1];
+  if (!tail || isUpgradedTimeRecallTail(tail) || !isLegacyTimeRecallTail(tail)) return null;
+  return [...group.slice(0, -1), { ...tail, role: 'user', content: USER_PREFILL_CONTENT }];
+}
+
+/**
+ * Automatic legacy-preset upgrade (legacy `upgradeTimeRecallPrefill_ACU`,
+ * adapted to this schema): rewrites legacy trailing assistant prefill
+ * segments to `user` prefill in a holder's top-level `promptGroup`, each
+ * `tasks[].promptGroup`, and recursively in `promptPresets[]` entries.
+ * Returns a NEW holder object when anything changed, or `null` when the
+ * holder is already in target form (idempotent, no-op writes avoided).
+ * The input is never mutated; non-tail fields and segment metadata survive.
+ */
+export function upgradeTimeRecallPrefill(
+  holder: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!holder || !isPlainObject(holder)) return null;
+  let changed = false;
+  const next: Record<string, unknown> = { ...holder };
+
+  const upgradeGroupValue = (group: unknown): unknown => {
+    if (!Array.isArray(group) || group.length === 0) return group;
+    const upgraded = upgradeTimeRecallPromptGroup(group as PlotPromptSegmentLike[]);
+    if (!upgraded) return group;
+    changed = true;
+    return upgraded;
+  };
+
+  if ('promptGroup' in holder) {
+    const group = upgradeGroupValue(holder['promptGroup']);
+    if (group !== holder['promptGroup']) next['promptGroup'] = group;
+  }
+
+  if (Array.isArray(holder['tasks'])) {
+    const rawTasks = holder['tasks'];
+    const tasks = rawTasks.map(task => {
+      if (!isPlainObject(task)) return task;
+      const group = upgradeGroupValue(task['promptGroup']);
+      return group === task['promptGroup'] ? task : { ...task, promptGroup: group };
+    });
+    if (tasks.some((task, index) => task !== rawTasks[index])) {
+      changed = true;
+      next['tasks'] = tasks;
+    }
+  }
+
+  if (Array.isArray(holder['promptPresets'])) {
+    const rawPresets = holder['promptPresets'];
+    const presets = rawPresets.map(preset => {
+      if (!isPlainObject(preset)) return preset;
+      return upgradeTimeRecallPrefill(preset) ?? preset;
+    });
+    if (presets.some((preset, index) => preset !== rawPresets[index])) {
+      changed = true;
+      next['promptPresets'] = presets;
+    }
+  }
+
+  return changed ? next : null;
+}
+
+/** Legacy `_ACU`-suffixed alias (same function, adapted semantics). */
+export const upgradeTimeRecallPrefill_ACU = upgradeTimeRecallPrefill;
+
+/** Legacy `_ACU`-suffixed alias. */
+export const upgradeTimeRecallPromptGroup_ACU = upgradeTimeRecallPromptGroup;
+
 function normalizePromptGroup(rawGroup: unknown): PlotPromptSegmentLike[] | undefined {
   if (!Array.isArray(rawGroup) || rawGroup.length === 0) return undefined;
   const segments: PlotPromptSegmentLike[] = [];
@@ -459,7 +583,9 @@ function normalizePromptGroup(rawGroup: unknown): PlotPromptSegmentLike[] | unde
     const extras = collectUnknownExtras(item, PROMPT_SEGMENT_KNOWN_KEYS);
     segments.push({ ...extras, role, content } as PlotPromptSegmentLike);
   }
-  return segments.length > 0 ? segments : undefined;
+  if (segments.length === 0) return undefined;
+  // Automatic upgrade: legacy time-recall assistant tail → user prefill.
+  return upgradeTimeRecallPromptGroup(segments) ?? segments;
 }
 
 function extractPromptsFromLegacyGroup(promptGroup: readonly PlotPromptSegment[] | undefined): {
@@ -471,6 +597,10 @@ function extractPromptsFromLegacyGroup(promptGroup: readonly PlotPromptSegment[]
   const userParts: string[] = [];
 
   for (const seg of promptGroup) {
+    // The upgraded user prefill is send-time framing, not task prompt text;
+    // keep it out of the derived legacy `prompt` field (the old assistant
+    // tail was likewise excluded from user parts).
+    if (isUpgradedTimeRecallTail(seg)) continue;
     const content = seg.content.trim();
     if (!content) continue;
     if (seg.role === 'system') {
@@ -502,7 +632,8 @@ function serializeRulesField(raw: unknown): string | undefined {
 
 /**
  * Creates the built-in "时间召回" preset ported from `d681465c:defaults-json.js`
- * with full multi-segment `promptGroup` (including `assistant` prefill segments),
+ * with full multi-segment `promptGroup` (trailing segment is the `user`
+ * prefill `USER_PREFILL_CONTENT`, upgraded from the legacy assistant tail),
  * `finalSystemDirective`, `contextTurns: 3`, `rateMain..rateCuckold: 1`, and `maxRetries: 3`.
  */
 export function createBuiltinTimeRecallPreset(): PlotPresetConfig {

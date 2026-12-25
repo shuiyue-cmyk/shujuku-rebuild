@@ -164,6 +164,68 @@ export function fingerprintFlightTemplateDefinitions(catalog: TableCatalog | nul
   return parts.join('\n');
 }
 
+/** Legacy `d681465c` global injection defaults (mate.js / injection-engine-config). */
+const LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99981,
+};
+const LEGACY_GLOBAL_WRAPPER_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99980,
+};
+
+function clonePlacementConfig(placement: PlacementConfig): PlacementConfig {
+  return {
+    position: placement.position,
+    depth: placement.depth,
+    order: placement.order,
+  };
+}
+
+/**
+ * Fills only missing fields of a raw placement from `fallback`; present
+ * fields (including explicit legacy aliases) are honored verbatim.
+ */
+function resolvePlacementConfig(raw: unknown, fallback: PlacementConfig): PlacementConfig {
+  if (!isPlainObject(raw)) return clonePlacementConfig(fallback);
+  const positionRaw = raw['position'];
+  const depthRaw = raw['depth'];
+  const orderRaw = raw['order'];
+  const depthValue = typeof depthRaw === 'number'
+    ? depthRaw
+    : (typeof depthRaw === 'string' && depthRaw.trim() !== '' ? Number(depthRaw) : Number.NaN);
+  const orderValue = typeof orderRaw === 'number'
+    ? orderRaw
+    : (typeof orderRaw === 'string' && orderRaw.trim() !== '' ? Number(orderRaw) : Number.NaN);
+  return {
+    position: typeof positionRaw === 'string' && positionRaw.trim() !== ''
+      ? positionRaw
+      : fallback.position,
+    depth: Number.isFinite(depthValue) ? depthValue : fallback.depth,
+    order: Number.isFinite(orderValue) ? orderValue : fallback.order,
+  };
+}
+
+/**
+ * Parses a JSON template string, unwrapping legacy double-encoded payloads
+ * (a JSON string that itself parses to the catalog object) up to 3 levels.
+ */
+function parseJsonCatalogText(text: string): unknown {
+  let current: unknown = text;
+  for (let depth = 0; depth < 3 && typeof current === 'string'; depth += 1) {
+    const trimmed = current.trim();
+    if (!trimmed) return null;
+    try {
+      current = JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return current;
+}
+
 function asCatalogLike(value: unknown): TableCatalog | null {
   if (!isPlainObject(value)) return null;
   let hasSheet = false;
@@ -177,16 +239,30 @@ function asCatalogLike(value: unknown): TableCatalog | null {
   }
   if (!hasSheet) return null;
   const cloned = deepCloneValue(value) as unknown as TableCatalog;
-  const mate = (cloned as Record<string, unknown>)['mate'];
+  const catalogRecord = cloned as Record<string, unknown>;
+  const mate = catalogRecord['mate'];
   if (!isPlainObject(mate)) {
-    (cloned as unknown as Record<string, unknown>)['mate'] = {
+    catalogRecord['mate'] = {
       type: 'chatSheets',
       version: 1,
       updateConfigUiSentinel: -1,
       globalInjectionConfig: {
-        readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-        wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        readableEntryPlacement: clonePlacementConfig(LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT),
+        wrapperPlacement: clonePlacementConfig(LEGACY_GLOBAL_WRAPPER_PLACEMENT),
       },
+    };
+  } else {
+    const rawGlobal = mate['globalInjectionConfig'];
+    const globalRecord = isPlainObject(rawGlobal) ? rawGlobal : {};
+    mate['globalInjectionConfig'] = {
+      readableEntryPlacement: resolvePlacementConfig(
+        globalRecord['readableEntryPlacement'],
+        LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT,
+      ),
+      wrapperPlacement: resolvePlacementConfig(
+        globalRecord['wrapperPlacement'],
+        LEGACY_GLOBAL_WRAPPER_PLACEMENT,
+      ),
     };
   }
   return cloneCatalogPreservingExtras(cloned);
@@ -207,21 +283,14 @@ export function parseLegacyFlightTemplateCatalog(
 
   const scope: unknown = archive.templateScope;
   if (typeof scope === 'string') {
-    try {
-      return asCatalogLike(JSON.parse(scope) as unknown);
-    } catch {
-      return null;
-    }
+    return asCatalogLike(parseJsonCatalogText(scope));
   }
   if (isPlainObject(scope)) {
     const templateStr = scope['templateStr'];
     if (typeof templateStr === 'string' && templateStr.trim()) {
-      try {
-        const parsed = asCatalogLike(JSON.parse(templateStr) as unknown);
-        if (parsed) return parsed;
-      } catch {
-        // fall through to catalog-like check
-      }
+      const parsed = asCatalogLike(parseJsonCatalogText(templateStr));
+      if (parsed) return parsed;
+      // fall through to catalog-like check
     }
     return asCatalogLike(scope);
   }
@@ -399,7 +468,15 @@ function clonePlacement(placement: PlacementConfig): PlacementConfig {
 }
 
 /**
- * Builds the immutable append-only `大总结` sheet definition aligned with `d681465c`.
+ * Builds the immutable append-only `大总结` sheet definition aligned with `d681465c`
+ * (`big-summary-sheet-def.ts`): the 2-column `['row_id', '总结']` schema backed
+ * by `flight_big_summary.summary_text`.
+ *
+ * Backward compatibility: catalogs persisted by earlier rewrite builds may
+ * already contain a 3-column `['row_id', '时间跨度', '大总结']` big-summary
+ * sheet. Row identity in this module is always column 0 (`row_id`), and
+ * insert detection compares whole rows, so both the legacy 2-column and the
+ * interim 3-column shapes are read/hidden correctly without migration.
  */
 export function buildFlightModeBigSummarySheet(
   chronicleSheet: TableSheet,
@@ -434,10 +511,10 @@ export function buildFlightModeBigSummarySheet(
       initNode: `无需初始化；当前可见纪要未达到 ${FLIGHT_MODE_MAX_VISIBLE_CHRONICLE_ROWS} 条时，不得以初始化为由插入首行。`,
       deleteNode: '禁止删除任何已有大总结。',
       updateNode: '禁止修改任何已有大总结；已有大总结是不可变的历史阶段记录。',
-      insertNode: `仅当当前可见纪要达到 ${FLIGHT_MODE_MAX_VISIBLE_CHRONICLE_ROWS} 条时，才允许插入一行覆盖全部可见纪要的新阶段大总结；严禁漏掉早期可见纪要。`,
-      ddl: `CREATE TABLE big_summary (row_id INTEGER PRIMARY KEY, time_span TEXT, summary TEXT);`,
+      insertNode: `仅当当前可见纪要达到 ${FLIGHT_MODE_MAX_VISIBLE_CHRONICLE_ROWS} 条时，基于当前纪要表全部可见内容新增一行完整总结，并确保与此前大总结逻辑连贯；少于 ${FLIGHT_MODE_MAX_VISIBLE_CHRONICLE_ROWS} 条时禁止新增。无需写纪要引用范围。`,
+      ddl: `CREATE TABLE flight_big_summary ( -- ${FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME}\n  row_id INTEGER PRIMARY KEY, -- 行号\n  summary_text TEXT NOT NULL -- 总结\n);`,
     },
-    content: [['row_id', '时间跨度', '大总结']],
+    content: [['row_id', '总结']],
     updateConfig,
     exportConfig,
     orderNo: nextOrderNo(catalog),

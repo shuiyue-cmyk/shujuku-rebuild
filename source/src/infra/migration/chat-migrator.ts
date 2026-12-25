@@ -260,6 +260,61 @@ function normalizeExportConfig(raw: unknown, fallbackName: string): SheetExportC
 }
 
 /**
+ * Pops the exact synthetic `auto_merged` overflow cell from rows whose width
+ * is exactly one wider than the header. All other width defects are left for
+ * downstream canonical validation (baseline `repairLegacyAutoMergedRowTails_ACU`
+ * semantics). Mutates the row arrays in place; returns whether any row changed.
+ */
+function repairAutoMergedTailsInRows(rows: unknown[], headerLength: number, startIndex: number): boolean {
+  let changed = false;
+  for (let i = startIndex; i < rows.length; i += 1) {
+    const row: unknown = rows[i];
+    if (Array.isArray(row) && row.length === headerLength + 1 && row[row.length - 1] === 'auto_merged') {
+      row.pop();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Repairs legacy `auto_merged` overflow tails on BOTH `content` rows and
+ * `seedRows` rows of every sheet in a catalog-like record (baseline
+ * `repairLegacyAutoMergedRowTails_ACU`, extended to `seedRows`). Only the
+ * exact provably-synthetic trailing marker (row width = header width + 1 and
+ * last cell `'auto_merged'`) is removed; `seedRows` carry no header row of
+ * their own, so they are measured against the sheet's `content` header.
+ *
+ * Mutates the given sheet rows in place (callers pass freshly-built copies)
+ * and returns the sheet keys that changed. Safe to call from checkpoint /
+ * import / sync paths on catalogs that bypassed {@link normalizeSheet}.
+ */
+export function repairLegacyAutoMergedRowTails(
+  data: Readonly<Record<string, unknown>> | TableCatalog | null | undefined,
+): string[] {
+  const changedSheetKeys: string[] = [];
+  if (!data || typeof data !== 'object') return changedSheetKeys;
+
+  for (const [sheetKey, sheet] of Object.entries(data)) {
+    if (sheetKey === 'mate' || !isRecord(sheet)) continue;
+    const content = sheet['content'];
+    const header = Array.isArray(content) ? content[0] : null;
+    if (!Array.isArray(header)) continue;
+
+    let changed = false;
+    if (Array.isArray(content)) {
+      if (repairAutoMergedTailsInRows(content, header.length, 1)) changed = true;
+    }
+    const seedRows = sheet['seedRows'];
+    if (Array.isArray(seedRows)) {
+      if (repairAutoMergedTailsInRows(seedRows, header.length, 0)) changed = true;
+    }
+    if (changed) changedSheetKeys.push(sheetKey);
+  }
+  return changedSheetKeys;
+}
+
+/**
  * Baseline legacy row repairs on freshly-built content copies:
  * trailing `auto_merged` markers, and the orphan identity column pattern
  * (`row_id` header + empty placeholder column with values shifted right).
@@ -267,12 +322,7 @@ function normalizeExportConfig(raw: unknown, fallbackName: string): SheetExportC
 function repairLegacySheetContent(content: TableRow[]): void {
   const header = content[0];
   if (!header) return;
-  for (let i = 1; i < content.length; i += 1) {
-    const row = content[i];
-    if (row && row.length === header.length + 1 && row[row.length - 1] === 'auto_merged') {
-      row.pop();
-    }
-  }
+  repairAutoMergedTailsInRows(content, header.length, 1);
   if (header.length < 2 || header[0] !== 'row_id') return;
   const orphan = header[1];
   const orphanIsPlaceholder = orphan === null || orphan === undefined
@@ -327,6 +377,9 @@ function normalizeSheet(sheetKey: string, raw: unknown, fallbackOrderNo = 0): Ta
       : null;
   if (rawSeedRows) {
     sheet.seedRows = rawSeedRows.map(toTableRow);
+    // `seedRows` rows carry the same legacy `auto_merged` overflow defect as
+    // content rows (measured against the repaired content header width).
+    repairLegacyAutoMergedRowTails({ [sheetKey]: sheet });
   }
 
   return sheet;
@@ -1781,13 +1834,17 @@ export class LegacyChatImporter {
           const headers = Array.isArray(item.headers) && item.headers.length > 0
             ? item.headers.map(toCellValue)
             : ['row_id'];
+          const guideSeedRows = Array.isArray(item.seedRows) ? item.seedRows.map(toTableRow) : undefined;
+          if (guideSeedRows) {
+            repairAutoMergedTailsInRows(guideSeedRows, headers.length, 0);
+          }
           const entry: UdbV3SheetGuideEntry = {
             sheetKey: uid,
             uid,
             name,
             orderNo: Number.isFinite(Number(item.orderNo)) ? Number(item.orderNo) : idx,
             headers,
-            ...(Array.isArray(item.seedRows) ? { seedRows: item.seedRows.map(toTableRow) } : {}),
+            ...(guideSeedRows ? { seedRows: guideSeedRows } : {}),
             ...(typeof item.ddl === 'string' && item.ddl.trim() ? { ddl: item.ddl } : {}),
           };
           sheets.push(entry);

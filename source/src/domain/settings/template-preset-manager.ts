@@ -658,6 +658,293 @@ function importProfilePresetsAndFields(
   return importedPresets;
 }
 
+// ─── Legacy `d681465c` combined settings bundles ────────────────────────────
+//
+// The pre-rewrite combined export (`combined-settings-transfer.ts`) used a
+// flat shape that is NOT the v3 `udb_v3_combined_settings` format:
+//   { prompt, template, deleteStartFloor, deleteEndFloor }
+// where `prompt` is the `charCardPrompt` segment array, `template` is the
+// global table-template object, and the floors are the data-deletion range
+// (`settings.deleteStartFloor` / `deleteEndFloor`). Older backups may carry
+// the segment/template fields under the `promptGroup` / `tableTemplate`
+// aliases, a `templateAssistantPromptSegments` field, or a
+// `retainRecentLayers` value. These bundles must import completely into the
+// active profile instead of being silently ignored (0 presets, 0 warnings).
+
+const LEGACY_PROMPT_KEYS: readonly string[] = ['prompt', 'promptGroup', 'charCardPrompt', 'promptSegments'];
+const LEGACY_TEMPLATE_KEYS: readonly string[] = ['template', 'tableTemplate', 'templateData'];
+const LEGACY_COMBINED_KEYS: readonly string[] = [
+  ...LEGACY_PROMPT_KEYS,
+  ...LEGACY_TEMPLATE_KEYS,
+  'templateAssistantPromptSegments',
+  'deleteStartFloor',
+  'deleteEndFloor',
+  'retainRecentLayers',
+];
+
+export interface LegacyCombinedSettingsPlan {
+  readonly promptSegments: readonly unknown[];
+  readonly templateAssistantPromptSegments?: readonly Record<string, unknown>[];
+  readonly hasDeleteRange: boolean;
+  readonly deleteStartFloor: number | null;
+  readonly deleteEndFloor: number | null;
+  readonly retainRecentLayers?: number;
+  readonly templateJson: string;
+}
+
+export interface ParseLegacyCombinedSettingsResult {
+  readonly detected: boolean;
+  readonly plan: LegacyCombinedSettingsPlan | null;
+  readonly error: string | null;
+}
+
+function readFirstPresentKey(
+  record: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+): { readonly key: string; readonly value: unknown } | null {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined) {
+      return { key, value: record[key] };
+    }
+  }
+  return null;
+}
+
+/** Baseline `normalizeAssistantPromptRoleForImport_ACU` role mapping. */
+function normalizeLegacyAssistantPromptRole(raw: unknown): string {
+  const role = typeof raw === 'string' ? raw.trim() : '';
+  if (role === 'assistant') return 'assistant';
+  const upper = role.toUpperCase();
+  if (upper === 'SYSTEM') return 'SYSTEM';
+  if (upper === 'USER') return 'USER';
+  if (upper === 'ASSISTANT') return 'assistant';
+  return 'SYSTEM';
+}
+
+/**
+ * Baseline `normalizeAssistantPromptSegmentsForImport_ACU`: maps segments to
+ * `{role, content, deletable, pinned}` and drops segments with empty content.
+ */
+function normalizeLegacyAssistantPromptSegments(input: readonly unknown[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const item of input) {
+    if (!isPlainRecord(item)) continue;
+    const rawContent = item['content'];
+    const content = typeof rawContent === 'string' ? rawContent : String(rawContent ?? '');
+    if (!content.trim()) continue;
+    out.push({
+      role: normalizeLegacyAssistantPromptRole(item['role']),
+      content,
+      deletable: item['deletable'] !== false,
+      pinned: item['pinned'] === true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Floor normalization matching the v2 data-management reader (`<= 0` / empty /
+ * non-numeric -> null). Structurally wrong types (boolean/object/array) are
+ * 'invalid' so the whole legacy import can roll back atomically.
+ */
+function normalizeLegacyDeleteFloor(raw: unknown): number | null | 'invalid' {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'boolean' || Array.isArray(raw) || isPlainRecord(raw)) return 'invalid';
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.floor(num);
+}
+
+function normalizeLegacyRetainRecentLayers(raw: unknown): number | null | 'invalid' {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'boolean' || Array.isArray(raw) || isPlainRecord(raw)) return 'invalid';
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.floor(num);
+}
+
+/**
+ * Detects and validates a legacy `d681465c` combined settings bundle without
+ * touching any draft (validation-first, so callers can roll back atomically:
+ * an invalid legacy bundle must not leave a half-applied import behind).
+ */
+export function parseLegacyCombinedSettingsBundle(
+  bundle: unknown,
+): ParseLegacyCombinedSettingsResult {
+  if (!isPlainRecord(bundle)) {
+    return { detected: false, plan: null, error: null };
+  }
+  const detected = LEGACY_COMBINED_KEYS.some(key =>
+    Object.prototype.hasOwnProperty.call(bundle, key),
+  );
+  if (!detected) {
+    return { detected: false, plan: null, error: null };
+  }
+
+  const invalid = (message: string): ParseLegacyCombinedSettingsResult => ({
+    detected: true,
+    plan: null,
+    error: `Invalid legacy combined settings bundle: ${message} Nothing was imported.`,
+  });
+
+  // Prompt segments (`prompt` in the master export; `charCardPrompt` is stored
+  // verbatim there, so records are preserved as-is).
+  const promptField = readFirstPresentKey(bundle, LEGACY_PROMPT_KEYS);
+  if (!promptField) {
+    return invalid('missing prompt segments ("prompt" / "promptGroup" / "charCardPrompt").');
+  }
+  let promptSegments: unknown[];
+  if (Array.isArray(promptField.value)) {
+    promptSegments = [];
+    for (const item of promptField.value) {
+      if (typeof item === 'string') {
+        promptSegments.push({ role: 'USER', content: item });
+      } else if (isPlainRecord(item)) {
+        promptSegments.push(deepCloneValue(item));
+      } else {
+        return invalid(`"${promptField.key}" segment entries must be objects or strings.`);
+      }
+    }
+  } else if (typeof promptField.value === 'string' && promptField.value.trim()) {
+    // Master export conversion for string prompts: a single USER segment.
+    promptSegments = [{ role: 'USER', content: promptField.value }];
+  } else {
+    return invalid(`"${promptField.key}" must be an array of prompt segments.`);
+  }
+
+  // Table template (global template object in the master export).
+  const templateField = readFirstPresentKey(bundle, LEGACY_TEMPLATE_KEYS);
+  if (!templateField) {
+    return invalid('missing table template ("template" / "tableTemplate").');
+  }
+  let templateJson: string;
+  if (isPlainRecord(templateField.value)) {
+    if (Object.keys(templateField.value).length === 0) {
+      return invalid(`"${templateField.key}" must be a non-empty template object.`);
+    }
+    try {
+      templateJson = JSON.stringify(deepCloneValue(templateField.value));
+    } catch {
+      return invalid(`"${templateField.key}" could not be serialized as a template.`);
+    }
+  } else if (typeof templateField.value === 'string' && templateField.value.trim()) {
+    const unwrapped = unwrapTemplateJsonString(templateField.value);
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(unwrapped) as unknown;
+    } catch {
+      parsed = null;
+    }
+    if (!isPlainRecord(parsed) || Object.keys(parsed).length === 0) {
+      return invalid(`"${templateField.key}" must be a template object or a JSON string encoding one.`);
+    }
+    templateJson = JSON.stringify(parsed);
+  } else {
+    return invalid(`"${templateField.key}" must be a non-empty template object.`);
+  }
+
+  // Optional template-assistant prompt segments (normalized like master).
+  let templateAssistantPromptSegments: Record<string, unknown>[] | undefined;
+  if (Object.prototype.hasOwnProperty.call(bundle, 'templateAssistantPromptSegments')) {
+    const rawAssistant = bundle['templateAssistantPromptSegments'];
+    if (!Array.isArray(rawAssistant)) {
+      return invalid('"templateAssistantPromptSegments" must be an array when present.');
+    }
+    templateAssistantPromptSegments = normalizeLegacyAssistantPromptSegments(rawAssistant);
+  }
+
+  // Optional deletion floor range: master sets BOTH floors (`value || null`)
+  // whenever either field is present.
+  const hasDeleteRange =
+    Object.prototype.hasOwnProperty.call(bundle, 'deleteStartFloor') ||
+    Object.prototype.hasOwnProperty.call(bundle, 'deleteEndFloor');
+  let deleteStartFloor: number | null = null;
+  let deleteEndFloor: number | null = null;
+  if (hasDeleteRange) {
+    const start = normalizeLegacyDeleteFloor(bundle['deleteStartFloor']);
+    const end = normalizeLegacyDeleteFloor(bundle['deleteEndFloor']);
+    if (start === 'invalid' || end === 'invalid') {
+      return invalid('"deleteStartFloor" / "deleteEndFloor" must be positive floor numbers or null.');
+    }
+    deleteStartFloor = start;
+    deleteEndFloor = end;
+  }
+
+  // Optional retain-recent-layers setting (mirrored top-level + dataManagement).
+  let retainRecentLayers: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(bundle, 'retainRecentLayers')) {
+    const retain = normalizeLegacyRetainRecentLayers(bundle['retainRecentLayers']);
+    if (retain === 'invalid') {
+      return invalid('"retainRecentLayers" must be a non-negative number.');
+    }
+    if (retain !== null) {
+      retainRecentLayers = retain;
+    }
+  }
+
+  const plan: LegacyCombinedSettingsPlan = {
+    promptSegments,
+    ...(templateAssistantPromptSegments !== undefined
+      ? { templateAssistantPromptSegments }
+      : {}),
+    hasDeleteRange,
+    deleteStartFloor,
+    deleteEndFloor,
+    ...(retainRecentLayers !== undefined ? { retainRecentLayers } : {}),
+    templateJson,
+  };
+  return { detected: true, plan, error: null };
+}
+
+/** True when `bundle` carries legacy `d681465c` combined-settings fields. */
+export function isLegacyCombinedSettingsBundle(bundle: unknown): boolean {
+  return parseLegacyCombinedSettingsBundle(bundle).detected;
+}
+
+function applyLegacyCombinedSettingsPlan(
+  draft: MutableSettingsDraft,
+  plan: LegacyCombinedSettingsPlan,
+): void {
+  const activeCode = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+  const targetCode = isReservedIsolationCode(activeCode) ? '' : activeCode;
+  if (!draft.profiles[targetCode]) {
+    draft.profiles[targetCode] = createMutableProfileDraft();
+  }
+  const target = draft.profiles[targetCode]!;
+  const sections = target.sections;
+
+  sections['charCardPrompt'] = deepCloneValue(plan.promptSegments);
+  if (plan.templateAssistantPromptSegments !== undefined) {
+    sections['templateAssistantPromptSegments'] = deepCloneValue(
+      plan.templateAssistantPromptSegments,
+    );
+  }
+
+  if (plan.hasDeleteRange || plan.retainRecentLayers !== undefined) {
+    const existingDm = isPlainRecord(sections['dataManagement'])
+      ? sections['dataManagement']
+      : {};
+    const nextDm: Record<string, unknown> = { ...existingDm };
+    if (plan.hasDeleteRange) {
+      // Canonical vNext location is `dataManagement.*`; the top-level mirror
+      // is the fallback reader location (and where master stored them).
+      nextDm['deleteStartFloor'] = plan.deleteStartFloor;
+      nextDm['deleteEndFloor'] = plan.deleteEndFloor;
+      sections['deleteStartFloor'] = plan.deleteStartFloor;
+      sections['deleteEndFloor'] = plan.deleteEndFloor;
+    }
+    if (plan.retainRecentLayers !== undefined) {
+      nextDm['retainRecentLayers'] = plan.retainRecentLayers;
+      sections['retainRecentLayers'] = plan.retainRecentLayers;
+    }
+    sections['dataManagement'] = nextDm;
+  }
+
+  // Master applies the template to the global scope, which is the active
+  // profile's custom template slot in vNext (`customTemplates[activeCode]`).
+  draft.customTemplates[targetCode] = plan.templateJson;
+}
+
 /**
  * Imports a combined settings bundle into a mutable settings draft, reporting
  * imported counts and non-fatal warnings.
@@ -672,13 +959,25 @@ export function importCombinedSettingsBundle(
     return { importedPresets: 0, importedTemplates: 0, warnings };
   }
 
+  // Legacy `d681465c` combined bundles are validated BEFORE any mutation so
+  // an invalid one rolls back atomically (master semantics: validate -> write
+  // settings -> apply template, with full rollback on failure) instead of
+  // leaving a half-applied import or silently doing nothing.
+  const legacy = parseLegacyCombinedSettingsBundle(bundle);
+  if (legacy.detected && legacy.error) {
+    warnings.push(legacy.error);
+    return { importedPresets: 0, importedTemplates: 0, warnings };
+  }
+
   // Conservative: only a bundle explicitly flagged `apiKeysIncluded: true`
   // may overwrite existing keys with empty values; missing/false preserves them.
   const preserveExistingKeys = bundle['apiKeysIncluded'] !== true;
   let importedPresets = 0;
   let importedTemplates = 0;
+  let recognized = false;
 
   if (isPlainRecord(bundle['globalMeta'])) {
+    recognized = true;
     const gm = bundle['globalMeta'];
     if (typeof gm['summaryVectorIndexModeGlobal'] === 'boolean') {
       draft.globalMeta.summaryVectorIndexModeGlobal = gm['summaryVectorIndexModeGlobal'];
@@ -722,6 +1021,7 @@ export function importCombinedSettingsBundle(
   }
 
   if (isPlainRecord(bundle['profiles'])) {
+    recognized = true;
     for (const [rawCode, rawProfile] of Object.entries(bundle['profiles'])) {
       const code = normalizeIsolationCode(rawCode);
       if (isReservedIsolationCode(code)) {
@@ -744,6 +1044,7 @@ export function importCombinedSettingsBundle(
       );
     }
   } else if (Array.isArray(bundle['apiPresets'])) {
+    recognized = true;
     const activeCode = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
     const targetCode = isReservedIsolationCode(activeCode) ? '' : activeCode;
     if (!draft.profiles[targetCode]) {
@@ -759,6 +1060,7 @@ export function importCombinedSettingsBundle(
   }
 
   if (isPlainRecord(bundle['templatePresets'])) {
+    recognized = true;
     for (const [key, rawPreset] of Object.entries(bundle['templatePresets'])) {
       const normalized = normalizeTemplatePreset(rawPreset, key);
       if (!normalized) {
@@ -771,6 +1073,7 @@ export function importCombinedSettingsBundle(
   }
 
   if (isPlainRecord(bundle['customTemplates'])) {
+    recognized = true;
     for (const [rawCode, rawTemplate] of Object.entries(bundle['customTemplates'])) {
       const code = normalizeIsolationCode(rawCode);
       if (isReservedIsolationCode(code)) {
@@ -783,6 +1086,21 @@ export function importCombinedSettingsBundle(
       }
       draft.customTemplates[code] = rawTemplate;
     }
+  }
+
+  // Legacy combined fields apply last so they win over any sections carried
+  // by a mixed modern bundle for the active profile.
+  if (legacy.detected && legacy.plan) {
+    applyLegacyCombinedSettingsPlan(draft, legacy.plan);
+    importedTemplates += 1;
+    recognized = true;
+  }
+
+  if (!recognized) {
+    warnings.push(
+      'Unrecognized settings bundle: no recognizable settings fields (profiles, apiPresets, '
+      + 'templatePresets, customTemplates, globalMeta, or legacy prompt/template) were found; nothing was imported.',
+    );
   }
 
   return { importedPresets, importedTemplates, warnings };

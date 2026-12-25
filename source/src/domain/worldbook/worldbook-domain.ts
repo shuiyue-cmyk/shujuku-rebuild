@@ -6,7 +6,7 @@
  * Zero global mutable state, zero legacy imports.
  */
 
-import type { Clock, IHostGateway, Logger } from '../../core/contracts';
+import type { Clock, IHostGateway, Logger, WorldbookEntryRecord } from '../../core/contracts';
 import type { TableCatalog } from '../../core/table-model';
 import type { IAiGateway, ISettingsDomain } from '../contracts';
 import type {
@@ -24,6 +24,8 @@ import type { ISqliteEngine } from '../../core/contracts';
 import type { NameMapper } from '../../core/template-vars';
 import {
   AgentWorldbookEngine,
+  type AgentWorldbookRollbackPatch,
+  type AgentWorldbookSkippedEntryReason,
   type SkillifyEntriesOptions,
   type SkillifyEntriesResult,
   type TemporaryGreenlightSnapshot,
@@ -70,15 +72,21 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+type TakeoverResultWithSkippedReasons = AgentTakeoverResult & {
+  readonly skippedReasons?: readonly AgentWorldbookSkippedEntryReason[];
+};
+
 function mergeTakeoverResults(
-  results: readonly AgentTakeoverResult[],
-): AgentTakeoverResult {
+  results: readonly TakeoverResultWithSkippedReasons[],
+): TakeoverResultWithSkippedReasons {
+  const skippedReasons = results.flatMap(result => [...(result.skippedReasons ?? [])]);
   return {
     ok: results.every(result => result.ok),
     updated: results.reduce((sum, result) => sum + result.updated, 0),
     skipped: results.reduce((sum, result) => sum + result.skipped, 0),
     failed: results.reduce((sum, result) => sum + result.failed, 0),
     errors: results.flatMap(result => [...result.errors]),
+    ...(skippedReasons.length > 0 ? { skippedReasons } : {}),
   };
 }
 
@@ -476,6 +484,37 @@ export class WorldbookDomainService implements IWorldbookDomain {
 
   clearSkillMetas(bookNames: readonly string[]): Promise<number> {
     return this.agentEngine.clearSkillMetas(bookNames);
+  }
+
+  /**
+   * Sidecar-stored Skill meta for `(bookName, uid)` from
+   * `agentWorldbookSkillMetas` (raw/trimmed book-name matching), or `null`.
+   * Legacy embedded comment blocks are not consulted here.
+   */
+  getStoredSkillMeta(bookName: string, uid: number | string): AgentSkillMeta | null {
+    return this.agentEngine.getStoredSkillMeta(bookName, uid);
+  }
+
+  /**
+   * Resolves an entry's Skill meta: sidecar storage first, then the legacy
+   * `parseSkillMeta(entry.comment)` fallback.
+   */
+  resolveEntrySkillMeta(
+    bookName: string,
+    entry: Pick<WorldbookEntryRecord, 'comment' | 'uid'>,
+  ): AgentSkillMeta | null {
+    return this.agentEngine.resolveEntrySkillMeta(bookName, entry);
+  }
+
+  /** Rolls a snapshot restore back to its pre-images (see engine docs). */
+  rollbackAgentWorldbookSnapshotRestore(
+    rollbackPatchesByBook: Readonly<Record<string, ReadonlyArray<AgentWorldbookRollbackPatch>>>,
+    restoredPatchesByBook?: Readonly<Record<string, ReadonlyArray<AgentWorldbookRollbackPatch>>>,
+  ): Promise<boolean> {
+    return this.agentEngine.rollbackAgentWorldbookSnapshotRestore(
+      rollbackPatchesByBook,
+      restoredPatchesByBook,
+    );
   }
 
   skillifyEntries(

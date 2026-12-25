@@ -36,8 +36,6 @@ import {
   buildWorldbookEntryDisplayLabel,
   computeCommentHash,
   doesTakeoverCommentHashMatch,
-  embedSkillMeta,
-  embedTakeoverMeta,
   isDatabaseGeneratedEntry,
   isProtectedAgentEntry,
   parseSkillMeta,
@@ -91,7 +89,48 @@ interface ResolvedAgentControlConfig {
 }
 
 export const AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY = 'agentWorldbookControlSnapshot';
+export const AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY = 'agentWorldbookSkillMetas';
 export const AGENT_PENDING_GREENLIGHTS_SECTION_KEY = 'agentPendingGreenlights';
+
+/** Sidecar Skill-meta store shape: `sections['agentWorldbookSkillMetas']`. */
+export type AgentWorldbookSkillMetasByBook = Record<string, Record<string, AgentSkillMeta>>;
+
+export type AgentWorldbookSkipReason = 'missingCommentHash' | 'commentChanged' | 'unsupportedMeta';
+
+export interface AgentWorldbookSkippedEntryReason {
+  readonly bookName: string;
+  readonly uid: number | string;
+  readonly reason: AgentWorldbookSkipReason;
+}
+
+export interface AgentTakeoverResultWithSkippedReasons extends AgentTakeoverResult {
+  readonly skippedReasons?: readonly AgentWorldbookSkippedEntryReason[];
+}
+
+/**
+ * One pre-image / restored patch for `rollbackAgentWorldbookSnapshotRestore`.
+ * Accepts full `WorldbookEntryRecord` patches as well as the legacy
+ * `{uid, comment, enabled, keys, type}` patch shape.
+ */
+export interface AgentWorldbookRollbackPatch {
+  readonly uid: number | string;
+  readonly comment?: string;
+  readonly content?: string;
+  readonly keys?: readonly string[];
+  readonly secondaryKeys?: readonly string[];
+  readonly constant?: boolean;
+  readonly enabled?: boolean;
+  readonly selective?: boolean;
+  readonly order?: number;
+  readonly position?: string | number;
+  readonly depth?: number;
+  readonly role?: string | number;
+  readonly preventRecursion?: boolean;
+  readonly excludeRecursion?: boolean;
+  readonly type?: string;
+  readonly raw?: Record<string, unknown>;
+  readonly [key: string]: unknown;
+}
 /** Default recent-context budget: number of AI layers (not characters). */
 export const DEFAULT_AGENT_RECENT_CONTEXT_LAYER_LIMIT = 10;
 export const DEFAULT_SKILLIFY_MAX_ENTRIES = 100;
@@ -282,6 +321,104 @@ function parseCustomPromptMessages(raw: unknown): AiChatMessage[] | undefined {
     out.push({ role, content });
   }
   return out.length > 0 ? out : undefined;
+}
+
+function cloneSkillMeta(meta: AgentSkillMeta): AgentSkillMeta {
+  return {
+    version: 1,
+    skillName: meta.skillName,
+    summary: meta.summary,
+    triggers: meta.triggers.slice(),
+    updatedAt: meta.updatedAt,
+    updatedBy: meta.updatedBy,
+  };
+}
+
+function normalizeSkillMetaForStorage(meta: AgentSkillMeta): AgentSkillMeta {
+  return {
+    version: 1,
+    skillName: meta.skillName.trim(),
+    summary: meta.summary.trim(),
+    triggers: meta.triggers.map(t => t.trim()).filter(Boolean),
+    updatedAt: Number.isFinite(meta.updatedAt) ? meta.updatedAt : 0,
+    updatedBy: meta.updatedBy,
+  };
+}
+
+function parseStoredSkillMeta(value: unknown): AgentSkillMeta | null {
+  if (!isPlainRecord(value)) return null;
+  if (value['version'] !== 1) return null;
+  const updatedAtRaw = value['updatedAt'];
+  if (typeof updatedAtRaw !== 'number' || !Number.isFinite(updatedAtRaw)) return null;
+  const updatedByRaw = value['updatedBy'];
+  const updatedBy: AgentSkillMeta['updatedBy'] | null =
+    updatedByRaw === 'manual' || updatedByRaw === 'ai' || updatedByRaw === 'import'
+      ? updatedByRaw
+      : updatedByRaw === 'agent-skillify'
+        ? 'ai'
+        : null;
+  if (!updatedBy) return null;
+  const skillNameRaw = typeof value['skillName'] === 'string' ? value['skillName'] : '';
+  const summaryRaw = typeof value['summary'] === 'string'
+    ? value['summary']
+    : typeof value['description'] === 'string'
+      ? value['description']
+      : null;
+  if (summaryRaw === null) return null;
+  let triggers: string[];
+  if (Array.isArray(value['triggers'])) {
+    if (!value['triggers'].every((t): t is string => typeof t === 'string')) return null;
+    triggers = value['triggers'].slice();
+  } else if (typeof value['triggerWhen'] === 'string') {
+    triggers = value['triggerWhen'].split(/[,，;；\n]/).map(t => t.trim()).filter(Boolean);
+  } else {
+    return null;
+  }
+  const skillName = skillNameRaw.trim() || summaryRaw.trim().slice(0, 48);
+  return normalizeSkillMetaForStorage({
+    version: 1,
+    skillName,
+    summary: summaryRaw,
+    triggers,
+    updatedAt: updatedAtRaw,
+    updatedBy,
+  });
+}
+
+function readSkillMetasMap(raw: unknown): AgentWorldbookSkillMetasByBook {
+  const out: AgentWorldbookSkillMetasByBook = {};
+  if (!isPlainRecord(raw)) return out;
+  for (const [bookName, byUid] of Object.entries(raw)) {
+    if (!isPlainRecord(byUid)) continue;
+    const bucket: Record<string, AgentSkillMeta> = {};
+    for (const [uid, metaRaw] of Object.entries(byUid)) {
+      const parsed = parseStoredSkillMeta(metaRaw);
+      if (parsed) bucket[uid] = parsed;
+    }
+    if (Object.keys(bucket).length > 0) out[bookName] = bucket;
+  }
+  return out;
+}
+
+function lookupSkillMetaInMap(
+  map: AgentWorldbookSkillMetasByBook,
+  bookName: string,
+  uid: number | string,
+): AgentSkillMeta | null {
+  const uidKey = String(uid);
+  const exact = map[bookName]?.[uidKey];
+  if (exact) return cloneSkillMeta(exact);
+  const trimmedBook = bookName.trim();
+  if (trimmedBook !== bookName) {
+    const trimmedHit = map[trimmedBook]?.[uidKey];
+    if (trimmedHit) return cloneSkillMeta(trimmedHit);
+  }
+  for (const key of Object.keys(map)) {
+    if (key.trim() !== trimmedBook) continue;
+    const hit = map[key]?.[uidKey];
+    if (hit) return cloneSkillMeta(hit);
+  }
+  return null;
 }
 
 function dedupeBookNames(bookNames: readonly string[]): string[] {
@@ -672,9 +809,109 @@ function applyTakeoverRestore(entry: WorldbookEntryRecord, meta: ExtendedAgentTa
   return restored;
 }
 
-function hasUsableSkillMeta(comment: string): boolean {
-  const meta = parseSkillMeta(comment);
+function isUsableSkillMeta(meta: AgentSkillMeta | null): boolean {
   return meta !== null && (meta.summary.trim().length > 0 || meta.triggers.length > 0);
+}
+
+/** Clean entry title: legacy Skill + takeover blocks stripped (100% clean comment). */
+function cleanEntryComment(comment: string): string {
+  return stripSkillMeta(stripTakeoverMetaStrict(comment));
+}
+
+/** Restored entry with both legacy meta blocks stripped from the title. */
+function buildRestoredEntry(
+  entry: WorldbookEntryRecord,
+  meta: ExtendedAgentTakeoverMeta,
+): WorldbookEntryRecord {
+  const restored = applyTakeoverRestore(entry, meta);
+  return { ...restored, comment: stripSkillMeta(restored.comment) };
+}
+
+function snapshotEntryToTakeoverMeta(
+  snapshotEntry: AgentWorldbookControlSnapshotEntry,
+): ExtendedAgentTakeoverMeta {
+  return {
+    version: 1,
+    kind: 'agent_worldbook_takeover',
+    originalEnabled: snapshotEntry.previousEnabled,
+    originalConstant: snapshotEntry.previousType === 'constant',
+    originalKeys: snapshotEntry.previousKeys.slice(),
+    takenOverAt: 0,
+    originalType: snapshotEntry.previousType,
+    ...(snapshotEntry.commentHash ? { commentHash: snapshotEntry.commentHash } : {}),
+  };
+}
+
+function entryTypeStringForRollback(entry: WorldbookEntryRecord): string {
+  const rawType = entry.raw?.['type'];
+  if (typeof rawType === 'string' && rawType.trim().length > 0) {
+    return rawType.trim().toLowerCase();
+  }
+  if (entry.constant) return 'constant';
+  if (entry.selective) return 'selective';
+  return 'keyword';
+}
+
+function rollbackPatchMatchesEntry(
+  entry: WorldbookEntryRecord,
+  patch: AgentWorldbookRollbackPatch,
+): boolean {
+  if (String(entry.uid) !== String(patch.uid)) return false;
+  const entryRecord: Record<string, unknown> = entry as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'uid' || value === undefined) continue;
+    if (key === 'type') {
+      const expected = String(value).trim().toLowerCase();
+      if (expected && entryTypeStringForRollback(entry) !== expected) return false;
+      continue;
+    }
+    if (JSON.stringify(entryRecord[key]) !== JSON.stringify(value)) return false;
+  }
+  return true;
+}
+
+function applyRollbackPatch(
+  entry: WorldbookEntryRecord,
+  patch: AgentWorldbookRollbackPatch,
+): WorldbookEntryRecord {
+  const next: WorldbookEntryRecord = {
+    ...entry,
+    keys: entry.keys.slice(),
+    secondaryKeys: entry.secondaryKeys.slice(),
+    ...(entry.raw ? { raw: { ...entry.raw } } : {}),
+  };
+  if (typeof patch.comment === 'string') next.comment = patch.comment;
+  if (typeof patch.content === 'string') next.content = patch.content;
+  if (Array.isArray(patch.keys)) next.keys = patch.keys.map(k => String(k));
+  if (Array.isArray(patch.secondaryKeys)) next.secondaryKeys = patch.secondaryKeys.map(k => String(k));
+  if (typeof patch.constant === 'boolean') next.constant = patch.constant;
+  if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+  if (typeof patch.selective === 'boolean') next.selective = patch.selective;
+  if (typeof patch.order === 'number') next.order = patch.order;
+  if (typeof patch.position === 'string' || typeof patch.position === 'number') next.position = patch.position;
+  if (typeof patch.depth === 'number') next.depth = patch.depth;
+  if (typeof patch.role === 'string' || typeof patch.role === 'number') next.role = patch.role;
+  if (typeof patch.preventRecursion === 'boolean') next.preventRecursion = patch.preventRecursion;
+  if (typeof patch.excludeRecursion === 'boolean') next.excludeRecursion = patch.excludeRecursion;
+  if (isPlainRecord(patch.raw)) next.raw = { ...patch.raw };
+  if (typeof patch.type === 'string' && patch.type.trim().length > 0) {
+    const type = patch.type.trim().toLowerCase();
+    if (type === 'constant') {
+      next.constant = true;
+      next.selective = false;
+    } else if (type === 'selective') {
+      next.constant = false;
+      next.selective = true;
+    } else if (type === 'keyword') {
+      next.constant = false;
+      next.selective = false;
+    } else if (type === 'vectorized') {
+      next.constant = false;
+      next.selective = false;
+      next.raw = { ...(next.raw ?? {}), type: 'vectorized' };
+    }
+  }
+  return next;
 }
 
 export class AgentWorldbookEngine {
@@ -688,6 +925,9 @@ export class AgentWorldbookEngine {
   private readonly sqliteEngine: ISqliteEngine | undefined;
   private readonly nameMapper: NameMapper | undefined;
   private readonly rng: () => number;
+  private nonceCounter = 0;
+  /** In-memory sidecar fallback used only when no settings domain is wired. */
+  private readonly memorySkillMetas: AgentWorldbookSkillMetasByBook = {};
 
   constructor(deps: AgentWorldbookEngineDeps) {
     this.host = deps.host;
@@ -735,6 +975,154 @@ export class AgentWorldbookEngine {
   /** Book names with taken-over entries in the persisted snapshot. */
   getSnapshotBookNames(): string[] {
     return Object.keys(this.readSnapshotBooks());
+  }
+
+  // ─── Sidecar Skill-meta storage (`agentWorldbookSkillMetas`) ──────────────
+  // Skill metadata lives in settings, NEVER in `entry.comment` (the visible
+  // worldbook entry title in SillyTavern/TauriTavern). Legacy embedded
+  // `<!-- ACU_SKILL_META_START ... -->` blocks remain readable as a fallback.
+
+  private readSkillMetasMapFromSettings(): AgentWorldbookSkillMetasByBook {
+    if (!this.settings) return readSkillMetasMap(this.memorySkillMetas);
+    return readSkillMetasMap(
+      this.settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY],
+    );
+  }
+
+  /**
+   * Reads sidecar-stored Skill meta for `(bookName, uid)`, matching the raw
+   * and trimmed book name and `String(uid)`. Legacy comment blocks are NOT
+   * consulted here — use `resolveEntrySkillMeta` for the fallback chain.
+   */
+  getStoredSkillMeta(bookName: string, uid: number | string): AgentSkillMeta | null {
+    return lookupSkillMetaInMap(this.readSkillMetasMapFromSettings(), bookName, uid);
+  }
+
+  /**
+   * Resolves an entry's Skill meta: sidecar storage first, then the legacy
+   * `parseSkillMeta(entry.comment)` embedded-block fallback.
+   */
+  resolveEntrySkillMeta(
+    bookName: string,
+    entry: Pick<WorldbookEntryRecord, 'comment' | 'uid'>,
+  ): AgentSkillMeta | null {
+    return this.getStoredSkillMeta(bookName, entry.uid) ?? parseSkillMeta(entry.comment);
+  }
+
+  private hasUsableSkillMetaForEntry(
+    bookName: string,
+    entry: Pick<WorldbookEntryRecord, 'comment' | 'uid'>,
+  ): boolean {
+    return isUsableSkillMeta(this.resolveEntrySkillMeta(bookName, entry));
+  }
+
+  private async persistSkillMetaSidecar(
+    bookName: string,
+    uid: number | string,
+    meta: AgentSkillMeta,
+  ): Promise<boolean> {
+    const normalized = normalizeSkillMetaForStorage(meta);
+    if (!this.settings) {
+      const bucket = this.memorySkillMetas[bookName] ?? {};
+      bucket[String(uid)] = normalized;
+      this.memorySkillMetas[bookName] = bucket;
+      return true;
+    }
+    const isolationCode = this.settings.getActiveIsolationCode();
+    const result = await this.settings.withWrite(draft => {
+      const profile = draft.profiles[isolationCode];
+      if (!profile) return;
+      const map = readSkillMetasMap(profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]);
+      const bucket = { ...(map[bookName] ?? {}) };
+      bucket[String(uid)] = normalized;
+      map[bookName] = bucket;
+      profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY] = map;
+    });
+    return result.ok;
+  }
+
+  private async removeSkillMetaSidecar(bookName: string, uid: number | string): Promise<boolean> {
+    const uidKey = String(uid);
+    if (!this.settings) {
+      for (const key of Object.keys(this.memorySkillMetas)) {
+        if (key === bookName || key.trim() === bookName.trim()) {
+          delete this.memorySkillMetas[key]?.[uidKey];
+          if (this.memorySkillMetas[key] && Object.keys(this.memorySkillMetas[key]!).length === 0) {
+            delete this.memorySkillMetas[key];
+          }
+        }
+      }
+      return true;
+    }
+    const isolationCode = this.settings.getActiveIsolationCode();
+    const result = await this.settings.withWrite(draft => {
+      const profile = draft.profiles[isolationCode];
+      if (!profile) return;
+      const map = readSkillMetasMap(profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]);
+      for (const key of Object.keys(map)) {
+        if (key !== bookName && key.trim() !== bookName.trim()) continue;
+        const bucket = map[key]!;
+        delete bucket[uidKey];
+        if (Object.keys(bucket).length === 0) {
+          delete map[key];
+        } else {
+          map[key] = bucket;
+        }
+      }
+      profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY] = map;
+    });
+    return result.ok;
+  }
+
+  private async removeSkillMetasForBook(bookName: string): Promise<boolean> {
+    if (!this.settings) {
+      for (const key of Object.keys(this.memorySkillMetas)) {
+        if (key === bookName || key.trim() === bookName.trim()) {
+          delete this.memorySkillMetas[key];
+        }
+      }
+      return true;
+    }
+    const isolationCode = this.settings.getActiveIsolationCode();
+    const result = await this.settings.withWrite(draft => {
+      const profile = draft.profiles[isolationCode];
+      if (!profile) return;
+      const map = readSkillMetasMap(profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY]);
+      for (const key of Object.keys(map)) {
+        if (key === bookName || key.trim() === bookName.trim()) {
+          delete map[key];
+        }
+      }
+      profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY] = map;
+    });
+    return result.ok;
+  }
+
+  /**
+   * Migrates a legacy embedded Skill block into sidecar storage (when no
+   * sidecar entry exists yet) so the block can be stripped from
+   * `entry.comment` without losing the metadata.
+   */
+  private async migrateLegacySkillMetaIfNeeded(
+    bookName: string,
+    entry: Pick<WorldbookEntryRecord, 'comment' | 'uid'>,
+  ): Promise<void> {
+    if (this.getStoredSkillMeta(bookName, entry.uid) !== null) return;
+    const legacy = parseSkillMeta(entry.comment);
+    if (legacy) {
+      await this.persistSkillMetaSidecar(bookName, entry.uid, legacy);
+    }
+  }
+
+  private getSnapshotListForBook(bookName: string): AgentWorldbookControlSnapshotEntry[] {
+    const books = this.readSnapshotBooks();
+    const exact = books[bookName];
+    if (exact) return exact;
+    const trimmed = bookName.trim();
+    for (const key of Object.keys(books)) {
+      if (key.trim() === trimmed) return books[key]!;
+    }
+    return [];
   }
 
   private async persistSnapshotBooks(
@@ -865,6 +1253,41 @@ export class AgentWorldbookEngine {
     };
   }
 
+  /** Per-call random nonce for placeholder protection tokens (#50). */
+  private createAgentPlaceholderNonce(): string {
+    try {
+      const uuid: unknown = globalThis.crypto?.randomUUID?.();
+      if (typeof uuid === 'string' && uuid.length > 0) {
+        return uuid.replace(/-/g, '');
+      }
+    } catch {
+      // Fall through to the rng/Date fallback below.
+    }
+    this.nonceCounter += 1;
+    const partA = Math.floor(this.rng() * 0xffffffff).toString(36);
+    const partB = Math.floor(this.rng() * 0xffffffff).toString(36);
+    return `${Date.now().toString(36)}${this.nonceCounter.toString(36)}${partA}${partB}`;
+  }
+
+  private createAgentPlaceholderToken(
+    segmentIndex: number,
+    counter: number,
+    segmentContent: string,
+    placeholderText: string,
+    existingTokens: ReadonlyMap<string, string>,
+  ): string {
+    let token = `__ACU_AGENT_PLACEHOLDER_${this.createAgentPlaceholderNonce()}_${segmentIndex}_${counter}__`;
+    const collides = (): boolean =>
+      segmentContent.includes(token)
+      || placeholderText.includes(token)
+      || existingTokens.has(token)
+      || [...existingTokens.values()].some(value => value.includes(token));
+    while (collides()) {
+      token = `${token}_${this.createAgentPlaceholderNonce()}`;
+    }
+    return token;
+  }
+
   /**
    * Renders prompt segments: `{{agent.*}}` placeholders are token-protected
    * while `core/template-vars` evaluates numeric tags, read-only DB/SQL
@@ -897,8 +1320,13 @@ export class AgentWorldbookEngine {
           : value === null || value === undefined
             ? ''
             : JSON.stringify(value, null, 2) ?? String(value);
-        let token = `__ACU_AGENT_PLACEHOLDER_${segmentIndex}_${tokens.size}__`;
-        while (segment.content.includes(token)) token += 'X';
+        const token = this.createAgentPlaceholderToken(
+          segmentIndex,
+          tokens.size,
+          segment.content,
+          text,
+          tokens,
+        );
         tokens.set(token, text);
         return token;
       });
@@ -1155,11 +1583,16 @@ export class AgentWorldbookEngine {
 
   /**
    * Takes over eligible enabled, non-constant, skillified, non-DB entries
-   * across `bookNames`: embeds `AgentTakeoverMeta` recording original `enabled`,
-   * `constant`, `keys`, disables the entries in-place, and persists the active
-   * `agentWorldbookControlSnapshot` into settings.
+   * across `bookNames`: records original `enabled`/`constant`/`keys` plus a
+   * `commentHash` fingerprint in `agentWorldbookControlSnapshot` (sidecar
+   * settings storage), disables the entries in-place, and strips any legacy
+   * Skill/Takeover blocks from `entry.comment` so the visible entry title
+   * stays 100% clean. Legacy embedded takeover meta is still recognised
+   * (read-only fallback) for upgrading users.
    */
-  async takeoverWorldbooks(bookNames: readonly string[]): Promise<AgentTakeoverResult> {
+  async takeoverWorldbooks(
+    bookNames: readonly string[],
+  ): Promise<AgentTakeoverResultWithSkippedReasons> {
     const targets = dedupeBookNames(bookNames);
     if (targets.length === 0) {
       return { ok: true, updated: 0, skipped: 0, failed: 0, errors: [] };
@@ -1169,6 +1602,7 @@ export class AgentWorldbookEngine {
     let skipped = 0;
     let failed = 0;
     const errors: string[] = [];
+    const skippedReasons: AgentWorldbookSkippedEntryReason[] = [];
     const snapshotUpdates: Array<{
       readonly requestedName: string;
       readonly resolvedName: string;
@@ -1185,6 +1619,7 @@ export class AgentWorldbookEngine {
             error: `Worldbook unavailable: ${bookName}`,
             resolvedName: undefined as string | undefined,
             snapshotEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+            skippedReasons: [] as AgentWorldbookSkippedEntryReason[],
           };
         }
 
@@ -1197,6 +1632,7 @@ export class AgentWorldbookEngine {
             error: `Worldbook not found: ${bookName}`,
             resolvedName: undefined as string | undefined,
             snapshotEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+            skippedReasons: [] as AgentWorldbookSkippedEntryReason[],
           };
         }
 
@@ -1204,7 +1640,10 @@ export class AgentWorldbookEngine {
         const toUpdate: WorldbookEntryRecord[] = [];
         const existingTakenOver: AgentWorldbookControlSnapshotEntry[] = [];
         const newlyTakenOver: AgentWorldbookControlSnapshotEntry[] = [];
+        const reconciledUids = new Set<string>();
+        const localSkippedReasons: AgentWorldbookSkippedEntryReason[] = [];
         let localSkipped = 0;
+        const snapshotBefore = this.getSnapshotListForBook(rawBookName);
 
         for (const entry of entries) {
           if (isProtectedAgentEntry(entry) || isDatabaseGeneratedEntry(entry)) {
@@ -1213,26 +1652,57 @@ export class AgentWorldbookEngine {
           }
 
           const parsed = parseTakeoverMeta(entry.comment);
+          const snapshotEntry = snapshotBefore.find(item => String(item.uid) === String(entry.uid));
           if (parsed.unsupportedVersion) {
             localSkipped += 1;
+            localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'unsupportedMeta' });
+            if (snapshotEntry) existingTakenOver.push(snapshotEntry);
             continue;
           }
-          if (parsed.meta !== null) {
-            if (!hasUsableSkillMeta(entry.comment)) {
+
+          const legacyMeta = parsed.meta;
+          const effectiveMeta: ExtendedAgentTakeoverMeta | null = legacyMeta
+            ?? (snapshotEntry ? snapshotEntryToTakeoverMeta(snapshotEntry) : null);
+          const isAlreadyTakenOver = legacyMeta !== null
+            || (snapshotEntry !== undefined && (entry.enabled === false || entry.constant === true));
+
+          if (isAlreadyTakenOver && effectiveMeta !== null) {
+            if (!this.hasUsableSkillMetaForEntry(rawBookName, entry)) {
               // Skill metadata was deleted while taken over: reconcile by
               // restoring the entry to its pre-takeover baseline and dropping
               // it from the snapshot instead of keeping it disabled forever.
-              if (!doesTakeoverCommentHashMatch(parsed.meta.commentHash, entry.comment)) {
-                this.logger.warn('[worldbook] Skipping takeover reconcile for comment-edited entry:', entry.uid);
-                existingTakenOver.push(toSnapshotEntryRecord(entry.uid, parsed.meta));
+              // A missing/empty commentHash is a hard skip (#43) — never
+              // blindly overwrite a possibly user-edited entry.
+              const effectiveHash = snapshotEntry?.commentHash ?? effectiveMeta.commentHash;
+              if (!effectiveHash || effectiveHash.trim().length === 0) {
+                this.logger.warn(
+                  `[worldbook] Skipping takeover reconcile for entry ${String(entry.uid)}: missingCommentHash`,
+                );
+                existingTakenOver.push(snapshotEntry ?? toSnapshotEntryRecord(entry.uid, effectiveMeta));
                 localSkipped += 1;
+                localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'missingCommentHash' });
                 continue;
               }
-              toUpdate.push(applyTakeoverRestore(entry, parsed.meta));
+              if (!doesTakeoverCommentHashMatch(effectiveHash, entry.comment)) {
+                this.logger.warn('[worldbook] Skipping takeover reconcile for comment-edited entry:', entry.uid);
+                existingTakenOver.push(snapshotEntry ?? toSnapshotEntryRecord(entry.uid, effectiveMeta));
+                localSkipped += 1;
+                localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'commentChanged' });
+                continue;
+              }
+              toUpdate.push(buildRestoredEntry(entry, effectiveMeta));
+              reconciledUids.add(String(entry.uid));
               continue;
             }
-            existingTakenOver.push(toSnapshotEntryRecord(entry.uid, parsed.meta));
+            existingTakenOver.push(snapshotEntry ?? toSnapshotEntryRecord(entry.uid, effectiveMeta));
             localSkipped += 1;
+            // Clean any legacy embedded Skill/Takeover blocks from the title
+            // (migrating the legacy Skill meta to sidecar storage first).
+            const cleanedComment = cleanEntryComment(entry.comment);
+            if (cleanedComment !== entry.comment) {
+              await this.migrateLegacySkillMetaIfNeeded(rawBookName, entry);
+              toUpdate.push({ ...entry, comment: cleanedComment });
+            }
             continue;
           }
 
@@ -1247,11 +1717,21 @@ export class AgentWorldbookEngine {
             continue;
           }
 
-          if (parseSkillMeta(entry.comment) === null) {
+          const skillMeta = this.resolveEntrySkillMeta(rawBookName, entry);
+          if (skillMeta === null) {
             localSkipped += 1;
             continue;
           }
 
+          // Preserve a legacy-only Skill meta in sidecar storage before the
+          // embedded block is stripped from the visible entry title.
+          if (this.getStoredSkillMeta(rawBookName, entry.uid) === null && parseSkillMeta(entry.comment) !== null) {
+            await this.persistSkillMetaSidecar(rawBookName, entry.uid, skillMeta);
+          }
+
+          const commentHash = computeCommentHash(
+            stripTakeoverMetaStrict(stripSkillMeta(entry.comment)),
+          );
           const meta: ExtendedAgentTakeoverMeta = {
             version: 1,
             kind: 'agent_worldbook_takeover',
@@ -1260,12 +1740,12 @@ export class AgentWorldbookEngine {
             originalKeys: entry.keys.slice(),
             takenOverAt: this.clock.now(),
             originalType: inferOriginalEntryType(entry),
-            commentHash: computeCommentHash(stripSkillMeta(entry.comment)),
+            ...(commentHash ? { commentHash } : {}),
           };
 
           toUpdate.push({
             ...entry,
-            comment: embedTakeoverMeta(entry.comment, meta),
+            comment: cleanEntryComment(entry.comment),
             enabled: false,
           });
           newlyTakenOver.push(toSnapshotEntryRecord(entry.uid, meta));
@@ -1279,6 +1759,7 @@ export class AgentWorldbookEngine {
             error: undefined,
             resolvedName: rawBookName,
             snapshotEntries: existingTakenOver,
+            skippedReasons: localSkippedReasons,
           };
         }
 
@@ -1291,7 +1772,12 @@ export class AgentWorldbookEngine {
             error: `Failed to save takeover updates for ${rawBookName}`,
             resolvedName: rawBookName,
             snapshotEntries: existingTakenOver,
+            skippedReasons: localSkippedReasons,
           };
+        }
+
+        for (const uid of reconciledUids) {
+          await this.removeSkillMetaSidecar(rawBookName, uid);
         }
 
         return {
@@ -1301,6 +1787,7 @@ export class AgentWorldbookEngine {
           error: undefined,
           resolvedName: rawBookName,
           snapshotEntries: [...existingTakenOver, ...newlyTakenOver],
+          skippedReasons: localSkippedReasons,
         };
       });
 
@@ -1308,6 +1795,7 @@ export class AgentWorldbookEngine {
       skipped += outcome.skipped;
       failed += outcome.failed;
       if (outcome.error) errors.push(outcome.error);
+      if (outcome.skippedReasons) skippedReasons.push(...outcome.skippedReasons);
       if (outcome.resolvedName !== undefined && outcome.snapshotEntries !== undefined) {
         snapshotUpdates.push({
           requestedName: bookName,
@@ -1336,15 +1824,30 @@ export class AgentWorldbookEngine {
       await this.persistSnapshotBooks(nextBooks, signature);
     }
 
-    return { ok: failed === 0, updated, skipped, failed, errors };
+    return {
+      ok: failed === 0,
+      updated,
+      skipped,
+      failed,
+      errors,
+      ...(skippedReasons.length > 0 ? { skippedReasons } : {}),
+    };
   }
 
   /**
-   * Restores entries taken over with valid v1 `AgentTakeoverMeta`.
-   * Unsupported versions and malformed takeover blocks are skipped untouched.
-   * Removes restored entries from `agentWorldbookControlSnapshot`.
+   * Restores taken-over entries from `agentWorldbookControlSnapshot`
+   * (primary) or a legacy embedded `AgentTakeoverMeta` block (fallback for
+   * upgrading users). Unsupported versions and malformed takeover blocks are
+   * skipped untouched. Entries whose snapshot/legacy `commentHash` is
+   * missing/empty are SKIPped (`missingCommentHash`, #43) instead of being
+   * blindly overwritten, as are comment-edited entries. Restored entries
+   * have any legacy Skill/Takeover blocks stripped from their title (Skill
+   * meta is migrated to sidecar storage first) and are removed from the
+   * snapshot.
    */
-  async restoreWorldbooks(bookNames: readonly string[]): Promise<AgentTakeoverResult> {
+  async restoreWorldbooks(
+    bookNames: readonly string[],
+  ): Promise<AgentTakeoverResultWithSkippedReasons> {
     const targets = dedupeBookNames(bookNames);
     if (targets.length === 0) {
       return { ok: true, updated: 0, skipped: 0, failed: 0, errors: [] };
@@ -1354,6 +1857,7 @@ export class AgentWorldbookEngine {
     let skipped = 0;
     let failed = 0;
     const errors: string[] = [];
+    const skippedReasons: AgentWorldbookSkippedEntryReason[] = [];
     const restoredUpdates: Array<{
       readonly requestedName: string;
       readonly resolvedName: string;
@@ -1370,6 +1874,7 @@ export class AgentWorldbookEngine {
             error: `Worldbook unavailable: ${bookName}`,
             resolvedName: undefined as string | undefined,
             keptEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+            skippedReasons: [] as AgentWorldbookSkippedEntryReason[],
           };
         }
 
@@ -1382,21 +1887,23 @@ export class AgentWorldbookEngine {
             error: `Worldbook not found: ${bookName}`,
             resolvedName: undefined as string | undefined,
             keptEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+            skippedReasons: [] as AgentWorldbookSkippedEntryReason[],
           };
         }
 
         const entries = await this.host.getWorldbookEntries(rawBookName);
         const toUpdate: WorldbookEntryRecord[] = [];
         const keptEntries: AgentWorldbookControlSnapshotEntry[] = [];
+        const localSkippedReasons: AgentWorldbookSkippedEntryReason[] = [];
         let localSkipped = 0;
-        const snapshotBefore = this.readSnapshotBooks()[rawBookName] ?? [];
+        const snapshotBefore = this.getSnapshotListForBook(rawBookName);
 
         for (const entry of entries) {
           const parsed = parseTakeoverMeta(entry.comment);
+          const snapshotEntry = snapshotBefore.find(item => String(item.uid) === String(entry.uid));
           if (parsed.unsupportedVersion) {
             this.logger.warn('[worldbook] Skipping entry with unsupported takeover meta version:', entry.uid);
-            const prior = snapshotBefore.find(item => String(item.uid) === String(entry.uid));
-            keptEntries.push(prior ?? {
+            keptEntries.push(snapshotEntry ?? {
               uid: entry.uid,
               takeoverStatus: 'applied',
               previousEnabled: true,
@@ -1404,24 +1911,51 @@ export class AgentWorldbookEngine {
               previousType: 'selective',
             });
             localSkipped += 1;
+            localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'unsupportedMeta' });
             continue;
           }
-          if (!parsed.meta) {
+          const legacyMeta = parsed.meta;
+          if (!snapshotEntry && !legacyMeta) {
             localSkipped += 1;
+            continue;
+          }
+
+          const effectiveHash = snapshotEntry?.commentHash ?? legacyMeta?.commentHash;
+          if (!effectiveHash || effectiveHash.trim().length === 0) {
+            // #43: never blindly overwrite an entry whose takeover record
+            // carries no comment fingerprint.
+            this.logger.warn(
+              `[worldbook] Skipping restore for taken-over entry ${String(entry.uid)}: missingCommentHash`,
+            );
+            keptEntries.push(
+              snapshotEntry
+                ?? (legacyMeta ? toSnapshotEntryRecord(entry.uid, legacyMeta) : snapshotEntry!),
+            );
+            localSkipped += 1;
+            localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'missingCommentHash' });
             continue;
           }
 
           // Comment-edited entries (fingerprint mismatch) are never
-          // overwritten: keep the takeover meta + snapshot so a later,
+          // overwritten: keep the takeover record + snapshot so a later,
           // user-confirmed cleanup can still restore them.
-          if (!doesTakeoverCommentHashMatch(parsed.meta.commentHash, entry.comment)) {
+          if (!doesTakeoverCommentHashMatch(effectiveHash, entry.comment)) {
             this.logger.warn('[worldbook] Skipping restore for comment-edited taken-over entry:', entry.uid);
-            keptEntries.push(toSnapshotEntryRecord(entry.uid, parsed.meta));
+            keptEntries.push(
+              snapshotEntry
+                ?? (legacyMeta ? toSnapshotEntryRecord(entry.uid, legacyMeta) : snapshotEntry!),
+            );
             localSkipped += 1;
+            localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'commentChanged' });
             continue;
           }
 
-          toUpdate.push(applyTakeoverRestore(entry, parsed.meta));
+          // Snapshot is primary; a legacy block (when also present) carries
+          // the richer original type, so it enriches the restore fields.
+          const effectiveMeta: ExtendedAgentTakeoverMeta = legacyMeta
+            ?? snapshotEntryToTakeoverMeta(snapshotEntry!);
+          await this.migrateLegacySkillMetaIfNeeded(rawBookName, entry);
+          toUpdate.push(buildRestoredEntry(entry, effectiveMeta));
         }
 
         if (toUpdate.length === 0) {
@@ -1432,6 +1966,7 @@ export class AgentWorldbookEngine {
             error: undefined,
             resolvedName: rawBookName,
             keptEntries,
+            skippedReasons: localSkippedReasons,
           };
         }
 
@@ -1444,6 +1979,7 @@ export class AgentWorldbookEngine {
             error: `Failed to restore takeover entries for ${rawBookName}`,
             resolvedName: undefined as string | undefined,
             keptEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+            skippedReasons: localSkippedReasons,
           };
         }
 
@@ -1454,6 +1990,7 @@ export class AgentWorldbookEngine {
           error: undefined,
           resolvedName: rawBookName,
           keptEntries,
+          skippedReasons: localSkippedReasons,
         };
       });
 
@@ -1461,6 +1998,7 @@ export class AgentWorldbookEngine {
       skipped += outcome.skipped;
       failed += outcome.failed;
       if (outcome.error) errors.push(outcome.error);
+      if (outcome.skippedReasons) skippedReasons.push(...outcome.skippedReasons);
       if (outcome.resolvedName !== undefined && outcome.keptEntries !== undefined) {
         restoredUpdates.push({
           requestedName: bookName,
@@ -1488,11 +2026,94 @@ export class AgentWorldbookEngine {
       await this.persistSnapshotBooks(nextBooks, existing.selectionSignature);
     }
 
-    return { ok: failed === 0, updated, skipped, failed, errors };
+    return {
+      ok: failed === 0,
+      updated,
+      skipped,
+      failed,
+      errors,
+      ...(skippedReasons.length > 0 ? { skippedReasons } : {}),
+    };
   }
 
   /**
-   * Embeds or updates `AgentSkillMeta` on a single entry.
+   * Rolls a snapshot restore back to its pre-images (legacy
+   * `rollbackAgentWorldbookSnapshotRestore_ACU` parity): a rollback patch is
+   * only applied when the live entry still exactly matches the corresponding
+   * restored patch, so a concurrent user edit is never overwritten. When
+   * `restoredPatchesByBook` is supplied, a book without restored patches is
+   * a failure; when it is omitted, rollback patches are applied directly.
+   * Returns `true` only when every book confirmed fully rolled back.
+   */
+  async rollbackAgentWorldbookSnapshotRestore(
+    rollbackPatchesByBook: Readonly<Record<string, ReadonlyArray<AgentWorldbookRollbackPatch>>>,
+    restoredPatchesByBook?: Readonly<Record<string, ReadonlyArray<AgentWorldbookRollbackPatch>>>,
+  ): Promise<boolean> {
+    if (!this.host.isWorldbookAvailable()) return false;
+    let succeeded = true;
+    for (const [rawBookInput, patches] of Object.entries(rollbackPatchesByBook ?? {})) {
+      const bookName = String(rawBookInput ?? '').trim();
+      if (!bookName || !Array.isArray(patches) || patches.length === 0) continue;
+      await this.queue.enqueue(`book:${bookName}`, async (): Promise<void> => {
+        const resolvedBookName = (await this.host.resolveRawWorldbookName(bookName)) ?? bookName;
+        const findRestoredPatches = (): ReadonlyArray<AgentWorldbookRollbackPatch> | undefined => {
+          if (!restoredPatchesByBook) return undefined;
+          const exact = restoredPatchesByBook[rawBookInput] ?? restoredPatchesByBook[bookName] ?? restoredPatchesByBook[resolvedBookName];
+          if (exact) return exact;
+          for (const key of Object.keys(restoredPatchesByBook)) {
+            if (key.trim() === bookName || key.trim() === resolvedBookName.trim()) {
+              return restoredPatchesByBook[key];
+            }
+          }
+          return undefined;
+        };
+        const restoredPatches = findRestoredPatches();
+        if (restoredPatchesByBook !== undefined && (!restoredPatches || restoredPatches.length === 0)) {
+          this.logger.warn(`[worldbook] Rollback missing restored patches for book: ${bookName}`);
+          succeeded = false;
+          return;
+        }
+        const entries = await this.host.getWorldbookEntries(resolvedBookName);
+        const entriesByUid = new Map(entries.map(entry => [String(entry.uid), entry]));
+        const safePatches = patches.filter(patch => {
+          const current = entriesByUid.get(String(patch.uid));
+          if (!current) return false;
+          if (!restoredPatches) return true;
+          const restoredPatch = restoredPatches.find(item => String(item.uid) === String(patch.uid));
+          return restoredPatch !== undefined && rollbackPatchMatchesEntry(current, restoredPatch);
+        });
+        if (safePatches.length !== patches.length) {
+          this.logger.warn(`[worldbook] Rollback concurrent conflict in book: ${bookName}`);
+          succeeded = false;
+        }
+        if (safePatches.length === 0) return;
+        const updates = safePatches.map(patch => {
+          const current = entriesByUid.get(String(patch.uid))!;
+          return applyRollbackPatch(current, patch);
+        });
+        const saved = await this.host.setWorldbookEntries(resolvedBookName, updates);
+        if (!saved) {
+          succeeded = false;
+          return;
+        }
+        const afterEntries = await this.host.getWorldbookEntries(resolvedBookName);
+        const afterByUid = new Map(afterEntries.map(entry => [String(entry.uid), entry]));
+        const confirmed = safePatches.filter(patch => {
+          const after = afterByUid.get(String(patch.uid));
+          return after !== undefined && rollbackPatchMatchesEntry(after, patch);
+        });
+        if (confirmed.length !== safePatches.length) {
+          succeeded = false;
+        }
+      });
+    }
+    return succeeded;
+  }
+
+  /**
+   * Persists `AgentSkillMeta` for a single entry into sidecar storage
+   * (`agentWorldbookSkillMetas`), NEVER into `entry.comment`. Any legacy
+   * embedded Skill block is stripped so the visible entry title is clean.
    */
   async saveSkillMeta(bookName: string, uid: number | string, meta: AgentSkillMeta): Promise<boolean> {
     return this.queue.enqueue(`book:${bookName}`, async () => {
@@ -1504,9 +2125,13 @@ export class AgentWorldbookEngine {
       const target = entries.find(entry => String(entry.uid) === String(uid));
       if (!target) return false;
 
+      const stored = await this.persistSkillMetaSidecar(rawBookName, target.uid, meta);
+      if (!stored) return false;
+      const cleanedComment = stripSkillMeta(target.comment);
+      if (cleanedComment === target.comment) return true;
       const updated: WorldbookEntryRecord = {
         ...target,
-        comment: embedSkillMeta(target.comment, meta),
+        comment: cleanedComment,
       };
       return this.host.setWorldbookEntries(rawBookName, [updated]);
     });
@@ -1528,26 +2153,37 @@ export class AgentWorldbookEngine {
       const target = entries.find(entry => String(entry.uid) === String(uid));
       if (!target) return false;
 
-      const takeoverMeta = parseTakeoverMeta(target.comment).meta;
+      const parsedTakeover = parseTakeoverMeta(target.comment);
+      const snapshotEntry = this.getSnapshotListForBook(rawBookName)
+        .find(item => String(item.uid) === String(target.uid));
+      const effectiveMeta: ExtendedAgentTakeoverMeta | null = parsedTakeover.meta
+        ?? (!parsedTakeover.unsupportedVersion && snapshotEntry
+          ? snapshotEntryToTakeoverMeta(snapshotEntry)
+          : null);
+      const isTakenOver = parsedTakeover.meta !== null
+        || (snapshotEntry !== undefined && (target.enabled === false || target.constant === true));
       const stripped = stripSkillMeta(target.comment);
-      const needsTakeoverRestore = takeoverMeta !== null;
-      if (!needsTakeoverRestore && stripped === target.comment) return true;
+      const hasSkillMeta = this.getStoredSkillMeta(rawBookName, target.uid) !== null
+        || parseSkillMeta(target.comment) !== null;
 
-      let updated: WorldbookEntryRecord;
-      if (takeoverMeta) {
-        const restored = applyTakeoverRestore(target, takeoverMeta);
-        updated = { ...restored, comment: stripSkillMeta(restored.comment) };
-      } else {
-        updated = {
+      if (isTakenOver && effectiveMeta !== null) {
+        const updated = buildRestoredEntry(target, effectiveMeta);
+        const saved = await this.host.setWorldbookEntries(rawBookName, [updated]);
+        if (!saved) return false;
+        await this.removeSkillMetaSidecar(rawBookName, target.uid);
+        await this.removeSnapshotUids(rawBookName, new Set([String(target.uid)]));
+        return true;
+      }
+
+      if (!hasSkillMeta && stripped === target.comment) return true;
+      if (stripped !== target.comment) {
+        const saved = await this.host.setWorldbookEntries(rawBookName, [{
           ...target,
           comment: stripped,
-        };
+        }]);
+        if (!saved) return false;
       }
-      const saved = await this.host.setWorldbookEntries(rawBookName, [updated]);
-      if (saved && needsTakeoverRestore) {
-        await this.removeSnapshotUids(rawBookName, new Set([String(target.uid)]));
-      }
-      return saved;
+      return this.removeSkillMetaSidecar(rawBookName, target.uid);
     });
   }
 
@@ -1569,27 +2205,45 @@ export class AgentWorldbookEngine {
         const entries = await this.host.getWorldbookEntries(rawBookName);
         const updates: WorldbookEntryRecord[] = [];
         const restoredUids = new Set<string>();
+        const clearedUids = new Set<string>();
+        const snapshotBefore = this.getSnapshotListForBook(rawBookName);
         for (const entry of entries) {
-          const takeoverMeta = parseTakeoverMeta(entry.comment).meta;
+          const parsedTakeover = parseTakeoverMeta(entry.comment);
+          const snapshotEntry = snapshotBefore.find(item => String(item.uid) === String(entry.uid));
+          const effectiveMeta: ExtendedAgentTakeoverMeta | null = parsedTakeover.meta
+            ?? (!parsedTakeover.unsupportedVersion && snapshotEntry
+              ? snapshotEntryToTakeoverMeta(snapshotEntry)
+              : null);
+          const isTakenOver = parsedTakeover.meta !== null
+            || (snapshotEntry !== undefined && (entry.enabled === false || entry.constant === true));
           const stripped = stripSkillMeta(entry.comment);
-          if (takeoverMeta) {
-            const restored = applyTakeoverRestore(entry, takeoverMeta);
-            updates.push({ ...restored, comment: stripSkillMeta(restored.comment) });
+          const hasSkillMeta = this.getStoredSkillMeta(rawBookName, entry.uid) !== null
+            || parseSkillMeta(entry.comment) !== null;
+          if (isTakenOver && effectiveMeta !== null) {
+            updates.push(buildRestoredEntry(entry, effectiveMeta));
             restoredUids.add(String(entry.uid));
-          } else if (stripped !== entry.comment) {
-            updates.push({
-              ...entry,
-              comment: stripped,
-            });
+            clearedUids.add(String(entry.uid));
+          } else if (hasSkillMeta) {
+            clearedUids.add(String(entry.uid));
+            if (stripped !== entry.comment) {
+              updates.push({
+                ...entry,
+                comment: stripped,
+              });
+            }
           }
         }
-        if (updates.length === 0) return 0;
-        const ok = await this.host.setWorldbookEntries(rawBookName, updates);
-        if (!ok) return 0;
+        if (updates.length > 0) {
+          const ok = await this.host.setWorldbookEntries(rawBookName, updates);
+          if (!ok) return 0;
+        }
+        if (clearedUids.size > 0) {
+          await this.removeSkillMetasForBook(rawBookName);
+        }
         if (restoredUids.size > 0) {
           await this.removeSnapshotUids(rawBookName, restoredUids);
         }
-        return updates.length;
+        return clearedUids.size;
       });
       totalCleared += cleared;
     }
@@ -1598,8 +2252,9 @@ export class AgentWorldbookEngine {
   }
 
   /**
-   * Uses `aiGateway` to generate structured Skill metadata and embeds it into
-   * each target entry's comment.
+   * Uses `aiGateway` to generate structured Skill metadata and persists it
+   * into sidecar storage (`agentWorldbookSkillMetas`), never into the
+   * entry's visible comment/title.
    *
    * Safety semantics (legacy): DB-generated and protected Agent entries,
    * empty-content entries are never candidates; whole-book runs also skip
@@ -1703,7 +2358,7 @@ export class AgentWorldbookEngine {
     const pending = explicitSelection || mayOverwriteExisting
       ? pendingAll
       : pendingAll.filter(entry => {
-          if (hasUsableSkillMeta(entry.comment)) {
+          if (this.hasUsableSkillMetaForEntry(rawBookName, entry)) {
             skippedExisting += 1;
             return false;
           }
@@ -1754,7 +2409,7 @@ export class AgentWorldbookEngine {
         try {
           const displayLabel = buildWorldbookEntryDisplayLabel(entry);
           const contentPreview = entry.content.slice(0, previewLimit);
-          const existingMeta = parseSkillMeta(entry.comment);
+          const existingMeta = this.resolveEntrySkillMeta(rawBookName, entry);
           const userPayload = `Entry UID: ${entry.uid}\nTitle: ${displayLabel}\nKeys: ${entry.keys.join(', ')}\nContent:\n${contentPreview}`;
           const placeholders: Record<string, unknown> = {
             'agent.skillify.bookName': rawBookName,
@@ -1999,7 +2654,7 @@ export class AgentWorldbookEngine {
       const entries = await this.host.getWorldbookEntries(bookName);
       for (const entry of entries) {
         if (isProtectedAgentEntry(entry) || isDatabaseGeneratedEntry(entry)) continue;
-        const meta = parseSkillMeta(entry.comment);
+        const meta = this.resolveEntrySkillMeta(bookName, entry);
         if (!meta) continue;
         skillCandidates.push({
           bookName,

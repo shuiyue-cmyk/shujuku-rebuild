@@ -145,6 +145,150 @@ function clonePlacement(placement: PlacementConfig): PlacementConfig {
   };
 }
 
+/** Per-table fixed worldbook placement defaults (legacy `d681465c` parity). */
+export interface FixedPlacementDefaults {
+  readonly entry: PlacementConfig;
+  readonly index: PlacementConfig;
+}
+
+const SUMMARY_FIXED_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 9999,
+  order: 99987,
+};
+const SUMMARY_FIXED_INDEX_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 9999,
+  order: 99988,
+};
+const OUTLINE_FIXED_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 9998,
+  order: 99985,
+};
+const OUTLINE_FIXED_INDEX_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 9998,
+  order: 99986,
+};
+const IMPORTANT_PERSONS_FIXED_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 10000,
+  order: 99983,
+};
+const IMPORTANT_PERSONS_FIXED_INDEX_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 10000,
+  order: 99984,
+};
+const GLOBAL_FIXED_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99981,
+};
+const GLOBAL_FIXED_INDEX_PLACEMENT: PlacementConfig = {
+  position: 'before_character_definition',
+  depth: 2,
+  order: 99982,
+};
+const GENERIC_FIXED_ENTRY_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 2,
+  order: 99990,
+};
+const GENERIC_FIXED_INDEX_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 2,
+  order: 99991,
+};
+
+function isSpecialFixedPlacementTableName(normalizedName: string): boolean {
+  return (
+    normalizedName === '总结表'
+    || normalizedName === '纪要表'
+    || normalizedName === '总体大纲'
+    || normalizedName === '大纲表'
+    || normalizedName === '重要人物表'
+    || normalizedName === '全局数据表'
+    || normalizedName === '全局表'
+  );
+}
+
+/**
+ * Legacy `d681465c` `getFixedPlacementDefaultsForTable_ACU` mapping, extended
+ * with `纪要表` (its shipped fixed defaults are the summary pair 99987/99988)
+ * and `大纲表` (treated as an outline sheet by the injection engine).
+ * Generic tables fall back to the legacy 99990/99991 fixed pair.
+ */
+export function getFixedPlacementDefaultsForTable(tableName: string): FixedPlacementDefaults {
+  const name = tableName.trim();
+  if (name === '总结表' || name === '纪要表') {
+    return {
+      entry: clonePlacement(SUMMARY_FIXED_ENTRY_PLACEMENT),
+      index: clonePlacement(SUMMARY_FIXED_INDEX_PLACEMENT),
+    };
+  }
+  if (name === '总体大纲' || name === '大纲表') {
+    return {
+      entry: clonePlacement(OUTLINE_FIXED_ENTRY_PLACEMENT),
+      index: clonePlacement(OUTLINE_FIXED_INDEX_PLACEMENT),
+    };
+  }
+  if (name === '重要人物表') {
+    return {
+      entry: clonePlacement(IMPORTANT_PERSONS_FIXED_ENTRY_PLACEMENT),
+      index: clonePlacement(IMPORTANT_PERSONS_FIXED_INDEX_PLACEMENT),
+    };
+  }
+  if (name === '全局数据表' || name === '全局表') {
+    return {
+      entry: clonePlacement(GLOBAL_FIXED_ENTRY_PLACEMENT),
+      index: clonePlacement(GLOBAL_FIXED_INDEX_PLACEMENT),
+    };
+  }
+  return {
+    entry: clonePlacement(GENERIC_FIXED_ENTRY_PLACEMENT),
+    index: clonePlacement(GENERIC_FIXED_INDEX_PLACEMENT),
+  };
+}
+
+/** Legacy `d681465c` global injection defaults (99981 readable / 99980 wrapper). */
+export function getDefaultGlobalInjectionConfig(): GlobalInjectionConfig {
+  return {
+    readableEntryPlacement: clonePlacement(GLOBAL_FIXED_ENTRY_PLACEMENT),
+    wrapperPlacement: {
+      position: 'before_character_definition',
+      depth: 2,
+      order: 99980,
+    },
+  };
+}
+
+/**
+ * Resolves a possibly partial placement against `fallback`, field by field.
+ * Present fields are honored verbatim; only missing/invalid fields are
+ * filled from the fallback.
+ */
+function resolvePlacementConfig(raw: unknown, fallback: PlacementConfig): PlacementConfig {
+  if (!isPlainObject(raw)) return clonePlacement(fallback);
+  const positionRaw = raw['position'];
+  const depthRaw = raw['depth'];
+  const orderRaw = raw['order'];
+  const depthValue = typeof depthRaw === 'number'
+    ? depthRaw
+    : (typeof depthRaw === 'string' && depthRaw.trim() !== '' ? Number(depthRaw) : Number.NaN);
+  const orderValue = typeof orderRaw === 'number'
+    ? orderRaw
+    : (typeof orderRaw === 'string' && orderRaw.trim() !== '' ? Number(orderRaw) : Number.NaN);
+  return {
+    position: typeof positionRaw === 'string' && positionRaw.trim() !== ''
+      ? positionRaw
+      : fallback.position,
+    depth: Number.isFinite(depthValue) ? depthValue : fallback.depth,
+    order: Number.isFinite(orderValue) ? orderValue : fallback.order,
+  };
+}
+
 function cloneRow(row: readonly TableCellValue[]): TableRow {
   return row.map(cell => (cell === undefined ? null : cell));
 }
@@ -153,7 +297,23 @@ function cloneMate(mate: TableMate): TableMate {
   return deepCloneValue(mate);
 }
 
-function buildDefaultExportConfig(sheetName: string): SheetExportConfig {
+/**
+ * Codec-internal export defaults used for compact encode/decode symmetry.
+ *
+ * Special legacy tables (`全局数据表`/`全局表`, `总结表`/`纪要表`, `总体大纲`/
+ * `大纲表`, `重要人物表`) use their exact `d681465c` fixed placement pair and
+ * the `${tableName}-索引` extra-index name, so template sheets compact away
+ * those fields and legacy frames missing them decode to the legacy values.
+ * Generic tables deliberately keep the core factory defaults (flat
+ * `at_depth_as_system`/2/10000 placements, empty extra-index name) so sheets
+ * minted by `createEmptySheet` round-trip losslessly; the injection engine
+ * still resolves missing generic fixed placements against the legacy
+ * 99990/99991 pair at render time.
+ */
+export function buildDefaultExportConfig(sheetName: string): SheetExportConfig {
+  const normalizedName = sheetName.trim();
+  const isSpecial = isSpecialFixedPlacementTableName(normalizedName);
+  const fixedDefaults = getFixedPlacementDefaultsForTable(normalizedName);
   return {
     enabled: false,
     splitByRow: false,
@@ -163,14 +323,18 @@ function buildDefaultExportConfig(sheetName: string): SheetExportConfig {
     preventRecursion: true,
     injectionTemplate: '',
     extraIndexEnabled: false,
-    extraIndexEntryName: '',
+    extraIndexEntryName: isSpecial ? `${normalizedName || '表格'}-索引` : '',
     extraIndexColumns: [],
     extraIndexColumnModes: {},
     extraIndexInjectionTemplate: '',
     entryPlacement: clonePlacement(DEFAULT_PLACEMENT),
     extraIndexPlacement: clonePlacement(DEFAULT_PLACEMENT),
-    fixedEntryPlacement: clonePlacement(DEFAULT_PLACEMENT),
-    fixedIndexPlacement: clonePlacement(DEFAULT_PLACEMENT),
+    fixedEntryPlacement: isSpecial
+      ? fixedDefaults.entry
+      : clonePlacement(DEFAULT_PLACEMENT),
+    fixedIndexPlacement: isSpecial
+      ? fixedDefaults.index
+      : clonePlacement(DEFAULT_PLACEMENT),
   };
 }
 
@@ -300,9 +464,28 @@ function decodeSheetCompact(compact: UdbV3CompactSheet): TableSheet {
   };
 
   const defaultExport = buildDefaultExportConfig(compact.name);
+  const rawExport = compact.exportConfig ? deepCloneValue(compact.exportConfig) : {};
   const exportConfig: SheetExportConfig = {
     ...defaultExport,
-    ...(compact.exportConfig ? deepCloneValue(compact.exportConfig) : {}),
+    ...rawExport,
+    // Fill only missing placement fields from the per-table defaults;
+    // explicit compact placements are honored verbatim (field by field).
+    entryPlacement: resolvePlacementConfig(
+      (rawExport as Partial<SheetExportConfig>)['entryPlacement'],
+      defaultExport.entryPlacement,
+    ),
+    extraIndexPlacement: resolvePlacementConfig(
+      (rawExport as Partial<SheetExportConfig>)['extraIndexPlacement'],
+      defaultExport.extraIndexPlacement,
+    ),
+    fixedEntryPlacement: resolvePlacementConfig(
+      (rawExport as Partial<SheetExportConfig>)['fixedEntryPlacement'],
+      defaultExport.fixedEntryPlacement,
+    ),
+    fixedIndexPlacement: resolvePlacementConfig(
+      (rawExport as Partial<SheetExportConfig>)['fixedIndexPlacement'],
+      defaultExport.fixedIndexPlacement,
+    ),
   };
 
   const headers = cloneRow(compact.headers);

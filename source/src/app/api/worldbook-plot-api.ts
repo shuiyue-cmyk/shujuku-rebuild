@@ -25,6 +25,8 @@ import {
 } from '../../domain/plot/plot-domain';
 import { normalizePlotPreset } from '../../domain/plot/plot-presets';
 import { isDatabaseGeneratedEntry, parseSkillMeta } from '../../domain/worldbook/comment-meta';
+import { AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY } from '../../domain/worldbook/agent-skill-engine';
+import type { WorldbookEntryRecord } from '../../core/contracts';
 import {
   applyTemplateCatalogToTable,
   createMinimalCatalogFromRaw,
@@ -64,6 +66,11 @@ interface WorldbookControlExtensions {
     mode: ExtendedAgentMode,
     options?: { bookNames?: readonly string[]; runTakeover?: boolean; restoreOnDisable?: boolean },
   ): Promise<AgentTakeoverCallResult>;
+  getStoredSkillMeta?(bookName: string, uid: number | string): AgentSkillMeta | null;
+  resolveEntrySkillMeta?(
+    bookName: string,
+    entry: Pick<WorldbookEntryRecord, 'comment' | 'uid'>,
+  ): AgentSkillMeta | null;
 }
 
 interface PlotDomainExtensions {
@@ -104,6 +111,41 @@ function toSkillMetaUpdatedBy(value: unknown): AgentSkillMeta['updatedBy'] | nul
   if (value === 'manual' || value === 'ai' || value === 'import') return value;
   if (value === 'agent-skillify') return 'ai';
   return null;
+}
+
+function parseSidecarSkillMeta(value: unknown): AgentSkillMeta | null {
+  if (!isPlainRecord(value) || value['version'] !== 1) return null;
+  const updatedByRaw = value['updatedBy'];
+  const updatedBy: AgentSkillMeta['updatedBy'] | null =
+    updatedByRaw === 'manual' || updatedByRaw === 'ai' || updatedByRaw === 'import'
+      ? updatedByRaw
+      : updatedByRaw === 'agent-skillify'
+        ? 'ai'
+        : null;
+  if (!updatedBy) return null;
+  const updatedAt = value['updatedAt'];
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return null;
+  const summary = typeof value['summary'] === 'string'
+    ? value['summary']
+    : typeof value['description'] === 'string'
+      ? value['description']
+      : null;
+  if (summary === null) return null;
+  const skillNameRaw = typeof value['skillName'] === 'string' ? value['skillName'] : '';
+  let triggers: string[] = [];
+  if (Array.isArray(value['triggers'])) {
+    triggers = value['triggers'].map(t => String(t ?? '').trim()).filter(Boolean);
+  } else if (typeof value['triggerWhen'] === 'string') {
+    triggers = value['triggerWhen'].split(/[,，;；\n]/).map(t => t.trim()).filter(Boolean);
+  }
+  return {
+    version: 1,
+    skillName: skillNameRaw.trim() || summary.trim().slice(0, 48),
+    summary: summary.trim(),
+    triggers,
+    updatedAt,
+    updatedBy,
+  };
 }
 
 function delayMs(ms: number): Promise<void> {
@@ -167,6 +209,117 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       }
     }
     return result;
+  };
+
+  /**
+   * Sidecar Skill meta (`agentWorldbookSkillMetas`) from settings, matching
+   * the raw and trimmed book name and `String(uid)`. The domain service's
+   * `getStoredSkillMeta` wins when available (it also covers the engine's
+   * in-memory fallback); settings are read directly as a fallback.
+   */
+  const readSidecarSkillMeta = async (
+    bookName: string,
+    uid: number | string,
+  ): Promise<AgentSkillMeta | null> => {
+    try {
+      if (typeof worldbookExt.getStoredSkillMeta === 'function') {
+        const fromDomain = worldbookExt.getStoredSkillMeta(bookName, uid);
+        if (fromDomain) return fromDomain;
+      }
+    } catch {
+      // Fall through to the direct settings read.
+    }
+    const section = services.settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY];
+    if (!isPlainRecord(section)) return null;
+    const uidKey = String(uid);
+    const trimmedBook = bookName.trim();
+    const directBucket = section[bookName];
+    if (isPlainRecord(directBucket)) {
+      const hit = parseSidecarSkillMeta(directBucket[uidKey]);
+      if (hit) return hit;
+    }
+    for (const key of Object.keys(section)) {
+      if (key.trim() !== trimmedBook) continue;
+      const bucket = section[key];
+      if (!isPlainRecord(bucket)) continue;
+      const hit = parseSidecarSkillMeta(bucket[uidKey]);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  /**
+   * Entry Skill meta resolution: domain `resolveEntrySkillMeta` (sidecar +
+   * legacy fallback) when available, otherwise sidecar storage checks
+   * (requested and host-resolved book names) before the legacy
+   * `parseSkillMeta(entry.comment)` fallback.
+   */
+  const resolveSkillMetaForEntry = async (
+    bookName: string,
+    entry: Pick<WorldbookEntryRecord, 'comment' | 'uid'>,
+  ): Promise<AgentSkillMeta | null> => {
+    try {
+      if (typeof worldbookExt.resolveEntrySkillMeta === 'function') {
+        const resolved = worldbookExt.resolveEntrySkillMeta(bookName, entry);
+        if (resolved) return resolved;
+      }
+    } catch {
+      // Fall through to sidecar + legacy resolution below.
+    }
+    const sidecar = await readSidecarSkillMeta(bookName, entry.uid);
+    if (sidecar) return sidecar;
+    try {
+      const rawBookName = await services.host.resolveRawWorldbookName(bookName);
+      if (rawBookName && rawBookName !== bookName) {
+        const rawSidecar = await readSidecarSkillMeta(rawBookName, entry.uid);
+        if (rawSidecar) return rawSidecar;
+      }
+    } catch {
+      // Host resolution is best-effort here; legacy fallback still applies.
+    }
+    return parseSkillMeta(entry.comment);
+  };
+
+  /** Removes any remaining (orphan) sidecar buckets for the given books. */
+  const removeSidecarBucketsForBooks = async (bookNames: readonly string[]): Promise<void> => {
+    const trimmedTargets = new Set(bookNames.map(name => name.trim()).filter(Boolean));
+    if (trimmedTargets.size === 0) return;
+    const isolationCode = services.settings.getActiveIsolationCode();
+    await services.settings.withWrite(draft => {
+      const profile = draft.profiles[isolationCode];
+      if (!profile) return;
+      const section = profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY];
+      if (!isPlainRecord(section)) return;
+      const next: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(section)) {
+        if (!trimmedTargets.has(key.trim())) next[key] = value;
+      }
+      profile.sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY] = next;
+    });
+  };
+
+  /** Sidecar metas stored for a book, keyed by string uid (orphan-safe). */
+  const readSidecarMetasForBook = (
+    bookName: string,
+  ): Array<{ uid: string; meta: AgentSkillMeta }> => {
+    const section = services.settings.getActiveProfile().sections[AGENT_WORLDBOOK_SKILL_METAS_SECTION_KEY];
+    if (!isPlainRecord(section)) return [];
+    const trimmedBook = bookName.trim();
+    const out: Array<{ uid: string; meta: AgentSkillMeta }> = [];
+    const seenUids = new Set<string>();
+    for (const key of Object.keys(section)) {
+      if (key.trim() !== trimmedBook) continue;
+      const bucket = section[key];
+      if (!isPlainRecord(bucket)) continue;
+      for (const [uid, metaRaw] of Object.entries(bucket)) {
+        if (seenUids.has(uid)) continue;
+        const meta = parseSidecarSkillMeta(metaRaw);
+        if (!meta) continue;
+        seenUids.add(uid);
+        out.push({ uid, meta });
+      }
+    }
+    return out;
   };
 
   const findPlotPresetByNameOrId = (input: string): PlotPresetConfig | null => {
@@ -682,12 +835,14 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         for (const bookName of targets) {
           const entries = await services.host.getWorldbookEntries(bookName);
           for (const entry of entries) {
-            if (!parseSkillMeta(entry.comment)) continue;
+            if (!(await resolveSkillMetaForEntry(bookName, entry))) continue;
             const ok = await services.worldbook.deleteSkillMeta(bookName, entry.uid);
             if (ok) cleared += 1;
             else failed += 1;
           }
         }
+        // Clean orphan sidecar buckets (metas whose host entries are gone).
+        await removeSidecarBucketsForBooks(targets);
         const sync = cleared > 0
           ? await syncTakeoverAfterSkillChange()
           : { ok: true };
@@ -947,7 +1102,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       try {
         const entries = await services.host.getWorldbookEntries(normalizedBook);
         const target = entries.find(entry => String(entry.uid) === String(uid));
-        return target ? parseSkillMeta(target.comment) : null;
+        return target ? await resolveSkillMetaForEntry(normalizedBook, target) : null;
       } catch (error) {
         logPublicApiError('getWorldbookEntrySkillMeta', error);
         return null;
@@ -961,11 +1116,22 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         const items: Array<{ bookName: string; uid: string | number; meta: AgentSkillMeta }> = [];
         for (const bookName of targets) {
           const entries = await services.host.getWorldbookEntries(bookName);
+          const seenUids = new Set<string>();
           for (const entry of entries) {
-            const meta = parseSkillMeta(entry.comment);
+            const meta = await resolveSkillMetaForEntry(bookName, entry);
             if (meta) {
               items.push({ bookName, uid: entry.uid, meta });
+              seenUids.add(String(entry.uid));
             }
+          }
+          // Merge sidecar-only metas (e.g. host entry removed externally).
+          for (const sidecar of readSidecarMetasForBook(bookName)) {
+            if (seenUids.has(sidecar.uid)) continue;
+            const numericUid = Number(sidecar.uid);
+            const uid: string | number = Number.isFinite(numericUid) && String(numericUid) === sidecar.uid
+              ? numericUid
+              : sidecar.uid;
+            items.push({ bookName, uid, meta: sidecar.meta });
           }
         }
         return items;
