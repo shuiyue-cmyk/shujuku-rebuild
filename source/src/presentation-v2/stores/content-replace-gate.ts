@@ -1,5 +1,6 @@
 import {
   getUiBridge,
+  getUiLogger,
   readSectionFromSettings,
   writeSectionToSettings,
 } from '../../ui-bridge';
@@ -19,14 +20,28 @@ function readSectionObject(): Record<string, unknown> {
   return {};
 }
 
-function writeSectionPatch(patch: Record<string, unknown>): void {
+function writeSectionPatch(patch: Record<string, unknown>): Promise<boolean> {
+  const previous: Record<string, unknown> = {};
+  for (const key of Object.keys(patch)) previous[key] = memoryFallback[key];
   Object.assign(memoryFallback, patch);
-  if (!getUiBridge()) return;
-  void writeSectionToSettings<Record<string, unknown>>(
+  if (!getUiBridge()) return Promise.resolve(true);
+  return writeSectionToSettings<Record<string, unknown>>(
     SECTION_KEY,
     current => ({ ...(current && typeof current === 'object' && !Array.isArray(current) ? current : {}), ...patch }),
     {},
-  );
+  ).then(ok => {
+    if (!ok) {
+      // Never swallow a failed write: roll the in-memory fallback back to the
+      // pre-patch values and leave a diagnosable trace. The bridge already
+      // drops its optimistic overlay, so persisted reads stay truthful.
+      for (const key of Object.keys(patch)) {
+        if (previous[key] === undefined) delete memoryFallback[key];
+        else memoryFallback[key] = previous[key];
+      }
+      getUiLogger().warn('[ACU-V2] 保存正文替换启用偏好失败，已回滚内存值。');
+    }
+    return ok;
+  });
 }
 
 /**
@@ -43,9 +58,15 @@ export function isContentReplaceEnabledBySettings(): boolean {
   return cfg['enabled'] === true;
 }
 
+/**
+ * Synchronously records the intended preference (router-store consumes the
+ * return value synchronously). Persistence is async underneath; failures
+ * roll back the fallback and log — callers that can await should prefer
+ * {@link setContentReplaceEnabledBySettingsAsync}.
+ */
 export function setContentReplaceEnabledBySettings(enabled: boolean): boolean {
   const next = enabled === true;
-  writeSectionPatch({
+  void writeSectionPatch({
     enabledSwitchTouched: true,
     enabledPreference: next,
     enabled: next,
@@ -53,11 +74,21 @@ export function setContentReplaceEnabledBySettings(enabled: boolean): boolean {
   return next;
 }
 
+export async function setContentReplaceEnabledBySettingsAsync(enabled: boolean): Promise<boolean> {
+  const next = enabled === true;
+  const ok = await writeSectionPatch({
+    enabledSwitchTouched: true,
+    enabledPreference: next,
+    enabled: next,
+  });
+  return ok ? next : readUserEnabledPreference(readSectionObject());
+}
+
 export function syncContentReplaceAvailability(): boolean {
   const cfg = readSectionObject();
   const enabled = readUserEnabledPreference(cfg);
   if (cfg['enabled'] !== enabled) {
-    writeSectionPatch({ enabled });
+    void writeSectionPatch({ enabled });
   }
   return enabled;
 }

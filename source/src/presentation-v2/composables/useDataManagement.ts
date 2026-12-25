@@ -11,8 +11,17 @@ import {
 } from '../../domain/settings/template-preset-manager';
 import { repairCatalogIntegrity } from '../../domain/table/summary-timeline';
 import type { DeleteFloorRangeResult, PurgeChatDataResult } from '../../domain/table/table-domain';
+import { getLockScopeKey } from '../../domain/table/table-lock-manager';
+import type { UdbV3ChatSheetGuide } from '../../infra/persistence/types';
 import { maskSensitiveLogText } from '../../ui-bridge/log-buffer';
 import { getUiBridge, getUiLogger } from '../../ui-bridge/runtime-context';
+import {
+  buildTableCheckpoint,
+  parseTableCheckpointFile,
+  restoreTableCheckpointFile,
+  type TableCheckpointFile,
+} from '../../ui-bridge/v3-extra-facades';
+import { findBlockingTemplateRecoveryWarning_ACU } from './useTemplateRecoveryGuard';
 import { useToastStore } from '../stores/toast-store';
 import { useRouterStore } from '../stores/router-store';
 import {
@@ -100,13 +109,47 @@ export interface TableCheckpointSourceMeta_ACU {
   [key: string]: unknown;
 }
 
+export interface TableCheckpointTemplateSnapshot_ACU {
+  presetName: string;
+  chatOverridePresetName: string | null;
+  templateJson: string;
+  /** Catalog-shaped template (legacy `templateSnapshot.data` / our v3 exports). */
+  data?: TableCatalog;
+}
+
+export interface TableCheckpointGuideSnapshot_ACU {
+  guide: UdbV3ChatSheetGuide | null;
+  /** Legacy catalog-shaped guide (`guideSnapshot.data`) when present. */
+  data?: TableCatalog;
+}
+
+export interface TableCheckpointLocks_ACU {
+  tableUpdateLocks: Record<string, unknown>;
+  specialIndexLocks: Record<string, boolean>;
+}
+
+/**
+ * Complete checkpoint file: table catalog PLUS template snapshot, sheet
+ * guide, per-scope locks and metadata. (The old export contained only the
+ * catalog, so restores silently lost the chat template scope and guide.)
+ */
 export interface TableCheckpointFileV1_ACU {
   format: 'udb_v3_checkpoint' | 'tavern_db_checkpoint';
   version: number;
   exportedAt: string;
   isolationKey: string;
+  chatId?: string;
   source: TableCheckpointSourceMeta_ACU;
   catalog: TableCatalog;
+  templateSnapshot?: TableCheckpointTemplateSnapshot_ACU;
+  guideSnapshot?: TableCheckpointGuideSnapshot_ACU;
+  locks?: TableCheckpointLocks_ACU;
+  metadata?: {
+    chatId: string;
+    isolationKey: string;
+    sheetKeys: string[];
+    [key: string]: unknown;
+  };
 }
 
 export interface TableCheckpointRestoreOptions_ACU {
@@ -196,6 +239,134 @@ function resolveMessageIndexForAiFloor(aiFloor: number): number | undefined {
   return lastAiIdx >= 0 ? lastAiIdx : undefined;
 }
 
+function cloneJsonValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseTemplateCatalogJsonLocal(rawJson: string): TableCatalog | null {
+  if (!rawJson || !rawJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!isRecordValue(parsed)) return null;
+    if (!Object.keys(parsed).some(key => key.startsWith('sheet_'))) return null;
+    if (!parsed['mate'] || typeof parsed['mate'] !== 'object') {
+      return {
+        mate: {
+          type: 'chatSheets',
+          version: 1,
+          updateConfigUiSentinel: -1,
+          globalInjectionConfig: {
+            readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+            wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          },
+        },
+        ...parsed,
+      } as TableCatalog;
+    }
+    return parsed as TableCatalog;
+  } catch {
+    return null;
+  }
+}
+
+function catalogFromUnknownRecord(value: unknown): TableCatalog | undefined {
+  if (!isRecordValue(value)) return undefined;
+  if (!Object.keys(value).some(key => key.startsWith('sheet_'))) return undefined;
+  return value as unknown as TableCatalog;
+}
+
+/** Converts a catalog-shaped guide/template into a v3 meta sheet guide. */
+function buildMetaGuideFromCatalog(
+  catalog: TableCatalog,
+  options: { stripDataRows?: boolean } = {},
+): UdbV3ChatSheetGuide {
+  const sheets = getSortedSheets(catalog).map(({ sheetKey, sheet }) => {
+    const content: unknown[] = Array.isArray(sheet.content) ? sheet.content : [];
+    const headers = (Array.isArray(content[0]) ? (content[0] as unknown[]) : ['row_id']).slice();
+    const seedRows = options.stripDataRows
+      ? undefined
+      : (content.slice(1) as Array<Array<string | number | null>>).map(row => (Array.isArray(row) ? [...row] : []));
+    return {
+      sheetKey,
+      uid: String((sheet as { uid?: unknown }).uid || sheetKey),
+      name: String(sheet.name || sheetKey),
+      orderNo: sheet.orderNo,
+      headers: headers as Array<string | number | null>,
+      ...(seedRows && seedRows.length > 0 ? { seedRows } : {}),
+      ddl: sheet.sourceData?.ddl,
+      sourceData: sheet.sourceData ? cloneJsonValue(sheet.sourceData) : undefined,
+      updateConfig: sheet.updateConfig ? cloneJsonValue(sheet.updateConfig) : undefined,
+      exportConfig: sheet.exportConfig ? cloneJsonValue(sheet.exportConfig) : undefined,
+    };
+  });
+  return {
+    version: 1,
+    updatedAt: Date.now(),
+    mate: catalog.mate ? cloneJsonValue(catalog.mate) : undefined,
+    sheets,
+  };
+}
+
+/** Reconstructs a legacy catalog-shaped guide from a v3 meta guide. */
+function buildCatalogGuideDataFromMetaGuide(guide: UdbV3ChatSheetGuide | null): TableCatalog | undefined {
+  if (!guide || !Array.isArray(guide.sheets) || guide.sheets.length === 0) return undefined;
+  const out: Record<string, unknown> = {
+    mate: guide.mate ?? { type: 'chatSheets', version: 1 },
+  };
+  for (const entry of guide.sheets) {
+    const headers = Array.isArray(entry.headers) && entry.headers.length > 0 ? [...entry.headers] : ['row_id'];
+    const seedRows = Array.isArray(entry.seedRows)
+      ? entry.seedRows.map((row: readonly (string | number | null)[]): Array<string | number | null> => [...row])
+      : [];
+    out[entry.sheetKey] = {
+      uid: entry.uid || entry.sheetKey,
+      name: entry.name || entry.sheetKey,
+      orderNo: entry.orderNo ?? 0,
+      content: [headers, ...seedRows],
+      sourceData: {
+        note: '',
+        initNode: '',
+        deleteNode: '',
+        updateNode: '',
+        insertNode: '',
+        ...(entry.sourceData ? cloneJsonValue(entry.sourceData) : {}),
+      },
+      updateConfig: {
+        uiSentinel: -1,
+        contextDepth: -1,
+        updateFrequency: -1,
+        batchSize: -1,
+        skipFloors: -1,
+        ...(entry.updateConfig ? cloneJsonValue(entry.updateConfig) : {}),
+      },
+      exportConfig: entry.exportConfig ? cloneJsonValue(entry.exportConfig) : {},
+    };
+  }
+  return out as TableCatalog;
+}
+
+function blankCatalogFromTemplate(template: TableCatalog): TableCatalog {
+  const cloned = cloneJsonValue(template);
+  for (const { sheet } of getSortedSheets(cloned)) {
+    if (Array.isArray(sheet.content) && sheet.content.length > 1) {
+      sheet.content = [sheet.content[0] as Array<string | number | null>];
+    }
+  }
+  return cloned;
+}
+
+function ensureUniqueCheckpointPresetName(baseName: string, existingNames: readonly string[]): string {
+  const used = new Set(existingNames);
+  if (!used.has(baseName)) return baseName;
+  let i = 2;
+  while (used.has(`${baseName} (恢复${i})`)) i += 1;
+  return `${baseName} (恢复${i})`;
+}
+
 export function useDataManagement() {
   const toast = useToastStore();
   const logger = getUiLogger();
@@ -261,10 +432,18 @@ export function useDataManagement() {
           : {};
       const startSource = record.deleteStartFloor !== undefined ? record.deleteStartFloor : sections.deleteStartFloor;
       const endSource = record.deleteEndFloor !== undefined ? record.deleteEndFloor : sections.deleteEndFloor;
+      const nestedRetain = (key: string): unknown => {
+        const nested = sections[key];
+        return isRecordValue(nested) ? nested['retainRecentLayers'] : undefined;
+      };
       const retainSource =
         record.retainRecentLayers !== undefined
           ? record.retainRecentLayers
-          : (sections.retainRecentLayers ?? 100);
+          : (sections.retainRecentLayers
+            ?? nestedRetain('storageSettings')
+            ?? nestedRetain('dataSettings')
+            ?? nestedRetain('tableSettings')
+            ?? 100);
       deleteRange.startFloor = normalizeFloorValue(startSource) ?? 1;
       deleteRange.endFloor = normalizeFloorValue(endSource) ?? '';
       retainRecentLayers.value = normalizeRetainRecentLayers(retainSource);
@@ -287,21 +466,71 @@ export function useDataManagement() {
       return;
     }
     try {
-      const catalog = bridge.runtime.services.table.getCatalog();
-      if (!catalog) {
+      // Complete export: catalog + resolved template + sheet guide +
+      // per-scope locks + metadata. (Catalog-only exports silently lost
+      // the chat template scope and guide on restore.)
+      const built = buildTableCheckpoint();
+      if (!built) {
         toast.warning('当前聊天没有可导出的表格数据。');
         return;
       }
-      const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
-      const chatName = String(bridge.runtime.services.host.getChatId() || 'current_chat').replace(/[\\/:*?"<>|]+/g, '_');
+      const settings = bridge.runtime.services.settings;
+      const profile = settings.getActiveProfile();
+      const isolationKey = settings.getActiveIsolationCode();
+      const chatId = String(bridge.runtime.services.host.getChatId() ?? '');
+      const scopeKey = getLockScopeKey(chatId, isolationKey);
+      const scopedSpecial = profile.specialIndexLocks[scopeKey];
+      const specialIndexLocks: Record<string, boolean> = {};
+      if (scopedSpecial && typeof scopedSpecial === 'object' && !Array.isArray(scopedSpecial)) {
+        for (const [sheetKey, value] of Object.entries(scopedSpecial as Record<string, unknown>)) {
+          if (typeof value === 'boolean') specialIndexLocks[sheetKey] = value;
+        }
+      }
+      for (const { sheetKey } of getSortedSheets(built.catalog)) {
+        const flat = profile.specialIndexLocks[sheetKey];
+        if (typeof flat === 'boolean' && !(sheetKey in specialIndexLocks)) {
+          specialIndexLocks[sheetKey] = flat;
+        }
+      }
+      const catalogKeySet = new Set(getSortedSheets(built.catalog).map(entry => entry.sheetKey));
+      const coversCatalog = (candidate: TableCatalog | undefined): boolean =>
+        !!candidate && [...catalogKeySet].every(key => key in candidate);
+      const parsedTemplateData = parseTemplateCatalogJsonLocal(built.templateSnapshot.templateJson) ?? undefined;
+      // Only embed catalog-shaped template/guide data when it covers the
+      // exported sheets; parsers (ours and legacy tools) reject a template
+      // snapshot that does not describe the exported tables.
+      const templateData = coversCatalog(parsedTemplateData) ? parsedTemplateData : undefined;
+      const guideData = buildCatalogGuideDataFromMetaGuide(built.guideSnapshot.guide)
+        ?? (templateData ? blankCatalogFromTemplate(templateData) : undefined);
       const checkpoint: TableCheckpointFileV1_ACU = {
         format: 'udb_v3_checkpoint',
         version: 1,
-        exportedAt: new Date().toISOString(),
+        exportedAt: built.exportedAt,
         isolationKey,
+        chatId,
         source: { storageMode: 'sqlite' },
-        catalog,
+        catalog: built.catalog,
+        templateSnapshot: {
+          presetName: built.templateSnapshot.presetName,
+          chatOverridePresetName: built.templateSnapshot.chatOverridePresetName,
+          templateJson: built.templateSnapshot.templateJson,
+          ...(templateData ? { data: templateData } : {}),
+        },
+        guideSnapshot: {
+          guide: built.guideSnapshot.guide,
+          ...(guideData ? { data: guideData } : {}),
+        },
+        locks: {
+          tableUpdateLocks: cloneJsonValue(profile.tableUpdateLocks[scopeKey] ?? {}) as Record<string, unknown>,
+          specialIndexLocks,
+        },
+        metadata: {
+          chatId,
+          isolationKey,
+          sheetKeys: getSortedSheets(built.catalog).map(entry => entry.sheetKey),
+        },
       };
+      const chatName = String(chatId || 'current_chat').replace(/[\\/:*?"<>|]+/g, '_');
       downloadJsonToHost_ACU(`TavernDB_checkpoint_${chatName}_${formatCheckpointExportTimestamp()}.json`, checkpoint);
       message.value = null;
       toast.success('当前聊天 Checkpoint 已导出。');
@@ -362,6 +591,16 @@ export function useDataManagement() {
     toast.info('当前处于 udb_v3 存储格式，无需执行混合存储决议。');
   }
 
+  function readSessionWarnings(): string[] {
+    const bridge = getUiBridge();
+    if (!bridge) return [];
+    try {
+      return [...(bridge.runtime.services.table.getSessionState().warnings ?? [])];
+    } catch {
+      return [];
+    }
+  }
+
   async function scanV2IsolationDiagnostics(): Promise<void> {
     busyAction.value = 'scan-v2-isolation-diagnostics';
     try {
@@ -373,16 +612,28 @@ export function useDataManagement() {
       const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
       const catalog = bridge.runtime.services.table.getCatalog();
       const sheetCount = catalog ? getSortedSheets(catalog).length : 0;
-      const diagMessage = `udb_v3 隔离域正常（${sheetCount} 张表）。`;
+      const warnings = readSessionWarnings();
+      const blocking = findBlockingTemplateRecoveryWarning_ACU(warnings);
+      const corruptCount = warnings.filter(warning => /corrupt/i.test(warning)).length;
+      let status = 'ok';
+      let diagMessage = `udb_v3 隔离域正常（${sheetCount} 张表）。`;
+      if (blocking || corruptCount > 0) {
+        status = blocking ? 'needs_recovery' : 'corrupt_frames';
+        diagMessage = `udb_v3 隔离域检测到 ${warnings.length} 条恢复警告（损坏帧 ${corruptCount} 条）：${maskSensitiveLogText(warnings.join('；'))} 请在下方生成恢复计划并提交 Checkpoint 收敛重建（如有需要先导出 Checkpoint 备份）。`;
+      }
       v2IsolationDiagnostics.value = [{
         isolationKey,
-        status: 'ok',
+        status,
         summary: diagMessage,
         message: diagMessage,
         isCurrentIsolation: true,
         sheetCount,
       }];
-      toast.info('已完成 udb_v3 隔离域只读诊断。');
+      if (status === 'ok') {
+        toast.info('已完成 udb_v3 隔离域只读诊断。');
+      } else {
+        toast.warning(diagMessage, { muteable: false, durationMs: 6000 });
+      }
     } finally {
       busyAction.value = '';
     }
@@ -391,24 +642,75 @@ export function useDataManagement() {
   async function prepareV2Recovery(): Promise<void> {
     busyAction.value = 'prepare-v2-recovery';
     try {
+      const warnings = readSessionWarnings();
+      if (warnings.length === 0) {
+        v2RecoverySummary.value = {
+          needed: false,
+          status: 'clean',
+          message: '当前处于 udb_v3 存储格式，未检测到需要收敛的遗留 V2 冲突。',
+        };
+        toast.info(v2RecoverySummary.value.message);
+        return;
+      }
+      const corruptCount = warnings.filter(warning => /corrupt/i.test(warning)).length;
       v2RecoverySummary.value = {
-        needed: false,
-        status: 'clean',
-        message: '当前处于 udb_v3 存储格式，未检测到需要收敛的遗留 V2 冲突。',
+        needed: true,
+        status: 'v3_corrupt_frames',
+        message: `检测到 ${warnings.length} 条 udb_v3 帧恢复警告（损坏帧 ${corruptCount} 条）。提交后将以当前有效目录重建为单一快照帧并清理损坏帧；建议先导出 Checkpoint 备份。`,
       };
-      toast.info(v2RecoverySummary.value.message);
+      toast.warning(v2RecoverySummary.value.message, { muteable: false, durationMs: 6000 });
     } finally {
       busyAction.value = '';
     }
   }
 
   function exportV2RecoveryBackups(): void {
-    toast.warning('当前隔离标识没有可导出的遗留 V2 恢复原始 frame 备份。');
+    const built = buildTableCheckpoint();
+    if (!built) {
+      toast.warning('当前隔离标识没有可导出的恢复备份。');
+      return;
+    }
+    downloadJsonToHost_ACU(
+      `TavernDB_recovery_backups_${formatCheckpointExportTimestamp()}.json`,
+      { version: 1, isolationKey: built.isolationKey, checkpoint: built },
+    );
+    toast.success('已导出当前有效目录的 Checkpoint 备份。');
   }
 
   async function commitV2Recovery(_confirmOrphanDataReplace: boolean): Promise<void> {
-    v2RecoverySummary.value = null;
-    toast.info('当前无需执行遗留 V2 恢复。');
+    if (v2RecoverySummary.value?.status !== 'v3_corrupt_frames' && readSessionWarnings().length === 0) {
+      v2RecoverySummary.value = null;
+      toast.info('当前无需执行遗留 V2 恢复。');
+      return;
+    }
+    busyAction.value = 'commit-v2-recovery';
+    try {
+      const built = buildTableCheckpoint();
+      if (!built) {
+        throw new Error('当前聊天没有可用于收敛重建的表格数据。');
+      }
+      // Convergence: purge every floor frame for this slot and rewrite the
+      // currently-valid catalog as one fresh snapshot at the latest AI
+      // floor, preserving template override, guide and locks. Corrupt
+      // frames no longer participate in replay afterwards.
+      await restoreTableCheckpointFile(built);
+      const remaining = readSessionWarnings();
+      v2RecoverySummary.value = null;
+      refresh();
+      if (remaining.length > 0) {
+        toast.warning(
+          `Checkpoint 收敛重建已完成，但仍检测到 ${remaining.length} 条恢复警告，请重新诊断。`,
+          { muteable: false, durationMs: 6000 },
+        );
+      } else {
+        toast.success('已完成 Checkpoint 收敛重建，当前会话警告已清除。', { muteable: false });
+      }
+    } catch (error) {
+      logger.error('[UDB-V3] commitV2Recovery failed', error);
+      toast.error(`恢复收敛失败：${maskSensitiveLogText(error instanceof Error ? error.message : '未知错误')}`);
+    } finally {
+      busyAction.value = '';
+    }
   }
 
   async function repairCatalog(): Promise<void> {
@@ -448,25 +750,71 @@ export function useDataManagement() {
         throw new Error('Checkpoint 文件必须是 JSON 对象。');
       }
       const record = parsed as Record<string, unknown>;
-      const catalog = (record.catalog ?? record.data ?? record) as TableCatalog;
-      if (!catalog || typeof catalog !== 'object' || !Object.keys(catalog).some(key => key.startsWith('sheet_'))) {
-        throw new Error('Checkpoint 中未找到有效的表格数据（sheet_*）。');
+      // Shared normalization handles v3 full checkpoints, legacy
+      // `acu-table-checkpoint` files (tableSnapshot/templateSnapshot/
+      // guideSnapshot.data) and bare catalogs. It throws descriptive
+      // errors for anything else and rejects dangerous keys.
+      const normalized: TableCheckpointFile = parseTableCheckpointFile(record);
+      const rawTemplate = isRecordValue(record['templateSnapshot']) ? record['templateSnapshot'] : undefined;
+      const rawGuide = isRecordValue(record['guideSnapshot']) ? record['guideSnapshot'] : undefined;
+      const isLegacyFormat = record['format'] === 'acu-table-checkpoint';
+      const legacyPresetName = typeof rawTemplate?.['presetName'] === 'string'
+        ? rawTemplate['presetName'].trim()
+        : '';
+      // Legacy files store the CHAT scope preset in templateSnapshot.
+      // presetName; v3 files store the global preset there plus a separate
+      // chatOverridePresetName. Normalize legacy into the override slot.
+      const chatOverridePresetName = normalized.templateSnapshot.chatOverridePresetName
+        ?? (isLegacyFormat && legacyPresetName ? legacyPresetName : null);
+      const templateData = catalogFromUnknownRecord(rawTemplate?.['data'])
+        ?? (normalized.templateSnapshot.templateJson
+          ? parseTemplateCatalogJsonLocal(normalized.templateSnapshot.templateJson) ?? undefined
+          : undefined);
+      const guideData = catalogFromUnknownRecord(rawGuide?.['data']);
+      const rawLocks = isRecordValue(record['locks']) ? record['locks'] : undefined;
+      const locksTable = isRecordValue(rawLocks?.['tableUpdateLocks']) ? rawLocks['tableUpdateLocks'] : undefined;
+      const locksSpecialRaw = isRecordValue(rawLocks?.['specialIndexLocks']) ? rawLocks['specialIndexLocks'] : undefined;
+      const specialIndexLocks: Record<string, boolean> = {};
+      if (locksSpecialRaw) {
+        for (const [sheetKey, value] of Object.entries(locksSpecialRaw)) {
+          if (typeof value === 'boolean') specialIndexLocks[sheetKey] = value;
+        }
       }
-      const rawSource = record.source && typeof record.source === 'object' && !Array.isArray(record.source)
-        ? (record.source as Record<string, unknown>)
-        : undefined;
-      const sourceStorageMode: 'native' | 'sqlite' =
-        rawSource?.['storageMode'] === 'native' ? 'native' : 'sqlite';
+      const rawMetadata = isRecordValue(record['metadata']) ? record['metadata'] : undefined;
+      const sheetKeys = getSortedSheets(normalized.catalog).map(entry => entry.sheetKey);
       return {
-        format: record.format === 'udb_v3_checkpoint' ? 'udb_v3_checkpoint' : 'tavern_db_checkpoint',
-        version: typeof record.version === 'number' ? record.version : 1,
-        exportedAt: typeof record.exportedAt === 'string' ? record.exportedAt : new Date().toISOString(),
-        isolationKey: typeof record.isolationKey === 'string' ? record.isolationKey : '',
-        source: {
-          ...(rawSource ?? {}),
-          storageMode: sourceStorageMode,
+        format: 'udb_v3_checkpoint',
+        version: 1,
+        exportedAt: normalized.exportedAt,
+        isolationKey: normalized.isolationKey,
+        chatId: normalized.chatId,
+        source: { storageMode: 'sqlite' },
+        catalog: normalized.catalog,
+        templateSnapshot: {
+          presetName: normalized.templateSnapshot.presetName,
+          chatOverridePresetName,
+          templateJson: normalized.templateSnapshot.templateJson,
+          ...(templateData ? { data: templateData } : {}),
         },
-        catalog,
+        guideSnapshot: {
+          guide: normalized.guideSnapshot.guide,
+          ...(guideData ? { data: guideData } : {}),
+        },
+        ...(locksTable || Object.keys(specialIndexLocks).length > 0
+          ? {
+              locks: {
+                tableUpdateLocks: (locksTable ?? {}) as Record<string, unknown>,
+                specialIndexLocks,
+              },
+            }
+          : {}),
+        metadata: {
+          chatId: typeof rawMetadata?.['chatId'] === 'string' ? rawMetadata['chatId'] : normalized.chatId,
+          isolationKey: typeof rawMetadata?.['isolationKey'] === 'string'
+            ? rawMetadata['isolationKey']
+            : normalized.isolationKey,
+          sheetKeys,
+        },
       };
     } catch (e: unknown) {
       logger.error('[UDB-V3] parseTableCheckpoint failed', e);
@@ -501,42 +849,199 @@ export function useDataManagement() {
     }
     busyAction.value = 'restore-checkpoint';
     try {
-      const tableDomain = bridge.runtime.services.table;
+      const settings = bridge.runtime.services.settings;
+      const host = bridge.runtime.services.host;
+      const activeCode = settings.getActiveIsolationCode();
+      const chatId = String(host.getChatId() ?? '');
+      const scopeKey = getLockScopeKey(chatId, activeCode);
       const repaired = repairCatalogIntegrity(checkpoint.catalog);
-      const checkpointSheets = getSortedSheets(repaired.catalog);
-      const targetMessageIndex =
-        options.restoredUpToAiFloor !== undefined
-          ? resolveMessageIndexForAiFloor(options.restoredUpToAiFloor)
-          : undefined;
+      const catalogKeys = new Set(getSortedSheets(repaired.catalog).map(entry => entry.sheetKey));
 
-      // Clear existing tables in the current isolation scope before importing checkpoint sheets.
-      if (hasFloorRangeOperations(tableDomain)) {
-        await tableDomain.purgeChatData();
-      } else {
-        const existingCatalog = tableDomain.getCatalog();
-        if (existingCatalog) {
-          for (const { sheetKey } of getSortedSheets(existingCatalog)) {
-            await tableDomain.dropSheet(sheetKey, targetMessageIndex);
+      // Clamp the "covered up to floor" declaration to floors that actually
+      // exist, and write the CLAMPED value back so stored state and the
+      // write position agree.
+      const aiCount = getAiMessageCount();
+      const requestedFloor = options.restoredUpToAiFloor !== undefined
+        ? Math.floor(options.restoredUpToAiFloor)
+        : undefined;
+      const effectiveFloor = requestedFloor !== undefined && requestedFloor > 0
+        ? (aiCount > 0 ? Math.min(requestedFloor, aiCount) : requestedFloor)
+        : undefined;
+      const floorClamped = effectiveFloor !== undefined
+        && requestedFloor !== undefined
+        && effectiveFloor !== requestedFloor;
+      const targetMessageIndex = effectiveFloor !== undefined
+        ? resolveMessageIndexForAiFloor(effectiveFloor)
+        : undefined;
+
+      // Snapshot pre-restore settings state so the post-steps below can be
+      // rolled back if they fail (the facade itself rolls back the catalog).
+      const profileBefore = settings.getActiveProfile();
+      const overridesBefore = isRecordValue(profileBefore.sections.chatTemplateOverrides)
+        ? { ...(profileBefore.sections.chatTemplateOverrides as Record<string, unknown>) }
+        : {};
+      const hadOverrideBefore = Object.prototype.hasOwnProperty.call(overridesBefore, chatId);
+      const previousOverrideValue = overridesBefore[chatId];
+      const previousScopedLocks = cloneJsonValue(profileBefore.tableUpdateLocks[scopeKey] ?? {}) as Record<string, unknown>;
+      const previousScopedSpecialRaw = profileBefore.specialIndexLocks[scopeKey];
+      const previousScopedSpecial: Record<string, boolean> = {};
+      if (previousScopedSpecialRaw && typeof previousScopedSpecialRaw === 'object' && !Array.isArray(previousScopedSpecialRaw)) {
+        for (const [sheetKey, value] of Object.entries(previousScopedSpecialRaw as Record<string, unknown>)) {
+          if (typeof value === 'boolean') previousScopedSpecial[sheetKey] = value;
+        }
+      }
+      const previousFlatSpecial: Record<string, boolean> = {};
+      for (const sheetKey of catalogKeys) {
+        const flat = profileBefore.specialIndexLocks[sheetKey];
+        if (typeof flat === 'boolean') previousFlatSpecial[sheetKey] = flat;
+      }
+
+      // Resolve the template that this restore switches the chat to. When
+      // the checkpoint carries a template catalog that is not already the
+      // active global template, register it in the preset library (under a
+      // fresh unique name — never overwriting an existing global preset)
+      // and make it the chat override. This happens BEFORE the purge, so a
+      // failure here aborts with the current chat untouched.
+      const templateCatalog = checkpoint.templateSnapshot?.data
+        ?? (checkpoint.templateSnapshot?.templateJson
+          ? parseTemplateCatalogJsonLocal(checkpoint.templateSnapshot.templateJson) ?? undefined
+          : undefined);
+      let intendedOverride: string | null = checkpoint.templateSnapshot?.chatOverridePresetName ?? null;
+      if (templateCatalog) {
+        const snapshot = settings.getSnapshot();
+        const libraryHas = (name: string): boolean => !!snapshot.templatePresets[name]?.templateJson;
+        const activeGlobalCatalog = parseTemplateCatalogJsonLocal(settings.getActiveTemplateJson());
+        const sameAsGlobal = (() => {
+          if (!activeGlobalCatalog) return false;
+          const a = getSortedSheets(templateCatalog).map(e => e.sheetKey).sort();
+          const b = getSortedSheets(activeGlobalCatalog).map(e => e.sheetKey).sort();
+          if (a.length !== b.length || a.some((key, i) => key !== b[i])) return false;
+          return a.every(key => {
+            const tHead = (templateCatalog[key] as { content?: unknown[] })?.content?.[0];
+            const gHead = (activeGlobalCatalog[key] as { content?: unknown[] })?.content?.[0];
+            return JSON.stringify(Array.isArray(tHead) ? tHead.map(c => String(c ?? '').toLowerCase()) : [])
+              === JSON.stringify(Array.isArray(gHead) ? gHead.map(c => String(c ?? '').toLowerCase()) : []);
+          });
+        })();
+        // An override name that exists in this profile's library is kept
+        // as-is (same-profile roundtrip). A new preset is only minted when
+        // the name is unknown here (cross-profile legacy restore) or when
+        // the checkpoint template is a custom one with no override name.
+        const overrideUsable = intendedOverride !== null && libraryHas(intendedOverride);
+        if (!overrideUsable || (intendedOverride === null && !sameAsGlobal)) {
+          const baseName = intendedOverride || checkpoint.templateSnapshot?.presetName?.trim() || '恢复的模板';
+          const uniqueName = ensureUniqueCheckpointPresetName(
+            baseName,
+            settings.listTemplatePresets().map(preset => preset.name),
+          );
+          const upsert = await settings.upsertTemplatePreset({
+            name: uniqueName,
+            templateJson: JSON.stringify(templateCatalog),
+            updatedAt: Date.now(),
+          });
+          if (!upsert.ok) {
+            throw new Error(upsert.error || '恢复目标模板注册到预设库失败，已取消恢复。');
           }
+          intendedOverride = uniqueName;
         }
       }
 
-      for (const { sheetKey, sheet } of checkpointSheets) {
-        await tableDomain.upsertSheet(sheetKey, sheet, targetMessageIndex);
+      // Guide for the facade restore: explicit v3 guide first, then the
+      // legacy catalog-shaped guide converted to v3 meta form, then a
+      // blank guide built from the checkpoint template (or catalog).
+      const guideForRestore: UdbV3ChatSheetGuide | null = checkpoint.guideSnapshot?.guide
+        ?? (checkpoint.guideSnapshot?.data
+          ? buildMetaGuideFromCatalog(checkpoint.guideSnapshot.data)
+          : null)
+        ?? (templateCatalog ? buildMetaGuideFromCatalog(templateCatalog) : null)
+        ?? buildMetaGuideFromCatalog(repaired.catalog, { stripDataRows: true });
+
+      if (rejectStaleActionScope(scope)) return;
+
+      const effectiveCheckpoint: TableCheckpointFile = {
+        format: 'udb_v3_checkpoint',
+        version: 1,
+        exportedAt: checkpoint.exportedAt,
+        isolationKey: checkpoint.isolationKey,
+        chatId,
+        source: { storageMode: 'sqlite' },
+        catalog: repaired.catalog,
+        templateSnapshot: {
+          presetName: checkpoint.templateSnapshot?.presetName ?? '',
+          chatOverridePresetName: intendedOverride,
+          templateJson: checkpoint.templateSnapshot?.templateJson ?? '',
+        },
+        guideSnapshot: { guide: guideForRestore },
+      };
+      const facadeResult = await restoreTableCheckpointFile(effectiveCheckpoint, {
+        ...(targetMessageIndex !== undefined ? { messageIndex: targetMessageIndex } : {}),
+        ...(effectiveFloor !== undefined ? { restoredUpToAiFloor: effectiveFloor } : {}),
+      });
+
+      if (rejectStaleActionScope(scope)) return;
+
+      // Post-steps the facade does not own: truthful chat override (clear
+      // it when the checkpoint followed the global template — the facade
+      // preserves the previous override as a fallback), checkpoint locks
+      // for this scope, and the clamped restored floor. One checked write.
+      const writeResult = await settings.withWrite(draft => {
+        const profile = draft.profiles[activeCode];
+        if (!profile) return;
+        if (chatId) {
+          const current = profile.sections.chatTemplateOverrides;
+          const map = isRecordValue(current) ? { ...current } : {};
+          if (intendedOverride !== null) map[chatId] = intendedOverride;
+          else delete map[chatId];
+          profile.sections.chatTemplateOverrides = map;
+        }
+        if (checkpoint.locks) {
+          const nextLocks: Record<string, unknown> = {};
+          for (const [sheetKey, bucket] of Object.entries(checkpoint.locks.tableUpdateLocks || {})) {
+            if (catalogKeys.has(sheetKey)) nextLocks[sheetKey] = cloneJsonValue(bucket);
+          }
+          profile.tableUpdateLocks[scopeKey] = nextLocks as typeof profile.tableUpdateLocks[string];
+          const scopedSpecial: Record<string, boolean> = {};
+          for (const [sheetKey, flag] of Object.entries(checkpoint.locks.specialIndexLocks || {})) {
+            if (catalogKeys.has(sheetKey) && typeof flag === 'boolean') scopedSpecial[sheetKey] = flag;
+          }
+          profile.specialIndexLocks[scopeKey] = scopedSpecial;
+          for (const sheetKey of catalogKeys) {
+            if (sheetKey in scopedSpecial) profile.specialIndexLocks[sheetKey] = scopedSpecial[sheetKey] as boolean;
+            else delete profile.specialIndexLocks[sheetKey];
+          }
+        }
+        if (effectiveFloor !== undefined) {
+          const current = profile.sections.dataManagement;
+          const obj = isRecordValue(current) ? { ...current } : {};
+          obj.restoredUpToAiFloor = effectiveFloor;
+          profile.sections.dataManagement = obj;
+        }
+      });
+      if (!writeResult.ok) {
+        // Best-effort rollback of the post-step settings to pre-restore state.
+        await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile || !chatId) return;
+          const map = { ...overridesBefore };
+          if (hadOverrideBefore) map[chatId] = previousOverrideValue;
+          else delete map[chatId];
+          profile.sections.chatTemplateOverrides = map;
+          profile.tableUpdateLocks[scopeKey] = cloneJsonValue(previousScopedLocks) as typeof profile.tableUpdateLocks[string];
+          profile.specialIndexLocks[scopeKey] = { ...previousScopedSpecial };
+          for (const sheetKey of catalogKeys) {
+            if (sheetKey in previousFlatSpecial) profile.specialIndexLocks[sheetKey] = previousFlatSpecial[sheetKey] as boolean;
+            else delete profile.specialIndexLocks[sheetKey];
+          }
+        }).catch((): void => undefined);
+        throw new Error(writeResult.error || '恢复后的模板作用域/锁设置保存失败。');
       }
 
       // Sync restored catalog back to target worldbook.
-      const host = bridge.runtime.services.host;
-      const settings = bridge.runtime.services.settings;
-      const activeCode = settings.getActiveIsolationCode();
-      const restoredCatalog = tableDomain.getCatalog() ?? repaired.catalog;
+      const restoredCatalog = bridge.runtime.services.table.getCatalog() ?? repaired.catalog;
       if (host.isWorldbookAvailable()) {
         try {
           const sections = settings.getActiveProfile().sections;
-          const wbCfg = sections['worldbookConfig'];
-          const wbRecord = wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)
-            ? (wbCfg as Record<string, unknown>)
-            : undefined;
+          const wbRecord = isRecordValue(sections['worldbookConfig']) ? sections['worldbookConfig'] : undefined;
           const rawTarget = typeof wbRecord?.['injectionTarget'] === 'string' && wbRecord['injectionTarget'].trim()
             ? wbRecord['injectionTarget'].trim()
             : 'character';
@@ -555,21 +1060,11 @@ export function useDataManagement() {
         }
       }
 
-      if (options.restoredUpToAiFloor !== undefined) {
-        await settings.withWrite(draft => {
-          const profile = draft.profiles[activeCode];
-          if (!profile) return;
-          const current = profile.sections.dataManagement;
-          const obj = current && typeof current === 'object' && !Array.isArray(current)
-            ? { ...(current as Record<string, unknown>) }
-            : {};
-          obj.restoredUpToAiFloor = Math.floor(options.restoredUpToAiFloor!);
-          profile.sections.dataManagement = obj;
-        });
-      }
-
       refresh();
-      toast.success('Checkpoint 已恢复到当前聊天。', { muteable: false });
+      const floorNote = floorClamped
+        ? `（声明覆盖楼层已按实际 ${aiCount} 个 AI 楼层夹紧为 ${effectiveFloor}）`
+        : '';
+      toast.success(`Checkpoint 已恢复到当前聊天（${facadeResult.restoredSheets} 张表）。${floorNote}`, { muteable: false });
     } catch (e: unknown) {
       logger.error('[UDB-V3] restoreTableCheckpoint failed', e);
       toast.error(`恢复 Checkpoint 失败：${maskSensitiveLogText(e instanceof Error ? e.message : '未知错误')}`, { muteable: false });
@@ -598,14 +1093,67 @@ export function useDataManagement() {
       const settings = bridge.runtime.services.settings;
       const activeCode = settings.getActiveIsolationCode();
       const chatId = bridge.runtime.services.host.getChatId() ?? '';
+      const scopeKey = getLockScopeKey(chatId, activeCode);
+      const catalogSheetKeys = (() => {
+        const catalog = bridge.runtime.services.table.getCatalog();
+        return catalog ? new Set(getSortedSheets(catalog).map(entry => entry.sheetKey)) : new Set<string>();
+      })();
+
+      // Pre-write snapshot for rollback if applying the default template
+      // fails after settings were already changed.
+      const profileBefore = settings.getActiveProfile();
+      const previousActiveTemplate = profileBefore.activeTemplatePresetName;
+      const hadCharCardPrompt = Object.prototype.hasOwnProperty.call(profileBefore.sections, 'charCardPrompt');
+      const previousCharCardPrompt = profileBefore.sections.charCardPrompt;
+      const previousScopedLocks = cloneJsonValue(profileBefore.tableUpdateLocks[scopeKey] ?? {}) as Record<string, unknown>;
+      const previousScopedSpecialRaw = profileBefore.specialIndexLocks[scopeKey];
+      const previousScopedSpecial: Record<string, boolean> = {};
+      if (previousScopedSpecialRaw && typeof previousScopedSpecialRaw === 'object' && !Array.isArray(previousScopedSpecialRaw)) {
+        for (const [sheetKey, value] of Object.entries(previousScopedSpecialRaw as Record<string, unknown>)) {
+          if (typeof value === 'boolean') previousScopedSpecial[sheetKey] = value;
+        }
+      }
+      const previousFlatSpecial: Record<string, boolean> = {};
+      for (const sheetKey of catalogSheetKeys) {
+        const flat = profileBefore.specialIndexLocks[sheetKey];
+        if (typeof flat === 'boolean') previousFlatSpecial[sheetKey] = flat;
+      }
+      const previousOverrides = isRecordValue(profileBefore.sections.chatTemplateOverrides)
+        ? { ...(profileBefore.sections.chatTemplateOverrides as Record<string, unknown>) }
+        : null;
+
+      const rollbackSettings = async (): Promise<void> => {
+        await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          profile.activeTemplatePresetName = previousActiveTemplate;
+          if (hadCharCardPrompt) profile.sections.charCardPrompt = cloneJsonValue(previousCharCardPrompt);
+          else delete profile.sections.charCardPrompt;
+          profile.tableUpdateLocks[scopeKey] = cloneJsonValue(previousScopedLocks) as typeof profile.tableUpdateLocks[string];
+          profile.specialIndexLocks[scopeKey] = { ...previousScopedSpecial };
+          for (const sheetKey of catalogSheetKeys) {
+            if (sheetKey in previousFlatSpecial) profile.specialIndexLocks[sheetKey] = previousFlatSpecial[sheetKey] as boolean;
+            else delete profile.specialIndexLocks[sheetKey];
+          }
+          if (previousOverrides && chatId) {
+            profile.sections.chatTemplateOverrides = { ...previousOverrides };
+          }
+        }).catch((): void => undefined);
+      };
+
       const result = await settings.withWrite(draft => {
         const profile = draft.profiles[activeCode];
         if (!profile) return;
         if (cleanup.clearTableLocks) {
-          profile.tableUpdateLocks = {};
-          profile.specialIndexLocks = {};
+          // Only THIS chat+isolation scope: other chats' locks in the same
+          // profile must survive a per-chat reset.
+          delete profile.tableUpdateLocks[scopeKey];
+          delete profile.specialIndexLocks[scopeKey];
+          for (const sheetKey of catalogSheetKeys) {
+            delete profile.specialIndexLocks[sheetKey];
+          }
         }
-        if (cleanup.clearTemplateSnapshots && chatId) {
+        if ((cleanup.clearTemplateSnapshots || cleanup.restoreTemplateAndPrompts) && chatId) {
           const raw = profile.sections.chatTemplateOverrides;
           if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
             const next = { ...(raw as Record<string, unknown>) };
@@ -635,6 +1183,41 @@ export function useDataManagement() {
       });
       if (!result.ok) {
         throw new Error(result.error || '恢复默认 settings 保存失败。');
+      }
+
+      // Actually APPLY the (now default) template to the current chat so
+      // the runtime catalog + guide reflect it, instead of only flipping
+      // settings fields. Skipped silently when the chat has no message /
+      // SQL yet (nothing to commit into); a failed apply rolls settings back.
+      if (cleanup.restoreTemplateAndPrompts || cleanup.clearTemplateSnapshots) {
+        if (rejectStaleActionScope(scope)) return;
+        const tableDomain = bridge.runtime.services.table as unknown as {
+          isSqlReadReady?: () => boolean;
+          applyTemplateCatalog?: (
+            templateCatalog: TableCatalog,
+            options?: { preserveExistingRows?: boolean },
+          ) => Promise<{ ok: boolean }>;
+        };
+        const defaultCatalog = parseTemplateCatalogJsonLocal(settings.getActiveTemplateJson());
+        if (
+          defaultCatalog
+          && typeof tableDomain.applyTemplateCatalog === 'function'
+          && typeof tableDomain.isSqlReadReady === 'function'
+          && tableDomain.isSqlReadReady()
+          && bridge.runtime.services.host.getChatLength() > 0
+        ) {
+          let applyError = '';
+          try {
+            const applied = await tableDomain.applyTemplateCatalog(defaultCatalog, { preserveExistingRows: true });
+            if (!applied.ok) applyError = '默认模板应用到当前聊天失败。';
+          } catch (error) {
+            applyError = error instanceof Error ? error.message : '默认模板应用失败。';
+          }
+          if (applyError) {
+            await rollbackSettings();
+            throw new Error(`${applyError}已回滚恢复默认设置更改。`);
+          }
+        }
       }
       useRouterStore().syncFeatureGatesFromSettings();
       refresh();
@@ -678,7 +1261,7 @@ export function useDataManagement() {
       const end = normalizeFloorValue(deleteRange.endFloor);
       const settings = bridge.runtime.services.settings;
       const activeCode = settings.getActiveIsolationCode();
-      await settings.withWrite(draft => {
+      const rangeWrite = await settings.withWrite(draft => {
         const profile = draft.profiles[activeCode];
         if (!profile) return;
         const current = profile.sections.dataManagement;
@@ -689,6 +1272,12 @@ export function useDataManagement() {
         obj.deleteEndFloor = end;
         profile.sections.dataManagement = obj;
       });
+      // Never run the irreversible delete when persisting the range failed:
+      // the next open would silently fall back to a different range.
+      if (!rangeWrite.ok) {
+        throw new Error(rangeWrite.error || '删除范围保存失败，已取消删除操作。');
+      }
+      if (rejectStaleActionScope(frozen.scope)) return;
 
       const tableDomain = bridge.runtime.services.table;
       if (!hasFloorRangeOperations(tableDomain)) {
@@ -731,25 +1320,42 @@ export function useDataManagement() {
     }
   }
 
-  function setRetainRecentLayers(value: number | string): void {
+  async function setRetainRecentLayers(value: number | string): Promise<boolean> {
     const normalized = normalizeRetainRecentLayers(value);
+    const previous = retainRecentLayers.value;
     retainRecentLayers.value = normalized;
     const bridge = getUiBridge();
-    if (!bridge) return;
+    if (!bridge) {
+      retainRecentLayers.value = previous;
+      return false;
+    }
     const settings = bridge.runtime.services.settings;
     const activeCode = settings.getActiveIsolationCode();
-    void settings.withWrite(draft => {
+    // Write every container any reader consults: the canonical top-level
+    // `sections.retainRecentLayers`, `sections.dataManagement.*`, and the
+    // legacy nested containers the host-event prune path still reads.
+    const writeResult = await settings.withWrite(draft => {
       const profile = draft.profiles[activeCode];
       if (!profile) return;
-      const current = profile.sections.dataManagement;
-      const obj = current && typeof current === 'object' && !Array.isArray(current)
-        ? { ...(current as Record<string, unknown>) }
-        : {};
-      obj.retainRecentLayers = normalized;
-      profile.sections.dataManagement = obj;
+      const mergeInto = (key: string): void => {
+        const current = profile.sections[key];
+        const obj = isRecordValue(current) ? { ...current } : {};
+        obj.retainRecentLayers = normalized;
+        profile.sections[key] = obj;
+      };
+      mergeInto('dataManagement');
+      mergeInto('storageSettings');
+      mergeInto('dataSettings');
+      mergeInto('tableSettings');
       profile.sections.retainRecentLayers = normalized;
     });
+    if (!writeResult.ok) {
+      retainRecentLayers.value = previous;
+      toast.error(`保留数据层数保存失败：${writeResult.error || '设置写入失败。'}`);
+      return false;
+    }
     message.value = null;
+    return true;
   }
 
   return {

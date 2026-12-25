@@ -339,7 +339,7 @@ const DECISION_PROVIDER_VIEW_ACU: Record<DecisionProvider_ACU, { providerHint: s
     modelHint: '默认 Jev 最新版；标「免费」的不扣费。',
   },
   siliconflow: {
-    providerHint: `${DECISION_PROVIDER_SWITCH_HINT_ACU}截至 2026 年 10 月 12 日，硅基流动这三个决策模型仍免费；但官方写的是限时免费到 10 月 8 日，之后何时开始收费没有通知，请留意账户扣费。`,
+    providerHint: `${DECISION_PROVIDER_SWITCH_HINT_ACU}硅基流动这三个决策模型目前免费，但官方何时开始收费没有通知，请留意账户扣费。`,
     keyHint: '在 cloud.siliconflow.cn 的 API 密钥页面创建，只用于决策判定。',
     keyPlaceholder: 'sk-...',
     modelHint: '默认 SemIf，响应快；diffusiongemma 只给「好 / 不好」不给概率，门槛基本不起作用；Kev-4B 较慢，可能超时。',
@@ -388,7 +388,7 @@ function setDecisionEnabled(value: boolean): void {
   if (value && !store.decisionModels.length) void store.loadDecisionModels();
 }
 
-const promptGroupMissingContent = computed(() => !store.promptGroup.some(s => String(s.content || '').includes('$CONTENT')));
+const promptGroupMissingContent = computed(() => !store.promptGroup.some(s => /\$CONTENT\b|\{\{\s*content\s*\}\}/i.test(String(s.content || ''))));
 const canEditCurrentPrompt = computed(() => store.selectedPresetName !== '');
 
 function setApiPreset(value: string): void {
@@ -431,12 +431,12 @@ async function confirmLeaveCustomPrompt(nextName: string): Promise<boolean> {
 
 async function onSelectPreset(name: string): Promise<void> {
   if (!(await confirmLeaveCustomPrompt(name))) return;
-  store.selectPreset(name);
+  await store.selectPreset(name);
 }
 
 async function onEditPreset(name: string): Promise<void> {
   if (!(await confirmLeaveCustomPrompt(name))) return;
-  store.selectPreset(name);
+  await store.selectPreset(name);
   editingPresetName.value = name;
   presetSheetOpen.value = false;
   promptSheetOpen.value = true;
@@ -480,6 +480,11 @@ function refreshAll(): void {
 
 onMounted(() => {
   refreshAll();
+  // Wire the manual Diff review (`!autoApply && !seamlessMode`) to the
+  // runtime handler. Deliberately not disposed on unmount: the dialog host
+  // is global and generation-end reviews arrive while this page may be
+  // closed. Registration is idempotent per bound runtime.
+  store.installManualOptimizationReviewHandler();
   if (store.decisionGate.enabled && !store.decisionModels.length) void store.loadDecisionModels();
 });
 watchChatChanged_ACU(refreshAll);

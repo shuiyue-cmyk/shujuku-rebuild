@@ -131,9 +131,9 @@ const currentTaskApiOverride = computed(() => {
   return taskId ? store.taskApiOverrides[taskId] || '' : '';
 });
 
-function setPageApiPreset(value: string): void {
-  store.setPageApiPreset(value);
-  markPlotConfirmed();
+async function setPageApiPreset(value: string): Promise<void> {
+  const ok = await store.setPageApiPreset(value);
+  if (ok) markPlotConfirmed();
 }
 
 function onTaskApiOverride(value: string): void {
@@ -148,7 +148,7 @@ async function onDelete(name: string): Promise<void> {
     confirmLabel: '删除预设',
     confirmVariant: 'danger',
   });
-  if (confirmed) management.deletePreset(name);
+  if (confirmed) await management.deletePreset(name);
 }
 
 function onExport(name: string): void {

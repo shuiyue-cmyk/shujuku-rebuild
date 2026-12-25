@@ -6,7 +6,7 @@ import {
 } from '../../../core/sheet-identity';
 import { generateFallbackDDL } from '../../../core/sql-ddl';
 import { createEmptySheet, getSortedSheets, type TableCatalog } from '../../../core/table-model';
-import { resolveLockStateForSheet } from '../../../domain/table/table-lock-manager';
+import { getLockScopeKey, resolveLockStateForSheet } from '../../../domain/table/table-lock-manager';
 import { getUiBridge, getUiLogger } from '../../../ui-bridge/runtime-context';
 import { readVisualizerSourceRevision } from '../../../ui-bridge/v3-facades';
 import { useToastStore } from '../../stores/toast-store';
@@ -30,9 +30,26 @@ function currentVisualizerContextKey(): string {
 function buildLockDrafts(orderedKeys: string[], catalog: TableCatalog): Record<string, VisualizerLockDraft> {
   const bridge = getUiBridge();
   const profile = bridge?.runtime.services.settings.getActiveProfile();
-  const scopeKey = `${String(bridge?.runtime.services.host.getChatId() ?? 'default').trim() || 'default'}::${bridge?.runtime.services.settings.getActiveIsolationCode() ?? ''}`;
+  const scopeKey = getLockScopeKey(
+    bridge?.runtime.services.host.getChatId(),
+    bridge?.runtime.services.settings.getActiveIsolationCode() ?? '',
+  );
   const bucketMap = profile?.tableUpdateLocks[scopeKey] ?? {};
   const specialLocks = profile?.specialIndexLocks ?? {};
+  // Canonical two-level read (`specialIndexLocks[scopeKey][sheetKey]`) with
+  // the legacy flat layer (`specialIndexLocks[sheetKey]`) as fallback. The
+  // scoped entry wins per sheet — mirroring
+  // `resolveSpecialIndexLocksForScope` in the table domain — so the badge
+  // in the editor always matches the lock actually enforced.
+  const scopedSpecialLocks =
+    specialLocks[scopeKey] && typeof specialLocks[scopeKey] === 'object' && !Array.isArray(specialLocks[scopeKey])
+      ? (specialLocks[scopeKey] as Record<string, unknown>)
+      : null;
+  const readSpecialIndexLocked = (sheetKey: string): boolean => {
+    const scoped = scopedSpecialLocks?.[sheetKey];
+    if (typeof scoped === 'boolean') return scoped;
+    return specialLocks[sheetKey] !== false;
+  };
 
   const drafts: Record<string, VisualizerLockDraft> = {};
   for (const key of orderedKeys) {
@@ -45,14 +62,14 @@ function buildLockDrafts(orderedKeys: string[], catalog: TableCatalog): Record<s
         rows: [...resolved.rows],
         cols: [...resolved.cols],
         cells: [...resolved.cellIndices],
-        specialIndexLocked: specialLocks[key] !== false,
+        specialIndexLocked: readSpecialIndexLocked(key),
       };
     } else {
       drafts[key] = {
         rows: [],
         cols: [],
         cells: [],
-        specialIndexLocked: specialLocks[key] !== false,
+        specialIndexLocked: readSpecialIndexLocked(key),
       };
     }
   }
@@ -95,7 +112,20 @@ export function useVisualizerData() {
       templatePresetLabel.value = '当前生效模板预设';
       return;
     }
-    const name = bridge.runtime.services.settings.getActiveProfile().activeTemplatePresetName.trim();
+    const settings = bridge.runtime.services.settings;
+    const profile = settings.getActiveProfile();
+    const chatId = bridge.runtime.services.host.getChatId() ?? '';
+    const rawOverrides = profile.sections.chatTemplateOverrides;
+    const overrides =
+      rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)
+        ? (rawOverrides as Record<string, unknown>)
+        : null;
+    if (chatId && overrides && Object.prototype.hasOwnProperty.call(overrides, chatId)) {
+      const overrideName = String(overrides[chatId] ?? '').trim();
+      templatePresetLabel.value = `${overrideName || '默认预设'}（当前聊天）`;
+      return;
+    }
+    const name = profile.activeTemplatePresetName.trim();
     templatePresetLabel.value = `${name || '默认预设'}（全局）`;
   }
 

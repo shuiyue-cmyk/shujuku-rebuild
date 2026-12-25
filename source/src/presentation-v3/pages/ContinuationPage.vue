@@ -611,7 +611,8 @@ function parseOutlineDraft(): StageOutline_ACU | null {
 async function acceptOutlineDraft(): Promise<void> {
   const outline = parseOutlineDraft();
   if (!outline) return;
-  if (await runtime.acceptOutline(outline)) syncOutlineDraft();
+  // 「确认大纲并继续」must actually continue into generation, not park at paused.
+  if (await runtime.acceptOutline(outline, { autoContinue: true })) syncOutlineDraft();
 }
 
 /** 首次发送（即将创建任务）前的高 RPM 风险确认：5 秒倒计时结束前只能取消。 */
@@ -803,9 +804,12 @@ let lastPersistedSettingsJson = '';
  */
 let inFlightSubmittedDraftJson: string | null = null;
 let settingsSaveTimer: ReturnType<typeof setTimeout> | undefined;
+/** 组件已卸载后禁止再排保存定时器（卸载冲刷只做一次直写）。 */
+let pageUnmounted = false;
 
 /** 设置修改后自动保存（防抖 800ms）。 */
 function scheduleSettingsSave(): void {
+  if (pageUnmounted) return;
   if (settingsSaveTimer !== undefined) clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => { void saveSettingsNow(); }, 800);
 }
@@ -824,11 +828,8 @@ async function saveSettingsNow(): Promise<void> {
   if (!ensureCurrentDraftChat()) return;
   const saveChatIdentity = currentDraftChatIdentity();
   if (JSON.stringify(settingsDraft.value) === lastPersistedSettingsJson) return;
-  if (runtime.busy.value) {
-    // 有续写操作在执行时不抢租约，稍后重试
-    scheduleSettingsSave();
-    return;
-  }
+  // 设置保存与续写运行互不阻塞：runtime.saveSettings 独立串行落盘，领域层
+  // 每轮运行重新读取最新设置，下一轮自然生效（不再 busy 时无限重试）。
   let candidate: ContinuationSettings_ACU;
   try {
     apiStore.refreshFromSettings();
@@ -840,7 +841,7 @@ async function saveSettingsNow(): Promise<void> {
   inFlightSubmittedDraftJson = JSON.stringify(settingsDraft.value);
   let outcome: Awaited<ReturnType<typeof runtime.saveSettings>>;
   try {
-    outcome = await runtime.saveSettings(candidate);
+    outcome = await runtime.saveSettings(candidate, saveChatIdentity);
     // 等保存引起的 runtime.settings 刷新 watch 先跑完，再撤掉在途标记
     await nextTick();
   } finally {
@@ -860,6 +861,8 @@ async function saveSettingsNow(): Promise<void> {
   } else if (outcome === 'busy') {
     settingsNotice.value = '设置已修改：Agent 正在运行，将在本轮空档自动保存并于下一轮生效。';
     scheduleSettingsSave();
+  } else if (outcome === 'failed' && !pageUnmounted) {
+    settingsError.value = '保存智能续写设置失败，请稍后重试。';
   }
 }
 
@@ -961,8 +964,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  pageUnmounted = true;
   stopCountdownTimer();
-  // 防抖窗口内离开页面时冲刷一次未落盘的改动
+  // 防抖窗口内离开页面时冲刷一次未落盘的改动；先清定时器并封住重排，
+  // 避免卸载后有运行中的任务时遗留每 800ms 重试的僵尸定时器。
   if (settingsSaveTimer !== undefined) {
     clearTimeout(settingsSaveTimer);
     settingsSaveTimer = undefined;

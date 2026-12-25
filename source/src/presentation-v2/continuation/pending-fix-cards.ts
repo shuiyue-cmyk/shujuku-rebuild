@@ -3,10 +3,7 @@
  *
  * Zero legacy imports.
  */
-import {
-  CONTINUATION_MATERIAL_MODULE_LABELS_ACU,
-  type ContinuationMaterialModule_ACU,
-} from './material-module-labels';
+import { CONTINUATION_MATERIAL_MODULE_LABELS_ACU } from './material-module-labels';
 
 export interface AgentPendingFixViolationView {
   readonly message: string;
@@ -14,7 +11,7 @@ export interface AgentPendingFixViolationView {
 }
 
 export interface AgentPendingFixItem {
-  readonly module: ContinuationMaterialModule_ACU;
+  readonly module: string;
   readonly attempts: number;
   readonly violations: readonly AgentPendingFixViolationView[];
   readonly lastError: string;
@@ -23,7 +20,7 @@ export interface AgentPendingFixItem {
 }
 
 export interface ContinuationPendingFixCard_ACU {
-  module: ContinuationMaterialModule_ACU;
+  module: string;
   title: string;
   attempts: number;
   detail: string;
@@ -36,7 +33,7 @@ export function buildContinuationPendingFixCards_ACU(
 ): ContinuationPendingFixCard_ACU[] {
   return (fixes ?? []).map(item => ({
     module: item.module,
-    title: CONTINUATION_MATERIAL_MODULE_LABELS_ACU[item.module] ?? item.module,
+    title: (CONTINUATION_MATERIAL_MODULE_LABELS_ACU as Record<string, string>)[item.module] ?? item.module,
     attempts: item.attempts,
     detail: item.violations.map(violation => violation.message).filter(Boolean).join('；') || item.lastError,
     meta: `${item.agentName || '未记录角色'} · 第 ${item.attempts} 次 · 自楼层 ${item.firstFailedAtIndex} · ${item.lastError}`,

@@ -110,7 +110,22 @@ const routerStore = useRouterStore();
 const dialogStore = useDialogStore();
 const toastStore = useToastStore();
 
-const healthCards = computed(() => [...dashboard.healthItems.value, dashboard.logHealthItem.value]);
+const healthCards = computed(() => {
+  try {
+    return [...dashboard.healthItems.value, dashboard.logHealthItem.value];
+  } catch (error) {
+    logError_ACU('[UB-V3] dashboard health cards 读取失败:', error);
+    return [{
+      key: 'health-read-failed',
+      title: '运行概览',
+      summary: '健康状态读取失败，请刷新页面后重试。',
+      badge: '读取失败',
+      kind: 'error' as const,
+      badgeVariant: 'danger' as const,
+      iconClass: 'fa-solid fa-circle-exclamation',
+    }];
+  }
+});
 
 function syncGates(): void {
   syncFeaturePageGates_UB(routerStore, dashboard.contentReplaceGateEnabled.value, plotStore.enabled === true);

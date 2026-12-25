@@ -5,7 +5,14 @@
  * Zero legacy imports. Safe when `getUiBridge() === null`.
  */
 import { computed, ref } from 'vue';
-import { isDatabaseGeneratedEntry } from '../../domain/worldbook/comment-meta';
+import type { WorldbookEntryRecord } from '../../core/contracts';
+import {
+  isDatabaseGeneratedEntry,
+  isProtectedAgentEntry,
+  parseTakeoverMeta,
+  stripIsolationPrefix,
+  stripTakeoverMetaLoose,
+} from '../../domain/worldbook/comment-meta';
 import {
   getUiBridge,
   readSectionFromSettings,
@@ -33,6 +40,81 @@ export interface FavoriteMountItemResult_ACU {
 }
 
 const FAVORITE_WORLDBOOKS_SECTION_KEY = 'favoriteWorldbooks';
+/** Pre-rewrite top-level settings key (`agentFavoriteWorldbooks`). */
+const LEGACY_FAVORITE_WORLDBOOKS_SECTION_KEY = 'agentFavoriteWorldbooks';
+
+/**
+ * TT stores worldbooks by filename, so mount-copy names must not contain
+ * path/reserved characters. Restores the `d681465c` baseline sanitiser:
+ * `[\\/:*?"<>|]` and control chars become `_`, trailing dots/spaces trim.
+ */
+export function sanitizeFavoriteWorldbookNamePart(name: string): string {
+  return String(name ?? '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .trim()
+    .replace(/[. ]+$/, '');
+}
+
+/** Baseline mount-copy naming: `${sanitize(source)}-${sanitize(character)}`. */
+export function buildMountedFavoriteWorldbookName(sourceName: string, characterName: string): string {
+  const source = sanitizeFavoriteWorldbookNamePart(sourceName) || 'worldbook';
+  const character = sanitizeFavoriteWorldbookNamePart(characterName) || 'character';
+  return `${source}-${character}`;
+}
+
+/** The reversed, unsanitised naming an earlier rewrite build produced. */
+function buildLegacyReversedMountedName(sourceName: string, characterName: string): string {
+  return `${characterName} - ${sourceName}`;
+}
+
+function isRuntimeStateEntryForFavoriteCopy(entry: WorldbookEntryRecord): boolean {
+  if (isDatabaseGeneratedEntry(entry) || isProtectedAgentEntry(entry)) return true;
+  const { baseComment } = stripIsolationPrefix(String(entry.comment ?? '').trim());
+  return baseComment.startsWith('TavernDB-ACU-');
+}
+
+/**
+ * Builds a clean mount copy of a source book: DB-generated and internal
+ * Agent state entries are dropped, and taken-over entries are restored to
+ * their pre-takeover baseline (enabled/constant/type/keys) with the
+ * takeover meta stripped — so a copy made from a book under takeover is a
+ * live book, not a permanently disabled residue.
+ */
+export function buildFavoriteCopyEntries(
+  sourceEntries: readonly WorldbookEntryRecord[],
+): WorldbookEntryRecord[] {
+  const out: WorldbookEntryRecord[] = [];
+  for (const entry of sourceEntries) {
+    if (isRuntimeStateEntryForFavoriteCopy(entry)) continue;
+    const copy: WorldbookEntryRecord = {
+      ...entry,
+      keys: Array.isArray(entry.keys) ? entry.keys.slice() : [],
+      secondaryKeys: Array.isArray(entry.secondaryKeys) ? entry.secondaryKeys.slice() : [],
+      ...(entry.raw ? { raw: { ...entry.raw } } : {}),
+    };
+    const parsed = parseTakeoverMeta(copy.comment);
+    if (parsed.meta) {
+      const meta = parsed.meta;
+      copy.comment = stripTakeoverMetaLoose(copy.comment);
+      copy.enabled = meta.originalEnabled;
+      copy.keys = meta.originalKeys.slice();
+      const originalType = (meta.originalType ?? '').trim().toLowerCase();
+      if (originalType) {
+        copy.constant = originalType === 'constant';
+        copy.selective = originalType === 'selective';
+        if (originalType === 'vectorized') {
+          copy.raw = { ...(copy.raw ?? {}), type: 'vectorized' };
+        }
+      } else {
+        copy.constant = meta.originalConstant;
+      }
+    } else if (parsed.unsupportedVersion) {
+      copy.comment = stripTakeoverMetaLoose(copy.comment);
+    }
+    out.push(copy);
+  }
+  return out;
+}
 
 function normalizeBookNames(names: unknown): string[] {
   if (!Array.isArray(names)) return [];
@@ -46,7 +128,13 @@ function normalizeBookNames(names: unknown): string[] {
 
 function readFavoriteNames(): string[] {
   const raw = readSectionFromSettings<unknown>(FAVORITE_WORLDBOOKS_SECTION_KEY, []);
-  return normalizeBookNames(raw);
+  const names = normalizeBookNames(raw);
+  if (names.length > 0) return names;
+  // Upgrade path: pre-rewrite builds stored the list under the top-level
+  // `agentFavoriteWorldbooks` settings key.
+  return normalizeBookNames(
+    readSectionFromSettings<unknown>(LEGACY_FAVORITE_WORLDBOOKS_SECTION_KEY, []),
+  );
 }
 
 async function writeFavoriteNames(names: string[]): Promise<{ names: string[]; saved: boolean; error?: string }> {
@@ -103,7 +191,7 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
       let candidateCount = 0;
       let skilledCount = 0;
       for (const entry of entries) {
-        if (isDatabaseGeneratedEntry(entry)) continue;
+        if (isRuntimeStateEntryForFavoriteCopy(entry)) continue;
         if (!String(entry.content ?? '').trim()) continue;
         candidateCount += 1;
         if (parseUiSkillMetaFromComment(entry.comment)) {
@@ -122,7 +210,7 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
     }
   }
 
-  async function refresh(): Promise<void> {
+  async function refresh(options?: { refreshStatuses?: boolean }): Promise<void> {
     loading.value = true;
     try {
       const bridge = getUiBridge();
@@ -137,6 +225,18 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
         }
       } else {
         allNames.value = [];
+      }
+      if (options?.refreshStatuses === false) {
+        // Chat-switch light refresh: re-reading every favorite book in full
+        // on each chat change stalls large books. Keep the last computed
+        // statuses (pruned to the current favorite list) instead.
+        const kept: Record<string, FavoriteWorldbookSkillStatus_ACU> = {};
+        for (const name of favorites.value) {
+          const status = statuses.value[name];
+          if (status) kept[name] = status;
+        }
+        statuses.value = kept;
+        return;
       }
       statuses.value = {};
       await Promise.all(favorites.value.map(refreshStatus));
@@ -195,9 +295,15 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
 
   function describeItem(item: FavoriteMountItemResult_ACU): string {
     if (item.copy === 'failed') return `「${item.sourceName}」没有复制：${item.reason || '未知错误'}`;
-    if (item.binding === 'unavailable') return `「${item.targetName}」已建好，但没能自动挂到角色卡，请在酒馆里手动把它加为附加世界书。`;
+    if (item.binding === 'unavailable') return `「${item.targetName}」已建好，但没能自动挂到角色卡，请在酒馆里手动把它加为附加世界书。${item.reason ? `（${item.reason}）` : ''}`;
     if (item.binding === 'failed') return `「${item.targetName}」已建好，挂到角色卡时出错：${item.reason || '未知错误'}，请手动挂载。`;
     return '';
+  }
+
+  function isSameCharacter(character: { id: string; name: string }): boolean {
+    const bridge = getUiBridge();
+    const current = bridge?.runtime.services.host.getCurrentCharacter();
+    return !!current && current.id === character.id && current.name === character.name;
   }
 
   async function mountSelected(enableTakeover?: (bookNames: string[]) => Promise<boolean>): Promise<boolean> {
@@ -218,19 +324,77 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
       const results: FavoriteMountItemResult_ACU[] = [];
 
       for (const sourceName of ordered) {
-        const targetName = `${character.name} - ${sourceName}`;
+        // Baseline naming: `${sanitize(source)}-${sanitize(character)}`.
+        const targetName = buildMountedFavoriteWorldbookName(sourceName, character.name);
+        // Copies made by an earlier rewrite build used the reversed,
+        // unsanitised `${character} - ${source}` name — recognise them so
+        // upgrading users are offered keep/overwrite instead of a duplicate.
+        const legacyTargetName = buildLegacyReversedMountedName(sourceName, character.name);
+        const existingName = available.has(targetName)
+          ? targetName
+          : (available.has(legacyTargetName) ? legacyTargetName : undefined);
+        let effectiveTargetName = targetName;
         let copy: FavoriteMountItemResult_ACU['copy'] = 'created';
         let binding: FavoriteMountItemResult_ACU['binding'] = 'unavailable';
 
-        if (available.has(targetName)) {
-          const decision = await resolveExisting(targetName, sourceName);
+        const loadCleanSourceEntries = async (): Promise<WorldbookEntryRecord[] | null> => {
+          const resolvedSource = await host.resolveRawWorldbookName(sourceName);
+          if (!resolvedSource) return null;
+          const sourceEntries = await host.getWorldbookEntries(resolvedSource);
+          return buildFavoriteCopyEntries(sourceEntries);
+        };
+
+        if (existingName) {
+          effectiveTargetName = existingName;
+          const decision = await resolveExisting(existingName, sourceName);
           if (decision === 'skip') {
-            results.push({ sourceName, targetName, copy: 'skipped', binding: 'skipped' });
+            results.push({ sourceName, targetName: existingName, copy: 'skipped', binding: 'skipped' });
             continue;
           }
           if (decision === 'overwrite') {
-            const entries = await host.getWorldbookEntries(sourceName);
-            await host.setWorldbookEntries(targetName, entries);
+            const cleaned = await loadCleanSourceEntries();
+            if (cleaned === null) {
+              results.push({
+                sourceName,
+                targetName: existingName,
+                copy: 'failed',
+                binding: 'skipped',
+                reason: `找不到常用世界书「${sourceName}」，它可能已被删除或改名。`,
+              });
+              continue;
+            }
+            // Full-replace semantics: drop target-only stale entries first,
+            // then upsert the cleaned source — never leave deleted source
+            // entries behind in the copy.
+            const existingEntries = await host.getWorldbookEntries(existingName).catch((): WorldbookEntryRecord[] => []);
+            const cleanedUids = new Set(cleaned.map(entry => String(entry.uid)));
+            const staleUids = existingEntries
+              .map(entry => entry.uid)
+              .filter(uid => !cleanedUids.has(String(uid)));
+            if (staleUids.length > 0) {
+              const deleted = await host.deleteWorldbookEntries(existingName, staleUids);
+              if (!deleted) {
+                results.push({
+                  sourceName,
+                  targetName: existingName,
+                  copy: 'failed',
+                  binding: 'skipped',
+                  reason: '删除副本中已失效的旧条目失败',
+                });
+                continue;
+              }
+            }
+            const saved = await host.setWorldbookEntries(existingName, cleaned);
+            if (!saved) {
+              results.push({
+                sourceName,
+                targetName: existingName,
+                copy: 'failed',
+                binding: 'skipped',
+                reason: '覆盖副本世界书失败',
+              });
+              continue;
+            }
             copy = 'overwritten';
           } else {
             copy = 'kept';
@@ -246,8 +410,18 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
             });
             continue;
           }
-          const sourceEntries = await host.getWorldbookEntries(sourceName);
-          const created = await host.createWorldbook(targetName, sourceEntries);
+          const cleaned = await loadCleanSourceEntries();
+          if (cleaned === null) {
+            results.push({
+              sourceName,
+              targetName,
+              copy: 'failed',
+              binding: 'skipped',
+              reason: `找不到常用世界书「${sourceName}」，它可能已被删除或改名。`,
+            });
+            continue;
+          }
+          const created = await host.createWorldbook(targetName, cleaned);
           if (!created) {
             results.push({
               sourceName,
@@ -258,23 +432,36 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
             });
             continue;
           }
+          available.add(targetName);
           copy = 'created';
         }
 
-        if (attached.has(targetName)) {
+        if (attached.has(effectiveTargetName)) {
           binding = 'already';
         } else if (typeof host.bindWorldbookToCharacter === 'function') {
+          // The confirm dialogs above give the user time to switch cards;
+          // never bind into a different character than the one captured.
+          if (!isSameCharacter(character)) {
+            results.push({
+              sourceName,
+              targetName: effectiveTargetName,
+              copy,
+              binding: 'unavailable',
+              reason: '角色卡已切换，未自动挂载',
+            });
+            continue;
+          }
           try {
-            const ok = await host.bindWorldbookToCharacter(targetName);
+            const ok = await host.bindWorldbookToCharacter(effectiveTargetName);
             binding = ok ? 'bound' : 'unavailable';
             if (ok) {
-              attached.add(targetName);
+              attached.add(effectiveTargetName);
             }
           } catch (bindError: unknown) {
             binding = 'failed';
             results.push({
               sourceName,
-              targetName,
+              targetName: effectiveTargetName,
               copy,
               binding,
               reason: bindError instanceof Error ? bindError.message : String(bindError),
@@ -282,7 +469,7 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
             continue;
           }
         }
-        results.push({ sourceName, targetName, copy, binding });
+        results.push({ sourceName, targetName: effectiveTargetName, copy, binding });
       }
 
       const mounted = results.filter(item => item.binding === 'bound' || item.binding === 'already');

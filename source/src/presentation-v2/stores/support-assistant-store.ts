@@ -47,7 +47,10 @@ export interface SupportAssistantSettings {
 export interface SupportConnectionTestResult {
   ok: boolean;
   elapsedMs: number;
+  latencyMs?: number;
   model?: string;
+  /** The model's actual reply text (template renders it when present). */
+  reply?: string;
   note?: string;
   error?: string;
 }
@@ -56,6 +59,7 @@ export interface SupportOfflineErrorItem {
   id: number;
   timestamp: number;
   message: string;
+  tag: string;
   hint: LogErrorHint | null;
 }
 
@@ -80,6 +84,8 @@ interface SupportAssistantState {
   sending: boolean;
   agentStatusText: string;
   abortController: AbortController | null;
+  /** Bumped on stop/clear so late responses from discarded requests are ignored. */
+  conversationGeneration: number;
   testingConnection: boolean;
   testResult: SupportConnectionTestResult | null;
   fetchingModels: boolean;
@@ -205,19 +211,32 @@ function readSettingsFromRuntime(): SupportAssistantSettings {
   return normalizeSettings(raw);
 }
 
-function persistSettings(next: SupportAssistantSettings): boolean {
-  fallbackSettings = {
-    ...next,
-    customApiConfig: { ...next.customApiConfig },
-  };
-  if (getUiBridge()) {
-    void writeSectionToSettings<SupportAssistantSettings>(
+function cloneSettingsValue(settings: SupportAssistantSettings): SupportAssistantSettings {
+  return { ...settings, customApiConfig: { ...settings.customApiConfig } };
+}
+
+let settingsPersistQueue: Promise<unknown> = Promise.resolve();
+
+/** Serialized settings persistence: resolves only after the write lands (or fails). */
+function persistSettings(next: SupportAssistantSettings): Promise<boolean> {
+  const run = async (): Promise<boolean> => {
+    if (!getUiBridge()) {
+      fallbackSettings = cloneSettingsValue(next);
+      return true;
+    }
+    const ok = await writeSectionToSettings<SupportAssistantSettings>(
       SECTION_KEY,
-      () => ({ ...next, customApiConfig: { ...next.customApiConfig } }),
+      () => cloneSettingsValue(next),
       makeDefaultSettings(),
     );
-  }
-  return true;
+    if (ok) {
+      fallbackSettings = cloneSettingsValue(next);
+    }
+    return ok;
+  };
+  const queued = settingsPersistQueue.then(run, run);
+  settingsPersistQueue = queued.then((): undefined => undefined, (): undefined => undefined);
+  return queued;
 }
 
 function getUiModeLabel(): string {
@@ -238,6 +257,7 @@ function collectRecentOfflineErrors(limit = 5): SupportOfflineErrorItem[] {
       id: entry.id,
       timestamp: entry.timestamp,
       message: entry.message,
+      tag: '运行日志',
       hint: resolveLogErrorHint({
         level: entry.level,
         tag: 'UnbirthDB',
@@ -294,7 +314,7 @@ function resolveApiTarget(settings: SupportAssistantSettings): { ok: true; label
     return { ok: true, label: `预设：${preset.name}`, model: preset.model };
   }
   if (settings.apiPresetName) {
-    return { ok: true, label: `预设：${settings.apiPresetName}`, model: '' };
+    return { ok: false, error: '所选 API 预设已不存在，请重新选择。' };
   }
   return { ok: false, error: '尚未配置可用 API 预设。' };
 }
@@ -307,6 +327,7 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
     sending: false,
     agentStatusText: '',
     abortController: null,
+    conversationGeneration: 0,
     testingConnection: false,
     testResult: null,
     fetchingModels: false,
@@ -350,21 +371,32 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
       this.recentErrors = collectRecentOfflineErrors(5);
     },
 
-    updateSettings(patch: Partial<Omit<SupportAssistantSettings, 'customApiConfig'>>): boolean {
+    async updateSettings(patch: Partial<Omit<SupportAssistantSettings, 'customApiConfig'>>): Promise<boolean> {
+      const previous = cloneSettingsValue(this.settings);
       const next = normalizeSettings({
         ...this.settings,
         ...patch,
         customApiConfig: this.settings.customApiConfig,
       });
       this.settings = next;
-      const saved = persistSettings(next);
-      if (saved && next.includeDiagnostics) {
+      const saved = await persistSettings(next);
+      if (!saved) {
+        this.settings = previous;
+        try {
+          useToastStore().error('保存客服设置失败，已恢复上次配置。', { muteable: false });
+        } catch {
+          // Toast unavailable outside a mounted app; rollback already applied.
+        }
+        return false;
+      }
+      if (next.includeDiagnostics) {
         this.refreshContext();
       }
-      return saved;
+      return true;
     },
 
-    updateCustomApiConfig(patch: Partial<SupportCustomApiConfig>): boolean {
+    async updateCustomApiConfig(patch: Partial<SupportCustomApiConfig>): Promise<boolean> {
+      const previous = cloneSettingsValue(this.settings);
       const next = normalizeSettings({
         ...this.settings,
         customApiConfig: {
@@ -373,15 +405,32 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
         },
       });
       this.settings = next;
-      return persistSettings(next);
+      const saved = await persistSettings(next);
+      if (!saved) {
+        this.settings = previous;
+        try {
+          useToastStore().error('保存客服设置失败，已恢复上次配置。', { muteable: false });
+        } catch {
+          // Toast unavailable outside a mounted app; rollback already applied.
+        }
+        return false;
+      }
+      return true;
     },
 
     clearConversation(): void {
-      if (this.sending) this.stopRequest();
+      this.conversationGeneration += 1;
+      if (this.abortController) {
+        this.abortController.abort();
+        this.abortController = null;
+      }
+      this.sending = false;
+      this.agentStatusText = '';
       this.messages = [];
     },
 
     stopRequest(): void {
+      this.conversationGeneration += 1;
       if (this.abortController) {
         this.abortController.abort();
         this.abortController = null;
@@ -425,14 +474,42 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
       this.abortController = controller;
       this.sending = true;
       this.agentStatusText = 'AI 客服正在分析问题并判断需要查阅的知识专题…';
+      const generation = this.conversationGeneration;
+      const isStale = (): boolean => generation !== this.conversationGeneration;
 
       try {
-        const result = await bridge.runtime.services.supportAssistant.ask({
+        // Persist first, then hand the domain an explicit settings snapshot:
+        // asking right after editing config must never read the stale
+        // settings-domain copy.
+        await persistSettings(cloneSettingsValue(this.settings));
+        if (isStale()) return;
+        const support = bridge.runtime.services.supportAssistant as unknown as {
+          ask: (request: {
+            question: string;
+            history: readonly { role: 'user' | 'assistant'; content: string }[];
+            diagnosticsProvider?: () => Record<string, unknown>;
+            signal?: AbortSignal;
+            settingsOverride?: SupportAssistantSettings;
+          }) => Promise<{
+            ok: boolean;
+            reply: string;
+            consultedTopics: readonly string[];
+            diagnosticsAttached: boolean;
+            error?: string;
+            rounds?: number;
+            apiLabel?: string;
+            model?: string;
+            usage?: AiUsageMetadata;
+          }>;
+        };
+        const result = await support.ask({
           question,
           history,
           diagnosticsProvider: this.settings.includeDiagnostics ? () => buildDiagnosticsSnapshot().raw : undefined,
           signal: controller.signal,
+          settingsOverride: cloneSettingsValue(this.settings),
         });
+        if (isStale()) return;
 
         if (!result.ok) {
           throw new Error(result.error || 'AI 客服请求失败。');
@@ -448,12 +525,14 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
           content: result.reply,
           createdAt: Date.now(),
           matchedTopics: result.consultedTopics.map(id => ({ id, title: titleById.get(id) ?? id })),
-          lookupRounds: result.consultedTopics.length > 0 ? 1 : 0,
+          lookupRounds: result.rounds ?? (result.consultedTopics.length > 0 ? 1 : 0),
           usedDiagnostics: result.diagnosticsAttached,
-          apiLabel: target.ok ? target.label : '',
-          model: target.ok ? target.model : '',
+          apiLabel: result.apiLabel || (target.ok ? target.label : ''),
+          model: result.model || (target.ok ? target.model : ''),
+          usage: result.usage,
         });
       } catch (error) {
+        if (isStale()) return;
         if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
           this.messages.push({
             id: nextMessageId(),
@@ -476,9 +555,11 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
         if (this.abortController === controller) {
           this.abortController = null;
         }
-        this.sending = false;
-        this.agentStatusText = '';
-        this.refreshContext();
+        if (!isStale()) {
+          this.sending = false;
+          this.agentStatusText = '';
+          this.refreshContext();
+        }
       }
     },
 
@@ -525,9 +606,11 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
         const mapped: SupportConnectionTestResult = {
           ok: res.ok,
           elapsedMs: res.latencyMs,
+          latencyMs: res.latencyMs,
           model: res.model,
+          reply,
           ...(res.ok
-            ? { note: reply ? `连接成功（${res.latencyMs}ms）` : EMPTY_REPLY_TEST_NOTE }
+            ? { note: reply ? '连接成功' : EMPTY_REPLY_TEST_NOTE }
             : { error: res.error || '连接测试失败' }),
         };
         this.testResult = mapped;

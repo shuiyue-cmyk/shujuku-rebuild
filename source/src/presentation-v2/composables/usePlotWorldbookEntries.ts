@@ -114,9 +114,17 @@ export function usePlotWorldbookEntries() {
         const visibleBookEntries = bookEntries.filter(entry =>
           isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook),
         );
-        const visibleUidSet = new Set(visibleBookEntries.map(entry => String(entry.uid)));
+        const visibleUidSet = new Set<string>();
+        for (const entry of visibleBookEntries) {
+          visibleUidSet.add(String(entry.uid));
+          // Stored selections use the numeric UI uid; include that form too
+          // so string-uid entries are not cleaned away on every load.
+          visibleUidSet.add(String(toNumericWorldbookUid(entry.uid)));
+        }
 
-        const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
+        // Only an actual read failure is unreliable — a legitimately empty
+        // book (0 entries) must initialise/clean like any other book.
+        const readUnreliable = failedBooks.has(bookName);
         if (readUnreliable) {
           // 保持原样
         } else if (typeof enabledEntries[bookName] === 'undefined') {
@@ -181,6 +189,9 @@ export function usePlotWorldbookEntries() {
     } catch (e: unknown) {
       if (seq !== loadSeq) return;
       getUiLogger().error('[ACU-V2] usePlotWorldbookEntries loadEntries failed', e);
+      // Clear stale groups so the previous book's entries cannot be
+      // operated on while the panel shows an error.
+      groups.value = [];
       error.value = e instanceof Error ? e.message : '加载条目失败';
       status.value = 'error';
     }

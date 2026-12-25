@@ -15,6 +15,8 @@ export interface PlotPromptSegment {
   mainSlot?: 'A' | 'B' | '';
   isMain?: boolean;
   isMain2?: boolean;
+  /** Unknown raw segment fields (legacy id/name, custom markers), preserved verbatim on save. */
+  extra?: Record<string, unknown>;
 }
 
 export interface PlotTaskAgentControlDraft {
@@ -27,6 +29,8 @@ export interface PlotTaskAgentControlDraft {
   preferredOrder?: number;
   dependsOnTaskIds: string[];
   blocksTaskIds: string[];
+  /** Unknown raw agentControl fields, preserved verbatim on save. */
+  extra?: Record<string, unknown>;
 }
 
 export interface PlotTaskDraft {
@@ -46,11 +50,59 @@ export interface PlotTaskDraft {
   description: string;
   triggerWhen: string;
   agentControl: PlotTaskAgentControlDraft;
+  /** Raw per-task API preset name (`taskApiPreset`/`presetId`), preserved on save. */
+  taskApiPreset?: string;
+  /** Unknown raw task fields (custom keys, loopSettings, ...), preserved verbatim on save. */
+  rawExtras?: Record<string, unknown>;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+function cloneLosslessField(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(item => cloneLosslessField(item));
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = cloneLosslessField(entry);
+    return out;
+  }
+  return value;
+}
+
+/** Copies every raw key not managed by the draft shape, deep-cloned, so nothing user-authored is dropped on save. */
+function collectRawExtras(
+  raw: Record<string, unknown>,
+  managedKeys: ReadonlySet<string>,
+): Record<string, unknown> {
+  const extras: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (managedKeys.has(key) || value === undefined) continue;
+    extras[key] = cloneLosslessField(value);
+  }
+  return extras;
+}
+
+const SEGMENT_MANAGED_KEYS: ReadonlySet<string> = new Set([
+  'role', 'content', 'deletable', 'mainSlot', 'isMain', 'isMain2',
+]);
+
+const AGENT_CONTROL_MANAGED_KEYS: ReadonlySet<string> = new Set([
+  'enabled', 'selectable', 'defaultSelected', 'allowSequential', 'allowParallel',
+  'preferredStage', 'preferredOrder', 'dependsOnTaskIds', 'blocksTaskIds',
+]);
+
+/**
+ * Keys the draft owns (or supersedes via promptGroup/minLength/taskApiPreset).
+ * Everything else on the raw task rides along in `rawExtras` untouched.
+ */
+const TASK_MANAGED_KEYS: ReadonlySet<string> = new Set([
+  'id', 'name', 'enabled', 'promptGroup', 'extractTags', 'extractInjectTags',
+  'allowEmptyTags', 'finalDirectiveTemplate', 'minLength', 'minResponseLength',
+  'maxRetries', 'mergeStrategy', 'stage', 'phase', 'order', 'description',
+  'triggerWhen', 'agentControl', 'taskApiPreset', 'presetId', 'apiPresetId',
+  'prompt', 'systemPrompt', 'content',
+]);
 
 function normalizeRoleString(role: unknown): string {
   const r = String(role ?? '').trim();
@@ -79,6 +131,7 @@ function cloneSegments(group: unknown): PlotPromptSegment[] {
     group.map((seg) => {
       const rec = isPlainRecord(seg) ? seg : {};
       const slotRaw = String(rec.mainSlot ?? '').toUpperCase();
+      const extra = collectRawExtras(rec, SEGMENT_MANAGED_KEYS);
       return {
         role: normalizeRoleString(rec.role),
         content: typeof rec.content === 'string' ? rec.content : '',
@@ -86,6 +139,7 @@ function cloneSegments(group: unknown): PlotPromptSegment[] {
         mainSlot: slotRaw === 'A' ? 'A' : (slotRaw === 'B' ? 'B' : ''),
         isMain: !!rec.isMain,
         isMain2: !!rec.isMain2,
+        ...(Object.keys(extra).length > 0 ? { extra } : {}),
       };
     }),
   );
@@ -132,6 +186,8 @@ function cloneAgentControl(value: unknown): PlotTaskAgentControlDraft {
   const prefOrder = Number(source.preferredOrder);
   if (Number.isFinite(prefStage) && prefStage > 0) control.preferredStage = Math.trunc(prefStage);
   if (Number.isFinite(prefOrder) && prefOrder >= 0) control.preferredOrder = Math.trunc(prefOrder);
+  const extra = collectRawExtras(source, AGENT_CONTROL_MANAGED_KEYS);
+  if (Object.keys(extra).length > 0) control.extra = extra;
   return control;
 }
 
@@ -162,6 +218,15 @@ function taskFromRaw(raw: unknown, index = 0): PlotTaskDraft {
     description: typeof rec.description === 'string' ? rec.description : '',
     triggerWhen: typeof rec.triggerWhen === 'string' ? rec.triggerWhen : '',
     agentControl: cloneAgentControl(rec.agentControl),
+    taskApiPreset: String(
+      rec.taskApiPreset
+      ?? rec.presetId
+      ?? rec.apiPresetId
+      ?? vnextTask?.taskApiPreset
+      ?? vnextTask?.presetId
+      ?? '',
+    ),
+    rawExtras: collectRawExtras(rec, TASK_MANAGED_KEYS),
   };
 }
 
@@ -203,6 +268,8 @@ function makeDefaultTask(index: number, existing: readonly PlotTaskDraft[] = [])
       dependsOnTaskIds: [],
       blocksTaskIds: [],
     },
+    taskApiPreset: '',
+    rawExtras: {},
   };
 }
 
@@ -338,38 +405,58 @@ export function usePlotTaskEditing() {
   /** 序列化整套 tasks + finalDirective，写回到 preset.raw 上。 */
   function serializeIntoPresetRaw(rawPreset: Record<string, unknown>): Record<string, unknown> {
     const out: Record<string, unknown> = { ...rawPreset };
-    out.plotTasks = tasks.value.map((t, i) => ({
-      id: t.id,
-      name: t.name,
-      enabled: t.enabled,
-      promptGroup: t.promptGroup.map(seg => ({
-        role: seg.role,
-        content: seg.content,
-        deletable: seg.deletable !== false,
-        ...(seg.mainSlot ? { mainSlot: seg.mainSlot } : {}),
-        ...(seg.mainSlot === 'A' ? { isMain: true } : {}),
-        ...(seg.mainSlot === 'B' ? { isMain2: true } : {}),
-      })),
-      extractTags: t.extractTags,
-      extractInjectTags: t.extractInjectTags,
-      allowEmptyTags: t.allowEmptyTags === true,
-      finalDirectiveTemplate: t.finalDirectiveTemplate,
-      minLength: t.minLength,
-      maxRetries: t.maxRetries,
-      mergeStrategy: t.mergeStrategy,
-      stage: t.stage,
-      order: i,
-      description: t.description,
-      triggerWhen: t.triggerWhen,
-      agentControl: {
-        ...t.agentControl,
-        dependsOnTaskIds: cloneStringArray(t.agentControl?.dependsOnTaskIds),
-        blocksTaskIds: cloneStringArray(t.agentControl?.blocksTaskIds),
-        ...(Number.isFinite(t.agentControl?.preferredStage) ? { preferredStage: Math.trunc(Number(t.agentControl.preferredStage)) } : {}),
-        ...(Number.isFinite(t.agentControl?.preferredOrder) ? { preferredOrder: Math.trunc(Number(t.agentControl.preferredOrder)) } : {}),
-      },
-    }));
+    out.plotTasks = tasks.value.map((t, i) => {
+      const { extra: agentExtra, ...agentKnown } = t.agentControl ?? {
+        enabled: false,
+        selectable: true,
+        defaultSelected: false,
+        allowSequential: true,
+        allowParallel: true,
+        dependsOnTaskIds: [],
+        blocksTaskIds: [],
+      };
+      return {
+        // Unknown raw task fields first, so managed fields below always win.
+        ...(t.rawExtras ? cloneLosslessField(t.rawExtras) as Record<string, unknown> : {}),
+        id: t.id,
+        name: t.name,
+        enabled: t.enabled,
+        promptGroup: t.promptGroup.map(seg => ({
+          ...(seg.extra ? cloneLosslessField(seg.extra) as Record<string, unknown> : {}),
+          role: seg.role,
+          content: seg.content,
+          deletable: seg.deletable !== false,
+          ...(seg.mainSlot ? { mainSlot: seg.mainSlot } : {}),
+          ...(seg.isMain === true || seg.mainSlot === 'A' ? { isMain: true } : {}),
+          ...(seg.isMain2 === true || seg.mainSlot === 'B' ? { isMain2: true } : {}),
+        })),
+        extractTags: t.extractTags,
+        extractInjectTags: t.extractInjectTags,
+        allowEmptyTags: t.allowEmptyTags === true,
+        finalDirectiveTemplate: t.finalDirectiveTemplate,
+        minLength: t.minLength,
+        minResponseLength: t.minLength,
+        maxRetries: t.maxRetries,
+        mergeStrategy: t.mergeStrategy,
+        stage: t.stage,
+        order: i,
+        description: t.description,
+        triggerWhen: t.triggerWhen,
+        ...(t.taskApiPreset ? { taskApiPreset: t.taskApiPreset } : {}),
+        agentControl: {
+          ...(agentExtra ? cloneLosslessField(agentExtra) as Record<string, unknown> : {}),
+          ...agentKnown,
+          dependsOnTaskIds: cloneStringArray(t.agentControl?.dependsOnTaskIds),
+          blocksTaskIds: cloneStringArray(t.agentControl?.blocksTaskIds),
+          ...(Number.isFinite(t.agentControl?.preferredStage) ? { preferredStage: Math.trunc(Number(t.agentControl.preferredStage)) } : {}),
+          ...(Number.isFinite(t.agentControl?.preferredOrder) ? { preferredOrder: Math.trunc(Number(t.agentControl.preferredOrder)) } : {}),
+        },
+      };
+    });
     out.finalSystemDirective = finalDirective.value;
+    // The UI edits `plotTasks`; drop a stale domain-shaped duplicate so the
+    // two arrays can never diverge on the next load.
+    delete out.tasks;
     return out;
   }
 

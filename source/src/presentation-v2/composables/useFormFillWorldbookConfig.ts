@@ -39,8 +39,8 @@ function readDefaultWorldbookConfig(): Record<string, unknown> {
   return isPlainRecord(raw) ? { ...raw } : { source: 'character', manualSelection: [], enabledEntries: {} };
 }
 
-function persistDefaultWorldbookConfig(updater: (current: Record<string, unknown>) => Record<string, unknown>): void {
-  void writeSectionToSettings<Record<string, unknown>>(
+function persistDefaultWorldbookConfig(updater: (current: Record<string, unknown>) => Record<string, unknown>): Promise<boolean> {
+  return writeSectionToSettings<Record<string, unknown>>(
     WORLDBOOK_CONFIG_SECTION_KEY,
     (current) => updater(isPlainRecord(current) ? { ...current } : {}),
     { source: 'character', manualSelection: [], enabledEntries: {} },
@@ -76,29 +76,41 @@ export function useFormFillWorldbookConfig(getConfig?: WorldbookSourceConfigRead
   }
 
   function setSource(next: FormFillWorldbookSource): void {
+    const previous = source.value;
     if (getConfig) {
       const cfg = getConfig();
       cfg.source = next;
       saveCustomConfigIfNeeded(getConfig, cfg);
     } else {
-      persistDefaultWorldbookConfig(current => ({ ...current, source: next }));
+      void persistDefaultWorldbookConfig(current => ({ ...current, source: next })).then(ok => {
+        if (!ok && source.value === next) {
+          source.value = previous;
+        }
+      });
     }
     source.value = next;
   }
 
   function setManualSelection(names: string[]): void {
     const next = normalizeSelection(names);
+    const previousSource = source.value;
+    const previousSelection = manualSelection.value.slice();
     if (getConfig) {
       const cfg = getConfig();
       cfg.source = 'manual';
       cfg.manualSelection = next;
       saveCustomConfigIfNeeded(getConfig, cfg);
     } else {
-      persistDefaultWorldbookConfig(current => ({
+      void persistDefaultWorldbookConfig(current => ({
         ...current,
         source: 'manual',
         manualSelection: next,
-      }));
+      })).then(ok => {
+        if (!ok && manualSelection.value.join('\n') === next.join('\n')) {
+          source.value = previousSource;
+          manualSelection.value = previousSelection;
+        }
+      });
     }
     source.value = 'manual';
     manualSelection.value = [...next];

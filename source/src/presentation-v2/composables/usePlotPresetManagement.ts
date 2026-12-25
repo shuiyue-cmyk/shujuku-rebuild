@@ -9,7 +9,6 @@ import { computed, reactive, ref } from 'vue';
 import {
   exportPlotPresetJson,
   importPlotPresetJson,
-  normalizePlotPreset,
 } from '../../domain/plot/plot-presets';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
@@ -85,6 +84,19 @@ function defaultRawPreset(): Record<string, unknown> {
   return getDefaultPlotPresetRawForV2();
 }
 
+/**
+ * Tasks array of a raw preset in either shape: the UI shape (`plotTasks`)
+ * or the domain shape (`tasks`, e.g. presets imported through the public
+ * API). Reading only `plotTasks` would silently replace a domain-shaped
+ * preset's tasks with a fresh default task on edit.
+ */
+function rawTasksOf(raw: Record<string, unknown> | null | undefined): unknown[] {
+  if (!raw) return [];
+  if (Array.isArray(raw['plotTasks'])) return raw['plotTasks'] as unknown[];
+  if (Array.isArray(raw['tasks'])) return raw['tasks'] as unknown[];
+  return [];
+}
+
 function uniquePresetName(baseName: string, names: string[]): string {
   const normalizedBase = String(baseName || '').trim();
   if (!normalizedBase) return '';
@@ -118,6 +130,37 @@ function normalizeRulePairs(rules: unknown, legacyTags: unknown): PlotContextRul
     dedup.add(key);
     normalized.push({ start, end });
   };
+
+  // Domain-normalized presets persist rules as a JSON string; presets saved
+  // by older builds may carry a single `start|end` pipe string. Parse both
+  // back into pairs instead of dropping them (they feed the legacy-tag
+  // fallback only when genuinely absent).
+  if (typeof rules === 'string') {
+    const text = rules.trim();
+    if (text.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          for (const rule of parsed) {
+            if (typeof rule === 'string') {
+              const parts = rule.split('|');
+              if (parts.length >= 2) pushRule(parts.shift(), parts.join('|'));
+              continue;
+            }
+            if (rule && typeof rule === 'object') {
+              const rec = rule as Record<string, unknown>;
+              pushRule(rec.start ?? rec.begin ?? rec.open, rec.end ?? rec.close ?? rec.finish);
+            }
+          }
+        }
+      } catch {
+        // fall through to the legacy-tag fallback below
+      }
+    } else if (text.includes('|')) {
+      const parts = text.split('|');
+      pushRule(parts.shift(), parts.join('|'));
+    }
+  }
 
   if (Array.isArray(rules)) {
     for (const rule of rules) {
@@ -199,7 +242,7 @@ export function usePlotPresetManagement() {
   const presetMeta = computed<PlotPresetMeta[]>(() =>
     store.presets.map(p => ({
       name: p.name,
-      taskCount: Array.isArray(p.raw?.plotTasks) ? p.raw.plotTasks.length : 0,
+      taskCount: rawTasksOf(p.raw).length,
     })),
   );
 
@@ -254,7 +297,7 @@ export function usePlotPresetManagement() {
     contextRules.excludeRules = normalizeRulePairs(raw.contextExcludeRules, raw.contextExcludeTags || '');
     Object.assign(draftRates, readDraftRates(raw));
     taskEditing.loadFromRaw(
-      Array.isArray(raw.plotTasks) ? raw.plotTasks : [],
+      rawTasksOf(raw),
       typeof raw.finalSystemDirective === 'string' ? raw.finalSystemDirective : '',
     );
     error.value = '';
@@ -268,13 +311,13 @@ export function usePlotPresetManagement() {
     resetDraft();
     originalName.value = target.name;
     draftMeta.name = target.name;
-    draftMeta.taskApiPreset = '';
+    draftMeta.taskApiPreset = String(target.raw?.taskApiPreset ?? target.raw?.presetId ?? '');
     draftRaw.value = JSON.parse(JSON.stringify(target.raw || {})) as Record<string, unknown>;
     contextRules.extractRules = normalizeRulePairs(target.raw?.contextExtractRules, target.raw?.contextExtractTags || '');
     contextRules.excludeRules = normalizeRulePairs(target.raw?.contextExcludeRules, target.raw?.contextExcludeTags || '');
     Object.assign(draftRates, readDraftRates(target.raw || null));
     taskEditing.loadFromRaw(
-      Array.isArray(target.raw?.plotTasks) ? target.raw.plotTasks : [],
+      rawTasksOf(target.raw),
       typeof target.raw?.finalSystemDirective === 'string' ? target.raw.finalSystemDirective : '',
     );
     error.value = '';
@@ -332,7 +375,7 @@ export function usePlotPresetManagement() {
     draftRates[field] = coercePlotRate(field, value);
   }
 
-  function saveDraft(): boolean {
+  async function saveDraft(): Promise<boolean> {
     if (!validate()) return false;
     const merged = taskEditing.serializeIntoPresetRaw(draftRaw.value || {});
     const name = String(draftMeta.name || '').trim();
@@ -342,17 +385,19 @@ export function usePlotPresetManagement() {
     writeDraftRates(merged, draftRates);
     delete merged.contextExtractTags;
     delete merged.contextExcludeTags;
-
-    const ok = store.savePreset({ name, raw: merged }, originalName.value);
-    if (!ok) {
-      error.value = '预设保存失败。';
-      return false;
+    if (draftMeta.taskApiPreset) {
+      merged.taskApiPreset = draftMeta.taskApiPreset;
     }
 
-    const bridge = getUiBridge();
-    const vnextPreset = normalizePlotPreset(merged, name);
-    if (bridge && vnextPreset) {
-      void bridge.runtime.services.plot.upsertPreset(vnextPreset);
+    // Single authoritative write path: the store persists the raw preset
+    // and mirrors it to the domain itself (awaited, failure-checked). Do
+    // NOT upsert a normalized copy here — that second queued write used to
+    // overwrite the raw promptPresets entry with a lossy tasks-shaped
+    // normalization and report success regardless of its result.
+    const ok = await store.savePreset({ name, raw: merged }, originalName.value);
+    if (!ok) {
+      error.value = '预设保存失败，请检查后重试。';
+      return false;
     }
 
     drawerView.value = 'manage';
@@ -361,13 +406,9 @@ export function usePlotPresetManagement() {
     return true;
   }
 
-  function deletePreset(name: string): boolean {
-    const ok = store.deletePreset(name);
-    const bridge = getUiBridge();
-    if (ok && bridge) {
-      void bridge.runtime.services.plot.deletePreset(name);
-    }
-    return ok;
+  async function deletePreset(name: string): Promise<boolean> {
+    // The store awaits persistence and mirrors the deletion to the domain.
+    return store.deletePreset(name);
   }
 
   async function importFromJsonText(text: string): Promise<boolean> {
@@ -381,20 +422,33 @@ export function usePlotPresetManagement() {
       });
       if (!confirmed) return false;
     }
-    const result = store.importPresetFromJson(text);
+    let result = await store.importPresetFromJson(text);
     if (!result) {
-      // Fallback: try vnext strict single-preset import format.
+      // Fallback: try vnext strict single-preset import format (a bare
+      // object instead of the exported array). Route it through the same
+      // store write path — in UI shape (`plotTasks`) — instead of writing
+      // only to the domain mirror, and honor the awaited result.
       const vnextResult = importPlotPresetJson(text);
-      const bridge = getUiBridge();
-      if (vnextResult.ok && bridge) {
-        await bridge.runtime.services.plot.upsertPreset(vnextResult.preset);
-        toast.success('剧情推进预设 JSON 已导入。', { muteable: false });
-        return true;
+      if (!vnextResult.ok) {
+        error.value = '导入失败：JSON 无效或缺少 name 字段。';
+        return false;
       }
-      error.value = '导入失败：JSON 无效或缺少 name 字段。';
-      return false;
+      const parsedPreset = JSON.parse(JSON.stringify(vnextResult.preset)) as Record<string, unknown>;
+      const domainTasks = parsedPreset['tasks'];
+      delete parsedPreset['tasks'];
+      if (Array.isArray(domainTasks)) parsedPreset['plotTasks'] = domainTasks;
+      const saved = await store.savePreset(
+        { name: vnextResult.preset.name, raw: parsedPreset },
+        vnextResult.preset.name,
+      );
+      if (!saved) {
+        error.value = '导入失败：预设保存失败，请重试。';
+        return false;
+      }
+      result = vnextResult.preset.name;
     }
-    if (!store.setActivePresetForCurrentChat(result)) {
+    const activated = await store.setActivePresetForCurrentChat(result);
+    if (!activated) {
       error.value = '已保存到预设库，但无法切换为当前聊天预设。可在下拉框手动选择。';
       return false;
     }

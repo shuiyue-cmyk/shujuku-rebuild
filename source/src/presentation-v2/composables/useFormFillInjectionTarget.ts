@@ -35,12 +35,24 @@ function readInjectionTarget(): string {
   return isPlainRecord(cfg) ? normalizeTarget(cfg.injectionTarget) : 'character';
 }
 
-async function persistInjectionTarget(nextTarget: string): Promise<void> {
-  await writeSectionToSettings<Record<string, unknown>>(
+async function persistInjectionTarget(nextTarget: string): Promise<boolean> {
+  return writeSectionToSettings<Record<string, unknown>>(
     WORLDBOOK_CONFIG_SECTION_KEY,
     current => ({ ...(isPlainRecord(current) ? current : {}), injectionTarget: nextTarget }),
     { injectionTarget: 'character' },
   );
+}
+
+function readHiddenChronicleRowIds(): readonly string[] {
+  const bridge = getUiBridge();
+  const table = bridge?.runtime.services.table as unknown as {
+    getHiddenChronicleRowIds?: () => readonly string[];
+  } | undefined;
+  try {
+    return table?.getHiddenChronicleRowIds?.() ?? [];
+  } catch {
+    return [];
+  }
 }
 
 async function waitForCleanupSettle(): Promise<void> {
@@ -72,8 +84,14 @@ export function useFormFillInjectionTarget() {
 
   function setTarget(value: string): void {
     const next = normalizeTarget(value);
+    const previous = target.value;
     target.value = next;
-    void persistInjectionTarget(next);
+    void persistInjectionTarget(next).then(ok => {
+      if (!ok) {
+        target.value = previous;
+        toast.error('注入目标保存失败，已恢复为保存前设置。', { muteable: false });
+      }
+    });
   }
 
   async function switchTarget(value: string): Promise<void> {
@@ -102,8 +120,13 @@ export function useFormFillInjectionTarget() {
         logger.warn('Old lorebook name could not be determined, skipping cleanup.');
       }
 
+      const persisted = await persistInjectionTarget(newTargetSetting);
+      if (!persisted) {
+        target.value = oldTargetSetting;
+        toast.error('数据注入目标保存失败，已恢复为保存前设置，旧目标条目未清理。', { muteable: false });
+        return;
+      }
       target.value = newTargetSetting;
-      await persistInjectionTarget(newTargetSetting);
       logger.debug(
         `Injection target changed from "${oldTargetSetting}" to "${newTargetSetting}" for char ${getCurrentChatId()}.`,
       );
@@ -117,10 +140,14 @@ export function useFormFillInjectionTarget() {
             throw new Error('未能解析到目标世界书');
           }
           const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+          const syncOptions: { isolationKey: string } & { hiddenChronicleRowIds: readonly string[] } = {
+            isolationKey,
+            hiddenChronicleRowIds: readHiddenChronicleRowIds(),
+          };
           const syncResult = await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
             catalog,
             newLorebookName,
-            { isolationKey },
+            syncOptions,
           );
           if (!syncResult.ok) {
             throw new Error(syncResult.skippedReason || '同步条目失败');

@@ -373,7 +373,19 @@ export function useVisualizerConfigEditing() {
     withSheet(sheet => {
       if (!sheet.updateConfig || typeof sheet.updateConfig !== 'object') sheet.updateConfig = {};
       sheet.updateConfig.uiSentinel = -1;
-      sheet.updateConfig[key] = key === 'sendRowsSqlTemplate' ? stringValue(value) : intValue(value, -1);
+      if (key === 'sendRowsSqlTemplate') {
+        sheet.updateConfig[key] = stringValue(value);
+      } else if (key === 'groupId') {
+        // groupId is an untyped legacy extra: numeric input stays numeric,
+        // but a non-numeric string group must not be coerced to -1 (which
+        // would silently ungroup the sheet). sendLatestRows/sendRowsSqlTemplate
+        // and every other updateConfig field are left untouched.
+        const raw = stringValue(value).trim();
+        const asNumber = raw === '' ? NaN : Number(raw);
+        sheet.updateConfig[key] = Number.isFinite(asNumber) ? Math.trunc(asNumber) : (raw || -1);
+      } else {
+        sheet.updateConfig[key] = intValue(value, -1);
+      }
     });
   }
 
@@ -427,6 +439,15 @@ export function useVisualizerConfigEditing() {
       if (preset) next[sheetName] = preset;
       else delete next[sheetName];
       profile.sections.tableApiPresetOverridesByName = next;
+    }).then(result => {
+      if (!result.ok) {
+        toastStore.error(
+          `表级 API 预设保存失败：${result.error || '设置写入失败。'}`,
+          { muteable: false },
+        );
+      }
+    }).catch(() => {
+      toastStore.error('表级 API 预设保存失败：设置写入异常。', { muteable: false });
     });
   }
 

@@ -17,6 +17,11 @@ import { useToastStore } from '../stores/toast-store';
 export { CONTINUATION_MATERIAL_MODULE_LABELS_ACU, CONTINUATION_MATERIAL_MODULES_ACU };
 export type { ContinuationMaterialModule_ACU };
 
+export interface ContinuationMaterialCompletionView {
+  state: string;
+  modules: Record<string, string>;
+}
+
 export interface ContinuationMaterialSnapshotView {
   schemaVersion: number;
   settledThroughIndex: number;
@@ -28,7 +33,10 @@ export interface ContinuationMaterialSnapshotView {
   webRefs: Record<string, unknown>[];
   userRequirements: Record<string, unknown>[];
   revisions: Record<ContinuationMaterialModule_ACU, number>;
-  pendingFixes?: unknown[];
+  /** Always populated (possibly empty) so the materials tab never crashes on partial responses. */
+  materialCompletion: ContinuationMaterialCompletionView;
+  /** Always populated (possibly empty) so the materials tab never crashes on partial responses. */
+  pendingFixes: Array<{ module: string; attempts: number; violations: Array<{ message: string }>; lastError: string; firstFailedAtIndex: number }>;
 }
 
 export interface ContinuationMaterialFieldSnapshotView {
@@ -82,7 +90,32 @@ function createEmptySnapshot(): ContinuationMaterialSnapshotView {
     webRefs: [],
     userRequirements: [],
     revisions: createEmptyRevisions(),
+    materialCompletion: { state: 'legacy_unknown', modules: {} },
+    pendingFixes: [],
   };
+}
+
+interface ContinuationDomainSnapshotExtras {
+  getMaterialSnapshot?: (
+    requiredModules?: readonly string[],
+    chatId?: string | null,
+  ) => {
+    materials: readonly ContinuationMaterial[];
+    materialCompletion?: { state: string; modules?: Record<string, string> };
+    pendingFixes?: Array<{ module: string; attempts?: number; violations?: Array<{ message: string }>; lastError?: string; firstFailedAtIndex?: number }>;
+    revisions?: Readonly<Record<string, number>>;
+  };
+}
+
+function sanitizeWebRefUrl(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return '';
+  try {
+    const url = new URL(text);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? text : '';
+  } catch {
+    return '';
+  }
 }
 
 function readSnapshotFromVnext(
@@ -93,19 +126,59 @@ function readSnapshotFromVnext(
   snapshot.revisions = { ...revisions };
   if (!bridge) return snapshot;
 
-  const materials: readonly ContinuationMaterial[] = bridge.runtime.services.continuation.listMaterials();
-  for (const item of materials) {
+  const cont = bridge.runtime.services.continuation as unknown as ContinuationDomainSnapshotExtras;
+  let materials: readonly ContinuationMaterial[];
+  if (typeof cont.getMaterialSnapshot === 'function') {
+    const domainSnapshot = cont.getMaterialSnapshot([...CONTINUATION_MATERIAL_MODULES_ACU], getCurrentChatId() || null);
+    materials = domainSnapshot.materials ?? [];
+    if (domainSnapshot.materialCompletion) {
+      snapshot.materialCompletion = {
+        state: typeof domainSnapshot.materialCompletion.state === 'string' ? domainSnapshot.materialCompletion.state : 'legacy_unknown',
+        modules: { ...(domainSnapshot.materialCompletion.modules ?? {}) },
+      };
+    }
+    snapshot.pendingFixes = (domainSnapshot.pendingFixes ?? []).map(item => ({
+      module: String(item.module ?? ''),
+      attempts: typeof item.attempts === 'number' ? item.attempts : 0,
+      violations: (item.violations ?? []).map(v => ({ message: String(v.message ?? '') })),
+      lastError: typeof item.lastError === 'string' ? item.lastError : '',
+      firstFailedAtIndex: typeof item.firstFailedAtIndex === 'number' ? item.firstFailedAtIndex : 0,
+    })).filter(item => item.module);
+    if (domainSnapshot.revisions) {
+      for (const mod of CONTINUATION_MATERIAL_MODULES_ACU) {
+        const value = domainSnapshot.revisions[mod];
+        if (typeof value === 'number' && Number.isFinite(value)) snapshot.revisions[mod] = value;
+      }
+    }
+  } else {
+    materials = bridge.runtime.services.continuation.listMaterials();
+  }
+
+  // Structured `module:<mod>` records win over legacy plain-text repair cards;
+  // never mix card objects into a structured module array (P1-7).
+  const structuredSeen = new Set<ContinuationMaterialModule_ACU>();
+  const ordered = [...materials].sort((a, b) => {
+    const aRank = a.id === `module:${a.moduleKey}` ? 0 : 1;
+    const bRank = b.id === `module:${b.moduleKey}` ? 0 : 1;
+    return aRank - bRank;
+  });
+  for (const item of ordered) {
     const mod = item.moduleKey as ContinuationMaterialModule_ACU;
     if (!CONTINUATION_MATERIAL_MODULES_ACU.includes(mod)) continue;
     try {
       const parsed: unknown = JSON.parse(item.content);
       if (Array.isArray(parsed)) {
-        snapshot[mod] = parsed as Record<string, unknown>[];
+        if (structuredSeen.has(mod)) continue;
+        structuredSeen.add(mod);
+        snapshot[mod] = parsed
+          .filter((record): record is Record<string, unknown> => isPlainRecord(record))
+          .map(record => (mod === 'webRefs' ? { ...record, url: sanitizeWebRefUrl(record['url']) } : record));
         continue;
       }
     } catch {
-      // Fallback: expose raw content as single card record.
+      // Fall through to plain-text handling below.
     }
+    if (structuredSeen.has(mod) || snapshot[mod].length > 0) continue;
     snapshot[mod].push({
       id: item.id,
       title: item.title,
@@ -114,6 +187,37 @@ function readSnapshotFromVnext(
     });
   }
   return snapshot;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Derives per-record field presence from the actual snapshot records (never a fake empty shell). */
+function buildFieldSnapshot(
+  snapshot: ContinuationMaterialSnapshotView,
+): ContinuationMaterialFieldSnapshotView {
+  const records: ContinuationMaterialFieldSnapshotView['records'] = {};
+  for (const mod of CONTINUATION_MATERIAL_MODULES_ACU) {
+    const bucket: Record<string, { present: boolean; missingFields?: string[]; [key: string]: unknown }> = {};
+    for (const record of snapshot[mod]) {
+      const id = typeof record['id'] === 'string' && record['id'] ? record['id'] : `${mod}:${Object.keys(bucket).length}`;
+      const fieldNames = Object.keys(record).filter(key => key !== 'id');
+      const isRawCard = fieldNames.length <= 3 && 'content' in record && 'title' in record;
+      const fields: Record<string, { revision: number }> = {};
+      for (const name of fieldNames) fields[name] = { revision: snapshot.revisions[mod] };
+      bucket[id] = {
+        id,
+        status: isRawCard ? 'partial' : 'complete',
+        fields,
+        present: fieldNames.length > 0,
+        missingFields: isRawCard ? ['结构化字段'] : [],
+        updatedAt: typeof record['updatedAt'] === 'number' ? record['updatedAt'] : 0,
+      };
+    }
+    if (Object.keys(bucket).length > 0) records[mod] = bucket;
+  }
+  return { records };
 }
 
 function moduleDraftText_ACU(
@@ -156,9 +260,13 @@ export function useContinuationMaterials() {
     const identity = getCurrentChatId();
     try {
       const current = readSnapshotFromVnext(revisionCounters);
+      // Adopt domain revisions (P2-11): the composable never invents its own counter.
+      for (const mod of CONTINUATION_MATERIAL_MODULES_ACU) {
+        revisionCounters[mod] = current.revisions[mod];
+      }
       loadedChatIdentity = identity;
       snapshot.value = current;
-      fieldSnapshot.value = { records: {} };
+      fieldSnapshot.value = buildFieldSnapshot(current);
       diagnostics.value = {
         candidates: [],
         adoptedIndex: null,
@@ -233,7 +341,9 @@ export function useContinuationMaterials() {
       }
       revisionCounters[module] += 1;
       const saved = readSnapshotFromVnext(revisionCounters);
+      revisionCounters[module] = saved.revisions[module];
       snapshot.value = saved;
+      fieldSnapshot.value = buildFieldSnapshot(saved);
       resetModule(module, saved);
       toast.success(`${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]}已保存，修订号已推进。`);
       return true;

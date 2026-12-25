@@ -4,7 +4,7 @@
  * Backed by `src/` (`services.continuation`, `services.settings`).
  * Zero legacy imports. Safe when `getUiBridge() === null`.
  */
-import { computed, ref } from 'vue';
+import { computed, getCurrentInstance, onBeforeUnmount, ref } from 'vue';
 import {
   RESUMABLE_CONTINUATION_STOP_REASONS,
   type ContinuationSessionState,
@@ -12,7 +12,7 @@ import {
   type ContinuationTaskStatus,
   type StageOutline,
 } from '../../domain/m5-contracts';
-import { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
+import { validateStageOutline } from '../../domain/continuation/outline-planner';
 import {
   getCurrentChatId,
   getUiBridge,
@@ -44,6 +44,7 @@ export type ContinuationAgentPromptKey_UI = (typeof CONTINUATION_AGENT_PROMPT_KE
 export interface ContinuationPromptSegmentView {
   role: string;
   content: string;
+  enabled?: boolean;
   deletable?: boolean;
 }
 
@@ -89,34 +90,99 @@ export interface ContinuationSettingsView {
   promptForceDefaultVersion?: string;
 }
 
+export type ContinuationStageTempoView = 'buildup' | 'mixed' | 'surge' | 'aftermath';
+export type ContinuationTurnPacingView = 'setup' | 'pressure' | 'turn' | 'cooldown';
+
+export interface ContinuationTurnView {
+  id: string;
+  goal: string;
+  instruction: string;
+  pacing: ContinuationTurnPacingView;
+  function?: string;
+  mainlineDelta?: string;
+  timeAdvance?: string;
+  timeAnchor?: string;
+  inferred?: string[];
+}
+
+export interface ContinuationNodeView {
+  id: string;
+  title: string;
+  goal: string;
+  suggestedTurns: number;
+  turns: ContinuationTurnView[];
+}
+
+export interface ContinuationRevisionView {
+  revision: number;
+  createdAt: number;
+  reason: 'initial' | 'auto_next_stage' | 'manual_replan';
+  replanInstruction: string;
+  frozen: boolean;
+  outline: {
+    schemaVersion: 1;
+    title: string;
+    goal: string;
+    role?: undefined;
+    timeSpanGoal?: string;
+    tempo: ContinuationStageTempoView;
+    totalTurns: number;
+    nodes: ContinuationNodeView[];
+  };
+}
+
+export interface ContinuationStageView {
+  stageId: string;
+  stageNumber: number;
+  activeRevision: number;
+  completedTurns: number;
+  status: string;
+  activeNodeIndex: number;
+  activeTurnIndex: number;
+  revisions: ContinuationRevisionView[];
+}
+
 export interface ContinuationTaskView {
   taskId: string;
+  originInstruction: string;
   status: ContinuationTaskStatus;
-  stopReason: ContinuationStopReason | null;
+  createdAt: number;
+  updatedAt: number;
+  runStartedAt: number | null;
   deadlineAt: number | null;
+  runStageCount: number;
+  stopReason: ContinuationStopReason | null;
   lastError: { message: string } | null;
   activeStageId: string | null;
-  pendingHostTurn: { status: string; identity?: { attemptId?: string } } | null;
-  stages: Array<{
-    stageId: string;
-    activeRevision: number;
-    completedTurns: number;
+  pendingHostTurn: {
     status: string;
-    activeNodeIndex: number;
-    activeTurnIndex: number;
-    revisions: Array<{
+    retryCount: number;
+    identity: {
+      chatIdentity: string;
+      taskId: string;
+      stageId: string;
       revision: number;
-      outline: {
-        title: string;
-        goal: string;
-        totalTurns: number;
-        nodes: Array<{
-          title: string;
-          turns: Array<{ instruction: string }>;
-        }>;
-      };
-    }>;
+      nodeId: string;
+      turnId: string;
+      attemptId: string;
+    };
+    capture: {
+      capturedAt: number;
+      capturedChatLength: number;
+      capturedAiFloorCount: number;
+      generationSeq: number | null;
+    };
+  } | null;
+  timeline: Array<{
+    id: string;
+    at: number;
+    kind: string;
+    stageId?: string;
+    revision?: number;
+    nodeId?: string;
+    turnId?: string;
   }>;
+  stages: ContinuationStageView[];
 }
 
 const CONTINUATION_SETTINGS_SECTION_KEY = 'continuationSettings';
@@ -147,10 +213,42 @@ const PROMPT_KIND_TO_AGENT_KEY: Readonly<Record<string, ContinuationAgentPromptK
   agent_requirements_maintainer: 'requirementsMaintainer',
 };
 
-type ExtendedContinuationService = {
-  updateStageOutline?: (sessionId: string, outline: StageOutline) => ContinuationSessionState;
-  clearAll?: () => void;
-};
+type ContinuationTurnExecutorFn = (
+  instruction: string,
+  signal: AbortSignal,
+) => Promise<{ ok: boolean; output?: string; error?: string; nonRetryable?: boolean }>;
+
+interface ExtendedContinuationService {
+  updateStageOutline?: (sessionId: string, outline: StageOutline, options?: { baseRevision?: number }) => ContinuationSessionState;
+  saveActiveOutline?: (sessionId: string, outline: StageOutline, baseRevision?: number) => ContinuationSessionState;
+  approveOutline?: (sessionId: string, options?: { outline?: StageOutline; baseRevision?: number; expectedStageIndex?: number }) => ContinuationSessionState;
+  clearAll?: (chatId?: string | null) => void;
+  startOrResumeWithHost?: (
+    sessionId: string,
+    signal?: AbortSignal,
+    options?: { onStateChange?: (state: ContinuationSessionState) => void },
+  ) => Promise<ContinuationSessionState>;
+  confirmOutlineAndContinueWithHost?: (
+    sessionId: string,
+    signal?: AbortSignal,
+    options?: { outline?: StageOutline; baseRevision?: number; expectedStageIndex?: number; onStateChange?: (state: ContinuationSessionState) => void },
+  ) => Promise<ContinuationSessionState>;
+  submitUserInstruction?: (
+    sessionId: string,
+    text: string,
+    options?: { turnExecutor?: ContinuationTurnExecutorFn; signal?: AbortSignal; mode?: 'plan' | 'continue' | 'auto' },
+  ) => Promise<{ action: 'planned' | 'continued'; session: ContinuationSessionState }>;
+  replanRemaining?: (sessionId: string, signal?: AbortSignal) => Promise<StageOutline>;
+  abandonAndCreateNewSession?: (
+    sessionId: string,
+    options?: { originInstruction?: string; chatId?: string | null },
+  ) => ContinuationSessionState;
+  getOriginInstruction?: (sessionId: string) => string;
+  getSessionRevision?: (sessionId: string) => number;
+  subscribeStateChanges?: (listener: (state: ContinuationSessionState) => void) => () => void;
+  loadFromHost?: (chatId?: string | null) => { sessionsLoaded: number; materialsLoaded: number };
+  flushPersist?: () => Promise<boolean>;
+}
 
 function resolvePromptKind(
   kind: 'outline' | ContinuationAgentPromptKey_UI | ContinuationPromptKind | string,
@@ -238,7 +336,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function buildDefaultPromptSegments(role = 'system', content = ''): ContinuationPromptSegmentView[] {
-  return [{ role, content, deletable: false }];
+  return [{ role, content, enabled: true, deletable: false }];
 }
 
 function buildDefaultAgentPrompts(): Record<ContinuationAgentPromptKey_UI, ContinuationPromptSegmentView[]> {
@@ -344,47 +442,121 @@ function validatePromptSegments(raw: unknown): ContinuationPromptSegmentView[] {
     return {
       role: typeof item.role === 'string' && item.role.trim() ? item.role.trim() : 'system',
       content: item.content,
+      enabled: item.enabled !== false,
       deletable: item.deletable !== false,
     };
   });
 }
 
-function mapSessionToTaskView(session: ContinuationSessionState): ContinuationTaskView {
+function mapSessionToTaskView(
+  session: ContinuationSessionState,
+  options: { originInstruction?: string; revision?: number; chatId?: string | null } = {},
+): ContinuationTaskView {
   const deadlineAt = session.startedAt !== null && session.maxDurationMs > 0
     ? session.startedAt + session.maxDurationMs
     : null;
-  const stages = session.outlines.map((outline: StageOutline) => ({
-    stageId: `stage_${outline.stageIndex}`,
-    activeRevision: 1,
-    completedTurns: outline.stageIndex < session.currentStageIndex
+  const revision = options.revision !== undefined && options.revision >= 1 ? options.revision : 1;
+  const createdAt = session.startedAt ?? 0;
+  const updatedAt = session.turnLogs.length > 0
+    ? session.turnLogs[session.turnLogs.length - 1]!.timestamp
+    : createdAt;
+  const stages: ContinuationStageView[] = session.outlines.map((outline: StageOutline) => {
+    const isActive = outline.stageIndex === session.currentStageIndex;
+    const completedTurns = outline.stageIndex < session.currentStageIndex
       ? outline.targetTurns
-      : (outline.stageIndex === session.currentStageIndex ? session.currentTurnInStage : 0),
-    status: outline.status,
-    activeNodeIndex: 0,
-    activeTurnIndex: outline.stageIndex === session.currentStageIndex ? session.currentTurnInStage : 0,
-    revisions: [{
-      revision: 1,
-      outline: {
-        title: outline.title,
-        goal: outline.goal,
-        totalTurns: outline.targetTurns,
-        nodes: outline.beats.map(beat => ({
-          title: beat,
-          turns: [{ instruction: beat }],
-        })),
-      },
-    }],
-  }));
+      : (isActive ? session.currentTurnInStage : 0);
+    const frozen = outline.stageIndex < session.currentStageIndex
+      || outline.status === 'completed'
+      || (!isActive && outline.status !== 'awaiting_review' && outline.status !== 'planning');
+    const nodes: ContinuationNodeView[] = outline.beats.map((beat, nodeIdx) => {
+      const nodeId = `s${outline.stageIndex}-n${nodeIdx}`;
+      const turn: ContinuationTurnView = {
+        id: `${nodeId}-t0`,
+        goal: beat,
+        instruction: beat,
+        pacing: nodeIdx === 0 ? 'setup' : 'pressure',
+      };
+      return { id: nodeId, title: beat, goal: beat, suggestedTurns: 1, turns: [turn] };
+    });
+    return {
+      stageId: `stage_${outline.stageIndex}`,
+      stageNumber: outline.stageIndex + 1,
+      activeRevision: revision,
+      completedTurns,
+      status: outline.status,
+      activeNodeIndex: isActive ? Math.min(session.currentTurnInStage, Math.max(0, nodes.length - 1)) : 0,
+      activeTurnIndex: 0,
+      revisions: [{
+        revision,
+        createdAt,
+        reason: 'initial' as const,
+        replanInstruction: '',
+        frozen,
+        outline: {
+          schemaVersion: 1 as const,
+          title: outline.title,
+          goal: outline.goal,
+          tempo: 'mixed' as const,
+          totalTurns: outline.targetTurns,
+          nodes,
+        },
+      }],
+    };
+  });
   const activeStage = stages[session.currentStageIndex] ?? stages[stages.length - 1] ?? null;
+  const timeline: ContinuationTaskView['timeline'] = [];
+  for (const stage of stages) {
+    timeline.push({
+      id: `${session.sessionId}:outline:${stage.stageId}`,
+      at: createdAt,
+      kind: 'outline_ready',
+      stageId: stage.stageId,
+      revision,
+    });
+  }
+  for (const log of session.turnLogs) {
+    timeline.push({
+      id: `${session.sessionId}:turn:${log.stageIndex}:${log.turnIndex}`,
+      at: log.timestamp,
+      kind: 'turn_completed',
+      stageId: `stage_${log.stageIndex}`,
+      revision,
+    });
+  }
 
+  const running = session.status === 'running' || session.status === 'stopping_after_inflight';
   return {
     taskId: session.sessionId,
+    originInstruction: options.originInstruction ?? '',
     status: session.status,
-    stopReason: session.stopReason ?? null,
+    createdAt,
+    updatedAt,
+    runStartedAt: session.startedAt,
     deadlineAt,
+    runStageCount: session.currentStageIndex + 1,
+    stopReason: session.stopReason ?? null,
     lastError: session.lastError ? { message: session.lastError } : null,
     activeStageId: activeStage?.stageId ?? null,
-    pendingHostTurn: session.status === 'running' ? { status: 'awaiting_generation' } : null,
+    pendingHostTurn: running ? {
+      status: 'awaiting_generation',
+      retryCount: 0,
+      identity: {
+        chatIdentity: options.chatId ?? session.chatId ?? '',
+        taskId: session.sessionId,
+        stageId: activeStage?.stageId ?? '',
+        revision,
+        nodeId: activeStage?.revisions[0]?.outline.nodes[activeStage.activeNodeIndex]?.id ?? '',
+        turnId: activeStage?.revisions[0]?.outline.nodes[activeStage.activeNodeIndex]?.turns[0]?.id ?? '',
+        attemptId: `att_${session.sessionId}_${session.currentStageIndex}_${session.currentTurnInStage}`,
+      },
+      capture: {
+        capturedAt: updatedAt,
+        capturedChatLength: 0,
+        capturedAiFloorCount: 0,
+        generationSeq: null,
+      },
+    } : null,
+    timeline: timeline.sort((a, b) => a.at - b.at),
     stages,
   };
 }
@@ -448,6 +620,50 @@ export function useContinuationRuntime() {
   const viewChatIdentity = ref(getCurrentChatId());
   let initialization: Promise<void> | null = null;
   let stopEpoch = 0;
+  let activeRunController: AbortController | null = null;
+  let settingsSaveQueue: Promise<unknown> = Promise.resolve();
+  let stateUnsubscribe: (() => void) | null = null;
+  let loadedChatIdentity: string | null = null;
+
+  function extService(): ExtendedContinuationService | null {
+    const bridge = getUiBridge();
+    if (!bridge) return null;
+    return bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
+  }
+
+  function domainSessionRevision(sessionId: string): number {
+    const rev = extService()?.getSessionRevision?.(sessionId);
+    return typeof rev === 'number' && rev >= 1 ? rev : 1;
+  }
+
+  function domainOriginInstruction(sessionId: string): string {
+    return extService()?.getOriginInstruction?.(sessionId)?.trim() ?? '';
+  }
+
+  function ensureStateSubscription(): void {
+    if (stateUnsubscribe) return;
+    const ext = extService();
+    if (!ext?.subscribeStateChanges) return;
+    stateUnsubscribe = ext.subscribeStateChanges((state) => {
+      const current = currentSession.value;
+      if (current && state.sessionId !== current.sessionId) return;
+      const chatId = getCurrentChatId();
+      if (chatId && state.chatId !== null && state.chatId !== chatId) return;
+      currentSession.value = state;
+      if (state.chatId === chatId || state.chatId === null) {
+        const origin = domainOriginInstruction(state.sessionId);
+        if (origin) originInstruction.value = origin;
+      }
+      notifyContinuationSessionChanged();
+    });
+    if (getCurrentInstance()) {
+      onBeforeUnmount(() => {
+        stateUnsubscribe?.();
+        stateUnsubscribe = null;
+        activeRunController?.abort();
+      });
+    }
+  }
 
   function pickLatestSession(): ContinuationSessionState | null {
     const bridge = getUiBridge();
@@ -461,9 +677,25 @@ export function useContinuationRuntime() {
   }
 
   function refresh(): void {
-    viewChatIdentity.value = getCurrentChatId();
+    const identity = getCurrentChatId();
+    viewChatIdentity.value = identity;
+    // First sight of a chat (or a chat switch): reload persisted sessions/materials
+    // from the host anchor so refresh/switch does not look empty.
+    if (loadedChatIdentity !== identity) {
+      try {
+        extService()?.loadFromHost?.(identity || null);
+      } catch {
+        // Older domain builds without host loading keep in-memory state.
+      }
+      loadedChatIdentity = identity;
+    }
+    ensureStateSubscription();
     currentSettings.value = readStoredSettings();
     currentSession.value = pickLatestSession();
+    if (currentSession.value) {
+      const origin = domainOriginInstruction(currentSession.value.sessionId);
+      if (origin) originInstruction.value = origin;
+    }
   }
 
   async function initialize(): Promise<void> {
@@ -481,9 +713,15 @@ export function useContinuationRuntime() {
     return work;
   }
 
-  const task = computed<ContinuationTaskView | null>(() =>
-    currentSession.value ? mapSessionToTaskView(currentSession.value) : null,
-  );
+  const task = computed<ContinuationTaskView | null>(() => {
+    const session = currentSession.value;
+    if (!session) return null;
+    return mapSessionToTaskView(session, {
+      originInstruction: domainOriginInstruction(session.sessionId) || originInstruction.value,
+      revision: domainSessionRevision(session.sessionId),
+      chatId: getCurrentChatId(),
+    });
+  });
   const settings = computed<ContinuationSettingsView>(() => currentSettings.value);
   const activeStage = computed(() => {
     const t = task.value;
@@ -532,18 +770,21 @@ export function useContinuationRuntime() {
     if (!bridge || busy.value) return;
     busy.value = true;
     try {
+      const prompt = originInstruction.value.trim();
       const session = bridge.runtime.services.continuation.createSession({
         chatId: getCurrentChatId() || null,
         maxStages: currentSettings.value.maxAutomaticStages,
         maxDurationMs: currentSettings.value.totalDurationMinutes * 60_000,
-      });
+        ...(prompt ? { originInstruction: prompt } : {}),
+      } as Parameters<typeof bridge.runtime.services.continuation.createSession>[0] & { originInstruction?: string });
       currentSession.value = session;
-      const prompt = originInstruction.value.trim();
-      originInstruction.value = '';
+      // Keep originInstruction: replanRemaining and the domain's persisted
+      // origin both need the original instruction after creation.
       if (prompt) {
         try {
           await bridge.runtime.services.continuation.planStageOutline(session.sessionId, prompt);
           currentSession.value = bridge.runtime.services.continuation.getSession(session.sessionId);
+          notifyContinuationSessionChanged();
         } catch (error) {
           const msg = error instanceof Error ? error.message : '大纲规划失败';
           toast.error(msg, { muteable: false });
@@ -567,10 +808,27 @@ export function useContinuationRuntime() {
       await createTask();
       return !!currentSession.value;
     }
+    const session = currentSession.value;
+    if (session.status === 'completed' || session.status === 'abandoned') {
+      toast.error('当前续写任务已结束，请一键清空后重新开始，不要继续追加阶段。', { muteable: false });
+      return false;
+    }
+    if (busy.value || session.status === 'running' || session.status === 'stopping_after_inflight') {
+      // Interrupt the current run first (domain submit pauses + awaits it);
+      // never plan concurrently with the runner.
+      await stopTask();
+    }
     busy.value = true;
     try {
-      await bridge.runtime.services.continuation.planStageOutline(currentSession.value.sessionId, trimmed);
-      currentSession.value = bridge.runtime.services.continuation.getSession(currentSession.value.sessionId);
+      const ext = extService();
+      if (typeof ext?.submitUserInstruction === 'function') {
+        const result = await ext.submitUserInstruction(session.sessionId, trimmed, { mode: 'plan' });
+        currentSession.value = result.session;
+      } else {
+        await bridge.runtime.services.continuation.planStageOutline(session.sessionId, trimmed);
+        currentSession.value = bridge.runtime.services.continuation.getSession(session.sessionId);
+      }
+      notifyContinuationSessionChanged();
       return true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : '智能续写指令处理失败';
@@ -581,140 +839,80 @@ export function useContinuationRuntime() {
     }
   }
 
+  async function runWithHostExecutor(
+    sessionId: string,
+    signal: AbortSignal,
+    onStateChange: (state: ContinuationSessionState) => void,
+  ): Promise<ContinuationSessionState> {
+    const bridge = getUiBridge();
+    if (!bridge) throw new Error('运行时未绑定，无法继续续写。');
+    const ext = extService();
+    // Preferred path: the domain's single attached host-generation bridge
+    // (wired by bootstrap into HostEventRouter). Bridge retries are
+    // authoritative and exhausted turns return nonRetryable, so the runner
+    // never resends them — no per-turn bridge, no TDZ, no double events.
+    if (typeof ext?.startOrResumeWithHost === 'function') {
+      return ext.startOrResumeWithHost(sessionId, signal, { onStateChange });
+    }
+    // Fallback for domain builds without the host executor: internal AI
+    // gateway turns appended to the host chat (best-effort).
+    return bridge.runtime.services.continuation.startOrResume(
+      sessionId,
+      async (instruction: string, turnSignal: AbortSignal) => {
+        try {
+          const host = bridge.runtime.services.host;
+          const completion = await bridge.runtime.services.ai.complete({
+            namespace: `cont-turn-${sessionId}`,
+            role: 'continuation',
+            messages: [
+              {
+                role: 'system',
+                content: '请根据续写指令直接创作本轮正文内容，保持叙事连贯与人物语气一致。',
+              },
+              { role: 'user', content: instruction },
+            ],
+            signal: turnSignal,
+          });
+          const text = (completion.content ?? '').trim();
+          if (!text) {
+            return { ok: false, error: 'AI 未返回有效续写正文。' };
+          }
+          if (host.isHostReady()) {
+            try {
+              const existing = host.getChat();
+              await host.setChatMessages([
+                ...existing,
+                { is_user: false, is_system: false, mes: text, send_date: Date.now() },
+              ]);
+            } catch {
+              // Host append is best-effort; generated text still lands in turn logs.
+            }
+          }
+          return { ok: true, output: text };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return { ok: false, error: message || '续写正文生成失败。' };
+        }
+      },
+      signal,
+    );
+  }
+
   async function continueTask(): Promise<boolean> {
     const bridge = getUiBridge();
     if (!bridge || !currentSession.value || busy.value) return false;
     const epochAtStart = stopEpoch;
     const sessionId = currentSession.value.sessionId;
+    const controller = new AbortController();
+    activeRunController = controller;
     busy.value = true;
     try {
-      const updated = await bridge.runtime.services.continuation.startOrResume(
-        sessionId,
-        async (instruction: string, signal: AbortSignal) => {
-          try {
-            const host = bridge.runtime.services.host;
-            // Prefer native SillyTavern host send chain when input/send controls are available.
-            if (
-              host.isHostReady()
-              && typeof host.setSendTextareaValue === 'function'
-              && typeof host.triggerSend === 'function'
-            ) {
-              const chatId = host.getChatId() ?? '';
-              const genBridge = new ContinuationHostGenerationBridge({ host });
-              const sent = host.setSendTextareaValue(instruction) && host.triggerSend();
-              if (sent) {
-                const attemptId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-                genBridge.armPendingTurn({
-                  chatId,
-                  sessionId,
-                  stageIndex: currentSession.value?.currentStageIndex ?? 0,
-                  turnIndex: currentSession.value?.currentTurnInStage ?? 0,
-                  attemptId,
-                  loopTags: currentSettings.value.loopTags,
-                  minGenerationTokens: currentSettings.value.minGenerationTokens,
-                  retryDelaySeconds: currentSettings.value.retryDelaySeconds,
-                  generationRetryLimit: currentSettings.value.generationRetryLimit,
-                  retryCount: 0,
-                  autoNextStage: currentSettings.value.autoNextStage,
-                  maxAutomaticStages: currentSettings.value.maxAutomaticStages,
-                  loopDelaySeconds: currentSettings.value.loopDelaySeconds,
-                });
-                const hostResult = await new Promise<{ ok: boolean; output?: string; error?: string }>((resolve) => {
-                  const finish = (outcome: { ok: boolean; output?: string; error?: string }): void => {
-                    cleanup();
-                    genBridge.dispose();
-                    resolve(outcome);
-                  };
-                  const onAbort = (): void => {
-                    void genBridge.onGenerationStopped({ chatId });
-                    finish({ ok: false, error: '续写任务已终止。' });
-                  };
-                  if (signal.aborted) {
-                    finish({ ok: false, error: '续写任务已终止。' });
-                    return;
-                  }
-                  const offEnded = typeof host.onHostEvent === 'function'
-                    ? host.onHostEvent('GENERATION_ENDED', () => {
-                        void genBridge.onGenerationEnded({ chatId }).then(res => {
-                          if (res.action === 'confirmed') {
-                            const chat = host.getChat();
-                            let latest = '';
-                            for (let i = chat.length - 1; i >= 0; i -= 1) {
-                              const msg = chat[i];
-                              if (msg && !msg.is_user && !msg.is_system) {
-                                latest = String(msg.mes ?? '');
-                                break;
-                              }
-                            }
-                            finish({ ok: true, output: latest });
-                          } else if (res.action === 'exhausted') {
-                            finish({ ok: false, error: `续写生成校验耗尽（${res.reason}）。` });
-                          }
-                        });
-                      })
-                    : () => {};
-                  const offStopped = typeof host.onHostEvent === 'function'
-                    ? host.onHostEvent('GENERATION_STOPPED', () => {
-                        void genBridge.onGenerationStopped({ chatId }).then(() => {
-                          finish({ ok: false, error: '宿主生成已停止。' });
-                        });
-                      })
-                    : () => {};
-                  const cleanup = (): void => {
-                    signal.removeEventListener('abort', onAbort);
-                    offEnded();
-                    offStopped();
-                  };
-                  signal.addEventListener('abort', onAbort, { once: true });
-                });
-                return hostResult;
-              }
-              genBridge.dispose();
-            }
-
-            // Fallback to internal AI gateway when host send controls are unavailable.
-            const completion = await bridge.runtime.services.ai.complete({
-              namespace: `cont-turn-${sessionId}`,
-              role: 'continuation',
-              messages: [
-                {
-                  role: 'system',
-                  content: '请根据续写指令直接创作本轮正文内容，保持叙事连贯与人物语气一致。',
-                },
-                {
-                  role: 'user',
-                  content: instruction,
-                },
-              ],
-              signal,
-            });
-            const text = (completion.content ?? '').trim();
-            if (!text) {
-              return { ok: false, error: 'AI 未返回有效续写正文。' };
-            }
-            if (host.isHostReady()) {
-              try {
-                const existing = host.getChat();
-                await host.setChatMessages([
-                  ...existing,
-                  {
-                    is_user: false,
-                    is_system: false,
-                    mes: text,
-                    send_date: Date.now(),
-                  },
-                ]);
-              } catch {
-                // Host append is best-effort; still keep generated turn output in session logs.
-              }
-            }
-            return { ok: true, output: text };
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            return { ok: false, error: message || '续写正文生成失败。' };
-          }
-        },
-      );
+      const updated = await runWithHostExecutor(sessionId, controller.signal, (state) => {
+        if (epochAtStart === stopEpoch) {
+          currentSession.value = state;
+          notifyContinuationSessionChanged();
+        }
+      });
       if (epochAtStart === stopEpoch) {
         currentSession.value = updated;
       }
@@ -725,6 +923,7 @@ export function useContinuationRuntime() {
       toast.error(msg, { muteable: false });
       return false;
     } finally {
+      if (activeRunController === controller) activeRunController = null;
       busy.value = false;
     }
   }
@@ -777,6 +976,7 @@ export function useContinuationRuntime() {
     stopEpoch += 1;
     const bridge = getUiBridge();
     if (!bridge || !currentSession.value) return;
+    activeRunController?.abort();
     const paused = bridge.runtime.services.continuation.pause(currentSession.value.sessionId);
     if (paused) currentSession.value = paused;
     try {
@@ -784,11 +984,36 @@ export function useContinuationRuntime() {
     } catch {
       // Ignore host stop failure
     }
+    try {
+      bridge.runtime.services.continuationBridge?.invalidateChat(getCurrentChatId() || undefined);
+    } catch {
+      // Bridge claim invalidation is best-effort.
+    }
+    notifyContinuationSessionChanged();
   }
 
   async function replanRemaining(): Promise<void> {
-    if (!originInstruction.value.trim()) return;
-    await sendAgentMessage(originInstruction.value);
+    const bridge = getUiBridge();
+    if (!bridge || !currentSession.value) return;
+    const ext = extService();
+    busy.value = true;
+    try {
+      if (typeof ext?.replanRemaining === 'function') {
+        await ext.replanRemaining(currentSession.value.sessionId);
+        currentSession.value = bridge.runtime.services.continuation.getSession(currentSession.value.sessionId);
+      } else {
+        const origin = domainOriginInstruction(currentSession.value.sessionId) || originInstruction.value.trim();
+        if (!origin) return;
+        await bridge.runtime.services.continuation.planStageOutline(currentSession.value.sessionId, origin);
+        currentSession.value = bridge.runtime.services.continuation.getSession(currentSession.value.sessionId);
+      }
+      notifyContinuationSessionChanged();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '重新规划失败';
+      toast.error(msg, { muteable: false });
+    } finally {
+      busy.value = false;
+    }
   }
 
   async function replanRemainingWithInstruction(instruction: string): Promise<boolean> {
@@ -808,19 +1033,41 @@ export function useContinuationRuntime() {
     let approvedOk = false;
     busy.value = true;
     try {
-      const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
+      const extCont = extService();
       const fallbackIdx = currentSession.value.currentStageIndex;
-      const existingOutline = currentSession.value.outlines[fallbackIdx];
+      const existingOutline = currentSession.value.outlines[fallbackIdx]
+        ?? currentSession.value.outlines[currentSession.value.outlines.length - 1];
       const normalized = normalizeEditedOutline(
         outline,
         existingOutline?.stageIndex ?? fallbackIdx,
         existingOutline?.status ?? 'awaiting_review',
       );
-      if (normalized && typeof extCont.updateStageOutline === 'function') {
-        currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+      if (!normalized) {
+        toast.error('大纲格式无效，无法确认。', { muteable: false });
+        return false;
       }
-      const approved = bridge.runtime.services.continuation.approveOutline(currentSession.value.sessionId);
-      currentSession.value = approved;
+      // Strict schema gate (matches the page copy): never approve a hollow outline.
+      const validation = validateStageOutline(normalized);
+      if (!validation.valid) {
+        toast.error(`大纲校验失败：${validation.errors.join('；')}`, { muteable: false });
+        return false;
+      }
+      if (existingOutline && normalized.stageIndex !== existingOutline.stageIndex) {
+        toast.error('大纲阶段与当前阶段不一致，请刷新后重新编辑。', { muteable: false });
+        return false;
+      }
+      if (typeof extCont?.approveOutline === 'function') {
+        // Domain approve re-validates every outline and bumps the revision.
+        currentSession.value = extCont.approveOutline(currentSession.value.sessionId, {
+          outline: normalized,
+          expectedStageIndex: existingOutline?.stageIndex,
+        });
+      } else {
+        if (typeof extCont?.updateStageOutline === 'function') {
+          currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+        }
+        currentSession.value = bridge.runtime.services.continuation.approveOutline(currentSession.value.sessionId);
+      }
       notifyContinuationSessionChanged();
       approvedOk = true;
     } catch (error) {
@@ -839,6 +1086,31 @@ export function useContinuationRuntime() {
   async function abandonAndCreate(newOriginInstruction: string): Promise<boolean> {
     const bridge = getUiBridge();
     if (!bridge) return false;
+    const ext = extService();
+    const trimmed = newOriginInstruction.trim();
+    if (currentSession.value && typeof ext?.abandonAndCreateNewSession === 'function') {
+      await stopTask();
+      const created = ext.abandonAndCreateNewSession(currentSession.value.sessionId, {
+        originInstruction: trimmed || undefined,
+        chatId: getCurrentChatId() || null,
+      });
+      currentSession.value = created;
+      originInstruction.value = trimmed || domainOriginInstruction(created.sessionId);
+      if (trimmed) {
+        busy.value = true;
+        try {
+          await bridge.runtime.services.continuation.planStageOutline(created.sessionId, trimmed);
+          currentSession.value = bridge.runtime.services.continuation.getSession(created.sessionId);
+          notifyContinuationSessionChanged();
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : '大纲规划失败';
+          toast.error(msg, { muteable: false });
+        } finally {
+          busy.value = false;
+        }
+      }
+      return !!currentSession.value;
+    }
     if (currentSession.value) {
       bridge.runtime.services.continuation.stopAfterInflight(currentSession.value.sessionId);
     }
@@ -849,10 +1121,16 @@ export function useContinuationRuntime() {
 
   async function saveSettings(
     nextSettings: ContinuationSettingsView,
+    expectedChatId?: string,
   ): Promise<'saved' | 'busy' | 'failed' | 'stale'> {
-    if (busy.value) return 'busy';
-    busy.value = true;
-    try {
+    // Settings persistence is independent of the continuation run `busy`
+    // flag: saves are serialized on their own queue and the domain re-reads
+    // settings per run, so a mid-run edit lands immediately and applies
+    // from the next turn (never a fake "busy retry forever" loop).
+    const run = async (): Promise<'saved' | 'failed' | 'stale'> => {
+      if (expectedChatId !== undefined && expectedChatId !== getCurrentChatId()) {
+        return 'stale';
+      }
       const ok = await writeSectionToSettings<ContinuationSettingsView>(
         CONTINUATION_SETTINGS_SECTION_KEY,
         () => nextSettings,
@@ -862,11 +1140,15 @@ export function useContinuationRuntime() {
         toast.error('保存智能续写设置失败。', { muteable: false });
         return 'failed';
       }
+      if (expectedChatId !== undefined && expectedChatId !== getCurrentChatId()) {
+        return 'stale';
+      }
       currentSettings.value = nextSettings;
       return 'saved';
-    } finally {
-      busy.value = false;
-    }
+    };
+    const queued = settingsSaveQueue.then(run, run);
+    settingsSaveQueue = queued.then((): undefined => undefined, (): undefined => undefined);
+    return queued;
   }
 
   function restorePromptDefault(
@@ -937,9 +1219,23 @@ export function useContinuationRuntime() {
         toast.error('大纲格式无效，无法保存。', { muteable: false });
         return false;
       }
-      const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
-      if (typeof extCont.updateStageOutline === 'function') {
-        currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+      const outlineValidation = validateStageOutline(normalized);
+      if (!outlineValidation.valid) {
+        toast.error(`大纲校验失败：${outlineValidation.errors.join('；')}`, { muteable: false });
+        return false;
+      }
+      const extCont = extService();
+      const baseRevision = base?.revision;
+      if (typeof extCont?.saveActiveOutline === 'function') {
+        currentSession.value = extCont.saveActiveOutline(
+          currentSession.value.sessionId,
+          normalized,
+          baseRevision,
+        );
+      } else if (typeof extCont?.updateStageOutline === 'function') {
+        currentSession.value = baseRevision !== undefined
+          ? extCont.updateStageOutline(currentSession.value.sessionId, normalized, { baseRevision })
+          : extCont.updateStageOutline(currentSession.value.sessionId, normalized);
       }
       if (
         currentSession.value.status === 'awaiting_outline_review'
@@ -950,7 +1246,8 @@ export function useContinuationRuntime() {
       notifyContinuationSessionChanged();
       return true;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : '保存大纲失败';
+      const raw = error instanceof Error ? error.message : '保存大纲失败';
+      const msg = /stale/i.test(raw) ? '底稿已过期：大纲已被更新，请放弃草稿后基于最新大纲重新编辑。' : raw;
       toast.error(msg, { muteable: false });
       return false;
     } finally {
@@ -960,21 +1257,36 @@ export function useContinuationRuntime() {
 
   async function clearData(): Promise<boolean> {
     stopEpoch += 1;
+    activeRunController?.abort();
+    activeRunController = null;
     const bridge = getUiBridge();
+    const chatId = getCurrentChatId() || null;
     if (bridge) {
-      const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
-      if (typeof extCont.clearAll === 'function') {
-        extCont.clearAll();
+      const extCont = extService();
+      if (typeof extCont?.clearAll === 'function') {
+        // Scoped clear: only the current chat's sessions/materials (P1-8).
+        extCont.clearAll(chatId);
       } else if (currentSession.value) {
         bridge.runtime.services.continuation.pause(currentSession.value.sessionId);
+      }
+      try {
+        bridge.runtime.services.continuationBridge?.invalidateChat(chatId ?? undefined);
+      } catch {
+        // Best-effort claim invalidation.
       }
       const existingPersisted = readSectionFromSettings<unknown>(CONTINUATION_SESSION_SECTION_KEY, undefined);
       if (existingPersisted !== undefined) {
         await writeSectionToSettings<null>(CONTINUATION_SESSION_SECTION_KEY, () => null, null);
       }
+      try {
+        await extCont?.flushPersist?.();
+      } catch {
+        // Persist flush is best-effort on clear.
+      }
     }
     currentSession.value = null;
     originInstruction.value = '';
+    loadedChatIdentity = getCurrentChatId();
     notifyContinuationSessionChanged();
     toast.success('已清空续写任务、会话记录与本地资料，正文未改动。');
     return true;

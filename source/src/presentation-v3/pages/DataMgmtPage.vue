@@ -185,6 +185,7 @@ const RECOVERABLE_CHECKPOINT_STATUSES: string[] = [
   'recoverable_temporary_sheet_anchor',
   'recoverable_redundant_full_checkpoint',
   'recoverable_from_recovery_backup',
+  'v3_corrupt_frames',
 ];
 
 const RESET_DEFAULTS_OPTIONS: Array<{ value: ResetDefaultsCleanupKey; label: string; description: string; defaultChecked: boolean }> = [

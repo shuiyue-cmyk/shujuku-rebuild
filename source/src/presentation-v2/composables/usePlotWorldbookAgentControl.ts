@@ -7,6 +7,13 @@
 import { computed, onScopeDispose, ref } from 'vue';
 import type { AgentWorldbookControlMode } from '../../domain/m4-contracts';
 import {
+  buildDefaultAgentDecisionPromptSegments,
+  buildDefaultAgentSkillifyPromptSegments,
+  type SkillifyEntriesOptions,
+  type SkillifyEntriesResult,
+} from '../../domain/worldbook/agent-skill-engine';
+import type { WorldbookDomainService } from '../../domain/worldbook/worldbook-domain';
+import {
   getUiBridge,
   readSectionFromSettings,
   writeSectionToSettings,
@@ -68,6 +75,8 @@ export interface AgentSkillifyBatchStats_ACU {
   selectedForRun: number;
   remaining: number;
   truncated: boolean;
+  /** Entries skipped because usable Skill metadata already existed. */
+  skipped?: number;
 }
 
 interface AgentApiPresetOption {
@@ -88,6 +97,8 @@ interface AgentWorldbookControlState {
   contextSettingsConfigured?: boolean;
   agentDecisionPromptSegments: PromptSegment_ACU[];
   agentSkillifyPromptSegments: PromptSegment_ACU[];
+  /** Where the control state was read from (drives the config status line). */
+  configOrigin: 'primary' | 'legacy' | 'none';
 }
 
 const AGENT_CONTROL_SECTION_KEY = 'agentWorldbookControl';
@@ -123,24 +134,26 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function toEditablePromptSegments(
+  segments: readonly { role: string; content: string }[],
+): PromptSegment_ACU[] {
+  // Single source of truth: the engine's built-in defaults, whose JSON
+  // schemas (`selectedUids/greenlight/reasoning` and
+  // `skillName/summary/triggers`) are exactly what the engine parsers
+  // accept. The UI must never ship a divergent default protocol.
+  return segments.map(seg => ({
+    role: seg.role,
+    content: seg.content,
+    deletable: seg.role !== 'system',
+  }));
+}
+
 function getDefaultDecisionPromptSegments(): PromptSegment_ACU[] {
-  return [
-    {
-      role: 'system',
-      content: '你是世界书条目选择 Agent。根据最近对话与候选 Skill 元数据，返回需要激活的世界书条目 UID 列表（JSON）。',
-      deletable: false,
-    },
-  ];
+  return toEditablePromptSegments(buildDefaultAgentDecisionPromptSegments());
 }
 
 function getDefaultSkillifyPromptSegments(): PromptSegment_ACU[] {
-  return [
-    {
-      role: 'system',
-      content: '你是世界书 Skill 元数据生成器。请提炼条目的简明描述（description）与触发时机（triggerWhen），以 JSON 返回。',
-      deletable: false,
-    },
-  ];
+  return toEditablePromptSegments(buildDefaultAgentSkillifyPromptSegments());
 }
 
 function clonePromptSegments(segments: readonly PromptSegment_ACU[] | undefined): PromptSegment_ACU[] {
@@ -164,7 +177,13 @@ function normalizeContextSettings(raw: unknown): AgentContextSettings_ACU {
   const src = isPlainRecord(raw) ? raw : {};
   const next = { ...DEFAULT_AGENT_CONTEXT_SETTINGS };
   (Object.keys(DEFAULT_AGENT_CONTEXT_SETTINGS) as AgentContextSettingKey_ACU[]).forEach((key) => {
-    const val = Number(src[key]);
+    // `decisionRecentContextCharLimit` is a legacy misnomer: the value is a
+    // count of recent AI layers (1 layer = 1 AI reply + its preceding user
+    // input), never a character count. Accept the explicit layer alias too.
+    const rawValue = key === 'decisionRecentContextCharLimit'
+      ? (src[key] ?? (src as Record<string, unknown>)['decisionRecentContextLayers'])
+      : src[key];
+    const val = Number(rawValue);
     const min = AGENT_CONTEXT_SETTINGS_LIMITS_ACU[key].min;
     if (Number.isFinite(val)) {
       next[key] = Math.max(min, Math.trunc(val));
@@ -211,24 +230,68 @@ function cloneWorldbookScope(scope: AgentWorldbookScope_ACU): AgentWorldbookScop
   };
 }
 
+/** Legacy nesting used by pre-rewrite builds: `plotSettings.agentWorldbookControl`. */
+function readLegacyPlotSettingsRecord(): Record<string, unknown> {
+  const plot = readSectionFromSettings<unknown>('plotSettings', null);
+  return isPlainRecord(plot) ? plot : {};
+}
+
+/** Primary control section, falling back to the legacy `plotSettings` nesting (mirrors the engine). */
+function readAgentControlSectionRawWithOrigin(): {
+  section: Record<string, unknown>;
+  origin: 'primary' | 'legacy' | 'none';
+} {
+  const primary = readSectionFromSettings<unknown>(AGENT_CONTROL_SECTION_KEY, null);
+  if (isPlainRecord(primary)) {
+    return { section: primary, origin: 'primary' };
+  }
+  const legacy = readLegacyPlotSettingsRecord()['agentWorldbookControl'];
+  if (isPlainRecord(legacy)) {
+    return { section: legacy, origin: 'legacy' };
+  }
+  return { section: {}, origin: 'none' };
+}
+
+function pickPromptSegmentsArray(
+  ...candidates: unknown[]
+): PromptSegment_ACU[] {
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate) && candidate.length > 0) {
+      return candidate as PromptSegment_ACU[];
+    }
+  }
+  return [];
+}
+
 function readGlobalPromptTemplateDefaults(): {
   agentDecisionPromptSegments: PromptSegment_ACU[];
   agentSkillifyPromptSegments: PromptSegment_ACU[];
 } {
-  const raw = readSectionFromSettings<unknown>(AGENT_PROMPT_TEMPLATE_DEFAULTS_SECTION_KEY, null);
-  if (!isPlainRecord(raw)) {
-    return {
-      agentDecisionPromptSegments: getDefaultDecisionPromptSegments(),
-      agentSkillifyPromptSegments: getDefaultSkillifyPromptSegments(),
-    };
-  }
+  const rawPrimary = readSectionFromSettings<unknown>(AGENT_PROMPT_TEMPLATE_DEFAULTS_SECTION_KEY, null);
+  const legacyTemplates = readLegacyPlotSettingsRecord()['agentPromptTemplates'];
+  const raw: Record<string, unknown> = isPlainRecord(rawPrimary)
+    ? rawPrimary
+    : (isPlainRecord(legacyTemplates) ? legacyTemplates : {});
+  const promptTemplates = isPlainRecord(raw['promptTemplates']) ? raw['promptTemplates'] : {};
   return {
     agentDecisionPromptSegments: normalizeEditablePromptSegments(
-      Array.isArray(raw.agentDecisionPromptSegments) ? raw.agentDecisionPromptSegments as PromptSegment_ACU[] : [],
+      pickPromptSegmentsArray(
+        raw.agentDecisionPromptSegments,
+        raw['decisionPromptSegments'],
+        promptTemplates['decision'],
+        promptTemplates['agentDecisionPromptSegments'],
+        raw['decision'],
+      ),
       getDefaultDecisionPromptSegments(),
     ),
     agentSkillifyPromptSegments: normalizeEditablePromptSegments(
-      Array.isArray(raw.agentSkillifyPromptSegments) ? raw.agentSkillifyPromptSegments as PromptSegment_ACU[] : [],
+      pickPromptSegmentsArray(
+        raw.agentSkillifyPromptSegments,
+        raw['skillifyPromptSegments'],
+        promptTemplates['skillify'],
+        promptTemplates['agentSkillifyPromptSegments'],
+        raw['skillify'],
+      ),
       getDefaultSkillifyPromptSegments(),
     ),
   };
@@ -237,9 +300,9 @@ function readGlobalPromptTemplateDefaults(): {
 function readControlState(): AgentWorldbookControlState {
   const bridge = getUiBridge();
   const domainMode = bridge?.runtime.services.worldbook.getAgentControlMode();
-  const raw = readSectionFromSettings<unknown>(AGENT_CONTROL_SECTION_KEY, null);
+  const { section: rec, origin } = readAgentControlSectionRawWithOrigin();
   const defaults = readGlobalPromptTemplateDefaults();
-  const rec = isPlainRecord(raw) ? raw : {};
+  const promptTemplates = isPlainRecord(rec['promptTemplates']) ? rec['promptTemplates'] : {};
 
   const rawMode = rec.mode === 'agent' || rec.mode === 'passive' || rec.mode === 'disabled'
     ? rec.mode
@@ -265,13 +328,24 @@ function readControlState(): AgentWorldbookControlState {
     contextSettings: normalizeContextSettings(rec.contextSettings),
     contextSettingsConfigured: rec.contextSettingsConfigured === true,
     agentDecisionPromptSegments: normalizeEditablePromptSegments(
-      Array.isArray(rec.agentDecisionPromptSegments) ? rec.agentDecisionPromptSegments as PromptSegment_ACU[] : [],
+      pickPromptSegmentsArray(
+        rec.agentDecisionPromptSegments,
+        rec['decisionPromptSegments'],
+        promptTemplates['decision'],
+        promptTemplates['agentDecisionPromptSegments'],
+      ),
       defaults.agentDecisionPromptSegments,
     ),
     agentSkillifyPromptSegments: normalizeEditablePromptSegments(
-      Array.isArray(rec.agentSkillifyPromptSegments) ? rec.agentSkillifyPromptSegments as PromptSegment_ACU[] : [],
+      pickPromptSegmentsArray(
+        rec.agentSkillifyPromptSegments,
+        rec['skillifyPromptSegments'],
+        promptTemplates['skillify'],
+        promptTemplates['agentSkillifyPromptSegments'],
+      ),
       defaults.agentSkillifyPromptSegments,
     ),
+    configOrigin: origin,
   };
 }
 
@@ -364,6 +438,47 @@ export function usePlotWorldbookAgentControl() {
     skillifyBatchStats.value = null;
   }
 
+  /** Book names that still hold taken-over entries in the persisted snapshot. */
+  function snapshotBookNames(): string[] {
+    return Object.keys(snapshot.value.books || {});
+  }
+
+  function unionBookNames(...lists: readonly (readonly string[] | undefined)[]): string[] {
+    const out: string[] = [];
+    for (const list of lists) {
+      for (const name of list ?? []) {
+        const trimmed = String(name ?? '').trim();
+        if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Re-runs physical takeover for the current scope. The domain restores
+   * snapshot books that fell out of scope first, so books removed from the
+   * scope (or left behind by a character switch) never stay disabled.
+   */
+  async function syncTakeoverForScope(scope: AgentWorldbookScope_ACU): Promise<void> {
+    const bridge = getUiBridge();
+    if (!bridge) return;
+    try {
+      const targetBooks = await resolveTargetBookNames(scope);
+      const result = await bridge.runtime.services.worldbook.setAgentControlMode('agent', {
+        bookNames: targetBooks,
+        runTakeover: true,
+      });
+      snapshot.value = readAgentSnapshotFromSettings();
+      if (!result.ok || result.failed > 0) {
+        toast.warning(`Agent 世界书范围已更新，但物理接管未完全完成：${result.errors.join('；') || 'unknown'}`, { muteable: false });
+      }
+    } catch (error: unknown) {
+      snapshot.value = readAgentSnapshotFromSettings();
+      const msg = error instanceof Error ? error.message : '未知错误';
+      toast.warning(`Agent 世界书范围已更新，但物理接管失败：${msg}`, { muteable: false });
+    }
+  }
+
   function applyControlToRefs(control: AgentWorldbookControlState): void {
     mode.value = control.mode;
     agentPlotExecutionMode.value = control.agentPlotExecutionMode;
@@ -389,9 +504,12 @@ export function usePlotWorldbookAgentControl() {
       clearSkillifyBatchState();
     }
     skillifyScopeIdentity = nextIdentity;
-    configSource.value = getUiBridge() ? 'default' : 'default';
+    // Report where the control state actually came from instead of always
+    // claiming "default config". Legacy-nested settings are surfaced as
+    // `legacy_settings`; the primary settings section is the current store.
+    configSource.value = control.configOrigin === 'legacy' ? 'legacy_settings' : 'default';
     configBookName.value = '';
-    writableConfigBookName.value = '';
+    writableConfigBookName.value = control.worldbookScope.manualSelection[0] ?? '';
     configReason.value = '';
     applyControlToRefs(control);
     snapshot.value = nextSnapshot;
@@ -466,7 +584,13 @@ export function usePlotWorldbookAgentControl() {
 
     if (next === 'disabled' && bridge) {
       try {
-        const targetBooks = await resolveTargetBookNames(scope);
+        // Restore across every previously taken-over book (snapshot union),
+        // not just the current scope — books that left the scope earlier
+        // must not stay disabled forever.
+        const targetBooks = unionBookNames(
+          await resolveTargetBookNames(scope),
+          snapshotBookNames(),
+        );
         const result = await bridge.runtime.services.worldbook.setAgentControlMode('disabled', {
           bookNames: targetBooks,
           restoreOnDisable: true,
@@ -510,9 +634,19 @@ export function usePlotWorldbookAgentControl() {
     const normalizedSelection = normalizedSource === 'manual'
       ? [...new Set((Array.isArray(manualSelection) ? manualSelection : []).map(name => String(name || '').trim()).filter(Boolean))]
       : [];
-    return writeControlPatch({
-      worldbookScope: { source: normalizedSource, manualSelection: normalizedSelection },
-    });
+    const nextScope: AgentWorldbookScope_ACU = {
+      source: normalizedSource,
+      manualSelection: normalizedSelection,
+    };
+    const saved = await writeControlPatch({ worldbookScope: nextScope });
+    if (!saved) return false;
+    // While Agent takeover is active, a scope change must physically
+    // restore books that left the scope and take over the new scope;
+    // merely rewriting the setting would strand old entries disabled.
+    if (mode.value === 'agent') {
+      await syncTakeoverForScope(nextScope);
+    }
+    return true;
   }
 
   async function toggleWorldbookScopeBook(name: string, checked: boolean): Promise<boolean> {
@@ -662,7 +796,10 @@ export function usePlotWorldbookAgentControl() {
         toast.info(plotCopy.agentControl.restore.noop, { muteable: false });
         return true;
       }
-      const targetBooks = await resolveTargetBookNames(worldbookScope.value);
+      const targetBooks = unionBookNames(
+        await resolveTargetBookNames(worldbookScope.value),
+        snapshotBookNames(),
+      );
       const result = await bridge.runtime.services.worldbook.setAgentControlMode('disabled', {
         bookNames: targetBooks,
         restoreOnDisable: true,
@@ -691,9 +828,12 @@ export function usePlotWorldbookAgentControl() {
   async function syncAgentWorldbookTakeoverAfterSkillChange(): Promise<boolean> {
     try {
       await refresh();
-      if (!isAgentMode.value) return false;
+      // No active takeover means there is nothing to reconcile — that is a
+      // successful no-op, not a failure. Callers (e.g. Skill-meta deletion)
+      // must not surface a false "deletion failed" error for it.
+      if (!isAgentMode.value) return true;
       const bridge = getUiBridge();
-      if (!bridge) return false;
+      if (!bridge) return true;
       const targetBooks = await resolveTargetBookNames(worldbookScope.value);
       const result = await bridge.runtime.services.worldbook.setAgentControlMode('agent', {
         bookNames: targetBooks,
@@ -740,9 +880,23 @@ export function usePlotWorldbookAgentControl() {
     const skillifyAbort = new AbortController();
     activeSkillifyAbort = skillifyAbort;
     try {
+      // The public `IWorldbookDomain` surface narrows `skillifyEntries`;
+      // the concrete domain also accepts batching/rate-limit options and
+      // reports skipped/remaining/cursor. Pass the user's context settings
+      // through cleanly instead of silently running an unbounded pass.
+      const worldbookDomain = bridge.runtime.services.worldbook as unknown as WorldbookDomainService;
+      const ctx = contextSettings.value;
+      const skillifyOptions: SkillifyEntriesOptions = {
+        contentPreviewLimit: ctx.skillifyContentPreviewLimit,
+        maxRetries: ctx.agentAiMaxRetries,
+      };
+
       let totalUpdated = 0;
       let totalFailed = 0;
-      let totalSelected = 0;
+      let totalMatched = 0;
+      let totalSkipped = 0;
+      let totalRemaining = 0;
+      let firstTruncatedCursor: AgentSkillifyCursor_ACU | undefined;
 
       if (optionsPatch.selectedEntries && optionsPatch.selectedEntries.length > 0) {
         const uidsByBook = new Map<string, (number | string)[]>();
@@ -752,39 +906,81 @@ export function usePlotWorldbookAgentControl() {
           uidsByBook.set(item.bookName, list);
         }
         for (const [bookName, uids] of uidsByBook) {
-          totalSelected += uids.length;
-          const res = await bridge.runtime.services.worldbook.skillifyEntries(bookName, uids, skillifyAbort.signal);
+          totalMatched += uids.length;
+          const res: SkillifyEntriesResult = await worldbookDomain.skillifyEntries(
+            bookName,
+            uids,
+            skillifyAbort.signal,
+            // Explicit selection: process every selected entry in this run.
+            { ...skillifyOptions, maxEntries: uids.length },
+          );
           totalUpdated += res.updated;
           totalFailed += res.failed;
+          totalSkipped += res.skipped;
+          totalRemaining += res.remaining;
         }
+        clearSkillifyBatchState();
       } else {
         const targets = bookNames && bookNames.length > 0
           ? bookNames
           : await resolveTargetBookNames(worldbookScope.value);
+        // Resume after the persisted cursor when the run hits the same book;
+        // already-skilled entries are additionally skipped by the engine.
+        const cursor = skillifyCursor.value;
+        let cursorArmed = cursor !== undefined;
         for (const bookName of targets) {
-          const res = await bridge.runtime.services.worldbook.skillifyEntries(bookName, undefined, skillifyAbort.signal);
+          let cursorUid: number | string | undefined;
+          if (cursorArmed && cursor) {
+            if (bookName !== cursor.bookName) continue;
+            cursorUid = cursor.uid;
+            cursorArmed = false;
+          }
+          const res: SkillifyEntriesResult = await worldbookDomain.skillifyEntries(
+            bookName,
+            undefined,
+            skillifyAbort.signal,
+            {
+              ...skillifyOptions,
+              // Whole-book runs skip entries that already have usable Skill
+              // metadata (manual or AI) and stop after one configured batch.
+              forceOverwrite: false,
+              maxEntries: ctx.skillifyMaxEntries,
+              ...(cursorUid !== undefined ? { cursorUid } : {}),
+            },
+          );
           totalUpdated += res.updated;
           totalFailed += res.failed;
-          totalSelected += res.updated + res.failed;
+          totalMatched += res.totalMatched;
+          totalSkipped += res.skipped;
+          totalRemaining += res.remaining;
+          if (res.truncated && res.nextCursor && !firstTruncatedCursor) {
+            firstTruncatedCursor = { bookName, uid: String(res.nextCursor.uid) };
+          }
         }
       }
 
+      const truncated = totalRemaining > 0;
       skillifyBatchStats.value = {
-        totalMatched: totalSelected,
-        selectedForRun: totalSelected,
-        remaining: 0,
-        truncated: false,
+        totalMatched,
+        selectedForRun: totalUpdated + totalFailed,
+        remaining: totalRemaining,
+        truncated,
+        skipped: totalSkipped,
       };
-      skillifyCursor.value = undefined;
+      skillifyCursor.value = truncated ? firstTruncatedCursor : undefined;
 
-      if (totalSelected === 0) {
+      if (totalUpdated === 0 && totalFailed === 0 && totalSkipped === 0) {
         toast.warning(plotCopy.agentControl.skillify.noCandidates, { muteable: false });
         return false;
       }
 
-      const text = totalFailed > 0
-        ? plotCopy.agentControl.skillify.partial(totalUpdated, 0, totalFailed)
-        : plotCopy.agentControl.skillify.success(totalUpdated, 0);
+      const remainingHint = truncated
+        ? `还有 ${totalRemaining} 条待处理，可再次点击「一键 Skill 化」继续。`
+        : '';
+      const baseText = totalFailed > 0
+        ? plotCopy.agentControl.skillify.partial(totalUpdated, totalSkipped, totalFailed)
+        : plotCopy.agentControl.skillify.success(totalUpdated, totalSkipped);
+      const text = remainingHint ? `${baseText}${remainingHint}` : baseText;
       if (totalFailed > 0) toast.warning(text, { muteable: false });
       else toast.success(text, { muteable: false });
 
@@ -830,7 +1026,14 @@ export function usePlotWorldbookAgentControl() {
     busy.value = 'clearSkillMeta';
     try {
       clearSkillifyBatchState();
-      const targetBooks = await resolveTargetBookNames(worldbookScope.value);
+      // Include snapshot books: entries taken over under a previous scope
+      // still carry Skill meta + disabled state and must be cleaned too.
+      // Per-entry `deleteSkillMeta` restores taken-over entries to their
+      // pre-takeover baseline and removes their snapshot records.
+      const targetBooks = unionBookNames(
+        await resolveTargetBookNames(worldbookScope.value),
+        snapshotBookNames(),
+      );
       let cleared = 0;
       let failed = 0;
       for (const bookName of targetBooks) {

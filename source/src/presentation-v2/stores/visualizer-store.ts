@@ -385,8 +385,13 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.currentSheetKey = nextOrder.includes(this.currentSheetKey || '')
         ? this.currentSheetKey
         : nextOrder[0] || null;
-      if ((this.mode === 'global' || this.mode === 'table-management') || !this.currentSheetKey) {
-        this.mode = this.currentSheetKey ? 'data' : 'global';
+      // Reload/external refresh must not yank the user out of the
+      // table-management view; only fall back when there is no sheet at all
+      // (or when leaving the global view, which requires a selected sheet).
+      if (!this.currentSheetKey) {
+        this.mode = 'global';
+      } else if (this.mode === 'global') {
+        this.mode = 'data';
       }
       this.dirty = false;
       this.externalRevisionChanged = false;

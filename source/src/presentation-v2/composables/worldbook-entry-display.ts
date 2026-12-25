@@ -10,6 +10,7 @@ import {
   buildWorldbookEntryDisplayLabel,
   createSkillMetaPattern,
   isDatabaseGeneratedEntry,
+  isProtectedAgentEntry,
   parseSkillMeta,
   parseTakeoverMeta,
   stripTakeoverMetaLoose,
@@ -144,7 +145,18 @@ export function isWorldbookEntryConstant(entry: unknown): boolean {
 export function toNumericWorldbookUid(uid: number | string): number {
   if (typeof uid === 'number' && Number.isFinite(uid)) return uid;
   const parsed = Number(uid);
-  return Number.isFinite(parsed) ? parsed : 0;
+  if (Number.isFinite(parsed)) return parsed;
+  // Non-numeric (string) uids must not all collapse to 0, which would make
+  // several distinct entries share one selection identity. Map them to a
+  // stable non-zero FNV-1a hash so UI selection stays per-entry.
+  const text = String(uid ?? '');
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+  }
+  const stable = Math.abs(hash % 2147483647);
+  return stable === 0 ? 1 : stable;
 }
 
 export function getDisplayLabel(comment: unknown, uid: number | string): string {
@@ -221,7 +233,15 @@ export function createEmptyAgentSnapshot(): AgentWorldbookControlSnapshot_ACU {
 }
 
 export function readAgentSnapshotFromSettings(): AgentWorldbookControlSnapshot_ACU {
-  const raw = readSectionFromSettings<unknown>(AGENT_SNAPSHOT_SECTION_KEY, null);
+  let raw = readSectionFromSettings<unknown>(AGENT_SNAPSHOT_SECTION_KEY, null);
+  if (!isPlainRecord(raw)) {
+    // Legacy upgrade path: pre-rewrite builds nested the snapshot under
+    // `plotSettings.agentWorldbookControlSnapshot`. Mirror the engine's
+    // fallback so taken-over entries from old versions stay recognisable.
+    const plotSettings = readSectionFromSettings<unknown>('plotSettings', null);
+    const legacy = isPlainRecord(plotSettings) ? plotSettings['agentWorldbookControlSnapshot'] : undefined;
+    raw = isPlainRecord(legacy) ? legacy : raw;
+  }
   if (!isPlainRecord(raw)) {
     return createEmptyAgentSnapshot();
   }
@@ -249,7 +269,16 @@ export async function loadWorldbookEntriesByNames(
   const result: Record<string, WorldbookEntryRecord[]> = {};
   const bridge = getUiBridge();
   const unique = [...new Set(bookNames.map(name => String(name || '').trim()).filter(Boolean))];
-  if (!bridge || unique.length === 0) {
+  if (!bridge) {
+    // No runtime bound: every requested book failed to load — report that
+    // instead of masquerading as legitimately empty books.
+    for (const name of unique) {
+      result[name] = [];
+      options?.failedBooks?.add(name);
+    }
+    return result;
+  }
+  if (unique.length === 0) {
     return result;
   }
   const host = bridge.runtime.services.host;
@@ -291,13 +320,28 @@ export function buildWorldbookSnapshotEntryIndexByBook_ACU(
   return result;
 }
 
+function normalizeSnapshotBookKey(bookName: string): string {
+  return String(bookName ?? '').trim().normalize('NFKC');
+}
+
 export function getWorldbookSnapshotEntryForDisplay_ACU(
   snapshotEntryIndexByBook: Map<string, Map<string, AgentWorldbookControlSnapshotEntry_ACU>>,
   bookName: string,
   entry: unknown,
 ): AgentWorldbookControlSnapshotEntry_ACU | undefined {
   const uid = isPlainRecord(entry) ? entry.uid : undefined;
-  return snapshotEntryIndexByBook.get(bookName)?.get(String(uid));
+  const exact = snapshotEntryIndexByBook.get(bookName)?.get(String(uid));
+  if (exact) return exact;
+  // The engine snapshots under the RESOLVED raw book name while callers may
+  // look up by a request/alias name; fall back to trim/NFKC-insensitive key
+  // matching so alias book names do not silently lose takeover badges.
+  const target = normalizeSnapshotBookKey(bookName);
+  for (const [key, byUid] of snapshotEntryIndexByBook) {
+    if (normalizeSnapshotBookKey(key) !== target) continue;
+    const hit = byUid.get(String(uid));
+    if (hit) return hit;
+  }
+  return undefined;
 }
 
 export function buildWorldbookEntryDisplayView_ACU(
@@ -306,15 +350,27 @@ export function buildWorldbookEntryDisplayView_ACU(
 ): WorldbookEntryDisplayView_ACU {
   const rec = isPlainRecord(entry) ? entry : {};
   const comment = getEntryCommentText(entry);
-  const takeoverMeta = snapshotEntry ? null : parseTakeoverMeta(comment).meta;
-  const enabled = snapshotEntry
-    ? snapshotEntry.previousEnabled
+  const parsedTakeover = parseTakeoverMeta(comment);
+  const takeoverMeta = parsedTakeover.meta;
+  // Snapshot originals only apply while the entry is actually taken over
+  // (valid takeover meta, or an unsupported-version block we must not
+  // touch). A stale snapshot record without meta must not override the
+  // live entry state — the entry may have been restored externally.
+  const useSnapshot = snapshotEntry !== undefined
+    && (takeoverMeta !== null || parsedTakeover.unsupportedVersion);
+  const activeSnapshot = useSnapshot ? snapshotEntry : undefined;
+  const enabled = activeSnapshot
+    ? activeSnapshot.previousEnabled
     : takeoverMeta
       ? takeoverMeta.originalEnabled
       : rec.enabled !== false;
-  const type = snapshotEntry?.previousType
-    ?? (takeoverMeta ? (takeoverMeta.originalConstant ? 'constant' : 'selective') : getEntryTypeString(rec));
-  const keys = snapshotEntry?.previousKeys
+  const type = activeSnapshot?.previousType
+    ?? (takeoverMeta
+      ? (takeoverMeta.originalType?.trim()
+        ? takeoverMeta.originalType.trim().toLowerCase()
+        : (takeoverMeta.originalConstant ? 'constant' : 'selective'))
+      : getEntryTypeString(rec));
+  const keys = activeSnapshot?.previousKeys
     ?? (takeoverMeta ? takeoverMeta.originalKeys.slice() : getEntryKeys(rec));
   return {
     enabled,
@@ -333,6 +389,9 @@ export function isWorldbookEntryVisibleForPageUI_ACU(
   if (getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry)) return true;
   const comment = getEntryCommentText(entry);
   if (parseTakeoverMeta(comment).meta !== null) return true;
+  // Internal Agent bookkeeping entries (config/snapshot/greenlights) are
+  // never normal user-facing entries; only cleanup flows may touch them.
+  if (isProtectedAgentEntry(comment)) return false;
   const keys = getEntryKeys(entry);
   const raw = isPlainRecord(entry) && isPlainRecord(entry.raw) ? entry.raw : undefined;
   if (isDatabaseGeneratedEntry({ comment, keys, ...(raw ? { raw } : {}) })) {
@@ -374,10 +433,18 @@ export function resolveWorldbookEntryTakeoverState_ACU(
   const rec = isPlainRecord(entry) ? entry : {};
   const comment = getEntryCommentText(entry);
   const takeoverMeta = parseTakeoverMeta(comment);
-  if (snapshotEntry || takeoverMeta.meta !== null) {
+  if (takeoverMeta.meta !== null) {
     return rec.enabled !== false && isWorldbookEntryConstant(rec)
       ? 'final_greenlight'
       : 'taken_over';
+  }
+  if (snapshotEntry) {
+    // Stale snapshot without takeover meta: only trust it while the entry
+    // still looks taken over (disabled, or greenlit). An enabled
+    // non-constant entry was restored externally — fall through so the
+    // badge matches the live state instead of staying "Agent 接管".
+    if (rec.enabled !== false && isWorldbookEntryConstant(rec)) return 'final_greenlight';
+    if (rec.enabled === false) return 'taken_over';
   }
   if (rec.enabled === false) return 'initial_disabled';
   return hasSkill ? 'skill_ready' : 'native';

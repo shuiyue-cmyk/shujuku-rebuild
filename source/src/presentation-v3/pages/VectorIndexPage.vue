@@ -208,6 +208,7 @@ import { captureChatActionScope_ACU } from '../../presentation-v2/composables/ch
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { useUiCloseGuard } from '../../presentation-v2/composables/useUiCloseGuard';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { RERANK_BATCH_SIZE_LIMITS, useVectorApiConfig } from '../../presentation-v2/composables/useVectorApiConfig';
 import { useVectorIndexConfig } from '../../presentation-v2/composables/useVectorIndexConfig';
 import { vectorIndexCopy as copy } from '../../presentation-v2/copy/vector-index-copy';
@@ -236,7 +237,25 @@ const FLUSH_ERROR_MAX_CHARS = 60;
 const dialogStore = useDialogStore();
 const vector = useVectorIndexConfig();
 const vectorApiConfig = useVectorApiConfig();
-const { apiStore, followActiveApiLabel, apiPresetSelectOptions: keywordApiOptions } = useApiPresetSelectOptions();
+const { apiStore, followActiveApiLabel } = useApiPresetSelectOptions();
+
+// Keyword preset values are preset ids (domain resolution also accepts legacy
+// stored names); fall back to the name-based store list when the domain
+// preset list is unavailable (e.g. unbound bridge in standalone renders).
+const keywordApiOptions = computed<UbSelectOption[]>(() => {
+  void apiStore.presets;
+  const domainPresets = getUiBridge()?.runtime.services.settings.listApiPresets() ?? [];
+  if (domainPresets.length > 0) {
+    return [
+      { value: '', label: followActiveApiLabel.value },
+      ...domainPresets.map(preset => ({ value: preset.id || preset.name, label: preset.name })),
+    ];
+  }
+  return [
+    { value: '', label: followActiveApiLabel.value },
+    ...apiStore.presets.map(preset => ({ value: preset.name, label: preset.name })),
+  ];
+});
 const promptSheetOpen = ref(false);
 
 const sections = [
@@ -270,8 +289,9 @@ function onPromptUpdate(index: number, patch: Partial<UbPromptSegment>): void {
   });
 }
 
-function saveVectorApiConfig(): void {
-  if (vectorApiConfig.save()) vector.refresh();
+async function saveVectorApiConfig(): Promise<void> {
+  await vectorApiConfig.saveAsync();
+  vector.refresh();
 }
 
 function onRerankBatchSizeChange(raw: string | number): void {

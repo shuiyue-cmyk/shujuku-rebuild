@@ -67,7 +67,8 @@ export interface FormFillSettingsState {
   message: Ref<FormFillMessage | null>;
   promptDirty: Ref<boolean>;
   refresh: () => void;
-  setTableApiPreset: (value: string) => void;
+  /** Returns true when the write was accepted (bridge present); persistence failure surfaces async via message/toast. */
+  setTableApiPreset: (value: string) => boolean;
   setNumber: (key: NumberSettingKey, value: number | string) => void;
   setNumbers: (
     patch: Partial<Record<NumberSettingKey, number | string>>,
@@ -566,8 +567,23 @@ function readTableApiPreset(): string {
     return overlay.tableApiPreset;
   }
   const { featurePresetTable, sections } = readActiveProfile();
-  if (featurePresetTable) return featurePresetTable;
-  return typeof sections["tableApiPreset"] === "string" ? sections["tableApiPreset"] : "";
+  const stored = featurePresetTable || (typeof sections["tableApiPreset"] === "string" ? sections["tableApiPreset"] : "");
+  if (!stored) return "";
+  // The select options are keyed by preset NAME, but migration/template
+  // imports persist featurePresetIds.table as a preset ID. Resolve an id
+  // back to its display name so the dropdown can match the stored value;
+  // the runtime resolver accepts both id and name either way.
+  const bridge = getUiBridge();
+  if (bridge) {
+    try {
+      const presets = bridge.runtime.services.settings.listApiPresets();
+      const byId = presets.find((preset) => preset.id === stored);
+      if (byId) return byId.name;
+    } catch {
+      // Fall through with the raw stored value.
+    }
+  }
+  return stored;
 }
 
 function readTableEditLastPairOnly(): boolean {
@@ -666,14 +682,33 @@ function applyOverlayPatch(runtime: object, patch: FormFillPatchInput): PendingF
   return next;
 }
 
-function writeFormFillPatch(patch: FormFillPatchInput): { ok: boolean; message?: string } {
+interface FormFillPatchCallbacks {
+  /** Persistence failed (`withWrite` ok:false) or threw: roll back optimistic UI and surface the failure. */
+  onFailure?: (message: string) => void;
+  /** Persistence succeeded: only now may callers claim "已保存". */
+  onSuccess?: () => void;
+}
+
+function writeFormFillPatch(
+  patch: FormFillPatchInput,
+  callbacks: FormFillPatchCallbacks = {},
+): { ok: boolean; message?: string } {
   const bridge = getUiBridge();
   if (!bridge) {
     return { ok: false, message: "运行时未初始化，设置未保存。" };
   }
   const runtimeKey = bridge.runtime;
   const activeCode = bridge.runtime.services.settings.getActiveIsolationCode();
+  const previousOverlay = pendingOverlayByRuntime.get(runtimeKey);
   const overlaySnapshot = applyOverlayPatch(runtimeKey, patch);
+  const rollbackOverlay = (): void => {
+    if (pendingOverlayByRuntime.get(runtimeKey) !== overlaySnapshot) return;
+    if (previousOverlay) {
+      pendingOverlayByRuntime.set(runtimeKey, previousOverlay);
+    } else {
+      pendingOverlayByRuntime.delete(runtimeKey);
+    }
+  };
 
   void bridge.runtime.services.settings
     .withWrite((draft) => {
@@ -702,9 +737,21 @@ function writeFormFillPatch(patch: FormFillPatchInput): { ok: boolean; message?:
               break;
             case "tableFillMinResponseLength":
               profile.autoFill.minResponseLength = value;
+              // Legacy flat section key must never shadow the canonical
+              // autoFill value for upgraded profiles.
+              delete profile.sections["tableFillMinResponseLength"];
               break;
             default:
               profile.sections[key] = value;
+              if (key === "retainRecentLayers") {
+                // Canonical retain key is the top-level section; keep the
+                // dataManagement mirror in sync in the same write.
+                const dm = isPlainRecord(profile.sections["dataManagement"])
+                  ? { ...(profile.sections["dataManagement"] as Record<string, unknown>) }
+                  : {};
+                dm["retainRecentLayers"] = value;
+                profile.sections["dataManagement"] = dm;
+              }
               break;
           }
         }
@@ -742,10 +789,18 @@ function writeFormFillPatch(patch: FormFillPatchInput): { ok: boolean; message?:
     .then((result) => {
       if (!result.ok) {
         getUiLogger().warn("[useFormFillSettings] 保存填表设置失败:", result.error);
+        rollbackOverlay();
+        callbacks.onFailure?.(result.error ? `设置保存失败：${result.error}` : "设置保存失败。");
+        return;
       }
+      callbacks.onSuccess?.();
     })
     .catch((error: unknown) => {
       getUiLogger().warn("[useFormFillSettings] 保存填表设置异常:", error);
+      rollbackOverlay();
+      callbacks.onFailure?.(
+        error instanceof Error ? `设置保存失败：${error.message}` : "设置保存失败。",
+      );
     })
     .finally(() => {
       if (pendingOverlayByRuntime.get(runtimeKey) === overlaySnapshot) {
@@ -820,9 +875,12 @@ export function useFormFillSettings(): FormFillSettingsState {
       value: values.value[meta.key],
     })),
   );
+  // Depend on the reactive nativeToolsEnabled ref (not the non-reactive
+  // profile read) so toggling/saving off the tool switch immediately
+  // re-evaluates the default-vs-custom badge against the right default set.
   const promptTemplateMode = computed<"default" | "custom">(() =>
     promptFingerprint(promptSegments.value) ===
-    promptFingerprint(currentDefaultPromptSegments())
+    promptFingerprint(currentDefaultPromptSegmentsFor(nativeToolsEnabled.value))
       ? "default"
       : "custom",
   );
@@ -859,20 +917,41 @@ export function useFormFillSettings(): FormFillSettingsState {
     }
   }
 
-  function setTableApiPreset(value: string): void {
+  function setTableApiPreset(value: string): boolean {
     const normalized = String(value || "");
-    const result = writeFormFillPatch({ tableApiPreset: normalized });
+    const previous = tableApiPreset.value;
+    const result = writeFormFillPatch(
+      { tableApiPreset: normalized },
+      {
+        onFailure: (text) => {
+          tableApiPreset.value = previous;
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "API 预设更新失败。", scope: "settings" };
-      return;
+      return false;
     }
     tableApiPreset.value = normalized;
     message.value = null;
+    return true;
   }
 
   function setNumber(key: NumberSettingKey, rawValue: number | string): void {
     const normalized = normalizeNumber(key, rawValue);
-    const result = writeFormFillPatch({ numbers: { [key]: normalized } });
+    const previous = values.value[key];
+    const result = writeFormFillPatch(
+      { numbers: { [key]: normalized } },
+      {
+        onFailure: (text) => {
+          values.value = { ...values.value, [key]: previous };
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
       return;
@@ -891,7 +970,17 @@ export function useFormFillSettings(): FormFillSettingsState {
       nextValues[key] = normalized;
       normalizedPatch[key] = normalized;
     }
-    const result = writeFormFillPatch({ numbers: normalizedPatch });
+    const previousValues = values.value;
+    const result = writeFormFillPatch(
+      { numbers: normalizedPatch },
+      {
+        onFailure: (text) => {
+          values.value = previousValues;
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
       return;
@@ -902,15 +991,35 @@ export function useFormFillSettings(): FormFillSettingsState {
 
   function setTableEditLastPairOnly(value: boolean): void {
     const next = Boolean(value);
+    const previous = tableEditLastPairOnly.value;
     tableEditLastPairOnly.value = next;
-    writeFormFillPatch({ tableEditLastPairOnly: next });
+    writeFormFillPatch(
+      { tableEditLastPairOnly: next },
+      {
+        onFailure: (text) => {
+          tableEditLastPairOnly.value = previous;
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     message.value = null;
   }
 
   function setDiscardUnauthorizedTableEditsEnabled(value: boolean): void {
     const next = Boolean(value);
+    const previous = discardUnauthorizedTableEditsEnabled.value;
     discardUnauthorizedTableEditsEnabled.value = next;
-    writeFormFillPatch({ discardUnauthorizedTableEditsEnabled: next });
+    writeFormFillPatch(
+      { discardUnauthorizedTableEditsEnabled: next },
+      {
+        onFailure: (text) => {
+          discardUnauthorizedTableEditsEnabled.value = previous;
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     message.value = null;
   }
 
@@ -924,9 +1033,23 @@ export function useFormFillSettings(): FormFillSettingsState {
     }
     // 先按切换前的默认判定是否仍是默认提示词，再改开关：比对基准变了就判不准。
     const wasDefault = promptTemplateMode.value === "default";
+    const previous = nativeToolsEnabled.value;
+    const previousSegments = promptSegments.value;
     const next = value === true;
     nativeToolsEnabled.value = next;
-    writeFormFillPatch({ tableFillNativeToolsEnabled: next });
+    writeFormFillPatch(
+      { tableFillNativeToolsEnabled: next },
+      {
+        onFailure: (text) => {
+          nativeToolsEnabled.value = previous;
+          if (wasDefault) {
+            promptSegments.value = previousSegments;
+          }
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     // 仍用默认提示词时跟随切换到对应默认主段；用户改写过的提示词原样保留。
     if (wasDefault) {
       promptSegments.value = currentDefaultPromptSegments();
@@ -936,9 +1059,19 @@ export function useFormFillSettings(): FormFillSettingsState {
   }
 
   function setExtractRules(rules: FormFillRulePair[]): void {
+    const previous = extractRules.value;
     extractRules.value = coerceRulePairs(rules);
     const normalized = normalizeRules(extractRules.value, "", "extract");
-    const result = writeFormFillPatch({ tableContextExtractRules: normalized });
+    const result = writeFormFillPatch(
+      { tableContextExtractRules: normalized },
+      {
+        onFailure: (text) => {
+          extractRules.value = previous;
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "规则保存失败。", scope: "settings" };
       return;
@@ -947,9 +1080,19 @@ export function useFormFillSettings(): FormFillSettingsState {
   }
 
   function setExcludeRules(rules: FormFillRulePair[]): void {
+    const previous = excludeRules.value;
     excludeRules.value = coerceRulePairs(rules);
     const normalized = normalizeRules(excludeRules.value, "", "exclude");
-    const result = writeFormFillPatch({ tableContextExcludeRules: normalized });
+    const result = writeFormFillPatch(
+      { tableContextExcludeRules: normalized },
+      {
+        onFailure: (text) => {
+          excludeRules.value = previous;
+          message.value = { kind: "error", text, scope: "settings" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "规则保存失败。", scope: "settings" };
       return;
@@ -1051,7 +1194,20 @@ export function useFormFillSettings(): FormFillSettingsState {
       prepared.length = 0;
       prepared.push(...persisted);
     }
-    const result = writeFormFillPatch({ charCardPrompt: clone(prepared) });
+    const result = writeFormFillPatch(
+      { charCardPrompt: clone(prepared) },
+      {
+        onSuccess: () => {
+          toast.success("提示词已保存");
+        },
+        onFailure: (text) => {
+          // Keep the user's edits dirty and visible; never claim 已保存.
+          promptDirty.value = true;
+          message.value = { kind: "error", text, scope: "prompt" };
+          toast.error(text, { muteable: false });
+        },
+      },
+    );
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "提示词保存失败。", scope: "prompt" };
       return;
@@ -1066,10 +1222,29 @@ export function useFormFillSettings(): FormFillSettingsState {
       && promptTemplateMode.value !== "default"
     ) {
       nativeToolsEnabled.value = false;
-      writeFormFillPatch({ tableFillNativeToolsEnabled: false });
+      writeFormFillPatch(
+        { tableFillNativeToolsEnabled: false },
+        {
+          onFailure: (text) => {
+            nativeToolsEnabled.value = true;
+            message.value = { kind: "error", text, scope: "settings" };
+            toast.error(text, { muteable: false });
+          },
+        },
+      );
+      // Tools are now off: if the editor still shows the tool-default main
+      // segment, renormalize it to the body default that was persisted so
+      // the editor, badge and runtime agree without a page refresh.
+      if (bodyDefaultMain && toolDefaultMain && mainIndex >= 0) {
+        const shownMain = promptSegments.value[mainIndex];
+        if (shownMain && shownMain.content === String(toolDefaultMain.content ?? "")) {
+          promptSegments.value = promptSegments.value.map((segment, index) =>
+            index === mainIndex ? { ...bodyDefaultMain } : segment,
+          );
+        }
+      }
     }
     message.value = null;
-    toast.success("提示词已保存");
   }
 
   function resetPrompt(): void {

@@ -179,8 +179,11 @@ const skipLatestLayerHint = computed(() => {
 });
 
 function setTableApiPreset(value: string): void {
-  settings.setTableApiPreset(value);
-  markTableFillConfirmed();
+  // Only clear the staleness flag when the write was actually accepted;
+  // a failed persistence surfaces its own error toast from the composable.
+  if (settings.setTableApiPreset(value)) {
+    markTableFillConfirmed();
+  }
 }
 
 function applyUpdateEvery(value: string): void {

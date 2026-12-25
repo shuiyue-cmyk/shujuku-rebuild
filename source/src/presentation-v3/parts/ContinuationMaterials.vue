@@ -503,12 +503,12 @@ const fieldRecordGroups = computed(() => {
 const fieldRecordTotal = computed(() => fieldRecordGroups.value.reduce((total, group) => total + group.records.length, 0));
 const invalidCandidates = computed(() => materials.diagnostics.value.candidates.filter(item => !item.valid));
 
-const pendingFixCards = computed(() => buildContinuationPendingFixCards_ACU(materials.snapshot.value?.pendingFixes));
+const pendingFixCards = computed(() => buildContinuationPendingFixCards_ACU(materials.snapshot.value?.pendingFixes ?? []));
 const materialStatusCards = computed(() => buildMaterialCompletionCards_ACU({
-  overallState: materials.snapshot.value?.materialCompletion.state,
-  expectedModules: Object.keys(materials.snapshot.value?.materialCompletion.modules ?? {}),
-  modules: materials.snapshot.value?.materialCompletion.modules,
-  pendingModules: materials.snapshot.value?.pendingFixes.map(item => item.module),
+  overallState: materials.snapshot.value?.materialCompletion?.state as Parameters<typeof buildMaterialCompletionCards_ACU>[0]['overallState'],
+  expectedModules: Object.keys(materials.snapshot.value?.materialCompletion?.modules ?? {}),
+  modules: materials.snapshot.value?.materialCompletion?.modules as unknown as Parameters<typeof buildMaterialCompletionCards_ACU>[0]['modules'],
+  pendingModules: (materials.snapshot.value?.pendingFixes ?? []).map(item => item.module),
   loadError: materials.loadError.value || null,
 }));
 
@@ -519,7 +519,7 @@ const repairableModules = computed<AgentWritableModule_ACU[]>(() => {
   const completion = snapshot.materialCompletion;
   const legacyOverall = !completion || completion.state === 'legacy_unknown';
   return REPAIRABLE_MODULES.filter(module => pending.has(module)
-    || (completion?.modules as any)?.[module] === 'legacy_unknown'
+    || completion?.modules?.[module] === 'legacy_unknown'
     || legacyOverall);
 });
 

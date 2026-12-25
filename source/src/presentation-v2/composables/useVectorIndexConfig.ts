@@ -6,8 +6,10 @@
  */
 import { computed, reactive, ref } from 'vue';
 import {
+  createDefaultKeywordPromptGroup,
   createDefaultVectorMemoryConfig,
   normalizeVectorMemoryConfig,
+  type ExtendedVectorMemoryConfig,
 } from '../../domain/vector/vector-config';
 import {
   getCurrentChatId,
@@ -51,6 +53,7 @@ export interface VectorIndexStatsSnapshot {
   flushTaskQueuedCount: number;
   flushTaskFlushingCount: number;
   flushTaskFailedCount: number;
+  flushTaskLastError?: string;
   updatedAt: string;
 }
 
@@ -132,25 +135,58 @@ const STATUS_VARIANTS: Record<string, BadgeVariant> = {
   superseded: 'neutral',
 };
 
-const DEFAULT_RECENT_FIXED_INJECT_COUNT = 50;
-const DEFAULT_ROLLING_DELTA_FOLD_THRESHOLD = 15;
 const CHAT_ACTION_SCOPE_CHANGED_MESSAGE = '确认期间当前聊天或隔离标识已切换，本次操作未执行；请在当前聊天重新操作。';
+
+type VectorNumberFieldKey =
+  | 'summaryIndexKeywordMinRows' | 'topK' | 'recallCandidateLimit'
+  | 'recentFixedInjectCount' | 'summaryChunkSentenceCount'
+  | 'summaryIndexArchiveMaxConcurrency' | 'summaryIndexArchiveMaxInputChars'
+  | 'summaryIndexArchiveEmbeddingConcurrency' | 'keywordContextPairCount'
+  | 'keywordGenerationMaxAttempts' | 'summaryIndexRollingDeltaFoldThreshold';
+
+/** Bounds mirror `normalizeVectorMemoryConfig` (domain/vector/vector-config.ts). */
+const NUMBER_FIELD_BOUNDS: Record<VectorNumberFieldKey, { readonly min: number; readonly max: number }> = {
+  topK: { min: 1, max: 500 },
+  recallCandidateLimit: { min: 1, max: 5000 },
+  recentFixedInjectCount: { min: 0, max: 1000 },
+  summaryIndexKeywordMinRows: { min: 1, max: 10000 },
+  summaryChunkSentenceCount: { min: 1, max: 100 },
+  summaryIndexArchiveMaxConcurrency: { min: 1, max: 256 },
+  summaryIndexArchiveMaxInputChars: { min: 1, max: 1000000 },
+  summaryIndexArchiveEmbeddingConcurrency: { min: 1, max: 32 },
+  keywordContextPairCount: { min: 0, max: 100 },
+  keywordGenerationMaxAttempts: { min: 1, max: 10 },
+  summaryIndexRollingDeltaFoldThreshold: { min: 1, max: 10000 },
+};
+
+interface ScopeInspectionLike {
+  readonly status: string;
+  readonly chunkCount: number;
+  readonly packCount: number;
+  readonly byteLength: number;
+  readonly updatedAt: number | null;
+  readonly missingPackHashes?: readonly string[];
+}
+
+type VectorServiceExtended = {
+  getScopeChunks?: (chatId: string, isolationKey: string) => readonly unknown[];
+  hydrateScope?: (chatId: string, isolationKey: string) => Promise<readonly unknown[]>;
+  inspectScope?: (chatId: string, isolationKey: string) => Promise<ScopeInspectionLike>;
+  clearTempCache?: (chatId: string, isolationKey: string) => void;
+  countChronicleRows?: (catalog: unknown) => number;
+};
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function defaultKeywordPromptGroup(): VectorMemoryKeywordPromptSegment_ACU[] {
-  return [
-    {
-      role: 'system',
-      content: '你是纪要索引关键词提取助手。请根据当前纪要内容提炼用于混合检索的高区分度关键词。',
-      deletable: false,
-    },
-  ];
+  return createDefaultKeywordPromptGroup().map((seg) => ({ ...seg }));
 }
 
 function createEmptyForm(): VectorIndexForm {
+  // Single source of truth: every default comes from the domain config so the
+  // form never diverges from what `normalizeVectorMemoryConfig({})` applies.
   const defaults = createDefaultVectorMemoryConfig();
   return {
     embeddingEndpoint: defaults.embeddingEndpoint,
@@ -159,29 +195,53 @@ function createEmptyForm(): VectorIndexForm {
     rerankEndpoint: defaults.rerankEndpoint,
     rerankModel: defaults.rerankModel,
     rerankApiKey: defaults.rerankApiKey,
-    summaryIndexKeywordMinRows: 5,
+    summaryIndexKeywordMinRows: defaults.summaryIndexKeywordMinRows,
     topK: defaults.topK,
     minScore: defaults.minScore,
-    recallCandidateLimit: Math.max(defaults.topK * 3, 20),
-    recentFixedInjectCount: DEFAULT_RECENT_FIXED_INJECT_COUNT,
-    vectorNamespace: 'chat',
-    summaryChunkSentenceCount: 3,
-    summaryIndexChunkChronicleBySentence: false,
-    hybridRetrievalEnabled: true,
-    summaryIndexArchiveMaxConcurrency: 30,
-    summaryIndexArchiveMaxInputChars: 24000,
-    summaryIndexArchiveEmbeddingConcurrency: 3,
-    summaryIndexRollingDeltaEnabled: false,
-    summaryIndexRollingDeltaFoldThreshold: DEFAULT_ROLLING_DELTA_FOLD_THRESHOLD,
-    summaryIndexV2WriteEnabled: false,
-    summaryIndexV2WriteScopeAllowlistText: '',
-    summaryIndexContentPackWriteEnabled: false,
-    summaryIndexContentPackWriteScopeAllowlistText: '',
-    keywordApiPreset: '',
-    keywordGenerationEnabled: false,
-    keywordContextPairCount: 3,
-    keywordGenerationMaxAttempts: 2,
+    recallCandidateLimit: defaults.recallCandidateLimit,
+    recentFixedInjectCount: defaults.recentFixedInjectCount,
+    vectorNamespace: defaults.vectorNamespace,
+    summaryChunkSentenceCount: defaults.summaryChunkSentenceCount,
+    summaryIndexChunkChronicleBySentence: defaults.summaryIndexChunkChronicleBySentence,
+    hybridRetrievalEnabled: defaults.hybridRetrievalEnabled,
+    summaryIndexArchiveMaxConcurrency: defaults.summaryIndexArchiveMaxConcurrency,
+    summaryIndexArchiveMaxInputChars: defaults.summaryIndexArchiveMaxInputChars,
+    summaryIndexArchiveEmbeddingConcurrency: defaults.summaryIndexArchiveEmbeddingConcurrency,
+    summaryIndexRollingDeltaEnabled: defaults.summaryIndexRollingDeltaEnabled,
+    summaryIndexRollingDeltaFoldThreshold: defaults.summaryIndexRollingDeltaFoldThreshold,
+    summaryIndexV2WriteEnabled: defaults.summaryIndexV2WriteEnabled,
+    summaryIndexV2WriteScopeAllowlistText: defaults.summaryIndexV2WriteScopeAllowlist.join('\n'),
+    summaryIndexContentPackWriteEnabled: defaults.summaryIndexContentPackWriteEnabled,
+    summaryIndexContentPackWriteScopeAllowlistText: defaults.summaryIndexContentPackWriteScopeAllowlist.join('\n'),
+    keywordApiPreset: defaults.keywordApiPreset,
+    keywordGenerationEnabled: defaults.keywordGenerationEnabled,
+    keywordContextPairCount: defaults.keywordContextPairCount,
+    keywordGenerationMaxAttempts: defaults.keywordGenerationMaxAttempts,
   };
+}
+
+function clampNumberField(key: VectorNumberFieldKey, raw: number | string): number {
+  const bounds = NUMBER_FIELD_BOUNDS[key];
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric)) return bounds.min;
+  return Math.min(bounds.max, Math.max(bounds.min, Math.round(numeric)));
+}
+
+/** Maps a stored keyword preset reference (id or legacy name) to the preset id. */
+function resolveKeywordApiPresetForForm(ref: string): string {
+  const trimmed = String(ref ?? '').trim();
+  if (!trimmed) return '';
+  const bridge = getUiBridge();
+  if (bridge) {
+    try {
+      const presets = bridge.runtime.services.settings.listApiPresets();
+      const found = presets.find((preset) => preset.id === trimmed || preset.name === trimmed);
+      if (found) return found.id || found.name;
+    } catch {
+      // Fall through with the stored reference; domain resolution matches by id or name.
+    }
+  }
+  return trimmed;
 }
 
 function cloneSegments(
@@ -231,14 +291,10 @@ function readRawGlobalVectorConfig(): Record<string, unknown> {
   return isPlainRecord(raw) ? { ...raw } : {};
 }
 
-type VectorServiceWithScopeChunks = {
-  getScopeChunks?: (chatId: string, isolationKey: string) => readonly unknown[];
-};
-
 function readLiveRowCount(chatId: string, isolationKey: string): number {
   const bridge = getUiBridge();
   if (!bridge || !chatId) return 0;
-  const vectorService = bridge.runtime.services.vector as unknown as VectorServiceWithScopeChunks;
+  const vectorService = bridge.runtime.services.vector as unknown as VectorServiceExtended;
   if (typeof vectorService.getScopeChunks === 'function') {
     return vectorService.getScopeChunks(chatId, isolationKey).length;
   }
@@ -275,6 +331,21 @@ function validateConfig(form: VectorIndexForm): string[] {
   }
   if (form.minScore < 0 || form.minScore > 1) {
     errors.push('minScore 必须在 0 到 1 之间。');
+  }
+  if (form.summaryIndexKeywordMinRows < 1) {
+    errors.push('触发阈值必须大于等于 1。');
+  }
+  if (form.recallCandidateLimit < form.topK) {
+    errors.push('候选上限不能小于 TopK。');
+  }
+  if (form.summaryIndexArchiveMaxInputChars < 1) {
+    errors.push('单请求字符预算必须大于等于 1。');
+  }
+  if (form.recentFixedInjectCount < 0) {
+    errors.push('固定写入不能为负数。');
+  }
+  if (form.keywordGenerationMaxAttempts < 1) {
+    errors.push('关键词最大尝试次数必须大于等于 1。');
   }
   return errors;
 }
@@ -317,8 +388,8 @@ export function useVectorIndexConfig() {
     const bridge = getUiBridge();
     const pending = bridge ? readPendingVectorConfigOverlay(bridge.runtime) : null;
     const raw = pending ?? readRawGlobalVectorConfig();
-    const normalized = bridge && !pending
-      ? bridge.runtime.services.vector.getConfig()
+    const normalized: ExtendedVectorMemoryConfig = bridge && !pending
+      ? bridge.runtime.services.vector.getConfig() as ExtendedVectorMemoryConfig
       : normalizeVectorMemoryConfig(raw);
 
     form.embeddingEndpoint = normalized.embeddingEndpoint || '';
@@ -329,37 +400,29 @@ export function useVectorIndexConfig() {
     form.rerankApiKey = normalized.rerankApiKey || '';
     form.topK = normalized.topK;
     form.minScore = normalized.minScore;
-
-    if (typeof raw.summaryIndexKeywordMinRows === 'number') form.summaryIndexKeywordMinRows = raw.summaryIndexKeywordMinRows;
-    if (typeof raw.recallCandidateLimit === 'number') form.recallCandidateLimit = raw.recallCandidateLimit;
-    if (typeof raw.recentFixedInjectCount === 'number') form.recentFixedInjectCount = raw.recentFixedInjectCount;
-    if (typeof raw.vectorNamespace === 'string' && raw.vectorNamespace.trim()) form.vectorNamespace = raw.vectorNamespace.trim();
-    if (typeof raw.summaryChunkSentenceCount === 'number') form.summaryChunkSentenceCount = raw.summaryChunkSentenceCount;
-    form.summaryIndexChunkChronicleBySentence = raw.summaryIndexChunkChronicleBySentence === true;
-    form.hybridRetrievalEnabled = raw.hybridRetrievalEnabled !== false;
-    if (typeof raw.summaryIndexArchiveMaxConcurrency === 'number') form.summaryIndexArchiveMaxConcurrency = raw.summaryIndexArchiveMaxConcurrency;
-    if (typeof raw.summaryIndexArchiveMaxInputChars === 'number') form.summaryIndexArchiveMaxInputChars = raw.summaryIndexArchiveMaxInputChars;
-    if (typeof raw.summaryIndexArchiveEmbeddingConcurrency === 'number') form.summaryIndexArchiveEmbeddingConcurrency = raw.summaryIndexArchiveEmbeddingConcurrency;
-    form.summaryIndexRollingDeltaEnabled = raw.summaryIndexRollingDeltaEnabled === true;
-    if (typeof raw.summaryIndexRollingDeltaFoldThreshold === 'number') form.summaryIndexRollingDeltaFoldThreshold = raw.summaryIndexRollingDeltaFoldThreshold;
-    form.summaryIndexV2WriteEnabled = raw.summaryIndexV2WriteEnabled === true;
-    form.summaryIndexV2WriteScopeAllowlistText = Array.isArray(raw.summaryIndexV2WriteScopeAllowlist)
-      ? raw.summaryIndexV2WriteScopeAllowlist.map(item => String(item ?? '').trim()).filter(Boolean).join('\n')
-      : '';
-    form.summaryIndexContentPackWriteEnabled = raw.summaryIndexContentPackWriteEnabled === true;
-    form.summaryIndexContentPackWriteScopeAllowlistText = Array.isArray(raw.summaryIndexContentPackWriteScopeAllowlist)
-      ? raw.summaryIndexContentPackWriteScopeAllowlist.map(item => String(item ?? '').trim()).filter(Boolean).join('\n')
-      : '';
-    form.keywordApiPreset = typeof raw.keywordApiPreset === 'string' ? raw.keywordApiPreset : '';
-    form.keywordGenerationEnabled = raw.keywordGenerationEnabled === true;
-    if (typeof raw.keywordContextPairCount === 'number') form.keywordContextPairCount = raw.keywordContextPairCount;
-    if (typeof raw.keywordGenerationMaxAttempts === 'number') form.keywordGenerationMaxAttempts = raw.keywordGenerationMaxAttempts;
+    form.summaryIndexKeywordMinRows = normalized.summaryIndexKeywordMinRows;
+    form.recallCandidateLimit = normalized.recallCandidateLimit;
+    form.recentFixedInjectCount = normalized.recentFixedInjectCount;
+    form.vectorNamespace = normalized.vectorNamespace;
+    form.summaryChunkSentenceCount = normalized.summaryChunkSentenceCount;
+    form.summaryIndexChunkChronicleBySentence = normalized.summaryIndexChunkChronicleBySentence;
+    form.hybridRetrievalEnabled = normalized.hybridRetrievalEnabled;
+    form.summaryIndexArchiveMaxConcurrency = normalized.summaryIndexArchiveMaxConcurrency;
+    form.summaryIndexArchiveMaxInputChars = normalized.summaryIndexArchiveMaxInputChars;
+    form.summaryIndexArchiveEmbeddingConcurrency = normalized.summaryIndexArchiveEmbeddingConcurrency;
+    form.summaryIndexRollingDeltaEnabled = normalized.summaryIndexRollingDeltaEnabled;
+    form.summaryIndexRollingDeltaFoldThreshold = normalized.summaryIndexRollingDeltaFoldThreshold;
+    form.summaryIndexV2WriteEnabled = normalized.summaryIndexV2WriteEnabled;
+    form.summaryIndexV2WriteScopeAllowlistText = normalized.summaryIndexV2WriteScopeAllowlist.join('\n');
+    form.summaryIndexContentPackWriteEnabled = normalized.summaryIndexContentPackWriteEnabled;
+    form.summaryIndexContentPackWriteScopeAllowlistText = normalized.summaryIndexContentPackWriteScopeAllowlist.join('\n');
+    form.keywordApiPreset = resolveKeywordApiPresetForForm(normalized.keywordApiPreset);
+    form.keywordGenerationEnabled = normalized.keywordGenerationEnabled;
+    form.keywordContextPairCount = normalized.keywordContextPairCount;
+    form.keywordGenerationMaxAttempts = normalized.keywordGenerationMaxAttempts;
 
     if (!promptDirty.value) {
-      const rawSegs = Array.isArray(raw.keywordPromptGroup)
-        ? (raw.keywordPromptGroup as VectorMemoryKeywordPromptSegment_ACU[])
-        : defaultKeywordPromptGroup();
-      promptSegments.value = cloneSegments(rawSegs);
+      promptSegments.value = cloneSegments(normalized.keywordPromptGroup);
     }
   }
 
@@ -381,93 +444,104 @@ export function useVectorIndexConfig() {
     runValidation();
   }
 
-  function setApiField<
-    K extends 'vectorNamespace' | 'keywordApiPreset',
-  >(key: K, raw: string | number): void {
-    const value = typeof raw === 'string' ? raw : String(raw ?? '');
-    const next = value.trim();
-    form[key] = next;
-    void patchGlobalVectorConfig({ [key]: next }).then((result) => {
-      if (!result.ok) toast.error(result.message || '保存失败。');
-    });
+  async function persistWithRollback(
+    patch: Record<string, unknown>,
+    rollback: () => void,
+  ): Promise<boolean> {
+    const result = await patchGlobalVectorConfig(patch);
+    if (!result.ok) {
+      rollback();
+      toast.error(result.message || '保存失败。');
+      runValidation();
+      return false;
+    }
     runValidation();
+    return true;
   }
 
-  function setNumberField<
-    K extends 'summaryIndexKeywordMinRows' | 'topK' | 'recallCandidateLimit'
-      | 'recentFixedInjectCount' | 'summaryChunkSentenceCount'
-      | 'summaryIndexArchiveMaxConcurrency' | 'summaryIndexArchiveMaxInputChars'
-      | 'summaryIndexArchiveEmbeddingConcurrency' | 'keywordContextPairCount'
-      | 'keywordGenerationMaxAttempts'
-      | 'summaryIndexRollingDeltaFoldThreshold',
-  >(key: K, raw: number | string): void {
-    if (key === 'recentFixedInjectCount') {
-      const value = Number(raw);
-      if (!Number.isFinite(value) || value <= 0) {
-        form.recentFixedInjectCount = DEFAULT_RECENT_FIXED_INJECT_COUNT;
-        toast.warning(`固定写入必须是正整数，已重置为默认值 ${DEFAULT_RECENT_FIXED_INJECT_COUNT}。`);
-        void patchGlobalVectorConfig({ recentFixedInjectCount: DEFAULT_RECENT_FIXED_INJECT_COUNT });
-        runValidation();
-        return;
-      }
-    }
-    if (key === 'summaryIndexRollingDeltaFoldThreshold') {
-      const value = Number(raw);
-      if (!Number.isFinite(value) || value <= 0) {
-        form.summaryIndexRollingDeltaFoldThreshold = DEFAULT_ROLLING_DELTA_FOLD_THRESHOLD;
-        toast.warning(`滚动增量折叠阈值必须是正整数，已重置为默认值 ${DEFAULT_ROLLING_DELTA_FOLD_THRESHOLD}。`);
-        void patchGlobalVectorConfig({ summaryIndexRollingDeltaFoldThreshold: DEFAULT_ROLLING_DELTA_FOLD_THRESHOLD });
-        runValidation();
-        return;
-      }
-    }
-    const num = Math.max(1, Math.floor(Number(raw)) || 1);
-    form[key] = num;
-    void patchGlobalVectorConfig({ [key]: num }).then((result) => {
-      if (!result.ok) toast.error(result.message || '保存失败。');
-    });
+  function setApiField<
+    K extends 'vectorNamespace' | 'keywordApiPreset',
+  >(key: K, raw: string | number): Promise<boolean> {
+    const value = typeof raw === 'string' ? raw : String(raw ?? '');
+    const next = value.trim();
+    const previous = form[key];
+    form[key] = next;
     runValidation();
+    return persistWithRollback({ [key]: next }, () => {
+      form[key] = previous;
+    });
+  }
+
+  function setNumberField<K extends VectorNumberFieldKey>(key: K, raw: number | string): Promise<boolean> {
+    const previous = form[key];
+    const previousRecall = form.recallCandidateLimit;
+    const previousTopK = form.topK;
+    let num = clampNumberField(key, raw);
+    form[key] = num;
+    const patch: Record<string, unknown> = { [key]: num };
+    // Domain invariant: recallCandidateLimit >= topK (auto-corrected on normalize).
+    if (key === 'topK' && form.recallCandidateLimit < num) {
+      form.recallCandidateLimit = num;
+      patch['recallCandidateLimit'] = num;
+    }
+    if (key === 'recallCandidateLimit' && num < form.topK) {
+      num = form.topK;
+      form.recallCandidateLimit = num;
+      patch['recallCandidateLimit'] = num;
+    }
+    runValidation();
+    return persistWithRollback(patch, () => {
+      form[key] = previous;
+      form.recallCandidateLimit = previousRecall;
+      form.topK = previousTopK;
+    });
   }
 
   function setBooleanField<
     K extends 'summaryIndexRollingDeltaEnabled' | 'summaryIndexV2WriteEnabled' | 'summaryIndexContentPackWriteEnabled'
       | 'keywordGenerationEnabled' | 'summaryIndexChunkChronicleBySentence' | 'hybridRetrievalEnabled',
-  >(key: K, value: boolean): void {
+  >(key: K, value: boolean): Promise<boolean> {
     const next = value === true;
+    const previous = form[key];
     form[key] = next;
-    void patchGlobalVectorConfig({ [key]: next }).then((result) => {
-      if (!result.ok) toast.error(result.message || '保存失败。');
-    });
     runValidation();
+    return persistWithRollback({ [key]: next }, () => {
+      form[key] = previous;
+    });
   }
 
-  function setV2WriteScopeAllowlist(raw: string): void {
+  function setV2WriteScopeAllowlist(raw: string): Promise<boolean> {
+    const previous = form.summaryIndexV2WriteScopeAllowlistText;
     const normalized = Array.from(new Set(String(raw || '')
       .split(/\r?\n/)
       .map((item) => item.trim())
       .filter(Boolean)));
     form.summaryIndexV2WriteScopeAllowlistText = normalized.join('\n');
-    void patchGlobalVectorConfig({ summaryIndexV2WriteScopeAllowlist: normalized }).then((result) => {
-      if (!result.ok) toast.error(result.message || '保存失败。');
-    });
     runValidation();
+    return persistWithRollback({ summaryIndexV2WriteScopeAllowlist: normalized }, () => {
+      form.summaryIndexV2WriteScopeAllowlistText = previous;
+    });
   }
 
   function previewRecentFixedInjectCount(raw: number | string): void {
+    const bounds = NUMBER_FIELD_BOUNDS.recentFixedInjectCount;
     const value = Number(raw);
-    form.recentFixedInjectCount = Number.isFinite(value) ? Math.floor(value) : 0;
+    form.recentFixedInjectCount = Number.isFinite(value)
+      ? Math.min(bounds.max, Math.max(bounds.min, Math.floor(value)))
+      : bounds.min;
   }
 
-  function setMinScore(raw: number | string): void {
+  function setMinScore(raw: number | string): Promise<boolean> {
+    const previous = form.minScore;
     let num = Number(raw);
     if (!Number.isFinite(num)) num = 0;
     if (num < 0) num = 0;
     if (num > 1) num = 1;
     form.minScore = num;
-    void patchGlobalVectorConfig({ minScore: num }).then((result) => {
-      if (!result.ok) toast.error(result.message || '保存失败。');
-    });
     runValidation();
+    return persistWithRollback({ minScore: num }, () => {
+      form.minScore = previous;
+    });
   }
 
   function addPromptSegment(position: 'top' | 'bottom'): void {
@@ -504,17 +578,17 @@ export function useVectorIndexConfig() {
     promptDirty.value = true;
   }
 
-  function savePromptGroup(): void {
+  async function savePromptGroup(): Promise<boolean> {
     const segs = prepareKeywordPromptGroup(promptSegments.value);
-    void patchGlobalVectorConfig({ keywordPromptGroup: segs }).then((result) => {
-      if (!result.ok) {
-        toast.error(result.message || '保存失败。');
-        return;
-      }
-      promptSegments.value = cloneSegments(segs);
-      promptDirty.value = false;
-      notify('success', '关键词生成提示词已保存');
-    });
+    const result = await patchGlobalVectorConfig({ keywordPromptGroup: segs });
+    if (!result.ok) {
+      toast.error(result.message || '保存失败。');
+      return false;
+    }
+    promptSegments.value = cloneSegments(segs);
+    promptDirty.value = false;
+    notify('success', '关键词生成提示词已保存');
+    return true;
   }
 
   function resetPromptGroup(): void {
@@ -544,45 +618,88 @@ export function useVectorIndexConfig() {
       const pausedByRecall = bridge?.runtime.services.recall.shouldPauseVectorAutoRecall() ?? false;
       const chatId = getCurrentChatId();
       const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
+      const vectorService = bridge?.runtime.services.vector as unknown as VectorServiceExtended | undefined;
+
+      let inspection: ScopeInspectionLike | null = null;
+      let inspectError = '';
+      if (bridge && chatId && vectorService) {
+        if (typeof vectorService.hydrateScope === 'function') {
+          try {
+            await vectorService.hydrateScope(chatId, isolationKey);
+          } catch (error: unknown) {
+            inspectError = error instanceof Error ? error.message : String(error);
+          }
+        }
+        if (typeof vectorService.inspectScope === 'function') {
+          try {
+            inspection = await vectorService.inspectScope(chatId, isolationKey);
+          } catch (error: unknown) {
+            if (!inspectError) inspectError = error instanceof Error ? error.message : String(error);
+          }
+        }
+      }
+
       const packRefs = bridge && chatId
         ? bridge.runtime.services.vector.getPackRefs(chatId, isolationKey)
         : [];
-      const totalBytes = packRefs.reduce((sum, refItem) => sum + (refItem.byteLength || 0), 0);
+      const packBytes = packRefs.reduce((sum, refItem) => sum + (refItem.byteLength || 0), 0);
       const liveRowCount = chatId ? readLiveRowCount(chatId, isolationKey) : 0;
-      displayRowCount.value = liveRowCount;
+      const rowCount = inspection ? inspection.chunkCount : liveRowCount;
+      const packCount = inspection ? inspection.packCount : packRefs.length;
+      displayRowCount.value = rowCount;
+      displayChunkCount.value = packCount;
 
+      const inspectionStatusKey = inspection
+        ? (inspection.status === 'missing_pack'
+          ? 'missing'
+          : inspection.status === 'corrupt'
+            ? 'corrupt'
+            : inspection.status === 'incompatible'
+              ? 'incompatible'
+              : inspection.status === 'ready'
+                ? 'ready'
+                : 'none')
+        : null;
       const status = pausedByRecall
         ? 'paused_by_recall'
-        : (packRefs.length > 0 ? 'ready' : 'none');
+        : inspectionStatusKey ?? (inspectError && chatId ? 'corrupt' : (packRefs.length > 0 ? 'ready' : 'none'));
 
       const stats: VectorIndexStatsSnapshot = {
         indexId: chatId ? `${chatId}:${isolationKey || 'default'}` : '—',
-        backend: packRefs.length > 0 ? 'vnext' : 'none',
+        backend: (inspection ? inspection.status !== 'none' : packRefs.length > 0) ? 'vnext' : 'none',
         status,
-        rowCount: liveRowCount,
-        chunkCount: packRefs.length,
-        baseShardCount: packRefs.length,
+        rowCount,
+        chunkCount: inspection ? inspection.chunkCount : liveRowCount,
+        baseShardCount: packCount,
         deltaShardCount: 0,
         tombstoneRowCount: 0,
         tombstoneChunkCount: 0,
-        externalTotalBytes: totalBytes,
+        externalTotalBytes: inspection ? inspection.byteLength : packBytes,
         cacheTotalBytes: 0,
         flushTaskDirtyCount: 0,
         flushTaskQueuedCount: 0,
         flushTaskFlushingCount: 0,
-        flushTaskFailedCount: 0,
-        updatedAt: '',
+        flushTaskFailedCount: inspectError ? 1 : 0,
+        flushTaskLastError: inspectError,
+        updatedAt: inspection && inspection.updatedAt !== null
+          ? new Date(inspection.updatedAt).toISOString()
+          : '',
       };
 
       indexStats.value = stats;
       healthReport.value = {
-        status: pausedByRecall ? 'paused' : 'ok',
+        status: pausedByRecall
+          ? 'paused'
+          : inspection === null
+            ? (inspectError ? 'corrupt' : 'ok')
+            : inspection.status === 'ready'
+              ? 'ok'
+              : inspection.status,
         legacyManifestCount: 0,
         identityMismatchCount: 0,
         pathIdentityCollisionCount: 0,
         checksumMismatchCount: 0,
       };
-      displayChunkCount.value = stats.chunkCount;
       if (notifyUser) toast.success('交火索引状态已刷新。');
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : '未知错误';
@@ -599,11 +716,20 @@ export function useVectorIndexConfig() {
       const bridge = getUiBridge();
       const chatId = getCurrentChatId();
       const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
-      if (bridge && chatId) {
+      if (!bridge || !chatId) {
+        notify('warning', '当前没有聊天，临时缓存无需清理。', { muteable: false });
+        return;
+      }
+      // Wave 2 semantics: temp-cache clear only evicts in-memory scope state;
+      // persisted packs (IndexedDB) are never deleted here. Prefer the explicit
+      // clearTempCache alias when the runtime exposes it.
+      const vectorService = bridge.runtime.services.vector as unknown as VectorServiceExtended;
+      if (typeof vectorService.clearTempCache === 'function') {
+        vectorService.clearTempCache(chatId, isolationKey);
+      } else {
         bridge.runtime.services.vector.clearScopeCache(chatId, isolationKey);
       }
-      displayRowCount.value = 0;
-      displayChunkCount.value = 0;
+      // Re-hydrate persisted state so the panel reflects the surviving index.
       await refreshIndexStatus(false);
       notify('success', '交火索引临时缓存与热缓存已清空。权威外置文件和聊天记录不会被删除。', { muteable: false });
     } catch (error: unknown) {
@@ -625,24 +751,22 @@ export function useVectorIndexConfig() {
       const bridge = getUiBridge();
       const chatId = getCurrentChatId();
       const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
-      if (bridge && chatId) {
-        const vec = bridge.runtime.services.vector;
-        if (typeof vec.deleteScopeIndex === 'function') {
-          await vec.deleteScopeIndex(chatId, isolationKey);
-        } else {
-          vec.clearScopeCache(chatId, isolationKey);
-        }
+      if (!bridge || !chatId) {
+        notify('info', '当前聊天没有可删除的交火索引。', { muteable: false });
+        return;
       }
-      displayRowCount.value = 0;
-      displayChunkCount.value = 0;
+      const vec = bridge.runtime.services.vector;
+      if (typeof vec.deleteScopeIndex !== 'function') {
+        notify('error', '当前运行时不支持删除持久化交火索引，本次未执行删除（“清空临时缓存”不会删除持久化索引）。', { muteable: false });
+        return;
+      }
+      const deleted = await vec.deleteScopeIndex(chatId, isolationKey);
       await refreshIndexStatus(false);
-      notify(
-        chatId ? 'success' : 'info',
-        chatId
-          ? '当前聊天的交火索引缓存已删除。需要使用时请重新构建。'
-          : '当前聊天没有可删除的交火索引。',
-        { muteable: false },
-      );
+      if (deleted === false) {
+        notify('error', '当前聊天的交火索引删除未完全完成，请稍后重试。', { muteable: false });
+        return;
+      }
+      notify('success', '当前聊天的交火索引已删除。需要使用时请重新构建。', { muteable: false });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : '未知错误';
       notify('error', `删除当前交火索引失败：${msg}`, { muteable: false });
@@ -655,7 +779,28 @@ export function useVectorIndexConfig() {
     if (maintenanceBusy.value || buildBusy.value) return;
     maintenanceBusy.value = true;
     try {
-      notify('info', '当前没有可迁移的旧交火索引。', { muteable: false });
+      const bridge = getUiBridge();
+      const chatId = getCurrentChatId();
+      const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
+      const vectorService = bridge?.runtime.services.vector as unknown as VectorServiceExtended | undefined;
+      if (!bridge || !chatId || typeof vectorService?.hydrateScope !== 'function') {
+        notify('info', '当前没有可迁移的旧交火索引。', { muteable: false });
+        return;
+      }
+      // Legacy localStorage vector keys migrate automatically inside the
+      // IndexedDB store factory; hydrating surfaces whatever was migrated.
+      let chunks: readonly unknown[] | null = null;
+      try {
+        chunks = await vectorService.hydrateScope(chatId, isolationKey);
+      } catch {
+        chunks = null;
+      }
+      await refreshIndexStatus(false);
+      if (chunks && chunks.length > 0) {
+        notify('success', `已加载持久化交火索引：${chunks.length} 个分片（旧存储数据已自动迁移，无需手动迁移）。`, { muteable: false });
+      } else {
+        notify('info', '当前没有可迁移的旧交火索引。', { muteable: false });
+      }
     } finally {
       maintenanceBusy.value = false;
     }
@@ -678,6 +823,15 @@ export function useVectorIndexConfig() {
       notify('info', '当前无聊天或无表格数据可建立索引。', { muteable: false });
       return;
     }
+    const liveConfig = bridge.runtime.services.vector.getConfig();
+    if (!liveConfig.enabled) {
+      notify('warning', '交火模式未启用：请先开启交火模式并保存向量服务配置后再构建索引。', { muteable: false });
+      return;
+    }
+    if (!liveConfig.embeddingEndpoint.trim() || !liveConfig.embeddingModel.trim()) {
+      notify('error', '向量服务配置不完整：请先填写向量化 URL 和模型名后再构建索引。', { muteable: false });
+      return;
+    }
     buildBusy.value = true;
     progressToastId = null;
     notifyProgress('正在重建交火索引快照...');
@@ -696,7 +850,11 @@ export function useVectorIndexConfig() {
       }
       if (result.ok) {
         displayRowCount.value = result.indexedRows + result.skippedRows;
-        notify('success', `交火索引快照重建完成：${result.indexedRows} 行新增，${result.skippedRows} 行复用。`, { muteable: false });
+        if (result.indexedRows + result.skippedRows === 0) {
+          notify('info', '当前纪要表没有可索引的行，交火索引未构建。', { muteable: false });
+        } else {
+          notify('success', `交火索引快照重建完成：${result.indexedRows} 行新增，${result.skippedRows} 行复用。`, { muteable: false });
+        }
         await refreshIndexStatus(false);
         return;
       }

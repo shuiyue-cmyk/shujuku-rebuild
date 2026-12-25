@@ -5,7 +5,8 @@
  * + `services.host` + `services.ai` 协作，未绑定 ui-bridge 时优雅降级为内存态。
  */
 import { defineStore } from 'pinia';
-import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP } from '../../domain/optimization';
+import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP, prepareTextForDecisionTest } from '../../domain/optimization';
+import { buildContentQualityDecisionBody } from '../../domain/recall/decision-api-client';
 import {
   DEFAULT_DECISION_MODEL,
   DEFAULT_DECISION_THRESHOLD,
@@ -13,10 +14,13 @@ import {
   assertSafeHttpEndpoint,
   getUiBridge,
   getUiLogger,
+  onManualOptimizationReview,
   readSectionFromSettings,
   writeSectionToSettings,
   type DecisionProvider,
+  type ManualOptimizationReviewEvent,
 } from '../../ui-bridge';
+import { useDialogStore } from './dialog-store';
 import { useToastStore } from './toast-store';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
 
@@ -51,8 +55,17 @@ export interface ContentReplacePreset {
 export interface DecisionModelOption {
   id: string;
   label?: string;
+  name?: string;
+  free?: boolean;
   description?: string;
 }
+
+/** Decision returned to the host-event router for a manual Diff review. */
+export type ManualOptimizationReviewDecision_ACU =
+  | 'apply'
+  | 'skip'
+  | 'cancel'
+  | { readonly action: 'apply' | 'skip' | 'cancel'; readonly content?: string };
 
 export interface DecisionGateConfig {
   enabled: boolean;
@@ -70,9 +83,9 @@ export const CUSTOM_CONTENT_REPLACE_PRESET_VALUE = '__acu_content_replace_custom
 const SECTION_KEY = 'contentOptimizationSettings';
 
 const SILICONFLOW_DECISION_MODELS: readonly DecisionModelOption[] = [
-  { id: 'SemIf', label: 'SemIf' },
-  { id: 'diffusiongemma', label: 'diffusiongemma' },
-  { id: 'Kev-4B', label: 'Kev-4B（较慢）' },
+  { id: 'SemIf', label: 'SemIf', name: 'SemIf', free: false },
+  { id: 'diffusiongemma', label: 'diffusiongemma', name: 'diffusiongemma', free: false },
+  { id: 'Kev-4B', label: 'Kev-4B（较慢）', name: 'Kev-4B（较慢）', free: false },
 ];
 
 const DECISION_TEST_TIMEOUT_MS = 30_000;
@@ -103,11 +116,14 @@ function normalizeDecisionGate(raw: unknown): DecisionGateConfig {
   return {
     enabled: src['enabled'] === true,
     provider: src['provider'] === 'siliconflow' ? 'siliconflow' : 'openrouter',
-    apiKey: typeof src['apiKey'] === 'string' ? src['apiKey'].trim() : '',
+    // Keys are strictly per-provider: the OpenRouter key (`apiKey`) is never
+    // used as a SiliconFlow fallback (and vice versa). CR/LF/NUL are stripped
+    // so a pasted key can never smuggle extra headers.
+    apiKey: typeof src['apiKey'] === 'string' ? src['apiKey'].replace(/[\r\n\u0000]/g, '').trim() : '',
     model: typeof src['model'] === 'string' && src['model'].trim()
       ? src['model'].trim()
       : DEFAULT_DECISION_MODEL,
-    siliconflowApiKey: typeof src['siliconflowApiKey'] === 'string' ? src['siliconflowApiKey'].trim() : '',
+    siliconflowApiKey: typeof src['siliconflowApiKey'] === 'string' ? src['siliconflowApiKey'].replace(/[\r\n\u0000]/g, '').trim() : '',
     siliconflowModel: typeof src['siliconflowModel'] === 'string' && src['siliconflowModel'].trim()
       ? src['siliconflowModel'].trim()
       : DEFAULT_SILICONFLOW_DECISION_MODEL,
@@ -142,6 +158,7 @@ interface ContentReplaceState {
   testInput: string;
   testOutput: string;
   lastOptimizedMessageIndex: number;
+  lastOptimizedChatId: string;
   busyAction: ContentReplaceBusyAction;
   message: ContentReplaceMessage | null;
 }
@@ -245,24 +262,44 @@ function readSettingsConfig(): Record<string, any> {
   return ensureConfigShape(raw);
 }
 
-function writeSettingsConfig(next: Record<string, any>): boolean {
-  fallbackConfig = clone(next);
-  if (getUiBridge()) {
-    void writeSectionToSettings(SECTION_KEY, () => clone(next), {});
+async function writeSettingsConfig(next: Record<string, any>): Promise<boolean> {
+  if (!getUiBridge()) {
+    fallbackConfig = clone(next);
+    return true;
   }
-  return true;
+  const ok = await writeSectionToSettings(SECTION_KEY, () => clone(next), {});
+  if (ok) fallbackConfig = clone(next);
+  return ok;
 }
 
-function readApiPresetNames(): string[] {
+interface ApiPresetRefLike {
+  id: string;
+  name: string;
+}
+
+function readApiPresetRefs(): ApiPresetRefLike[] {
   const bridge = getUiBridge();
   if (!bridge) return [];
   const rawSection = readSectionFromSettings<unknown>('apiPresets', undefined);
   if (Array.isArray(rawSection) && rawSection.length > 0) {
     return rawSection
-      .map(p => (p && typeof p === 'object' ? String((p as Record<string, unknown>)['name'] ?? '').trim() : ''))
-      .filter(Boolean);
+      .filter(p => p && typeof p === 'object')
+      .map(p => ({
+        id: String((p as Record<string, unknown>)['id'] ?? '').trim(),
+        name: String((p as Record<string, unknown>)['name'] ?? '').trim(),
+      }))
+      .filter(p => p.name.length > 0);
   }
-  return bridge.runtime.services.settings.listApiPresets().map(p => p.name).filter(Boolean);
+  return bridge.runtime.services.settings.listApiPresets()
+    .map(p => ({ id: String(p.id ?? '').trim(), name: String(p.name ?? '').trim() }))
+    .filter(p => p.name.length > 0);
+}
+
+/** Resolves a stored preset reference (either preset id or preset name) to the canonical preset name used by the select options. */
+function canonicalApiPresetName(ref: unknown, refs: readonly ApiPresetRefLike[]): string {
+  const trimmed = String(ref ?? '').trim();
+  if (!trimmed) return '';
+  return refs.find(p => p.id === trimmed || p.name === trimmed)?.name ?? '';
 }
 
 function setMessage(store: ContentReplaceState, kind: ContentReplaceMessageKind, text: string): void {
@@ -335,9 +372,71 @@ async function readFileText(file: File): Promise<string> {
   });
 }
 
-function stripMvuBlocks(text: string): string {
-  return String(text ?? '').replace(/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi, '').trim();
+interface ExtendedOptimizationResultLike {
+  status: string;
+  error?: string;
+  selectedContent?: string | null;
+  candidates?: readonly string[];
+  appliedCount?: number;
+  noChange?: boolean;
 }
+
+interface ExtendedOptimizationRequestLike {
+  messageId: string;
+  content: string;
+  chatId?: string;
+  bypassGate?: boolean;
+  bypassEnabled?: boolean;
+  testMode?: boolean;
+  recentContext?: string;
+  userMessage?: string;
+  signal?: AbortSignal;
+}
+
+interface ExtendedOptimizationServiceLike {
+  optimizeContent(request: ExtendedOptimizationRequestLike): Promise<ExtendedOptimizationResultLike>;
+  getCachedOriginal(messageId: string, chatId?: string): string | null;
+}
+
+/**
+ * The bound `IOptimizationDomain` contract predates the richer domain
+ * request (`chatId`/`testMode`/`bypassEnabled`) and result (`appliedCount`/
+ * `noChange`) fields; narrow structurally so test/manual paths can use the
+ * guarded domain capabilities without an `any` shim.
+ */
+function extendedOptimizationService(): ExtendedOptimizationServiceLike | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  return bridge.runtime.services.optimization as unknown as ExtendedOptimizationServiceLike;
+}
+
+const MANUAL_REVIEW_DIFF_LIMIT = 1200;
+
+function truncateForDiff(text: string): string {
+  const value = String(text ?? '');
+  return value.length > MANUAL_REVIEW_DIFF_LIMIT
+    ? `${value.slice(0, MANUAL_REVIEW_DIFF_LIMIT)}\n…（内容过长已截断）`
+    : value;
+}
+
+/** Builds the read-only original-vs-optimized comparison shown in the manual review dialog. */
+export function buildManualOptimizationDiffMessage_ACU(original: string, optimized: string, showDiff: boolean): string {
+  if (!showDiff) {
+    return '生成已完成，正文替换发现可优化的内容。确定要应用替换吗？原文将保留在缓存中，可从原文重新优化。';
+  }
+  return [
+    '替换前的原文：',
+    truncateForDiff(original),
+    '',
+    '优化后的正文：',
+    truncateForDiff(optimized),
+    '',
+    '确定要应用这份优化结果吗？',
+  ].join('\n');
+}
+
+let installedManualReviewRuntime: object | null = null;
+let installedManualReviewDispose: (() => void) | null = null;
 
 export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
   state: (): ContentReplaceState => ({
@@ -367,6 +466,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     testInput: '',
     testOutput: '',
     lastOptimizedMessageIndex: -1,
+    lastOptimizedChatId: '',
     busyAction: '',
     message: null,
   }),
@@ -415,8 +515,16 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     refreshFromSettings(): void {
       const cfg = readSettingsConfig();
       this.enabled = cfg['enabled'] === true;
-      this.apiPresetNames = readApiPresetNames();
-      this.apiPreset = this.apiPresetNames.includes(cfg['apiPreset']) ? cfg['apiPreset'] : '';
+      const presetRefs = readApiPresetRefs();
+      this.apiPresetNames = presetRefs.map(p => p.name);
+      this.apiPreset = canonicalApiPresetName(cfg['apiPreset'], presetRefs);
+      // A "re-optimize" target recorded in another chat must never be reused
+      // here: the cached original belongs to the chat it was captured in.
+      const currentChatId = getUiBridge()?.runtime.services.host.getChatId() ?? '';
+      if (this.lastOptimizedChatId && currentChatId && this.lastOptimizedChatId !== currentChatId) {
+        this.lastOptimizedMessageIndex = -1;
+        this.lastOptimizedChatId = '';
+      }
       this.seamlessMode = cfg['seamlessMode'] !== false;
       this.autoApply = cfg['autoApply'] !== false;
       this.showDiff = cfg['showDiff'] !== false;
@@ -431,17 +539,23 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.excludeTags = cfg['excludeTags'] || '';
       this.extractRules = clone(cfg['extractRules'] || []);
       this.excludeRules = clone(cfg['excludeRules'] || []);
-      this.promptGroup = clone(cfg['promptGroup'] || []);
-      this.promptDirty = false;
+      // Never silently discard an unsaved prompt draft on refresh (e.g. a
+      // chat-changed event fired by the end of an unrelated generation).
+      if (!this.promptDirty) {
+        this.promptGroup = clone(cfg['promptGroup'] || []);
+      }
       this.promptPresets = clone(cfg['promptPresets'] || []);
       if (this.activePresetHint && !findMatchingPresetName(this.promptGroup, this.promptPresets, this.activePresetHint)) {
         this.activePresetHint = '';
       }
     },
-    saveBasicSettings(): boolean {
+    async saveBasicSettings(): Promise<boolean> {
       const cfg = readSettingsConfig();
       this.writeBasicFields(cfg);
-      const saved = writeSettingsConfig(cfg);
+      const saved = await writeSettingsConfig(cfg);
+      if (!saved) {
+        setMessage(this, 'error', '设置保存失败，已恢复为上次保存的值，请重试。');
+      }
       const draft = this.promptDirty ? clone(this.promptGroup) : null;
       this.refreshFromSettings();
       if (draft) {
@@ -473,52 +587,93 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg['extractRules'] = coerceRulePairs(this.extractRules);
       cfg['excludeRules'] = coerceRulePairs(this.excludeRules);
     },
-    saveToSettings(): boolean {
+    async saveToSettings(): Promise<boolean> {
       const cfg = readSettingsConfig();
       this.writeBasicFields(cfg);
       cfg['promptGroup'] = normalizePromptGroup(this.promptGroup);
       cfg['promptPresets'] = normalizePresets(this.promptPresets);
-      const saved = writeSettingsConfig(cfg);
+      const saved = await writeSettingsConfig(cfg);
+      if (!saved) {
+        setMessage(this, 'error', '设置保存失败，已恢复为上次保存的值，请重试。');
+        this.refreshFromSettings();
+        return false;
+      }
+      this.promptDirty = false;
       this.refreshFromSettings();
       return saved;
     },
-    setBoolean(key: 'enabled' | 'seamlessMode' | 'autoApply' | 'showDiff' | 'parallelMode' | 'ignoreMvuUpdate', value: boolean): void {
+    async setBoolean(key: 'enabled' | 'seamlessMode' | 'autoApply' | 'showDiff' | 'parallelMode' | 'ignoreMvuUpdate', value: boolean): Promise<void> {
       this[key] = !!value;
-      this.saveBasicSettings();
+      await this.saveBasicSettings();
     },
-    setDecisionGate(patch: Partial<Record<keyof DecisionGateConfig, unknown>>): void {
+    async setDecisionGate(patch: Partial<Record<keyof DecisionGateConfig, unknown>>): Promise<void> {
       this.decisionGate = normalizeDecisionGate({ ...this.decisionGate, ...patch });
-      this.saveBasicSettings();
+      await this.saveBasicSettings();
     },
     async loadDecisionModels(): Promise<void> {
       if (this.decisionGate.provider !== 'openrouter' || this.decisionModelsLoading) return;
       this.decisionModelsLoading = true;
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 15_000);
       try {
         const url = 'https://openrouter.ai/api/v1/models?output_modalities=decisions';
         assertSafeHttpEndpoint(url);
-        const response = await fetch(url, { method: 'GET' });
+        const response = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'error', signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const json = (await response.json()) as { data?: Array<{ id?: string; name?: string }> };
+        const json = (await response.json()) as {
+          data?: Array<{
+            id?: string;
+            name?: string;
+            architecture?: { output_modalities?: string[] };
+            pricing?: { prompt?: string | number; completion?: string | number };
+          }>;
+        };
         this.decisionModels = Array.isArray(json.data)
           ? json.data
             .filter(item => typeof item?.id === 'string' && item.id.trim().length > 0)
-            .map(item => ({ id: item.id!.trim(), label: item.name || item.id!.trim() }))
+            .filter(item => {
+              const modalities = item.architecture?.output_modalities;
+              return !Array.isArray(modalities) || modalities.length === 0 || modalities.includes('decisions');
+            })
+            .map(item => {
+              const id = item.id!.trim();
+              const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+              const promptPrice = Number(item.pricing?.prompt);
+              const completionPrice = Number(item.pricing?.completion);
+              const free = item.pricing !== undefined
+                && Number.isFinite(promptPrice) && promptPrice === 0
+                && Number.isFinite(completionPrice) && completionPrice === 0;
+              return { id, label: name, name, free };
+            })
           : [];
       } catch (e) {
         getUiLogger().error('[ACU-V2] load decision models failed', e);
-        setMessage(this, 'warning', `读取决策模型列表失败（${e instanceof Error ? e.message : '未知错误'}），可稍后重试；当前所选模型不受影响。`);
+        const detail = timedOut ? '请求超时（15 秒）' : (e instanceof Error ? e.message : '未知错误');
+        setMessage(this, 'warning', `读取决策模型列表失败（${detail}），可稍后重试；当前所选模型不受影响。`);
       } finally {
+        globalThis.clearTimeout(timer);
         this.decisionModelsLoading = false;
       }
     },
     async runDecisionTest(): Promise<void> {
-      const input = stripMvuBlocks(this.testInput);
+      // Simulate the real automatic pipeline: tag filters first, then MVU strip.
+      const input = prepareTextForDecisionTest(this.testInput, {
+        extractTags: this.extractTags,
+        extractRules: JSON.stringify(coerceRulePairs(this.extractRules)),
+        excludeTags: this.excludeTags,
+        excludeRules: JSON.stringify(coerceRulePairs(this.excludeRules)),
+      });
       if (input.length < 10) {
         setMessage(this, 'warning', '请输入至少 10 个字符的测试文本。');
         return;
       }
       const isSf = this.decisionGate.provider === 'siliconflow';
-      const apiKey = isSf ? this.decisionGate.siliconflowApiKey : this.decisionGate.apiKey;
+      const rawKey = isSf ? this.decisionGate.siliconflowApiKey : this.decisionGate.apiKey;
+      const apiKey = rawKey.replace(/[\r\n\u0000]/g, '').trim();
       if (!apiKey) {
         setMessage(this, 'warning', `请先填写${isSf ? '硅基流动' : 'OpenRouter'} Key。`);
         return;
@@ -549,16 +704,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({
-            model,
-            input,
-            questions: {
-              quality: {
-                type: 'choice',
-                choices: ['好', '不好'],
-              },
-            },
-          }),
+          body: JSON.stringify(buildContentQualityDecisionBody(model, input)),
         });
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
@@ -569,6 +715,9 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         const quality = payload.answers?.quality;
         const goodProb = Number(quality?.probabilities?.['好']);
         const threshold = this.decisionGate.threshold / 100;
+        if (!Number.isFinite(goodProb) && quality?.choice !== '好' && quality?.choice !== '不好') {
+          throw new Error('决策模型没有给出「好 / 不好」的判断。');
+        }
         const shouldReplace = Number.isFinite(goodProb)
           ? goodProb >= threshold
           : quality?.choice === '好';
@@ -585,11 +734,11 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         this.busyAction = '';
       }
     },
-    setString(key: 'apiPreset' | 'extractTags' | 'excludeTags' | 'testInput', value: string): void {
+    async setString(key: 'apiPreset' | 'extractTags' | 'excludeTags' | 'testInput', value: string): Promise<void> {
       this[key] = String(value ?? '');
-      if (key !== 'testInput') this.saveBasicSettings();
+      if (key !== 'testInput') await this.saveBasicSettings();
     },
-    setNumber(key: 'minLength' | 'maxOptimizations' | 'loopCount' | 'retryCount', value: number | string): void {
+    async setNumber(key: 'minLength' | 'maxOptimizations' | 'loopCount' | 'retryCount', value: number | string): Promise<void> {
       const bounds = {
         minLength: [100, 0, 1000000],
         maxOptimizations: [10, 1, 100],
@@ -598,9 +747,9 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       } as const;
       const [fallback, min, max] = bounds[key];
       this[key] = normalizeInteger(value, fallback, min, max);
-      this.saveBasicSettings();
+      await this.saveBasicSettings();
     },
-    setExtractRules(value: ContentReplaceRulePair[]): void {
+    async setExtractRules(value: ContentReplaceRulePair[]): Promise<void> {
       this.extractRules = Array.isArray(value)
         ? value.filter(r => r && typeof r === 'object').map(r => ({ start: String(r.start ?? ''), end: String(r.end ?? '') }))
         : [];
@@ -610,10 +759,11 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg['extractRules'] = complete;
       cfg['extractTags'] = this.extractTags;
       if (JSON.stringify(complete) !== JSON.stringify(prevComplete)) {
-        writeSettingsConfig(cfg);
+        const saved = await writeSettingsConfig(cfg);
+        if (!saved) setMessage(this, 'error', '提取规则保存失败，请重试。');
       }
     },
-    setExcludeRules(value: ContentReplaceRulePair[]): void {
+    async setExcludeRules(value: ContentReplaceRulePair[]): Promise<void> {
       this.excludeRules = Array.isArray(value)
         ? value.filter(r => r && typeof r === 'object').map(r => ({ start: String(r.start ?? ''), end: String(r.end ?? '') }))
         : [];
@@ -623,7 +773,8 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       cfg['excludeRules'] = complete;
       cfg['excludeTags'] = this.excludeTags;
       if (JSON.stringify(complete) !== JSON.stringify(prevComplete)) {
-        writeSettingsConfig(cfg);
+        const saved = await writeSettingsConfig(cfg);
+        if (!saved) setMessage(this, 'error', '排除规则保存失败，请重试。');
       }
     },
     addPromptSegment(position: 'top' | 'bottom'): void {
@@ -648,89 +799,94 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.promptDirty = true;
       setMessage(this, 'warning', '已载入默认正文替换提示词组，保存后生效。');
     },
-    savePromptGroup(): void {
-      if (!this.saveToSettings()) return;
+    async savePromptGroup(): Promise<boolean> {
+      if (!(await this.saveToSettings())) return false;
       clearMessageAndToast(this, 'success', '正文替换提示词已保存。');
+      return true;
     },
-    savePromptGroupToPreset(name: string): void {
+    async savePromptGroupToPreset(name: string): Promise<boolean> {
       const normalized = String(name || '').trim();
       if (!normalized || normalized === CUSTOM_CONTENT_REPLACE_PRESET_VALUE) {
-        this.savePromptGroup();
-        return;
+        return this.savePromptGroup();
       }
       const index = this.promptPresets.findIndex(p => p.name === normalized);
       if (index < 0) {
         setMessage(this, 'warning', '找不到要保存的正文替换预设。');
-        return;
+        return false;
       }
       this.promptPresets[index] = {
         name: normalized,
         promptGroup: normalizePromptGroup(this.promptGroup),
       };
       this.activePresetHint = normalized;
-      if (!this.saveToSettings()) return;
+      if (!(await this.saveToSettings())) return false;
       clearMessageAndToast(this, 'success', `预设"${normalized}"已更新。`);
+      return true;
     },
-    selectPreset(name: string): void {
+    async selectPreset(name: string): Promise<boolean> {
       const normalized = String(name || '').trim();
-      if (normalized === CUSTOM_CONTENT_REPLACE_PRESET_VALUE) return;
+      if (normalized === CUSTOM_CONTENT_REPLACE_PRESET_VALUE) return false;
       if (!normalized) {
         this.activePresetHint = '';
         this.promptGroup = buildDefaultPromptGroup();
-        this.saveToSettings();
-        this.message = null;
-        return;
+        const saved = await this.saveToSettings();
+        if (saved) this.message = null;
+        return saved;
       }
       const preset = this.promptPresets.find(p => p.name === normalized);
-      if (!preset) return;
+      if (!preset) return false;
       this.activePresetHint = preset.name;
       this.promptGroup = clone(preset.promptGroup);
-      this.saveToSettings();
-      this.message = null;
+      const saved = await this.saveToSettings();
+      if (saved) this.message = null;
+      return saved;
     },
-    createPresetFromDefault(): void {
+    async createPresetFromDefault(): Promise<boolean> {
       const name = uniquePresetName(this.promptPresets, '新正文替换预设');
       const nextPreset = { name, promptGroup: buildDefaultPromptGroup() };
       this.promptPresets.push(nextPreset);
       this.activePresetHint = name;
       this.promptGroup = clone(nextPreset.promptGroup);
-      this.saveToSettings();
-      this.message = null;
+      const saved = await this.saveToSettings();
+      if (saved) this.message = null;
+      return saved;
     },
-    deletePresetByName(name: string): void {
-      if (!name) return;
+    async deletePresetByName(name: string): Promise<boolean> {
+      if (!name) return false;
       this.promptPresets = this.promptPresets.filter(p => p.name !== name);
       if (this.selectedPresetName === name) {
         this.activePresetHint = '';
         this.promptGroup = buildDefaultPromptGroup();
       }
-      this.saveToSettings();
-      this.message = null;
+      const saved = await this.saveToSettings();
+      if (saved) this.message = null;
+      return saved;
     },
-    renamePreset(oldName: string, newName: string): void {
+    async renamePreset(oldName: string, newName: string): Promise<boolean> {
       const source = String(oldName || '').trim();
       const target = String(newName || '').trim();
-      if (!source || !target || source === target) return;
+      if (!source || !target || source === target) return false;
       if (target === DEFAULT_CONTENT_REPLACE_PRESET_NAME || target === CUSTOM_CONTENT_REPLACE_PRESET_VALUE) {
         setMessage(this, 'warning', '「默认预设」是内置预设，请换一个名称。');
-        return;
+        return false;
       }
       const sourceIndex = this.promptPresets.findIndex(p => p.name === source);
       if (sourceIndex < 0) {
         setMessage(this, 'warning', '找不到要重命名的正文替换预设。');
-        return;
+        return false;
       }
       if (this.promptPresets.some(p => p.name === target)) {
         setMessage(this, 'warning', `预设"${target}"已存在，请换一个名称。`);
-        return;
+        return false;
       }
       this.promptPresets[sourceIndex] = {
         ...this.promptPresets[sourceIndex]!,
         name: target,
       };
       if (this.activePresetHint === source) this.activePresetHint = target;
-      this.saveToSettings();
-      this.message = null;
+      const saved = await this.saveToSettings();
+      if (saved) this.message = null;
+      return saved;
     },
     exportPresetByName(name: string): void {
       const preset = this.promptPresets.find(p => p.name === name);
@@ -769,7 +925,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         }
         this.activePresetHint = imported[0]!.name;
         this.promptGroup = clone(imported[0]!.promptGroup);
-        if (!this.saveToSettings()) return;
+        if (!(await this.saveToSettings())) return;
         clearMessageAndToast(this, 'success', `已导入 ${added} 个正文替换预设，覆盖 ${replaced} 个同名预设。`, { muteable: false });
       } catch (e) {
         getUiLogger().error('[ACU-V2] import content replace presets failed', e);
@@ -789,19 +945,29 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this.testOutput = '正在调用 AI 进行正文替换测试...';
       try {
         const bridge = getUiBridge();
-        if (!bridge) {
+        const optimization = extendedOptimizationService();
+        if (!bridge || !optimization) {
           this.testOutput = '当前运行时未绑定（ui-bridge 未初始化）。';
           return;
         }
-        const result = await bridge.runtime.services.optimization.optimizeContent({
+        // testMode: runs even when the feature toggle is off, tag-filters the
+        // input like the real pipeline, and never pollutes the original cache.
+        const result = await optimization.optimizeContent({
           messageId: '__content_replace_test__',
           content: input,
           bypassGate: true,
+          bypassEnabled: true,
+          testMode: true,
         });
         if (result.status === 'ok' && result.selectedContent) {
-          const count = Math.max(1, result.candidates?.length || 1);
-          this.testOutput = `优化完成：${count} 处建议\n\n${result.selectedContent}`;
-          clearMessageAndToast(this, 'success', '正文替换测试完成。', { muteable: false });
+          if (result.noChange === true || result.appliedCount === 0) {
+            this.testOutput = `无需优化：模型没有改动原文。\n\n${result.selectedContent}`;
+            clearMessageAndToast(this, 'info', '正文替换测试完成：无需优化。', { muteable: false });
+          } else {
+            const count = result.appliedCount ?? Math.max(1, result.candidates?.length || 1);
+            this.testOutput = `优化完成：${count} 处建议\n\n${result.selectedContent}`;
+            clearMessageAndToast(this, 'success', '正文替换测试完成。', { muteable: false });
+          }
         } else {
           this.testOutput = `优化失败：${result.error || result.status}`;
           setMessage(this, 'error', '上一次正文替换测试失败，请检查配置或查看运行日志。');
@@ -842,20 +1008,38 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         setMessage(this, 'warning', '当前聊天里还没有可优化的 AI 回复。');
         return;
       }
+      const optimization = extendedOptimizationService();
+      if (!optimization) {
+        setMessage(this, 'warning', '当前运行时未绑定（ui-bridge 未初始化）。');
+        return;
+      }
+      const capturedChatId = bridge.runtime.services.host.getChatId() ?? '';
       this.busyAction = 'optimize-current';
       try {
-        const result = await bridge.runtime.services.optimization.optimizeContent({
+        const result = await optimization.optimizeContent({
           messageId: String(messageIndex),
           content: currentContent,
+          ...(capturedChatId ? { chatId: capturedChatId } : {}),
           bypassGate: true,
         });
         if (result.status !== 'ok' || !result.selectedContent) {
           throw new Error(result.error || '正文替换失败。');
         }
-        const nextMessages = chat.map((msg, idx) => (idx === messageIndex ? { ...msg, mes: result.selectedContent! } : msg));
+        this.lastOptimizedMessageIndex = messageIndex;
+        this.lastOptimizedChatId = capturedChatId;
+        if (result.noChange === true || result.appliedCount === 0 || result.selectedContent === currentContent) {
+          clearMessageAndToast(this, 'info', '无需优化：模型没有改动当前正文。', { muteable: false });
+          return;
+        }
+        const latestChatId = bridge.runtime.services.host.getChatId() ?? '';
+        if (capturedChatId && latestChatId !== capturedChatId) {
+          throw new Error('聊天已切换，已取消写回。');
+        }
+        const latestChat = bridge.runtime.services.host.getChat();
+        if (!latestChat[messageIndex]) throw new Error('目标楼已不存在，已取消写回。');
+        const nextMessages = latestChat.map((msg, idx) => (idx === messageIndex ? { ...msg, mes: result.selectedContent! } : msg));
         const ok = await bridge.runtime.services.host.setChatMessages(nextMessages);
         if (!ok) throw new Error('写回聊天消息失败。');
-        this.lastOptimizedMessageIndex = messageIndex;
         clearMessageAndToast(this, 'success', '已在当前正文基础上完成优化。', { muteable: false });
       } catch (e) {
         getUiLogger().error('[ACU-V2] optimize current content failed', e);
@@ -882,22 +1066,53 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         setMessage(this, 'warning', '当前运行时未绑定（ui-bridge 未初始化）。');
         return;
       }
+      const optimization = extendedOptimizationService();
+      if (!optimization) {
+        setMessage(this, 'warning', '当前运行时未绑定（ui-bridge 未初始化）。');
+        return;
+      }
+      const currentChatId = bridge.runtime.services.host.getChatId() ?? '';
+      if (this.lastOptimizedChatId && currentChatId && this.lastOptimizedChatId !== currentChatId) {
+        this.lastOptimizedMessageIndex = -1;
+        this.lastOptimizedChatId = '';
+        setMessage(this, 'warning', '已切换聊天，之前记录的那条消息不属于当前聊天，请先在当前聊天优化一条 AI 回复。');
+        return;
+      }
+      const capturedChat = bridge.runtime.services.host.getChat();
+      const capturedFloor = capturedChat[messageIndex];
+      if (!capturedFloor || capturedFloor.is_user === true || capturedFloor.is_system === true) {
+        this.lastOptimizedMessageIndex = -1;
+        this.lastOptimizedChatId = '';
+        setMessage(this, 'warning', '之前优化的那条消息已不存在或不是 AI 回复，无法从原文重新优化。');
+        return;
+      }
       this.busyAction = 'reoptimize';
       try {
-        const originalContent = bridge.runtime.services.optimization.getCachedOriginal(String(messageIndex));
+        const originalContent = optimization.getCachedOriginal(String(messageIndex), currentChatId || undefined);
         if (!originalContent) throw new Error('无法获取上次替换前的原文。');
-        const result = await bridge.runtime.services.optimization.optimizeContent({
+        const result = await optimization.optimizeContent({
           messageId: String(messageIndex),
           content: originalContent,
+          ...(currentChatId ? { chatId: currentChatId } : {}),
           bypassGate: true,
         });
         if (result.status !== 'ok' || !result.selectedContent) {
           throw new Error(result.error || '正文替换失败。');
         }
+        if (result.noChange === true || result.appliedCount === 0 || result.selectedContent === originalContent) {
+          clearMessageAndToast(this, 'info', '无需优化：模型没有改动原文。', { muteable: false });
+          return;
+        }
+        const latestChatId = bridge.runtime.services.host.getChatId() ?? '';
+        if (currentChatId && latestChatId !== currentChatId) {
+          throw new Error('聊天已切换，已取消写回。');
+        }
         const chat = bridge.runtime.services.host.getChat();
+        if (!chat[messageIndex]) throw new Error('目标楼已不存在，已取消写回。');
         const nextMessages = chat.map((msg, idx) => (idx === messageIndex ? { ...msg, mes: result.selectedContent! } : msg));
         const ok = await bridge.runtime.services.host.setChatMessages(nextMessages);
         if (!ok) throw new Error('写回聊天消息失败。');
+        this.lastOptimizedChatId = currentChatId;
         clearMessageAndToast(this, 'success', '已重新优化并替换正文。', { muteable: false });
       } catch (e) {
         getUiLogger().error('[ACU-V2] reoptimize latest failed', e);
@@ -907,6 +1122,119 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       } finally {
         this.busyAction = '';
       }
+    },
+    /**
+     * Manual-mode Diff review (`!autoApply && !seamlessMode`): runs the
+     * optimization once, shows the original-vs-optimized comparison when
+     * `showDiff` is on, and returns the user's decision to the router.
+     * Approving returns the reviewed content so the router never re-runs
+     * (and potentially changes) the optimization behind the dialog.
+     */
+    async handleManualOptimizationReview(event: ManualOptimizationReviewEvent): Promise<ManualOptimizationReviewDecision_ACU> {
+      const original = event.originalContent ?? event.message.mes;
+      const toast = useToastStore();
+      let optimized: string | null;
+      try {
+        optimized = event.runOptimization ? await event.runOptimization() : null;
+      } catch (e) {
+        getUiLogger().error('[ACU-V2] manual optimization review run failed', e);
+        toast.warning('正文优化未能生成替换结果，本轮已跳过替换。', { muteable: false });
+        return 'skip';
+      }
+      if (!optimized) {
+        toast.warning('正文优化没有生成替换结果，本轮已跳过替换。', { muteable: false });
+        return 'skip';
+      }
+      if (optimized === original) {
+        toast.info('正文无需优化，本轮保持原文。');
+        return 'skip';
+      }
+      const showDiff = event.showDiff === true || this.showDiff;
+      const choice = await useDialogStore().choose<'apply' | 'skip'>({
+        title: '确认替换正文',
+        message: buildManualOptimizationDiffMessage_ACU(original, optimized, showDiff),
+        actions: [
+          { value: 'apply', label: '应用替换', variant: 'primary' },
+          { value: 'skip', label: '跳过本轮' },
+        ],
+        cancelLabel: '取消',
+      });
+      if (choice === 'apply') return { action: 'apply', content: optimized };
+      if (choice === 'skip') return 'skip';
+      return 'cancel';
+    },
+    /**
+     * Registers the manual Diff-review handler with the Wave-3 runtime
+     * (`setManualOptimizationReviewHandler`, which forwards the decision to
+     * `HostEventRouter`). Falls back to the ui-bridge listener when the
+     * runtime exposes no setter, applying the approved text itself under a
+     * chat/floor scope check. Idempotent per bound runtime; the returned
+     * disposer only unregisters while this registration is still current.
+     * Presentation layers should install on mount and intentionally keep the
+     * handler for the app lifetime (the dialog host is global, and reviews
+     * arrive at generation end when this page may not be mounted).
+     */
+    installManualOptimizationReviewHandler(): () => void {
+      const bridge = getUiBridge();
+      if (!bridge) return () => {};
+      const runtime = bridge.runtime;
+      if (installedManualReviewRuntime === runtime && installedManualReviewDispose) {
+        return installedManualReviewDispose;
+      }
+      installedManualReviewDispose?.();
+      installedManualReviewRuntime = null;
+      installedManualReviewDispose = null;
+
+      const handler = (event: ManualOptimizationReviewEvent): Promise<ManualOptimizationReviewDecision_ACU> =>
+        this.handleManualOptimizationReview(event);
+      const clearIfCurrent = (): void => {
+        if (installedManualReviewRuntime === runtime) {
+          installedManualReviewRuntime = null;
+          installedManualReviewDispose = null;
+        }
+      };
+
+      let dispose: () => void;
+      const setRuntimeHandler = runtime.setManualOptimizationReviewHandler;
+      const setRouterHandler = runtime.services.eventRouter.setManualOptimizationReviewHandler;
+      if (typeof setRuntimeHandler === 'function') {
+        setRuntimeHandler.call(runtime, handler);
+        dispose = () => {
+          if (installedManualReviewRuntime !== runtime) return;
+          setRuntimeHandler.call(runtime, null);
+          clearIfCurrent();
+        };
+      } else if (typeof setRouterHandler === 'function') {
+        setRouterHandler.call(runtime.services.eventRouter, handler);
+        dispose = () => {
+          if (installedManualReviewRuntime !== runtime) return;
+          setRouterHandler.call(runtime.services.eventRouter, null);
+          clearIfCurrent();
+        };
+      } else {
+        const host = runtime.services.host;
+        const unsubscribe = onManualOptimizationReview(async (event: ManualOptimizationReviewEvent): Promise<void> => {
+          const capturedChatId = host.getChatId() ?? '';
+          const expectedOriginal = event.originalContent ?? event.message.mes;
+          const decision = await handler(event);
+          if (!decision || typeof decision !== 'object' || decision.action !== 'apply' || !decision.content) return;
+          if (capturedChatId && (host.getChatId() ?? '') !== capturedChatId) return;
+          const chat = host.getChat();
+          const floor = chat[event.floorIndex];
+          if (!floor || floor.mes !== expectedOriginal) return;
+          const next = chat.map((msg, idx) => (idx === event.floorIndex ? { ...msg, mes: decision.content! } : msg));
+          const ok = await host.setChatMessages(next);
+          if (ok && typeof host.saveChat === 'function') await host.saveChat();
+        });
+        dispose = () => {
+          if (installedManualReviewRuntime !== runtime) return;
+          unsubscribe();
+          clearIfCurrent();
+        };
+      }
+      installedManualReviewRuntime = runtime;
+      installedManualReviewDispose = dispose;
+      return dispose;
     },
   },
 });

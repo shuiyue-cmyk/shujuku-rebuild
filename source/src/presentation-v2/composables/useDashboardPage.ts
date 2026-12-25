@@ -7,7 +7,11 @@ import {
   type Ref,
 } from 'vue';
 import { isAiFloor } from '../../core/ai-floor';
-import { parseDDLColumnInfos } from '../../core/sql-ddl';
+import {
+  matchesDDLColumnHeader,
+  parseDDLColumnComments,
+  parseDDLColumnInfos,
+} from '../../core/sql-ddl';
 import { getSortedSheets, type TableSheet } from '../../core/table-model';
 import { isLocalRecallActive, normalizeRecallSettings } from '../../domain/recall/recall-settings';
 import { isSummaryOrChronicleSheet } from '../../domain/table/summary-timeline';
@@ -20,10 +24,13 @@ import {
 } from '../../ui-bridge/runtime-context';
 import type { UiLogEntry } from '../../ui-bridge/log-buffer';
 import { dashboardCopy } from '../copy/dashboard-copy';
+import { setContentReplaceEnabledBySettings } from '../stores/content-replace-gate';
+import { useToastStore } from '../stores/toast-store';
 import { useDevOptions } from './useDevOptions';
 import {
   CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU,
   isChatActionScopeCurrent_ACU,
+  readManualFillProgress_ACU,
   type ChatActionScope_ACU,
 } from './chat-action-scope';
 
@@ -104,7 +111,38 @@ export interface DashboardPageState {
   contentReplaceGateEnabled: ComputedRef<boolean>;
   refresh: () => Promise<void>;
   setFlightMode: (enabled: boolean, options?: DashboardFlightModeOptions) => Promise<DashboardFlightModeResult>;
-  setToggle: (key: string, value: boolean) => Promise<void>;
+  /** Resolves false when persistence failed (withWrite ok:false) so callers must not claim success. */
+  setToggle: (key: string, value: boolean) => Promise<boolean>;
+}
+
+interface FlightTransitionService {
+  transitionFlightMode(
+    enabled: boolean,
+    options?: { readonly messageIndex?: number; readonly confirmTemplateScopeChange?: boolean },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly state: { readonly enabled: boolean };
+    readonly reason?: string;
+    readonly visibleCount?: number;
+  }>;
+}
+
+function safeHealthItem(
+  key: string,
+  title: string,
+  builder: () => DashboardHealthItem,
+): DashboardHealthItem {
+  try {
+    return builder();
+  } catch {
+    return makeHealthItem({
+      key,
+      title,
+      badge: dashboardCopy.vectorHealth.readFailedBadge,
+      kind: 'error',
+      summary: '该项状态读取失败，请刷新页面后重试。',
+    });
+  }
 }
 
 let flightModeTransitionInFlight = false;
@@ -322,7 +360,16 @@ function buildSqlTemplateHealthItem(hasActiveChat: boolean, sheets: readonly Tab
     }
     const cols = parseDDLColumnInfos(ddl);
     const headers = sheet.content[0] ?? [];
-    if (cols.length !== headers.length) {
+    const comments = parseDDLColumnComments(ddl);
+    const namesMatch = cols.length === headers.length
+      && cols.every((col, index) =>
+        matchesDDLColumnHeader(
+          col.sqlName,
+          comments.get(col.sqlName) ?? col.comment,
+          String(headers[index] ?? ''),
+        ),
+      );
+    if (!namesMatch) {
       invalidDdlNames.push(sheet.name || sheet.uid);
     }
   }
@@ -375,7 +422,21 @@ function buildVectorHealthItem(): DashboardHealthItem {
       summary: dashboardCopy.vectorHealth.disabledSummary,
     });
   }
-  const cfg = bridge.runtime.services.vector.getConfig();
+  let cfg: ReturnType<typeof bridge.runtime.services.vector.getConfig>;
+  try {
+    cfg = bridge.runtime.services.vector.getConfig();
+  } catch (error) {
+    return makeHealthItem({
+      key: 'vector',
+      title: dashboardCopy.vectorHealth.title,
+      badge: dashboardCopy.vectorHealth.readFailedBadge,
+      kind: 'error',
+      summary: dashboardCopy.vectorHealth.readFailedSummary(
+        error instanceof Error ? error.message : dashboardCopy.vectorHealth.readFailedFallback,
+      ),
+      action: { label: dashboardCopy.vectorHealth.configureAction, pageId: 'vector-index' },
+    });
+  }
   const errors: string[] = [];
   if (!cfg.embeddingEndpoint.trim()) errors.push(dashboardCopy.vectorHealth.missingEmbeddingEndpoint);
   if (!cfg.embeddingModel.trim()) errors.push(dashboardCopy.vectorHealth.missingEmbeddingModel);
@@ -404,11 +465,16 @@ function buildVectorHealthItem(): DashboardHealthItem {
 function interpretLogEntry(entry: UiLogEntry): string {
   const message = entry.message;
   if (/API未配置|API未就绪|API请求失败|endpoint|model/i.test(message)) return dashboardCopy.logs.apiIssue;
+  if (/无法将更新后的数据库保存到聊天记录|保存到聊天记录失败|聊天记录.*保存失败|saveChat|Save failed|Save aborted/i.test(message)) return dashboardCopy.logs.saveIssue;
   if (/<tableEdit>|output format/i.test(message)) return dashboardCopy.logs.outputFormatIssue;
   if (/JSON parse|Malformed/i.test(message)) return dashboardCopy.logs.commandParseIssue;
   if (/SQL|no such table|no such column|UNIQUE constraint/i.test(message)) return dashboardCopy.logs.sqlIssue;
-  if (/Save failed|Save aborted/i.test(message)) return dashboardCopy.logs.saveIssue;
   return entry.level === 'error' ? dashboardCopy.logs.genericError : dashboardCopy.logs.genericWarning;
+}
+
+function logEntryTag(entry: UiLogEntry): string {
+  const match = entry.message.match(/^\[([^\]]{1,32})\]/);
+  return match?.[1] ?? 'UDB-V3';
 }
 
 function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthItem {
@@ -434,7 +500,7 @@ function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthI
       interpretLogEntry(latest),
       errorEntries.length,
       warnCount,
-      'UDB-V3',
+      logEntryTag(latest),
     ),
     action: { label: dashboardCopy.logs.action, pageId: 'advanced-tools' },
   });
@@ -468,6 +534,12 @@ export function useDashboardPage(): DashboardPageState {
     refresh: refreshDevOptions,
   } = useDevOptions();
   const logger = getUiLogger();
+  let toastStore: ReturnType<typeof useToastStore> | null = null;
+  try {
+    toastStore = useToastStore();
+  } catch {
+    toastStore = null;
+  }
   const initial = safeReadSnapshot();
   const chatFileIdentifier = ref(initial.chatFileIdentifier);
   const coreApisReady = ref(initial.coreApisReady);
@@ -501,17 +573,26 @@ export function useDashboardPage(): DashboardPageState {
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
     const globalFrequency = normalizePositiveInteger(profile.autoFill.updateFrequency, 1);
     const globalSkip = normalizeNonNegativeInteger(profile.autoFill.skipFloors, 0);
-    let lastTracked = 0;
+    let globalLastTracked = 0;
     if (session.lastFrameMessageIndex !== null && session.lastFrameMessageIndex >= 0) {
       try {
-        lastTracked = countAiFloorsUpTo(
+        globalLastTracked = countAiFloorsUpTo(
           bridge.runtime.services.host.getChat(),
           session.lastFrameMessageIndex,
         );
       } catch {
-        lastTracked = 0;
+        globalLastTracked = 0;
       }
     }
+    // Per-sheet watermarks recorded by manual/catch-up fills for THIS chat.
+    // When a record exists for the chat, a sheet missing from it was never
+    // filled (new/imported sheet) and must not inherit the global frame
+    // watermark; only chats with no record at all use the global fallback.
+    const perSheetProgress = readManualFillProgress_ACU(
+      profile.sections,
+      chatFileIdentifier.value,
+      isolationKey.value,
+    );
 
     return sortedSheets.value.map(({ sheetKey, sheet }) => {
       const cfg = sheet.updateConfig;
@@ -521,8 +602,14 @@ export function useDashboardPage(): DashboardPageState {
       const skip = Math.max(0, rawSkip === -1 ? globalSkip : rawSkip);
       const disabled = frequency <= 0;
       const hasAnyData = sheet.content.length > 1;
-      const hasTrackedUpdate = hasAnyData && lastTracked > 0;
-      const lastFloor = hasTrackedUpdate ? lastTracked : 0;
+      const recordedFloor = perSheetProgress?.[sheetKey];
+      const sheetLastTracked = recordedFloor !== undefined
+        ? recordedFloor
+        : perSheetProgress !== null
+          ? 0
+          : globalLastTracked;
+      const hasTrackedUpdate = sheetLastTracked > 0 && (hasAnyData || recordedFloor !== undefined);
+      const lastFloor = hasTrackedUpdate ? sheetLastTracked : 0;
 
       if (disabled) {
         return {
@@ -676,17 +763,22 @@ export function useDashboardPage(): DashboardPageState {
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
     const sheets = sortedSheets.value.map(item => item.sheet);
     void sheets.filter(isSummaryOrChronicleSheet);
+    // Per-card fallback: one failing health check renders a failure card
+    // instead of crashing the whole dashboard.
     return [
-      buildApiHealthItem(coreApisReady.value),
-      buildTableHealthItem(tableRows.value, hasTables.value, aiMessageCount.value, hasActiveChat),
-      buildSqlTemplateHealthItem(hasActiveChat, sheets),
-      buildVectorHealthItem(),
+      safeHealthItem('api', dashboardCopy.api.title, () => buildApiHealthItem(coreApisReady.value)),
+      safeHealthItem('tables', dashboardCopy.tableHealth.title, () =>
+        buildTableHealthItem(tableRows.value, hasTables.value, aiMessageCount.value, hasActiveChat)),
+      safeHealthItem('sql-template', dashboardCopy.sqlHealth.title, () =>
+        buildSqlTemplateHealthItem(hasActiveChat, sheets)),
+      safeHealthItem('vector', dashboardCopy.vectorHealth.title, () => buildVectorHealthItem()),
     ];
   });
 
   const logHealthItem = computed<DashboardHealthItem>(() => {
     void logRefreshTick.value;
-    return buildLogHealthItem(developerOptionsEnabled.value === true);
+    return safeHealthItem('logs', dashboardCopy.logs.title, () =>
+      buildLogHealthItem(developerOptionsEnabled.value === true));
   });
 
   const contentReplaceGateEnabled = computed(() => {
@@ -742,8 +834,16 @@ export function useDashboardPage(): DashboardPageState {
     }
     flightModeTransitionInFlight = true;
     try {
-      const tableService = bridge.runtime.services.table;
-      const transition = await tableService.transitionFlightMode(enabled === true);
+      const tableService = bridge.runtime.services.table as unknown as Partial<FlightTransitionService>;
+      if (typeof tableService.transitionFlightMode !== 'function') {
+        return { ok: false, reason: 'unavailable', error: '运行时未绑定。' };
+      }
+      // Forward the template-scope confirmation: the domain returns
+      // `template_scope_changed` (without touching any sheets) until the
+      // user confirms overwriting template edits made during flight mode.
+      const transition = await tableService.transitionFlightMode(enabled === true, {
+        confirmTemplateScopeChange: options.confirmTemplateScopeChange === true,
+      });
       if (!transition.ok) {
         return {
           ok: false,
@@ -761,18 +861,9 @@ export function useDashboardPage(): DashboardPageState {
                   : transition.reason || '飞行模式切换失败。',
         };
       }
-      const settings = bridge.runtime.services.settings;
-      const activeCode = settings.getActiveIsolationCode();
-      await settings.withWrite(draft => {
-        const profile = draft.profiles[activeCode];
-        if (!profile) return;
-        const current = profile.sections.flightMode;
-        const obj = current && typeof current === 'object' && !Array.isArray(current)
-          ? { ...(current as Record<string, unknown>) }
-          : {};
-        obj.enabled = transition.state.enabled === true;
-        profile.sections.flightMode = obj;
-      });
+      // Flight state lives in per-chat meta inside the table domain only;
+      // writing a profile-level `sections.flightMode` mirror here would be
+      // a dead field (and a cross-chat contamination source).
       return { ok: true, enabled: transition.state.enabled === true };
     } catch (error) {
       return {
@@ -789,21 +880,29 @@ export function useDashboardPage(): DashboardPageState {
     }
   }
 
-  async function setToggle(key: string, value: boolean): Promise<void> {
+  async function setToggle(key: string, value: boolean): Promise<boolean> {
     const next = Boolean(value);
     if (key === 'developerOptionsEnabled') {
       setDeveloperOptionsEnabled(next);
       dataRefreshTick.value += 1;
-      return;
+      return true;
+    }
+    if (key === 'contentReplaceEnabled') {
+      // Canonical three-field write (touched/preference/enabled) via the
+      // content-replace gate; writing only `enabled` here would be
+      // overwritten by the stored preference on the next sync.
+      setContentReplaceEnabledBySettings(next);
+      dataRefreshTick.value += 1;
+      return true;
     }
 
     const bridge = getUiBridge();
-    if (!bridge) return;
+    if (!bridge) return false;
     const settings = bridge.runtime.services.settings;
     const activeCode = settings.getActiveIsolationCode();
 
     try {
-      await settings.withWrite(draft => {
+      const result = await settings.withWrite(draft => {
         const profile = draft.profiles[activeCode];
         if (!profile) return;
         if (key === 'autoUpdateEnabled') {
@@ -839,13 +938,6 @@ export function useDashboardPage(): DashboardPageState {
           obj.enabled = next;
           profile.sections.continuationSettings = obj;
           profile.sections.continuationPageEnabled = next;
-        } else if (key === 'contentReplaceEnabled') {
-          const current = profile.sections.contentOptimizationSettings;
-          const obj = current && typeof current === 'object' && !Array.isArray(current)
-            ? { ...(current as Record<string, unknown>) }
-            : {};
-          obj.enabled = next;
-          profile.sections.contentOptimizationSettings = obj;
         } else if (key === 'toastMuteEnabled') {
           const current = profile.sections.uiPreferences;
           const obj = current && typeof current === 'object' && !Array.isArray(current)
@@ -856,8 +948,25 @@ export function useDashboardPage(): DashboardPageState {
           profile.sections.toastMuteEnabled = next;
         }
       });
+      if (!result.ok) {
+        // withWrite failures return ok:false instead of throwing; the
+        // settings snapshot was rolled back, so surface the failure and
+        // let the refresh below repaint the persisted (old) value.
+        logger.warn('[UDB-V3] dashboard toggle persist failed', result.error);
+        toastStore?.error(
+          `开关保存失败：${result.error ?? '设置写入失败'}，已恢复为保存前状态。`,
+          { muteable: false },
+        );
+        return false;
+      }
+      return true;
     } catch (error) {
       logger.warn('[UDB-V3] dashboard toggle persist failed', error);
+      toastStore?.error(
+        `开关保存失败：${error instanceof Error ? error.message : '未知错误'}，已恢复为保存前状态。`,
+        { muteable: false },
+      );
+      return false;
     } finally {
       dataRefreshTick.value += 1;
     }

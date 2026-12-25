@@ -6,7 +6,12 @@ import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import { ensureTemplateRecoveryReady_ACU } from './useTemplateRecoveryGuard';
 import { promptFollowGlobalAfterSetDefault_ACU, runFollowGlobalTemplateFlow_ACU } from './templateFollowGlobalFlow';
-import { applyTemplateWithDestructiveConfirm_ACU } from './template-destructive-confirm';
+import {
+  applyTemplateWithDestructiveConfirm_ACU,
+  computeDestructiveTemplateBlockers_ACU,
+} from './template-destructive-confirm';
+import { computeCatalogFingerprint } from '../../domain/assistants/template-assistant';
+import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
 
 interface TemplateApplicableTableDomain {
@@ -52,20 +57,94 @@ function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
   }
 }
 
-async function applyLiveTemplateJson(rawJson: string): Promise<void> {
+async function applyLiveTemplateJson(rawJson: string): Promise<ApplyTemplateCatalogResult | null> {
   const bridge = getUiBridge();
-  if (!bridge) return;
+  if (!bridge) return null;
   const tableDomain = bridge.runtime.services.table;
   if (
     !tableDomain.isSqlReadReady()
     || bridge.runtime.services.host.getChatLength() === 0
     || !hasApplyTemplateCatalog(tableDomain)
   ) {
-    return;
+    return null;
   }
   const parsedCatalog = parseTemplateCatalogJson(rawJson);
-  if (parsedCatalog) {
-    await tableDomain.applyTemplateCatalog(parsedCatalog, { preserveExistingRows: true });
+  if (!parsedCatalog) return null;
+  return tableDomain.applyTemplateCatalog(parsedCatalog, { preserveExistingRows: true });
+}
+
+interface DestructiveApplyOutcome {
+  saved?: boolean;
+  error?: string;
+  blockers?: string[];
+}
+
+function isCancelledDestructiveOutcome(result: DestructiveApplyOutcome | null | undefined): boolean {
+  return !!result
+    && result.saved === false
+    && !result.error
+    && Array.isArray(result.blockers)
+    && result.blockers.length > 0;
+}
+
+interface ChatTemplateArchiveEntry_ACU {
+  id: string;
+  label: string;
+  presetName: string;
+  catalog: TableCatalog;
+}
+
+function archiveCatalogFromEntry(entry: Record<string, unknown>): TableCatalog | null {
+  const candidates: unknown[] = [entry['templateJson'], entry['templateStr'], entry['data'], entry['catalog']];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const parsed = parseTemplateCatalogJson(candidate);
+      if (parsed) return parsed;
+    } else if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      const parsed = parseTemplateCatalogJson(JSON.stringify(candidate));
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reads legacy chat template archives migrated into chat-meta scoped
+ * configs, when present. v3 has no archive writer of its own, so this
+ * stays empty for chats without migrated archives (and the UI button
+ * remains honestly disabled for them).
+ */
+function readChatTemplateArchives(): ChatTemplateArchiveEntry_ACU[] {
+  const bridge = getUiBridge();
+  if (!bridge) return [];
+  try {
+    const chat = bridge.runtime.services.host.getChat();
+    const meta = new UdbChatMetaStore().readChatMeta(chat);
+    if (!meta) return [];
+    const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+    const scoped = meta.scopedConfigs[isolationKey] ?? meta.scopedConfigs[''];
+    if (!scoped || typeof scoped !== 'object') return [];
+    const rawList = ['templateArchives', 'chatTemplateArchives', 'templateArchiveEntries']
+      .map(key => (scoped as Record<string, unknown>)[key])
+      .find(value => Array.isArray(value)) as unknown[] | undefined;
+    if (!rawList) return [];
+    const out: ChatTemplateArchiveEntry_ACU[] = [];
+    rawList.forEach((item, index) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+      const record = item as Record<string, unknown>;
+      const catalog = archiveCatalogFromEntry(record);
+      if (!catalog) return;
+      const presetName = typeof record['presetName'] === 'string' ? record['presetName'] : '';
+      const label = typeof record['label'] === 'string' && record['label'].trim()
+        ? record['label'].trim()
+        : typeof record['name'] === 'string' && record['name'].trim()
+          ? record['name'].trim()
+          : `历史模板归档 ${index + 1}`;
+      out.push({ id: `archive:${index}`, label, presetName, catalog });
+    });
+    return out;
+  } catch {
+    return [];
   }
 }
 
@@ -166,38 +245,6 @@ function readChatOverrideForCurrentChat(): { overridden: boolean; presetName: st
   return { overridden: true, presetName: normalizePresetName(map[chatId]) };
 }
 
-function computeDestructiveTemplateBlockers(
-  currentCatalog: TableCatalog | null,
-  targetCatalog: TableCatalog | null,
-): string[] {
-  if (!currentCatalog || !targetCatalog) return [];
-  const blockers: string[] = [];
-  for (const [sheetKey, entry] of Object.entries(currentCatalog)) {
-    if (!sheetKey.startsWith('sheet_') || !entry || typeof entry !== 'object') continue;
-    const currentSheet = entry as { name?: unknown; content?: unknown };
-    const tableName = String(currentSheet.name || sheetKey);
-    const targetEntry = targetCatalog[sheetKey];
-    if (!targetEntry || typeof targetEntry !== 'object') {
-      blockers.push(`将删除表「${tableName}」（${sheetKey}）`);
-      continue;
-    }
-    const targetSheet = targetEntry as { content?: unknown };
-    const currentHeaders = Array.isArray(currentSheet.content) && Array.isArray(currentSheet.content[0])
-      ? currentSheet.content[0].slice(1).map(c => String(c ?? '').trim()).filter(Boolean)
-      : [];
-    const targetHeaders = new Set(
-      Array.isArray(targetSheet.content) && Array.isArray(targetSheet.content[0])
-        ? targetSheet.content[0].slice(1).map(c => String(c ?? '').trim().toLowerCase()).filter(Boolean)
-        : [],
-    );
-    const droppedCols = currentHeaders.filter(h => !targetHeaders.has(h.toLowerCase()));
-    if (droppedCols.length > 0) {
-      blockers.push(`表「${tableName}」将删除列：${droppedCols.join('、')}`);
-    }
-  }
-  return blockers;
-}
-
 export function useTableTemplatePresets() {
   const templateOperationController = new AbortController();
   if (getCurrentScope()) onScopeDispose(() => templateOperationController.abort());
@@ -243,8 +290,26 @@ export function useTableTemplatePresets() {
 
     runtimeTemplateItem.value = runtimeItem;
     runtimeTemplateAvailable.value = runtimeItem !== null;
-    runtimeDiffersFromLibrary.value = false;
-    chatSnapshotDiffersFromLibrary.value = false;
+    // Schema fingerprint comparison against the library template this chat
+    // is effectively using (override preset when overridden, otherwise the
+    // active global template). Data-only edits do not flip these flags.
+    let differs = false;
+    if (catalog && hasRuntimeCatalog && bridge) {
+      try {
+        const snapshot = bridge.runtime.services.settings.getSnapshot();
+        const libraryJson = override.overridden && override.presetName
+          ? snapshot.templatePresets[override.presetName]?.templateJson ?? ''
+          : bridge.runtime.services.settings.getActiveTemplateJson();
+        const libraryCatalog = libraryJson ? parseTemplateCatalogJson(libraryJson) : null;
+        if (libraryCatalog) {
+          differs = computeCatalogFingerprint(catalog) !== computeCatalogFingerprint(libraryCatalog);
+        }
+      } catch {
+        differs = false;
+      }
+    }
+    runtimeDiffersFromLibrary.value = differs;
+    chatSnapshotDiffersFromLibrary.value = override.overridden ? differs : false;
 
     const items: PresetItem[] = [
       { value: encodeChatPresetValue('global', ''), label: '默认预设（全局）' },
@@ -272,14 +337,23 @@ export function useTableTemplatePresets() {
       : encodeChatPresetValue('global', activeGlobal);
 
     globalPresetNames.value = names;
-    chatArchiveEntries.value = [];
+    const archives = readChatTemplateArchives();
+    chatArchiveEntries.value = archives.map(archive => ({
+      id: archive.id,
+      label: archive.label,
+      presetName: archive.presetName,
+    } as Record<string, unknown>));
     selectedGlobalPreset.value = activeGlobal;
     selectedGlobalPresetValue.value = encodeChatPresetValue('global', activeGlobal);
     selectedChatPreset.value = nextSelectedChat;
     selectedChatPresetLabel.value = items.find(item => item.value === nextSelectedChat)?.label || '默认预设（全局）';
     activeTemplateScope.value = override.overridden ? 'chat' : 'global';
     chatPresetItems.value = items;
-    chatArchiveItems.value = [];
+    chatArchiveItems.value = archives.map(archive => ({
+      value: archive.id,
+      label: archive.label,
+      meta: formatSheetCountMeta(archive.catalog),
+    }));
   }
 
   async function run<T>(action: () => Promise<T> | T): Promise<T | null> {
@@ -325,6 +399,9 @@ export function useTableTemplatePresets() {
       if (!bridge) throw new Error('运行时未绑定。');
       const settings = bridge.runtime.services.settings;
       const activeCode = settings.getActiveIsolationCode();
+      const previousGlobalName = normalizePresetName(
+        settings.getActiveProfile().activeTemplatePresetName,
+      );
 
       const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
         if (!confirmed && !readChatOverrideForCurrentChat().overridden) {
@@ -332,7 +409,7 @@ export function useTableTemplatePresets() {
           const rawJson = normalized
             ? snapshot.templatePresets[normalized]?.templateJson ?? ''
             : settings.getActiveTemplateJson();
-          const blockers = computeDestructiveTemplateBlockers(
+          const blockers = computeDestructiveTemplateBlockers_ACU(
             bridge.runtime.services.table.getCatalog(),
             parseTemplateCatalogJson(rawJson),
           );
@@ -353,6 +430,10 @@ export function useTableTemplatePresets() {
           ? { saved: true }
           : { saved: false, error: writeResult.error || '全局模板预设切换失败。' };
       });
+      if (isCancelledDestructiveOutcome(result)) {
+        message.value = { kind: 'info', text: '已取消全局模板预设切换。' };
+        return;
+      }
       if (!result || result.saved === false) {
         throw new Error(result?.error || '全局模板预设切换失败。');
       }
@@ -361,7 +442,16 @@ export function useTableTemplatePresets() {
         const rawJson = normalized
           ? snapshot.templatePresets[normalized]?.templateJson ?? ''
           : settings.getActiveTemplateJson();
-        await applyLiveTemplateJson(rawJson);
+        const applied = await applyLiveTemplateJson(rawJson);
+        if (applied && !applied.ok) {
+          // Settings already point at the new preset but the catalog did
+          // not switch: roll the global pointer back and fail loudly.
+          await settings.withWrite(draft => {
+            const profile = draft.profiles[activeCode];
+            if (profile) profile.activeTemplatePresetName = previousGlobalName;
+          });
+          throw new Error('全局模板预设已保存设置，但应用到当前聊天失败，已回滚默认预设指向。');
+        }
       }
       message.value = null;
       if (readChatOverrideForCurrentChat().overridden) {
@@ -398,6 +488,7 @@ export function useTableTemplatePresets() {
       const settings = bridge.runtime.services.settings;
       const activeCode = settings.getActiveIsolationCode();
       const chatId = bridge.runtime.services.host.getChatId() ?? '';
+      const previousOverride = readChatOverrideForCurrentChat();
 
       const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
         if (!confirmed) {
@@ -405,7 +496,7 @@ export function useTableTemplatePresets() {
           const rawJson = normalized
             ? snapshot.templatePresets[normalized]?.templateJson ?? ''
             : settings.getActiveTemplateJson();
-          const blockers = computeDestructiveTemplateBlockers(
+          const blockers = computeDestructiveTemplateBlockers_ACU(
             bridge.runtime.services.table.getCatalog(),
             parseTemplateCatalogJson(rawJson),
           );
@@ -431,6 +522,10 @@ export function useTableTemplatePresets() {
           ? { saved: true }
           : { saved: false, error: writeResult.error || '当前聊天模板预设切换失败。' };
       });
+      if (isCancelledDestructiveOutcome(result)) {
+        message.value = { kind: 'info', text: '已取消当前聊天模板切换。' };
+        return;
+      }
       if (!result || result.saved === false) {
         throw new Error(result?.error || '当前聊天模板预设切换失败。');
       }
@@ -438,15 +533,84 @@ export function useTableTemplatePresets() {
       const rawJson = normalized
         ? snapshot.templatePresets[normalized]?.templateJson ?? ''
         : settings.getActiveTemplateJson();
-      await applyLiveTemplateJson(rawJson);
+      const applied = await applyLiveTemplateJson(rawJson);
+      if (applied && !applied.ok) {
+        await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile || !chatId) return;
+          const current = profile.sections.chatTemplateOverrides;
+          const map = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          if (previousOverride.overridden) map[chatId] = previousOverride.presetName;
+          else delete map[chatId];
+          profile.sections.chatTemplateOverrides = map;
+        });
+        throw new Error('当前聊天模板覆盖已保存设置，但应用到当前聊天失败，已回滚覆盖指向。');
+      }
       message.value = null;
     });
   }
 
   async function restoreArchivedChatTemplate(): Promise<void> {
     await run(async () => {
-      message.value = { kind: 'info', text: '当前聊天没有可恢复的历史模板归档。' };
-      toast.info('当前聊天没有可恢复的历史模板归档。');
+      const archives = readChatTemplateArchives();
+      const latest = archives.length > 0 ? archives[archives.length - 1] : undefined;
+      if (!latest) {
+        message.value = { kind: 'info', text: '当前聊天没有可恢复的历史模板归档。' };
+        toast.info('当前聊天没有可恢复的历史模板归档。');
+        return;
+      }
+      const bridge = getUiBridge();
+      if (!bridge) throw new Error('运行时未绑定。');
+      const guard = await ensureTemplateRecoveryReady_ACU('switch-template');
+      if (!guard.success) return;
+      const settings = bridge.runtime.services.settings;
+      const activeCode = settings.getActiveIsolationCode();
+      const chatId = bridge.runtime.services.host.getChatId() ?? '';
+      const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
+        if (!confirmed) {
+          const blockers = computeDestructiveTemplateBlockers_ACU(
+            bridge.runtime.services.table.getCatalog(),
+            latest.catalog,
+          );
+          if (blockers.length > 0) {
+            return {
+              saved: false,
+              blockers,
+              destructiveConfirmation: `archive:${latest.id}:${blockers.length}`,
+            };
+          }
+        }
+        const applied = await applyLiveTemplateJson(JSON.stringify(latest.catalog));
+        return applied && !applied.ok
+          ? { saved: false, error: '归档模板应用到当前聊天失败。' }
+          : { saved: true };
+      });
+      if (isCancelledDestructiveOutcome(result)) {
+        message.value = { kind: 'info', text: '已取消归档模板恢复。' };
+        return;
+      }
+      if (!result || result.saved === false) {
+        throw new Error(result?.error || '归档模板恢复失败。');
+      }
+      if (chatId) {
+        const writeResult = await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          const current = profile.sections.chatTemplateOverrides;
+          const map = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          map[chatId] = latest.presetName;
+          profile.sections.chatTemplateOverrides = map;
+        });
+        if (!writeResult.ok) {
+          throw new Error(writeResult.error || '归档模板已应用，但聊天覆盖登记失败。');
+        }
+      }
+      message.value = null;
+      toast.success(`已恢复历史模板归档「${latest.label}」。`, { muteable: false });
     });
   }
 
@@ -459,14 +623,57 @@ export function useTableTemplatePresets() {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('导入的模板文件必须是 JSON 对象。');
       }
+      // Validate the catalog shape BEFORE anything is stored or applied:
+      // at least one sheet_ entry, each with a header row.
+      const importedCatalog = parseTemplateCatalogJson(content);
+      if (!importedCatalog) {
+        throw new Error('导入的模板文件不是有效的表格模板（缺少 sheet_* 表）。');
+      }
+      for (const [sheetKey, entry] of Object.entries(importedCatalog)) {
+        if (!sheetKey.startsWith('sheet_')) continue;
+        const sheetContent = (entry as { content?: unknown })?.content;
+        if (!Array.isArray(sheetContent) || !Array.isArray(sheetContent[0]) || sheetContent[0].length === 0) {
+          throw new Error(`导入的模板文件不合法：${sheetKey} 缺少表头行。`);
+        }
+      }
       const rawBase = file.name.replace(/\.json$/i, '').trim()
         || `导入模板_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;
       const existingNames = bridge.runtime.services.settings.listTemplatePresets().map(p => p.name);
       const finalName = ensureUniqueName(rawBase, existingNames);
-      const templateJson = JSON.stringify(parsed);
+      const templateJson = JSON.stringify(importedCatalog);
 
       const guard = await ensureTemplateRecoveryReady_ACU('switch-template');
       if (!guard.success) return;
+
+      const chatId = bridge.runtime.services.host.getChatId() ?? '';
+      const activeCode = bridge.runtime.services.settings.getActiveIsolationCode();
+      const previousOverride = readChatOverrideForCurrentChat();
+
+      // Destructive confirmation BEFORE storing/applying anything: importing
+      // a sparser template must not silently delete current columns.
+      const confirmResult = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
+        if (!confirmed) {
+          const blockers = computeDestructiveTemplateBlockers_ACU(
+            bridge.runtime.services.table.getCatalog(),
+            importedCatalog,
+          );
+          if (blockers.length > 0) {
+            return {
+              saved: false,
+              blockers,
+              destructiveConfirmation: `import:${finalName}:${blockers.length}`,
+            };
+          }
+        }
+        return { saved: true };
+      });
+      if (isCancelledDestructiveOutcome(confirmResult)) {
+        message.value = { kind: 'info', text: '已取消导入模板到当前聊天。' };
+        return;
+      }
+      if (!confirmResult || confirmResult.saved === false) {
+        throw new Error(confirmResult?.error || '导入模板到当前聊天失败。');
+      }
 
       const upsert = await bridge.runtime.services.settings.upsertTemplatePreset({
         name: finalName,
@@ -475,10 +682,28 @@ export function useTableTemplatePresets() {
       });
       if (!upsert.ok) throw new Error(upsert.error || '保存到预设库失败。');
 
-      const chatId = bridge.runtime.services.host.getChatId() ?? '';
-      const activeCode = bridge.runtime.services.settings.getActiveIsolationCode();
-      if (chatId) {
+      const rollbackImport = async (): Promise<void> => {
+        try {
+          await bridge.runtime.services.settings.deleteTemplatePreset(finalName);
+        } catch {
+          // Best-effort cleanup; the original error is what the user sees.
+        }
+        if (!chatId) return;
         await bridge.runtime.services.settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          const current = profile.sections.chatTemplateOverrides;
+          const map = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          if (previousOverride.overridden) map[chatId] = previousOverride.presetName;
+          else delete map[chatId];
+          profile.sections.chatTemplateOverrides = map;
+        }).catch((): void => undefined);
+      };
+
+      if (chatId) {
+        const writeResult = await bridge.runtime.services.settings.withWrite(draft => {
           const profile = draft.profiles[activeCode];
           if (!profile) return;
           const current = profile.sections.chatTemplateOverrides;
@@ -488,8 +713,16 @@ export function useTableTemplatePresets() {
           map[chatId] = finalName;
           profile.sections.chatTemplateOverrides = map;
         });
+        if (!writeResult.ok) {
+          await rollbackImport();
+          throw new Error(writeResult.error || '保存当前聊天模板覆盖失败。');
+        }
       }
-      await applyLiveTemplateJson(templateJson);
+      const applied = await applyLiveTemplateJson(templateJson);
+      if (applied && !applied.ok) {
+        await rollbackImport();
+        throw new Error('导入的模板已保存到预设库，但应用到当前聊天失败，已回滚。');
+      }
       message.value = null;
       toast.success(`模板已保存并切换为「${finalName}」。`, { muteable: false });
     });

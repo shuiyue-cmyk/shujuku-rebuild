@@ -434,6 +434,14 @@ watch(
   () => scrollFeedToBottom(),
 );
 
+/** A dead preset (not ready) must unfold the config area so the user can fix it. */
+watch(
+  () => store.apiTargetSummary.ready,
+  (ready) => {
+    if (!ready) apiConfigExpanded.value = true;
+  },
+);
+
 onMounted(() => {
   store.refreshContext();
   if (!store.apiTargetSummary.ready) {

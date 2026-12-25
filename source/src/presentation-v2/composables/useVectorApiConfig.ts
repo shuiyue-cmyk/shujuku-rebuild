@@ -1,6 +1,7 @@
 import { reactive, ref } from "vue";
 import {
   DEFAULT_RERANK_BATCH_SIZE,
+  DEFAULT_RERANK_INSTRUCTION,
   MAX_RERANK_BATCH_SIZE,
   MIN_RERANK_BATCH_SIZE,
   normalizeVectorMemoryConfig,
@@ -74,8 +75,10 @@ function readCurrentVectorApiConfig(): VectorApiConfigView {
     rerankEndpoint: normalized.rerankEndpoint,
     rerankModel: normalized.rerankModel,
     rerankApiKey: normalized.rerankApiKey,
-    rerankInstruction: typeof raw["rerankInstruction"] === "string" ? raw["rerankInstruction"] : "",
-    rerankBatchSize: normalizeRerankBatchSize(raw["rerankBatchSize"]),
+    // Normalized value distinguishes "never set" (baseline default instruction)
+    // from an explicitly cleared instruction (stored ""), matching the page hint.
+    rerankInstruction: normalized.rerankInstruction ?? "",
+    rerankBatchSize: normalizeRerankBatchSize(normalized.rerankBatchSize),
   };
 }
 
@@ -103,7 +106,9 @@ function validateVectorApiConfig(candidate: VectorApiConfigView): { valid: boole
   };
 }
 
-function persistVectorApiPatch(patch: Record<string, unknown>): { ok: boolean; message?: string } {
+async function persistVectorApiPatchAsync(
+  patch: Record<string, unknown>,
+): Promise<{ ok: boolean; message?: string }> {
   const bridge = getUiBridge();
   if (!bridge) {
     return { ok: false, message: "运行时未初始化，设置未保存。" };
@@ -113,28 +118,27 @@ function persistVectorApiPatch(patch: Record<string, unknown>): { ok: boolean; m
   const next: Record<string, unknown> = { ...current, ...patch };
   pendingVectorConfigByRuntime.set(runtimeKey, next);
 
-  void bridge.runtime.services.settings
-    .withWrite((draft) => {
+  try {
+    const result = await bridge.runtime.services.settings.withWrite((draft) => {
       const existing = isPlainRecord(draft.globalMeta.vectorMemoryConfigGlobal)
         ? { ...draft.globalMeta.vectorMemoryConfigGlobal }
         : {};
       draft.globalMeta.vectorMemoryConfigGlobal = { ...existing, ...patch };
-    })
-    .then((result) => {
-      if (!result.ok) {
-        getUiLogger().warn("[useVectorApiConfig] 保存向量服务配置失败:", result.error);
-      }
-    })
-    .catch((error: unknown) => {
-      getUiLogger().warn("[useVectorApiConfig] 保存向量服务配置异常:", error);
-    })
-    .finally(() => {
-      if (pendingVectorConfigByRuntime.get(runtimeKey) === next) {
-        pendingVectorConfigByRuntime.delete(runtimeKey);
-      }
     });
-
-  return { ok: true };
+    if (!result.ok) {
+      getUiLogger().warn("[useVectorApiConfig] 保存向量服务配置失败:", result.error);
+      return { ok: false, message: result.error || "保存失败。" };
+    }
+    return { ok: true };
+  } catch (error: unknown) {
+    getUiLogger().warn("[useVectorApiConfig] 保存向量服务配置异常:", error);
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, message: message || "保存异常。" };
+  } finally {
+    if (pendingVectorConfigByRuntime.get(runtimeKey) === next) {
+      pendingVectorConfigByRuntime.delete(runtimeKey);
+    }
+  }
 }
 
 function createEmptyForm(): VectorApiForm {
@@ -145,7 +149,7 @@ function createEmptyForm(): VectorApiForm {
     rerankEndpoint: "",
     rerankModel: "",
     rerankApiKey: "",
-    rerankInstruction: "",
+    rerankInstruction: DEFAULT_RERANK_INSTRUCTION,
     rerankBatchSize: DEFAULT_RERANK_BATCH_SIZE,
   };
 }
@@ -169,14 +173,12 @@ export function useVectorApiConfig() {
     errors.value = [];
   }
 
-  function save(): boolean {
-    // 先在副本上组装并校验；通过后经带回滚的事务式更新写入活配置。
-    // 原先先改活引用再校验，校验失败时非法配置已生效，下一次任何保存都会把它落盘。
+  function buildSavePatch(): Record<string, unknown> {
     const batchSize = normalizeRerankBatchSize(form.rerankBatchSize);
     form.rerankBatchSize = batchSize;
     const rerankEndpoint = form.rerankEndpoint.trim();
     const rerankModel = form.rerankModel.trim();
-    const patch = {
+    return {
       embeddingEndpoint: form.embeddingEndpoint.trim(),
       embeddingModel: form.embeddingModel.trim(),
       embeddingApiKey: form.embeddingApiKey,
@@ -187,21 +189,57 @@ export function useVectorApiConfig() {
       rerankInstruction: form.rerankInstruction.trim(),
       rerankBatchSize: batchSize,
     };
+  }
 
+  function completeSaveSuccess(): void {
+    errors.value = [];
+    savedAt.value = Date.now();
+    toast.success("向量服务配置已保存。");
+  }
+
+  function completeSaveFailure(message: string): void {
+    // Pending overlay is already cleared by the persist finally block, so
+    // refresh() restores the last persisted values before surfacing the error.
+    refresh();
+    errors.value = [`保存失败：${message}`];
+    toast.error(`向量服务配置保存失败：${message}`);
+  }
+
+  function save(): boolean {
+    // 先在副本上组装并校验；通过后经带回滚的事务式更新写入活配置。
+    // 原先先改活引用再校验，校验失败时非法配置已生效，下一次任何保存都会把它落盘。
+    // Synchronous compatibility wrapper: returns validation/dispatch result now,
+    // and only claims success (toast/savedAt) once withWrite actually resolves.
+    const patch = buildSavePatch();
     const validation = validateVectorApiConfig({ ...readCurrentVectorApiConfig(), ...patch });
     if (!validation.valid) {
       errors.value = formatVectorApiErrors(validation.errors);
       return false;
     }
+    errors.value = [];
+    void persistVectorApiPatchAsync(patch).then((result) => {
+      if (result.ok) {
+        completeSaveSuccess();
+      } else {
+        completeSaveFailure(result.message || "未知错误");
+      }
+    });
+    return true;
+  }
 
-    const result = persistVectorApiPatch(patch);
-    if (!result.ok) {
-      errors.value = [`保存失败：${result.message || "未知错误"}`];
+  async function saveAsync(): Promise<boolean> {
+    const patch = buildSavePatch();
+    const validation = validateVectorApiConfig({ ...readCurrentVectorApiConfig(), ...patch });
+    if (!validation.valid) {
+      errors.value = formatVectorApiErrors(validation.errors);
       return false;
     }
-    errors.value = [];
-    savedAt.value = Date.now();
-    toast.success("向量服务配置已保存。");
+    const result = await persistVectorApiPatchAsync(patch);
+    if (!result.ok) {
+      completeSaveFailure(result.message || "未知错误");
+      return false;
+    }
+    completeSaveSuccess();
     return true;
   }
 
@@ -213,6 +251,7 @@ export function useVectorApiConfig() {
     savedAt,
     refresh,
     save,
+    saveAsync,
   };
 }
 

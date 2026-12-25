@@ -1,5 +1,6 @@
 import { computed, ref, watch, type ComputedRef } from 'vue';
 import type { TableCatalog } from '../../../core/table-model';
+import { computeCatalogFingerprint } from '../../../domain/assistants/template-assistant';
 import type { ProposeChangesFromAiOptions } from '../../../domain/assistants/template-assistant';
 import type { TemplateProposalCompileResult } from '../../../domain/m5-contracts';
 import { getUiBridge, getUiLogger } from '../../../ui-bridge/runtime-context';
@@ -99,6 +100,8 @@ export interface VisualizerAssistantTurnApplyPayload {
   focusSheetKey: string | null;
   anchorSheetKey: string;
   baselineFingerprint: string;
+  /** Wave 2 domain schema fingerprint captured at compile time ('' when absent). */
+  baseCatalogFingerprint: string;
 }
 
 let activeAbortController: AbortController | null = null;
@@ -184,6 +187,12 @@ function mapProposalToSessionResult(
       orderedSheetKeys,
       deletedSheetKeys: droppedKeys,
       lockChanges: [],
+      // Wave 2 optimistic-concurrency token stamped at compile time; the
+      // apply path re-checks it against the current draft schema so a
+      // stale preview can never clobber newer edits.
+      baseCatalogFingerprint: String(
+        (proposal as TemplateProposalCompileResult & { baseCatalogFingerprint?: unknown }).baseCatalogFingerprint ?? '',
+      ),
       focusSheetKey: anchorSheetKey || orderedSheetKeys[0] || null,
       highRiskItems: droppedKeys.map(key => ({
         type: 'drop_sheet',
@@ -302,6 +311,7 @@ export function getTurnApplyPayload(turn: VisualizerAssistantTurn): VisualizerAs
       focusSheetKey: compileResult.focusSheetKey || null,
       anchorSheetKey: turn.anchorSheetKey,
       baselineFingerprint: String(turn.baselineFingerprint || '').trim(),
+      baseCatalogFingerprint: String(compileResult.baseCatalogFingerprint || '').trim(),
     };
   }
   return null;
@@ -443,7 +453,7 @@ export function useVisualizerAssistant() {
     promptDirty.value = false;
   }
 
-  function savePrompt(): boolean {
+  async function savePrompt(): Promise<boolean> {
     const bridge = getUiBridge();
     if (!bridge) {
       toastStore.error('运行时未绑定，无法保存提示词。', { muteable: false });
@@ -452,10 +462,17 @@ export function useVisualizerAssistant() {
     const settings = bridge.runtime.services.settings;
     const activeCode = settings.getActiveIsolationCode();
     const nextSegments = cloneData(promptSegments.value);
-    void settings.withWrite(draft => {
+    const writeResult = await settings.withWrite(draft => {
       const profile = draft.profiles[activeCode];
       if (profile) profile.sections.templateAssistantPromptSegments = nextSegments;
     });
+    if (!writeResult.ok) {
+      toastStore.error(
+        `提示词保存失败：${writeResult.error || '设置写入失败。'}`,
+        { muteable: false },
+      );
+      return false;
+    }
     promptDirty.value = false;
     toastStore.success('提示词已保存，下一次会话生效。', { muteable: false });
     return true;
@@ -612,6 +629,15 @@ export function useVisualizerAssistant() {
       return true;
     } catch (error) {
       if (!isCurrentRun()) return false;
+      const aborted =
+        (error instanceof Error && (error.name === 'AbortError' || /aborted/i.test(error.message)))
+        || (activeAbortController?.signal.aborted === true);
+      if (aborted) {
+        // User-initiated cancel is a normal stop, not an execution failure:
+        // no error turn, no error toast.
+        visualizer.assistantErrorMessage = '';
+        return false;
+      }
       const message = error instanceof Error ? error.message : 'AI 改表助手执行失败。';
       visualizer.assistantErrorMessage = message;
       appendErrorTurn(message, requestSheetKey);
@@ -646,6 +672,38 @@ export function useVisualizerAssistant() {
     visualizer.assistantRiskConfirmations[`${turnId}:${index}`] = value;
   }
 
+  function sheetSchemaChanged(candidateSheet: any, currentSheet: any): boolean {
+    const candidateHeaders = Array.isArray(candidateSheet?.content?.[0]) ? candidateSheet.content[0] : [];
+    const currentHeaders = Array.isArray(currentSheet?.content?.[0]) ? currentSheet.content[0] : [];
+    if (String(candidateSheet?.name ?? '') !== String(currentSheet?.name ?? '')) return true;
+    if (candidateHeaders.length !== currentHeaders.length) return true;
+    return candidateHeaders.some((header: unknown, index: number) => String(header ?? '') !== String(currentHeaders[index] ?? ''));
+  }
+
+  function sheetDataChanged(candidateSheet: any, currentSheet: any): boolean {
+    const candidateRows: unknown[] = Array.isArray(candidateSheet?.content) ? candidateSheet.content.slice(1) : [];
+    const currentRows: unknown[] = Array.isArray(currentSheet?.content) ? currentSheet.content.slice(1) : [];
+    if (candidateRows.length !== currentRows.length) return true;
+    const candidateIds = candidateRows.map(row => String(Array.isArray(row) ? (row[0] ?? '') : ''));
+    const currentIds = currentRows.map(row => String(Array.isArray(row) ? (row[0] ?? '') : ''));
+    return candidateIds.some((id, index) => id !== currentIds[index]);
+  }
+
+  /** Same sheet changing both columns AND rows must be applied in two steps. */
+  function findMixedSchemaAndDataSheet(payload: VisualizerAssistantTurnApplyPayload): string | null {
+    const current = visualizer.tempData;
+    if (!current) return null;
+    for (const [sheetKey, candidateSheet] of Object.entries(payload.candidateData || {})) {
+      if (!sheetKey.startsWith('sheet_')) continue;
+      const currentSheet = current[sheetKey];
+      if (!currentSheet || typeof currentSheet !== 'object') continue;
+      if (sheetSchemaChanged(candidateSheet, currentSheet) && sheetDataChanged(candidateSheet, currentSheet)) {
+        return String((currentSheet as { name?: unknown }).name || sheetKey);
+      }
+    }
+    return null;
+  }
+
   function getTurnApplyBlockReason(turn: VisualizerAssistantTurn): string {
     if (isRunning.value) return '会话运行中，暂不能应用。';
     if (visualizer.isSaving) return '保存进行中，暂不能应用。';
@@ -655,8 +713,27 @@ export function useVisualizerAssistant() {
     if (payload.anchorSheetKey && payload.anchorSheetKey !== visualizer.currentSheetKey) {
       return '这份草稿属于其他锚点表，请切回原表或重新生成。';
     }
+    // Wave 2 optimistic concurrency: the domain fingerprint stamped at
+    // compile time must still match the current draft schema. A mismatch
+    // means the structure changed after compilation and applying the
+    // stale preview would clobber those newer edits.
+    if (payload.baseCatalogFingerprint) {
+      let currentFingerprint = '';
+      try {
+        currentFingerprint = computeCatalogFingerprint((visualizer.tempData || {}) as TableCatalog);
+      } catch {
+        currentFingerprint = '';
+      }
+      if (!currentFingerprint || currentFingerprint !== payload.baseCatalogFingerprint) {
+        return '当前结构已变化，该草稿已失效，请重新生成。';
+      }
+    }
     if (!payload.baselineFingerprint || payload.baselineFingerprint !== currentDraftFingerprint.value) {
       return '当前结构已变化，该草稿已失效，请重新生成。';
+    }
+    const mixedSheet = findMixedSchemaAndDataSheet(payload);
+    if (mixedSheet) {
+      return `表「${mixedSheet}」同时改了列结构和行数据，请分两步应用：先生成只改结构的草稿并保存，再生成只改数据的草稿。`;
     }
     return '';
   }
@@ -678,6 +755,27 @@ export function useVisualizerAssistant() {
     const deleted = new Set<string>(visualizer.deletedSheetKeys || []);
     payload.deletedSheetKeys.forEach(key => deleted.add(key));
     visualizer.deletedSheetKeys = [...deleted];
+    if (Array.isArray(payload.lockChanges) && payload.lockChanges.length > 0) {
+      try {
+        visualizer.queueLockChanges(cloneData(payload.lockChanges));
+      } catch {
+        toastStore.warning('AI 草稿已应用，但附带的锁变更未能排入编辑器；请手动核对锁定设置。', { muteable: false });
+      }
+    }
+    // Restore focus: prefer the proposal's focus sheet, fall back when the
+    // current sheet was deleted by the draft so the editor never strands
+    // the user on a sheet that no longer exists.
+    const focusCandidates = [
+      payload.focusSheetKey,
+      visualizer.currentSheetKey,
+      payload.orderedSheetKeys[0] || null,
+    ];
+    const nextFocus = focusCandidates.find(
+      key => typeof key === 'string' && key.length > 0 && !!visualizer.tempData?.[key],
+    ) || null;
+    if (nextFocus) {
+      visualizer.currentSheetKey = nextFocus;
+    }
     visualizer.setDirty(true);
     toastStore.success('AI 草稿已应用到编辑器，保存前不会写回聊天。', { muteable: false });
     return true;

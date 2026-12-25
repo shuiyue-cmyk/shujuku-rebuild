@@ -11,10 +11,8 @@ import {
   readSectionFromSettings,
   writeSectionToSettings,
 } from '../../ui-bridge';
-import {
-  createBuiltinTimeRecallPreset,
-  normalizePlotPreset,
-} from '../../domain/plot/plot-presets';
+import { createBuiltinTimeRecallPreset } from '../../domain/plot/plot-presets';
+import type { PlotPresetConfig } from '../../domain/m4-contracts';
 import { useToastStore } from './toast-store';
 
 /** 剧情推进预设的 v2 视图。 */
@@ -174,16 +172,22 @@ function readChatBindings(): Record<string, string> {
 
 function writeChatBindings(bindings: Record<string, string>): Promise<boolean> {
   fallbackChatBindings = { ...bindings };
-  const bridge = getUiBridge();
-  if (!bridge) return Promise.resolve(true);
-  const settings = bridge.runtime.services.settings;
-  const activeCode = settings.getActiveIsolationCode();
-  return settings.withWrite(draft => {
-    const profile = draft.profiles[activeCode];
-    if (!profile) return;
-    profile.sections[SECTION_PLOT_BINDINGS] = { ...bindings };
-    profile.sections[SECTION_PLOT_BINDINGS_LEGACY] = { ...bindings };
-  }).then(res => res.ok);
+  if (!getUiBridge()) return Promise.resolve(true);
+  // Route through writeSectionToSettings so the optimistic pending overlay is
+  // installed synchronously: refreshFromSettings() immediately after this
+  // call (before persistence settles) must already see the new binding
+  // instead of bouncing back to the global default (P0-F4 race).
+  const currentWrite = writeSectionToSettings<Record<string, string>>(
+    SECTION_PLOT_BINDINGS,
+    () => ({ ...bindings }),
+    {},
+  );
+  const legacyWrite = writeSectionToSettings<Record<string, string>>(
+    SECTION_PLOT_BINDINGS_LEGACY,
+    () => ({ ...bindings }),
+    {},
+  );
+  return Promise.all([currentWrite, legacyWrite]).then(results => results.every(Boolean));
 }
 
 function readPresetList(plot?: Record<string, any>): AcuV2PlotPreset[] {
@@ -244,31 +248,122 @@ function stripWorldbookSelectionForExport(raw: Record<string, any>): Record<stri
   return copy;
 }
 
+function parseBuiltinRulePairs(raw: string | undefined): Array<{ start: string; end: string }> {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: Array<{ start: string; end: string }> = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const start = String(rec['start'] ?? '');
+      const end = String(rec['end'] ?? '');
+      if (start && end) out.push({ start, end });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function getDefaultPlotPresetRawForV2(): Record<string, any> {
   const builtin = createBuiltinTimeRecallPreset();
+  // Carry the builtin defaults the drawer edits (contextTurns, tag-filter
+  // rules, final directive) so a create-from-default preset does not lose
+  // them on its first save.
   return {
     name: '',
     ...DEFAULT_PLOT_RATES,
+    contextTurns: builtin.contextTurns,
+    contextExtractRules: [],
+    contextExcludeRules: parseBuiltinRulePairs(builtin.contextExcludeRules),
+    finalSystemDirective: builtin.finalSystemDirective ?? '',
     plotTasks: clone(builtin.tasks),
   };
 }
 
-function syncPresetToDomain(raw: Record<string, any>): void {
-  const bridge = getUiBridge();
-  if (!bridge) return;
-  const normalized = normalizePlotPreset(raw);
-  if (!normalized) return;
-  void bridge.runtime.services.plot.upsertPreset(normalized);
+/**
+ * Structural view of the plot domain methods the store mirrors writes to.
+ * The shared `IPlotDomain` contract only declares preset CRUD; the active
+ * preset / chat-binding setters live on the concrete service.
+ */
+interface PlotDomainSyncSurface {
+  upsertPreset?: (preset: PlotPresetConfig) => Promise<boolean>;
+  deletePreset?: (presetId: string) => Promise<boolean>;
+  setActivePreset?: (presetId: string) => Promise<boolean>;
+  setActivePresetForCurrentChat?: (presetId: string, chatId?: string) => Promise<boolean>;
+  clearActivePresetForCurrentChat?: (chatId?: string) => Promise<boolean>;
 }
 
-function syncActivePresetToDomain(nameOrId: string): void {
+function getPlotDomainSync(): PlotDomainSyncSurface | null {
   const bridge = getUiBridge();
-  if (!bridge) return;
-  const plotService = bridge.runtime.services.plot as {
-    setActivePreset?: (presetId: string) => Promise<boolean>;
-  };
-  if (typeof plotService.setActivePreset === 'function') {
-    void plotService.setActivePreset(nameOrId);
+  if (!bridge) return null;
+  return bridge.runtime.services.plot as unknown as PlotDomainSyncSurface;
+}
+
+/**
+ * Mirrors one raw (UI-shaped, `plotTasks`) preset into the plot domain.
+ * The RAW object is passed verbatim — never a normalized copy — so the
+ * domain's draft-raw upsert stores exactly what the store persisted
+ * (segment deletable/mainSlot, task description/triggerWhen/..., context
+ * rules in UI array shape) instead of rewriting `promptPresets` with a
+ * lossy tasks-shaped normalization (P0-F3). On rename the old domain entry
+ * is removed first so no ghost preset lingers in the domain mirror list.
+ * Returns false only on an explicit domain failure (`false` or throw);
+ * a missing bridge/method is a no-op success.
+ */
+async function syncPresetToDomain(raw: Record<string, any>, previousName = ''): Promise<boolean> {
+  const plotService = getPlotDomainSync();
+  if (!plotService) return true;
+  try {
+    const oldName = String(previousName || '').trim();
+    const newName = String(raw['name'] ?? '').trim();
+    if (oldName && newName && oldName !== newName && typeof plotService.deletePreset === 'function') {
+      await plotService.deletePreset(oldName);
+    }
+    if (typeof plotService.upsertPreset !== 'function') return true;
+    const result: unknown = await plotService.upsertPreset(clone(raw) as unknown as PlotPresetConfig);
+    return result !== false;
+  } catch {
+    return false;
+  }
+}
+
+/** Mirrors the GLOBAL active preset pointer. Chat-scoped selection must never call this. */
+async function syncGlobalActivePresetToDomain(nameOrId: string): Promise<boolean> {
+  const plotService = getPlotDomainSync();
+  if (!plotService || typeof plotService.setActivePreset !== 'function') return true;
+  try {
+    const result: unknown = await plotService.setActivePreset(nameOrId);
+    return result !== false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mirrors a chat-scoped binding into the plot domain. Uses the domain's
+ * chat-only setter (or its clear counterpart), which never writes the
+ * global default (`lastUsedPresetName` / `activePresetId`) — the old store
+ * code called the global `setActivePreset` here and polluted the default.
+ */
+async function syncChatBindingToDomain(presetName: string, chatKey: string): Promise<boolean> {
+  const plotService = getPlotDomainSync();
+  if (!plotService) return true;
+  try {
+    if (presetName) {
+      if (typeof plotService.setActivePresetForCurrentChat !== 'function') return true;
+      const result: unknown = await plotService.setActivePresetForCurrentChat(presetName, chatKey);
+      return result !== false;
+    }
+    if (typeof plotService.clearActivePresetForCurrentChat === 'function') {
+      const result: unknown = await plotService.clearActivePresetForCurrentChat(chatKey);
+      return result !== false;
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -349,87 +444,141 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       return ok;
     },
 
-    setActivePresetForCurrentChat(name: string): boolean {
+    async setActivePresetForCurrentChat(name: string): Promise<boolean> {
       const normalized = normalizeSelectionValue(name);
       if (normalized && findPresetIndex(this.presets, normalized) < 0) return false;
       const chatKey = getCurrentChatId();
-      const bindings = readChatBindings();
       if (chatKey) {
+        const bindings = readChatBindings();
         if (normalized) bindings[chatKey] = normalized;
         else delete bindings[chatKey];
-        void writeChatBindings(bindings).then(ok => {
-          if (!ok) useToastStore().error('剧情推进绑定保存失败。', { muteable: false });
-        });
-      } else {
-        const plot = readPlotSettingsObj();
-        plot['lastUsedPresetName'] = normalized;
-        void writePlotSettingsObj(plot).then(ok => {
-          if (!ok) useToastStore().error('剧情推进设置保存失败。', { muteable: false });
-        });
-      }
-      this.refreshFromSettings();
-      syncActivePresetToDomain(this.activePresetName || this.defaultPresetName || 'builtin_time_recall');
-      return true;
-    },
-
-    setDefaultPreset(name: string): boolean {
-      const plot = readPlotSettingsObj();
-      if (isDefaultSelection(name)) {
-        plot['lastUsedPresetName'] = '';
-        void writePlotSettingsObj(plot).then(ok => {
-          if (!ok) useToastStore().error('剧情推进默认预设保存失败。', { muteable: false });
-        });
+        // Optimistic synchronous update: the picker must show the requested
+        // preset immediately, never bounce back to the global default while
+        // the bindings write is still in flight (P0-F4).
+        const prevActive = this.activePresetName;
+        this.activePresetName = normalized || this.defaultPresetName;
+        const ok = await writeChatBindings(bindings);
+        if (!ok) {
+          fallbackChatBindings = readChatBindings();
+          this.refreshFromSettings();
+          if (this.activePresetName === (normalized || this.defaultPresetName)) {
+            this.activePresetName = prevActive;
+          }
+          useToastStore().error('剧情推进绑定保存失败，已撤销本次修改。', { muteable: false });
+          return false;
+        }
+        // Chat scope only: mirror via the domain chat-binding setter, which
+        // never touches the global default. Never call the global
+        // setActivePreset here (it would overwrite lastUsedPresetName).
+        await syncChatBindingToDomain(normalized, chatKey);
         this.refreshFromSettings();
-        syncActivePresetToDomain('builtin_time_recall');
+        // refreshFromSettings recomputes from bindings+default; guard the
+        // cleared-binding case so the UI deterministically follows global.
+        if (!normalized) this.activePresetName = this.defaultPresetName;
+        else if (this.activePresetName !== normalized) this.activePresetName = normalized;
         return true;
       }
-      const idx = findPresetIndex(this.presets, name);
-      if (idx < 0) return false;
-      plot['lastUsedPresetName'] = this.presets[idx]!.name;
-      void writePlotSettingsObj(plot).then(ok => {
-        if (!ok) useToastStore().error('剧情推进默认预设保存失败。', { muteable: false });
-      });
+      // No chat open: legacy semantics write the global default pointer.
+      const prevPlot = readPlotSettingsObj();
+      const plot = clone(prevPlot);
+      plot['lastUsedPresetName'] = normalized;
+      const ok = await writePlotSettingsObj(plot);
+      if (!ok) {
+        fallbackPlotSettings = clone(prevPlot);
+        this.refreshFromSettings();
+        useToastStore().error('剧情推进设置保存失败，已撤销本次修改。', { muteable: false });
+        return false;
+      }
       this.refreshFromSettings();
-      syncActivePresetToDomain(this.presets[idx]!.name);
+      await syncGlobalActivePresetToDomain(normalized || 'builtin_time_recall');
+      this.refreshFromSettings();
       return true;
     },
 
-    setPageApiPreset(name: string): void {
+    async setDefaultPreset(name: string): Promise<boolean> {
+      const prevPlot = readPlotSettingsObj();
+      let targetName = '';
+      if (!isDefaultSelection(name)) {
+        const idx = findPresetIndex(this.presets, name);
+        if (idx < 0) return false;
+        targetName = this.presets[idx]!.name;
+      }
+      const plot = clone(prevPlot);
+      plot['lastUsedPresetName'] = targetName;
+      const ok = await writePlotSettingsObj(plot);
+      if (!ok) {
+        fallbackPlotSettings = clone(prevPlot);
+        this.refreshFromSettings();
+        useToastStore().error('剧情推进默认预设保存失败，已撤销本次修改。', { muteable: false });
+        return false;
+      }
+      this.refreshFromSettings();
+      // Global default is the only store path allowed to move the domain's
+      // global active pointer. Current-chat binding (if any) is untouched.
+      const synced = await syncGlobalActivePresetToDomain(targetName || 'builtin_time_recall');
+      if (!synced) {
+        useToastStore().error('剧情推进默认预设已保存，但运行时同步失败。', { muteable: false });
+        this.refreshFromSettings();
+        return false;
+      }
+      this.refreshFromSettings();
+      return true;
+    },
+
+    async setPageApiPreset(name: string): Promise<boolean> {
       const next = String(name || '').trim();
+      const prev = this.pageApiPresetName;
       fallbackPageApiPreset = next;
       this.pageApiPresetName = next;
       const bridge = getUiBridge();
-      if (bridge) {
-        const settings = bridge.runtime.services.settings;
-        const activeCode = settings.getActiveIsolationCode();
-        void settings.withWrite(draft => {
-          const profile = draft.profiles[activeCode];
-          if (!profile) return;
-          profile.sections[SECTION_PLOT_API_PRESET] = next;
-          if (next) {
-            profile.featurePresetIds.plot = next;
-          } else {
-            delete profile.featurePresetIds.plot;
-          }
-        });
+      if (!bridge) return true;
+      const settings = bridge.runtime.services.settings;
+      const activeCode = settings.getActiveIsolationCode();
+      const res = await settings.withWrite(draft => {
+        const profile = draft.profiles[activeCode];
+        if (!profile) return;
+        profile.sections[SECTION_PLOT_API_PRESET] = next;
+        if (next) {
+          profile.featurePresetIds.plot = next;
+        } else {
+          delete profile.featurePresetIds.plot;
+        }
+      });
+      if (!res.ok) {
+        fallbackPageApiPreset = prev;
+        this.pageApiPresetName = prev;
+        useToastStore().error('剧情推进 API 预设保存失败，已撤销本次修改。', { muteable: false });
+        return false;
       }
+      return true;
     },
 
-    setTaskApiOverride(taskId: string, presetName: string): void {
+    async setTaskApiOverride(taskId: string, presetName: string): Promise<boolean> {
       const id = String(taskId || '').trim();
-      if (!id) return;
+      if (!id) return false;
       const next = String(presetName || '').trim();
+      const prevOverrides = { ...this.taskApiOverrides };
       const overrides = readTaskOverrides();
       if (next) overrides[id] = next;
       else delete overrides[id];
       fallbackTaskOverrides = { ...overrides };
       this.taskApiOverrides = { ...overrides };
-      if (getUiBridge()) {
-        void writeSectionToSettings(SECTION_PLOT_TASK_OVERRIDES, () => ({ ...overrides }), {});
+      if (!getUiBridge()) return true;
+      const ok = await writeSectionToSettings<Record<string, string>>(
+        SECTION_PLOT_TASK_OVERRIDES,
+        () => ({ ...overrides }),
+        {},
+      );
+      if (!ok) {
+        fallbackTaskOverrides = { ...prevOverrides };
+        this.taskApiOverrides = { ...prevOverrides };
+        useToastStore().error('任务 API 预设保存失败，已撤销本次修改。', { muteable: false });
+        return false;
       }
+      return true;
     },
 
-    savePreset(preset: AcuV2PlotPreset, originalName = ''): boolean {
+    async savePreset(preset: AcuV2PlotPreset, originalName = ''): Promise<boolean> {
       const newName = String(preset.name || '').trim();
       if (!newName) return false;
       const prevPlot = readPlotSettingsObj();
@@ -440,6 +589,11 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       const idxByOld = oldName ? list.findIndex((p: any) => p?.name === oldName) : -1;
       if (idxByNew >= 0 && newName !== oldName) return false;
 
+      const wasDefaultBefore = String(prevPlot['lastUsedPresetName'] || '').trim() === oldName && oldName !== '';
+      // Verbatim raw clone: every preset/task/segment field the caller put in
+      // `preset.raw` (description, triggerWhen, mergeStrategy,
+      // finalDirectiveTemplate, taskApiPreset, contextTurns, segment
+      // deletable/mainSlot/isMain/isMain2, unknown extras, ...) survives.
       const normalized: Record<string, any> = { ...clone(preset.raw), name: newName };
       if (oldName && oldName !== newName && idxByOld >= 0) {
         list[idxByOld] = normalized;
@@ -454,6 +608,18 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
 
       if (oldName && oldName !== newName) {
         if (plot['lastUsedPresetName'] === oldName) plot['lastUsedPresetName'] = newName;
+      }
+
+      const ok = await writePlotSettingsObj(plot);
+      if (!ok) {
+        fallbackPlotSettings = clone(prevPlot);
+        this.refreshFromSettings();
+        useToastStore().error('剧情推进预设保存失败，已撤销本次修改。', { muteable: false });
+        return false;
+      }
+      this.refreshFromSettings();
+
+      if (oldName && oldName !== newName) {
         const bindings = readChatBindings();
         let changed = false;
         for (const [k, v] of Object.entries(bindings)) {
@@ -462,22 +628,32 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
             changed = true;
           }
         }
-        if (changed) void writeChatBindings(bindings);
+        if (changed) {
+          const bindingsOk = await writeChatBindings(bindings);
+          if (!bindingsOk) {
+            useToastStore().error('预设已保存，但当前聊天绑定同步失败，请重新选择预设。', { muteable: false });
+            this.refreshFromSettings();
+            return false;
+          }
+        }
       }
 
-      void writePlotSettingsObj(plot).then(ok => {
-        if (!ok) {
-          fallbackPlotSettings = clone(prevPlot);
-          this.refreshFromSettings();
-          useToastStore().error('剧情推进预设保存失败，已撤销本次修改。', { muteable: false });
-        }
-      });
-      syncPresetToDomain(normalized);
+      const synced = await syncPresetToDomain(normalized, oldName);
+      if (!synced) {
+        useToastStore().error('剧情推进预设已保存，但运行时同步失败。', { muteable: false });
+        this.refreshFromSettings();
+        return false;
+      }
+      // Rename of the global default: the domain mirror's active pointer was
+      // reset by the old-entry cleanup; restore it to the new name.
+      if (wasDefaultBefore && oldName !== newName && plot['lastUsedPresetName'] === newName) {
+        await syncGlobalActivePresetToDomain(newName);
+      }
       this.refreshFromSettings();
       return true;
     },
 
-    deletePreset(name: string): boolean {
+    async deletePreset(name: string): Promise<boolean> {
       const target = String(name || '').trim();
       if (!target) return false;
       const prevPlot = readPlotSettingsObj();
@@ -488,6 +664,15 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       if (plot['promptPresets'].length === before) return false;
       if (plot['lastUsedPresetName'] === target) plot['lastUsedPresetName'] = '';
 
+      const ok = await writePlotSettingsObj(plot);
+      if (!ok) {
+        fallbackPlotSettings = clone(prevPlot);
+        this.refreshFromSettings();
+        useToastStore().error('剧情推进预设删除失败，已撤销本次修改。', { muteable: false });
+        return false;
+      }
+      this.refreshFromSettings();
+
       const bindings = readChatBindings();
       let changed = false;
       for (const [k, v] of Object.entries(bindings)) {
@@ -496,17 +681,26 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
           changed = true;
         }
       }
-      if (changed) void writeChatBindings(bindings);
-
-      void writePlotSettingsObj(plot).then(ok => {
-        if (!ok) {
-          fallbackPlotSettings = clone(prevPlot);
+      if (changed) {
+        const bindingsOk = await writeChatBindings(bindings);
+        if (!bindingsOk) {
+          useToastStore().error('预设已删除，但当前聊天绑定清理失败。', { muteable: false });
           this.refreshFromSettings();
-          useToastStore().error('剧情推进预设删除失败，已撤销本次修改。', { muteable: false });
+          return false;
         }
-      });
-      const bridge = getUiBridge();
-      if (bridge) void bridge.runtime.services.plot.deletePreset(target);
+      }
+
+      // Mirror cleanup: remove the preset from the domain-owned list too, or
+      // listPresets() would resurrect it from the plotPresets section.
+      const plotService = getPlotDomainSync();
+      if (plotService && typeof plotService.deletePreset === 'function') {
+        try {
+          await plotService.deletePreset(target);
+        } catch {
+          // promptPresets (the authoritative raw list) is already updated;
+          // the domain mirror is best-effort here.
+        }
+      }
       this.refreshFromSettings();
       return true;
     },
@@ -525,7 +719,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         .filter(name => name && existing.has(name));
     },
 
-    importPresetFromJson(json: string): string | null {
+    async importPresetFromJson(json: string): Promise<string | null> {
       let parsed: unknown;
       try {
         parsed = JSON.parse(json);
@@ -547,18 +741,24 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         if (existingIndex >= 0) list[existingIndex] = presetPayload;
         else list.push(presetPayload);
         if (!firstImportedName) firstImportedName = name;
-        syncPresetToDomain(presetPayload);
       }
 
       if (!firstImportedName) return null;
       plot['promptPresets'] = list;
-      void writePlotSettingsObj(plot).then(ok => {
-        if (!ok) {
-          fallbackPlotSettings = clone(prevPlot);
-          this.refreshFromSettings();
-          useToastStore().error('剧情推进预设导入保存失败，已撤销本次修改。', { muteable: false });
-        }
-      });
+      const ok = await writePlotSettingsObj(plot);
+      if (!ok) {
+        fallbackPlotSettings = clone(prevPlot);
+        this.refreshFromSettings();
+        useToastStore().error('剧情推进预设导入保存失败，已撤销本次修改。', { muteable: false });
+        return null;
+      }
+      this.refreshFromSettings();
+      // Mirror imported presets into the domain with their RAW payloads
+      // (all fields verbatim); failures here do not undo the authoritative
+      // promptPresets write above.
+      for (const presetPayload of presetPayloads) {
+        await syncPresetToDomain(presetPayload);
+      }
       this.refreshFromSettings();
       return firstImportedName;
     },

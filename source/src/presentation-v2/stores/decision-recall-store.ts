@@ -20,6 +20,7 @@ import {
   DEFAULT_DECISION_RECALL_MAX_RETRIES,
   DEFAULT_SILICONFLOW_DECISION_MODEL,
   assertSafeHttpEndpoint,
+  getCurrentDecisionRecallWorldbookConfig,
   getUiBridge,
   getUiLogger,
   readSectionFromSettings,
@@ -30,6 +31,7 @@ import { decisionRecallLevelLabel } from '../../domain/recall/decision-api-clien
 import { canPlotTaskUseRecall } from '../../domain/recall/recall-plot-bridge';
 import { cleanFloorTextForRecall, readChronicleRowsFromCatalog } from '../../domain/recall/local-recall-engine';
 import { DEFAULT_RECALL_DIRECTIVE, type ExtendedChronicleRecallSettings } from '../../domain/recall/recall-settings';
+import type { ExtendedRecallRunResult, RunRecallOptions } from '../../domain/recall/recall-domain';
 import { normalizePlotTask } from '../../domain/plot/plot-presets';
 import { useToastStore } from './toast-store';
 
@@ -89,12 +91,16 @@ export interface DecisionRecallRunResultLike {
   candidateCount?: number;
   selected?: Array<{ row: { rowKey?: string; rowId?: string; indexCode: string; summary: string; chronicleText?: string; keyDialogue?: string; recallTags?: string } }>;
   fixed?: Array<{ rowKey?: string; rowId?: string }>;
-  scored?: Array<{ row: { rowKey?: string; rowId?: string; indexCode: string; summary: string }; score: number; reasons?: readonly string[] }>;
+  scored?: Array<{ row: { rowKey?: string; rowId?: string; indexCode: string; summary: string }; score: number; reasons?: readonly string[]; pinned?: boolean }>;
+  unscored?: Array<{ row: { rowKey?: string; rowId?: string; indexCode: string; summary: string } }>;
   batchCount?: number;
   judgeRuns?: number;
   failedRunCount?: number;
   failedBatchCount?: number;
   worldbookChars?: number;
+  missingKey?: boolean;
+  warning?: string;
+  errors?: readonly string[];
   error?: string;
 }
 
@@ -149,6 +155,7 @@ function createDefaultSettings(): DecisionRecallSettings {
 }
 
 let fallbackRecallSettings: DecisionRecallSettings = createDefaultSettings();
+let patchSeq = 0;
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
   if (val === '' || val === null || val === undefined) return fallback;
@@ -319,7 +326,11 @@ function decisionLevelLabel(score: number): string {
 
 export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResultLike): string {
   if (result.status !== 'ok') {
-    if (result.status === 'empty') return '没有匹配的纪要。';
+    if (result.status === 'empty' || result.status === 'skipped') {
+      return result.error
+        ? `没有可用的纪要，本次召回已跳过，消息会原样发送。\n${result.error}`
+        : '没有匹配的纪要，本次召回已跳过，消息会原样发送。';
+    }
     if (result.status === 'disabled') return '纪要召回未启用。';
     if (result.status === 'aborted') return '测试已取消。';
     return result.error || `测试失败（${result.status}）`;
@@ -328,15 +339,25 @@ export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResu
   const fixed = result.fixed ?? [];
   const scored = result.scored ?? [];
   const keyOf = (r: { rowKey?: string; rowId?: string }) => r.rowKey ?? r.rowId ?? '';
+  const noteLines: string[] = [];
+  if (result.warning) noteLines.push(result.warning);
+  else if (result.missingKey) noteLines.push('决策召回还没填所选服务商的 Key，本次只带上最新固定条数。');
+  if (result.error && result.error !== result.warning) noteLines.push(result.error);
+  for (const detail of result.errors ?? []) {
+    if (detail && detail !== result.warning && detail !== result.error) noteLines.push(detail);
+  }
 
   if (result.candidateSource === 'local') {
     const hits = new Map(scored.map(hit => [keyOf(hit.row), hit]));
+    const fixedKeys = new Set(fixed.map(row => keyOf(row)));
     const lines = [`本地检索 ${result.candidateCount ?? selected.length} 条，选中 ${Math.max(0, selected.length - fixed.length)} 条，另保留最近 ${fixed.length} 条。`];
+    lines.push(...noteLines);
     if (!selected.length) lines.push('没有相关纪要，本轮保留原始输入。');
     for (const item of selected) {
       const row = item.row;
       const hit = hits.get(keyOf(row));
-      const label = hit ? `${hit.score.toFixed(2)} 分 · ${hit.reasons?.join('、') ?? ''}` : '近期固定';
+      const isPinned = fixedKeys.has(keyOf(row)) || hit?.pinned === true || (hit?.reasons ?? []).includes('最新固定');
+      const label = isPinned ? '近期固定' : hit ? `${hit.score.toFixed(2)} 分 · ${hit.reasons?.join('、') ?? ''}` : '近期固定';
       lines.push(`${row.indexCode}［${label}］${row.summary || (row.chronicleText ?? '').slice(0, 100) || row.keyDialogue || row.recallTags || ''}`);
     }
     return lines.join('\n');
@@ -352,13 +373,19 @@ export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResu
       ? `打分时附带世界书 ${result.worldbookChars} 字。`
       : '打分时没有附带世界书条目（所选来源没有书，或没有条目命中）。');
   }
+  lines.push(...noteLines);
   const scoreByKey = new Map(scored.map(entry => [keyOf(entry.row), entry]));
   const fixedKeys = new Set(fixed.map(row => keyOf(row)));
+  const unscoredKeys = new Set((result.unscored ?? []).map(entry => keyOf(entry.row)));
   lines.push('', `带上 ${selected.length} 条（按表号顺序）：`);
   for (const item of selected) {
     const row = item.row;
     const entry = scoreByKey.get(keyOf(row));
-    const tag = fixedKeys.has(keyOf(row)) ? '固定' : entry ? `${entry.score.toFixed(2)} 分 · ${decisionLevelLabel(entry.score)}` : '未打分';
+    const tag = fixedKeys.has(keyOf(row))
+      ? '固定'
+      : unscoredKeys.has(keyOf(row)) || !entry
+        ? '未打分'
+        : `${entry.score.toFixed(2)} 分 · ${decisionLevelLabel(entry.score)}`;
     lines.push(`· ${row.indexCode}［${tag}］${row.summary}`);
   }
   const selectedKeys = new Set(selected.map(item => keyOf(item.row)));
@@ -422,12 +449,25 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       this.settings = readSettingsFromRuntime();
       this.plotTaskStatus = readPlotTaskStatus();
     },
-    patch(patch: Partial<Record<keyof DecisionRecallSettings, unknown>>): boolean {
+    async patch(patch: Partial<Record<keyof DecisionRecallSettings, unknown>>): Promise<boolean> {
+      const previous = this.settings;
+      const previousFallback = fallbackRecallSettings;
       const next = normalizeSettings({ ...this.settings, ...patch });
+      const seq = ++patchSeq;
       fallbackRecallSettings = { ...next };
       this.settings = { ...next };
+      let ok = true;
       if (getUiBridge()) {
-        void writeSectionToSettings<DecisionRecallSettings>(SECTION_RECALL, () => ({ ...next }), createDefaultSettings());
+        ok = await writeSectionToSettings<DecisionRecallSettings>(SECTION_RECALL, () => ({ ...next }), createDefaultSettings());
+      }
+      if (!ok) {
+        if (seq === patchSeq) {
+          fallbackRecallSettings = previousFallback;
+          this.settings = { ...previous };
+        }
+        useToastStore().warning('纪要召回设置保存失败，已恢复为上次保存的值。', { muteable: false });
+        this.plotTaskStatus = readPlotTaskStatus();
+        return false;
       }
       this.plotTaskStatus = readPlotTaskStatus();
       return true;
@@ -435,21 +475,49 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
     async loadModels(): Promise<void> {
       if (this.settings.engine === 'local' || this.settings.provider !== 'openrouter' || this.modelsLoading) return;
       this.modelsLoading = true;
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 15_000);
       try {
         const url = 'https://openrouter.ai/api/v1/models?output_modalities=decisions';
         assertSafeHttpEndpoint(url);
-        const response = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'error' });
+        const response = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'error', signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const json = (await response.json()) as { data?: Array<{ id?: string; name?: string }> };
+        const json = (await response.json()) as {
+          data?: Array<{
+            id?: string;
+            name?: string;
+            architecture?: { output_modalities?: string[] };
+            pricing?: { prompt?: string | number; completion?: string | number };
+          }>;
+        };
         this.openrouterModels = Array.isArray(json.data)
           ? json.data
             .filter(item => typeof item?.id === 'string' && item.id.trim().length > 0)
-            .map(item => ({ id: item.id!.trim(), name: item.name || item.id!.trim(), label: item.name || item.id!.trim() }))
+            .filter(item => {
+              const modalities = item.architecture?.output_modalities;
+              return !Array.isArray(modalities) || modalities.length === 0 || modalities.includes('decisions');
+            })
+            .map(item => {
+              const id = item.id!.trim();
+              const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+              const promptPrice = Number(item.pricing?.prompt);
+              const completionPrice = Number(item.pricing?.completion);
+              const free = item.pricing !== undefined
+                && Number.isFinite(promptPrice) && promptPrice === 0
+                && Number.isFinite(completionPrice) && completionPrice === 0;
+              return { id, name, label: name, free };
+            })
           : [];
       } catch (error) {
         getUiLogger().error('[ACU-V2] load decision recall models failed', error);
-        useToastStore().warning(`读取决策模型列表失败（${error instanceof Error ? error.message : '未知错误'}），可稍后重试；当前所选模型不受影响。`);
+        const detail = timedOut ? '请求超时（15 秒）' : (error instanceof Error ? error.message : '未知错误');
+        useToastStore().warning(`读取决策模型列表失败（${detail}），可稍后重试；当前所选模型不受影响。`);
       } finally {
+        globalThis.clearTimeout(timer);
         this.modelsLoading = false;
       }
     },
@@ -488,8 +556,9 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
           localFixedCount: this.settings.localFixedCount,
           maxRecallCount: this.settings.maxRecallCount,
           contextAiFloors: this.settings.contextAiFloors,
-          provider: this.settings.provider === 'openrouter' ? 'default_preset' : this.settings.provider,
+          provider: this.settings.provider,
           providerRaw: this.settings.provider,
+          decisionRecallWorldbookConfig: getCurrentDecisionRecallWorldbookConfig(),
           endpoint: this.endpoint.url,
           apiKey: this.endpoint.apiKey,
           model: this.endpoint.model,
@@ -528,18 +597,36 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
           cleanedAiFloors.reverse();
           recentMessages.push(...cleanedAiFloors);
         }
-        const result = await bridge.runtime.services.recall.runRecall({
+        const recallService = bridge.runtime.services.recall as unknown as {
+          runRecall(options: RunRecallOptions): Promise<ExtendedRecallRunResult>;
+        };
+        const result = await recallService.runRecall({
           userInput,
           recentMessages,
           settingsOverride,
           signal: controller.signal,
           dryRun: true,
+          onProgress: progressEvent => {
+            if (this.testController !== controller) return;
+            if (progressEvent.phase === 'batch_done') {
+              this.testOutput = `正在打分…已完成 ${progressEvent.completedBatches ?? '?'} / ${progressEvent.totalBatches ?? '?'} 组`;
+            } else if (progressEvent.phase === 'batch_failed') {
+              this.testOutput = '正在打分…有一组失败，已跳过，继续其他组';
+            } else if (progressEvent.phase === 'worldbook_loaded') {
+              this.testOutput = '已附带世界书，正在打分…';
+            }
+          },
         });
         if (this.testController === controller) {
+          const mapHitRow = (hit: ExtendedRecallRunResult['selected'][number]) => ({
+            rowId: hit.row.rowId,
+            indexCode: hit.row.indexCode,
+            summary: hit.row.summary,
+          });
           this.testOutput = formatDecisionRecallTestOutput_ACU({
             status: result.status,
-            candidateSource: result.engine === 'local' ? 'local' : 'all',
-            candidateCount: candidateRows.length,
+            candidateSource: result.candidateSource ?? (result.engine === 'local' ? 'local' : 'all'),
+            candidateCount: result.candidateCount ?? candidateRows.length,
             selected: result.selected.map(hit => ({
               row: {
                 rowId: hit.row.rowId,
@@ -550,20 +637,34 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
                 recallTags: hit.row.recallTags,
               },
             })),
-            fixed: result.selected.filter(hit => hit.pinned).map(hit => ({ rowId: hit.row.rowId })),
-            scored: result.selected.map(hit => ({
-              row: { rowId: hit.row.rowId, indexCode: hit.row.indexCode, summary: hit.row.summary },
+            fixed: (result.fixed ?? result.selected.filter(hit => hit.pinned)).map(hit => ({ rowId: hit.row.rowId })),
+            scored: (result.scored ?? result.selected).map(hit => ({
+              row: mapHitRow(hit),
               score: hit.score,
               reasons: hit.reasons,
+              pinned: hit.pinned,
             })),
+            unscored: (result.unscored ?? []).map(hit => ({ row: mapHitRow(hit) })),
+            batchCount: result.batchCount,
+            judgeRuns: this.settings.judgeRuns,
+            failedRunCount: result.failedRunCount,
+            failedBatchCount: result.failedBatchCount,
+            worldbookChars: result.worldbookChars,
+            missingKey: result.missingKey,
+            warning: result.warning,
+            errors: result.errors,
             error: result.error,
           });
         }
       } catch (error) {
         if (this.testController === controller) {
-          const message = sanitizeErrorText(error, apiKey);
-          getUiLogger().error('[ACU-V2] decision recall test failed', message);
-          this.testOutput = `测试失败：${message}`;
+          if (controller.signal.aborted) {
+            this.testOutput = '测试已停止。';
+          } else {
+            const message = sanitizeErrorText(error, apiKey);
+            getUiLogger().error('[ACU-V2] decision recall test failed', message);
+            this.testOutput = `测试失败：${message}`;
+          }
         }
       } finally {
         if (this.testController === controller) this.testController = null;

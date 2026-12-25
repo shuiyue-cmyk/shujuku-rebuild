@@ -365,6 +365,17 @@ async function refreshAll(): Promise<void> {
   await refreshEntries();
 }
 
+/** Chat switches must not re-read every favorite book in full; statuses refresh on open/manual actions. */
+async function refreshOnChatChanged(): Promise<void> {
+  apiStore.refreshFromSettings();
+  await Promise.all([
+    agentControl.refresh(),
+    worldbook.refresh(),
+    favorites.refresh({ refreshStatuses: false }),
+  ]);
+  await refreshEntries();
+}
+
 function favoriteStatus(name: string): FavoriteWorldbookSkillStatus_ACU | undefined {
   return favorites.statuses.value[name];
 }
@@ -446,7 +457,7 @@ async function onDeleteSkill(bookName: string, uid: number): Promise<void> {
 }
 
 onMounted(() => void refreshAll());
-watchChatChanged_ACU(() => void refreshAll());
+watchChatChanged_ACU(() => void refreshOnChatChanged());
 </script>
 
 <style scoped>

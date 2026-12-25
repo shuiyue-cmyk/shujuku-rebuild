@@ -261,6 +261,7 @@ import {
   DEFAULT_AIHUBMIX_DECISION_MODEL as DEFAULT_AIHUBMIX_DECISION_MODEL_ACU,
   DEFAULT_DECISION_RECALL_COUNT as DEFAULT_DECISION_RECALL_COUNT_ACU,
   DEFAULT_DECISION_RECALL_JUDGE_RUNS as DEFAULT_DECISION_RECALL_JUDGE_RUNS_ACU,
+  DEFAULT_DECISION_RECALL_MAX_RETRIES as DEFAULT_DECISION_RECALL_MAX_RETRIES_ACU,
   DEFAULT_DECISION_RECALL_DIRECTIVE as DEFAULT_DECISION_RECALL_DIRECTIVE_ACU,
   DEFAULT_DECISION_MODEL as DEFAULT_DECISION_MODEL_ACU,
   DEFAULT_SILICONFLOW_DECISION_MODEL as DEFAULT_SILICONFLOW_DECISION_MODEL_ACU,
@@ -310,6 +311,9 @@ const advancedOpen = ref(false);
 const advancedCustomized = computed(() => {
   const value = store.settings;
   return value.recallCount !== DEFAULT_DECISION_RECALL_COUNT_ACU
+    || value.localFixedCount !== DECISION_RECALL_FIXED_RECENT_COUNT_ACU
+    || value.maxRetries !== DEFAULT_DECISION_RECALL_MAX_RETRIES_ACU
+    || value.scoringContent !== 'full'
     || value.contextAiFloors !== DECISION_RECALL_CONTEXT_AI_FLOORS_ACU
     || value.batchSize !== DECISION_RECALL_BATCH_SIZE_ACU
     || value.judgeRuns !== DEFAULT_DECISION_RECALL_JUDGE_RUNS_ACU
@@ -345,7 +349,7 @@ const PROVIDER_VIEW_ACU: Record<DecisionRecallProvider_ACU, { providerHint: stri
     modelHint: '',
   },
   siliconflow: {
-    providerHint: '大陆服务商；SemIf 响应快。截至 2026 年 10 月 12 日决策模型仍免费，但官方写的限时免费期已过、何时收费没有通知，请留意账户扣费。',
+    providerHint: '大陆服务商；SemIf 响应快。决策模型目前免费，但官方何时收费没有通知，请留意账户扣费。',
     keyHint: '在 cloud.siliconflow.cn 的 API 密钥页面创建。',
     keyPlaceholder: 'sk-...',
     modelHint: 'Kev-4B 较慢，一组 20 条可能超时。',
@@ -420,14 +424,14 @@ function setNumber(key: 'localFixedCount' | 'recallCount' | 'maxRetries' | 'cont
   inputKey.value += 1;
 }
 
-function setEngine(engine: string): void {
-  if (engine === store.settings.engine || !store.patch({ engine })) return;
+async function setEngine(engine: string): Promise<void> {
+  if (engine === store.settings.engine || !(await store.patch({ engine }))) return;
   store.cancelTest('');
   if (!local.value && store.settings.provider === 'openrouter' && !store.openrouterModels.length) void store.loadModels();
 }
 
-function setMode(value: string): void {
-  if (!store.patch({ mode: value })) return;
+async function setMode(value: string): Promise<void> {
+  if (!(await store.patch({ mode: value }))) return;
   routerStore.syncFeatureGatesFromSettings();
   toastStore.info(value === 'standalone' ? '已切换到单独召回，剧情推进暂停。' : '剧情推进已恢复，请查看下方任务匹配结果。');
 }
@@ -435,8 +439,8 @@ function setMode(value: string): void {
 const directiveDraft = ref(store.settings.directive);
 const directiveDirty = computed(() => directiveDraft.value !== store.settings.directive);
 watch(() => store.settings.directive, value => { directiveDraft.value = value; });
-function saveDirective(): void {
-  if (store.patch({ directive: directiveDraft.value })) toastStore.success('注入指令已保存。');
+async function saveDirective(): Promise<void> {
+  if (await store.patch({ directive: directiveDraft.value })) toastStore.success('注入指令已保存。');
 }
 function resetDirective(): void {
   directiveDraft.value = DEFAULT_DECISION_RECALL_DIRECTIVE_ACU;

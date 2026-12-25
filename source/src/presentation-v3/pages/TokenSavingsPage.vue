@@ -16,13 +16,13 @@
     <UbSection id="token-savings-settings" title="压缩设置" icon="fa-solid fa-sliders">
       <UbRow label="压缩 API 预设" hint="生成候选压缩文本时使用。">
         <UbSelect
-          :options="presetOptions" :model-value="preferences.compressionPreset" aria-label="压缩 API 预设"
+          :options="presetOptions" :model-value="compressionPresetName" aria-label="压缩 API 预设"
           @update:model-value="savePreferences({ compressionPreset: $event })"
         />
       </UbRow>
       <UbRow label="核验 API 预设" hint="对照原文核验候选文本时使用。">
         <UbSelect
-          :options="presetOptions" :model-value="preferences.auditPreset" aria-label="核验 API 预设"
+          :options="presetOptions" :model-value="auditPresetName" aria-label="核验 API 预设"
           @update:model-value="savePreferences({ auditPreset: $event })"
         />
       </UbRow>
@@ -150,12 +150,16 @@ import {
   type TokenSavingsPreview as TokenSavingsPreview_ACU,
   type TokenSavingsSettings as TokenSavingsSettings_ACU,
 } from '../../ui-bridge';
+import { getUiBridge } from '../../ui-bridge';
 import { captureChatActionScope_ACU, isChatActionScopeCurrent_ACU } from '../../presentation-v2/composables/chat-action-scope';
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import { updateTokenSavingsSettings_UB } from '../composables/token-savings-settings';
+import {
+  canonicalTokenSavingsPresetName,
+  updateTokenSavingsSettingsAsync_UB,
+} from '../composables/token-savings-settings';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
 import UbCheck from '../ui/UbCheck.vue';
@@ -175,9 +179,20 @@ const preferences = shallowRef(readTokenSavingsSettings_ACU());
 const concurrencyInput = ref<number | string>(preferences.value.concurrency);
 const changingAuto = ref(false);
 const settingsError = ref('');
+const domainPresetRefs = computed(() => {
+  try {
+    return getUiBridge()?.runtime.services.settings.listApiPresets() ?? [];
+  } catch {
+    return [];
+  }
+});
+const compressionPresetName = computed(() =>
+  canonicalTokenSavingsPresetName(preferences.value.compressionPreset, domainPresetRefs.value));
+const auditPresetName = computed(() =>
+  canonicalTokenSavingsPresetName(preferences.value.auditPreset, domainPresetRefs.value));
 const presetOptions = computed(() => {
   const available = apiPresetSelectOptions.value;
-  const selectedNames = new Set([preferences.value.compressionPreset, preferences.value.auditPreset]);
+  const selectedNames = new Set([compressionPresetName.value, auditPresetName.value]);
   const missing = [...selectedNames].filter(name => name && !available.some(option => option.value === name));
   return [...available, ...missing.map(name => ({ value: name, label: name + '（已失效）' }))];
 });
@@ -309,17 +324,18 @@ onBeforeUnmount(() => {
   controller.value?.abort();
 });
 
-function savePreferences(patch: Partial<TokenSavingsSettings_ACU>): void {
-  const result = updateTokenSavingsSettings_UB(patch);
-  settingsError.value = result.ok ? '' : (result.message || '压缩设置保存失败。');
-  preferences.value = readTokenSavingsSettings_ACU();
-  concurrencyInput.value = preferences.value.concurrency;
+function savePreferences(patch: Partial<TokenSavingsSettings_ACU>): Promise<void> {
+  return updateTokenSavingsSettingsAsync_UB(patch).then(result => {
+    settingsError.value = result.ok ? '' : (result.message || '压缩设置保存失败。');
+    preferences.value = readTokenSavingsSettings_ACU();
+    concurrencyInput.value = preferences.value.concurrency;
+  });
 }
 
 async function toggleAuto(autoChronicle: boolean): Promise<void> {
   if (changingAuto.value) return;
   if (!autoChronicle) {
-    savePreferences({ autoChronicle });
+    await savePreferences({ autoChronicle });
     return;
   }
   const version = loadVersion;
@@ -328,14 +344,14 @@ async function toggleAuto(autoChronicle: boolean): Promise<void> {
     const confirmed = await dialog.confirm({
       title: '启用纪要自动压缩',
       message: '各聊天后续填表保存的新增或改写纪要会交给「'
-        + (preferences.value.compressionPreset || followActiveApiLabel.value) + '」压缩，并交给「'
-        + (preferences.value.auditPreset || followActiveApiLabel.value) + '」核验。通过后会自动替换纪要原文。',
+        + (compressionPresetName.value || followActiveApiLabel.value) + '」压缩，并交给「'
+        + (auditPresetName.value || followActiveApiLabel.value) + '」核验。通过后会自动替换纪要原文。',
       dangerMessage: '自动替换后无法撤销。关闭开关可以停止后续压缩和替换。',
       confirmLabel: '启用自动压缩',
       confirmVariant: 'danger',
     });
     if (confirmed && version === loadVersion && readTokenSavingsSettings_ACU().enabled) {
-      savePreferences({ autoChronicle });
+      await savePreferences({ autoChronicle });
     }
   } finally {
     changingAuto.value = false;
@@ -349,7 +365,7 @@ function saveConcurrency(value: string | number): void {
     concurrencyInput.value = preferences.value.concurrency;
     return;
   }
-  savePreferences({ concurrency });
+  void savePreferences({ concurrency });
 }
 
 function savingsPercent(before: number, after: number): string {
@@ -399,8 +415,18 @@ async function compress(): Promise<void> {
       (completed, total) => { progress.value = '已完成 ' + completed + ' / ' + total + ' 条'; },
     );
     if (version !== loadVersion || signal.aborted) return;
-    previews.value = results;
-    included.value = new Set(results.filter(row => row.candidate).map(row => row.item.id));
+    // The facade delegates to the guarded domain pipeline (strict `{text}`
+    // unwrapping + verification). As a last line of defense, never surface a
+    // raw JSON shell as an applicable candidate.
+    const guarded = results.map(row => {
+      const text = row.candidate?.text.trim() ?? '';
+      if (row.candidate && /^\{\s*"text"\s*:/.test(text)) {
+        return { item: row.item, skipped: '模型返回了未解析的压缩外壳，已保留原文。' };
+      }
+      return row;
+    });
+    previews.value = guarded;
+    included.value = new Set(guarded.filter(row => row.candidate).map(row => row.item.id));
   } catch (cause) {
     if (version === loadVersion && !signal?.aborted) {
       error.value = cause instanceof Error ? cause.message : '生成压缩预览失败。';
