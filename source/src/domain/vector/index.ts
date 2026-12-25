@@ -5,5 +5,6 @@
 export * from './vector-config';
 export * from './embedding-rerank-client';
 export * from './hybrid-retrieval';
+export * from './keyword-generation';
 export * from './vector-index-store';
 export * from './vector-domain';

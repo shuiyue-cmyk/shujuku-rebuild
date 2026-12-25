@@ -6,12 +6,20 @@ import {
   AGENT_TAKEOVER_META_END,
   AGENT_TAKEOVER_META_START,
   buildWorldbookEntryDisplayLabel,
+  computeCommentHash,
   createAgentTakeoverMetaPattern,
   createSkillMetaPattern,
   DB_GENERATED_ENTRY_PREFIXES,
+  doesTakeoverCommentHashMatch,
   embedSkillMeta,
   embedTakeoverMeta,
+  getEntryIsolationKey,
   isDatabaseGeneratedEntry,
+  isEntryExplicitlySelected,
+  isOutlineTableEntry,
+  isProtectedAgentEntry,
+  isSummaryIndexEntry,
+  isWorldbookEntryBlockedByDefault,
   parseSkillMeta,
   parseTakeoverMeta,
   stripSkillMeta,
@@ -172,8 +180,22 @@ describe('worldbook/comment-meta', () => {
   it('detects DB-generated entries across TavernDB-ACU, udb-table, and isolation keys while excluding 外部导入- and Agent meta', () => {
     expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-角色表', keys: [] })).toBe(true);
     expect(isDatabaseGeneratedEntry({ comment: '外部导入-事件', keys: [] })).toBe(false);
-    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-AgentWorldbookConfig', keys: [] })).toBe(false);
-    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-TavernDB-ACU-AgentMeta', keys: [] })).toBe(false);
+    // Legacy d681465c: Agent internal entries ARE DB-owned, except AgentGreenlight*.
+    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-AgentWorldbookConfig', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-AgentWorldbookSnapshot', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-AgentFinalGenerationGreenlights', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-AgentGreenlight-plot', keys: [] })).toBe(false);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-TavernDB-ACU-AgentMeta', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-TavernDB-ACU-AgentMeta', keys: [] }, 'slotA')).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-TavernDB-ACU-AgentMeta', keys: [] }, 'slotB')).toBe(false);
+    // Bare legacy summary/person rows have no raw flag (bare TT) — comment text is identity.
+    expect(isDatabaseGeneratedEntry({ comment: '总结条目1', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: '小总结条目2', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: '重要人物条目3', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-总结条目1', keys: [] }, 'slotA')).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-总结条目1', keys: [] }, 'slotB')).toBe(false);
+    expect(isDatabaseGeneratedEntry({ comment: 'ACU-[slotA]-总结条目1', keys: [] }, '')).toBe(false);
+    expect(isDatabaseGeneratedEntry({ comment: '外部导入-总结条目-1', keys: [] })).toBe(false);
     expect(isDatabaseGeneratedEntry({ comment: 'udb-table-items', keys: [] })).toBe(true);
     expect(isDatabaseGeneratedEntry({ comment: 'Items', keys: ['udb-table-items'] })).toBe(true);
     expect(isDatabaseGeneratedEntry({ comment: 'Custom', keys: [], raw: { udbManaged: true } })).toBe(true);
@@ -212,6 +234,8 @@ describe('worldbook/comment-meta', () => {
         originalConstant: false,
         originalKeys: ['magic'],
         takenOverAt: 12345,
+        originalType: 'keyword',
+        commentHash: 'hash',
       },
       unsupportedVersion: false,
     });
@@ -232,5 +256,73 @@ describe('worldbook/comment-meta', () => {
       updatedAt: 99999,
       updatedBy: 'ai',
     });
+  });
+
+  it('classifies protected Agent entries, outline/index matchers, and isolation keys', () => {
+    expect(isProtectedAgentEntry({ comment: 'TavernDB-ACU-AgentWorldbookConfig' })).toBe(true);
+    expect(isProtectedAgentEntry({ comment: 'TavernDB-ACU-AgentGreenlight-x' })).toBe(true);
+    expect(isProtectedAgentEntry('ACU-[s1]-TavernDB-ACU-AgentWorldbookSnapshot')).toBe(true);
+    expect(isProtectedAgentEntry({ comment: '普通条目' })).toBe(false);
+
+    expect(isOutlineTableEntry({ comment: 'TavernDB-ACU-OutlineTable' })).toBe(true);
+    expect(isOutlineTableEntry({ comment: 'ACU-[s1]-TavernDB-ACU-OutlineTable' })).toBe(true);
+    expect(isOutlineTableEntry({ comment: 'TavernDB-ACU-s1-OutlineTable' })).toBe(true);
+    expect(isOutlineTableEntry({ comment: '我的大纲' })).toBe(false);
+    expect(isSummaryIndexEntry({ comment: 'TavernDB-ACU-CustomExport-纪要索引' })).toBe(true);
+    expect(isSummaryIndexEntry({ comment: 'ACU-[s1]-TavernDB-ACU-CustomExport-纪要索引' })).toBe(true);
+    expect(isSummaryIndexEntry({ comment: 'TavernDB-ACU-s1-CustomExport-纪要索引' })).toBe(true);
+    expect(isSummaryIndexEntry({ comment: '纪要索引' })).toBe(false);
+
+    expect(getEntryIsolationKey({ comment: 'ACU-[s1]-TavernDB-ACU-X' })).toBe('s1');
+    expect(getEntryIsolationKey({ comment: 'X', raw: { udbIsolationKey: 's2' } })).toBe('s2');
+    expect(getEntryIsolationKey({ comment: 'X' })).toBeNull();
+  });
+
+  it('applies legacy blocked-word rules with English whole-word matching', () => {
+    expect(isWorldbookEntryBlockedByDefault({ comment: '系统规则' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: '思维链设定' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: '角色状态栏' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'cot_prompt' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'COT思维链' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: '[Rules] 输出要求' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'Status bar' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'MVU变量' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'InitVar' })).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'Scott 的档案' })).toBe(false);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'Escort mission' })).toBe(false);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'cottage' })).toBe(false);
+    expect(isWorldbookEntryBlockedByDefault({ comment: 'Ruler of the north' })).toBe(false);
+    expect(isWorldbookEntryBlockedByDefault({ comment: '普通世界观设定' })).toBe(false);
+
+    expect(isEntryExplicitlySelected({ Book: [] }, 'Book', 1)).toBe(false);
+    expect(isEntryExplicitlySelected({ Book: [1] }, 'Book', 1)).toBe(true);
+    expect(isEntryExplicitlySelected({ Book: ['1'] }, ' Book ', '1')).toBe(true);
+    expect(isEntryExplicitlySelected(undefined, 'Book', 1)).toBe(false);
+  });
+
+  it('round-trips takeover fingerprints and matches comment hashes across meta blocks', () => {
+    const base = '龙族设定';
+    const hash = computeCommentHash(base);
+    expect(hash).not.toBe('');
+    expect(computeCommentHash('')).toBe('');
+    expect(computeCommentHash(' 龙族设定\r\n')).toBe(hash);
+
+    const embedded = embedTakeoverMeta(base, {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: false,
+      originalKeys: ['dragon'],
+      takenOverAt: 42,
+      originalType: 'vectorized',
+      commentHash: hash,
+    });
+    expect(parseTakeoverMeta(embedded).meta).toMatchObject({
+      originalType: 'vectorized',
+      commentHash: hash,
+    });
+    expect(doesTakeoverCommentHashMatch(hash, embedded)).toBe(true);
+    expect(doesTakeoverCommentHashMatch(hash, `${embedded}\n用户改过的备注`)).toBe(false);
+    expect(doesTakeoverCommentHashMatch(undefined, 'anything')).toBe(true);
   });
 });

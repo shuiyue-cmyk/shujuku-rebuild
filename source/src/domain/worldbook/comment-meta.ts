@@ -16,9 +16,36 @@ export const ACU_SKILL_META_START = 'ACU_SKILL_META_START';
 export const ACU_SKILL_META_END = 'ACU_SKILL_META_END';
 
 export const DB_GENERATED_ENTRY_PREFIXES = ['TavernDB-ACU-'] as const;
+/**
+ * Bare legacy DB-generated comment prefixes from `d681465c`
+ * (`isDatabaseGeneratedLorebookEntry_ACU`): summary/person rows were created
+ * with these comments and (on bare TT) carry no `raw` managed flag, so they
+ * must be recognised purely by comment text.
+ */
+export const LEGACY_DB_GENERATED_COMMENT_PREFIXES = ['重要人物条目', '小总结条目', '总结条目'] as const;
 export const UDB_GENERATED_KEY_PREFIX = 'udb-table-';
 export const EXTERNAL_IMPORT_ENTRY_PREFIX = '外部导入-';
 export const AGENT_META_ENTRY_PREFIX = 'TavernDB-ACU-Agent';
+/** Legacy greenlight entries are the one Agent exception: NOT DB-generated. */
+export const AGENT_GREENLIGHT_ENTRY_PREFIX = 'TavernDB-ACU-AgentGreenlight';
+export const OUTLINE_TABLE_ENTRY_COMMENT = 'TavernDB-ACU-OutlineTable';
+export const SUMMARY_INDEX_ENTRY_COMMENT = 'TavernDB-ACU-CustomExport-纪要索引';
+
+/** Chinese blocked keywords (substring) and English blocked whole-words. */
+export const BLOCKED_ENTRY_CHINESE_KEYWORDS = ['规则', '思维链', '变量', '状态', '检定', '判断', '叙事', '文风', '格式'] as const;
+export const BLOCKED_ENTRY_ENGLISH_TOKENS = ['cot', 'mvu', 'status', 'rule', 'rules', 'initvar'] as const;
+
+/**
+ * Takeover meta with optional v2 fingerprint fields. `originalType` preserves
+ * the entry type at takeover (`constant`/`keyword`/`selective`/`vectorized`),
+ * `commentHash` is the FNV fingerprint of the comparable comment text so a
+ * later user edit of the comment is not silently overwritten on restore.
+ * The fields are additive: v1 payloads without them parse unchanged.
+ */
+export interface ExtendedAgentTakeoverMeta extends AgentTakeoverMeta {
+  readonly originalType?: string;
+  readonly commentHash?: string;
+}
 
 const CANONICAL_ISOLATION_PREFIX_PATTERN = /^ACU-\[([^\]]+)\]-(.*)$/;
 
@@ -43,6 +70,24 @@ function normalizeCommentText(comment: unknown): string {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readOptionalFingerprintFields(value: Record<string, unknown>): {
+  readonly originalType?: string;
+  readonly commentHash?: string;
+} {
+  const originalType =
+    typeof value['originalType'] === 'string' && value['originalType'].trim().length > 0
+      ? value['originalType'].trim().toLowerCase()
+      : undefined;
+  const commentHash =
+    typeof value['commentHash'] === 'string' && value['commentHash'].trim().length > 0
+      ? value['commentHash'].trim()
+      : undefined;
+  return {
+    ...(originalType !== undefined ? { originalType } : {}),
+    ...(commentHash !== undefined ? { commentHash } : {}),
+  };
 }
 
 function isValidTakeoverMeta(value: unknown): value is AgentTakeoverMeta {
@@ -73,6 +118,8 @@ function normalizeLegacyTakeoverMeta(value: unknown): AgentTakeoverMeta | null {
     originalConstant: previousType === 'constant',
     originalKeys: value.previousKeys.slice(),
     takenOverAt: createdAt,
+    ...readOptionalFingerprintFields(value),
+    ...(previousType ? { originalType: previousType } : {}),
   };
 }
 
@@ -117,7 +164,7 @@ function normalizeLegacySkillMeta(value: unknown): AgentSkillMeta | null {
 }
 
 export interface ParsedTakeoverMeta {
-  readonly meta: AgentTakeoverMeta | null;
+  readonly meta: ExtendedAgentTakeoverMeta | null;
   readonly unsupportedVersion: boolean;
 }
 
@@ -148,6 +195,7 @@ export function parseTakeoverMeta(comment: unknown): ParsedTakeoverMeta {
             originalConstant: parsed.originalConstant,
             originalKeys: parsed.originalKeys.slice(),
             takenOverAt: parsed.takenOverAt,
+            ...readOptionalFingerprintFields(parsed as unknown as Record<string, unknown>),
           },
           unsupportedVersion: false,
         };
@@ -200,9 +248,9 @@ export function stripTakeoverMetaLoose(comment: unknown): string {
  * Embeds a v1 `AgentTakeoverMeta` block into a worldbook entry comment.
  * Replaces any existing valid v1 takeover block while preserving unknown-version blocks.
  */
-export function embedTakeoverMeta(comment: unknown, meta: AgentTakeoverMeta): string {
+export function embedTakeoverMeta(comment: unknown, meta: ExtendedAgentTakeoverMeta): string {
   const base = stripTakeoverMetaStrict(comment);
-  const payload: AgentTakeoverMeta = {
+  const payload: Record<string, unknown> = {
     version: 1,
     kind: 'agent_worldbook_takeover',
     originalEnabled: Boolean(meta.originalEnabled),
@@ -210,6 +258,12 @@ export function embedTakeoverMeta(comment: unknown, meta: AgentTakeoverMeta): st
     originalKeys: meta.originalKeys.map(k => String(k)),
     takenOverAt: Number.isFinite(meta.takenOverAt) ? meta.takenOverAt : 0,
   };
+  if (typeof meta.originalType === 'string' && meta.originalType.trim().length > 0) {
+    payload['originalType'] = meta.originalType.trim().toLowerCase();
+  }
+  if (typeof meta.commentHash === 'string' && meta.commentHash.trim().length > 0) {
+    payload['commentHash'] = meta.commentHash.trim();
+  }
   const block = `<!-- ${AGENT_TAKEOVER_META_START}\n${JSON.stringify(payload)}\n${AGENT_TAKEOVER_META_END} -->`;
   return base ? `${base}\n${block}` : block;
 }
@@ -314,13 +368,172 @@ export function stripIsolationPrefix(comment: string): {
 }
 
 /**
- * Determines whether a worldbook entry was generated/managed by UnbirthDB
- * (recognizes `TavernDB-ACU-` and vnext `udb-table-` markers, while explicitly
- * excluding `外部导入-` user imports and `TavernDB-ACU-Agent*` meta entries).
+ * Legacy FNV-1a variant fingerprint (`hashUserInput_ACU` in `d681465c`):
+ * trim + CRLF normalisation, base-36 output. Empty input hashes to `''`.
+ */
+export function computeCommentHash(comment: unknown): string {
+  const text = normalizeCommentText(comment);
+  if (!text) return '';
+  const normalized = text.trim().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!normalized) return '';
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+  }
+  return hash.toString(36);
+}
+
+/**
+ * Compares a stored takeover `commentHash` against the current comment.
+ * Both the takeover-stripped text and the takeover+skill-stripped text are
+ * accepted (legacy snapshots hashed the skill-inclusive form). A missing
+ * hash always matches — callers decide the missing-hash policy.
+ */
+export function doesTakeoverCommentHashMatch(expectedHash: string | undefined, currentComment: unknown): boolean {
+  if (!expectedHash) return true;
+  const stripped = stripTakeoverMetaStrict(currentComment);
+  return (
+    computeCommentHash(stripped) === expectedHash ||
+    computeCommentHash(stripSkillMeta(stripped)) === expectedHash
+  );
+}
+
+/**
+ * Whether an entry is a protected Agent-internal entry (`TavernDB-ACU-Agent*`
+ * after isolation stripping): config/snapshot/greenlight bookkeeping entries
+ * that must never be shown as user entries, skillified, taken over, copied
+ * into favorite-book copies, or read as normal context. Table sync must also
+ * preserve them (see `WorldbookInjectionEngine.syncCatalogToWorldbook`).
+ * Note the legacy asymmetry kept in `isDatabaseGeneratedEntry`: greenlight
+ * entries are protected here but are NOT classified DB-generated there.
+ */
+export function isProtectedAgentEntry(
+  entry: Pick<WorldbookEntryRecord, 'comment'> | string,
+): boolean {
+  const comment = (typeof entry === 'string' ? entry : normalizeCommentText(entry.comment)).trim();
+  if (!comment) return false;
+  const { baseComment } = stripIsolationPrefix(comment);
+  return (
+    comment.startsWith(AGENT_META_ENTRY_PREFIX) ||
+    baseComment.startsWith(AGENT_META_ENTRY_PREFIX)
+  );
+}
+
+export const isAgentInternalEntry = isProtectedAgentEntry;
+
+/** Explicit isolation key carried by an entry (canonical prefix, else raw), or `null`. */
+export function getEntryIsolationKey(
+  entry: Pick<WorldbookEntryRecord, 'comment' | 'raw'>,
+): string | null {
+  const comment = normalizeCommentText(entry.comment).trim();
+  const { isolationKey } = stripIsolationPrefix(comment);
+  if (isolationKey !== null) return isolationKey;
+  const raw = isPlainRecord(entry.raw) ? entry.raw : null;
+  if (raw && typeof raw['udbIsolationKey'] === 'string' && raw['udbIsolationKey'].trim().length > 0) {
+    return raw['udbIsolationKey'].trim();
+  }
+  return null;
+}
+
+function baseCommentOf(entry: Pick<WorldbookEntryRecord, 'comment'> | string): { comment: string; baseComment: string } {
+  const comment = (typeof entry === 'string' ? entry : normalizeCommentText(entry.comment)).trim();
+  const { baseComment } = stripIsolationPrefix(comment);
+  return { comment, baseComment: baseComment.trim() };
+}
+
+/** Outline-table entry under canonical, bare, or legacy `TavernDB-ACU-<iso>-` naming. */
+export function isOutlineTableEntry(entry: Pick<WorldbookEntryRecord, 'comment'> | string): boolean {
+  const { comment, baseComment } = baseCommentOf(entry);
+  const matches = (text: string): boolean =>
+    text === OUTLINE_TABLE_ENTRY_COMMENT || /^TavernDB-ACU-[^-]+-OutlineTable$/.test(text);
+  return matches(comment) || matches(baseComment);
+}
+
+/** Summary-index (`纪要索引`) entry under canonical, bare, or legacy naming. */
+export function isSummaryIndexEntry(entry: Pick<WorldbookEntryRecord, 'comment'> | string): boolean {
+  const { comment, baseComment } = baseCommentOf(entry);
+  const matches = (text: string): boolean =>
+    text === SUMMARY_INDEX_ENTRY_COMMENT || /^TavernDB-ACU-[^-]+-CustomExport-纪要索引$/.test(text);
+  return matches(comment) || matches(baseComment);
+}
+
+function containsBlockedEnglishToken(lowerName: string): boolean {
+  for (const token of BLOCKED_ENTRY_ENGLISH_TOKENS) {
+    let from = 0;
+    for (;;) {
+      const idx = lowerName.indexOf(token, from);
+      if (idx < 0) break;
+      const before = idx > 0 ? lowerName[idx - 1]! : '';
+      const afterIdx = idx + token.length;
+      const after = afterIdx < lowerName.length ? lowerName[afterIdx]! : '';
+      const beforeIsLetter = before >= 'a' && before <= 'z';
+      const afterIsLetter = after >= 'a' && after <= 'z';
+      if (!beforeIsLetter && !afterIsLetter) return true;
+      from = idx + 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Legacy `isEntryBlocked_ACU`: entry-name block words mean "do not send by
+ * default". Chinese keywords match by substring; English keywords match as
+ * whole words only (so `Scott`/`Escort`/`cottage`/`Ruler` stay unblocked).
+ * An explicit user selection of the entry overrides the block (see
+ * `isEntryExplicitlySelected`); "untouched panel" defaults do not.
+ */
+export function isWorldbookEntryBlockedByDefault(
+  entry: Pick<WorldbookEntryRecord, 'comment'> | string,
+): boolean {
+  const { baseComment } = baseCommentOf(entry);
+  const cleaned = stripSkillMeta(stripTakeoverMetaStrict(baseComment));
+  if (!cleaned) return false;
+  if (BLOCKED_ENTRY_CHINESE_KEYWORDS.some(keyword => cleaned.includes(keyword))) return true;
+  return containsBlockedEnglishToken(cleaned.toLowerCase());
+}
+
+export const isEntryBlockedByDefault = isWorldbookEntryBlockedByDefault;
+
+/**
+ * Whether the user explicitly selected this entry in `enabledEntriesByBook`.
+ * A non-empty list containing the uid counts; a missing/empty list (the
+ * untouched-panel default) does NOT count as an explicit selection.
+ */
+export function isEntryExplicitlySelected(
+  enabledEntriesByBook: Readonly<Record<string, readonly (number | string)[]>> | undefined | null,
+  bookName: string,
+  uid: number | string,
+): boolean {
+  if (!enabledEntriesByBook || typeof enabledEntriesByBook !== 'object') return false;
+  const target = String(uid ?? '').trim();
+  if (!target) return false;
+  const trimmedBook = String(bookName ?? '').trim();
+  for (const key of Object.keys(enabledEntriesByBook)) {
+    if (key.trim() !== trimmedBook) continue;
+    const list = enabledEntriesByBook[key];
+    if (!Array.isArray(list)) continue;
+    if (list.some(item => String(item ?? '').trim() === target)) return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a worldbook entry was generated/managed by UnbirthDB.
+ * Recognises (after canonical isolation stripping):
+ * - `TavernDB-ACU-` table entries, INCLUDING `TavernDB-ACU-Agent*` internal
+ *   entries (config/snapshot/final-greenlights) — except `AgentGreenlight*`,
+ *   which legacy explicitly classifies as not DB-generated (they are still
+ *   protected Agent entries via `isProtectedAgentEntry`);
+ * - bare legacy summary/person rows `总结条目*` / `小总结条目*` / `重要人物条目*`
+ *   (bare TT: no `raw` flag is ever written, so comment text is the identity);
+ * - vnext `udb-table-` comment/key markers and `raw.udbManaged`/`acuManaged`.
+ * `外部导入-` user imports are never DB-generated.
  *
  * Isolation prefix matching supports both canonical `ACU-[${iso}]-` and legacy
  * `TavernDB-ACU-${iso}-`. When `isolationKey === ''`, explicitly returns `false`
  * for any entry carrying an isolation prefix or non-empty `raw.udbIsolationKey`.
+ * When `isolationKey === undefined`, any isolation scope matches.
  */
 export function isDatabaseGeneratedEntry(
   entry: Pick<WorldbookEntryRecord, 'comment' | 'keys' | 'raw'>,
@@ -332,19 +545,27 @@ export function isDatabaseGeneratedEntry(
 
   const { isolationKey: parsedIsoPrefix, baseComment } = stripIsolationPrefix(comment);
 
-  // Never treat external imports or Agent meta entries as DB-generated table entries.
+  // Never treat external imports as DB-generated (legacy import guard).
   if (
     comment.startsWith(EXTERNAL_IMPORT_ENTRY_PREFIX) ||
-    baseComment.startsWith(EXTERNAL_IMPORT_ENTRY_PREFIX) ||
-    comment.startsWith(AGENT_META_ENTRY_PREFIX) ||
-    baseComment.startsWith(AGENT_META_ENTRY_PREFIX)
+    baseComment.startsWith(EXTERNAL_IMPORT_ENTRY_PREFIX)
   ) {
     return false;
   }
 
-  const hasLegacyPrefix = DB_GENERATED_ENTRY_PREFIXES.some(
-    prefix => comment.startsWith(prefix) || baseComment.startsWith(prefix),
-  );
+  // Legacy greenlight exception: AgentGreenlight* is protected-but-not-DB-generated.
+  if (
+    comment.startsWith(AGENT_GREENLIGHT_ENTRY_PREFIX) ||
+    baseComment.startsWith(AGENT_GREENLIGHT_ENTRY_PREFIX)
+  ) {
+    return false;
+  }
+
+  const hasLegacyPrefix =
+    DB_GENERATED_ENTRY_PREFIXES.some(prefix => comment.startsWith(prefix) || baseComment.startsWith(prefix)) ||
+    LEGACY_DB_GENERATED_COMMENT_PREFIXES.some(
+      prefix => comment.startsWith(prefix) || baseComment.startsWith(prefix),
+    );
   const hasUdbCommentPrefix =
     comment.startsWith(UDB_GENERATED_KEY_PREFIX) || baseComment.startsWith(UDB_GENERATED_KEY_PREFIX);
   const hasUdbKeyPrefix = keys.some(k => typeof k === 'string' && k.trim().startsWith(UDB_GENERATED_KEY_PREFIX));

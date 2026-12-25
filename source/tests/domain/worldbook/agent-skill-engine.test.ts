@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import type { AgentDecisionRequest } from '../../../src/domain/m4-contracts';
 import {
+  AGENT_PENDING_GREENLIGHTS_SECTION_KEY,
   AGENT_TAKEOVER_META_END,
   AGENT_TAKEOVER_META_START,
   AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
   AgentWorldbookEngine,
+  computeCommentHash,
   embedSkillMeta,
   parseSkillMeta,
   parseTakeoverMeta,
+  stripSkillMeta,
 } from '../../../src/domain/worldbook';
 import { createMockAiGateway, createMockHost, createMockSettings, makeEntry } from './test-helpers';
 
@@ -111,6 +115,8 @@ describe('worldbook/agent-skill-engine', () => {
       originalConstant: false,
       originalKeys: ['王国', '历史'],
       takenOverAt: fixedNow,
+      originalType: 'keyword',
+      commentHash: computeCommentHash(stripSkillMeta(skillifiedComment)),
     });
 
     // Snapshot persisted with both newly taken-over entries
@@ -126,6 +132,7 @@ describe('worldbook/agent-skill-engine', () => {
             previousEnabled: true,
             previousKeys: ['王国', '历史'],
             previousType: 'selective',
+            commentHash: computeCommentHash(stripSkillMeta(skillifiedComment)),
           },
           {
             uid: 6,
@@ -133,6 +140,7 @@ describe('worldbook/agent-skill-engine', () => {
             previousEnabled: true,
             previousKeys: [],
             previousType: 'selective',
+            commentHash: computeCommentHash(stripSkillMeta(skillifiedKeywordlessComment)),
           },
         ],
       },
@@ -230,6 +238,7 @@ describe('worldbook/agent-skill-engine', () => {
             previousEnabled: true,
             previousKeys: ['b'],
             previousType: 'selective',
+            commentHash: computeCommentHash(stripSkillMeta(makeSkillComment('B1'))),
           },
         ],
       },
@@ -436,5 +445,408 @@ describe('worldbook/agent-skill-engine', () => {
     expect(decision.selectedEntries[0]?.entry.uid).toBe(1);
     expect(decision.selectedEntries[0]?.matchedBy).toBe('agent_skill');
     expect(decision.selectedEntries[0]?.displayLabel).toBe('龙息术');
+  });
+
+  it('reads canonical agent*PromptSegments keys, renders {{agent.*}} placeholders, evaluates template-vars, and budgets recent context by AI layers', async () => {
+    const skillComment = embedSkillMeta('龙息术', {
+      version: 1,
+      skillName: 'Dragon Breath',
+      summary: 'Fire breath',
+      triggers: ['龙息'],
+      updatedAt: 1,
+      updatedBy: 'ai',
+    });
+    const { host } = createMockHost({
+      binding: { primary: 'MainBook', additional: [] },
+      books: { MainBook: [makeEntry({ uid: 1, comment: skillComment, content: '烈焰规则' })] },
+    });
+    const settings = createMockSettings({
+      agentWorldbookControl: {
+        agentDecisionPromptSegments: [
+          { role: 'system', content: 'Q:<random min="1" max="1"/> schema={{agent.outputSchemaJson}}' },
+          { role: 'user', content: '用户:{{agent.userMessage}}|上下文:{{agent.recentContext}}|候选:{{agent.worldbookEntriesJson}}' },
+        ],
+        contextSettings: { decisionRecentContextCharLimit: 2 },
+      },
+    });
+    const { aiGateway, requests } = createMockAiGateway(async () =>
+      JSON.stringify({ selectedUids: ['1'], greenlight: true, reasoning: 'ok' }),
+    );
+    const engine = new AgentWorldbookEngine({ host, settings, aiGateway });
+
+    const lines = Array.from({ length: 20 }, (_, i) => `第${i + 1}楼消息`);
+    const decision = await engine.evaluateAgentDecision({
+      userInput: '喷火',
+      recentContext: lines.join('\n'),
+    });
+
+    expect(decision.ok).toBe(true);
+    expect(decision.selectedEntries.map(e => e.entry.uid)).toEqual([1]);
+    const sent = requests[0]!.messages.map(m => m.content).join('\n---\n');
+    // Layer budget 2 = last 2 user+AI pairs (4 floors), never a char slice.
+    expect(sent).toContain('第20楼消息');
+    expect(sent).toContain('第17楼消息');
+    expect(sent).not.toContain('第1楼消息');
+    expect(sent).not.toContain('{{agent.recentContext}}');
+    expect(sent).not.toContain('<random');
+    expect(sent).toContain('Q:1 schema=');
+    expect(sent).toContain('"selectedUids"');
+  });
+
+  it('formats structured recentContextMessages by AI layers (latest pair only at limit 1)', async () => {
+    const skillComment = embedSkillMeta('龙息术', {
+      version: 1,
+      skillName: 'Dragon Breath',
+      summary: 'Fire breath',
+      triggers: ['龙息'],
+      updatedAt: 1,
+      updatedBy: 'ai',
+    });
+    const { host } = createMockHost({
+      binding: { primary: 'MainBook', additional: [] },
+      books: { MainBook: [makeEntry({ uid: 1, comment: skillComment, content: '烈焰规则' })] },
+    });
+    const settings = createMockSettings({
+      agentWorldbookControl: { contextSettings: { decisionRecentContextLayers: 1 } },
+    });
+    const { aiGateway, requests } = createMockAiGateway(async () =>
+      JSON.stringify({ selectedUids: [], greenlight: true }),
+    );
+    const engine = new AgentWorldbookEngine({ host, settings, aiGateway });
+
+    const request = {
+      userInput: '继续',
+      recentContextMessages: [
+        { is_user: true, mes: '第一轮用户输入' },
+        { mes: '第一轮AI回复正文' },
+        { is_user: true, mes: '第二轮用户输入' },
+        { mes: '第二轮AI回复正文' },
+      ],
+    } as unknown as AgentDecisionRequest;
+    await engine.evaluateAgentDecision(request);
+
+    const sent = requests[0]!.messages.map(m => m.content).join('\n');
+    expect(sent).toContain('第二轮AI回复正文');
+    expect(sent).toContain('第二轮用户输入');
+    expect(sent).not.toContain('第一轮AI回复正文');
+  });
+
+  it('accepts legacy decision schemas (bare uid array and {uids} without greenlight)', async () => {
+    const mk = (name: string) =>
+      embedSkillMeta(name, {
+        version: 1,
+        skillName: name,
+        summary: `${name} summary`,
+        triggers: [name],
+        updatedAt: 1,
+        updatedBy: 'ai',
+      });
+    const { host } = createMockHost({
+      binding: { primary: 'MainBook', additional: [] },
+      books: {
+        MainBook: [
+          makeEntry({ uid: 1, comment: mk('技能一'), content: '正文一' }),
+          makeEntry({ uid: 2, comment: mk('技能二'), content: '正文二' }),
+        ],
+      },
+    });
+
+    const arrayGateway = createMockAiGateway(async () => '["1"]');
+    const engineA = new AgentWorldbookEngine({ host, aiGateway: arrayGateway.aiGateway });
+    const decisionA = await engineA.evaluateAgentDecision({ userInput: 'x' });
+    expect(decisionA.ok).toBe(true);
+    expect(decisionA.greenlightGranted).toBe(true);
+    expect(decisionA.selectedEntries.map(e => e.entry.uid)).toEqual([1]);
+
+    const uidsGateway = createMockAiGateway(async () => JSON.stringify({ uids: [2], reasoning: 'legacy' }));
+    const engineB = new AgentWorldbookEngine({ host, aiGateway: uidsGateway.aiGateway });
+    const decisionB = await engineB.evaluateAgentDecision({ userInput: 'x' });
+    expect(decisionB.ok).toBe(true);
+    expect(decisionB.greenlightGranted).toBe(true);
+    expect(decisionB.selectedEntries.map(e => e.entry.uid)).toEqual([2]);
+  });
+
+  it('ranks candidates by relevance before applying the candidate limit, and caps selections by the TK budget', async () => {
+    const mk = (name: string, trigger: string) =>
+      embedSkillMeta(name, {
+        version: 1,
+        skillName: name,
+        summary: `${name} 的说明`,
+        triggers: [trigger],
+        updatedAt: 1,
+        updatedBy: 'ai',
+      });
+    const { host } = createMockHost({
+      binding: { primary: 'MainBook', additional: [] },
+      books: {
+        MainBook: [
+          makeEntry({ uid: 1, comment: mk('无关技能', '无关词'), content: 'x'.repeat(100) }),
+          makeEntry({ uid: 2, comment: mk('相关技能', '火龙'), content: 'y'.repeat(100) }),
+        ],
+      },
+    });
+    const settings = createMockSettings({
+      agentWorldbookControl: {
+        contextSettings: { decisionWorldbookCandidateLimit: 1 },
+      },
+    });
+    const { aiGateway, requests } = createMockAiGateway(async () =>
+      JSON.stringify({ selectedUids: ['2'], greenlight: true }),
+    );
+    const engine = new AgentWorldbookEngine({ host, settings, aiGateway });
+    const decision = await engine.evaluateAgentDecision({ userInput: '火龙来袭了' });
+    expect(decision.selectedEntries.map(e => e.entry.uid)).toEqual([2]);
+    const sent = requests[0]!.messages.map(m => m.content).join('\n');
+    expect(sent).toContain('uid="2"');
+    expect(sent).not.toContain('uid="1"');
+
+    const budgetSettings = createMockSettings({
+      agentWorldbookControl: { contextSettings: { greenlightMaxTkBudget: 60 } },
+    });
+    const budgetGateway = createMockAiGateway(async () =>
+      JSON.stringify({ selectedUids: ['1', '2'], greenlight: true }),
+    );
+    const budgetEngine = new AgentWorldbookEngine({ host, settings: budgetSettings, aiGateway: budgetGateway.aiGateway });
+    const budgetDecision = await budgetEngine.evaluateAgentDecision({ userInput: '两者都相关' });
+    // Each entry estimates ~50 TK; budget 60 keeps only the top-ranked one.
+    expect(budgetDecision.selectedEntries).toHaveLength(1);
+  });
+
+  it('skillify skips entries with usable Skill metadata and ineligible entries, but explicit uids may overwrite', async () => {
+    const manualSkill = embedSkillMeta('手写技能', {
+      version: 1,
+      skillName: '手写技能',
+      summary: '用户精心手写的描述',
+      triggers: ['手写'],
+      updatedAt: 5,
+      updatedBy: 'manual',
+    });
+    const { host, state } = createMockHost({
+      books: {
+        LoreBook: [
+          makeEntry({ uid: 1, comment: manualSkill, content: '已有技能正文', enabled: true, constant: false }),
+          makeEntry({ uid: 2, comment: '禁用条目', content: '禁用正文', enabled: false }),
+          makeEntry({ uid: 3, comment: '常驻条目', content: '常驻正文', constant: true }),
+          makeEntry({ uid: 4, comment: '普通条目', content: '普通正文', enabled: true, constant: false }),
+          makeEntry({ uid: 5, comment: 'TavernDB-ACU-自动表', content: '自动正文' }),
+          makeEntry({ uid: 6, comment: 'TavernDB-ACU-AgentWorldbookConfig', content: '{}' }),
+        ],
+      },
+    });
+    const { aiGateway, requests } = createMockAiGateway(async () =>
+      JSON.stringify({ skillName: '新技能', summary: '新描述', triggers: ['新词'] }),
+    );
+    const engine = new AgentWorldbookEngine({ host, aiGateway });
+
+    const res = await engine.skillifyEntries('LoreBook');
+    expect(res.updated).toBe(1);
+    expect(res.failed).toBe(0);
+    expect(res.skipped).toBe(1);
+    expect(requests).toHaveLength(1);
+    expect(parseSkillMeta(state.books.get('LoreBook')!.find(e => e.uid === 1)?.comment)?.summary)
+      .toBe('用户精心手写的描述');
+
+    // Explicit selection is a deliberate overwrite request.
+    const explicit = await engine.skillifyEntries('LoreBook', [1]);
+    expect(explicit.updated).toBe(1);
+    expect(parseSkillMeta(state.books.get('LoreBook')!.find(e => e.uid === 1)?.comment)?.summary)
+      .toBe('新描述');
+  });
+
+  it('skillify batches with a resumable cursor, caps content preview, passes maxRetries, and parses legacy description/triggerWhen after a bad first response', async () => {
+    const longContent = `0123456789${'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.repeat(4)}`;
+    const { host, state } = createMockHost({
+      books: {
+        LoreBook: [
+          makeEntry({ uid: 1, comment: '条目一', content: longContent }),
+          makeEntry({ uid: 2, comment: '条目二', content: longContent }),
+          makeEntry({ uid: 3, comment: '条目三', content: longContent }),
+        ],
+      },
+    });
+    let callCount = 0;
+    const { aiGateway, requests } = createMockAiGateway(async () => {
+      callCount += 1;
+      if (callCount === 1) return '{}';
+      return JSON.stringify({ description: '火系法术规则说明', triggerWhen: '火焰, 喷火' });
+    });
+    const settings = createMockSettings({
+      agentWorldbookControl: {
+        contextSettings: {
+          skillifyMaxEntries: 2,
+          skillifyContentPreviewLimit: 10,
+          agentAiMaxRetries: 2,
+        },
+      },
+    });
+    const engine = new AgentWorldbookEngine({ host, aiGateway, settings, clock: { now: () => 777 } });
+
+    const first = await engine.skillifyEntries('LoreBook');
+    expect(first.updated).toBe(2);
+    expect(first.remaining).toBe(1);
+    expect(first.truncated).toBe(true);
+    expect(first.nextCursor).toEqual({ uid: 2 });
+    expect(first.totalMatched).toBe(3);
+    expect(requests[0]?.maxRetries).toBe(2);
+
+    const firstSent = requests[0]!.messages.map(m => m.content).join('\n');
+    expect(firstSent).toContain('0123456789');
+    expect(firstSent).not.toContain('0123456789ABCDE');
+
+    const meta1 = parseSkillMeta(state.books.get('LoreBook')!.find(e => e.uid === 1)?.comment);
+    expect(meta1?.summary).toBe('火系法术规则说明');
+    expect(meta1?.triggers).toEqual(['火焰', '喷火']);
+    expect(meta1?.skillName).toBe('火系法术规则说明');
+
+    const second = await engine.skillifyEntries('LoreBook', undefined, undefined, {
+      cursorUid: first.nextCursor?.uid,
+    });
+    expect(second.updated).toBe(1);
+    expect(second.remaining).toBe(0);
+    expect(second.truncated).toBe(false);
+  });
+
+  it('deleteSkillMeta on a taken-over entry restores its baseline and cleans the snapshot; takeover reconciles externally deleted skill meta', async () => {
+    const skillComment = embedSkillMeta('王国历史', {
+      version: 1,
+      skillName: '王国历史',
+      summary: '建国历史',
+      triggers: ['王国'],
+      updatedAt: 10,
+      updatedBy: 'ai',
+    });
+    const { host, state } = createMockHost({
+      books: {
+        LoreBook: [makeEntry({ uid: 1, comment: skillComment, content: '正文', enabled: true, constant: false, keys: ['王国'] })],
+      },
+    });
+    const settings = createMockSettings();
+    const engine = new AgentWorldbookEngine({ host, settings, clock: { now: () => 100 } });
+
+    await engine.takeoverWorldbooks(['LoreBook']);
+    expect(state.books.get('LoreBook')![0]?.enabled).toBe(false);
+
+    expect(await engine.deleteSkillMeta('LoreBook', 1)).toBe(true);
+    const afterDelete = state.books.get('LoreBook')![0]!;
+    expect(afterDelete.enabled).toBe(true);
+    expect(afterDelete.constant).toBe(false);
+    expect(afterDelete.keys).toEqual(['王国']);
+    expect(parseSkillMeta(afterDelete.comment)).toBeNull();
+    expect(parseTakeoverMeta(afterDelete.comment).meta).toBeNull();
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: false,
+      selectionSignature: '',
+      updatedAt: 100,
+      books: {},
+    });
+
+    // External deletion of skill meta, then a fresh takeover reconciles.
+    await engine.saveSkillMeta('LoreBook', 1, {
+      version: 1,
+      skillName: '王国历史',
+      summary: '建国历史',
+      triggers: ['王国'],
+      updatedAt: 11,
+      updatedBy: 'manual',
+    });
+    await engine.takeoverWorldbooks(['LoreBook']);
+    const takenAgain = state.books.get('LoreBook')![0]!;
+    expect(takenAgain.enabled).toBe(false);
+    await host.setWorldbookEntries('LoreBook', [{
+      ...takenAgain,
+      comment: stripSkillMeta(takenAgain.comment),
+    }]);
+    const reconcile = await engine.takeoverWorldbooks(['LoreBook']);
+    expect(reconcile.ok).toBe(true);
+    const reconciled = state.books.get('LoreBook')![0]!;
+    expect(reconciled.enabled).toBe(true);
+    expect(parseTakeoverMeta(reconciled.comment).meta).toBeNull();
+  });
+
+  it('restore skips entries whose comment was edited after takeover (fingerprint protection)', async () => {
+    const skillComment = embedSkillMeta('王国历史', {
+      version: 1,
+      skillName: '王国历史',
+      summary: '建国历史',
+      triggers: ['王国'],
+      updatedAt: 10,
+      updatedBy: 'ai',
+    });
+    const { host, state } = createMockHost({
+      books: {
+        LoreBook: [makeEntry({ uid: 1, comment: skillComment, content: '正文', enabled: true, constant: false, keys: ['王国'] })],
+      },
+    });
+    const settings = createMockSettings();
+    const engine = new AgentWorldbookEngine({ host, settings, clock: { now: () => 100 } });
+    await engine.takeoverWorldbooks(['LoreBook']);
+
+    const taken = state.books.get('LoreBook')![0]!;
+    await host.setWorldbookEntries('LoreBook', [{
+      ...taken,
+      comment: `${taken.comment}\n用户追加备注`,
+    }]);
+    const restore = await engine.restoreWorldbooks(['LoreBook']);
+    const after = state.books.get('LoreBook')![0]!;
+    // Fingerprint mismatch: left disabled with meta + snapshot intact.
+    expect(restore.updated).toBe(0);
+    expect(after.enabled).toBe(false);
+    expect(parseTakeoverMeta(after.comment).meta).not.toBeNull();
+    const snapshot = settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] as {
+      books: Record<string, unknown[]>;
+    };
+    expect(snapshot.books['LoreBook']).toHaveLength(1);
+  });
+
+  it('persists a pending-greenlight journal and recovers leaked blue lights with a fresh engine instance', async () => {
+    const { host, state } = createMockHost({
+      books: {
+        MainBook: [makeEntry({ uid: 1, comment: '火球术', content: '灼烧', enabled: false, constant: false })],
+      },
+    });
+    const settings = createMockSettings();
+    const engine = new AgentWorldbookEngine({ host, settings });
+    const selected = [{
+      bookName: 'MainBook',
+      entry: state.books.get('MainBook')![0]!,
+      displayLabel: '火球术',
+      matchedBy: 'agent_skill' as const,
+    }];
+
+    const snapshots = await engine.grantTemporaryGreenlights(selected);
+    expect(snapshots).toHaveLength(1);
+    expect(state.books.get('MainBook')![0]?.constant).toBe(true);
+    const journal = settings.getActiveProfile().sections[AGENT_PENDING_GREENLIGHTS_SECTION_KEY] as unknown[];
+    expect(journal).toHaveLength(1);
+
+    // Simulate crash/reload: a new engine instance (memory snapshots lost).
+    const recovered = new AgentWorldbookEngine({ host, settings });
+    expect(await recovered.recoverPendingGreenlights()).toBe(1);
+    const entry = state.books.get('MainBook')![0]!;
+    expect(entry.enabled).toBe(false);
+    expect(entry.constant).toBe(false);
+    expect(settings.getActiveProfile().sections[AGENT_PENDING_GREENLIGHTS_SECTION_KEY]).toEqual([]);
+    // Idempotent: a second recovery is a no-op.
+    expect(await recovered.recoverPendingGreenlights()).toBe(0);
+  });
+
+  it('reads legacy plotSettings-nested control config as a fallback', async () => {
+    const { host } = createMockHost({
+      books: { LoreBook: [makeEntry({ uid: 1, comment: '条目', content: '正文内容' })] },
+    });
+    const settings = createMockSettings({
+      plotSettings: {
+        agentWorldbookControl: {
+          skillifyPromptSegments: [{ role: 'system', content: 'LEGACY-CUSTOM-SKILLIFY' }],
+        },
+      },
+    });
+    const { aiGateway, requests } = createMockAiGateway(async () =>
+      JSON.stringify({ skillName: 'S', summary: 'Sum', triggers: ['t'] }),
+    );
+    const engine = new AgentWorldbookEngine({ host, aiGateway, settings });
+    const res = await engine.skillifyEntries('LoreBook');
+    expect(res.updated).toBe(1);
+    expect(requests[0]!.messages.map(m => m.content).join('\n')).toContain('LEGACY-CUSTOM-SKILLIFY');
   });
 });

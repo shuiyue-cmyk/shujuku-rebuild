@@ -19,8 +19,21 @@ export interface AutoFillEvaluationInput {
   readonly enabled: boolean;
   readonly latestMessage: ChatMessageRecord | undefined;
   readonly latestFloorIndex: number;
+  /**
+   * Legacy global watermark. Historically some callers stored a MESSAGE
+   * index here while others stored an AI-floor count — ambiguous. Prefer
+   * `sheetLastTrackedAiFloorMap` / `lastFilledAiFloorCount`. When a
+   * per-sheet map is supplied (even empty), sheets without an entry are
+   * treated as never tracked (start at 0) instead of falling back to this
+   * field; the fallback to this field only applies to legacy callers that
+   * supply no map at all.
+   */
   readonly lastFilledFloorIndex: number;
-  /** Optional total count of AI floors in chat (defaults to `latestFloorIndex`). */
+  /** Global last-filled watermark expressed correctly in AI-floor units. */
+  readonly lastFilledAiFloorCount?: number;
+  /** Optional chat used to derive AI-floor counts when `totalAiFloorCount` is omitted. */
+  readonly chat?: readonly ChatMessageRecord[];
+  /** Optional total count of AI floors in chat (defaults to `latestFloorIndex`, or derived from `chat`). */
   readonly totalAiFloorCount?: number;
   /** Per-sheet last tracked AI floor count (takes precedence over `lastFilledFloorIndex`). */
   readonly sheetLastTrackedAiFloorMap?: Readonly<Record<string, number>>;
@@ -44,14 +57,14 @@ export interface BuildFillGroupPlansOptions {
 const DEFAULT_GROUP_BATCH_SIZE = 1;
 const DEFAULT_GROUP_CONTEXT_DEPTH = 3;
 
-function resolveSheetUpdateFrequency(sheet: TableSheet, settings: AutoFillSettings): number {
+export function resolveSheetUpdateFrequency(sheet: TableSheet, settings: AutoFillSettings): number {
   const perSheet = sheet.updateConfig.updateFrequency;
   if (perSheet === 0) return 0; // Explicitly disabled for this sheet
   if (perSheet > 0) return Math.floor(perSheet);
   return Math.max(1, Math.floor(settings.updateFrequency) || 1);
 }
 
-function resolveSheetSkipFloors(sheet: TableSheet, settings: AutoFillSettings): number {
+export function resolveSheetSkipFloors(sheet: TableSheet, settings: AutoFillSettings): number {
   const perSheet = sheet.updateConfig.skipFloors;
   if (perSheet >= 0) return Math.floor(perSheet);
   return Math.max(0, Math.floor(settings.skipFloors) || 0);
@@ -77,6 +90,81 @@ function readSheetGroupId(sheet: TableSheet): string | undefined {
   return undefined;
 }
 
+/** Message indices of every AI floor in `chat` up to an optional bound. */
+export function getAiMessageIndices(
+  chat: readonly ChatMessageRecord[],
+  upToMessageIndex?: number,
+): number[] {
+  const upper = upToMessageIndex !== undefined && Number.isInteger(upToMessageIndex)
+    ? Math.min(upToMessageIndex, chat.length - 1)
+    : chat.length - 1;
+  const indices: number[] = [];
+  for (let i = 0; i <= upper; i += 1) {
+    if (isAiFloor(chat[i])) indices.push(i);
+  }
+  return indices;
+}
+
+/** Total AI-floor count in `chat` up to an optional message-index bound. */
+export function countAiFloorsInChat(
+  chat: readonly ChatMessageRecord[],
+  upToMessageIndex?: number,
+): number {
+  return getAiMessageIndices(chat, upToMessageIndex).length;
+}
+
+/**
+ * Message index of the Nth AI floor (1-based count), or -1 when the chat
+ * has fewer AI floors. Used to cap fill context at `total - skipFloors`
+ * so skipped trailing floors never enter the prompt.
+ */
+export function getMessageIndexAtAiFloorCount(
+  chat: readonly ChatMessageRecord[],
+  aiFloorCount: number,
+): number {
+  const count = Math.floor(aiFloorCount);
+  if (!Number.isFinite(count) || count <= 0) return -1;
+  let seen = 0;
+  for (let i = 0; i < chat.length; i += 1) {
+    if (isAiFloor(chat[i])) {
+      seen += 1;
+      if (seen === count) return i;
+    }
+  }
+  return -1;
+}
+
+/** Effective AI-floor count after excluding trailing skipped floors. */
+export function resolveEffectiveAiFloorCount(totalAiFloorCount: number, skipFloors: number): number {
+  const total = Number.isFinite(totalAiFloorCount) ? Math.max(0, Math.floor(totalAiFloorCount)) : 0;
+  const skip = Number.isFinite(skipFloors) ? Math.max(0, Math.floor(skipFloors)) : 0;
+  return Math.max(0, total - skip);
+}
+
+/**
+ * Extended trigger decision: superset of `FillTriggerDecision` carrying the
+ * per-sheet skip-adjusted watermarks the host must persist after a
+ * successful fill (persist `effectiveAiFloorCountBySheet`, NEVER the raw
+ * total, or skipped floors would be permanently marked as filled).
+ */
+export interface AutoFillEligibilityDecision extends FillTriggerDecision {
+  readonly effectiveAiFloorCountBySheet: Readonly<Record<string, number>>;
+  readonly sheetLastTrackedAiFloorBySheet: Readonly<Record<string, number>>;
+  readonly unfilledAiFloorCountBySheet: Readonly<Record<string, number>>;
+}
+
+function emptyDecisionRecords(): {
+  effectiveAiFloorCountBySheet: Record<string, number>;
+  sheetLastTrackedAiFloorBySheet: Record<string, number>;
+  unfilledAiFloorCountBySheet: Record<string, number>;
+} {
+  return {
+    effectiveAiFloorCountBySheet: {},
+    sheetLastTrackedAiFloorBySheet: {},
+    unfilledAiFloorCountBySheet: {},
+  };
+}
+
 /**
  * Evaluates whether auto-fill should trigger for the latest message and
  * returns the exact list of eligible `sheet_*` keys.
@@ -90,12 +178,13 @@ function readSheetGroupId(sheet: TableSheet): string | undefined {
  */
 export function evaluateAutoFillEligibility(
   input: AutoFillEvaluationInput,
-): FillTriggerDecision {
+): AutoFillEligibilityDecision {
   if (!input.enabled || !input.settings.enabled) {
     return {
       shouldFill: false,
       reason: 'auto_fill_disabled',
       eligibleSheetKeys: [],
+      ...emptyDecisionRecords(),
     };
   }
 
@@ -105,6 +194,7 @@ export function evaluateAutoFillEligibility(
       shouldFill: false,
       reason: 'no_latest_message',
       eligibleSheetKeys: [],
+      ...emptyDecisionRecords(),
     };
   }
 
@@ -113,6 +203,7 @@ export function evaluateAutoFillEligibility(
       shouldFill: false,
       reason: 'non_ai_message',
       eligibleSheetKeys: [],
+      ...emptyDecisionRecords(),
     };
   }
 
@@ -123,6 +214,7 @@ export function evaluateAutoFillEligibility(
       shouldFill: false,
       reason: 'echo_guard_duplicate',
       eligibleSheetKeys: [],
+      ...emptyDecisionRecords(),
     };
   }
 
@@ -137,6 +229,7 @@ export function evaluateAutoFillEligibility(
       shouldFill: false,
       reason: 'token_threshold_not_met',
       eligibleSheetKeys: [],
+      ...emptyDecisionRecords(),
     };
   }
 
@@ -146,34 +239,59 @@ export function evaluateAutoFillEligibility(
       shouldFill: false,
       reason: 'no_sheets_available',
       eligibleSheetKeys: [],
+      ...emptyDecisionRecords(),
     };
   }
 
+  const derivedTotal = input.chat
+    ? countAiFloorsInChat(input.chat, input.latestFloorIndex)
+    : undefined;
   const totalAiFloorCount = Math.max(
     0,
     Math.floor(
       input.totalAiFloorCount !== undefined && Number.isFinite(input.totalAiFloorCount)
         ? input.totalAiFloorCount
-        : input.latestFloorIndex,
+        : derivedTotal !== undefined
+          ? derivedTotal
+          : input.latestFloorIndex,
     ) || 0,
   );
 
   const eligibleSheetKeys: string[] = [];
   let blockedByFrequency = false;
   let blockedBySkipFloors = false;
+  const records = emptyDecisionRecords();
 
   for (const { sheetKey, sheet } of sortedSheets) {
     const frequency = resolveSheetUpdateFrequency(sheet, input.settings);
     if (frequency === 0) continue;
 
     const skipFloors = resolveSheetSkipFloors(sheet, input.settings);
-    const effectiveAiFloorCount = Math.max(0, totalAiFloorCount - skipFloors);
+    const effectiveAiFloorCount = resolveEffectiveAiFloorCount(totalAiFloorCount, skipFloors);
 
+    // Watermark resolution (see `AutoFillEvaluationInput.lastFilledFloorIndex`):
+    // per-sheet entry wins; a supplied map with no entry means the sheet was
+    // never tracked (new/imported sheet) and starts at 0 — the legacy global
+    // field mixes message indices with AI-floor counts and must not be
+    // compared against `totalAiFloorCount` for such sheets.
     const perSheetLastRaw = input.sheetLastTrackedAiFloorMap?.[sheetKey];
-    const sheetLastTrackedAiFloor =
-      perSheetLastRaw !== undefined && Number.isFinite(perSheetLastRaw)
-        ? Math.max(0, Math.floor(perSheetLastRaw))
-        : Math.max(0, Math.floor(input.lastFilledFloorIndex) || 0);
+    let sheetLastTrackedAiFloor: number;
+    if (perSheetLastRaw !== undefined && Number.isFinite(perSheetLastRaw)) {
+      sheetLastTrackedAiFloor = Math.max(0, Math.floor(perSheetLastRaw));
+    } else if (input.lastFilledAiFloorCount !== undefined && Number.isFinite(input.lastFilledAiFloorCount)) {
+      sheetLastTrackedAiFloor = Math.max(0, Math.floor(input.lastFilledAiFloorCount));
+    } else if (input.sheetLastTrackedAiFloorMap !== undefined) {
+      sheetLastTrackedAiFloor = 0;
+    } else {
+      sheetLastTrackedAiFloor = Math.max(0, Math.floor(input.lastFilledFloorIndex) || 0);
+    }
+
+    records.effectiveAiFloorCountBySheet[sheetKey] = effectiveAiFloorCount;
+    records.sheetLastTrackedAiFloorBySheet[sheetKey] = sheetLastTrackedAiFloor;
+    records.unfilledAiFloorCountBySheet[sheetKey] = Math.max(
+      0,
+      effectiveAiFloorCount - sheetLastTrackedAiFloor,
+    );
 
     const effectiveDelta = Math.max(0, effectiveAiFloorCount - sheetLastTrackedAiFloor);
     if (effectiveDelta < frequency) {
@@ -202,6 +320,7 @@ export function evaluateAutoFillEligibility(
       shouldFill: false,
       reason,
       eligibleSheetKeys: [],
+      ...records,
     };
   }
 
@@ -209,6 +328,7 @@ export function evaluateAutoFillEligibility(
     shouldFill: true,
     reason: 'eligible',
     eligibleSheetKeys,
+    ...records,
   };
 }
 
@@ -304,6 +424,12 @@ export interface ManualCatchUpWaveInput {
   readonly sheetKeys: readonly string[];
   readonly batchSize: number;
   readonly aiMessageIndices: readonly number[];
+  /**
+   * Trailing AI floors (of the full `aiMessageIndices` list) to exclude —
+   * mirrors auto-fill `skipFloors` so catch-up never writes the newest
+   * unstable floors the user asked to skip. Defaults to 0.
+   */
+  readonly skipFloors?: number;
 }
 
 /**
@@ -321,13 +447,18 @@ export function buildManualCatchUpWaves(
   const end = Math.max(input.startMessageIndex, input.endMessageIndex);
   const chunkSize = Math.max(1, Math.floor(input.batchSize) || 1);
 
-  const validIndices = Array.from(
+  const sortedUnique = Array.from(
     new Set(
-      input.aiMessageIndices.filter(
-        idx => Number.isInteger(idx) && idx >= start && idx <= end,
-      ),
+      input.aiMessageIndices.filter(idx => Number.isInteger(idx)),
     ),
   ).sort((a, b) => a - b);
+  const skip = input.skipFloors !== undefined && Number.isFinite(input.skipFloors)
+    ? Math.max(0, Math.floor(input.skipFloors))
+    : 0;
+  const effectiveIndices = skip > 0
+    ? sortedUnique.slice(0, Math.max(0, sortedUnique.length - skip))
+    : sortedUnique;
+  const validIndices = effectiveIndices.filter(idx => idx >= start && idx <= end);
 
   if (validIndices.length === 0) {
     return [];

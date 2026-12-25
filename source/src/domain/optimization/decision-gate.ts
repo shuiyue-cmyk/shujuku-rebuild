@@ -15,15 +15,22 @@ import type {
 } from '../m5-contracts';
 import {
   AIHUBMIX_DECISION_URL,
+  buildDecisionGateRequestBody,
   DecisionApiClient,
   DEFAULT_AIHUBMIX_DECISION_MODEL,
   DEFAULT_OPENROUTER_DECISION_MODEL,
   DEFAULT_SILICONFLOW_DECISION_MODEL,
+  interpretContentQualityDecisionResponse,
   OPENROUTER_DECISIONS_URL_EXPORT,
   SILICONFLOW_DECISION_URL,
+  type ContentQualityDecisionResult,
 } from './decision-gate-urls';
 
 export {
+  buildContentQualityDecisionRequestBody,
+  buildDecisionGateRequestBody,
+  DECISION_GATE_QUALITY_CRITERIA,
+  DECISION_GATE_QUALITY_INSTRUCTIONS,
   DEFAULT_OPENROUTER_DECISION_MODEL,
   DEFAULT_SILICONFLOW_DECISION_MODEL,
   DEFAULT_AIHUBMIX_DECISION_MODEL,
@@ -164,15 +171,21 @@ export function normalizeDecisionGateSettings(raw: unknown): ExtendedDecisionGat
 
   if (provider === 'openrouter') {
     endpoint = endpoint || OPENROUTER_DECISIONS_URL_EXPORT;
+    // `apiKey` is the legacy OpenRouter key field (same provider) — safe to fall back.
     apiKey = openrouterApiKey || apiKey;
     model = openrouterModel || model || DEFAULT_OPENROUTER_DECISION_MODEL;
   } else if (provider === 'siliconflow') {
     endpoint = endpoint || SILICONFLOW_DECISION_URL;
-    apiKey = siliconflowApiKey || apiKey;
+    // SECURITY (P0): NEVER fall back to the OpenRouter `apiKey` here. The
+    // OpenRouter credential must never be sent to api.siliconflow.cn. When
+    // the SiliconFlow key is empty, `apiKey` stays empty and evaluation
+    // reports `missing_api_key` without making any request (d681465c parity).
+    apiKey = siliconflowApiKey;
     model = siliconflowModel || model || DEFAULT_SILICONFLOW_DECISION_MODEL;
   } else if (provider === 'aihubmix') {
     endpoint = endpoint || AIHUBMIX_DECISION_URL;
-    apiKey = aihubmixApiKey || apiKey;
+    // SECURITY: same cross-provider isolation as SiliconFlow.
+    apiKey = aihubmixApiKey;
     model = aihubmixModel || model || DEFAULT_AIHUBMIX_DECISION_MODEL;
   } else if (provider === 'custom') {
     endpoint = customUrl || endpoint;
@@ -203,6 +216,78 @@ export function normalizeDecisionGateSettings(raw: unknown): ExtendedDecisionGat
     ...(customApiKey ? { customApiKey } : {}),
     ...(customModel ? { customModel } : {}),
   };
+}
+
+export interface ResolvedDecisionGateEndpoint {
+  readonly provider: DecisionGateProvider;
+  readonly url: string;
+  readonly apiKey: string;
+  readonly model: string;
+}
+
+/**
+ * Resolves the effective endpoint/key/model for a decision-gate settings
+ * object with STRICT per-provider key isolation:
+ * - `siliconflow` uses ONLY `siliconflowApiKey` (never the OpenRouter `apiKey`).
+ * - `aihubmix` uses ONLY `aihubmixApiKey`.
+ * - `openrouter` uses `openrouterApiKey || apiKey` (legacy same-provider field).
+ * - `custom` uses `customApiKey || apiKey`; `default_preset` uses `apiKey`.
+ * An empty resolved key must be treated by callers as `missing_api_key`
+ * and NO request may be sent.
+ */
+export function resolveDecisionGateEndpoint(
+  settings: DecisionGateSettings & Partial<ExtendedDecisionGateSettings>,
+): ResolvedDecisionGateEndpoint {
+  const provider = settings.provider;
+  const endpoint = settings.endpoint.trim();
+  const model = settings.model.trim();
+  if (provider === 'siliconflow') {
+    return {
+      provider,
+      url: endpoint || SILICONFLOW_DECISION_URL,
+      apiKey: (settings.siliconflowApiKey ?? '').trim(),
+      model: (settings.siliconflowModel?.trim() || model || DEFAULT_SILICONFLOW_DECISION_MODEL),
+    };
+  }
+  if (provider === 'aihubmix') {
+    return {
+      provider,
+      url: endpoint || AIHUBMIX_DECISION_URL,
+      apiKey: (settings.aihubmixApiKey ?? '').trim(),
+      model: (settings.aihubmixModel?.trim() || model || DEFAULT_AIHUBMIX_DECISION_MODEL),
+    };
+  }
+  if (provider === 'openrouter') {
+    return {
+      provider,
+      url: endpoint || OPENROUTER_DECISIONS_URL_EXPORT,
+      apiKey: (settings.openrouterApiKey?.trim() || settings.apiKey.trim()),
+      model: (settings.openrouterModel?.trim() || model || DEFAULT_OPENROUTER_DECISION_MODEL),
+    };
+  }
+  if (provider === 'custom') {
+    return {
+      provider,
+      url: (settings.customUrl?.trim() || endpoint),
+      apiKey: (settings.customApiKey?.trim() || settings.apiKey.trim()),
+      model: (settings.customModel?.trim() || model),
+    };
+  }
+  return { provider, url: endpoint, apiKey: settings.apiKey.trim(), model };
+}
+
+/** Returns the strictly resolved API key for `settings` (see {@link resolveDecisionGateEndpoint}). */
+export function resolveDecisionGateApiKey(
+  settings: DecisionGateSettings & Partial<ExtendedDecisionGateSettings>,
+): string {
+  return resolveDecisionGateEndpoint(settings).apiKey;
+}
+
+/** Whether `settings` carries a usable key for its selected provider. */
+export function hasDecisionGateApiKey(
+  settings: DecisionGateSettings & Partial<ExtendedDecisionGateSettings>,
+): boolean {
+  return resolveDecisionGateApiKey(settings).length > 0;
 }
 
 function createAbortError(signal?: AbortSignal): Error {
@@ -379,10 +464,11 @@ export function parseDecisionGateResponse(
 }
 
 function buildDecisionGatePresetOverride(
-  settings: DecisionGateSettings,
+  settings: DecisionGateSettings & Partial<ExtendedDecisionGateSettings>,
 ): ApiPresetConfig | undefined {
-  const endpoint = settings.endpoint.trim();
-  const model = settings.model.trim();
+  const resolved = resolveDecisionGateEndpoint(settings);
+  const endpoint = resolved.url;
+  const model = resolved.model;
   if (!endpoint || !model) {
     return undefined;
   }
@@ -391,7 +477,7 @@ function buildDecisionGatePresetOverride(
     name: `Decision Gate (${settings.provider})`,
     protocol: 'openai',
     endpoint,
-    apiKey: settings.apiKey,
+    apiKey: resolved.apiKey,
     model,
     stream: false,
     reasoningEffort: 'false',
@@ -406,14 +492,17 @@ function buildDecisionGatePresetOverride(
   };
 }
 
-function stripMvuBlocksForGate(text: string): string {
+export function stripMvuBlocksForGate(text: string): string {
   return text.replace(/<UpdateVariable(?:\s[^>]*)?>[\s\S]*?<\/UpdateVariable\s*>/gi, '').trim();
 }
+
+/** Alias for Wave 3+ decision-test callers. */
+export const stripMvuBlocksForDecisionGate = stripMvuBlocksForGate;
 
 export interface EvaluateDecisionGateOptions {
   readonly content: string;
   readonly recentContext?: string;
-  readonly settings: DecisionGateSettings;
+  readonly settings: DecisionGateSettings & Partial<ExtendedDecisionGateSettings>;
   readonly aiGateway?: IAiGateway;
   readonly decisionClient?: DecisionApiClient;
   readonly fetchFn?: typeof fetch;
@@ -451,7 +540,10 @@ export async function evaluateDecisionGate(
 
   // Direct Decision/SystemOne providers
   if (DIRECT_DECISION_PROVIDERS.has(settings.provider)) {
-    const apiKey = settings.apiKey.trim();
+    // STRICT per-provider key isolation: e.g. SiliconFlow never receives the
+    // OpenRouter key. Empty resolved key => missing_api_key, no request sent.
+    const resolved = resolveDecisionGateEndpoint(settings);
+    const apiKey = resolved.apiKey;
     if (!apiKey) {
       return {
         shouldOptimize: true,
@@ -467,18 +559,33 @@ export async function evaluateDecisionGate(
     });
     const threshold = normalizeThreshold(settings.threshold);
     const cleaned = stripMvuBlocksForGate(content);
+    const requestConfig = {
+      url: resolved.url,
+      apiKey,
+      model: resolved.model,
+      timeoutMs: settings.timeoutMs,
+      ...(signal ? { signal } : {}),
+    };
 
-    const verdict = await client.judgeContentQuality(
-      {
-        url: settings.endpoint.trim(),
-        apiKey,
-        model: settings.model.trim(),
-        timeoutMs: settings.timeoutMs,
-        ...(signal ? { signal } : {}),
-      },
-      cleaned,
-      threshold,
-    );
+    // Correct d681465c protocol ({ state, instructions, criteria }) via
+    // postDecisionJson. `judgeContentQuality` in the recall client still
+    // builds { input, choices } and is only a fallback for stub clients
+    // that do not expose postDecisionJson.
+    let verdict: ContentQualityDecisionResult;
+    if (typeof client.postDecisionJson === 'function') {
+      const body = buildDecisionGateRequestBody(resolved.model, cleaned);
+      const res = await client.postDecisionJson(requestConfig, body);
+      verdict = !res.ok
+        ? {
+          kind: 'error',
+          fatal: res.fatal,
+          aborted: res.aborted,
+          message: res.error ?? '决策模型请求失败',
+        }
+        : interpretContentQualityDecisionResponse(res.payload, threshold);
+    } else {
+      verdict = await client.judgeContentQuality(requestConfig, cleaned, threshold);
+    }
 
     if (verdict.kind === 'error') {
       if (verdict.aborted || signal?.aborted) {

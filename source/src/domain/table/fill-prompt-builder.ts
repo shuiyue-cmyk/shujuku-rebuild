@@ -11,12 +11,20 @@
  */
 
 import { isAiFloor } from '../../core/ai-floor';
-import type { ChatMessageRecord } from '../../core/contracts';
+import type { ChatMessageRecord, ISqliteEngine, Logger } from '../../core/contracts';
 import { resolvePhysicalTableName } from '../../core/sheet-identity';
 import { generateFallbackDDL } from '../../core/sql-ddl';
+import {
+  NameMapper,
+  TemplateEvalContext,
+  evaluateDbSqlVariables,
+  evaluateIfBlocks,
+  evaluateNumericTags,
+} from '../../core/template-vars';
 import { getSortedSheets, isSheetKey, type TableCatalog, type TableCellValue, type TableSheet } from '../../core/table-model';
 import type { AiChatMessage, AiMessageRole, FillGroupPlan } from '../contracts';
 import { filterFlightModeHiddenRows } from './flight-mode';
+import { readNumericConfigExtra } from './sheet-extras';
 
 export interface BoundaryRulePair {
   readonly start: string;
@@ -55,6 +63,32 @@ export interface BuildTableFillMessagesOptions {
   readonly hiddenChronicleRowIds?: readonly string[];
   /** Optional inclusive upper bound on `chat` message indices (used for catch-up waves). */
   readonly maxContextMessageIndex?: number;
+  /**
+   * Optional inclusive lower bound on `chat` message indices. When provided,
+   * the conversation context is exactly this window (used for backlog waves
+   * so skipped/already-covered floors never enter the prompt).
+   */
+  readonly minContextMessageIndex?: number;
+  /**
+   * Native-tools mode: the configured prompt's main section is rewritten to
+   * require `table_sql` submissions (the caller must also mount
+   * `TABLE_FILL_NATIVE_TOOLS` on the gateway request).
+   */
+  readonly nativeToolsEnabled?: boolean;
+  // ── `core/template-vars` evaluation wiring (trusted template text only) ──
+  /** SQLite engine enabling `{[db...]}` / `{[sql...]}` evaluation. Omit to skip DB variables. */
+  readonly sqliteEngine?: ISqliteEngine;
+  /** Name mapper for DB variables; defaults to `NameMapper.fromCatalog(effectiveCatalog)` when an engine is given. */
+  readonly nameMapper?: NameMapper;
+  /** Shared per-fill variable store; a fresh one is created per call when omitted. */
+  readonly templateCtx?: TemplateEvalContext;
+  /** Seed match text for `<if seed/keyword/regex>`; defaults to the selected `$1` context raw text. */
+  readonly seedContent?: string;
+  /** Set `false` to skip all template evaluation (e.g. promptTemplateSettings.enabled === false). */
+  readonly promptTemplateEnabled?: boolean;
+  readonly maxNestingDepth?: number;
+  readonly rng?: () => number;
+  readonly logger?: Logger;
 }
 
 const DEFAULT_SYSTEM_PROMPT = [
@@ -70,6 +104,56 @@ const DEFAULT_SYSTEM_PROMPT = [
   '6. NEVER output transaction statements (BEGIN/COMMIT/ROLLBACK) or DDL statements (CREATE/ALTER/DROP).',
   '7. If no table needs changes, output `<tableEdit></tableEdit>`.',
 ].join('\n');
+
+const TABLE_SQL_TOOL_SECTION = `分析完成后，有修改时必须调用 table_sql 工具提交，可以分批提交：
+- sql 参数填写本批新增的完整语句，只允许 INSERT / UPDATE / DELETE，例如：
+INSERT INTO table_name (col1, col2) VALUES ('值1', '值2');
+UPDATE table_name SET col1 = '新值' WHERE row_id = 1;
+DELETE FROM table_name WHERE row_id = 2;
+- 收到回执后，逐表对照原任务、正文和表格规则核对遗漏（包括必要的纪要）。后续只提交尚未接收的修改。
+- 各表按自身规则填写。无需更新的表省略，允许留空且没有填写依据的表或字段保留原样。
+- 确认没有待提交的修改时，单独调用 table_fill_done（confirmed 填 true）。整批无需修改时，首轮直接调用 table_fill_done。
+- 表格修改只能通过 table_sql 工具提交，正文中不要再写任何 SQL。`;
+
+const DEFAULT_SYSTEM_PROMPT_TOOLS = [
+  'You are the UnbirthDB SQL table-fill assistant.',
+  'Read the background setting, recent conversation context, and current table data, then submit changes only through native tools.',
+  '',
+  'Rules:',
+  '1. Only mutate the listed target tables using their exact physical table names and column names from the DDL.',
+  '2. Strictly obey each table\'s DDL constraints and sourceData note / initNode / insertNode / updateNode / deleteNode instructions. Note rules take highest priority.',
+  '3. For INSERT: explicitly list business columns and NEVER include `row_id` (the system assigns stable `row_id` values automatically).',
+  '4. For UPDATE and DELETE: ALWAYS include a `WHERE` clause (preferring unique/business-key columns specified by the Note or `WHERE row_id = N` using the exact `row_id` shown in the table data).',
+  '5. NEVER output transaction statements (BEGIN/COMMIT/ROLLBACK) or DDL statements (CREATE/ALTER/DROP) in tool arguments.',
+  '6. If no table needs changes, call table_fill_done without submitting SQL.',
+  '',
+  TABLE_SQL_TOOL_SECTION,
+].join('\n');
+
+/**
+ * Rewrites a trusted prompt segment's output section into the native-tools
+ * variant (legacy `buildTableSqlToolPrompt_ACU` semantics): the
+ * `## 输出格式（严格执行）` … `## 关键规则` span is replaced with the tool
+ * submission section, keeping the segment's `<thought>` steps. Content
+ * without both markers is returned unchanged (callers still mount the tools,
+ * and the text fallback path remains available if the model replies in prose).
+ */
+export function buildTableSqlToolPrompt(content: string): string {
+  if (!content.trim()) return content;
+  const thoughtStart = content.indexOf('<thought>');
+  const thoughtEnd = content.indexOf('</thought>', thoughtStart);
+  if (thoughtStart < 0 || thoughtEnd < 0) return content;
+  const steps = content.slice(thoughtStart + '<thought>'.length, thoughtEnd).trim();
+  const sectionStart = content.indexOf('## 输出格式（严格执行）');
+  const sectionEnd = content.indexOf('## 关键规则', sectionStart);
+  if (sectionStart < 0 || sectionEnd < 0) return content;
+  const section = `## 输出格式（严格执行）\n\n先在正文中完成分析，可写在 <thought></thought> 内：\n${steps}\n\n${TABLE_SQL_TOOL_SECTION}\n\n`;
+  const replaced = `${content.slice(0, sectionStart)}${section}${content.slice(sectionEnd)}`;
+  return replaced.replace(
+    '现在开始按此格式执行填表任务。',
+    '现在开始分析，提交需要的修改，并在核对后调用 table_fill_done 结束本轮。',
+  );
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -300,15 +384,23 @@ export function applyContextBoundaryRules(
   return working.trim();
 }
 
+export const DEFAULT_FILL_CONTEXT_DEPTH = 3;
+
 /**
  * Selects conversation messages respecting AI-floor `contextDepth`
  * (counted strictly with `isAiFloor`).
+ *
+ * - `contextDepth` of 0/undefined falls back to {@link DEFAULT_FILL_CONTEXT_DEPTH}
+ *   (legacy `autoUpdateThreshold || 3`) — never to the whole chat history.
+ * - `minContextMessageIndex`, when provided, selects exactly
+ *   `[min, max]` (explicit backlog-wave windows) regardless of depth.
  */
 export function selectContextMessages(
   chat: readonly ChatMessageRecord[],
   options: {
     readonly contextDepth?: number;
     readonly maxContextMessageIndex?: number;
+    readonly minContextMessageIndex?: number;
   } = {},
 ): ChatMessageRecord[] {
   if (chat.length === 0) return [];
@@ -318,17 +410,18 @@ export function selectContextMessages(
       : chat.length - 1;
   if (upperBound < 0) return [];
 
+  if (options.minContextMessageIndex !== undefined && Number.isInteger(options.minContextMessageIndex)) {
+    const lowerBound = Math.max(0, Math.min(options.minContextMessageIndex, upperBound + 1));
+    return chat.slice(lowerBound, upperBound + 1).filter(msg => !msg.is_system);
+  }
+
   const sliced = chat.slice(0, upperBound + 1);
 
   const rawDepth = options.contextDepth;
   const depth =
-    rawDepth !== undefined && Number.isFinite(rawDepth) && rawDepth >= 0
+    rawDepth !== undefined && Number.isFinite(rawDepth) && rawDepth > 0
       ? Math.floor(rawDepth)
-      : 0;
-
-  if (depth === 0) {
-    return sliced.filter(msg => !msg.is_system);
-  }
+      : DEFAULT_FILL_CONTEXT_DEPTH;
 
   let aiSeen = 0;
   let startIdx = 0;
@@ -386,10 +479,50 @@ function formatCellList(values: readonly TableCellValue[]): string {
  * physical SQLite table name, DDL, headers, ALL existing rows with `row_id`s,
  * and `sourceData` guidance nodes (`note`, `initNode`, `insertNode`, `updateNode`, `deleteNode`).
  */
+export interface SerializeSheetsTemplateEval {
+  readonly engine?: ISqliteEngine;
+  readonly nameMapper?: NameMapper;
+  readonly ctx?: TemplateEvalContext;
+  readonly logger?: Logger;
+  readonly rng?: () => number;
+}
+
+function renderSendRowsSqlTemplate(
+  sheet: TableSheet,
+  templateEval: SerializeSheetsTemplateEval | undefined,
+): string | null {
+  const template = sheet.updateConfig.sendRowsSqlTemplate;
+  if (!template || !template.trim()) return null;
+  // Hidden physical columns cannot be proven safe against a custom SQL
+  // projection (legacy guard): fall back to the normal row listing.
+  if (sheet.sourceData.hiddenPhysicalColumns && sheet.sourceData.hiddenPhysicalColumns.length > 0) {
+    return null;
+  }
+  if (!templateEval?.engine || !templateEval.nameMapper) return null;
+  try {
+    const rendered = evaluateDbSqlVariables(template, {
+      engine: templateEval.engine,
+      nameMapper: templateEval.nameMapper,
+      ctx: templateEval.ctx ?? new TemplateEvalContext(),
+      logger: templateEval.logger,
+      rng: templateEval.rng,
+    }).trim();
+    return rendered.length > 0 ? rendered : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSendLatestRows(sheet: TableSheet): number {
+  const raw = readNumericConfigExtra(sheet.updateConfig, 'sendLatestRows');
+  return raw !== undefined && raw > 0 ? Math.floor(raw) : 0;
+}
+
 export function serializeTargetSheetsForFill(
   group: FillGroupPlan,
   catalog: TableCatalog,
   physicalTableNames?: ReadonlyMap<string, string>,
+  templateEval?: SerializeSheetsTemplateEval,
 ): string {
   const sections: string[] = [];
 
@@ -413,11 +546,25 @@ export function serializeTargetSheetsForFill(
     ];
 
     const dataRows = sheet.content.slice(1);
-    if (dataRows.length === 0) {
+    const renderedTemplateRows = renderSendRowsSqlTemplate(sheet, templateEval);
+    if (renderedTemplateRows !== null) {
+      lines.push(`Rows (${dataRows.length}) [sendRowsSqlTemplate]:`);
+      lines.push(renderedTemplateRows);
+    } else if (dataRows.length === 0) {
       lines.push('Rows (0): (empty)');
     } else {
+      // `sendLatestRows` (legacy per-sheet extra): fixed summary tables
+      // always show all visible rows; other tables may be windowed.
+      const isFixedSummaryTable = sheet.name === '纪要表' || sheet.name === '总结表';
+      const sendLatestRows = isFixedSummaryTable ? 0 : resolveSendLatestRows(sheet);
+      const visibleRows = sendLatestRows > 0 && dataRows.length > sendLatestRows
+        ? dataRows.slice(-sendLatestRows)
+        : dataRows;
       lines.push(`Rows (${dataRows.length}):`);
-      for (const row of dataRows) {
+      if (visibleRows.length < dataRows.length) {
+        lines.push(`  (showing latest ${visibleRows.length} of ${dataRows.length} entries; sendLatestRows=${sendLatestRows})`);
+      }
+      for (const row of visibleRows) {
         lines.push(`  ${formatCellList(row)}`);
       }
     }
@@ -463,85 +610,231 @@ function serializeSingleSheetForPlaceholder(
   if (dataRows.length === 0) {
     lines.push('Rows (0): (empty)');
   } else {
+    const isFixedSummaryTable = sheet.name === '纪要表' || sheet.name === '总结表';
+    const sendLatestRows = isFixedSummaryTable ? 0 : resolveSendLatestRows(sheet);
+    const visibleRows = sendLatestRows > 0 && dataRows.length > sendLatestRows
+      ? dataRows.slice(-sendLatestRows)
+      : dataRows;
     lines.push(`Rows (${dataRows.length}):`);
-    for (const row of dataRows) {
+    if (visibleRows.length < dataRows.length) {
+      lines.push(`  (showing latest ${visibleRows.length} of ${dataRows.length} entries; sendLatestRows=${sendLatestRows})`);
+    }
+    for (const row of visibleRows) {
       lines.push(`  ${formatCellList(row)}`);
     }
   }
   return lines.join('\n');
 }
 
-interface SubstitutionResult {
-  readonly text: string;
+interface PlaceholderValues {
+  readonly tablesText: string;
+  readonly contextText: string;
+  readonly worldbookText: string;
+  readonly nonDbWorldbookText: string;
+  readonly lastPlotHistory: string;
+  readonly extraHint: string;
+  readonly userLabel: string;
+  readonly characterDescription: string;
+  readonly tableTextsByName: ReadonlyMap<string, string>;
+}
+
+interface PlaceholderFlags {
   readonly usedTables: boolean;
   readonly usedContext: boolean;
   readonly usedWorldbook: boolean;
   readonly usedExtraHint: boolean;
+  readonly usedCharDescription: boolean;
+  readonly usedPlotHistory: boolean;
+  readonly usedUser: boolean;
 }
 
-function substitutePlaceholders(
-  template: string,
-  values: {
-    readonly tablesText: string;
-    readonly contextText: string;
-    readonly worldbookText: string;
-    readonly nonDbWorldbookText: string;
-    readonly lastPlotHistory: string;
-    readonly extraHint: string;
-    readonly userLabel: string;
-    readonly characterDescription: string;
-    readonly tableTextsByName: ReadonlyMap<string, string>;
-  },
-): SubstitutionResult {
-  const usedTables = template.includes('$0');
-  const usedContext = template.includes('$1');
-  const usedWorldbook = template.includes('$4') || template.includes('$9');
-  const usedExtraHint = template.includes('$8');
+const PLACEHOLDER_PATTERN = /\$(0|1|4|6|8|9|U|C)(?![0-9A-Za-z_])/g;
 
-  let text = template
-    .split('$0').join(values.tablesText)
-    .split('$1').join(values.contextText)
-    .split('$4').join(values.worldbookText)
-    .split('$6').join(values.lastPlotHistory)
-    .split('$8').join(values.extraHint)
-    .split('$9').join(values.nonDbWorldbookText)
-    .split('$U').join(values.userLabel)
-    .split('$C').join(values.characterDescription);
+function placeholderUsed(template: string, token: string): boolean {
+  PLACEHOLDER_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PLACEHOLDER_PATTERN.exec(template)) !== null) {
+    if (match[1] === token) return true;
+  }
+  return false;
+}
 
-  if (text.includes('{{')) {
-    for (const [tableName, tableText] of values.tableTextsByName.entries()) {
-      const token = `{{${tableName}}}`;
-      if (text.includes(token)) {
-        text = text.split(token).join(tableText);
-      }
-    }
+interface ProtectedTemplate {
+  readonly text: string;
+  readonly flags: PlaceholderFlags;
+  restore(text: string): string;
+}
+
+/**
+ * Single-pass placeholder protection (legacy nonce semantics): `$0/$1/...`
+ * and trusted-template `{{表名}}` tokens are replaced by nonce sentinels so
+ * injected untrusted values (table data, chat text, worldbook entries) can
+ * never be re-scanned as placeholders or template syntax. The template text
+ * may then safely go through `core/template-vars` evaluation; nonces are
+ * restored afterwards. `{{表名}}` tokens are only recognized in the original
+ * trusted template, never in injected content.
+ */
+function protectPlaceholders(template: string, values: PlaceholderValues): ProtectedTemplate {
+  const flags: PlaceholderFlags = {
+    usedTables: placeholderUsed(template, '0'),
+    usedContext: placeholderUsed(template, '1'),
+    usedWorldbook: placeholderUsed(template, '4') || placeholderUsed(template, '9'),
+    usedExtraHint: placeholderUsed(template, '8'),
+    usedCharDescription: placeholderUsed(template, 'C'),
+    usedPlotHistory: placeholderUsed(template, '6'),
+    usedUser: placeholderUsed(template, 'U'),
+  };
+
+  const byToken: Record<string, string> = {
+    '0': values.tablesText,
+    '1': values.contextText,
+    '4': values.worldbookText,
+    '6': values.lastPlotHistory,
+    '8': values.extraHint,
+    '9': values.nonDbWorldbookText,
+    'U': values.userLabel,
+    'C': values.characterDescription,
+  };
+
+  let noncePrefix = '\u0000UDBFILL';
+  const allValues = [...Object.values(byToken), ...values.tableTextsByName.values()];
+  while (
+    template.includes(noncePrefix)
+    || allValues.some(value => value.includes(noncePrefix))
+  ) {
+    noncePrefix += 'X';
   }
 
-  return { text, usedTables, usedContext, usedWorldbook, usedExtraHint };
+  const stored: string[] = [];
+  const nonceFor = (value: string): string => {
+    const idx = stored.length;
+    stored.push(value);
+    return `${noncePrefix}${idx}\u0000`;
+  };
+
+  PLACEHOLDER_PATTERN.lastIndex = 0;
+  let protectedText = template.replace(PLACEHOLDER_PATTERN, (_match, token: string) => {
+    return nonceFor(byToken[token] ?? '');
+  });
+
+  // `{{表名}}` tokens are scanned from the trusted template only.
+  const seenTokens = new Set<string>();
+  for (const match of template.matchAll(/\{\{([^{}]+)\}\}/g)) {
+    const rawToken = match[0];
+    if (seenTokens.has(rawToken)) continue;
+    seenTokens.add(rawToken);
+    const name = match[1] ?? '';
+    const tableText = values.tableTextsByName.get(name) ?? values.tableTextsByName.get(name.trim());
+    if (tableText === undefined) continue;
+    protectedText = protectedText.split(rawToken).join(nonceFor(tableText));
+  }
+
+  const restore = (text: string): string => {
+    let restored = text;
+    for (let idx = 0; idx < stored.length; idx += 1) {
+      restored = restored.split(`${noncePrefix}${idx}\u0000`).join(stored[idx] ?? '');
+    }
+    return restored;
+  };
+
+  return { text: protectedText, flags, restore };
+}
+
+interface FillTemplateEvalConfig {
+  readonly engine?: ISqliteEngine;
+  readonly nameMapper?: NameMapper;
+  readonly ctx: TemplateEvalContext;
+  readonly seedContent: string;
+  readonly plotContent: string;
+  readonly enabled: boolean;
+  readonly maxNestingDepth?: number;
+  readonly rng?: () => number;
+  readonly logger?: Logger;
+  readonly catalog?: TableCatalog;
+}
+
+/**
+ * Evaluates trusted template text through `core/template-vars` in legacy
+ * order: numeric tags (`<random>/<calc>/<max>/<min>`) → DB/SQL variables →
+ * `<if>` blocks. Injected values are nonce-protected at this point, so only
+ * the user-authored template is interpreted. Catalog-based lookups use the
+ * flight-mode-projected catalog.
+ */
+function evaluateFillTemplateText(text: string, config: FillTemplateEvalConfig): string {
+  if (!config.enabled || !text) return text;
+  try {
+    let output = evaluateNumericTags(text, config.ctx, config.rng, {
+      catalog: config.catalog,
+      logger: config.logger,
+    });
+    if (config.engine && config.nameMapper) {
+      output = evaluateDbSqlVariables(output, {
+        engine: config.engine,
+        nameMapper: config.nameMapper,
+        ctx: config.ctx,
+        logger: config.logger,
+        rng: config.rng,
+      });
+    }
+    output = evaluateIfBlocks(output, {
+      seedContent: config.seedContent,
+      plotContent: config.plotContent,
+      catalog: config.catalog,
+      ctx: config.ctx,
+      engine: config.engine,
+      nameMapper: config.nameMapper,
+      maxNestingDepth: config.maxNestingDepth,
+      rng: config.rng,
+      logger: config.logger,
+    });
+    return output;
+  } catch (error: unknown) {
+    config.logger?.warn(
+      `[fill-prompt-builder] Template evaluation failed, keeping protected template: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return text;
+  }
+}
+
+function renderProtectedSegment(
+  rawTemplate: string,
+  values: PlaceholderValues,
+  templateConfig: FillTemplateEvalConfig,
+): { text: string; flags: PlaceholderFlags } {
+  const protectedTemplate = protectPlaceholders(rawTemplate, values);
+  const evaluated = evaluateFillTemplateText(protectedTemplate.text, templateConfig);
+  return { text: protectedTemplate.restore(evaluated), flags: protectedTemplate.flags };
 }
 
 function buildFallbackSupplementalBlocks(
-  flags: {
-    readonly usedTables: boolean;
-    readonly usedContext: boolean;
-    readonly usedWorldbook: boolean;
-    readonly usedExtraHint: boolean;
-  },
+  flags: PlaceholderFlags,
   values: {
     readonly tablesText: string;
     readonly contextText: string;
     readonly worldbookText: string;
     readonly extraHint: string;
     readonly characterDescription: string;
+    readonly lastPlotHistory: string;
+    readonly userLabel: string;
   },
 ): string[] {
   const blocks: string[] = [];
 
-  if (!flags.usedWorldbook && (values.worldbookText || values.characterDescription)) {
+  // Background fallbacks are independent per placeholder: using `$4` without
+  // `$C` (or vice versa) must not silently drop the other channel.
+  const missingChar = !flags.usedCharDescription && values.characterDescription;
+  const missingWorldbook = !flags.usedWorldbook && values.worldbookText;
+  const missingUser = !flags.usedUser && values.userLabel;
+  if (missingChar || missingWorldbook || missingUser) {
     const bgParts: string[] = [];
-    if (values.characterDescription) bgParts.push(values.characterDescription);
-    if (values.worldbookText) bgParts.push(values.worldbookText);
+    if (missingChar) bgParts.push(values.characterDescription);
+    if (missingWorldbook) bgParts.push(values.worldbookText);
+    if (missingUser) bgParts.push(`用户：${values.userLabel}`);
     blocks.push(`<背景设定>\n${bgParts.join('\n\n')}\n</背景设定>`);
+  }
+
+  if (!flags.usedPlotHistory && values.lastPlotHistory) {
+    blocks.push(`<上轮剧情规划>\n${values.lastPlotHistory}\n</上轮剧情规划>`);
   }
 
   if (!flags.usedContext && values.contextText) {
@@ -559,6 +852,28 @@ function buildFallbackSupplementalBlocks(
   return blocks;
 }
 
+const NO_PLACEHOLDER_FLAGS: PlaceholderFlags = {
+  usedTables: false,
+  usedContext: false,
+  usedWorldbook: false,
+  usedExtraHint: false,
+  usedCharDescription: false,
+  usedPlotHistory: false,
+  usedUser: false,
+};
+
+function mergePlaceholderFlags(target: PlaceholderFlags, source: PlaceholderFlags): PlaceholderFlags {
+  return {
+    usedTables: target.usedTables || source.usedTables,
+    usedContext: target.usedContext || source.usedContext,
+    usedWorldbook: target.usedWorldbook || source.usedWorldbook,
+    usedExtraHint: target.usedExtraHint || source.usedExtraHint,
+    usedCharDescription: target.usedCharDescription || source.usedCharDescription,
+    usedPlotHistory: target.usedPlotHistory || source.usedPlotHistory,
+    usedUser: target.usedUser || source.usedUser,
+  };
+}
+
 /**
  * Builds production-grade `AiChatMessage[]` for table-fill AI requests.
  */
@@ -571,64 +886,100 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
   const contextMessages = selectContextMessages(options.chat, {
     contextDepth: options.contextDepth ?? options.group.contextDepth,
     maxContextMessageIndex: options.maxContextMessageIndex,
+    minContextMessageIndex: options.minContextMessageIndex,
   });
 
-  const worldbookText = (options.worldbookText ?? '').trim();
-  const nonDbWorldbookText =
+  const rawWorldbookText = (options.worldbookText ?? '').trim();
+  const rawNonDbWorldbookText =
     options.nonDbWorldbookText !== undefined
       ? options.nonDbWorldbookText.trim()
-      : worldbookText;
-  const personaText = (options.personaDescription ?? '').trim();
-  const userNameText = (options.userName ?? '').trim();
-  const userLabel = personaText || userNameText;
+      : rawWorldbookText;
+  const rawPersonaText = (options.personaDescription ?? '').trim();
+  const rawUserNameText = (options.userName ?? '').trim();
+  const rawUserLabel = rawPersonaText || rawUserNameText;
+  const rawLastPlotHistory = (options.lastPlotHistory ?? '').trim();
+  const rawExtraHint = (options.extraHint ?? '').trim();
+  const rawCharacterDescription = (options.characterDescription ?? '').trim();
+
+  // Shared template context across segments of this fill (legacy semantics):
+  // numeric/DB variables defined in one segment are visible to later ones.
+  const templateCtx = options.templateCtx ?? new TemplateEvalContext();
+  const nameMapper = options.nameMapper
+    ?? (options.sqliteEngine ? NameMapper.fromCatalog(effectiveCatalog) : undefined);
+  const seedContent = options.seedContent
+    ?? contextMessages
+      .map(msg => (typeof msg.mes === 'string' ? msg.mes : String(msg.mes ?? '')))
+      .join('\n');
+  const templateConfig: FillTemplateEvalConfig = {
+    engine: options.sqliteEngine,
+    nameMapper,
+    ctx: templateCtx,
+    seedContent,
+    plotContent: rawLastPlotHistory,
+    enabled: options.promptTemplateEnabled !== false,
+    maxNestingDepth: options.maxNestingDepth,
+    rng: options.rng,
+    logger: options.logger,
+    catalog: effectiveCatalog,
+  };
+
+  // Exclude rules apply to every injected channel (legacy
+  // `filterTableInjectedContent` parity); extract rules remain chat-only
+  // because `$1` is the only channel with extract semantics in the legacy
+  // pipeline — applying extract to table/worldbook text would gut it.
+  const applyExcludeOnly = (text: string): string =>
+    options.tableContextExcludeRules && options.tableContextExcludeRules.length > 0
+      ? applyContextBoundaryRules(text, undefined, options.tableContextExcludeRules)
+      : text;
 
   const tableTextsByName = new Map<string, string>();
   for (const { sheetKey, sheet } of getSortedSheets(effectiveCatalog)) {
     if (sheet.name && !tableTextsByName.has(sheet.name)) {
       tableTextsByName.set(
         sheet.name,
-        serializeSingleSheetForPlaceholder(sheetKey, sheet, options.physicalTableNames),
+        applyExcludeOnly(
+          serializeSingleSheetForPlaceholder(sheetKey, sheet, options.physicalTableNames),
+        ),
       );
     }
   }
 
-  const values = {
-    tablesText: serializeTargetSheetsForFill(
+  const values: PlaceholderValues = {
+    tablesText: applyExcludeOnly(serializeTargetSheetsForFill(
       options.group,
       effectiveCatalog,
       options.physicalTableNames,
-    ),
+      { engine: options.sqliteEngine, nameMapper, ctx: templateCtx, logger: options.logger, rng: options.rng },
+    )),
     contextText: formatConversationContext(
       contextMessages,
       options.tableContextExtractRules,
       options.tableContextExcludeRules,
     ),
-    worldbookText,
-    nonDbWorldbookText,
-    lastPlotHistory: (options.lastPlotHistory ?? '').trim(),
-    extraHint: (options.extraHint ?? '').trim(),
-    userLabel,
-    characterDescription: (options.characterDescription ?? '').trim(),
+    worldbookText: applyExcludeOnly(rawWorldbookText),
+    nonDbWorldbookText: applyExcludeOnly(rawNonDbWorldbookText),
+    lastPlotHistory: applyExcludeOnly(rawLastPlotHistory),
+    extraHint: applyExcludeOnly(rawExtraHint),
+    userLabel: applyExcludeOnly(rawUserLabel),
+    characterDescription: applyExcludeOnly(rawCharacterDescription),
     tableTextsByName,
   };
+
+  const nativeToolsEnabled = options.nativeToolsEnabled === true;
+  const maybeToolTransform = (content: string): string =>
+    nativeToolsEnabled ? buildTableSqlToolPrompt(content) : content;
 
   // 1. User-configured segment array prompt (`charCardPrompt`)
   if (Array.isArray(options.charCardPrompt) && options.charCardPrompt.length > 0) {
     const messages: AiChatMessage[] = [];
-    let usedTables = false;
-    let usedContext = false;
-    let usedWorldbook = false;
-    let usedExtraHint = false;
+    let flags = NO_PLACEHOLDER_FLAGS;
 
     for (const seg of options.charCardPrompt) {
       const rawContent = typeof seg.content === 'string' ? seg.content : '';
       if (!rawContent) continue;
-      const sub = substitutePlaceholders(rawContent, values);
-      usedTables = usedTables || sub.usedTables;
-      usedContext = usedContext || sub.usedContext;
-      usedWorldbook = usedWorldbook || sub.usedWorldbook;
-      usedExtraHint = usedExtraHint || sub.usedExtraHint;
-      const trimmed = sub.text.trim();
+      const rendered = renderProtectedSegment(maybeToolTransform(rawContent), values, templateConfig);
+      flags = mergePlaceholderFlags(flags, rendered.flags);
+      const trimmed = rendered.text.trim();
       if (!trimmed) continue;
       messages.push({
         role: normalizeAiRole(seg.role),
@@ -636,10 +987,7 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
       });
     }
 
-    const missing = buildFallbackSupplementalBlocks(
-      { usedTables, usedContext, usedWorldbook, usedExtraHint },
-      values,
-    );
+    const missing = buildFallbackSupplementalBlocks(flags, values);
     if (missing.length > 0) {
       messages.push({ role: 'user', content: missing.join('\n\n') });
     }
@@ -650,11 +998,15 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
 
   // 2. User-configured string prompt (`charCardPrompt`)
   if (typeof options.charCardPrompt === 'string' && options.charCardPrompt.trim().length > 0) {
-    const sub = substitutePlaceholders(options.charCardPrompt, values);
+    const rendered = renderProtectedSegment(
+      maybeToolTransform(options.charCardPrompt),
+      values,
+      templateConfig,
+    );
     const messages: AiChatMessage[] = [
-      { role: 'system', content: sub.text.trim() },
+      { role: 'system', content: rendered.text.trim() },
     ];
-    const missing = buildFallbackSupplementalBlocks(sub, values);
+    const missing = buildFallbackSupplementalBlocks(rendered.flags, values);
     if (missing.length > 0) {
       messages.push({ role: 'user', content: missing.join('\n\n') });
     }
@@ -662,21 +1014,15 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
   }
 
   // 3. Default production SQL table-fill prompt
-  const userBlocks = buildFallbackSupplementalBlocks(
-    {
-      usedTables: false,
-      usedContext: false,
-      usedWorldbook: false,
-      usedExtraHint: false,
-    },
-    values,
-  );
+  const userBlocks = buildFallbackSupplementalBlocks(NO_PLACEHOLDER_FLAGS, values);
   userBlocks.push(
-    'Please output only valid SQLite INSERT/UPDATE/DELETE statements inside <tableEdit>...</tableEdit>.',
+    nativeToolsEnabled
+      ? 'Please submit changes only via the table_sql native tool, then finish by calling table_fill_done.'
+      : 'Please output only valid SQLite INSERT/UPDATE/DELETE statements inside <tableEdit>...</tableEdit>.',
   );
 
   return [
-    { role: 'system', content: DEFAULT_SYSTEM_PROMPT },
+    { role: 'system', content: nativeToolsEnabled ? DEFAULT_SYSTEM_PROMPT_TOOLS : DEFAULT_SYSTEM_PROMPT },
     { role: 'user', content: userBlocks.join('\n\n') },
   ];
 }

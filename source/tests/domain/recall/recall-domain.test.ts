@@ -259,11 +259,12 @@ describe('recall-plot-bridge & RecallDomainService', () => {
       expect(abortOutcome).toEqual({ kind: 'aborted' });
     });
 
-    it('returns error when model engine runs with default_preset without injected aiGateway', async () => {
+    it('degrades to fixed rows (not error) when model engine runs with default_preset without injected aiGateway', async () => {
       const settings = makeSettingsDomain({
         enabled: true,
         engine: 'model',
         provider: 'default_preset',
+        maxRecallCount: 0,
       });
       const service = new RecallDomainService({ settings });
 
@@ -271,8 +272,30 @@ describe('recall-plot-bridge & RecallDomainService', () => {
         userInput: '码头',
         catalog: sampleCatalog,
       });
-      expect(res.status).toBe('error');
-      expect(res.error).toContain('AI 网关');
+      // Graceful degradation: fixed rows are kept and the host sends as-is.
+      expect(res.status).toBe('ok');
+      expect(res.codes).toEqual(['AM0001', 'AM0002', 'AM0003']);
+    });
+
+    it('returns graceful skipped (not error) when the chronicle table is missing or empty', async () => {
+      const settings = makeSettingsDomain({ enabled: true, engine: 'local' });
+      const service = new RecallDomainService({ settings });
+
+      const missing = await service.runRecallDetailed({ userInput: '码头', catalog: null });
+      expect(missing.status).toBe('skipped');
+      expect(missing.skipped).toBe(true);
+      expect(missing.skipReason).toBe('table_unavailable');
+      expect(missing.warning).toContain('跳过');
+      expect(missing.formattedBlock).toBe('');
+
+      const legacy = await service.runRecall({ userInput: '码头', catalog: null });
+      expect(legacy.status).toBe('empty');
+      expect(legacy.skipped).toBe(true);
+
+      const headerOnly = makeCatalog([['row_id', '编码索引', '概要', '纪要', '召回标签']]);
+      const empty = await service.runRecallDetailed({ userInput: '码头', catalog: headerOnly });
+      expect(empty.status).toBe('skipped');
+      expect(empty.skipReason).toBe('no_rows');
     });
 
     it('stops cleanly after dispose()', async () => {

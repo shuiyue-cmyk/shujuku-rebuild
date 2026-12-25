@@ -6,7 +6,6 @@
  */
 
 import {
-  deepCloneTableCatalog,
   getSortedSheets,
   type GlobalInjectionConfig,
   type PlacementConfig,
@@ -16,6 +15,7 @@ import {
   type TableRow,
   type TableSheet,
 } from '../../core/table-model';
+import { cloneCatalogPreservingExtras } from './sheet-extras';
 
 const SUMMARY_NAME_PATTERN = /纪要|大纲|总结|编年史|summary|chronicle|outline/i;
 
@@ -305,20 +305,26 @@ function parsePositiveInt(raw: TableCellValue | undefined): number | null {
  * - repairs missing or duplicate `row_id` values at column 0
  */
 export function repairCatalogIntegrity(catalog: TableCatalog): CatalogRepairResult {
-  const repaired = deepCloneTableCatalog(catalog);
+  const repaired = cloneCatalogPreservingExtras(catalog);
   const repairs: string[] = [];
 
   repairMate(repaired, repairs);
 
   const sortedEntries = getSortedSheets(repaired);
   let fallbackOrderNo = 0;
+  const usedOrderNos = new Set<number>();
 
   for (const { sheetKey, sheet } of sortedEntries) {
-    // Repair orderNo
+    // Repair orderNo, including duplicates: orderNo must be unique per sheet
+    // for stable display ordering.
     if (typeof sheet.orderNo !== 'number' || !Number.isFinite(sheet.orderNo) || sheet.orderNo < 0) {
       sheet.orderNo = fallbackOrderNo;
       repairs.push(`${sheetKey}: assigned valid orderNo=${fallbackOrderNo}.`);
+    } else if (usedOrderNos.has(Math.floor(sheet.orderNo))) {
+      sheet.orderNo = fallbackOrderNo;
+      repairs.push(`${sheetKey}: reassigned duplicate orderNo to ${fallbackOrderNo}.`);
     }
+    usedOrderNos.add(Math.floor(sheet.orderNo));
     fallbackOrderNo = Math.max(fallbackOrderNo, Math.floor(sheet.orderNo)) + 1;
 
     // Repair missing/empty header row
@@ -335,12 +341,39 @@ export function repairCatalogIntegrity(catalog: TableCatalog): CatalogRepairResu
     }
 
     const headerRow = sheet.content[0]!;
-    const headerWidth = Math.max(1, headerRow.length);
     for (let c = 0; c < headerRow.length; c += 1) {
       if (headerRow[c] === undefined) {
         headerRow[c] = null;
       }
     }
+
+    // Rows wider than the header carry real cell data: extend the header
+    // with synthesized names instead of silently discarding trailing cells.
+    let maxRowWidth = headerRow.length;
+    for (let r = 1; r < sheet.content.length; r += 1) {
+      const candidate = sheet.content[r];
+      if (Array.isArray(candidate) && candidate.length > maxRowWidth) {
+        maxRowWidth = candidate.length;
+      }
+    }
+    let extendedHeaderCount = 0;
+    if (maxRowWidth > headerRow.length) {
+      const existingHeaderTexts = new Set(
+        headerRow.map(cell => (cell === null || cell === undefined ? '' : String(cell).trim())),
+      );
+      for (let c = headerRow.length; c < maxRowWidth; c += 1) {
+        let name = `溢出列${c - headerRow.length + 1}`;
+        let suffix = 1;
+        while (existingHeaderTexts.has(name)) {
+          suffix += 1;
+          name = `溢出列${c - headerRow.length + 1}_${suffix}`;
+        }
+        existingHeaderTexts.add(name);
+        headerRow.push(name);
+        extendedHeaderCount += 1;
+      }
+    }
+    const headerWidth = Math.max(1, headerRow.length);
 
     // Track existing valid row_ids to allocate non-colliding integer IDs.
     let maxIntId = 0;
@@ -371,7 +404,6 @@ export function repairCatalogIntegrity(catalog: TableCatalog): CatalogRepairResu
 
     const usedIds = new Set<string>();
     let paddedCount = 0;
-    let trimmedCount = 0;
     let repairedIdCount = 0;
 
     for (let r = 1; r < sheet.content.length; r += 1) {
@@ -387,10 +419,9 @@ export function repairCatalogIntegrity(catalog: TableCatalog): CatalogRepairResu
           row.push(null);
         }
         paddedCount += 1;
-      } else if (row.length > headerWidth) {
-        row.length = headerWidth;
-        trimmedCount += 1;
       }
+      // Rows can no longer exceed headerWidth: the header was extended above
+      // to cover the widest row, so no cell data is discarded here.
 
       for (let c = 0; c < headerWidth; c += 1) {
         if (row[c] === undefined) {
@@ -416,8 +447,10 @@ export function repairCatalogIntegrity(catalog: TableCatalog): CatalogRepairResu
     if (paddedCount > 0) {
       repairs.push(`${sheetKey}: padded ${paddedCount} short row(s) to width ${headerWidth}.`);
     }
-    if (trimmedCount > 0) {
-      repairs.push(`${sheetKey}: trimmed ${trimmedCount} overflowing row(s) to width ${headerWidth}.`);
+    if (extendedHeaderCount > 0) {
+      repairs.push(
+        `${sheetKey}: extended header by ${extendedHeaderCount} column(s) to preserve overflowing row cells (width ${headerWidth}).`,
+      );
     }
     if (repairedIdCount > 0) {
       repairs.push(`${sheetKey}: repaired ${repairedIdCount} missing/duplicate row_id(s).`);

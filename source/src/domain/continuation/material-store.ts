@@ -14,6 +14,126 @@ export interface MaterialModuleStatus {
   readonly complete: boolean;
 }
 
+export interface ContinuationContextRule {
+  readonly start: string;
+  readonly end: string;
+}
+
+export type ContinuationMaterialModuleCompletionState =
+  | 'complete_changed'
+  | 'complete_no_change'
+  | 'pending'
+  | 'legacy_unknown';
+
+export interface ContinuationMaterialCompletionSnapshot {
+  readonly state: 'complete_changed' | 'complete_no_change' | 'partial' | 'legacy_unknown';
+  readonly modules: Readonly<Record<string, ContinuationMaterialModuleCompletionState>>;
+}
+
+export interface ContinuationPendingFixSnapshotItem {
+  readonly module: string;
+  readonly attempts: number;
+  readonly violations: readonly { readonly message: string }[];
+  readonly lastError: string;
+  readonly firstFailedAtIndex: number;
+}
+
+export interface ContinuationMaterialSnapshot {
+  readonly materials: readonly ContinuationMaterial[];
+  readonly materialCompletion: ContinuationMaterialCompletionSnapshot;
+  readonly pendingFixes: readonly ContinuationPendingFixSnapshotItem[];
+  readonly revisions: Readonly<Record<string, number>>;
+}
+
+/**
+ * Parses structured material content. An empty JSON array (`"[]"`) is NOT
+ * complete — it carries no records, so repair must still fill the module.
+ */
+export function isContinuationMaterialContentComplete(content: string): boolean {
+  const trimmed = String(content ?? '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed.some((record) => hasMeaningfulValue(record));
+    }
+    return hasMeaningfulValue(parsed);
+  } catch {
+    return trimmed.length > 0;
+  }
+}
+
+function hasMeaningfulValue(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'number' || typeof value === 'boolean') return true;
+  if (Array.isArray(value)) return value.some(hasMeaningfulValue);
+  if (typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).some(hasMeaningfulValue);
+  }
+  return false;
+}
+
+function extractMarkedSegments(text: string, start: string, end: string): string[] {
+  const segments: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const startIdx = start ? text.indexOf(start, cursor) : -1;
+    if (startIdx < 0) break;
+    const contentStart = startIdx + start.length;
+    const endIdx = end ? text.indexOf(end, contentStart) : -1;
+    if (endIdx < 0) {
+      segments.push(text.slice(contentStart));
+      break;
+    }
+    segments.push(text.slice(contentStart, endIdx));
+    cursor = endIdx + end.length;
+  }
+  return segments;
+}
+
+/** Applies extract rules (keep only marked segments) then exclude rules (drop marked segments). */
+export function applyContinuationContextRules(
+  text: string,
+  extractRules: readonly ContinuationContextRule[],
+  excludeRules: readonly ContinuationContextRule[],
+): string {
+  let result = text;
+  const extractable = extractRules.filter((rule) => rule.start.trim().length > 0);
+  if (extractable.length > 0) {
+    const segments: string[] = [];
+    for (const rule of extractable) {
+      segments.push(...extractMarkedSegments(result, rule.start, rule.end));
+    }
+    result = segments.join('\n');
+  }
+  for (const rule of excludeRules) {
+    if (!rule.start.trim()) continue;
+    // Rebuild by cutting marked spans out directly.
+    let rebuilt = '';
+    let cursor = 0;
+    let guard = 0;
+    while (cursor < result.length && guard < 1000) {
+      guard += 1;
+      const startIdx = result.indexOf(rule.start, cursor);
+      if (startIdx < 0) {
+        rebuilt += result.slice(cursor);
+        break;
+      }
+      rebuilt += result.slice(cursor, startIdx);
+      const contentStart = startIdx + rule.start.length;
+      const endIdx = rule.end ? result.indexOf(rule.end, contentStart) : -1;
+      if (endIdx < 0) {
+        cursor = result.length;
+        break;
+      }
+      cursor = endIdx + rule.end.length;
+    }
+    result = rebuilt;
+  }
+  return result;
+}
+
 export interface FormatCatalogSummaryOptions {
   readonly maxRowsPerSheet?: number;
   readonly maxCellChars?: number;
@@ -149,6 +269,31 @@ export function formatReadOnlyCatalogSummary(
 export class ContinuationMaterialStore {
   private activeChatScope: string = DEFAULT_CHAT_SCOPE;
   private readonly materialsByChat = new Map<string, Map<string, ContinuationMaterial>>();
+  private readonly revisionsByChat = new Map<string, Map<string, number>>();
+
+  private bumpRevision(scope: string, moduleKey: string): void {
+    let map = this.revisionsByChat.get(scope);
+    if (!map) {
+      map = new Map<string, number>();
+      this.revisionsByChat.set(scope, map);
+    }
+    map.set(moduleKey, (map.get(moduleKey) ?? 0) + 1);
+  }
+
+  getModuleRevision(moduleKey: string, chatId?: string | null): number {
+    const scope = chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId);
+    return this.revisionsByChat.get(scope)?.get(moduleKey.trim()) ?? 0;
+  }
+
+  getRevisions(chatId?: string | null): Readonly<Record<string, number>> {
+    const scope = chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId);
+    const out: Record<string, number> = {};
+    const map = this.revisionsByChat.get(scope);
+    if (map) {
+      for (const [key, value] of map.entries()) out[key] = value;
+    }
+    return out;
+  }
 
   private getScopeMap(chatId?: string | null, createIfMissing = false): Map<string, ContinuationMaterial> | undefined {
     const scope = chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId);
@@ -179,6 +324,16 @@ export class ContinuationMaterialStore {
     }
 
     const map = this.getScopeMap(chatId, true)!;
+    // Canonical `module:<key>` writes supersede legacy `repair_*` text records
+    // for the same module so structured and free-text records never mix.
+    if (id === `module:${moduleKey}`) {
+      for (const existingId of Array.from(map.keys())) {
+        if (existingId !== id && existingId.startsWith('repair_')) {
+          const existing = map.get(existingId);
+          if (existing && existing.moduleKey === moduleKey) map.delete(existingId);
+        }
+      }
+    }
     map.set(
       id,
       cloneMaterial({
@@ -189,11 +344,48 @@ export class ContinuationMaterialStore {
         updatedAt: material.updatedAt,
       }),
     );
+    this.bumpRevision(chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId), moduleKey);
+  }
+
+  /** Replaces every record of a module with a single canonical record and bumps its revision. */
+  replaceModuleMaterials(material: ContinuationMaterial, chatId?: string | null): void {
+    const id = material.id.trim();
+    const moduleKey = material.moduleKey.trim();
+    if (!id || !moduleKey) {
+      throw new Error('Continuation material id/moduleKey must be non-empty');
+    }
+    const map = this.getScopeMap(chatId, true)!;
+    for (const [existingId, existing] of Array.from(map.entries())) {
+      if (existing.moduleKey === moduleKey && existingId !== id) map.delete(existingId);
+    }
+    this.upsert(material, chatId);
+  }
+
+  removeByModule(moduleKey: string, chatId?: string | null): number {
+    const map = this.getScopeMap(chatId, false);
+    if (!map) return 0;
+    const key = moduleKey.trim();
+    let removed = 0;
+    for (const [id, entry] of Array.from(map.entries())) {
+      if (entry.moduleKey === key) {
+        map.delete(id);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.bumpRevision(chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId), key);
+    }
+    return removed;
   }
 
   remove(id: string, chatId?: string | null): boolean {
     const map = this.getScopeMap(chatId, false);
-    return map ? map.delete(id) : false;
+    if (!map) return false;
+    const existing = map.get(id);
+    if (!existing) return false;
+    map.delete(id);
+    this.bumpRevision(chatId === undefined ? this.activeChatScope : normalizeChatScope(chatId), existing.moduleKey);
+    return true;
   }
 
   get(id: string, chatId?: string | null): ContinuationMaterial | null {
@@ -242,14 +434,20 @@ export class ContinuationMaterialStore {
       }));
     }
     this.materialsByChat.set(scope, nextMap);
+    const touched = new Set<string>();
+    for (const item of nextMap.values()) touched.add(item.moduleKey);
+    for (const moduleKey of touched) this.bumpRevision(scope, moduleKey);
   }
 
   clear(chatId?: string | null): void {
     if (chatId !== undefined) {
-      this.materialsByChat.delete(normalizeChatScope(chatId));
+      const scope = normalizeChatScope(chatId);
+      this.materialsByChat.delete(scope);
+      this.revisionsByChat.delete(scope);
       return;
     }
     this.materialsByChat.clear();
+    this.revisionsByChat.clear();
   }
 
   getModuleCompletionStatus(
@@ -267,7 +465,7 @@ export class ContinuationMaterialStore {
       seen.add(moduleKey);
 
       const entries = this.list(moduleKey, chatId);
-      const complete = entries.some((entry) => entry.content.trim().length > 0);
+      const complete = entries.some((entry) => isContinuationMaterialContentComplete(entry.content));
       statuses.push({
         moduleKey,
         count: entries.length,
@@ -313,5 +511,52 @@ export class ContinuationMaterialStore {
     options?: FormatCatalogSummaryOptions,
   ): string {
     return formatReadOnlyCatalogSummary(catalog, options);
+  }
+
+  /**
+   * Always-populated materials snapshot: `materialCompletion` and
+   * `pendingFixes` are present even when empty, so UI tabs never crash.
+   */
+  buildSnapshot(
+    requiredModules: readonly string[] = [],
+    chatId?: string | null,
+  ): ContinuationMaterialSnapshot {
+    const modules: Record<string, ContinuationMaterialModuleCompletionState> = {};
+    const pendingFixes: ContinuationPendingFixSnapshotItem[] = [];
+    const seen = new Set<string>();
+    for (const raw of requiredModules) {
+      const moduleKey = raw.trim();
+      if (!moduleKey || seen.has(moduleKey)) continue;
+      seen.add(moduleKey);
+      const entries = this.list(moduleKey, chatId);
+      const complete = entries.some((entry) => isContinuationMaterialContentComplete(entry.content));
+      if (complete) {
+        modules[moduleKey] = 'complete_changed';
+      } else {
+        modules[moduleKey] = 'pending';
+        pendingFixes.push({
+          module: moduleKey,
+          attempts: 0,
+          violations: [{ message: `资料模块「${moduleKey}」尚无完整内容，待补足。` }],
+          lastError: '',
+          firstFailedAtIndex: 0,
+        });
+      }
+    }
+    const states = Object.values(modules);
+    const state: ContinuationMaterialCompletionSnapshot['state'] =
+      states.length === 0
+        ? 'legacy_unknown'
+        : states.every((s) => s === 'complete_changed')
+          ? 'complete_changed'
+          : states.every((s) => s === 'complete_changed' || s === 'complete_no_change')
+            ? 'complete_no_change'
+            : 'partial';
+    return {
+      materials: this.list(undefined, chatId),
+      materialCompletion: { state, modules },
+      pendingFixes,
+      revisions: this.getRevisions(chatId),
+    };
   }
 }

@@ -81,6 +81,48 @@ export function cleanFloorTextForRecall(text: string): string {
   return cleaned.replace(/\s+/g, ' ').trim();
 }
 
+/** Minimal chat-floor shape needed to recognise AI floors (宿主 `mes` records). */
+export interface RecallChatFloorLike {
+  readonly mes?: unknown;
+  readonly is_user?: unknown;
+  readonly is_system?: unknown;
+  readonly role?: unknown;
+}
+
+/**
+ * Wide-档 AI-floor test (legacy `isAiFloor`): not user, not system/hidden,
+ * and not a `{role:'tool'}` tool-result floor. Narrator floors count as AI.
+ */
+export function isAiFloorForRecall(message: unknown): boolean {
+  if (!message || typeof message !== 'object') return false;
+  const floor = message as RecallChatFloorLike;
+  if (floor.is_user === true) return false;
+  if (floor.is_system === true) return false;
+  if (floor.role === 'tool') return false;
+  return true;
+}
+
+/**
+ * Last `count` AI floors of a chat, cleaned, chronological. User/system/tool
+ * floors are skipped — `count` counts AI replies only, never arbitrary
+ * mixed messages (the current user floor must not consume a slot).
+ */
+export function collectRecentAiFloors(
+  chat: readonly unknown[] | null | undefined,
+  count: number,
+): string[] {
+  const limit = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  if (limit === 0 || !Array.isArray(chat)) return [];
+  const floors: string[] = [];
+  for (let index = chat.length - 1; index >= 0 && floors.length < limit; index -= 1) {
+    const message: unknown = chat[index];
+    if (!isAiFloorForRecall(message)) continue;
+    const text = cleanFloorTextForRecall(String((message as RecallChatFloorLike).mes ?? ''));
+    if (text) floors.unshift(text);
+  }
+  return floors;
+}
+
 function yieldToHost(): Promise<void> {
   return new Promise<void>(resolve => {
     if (typeof setTimeout === 'function') {
@@ -137,6 +179,11 @@ export interface LocalChronicleRecallOptions {
 export interface LocalChronicleRecallResult {
   readonly hits: RecallHit[];
   readonly error?: string;
+  /** Non-pinned candidate pool size (fixed rows excluded). */
+  readonly candidateCount?: number;
+  /** All scored non-pinned hits before the maxRecallCount cap / signature dedup. */
+  readonly scored?: readonly RecallHit[];
+  readonly fixed?: readonly RecallHit[];
 }
 
 // ─── Internal Helpers ───────────────────────────────────────────────────────
@@ -566,12 +613,12 @@ export function runLocalChronicleRecall(
 
   const parsed = readChronicleRowsFromCatalog(options.catalog);
   if (parsed.error) {
-    return { hits: [], error: parsed.error };
+    return { hits: [], error: parsed.error, candidateCount: 0, scored: [], fixed: [] };
   }
 
   const ordered = deduplicateAndOrderRows(parsed.rows);
   if (ordered.length === 0) {
-    return { hits: [] };
+    return { hits: [], candidateCount: 0, scored: [], fixed: [] };
   }
 
   const fixedCount = Math.max(0, Math.floor(options.fixedCount ?? DEFAULT_LOCAL_FIXED_COUNT));
@@ -585,11 +632,11 @@ export function runLocalChronicleRecall(
     row,
     score: 0,
     pinned: true,
-    reasons: ['最新固定'],
+    reasons: ['近期固定'],
   }));
 
   if (poolRows.length === 0 || maxRecallCount === 0) {
-    return { hits: fixedHits };
+    return { hits: fixedHits, candidateCount: poolRows.length, scored: [], fixed: fixedHits };
   }
 
   const entityGroups = extractEntityAliasGroups(options.catalog, parsed.sheetKey);
@@ -760,7 +807,7 @@ export function runLocalChronicleRecall(
   }
 
   selectedHits.sort((a, b) => a.row.rowIndex - b.row.rowIndex);
-  return { hits: selectedHits };
+  return { hits: selectedHits, candidateCount: poolRows.length, scored: scoredHits, fixed: fixedHits };
 }
 
 /**
@@ -774,12 +821,12 @@ export async function runLocalChronicleRecallAsync(
 
   const parsed = readChronicleRowsFromCatalog(options.catalog);
   if (parsed.error) {
-    return { hits: [], error: parsed.error };
+    return { hits: [], error: parsed.error, candidateCount: 0, scored: [], fixed: [] };
   }
 
   const ordered = deduplicateAndOrderRows(parsed.rows);
   if (ordered.length === 0) {
-    return { hits: [] };
+    return { hits: [], candidateCount: 0, scored: [], fixed: [] };
   }
 
   const fixedCount = Math.max(0, Math.floor(options.fixedCount ?? DEFAULT_LOCAL_FIXED_COUNT));
@@ -793,11 +840,11 @@ export async function runLocalChronicleRecallAsync(
     row,
     score: 0,
     pinned: true,
-    reasons: ['最新固定'],
+    reasons: ['近期固定'],
   }));
 
   if (poolRows.length === 0 || maxRecallCount === 0) {
-    return { hits: fixedHits };
+    return { hits: fixedHits, candidateCount: poolRows.length, scored: [], fixed: fixedHits };
   }
 
   let lastYieldAt = Date.now();
@@ -976,5 +1023,5 @@ export async function runLocalChronicleRecallAsync(
   }
 
   selectedHits.sort((a, b) => a.row.rowIndex - b.row.rowIndex);
-  return { hits: selectedHits };
+  return { hits: selectedHits, candidateCount: poolRows.length, scored: scoredHits, fixed: fixedHits };
 }

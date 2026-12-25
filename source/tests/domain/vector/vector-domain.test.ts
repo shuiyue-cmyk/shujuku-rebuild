@@ -373,6 +373,7 @@ describe('VectorDomainService', () => {
       minScore: 0.2,
       vectorWeight: 0.7,
       lexicalWeight: 0.3,
+      summaryIndexKeywordMinRows: 1,
     });
 
     const service = new VectorDomainService({
@@ -540,7 +541,7 @@ describe('VectorDomainService', () => {
         return jsonResponse({
           results: parsed.documents.map((doc, index) => ({
             index,
-            relevance_score: doc.includes('灯塔') ? 0.97 : 0.15,
+            relevance_score: doc.includes('信号灯') ? 0.97 : 0.15,
           })),
         });
       }
@@ -555,10 +556,11 @@ describe('VectorDomainService', () => {
       rerankEnabled: true,
       rerankEndpoint: 'https://api.example.com/v1',
       rerankModel: 'rerank-v1',
-      topK: 2,
+      topK: 1,
       minScore: 0.1,
       vectorWeight: 0.8,
       lexicalWeight: 0.2,
+      summaryIndexKeywordMinRows: 1,
     });
 
     const service = new VectorDomainService({
@@ -566,9 +568,12 @@ describe('VectorDomainService', () => {
       httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
     });
 
+    // Two 灯塔 rows pass the dense gate > topK=1, so rerank must run (baseline
+    // skip rule) and its 信号灯 document wins over the fused order.
     const catalog = createChronicleCatalog([
       ['r1', 'E001', '主角拾起银色怀表'],
       ['r2', 'E002', '海边灯塔亮起信号灯'],
+      ['r3', 'E003', '灯塔旁的旧码头'],
     ]);
 
     await service.syncChronicleIndex({
@@ -580,7 +585,7 @@ describe('VectorDomainService', () => {
     const reranked = await service.search({
       chatId: 'chat-r',
       isolationKey: '',
-      query: '银色怀表',
+      query: '灯塔',
     });
     expect(reranked.ok).toBe(true);
     expect(reranked.hits[0]?.rowKey).toBe('r2');
@@ -591,10 +596,11 @@ describe('VectorDomainService', () => {
     const fallback = await service.search({
       chatId: 'chat-r',
       isolationKey: '',
-      query: '银色怀表',
+      query: '灯塔',
+      bypassDedupe: true,
     });
     expect(fallback.ok).toBe(true);
-    expect(fallback.hits[0]?.rowKey).toBe('r1');
+    expect(['r2', 'r3']).toContain(fallback.hits[0]?.rowKey);
     expect(fallback.hits[0]?.rerankScore).toBeUndefined();
   });
 
@@ -640,7 +646,7 @@ describe('VectorDomainService', () => {
     expect(s2.skippedRows).toBe(0);
   });
 
-  it('persists and reloads scopes via browser storage fallback and clears persisted keys on clearScopeCache', async () => {
+  it('persists and reloads scopes via browser storage fallback; clearScopeCache is memory-only and deleteScopeIndex deletes persisted keys', async () => {
     const rawStorage = new Map<string, string>();
     const storage = {
       getItem: (key: string) => rawStorage.get(key) ?? null,
@@ -694,10 +700,19 @@ describe('VectorDomainService', () => {
     expect(service2.getScopeChunks('chat-persist', '')).toHaveLength(1);
     expect(hydrated[0]?.rowKey).toBe('r1');
 
-    // Clear scope deletes persisted keys too
+    // Clearing the temporary cache must NOT delete the persisted index:
+    // memory is empty until the next hydration reloads the same packs.
     service2.clearScopeCache('chat-persist', '');
-    await Promise.resolve();
-    expect(rawStorage.size).toBe(0);
+    expect(service2.getScopeChunks('chat-persist', '')).toHaveLength(0);
+    expect(await service2.hydrateScope('chat-persist', '')).toHaveLength(1);
+
+    // Explicit persisted deletion removes packs/pointer/manifest (the small
+    // registry record may remain) and hydration finds nothing afterwards.
+    expect(await service2.deleteScopeIndex('chat-persist', '')).toBe(true);
+    const remainingIndexKeys = Array.from(rawStorage.keys()).filter(
+      key => key.includes('/packs/') || key.includes('/scopes/') || key.includes('/manifests/'),
+    );
+    expect(remainingIndexKeys).toEqual([]);
     expect(await service2.hydrateScope('chat-persist', '')).toHaveLength(0);
   });
 });

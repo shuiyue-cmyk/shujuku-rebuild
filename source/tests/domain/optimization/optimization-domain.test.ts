@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   AiCompletionRequest,
   AiCompletionResult,
+  ApiPresetConfig,
   IAiGateway,
   ISettingsDomain,
   ProfileSettingsState,
@@ -22,7 +23,10 @@ function createMockAiGateway(
   };
 }
 
-function createMockSettingsDomain(sections: Record<string, unknown>): ISettingsDomain {
+function createMockSettingsDomain(
+  sections: Record<string, unknown>,
+  presets: readonly { readonly id: string; readonly name: string }[] = [],
+): ISettingsDomain {
   const profile: ProfileSettingsState = {
     version: 1,
     apiPresets: [],
@@ -56,7 +60,7 @@ function createMockSettingsDomain(sections: Record<string, unknown>): ISettingsD
       throw new Error('not needed');
     }),
     resolveApiPreset: vi.fn(() => null),
-    listApiPresets: vi.fn(() => []),
+    listApiPresets: vi.fn(() => presets as unknown as ApiPresetConfig[]),
     upsertApiPreset: vi.fn(async () => {
       throw new Error('not needed');
     }),
@@ -110,7 +114,17 @@ describe('OptimizationDomainService', () => {
           };
         }
         return {
-          content: 'Polished prose output.',
+          content: JSON.stringify({
+            optimizations: [
+              {
+                type: 'replace',
+                original: 'a draft message that needs polishing.',
+                plan: 'tighten',
+                optimized: 'a polished message.',
+              },
+            ],
+            summary: 'tighten',
+          }),
           model: 'opt-m',
           protocol: 'openai',
           durationMs: 12,
@@ -166,7 +180,8 @@ describe('OptimizationDomainService', () => {
     });
     expect(optResult.status).toBe('ok');
     expect(optResult.candidates).toHaveLength(2);
-    expect(optResult.selectedContent).toBe('Polished prose output.');
+    expect(optResult.appliedCount).toBe(1);
+    expect(optResult.selectedContent).toBe('This is a polished message.');
     expect(service.getCachedOriginal('msg-42')).toBe(original);
     expect(service.restoreCachedOriginal('msg-42')).toBe(original);
 
@@ -234,7 +249,12 @@ describe('OptimizationDomainService', () => {
       ),
     );
     const aiGateway = createMockAiGateway(async () => ({
-      content: 'Polished via promptGroup.',
+      content: JSON.stringify({
+        optimizations: [
+          { type: 'replace', original: 'definitely long enough', plan: 'tighten', optimized: 'polished' },
+        ],
+        summary: 'tighten',
+      }),
       model: 'opt-model',
       protocol: 'openai',
       durationMs: 3,
@@ -280,6 +300,171 @@ describe('OptimizationDomainService', () => {
     const optReq = vi.mocked(aiGateway.complete).mock.calls[0]?.[0];
     expect(optReq?.messages.some(m => m.role === 'assistant')).toBe(true);
 
+    service.dispose();
+  });
+
+  it('isolates cached originals by chatId across chat switches (W2-E P0-5)', async () => {
+    const aiGateway = createMockAiGateway(async (request) => {
+      const allText = request.messages.map(m => m.content).join('\n');
+      const patch = allText.includes('draft')
+        ? { original: 'draft', optimized: 'polished' }
+        : { original: 'polished', optimized: 'shiny' };
+      return {
+        content: JSON.stringify({ optimizations: [{ type: 'replace', ...patch, plan: 'x' }] }),
+        model: 'opt-m',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: 'chat-iso',
+      };
+    });
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: true, minContentLength: 5, retryCount: 1 },
+    });
+    const service = new OptimizationDomainService({ aiGateway, settings });
+
+    const originalA = 'Alpha draft text that needs polish.';
+    const resA = await service.optimizeContent({ messageId: '0', chatId: 'chatA', content: originalA, bypassGate: true });
+    expect(resA.status).toBe('ok');
+    expect(service.getLastOptimizedChatId()).toBe('chatA');
+    expect(service.getCachedOriginal('0', 'chatA')).toBe(originalA);
+    // Chat B must NEVER see Chat A's original at the same floor.
+    expect(service.getCachedOriginal('0', 'chatB')).toBeNull();
+
+    // Optimizing the already-optimized text must not overwrite chat A's base (P1-1).
+    const resA2 = await service.optimizeContent({
+      messageId: '0',
+      chatId: 'chatA',
+      content: resA.selectedContent ?? '',
+      bypassGate: true,
+    });
+    expect(resA2.status).toBe('ok');
+    expect(service.getCachedOriginal('0', 'chatA')).toBe(originalA);
+
+    // Bare-floor lookups follow the current chat after a switch.
+    service.handleChatChanged('chatB');
+    expect(service.getCachedOriginal('0')).toBeNull();
+    service.handleChatChanged('chatA');
+    expect(service.getCachedOriginal('0')).toBe(originalA);
+    service.dispose();
+  });
+
+  it('canonicalizes preset NAME refs to ids before gateway calls (W2-E P0-8)', async () => {
+    const seenPresetIds: Array<string | undefined> = [];
+    const aiGateway = createMockAiGateway(async (request) => {
+      seenPresetIds.push(request.presetId);
+      return {
+        content: JSON.stringify({
+          optimizations: [{ type: 'replace', original: 'draft', plan: 'x', optimized: 'polished' }],
+        }),
+        model: 'opt-m',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: 'preset-name',
+      };
+    });
+    const settings = createMockSettingsDomain(
+      {
+        contentOptimizationSettings: {
+          enabled: true,
+          minContentLength: 5,
+          retryCount: 1,
+          apiPreset: 'Polish Preset', // UI stores the NAME
+        },
+      },
+      [
+        { id: 'preset_other', name: 'Other Preset' },
+        { id: 'preset_polish_1', name: 'Polish Preset' },
+      ],
+    );
+    const service = new OptimizationDomainService({ aiGateway, settings });
+    const res = await service.optimizeContent({
+      messageId: 'm1',
+      chatId: 'chatA',
+      content: 'A draft needing polish.',
+      bypassGate: true,
+    });
+    expect(res.status).toBe('ok');
+    expect(seenPresetIds).toContain('preset_polish_1');
+    expect(seenPresetIds).not.toContain('Polish Preset');
+    service.dispose();
+  });
+
+  it('testMode optimizes even while the feature toggle is disabled (P1-8)', async () => {
+    const aiGateway = createMockAiGateway(async () => ({
+      content: JSON.stringify({
+        optimizations: [{ type: 'replace', original: 'draft', plan: 'x', optimized: 'polished' }],
+      }),
+      model: 'opt-m',
+      protocol: 'openai',
+      durationMs: 1,
+      logId: 'test-mode',
+    }));
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: false, minContentLength: 100 },
+    });
+    const service = new OptimizationDomainService({ aiGateway, settings });
+    const res = await service.optimizeContent({
+      messageId: '__test__',
+      content: 'short draft text',
+      testMode: true,
+    });
+    expect(res.status).toBe('ok');
+    expect(res.selectedContent).toBe('short polished text');
+    expect(service.getCachedOriginal('__test__')).toBeNull();
+    service.dispose();
+  });
+
+  it('compressChronicleEntries compresses only changed rows and fires the sync hook (P1-2/P1-3)', async () => {
+    const compressionCalls: string[] = [];
+    const aiGateway = createMockAiGateway(async (request) => {
+      if (request.messages[0]?.content.includes('独立的文本保真复核员')) {
+        return {
+          content: '{"equivalent": true}',
+          model: 'audit-m',
+          protocol: 'openai',
+          durationMs: 1,
+          logId: 'a1',
+        };
+      }
+      compressionCalls.push(request.messages[1]?.content ?? '');
+      return {
+        content: JSON.stringify({ text: 'Brief.' }),
+        model: 'comp-m',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: 'c1',
+      };
+    });
+    const settings = createMockSettingsDomain({
+      tokenSavings: { enabled: true, autoChronicle: true, concurrency: 1, compressionPreset: 'comp-p', auditPreset: 'audit-p' },
+    });
+    const hookCalls: number[] = [];
+    const service = new OptimizationDomainService({
+      aiGateway,
+      settings,
+      onChronicleCompressed: info => {
+        hookCalls.push(info.outputs.length);
+      },
+    });
+
+    const result = await service.compressChronicleEntries({
+      entries: [
+        { rowId: 'r1', text: 'unchanged history row text' },
+        { rowId: 'r2', text: 'freshly written long row text' },
+      ],
+      changedFrom: [
+        { rowId: 'r1', text: 'unchanged history row text' },
+        { rowId: 'r2', text: 'previous short version' },
+      ],
+      currentTextByRowId: { r2: 'freshly written long row text' },
+    });
+
+    expect(result.status).toBe('ok');
+    expect(result.processedCount).toBe(1);
+    expect(result.outputs).toEqual([{ rowId: 'r2', compressedText: 'Brief.', auditPassed: true }]);
+    expect(compressionCalls).toHaveLength(1);
+    expect(compressionCalls[0]).toContain('freshly written');
+    expect(hookCalls).toEqual([1]);
     service.dispose();
   });
 });

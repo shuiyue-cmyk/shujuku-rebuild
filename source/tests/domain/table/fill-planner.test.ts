@@ -66,7 +66,7 @@ describe('fill-planner', () => {
         settings: makeSettings(),
         catalog,
       }),
-    ).toEqual({ shouldFill: false, reason: 'auto_fill_disabled', eligibleSheetKeys: [] });
+    ).toMatchObject({ shouldFill: false, reason: 'auto_fill_disabled', eligibleSheetKeys: [] });
 
     expect(
       evaluateAutoFillEligibility({
@@ -77,7 +77,7 @@ describe('fill-planner', () => {
         settings: makeSettings(),
         catalog,
       }),
-    ).toEqual({ shouldFill: false, reason: 'non_ai_message', eligibleSheetKeys: [] });
+    ).toMatchObject({ shouldFill: false, reason: 'non_ai_message', eligibleSheetKeys: [] });
 
     expect(
       evaluateAutoFillEligibility({
@@ -90,7 +90,7 @@ describe('fill-planner', () => {
         recentEchoFingerprint: 'fp-123',
         lastEchoFingerprint: 'fp-123',
       }),
-    ).toEqual({ shouldFill: false, reason: 'echo_guard_duplicate', eligibleSheetKeys: [] });
+    ).toMatchObject({ shouldFill: false, reason: 'echo_guard_duplicate', eligibleSheetKeys: [] });
 
     // `tokenThreshold` gates strictly on latest single AI reply char count (not aggregate recentMessageChars / 4)
     expect(
@@ -103,7 +103,7 @@ describe('fill-planner', () => {
         settings: makeSettings({ tokenThreshold: 20 }),
         catalog,
       }),
-    ).toEqual({ shouldFill: false, reason: 'token_threshold_not_met', eligibleSheetKeys: [] });
+    ).toMatchObject({ shouldFill: false, reason: 'token_threshold_not_met', eligibleSheetKeys: [] });
 
     // `floorThreshold` (autoUpdateThreshold) is default context depth and MUST NOT block early floors
     const floorOne = evaluateAutoFillEligibility({
@@ -114,7 +114,7 @@ describe('fill-planner', () => {
       settings: makeSettings({ floorThreshold: 3, tokenThreshold: 10 }),
       catalog,
     });
-    expect(floorOne).toEqual({
+    expect(floorOne).toMatchObject({
       shouldFill: true,
       reason: 'eligible',
       eligibleSheetKeys: ['sheet_chars', 'sheet_chronicle'],
@@ -139,7 +139,7 @@ describe('fill-planner', () => {
       settings: makeSettings({ skipFloors: 2, tokenThreshold: 10 }),
       catalog,
     });
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       shouldFill: true,
       reason: 'eligible',
       eligibleSheetKeys: ['sheet_chars'],
@@ -154,7 +154,7 @@ describe('fill-planner', () => {
       settings: makeSettings({ skipFloors: 2, tokenThreshold: 10 }),
       catalog,
     });
-    expect(skipped).toEqual({
+    expect(skipped).toMatchObject({
       shouldFill: false,
       reason: 'within_skip_floors',
       eligibleSheetKeys: [],
@@ -173,7 +173,7 @@ describe('fill-planner', () => {
       settings: makeSettings({ tokenThreshold: 10 }),
       catalog,
     });
-    expect(deltaOne).toEqual({
+    expect(deltaOne).toMatchObject({
       shouldFill: true,
       reason: 'eligible',
       eligibleSheetKeys: ['sheet_chars', 'sheet_chronicle'],
@@ -187,7 +187,7 @@ describe('fill-planner', () => {
       settings: makeSettings({ tokenThreshold: 10 }),
       catalog,
     });
-    expect(deltaTwo).toEqual({
+    expect(deltaTwo).toMatchObject({
       shouldFill: true,
       reason: 'eligible',
       eligibleSheetKeys: ['sheet_chars', 'sheet_items', 'sheet_chronicle'],

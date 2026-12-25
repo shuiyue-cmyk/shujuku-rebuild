@@ -13,10 +13,14 @@ export {
   sanitizePlotId,
   createBuiltinTimeRecallPreset,
   createBuiltinPlotPresets,
+  cloneLosslessValue,
   normalizePlotTask,
   normalizePlotPreset,
   importPlotPresetJson,
   exportPlotPresetJson,
+  type PlotPromptSegmentLike,
+  type PlotTaskConfigLike,
+  type PlotPresetConfigLike,
 } from './plot-presets';
 
 export {
@@ -32,6 +36,24 @@ export {
   formatMergedPlotInjection,
   wrapPlotInjectionMarker,
   stripPlotInjectionMarkers,
+  parseContextBoundaryRules,
+  normalizeContextBoundaryRules,
+  mergeBoundaryRanges,
+  collectMatchedBoundaryRanges,
+  removeBoundaryRangesFromText,
+  applyExcludeRulesToText,
+  applyExtractRulesToText,
+  extractLastMatchedBoundary,
+  applyContextTagFilters as applyPlotContextTagFilters,
+  isPlotAiChatMessage,
+  collectRecentAiMessages,
+  buildPlotHistoryTextFromTaskResults,
+  buildPlotSaveContentFromTaskResults,
+  type PlotContextBoundaryRule,
+  type PlotBoundaryRange,
+  type PlotContextTagFilterOptions,
+  type PlotChatMessageLike,
+  type CollectRecentAiMessagesOptions,
 } from './plot-tag-utils';
 
 export {
@@ -46,6 +68,7 @@ export {
   formatSummaryIndexFromCatalog,
   groupTasksByStage,
   interpolatePlotPrompt,
+  filterRecentMessagesForContext,
   executePlotStages,
   type PlotStageGroup,
   type PlotRatesContext,
@@ -58,6 +81,12 @@ export {
 export {
   PLOT_PRESETS_SETTINGS_SECTION,
   PLOT_SETTINGS_SECTION,
+  PLOT_HISTORY_SETTINGS_SECTION,
+  PLOT_PRESET_BINDINGS_SECTION,
+  PLOT_PRESET_BINDINGS_LEGACY_SECTION,
+  resolvePlotWorldbookReadConfig,
+  resolvePlotWorldbookReadConfigs,
   PlotDomainService,
   type PlotDomainOptions,
+  type StoredPlotHistoryEntry,
 } from './plot-domain';

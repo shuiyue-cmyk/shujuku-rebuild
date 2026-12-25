@@ -22,6 +22,7 @@ import {
   evaluateDecisionGate,
   isAbortError,
   normalizeDecisionGateSettings,
+  stripMvuBlocksForGate,
 } from './decision-gate';
 
 export const DEFAULT_OPTIMIZATION_PARALLEL_COUNT = 1;
@@ -29,7 +30,11 @@ export const MAX_OPTIMIZATION_PARALLEL_COUNT = 10;
 export const DEFAULT_MIN_CONTENT_LENGTH = 100;
 export const DEFAULT_OPTIMIZATION_CACHE_SIZE = 100;
 export const DEFAULT_OPTIMIZATION_LOOP_COUNT = 1;
+/** UI/store allow 1–10 loop passes; the domain clamps to the same range. */
+export const MAX_OPTIMIZATION_LOOP_COUNT = 10;
 export const DEFAULT_OPTIMIZATION_RETRY_COUNT = 3;
+/** Base delay (ms) for exponential retry backoff; attempts wait base * 2^(n-1), capped at 10s. Pass 0 to disable (tests). */
+export const DEFAULT_OPTIMIZATION_RETRY_BACKOFF_BASE_MS = 200;
 
 export interface OptimizationPromptSegment {
   readonly role: 'system' | 'user' | 'assistant';
@@ -43,6 +48,27 @@ export interface OptimizationPlaceholderContext {
   readonly recentAiText?: string;
   readonly userPersona?: string;
   readonly characterDescription?: string;
+  /** Current-turn user input, substituted for `$8`. */
+  readonly userMessage?: string;
+}
+
+export interface ExtendedContentOptimizationCandidate extends ContentOptimizationCandidate {
+  /** Number of structured patches actually applied for this candidate (0 = no-change). */
+  readonly appliedCount?: number;
+  readonly failedCount?: number;
+}
+
+/**
+ * `ContentOptimizationResult` plus domain diagnostics. Extra fields are
+ * additive only — existing consumers typed against the base result keep working.
+ */
+export interface ExtendedContentOptimizationResult extends ContentOptimizationResult {
+  readonly candidates: readonly ExtendedContentOptimizationCandidate[];
+  /** Patches applied by the selected (first) candidate. */
+  readonly appliedCount?: number;
+  readonly failedCount?: number;
+  /** True when the model proposed no (matching) changes; callers should skip write-back. */
+  readonly noChange?: boolean;
 }
 
 export interface OptimizationJsonPatchItem {
@@ -255,6 +281,108 @@ function extractPromptsFromPromptGroup(promptGroup: readonly OptimizationPromptS
   };
 }
 
+export interface BoundaryRule {
+  readonly start: string;
+  readonly end: string;
+}
+
+function boundaryRuleText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function pushBoundaryRule(
+  out: BoundaryRule[],
+  seen: Set<string>,
+  startRaw: unknown,
+  endRaw: unknown,
+): void {
+  const start = boundaryRuleText(startRaw);
+  const end = boundaryRuleText(endRaw);
+  if (!start || !end) return;
+  const key = `${start} ${end}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  out.push({ start, end });
+}
+
+function parseBoundaryRuleLine(
+  out: BoundaryRule[],
+  seen: Set<string>,
+  line: string,
+): void {
+  const idx = line.indexOf('||');
+  if (idx > 0) {
+    pushBoundaryRule(out, seen, line.slice(0, idx), line.slice(idx + 2));
+    return;
+  }
+  const pipeIdx = line.indexOf('|');
+  if (pipeIdx > 0) {
+    pushBoundaryRule(out, seen, line.slice(0, pipeIdx), line.slice(pipeIdx + 1));
+  }
+}
+
+/**
+ * Normalizes boundary-rule input from ANY historical shape into
+ * `{ start, end }[]`: UI-saved arrays (`[{start,end}]`, or legacy
+ * `begin/open`/`close/finish` keys, or `'start|end'` strings), JSON strings,
+ * `start||end` / `start|end` line strings. Trims, drops empties, de-dupes.
+ * When nothing explicit remains and `legacyTagsCsv` is given, falls back to
+ * `<tag>…</tag>` rules built from the legacy tag string (d681465c
+ * `normalizeExcludeRules_ACU` semantics).
+ */
+export function normalizeBoundaryRulesInput(raw: unknown, legacyTagsCsv?: string): BoundaryRule[] {
+  const out: BoundaryRule[] = [];
+  const seen = new Set<string>();
+
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          visit(parsed);
+          return;
+        } catch {
+          // Fall through to line parsing.
+        }
+      }
+      for (const line of trimmed.split(/\r?\n/)) {
+        parseBoundaryRuleLine(out, seen, line);
+      }
+      return;
+    }
+    if (isRecord(value)) {
+      pushBoundaryRule(
+        out,
+        seen,
+        value['start'] ?? value['begin'] ?? value['open'],
+        value['end'] ?? value['close'] ?? value['finish'],
+      );
+    }
+  };
+
+  visit(raw);
+
+  if (out.length === 0 && legacyTagsCsv && legacyTagsCsv.trim().length > 0) {
+    for (const tag of splitTagCsv(legacyTagsCsv)) {
+      pushBoundaryRule(out, seen, `<${tag}>`, `</${tag}>`);
+    }
+  }
+  return out;
+}
+
+/** Parses boundary rules from a string/array persisted setting. */
+export function parseBoundaryRules(raw?: unknown, legacyTagsCsv?: string): BoundaryRule[] {
+  return normalizeBoundaryRulesInput(raw, legacyTagsCsv);
+}
+
 /**
  * Normalizes untrusted input into a valid `ContentOptimizationSettings` object.
  * Keeps `parallelMode` as an independent boolean for outer-layer table-fill concurrency;
@@ -290,8 +418,14 @@ export function normalizeContentOptimizationSettings(raw: unknown): ContentOptim
 
   const extractTags = readOptString('extractTags');
   const excludeTags = readOptString('excludeTags');
-  const extractRules = readOptString('extractRules');
-  const excludeRules = readOptString('excludeRules');
+  // UI/store persist rules as `{start,end}[]` arrays (d681465c), older/hand-made
+  // configs as strings. Accept BOTH: arrays are normalized and serialized to
+  // the JSON string the `ContentOptimizationSettings` contract carries, so
+  // downstream `parseBoundaryRules` sees them instead of dropping them.
+  const extractRuleList = normalizeBoundaryRulesInput(raw['extractRules']);
+  const excludeRuleList = normalizeBoundaryRulesInput(raw['excludeRules']);
+  const extractRules = extractRuleList.length > 0 ? JSON.stringify(extractRuleList) : undefined;
+  const excludeRules = excludeRuleList.length > 0 ? JSON.stringify(excludeRuleList) : undefined;
   const maxOptimizations =
     raw['maxOptimizations'] !== undefined
       ? readBoundedInt(raw['maxOptimizations'], 10, 1, 50)
@@ -311,7 +445,7 @@ export function normalizeContentOptimizationSettings(raw: unknown): ContentOptim
     ...(typeof raw['showDiff'] === 'boolean' ? { showDiff: raw['showDiff'] } : {}),
     ...(typeof raw['ignoreMvuUpdate'] === 'boolean' ? { ignoreMvuUpdate: raw['ignoreMvuUpdate'] } : {}),
     ...(maxOptimizations !== undefined ? { maxOptimizations } : {}),
-    loopCount: readBoundedInt(raw['loopCount'], DEFAULT_OPTIMIZATION_LOOP_COUNT, 1, 5),
+    loopCount: readBoundedInt(raw['loopCount'], DEFAULT_OPTIMIZATION_LOOP_COUNT, 1, MAX_OPTIMIZATION_LOOP_COUNT),
     retryCount: readBoundedInt(raw['retryCount'], DEFAULT_OPTIMIZATION_RETRY_COUNT, 0, 10),
     ...(extractTags !== undefined ? { extractTags } : {}),
     ...(excludeTags !== undefined ? { excludeTags } : {}),
@@ -338,7 +472,37 @@ export function normalizeContentOptimizationSettings(raw: unknown): ContentOptim
 }
 
 /**
- * Instance-scoped bounded LRU cache mapping `messageId` to original pre-optimization content.
+ * Builds the cache key for an original. With a non-empty `chatId` the key is
+ * chat-scoped (`chatId` + floor/message id) so one chat's original can never
+ * be read back as another chat's text; without one it is the legacy bare id.
+ */
+export function buildOptimizationCacheKey(chatId: string | undefined, messageId: string): string {
+  const chat = (chatId ?? '').trim();
+  return chat.length > 0 ? `${chat}::${messageId}` : messageId;
+}
+
+/**
+ * Canonicalizes a preset reference by BOTH `id` and `name` (UI dropdowns
+ * store the preset NAME in `apiPreset`/`presetId`, while the gateway
+ * resolves explicit preset ids). Returns the matched preset `id`, or the
+ * trimmed reference unchanged when no preset matches (letting the gateway's
+ * role/active fallback decide), or `undefined` for empty refs.
+ */
+export function resolvePresetIdByIdOrName(
+  presets: readonly { readonly id: string; readonly name: string }[],
+  ref: string | undefined | null,
+): string | undefined {
+  const trimmed = (ref ?? '').trim();
+  if (!trimmed) return undefined;
+  const matched = presets.find(preset => preset.id === trimmed || preset.name === trimmed);
+  return matched ? matched.id : trimmed;
+}
+
+/**
+ * Instance-scoped bounded LRU cache mapping `(chatId?, messageId)` to the
+ * original pre-optimization content. Prefer the chat-scoped methods
+ * (`setForChat`/`getForChat`/`setIfAbsent` with a chatId) whenever a chat id
+ * is known — bare floor-number keys collide across chats.
  */
 export class OptimizationCache {
   private readonly maxSize: number;
@@ -356,14 +520,14 @@ export class OptimizationCache {
     return this.entries.size;
   }
 
-  set(messageId: string, originalContent: string): void {
+  private put(key: string, originalContent: string): void {
     if (this.maxSize === 0) {
       return;
     }
-    if (this.entries.has(messageId)) {
-      this.entries.delete(messageId);
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
     }
-    this.entries.set(messageId, originalContent);
+    this.entries.set(key, originalContent);
     while (this.entries.size > this.maxSize) {
       const oldestKey = this.entries.keys().next();
       if (oldestKey.done) break;
@@ -371,27 +535,76 @@ export class OptimizationCache {
     }
   }
 
-  get(messageId: string): string | null {
-    const value = this.entries.get(messageId);
+  set(messageId: string, originalContent: string): void {
+    this.put(messageId, originalContent);
+  }
+
+  /** Stores `content` under the `(chatId, messageId)` key (upsert). */
+  setForChat(chatId: string | undefined, messageId: string, originalContent: string): void {
+    this.put(buildOptimizationCacheKey(chatId, messageId), originalContent);
+  }
+
+  /**
+   * Stores the FIRST original for `(chatId?, messageId)` only; later
+   * "optimize current (already optimized) content" calls must not overwrite
+   * the true pre-optimization base. Returns true when written.
+   */
+  setIfAbsent(messageId: string, originalContent: string, chatId?: string): boolean {
+    const key = buildOptimizationCacheKey(chatId, messageId);
+    if (this.entries.has(key)) {
+      return false;
+    }
+    this.put(key, originalContent);
+    return true;
+  }
+
+  get(messageId: string, chatId?: string): string | null {
+    const key = buildOptimizationCacheKey(chatId, messageId);
+    const value = this.entries.get(key);
     if (value === undefined) {
       return null;
     }
-    this.entries.delete(messageId);
-    this.entries.set(messageId, value);
+    this.entries.delete(key);
+    this.entries.set(key, value);
     return value;
   }
 
-  pop(messageId: string): string | null {
-    const value = this.entries.get(messageId);
+  getForChat(chatId: string | undefined, messageId: string): string | null {
+    return this.get(messageId, chatId);
+  }
+
+  pop(messageId: string, chatId?: string): string | null {
+    const key = buildOptimizationCacheKey(chatId, messageId);
+    const value = this.entries.get(key);
     if (value === undefined) {
       return null;
     }
-    this.entries.delete(messageId);
+    this.entries.delete(key);
     return value;
   }
 
-  has(messageId: string): boolean {
-    return this.entries.has(messageId);
+  popForChat(chatId: string | undefined, messageId: string): string | null {
+    return this.pop(messageId, chatId);
+  }
+
+  has(messageId: string, chatId?: string): boolean {
+    return this.entries.has(buildOptimizationCacheKey(chatId, messageId));
+  }
+
+  hasForChat(chatId: string | undefined, messageId: string): boolean {
+    return this.has(messageId, chatId);
+  }
+
+  /** Drops every entry belonging to `chatId` (chat-switch cleanup when desired). */
+  clearChat(chatId: string): void {
+    const chat = chatId.trim();
+    if (!chat) return;
+    const prefix = `${chat}::`;
+    for (const key of [...this.entries.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.entries.delete(key);
+      }
+    }
   }
 
   clear(): void {
@@ -409,40 +622,8 @@ function splitTagCsv(raw?: string): string[] {
     .filter(Boolean);
 }
 
-interface BoundaryRule {
-  readonly start: string;
-  readonly end: string;
-}
-
-function parseBoundaryRules(raw?: string): BoundaryRule[] {
-  if (!raw || !raw.trim()) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      const out: BoundaryRule[] = [];
-      for (const item of parsed) {
-        if (isRecord(item) && typeof item['start'] === 'string' && typeof item['end'] === 'string') {
-          if (item['start'].length > 0 && item['end'].length > 0) {
-            out.push({ start: item['start'], end: item['end'] });
-          }
-        }
-      }
-      return out;
-    }
-  } catch {
-    // Parse line-based `start||end` fallback
-  }
-  const rules: BoundaryRule[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const idx = line.indexOf('||');
-    if (idx > 0) {
-      const start = line.slice(0, idx).trim();
-      const end = line.slice(idx + 2).trim();
-      if (start && end) rules.push({ start, end });
-    }
-  }
-  return rules;
-}
+// `BoundaryRule` / `parseBoundaryRules` are defined above (near settings
+// normalization) so array-shaped persisted rules work everywhere.
 
 function maskProtectedBlocks(
   text: string,
@@ -492,49 +673,171 @@ interface ExtractedTarget {
   readonly splice: (replacement: string) => string;
 }
 
+interface TargetSegment {
+  readonly innerStart: number;
+  readonly innerEnd: number;
+  readonly inner: string;
+}
+
+/** Last match per rule (case-insensitive boundary search, d681465c semantics). */
+function findLastBoundarySegment(text: string, rule: BoundaryRule): TargetSegment | null {
+  const lowerText = text.toLowerCase();
+  const lowerStart = rule.start.toLowerCase();
+  const lowerEnd = rule.end.toLowerCase();
+  if (lowerText.length !== text.length) {
+    // Exotic Unicode where lowercasing shifts offsets: fall back to exact search.
+    const endIdx = text.lastIndexOf(rule.end);
+    if (endIdx < 0) return null;
+    const startIdx = text.lastIndexOf(rule.start, endIdx);
+    if (startIdx < 0) return null;
+    const innerStart = startIdx + rule.start.length;
+    if (innerStart > endIdx) return null;
+    return { innerStart, innerEnd: endIdx, inner: text.slice(innerStart, endIdx) };
+  }
+  const endIdx = lowerText.lastIndexOf(lowerEnd);
+  if (endIdx < 0) return null;
+  const startIdx = lowerText.lastIndexOf(lowerStart, endIdx);
+  if (startIdx < 0) return null;
+  const innerStart = startIdx + rule.start.length;
+  if (innerStart > endIdx) return null;
+  return { innerStart, innerEnd: endIdx, inner: text.slice(innerStart, endIdx) };
+}
+
+function findLastTagSegment(text: string, tag: string): TargetSegment | null {
+  const escaped = escapeRegExp(tag);
+  const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>`, 'gi');
+  let lastOpen: { index: number; length: number } | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    lastOpen = { index: match.index, length: match[0].length };
+    if (match[0].length === 0) regex.lastIndex += 1;
+  }
+  if (!lastOpen) return null;
+  const innerStart = lastOpen.index + lastOpen.length;
+  const closeRegex = new RegExp(`</${escaped}\\s*>`, 'gi');
+  closeRegex.lastIndex = innerStart;
+  const close = closeRegex.exec(text);
+  if (!close) return null;
+  return { innerStart, innerEnd: close.index, inner: text.slice(innerStart, close.index) };
+}
+
 function extractTargetForOptimization(
   original: string,
   settings: ContentOptimizationSettings,
 ): ExtractedTarget {
-  const extractTags = splitTagCsv(settings.extractTags);
-  for (const tag of extractTags) {
-    const escaped = escapeRegExp(tag);
-    const regex = new RegExp(`(<${escaped}(?:\\s[^>]*)?>)([\\s\\S]*?)(<\\/${escaped}\\s*>)`, 'i');
-    const match = regex.exec(original);
-    if (match && typeof match.index === 'number') {
-      const open = match[1] ?? '';
-      const inner = match[2] ?? '';
-      const close = match[3] ?? '';
-      const start = match.index;
-      const end = start + match[0].length;
-      return {
-        targetText: inner,
-        splice: (replacement: string) => `${original.slice(0, start)}${open}${replacement}${close}${original.slice(end)}`,
-      };
+  // d681465c semantics: per rule/tag take the LAST match; when several
+  // rules/tags match, their inners are joined with a blank line and the
+  // optimized text is spliced back segment-by-segment.
+  const segments: TargetSegment[] = [];
+  for (const tag of splitTagCsv(settings.extractTags)) {
+    const segment = findLastTagSegment(original, tag);
+    if (segment) segments.push(segment);
+  }
+  if (segments.length === 0) {
+    for (const rule of parseBoundaryRules(settings.extractRules)) {
+      const segment = findLastBoundarySegment(original, rule);
+      if (segment) segments.push(segment);
     }
   }
 
-  const extractRules = parseBoundaryRules(settings.extractRules);
-  for (const rule of extractRules) {
-    const startIdx = original.indexOf(rule.start);
-    if (startIdx >= 0) {
-      const afterStart = startIdx + rule.start.length;
-      const endIdx = original.indexOf(rule.end, afterStart);
-      if (endIdx >= afterStart) {
-        const inner = original.slice(afterStart, endIdx);
-        return {
-          targetText: inner,
-          splice: (replacement: string) =>
-            `${original.slice(0, afterStart)}${replacement}${original.slice(endIdx)}`,
-        };
+  const sorted = segments
+    .slice()
+    .sort((a, b) => a.innerStart - b.innerStart)
+    .filter((segment, index, arr) => index === 0 || segment.innerStart >= (arr[index - 1]?.innerEnd ?? 0));
+
+  if (sorted.length === 0) {
+    return {
+      targetText: original,
+      splice: (replacement: string) => replacement,
+    };
+  }
+
+  const targetText = sorted.map(segment => segment.inner).join('\n\n');
+  return {
+    targetText,
+    splice: (replacement: string) => {
+      const parts = replacement.split('\n\n');
+      let result = original;
+      if (parts.length === sorted.length) {
+        for (let i = sorted.length - 1; i >= 0; i -= 1) {
+          const segment = sorted[i]!;
+          result = `${result.slice(0, segment.innerStart)}${parts[i] ?? ''}${result.slice(segment.innerEnd)}`;
+        }
+        return result;
+      }
+      // Separator count changed (model merged/split segments): put the whole
+      // replacement into the first segment and clear the rest.
+      for (let i = sorted.length - 1; i >= 0; i -= 1) {
+        const segment = sorted[i]!;
+        const value = i === 0 ? replacement : '';
+        result = `${result.slice(0, segment.innerStart)}${value}${result.slice(segment.innerEnd)}`;
+      }
+      return result;
+    },
+  };
+}
+
+function collectAllBoundaryRanges(
+  text: string,
+  rule: BoundaryRule,
+): { readonly start: number; readonly end: number }[] {
+  const ranges: { start: number; end: number }[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const startIdx = text.indexOf(rule.start, from);
+    if (startIdx < 0) break;
+    const innerEnd = text.indexOf(rule.end, startIdx + rule.start.length);
+    if (innerEnd < 0) break;
+    const end = innerEnd + rule.end.length;
+    ranges.push({ start: startIdx, end });
+    from = end;
+  }
+  return ranges;
+}
+
+/**
+ * Applies context tag filters the d681465c way (`applyContextTagFilters_ACU`):
+ * extract = last match per rule/tag (boundaries INCLUDED, joined by a blank
+ * line; explicit rules win over legacy tags), then exclude = remove ALL
+ * matched boundary ranges. Used by test-mode optimization and available to
+ * Wave 3's decision-test / runTest paths so they simulate the real pipeline.
+ */
+export function applyContextTagFilters(
+  text: string,
+  settings: Pick<ContentOptimizationSettings, 'extractTags' | 'extractRules' | 'excludeTags' | 'excludeRules'>,
+): string {
+  let result = text;
+  const extractRules = normalizeBoundaryRulesInput(settings.extractRules, settings.extractTags);
+  if (extractRules.length > 0 && result) {
+    const parts: string[] = [];
+    for (const rule of extractRules) {
+      const segment = findLastBoundarySegment(result, rule);
+      if (segment) {
+        const fullStart = segment.innerStart - rule.start.length;
+        parts.push(result.slice(fullStart, segment.innerEnd + rule.end.length));
       }
     }
+    if (parts.length > 0) {
+      result = parts.join('\n\n');
+    }
   }
+  const excludeRules = normalizeBoundaryRulesInput(settings.excludeRules, settings.excludeTags);
+  for (const rule of excludeRules) {
+    const ranges = collectAllBoundaryRanges(result, rule);
+    for (let i = ranges.length - 1; i >= 0; i -= 1) {
+      const range = ranges[i]!;
+      result = `${result.slice(0, range.start)}${result.slice(range.end)}`;
+    }
+  }
+  return result.replace(/\n{3,}/g, '\n\n').trim();
+}
 
-  return {
-    targetText: original,
-    splice: (replacement: string) => replacement,
-  };
+/** Decision-test preparation: tag filters + MVU stripping (d681465c test path). */
+export function prepareTextForDecisionTest(
+  text: string,
+  settings: Pick<ContentOptimizationSettings, 'extractTags' | 'extractRules' | 'excludeTags' | 'excludeRules'>,
+): string {
+  return stripMvuBlocksForGate(applyContextTagFilters(text, settings));
 }
 
 // ─── Structured JSON Patch Parsing & Application ────────────────────────────
@@ -589,30 +892,70 @@ export function parseOptimizationPatches(rawText: string): OptimizationJsonPatch
   return items;
 }
 
+export interface ApplyOptimizationPatchesResult {
+  readonly content: string;
+  readonly appliedCount: number;
+  /** Patches considered (up to the limit) whose `original` was not found. */
+  readonly failedCount: number;
+}
+
+/** Applies structured optimization patches strictly in-place onto `targetText`, with stats. */
+export function applyOptimizationPatchesWithStats(
+  targetText: string,
+  patches: readonly OptimizationJsonPatchItem[],
+  maxOptimizations?: number,
+): ApplyOptimizationPatchesResult {
+  const limit = maxOptimizations !== undefined && maxOptimizations > 0 ? maxOptimizations : patches.length;
+  let result = targetText;
+  let applied = 0;
+  let failed = 0;
+
+  for (const patch of patches) {
+    if (applied >= limit) break;
+    const idx = result.indexOf(patch.original);
+    if (idx < 0) {
+      failed += 1;
+      continue;
+    }
+    result = `${result.slice(0, idx)}${patch.optimized}${result.slice(idx + patch.original.length)}`;
+    applied += 1;
+  }
+
+  return { content: result, appliedCount: applied, failedCount: failed };
+}
+
 /** Applies structured optimization patches strictly in-place onto `targetText`. */
 export function applyOptimizationPatches(
   targetText: string,
   patches: readonly OptimizationJsonPatchItem[],
   maxOptimizations?: number,
 ): string {
-  const limit = maxOptimizations !== undefined && maxOptimizations > 0 ? maxOptimizations : patches.length;
-  let result = targetText;
-  let applied = 0;
-
-  for (const patch of patches) {
-    if (applied >= limit) break;
-    const idx = result.indexOf(patch.original);
-    if (idx < 0) continue;
-    result = `${result.slice(0, idx)}${patch.optimized}${result.slice(idx + patch.original.length)}`;
-    applied += 1;
-  }
-
-  return result;
+  return applyOptimizationPatchesWithStats(targetText, patches, maxOptimizations).content;
 }
 
 // ─── Prompt Interpolation ───────────────────────────────────────────────────
 
-function interpolateOptimizationTemplate(
+/** Whether a template references the content being optimized (`$CONTENT` or `{{content}}`). */
+export function templateHasContentPlaceholder(template: string): boolean {
+  return /\$CONTENT(?![0-9A-Za-z_])|\{\{\s*content\s*\}\}/i.test(template);
+}
+
+/** Whether any segment of a prompt group references the content (used for missing-placeholder warnings). */
+export function promptGroupHasContentPlaceholder(
+  promptGroup: readonly OptimizationPromptSegment[] | undefined,
+): boolean {
+  return (promptGroup ?? []).some(seg => templateHasContentPlaceholder(seg.content));
+}
+
+/**
+ * Single-pass placeholder interpolation (`$CONTENT`, `{{content}}`,
+ * `{{recentContext}}`, `$1` worldbook, `$5` summary index, `$6` previous
+ * plot, `$7` recent AI text, `$8` current user message, `$U` persona,
+ * `$C` character description). Single-pass matters: values inserted for one
+ * placeholder (notably the content itself) are never re-scanned, so content
+ * containing literal `$1`/`$5`/`$U`/`{{content}}` stays intact.
+ */
+export function interpolateOptimizationTemplate(
   template: string,
   content: string,
   recentContext: string | undefined,
@@ -622,23 +965,27 @@ function interpolateOptimizationTemplate(
     recentContext && recentContext.trim().length > 0
       ? `Recent context:\n${recentContext.trim()}\n`
       : '';
-  const worldbook = ctx?.worldbookText ?? '';
-  const summaryIndex = ctx?.summaryIndexText ?? '';
-  const prevHistory = ctx?.previousPlotHistory ?? '';
-  const recentAi = ctx?.recentAiText ?? recentContext ?? '';
-  const userPersona = ctx?.userPersona ?? '';
-  const charDesc = ctx?.characterDescription ?? '';
+  const values: Record<string, string> = {
+    $CONTENT: content,
+    $1: ctx?.worldbookText ?? '',
+    $5: ctx?.summaryIndexText ?? '',
+    $6: ctx?.previousPlotHistory ?? '',
+    $7: ctx?.recentAiText ?? recentContext ?? '',
+    $8: ctx?.userMessage ?? '',
+    $U: ctx?.userPersona ?? '',
+    $C: ctx?.characterDescription ?? '',
+  };
 
-  return template
-    .replace(/\$CONTENT\b/g, () => content)
-    .replace(/\{\{\s*content\s*\}\}/gi, () => content)
-    .replace(/\{\{\s*recentContext\s*\}\}/gi, () => contextBlock)
-    .replace(/\$1(?![0-9A-Za-z_])/g, () => worldbook)
-    .replace(/\$5(?![0-9A-Za-z_])/g, () => summaryIndex)
-    .replace(/\$6(?![0-9A-Za-z_])/g, () => prevHistory)
-    .replace(/\$7(?![0-9A-Za-z_])/g, () => recentAi)
-    .replace(/\$U(?![0-9A-Za-z_])/g, () => userPersona)
-    .replace(/\$C(?![0-9A-Za-z_])/g, () => charDesc);
+  return template.replace(
+    /\$CONTENT(?![0-9A-Za-z_])|\{\{\s*content\s*\}\}|\{\{\s*recentContext\s*\}\}|\$(?:1|5|6|7|8|U|C)(?![0-9A-Za-z_])/gi,
+    (matched: string) => {
+      if (matched.startsWith('{{')) {
+        return /recentContext/i.test(matched) ? contextBlock : content;
+      }
+      const key = matched.toUpperCase();
+      return Object.prototype.hasOwnProperty.call(values, key) ? (values[key] ?? '') : matched;
+    },
+  );
 }
 
 function buildOptimizationMessages(
@@ -689,7 +1036,11 @@ function buildOptimizationMessages(
 export interface RunContentOptimizationOptions {
   readonly messageId: string;
   readonly content: string;
+  /** Chat scope for the original-text cache key (`(chatId, messageId)`). */
+  readonly chatId?: string;
   readonly recentContext?: string;
+  /** Current-turn user input for the `$8` placeholder. */
+  readonly userMessage?: string;
   readonly placeholderContext?: OptimizationPlaceholderContext;
   readonly settings: ContentOptimizationSettings;
   readonly aiGateway: IAiGateway;
@@ -697,22 +1048,68 @@ export interface RunContentOptimizationOptions {
   readonly fetchFn?: typeof fetch;
   readonly cache: OptimizationCache;
   readonly bypassGate?: boolean;
+  /** Run even when `settings.enabled` is false (optimization test button). */
+  readonly bypassEnabled?: boolean;
+  /**
+   * Test mode: bypasses `enabled`, `minContentLength` and the decision gate,
+   * pre-filters content through extract/exclude tag rules (matching the real
+   * pipeline), and does NOT write the original-text cache.
+   */
+  readonly testMode?: boolean;
+  /** Canonicalizes `settings.presetId` (id-or-name) before the gateway call. */
+  readonly resolvePresetId?: (presetRef: string) => string;
+  /** Base retry backoff in ms (0 disables). Defaults to {@link DEFAULT_OPTIMIZATION_RETRY_BACKOFF_BASE_MS}. */
+  readonly retryDelayMs?: number;
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
 }
 
+function abortableDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Content optimization cancelled');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      const err = new Error('Content optimization cancelled');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * Runs optional decision gating, protected tag extraction, structured JSON
- * targeted replacement (with plain-text fallback), loopCount passes, and retryCount retries.
- * Caches the original content in `cache` before returning successful candidates.
+ * Runs optional decision gating, protected tag extraction, and structured
+ * JSON targeted replacement, loopCount passes, and retryCount attempts.
+ *
+ * Safety rules (d681465c parity):
+ * - A non-JSON / malformed-JSON / empty model response is a FAILURE that is
+ *   retried and then rejected — the raw reply is NEVER used as the new
+ *   content. Patches that match nothing also fail the attempt.
+ * - `retryCount` is the TOTAL number of attempts (minimum 1), matching the
+ *   baseline `for attempt = 1..maxRetries` loops; empty responses count as
+ *   failures and retries back off exponentially (abortable).
+ * - The first original for `(chatId?, messageId)` is cached with
+ *   set-if-absent semantics and never overwritten by later passes.
  */
 export async function runContentOptimization(
   options: RunContentOptimizationOptions,
-): Promise<ContentOptimizationResult> {
+): Promise<ExtendedContentOptimizationResult> {
   const {
     messageId,
+    chatId,
     content,
     recentContext,
+    userMessage,
     placeholderContext,
     settings,
     aiGateway,
@@ -720,32 +1117,47 @@ export async function runContentOptimization(
     fetchFn,
     cache,
     bypassGate = false,
+    bypassEnabled = false,
+    testMode = false,
+    resolvePresetId,
     signal,
   } = options;
   const clock = options.clock ?? SYSTEM_CLOCK;
+  const retryBackoffBaseMs = options.retryDelayMs ?? DEFAULT_OPTIMIZATION_RETRY_BACKOFF_BASE_MS;
+  const effectiveBypassEnabled = bypassEnabled || testMode;
+  const effectiveBypassGate = bypassGate || testMode;
+  const effectivePlaceholderContext: OptimizationPlaceholderContext = {
+    ...(placeholderContext ?? {}),
+    ...(userMessage !== undefined ? { userMessage } : {}),
+  };
+  const effectivePresetId = settings.presetId
+    ? (resolvePresetId?.(settings.presetId) ?? settings.presetId)
+    : undefined;
+  // Test mode mirrors the real pipeline's tag filtering on the test input.
+  const effectiveContent = testMode ? applyContextTagFilters(content, settings) : content;
 
   if (signal?.aborted) {
     return {
       status: 'aborted',
-      originalContent: content,
+      originalContent: effectiveContent,
       candidates: [],
       selectedContent: null,
     };
   }
 
-  if (!settings.enabled) {
+  if (!settings.enabled && !effectiveBypassEnabled) {
     return {
       status: 'disabled',
-      originalContent: content,
+      originalContent: effectiveContent,
       candidates: [],
       selectedContent: null,
     };
   }
 
-  if (content.length < settings.minContentLength) {
+  if (!testMode && effectiveContent.length < settings.minContentLength) {
     return {
       status: 'skipped_by_gate',
-      originalContent: content,
+      originalContent: effectiveContent,
       candidates: [],
       selectedContent: null,
       gateOutcome: {
@@ -758,10 +1170,10 @@ export async function runContentOptimization(
   }
 
   let gateOutcome: DecisionGateOutcome | undefined;
-  if (!bypassGate) {
+  if (!effectiveBypassGate) {
     try {
       gateOutcome = await evaluateDecisionGate({
-        content,
+        content: effectiveContent,
         recentContext,
         settings: settings.decisionGate,
         aiGateway,
@@ -774,7 +1186,7 @@ export async function runContentOptimization(
       if (signal?.aborted || isAbortError(error)) {
         return {
           status: 'aborted',
-          originalContent: content,
+          originalContent: effectiveContent,
           candidates: [],
           selectedContent: null,
         };
@@ -782,7 +1194,7 @@ export async function runContentOptimization(
       const message = error instanceof Error ? error.message : String(error);
       return {
         status: 'error',
-        originalContent: content,
+        originalContent: effectiveContent,
         candidates: [],
         selectedContent: null,
         error: message,
@@ -792,7 +1204,7 @@ export async function runContentOptimization(
     if (!gateOutcome.shouldOptimize) {
       return {
         status: 'skipped_by_gate',
-        originalContent: content,
+        originalContent: effectiveContent,
         candidates: [],
         selectedContent: null,
         gateOutcome,
@@ -804,18 +1216,25 @@ export async function runContentOptimization(
     1,
     Math.min(MAX_OPTIMIZATION_PARALLEL_COUNT, Math.floor(settings.parallelCount) || 1),
   );
-  const loopCount = Math.max(1, Math.min(5, Math.floor(settings.loopCount ?? DEFAULT_OPTIMIZATION_LOOP_COUNT)));
+  const loopCount = Math.max(
+    1,
+    Math.min(MAX_OPTIMIZATION_LOOP_COUNT, Math.floor(settings.loopCount ?? DEFAULT_OPTIMIZATION_LOOP_COUNT)),
+  );
   const retryCount = Math.max(0, Math.min(10, Math.floor(settings.retryCount ?? DEFAULT_OPTIMIZATION_RETRY_COUNT)));
+  // Baseline semantics: retryCount is the TOTAL attempt count (min 1).
+  const totalAttempts = Math.max(1, retryCount);
   const candidateIndices = Array.from({ length: parallelCount }, (_, i) => i);
 
   try {
-    const candidates: ContentOptimizationCandidate[] = await mapWithBoundedConcurrency(
+    const candidates: ExtendedContentOptimizationCandidate[] = await mapWithBoundedConcurrency(
       candidateIndices,
       parallelCount,
       async (candidateIndex, _idx, runSignal) => {
         const startedAt = clock.now();
-        let currentFullText = content;
+        let currentFullText = effectiveContent;
         let lastModel = '';
+        let totalApplied = 0;
+        let totalFailed = 0;
 
         for (let loopIdx = 0; loopIdx < loopCount; loopIdx += 1) {
           if (runSignal?.aborted) {
@@ -826,13 +1245,20 @@ export async function runContentOptimization(
 
           const extracted = extractTargetForOptimization(currentFullText, settings);
           const { maskedText, tokens } = maskProtectedBlocks(extracted.targetText, settings);
-          const messages = buildOptimizationMessages(settings, maskedText, recentContext, placeholderContext);
+          const messages = buildOptimizationMessages(
+            settings,
+            maskedText,
+            recentContext,
+            effectivePlaceholderContext,
+          );
 
           let lastError: unknown;
-          let rawReply = '';
+          let nextTarget = maskedText;
+          let loopApplied = 0;
+          let loopFailed = 0;
           let succeeded = false;
 
-          for (let attempt = 0; attempt <= retryCount; attempt += 1) {
+          for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
             if (runSignal?.aborted) {
               const err = new Error('Content optimization cancelled');
               err.name = 'AbortError';
@@ -842,13 +1268,32 @@ export async function runContentOptimization(
               const result = await aiGateway.complete({
                 namespace: 'content-replace',
                 role: 'optimization',
-                ...(settings.presetId ? { presetId: settings.presetId } : {}),
+                ...(effectivePresetId ? { presetId: effectivePresetId } : {}),
+                expectJson: true,
                 messages,
                 signal: runSignal,
                 maxRetries: 0,
               });
-              rawReply = result.content;
               lastModel = result.model;
+              const rawReply = result.content;
+              if (!rawReply || !rawReply.trim()) {
+                throw new Error('AI returned an empty response');
+              }
+              const patches = parseOptimizationPatches(rawReply);
+              if (patches === null) {
+                throw new Error('parse_error: model response is not valid optimization JSON');
+              }
+              const applied = applyOptimizationPatchesWithStats(
+                maskedText,
+                patches,
+                settings.maxOptimizations,
+              );
+              if (patches.length > 0 && applied.appliedCount === 0) {
+                throw new Error('no_match: model optimizations did not match the original text');
+              }
+              nextTarget = applied.content;
+              loopApplied = applied.appliedCount;
+              loopFailed = applied.failedCount;
               succeeded = true;
               break;
             } catch (error) {
@@ -856,6 +1301,13 @@ export async function runContentOptimization(
                 throw error;
               }
               lastError = error;
+              if (attempt < totalAttempts) {
+                const delayMs = Math.min(
+                  retryBackoffBaseMs * 2 ** (attempt - 1),
+                  10_000,
+                );
+                await abortableDelay(delayMs, runSignal);
+              }
             }
           }
 
@@ -863,16 +1315,14 @@ export async function runContentOptimization(
             throw lastError ?? new Error('Content optimization request failed');
           }
 
-          const patches = parseOptimizationPatches(rawReply);
-          let nextTarget: string;
-          if (patches !== null) {
-            nextTarget = applyOptimizationPatches(maskedText, patches, settings.maxOptimizations);
-          } else {
-            nextTarget = rawReply.trim() ? rawReply : maskedText;
-          }
-
+          totalApplied += loopApplied;
+          totalFailed += loopFailed;
           const unmasked = restoreProtectedBlocks(nextTarget, tokens);
           currentFullText = extracted.splice(unmasked);
+          if (loopApplied === 0) {
+            // Model proposed no changes this pass; further passes would repeat it.
+            break;
+          }
         }
 
         const durationMs = Math.max(0, clock.now() - startedAt);
@@ -881,25 +1331,36 @@ export async function runContentOptimization(
           content: currentFullText,
           model: lastModel,
           durationMs,
+          appliedCount: totalApplied,
+          failedCount: totalFailed,
         };
       },
       signal,
     );
 
-    cache.set(messageId, content);
+    if (!testMode) {
+      // First original wins: re-optimizing already-optimized content must not
+      // overwrite the true pre-optimization base (chat-scoped when known).
+      cache.setIfAbsent(messageId, content, chatId);
+    }
 
+    const selected = candidates[0];
+    const appliedCount = selected?.appliedCount ?? 0;
     return {
       status: 'ok',
-      originalContent: content,
+      originalContent: effectiveContent,
       candidates,
-      selectedContent: candidates[0]?.content ?? null,
+      selectedContent: selected?.content ?? null,
+      appliedCount,
+      failedCount: selected?.failedCount ?? 0,
+      noChange: appliedCount === 0,
       ...(gateOutcome ? { gateOutcome } : {}),
     };
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) {
       return {
         status: 'aborted',
-        originalContent: content,
+        originalContent: effectiveContent,
         candidates: [],
         selectedContent: null,
         ...(gateOutcome ? { gateOutcome } : {}),
@@ -908,7 +1369,7 @@ export async function runContentOptimization(
     const message = error instanceof Error ? error.message : String(error);
     return {
       status: 'error',
-      originalContent: content,
+      originalContent: effectiveContent,
       candidates: [],
       selectedContent: null,
       ...(gateOutcome ? { gateOutcome } : {}),

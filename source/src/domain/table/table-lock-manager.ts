@@ -9,8 +9,6 @@
  */
 
 import {
-  deepCloneSheet,
-  deepCloneTableCatalog,
   isSheetKey,
   type TableCatalog,
   type TableCellValue,
@@ -18,6 +16,7 @@ import {
   type TableSheet,
 } from '../../core/table-model';
 import type { RevertedLockItem, TableLockBucket } from '../contracts';
+import { cloneCatalogPreservingExtras, cloneSheetPreservingExtras } from './sheet-extras';
 import { getSummaryIndexColumnIndex, isSummaryOrChronicleSheet } from './summary-timeline';
 
 const CELL_LOCK_SEPARATOR = '\u0000';
@@ -375,7 +374,7 @@ export function enforceLocksOnCatalogDiff(
   locksBySheetKey: Readonly<Record<string, TableLockBucket>>,
   specialIndexLocks?: Readonly<Record<string, boolean>>,
 ): EnforceLocksResult {
-  const nextCatalog = deepCloneTableCatalog(candidate);
+  const nextCatalog = cloneCatalogPreservingExtras(candidate);
   let violationsBlocked = 0;
   const revertedLockItems: RevertedLockItem[] = [];
 
@@ -428,7 +427,7 @@ export function enforceLocksOnCatalogDiff(
         }
       }
       if (rowsToRestore.length > 0) {
-        const restoredSheet = deepCloneSheet(prevSheet);
+        const restoredSheet = cloneSheetPreservingExtras(prevSheet);
         restoredSheet.content = [prevHeaders.slice(), ...rowsToRestore];
         nextCatalog[sheetKey] = restoredSheet;
       }

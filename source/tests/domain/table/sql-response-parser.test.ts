@@ -26,7 +26,7 @@ UPDATE juesebiao SET jingjie ＝ '化神' WHERE row_id ＝ 1；
     ]);
   });
 
-  it('extracts standalone fenced ```sql blocks and <!-- SQL --> marker sections', () => {
+  it('ignores bare ```sql fences and <!-- SQL --> markers by default (prose examples must never execute)', () => {
     const response = [
       '说明文本',
       '```sql',
@@ -37,10 +37,53 @@ UPDATE juesebiao SET jingjie ＝ '化神' WHERE row_id ＝ 1；
     ].join('\n');
 
     const extracted = extractTableEditBlocks(response);
+    expect(extracted.sqlStatements).toEqual([]);
+    expect(extracted.rawBlocks).toEqual([]);
+  });
+
+  it('extracts standalone fences/markers only with explicit legacy opt-in, honoring lastPairOnly', () => {
+    const response = [
+      '说明文本',
+      '```sql',
+      "INSERT INTO beibaobiao (row_id, wupin) VALUES (2, '飞剑');",
+      '```',
+      '<!-- SQL -->',
+      "DELETE FROM renwubiao WHERE row_id = 9;",
+    ].join('\n');
+
+    const extracted = extractTableEditBlocks(response, {
+      allowStandaloneSqlFences: true,
+      allowStandaloneSqlMarkers: true,
+      lastPairOnly: false,
+    });
     expect(extracted.sqlStatements).toEqual([
       "INSERT INTO beibaobiao (row_id, wupin) VALUES (2, '飞剑')",
       'DELETE FROM renwubiao WHERE row_id = 9',
     ]);
+
+    const multiFence = [
+      '```sql',
+      "INSERT INTO t (a) VALUES (1);",
+      '```',
+      '```sql',
+      "INSERT INTO t (a) VALUES (2);",
+      '```',
+    ].join('\n');
+    const lastOnly = extractTableEditBlocks(multiFence, { allowStandaloneSqlFences: true });
+    expect(lastOnly.sqlStatements).toEqual(['INSERT INTO t (a) VALUES (2)']);
+  });
+
+  it('does not execute fences after an unclosed <tableEdit> or prose SQL examples', () => {
+    const unclosed = [
+      '<tableEdit>',
+      "INSERT INTO t (a) VALUES (1);",
+      '```sql',
+      "INSERT INTO t (a) VALUES (2);",
+      '```',
+    ].join('\n');
+    const extracted = extractTableEditBlocks(unclosed, { allowStandaloneSqlFences: true });
+    expect(extracted.rawBlocks).toEqual([]);
+    expect(extracted.sqlStatements).toEqual([]);
   });
 
   it('parses legacy DSL insertRow / updateRow / deleteRow commands inside <tableEdit> HTML comments', () => {

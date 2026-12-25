@@ -83,10 +83,19 @@ export function buildRecallTagBlock(
   return `<${resolvedTag}>\n${cleaned.join('\n')}\n</${resolvedTag}>`;
 }
 
+const INPUT_TOKEN_PATTERN = /\$8(?![0-9A-Za-z_])|\{\{\s*(?:input|userInput)\s*\}\}/i;
+
 /**
- * Renders the final injection message for standalone decision recall mode by
- * replacing `$8` / `{{input}}` / `{{userInput}}` with `userInput` and
- * `{{recall}}` with the formatted `<recall>\n...\n</recall>` block.
+ * Renders the final injection message for standalone decision recall mode.
+ *
+ * Legacy semantics: the returned text already contains the user input exactly
+ * once — callers must use it AS the final message and never prefix
+ * `userInput` again. `$8` / `{{input}}` / `{{userInput}}` are replaced with
+ * `userInput` and `{{recall}}` with the `<recall>` block; when the directive
+ * has no user-input token the input is prepended, and when it has no recall
+ * token the block is appended. With no codes the bare user input is returned.
+ * The recall token is substituted BEFORE the input so placeholder-like text
+ * inside the user's own input is never expanded.
  */
 export function buildDecisionRecallFinalMessage(
   directive: string,
@@ -94,21 +103,26 @@ export function buildDecisionRecallFinalMessage(
   codes: readonly string[],
   tagName: string = RECALL_PLOT_TASK_TAG,
 ): string {
+  const safeInput = String(userInput ?? '');
   const recallBlock = buildRecallTagBlock(codes, tagName);
-  const template = String(directive ?? '');
-  if (!template.trim()) {
-    return recallBlock;
+  if (!recallBlock) {
+    return safeInput;
   }
 
-  const safeInput = String(userInput ?? '');
+  const template = String(directive ?? '');
+  const hasInputToken = INPUT_TOKEN_PATTERN.test(template);
   const hasRecallToken = /\{\{\s*recall\s*\}\}/i.test(template);
-  let rendered = template
-    .replace(/\$8(?![0-9A-Za-z_])/g, () => safeInput)
-    .replace(/\{\{\s*(?:input|userInput)\s*\}\}/gi, () => safeInput)
-    .replace(/\{\{\s*recall\s*\}\}/gi, () => recallBlock);
 
-  if (!hasRecallToken && recallBlock) {
-    rendered = `${rendered.trimEnd()}\n${recallBlock}`;
+  let rendered = template
+    .replace(/\{\{\s*recall\s*\}\}/gi, () => recallBlock)
+    .replace(/\$8(?![0-9A-Za-z_])/g, () => safeInput)
+    .replace(/\{\{\s*(?:input|userInput)\s*\}\}/gi, () => safeInput);
+
+  if (!hasRecallToken) {
+    rendered = rendered.trim() ? `${rendered.trimEnd()}\n${recallBlock}` : recallBlock;
+  }
+  if (!hasInputToken && safeInput.trim()) {
+    rendered = `${safeInput}\n\n${rendered}`;
   }
 
   return rendered.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();

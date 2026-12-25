@@ -11,6 +11,41 @@ import type { VectorMemoryConfig } from '../m5-contracts';
 
 export const DEFAULT_VECTOR_HTTP_TIMEOUT_MS = 30_000;
 
+/**
+ * Baseline (`d681465c` `vector-cross-origin-error.ts`) query retry ceiling:
+ * embedding models with small contexts reject long inputs, so a failed
+ * query longer than this is retried once truncated to this length.
+ */
+export const EMBEDDING_QUERY_RETRY_MAX_CHARS = 300;
+
+/**
+ * Actionable CORS hint restored from baseline. Vector endpoints are called
+ * directly from the TT WebView (never through a cookie-bearing proxy), so a
+ * provider without `Access-Control-Allow-Origin` is the common, user-fixable
+ * cause of an opaque fetch failure. A same-origin relative endpoint
+ * (e.g. `/api/...`) bypasses CORS entirely.
+ */
+export const VECTOR_CROSS_ORIGIN_FAILURE_HINT =
+  'API 提供商未允许跨源访问（CORS）：请求被浏览器拦下，未拿到任何响应。'
+  + '请为该 embedding/rerank 服务配置允许跨源访问（Access-Control-Allow-Origin），'
+  + '改用支持 CORS 的中转地址，或填写同源相对路径端点（例如以 / 开头）走同源代理。';
+
+const CROSS_ORIGIN_FETCH_REJECTION_PATTERN =
+  /failed to fetch|load failed|networkerror when attempting to fetch|network request failed|err_network|err_failed|err_connection/i;
+
+/**
+ * True when a fetch rejection has the opaque cross-origin shape (baseline
+ * pattern over Chromium/WebView2, WebKit, Gecko messages). `AbortError`
+ * is never cross-origin. Same-shaped real network outages cannot be
+ * distinguished from CORS by the browser; this only rewrites the
+ * user-facing message.
+ */
+export function isCrossOriginFetchRejection(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'AbortError') return false;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return CROSS_ORIGIN_FETCH_REJECTION_PATTERN.test(message);
+}
+
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 function buildBase64Lookup(): Int16Array {
@@ -163,6 +198,13 @@ export interface VectorHttpClientOptions {
   readonly logger?: Logger;
 }
 
+/** Archive batching budgets for `embedTexts` (see `summaryIndexArchive*` config fields). */
+export interface EmbedTextsOptions {
+  readonly maxRowsPerRequest?: number;
+  readonly maxInputCharsPerRequest?: number;
+  readonly maxConcurrentRequests?: number;
+}
+
 function createAbortError(message = 'Operation aborted'): Error {
   const err = new Error(message);
   err.name = 'AbortError';
@@ -226,11 +268,19 @@ export class VectorHttpClient {
   /**
    * Requests embeddings for `texts`, batching by `config.batchSize` and preserving
    * input order using response `index` fields when present.
+   *
+   * Optional archive options (Wave 2 wiring of the five archive controls)
+   * replace the row/char budget and bound concurrent batch requests:
+   * `maxRowsPerRequest` defaults to `config.batchSize`,
+   * `maxInputCharsPerRequest` to unlimited, `maxConcurrentRequests` to 1.
+   * A single text longer than the char budget is sent alone (baseline
+   * `planEmbeddingBatches_ACU` semantics); results stay in input order.
    */
   async embedTexts(
     texts: readonly string[],
     config: VectorMemoryConfig,
     signal?: AbortSignal,
+    options?: EmbedTextsOptions,
   ): Promise<Float32Array[]> {
     if (texts.length === 0) {
       return [];
@@ -245,27 +295,85 @@ export class VectorHttpClient {
       throw new Error('Missing embedding model name');
     }
 
-    const batchSize = Math.max(1, Math.floor(config.batchSize || 1));
+    const maxRows = Math.max(
+      1,
+      Math.floor(options?.maxRowsPerRequest ?? config.batchSize ?? 1) || 1,
+    );
+    const maxChars = options?.maxInputCharsPerRequest !== undefined
+      && Number.isFinite(options.maxInputCharsPerRequest)
+      ? Math.max(1, Math.floor(options.maxInputCharsPerRequest))
+      : Number.POSITIVE_INFINITY;
+    const maxConcurrent = Math.max(
+      1,
+      Math.floor(options?.maxConcurrentRequests ?? 1) || 1,
+    );
     const headers = buildAuthHeaders(config.embeddingApiKey);
-    const results: Float32Array[] = [];
 
-    for (let start = 0; start < texts.length; start += batchSize) {
+    // Plan batches by row count + character budget (order-preserving).
+    interface PlannedBatch {
+      readonly start: number;
+      readonly texts: readonly string[];
+    }
+    const batches: PlannedBatch[] = [];
+    let currentStart = 0;
+    let currentChars = 0;
+    for (let i = 0; i < texts.length; i += 1) {
+      const textLength = (texts[i] ?? '').length;
+      const currentCount = i - currentStart;
+      if (currentCount > 0 && (currentCount >= maxRows || currentChars + textLength > maxChars)) {
+        batches.push({ start: currentStart, texts: texts.slice(currentStart, i) });
+        currentStart = i;
+        currentChars = 0;
+      }
+      currentChars += textLength;
+    }
+    if (currentStart < texts.length) {
+      batches.push({ start: currentStart, texts: texts.slice(currentStart) });
+    }
+
+    const results: Float32Array[] = new Array<Float32Array>(texts.length);
+    let nextBatch = 0;
+    let firstFailure: unknown;
+
+    const runBatch = async (batch: PlannedBatch): Promise<void> => {
       if (signal?.aborted) {
         throw createAbortError();
       }
-      const batch = texts.slice(start, start + batchSize);
-      const payload = await this.postJson(
-        url,
-        headers,
-        { model, input: batch },
-        signal,
-      );
-      const batchVectors = parseEmbeddingBatchResponse(payload, batch.length);
-      for (const vec of batchVectors) {
-        results.push(vec);
+      const payload = await this.postJson(url, headers, { model, input: batch.texts }, signal);
+      const batchVectors = parseEmbeddingBatchResponse(payload, batch.texts.length);
+      for (let i = 0; i < batchVectors.length; i += 1) {
+        const vector = batchVectors[i];
+        if (vector) results[batch.start + i] = vector;
       }
-    }
+    };
 
+    const workers = Array.from(
+      { length: Math.max(1, Math.min(maxConcurrent, batches.length)) },
+      async (): Promise<void> => {
+        while (firstFailure === undefined && nextBatch < batches.length) {
+          if (signal?.aborted) {
+            firstFailure = createAbortError();
+            return;
+          }
+          const batch = batches[nextBatch];
+          nextBatch += 1;
+          if (!batch) return;
+          try {
+            await runBatch(batch);
+          } catch (error) {
+            if (firstFailure === undefined) firstFailure = error;
+            return;
+          }
+        }
+      },
+    );
+    await Promise.all(workers);
+    if (firstFailure !== undefined) {
+      throw firstFailure;
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     return results;
   }
 
@@ -384,8 +492,13 @@ export class VectorHttpClient {
         throw createAbortError();
       }
       if (error instanceof TypeError) {
+        if (isCrossOriginFetchRejection(error)) {
+          throw new Error(
+            `向量/重排接口请求失败：${url}。${VECTOR_CROSS_ORIGIN_FAILURE_HINT}（原始错误：${error.message}）`,
+          );
+        }
         throw new Error(
-          `向量/重排接口网络请求被拦截或不可达（可能为跨域 CORS 限制或地址错误）：${url}（原始错误：${error.message}）`,
+          `向量/重排接口网络请求失败（网络不可达或地址错误）：${url}（原始错误：${error.message}）`,
         );
       }
       throw error;

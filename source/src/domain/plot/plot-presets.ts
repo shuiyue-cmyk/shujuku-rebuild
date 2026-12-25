@@ -8,6 +8,82 @@
 import type { PlotPresetConfig, PlotPromptSegment, PlotTaskConfig } from '../m4-contracts';
 import { parseTagList } from './plot-tag-utils';
 
+/**
+ * Lossless prompt-segment view: canonical `role`/`content` plus every extra
+ * field the UI persists (`deletable`, `mainSlot`, `isMain`, `isMain2`, ...).
+ * The shared `PlotPromptSegment` contract stays minimal; these extras are
+ * carried at runtime and preserved by normalization/cloning.
+ */
+export interface PlotPromptSegmentLike extends PlotPromptSegment {
+  readonly deletable?: boolean;
+  readonly mainSlot?: string;
+  readonly isMain?: boolean;
+  readonly isMain2?: boolean;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * Lossless task view: canonical {@link PlotTaskConfig} fields plus the rich
+ * UI/task-editing fields (`description`, `triggerWhen`, `mergeStrategy`,
+ * `finalDirectiveTemplate`, `taskApiPreset`) and any other unknown keys,
+ * which normalization now preserves instead of dropping.
+ */
+export interface PlotTaskConfigLike extends Omit<PlotTaskConfig, 'promptGroup'> {
+  readonly promptGroup?: readonly PlotPromptSegmentLike[];
+  readonly description?: string;
+  readonly triggerWhen?: string;
+  readonly mergeStrategy?: string;
+  readonly finalDirectiveTemplate?: string;
+  readonly taskApiPreset?: string;
+  readonly [key: string]: unknown;
+}
+
+/** Lossless preset view: canonical {@link PlotPresetConfig} plus unknown extras. */
+export interface PlotPresetConfigLike extends Omit<PlotPresetConfig, 'tasks'> {
+  readonly tasks: readonly PlotTaskConfigLike[];
+  readonly [key: string]: unknown;
+}
+
+/**
+ * Deep-clones plain JSON-shaped values (objects/arrays/primitives) so stored
+ * preset extras are never shared by reference. Non-plain values are returned
+ * as-is. Used to keep normalization and storage writes lossless.
+ */
+export function cloneLosslessValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map(item => cloneLosslessValue(item)) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const prototype: unknown = Object.getPrototypeOf(value);
+    if (prototype === Object.prototype || prototype === null) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        out[key] = cloneLosslessValue(entry);
+      }
+      return out as T;
+    }
+  }
+  return value;
+}
+
+/** Reads a string field verbatim (empty string preserved), or `undefined` when absent/non-string. */
+function readVerbatimString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Copies unknown fields not in `knownKeys` (deep-cloned) so nothing user-authored is dropped. */
+function collectUnknownExtras(
+  raw: Record<string, unknown>,
+  knownKeys: ReadonlySet<string>,
+): Record<string, unknown> {
+  const extras: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (knownKeys.has(key)) continue;
+    extras[key] = cloneLosslessValue(value);
+  }
+  return extras;
+}
+
 export const BUILTIN_TIME_RECALL_PRESET_ID = 'builtin_time_recall';
 export const DEFAULT_PLOT_MAX_RETRIES = 3;
 export const DEFAULT_PLOT_CONTEXT_TURNS = 3;
@@ -360,17 +436,28 @@ export function sanitizePlotId(raw: string, fallback: string): string {
   return `${fallback}_${shortStableHash(trimmed)}`;
 }
 
-function normalizePromptGroup(rawGroup: unknown): PlotPromptSegment[] | undefined {
+const PROMPT_SEGMENT_KNOWN_KEYS: ReadonlySet<string> = new Set(['role', 'content']);
+
+function normalizePromptGroup(rawGroup: unknown): PlotPromptSegmentLike[] | undefined {
   if (!Array.isArray(rawGroup) || rawGroup.length === 0) return undefined;
-  const segments: PlotPromptSegment[] = [];
+  const segments: PlotPromptSegmentLike[] = [];
   for (const item of rawGroup) {
     if (!isPlainObject(item)) continue;
     const content = typeof item['content'] === 'string' ? item['content'] : '';
-    if (!content.trim()) continue;
+    // Preserve locked/main-slot placeholder segments even when momentarily
+    // empty; the scheduler skips empty-content segments at send time.
+    const hasSlotMarker =
+      typeof item['mainSlot'] === 'string'
+      || item['isMain'] === true
+      || item['isMain2'] === true
+      || item['deletable'] === false;
+    if (!content.trim() && !hasSlotMarker) continue;
     const rawRole = typeof item['role'] === 'string' ? item['role'].trim().toLowerCase() : 'user';
     const role: PlotPromptSegment['role'] =
       rawRole === 'system' ? 'system' : rawRole === 'assistant' ? 'assistant' : 'user';
-    segments.push({ role, content });
+    // Lossless: keep deletable/mainSlot/isMain/isMain2 and any other extras.
+    const extras = collectUnknownExtras(item, PROMPT_SEGMENT_KNOWN_KEYS);
+    segments.push({ ...extras, role, content } as PlotPromptSegmentLike);
   }
   return segments.length > 0 ? segments : undefined;
 }
@@ -465,10 +552,20 @@ export function createBuiltinPlotPresets(): PlotPresetConfig[] {
  * Normalizes an unknown raw task object (including legacy plot task fields) into
  * a canonical `PlotTaskConfig`, or returns `null` if invalid.
  */
+const PLOT_TASK_KNOWN_KEYS: ReadonlySet<string> = new Set([
+  'id', 'name', 'enabled', 'stage', 'phase', 'order',
+  'prompt', 'content', 'systemPrompt', 'promptGroup',
+  'extractTags', 'extractInjectTags', 'allowEmptyTags',
+  'presetId', 'apiPresetId', 'taskApiPreset',
+  'minResponseLength', 'minLength', 'maxRetries',
+  'agentControl',
+  'description', 'triggerWhen', 'mergeStrategy', 'finalDirectiveTemplate',
+]);
+
 export function normalizePlotTask(
   raw: unknown,
   fallbackIndex = 0,
-): PlotTaskConfig | null {
+): PlotTaskConfigLike | null {
   if (!isPlainObject(raw)) return null;
 
   const rawId = readOptionalString(raw['id']);
@@ -509,17 +606,34 @@ export function normalizePlotTask(
   const allowEmptyTags = raw['allowEmptyTags'] === undefined
     ? undefined
     : readBoolean(raw['allowEmptyTags'], false);
-  const presetId = readOptionalString(raw['presetId']) ?? readOptionalString(raw['apiPresetId']);
+  const taskApiPreset = readOptionalString(raw['taskApiPreset']);
+  const presetId = readOptionalString(raw['presetId'])
+    ?? readOptionalString(raw['apiPresetId'])
+    ?? taskApiPreset;
   const rawMinLen = raw['minResponseLength'] ?? raw['minLength'];
   const minResponseLength = rawMinLen === undefined
     ? undefined
     : readNonNegativeInt(rawMinLen, 0);
-  const maxRetries = raw['maxRetries'] === undefined
-    ? DEFAULT_PLOT_MAX_RETRIES
-    : readNonNegativeInt(raw['maxRetries'], DEFAULT_PLOT_MAX_RETRIES);
-  const agentControl = isPlainObject(raw['agentControl']) ? { ...raw['agentControl'] } : undefined;
+  const rawLoopSettings = isPlainObject(raw['loopSettings']) ? raw['loopSettings'] : undefined;
+  const maxRetries = raw['maxRetries'] !== undefined
+    ? readNonNegativeInt(raw['maxRetries'], DEFAULT_PLOT_MAX_RETRIES)
+    : rawLoopSettings?.['maxRetries'] !== undefined
+      ? readNonNegativeInt(rawLoopSettings['maxRetries'], DEFAULT_PLOT_MAX_RETRIES)
+      : DEFAULT_PLOT_MAX_RETRIES;
+  const agentControl = isPlainObject(raw['agentControl'])
+    ? (cloneLosslessValue(raw['agentControl']) as Record<string, unknown>)
+    : undefined;
+  // Rich task-editing fields persisted by the UI — preserved verbatim.
+  const description = readVerbatimString(raw['description']);
+  const triggerWhen = readVerbatimString(raw['triggerWhen']);
+  const mergeStrategy = readVerbatimString(raw['mergeStrategy'])?.trim() || undefined;
+  const finalDirectiveTemplate = readVerbatimString(raw['finalDirectiveTemplate']);
+
+  // Lossless: unknown extra fields ride along (deep-cloned) instead of being dropped.
+  const extras = collectUnknownExtras(raw, PLOT_TASK_KNOWN_KEYS);
 
   return {
+    ...extras,
     id,
     name,
     enabled,
@@ -532,10 +646,15 @@ export function normalizePlotTask(
     ...(extractInjectTags !== undefined && extractInjectTags.length > 0 ? { extractInjectTags } : {}),
     ...(allowEmptyTags !== undefined ? { allowEmptyTags } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
+    ...(taskApiPreset !== undefined ? { taskApiPreset } : {}),
     ...(minResponseLength !== undefined ? { minResponseLength } : {}),
     maxRetries,
     ...(agentControl !== undefined ? { agentControl } : {}),
-  };
+    ...(description !== undefined ? { description } : {}),
+    ...(triggerWhen !== undefined ? { triggerWhen } : {}),
+    ...(mergeStrategy !== undefined ? { mergeStrategy } : {}),
+    ...(finalDirectiveTemplate !== undefined ? { finalDirectiveTemplate } : {}),
+  } as PlotTaskConfigLike;
 }
 
 /**
@@ -543,10 +662,18 @@ export function normalizePlotTask(
  * `finalSystemDirective` / `rateMain..rateCuckold` / `contextExtractRules` / `replaceRules`)
  * into a canonical `PlotPresetConfig`, or returns `null` if invalid.
  */
+const PLOT_PRESET_KNOWN_KEYS: ReadonlySet<string> = new Set([
+  'id', 'name', 'builtin', 'description', 'tasks', 'plotTasks', 'promptGroup',
+  'rateLimitMs', 'contextTurns', 'contextTurnCount',
+  'injectTemplate', 'finalSystemDirective',
+  'rateMain', 'ratePersonal', 'rateErotic', 'rateCuckold', 'recallCount',
+  'contextExtractRules', 'contextExcludeRules', 'replaceRules',
+]);
+
 export function normalizePlotPreset(
   raw: unknown,
   fallbackId?: string,
-): PlotPresetConfig | null {
+): PlotPresetConfigLike | null {
   if (!isPlainObject(raw)) return null;
 
   const rawId = readOptionalString(raw['id']) ?? readOptionalString(fallbackId);
@@ -610,9 +737,16 @@ export function normalizePlotPreset(
   const recallCount = raw['recallCount'] === undefined ? undefined : readPositiveInt(raw['recallCount'], DEFAULT_PLOT_RECALL_COUNT);
   const contextExtractRules = serializeRulesField(raw['contextExtractRules']);
   const contextExcludeRules = serializeRulesField(raw['contextExcludeRules']);
-  const replaceRules = Array.isArray(raw['replaceRules']) ? raw['replaceRules'].slice() : undefined;
+  const replaceRules = Array.isArray(raw['replaceRules'])
+    ? (cloneLosslessValue(raw['replaceRules']) as unknown[])
+    : undefined;
+
+  // Lossless: unknown preset-level fields (legacy contextExtractTags /
+  // contextExcludeTags, extractTags, future UI fields, ...) are preserved.
+  const extras = collectUnknownExtras(raw, PLOT_PRESET_KNOWN_KEYS);
 
   return {
+    ...extras,
     id,
     name,
     ...(builtin ? { builtin: true } : {}),
@@ -630,7 +764,7 @@ export function normalizePlotPreset(
     ...(contextExtractRules !== undefined ? { contextExtractRules } : {}),
     ...(contextExcludeRules !== undefined ? { contextExcludeRules } : {}),
     ...(replaceRules !== undefined ? { replaceRules } : {}),
-  };
+  } as unknown as PlotPresetConfigLike;
 }
 
 /**

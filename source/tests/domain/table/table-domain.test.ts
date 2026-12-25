@@ -347,12 +347,21 @@ describe('TableDomainService (real sql.js WASM)', () => {
     const charsCols = mapSqlColumnIdentifiers(['row_id', '姓名', '境界']).mappings;
     const summaryCols = mapSqlColumnIdentifiers(['row_id', '编码索引', '事件']).mappings;
 
-    // 1. Unauthorized SQL target is rejected with no state change
+    // 1. Unauthorized SQL: default discard policy (legacy `!== false`)
+    //    drops the statement and succeeds with zero changes; explicitly
+    //    disabling discard rejects the whole response.
     const unauthRes = await service.applyAiFillResponse(
       `<tableEdit>UPDATE _udb_sheet_meta SET name = 'evil';</tableEdit>`,
     );
-    expect(unauthRes.ok).toBe(false);
-    expect(unauthRes.error).toMatch(/unauthorized/i);
+    expect(unauthRes.ok).toBe(true);
+    expect(unauthRes.statementsExecuted).toBe(0);
+
+    const unauthStrictRes = await service.applyAiFillResponse(
+      `<tableEdit>UPDATE _udb_sheet_meta SET name = 'evil';</tableEdit>`,
+      { discardUnauthorizedTableEdits: false },
+    );
+    expect(unauthStrictRes.ok).toBe(false);
+    expect(unauthStrictRes.error).toMatch(/unauthorized/i);
 
     // 2. Failing multi-statement SQL rolls back atomically
     const rollbackRes = await service.applyAiFillResponse(
@@ -820,8 +829,9 @@ deleteRow(0, 1)
     expect(afterBatch.content[1]?.[1]).toBe('事件1-改');
     expect(afterBatch.content[2]?.[1]).toBe('事件2-改');
 
-    // Prune keeping only last 2 AI floors (boundary at idx 2)
-    const pruned = await service.pruneFramesBeyondRetainLayers(2);
+    // Prune keeping only last 2 AI floors (boundary at idx 2). The legacy
+    // 20-layer buffer gate is bypassed explicitly here (small fixture chat).
+    const pruned = await service.pruneFramesBeyondRetainLayers(2, { force: true });
     expect(pruned.prunedCount).toBe(2);
     expect(pruned.promotedBoundaryIndex).toBe(2);
     expect(chat[0]?.['udb_v3']).toBeUndefined();

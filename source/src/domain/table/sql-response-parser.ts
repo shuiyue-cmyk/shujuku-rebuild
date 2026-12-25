@@ -8,6 +8,7 @@
 import { decodeSqlIdentifier } from '../../core/sheet-identity';
 import { normalizeSqlStructure, splitSqlStatements } from '../../core/sql-normalizer';
 import type { TableCellValue } from '../../core/table-model';
+import type { AiToolCall, AiToolDefinition } from '../contracts';
 
 export type ParsedDslCommand =
   | {
@@ -280,6 +281,79 @@ function coerceCellValue(raw: unknown): TableCellValue {
 }
 
 /**
+ * Quotes unquoted identifier keys following `{`/` ,` and removes trailing
+ * commas, scanning character-by-character so double-quoted string contents
+ * (including escapes) are passed through verbatim.
+ */
+function quoteUnquotedKeysOutsideStrings(text: string): string {
+  let result = '';
+  let i = 0;
+  let inString = false;
+
+  while (i < text.length) {
+    const ch = text[i]!;
+
+    if (inString) {
+      result += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        result += text[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      result += ch;
+      i += 1;
+      continue;
+    }
+
+    // Trailing comma: `,` followed only by whitespace then `}` or `]`.
+    if (ch === ',') {
+      let lookahead = i + 1;
+      while (lookahead < text.length && /\s/.test(text[lookahead]!)) lookahead += 1;
+      const nextCh = lookahead < text.length ? text[lookahead]! : '';
+      if (nextCh === '}' || nextCh === ']') {
+        i += 1;
+        continue;
+      }
+      result += ch;
+      i += 1;
+      continue;
+    }
+
+    // Unquoted key: identifier whose previous significant char is `{` or `,`
+    // and which is followed by optional whitespace + `:`.
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      let prevIdx = result.length - 1;
+      while (prevIdx >= 0 && /\s/.test(result[prevIdx]!)) prevIdx -= 1;
+      const prevCh = prevIdx >= 0 ? result[prevIdx]! : '';
+      let endIdx = i;
+      while (endIdx < text.length && /[A-Za-z0-9_]/.test(text[endIdx]!)) endIdx += 1;
+      let colonIdx = endIdx;
+      while (colonIdx < text.length && /\s/.test(text[colonIdx]!)) colonIdx += 1;
+      const isKeyContext = prevCh === '{' || prevCh === ',';
+      if (isKeyContext && colonIdx < text.length && text[colonIdx] === ':') {
+        result += `"${text.slice(i, endIdx)}"`;
+      } else {
+        result += text.slice(i, endIdx);
+      }
+      i = endIdx;
+      continue;
+    }
+
+    result += ch;
+    i += 1;
+  }
+
+  return result;
+}
+
+/**
  * Safely parses a JSON or relaxed JS-object literal (single-quoted strings,
  * unquoted identifier keys, trailing commas) without `eval` or `Function`.
  */
@@ -365,10 +439,10 @@ function parseRowDataObject(rawObject: string): Record<string, TableCellValue> |
     i += 1;
   }
 
-  // Quote unquoted keys after `{` or `,`, and strip trailing commas before `}`.
-  normalized = normalized
-    .replace(/([{,]\s*)([A-Za-z0-9_]+)(\s*:)/g, '$1"$2"$3')
-    .replace(/,\s*([}\]])/g, '$1');
+  // Quote unquoted keys after `{` or `,` and strip trailing commas — only
+  // OUTSIDE double-quoted strings, so legitimate cell values such as
+  // `"a, b: c"` are never rewritten into invalid JSON.
+  normalized = quoteUnquotedKeysOutsideStrings(normalized);
 
   return attemptJson(normalized);
 }
@@ -456,15 +530,26 @@ function collectSqlStatements(text: string): string[] {
 export interface ExtractTableEditOptions {
   /** When true (default), if multiple `<tableEdit>` blocks appear, only the last complete block is parsed. */
   readonly lastPairOnly?: boolean;
+  /**
+   * Legacy compat only (default false): also execute standalone ```` ```sql ````
+   * fences outside `<tableEdit>`. The production fill path must keep this off —
+   * example SQL in prose must never be executed.
+   */
+  readonly allowStandaloneSqlFences?: boolean;
+  /** Legacy compat only (default false): also execute `<!-- SQL -->` marker sections outside `<tableEdit>`. */
+  readonly allowStandaloneSqlMarkers?: boolean;
 }
 
 /**
  * Extracts SQL statements and legacy DSL commands from an AI response.
- * Supports:
- * - `<tableEdit>...</tableEdit>` blocks (with optional HTML comment wrappers)
- * - fenced ```` ```sql ... ``` ```` code blocks
- * - `<!-- SQL -->` markers followed by SQL statements
- * - legacy `insertRow(sheetIdx, {...})`, `updateRow(sheetIdx, rowIdx, {...})`, `deleteRow(sheetIdx, rowIdx)`
+ * Production path accepts ONLY complete `<tableEdit>...</tableEdit>` blocks
+ * (honoring `lastPairOnly`) plus explicit native `table_sql` tool calls
+ * (see {@link extractTableEditBlocksFromNativeToolCalls}). Standalone
+ * ```` ```sql ```` fences / `<!-- SQL -->` markers are ignored unless the
+ * caller explicitly opts into the legacy compat flags.
+ * Inside `<tableEdit>`, legacy `insertRow(sheetIdx, {...})`,
+ * `updateRow(sheetIdx, rowIdx, {...})`, `deleteRow(sheetIdx, rowIdx)`
+ * commands are also recognized.
  */
 export function extractTableEditBlocks(
   rawResponse: string,
@@ -536,30 +621,73 @@ export function extractTableEditBlocks(
     return out;
   };
 
-  const afterTableEdit = maskConsumed(source, consumedRanges);
+  // An unclosed `<tableEdit>` opening must never let following prose/fences
+  // be treated as executable: mask from the first unclosed opening to EOF
+  // for any legacy standalone scanning below.
+  const unclosedRanges: Array<[number, number]> = [];
+  {
+    const openRegex = /<tableEdit\b[^>]*>/gi;
+    let openMatch: RegExpExecArray | null;
+    while ((openMatch = openRegex.exec(source)) !== null) {
+      const start = openMatch.index;
+      const insideComplete = consumedRanges.some(([s, e]) => start >= s && start < e);
+      if (!insideComplete) {
+        unclosedRanges.push([start, source.length]);
+        break;
+      }
+    }
+  }
 
-  // 2. Standalone fenced ```sql ... ``` blocks
-  const sqlFenceRegex = /```sql\b[^\n]*\n([\s\S]*?)```/gi;
+  const afterTableEdit = maskConsumed(source, [...consumedRanges, ...unclosedRanges]);
+
+  // 2. Standalone fenced ```sql ... ``` blocks (legacy compat opt-in only).
+  // Bare fences in prose are examples/illustrations — executing them would
+  // silently mutate tables, so they are skipped by default. When enabled,
+  // `lastPairOnly` keeps only the final fence.
   const fenceRanges: Array<[number, number]> = [];
-  let fenceMatch: RegExpExecArray | null;
-  while ((fenceMatch = sqlFenceRegex.exec(afterTableEdit)) !== null) {
-    const inner = fenceMatch[1] ?? '';
-    rawBlocks.push(fenceMatch[0]);
-    fenceRanges.push([fenceMatch.index, fenceMatch.index + fenceMatch[0].length]);
-    processBlockContent(inner);
+  if (options.allowStandaloneSqlFences === true) {
+    const sqlFenceRegex = /```sql\b[^\n]*\n([\s\S]*?)```/gi;
+    const fenceMatches: Array<{ full: string; inner: string; start: number; end: number }> = [];
+    let fenceMatch: RegExpExecArray | null;
+    while ((fenceMatch = sqlFenceRegex.exec(afterTableEdit)) !== null) {
+      fenceMatches.push({
+        full: fenceMatch[0],
+        inner: fenceMatch[1] ?? '',
+        start: fenceMatch.index,
+        end: fenceMatch.index + fenceMatch[0].length,
+      });
+      fenceRanges.push([fenceMatch.index, fenceMatch.index + fenceMatch[0].length]);
+    }
+    const selectedFences = lastPairOnly && fenceMatches.length > 0
+      ? [fenceMatches[fenceMatches.length - 1]!]
+      : fenceMatches;
+    for (const selected of selectedFences) {
+      rawBlocks.push(selected.full);
+      processBlockContent(selected.inner);
+    }
   }
 
   const afterFences = maskConsumed(afterTableEdit, fenceRanges);
 
-  // 3. Standalone `<!-- SQL -->` comment marker sections
-  const sqlMarkerRegex = /<!--\s*SQL\s*-->([\s\S]*?)(?=<!--|$)/gi;
-  let markerMatch: RegExpExecArray | null;
-  while ((markerMatch = sqlMarkerRegex.exec(afterFences)) !== null) {
-    const inner = markerMatch[1] ?? '';
-    if (!inner.trim()) continue;
-    const stmts = collectSqlStatements(inner);
-    if (stmts.length > 0) {
-      rawBlocks.push(markerMatch[0]);
+  // 3. Standalone `<!-- SQL -->` comment marker sections (legacy opt-in only).
+  if (options.allowStandaloneSqlMarkers === true) {
+    const sqlMarkerRegex = /<!--\s*SQL\s*-->([\s\S]*?)(?=<!--|$)/gi;
+    const markerMatches: Array<{ full: string; inner: string }> = [];
+    let markerMatch: RegExpExecArray | null;
+    while ((markerMatch = sqlMarkerRegex.exec(afterFences)) !== null) {
+      const inner = markerMatch[1] ?? '';
+      if (!inner.trim()) continue;
+      const stmts = collectSqlStatements(inner);
+      if (stmts.length > 0) {
+        markerMatches.push({ full: markerMatch[0], inner });
+      }
+    }
+    const selectedMarkers = lastPairOnly && markerMatches.length > 0
+      ? [markerMatches[markerMatches.length - 1]!]
+      : markerMatches;
+    for (const selected of selectedMarkers) {
+      rawBlocks.push(selected.full);
+      const stmts = collectSqlStatements(selected.inner);
       for (const stmt of stmts) {
         sqlStatements.push(stmt);
       }
@@ -568,6 +696,131 @@ export function extractTableEditBlocks(
 
   return { sqlStatements, dslCommands, rawBlocks };
 }
+
+// ─── Native table-fill tools (`table_sql` / `table_fill_done`) ─────────────
+
+export const TABLE_SQL_TOOL_NAME = 'table_sql';
+export const TABLE_FILL_DONE_TOOL_NAME = 'table_fill_done';
+
+/** Canonical native tool definitions sent as `AiCompletionRequest.tools`. */
+export const TABLE_FILL_NATIVE_TOOLS: readonly AiToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: TABLE_SQL_TOOL_NAME,
+      description: '分批提交本轮表格修改。收到回执后核对原任务并补交遗漏，确认没有待提交的修改时调用 table_fill_done。',
+      parameters: {
+        type: 'object',
+        properties: {
+          sql: { type: 'string', description: '本批新增的 INSERT / UPDATE / DELETE 语句，每条以分号结尾。' },
+        },
+        required: ['sql'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: TABLE_FILL_DONE_TOOL_NAME,
+      description: '确认本轮无需再填表。核对各表后单独调用，结束本轮并保存已接收的修改。整批无需修改时直接调用，不提交占位数据。',
+      parameters: {
+        type: 'object',
+        properties: {
+          confirmed: { type: 'boolean', description: '核对后确认没有待提交的修改时填 true。' },
+        },
+        required: ['confirmed'],
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+/** Builds the tool definitions list (fresh array per call, safe to pass to the gateway). */
+export function buildTableFillNativeTools(): AiToolDefinition[] {
+  return TABLE_FILL_NATIVE_TOOLS.slice();
+}
+
+export type TableFillToolArguments =
+  | { readonly sql: string }
+  | { readonly error: string };
+
+/** Parses a `table_sql` call's JSON arguments into its `sql` string. */
+export function parseTableFillToolArguments(args: unknown): TableFillToolArguments {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(typeof args === 'string' ? args : '{}');
+  } catch {
+    return { error: `${TABLE_SQL_TOOL_NAME} 工具参数不是合法 JSON，请重新调用并确保参数完整。` };
+  }
+  const value = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)['sql']
+    : undefined;
+  return typeof value === 'string'
+    ? { sql: value.trim() }
+    : { error: `${TABLE_SQL_TOOL_NAME} 工具参数缺少字符串字段 sql。` };
+}
+
+/** True only for a sole, strictly-shaped `{"confirmed":true}` done call. */
+export function isTableFillDoneArguments(args: unknown): boolean {
+  try {
+    const parsed: unknown = JSON.parse(typeof args === 'string' ? args : '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    const keys = Object.keys(record);
+    return keys.length === 1 && record['confirmed'] === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Synthesizes the canonical text form of native tool submissions: residual
+ * prose (with any `<tableEdit>` blocks stripped) plus one `<tableEdit>`
+ * block built from the accepted SQL, so the existing text extraction and
+ * execution pipeline consumes tool submissions unchanged.
+ */
+export function formatTableFillToolResponse(content: string, sql: string): string {
+  const residual = content.replace(/<tableEdit>[\s\S]*?<\/tableEdit>/gi, '').trim();
+  const block = `<tableEdit>\n${sql}\n</tableEdit>`;
+  return residual ? `${residual}\n${block}` : block;
+}
+
+export interface NativeToolCallLike {
+  readonly id?: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
+/**
+ * Extracts executable statements from explicit native `table_sql` tool calls
+ * (the only non-`<tableEdit>` text path allowed to execute). Returns an empty
+ * result when no usable `table_sql` call is present; callers should then fall
+ * back to `<tableEdit>` text extraction on the prose content.
+ */
+export function extractTableEditBlocksFromNativeToolCalls(
+  calls: readonly NativeToolCallLike[] | undefined | null,
+  content = '',
+): ExtractedTableEditBlocks {
+  const sqlParts: string[] = [];
+  let hasDone = false;
+  for (const call of calls ?? []) {
+    if (call.name === TABLE_SQL_TOOL_NAME) {
+      const parsed = parseTableFillToolArguments(call.arguments);
+      if ('sql' in parsed && parsed.sql) sqlParts.push(parsed.sql);
+    } else if (call.name === TABLE_FILL_DONE_TOOL_NAME && isTableFillDoneArguments(call.arguments)) {
+      hasDone = true;
+    }
+  }
+  if (sqlParts.length === 0 && !hasDone) {
+    return { sqlStatements: [], dslCommands: [], rawBlocks: [] };
+  }
+  const synthesized = formatTableFillToolResponse(content, sqlParts.join('\n'));
+  return extractTableEditBlocks(synthesized, { lastPairOnly: true });
+}
+
+/** Re-exports the gateway tool-call shape for callers that only have `AiToolCall`s. */
+export type TableFillNativeToolCall = AiToolCall;
 
 const IDENT_PATTERN = `(?:"(?:[^"]|"")*"|\`(?:[^\`]|\`\`)*\`|\\[(?:[^\\]]|\\]\\])*\\]|[A-Za-z_][A-Za-z0-9_$]*)`;
 

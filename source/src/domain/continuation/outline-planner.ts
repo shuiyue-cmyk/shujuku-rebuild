@@ -233,7 +233,7 @@ function parseOutlineFromMarkdown(rawText: string, stageIndex: number): StageOut
 
   const titleFieldRe = /^(?:\*\*)?(?:title|stage\s*title|标题|阶段标题)(?:\*\*)?\s*[:：]\s*(.+)$/i;
   const goalFieldRe = /^(?:\*\*)?(?:goal|objective|目标|阶段目标)(?:\*\*)?\s*[:：]\s*(.+)$/i;
-  const turnsFieldRe = /^(?:\*\*)?(?:target\s*turns?|turns?|targetTurns|目标轮数|预计轮数|轮数)(?:\*\*)?\s*[:：]\s*(-?\d+)/i;
+  const turnsFieldRe = /^(?:\*\*)?(?:target\s*turns?|turns?|targetTurns|目标轮数|预计轮数|轮数)(?:\*\*)?\s*[:：]\s*(-)?\s*(\d+)/i;
   const beatsHeaderRe = /^(?:#{1,6}\s*|\*\*)?(?:beats|plot\s*beats|steps|节拍|剧情节拍|步骤)(?:\*\*)?\s*[:：]?\s*$/i;
   const headingTitleRe = /^#{1,3}\s+(?:(?:stage|阶段)\s*\d*\s*[:：\-—]?\s*)?(.+)$/i;
   const bulletRe = /^(?:[-*•]|\d+[.)、])\s+(.+)$/;
@@ -264,9 +264,10 @@ function parseOutlineFromMarkdown(rawText: string, stageIndex: number): StageOut
     }
 
     const turnsMatch = turnsFieldRe.exec(line);
-    if (turnsMatch && turnsMatch[1]) {
-      const parsed = Number.parseInt(turnsMatch[1], 10);
-      if (Number.isFinite(parsed)) {
+    if (turnsMatch && turnsMatch[2]) {
+      const parsed = Number.parseInt(turnsMatch[2], 10);
+      // Only positive turn counts are honored; 0/negative falls back to beat count.
+      if (turnsMatch[1] === undefined && Number.isFinite(parsed) && parsed >= 1) {
         explicitTargetTurns = parsed;
       }
       inBeatsSection = false;
@@ -354,30 +355,34 @@ export function parseOutlineFromAiResponse(rawText: string, stageIndex: number):
     return null;
   }
 
-  // 1. XML tag protocol (primary per d681465c)
-  const xmlOutline = parseOutlineFromXmlTags(rawText, stageIndex);
-  if (xmlOutline !== null) {
-    return xmlOutline;
-  }
+  // Candidates in priority order: XML (primary per d681465c), JSON, Markdown.
+  // A structurally incomplete higher-priority candidate must not block a
+  // valid lower-priority one; when nothing validates, the first candidate is
+  // returned so callers surface specific validation errors (legacy contract).
+  const candidates: StageOutline[] = [];
 
-  // 2. JSON fallback
+  const xmlOutline = parseOutlineFromXmlTags(rawText, stageIndex);
+  if (xmlOutline !== null) candidates.push(xmlOutline);
+
   const jsonCandidates = extractJsonCandidates(rawText);
   for (const candidate of jsonCandidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
       if (isRecord(parsed)) {
         const outline = parseOutlineFromJsonObject(parsed, stageIndex);
-        if (outline !== null) {
-          return outline;
-        }
+        if (outline !== null) candidates.push(outline);
       }
     } catch {
       // Fall through to markdown parser.
     }
   }
 
-  // 3. Markdown list fallback
-  return parseOutlineFromMarkdown(rawText, stageIndex);
+  const markdownOutline = parseOutlineFromMarkdown(rawText, stageIndex);
+  if (markdownOutline !== null) candidates.push(markdownOutline);
+
+  if (candidates.length === 0) return null;
+  const firstValid = candidates.find((candidate) => validateStageOutline(candidate).valid);
+  return firstValid ?? candidates[0]!;
 }
 
 /**

@@ -8,12 +8,15 @@ import {
   DEFAULT_SILICONFLOW_DECISION_MODEL,
   MAX_DECISION_GATE_TIMEOUT_MS,
   MIN_DECISION_GATE_TIMEOUT_MS,
+  buildDecisionGateRequestBody,
   createDefaultDecisionGateSettings,
   evaluateDecisionGate,
+  hasDecisionGateApiKey,
   isAbortError,
   isDeadlineTimeoutError,
   normalizeDecisionGateSettings,
   parseDecisionGateResponse,
+  resolveDecisionGateApiKey,
   runWithDeadline,
 } from '@domain/optimization/decision-gate';
 import { DecisionApiClient, OPENROUTER_DECISION_URL } from '@domain/recall/decision-api-client';
@@ -68,7 +71,8 @@ describe('decision-gate settings', () => {
       enabled: true,
       provider: 'siliconflow',
       endpoint: '  https://api.example.com/v1/systemone  ',
-      apiKey: 'secret-key',
+      apiKey: 'openrouter-secret-key',
+      siliconflowApiKey: 'secret-key',
       model: '  fast-judge  ',
       timeoutMs: 50,
       threshold: 75,
@@ -78,6 +82,7 @@ describe('decision-gate settings', () => {
     expect(normalized.enabled).toBe(true);
     expect(normalized.provider).toBe('siliconflow');
     expect(normalized.endpoint).toBe('https://api.example.com/v1/systemone');
+    // SiliconFlow resolves ONLY its own key — never the OpenRouter `apiKey`.
     expect(normalized.apiKey).toBe('secret-key');
     expect(normalized.timeoutMs).toBe(MIN_DECISION_GATE_TIMEOUT_MS);
     expect(normalized.threshold).toBe(75);
@@ -259,9 +264,15 @@ describe('evaluateDecisionGate', () => {
     expect(captured[0]?.url).not.toContain('/chat/completions');
     expect(captured[0]?.init.credentials).toBe('omit');
     expect(captured[0]?.init.redirect).toBe('error');
-    expect(captured[0]?.body['input']).toBe('Clear narrative text.');
+    // Real Decision/SystemOne protocol (d681465c): state + instructions/criteria.
+    expect(captured[0]?.body['state']).toBe('Clear narrative text.');
+    expect(captured[0]?.body['input']).toBeUndefined();
     expect(captured[0]?.body['questions']).toEqual({
-      quality: { type: 'choice', choices: ['好', '不好'] },
+      quality: {
+        type: 'choice',
+        instructions: '这篇文章写得好不好？',
+        criteria: { 好: '这篇文章写得好', 不好: '这篇文章写得不好' },
+      },
     });
 
     // Higher threshold (70%) -> should skip optimization (62% < 70%)
@@ -360,5 +371,92 @@ describe('evaluateDecisionGate', () => {
     });
     controller.abort();
     await expect(abortPromise).rejects.toSatisfy((error: unknown) => isAbortError(error));
+  });
+});
+
+describe('decision-gate security & protocol (W2-E)', () => {
+  it('builds the d681465c decision body ({ state, instructions, criteria })', () => {
+    expect(buildDecisionGateRequestBody('SemIf', '正文内容')).toEqual({
+      model: 'SemIf',
+      state: '正文内容',
+      questions: {
+        quality: {
+          type: 'choice',
+          instructions: '这篇文章写得好不好？',
+          criteria: { 好: '这篇文章写得好', 不好: '这篇文章写得不好' },
+        },
+      },
+    });
+  });
+
+  it('NEVER sends the OpenRouter key to SiliconFlow when the SF key is empty', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      throw new Error('fetch must not be called without a SiliconFlow key');
+    });
+    const normalized = normalizeDecisionGateSettings({
+      enabled: true,
+      provider: 'siliconflow',
+      apiKey: 'sk-or-very-secret',
+      siliconflowApiKey: '',
+      siliconflowModel: 'SemIf',
+    });
+    expect(normalized.apiKey).toBe('');
+    expect(resolveDecisionGateApiKey(normalized)).toBe('');
+    expect(hasDecisionGateApiKey(normalized)).toBe(false);
+
+    const outcome = await evaluateDecisionGate({
+      content: 'Some assistant reply that is long enough.',
+      settings: normalized,
+      decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
+    });
+    expect(outcome.reason).toBe('missing_api_key');
+    expect(outcome.shouldOptimize).toBe(true);
+    expect(outcome.skipped).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Even a hand-built settings object with the OR key in `apiKey` and no
+    // `siliconflowApiKey` must not leak it to api.siliconflow.cn.
+    const manual = await evaluateDecisionGate({
+      content: 'Some assistant reply that is long enough.',
+      settings: {
+        ...createDefaultDecisionGateSettings(),
+        enabled: true,
+        provider: 'siliconflow',
+        endpoint: 'https://api.siliconflow.cn/v1/systemone',
+        apiKey: 'sk-or-very-secret',
+        model: 'SemIf',
+      },
+      decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
+    });
+    expect(manual.reason).toBe('missing_api_key');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('uses the SiliconFlow key (and only it) when one is configured', async () => {
+    const seenAuth: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      seenAuth.push(String((init?.headers as Record<string, string> | undefined)?.['Authorization'] ?? ''));
+      return new Response(
+        JSON.stringify({
+          model: 'SemIf',
+          answers: { quality: { choice: '好', probabilities: { 好: 0.9, 不好: 0.1 } } },
+        }),
+        { status: 200 },
+      );
+    });
+    const settings = normalizeDecisionGateSettings({
+      enabled: true,
+      provider: 'siliconflow',
+      apiKey: 'sk-or-very-secret',
+      siliconflowApiKey: 'sk-sf-own-key',
+      threshold: 50,
+    });
+    const outcome = await evaluateDecisionGate({
+      content: 'Clear narrative text.',
+      settings,
+      decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
+    });
+    expect(outcome.shouldOptimize).toBe(true);
+    expect(seenAuth).toEqual(['Bearer sk-sf-own-key']);
   });
 });

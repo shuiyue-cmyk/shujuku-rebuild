@@ -36,8 +36,89 @@ export const MAX_RERANK_BATCH_SIZE = 500;
 
 export const DEFAULT_RECENT_FIXED_INJECT_COUNT = 50;
 export const DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS = 100;
-export const DEFAULT_RECALL_CANDIDATE_LIMIT = 200;
+export const DEFAULT_RECALL_CANDIDATE_LIMIT = 1000;
 export const DEFAULT_VECTOR_NAMESPACE = 'default';
+
+export const DEFAULT_BM25_CANDIDATE_LIMIT = 1000;
+export const DEFAULT_RRF_K = 60;
+export const DEFAULT_SUMMARY_CHUNK_SENTENCE_COUNT = 2;
+export const DEFAULT_SUMMARY_INDEX_ARCHIVE_MAX_CONCURRENCY = 30;
+export const DEFAULT_SUMMARY_INDEX_ARCHIVE_MAX_INPUT_CHARS = 24000;
+export const DEFAULT_SUMMARY_INDEX_ARCHIVE_EMBEDDING_CONCURRENCY = 3;
+export const DEFAULT_KEYWORD_CONTEXT_PAIR_COUNT = 1;
+export const DEFAULT_KEYWORD_GENERATION_MAX_ATTEMPTS = 3;
+
+/** Baseline (`d681465c` defaults) rerank instruction sent when the user has not customized one. */
+export const DEFAULT_RERANK_INSTRUCTION = '请根据当前用户输入及关键词，判断每个候选纪要条目的相关性，并将最相关的条目按相关性从高到低降序排列。优先选择能够直接回答、延续或补全当前用户输入意图的条目。';
+
+/** One keyword-generation prompt segment (baseline `VectorMemoryKeywordPromptSegment_ACU`). */
+export interface VectorKeywordPromptSegment {
+  readonly role: 'system' | 'user' | 'assistant';
+  readonly content: string;
+  readonly deletable: boolean;
+}
+
+/**
+ * Extended vector memory configuration. `VectorMemoryConfig` (m5-contracts)
+ * remains the backward-compatible base; every field below is optional there
+ * and always present after `normalizeVectorMemoryConfig`. Wave 3/4 callers
+ * should read keyword / BM25 / archive fields from this extended shape.
+ */
+export interface ExtendedVectorMemoryConfig extends VectorMemoryConfig {
+  readonly keywordGenerationEnabled: boolean;
+  readonly keywordApiPreset: string;
+  readonly keywordContextPairCount: number;
+  readonly keywordGenerationMaxAttempts: number;
+  readonly keywordPromptGroup: readonly VectorKeywordPromptSegment[];
+  readonly bm25CandidateLimit: number;
+  readonly rrfK: number;
+  readonly summaryChunkSentenceCount: number;
+  readonly summaryIndexChunkChronicleBySentence: boolean;
+  readonly summaryIndexArchiveMaxConcurrency: number;
+  readonly summaryIndexArchiveMaxInputChars: number;
+  readonly summaryIndexArchiveEmbeddingConcurrency: number;
+  readonly summaryIndexRollingDeltaEnabled: boolean;
+  readonly summaryIndexRollingDeltaFoldThreshold: number;
+  readonly summaryIndexV2WriteEnabled: boolean;
+  readonly summaryIndexV2WriteScopeAllowlist: readonly string[];
+  readonly summaryIndexContentPackWriteEnabled: boolean;
+  readonly summaryIndexContentPackWriteScopeAllowlist: readonly string[];
+}
+
+/** Fresh baseline keyword prompt group (system instruction + user template with `$RECENT_CONTEXT` / `$USER_INPUT`). */
+export function createDefaultKeywordPromptGroup(): VectorKeywordPromptSegment[] {
+  return [
+    {
+      role: 'system',
+      content: '你负责为交火模式纪要索引召回生成检索关键词。\n'
+        + '你会看到最近对话上下文和当前用户输入。\n'
+        + '目标：输出最相关的 12 个简洁关键词或短语，用于纪要索引召回与重排序。\n'
+        + '优先级：人物、地点、时间、事件、目标、冲突、道具、组织、关系变化、未解决问题。\n'
+        + '\n'
+        + '【输出格式 — 必须严格遵守】\n'
+        + '你的回复必须且只能包含以下两部分，不得使用其他任何格式：\n'
+        + '\n'
+        + '<thinking>\n'
+        + '逐步分析最近上下文、当前用户输入、涉及人物、地点、时间、事件、目标、冲突、道具、组织、关系变化和未解决问题。\n'
+        + '</thinking>\n'
+        + '<keywords>关键词1，关键词2，关键词3</keywords>\n'
+        + '\n'
+        + '【硬性规则】\n'
+        + '- 关键词必须且只能放在 <keywords></keywords> 标签之间。\n'
+        + '- 禁止使用"关键词："前缀输出，禁止使用编号或列表格式。\n'
+        + '- <keywords> 标签内只放关键词或短语，不要放解释句、编号、前后缀说明。\n'
+        + '- 多个关键词必须使用中文逗号分隔。\n'
+        + '- 尽量输出 12 个，最多 24 个。\n'
+        + '- <keywords> 标签外的任何内容都不会被用于检索匹配。',
+      deletable: false,
+    },
+    {
+      role: 'user',
+      content: '最近上下文：\n$RECENT_CONTEXT\n\n当前用户输入：\n$USER_INPUT\n\n请根据以上内容生成交火模式纪要索引召回关键词。先在 <thinking> 中分析，然后在 <keywords></keywords> 标签中输出关键词。',
+      deletable: true,
+    },
+  ];
+}
 
 // ─── Internal Helpers ───────────────────────────────────────────────────────
 
@@ -224,10 +305,40 @@ export function computeFingerprintHex(input: string): string {
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
+function normalizeKeywordPromptGroup(value: unknown): VectorKeywordPromptSegment[] {
+  if (!Array.isArray(value)) return createDefaultKeywordPromptGroup();
+  const segments: VectorKeywordPromptSegment[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const rawRole = typeof item['role'] === 'string' ? item['role'].trim().toLowerCase() : '';
+    const role = rawRole === 'user' || rawRole === 'assistant' ? rawRole : 'system';
+    const content = typeof item['content'] === 'string' ? item['content'].trim() : '';
+    if (!content) continue;
+    segments.push({ role, content, deletable: item['deletable'] !== false });
+  }
+  return segments.length > 0 ? segments : createDefaultKeywordPromptGroup();
+}
+
+function normalizeStringAllowlist(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 /**
- * Returns a fresh default `VectorMemoryConfig` with safe bounded values.
+ * Returns a fresh default `ExtendedVectorMemoryConfig` with safe bounded values.
+ * This is the single source of truth for UI defaults (Wave 3 must read these
+ * constants instead of hard-coding divergent form values).
  */
-export function createDefaultVectorMemoryConfig(): VectorMemoryConfig {
+export function createDefaultVectorMemoryConfig(): ExtendedVectorMemoryConfig {
   return {
     enabled: false,
     autoRetrieve: true,
@@ -244,21 +355,59 @@ export function createDefaultVectorMemoryConfig(): VectorMemoryConfig {
     lexicalWeight: DEFAULT_VECTOR_LEXICAL_WEIGHT,
     vectorWeight: DEFAULT_VECTOR_EMBEDDING_WEIGHT,
     batchSize: DEFAULT_VECTOR_BATCH_SIZE,
-    rerankInstruction: '',
+    rerankInstruction: DEFAULT_RERANK_INSTRUCTION,
     hybridRetrievalEnabled: true,
     recentFixedInjectCount: DEFAULT_RECENT_FIXED_INJECT_COUNT,
     summaryIndexKeywordMinRows: DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS,
     recallCandidateLimit: DEFAULT_RECALL_CANDIDATE_LIMIT,
     vectorNamespace: DEFAULT_VECTOR_NAMESPACE,
+    keywordGenerationEnabled: false,
+    keywordApiPreset: '',
+    keywordContextPairCount: DEFAULT_KEYWORD_CONTEXT_PAIR_COUNT,
+    keywordGenerationMaxAttempts: DEFAULT_KEYWORD_GENERATION_MAX_ATTEMPTS,
+    keywordPromptGroup: createDefaultKeywordPromptGroup(),
+    bm25CandidateLimit: DEFAULT_BM25_CANDIDATE_LIMIT,
+    rrfK: DEFAULT_RRF_K,
+    summaryChunkSentenceCount: DEFAULT_SUMMARY_CHUNK_SENTENCE_COUNT,
+    summaryIndexChunkChronicleBySentence: false,
+    summaryIndexArchiveMaxConcurrency: DEFAULT_SUMMARY_INDEX_ARCHIVE_MAX_CONCURRENCY,
+    summaryIndexArchiveMaxInputChars: DEFAULT_SUMMARY_INDEX_ARCHIVE_MAX_INPUT_CHARS,
+    summaryIndexArchiveEmbeddingConcurrency: DEFAULT_SUMMARY_INDEX_ARCHIVE_EMBEDDING_CONCURRENCY,
+    summaryIndexRollingDeltaEnabled: false,
+    summaryIndexRollingDeltaFoldThreshold: 15,
+    summaryIndexV2WriteEnabled: true,
+    summaryIndexV2WriteScopeAllowlist: [],
+    summaryIndexContentPackWriteEnabled: false,
+    summaryIndexContentPackWriteScopeAllowlist: [],
   };
 }
 
 /**
- * Normalizes untrusted vector memory configuration, clamping numeric fields
- * (`topK`, `minScore`, `batchSize`, `rerankBatchSize`, `lexicalWeight`, `vectorWeight`).
+ * Normalizes untrusted vector memory configuration, clamping every numeric
+ * field to a sane range. `recallCandidateLimit` is auto-corrected to at
+ * least `topK` (baseline `getEffectiveSummaryVectorIndexConfig_ACU`), and
+ * `summaryIndexKeywordMinRows` is clamped to `>= 1` (baseline validation).
+ * `recentFixedInjectCount: 0` stays valid and means "no fixed rows".
  */
-export function normalizeVectorMemoryConfig(raw: unknown): VectorMemoryConfig {
+export function normalizeVectorMemoryConfig(raw: unknown): ExtendedVectorMemoryConfig {
   const source: Record<string, unknown> = isRecord(raw) ? raw : {};
+
+  const topK = readBoundedInt(
+    source['topK'],
+    DEFAULT_VECTOR_TOP_K,
+    MIN_VECTOR_TOP_K,
+    MAX_VECTOR_TOP_K,
+  );
+  const recallCandidateLimit = Math.max(
+    topK,
+    readBoundedInt(
+      source['recallCandidateLimit'],
+      DEFAULT_RECALL_CANDIDATE_LIMIT,
+      1,
+      5000,
+    ),
+  );
+  const rerankInstructionRaw = source['rerankInstruction'];
 
   return {
     enabled: readBoolean(source['enabled'], false),
@@ -276,12 +425,7 @@ export function normalizeVectorMemoryConfig(raw: unknown): VectorMemoryConfig {
       MIN_RERANK_BATCH_SIZE,
       MAX_RERANK_BATCH_SIZE,
     ),
-    topK: readBoundedInt(
-      source['topK'],
-      DEFAULT_VECTOR_TOP_K,
-      MIN_VECTOR_TOP_K,
-      MAX_VECTOR_TOP_K,
-    ),
+    topK,
     minScore: readBoundedFloat(
       source['minScore'],
       DEFAULT_VECTOR_MIN_SCORE,
@@ -306,7 +450,9 @@ export function normalizeVectorMemoryConfig(raw: unknown): VectorMemoryConfig {
       MIN_VECTOR_BATCH_SIZE,
       MAX_VECTOR_BATCH_SIZE,
     ),
-    rerankInstruction: readTrimmedString(source['rerankInstruction']),
+    rerankInstruction: typeof rerankInstructionRaw === 'string'
+      ? rerankInstructionRaw.trim()
+      : DEFAULT_RERANK_INSTRUCTION,
     hybridRetrievalEnabled: source['hybridRetrievalEnabled'] !== false,
     recentFixedInjectCount: readBoundedInt(
       source['recentFixedInjectCount'],
@@ -317,28 +463,152 @@ export function normalizeVectorMemoryConfig(raw: unknown): VectorMemoryConfig {
     summaryIndexKeywordMinRows: readBoundedInt(
       source['summaryIndexKeywordMinRows'],
       DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS,
-      0,
+      1,
       10000,
     ),
-    recallCandidateLimit: readBoundedInt(
-      source['recallCandidateLimit'],
-      DEFAULT_RECALL_CANDIDATE_LIMIT,
+    recallCandidateLimit,
+    vectorNamespace: readTrimmedString(source['vectorNamespace']) || DEFAULT_VECTOR_NAMESPACE,
+    keywordGenerationEnabled: source['keywordGenerationEnabled'] === true,
+    keywordApiPreset: readTrimmedString(source['keywordApiPreset']),
+    keywordContextPairCount: readBoundedInt(
+      source['keywordContextPairCount'],
+      DEFAULT_KEYWORD_CONTEXT_PAIR_COUNT,
+      0,
+      100,
+    ),
+    keywordGenerationMaxAttempts: readBoundedInt(
+      source['keywordGenerationMaxAttempts'],
+      DEFAULT_KEYWORD_GENERATION_MAX_ATTEMPTS,
+      1,
+      10,
+    ),
+    keywordPromptGroup: normalizeKeywordPromptGroup(source['keywordPromptGroup']),
+    bm25CandidateLimit: readBoundedInt(
+      source['bm25CandidateLimit'],
+      DEFAULT_BM25_CANDIDATE_LIMIT,
       1,
       5000,
     ),
-    vectorNamespace: readTrimmedString(source['vectorNamespace']) || DEFAULT_VECTOR_NAMESPACE,
+    rrfK: readBoundedInt(source['rrfK'], DEFAULT_RRF_K, 1, 1000),
+    summaryChunkSentenceCount: readBoundedInt(
+      source['summaryChunkSentenceCount'],
+      DEFAULT_SUMMARY_CHUNK_SENTENCE_COUNT,
+      1,
+      100,
+    ),
+    summaryIndexChunkChronicleBySentence: source['summaryIndexChunkChronicleBySentence'] === true,
+    summaryIndexArchiveMaxConcurrency: readBoundedInt(
+      source['summaryIndexArchiveMaxConcurrency'],
+      DEFAULT_SUMMARY_INDEX_ARCHIVE_MAX_CONCURRENCY,
+      1,
+      256,
+    ),
+    summaryIndexArchiveMaxInputChars: readBoundedInt(
+      source['summaryIndexArchiveMaxInputChars'],
+      DEFAULT_SUMMARY_INDEX_ARCHIVE_MAX_INPUT_CHARS,
+      1,
+      1000000,
+    ),
+    summaryIndexArchiveEmbeddingConcurrency: readBoundedInt(
+      source['summaryIndexArchiveEmbeddingConcurrency'],
+      DEFAULT_SUMMARY_INDEX_ARCHIVE_EMBEDDING_CONCURRENCY,
+      1,
+      32,
+    ),
+    summaryIndexRollingDeltaEnabled: source['summaryIndexRollingDeltaEnabled'] === true,
+    summaryIndexRollingDeltaFoldThreshold: readBoundedInt(
+      source['summaryIndexRollingDeltaFoldThreshold'],
+      15,
+      1,
+      10000,
+    ),
+    summaryIndexV2WriteEnabled: typeof source['summaryIndexV2WriteEnabled'] === 'boolean'
+      ? source['summaryIndexV2WriteEnabled']
+      : true,
+    summaryIndexV2WriteScopeAllowlist: normalizeStringAllowlist(source['summaryIndexV2WriteScopeAllowlist']),
+    summaryIndexContentPackWriteEnabled: source['summaryIndexContentPackWriteEnabled'] === true,
+    summaryIndexContentPackWriteScopeAllowlist: normalizeStringAllowlist(
+      source['summaryIndexContentPackWriteScopeAllowlist'],
+    ),
   };
+}
+
+/**
+ * True for endpoints the vector HTTP client may call from a TT WebView:
+ * `https://`, loopback `http://`, or a same-origin relative proxy path
+ * (e.g. `/api/...`, which avoids CORS entirely).
+ */
+export function isSafeVectorEndpoint(endpoint: string): boolean {
+  const trimmed = String(endpoint ?? '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return true;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol === 'https:') return true;
+    if (url.protocol !== 'http:') return false;
+    const host = url.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Domain-side validation for Wave 3 UI / build guards. Normalization already
+ * clamps numerics, so this mainly reports missing/unsafe endpoints and the
+ * rerank endpoint/model pairing. Returns user-facing Chinese messages.
+ */
+export function validateVectorMemoryConfig(config: ExtendedVectorMemoryConfig): string[] {
+  const errors: string[] = [];
+  if (config.enabled || config.embeddingEndpoint || config.embeddingModel) {
+    if (!config.embeddingEndpoint) {
+      errors.push('缺少 embeddingEndpoint');
+    } else if (!isSafeVectorEndpoint(config.embeddingEndpoint)) {
+      errors.push('embeddingEndpoint 不安全：仅允许 https://、本地 http:// 或同源相对路径');
+    }
+    if (!config.embeddingModel) {
+      errors.push('缺少 embeddingModel');
+    }
+  }
+  if ((config.summaryIndexKeywordMinRows ?? 0) < 1) {
+    errors.push('summaryIndexKeywordMinRows 必须大于 0');
+  }
+  if ((config.recallCandidateLimit ?? 0) < config.topK) {
+    errors.push('recallCandidateLimit 不能小于 topK');
+  }
+  if (config.summaryIndexArchiveMaxInputChars < 1) {
+    errors.push('summaryIndexArchiveMaxInputChars 必须大于 0');
+  }
+  if (config.bm25CandidateLimit < 1) {
+    errors.push('bm25CandidateLimit 必须大于 0');
+  }
+  if (config.rrfK < 1) {
+    errors.push('rrfK 必须大于 0');
+  }
+  const hasRerankEndpoint = config.rerankEndpoint.trim().length > 0;
+  const hasRerankModel = config.rerankModel.trim().length > 0;
+  if (hasRerankEndpoint !== hasRerankModel) {
+    errors.push('rerankEndpoint 和 rerankModel 必须同时填写或同时留空');
+  }
+  return errors;
 }
 
 /**
  * Canonicalizes `(chatId, isolationKey)` into `chatId::slot`.
  * Empty or whitespace-only `isolationKey` maps to `'default'`.
+ *
+ * Optional `vectorNamespace` partitions the scope (`ns::chatId::slot`) for
+ * every non-default namespace, wiring the previously inert namespace field.
+ * The default namespace keeps the legacy `chatId::slot` shape so existing
+ * persisted indexes remain addressable.
  */
-export function normalizeVectorScope(chatId: string, isolationKey: string): string {
+export function normalizeVectorScope(chatId: string, isolationKey: string, vectorNamespace?: string): string {
   const normalizedChatId = String(chatId ?? '').trim();
   const trimmedIsolation = String(isolationKey ?? '').trim();
   const slot = trimmedIsolation.length > 0 ? trimmedIsolation : DEFAULT_VECTOR_SCOPE_SLOT;
-  return `${normalizedChatId}::${slot}`;
+  const namespace = String(vectorNamespace ?? '').trim();
+  const base = `${normalizedChatId}::${slot}`;
+  return namespace && namespace !== DEFAULT_VECTOR_NAMESPACE ? `${namespace}::${base}` : base;
 }
 
 /**

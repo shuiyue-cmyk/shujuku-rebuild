@@ -325,3 +325,371 @@ export function wrapPlotInjectionMarker(text: string): string {
   if (!cleaned) return '';
   return `${PLOT_MARKER_START}\n${cleaned}\n${PLOT_MARKER_END}`;
 }
+
+// ─── Context tag filters (`contextExtractRules` / `contextExcludeRules`) ─────
+// Literal boundary semantics ported from legacy `d681465c`
+// (`shared/boundary-ranges.ts` + `helpers-context-tags.ts`): case-insensitive
+// `indexOf` matching, stack-paired non-greedy ranges, unmatched boundaries ignored.
+
+export interface PlotContextBoundaryRule {
+  readonly start: string;
+  readonly end: string;
+}
+
+export interface PlotBoundaryRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface PlotContextTagFilterOptions {
+  readonly extractRules?: unknown;
+  readonly excludeRules?: unknown;
+  readonly extractTags?: string;
+  readonly excludeTags?: string;
+}
+
+export interface PlotChatMessageLike {
+  readonly mes?: unknown;
+  readonly is_user?: unknown;
+  readonly is_system?: unknown;
+  readonly role?: unknown;
+  readonly _qrf_from_planning?: unknown;
+  readonly [key: string]: unknown;
+}
+
+function pushBoundaryRule(
+  normalized: PlotContextBoundaryRule[],
+  seen: Set<string>,
+  startRaw: unknown,
+  endRaw: unknown,
+): void {
+  const start = typeof startRaw === 'string' ? startRaw.trim() : '';
+  const end = typeof endRaw === 'string' ? endRaw.trim() : '';
+  if (!start || !end) return;
+  const key = `${start}\u0000${end}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  normalized.push({ start, end });
+}
+
+/**
+ * Normalizes context extract/exclude rules from every historical shape:
+ * JSON-array strings, `{start,end}`/`{begin,close}`/`{open,finish}` objects,
+ * `"start|end"` strings, a single rule object, or a legacy comma-separated tag
+ * list (`"thinking, think"` -> `<thinking`..`</thinking>` boundaries).
+ * Legacy tags are only consulted when no explicit rule was produced
+ * (matching legacy `normalizeExcludeRules_ACU`).
+ */
+export function parseContextBoundaryRules(
+  rawRules: unknown,
+  legacyTags?: string,
+): PlotContextBoundaryRule[] {
+  const normalized: PlotContextBoundaryRule[] = [];
+  const seen = new Set<string>();
+
+  const pushFromItem = (item: unknown): void => {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed) return;
+      const pipeIndex = trimmed.indexOf('|');
+      if (pipeIndex > 0) {
+        pushBoundaryRule(normalized, seen, trimmed.slice(0, pipeIndex), trimmed.slice(pipeIndex + 1));
+      }
+      return;
+    }
+    if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>;
+      pushBoundaryRule(
+        normalized,
+        seen,
+        rec['start'] ?? rec['begin'] ?? rec['open'],
+        rec['end'] ?? rec['close'] ?? rec['finish'],
+      );
+    }
+  };
+
+  let candidate: unknown = rawRules;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        candidate = JSON.parse(trimmed) as unknown;
+      } catch {
+        candidate = undefined;
+      }
+    } else if (trimmed) {
+      // A bare tag-list string such as "thinking, think" (legacy shape).
+      for (const tag of parseTagList(trimmed)) {
+        pushBoundaryRule(normalized, seen, `<${tag}`, `</${tag}>`);
+      }
+      return normalized;
+    } else {
+      candidate = undefined;
+    }
+  }
+
+  if (Array.isArray(candidate)) {
+    for (const item of candidate) {
+      pushFromItem(item);
+    }
+  } else if (candidate !== null && typeof candidate === 'object') {
+    pushFromItem(candidate);
+  }
+
+  if (normalized.length === 0 && legacyTags && legacyTags.trim()) {
+    for (const tag of parseTagList(legacyTags)) {
+      pushBoundaryRule(normalized, seen, `<${tag}`, `</${tag}>`);
+    }
+  }
+
+  return normalized;
+}
+
+/** Alias kept for readability at call sites that think in legacy terms. */
+export const normalizeContextBoundaryRules: typeof parseContextBoundaryRules = parseContextBoundaryRules;
+
+/** Merges overlapping/touching `[start, end)` ranges (sorted by start, then end). */
+export function mergeBoundaryRanges(ranges: readonly PlotBoundaryRange[]): PlotBoundaryRange[] {
+  const sorted = [...ranges].sort((a, b) => (a.start !== b.start ? a.start - b.start : a.end - b.end));
+  const merged: PlotBoundaryRange[] = [];
+  for (const range of sorted) {
+    const previous = merged[merged.length - 1];
+    if (!previous || range.start > previous.end) {
+      merged.push({ start: range.start, end: range.end });
+      continue;
+    }
+    if (range.end > previous.end) {
+      merged[merged.length - 1] = { start: previous.start, end: range.end };
+    }
+  }
+  return merged;
+}
+
+/**
+ * Collects all stack-paired `startBoundary`..`endBoundary` ranges (both
+ * boundaries included), case-insensitively and literally. Unmatched orphan
+ * boundaries never form a range.
+ */
+export function collectMatchedBoundaryRanges(
+  text: string,
+  startBoundary: string,
+  endBoundary: string,
+): PlotBoundaryRange[] {
+  const source = typeof text === 'string' ? text : '';
+  const start = typeof startBoundary === 'string' ? startBoundary : '';
+  const end = typeof endBoundary === 'string' ? endBoundary : '';
+  if (!source || !start || !end) return [];
+  const lowerSource = source.toLowerCase();
+  const lowerStart = start.toLowerCase();
+  const lowerEnd = end.toLowerCase();
+  const openStartIndexes: number[] = [];
+  const matchedRanges: PlotBoundaryRange[] = [];
+  let searchIndex = 0;
+
+  while (searchIndex < lowerSource.length) {
+    const nextStartIdx = lowerSource.indexOf(lowerStart, searchIndex);
+    const nextEndIdx = lowerSource.indexOf(lowerEnd, searchIndex);
+    if (nextStartIdx === -1 && nextEndIdx === -1) break;
+
+    const isStartBoundary = nextStartIdx !== -1 && (nextEndIdx === -1 || nextStartIdx <= nextEndIdx);
+    if (isStartBoundary) {
+      openStartIndexes.push(nextStartIdx);
+      searchIndex = nextStartIdx + lowerStart.length;
+      continue;
+    }
+
+    if (openStartIndexes.length > 0) {
+      const matchedStartIdx = openStartIndexes.pop() as number;
+      const matchedEndIdx = nextEndIdx + lowerEnd.length;
+      if (matchedEndIdx > matchedStartIdx) {
+        matchedRanges.push({ start: matchedStartIdx, end: matchedEndIdx });
+      }
+    }
+    searchIndex = nextEndIdx + lowerEnd.length;
+  }
+
+  if (matchedRanges.length === 0) return [];
+  return mergeBoundaryRanges(matchedRanges);
+}
+
+/** Removes every matched boundary range from `text` (backwards splice). */
+export function removeBoundaryRangesFromText(
+  text: string,
+  ranges: readonly PlotBoundaryRange[],
+): string {
+  const source = typeof text === 'string' ? text : '';
+  if (!source || ranges.length === 0) return source;
+  let result = source;
+  for (let i = ranges.length - 1; i >= 0; i -= 1) {
+    const range = ranges[i] as PlotBoundaryRange;
+    result = result.slice(0, range.start) + result.slice(range.end);
+  }
+  return result;
+}
+
+/** Removes every `start`..`end` block from `text` for each rule, then tidies whitespace. */
+export function applyExcludeRulesToText(
+  text: string,
+  rules: readonly PlotContextBoundaryRule[],
+): string {
+  let result = typeof text === 'string' ? text : '';
+  if (!result || rules.length === 0) return result;
+  for (const rule of rules) {
+    const ranges = collectMatchedBoundaryRanges(result, rule.start, rule.end);
+    if (ranges.length > 0) {
+      result = removeBoundaryRangesFromText(result, ranges);
+    }
+  }
+  return result.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** Returns the last matched `start`..`end` slice (boundaries included), or `null`. */
+export function extractLastMatchedBoundary(
+  text: string,
+  startBoundary: string,
+  endBoundary: string,
+): string | null {
+  const source = typeof text === 'string' ? text : '';
+  const start = typeof startBoundary === 'string' ? startBoundary : '';
+  const end = typeof endBoundary === 'string' ? endBoundary : '';
+  if (!source || !start || !end) return null;
+  const lowerSource = source.toLowerCase();
+  const lowerStart = start.toLowerCase();
+  const lowerEnd = end.toLowerCase();
+  const endIdx = lowerSource.lastIndexOf(lowerEnd);
+  if (endIdx === -1) return null;
+  const startIdx = lowerSource.lastIndexOf(lowerStart, Math.max(0, endIdx - 1));
+  if (startIdx === -1) return null;
+  const rangeEnd = endIdx + end.length;
+  if (rangeEnd <= startIdx) return null;
+  return source.slice(startIdx, rangeEnd);
+}
+
+/**
+ * Keeps only the last matched boundary block per extract rule (joined with
+ * `\n\n`). When no rule matches, the source text is returned unchanged
+ * (legacy semantics).
+ */
+export function applyExtractRulesToText(
+  text: string,
+  rules: readonly PlotContextBoundaryRule[],
+): string {
+  const source = typeof text === 'string' ? text : '';
+  if (!source || rules.length === 0) return source;
+  const parts: string[] = [];
+  for (const rule of rules) {
+    const matched = extractLastMatchedBoundary(source, rule.start, rule.end);
+    if (matched !== null) parts.push(matched);
+  }
+  if (parts.length === 0) return source;
+  return parts.join('\n\n');
+}
+
+/**
+ * Applies preset context filters to one message: extract rules first, then
+ * exclude rules (legacy `applyContextTagFilters_ACU` order). Rule inputs may
+ * be raw preset values (JSON strings / arrays / legacy tag strings).
+ */
+export function applyContextTagFilters(
+  text: string,
+  options?: PlotContextTagFilterOptions,
+): string {
+  let result = typeof text === 'string' ? text : '';
+  if (!result) return result;
+  const extractRules = parseContextBoundaryRules(options?.extractRules, options?.extractTags);
+  if (extractRules.length > 0) {
+    result = applyExtractRulesToText(result, extractRules);
+  }
+  const excludeRules = parseContextBoundaryRules(options?.excludeRules, options?.excludeTags);
+  if (excludeRules.length > 0) {
+    result = applyExcludeRulesToText(result, excludeRules);
+  }
+  return result;
+}
+
+/** True for genuine AI story floors: not user/system/tool, with non-empty `mes`. */
+export function isPlotAiChatMessage(message: PlotChatMessageLike | null | undefined): boolean {
+  if (!message || typeof message !== 'object') return false;
+  if (message.is_user === true || message.is_system === true) return false;
+  if (typeof message.role === 'string' && message.role.trim().toLowerCase() === 'tool') return false;
+  if (message._qrf_from_planning === true) return false;
+  return typeof message.mes === 'string' && message.mes.trim().length > 0;
+}
+
+export interface CollectRecentAiMessagesOptions extends PlotContextTagFilterOptions {
+  /** Number of recent AI replies to keep (`preset.contextTurns`); `0` keeps none. */
+  readonly contextTurns?: number;
+  /** Current user input; a trailing identical user floor is excluded from the window. */
+  readonly currentUserInput?: string;
+}
+
+/**
+ * Builds the `$7` source list from raw chat records: the last
+ * `contextTurns` AI floors only (user/system/tool/planning floors skipped,
+ * a trailing current-user floor excluded), each passed through the preset's
+ * extract/exclude context filters, in chronological order.
+ */
+export function collectRecentAiMessages(
+  chat: readonly PlotChatMessageLike[],
+  options?: CollectRecentAiMessagesOptions,
+): string[] {
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const turns = options?.contextTurns === undefined
+    ? 3
+    : Math.max(0, Math.floor(options.contextTurns) || 0);
+  if (turns === 0) return [];
+
+  let endIndex = chat.length - 1;
+  const currentInput = options?.currentUserInput ?? '';
+  if (endIndex >= 0 && currentInput) {
+    const tail = chat[endIndex] as PlotChatMessageLike;
+    if (tail && tail.is_user === true && typeof tail.mes === 'string' && tail.mes === currentInput) {
+      endIndex -= 1;
+    }
+  }
+
+  const collected: string[] = [];
+  for (let i = endIndex; i >= 0 && collected.length < turns; i -= 1) {
+    const message = chat[i] as PlotChatMessageLike;
+    if (!isPlotAiChatMessage(message)) continue;
+    const rawText = typeof message.mes === 'string' ? message.mes : '';
+    const filtered = options
+      ? applyContextTagFilters(rawText, options)
+      : rawText;
+    if (!filtered.trim()) continue;
+    collected.unshift(filtered);
+  }
+  return collected;
+}
+
+/**
+ * Legacy plot-history save content (`buildPlotSaveContentFromTaskResults_ACU`
+ * -> `buildPlotRawFallbackText_ACU`): the RAW successful task responses —
+ * a single response verbatim, multiple responses labelled per task.
+ * Never the final injected directive text.
+ */
+export function buildPlotHistoryTextFromTaskResults(
+  taskResults: readonly {
+    readonly taskId?: string;
+    readonly taskName?: string;
+    readonly status?: string;
+    readonly rawResponse?: string;
+  }[],
+): string {
+  const successful = (taskResults ?? []).filter((result) => {
+    const status = result?.status ?? 'ok';
+    if (status !== 'ok' && status !== 'delegated_recall') return false;
+    return typeof result.rawResponse === 'string' && result.rawResponse.trim().length > 0;
+  });
+  if (successful.length === 0) return '';
+  if (successful.length === 1) {
+    return String((successful[0] as { rawResponse: string }).rawResponse).trim();
+  }
+  return successful
+    .map((result) => `【剧情任务：${result.taskName || result.taskId || '未命名任务'}】\n${String(result.rawResponse).trim()}`)
+    .join('\n\n');
+}
+
+/** Legacy-named alias of {@link buildPlotHistoryTextFromTaskResults}. */
+export const buildPlotSaveContentFromTaskResults: typeof buildPlotHistoryTextFromTaskResults =
+  buildPlotHistoryTextFromTaskResults;

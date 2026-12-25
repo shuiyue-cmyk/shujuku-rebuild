@@ -1,0 +1,1140 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { ApiPresetConfig, IAiGateway, ISettingsDomain, SettingsSnapshot } from '@domain/contracts';
+import type { IExternalVectorFileStore, VectorChunkRecord, VectorMemoryConfig } from '@domain/m5-contracts';
+import {
+  buildKeywordsQueryText,
+  chunkTextBySentenceCount,
+  countChronicleRows,
+  createDefaultVectorFileStore,
+  createIndexedDbVectorFileStore,
+  createInMemoryVectorFileStore,
+  extractChronicleRows,
+  formatCrossfireSummaryIndexMarkdown,
+  getCrossfireSummaryIndexEntryComment,
+  migrateLegacyLocalStorageVectorKeys,
+  normalizeVectorMemoryConfig,
+  normalizeVectorScope,
+  parseKeywordsFromAiReply,
+  rankHybridHits,
+  validateVectorMemoryConfig,
+  VectorDomainService,
+  VectorHttpClient,
+  VectorIndexStore,
+  type LegacyVectorStorageLike,
+  type VectorIdbDatabaseLike,
+  type VectorIdbRequestLike,
+  type VectorIndexedDbFactoryLike,
+} from '@domain/vector';
+import { createEmptySheet, type TableCatalog } from '@core/table-model';
+
+// ─── Shared fakes ────────────────────────────────────────────────────────────
+
+function createFakeSettings(options: {
+  raw?: Record<string, unknown> | null;
+  apiPresets?: readonly ApiPresetConfig[];
+  sections?: Record<string, unknown>;
+}): ISettingsDomain {
+  const presets = options.apiPresets ?? [];
+  const buildSnapshot = (): SettingsSnapshot => ({
+    version: 1,
+    globalMeta: {
+      version: 1,
+      activeIsolationCode: '',
+      isolationCodeList: [],
+      summaryVectorIndexModeGlobal: false,
+      plotEnabledGlobal: false,
+      vectorMemoryConfigGlobal: options.raw ?? null,
+    },
+    activeIsolationCode: '',
+    profile: {
+      version: 1,
+      apiPresets: [...presets],
+      activeApiPresetId: presets[0]?.id ?? '',
+      featurePresetIds: {},
+      autoFill: {
+        enabled: true,
+        updateFrequency: 1,
+        floorThreshold: 0,
+        tokenThreshold: 0,
+        minResponseLength: 0,
+        skipFloors: 0,
+        batchSize: 1,
+      },
+      activeTemplatePresetName: '',
+      tableUpdateLocks: {},
+      specialIndexLocks: {},
+      sections: options.sections ?? {},
+    },
+    profiles: {},
+    customTemplates: {},
+    templatePresets: {},
+    apiPresetRevision: 1,
+    migratedFromLegacy: false,
+  });
+  const settings: ISettingsDomain = {
+    async load() { return buildSnapshot(); },
+    getSnapshot() { return buildSnapshot(); },
+    getActiveProfile() { return buildSnapshot().profile; },
+    getActiveIsolationCode() { return ''; },
+    async withWrite() { return { ok: true, persisted: true, snapshot: buildSnapshot() }; },
+    resolveApiPreset(_role, explicitPresetId) {
+      if (explicitPresetId) {
+        const found = presets.find(p => p.id === explicitPresetId || p.name === explicitPresetId);
+        if (found) return found;
+      }
+      return presets[0] ?? null;
+    },
+    listApiPresets() { return [...presets]; },
+    async upsertApiPreset() { return { ok: true, persisted: true, snapshot: buildSnapshot() }; },
+    async deleteApiPreset() { return { ok: true, persisted: true, snapshot: buildSnapshot() }; },
+    async switchIsolationCode() { return { ok: true, persisted: true, snapshot: buildSnapshot() }; },
+    listTemplatePresets() { return []; },
+    async upsertTemplatePreset() { return { ok: true, persisted: true, snapshot: buildSnapshot() }; },
+    async deleteTemplatePreset() { return { ok: true, persisted: true, snapshot: buildSnapshot() }; },
+    getActiveTemplateJson() { return '{}'; },
+    subscribe() { return () => {}; },
+    dispose() {},
+  };
+  return settings;
+}
+
+function makeApiPreset(id: string, name: string): ApiPresetConfig {
+  const preset = {
+    id,
+    name,
+    protocol: 'openai',
+    endpoint: 'https://api.example.com/v1',
+    apiKey: 'sk-test',
+    model: 'gpt-test',
+    stream: false,
+    reasoningEffort: 'auto',
+    temperature: 0.7,
+    maxTokens: 2000,
+    contextLimitTokens: 128000,
+    maxConcurrency: 2,
+    rateLimitRpm: 0,
+    customHeaders: {},
+    extraPrompts: { system: '', post: '' },
+  };
+  return preset as unknown as ApiPresetConfig;
+}
+
+function createFilesBackedStore(): {
+  store: IExternalVectorFileStore & { listPaths(prefix: string): Promise<string[]> };
+  files: Map<string, unknown>;
+} {
+  const files = new Map<string, unknown>();
+  const store: IExternalVectorFileStore & { listPaths(prefix: string): Promise<string[]> } = {
+    async writeJson(path, data) {
+      files.set(path, data);
+      return { ok: true, byteLength: JSON.stringify(data).length };
+    },
+    async readJson<T = unknown>(path: string) {
+      return (files.get(path) as T | undefined) ?? null;
+    },
+    async deleteFile(path) {
+      return files.delete(path);
+    },
+    async listPaths(prefix: string) {
+      return Array.from(files.keys()).filter(p => p.startsWith(prefix));
+    },
+  };
+  return { store, files };
+}
+
+function createLegacyStorage(initial: Record<string, string>): LegacyVectorStorageLike & { map: Map<string, string> } {
+  const map = new Map<string, string>(Object.entries(initial));
+  return {
+    map,
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, value) => { map.set(key, value); },
+    removeItem: key => { map.delete(key); },
+    get length() { return map.size; },
+    key: index => Array.from(map.keys())[index] ?? null,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function vectorForText(text: string): number[] {
+  if (text.includes('怀表')) return [1, 0, 0];
+  if (text.includes('酒馆')) return [0, 1, 0];
+  if (text.includes('灯塔')) return [0, 0, 1];
+  return [0.5, 0.5, 0];
+}
+
+const RICH_HEADERS = ['row_id', '时间跨度', '地点', '概要', '编码索引', '纪要', '重要对话'] as const;
+
+function createRichCatalog(rows: readonly (readonly string[])[]): TableCatalog {
+  const sheet = createEmptySheet({
+    uid: 'sheet_summary_uid',
+    name: '纪要表',
+    headers: [...RICH_HEADERS],
+    orderNo: 0,
+  });
+  sheet.content = [
+    [...RICH_HEADERS],
+    ...rows.map(row => [...row]),
+  ];
+  return {
+    mate: {
+      type: 'chatSheets',
+      version: 1,
+      updateConfigUiSentinel: -1,
+      globalInjectionConfig: {
+        readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+        wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 99 },
+      },
+    },
+    sheet_summary: sheet,
+  };
+}
+
+function baseVectorConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    enabled: true,
+    embeddingEndpoint: 'https://api.example.com/v1',
+    embeddingApiKey: 'sk-key',
+    embeddingModel: 'embed-v1',
+    topK: 5,
+    minScore: 0.1,
+    vectorWeight: 0.8,
+    lexicalWeight: 0.2,
+    summaryIndexKeywordMinRows: 1,
+    ...overrides,
+  };
+}
+
+// Minimal fake IndexedDB matching the structural surface used by the store.
+class FakeIdbRequest<T> implements VectorIdbRequestLike<T> {
+  result!: T;
+  error: unknown = null;
+  onsuccess: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onupgradeneeded: (() => void) | null = null;
+  succeed(value: T): FakeIdbRequest<T> {
+    this.result = value;
+    queueMicrotask(() => this.onsuccess?.());
+    return this;
+  }
+}
+
+class FakeObjectStore {
+  constructor(private readonly map: Map<string, unknown>) {}
+  put(value: unknown): VectorIdbRequestLike<unknown> {
+    const record = value as { path: string; data: unknown };
+    this.map.set(record.path, JSON.parse(JSON.stringify(record)) as unknown);
+    return new FakeIdbRequest<unknown>().succeed(record.path);
+  }
+  get(key: string): VectorIdbRequestLike<unknown> {
+    return new FakeIdbRequest<unknown>().succeed(this.map.get(key));
+  }
+  delete(key: string): VectorIdbRequestLike<unknown> {
+    this.map.delete(key);
+    return new FakeIdbRequest<unknown>().succeed(undefined);
+  }
+  getAllKeys(): VectorIdbRequestLike<readonly string[]> {
+    return new FakeIdbRequest<readonly string[]>().succeed(Array.from(this.map.keys()));
+  }
+}
+
+function createFakeIndexedDb(): { factory: VectorIndexedDbFactoryLike; backing: Map<string, unknown> } {
+  const backing = new Map<string, unknown>();
+  const objectStore = new FakeObjectStore(backing);
+  const database: VectorIdbDatabaseLike = {
+    transaction: () => ({ objectStore: () => objectStore }),
+    createObjectStore: () => objectStore,
+  };
+  const factory: VectorIndexedDbFactoryLike = {
+    open: () => {
+      const request = new FakeIdbRequest<VectorIdbDatabaseLike>();
+      request.result = database;
+      queueMicrotask(() => {
+        request.onupgradeneeded?.();
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+  return { factory, backing };
+}
+
+// ─── IndexedDB persistence + legacy migration ────────────────────────────────
+
+describe('IndexedDB vector file store', () => {
+  it('round-trips, lists, deletes, and migrates legacy localStorage keys exactly once', async () => {
+    const { factory } = createFakeIndexedDb();
+    const legacy = createLegacyStorage({
+      'udb_vec_fs:udb_vectors/scopes/abc.json': JSON.stringify({ migrated: true }),
+      'udb_vec_fs:udb_vectors/packs/def.json': JSON.stringify({ chunks: [] }),
+      unrelated_key: 'keep-me',
+    });
+
+    const store = createIndexedDbVectorFileStore({ indexedDB: factory, legacyStorage: legacy });
+    expect(store).toBeDefined();
+
+    // First read triggers one-time migration.
+    expect(await store!.readJson('udb_vectors/scopes/abc.json')).toEqual({ migrated: true });
+    expect(legacy.map.has('udb_vec_fs:udb_vectors/scopes/abc.json')).toBe(false);
+    expect(legacy.map.has('udb_vec_fs:udb_vectors/packs/def.json')).toBe(false);
+    expect(legacy.map.get('unrelated_key')).toBe('keep-me');
+
+    await store!.writeJson('udb_vectors/scopes/xyz.json', { v: 2 });
+    expect(await store!.readJson('udb_vectors/scopes/xyz.json')).toEqual({ v: 2 });
+    const listed = await store!.listPaths!('udb_vectors/scopes/');
+    expect(listed).toContain('udb_vectors/scopes/abc.json');
+    expect(listed).toContain('udb_vectors/scopes/xyz.json');
+    expect(await store!.deleteFile('udb_vectors/scopes/xyz.json')).toBe(true);
+    expect(await store!.readJson('udb_vectors/scopes/xyz.json')).toBeNull();
+  });
+
+  it('migrateLegacyLocalStorageVectorKeys moves values and removes legacy keys only on success', async () => {
+    const files = new Map<string, unknown>();
+    const target: IExternalVectorFileStore = {
+      async writeJson(path, data) {
+        files.set(path, data);
+        return { ok: true, byteLength: 1 };
+      },
+      async readJson<T = unknown>(path: string) { return (files.get(path) as T | undefined) ?? null; },
+      async deleteFile(path) { return files.delete(path); },
+    };
+    const legacy = createLegacyStorage({
+      'udb_vec_fs:udb_vectors/packs/a.json': JSON.stringify({ chunks: [1] }),
+      other: 'x',
+    });
+    const result = await migrateLegacyLocalStorageVectorKeys(target, { storage: legacy });
+    expect(result.migratedCount).toBe(1);
+    expect(result.removedCount).toBe(1);
+    expect(result.failedCount).toBe(0);
+    expect(legacy.map.has('udb_vec_fs:udb_vectors/packs/a.json')).toBe(false);
+    expect(legacy.map.get('other')).toBe('x');
+    expect(files.get('udb_vectors/packs/a.json')).toEqual({ chunks: [1] });
+  });
+
+  it('returns undefined without IndexedDB and the default factory falls back to memory', async () => {
+    expect(createIndexedDbVectorFileStore({ indexedDB: null })).toBeUndefined();
+    const fallback = createDefaultVectorFileStore({ indexedDB: null });
+    await fallback.writeJson('p/story.json', { ok: 1 });
+    expect(await fallback.readJson('p/story.json')).toEqual({ ok: 1 });
+    expect(await fallback.listPaths?.('p/')).toEqual(['p/story.json']);
+    const memory = createInMemoryVectorFileStore();
+    await memory.writeJson('a.json', [1, 2]);
+    expect(await memory.readJson('a.json')).toEqual([1, 2]);
+  });
+});
+
+// ─── Temp cache vs persisted deletion ────────────────────────────────────────
+
+describe('VectorIndexStore temp-cache vs delete separation', () => {
+  const chunkA: VectorChunkRecord = {
+    chunkId: 'sheet:r1',
+    rowKey: 'r1',
+    rowOrder: 0,
+    text: '银色怀表',
+    vector: new Float32Array([1, 0]),
+    textHash: 'h1',
+  };
+
+  it('clearScopeMemoryCache leaves persisted files intact and reloadable', async () => {
+    const { store, files } = createFilesBackedStore();
+    const indexStore = new VectorIndexStore({ externalStore: store });
+    await indexStore.upsertScopeState('chat::default', [chunkA], 'sheet');
+    const persistedCount = files.size;
+    expect(persistedCount).toBeGreaterThan(0);
+
+    indexStore.clearScopeMemoryCache('chat::default');
+    expect(indexStore.getScopeChunks('chat::default')).toHaveLength(0);
+    expect(files.size).toBe(persistedCount);
+
+    const reloaded = await indexStore.loadScopeFromExternalStore('chat::default');
+    expect(reloaded.map(c => c.rowKey)).toEqual(['r1']);
+  });
+
+  it('deleteScope after restart (fresh instance) removes pointer/manifest/packs and preserves shared packs', async () => {
+    const { store, files } = createFilesBackedStore();
+    const writer = new VectorIndexStore({ externalStore: store });
+    const mirrorA = await writer.upsertScopeState('chat-a::default', [chunkA], 'sheet');
+    const mirrorB = await writer.upsertScopeState('chat-b::default', [{ ...chunkA }], 'sheet');
+    // Identical content -> identical content-addressed pack path.
+    expect(mirrorA.packRefs?.[0]?.path).toBe(mirrorB.packRefs?.[0]?.path);
+    const sharedPackPath = mirrorA.packRefs![0]!.path;
+    expect(files.has(sharedPackPath)).toBe(true);
+
+    // Fresh instance simulates a restart: nothing loaded in memory.
+    const deleter = new VectorIndexStore({ externalStore: store });
+    await deleter.deleteScope('chat-a::default');
+    expect(files.has(sharedPackPath)).toBe(true);
+    const loadedB = await deleter.loadScopeFromExternalStore('chat-b::default');
+    expect(loadedB).toHaveLength(1);
+
+    await deleter.deleteScope('chat-b::default');
+    expect(files.has(sharedPackPath)).toBe(false);
+    expect(await deleter.loadScopeFromExternalStore('chat-b::default')).toHaveLength(0);
+  });
+
+  it('inspectScope reports ready, then missing_pack after an external pack deletion', async () => {
+    const { store, files } = createFilesBackedStore();
+    const indexStore = new VectorIndexStore({ externalStore: store, clock: { now: () => 4242 } });
+    const mirror = await indexStore.upsertScopeState('chat::default', [chunkA], 'sheet');
+    const packPath = mirror.packRefs![0]!.path;
+
+    const ready = await indexStore.inspectScope('chat::default');
+    expect(ready.status).toBe('ready');
+    expect(ready.chunkCount).toBe(1);
+    expect(ready.updatedAt).toBe(4242);
+
+    files.delete(packPath);
+    const damaged = await indexStore.inspectScope('chat::default');
+    expect(damaged.status).toBe('missing_pack');
+    expect(damaged.missingPackHashes).toEqual([mirror.packRefs![0]!.packHash]);
+    await expect(indexStore.loadScopeFromExternalStore('chat::default')).rejects.toThrow(/missing\/corrupt packs/);
+  });
+
+  it('does not rewrite unchanged packs or manifest on a no-change upsert', async () => {
+    const { store, files } = createFilesBackedStore();
+    let writeCount = 0;
+    const countingStore: IExternalVectorFileStore = {
+      writeJson: async (path, data) => {
+        writeCount += 1;
+        return store.writeJson(path, data);
+      },
+      readJson: (path) => store.readJson(path),
+      deleteFile: (path) => store.deleteFile(path),
+    };
+    const indexStore = new VectorIndexStore({ externalStore: countingStore });
+    await indexStore.upsertScopeState('chat::default', [chunkA], 'sheet');
+    const afterFirst = writeCount;
+    expect(afterFirst).toBeGreaterThan(0);
+    await indexStore.upsertScopeState('chat::default', [{ ...chunkA }], 'sheet');
+    expect(writeCount).toBe(afterFirst);
+    expect(files.size).toBeGreaterThan(0);
+  });
+});
+
+// ─── Compact export ──────────────────────────────────────────────────────────
+
+describe('compact crossfire export', () => {
+  it('exports 时间|地点|概要|编码索引 in original row order without chronicle prose', () => {
+    const hits = [
+      {
+        rowKey: 'r-late', text: 'x', score: 0.9, vectorScore: 0.9, lexicalScore: 0.9,
+        rowOrder: 5, timeSpan: '夜', location: '码头', summary: '码头约定', indexCode: 'E006',
+      },
+      {
+        rowKey: 'r-early', text: 'x', score: 0.8, vectorScore: 0.8, lexicalScore: 0.8,
+        rowOrder: 1, timeSpan: '晨', location: '森林', summary: '拾起怀表', indexCode: 'E002',
+      },
+    ];
+    const markdown = formatCrossfireSummaryIndexMarkdown(hits, [
+      {
+        rowKey: 'r-fixed',
+        text: '时间跨度: 午\n地点: 酒馆\n概要: 馆中休憩\n编码索引: E009\n纪要: 整整三百字的正文细节不该出现在这里面',
+        rowOrder: 9,
+      },
+    ]);
+    const lines = markdown.split('\n');
+    expect(lines[0]).toBe('# 纪要索引');
+    expect(lines[2]).toBe('| 时间 | 地点 | 概要 | 编码索引 |');
+    const body = lines.slice(4);
+    expect(body).toHaveLength(3);
+    expect(body[0]).toContain('拾起怀表');
+    expect(body[1]).toContain('码头约定');
+    expect(body[2]).toContain('馆中休憩');
+    expect(markdown).not.toContain('整整三百字的正文细节');
+  });
+
+  it('parses labeled chunk text for display columns and truncates unlabeled fallbacks', () => {
+    const markdown = formatCrossfireSummaryIndexMarkdown([
+      {
+        rowKey: 'r1',
+        text: '时间跨度: 黄昏\n地点: 灯塔\n概要: 灯塔信号\n编码索引: E003\n纪要: 长长正文内容',
+        score: 0.9, vectorScore: 0.9, lexicalScore: 0.1, rowOrder: 0,
+      },
+      {
+        rowKey: 'r2',
+        text: '纯文本无标签内容',
+        score: 0.8, vectorScore: 0.8, lexicalScore: 0.1, rowOrder: 1,
+      },
+    ]);
+    expect(markdown).toContain('| 黄昏 | 灯塔 | 灯塔信号 | E003 |');
+    expect(markdown).toContain('|  |  | 纯文本无标签内容 |  |');
+    expect(markdown).not.toContain('长长正文内容');
+  });
+
+  it('empty input yields the baseline （无命中纪要） placeholder row', () => {
+    const markdown = formatCrossfireSummaryIndexMarkdown([]);
+    expect(markdown).toContain('（无命中纪要）');
+    expect(getCrossfireSummaryIndexEntryComment('')).toBe('TavernDB-ACU-CustomExport-纪要索引');
+    expect(getCrossfireSummaryIndexEntryComment('slotA')).toBe('ACU-[slotA]-TavernDB-ACU-CustomExport-纪要索引');
+  });
+});
+
+// ─── Worldbook writer: isolation prefix, 0TK, enabled preservation ───────────
+
+describe('writeCrossfireSummaryIndexToWorldbook isolation/0TK', () => {
+  function createWriterHost(initialEntries: Array<Record<string, unknown>> = []) {
+    const entries: Array<Record<string, unknown>> = [...initialEntries];
+    const host = {
+      isWorldbookAvailable: () => true,
+      getWorldbookEntries: vi.fn(async () => entries as never[]),
+      setWorldbookEntries: vi.fn(async (_book: string, updated: readonly Record<string, unknown>[]) => {
+        entries.splice(0, entries.length, ...updated);
+        return true;
+      }),
+      createWorldbookEntries: vi.fn(async (_book: string, created: readonly Record<string, unknown>[]) => {
+        entries.push(...created);
+        return true;
+      }),
+    };
+    return { host, entries };
+  }
+
+  const hit = {
+    rowKey: 'r1', text: '码头约定', score: 0.9, vectorScore: 0.9, lexicalScore: 0.5,
+    rowOrder: 0, summary: '码头约定', indexCode: 'E001',
+  };
+
+  it('creates an isolation-prefixed entry disabled under 0TK mode', async () => {
+    const { host, entries } = createWriterHost();
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      host: host as never,
+    });
+    const result = await service.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'Book',
+      hits: [hit],
+      totalRowCount: 10,
+      isolationKey: 'slotA',
+      zeroTkOccupyMode: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(entries[0]?.['comment']).toBe('ACU-[slotA]-TavernDB-ACU-CustomExport-纪要索引');
+    expect(entries[0]?.['enabled']).toBe(false);
+    expect(entries[0]?.['preventRecursion']).toBe(true);
+    expect(String(entries[0]?.['content'])).toContain('|  |  | 码头约定 | E001 |');
+  });
+
+  it('derives 0TK from the worldbook section and preserves existing enabled state', async () => {
+    const { host, entries } = createWriterHost([
+      {
+        uid: 7,
+        comment: 'TavernDB-ACU-CustomExport-纪要索引',
+        content: 'old',
+        keys: [], secondaryKeys: [], constant: true, enabled: false,
+        selective: false, order: 100, position: 'before_character_definition',
+      },
+    ]);
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig(),
+        sections: { worldbookConfig: { zeroTkOccupyMode: true } },
+      }),
+      host: host as never,
+    });
+    const result = await service.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'Book',
+      hits: [hit],
+      totalRowCount: 10,
+    });
+    expect(result.ok).toBe(true);
+    expect(host.createWorldbookEntries).not.toHaveBeenCalled();
+    expect(entries[0]?.['enabled']).toBe(false);
+    expect(entries[0]?.['preventRecursion']).toBe(true);
+  });
+
+  it('adopts a legacy unprefixed entry into the isolated slot by renaming it', async () => {
+    const { host, entries } = createWriterHost([
+      {
+        uid: 9,
+        comment: 'TavernDB-ACU-CustomExport-纪要索引',
+        content: 'leaked',
+        keys: [], secondaryKeys: [], constant: true, enabled: true,
+        selective: false, order: 100, position: 'before_character_definition',
+      },
+    ]);
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      host: host as never,
+    });
+    await service.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'Book',
+      hits: [hit],
+      totalRowCount: 10,
+      isolationKey: 'slotB',
+    });
+    expect(host.createWorldbookEntries).not.toHaveBeenCalled();
+    expect(entries[0]?.['comment']).toBe('ACU-[slotB]-TavernDB-ACU-CustomExport-纪要索引');
+  });
+
+  it('keeps an existing entry on empty results, but writes the placeholder for a fresh book', async () => {
+    const existingHost = createWriterHost([
+      {
+        uid: 3,
+        comment: 'TavernDB-ACU-CustomExport-纪要索引',
+        content: 'previous-good',
+        keys: [], secondaryKeys: [], constant: true, enabled: true,
+        selective: false, order: 100, position: 'before_character_definition',
+      },
+    ]);
+    const serviceA = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      host: existingHost.host as never,
+    });
+    const kept = await serviceA.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'Book', hits: [], totalRowCount: 10,
+    });
+    expect(kept.skippedReason).toBe('empty_content');
+    expect(existingHost.host.createWorldbookEntries).not.toHaveBeenCalled();
+    expect(existingHost.host.setWorldbookEntries).not.toHaveBeenCalled();
+
+    const freshHost = createWriterHost();
+    const serviceB = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      host: freshHost.host as never,
+    });
+    const created = await serviceB.writeCrossfireSummaryIndexToWorldbook({
+      targetBook: 'Book', hits: [], totalRowCount: 10,
+    });
+    expect(created.ok).toBe(true);
+    expect(String(freshHost.entries[0]?.['content'])).toContain('（无命中纪要）');
+  });
+});
+
+// ─── Keyword generation pipeline ─────────────────────────────────────────────
+
+describe('keyword generation pipeline', () => {
+  it('parses <keywords> and 关键词： fallbacks and builds the baseline query text', () => {
+    expect(parseKeywordsFromAiReply('<thinking>想法</thinking><keywords>怀表， 灯塔、约定</keywords>'))
+      .toEqual(['怀表', '灯塔', '约定']);
+    expect(parseKeywordsFromAiReply('分析完毕。\n关键词：甲，乙，甲')).toEqual(['甲', '乙']);
+    expect(parseKeywordsFromAiReply('没有任何关键词')).toEqual([]);
+    expect(buildKeywordsQueryText('去森林', ['怀表', '灯塔'])).toBe('去森林\n关键词：怀表，灯塔');
+    expect(buildKeywordsQueryText('去森林', [])).toBe('去森林');
+  });
+
+  it('resolves the configured preset by name, substitutes prompt variables, and retries attempts', async () => {
+    const preset = makeApiPreset('preset-1', '我的关键词预设');
+    const replies = ['没有标签的回复', '<thinking>分析</thinking><keywords>银色怀表，码头约定</keywords>'];
+    const complete = vi.fn(async (_request: unknown) => ({
+      content: replies.shift() ?? '',
+      model: 'gpt-test',
+      protocol: 'openai' as const,
+      durationMs: 1,
+    }));
+    const aiGateway = {
+      complete,
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'm' })),
+      fetchOpencodeGoUsage: vi.fn(async () => null),
+      getCallLogs: () => [],
+      clearCallLogs: () => {},
+      dispose: () => {},
+    } as unknown as IAiGateway;
+
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({
+          keywordGenerationEnabled: true,
+          keywordApiPreset: '我的关键词预设',
+          keywordContextPairCount: 2,
+          keywordGenerationMaxAttempts: 3,
+          keywordPromptGroup: [
+            { role: 'system', content: '你是关键词助手', deletable: false },
+            { role: 'user', content: '上下文：\n$RECENT_CONTEXT\n输入：\n$USER_INPUT', deletable: true },
+          ],
+        }),
+        apiPresets: [preset],
+      }),
+      aiGateway,
+    });
+
+    const keywords = await service.generateKeywords({
+      userInput: '去码头赴约',
+      recentContext: '用户: 在森林\nAI: 拾到怀表',
+    });
+    expect(keywords).toEqual(['银色怀表', '码头约定']);
+    expect(complete).toHaveBeenCalledTimes(2);
+    const firstRequest = complete.mock.calls[0]?.[0] as unknown as {
+      namespace?: string;
+      presetOverride?: ApiPresetConfig;
+      messages: readonly { content: string }[];
+    };
+    expect(firstRequest.namespace).toBe('summary-vector-keywords');
+    expect(firstRequest.presetOverride?.id).toBe('preset-1');
+    const rendered = firstRequest.messages.map(m => m.content).join('\n');
+    expect(rendered).toContain('上下文：\n用户: 在森林\nAI: 拾到怀表');
+    expect(rendered).toContain('输入：\n去码头赴约');
+    expect(rendered).not.toContain('$RECENT_CONTEXT');
+  });
+
+  it('disabled keyword generation never calls the AI gateway', async () => {
+    const complete = vi.fn(async () => ({ content: '<keywords>x</keywords>', model: 'm', protocol: 'openai' as const, durationMs: 1 }));
+    const aiGateway = {
+      complete,
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'm' })),
+      fetchOpencodeGoUsage: vi.fn(async () => null),
+      getCallLogs: () => [],
+      clearCallLogs: () => {},
+      dispose: () => {},
+    } as unknown as IAiGateway;
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig({ keywordGenerationEnabled: false }) }),
+      aiGateway,
+    });
+    expect(await service.generateKeywords({ userInput: '你好' })).toEqual([]);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('search embeds userInput + keywords when enabled, and plain input without a gateway', async () => {
+    const capturedInputs: string[][] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      capturedInputs.push(parsed.input);
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    const httpClient = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    const complete = vi.fn(async () => ({
+      content: '<keywords>银色怀表</keywords>',
+      model: 'm', protocol: 'openai' as const, durationMs: 1,
+    }));
+    const aiGateway = {
+      complete,
+      testConnection: vi.fn(async () => ({ ok: true, latencyMs: 1, model: 'm' })),
+      fetchOpencodeGoUsage: vi.fn(async () => null),
+      getCallLogs: () => [],
+      clearCallLogs: () => {},
+      dispose: () => {},
+    } as unknown as IAiGateway;
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+    ]);
+
+    const withGateway = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({ keywordGenerationEnabled: true, keywordGenerationMaxAttempts: 1 }),
+        apiPresets: [makeApiPreset('p1', '预设一')],
+      }),
+      httpClient,
+      aiGateway,
+    });
+    await withGateway.syncChronicleIndex({ chatId: 'chat-kw', isolationKey: '', catalog });
+    capturedInputs.length = 0;
+    const searched = await withGateway.search({
+      chatId: 'chat-kw', isolationKey: '', query: '去赴约', recentContext: '用户: 出发',
+    });
+    expect(searched.ok).toBe(true);
+    expect(searched.hits[0]?.rowKey).toBe('r1');
+    expect(capturedInputs.at(-1)?.[0]).toContain('去赴约\n关键词：银色怀表');
+
+    const withoutGateway = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({ keywordGenerationEnabled: true, keywordGenerationMaxAttempts: 1 }),
+      }),
+      httpClient,
+      indexStore: new VectorIndexStore({ externalStore: createFilesBackedStore().store }),
+    });
+    await withoutGateway.syncChronicleIndex({ chatId: 'chat-kw2', isolationKey: '', catalog });
+    capturedInputs.length = 0;
+    const plain = await withoutGateway.search({ chatId: 'chat-kw2', isolationKey: '', query: '去赴约' });
+    expect(plain.ok).toBe(true);
+    expect(capturedInputs.at(-1)?.[0]).toBe('去赴约');
+  });
+});
+
+// ─── Min-rows gate, TopK budget, dedupe, forceRebuild ────────────────────────
+
+describe('search gates and budgets', () => {
+  function createEmbeddingFetch() {
+    const inputs: string[][] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      inputs.push(parsed.input);
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    return { fetchMock, inputs };
+  }
+
+  it('below min-rows returns below_min_rows without any embedding spend', async () => {
+    const { fetchMock, inputs } = createEmbeddingFetch();
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({ summaryIndexKeywordMinRows: 5 }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+      ['r2', '午', '酒馆', '馆中休憩', 'E002', '众人在老酒馆歇脚', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-min', isolationKey: '', catalog });
+    const callsAfterSync = inputs.length;
+    const result = await service.search({ chatId: 'chat-min', isolationKey: '', query: '银色怀表' });
+    expect(result.ok).toBe(true);
+    expect(result.hits).toEqual([]);
+    expect((result as { skippedReason?: string }).skippedReason).toBe('below_min_rows');
+    expect(inputs.length).toBe(callsAfterSync);
+  });
+
+  it('excludeRowKeys keeps fixed rows out of ranking so they cannot consume TopK', async () => {
+    const { fetchMock } = createEmbeddingFetch();
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({ topK: 1, minScore: 0 }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+      ['r2', '午', '码头', '灯塔信号', 'E002', '海边灯塔亮起信号灯', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-topk', isolationKey: '', catalog });
+    // Dense best for 怀表 query is r1; excluding it (recent fixed) leaves r2
+    // to fill the single TopK slot instead of the slot vanishing/shrinking.
+    const result = await service.search({
+      chatId: 'chat-topk', isolationKey: '', query: '银色怀表', excludeRowKeys: ['r1'],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.hits).toHaveLength(1);
+    expect(result.hits.some(h => h.rowKey === 'r1')).toBe(false);
+  });
+
+  it('8s dedupe returns cached hits without a second embedding call; bypass re-embeds', async () => {
+    const { fetchMock, inputs } = createEmbeddingFetch();
+    let now = 10_000;
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+      clock: { now: () => now },
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-dedupe', isolationKey: '', catalog });
+    const afterSync = inputs.length;
+    const first = await service.search({ chatId: 'chat-dedupe', isolationKey: '', query: '银色怀表' });
+    expect(first.hits[0]?.rowKey).toBe('r1');
+    expect(inputs.length).toBe(afterSync + 1);
+
+    now += 1000;
+    const second = await service.search({ chatId: 'chat-dedupe', isolationKey: '', query: '银色怀表' });
+    expect(second.hits.map(h => h.rowKey)).toEqual(first.hits.map(h => h.rowKey));
+    expect(inputs.length).toBe(afterSync + 1);
+
+    const bypassed = await service.search({
+      chatId: 'chat-dedupe', isolationKey: '', query: '银色怀表', bypassDedupe: true,
+    });
+    expect(bypassed.ok).toBe(true);
+    expect(inputs.length).toBe(afterSync + 2);
+  });
+
+  it('forceRebuild reuses unchanged vectors instead of re-embedding every row', async () => {
+    const { fetchMock, inputs } = createEmbeddingFetch();
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+      ['r2', '午', '码头', '灯塔信号', 'E002', '海边灯塔亮起信号灯', ''],
+    ]);
+    const first = await service.syncChronicleIndex({ chatId: 'chat-force', isolationKey: '', catalog });
+    expect(first.indexedRows).toBe(2);
+    const afterFirst = inputs.length;
+    const rebuilt = await service.syncChronicleIndex({
+      chatId: 'chat-force', isolationKey: '', catalog, forceRebuild: true,
+    });
+    expect(rebuilt.ok).toBe(true);
+    expect(rebuilt.indexedRows).toBe(0);
+    expect(rebuilt.skippedRows).toBe(2);
+    expect(inputs.length).toBe(afterFirst);
+  });
+});
+
+// ─── Archive sentence chunking + batch budgets ───────────────────────────────
+
+describe('archive chunking and batch budgets', () => {
+  it('chunkTextBySentenceCount groups sentences per baseline', () => {
+    expect(chunkTextBySentenceCount('一。二！三？四；五', 2)).toEqual(['一。二！', '三？四；', '五']);
+    expect(chunkTextBySentenceCount('', 2)).toEqual([]);
+  });
+
+  it('sentence chunking creates multiple chunks per row and maxRows budget splits requests', async () => {
+    const batchSizes: number[] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      batchSizes.push(parsed.input.length);
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({
+          summaryIndexChunkChronicleBySentence: true,
+          summaryChunkSentenceCount: 2,
+          summaryIndexArchiveMaxConcurrency: 1,
+          summaryIndexArchiveEmbeddingConcurrency: 1,
+        }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '摘要一', 'E001', '第一句。第二句。第三句。第四句。', ''],
+    ]);
+    const sync = await service.syncChronicleIndex({ chatId: 'chat-chunk', isolationKey: '', catalog });
+    expect(sync.ok).toBe(true);
+    const chunks = service.getScopeChunks('chat-chunk', '');
+    // 概要 + 纪要正文 sentences grouped by 2 -> 3 chunks for the single row.
+    expect(chunks.length).toBe(3);
+    expect(new Set(chunks.map(c => c.rowKey))).toEqual(new Set(['r1']));
+    expect(batchSizes).toEqual([1, 1, 1]);
+
+    const searched = await service.search({ chatId: 'chat-chunk', isolationKey: '', query: '第三句' });
+    expect(searched.hits.filter(h => h.rowKey === 'r1')).toHaveLength(1);
+  });
+
+  it('character budget splits embedding requests even when row budget allows more', async () => {
+    const batchSizes: number[] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      batchSizes.push(parsed.input.length);
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({
+          summaryIndexArchiveMaxConcurrency: 30,
+          summaryIndexArchiveMaxInputChars: 4,
+          summaryIndexArchiveEmbeddingConcurrency: 1,
+        }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起银色怀表', 'E001', '主角拾起银色怀表并立下约定', ''],
+      ['r2', '午', '码头', '灯塔信号', 'E002', '海边灯塔亮起信号灯照亮航道', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-chars', isolationKey: '', catalog });
+    // Each labeled row text exceeds 4 chars, so each request holds one row.
+    expect(batchSizes).toEqual([1, 1]);
+  });
+});
+
+// ─── Long-query truncation retry ─────────────────────────────────────────────
+
+describe('long query truncation retry', () => {
+  it('embedding failure on a >300 char query retries truncated once and succeeds', async () => {
+    const seenInputLengths: number[] = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      const first = parsed.input[0] ?? '';
+      seenInputLengths.push(first.length);
+      if (first.length > 300) {
+        return new Response('input too long', { status: 400, statusText: 'Bad Request' });
+      }
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '灯塔', '灯塔信号', 'E001', '海边灯塔亮起信号灯', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-long', isolationKey: '', catalog });
+    seenInputLengths.length = 0;
+
+    const longQuery = `去灯塔看看${'细节描写'.repeat(80)}`;
+    expect(longQuery.length).toBeGreaterThan(300);
+    const result = await service.search({ chatId: 'chat-long', isolationKey: '', query: longQuery });
+    expect(result.ok).toBe(true);
+    expect(seenInputLengths.length).toBeGreaterThanOrEqual(2);
+    expect(seenInputLengths[seenInputLengths.length - 1]).toBeLessThanOrEqual(300);
+    expect(result.hits[0]?.rowKey).toBe('r1');
+  });
+
+  it('rerank failure on a long query retries with the truncated query', async () => {
+    const rerankQueryLengths: number[] = [];
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/embeddings')) {
+        const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+        return jsonResponse({
+          data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+        });
+      }
+      const parsed = JSON.parse(String(init?.body)) as { query: string; documents: string[] };
+      rerankQueryLengths.push(parsed.query.length);
+      if (parsed.query.length > 300) {
+        return new Response('query too long', { status: 400, statusText: 'Bad Request' });
+      }
+      return jsonResponse({
+        results: parsed.documents.map((doc, index) => ({
+          index,
+          relevance_score: doc.includes('信号灯') ? 0.97 : 0.15,
+        })),
+      });
+    });
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({
+          topK: 1,
+          rerankEnabled: true,
+          rerankEndpoint: 'https://api.example.com/v1',
+          rerankModel: 'rerank-v1',
+        }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+      ['r2', '夜', '灯塔', '灯塔信号', 'E002', '海边灯塔亮起信号灯', ''],
+      ['r3', '夜', '灯塔', '旧码头', 'E003', '灯塔旁的旧码头', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-rlong', isolationKey: '', catalog });
+    const longQuery = `查灯塔${'背景信息'.repeat(80)}`;
+    const result = await service.search({ chatId: 'chat-rlong', isolationKey: '', query: longQuery });
+    expect(result.ok).toBe(true);
+    expect(result.hits[0]?.rerankScore).toBeCloseTo(0.97, 6);
+    expect(rerankQueryLengths[rerankQueryLengths.length - 1]).toBeLessThanOrEqual(300);
+  });
+});
+
+// ─── BM25 sparse inclusion + config normalization ────────────────────────────
+
+describe('BM25 and config normalization', () => {
+  it('BM25-only matches survive the dense minScore gate through fusion', () => {
+    const chunks: VectorChunkRecord[] = [
+      {
+        chunkId: 's:r1', rowKey: 'r1', rowOrder: 0,
+        text: '主角在森林拾起银色怀表', textHash: 'h1',
+        vector: new Float32Array([0, 1]),
+      },
+      {
+        chunkId: 's:r2', rowKey: 'r2', rowOrder: 1,
+        text: '完全无关的航海记录', textHash: 'h2',
+        vector: new Float32Array([0, 1]),
+      },
+    ];
+    const hits = rankHybridHits({
+      query: '银色怀表',
+      queryVector: new Float32Array([1, 0]),
+      chunks,
+      topK: 5,
+      minScore: 0.9,
+      vectorWeight: 0.7,
+      lexicalWeight: 0.3,
+    });
+    expect(hits.map(h => h.rowKey)).toEqual(['r1']);
+  });
+
+  it('normalize clamps candidateLimit >= topK, minRows >= 1, and fills keyword/archive defaults', () => {
+    const normalized = normalizeVectorMemoryConfig({
+      topK: 300,
+      recallCandidateLimit: 10,
+      summaryIndexKeywordMinRows: 0,
+      summaryIndexArchiveMaxInputChars: 999999999,
+    });
+    expect(normalized.recallCandidateLimit).toBe(300);
+    expect(normalized.summaryIndexKeywordMinRows).toBe(1);
+    expect(normalized.summaryIndexArchiveMaxInputChars).toBeLessThanOrEqual(1000000);
+    expect(normalized.keywordGenerationEnabled).toBe(false);
+    expect(normalized.keywordGenerationMaxAttempts).toBe(3);
+    expect(normalized.keywordContextPairCount).toBe(1);
+    expect(normalized.keywordPromptGroup.length).toBeGreaterThan(0);
+    expect(normalized.bm25CandidateLimit).toBe(1000);
+    expect(normalized.rrfK).toBe(60);
+    expect(normalized.summaryChunkSentenceCount).toBe(2);
+    expect(normalized.summaryIndexArchiveMaxConcurrency).toBe(30);
+    expect(normalized.rerankInstruction).toContain('相关性');
+    expect(validateVectorMemoryConfig(normalized)).not.toContain('recallCandidateLimit 不能小于 topK');
+
+    const errors = validateVectorMemoryConfig(normalizeVectorMemoryConfig({
+      enabled: true,
+      rerankEndpoint: 'https://rerank.example.com/v1',
+    }));
+    expect(errors).toContain('缺少 embeddingEndpoint');
+    expect(errors).toContain('rerankEndpoint 和 rerankModel 必须同时填写或同时留空');
+  });
+
+  it('non-default vectorNamespace partitions the scope while default keeps the legacy shape', () => {
+    expect(normalizeVectorScope('chat-1', 'slotA')).toBe('chat-1::slotA');
+    expect(normalizeVectorScope('chat-1', 'slotA', 'default')).toBe('chat-1::slotA');
+    expect(normalizeVectorScope('chat-1', 'slotA', 'archive')).toBe('archive::chat-1::slotA');
+  });
+});
+
+// ─── Sheet selection and row counting ────────────────────────────────────────
+
+describe('chronicle sheet selection', () => {
+  it('prefers a coded custom sheet over a name-only outline sheet and counts only valid rows', () => {
+    const outlineSheet = createEmptySheet({
+      uid: 'sheet_outline',
+      name: '大纲表',
+      headers: ['row_id', '叙述'],
+      orderNo: 0,
+    });
+    outlineSheet.content = [
+      ['row_id', '叙述'],
+      ['o1', '大纲内容不该被索引'],
+    ];
+    const customSheet = createEmptySheet({
+      uid: 'sheet_custom',
+      name: '编年记录',
+      headers: ['row_id', '编码索引', '概要', '纪要'],
+      orderNo: 1,
+    });
+    customSheet.content = [
+      ['row_id', '编码索引', '概要', '纪要'],
+      ['r1', 'E001', '拾起怀表', '主角拾起银色怀表'],
+      ['r2', '', '', ''],
+      ['r3', 'E003', '灯塔信号', '海边灯塔亮起信号灯'],
+    ];
+    const catalog: TableCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 99 },
+        },
+      },
+      sheet_outline: outlineSheet,
+      sheet_custom: customSheet,
+    };
+
+    const extracted = extractChronicleRows(catalog);
+    expect(extracted.sourceTableKey).toBe('sheet_custom');
+    expect(extracted.rows.map(r => r.rowKey)).toEqual(['r1', 'r3']);
+    expect(extracted.rows[0]?.summary).toBe('拾起怀表');
+    expect(extracted.rows[0]?.indexCode).toBe('E001');
+    expect(countChronicleRows(catalog)).toBe(2);
+  });
+});
+
+// ─── Type-level sanity for extended config flowing into HTTP client ──────────
+
+describe('extended config plumbing', () => {
+  it('VectorMemoryConfig-typed client accepts the extended config shape', async () => {
+    const config: VectorMemoryConfig = normalizeVectorMemoryConfig(baseVectorConfig());
+    expect(config.topK).toBe(5);
+    const client = new VectorHttpClient({
+      fetchFn: (async () => jsonResponse({ data: [{ index: 0, embedding: [1, 0] }] })) as unknown as typeof fetch,
+    });
+    const vectors = await client.embedTexts(['x'], config);
+    expect(vectors[0]?.length).toBe(2);
+  });
+});

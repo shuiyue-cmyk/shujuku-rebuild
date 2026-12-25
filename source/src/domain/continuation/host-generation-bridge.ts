@@ -29,7 +29,14 @@ export interface ContinuationBridgePendingTurn {
   readonly autoNextStage: boolean;
   readonly maxAutomaticStages: number;
   readonly loopDelaySeconds: number;
+  /** Automatic stages already completed in the current run (preferred over stageIndex for the cap). */
+  readonly autoStagesCompleted?: number;
 }
+
+export type ContinuationTurnOutcomeEvent =
+  | { readonly action: 'confirmed'; readonly turn: ContinuationBridgePendingTurn; readonly messageIndex?: number }
+  | { readonly action: 'retry_scheduled'; readonly turn: ContinuationBridgePendingTurn; readonly reason: 'missing_tags' | 'short_generation' }
+  | { readonly action: 'exhausted'; readonly turn: ContinuationBridgePendingTurn; readonly reason: 'missing_tags' | 'short_generation' | 'stopped' };
 
 export interface ContinuationGenerationEventContext {
   readonly chatId?: string;
@@ -43,6 +50,10 @@ export interface ContinuationGenerationEndedOptions extends ContinuationGenerati
   readonly messageIndex?: number;
   readonly generatedText?: string;
   readonly tokenCount?: number;
+  /** How many times to re-read the latest AI floor while it materializes (default 3). */
+  readonly materializeRetries?: number;
+  /** Delay between materialize re-reads in ms (default 100). */
+  readonly materializeDelayMs?: number;
 }
 
 export type ContinuationGenerationEndedOutcome =
@@ -118,7 +129,26 @@ export class ContinuationHostGenerationBridge {
 
   private readonly claimsByChat = new Map<string, ActiveClaimState>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly outcomeListeners = new Set<(event: ContinuationTurnOutcomeEvent) => void>();
   private seqCounter = 0;
+
+  private emitOutcome(event: ContinuationTurnOutcomeEvent): void {
+    for (const listener of Array.from(this.outcomeListeners)) {
+      try {
+        listener(event);
+      } catch {
+        // Listener faults must never break bridge event handling.
+      }
+    }
+  }
+
+  /** Subscribes to confirmed/retry/exhausted outcomes; returns an unsubscribe function. */
+  subscribeTurnOutcome(listener: (event: ContinuationTurnOutcomeEvent) => void): () => void {
+    this.outcomeListeners.add(listener);
+    return () => {
+      this.outcomeListeners.delete(listener);
+    };
+  }
 
   constructor(options: ContinuationHostGenerationBridgeOptions = {}) {
     this.host = options.host;
@@ -180,6 +210,7 @@ export class ContinuationHostGenerationBridge {
       return { action: 'ignored' };
     }
     this.claimsByChat.delete(key);
+    this.emitOutcome({ action: 'exhausted', turn: claim.turn, reason: 'stopped' });
     await this.onTurnExhausted?.(claim.turn, 'stopped');
     return { action: 'exhausted', reason: 'stopped', retryCount: claim.turn.retryCount };
   }
@@ -197,7 +228,7 @@ export class ContinuationHostGenerationBridge {
     const turn = claim.turn;
     const text = options.generatedText !== undefined
       ? options.generatedText
-      : this.readLatestAiText(options.messageIndex);
+      : await this.readLatestAiTextWithMaterializeRetry(options);
 
     // 1. Validate loopTags
     if (!validateContinuationLoopTags(text, turn.loopTags)) {
@@ -221,10 +252,18 @@ export class ContinuationHostGenerationBridge {
 
     // Valid generation: confirm turn
     this.claimsByChat.delete(key);
+    this.emitOutcome({
+      action: 'confirmed',
+      turn,
+      ...(options.messageIndex !== undefined ? { messageIndex: options.messageIndex } : {}),
+    });
     await this.onTurnConfirmed?.(turn, options.messageIndex);
 
     const withinStageCap =
-      turn.maxAutomaticStages <= 0 || turn.stageIndex + 1 <= turn.maxAutomaticStages;
+      turn.maxAutomaticStages <= 0 ||
+      (turn.autoStagesCompleted !== undefined
+        ? turn.autoStagesCompleted < turn.maxAutomaticStages
+        : turn.stageIndex + 1 <= turn.maxAutomaticStages);
     const autoContinue = turn.autoNextStage && withinStageCap;
     const delayMs = Math.max(0, Math.round(turn.loopDelaySeconds * 1000));
 
@@ -252,6 +291,49 @@ export class ContinuationHostGenerationBridge {
     this.claimsByChat.clear();
   }
 
+  /**
+   * Subscribes this bridge directly to host generation events and returns a
+   * detach function. Preferred wiring is via `HostEventRouter` (single event
+   * consumer); this exists for standalone/embedder use.
+   */
+  attachToHostEvents(): () => void {
+    if (!this.host) return () => undefined;
+    const offStarted = this.host.onHostEvent('GENERATION_STARTED', () => {
+      this.onGenerationStarted({});
+    });
+    const offStopped = this.host.onHostEvent('GENERATION_STOPPED', () => {
+      void this.onGenerationStopped({});
+    });
+    const offEnded = this.host.onHostEvent('GENERATION_ENDED', (...args: unknown[]) => {
+      const data = args[0];
+      const endedOptions: ContinuationGenerationEndedOptions =
+        data !== null && typeof data === 'object'
+          ? (data as ContinuationGenerationEndedOptions)
+          : {};
+      void this.onGenerationEnded(endedOptions);
+    });
+    return () => {
+      offStarted();
+      offStopped();
+      offEnded();
+    };
+  }
+
+  private async readLatestAiTextWithMaterializeRetry(
+    options: ContinuationGenerationEndedOptions,
+  ): Promise<string> {
+    const retries = Math.max(0, Math.floor(options.materializeRetries ?? 3));
+    const delayMs = Math.max(0, Math.floor(options.materializeDelayMs ?? 100));
+    let text = this.readLatestAiText(options.messageIndex);
+    for (let attempt = 0; attempt < retries && text.length === 0; attempt += 1) {
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => { setTimeout(resolve, delayMs); });
+      }
+      text = this.readLatestAiText(options.messageIndex);
+    }
+    return text;
+  }
+
   private readLatestAiText(messageIndex?: number): string {
     const chat = this.host?.getChat();
     if (!Array.isArray(chat) || chat.length === 0) return '';
@@ -276,6 +358,7 @@ export class ContinuationHostGenerationBridge {
     const nextRetry = turn.retryCount + 1;
     if (nextRetry > turn.generationRetryLimit) {
       this.claimsByChat.delete(key);
+      this.emitOutcome({ action: 'exhausted', turn, reason });
       await this.onTurnExhausted?.(turn, reason);
       return { action: 'exhausted', reason, retryCount: turn.retryCount };
     }
@@ -289,18 +372,34 @@ export class ContinuationHostGenerationBridge {
     claim.generationSeq = null;
     const delayMs = Math.max(0, Math.round(turn.retryDelaySeconds * 1000));
 
+    this.emitOutcome({ action: 'retry_scheduled', turn: updatedTurn, reason });
     await this.onTurnRetry?.(updatedTurn, reason);
 
-    const runRetry = async (): Promise<void> => {
-      if (!this.claimsByChat.has(key)) return;
-      if (this.host) {
-        try {
-          await this.host.deleteLastMessage();
-        } catch {
-          // Host delete failure still proceeds to regenerate attempt if configured
-        }
-        this.host.triggerRegenerate?.();
+    // Without a host regenerate path the claim would hang forever; fail loud
+    // as exhausted instead (a host-less bridge leaves retry to its driver).
+    if (this.host && typeof this.host.triggerRegenerate !== 'function') {
+      this.claimsByChat.delete(key);
+      this.emitOutcome({ action: 'exhausted', turn: updatedTurn, reason });
+      await this.onTurnExhausted?.(updatedTurn, reason);
+      return { action: 'exhausted', reason, retryCount: updatedTurn.retryCount };
+    }
+
+    const runRetry = async (): Promise<boolean> => {
+      if (!this.claimsByChat.has(key)) return false;
+      if (!this.host) return true;
+      try {
+        await this.host.deleteLastMessage();
+      } catch {
+        // Host delete failure still proceeds to regenerate attempt if configured
       }
+      const regenerated = this.host.triggerRegenerate?.();
+      if (regenerated === false) {
+        this.claimsByChat.delete(key);
+        this.emitOutcome({ action: 'exhausted', turn: updatedTurn, reason });
+        await this.onTurnExhausted?.(updatedTurn, reason);
+        return false;
+      }
+      return true;
     };
 
     if (delayMs > 0) {
@@ -316,4 +415,107 @@ export class ContinuationHostGenerationBridge {
 
     return { action: 'retry_scheduled', reason, retryCount: nextRetry, delayMs };
   }
+}
+
+export interface HostGenerationTurnWaitResult {
+  readonly ok: boolean;
+  readonly output?: string;
+  readonly error?: string;
+  /** True when the bridge already exhausted its retry budget — runners must not retry again. */
+  readonly nonRetryable?: boolean;
+}
+
+/**
+ * Waits for one armed bridge turn to confirm or exhaust. Safe against a
+ * pre-aborted signal (cleanup is initialized before any early exit — no TDZ)
+ * and keeps waiting across `retry_scheduled` regenerations.
+ */
+export function waitForPendingTurnOutcome(
+  bridge: ContinuationHostGenerationBridge,
+  turn: ContinuationBridgePendingTurn,
+  signal?: AbortSignal,
+): Promise<HostGenerationTurnWaitResult> {
+  return new Promise<HostGenerationTurnWaitResult>((resolve) => {
+    let settled = false;
+    let unsubscribe: () => void = () => undefined;
+
+    // Function declarations are hoisted/initialized first, so cleanup can
+    // never hit a TDZ even when the signal is already aborted on entry.
+    function cleanup(): void {
+      unsubscribe();
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+
+    function finish(result: HostGenerationTurnWaitResult): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    }
+
+    function onAbort(): void {
+      bridge.invalidateChat(turn.chatId);
+      finish({ ok: false, error: 'Continuation turn aborted', nonRetryable: true });
+    }
+
+    unsubscribe = bridge.subscribeTurnOutcome((event) => {
+      if (event.turn.attemptId !== turn.attemptId || event.turn.sessionId !== turn.sessionId) return;
+      if (event.action === 'retry_scheduled') return; // bridge is regenerating; keep waiting
+      if (event.action === 'confirmed') {
+        finish({ ok: true });
+        return;
+      }
+      finish({
+        ok: false,
+        error: event.reason === 'stopped'
+          ? 'Host generation stopped by user'
+          : `Host generation invalid after retries (${event.reason})`,
+        nonRetryable: true,
+      });
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
+  });
+}
+
+/**
+ * Sends one continuation instruction through the host send box. Returns false
+ * when the TT host exposes no usable send path (bare TT without input/send).
+ */
+export function sendInstructionViaHost(host: IHostGateway, instruction: string): boolean {
+  if (typeof host.setSendTextareaValue !== 'function' || typeof host.triggerSend !== 'function') {
+    return false;
+  }
+  const set = host.setSendTextareaValue(instruction);
+  if (set === false) return false;
+  return host.triggerSend() !== false;
+}
+
+/**
+ * Arms one bridge turn, sends its instruction via the host, and waits for the
+ * host generation outcome. This is the single turn driver runners should use
+ * instead of per-turn ad-hoc bridge/listener wiring.
+ */
+export async function executeHostGenerationTurn(
+  host: IHostGateway,
+  bridge: ContinuationHostGenerationBridge,
+  turn: ContinuationBridgePendingTurn,
+  instruction: string,
+  signal?: AbortSignal,
+): Promise<HostGenerationTurnWaitResult> {
+  if (signal?.aborted) {
+    return { ok: false, error: 'Continuation turn aborted', nonRetryable: true };
+  }
+  bridge.armPendingTurn(turn);
+  if (!sendInstructionViaHost(host, instruction)) {
+    bridge.invalidateChat(turn.chatId);
+    return { ok: false, error: 'Host input unavailable for continuation turn', nonRetryable: true };
+  }
+  return waitForPendingTurnOutcome(bridge, turn, signal);
 }

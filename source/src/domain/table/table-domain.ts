@@ -34,8 +34,6 @@ import {
 import { normalizeSqlStructure, splitSqlStatements } from '../../core/sql-normalizer';
 import {
   createEmptySheet,
-  deepCloneSheet,
-  deepCloneTableCatalog,
   getSortedSheets,
   isSheetKey,
   type TableCatalog,
@@ -74,6 +72,8 @@ import {
 } from '../../infra/sqlite/schema-hydrator';
 import type {
   AiChatMessage,
+  AiCompletionResult,
+  AiToolCall,
   FillGroupPlan,
   IAiGateway,
   ISettingsDomain,
@@ -86,7 +86,13 @@ import type {
   TableUpdateEvent,
 } from '../contracts';
 import type { IWorldbookDomain, WorldbookReadConfig, WorldbookSourceMode } from '../m4-contracts';
-import { buildFillGroupPlans } from './fill-planner';
+import {
+  buildFillGroupPlans,
+  getAiMessageIndices,
+  getMessageIndexAtAiFloorCount,
+  resolveEffectiveAiFloorCount,
+  resolveSheetSkipFloors,
+} from './fill-planner';
 import {
   buildTableFillMessages,
   parseBoundaryRulePairs,
@@ -96,18 +102,31 @@ import {
   buildFlightModeBigSummarySheet,
   canEnableFlightMode,
   createDisabledFlightModeState,
+  filterFlightModeHiddenRows,
   findChronicleSheetKey,
+  fingerprintExpectedEnabledFlightTemplate,
+  fingerprintFlightTemplateDefinitions,
   FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY,
   FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME,
   FLIGHT_MODE_META_FIELD,
   getHiddenChronicleRowIdsAfterBigSummaryInsert,
   normalizeFlightModeState,
+  parseLegacyFlightTemplateCatalog,
   type FlightModeState,
   type FlightModeTransitionResult,
 } from './flight-mode';
+import { cloneCatalogPreservingExtras, cloneSheetPreservingExtras } from './sheet-extras';
 import {
+  buildTableFillNativeTools,
   extractTableEditBlocks,
+  extractTableEditBlocksFromNativeToolCalls,
+  formatTableFillToolResponse,
+  isTableFillDoneArguments,
+  parseTableFillToolArguments,
+  TABLE_FILL_DONE_TOOL_NAME,
+  TABLE_SQL_TOOL_NAME,
   validateSqlTargetTables,
+  type NativeToolCallLike,
   type ParsedDslCommand,
 } from './sql-response-parser';
 import {
@@ -146,6 +165,15 @@ export interface TableDomainServiceOptions {
   readonly logger?: Logger;
 }
 
+export interface FillBatchWaveContext {
+  readonly waveIndex: number;
+  /** Inclusive message-index window of this wave's AI floors (backlog chunk). */
+  readonly minContextMessageIndex: number;
+  readonly maxContextMessageIndex: number;
+  /** AI-floor ordinal (1-based count) this wave fills through, after success. */
+  readonly filledThroughAiFloorCount: number;
+}
+
 export interface RunFillBatchRequest {
   readonly mode?: 'auto' | 'manual' | 'group' | 'catch_up';
   readonly targetSheetKeys?: readonly string[];
@@ -153,7 +181,17 @@ export interface RunFillBatchRequest {
   readonly messageIndex?: number;
   readonly source?: UdbV3MutationSource;
   readonly signal?: AbortSignal;
-  readonly buildMessages?: (group: FillGroupPlan, catalog: TableCatalog) => readonly AiChatMessage[] | Promise<readonly AiChatMessage[]>;
+  /**
+   * Custom message builder (legacy Wave-3/4 compat). Receives the wave
+   * context as a third argument; when omitted, the unified
+   * `buildFillMessages` pipeline (flight projection, template vars, persona,
+   * `$6`/`$9`, legacy extract/exclude tags) is used for every wave.
+   */
+  readonly buildMessages?: (
+    group: FillGroupPlan,
+    catalog: TableCatalog,
+    wave: FillBatchWaveContext,
+  ) => readonly AiChatMessage[] | Promise<readonly AiChatMessage[]>;
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly presetId?: string;
@@ -161,7 +199,54 @@ export interface RunFillBatchRequest {
   readonly maxRetries?: number;
   readonly discardUnauthorizedTableEdits?: boolean;
   readonly minResponseLength?: number;
+  /** Manual extra hint (`$8`) forwarded to the unified message builder. */
+  readonly extraHint?: string;
+  /** Context-depth override forwarded to the unified message builder. */
+  readonly contextDepth?: number;
+  /** Forces streaming on/off; streaming disables native-tool mounting (legacy gate). */
+  readonly stream?: boolean;
+  /** Overrides the `tableFillNativeToolsEnabled` profile section. */
+  readonly nativeToolsEnabled?: boolean;
+  /**
+   * Auto-mode `skipFloors` override. When omitted in auto mode, the maximum
+   * per-sheet skip among the group's sheets is used; skipped trailing AI
+   * floors are excluded from every wave window.
+   */
+  readonly skipFloors?: number;
+  /**
+   * Per-sheet last-tracked AI-floor counts. When supplied (auto mode), the
+   * fill walks the full unfilled backlog in `batchSize` waves instead of
+   * only the latest context window. Sheets missing from the map start at 0.
+   */
+  readonly sheetLastTrackedAiFloorMap?: Readonly<Record<string, number>>;
 }
+
+/**
+ * Options for the unified fill-message pipeline (`buildFillMessages`).
+ * Manual fill / catch-up callers SHOULD use this instead of hand-assembling
+ * prompts so persona, `$6` plot history, `$9` non-DB worldbook, physical
+ * table names, legacy extract/exclude tag rules, flight-mode hidden rows,
+ * and `core/template-vars` evaluation behave identically to auto-fill.
+ */
+export interface BuildFillMessagesOptions {
+  readonly extraHint?: string;
+  readonly contextDepth?: number;
+  readonly maxContextMessageIndex?: number;
+  readonly minContextMessageIndex?: number;
+  readonly nativeToolsEnabled?: boolean;
+  readonly seedContent?: string;
+  /** Pre-collected worldbook texts; when both are provided, collection is skipped. */
+  readonly worldbookText?: string;
+  readonly nonDbWorldbookText?: string;
+  readonly charCardPromptOverride?: unknown;
+}
+
+interface WorldbookCollectCacheEntry {
+  readonly worldbookText: string;
+  readonly nonDbWorldbookText: string;
+}
+
+type WorldbookCollectCache = Map<string, Promise<WorldbookCollectCacheEntry>>;
 
 export interface BatchRowUpdateItem {
   readonly rowId: string;
@@ -171,6 +256,17 @@ export interface BatchRowUpdateItem {
 export interface PruneFramesResult {
   readonly prunedCount: number;
   readonly promotedBoundaryIndex: number | null;
+  /** Buffer layers applied by the retain gate (legacy: 20, unless forced). */
+  readonly bufferLayers?: number;
+}
+
+export const RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS = 20;
+
+export interface PruneFramesOptions {
+  /** Override the legacy 20-layer buffer between boundary rotations. */
+  readonly bufferLayers?: number;
+  /** Bypass the buffer gate (explicit/manual cleanup). */
+  readonly force?: boolean;
 }
 
 const MISSING_TABLE_EDIT_ERROR = 'AI响应中未找到完整有效的 <tableEdit> 标签';
@@ -181,6 +277,16 @@ export interface RunFillBatchResult {
   readonly epoch: EpochToken;
   readonly groupsProcessed: number;
   readonly results: readonly TableSqlApplyResult[];
+  /** True when the batch stopped because the caller aborted (not an AI/SQL failure). */
+  readonly aborted?: boolean;
+  /**
+   * Skip-adjusted AI-floor count each target sheet was filled through.
+   * Host schedulers must persist THIS (not the raw total) as the tracked
+   * watermark, or skipped floors would be permanently marked filled.
+   */
+  readonly filledThroughAiFloorCountBySheet?: Readonly<Record<string, number>>;
+  /** Effective (skip-adjusted) AI-floor ceiling used for this batch, per sheet. */
+  readonly effectiveAiFloorCountBySheet?: Readonly<Record<string, number>>;
 }
 
 export interface RepairCatalogResult {
@@ -429,44 +535,117 @@ function applyDslRowData(
   }
 }
 
-function resolveSpecialIndexLocksForScope(
+/**
+ * Resolves special-index locks for one scope, MERGING the legacy flat
+ * format (`{ [sheetKey]: boolean }`, written by the visualizer) with the
+ * canonical two-level format (`specialIndexLocks[scopeKey][sheetKey]`).
+ * Scoped entries win per sheet; flat entries fill the gaps instead of being
+ * discarded (previously any scoped write silently swallowed flat unlocks).
+ */
+export function resolveSpecialIndexLocksForScope(
   rawLocks: Readonly<Record<string, boolean | Readonly<Record<string, boolean>>>> | undefined,
   scopeKey: string,
 ): Record<string, boolean> {
   if (!rawLocks || !isPlainObject(rawLocks)) {
     return {};
   }
+  const out: Record<string, boolean> = {};
+  // Flat legacy layer first…
+  for (const [key, val] of Object.entries(rawLocks)) {
+    if (typeof val === 'boolean') {
+      out[key] = val;
+    }
+  }
+  // …then the scoped layer overrides per sheet.
   const scoped = rawLocks[scopeKey];
   if (isPlainObject(scoped)) {
-    const out: Record<string, boolean> = {};
     for (const [sheetKey, val] of Object.entries(scoped)) {
       if (typeof val === 'boolean') {
         out[sheetKey] = val;
       }
     }
-    return out;
   }
-  // Backwards-compatible flat legacy format: `{ [sheetKey]: boolean }`
-  const flat: Record<string, boolean> = {};
-  for (const [key, val] of Object.entries(rawLocks)) {
-    if (typeof val === 'boolean') {
-      flat[key] = val;
-    }
-  }
-  return flat;
+  return out;
 }
 
-function parseWorldbookReadConfigFromSection(raw: unknown): WorldbookReadConfig | null {
+/**
+ * Canonical `discardUnauthorizedTableEditsEnabled` read: default TRUE
+ * (`!== false`, matching `d681465c` and the settings UI), so a fresh profile
+ * that never touched the toggle discards unauthorized statements instead of
+ * failing the whole batch.
+ */
+export function resolveDiscardUnauthorizedTableEdits(
+  sections: Readonly<Record<string, unknown>> | undefined,
+  override?: boolean,
+): boolean {
+  if (override !== undefined) return override;
+  return sections?.['discardUnauthorizedTableEditsEnabled'] !== false;
+}
+
+/**
+ * Canonical `tableFillMinResponseLength` read: the normalized
+ * `autoFill.minResponseLength` is the single source of truth (the legacy
+ * flat `sections.tableFillMinResponseLength` key is migrated there by
+ * settings normalization and must never shadow newer UI writes).
+ */
+export function resolveTableFillMinResponseLength(
+  autoFillMinResponseLength: number | undefined,
+  sections: Readonly<Record<string, unknown>> | undefined,
+): number {
+  if (autoFillMinResponseLength !== undefined && Number.isFinite(autoFillMinResponseLength)) {
+    return Math.max(0, Math.floor(autoFillMinResponseLength));
+  }
+  const raw = sections?.['tableFillMinResponseLength'];
+  const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
+
+/**
+ * Canonical `retainRecentLayers` read. Settings normalization keeps the
+ * top-level `sections.retainRecentLayers` and `sections.dataManagement.*`
+ * in sync (UI writes both); older nested containers
+ * (`storageSettings` / `dataSettings` / `tableSettings`) are honored as
+ * fallbacks so every reader agrees on one key priority.
+ */
+export function resolveRetainRecentLayers(
+  sections: Readonly<Record<string, unknown>> | undefined,
+): number {
+  if (!sections) return 0;
+  const candidates: unknown[] = [
+    sections['retainRecentLayers'],
+    isPlainObject(sections['dataManagement']) ? sections['dataManagement']['retainRecentLayers'] : undefined,
+    isPlainObject(sections['storageSettings']) ? sections['storageSettings']['retainRecentLayers'] : undefined,
+    isPlainObject(sections['dataSettings']) ? sections['dataSettings']['retainRecentLayers'] : undefined,
+    isPlainObject(sections['tableSettings']) ? sections['tableSettings']['retainRecentLayers'] : undefined,
+  ];
+  for (const candidate of candidates) {
+    const value = typeof candidate === 'number' ? candidate : typeof candidate === 'string' ? Number(candidate) : NaN;
+    if (Number.isFinite(value) && value > 0) return Math.floor(value);
+  }
+  return 0;
+}
+
+/**
+ * Shared parser for the persisted `worldbookConfig` section. The form-fill
+ * UI writes `source: 'character' | 'manual' | 'active'`; `'active'` (the
+ * currently-open chat's worldbook) maps to the read-scope `'chat'` mode —
+ * previously it silently fell back to `'character'`.
+ */
+export function parseWorldbookReadConfigFromSection(raw: unknown): WorldbookReadConfig | null {
   if (!isPlainObject(raw)) return null;
   const sourceRaw = typeof raw['source'] === 'string' ? raw['source'] : typeof raw['sourceMode'] === 'string' ? raw['sourceMode'] : 'character';
   const sourceMode: WorldbookSourceMode =
-    sourceRaw === 'manual' || sourceRaw === 'chat' || sourceRaw === 'character'
-      ? sourceRaw
-      : 'character';
+    sourceRaw === 'manual'
+      ? 'manual'
+      : sourceRaw === 'chat' || sourceRaw === 'active' || sourceRaw === 'current'
+        ? 'chat'
+        : 'character';
 
   const manualBooksRaw = raw['manualSelection'] ?? raw['manualBookNames'];
   const manualBookNames: string[] = [];
-  if (Array.isArray(manualBooksRaw)) {
+  if (typeof manualBooksRaw === 'string' && manualBooksRaw.trim()) {
+    manualBookNames.push(manualBooksRaw.trim());
+  } else if (Array.isArray(manualBooksRaw)) {
     for (const item of manualBooksRaw) {
       if (typeof item === 'string' && item.trim()) {
         manualBookNames.push(item.trim());
@@ -535,6 +714,8 @@ export class TableDomainService implements ITableDomain {
   };
 
   private chatMeta: UdbV3ChatMeta | null = null;
+  /** Identity anchor for `chatMeta` (same chat array's first message object), guards stale reads after a chat switch. */
+  private chatMetaFirstMessage: unknown = null;
   private physicalTableNames: Map<string, string> = new Map();
   private disposed = false;
 
@@ -604,6 +785,13 @@ export class TableDomainService implements ITableDomain {
     };
   }
 
+  /**
+   * Persists flight-mode state to the CURRENT chat's meta only
+   * (`chat[0].udb_v3_meta.scopedConfigs[isolationKey]`). Never mirrors into
+   * the cross-chat settings profile: a profile mirror combined with a
+   * fallback read made Chat A's archived template/hidden rows contaminate
+   * Chat B (legacy `d681465c` is chat-scoped for the same reason).
+   */
   private async persistFlightModeState(nextState: FlightModeState): Promise<void> {
     const chat = this.host.getChat();
     const isolationKey = this.state.isolationKey;
@@ -619,44 +807,92 @@ export class TableDomainService implements ITableDomain {
         [FLIGHT_MODE_META_FIELD]: existingMap,
       });
       this.chatMeta = this.metaStore.readChatMeta(chat);
-    }
-
-    if (this.settings) {
-      const activeIso = this.settings.getActiveIsolationCode();
-      await this.settings.withWrite(draft => {
-        const profile = draft.profiles[activeIso];
-        if (!profile) return;
-        const currentMap = isPlainObject(profile.sections[FLIGHT_MODE_META_FIELD])
-          ? { ...(profile.sections[FLIGHT_MODE_META_FIELD] as Record<string, unknown>) }
-          : {};
-        currentMap[isolationKey] = deepCloneValue(nextState);
-        profile.sections[FLIGHT_MODE_META_FIELD] = currentMap;
-      }).catch((err: unknown): void => {
-        this.logger.warn(
-          `[TableDomainService] Failed syncing flight mode state to profile view: ${toErrorMessage(err)}`,
-        );
-      });
+      this.chatMetaFirstMessage = chat[0];
     }
   }
 
-  getFlightModeState(): FlightModeState {
-    const chat = this.host.getChat();
-    const isolationKey = this.state.isolationKey;
+  private snapshotFlightScopedConfig(chat: ChatMessageRecord[]): Record<string, unknown> | null {
+    return this.metaStore.getScopedConfig(chat, this.state.isolationKey);
+  }
 
-    const scoped = this.metaStore.getScopedConfig(chat, isolationKey);
-    if (scoped && isPlainObject(scoped[FLIGHT_MODE_META_FIELD])) {
+  private restoreFlightScopedConfig(
+    chat: ChatMessageRecord[],
+    snapshot: Record<string, unknown> | null,
+  ): void {
+    const isolationKey = this.state.isolationKey;
+    const current = this.metaStore.readChatMeta(chat);
+    if (!current) {
+      if (snapshot) {
+        this.metaStore.setScopedConfig(chat, isolationKey, snapshot);
+      }
+      return;
+    }
+    const nextScoped = { ...current.scopedConfigs };
+    if (snapshot) {
+      nextScoped[isolationKey] = deepCloneValue(snapshot);
+    } else {
+      delete nextScoped[isolationKey];
+    }
+    this.metaStore.writeChatMeta(chat, { ...current, scopedConfigs: nextScoped });
+    this.chatMeta = this.metaStore.readChatMeta(chat);
+    this.chatMetaFirstMessage = chat[0] ?? null;
+  }
+
+  private readFlightStateFromScopedConfigs(
+    scopedConfigs: Readonly<Record<string, Record<string, unknown>>> | undefined,
+    isolationKey: string,
+  ): FlightModeState | null {
+    if (!scopedConfigs) return null;
+    // Primary: the slot for this isolation key. Compat: legacy whole-map
+    // stuffed under the '' slot by older migrators
+    // (`scopedConfigs[''].flightModeByIsolationKey[code]`).
+    const candidates: Array<Record<string, unknown> | undefined> = [
+      scopedConfigs[isolationKey],
+      isolationKey === '' ? undefined : scopedConfigs[''],
+    ];
+    for (const scoped of candidates) {
+      if (!scoped || !isPlainObject(scoped[FLIGHT_MODE_META_FIELD])) continue;
       const rawMap = scoped[FLIGHT_MODE_META_FIELD] as Record<string, unknown>;
       if (Object.prototype.hasOwnProperty.call(rawMap, isolationKey)) {
         return normalizeFlightModeState(rawMap[isolationKey]);
       }
     }
+    return null;
+  }
 
-    const profileSections = this.settings?.getActiveProfile().sections;
-    if (profileSections && isPlainObject(profileSections[FLIGHT_MODE_META_FIELD])) {
-      const rawMap = profileSections[FLIGHT_MODE_META_FIELD] as Record<string, unknown>;
-      if (Object.prototype.hasOwnProperty.call(rawMap, isolationKey)) {
-        return normalizeFlightModeState(rawMap[isolationKey]);
-      }
+  getFlightModeState(): FlightModeState {
+    const isolationKey = this.state.isolationKey;
+    const chat = this.host.getChat();
+
+    // 1. In-memory merged meta captured at load (includes legacy
+    //    `chatMetadata` merge), only when it belongs to the current chat.
+    if (this.chatMeta && this.chatMetaFirstMessage !== null && chat[0] === this.chatMetaFirstMessage) {
+      const fromMemory = this.readFlightStateFromScopedConfigs(this.chatMeta.scopedConfigs, isolationKey);
+      if (fromMemory) return fromMemory;
+    }
+
+    // 2. Direct read of the current chat's `udb_v3_meta`.
+    try {
+      const meta = this.metaStore.readChatMeta(chat);
+      const fromDirect = this.readFlightStateFromScopedConfigs(meta?.scopedConfigs, isolationKey);
+      if (fromDirect) return fromDirect;
+    } catch (error: unknown) {
+      this.logger.warn(`[TableDomainService] Failed reading flight mode meta: ${toErrorMessage(error)}`);
+    }
+
+    // 3. Legacy merged view (authoritative `chatMetadata` + `chat[0]` legacy
+    //    fields) for chats whose flight state has not been written to
+    //    `udb_v3_meta` yet. Still strictly this chat's data.
+    try {
+      const loaded = this.persistence.loadChatMeta(
+        chat,
+        this.host.getChatMetadata?.() ?? null,
+        this.host.getChatId(),
+      );
+      const fromLegacy = this.readFlightStateFromScopedConfigs(loaded.meta?.scopedConfigs, isolationKey);
+      if (fromLegacy) return fromLegacy;
+    } catch (error: unknown) {
+      this.logger.warn(`[TableDomainService] Failed reading legacy flight mode meta: ${toErrorMessage(error)}`);
     }
 
     return createDisabledFlightModeState();
@@ -667,9 +903,93 @@ export class TableDomainService implements ITableDomain {
     return state.enabled ? state.hiddenRowIds.slice() : [];
   }
 
+  /**
+   * Per-chat prompt projection: when flight mode is enabled for THIS chat,
+   * returns a catalog view with hidden chronicle rows filtered out.
+   * Worldbook sync/injection, template-vars evaluation, and manual fill must
+   * all route catalogs through this helper so summarized rows never leak
+   * back into prompts. Returns the input unchanged when flight mode is off.
+   */
+  projectCatalogForPrompt(catalog?: TableCatalog | null): TableCatalog | null {
+    const target = catalog ?? this.state.catalog;
+    if (!target) return null;
+    const state = this.getFlightModeState();
+    if (!state.enabled || state.hiddenRowIds.length === 0) {
+      return cloneCatalogPreservingExtras(target);
+    }
+    return filterFlightModeHiddenRows(target, state.hiddenRowIds);
+  }
+
+  /**
+   * Commits the flight-mode catalog first and persists the flight state
+   * only after the commit succeeds (legacy failure-boundary semantics).
+   * On failure while the session epoch is still current, the scoped flight
+   * config snapshot is restored and the previous catalog is re-committed +
+   * re-hydrated so state/SQLite/meta never disagree.
+   */
+  private async commitFlightTransition(
+    capturedEpoch: EpochToken,
+    previousCatalog: TableCatalog,
+    nextCatalog: TableCatalog,
+    nextState: FlightModeState,
+    messageIndex?: number,
+  ): Promise<{ readonly ok: boolean; readonly reason?: FlightModeTransitionResult['reason'] }> {
+    const chat = this.host.getChat();
+    const scopedSnapshot = this.snapshotFlightScopedConfig(chat);
+    try {
+      this.sqliteEngine.transaction(() => {
+        hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+      });
+      await this.commitCatalogAndNotify(
+        capturedEpoch,
+        previousCatalog,
+        nextCatalog,
+        'system',
+        messageIndex,
+        false,
+      );
+      await this.persistFlightModeState(nextState);
+      return { ok: true };
+    } catch (error: unknown) {
+      if (error instanceof StaleEpochError) {
+        throw error;
+      }
+      this.logger.warn(
+        `[TableDomainService] Flight mode transition failed (${toErrorMessage(error)}); attempting rollback.`,
+      );
+      const stillCurrent = this.epochGuard.isCurrent(capturedEpoch) && !this.disposed;
+      const sameChat = this.host.getChat()[0] === chat[0];
+      if (stillCurrent && sameChat) {
+        try {
+          this.restoreFlightScopedConfig(chat, scopedSnapshot);
+          this.sqliteEngine.transaction(() => {
+            hydrateCatalogToSqlite(this.sqliteEngine, previousCatalog, { logger: this.logger });
+          });
+          await this.commitCatalogAndNotify(
+            capturedEpoch,
+            nextCatalog,
+            previousCatalog,
+            'system',
+            messageIndex,
+            false,
+          );
+        } catch (rollbackError: unknown) {
+          this.logger.warn(
+            `[TableDomainService] Flight mode rollback failed: ${toErrorMessage(rollbackError)}`,
+          );
+        }
+      }
+      return { ok: false, reason: 'state_persist_failed' };
+    }
+  }
+
   async transitionFlightMode(
     enabled: boolean,
-    options: { readonly messageIndex?: number } = {},
+    options: {
+      readonly messageIndex?: number;
+      /** When true, proceed despite template edits made during flight mode (overwrites them with the archived template). */
+      readonly confirmTemplateScopeChange?: boolean;
+    } = {},
   ): Promise<FlightModeTransitionResult> {
     this.assertReady();
     const capturedEpoch = this.epochGuard.current();
@@ -679,7 +999,7 @@ export class TableDomainService implements ITableDomain {
       async (): Promise<FlightModeTransitionResult> => {
         const currentState = this.getFlightModeState();
         const previousCatalog = this.state.catalog
-          ? deepCloneTableCatalog(this.state.catalog)
+          ? cloneCatalogPreservingExtras(this.state.catalog)
           : null;
 
         if (!previousCatalog) {
@@ -709,9 +1029,9 @@ export class TableDomainService implements ITableDomain {
             return { ok: false, state: currentState, reason: 'chronicle_not_found' };
           }
 
-          const templateArchive = deepCloneTableCatalog(previousCatalog);
+          const templateArchive = cloneCatalogPreservingExtras(previousCatalog);
           const chronicleExportConfigArchive = deepCloneValue(chronicleSheet.exportConfig);
-          const nextCatalog = deepCloneTableCatalog(previousCatalog);
+          const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
           const bigSummarySheet = buildFlightModeBigSummarySheet(chronicleSheet, nextCatalog);
 
           const existingByName = getSortedSheets(nextCatalog).find(
@@ -722,6 +1042,19 @@ export class TableDomainService implements ITableDomain {
             : FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
           nextCatalog[bigSummarySheetKey] = bigSummarySheet;
 
+          // Legacy parity: enabling rewrites the chronicle export to a single
+          // constant entry with no extra index (original archived above and
+          // restored on disable), otherwise worldbook sync keeps emitting
+          // (and re-injecting) per-row chronicle entries.
+          const nextChronicleSheet = chronicleKey ? getSheetFromCatalog(nextCatalog, chronicleKey) : null;
+          if (nextChronicleSheet) {
+            nextChronicleSheet.exportConfig = {
+              ...nextChronicleSheet.exportConfig,
+              entryType: 'constant',
+              extraIndexEnabled: false,
+            };
+          }
+
           const nextState: FlightModeState = {
             enabled: true,
             enabledAt: this.clock.now(),
@@ -730,21 +1063,20 @@ export class TableDomainService implements ITableDomain {
             archive: {
               chronicleExportConfig: chronicleExportConfigArchive,
               templateCatalog: templateArchive,
+              enabledTemplateFingerprint: fingerprintFlightTemplateDefinitions(nextCatalog),
             },
           };
 
-          this.sqliteEngine.transaction(() => {
-            hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
-          });
-          await this.persistFlightModeState(nextState);
-          await this.commitCatalogAndNotify(
+          const committed = await this.commitFlightTransition(
             capturedEpoch,
             previousCatalog,
             nextCatalog,
-            'system',
+            nextState,
             options.messageIndex,
-            false,
           );
+          if (!committed.ok) {
+            return { ok: false, state: this.getFlightModeState(), reason: committed.reason ?? 'commit_failed' };
+          }
           return { ok: true, state: nextState, visibleCount: check.visibleChronicleRowCount };
         }
 
@@ -753,47 +1085,123 @@ export class TableDomainService implements ITableDomain {
           return { ok: false, state: currentState, reason: 'already_disabled' };
         }
 
-        const nextCatalog = deepCloneTableCatalog(previousCatalog);
+        const archive = currentState.archive;
         const bigSummaryKey = currentState.bigSummarySheetKey || FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
-        if (Object.prototype.hasOwnProperty.call(nextCatalog, bigSummaryKey)) {
-          delete nextCatalog[bigSummaryKey];
-        }
-        // Also remove any sheet named `大总结` matching our flight-mode key
-        for (const { sheetKey, sheet } of getSortedSheets(nextCatalog)) {
-          if (sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME && sheet.uid === FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY) {
-            delete nextCatalog[sheetKey];
+
+        // Resolve the pre-flight restore catalog: vnext `templateCatalog` or
+        // legacy `templateScope` / `enabledTemplateStr` shapes. When the
+        // archive records that no chat template scope existed
+        // (`templateScopeWasAbsent`) and only the chronicle export was kept,
+        // the restore base is the current catalog minus the big-summary
+        // sheet with the archived chronicle export applied (legacy
+        // recovery semantics).
+        let restoreCatalog = parseLegacyFlightTemplateCatalog(archive);
+        if (!restoreCatalog && archive?.templateScopeWasAbsent && archive.chronicleExportConfig) {
+          restoreCatalog = cloneCatalogPreservingExtras(previousCatalog);
+          if (Object.prototype.hasOwnProperty.call(restoreCatalog, bigSummaryKey)) {
+            delete restoreCatalog[bigSummaryKey];
+          }
+          for (const { sheetKey, sheet } of getSortedSheets(restoreCatalog)) {
+            if (sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME && sheet.uid === FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY) {
+              delete restoreCatalog[sheetKey];
+            }
+          }
+          const recoveredChronicleKey = findChronicleSheetKey(restoreCatalog);
+          const recoveredChronicle = recoveredChronicleKey
+            ? getSheetFromCatalog(restoreCatalog, recoveredChronicleKey)
+            : null;
+          if (recoveredChronicle) {
+            recoveredChronicle.exportConfig = deepCloneValue(archive.chronicleExportConfig);
           }
         }
 
-        const archive = currentState.archive;
-        if (archive?.chronicleExportConfig) {
-          const chronicleKey = findChronicleSheetKey(nextCatalog);
-          const chronicleSheet = chronicleKey ? getSheetFromCatalog(nextCatalog, chronicleKey) : null;
-          if (chronicleSheet) {
-            chronicleSheet.exportConfig = deepCloneValue(archive.chronicleExportConfig);
+        let nextCatalog: TableCatalog;
+        if (restoreCatalog) {
+          // Template-change gate: if sheet definitions were edited while
+          // flight mode was on, require explicit confirmation before the
+          // archived template overwrites them (row-data changes alone never
+          // trigger this). Legacy archives without a recorded fingerprint
+          // compare against the reconstructed enabled fingerprint.
+          const expectedFingerprint = archive?.enabledTemplateFingerprint
+            && archive.enabledTemplateFingerprint.trim().length > 0
+            ? archive.enabledTemplateFingerprint
+            : fingerprintExpectedEnabledFlightTemplate(restoreCatalog, previousCatalog, bigSummaryKey);
+          const currentFingerprint = fingerprintFlightTemplateDefinitions(previousCatalog);
+          if (
+            currentFingerprint !== expectedFingerprint
+            && options.confirmTemplateScopeChange !== true
+          ) {
+            return { ok: false, state: currentState, reason: 'template_scope_changed' };
           }
-        }
-        if (archive?.templateCatalog) {
-          for (const { sheetKey, sheet } of getSortedSheets(archive.templateCatalog)) {
-            if (!getSheetFromCatalog(nextCatalog, sheetKey)) {
-              nextCatalog[sheetKey] = deepCloneSheet(sheet);
+
+          // Restore archived definitions wholesale (overwriting edits made
+          // during flight, resurrecting sheets deleted during flight, and
+          // dropping sheets added during flight — including 大总结), while
+          // preserving current data rows aligned to the archived headers
+          // for sheets that still exist.
+          nextCatalog = {
+            mate: deepCloneValue(restoreCatalog.mate),
+          };
+          for (const { sheetKey, sheet: archivedSheet } of getSortedSheets(restoreCatalog)) {
+            const restoredSheet = cloneSheetPreservingExtras(archivedSheet);
+            const currentSheet = getSheetFromCatalog(previousCatalog, sheetKey);
+            if (currentSheet) {
+              const targetHeaders = restoredSheet.content[0] ?? ['row_id'];
+              const currentHeaders = currentSheet.content[0] ?? ['row_id'];
+              const currentRows = currentSheet.content.slice(1);
+              if (currentRows.length > 0) {
+                restoredSheet.content = [
+                  targetHeaders.slice(),
+                  ...alignRowsToTargetHeaders(currentHeaders, currentRows, targetHeaders),
+                ];
+              }
+            }
+            nextCatalog[sheetKey] = restoredSheet;
+          }
+          // Belt-and-braces: the big-summary sheet never survives disable,
+          // even if a malformed archive happens to contain it.
+          if (Object.prototype.hasOwnProperty.call(nextCatalog, bigSummaryKey)) {
+            delete nextCatalog[bigSummaryKey];
+          }
+          for (const { sheetKey, sheet } of getSortedSheets(nextCatalog)) {
+            if (sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME && sheet.uid === FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY) {
+              delete nextCatalog[sheetKey];
+            }
+          }
+        } else {
+          // No usable archive (e.g. state crafted before archives existed):
+          // minimal safe disable — remove 大总结 and restore the chronicle
+          // export when archived, leaving every other sheet untouched so
+          // the user can always turn flight mode off.
+          nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
+          if (Object.prototype.hasOwnProperty.call(nextCatalog, bigSummaryKey)) {
+            delete nextCatalog[bigSummaryKey];
+          }
+          for (const { sheetKey, sheet } of getSortedSheets(nextCatalog)) {
+            if (sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME && sheet.uid === FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY) {
+              delete nextCatalog[sheetKey];
+            }
+          }
+          if (archive?.chronicleExportConfig) {
+            const chronicleKey = findChronicleSheetKey(nextCatalog);
+            const chronicleSheet = chronicleKey ? getSheetFromCatalog(nextCatalog, chronicleKey) : null;
+            if (chronicleSheet) {
+              chronicleSheet.exportConfig = deepCloneValue(archive.chronicleExportConfig);
             }
           }
         }
 
         const nextState: FlightModeState = createDisabledFlightModeState();
-        this.sqliteEngine.transaction(() => {
-          hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
-        });
-        await this.persistFlightModeState(nextState);
-        await this.commitCatalogAndNotify(
+        const committed = await this.commitFlightTransition(
           capturedEpoch,
           previousCatalog,
           nextCatalog,
-          'system',
+          nextState,
           options.messageIndex,
-          false,
         );
+        if (!committed.ok) {
+          return { ok: false, state: this.getFlightModeState(), reason: committed.reason ?? 'commit_failed' };
+        }
         return { ok: true, state: nextState };
       },
     );
@@ -878,9 +1286,28 @@ export class TableDomainService implements ITableDomain {
     return out;
   }
 
-  private async buildConfiguredFillMessages(group: FillGroupPlan, catalog: TableCatalog): Promise<AiChatMessage[]> {
+  /**
+   * Unified fill-message assembly used by BOTH auto-fill (`runFillBatch`)
+   * and manual/catch-up fill: resolves the configured `charCardPrompt`,
+   * legacy extract/exclude rules AND `*Tags`, worldbook `$4`/`$9` texts,
+   * `$6` plot history, persona, physical table names, flight-mode hidden
+   * rows, and `core/template-vars` evaluation (numeric → DB/SQL → if-blocks,
+   * seeded with this wave's actual `$1` context). Manual callers must use
+   * this instead of hand-assembling prompts.
+   */
+  async buildFillMessages(
+    group: FillGroupPlan,
+    catalog?: TableCatalog | null,
+    options: BuildFillMessagesOptions = {},
+    worldbookCache?: WorldbookCollectCache,
+  ): Promise<AiChatMessage[]> {
+    const effectiveCatalog = catalog ?? this.state.catalog ?? cloneCatalogPreservingExtras(createDefaultEmptyCatalog());
     const sections = this.settings?.getActiveProfile().sections;
-    const charCardPrompt = sections ? parseCharCardPrompt(sections['charCardPrompt']) : undefined;
+    const charCardPrompt = options.charCardPromptOverride !== undefined
+      ? parseCharCardPrompt(options.charCardPromptOverride)
+      : sections
+        ? parseCharCardPrompt(sections['charCardPrompt'])
+        : undefined;
     const extractRules = sections
       ? parseBoundaryRulePairs(sections['tableContextExtractRules'], sections['tableContextExtractTags'])
       : undefined;
@@ -889,29 +1316,61 @@ export class TableDomainService implements ITableDomain {
       : undefined;
 
     const chat = this.host.getChat();
-    let worldbookText = '';
-    let nonDbWorldbookText = '';
+    let worldbookText = options.worldbookText ?? '';
+    let nonDbWorldbookText = options.nonDbWorldbookText ?? '';
 
-    if (this.worldbook && sections) {
+    if (
+      this.worldbook
+      && sections
+      && options.worldbookText === undefined
+      && options.nonDbWorldbookText === undefined
+    ) {
       const wbConfig = parseWorldbookReadConfigFromSection(sections['worldbookConfig']);
       if (wbConfig) {
-        const recentMatchText = chat
-          .slice(-Math.max(2, (group.contextDepth || 3) * 2))
+        const upperBound = options.maxContextMessageIndex !== undefined && Number.isInteger(options.maxContextMessageIndex)
+          ? Math.max(-1, Math.min(options.maxContextMessageIndex, chat.length - 1))
+          : chat.length - 1;
+        const depthForMatch = options.contextDepth ?? group.contextDepth ?? 3;
+        const matchSlice = chat.slice(
+          0,
+          upperBound + 1,
+        ).slice(-Math.max(2, (depthForMatch || 3) * 2));
+        const recentMatchText = matchSlice
           .map(msg => (typeof msg.mes === 'string' ? msg.mes : ''))
           .join('\n');
+        const cacheKey = `${JSON.stringify({
+          sourceMode: wbConfig.sourceMode,
+          manualBookNames: wbConfig.manualBookNames,
+          includeConstantEntries: wbConfig.includeConstantEntries,
+          includeKeywordEntries: wbConfig.includeKeywordEntries,
+          excludeDatabaseGenerated: wbConfig.excludeDatabaseGenerated,
+          maxTotalChars: wbConfig.maxTotalChars,
+          enabledEntriesByBook: wbConfig.enabledEntriesByBook,
+        })}\n${recentMatchText}`;
         try {
-          const collected = await this.worldbook.collectWorldbookContext(wbConfig, recentMatchText);
-          worldbookText = collected.formattedText;
-          if (wbConfig.excludeDatabaseGenerated) {
-            nonDbWorldbookText = worldbookText;
-          } else {
-            const nonDbCollected = await this.worldbook.collectWorldbookContext(
-              { ...wbConfig, excludeDatabaseGenerated: true },
-              recentMatchText,
-            );
-            nonDbWorldbookText = nonDbCollected.formattedText;
+          let pending = worldbookCache?.get(cacheKey);
+          if (!pending) {
+            pending = (async (): Promise<WorldbookCollectCacheEntry> => {
+              const collected = await this.worldbook!.collectWorldbookContext(wbConfig, recentMatchText);
+              if (wbConfig.excludeDatabaseGenerated) {
+                return { worldbookText: collected.formattedText, nonDbWorldbookText: collected.formattedText };
+              }
+              const nonDbCollected = await this.worldbook!.collectWorldbookContext(
+                { ...wbConfig, excludeDatabaseGenerated: true },
+                recentMatchText,
+              );
+              return {
+                worldbookText: collected.formattedText,
+                nonDbWorldbookText: nonDbCollected.formattedText,
+              };
+            })();
+            worldbookCache?.set(cacheKey, pending);
           }
+          const collectedEntry = await pending;
+          worldbookText = collectedEntry.worldbookText;
+          nonDbWorldbookText = collectedEntry.nonDbWorldbookText;
         } catch (error: unknown) {
+          worldbookCache?.delete(cacheKey);
           this.logger.warn(
             `[TableDomainService] Failed collecting worldbook context for fill: ${toErrorMessage(error)}`,
           );
@@ -923,23 +1382,52 @@ export class TableDomainService implements ITableDomain {
     const personaDescription = this.host.getPersonaDescription();
     const hiddenChronicleRowIds = this.getHiddenChronicleRowIds();
 
+    const promptTemplateSection = isPlainObject(sections?.['promptTemplateSettings'])
+      ? sections['promptTemplateSettings'] as Record<string, unknown>
+      : undefined;
+    const maxNestingRaw = Number(promptTemplateSection?.['maxNestingDepth']);
+
+    const nativeToolsEnabled = options.nativeToolsEnabled !== undefined
+      ? options.nativeToolsEnabled
+      : sections?.['tableFillNativeToolsEnabled'] === true;
+
     return buildTableFillMessages({
       group,
-      catalog,
+      catalog: effectiveCatalog,
       chat,
       physicalTableNames: this.physicalTableNames,
-      contextDepth: group.contextDepth,
+      contextDepth: options.contextDepth ?? group.contextDepth,
+      maxContextMessageIndex: options.maxContextMessageIndex,
+      minContextMessageIndex: options.minContextMessageIndex,
       tableContextExtractRules: extractRules,
       tableContextExcludeRules: excludeRules,
       charCardPrompt,
       worldbookText,
       nonDbWorldbookText,
       lastPlotHistory,
+      extraHint: options.extraHint,
       userName: this.host.getUserName(),
       personaDescription,
       characterDescription: this.host.getCurrentCharacter()?.description,
       hiddenChronicleRowIds,
+      nativeToolsEnabled,
+      sqliteEngine: this.sqliteEngine.isOpen ? this.sqliteEngine : undefined,
+      seedContent: options.seedContent,
+      promptTemplateEnabled: promptTemplateSection?.['enabled'] !== false,
+      maxNestingDepth: Number.isFinite(maxNestingRaw) && maxNestingRaw > 0
+        ? Math.floor(maxNestingRaw)
+        : undefined,
+      logger: this.logger,
     });
+  }
+
+  private async buildConfiguredFillMessages(
+    group: FillGroupPlan,
+    catalog: TableCatalog,
+    options: BuildFillMessagesOptions = {},
+    worldbookCache?: WorldbookCollectCache,
+  ): Promise<AiChatMessage[]> {
+    return this.buildFillMessages(group, catalog, options, worldbookCache);
   }
 
   getChatMeta(): UdbV3ChatMeta | null {
@@ -958,7 +1446,38 @@ export class TableDomainService implements ITableDomain {
   }
 
   getCatalog(): TableCatalog | null {
-    return this.state.catalog ? deepCloneTableCatalog(this.state.catalog) : null;
+    return this.state.catalog ? cloneCatalogPreservingExtras(this.state.catalog) : null;
+  }
+
+  /**
+   * Loads chat meta through the persistence facade WITH the host's
+   * authoritative `chatMetadata` (owner-validated) so legacy `ScopedConfig`
+   * and `InternalSheetGuide` are visible — and preserved on first write —
+   * instead of being shadowed by a fresh empty `udb_v3_meta`.
+   */
+  private refreshChatMeta(chat: ChatMessageRecord[] = this.host.getChat()): void {
+    const result = this.persistence.loadChatMeta(
+      chat,
+      this.host.getChatMetadata?.() ?? null,
+      this.host.getChatId(),
+    );
+    this.chatMeta = result.meta ? deepCloneValue(result.meta) : null;
+    this.chatMetaFirstMessage = chat[0] ?? null;
+  }
+
+  /** `commitSlot` forwarding authoritative host `chatMetadata`/`activeChatId` for first-write legacy meta extraction. */
+  private commitSlotWithHostMeta(
+    chat: ChatMessageRecord[],
+    messageIndex: number,
+    isolationKey: string,
+    nextCatalog: TableCatalog,
+    options: Parameters<UnifiedChatPersistence['commitSlot']>[4],
+  ): CommitFrameResult {
+    return this.persistence.commitSlot(chat, messageIndex, isolationKey, nextCatalog, {
+      ...options,
+      chatMetadata: options.chatMetadata ?? this.host.getChatMetadata?.() ?? null,
+      activeChatId: options.activeChatId ?? this.state.chatId ?? this.host.getChatId(),
+    });
   }
 
   async loadChatSession(
@@ -984,6 +1503,7 @@ export class TableDomainService implements ITableDomain {
     };
     this.physicalTableNames = new Map();
     this.chatMeta = null;
+    this.chatMetaFirstMessage = null;
 
     this.sqliteEngine.close();
     await this.sqliteEngine.open();
@@ -1004,8 +1524,7 @@ export class TableDomainService implements ITableDomain {
       `loadChatSession superseded during hydration (epoch ${loadEpoch}).`,
     );
 
-    const metaResult = this.persistence.loadChatMeta(chat);
-    this.chatMeta = metaResult.meta ? deepCloneValue(metaResult.meta) : null;
+    this.refreshChatMeta(chat);
 
     if (replay.found && replay.catalog !== null) {
       this.physicalTableNames = resolvePhysicalTableNames(replay.catalog);
@@ -1015,7 +1534,7 @@ export class TableDomainService implements ITableDomain {
         epoch: loadEpoch,
         ready: true,
         origin: replay.source,
-        catalog: deepCloneTableCatalog(replay.catalog),
+        catalog: cloneCatalogPreservingExtras(replay.catalog),
         lastFrameMessageIndex: replay.lastFrameMessageIndex,
         warnings: replay.warnings.slice(),
       };
@@ -1083,7 +1602,7 @@ export class TableDomainService implements ITableDomain {
     const chatId = this.state.chatId;
     const changedSheetKeys = computeChangedSheetKeys(previousCatalog, nextCatalog);
 
-    const commitResult = this.persistence.commitSlot(
+    const commitResult = this.commitSlotWithHostMeta(
       chat,
       targetIndex,
       isolationKey,
@@ -1103,13 +1622,23 @@ export class TableDomainService implements ITableDomain {
         `Save aborted: session epoch ${capturedEpoch} is stale (current ${this.epochGuard.current()}).`,
       );
       persisted = await this.host.saveChat();
+      // First write may have materialized legacy meta into `udb_v3_meta`;
+      // refresh the merged view so `getChatMeta()` never serves the stale
+      // pre-migration snapshot.
+      if (this.epochGuard.isCurrent(capturedEpoch) && !this.disposed) {
+        try {
+          this.refreshChatMeta(chat);
+        } catch (error: unknown) {
+          this.logger.warn(`[TableDomainService] Failed refreshing chat meta after commit: ${toErrorMessage(error)}`);
+        }
+      }
     }
 
     if (this.epochGuard.isCurrent(capturedEpoch) && !this.disposed) {
       this.physicalTableNames = nextPhysicalMap;
       this.state = {
         ...this.state,
-        catalog: deepCloneTableCatalog(nextCatalog),
+        catalog: cloneCatalogPreservingExtras(nextCatalog),
         origin: commitResult.written ? 'udb_v3' : this.state.origin,
         lastFrameMessageIndex: commitResult.written
           ? commitResult.messageIndex
@@ -1124,7 +1653,7 @@ export class TableDomainService implements ITableDomain {
           persisted,
           source,
           changedSheetKeys,
-          catalog: deepCloneTableCatalog(nextCatalog),
+          catalog: cloneCatalogPreservingExtras(nextCatalog),
         });
       }
     }
@@ -1138,7 +1667,7 @@ export class TableDomainService implements ITableDomain {
     specialIndexLocks: Readonly<Record<string, boolean>>,
   ): { catalog: TableCatalog; updated: boolean } {
     let updated = false;
-    const next = deepCloneTableCatalog(catalog);
+    const next = cloneCatalogPreservingExtras(catalog);
 
     for (const sheetKey of changedSheetKeys) {
       const sheet = getSheetFromCatalog(next, sheetKey);
@@ -1160,7 +1689,7 @@ export class TableDomainService implements ITableDomain {
     commands: readonly ParsedDslCommand[],
     allowedSheetKeys?: ReadonlySet<string>,
   ): { catalog: TableCatalog; changes: number; executed: number } {
-    const next = deepCloneTableCatalog(catalog);
+    const next = cloneCatalogPreservingExtras(catalog);
     const sorted = getSortedSheets(next);
     let changes = 0;
     let executed = 0;
@@ -1221,7 +1750,7 @@ export class TableDomainService implements ITableDomain {
       capturedEpoch,
       async (): Promise<TableSqlApplyResult> => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
 
       if (!previousCatalog) {
@@ -1435,6 +1964,12 @@ export class TableDomainService implements ITableDomain {
       source?: UdbV3MutationSource;
       lastPairOnly?: boolean;
       discardUnauthorizedTableEdits?: boolean;
+      /**
+       * Explicit native tool calls from the same AI turn. Usable `table_sql`
+       * submissions take precedence over prose extraction (legacy tool-turn
+       * resolution); prose `<tableEdit>` remains the fallback.
+       */
+      toolCalls?: readonly NativeToolCallLike[];
     } = {},
   ): Promise<TableSqlApplyResult> {
     this.assertReady();
@@ -1446,12 +1981,17 @@ export class TableDomainService implements ITableDomain {
         : sections
           ? sections['tableEditLastPairOnly'] !== false
           : true;
-    const discardUnauthorizedTableEdits =
-      options.discardUnauthorizedTableEdits !== undefined
-        ? options.discardUnauthorizedTableEdits
-        : sections?.['discardUnauthorizedTableEditsEnabled'] === true;
+    const discardUnauthorizedTableEdits = resolveDiscardUnauthorizedTableEdits(
+      sections,
+      options.discardUnauthorizedTableEdits,
+    );
 
-    const extracted = extractTableEditBlocks(rawResponse, { lastPairOnly });
+    const fromTools = options.toolCalls && options.toolCalls.length > 0
+      ? extractTableEditBlocksFromNativeToolCalls(options.toolCalls, rawResponse)
+      : null;
+    const extracted = fromTools && fromTools.rawBlocks.length > 0
+      ? fromTools
+      : extractTableEditBlocks(rawResponse, { lastPairOnly });
     if (extracted.rawBlocks.length === 0) {
       return {
         ok: false,
@@ -1487,13 +2027,13 @@ export class TableDomainService implements ITableDomain {
 
     return this.enqueueSessionMutation(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       if (!previousCatalog) {
         throw new TableMutationError(`Cannot insert row: catalog is empty (sheet "${sheetKey}").`);
       }
 
-      const nextCatalog = deepCloneTableCatalog(previousCatalog);
+      const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
       const sheet = getSheetFromCatalog(nextCatalog, sheetKey);
       if (!sheet) {
         throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
@@ -1558,13 +2098,13 @@ export class TableDomainService implements ITableDomain {
 
     return this.enqueueSessionMutation(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       if (!previousCatalog) {
         throw new TableMutationError(`Cannot batch update rows: catalog is empty (sheet "${sheetKey}").`);
       }
 
-      const nextCatalog = deepCloneTableCatalog(previousCatalog);
+      const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
       const sheet = getSheetFromCatalog(nextCatalog, sheetKey);
       if (!sheet) {
         throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
@@ -1615,21 +2155,36 @@ export class TableDomainService implements ITableDomain {
     });
   }
 
-  async pruneFramesBeyondRetainLayers(retainCount: number): Promise<PruneFramesResult> {
+  /** Canonical retain-layers setting for the active profile (see {@link resolveRetainRecentLayers}). */
+  resolveRetainRecentLayers(): number {
+    return resolveRetainRecentLayers(this.settings?.getActiveProfile().sections);
+  }
+
+  async pruneFramesBeyondRetainLayers(
+    retainCount?: number,
+    options: PruneFramesOptions = {},
+  ): Promise<PruneFramesResult> {
     this.assertReady();
-    const limit = Math.floor(retainCount);
-    if (!Number.isFinite(limit) || limit <= 0) {
+    const resolvedLimit = retainCount !== undefined && Number.isFinite(retainCount)
+      ? Math.floor(retainCount)
+      : this.resolveRetainRecentLayers();
+    if (!Number.isFinite(resolvedLimit) || resolvedLimit <= 0) {
       return { prunedCount: 0, promotedBoundaryIndex: null };
     }
+    const bufferLayers = options.bufferLayers !== undefined && Number.isFinite(options.bufferLayers)
+      ? Math.max(0, Math.floor(options.bufferLayers))
+      : RETAIN_RECENT_CHECKPOINT_BUFFER_LAYERS;
     const capturedEpoch = this.epochGuard.current();
 
     return this.enqueueSessionMutation<PruneFramesResult>(
       capturedEpoch,
       async (): Promise<PruneFramesResult> => {
         const chat = this.host.getChat();
+        const chatFirstMessage = chat[0];
+        const chatLengthAtStart = chat.length;
         const isolationKey = this.state.isolationKey;
         if (chat.length === 0) {
-          return { prunedCount: 0, promotedBoundaryIndex: null };
+          return { prunedCount: 0, promotedBoundaryIndex: null, bufferLayers };
         }
 
         const aiFloorIndices: number[] = [];
@@ -1638,11 +2193,16 @@ export class TableDomainService implements ITableDomain {
             aiFloorIndices.push(i);
           }
         }
-        if (aiFloorIndices.length <= limit) {
-          return { prunedCount: 0, promotedBoundaryIndex: null };
+        // Legacy buffer gate: only rotate the boundary checkpoint (and
+        // prune) once AI floors reach retain + buffer, instead of rewriting
+        // a full snapshot + whole-chat save on every successful fill.
+        const meetsBufferGate = options.force === true
+          || aiFloorIndices.length >= resolvedLimit + bufferLayers;
+        if (!meetsBufferGate || aiFloorIndices.length <= resolvedLimit) {
+          return { prunedCount: 0, promotedBoundaryIndex: null, bufferLayers };
         }
 
-        const boundaryMessageIndex = aiFloorIndices[aiFloorIndices.length - limit]!;
+        const boundaryMessageIndex = aiFloorIndices[aiFloorIndices.length - resolvedLimit]!;
 
         // Collect all frame indices in this isolation slot
         const frameIndices: number[] = [];
@@ -1657,7 +2217,7 @@ export class TableDomainService implements ITableDomain {
 
         const olderIndices = frameIndices.filter(idx => idx < boundaryMessageIndex);
         if (olderIndices.length === 0) {
-          return { prunedCount: 0, promotedBoundaryIndex: null };
+          return { prunedCount: 0, promotedBoundaryIndex: null, bufferLayers };
         }
 
         // Compute the catalog state up to (and including) boundaryMessageIndex to guarantee a valid snap root.
@@ -1666,6 +2226,21 @@ export class TableDomainService implements ITableDomain {
           capturedEpoch,
           `pruneFramesBeyondRetainLayers superseded (epoch ${capturedEpoch}).`,
         );
+        // The chat must not have changed shape while awaiting the replay:
+        // floor indices computed above would no longer address the same
+        // messages in a different chat.
+        const chatAfterAwait = this.host.getChat();
+        if (
+          chatAfterAwait !== chat
+          || chatAfterAwait[0] !== chatFirstMessage
+          || chatAfterAwait.length !== chatLengthAtStart
+        ) {
+          throw new StaleEpochError(
+            capturedEpoch,
+            this.epochGuard.current(),
+            'pruneFramesBeyondRetainLayers aborted: chat changed during boundary replay.',
+          );
+        }
 
         let promotedBoundaryIndex: number | null = null;
         if (replayAtBoundary.found && replayAtBoundary.catalog !== null) {
@@ -1677,7 +2252,7 @@ export class TableDomainService implements ITableDomain {
             existingBoundaryFrame['kind'] === 'snap';
 
           if (!alreadySnap) {
-            this.persistence.commitSlot(
+            this.commitSlotWithHostMeta(
               chat,
               boundaryMessageIndex,
               isolationKey,
@@ -1708,7 +2283,21 @@ export class TableDomainService implements ITableDomain {
           await this.host.saveChat();
         }
 
-        return { prunedCount, promotedBoundaryIndex };
+        // Keep the session watermark pointing at a surviving frame: when a
+        // new boundary snapshot was promoted, advance
+        // `lastFrameMessageIndex` past it instead of leaving it aimed at a
+        // frame that may have just been pruned.
+        if (promotedBoundaryIndex !== null && this.epochGuard.isCurrent(capturedEpoch) && !this.disposed) {
+          const existing = this.state.lastFrameMessageIndex;
+          this.state = {
+            ...this.state,
+            lastFrameMessageIndex: existing === null
+              ? promotedBoundaryIndex
+              : Math.max(existing, promotedBoundaryIndex),
+          };
+        }
+
+        return { prunedCount, promotedBoundaryIndex, bufferLayers };
       },
     );
   }
@@ -1724,13 +2313,13 @@ export class TableDomainService implements ITableDomain {
 
     return this.enqueueSessionMutation(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       if (!previousCatalog) {
         throw new TableMutationError(`Cannot update row: catalog is empty (sheet "${sheetKey}").`);
       }
 
-      const nextCatalog = deepCloneTableCatalog(previousCatalog);
+      const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
       const sheet = getSheetFromCatalog(nextCatalog, sheetKey);
       if (!sheet) {
         throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
@@ -1784,13 +2373,13 @@ export class TableDomainService implements ITableDomain {
 
     return this.enqueueSessionMutation(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       if (!previousCatalog) {
         throw new TableMutationError(`Cannot delete row: catalog is empty (sheet "${sheetKey}").`);
       }
 
-      const nextCatalog = deepCloneTableCatalog(previousCatalog);
+      const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
       const sheet = getSheetFromCatalog(nextCatalog, sheetKey);
       if (!sheet) {
         throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
@@ -1839,13 +2428,13 @@ export class TableDomainService implements ITableDomain {
 
     return this.enqueueSessionMutation(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       const nextCatalog = previousCatalog
-        ? deepCloneTableCatalog(previousCatalog)
+        ? cloneCatalogPreservingExtras(previousCatalog)
         : createDefaultEmptyCatalog();
 
-      const clonedSheet = deepCloneSheet(sheet);
+      const clonedSheet = cloneSheetPreservingExtras(sheet);
       if (!Array.isArray(clonedSheet.content) || clonedSheet.content.length === 0) {
         const fallback = createEmptySheet({
           uid: clonedSheet.uid,
@@ -1882,13 +2471,13 @@ export class TableDomainService implements ITableDomain {
 
     return this.enqueueSessionMutation(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       if (!previousCatalog || !getSheetFromCatalog(previousCatalog, sheetKey)) {
         throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
       }
 
-      const nextCatalog = deepCloneTableCatalog(previousCatalog);
+      const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
       delete nextCatalog[sheetKey];
 
       this.sqliteEngine.transaction(() => {
@@ -1915,7 +2504,7 @@ export class TableDomainService implements ITableDomain {
       capturedEpoch,
       async (): Promise<RepairCatalogResult> => {
       const previousCatalog = this.state.catalog
-        ? deepCloneTableCatalog(this.state.catalog)
+        ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
       if (!previousCatalog) {
         return { repairs: [] };
@@ -1957,7 +2546,7 @@ export class TableDomainService implements ITableDomain {
         const isolationKey = this.state.isolationKey;
         const chatId = this.state.chatId;
         const previousCatalog = this.state.catalog
-          ? deepCloneTableCatalog(this.state.catalog)
+          ? cloneCatalogPreservingExtras(this.state.catalog)
           : null;
 
         const normStart = Math.max(1, Math.floor(Math.min(startFloor, endFloor)));
@@ -1993,9 +2582,9 @@ export class TableDomainService implements ITableDomain {
             const refSheet = getSheetFromCatalog(referenceCatalog, targetKey);
             if (!refSheet) continue;
             if (!cloned) {
-              cloned = deepCloneTableCatalog(base);
+              cloned = cloneCatalogPreservingExtras(base);
             }
-            const shell = deepCloneSheet(refSheet);
+            const shell = cloneSheetPreservingExtras(refSheet);
             shell.content = [refSheet.content[0] ? refSheet.content[0].slice() : ['row_id']];
             cloned[targetKey] = shell;
           }
@@ -2196,6 +2785,29 @@ export class TableDomainService implements ITableDomain {
           };
         }
 
+        // If this deletion removed the slot's last v3 frame, tombstone the
+        // slot so the read-only legacy fallback cannot resurrect the very
+        // data the user just deleted on reload.
+        {
+          let hasRemainingFrame = false;
+          for (const message of chat) {
+            const envelope = getMessageEnvelope(message);
+            if (envelope && Object.prototype.hasOwnProperty.call(envelope, isolationKey)) {
+              hasRemainingFrame = true;
+              break;
+            }
+          }
+          if (!hasRemainingFrame) {
+            try {
+              this.persistence.suppressLegacySlot(chat, isolationKey);
+            } catch (error: unknown) {
+              this.logger.warn(
+                `[TableDomainService] Failed tombstoning cleared slot after range delete: ${toErrorMessage(error)}`,
+              );
+            }
+          }
+        }
+
         const replayed = await this.persistence.loadSlot(chat, isolationKey);
         this.epochGuard.assertCurrent(
           capturedEpoch,
@@ -2226,7 +2838,7 @@ export class TableDomainService implements ITableDomain {
           this.state = {
             ...this.state,
             origin: replayed.source,
-            catalog: nextCatalog ? deepCloneTableCatalog(nextCatalog) : null,
+            catalog: nextCatalog ? cloneCatalogPreservingExtras(nextCatalog) : null,
             lastFrameMessageIndex: replayed.lastFrameMessageIndex,
             warnings: replayed.warnings.slice(),
           };
@@ -2238,7 +2850,7 @@ export class TableDomainService implements ITableDomain {
             source: 'system',
             changedSheetKeys,
             catalog: nextCatalog
-              ? deepCloneTableCatalog(nextCatalog)
+              ? cloneCatalogPreservingExtras(nextCatalog)
               : createDefaultEmptyCatalog(),
           });
         }
@@ -2248,7 +2860,7 @@ export class TableDomainService implements ITableDomain {
           removedFrames,
           modifiedFrames,
           changedSheetKeys,
-          catalog: nextCatalog ? deepCloneTableCatalog(nextCatalog) : null,
+          catalog: nextCatalog ? cloneCatalogPreservingExtras(nextCatalog) : null,
         };
       },
     );
@@ -2265,8 +2877,20 @@ export class TableDomainService implements ITableDomain {
         const isolationKey = this.state.isolationKey;
         const chatId = this.state.chatId;
         const previousCatalog = this.state.catalog
-          ? deepCloneTableCatalog(this.state.catalog)
+          ? cloneCatalogPreservingExtras(this.state.catalog)
           : null;
+
+        // Tombstone first: after frames/meta are cleared, the legacy
+        // read-only fallback must not resurrect pre-v3 data on reload. The
+        // tombstone also lives in a dedicated `chat[0]` field, so it
+        // survives the meta deletion below. A fresh v3 write clears it.
+        try {
+          this.persistence.suppressLegacySlot(chat, isolationKey);
+        } catch (error: unknown) {
+          this.logger.warn(
+            `[TableDomainService] Failed tombstoning purged slot: ${toErrorMessage(error)}`,
+          );
+        }
 
         let clearedFrames = 0;
         for (const message of chat) {
@@ -2303,6 +2927,7 @@ export class TableDomainService implements ITableDomain {
             ) {
               delete chat[0][UDB_V3_CHAT_META_FIELD];
               this.chatMeta = null;
+              this.chatMetaFirstMessage = null;
             } else {
               const updatedMeta: UdbV3ChatMeta = {
                 ...existingMeta,
@@ -2313,8 +2938,30 @@ export class TableDomainService implements ITableDomain {
               };
               this.metaStore.writeChatMeta(chat, updatedMeta);
               this.chatMeta = deepCloneValue(updatedMeta);
+              this.chatMetaFirstMessage = chat[0] ?? null;
             }
           }
+        }
+
+        // Remove any legacy profile-level flight mirror for this isolation
+        // key (written by older builds). Reads no longer consult the
+        // profile, but purging must not leave a stale cross-chat copy.
+        if (this.settings) {
+          const activeIso = this.settings.getActiveIsolationCode();
+          await this.settings.withWrite(draft => {
+            const profile = draft.profiles[activeIso];
+            if (!profile) return;
+            const mirror = profile.sections[FLIGHT_MODE_META_FIELD];
+            if (isPlainObject(mirror) && Object.prototype.hasOwnProperty.call(mirror, isolationKey)) {
+              const nextMirror = { ...mirror };
+              delete nextMirror[isolationKey];
+              profile.sections[FLIGHT_MODE_META_FIELD] = nextMirror;
+            }
+          }).catch((err: unknown): void => {
+            this.logger.warn(
+              `[TableDomainService] Failed clearing legacy flight profile mirror on purge: ${toErrorMessage(err)}`,
+            );
+          });
         }
 
         this.sqliteEngine.close();
@@ -2367,7 +3014,7 @@ export class TableDomainService implements ITableDomain {
       async (): Promise<ApplyTemplateCatalogResult> => {
         const preserveExistingRows = options.preserveExistingRows !== false;
         const previousCatalog = this.state.catalog
-          ? deepCloneTableCatalog(this.state.catalog)
+          ? cloneCatalogPreservingExtras(this.state.catalog)
           : null;
 
         const nextCatalog: TableCatalog = {
@@ -2383,7 +3030,7 @@ export class TableDomainService implements ITableDomain {
         let preservedRowCount = 0;
 
         for (const { sheetKey, sheet: tplSheet } of getSortedSheets(templateCatalog)) {
-          const clonedSheet = deepCloneSheet(tplSheet);
+          const clonedSheet = cloneSheetPreservingExtras(tplSheet);
           if (!Array.isArray(clonedSheet.content) || clonedSheet.content.length === 0) {
             clonedSheet.content = [['row_id']];
           }
@@ -2445,7 +3092,7 @@ export class TableDomainService implements ITableDomain {
         const chatId = this.state.chatId;
         const changedSheetKeys = computeChangedSheetKeys(previousCatalog, nextCatalog);
 
-        const commitResult = this.persistence.commitSlot(
+        const commitResult = this.commitSlotWithHostMeta(
           chat,
           targetIndex,
           isolationKey,
@@ -2460,7 +3107,7 @@ export class TableDomainService implements ITableDomain {
 
         const guide = buildSheetGuideFromCatalog(nextCatalog, this.clock.now());
         this.metaStore.setSheetGuide(chat, isolationKey, guide);
-        this.chatMeta = this.metaStore.readChatMeta(chat);
+        this.refreshChatMeta(chat);
 
         this.epochGuard.assertCurrent(
           capturedEpoch,
@@ -2473,7 +3120,7 @@ export class TableDomainService implements ITableDomain {
           this.physicalTableNames = nextPhysicalMap;
           this.state = {
             ...this.state,
-            catalog: deepCloneTableCatalog(nextCatalog),
+            catalog: cloneCatalogPreservingExtras(nextCatalog),
             origin: 'udb_v3',
             lastFrameMessageIndex: commitResult.written
               ? commitResult.messageIndex
@@ -2486,7 +3133,7 @@ export class TableDomainService implements ITableDomain {
             persisted,
             source: 'template_assistant',
             changedSheetKeys,
-            catalog: deepCloneTableCatalog(nextCatalog),
+            catalog: cloneCatalogPreservingExtras(nextCatalog),
           });
         }
 
@@ -2509,14 +3156,16 @@ export class TableDomainService implements ITableDomain {
 
     const capturedEpoch = this.epochGuard.current();
     const initialCatalog = this.state.catalog
-      ? deepCloneTableCatalog(this.state.catalog)
+      ? cloneCatalogPreservingExtras(this.state.catalog)
       : null;
     if (!initialCatalog) {
       throw new TableMutationError('Cannot run fill batch: no table catalog is loaded.');
     }
 
-    const sections = this.settings?.getActiveProfile().sections;
-    const autoFillFloorThreshold = this.settings?.getActiveProfile().autoFill.floorThreshold ?? 3;
+    const profile = this.settings?.getActiveProfile();
+    const sections = profile?.sections;
+    const autoFill = profile?.autoFill;
+    const autoFillFloorThreshold = autoFill?.floorThreshold ?? 3;
     const defaultContextDepth =
       Number.isFinite(autoFillFloorThreshold) && autoFillFloorThreshold > 0
         ? Math.floor(autoFillFloorThreshold)
@@ -2527,6 +3176,7 @@ export class TableDomainService implements ITableDomain {
         ? request.groups
         : buildFillGroupPlans(initialCatalog, request.targetSheetKeys, {
             defaultContextDepth,
+            defaultBatchSize: autoFill?.batchSize,
             presetIdBySheetName: this.resolvePresetIdBySheetNameMap(),
             fallbackPresetId:
               typeof sections?.['tableApiPreset'] === 'string'
@@ -2535,6 +3185,7 @@ export class TableDomainService implements ITableDomain {
           });
 
     const mode = request.mode ?? 'manual';
+    const isAutoMode = mode === 'auto';
     const source: UdbV3MutationSource =
       request.source ??
       (mode === 'auto' ? 'auto_fill' : mode === 'group' ? 'group_fill' : 'manual_fill');
@@ -2550,17 +3201,158 @@ export class TableDomainService implements ITableDomain {
         ? Math.floor(rawMaxRetries)
         : DEFAULT_TABLE_MAX_RETRIES;
 
-    const rawMinRespLen =
-      request.minResponseLength ??
-      Number(sections?.['tableFillMinResponseLength'] ?? this.settings?.getActiveProfile().autoFill.minResponseLength ?? 0);
-    const minResponseLength =
-      Number.isFinite(rawMinRespLen) && rawMinRespLen > 0 ? Math.floor(rawMinRespLen) : 0;
+    const minResponseLength = request.minResponseLength !== undefined
+      ? (Number.isFinite(request.minResponseLength) && request.minResponseLength > 0
+          ? Math.floor(request.minResponseLength)
+          : 0)
+      : resolveTableFillMinResponseLength(autoFill?.minResponseLength, sections);
 
     const lastPairOnly = sections ? sections['tableEditLastPairOnly'] !== false : true;
-    const discardUnauthorizedTableEdits =
-      request.discardUnauthorizedTableEdits !== undefined
-        ? request.discardUnauthorizedTableEdits
-        : sections?.['discardUnauthorizedTableEditsEnabled'] === true;
+    const discardUnauthorizedTableEdits = resolveDiscardUnauthorizedTableEdits(
+      sections,
+      request.discardUnauthorizedTableEdits,
+    );
+    const nativeToolsRequested = request.nativeToolsEnabled !== undefined
+      ? request.nativeToolsEnabled
+      : sections?.['tableFillNativeToolsEnabled'] === true;
+
+    // ── Wave planning (skipFloors + backlog + batchSize) ──────────────────
+    const chat = this.host.getChat();
+    const uptoIndex = request.messageIndex !== undefined
+      ? Math.max(-1, Math.min(request.messageIndex, chat.length - 1))
+      : chat.length - 1;
+    const allAiIndices = getAiMessageIndices(chat, uptoIndex);
+    const totalAiFloorCount = allAiIndices.length;
+    const trackedMap = request.sheetLastTrackedAiFloorMap;
+    const useTrackedBacklog = isAutoMode && trackedMap !== undefined;
+
+    interface GroupWavePlan {
+      readonly group: FillGroupPlan;
+      readonly waves: FillBatchWaveContext[];
+      readonly effectiveCount: number;
+      readonly effectiveCountBySheet: Record<string, number>;
+      readonly trackedBySheet: Record<string, number>;
+      readonly toolsEnabled: boolean;
+    }
+
+    const fallbackAutoFill = autoFill ?? {
+      enabled: true,
+      updateFrequency: 1,
+      floorThreshold: 3,
+      tokenThreshold: 0,
+      minResponseLength: 0,
+      skipFloors: 0,
+      batchSize: 1,
+    };
+
+    const groupPlans: GroupWavePlan[] = plans.map(group => {
+      const perSheetSkip = new Map<string, number>();
+      let groupSkip = 0;
+      for (const sheetKey of group.sheetKeys) {
+        const sheet = getSheetFromCatalog(initialCatalog, sheetKey);
+        const skip = isAutoMode
+          ? (request.skipFloors !== undefined
+              ? Math.max(0, Math.floor(request.skipFloors))
+              : sheet
+                ? resolveSheetSkipFloors(sheet, fallbackAutoFill)
+                : 0)
+          : 0;
+        perSheetSkip.set(sheetKey, skip);
+        if (skip > groupSkip) groupSkip = skip;
+      }
+      const effectiveCount = resolveEffectiveAiFloorCount(totalAiFloorCount, groupSkip);
+      const effectiveAiIndices = allAiIndices.slice(0, effectiveCount);
+      const effectiveCountBySheet: Record<string, number> = {};
+      const trackedBySheet: Record<string, number> = {};
+      for (const sheetKey of group.sheetKeys) {
+        effectiveCountBySheet[sheetKey] = resolveEffectiveAiFloorCount(
+          totalAiFloorCount,
+          perSheetSkip.get(sheetKey) ?? 0,
+        );
+        const trackedRaw = trackedMap?.[sheetKey];
+        trackedBySheet[sheetKey] = trackedRaw !== undefined && Number.isFinite(trackedRaw)
+          ? Math.max(0, Math.floor(trackedRaw))
+          : 0;
+      }
+
+      let backlogStartOrdinal: number;
+      let backlogIndices: number[];
+      if (useTrackedBacklog) {
+        backlogStartOrdinal = group.sheetKeys.length > 0
+          ? Math.min(...group.sheetKeys.map(key => trackedBySheet[key] ?? 0))
+          : 0;
+        backlogIndices = effectiveAiIndices.slice(backlogStartOrdinal);
+      } else {
+        const windowDepth = group.contextDepth > 0 ? Math.floor(group.contextDepth) : defaultContextDepth;
+        backlogIndices = effectiveAiIndices.slice(-windowDepth);
+        backlogStartOrdinal = effectiveAiIndices.length - backlogIndices.length;
+      }
+
+      const waves: FillBatchWaveContext[] = [];
+      if (backlogIndices.length === 0) {
+        if (effectiveAiIndices.length > 0 && useTrackedBacklog) {
+          // Already caught up to the skip-adjusted ceiling: no AI call.
+        } else {
+          const maxIdx = effectiveAiIndices.length > 0
+            ? effectiveAiIndices[effectiveAiIndices.length - 1]!
+            : uptoIndex;
+          waves.push({
+            waveIndex: 0,
+            minContextMessageIndex: 0,
+            maxContextMessageIndex: maxIdx,
+            filledThroughAiFloorCount: effectiveCount,
+          });
+        }
+      } else {
+        const chunkSize = useTrackedBacklog
+          ? (group.batchSize > 0
+              ? Math.floor(group.batchSize)
+              : fallbackAutoFill.batchSize > 0
+                ? Math.floor(fallbackAutoFill.batchSize)
+                : 1)
+          : backlogIndices.length;
+        for (let offset = 0; offset < backlogIndices.length; offset += chunkSize) {
+          const chunk = backlogIndices.slice(offset, offset + chunkSize);
+          let minIdx = chunk[0]!;
+          if (minIdx > 0 && chat[minIdx - 1]?.is_user) {
+            minIdx -= 1;
+          }
+          waves.push({
+            waveIndex: waves.length,
+            minContextMessageIndex: minIdx,
+            maxContextMessageIndex: chunk[chunk.length - 1]!,
+            filledThroughAiFloorCount: backlogStartOrdinal + offset + chunk.length,
+          });
+        }
+      }
+
+      const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, initialCatalog);
+      let presetStreaming: boolean | undefined;
+      try {
+        presetStreaming = this.settings?.resolveApiPreset('table', effectivePresetId)?.stream;
+      } catch {
+        presetStreaming = undefined;
+      }
+      const streaming = request.stream ?? presetStreaming ?? false;
+
+      return {
+        group,
+        waves,
+        effectiveCount,
+        effectiveCountBySheet,
+        trackedBySheet,
+        toolsEnabled: nativeToolsRequested && streaming !== true,
+      };
+    });
+
+    const effectiveAiFloorCountBySheet: Record<string, number> = {};
+    const filledThroughAiFloorCountBySheet: Record<string, number> = {};
+    for (const planInfo of groupPlans) {
+      for (const [sheetKey, count] of Object.entries(planInfo.effectiveCountBySheet)) {
+        effectiveAiFloorCountBySheet[sheetKey] = count;
+        filledThroughAiFloorCountBySheet[sheetKey] = planInfo.trackedBySheet[sheetKey] ?? 0;
+      }
+    }
 
     this.emitFillStart({
       chatId: this.state.chatId,
@@ -2570,141 +3362,519 @@ export class TableDomainService implements ITableDomain {
     });
 
     const endSaveWindow = this.host.beginCoalescedSaveWindow();
+    const worldbookCache: WorldbookCollectCache = new Map();
+
+    const isAbortLike = (error: unknown, signal?: AbortSignal): boolean => {
+      if (signal?.aborted) return true;
+      if (request.signal?.aborted) return true;
+      return error instanceof Error && error.name === 'AbortError';
+    };
 
     try {
-      const results = await mapWithBoundedConcurrency(
-        plans,
+      const outcomes = await mapWithBoundedConcurrency(
+        groupPlans,
         maxConcurrentGroups,
-        async (group, _index, signal): Promise<TableSqlApplyResult> => {
+        async (planInfo, _index, signal): Promise<{
+          result: TableSqlApplyResult;
+          filledThrough: number;
+          aborted: boolean;
+        }> => {
+          const { group } = planInfo;
           this.epochGuard.assertCurrent(
             capturedEpoch,
             `Fill batch aborted before group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
           );
+          const effectiveSignal = signal ?? request.signal;
+          if (isAbortLike(undefined, effectiveSignal)) {
+            return {
+              result: {
+                ok: false,
+                statementsExecuted: 0,
+                totalChanges: 0,
+                changedSheetKeys: [],
+                lockedViolationsBlocked: 0,
+                error: 'Fill aborted by user.',
+              },
+              filledThrough: Math.min(
+                ...group.sheetKeys.map(key => planInfo.trackedBySheet[key] ?? 0),
+                planInfo.effectiveCount,
+              ),
+              aborted: true,
+            };
+          }
 
-          let lastResult: TableSqlApplyResult = {
-            ok: false,
+          const aggregate: {
+            ok: boolean;
+            statementsExecuted: number;
+            totalChanges: number;
+            changedSheetKeys: Set<string>;
+            lockedViolationsBlocked: number;
+            revertedLockItems: RevertedLockItem[];
+            commitResult?: TableSqlApplyResult['commitResult'];
+            error?: string;
+          } = {
+            ok: true,
             statementsExecuted: 0,
             totalChanges: 0,
-            changedSheetKeys: [],
+            changedSheetKeys: new Set<string>(),
             lockedViolationsBlocked: 0,
-            error: 'Fill group did not run.',
+            revertedLockItems: [],
           };
-          let lastErrorFeedback = '';
+          let aborted = false;
+          let filledThrough = planInfo.waves.length > 0
+            ? Math.min(...group.sheetKeys.map(key => planInfo.trackedBySheet[key] ?? 0))
+            : planInfo.effectiveCount;
+          if (!useTrackedBacklog) {
+            filledThrough = 0;
+          }
 
-          for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
-            this.epochGuard.assertCurrent(
-              capturedEpoch,
-              `Fill batch aborted before attempt ${attempt} of group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
-            );
+          const stageToolSql = (sql: string): { accepted: string[]; error?: string; note?: string } => {
+            const allowedPhysicalNames = new Set<string>();
+            for (const [sheetKey, physicalName] of this.physicalTableNames.entries()) {
+              if (group.sheetKeys.includes(sheetKey)) {
+                allowedPhysicalNames.add(physicalName);
+              }
+            }
+            const statements = splitSqlStatements(normalizeSqlStructure(sql))
+              .map(stmt => stmt.trim())
+              .filter(stmt => stmt.length > 0);
+            const kept: string[] = [];
+            const rejectedTargets = new Set<string>();
+            for (const stmt of statements) {
+              const check = validateSqlTargetTables([stmt], allowedPhysicalNames);
+              if (check.valid) {
+                kept.push(stmt);
+              } else {
+                for (const target of check.unauthorizedTables) rejectedTargets.add(target);
+              }
+            }
+            if (rejectedTargets.size > 0 && !discardUnauthorizedTableEdits) {
+              return {
+                accepted: [],
+                error: `Unauthorized or forbidden SQL target(s): ${Array.from(rejectedTargets).sort().join(', ')}`,
+              };
+            }
+            if (rejectedTargets.size > 0) {
+              return {
+                accepted: kept,
+                note: `已丢弃 ${rejectedTargets.size} 处越权/禁止语句（${Array.from(rejectedTargets).sort().join(', ')}），其余 ${kept.length} 条已暂存。`,
+              };
+            }
+            return { accepted: kept };
+          };
 
-            const activeCatalog = this.state.catalog
-              ? deepCloneTableCatalog(this.state.catalog)
-              : initialCatalog;
-            const baseMessages = request.buildMessages
-              ? await request.buildMessages(group, activeCatalog)
-              : await this.buildConfiguredFillMessages(group, activeCatalog);
-            const messages: AiChatMessage[] = lastErrorFeedback
-              ? [
-                  ...baseMessages,
-                  {
-                    role: 'user',
-                    content: `上一次填表输出存在错误：${lastErrorFeedback}\n请严格修正后重新输出完整的 <tableEdit>...</tableEdit> SQL 语句。`,
-                  },
-                ]
-              : baseMessages.slice();
-            const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, activeCatalog);
+          const runNativeToolRounds = async (
+            initialMessages: AiChatMessage[],
+            effectivePresetId: string | undefined,
+          ): Promise<{ text: string } | { error: string }> => {
+            const CONTINUE_GUIDE = '逐表对照原任务和表格规则核对遗漏，包括必要的纪要。无需更新的表省略，允许留空且没有填写依据的表或字段保留原样。只提交尚未接收的修改。确认没有待提交的修改时，单独调用 table_fill_done（confirmed 填 true）。';
+            const MAX_TOOL_TURNS = 8;
+            const history: AiChatMessage[] = initialMessages.slice();
+            const acceptedStatements: string[] = [];
+            const seenCallIds = new Set<string>();
+            let firstContent = '';
+            let lastError = '';
 
-            let completionContent: string;
-            try {
-              const completion = await this.aiGateway!.complete({
-                messages,
+            for (let turn = 0; turn < MAX_TOOL_TURNS; turn += 1) {
+              if (isAbortLike(undefined, effectiveSignal)) {
+                throw new Error('AbortError: fill aborted by user');
+              }
+              this.epochGuard.assertCurrent(
+                capturedEpoch,
+                `Fill batch aborted during tool rounds of group "${group.groupKey}".`,
+              );
+              const completion: AiCompletionResult = await this.aiGateway!.complete({
+                messages: history,
                 namespace: 'table-fill',
                 role: 'table',
                 presetId: effectivePresetId,
                 temperature: request.temperature,
                 maxTokens: request.maxTokens,
-                signal: signal ?? request.signal,
+                signal: effectiveSignal,
+                tools: buildTableFillNativeTools(),
+                toolChoice: 'auto',
               });
-              completionContent = completion.content ?? '';
-            } catch (error: unknown) {
-              if (error instanceof StaleEpochError) {
+              const content = completion.content ?? '';
+              if (!firstContent) firstContent = content;
+
+              const rawCalls = completion.toolCalls ?? [];
+              const turnCallKeys = new Set<string>();
+              const calls: AiToolCall[] = [];
+              for (const call of rawCalls) {
+                const key = call.id ? JSON.stringify([call.id, call.name, call.arguments]) : null;
+                if (key !== null) {
+                  if (turnCallKeys.has(key)) continue;
+                  turnCallKeys.add(key);
+                }
+                calls.push(call);
+              }
+
+              if (calls.length === 0) {
+                if (turn === 0) {
+                  // Model answered in prose on the first turn: legacy text fallback.
+                  return { text: content };
+                }
+                history.push({
+                  role: 'user',
+                  content: `【填表工具回执】\n未收到完整的工具调用，已暂存 ${acceptedStatements.length} 条操作。\n${CONTINUE_GUIDE}`,
+                });
+                continue;
+              }
+
+              type ParsedCall =
+                | { kind: 'sql'; sql: string }
+                | { kind: 'sql-empty' }
+                | { kind: 'done' }
+                | { kind: 'error'; message: string };
+              const parsedCalls: ParsedCall[] = [];
+              for (const call of calls) {
+                if (call.name === TABLE_SQL_TOOL_NAME) {
+                  const parsed = parseTableFillToolArguments(call.arguments);
+                  if ('error' in parsed) {
+                    parsedCalls.push({ kind: 'error', message: parsed.error });
+                  } else if (!parsed.sql) {
+                    parsedCalls.push({ kind: 'sql-empty' });
+                  } else {
+                    parsedCalls.push({ kind: 'sql', sql: parsed.sql });
+                  }
+                } else if (call.name === TABLE_FILL_DONE_TOOL_NAME) {
+                  parsedCalls.push(
+                    isTableFillDoneArguments(call.arguments)
+                      ? { kind: 'done' }
+                      : { kind: 'error', message: 'table_fill_done 需要明确确认，参数请使用 {"confirmed":true}。' },
+                  );
+                } else {
+                  parsedCalls.push({ kind: 'error', message: `未知工具 ${call.name}，请使用填表工具。` });
+                }
+              }
+
+              const sole = parsedCalls.length === 1 ? parsedCalls[0] : undefined;
+              if (sole && (sole.kind === 'done' || sole.kind === 'sql-empty')) {
+                const finalSql = acceptedStatements.length > 0
+                  ? `${acceptedStatements.join(';\n')};`
+                  : '';
+                return { text: formatTableFillToolResponse(firstContent, finalSql) };
+              }
+
+              const receipts: string[] = [];
+              let allParsedOk = true;
+              for (const parsed of parsedCalls) {
+                let status: 'accepted' | 'rejected' | 'pending' = 'pending';
+                let message = '收到本批回执后，请在下一轮单独调用 table_fill_done 确认完成。';
+                if (parsed.kind === 'error') {
+                  status = 'rejected';
+                  message = parsed.message;
+                  lastError = parsed.message;
+                  allParsedOk = false;
+                } else if (parsed.kind === 'sql') {
+                  const staged = stageToolSql(parsed.sql);
+                  if (staged.error) {
+                    status = 'rejected';
+                    message = staged.error;
+                    lastError = staged.error;
+                    allParsedOk = false;
+                  } else {
+                    acceptedStatements.push(...staged.accepted);
+                    status = 'accepted';
+                    message = staged.note ?? `本批已暂存 ${staged.accepted.length} 条操作。`;
+                  }
+                } else if (parsed.kind === 'done') {
+                  message = '已记录确认，但 table_fill_done 必须单独调用；请下一轮单独调用它结束本轮。';
+                }
+                receipts.push(JSON.stringify({
+                  status,
+                  message,
+                  total_accepted: acceptedStatements.length,
+                  next: CONTINUE_GUIDE,
+                }));
+              }
+
+              const ids = calls.map(call => call.id);
+              const useStructured = calls.length > 0
+                && ids.every(id => typeof id === 'string' && id.length > 0 && !seenCallIds.has(id))
+                && new Set(ids).size === ids.length
+                && allParsedOk;
+              if (useStructured) {
+                for (const id of ids) seenCallIds.add(id as string);
+                history.push({ role: 'assistant', content, toolCalls: calls });
+                calls.forEach((call, callIndex) => {
+                  history.push({
+                    role: 'user',
+                    content: receipts[callIndex] ?? '',
+                    toolCallId: call.id,
+                  });
+                });
+              } else {
+                const rawResponse = [content, ...calls.map(call => `${call.name}(${call.arguments})`)]
+                  .filter(Boolean)
+                  .join('\n');
+                history.push({ role: 'assistant', content: rawResponse });
+                history.push({ role: 'user', content: `【填表工具回执】\n${receipts.join('\n')}` });
+              }
+            }
+
+            return {
+              error: `模型在 8 轮内未确认填表完成，已暂存的 ${acceptedStatements.length} 条操作未保存。${lastError ? `最近一次拒绝：${lastError}` : ''}`,
+            };
+          };
+
+          const abortedResult = (): TableSqlApplyResult => ({
+            ok: false,
+            statementsExecuted: aggregate.statementsExecuted,
+            totalChanges: aggregate.totalChanges,
+            changedSheetKeys: Array.from(aggregate.changedSheetKeys),
+            lockedViolationsBlocked: aggregate.lockedViolationsBlocked,
+            revertedLockItems: aggregate.revertedLockItems.slice(),
+            ...(aggregate.commitResult ? { commitResult: aggregate.commitResult } : {}),
+            error: 'Fill aborted by user.',
+          });
+
+          for (const wave of planInfo.waves) {
+            if (isAbortLike(undefined, effectiveSignal)) {
+              aborted = true;
+              break;
+            }
+            let waveOk = false;
+            let lastErrorFeedback = '';
+            let waveLastResult: TableSqlApplyResult = {
+              ok: false,
+              statementsExecuted: 0,
+              totalChanges: 0,
+              changedSheetKeys: [],
+              lockedViolationsBlocked: 0,
+              error: 'Fill group did not run.',
+            };
+
+            for (let attempt = 1; attempt <= maxRetries && !aborted; attempt += 1) {
+              this.epochGuard.assertCurrent(
+                capturedEpoch,
+                `Fill batch aborted before attempt ${attempt} of group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
+              );
+              if (isAbortLike(undefined, effectiveSignal)) {
+                aborted = true;
+                break;
+              }
+
+              const activeCatalog = this.state.catalog
+                ? cloneCatalogPreservingExtras(this.state.catalog)
+                : initialCatalog;
+              const baseMessages = request.buildMessages
+                ? await request.buildMessages(group, activeCatalog, wave)
+                : await this.buildConfiguredFillMessages(
+                    group,
+                    activeCatalog,
+                    {
+                      extraHint: request.extraHint,
+                      contextDepth: request.contextDepth,
+                      minContextMessageIndex: wave.minContextMessageIndex,
+                      maxContextMessageIndex: wave.maxContextMessageIndex,
+                      nativeToolsEnabled: planInfo.toolsEnabled,
+                    },
+                    worldbookCache,
+                  );
+              const messages: AiChatMessage[] = lastErrorFeedback
+                ? [
+                    ...baseMessages,
+                    {
+                      role: 'user',
+                      content: planInfo.toolsEnabled
+                        ? `上一次填表输出存在错误：${lastErrorFeedback}\n请严格修正后重新通过 table_sql 工具提交完整的 SQL 语句，或在确认无修改时调用 table_fill_done。`
+                        : `上一次填表输出存在错误：${lastErrorFeedback}\n请严格修正后重新输出完整的 <tableEdit>...</tableEdit> SQL 语句。`,
+                    },
+                  ]
+                : baseMessages.slice();
+              const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, activeCatalog);
+
+              let completionContent: string;
+              try {
+                if (planInfo.toolsEnabled) {
+                  const toolOutcome = await runNativeToolRounds(messages, effectivePresetId);
+                  if ('error' in toolOutcome) {
+                    lastErrorFeedback = toolOutcome.error;
+                    waveLastResult = {
+                      ok: false,
+                      statementsExecuted: 0,
+                      totalChanges: 0,
+                      changedSheetKeys: [],
+                      lockedViolationsBlocked: 0,
+                      error: toolOutcome.error,
+                    };
+                    continue;
+                  }
+                  completionContent = toolOutcome.text;
+                } else {
+                  const completion = await this.aiGateway!.complete({
+                    messages,
+                    namespace: 'table-fill',
+                    role: 'table',
+                    presetId: effectivePresetId,
+                    temperature: request.temperature,
+                    maxTokens: request.maxTokens,
+                    signal: effectiveSignal,
+                  });
+                  completionContent = completion.content ?? '';
+                }
+              } catch (error: unknown) {
+                if (error instanceof StaleEpochError) {
+                  throw error;
+                }
+                if (isAbortLike(error, effectiveSignal)) {
+                  aborted = true;
+                  break;
+                }
+                const errMsg = toErrorMessage(error);
+                lastErrorFeedback = errMsg;
+                waveLastResult = {
+                  ok: false,
+                  statementsExecuted: 0,
+                  totalChanges: 0,
+                  changedSheetKeys: [],
+                  lockedViolationsBlocked: 0,
+                  error: errMsg,
+                };
+                continue;
+              }
+
+              this.epochGuard.assertCurrent(
+                capturedEpoch,
+                `Fill batch aborted after AI completion for group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
+              );
+              if (isAbortLike(undefined, effectiveSignal)) {
+                aborted = true;
+                break;
+              }
+
+              if (minResponseLength > 0 && completionContent.trim().length < minResponseLength) {
+                const errMsg = `填表 AI 输出长度不足（${completionContent.trim().length} < ${minResponseLength}）`;
+                lastErrorFeedback = errMsg;
+                waveLastResult = {
+                  ok: false,
+                  statementsExecuted: 0,
+                  totalChanges: 0,
+                  changedSheetKeys: [],
+                  lockedViolationsBlocked: 0,
+                  error: errMsg,
+                };
+                continue;
+              }
+
+              const extracted = extractTableEditBlocks(completionContent, { lastPairOnly });
+              if (extracted.rawBlocks.length === 0) {
+                lastErrorFeedback = MISSING_TABLE_EDIT_ERROR;
+                waveLastResult = {
+                  ok: false,
+                  statementsExecuted: 0,
+                  totalChanges: 0,
+                  changedSheetKeys: [],
+                  lockedViolationsBlocked: 0,
+                  error: MISSING_TABLE_EDIT_ERROR,
+                };
+                continue;
+              }
+
+              let applyResult: TableSqlApplyResult;
+              try {
+                applyResult = await this.executeSqlAndDslInternal(
+                  capturedEpoch,
+                  extracted.sqlStatements,
+                  extracted.dslCommands,
+                  {
+                    targetSheetKeys: group.sheetKeys,
+                    messageIndex: request.messageIndex,
+                    source,
+                    enforceLocks: true,
+                    discardUnauthorizedTableEdits,
+                  },
+                );
+              } catch (error: unknown) {
+                if (error instanceof StaleEpochError) {
+                  throw error;
+                }
+                if (isAbortLike(error, effectiveSignal)) {
+                  aborted = true;
+                  break;
+                }
                 throw error;
               }
-              const errMsg = toErrorMessage(error);
-              lastErrorFeedback = errMsg;
-              lastResult = {
-                ok: false,
-                statementsExecuted: 0,
-                totalChanges: 0,
-                changedSheetKeys: [],
-                lockedViolationsBlocked: 0,
-                error: errMsg,
-              };
-              continue;
+              waveLastResult = applyResult;
+              if (applyResult.ok) {
+                waveOk = true;
+                break;
+              }
+              lastErrorFeedback = applyResult.error ?? 'SQL 执行失败';
             }
 
-            this.epochGuard.assertCurrent(
-              capturedEpoch,
-              `Fill batch aborted after AI completion for group "${group.groupKey}": session epoch ${capturedEpoch} is stale.`,
-            );
-
-            if (minResponseLength > 0 && completionContent.trim().length < minResponseLength) {
-              const errMsg = `填表 AI 输出长度不足（${completionContent.trim().length} < ${minResponseLength}）`;
-              lastErrorFeedback = errMsg;
-              lastResult = {
-                ok: false,
-                statementsExecuted: 0,
-                totalChanges: 0,
-                changedSheetKeys: [],
-                lockedViolationsBlocked: 0,
-                error: errMsg,
-              };
-              continue;
+            if (aborted) {
+              aggregate.ok = false;
+              aggregate.error = 'Fill aborted by user.';
+              break;
             }
 
-            const extracted = extractTableEditBlocks(completionContent, { lastPairOnly });
-            if (extracted.rawBlocks.length === 0) {
-              lastErrorFeedback = MISSING_TABLE_EDIT_ERROR;
-              lastResult = {
-                ok: false,
-                statementsExecuted: 0,
-                totalChanges: 0,
-                changedSheetKeys: [],
-                lockedViolationsBlocked: 0,
-                error: MISSING_TABLE_EDIT_ERROR,
-              };
-              continue;
+            aggregate.statementsExecuted += waveLastResult.statementsExecuted;
+            aggregate.totalChanges += waveLastResult.totalChanges;
+            aggregate.lockedViolationsBlocked += waveLastResult.lockedViolationsBlocked;
+            for (const key of waveLastResult.changedSheetKeys) aggregate.changedSheetKeys.add(key);
+            if (waveLastResult.revertedLockItems) {
+              aggregate.revertedLockItems.push(...waveLastResult.revertedLockItems);
             }
-
-            const applyResult = await this.executeSqlAndDslInternal(
-              capturedEpoch,
-              extracted.sqlStatements,
-              extracted.dslCommands,
-              {
-                targetSheetKeys: group.sheetKeys,
-                messageIndex: request.messageIndex,
-                source,
-                enforceLocks: true,
-                discardUnauthorizedTableEdits,
-              },
-            );
-            lastResult = applyResult;
-            if (applyResult.ok) {
-              return applyResult;
+            if (waveLastResult.commitResult) {
+              aggregate.commitResult = waveLastResult.commitResult;
             }
-            lastErrorFeedback = applyResult.error ?? 'SQL 执行失败';
+            if (waveOk) {
+              filledThrough = wave.filledThroughAiFloorCount;
+            } else {
+              aggregate.ok = false;
+              aggregate.error = waveLastResult.error ?? 'Fill wave failed.';
+              break;
+            }
           }
 
-          return lastResult;
+          if (planInfo.waves.length === 0) {
+            filledThrough = planInfo.effectiveCount;
+          }
+
+          const result: TableSqlApplyResult = aborted
+            ? abortedResult()
+            : {
+                ok: aggregate.ok,
+                statementsExecuted: aggregate.statementsExecuted,
+                totalChanges: aggregate.totalChanges,
+                changedSheetKeys: Array.from(aggregate.changedSheetKeys),
+                lockedViolationsBlocked: aggregate.lockedViolationsBlocked,
+                ...(aggregate.revertedLockItems.length > 0
+                  ? { revertedLockItems: aggregate.revertedLockItems.slice() }
+                  : {}),
+                ...(aggregate.commitResult ? { commitResult: aggregate.commitResult } : {}),
+                ...(aggregate.error ? { error: aggregate.error } : {}),
+              };
+          return { result, filledThrough, aborted };
         },
-        request.signal,
+        // Deliberately NOT forwarding `request.signal` into the mapper race:
+        // abort is handled inside each group as a clean `aborted` result so
+        // callers take their termination branch instead of an exception
+        // (and no backup-restore on user cancel).
+        undefined,
       );
 
+      const results = outcomes.map(outcome => outcome.result);
+      outcomes.forEach((outcome, index) => {
+        const planInfo = groupPlans[index]!;
+        for (const sheetKey of planInfo.group.sheetKeys) {
+          const tracked = planInfo.trackedBySheet[sheetKey] ?? 0;
+          const reached = Math.max(tracked, Math.min(outcome.filledThrough, planInfo.effectiveCountBySheet[sheetKey] ?? planInfo.effectiveCount));
+          filledThroughAiFloorCountBySheet[sheetKey] = reached;
+        }
+      });
+      const anyAborted = outcomes.some(outcome => outcome.aborted);
+
       return {
-        ok: results.every(r => r.ok),
+        ok: !anyAborted && results.every(r => r.ok),
         epoch: capturedEpoch,
         groupsProcessed: results.length,
         results,
+        ...(anyAborted ? { aborted: true } : {}),
+        filledThroughAiFloorCountBySheet: { ...filledThroughAiFloorCountBySheet },
+        effectiveAiFloorCountBySheet: { ...effectiveAiFloorCountBySheet },
       };
     } finally {
       await endSaveWindow().catch((err: unknown): void => {

@@ -139,12 +139,62 @@ function validateDdl(
   if (columns.length === 0) {
     return { ok: false, error: `${label}: DDL must declare at least one column.` };
   }
-  const warnings: string[] = [];
   const firstColDecoded = decodeSqlIdentifier(columns[0]).toLowerCase();
   if (firstColDecoded !== 'row_id') {
-    warnings.push(`${label}: First DDL column is "${columns[0]}", expected "row_id".`);
+    return {
+      ok: false,
+      error: `${label}: First DDL column is "${columns[0]}", expected "row_id" (column 0 must be row_id).`,
+    };
   }
-  return { ok: true, tableName, columns, warnings };
+  return { ok: true, tableName, columns, warnings: [] };
+}
+
+/**
+ * Deterministic schema fingerprint of a catalog (sheet keys, names, order,
+ * header rows and DDL). Used as the optimistic-concurrency token between
+ * compile and apply: data-only edits do not change it, schema edits do.
+ */
+export function computeCatalogFingerprint(catalog: TableCatalog): string {
+  const parts: string[] = [];
+  for (const { sheetKey, sheet } of getSortedSheets(catalog)) {
+    const headers = (sheet.content[0] ?? []).map((cell) => (cell === null ? 'row_id' : String(cell)));
+    parts.push(`${sheetKey}|${sheet.name}|${sheet.orderNo ?? ''}|${headers.join(',')}|${sheet.sourceData.ddl ?? ''}`);
+  }
+  const text = parts.join('\n');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `fnv1a:${(hash >>> 0).toString(16).padStart(8, '0')}:${text.length}`;
+}
+
+export type TemplateProposalCompileResultWithFingerprint =
+  TemplateProposalCompileResult & { readonly baseCatalogFingerprint: string };
+
+function validateDdlAgainstSheet(
+  label: string,
+  ddlColumns: readonly string[],
+  ddlTableName: string,
+  expectedPhysicalName: string,
+  headers: readonly TableCellValue[],
+): string | null {
+  const actualTable = decodeSqlIdentifier(ddlTableName).toLowerCase();
+  const expectedTable = decodeSqlIdentifier(expectedPhysicalName).toLowerCase();
+  if (actualTable !== expectedTable) {
+    return `${label}: DDL table name "${ddlTableName}" does not match expected physical table "${expectedPhysicalName}".`;
+  }
+  const expectedColumns = mapSqlColumnIdentifiers(headers).mappings.map((m) => m.sqlName.toLowerCase());
+  const actualColumns = ddlColumns.map((col) => decodeSqlIdentifier(col).toLowerCase());
+  if (actualColumns.length !== expectedColumns.length) {
+    return `${label}: DDL declares ${actualColumns.length} columns but headers declare ${expectedColumns.length}; they must match.`;
+  }
+  for (let i = 0; i < expectedColumns.length; i += 1) {
+    if (actualColumns[i] !== expectedColumns[i]) {
+      return `${label}: DDL column #${i + 1} "${ddlColumns[i]}" does not match header "${String(headers[i] ?? '')}" (expected "${expectedColumns[i]}").`;
+    }
+  }
+  return null;
 }
 
 function findColumnIndex(headers: readonly TableCellValue[], targetColumnName: string): number {
@@ -327,7 +377,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
   compileProposal(
     catalog: TableCatalog,
     operations: readonly TemplateChangeOperation[],
-  ): TemplateProposalCompileResult {
+  ): TemplateProposalCompileResultWithFingerprint {
     const preview = deepCloneTableCatalog(catalog);
     const errors: string[] = [];
     const warnings: string[] = [];
@@ -364,7 +414,8 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
           let headersInvalid = false;
           for (const diag of headerCheck.diagnostics) {
             if (diag.code === 'missing_row_id') {
-              warnings.push(`${label}: Column 0 "${diag.originalName}" is not "row_id".`);
+              errors.push(`${label}: Column 0 "${diag.originalName}" is not "row_id" (column 0 must be row_id).`);
+              headersInvalid = true;
             } else {
               errors.push(`${label}: Invalid column #${diag.index + 1} "${diag.originalName}" (${diag.code}).`);
               headersInvalid = true;
@@ -380,6 +431,20 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
               continue;
             }
             warnings.push(...ddlResult.warnings);
+            let expectedPhysicalName = '';
+            try {
+              expectedPhysicalName = resolvePhysicalTableName(sheetName, op.sheetKey);
+            } catch (err) {
+              errors.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+              continue;
+            }
+            const mismatch = validateDdlAgainstSheet(
+              label, ddlResult.columns, ddlResult.tableName, expectedPhysicalName, headers,
+            );
+            if (mismatch) {
+              errors.push(mismatch);
+              continue;
+            }
             validatedDdl = op.ddl.trim();
           }
 
@@ -556,6 +621,24 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
             continue;
           }
           warnings.push(...ddlResult.warnings);
+          let expectedPhysicalName = '';
+          try {
+            expectedPhysicalName = resolvePhysicalTableName(sheet.name, op.sheetKey);
+          } catch (err) {
+            errors.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+            continue;
+          }
+          const mismatch = validateDdlAgainstSheet(
+            label,
+            ddlResult.columns,
+            ddlResult.tableName,
+            expectedPhysicalName,
+            sheet.content[0] ?? [],
+          );
+          if (mismatch) {
+            errors.push(mismatch);
+            continue;
+          }
           sheet.sourceData.ddl = ddl.trim();
           break;
         }
@@ -609,6 +692,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
       previewCatalog: valid ? preview : null,
       errors,
       warnings,
+      baseCatalogFingerprint: computeCatalogFingerprint(catalog),
     };
   }
 
@@ -617,7 +701,8 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
     userRequest: string,
     signal?: AbortSignal,
     options?: ProposeChangesFromAiOptions,
-  ): Promise<TemplateProposalCompileResult> {
+  ): Promise<TemplateProposalCompileResultWithFingerprint> {
+    const baseCatalogFingerprint = computeCatalogFingerprint(catalog);
     if (!this.aiGateway) {
       return {
         valid: false,
@@ -625,6 +710,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
         previewCatalog: null,
         errors: ['AI gateway is not configured for Template Assistant.'],
         warnings: [],
+        baseCatalogFingerprint,
       };
     }
     const trimmedRequest = userRequest.trim();
@@ -635,6 +721,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
         previewCatalog: null,
         errors: ['User request must not be empty.'],
         warnings: [],
+        baseCatalogFingerprint,
       };
     }
 
@@ -676,6 +763,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
           previewCatalog: null,
           errors: [parsed.error],
           warnings: [],
+          baseCatalogFingerprint,
         };
       }
       return this.compileProposal(catalog, parsed.operations);
@@ -688,12 +776,14 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
         previewCatalog: null,
         errors: [message],
         warnings: [],
+        baseCatalogFingerprint,
       };
     }
   }
 
   async applyCompiledProposal(
     result: TemplateProposalCompileResult,
+    options?: { readonly expectedCatalogFingerprint?: string },
   ): Promise<{ ok: boolean; error?: string }> {
     if (!result.valid || !result.previewCatalog) {
       return {
@@ -710,6 +800,27 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
 
     const previewCatalog = result.previewCatalog;
     const currentCatalog = this.tableDomain.getCatalog();
+
+    // Optimistic concurrency: never apply a stale preview over a schema
+    // that changed after compilation.
+    const resultFingerprint = (result as TemplateProposalCompileResultWithFingerprint).baseCatalogFingerprint;
+    const expectedFingerprint = options?.expectedCatalogFingerprint ?? resultFingerprint;
+    if (expectedFingerprint) {
+      if (!currentCatalog) {
+        return {
+          ok: false,
+          error: 'Table catalog changed since this proposal was compiled (catalog unavailable); please regenerate the proposal.',
+        };
+      }
+      const currentFingerprint = computeCatalogFingerprint(currentCatalog);
+      if (currentFingerprint !== expectedFingerprint) {
+        return {
+          ok: false,
+          error: 'Table structure changed since this proposal was compiled; please regenerate the proposal instead of applying a stale preview.',
+        };
+      }
+    }
+
     const previousSheets = new Map<string, TableSheet>();
     if (currentCatalog) {
       for (const { sheetKey, sheet } of getSortedSheets(currentCatalog)) {

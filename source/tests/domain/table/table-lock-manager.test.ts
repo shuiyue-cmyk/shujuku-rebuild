@@ -312,7 +312,12 @@ describe('summary-timeline', () => {
     expect(catalog.mate.version).toBe(1);
     const sheet = catalog.sheet_broken as TableSheet;
     expect(sheet.orderNo).toBe(0);
-    expect(sheet.content.slice(1).map(r => r.length)).toEqual([3, 3, 3]);
+    // Overflow cells are preserved by extending the header (width 4), never
+    // silently truncated.
+    expect(sheet.content[0]).toHaveLength(4);
+    expect(sheet.content.slice(1).map(r => r.length)).toEqual([4, 4, 4]);
+    expect(sheet.content[2]?.[3]).toBe('extra');
+    expect(repairs.some(r => r.includes('extended header'))).toBe(true);
     const ids = sheet.content.slice(1).map(r => r[0]);
     expect(new Set(ids).size).toBe(3);
   });

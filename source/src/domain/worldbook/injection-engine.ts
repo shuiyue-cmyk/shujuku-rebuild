@@ -22,7 +22,11 @@ import {
 } from '../../core/table-model';
 import type { WorldbookSyncResult } from '../m4-contracts';
 import { filterFlightModeHiddenRows } from '../table/flight-mode';
-import { isDatabaseGeneratedEntry } from './comment-meta';
+import {
+  isDatabaseGeneratedEntry,
+  isProtectedAgentEntry,
+  stripIsolationPrefix,
+} from './comment-meta';
 
 export interface WorldbookInjectionEngineDeps {
   readonly host: IHostGateway;
@@ -73,6 +77,41 @@ function parseKeywords(raw: string): string[] {
   return out;
 }
 
+/**
+ * Legacy `splitKeywordsByComma_ACU`: split on ASCII/Chinese commas only.
+ * Used for summary index codes and person names, where `;`/`\n` are data.
+ */
+export function splitKeywordsByComma(text: string): string[] {
+  const raw = (text ?? '').trim();
+  if (!raw) return [];
+  return raw.split(/[,，]/).map(k => k.trim()).filter(Boolean);
+}
+
+/**
+ * Legacy person-name keywords: comma-split the raw name and also emit the
+ * pre-bracket alias (`张三（少年）` also triggers on `张三`, `张三(重伤)` on `张三`).
+ */
+export function buildPersonNameKeywords(rawName: string): string[] {
+  const raw = (rawName ?? '').trim();
+  if (!raw) return [];
+  const baseParts = splitKeywordsByComma(raw);
+  const parts = baseParts.length > 0 ? baseParts : [raw];
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (!part || seen.has(part)) continue;
+    seen.add(part);
+    keys.push(part);
+    const bracketMatch = part.match(/^([^（(]+)[（(]/);
+    const alias = bracketMatch?.[1]?.trim();
+    if (alias && alias !== part && !seen.has(alias)) {
+      seen.add(alias);
+      keys.push(alias);
+    }
+  }
+  return keys;
+}
+
 function buildIsolationPrefix(isolationKey?: string): string {
   const normalized = (isolationKey ?? '').trim();
   return normalized ? `ACU-[${normalized}]-` : '';
@@ -114,20 +153,35 @@ function renderRowDetail(headers: readonly string[], row: readonly TableCellValu
 
 /**
  * Applies `$1` (function callback to prevent `$&`/`$$` expansion) and `{{var}}` placeholders.
+ * A template with neither `$1` nor any `{{var}}` placeholder would silently
+ * drop the table content, so the legacy default `# <sheetName>\n<content>`
+ * block is appended (and a warning logged) instead.
  */
 function applyTemplate(
   template: string,
   vars: Readonly<Record<string, string>>,
+  logger?: Logger,
 ): string {
   let result = template;
   const primaryValue = vars['content'] ?? vars['table'] ?? vars['row'] ?? '';
-  if (result.includes('$1')) {
+  const hasPrimaryPlaceholder = result.includes('$1');
+  const hasVarPlaceholder = /\{\{[^}]+\}\}/.test(result);
+  if (hasPrimaryPlaceholder) {
     result = result.replace(/\$1/g, () => primaryValue);
   }
-  return result.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (match, rawKey: string) => {
+  result = result.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (match, rawKey: string) => {
     const key = rawKey.trim();
     return Object.prototype.hasOwnProperty.call(vars, key) ? (vars[key] ?? '') : match;
   });
+  if (!hasPrimaryPlaceholder && !hasVarPlaceholder && primaryValue) {
+    logger?.warn(
+      '[worldbook] Injection template has no $1/{{var}} placeholder; appending default content block for',
+      vars['sheetName'] ?? vars['entryName'] ?? '',
+    );
+    const heading = (vars['sheetName'] ?? vars['entryName'] ?? '').trim();
+    result = heading ? `${result}\n\n# ${heading}\n${primaryValue}` : `${result}\n\n${primaryValue}`;
+  }
+  return result;
 }
 
 function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -150,8 +204,22 @@ function normalizePlacement(placement: PlacementConfig): {
   };
 }
 
+const MANAGED_RAW_COMPARE_KEYS = [
+  'udbManaged',
+  'udbRole',
+  'udbSheetUid',
+  'udbSheetName',
+  'udbIsolationKey',
+  'udbRowId',
+] as const;
+
 function hasEntryChanged(existing: WorldbookEntryRecord, desired: WorldbookEntryDraft): boolean {
+  if (existing.comment !== desired.comment) return true;
   if (existing.content !== desired.content) return true;
+  const existingRaw = existing.raw ?? {};
+  for (const key of MANAGED_RAW_COMPARE_KEYS) {
+    if (existingRaw[key] !== desired.raw[key]) return true;
+  }
   if (!arraysEqual(existing.keys, desired.keys)) return true;
   if (!arraysEqual(existing.secondaryKeys, desired.secondaryKeys)) return true;
   if (existing.constant !== desired.constant) return true;
@@ -242,9 +310,12 @@ export class WorldbookInjectionEngine {
     options?: { readonly outlineEntryEnabled?: boolean },
   ): WorldbookEntryDraft[] {
     const cfg = sheet.exportConfig;
-    if (!cfg.enabled || cfg.injectIntoWorldbook === false) {
+    if (!cfg.enabled) {
       return [];
     }
+    // `injectIntoWorldbook === false` suppresses only the main entries;
+    // extra-index entries below are still generated (legacy semantics).
+    const injectMainIntoWorldbook = cfg.injectIntoWorldbook !== false;
 
     const projected = this.projectSheetForWorldbook(sheet);
     // Never emit empty worldbook entries for 0-row tables.
@@ -267,8 +338,10 @@ export class WorldbookInjectionEngine {
     const drafts: WorldbookEntryDraft[] = [];
 
     // Special 1: Outline table (`TavernDB-ACU-OutlineTable`) respecting `outlineEntryEnabled`
+    // Default is disabled (0-TK occupy mode), matching `d681465c` defaults.
     if (isOutlineTableSheet(sheet)) {
-      const outlineEnabled = options?.outlineEntryEnabled !== false;
+      if (!injectMainIntoWorldbook) return drafts;
+      const outlineEnabled = options?.outlineEntryEnabled === true;
       const tableText = renderMarkdownTable(projected.headers, projected.rows);
       const content = template
         ? applyTemplate(template, {
@@ -277,7 +350,7 @@ export class WorldbookInjectionEngine {
             headers: projected.headers.join(' | '),
             table: tableText,
             content: tableText,
-          })
+          }, this.logger)
         : tableText;
       const placement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
       drafts.push({
@@ -307,12 +380,19 @@ export class WorldbookInjectionEngine {
     // Special 2: Summary table (`MemoryStart` / `总结条目N` / `MemoryEnd` + optional `纪要索引`)
     if (isSummaryTableSheet(sheet)) {
       const summaryPlacement = normalizePlacement(cfg.fixedEntryPlacement ?? cfg.entryPlacement);
+      const indexPlacement = normalizePlacement(cfg.fixedIndexPlacement ?? cfg.extraIndexPlacement);
       const keywordColIdx = projected.headers.indexOf('编码索引');
+      if (keywordColIdx < 0) {
+        // Legacy throws here; as a safe fallback we log and emit nothing for
+        // this sheet instead of stamping every row with the same keywords.
+        this.logger.error('Cannot find "编码索引" column in 总结表. Cannot process summary entries.', sheet.name);
+        return drafts;
+      }
       const rowDrafts: WorldbookEntryDraft[] = [];
 
       for (let i = 0; i < projected.rows.length; i += 1) {
         const row = projected.rows[i]!;
-        const keywords = keywordColIdx >= 0 ? parseKeywords(formatCell(row[keywordColIdx])) : configuredKeywords.slice();
+        const keywords = splitKeywordsByComma(formatCell(row[keywordColIdx]));
         if (keywords.length === 0) continue;
         const rowLine = `| ${projected.headers.map((_, idx) => formatCell(row[idx])).join(' | ')} |\n`;
         const content = template
@@ -324,7 +404,7 @@ export class WorldbookInjectionEngine {
               row: rowLine,
               content: rowLine,
               table: rowLine,
-            })
+            }, this.logger)
           : rowLine;
         rowDrafts.push({
           comment: `${isoPrefix}总结条目${i + 1}`,
@@ -350,18 +430,29 @@ export class WorldbookInjectionEngine {
         });
       }
 
-      if (rowDrafts.length > 0) {
+      if (injectMainIntoWorldbook && rowDrafts.length > 0) {
+        // Legacy 3-deep aligned group: MemoryStart / summary rows (shared
+        // order) / MemoryEnd occupy one consecutive block of 3 orders, with
+        // the wrapper entries keyword-triggered on `AM` under the fixed
+        // index placement.
+        const dataOrder = summaryPlacement.order;
+        const startOrder = Math.max(1, dataOrder - 1);
+        let memoryStartContent =
+          '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：\n\n';
+        if (projected.headers.length > 0) {
+          memoryStartContent += `# ${sheet.name}\n\n| ${projected.headers.join(' | ')} |\n|${projected.headers.map(() => '---').join('|')}|\n\n`;
+        }
         drafts.push({
           comment: `${isoPrefix}TavernDB-ACU-MemoryStart`,
-          content: '<memory>',
-          keys: [],
+          content: memoryStartContent,
+          keys: ['AM'],
           secondaryKeys: [],
-          constant: true,
+          constant: false,
           enabled: true,
           selective: false,
-          order: summaryPlacement.order,
-          position: summaryPlacement.position,
-          depth: summaryPlacement.depth,
+          order: startOrder,
+          position: indexPlacement.position,
+          depth: indexPlacement.depth,
           preventRecursion,
           excludeRecursion: preventRecursion,
           raw: {
@@ -375,15 +466,15 @@ export class WorldbookInjectionEngine {
         drafts.push(...rowDrafts);
         drafts.push({
           comment: `${isoPrefix}TavernDB-ACU-MemoryEnd`,
-          content: '</memory>',
-          keys: [],
+          content: '</过往记忆>',
+          keys: ['AM'],
           secondaryKeys: [],
-          constant: true,
+          constant: false,
           enabled: true,
           selective: false,
-          order: summaryPlacement.order + 2,
-          position: summaryPlacement.position,
-          depth: summaryPlacement.depth,
+          order: dataOrder + 1,
+          position: indexPlacement.position,
+          depth: indexPlacement.depth,
           preventRecursion,
           excludeRecursion: preventRecursion,
           raw: {
@@ -422,7 +513,7 @@ export class WorldbookInjectionEngine {
             keys: [],
             secondaryKeys: [],
             constant: true,
-            enabled: options?.outlineEntryEnabled !== false,
+            enabled: options?.outlineEntryEnabled === true,
             selective: false,
             order: idxPlacement.order,
             position: idxPlacement.position,
@@ -449,18 +540,22 @@ export class WorldbookInjectionEngine {
       const nameColIdx = projected.headers.indexOf('姓名') !== -1
         ? projected.headers.indexOf('姓名')
         : projected.headers.indexOf('角色名');
+      if (nameColIdx < 0) {
+        this.logger.error('Cannot find "姓名" or "角色名" column in 重要人物表. Cannot process person entries.', sheet.name);
+        return drafts;
+      }
 
       const personNames: string[] = [];
       const rowDrafts: WorldbookEntryDraft[] = [];
 
       for (let i = 0; i < projected.rows.length; i += 1) {
         const row = projected.rows[i]!;
-        const rawName = nameColIdx >= 0 ? formatCell(row[nameColIdx]).trim() : formatCell(row[0]).trim();
-        const keys = parseKeywords(rawName);
+        const rawName = formatCell(row[nameColIdx]).trim();
+        const keys = buildPersonNameKeywords(rawName);
         if (keys.length === 0) continue;
         personNames.push(rawName);
 
-        const defaultContent = renderRowDetail(projected.headers, row);
+        const defaultContent = `| ${projected.headers.map((_, idx) => formatCell(row[idx])).join(' | ')} |`;
         const content = template
           ? applyTemplate(template, {
               sheetName: sheet.name,
@@ -470,7 +565,7 @@ export class WorldbookInjectionEngine {
               row: defaultContent,
               content: defaultContent,
               table: renderMarkdownTable(projected.headers, [row]),
-            })
+            }, this.logger)
           : defaultContent;
         rowDrafts.push({
           comment: `${isoPrefix}重要人物条目${i + 1}`,
@@ -480,7 +575,8 @@ export class WorldbookInjectionEngine {
           constant: false,
           enabled: true,
           selective: false,
-          order: entryPlacement.order + i,
+          // All person rows share one order (legacy 3-deep group).
+          order: entryPlacement.order,
           position: entryPlacement.position,
           depth: entryPlacement.depth,
           preventRecursion,
@@ -496,16 +592,19 @@ export class WorldbookInjectionEngine {
         });
       }
 
-      if (rowDrafts.length > 0) {
+      // Legacy 3-deep aligned group: PersonsHeader / person rows (shared
+      // order) / PersonsIndex occupy one consecutive block of 3 orders.
+      if (injectMainIntoWorldbook && rowDrafts.length > 0) {
+        const headerContent = `# ${sheet.name}\n\n| ${projected.headers.join(' | ')} |\n|${projected.headers.map(() => '---').join('|')}|`;
         drafts.push({
           comment: `${isoPrefix}TavernDB-ACU-PersonsHeader`,
-          content: `| ${projected.headers.join(' | ')} |`,
+          content: headerContent,
           keys: [`${isoPrefix}TavernDB-ACU-PersonsHeader-Key`],
           secondaryKeys: [],
           constant: true,
           enabled: true,
           selective: false,
-          order: entryPlacement.order,
+          order: Math.max(1, entryPlacement.order - 1),
           position: entryPlacement.position,
           depth: entryPlacement.depth,
           preventRecursion,
@@ -519,15 +618,22 @@ export class WorldbookInjectionEngine {
           },
         });
         drafts.push(...rowDrafts);
+      }
+      if (personNames.length > 0) {
+        const indexContent =
+          `# 以下是之前剧情中登场过的角色\n\n| ${projected.headers[nameColIdx]} |\n|---|\n` +
+          personNames.map(name => `| ${name} |`).join('\n');
         drafts.push({
           comment: `${isoPrefix}TavernDB-ACU-ImportantPersonsIndex`,
-          content: `重要人物索引：${personNames.join('、')}`,
-          keys: [],
+          content: indexContent,
+          keys: [`${isoPrefix}TavernDB-ACU-ImportantPersonsIndex-Key`],
           secondaryKeys: [],
           constant: true,
           enabled: true,
           selective: false,
-          order: indexPlacement.order,
+          order: injectMainIntoWorldbook && rowDrafts.length > 0
+            ? entryPlacement.order + 1
+            : indexPlacement.order,
           position: indexPlacement.position,
           depth: indexPlacement.depth,
           preventRecursion,
@@ -544,7 +650,7 @@ export class WorldbookInjectionEngine {
       return drafts;
     }
 
-    if (cfg.splitByRow) {
+    if (injectMainIntoWorldbook && cfg.splitByRow) {
       const usedRowLabels = new Set<string>();
       for (let i = 0; i < projected.rows.length; i += 1) {
         const row = projected.rows[i]!;
@@ -572,7 +678,7 @@ export class WorldbookInjectionEngine {
             const colName = projected.headers[c]!;
             vars[colName] = formatCell(row[c]);
           }
-          content = applyTemplate(template, vars);
+          content = applyTemplate(template, vars, this.logger);
         }
 
         const keys = !constant && configuredKeywords.length === 0 && firstCell
@@ -602,7 +708,7 @@ export class WorldbookInjectionEngine {
           },
         });
       }
-    } else {
+    } else if (injectMainIntoWorldbook) {
       const tableText = renderMarkdownTable(projected.headers, projected.rows);
       const content = template
         ? applyTemplate(template, {
@@ -611,7 +717,7 @@ export class WorldbookInjectionEngine {
             headers: projected.headers.join(' | '),
             table: tableText,
             content: tableText,
-          })
+          }, this.logger)
         : tableText;
 
       drafts.push({
@@ -676,7 +782,7 @@ export class WorldbookInjectionEngine {
               headers: indexHeaders.join(' | '),
               table: indexTable,
               content: indexTable,
-            })
+            }, this.logger)
           : indexTable;
         const indexPlacement = normalizePlacement(cfg.extraIndexPlacement);
 
@@ -786,7 +892,13 @@ export class WorldbookInjectionEngine {
       };
     }
 
-    const isolationKey = options?.isolationKey;
+    // Isolation matching: an omitted key means the current/default slot
+    // (`''`), never "all slots"; only an explicit `'*'` matches every slot.
+    const matchAllIsolation = options?.isolationKey?.trim() === '*';
+    const isolationKey = matchAllIsolation ? '' : options?.isolationKey;
+    const matchIsolationKey: string | undefined = matchAllIsolation
+      ? undefined
+      : (isolationKey ?? '').trim();
     const suppressInGreeting = Boolean(options?.suppressInGreeting);
     const effectiveCatalog =
       options?.hiddenChronicleRowIds && options.hiddenChronicleRowIds.length > 0
@@ -799,7 +911,10 @@ export class WorldbookInjectionEngine {
     const usedOrders = new Set<number>();
 
     for (const entry of existingEntries) {
-      if (isDatabaseGeneratedEntry(entry, isolationKey)) {
+      // Protected Agent-internal entries are DB-owned for recognition, but
+      // table sync must never treat them as stale table entries or delete
+      // them; reserving their orders (else-branch) also avoids collisions.
+      if (!isProtectedAgentEntry(entry) && isDatabaseGeneratedEntry(entry, matchIsolationKey)) {
         if (!managedByComment.has(entry.comment)) {
           managedByComment.set(entry.comment, entry);
         } else {
@@ -834,6 +949,63 @@ export class WorldbookInjectionEngine {
 
       const rowDrafts = sheetDrafts.filter(d => d.raw.udbRole === 'row');
       const otherDrafts = sheetDrafts.filter(d => d.raw.udbRole !== 'row');
+      const memoryDrafts = otherDrafts.filter(
+        d => d.raw.udbRole === 'memory_start' || d.raw.udbRole === 'memory_end',
+      );
+      const personsGroupDrafts = otherDrafts.filter(
+        d => d.raw.udbRole === 'persons_header' || d.raw.udbRole === 'persons_index',
+      );
+
+      if (isSummaryTableSheet(sheet) && rowDrafts.length > 0 && memoryDrafts.length > 0) {
+        // 3-deep group: MemoryStart / all summary rows (shared) / MemoryEnd.
+        const dataOrder = rowDrafts[0]!.order;
+        const blockStart = this.allocConsecutiveOrderBlock(
+          usedOrders,
+          Math.max(1, dataOrder - 1),
+          3,
+        );
+        for (const draft of memoryDrafts) {
+          draft.order = draft.raw.udbRole === 'memory_start' ? blockStart : blockStart + 2;
+          if (suppressInGreeting) draft.enabled = false;
+        }
+        const memoryStartDraft = memoryDrafts.find(d => d.raw.udbRole === 'memory_start');
+        const memoryEndDraft = memoryDrafts.find(d => d.raw.udbRole === 'memory_end');
+        if (memoryStartDraft) desiredEntries.push(memoryStartDraft);
+        for (const draft of rowDrafts) {
+          draft.order = blockStart + 1;
+          if (suppressInGreeting) draft.enabled = false;
+          desiredEntries.push(draft);
+        }
+        if (memoryEndDraft) desiredEntries.push(memoryEndDraft);
+        for (const draft of otherDrafts) {
+          if (memoryDrafts.includes(draft)) continue;
+          draft.order = this.allocOrder(usedOrders, draft.order);
+          if (suppressInGreeting) draft.enabled = false;
+          desiredEntries.push(draft);
+        }
+        continue;
+      }
+
+      if (isImportantPersonsTableSheet(sheet) && rowDrafts.length > 0 && personsGroupDrafts.length > 0) {
+        // 3-deep group: PersonsHeader / all person rows (shared) / PersonsIndex.
+        const headerDraft = personsGroupDrafts.find(d => d.raw.udbRole === 'persons_header');
+        const preferredStart = headerDraft?.order ?? Math.max(1, rowDrafts[0]!.order - 1);
+        const blockStart = this.allocConsecutiveOrderBlock(usedOrders, preferredStart, 3);
+        for (const draft of personsGroupDrafts) {
+          draft.order = draft.raw.udbRole === 'persons_header' ? blockStart : blockStart + 2;
+          if (suppressInGreeting) draft.enabled = false;
+        }
+        const personsHeaderDraft = personsGroupDrafts.find(d => d.raw.udbRole === 'persons_header');
+        const personsIndexDraft = personsGroupDrafts.find(d => d.raw.udbRole === 'persons_index');
+        if (personsHeaderDraft) desiredEntries.push(personsHeaderDraft);
+        for (const draft of rowDrafts) {
+          draft.order = blockStart + 1;
+          if (suppressInGreeting) draft.enabled = false;
+          desiredEntries.push(draft);
+        }
+        if (personsIndexDraft) desiredEntries.push(personsIndexDraft);
+        continue;
+      }
 
       if (rowDrafts.length > 0) {
         const preferredStart = rowDrafts[0]!.order;
@@ -980,7 +1152,11 @@ export class WorldbookInjectionEngine {
 
   /**
    * Deletes all DB-generated entries (optionally scoped to `isolationKey`) from
-   * `targetBook`, leaving non-DB user entries untouched.
+   * `targetBook`, leaving non-DB user entries untouched. An omitted key means
+   * the current/default slot (`''`); only an explicit `'*'` deletes across
+   * every isolation slot. Protected Agent-internal entries are deleted too
+   * (this is the explicit cleanup path — unlike table sync, which preserves
+   * them), subject to the same isolation scoping.
    */
   async deleteAllGeneratedEntries(targetBook: string, isolationKey?: string): Promise<number> {
     if (!this.host.isWorldbookAvailable()) return 0;
@@ -988,9 +1164,22 @@ export class WorldbookInjectionEngine {
     const rawBookName = await this.host.resolveRawWorldbookName(targetBook);
     if (!rawBookName) return 0;
 
+    const matchAllIsolation = isolationKey?.trim() === '*';
+    const matchIsolationKey: string | undefined = matchAllIsolation
+      ? undefined
+      : (isolationKey ?? '').trim();
+    const isProtectedInScope = (entry: WorldbookEntryRecord): boolean => {
+      if (!isProtectedAgentEntry(entry)) return false;
+      if (matchIsolationKey === undefined) return true;
+      const { isolationKey: parsedIso } = stripIsolationPrefix(entry.comment.trim());
+      if (parsedIso !== null) return parsedIso === matchIsolationKey;
+      if (entry.comment.trim().startsWith(`TavernDB-ACU-${matchIsolationKey}-`)) return true;
+      return matchIsolationKey.length === 0;
+    };
+
     const entries = await this.host.getWorldbookEntries(rawBookName);
     const uids = entries
-      .filter(entry => isDatabaseGeneratedEntry(entry, isolationKey))
+      .filter(entry => isDatabaseGeneratedEntry(entry, matchIsolationKey) || isProtectedInScope(entry))
       .map(entry => entry.uid);
 
     if (uids.length === 0) return 0;

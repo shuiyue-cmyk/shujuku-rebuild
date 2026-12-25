@@ -21,10 +21,12 @@ import type { AiChatMessage, IAiGateway } from '../contracts';
 import type { IRecallDomain, PlotTaskConfig, PlotTaskLike, PlotTaskRunResult } from '../m4-contracts';
 import { DEFAULT_PLOT_MAX_RETRIES, DEFAULT_PLOT_RECALL_COUNT } from './plot-presets';
 import {
+  applyContextTagFilters,
   extractLastTagsFromText,
   formatMergedPlotInjection,
   hasClosedTagBlock,
   mergeExtractedTags,
+  parseContextBoundaryRules,
   parseTagList,
   unwrapUserInput,
 } from './plot-tag-utils';
@@ -84,6 +86,19 @@ export interface ExecutePlotStagesOptions {
   readonly rates?: PlotRatesContext;
   readonly recallCount?: number;
   readonly aiFloorCount?: number;
+  /**
+   * Preset context window for `$7`: keep only the last `contextTurns`
+   * messages (after filtering). `0` empties `$7`. Undefined = keep all given.
+   */
+  readonly contextTurns?: number;
+  /** Raw preset `contextExtractRules` (JSON string / array / legacy tags). */
+  readonly contextExtractRules?: unknown;
+  /** Raw preset `contextExcludeRules` (JSON string / array / legacy tags). */
+  readonly contextExcludeRules?: unknown;
+  /** Legacy preset `contextExtractTags` string, consulted when no explicit extract rules. */
+  readonly contextExtractTags?: string;
+  /** Legacy preset `contextExcludeTags` string, consulted when no explicit exclude rules. */
+  readonly contextExcludeTags?: string;
   readonly apiPresetResolution?: PlotApiPresetResolutionInputs;
   readonly collectWorldbookForTask?: (
     task: PlotTaskConfig,
@@ -131,6 +146,11 @@ export function resolvePlotTaskPresetId(
   if (fromOverride) return fromOverride;
   const fromTask = task.presetId?.trim();
   if (fromTask) return fromTask;
+  // UI-persisted per-task API preset preserved losslessly on the task object.
+  const fromTaskApiPreset = (task as unknown as Record<string, unknown>)['taskApiPreset'];
+  if (typeof fromTaskApiPreset === 'string' && fromTaskApiPreset.trim()) {
+    return fromTaskApiPreset.trim();
+  }
   const fromSection = inputs?.plotApiPreset?.trim();
   if (fromSection) return fromSection;
   const fromFeature = inputs?.featurePresetId?.trim();
@@ -357,10 +377,16 @@ function collectReferencedTagTexts(
 
 function buildTaskMessages(task: PlotTaskConfig, promptCtx: PlotPromptContext): AiChatMessage[] {
   if (task.promptGroup && task.promptGroup.length > 0) {
-    return task.promptGroup.map(segment => ({
-      role: segment.role,
-      content: interpolatePlotPrompt(segment.content, promptCtx),
-    }));
+    const messages = task.promptGroup
+      .filter(segment => segment.content.trim().length > 0)
+      .map(segment => ({
+        role: segment.role,
+        content: interpolatePlotPrompt(segment.content, promptCtx),
+      }));
+    if (messages.length > 0) {
+      return messages;
+    }
+    // All segments empty (e.g. locked placeholders): fall through to prompt fields.
   }
 
   const messages: AiChatMessage[] = [];
@@ -387,6 +413,50 @@ function buildAbortedTaskResult(task: PlotTaskConfig, durationMs: number): PlotT
     extractedTags: {},
     durationMs,
   };
+}
+
+/**
+ * Applies preset context filtering to the caller-provided recent messages:
+ * extract/exclude boundary rules per message, then keeps the last
+ * `contextTurns` entries. With no rules and no `contextTurns`, the input is
+ * returned unchanged (backward compatible). Filtering is idempotent, so a
+ * domain that already filtered AI floors may safely pass rules again.
+ */
+export function filterRecentMessagesForContext(
+  recentMessages: readonly string[] | undefined,
+  options: {
+    readonly contextTurns?: number;
+    readonly contextExtractRules?: unknown;
+    readonly contextExcludeRules?: unknown;
+    readonly contextExtractTags?: string;
+    readonly contextExcludeTags?: string;
+  },
+): readonly string[] | undefined {
+  if (recentMessages === undefined) return undefined;
+  const hasExtract = parseContextBoundaryRules(options.contextExtractRules, options.contextExtractTags).length > 0;
+  const hasExclude = parseContextBoundaryRules(options.contextExcludeRules, options.contextExcludeTags).length > 0;
+  let result: readonly string[] = recentMessages;
+  if (hasExtract || hasExclude) {
+    result = result.map(message => applyContextTagFilters(message, {
+      extractRules: options.contextExtractRules,
+      excludeRules: options.contextExcludeRules,
+      extractTags: options.contextExtractTags,
+      excludeTags: options.contextExcludeTags,
+    }));
+  }
+  if (options.contextTurns !== undefined) {
+    const turns = Math.max(0, Math.floor(options.contextTurns) || 0);
+    result = turns === 0 ? [] : result.slice(-turns);
+  }
+  return result;
+}
+
+/** True when a task's preserved `mergeStrategy` demands replace (not append) merging. */
+function taskUsesReplaceMerge(task: PlotTaskConfig): boolean {
+  const strategy = (task as unknown as Record<string, unknown>)['mergeStrategy'];
+  if (typeof strategy !== 'string') return false;
+  const normalized = strategy.trim().toLowerCase();
+  return normalized === 'replace' || normalized === 'overwrite' || normalized === 'override';
 }
 
 /**
@@ -421,6 +491,14 @@ export async function executePlotStages(
     epochGuard,
     expectedEpoch,
   } = options;
+  // `$7` source: preset extract/exclude rules + contextTurns window.
+  const effectiveRecentMessages = filterRecentMessagesForContext(recentMessages, {
+    contextTurns: options.contextTurns,
+    contextExtractRules: options.contextExtractRules,
+    contextExcludeRules: options.contextExcludeRules,
+    contextExtractTags: options.contextExtractTags,
+    contextExcludeTags: options.contextExcludeTags,
+  });
   const clock = options.clock ?? SYSTEM_CLOCK;
   const logger = options.logger ?? NOOP_LOGGER;
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_PLOT_CONCURRENCY) || DEFAULT_PLOT_CONCURRENCY);
@@ -489,7 +567,7 @@ export async function executePlotStages(
             try {
               const outcome = await recallDomain.runForPlotTask(taskLike, {
                 userInput,
-                ...(recentMessages !== undefined ? { recentMessages } : {}),
+                ...(effectiveRecentMessages !== undefined ? { recentMessages: effectiveRecentMessages } : {}),
                 ...(catalog !== undefined ? { catalog } : {}),
                 ...(activeSignal ? { signal: activeSignal } : {}),
               });
@@ -539,15 +617,22 @@ export async function executePlotStages(
             }
           }
 
-          // Task-level worldbook collection with referenced {{tag}} text expansion
+          // Task-level worldbook collection with referenced {{tag}} text expansion.
+          // Runs when either variant is missing: a globally forced `worldbookText`
+          // ($1) no longer suppresses the per-task database-excluded ($9) collection.
+          // Explicitly provided variants always win over collected ones per-field.
           let taskWorldbookText = worldbookText;
           let taskWorldbookNoDb = worldbookTextNoDb;
-          if (collectWorldbookForTask && taskWorldbookText === undefined) {
+          if (collectWorldbookForTask && (taskWorldbookText === undefined || taskWorldbookNoDb === undefined)) {
             const extraTagTexts = collectReferencedTagTexts(task, stagePreviousTagsSnapshot);
-            const matchText = [userInput, ...(recentMessages ?? []), ...extraTagTexts].filter(Boolean).join('\n');
+            const matchText = [userInput, ...(effectiveRecentMessages ?? []), ...extraTagTexts].filter(Boolean).join('\n');
             const collected = await collectWorldbookForTask(task, matchText);
-            taskWorldbookText = collected.worldbookText;
-            taskWorldbookNoDb = collected.worldbookTextNoDb ?? collected.worldbookText;
+            if (taskWorldbookText === undefined) {
+              taskWorldbookText = collected.worldbookText;
+            }
+            if (taskWorldbookNoDb === undefined) {
+              taskWorldbookNoDb = collected.worldbookTextNoDb ?? collected.worldbookText;
+            }
           }
 
           const promptCtx: PlotPromptContext = {
@@ -558,7 +643,7 @@ export async function executePlotStages(
             ...(previousPlotHistory !== undefined ? { previousPlotHistory } : {}),
             ...(userPersona !== undefined ? { userPersona } : {}),
             ...(characterDescription !== undefined ? { characterDescription } : {}),
-            ...(recentMessages !== undefined ? { recentMessages } : {}),
+            ...(effectiveRecentMessages !== undefined ? { recentMessages: effectiveRecentMessages } : {}),
             catalog,
             ...(rates !== undefined ? { rates } : {}),
             ...(recallCount !== undefined ? { recallCount } : {}),
@@ -701,7 +786,23 @@ export async function executePlotStages(
       }
     }
     for (const result of stageResults) {
-      mergedTags = mergeExtractedTags(mergedTags, result.extractedTags);
+      const sourceTask = group.tasks.find(task => task.id === result.taskId);
+      if (sourceTask && taskUsesReplaceMerge(sourceTask)) {
+        // `mergeStrategy: replace|overwrite|override`: drop prior values for
+        // this task's tags (case-insensitive) before appending its new ones.
+        const replacedLower = new Set(
+          Object.keys(result.extractedTags).map(tag => tag.trim().toLowerCase()),
+        );
+        const retained: Record<string, string> = {};
+        for (const [tag, value] of Object.entries(mergedTags)) {
+          if (!replacedLower.has(tag.trim().toLowerCase())) {
+            retained[tag] = value;
+          }
+        }
+        mergedTags = mergeExtractedTags(retained, result.extractedTags);
+      } else {
+        mergedTags = mergeExtractedTags(mergedTags, result.extractedTags);
+      }
     }
   }
 

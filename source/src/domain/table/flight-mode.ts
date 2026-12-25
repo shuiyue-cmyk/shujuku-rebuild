@@ -6,7 +6,6 @@
  */
 
 import {
-  deepCloneSheet,
   getSortedSheets,
   isSheetKey,
   type PlacementConfig,
@@ -16,6 +15,7 @@ import {
   type TableSheet,
 } from '../../core/table-model';
 import { deepCloneValue, isPlainObject } from '../../infra/persistence/codec';
+import { cloneCatalogPreservingExtras, cloneSheetPreservingExtras } from './sheet-extras';
 
 export const FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY = 'sheet_acu_flight_big_summary';
 export const FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME = '大总结';
@@ -32,6 +32,18 @@ const BIG_SUMMARY_ENTRY_PLACEMENT: PlacementConfig = {
 export interface FlightModeArchive {
   readonly chronicleExportConfig?: SheetExportConfig;
   readonly templateCatalog?: TableCatalog;
+  /**
+   * Legacy `d681465c` archive shape: a template scope object
+   * (`{ templateStr, presetName }`), a JSON template string, or a raw catalog.
+   * Parsed by {@link parseLegacyFlightTemplateCatalog} on disable.
+   */
+  readonly templateScope?: unknown;
+  /** Legacy flag: no chat-level template scope existed when flight mode was enabled. */
+  readonly templateScopeWasAbsent?: boolean;
+  /** Legacy fingerprint of the effective template right after enabling. */
+  readonly enabledTemplateStr?: string;
+  /** vnext fingerprint (see {@link fingerprintFlightTemplateDefinitions}) recorded at enable time. */
+  readonly enabledTemplateFingerprint?: string;
 }
 
 export interface FlightModeState {
@@ -54,7 +66,10 @@ export type FlightModeTransitionReason =
   | 'chronicle_not_found'
   | 'too_many_visible_chronicle_rows'
   | 'catalog_unavailable'
-  | 'restore_archive_missing';
+  | 'restore_archive_missing'
+  | 'template_scope_changed'
+  | 'commit_failed'
+  | 'state_persist_failed';
 
 export interface FlightModeTransitionResult {
   readonly ok: boolean;
@@ -104,6 +119,147 @@ export function normalizeFlightModeState(value: unknown): FlightModeState {
   return state;
 }
 
+function canonicalStringify(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(item => canonicalStringify(item)).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys
+      .filter(key => record[key] !== undefined)
+      .map(key => `${JSON.stringify(key)}:${canonicalStringify(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+/**
+ * Fingerprints only sheet *definitions* (name/uid/orderNo, headers, DDL &
+ * sourceData guidance, update/export configs) — never row data. Used to
+ * detect template edits made while flight mode was enabled without false
+ * triggering on ordinary row inserts.
+ */
+export function fingerprintFlightTemplateDefinitions(catalog: TableCatalog | null | undefined): string {
+  if (!catalog || typeof catalog !== 'object') return '';
+  const parts: string[] = [];
+  for (const { sheetKey, sheet } of getSortedSheets(catalog)) {
+    const headers = Array.isArray(sheet.content) && Array.isArray(sheet.content[0])
+      ? sheet.content[0]
+      : ['row_id'];
+    parts.push(canonicalStringify({
+      sheetKey,
+      uid: sheet.uid,
+      name: sheet.name,
+      orderNo: sheet.orderNo,
+      headers,
+      sourceData: sheet.sourceData,
+      updateConfig: sheet.updateConfig,
+      exportConfig: sheet.exportConfig,
+    }));
+  }
+  return parts.join('\n');
+}
+
+function asCatalogLike(value: unknown): TableCatalog | null {
+  if (!isPlainObject(value)) return null;
+  let hasSheet = false;
+  for (const key of Object.keys(value)) {
+    if (!isSheetKey(key)) continue;
+    const entry = value[key];
+    if (isPlainObject(entry) && Array.isArray(entry['content'])) {
+      hasSheet = true;
+      break;
+    }
+  }
+  if (!hasSheet) return null;
+  const cloned = deepCloneValue(value) as unknown as TableCatalog;
+  const mate = (cloned as Record<string, unknown>)['mate'];
+  if (!isPlainObject(mate)) {
+    (cloned as unknown as Record<string, unknown>)['mate'] = {
+      type: 'chatSheets',
+      version: 1,
+      updateConfigUiSentinel: -1,
+      globalInjectionConfig: {
+        readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+      },
+    };
+  }
+  return cloneCatalogPreservingExtras(cloned);
+}
+
+/**
+ * Resolves the pre-flight catalog archived at enable time, accepting both the
+ * vnext `templateCatalog` shape and legacy `d681465c` shapes
+ * (`templateScope` as `{ templateStr }`, a JSON string, or a raw catalog).
+ * Returns `null` when no usable archive exists.
+ */
+export function parseLegacyFlightTemplateCatalog(
+  archive: FlightModeArchive | undefined | null,
+): TableCatalog | null {
+  if (!archive || typeof archive !== 'object') return null;
+  const direct = asCatalogLike(archive.templateCatalog);
+  if (direct) return direct;
+
+  const scope: unknown = archive.templateScope;
+  if (typeof scope === 'string') {
+    try {
+      return asCatalogLike(JSON.parse(scope) as unknown);
+    } catch {
+      return null;
+    }
+  }
+  if (isPlainObject(scope)) {
+    const templateStr = scope['templateStr'];
+    if (typeof templateStr === 'string' && templateStr.trim()) {
+      try {
+        const parsed = asCatalogLike(JSON.parse(templateStr) as unknown);
+        if (parsed) return parsed;
+      } catch {
+        // fall through to catalog-like check
+      }
+    }
+    return asCatalogLike(scope);
+  }
+  return null;
+}
+
+/**
+ * Reconstructs the fingerprint the catalog *should* have right after flight
+ * mode was enabled from the archived pre-flight catalog: archived definitions
+ * with the chronicle export rewritten (`constant` + no extra index, matching
+ * enable-time behavior) plus the current big-summary definition. Compared
+ * against the live fingerprint to detect template edits made during flight.
+ */
+export function fingerprintExpectedEnabledFlightTemplate(
+  restoreCatalog: TableCatalog,
+  currentCatalog: TableCatalog,
+  bigSummarySheetKey: string,
+): string {
+  const expected = cloneCatalogPreservingExtras(restoreCatalog);
+  const chronicleKey = findChronicleSheetKey(expected);
+  const chronicle = chronicleKey ? getSheet(expected, chronicleKey) : null;
+  if (chronicle) {
+    chronicle.exportConfig = {
+      ...chronicle.exportConfig,
+      entryType: 'constant',
+      extraIndexEnabled: false,
+    };
+  }
+  const bigSummary = getSheet(currentCatalog, bigSummarySheetKey);
+  const bigSummaryKey = bigSummarySheetKey && isSheetKey(bigSummarySheetKey)
+    ? bigSummarySheetKey
+    : FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
+  if (bigSummary) {
+    expected[bigSummaryKey] = cloneSheetPreservingExtras(bigSummary);
+  }
+  return fingerprintFlightTemplateDefinitions(expected);
+}
+
 export function createDisabledFlightModeState(): FlightModeState {
   return {
     enabled: false,
@@ -138,6 +294,22 @@ function getSheet(
     return entry as TableSheet;
   }
   return null;
+}
+
+function collectRowContents(sheet: TableSheet | null): Map<string, string> {
+  const contents = new Map<string, string>();
+  if (!sheet || !Array.isArray(sheet.content)) return contents;
+  for (let r = 1; r < sheet.content.length; r += 1) {
+    const row = sheet.content[r];
+    if (!Array.isArray(row)) continue;
+    const raw = row[0];
+    if (raw === null || raw === undefined) continue;
+    const id = String(raw).trim();
+    if (id && !contents.has(id)) {
+      contents.set(id, JSON.stringify(row));
+    }
+  }
+  return contents;
 }
 
 function collectRowIds(sheet: TableSheet | null): Set<string> {
@@ -291,11 +463,14 @@ export function getHiddenChronicleRowIdsAfterBigSummaryInsert(
   const afterBig = getSheet(afterCatalog, bigSummaryKey);
   if (!afterBig) return null;
 
-  const beforeBigIds = collectRowIds(beforeBig);
-  const afterBigIds = collectRowIds(afterBig);
+  const beforeBigRows = collectRowContents(beforeBig);
+  const afterBigRows = collectRowContents(afterBig);
   let hasInsertedSummaryRow = false;
-  for (const id of afterBigIds) {
-    if (!beforeBigIds.has(id)) {
+  for (const [id, content] of afterBigRows) {
+    // A summary row counts as newly written when its id is new OR when the
+    // same id was deleted and re-inserted with different content in this
+    // round (id-only detection would miss that sequence).
+    if (!beforeBigRows.has(id) || beforeBigRows.get(id) !== content) {
       hasInsertedSummaryRow = true;
       break;
     }
@@ -353,7 +528,7 @@ export function filterFlightModeHiddenRows(
     return catalog;
   }
 
-  const filteredChronicle = deepCloneSheet(chronicle);
+  const filteredChronicle = cloneSheetPreservingExtras(chronicle);
   filteredChronicle.content = [header.slice(), ...visibleRows.map(r => r.slice())];
 
   return {

@@ -21,11 +21,16 @@ import type {
 } from '../m4-contracts';
 import {
   buildDecisionRecallState,
+  DECISION_RECALL_RATE_LIMITED_RETRY_DELAY_MS,
+  DECISION_RECALL_RETRY_DELAY_MS,
+  DECISION_RECALL_TIMEOUT_MS,
   DecisionApiClient,
   decisionRecallLevelLabel,
+  resolveDecisionRecallTotalTimeoutMs,
 } from './decision-api-client';
 import { cleanFloorTextForRecall } from './local-recall-engine';
 import {
+  DECISION_RECALL_PROVIDER_LABELS,
   DEFAULT_MODEL_FIXED_COUNT,
   resolveRecallDecisionEndpoint,
   type ExtendedChronicleRecallSettings,
@@ -33,22 +38,151 @@ import {
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
+export type RecallCandidateSource = 'all' | 'crossfire_index' | 'local' | 'none';
+
+export interface RecallProgressEvent {
+  readonly phase: 'start' | 'batch_done' | 'batch_failed' | 'worldbook_loaded' | 'done';
+  readonly batchIndex?: number;
+  readonly runIndex?: number;
+  readonly totalBatches?: number;
+  readonly completedBatches?: number;
+  readonly successfulBatches?: number;
+  readonly message?: string;
+}
+
+export type RecallProgressCallback = (event: RecallProgressEvent) => void;
+export type RecallSleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
+
 export interface ModelChronicleRecallOptions {
   readonly userInput: string;
   readonly recentMessages?: readonly string[];
   readonly worldbookText?: string;
+  /** Lazy worldbook loader — invoked only when scoring is actually about to happen. */
+  readonly worldbookTextLoader?: () => Promise<string | undefined>;
   readonly candidateRowKeys?: ReadonlySet<string>;
+  readonly candidateSource?: 'crossfire_index' | 'all';
   readonly rows: readonly ChronicleRecallRow[];
   readonly settings: ExtendedChronicleRecallSettings;
   readonly aiGateway?: IAiGateway;
   readonly decisionClient?: DecisionApiClient;
   readonly fetchFn?: typeof fetch;
   readonly signal?: AbortSignal;
+  readonly onProgress?: RecallProgressCallback;
+  /** Whole-run deadline override (default 90s × judgeRuns). */
+  readonly totalTimeoutMs?: number;
+  readonly sleep?: RecallSleepFn;
+  readonly retryDelayMs?: (attempt: number, rateLimited: boolean) => number;
 }
 
 export interface ModelChronicleRecallResult {
   readonly hits: RecallHit[];
   readonly error?: string;
+  readonly candidateCount?: number;
+  readonly candidateSource?: RecallCandidateSource;
+  readonly scored?: readonly RecallHit[];
+  readonly unscored?: readonly RecallHit[];
+  readonly fixed?: readonly RecallHit[];
+  readonly batchCount?: number;
+  readonly failedBatchCount?: number;
+  readonly failedRunCount?: number;
+  readonly worldbookChars?: number;
+  readonly missingKey?: boolean;
+  readonly missingField?: string;
+  readonly providerLabel?: string;
+  readonly errors?: readonly string[];
+  readonly unscoredCount?: number;
+}
+
+interface RecallResultStats {
+  readonly candidateCount: number;
+  readonly candidateSource: RecallCandidateSource;
+  readonly batchCount: number;
+  readonly worldbookChars: number;
+  readonly providerLabel: string;
+}
+
+function emitRecallProgress(
+  callback: RecallProgressCallback | undefined,
+  event: RecallProgressEvent,
+): void {
+  if (!callback) return;
+  try {
+    callback(event);
+  } catch {
+    // Progress observers must never break recall.
+  }
+}
+
+function defaultRecallSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(createAbortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function resolveRetryDelayMs(
+  options: ModelChronicleRecallOptions,
+  attempt: number,
+  rateLimited: boolean,
+): number {
+  if (options.retryDelayMs) return Math.max(0, options.retryDelayMs(attempt, rateLimited));
+  const base = rateLimited ? DECISION_RECALL_RATE_LIMITED_RETRY_DELAY_MS : DECISION_RECALL_RETRY_DELAY_MS;
+  return base * (attempt + 1);
+}
+
+async function sleepBeforeRetry(
+  options: ModelChronicleRecallOptions,
+  attempt: number,
+  rateLimited: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const sleep = options.sleep ?? defaultRecallSleep;
+  await sleep(resolveRetryDelayMs(options, attempt, rateLimited), signal);
+}
+
+async function loadWorldbookText(
+  options: ModelChronicleRecallOptions,
+): Promise<string> {
+  if (options.signal?.aborted) throw createAbortError(options.signal);
+  let text = String(options.worldbookText ?? '').trim();
+  if (!text && options.worldbookTextLoader) {
+    try {
+      const loaded = await options.worldbookTextLoader();
+      text = String(loaded ?? '').trim();
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw createAbortError(options.signal);
+      }
+      if (isAbortError(error, options.signal)) {
+        throw error instanceof Error ? error : new Error('Aborted');
+      }
+      // Worldbook failure degrades to scoring without attached entries.
+      text = '';
+    }
+  }
+  if (text) {
+    emitRecallProgress(options.onProgress, {
+      phase: 'worldbook_loaded',
+      message: `worldbookChars=${text.length}`,
+    });
+  }
+  return text;
+}
+
+function providerLabelForSettings(settings: ExtendedChronicleRecallSettings): string {
+  const effective = settings.providerRaw ?? settings.provider;
+  return DECISION_RECALL_PROVIDER_LABELS[effective] ?? '自定义';
 }
 
 // ─── Internal Helpers ───────────────────────────────────────────────────────
@@ -311,9 +445,25 @@ export async function runModelChronicleRecall(
     throw createAbortError(options.signal);
   }
 
+  const providerLabel = providerLabelForSettings(options.settings);
   const ordered = deduplicateAndOrderRows(options.rows);
   if (ordered.length === 0) {
-    return { hits: [] };
+    return {
+      hits: [],
+      candidateCount: 0,
+      candidateSource: 'none',
+      scored: [],
+      unscored: [],
+      fixed: [],
+      batchCount: 0,
+      failedBatchCount: 0,
+      failedRunCount: 0,
+      worldbookChars: 0,
+      missingKey: false,
+      providerLabel,
+      errors: [],
+      unscoredCount: 0,
+    };
   }
 
   const maxRecallCount = Math.max(0, Math.floor(options.settings.maxRecallCount));
@@ -322,45 +472,83 @@ export async function runModelChronicleRecall(
   const fixedRows = ordered.slice(splitIndex);
   let poolRows = ordered.slice(0, splitIndex);
 
-  // Optional crossfire / vector candidate pool narrowing
+  // Optional crossfire / vector candidate pool narrowing. An empty result
+  // (index matched nothing) falls back to the full pool, never to no candidates.
+  let narrowedByCandidatePool = false;
   if (options.candidateRowKeys && options.candidateRowKeys.size > 0) {
-    const narrowed = poolRows.filter(
-      row => options.candidateRowKeys!.has(row.rowId) || options.candidateRowKeys!.has(row.indexCode),
-    );
-    if (narrowed.length > 0) {
+    const keys = options.candidateRowKeys;
+    const narrowed = poolRows.filter(row => keys.has(row.rowId) || keys.has(row.indexCode));
+    if (narrowed.length > 0 && narrowed.length < poolRows.length) {
       poolRows = narrowed;
+      narrowedByCandidatePool = true;
     }
   }
+  const candidateSource: RecallCandidateSource = options.candidateSource
+    ?? (narrowedByCandidatePool ? 'crossfire_index' : 'all');
+  const baseStats: RecallResultStats = {
+    candidateCount: poolRows.length,
+    candidateSource,
+    batchCount: 0,
+    worldbookChars: 0,
+    providerLabel,
+  };
 
   const fixedHits: RecallHit[] = fixedRows.map(row => ({
     row,
     score: 0,
     pinned: true,
-    reasons: ['最新固定'],
+    reasons: ['近期固定'],
   }));
 
+  emitRecallProgress(options.onProgress, {
+    phase: 'start',
+    message: `candidates=${poolRows.length} source=${candidateSource}`,
+  });
+
   if (poolRows.length === 0 || maxRecallCount === 0) {
-    return { hits: fixedHits };
+    return {
+      hits: fixedHits,
+      ...baseStats,
+      scored: [],
+      unscored: [],
+      fixed: fixedHits,
+      failedBatchCount: 0,
+      failedRunCount: 0,
+      missingKey: false,
+      errors: [],
+      unscoredCount: 0,
+    };
   }
 
-  // Short-circuit: if candidate pool fits within maxRecallCount, skip scoring requests.
+  // Short-circuit: if candidate pool fits within maxRecallCount, skip scoring
+  // requests. These rows are UNSCORED (score 0), never a fake perfect score.
   if (poolRows.length <= maxRecallCount) {
     const allPoolHits: RecallHit[] = poolRows.map(row => ({
       row,
-      score: 5,
+      score: 0,
       pinned: false,
-      reasons: ['候选未超上限，直接保留'],
+      reasons: ['未打分'],
     }));
     const combined = [...allPoolHits, ...fixedHits].sort(
       (a, b) => a.row.rowIndex - b.row.rowIndex,
     );
-    return { hits: combined };
+    return {
+      hits: combined,
+      ...baseStats,
+      scored: [],
+      unscored: allPoolHits,
+      fixed: fixedHits,
+      failedBatchCount: 0,
+      failedRunCount: 0,
+      missingKey: false,
+      errors: [],
+      unscoredCount: 0,
+    };
   }
 
   const cleanedFloors = (options.recentMessages ?? [])
     .map(msg => cleanFloorTextForRecall(msg))
     .filter(Boolean);
-  const worldbookText = String(options.worldbookText ?? '').trim();
 
   const resolvedEndpoint = resolveRecallDecisionEndpoint(options.settings);
   if (resolvedEndpoint !== null) {
@@ -370,8 +558,8 @@ export async function runModelChronicleRecall(
       fixedHits,
       poolRows,
       cleanedFloors,
-      worldbookText,
       maxRecallCount,
+      baseStats,
     );
   }
 
@@ -380,6 +568,15 @@ export async function runModelChronicleRecall(
     return {
       hits: fixedHits,
       error: 'AI 网关不可用，已降级保留最新固定纪要。',
+      ...baseStats,
+      scored: [],
+      unscored: [],
+      fixed: fixedHits,
+      failedBatchCount: 0,
+      failedRunCount: 0,
+      missingKey: false,
+      errors: ['AI 网关不可用，已降级保留最新固定纪要。'],
+      unscoredCount: poolRows.length,
     };
   }
 
@@ -389,8 +586,8 @@ export async function runModelChronicleRecall(
     fixedHits,
     poolRows,
     cleanedFloors,
-    worldbookText,
     maxRecallCount,
+    baseStats,
   );
 }
 
@@ -400,27 +597,49 @@ async function runDecisionEndpointRecall(
   fixedHits: readonly RecallHit[],
   poolRows: readonly ChronicleRecallRow[],
   cleanedFloors: readonly string[],
-  worldbookText: string,
   maxRecallCount: number,
+  baseStats: RecallResultStats,
 ): Promise<ModelChronicleRecallResult> {
-  if (!endpoint.url) {
-    return {
-      hits: [...fixedHits],
-      error: '未配置决策召回接口地址，已降级保留最新固定纪要。',
-    };
+  const degraded = (
+    error: string,
+    extra: Partial<ModelChronicleRecallResult> = {},
+  ): ModelChronicleRecallResult => ({
+    hits: [...fixedHits],
+    error,
+    ...baseStats,
+    providerLabel: endpoint.providerLabel,
+    scored: [],
+    unscored: [],
+    fixed: fixedHits,
+    failedBatchCount: 0,
+    failedRunCount: 0,
+    missingKey: false,
+    errors: [error],
+    unscoredCount: poolRows.length,
+    ...extra,
+  });
+
+  if (endpoint.endpointError) {
+    return degraded(`决策召回接口不可用：${endpoint.endpointError}，已降级保留最新固定纪要。`, {
+      missingField: '接口地址',
+    });
   }
-  if (!endpoint.apiKey) {
-    return {
-      hits: [...fixedHits],
-      error: '未填写决策召回 API Key，已降级保留最新固定纪要。',
-    };
+  if (!endpoint.url) {
+    return degraded('未配置决策召回接口地址，已降级保留最新固定纪要。', { missingField: '接口地址' });
+  }
+  if (endpoint.provider !== 'custom' && !endpoint.apiKey) {
+    return degraded('未填写决策召回 API Key，已降级保留最新固定纪要。', {
+      missingKey: true,
+      missingField: 'Key',
+    });
   }
   if (!endpoint.model) {
-    return {
-      hits: [...fixedHits],
-      error: '未配置决策召回模型名称，已降级保留最新固定纪要。',
-    };
+    return degraded('未配置决策召回模型名称，已降级保留最新固定纪要。', { missingField: '模型名' });
   }
+
+  // Worldbook entries are loaded ONLY now that scoring will really happen;
+  // a load failure degrades to scoring without them (never aborts recall).
+  const worldbookText = await loadWorldbookText(options);
 
   const client = options.decisionClient ?? new DecisionApiClient({
     ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
@@ -446,33 +665,63 @@ async function runDecisionEndpointRecall(
     }
   }
 
-  const fatalController = new AbortController();
+  // One stop controller for: user abort, fatal HTTP status, total deadline.
+  // The concurrency map is deliberately NOT given this signal — fatal/total
+  // stops must preserve already-scored batches instead of discarding them.
+  const runController = new AbortController();
+  let stopError: string | undefined;
+  const stopWith = (message: string): void => {
+    if (stopError === undefined) stopError = message;
+    if (!runController.signal.aborted) runController.abort(new Error(message));
+  };
   const onExternalAbort = (): void => {
-    if (!fatalController.signal.aborted) {
-      fatalController.abort(options.signal?.reason);
+    if (!runController.signal.aborted) {
+      runController.abort(options.signal?.reason);
     }
   };
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
+  const totalTimeoutMs = options.totalTimeoutMs !== undefined && Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0
+    ? Math.floor(options.totalTimeoutMs)
+    : resolveDecisionRecallTotalTimeoutMs(judgeRuns);
+  const totalTimer = setTimeout(() => {
+    stopWith(`决策召回总时长超过时限，未打完分的组已跳过（${Math.round(totalTimeoutMs / 1000)} 秒）`);
+  }, totalTimeoutMs);
+
+  const stats: RecallResultStats = {
+    ...baseStats,
+    providerLabel: endpoint.providerLabel,
+    batchCount: batches.length,
+    worldbookChars: worldbookText.length,
+  };
+  let completedTasks = 0;
   let fatalError: string | undefined;
   let taskResults: DecisionBatchTaskResult[];
   try {
     taskResults = await mapWithBoundedConcurrency<BatchTask, DecisionBatchTaskResult>(
       tasks,
       concurrency,
-      async (task, _index, taskSignal) => {
+      async (task) => {
+        const finishFailure = (error: string, fatal: boolean): DecisionBatchTaskResult => {
+          completedTasks += 1;
+          emitRecallProgress(options.onProgress, {
+            phase: 'batch_failed',
+            batchIndex: task.batchIndex,
+            runIndex: task.runIndex,
+            totalBatches: batches.length,
+            completedBatches: completedTasks,
+            message: error,
+          });
+          return { ok: false, fatal, scores: new Map<string, number>(), error };
+        };
+
         let lastErrorMessage = '决策召回请求失败。';
         for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
           if (options.signal?.aborted) {
             throw createAbortError(options.signal);
           }
-          if (fatalController.signal.aborted) {
-            return {
-              ok: false,
-              fatal: true,
-              scores: new Map<string, number>(),
-              ...(fatalError !== undefined ? { error: fatalError } : {}),
-            };
+          if (runController.signal.aborted) {
+            return finishFailure(stopError ?? fatalError ?? '决策召回已停止。', true);
           }
 
           const res = await client.scoreRecallBatch(
@@ -480,7 +729,10 @@ async function runDecisionEndpointRecall(
               url: endpoint.url,
               apiKey: endpoint.apiKey,
               model: endpoint.model,
-              signal: taskSignal,
+              provider: endpoint.provider,
+              allowEmptyApiKey: endpoint.provider === 'custom',
+              timeoutMs: DECISION_RECALL_TIMEOUT_MS,
+              signal: runController.signal,
             },
             state,
             task.batchRows,
@@ -491,15 +743,18 @@ async function runDecisionEndpointRecall(
             if (options.signal?.aborted) {
               throw createAbortError(options.signal);
             }
-            return {
-              ok: false,
-              fatal: true,
-              scores: new Map<string, number>(),
-              ...(fatalError !== undefined ? { error: fatalError } : {}),
-            };
+            return finishFailure(stopError ?? fatalError ?? '决策召回已停止。', true);
           }
 
           if (res.ok) {
+            completedTasks += 1;
+            emitRecallProgress(options.onProgress, {
+              phase: 'batch_done',
+              batchIndex: task.batchIndex,
+              runIndex: task.runIndex,
+              totalBatches: batches.length,
+              completedBatches: completedTasks,
+            });
             return {
               ok: true,
               fatal: false,
@@ -509,37 +764,49 @@ async function runDecisionEndpointRecall(
 
           lastErrorMessage = res.error ?? lastErrorMessage;
           if (res.fatal) {
-            if (fatalError === undefined) {
-              fatalError = lastErrorMessage;
-            }
-            fatalController.abort(new Error(lastErrorMessage));
-            return {
-              ok: false,
-              fatal: true,
-              scores: new Map<string, number>(),
-              error: lastErrorMessage,
-            };
+            if (fatalError === undefined) fatalError = lastErrorMessage;
+            stopWith(lastErrorMessage);
+            return finishFailure(lastErrorMessage, true);
+          }
+
+          // Timeouts and non-retryable statuses (400/413/422…) fail this batch
+          // immediately; 429/5xx/network errors retry with abortable backoff.
+          const retryable = res.retryable !== false && res.timedOut !== true;
+          if (!retryable || attempt >= maxRetries) {
+            return finishFailure(lastErrorMessage, false);
+          }
+          try {
+            await sleepBeforeRetry(options, attempt, res.rateLimited === true, runController.signal);
+          } catch {
+            if (options.signal?.aborted) throw createAbortError(options.signal);
+            return finishFailure(stopError ?? lastErrorMessage, true);
+          }
+          if (options.signal?.aborted) throw createAbortError(options.signal);
+          if (runController.signal.aborted) {
+            return finishFailure(stopError ?? lastErrorMessage, true);
           }
         }
 
-        return {
-          ok: false,
-          fatal: false,
-          scores: new Map<string, number>(),
-          error: lastErrorMessage,
-        };
+        return finishFailure(lastErrorMessage, false);
       },
-      fatalController.signal,
     );
   } catch (error) {
     if (options.signal?.aborted) {
       throw createAbortError(options.signal);
     }
-    if (fatalError !== undefined) {
-      return { hits: [...fixedHits], error: fatalError };
+    if (stopError !== undefined) {
+      // A worker threw outside the handled paths (e.g. aborted backoff):
+      // keep the stop reason and degrade to fixed rows with full stats.
+      return degraded(stopError, {
+        ...stats,
+        failedBatchCount: batches.length,
+        failedRunCount: tasks.length,
+        unscoredCount: poolRows.length,
+      });
     }
     throw error;
   } finally {
+    clearTimeout(totalTimer);
     options.signal?.removeEventListener('abort', onExternalAbort);
   }
 
@@ -547,26 +814,43 @@ async function runDecisionEndpointRecall(
   const scoreCountByRowId = new Map<string, number>();
   let totalSuccess = 0;
   let firstError: string | undefined = fatalError;
+  let failedRunCount = 0;
+  const successfulBatches = new Set<number>();
+  const errors: string[] = [];
+  const seenErrors = new Set<string>();
+  const recordError = (message: string): void => {
+    if (!seenErrors.has(message)) {
+      seenErrors.add(message);
+      errors.push(message);
+    }
+  };
+  if (fatalError !== undefined) recordError(fatalError);
+  if (stopError !== undefined) recordError(stopError);
 
-  for (const res of taskResults) {
+  taskResults.forEach((res, index) => {
+    const task = tasks[index];
     if (!res.ok) {
-      if (firstError === undefined && res.error) {
-        firstError = res.error;
-      }
-      continue;
+      failedRunCount += 1;
+      if (firstError === undefined && res.error) firstError = res.error;
+      if (res.error) recordError(res.error);
+      return;
     }
     totalSuccess += 1;
+    if (task) successfulBatches.add(task.batchIndex);
     for (const [rowId, score] of res.scores.entries()) {
       scoreSumByRowId.set(rowId, (scoreSumByRowId.get(rowId) ?? 0) + score);
       scoreCountByRowId.set(rowId, (scoreCountByRowId.get(rowId) ?? 0) + 1);
     }
-  }
+  });
+  const failedBatchCount = Math.max(0, batches.length - successfulBatches.size);
 
   if (totalSuccess === 0) {
-    return {
-      hits: [...fixedHits],
-      error: firstError ?? '决策召回全部批次失败，已降级保留最新固定纪要。',
-    };
+    return degraded(firstError ?? '决策召回全部批次失败，已降级保留最新固定纪要。', {
+      ...stats,
+      failedBatchCount,
+      failedRunCount,
+      errors,
+    });
   }
 
   const scoredHits: RecallHit[] = [];
@@ -592,9 +876,25 @@ async function runDecisionEndpointRecall(
     (a, b) => a.row.rowIndex - b.row.rowIndex,
   );
 
-  return firstError !== undefined
-    ? { hits: combined, error: firstError }
-    : { hits: combined };
+  const unscoredCount = poolRows.filter(row => !scoreCountByRowId.has(row.rowId)).length;
+  emitRecallProgress(options.onProgress, {
+    phase: 'done',
+    totalBatches: batches.length,
+    successfulBatches: successfulBatches.size,
+  });
+  return {
+    hits: combined,
+    ...(firstError !== undefined ? { error: firstError } : {}),
+    ...stats,
+    scored: scoredHits,
+    unscored: [],
+    fixed: fixedHits,
+    failedBatchCount,
+    failedRunCount,
+    missingKey: false,
+    errors,
+    unscoredCount,
+  };
 }
 
 async function runGatewayPresetRecall(
@@ -603,10 +903,16 @@ async function runGatewayPresetRecall(
   fixedHits: readonly RecallHit[],
   poolRows: readonly ChronicleRecallRow[],
   cleanedFloors: readonly string[],
-  worldbookText: string,
   maxRecallCount: number,
+  baseStats: RecallResultStats,
 ): Promise<ModelChronicleRecallResult> {
+  const worldbookText = await loadWorldbookText(options);
   const batches = chunkRows(poolRows, options.settings.batchSize);
+  const stats: RecallResultStats = {
+    ...baseStats,
+    batchCount: batches.length,
+    worldbookChars: worldbookText.length,
+  };
   const judgeRuns = Math.max(1, Math.floor(options.settings.judgeRuns));
   const concurrency = Math.max(1, Math.floor(options.settings.concurrency));
   const maxRetries = Math.max(0, Math.floor(options.settings.maxRetries));
@@ -620,6 +926,7 @@ async function runGatewayPresetRecall(
     }
   }
 
+  let completedTasks = 0;
   const taskResults = await mapWithBoundedConcurrency<BatchTask, GatewayBatchTaskResult>(
     tasks,
     concurrency,
@@ -650,6 +957,14 @@ async function runGatewayPresetRecall(
             throw createAbortError(taskSignal);
           }
           const selectedCodes = parseRecalledIndexCodes(response.content, task.batchRows);
+          completedTasks += 1;
+          emitRecallProgress(options.onProgress, {
+            phase: 'batch_done',
+            batchIndex: task.batchIndex,
+            runIndex: task.runIndex,
+            totalBatches: batches.length,
+            completedBatches: completedTasks,
+          });
           return {
             batchIndex: task.batchIndex,
             ok: true,
@@ -660,9 +975,30 @@ async function runGatewayPresetRecall(
             throw error instanceof Error ? error : createAbortError(taskSignal!);
           }
           lastErrorMessage = error instanceof Error ? error.message : String(error);
+          if (attempt < maxRetries) {
+            try {
+              await sleepBeforeRetry(options, attempt, false, taskSignal);
+            } catch {
+              if (taskSignal?.aborted) {
+                throw createAbortError(taskSignal);
+              }
+              if (isAbortError(error, taskSignal)) {
+                throw error instanceof Error ? error : new Error('Aborted');
+              }
+            }
+          }
         }
       }
 
+      completedTasks += 1;
+      emitRecallProgress(options.onProgress, {
+        phase: 'batch_failed',
+        batchIndex: task.batchIndex,
+        runIndex: task.runIndex,
+        totalBatches: batches.length,
+        completedBatches: completedTasks,
+        message: lastErrorMessage,
+      });
       return {
         batchIndex: task.batchIndex,
         ok: false,
@@ -687,12 +1023,20 @@ async function runGatewayPresetRecall(
 
   const votesByCode = new Map<string, number>();
   let totalSuccess = 0;
+  let failedRunCount = 0;
   let firstError: string | undefined;
+  const errors: string[] = [];
+  const seenErrors = new Set<string>();
 
   for (const res of taskResults) {
     if (!res.ok) {
+      failedRunCount += 1;
       if (firstError === undefined && res.error) {
         firstError = res.error;
+      }
+      if (res.error && !seenErrors.has(res.error)) {
+        seenErrors.add(res.error);
+        errors.push(res.error);
       }
       continue;
     }
@@ -705,11 +1049,21 @@ async function runGatewayPresetRecall(
       votesByCode.set(code, (votesByCode.get(code) ?? 0) + 1);
     }
   }
+  const failedBatchCount = Math.max(0, batches.length - successfulRunsByBatch.size);
 
   if (totalSuccess === 0) {
     return {
       hits: [...fixedHits],
       error: firstError ?? '模型召回全部批次失败。',
+      ...stats,
+      scored: [],
+      unscored: [],
+      fixed: fixedHits,
+      failedBatchCount,
+      failedRunCount,
+      missingKey: false,
+      errors,
+      unscoredCount: poolRows.length,
     };
   }
 
@@ -746,8 +1100,27 @@ async function runGatewayPresetRecall(
   const combined = [...fixedHits, ...selectedNonPinned].sort(
     (a, b) => a.row.rowIndex - b.row.rowIndex,
   );
+  const scoredHits = votedHits.map(entry => entry.hit);
+  // Gateway voting answers for every row in a successful batch (absence of a
+  // vote means 「无关」, not a missing answer), so nothing is "unscored" here.
+  const unscoredCount = 0;
+  emitRecallProgress(options.onProgress, {
+    phase: 'done',
+    totalBatches: batches.length,
+    successfulBatches: successfulRunsByBatch.size,
+  });
 
-  return firstError !== undefined
-    ? { hits: combined, error: firstError }
-    : { hits: combined };
+  return {
+    hits: combined,
+    ...(firstError !== undefined ? { error: firstError } : {}),
+    ...stats,
+    scored: scoredHits,
+    unscored: [],
+    fixed: fixedHits,
+    failedBatchCount,
+    failedRunCount,
+    missingKey: false,
+    errors,
+    unscoredCount,
+  };
 }

@@ -2,34 +2,50 @@
  * domain/worldbook/read-scope.ts — Target worldbook resolution and filtered
  * entry collection for read/context assembly.
  *
+ * Restored legacy (`d681465c`) semantics:
+ * - `enabledEntriesByBook` empty/missing list means "untouched panel = send
+ *   all" in every mode (never an empty whitelist that wipes context); only a
+ *   non-empty list acts as an allowlist, and the `active` (story-receivable)
+ *   source ignores the list for selection entirely.
+ * - Entries blocked by the legacy block words (rules/prompts/status bars…)
+ *   are excluded by default unless the user explicitly selected that uid.
+ * - Protected Agent-internal entries (`TavernDB-ACU-Agent*`) and, when
+ *   `excludeDatabaseGenerated` is set, DB-generated entries are excluded.
+ * - `sourceMode: 'active'` resolves every story-receivable worldbook:
+ *   host-reported active/global books (when the host gateway exposes them)
+ *   plus the character-card binding. The `WorldbookSourceMode` contract type
+ *   does not yet include `'active'`, so it is accepted at runtime.
+ *
  * Zero global mutable state, zero legacy imports.
  */
 
 import type { IHostGateway, WorldbookEntryRecord } from '../../core/contracts';
-import type { CollectedWorldbookEntry, WorldbookReadConfig } from '../m4-contracts';
+import type { CollectedWorldbookEntry, WorldbookReadConfig, WorldbookSourceMode } from '../m4-contracts';
 import {
   buildWorldbookEntryDisplayLabel,
+  getEntryIsolationKey,
   isDatabaseGeneratedEntry,
-  stripIsolationPrefix,
+  isOutlineTableEntry,
+  isProtectedAgentEntry,
+  isSummaryIndexEntry,
+  isWorldbookEntryBlockedByDefault,
 } from './comment-meta';
 
-const OUTLINE_ENTRY_COMMENT = 'TavernDB-ACU-OutlineTable';
-const SUMMARY_INDEX_ENTRY_COMMENT = 'TavernDB-ACU-CustomExport-纪要索引';
+export type WorldbookReadSourceMode = WorldbookSourceMode | 'active';
+
+/** Normalises any persisted source value; unknown values fall back to `character` (legacy default). */
+export function normalizeWorldbookSourceMode(raw: unknown): WorldbookReadSourceMode {
+  if (raw === 'manual' || raw === 'chat' || raw === 'active') return raw;
+  return 'character';
+}
+
+type HostWithActiveWorldbooks = IHostGateway & {
+  readonly getActiveWorldbookNames?: () => Promise<readonly string[]>;
+  readonly getActiveWorldbookNamesForFill?: () => Promise<readonly string[]>;
+};
 
 function isOutlineOrSummaryIndexEntry(entry: WorldbookEntryRecord): boolean {
-  const comment = typeof entry.comment === 'string' ? entry.comment.trim() : '';
-  if (!comment) return false;
-  const { baseComment } = stripIsolationPrefix(comment);
-  return (
-    comment === OUTLINE_ENTRY_COMMENT ||
-    baseComment === OUTLINE_ENTRY_COMMENT ||
-    comment.startsWith(OUTLINE_ENTRY_COMMENT) ||
-    baseComment.startsWith(OUTLINE_ENTRY_COMMENT) ||
-    comment === SUMMARY_INDEX_ENTRY_COMMENT ||
-    baseComment === SUMMARY_INDEX_ENTRY_COMMENT ||
-    comment.startsWith(SUMMARY_INDEX_ENTRY_COMMENT) ||
-    baseComment.startsWith(SUMMARY_INDEX_ENTRY_COMMENT)
-  );
+  return isOutlineTableEntry(entry) || isSummaryIndexEntry(entry);
 }
 
 function pushUnique(target: string[], seen: Set<string>, rawName: string | null | undefined): void {
@@ -40,9 +56,34 @@ function pushUnique(target: string[], seen: Set<string>, rawName: string | null 
   target.push(trimmed);
 }
 
+async function pushResolved(
+  host: IHostGateway,
+  target: string[],
+  seen: Set<string>,
+  candidate: string,
+): Promise<void> {
+  const trimmed = candidate.trim();
+  if (!trimmed) return;
+  const rawName = await host.resolveRawWorldbookName(trimmed);
+  pushUnique(target, seen, rawName ?? trimmed);
+}
+
+async function pushCharacterBinding(
+  host: IHostGateway,
+  target: string[],
+  seen: Set<string>,
+): Promise<void> {
+  const binding = await host.getCharacterWorldbookBinding();
+  pushUnique(target, seen, binding.primary);
+  for (const extra of binding.additional) {
+    pushUnique(target, seen, extra);
+  }
+}
+
 /**
  * Resolves the deduplicated ordered list of raw worldbook names to read
- * according to `config.sourceMode` (`'character'`, `'manual'`, or `'chat'`).
+ * according to `config.sourceMode` (`'character'`, `'manual'`, `'chat'`, or
+ * runtime `'active'`).
  */
 export async function resolveTargetWorldbooks(
   host: IHostGateway,
@@ -52,18 +93,36 @@ export async function resolveTargetWorldbooks(
     return [];
   }
 
+  const mode = normalizeWorldbookSourceMode(config.sourceMode as unknown);
   const resolved: string[] = [];
   const seen = new Set<string>();
 
-  if (config.sourceMode === 'character' || config.sourceMode === 'chat') {
-    const binding = await host.getCharacterWorldbookBinding();
-    pushUnique(resolved, seen, binding.primary);
-    for (const extra of binding.additional) {
-      pushUnique(resolved, seen, extra);
+  if (mode === 'active') {
+    // Story-receivable books: host-reported active/global selection first
+    // (bare TT without such a host method falls back to the character
+    // binding, never to an empty list when a binding exists).
+    const hostWithActive = host as HostWithActiveWorldbooks;
+    const activeNames: string[] = [];
+    try {
+      const names =
+        (await hostWithActive.getActiveWorldbookNames?.()) ??
+        (await hostWithActive.getActiveWorldbookNamesForFill?.());
+      if (names) activeNames.push(...names);
+    } catch {
+      // Host active-book reporting is best-effort; binding fallback below.
     }
+    for (const name of activeNames) {
+      await pushResolved(host, resolved, seen, name);
+    }
+    await pushCharacterBinding(host, resolved, seen);
+    return resolved;
   }
 
-  if (config.sourceMode === 'manual' || config.sourceMode === 'chat') {
+  if (mode === 'character' || mode === 'chat') {
+    await pushCharacterBinding(host, resolved, seen);
+  }
+
+  if (mode === 'manual' || mode === 'chat') {
     for (const candidate of config.manualBookNames) {
       const trimmed = candidate.trim();
       if (!trimmed) continue;
@@ -105,10 +164,21 @@ function formatCollectedEntry(bookName: string, displayLabel: string, entry: Wor
 }
 
 /**
- * Loads entries from resolved target worldbooks, filters disabled and optionally
- * DB-generated entries, matches constant and keyword/secondaryKey entries against
- * `matchText` (case-insensitive substring), enforces optional `maxTotalChars`,
- * and formats combined context text.
+ * Reads an optional runtime isolation key from the config (the contract type
+ * has no isolation field yet). `'*'` means "no isolation filtering".
+ */
+function readRuntimeIsolationKey(config: WorldbookReadConfig): string | undefined {
+  const raw = (config as unknown as Record<string, unknown>)['isolationKey'];
+  return typeof raw === 'string' ? raw.trim() : undefined;
+}
+
+/**
+ * Loads entries from resolved target worldbooks, filters disabled, blocked,
+ * DB-generated (when excluded) and protected Agent entries, applies the
+ * per-mode `enabledEntriesByBook` selection semantics, matches constant and
+ * keyword/secondaryKey entries against `matchText` (case-insensitive
+ * substring), enforces optional `maxTotalChars` (oversize entries are skipped
+ * and scanning continues), and formats combined context text.
  */
 export async function collectWorldbookEntries(
   host: IHostGateway,
@@ -129,25 +199,62 @@ export async function collectWorldbookEntries(
     return { entries: [], formattedText: '' };
   }
 
+  const mode = normalizeWorldbookSourceMode(config.sourceMode as unknown);
+  const runtimeIsolationKey = readRuntimeIsolationKey(config);
+
+  // Resolve enabledEntriesByBook keys to raw book names so alias/trimmed
+  // panel keys still match the resolved target book (P2-1).
+  const enabledByBook = config.enabledEntriesByBook ?? {};
+  const allowedByRawBook = new Map<string, Set<string>>();
+  for (const [key, list] of Object.entries(enabledByBook)) {
+    if (!Array.isArray(list)) continue;
+    const trimmedKey = key.trim();
+    if (!trimmedKey) continue;
+    const rawName = (await host.resolveRawWorldbookName(trimmedKey)) ?? trimmedKey;
+    const existing = allowedByRawBook.get(rawName) ?? new Set<string>();
+    for (const id of list) {
+      existing.add(String(id));
+    }
+    allowedByRawBook.set(rawName, existing);
+  }
+
   const lowerMatchText = matchText.toLowerCase();
   const entries: CollectedWorldbookEntry[] = [];
   const formattedChunks: string[] = [];
   let totalChars = 0;
-  let budgetExceeded = false;
 
   for (const bookName of targetBooks) {
-    if (budgetExceeded) break;
     const bookEntries = await host.getWorldbookEntries(bookName);
-
-    const enabledList = config.enabledEntriesByBook?.[bookName];
-    const allowedUidSet = Array.isArray(enabledList)
-      ? new Set(enabledList.map(id => String(id)))
-      : null;
+    const allowedUidSet = allowedByRawBook.get(bookName) ?? null;
+    // Empty/missing list = untouched panel = select all (never an empty
+    // whitelist). Only a non-empty list filters, and `active` never filters.
+    const hasAllowlist = allowedUidSet !== null && allowedUidSet.size > 0;
+    // The resolved allowlist only contains uids the user listed under a key
+    // for this (raw) book, so membership is exactly an explicit selection.
+    const isExplicitlySelected = (uid: number | string): boolean =>
+      allowedUidSet !== null && allowedUidSet.has(String(uid));
+    const isSelected = (uid: number | string): boolean => {
+      if (mode === 'active') return true;
+      if (!hasAllowlist) return true;
+      return allowedUidSet!.has(String(uid));
+    };
 
     for (const entry of bookEntries) {
       if (!entry.enabled) continue;
-      if (allowedUidSet && !allowedUidSet.has(String(entry.uid))) continue;
-      if (config.excludeDatabaseGenerated && isDatabaseGeneratedEntry(entry)) continue;
+      if (isProtectedAgentEntry(entry)) continue;
+      if (!isSelected(entry.uid)) continue;
+
+      const explicitlySelected = isExplicitlySelected(entry.uid);
+      if (isWorldbookEntryBlockedByDefault(entry) && !explicitlySelected) continue;
+
+      const dbGenerated = isDatabaseGeneratedEntry(entry);
+      if (config.excludeDatabaseGenerated && dbGenerated) continue;
+      if (dbGenerated && runtimeIsolationKey !== undefined && runtimeIsolationKey !== '*') {
+        // Even when generated entries are included, another isolation
+        // slot's entries must never leak into this slot's context.
+        const entryIso = getEntryIsolationKey(entry);
+        if (entryIso !== null && entryIso !== runtimeIsolationKey) continue;
+      }
       if (config.excludeOutlineAndSummaryIndex && isOutlineOrSummaryIndexEntry(entry)) continue;
 
       let matchedBy: 'constant' | 'keyword' | null = null;
@@ -158,6 +265,11 @@ export async function collectWorldbookEntries(
       } else if (config.includeKeywordEntries && matchesKeyword(entry, lowerMatchText)) {
         matchedBy = 'keyword';
       }
+      // Story-receivable (`active`) explicit selections are force-included
+      // even without a keyword hit (legacy forceIncludeEntry semantics).
+      if (!matchedBy && mode === 'active' && explicitlySelected) {
+        matchedBy = entry.constant ? 'constant' : 'keyword';
+      }
 
       if (!matchedBy) continue;
 
@@ -167,8 +279,8 @@ export async function collectWorldbookEntries(
       const nextTotal = totalChars + separatorLen + chunk.length;
 
       if (maxTotalChars !== undefined && nextTotal > maxTotalChars) {
-        budgetExceeded = true;
-        break;
+        // Skip only this oversize entry; later smaller entries may still fit.
+        continue;
       }
 
       entries.push({

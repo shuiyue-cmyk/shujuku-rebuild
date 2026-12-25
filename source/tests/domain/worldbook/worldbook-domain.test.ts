@@ -1,12 +1,30 @@
 import { describe, expect, it } from 'vitest';
+import { createEmptySheet, type TableCatalog, type TableSheet } from '../../../src/core/table-model';
 import {
   AGENT_WORLDBOOK_CONTROL_SECTION_KEY,
   AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
+  computeCommentHash,
   embedSkillMeta,
   parseTakeoverMeta,
+  stripSkillMeta,
   WorldbookDomainService,
 } from '../../../src/domain/worldbook';
 import { createMockHost, createMockSettings, makeEntry } from './test-helpers';
+
+function makeCatalog(sheets: Record<string, TableSheet>): TableCatalog {
+  return {
+    mate: {
+      type: 'chatSheets',
+      version: 1,
+      updateConfigUiSentinel: -1,
+      globalInjectionConfig: {
+        readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+      },
+    },
+    ...sheets,
+  };
+}
 
 describe('worldbook/worldbook-domain', () => {
   it('resolves character, manual, and chat source modes with deduplication', async () => {
@@ -63,7 +81,7 @@ describe('worldbook/worldbook-domain', () => {
       binding: { primary: 'MainBook', additional: [] },
       books: {
         MainBook: [
-          makeEntry({ uid: 1, comment: '常驻规则', content: 'Rule body', constant: true }),
+          makeEntry({ uid: 1, comment: '常驻设定', content: 'Rule body', constant: true }),
           makeEntry({ uid: 2, comment: '龙族', content: 'Fire dragons', keys: ['dragon'], secondaryKeys: ['fire'], selective: true }),
           makeEntry({ uid: 3, comment: 'TavernDB-ACU-生成表', content: 'DB table', constant: true }),
           makeEntry({ uid: 4, comment: '禁用', content: 'Disabled', constant: true, enabled: false }),
@@ -182,6 +200,7 @@ describe('worldbook/worldbook-domain', () => {
             previousEnabled: true,
             previousKeys: ['王都'],
             previousType: 'selective',
+            commentHash: computeCommentHash(stripSkillMeta(skillifiedComment)),
           },
         ],
       },
@@ -287,5 +306,168 @@ describe('worldbook/worldbook-domain', () => {
 
     domain.dispose();
     boundDomain.dispose();
+  });
+
+  it('resolveInjectionTarget reads configured injectionTarget/targetBook when no argument is given', async () => {
+    const { host } = createMockHost({
+      binding: { primary: 'CharBook', additional: [] },
+      books: {
+        CharBook: [makeEntry({ uid: 1, comment: 'Char', content: 'c', constant: true })],
+        OtherBook: [makeEntry({ uid: 2, comment: 'Other', content: 'o', constant: true })],
+      },
+    });
+
+    const configured = new WorldbookDomainService({
+      host,
+      settings: createMockSettings({ worldbookConfig: { injectionTarget: 'OtherBook' } }),
+    });
+    expect(await configured.resolveInjectionTarget()).toBe('OtherBook');
+    // Explicit argument always wins over config.
+    expect(await configured.resolveInjectionTarget('character')).toBe('CharBook');
+    expect(await configured.resolveInjectionTarget('OtherBook')).toBe('OtherBook');
+    configured.dispose();
+
+    const legacyKey = new WorldbookDomainService({
+      host,
+      settings: createMockSettings({ worldbookConfig: { targetBook: 'OtherBook' } }),
+    });
+    expect(await legacyKey.resolveInjectionTarget()).toBe('OtherBook');
+    legacyKey.dispose();
+
+    const missing = new WorldbookDomainService({
+      host,
+      settings: createMockSettings({ worldbookConfig: { injectionTarget: 'NoSuchBook' } }),
+    });
+    expect(await missing.resolveInjectionTarget()).toBeNull();
+    missing.dispose();
+  });
+
+  it('defaults outline entries to disabled (0 TK) and toggles outline + summary-index across isolation naming', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: 'MainBook', additional: [] },
+      books: {
+        MainBook: [
+          makeEntry({ uid: 1, comment: 'ACU-[slotA]-TavernDB-ACU-OutlineTable', content: 'o1', constant: true }),
+          makeEntry({ uid: 2, comment: 'TavernDB-ACU-slotB-OutlineTable', content: 'o2', constant: true }),
+          makeEntry({ uid: 3, comment: 'TavernDB-ACU-CustomExport-纪要索引', content: 'idx', constant: true }),
+          makeEntry({ uid: 4, comment: '用户条目', content: 'user', constant: true }),
+        ],
+      },
+    });
+    const settings = createMockSettings();
+    const domain = new WorldbookDomainService({ host, settings });
+
+    await domain.setOutlineEntryEnabled(true);
+    const book = state.books.get('MainBook')!;
+    expect(book.find(e => e.uid === 1)?.enabled).toBe(true);
+    expect(book.find(e => e.uid === 2)?.enabled).toBe(true);
+    expect(book.find(e => e.uid === 3)?.enabled).toBe(true);
+    expect(book.find(e => e.uid === 4)?.enabled).toBe(true);
+
+    await domain.setOutlineEntryEnabled(false);
+    const bookAfterDisable = state.books.get('MainBook')!;
+    expect(bookAfterDisable.find(e => e.uid === 1)?.enabled).toBe(false);
+    expect(bookAfterDisable.find(e => e.uid === 2)?.enabled).toBe(false);
+    expect(bookAfterDisable.find(e => e.uid === 3)?.enabled).toBe(false);
+
+    // No worldbookConfig outline keys were persisted by the toggles above
+    // other than via setOutlineEntryEnabled itself; a fresh domain on empty
+    // settings must still default outline sync to disabled (0 TK).
+    const freshSettings = createMockSettings();
+    const fresh = new WorldbookDomainService({ host, settings: freshSettings });
+    const outline = createEmptySheet({ uid: 's-out', name: '大纲表', headers: ['row_id', '章节'] });
+    outline.content.push([1, '第一章']);
+    outline.exportConfig.enabled = true;
+    await fresh.syncCatalogToWorldbook(makeCatalog({ sheet_out: outline }), 'MainBook');
+    const outlineEntry = state.books.get('MainBook')!.find(e => e.comment === 'TavernDB-ACU-OutlineTable');
+    expect(outlineEntry?.enabled).toBe(false);
+    fresh.dispose();
+
+    domain.dispose();
+  });
+
+  it('restores stale-scope books on scope switch and restores all snapshot books on disable', async () => {
+    const mkSkill = (name: string) =>
+      embedSkillMeta(name, {
+        version: 1,
+        skillName: name,
+        summary: `${name} summary`,
+        triggers: [name],
+        updatedAt: 1,
+        updatedBy: 'ai',
+      });
+    const { host, state } = createMockHost({
+      binding: { primary: 'BookA', additional: [] },
+      books: {
+        BookA: [makeEntry({ uid: 1, comment: mkSkill('甲'), content: '甲正文', enabled: true, constant: false, keys: ['甲'] })],
+        BookB: [makeEntry({ uid: 2, comment: mkSkill('乙'), content: '乙正文', enabled: true, constant: false, keys: ['乙'] })],
+      },
+    });
+    const settings = createMockSettings();
+    const domain = new WorldbookDomainService({ host, settings, clock: { now: () => 42 } });
+
+    await domain.setAgentControlMode('agent', { bookNames: ['BookA'] });
+    expect(state.books.get('BookA')![0]?.enabled).toBe(false);
+
+    // Scope switch: BookA is no longer in scope and must be restored.
+    await domain.setAgentControlMode('agent', { bookNames: ['BookB'] });
+    expect(state.books.get('BookA')![0]?.enabled).toBe(true);
+    expect(state.books.get('BookB')![0]?.enabled).toBe(false);
+    const snapshot = settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] as {
+      books: Record<string, unknown[]>;
+    };
+    expect(Object.keys(snapshot.books)).toEqual(['BookB']);
+
+    // Disable with no explicit books: snapshot union restores BookB too.
+    await domain.setAgentControlMode('disabled');
+    expect(state.books.get('BookB')![0]?.enabled).toBe(true);
+    expect(domain.getSnapshotBookNames()).toEqual([]);
+
+    domain.dispose();
+  });
+
+  it('syncCatalogToWorldbook auto-excludes Flight Mode hidden rows via provider and via chat-meta', async () => {
+    const buildChronicleCatalog = (): TableCatalog => {
+      const chronicle = createEmptySheet({ uid: 's-chron', name: '纪要表', headers: ['row_id', '编码索引', '内容'] });
+      chronicle.content.push(['h1', 'AM0001', '隐藏纪要正文']);
+      chronicle.content.push(['h2', 'AM0002', '可见纪要正文']);
+      chronicle.exportConfig.enabled = true;
+      chronicle.exportConfig.entryName = '纪要表';
+      return makeCatalog({ sheet_chronicle: chronicle });
+    };
+
+    const providerHost = createMockHost({ books: { MainBook: [] } });
+    const providerDomain = new WorldbookDomainService({
+      host: providerHost.host,
+      flightModeProvider: {
+        getFlightModeState: () => ({ enabled: true, hiddenRowIds: ['h1'] }),
+      },
+    });
+    await providerDomain.syncCatalogToWorldbook(buildChronicleCatalog(), 'MainBook');
+    const providerContent = providerHost.state.books.get('MainBook')!.map(e => e.content).join('\n');
+    expect(providerContent).not.toContain('隐藏纪要正文');
+    expect(providerContent).toContain('可见纪要正文');
+    providerDomain.dispose();
+
+    const chatMetaHost = createMockHost({ books: { MainBook: [] } });
+    const mutable = chatMetaHost.host as unknown as { getChat: () => unknown[] };
+    mutable.getChat = () => [{
+      udb_v3_meta: {
+        v: 3,
+        scopedConfigs: {
+          '': {
+            flightModeByIsolationKey: {
+              '': { enabled: true, hiddenRowIds: ['h1'] },
+            },
+          },
+        },
+      },
+    }];
+    const chatMetaDomain = new WorldbookDomainService({ host: chatMetaHost.host });
+    await chatMetaDomain.syncCatalogToWorldbook(buildChronicleCatalog(), 'MainBook');
+    const chatMetaContent = chatMetaHost.state.books.get('MainBook')!.map(e => e.content).join('\n');
+    expect(chatMetaContent).not.toContain('隐藏纪要正文');
+    expect(chatMetaContent).toContain('可见纪要正文');
+    chatMetaDomain.dispose();
   });
 });

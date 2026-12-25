@@ -8,6 +8,8 @@
 import { NOOP_LOGGER, type Logger } from '../../core/contracts';
 import type {
   AiChatMessage,
+  AiCompletionResult,
+  AiUsageMetadata,
   ApiPresetConfig,
   ApiProtocolFormat,
   IAiGateway,
@@ -180,10 +182,13 @@ function formatArticleBlock(article: SupportKbArticle): string {
   return `=== Topic: ${article.title} (${article.id}) ===\n${article.content}`;
 }
 
-function buildSupportSystemPrompt(topics: readonly SupportKbTopicMeta[]): string {
+export const SUPPORT_JPL_SPEC_DIRECTIVE = '回复遵循 JPL Publication 95-9(NASA-CR-198884)';
+
+/** Builds the support system prompt (product identity + intentional baseline directive + KB protocol). */
+export function buildSupportSystemPrompt(topics: readonly SupportKbTopicMeta[]): string {
   return [
     'You are the UnbirthDB vnext Product Support Assistant.',
-    '回复遵循 JPL Publication 95-9(NASA-CR-198884)',
+    SUPPORT_JPL_SPEC_DIRECTIVE,
     'Answer user questions accurately using the UnbirthDB knowledge base.',
     'Below is ONLY the compact topic index. Do NOT guess undocumented details.',
     'If you need full documentation for one or more topics, emit:',
@@ -249,9 +254,86 @@ function parseLookupTopicsFromResponse(content: string): string[] {
   return requested;
 }
 
-function stripLookupTags(content: string): string {
-  return content.replace(/<kb_lookup>[\s\S]*?<\/kb_lookup>/gi, '').trim();
+/** Removes `<kb_lookup>` blocks plus bare/fenced JSON lookup objects. */
+export function stripLookupTags(content: string): string {
+  let result = content.replace(/<kb_lookup>[\s\S]*?<\/kb_lookup>/gi, '');
+  result = result.replace(/```(?:json)?\s*\{[\s\S]*?"lookup_topics"[\s\S]*?\}\s*```/gi, '');
+  result = result.replace(/\{[^{}]*"lookup_topics"[^{}]*\}/g, '');
+  return result.trim();
 }
+
+export interface SupportOfflineErrorItem {
+  readonly id: number;
+  readonly timestamp: number;
+  readonly message: string;
+  readonly tag: string;
+  readonly hintId: string | null;
+}
+
+/** Maps a raw log entry to the offline-error shape the UI renders (`tag` included). */
+export function mapSupportOfflineError(entry: {
+  readonly id: number;
+  readonly timestamp: number;
+  readonly message: string;
+  readonly detail?: string;
+  readonly tag?: string;
+}): SupportOfflineErrorItem {
+  return {
+    id: entry.id,
+    timestamp: entry.timestamp,
+    message: entry.message,
+    tag: entry.tag?.trim() || '运行日志',
+    hintId: null,
+  };
+}
+
+export interface SupportConnectionTestResult {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly elapsedMs: number;
+  readonly model: string;
+  readonly reply: string;
+  readonly note: string;
+  readonly error?: string;
+}
+
+/**
+ * Resolves whether the support API target is actually ready. A preset name
+ * that no longer resolves is NOT ready (no green "ready" badge on a dead preset).
+ */
+export function resolveSupportApiTarget(
+  settings: SupportAssistantSettings,
+  resolvePreset: (name: string) => { readonly name: string; readonly model: string; readonly endpoint: string } | null,
+): { readonly ok: true; readonly label: string; readonly model: string } | { readonly ok: false; readonly error: string; readonly label: string } {
+  if (settings.apiSource === 'custom') {
+    const { url, model } = settings.customApiConfig;
+    if (!url.trim() || !model.trim()) {
+      return { ok: false, error: '请填写独立 API 的接口地址与模型名。', label: '独立 API（未就绪）' };
+    }
+    return { ok: true, label: '独立 API', model: model.trim() };
+  }
+  const presetName = settings.apiPresetName.trim();
+  if (!presetName) {
+    return { ok: false, error: '尚未配置可用 API 预设。', label: '未配置 API' };
+  }
+  const preset = resolvePreset(presetName);
+  if (preset && preset.endpoint.trim() && preset.model.trim()) {
+    return { ok: true, label: `预设：${preset.name}`, model: preset.model };
+  }
+  return {
+    ok: false,
+    error: `所选 API 预设「${presetName}」已不存在或不完整，请重新选择。`,
+    label: `预设：${presetName}（已失效）`,
+  };
+}
+
+/** Turn result with diagnostics metadata (rounds actually spent, API label, usage). */
+export type SupportChatTurnResultWithMeta = SupportChatTurnResult & {
+  readonly rounds: number;
+  readonly apiLabel: string;
+  readonly model?: string;
+  readonly usage?: AiUsageMetadata;
+};
 
 export class SupportAssistantService implements ISupportAssistantDomain {
   private readonly aiGateway: IAiGateway;
@@ -290,19 +372,30 @@ export class SupportAssistantService implements ISupportAssistantDomain {
     history?: readonly { readonly role: 'user' | 'assistant'; readonly content: string }[];
     diagnosticsProvider?: () => Record<string, unknown>;
     signal?: AbortSignal;
-  }): Promise<SupportChatTurnResult> {
+    /**
+     * Fresh settings snapshot from the caller (e.g. Pinia state right after
+     * save). When provided it wins over the settings-domain snapshot, which
+     * may lag behind an in-flight write.
+     */
+    settingsOverride?: SupportAssistantSettings;
+  }): Promise<SupportChatTurnResultWithMeta> {
+    const emptyResult = (error?: string): SupportChatTurnResultWithMeta => ({
+      ok: false,
+      reply: '',
+      consultedTopics: [],
+      diagnosticsAttached: false,
+      rounds: 0,
+      apiLabel: request.settingsOverride?.apiSource === 'custom' ? '独立 API' : 'API 预设',
+      ...(error ? { error } : {}),
+    });
     const question = request.question.trim();
     if (!question) {
-      return {
-        ok: false,
-        reply: '',
-        consultedTopics: [],
-        diagnosticsAttached: false,
-        error: 'Support question must not be empty.',
-      };
+      return emptyResult('Support question must not be empty.');
     }
 
-    const supportSettings = this.getSettings();
+    const supportSettings = request.settingsOverride
+      ? normalizeSupportAssistantSettings(request.settingsOverride)
+      : this.getSettings();
     const topicIndex = this.listKnowledgeTopics();
     const messages: AiChatMessage[] = [
       { role: 'system', content: buildSupportSystemPrompt(topicIndex) },
@@ -369,8 +462,28 @@ export class SupportAssistantService implements ISupportAssistantDomain {
         ? supportSettings.apiPresetName
         : undefined;
 
+    const apiLabel = supportSettings.apiSource === 'custom'
+      ? '独立 API'
+      : supportSettings.apiPresetName
+        ? `预设：${supportSettings.apiPresetName}`
+        : '当前 API 预设';
+    let rounds = 0;
+    let lastCompletion: AiCompletionResult | null = null;
+
+    const buildResult = (reply: string): SupportChatTurnResultWithMeta => ({
+      ok: true,
+      reply,
+      consultedTopics: consultedTopics.slice(),
+      diagnosticsAttached,
+      rounds,
+      apiLabel,
+      ...(lastCompletion?.model ? { model: lastCompletion.model } : {}),
+      ...(lastCompletion?.usage ? { usage: lastCompletion.usage } : {}),
+    });
+
     try {
       for (let round = 0; round <= this.maxToolRounds; round += 1) {
+        rounds = round + 1;
         const completion = await this.aiGateway.complete({
           namespace: 'support-assistant',
           role: 'supportAssistant',
@@ -379,17 +492,40 @@ export class SupportAssistantService implements ISupportAssistantDomain {
           messages,
           signal: request.signal,
         });
+        lastCompletion = completion;
 
         const rawReply = completion.content ?? '';
         const requestedIds = parseLookupTopicsFromResponse(rawReply);
+        const stripped = stripLookupTags(rawReply);
 
-        if (requestedIds.length === 0 || round >= this.maxToolRounds) {
-          return {
-            ok: true,
-            reply: stripLookupTags(rawReply),
-            consultedTopics,
-            diagnosticsAttached,
-          };
+        if (requestedIds.length === 0) {
+          return buildResult(stripped || '（模型未返回正文，请重试。）');
+        }
+
+        if (round >= this.maxToolRounds) {
+          // Lookup budget spent: one forced summary round without lookup tags.
+          if (stripped) return buildResult(stripped);
+          messages.push({ role: 'assistant', content: rawReply });
+          messages.push({
+            role: 'user',
+            content: '知识库查阅已达上限。请勿再输出 <kb_lookup> 或 lookup JSON；直接基于已加载的文章与上方对话，用简短文字回答原问题；若信息不足，请明确说明不足之处。',
+          });
+          rounds += 1;
+          const summary = await this.aiGateway.complete({
+            namespace: 'support-assistant',
+            role: 'supportAssistant',
+            ...(presetOverride !== undefined ? { presetOverride } : {}),
+            ...(presetId !== undefined ? { presetId } : {}),
+            messages,
+            signal: request.signal,
+          });
+          lastCompletion = summary;
+          const summaryReply = stripLookupTags(summary.content ?? '');
+          if (summaryReply) return buildResult(summaryReply);
+          const topicHint = consultedTopics.length > 0
+            ? `已查阅专题：${consultedTopics.join('、')}。`
+            : '';
+          return buildResult(`${topicHint}模型未给出总结，请重试。`);
         }
 
         const loadedArticles: SupportKbArticle[] = [];
@@ -414,12 +550,7 @@ export class SupportAssistantService implements ISupportAssistantDomain {
         }
 
         if (!sawNewTopic) {
-          return {
-            ok: true,
-            reply: stripLookupTags(rawReply),
-            consultedTopics,
-            diagnosticsAttached,
-          };
+          return buildResult(stripped || '（模型未返回正文，请重试。）');
         }
 
         messages.push({ role: 'assistant', content: rawReply });
@@ -437,22 +568,98 @@ export class SupportAssistantService implements ISupportAssistantDomain {
         messages.push({ role: 'user', content: contextParts.join('\n\n') });
       }
 
-      return {
-        ok: true,
-        reply: '',
-        consultedTopics,
-        diagnosticsAttached,
-      };
+      return buildResult('模型未给出总结，请重试。');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.warn('[SupportAssistant] ask failed:', message);
-      return {
+      const failed: SupportChatTurnResultWithMeta = {
         ok: false,
         reply: '',
-        consultedTopics,
+        consultedTopics: consultedTopics.slice(),
         diagnosticsAttached,
+        rounds,
+        apiLabel,
+        ...(lastCompletion?.model ? { model: lastCompletion.model } : {}),
+        ...(lastCompletion?.usage ? { usage: lastCompletion.usage } : {}),
         error: message,
       };
+      return failed;
+    }
+  }
+
+  /**
+   * Connection test aligned to the UI result shape: `reply` carries the
+   * model's actual reply text; `note` stays a short human summary (no
+   * duplicated latency text).
+   */
+  async testConnection(signal?: AbortSignal): Promise<SupportConnectionTestResult> {
+    const supportSettings = this.getSettings();
+    let preset: ApiPresetConfig | undefined;
+    if (supportSettings.apiSource === 'custom') {
+      const customCfg = supportSettings.customApiConfig;
+      if (!customCfg.url.trim() || !customCfg.model.trim()) {
+        return {
+          ok: false, latencyMs: 0, elapsedMs: 0, model: '',
+          reply: '', note: '请填写独立 API 的接口地址与模型名。',
+          error: '请填写独立 API 的接口地址与模型名。',
+        };
+      }
+      preset = {
+        id: '__support_custom__',
+        name: 'Support Assistant Custom',
+        protocol: protocolFromSupportFormat(customCfg.customApiFormat),
+        endpoint: customCfg.url,
+        apiKey: customCfg.apiKey,
+        model: customCfg.model,
+        customApiFormat: customCfg.customApiFormat,
+        sendChannel: customCfg.sendChannel === 'direct' ? 'direct' : 'tavern',
+        stream: false,
+        reasoningEffort: 'auto',
+        temperature: customCfg.temperature,
+        maxTokens: customCfg.maxTokens,
+        contextLimitTokens: 0,
+        maxConcurrency: 0,
+        rateLimitRpm: 0,
+        customHeaders: {},
+        extraPrompts: { scopeGuardTargets: [], safetyReviewTargets: [] },
+      };
+    } else {
+      const presetName = supportSettings.apiPresetName.trim();
+      const presets = this.settings?.getActiveProfile().apiPresets ?? [];
+      const found = presetName
+        ? presets.find((candidate) => candidate.id === presetName || candidate.name === presetName)
+        : presets.length === 1
+          ? presets[0]
+          : undefined;
+      if (!found) {
+        const error = presetName
+          ? `所选 API 预设「${presetName}」已不存在，请重新选择。`
+          : '尚未配置可用 API 预设。';
+        return { ok: false, latencyMs: 0, elapsedMs: 0, model: '', reply: '', note: error, error };
+      }
+      preset = found;
+    }
+
+    try {
+      const result = await this.aiGateway.testConnection(preset, signal);
+      const reply = (result.reply ?? '').trim();
+      const latencyMs = Math.max(0, Math.trunc(result.latencyMs));
+      if (!result.ok) {
+        const error = result.error ?? '连接失败。';
+        return {
+          ok: false, latencyMs, elapsedMs: latencyMs,
+          model: result.model || preset.model, reply, note: error, error,
+        };
+      }
+      return {
+        ok: true, latencyMs, elapsedMs: latencyMs,
+        model: result.model || preset.model,
+        reply: reply || '连接成功',
+        note: '连接正常',
+      };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      return { ok: false, latencyMs: 0, elapsedMs: 0, model: preset.model, reply: '', note: error, error };
     }
   }
 

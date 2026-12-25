@@ -19,14 +19,19 @@ import {
   DEFAULT_SILICONFLOW_DECISION_MODEL,
   OPENROUTER_DECISION_URL,
   SILICONFLOW_DECISION_URL,
+  sanitizeDecisionApiKey,
+  validateDecisionEndpointUrl,
   type DecisionApiProvider,
 } from './decision-api-client';
 
 export type ExtendedRecallProvider = RecallProvider;
 export type RecallScoringContent = 'summary' | 'full';
 
+/** Worldbook source for recall scoring. `'active'` = whatever the main text receives (legacy default). */
+export type RecallWorldbookSource = 'chat' | 'character' | 'manual' | 'active';
+
 export interface RecallWorldbookConfigRaw {
-  readonly source?: 'chat' | 'character' | 'manual';
+  readonly source?: RecallWorldbookSource;
   readonly manualSelection?: readonly string[];
   readonly enabledEntries?: Readonly<Record<string, readonly (number | string)[]>>;
 }
@@ -77,15 +82,21 @@ export const MAX_RECALL_JUDGE_RUNS = 10;
 export const MIN_RECALL_MAX_RETRIES = 0;
 export const MAX_RECALL_MAX_RETRIES = 5;
 
+/**
+ * Single source of truth for the default standalone-recall directive.
+ * (ui-bridge facades must mirror this exact text — legacy wording.)
+ */
 export const DEFAULT_RECALL_DIRECTIVE = [
   '以下是用户的本轮输入：',
   '<本轮用户输入>',
   '$8',
   '</本轮用户输入>',
   '',
-  '以下输入的代码为既定事实记忆的对应索引编码。请参考这些过去记忆保持剧情连续性，不要在正文里直接引用编码：',
+  '以下编码是与本轮剧情相关的既定事实记忆的索引编码，按时间先后排列。请参考这些过去的记忆保持剧情连续性，不要在正文里直接引用编码：',
   '{{recall}}',
 ].join('\n');
+
+export const DEFAULT_DECISION_RECALL_DIRECTIVE = DEFAULT_RECALL_DIRECTIVE;
 
 const VALID_PROVIDERS: ReadonlySet<RecallProvider> = new Set<RecallProvider>([
   'custom',
@@ -136,11 +147,14 @@ function readNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function normalizeWorldbookConfig(raw: unknown): RecallWorldbookConfigRaw | undefined {
+export function normalizeRecallWorldbookConfig(raw: unknown): RecallWorldbookConfigRaw | undefined {
   if (!isRecord(raw)) return undefined;
   const sourceRaw = readNonEmptyString(raw['source']);
-  const source: 'chat' | 'character' | 'manual' =
-    sourceRaw === 'manual' ? 'manual' : sourceRaw === 'chat' ? 'chat' : 'character';
+  // Legacy default is 'active' （正文接收）; never silently coerce it to 'character'.
+  const source: RecallWorldbookSource =
+    sourceRaw === 'manual' || sourceRaw === 'chat' || sourceRaw === 'character' || sourceRaw === 'active'
+      ? sourceRaw
+      : 'active';
   const manualSelection = Array.isArray(raw['manualSelection'])
     ? raw['manualSelection'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     : undefined;
@@ -162,6 +176,57 @@ function normalizeWorldbookConfig(raw: unknown): RecallWorldbookConfigRaw | unde
     ...(manualSelection !== undefined ? { manualSelection } : {}),
     ...(enabledEntries !== undefined ? { enabledEntries } : {}),
   };
+}
+
+/** Candidate `characterSettings` keys for a character key, bridging legacy `char:` keys and the bare-avatar keys written by current UI. */
+export function recallCharacterKeyCandidates(characterKey: string | null | undefined): string[] {
+  const key = String(characterKey ?? '').trim();
+  if (!key) return [];
+  const candidates: string[] = [key];
+  if (key.startsWith('char:')) {
+    const bare = key.slice('char:'.length).trim();
+    if (bare && !candidates.includes(bare)) candidates.push(bare);
+  } else if (!key.startsWith('group:') && !key.startsWith('charname:')) {
+    const legacy = `char:${key}`;
+    if (!candidates.includes(legacy)) candidates.push(legacy);
+  }
+  return candidates;
+}
+
+/**
+ * Reads the character-scoped recall worldbook config saved at
+ * `sections.characterSettings[key].decisionRecallWorldbookConfig` (via the
+ * decision-recall page / form-fill entries), bridging legacy key formats.
+ * Returns undefined when nothing was saved for this character.
+ */
+export function extractCharacterRecallWorldbookConfig(
+  sections: unknown,
+  characterKey?: string | null,
+): RecallWorldbookConfigRaw | undefined {
+  if (!isRecord(sections)) return undefined;
+  const charSettings = sections['characterSettings'];
+  if (!isRecord(charSettings)) return undefined;
+  const candidates = [...recallCharacterKeyCandidates(characterKey), '__default__'];
+  for (const candidate of candidates) {
+    const entry = charSettings[candidate];
+    if (!isRecord(entry)) continue;
+    const normalized = normalizeRecallWorldbookConfig(entry['decisionRecallWorldbookConfig']);
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
+function readApiKey(value: unknown): string | undefined {
+  const raw = readNonEmptyString(value);
+  if (raw === undefined) return undefined;
+  const sanitized = sanitizeDecisionApiKey(raw);
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
+function normalizeProviderRaw(raw: unknown): RecallProvider | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return VALID_PROVIDERS.has(trimmed as RecallProvider) ? (trimmed as RecallProvider) : undefined;
 }
 
 /**
@@ -203,23 +268,26 @@ export function normalizeRecallSettings(raw: unknown): ExtendedChronicleRecallSe
     ?? DEFAULT_RECALL_DIRECTIVE;
 
   const presetId = readNonEmptyString(source['presetId']);
-  const provider = normalizeProvider(source['provider']);
+  // An explicit `providerRaw` (e.g. test-recall passing the real decision
+  // provider alongside a `default_preset` chat provider) always wins.
+  const providerRaw = normalizeProviderRaw(source['providerRaw']);
+  const provider = providerRaw ?? normalizeProvider(source['provider']);
 
   const customUrl = readNonEmptyString(source['customUrl']) ?? readNonEmptyString(source['customApiUrl']);
-  const customApiKey = readNonEmptyString(source['customApiKey']);
+  const customApiKey = readApiKey(source['customApiKey']);
   const customModel = readNonEmptyString(source['customModel']);
-  const siliconflowApiKey = readNonEmptyString(source['siliconflowApiKey']);
+  const siliconflowApiKey = readApiKey(source['siliconflowApiKey']);
   const siliconflowModel = readNonEmptyString(source['siliconflowModel']);
-  const openrouterApiKey = readNonEmptyString(source['openrouterApiKey']);
+  const openrouterApiKey = readApiKey(source['openrouterApiKey']);
   const openrouterModel = readNonEmptyString(source['openrouterModel']);
-  const aihubmixApiKey = readNonEmptyString(source['aihubmixApiKey']);
+  const aihubmixApiKey = readApiKey(source['aihubmixApiKey']);
   const aihubmixModel = readNonEmptyString(source['aihubmixModel']);
   const endpoint = readNonEmptyString(source['endpoint']);
-  const apiKey = readNonEmptyString(source['apiKey']);
+  const apiKey = readApiKey(source['apiKey']);
   const model = readNonEmptyString(source['model']);
   const scoringContent: RecallScoringContent =
     source['scoringContent'] === 'summary' ? 'summary' : DEFAULT_RECALL_SCORING_CONTENT;
-  const decisionRecallWorldbookConfig = normalizeWorldbookConfig(
+  const decisionRecallWorldbookConfig = normalizeRecallWorldbookConfig(
     source['decisionRecallWorldbookConfig'] ?? source['worldbookConfig'],
   );
 
@@ -274,7 +342,7 @@ export function normalizeRecallSettings(raw: unknown): ExtendedChronicleRecallSe
     customDirective,
     scoringContent,
     ...(presetId !== undefined ? { presetId } : {}),
-    ...(provider === 'openrouter' ? { providerRaw: 'openrouter' } : {}),
+    ...(providerRaw !== undefined ? { providerRaw } : provider === 'openrouter' ? { providerRaw: 'openrouter' } : {}),
     ...(endpoint !== undefined ? { endpoint } : {}),
     ...(apiKey !== undefined ? { apiKey } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -293,16 +361,58 @@ export function normalizeRecallSettings(raw: unknown): ExtendedChronicleRecallSe
   return normalized;
 }
 
+export const DECISION_RECALL_PROVIDER_LABELS: Record<RecallProvider, string> = {
+  custom: '自定义',
+  siliconflow: '硅基流动（中国）',
+  openrouter: 'OpenRouter',
+  aihubmix: 'AIHubMix',
+  default_preset: '当前聊天预设',
+};
+
 export interface ResolvedRecallDecisionEndpoint {
   readonly provider: DecisionApiProvider;
+  readonly providerLabel: string;
   readonly url: string;
   readonly apiKey: string;
   readonly model: string;
+  /** '' when fully configured; otherwise '接口地址' | 'Key' | '模型名' (legacy wording). Custom endpoints may leave Key empty. */
+  readonly missing: string;
+  readonly endpointError?: string;
+}
+
+function finishResolvedEndpoint(
+  provider: DecisionApiProvider,
+  providerLabel: string,
+  url: string,
+  apiKey: string,
+  model: string,
+  requireKey: boolean,
+): ResolvedRecallDecisionEndpoint {
+  const endpointError = url ? validateDecisionEndpointUrl(url) : '';
+  let missing = '';
+  if (!url || endpointError) missing = '接口地址';
+  else if (requireKey && !apiKey) missing = 'Key';
+  else if (!model) missing = '模型名';
+  return {
+    provider,
+    providerLabel,
+    url,
+    apiKey,
+    model,
+    missing,
+    ...(endpointError ? { endpointError } : {}),
+  };
 }
 
 /**
  * Resolves the direct Decision/SystemOne endpoint config for model recall.
  * Returns `null` when provider is `default_preset` (chat-gateway mode).
+ *
+ * Legacy contract: each built-in provider uses ONLY its own provider-scoped
+ * key field — a generic `apiKey` (e.g. the OpenRouter key) is NEVER sent to
+ * SiliconFlow/AiHubMix. Custom endpoints may leave the key empty (no-auth
+ * local relays) and their URL must pass the SSRF guard with no embedded
+ * credentials.
  */
 export function resolveRecallDecisionEndpoint(
   settings: ExtendedChronicleRecallSettings,
@@ -311,34 +421,50 @@ export function resolveRecallDecisionEndpoint(
   if (effectiveProvider === 'default_preset') {
     return null;
   }
-
-  let url = settings.endpoint?.trim() ?? '';
-  let apiKey = settings.apiKey?.trim() ?? '';
-  let model = settings.model?.trim() ?? '';
+  const providerLabel = DECISION_RECALL_PROVIDER_LABELS[effectiveProvider] ?? '自定义';
+  const endpointOverride = settings.endpoint?.trim() ?? '';
+  const genericModel = settings.model?.trim() ?? '';
 
   if (effectiveProvider === 'siliconflow') {
-    url = url || SILICONFLOW_DECISION_URL;
-    apiKey = settings.siliconflowApiKey?.trim() || apiKey;
-    model = settings.siliconflowModel?.trim() || model || DEFAULT_SILICONFLOW_DECISION_MODEL;
-    return { provider: 'siliconflow', url, apiKey, model };
+    return finishResolvedEndpoint(
+      'siliconflow',
+      providerLabel,
+      endpointOverride || SILICONFLOW_DECISION_URL,
+      sanitizeDecisionApiKey(settings.siliconflowApiKey ?? ''),
+      settings.siliconflowModel?.trim() || genericModel || DEFAULT_SILICONFLOW_DECISION_MODEL,
+      true,
+    );
   }
   if (effectiveProvider === 'openrouter') {
-    url = url || OPENROUTER_DECISION_URL;
-    apiKey = settings.openrouterApiKey?.trim() || apiKey;
-    model = settings.openrouterModel?.trim() || model || DEFAULT_OPENROUTER_DECISION_MODEL;
-    return { provider: 'openrouter', url, apiKey, model };
+    return finishResolvedEndpoint(
+      'openrouter',
+      providerLabel,
+      endpointOverride || OPENROUTER_DECISION_URL,
+      sanitizeDecisionApiKey(settings.openrouterApiKey ?? ''),
+      settings.openrouterModel?.trim() || genericModel || DEFAULT_OPENROUTER_DECISION_MODEL,
+      true,
+    );
   }
   if (effectiveProvider === 'aihubmix') {
-    url = url || AIHUBMIX_DECISION_URL;
-    apiKey = settings.aihubmixApiKey?.trim() || apiKey;
-    model = settings.aihubmixModel?.trim() || model || DEFAULT_AIHUBMIX_DECISION_MODEL;
-    return { provider: 'aihubmix', url, apiKey, model };
+    return finishResolvedEndpoint(
+      'aihubmix',
+      providerLabel,
+      endpointOverride || AIHUBMIX_DECISION_URL,
+      sanitizeDecisionApiKey(settings.aihubmixApiKey ?? ''),
+      settings.aihubmixModel?.trim() || genericModel || DEFAULT_AIHUBMIX_DECISION_MODEL,
+      true,
+    );
   }
 
-  url = settings.customUrl?.trim() || settings.customApiUrl?.trim() || url;
-  apiKey = settings.customApiKey?.trim() || apiKey;
-  model = settings.customModel?.trim() || model;
-  return { provider: 'custom', url, apiKey, model };
+  const url = settings.customUrl?.trim() || settings.customApiUrl?.trim() || endpointOverride;
+  return finishResolvedEndpoint(
+    'custom',
+    providerLabel,
+    url,
+    sanitizeDecisionApiKey(settings.customApiKey ?? settings.apiKey ?? ''),
+    settings.customModel?.trim() || genericModel,
+    false,
+  );
 }
 
 /**
@@ -350,7 +476,7 @@ export function buildRecallPresetOverride(
   settings: ExtendedChronicleRecallSettings,
 ): ApiPresetConfig | undefined {
   const resolved = resolveRecallDecisionEndpoint(settings);
-  if (!resolved || !resolved.url || !resolved.model) {
+  if (!resolved || !resolved.url || !resolved.model || resolved.missing === '接口地址') {
     return undefined;
   }
 
@@ -412,10 +538,11 @@ export function isRecallReplacingPlotTasks(settings: ChronicleRecallSettings): b
 }
 
 /**
- * True when vector/crossfire auto-retrieval should be paused while local algorithm
- * recall is active (`enabled && engine === 'local'`). Model recall + crossfire vector
- * retrieval can run together without mutating user vector config.
+ * True when vector/crossfire auto-retrieval should be paused — exactly when
+ * local recall is actively participating (`isLocalRecallActive`): enabled,
+ * local engine, and standalone or actually replacing plot recall tasks.
+ * Model recall + crossfire vector retrieval can run together.
  */
 export function shouldPauseVectorAutoRecall(settings: ChronicleRecallSettings): boolean {
-  return settings.enabled === true && settings.engine === 'local';
+  return isLocalRecallActive(settings);
 }

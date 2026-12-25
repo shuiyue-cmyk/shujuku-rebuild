@@ -287,4 +287,181 @@ describe('worldbook/injection-engine', () => {
     expect(comments).toContain('TavernDB-ACU-ReadableDataTable');
     expect(comments).toContain('TavernDB-ACU-WrapperEnd');
   });
+
+  it('restores legacy summary/persons 3-deep ordering, <过往记忆> wrapper, and bracket-alias person keys', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.content.push([2, 'AM0002', '下山历练']);
+    summary.exportConfig.enabled = true;
+    summary.exportConfig.entryPlacement = { position: 'at_depth_as_system', depth: 4, order: 200 };
+    summary.exportConfig.fixedEntryPlacement = { position: 'at_depth_as_system', depth: 4, order: 200 };
+    summary.exportConfig.fixedIndexPlacement = { position: 'before_char', depth: 0, order: 999 };
+
+    const summaryDrafts = engine.renderSheetEntries(summary);
+    const start = summaryDrafts.find(d => d.raw.udbRole === 'memory_start')!;
+    const rows = summaryDrafts.filter(d => d.raw.udbRole === 'row');
+    const end = summaryDrafts.find(d => d.raw.udbRole === 'memory_end')!;
+    expect(start.order).toBe(199);
+    expect(rows.map(r => r.order)).toEqual([200, 200]);
+    expect(end.order).toBe(201);
+    expect(start.content).toContain('<过往记忆>');
+    expect(start.content).toContain('# 总结表');
+    expect(start.content).toContain('| 编码索引 | 内容 |');
+    expect(end.content).toBe('</过往记忆>');
+    expect(start.constant).toBe(false);
+    expect(start.keys).toEqual(['AM']);
+    expect(end.keys).toEqual(['AM']);
+    expect(start.position).toBe('before_char');
+
+    const persons = createEmptySheet({ uid: 's-per', name: '重要人物表', headers: ['row_id', '姓名', '身份'] });
+    persons.content.push([1, '张三（少年）', '弟子']);
+    persons.content.push([2, '李四(重伤)', '长老']);
+    persons.exportConfig.enabled = true;
+    persons.exportConfig.entryPlacement = { position: 'at_depth_as_system', depth: 2, order: 300 };
+    persons.exportConfig.fixedEntryPlacement = { position: 'at_depth_as_system', depth: 2, order: 300 };
+
+    const personDrafts = engine.renderSheetEntries(persons);
+    const header = personDrafts.find(d => d.raw.udbRole === 'persons_header')!;
+    const personRows = personDrafts.filter(d => d.raw.udbRole === 'row');
+    const index = personDrafts.find(d => d.raw.udbRole === 'persons_index')!;
+    expect(header.order).toBe(299);
+    expect(personRows.map(r => r.order)).toEqual([300, 300]);
+    expect(index.order).toBe(301);
+    expect(header.content).toContain('# 重要人物表');
+    expect(header.content).toContain('| 姓名 | 身份 |');
+    expect(personRows[0]?.content).toBe('| 张三（少年） | 弟子 |');
+    expect(personRows[0]?.keys).toEqual(['张三（少年）', '张三']);
+    expect(personRows[1]?.keys).toEqual(['李四(重伤)', '李四']);
+    expect(index.content).toContain('# 以下是之前剧情中登场过的角色');
+    expect(index.content).toContain('| 张三（少年） |');
+    expect(index.keys).toEqual(['TavernDB-ACU-ImportantPersonsIndex-Key']);
+  });
+
+  it('does not duplicate bare-TT legacy summary/person entries on re-sync and preserves Agent entries', async () => {
+    const { host, state } = createMockHost({
+      books: {
+        MainBook: [
+          makeEntry({ uid: 11, comment: '总结条目1', content: 'stale summary', keys: ['AM0001'], order: 1 }),
+          makeEntry({ uid: 12, comment: '重要人物条目1', content: 'stale person', keys: ['林风'], order: 2 }),
+          makeEntry({ uid: 13, comment: 'TavernDB-ACU-AgentWorldbookConfig', content: '{}', constant: true, enabled: true, order: 3 }),
+        ],
+      },
+    });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.exportConfig.enabled = true;
+    const persons = createEmptySheet({ uid: 's-per', name: '重要人物表', headers: ['row_id', '姓名', '身份'] });
+    persons.content.push([1, '林风', '主角']);
+    persons.exportConfig.enabled = true;
+    const catalog = makeCatalog({ sheet_summary: summary, sheet_persons: persons });
+
+    const first = await engine.syncCatalogToWorldbook(catalog, 'MainBook');
+    expect(first.ok).toBe(true);
+    expect(first.created).toBeGreaterThan(0);
+
+    let entries = state.books.get('MainBook')!;
+    expect(entries.filter(e => e.comment === '总结条目1')).toHaveLength(1);
+    expect(entries.filter(e => e.comment === '重要人物条目1')).toHaveLength(1);
+    expect(entries.find(e => e.comment === '总结条目1')?.uid).toBe(11);
+    expect(entries.find(e => e.comment === '重要人物条目1')?.uid).toBe(12);
+    // Agent config entry must survive table sync untouched.
+    expect(entries.find(e => e.uid === 13)?.comment).toBe('TavernDB-ACU-AgentWorldbookConfig');
+
+    const second = await engine.syncCatalogToWorldbook(catalog, 'MainBook');
+    expect(second.created).toBe(0);
+    entries = state.books.get('MainBook')!;
+    expect(entries.filter(e => e.comment === '总结条目1')).toHaveLength(1);
+    expect(entries.filter(e => e.comment === '重要人物条目1')).toHaveLength(1);
+  });
+
+  it('keeps extraIndex entries when injectIntoWorldbook is false and appends default content for placeholder-less templates', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const sheet = createEmptySheet({ uid: 's-npcs', name: 'NPC表', headers: ['row_id', '名字', '阵营'], orderNo: 1 });
+    sheet.content.push(['r1', 'Bob', 'Guild']);
+    sheet.exportConfig.enabled = true;
+    sheet.exportConfig.injectIntoWorldbook = false;
+    sheet.exportConfig.entryName = 'NPC档案';
+    sheet.exportConfig.extraIndexEnabled = true;
+    sheet.exportConfig.extraIndexEntryName = 'NPC总览';
+    sheet.exportConfig.extraIndexColumns = ['名字'];
+
+    const drafts = engine.renderSheetEntries(sheet);
+    expect(drafts.map(d => d.comment)).toEqual(['TavernDB-ACU-NPC总览']);
+
+    const templated = createEmptySheet({ uid: 's-tpl', name: '物品表', headers: ['row_id', '名称'], orderNo: 2 });
+    templated.content.push(['r1', '飞剑']);
+    templated.exportConfig.enabled = true;
+    templated.exportConfig.entryName = '物品表';
+    templated.exportConfig.injectionTemplate = '固定前缀没有任何占位符';
+    const tplDrafts = engine.renderSheetEntries(templated);
+    expect(tplDrafts[0]?.content).toContain('固定前缀没有任何占位符');
+    expect(tplDrafts[0]?.content).toContain('# 物品表');
+    expect(tplDrafts[0]?.content).toContain('飞剑');
+  });
+
+  it('excludes Flight Mode hidden chronicle rows from worldbook export', async () => {
+    const { host, state } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const chronicle = createEmptySheet({ uid: 's-chron', name: '纪要表', headers: ['row_id', '编码索引', '内容'] });
+    chronicle.content.push(['h1', 'AM0001', '隐藏纪要正文']);
+    chronicle.content.push(['h2', 'AM0002', '可见纪要正文']);
+    chronicle.exportConfig.enabled = true;
+    chronicle.exportConfig.entryName = '纪要表';
+    const catalog = makeCatalog({ sheet_chronicle: chronicle });
+
+    const res = await engine.syncCatalogToWorldbook(catalog, 'MainBook', {
+      hiddenChronicleRowIds: ['h1'],
+    });
+    expect(res.ok).toBe(true);
+    const entries = state.books.get('MainBook')!;
+    const allContent = entries.map(e => e.content).join('\n');
+    expect(allContent).not.toContain('隐藏纪要正文');
+    expect(allContent).toContain('可见纪要正文');
+  });
+
+  it('scopes deleteAllGeneratedEntries to the default slot unless "*" is given', async () => {
+    const { host, state } = createMockHost({
+      books: {
+        MainBook: [
+          makeEntry({ uid: 1, comment: '用户条目' }),
+          makeEntry({ uid: 2, comment: 'TavernDB-ACU-默认表', raw: { udbManaged: true, udbIsolationKey: '' } }),
+          makeEntry({ uid: 3, comment: 'ACU-[slotA]-TavernDB-ACU-表1', raw: { udbManaged: true, udbIsolationKey: 'slotA' } }),
+          makeEntry({ uid: 4, comment: 'TavernDB-ACU-AgentWorldbookConfig', content: '{}' }),
+        ],
+      },
+    });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    // Default slot: removes the unisolated table entry and the (unisolated)
+    // Agent config, but keeps the slotA entry.
+    expect(await engine.deleteAllGeneratedEntries('MainBook')).toBe(2);
+    expect(state.books.get('MainBook')!.map(e => e.uid)).toEqual([1, 3]);
+
+    expect(await engine.deleteAllGeneratedEntries('MainBook', '*')).toBe(1);
+    expect(state.books.get('MainBook')!.map(e => e.uid)).toEqual([1]);
+  });
+
+  it('logs and skips summary/persons sheets missing their key column instead of stamping shared keywords', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '内容'] });
+    summary.content.push([1, '无编码正文']);
+    summary.exportConfig.enabled = true;
+    summary.exportConfig.keywords = '共享关键词';
+    expect(engine.renderSheetEntries(summary)).toEqual([]);
+
+    const persons = createEmptySheet({ uid: 's-per', name: '重要人物表', headers: ['row_id', '编号', '身份'] });
+    persons.content.push([1, '001', '弟子']);
+    persons.exportConfig.enabled = true;
+    expect(engine.renderSheetEntries(persons)).toEqual([]);
+  });
 });

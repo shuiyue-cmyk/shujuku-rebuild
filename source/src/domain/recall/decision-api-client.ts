@@ -10,6 +10,7 @@
  * Zero global mutable state, zero `any`, zero `String.prototype.replaceAll`.
  */
 
+import { assertSafeHttpEndpoint } from '../ai/protocol-adapter';
 import type { ChronicleRecallRow } from '../m4-contracts';
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -23,12 +24,55 @@ export const DEFAULT_OPENROUTER_DECISION_MODEL = '~typesafe/jev-latest';
 export const DEFAULT_SILICONFLOW_DECISION_MODEL = 'SemIf';
 export const DEFAULT_AIHUBMIX_DECISION_MODEL = 'jev-latest';
 
-export const DEFAULT_DECISION_TIMEOUT_MS = 20_000;
+export const DEFAULT_DECISION_TIMEOUT_MS = 60_000;
+/** Single decision-recall request deadline (a 20-question batch is far slower than the 1-question gate). */
+export const DECISION_RECALL_TIMEOUT_MS = 60_000;
+/** Whole-run deadline, scaled by judgeRuns (see `resolveDecisionRecallTotalTimeoutMs`). */
+export const DECISION_RECALL_TOTAL_TIMEOUT_MS = 90_000;
+export const DECISION_RECALL_RETRY_DELAY_MS = 1_500;
+export const DECISION_RECALL_RATE_LIMITED_RETRY_DELAY_MS = 4_000;
 export const DECISION_GOOD_LABEL = '好';
 export const DECISION_BAD_LABEL = '不好';
 export const DECISION_QUALITY_QUESTION_KEY = 'quality';
 
 export const FATAL_DECISION_HTTP_STATUSES: ReadonlySet<number> = new Set([401, 402, 403, 404]);
+
+/** HTTP statuses that never succeed on retry (bad request / auth / payload / unprocessable). */
+export const NON_RETRYABLE_DECISION_HTTP_STATUSES: ReadonlySet<number> = new Set([400, 401, 402, 403, 404, 413, 422]);
+
+/** Whole-run deadline: 90s per judge run, at least one run. */
+export function resolveDecisionRecallTotalTimeoutMs(judgeRuns: number): number {
+  const runs = Number.isFinite(judgeRuns) ? Math.floor(judgeRuns) : 1;
+  return DECISION_RECALL_TOTAL_TIMEOUT_MS * Math.max(1, runs);
+}
+
+/** Strips CR/LF/NUL from a user-typed API key so it can never break out of the Authorization header. */
+export function sanitizeDecisionApiKey(raw: unknown): string {
+  return String(raw ?? '').replace(/[\r\n\0]/g, '').trim();
+}
+
+/**
+ * Validates a decision endpoint URL with the shared SSRF guard and rejects
+ * URLs embedding credentials (`user:pass@host`). Returns '' when usable,
+ * otherwise a user-facing error message. An empty URL is reported by callers
+ * as 「未配置接口地址」, so '' URL returns '接口地址不能为空。' here too.
+ */
+export function validateDecisionEndpointUrl(rawUrl: string): string {
+  const url = String(rawUrl ?? '').trim();
+  if (!url) return '未配置决策接口地址';
+  try {
+    assertSafeHttpEndpoint(url);
+  } catch (error) {
+    return error instanceof Error ? error.message : '接口地址无法使用。';
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password) return '请把密钥填写在 Key 栏，不要写进接口地址。';
+  } catch {
+    // Relative (same-origin proxy) URLs have no authority to embed credentials in.
+  }
+  return '';
+}
 
 export interface DecisionRecallLevelSpec {
   readonly label: string;
@@ -64,6 +108,10 @@ export interface DecisionRequestConfig {
   readonly model: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  /** Built-in decision provider, when known. Empty keys are only allowed for `custom` endpoints. */
+  readonly provider?: DecisionApiProvider;
+  /** Explicitly allow a keyless request (local/no-auth custom endpoints); no Authorization header is sent. */
+  readonly allowEmptyApiKey?: boolean;
 }
 
 export interface DecisionJsonResponse {
@@ -73,6 +121,11 @@ export interface DecisionJsonResponse {
   readonly aborted: boolean;
   readonly payload?: unknown;
   readonly error?: string;
+  /** True when the per-request deadline fired (never retryable). */
+  readonly timedOut?: boolean;
+  /** False for timeouts, aborts, and NON_RETRYABLE_DECISION_HTTP_STATUSES. */
+  readonly retryable?: boolean;
+  readonly rateLimited?: boolean;
 }
 
 export interface DecisionRecallBatchResult {
@@ -81,6 +134,10 @@ export interface DecisionRecallBatchResult {
   readonly aborted: boolean;
   readonly scores: Map<string, number>;
   readonly error?: string;
+  readonly status?: number;
+  readonly retryable?: boolean;
+  readonly rateLimited?: boolean;
+  readonly timedOut?: boolean;
 }
 
 export type ContentQualityDecisionResult =
@@ -291,27 +348,37 @@ export function interpretDecisionRecallBatchResponse(
 
 export interface ContentQualityDecisionRequestBody {
   readonly model: string;
-  readonly input: string;
+  readonly state: string;
   readonly questions: {
     readonly quality: {
       readonly type: 'choice';
-      readonly choices: readonly [string, string];
+      readonly instructions: string;
+      readonly criteria: Readonly<Record<string, string>>;
     };
   };
 }
 
-/** Builds the Decision/SystemOne request body for content-quality gating. */
+/**
+ * Builds the Decision/SystemOne request body for content-quality gating.
+ * Must stay byte-compatible with the legacy protocol (`state` +
+ * `instructions`/`criteria`), exactly like the recall batch body — the
+ * endpoints reject the `input`/`choices` variant.
+ */
 export function buildContentQualityDecisionBody(
   model: string,
   text: string,
 ): ContentQualityDecisionRequestBody {
   return {
     model,
-    input: text,
+    state: text,
     questions: {
       [DECISION_QUALITY_QUESTION_KEY]: {
         type: 'choice',
-        choices: [DECISION_GOOD_LABEL, DECISION_BAD_LABEL],
+        instructions: '这篇文章写得好不好？',
+        criteria: {
+          [DECISION_GOOD_LABEL]: '这篇文章写得好',
+          [DECISION_BAD_LABEL]: '这篇文章写得不好',
+        },
       },
     },
   };
@@ -430,11 +497,18 @@ export class DecisionApiClient {
   ): Promise<DecisionJsonResponse> {
     const url = normalizeRawDecisionUrl(config.url);
     if (!url) {
-      return { ok: false, fatal: true, aborted: false, error: '未配置决策接口地址' };
+      return { ok: false, fatal: true, aborted: false, retryable: false, error: '未配置决策接口地址' };
     }
-    const apiKey = config.apiKey.trim();
-    if (!apiKey) {
-      return { ok: false, fatal: true, aborted: false, error: '未填写决策接口 API Key' };
+    const urlError = validateDecisionEndpointUrl(url);
+    if (urlError) {
+      return { ok: false, fatal: true, aborted: false, retryable: false, error: urlError };
+    }
+    const apiKey = sanitizeDecisionApiKey(config.apiKey);
+    // Built-in providers always require their own key. Only an explicitly
+    // keyless custom endpoint may omit Authorization (local/no-auth relays).
+    const keylessAllowed = config.allowEmptyApiKey === true || config.provider === 'custom';
+    if (!apiKey && !keylessAllowed) {
+      return { ok: false, fatal: true, aborted: false, retryable: false, error: '未填写决策接口 API Key' };
     }
     if (config.signal?.aborted) {
       return { ok: false, fatal: false, aborted: true, error: '已取消' };
@@ -474,14 +548,13 @@ export class DecisionApiClient {
 
     try {
       const work = async (): Promise<DecisionJsonResponse> => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
         const response = await fetchImpl(url, {
           method: 'POST',
           credentials: 'omit',
           redirect: 'error',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
+          headers,
           body: JSON.stringify(body),
           signal: controller.signal,
         });
@@ -497,6 +570,8 @@ export class DecisionApiClient {
             status: response.status,
             fatal: isFatalDecisionStatus(response.status),
             aborted: false,
+            retryable: !NON_RETRYABLE_DECISION_HTTP_STATUSES.has(response.status),
+            rateLimited: response.status === 429,
             error: message,
           };
         }
@@ -517,16 +592,24 @@ export class DecisionApiClient {
         return { ok: false, fatal: false, aborted: true, error: '已取消' };
       }
       if (abortState.reason === 'timeout') {
-        return { ok: false, fatal: false, aborted: false, error: `决策模型超时未响应（${timeoutMs}ms）` };
+        return {
+          ok: false,
+          fatal: false,
+          aborted: false,
+          timedOut: true,
+          retryable: false,
+          error: `决策模型超时未响应（${timeoutMs}ms）`,
+        };
       }
       if (isAbortLikeError(error, controller.signal)) {
-        return { ok: false, fatal: false, aborted: true, error: '已取消' };
+        return { ok: false, fatal: false, aborted: true, retryable: false, error: '已取消' };
       }
       const rawMsg = error instanceof Error ? error.message : String(error);
       return {
         ok: false,
         fatal: false,
         aborted: false,
+        retryable: true,
         error: maskDecisionSecret(`请求失败：${rawMsg}`, apiKey),
       };
     } finally {
@@ -554,6 +637,10 @@ export class DecisionApiClient {
         aborted: res.aborted,
         scores: new Map<string, number>(),
         ...(res.error !== undefined ? { error: res.error } : {}),
+        ...(res.status !== undefined ? { status: res.status } : {}),
+        ...(res.retryable !== undefined ? { retryable: res.retryable } : {}),
+        ...(res.rateLimited !== undefined ? { rateLimited: res.rateLimited } : {}),
+        ...(res.timedOut !== undefined ? { timedOut: res.timedOut } : {}),
       };
     }
     const scores = interpretDecisionRecallBatchResponse(res.payload, rows);

@@ -405,6 +405,11 @@ export class VisualizerDomainService implements IVisualizerDomain {
     }
 
     const revisionBefore = this.sourceRevision;
+    const originalOrderNo = new Map<string, number>();
+    for (const entry of existingEntries) {
+      originalOrderNo.set(entry.sheetKey, entry.sheet.orderNo);
+    }
+    const appliedKeys: string[] = [];
     let firstSheet: TableSheet | undefined;
     try {
       for (let i = 0; i < finalOrder.length; i += 1) {
@@ -417,6 +422,7 @@ export class VisualizerDomainService implements IVisualizerDomain {
         }
         if (needsUpdate) {
           await this.tableDomain.upsertSheet(key, sheet);
+          appliedKeys.push(key);
         }
       }
       const nextRevision = this.sourceRevision === revisionBefore
@@ -429,7 +435,21 @@ export class VisualizerDomainService implements IVisualizerDomain {
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.logger.warn('[VisualizerDomain] reorderSheets failed:', message);
+      this.logger.warn('[VisualizerDomain] reorderSheets failed; restoring original order:', message);
+      // Roll back orderNo for every sheet already written, best-effort.
+      for (let i = appliedKeys.length - 1; i >= 0; i -= 1) {
+        const key = appliedKeys[i]!;
+        const original = existingByKey.get(key);
+        const originalNo = originalOrderNo.get(key);
+        if (original && originalNo !== undefined) {
+          try {
+            original.orderNo = originalNo;
+            await this.tableDomain.upsertSheet(key, original);
+          } catch (rollbackErr) {
+            this.logger.warn(`[VisualizerDomain] reorderSheets rollback failed for ${key}:`, rollbackErr);
+          }
+        }
+      }
       return this.fail(message);
     }
   }

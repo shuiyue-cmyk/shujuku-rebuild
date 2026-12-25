@@ -20,14 +20,33 @@ import type {
   WorldbookReadConfig,
   WorldbookSyncResult,
 } from '../m4-contracts';
-import { AgentWorldbookEngine, type TemporaryGreenlightSnapshot } from './agent-skill-engine';
-import { stripIsolationPrefix } from './comment-meta';
+import type { ISqliteEngine } from '../../core/contracts';
+import type { NameMapper } from '../../core/template-vars';
+import {
+  AgentWorldbookEngine,
+  type SkillifyEntriesOptions,
+  type SkillifyEntriesResult,
+  type TemporaryGreenlightSnapshot,
+} from './agent-skill-engine';
+import { isOutlineTableEntry, isSummaryIndexEntry } from './comment-meta';
 import { WorldbookInjectionEngine } from './injection-engine';
 import { collectWorldbookEntries, resolveTargetWorldbooks } from './read-scope';
+import { FLIGHT_MODE_META_FIELD, normalizeFlightModeState } from '../table/flight-mode';
 
 export const AGENT_WORLDBOOK_CONTROL_SECTION_KEY = 'agentWorldbookControl';
 
 export type ExtendedAgentWorldbookControlMode = AgentWorldbookControlMode | 'passive';
+
+/** Minimal flight-mode read surface (e.g. TableDomainService) for auto-filtering worldbook export. */
+export interface WorldbookFlightModeProvider {
+  readonly getFlightModeState?: () => {
+    readonly enabled: boolean;
+    readonly hiddenRowIds: readonly string[];
+  };
+  readonly getHiddenChronicleRowIds?: () =>
+    | readonly string[]
+    | Promise<readonly string[]>;
+}
 
 export interface WorldbookDomainDeps {
   readonly host: IHostGateway;
@@ -35,6 +54,32 @@ export interface WorldbookDomainDeps {
   readonly aiGateway?: IAiGateway;
   readonly clock?: Clock;
   readonly logger?: Logger;
+  /** Optional flight-mode provider; when absent, chat-meta flight state is read directly. */
+  readonly flightModeProvider?: WorldbookFlightModeProvider;
+  readonly getFlightModeHiddenRowIds?: (
+    isolationKey?: string,
+  ) => readonly string[] | Promise<readonly string[]>;
+  /** Optional template-vars runtime forwarded to the Agent engine (P0-A9). */
+  readonly getTemplateCatalog?: () => import('../../core/table-model').TableCatalog | null | undefined;
+  readonly sqliteEngine?: ISqliteEngine;
+  readonly nameMapper?: NameMapper;
+  readonly rng?: () => number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function mergeTakeoverResults(
+  results: readonly AgentTakeoverResult[],
+): AgentTakeoverResult {
+  return {
+    ok: results.every(result => result.ok),
+    updated: results.reduce((sum, result) => sum + result.updated, 0),
+    skipped: results.reduce((sum, result) => sum + result.skipped, 0),
+    failed: results.reduce((sum, result) => sum + result.failed, 0),
+    errors: results.flatMap(result => [...result.errors]),
+  };
 }
 
 function readControlModeFromSettings(settings?: ISettingsDomain): ExtendedAgentWorldbookControlMode {
@@ -55,6 +100,10 @@ function readControlModeFromSettings(settings?: ISettingsDomain): ExtendedAgentW
 export class WorldbookDomainService implements IWorldbookDomain {
   private readonly host: IHostGateway;
   private readonly settings: ISettingsDomain | undefined;
+  private readonly flightModeProvider: WorldbookFlightModeProvider | undefined;
+  private readonly flightModeHiddenRowIdsProvider:
+    | ((isolationKey?: string) => readonly string[] | Promise<readonly string[]>)
+    | undefined;
   readonly injectionEngine: WorldbookInjectionEngine;
   readonly agentEngine: AgentWorldbookEngine;
   private controlMode: ExtendedAgentWorldbookControlMode;
@@ -63,6 +112,8 @@ export class WorldbookDomainService implements IWorldbookDomain {
   constructor(deps: WorldbookDomainDeps) {
     this.host = deps.host;
     this.settings = deps.settings;
+    this.flightModeProvider = deps.flightModeProvider;
+    this.flightModeHiddenRowIdsProvider = deps.getFlightModeHiddenRowIds;
     this.injectionEngine = new WorldbookInjectionEngine({
       host: deps.host,
       logger: deps.logger,
@@ -73,6 +124,10 @@ export class WorldbookDomainService implements IWorldbookDomain {
       aiGateway: deps.aiGateway,
       clock: deps.clock,
       logger: deps.logger,
+      getTemplateCatalog: deps.getTemplateCatalog,
+      sqliteEngine: deps.sqliteEngine,
+      nameMapper: deps.nameMapper,
+      rng: deps.rng,
     });
     this.controlMode = readControlModeFromSettings(deps.settings);
 
@@ -95,7 +150,10 @@ export class WorldbookDomainService implements IWorldbookDomain {
   }
 
   private readOutlineEntryEnabled(): boolean {
-    if (!this.settings) return true;
+    // Legacy default (`d681465c` defaultWorldbookConfig): outline entry
+    // disabled with 0-TK occupy mode on. An explicit boolean field wins;
+    // otherwise the zero-TK flag decides; otherwise disabled.
+    if (!this.settings) return false;
     const sections = this.settings.getActiveProfile().sections;
     const wbCfg = sections['worldbookConfig'];
     if (wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)) {
@@ -103,20 +161,47 @@ export class WorldbookDomainService implements IWorldbookDomain {
       if (typeof rec['outlineEntryEnabled'] === 'boolean') {
         return rec['outlineEntryEnabled'];
       }
-      if (rec['zeroTkOccupyMode'] === true) {
-        return false;
+      if (typeof rec['zeroTkOccupyMode'] === 'boolean') {
+        return !rec['zeroTkOccupyMode'];
       }
     }
     if (typeof sections['outlineEntryEnabled'] === 'boolean') {
       return sections['outlineEntryEnabled'];
     }
-    return true;
+    if (typeof sections['zeroTkOccupyMode'] === 'boolean') {
+      return !sections['zeroTkOccupyMode'];
+    }
+    return false;
+  }
+
+  /**
+   * Configured injection target from profile settings:
+   * `worldbookConfig.injectionTarget`, then legacy `targetBook`, then a
+   * top-level `injectionTarget` section, defaulting to `'character'`.
+   */
+  private readConfiguredInjectionTarget(): string {
+    if (!this.settings) return 'character';
+    const sections = this.settings.getActiveProfile().sections;
+    const wbCfg = sections['worldbookConfig'];
+    if (wbCfg && typeof wbCfg === 'object' && !Array.isArray(wbCfg)) {
+      const rec = wbCfg as Record<string, unknown>;
+      const injectionTarget = typeof rec['injectionTarget'] === 'string' ? rec['injectionTarget'].trim() : '';
+      if (injectionTarget) return injectionTarget;
+      const targetBook = typeof rec['targetBook'] === 'string' ? rec['targetBook'].trim() : '';
+      if (targetBook) return targetBook;
+    }
+    const topLevel = typeof sections['injectionTarget'] === 'string' ? sections['injectionTarget'].trim() : '';
+    return topLevel || 'character';
   }
 
   async resolveInjectionTarget(rawTarget?: string): Promise<string | null> {
     if (!this.host.isWorldbookAvailable()) return null;
 
-    const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+    // An omitted argument means "use the configured injectionTarget";
+    // an explicit argument (including `'character'`) always wins.
+    const target = rawTarget !== undefined
+      ? rawTarget.trim()
+      : this.readConfiguredInjectionTarget();
     let candidate: string | null = null;
 
     if (!target || target === 'character') {
@@ -135,6 +220,72 @@ export class WorldbookDomainService implements IWorldbookDomain {
     return resolved && resolved.trim() ? resolved.trim() : null;
   }
 
+  /**
+   * Current flight-mode hidden chronicle row ids for worldbook export.
+   * Prefers an injected provider; otherwise reads flight state from the
+   * chat-meta anchor (`udb_v3_meta.scopedConfigs[<iso>].flightModeByIsolationKey[<iso>]`,
+   * plus the legacy `scopedConfigs['']` nesting). Never reads the
+   * cross-chat profile mirror, so one chat's flight mode cannot hide
+   * rows in another chat.
+   */
+  async getFlightModeHiddenRowIds(isolationKey?: string): Promise<readonly string[]> {
+    try {
+      if (this.flightModeHiddenRowIdsProvider) {
+        return [...(await this.flightModeHiddenRowIdsProvider(isolationKey))];
+      }
+      if (this.flightModeProvider?.getHiddenChronicleRowIds) {
+        return [...(await this.flightModeProvider.getHiddenChronicleRowIds())];
+      }
+      if (this.flightModeProvider?.getFlightModeState) {
+        const state = this.flightModeProvider.getFlightModeState();
+        return state.enabled ? [...state.hiddenRowIds] : [];
+      }
+    } catch {
+      return [];
+    }
+
+    try {
+      const chat = this.host.getChat();
+      const anchor = chat.length > 0 ? (chat[0] as unknown as Record<string, unknown>) : null;
+      const meta = anchor && isPlainRecord(anchor['udb_v3_meta']) ? anchor['udb_v3_meta'] : null;
+      const scopedConfigs = meta && isPlainRecord(meta['scopedConfigs']) ? meta['scopedConfigs'] : null;
+      if (!scopedConfigs) return [];
+
+      const candidates: string[] = [];
+      const pushCandidate = (value: string | undefined): void => {
+        const trimmed = (value ?? '').trim();
+        if (!candidates.includes(trimmed)) candidates.push(trimmed);
+      };
+      pushCandidate(isolationKey);
+      pushCandidate(this.settings?.getActiveIsolationCode());
+      pushCandidate('');
+
+      const readState = (raw: unknown): readonly string[] => {
+        const state = normalizeFlightModeState(raw);
+        return state.enabled ? state.hiddenRowIds : [];
+      };
+      for (const code of candidates) {
+        const scoped = scopedConfigs[code];
+        if (isPlainRecord(scoped) && isPlainRecord(scoped[FLIGHT_MODE_META_FIELD])) {
+          const byIso = scoped[FLIGHT_MODE_META_FIELD];
+          if (Object.prototype.hasOwnProperty.call(byIso, code)) {
+            return readState(byIso[code]);
+          }
+        }
+        const legacyScoped = scopedConfigs[''];
+        if (isPlainRecord(legacyScoped) && isPlainRecord(legacyScoped[FLIGHT_MODE_META_FIELD])) {
+          const byIso = legacyScoped[FLIGHT_MODE_META_FIELD];
+          if (Object.prototype.hasOwnProperty.call(byIso, code)) {
+            return readState(byIso[code]);
+          }
+        }
+      }
+    } catch {
+      return [];
+    }
+    return [];
+  }
+
   async setOutlineEntryEnabled(enabled: boolean): Promise<boolean> {
     if (this.settings) {
       const iso = this.settings.getActiveIsolationCode();
@@ -147,6 +298,7 @@ export class WorldbookDomainService implements IWorldbookDomain {
             ? { ...(wbRaw as Record<string, unknown>) }
             : {};
         wbCfg['outlineEntryEnabled'] = Boolean(enabled);
+        wbCfg['zeroTkOccupyMode'] = !Boolean(enabled);
         profile.sections['worldbookConfig'] = wbCfg;
         profile.sections['outlineEntryEnabled'] = Boolean(enabled);
       });
@@ -156,21 +308,17 @@ export class WorldbookDomainService implements IWorldbookDomain {
     if (!targetBook) return true;
 
     const entries = await this.host.getWorldbookEntries(targetBook);
+    // Match under canonical/legacy isolation naming, and toggle the
+    // summary-index entry together with the outline (legacy 0-TK pair).
     const updates = entries
-      .filter(entry => {
-        const { baseComment } = stripIsolationPrefix(entry.comment);
-        return (
-          entry.comment === 'TavernDB-ACU-OutlineTable' ||
-          baseComment === 'TavernDB-ACU-OutlineTable'
-        );
-      })
+      .filter(entry => isOutlineTableEntry(entry) || isSummaryIndexEntry(entry))
       .map(entry => ({ ...entry, enabled: Boolean(enabled) }));
 
     if (updates.length === 0) return true;
     return this.host.setWorldbookEntries(targetBook, updates);
   }
 
-  syncCatalogToWorldbook(
+  async syncCatalogToWorldbook(
     catalog: TableCatalog,
     targetBook: string,
     options?: {
@@ -181,8 +329,16 @@ export class WorldbookDomainService implements IWorldbookDomain {
       includeCombinedReadableExport?: boolean;
     },
   ): Promise<WorldbookSyncResult> {
+    // Flight Mode hidden chronicle rows must never reach worldbook export,
+    // regardless of which caller drove the sync.
+    const autoHidden = await this.getFlightModeHiddenRowIds(options?.isolationKey);
+    const mergedHidden = Array.from(new Set([
+      ...(options?.hiddenChronicleRowIds ?? []),
+      ...autoHidden,
+    ]));
     return this.injectionEngine.syncCatalogToWorldbook(catalog, targetBook, {
       ...options,
+      ...(mergedHidden.length > 0 ? { hiddenChronicleRowIds: mergedHidden } : {}),
       outlineEntryEnabled:
         options?.outlineEntryEnabled !== undefined
           ? options.outlineEntryEnabled
@@ -264,15 +420,50 @@ export class WorldbookDomainService implements IWorldbookDomain {
 
     if (mode === 'agent' && options?.runTakeover !== false) {
       const books = await resolveActionBooks();
-      return this.agentEngine.takeoverWorldbooks(books);
+      // Scope/character switches: books that were taken over before (per the
+      // persisted snapshot) but are no longer in scope must be restored
+      // first, otherwise their entries stay disabled forever.
+      const snapshotBooks = this.agentEngine.getSnapshotBookNames();
+      const resolvedRequested = new Set<string>();
+      for (const bookName of books) {
+        const raw = await this.host.resolveRawWorldbookName(bookName);
+        resolvedRequested.add((raw ?? bookName).trim());
+      }
+      const staleBooks = snapshotBooks.filter(book => !resolvedRequested.has(book.trim()));
+      const results: AgentTakeoverResult[] = [];
+      if (staleBooks.length > 0) {
+        results.push(await this.agentEngine.restoreWorldbooks(staleBooks));
+      }
+      results.push(await this.agentEngine.takeoverWorldbooks(books));
+      return mergeTakeoverResults(results);
     }
 
     if (mode === 'disabled' && options?.restoreOnDisable !== false) {
       const books = await resolveActionBooks();
-      return this.agentEngine.restoreWorldbooks(books);
+      // Disabling restores across ALL previously taken-over books (the
+      // snapshot union), not just the current scope/binding.
+      const snapshotBooks = this.agentEngine.getSnapshotBookNames();
+      const union: string[] = [];
+      for (const bookName of [...books, ...snapshotBooks]) {
+        const trimmed = bookName.trim();
+        if (trimmed && !union.includes(trimmed)) union.push(trimmed);
+      }
+      return this.agentEngine.restoreWorldbooks(union);
     }
 
+    // `passive` (and explicit no-op flags) only persists the mode: it never
+    // coerces to `disabled` and never runs takeover/restore.
     return { ok: true, updated: 0, skipped: 0, failed: 0, errors: [] };
+  }
+
+  /** Book names with taken-over entries in the persisted snapshot. */
+  getSnapshotBookNames(): string[] {
+    return this.agentEngine.getSnapshotBookNames();
+  }
+
+  /** Crash/refresh recovery for temporary greenlights (call at startup/chat-open). */
+  recoverPendingGreenlights(): Promise<number> {
+    return this.agentEngine.recoverPendingGreenlights();
   }
 
   saveSkillMeta(bookName: string, uid: number | string, meta: AgentSkillMeta): Promise<boolean> {
@@ -291,8 +482,9 @@ export class WorldbookDomainService implements IWorldbookDomain {
     bookName: string,
     uids?: readonly (number | string)[],
     signal?: AbortSignal,
-  ): Promise<{ updated: number; failed: number; errors: readonly string[] }> {
-    return this.agentEngine.skillifyEntries(bookName, uids, signal);
+    options?: SkillifyEntriesOptions,
+  ): Promise<SkillifyEntriesResult> {
+    return this.agentEngine.skillifyEntries(bookName, uids, signal, options);
   }
 
   evaluateAgentDecision(request: AgentDecisionRequest): Promise<AgentDecisionResult> {

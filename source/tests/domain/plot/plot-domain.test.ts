@@ -366,7 +366,12 @@ describe('PlotDomainService', () => {
     expect(result.finalInjectionText).toContain(
       '<plot_progression>\n酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。\n</plot_progression>',
     );
-    expect(service.getLastPlotHistory()).toBe(result.finalInjectionText);
+    // `$6` history stores RAW task responses, never the final injected text.
+    expect(service.getLastPlotHistory()).toBe(
+      '【剧情任务：时间召回】\n<recall>now =\nAM0012 | 18m</recall>\n\n'
+      + '【剧情任务：剧情推进】\n<plot>酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。</plot>',
+    );
+    expect(service.getLastPlotHistory()).not.toBe(result.finalInjectionText);
   });
 
   it('deduplicates concurrent re-entry instead of aborting active run, and fails fast with failedStage/apiRetriesExhausted', async () => {
