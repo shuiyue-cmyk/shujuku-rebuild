@@ -512,6 +512,8 @@ async function createTestHarness(seedChat?: ChatMessageRecord[]): Promise<TestHa
     settings,
     worldbookDomain: worldbook,
     tableDomain: table,
+    host,
+    getChatId: () => host.getChatId(),
     epochGuard,
   });
   const tracer = createInMemoryTracer();
@@ -1167,15 +1169,16 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
     expect(await api.manualUpdate()).toBe(true);
     expect(runFillBatchSpy).toHaveBeenCalledTimes(2);
 
-    // Chat-scoped template preset writes to chat[0].udb_v3_meta instead of mutating global profile
+    // Chat-scoped template preset writes to sections.chatTemplateOverrides
+    // (the key TableDomain/UI actually read) instead of mutating global profile
     const globalBefore = services.settings.getActiveProfile().activeTemplatePresetName;
     await api.importTemplateFromData(createSampleCatalog(), { presetName: 'chat_tpl', scope: 'global' });
     const chatRes = (await api.switchTemplatePreset('chat_tpl', { scope: 'chat' })) as { success: boolean; scope: string };
     expect(chatRes.success).toBe(true);
     expect(chatRes.scope).toBe('chat');
     expect(services.settings.getActiveProfile().activeTemplatePresetName).toBe(globalBefore);
-    const meta = services.host.getChat()[0]?.['udb_v3_meta'] as { scopedConfigs?: Record<string, Record<string, unknown>> } | undefined;
-    expect(meta?.scopedConfigs?.[services.settings.getActiveIsolationCode()]?.['activeTemplatePresetName']).toBe('chat_tpl');
+    const overrides = services.settings.getActiveProfile().sections['chatTemplateOverrides'] as Record<string, unknown> | undefined;
+    expect(overrides?.['chat_parity_1']).toBe('chat_tpl');
 
     // reoptimizeMessage writes back selectedContent to chat[idx].mes and saves chat
     const saveSpy = vi.spyOn(services.host, 'saveChat');

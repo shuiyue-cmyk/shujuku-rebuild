@@ -3,18 +3,48 @@
  * table selection, deprecated/secured API preset stubs, Agent prompt templates
  * & context config, and template preset CRUD.
  *
- * Zero global mutable state, zero side-effect imports, zero legacy imports.
+ * Storage keys mirror the REAL runtime readers (Wave 2 domains + V2 UI):
+ * - Agent per-control config (context + prompt segments):
+ *   `sections.agentWorldbookControl` (fallback `plotSettings.agentWorldbookControl`),
+ *   read by `agent-skill-engine` / `usePlotWorldbookAgentControl`.
+ * - Agent global prompt-template defaults:
+ *   `sections.agentPromptTemplateDefaults`.
+ * - Manual table selection: `sections.manualUpdate`
+ *   (`selectedKeys` / `hasSelection`), read by `useManualUpdate` and
+ *   `triggerUpdate`. The legacy dead key `manualSelectedTables` is only a
+ *   read-compat fallback and is removed on write.
+ * - Chat-scoped template presets: `sections.chatTemplateOverrides[chatId]`,
+ *   applied through `TableDomain.applyTemplateCatalog`.
+ *
+ * Zero global mutable state (instance overlays only), zero legacy imports.
  * ES2020-compatible for both root `tsconfig.json` and `tsconfig.vnext.json`.
  */
 
-import { getSortedSheets } from '../../core/table-model';
+import { getSortedSheets, type TableCatalog } from '../../core/table-model';
+import { DEFAULT_TABLE_TEMPLATE_JSON } from '../../domain/settings/default-table-template';
 import { normalizeTemplatePreset, resolveActiveTemplateJson } from '../../domain/settings/template-preset-manager';
-import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
+import type { AiChatMessage } from '../../domain/contracts';
+import {
+  buildDefaultAgentDecisionPromptSegments,
+  buildDefaultAgentSkillifyPromptSegments,
+} from '../../domain/worldbook/agent-skill-engine';
 import type { PublicApiMethod, UdbAppServices, UiLauncherHooks } from '../contracts';
-import { deepClonePlainValue, isPlainRecord } from './helpers';
+import {
+  applyTemplateCatalogToTable,
+  createMinimalCatalogFromRaw,
+  deepClonePlainValue,
+  isPlainRecord,
+  logPublicApiError,
+  resolvePersistedManualSelection,
+  type ManualSelectionState,
+  type PublicApiSharedState,
+} from './helpers';
 
-const AGENT_PROMPT_CONFIG_SECTION = 'agentPromptConfig';
-const MANUAL_SELECTION_SECTION = 'manualSelectedTables';
+const AGENT_CONTROL_SECTION = 'agentWorldbookControl';
+const AGENT_TEMPLATE_DEFAULTS_SECTION = 'agentPromptTemplateDefaults';
+const MANUAL_UPDATE_SECTION = 'manualUpdate';
+const MANUAL_SELECTION_LEGACY_SECTION = 'manualSelectedTables';
+const CHAT_TEMPLATE_OVERRIDES_SECTION = 'chatTemplateOverrides';
 
 export interface AgentContextSettingsDto {
   readonly decisionRecentContextCharLimit: number;
@@ -47,9 +77,11 @@ export interface AgentPromptConfigDto extends AgentPromptTemplatesDto {
   readonly contextSettings: AgentContextSettingsDto;
 }
 
-interface StoredManualSelection {
-  readonly selectedTables: string[];
-  readonly hasManualSelection: boolean;
+interface ControlPatch {
+  readonly contextSettings?: AgentContextSettingsDto;
+  readonly contextSettingsConfigured?: boolean;
+  readonly agentDecisionPromptSegments?: AgentPromptSegmentDto[];
+  readonly agentSkillifyPromptSegments?: AgentPromptSegmentDto[];
 }
 
 function createDefaultAgentContextSettings(): AgentContextSettingsDto {
@@ -80,28 +112,20 @@ const AGENT_CONTEXT_MIN_LIMITS: Readonly<Record<keyof AgentContextSettingsDto, n
   greenlightMaxTkBudget: 0,
 };
 
+function toSegmentDtos(messages: readonly AiChatMessage[]): AgentPromptSegmentDto[] {
+  return messages.map(message => ({
+    role: message.role,
+    content: message.content,
+    deletable: false,
+  }));
+}
+
 function createDefaultDecisionSegments(): AgentPromptSegmentDto[] {
-  return [
-    {
-      role: 'system',
-      content: 'Select the minimal set of relevant worldbook skill entries for the current turn.',
-      deletable: false,
-      mainSlot: 'decision_system',
-      isMain: true,
-    },
-  ];
+  return toSegmentDtos(buildDefaultAgentDecisionPromptSegments());
 }
 
 function createDefaultSkillifySegments(): AgentPromptSegmentDto[] {
-  return [
-    {
-      role: 'system',
-      content: 'Summarize the worldbook entry into a concise skill name, summary, and trigger keywords.',
-      deletable: false,
-      mainSlot: 'skillify_system',
-      isMain: true,
-    },
-  ];
+  return toSegmentDtos(buildDefaultAgentSkillifyPromptSegments());
 }
 
 function normalizeContextSettings(raw: unknown): AgentContextSettingsDto {
@@ -164,109 +188,343 @@ function normalizePromptSegmentList(
   return normalized;
 }
 
+/**
+ * Resolves prompt segments along the same candidate chain the agent engine
+ * uses (`readControlConfig`): control-section canonical key, historic engine
+ * key, nested `promptTemplates`, global template defaults, then legacy
+ * `plotSettings.agentPromptTemplates`. First non-empty normalized list wins;
+ * otherwise the engine's built-in defaults are returned.
+ */
+function resolveSegmentList(
+  candidates: readonly unknown[],
+  fallback: readonly AgentPromptSegmentDto[],
+): AgentPromptSegmentDto[] {
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate)) continue;
+    const normalized = normalizePromptSegmentList(candidate, []);
+    const usable = normalized.filter(seg => seg.content.trim().length > 0 || seg.deletable === false);
+    if (usable.length > 0) return usable;
+  }
+  return fallback.map(seg => ({ ...seg }));
+}
+
 function cloneSegments(segments: readonly AgentPromptSegmentDto[]): AgentPromptSegmentDto[] {
   return segments.map(seg => ({ ...seg }));
 }
 
 function normalizeScope(scope: unknown): 'global' | 'chat' {
-  return String(scope ?? '').trim().toLowerCase() === 'chat' ? 'chat' : 'global';
+  const lowered = String(scope ?? '').trim().toLowerCase();
+  return lowered === 'chat' ? 'chat' : 'global';
+}
+
+function parseTemplateCatalogJson(jsonText: string): TableCatalog | null {
+  if (!jsonText || !jsonText.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(jsonText);
+    if (!isPlainRecord(parsed)) return null;
+    return createMinimalCatalogFromRaw(parsed);
+  } catch {
+    return null;
+  }
+}
+
+interface AutoFillPatch {
+  floorThreshold?: number;
+  updateFrequency?: number;
+  batchSize?: number;
+  tokenThreshold?: number;
+  minResponseLength?: number;
 }
 
 export function createSettingsPresetApi(
   services: UdbAppServices,
   getUiLauncher: () => UiLauncherHooks | undefined,
   triggerUpdate: () => Promise<boolean>,
+  sharedState?: PublicApiSharedState,
 ): Record<string, PublicApiMethod> {
-  // Instance-scoped overlays so sync setter -> immediate sync getter reflects writes cleanly
-  let pendingManualSelection: StoredManualSelection | null = null;
+  // Instance-scoped overlays so sync setter -> immediate sync getter reflects
+  // writes cleanly while the settings write queue flushes. On write failure
+  // the overlay is dropped (rollback to persisted value) and the error logged.
+  let pendingManualSelection: ManualSelectionState | null = null;
   let manualSelectionSeq = 0;
-  let pendingAgentConfig: AgentPromptConfigDto | null = null;
-  let agentConfigSeq = 0;
+  if (sharedState && !sharedState.manualSelection) {
+    sharedState.manualSelection = null;
+  }
+  let pendingGlobalTemplates: AgentPromptTemplatesDto | null = null;
+  let globalTemplatesSeq = 0;
+  let pendingAutoFill: AutoFillPatch | null = null;
+  let autoFillSeq = 0;
 
-  const readAgentPromptConfigFromSettings = (): AgentPromptConfigDto => {
-    if (pendingAgentConfig) {
+  const trackWrite = (
+    promise: Promise<boolean | { readonly ok: boolean; readonly error?: string }>,
+    method: string,
+    onDone: (ok: boolean) => void,
+  ): void => {
+    void promise
+      .then(res => {
+        const ok = typeof res === 'boolean' ? res : res.ok;
+        if (!ok) {
+          logPublicApiError(method, typeof res === 'boolean' ? 'settings write failed' : (res.error ?? 'settings write failed'));
+        }
+        onDone(ok);
+      })
+      .catch(error => {
+        logPublicApiError(method, error);
+        onDone(false);
+      });
+  };
+
+  const readAgentControlRaw = (): Record<string, unknown> => {
+    const sections = services.settings.getActiveProfile().sections;
+    const primary = sections[AGENT_CONTROL_SECTION];
+    if (isPlainRecord(primary)) return primary;
+    const plotSettings = sections['plotSettings'];
+    if (isPlainRecord(plotSettings) && isPlainRecord(plotSettings['agentWorldbookControl'])) {
+      return plotSettings['agentWorldbookControl'];
+    }
+    return {};
+  };
+
+  const readAgentGlobalDefaultsRaw = (): Record<string, unknown> => {
+    const raw = services.settings.getActiveProfile().sections[AGENT_TEMPLATE_DEFAULTS_SECTION];
+    return isPlainRecord(raw) ? raw : {};
+  };
+
+  const readResolvedAgentConfig = (): AgentPromptConfigDto => {
+    const control = readAgentControlRaw();
+    const persistedGlobalDefaults = readAgentGlobalDefaultsRaw();
+    const prompts = isPlainRecord(control['promptTemplates']) ? control['promptTemplates'] : {};
+    const plotSettingsRaw = services.settings.getActiveProfile().sections['plotSettings'];
+    const legacyTemplates = isPlainRecord(plotSettingsRaw) && isPlainRecord(plotSettingsRaw['agentPromptTemplates'])
+      ? plotSettingsRaw['agentPromptTemplates']
+      : {};
+
+    const globalDecision = pendingGlobalTemplates
+      ? pendingGlobalTemplates.agentDecisionPromptSegments
+      : persistedGlobalDefaults['agentDecisionPromptSegments'] ?? persistedGlobalDefaults['decision'];
+    const globalSkillify = pendingGlobalTemplates
+      ? pendingGlobalTemplates.agentSkillifyPromptSegments
+      : persistedGlobalDefaults['agentSkillifyPromptSegments'] ?? persistedGlobalDefaults['skillify'];
+
+    const persistedDecision = resolveSegmentList(
+      [
+        control['agentDecisionPromptSegments'],
+        control['decisionPromptSegments'],
+        prompts['decision'],
+        prompts['agentDecisionPromptSegments'],
+        globalDecision,
+        legacyTemplates['agentDecisionPromptSegments'],
+        legacyTemplates['decision'],
+      ],
+      createDefaultDecisionSegments(),
+    );
+    const persistedSkillify = resolveSegmentList(
+      [
+        control['agentSkillifyPromptSegments'],
+        control['skillifyPromptSegments'],
+        prompts['skillify'],
+        prompts['agentSkillifyPromptSegments'],
+        globalSkillify,
+        legacyTemplates['agentSkillifyPromptSegments'],
+        legacyTemplates['skillify'],
+      ],
+      createDefaultSkillifySegments(),
+    );
+
+    return {
+      contextSettings: normalizeContextSettings(control['contextSettings']),
+      agentDecisionPromptSegments: persistedDecision,
+      agentSkillifyPromptSegments: persistedSkillify,
+    };
+  };
+
+  const readGlobalPromptTemplates = (): AgentPromptTemplatesDto => {
+    if (pendingGlobalTemplates) {
       return {
-        contextSettings: { ...pendingAgentConfig.contextSettings },
-        agentDecisionPromptSegments: cloneSegments(pendingAgentConfig.agentDecisionPromptSegments),
-        agentSkillifyPromptSegments: cloneSegments(pendingAgentConfig.agentSkillifyPromptSegments),
+        agentDecisionPromptSegments: cloneSegments(pendingGlobalTemplates.agentDecisionPromptSegments),
+        agentSkillifyPromptSegments: cloneSegments(pendingGlobalTemplates.agentSkillifyPromptSegments),
       };
     }
-    const rawSection = services.settings.getActiveProfile().sections[AGENT_PROMPT_CONFIG_SECTION];
-    const section = isPlainRecord(rawSection) ? rawSection : {};
+    const globalDefaults = readAgentGlobalDefaultsRaw();
     return {
-      contextSettings: normalizeContextSettings(section['contextSettings']),
-      agentDecisionPromptSegments: normalizePromptSegmentList(
-        section['agentDecisionPromptSegments'],
+      agentDecisionPromptSegments: resolveSegmentList(
+        [globalDefaults['agentDecisionPromptSegments'], globalDefaults['decision']],
         createDefaultDecisionSegments(),
       ),
-      agentSkillifyPromptSegments: normalizePromptSegmentList(
-        section['agentSkillifyPromptSegments'],
+      agentSkillifyPromptSegments: resolveSegmentList(
+        [globalDefaults['agentSkillifyPromptSegments'], globalDefaults['skillify']],
         createDefaultSkillifySegments(),
       ),
     };
   };
 
-  const writeAgentPromptConfig = (next: AgentPromptConfigDto): void => {
-    const seq = ++agentConfigSeq;
+  const writeAgentControlPatch = async (patch: ControlPatch): Promise<boolean> => {
     const isolationCode = services.settings.getActiveIsolationCode();
-    pendingAgentConfig = next;
-    void services.settings
-      .withWrite(draft => {
+    try {
+      const res = await services.settings.withWrite(draft => {
         const profile = draft.profiles[isolationCode];
         if (!profile) return;
-        profile.sections[AGENT_PROMPT_CONFIG_SECTION] = deepClonePlainValue(next);
-      })
-      .finally(() => {
-        if (agentConfigSeq === seq) {
-          pendingAgentConfig = null;
+        const existing = profile.sections[AGENT_CONTROL_SECTION];
+        const base = isPlainRecord(existing) ? { ...existing } : {};
+        if (patch.contextSettings) {
+          base['contextSettings'] = deepClonePlainValue(patch.contextSettings);
         }
+        if (patch.contextSettingsConfigured !== undefined) {
+          base['contextSettingsConfigured'] = patch.contextSettingsConfigured;
+        }
+        if (patch.agentDecisionPromptSegments) {
+          base['agentDecisionPromptSegments'] = deepClonePlainValue(patch.agentDecisionPromptSegments);
+        }
+        if (patch.agentSkillifyPromptSegments) {
+          base['agentSkillifyPromptSegments'] = deepClonePlainValue(patch.agentSkillifyPromptSegments);
+        }
+        profile.sections[AGENT_CONTROL_SECTION] = base;
       });
+      if (!res.ok) {
+        logPublicApiError('writeAgentWorldbookControl', res.error ?? 'settings write failed');
+      }
+      return res.ok;
+    } catch (error) {
+      logPublicApiError('writeAgentWorldbookControl', error);
+      return false;
+    }
   };
 
-  const readManualSelection = (): StoredManualSelection => {
+  const writeGlobalPromptTemplates = async (templates: AgentPromptTemplatesDto): Promise<boolean> => {
+    const isolationCode = services.settings.getActiveIsolationCode();
+    try {
+      const res = await services.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const existing = profile.sections[AGENT_TEMPLATE_DEFAULTS_SECTION];
+        const base = isPlainRecord(existing) ? { ...existing } : {};
+        base['agentDecisionPromptSegments'] = deepClonePlainValue(templates.agentDecisionPromptSegments);
+        base['agentSkillifyPromptSegments'] = deepClonePlainValue(templates.agentSkillifyPromptSegments);
+        profile.sections[AGENT_TEMPLATE_DEFAULTS_SECTION] = base;
+      });
+      if (!res.ok) {
+        logPublicApiError('writeAgentPromptTemplateDefaults', res.error ?? 'settings write failed');
+      }
+      return res.ok;
+    } catch (error) {
+      logPublicApiError('writeAgentPromptTemplateDefaults', error);
+      return false;
+    }
+  };
+
+  const writeGlobalPromptTemplatesSync = (templates: AgentPromptTemplatesDto): void => {
+    const seq = ++globalTemplatesSeq;
+    pendingGlobalTemplates = templates;
+    trackWrite(writeGlobalPromptTemplates(templates), 'writeAgentPromptTemplateDefaults', () => {
+      if (globalTemplatesSeq === seq) {
+        pendingGlobalTemplates = null;
+      }
+    });
+  };
+
+  const readManualSelection = (): ManualSelectionState => {
+    if (sharedState?.manualSelection) {
+      return {
+        selectedTables: sharedState.manualSelection.selectedTables.slice(),
+        hasManualSelection: sharedState.manualSelection.hasManualSelection,
+      };
+    }
     if (pendingManualSelection) {
       return {
         selectedTables: pendingManualSelection.selectedTables.slice(),
         hasManualSelection: pendingManualSelection.hasManualSelection,
       };
     }
-    const rawSection = services.settings.getActiveProfile().sections[MANUAL_SELECTION_SECTION];
-    if (Array.isArray(rawSection)) {
-      return {
-        selectedTables: rawSection.filter((item): item is string => typeof item === 'string'),
-        hasManualSelection: rawSection.length > 0,
-      };
-    }
-    if (!isPlainRecord(rawSection)) {
-      return { selectedTables: [], hasManualSelection: false };
-    }
-    const selectedTables = Array.isArray(rawSection['selectedTables'])
-      ? rawSection['selectedTables'].filter((item): item is string => typeof item === 'string')
-      : [];
-    return {
-      selectedTables,
-      hasManualSelection: rawSection['hasManualSelection'] === true,
-    };
+    return resolvePersistedManualSelection(services);
   };
 
-  const writeManualSelection = (next: StoredManualSelection): void => {
+  const writeManualSelection = (next: ManualSelectionState): void => {
     const seq = ++manualSelectionSeq;
     const isolationCode = services.settings.getActiveIsolationCode();
     pendingManualSelection = next;
-    void services.settings
-      .withWrite(draft => {
-        const profile = draft.profiles[isolationCode];
-        if (!profile) return;
-        profile.sections[MANUAL_SELECTION_SECTION] = {
-          selectedTables: next.selectedTables.slice(),
-          hasManualSelection: next.hasManualSelection,
-        };
-      })
-      .finally(() => {
-        if (manualSelectionSeq === seq) {
-          pendingManualSelection = null;
+    if (sharedState) {
+      sharedState.manualSelection = next;
+    }
+    const clearPending = (): void => {
+      if (manualSelectionSeq !== seq) return;
+      pendingManualSelection = null;
+      if (sharedState && sharedState.manualSelection === next) {
+        sharedState.manualSelection = null;
+      }
+    };
+    trackWrite(
+      (async () => {
+        try {
+          return await services.settings.withWrite(draft => {
+            const profile = draft.profiles[isolationCode];
+            if (!profile) return;
+            const existing = profile.sections[MANUAL_UPDATE_SECTION];
+            const base = isPlainRecord(existing) ? { ...existing } : {};
+            base['selectedKeys'] = next.selectedTables.slice();
+            base['hasSelection'] = next.hasManualSelection;
+            profile.sections[MANUAL_UPDATE_SECTION] = base;
+            delete profile.sections[MANUAL_SELECTION_LEGACY_SECTION];
+          });
+        } catch (error) {
+          logPublicApiError('setManualSelectedTables', error);
+          return { ok: false, error: error instanceof Error ? error.message : String(error) };
         }
+      })(),
+      'setManualSelectedTables',
+      clearPending,
+    );
+  };
+
+  const computeTemplateBlockers = (
+    templateCatalog: TableCatalog,
+  ): string[] => {
+    const current = services.table.getCatalog();
+    if (!current) return [];
+    const blockers: string[] = [];
+    const templateSheets = getSortedSheets(templateCatalog);
+    const templateByKey = new Map<string, { name: string; headers: readonly unknown[] }>();
+    for (const entry of templateSheets) {
+      templateByKey.set(entry.sheetKey, {
+        name: entry.sheet.name,
+        headers: entry.sheet.content[0] ?? [],
       });
+    }
+    const claimedKeys = new Set<string>();
+    for (const { sheetKey, sheet } of getSortedSheets(current)) {
+      let matched: { sheetKey: string; name: string; headers: readonly unknown[] } | undefined;
+      const direct = templateByKey.get(sheetKey);
+      if (direct && !claimedKeys.has(sheetKey)) {
+        matched = { sheetKey, ...direct };
+      } else {
+        const byName = templateSheets.find(
+          entry => !claimedKeys.has(entry.sheetKey) && entry.sheet.name === sheet.name,
+        );
+        if (byName) {
+          matched = {
+            sheetKey: byName.sheetKey,
+            name: byName.sheet.name,
+            headers: byName.sheet.content[0] ?? [],
+          };
+        }
+      }
+      if (!matched) {
+        blockers.push(`删除表格：${sheet.name} (${sheetKey})`);
+        continue;
+      }
+      claimedKeys.add(matched.sheetKey);
+      const templateHeaderNames = new Set(
+        matched.headers.slice(1).map(header => (header === null || header === undefined ? '' : String(header))),
+      );
+      const currentHeaders = sheet.content[0] ?? [];
+      for (let i = 1; i < currentHeaders.length; i += 1) {
+        const header = currentHeaders[i];
+        const name = header === null || header === undefined ? '' : String(header);
+        if (name && !templateHeaderNames.has(name)) {
+          blockers.push(`删除列：${sheet.name}.${name}`);
+        }
+      }
+    }
+    return blockers;
   };
 
   const switchTemplatePresetImpl = async (
@@ -275,6 +533,7 @@ export function createSettingsPresetApi(
   ): Promise<Record<string, unknown>> => {
     const opts = isPlainRecord(options) ? options : {};
     const scope = normalizeScope(opts['scope']);
+    const destructiveChangeConfirmed = opts['destructiveChangeConfirmed'] === true;
     const name = typeof presetName === 'string' ? presetName.trim() : '';
     const displayName = name || '默认预设';
 
@@ -288,10 +547,29 @@ export function createSettingsPresetApi(
       };
     }
 
+    const templateJson = name
+      ? (snapshot.templatePresets[name]?.templateJson ?? '')
+      : DEFAULT_TABLE_TEMPLATE_JSON;
+    const templateCatalog = parseTemplateCatalogJson(templateJson);
+
+    if (templateCatalog && services.table.isSqlReadReady()) {
+      const blockers = computeTemplateBlockers(templateCatalog);
+      if (blockers.length > 0 && !destructiveChangeConfirmed) {
+        return {
+          success: false,
+          scope,
+          message: `模板变更会删除现有表或列：\n${blockers.join('\n')}`,
+          blockers,
+          destructiveChangeConfirmed: false,
+        };
+      }
+    }
+
     const isolationCode = services.settings.getActiveIsolationCode();
+    const chatId = services.host.getChatId()?.trim() ?? '';
     if (scope === 'chat') {
       const chat = services.host.getChat();
-      if (!Array.isArray(chat) || chat.length === 0) {
+      if (!Array.isArray(chat) || chat.length === 0 || !chatId) {
         return {
           success: false,
           scope,
@@ -299,51 +577,58 @@ export function createSettingsPresetApi(
           error: 'empty_chat',
         };
       }
-      const metaStore = new UdbChatMetaStore();
-      const existing = metaStore.getScopedConfig(chat, isolationCode) ?? {};
-      const preset = name ? snapshot.templatePresets[name] : undefined;
-      const updated = metaStore.setScopedConfig(chat, isolationCode, {
-        ...existing,
-        activeTemplatePresetName: name,
-        ...(preset ? { templateJson: preset.templateJson } : {}),
+      const writeResult = await services.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const current = profile.sections[CHAT_TEMPLATE_OVERRIDES_SECTION];
+        const map = isPlainRecord(current) ? { ...current } : {};
+        map[chatId] = name;
+        profile.sections[CHAT_TEMPLATE_OVERRIDES_SECTION] = map;
       });
-      if (!updated) {
+      if (!writeResult.ok) {
         return {
           success: false,
           scope,
-          message: `Failed to bind chat template preset: ${displayName}`,
-          error: 'write_failed',
+          message: writeResult.error ?? `Failed to bind chat template preset: ${displayName}`,
+          error: writeResult.error ?? 'write_failed',
         };
       }
-      await services.host.saveChat();
-      return {
-        success: true,
-        scope,
-        message: `当前聊天模板预设已切换：${displayName}`,
-        runtimeReady: services.table.isSqlReadReady(),
-      };
+    } else {
+      const writeResult = await services.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        profile.activeTemplatePresetName = name;
+      });
+      if (!writeResult.ok) {
+        return {
+          success: false,
+          scope,
+          message: writeResult.error ?? `Failed to switch template preset: ${displayName}`,
+          ...(writeResult.error ? { error: writeResult.error } : {}),
+        };
+      }
     }
 
-    const writeResult = await services.settings.withWrite(draft => {
-      const profile = draft.profiles[isolationCode];
-      if (!profile) return;
-      profile.activeTemplatePresetName = name;
-    });
-
-    if (!writeResult.ok) {
-      return {
-        success: false,
-        scope,
-        message: writeResult.error ?? `Failed to switch template preset: ${displayName}`,
-        ...(writeResult.error ? { error: writeResult.error } : {}),
-      };
+    let applied = false;
+    if (templateCatalog) {
+      applied = await applyTemplateCatalogToTable(services, templateCatalog, true);
+      if (!applied) {
+        logPublicApiError(
+          'switchTemplatePreset',
+          'Template preset saved but runtime application was unavailable.',
+        );
+      }
     }
 
     return {
       success: true,
       scope,
-      message: `全局模板预设已切换：${displayName}`,
+      message:
+        scope === 'chat'
+          ? `当前聊天模板预设已切换：${displayName}`
+          : `全局模板预设已切换：${displayName}`,
       runtimeReady: services.table.isSqlReadReady(),
+      ...(applied ? {} : { warning: '模板预设已保存，但运行时尚未应用（运行时未就绪）。' }),
     };
   };
 
@@ -355,7 +640,8 @@ export function createSettingsPresetApi(
       try {
         await launcher.openVisualizer();
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('openVisualizer', error);
         return false;
       }
     },
@@ -366,7 +652,8 @@ export function createSettingsPresetApi(
       try {
         await launcher.openSettings(typeof pageId === 'string' ? pageId : undefined);
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('openSettings', error);
         return false;
       }
     },
@@ -374,7 +661,8 @@ export function createSettingsPresetApi(
     async manualUpdate(): Promise<boolean> {
       try {
         return await triggerUpdate();
-      } catch {
+      } catch (error) {
+        logPublicApiError('manualUpdate', error);
         return false;
       }
     },
@@ -388,12 +676,13 @@ export function createSettingsPresetApi(
       tableFillMinResponseLength: number;
     } {
       const autoFill = services.settings.getActiveProfile().autoFill;
+      const pending = pendingAutoFill;
       return {
-        autoUpdateThreshold: autoFill.floorThreshold,
-        autoUpdateFrequency: autoFill.updateFrequency,
-        updateBatchSize: autoFill.batchSize,
-        autoUpdateTokenThreshold: autoFill.tokenThreshold,
-        tableFillMinResponseLength: autoFill.minResponseLength,
+        autoUpdateThreshold: pending?.floorThreshold ?? autoFill.floorThreshold,
+        autoUpdateFrequency: pending?.updateFrequency ?? autoFill.updateFrequency,
+        updateBatchSize: pending?.batchSize ?? autoFill.batchSize,
+        autoUpdateTokenThreshold: pending?.tokenThreshold ?? autoFill.tokenThreshold,
+        tableFillMinResponseLength: pending?.minResponseLength ?? autoFill.minResponseLength,
       };
     },
 
@@ -401,26 +690,55 @@ export function createSettingsPresetApi(
       if (!isPlainRecord(params)) return false;
       const isolationCode = services.settings.getActiveIsolationCode();
 
-      const hasThreshold = typeof params['autoUpdateThreshold'] === 'number' && Number.isFinite(params['autoUpdateThreshold']) && params['autoUpdateThreshold'] >= 0;
-      const hasFreq = typeof params['autoUpdateFrequency'] === 'number' && Number.isFinite(params['autoUpdateFrequency']) && params['autoUpdateFrequency'] >= 1;
-      const hasBatch = typeof params['updateBatchSize'] === 'number' && Number.isFinite(params['updateBatchSize']) && params['updateBatchSize'] >= 1;
-      const hasToken = typeof params['autoUpdateTokenThreshold'] === 'number' && Number.isFinite(params['autoUpdateTokenThreshold']) && params['autoUpdateTokenThreshold'] >= 0;
-      const hasMinLen = typeof params['tableFillMinResponseLength'] === 'number' && Number.isFinite(params['tableFillMinResponseLength']) && params['tableFillMinResponseLength'] >= 0;
+      const patch: AutoFillPatch = {};
+      if (typeof params['autoUpdateThreshold'] === 'number' && Number.isFinite(params['autoUpdateThreshold']) && params['autoUpdateThreshold'] >= 0) {
+        patch.floorThreshold = Math.floor(params['autoUpdateThreshold'] as number);
+      }
+      if (typeof params['autoUpdateFrequency'] === 'number' && Number.isFinite(params['autoUpdateFrequency']) && params['autoUpdateFrequency'] >= 1) {
+        patch.updateFrequency = Math.floor(params['autoUpdateFrequency'] as number);
+      }
+      if (typeof params['updateBatchSize'] === 'number' && Number.isFinite(params['updateBatchSize']) && params['updateBatchSize'] >= 1) {
+        patch.batchSize = Math.floor(params['updateBatchSize'] as number);
+      }
+      if (typeof params['autoUpdateTokenThreshold'] === 'number' && Number.isFinite(params['autoUpdateTokenThreshold']) && params['autoUpdateTokenThreshold'] >= 0) {
+        patch.tokenThreshold = Math.floor(params['autoUpdateTokenThreshold'] as number);
+      }
+      if (typeof params['tableFillMinResponseLength'] === 'number' && Number.isFinite(params['tableFillMinResponseLength']) && params['tableFillMinResponseLength'] >= 0) {
+        patch.minResponseLength = Math.floor(params['tableFillMinResponseLength'] as number);
+      }
+      if (Object.keys(patch).length === 0) return true;
 
-      void services.settings.withWrite(draft => {
-        const profile = draft.profiles[isolationCode];
-        if (!profile) return;
-        if (hasThreshold) profile.autoFill.floorThreshold = Math.floor(params['autoUpdateThreshold'] as number);
-        if (hasFreq) profile.autoFill.updateFrequency = Math.floor(params['autoUpdateFrequency'] as number);
-        if (hasBatch) profile.autoFill.batchSize = Math.floor(params['updateBatchSize'] as number);
-        if (hasToken) profile.autoFill.tokenThreshold = Math.floor(params['autoUpdateTokenThreshold'] as number);
-        if (hasMinLen) profile.autoFill.minResponseLength = Math.floor(params['tableFillMinResponseLength'] as number);
-      });
+      const seq = ++autoFillSeq;
+      pendingAutoFill = { ...(pendingAutoFill ?? {}), ...patch };
+      trackWrite(
+        (async () => {
+          try {
+            return await services.settings.withWrite(draft => {
+              const profile = draft.profiles[isolationCode];
+              if (!profile) return;
+              if (patch.floorThreshold !== undefined) profile.autoFill.floorThreshold = patch.floorThreshold;
+              if (patch.updateFrequency !== undefined) profile.autoFill.updateFrequency = patch.updateFrequency;
+              if (patch.batchSize !== undefined) profile.autoFill.batchSize = patch.batchSize;
+              if (patch.tokenThreshold !== undefined) profile.autoFill.tokenThreshold = patch.tokenThreshold;
+              if (patch.minResponseLength !== undefined) profile.autoFill.minResponseLength = patch.minResponseLength;
+            });
+          } catch (error) {
+            logPublicApiError('setUpdateConfigParams', error);
+            return { ok: false, error: error instanceof Error ? error.message : String(error) };
+          }
+        })(),
+        'setUpdateConfigParams',
+        () => {
+          if (autoFillSeq === seq) {
+            pendingAutoFill = null;
+          }
+        },
+      );
       return true;
     },
 
     // ── Manual Selected Tables ──────────────────────────────────────────────
-    getManualSelectedTables(): StoredManualSelection {
+    getManualSelectedTables(): ManualSelectionState {
       return readManualSelection();
     },
 
@@ -487,16 +805,15 @@ export function createSettingsPresetApi(
     },
 
     // ── Agent Prompt Config ─────────────────────────────────────────────────
+    // Per-control keys live in `sections.agentWorldbookControl` (the section
+    // the agent engine and the Agent UI actually read); global template
+    // defaults live in `sections.agentPromptTemplateDefaults`.
     async getAgentPromptConfig(): Promise<AgentPromptConfigDto> {
-      return readAgentPromptConfigFromSettings();
+      return readResolvedAgentConfig();
     },
 
     getAgentPromptTemplates(): AgentPromptTemplatesDto {
-      const cfg = readAgentPromptConfigFromSettings();
-      return {
-        agentDecisionPromptSegments: cfg.agentDecisionPromptSegments,
-        agentSkillifyPromptSegments: cfg.agentSkillifyPromptSegments,
-      };
+      return readGlobalPromptTemplates();
     },
 
     setAgentPromptTemplates(templates: unknown): boolean {
@@ -507,9 +824,7 @@ export function createSettingsPresetApi(
       ) {
         return false;
       }
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        contextSettings: current.contextSettings,
+      writeGlobalPromptTemplatesSync({
         agentDecisionPromptSegments: normalizePromptSegmentList(
           templates['agentDecisionPromptSegments'],
           createDefaultDecisionSegments(),
@@ -523,9 +838,7 @@ export function createSettingsPresetApi(
     },
 
     resetAgentPromptTemplates(): boolean {
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        contextSettings: current.contextSettings,
+      writeGlobalPromptTemplatesSync({
         agentDecisionPromptSegments: createDefaultDecisionSegments(),
         agentSkillifyPromptSegments: createDefaultSkillifySegments(),
       });
@@ -533,12 +846,12 @@ export function createSettingsPresetApi(
     },
 
     async getAgentContextSettings(): Promise<AgentContextSettingsDto> {
-      return readAgentPromptConfigFromSettings().contextSettings;
+      return readResolvedAgentConfig().contextSettings;
     },
 
     async setAgentContextSettings(patch: unknown): Promise<boolean> {
       if (!isPlainRecord(patch)) return false;
-      const current = readAgentPromptConfigFromSettings();
+      const current = readResolvedAgentConfig();
       const nextBase: Record<keyof AgentContextSettingsDto, number> = {
         ...current.contextSettings,
       };
@@ -548,66 +861,51 @@ export function createSettingsPresetApi(
         if (!Number.isFinite(num) || num < AGENT_CONTEXT_MIN_LIMITS[key]) return false;
         nextBase[key] = Math.trunc(num);
       }
-      writeAgentPromptConfig({
-        ...current,
+      return writeAgentControlPatch({
         contextSettings: normalizeContextSettings(nextBase),
+        contextSettingsConfigured: true,
       });
-      return true;
     },
 
     async resetAgentContextSettings(): Promise<boolean> {
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        ...current,
+      return writeAgentControlPatch({
         contextSettings: createDefaultAgentContextSettings(),
+        contextSettingsConfigured: true,
       });
-      return true;
     },
 
     async getAgentDecisionPromptSegments(): Promise<AgentPromptSegmentDto[]> {
-      return readAgentPromptConfigFromSettings().agentDecisionPromptSegments;
+      return readResolvedAgentConfig().agentDecisionPromptSegments;
     },
 
     async setAgentDecisionPromptSegments(segments: unknown): Promise<boolean> {
       if (!Array.isArray(segments)) return false;
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        ...current,
+      return writeAgentControlPatch({
         agentDecisionPromptSegments: normalizePromptSegmentList(segments, createDefaultDecisionSegments()),
       });
-      return true;
     },
 
     async resetAgentDecisionPromptSegments(): Promise<boolean> {
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        ...current,
+      return writeAgentControlPatch({
         agentDecisionPromptSegments: createDefaultDecisionSegments(),
       });
-      return true;
     },
 
     async getAgentSkillifyPromptSegments(): Promise<AgentPromptSegmentDto[]> {
-      return readAgentPromptConfigFromSettings().agentSkillifyPromptSegments;
+      return readResolvedAgentConfig().agentSkillifyPromptSegments;
     },
 
     async setAgentSkillifyPromptSegments(segments: unknown): Promise<boolean> {
       if (!Array.isArray(segments)) return false;
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        ...current,
+      return writeAgentControlPatch({
         agentSkillifyPromptSegments: normalizePromptSegmentList(segments, createDefaultSkillifySegments()),
       });
-      return true;
     },
 
     async resetAgentSkillifyPromptSegments(): Promise<boolean> {
-      const current = readAgentPromptConfigFromSettings();
-      writeAgentPromptConfig({
-        ...current,
+      return writeAgentControlPatch({
         agentSkillifyPromptSegments: createDefaultSkillifySegments(),
       });
-      return true;
     },
 
     // ── Template Preset Group ───────────────────────────────────────────────
@@ -655,6 +953,58 @@ export function createSettingsPresetApi(
         return { success: false, scope, message: 'Unable to normalize template preset.', error: 'invalid_template' };
       }
 
+      if (scope === 'chat') {
+        const chat = services.host.getChat();
+        const chatId = services.host.getChatId()?.trim() ?? '';
+        if (!Array.isArray(chat) || chat.length === 0 || !chatId) {
+          return {
+            success: false,
+            scope,
+            message: 'No active chat message to attach chat-scoped template preset.',
+            error: 'empty_chat',
+          };
+        }
+        const presetWrite = await services.settings.upsertTemplatePreset(normalized);
+        if (!presetWrite.ok) {
+          return {
+            success: false,
+            scope,
+            message: presetWrite.error ?? 'Failed to save template preset.',
+            error: presetWrite.error ?? 'save_failed',
+          };
+        }
+        const isolationCode = services.settings.getActiveIsolationCode();
+        const overrideWrite = await services.settings.withWrite(draft => {
+          const profile = draft.profiles[isolationCode];
+          if (!profile) return;
+          const current = profile.sections[CHAT_TEMPLATE_OVERRIDES_SECTION];
+          const map = isPlainRecord(current) ? { ...current } : {};
+          map[chatId] = normalized.name;
+          profile.sections[CHAT_TEMPLATE_OVERRIDES_SECTION] = map;
+        });
+        if (!overrideWrite.ok) {
+          return {
+            success: false,
+            scope,
+            message: overrideWrite.error ?? 'Failed to bind chat template preset.',
+            error: overrideWrite.error ?? 'write_failed',
+          };
+        }
+        const catalog = parseTemplateCatalogJson(normalized.templateJson);
+        const applied = catalog
+          ? await applyTemplateCatalogToTable(services, catalog, true)
+          : false;
+        return {
+          success: true,
+          scope,
+          presetName: normalized.name,
+          message: `模板已成功导入到当前聊天（预设名：${normalized.name}）`,
+          runtimeReady: services.table.isSqlReadReady(),
+          ...(applied ? {} : { warning: '模板已保存到当前聊天，但运行时尚未应用（运行时未就绪）。' }),
+          deduplication: [],
+        };
+      }
+
       const writeRes = await services.settings.upsertTemplatePreset(normalized);
       if (!writeRes.ok) {
         return {
@@ -665,37 +1015,41 @@ export function createSettingsPresetApi(
         };
       }
 
-      if (scope === 'chat') {
-        const isolationCode = services.settings.getActiveIsolationCode();
-        await services.settings.withWrite(draft => {
-          draft.customTemplates[isolationCode] = normalized.templateJson;
-          const profile = draft.profiles[isolationCode];
-          if (profile) {
-            profile.activeTemplatePresetName = normalized.name;
-          }
-        });
-      }
-
       return {
         success: true,
         scope,
         presetName: normalized.name,
-        message:
-          scope === 'global'
-            ? `模板已保存为全局预设：${normalized.name}`
-            : `模板已成功导入到当前聊天（预设名：${normalized.name}）`,
+        message: `模板已保存为全局预设：${normalized.name}`,
         deduplication: [],
       };
     },
 
     getTableTemplate(options?: unknown): Record<string, unknown> | null {
       const opts = isPlainRecord(options) ? options : {};
+      const scope: 'global' | 'chat' =
+        typeof opts['scope'] === 'string' && opts['scope'].trim().toLowerCase() === 'global'
+          ? 'global'
+          : 'chat';
       const presetName = typeof opts['presetName'] === 'string' ? opts['presetName'].trim() : '';
       const snapshot = services.settings.getSnapshot();
 
       let jsonText = '';
       if (presetName && Object.prototype.hasOwnProperty.call(snapshot.templatePresets, presetName)) {
         jsonText = snapshot.templatePresets[presetName]?.templateJson ?? '';
+      }
+      if (!jsonText && scope === 'chat') {
+        const chatId = services.host.getChatId()?.trim() ?? '';
+        const overrides = services.settings.getActiveProfile().sections[CHAT_TEMPLATE_OVERRIDES_SECTION];
+        if (chatId && isPlainRecord(overrides)) {
+          const overrideName = overrides[chatId];
+          if (
+            typeof overrideName === 'string'
+            && overrideName.trim()
+            && Object.prototype.hasOwnProperty.call(snapshot.templatePresets, overrideName)
+          ) {
+            jsonText = snapshot.templatePresets[overrideName]?.templateJson ?? '';
+          }
+        }
       }
       if (!jsonText) {
         jsonText = resolveActiveTemplateJson(snapshot);

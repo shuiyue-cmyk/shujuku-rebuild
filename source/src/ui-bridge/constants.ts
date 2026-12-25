@@ -25,6 +25,11 @@ const VALID_TT_MOBILE_SURFACES: ReadonlySet<string> = new Set<string>(
   Object.values(TT_MOBILE_SURFACE),
 );
 
+/** Current (v3) checkpoint file format written by the checkpoint facades. */
+export const TABLE_CHECKPOINT_FORMAT = 'udb_v3_checkpoint';
+/** Legacy (pre-rewrite) checkpoint format still accepted on restore. */
+export const LEGACY_TABLE_CHECKPOINT_FORMAT = 'acu-table-checkpoint';
+
 export const DEFAULT_AUTO_UPDATE_FREQUENCY = 1;
 export const DEFAULT_AUTO_UPDATE_THRESHOLD = 3;
 export const DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD = 500;

@@ -28,6 +28,7 @@ export type MvuGateReason =
   | 'analysis_ended'
   | 'poll_fallback'
   | 'timeout'
+  | 'invalidated'
   | 'gate_error';
 
 export interface MvuGateResult {
@@ -142,7 +143,8 @@ export class MvuAnalysisGate implements Disposable {
 
   attach(): () => void {
     this.detach();
-    if (this.disposed) return () => undefined;
+    // Revive after a previous dispose() so a router stop/start cycle can re-attach cleanly.
+    this.disposed = false;
     try {
       const unsubStarted = this.host.onHostEvent(MVU_ANALYSIS_STARTED_EVENT, () => {
         this.notifyStarted();
@@ -221,6 +223,18 @@ export class MvuAnalysisGate implements Disposable {
       this.rerunTimer = null;
     }
     this.rerunFloorKey = null;
+    this.depth = 0;
+    // A chat switch invalidates any in-flight settle wait: settle its promise
+    // immediately so awaiters re-check their captured epoch and drop the old chat.
+    this.cancelPendingWait('invalidated');
+  }
+
+  /** Settles (and clears timers for) any in-flight wait without disposing the gate. */
+  cancelPendingWait(reason: MvuGateReason = 'invalidated'): void {
+    const wait = this.pendingWait;
+    if (wait && !wait.settled) {
+      this.releaseWait(wait, reason);
+    }
   }
 
   notifyStarted(): void {

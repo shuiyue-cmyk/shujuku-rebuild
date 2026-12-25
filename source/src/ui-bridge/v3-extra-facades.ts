@@ -8,20 +8,56 @@
  */
 
 import { mapWithBoundedConcurrency } from '../core/concurrency';
-import type { WorldbookEntryRecord } from '../core/contracts';
-import { isSheetKey, type TableCellValue, type TableSheet } from '../core/table-model';
-import { estimateTextTokens } from '../domain/ai/token-trimmer';
-import type { ApiPresetConfig, FeaturePresetRole } from '../domain/contracts';
-import type { TokenSavingsSettings } from '../domain/m5-contracts';
+import type { ChatMessageRecord, WorldbookEntryRecord } from '../core/contracts';
 import {
-  DEFAULT_AUDIT_SYSTEM_PROMPT,
-  DEFAULT_COMPRESSION_SYSTEM_PROMPT,
+  getSortedSheets,
+  isSheetKey,
+  type TableCatalog,
+  type TableCellValue,
+  type TableSheet,
+} from '../core/table-model';
+import { estimateTextTokens } from '../domain/ai/token-trimmer';
+import {
+  mapSupportOfflineError,
+  resolveSupportApiTarget,
+  type SupportConnectionTestResult,
+  type SupportOfflineErrorItem,
+} from '../domain/assistants/support-assistant';
+import type { ContinuationMaterialSnapshot } from '../domain/continuation/material-store';
+import type { ApiPresetConfig, FeaturePresetRole } from '../domain/contracts';
+import type {
+  ContinuationMaterial,
+  ContinuationSessionState,
+  SupportAssistantSettings,
+  TokenSavingsSettings,
+} from '../domain/m5-contracts';
+import {
+  findChronicleCompressionColumnIndex,
+  getWorldbookCompressionBlock as getWorldbookCompressionBlockFromDomain,
+  isChronicleCompressionSheet,
   normalizeTokenSavingsSettings,
-  parseAuditVerdict,
+  previewTokenSavingsItem as previewTokenSavingsItemFromDomain,
 } from '../domain/optimization/token-savings';
+import {
+  recallCharacterKeyCandidates,
+  DEFAULT_DECISION_RECALL_DIRECTIVE as DOMAIN_DEFAULT_DECISION_RECALL_DIRECTIVE,
+} from '../domain/recall/recall-settings';
 import { isDatabaseGeneratedEntry } from '../domain/worldbook/comment-meta';
-import type { DecisionRecallProvider } from './constants';
-import { getUiBridge, getUiLogger, readSectionFromSettings, writeSectionToSettings } from './runtime-context';
+import { UdbChatMetaStore } from '../infra/persistence/chat-meta-store';
+import type { UdbV3ChatSheetGuide } from '../infra/persistence/types';
+import {
+  LEGACY_TABLE_CHECKPOINT_FORMAT,
+  TABLE_CHECKPOINT_FORMAT,
+  type DecisionRecallProvider,
+} from './constants';
+import {
+  getUiBridge,
+  getUiLogBuffer,
+  getUiLogger,
+  notifyContinuationSessionChanged,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from './runtime-context';
 import { readTokenSavingsSettings } from './v3-facades';
 
 // ─── Logging Facades ────────────────────────────────────────────────────────
@@ -99,6 +135,9 @@ export interface SettingsWriteSyncResult {
 // Runtime-scoped pending token-savings overlay so synchronous callers see their
 // just-written patch immediately while `ISettingsDomain.withWrite` persists async.
 const pendingTokenSavingsByRuntime = new WeakMap<object, TokenSavingsSettings>();
+// Last persistence failure per runtime, surfaced via
+// `getTokenSavingsSettingsWriteError` so a failed write is never silent.
+const tokenSavingsWriteErrorByRuntime = new WeakMap<object, string>();
 
 /**
  * Reads the effective token-savings settings, including any in-flight write
@@ -116,8 +155,63 @@ export function readTokenSavingsSettingsLive(): TokenSavingsSettings {
 }
 
 /**
+ * Returns the message of the most recent failed token-savings settings write
+ * on the bound runtime, or `null` when the last write succeeded / none ran.
+ * The synchronous `writeTokenSavingsSettingsSection` cannot report async
+ * failure through its return value, so callers that need honesty should use
+ * `writeTokenSavingsSettingsSectionAsync` (which returns the real outcome)
+ * or poll this accessor after a write.
+ */
+export function getTokenSavingsSettingsWriteError(): string | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  return tokenSavingsWriteErrorByRuntime.get(bridge.runtime) ?? null;
+}
+
+/**
+ * Persists `tokenSavings` and resolves with the REAL persistence outcome:
+ * the optimistic overlay is kept only while the write is in flight, cleared
+ * on success, and rolled back (with the failure recorded + logged) on
+ * failure. Prefer this over the synchronous variant wherever the caller can
+ * await — it is the only way to know the write actually landed.
+ */
+export async function writeTokenSavingsSettingsSectionAsync(
+  next: TokenSavingsSettings,
+): Promise<SettingsWriteSyncResult> {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { ok: false, message: '运行时未初始化，设置未保存。' };
+  }
+  const normalized = normalizeTokenSavingsSettings(next);
+  const runtimeKey = bridge.runtime;
+  pendingTokenSavingsByRuntime.set(runtimeKey, normalized);
+  const ok = await writeSectionToSettings<TokenSavingsSettings>(
+    'tokenSavings',
+    () => normalized,
+    normalized,
+  );
+  if (pendingTokenSavingsByRuntime.get(runtimeKey) === normalized) {
+    pendingTokenSavingsByRuntime.delete(runtimeKey);
+  }
+  if (!ok) {
+    const message = 'Token 节省设置保存失败，已恢复为上次保存的值。';
+    tokenSavingsWriteErrorByRuntime.set(runtimeKey, message);
+    getUiLogger().warn('[ui-bridge] 保存 tokenSavings 设置失败（已回滚乐观值）。');
+    return { ok: false, message };
+  }
+  tokenSavingsWriteErrorByRuntime.delete(runtimeKey);
+  return { ok: true };
+}
+
+/**
  * Updates `tokenSavings` on the active profile settings via `ISettingsDomain.withWrite`.
  * Returns synchronously with `{ ok, message }` for UI toggle handlers.
+ *
+ * NOTE: `ok: true` here only means "queued" — persistence is asynchronous.
+ * A later failure rolls the overlay back, is logged, and is retrievable via
+ * `getTokenSavingsSettingsWriteError()`. Callers must not treat the sync
+ * result as proof of persistence (e.g. do not stop background compression
+ * solely on it); use `writeTokenSavingsSettingsSectionAsync` for that.
  */
 export function writeTokenSavingsSettingsSection(
   next: TokenSavingsSettings,
@@ -126,22 +220,9 @@ export function writeTokenSavingsSettingsSection(
   if (!bridge) {
     return { ok: false, message: '运行时未初始化，设置未保存。' };
   }
-  const normalized = normalizeTokenSavingsSettings(next);
-  const runtimeKey = bridge.runtime;
-  pendingTokenSavingsByRuntime.set(runtimeKey, normalized);
-  void writeSectionToSettings<TokenSavingsSettings>(
-    'tokenSavings',
-    () => normalized,
-    normalized,
-  )
-    .catch((error: unknown) => {
-      getUiLogger().warn('[ui-bridge] 保存 tokenSavings 设置失败:', error);
-    })
-    .finally(() => {
-      if (pendingTokenSavingsByRuntime.get(runtimeKey) === normalized) {
-        pendingTokenSavingsByRuntime.delete(runtimeKey);
-      }
-    });
+  void writeTokenSavingsSettingsSectionAsync(next).catch((error: unknown) => {
+    getUiLogger().warn('[ui-bridge] 保存 tokenSavings 设置异常:', error);
+  });
   return { ok: true };
 }
 
@@ -171,15 +252,12 @@ export const DEFAULT_AIHUBMIX_DECISION_MODEL = 'jev-latest';
 export const DECISION_RECALL_INPUT_PLACEHOLDER = '$8';
 export const DECISION_RECALL_CODES_PLACEHOLDER = '{{recall}}';
 
-export const DEFAULT_DECISION_RECALL_DIRECTIVE = [
-  '以下是用户的本轮输入：',
-  '<本轮用户输入>',
-  DECISION_RECALL_INPUT_PLACEHOLDER,
-  '</本轮用户输入>',
-  '',
-  '以下编码是与本轮剧情相关的既定事实记忆的索引编码，按时间先后排列。请参考这些过去的记忆保持剧情连续性，不要在正文里直接引用编码：',
-  DECISION_RECALL_CODES_PLACEHOLDER,
-].join('\n');
+/**
+ * Default standalone-recall directive. Single source of truth lives in the
+ * recall domain (`DEFAULT_RECALL_DIRECTIVE`); this alias guarantees the
+ * "restore default" UI text can never drift from the engine default again.
+ */
+export const DEFAULT_DECISION_RECALL_DIRECTIVE = DOMAIN_DEFAULT_DECISION_RECALL_DIRECTIVE;
 
 export type { DecisionRecallProvider };
 
@@ -232,20 +310,76 @@ function normalizeRecallWorldbookConfig(raw: unknown): DecisionRecallWorldbookCo
   return { source, manualSelection, enabledEntries };
 }
 
-function resolveRecallCharacterKey(host: {
-  getCharacterAvatar?: () => string | null;
-  getCharacterId: () => string | null;
-}): string {
-  const avatar = typeof host.getCharacterAvatar === 'function' ? host.getCharacterAvatar() : null;
-  const charId = host.getCharacterId();
-  return String(avatar || charId || '').trim() || '__default__';
+interface RecallCharacterIdentity {
+  /** Canonical write key (bare avatar when available, matching current UI). */
+  readonly canonicalKey: string;
+  /** Every key under which this character's config may have been stored. */
+  readonly candidateKeys: readonly string[];
 }
 
 /**
- * Returns the active character's decision-recall worldbook selection config,
- * persisted under `sections.characterSettings[charKey].decisionRecallWorldbookConfig`
- * (kept strictly separate from form-fill's `worldbookConfig`), with read-only
- * fallback to legacy `chatId` keys.
+ * Resolves the current character's recall-config identity. Write key stays
+ * the bare avatar (current UI convention); reads additionally honour the
+ * legacy baseline formats `char:<avatar>`, `charname:<name>`, and
+ * `group:<id>` (see `d681465c` host-state-gateway) via the recall domain's
+ * candidate bridging, so pre-rewrite per-character configs are not orphaned.
+ */
+function resolveRecallCharacterIdentity(host: {
+  getCharacterAvatar?: () => string | null;
+  getCharacterId: () => string | null;
+  getCurrentCharacter?: () => { readonly name?: string } | null;
+}): RecallCharacterIdentity {
+  const avatar = typeof host.getCharacterAvatar === 'function'
+    ? String(host.getCharacterAvatar() ?? '').trim()
+    : '';
+  const charId = String(host.getCharacterId() ?? '').trim();
+  const characterName = typeof host.getCurrentCharacter === 'function'
+    ? String(host.getCurrentCharacter()?.name ?? '').trim()
+    : '';
+  const bases: string[] = [];
+  if (avatar) bases.push(avatar);
+  if (characterName) bases.push(`charname:${characterName}`);
+  if (charId) bases.push(charId);
+  const candidates: string[] = [];
+  for (const base of bases) {
+    for (const candidate of recallCharacterKeyCandidates(base)) {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+  }
+  if (!candidates.includes('__default__')) candidates.push('__default__');
+  return {
+    canonicalKey: avatar || charId || '__default__',
+    candidateKeys: candidates,
+  };
+}
+
+function readRecordField(record: Record<string, unknown>, key: string): Record<string, unknown> | null {
+  const value = record[key];
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Cache key includes the isolation code: the same character under two
+ * isolation profiles must never share a cached recall worldbook config.
+ */
+function recallWorldbookCacheKey(isolationCode: string, canonicalKey: string): string {
+  return `${isolationCode}::${canonicalKey}`;
+}
+
+/**
+ * Returns the active character's decision-recall worldbook selection config.
+ *
+ * Read order (persisted storage always wins over the in-memory cache, which
+ * exists only as a write-through memo):
+ * 1. `sections.characterSettings[key].decisionRecallWorldbookConfig` for any
+ *    candidate key of the current character (bare avatar, legacy `char:` /
+ *    `charname:` / `group:` formats, then `__default__`);
+ * 2. legacy per-chat entry under `characterSettings[chatId]`;
+ * 3. top-level `sections.decisionRecallWorldbookConfig` (oldest fallback).
+ * The engine-global `decisionRecallSettings` section is intentionally not
+ * surfaced here (see `saveDecisionRecallWorldbookConfig`).
  */
 export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbookConfig {
   const bridge = getUiBridge();
@@ -253,71 +387,151 @@ export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbo
     const saved = readSectionFromSettings<unknown>('decisionRecallWorldbookConfig', undefined);
     return normalizeRecallWorldbookConfig(saved);
   }
-  const runtimeMap = getRecallWorldbookConfigMap(bridge.runtime);
   const host = bridge.runtime.services.host;
-  const charKey = resolveRecallCharacterKey(host);
-  const legacyChatKey = String(host.getChatId() ?? '').trim();
-  const existing = runtimeMap.get(charKey);
+  const identity = resolveRecallCharacterIdentity(host);
+  const isolationCode = bridge.runtime.services.settings.getActiveIsolationCode();
+  const cacheKey = recallWorldbookCacheKey(isolationCode, identity.canonicalKey);
+  const runtimeMap = getRecallWorldbookConfigMap(bridge.runtime);
+
   const rawCharSettings = readSectionFromSettings<unknown>('characterSettings', undefined);
   const charSettings = rawCharSettings && typeof rawCharSettings === 'object' && !Array.isArray(rawCharSettings)
     ? (rawCharSettings as Record<string, unknown>)
     : {};
-  const existingCharEntry = charSettings[charKey] && typeof charSettings[charKey] === 'object' && !Array.isArray(charSettings[charKey])
-    ? (charSettings[charKey] as Record<string, unknown>)
-    : null;
 
-  if (existing && existingCharEntry && existingCharEntry['decisionRecallWorldbookConfig'] !== undefined) {
-    return existing;
+  let persisted: DecisionRecallWorldbookConfig | null = null;
+  for (const candidate of identity.candidateKeys) {
+    const entry = readRecordField(charSettings, candidate);
+    if (entry && entry['decisionRecallWorldbookConfig'] !== undefined) {
+      persisted = normalizeRecallWorldbookConfig(entry['decisionRecallWorldbookConfig']);
+      break;
+    }
   }
 
-  if (existingCharEntry && existingCharEntry['decisionRecallWorldbookConfig'] !== undefined) {
-    const normalized = normalizeRecallWorldbookConfig(existingCharEntry['decisionRecallWorldbookConfig']);
-    runtimeMap.set(charKey, normalized);
-    return normalized;
+  if (!persisted) {
+    const legacyChatKey = String(host.getChatId() ?? '').trim();
+    const legacyEntry = legacyChatKey ? readRecordField(charSettings, legacyChatKey) : null;
+    if (legacyEntry && legacyEntry['decisionRecallWorldbookConfig'] !== undefined) {
+      persisted = normalizeRecallWorldbookConfig(legacyEntry['decisionRecallWorldbookConfig']);
+    }
   }
 
-  const legacyChatEntry =
-    legacyChatKey
-    && legacyChatKey !== charKey
-    && charSettings[legacyChatKey]
-    && typeof charSettings[legacyChatKey] === 'object'
-    && !Array.isArray(charSettings[legacyChatKey])
-      ? (charSettings[legacyChatKey] as Record<string, unknown>)
-      : null;
+  // NOTE: `sections.decisionRecallSettings.decisionRecallWorldbookConfig` is
+  // deliberately NOT a UI read fallback — it is engine-global storage, and
+  // surfacing it here would leak one character's saved selection into every
+  // other character's page. The recall domain merges the per-character
+  // config from `characterSettings` (see `getSettings` +
+  // `extractCharacterRecallWorldbookConfig`) and only then falls back to
+  // that global section.
+  if (!persisted) {
+    const fallbackSaved = readSectionFromSettings<unknown>('decisionRecallWorldbookConfig', undefined);
+    if (fallbackSaved !== undefined) {
+      persisted = normalizeRecallWorldbookConfig(fallbackSaved);
+    }
+  }
 
-  const fallbackSaved =
-    legacyChatEntry?.['decisionRecallWorldbookConfig']
-    ?? readSectionFromSettings<unknown>('decisionRecallWorldbookConfig', undefined);
-  return normalizeRecallWorldbookConfig(fallbackSaved);
+  if (persisted) {
+    // Refresh the memo from persisted truth (never serve a stale cached
+    // value when storage was changed by import/another entry point).
+    runtimeMap.set(cacheKey, persisted);
+    return persisted;
+  }
+
+  // Nothing persisted yet: a same-session save may exist only in the memo
+  // if its persistence is still in flight (pending overlay normally covers
+  // this; the memo is the last resort for the synchronous read path).
+  const cached = runtimeMap.get(cacheKey);
+  if (cached) return cached;
+  return normalizeRecallWorldbookConfig(undefined);
 }
 
 /**
- * Persists the current decision-recall worldbook config back into
+ * Persists the current decision-recall worldbook config under
  * `sections.characterSettings[charKey].decisionRecallWorldbookConfig`.
+ * This is the storage the Wave-2 recall domain reads back: its
+ * `getSettings()` merges the current character's config (via
+ * `extractCharacterRecallWorldbookConfig`, honouring the same candidate
+ * keys) over the global `decisionRecallSettings` fallback, and
+ * `resolveEffectiveWorldbookConfig` prefers it during scoring. Writing the
+ * per-character selection into the global section instead would leak it to
+ * every other character — deliberately NOT done here.
+ *
+ * Returns the real persistence outcome; on failure the in-memory cache
+ * entry is dropped so a later read cannot resurrect an unsaved value.
  */
 export async function saveDecisionRecallWorldbookConfig(
   cfg: DecisionRecallWorldbookConfig,
 ): Promise<boolean> {
   const bridge = getUiBridge();
   if (!bridge) return false;
-  const charKey = resolveRecallCharacterKey(bridge.runtime.services.host);
+  const identity = resolveRecallCharacterIdentity(bridge.runtime.services.host);
+  const isolationCode = bridge.runtime.services.settings.getActiveIsolationCode();
+  const cacheKey = recallWorldbookCacheKey(isolationCode, identity.canonicalKey);
   const normalized = normalizeRecallWorldbookConfig(cfg);
-  getRecallWorldbookConfigMap(bridge.runtime).set(charKey, normalized);
-  return writeSectionToSettings<Record<string, unknown>>(
+  const runtimeMap = getRecallWorldbookConfigMap(bridge.runtime);
+  runtimeMap.set(cacheKey, normalized);
+
+  const ok = await writeSectionToSettings<Record<string, unknown>>(
     'characterSettings',
     current => {
       const base = current && typeof current === 'object' && !Array.isArray(current)
         ? { ...current }
         : {};
-      const entry = base[charKey] && typeof base[charKey] === 'object' && !Array.isArray(base[charKey])
-        ? { ...(base[charKey] as Record<string, unknown>) }
+      const entry = base[identity.canonicalKey] && typeof base[identity.canonicalKey] === 'object' && !Array.isArray(base[identity.canonicalKey])
+        ? { ...(base[identity.canonicalKey] as Record<string, unknown>) }
         : {};
       entry['decisionRecallWorldbookConfig'] = normalized;
-      base[charKey] = entry;
+      base[identity.canonicalKey] = entry;
       return base;
     },
     {},
   );
+  if (!ok) {
+    runtimeMap.delete(cacheKey);
+    getUiLogger().warn('[ui-bridge] 保存决策召回世界书配置失败（characterSettings）。');
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Canonical character key for the CURRENT host character, for the app
+ * bootstrap to pass as the recall domain's `resolveCharacterKey` dependency:
+ * `new RecallDomainService({ ..., resolveCharacterKey: resolveCurrentRecallCharacterKey })`.
+ * With this wired, the domain's profile-section merge reads exactly the
+ * config `saveDecisionRecallWorldbookConfig` wrote.
+ */
+export function resolveCurrentRecallCharacterKey(): string {
+  const bridge = getUiBridge();
+  if (!bridge) return '__default__';
+  return resolveRecallCharacterIdentity(bridge.runtime.services.host).canonicalKey;
+}
+
+/**
+ * Engine-facing provider for the recall domain's
+ * `characterWorldbookConfigProvider`: returns the current character's
+ * persisted config in domain shape, or `undefined` when none was saved
+ * (so the domain falls back to the global recall-settings section).
+ * Bootstrap wiring:
+ * `characterWorldbookConfigProvider: getDecisionRecallWorldbookConfigForEngine`.
+ */
+export function getDecisionRecallWorldbookConfigForEngine():
+  | { readonly source: DecisionRecallWorldbookSource; readonly manualSelection: readonly string[]; readonly enabledEntries: Readonly<Record<string, readonly number[]>> }
+  | undefined {
+  const bridge = getUiBridge();
+  if (!bridge) return undefined;
+  const host = bridge.runtime.services.host;
+  const identity = resolveRecallCharacterIdentity(host);
+  const rawCharSettings = readSectionFromSettings<unknown>('characterSettings', undefined);
+  const charSettings = rawCharSettings && typeof rawCharSettings === 'object' && !Array.isArray(rawCharSettings)
+    ? (rawCharSettings as Record<string, unknown>)
+    : {};
+  for (const candidate of identity.candidateKeys) {
+    const entry = readRecordField(charSettings, candidate);
+    if (entry && entry['decisionRecallWorldbookConfig'] !== undefined) {
+      return normalizeRecallWorldbookConfig(entry['decisionRecallWorldbookConfig']);
+    }
+  }
+  return undefined;
 }
 
 // ─── API Preset Validation & Extra Prompt Keys ──────────────────────────────
@@ -1066,33 +1280,18 @@ export interface ChronicleCompressionScope {
   column: string;
 }
 
-function isStructuredJsonText(content: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(content);
-    return parsed !== null && typeof parsed === 'object';
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Returns a protection reason string when a worldbook entry contains scripts,
  * template variables, fenced code, or structured JSON and must not be compressed.
+ * Delegates to the domain implementation so manual and automatic compression
+ * share exactly one protection rule set.
  */
 export function getWorldbookCompressionBlock(
   label: string,
   content: string,
   automationId?: unknown,
 ): string | undefined {
-  if (
-    automationId
-    || /^\s*(?:\[(?:initvar|mvu_update)\]|EJS预处理)/i.test(label)
-    || /<%|{{|\$\{|(?:^|\n)[^\S\r\n]*(?:`{3,}|~{3,}|@@)|<script\b|<(?:JSONPatch|UpdateVariable|StatusPlaceHolderImpl)\b/i.test(content)
-    || (/^\s*[[{]/.test(content) && isStructuredJsonText(content))
-  ) {
-    return '含脚本、变量或固定输出格式，已保护';
-  }
-  return undefined;
+  return getWorldbookCompressionBlockFromDomain(label, content, automationId);
 }
 
 function resolveTokenSavingsPresetBinding(
@@ -1207,18 +1406,11 @@ export async function replaceWorldbookContentsIfUnchanged(
   }
 }
 
-const CHRONICLE_COLUMN_ALIASES = [
-  '纪要',
-  'chronicle_entry',
-  '纪要正文',
-  '纪要内容',
-  '事件纪要',
-  '详细纪要',
-  '正文',
-] as const;
-
 /**
  * Lists compressible chronicle rows from the active chat's table catalog.
+ * Sheet/column selection delegates to the domain helpers so the manual
+ * listing and automatic compression agree exactly: the `总体大纲` sheet is
+ * always excluded and only a unique strict-alias chronicle column matches.
  */
 export function listChronicleCompressionItems(): {
   scope: ChronicleCompressionScope;
@@ -1237,21 +1429,18 @@ export function listChronicleCompressionItems(): {
   for (const [key, entry] of Object.entries(catalog)) {
     if (!isSheetKey(key)) continue;
     const sheet = entry as TableSheet;
-    const name = sheet.name.trim();
-    if (name === '纪要表' || name === '总结表' || key.includes('summary') || key.includes('chronicle')) {
+    if (isChronicleCompressionSheet(sheet.name, key)) {
       summaryKey = key;
       summarySheet = sheet;
       break;
     }
   }
-  if (!summarySheet || summarySheet.name.trim() === '总体大纲') return null;
+  if (!summarySheet) return null;
 
   const headers = Array.isArray(summarySheet.content[0]) ? summarySheet.content[0] : [];
   const normalized = headers.map((header: TableCellValue) => String(header ?? '').replace(/\s+/g, ''));
-  const columnIndex = CHRONICLE_COLUMN_ALIASES
-    .map(alias => normalized.indexOf(alias))
-    .find(index => index > 0);
-  if (columnIndex === undefined || normalized.lastIndexOf(normalized[columnIndex] ?? '') !== columnIndex) {
+  const columnIndex = findChronicleCompressionColumnIndex(headers, summarySheet.name);
+  if (columnIndex <= 0) {
     return null;
   }
 
@@ -1417,77 +1606,64 @@ async function previewSingleTokenSavingsItem(
   if (!bridge) {
     return { item, skipped: '运行时未初始化' };
   }
-  const ai = bridge.runtime.services.ai;
-  const beforeRes = await resolveTokenCount(item.original);
-  const before = beforeRes.count;
+  if (signal.aborted) {
+    return { item, skipped: '已停止压缩' };
+  }
 
-  let compressionText = '';
+  // Delegate to the domain pipeline — the exact same guarded path as
+  // automatic compression: JSON `{original}` input with `expectJson`,
+  // strict `{text}` unwrapping (a raw `{"text":…}` shell or plain-text reply
+  // is a FAILURE, never a candidate), non-empty/shorter/anchor-preservation
+  // and worldbook-block guards, strict single-key `{equivalent:true}` audit,
+  // and the 2-round conservative retry. This facade only adds display token
+  // counting on top of the already-verified candidate text.
+  let domainResult: Awaited<ReturnType<typeof previewTokenSavingsItemFromDomain>>;
   try {
-    const compressionRes = await ai.complete({
-      presetOverride: presets.compression.preset ?? undefined,
-      role: 'optimization',
-      namespace: `token-savings:${source}:compress`,
-      messages: [
-        { role: 'system', content: DEFAULT_COMPRESSION_SYSTEM_PROMPT },
-        { role: 'user', content: item.original },
-      ],
+    domainResult = await previewTokenSavingsItemFromDomain({
+      item: { id: item.id, label: item.label, original: item.original, blocked: item.blocked },
+      source,
+      aiGateway: bridge.runtime.services.ai,
+      logger: getUiLogger(),
       signal,
+      ...(presets.compression.preset ? { compressionPresetOverride: presets.compression.preset } : {}),
+      ...(presets.audit.preset ? { auditPresetOverride: presets.audit.preset } : {}),
     });
-    compressionText = compressionRes.content.trim();
   } catch (error) {
     if (signal.aborted) return { item, skipped: '已停止压缩' };
     return { item, skipped: error instanceof Error ? error.message : '压缩请求失败' };
   }
-  if (signal.aborted) return { item, skipped: '已停止压缩' };
-  if (!compressionText) {
-    return { item, skipped: '压缩结果为空' };
+  if (signal.aborted) {
+    return { item, skipped: '已停止压缩' };
+  }
+  if (!domainResult.candidate) {
+    return { item, skipped: domainResult.skipped ?? '没有通过复核的压缩结果' };
   }
 
-  const candidateText = compressionText;
-  const afterRes = await resolveTokenCount(candidateText);
-  const after = afterRes.count;
-  if (after >= before) {
+  const candidateText = domainResult.candidate.text;
+  const [beforeRes, afterRes] = await Promise.all([
+    resolveTokenCount(item.original),
+    resolveTokenCount(candidateText),
+  ]);
+  if (afterRes.count >= beforeRes.count && candidateText.length >= item.original.length) {
     return { item, skipped: '未节省 Token' };
   }
-
-  let auditText = '';
-  try {
-    const auditRes = await ai.complete({
-      presetOverride: presets.audit.preset ?? undefined,
-      role: 'optimization',
-      namespace: `token-savings:${source}:audit`,
-      messages: [
-        { role: 'system', content: DEFAULT_AUDIT_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: `<原文>\n${item.original}\n</原文>\n\n<压缩版>\n${candidateText}\n</压缩版>`,
-        },
-      ],
-      signal,
-    });
-    auditText = auditRes.content;
-  } catch (error) {
-    if (signal.aborted) return { item, skipped: '已停止压缩' };
-    return { item, skipped: error instanceof Error ? error.message : '核验请求失败' };
-  }
-  if (signal.aborted) return { item, skipped: '已停止压缩' };
-  if (!parseAuditVerdict(auditText)) {
-    return { item, skipped: '核验未通过' };
-  }
-
   return {
     item,
     candidate: {
       text: candidateText,
-      before,
-      after,
+      before: beforeRes.count,
+      after: afterRes.count,
       estimated: beforeRes.estimated || afterRes.estimated,
     },
   };
 }
 
 /**
- * Generates compression + audit previews for a batch of items with bounded concurrency.
+ * Generates compression + audit previews for a batch of items with bounded
+ * concurrency. Every item goes through the domain's guarded pipeline (see
+ * `previewSingleTokenSavingsItem`): raw JSON shells are never returned as
+ * candidates, so applying a preview can never write `{"text":…}` back into
+ * a chronicle cell or worldbook entry.
  */
 export function previewTokenSavingsBatch(
   items: readonly TokenSavingsItem[],
@@ -1501,6 +1677,8 @@ export function previewTokenSavingsBatch(
   onProgress?.(completed, items.length);
   return mapWithBoundedConcurrency(items, Math.max(1, Math.floor(concurrency) || 1), async item => {
     if (signal.aborted) {
+      completed += 1;
+      onProgress?.(completed, items.length);
       return { item, skipped: '已停止压缩' };
     }
     try {
@@ -1513,4 +1691,703 @@ export function previewTokenSavingsBatch(
       return { item, skipped: '已停止压缩' };
     }
   });
+}
+
+// ─── Continuation Runtime / Materials / Session Facades ─────────────────────
+
+/**
+ * The concrete continuation domain exposes richer live-state APIs than the
+ * minimal `IContinuationDomain` contract (state subscriptions, material
+ * snapshots, host persistence). Narrow structurally — never via `any` — so
+ * facades degrade honestly when an older domain build lacks a capability.
+ */
+interface ContinuationDomainConcreteExtras {
+  readonly subscribeStateChanges?: (
+    listener: (state: ContinuationSessionState) => void,
+  ) => () => void;
+  readonly subscribeMaterialChanges?: (listener: (chatId: string | null) => void) => () => void;
+  readonly getMaterialSnapshot?: (
+    requiredModules?: readonly string[],
+    chatId?: string | null,
+  ) => ContinuationMaterialSnapshot;
+  readonly loadFromHost?: (
+    chatId?: string | null,
+  ) => { readonly sessionsLoaded: number; readonly materialsLoaded: number };
+  readonly persistToHost?: (chatId?: string | null) => Promise<boolean>;
+  readonly flushPersist?: () => Promise<boolean>;
+  readonly clearAll?: (chatId?: string | null) => void;
+  readonly listSessions?: (chatId?: string | null) => readonly ContinuationSessionState[];
+  readonly listMaterials?: (
+    moduleKey?: string,
+    chatId?: string | null,
+  ) => readonly ContinuationMaterial[];
+}
+
+function getContinuationConcrete(): ContinuationDomainConcreteExtras | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  return bridge.runtime.services.continuation as unknown as ContinuationDomainConcreteExtras;
+}
+
+function notifyContinuationChanged(): void {
+  notifyContinuationSessionChanged();
+}
+
+/** Returns one continuation session by id from the bound runtime, or `null`. */
+export function getContinuationSessionLive(sessionId: string): ContinuationSessionState | null {
+  const bridge = getUiBridge();
+  return bridge?.runtime.services.continuation.getSession(sessionId) ?? null;
+}
+
+/** Lists continuation sessions (optionally scoped to one chat) from the bound runtime. */
+export function listContinuationSessionsLive(
+  chatId?: string | null,
+): readonly ContinuationSessionState[] {
+  const concrete = getContinuationConcrete();
+  if (concrete?.listSessions) {
+    return concrete.listSessions(chatId);
+  }
+  const bridge = getUiBridge();
+  if (!bridge) return [];
+  const sessions = bridge.runtime.services.continuation.listSessions();
+  if (chatId === undefined) return sessions;
+  const filterChat = chatId?.trim() || null;
+  return sessions.filter(session => session.chatId === filterChat);
+}
+
+/** True when the session exists and may be resumed by the runner. */
+export function canResumeContinuationLive(sessionId: string): boolean {
+  const bridge = getUiBridge();
+  return bridge?.runtime.services.continuation.canResume(sessionId) ?? false;
+}
+
+/** Pauses a running continuation session live; notifies session listeners. */
+export function pauseContinuationLive(sessionId: string): ContinuationSessionState | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  const updated = bridge.runtime.services.continuation.pause(sessionId);
+  if (updated) notifyContinuationChanged();
+  return updated;
+}
+
+/** Stops a continuation session after its in-flight turn; notifies listeners. */
+export function stopContinuationAfterInflightLive(
+  sessionId: string,
+): ContinuationSessionState | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  const updated = bridge.runtime.services.continuation.stopAfterInflight(sessionId);
+  if (updated) notifyContinuationChanged();
+  return updated;
+}
+
+/** Lists continuation materials live (optionally one module / one chat scope). */
+export function listContinuationMaterialsLive(
+  moduleKey?: string,
+  chatId?: string | null,
+): readonly ContinuationMaterial[] {
+  const concrete = getContinuationConcrete();
+  if (concrete?.listMaterials) {
+    return concrete.listMaterials(moduleKey, chatId);
+  }
+  const bridge = getUiBridge();
+  if (!bridge) return [];
+  const materials = bridge.runtime.services.continuation.listMaterials();
+  return moduleKey ? materials.filter(material => material.moduleKey === moduleKey) : materials;
+}
+
+/**
+ * Returns the always-populated continuation materials snapshot (including
+ * `materialCompletion` and `pendingFixes`, possibly empty) for UI tabs.
+ * Returns `null` when the bound domain build lacks snapshot support.
+ */
+export function getContinuationMaterialSnapshotLive(
+  requiredModules?: readonly string[],
+  chatId?: string | null,
+): ContinuationMaterialSnapshot | null {
+  const concrete = getContinuationConcrete();
+  if (!concrete?.getMaterialSnapshot) return null;
+  return concrete.getMaterialSnapshot(requiredModules, chatId);
+}
+
+/**
+ * Subscribes to live continuation session/material changes. Domain state
+ * changes are also re-broadcast through the bridge's
+ * `onContinuationSessionChanged` channel so existing UI listeners refresh.
+ * Returns an unsubscribe function covering both subscriptions.
+ */
+export function subscribeContinuationChangesLive(
+  listener: (state: ContinuationSessionState) => void,
+): () => void {
+  const concrete = getContinuationConcrete();
+  const offDomain = concrete?.subscribeStateChanges?.(state => {
+    try {
+      listener(state);
+    } catch (error) {
+      getUiLogger().warn('[ui-bridge] continuation state listener failed:', error);
+    }
+    notifyContinuationChanged();
+  });
+  const offMaterials = concrete?.subscribeMaterialChanges?.(() => {
+    notifyContinuationChanged();
+  });
+  return () => {
+    offDomain?.();
+    offMaterials?.();
+  };
+}
+
+/**
+ * Reloads persisted continuation sessions/materials from the host chat
+ * anchor (`chat[0].extra.udb_v3_continuation`) for the given chat scope.
+ * Returns zero counts when unsupported or nothing was persisted.
+ */
+export function loadContinuationFromHostLive(
+  chatId?: string | null,
+): { readonly sessionsLoaded: number; readonly materialsLoaded: number } {
+  const concrete = getContinuationConcrete();
+  const result = concrete?.loadFromHost?.(chatId) ?? { sessionsLoaded: 0, materialsLoaded: 0 };
+  if (result.sessionsLoaded > 0 || result.materialsLoaded > 0) {
+    notifyContinuationChanged();
+  }
+  return result;
+}
+
+/** Persists continuation state to the host chat anchor; `false` when unsupported/failed. */
+export async function persistContinuationToHostLive(chatId?: string | null): Promise<boolean> {
+  const concrete = getContinuationConcrete();
+  if (!concrete?.persistToHost) return false;
+  return concrete.persistToHost(chatId);
+}
+
+/** Awaits the continuation domain's queued host-persistence flush. */
+export async function flushContinuationPersistLive(): Promise<boolean> {
+  const concrete = getContinuationConcrete();
+  if (!concrete?.flushPersist) return false;
+  return concrete.flushPersist();
+}
+
+/**
+ * Clears continuation sessions/materials for ONE chat scope only (never all
+ * chats). Without a chatId the bound host's current chat is used; domains
+ * without scoped clearing refuse (`false`) instead of wiping everything.
+ */
+export function clearContinuationDataLive(chatId?: string | null): boolean {
+  const concrete = getContinuationConcrete();
+  if (!concrete?.clearAll) {
+    getUiLogger().warn('[ui-bridge] continuation domain 没有按聊天清除能力，已拒绝全局清空。');
+    return false;
+  }
+  const bridge = getUiBridge();
+  const scope = chatId !== undefined
+    ? chatId
+    : (bridge?.runtime.services.host.getChatId() ?? null);
+  concrete.clearAll(scope);
+  notifyContinuationChanged();
+  return true;
+}
+
+// ─── Support Assistant Facades ──────────────────────────────────────────────
+
+export type { SupportConnectionTestResult, SupportOfflineErrorItem };
+
+/**
+ * Resolves whether the support-assistant API target is actually usable.
+ * A preset name that no longer resolves is reported NOT ready (never a
+ * green "ready" badge on a dead preset), matching the domain resolver.
+ */
+export function resolveSupportApiTargetLive(
+  settingsOverride?: SupportAssistantSettings,
+): ReturnType<typeof resolveSupportApiTarget> {
+  const bridge = getUiBridge();
+  const settings = settingsOverride
+    ?? bridge?.runtime.services.supportAssistant.getSettings()
+    ?? null;
+  if (!settings) {
+    return { ok: false, error: '运行时未初始化，无法解析 AI 客服接口配置。', label: '未配置 API' };
+  }
+  return resolveSupportApiTarget(settings, name => {
+    if (!bridge) return null;
+    const preset = bridge.runtime.services.settings.resolveApiPreset('supportAssistant', name);
+    return preset ? { name: preset.name, model: preset.model, endpoint: preset.endpoint } : null;
+  });
+}
+
+/**
+ * Collects the most recent error-level UI log entries in the offline-error
+ * shape the support UI renders — always including a non-empty `tag`.
+ */
+export function collectRecentSupportOfflineErrors(limit = 5): SupportOfflineErrorItem[] {
+  const max = Math.max(1, Math.floor(limit) || 1);
+  const entries = getUiLogBuffer().getEntries();
+  return entries
+    .filter(entry => entry.level === 'error')
+    .slice(-max)
+    .reverse()
+    .map(entry => mapSupportOfflineError({
+      id: entry.id,
+      timestamp: entry.timestamp,
+      message: entry.message,
+      detail: entry.detail,
+    }));
+}
+
+/**
+ * Builds the canonical support connection-test result shape (`ok`,
+ * `elapsedMs`/`latencyMs`, `model`, `reply`, `note`) from a raw probe
+ * outcome, so the test UI always has the model's actual reply available
+ * and never renders a duplicated latency note.
+ */
+export function buildSupportConnectionTestResult(input: {
+  readonly ok: boolean;
+  readonly elapsedMs: number;
+  readonly model: string;
+  readonly reply?: string;
+  readonly error?: string;
+}): SupportConnectionTestResult {
+  const elapsedMs = Math.max(0, Math.floor(Number(input.elapsedMs) || 0));
+  const reply = input.reply ?? '';
+  if (input.ok) {
+    return {
+      ok: true,
+      elapsedMs,
+      latencyMs: elapsedMs,
+      model: input.model,
+      reply,
+      note: `连接正常（${elapsedMs}ms）`,
+    };
+  }
+  const error = input.error?.trim() || '连接测试失败。';
+  return {
+    ok: false,
+    elapsedMs,
+    latencyMs: elapsedMs,
+    model: input.model,
+    reply,
+    note: error,
+    error,
+  };
+}
+
+// ─── Vector Index Facades (temp cache vs. destructive delete) ───────────────
+
+/**
+ * Clears ONLY the in-memory vector temp cache for a scope. Persisted index
+ * files are untouched and reload on next hydration — this is the safe
+ * "clear temporary cache" action, never a data deletion.
+ */
+export function clearVectorTempCacheLive(chatId?: string, isolationKey?: string): boolean {
+  const bridge = getUiBridge();
+  if (!bridge) return false;
+  const resolvedChatId = chatId ?? bridge.runtime.services.host.getChatId() ?? '';
+  const resolvedIsolation = isolationKey ?? bridge.runtime.services.settings.getActiveIsolationCode();
+  if (!resolvedChatId) return false;
+  bridge.runtime.services.vector.clearScopeCache(resolvedChatId, resolvedIsolation);
+  return true;
+}
+
+/**
+ * DESTRUCTIVELY deletes the persisted vector index for a scope. Distinct
+ * from `clearVectorTempCacheLive`: when the domain build cannot delete
+ * persisted files this returns `false` (and logs) instead of silently
+ * pretending the index was removed.
+ */
+export async function deleteVectorIndexLive(chatId?: string, isolationKey?: string): Promise<boolean> {
+  const bridge = getUiBridge();
+  if (!bridge) return false;
+  const resolvedChatId = chatId ?? bridge.runtime.services.host.getChatId() ?? '';
+  const resolvedIsolation = isolationKey ?? bridge.runtime.services.settings.getActiveIsolationCode();
+  if (!resolvedChatId) return false;
+  const vector = bridge.runtime.services.vector;
+  if (typeof vector.deleteScopeIndex !== 'function') {
+    getUiLogger().warn('[ui-bridge] 向量域不支持删除持久化索引，已拒绝用临时缓存清除冒充删除。');
+    return false;
+  }
+  return vector.deleteScopeIndex(resolvedChatId, resolvedIsolation);
+}
+
+/** Returns the vector pack refs currently held for a scope (live domain read). */
+export function getVectorPackRefsLive(chatId?: string, isolationKey?: string) {
+  const bridge = getUiBridge();
+  if (!bridge) return [];
+  const resolvedChatId = chatId ?? bridge.runtime.services.host.getChatId() ?? '';
+  const resolvedIsolation = isolationKey ?? bridge.runtime.services.settings.getActiveIsolationCode();
+  if (!resolvedChatId) return [];
+  return bridge.runtime.services.vector.getPackRefs(resolvedChatId, resolvedIsolation);
+}
+
+// ─── Checkpoint (full backup / restore) Facades ─────────────────────────────
+
+export interface TableCheckpointTemplateSnapshot {
+  /** Active global template preset name at export time. */
+  readonly presetName: string;
+  /** Per-chat override preset name (`chatTemplateOverrides[chatId]`), if any. */
+  readonly chatOverridePresetName: string | null;
+  /** Resolved active template JSON at export time (chat override aware). */
+  readonly templateJson: string;
+}
+
+export interface TableCheckpointGuideSnapshot {
+  /** Per-isolation sheet guide stored in chat meta, when present. */
+  readonly guide: UdbV3ChatSheetGuide | null;
+}
+
+/**
+ * Full current-chat checkpoint: table catalog PLUS template snapshot and
+ * sheet-guide snapshot. Exporting only the catalog (the old v3 behaviour)
+ * silently drops the chat template scope and guides on restore.
+ */
+export interface TableCheckpointFile {
+  readonly format: typeof TABLE_CHECKPOINT_FORMAT;
+  readonly version: 1;
+  readonly exportedAt: string;
+  readonly isolationKey: string;
+  readonly chatId: string;
+  readonly source: { readonly storageMode: 'sqlite' };
+  readonly catalog: TableCatalog;
+  readonly templateSnapshot: TableCheckpointTemplateSnapshot;
+  readonly guideSnapshot: TableCheckpointGuideSnapshot;
+}
+
+export interface TableCheckpointRestoreResult {
+  readonly restoredSheets: number;
+  readonly templateRestored: boolean;
+  readonly guideRestored: boolean;
+  readonly restoredUpToAiFloor?: number;
+}
+
+const CHECKPOINT_DANGEROUS_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertSafeCheckpointValue(value: unknown, path: string): void {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertSafeCheckpointValue(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (CHECKPOINT_DANGEROUS_KEYS.has(key)) {
+      throw new Error(`Checkpoint 包含危险键：${path}.${key}。`);
+    }
+    assertSafeCheckpointValue(child, `${path}.${key}`);
+  }
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneCatalog(catalog: TableCatalog): TableCatalog {
+  return JSON.parse(JSON.stringify(catalog)) as TableCatalog;
+}
+
+function readSheetEntries(catalog: unknown, label: string): Array<[string, TableSheet]> {
+  if (!isRecordValue(catalog)) {
+    throw new Error(`${label} 必须是对象。`);
+  }
+  const entries = getSortedSheets(catalog as TableCatalog)
+    .filter(({ sheetKey }) => isSheetKey(sheetKey));
+  if (entries.length === 0) {
+    throw new Error(`${label} 至少需要一张 sheet_ 表。`);
+  }
+  for (const { sheetKey, sheet } of entries) {
+    const sheetRecord = sheet as unknown as Record<string, unknown>;
+    if (!isRecordValue(sheetRecord) || !Array.isArray(sheetRecord['content']) || !Array.isArray((sheetRecord['content'] as unknown[])[0])) {
+      throw new Error(`${label}.${sheetKey} 不是有效表格。`);
+    }
+  }
+  return entries.map(({ sheetKey, sheet }) => [sheetKey, sheet] as [string, TableSheet]);
+}
+
+function readChatOverridePresetName(chatId: string): string | null {
+  const raw = readSectionFromSettings<unknown>('chatTemplateOverrides', undefined);
+  if (!isRecordValue(raw)) return null;
+  const override = raw[chatId];
+  return typeof override === 'string' && override.trim() ? override : null;
+}
+
+/**
+ * Builds a FULL checkpoint of the current chat / isolation scope: catalog,
+ * template snapshot (global preset + chat override + resolved template
+ * JSON), and the per-isolation sheet guide from chat metadata. Returns
+ * `null` when unbound or no catalog is loaded.
+ */
+export function buildTableCheckpoint(): TableCheckpointFile | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  const table = bridge.runtime.services.table;
+  const catalog = table.getCatalog();
+  if (!catalog) return null;
+  const settings = bridge.runtime.services.settings;
+  const host = bridge.runtime.services.host;
+  const isolationKey = settings.getActiveIsolationCode();
+  const chatId = String(host.getChatId() ?? '');
+  const chatOverridePresetName = readChatOverridePresetName(chatId);
+  let guide: UdbV3ChatSheetGuide | null = null;
+  try {
+    guide = new UdbChatMetaStore().getSheetGuide(host.getChat(), isolationKey);
+  } catch (error) {
+    getUiLogger().warn('[ui-bridge] 读取指导表快照失败:', error);
+  }
+  return {
+    format: TABLE_CHECKPOINT_FORMAT,
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    isolationKey,
+    chatId,
+    source: { storageMode: 'sqlite' },
+    catalog: cloneCatalog(catalog),
+    templateSnapshot: {
+      presetName: settings.getActiveProfile().activeTemplatePresetName ?? '',
+      chatOverridePresetName,
+      templateJson: settings.getActiveTemplateJson(),
+    },
+    guideSnapshot: { guide },
+  };
+}
+
+/**
+ * Parses and normalizes any supported checkpoint payload:
+ * - current v3 full checkpoints (`udb_v3_checkpoint` with `catalog`), and
+ * - legacy pre-rewrite checkpoints (`acu-table-checkpoint` with
+ *   `tableSnapshot` / `templateSnapshot` / `guideSnapshot.data`),
+ * - bare catalogs / `{ catalog }` / `{ data }` wrappers (older v3 exports).
+ * Throws a descriptive `Error` for anything else. Pure: needs no bridge.
+ */
+export function parseTableCheckpointFile(raw: unknown): TableCheckpointFile {
+  assertSafeCheckpointValue(raw, '$');
+  if (!isRecordValue(raw)) {
+    throw new Error('Checkpoint 文件必须是 JSON 对象。');
+  }
+
+  const isLegacy = raw['format'] === LEGACY_TABLE_CHECKPOINT_FORMAT;
+  const rawCatalog = isLegacy
+    ? raw['tableSnapshot']
+    : (raw['catalog'] ?? raw['data'] ?? raw);
+  const catalogEntries = readSheetEntries(rawCatalog, isLegacy ? 'tableSnapshot' : 'catalog');
+  const catalog: Record<string, unknown> = {};
+  for (const [sheetKey, sheet] of catalogEntries) {
+    catalog[sheetKey] = sheet;
+  }
+
+  let presetName = '';
+  let chatOverridePresetName: string | null = null;
+  let templateJson = '';
+  let guide: UdbV3ChatSheetGuide | null = null;
+
+  const templateSnapshot = raw['templateSnapshot'];
+  if (isRecordValue(templateSnapshot)) {
+    if (typeof templateSnapshot['presetName'] === 'string') {
+      presetName = templateSnapshot['presetName'];
+    }
+    const override = templateSnapshot['chatOverridePresetName'];
+    chatOverridePresetName = typeof override === 'string' && override.trim() ? override : null;
+    if (typeof templateSnapshot['templateJson'] === 'string') {
+      templateJson = templateSnapshot['templateJson'];
+    }
+    // Legacy templateSnapshot.data is a catalog-shaped template; its sheet
+    // set must at least cover every restored sheet key.
+    const legacyTemplateData = templateSnapshot['data'];
+    if (legacyTemplateData !== undefined) {
+      const templateKeys = new Set(readSheetEntries(legacyTemplateData, 'templateSnapshot.data').map(([key]) => key));
+      for (const [sheetKey] of catalogEntries) {
+        if (!templateKeys.has(sheetKey)) {
+          throw new Error(`Checkpoint templateSnapshot.data.${sheetKey} 不存在，模板与数据表不一致。`);
+        }
+      }
+    }
+  }
+
+  const guideSnapshot = raw['guideSnapshot'];
+  if (isRecordValue(guideSnapshot)) {
+    const rawGuide = guideSnapshot['guide'];
+    if (isRecordValue(rawGuide) && Array.isArray(rawGuide['sheets'])) {
+      guide = rawGuide as unknown as UdbV3ChatSheetGuide;
+    }
+    // Legacy guideSnapshot.data (catalog-shaped guide) is accepted for
+    // validation but not converted into a v3 meta guide.
+    if (guideSnapshot['data'] !== undefined) {
+      readSheetEntries(guideSnapshot['data'], 'guideSnapshot.data');
+    }
+  }
+
+  const sourceRecord = isRecordValue(raw['source']) ? raw['source'] : {};
+  const exportedAtRaw = raw['exportedAt'] ?? raw['createdAt'];
+  return {
+    format: TABLE_CHECKPOINT_FORMAT,
+    version: 1,
+    exportedAt: typeof exportedAtRaw === 'string'
+      ? exportedAtRaw
+      : (typeof exportedAtRaw === 'number' && Number.isFinite(exportedAtRaw)
+        ? new Date(exportedAtRaw).toISOString()
+        : new Date().toISOString()),
+    isolationKey: typeof raw['isolationKey'] === 'string' ? raw['isolationKey'] : '',
+    chatId: typeof raw['chatId'] === 'string' ? raw['chatId'] : '',
+    source: { storageMode: sourceRecord['storageMode'] === 'native' ? 'sqlite' : 'sqlite' },
+    catalog: catalog as TableCatalog,
+    templateSnapshot: { presetName, chatOverridePresetName, templateJson },
+    guideSnapshot: { guide },
+  };
+}
+
+interface CheckpointTableDomain {
+  getCatalog(): TableCatalog | null;
+  upsertSheet(sheetKey: string, sheet: TableSheet, messageIndex?: number): Promise<unknown>;
+  dropSheet(sheetKey: string, messageIndex?: number): Promise<unknown>;
+  purgeChatData?: () => Promise<unknown>;
+}
+
+async function replaceCatalogViaFacade(
+  table: CheckpointTableDomain,
+  entries: readonly (readonly [string, TableSheet])[],
+  messageIndex?: number,
+): Promise<void> {
+  if (typeof table.purgeChatData === 'function') {
+    await table.purgeChatData();
+  } else {
+    const existing = table.getCatalog();
+    if (existing) {
+      for (const { sheetKey } of getSortedSheets(existing)) {
+        if (isSheetKey(sheetKey)) {
+          await table.dropSheet(sheetKey, messageIndex);
+        }
+      }
+    }
+  }
+  for (const [sheetKey, sheet] of entries) {
+    const result: unknown = await table.upsertSheet(sheetKey, sheet, messageIndex);
+    if (isRecordValue(result) && 'written' in result && result['written'] === false) {
+      throw new Error(`恢复表格 ${sheetKey} 失败：表域未写入该表。`);
+    }
+  }
+}
+
+/**
+ * Restores a full checkpoint (as produced by `buildTableCheckpoint` or
+ * parsed by `parseTableCheckpointFile` from legacy files) into the current
+ * chat / isolation scope:
+ * 1. snapshots the current catalog + chat template override for rollback;
+ * 2. replaces the catalog (purge, then upsert every checkpoint sheet);
+ * 3. restores the chat template override and (when present) the sheet
+ *    guide into chat metadata, persisting the chat afterwards;
+ * 4. on ANY failure, rolls the catalog and settings back to the snapshot
+ *    and rethrows — a half-restored chat is never left behind silently.
+ * Settings-write failures are checked (`withWrite` result) and abort the
+ * restore rather than being swallowed.
+ */
+export async function restoreTableCheckpointFile(
+  checkpoint: TableCheckpointFile,
+  options?: { readonly messageIndex?: number; readonly restoredUpToAiFloor?: number },
+): Promise<TableCheckpointRestoreResult> {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    throw new Error('运行时未初始化，无法恢复 Checkpoint。');
+  }
+  const table = bridge.runtime.services.table as unknown as CheckpointTableDomain;
+  const settings = bridge.runtime.services.settings;
+  const host = bridge.runtime.services.host;
+  const activeCode = settings.getActiveIsolationCode();
+  const chatId = String(host.getChatId() ?? '');
+  const entries = readSheetEntries(checkpoint.catalog, 'catalog');
+
+  const previousCatalog = table.getCatalog() ? cloneCatalog(table.getCatalog() as TableCatalog) : null;
+  const previousOverride = readChatOverridePresetName(chatId);
+  const overrideToRestore = checkpoint.templateSnapshot.chatOverridePresetName ?? previousOverride;
+
+  let templateRestored = false;
+  let guideRestored = false;
+  try {
+    await replaceCatalogViaFacade(table, entries, options?.messageIndex);
+
+    if (chatId && overrideToRestore) {
+      const writeResult = await settings.withWrite(draft => {
+        const profile = draft.profiles[activeCode];
+        if (!profile) return;
+        const current = profile.sections['chatTemplateOverrides'];
+        const map = isRecordValue(current) ? { ...current } : {};
+        map[chatId] = overrideToRestore;
+        profile.sections['chatTemplateOverrides'] = map;
+        if (options?.restoredUpToAiFloor !== undefined) {
+          const dm = isRecordValue(profile.sections['dataManagement'])
+            ? { ...(profile.sections['dataManagement'] as Record<string, unknown>) }
+            : {};
+          dm['restoredUpToAiFloor'] = Math.floor(options.restoredUpToAiFloor);
+          profile.sections['dataManagement'] = dm;
+        }
+      });
+      if (!writeResult.ok) {
+        throw new Error(`恢复聊天模板作用域失败：${writeResult.error ?? '设置保存失败。'}`);
+      }
+      templateRestored = true;
+    } else if (options?.restoredUpToAiFloor !== undefined) {
+      const writeResult = await settings.withWrite(draft => {
+        const profile = draft.profiles[activeCode];
+        if (!profile) return;
+        const dm = isRecordValue(profile.sections['dataManagement'])
+          ? { ...(profile.sections['dataManagement'] as Record<string, unknown>) }
+          : {};
+        dm['restoredUpToAiFloor'] = Math.floor(options.restoredUpToAiFloor as number);
+        profile.sections['dataManagement'] = dm;
+      });
+      if (!writeResult.ok) {
+        throw new Error(`记录恢复楼层失败：${writeResult.error ?? '设置保存失败。'}`);
+      }
+    }
+
+    const guide = checkpoint.guideSnapshot.guide;
+    if (guide && chatId) {
+      const metaStore = new UdbChatMetaStore();
+      const chatRecord = host.getChat() as ChatMessageRecord[];
+      const wroteGuide = metaStore.setSheetGuide(chatRecord, activeCode, guide);
+      if (!wroteGuide) {
+        throw new Error('恢复指导表失败：无法写入聊天元数据。');
+      }
+      const saved = await host.saveChat();
+      if (!saved) {
+        throw new Error('恢复指导表失败：保存聊天失败。');
+      }
+      guideRestored = true;
+    }
+  } catch (error) {
+    // Roll back catalog + chat override to the pre-restore snapshot.
+    getUiLogger().warn('[ui-bridge] Checkpoint 恢复失败，正在回滚:', error);
+    try {
+      const rollbackEntries = previousCatalog ? readSheetEntries(previousCatalog, 'catalog') : [];
+      await replaceCatalogViaFacade(table, rollbackEntries, options?.messageIndex);
+    } catch (rollbackError) {
+      getUiLogger().warn('[ui-bridge] Checkpoint 恢复回滚也失败:', rollbackError);
+    }
+    if (chatId) {
+      try {
+        const rollbackWrite = await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          const current = profile.sections['chatTemplateOverrides'];
+          const map = isRecordValue(current) ? { ...current } : {};
+          if (previousOverride) {
+            map[chatId] = previousOverride;
+          } else {
+            delete map[chatId];
+          }
+          profile.sections['chatTemplateOverrides'] = map;
+        });
+        if (!rollbackWrite.ok) {
+          getUiLogger().warn('[ui-bridge] Checkpoint 回滚模板作用域失败:', rollbackWrite.error ?? 'unknown');
+        }
+      } catch (rollbackError) {
+        getUiLogger().warn('[ui-bridge] Checkpoint 回滚模板作用域异常:', rollbackError);
+      }
+    }
+    throw error instanceof Error ? error : new Error('恢复 Checkpoint 失败。');
+  }
+
+  return {
+    restoredSheets: entries.length,
+    templateRestored,
+    guideRestored,
+    ...(options?.restoredUpToAiFloor !== undefined
+      ? { restoredUpToAiFloor: Math.floor(options.restoredUpToAiFloor) }
+      : {}),
+  };
 }

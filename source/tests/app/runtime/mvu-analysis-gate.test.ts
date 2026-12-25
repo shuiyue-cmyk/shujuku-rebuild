@@ -164,4 +164,49 @@ describe('MvuAnalysisGate', () => {
       vi.useRealTimers();
     }
   });
+
+  it('resetChat invalidates an in-flight settle wait immediately', async () => {
+    const { host } = createEventHost('chat_1');
+    const gate = new MvuAnalysisGate({
+      host,
+      getWindow: () => ({ Mvu: { isDuringExtraAnalysis: () => true } }),
+      observeWindowMs: 500,
+      pollIntervalMs: 5000,
+    });
+    gate.attach();
+
+    const wait = gate.waitForSettle();
+    expect(gate.getState().waiting).toBe(true);
+
+    gate.resetChat('chat_2');
+    const res = await wait;
+    expect(res.reason).toBe('invalidated');
+    expect(gate.getState().waiting).toBe(false);
+
+    gate.dispose();
+  });
+
+  it('dispose settles pending waits and attach revives the gate for a restart cycle', async () => {
+    const { host } = createEventHost('chat_1');
+    const gate = new MvuAnalysisGate({
+      host,
+      getWindow: () => ({ Mvu: { isDuringExtraAnalysis: () => true } }),
+      observeWindowMs: 500,
+      pollIntervalMs: 5000,
+    });
+    gate.attach();
+    const wait = gate.waitForSettle();
+    gate.dispose();
+    const res = await wait;
+    expect(res.reason).toBe('gate_error');
+
+    const afterDispose = await gate.waitForSettle();
+    expect(afterDispose.reason).toBe('mvu_absent');
+
+    gate.attach();
+    const revived = gate.waitForSettle();
+    expect(gate.getState().waiting).toBe(true);
+    gate.dispose();
+    await revived;
+  });
 });

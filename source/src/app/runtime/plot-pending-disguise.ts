@@ -66,8 +66,11 @@ export const LOCAL_RECALL_PENDING_NOTICE: PendingDisguiseNotice = {
 const NON_SENDING_GENERATION_TYPES: ReadonlySet<string> = new Set([
   'regenerate',
   'swipe',
+  'continue',
   'impersonate',
   'quiet',
+  'agent_resume',
+  'automatic_trigger',
 ]);
 
 export function isPendingDisguiseGenerationType(type: unknown): boolean {
@@ -189,6 +192,20 @@ export function settlePlotDraft(context: PlotDraftContext): boolean {
     }
   }
   return false;
+}
+
+/** Removes any persisted plot draft for a chat (used when the chat is deleted). */
+export function clearPlotDraft(context: PlotDraftContext): boolean {
+  const storage = context.storage !== undefined ? context.storage : resolveDefaultStorage();
+  const chatId = context.chatId !== undefined ? context.chatId : context.host.getChatId();
+  const key = buildPlotDraftKey(chatId, context.isolationKey ?? '');
+  if (!storage || !key) return false;
+  try {
+    storage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -8,6 +8,8 @@ import {
 } from '@infra/migration/legacy-types';
 import type { AutoCardUpdaterPublicApi, UdbAppRuntime, UdbAppServices, UiLauncherHooks } from '@app/contracts';
 import { createUdbAppRuntime } from '@app/runtime/bootstrap-container';
+import { ContinuationHostGenerationBridge } from '@domain/continuation/host-generation-bridge';
+import { VectorDomainService } from '@domain/vector/vector-domain';
 import { GOLDEN_ERA2_CHAT, GOLDEN_ERA3_CHAT } from '../../infra/migration/fixtures/legacy-golden-fixtures';
 
 function cloneJson<T>(value: T): T {
@@ -412,5 +414,54 @@ describe('createUdbAppRuntime (bootstrap-container integration)', () => {
 
     await runtime.dispose();
     expect(customRouter.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('wires continuation bridge, vector IndexedDB store, notice/manual-review registration, and initial chat sync', async () => {
+    const chat = cloneJson(GOLDEN_ERA3_CHAT);
+    const mock = createMockHostWindow({
+      chat,
+      chatId: 'era3_wire_01',
+      legacySettings: {},
+    });
+    const onNotice = vi.fn();
+    const onManualOptimizationReview = vi.fn();
+
+    const runtime = createUdbAppRuntime({
+      getWindow: () => mock.win,
+      publicApiFactory: createFakePublicApi,
+      onNotice,
+      onManualOptimizationReview,
+      endedDebounceMs: 0,
+    });
+    runtimes.push(runtime);
+
+    await runtime.start();
+    expect(runtime.getStatus()).toBe('running');
+
+    // Continuation bridge is created by the bootstrap and exposed on services.
+    expect(runtime.services.continuationBridge).toBeInstanceOf(ContinuationHostGenerationBridge);
+    // Vector domain is the real service backed by the explicit external store.
+    expect(runtime.services.vector).toBeInstanceOf(VectorDomainService);
+
+    // Initial sync ran handleChatChanged (its own tracer run): draft restore +
+    // worldbook refresh for the initially-open chat, even though the router
+    // subscribed before SQLite hydration finished.
+    const spanNames = runtime.services.tracer.getRecentSpans().map(s => s.name);
+    expect(spanNames).toContain('event.chat_changed');
+
+    // Late-bound Wave-4 registration points exist and accept handlers.
+    expect(typeof runtime.setManualOptimizationReviewHandler).toBe('function');
+    expect(typeof runtime.registerManualOptimizationReviewHandler).toBe('function');
+    expect(typeof runtime.setNoticeHandler).toBe('function');
+    const lateManual = vi.fn(async () => true);
+    runtime.setManualOptimizationReviewHandler?.(lateManual);
+    const lateNotice = vi.fn();
+    runtime.setNoticeHandler?.(lateNotice);
+    expect(lateManual).not.toHaveBeenCalled();
+    expect(lateNotice).not.toHaveBeenCalled();
+
+    await runtime.dispose();
+    expect(runtime.getStatus()).toBe('disposed');
+    expect(mock.countListeners()).toBe(0);
   });
 });

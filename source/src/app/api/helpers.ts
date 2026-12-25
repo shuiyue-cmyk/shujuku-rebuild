@@ -437,3 +437,214 @@ export function buildEmptyRow(length: number): TableRow {
   }
   return row;
 }
+
+// ─── Public-API shared helpers (Wave 3 fixes) ───────────────────────────────
+
+/**
+ * Sanitized error logging for public API failures. Only the method name and
+ * the error message are recorded — never payloads, credentials, or upstream
+ * response bodies.
+ */
+export function logPublicApiError(method: string, error: unknown): void {
+  try {
+    console.error(`[AutoCardUpdaterAPI] ${method} failed: ${toErrorMessage(error)}`);
+  } catch {
+    // Logging must never throw into API return paths.
+  }
+}
+
+/**
+ * TT WebView2 can cancel a just-started blob download when the object URL is
+ * revoked eagerly; keep the URL alive well past click initiation (>= 2000ms).
+ */
+export const JSON_DOWNLOAD_REVOKE_DELAY_MS = 3000;
+
+interface HostWindowLike {
+  readonly document?: Document;
+  readonly parent?: HostWindowLike;
+}
+
+function resolveHostDocument(): Document | null {
+  const globalWindow = (globalThis as { window?: HostWindowLike }).window;
+  let current: HostWindowLike | undefined = globalWindow;
+  let outermost: Document | null = null;
+  const seen = new Set<HostWindowLike>();
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const doc = current.document;
+    if (doc && doc.body && typeof doc.createElement === 'function') {
+      outermost = doc;
+    }
+    const parent = current.parent;
+    if (!parent || parent === current) break;
+    current = parent;
+  }
+  if (outermost) return outermost;
+  const fallback = (globalThis as { document?: Document }).document;
+  return fallback && typeof fallback.createElement === 'function' ? fallback : null;
+}
+
+/**
+ * Triggers a JSON file download on the HOST document (TT embeds the extension
+ * in an iframe; anchoring to the host document is what lets WebView2 start the
+ * download) and revokes the object URL only after
+ * `JSON_DOWNLOAD_REVOKE_DELAY_MS`. Returns `true` when the download click was
+ * dispatched, otherwise the JSON string itself so callers can consume it.
+ */
+export function triggerJsonDownloadOrReturn(json: string, filename: string): boolean | string {
+  const doc = resolveHostDocument();
+  const urlApi = typeof URL !== 'undefined' ? URL : null;
+  if (
+    !doc
+    || typeof Blob === 'undefined'
+    || !urlApi
+    || typeof urlApi.createObjectURL !== 'function'
+  ) {
+    return json;
+  }
+  try {
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const href = urlApi.createObjectURL(blob);
+    const link = doc.createElement('a');
+    link.href = href;
+    link.download = filename;
+    doc.body.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      if (typeof link.remove === 'function') {
+        link.remove();
+      } else if (doc.body && typeof doc.body.removeChild === 'function') {
+        doc.body.removeChild(link);
+      }
+    }
+    if (typeof urlApi.revokeObjectURL === 'function') {
+      globalThis.setTimeout(() => urlApi.revokeObjectURL(href), JSON_DOWNLOAD_REVOKE_DELAY_MS);
+    }
+    return true;
+  } catch {
+    return json;
+  }
+}
+
+export interface ManualSelectionState {
+  readonly selectedTables: string[];
+  readonly hasManualSelection: boolean;
+}
+
+/**
+ * Shared instance state created by `createAutoCardUpdaterApi` and passed to
+ * both the settings-preset facade (writer) and the table facade (reader via
+ * `triggerUpdate`) so a just-set manual selection is visible synchronously
+ * even while the settings write queue has not flushed yet.
+ */
+export interface PublicApiSharedState {
+  manualSelection: ManualSelectionState | null;
+}
+
+function readStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map(item => item.trim());
+}
+
+/**
+ * Resolves the persisted manual table selection. The canonical runtime key is
+ * `sections.manualUpdate` (`selectedKeys` / `hasSelection`, written by the
+ * manual-fill UI composable); the legacy dead key `manualSelectedTables` is
+ * only consulted as a compatibility fallback when `manualUpdate` is absent.
+ */
+export function resolvePersistedManualSelection(services: UdbAppServices): ManualSelectionState {
+  const sections = services.settings.getActiveProfile().sections;
+  const manualUpdate = sections['manualUpdate'];
+  if (isPlainRecord(manualUpdate)) {
+    const selected = readStringList(manualUpdate['selectedKeys'] ?? manualUpdate['selectedTables']);
+    return {
+      selectedTables: selected,
+      hasManualSelection: manualUpdate['hasSelection'] === true,
+    };
+  }
+  const legacy = sections['manualSelectedTables'];
+  if (Array.isArray(legacy)) {
+    const selected = readStringList(legacy);
+    return { selectedTables: selected, hasManualSelection: selected.length > 0 };
+  }
+  if (isPlainRecord(legacy)) {
+    return {
+      selectedTables: readStringList(legacy['selectedTables']),
+      hasManualSelection: legacy['hasManualSelection'] === true,
+    };
+  }
+  return { selectedTables: [], hasManualSelection: false };
+}
+
+interface TemplateCatalogApplier {
+  applyTemplateCatalog(
+    templateCatalog: TableCatalog,
+    options?: { preserveExistingRows?: boolean },
+  ): Promise<unknown>;
+}
+
+/**
+ * Applies a template catalog through TableDomain's unified catalog-replace
+ * path (updates the in-memory catalog + revision, re-hydrates SQLite, commits
+ * and emits) when the domain instance exposes it and the runtime is ready.
+ * Returns `false` when unavailable/not-ready so callers can fall back.
+ */
+export async function applyTemplateCatalogToTable(
+  services: UdbAppServices,
+  catalog: TableCatalog,
+  preserveExistingRows: boolean,
+): Promise<boolean> {
+  try {
+    if (!services.table.isSqlReadReady()) return false;
+    const candidate = services.table as unknown as Partial<TemplateCatalogApplier>;
+    if (typeof candidate.applyTemplateCatalog !== 'function') return false;
+    await candidate.applyTemplateCatalog(catalog, { preserveExistingRows });
+    return true;
+  } catch (error) {
+    logPublicApiError('applyTemplateCatalog', error);
+    return false;
+  }
+}
+
+interface InjectionTargetResolver {
+  resolveInjectionTarget(rawTarget?: string): Promise<string | null>;
+}
+
+/**
+ * Resolves the worldbook injection target. Prefers the domain resolver (which
+ * reads `worldbookConfig.injectionTarget` / `targetBook` and validates the
+ * book actually exists); falls back to the same settings-based resolution for
+ * domain stubs that do not implement it. Never falls back to the first book.
+ */
+export async function resolveConfiguredInjectionTarget(
+  services: UdbAppServices,
+): Promise<string | null> {
+  if (!services.host.isWorldbookAvailable()) return null;
+  const candidate = services.worldbook as unknown as Partial<InjectionTargetResolver>;
+  if (typeof candidate.resolveInjectionTarget === 'function') {
+    return candidate.resolveInjectionTarget();
+  }
+  const sections = services.settings.getActiveProfile().sections;
+  const wbCfg = sections['worldbookConfig'];
+  let configured = '';
+  if (isPlainRecord(wbCfg)) {
+    if (typeof wbCfg['injectionTarget'] === 'string' && wbCfg['injectionTarget'].trim()) {
+      configured = wbCfg['injectionTarget'].trim();
+    } else if (typeof wbCfg['targetBook'] === 'string' && wbCfg['targetBook'].trim()) {
+      configured = wbCfg['targetBook'].trim();
+    }
+  }
+  if (!configured && typeof sections['injectionTarget'] === 'string' && sections['injectionTarget'].trim()) {
+    configured = sections['injectionTarget'].trim();
+  }
+  let bookName = configured;
+  if (!bookName || bookName === 'character') {
+    const binding = await services.host.getCharacterWorldbookBinding();
+    bookName = binding.primary && binding.primary.trim() ? binding.primary.trim() : '';
+  }
+  if (!bookName) return null;
+  const resolved = await services.host.resolveRawWorldbookName(bookName);
+  return resolved && resolved.trim() ? resolved.trim() : null;
+}

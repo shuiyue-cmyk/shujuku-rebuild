@@ -39,6 +39,36 @@ import type {
   IVectorDomain,
   IVisualizerDomain,
 } from '../domain/m5-contracts';
+import type { ContinuationHostGenerationBridge } from '../domain/continuation/host-generation-bridge';
+import type { ChatMessageRecord } from '../core/contracts';
+
+// ─── Runtime Notice & Manual Optimization Review Contracts ──────────────────
+
+export type UdbNoticeLevel = 'info' | 'warning' | 'error';
+export type UdbNoticeHandler = (level: UdbNoticeLevel, message: string, title: string) => void;
+
+export interface ManualOptimizationReviewEventContract {
+  readonly floorIndex: number;
+  readonly message: ChatMessageRecord & { mes: string };
+  readonly recentContext: string;
+  readonly showDiff?: boolean;
+  readonly originalContent?: string;
+  /** Runs the optimization domain for this floor and resolves with its selected content (not yet applied). */
+  readonly runOptimization?: () => Promise<string | null>;
+}
+
+export type ManualOptimizationReviewDecision =
+  | boolean
+  | 'apply'
+  | 'skip'
+  | 'cancel'
+  | { readonly action: 'apply' | 'skip' | 'cancel'; readonly content?: string }
+  | string
+  | void;
+
+export type ManualOptimizationReviewHandler = (
+  event: ManualOptimizationReviewEventContract,
+) => ManualOptimizationReviewDecision | Promise<ManualOptimizationReviewDecision>;
 
 // ─── Host Event Constants ───────────────────────────────────────────────────
 
@@ -99,6 +129,16 @@ export interface IHostEventRouter extends Disposable {
   handleGenerationEnded(generationData?: unknown): Promise<void>;
   handleMessageSent(messageIndex?: number): Promise<void>;
   handleChatMutated(reason: 'deleted' | 'swiped' | 'edited'): Promise<void>;
+  /** Optional late-bound hooks (implemented by HostEventRouter; absent on lightweight test doubles). */
+  markStoppedSendForRetry?: () => void;
+  setNoticeHandler?: (handler: UdbNoticeHandler | null | undefined) => void;
+  registerNoticeHandler?: (handler: UdbNoticeHandler | null | undefined) => void;
+  setManualOptimizationReviewHandler?: (handler: ManualOptimizationReviewHandler | null | undefined) => void;
+  registerManualOptimizationReviewHandler?: (handler: ManualOptimizationReviewHandler | null | undefined) => void;
+  getLatestFloorKey?: () => string | null;
+  hasProcessedFloor?: (floorKey: string, includeOptimization: boolean) => boolean;
+  clearProcessedFloor?: (floorKey: string, includeOptimization: boolean) => void;
+  rerunProcessedFloor?: () => Promise<void>;
 }
 
 // ─── Runtime-Gated SQL Read Method Names ────────────────────────────────────
@@ -311,6 +351,8 @@ export interface UdbAppServices {
   readonly tracer: IPerformanceTracer;
   readonly eventRouter: IHostEventRouter;
   readonly epochGuard: EpochGuard;
+  /** Smart-continuation host generation bridge wired by the runtime (absent when a custom router override is used). */
+  readonly continuationBridge?: ContinuationHostGenerationBridge;
 }
 
 export interface UdbAppRuntime extends Disposable {
@@ -320,4 +362,9 @@ export interface UdbAppRuntime extends Disposable {
   start(): Promise<void>;
   getPublicApi(): AutoCardUpdaterPublicApi;
   setUiLauncherHooks(hooks: UiLauncherHooks): void;
+  /** Late-bound Wave-4 UI registration points (safe to call before or after start). */
+  setNoticeHandler?: (handler: UdbNoticeHandler | null | undefined) => void;
+  registerNoticeHandler?: (handler: UdbNoticeHandler | null | undefined) => void;
+  setManualOptimizationReviewHandler?: (handler: ManualOptimizationReviewHandler | null | undefined) => void;
+  registerManualOptimizationReviewHandler?: (handler: ManualOptimizationReviewHandler | null | undefined) => void;
 }

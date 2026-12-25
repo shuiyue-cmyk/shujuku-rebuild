@@ -48,7 +48,13 @@ import {
   type HostEventKey,
   type IHostEventRouter,
   type IPerformanceTracer,
+  type ManualOptimizationReviewDecision,
+  type ManualOptimizationReviewEventContract,
+  type ManualOptimizationReviewHandler,
+  type UdbNoticeHandler,
+  type UdbNoticeLevel,
 } from '../contracts';
+import { filterRecentMessagesForContext } from '../../domain/plot/plot-task-scheduler';
 import type { MvuAnalysisGate } from './mvu-analysis-gate';
 import {
   DECISION_RECALL_PENDING_NOTICE,
@@ -56,6 +62,7 @@ import {
   PLOT_PENDING_NOTICE,
   SUMMARY_RECALL_PENDING_NOTICE,
   beginPlotPendingDisguise,
+  clearPlotDraft,
   restorePlotDraft,
   shouldBeginPlotPendingDisguise,
   type PendingDisguiseNotice,
@@ -65,15 +72,20 @@ import {
 export const DEFAULT_MATERIALIZATION_RETRIES = 3;
 export const DEFAULT_MATERIALIZATION_RETRY_DELAY_MS = 100;
 export const DEFAULT_MUTATION_DEBOUNCE_MS = 150;
+export const DEFAULT_ENDED_DEBOUNCE_MS = 500;
+export const USER_SEND_INTENT_TTL_MS = 12_000;
 export const SELF_HOST_STOP_WINDOW_MS = 2_000;
 export const MAX_ACTIVE_GENERATIONS = 32;
 const RECENT_CONTEXT_FLOOR_LIMIT = 10;
 
 const SUMMARY_RECALL_FAILED_STOP_NOTICE = '交火纪要召回失败，本次生成已停止。请检查向量服务后点击“重新生成”重试。';
 
-export type RouterNoticeLevel = 'info' | 'warning' | 'error';
+export type RouterNoticeLevel = UdbNoticeLevel;
+export type RouterNoticeHandler = UdbNoticeHandler;
+export type ManualOptimizationReviewHandlerType = ManualOptimizationReviewHandler;
+export type { ManualOptimizationReviewDecision };
 
-export interface ManualOptimizationReviewEvent {
+export interface ManualOptimizationReviewEvent extends ManualOptimizationReviewEventContract {
   readonly floorIndex: number;
   readonly message: ChatMessageRecord & { mes: string };
   readonly recentContext: string;
@@ -101,8 +113,16 @@ export interface HostEventRouterOptions {
   readonly mvuGate?: MvuAnalysisGate;
   readonly continuationBridge?: ContinuationHostGenerationBridge;
   readonly onFillRunEnded?: () => void;
-  readonly onNotice?: (level: RouterNoticeLevel, message: string, title: string) => void;
-  readonly onManualOptimizationReview?: (event: ManualOptimizationReviewEvent) => void;
+  readonly onNotice?: RouterNoticeHandler;
+  readonly onManualOptimizationReview?: ManualOptimizationReviewHandler;
+  readonly onOptimizationApplied?: (event: {
+    readonly floorIndex: number;
+    readonly originalContent: string;
+    readonly optimizedContent: string;
+    readonly showDiff: boolean;
+  }) => void;
+  /** GENERATION_ENDED debounce (TT dispatches ENDED before STOPPED; default 500ms). */
+  readonly endedDebounceMs?: number;
   readonly onBeforeGenerationInitCheck?: (params: {
     readonly generationType: string | null;
     readonly chatId: string | null;
@@ -177,6 +197,32 @@ interface ActiveGenerationEntry {
   readonly type: string | null;
   readonly dryRun: boolean;
   readonly startedAt: number;
+  readonly seq: number;
+  readonly aiFloorCountAtStart?: number;
+  readonly preAiSignature?: string | null;
+}
+
+interface ProcessedFloorRecord {
+  contentHash: string;
+  optimizationDone: boolean;
+  fillDone: boolean;
+}
+
+interface AgentApprovalSnapshot {
+  readonly chatId: string | null;
+  readonly isolationKey: string;
+  readonly userFloorKey: string;
+  readonly selectedEntries: readonly CollectedWorldbookEntry[];
+  readonly blockedKeys: ReadonlySet<string>;
+  readonly promptBlock?: string;
+}
+
+interface PendingEndedState {
+  readonly promise: Promise<void>;
+  resolveWait: () => void;
+  cancelled: boolean;
+  readonly epoch: EpochToken;
+  readonly generationSeq: number;
 }
 
 function hasRunFillBatch(table: ITableDomain): table is ITableDomain & FillBatchRunner {
@@ -270,8 +316,14 @@ function isDryRunFlag(type?: unknown, options?: unknown, dryRun?: unknown): bool
   return false;
 }
 
-function buildWorldbookReadConfigFromSections(sections: Readonly<Record<string, unknown>>): WorldbookReadConfig {
-  const raw = sections['plotWorldbookConfig']
+export function buildWorldbookReadConfigFromSections(sections: Readonly<Record<string, unknown>>): WorldbookReadConfig {
+  // The plot page persists its worldbook config UNDER `plotSettings`; top-level
+  // keys are legacy fallbacks only. Mirrors the plot domain's shared resolver
+  // (enabledEntries + excludeOutlineAndSummaryIndex included) so the host and
+  // the domain can never drift apart.
+  const plotSettings = isRecord(sections['plotSettings']) ? sections['plotSettings'] : null;
+  const raw = plotSettings?.['plotWorldbookConfig']
+    ?? sections['plotWorldbookConfig']
     ?? sections['worldbookConfig']
     ?? sections['worldbook']
     ?? sections['worldbookSettings'];
@@ -279,15 +331,48 @@ function buildWorldbookReadConfigFromSections(sections: Readonly<Record<string, 
   const sourceRaw = typeof rec['source'] === 'string' ? rec['source'] : 'character';
   const sourceMode: WorldbookReadConfig['sourceMode'] =
     sourceRaw === 'manual' ? 'manual' : (sourceRaw === 'chat' ? 'chat' : 'character');
-  const manualBookNames = Array.isArray(rec['manualSelection'])
-    ? rec['manualSelection'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    : [];
+  const manualBookNames: string[] = [];
+  if (Array.isArray(rec['manualSelection'])) {
+    for (const item of rec['manualSelection']) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        manualBookNames.push(item.trim());
+      } else if (isRecord(item)) {
+        const name = item['name'] ?? item['bookName'] ?? item['label'];
+        if (typeof name === 'string' && name.trim().length > 0) manualBookNames.push(name.trim());
+      }
+    }
+  }
+  let enabledEntriesByBook: Record<string, readonly (number | string)[]> | undefined;
+  if (isRecord(rec['enabledEntries'])) {
+    const parsed: Record<string, readonly (number | string)[]> = {};
+    for (const [bookName, list] of Object.entries(rec['enabledEntries'])) {
+      if (Array.isArray(list)) {
+        parsed[bookName] = list.filter((u): u is number | string => typeof u === 'number' || typeof u === 'string');
+      }
+    }
+    enabledEntriesByBook = parsed;
+  } else if (isRecord(rec['enabledEntriesByBook'])) {
+    const parsed: Record<string, readonly (number | string)[]> = {};
+    for (const [bookName, list] of Object.entries(rec['enabledEntriesByBook'])) {
+      if (Array.isArray(list)) {
+        parsed[bookName] = list.filter((u): u is number | string => typeof u === 'number' || typeof u === 'string');
+      }
+    }
+    enabledEntriesByBook = parsed;
+  }
+  const maxTotalCharsRaw = rec['maxTotalChars'];
+  const maxTotalChars = typeof maxTotalCharsRaw === 'number' && Number.isFinite(maxTotalCharsRaw) && maxTotalCharsRaw > 0
+    ? Math.floor(maxTotalCharsRaw)
+    : undefined;
   return {
     sourceMode,
     manualBookNames,
     includeConstantEntries: rec['includeConstantEntries'] !== false,
     includeKeywordEntries: rec['includeKeywordEntries'] !== false,
     excludeDatabaseGenerated: rec['excludeDatabaseGenerated'] !== false,
+    excludeOutlineAndSummaryIndex: rec['excludeOutlineAndSummaryIndex'] !== false,
+    ...(maxTotalChars !== undefined ? { maxTotalChars } : {}),
+    ...(enabledEntriesByBook ? { enabledEntriesByBook } : {}),
   };
 }
 
@@ -402,6 +487,33 @@ function readDynamicEventTypes(
 
 function buildEchoFingerprint(floorIndex: number, text: string): string {
   return `${floorIndex}:${text.length}:${text.slice(0, 120)}`;
+}
+
+function hashContent(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
+  }
+  return `${text.length}:${hash.toString(36)}`;
+}
+
+function buildAiFloorSignature(floorIndex: number, text: string): string {
+  return `${floorIndex}:${hashContent(text)}`;
+}
+
+/** Last N AI-floor texts only (user/system/tool floors never consume a slot). */
+function collectRecentAiMessages(
+  chat: readonly ChatMessageRecord[],
+  limit: number = RECENT_CONTEXT_FLOOR_LIMIT,
+): string[] {
+  const out: string[] = [];
+  for (let i = chat.length - 1; i >= 0 && out.length < limit; i -= 1) {
+    const msg = chat[i];
+    if (msg && isAiFloor(msg) && typeof msg.mes === 'string' && msg.mes.trim().length > 0) {
+      out.unshift(msg.mes);
+    }
+  }
+  return out;
 }
 
 function collectRecentMessages(
@@ -533,14 +645,17 @@ export class HostEventRouter implements IHostEventRouter {
   private readonly mvuGate: MvuAnalysisGate | undefined;
   private readonly continuationBridge: ContinuationHostGenerationBridge | undefined;
   private readonly onFillRunEnded: (() => void) | undefined;
-  private readonly onNotice: HostEventRouterOptions['onNotice'];
-  private readonly onManualOptimizationReview: HostEventRouterOptions['onManualOptimizationReview'];
+  private onNotice: HostEventRouterOptions['onNotice'];
+  private onManualOptimizationReview: HostEventRouterOptions['onManualOptimizationReview'];
+  private onOptimizationApplied: HostEventRouterOptions['onOptimizationApplied'];
   private readonly onBeforeGenerationInitCheck: HostEventRouterOptions['onBeforeGenerationInitCheck'];
   private readonly getDocument: (() => Document | null) | undefined;
   private readonly clock: Clock;
   private readonly logger: Logger;
   private readonly materializationRetries: number;
   private readonly materializationRetryDelayMs: number;
+  private readonly endedDebounceMs: number;
+  private readonly timerAdapter: TimerAdapter | undefined;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly explicitEventTypes: Readonly<Partial<Record<HostEventKey, string>>> | undefined;
   private readonly getWindow: (() => Record<string, unknown> | null) | undefined;
@@ -560,13 +675,25 @@ export class HostEventRouter implements IHostEventRouter {
   private regenerateAwaitingDeletion = false;
   private lastUserSendAt = 0;
   private lastUserMessageIndex = -1;
+  private userSendIntentConsumed = false;
   private lastAutoFillEchoFingerprint: string | null = null;
   private lastFilledFloorIndex = -1;
   private readonly sheetLastTrackedAiFloor = new Map<string, number>();
   private fillInFlight = false;
   private pendingFillRerun = false;
+  private pendingFillContext: { readonly epoch: EpochToken } | null = null;
   private pendingMutationReason: 'deleted' | 'swiped' | 'edited' | null = null;
   private readonly lastCompressedRowHashes = new Map<string, string>();
+  private readonly processedFloors = new Map<string, ProcessedFloorRecord>();
+  private lastAiFloorSignature: string | null = null;
+  private generationSeqCounter = 0;
+  private foregroundGenerationSeq = 0;
+  private ambiguousEndedQuarantineUntil = 0;
+  private pendingEnded: PendingEndedState | null = null;
+  private activePreGenAbort: AbortController | null = null;
+  private planningInFlight = false;
+  private activeCompressionAbort: AbortController | null = null;
+  private lastAgentApprovals: AgentApprovalSnapshot | null = null;
 
   constructor(options: HostEventRouterOptions) {
     this.host = options.host;
@@ -586,6 +713,7 @@ export class HostEventRouter implements IHostEventRouter {
     this.onFillRunEnded = options.onFillRunEnded;
     this.onNotice = options.onNotice;
     this.onManualOptimizationReview = options.onManualOptimizationReview;
+    this.onOptimizationApplied = options.onOptimizationApplied;
     this.onBeforeGenerationInitCheck = options.onBeforeGenerationInitCheck;
     this.getDocument = options.getDocument;
     this.clock = options.clock ?? SYSTEM_CLOCK;
@@ -598,6 +726,11 @@ export class HostEventRouter implements IHostEventRouter {
       0,
       Math.floor(options.materializationRetryDelayMs ?? DEFAULT_MATERIALIZATION_RETRY_DELAY_MS),
     );
+    this.endedDebounceMs = Math.max(
+      0,
+      Math.floor(options.endedDebounceMs ?? DEFAULT_ENDED_DEBOUNCE_MS),
+    );
+    this.timerAdapter = options.timer;
     this.sleep = options.sleep ?? defaultSleep;
     this.explicitEventTypes = options.eventTypes;
     this.getWindow = options.getWindow;
@@ -657,6 +790,142 @@ export class HostEventRouter implements IHostEventRouter {
     this.stoppedSendRetry = false;
   }
 
+  /** Late-bound notice handler (Wave-4 UI/toast attaches here without reconstructing the router). */
+  setNoticeHandler(handler: RouterNoticeHandler | null | undefined): void {
+    this.onNotice = handler ?? undefined;
+  }
+
+  registerNoticeHandler(handler: RouterNoticeHandler | null | undefined): void {
+    this.setNoticeHandler(handler);
+  }
+
+  /** Late-bound manual optimization review handler (confirm-diff UI). */
+  setManualOptimizationReviewHandler(handler: ManualOptimizationReviewHandler | null | undefined): void {
+    this.onManualOptimizationReview = handler ?? undefined;
+  }
+
+  registerManualOptimizationReviewHandler(handler: ManualOptimizationReviewHandler | null | undefined): void {
+    this.setManualOptimizationReviewHandler(handler);
+  }
+
+  setOptimizationAppliedHandler(
+    handler: HostEventRouterOptions['onOptimizationApplied'] | null | undefined,
+  ): void {
+    this.onOptimizationApplied = handler ?? undefined;
+  }
+
+  private notify(level: RouterNoticeLevel, message: string, title: string): void {
+    try {
+      this.onNotice?.(level, message, title);
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] onNotice handler failed: ${errorMessage(error)}`);
+    }
+  }
+
+  private processedFloorKey(chatId: string | null, isolationKey: string, floorIndex: number): string {
+    return `${chatId ?? ''}\u0000${isolationKey}\u0000${floorIndex}`;
+  }
+
+  /** Key of the latest AI floor in the current chat (MVU rerun wiring). */
+  getLatestFloorKey(): string | null {
+    try {
+      const chat = this.host.getChat();
+      for (let i = chat.length - 1; i >= 0; i -= 1) {
+        const msg = chat[i];
+        if (msg && isAiFloor(msg)) {
+          return this.processedFloorKey(this.host.getChatId(), this.settings.getActiveIsolationCode(), i);
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  hasProcessedFloor(floorKey: string, includeOptimization: boolean): boolean {
+    const rec = this.processedFloors.get(floorKey);
+    if (!rec) return false;
+    return includeOptimization ? (rec.optimizationDone || rec.fillDone) : rec.fillDone;
+  }
+
+  clearProcessedFloor(floorKey: string, includeOptimization: boolean): void {
+    const rec = this.processedFloors.get(floorKey);
+    if (!rec) return;
+    if (includeOptimization) {
+      rec.optimizationDone = false;
+    }
+    rec.fillDone = false;
+    if (!rec.optimizationDone && !rec.fillDone) {
+      this.processedFloors.delete(floorKey);
+    }
+  }
+
+  /** MVU late-analysis rerun entry: re-runs the ended chain without consuming a generation pairing. */
+  async rerunProcessedFloor(): Promise<void> {
+    if (this.disposed) return;
+    if (this.pendingEnded) {
+      await this.pendingEnded.promise;
+      return;
+    }
+    await this.executeGenerationEnded({
+      capturedEpoch: this.epochGuard.current(),
+      capturedChatId: this.host.getChatId(),
+      capturedIsolation: this.settings.getActiveIsolationCode(),
+      paired: undefined,
+      extractedType: null,
+      isRerun: true,
+      generationSeq: this.foregroundGenerationSeq,
+    });
+  }
+
+  private isRecentUserSendIntent(): boolean {
+    if (this.userSendIntentConsumed) return false;
+    if (this.lastUserSendAt <= 0) return false;
+    return this.clock.now() - this.lastUserSendAt <= USER_SEND_INTENT_TTL_MS;
+  }
+
+  private hasUserSendEvidence(): boolean {
+    return this.lastUserSendAt > 0 || this.lastUserMessageIndex >= 0;
+  }
+
+  private waitEndedDebounce(state: PendingEndedState): Promise<void> {
+    if (this.endedDebounceMs <= 0) return Promise.resolve();
+    const ms = this.endedDebounceMs;
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      state.resolveWait = finish;
+      // Race the platform timer and the injected timer adapter (both ~ms in
+      // production). Deliberately NOT the injected `sleep`: that hook is the
+      // materialization-retry delay, and conflating the two would corrupt
+      // retry budgeting/counting for callers that observe it.
+      try {
+        globalThis.setTimeout(finish, ms);
+      } catch {
+        finish();
+      }
+      if (this.timerAdapter) {
+        try {
+          this.timerAdapter.setTimeout(finish, ms);
+        } catch {
+          // Platform timer path still settles the wait.
+        }
+      }
+    });
+  }
+
+  private cancelPendingEnded(): void {
+    const pending = this.pendingEnded;
+    if (pending) {
+      pending.cancelled = true;
+      pending.resolveWait();
+    }
+  }
+
   isRetryOfStoppedSend(type: unknown): boolean {
     if (!this.stoppedSendRetry) return false;
     const norm = typeof type === 'string' ? type.trim().toLowerCase() : '';
@@ -702,6 +971,7 @@ export class HostEventRouter implements IHostEventRouter {
     const onClick = (event: Event): void => {
       if (isRecordWithId(event.target, 'send_but')) {
         this.lastUserSendAt = this.clock.now();
+        this.userSendIntentConsumed = false;
       }
     };
     const onKeydown = (event: Event): void => {
@@ -710,6 +980,7 @@ export class HostEventRouter implements IHostEventRouter {
       if (ke.key !== 'Enter' && ke.key !== 'NumpadEnter') return;
       if (isRecordWithId(event.target, 'send_textarea')) {
         this.lastUserSendAt = this.clock.now();
+        this.userSendIntentConsumed = false;
       }
     };
 
@@ -775,6 +1046,7 @@ export class HostEventRouter implements IHostEventRouter {
       return this.handleGenerationEnded(data);
     }, { priority: 'first' });
     subscribe('MESSAGE_DELETED', () => {
+      this.cancelPendingEnded();
       if (this.regenerateAwaitingDeletion) {
         this.regenerateAwaitingDeletion = false;
         this.mutationScheduler.cancel();
@@ -797,7 +1069,19 @@ export class HostEventRouter implements IHostEventRouter {
     this.running = false;
     this.mutationScheduler.cancel();
     this.pendingMutationReason = null;
+    this.cancelPendingEnded();
+    this.activePreGenAbort?.abort();
+    this.activePreGenAbort = null;
+    this.activeCompressionAbort?.abort();
+    this.activeCompressionAbort = null;
     this.abortActiveFill();
+    try {
+      if (typeof this.mvuGate?.dispose === 'function') {
+        this.mvuGate.dispose();
+      }
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] MvuAnalysisGate.dispose failed: ${errorMessage(error)}`);
+    }
     void this.restoreActiveGreenlights();
 
     const cleanups = this.unsubscribers;
@@ -830,6 +1114,11 @@ export class HostEventRouter implements IHostEventRouter {
     const extraMeta: Record<string, unknown> = {};
 
     try {
+      this.cancelPendingEnded();
+      this.activePreGenAbort?.abort();
+      this.activePreGenAbort = null;
+      this.activeCompressionAbort?.abort();
+      this.activeCompressionAbort = null;
       this.plot.abortActiveRun();
       this.optimization.stopAutoCompression();
       this.optimization.cancelContentOptimization?.('chat_changed');
@@ -851,6 +1140,15 @@ export class HostEventRouter implements IHostEventRouter {
       this.sheetLastTrackedAiFloor.clear();
       this.lastCompressedRowHashes.clear();
       this.pendingFillRerun = false;
+      this.pendingFillContext = null;
+      this.lastUserSendAt = 0;
+      this.lastUserMessageIndex = -1;
+      this.userSendIntentConsumed = false;
+      this.selfHostStopAt = 0;
+      this.processedFloors.clear();
+      this.lastAiFloorSignature = null;
+      this.lastAgentApprovals = null;
+      this.ambiguousEndedQuarantineUntil = 0;
 
       this.mvuGate?.resetChat(resolvedChatId);
       this.continuationBridge?.invalidateChat(resolvedChatId ?? undefined);
@@ -913,6 +1211,7 @@ export class HostEventRouter implements IHostEventRouter {
   async handleMessageSent(messageIndex?: number): Promise<void> {
     if (this.disposed) return;
     this.lastUserSendAt = this.clock.now();
+    this.userSendIntentConsumed = false;
     if (messageIndex !== undefined) {
       this.lastUserMessageIndex = messageIndex;
     }
@@ -924,40 +1223,71 @@ export class HostEventRouter implements IHostEventRouter {
     if (isDryRunFlag(type, params, dryRun)) return;
     if (paramsRec && paramsRec['_qrf_processed_by_hook']) return;
     if (isQuietLikeGeneration(type, params)) return;
-    if (paramsRec && paramsRec['automatic_trigger'] === true) return;
     if (paramsRec && paramsRec['agentResume'] === true) return;
 
     const genType = extractGenerationType(type, params);
-    if (genType === 'swipe' || genType === 'impersonate' || genType === 'agent_resume' || genType === 'quiet') {
+    const isAutomaticTrigger = paramsRec !== null && paramsRec['automatic_trigger'] === true;
+
+    const retryOfStoppedSend = this.isRetryOfStoppedSend(genType);
+    // Every non-dry-run/non-quiet/non-automatic foreground generation consumes a
+    // pending stopped-send retry marker (including swipe/impersonate/agent-resume),
+    // so a later plain regenerate is never misread as that retry.
+    if (!isAutomaticTrigger) {
+      this.clearStoppedSendRetry();
+    }
+    if (genType === 'impersonate' || genType === 'agent_resume' || genType === 'quiet') {
       return;
     }
 
-    const retryOfStoppedSend = this.isRetryOfStoppedSend(genType);
-    this.clearStoppedSendRetry();
-    if (genType === 'regenerate' && !retryOfStoppedSend) {
-      return;
-    }
+    // Re-entrancy: never run two pre-generation pipelines concurrently.
+    if (this.planningInFlight) return;
+    const isReuseType = genType === 'regenerate' || genType === 'swipe' || genType === 'continue' || isAutomaticTrigger;
 
     const capturedEpoch = this.epochGuard.current();
     const capturedChatId = this.host.getChatId();
     const capturedIsolation = this.settings.getActiveIsolationCode();
+    const preGenAbort = new AbortController();
+    this.activePreGenAbort?.abort();
+    this.activePreGenAbort = preGenAbort;
     const isScopeActive = (): boolean =>
       !this.disposed
+      && !preGenAbort.signal.aborted
       && this.epochGuard.isCurrent(capturedEpoch)
       && this.host.getChatId() === capturedChatId
       && this.settings.getActiveIsolationCode() === capturedIsolation;
 
     const span = this.tracer.startSpan('event.generation_after_commands', { genType });
-    const extraMeta: Record<string, unknown> = { epoch: capturedEpoch };
+    const extraMeta: Record<string, unknown> = { epoch: capturedEpoch, genType, isReuseType, retryOfStoppedSend };
 
     let disguise: PlotPendingDisguiseHandle | null = null;
     const pendingTextInBox = this.host.getSendTextareaValue?.() ?? '';
     let textForHost = pendingTextInBox;
+    this.planningInFlight = true;
+
+    // Scope-loss during pre-send must stop the host generation (never silently
+    // return and let the host send stale input into the new chat).
+    const abortSendForLostScope = (): void => {
+      if (this.disposed) return;
+      if (this.wasStoppedByUser || preGenAbort.signal.aborted) {
+        this.notify('warning', '本次生成已停止，输入已保留，可重新发送。', '生成已停止');
+        return;
+      }
+      this.stopHostGenerationInternally();
+      this.markStoppedSendForRetry();
+      this.notify(
+        'error',
+        '召回期间聊天已切换或重载，本次生成已停止。请重新发送。',
+        '发送已停止',
+      );
+    };
 
     try {
       if (this.onBeforeGenerationInitCheck) {
         await this.onBeforeGenerationInitCheck({ generationType: genType, chatId: capturedChatId });
-        if (!isScopeActive()) return;
+        if (!isScopeActive()) {
+          abortSendForLostScope();
+          return;
+        }
       }
 
       const snapshot = this.settings.getSnapshot();
@@ -966,12 +1296,26 @@ export class HostEventRouter implements IHostEventRouter {
       const pendingDisguiseEnabled = plotSection?.['pendingDisguiseEnabled'] === true;
 
       const flightActive = isFlightModeActive(this.table);
+      // Fresh user-send gating: regenerate/swipe/continue (and automatic triggers)
+      // reuse prior approvals instead of re-running recall/planning; a stale
+      // recorded send intent (evidence exists but older than the TTL, or already
+      // consumed) likewise blocks planning/vector. Hosts that never recorded a
+      // send intent keep the legacy direct-call behaviour.
+      const freshUserSend = retryOfStoppedSend || this.isRecentUserSendIntent();
+      const staleRecordedSend = !retryOfStoppedSend
+        && this.hasUserSendEvidence()
+        && !freshUserSend;
+      const planningAllowed = !isReuseType || retryOfStoppedSend;
+      const vectorAllowed = !staleRecordedSend && (genType !== 'continue' || retryOfStoppedSend);
       const shouldRunVector = !flightActive
+        && vectorAllowed
         && snapshot.globalMeta.summaryVectorIndexModeGlobal === true
         && !this.recall.shouldPauseVectorAutoRecall();
 
-      const standaloneActive = !flightActive && this.recall.isStandaloneActive();
+      const standaloneActive = !flightActive && planningAllowed && !staleRecordedSend && this.recall.isStandaloneActive();
       const plotEnabled = !flightActive
+        && planningAllowed
+        && !staleRecordedSend
         && snapshot.globalMeta.plotEnabledGlobal === true
         && (plotSection === null || plotSection['enabled'] !== false);
       const shouldRunPlanning = standaloneActive || plotEnabled;
@@ -980,6 +1324,9 @@ export class HostEventRouter implements IHostEventRouter {
       if (!shouldRunVector && !shouldRunPlanning && !shouldRunAgent) {
         extraMeta['mode'] = flightActive ? 'flight_mode_skip' : 'noop';
         return;
+      }
+      if (staleRecordedSend) {
+        extraMeta['freshSendSkipped'] = 'stale_or_consumed_user_send_intent';
       }
 
       const chatAtStart = this.host.getChat();
@@ -1027,29 +1374,47 @@ export class HostEventRouter implements IHostEventRouter {
 
         beginDisguiseIfAllowed(SUMMARY_RECALL_PENDING_NOTICE, pendingTextInBox);
 
+        const chronicleRowCount = countChronicleRows(this.table.getCatalog());
+        const minRows = this.vector.getConfig().summaryIndexKeywordMinRows;
         if (!capturedChatId) {
           extraMeta['vectorSkipped'] = 'missing_chat_id';
+        } else if (
+          chronicleRowCount !== undefined
+          && typeof minRows === 'number'
+          && minRows > 0
+          && chronicleRowCount < minRows
+        ) {
+          // Below the configured minimum: skip embedding entirely (never stop the send).
+          extraMeta['vectorSkipped'] = 'below_min_rows';
         } else {
           try {
             const vecResult = await this.vector.search({
               chatId: capturedChatId,
               isolationKey: capturedIsolation,
               query: vectorQuery,
+              signal: preGenAbort.signal,
             });
             extraMeta['vectorHitCount'] = vecResult.hits.length;
-            if (!isScopeActive()) return;
+            if (!isScopeActive()) {
+              abortSendForLostScope();
+              return;
+            }
 
             if (!vecResult.ok && !vecResult.pausedByRecall) {
               this.stopHostGenerationInternally();
               this.markStoppedSendForRetry();
-              this.onNotice?.('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
+              this.notify('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
               extraMeta['vectorStopped'] = true;
               return;
             }
 
             if (vecResult.ok && hasCrossfireWriter(this.vector)) {
               const targetBook = await this.resolveWorldbookAutoSyncTarget();
-              if (targetBook && isScopeActive()) {
+              if (!isScopeActive()) {
+                abortSendForLostScope();
+                return;
+              }
+              if (targetBook) {
                 const catalog = this.table.getCatalog();
                 const recentFixedCount = this.vector.getConfig().recentFixedInjectCount ?? 0;
                 const recentFixedRows = extractRecentFixedChronicleRows(catalog, recentFixedCount);
@@ -1060,21 +1425,28 @@ export class HostEventRouter implements IHostEventRouter {
                   totalRowCount: countChronicleRows(catalog),
                 });
                 extraMeta['crossfireIndexOk'] = writeRes.ok;
+                if (!isScopeActive()) {
+                  abortSendForLostScope();
+                  return;
+                }
                 if (!writeRes.ok && writeRes.skippedReason !== 'worldbook_unavailable') {
                   this.stopHostGenerationInternally();
                   this.markStoppedSendForRetry();
-                  this.onNotice?.('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
+                  this.notify('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
                   extraMeta['vectorStopped'] = true;
                   return;
                 }
               }
             }
           } catch (error: unknown) {
-            if (!isScopeActive()) return;
+            if (!isScopeActive()) {
+              abortSendForLostScope();
+              return;
+            }
             this.logger.warn(`[HostEventRouter] Crossfire vector recall failed: ${errorMessage(error)}`);
             this.stopHostGenerationInternally();
             this.markStoppedSendForRetry();
-            this.onNotice?.('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
+            this.notify('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
             extraMeta['vectorStopped'] = true;
             return;
           }
@@ -1083,7 +1455,9 @@ export class HostEventRouter implements IHostEventRouter {
 
       // ── Step 2: Planning slot (standalone recall OR plot progression) ──
       let userInputForAgent = pendingTextInBox;
-      const recentMessages = collectRecentMessages(this.host.getChat());
+      const chatForContext = this.host.getChat();
+      const recentAiMessages = collectRecentAiMessages(chatForContext);
+      const recentMessages = collectRecentMessages(chatForContext);
       if (shouldRunPlanning) {
         const catalog = this.table.getCatalog();
         const runPlanning = async (userInput: string): Promise<{
@@ -1098,15 +1472,37 @@ export class HostEventRouter implements IHostEventRouter {
             extraMeta['mode'] = 'standalone_recall';
             const recallResult = await this.recall.runRecall({
               userInput,
-              recentMessages,
+              recentMessages: recentAiMessages,
               catalog,
+              signal: preGenAbort.signal,
             });
             extraMeta['recallStatus'] = recallResult.status;
+            const recallDetail = recallResult as unknown as {
+              readonly skipped?: boolean;
+              readonly warning?: string;
+              readonly skipReason?: string;
+            };
             if (recallResult.status === 'aborted') {
               return { action: 'aborted', manual: true, restoreText: userInput };
             }
+            // Missing/empty chronicle (skipped/empty/disabled) proceeds smoothly:
+            // the user's message goes out as-is, never a stop + floor deletion.
+            if (
+              recallDetail.skipped === true
+              || recallResult.status === 'empty'
+              || recallResult.status === 'disabled'
+              || (recallResult.status as string) === 'skipped'
+            ) {
+              if (recallDetail.warning) {
+                this.notify('warning', recallDetail.warning, '决策召回');
+              }
+              return { action: 'skipped' };
+            }
             if (recallResult.status === 'error') {
               return { action: 'failed', apiRetriesExhausted: true, restoreText: userInput };
+            }
+            if (recallDetail.warning && recallResult.formattedBlock.trim().length > 0) {
+              this.notify('warning', recallDetail.warning, '决策召回');
             }
             if (recallResult.formattedBlock.trim().length > 0) {
               return {
@@ -1120,14 +1516,32 @@ export class HostEventRouter implements IHostEventRouter {
           }
 
           extraMeta['mode'] = 'plot_progression';
-          const wbConfig = buildWorldbookReadConfigFromSections(sections);
-          const wbMatchText = [userInput, ...recentMessages].join('\n');
-          const wbContext = await this.worldbook.collectWorldbookContext(wbConfig, wbMatchText);
+          // Do NOT force a single global worldbookText: the plot domain collects
+          // per task (its resolver reads plotSettings.plotWorldbookConfig with
+          // top-level fallback) and produces distinct $1 / $9 texts per task.
+          // Recent context here is AI-only, narrowed by the active preset's
+          // contextTurns + extract/exclude rules when a preset is readable.
+          let plotRecentMessages: readonly string[] = recentAiMessages;
+          try {
+            const preset = typeof this.plot.getActivePreset === 'function'
+              ? this.plot.getActivePreset()
+              : undefined;
+            if (preset) {
+              const filtered = filterRecentMessagesForContext(recentAiMessages, {
+                contextTurns: preset.contextTurns,
+                contextExtractRules: preset.contextExtractRules,
+                contextExcludeRules: preset.contextExcludeRules,
+              });
+              if (filtered) plotRecentMessages = filtered;
+            }
+          } catch {
+            // Preset unreadable: the domain re-derives $7 from host chat itself.
+          }
           const plotResult = await this.plot.runPlotProgression({
             userInput,
-            recentMessages,
-            worldbookText: wbContext.formattedText,
+            recentMessages: plotRecentMessages,
             catalog,
+            signal: preGenAbort.signal,
           });
           extraMeta['plotStatus'] = plotResult.status;
           if (plotResult.status === 'aborted') {
@@ -1153,6 +1567,11 @@ export class HostEventRouter implements IHostEventRouter {
         };
 
         const chatNow = this.host.getChat();
+        if (chatNow.length === 0) {
+          // Empty chat: nothing to plan against (matches baseline early return).
+          extraMeta['planningSkipped'] = 'empty_chat';
+          this.userSendIntentConsumed = true;
+        } else {
         const lastIndex = chatNow.length - 1;
         const lastMessage = lastIndex >= 0 ? chatNow[lastIndex] : undefined;
 
@@ -1161,7 +1580,10 @@ export class HostEventRouter implements IHostEventRouter {
           const originalMessage = String(lastMessage.mes ?? '');
           userInputForAgent = originalMessage;
           const s1 = await runPlanning(originalMessage);
-          if (!isScopeActive()) return;
+          if (!isScopeActive()) {
+            abortSendForLostScope();
+            return;
+          }
 
           if (s1.action === 'planned' && s1.finalMessage !== undefined) {
             if (paramsRec) paramsRec['prompt'] = s1.finalMessage;
@@ -1179,6 +1601,14 @@ export class HostEventRouter implements IHostEventRouter {
             || (s1.action === 'failed' && (s1.apiRetriesExhausted === true || s1.blocked === true))
           ) {
             this.stopHostGenerationInternally();
+            this.markStoppedSendForRetry();
+            this.notify(
+              'error',
+              s1.action === 'aborted'
+                ? '剧情推进已取消，本次生成已停止。请重新发送。'
+                : '剧情推进失败，本次生成已停止。已保留你的输入，可稍后重新发送。',
+              '剧情推进',
+            );
             try {
               const latestChat = this.host.getChat();
               const latestTail = latestChat.length > 0 ? latestChat[latestChat.length - 1] : undefined;
@@ -1214,7 +1644,10 @@ export class HostEventRouter implements IHostEventRouter {
           }
 
           const s2 = await runPlanning(textInBox);
-          if (!isScopeActive()) return;
+          if (!isScopeActive()) {
+            abortSendForLostScope();
+            return;
+          }
 
           if (s2.action === 'planned' && s2.finalMessage !== undefined) {
             const hasStrategy2Target = typeof this.host.setSendTextareaValue === 'function' || paramsRec !== null;
@@ -1236,11 +1669,27 @@ export class HostEventRouter implements IHostEventRouter {
           ) {
             this.stopHostGenerationInternally();
             this.markStoppedSendForRetry();
+            this.notify(
+              'error',
+              s2.action === 'aborted'
+                ? '剧情推进已取消，本次生成已停止。请重新发送。'
+                : '剧情推进失败，本次生成已停止。已保留你的输入，可稍后重新发送。',
+              '剧情推进',
+            );
             return;
           }
         }
+        } // close non-empty chat
 
-        this.lastUserSendAt = 0;
+        // Consume the recorded send intent so a duplicate/programmatic
+        // GENERATION_AFTER_COMMANDS for the same send cannot re-run planning.
+        this.userSendIntentConsumed = true;
+      }
+
+      // When planning did not run (regenerate/swipe/continue reuse turns, or
+      // planning disabled), the agent input is the latest user floor itself.
+      if (!userInputForAgent && lastIsUserFloor && typeof lastAtStart?.mes === 'string' && lastAtStart.mes.length > 0) {
+        userInputForAgent = lastAtStart.mes;
       }
 
       // ── Step 3: Agent worldbook control (supports manual worldbookScope) ──
@@ -1251,12 +1700,22 @@ export class HostEventRouter implements IHostEventRouter {
           recentContext: recentMessages.join('\n'),
           extraMeta,
           isScopeActive,
+          reuseType: isReuseType && !retryOfStoppedSend,
+          signal: preGenAbort.signal,
+          capturedChatId,
+          capturedIsolation,
         });
+      } else if (shouldRunAgent && !isScopeActive()) {
+        abortSendForLostScope();
       }
     } catch (error: unknown) {
       extraMeta['error'] = errorMessage(error);
       this.logger.error(`[HostEventRouter] handleGenerationAfterCommands failed: ${errorMessage(error)}`);
     } finally {
+      this.planningInFlight = false;
+      if (this.activePreGenAbort === preGenAbort) {
+        this.activePreGenAbort = null;
+      }
       (disguise as PlotPendingDisguiseHandle | null)?.release(textForHost);
       span.end(extraMeta);
     }
@@ -1268,40 +1727,114 @@ export class HostEventRouter implements IHostEventRouter {
     readonly recentContext: string;
     readonly extraMeta: Record<string, unknown>;
     readonly isScopeActive: () => boolean;
+    readonly reuseType?: boolean;
+    readonly signal?: AbortSignal;
+    readonly capturedChatId?: string | null;
+    readonly capturedIsolation?: string;
   }): Promise<void> {
+    const capturedChatId = params.capturedChatId !== undefined ? params.capturedChatId : this.host.getChatId();
+    const capturedIsolation = params.capturedIsolation ?? this.settings.getActiveIsolationCode();
+
+    // Regenerate/swipe/continue: re-apply the previous turn's approvals for the
+    // same chat/isolation/user-floor instead of losing every controlled entry.
+    const userFloorKey = `${hashContent(params.userInput)}:${params.userInput.length}`;
+    if (params.reuseType && this.lastAgentApprovals
+      && this.lastAgentApprovals.chatId === capturedChatId
+      && this.lastAgentApprovals.isolationKey === capturedIsolation
+      && this.lastAgentApprovals.userFloorKey === userFloorKey) {
+      const approvals = this.lastAgentApprovals;
+      this.completionCompat?.setTurnBlockedWorldbookKeys(new Set(approvals.blockedKeys));
+      params.extraMeta['agentDecisionOk'] = true;
+      params.extraMeta['agentReusedApprovals'] = true;
+      if (approvals.selectedEntries.length > 0 && hasAgentGreenlightHost(this.worldbook)) {
+        if (typeof this.worldbook.grantTemporaryGreenlights === 'function') {
+          await this.restoreActiveGreenlights();
+          const granted = await this.worldbook.grantTemporaryGreenlights(approvals.selectedEntries);
+          this.activeGreenlightSnapshots = granted;
+          params.extraMeta['agentGreenlightsGranted'] = granted.length;
+        } else if (approvals.promptBlock) {
+          this.completionCompat?.setTurnPromptInjection(approvals.promptBlock);
+        }
+      }
+      return;
+    }
+
     const bookNames = await this.resolveAgentScopeBookNames(params.sections);
     if (bookNames.length === 0) return;
+    if (!params.isScopeActive()) return;
 
     try {
       const decision = await this.worldbook.evaluateAgentDecision({
         userInput: params.userInput,
         recentContext: params.recentContext,
         bookNames,
+        signal: params.signal,
       });
       params.extraMeta['agentDecisionOk'] = decision.ok;
+      params.extraMeta['agentGreenlightGranted'] = decision.greenlightGranted;
       if (!params.isScopeActive()) return;
 
       if (!decision.ok) {
         await this.restoreActiveGreenlights();
+        this.completionCompat?.setTurnBlockedWorldbookKeys(new Set<string>());
+        if (decision.error) {
+          this.notify('warning', decision.error, 'Agent 世界书');
+        }
         return;
       }
 
-      const selectedKeys = new Set<string>(
-        decision.selectedEntries.map(item => `${item.bookName}\u0000${String(item.entry.uid).trim()}`),
-      );
+      if (decision.greenlightGranted === false) {
+        // The model explicitly withheld this turn: restore native worldbook
+        // state, grant nothing, and tell the user.
+        await this.restoreActiveGreenlights();
+        this.completionCompat?.setTurnBlockedWorldbookKeys(new Set<string>());
+        this.lastAgentApprovals = {
+          chatId: capturedChatId,
+          isolationKey: capturedIsolation,
+          userFloorKey,
+          selectedEntries: [],
+          blockedKeys: new Set<string>(),
+        };
+        this.notify('warning', decision.reasoning ?? 'Agent 世界书判定：本轮不放行受控条目，已恢复原生世界书。', 'Agent 世界书');
+        return;
+      }
+
+      const selectedKeys = new Set<string>();
+      for (const item of decision.selectedEntries) {
+        const uid = String(item.entry.uid).trim();
+        selectedKeys.add(`${item.bookName}\u0000${uid}`);
+        // Also index by the trimmed book name so scope-name variants match.
+        selectedKeys.add(`${item.bookName.trim()}\u0000${uid}`);
+      }
       const blockedKeys = new Set<string>();
       for (const bookName of bookNames) {
-        const entries = await this.host.getWorldbookEntries(bookName);
-        for (const entry of entries) {
-          if (!parseSkillMeta(entry.comment)) continue;
-          const key = `${bookName}\u0000${String(entry.uid).trim()}`;
-          if (!selectedKeys.has(key)) {
-            blockedKeys.add(key);
+        const resolvedName = await this.resolveRawBookName(bookName);
+        const entryBooks = resolvedName && resolvedName !== bookName ? [resolvedName, bookName] : [bookName];
+        const seenUids = new Set<string>();
+        for (const entryBook of entryBooks) {
+          let entries: Awaited<ReturnType<IHostGateway['getWorldbookEntries']>> = [];
+          try {
+            entries = await this.host.getWorldbookEntries(entryBook);
+          } catch {
+            entries = [];
           }
+          for (const entry of entries) {
+            if (!parseSkillMeta(entry.comment)) continue;
+            const uid = String(entry.uid).trim();
+            if (seenUids.has(uid)) continue;
+            seenUids.add(uid);
+            const realKey = `${resolvedName ?? bookName}\u0000${uid}`;
+            const originalKey = `${bookName}\u0000${uid}`;
+            if (!selectedKeys.has(realKey) && !selectedKeys.has(originalKey)) {
+              blockedKeys.add(realKey);
+            }
+          }
+          if (!params.isScopeActive()) return;
         }
       }
       this.completionCompat?.setTurnBlockedWorldbookKeys(blockedKeys);
 
+      let promptBlock: string | undefined;
       if (decision.selectedEntries.length > 0 && hasAgentGreenlightHost(this.worldbook)) {
         if (typeof this.worldbook.grantTemporaryGreenlights === 'function') {
           await this.restoreActiveGreenlights();
@@ -1310,15 +1843,35 @@ export class HostEventRouter implements IHostEventRouter {
           params.extraMeta['agentGreenlightsGranted'] = granted.length;
         } else if (typeof this.worldbook.buildSelectedEntriesPromptBlock === 'function') {
           const block = this.worldbook.buildSelectedEntriesPromptBlock(decision.selectedEntries);
+          promptBlock = block;
           if (block.trim().length > 0) {
             this.completionCompat?.setTurnPromptInjection(block);
           }
         }
       }
+
+      this.lastAgentApprovals = {
+        chatId: capturedChatId,
+        isolationKey: capturedIsolation,
+        userFloorKey,
+        selectedEntries: decision.selectedEntries,
+        blockedKeys: new Set(blockedKeys),
+        ...(promptBlock !== undefined ? { promptBlock } : {}),
+      };
     } catch (error: unknown) {
       params.extraMeta['agentError'] = errorMessage(error);
       this.logger.warn(`[HostEventRouter] Agent worldbook control failed; restoring native state: ${errorMessage(error)}`);
       await this.restoreActiveGreenlights();
+    }
+  }
+
+  private async resolveRawBookName(bookName: string): Promise<string | null> {
+    try {
+      if (typeof this.host.resolveRawWorldbookName !== 'function') return null;
+      const resolved = await this.host.resolveRawWorldbookName(bookName);
+      return typeof resolved === 'string' && resolved.trim().length > 0 ? resolved : null;
+    } catch {
+      return null;
     }
   }
 
@@ -1352,25 +1905,145 @@ export class HostEventRouter implements IHostEventRouter {
     return bookNames;
   }
 
+  /**
+   * Resolves the generation pairing for an ENDED event (baseline semantics):
+   * dry-run entries never enter the queue; a single active context pairs
+   * directly; multiple active contexts pair only on an exact type match,
+   * otherwise the ended is ambiguous and fails closed with a quarantine window.
+   */
+  private resolveGenerationPairing(extractedType: string | null): {
+    paired: ActiveGenerationEntry | undefined;
+    ambiguous: boolean;
+  } {
+    // Drop any legacy dry-run entries defensively (new STARTEDs never push them).
+    for (let i = this.activeGenerations.length - 1; i >= 0; i -= 1) {
+      if (this.activeGenerations[i]?.dryRun === true) {
+        this.activeGenerations.splice(i, 1);
+      }
+    }
+    if (this.activeGenerations.length === 0) {
+      return { paired: undefined, ambiguous: false };
+    }
+    if (this.activeGenerations.length === 1) {
+      const [paired] = this.activeGenerations.splice(0, 1);
+      return { paired, ambiguous: false };
+    }
+    if (extractedType !== null) {
+      const matchIndex = this.activeGenerations.findIndex(entry => entry.type === extractedType);
+      if (matchIndex >= 0) {
+        const [paired] = this.activeGenerations.splice(matchIndex, 1);
+        return { paired, ambiguous: false };
+      }
+    }
+    this.activeGenerations.length = 0;
+    this.ambiguousEndedQuarantineUntil = this.clock.now() + 2_000;
+    return { paired: undefined, ambiguous: true };
+  }
+
   async handleGenerationEnded(generationData?: unknown): Promise<void> {
     if (this.disposed) return;
-    const span = this.tracer.startSpan('event.generation_ended');
-    const extraMeta: Record<string, unknown> = {};
+    if (this.pendingEnded) {
+      // Coalesce duplicate ENDEDs dispatched inside the debounce window.
+      return this.pendingEnded.promise;
+    }
 
-    const paired = this.activeGenerations.shift();
-    const resolvedGenType = extractGenerationType(generationData) ?? paired?.type ?? null;
+    // Capture epoch/chat/isolation and resolve pairing BEFORE any await, so a
+    // chat switch during the debounce or MVU wait can never retarget this chain.
+    const capturedEpoch = this.epochGuard.current();
+    const capturedChatId = this.host.getChatId();
+    const capturedIsolation = this.settings.getActiveIsolationCode();
+    const generationSeq = this.foregroundGenerationSeq;
+    const extractedType = extractGenerationType(generationData);
+    const { paired, ambiguous } = this.resolveGenerationPairing(extractedType);
+
+    let resolveOuter!: () => void;
+    const promise = new Promise<void>(resolve => {
+      resolveOuter = resolve;
+    });
+    const state: PendingEndedState = {
+      promise,
+      resolveWait: () => undefined,
+      cancelled: false,
+      epoch: capturedEpoch,
+      generationSeq,
+    };
+    this.pendingEnded = state;
+    void (async (): Promise<void> => {
+      try {
+        await this.waitEndedDebounce(state);
+        if (this.pendingEnded === state) {
+          this.pendingEnded = null;
+        }
+        await this.executeGenerationEnded({
+          capturedEpoch,
+          capturedChatId,
+          capturedIsolation,
+          paired,
+          extractedType,
+          ambiguous,
+          isRerun: false,
+          generationSeq,
+          cancelled: state.cancelled,
+        });
+      } finally {
+        resolveOuter();
+      }
+    })();
+    return promise;
+  }
+
+  private async executeGenerationEnded(args: {
+    readonly capturedEpoch: EpochToken;
+    readonly capturedChatId: string | null;
+    readonly capturedIsolation: string;
+    readonly paired: ActiveGenerationEntry | undefined;
+    readonly extractedType: string | null;
+    readonly ambiguous?: boolean;
+    readonly isRerun?: boolean;
+    readonly fillOnly?: boolean;
+    readonly generationSeq: number;
+    readonly cancelled?: boolean;
+  }): Promise<void> {
+    if (this.disposed) return;
+    const span = this.tracer.startSpan('event.generation_ended');
+    const extraMeta: Record<string, unknown> = { epoch: args.capturedEpoch };
+    const { capturedEpoch, capturedChatId, capturedIsolation, paired } = args;
+    const resolvedGenType = args.extractedType ?? paired?.type ?? null;
+    const isScopeCurrent = (): boolean =>
+      !this.disposed
+      && this.epochGuard.isCurrent(capturedEpoch)
+      && this.host.getChatId() === capturedChatId
+      && this.settings.getActiveIsolationCode() === capturedIsolation
+      && (args.isRerun === true || this.foregroundGenerationSeq === args.generationSeq);
+
     this.completionCompat?.clearTurnInjections();
-    await this.restoreActiveGreenlights();
 
     try {
+      if (args.cancelled === true) {
+        extraMeta['skipped'] = 'cancelled_pending_ended';
+        return;
+      }
       if (paired?.dryRun === true) {
         extraMeta['skipped'] = 'dry_run';
         return;
       }
-
+      if (args.ambiguous === true) {
+        extraMeta['skipped'] = 'ambiguous_generation_pairing';
+        return;
+      }
+      // Post-stop recheck: TT dispatches GENERATION_STOPPED after ENDED, so the
+      // stopped flag is only authoritative after the debounce window.
       if (this.wasStoppedByUser) {
         this.wasStoppedByUser = false;
         extraMeta['skipped'] = 'stopped_by_user';
+        return;
+      }
+      if (!isScopeCurrent()) {
+        extraMeta['skipped'] = 'epoch_stale_or_disposed';
+        return;
+      }
+      if (this.clock.now() < this.ambiguousEndedQuarantineUntil && !args.isRerun) {
+        extraMeta['skipped'] = 'ambiguous_generation_quarantine';
         return;
       }
 
@@ -1380,11 +2053,26 @@ export class HostEventRouter implements IHostEventRouter {
         return;
       }
 
-      const chatId = this.host.getChatId() ?? undefined;
+      await this.restoreActiveGreenlights();
+      if (this.wasStoppedByUser) {
+        this.wasStoppedByUser = false;
+        extraMeta['skipped'] = 'stopped_by_user';
+        return;
+      }
+      if (!isScopeCurrent()) {
+        extraMeta['skipped'] = 'epoch_stale_or_disposed';
+        return;
+      }
+
+      const chatId = capturedChatId ?? undefined;
       if (this.continuationBridge?.claimsGenerationEnded({ chatId, quietLike: false, dryRun: false })) {
         const outcome = await this.continuationBridge.onGenerationEnded({ chatId });
         extraMeta['continuationAction'] = outcome.action;
         if (outcome.action !== 'ignored') {
+          return;
+        }
+        if (!isScopeCurrent()) {
+          extraMeta['skipped'] = 'epoch_stale_or_disposed';
           return;
         }
       }
@@ -1392,17 +2080,23 @@ export class HostEventRouter implements IHostEventRouter {
       const optSettings = this.optimization.getOptimizationSettings();
       const ignoreMvuForOpt = optSettings.ignoreMvuUpdate === true;
 
-      if (this.mvuGate && !ignoreMvuForOpt) {
+      if (this.mvuGate && !ignoreMvuForOpt && args.fillOnly !== true) {
         const gateRes = await this.mvuGate.waitForSettle();
         extraMeta['mvuGateReason'] = gateRes.reason;
         if (gateRes.mergedIntoExisting) {
           extraMeta['skipped'] = 'mvu_merged_duplicate';
           return;
         }
+        if (this.wasStoppedByUser) {
+          this.wasStoppedByUser = false;
+          extraMeta['skipped'] = 'stopped_by_user';
+          return;
+        }
+        if (!isScopeCurrent()) {
+          extraMeta['skipped'] = 'epoch_stale_or_disposed';
+          return;
+        }
       }
-
-      const capturedEpoch = this.epochGuard.current();
-      extraMeta['epoch'] = capturedEpoch;
 
       const materialized = await this.waitForLatestAiFloor(capturedEpoch);
       if (!materialized) {
@@ -1415,44 +2109,122 @@ export class HostEventRouter implements IHostEventRouter {
       const { chat, floorIndex, message } = materialized;
       extraMeta['floorIndex'] = floorIndex;
 
+      // Baseline echo guard: an unpaired ENDED whose latest AI floor signature
+      // matches the last processed floor is a zero-output duplicate - drop it.
+      const floorKey = this.processedFloorKey(capturedChatId, capturedIsolation, floorIndex);
+      const currentSignature = buildAiFloorSignature(floorIndex, message.mes);
+      if (!paired && args.isRerun !== true && currentSignature === this.lastAiFloorSignature) {
+        extraMeta['skipped'] = 'echo_duplicate_ended';
+        return;
+      }
+      const priorProcessed = this.processedFloors.get(floorKey);
+      const currentHash = hashContent(message.mes);
+      if (priorProcessed && priorProcessed.contentHash === currentHash && priorProcessed.fillDone
+        && (priorProcessed.optimizationDone || !optSettings.enabled || args.fillOnly === true)) {
+        extraMeta['skipped'] = 'already_processed_floor';
+        return;
+      }
+
+      let optimizationDoneFlag = false;
+      const applyOptimizedContent = async (selectedContent: string): Promise<string | null> => {
+        if (!isScopeCurrent() || this.wasStoppedByUser) return null;
+        const latestChat = this.host.getChat();
+        const currentMsg = latestChat[floorIndex];
+        if (!currentMsg) return null;
+        const originalContent = message.mes;
+        currentMsg.mes = selectedContent;
+        if (typeof this.host.emitMessageUpdated === 'function') {
+          this.host.emitMessageUpdated(floorIndex);
+          await this.host.saveChat();
+        } else {
+          await this.host.setChatMessages(latestChat, { refresh: 'affected' });
+          await this.host.saveChat();
+        }
+        if (!isScopeCurrent()) return null;
+        extraMeta['optimizationApplied'] = true;
+        optimizationDoneFlag = true;
+        try {
+          this.onOptimizationApplied?.({
+            floorIndex,
+            originalContent,
+            optimizedContent: selectedContent,
+            showDiff: optSettings.showDiff === true,
+          });
+        } catch (error: unknown) {
+          this.logger.warn(`[HostEventRouter] onOptimizationApplied failed: ${errorMessage(error)}`);
+        }
+        if (optSettings.showDiff === true && optSettings.seamlessMode !== true) {
+          this.notify('info', '正文优化已完成，可在正文替换页查看对比。', '正文替换');
+        }
+        return selectedContent;
+      };
+
       const runOptimization = async (): Promise<string | null> => {
-        if (!optSettings.enabled || this.disposed || !this.epochGuard.isCurrent(capturedEpoch)) {
+        if (!optSettings.enabled || args.fillOnly === true || !isScopeCurrent()) {
           return null;
         }
         const recentContext = collectRecentMessages(chat.slice(0, floorIndex)).join('\n');
+        const runOptimizationOnce = async (): Promise<string | null> => {
+          const optResult = await this.optimization.optimizeContent({
+            messageId: String(floorIndex),
+            content: message.mes,
+            recentContext,
+          });
+          extraMeta['optimizationStatus'] = optResult.status;
+          if (optResult.status !== 'ok' || !optResult.selectedContent) return null;
+          return optResult.selectedContent;
+        };
+
         if (!optSettings.autoApply && !optSettings.seamlessMode) {
-          this.onManualOptimizationReview?.({ floorIndex, message, recentContext });
-          extraMeta['optimizationStatus'] = 'manual_review';
-          return null;
-        }
-        const optResult = await this.optimization.optimizeContent({
-          messageId: String(floorIndex),
-          content: message.mes,
-          recentContext,
-        });
-        extraMeta['optimizationStatus'] = optResult.status;
-        if (
-          optResult.status === 'ok'
-          && optResult.selectedContent
-          && !this.disposed
-          && this.epochGuard.isCurrent(capturedEpoch)
-        ) {
-          const latestChat = this.host.getChat();
-          const currentMsg = latestChat[floorIndex];
-          if (currentMsg) {
-            currentMsg.mes = optResult.selectedContent;
-            if (typeof this.host.emitMessageUpdated === 'function') {
-              this.host.emitMessageUpdated(floorIndex);
-              await this.host.saveChat();
-            } else {
-              await this.host.setChatMessages(latestChat, { refresh: 'affected' });
-              await this.host.saveChat();
-            }
-            extraMeta['optimizationApplied'] = true;
-            return optResult.selectedContent;
+          const handler = this.onManualOptimizationReview;
+          if (!handler) {
+            extraMeta['optimizationStatus'] = 'manual_review_unavailable';
+            this.notify(
+              'warning',
+              '手动确认模式下尚未接入优化确认界面，本轮正文替换已跳过。',
+              '正文替换',
+            );
+            return null;
           }
+          const decision: ManualOptimizationReviewDecision = await handler({
+            floorIndex,
+            message,
+            recentContext,
+            showDiff: optSettings.showDiff === true,
+            originalContent: message.mes,
+            runOptimization: runOptimizationOnce,
+          });
+          if (!isScopeCurrent() || this.wasStoppedByUser) {
+            extraMeta['optimizationStatus'] = 'manual_review_stale';
+            return null;
+          }
+          let shouldApply = false;
+          let approvedContent: string | undefined;
+          if (decision === true || decision === 'apply') {
+            shouldApply = true;
+          } else if (typeof decision === 'string' && decision.trim().length > 0) {
+            shouldApply = true;
+            approvedContent = decision;
+          } else if (isRecord(decision) && decision['action'] === 'apply') {
+            shouldApply = true;
+            const c = decision['content'];
+            if (typeof c === 'string' && c.length > 0) approvedContent = c;
+          } else if (decision === 'cancel' || (isRecord(decision) && decision['action'] === 'cancel')) {
+            extraMeta['optimizationStatus'] = 'manual_cancelled';
+            return null;
+          } else {
+            extraMeta['optimizationStatus'] = 'manual_review';
+            return null;
+          }
+          if (!shouldApply) return null;
+          const selected = approvedContent ?? await runOptimizationOnce();
+          if (!selected) return null;
+          return applyOptimizedContent(selected);
         }
-        return null;
+
+        const selected = await runOptimizationOnce();
+        if (!selected) return null;
+        return applyOptimizedContent(selected);
       };
 
       const runAutoFill = async (overrideMessageText?: string): Promise<void> => {
@@ -1463,8 +2235,9 @@ export class HostEventRouter implements IHostEventRouter {
             extraMeta['fillSkipped'] = 'mvu_merged_duplicate';
             return;
           }
+          if (!isScopeCurrent()) return;
         }
-        if (this.disposed || !this.epochGuard.isCurrent(capturedEpoch)) return;
+        if (!isScopeCurrent()) return;
         if (!this.table.getSessionState().ready) {
           extraMeta['fillSkipped'] = 'table_not_ready';
           return;
@@ -1476,7 +2249,11 @@ export class HostEventRouter implements IHostEventRouter {
         }
 
         if (this.fillInFlight) {
+          // Coalesce into a fill-only rerun after the in-flight fill settles.
+          // NEVER synthesize a full GENERATION_ENDED here: that would consume
+          // the pairing queue entry of the next real generation.
           this.pendingFillRerun = true;
+          this.pendingFillContext = { epoch: capturedEpoch };
           extraMeta['fillSkipped'] = 'coalesced_into_inflight';
           return;
         }
@@ -1549,13 +2326,13 @@ export class HostEventRouter implements IHostEventRouter {
             throw error;
           }
 
-          if (this.disposed || !this.epochGuard.isCurrent(capturedEpoch)) {
+          if (!isScopeCurrent()) {
             extraMeta['abortedReason'] = 'stale_epoch_after_fill';
             return;
           }
 
           if (revertedLockItems.length > 0) {
-            this.onNotice?.(
+            this.notify(
               'warning',
               `已阻止 ${revertedLockItems.length} 处对锁定项的自动修改。`,
               '锁定保护',
@@ -1634,20 +2411,49 @@ export class HostEventRouter implements IHostEventRouter {
           }
           if (this.pendingFillRerun && !this.disposed && this.epochGuard.isCurrent(capturedEpoch)) {
             this.pendingFillRerun = false;
-            void this.handleGenerationEnded();
+            this.pendingFillContext = null;
+            // Fill-only rerun: re-materializes the latest floor and re-checks
+            // eligibility/dedup, without touching the generation pairing queue.
+            void this.executeGenerationEnded({
+              capturedEpoch,
+              capturedChatId,
+              capturedIsolation,
+              paired: undefined,
+              extractedType: null,
+              isRerun: true,
+              fillOnly: true,
+              generationSeq: this.foregroundGenerationSeq,
+            });
           }
         }
       };
 
       // ── Decoupled 4-mode scheduling between optimization & auto-fill ──
-      if (optSettings.parallelMode === true) {
-        await Promise.all([runOptimization(), runAutoFill()]);
+      let finalOptimizedText: string | null = null;
+      if (args.fillOnly === true) {
+        await runAutoFill();
+      } else if (optSettings.parallelMode === true) {
+        const [optimized] = await Promise.all([runOptimization(), runAutoFill()]);
+        finalOptimizedText = optimized;
       } else if (optSettings.autoApply || optSettings.seamlessMode) {
         const replaced = await runOptimization();
+        finalOptimizedText = replaced;
         await runAutoFill(replaced ?? undefined);
       } else {
         await runOptimization();
         await runAutoFill();
+      }
+
+      // Record the processed-floor credential (echo/dedup + MVU rerun wiring).
+      if (!this.disposed && this.epochGuard.isCurrent(capturedEpoch)) {
+        const finalText = finalOptimizedText ?? message.mes;
+        const existing = this.processedFloors.get(floorKey);
+        this.processedFloors.set(floorKey, {
+          contentHash: hashContent(finalText),
+          optimizationDone: optimizationDoneFlag || existing?.optimizationDone === true || !optSettings.enabled,
+          fillDone: extraMeta['fillOk'] === true || existing?.fillDone === true,
+        });
+        this.lastAiFloorSignature = buildAiFloorSignature(floorIndex, finalText);
       }
     } catch (error: unknown) {
       extraMeta['error'] = errorMessage(error);
@@ -1682,16 +2488,30 @@ export class HostEventRouter implements IHostEventRouter {
     }
     if (candidates.length === 0) return;
 
+    const capturedChatId = this.host.getChatId();
+    const capturedIsolation = this.settings.getActiveIsolationCode();
+    const controller = new AbortController();
+    this.activeCompressionAbort?.abort();
+    this.activeCompressionAbort = controller;
+    const isCurrent = (): boolean =>
+      !this.disposed
+      && !controller.signal.aborted
+      && this.epochGuard.isCurrent(capturedEpoch)
+      && this.host.getChatId() === capturedChatId
+      && this.settings.getActiveIsolationCode() === capturedIsolation;
+
     try {
       const res = await this.optimization.compressChronicleEntries({
         entries: candidates.map(c => ({ rowId: c.rowId, text: c.text })),
+        signal: controller.signal,
       });
       if (res.status !== 'ok' || res.outputs.length === 0) return;
-      if (this.disposed || !this.epochGuard.isCurrent(capturedEpoch)) return;
+      if (!isCurrent()) return;
 
       const textColIdx = headers.findIndex(h => /纪要|摘要|内容|summary|chronicle/i.test(String(h ?? '')));
       const targetCol = textColIdx >= 1 ? textColIdx : Math.min(1, Math.max(1, headers.length - 1));
       const updates: { rowId: string; values: TableCellValue[] }[] = [];
+      const appliedHashes: Array<{ rowId: string; hash: string }> = [];
       for (const out of res.outputs) {
         if (!out.auditPassed) continue;
         const candidate = candidates.find(c => c.rowId === out.rowId);
@@ -1699,14 +2519,43 @@ export class HostEventRouter implements IHostEventRouter {
         const nextRow = candidate.row.slice();
         nextRow[targetCol] = out.compressedText;
         updates.push({ rowId: out.rowId, values: nextRow });
-        this.lastCompressedRowHashes.set(out.rowId, nextRow.slice(1).map(v => String(v ?? '').trim()).filter(Boolean).join('\n'));
+        appliedHashes.push({
+          rowId: out.rowId,
+          hash: nextRow.slice(1).map(v => String(v ?? '').trim()).filter(Boolean).join('\n'),
+        });
       }
       if (updates.length > 0) {
+        if (!isCurrent()) return;
         await this.table.batchUpdateRows(chronicle.sheetKey, updates, floorIndex);
+        // Only record compressed hashes once the batch actually landed.
+        for (const applied of appliedHashes) {
+          this.lastCompressedRowHashes.set(applied.rowId, applied.hash);
+        }
+        if (!isCurrent()) return;
         await this.refreshTargetWorldbook();
+        if (!isCurrent()) return;
+        // Auto-compression vector sync hook: keep the chronicle index in step.
+        const activeChatId = this.host.getChatId();
+        const updatedCatalog = this.table.getCatalog();
+        if (
+          activeChatId
+          && updatedCatalog
+          && (this.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal || this.vector.getConfig().enabled)
+        ) {
+          await this.vector.syncChronicleIndex({
+            chatId: activeChatId,
+            isolationKey: capturedIsolation,
+            catalog: updatedCatalog,
+            signal: controller.signal,
+          });
+        }
       }
     } catch (error: unknown) {
       this.logger.warn(`[HostEventRouter] Background chronicle compression failed: ${errorMessage(error)}`);
+    } finally {
+      if (this.activeCompressionAbort === controller) {
+        this.activeCompressionAbort = null;
+      }
     }
   }
 
@@ -1719,6 +2568,9 @@ export class HostEventRouter implements IHostEventRouter {
     const extraMeta: Record<string, unknown> = {};
 
     try {
+      this.cancelPendingEnded();
+      this.activeCompressionAbort?.abort();
+      this.activeCompressionAbort = null;
       this.abortActiveFill();
       const nextEpoch = this.epochGuard.advance();
       extraMeta['epoch'] = nextEpoch;
@@ -1726,6 +2578,10 @@ export class HostEventRouter implements IHostEventRouter {
       this.lastFilledFloorIndex = -1;
       this.lastAutoFillEchoFingerprint = null;
       this.sheetLastTrackedAiFloor.clear();
+      this.processedFloors.clear();
+      this.lastAiFloorSignature = null;
+      this.pendingFillRerun = false;
+      this.pendingFillContext = null;
 
       const loadSpan = this.tracer.startSpan(
         'table.load_chat_session',
@@ -1772,28 +2628,67 @@ export class HostEventRouter implements IHostEventRouter {
   private handleGenerationStarted(type?: unknown, options?: unknown, dryRun?: unknown): void {
     if (this.disposed) return;
     const isDryRun = isDryRunFlag(type, options, dryRun);
+    // Dry-run generations never emit GENERATION_ENDED (no stop button is shown):
+    // pushing them would poison FIFO pairing and swallow the next real ENDED.
+    if (isDryRun) return;
+
     const genType = extractGenerationType(type, options);
+    const quietLike = isQuietLikeGeneration(type, options);
+    const isForeground = !quietLike && genType !== 'quiet' && genType !== 'impersonate';
+
+    this.generationSeqCounter += 1;
+    const seq = this.generationSeqCounter;
+    if (isForeground) {
+      this.foregroundGenerationSeq = seq;
+      // A new foreground generation supersedes any still-unclosed foreground
+      // context (host runs one foreground generation at a time) and cancels a
+      // pending ended chain from the previous generation.
+      this.cancelPendingEnded();
+      for (let i = this.activeGenerations.length - 1; i >= 0; i -= 1) {
+        const entry = this.activeGenerations[i];
+        if (entry && entry.type !== 'quiet' && entry.type !== 'impersonate') {
+          this.activeGenerations.splice(i, 1);
+        }
+      }
+    }
+
+    let aiFloorCountAtStart: number | undefined;
+    let preAiSignature: string | null = null;
+    try {
+      const chat = this.host.getChat();
+      aiFloorCountAtStart = countAiFloors(chat);
+      for (let i = chat.length - 1; i >= 0; i -= 1) {
+        const msg = chat[i];
+        if (msg && isMaterializedAiMessage(msg)) {
+          preAiSignature = buildAiFloorSignature(i, msg.mes);
+          break;
+        }
+      }
+    } catch {
+      // Signature evidence is optional; pairing still works without it.
+    }
 
     if (this.activeGenerations.length >= MAX_ACTIVE_GENERATIONS) {
       this.activeGenerations.shift();
     }
     this.activeGenerations.push({
       type: genType,
-      dryRun: isDryRun,
+      dryRun: false,
       startedAt: this.clock.now(),
+      seq,
+      ...(aiFloorCountAtStart !== undefined ? { aiFloorCountAtStart } : {}),
+      preAiSignature,
     });
 
-    if (!isDryRun) {
-      this.wasStoppedByUser = false;
-      if (genType === 'regenerate') {
-        this.regenerateAwaitingDeletion = true;
-      }
-      this.continuationBridge?.onGenerationStarted({
-        chatId: this.host.getChatId() ?? undefined,
-        quietLike: isQuietLikeGeneration(type, options),
-        dryRun: false,
-      });
+    this.wasStoppedByUser = false;
+    if (isForeground) {
+      this.regenerateAwaitingDeletion = genType === 'regenerate';
     }
+    this.continuationBridge?.onGenerationStarted({
+      chatId: this.host.getChatId() ?? undefined,
+      quietLike,
+      dryRun: false,
+    });
   }
 
   private handleGenerationStopped(): void {
@@ -1806,6 +2701,15 @@ export class HostEventRouter implements IHostEventRouter {
     }
 
     this.wasStoppedByUser = true;
+    this.regenerateAwaitingDeletion = false;
+    // Wake a debounced ENDED immediately so its post-stop recheck can drop the
+    // half-finished reply before any optimization/fill work starts.
+    this.cancelPendingEnded();
+    this.activePreGenAbort?.abort();
+    this.activeCompressionAbort?.abort();
+    if (typeof this.mvuGate?.cancelPendingWait === 'function') {
+      this.mvuGate.cancelPendingWait('invalidated');
+    }
     this.completionCompat?.clearTurnInjections();
     this.plot.abortActiveRun();
     this.optimization.cancelContentOptimization?.('generation_stopped');
@@ -1819,22 +2723,45 @@ export class HostEventRouter implements IHostEventRouter {
   private async handleChatDeleted(deletedChatId?: string): Promise<void> {
     if (this.disposed || !deletedChatId) return;
     const span = this.tracer.startSpan('event.chat_deleted', { chatId: deletedChatId });
-    try {
-      const isolationKey = this.settings.getActiveIsolationCode();
+    const isolationKey = this.settings.getActiveIsolationCode();
+    const attemptDelete = async (): Promise<boolean> => {
       if (typeof this.vector.deleteScopeIndex === 'function') {
-        await this.vector.deleteScopeIndex(deletedChatId, isolationKey);
-      } else {
-        this.vector.clearScopeCache(deletedChatId, isolationKey);
+        return await this.vector.deleteScopeIndex(deletedChatId, isolationKey);
+      }
+      this.vector.clearScopeCache(deletedChatId, isolationKey);
+      return true;
+    };
+    try {
+      clearPlotDraft({
+        host: this.host,
+        chatId: deletedChatId,
+        isolationKey,
+      });
+      this.continuationBridge?.invalidateChat(deletedChatId);
+      const deleted = await attemptDelete();
+      if (deleted === false) {
+        throw new Error('deleteScopeIndex returned false');
       }
       span.end({ ok: true, isolationKey });
     } catch (error: unknown) {
-      this.logger.warn(`[HostEventRouter] deleteScopeIndex failed for "${deletedChatId}": ${errorMessage(error)}`);
+      this.logger.warn(`[HostEventRouter] deleteScopeIndex failed for "${deletedChatId}": ${errorMessage(error)}; scheduling one delayed retry`);
       span.end({ ok: false, error: errorMessage(error) });
+      // One delayed retry (host deletion state may not have converged yet).
+      void (async (): Promise<void> => {
+        try {
+          await this.sleep(5_000);
+          if (this.disposed) return;
+          await attemptDelete();
+        } catch (retryError: unknown) {
+          this.logger.warn(`[HostEventRouter] deleteScopeIndex retry failed for "${deletedChatId}": ${errorMessage(retryError)}`);
+        }
+      })();
     }
   }
 
   private scheduleChatMutation(reason: 'deleted' | 'swiped' | 'edited'): void {
     if (this.disposed) return;
+    this.cancelPendingEnded();
     // Sticky 'deleted' priority: never overwritten by subsequent 'swiped' or 'edited'.
     if (this.pendingMutationReason !== 'deleted') {
       this.pendingMutationReason = reason;
@@ -1858,12 +2785,17 @@ export class HostEventRouter implements IHostEventRouter {
       }
 
       const chat = this.host.getChat();
-      if (chat.length > 0) {
-        const floorIndex = chat.length - 1;
-        const latest = chat[floorIndex];
-        if (isMaterializedAiMessage(latest)) {
-          return { chat, floorIndex, message: latest };
+      // Scan from the tail, skipping trailing system/tool floors the host may
+      // append after generation (TT 2.3+ `{role:'tool'}`), to find this turn's
+      // latest materialized AI floor.
+      for (let floorIndex = chat.length - 1; floorIndex >= 0; floorIndex -= 1) {
+        const candidate = chat[floorIndex];
+        if (isMaterializedAiMessage(candidate)) {
+          return { chat, floorIndex, message: candidate };
         }
+        // Only trailing non-AI floors may be skipped; stop at the first user
+        // floor (the AI reply for this turn has not materialized yet).
+        if (candidate && candidate.is_user === true) break;
       }
 
       if (attempt < this.materializationRetries) {

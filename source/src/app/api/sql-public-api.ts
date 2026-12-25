@@ -27,6 +27,7 @@ import {
   bindSqlParamsToLiterals,
   buildSheetColumnIndex,
   isPlainRecord,
+  logPublicApiError,
   normalizeSqlParams,
   quoteSqlBacktick,
   resolveColumnEntry,
@@ -66,10 +67,38 @@ interface ParsedSqlArgs {
   readonly sql: string;
   readonly params?: SqlCellValue[];
   readonly skipNotify: boolean;
+  readonly skipChatSave: boolean;
   readonly enforceLocks: boolean;
   readonly strictDml: boolean;
   readonly limit?: number;
   readonly offset?: number;
+  readonly targetSheetKeys?: string[];
+  readonly updateGroupKeys?: string[];
+  readonly trackingSheetKeys?: string[];
+}
+
+export type PublicSqlErrorCode =
+  | 'runtime_not_ready'
+  | 'alias_conflict'
+  | 'table_not_found'
+  | 'column_not_resolved'
+  | 'read_only_violation'
+  | 'sql_error';
+
+/** Legacy `getLastSqlApiError()` shape: `{ method, code, message, at }` (+ compat `timestamp`/`sql`). */
+export interface PublicSqlErrorCompat extends PublicSqlError {
+  readonly code: PublicSqlErrorCode;
+  readonly at: number;
+}
+
+function classifySqlError(error: unknown): PublicSqlErrorCode {
+  const message = toErrorMessage(error);
+  if (/runtime is not ready|not ready/i.test(message)) return 'runtime_not_ready';
+  if (/table not found|no such table/i.test(message)) return 'table_not_found';
+  if (/unknown column|no such column|column not/i.test(message)) return 'column_not_resolved';
+  if (/only single read-only|read-only/i.test(message)) return 'read_only_violation';
+  if (/alias/i.test(message)) return 'alias_conflict';
+  return 'sql_error';
 }
 
 const STRICT_DML_ALLOWED_ACTIONS: ReadonlySet<string> = new Set([
@@ -156,6 +185,23 @@ function normalizeOffset(value: unknown): number {
   return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
 }
 
+function normalizeSheetKeyList(
+  value: unknown,
+  methodName: string,
+  fieldName: string,
+): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return undefined;
+  const rawValues = Array.isArray(value) ? value : [value];
+  const keys = rawValues
+    .map(item => String(item ?? '').trim())
+    .filter(Boolean);
+  if (!Array.isArray(value) && keys.length === 0) {
+    throw new Error(`${methodName}: ${fieldName} must contain at least one sheet key when provided.`);
+  }
+  return [...new Set(keys)];
+}
+
 function parseSqlArgs(
   sqlOrOptions: unknown,
   params: unknown,
@@ -176,6 +222,21 @@ function parseSqlArgs(
   const normalizedParams = normalizeSqlParams(rawParams, methodName);
   const limit = normalizeLimit(optSource?.['limit']);
   const offset = optSource?.['offset'] !== undefined ? normalizeOffset(optSource['offset']) : undefined;
+  const targetSheetKeys = normalizeSheetKeyList(
+    optSource?.['targetSheetKeys'] ?? optSource?.['sheetKeys'] ?? optSource?.['targetSheets'],
+    methodName,
+    'targetSheetKeys',
+  );
+  const updateGroupKeys = normalizeSheetKeyList(
+    optSource?.['updateGroupKeys'] ?? optSource?.['groupKeys'],
+    methodName,
+    'updateGroupKeys',
+  );
+  const trackingSheetKeys = normalizeSheetKeyList(
+    optSource?.['trackingSheetKeys'] ?? optSource?.['trackingKeys'],
+    methodName,
+    'trackingSheetKeys',
+  );
 
   return {
     sql,
@@ -187,11 +248,135 @@ function parseSqlArgs(
         optSource?.['suppressNotify'] ??
         optSource?.['suppressNotification'],
     ),
+    skipChatSave: toBooleanOption(
+      optSource?.['skipChatSave'] ?? optSource?.['skipSave'] ?? optSource?.['isImportMode'],
+    ),
     enforceLocks: optSource?.['enforceLocks'] !== false,
     strictDml: optSource?.['strictDml'] === true,
     ...(limit !== undefined ? { limit } : {}),
     ...(offset !== undefined ? { offset } : {}),
+    ...(targetSheetKeys !== undefined ? { targetSheetKeys } : {}),
+    ...(updateGroupKeys !== undefined ? { updateGroupKeys } : {}),
+    ...(trackingSheetKeys !== undefined ? { trackingSheetKeys } : {}),
   };
+}
+
+/** Removes SQL comments while preserving quoted identifiers verbatim. */
+function stripSqlCommentsOnly(sql: string): string {
+  let out = '';
+  let quote: string | null = null;
+  let inLine = false;
+  let inBlock = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (inLine) {
+      if (ch === '\n') {
+        inLine = false;
+        out += '\n';
+      }
+      continue;
+    }
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === quote) {
+        if (quote !== ']' && next === quote) {
+          out += next;
+          i += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      inLine = true;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlock = true;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    } else if (ch === '[') {
+      quote = ']';
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function stripSqlIdentifier(token: string): string {
+  return token
+    .trim()
+    .replace(/^[`"\[]/, '')
+    .replace(/[`"\]]$/, '')
+    .replace(/[,;()]+$/, '')
+    .trim();
+}
+
+/**
+ * Enforces legacy `targetSheetKeys`: extracts each statement's mutation
+ * target table (INSERT/REPLACE INTO, UPDATE, DELETE FROM), resolves it to a
+ * sheetKey, and reports a violation when a resolved target sheet is outside
+ * the allowed set. Unresolvable identifiers are left to the domain layer.
+ */
+function findTargetSheetViolation(
+  sql: string,
+  catalog: TableCatalog | null,
+  targetSheetKeys: readonly string[],
+): string | null {
+  if (!catalog || targetSheetKeys.length === 0) return null;
+  const allowed = new Set(targetSheetKeys);
+  let physicalByKey: ReadonlyMap<string, string>;
+  try {
+    physicalByKey = resolvePhysicalTableNames(catalog);
+  } catch {
+    return null;
+  }
+  const aliasToPhysical = buildTableAliasLookup(catalog);
+  const physicalToSheetKey = new Map<string, string>();
+  for (const [sheetKey, physical] of physicalByKey.entries()) {
+    physicalToSheetKey.set(physical.toLowerCase(), sheetKey);
+  }
+  const sheets = getSortedSheets(catalog);
+  const resolveToken = (rawToken: string): string | null => {
+    const token = stripSqlIdentifier(rawToken);
+    if (!token) return null;
+    if (physicalToSheetKey.has(token.toLowerCase())) {
+      return physicalToSheetKey.get(token.toLowerCase()) ?? null;
+    }
+    const physical = aliasToPhysical.get(token.toLowerCase());
+    if (physical && physicalToSheetKey.has(physical.toLowerCase())) {
+      return physicalToSheetKey.get(physical.toLowerCase()) ?? null;
+    }
+    const byName = sheets.find(sheet => sheet.sheet.name.toLowerCase() === token.toLowerCase());
+    return byName ? byName.sheetKey : null;
+  };
+
+  for (const statement of splitSqlStatements(sql)) {
+    const cleaned = stripSqlCommentsOnly(statement).trim();
+    const match =
+      cleaned.match(/^(?:INSERT|REPLACE)\s+INTO\s+([^\s(]+)/i)
+      ?? cleaned.match(/^UPDATE\s+(?:OR\s+\w+\s+)?([^\s]+)/i)
+      ?? cleaned.match(/^DELETE\s+FROM\s+([^\s]+)/i);
+    if (!match) continue;
+    const resolved = resolveToken(match[1] ?? '');
+    if (resolved && !allowed.has(resolved)) {
+      return `targetSheetKeys does not include sheet "${resolved}" targeted by this statement.`;
+    }
+  }
+  return null;
 }
 
 function buildTableAliasLookup(catalog: TableCatalog | null): Map<string, string> {
@@ -526,14 +711,19 @@ export function createSqlPublicApi(
   services: UdbAppServices,
   notifyTableUpdate: (persisted: boolean) => void,
 ): Record<string, PublicApiMethod> {
-  let lastSqlError: PublicSqlError | null = null;
+  let lastSqlError: PublicSqlErrorCompat | null = null;
 
+  // Legacy contract: `getLastSqlApiError()` records READ errors only, shaped
+  // `{ method, code, message, at }` (with `timestamp` kept as a compat alias).
   const captureError = (method: string, error: unknown, sql?: string): void => {
+    const now = Date.now();
     lastSqlError = {
       method,
+      code: classifySqlError(error),
       message: toErrorMessage(error),
+      at: now,
+      timestamp: now,
       ...(sql !== undefined ? { sql: sql.slice(0, 500) } : {}),
-      timestamp: Date.now(),
     };
   };
 
@@ -564,27 +754,49 @@ export function createSqlPublicApi(
     }
   };
 
+  interface RawSqlExtraOptions {
+    skipChatSave?: boolean;
+    targetSheetKeys?: readonly string[];
+    updateGroupKeys?: readonly string[];
+    trackingSheetKeys?: readonly string[];
+  }
+
   const executeSqlMutationImpl = async (
     sqlOrOptions: unknown,
     params?: unknown,
     options?: unknown,
   ): Promise<PublicSqlMutationResult> => {
-    let attemptedSql: string | undefined;
     try {
       const args = parseSqlArgs(sqlOrOptions, params, options, 'executeSqlMutation');
-      attemptedSql = args.sql;
       if (args.strictDml) {
         assertStrictDmlWhitelist(args.sql, 'executeSqlMutation');
       }
+      if (args.targetSheetKeys && args.targetSheetKeys.length > 0) {
+        const violation = findTargetSheetViolation(
+          args.sql,
+          services.table.getCatalog(),
+          args.targetSheetKeys,
+        );
+        if (violation) {
+          return { changes: 0, errors: [violation] };
+        }
+      }
       const resolvedSql = rewriteTableAliasesInSql(args.sql, services.table.getCatalog());
       const boundSql = bindSqlParamsToLiterals(resolvedSql, args.params);
+      const extraOptions: RawSqlExtraOptions = {
+        ...(args.skipChatSave ? { skipChatSave: true } : {}),
+        ...(args.targetSheetKeys ? { targetSheetKeys: args.targetSheetKeys } : {}),
+        ...(args.updateGroupKeys ? { updateGroupKeys: args.updateGroupKeys } : {}),
+        ...(args.trackingSheetKeys ? { trackingSheetKeys: args.trackingSheetKeys } : {}),
+      };
       const result = await services.table.executeRawSql(boundSql, {
         source: 'raw_sql',
         enforceLocks: args.enforceLocks,
-      });
+        ...(extraOptions as Record<string, unknown>),
+      } as Parameters<typeof services.table.executeRawSql>[1]);
       if (!result.ok) {
         const message = result.error ?? 'executeSqlMutation failed';
-        captureError('executeSqlMutation', message, boundSql);
+        logPublicApiError('executeSqlMutation', message);
         return { changes: result.totalChanges, errors: [message] };
       }
       const saved = result.commitResult?.written === true;
@@ -599,7 +811,7 @@ export function createSqlPublicApi(
       };
     } catch (error) {
       const message = toErrorMessage(error);
-      captureError('executeSqlMutation', error, attemptedSql);
+      logPublicApiError('executeSqlMutation', message);
       return { changes: 0, errors: [message] };
     }
   };
@@ -608,10 +820,8 @@ export function createSqlPublicApi(
     sqlOrOptions: unknown,
     options?: unknown,
   ): Promise<PublicSqlBatchResult> => {
-    let attemptedSql: string | undefined;
     try {
       const args = parseSqlArgs(sqlOrOptions, undefined, options, 'executeSqlBatch');
-      attemptedSql = args.sql;
       if (args.params && args.params.length > 0) {
         throw new Error(
           'executeSqlBatch: params are not supported for batch SQL. Use literal multi-statement SQL or executeSqlMutation.',
@@ -621,14 +831,37 @@ export function createSqlPublicApi(
       if (args.strictDml) {
         assertStrictDmlWhitelist(cleanedSql, 'executeSqlBatch');
       }
+      if (args.targetSheetKeys && args.targetSheetKeys.length > 0) {
+        const violation = findTargetSheetViolation(
+          cleanedSql,
+          services.table.getCatalog(),
+          args.targetSheetKeys,
+        );
+        if (violation) {
+          return {
+            success: false,
+            modifiedKeys: [],
+            appliedEdits: 0,
+            changes: 0,
+            errors: [violation],
+          };
+        }
+      }
       const resolvedSql = rewriteTableAliasesInSql(cleanedSql, services.table.getCatalog());
+      const extraOptions: RawSqlExtraOptions = {
+        ...(args.skipChatSave ? { skipChatSave: true } : {}),
+        ...(args.targetSheetKeys ? { targetSheetKeys: args.targetSheetKeys } : {}),
+        ...(args.updateGroupKeys ? { updateGroupKeys: args.updateGroupKeys } : {}),
+        ...(args.trackingSheetKeys ? { trackingSheetKeys: args.trackingSheetKeys } : {}),
+      };
       const result = await services.table.executeRawSql(resolvedSql, {
         source: 'raw_sql',
         enforceLocks: args.enforceLocks,
-      });
+        ...(extraOptions as Record<string, unknown>),
+      } as Parameters<typeof services.table.executeRawSql>[1]);
       if (!result.ok) {
         const message = result.error ?? 'executeSqlBatch failed';
-        captureError('executeSqlBatch', message, cleanedSql);
+        logPublicApiError('executeSqlBatch', message);
         return {
           success: false,
           modifiedKeys: [],
@@ -652,7 +885,7 @@ export function createSqlPublicApi(
       };
     } catch (error) {
       const message = toErrorMessage(error);
-      captureError('executeSqlBatch', error, attemptedSql);
+      logPublicApiError('executeSqlBatch', message);
       return {
         success: false,
         modifiedKeys: [],
@@ -664,7 +897,7 @@ export function createSqlPublicApi(
   };
 
   return {
-    getLastSqlApiError(): PublicSqlError | null {
+    getLastSqlApiError(): PublicSqlErrorCompat | null {
       return lastSqlError ? { ...lastSqlError } : null;
     },
 
@@ -709,17 +942,8 @@ export function createSqlPublicApi(
         const args = parseSqlArgs(sqlOrOptions, params, options, 'executeSql');
         attemptedSql = args.sql;
         if (isReadOnlySqlStatement(args.sql)) {
-          const resolvedSql = rewriteTableAliasesInSql(args.sql, services.table.getCatalog());
-          const query = buildLimitedReadSql(resolvedSql, args.params, args.limit, args.offset ?? 0);
-          const result = services.table.queryReadOnly(query.sql, query.params);
-          return {
-            type: 'query',
-            result: toPublicQueryResult(result, {
-              sql: query.sql,
-              ...(args.limit !== undefined ? { limit: args.limit } : {}),
-              ...(args.offset !== undefined ? { offset: args.offset } : {}),
-            }),
-          };
+          const queryResult = executeReadInternal('executeSql', sqlOrOptions, params, options);
+          return queryResult ? { type: 'query', result: queryResult } : null;
         }
         const mutation = await executeSqlMutationImpl(sqlOrOptions, params, options);
         return { type: 'mutation', result: mutation };

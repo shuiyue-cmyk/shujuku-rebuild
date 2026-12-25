@@ -684,4 +684,280 @@ describe('CompletionCompatController', () => {
 
     controller.dispose();
   });
+
+  it('passes real seed content into <if keyword> evaluation from host chat', () => {
+    const bus = createMockEventBus();
+    bus.host.getChat = () => [
+      { name: 'User', is_user: true, mes: '我们进入战斗状态' },
+      { name: 'AI', is_user: false, mes: '敌人出现了' },
+      { name: 'Tool', is_user: false, role: 'tool', mes: 'should be ignored 战斗' },
+    ];
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            MAIN_API_CHANGED: 'apiChanged',
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+            GENERATE_AFTER_DATA: 'gad',
+          },
+        }),
+      },
+    };
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    bus.emit('gac', 'normal', {}, false);
+    const req = {
+      messages: [
+        { role: 'system', content: '[if keyword:战斗]FIGHT[else]PEACE[/if]' },
+        { role: 'system', content: '[if keyword:和平]WAR[else]CALM[/if]' },
+      ],
+    };
+    bus.emit('ccsr', req);
+    expect(req.messages[0]!.content).toBe('FIGHT');
+    expect(req.messages[1]!.content).toBe('CALM');
+
+    controller.dispose();
+  });
+
+  it('substitutes cross-message $v: references defined by an earlier SQL tag', async () => {
+    const engine = new SqliteEngine({ logger: NOOP_LOGGER });
+    await engine.init();
+    await engine.open();
+    const catalog: TableCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        },
+      },
+      sheet_heroes: {
+        uid: 'sheet_heroes',
+        name: '角色表',
+        content: [
+          ['row_id', '姓名', '生命'],
+          ['1', 'Alice', 95],
+        ],
+        sourceData: {
+          note: '',
+          initNode: '',
+          deleteNode: '',
+          updateNode: '',
+          insertNode: '',
+          ddl: 'CREATE TABLE heroes ( -- 角色表\n  row_id INTEGER PRIMARY KEY,\n  name TEXT, -- 姓名\n  hp INTEGER -- 生命\n)',
+        },
+        updateConfig: { uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1 },
+        exportConfig: {
+          enabled: false,
+          splitByRow: false,
+          entryName: '',
+          entryType: '',
+          keywords: '',
+          preventRecursion: false,
+          injectionTemplate: '',
+          extraIndexEnabled: false,
+          extraIndexEntryName: '',
+          extraIndexColumns: [],
+          extraIndexColumnModes: {},
+          extraIndexInjectionTemplate: '',
+          entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          fixedEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          fixedIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+        },
+        orderNo: 0,
+      },
+    };
+    const physicalTable = resolvePhysicalTableNames(catalog).get('sheet_heroes')!;
+    engine.run(`CREATE TABLE "${physicalTable}" (row_id INTEGER PRIMARY KEY, name TEXT, hp INTEGER)`);
+    engine.run(`INSERT INTO "${physicalTable}" (row_id, name, hp) VALUES (?, ?, ?)`, [1, 'Alice', 95]);
+
+    const bus = createMockEventBus();
+    const controller = new CompletionCompatController({
+      getWindow: () => ({
+        SillyTavern: {
+          getContext: () => ({
+            mainApi: 'openai',
+            eventTypes: {
+              MAIN_API_CHANGED: 'apiChanged',
+              GENERATION_AFTER_COMMANDS: 'gac',
+              CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+              GENERATE_AFTER_DATA: 'gad',
+            },
+          }),
+        },
+      }),
+      host: bus.host,
+      table: createMockTableDomain({ sqlReady: true, catalog }),
+      settings: createMinimalSettingsDomain(),
+      sqliteEngine: engine,
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    bus.emit('gac');
+    const req = {
+      messages: [
+        { role: 'system', content: '{[sql "SELECT 生命 FROM 角色表 WHERE row_id = 1" as hp]}' },
+        { role: 'user', content: 'HP is $v:hp' },
+      ],
+    };
+    bus.emit('ccsr', req);
+    expect(req.messages[1]!.content).toBe('HP is 95');
+
+    controller.dispose();
+    engine.close();
+  });
+
+  it('calls host.getTokenCountAsync as a method so `this`-dependent hosts work', async () => {
+    const bus = createMockEventBus();
+    const onStop = vi.fn();
+    interface TokenHostShape { factor: number }
+    const tokenHost: TokenHostShape & typeof bus.host = Object.assign({}, bus.host, {
+      factor: 5000,
+      getTokenCountAsync(this: TokenHostShape, text: string): Promise<number> {
+        return Promise.resolve(text.includes('<random') ? 10 : this.factor);
+      },
+    });
+    const controller = new CompletionCompatController({
+      getWindow: () => ({
+        SillyTavern: {
+          getContext: () => ({
+            mainApi: 'textgenerationwebui',
+            eventTypes: {
+              MAIN_API_CHANGED: 'apiChanged',
+              GENERATION_AFTER_COMMANDS: 'gac',
+              CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+              GENERATE_AFTER_DATA: 'gad',
+            },
+          }),
+        },
+      }),
+      host: tokenHost,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      onStop,
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    const interceptor = (globalThis as Record<string, unknown>)[COMPLETION_INTERCEPTOR_NAME] as (
+      chat: unknown[],
+      budget: number,
+      abort: (immediately: boolean) => void,
+      type?: string,
+    ) => Promise<void>;
+    bus.emit('gac', 'normal', {}, false);
+    await interceptor([], 1000, () => {}, 'normal');
+    bus.emit('gad', { api_type: 'koboldcpp', prompt: 'P=<random min="3" max="3" />' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    // With the old detached call, `this.factor` threw and the stop never fired.
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    controller.dispose();
+  });
+
+  it('filters blocked native greenlights from chat-completion messages and skips quiet GAD', () => {
+    const bus = createMockEventBus();
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            MAIN_API_CHANGED: 'apiChanged',
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+            GENERATE_AFTER_DATA: 'gad',
+            WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
+          },
+        }),
+      },
+    };
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+      isAgentControlEnabled: () => true,
+      resolveBlockedWorldbookEntryTexts: () => [
+        { bookName: 'BookA', uid: 2, content: 'SECRET_BLOCKED', comment: 'Skill B' },
+      ],
+    });
+    controller.start();
+
+    bus.emit('gac', 'normal', {}, false);
+    const req = {
+      messages: [
+        { role: 'system', content: 'pre\n# Skill B\nSECRET_BLOCKED\npost' },
+        { identifier: 'worldInfoBefore', role: 'system', content: 'SECRET_BLOCKED' },
+        { role: 'user', content: 'hello SECRET_BLOCKED' },
+      ],
+    };
+    bus.emit('ccsr', req);
+    expect(req.messages[0]!.content).toBe('pre\n\npost');
+    expect(req.messages[1]!.content).toBe('');
+    // Non-system user content is never rewritten by greenlight filtering.
+    expect(req.messages[2]!.content).toBe('hello SECRET_BLOCKED');
+
+    // Quiet generate-after-data must not consume or expand anything.
+    const quietReq = { type: 'quiet', prompt: 'Q=<random min="7" max="7" />' };
+    bus.emit('gad', quietReq);
+    expect(quietReq.prompt).toBe('Q=<random min="7" max="7" />');
+
+    controller.dispose();
+  });
+
+  it('does not stop on idle API switches, but stops an active turn on mode change (once)', () => {
+    const bus = createMockEventBus();
+    const onStop = vi.fn();
+    const stopGeneration = vi.fn();
+    bus.host.stopGeneration = stopGeneration;
+    const ctx = {
+      mainApi: 'openai',
+      eventTypes: {
+        MAIN_API_CHANGED: 'apiChanged',
+        GENERATION_AFTER_COMMANDS: 'gac',
+        CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+        GENERATE_AFTER_DATA: 'gad',
+      },
+    };
+    const controller = new CompletionCompatController({
+      getWindow: () => ({ SillyTavern: { getContext: () => ctx } }),
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+      onStop,
+    });
+    controller.start();
+
+    // Idle switch between sends: no stop, no notice.
+    bus.emit('apiChanged', { apiId: 'textgenerationwebui' });
+    expect(stopGeneration).not.toHaveBeenCalled();
+    expect(onStop).not.toHaveBeenCalled();
+
+    // Active preparing turn: switch stops exactly once.
+    ctx.mainApi = 'openai';
+    bus.emit('apiChanged', { apiId: 'openai' });
+    bus.emit('gac', 'normal', {}, false);
+    bus.emit('apiChanged', { apiId: 'textgenerationwebui' });
+    bus.emit('apiChanged', { apiId: 'openai' });
+    expect(stopGeneration).toHaveBeenCalledTimes(1);
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    controller.dispose();
+  });
 });

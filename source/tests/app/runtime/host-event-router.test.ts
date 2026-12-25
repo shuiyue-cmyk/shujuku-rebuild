@@ -99,6 +99,16 @@ function createHarness(options?: {
   sleep?: (ms: number) => Promise<void>;
   getWindow?: () => Record<string, unknown> | null;
   tableReady?: boolean;
+  endedDebounceMs?: number;
+  onNotice?: (level: 'info' | 'warning' | 'error', message: string, title: string) => void;
+  onManualOptimizationReview?: (event: never) => unknown;
+  mvuGate?: unknown;
+  continuationBridge?: unknown;
+  completionCompat?: {
+    setTurnPromptInjection: (text: string | null) => void;
+    setTurnBlockedWorldbookKeys: (keys: ReadonlySet<string>) => void;
+    clearTurnInjections: () => void;
+  };
 }) {
   let chat: ChatMessageRecord[] = options?.chat ? [...options.chat] : [];
   let chatId: string | null = options?.chatId !== undefined ? options.chatId : 'chat_001';
@@ -383,6 +393,12 @@ function createHarness(options?: {
     materializationRetries: options?.materializationRetries ?? 3,
     materializationRetryDelayMs: options?.materializationRetryDelayMs ?? 10,
     mutationDebounceMs: options?.mutationDebounceMs ?? 150,
+    endedDebounceMs: options?.endedDebounceMs,
+    onNotice: options?.onNotice,
+    onManualOptimizationReview: options?.onManualOptimizationReview as never,
+    mvuGate: options?.mvuGate as never,
+    continuationBridge: options?.continuationBridge as never,
+    completionCompat: options?.completionCompat,
     sleep: options?.sleep ?? (async () => {}),
     getWindow: options?.getWindow,
   });
@@ -1199,5 +1215,555 @@ describe('HostEventRouter', () => {
     expect(h.router.getGenerationState().regenerateAwaitingDeletion).toBe(false);
     expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
     expect(h.worldbook.syncCatalogToWorldbook).toHaveBeenCalled();
+  });
+});
+
+// ─── Wave 3-A regression tests ───────────────────────────────────────────────
+
+function autoFillSettingsMutator(snap: SettingsSnapshot): SettingsSnapshot {
+  return {
+    ...snap,
+    profile: {
+      ...snap.profile,
+      autoFill: {
+        enabled: true,
+        updateFrequency: 1,
+        floorThreshold: 0,
+        tokenThreshold: 0,
+        minResponseLength: 5,
+        skipFloors: 0,
+        batchSize: 1,
+      },
+      sections: {
+        ...snap.profile.sections,
+        worldbook: { autoSync: true, targetBook: 'main_wb' },
+      },
+    },
+  };
+}
+
+const AI_CHAT: ChatMessageRecord[] = [
+  { name: 'User', is_user: true, mes: 'Hi' },
+  { name: 'AI', is_user: false, mes: '林风抵达青云山，准备闭关突破。' },
+];
+
+async function flushMicrotasks(times = 10): Promise<void> {
+  for (let i = 0; i < times; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe('HostEventRouter Wave3-A fixes', () => {
+  it('dry-run STARTED does not poison pairing: the next real ENDED still fills', async () => {
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    // Two dry-runs (token counting / other extensions) emit STARTED only.
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal', {}, true);
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal', {}, true);
+    expect(h.router.getGenerationState().activeGenerationCount).toBe(0);
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('TT ENDED -> STOPPED order: a stop arriving right after ENDED cancels optimization and fill', async () => {
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    const endedPromise = h.router.handleGenerationEnded();
+    // TT dispatches STOPPED immediately after ENDED for a user stop.
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STOPPED);
+    await endedPromise;
+
+    expect(h.optimization.optimizeContent).not.toHaveBeenCalled();
+    expect(h.table.runFillBatch).not.toHaveBeenCalled();
+
+    // A subsequent normal generation still runs the chain.
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('ambiguous concurrent pairing fails closed, then recovers after quarantine', async () => {
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'quiet');
+    // TT ENDED carries only a numeric message_id (no generation type).
+    await h.router.handleGenerationEnded(3);
+    expect(h.table.runFillBatch).not.toHaveBeenCalled();
+    const ambiguousSpan = h.tracer.getRecentSpans().find(s => s.name === 'event.generation_ended');
+    expect(ambiguousSpan?.meta?.['skipped']).toBe('ambiguous_generation_pairing');
+
+    h.advanceClock(3_000);
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('captures epoch before the MVU gate: a chat switch during the wait drops the whole chain', async () => {
+    let releaseGate!: () => void;
+    const gatePromise = new Promise<void>(resolve => {
+      releaseGate = resolve;
+    });
+    const fakeGate = {
+      waitForSettle: vi.fn(async () => {
+        await gatePromise;
+        return { reason: 'analysis_ended', delayed: true, suspended: true, elapsedMs: 1, depth: 0, mergedIntoExisting: false };
+      }),
+      resetChat: vi.fn(),
+      cancelPendingWait: vi.fn(),
+      attach: () => () => undefined,
+      dispose: vi.fn(),
+    };
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+      mvuGate: fakeGate,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    const endedPromise = h.router.handleGenerationEnded(1);
+    await flushMicrotasks();
+    expect(fakeGate.waitForSettle).toHaveBeenCalledTimes(1);
+
+    // User switches chat while the MVU gate is still holding the chain.
+    h.epochGuard.advance();
+    h.setChatId('chat_B');
+    h.setChat([
+      { name: 'User', is_user: true, mes: '别的聊天' },
+      { name: 'AI', is_user: false, mes: '新聊天的最后一条回复内容。' },
+    ]);
+    releaseGate();
+    await endedPromise;
+
+    expect(h.optimization.optimizeContent).not.toHaveBeenCalled();
+    expect(h.table.runFillBatch).not.toHaveBeenCalled();
+  });
+
+  it('chat switch during pre-send recall aborts the send: host stop + notice, planned text never written', async () => {
+    const onNotice = vi.fn();
+    let releaseRecall!: () => void;
+    const recallPromise = new Promise<void>(resolve => {
+      releaseRecall = resolve;
+    });
+    let recallSignal: AbortSignal | undefined;
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '原始输入' }],
+      standaloneRecall: true,
+      endedDebounceMs: 0,
+      onNotice,
+    });
+    vi.mocked(h.recall.runRecall).mockImplementationOnce(async (opts) => {
+      recallSignal = opts.signal;
+      await recallPromise;
+      return {
+        status: 'ok' as const,
+        engine: 'local' as const,
+        selected: [],
+        codes: ['AM0001'],
+        formattedBlock: '<recall>STALE</recall>',
+        durationMs: 5,
+      };
+    });
+    h.router.start();
+
+    const params: Record<string, unknown> = {};
+    const pending = h.router.handleGenerationAfterCommands('normal', params, false);
+    await flushMicrotasks();
+    expect(recallSignal).toBeInstanceOf(AbortSignal);
+
+    // Switch chats mid-recall (epoch advance + new chat id, as CHAT_CHANGED does).
+    h.epochGuard.advance();
+    h.setChatId('chat_B');
+    releaseRecall();
+    await pending;
+
+    expect(h.host.stopGeneration).toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith('error', expect.stringContaining('聊天已切换'), expect.any(String));
+    expect(params['prompt']).toBeUndefined();
+    expect(h.host.getChat()[0]?.mes).toBe('原始输入');
+  });
+
+  it('user stop during pre-send planning aborts in-flight work without writing planned text', async () => {
+    const onNotice = vi.fn();
+    let releasePlot!: () => void;
+    const plotPromise = new Promise<void>(resolve => {
+      releasePlot = resolve;
+    });
+    let plotSignal: AbortSignal | undefined;
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '出发探险' }],
+      endedDebounceMs: 0,
+      onNotice,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, plotEnabledGlobal: true },
+      }),
+    });
+    vi.mocked(h.plot.runPlotProgression).mockImplementationOnce(async (req) => {
+      plotSignal = req.signal;
+      await plotPromise;
+      return {
+        status: 'ok' as const,
+        presetName: 'default',
+        taskResults: [],
+        mergedTags: {},
+        finalInjectionText: '<plot>PLAN</plot>',
+        durationMs: 5,
+      };
+    });
+    h.router.start();
+
+    const params: Record<string, unknown> = {};
+    const pending = h.router.handleGenerationAfterCommands('normal', params, false);
+    await flushMicrotasks();
+    expect(plotSignal).toBeInstanceOf(AbortSignal);
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STOPPED);
+    expect(plotSignal?.aborted).toBe(true);
+
+    releasePlot();
+    await pending;
+    expect(params['prompt']).toBeUndefined();
+    expect(h.host.getChat()[0]?.mes).toBe('出发探险');
+    expect(onNotice).toHaveBeenCalledWith('warning', expect.stringContaining('已停止'), expect.any(String));
+  });
+
+  it('echo guard: a duplicate unpaired ENDED for an already-processed floor is dropped', async () => {
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+
+    // External plugin / duplicate host ENDED with no paired STARTED.
+    await h.router.handleGenerationEnded(1);
+    await h.router.handleGenerationEnded(1);
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('pendingFillRerun coalesces into a fill-only rerun and never consumes the next pairing', async () => {
+    let releaseFill!: () => void;
+    const fillPromise = new Promise<void>(resolve => {
+      releaseFill = resolve;
+    });
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    vi.mocked(h.table.runFillBatch).mockImplementationOnce(async () => {
+      await fillPromise;
+      return { ok: true, epoch: 1, groupsProcessed: 1, results: [] };
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    const first = h.router.handleGenerationEnded();
+    await flushMicrotasks();
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+
+    // Second generation ends while the first fill is still in flight; its AI
+    // reply is a new floor (index 3).
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    h.setChat([
+      ...AI_CHAT,
+      { name: 'User', is_user: true, mes: '继续' },
+      { name: 'AI', is_user: false, mes: '林风离开青云山，踏上新的旅程。' },
+    ]);
+    const second = h.router.handleGenerationEnded();
+    await second;
+
+    releaseFill();
+    await first;
+    await flushMicrotasks();
+
+    // The coalesced fill-only rerun fills the NEW floor from generation 2
+    // (messageIndex 3) instead of corrupting pairing or filling floor 1 twice.
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(2);
+    const secondFillCall = vi.mocked(h.table.runFillBatch).mock.calls[1] as unknown as
+      | [{ readonly messageIndex?: number }]
+      | undefined;
+    expect(secondFillCall?.[0]).toEqual(expect.objectContaining({ messageIndex: 3 }));
+    expect(h.router.getGenerationState().activeGenerationCount).toBe(0);
+
+    // A genuinely new floor still fills (pairing queue is intact).
+    h.setChat([
+      ...AI_CHAT,
+      { name: 'User', is_user: true, mes: '继续' },
+      { name: 'AI', is_user: false, mes: '林风离开青云山，踏上新的旅程。' },
+      { name: 'User', is_user: true, mes: '再继续' },
+      { name: 'AI', is_user: false, mes: '林风抵达下一个山头，停下脚步。' },
+    ]);
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(3);
+  });
+
+  it('recall skipped (empty/missing chronicle) proceeds smoothly: no stop, no floor deletion', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '你好' }],
+      standaloneRecall: true,
+      endedDebounceMs: 0,
+      onNotice,
+    });
+    vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
+      status: 'empty' as never,
+      engine: 'local' as const,
+      selected: [],
+      codes: [],
+      formattedBlock: '',
+      durationMs: 1,
+      skipped: true,
+      warning: '纪要表还没有纪要，本次召回已跳过。',
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+    expect(h.host.deleteLastMessage).not.toHaveBeenCalled();
+    expect(h.host.getChat()[0]?.mes).toBe('你好');
+    expect(onNotice).toHaveBeenCalledWith('warning', expect.stringContaining('召回已跳过'), expect.any(String));
+  });
+
+  it('plot path does not force global worldbookText and applies preset contextTurns to AI floors', async () => {
+    const h = createHarness({
+      chat: [
+        { name: 'AI', is_user: false, mes: '第一条AI回复内容' },
+        { name: 'User', is_user: true, mes: '中间的用户消息' },
+        { name: 'AI', is_user: false, mes: '第二条AI回复内容' },
+      ],
+      endedDebounceMs: 0,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, plotEnabledGlobal: true },
+      }),
+    });
+    vi.mocked(h.plot.getActivePreset).mockReturnValue({
+      id: 'p1',
+      name: 'test',
+      enabled: true,
+      stage: 1,
+      order: 1,
+      prompt: '',
+      extractTags: '',
+      tasks: [],
+      contextTurns: 1,
+    } as never);
+    let textarea = '新输入';
+    h.host.getSendTextareaValue = () => textarea;
+    h.host.setSendTextareaValue = vi.fn((val: string) => {
+      textarea = val;
+      return true;
+    });
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    const plotCall = vi.mocked(h.plot.runPlotProgression).mock.calls[0]?.[0];
+    expect(plotCall?.worldbookText).toBeUndefined();
+    expect(plotCall?.recentMessages).toEqual(['第二条AI回复内容']);
+    expect(plotCall?.signal).toBeInstanceOf(AbortSignal);
+    expect(h.worldbook.collectWorldbookContext).not.toHaveBeenCalled();
+  });
+
+  it('buildWorldbookReadConfigFromSections reads plotSettings.plotWorldbookConfig with top-level fallback', async () => {
+    const { buildWorldbookReadConfigFromSections } = await import('@app/runtime/host-event-router');
+    const nested = buildWorldbookReadConfigFromSections({
+      plotSettings: {
+        plotWorldbookConfig: {
+          source: 'manual',
+          manualSelection: ['BookA', 'BookB'],
+          enabledEntries: { BookA: [1, 2] },
+          excludeDatabaseGenerated: true,
+        },
+      },
+      worldbookConfig: { source: 'chat' },
+    });
+    expect(nested.sourceMode).toBe('manual');
+    expect(nested.manualBookNames).toEqual(['BookA', 'BookB']);
+    expect(nested.enabledEntriesByBook).toEqual({ BookA: [1, 2] });
+    expect(nested.excludeDatabaseGenerated).toBe(true);
+
+    const fallback = buildWorldbookReadConfigFromSections({
+      worldbookConfig: { source: 'chat' },
+    });
+    expect(fallback.sourceMode).toBe('chat');
+  });
+
+  it('materializes the AI floor beneath trailing tool/system floors', async () => {
+    const h = createHarness({
+      chat: [
+        ...AI_CHAT,
+        { name: 'Tool', is_user: false, role: 'tool', mes: '工具输出不应被当作正文' } as ChatMessageRecord,
+      ],
+      endedDebounceMs: 0,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(h.table.runFillBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ messageIndex: 1 }),
+    );
+  });
+
+  it('manual review handler returning apply runs optimization and writes back', async () => {
+    const onManualOptimizationReview = vi.fn(async () => true);
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      onManualOptimizationReview: onManualOptimizationReview as never,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(onManualOptimizationReview).toHaveBeenCalledTimes(1);
+    expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(1);
+    expect(h.host.getChat()[1]?.mes).toBe('optimized');
+  });
+
+  it('manual review without a registered handler warns instead of silently skipping', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      onNotice,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(h.optimization.optimizeContent).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith('warning', expect.stringContaining('确认界面'), expect.any(String));
+  });
+
+  it('agent approvals are reused on regenerate and greenlightGranted=false grants nothing', async () => {
+    const skillComment = `<!-- ACU_SKILL_META_START\n${JSON.stringify({
+      version: 1,
+      skillName: 'skill-a',
+      summary: 'A',
+      triggers: ['a'],
+      updatedAt: 1,
+      updatedBy: 'manual',
+    })}\nACU_SKILL_META_END -->`;
+    const entry = (uid: number) => ({
+      uid,
+      comment: skillComment,
+      content: `content-${uid}`,
+      keys: [],
+      secondaryKeys: [],
+      constant: false,
+      enabled: true,
+      selective: false,
+      order: 1,
+      position: 0,
+    });
+    const completionCompat = {
+      setTurnPromptInjection: vi.fn(),
+      setTurnBlockedWorldbookKeys: vi.fn(),
+      clearTurnInjections: vi.fn(),
+    };
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '打开山门' }],
+      endedDebounceMs: 0,
+      onNotice,
+      completionCompat,
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    vi.mocked(h.host.getWorldbookEntries).mockResolvedValue([entry(1), entry(2)] as never);
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockResolvedValueOnce({
+      ok: true,
+      greenlightGranted: true,
+      selectedEntries: [
+        { bookName: 'main_wb', entry: entry(1), displayLabel: 'A', matchedBy: 'agent_skill' },
+      ],
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+    expect(h.worldbook.evaluateAgentDecision).toHaveBeenCalledTimes(1);
+    expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenCalledWith(new Set(['main_wb\u00002']));
+
+    // Regenerate reuses the approvals instead of dropping every controlled entry.
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockClear();
+    await h.router.handleGenerationAfterCommands('regenerate', {}, false);
+    expect(h.worldbook.evaluateAgentDecision).not.toHaveBeenCalled();
+    expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenLastCalledWith(new Set(['main_wb\u00002']));
+
+    // Explicit greenlight refusal: nothing granted, native state restored, user told.
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockResolvedValueOnce({
+      ok: true,
+      greenlightGranted: false,
+      reasoning: '本轮不放行',
+      selectedEntries: [
+        { bookName: 'main_wb', entry: entry(1), displayLabel: 'A', matchedBy: 'agent_skill' },
+      ],
+    } as never);
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+    expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenLastCalledWith(new Set());
+    expect(onNotice).toHaveBeenCalledWith('warning', expect.stringContaining('不放行'), expect.any(String));
+  });
+
+  it('late-bound manual review registration works on a live router instance', async () => {
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.start();
+    const handler = vi.fn(async () => 'apply' as const);
+    h.router.setManualOptimizationReviewHandler(handler);
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(1);
   });
 });

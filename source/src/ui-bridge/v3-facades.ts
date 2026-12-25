@@ -13,6 +13,7 @@ import {
 } from '../core/sql-ddl';
 import type { TableSheet } from '../core/table-model';
 import {
+  fetchOpencodeGoUsage as fetchOpencodeGoUsageFromDomain,
   isOpencodeGoEndpoint,
   resolveOpencodeGoUsageUrl,
 } from '../domain/ai/opencode-go-usage';
@@ -144,83 +145,29 @@ export function opencodeGoUsageUrl(endpointUrl: unknown): string | null {
   return resolveOpencodeGoUsageUrl(endpointUrl);
 }
 
-function parseGoUsageMeter(raw: unknown): OpencodeGoUsageMeter | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  const percent = Number(rec['percent']);
-  const resetsAt = typeof rec['resetsAt'] === 'number'
-    ? rec['resetsAt']
-    : Date.parse(String(rec['resetsAt'] ?? ''));
-  if (!Number.isFinite(percent) || !Number.isFinite(resetsAt)) return null;
-  return {
-    percent,
-    limited: rec['status'] === 'rate-limited' || rec['limited'] === true,
-    resetsAt,
-  };
-}
-
 /**
  * Fetches OpenCode Go subscription usage meters for UI display.
  * Throws descriptive errors for non-Go endpoints, HTTP 401/403, network/timeout
  * failures, or unrecognized response bodies (matching pre-rewrite UI behavior).
+ *
+ * Delegates to the single domain implementation
+ * (`domain/ai/opencode-go-usage`) so parsing and error semantics cannot drift;
+ * the domain returns `null` only for non-Go/unsafe URLs, which this facade
+ * surfaces as the legacy `不是 OpenCode Go 端点` error its UI callers expect.
  */
 export async function fetchOpencodeGoUsage(
   endpointUrl: string,
   apiKey: string,
   signal?: AbortSignal,
 ): Promise<OpencodeGoUsage> {
-  const url = resolveOpencodeGoUsageUrl(endpointUrl);
-  if (!url) {
-    throw new Error('不是 OpenCode Go 端点');
-  }
-  const sanitizedKey = apiKey.replace(/[\r\n\0]+/g, '').trim();
-  const controller = new AbortController();
-  let timedOut = false;
-  const onExternalAbort = (): void => {
-    controller.abort(signal?.reason);
-  };
   if (signal?.aborted) {
     throw new Error('查询已取消');
   }
-  signal?.addEventListener('abort', onExternalAbort, { once: true });
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, 15_000);
-  try {
-    const response = await fetch(url, {
-      method: 'GET',
-      credentials: 'omit',
-      redirect: 'error',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${sanitizedKey}`,
-        Accept: 'application/json',
-      },
-    });
-    if (response.status === 401) throw new Error('API 密钥无效');
-    if (response.status === 403) throw new Error('这个密钥所在的账号没有订阅 OpenCode Go');
-    if (!response.ok) throw new Error(`查询失败（HTTP ${response.status}）`);
-    const body = (await response.json().catch((): null => null)) as Record<string, unknown> | null;
-    const usage = body && typeof body === 'object' && body['usage'] && typeof body['usage'] === 'object'
-      ? (body['usage'] as Record<string, unknown>)
-      : null;
-    const rolling = parseGoUsageMeter(usage?.['rolling']);
-    const weekly = parseGoUsageMeter(usage?.['weekly']);
-    const monthly = parseGoUsageMeter(usage?.['monthly']);
-    if (!rolling || !weekly || !monthly) {
-      throw new Error('返回格式无法识别，接口可能已变更');
-    }
-    return { rolling, weekly, monthly };
-  } catch (err) {
-    if (timedOut) {
-      throw new Error('查询超时');
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onExternalAbort);
+  const usage = await fetchOpencodeGoUsageFromDomain(endpointUrl, apiKey, { signal });
+  if (!usage) {
+    throw new Error('不是 OpenCode Go 端点');
   }
+  return usage;
 }
 
 // ─── Safe HTTP Endpoint Validation ──────────────────────────────────────────
@@ -238,6 +185,64 @@ function isDisallowedIpv4Address(host: string): boolean {
   if (a === 192 && b === 168) return true;
   if (a === 0) return true;
   if (a >= 224) return true;
+  return false;
+}
+
+/**
+ * Expands an IPv6 literal (with optional `::` compression and zone id) into
+ * its eight 16-bit groups, or returns `null` when it is not a valid literal.
+ */
+function expandIpv6Groups(host: string): number[] | null {
+  const bare = host.split('%')[0] ?? host;
+  if (!bare.includes(':')) return null;
+  const halves = bare.split('::');
+  if (halves.length > 2) return null;
+  const parseHalf = (part: string): number[] | null => {
+    if (part === '') return [];
+    const groups = part.split(':').map(group => Number.parseInt(group, 16));
+    if (groups.some(group => !Number.isFinite(group) || group < 0 || group > 0xffff)) return null;
+    return groups;
+  };
+  if (halves.length === 1) {
+    const groups = parseHalf(halves[0] ?? '');
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const head = parseHalf(halves[0] ?? '');
+  const tail = parseHalf(halves[1] ?? '');
+  if (!head || !tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+/**
+ * True for IPv6 private / link-local / multicast / documentation / unspecified
+ * addresses that must never be treated as public API endpoints:
+ * `fc00::/7` (unique-local), `fe80::/10` (link-local), `ff00::/8`
+ * (multicast), `2001:db8::/32` (documentation), `::/128` (unspecified), and
+ * NAT64 `64:ff9b::/96` embeddings of a private IPv4 address. Loopback
+ * (`::1`) is handled by the caller.
+ */
+function isDisallowedIpv6Address(host: string): boolean {
+  const groups = expandIpv6Groups(host);
+  if (!groups) return true;
+  const [first = 0, second = 0] = groups;
+  if (groups.every(group => group === 0)) return true;
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xff00) === 0xff00) return true;
+  if (first === 0x2001 && second === 0x0db8) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 embeds the target IPv4 in the last
+  // 32 bits; apply the same IPv4 private-range guard to the embedded host.
+  if (
+    first === 0x0064 && second === 0xff9b
+    && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0
+  ) {
+    const hi = groups[6] ?? 0;
+    const lo = groups[7] ?? 0;
+    const embedded = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isDisallowedIpv4Address(embedded);
+  }
   return false;
 }
 
@@ -263,8 +268,10 @@ function normalizeMappedIpv6Host(host: string): string {
 
 /**
  * Throws an `Error` if `endpoint` is empty, uses an unsafe scheme, contains
- * backslashes, uses protocol-relative syntax, uses non-loopback `http://`,
- * or targets private/link-local/multicast IPv4 addresses.
+ * backslashes, uses protocol-relative syntax, embeds URL userinfo
+ * credentials, uses non-loopback `http://`, or targets
+ * private/link-local/multicast/reserved IP addresses (IPv4, IPv4-mapped
+ * IPv6, and native IPv6 unique-local/link-local/multicast/documentation).
  * Same-origin relative paths (`/path`, `./path`) are allowed.
  */
 export function assertSafeHttpEndpoint(endpoint: string): void {
@@ -292,6 +299,9 @@ export function assertSafeHttpEndpoint(endpoint: string): void {
   }
 
   const url = new URL(raw);
+  if (url.username || url.password) {
+    throw new Error('Endpoint URL must not contain embedded credentials; put the key in the API key field.');
+  }
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
 
@@ -299,9 +309,14 @@ export function assertSafeHttpEndpoint(endpoint: string): void {
     throw new Error('Plain http:// endpoints are only permitted for localhost.');
   }
 
-  const numericHost = normalizeMappedIpv6Host(host);
-  if (!isLoopback && isDisallowedIpv4Address(numericHost)) {
-    throw new Error(`Private or reserved IP endpoint "${host}" is not permitted.`);
+  if (!isLoopback) {
+    const numericHost = normalizeMappedIpv6Host(host);
+    if (isDisallowedIpv4Address(numericHost)) {
+      throw new Error(`Private or reserved IP endpoint "${host}" is not permitted.`);
+    }
+    if (numericHost.includes(':') && isDisallowedIpv6Address(numericHost)) {
+      throw new Error(`Private or reserved IP endpoint "${host}" is not permitted.`);
+    }
   }
 }
 
@@ -404,5 +419,8 @@ export function readVisualizerSourceRevision(): string {
   const chatId = bridge.runtime.services.host.getChatId() ?? '';
   const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
   const catalog = bridge.runtime.services.table.getSessionState().catalog;
-  return `${chatId}::${isolationKey}#${getCatalogRevisionId(catalog)}`;
+  // Include the visualizer domain's mutation counter: catalog object identity
+  // alone misses in-place mutations, which would leave consumers stale.
+  const domainRevision = bridge.runtime.services.visualizer.getSourceRevision();
+  return `${chatId}::${isolationKey}#${getCatalogRevisionId(catalog)}:v${domainRevision}`;
 }

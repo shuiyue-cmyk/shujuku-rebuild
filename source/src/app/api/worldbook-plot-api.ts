@@ -3,20 +3,35 @@
  * Worldbook sync/control, Agent/Skill metadata APIs, restricted `callAI`, and
  * story context extraction.
  *
+ * Plot preset activation goes through the PlotDomain's real entry points
+ * (`setDefaultPreset` for global scope, `setActivePresetForCurrentChat` for
+ * chat scope — both writing the top-level `plotPresetBindingsByChat` /
+ * `plotPresetBindings` sections the domain and UI store actually read), with a
+ * settings-level fallback writing those same real keys.
+ *
  * Zero global mutable state, zero side-effect imports, zero legacy imports.
  * ES2020-compatible for both root `tsconfig.json` and `tsconfig.vnext.json`.
  */
 
+import { isAiFloor } from '../../core/ai-floor';
 import type { PublicApiMethod, UdbAppServices } from '../contracts';
 import type { AiChatMessage } from '../../domain/contracts';
-import type { AgentSkillMeta, AgentWorldbookControlMode, PlotPresetConfig } from '../../domain/m4-contracts';
-import { PLOT_PRESETS_SETTINGS_SECTION } from '../../domain/plot/plot-domain';
-import { normalizePlotPreset } from '../../domain/plot/plot-presets';
-import { parseSkillMeta } from '../../domain/worldbook/comment-meta';
+import type { AgentSkillMeta, PlotPresetConfig } from '../../domain/m4-contracts';
+import { DEFAULT_TABLE_TEMPLATE_JSON } from '../../domain/settings/default-table-template';
 import {
+  PLOT_PRESET_BINDINGS_LEGACY_SECTION,
+  PLOT_PRESET_BINDINGS_SECTION,
+  PLOT_PRESETS_SETTINGS_SECTION,
+} from '../../domain/plot/plot-domain';
+import { normalizePlotPreset } from '../../domain/plot/plot-presets';
+import { isDatabaseGeneratedEntry, parseSkillMeta } from '../../domain/worldbook/comment-meta';
+import {
+  applyTemplateCatalogToTable,
   createMinimalCatalogFromRaw,
   isPlainCatalogObject,
   isPlainRecord,
+  logPublicApiError,
+  resolveConfiguredInjectionTarget,
   toErrorMessage,
 } from './helpers';
 
@@ -32,6 +47,31 @@ const FORBIDDEN_CALL_AI_KEYS: ReadonlySet<string> = new Set([
   'temperature',
   'stream',
 ]);
+
+type ExtendedAgentMode = 'disabled' | 'agent' | 'passive';
+
+interface AgentTakeoverCallResult {
+  readonly ok: boolean;
+  readonly updated: number;
+  readonly skipped: number;
+  readonly failed: number;
+  readonly errors: readonly string[];
+}
+
+interface WorldbookControlExtensions {
+  getEffectiveAgentControlMode?(...args: unknown[]): unknown;
+  setAgentControlMode(
+    mode: ExtendedAgentMode,
+    options?: { bookNames?: readonly string[]; runTakeover?: boolean; restoreOnDisable?: boolean },
+  ): Promise<AgentTakeoverCallResult>;
+}
+
+interface PlotDomainExtensions {
+  setDefaultPreset?(presetIdOrName: string): Promise<boolean>;
+  setActivePreset?(presetIdOrName: string): Promise<boolean>;
+  setActivePresetForCurrentChat?(presetIdOrName: string, explicitChatId?: string): Promise<boolean>;
+  clearActivePresetForCurrentChat?(explicitChatId?: string): Promise<boolean>;
+}
 
 function clonePlotPreset(preset: PlotPresetConfig): PlotPresetConfig {
   return {
@@ -55,10 +95,6 @@ function normalizeBookNamesArg(raw: unknown): string[] {
   return [];
 }
 
-function isAiMessageRecord(msg: { is_user?: boolean; is_system?: boolean }): boolean {
-  return msg.is_user !== true && msg.is_system !== true;
-}
-
 function isValidRole(role: unknown): role is AiChatMessage['role'] {
   return role === 'system' || role === 'user' || role === 'assistant';
 }
@@ -70,18 +106,52 @@ function toSkillMetaUpdatedBy(value: unknown): AgentSkillMeta['updatedBy'] | nul
   return null;
 }
 
+function delayMs(ms: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    globalThis.setTimeout(resolve, ms);
+  });
+}
+
+function isAbortError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'AbortError') return true;
+  return isPlainRecord(error) && error['name'] === 'AbortError';
+}
+
+function isRetryableAiError(error: unknown): boolean {
+  if (isAbortError(error)) return false;
+  const record: Record<string, unknown> = isPlainRecord(error)
+    ? error
+    : error instanceof Error
+      ? { name: error.name, message: error.message }
+      : {};
+  const statusRaw = record['status'] ?? record['statusCode'] ?? record['code'];
+  const status = typeof statusRaw === 'number' ? statusRaw : Number(statusRaw);
+  if (Number.isFinite(status) && status > 0) {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  const text = `${String(record['name'] ?? '')} ${String(record['message'] ?? '')} ${String(record['code'] ?? '')}`;
+  return /408|429|5\d\d|timeout|timed\s*out|network|fetch\s+failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|temporar|rate\s*limit/i.test(text);
+}
+
 export function createWorldbookPlotApi(services: UdbAppServices): Record<string, PublicApiMethod> {
-  const resolveTargetWorldbookName = async (): Promise<string | null> => {
-    if (!services.host.isWorldbookAvailable()) return null;
-    if (typeof services.worldbook.resolveInjectionTarget === 'function') {
-      return services.worldbook.resolveInjectionTarget();
+  const worldbookExt = services.worldbook as unknown as WorldbookControlExtensions;
+  const plotExt = services.plot as unknown as PlotDomainExtensions;
+
+  const getEffectiveMode = (): ExtendedAgentMode => {
+    try {
+      if (typeof worldbookExt.getEffectiveAgentControlMode === 'function') {
+        const mode = worldbookExt.getEffectiveAgentControlMode();
+        if (mode === 'agent' || mode === 'passive' || mode === 'disabled') return mode;
+      }
+    } catch {
+      // Fall through to the interface getter.
     }
-    const binding = await services.host.getCharacterWorldbookBinding();
-    if (binding.primary && binding.primary.trim()) {
-      return binding.primary.trim();
-    }
-    return null;
+    const mode = services.worldbook.getAgentControlMode() as string;
+    return mode === 'agent' || mode === 'passive' ? mode : 'disabled';
   };
+
+  const resolveTargetWorldbookName = async (): Promise<string | null> =>
+    resolveConfiguredInjectionTarget(services);
 
   const resolveBoundWorldbookNames = async (): Promise<string[]> => {
     if (!services.host.isWorldbookAvailable()) return [];
@@ -110,6 +180,58 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     );
   };
 
+  const writePlotBindingFallback = async (
+    preset: PlotPresetConfig,
+    scope: 'global' | 'chat',
+    chatId: string,
+  ): Promise<boolean> => {
+    const isolationCode = services.settings.getActiveIsolationCode();
+    try {
+      const res = await services.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const applyBinding = (sectionKey: string, value: string | undefined): void => {
+          const existing = isPlainRecord(profile.sections[sectionKey])
+            ? { ...(profile.sections[sectionKey] as Record<string, unknown>) }
+            : {};
+          if (value === undefined) {
+            delete existing[chatId];
+          } else {
+            existing[chatId] = value;
+          }
+          profile.sections[sectionKey] = existing;
+        };
+        if (scope === 'chat') {
+          if (!chatId) return;
+          applyBinding(PLOT_PRESET_BINDINGS_SECTION, preset.name);
+          applyBinding(PLOT_PRESET_BINDINGS_LEGACY_SECTION, preset.name);
+          return;
+        }
+        const existingSection = isPlainRecord(profile.sections[PLOT_PRESETS_SETTINGS_SECTION])
+          ? { ...profile.sections[PLOT_PRESETS_SETTINGS_SECTION] }
+          : {};
+        existingSection['activePresetId'] = preset.id;
+        if (!Array.isArray(existingSection['presets'])) {
+          existingSection['presets'] = [];
+        }
+        profile.sections[PLOT_PRESETS_SETTINGS_SECTION] = existingSection;
+        const plotSettings = isPlainRecord(profile.sections['plotSettings'])
+          ? { ...profile.sections['plotSettings'] }
+          : {};
+        plotSettings['lastUsedPresetName'] = preset.name;
+        profile.sections['plotSettings'] = plotSettings;
+        if (chatId) {
+          applyBinding(PLOT_PRESET_BINDINGS_SECTION, undefined);
+          applyBinding(PLOT_PRESET_BINDINGS_LEGACY_SECTION, undefined);
+        }
+      });
+      return res.ok;
+    } catch (error) {
+      logPublicApiError('activatePlotPreset', error);
+      return false;
+    }
+  };
+
   const activatePlotPreset = async (presetName: unknown, scope: 'global' | 'chat'): Promise<boolean> => {
     if (presetName === undefined || presetName === null) return false;
     const name = String(presetName).trim();
@@ -117,48 +239,72 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     const preset = findPlotPresetByNameOrId(name);
     if (!preset) return false;
 
-    const isolationCode = services.settings.getActiveIsolationCode();
     const chatId = services.host.getChatId()?.trim() ?? '';
 
-    const res = await services.settings.withWrite(draft => {
-      const profile = draft.profiles[isolationCode];
-      if (!profile) return;
-      const existingPlotSettings = isPlainRecord(profile.sections['plotSettings'])
-        ? { ...profile.sections['plotSettings'] }
-        : {};
-      if (scope === 'chat' && chatId) {
-        const existingBindings = isPlainRecord(existingPlotSettings['plotPresetBindingsByChat'])
-          ? { ...(existingPlotSettings['plotPresetBindingsByChat'] as Record<string, unknown>) }
-          : {};
-        existingBindings[chatId] = preset.name;
-        existingPlotSettings['plotPresetBindingsByChat'] = existingBindings;
-        profile.sections['plotSettings'] = existingPlotSettings;
-        return;
+    try {
+      if (scope === 'chat') {
+        if (typeof plotExt.setActivePresetForCurrentChat === 'function') {
+          return await plotExt.setActivePresetForCurrentChat(preset.id, chatId || undefined);
+        }
+        if (!chatId) return false;
+        return writePlotBindingFallback(preset, 'chat', chatId);
       }
+      if (typeof plotExt.setDefaultPreset === 'function') {
+        return await plotExt.setDefaultPreset(preset.id);
+      }
+      if (typeof plotExt.setActivePreset === 'function') {
+        const ok = await plotExt.setActivePreset(preset.id);
+        if (!ok) return false;
+        if (chatId && typeof plotExt.clearActivePresetForCurrentChat === 'function') {
+          await plotExt.clearActivePresetForCurrentChat(chatId);
+        }
+        return true;
+      }
+      return writePlotBindingFallback(preset, 'global', chatId);
+    } catch (error) {
+      logPublicApiError(scope === 'chat' ? 'injectPlotPresetToCurrentChat' : 'switchPlotPreset', error);
+      return false;
+    }
+  };
 
-      const existingSection = isPlainRecord(profile.sections[PLOT_PRESETS_SETTINGS_SECTION])
-        ? profile.sections[PLOT_PRESETS_SETTINGS_SECTION]
-        : {};
-      const existingPresets = Array.isArray(existingSection['presets'])
-        ? existingSection['presets']
-        : [];
-      profile.sections[PLOT_PRESETS_SETTINGS_SECTION] = {
-        ...existingSection,
-        activePresetId: preset.id,
-        presets: existingPresets,
+  /**
+   * Re-runs Agent takeover reconciliation after skill-metadata changes, but
+   * only while Agent mode is actually active (mirrors the UI's
+   * `syncAgentWorldbookTakeoverAfterSkillChange` guard — never force-enables
+   * Agent mode as a side effect).
+   */
+  const syncTakeoverAfterSkillChange = async (): Promise<{
+    readonly ok: boolean;
+    readonly takeover?: AgentTakeoverCallResult;
+    readonly error?: string;
+  }> => {
+    if (getEffectiveMode() !== 'agent') {
+      return { ok: true };
+    }
+    try {
+      const takeover = await worldbookExt.setAgentControlMode('agent', { runTakeover: true });
+      const ok = takeover.failed === 0;
+      return {
+        ok,
+        takeover,
+        ...(ok ? {} : { error: takeover.errors.join('; ') || 'Agent takeover reconciliation incomplete.' }),
       };
-      existingPlotSettings['activePresetId'] = preset.id;
-      existingPlotSettings['presetName'] = preset.name;
-      if (chatId) {
-        const existingBindings = isPlainRecord(existingPlotSettings['plotPresetBindingsByChat'])
-          ? { ...(existingPlotSettings['plotPresetBindingsByChat'] as Record<string, unknown>) }
-          : {};
-        existingBindings[chatId] = preset.name;
-        existingPlotSettings['plotPresetBindingsByChat'] = existingBindings;
-      }
-      profile.sections['plotSettings'] = existingPlotSettings;
-    });
-    return res.ok;
+    } catch (error) {
+      logPublicApiError('syncAgentWorldbookTakeover', error);
+      return { ok: false, error: toErrorMessage(error) };
+    }
+  };
+
+  const readAgentSnapshot = (): unknown => {
+    const sections = services.settings.getActiveProfile().sections;
+    if (sections['agentWorldbookControlSnapshot'] !== undefined) {
+      return sections['agentWorldbookControlSnapshot'];
+    }
+    const plotSettings = sections['plotSettings'];
+    if (isPlainRecord(plotSettings)) {
+      return plotSettings['agentWorldbookControlSnapshot'];
+    }
+    return undefined;
   };
 
   const importPlotPresetFromDataImpl = async (
@@ -220,14 +366,17 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       return { success: false, message: `Failed to save plot preset "${finalName}".` };
     }
 
+    let switchedCurrentChat = false;
     if (switchTo) {
-      await activatePlotPreset(finalName, 'global');
+      // Legacy semantics: `switchTo` injects the preset into the CURRENT
+      // chat (chat-scoped binding), it does not change the global default.
+      switchedCurrentChat = await activatePlotPreset(finalName, 'chat');
     }
 
     return {
       success: true,
       presetName: finalName,
-      message: switchTo
+      message: switchedCurrentChat
         ? `预设 "${finalName}" 已成功导入到全局预设库，并已切换当前聊天使用该预设。`
         : `预设 "${finalName}" 已成功导入到全局预设库！`,
     };
@@ -320,13 +469,18 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         warning: '',
         message: '',
       };
+      const appendWarning = (warning: string): void => {
+        result.warning = result.warning ? `${result.warning}；${warning}` : warning;
+      };
 
       try {
-        if (opts['injectTemplate'] !== false && opts['templateData'] !== undefined) {
-          const rawTemplate = typeof opts['templateData'] === 'string'
-            ? (JSON.parse(opts['templateData']) as unknown)
-            : opts['templateData'];
-          if (!isPlainCatalogObject(rawTemplate)) {
+        if (opts['injectTemplate'] !== false) {
+          const rawTemplate: unknown = opts['templateData'] !== undefined
+            ? (typeof opts['templateData'] === 'string'
+              ? (JSON.parse(opts['templateData']) as unknown)
+              : opts['templateData'])
+            : (JSON.parse(DEFAULT_TABLE_TEMPLATE_JSON) as unknown);
+          if (!isPlainRecord(rawTemplate) || !isPlainCatalogObject(rawTemplate)) {
             throw new Error('Invalid templateData provided to initGameSession.');
           }
           const catalog = createMinimalCatalogFromRaw(rawTemplate as Record<string, unknown>);
@@ -335,51 +489,80 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
             throw new Error('Cannot inject template into an empty chat.');
           }
           const isolationKey = services.table.getSessionState().isolationKey || services.settings.getActiveIsolationCode();
-          const commit = services.persistence.commitSlot(chat, 0, isolationKey, catalog, {
-            source: 'import',
-            forceSnapshot: true,
-            skipIfUnchanged: false,
-          });
-          if (commit.written) {
-            await services.host.saveChat();
+          const resetExisting = opts['resetExistingTableData'] !== false;
+          if (resetExisting) {
+            const commit = services.persistence.commitSlot(chat, 0, isolationKey, catalog, {
+              source: 'import',
+              forceSnapshot: true,
+              skipIfUnchanged: false,
+            });
+            if (commit.written) {
+              await services.host.saveChat();
+            }
+            await services.table.loadChatSession(isolationKey);
+          } else {
+            const applied = await applyTemplateCatalogToTable(services, catalog, true);
+            if (!applied) {
+              const commit = services.persistence.commitSlot(chat, 0, isolationKey, catalog, {
+                source: 'import',
+                forceSnapshot: true,
+                skipIfUnchanged: false,
+              });
+              if (commit.written) {
+                await services.host.saveChat();
+              }
+              await services.table.loadChatSession(isolationKey);
+            }
           }
-          await services.table.loadChatSession(isolationKey);
           result.templateInjected = true;
           result.runtimeReady = services.table.isSqlReadReady();
 
+          const charRecord = isPlainRecord(characterData) ? characterData : {};
+          const nestedData = isPlainRecord(charRecord['data']) ? charRecord['data'] : {};
           const charName =
-            isPlainRecord(characterData) && typeof characterData['name'] === 'string'
-              ? characterData['name'].trim()
-              : '';
+            (typeof charRecord['name'] === 'string' ? charRecord['name'].trim() : '')
+            || (typeof nestedData['name'] === 'string' ? nestedData['name'].trim() : '');
           const presetName =
             typeof opts['templatePresetName'] === 'string' && opts['templatePresetName'].trim()
               ? opts['templatePresetName'].trim()
               : charName;
           if (presetName) {
-            await services.settings.upsertTemplatePreset({
-              name: presetName,
-              templateJson: JSON.stringify(catalog),
-              updatedAt: Date.now(),
-            });
+            try {
+              const presetWrite = await services.settings.upsertTemplatePreset({
+                name: presetName,
+                templateJson: JSON.stringify(catalog),
+                updatedAt: Date.now(),
+              });
+              if (!presetWrite.ok) {
+                appendWarning(`模板已保存，但模板预设注册失败：${presetWrite.error ?? 'settings write failed'}`);
+              }
+            } catch (error) {
+              appendWarning(`模板已保存，但模板预设注册失败：${toErrorMessage(error)}`);
+            }
           }
         }
 
-        if (opts['loadPreset'] !== false && opts['presetData'] !== undefined) {
-          const imported = await importPlotPresetFromDataImpl(opts['presetData'], {
-            overwrite: true,
-            switchTo: true,
-          });
-          if (imported['success'] === true) {
-            result.presetLoaded = true;
+        if (opts['loadPreset'] !== false) {
+          if (opts['presetData'] === undefined) {
+            appendWarning('未提供 presetData，跳过剧情推进预设加载（预设由内容方自备）');
           } else {
-            const msg = String(imported['message'] ?? 'Plot preset import failed.');
-            result.warning = result.warning ? `${result.warning}; ${msg}` : msg;
+            const imported = await importPlotPresetFromDataImpl(opts['presetData'], {
+              overwrite: true,
+              switchTo: true,
+            });
+            if (imported['success'] === true) {
+              result.presetLoaded = true;
+            } else {
+              appendWarning(String(imported['message'] ?? 'Plot preset import failed.'));
+            }
           }
         }
 
         result.success = true;
         result.message = '游戏初始化成功';
+        result.runtimeReady = services.table.isSqlReadReady();
       } catch (error) {
+        logPublicApiError('initGameSession', error);
         result.success = false;
         result.message = `初始化失败: ${toErrorMessage(error)}`;
       }
@@ -390,36 +573,91 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     // ── Worldbook, Agent/Skill & AI Group ───────────────────────────────────
     async getAgentWorldbookControl(): Promise<Record<string, unknown>> {
       try {
-        const mode = services.worldbook.getAgentControlMode();
-        return {
-          success: true,
-          control: {
-            mode,
-            enabled: mode !== 'disabled',
+        const mode = getEffectiveMode();
+        const sections = services.settings.getActiveProfile().sections;
+        const primary = sections['agentWorldbookControl'];
+        const plotSettings = isPlainRecord(sections['plotSettings']) ? sections['plotSettings'] : {};
+        const rawControl = isPlainRecord(primary)
+          ? primary
+          : isPlainRecord(plotSettings['agentWorldbookControl'])
+            ? plotSettings['agentWorldbookControl']
+            : {};
+        const ctxRaw = isPlainRecord(rawControl['contextSettings']) ? rawControl['contextSettings'] : {};
+        const readCount = (key: string, fallback: number): number => {
+          const num = Number(ctxRaw[key]);
+          return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback;
+        };
+        const toSegments = (raw: unknown): Array<{ role: string; content: string }> => {
+          if (!Array.isArray(raw)) return [];
+          const out: Array<{ role: string; content: string }> = [];
+          for (const item of raw) {
+            if (!isPlainRecord(item) || typeof item['content'] !== 'string') continue;
+            out.push({
+              role: typeof item['role'] === 'string' && item['role'].trim() ? item['role'].trim() : 'user',
+              content: item['content'],
+            });
+          }
+          return out;
+        };
+        const positiveOr = (value: unknown, fallback: number): number => {
+          const num = Number(value);
+          return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback;
+        };
+        const scopeRaw = isPlainRecord(rawControl['worldbookScope']) ? rawControl['worldbookScope'] : {};
+        const control: Record<string, unknown> = {
+          mode,
+          enabled: mode !== 'disabled',
+          contextSettings: {
+            decisionRecentContextCharLimit: readCount('decisionRecentContextCharLimit', 2),
+            decisionPreviousPlotCharLimit: readCount('decisionPreviousPlotCharLimit', 1),
+            decisionWorldbookContentPreviewLimit: readCount('decisionWorldbookContentPreviewLimit', 1000),
+            decisionWorldbookCandidateLimit: readCount('decisionWorldbookCandidateLimit', 100),
+            skillifyContentPreviewLimit: readCount('skillifyContentPreviewLimit', 1200),
+            skillifyMaxEntries: readCount('skillifyMaxEntries', 100),
+            plotWorldbookScanMessageLimit: readCount('plotWorldbookScanMessageLimit', 3),
+            agentAiMaxRetries: readCount('agentAiMaxRetries', 2),
+            greenlightMinTkBudget: readCount('greenlightMinTkBudget', 20000),
+            greenlightMaxTkBudget: readCount('greenlightMaxTkBudget', 80000),
+          },
+          agentDecisionPromptSegments: toSegments(rawControl['agentDecisionPromptSegments']),
+          agentSkillifyPromptSegments: toSegments(rawControl['agentSkillifyPromptSegments']),
+          agentApiPreset: typeof rawControl['agentApiPreset'] === 'string' ? rawControl['agentApiPreset'] : '',
+          agentSkillApiPreset: typeof rawControl['agentSkillApiPreset'] === 'string' ? rawControl['agentSkillApiPreset'] : '',
+          agentDecisionConcurrency: positiveOr(rawControl['agentDecisionConcurrency'], 1),
+          maxSkillifyConcurrency: positiveOr(rawControl['maxSkillifyConcurrency'], 1),
+          worldbookScope: {
+            source: scopeRaw['source'] === 'manual' ? 'manual' : 'character',
+            manualSelection: Array.isArray(scopeRaw['manualSelection'])
+              ? scopeRaw['manualSelection'].filter((item): item is string => typeof item === 'string')
+              : [],
           },
         };
+        return {
+          success: true,
+          mode,
+          enabled: mode !== 'disabled',
+          control,
+        };
       } catch (error) {
+        logPublicApiError('getAgentWorldbookControl', error);
         return { success: false, error: toErrorMessage(error) };
       }
     },
 
     async setAgentWorldbookMode(mode: unknown, options?: unknown): Promise<Record<string, unknown>> {
-      const normalizedMode: AgentWorldbookControlMode | null =
-        mode === 'disabled' || mode === 'agent'
-          ? mode
-          : mode === 'passive'
-            ? 'disabled'
-            : null;
+      // `passive` is a first-class mode (read-only candidate observation): it
+      // must be passed through verbatim, never coerced to `disabled` (which
+      // would trigger a worldbook restore).
+      const normalizedMode: ExtendedAgentMode | null =
+        mode === 'disabled' || mode === 'agent' || mode === 'passive' ? mode : null;
       if (!normalizedMode) {
-        return { success: false, error: 'Agent worldbook mode must be "disabled" or "agent".' };
+        return { success: false, error: 'Agent 世界书模式必须是 disabled、passive 或 agent。' };
       }
       try {
         const opts = isPlainRecord(options) ? options : {};
-        const bookNames = Array.isArray(opts['bookNames'])
-          ? opts['bookNames'].filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
-          : undefined;
-        const result = await services.worldbook.setAgentControlMode(normalizedMode, {
-          ...(bookNames ? { bookNames } : {}),
+        const bookNames = normalizeBookNamesArg(opts['bookNames']);
+        const result = await worldbookExt.setAgentControlMode(normalizedMode, {
+          ...(bookNames.length > 0 ? { bookNames } : {}),
           ...(typeof opts['runTakeover'] === 'boolean' ? { runTakeover: opts['runTakeover'] } : {}),
           ...(typeof opts['restoreOnDisable'] === 'boolean' ? { restoreOnDisable: opts['restoreOnDisable'] } : {}),
         });
@@ -430,6 +668,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           ...(result.errors.length > 0 ? { error: result.errors.join('; ') } : {}),
         };
       } catch (error) {
+        logPublicApiError('setAgentWorldbookMode', error);
         return { success: false, error: toErrorMessage(error) };
       }
     },
@@ -449,11 +688,17 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
             else failed += 1;
           }
         }
+        const sync = cleared > 0
+          ? await syncTakeoverAfterSkillChange()
+          : { ok: true };
         return {
-          success: failed === 0,
+          success: failed === 0 && sync.ok,
           result: { cleared, failed, bookNames: targets },
+          ...(sync.takeover ? { takeover: sync.takeover } : {}),
+          ...(sync.error ? { error: sync.error } : {}),
         };
       } catch (error) {
+        logPublicApiError('clearAgentWorldbookSkillMetas', error);
         return { success: false, error: toErrorMessage(error) };
       }
     },
@@ -466,6 +711,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         const uids = Array.isArray(opts['uids'])
           ? opts['uids'].filter((id): id is string | number => typeof id === 'string' || typeof id === 'number')
           : undefined;
+        const runTakeover = opts['runTakeover'] !== false;
         let updated = 0;
         let failed = 0;
         const errors: string[] = [];
@@ -475,12 +721,21 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           failed += res.failed;
           errors.push(...res.errors);
         }
+        const sync = updated > 0 && runTakeover
+          ? await syncTakeoverAfterSkillChange()
+          : { ok: true };
+        const snapshot = sync.takeover ? readAgentSnapshot() : undefined;
+        const success = failed === 0 && sync.ok;
         return {
-          success: failed === 0,
+          success,
           skillify: { updated, failed, errors },
+          ...(sync.takeover ? { takeover: sync.takeover } : {}),
+          ...(snapshot !== undefined ? { snapshot } : {}),
           ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+          ...(sync.error ? { error: sync.error } : {}),
         };
       } catch (error) {
+        logPublicApiError('runAgentWorldbookSkillify', error);
         return { success: false, error: toErrorMessage(error) };
       }
     },
@@ -518,6 +773,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         const ok = await services.worldbook.saveSkillMeta(normalizedBook, uid, skillMeta);
         return { success: ok, result: { updated: ok, meta: skillMeta } };
       } catch (error) {
+        logPublicApiError('saveAgentWorldbookSkillMeta', error);
         return { success: false, error: toErrorMessage(error) };
       }
     },
@@ -529,8 +785,15 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       }
       try {
         const ok = await services.worldbook.deleteSkillMeta(normalizedBook, uid);
-        return { success: ok, result: { updated: ok } };
+        const sync = ok ? await syncTakeoverAfterSkillChange() : { ok: true };
+        return {
+          success: ok && sync.ok,
+          result: { updated: ok },
+          ...(sync.takeover ? { takeover: sync.takeover } : {}),
+          ...(sync.error ? { error: sync.error } : {}),
+        };
       } catch (error) {
+        logPublicApiError('deleteAgentWorldbookSkillMeta', error);
         return { success: false, error: toErrorMessage(error) };
       }
     },
@@ -540,15 +803,26 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         const opts = isPlainRecord(options) ? options : {};
         const catalog = services.table.getCatalog();
         if (!catalog) return false;
-        const explicitBook = typeof opts['targetBook'] === 'string' ? opts['targetBook'].trim() : '';
+        const explicitBook =
+          (typeof opts['targetBook'] === 'string' ? opts['targetBook'].trim() : '')
+          || (typeof opts['bookName'] === 'string' ? opts['bookName'].trim() : '');
         const targetBook = explicitBook || (await resolveTargetWorldbookName());
         if (!targetBook) return false;
         const isolationKey = services.table.getSessionState().isolationKey || services.settings.getActiveIsolationCode();
+        const createIfNeeded = opts['createIfNeeded'] !== false;
+        if (!createIfNeeded) {
+          // Legacy semantics: update-only sync must not create readable
+          // entries that do not exist yet.
+          const entries = await services.host.getWorldbookEntries(targetBook);
+          const hasExisting = entries.some(entry => isDatabaseGeneratedEntry(entry, isolationKey || undefined));
+          if (!hasExisting) return true;
+        }
         const result = await services.worldbook.syncCatalogToWorldbook(catalog, targetBook, {
           isolationKey,
         });
         return result.ok;
-      } catch {
+      } catch (error) {
+        logPublicApiError('syncWorldbookEntries', error);
         return false;
       }
     },
@@ -565,7 +839,8 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           isolationKey,
         });
         return result.ok;
-      } catch {
+      } catch (error) {
+        logPublicApiError('refreshDataAndWorldbook', error);
         return false;
       }
     },
@@ -593,7 +868,8 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           await services.host.saveChat();
         }
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('reoptimizeMessage', error);
         return false;
       }
     },
@@ -607,7 +883,8 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           services.optimization.stopAutoCompression();
         }
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('cancelContentOptimization', error);
         return false;
       }
     },
@@ -619,7 +896,8 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         const isolationKey = services.table.getSessionState().isolationKey || services.settings.getActiveIsolationCode();
         await services.worldbook.deleteAllGeneratedEntries(targetBook, isolationKey);
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('deleteInjectedEntries', error);
         return false;
       }
     },
@@ -630,16 +908,35 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         if (typeof services.worldbook.setOutlineEntryEnabled === 'function') {
           return await services.worldbook.setOutlineEntryEnabled(flag);
         }
+        // Fallback for domain stubs without the composite method: persist the
+        // flag exactly like WorldbookDomainService does, then re-sync so the
+        // outline/summary entries pick up the new state.
+        const isolationCode = services.settings.getActiveIsolationCode();
+        const writeRes = await services.settings.withWrite(draft => {
+          const profile = draft.profiles[isolationCode];
+          if (!profile) return;
+          const wbRaw = profile.sections['worldbookConfig'];
+          const wbCfg = isPlainRecord(wbRaw) ? { ...wbRaw } : {};
+          wbCfg['outlineEntryEnabled'] = flag;
+          wbCfg['zeroTkOccupyMode'] = !flag;
+          profile.sections['worldbookConfig'] = wbCfg;
+          profile.sections['outlineEntryEnabled'] = flag;
+        });
+        if (!writeRes.ok) {
+          logPublicApiError('setOutlineEntryEnabled', writeRes.error ?? 'settings write failed');
+          return false;
+        }
         const catalog = services.table.getCatalog();
         if (!catalog) return true;
         const targetBook = await resolveTargetWorldbookName();
         if (!targetBook) return true;
-        const isolationKey = services.table.getSessionState().isolationKey || services.settings.getActiveIsolationCode();
+        const isolationKey = services.table.getSessionState().isolationKey || isolationCode;
         const result = await services.worldbook.syncCatalogToWorldbook(catalog, targetBook, {
           isolationKey,
         });
         return result.ok;
-      } catch {
+      } catch (error) {
+        logPublicApiError('setOutlineEntryEnabled', error);
         return false;
       }
     },
@@ -651,7 +948,8 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
         const entries = await services.host.getWorldbookEntries(normalizedBook);
         const target = entries.find(entry => String(entry.uid) === String(uid));
         return target ? parseSkillMeta(target.comment) : null;
-      } catch {
+      } catch (error) {
+        logPublicApiError('getWorldbookEntrySkillMeta', error);
         return null;
       }
     },
@@ -671,78 +969,102 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           }
         }
         return items;
-      } catch {
+      } catch (error) {
+        logPublicApiError('listWorldbookSkillMetas', error);
         return [];
       }
     },
 
     async callAI(messages: unknown, options?: unknown): Promise<string | null> {
-      try {
-        if (!Array.isArray(messages) || messages.length === 0) return null;
-
-        const opts = isPlainRecord(options) ? options : {};
-        for (const key of Object.keys(opts)) {
-          if (FORBIDDEN_CALL_AI_KEYS.has(key)) {
-            return null;
-          }
-        }
-
-        const sanitizedMessages: AiChatMessage[] = [];
-        for (const rawMsg of messages) {
-          if (!isPlainRecord(rawMsg) || !isValidRole(rawMsg['role']) || typeof rawMsg['content'] !== 'string') {
-            return null;
-          }
-          sanitizedMessages.push({
-            role: rawMsg['role'],
-            content: rawMsg['content'],
-          });
-        }
-
-        const presetName = typeof opts['presetName'] === 'string' ? opts['presetName'].trim() : '';
-        let presetId: string | undefined;
-        if (presetName) {
-          const found = services.settings.listApiPresets().find(
-            preset => preset.name === presetName || preset.id === presetName,
-          );
-          if (found) {
-            presetId = found.id;
-          }
-        }
-
-        const rawMaxTokens = opts['max_tokens'] ?? opts['maxTokens'];
-        const maxTokens =
-          rawMaxTokens !== undefined && Number.isFinite(Number(rawMaxTokens)) && Number(rawMaxTokens) > 0
-            ? Math.trunc(Number(rawMaxTokens))
-            : undefined;
-
-        const result = await services.ai.complete({
-          messages: sanitizedMessages,
-          namespace: 'worldbook-ai',
-          ...(presetId !== undefined ? { presetId } : {}),
-          ...(maxTokens !== undefined ? { maxTokens } : {}),
-        });
-        return result.content;
-      } catch {
+      // Validate up-front (never retried): shape + forbidden credential keys.
+      if (!Array.isArray(messages) || messages.length === 0) {
+        logPublicApiError('callAI', 'messages must be a non-empty array');
         return null;
       }
+      const opts = isPlainRecord(options) ? options : {};
+      for (const key of Object.keys(opts)) {
+        if (FORBIDDEN_CALL_AI_KEYS.has(key)) {
+          logPublicApiError('callAI', `options contain forbidden key "${key}"`);
+          return null;
+        }
+      }
+      const sanitizedMessages: AiChatMessage[] = [];
+      for (const rawMsg of messages) {
+        if (!isPlainRecord(rawMsg) || !isValidRole(rawMsg['role']) || typeof rawMsg['content'] !== 'string') {
+          logPublicApiError('callAI', 'each message must have a valid role and string content');
+          return null;
+        }
+        sanitizedMessages.push({
+          role: rawMsg['role'],
+          content: rawMsg['content'],
+        });
+      }
+
+      const presetName = typeof opts['presetName'] === 'string' ? opts['presetName'].trim() : '';
+      let presetId: string | undefined;
+      if (presetName) {
+        const found = services.settings.listApiPresets().find(
+          preset => preset.name === presetName || preset.id === presetName,
+        );
+        if (found) {
+          presetId = found.id;
+        }
+      }
+      const rawMaxTokens = opts['max_tokens'] ?? opts['maxTokens'];
+      const maxTokens =
+        rawMaxTokens !== undefined && Number.isFinite(Number(rawMaxTokens)) && Number(rawMaxTokens) > 0
+          ? Math.trunc(Number(rawMaxTokens))
+          : undefined;
+
+      // Transient-error retry wrapper (legacy parity): up to 3 attempts with
+      // 800ms -> 1600ms exponential backoff for 408/429/5xx/network errors;
+      // Abort is passed through immediately. Failures are logged WITHOUT the
+      // upstream response body.
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          const result = await services.ai.complete({
+            messages: sanitizedMessages,
+            namespace: 'worldbook-ai',
+            ...(presetId !== undefined ? { presetId } : {}),
+            ...(maxTokens !== undefined ? { maxTokens } : {}),
+          });
+          return result.content;
+        } catch (error) {
+          if (isAbortError(error) || attempt >= maxAttempts || !isRetryableAiError(error)) {
+            logPublicApiError('callAI', 'AI call failed, returning null');
+            return null;
+          }
+          const backoff = Math.min(800 * 2 ** (attempt - 1), 8000);
+          await delayMs(backoff);
+        }
+      }
+      return null;
     },
 
     getStoryContext(maxTurns?: unknown): string {
-      const limit =
-        typeof maxTurns === 'number' && Number.isFinite(maxTurns) && maxTurns > 0
-          ? Math.trunc(maxTurns)
-          : 3;
-      const chat = services.host.getChat();
-      if (!Array.isArray(chat) || chat.length === 0) return '';
+      try {
+        const limit =
+          typeof maxTurns === 'number' && Number.isFinite(maxTurns) && maxTurns > 0
+            ? Math.trunc(maxTurns)
+            : 3;
+        const chat = services.host.getChat();
+        if (!Array.isArray(chat) || chat.length === 0) return '';
 
-      const aiMessages: string[] = [];
-      for (let i = chat.length - 1; i >= 0 && aiMessages.length < limit; i -= 1) {
-        const msg = chat[i];
-        if (msg && isAiMessageRecord(msg) && typeof msg.mes === 'string' && msg.mes.length > 0) {
-          aiMessages.unshift(msg.mes);
+        const aiMessages: string[] = [];
+        for (let i = chat.length - 1; i >= 0 && aiMessages.length < limit; i -= 1) {
+          const msg = chat[i];
+          // Canonical TT 2.3+ classification: excludes unhidden tool floors
+          // (`{ role: 'tool' }`) even after `/unhide` flips `is_system`.
+          if (msg && isAiFloor(msg) && typeof msg.mes === 'string' && msg.mes.length > 0) {
+            aiMessages.unshift(msg.mes);
+          }
         }
+        return aiMessages.join('\n\n');
+      } catch (error) {
+        logPublicApiError('getStoryContext', error);
+        return '';
       }
-      return aiMessages.join('\n\n');
     },
   };
 }

@@ -13,6 +13,7 @@ import type {
   UiLauncherHooks,
 } from '../contracts';
 import { createDataAdminApi } from './data-admin-api';
+import type { PublicApiSharedState } from './helpers';
 import { createSettingsPresetApi } from './settings-preset-api';
 import { createSqlPublicApi, installRuntimeGatedSqlReadApi } from './sql-public-api';
 import { createTablePublicApi } from './table-public-api';
@@ -174,7 +175,11 @@ export function createAutoCardUpdaterApi(
   uiLauncher?: UiLauncherHooks,
   options?: CreatePublicApiOptions,
 ): CreatedPublicApi {
-  const tableBundle = createTablePublicApi(services);
+  // Shared instance state: the settings facade writes the manual-selection
+  // overlay here synchronously; the table facade's `triggerUpdate` reads it
+  // so a just-set selection applies even before the settings queue flushes.
+  const sharedState: PublicApiSharedState = { manualSelection: null };
+  const tableBundle = createTablePublicApi(services, sharedState);
   const sqlApi = createSqlPublicApi(services, persisted => tableBundle.notifyTableUpdate(persisted));
   const settingsPresetApi = createSettingsPresetApi(
     services,
@@ -184,6 +189,7 @@ export function createAutoCardUpdaterApi(
       if (typeof fn !== 'function') return false;
       return (await fn()) === true;
     },
+    sharedState,
   );
   const worldbookPlotApi = createWorldbookPlotApi(services);
   const dataAdminApi = createDataAdminApi(services, persisted => tableBundle.notifyTableUpdate(persisted));

@@ -8,12 +8,12 @@
 
 import {
   deepCloneTableCatalog,
+  getSortedSheets,
   type TableCatalog,
   type TableCellValue,
   type TableRow,
   type TableSheet,
 } from '../../core/table-model';
-import type { EpochToken } from '../../core/contracts';
 import {
   emptyLockBucket,
   getLockScopeKey,
@@ -25,16 +25,20 @@ import type { TableLockBucket } from '../../domain/contracts';
 import { hydrateCatalogToSqlite } from '../../infra/sqlite/schema-hydrator';
 import type { PublicApiMethod, UdbAppServices } from '../contracts';
 import {
+  applyTemplateCatalogToTable,
   buildEmptyRow,
   createMinimalCatalogFromRaw,
-  deepClonePlainValue,
   getActiveIsolationCode,
   isPlainCatalogObject,
   isPlainRecord,
+  logPublicApiError,
   resolveColumnEntry,
+  resolveConfiguredInjectionTarget,
+  resolvePersistedManualSelection,
   resolveSheetTarget,
   toBooleanOption,
   toTableCellValue,
+  type PublicApiSharedState,
 } from './helpers';
 
 export interface TableUpdateNotifyMeta {
@@ -163,7 +167,14 @@ function buildSyntheticColKey(dataColIndex: number): string {
   return `__col_${dataColIndex}`;
 }
 
-export function createTablePublicApi(services: UdbAppServices): TablePublicApiBundle {
+interface FillBatchRunner {
+  runFillBatch(request?: { mode?: 'manual'; targetSheetKeys?: readonly string[] }): Promise<{ ok: boolean }>;
+}
+
+export function createTablePublicApi(
+  services: UdbAppServices,
+  sharedState?: PublicApiSharedState,
+): TablePublicApiBundle {
   // Instance-scoped callback registries & re-entrancy coalescing flags (ZERO globals!)
   const tableUpdateCallbacks: TableUpdateCallback[] = [];
   const tableFillStartCallbacks: TableFillStartCallback[] = [];
@@ -178,6 +189,9 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
   let overlayLockSeq = 0;
   let overlaySpecialSeq = 0;
   let suppressTableUpdateDepth = 0;
+  // Legacy `isAutoUpdatingCard` parity: triggerUpdate/manualUpdate are
+  // mutually exclusive while a fill batch is in flight.
+  let isTriggerUpdateRunning = false;
 
   const isSkipNotifyOption = (source: unknown): boolean => {
     if (!isPlainRecord(source)) return false;
@@ -235,6 +249,16 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         const scopeMap = profile.tableUpdateLocks[scopeKey] ?? {};
         scopeMap[sheetKey] = nextBucket;
         profile.tableUpdateLocks[scopeKey] = scopeMap;
+      })
+      .then(res => {
+        if (!res.ok) {
+          // Dropping the overlay in `finally` rolls the sync view back to the
+          // last persisted bucket.
+          logPublicApiError('persistTableLock', res.error ?? 'settings write failed');
+        }
+      })
+      .catch(error => {
+        logPublicApiError('persistTableLock', error);
       })
       .finally(() => {
         if (overlayLockSeq === seq) {
@@ -419,7 +443,17 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
       const persist = shouldPersistImport(options);
 
       if (!persist) {
-        hydrateCatalogToSqlite(services.sqliteEngine, catalog);
+        // Runtime-only restore must update TableDomain's in-memory catalog
+        // (via its unified apply path), not just SQLite — otherwise the next
+        // CRUD/fill based on the stale in-memory catalog overwrites the
+        // restored data. The domain event is suppressed so subscribers still
+        // see exactly one `persisted: false` notification.
+        const applied = await withOptionalSuppressNotify(true, () =>
+          applyTemplateCatalogToTable(services, catalog, false),
+        );
+        if (!applied) {
+          hydrateCatalogToSqlite(services.sqliteEngine, catalog);
+        }
         notifyTableUpdate(false);
         return true;
       }
@@ -440,7 +474,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
       await services.table.loadChatSession(isolationKey);
       notifyTableUpdate(commit.written);
       return true;
-    } catch {
+    } catch (error) {
+      logPublicApiError('importTableAsJson', error);
       return false;
     }
   };
@@ -569,9 +604,11 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
     },
 
     // ── Core Data & History Group ───────────────────────────────────────────
-    exportTableAsJson(): TableCatalog | null {
+    exportTableAsJson(): TableCatalog {
       const catalog = services.table.getCatalog();
-      return catalog ? deepCloneTableCatalog(catalog) : null;
+      // Legacy contract: `{}` (never null) when no catalog is loaded, so
+      // `Object.keys(await exportTableAsJson())` cannot throw for callers.
+      return catalog ? deepCloneTableCatalog(catalog) : ({} as TableCatalog);
     },
 
     importTableAsJson: importTableAsJsonImpl,
@@ -580,28 +617,64 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
       return importTableAsJsonImpl(jsonString, { mode: 'restore', persist: false });
     },
 
-    async triggerUpdate(): Promise<boolean> {
+    async triggerUpdate(targetSheetKeysOverride?: unknown): Promise<boolean> {
+      if (isTriggerUpdateRunning) {
+        return false;
+      }
       if (!services.table.isSqlReadReady()) {
         return false;
       }
-      notifyTableFillStart();
-      const runner = services.table as unknown as {
-        runFillBatch?: (req?: { mode?: 'manual' }) => Promise<{ ok: boolean; epoch: EpochToken; groupsProcessed: number }>;
-      };
+      const runner = services.table as unknown as Partial<FillBatchRunner>;
       if (typeof runner.runFillBatch !== 'function') {
         return true;
       }
+
+      // Resolve the manual selection (explicit override > shared pending
+      // overlay > persisted `sections.manualUpdate`) and restrict the fill
+      // batch to those sheets. No selection means "fill all sheets".
+      let targetSheetKeys: string[] | undefined;
+      const catalogForTargets = services.table.getCatalog();
+      const availableKeys = catalogForTargets
+        ? new Set(getSortedSheets(catalogForTargets).map(entry => entry.sheetKey))
+        : null;
+      const filterToCatalog = (keys: readonly string[]): string[] =>
+        availableKeys ? keys.filter(key => availableKeys.has(key)) : keys.slice();
+      if (Array.isArray(targetSheetKeysOverride)) {
+        const requested = filterToCatalog(
+          targetSheetKeysOverride.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map(item => item.trim()),
+        );
+        if (requested.length > 0) {
+          targetSheetKeys = requested;
+        }
+      } else {
+        const selection = sharedState?.manualSelection ?? resolvePersistedManualSelection(services);
+        if (selection.hasManualSelection && selection.selectedTables.length > 0) {
+          const resolved = filterToCatalog(selection.selectedTables);
+          if (resolved.length === 0) {
+            return false;
+          }
+          targetSheetKeys = resolved;
+        }
+      }
+
+      isTriggerUpdateRunning = true;
       try {
-        const result = await runner.runFillBatch({ mode: 'manual' });
+        // Fill-start is notified exactly once via the domain `onFillStart`
+        // subscription in `subscribeToTableEvents` — do NOT call
+        // `notifyTableFillStart()` here as well (that double-fired the
+        // registered callbacks).
+        const result = await runner.runFillBatch({
+          mode: 'manual',
+          ...(targetSheetKeys ? { targetSheetKeys } : {}),
+        });
         if (!result.ok) {
           return false;
         }
         const catalog = services.table.getCatalog();
         const isolationKey = getActiveIsolationCode(services);
         if (catalog) {
-          const targetBook = typeof services.worldbook.resolveInjectionTarget === 'function'
-            ? await services.worldbook.resolveInjectionTarget()
-            : null;
+          const targetBook = await resolveConfiguredInjectionTarget(services);
           if (targetBook) {
             await services.worldbook.syncCatalogToWorldbook(catalog, targetBook, { isolationKey });
           }
@@ -618,8 +691,11 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
           }
         }
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('triggerUpdate', error);
         return false;
+      } finally {
+        isTriggerUpdateRunning = false;
       }
     },
 
@@ -767,7 +843,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         const skipNotify = isSkipNotifyOption(opts);
         await withOptionalSuppressNotify(skipNotify, () => services.table.updateRow(sheetKey, rowId, updatedRow));
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('updateCell', error);
         return false;
       }
     },
@@ -844,7 +921,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         const skipNotify = isSkipNotifyOption(opts) || isSkipNotifyOption(rawData);
         await withOptionalSuppressNotify(skipNotify, () => services.table.updateRow(sheetKey, rowId, updatedRow));
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('updateRow', error);
         return false;
       }
     },
@@ -893,7 +971,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         const skipNotify = isSkipNotifyOption(opts) || isSkipNotifyOption(rawData);
         await withOptionalSuppressNotify(skipNotify, () => services.table.insertRow(sheetKey, newRow));
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('insertRow', error);
         return false;
       }
     },
@@ -929,7 +1008,8 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
         const skipNotify = isSkipNotifyOption(opts);
         await withOptionalSuppressNotify(skipNotify, () => services.table.deleteRow(sheetKey, rowId));
         return true;
-      } catch {
+      } catch (error) {
+        logPublicApiError('deleteRow', error);
         return false;
       }
     },
@@ -1129,6 +1209,19 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
             : {};
           scopeMap[key] = flag;
           profile.specialIndexLocks[scopeKey] = scopeMap;
+          // Mirror the flat layer the visualizer reads/writes
+          // (`specialIndexLocks[sheetKey]`); the domain resolver merges
+          // flat-first with the scoped layer winning per sheet, and both
+          // layers now carry the same value.
+          profile.specialIndexLocks[key] = flag;
+        })
+        .then(res => {
+          if (!res.ok) {
+            logPublicApiError('setSpecialIndexLockEnabled', res.error ?? 'settings write failed');
+          }
+        })
+        .catch(error => {
+          logPublicApiError('setSpecialIndexLockEnabled', error);
         })
         .finally(() => {
           if (overlaySpecialSeq === seq) {
@@ -1138,9 +1231,6 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
       return true;
     },
   };
-
-  // Ensure deepClonePlainValue is available to callers if needed (keeps helper usage explicit)
-  void deepClonePlainValue;
 
   return {
     methods,

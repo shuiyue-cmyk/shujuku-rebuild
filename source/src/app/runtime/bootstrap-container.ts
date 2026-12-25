@@ -26,12 +26,16 @@ import { SupportAssistantService } from '../../domain/assistants/support-assista
 import { TemplateAssistantService } from '../../domain/assistants/template-assistant';
 import { VisualizerDomainService } from '../../domain/assistants/visualizer-domain';
 import { ContinuationDomainService } from '../../domain/continuation/continuation-domain';
+import { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
 import { OptimizationDomainService } from '../../domain/optimization/optimization-domain';
+import { createDefaultVectorFileStore, type VectorIndexedDbFactoryLike } from '../../domain/vector/vector-index-store';
+import type { IExternalVectorFileStore } from '../../domain/m5-contracts';
 import { PlotDomainService } from '../../domain/plot/plot-domain';
 import { RecallDomainService } from '../../domain/recall/recall-domain';
 import { SettingsDomainService } from '../../domain/settings/settings-domain';
 import { TableDomainService } from '../../domain/table/table-domain';
-import { VectorDomainService } from '../../domain/vector/vector-domain';
+import { createCrossfireCandidatePoolProvider } from '../../domain/recall/crossfire-candidate-pool';
+import { VectorDomainService, CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME } from '../../domain/vector/vector-domain';
 import { WorldbookDomainService } from '../../domain/worldbook/worldbook-domain';
 import { TauriTavernHostGateway } from '../../infra/host/host-gateway';
 import { SettingsStorageBridge } from '../../infra/host/storage-bridge';
@@ -45,11 +49,14 @@ import {
   APP_TOKENS,
   type AppLifecycleStatus,
   type AutoCardUpdaterPublicApi,
+  type ManualOptimizationReviewHandler,
   type UdbAppRuntime,
   type UdbAppServices,
+  type UdbNoticeHandler,
+  type UdbNoticeLevel,
   type UiLauncherHooks,
 } from '../contracts';
-import { CompletionCompatController } from './completion-compat';
+import { CompletionCompatController, type BlockedWorldbookEntryText } from './completion-compat';
 import { HostEventRouter } from './host-event-router';
 import { MvuAnalysisGate } from './mvu-analysis-gate';
 import { PerformanceTracer } from './performance-tracer';
@@ -82,6 +89,24 @@ export interface CreateUdbAppOptions {
     readonly onFinish?: (event: AiCallLogFinishEvent) => void;
   };
   readonly onFillRunEnded?: () => void;
+  /** Host toast bridge (defaults to window.toastr when available). */
+  readonly onNotice?: UdbNoticeHandler;
+  /** Manual content-optimization confirm-diff handler (Wave-4 UI registers here or via runtime setter). */
+  readonly onManualOptimizationReview?: ManualOptimizationReviewHandler;
+  readonly onOptimizationApplied?: (event: {
+    readonly floorIndex: number;
+    readonly originalContent: string;
+    readonly optimizedContent: string;
+    readonly showDiff: boolean;
+  }) => void;
+  readonly onBeforeGenerationInitCheck?: (params: {
+    readonly generationType: string | null;
+    readonly chatId: string | null;
+  }) => void | Promise<void>;
+  readonly getDocument?: () => Document | null;
+  /** External vector file store override (defaults to the IndexedDB-backed store). */
+  readonly vectorExternalStore?: IExternalVectorFileStore;
+  readonly endedDebounceMs?: number;
 }
 
 interface MountedGlobalApiRecord {
@@ -171,6 +196,67 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   // without circular construction or global singletons.
   const completionCompatRef: { current: CompletionCompatController | null } = {
     current: null,
+  };
+  const eventRouterRef: { current: HostEventRouter | null } = { current: null };
+  let continuationBridgeRef: ContinuationHostGenerationBridge | null = null;
+
+  const noticeHolder: { current: UdbNoticeHandler } = {
+    current: (level: UdbNoticeLevel, message: string, title: string): void => {
+      if (options.onNotice) {
+        options.onNotice(level, message, title);
+        return;
+      }
+      // Default toast bridge: window.toastr (TT/ST) when present, else logger.
+      try {
+        const win = getWindow();
+        const toastr = win && typeof win === 'object' ? (win as Record<string, unknown>)['toastr'] : undefined;
+        if (toastr !== null && typeof toastr === 'object') {
+          const fn = (toastr as Record<string, unknown>)[level];
+          if (typeof fn === 'function') {
+            (fn as (msg: string, ttl: string) => unknown).call(toastr, message, title);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to logger.
+      }
+      logger.warn(`[UdbApp] ${title}: ${message}`);
+    },
+  };
+  const manualReviewHolder: { current: ManualOptimizationReviewHandler | undefined } = {
+    current: options.onManualOptimizationReview,
+  };
+
+  // Synchronous cache of blocked-entry texts for chat-completion greenlight
+  // filtering, populated whenever the router sets blocked keys.
+  const blockedEntryTextCache = new Map<string, BlockedWorldbookEntryText>();
+  const populateBlockedEntryTexts = (keys: ReadonlySet<string>): void => {
+    const books = new Set<string>();
+    for (const key of keys) {
+      const sep = key.indexOf('\u0000');
+      if (sep > 0) books.add(key.slice(0, sep));
+    }
+    for (const book of books) {
+      void (async (): Promise<void> => {
+        try {
+          const host = container.resolve(APP_TOKENS.HostGateway);
+          const entries = await host.getWorldbookEntries(book);
+          for (const entry of entries) {
+            const cacheKey = `${book}\u0000${String(entry.uid).trim()}`;
+            if (keys.has(cacheKey)) {
+              blockedEntryTextCache.set(cacheKey, {
+                bookName: book,
+                uid: entry.uid,
+                content: entry.content,
+                comment: entry.comment,
+              });
+            }
+          }
+        } catch {
+          // Entry texts are best-effort; message filtering degrades gracefully.
+        }
+      })();
+    }
   };
 
   container.registerInstance(APP_TOKENS.Clock, clock);
@@ -349,6 +435,37 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           tableDomain: c.resolve(APP_TOKENS.TableDomain),
           worldbookDomain: c.resolve(APP_TOKENS.WorldbookDomain),
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
+          // Crossfire narrowing: when summary-vector mode is on, decision recall
+          // scores only the rows kept in the published crossfire index entry.
+          // Any failure degrades to the full pool inside the provider/domain.
+          candidatePoolProvider: createCrossfireCandidatePoolProvider({
+            isEnabled: () =>
+              c.resolve(APP_TOKENS.SettingsDomain).getSnapshot().globalMeta.summaryVectorIndexModeGlobal === true,
+            loadIndexContent: async (): Promise<string | null> => {
+              const host = c.resolve(APP_TOKENS.HostGateway);
+              const settings = c.resolve(APP_TOKENS.SettingsDomain);
+              const sections = settings.getActiveProfile().sections;
+              const wbRaw = sections['worldbookConfig'] ?? sections['worldbook'] ?? sections['worldbookSettings'];
+              const wbRec = wbRaw !== null && typeof wbRaw === 'object' && !Array.isArray(wbRaw)
+                ? wbRaw as Record<string, unknown>
+                : {};
+              const rawTarget = typeof wbRec['targetBook'] === 'string'
+                ? wbRec['targetBook']
+                : (typeof wbRec['injectionTarget'] === 'string' ? wbRec['injectionTarget'] : 'character');
+              let targetBook: string | null = rawTarget.trim().length > 0 && rawTarget.trim() !== 'character'
+                ? rawTarget.trim()
+                : null;
+              if (!targetBook) {
+                const binding = await host.getCharacterWorldbookBinding();
+                targetBook = binding.primary?.trim() ? binding.primary.trim() : null;
+              }
+              if (!targetBook) return null;
+              const entries = await host.getWorldbookEntries(targetBook);
+              const indexEntry = entries.find(entry =>
+                entry.comment.includes(CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME) || entry.comment.includes('纪要索引'));
+              return indexEntry?.content ?? null;
+            },
+          }),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
         }),
@@ -367,6 +484,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           recallDomain: c.resolve(APP_TOKENS.RecallDomain),
           worldbookDomain: c.resolve(APP_TOKENS.WorldbookDomain),
           tableDomain: c.resolve(APP_TOKENS.TableDomain),
+          host: c.resolve(APP_TOKENS.HostGateway),
           getChatId: () => c.resolve(APP_TOKENS.HostGateway).getChatId(),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
@@ -385,6 +503,15 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           recallDomain: c.resolve(APP_TOKENS.RecallDomain),
           host: c.resolve(APP_TOKENS.HostGateway),
+          aiGateway: c.resolve(APP_TOKENS.AiGateway),
+          // Explicit IndexedDB-backed external store (legacy localStorage keys
+          // migrate once inside the store factory); injectable for tests/hosts.
+          externalStore: options.vectorExternalStore ?? createDefaultVectorFileStore({
+            logger: c.resolve(APP_TOKENS.Logger),
+            ...(options.indexedDb
+              ? { indexedDB: options.indexedDb as unknown as VectorIndexedDbFactoryLike }
+              : {}),
+          }),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
         }),
@@ -400,6 +527,81 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         new OptimizationDomainService({
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
           settings: c.resolve(APP_TOKENS.SettingsDomain),
+          // Placeholder context for optimization prompts ($6/$7/$8/persona):
+          // synchronous host/plot reads only (worldbook text stays with the
+          // worldbook domain's own collection paths).
+          placeholderContextProvider: () => {
+            try {
+              const host = c.resolve(APP_TOKENS.HostGateway);
+              const chat = host.getChat();
+              let userMessage = '';
+              let recentAiText = '';
+              for (let i = chat.length - 1; i >= 0; i -= 1) {
+                const msg = chat[i];
+                if (!msg) continue;
+                if (!userMessage && msg.is_user === true && typeof msg.mes === 'string') {
+                  userMessage = msg.mes;
+                }
+                if (!recentAiText && msg.is_user !== true && msg.is_system !== true
+                  && (msg as { role?: unknown }).role !== 'tool' && typeof msg.mes === 'string') {
+                  recentAiText = msg.mes;
+                }
+                if (userMessage && recentAiText) break;
+              }
+              let previousPlotHistory = '';
+              try {
+                previousPlotHistory = c.resolve(APP_TOKENS.PlotDomain).getLastPlotHistory?.() ?? '';
+              } catch {
+                previousPlotHistory = '';
+              }
+              return {
+                userMessage,
+                recentAiText,
+                previousPlotHistory,
+                userPersona: host.getPersonaDescription(),
+                characterDescription: host.getCurrentCharacter()?.description ?? '',
+              };
+            } catch {
+              return undefined;
+            }
+          },
+          // Auto-compression vector sync hook: after a verified compression
+          // batch, re-sync the chronicle vector index from the live catalog.
+          // (The router's own compression path syncs again after write-back.)
+          onChronicleCompressed: async (): Promise<void> => {
+            try {
+              const host = c.resolve(APP_TOKENS.HostGateway);
+              const settings = c.resolve(APP_TOKENS.SettingsDomain);
+              const chatId = host.getChatId();
+              const catalog = c.resolve(APP_TOKENS.TableDomain).getCatalog();
+              if (!chatId || !catalog) return;
+              if (!settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal) return;
+              await c.resolve(APP_TOKENS.VectorDomain).syncChronicleIndex({
+                chatId,
+                isolationKey: settings.getActiveIsolationCode(),
+                catalog,
+              });
+              const wb = settings.getActiveProfile().sections['worldbookConfig'];
+              const rec = wb !== null && typeof wb === 'object' && !Array.isArray(wb)
+                ? wb as Record<string, unknown>
+                : {};
+              const raw = typeof rec['targetBook'] === 'string' ? rec['targetBook'] : 'character';
+              let targetBook: string | null = raw && raw !== 'character' ? raw : null;
+              if (!targetBook) {
+                const binding = await host.getCharacterWorldbookBinding();
+                targetBook = binding.primary?.trim() ? binding.primary.trim() : null;
+              }
+              if (targetBook) {
+                await c.resolve(APP_TOKENS.WorldbookDomain).syncCatalogToWorldbook(
+                  catalog,
+                  targetBook,
+                  { isolationKey: settings.getActiveIsolationCode() },
+                );
+              }
+            } catch {
+              // Hook failures are logged by the optimization domain wrapper.
+            }
+          },
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
         }),
@@ -484,14 +686,30 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       c => {
         const host = c.resolve(APP_TOKENS.HostGateway);
         const optimization = c.resolve(APP_TOKENS.OptimizationDomain);
+        const clock = c.resolve(APP_TOKENS.Clock);
+        const bridgeLogger = c.resolve(APP_TOKENS.Logger);
+        const continuationBridge = new ContinuationHostGenerationBridge({
+          host,
+          clock,
+        });
+        continuationBridgeRef = continuationBridge;
         const mvuGate = new MvuAnalysisGate({
           host,
           getWindow,
-          clock: c.resolve(APP_TOKENS.Clock),
-          logger: c.resolve(APP_TOKENS.Logger),
+          clock,
+          logger: bridgeLogger,
           getIgnoreMvuUpdate: () => optimization.getOptimizationSettings().ignoreMvuUpdate === true,
+          getLatestFloorKey: () => eventRouterRef.current?.getLatestFloorKey() ?? null,
+          hasProcessedFloor: (floorKey, includeOptimization) =>
+            eventRouterRef.current?.hasProcessedFloor(floorKey, includeOptimization) ?? false,
+          clearProcessedFloor: (floorKey, includeOptimization) => {
+            eventRouterRef.current?.clearProcessedFloor(floorKey, includeOptimization);
+          },
+          onRerun: async () => {
+            await eventRouterRef.current?.rerunProcessedFloor();
+          },
         });
-        return new HostEventRouter({
+        const router = new HostEventRouter({
           host,
           table: c.resolve(APP_TOKENS.TableDomain),
           settings: c.resolve(APP_TOKENS.SettingsDomain),
@@ -504,11 +722,13 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
           tracer: c.resolve(APP_TOKENS.PerformanceTracer),
           mvuGate,
+          continuationBridge,
           completionCompat: {
             setTurnPromptInjection: (text: string | null) => {
               completionCompatRef.current?.setTurnPromptInjection(text);
             },
             setTurnBlockedWorldbookKeys: (keys: ReadonlySet<string>) => {
+              populateBlockedEntryTexts(keys);
               completionCompatRef.current?.setTurnBlockedWorldbookKeys(keys);
             },
             clearTurnInjections: () => {
@@ -516,15 +736,25 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
             },
           },
           onFillRunEnded: options.onFillRunEnded,
-          clock: c.resolve(APP_TOKENS.Clock),
-          logger: c.resolve(APP_TOKENS.Logger),
+          onNotice: (level, message, title) => {
+            noticeHolder.current(level, message, title);
+          },
+          onManualOptimizationReview: event => manualReviewHolder.current?.(event),
+          onOptimizationApplied: options.onOptimizationApplied,
+          onBeforeGenerationInitCheck: options.onBeforeGenerationInitCheck,
+          getDocument: options.getDocument,
+          clock,
+          logger: bridgeLogger,
           getWindow,
           materializationRetries: options.materializationRetries,
           materializationRetryDelayMs: options.materializationRetryDelayMs,
           mutationDebounceMs: options.mutationDebounceMs,
+          endedDebounceMs: options.endedDebounceMs,
           sleep: options.sleep,
           timer: options.timer,
         });
+        eventRouterRef.current = router;
+        return router;
       },
     );
   }
@@ -551,6 +781,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
     visualizer: container.resolve(APP_TOKENS.VisualizerDomain),
     tracer: container.resolve(APP_TOKENS.PerformanceTracer),
     eventRouter: container.resolve(APP_TOKENS.EventRouter),
+    ...(continuationBridgeRef ? { continuationBridge: continuationBridgeRef } : {}),
   };
 
   const completionCompat = new CompletionCompatController({
@@ -564,6 +795,29 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
     resolveBlockedWorldbookEntries: () => {
       const pending = completionCompatRef.current?.getPendingBlockedWorldbookKeys();
       return pending ?? new Set<string>();
+    },
+    resolveBlockedWorldbookEntryTexts: () => {
+      const pending = completionCompatRef.current?.getPendingBlockedWorldbookKeys();
+      if (!pending || pending.size === 0) return [];
+      const out: BlockedWorldbookEntryText[] = [];
+      for (const key of pending) {
+        const cached = blockedEntryTextCache.get(key);
+        if (cached) out.push(cached);
+      }
+      return out;
+    },
+    getPlotContent: () => {
+      try {
+        return services.plot.getLastPlotHistory?.() ?? '';
+      } catch {
+        return '';
+      }
+    },
+    onNotify: message => {
+      noticeHolder.current('warning', message, '数据库提示词');
+    },
+    onStop: () => {
+      eventRouterRef.current?.markStoppedSendForRetry();
     },
   });
   completionCompatRef.current = completionCompat;
@@ -587,6 +841,11 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   const runStart = async (): Promise<void> => {
     const bootSpan = services.tracer.startSpan('app.bootstrap');
     try {
+      // 0. Subscribe to host events FIRST so a chat switch during the slow
+      // settings/SQLite hydration below is never missed.
+      services.eventRouter.start();
+      completionCompat.start();
+
       // 1. Settings load (with automatic read-only legacy settings migration).
       const settingsSpan = services.tracer.startSpan('bootstrap.settings_load', undefined, bootSpan.runId);
       const snapshot = await services.settings.load();
@@ -607,9 +866,10 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       const sessionState = await services.table.loadChatSession();
       chatSpan.end({ ready: sessionState.ready, origin: sessionState.origin });
 
-      // 4. Start host event router & completion compatibility interceptor.
-      services.eventRouter.start();
-      completionCompat.start();
+      // 4. Router & interceptor are already running (step 0); attach the
+      // post-save draft settler and perform the initial chat sync that the
+      // host may have emitted before we subscribed (draft restore + worldbook
+      // refresh for the initially-open chat).
       if (!unsubPostChatSave && typeof services.host.onPostChatSave === 'function') {
         unsubPostChatSave = services.host.onPostChatSave(persisted => {
           if (!persisted) return;
@@ -619,6 +879,11 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
             isolationKey: services.settings.getActiveIsolationCode(),
           });
         });
+      }
+      try {
+        await services.eventRouter.handleChatChanged(services.host.getChatId() ?? undefined);
+      } catch (error: unknown) {
+        logger.warn(`[UdbApp] Initial chat sync failed: ${error instanceof Error ? error.message : String(error)}`);
       }
 
       // 5. Optionally mount public API onto host window.
@@ -644,6 +909,21 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       bootSpan.end({ ok: false, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
+  };
+
+  const applyNoticeHandler = (handler: UdbNoticeHandler | null | undefined): void => {
+    if (handler) {
+      noticeHolder.current = handler;
+    } else if (options.onNotice) {
+      noticeHolder.current = options.onNotice;
+    }
+    eventRouterRef.current?.setNoticeHandler?.(handler ?? undefined);
+  };
+  const applyManualOptimizationReviewHandler = (
+    handler: ManualOptimizationReviewHandler | null | undefined,
+  ): void => {
+    manualReviewHolder.current = handler ?? undefined;
+    eventRouterRef.current?.setManualOptimizationReviewHandler?.(handler ?? undefined);
   };
 
   return {
@@ -682,6 +962,22 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       }
     },
 
+    setNoticeHandler(handler: UdbNoticeHandler | null | undefined): void {
+      applyNoticeHandler(handler);
+    },
+
+    registerNoticeHandler(handler: UdbNoticeHandler | null | undefined): void {
+      applyNoticeHandler(handler);
+    },
+
+    setManualOptimizationReviewHandler(handler: ManualOptimizationReviewHandler | null | undefined): void {
+      applyManualOptimizationReviewHandler(handler);
+    },
+
+    registerManualOptimizationReviewHandler(handler: ManualOptimizationReviewHandler | null | undefined): void {
+      applyManualOptimizationReviewHandler(handler);
+    },
+
     async dispose(): Promise<void> {
       if (status === 'disposed') return;
       status = 'disposed';
@@ -692,6 +988,9 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       }
       completionCompat.dispose();
       services.eventRouter.stop();
+      continuationBridgeRef?.dispose();
+      continuationBridgeRef = null;
+      eventRouterRef.current = null;
 
       if (mountedGlobal) {
         restoreGlobalProperty(mountedGlobal);

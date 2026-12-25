@@ -8,7 +8,7 @@
  */
 
 import type { UdbAppRuntime } from '../app/contracts';
-import type { Logger } from '../core/contracts';
+import type { ChatMessageRecord, Logger } from '../core/contracts';
 import { UiApiCallLogStore, type FinishApiCallLogPatch, type StartApiCallLogInput, type ApiCallLogPersistLimit } from './api-call-log-store';
 import { UiSurfaceRegistry } from './host-surface';
 import { UiLogBuffer, createUiLogger } from './log-buffer';
@@ -19,6 +19,37 @@ interface PendingSectionEntry {
   readonly value: unknown;
 }
 
+/**
+ * Payload handed to the manual content-optimization Diff-review handler when
+ * generation ends with auto-apply disabled (`!autoApply && !seamlessMode`).
+ * Structurally mirrors `HostEventRouter`'s manual-review event so the app
+ * bootstrap can forward it without an `any` shim.
+ */
+export interface ManualOptimizationReviewEvent {
+  /** Index of the freshly generated AI floor awaiting review. */
+  readonly floorIndex: number;
+  /** The generated message (with concrete `mes` text) awaiting review. */
+  readonly message: ChatMessageRecord & { readonly mes: string };
+  /** Recent (pre-floor) context text captured for the review UI. */
+  readonly recentContext: string;
+  /** Whether the content-optimization settings ask to show a Diff. */
+  readonly showDiff?: boolean;
+  /** Original floor text before optimization (same as `message.mes` normally). */
+  readonly originalContent?: string;
+  /** Runs optimization for this floor without applying; resolves selected content. */
+  readonly runOptimization?: () => Promise<string | null>;
+}
+
+/**
+ * Strongly typed handler for manual optimization Diff review. Registered on
+ * the UI bridge by the presentation layer (usually from the app bootstrap),
+ * invoked by `notifyManualOptimizationReview`. May be async — the bridge
+ * awaits handlers sequentially and isolates per-handler errors.
+ */
+export type ManualOptimizationReviewHandler = (
+  event: ManualOptimizationReviewEvent,
+) => void | Promise<void>;
+
 export interface UiBridgeBinding {
   readonly runtime: UdbAppRuntime;
   readonly logBuffer: UiLogBuffer;
@@ -26,6 +57,7 @@ export interface UiBridgeBinding {
   readonly surfaceRegistry: UiSurfaceRegistry;
   readonly fillRunEndedListeners: Set<() => void>;
   readonly continuationSessionListeners: Set<() => void>;
+  readonly manualOptimizationReviewListeners: Set<ManualOptimizationReviewHandler>;
   readonly pendingSections: Map<string, PendingSectionEntry>;
   nextSectionSeq: number;
 }
@@ -34,6 +66,14 @@ export interface BindUiBridgeOptions {
   readonly logBuffer?: UiLogBuffer;
   readonly apiCallLogStore?: UiApiCallLogStore;
   readonly surfaceRegistry?: UiSurfaceRegistry;
+  /**
+   * Manual content-optimization Diff-review handler, registered at bind time.
+   * The app bootstrap should pass a forwarder that ultimately opens the
+   * review UI, e.g. `(event) => { void notifyManualOptimizationReview(event); }`
+   * is NOT needed here — subscribe via `onManualOptimizationReview` instead;
+   * this option is sugar for the common single-handler bootstrap wiring.
+   */
+  readonly manualOptimizationReviewHandler?: ManualOptimizationReviewHandler;
 }
 
 let activeBinding: UiBridgeBinding | null = null;
@@ -55,6 +95,9 @@ export function bindUiBridge(
     surfaceRegistry: options.surfaceRegistry ?? new UiSurfaceRegistry(),
     fillRunEndedListeners: new Set<() => void>(),
     continuationSessionListeners: new Set<() => void>(),
+    manualOptimizationReviewListeners: new Set<ManualOptimizationReviewHandler>(
+      options.manualOptimizationReviewHandler ? [options.manualOptimizationReviewHandler] : [],
+    ),
     pendingSections: new Map<string, PendingSectionEntry>(),
     nextSectionSeq: 0,
   };
@@ -86,6 +129,7 @@ export function unbindUiBridge(): void {
   if (activeBinding) {
     activeBinding.fillRunEndedListeners.clear();
     activeBinding.continuationSessionListeners.clear();
+    activeBinding.manualOptimizationReviewListeners.clear();
     activeBinding.pendingSections.clear();
   }
   activeBinding = null;
@@ -149,6 +193,69 @@ export function notifyTableFillRunEnded(): void {
       // Isolate listener errors.
     }
   }
+}
+
+/**
+ * Subscribes a manual content-optimization Diff-review handler. This is the
+ * clean bridge hook for Wave-3 bootstrap / Wave-4 content-replace UI: the
+ * app layer forwards generation-end events here instead of reaching for a
+ * global mutable singleton. Returns an unsubscribe function.
+ */
+export function onManualOptimizationReview(
+  handler: ManualOptimizationReviewHandler,
+): () => void {
+  const binding = activeBinding;
+  if (!binding) {
+    return () => {};
+  }
+  binding.manualOptimizationReviewListeners.add(handler);
+  return () => {
+    binding.manualOptimizationReviewListeners.delete(handler);
+  };
+}
+
+/** True when at least one manual-optimization-review handler is registered. */
+export function hasManualOptimizationReviewHandler(): boolean {
+  return (activeBinding?.manualOptimizationReviewListeners.size ?? 0) > 0;
+}
+
+/**
+ * Dispatches a manual-optimization-review event to all registered handlers.
+ * Handlers run sequentially; a throwing/rejecting handler is logged and does
+ * not prevent later handlers from running. Resolves `true` when at least one
+ * handler was registered (the event is "handled" — the caller must NOT also
+ * auto-apply), and `false` when nobody is listening so the caller can fall
+ * back to a user-visible notice instead of silently doing nothing.
+ */
+export async function notifyManualOptimizationReview(
+  event: ManualOptimizationReviewEvent,
+): Promise<boolean> {
+  const binding = activeBinding;
+  if (!binding || binding.manualOptimizationReviewListeners.size === 0) {
+    return false;
+  }
+  for (const handler of [...binding.manualOptimizationReviewListeners]) {
+    try {
+      await handler(event);
+    } catch (error) {
+      getUiLogger().warn('[ui-bridge] manual optimization review handler failed:', error);
+    }
+  }
+  return true;
+}
+
+/**
+ * Forwards a router-shaped manual-review payload (the exact object
+ * `HostEventRouter` passes to its `onManualOptimizationReview` callback) to
+ * the bridge handlers. Bootstrap wiring is a one-liner:
+ * `onManualOptimizationReview: event => { void notifyManualOptimizationReview(event); }`.
+ * Returns `false` when no handler is registered so bootstrap can surface a
+ * notice instead of dropping the review request on the floor.
+ */
+export function dispatchManualOptimizationReview(
+  event: ManualOptimizationReviewEvent,
+): Promise<boolean> {
+  return notifyManualOptimizationReview(event);
 }
 
 /**
@@ -278,7 +385,20 @@ export async function writeSectionToSettings<T>(
           : fallback;
       profile.sections[sectionKey] = updater(draftCurrent);
     });
+    if (!result.ok) {
+      // Never swallow a failed write: the optimistic overlay is rolled back
+      // in `finally` (reads fall back to the persisted value) and the failure
+      // is logged so `void writeSectionToSettings(...)` callers still leave
+      // a diagnosable trace instead of an unhandled rejection / silent loss.
+      getUiLogger().warn(
+        `[ui-bridge] 保存设置分节 "${sectionKey}" 失败（已回滚乐观值）:`,
+        result.error ?? 'unknown error',
+      );
+    }
     return result.ok;
+  } catch (error) {
+    getUiLogger().warn(`[ui-bridge] 保存设置分节 "${sectionKey}" 异常（已回滚乐观值）:`, error);
+    return false;
   } finally {
     const latest = binding.pendingSections.get(cacheKey);
     if (latest && latest.seq === seq) {
