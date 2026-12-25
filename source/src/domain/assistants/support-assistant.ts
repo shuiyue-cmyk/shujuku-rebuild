@@ -259,7 +259,7 @@ export class SupportAssistantService implements ISupportAssistantDomain {
       return createDefaultSupportAssistantSettings();
     }
     const sections = this.settings.getActiveProfile().sections;
-    const rawSupport = sections.support ?? sections.supportAssistant ?? sections.supportAssistantSettings;
+    const rawSupport = sections.supportAssistantSettings ?? sections.supportAssistant ?? sections.support;
     return normalizeSupportAssistantSettings(rawSupport);
   }
 

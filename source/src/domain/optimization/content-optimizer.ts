@@ -70,8 +70,36 @@ export function createDefaultContentOptimizationSettings(): ContentOptimizationS
   };
 }
 
+function extractPromptsFromPromptGroup(promptGroup: unknown): {
+  systemPrompt?: string;
+  userPromptTemplate?: string;
+} {
+  if (!Array.isArray(promptGroup)) return {};
+  const systemParts: string[] = [];
+  const userParts: string[] = [];
+
+  for (const item of promptGroup) {
+    if (!isRecord(item)) continue;
+    const content = typeof item['content'] === 'string' ? item['content'].trim() : '';
+    if (!content) continue;
+    const role = typeof item['role'] === 'string' ? item['role'].trim().toLowerCase() : 'user';
+    if (role === 'system') {
+      systemParts.push(content);
+    } else if (role === 'user') {
+      userParts.push(content.replace(/\$CONTENT\b/g, '{{content}}'));
+    }
+  }
+
+  return {
+    ...(systemParts.length > 0 ? { systemPrompt: systemParts.join('\n\n') } : {}),
+    ...(userParts.length > 0 ? { userPromptTemplate: userParts.join('\n\n') } : {}),
+  };
+}
+
 /**
  * Normalizes untrusted input into a valid `ContentOptimizationSettings` object.
+ * Maps both vnext keys and UI `contentOptimizationSettings` aliases
+ * (`apiPreset`, `minLength`, `promptGroup`, `parallelMode`).
  */
 export function normalizeContentOptimizationSettings(raw: unknown): ContentOptimizationSettings {
   const defaults = createDefaultContentOptimizationSettings();
@@ -79,30 +107,47 @@ export function normalizeContentOptimizationSettings(raw: unknown): ContentOptim
     return defaults;
   }
 
-  const presetIdRaw = typeof raw['presetId'] === 'string' ? raw['presetId'].trim() : '';
+  const presetIdRaw =
+    typeof raw['presetId'] === 'string' && raw['presetId'].trim().length > 0
+      ? raw['presetId'].trim()
+      : (typeof raw['apiPreset'] === 'string' ? raw['apiPreset'].trim() : '');
+
+  const groupPrompts = extractPromptsFromPromptGroup(raw['promptGroup']);
   const systemPromptRaw = typeof raw['systemPrompt'] === 'string' ? raw['systemPrompt'] : '';
   const userTemplateRaw =
     typeof raw['userPromptTemplate'] === 'string' ? raw['userPromptTemplate'] : '';
+
+  const minLenSource =
+    raw['minContentLength'] !== undefined ? raw['minContentLength'] : raw['minLength'];
+  const parallelCountSource =
+    raw['parallelCount'] !== undefined
+      ? raw['parallelCount']
+      : (raw['parallelMode'] === true ? 2 : defaults.parallelCount);
 
   return {
     enabled: typeof raw['enabled'] === 'boolean' ? raw['enabled'] : defaults.enabled,
     autoApply: typeof raw['autoApply'] === 'boolean' ? raw['autoApply'] : defaults.autoApply,
     parallelCount: readBoundedInt(
-      raw['parallelCount'],
+      parallelCountSource,
       defaults.parallelCount,
       1,
       MAX_OPTIMIZATION_PARALLEL_COUNT,
     ),
     minContentLength: readBoundedInt(
-      raw['minContentLength'],
+      minLenSource,
       defaults.minContentLength,
       0,
       Number.MAX_SAFE_INTEGER,
     ),
     ...(presetIdRaw.length > 0 ? { presetId: presetIdRaw } : {}),
-    systemPrompt: systemPromptRaw.trim().length > 0 ? systemPromptRaw : defaults.systemPrompt,
+    systemPrompt:
+      systemPromptRaw.trim().length > 0
+        ? systemPromptRaw
+        : (groupPrompts.systemPrompt ?? defaults.systemPrompt),
     userPromptTemplate:
-      userTemplateRaw.trim().length > 0 ? userTemplateRaw : defaults.userPromptTemplate,
+      userTemplateRaw.trim().length > 0
+        ? userTemplateRaw
+        : (groupPrompts.userPromptTemplate ?? defaults.userPromptTemplate),
     decisionGate: normalizeDecisionGateSettings(raw['decisionGate']),
   };
 }

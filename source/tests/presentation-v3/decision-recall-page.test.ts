@@ -388,8 +388,10 @@ describe('DecisionRecallPage 附加世界书条目', () => {
     expect(document.querySelector('#dr-worldbook')).not.toBeNull();
     expect(sourceRadio('正文接收')!.getAttribute('aria-checked')).toBe('true');
     expect(document.body.textContent).not.toContain('不带世界书');
-    expect(recallWorldbookConfigs(settings)).toEqual([{ source: 'active', manualSelection: [], enabledEntries: {} }]);
-    const fillSources = () => Object.values<any>(settings.characterSettings).map(item => item?.worldbookConfig?.source);
+    expect(recallWorldbookConfigs(settings)).toEqual([]);
+    const fillSources = () => Object.values<any>(settings.characterSettings || {})
+      .map(item => item?.worldbookConfig?.source)
+      .filter((s): s is string => s !== undefined);
     const fillBefore = fillSources();
 
     saveSettings.mockClear();
@@ -400,6 +402,33 @@ describe('DecisionRecallPage 附加世界书条目', () => {
     expect(fillSources()).toEqual(fillBefore);
     expect(saveSettings).toHaveBeenCalled();
     expect(sourceRadio('手动选择')!.getAttribute('aria-checked')).toBe('true');
+    expect(errors).toEqual([]);
+  });
+
+  it('决策召回页通过 useFormFillWorldbookEntries 勾选条目时持久化到 decisionRecallWorldbookConfig', async () => {
+    const { settings, runtime, errors } = await openPage('decision-recall', { enabled: true });
+    const origHost = runtime.services.host;
+    origHost.isWorldbookAvailable = () => true;
+    origHost.listWorldbooks = async () => ['Lore'];
+    origHost.getCharacterWorldbookBinding = async () => ({ primary: 'Lore', additional: [] });
+    origHost.getWorldbookEntries = async () => [
+      { uid: 7, key: ['k'], content: 'text', comment: '条目七', enabled: true, constant: false },
+    ];
+
+    const { useFormFillWorldbookEntries } = await import('../../src/presentation-v2/composables/useFormFillWorldbookEntries');
+    const { getCurrentDecisionRecallWorldbookConfig } = await import('../../src/ui-bridge');
+    const entriesApi = useFormFillWorldbookEntries(getCurrentDecisionRecallWorldbookConfig, false);
+    await entriesApi.loadEntries(['Lore']);
+    entriesApi.toggleEntry('Lore', 7, true);
+    await flush();
+
+    expect(recallWorldbookConfigs(settings)).toEqual([
+      {
+        source: 'active',
+        manualSelection: [],
+        enabledEntries: { Lore: [7] },
+      },
+    ]);
     expect(errors).toEqual([]);
   });
 });

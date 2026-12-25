@@ -17,7 +17,11 @@ import {
   type ISqliteEngine,
   type Logger,
 } from '../../core/contracts';
-import { AiGatewayService } from '../../domain/ai/ai-gateway';
+import {
+  AiGatewayService,
+  type AiCallLogFinishEvent,
+  type AiCallLogStartEvent,
+} from '../../domain/ai/ai-gateway';
 import { SupportAssistantService } from '../../domain/assistants/support-assistant';
 import { TemplateAssistantService } from '../../domain/assistants/template-assistant';
 import { VisualizerDomainService } from '../../domain/assistants/visualizer-domain';
@@ -71,6 +75,11 @@ export interface CreateUdbAppOptions {
   readonly mutationDebounceMs?: number;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly timer?: TimerAdapter;
+  readonly onAiCallLog?: {
+    readonly onStart?: (event: AiCallLogStartEvent) => void;
+    readonly onFinish?: (event: AiCallLogFinishEvent) => void;
+  };
+  readonly onFillRunEnded?: () => void;
 }
 
 interface MountedGlobalApiRecord {
@@ -154,6 +163,12 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   // Mutable launcher holder so M7 ui-bridge can attach openVisualizer/openSettings post-mount.
   const uiLauncherHolder: UiLauncherHooks = {
     ...(options.uiLauncher ?? {}),
+  };
+
+  // Late-bound per-runtime ref connecting HostEventRouter and CompletionCompatController
+  // without circular construction or global singletons.
+  const completionCompatRef: { current: CompletionCompatController | null } = {
+    current: null,
   };
 
   container.registerInstance(APP_TOKENS.Clock, clock);
@@ -276,8 +291,11 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         new AiGatewayService({
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           fetchFn: options.fetchFn,
+          getHostRequestHeaders: () => c.resolve(APP_TOKENS.HostGateway).getRequestHeaders(),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
+          onCallLogStart: options.onAiCallLog?.onStart,
+          onCallLogFinish: options.onAiCallLog?.onFinish,
         }),
     );
   }
@@ -344,6 +362,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           recallDomain: c.resolve(APP_TOKENS.RecallDomain),
           worldbookDomain: c.resolve(APP_TOKENS.WorldbookDomain),
           tableDomain: c.resolve(APP_TOKENS.TableDomain),
+          getChatId: () => c.resolve(APP_TOKENS.HostGateway).getChatId(),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
@@ -467,6 +486,18 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           continuation: c.resolve(APP_TOKENS.ContinuationDomain),
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
           tracer: c.resolve(APP_TOKENS.PerformanceTracer),
+          completionCompat: {
+            setTurnPromptInjection: (text: string | null) => {
+              completionCompatRef.current?.setTurnPromptInjection(text);
+            },
+            setTurnBlockedWorldbookKeys: (keys: ReadonlySet<string>) => {
+              completionCompatRef.current?.setTurnBlockedWorldbookKeys(keys);
+            },
+            clearTurnInjections: () => {
+              completionCompatRef.current?.clearTurnInjections();
+            },
+          },
+          onFillRunEnded: options.onFillRunEnded,
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
           getWindow,
@@ -511,6 +542,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
     sqliteEngine: services.sqliteEngine,
     logger,
   });
+  completionCompatRef.current = completionCompat;
 
   let status: AppLifecycleStatus = 'created';
   let startPromise: Promise<void> | null = null;

@@ -43,6 +43,12 @@ export interface TemplateAssistantServiceOptions {
   readonly logger?: Logger;
 }
 
+export interface ProposeChangesFromAiOptions {
+  readonly presetId?: string;
+  readonly promptSegments?: readonly { readonly role: string; readonly content: string }[];
+  readonly anchorSheetKey?: string;
+}
+
 const VALID_OPERATION_KINDS: ReadonlySet<TemplateChangeOperation['kind']> = new Set([
   'add_sheet',
   'drop_sheet',
@@ -283,6 +289,13 @@ function buildCatalogSchemaSummary(catalog: TableCatalog): string {
 
 function normalizeSheetSnapshotForDiff(sheet: TableSheet): string {
   return JSON.stringify(sheet);
+}
+
+function normalizePromptRole(raw: string): 'system' | 'user' | 'assistant' {
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === 'system') return 'system';
+  if (lowered === 'assistant') return 'assistant';
+  return 'user';
 }
 
 const TEMPLATE_ASSISTANT_SYSTEM_PROMPT = [
@@ -603,6 +616,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
     catalog: TableCatalog,
     userRequest: string,
     signal?: AbortSignal,
+    options?: ProposeChangesFromAiOptions,
   ): Promise<TemplateProposalCompileResult> {
     if (!this.aiGateway) {
       return {
@@ -625,22 +639,32 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
     }
 
     try {
+      const customSegments = options?.promptSegments?.filter(
+        seg => typeof seg.content === 'string' && seg.content.trim().length > 0,
+      );
+      const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> =
+        customSegments && customSegments.length > 0
+          ? customSegments.map(seg => ({
+              role: normalizePromptRole(seg.role),
+              content: seg.content.trim(),
+            }))
+          : [{ role: 'system', content: TEMPLATE_ASSISTANT_SYSTEM_PROMPT }];
+
+      const userContentParts: string[] = [
+        'Current catalog schema:',
+        buildCatalogSchemaSummary(catalog),
+      ];
+      if (options?.anchorSheetKey && options.anchorSheetKey.trim().length > 0) {
+        userContentParts.push('', `Anchor sheet: ${options.anchorSheetKey.trim()}`);
+      }
+      userContentParts.push('', 'Requested change:', trimmedRequest);
+      messages.push({ role: 'user', content: userContentParts.join('\n') });
+
       const completion = await this.aiGateway.complete({
         namespace: 'template-assistant',
         role: 'templateAssistant',
-        messages: [
-          { role: 'system', content: TEMPLATE_ASSISTANT_SYSTEM_PROMPT },
-          {
-            role: 'user',
-            content: [
-              'Current catalog schema:',
-              buildCatalogSchemaSummary(catalog),
-              '',
-              'Requested change:',
-              trimmedRequest,
-            ].join('\n'),
-          },
-        ],
+        presetId: options?.presetId,
+        messages,
         signal,
       });
 

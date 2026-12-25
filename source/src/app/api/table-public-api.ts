@@ -1037,7 +1037,7 @@ export function createTablePublicApi(services: UdbAppServices): TablePublicApiBu
       if (!key) return null;
       const overlay = pendingSpecialLockOverlay.get(key);
       if (overlay !== undefined) return overlay;
-      return Boolean(services.settings.getActiveProfile().specialIndexLocks[key]);
+      return services.settings.getActiveProfile().specialIndexLocks[key] !== false;
     },
 
     setSpecialIndexLockEnabled(sheetKey: unknown, enabled: unknown): boolean {

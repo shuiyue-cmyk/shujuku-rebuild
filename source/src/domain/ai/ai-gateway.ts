@@ -35,8 +35,10 @@ import { fetchOpencodeGoUsage as fetchOpencodeGoUsageFn } from './opencode-go-us
 import {
   ProviderResponseError,
   buildProtocolRequest,
+  buildTavernProxyRequest,
   parseProtocolJsonResponse,
   parseProtocolSseStream,
+  resolveCustomApiFormat,
   sanitizeProviderErrorText,
 } from './protocol-adapter';
 import { applyExtraPrompts } from './scope-guard';
@@ -85,9 +87,41 @@ function isRetryableError(error: unknown, signal?: AbortSignal): boolean {
   return RETRYABLE_NETWORK_TEXT.test(`${String(candidate.message ?? '')} ${causeMsg}`);
 }
 
+export interface AiCallLogStartEvent {
+  readonly logId: string;
+  readonly channel: 'direct' | 'tavern';
+  readonly kind: 'chat';
+  readonly source: string;
+  readonly presetName: string;
+  readonly format: string;
+  readonly stream: boolean;
+  readonly method: 'POST';
+  readonly url: string;
+  readonly model: string;
+  readonly requestHeaders: Readonly<Record<string, string>>;
+  readonly requestMessages: readonly { readonly role: string; readonly content: string }[];
+  readonly requestBody?: unknown;
+}
+
+export interface AiCallLogFinishEvent {
+  readonly logId: string;
+  readonly status: 'success' | 'error' | 'aborted';
+  readonly httpStatus?: number;
+  readonly responseRawText?: string;
+  readonly reasoningText?: string;
+  readonly usage?: {
+    readonly promptTokens?: number;
+    readonly completionTokens?: number;
+    readonly cachedTokens?: number;
+  };
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
 export interface AiGatewayOptions {
   readonly settings?: ISettingsDomain;
   readonly fetchFn?: typeof fetch;
+  readonly getHostRequestHeaders?: () => Record<string, string>;
   readonly clock?: Clock;
   readonly sleep?: SleepFn;
   readonly logger?: Logger;
@@ -96,11 +130,14 @@ export interface AiGatewayOptions {
   readonly retryBaseDelayMs?: number;
   readonly retryMaxDelayMs?: number;
   readonly defaultMaxRetries?: number;
+  readonly onCallLogStart?: (event: AiCallLogStartEvent) => void;
+  readonly onCallLogFinish?: (event: AiCallLogFinishEvent) => void;
 }
 
 export class AiGatewayService implements IAiGateway {
   private readonly settings: ISettingsDomain | undefined;
   private readonly fetchFn: typeof fetch;
+  private readonly getHostRequestHeaders: (() => Record<string, string>) | undefined;
   private readonly clock: Clock;
   private readonly sleep: SleepFn;
   private readonly logger: Logger;
@@ -110,14 +147,19 @@ export class AiGatewayService implements IAiGateway {
   private readonly rateLimiter: PresetRateLimiter;
   private readonly concurrencyLimiter: PresetConcurrencyLimiter;
   private readonly callLogBuffer: ApiCallLogBuffer;
+  private readonly onCallLogStart: ((event: AiCallLogStartEvent) => void) | undefined;
+  private readonly onCallLogFinish: ((event: AiCallLogFinishEvent) => void) | undefined;
   private disposed = false;
 
   constructor(options: AiGatewayOptions = {}) {
     this.settings = options.settings;
     this.fetchFn = options.fetchFn ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
+    this.getHostRequestHeaders = options.getHostRequestHeaders;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.sleep = options.sleep ?? defaultSleep;
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.onCallLogStart = options.onCallLogStart;
+    this.onCallLogFinish = options.onCallLogFinish;
     this.retryBaseDelayMs =
       typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs) && options.retryBaseDelayMs >= 0
         ? options.retryBaseDelayMs
@@ -191,6 +233,46 @@ export class AiGatewayService implements IAiGateway {
       request.maxRetries !== undefined && Number.isFinite(request.maxRetries) && request.maxRetries >= 0
         ? Math.floor(request.maxRetries)
         : this.defaultMaxRetries;
+    let lastHttpStatus: number | undefined;
+    let emittedStart = false;
+
+    const emitStart = (
+      channel: 'direct' | 'tavern',
+      url: string,
+      requestHeaders: Record<string, string>,
+      requestBody: unknown,
+    ): void => {
+      if (emittedStart || !this.onCallLogStart) return;
+      emittedStart = true;
+      try {
+        this.onCallLogStart({
+          logId,
+          channel,
+          kind: 'chat',
+          source: request.isConnectionTest ? 'connection-test' : (request.namespace ?? 'default'),
+          presetName: preset.name,
+          format: resolveCustomApiFormat(preset),
+          stream,
+          method: 'POST',
+          url,
+          model: preset.model,
+          requestHeaders,
+          requestMessages: preparedMessages.map(m => ({ role: m.role, content: m.content })),
+          requestBody,
+        });
+      } catch {
+        // Isolate external log observer failures.
+      }
+    };
+
+    const emitFinish = (event: AiCallLogFinishEvent): void => {
+      if (!this.onCallLogFinish) return;
+      try {
+        this.onCallLogFinish(event);
+      } catch {
+        // Isolate external log observer failures.
+      }
+    };
 
     try {
       const result = await this.concurrencyLimiter.run(
@@ -205,22 +287,53 @@ export class AiGatewayService implements IAiGateway {
 
             await this.rateLimiter.acquire(presetKey, preset.rateLimitRpm, request.signal);
 
-            const protocolRequest = buildProtocolRequest(preset, preparedMessages, {
-              stream,
-              temperature,
-              maxTokens,
-              namespace: request.namespace,
-            });
+            const useTavernProxy =
+              this.getHostRequestHeaders !== undefined && preset.sendChannel !== 'direct';
+
+            const protocolRequest = useTavernProxy
+              ? buildTavernProxyRequest(preset, preparedMessages, {
+                  stream,
+                  temperature,
+                  maxTokens,
+                  namespace: request.namespace,
+                  hostRequestHeaders: this.getHostRequestHeaders?.() ?? {},
+                })
+              : buildProtocolRequest(preset, preparedMessages, {
+                  stream,
+                  temperature,
+                  maxTokens,
+                  namespace: request.namespace,
+                });
+
+            emitStart(
+              useTavernProxy ? 'tavern' : 'direct',
+              protocolRequest.url,
+              protocolRequest.headers,
+              protocolRequest.body,
+            );
 
             try {
-              const response = await this.fetchFn(protocolRequest.url, {
-                method: 'POST',
-                redirect: 'error',
-                credentials: 'omit',
-                headers: protocolRequest.headers,
-                body: JSON.stringify(protocolRequest.body),
-                signal: request.signal,
-              });
+              const response = await this.fetchFn(
+                protocolRequest.url,
+                useTavernProxy
+                  ? {
+                      method: 'POST',
+                      redirect: 'error',
+                      headers: protocolRequest.headers,
+                      body: JSON.stringify(protocolRequest.body),
+                      signal: request.signal,
+                    }
+                  : {
+                      method: 'POST',
+                      redirect: 'error',
+                      credentials: 'omit',
+                      headers: protocolRequest.headers,
+                      body: JSON.stringify(protocolRequest.body),
+                      signal: request.signal,
+                    },
+              );
+
+              lastHttpStatus = response.status;
 
               if (!response.ok) {
                 const rawErrorBody = await response.text().catch((): string => '');
@@ -234,9 +347,14 @@ export class AiGatewayService implements IAiGateway {
                 );
               }
 
+              const customFormat = resolveCustomApiFormat(preset);
+              const responseProtocol = useTavernProxy
+                ? (stream && customFormat === 'claude_messages' ? 'anthropic' : 'openai')
+                : preset.protocol;
+
               const parsed = stream
-                ? await parseProtocolSseStream(preset.protocol, response, request.onToken)
-                : await this.parseJsonResponse(preset.protocol, response);
+                ? await parseProtocolSseStream(responseProtocol, response, request.onToken)
+                : await this.parseJsonResponse(responseProtocol, response);
 
               const durationMs = Math.max(0, this.clock.now() - startTime);
               this.callLogBuffer.finishEntry(logId, {
@@ -244,6 +362,23 @@ export class AiGatewayService implements IAiGateway {
                 durationMs,
                 usage: parsed.usage,
                 responseChars: parsed.content.length,
+              });
+              emitFinish({
+                logId,
+                status: 'success',
+                httpStatus: lastHttpStatus,
+                responseRawText: parsed.content,
+                ...(parsed.reasoningContent !== undefined ? { reasoningText: parsed.reasoningContent } : {}),
+                ...(parsed.usage !== undefined
+                  ? {
+                      usage: {
+                        ...(parsed.usage.promptTokens !== undefined ? { promptTokens: parsed.usage.promptTokens } : {}),
+                        ...(parsed.usage.completionTokens !== undefined ? { completionTokens: parsed.usage.completionTokens } : {}),
+                        ...(parsed.usage.cachedPromptTokens !== undefined ? { cachedTokens: parsed.usage.cachedPromptTokens } : {}),
+                      },
+                    }
+                  : {}),
+                durationMs,
               });
 
               return {
@@ -278,10 +413,18 @@ export class AiGatewayService implements IAiGateway {
       const durationMs = Math.max(0, this.clock.now() - startTime);
       const aborted = isAbortError(err, request.signal);
       const rawMessage = err instanceof Error ? err.message : String(err);
+      const sanitizedError = sanitizeProviderErrorText(rawMessage);
       this.callLogBuffer.finishEntry(logId, {
         status: aborted ? 'aborted' : 'error',
         durationMs,
-        errorMessage: sanitizeProviderErrorText(rawMessage),
+        errorMessage: sanitizedError,
+      });
+      emitFinish({
+        logId,
+        status: aborted ? 'aborted' : 'error',
+        ...(lastHttpStatus !== undefined ? { httpStatus: lastHttpStatus } : {}),
+        error: sanitizedError,
+        durationMs,
       });
       throw err;
     }
@@ -290,13 +433,13 @@ export class AiGatewayService implements IAiGateway {
   async testConnection(
     preset: ApiPresetConfig,
     signal?: AbortSignal,
-  ): Promise<{ ok: boolean; latencyMs: number; model: string; error?: string }> {
+  ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; error?: string }> {
     const startTime = this.clock.now();
     try {
       const result = await this.complete({
-        messages: [{ role: 'user', content: 'Hi' }],
+        messages: [{ role: 'user', content: '这是一条连接测试，请只回复「连接成功」。' }],
         presetOverride: preset,
-        maxTokens: 16,
+        maxTokens: 64,
         stream: false,
         maxRetries: 0,
         isConnectionTest: true,
@@ -306,6 +449,7 @@ export class AiGatewayService implements IAiGateway {
         ok: true,
         latencyMs: Math.max(0, this.clock.now() - startTime),
         model: result.model,
+        reply: result.content,
       };
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : String(err);

@@ -453,4 +453,75 @@ describe('CompletionCompatController', () => {
     await runtime.dispose();
     expect(fakeWindow[COMPLETION_INTERCEPTOR_NAME]).toBeUndefined();
   });
+
+  it('injects pending turn prompt injection in openai & textgen modes and filters blocked worldbook keys in openai mode', () => {
+    const bus = createMockEventBus();
+    const ctx = {
+      mainApi: 'openai',
+      eventTypes: {
+        MAIN_API_CHANGED: 'apiChanged',
+        GENERATION_AFTER_COMMANDS: 'gac',
+        CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+        GENERATE_AFTER_DATA: 'gad',
+        WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
+      },
+    };
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: { getContext: () => ctx },
+    };
+
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    controller.setTurnPromptInjection('<recall>AM0001</recall>');
+    controller.setTurnBlockedWorldbookKeys(new Set(['BookA\u00002']));
+
+    // GENERATION_AFTER_COMMANDS must NOT wipe explicit per-turn injections set at priority 'first'
+    bus.emit('gac');
+
+    const worldPayload = {
+      characterLore: [
+        { world: 'BookA', uid: 1, content: 'keep' },
+        { world: 'BookA', uid: 2, content: 'block' },
+      ],
+    };
+    bus.emit('worldinfo_entries_loaded', worldPayload);
+    expect(worldPayload.characterLore.map(e => e.uid)).toEqual([1]);
+
+    const ccsrPayload = {
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'hello' },
+      ],
+    };
+    bus.emit('ccsr', ccsrPayload);
+    expect(ccsrPayload.messages).toEqual([
+      { role: 'system', content: 'sys' },
+      { role: 'system', content: '<recall>AM0001</recall>' },
+      { role: 'user', content: 'hello' },
+    ]);
+    expect(controller.getPendingTurnPromptInjection()).toBeNull();
+
+    // Textgen prompt injection (new turn after API mode switch)
+    ctx.mainApi = 'textgenerationwebui';
+    bus.emit('apiChanged', 'textgenerationwebui');
+    controller.setTurnPromptInjection('<plot>Next scene</plot>');
+    bus.emit('gac');
+    const gadPayload = { prompt: 'Base prompt' };
+    bus.emit('gad', gadPayload);
+    expect(gadPayload.prompt).toBe('Base prompt\n\n<plot>Next scene</plot>');
+
+    controller.setTurnPromptInjection('stale');
+    controller.clearTurnInjections();
+    expect(controller.getPendingTurnPromptInjection()).toBeNull();
+    expect(controller.getPendingBlockedWorldbookKeys()).toBeNull();
+
+    controller.dispose();
+  });
 });

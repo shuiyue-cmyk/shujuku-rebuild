@@ -8,6 +8,7 @@
  * Zero global mutable singletons, zero side-effect imports, zero legacy imports.
  */
 
+import { isAiFloor } from '../../core/ai-floor';
 import {
   EpochGuard,
   KeyedAsyncQueue,
@@ -16,6 +17,7 @@ import {
 import {
   NOOP_LOGGER,
   SYSTEM_CLOCK,
+  type ChatMessageRecord,
   type Clock,
   type EpochToken,
   type IHostGateway,
@@ -24,7 +26,10 @@ import {
   type QueryResult,
   type SqlCellValue,
 } from '../../core/contracts';
-import { resolvePhysicalTableNames } from '../../core/sheet-identity';
+import {
+  canonicalizeDisplayName,
+  resolvePhysicalTableNames,
+} from '../../core/sheet-identity';
 import { normalizeSqlStructure, splitSqlStatements } from '../../core/sql-normalizer';
 import {
   createEmptySheet,
@@ -38,8 +43,30 @@ import {
   type TableSheet,
 } from '../../core/table-model';
 import type { UnifiedChatPersistence } from '../../infra/migration/unified-chat-loader';
-import { canonicalEqual, computeCatalogDelta } from '../../infra/persistence/codec';
-import type { CommitFrameResult, UdbV3MutationSource } from '../../infra/persistence/types';
+import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
+import {
+  applyDeltaToCatalog,
+  canonicalEqual,
+  computeCatalogDelta,
+  decodeCatalogCompact,
+  deepCloneValue,
+  encodeCatalogCompact,
+  isPlainObject,
+} from '../../infra/persistence/codec';
+import {
+  UDB_V3_CHAT_META_FIELD,
+  UDB_V3_FORMAT_VERSION,
+  UDB_V3_MESSAGE_FIELD,
+  type CommitFrameResult,
+  type UdbV3ChatMeta,
+  type UdbV3ChatSheetGuide,
+  type UdbV3CompactCatalog,
+  type UdbV3CompactSheet,
+  type UdbV3DeltaPayload,
+  type UdbV3MessageEnvelope,
+  type UdbV3MutationSource,
+  type UdbV3SlotFrame,
+} from '../../infra/persistence/types';
 import {
   extractCatalogFromSqlite,
   hydrateCatalogToSqlite,
@@ -57,6 +84,11 @@ import type {
   TableUpdateEvent,
 } from '../contracts';
 import { buildFillGroupPlans } from './fill-planner';
+import {
+  buildTableFillMessages,
+  parseBoundaryRulePairs,
+  parseCharCardPrompt,
+} from './fill-prompt-builder';
 import {
   extractTableEditBlocks,
   validateSqlTargetTables,
@@ -119,6 +151,34 @@ export interface RunFillBatchResult {
 export interface RepairCatalogResult {
   readonly repairs: readonly string[];
   readonly commitResult?: CommitFrameResult;
+}
+
+export interface DeleteFloorRangeResult {
+  readonly ok: boolean;
+  readonly removedFrames: number;
+  readonly modifiedFrames: number;
+  readonly changedSheetKeys: readonly string[];
+  readonly catalog: TableCatalog | null;
+}
+
+export interface PurgeChatDataResult {
+  readonly ok: boolean;
+  readonly clearedFrames: number;
+  readonly clearedMeta: boolean;
+  readonly persisted: boolean;
+}
+
+export interface ApplyTemplateCatalogOptions {
+  readonly preserveExistingRows?: boolean;
+  readonly messageIndex?: number;
+}
+
+export interface ApplyTemplateCatalogResult {
+  readonly ok: boolean;
+  readonly addedSheets: readonly string[];
+  readonly updatedSheets: readonly string[];
+  readonly preservedRowCount: number;
+  readonly commitResult: CommitFrameResult;
 }
 
 function toErrorMessage(error: unknown): string {
@@ -208,27 +268,85 @@ function computeChangedSheetKeys(
   return changed;
 }
 
-function buildDefaultFillMessages(
-  group: FillGroupPlan,
-  catalog: TableCatalog,
-): AiChatMessage[] {
-  const sheetSummaries: string[] = [];
-  for (const sheetKey of group.sheetKeys) {
-    const sheet = getSheetFromCatalog(catalog, sheetKey);
-    if (!sheet) continue;
-    const headers = sheet.content[0] ?? [];
-    sheetSummaries.push(`- ${sheet.name} (${sheetKey}): columns [${headers.map(h => String(h ?? '')).join(', ')}]`);
+function buildAiFloorIndexMap(chat: readonly ChatMessageRecord[]): Map<number, number> {
+  const map = new Map<number, number>();
+  let aiFloor = 0;
+  for (let i = 0; i < chat.length; i += 1) {
+    if (isAiFloor(chat[i])) {
+      aiFloor += 1;
+      map.set(i, aiFloor);
+    }
   }
-  return [
-    {
-      role: 'system',
-      content: 'Output SQL mutations wrapped inside <tableEdit>...</tableEdit>. Only modify listed tables.',
-    },
-    {
-      role: 'user',
-      content: `Update target sheets:\n${sheetSummaries.join('\n')}`,
-    },
-  ];
+  return map;
+}
+
+function getMessageEnvelope(message: ChatMessageRecord | undefined): UdbV3MessageEnvelope | null {
+  if (!message || typeof message !== 'object') return null;
+  const raw = message[UDB_V3_MESSAGE_FIELD];
+  return isPlainObject(raw) ? (raw as UdbV3MessageEnvelope) : null;
+}
+
+function isEmptyDeltaPayload(delta: UdbV3DeltaPayload): boolean {
+  const hasSheets = Array.isArray(delta.sheets) && delta.sheets.length > 0;
+  const hasAdded = Array.isArray(delta.addedSheets) && delta.addedSheets.length > 0;
+  const hasDropped = Array.isArray(delta.droppedSheetKeys) && delta.droppedSheetKeys.length > 0;
+  const hasMate = delta.matePatch !== undefined && Object.keys(delta.matePatch).length > 0;
+  return !hasSheets && !hasAdded && !hasDropped && !hasMate;
+}
+
+function alignRowsToTargetHeaders(
+  sourceHeaders: readonly TableCellValue[],
+  sourceRows: readonly TableRow[],
+  targetHeaders: readonly TableCellValue[],
+): TableRow[] {
+  const sourceIndexByCanonical = new Map<string, number>();
+  for (let c = 1; c < sourceHeaders.length; c += 1) {
+    const canon = canonicalizeDisplayName(sourceHeaders[c]);
+    if (canon && !sourceIndexByCanonical.has(canon)) {
+      sourceIndexByCanonical.set(canon, c);
+    }
+  }
+  const aligned: TableRow[] = [];
+  for (const row of sourceRows) {
+    const nextRow: TableRow = new Array<TableCellValue>(targetHeaders.length).fill(null);
+    nextRow[0] = row[0] ?? null;
+    for (let c = 1; c < targetHeaders.length; c += 1) {
+      const canon = canonicalizeDisplayName(targetHeaders[c]);
+      const srcIdx = canon ? sourceIndexByCanonical.get(canon) : undefined;
+      if (srcIdx !== undefined) {
+        nextRow[c] = row[srcIdx] ?? null;
+      }
+    }
+    aligned.push(nextRow);
+  }
+  return aligned;
+}
+
+function buildCompactSheetFromCatalogSheet(
+  sheetKey: string,
+  catalog: TableCatalog,
+): UdbV3CompactSheet | null {
+  const encoded = encodeCatalogCompact(catalog);
+  return encoded.sheets.find(s => s.sheetKey === sheetKey) ?? null;
+}
+
+function buildSheetGuideFromCatalog(catalog: TableCatalog, updatedAt: number): UdbV3ChatSheetGuide {
+  return {
+    version: 1,
+    updatedAt,
+    mate: deepCloneValue(catalog.mate),
+    sheets: getSortedSheets(catalog).map(({ sheetKey, sheet }) => ({
+      sheetKey,
+      uid: sheet.uid,
+      name: sheet.name,
+      orderNo: sheet.orderNo,
+      headers: (sheet.content[0] ?? ['row_id']).slice(),
+      ddl: sheet.sourceData.ddl,
+      sourceData: deepCloneValue(sheet.sourceData),
+      updateConfig: deepCloneValue(sheet.updateConfig),
+      exportConfig: deepCloneValue(sheet.exportConfig),
+    })),
+  };
 }
 
 function buildHeaderIndexByName(headers: readonly TableCellValue[]): Map<string, number> {
@@ -282,12 +400,15 @@ export class TableDomainService implements ITableDomain {
   private readonly sqliteEngine: ISqliteEngine;
   private readonly settings: ISettingsDomain | undefined;
   private readonly aiGateway: IAiGateway | undefined;
+  private readonly clock: Clock;
   private readonly logger: Logger;
+  private readonly metaStore: UdbChatMetaStore;
 
   private readonly epochGuard = new EpochGuard(0);
   private readonly mutationQueue = new KeyedAsyncQueue();
   private readonly tableUpdateListeners = new Set<(event: TableUpdateEvent) => void>();
   private readonly fillStartListeners = new Set<(event: TableFillStartEvent) => void>();
+  private readonly fillRunEndedListeners = new Set<() => void>();
 
   private state: TableSessionState = {
     chatId: null,
@@ -300,6 +421,7 @@ export class TableDomainService implements ITableDomain {
     warnings: [],
   };
 
+  private chatMeta: UdbV3ChatMeta | null = null;
   private physicalTableNames: Map<string, string> = new Map();
   private disposed = false;
 
@@ -309,9 +431,9 @@ export class TableDomainService implements ITableDomain {
     this.sqliteEngine = options.sqliteEngine;
     this.settings = options.settings;
     this.aiGateway = options.aiGateway;
-    // Clock reserved for future telemetry hooks without altering persistence timestamps.
-    void (options.clock ?? SYSTEM_CLOCK);
+    this.clock = options.clock ?? SYSTEM_CLOCK;
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.metaStore = new UdbChatMetaStore({ clock: this.clock, logger: this.logger });
   }
 
   private assertNotDisposed(): void {
@@ -386,6 +508,70 @@ export class TableDomainService implements ITableDomain {
     }
   }
 
+  private emitFillRunEnded(): void {
+    for (const listener of this.fillRunEndedListeners) {
+      try {
+        listener();
+      } catch (error: unknown) {
+        this.logger.warn(`[TableDomainService] onFillRunEnded listener failed: ${toErrorMessage(error)}`);
+      }
+    }
+  }
+
+  private resolveFillPresetId(group: FillGroupPlan, catalog: TableCatalog): string | undefined {
+    if (!this.settings) return undefined;
+    const profile = this.settings.getActiveProfile();
+    const sections = profile.sections;
+    const presets = this.settings.listApiPresets();
+
+    const matchPresetId = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string') return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      const matched = presets.find(preset => preset.id === trimmed || preset.name === trimmed);
+      return matched ? matched.id : trimmed;
+    };
+
+    const overridesRaw = sections['tableApiPresetOverridesByName'];
+    if (isPlainObject(overridesRaw)) {
+      for (const sheetKey of group.sheetKeys) {
+        const sheet = getSheetFromCatalog(catalog, sheetKey);
+        if (!sheet) continue;
+        const resolved = matchPresetId(overridesRaw[sheet.name]);
+        if (resolved) return resolved;
+      }
+    }
+
+    const fallbackPreset = matchPresetId(sections['tableApiPreset']);
+    return fallbackPreset;
+  }
+
+  private buildConfiguredFillMessages(group: FillGroupPlan, catalog: TableCatalog): AiChatMessage[] {
+    const sections = this.settings?.getActiveProfile().sections;
+    const charCardPrompt = sections ? parseCharCardPrompt(sections['charCardPrompt']) : undefined;
+    const extractRules = sections ? parseBoundaryRulePairs(sections['tableContextExtractRules']) : undefined;
+    const excludeRules = sections ? parseBoundaryRulePairs(sections['tableContextExcludeRules']) : undefined;
+    const lastPairOnly = sections ? sections['tableEditLastPairOnly'] === true : false;
+
+    return buildTableFillMessages({
+      group,
+      catalog,
+      chat: this.host.getChat(),
+      physicalTableNames: this.physicalTableNames,
+      contextDepth: group.contextDepth,
+      tableEditLastPairOnly: lastPairOnly,
+      tableContextExtractRules: extractRules,
+      tableContextExcludeRules: excludeRules,
+      charCardPrompt,
+      userName: this.host.getUserName(),
+      characterDescription: this.host.getCurrentCharacter()?.description,
+    });
+  }
+
+  getChatMeta(): UdbV3ChatMeta | null {
+    return this.chatMeta ? deepCloneValue(this.chatMeta) : null;
+  }
+
   getSessionState(): TableSessionState {
     return {
       ...this.state,
@@ -423,6 +609,7 @@ export class TableDomainService implements ITableDomain {
       warnings: [],
     };
     this.physicalTableNames = new Map();
+    this.chatMeta = null;
 
     this.sqliteEngine.close();
     await this.sqliteEngine.open();
@@ -442,6 +629,9 @@ export class TableDomainService implements ITableDomain {
       loadEpoch,
       `loadChatSession superseded during hydration (epoch ${loadEpoch}).`,
     );
+
+    const metaResult = this.persistence.loadChatMeta(chat);
+    this.chatMeta = metaResult.meta ? deepCloneValue(metaResult.meta) : null;
 
     if (replay.found && replay.catalog !== null) {
       this.physicalTableNames = resolvePhysicalTableNames(replay.catalog);
@@ -580,7 +770,7 @@ export class TableDomainService implements ITableDomain {
       const sheet = getSheetFromCatalog(next, sheetKey);
       if (!sheet || !isSummaryOrChronicleSheet(sheet)) continue;
       const result = applySummaryIndexSequence(sheet, {
-        locked: Boolean(specialIndexLocks[sheetKey]),
+        locked: specialIndexLocks[sheetKey] !== false,
       });
       if (result.reassignedCount > 0) {
         next[sheetKey] = result.sheet;
@@ -1136,6 +1326,565 @@ export class TableDomainService implements ITableDomain {
     });
   }
 
+  async deleteDataInFloorRange(
+    startFloor: number,
+    endFloor: number,
+    targetSheetKeys?: readonly string[],
+  ): Promise<DeleteFloorRangeResult> {
+    this.assertReady();
+    const capturedEpoch = this.epochGuard.current();
+
+    return this.enqueueSessionMutation<DeleteFloorRangeResult>(
+      capturedEpoch,
+      async (): Promise<DeleteFloorRangeResult> => {
+        const chat = this.host.getChat();
+        const isolationKey = this.state.isolationKey;
+        const chatId = this.state.chatId;
+        const previousCatalog = this.state.catalog
+          ? deepCloneTableCatalog(this.state.catalog)
+          : null;
+
+        const normStart = Math.max(1, Math.floor(Math.min(startFloor, endFloor)));
+        const normEnd = Math.max(normStart, Math.floor(Math.max(startFloor, endFloor)));
+        const targetSet =
+          targetSheetKeys && targetSheetKeys.length > 0
+            ? new Set<string>(targetSheetKeys)
+            : null;
+
+        const aiFloorByMsg = buildAiFloorIndexMap(chat);
+        let removedFrames = 0;
+        let modifiedFrames = 0;
+        let originalCatalog: TableCatalog | null = null;
+        let survivingCatalog: TableCatalog | null = null;
+        let sawDeletedSnap = false;
+
+        const seedShellsForDelta = (
+          base: TableCatalog,
+          delta: UdbV3DeltaPayload,
+          referenceCatalog: TableCatalog | null,
+        ): TableCatalog => {
+          if (!referenceCatalog || !delta.sheets || delta.sheets.length === 0) {
+            return base;
+          }
+          let cloned: TableCatalog | null = null;
+          for (const sheetDelta of delta.sheets) {
+            const targetKey = sheetDelta.sheetKey;
+            if (!isSheetKey(targetKey)) continue;
+            const currentEntry = (cloned ?? base)[targetKey];
+            if (currentEntry && typeof currentEntry === 'object' && 'content' in currentEntry) {
+              continue;
+            }
+            const refSheet = getSheetFromCatalog(referenceCatalog, targetKey);
+            if (!refSheet) continue;
+            if (!cloned) {
+              cloned = deepCloneTableCatalog(base);
+            }
+            const shell = deepCloneSheet(refSheet);
+            shell.content = [refSheet.content[0] ? refSheet.content[0].slice() : ['row_id']];
+            cloned[targetKey] = shell;
+          }
+          return cloned ?? base;
+        };
+
+        for (let i = 0; i < chat.length; i += 1) {
+          const message = chat[i];
+          const envelope = getMessageEnvelope(message);
+          if (!envelope || !Object.prototype.hasOwnProperty.call(envelope, isolationKey)) {
+            continue;
+          }
+          const rawFrame = envelope[isolationKey];
+          if (!isPlainObject(rawFrame) || rawFrame['v'] !== UDB_V3_FORMAT_VERSION) {
+            continue;
+          }
+          const frame = deepCloneValue(rawFrame) as unknown as UdbV3SlotFrame;
+
+          // Keep original replay state so promoted deltas can seed empty sheet shells
+          // without resurrecting rows from deleted floors.
+          if (frame.kind === 'snap') {
+            originalCatalog = decodeCatalogCompact(frame.catalog);
+          } else if (originalCatalog) {
+            try {
+              originalCatalog = applyDeltaToCatalog(originalCatalog, frame.delta);
+            } catch {
+              // Keep last known originalCatalog on malformed historical deltas.
+            }
+          }
+
+          const aiFloor = aiFloorByMsg.get(i);
+          const inRange = aiFloor !== undefined && aiFloor >= normStart && aiFloor <= normEnd;
+
+          if (inRange) {
+            if (!targetSet) {
+              if (frame.kind === 'snap') {
+                sawDeletedSnap = true;
+              }
+              delete envelope[isolationKey];
+              if (Object.keys(envelope).length === 0 && message) {
+                delete message[UDB_V3_MESSAGE_FIELD];
+              }
+              removedFrames += 1;
+              continue;
+            }
+
+            if (frame.kind === 'delta') {
+              const filteredDelta: {
+                sheets?: NonNullable<UdbV3DeltaPayload['sheets']>;
+                addedSheets?: NonNullable<UdbV3DeltaPayload['addedSheets']>;
+                droppedSheetKeys?: NonNullable<UdbV3DeltaPayload['droppedSheetKeys']>;
+                matePatch?: UdbV3DeltaPayload['matePatch'];
+              } = {};
+              if (frame.delta.sheets) {
+                const kept = frame.delta.sheets.filter(s => !targetSet.has(s.sheetKey));
+                if (kept.length > 0) filteredDelta.sheets = kept;
+              }
+              if (frame.delta.addedSheets) {
+                const kept = frame.delta.addedSheets.filter(s => !targetSet.has(s.sheetKey));
+                if (kept.length > 0) filteredDelta.addedSheets = kept;
+              }
+              if (frame.delta.droppedSheetKeys) {
+                const kept = frame.delta.droppedSheetKeys.filter(k => !targetSet.has(k));
+                if (kept.length > 0) filteredDelta.droppedSheetKeys = kept;
+              }
+              if (frame.delta.matePatch !== undefined) {
+                filteredDelta.matePatch = frame.delta.matePatch;
+              }
+
+              if (isEmptyDeltaPayload(filteredDelta) && !frame.vectorMirror) {
+                delete envelope[isolationKey];
+                if (Object.keys(envelope).length === 0 && message) {
+                  delete message[UDB_V3_MESSAGE_FIELD];
+                }
+                removedFrames += 1;
+              } else {
+                const filteredChanged = frame.changedSheetKeys?.filter(k => !targetSet.has(k));
+                const nextFrame: UdbV3SlotFrame = sawDeletedSnap
+                  ? {
+                      v: UDB_V3_FORMAT_VERSION,
+                      seq: frame.seq,
+                      createdAt: frame.createdAt,
+                      source: frame.source,
+                      kind: 'snap',
+                      catalog: encodeCatalogCompact(
+                        applyDeltaToCatalog(
+                          seedShellsForDelta(
+                            survivingCatalog ?? createDefaultEmptyCatalog(),
+                            filteredDelta,
+                            originalCatalog,
+                          ),
+                          filteredDelta,
+                        ),
+                      ),
+                      ...(filteredChanged && filteredChanged.length > 0
+                        ? { changedSheetKeys: filteredChanged }
+                        : {}),
+                      ...(frame.vectorMirror ? { vectorMirror: frame.vectorMirror } : {}),
+                    }
+                  : {
+                      v: UDB_V3_FORMAT_VERSION,
+                      seq: frame.seq,
+                      createdAt: frame.createdAt,
+                      source: frame.source,
+                      kind: 'delta',
+                      delta: filteredDelta,
+                      ...(filteredChanged && filteredChanged.length > 0
+                        ? { changedSheetKeys: filteredChanged }
+                        : {}),
+                      ...(frame.vectorMirror ? { vectorMirror: frame.vectorMirror } : {}),
+                    };
+                envelope[isolationKey] = nextFrame;
+                if (nextFrame.kind === 'snap') {
+                  survivingCatalog = decodeCatalogCompact(nextFrame.catalog);
+                  sawDeletedSnap = false;
+                } else if (survivingCatalog) {
+                  survivingCatalog = applyDeltaToCatalog(survivingCatalog, nextFrame.delta);
+                }
+                modifiedFrames += 1;
+              }
+              continue;
+            }
+
+            // Snapshot frame inside range with targetSheetKeys: keep non-target sheets from this
+            // snap and revert target sheets to their pre-range state from `survivingCatalog`.
+            const keptSheets = frame.catalog.sheets.filter(s => !targetSet.has(s.sheetKey));
+            for (const targetKey of targetSet) {
+              if (survivingCatalog) {
+                const priorCompact = buildCompactSheetFromCatalogSheet(targetKey, survivingCatalog);
+                if (priorCompact) {
+                  keptSheets.push(priorCompact);
+                }
+              }
+            }
+            const nextCatalogCompact: UdbV3CompactCatalog = {
+              mate: frame.catalog.mate,
+              sheets: keptSheets,
+            };
+            const decoded = decodeCatalogCompact(nextCatalogCompact);
+            const nextFrame: UdbV3SlotFrame = {
+              v: UDB_V3_FORMAT_VERSION,
+              seq: frame.seq,
+              createdAt: frame.createdAt,
+              source: frame.source,
+              kind: 'snap',
+              catalog: nextCatalogCompact,
+              ...(frame.vectorMirror ? { vectorMirror: frame.vectorMirror } : {}),
+            };
+            envelope[isolationKey] = nextFrame;
+            survivingCatalog = decoded;
+            sawDeletedSnap = false;
+            modifiedFrames += 1;
+            continue;
+          }
+
+          // Frame strictly outside [normStart, normEnd]: preserve it and promote delta -> snap
+          // only if an earlier snapshot was deleted so replay never orphans this frame.
+          if (frame.kind === 'snap') {
+            survivingCatalog = decodeCatalogCompact(frame.catalog);
+            sawDeletedSnap = false;
+          } else {
+            const rawBase = survivingCatalog ?? createDefaultEmptyCatalog();
+            const base = sawDeletedSnap
+              ? seedShellsForDelta(rawBase, frame.delta, originalCatalog)
+              : rawBase;
+            let applied: TableCatalog;
+            try {
+              applied = applyDeltaToCatalog(base, frame.delta);
+            } catch {
+              applied = base;
+            }
+            if (sawDeletedSnap) {
+              const promotedFrame: UdbV3SlotFrame = {
+                v: UDB_V3_FORMAT_VERSION,
+                seq: frame.seq,
+                createdAt: frame.createdAt,
+                source: frame.source,
+                kind: 'snap',
+                catalog: encodeCatalogCompact(applied),
+                ...(frame.changedSheetKeys ? { changedSheetKeys: frame.changedSheetKeys } : {}),
+                ...(frame.vectorMirror ? { vectorMirror: frame.vectorMirror } : {}),
+              };
+              envelope[isolationKey] = promotedFrame;
+              sawDeletedSnap = false;
+              modifiedFrames += 1;
+            }
+            survivingCatalog = applied;
+          }
+        }
+
+        if (removedFrames === 0 && modifiedFrames === 0) {
+          return {
+            ok: true,
+            removedFrames: 0,
+            modifiedFrames: 0,
+            changedSheetKeys: [],
+            catalog: this.getCatalog(),
+          };
+        }
+
+        const replayed = await this.persistence.loadSlot(chat, isolationKey);
+        this.epochGuard.assertCurrent(
+          capturedEpoch,
+          `deleteDataInFloorRange superseded (epoch ${capturedEpoch}).`,
+        );
+
+        let nextCatalog: TableCatalog | null = null;
+        if (replayed.found && replayed.catalog !== null) {
+          nextCatalog = replayed.catalog;
+          this.sqliteEngine.transaction(() => {
+            hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog!, { logger: this.logger });
+          });
+          this.physicalTableNames = resolvePhysicalTableNames(nextCatalog);
+        } else {
+          this.sqliteEngine.close();
+          await this.sqliteEngine.open();
+          this.physicalTableNames = new Map();
+        }
+
+        const persisted = await this.host.saveChat();
+        const changedSheetKeys = nextCatalog
+          ? computeChangedSheetKeys(previousCatalog, nextCatalog)
+          : previousCatalog
+            ? getSortedSheets(previousCatalog).map(s => s.sheetKey)
+            : [];
+
+        if (this.epochGuard.isCurrent(capturedEpoch) && !this.disposed) {
+          this.state = {
+            ...this.state,
+            origin: replayed.source,
+            catalog: nextCatalog ? deepCloneTableCatalog(nextCatalog) : null,
+            lastFrameMessageIndex: replayed.lastFrameMessageIndex,
+            warnings: replayed.warnings.slice(),
+          };
+          this.emitTableUpdated({
+            chatId,
+            isolationKey,
+            epoch: capturedEpoch,
+            persisted,
+            source: 'system',
+            changedSheetKeys,
+            catalog: nextCatalog
+              ? deepCloneTableCatalog(nextCatalog)
+              : createDefaultEmptyCatalog(),
+          });
+        }
+
+        return {
+          ok: true,
+          removedFrames,
+          modifiedFrames,
+          changedSheetKeys,
+          catalog: nextCatalog ? deepCloneTableCatalog(nextCatalog) : null,
+        };
+      },
+    );
+  }
+
+  async purgeChatData(): Promise<PurgeChatDataResult> {
+    this.assertReady();
+    const capturedEpoch = this.epochGuard.current();
+
+    return this.enqueueSessionMutation<PurgeChatDataResult>(
+      capturedEpoch,
+      async (): Promise<PurgeChatDataResult> => {
+        const chat = this.host.getChat();
+        const isolationKey = this.state.isolationKey;
+        const chatId = this.state.chatId;
+        const previousCatalog = this.state.catalog
+          ? deepCloneTableCatalog(this.state.catalog)
+          : null;
+
+        let clearedFrames = 0;
+        for (const message of chat) {
+          const envelope = getMessageEnvelope(message);
+          if (!envelope || !Object.prototype.hasOwnProperty.call(envelope, isolationKey)) {
+            continue;
+          }
+          delete envelope[isolationKey];
+          if (Object.keys(envelope).length === 0) {
+            delete message[UDB_V3_MESSAGE_FIELD];
+          }
+          clearedFrames += 1;
+        }
+
+        let clearedMeta = false;
+        const existingMeta = this.metaStore.readChatMeta(chat);
+        if (existingMeta) {
+          const nextScoped = { ...existingMeta.scopedConfigs };
+          const nextGuides = { ...existingMeta.sheetGuides };
+          const hadScoped = Object.prototype.hasOwnProperty.call(nextScoped, isolationKey);
+          const hadGuide = Object.prototype.hasOwnProperty.call(nextGuides, isolationKey);
+          const hadTag = existingMeta.isolationTags.includes(isolationKey);
+          if (hadScoped) delete nextScoped[isolationKey];
+          if (hadGuide) delete nextGuides[isolationKey];
+          const nextTags = existingMeta.isolationTags.filter(tag => tag !== isolationKey);
+
+          if (hadScoped || hadGuide || hadTag) {
+            clearedMeta = true;
+            if (
+              Object.keys(nextScoped).length === 0
+              && Object.keys(nextGuides).length === 0
+              && nextTags.length === 0
+              && chat[0]
+            ) {
+              delete chat[0][UDB_V3_CHAT_META_FIELD];
+              this.chatMeta = null;
+            } else {
+              const updatedMeta: UdbV3ChatMeta = {
+                ...existingMeta,
+                updatedAt: this.clock.now(),
+                isolationTags: nextTags,
+                scopedConfigs: nextScoped,
+                sheetGuides: nextGuides,
+              };
+              this.metaStore.writeChatMeta(chat, updatedMeta);
+              this.chatMeta = deepCloneValue(updatedMeta);
+            }
+          }
+        }
+
+        this.sqliteEngine.close();
+        await this.sqliteEngine.open();
+        this.physicalTableNames = new Map();
+
+        const changedSheetKeys = previousCatalog
+          ? getSortedSheets(previousCatalog).map(s => s.sheetKey)
+          : [];
+        const persisted = await this.host.saveChat();
+
+        if (this.epochGuard.isCurrent(capturedEpoch) && !this.disposed) {
+          this.state = {
+            ...this.state,
+            origin: 'empty',
+            catalog: null,
+            lastFrameMessageIndex: null,
+            warnings: [],
+          };
+          this.emitTableUpdated({
+            chatId,
+            isolationKey,
+            epoch: capturedEpoch,
+            persisted,
+            source: 'system',
+            changedSheetKeys,
+            catalog: createDefaultEmptyCatalog(),
+          });
+        }
+
+        return {
+          ok: true,
+          clearedFrames,
+          clearedMeta,
+          persisted,
+        };
+      },
+    );
+  }
+
+  async applyTemplateCatalog(
+    templateCatalog: TableCatalog,
+    options: ApplyTemplateCatalogOptions = {},
+  ): Promise<ApplyTemplateCatalogResult> {
+    this.assertReady();
+    const capturedEpoch = this.epochGuard.current();
+
+    return this.enqueueSessionMutation<ApplyTemplateCatalogResult>(
+      capturedEpoch,
+      async (): Promise<ApplyTemplateCatalogResult> => {
+        const preserveExistingRows = options.preserveExistingRows !== false;
+        const previousCatalog = this.state.catalog
+          ? deepCloneTableCatalog(this.state.catalog)
+          : null;
+
+        const nextCatalog: TableCatalog = {
+          mate: deepCloneValue(
+            templateCatalog.mate ?? previousCatalog?.mate ?? createDefaultEmptyCatalog().mate,
+          ),
+        };
+
+        const claimedExistingKeys = new Set<string>();
+        const existingSheets = previousCatalog ? getSortedSheets(previousCatalog) : [];
+        const addedSheets: string[] = [];
+        const updatedSheets: string[] = [];
+        let preservedRowCount = 0;
+
+        for (const { sheetKey, sheet: tplSheet } of getSortedSheets(templateCatalog)) {
+          const clonedSheet = deepCloneSheet(tplSheet);
+          if (!Array.isArray(clonedSheet.content) || clonedSheet.content.length === 0) {
+            clonedSheet.content = [['row_id']];
+          }
+          const targetHeaders = clonedSheet.content[0] ?? ['row_id'];
+          const templateSeedRows = clonedSheet.content.slice(1);
+
+          let matchedExisting: { sheetKey: string; sheet: TableSheet } | null = null;
+          if (previousCatalog) {
+            const direct = getSheetFromCatalog(previousCatalog, sheetKey);
+            if (direct && !claimedExistingKeys.has(sheetKey)) {
+              matchedExisting = { sheetKey, sheet: direct };
+            } else {
+              const targetCanonName = canonicalizeDisplayName(tplSheet.name);
+              if (targetCanonName) {
+                const byName = existingSheets.find(
+                  item =>
+                    !claimedExistingKeys.has(item.sheetKey)
+                    && canonicalizeDisplayName(item.sheet.name) === targetCanonName,
+                );
+                if (byName) {
+                  matchedExisting = byName;
+                }
+              }
+            }
+          }
+
+          if (matchedExisting) {
+            claimedExistingKeys.add(matchedExisting.sheetKey);
+            updatedSheets.push(sheetKey);
+            if (preserveExistingRows) {
+              const existingHeaders = matchedExisting.sheet.content[0] ?? ['row_id'];
+              const existingRows = matchedExisting.sheet.content.slice(1);
+              if (existingRows.length > 0) {
+                const alignedRows = alignRowsToTargetHeaders(
+                  existingHeaders,
+                  existingRows,
+                  targetHeaders,
+                );
+                clonedSheet.content = [targetHeaders.slice(), ...alignedRows];
+                preservedRowCount += alignedRows.length;
+              } else {
+                clonedSheet.content = [targetHeaders.slice(), ...templateSeedRows];
+              }
+            }
+          } else {
+            addedSheets.push(sheetKey);
+          }
+
+          nextCatalog[sheetKey] = clonedSheet;
+        }
+
+        this.sqliteEngine.transaction(() => {
+          hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+        });
+
+        const chat = this.host.getChat();
+        const targetIndex = this.resolveTargetMessageIndex(options.messageIndex);
+        const isolationKey = this.state.isolationKey;
+        const chatId = this.state.chatId;
+        const changedSheetKeys = computeChangedSheetKeys(previousCatalog, nextCatalog);
+
+        const commitResult = this.persistence.commitSlot(
+          chat,
+          targetIndex,
+          isolationKey,
+          nextCatalog,
+          {
+            source: 'template_assistant',
+            previousCatalog,
+            forceSnapshot: true,
+            skipIfUnchanged: false,
+          },
+        );
+
+        const guide = buildSheetGuideFromCatalog(nextCatalog, this.clock.now());
+        this.metaStore.setSheetGuide(chat, isolationKey, guide);
+        this.chatMeta = this.metaStore.readChatMeta(chat);
+
+        this.epochGuard.assertCurrent(
+          capturedEpoch,
+          `applyTemplateCatalog aborted before save (epoch ${capturedEpoch}).`,
+        );
+        const persisted = await this.host.saveChat();
+        const nextPhysicalMap = resolvePhysicalTableNames(nextCatalog);
+
+        if (this.epochGuard.isCurrent(capturedEpoch) && !this.disposed) {
+          this.physicalTableNames = nextPhysicalMap;
+          this.state = {
+            ...this.state,
+            catalog: deepCloneTableCatalog(nextCatalog),
+            origin: 'udb_v3',
+            lastFrameMessageIndex: commitResult.written
+              ? commitResult.messageIndex
+              : this.state.lastFrameMessageIndex,
+          };
+          this.emitTableUpdated({
+            chatId,
+            isolationKey,
+            epoch: capturedEpoch,
+            persisted,
+            source: 'template_assistant',
+            changedSheetKeys,
+            catalog: deepCloneTableCatalog(nextCatalog),
+          });
+        }
+
+        return {
+          ok: true,
+          addedSheets,
+          updatedSheets,
+          preservedRowCount,
+          commitResult,
+        };
+      },
+    );
+  }
+
   async runFillBatch(request: RunFillBatchRequest = {}): Promise<RunFillBatchResult> {
     this.assertReady();
     if (!this.aiGateway) {
@@ -1184,13 +1933,14 @@ export class TableDomainService implements ITableDomain {
           : initialCatalog;
         const messages = request.buildMessages
           ? request.buildMessages(group, activeCatalog)
-          : buildDefaultFillMessages(group, activeCatalog);
+          : this.buildConfiguredFillMessages(group, activeCatalog);
+        const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, activeCatalog);
 
         const completion = await this.aiGateway.complete({
           messages,
           namespace: 'table-fill',
           role: 'table',
-          presetId: request.presetId,
+          presetId: effectivePresetId,
           temperature: request.temperature,
           maxTokens: request.maxTokens,
           signal: request.signal,
@@ -1229,6 +1979,7 @@ export class TableDomainService implements ITableDomain {
           `[TableDomainService] Failed to flush coalesced save window: ${toErrorMessage(err)}`,
         );
       });
+      this.emitFillRunEnded();
     }
   }
 
@@ -1246,12 +1997,21 @@ export class TableDomainService implements ITableDomain {
     };
   }
 
+  onFillRunEnded(listener: () => void): () => void {
+    this.fillRunEndedListeners.add(listener);
+    return () => {
+      this.fillRunEndedListeners.delete(listener);
+    };
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.epochGuard.advance();
     this.tableUpdateListeners.clear();
     this.fillStartListeners.clear();
+    this.fillRunEndedListeners.clear();
+    this.chatMeta = null;
     this.state = {
       ...this.state,
       ready: false,

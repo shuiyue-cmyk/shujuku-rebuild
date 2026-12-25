@@ -14,6 +14,7 @@ import {
   getUiBridge,
 } from '../../ui-bridge/runtime-context';
 import { useToastStore } from '../stores/toast-store';
+import { readPendingVectorConfigOverlay } from './useVectorApiConfig';
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
 type BadgeVariant = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
@@ -224,8 +225,25 @@ function isScopeCurrent(scope?: VectorChatActionScope | null): boolean {
 function readRawGlobalVectorConfig(): Record<string, unknown> {
   const bridge = getUiBridge();
   if (!bridge) return {};
+  const pending = readPendingVectorConfigOverlay(bridge.runtime);
+  if (pending) return pending;
   const raw = bridge.runtime.services.settings.getSnapshot().globalMeta.vectorMemoryConfigGlobal;
   return isPlainRecord(raw) ? { ...raw } : {};
+}
+
+type VectorServiceWithScopeChunks = {
+  getScopeChunks?: (chatId: string, isolationKey: string) => readonly unknown[];
+};
+
+function readLiveRowCount(chatId: string, isolationKey: string): number {
+  const bridge = getUiBridge();
+  if (!bridge || !chatId) return 0;
+  const vectorService = bridge.runtime.services.vector as unknown as VectorServiceWithScopeChunks;
+  if (typeof vectorService.getScopeChunks === 'function') {
+    return vectorService.getScopeChunks(chatId, isolationKey).length;
+  }
+  const packRefs = bridge.runtime.services.vector.getPackRefs(chatId, isolationKey);
+  return packRefs.reduce((sum, refItem) => sum + (refItem.chunkCount || 0), 0);
 }
 
 async function patchGlobalVectorConfig(
@@ -297,8 +315,9 @@ export function useVectorIndexConfig() {
 
   function readFromConfig(): void {
     const bridge = getUiBridge();
-    const raw = readRawGlobalVectorConfig();
-    const normalized = bridge
+    const pending = bridge ? readPendingVectorConfigOverlay(bridge.runtime) : null;
+    const raw = pending ?? readRawGlobalVectorConfig();
+    const normalized = bridge && !pending
       ? bridge.runtime.services.vector.getConfig()
       : normalizeVectorMemoryConfig(raw);
 
@@ -352,6 +371,13 @@ export function useVectorIndexConfig() {
 
   function refresh(): void {
     readFromConfig();
+    const bridge = getUiBridge();
+    const chatId = getCurrentChatId();
+    const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
+    if (bridge && chatId) {
+      displayRowCount.value = readLiveRowCount(chatId, isolationKey);
+      displayChunkCount.value = bridge.runtime.services.vector.getPackRefs(chatId, isolationKey).length;
+    }
     runValidation();
   }
 
@@ -522,6 +548,8 @@ export function useVectorIndexConfig() {
         ? bridge.runtime.services.vector.getPackRefs(chatId, isolationKey)
         : [];
       const totalBytes = packRefs.reduce((sum, refItem) => sum + (refItem.byteLength || 0), 0);
+      const liveRowCount = chatId ? readLiveRowCount(chatId, isolationKey) : 0;
+      displayRowCount.value = liveRowCount;
 
       const status = pausedByRecall
         ? 'paused_by_recall'
@@ -531,7 +559,7 @@ export function useVectorIndexConfig() {
         indexId: chatId ? `${chatId}:${isolationKey || 'default'}` : '—',
         backend: packRefs.length > 0 ? 'vnext' : 'none',
         status,
-        rowCount: displayRowCount.value,
+        rowCount: liveRowCount,
         chunkCount: packRefs.length,
         baseShardCount: packRefs.length,
         deltaShardCount: 0,

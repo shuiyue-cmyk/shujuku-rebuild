@@ -17,6 +17,7 @@ import type { UdbV3VectorPackRef } from '../../infra/persistence/types';
 import type { ISettingsDomain } from '../contracts';
 import type { IRecallDomain } from '../m4-contracts';
 import type {
+  IExternalVectorFileStore,
   IVectorDomain,
   VectorChunkRecord,
   VectorEmbeddingIdentity,
@@ -37,7 +38,11 @@ import {
   normalizeVectorMemoryConfig,
   normalizeVectorScope,
 } from './vector-config';
-import { VectorIndexStore, type ChronicleRowInput } from './vector-index-store';
+import {
+  createBrowserVectorFileStore,
+  VectorIndexStore,
+  type ChronicleRowInput,
+} from './vector-index-store';
 
 // ─── Chronicle Row Extraction ───────────────────────────────────────────────
 
@@ -176,6 +181,7 @@ export interface VectorDomainDeps {
   readonly recallDomain?: IRecallDomain;
   readonly httpClient?: VectorHttpClient;
   readonly indexStore?: VectorIndexStore;
+  readonly externalStore?: IExternalVectorFileStore;
   readonly clock?: Clock;
   readonly logger?: Logger;
 }
@@ -199,7 +205,16 @@ export class VectorDomainService implements IVectorDomain {
     this.clock = deps.clock ?? SYSTEM_CLOCK;
     this.logger = deps.logger ?? NOOP_LOGGER;
     this.httpClient = deps.httpClient ?? new VectorHttpClient({ logger: this.logger });
-    this.indexStore = deps.indexStore ?? new VectorIndexStore({ clock: this.clock, logger: this.logger });
+    if (deps.indexStore) {
+      this.indexStore = deps.indexStore;
+    } else {
+      const externalStore = deps.externalStore ?? createBrowserVectorFileStore();
+      this.indexStore = new VectorIndexStore({
+        ...(externalStore !== undefined ? { externalStore } : {}),
+        clock: this.clock,
+        logger: this.logger,
+      });
+    }
   }
 
   /**
@@ -274,6 +289,9 @@ export class VectorDomainService implements IVectorDomain {
 
     try {
       const { sourceTableKey, rows } = extractChronicleRows(options.catalog);
+      if (this.indexStore.getScopeChunks(scopeKey).length === 0) {
+        await this.indexStore.loadScopeFromExternalStore(scopeKey);
+      }
       const cachedIdentity = this.indexStore.getScopeIdentity(scopeKey);
       const identityCompatible = isEmbeddingIdentityCompatible(cachedIdentity, config);
 
@@ -418,7 +436,10 @@ export class VectorDomainService implements IVectorDomain {
     }
 
     const scopeKey = normalizeVectorScope(options.chatId, options.isolationKey);
-    const chunks = this.indexStore.getScopeChunks(scopeKey);
+    let chunks = this.indexStore.getScopeChunks(scopeKey);
+    if (chunks.length === 0) {
+      chunks = await this.indexStore.loadScopeFromExternalStore(scopeKey);
+    }
     if (chunks.length === 0) {
       return {
         ok: true,
@@ -534,6 +555,14 @@ export class VectorDomainService implements IVectorDomain {
         error: message,
       };
     }
+  }
+
+  getScopeChunks(chatId: string, isolationKey: string): readonly VectorChunkRecord[] {
+    return this.indexStore.getScopeChunks(normalizeVectorScope(chatId, isolationKey));
+  }
+
+  async hydrateScope(chatId: string, isolationKey: string): Promise<readonly VectorChunkRecord[]> {
+    return this.indexStore.loadScopeFromExternalStore(normalizeVectorScope(chatId, isolationKey));
   }
 
   getPackRefs(chatId: string, isolationKey: string): readonly UdbV3VectorPackRef[] {

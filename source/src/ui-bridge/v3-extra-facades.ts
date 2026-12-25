@@ -69,13 +69,20 @@ export interface FeatureGateSettingsSnapshot {
  */
 export function readFeatureGateSettings(): FeatureGateSettingsSnapshot {
   const bridge = getUiBridge();
-  const continuationPageEnabled = readSectionFromSettings<unknown>('continuationPageEnabled', true) !== false;
-  const globalVectorDefault = bridge
-    ? bridge.runtime.services.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal
-    : false;
-  const sectionVectorDefault = readSectionFromSettings<unknown>('summaryVectorIndexModeDefault', undefined);
+  const continuationRaw = readSectionFromSettings<unknown>('continuationSettings', undefined);
+  const continuationObj =
+    continuationRaw && typeof continuationRaw === 'object' && !Array.isArray(continuationRaw)
+      ? (continuationRaw as Record<string, unknown>)
+      : undefined;
+  const continuationPageEnabled =
+    typeof continuationObj?.['enabled'] === 'boolean'
+      ? continuationObj['enabled']
+      : readSectionFromSettings<unknown>('continuationPageEnabled', true) !== false;
+  const globalVectorDefault = bridge?.runtime.services.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal;
   const summaryVectorIndexModeDefault =
-    typeof sectionVectorDefault === 'boolean' ? sectionVectorDefault : globalVectorDefault === true;
+    typeof globalVectorDefault === 'boolean'
+      ? globalVectorDefault
+      : readSectionFromSettings<unknown>('summaryVectorIndexModeDefault', false) === true;
   const decisionRecallSettings = readSectionFromSettings<unknown>('decisionRecallSettings', undefined);
   return {
     continuationPageEnabled,
@@ -190,7 +197,16 @@ const VALID_RECALL_WORLDBOOK_SOURCES: ReadonlySet<string> = new Set<string>([
   'active',
 ]);
 
-const recallWorldbookConfigByRuntime = new WeakMap<object, DecisionRecallWorldbookConfig>();
+const recallWorldbookConfigByRuntime = new WeakMap<object, Map<string, DecisionRecallWorldbookConfig>>();
+
+function getRecallWorldbookConfigMap(runtime: object): Map<string, DecisionRecallWorldbookConfig> {
+  let map = recallWorldbookConfigByRuntime.get(runtime);
+  if (!map) {
+    map = new Map<string, DecisionRecallWorldbookConfig>();
+    recallWorldbookConfigByRuntime.set(runtime, map);
+  }
+  return map;
+}
 
 function normalizeRecallWorldbookConfig(raw: unknown): DecisionRecallWorldbookConfig {
   const sourceRecord = raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -227,8 +243,9 @@ export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbo
     const saved = readSectionFromSettings<unknown>('decisionRecallWorldbookConfig', undefined);
     return normalizeRecallWorldbookConfig(saved);
   }
-  const existing = recallWorldbookConfigByRuntime.get(bridge.runtime);
+  const runtimeMap = getRecallWorldbookConfigMap(bridge.runtime);
   const charKey = String(bridge.runtime.services.host.getChatId() ?? '').trim() || '__default__';
+  const existing = runtimeMap.get(charKey);
   const rawCharSettings = readSectionFromSettings<unknown>('characterSettings', undefined);
   const charSettings = rawCharSettings && typeof rawCharSettings === 'object' && !Array.isArray(rawCharSettings)
     ? (rawCharSettings as Record<string, unknown>)
@@ -244,26 +261,7 @@ export function getCurrentDecisionRecallWorldbookConfig(): DecisionRecallWorldbo
   const saved = existingCharEntry?.['decisionRecallWorldbookConfig']
     ?? readSectionFromSettings<unknown>('decisionRecallWorldbookConfig', undefined);
   const normalized = normalizeRecallWorldbookConfig(saved);
-  recallWorldbookConfigByRuntime.set(bridge.runtime, normalized);
-
-  // Ensure the object is stored under characterSettings[charKey] so callers that
-  // mutate it in place and persist `characterSettings` stay consistent.
-  void writeSectionToSettings<Record<string, unknown>>(
-    'characterSettings',
-    current => {
-      const base = current && typeof current === 'object' && !Array.isArray(current)
-        ? { ...current }
-        : {};
-      const entry = base[charKey] && typeof base[charKey] === 'object' && !Array.isArray(base[charKey])
-        ? { ...(base[charKey] as Record<string, unknown>) }
-        : {};
-      entry['decisionRecallWorldbookConfig'] = normalized;
-      base[charKey] = entry;
-      return base;
-    },
-    {},
-  );
-
+  runtimeMap.set(charKey, normalized);
   return normalized;
 }
 
@@ -278,7 +276,7 @@ export async function saveDecisionRecallWorldbookConfig(
   if (!bridge) return false;
   const charKey = String(bridge.runtime.services.host.getChatId() ?? '').trim() || '__default__';
   const normalized = normalizeRecallWorldbookConfig(cfg);
-  recallWorldbookConfigByRuntime.set(bridge.runtime, normalized);
+  getRecallWorldbookConfigMap(bridge.runtime).set(charKey, normalized);
   return writeSectionToSettings<Record<string, unknown>>(
     'characterSettings',
     current => {

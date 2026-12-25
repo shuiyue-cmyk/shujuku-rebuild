@@ -636,6 +636,58 @@ describe('TauriTavernHostGateway', () => {
       expect(await gw.setWorldbookEntries('Any', [])).toBe(false);
       expect(await gw.createWorldbookEntries('Any', [])).toBe(false);
       expect(await gw.deleteWorldbookEntries('Any', [1])).toBe(false);
+      expect(await gw.createWorldbook('NewBook')).toBe(false);
+      expect(await gw.bindWorldbookToCharacter('NewBook')).toBe(false);
+    });
+
+    it('supports setExtensionPrompt, bare-TT world_names, extra_books, createWorldbook, and bindWorldbookToCharacter', async () => {
+      const setExtensionPrompt = vi.fn();
+      const saveWorldInfo = vi.fn(async () => {});
+      const saveCharacter = vi.fn(async () => {});
+      const character: Record<string, unknown> = {
+        name: 'Alice',
+        avatar: 'alice.png',
+        data: {
+          extensions: {
+            world: 'PrimaryBook',
+            extra_books: ['ExtraOne'],
+          },
+        },
+      };
+      const { win } = createMockHost({
+        characters: [character],
+        world_names: ['PrimaryBook', 'ExtraOne', 'ExtraTwo'],
+        setExtensionPrompt,
+        saveWorldInfo,
+        saveCharacter,
+      });
+      const gw = new TauriTavernHostGateway({ getWindow: () => win });
+
+      gw.setExtensionPrompt('udb_recall', '<recall>AM0001</recall>', 1, 4);
+      expect(setExtensionPrompt).toHaveBeenCalledWith('udb_recall', '<recall>AM0001</recall>', 1, 4);
+
+      expect(await gw.listWorldbooks()).toEqual(['PrimaryBook', 'ExtraOne', 'ExtraTwo']);
+      expect(await gw.getCharacterWorldbookBinding()).toEqual({
+        primary: 'PrimaryBook',
+        additional: ['ExtraOne'],
+      });
+
+      expect(await gw.createWorldbook('CreatedBook', [{ comment: 'Seed', content: 'Body' }])).toBe(true);
+      expect(saveWorldInfo).toHaveBeenCalledWith(
+        'CreatedBook',
+        expect.objectContaining({
+          entries: expect.objectContaining({
+            '0': expect.objectContaining({ comment: 'Seed', content: 'Body', uid: 0 }),
+          }),
+        }),
+      );
+
+      expect(await gw.bindWorldbookToCharacter('CreatedBook')).toBe(true);
+      expect(saveCharacter).toHaveBeenCalledTimes(1);
+      expect(await gw.getCharacterWorldbookBinding()).toEqual({
+        primary: 'PrimaryBook',
+        additional: ['ExtraOne', 'CreatedBook'],
+      });
     });
   });
 });

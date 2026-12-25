@@ -6,6 +6,7 @@ import {
   type ComputedRef,
   type Ref,
 } from 'vue';
+import { isAiFloor } from '../../core/ai-floor';
 import { parseDDLColumnInfos } from '../../core/sql-ddl';
 import { getSortedSheets, type TableSheet } from '../../core/table-model';
 import { isLocalRecallActive, normalizeRecallSettings } from '../../domain/recall/recall-settings';
@@ -15,6 +16,7 @@ import {
   getUiLogBuffer,
   getUiLogger,
   onTableFillRunEnded,
+  readSectionFromSettings,
 } from '../../ui-bridge/runtime-context';
 import type { UiLogEntry } from '../../ui-bridge/log-buffer';
 import { dashboardCopy } from '../copy/dashboard-copy';
@@ -135,7 +137,7 @@ function countAiMessages(): number {
   try {
     return bridge.runtime.services.host
       .getChat()
-      .filter(msg => !msg.is_user && !msg.is_system && msg.role !== 'system').length;
+      .filter(msg => isAiFloor(msg) && msg.role !== 'system').length;
   } catch {
     return 0;
   }
@@ -437,6 +439,18 @@ function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthI
   });
 }
 
+function countAiFloorsUpTo(chat: readonly unknown[], maxIndex: number): number {
+  if (!Array.isArray(chat) || maxIndex < 0) return 0;
+  const end = Math.min(chat.length - 1, Math.trunc(maxIndex));
+  let count = 0;
+  for (let i = 0; i <= end; i += 1) {
+    if (isAiFloor(chat[i])) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function readSectionBool(sectionKey: string, prop: string, fallback: boolean): boolean {
   const bridge = getUiBridge();
   if (!bridge) return fallback;
@@ -486,9 +500,17 @@ export function useDashboardPage(): DashboardPageState {
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
     const globalFrequency = normalizePositiveInteger(profile.autoFill.updateFrequency, 1);
     const globalSkip = normalizeNonNegativeInteger(profile.autoFill.skipFloors, 0);
-    const lastTracked = session.lastFrameMessageIndex !== null && session.lastFrameMessageIndex >= 0
-      ? totalAi
-      : 0;
+    let lastTracked = 0;
+    if (session.lastFrameMessageIndex !== null && session.lastFrameMessageIndex >= 0) {
+      try {
+        lastTracked = countAiFloorsUpTo(
+          bridge.runtime.services.host.getChat(),
+          session.lastFrameMessageIndex,
+        );
+      } catch {
+        lastTracked = 0;
+      }
+    }
 
     return sortedSheets.value.map(({ sheetKey, sheet }) => {
       const cfg = sheet.updateConfig;
@@ -559,7 +581,13 @@ export function useDashboardPage(): DashboardPageState {
     const profile = bridge?.runtime.services.settings.getActiveProfile();
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
     const flightEnabled = readSectionBool('flightMode', 'enabled', false);
-    const toastMute = readSectionBool('uiPreferences', 'toastMuteEnabled', false);
+    const uiPrefsRaw = readSectionFromSettings<unknown>('uiPreferences', undefined);
+    const uiPrefsObj = uiPrefsRaw && typeof uiPrefsRaw === 'object' && !Array.isArray(uiPrefsRaw)
+      ? (uiPrefsRaw as Record<string, unknown>)
+      : undefined;
+    const toastMute = typeof uiPrefsObj?.['toastMuteEnabled'] === 'boolean'
+      ? uiPrefsObj['toastMuteEnabled']
+      : readSectionFromSettings<unknown>('toastMuteEnabled', false) === true;
     return [
       {
         key: 'flightMode',
@@ -589,7 +617,13 @@ export function useDashboardPage(): DashboardPageState {
     const snapshot = bridge?.runtime.services.settings.getSnapshot();
     const recallRaw = snapshot?.profile.sections.decisionRecallSettings;
     const recall = normalizeRecallSettings(recallRaw);
-    const continuationEnabled = readSectionBool('continuationSettings', 'enabled', true);
+    const continuationRaw = readSectionFromSettings<unknown>('continuationSettings', undefined);
+    const continuationObj = continuationRaw && typeof continuationRaw === 'object' && !Array.isArray(continuationRaw)
+      ? (continuationRaw as Record<string, unknown>)
+      : undefined;
+    const continuationEnabled = typeof continuationObj?.['enabled'] === 'boolean'
+      ? continuationObj['enabled']
+      : readSectionFromSettings<unknown>('continuationPageEnabled', true) !== false;
     const contentReplaceEnabled = readSectionBool('contentOptimizationSettings', 'enabled', false);
 
     return [
@@ -778,6 +812,7 @@ export function useDashboardPage(): DashboardPageState {
           : {};
         obj.enabled = next;
         profile.sections.continuationSettings = obj;
+        profile.sections.continuationPageEnabled = next;
       } else if (key === 'contentReplaceEnabled') {
         const current = profile.sections.contentOptimizationSettings;
         const obj = current && typeof current === 'object' && !Array.isArray(current)
@@ -792,6 +827,7 @@ export function useDashboardPage(): DashboardPageState {
           : {};
         obj.toastMuteEnabled = next;
         profile.sections.uiPreferences = obj;
+        profile.sections.toastMuteEnabled = next;
       }
     }).catch(error => {
       logger.warn('[UDB-V3] dashboard toggle persist failed', error);

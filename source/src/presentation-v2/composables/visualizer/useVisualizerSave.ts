@@ -1,6 +1,7 @@
 import { resolvePhysicalTableName } from '../../../core/sheet-identity';
 import { generateFallbackDDL } from '../../../core/sql-ddl';
 import type { TableSheet } from '../../../core/table-model';
+import { getLockScopeKey, normalizeLockBucket } from '../../../domain/table/table-lock-manager';
 import { getUiBridge, getUiLogger } from '../../../ui-bridge/runtime-context';
 import { useToastStore } from '../../stores/toast-store';
 import { useVisualizerStore, type VisualizerLockDraft } from '../../stores/visualizer-store';
@@ -64,24 +65,45 @@ function buildOrderedData(
   return orderedData;
 }
 
-async function saveLockDrafts(drafts: Record<string, VisualizerLockDraft>): Promise<void> {
+async function saveLockDrafts(
+  drafts: Record<string, VisualizerLockDraft>,
+  orderedData?: Record<string, unknown>,
+): Promise<void> {
   const bridge = getUiBridge();
   if (!bridge) return;
   const settings = bridge.runtime.services.settings;
   const activeCode = settings.getActiveIsolationCode();
-  const scopeKey = `${String(bridge.runtime.services.host.getChatId() ?? 'default').trim() || 'default'}::${activeCode}`;
+  const scopeKey = getLockScopeKey(bridge.runtime.services.host.getChatId(), activeCode);
+  const catalog = bridge.runtime.services.table.getCatalog();
   await settings.withWrite(draft => {
     const profile = draft.profiles[activeCode];
     if (!profile) return;
     const specialLocks = { ...profile.specialIndexLocks };
+    const scopeLocks = { ...(profile.tableUpdateLocks[scopeKey] ?? {}) };
     for (const [sheetKey, lockDraft] of Object.entries(drafts || {})) {
       if (!sheetKey) continue;
       specialLocks[sheetKey] = lockDraft.specialIndexLocked !== false;
+      const sheetCandidate = orderedData?.[sheetKey] ?? catalog?.[sheetKey];
+      const sheet =
+        sheetCandidate &&
+        typeof sheetCandidate === 'object' &&
+        'content' in sheetCandidate &&
+        Array.isArray((sheetCandidate as TableSheet).content)
+          ? (sheetCandidate as TableSheet)
+          : undefined;
+      if (sheet) {
+        scopeLocks[sheetKey] = normalizeLockBucket(
+          {
+            rows: lockDraft.rows,
+            cols: lockDraft.cols,
+            cells: lockDraft.cells,
+          },
+          sheet,
+        );
+      }
     }
     profile.specialIndexLocks = specialLocks;
-    if (!profile.tableUpdateLocks[scopeKey]) {
-      profile.tableUpdateLocks[scopeKey] = {};
-    }
+    profile.tableUpdateLocks[scopeKey] = scopeLocks;
   });
 }
 
@@ -156,7 +178,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       const ok = await persistAllSheets(orderedData, []);
       if (!ok) return false;
       if (visualizer.lockDirty) {
-        await saveLockDrafts(visualizer.tableLockDrafts);
+        await saveLockDrafts(visualizer.tableLockDrafts, orderedData);
       }
       visualizer.markSaved('data');
       toastStore.success('数据增量已保存到当前消息。', { muteable: false });
@@ -177,7 +199,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       const ok = await persistAllSheets(orderedData, deletedSheetKeys);
       if (!ok) return false;
       if (visualizer.lockDirty || visualizer.pendingLockChanges.length > 0) {
-        await saveLockDrafts(visualizer.tableLockDrafts);
+        await saveLockDrafts(visualizer.tableLockDrafts, orderedData);
       }
       migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
       visualizer.markSaved('template-chat');
@@ -247,7 +269,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         const profile = draft.profiles[activeCode];
         if (profile) profile.activeTemplatePresetName = targetName;
       });
-      await saveLockDrafts(visualizer.tableLockDrafts);
+      await saveLockDrafts(visualizer.tableLockDrafts, orderedData);
       visualizer.recordGlobalTemplateSaved();
       toastStore.success(`模板/结构已保存到全局预设：${targetName}。`, { muteable: false });
       return true;

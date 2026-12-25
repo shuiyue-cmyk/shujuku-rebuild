@@ -3,6 +3,8 @@
  * backed strictly by vnext `ISettingsDomain` and `ITableDomain`.
  */
 import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
+import type { TableCatalog } from '../../core/table-model';
+import type { ApplyTemplateCatalogOptions, ApplyTemplateCatalogResult } from '../../domain/table/table-domain';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
@@ -12,6 +14,49 @@ import { ensureTemplateRecoveryReady_ACU } from './useTemplateRecoveryGuard';
 import { promptFollowGlobalAfterSetDefault_ACU } from './templateFollowGlobalFlow';
 import { applyTemplateWithDestructiveConfirm_ACU } from './template-destructive-confirm';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
+
+interface TemplateApplicableTableDomain {
+  applyTemplateCatalog(
+    templateCatalog: TableCatalog,
+    options?: ApplyTemplateCatalogOptions,
+  ): Promise<ApplyTemplateCatalogResult>;
+}
+
+function hasApplyTemplateCatalog(table: unknown): table is TemplateApplicableTableDomain {
+  return (
+    table !== null
+    && typeof table === 'object'
+    && 'applyTemplateCatalog' in table
+    && typeof (table as Record<string, unknown>)['applyTemplateCatalog'] === 'function'
+  );
+}
+
+function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
+  if (!rawJson || !rawJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (!Object.keys(record).some(key => key.startsWith('sheet_'))) return null;
+    if (!record['mate'] || typeof record['mate'] !== 'object') {
+      return {
+        mate: {
+          type: 'chatSheets',
+          version: 1,
+          updateConfigUiSentinel: -1,
+          globalInjectionConfig: {
+            readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+            wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          },
+        },
+        ...record,
+      } as TableCatalog;
+    }
+    return record as TableCatalog;
+  } catch {
+    return null;
+  }
+}
 
 export type TablePresetDrawerView = 'closed' | 'manage';
 
@@ -159,6 +204,23 @@ export function useTablePresetManagement() {
     if (!writeResult.ok) {
       return { saved: false, error: writeResult.error || '切换模板预设失败。' };
     }
+
+    const tableDomain = bridge.runtime.services.table;
+    if (
+      tableDomain.isSqlReadReady()
+      && bridge.runtime.services.host.getChatLength() > 0
+      && hasApplyTemplateCatalog(tableDomain)
+    ) {
+      const snapshot = settings.getSnapshot();
+      const rawJson = presetName
+        ? snapshot.templatePresets[presetName]?.templateJson ?? ''
+        : settings.getActiveTemplateJson();
+      const parsedCatalog = parseTemplateCatalogJson(rawJson);
+      if (parsedCatalog) {
+        await tableDomain.applyTemplateCatalog(parsedCatalog, { preserveExistingRows: true });
+      }
+    }
+
     return { saved: true };
   }
 
@@ -384,8 +446,24 @@ export function useTablePresetManagement() {
         delete draft.templatePresets[name];
         draft.templatePresets[newName] = { ...record, name: newName, updatedAt: Date.now() };
         const profile = draft.profiles[activeCode];
-        if (profile && profile.activeTemplatePresetName === name) {
-          profile.activeTemplatePresetName = newName;
+        if (profile) {
+          if (profile.activeTemplatePresetName === name) {
+            profile.activeTemplatePresetName = newName;
+          }
+          const rawOverrides = profile.sections.chatTemplateOverrides;
+          if (rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)) {
+            const nextOverrides: Record<string, unknown> = { ...(rawOverrides as Record<string, unknown>) };
+            let changed = false;
+            for (const [chatKey, value] of Object.entries(nextOverrides)) {
+              if (value === name) {
+                nextOverrides[chatKey] = newName;
+                changed = true;
+              }
+            }
+            if (changed) {
+              profile.sections.chatTemplateOverrides = nextOverrides;
+            }
+          }
         }
       });
       if (!result.ok) throw new Error(result.error || '重命名失败。');

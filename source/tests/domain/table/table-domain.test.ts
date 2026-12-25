@@ -21,6 +21,7 @@ import {
 import {
   ReadOnlySqlError,
   SqliteEngine,
+  UDB_V3_CHAT_META_FIELD,
   UDB_V3_MESSAGE_FIELD,
   UnifiedChatPersistence,
 } from '@infra';
@@ -565,5 +566,310 @@ deleteRow(0, 1)
 
     await service.dropSheet('sheet_chars');
     expect(service.getCatalog()!.sheet_chars).toBeUndefined();
+  });
+
+  it('treats undefined specialIndexLocks as locked and false as unlocked', async () => {
+    const chat = makeFreshV3Chat();
+    const mockHost = createMockHost('special_lock_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({
+        host: mockHost.host,
+        persistence,
+        sqliteEngine: engine,
+        settings: createMockSettings({ specialIndexLocks: {} }),
+      }),
+    );
+
+    await service.loadChatSession('');
+    await service.upsertSheet(
+      'sheet_summary',
+      makeSheet('sheet_summary', '纪要表', ['row_id', '编码索引', '事件'], [
+        [1, 'AM0005', '开局'],
+      ]),
+    );
+
+    await service.insertRow('sheet_summary', [2, 'BAD_CODE', '第二事件']);
+    const afterDefaultLock = service.getCatalog()!.sheet_summary as TableSheet;
+    // Locked by default (undefined !== false): existing non-empty code preserved verbatim
+    expect(afterDefaultLock.content.find(r => r[0] === 1)?.[1]).toBe('AM0005');
+    expect(afterDefaultLock.content.find(r => r[0] === 2)?.[1]).toBe('BAD_CODE');
+
+    // Explicit false unlocks special index sequencing -> invalid code reassigned sequentially
+    const unlockedEngine = track(new SqliteEngine());
+    const unlockedService = track(
+      new TableDomainService({
+        host: mockHost.host,
+        persistence,
+        sqliteEngine: unlockedEngine,
+        settings: createMockSettings({ specialIndexLocks: { sheet_summary: false } }),
+      }),
+    );
+    await unlockedService.loadChatSession('');
+    await unlockedService.insertRow('sheet_summary', [3, null, '第三事件']);
+    const afterUnlock = unlockedService.getCatalog()!.sheet_summary as TableSheet;
+    expect(afterUnlock.content.find(r => r[0] === 2)?.[1]).toBe('AM0006');
+    expect(afterUnlock.content.find(r => r[0] === 3)?.[1]).toBe('AM0007');
+  });
+
+  it('loads migrated chat meta via loadChatSession() and exposes it via getChatMeta()', async () => {
+    const era2Chat = cloneMutableChat(GOLDEN_ERA2_CHAT);
+    const mockHost = createMockHost('meta_chat', era2Chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+
+    expect(service.getChatMeta()).toBeNull();
+    await service.loadChatSession('');
+    const meta = service.getChatMeta();
+    expect(meta).not.toBeNull();
+    expect(meta?.v).toBe(3);
+  });
+
+  it('uses real buildTableFillMessages, resolves tableApiPresetOverridesByName, and fires onFillRunEnded in finally', async () => {
+    const chat: ChatMessageRecord[] = [
+      { name: 'User', is_user: true, mes: 'Enter the valley' },
+      { name: 'AI', is_user: false, mes: '<think>secret</think>Found a spirit sword.' },
+    ];
+    const mockHost = createMockHost('real_fill_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const capturedRequests: AiCompletionRequest[] = [];
+    let failAi = false;
+
+    const mockAi: IAiGateway = {
+      complete: async (req: AiCompletionRequest): Promise<AiCompletionResult> => {
+        capturedRequests.push(req);
+        if (failAi) {
+          throw new Error('AI boom');
+        }
+        return {
+          content: '<tableEdit></tableEdit>',
+          model: 'mock',
+          protocol: 'openai',
+          durationMs: 5,
+          logId: 'log_fill',
+        };
+      },
+      testConnection: async () => ({ ok: true, latencyMs: 1, model: 'mock' }),
+      fetchOpencodeGoUsage: async () => null,
+      getCallLogs: () => [],
+      clearCallLogs: () => {},
+      dispose: () => {},
+    };
+
+    const baseSettings = createMockSettings({
+      apiPresets: [
+        {
+          id: 'preset_custom_1',
+          name: 'CustomFill',
+          protocol: 'openai',
+          endpoint: 'https://example.test',
+          apiKey: 'k',
+          model: 'm',
+          stream: false,
+          reasoningEffort: 'auto',
+          temperature: 0.7,
+          maxTokens: 1000,
+          contextLimitTokens: 8000,
+          maxConcurrency: 1,
+          rateLimitRpm: 60,
+          customHeaders: {},
+          extraPrompts: { scopeGuardTargets: [], safetyReviewTargets: [] },
+        },
+      ],
+      sections: {
+        charCardPrompt: [{ role: 'SYSTEM', content: 'Custom fill system!' }],
+        tableContextExcludeRules: [{ start: '<think>', end: '</think>' }],
+        tableApiPresetOverridesByName: { 角色表: 'CustomFill' },
+      },
+    });
+    const mockSettings: ISettingsDomain = {
+      ...baseSettings,
+      listApiPresets: () => baseSettings.getActiveProfile().apiPresets,
+    };
+
+    const service = track(
+      new TableDomainService({
+        host: mockHost.host,
+        persistence,
+        sqliteEngine: engine,
+        settings: mockSettings,
+        aiGateway: mockAi,
+      }),
+    );
+
+    let fillEndedCount = 0;
+    service.onFillRunEnded(() => {
+      fillEndedCount += 1;
+    });
+
+    await service.loadChatSession('');
+    await service.upsertSheet(
+      'sheet_chars',
+      makeSheet('sheet_chars', '角色表', ['row_id', '姓名'], [[1, '林风']]),
+    );
+
+    await service.runFillBatch({ mode: 'manual' });
+    expect(fillEndedCount).toBe(1);
+    expect(capturedRequests).toHaveLength(1);
+    expect(capturedRequests[0]?.presetId).toBe('preset_custom_1');
+    expect(capturedRequests[0]?.messages[0]?.content).toBe('Custom fill system!');
+    const fullPrompt = capturedRequests[0]?.messages.map(m => m.content).join('\n') ?? '';
+    expect(fullPrompt).toContain('Found a spirit sword.');
+    expect(fullPrompt).not.toContain('<think>secret</think>');
+    expect(fullPrompt).toContain('[1,"林风"]');
+
+    // onFillRunEnded must still fire in finally when AI throws
+    failAi = true;
+    await expect(service.runFillBatch({ mode: 'manual' })).rejects.toThrow('AI boom');
+    expect(fillEndedCount).toBe(2);
+  });
+
+  it('deleteDataInFloorRange removes only requested floors and preserves outside floors without wiping other rows', async () => {
+    const chat: ChatMessageRecord[] = [
+      { name: 'AI', is_user: false, mes: 'Floor 1' }, // AI floor 1 (idx 0)
+      { name: 'AI', is_user: false, mes: 'Floor 2' }, // AI floor 2 (idx 1)
+      { name: 'AI', is_user: false, mes: 'Floor 3' }, // AI floor 3 (idx 2)
+    ];
+    const mockHost = createMockHost('range_del_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+
+    await service.loadChatSession('');
+    await service.upsertSheet(
+      'sheet_chars',
+      makeSheet('sheet_chars', '角色表', ['row_id', '姓名'], [[1, 'Floor1Char']]),
+      0,
+    );
+    await service.insertRow('sheet_chars', [2, 'Floor2Char'], 1);
+    await service.insertRow('sheet_chars', [3, 'Floor3Char'], 2);
+
+    // Delete ONLY AI floor 2
+    const rangeRes = await service.deleteDataInFloorRange(2, 2);
+    expect(rangeRes.ok).toBe(true);
+    expect(rangeRes.removedFrames).toBe(1);
+
+    const remaining = service.getCatalog()!.sheet_chars as TableSheet;
+    expect(remaining.content.slice(1)).toEqual([
+      [1, 'Floor1Char'],
+      [3, 'Floor3Char'],
+    ]);
+
+    // Deleting floor 1 (a snapshot) promotes floor 3 delta to snapshot and preserves Floor3Char!
+    const snapDelRes = await service.deleteDataInFloorRange(1, 1);
+    expect(snapDelRes.ok).toBe(true);
+    expect(snapDelRes.removedFrames).toBe(1);
+    expect(snapDelRes.modifiedFrames).toBe(1);
+    const afterSnapDel = service.getCatalog()!.sheet_chars as TableSheet;
+    expect(afterSnapDel.content.slice(1)).toEqual([[3, 'Floor3Char']]);
+
+    // Sheet-scoped range delete reverts only target sheet while leaving other sheet untouched
+    await service.upsertSheet(
+      'sheet_items',
+      makeSheet('sheet_items', '道具表', ['row_id', '物品'], [[1, '剑']]),
+      2,
+    );
+    const scopedRes = await service.deleteDataInFloorRange(3, 3, ['sheet_items']);
+    expect(scopedRes.ok).toBe(true);
+    expect(service.getCatalog()!.sheet_items).toBeUndefined();
+    expect((service.getCatalog()!.sheet_chars as TableSheet).content.slice(1)).toEqual([[3, 'Floor3Char']]);
+  });
+
+  it('purgeChatData clears frames and chat meta for current isolation key and resets SQLite', async () => {
+    const chat = makeFreshV3Chat();
+    const mockHost = createMockHost('purge_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+
+    const updates: TableUpdateEvent[] = [];
+    service.onTableUpdated(ev => updates.push(ev));
+
+    await service.loadChatSession('iso_a');
+    await service.upsertSheet(
+      'sheet_chars',
+      makeSheet('sheet_chars', '角色表', ['row_id', '姓名'], [[1, '林风']]),
+    );
+    // Also place a frame in another isolation key to ensure isolation safety
+    persistence.commitSlot(
+      chat,
+      0,
+      'iso_b',
+      service.getCatalog()!,
+      { source: 'system', forceSnapshot: true },
+    );
+
+    const purgeRes = await service.purgeChatData();
+    expect(purgeRes.ok).toBe(true);
+    expect(purgeRes.clearedFrames).toBe(1);
+    expect(service.getCatalog()).toBeNull();
+    expect(service.getSessionState().origin).toBe('empty');
+    expect(chat[chat.length - 1]?.[UDB_V3_MESSAGE_FIELD]).toBeUndefined();
+    // iso_b frame must stay untouched
+    const isoBEnvelope = chat[0]?.[UDB_V3_MESSAGE_FIELD] as Record<string, unknown> | undefined;
+    expect(isoBEnvelope?.iso_b).toBeDefined();
+    expect(updates.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('applyTemplateCatalog preserves matching existing rows by sheetKey/name/column and writes snap + sheet guide', async () => {
+    const chat = makeFreshV3Chat();
+    const mockHost = createMockHost('tpl_apply_chat', chat);
+    const persistence = new UnifiedChatPersistence();
+    const engine = track(new SqliteEngine());
+    const service = track(
+      new TableDomainService({ host: mockHost.host, persistence, sqliteEngine: engine }),
+    );
+
+    await service.loadChatSession('tpl_iso');
+    await service.upsertSheet(
+      'sheet_chars_old',
+      makeSheet('sheet_chars_old', '角色表', ['row_id', '姓名', '境界'], [
+        [1, '林风', '筑基'],
+        [2, '苏璃', '金丹'],
+      ]),
+    );
+
+    const templateCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        },
+      },
+      sheet_chars_new: makeSheet('sheet_chars_new', '角色表', ['row_id', '姓名', '新字段', '境界'], []),
+      sheet_quests: makeSheet('sheet_quests', '任务表', ['row_id', '标题'], [[1, '入门试炼']]),
+    };
+
+    const res = await service.applyTemplateCatalog(templateCatalog, { preserveExistingRows: true });
+    expect(res.ok).toBe(true);
+    expect(res.preservedRowCount).toBe(2);
+    expect(res.updatedSheets).toEqual(['sheet_chars_new']);
+    expect(res.addedSheets).toEqual(['sheet_quests']);
+
+    const live = service.getCatalog()!;
+    expect(live.sheet_chars_old).toBeUndefined();
+    const chars = live.sheet_chars_new as TableSheet;
+    expect(chars.content.slice(1)).toEqual([
+      [1, '林风', null, '筑基'],
+      [2, '苏璃', null, '金丹'],
+    ]);
+    expect((live.sheet_quests as TableSheet).content.slice(1)).toEqual([[1, '入门试炼']]);
+
+    // Sheet guide written to chat[0].udb_v3_meta
+    const rawMeta = chat[0]?.[UDB_V3_CHAT_META_FIELD] as { sheetGuides?: Record<string, { sheets: unknown[] }> } | undefined;
+    expect(rawMeta?.sheetGuides?.tpl_iso?.sheets).toHaveLength(2);
+    expect(service.getChatMeta()?.sheetGuides.tpl_iso?.sheets).toHaveLength(2);
   });
 });

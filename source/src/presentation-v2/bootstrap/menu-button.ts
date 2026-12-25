@@ -15,7 +15,7 @@
  * 5) 主容器长期缺失时走备用入口：挂 wandButton 同宿主 #leftSendForm 旁。
  * 任一路径成功即一次性注入（重复进入幂等）；双锚点缺失则放弃并记错。
  */
-import { getUiLogger, isTauriRuntime } from '../../ui-bridge';
+import { getUiLogger, isTauriRuntime, readPanelRuntimeSnapshot } from '../../ui-bridge';
 import { getAcuHostDocument, getAcuHostWindow, getAcuHostSource } from './host-document';
 import { openAcuV2App } from './mount';
 
@@ -89,20 +89,6 @@ function readHostEventContext(): {
     // 宿主上下文读取失败时降级到 MutationObserver + 短轮询。
   }
   return null;
-}
-
-function readPanelRuntimeSnapshot(): { profile: string; manager: string } {
-  try {
-    const hostWin = resolveHostWindowRecord();
-    const tt = hostWin && isRecord(hostWin['__TAURITAVERN__']) ? hostWin['__TAURITAVERN__'] : null;
-    const panelRuntime = tt && isRecord(tt['panelRuntime']) ? tt['panelRuntime'] : null;
-    return {
-      profile: typeof panelRuntime?.['profile'] === 'string' ? panelRuntime['profile'] : 'unknown',
-      manager: typeof panelRuntime?.['manager'] === 'string' ? panelRuntime['manager'] : 'unknown',
-    };
-  } catch {
-    return { profile: 'unknown', manager: 'unknown' };
-  }
 }
 
 /** 注册 UI v2 菜单按钮；TT 下先等 TT 内部 ABI 就绪再进事件驱动流程。 */
@@ -256,8 +242,8 @@ function markMenuButtonInstalled_ACU(where: string): void {
   const logger = getUiLogger();
   logger.debug(`[ACU-V2] menu button registered into ${where}`);
   try {
-    const snapshot = readPanelRuntimeSnapshot();
-    logger.debug(`[ACU-V2] 面板运行时快照：profile=${snapshot.profile}，manager=${snapshot.manager}。`);
+    const snapshot = readPanelRuntimeSnapshot(resolveHostWindowRecord());
+    logger.debug(`[ACU-V2] 面板运行时快照：profile=${snapshot.profile ?? 'unknown'}，manager=${snapshot.manager}。`);
   } catch { /* 双保险 */ }
 }
 

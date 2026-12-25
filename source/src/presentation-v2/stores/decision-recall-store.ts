@@ -26,7 +26,8 @@ import {
   writeSectionToSettings,
 } from '../../ui-bridge';
 import { canPlotTaskUseRecall } from '../../domain/recall/recall-plot-bridge';
-import { DEFAULT_RECALL_DIRECTIVE } from '../../domain/recall/recall-settings';
+import { readChronicleRowsFromCatalog } from '../../domain/recall/local-recall-engine';
+import { DEFAULT_RECALL_DIRECTIVE, type ExtendedChronicleRecallSettings } from '../../domain/recall/recall-settings';
 import { normalizePlotTask } from '../../domain/plot/plot-presets';
 import { useToastStore } from './toast-store';
 
@@ -461,23 +462,41 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       this.testBusy = true;
       this.testOutput = '正在打分…';
       try {
+        const settingsOverride: Partial<ExtendedChronicleRecallSettings> = {
+          enabled: true,
+          engine: this.settings.engine,
+          mode: this.settings.mode === 'plot_task' ? 'plot_replace' : 'standalone',
+          replacePlotRecallTasks: this.settings.replacePlotRecallTasks,
+          localFixedCount: this.settings.localFixedCount,
+          maxRecallCount: this.settings.maxRecallCount,
+          contextAiFloors: this.settings.contextAiFloors,
+          provider: this.settings.provider === 'openrouter' ? 'default_preset' : this.settings.provider,
+          providerRaw: this.settings.provider,
+          endpoint: this.endpoint.url,
+          apiKey: this.endpoint.apiKey,
+          model: this.endpoint.model,
+          scoringContent: this.settings.scoringContent,
+          customUrl: this.settings.customUrl,
+          customApiUrl: this.settings.customApiUrl,
+          customApiKey: this.settings.customApiKey,
+          customModel: this.settings.customModel,
+          siliconflowApiKey: this.settings.siliconflowApiKey,
+          siliconflowModel: this.settings.siliconflowModel,
+          openrouterApiKey: this.settings.openrouterApiKey,
+          openrouterModel: this.settings.openrouterModel,
+          aihubmixApiKey: this.settings.aihubmixApiKey,
+          aihubmixModel: this.settings.aihubmixModel,
+          batchSize: this.settings.batchSize,
+          concurrency: this.settings.concurrency,
+          judgeRuns: this.settings.judgeRuns,
+          maxRetries: this.settings.maxRetries,
+          customDirective: this.settings.customDirective,
+        };
+        const catalog = bridge.runtime.services.table.getCatalog();
+        const candidateRows = readChronicleRowsFromCatalog(catalog).rows;
         const result = await bridge.runtime.services.recall.runRecall({
           userInput,
-          settingsOverride: {
-            enabled: true,
-            engine: this.settings.engine,
-            mode: this.settings.mode === 'plot_task' ? 'plot_replace' : 'standalone',
-            replacePlotRecallTasks: this.settings.replacePlotRecallTasks,
-            localFixedCount: this.settings.localFixedCount,
-            maxRecallCount: this.settings.maxRecallCount,
-            contextAiFloors: this.settings.contextAiFloors,
-            provider: this.settings.provider === 'openrouter' ? 'default_preset' : this.settings.provider,
-            batchSize: this.settings.batchSize,
-            concurrency: this.settings.concurrency,
-            judgeRuns: this.settings.judgeRuns,
-            maxRetries: this.settings.maxRetries,
-            customDirective: this.settings.customDirective,
-          },
+          settingsOverride,
           signal: controller.signal,
           dryRun: true,
         });
@@ -485,7 +504,7 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
           this.testOutput = formatDecisionRecallTestOutput_ACU({
             status: result.status,
             candidateSource: result.engine === 'local' ? 'local' : 'all',
-            candidateCount: result.selected.length,
+            candidateCount: candidateRows.length,
             selected: result.selected.map(hit => ({
               row: {
                 rowId: hit.row.rowId,

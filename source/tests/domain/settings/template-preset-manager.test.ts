@@ -202,8 +202,20 @@ describe('template-preset-manager', () => {
 
     const partial = importCombinedSettingsBundle(draft, {
       apiPresets: [{ id: 'p_root', name: 'Root', apiUrl: 'https://root.example.com' }],
+      tableUpdateLocks: {
+        'chat-x::': {
+          sheet_0: { rows: [0], cols: [2], cells: ['1:1'] },
+        },
+      },
     });
     expect(partial.importedPresets).toBe(1);
     expect(draft.profiles['']!.apiPresets[0]?.endpoint).toBe('https://root.example.com');
+    expect(draft.profiles['']!.tableUpdateLocks['chat-x::']?.['sheet_0']).toEqual({
+      v: 2,
+      rowIds: [],
+      colNames: [],
+      cells: [],
+      legacy: { rows: [0], cols: [2], cells: ['1:1'] },
+    });
   });
 });

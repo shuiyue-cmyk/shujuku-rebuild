@@ -1,5 +1,6 @@
 import { computed, ref, watch, type ComputedRef } from 'vue';
 import type { TableCatalog } from '../../../core/table-model';
+import type { ProposeChangesFromAiOptions } from '../../../domain/assistants/template-assistant';
 import type { TemplateProposalCompileResult } from '../../../domain/m5-contracts';
 import { getUiBridge, getUiLogger } from '../../../ui-bridge/runtime-context';
 import { useToastStore } from '../../stores/toast-store';
@@ -9,6 +10,15 @@ import {
   useVisualizerStore,
   type VisualizerAssistantTurnState,
 } from '../../stores/visualizer-store';
+
+interface TemplateAssistantWithOptions {
+  proposeChangesFromAi(
+    catalog: TableCatalog,
+    userRequest: string,
+    signal?: AbortSignal,
+    options?: ProposeChangesFromAiOptions,
+  ): Promise<TemplateProposalCompileResult>;
+}
 
 export interface TemplateAssistantPromptSegment_ACU {
   role: string;
@@ -558,10 +568,25 @@ export function useVisualizerAssistant() {
     ];
 
     try {
-      const proposal = await bridge.runtime.services.templateAssistant.proposeChangesFromAi(
+      const selectedPresetRaw = String(tableApiPreset.value || '').trim();
+      const matchedPreset = selectedPresetRaw
+        ? bridge.runtime.services.settings
+            .listApiPresets()
+            .find(preset => preset.id === selectedPresetRaw || preset.name === selectedPresetRaw)
+        : undefined;
+      const assistantService = bridge.runtime.services.templateAssistant as TemplateAssistantWithOptions;
+      const proposal = await assistantService.proposeChangesFromAi(
         cloneData(visualizer.tempData) as TableCatalog,
         request,
         activeAbortController.signal,
+        {
+          presetId: matchedPreset?.id ?? (selectedPresetRaw || undefined),
+          promptSegments: promptSegments.value.map(seg => ({
+            role: seg.role,
+            content: seg.content,
+          })),
+          anchorSheetKey: requestSheetKey,
+        },
       );
       if (!isCurrentRun()) return false;
       const result = mapProposalToSessionResult(proposal, requestSheetKey);

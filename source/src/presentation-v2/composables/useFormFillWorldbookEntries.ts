@@ -7,11 +7,14 @@
  */
 import { ref, shallowRef } from 'vue';
 import {
-  getUiBridge,
   getUiLogger,
   readSectionFromSettings,
   writeSectionToSettings,
 } from '../../ui-bridge/runtime-context';
+import {
+  saveDecisionRecallWorldbookConfig,
+  type DecisionRecallWorldbookConfig,
+} from '../../ui-bridge/v3-extra-facades';
 import {
   buildWorldbookEntryDisplayView_ACU,
   buildWorldbookSnapshotEntryIndexByBook_ACU,
@@ -69,7 +72,7 @@ function persistEnabledEntries(
     for (const [bookName, uids] of Object.entries(bookMapUpdates)) {
       map[bookName] = uids.slice();
     }
-    getUiBridge()?.runtime.services.host.saveSettingsDebounced();
+    void saveDecisionRecallWorldbookConfig(cfg as unknown as DecisionRecallWorldbookConfig);
     return;
   }
   void writeSectionToSettings<Record<string, unknown>>(

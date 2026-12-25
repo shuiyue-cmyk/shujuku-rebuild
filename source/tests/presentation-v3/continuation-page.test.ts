@@ -916,3 +916,35 @@ describe('ContinuationPage 设置自动保存（R10B-01）', () => {
     }
   });
 });
+
+describe('useContinuationRuntime restorePromptDefault kind mapping', () => {
+  it('maps ContinuationPromptKind values cleanly to agentPrompts keys', async () => {
+    const actual = await vi.importActual<typeof import('../../src/presentation-v2/composables/useContinuationRuntime')>(
+      '../../src/presentation-v2/composables/useContinuationRuntime',
+    );
+    const rt = actual.useContinuationRuntime();
+    const customSeg = [{ role: 'system', content: 'CUSTOM_OVERRIDE', deletable: false }];
+    const base = JSON.parse(JSON.stringify(rt.settings.value)) as typeof rt.settings.value;
+    base.outlinePrompt = customSeg;
+    for (const key of actual.CONTINUATION_AGENT_PROMPT_KEYS_UI) {
+      base.agentPrompts[key] = customSeg;
+    }
+
+    expect(rt.restorePromptDefault(base, 'outline').outlinePrompt[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_main').agentPrompts.main[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_arc').agentPrompts.arcArchitect[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_maintainer').agentPrompts.maintainer[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_mainline').agentPrompts.mainlinePlanner[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_beat').agentPrompts.beatPlanner[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_reviewer').agentPrompts.reviewer[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_final_reviewer').agentPrompts.finalReviewer[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_instruction_composer').agentPrompts.instructionComposer[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_web_researcher').agentPrompts.webResearcher[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(rt.restorePromptDefault(base, 'agent_requirements_maintainer').agentPrompts.requirementsMaintainer[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+
+    // Ensure restoring one key does not overwrite unrelated keys
+    const onlyMain = rt.restorePromptDefault(base, 'agent_main');
+    expect(onlyMain.agentPrompts.main[0]?.content).not.toBe('CUSTOM_OVERRIDE');
+    expect(onlyMain.agentPrompts.arcArchitect[0]?.content).toBe('CUSTOM_OVERRIDE');
+  });
+});

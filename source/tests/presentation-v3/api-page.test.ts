@@ -23,13 +23,18 @@ function createSettings(): any {
   };
 }
 
-async function mountApiPage(settings = createSettings(), options?: { fetchImpl?: typeof fetch }) {
+async function mountApiPage(
+  settings = createSettings(),
+  options?: { fetchImpl?: typeof fetch; chatId?: string; hostContext?: Record<string, unknown> },
+) {
   const testConnection = vi.fn(async (): Promise<any> => ({ ok: true, latencyMs: 1234, model: 'draft-model', reply: '连接成功' }));
   if (options?.fetchImpl) {
     vi.stubGlobal('fetch', options.fetchImpl);
   }
   const ctx = await mountV3({
     settings,
+    chatId: options?.chatId,
+    hostContext: options?.hostContext,
     uiState: { router: { activePageId: 'api' } },
     onRuntimeReady: runtime => {
       vi.spyOn(runtime.services.ai, 'testConnection').mockImplementation(testConnection);
@@ -192,11 +197,12 @@ describe('API 页', () => {
     expect(page().textContent).not.toContain('连接成功');
   });
 
-  it('「加载模型」按草稿的接口协议探活：customApiFormat 透传', { timeout: 60_000 }, async () => {
+  it('「加载模型」直接发送模式按草稿接口协议探活：customApiFormat 透传', { timeout: 60_000 }, async () => {
     const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 }));
     const settings = createSettings();
     settings.apiPresets[1].apiConfig.customApiFormat = 'claude_messages';
     settings.apiPresets[1].apiConfig.apiKey = 'sk-claude';
+    settings.apiPresets[1].apiConfig.sendChannel = 'direct';
     const { page } = await mountApiPage(settings, { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
@@ -205,7 +211,70 @@ describe('API 页', () => {
     expect((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).toMatchObject({
       'x-api-key': 'sk-claude',
       'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
     });
+  });
+
+  it('「加载模型」经酒馆转接（默认）调用 /api/backends/chat-completions/status 并携带 TT 契约与 CSRF 头', { timeout: 60_000 }, async () => {
+    const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'tt-model-1' }, { id: 'tt-model-2' }] }), { status: 200 }));
+    const settings = createSettings();
+    settings.apiPresets[1].apiConfig.customApiFormat = 'claude_messages';
+    settings.apiPresets[1].apiConfig.apiKey = 'sk-tt-claude';
+    const { page } = await mountApiPage(settings, {
+      fetchImpl: fetchModels,
+      hostContext: { getRequestHeaders: () => ({ 'X-CSRF-Token': 'tt-status-csrf' }) },
+    });
+    byText<HTMLButtonElement>('button', '加载模型', page())!.click();
+    await flush();
+
+    expect(fetchModels).toHaveBeenCalledTimes(1);
+    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('/api/backends/chat-completions/status');
+    const init = fetchModels.mock.calls[0]?.[1] as RequestInit;
+    expect(init.method).toBe('POST');
+    expect(init.headers).toMatchObject({
+      'X-CSRF-Token': 'tt-status-csrf',
+      'Content-Type': 'application/json',
+    });
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      reverse_proxy: 'https://beta.test',
+      proxy_password: 'sk-tt-claude',
+      chat_completion_source: 'custom',
+      custom_api_format: 'claude_messages',
+      custom_url: '',
+    });
+    expect(String(body.custom_include_headers)).toContain('Authorization: Bearer sk-tt-claude');
+    const select = page().querySelector('select[aria-label="模型列表"]');
+    expect(select).not.toBeNull();
+    expect(select?.textContent).toContain('tt-model-1');
+    expect(select?.textContent).toContain('tt-model-2');
+  });
+
+  it('未打开聊天（chatId 为空）时新建并保存首个预设：自动设为默认并保持编辑态不回退空态', { timeout: 60_000 }, async () => {
+    const empty = createSettings();
+    empty.apiPresets = [];
+    empty.defaultApiPresetName = '';
+    empty.apiPresetBindingsByChat = {};
+    const { page, input, settings } = await mountApiPage(empty, { chatId: '' });
+    expect(page().textContent).toContain('暂无可用 API 预设');
+
+    page().querySelector<HTMLButtonElement>('button[title="新建预设"]')!.click();
+    await flush();
+    typeValue(input('预设名称'), 'no-chat-first');
+    typeValue(input('端点（基础 URL）'), 'https://first.example.com/v1');
+    typeValue(input('API 密钥'), 'sk-first');
+    typeValue(page().querySelector<HTMLInputElement>('[data-ub-row="模型名"] input')!, 'first-model');
+    await flush();
+    byText<HTMLButtonElement>('button', '保存并选中预设', page())!.click();
+    await flush();
+
+    expect(settings.apiPresets.some((preset: any) => preset.name === 'no-chat-first')).toBe(true);
+    expect(settings.defaultApiPresetName).toBe('no-chat-first');
+    expect(page().textContent).not.toContain('暂无可用 API 预设');
+    expect(input('预设名称').value).toBe('no-chat-first');
+    expect(input('端点（基础 URL）').value).toBe('https://first.example.com/v1');
+    expect(page().querySelector<HTMLInputElement>('[data-ub-row="模型名"] input')!.value).toBe('first-model');
+    expect(document.body.textContent).toContain('已保存当前 API 预设');
   });
 
   it('G02-03：加载模型后切预设 / 新建草稿，模型下拉不残留在新表单下', { timeout: 60_000 }, async () => {
@@ -279,10 +348,11 @@ describe('API 页', () => {
     expect(page().textContent).not.toContain('HTTP 501');
   });
 
-  it('未设置接口协议的旧预设探活回退 openai_compat', { timeout: 60_000 }, async () => {
+  it('未设置接口协议的旧预设直接发送探活回退 openai_compat', { timeout: 60_000 }, async () => {
     const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 }));
     const settings = createSettings();
     settings.apiPresets[1].apiConfig.apiKey = 'sk-oai';
+    settings.apiPresets[1].apiConfig.sendChannel = 'direct';
     const { page } = await mountApiPage(settings, { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();

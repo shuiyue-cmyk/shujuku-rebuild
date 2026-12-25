@@ -254,12 +254,114 @@ export function createDefaultAutoFillSettings(): AutoFillSettings {
   return {
     enabled: true,
     updateFrequency: 1,
-    floorThreshold: 0,
-    tokenThreshold: 0,
-    minResponseLength: 0,
+    floorThreshold: 3,
+    tokenThreshold: 500,
+    minResponseLength: 500,
     skipFloors: 0,
-    batchSize: 1,
+    batchSize: 3,
   };
+}
+
+export interface LegacyTableLockData {
+  readonly rows: readonly number[];
+  readonly cols: readonly number[];
+  readonly cells: readonly string[];
+}
+
+export type StoredTableLockBucket = {
+  readonly v: 2;
+  readonly rowIds: readonly string[];
+  readonly colNames: readonly string[];
+  readonly cells: readonly (readonly [string, string])[];
+  readonly legacy?: LegacyTableLockData;
+};
+
+function extractLegacyLockData(raw: Readonly<Record<string, unknown>>): LegacyTableLockData | null {
+  const rowSeen = new Set<number>();
+  const rows: number[] = [];
+  if (Array.isArray(raw['rows'])) {
+    for (const item of raw['rows']) {
+      const idx = Number(item);
+      if (Number.isInteger(idx) && idx >= 0 && !rowSeen.has(idx)) {
+        rowSeen.add(idx);
+        rows.push(idx);
+      }
+    }
+  }
+
+  const colSeen = new Set<number>();
+  const cols: number[] = [];
+  if (Array.isArray(raw['cols'])) {
+    for (const item of raw['cols']) {
+      const idx = Number(item);
+      if (Number.isInteger(idx) && idx >= 0 && !colSeen.has(idx)) {
+        colSeen.add(idx);
+        cols.push(idx);
+      }
+    }
+  }
+
+  const cellSeen = new Set<string>();
+  const cells: string[] = [];
+  if (Array.isArray(raw['cells'])) {
+    for (const item of raw['cells']) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!/^\d+:\d+$/.test(trimmed) || cellSeen.has(trimmed)) continue;
+      cellSeen.add(trimmed);
+      cells.push(trimmed);
+    }
+  }
+
+  if (rows.length === 0 && cols.length === 0 && cells.length === 0) {
+    return null;
+  }
+  return { rows, cols, cells };
+}
+
+/**
+ * Normalizes a persisted table lock bucket while preserving legacy positional
+ * lock fields (`rows`, `cols`, string `"r:c"` `cells`) in an optional `legacy`
+ * property until `table-lock-manager` lazily migrates them with `TableSheet`.
+ */
+export function normalizeStoredTableLockBucket(raw: unknown): StoredTableLockBucket | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+
+  const rowIds = Array.isArray(raw['rowIds'])
+    ? raw['rowIds'].filter((item): item is string => typeof item === 'string')
+    : [];
+  const colNames = Array.isArray(raw['colNames'])
+    ? raw['colNames'].filter((item): item is string => typeof item === 'string')
+    : [];
+  const cells: [string, string][] = [];
+  if (Array.isArray(raw['cells'])) {
+    for (const pair of raw['cells']) {
+      if (
+        Array.isArray(pair) &&
+        pair.length >= 2 &&
+        typeof pair[0] === 'string' &&
+        typeof pair[1] === 'string'
+      ) {
+        cells.push([pair[0], pair[1]]);
+      }
+    }
+  }
+
+  let legacy: LegacyTableLockData | null = null;
+  if (raw['v'] === 2) {
+    if (isPlainRecord(raw['legacy'])) {
+      legacy = extractLegacyLockData(raw['legacy']);
+    }
+  } else {
+    legacy = extractLegacyLockData(raw);
+  }
+
+  if (legacy) {
+    return { v: 2, rowIds, colNames, cells, legacy };
+  }
+  return { v: 2, rowIds, colNames, cells };
 }
 
 export function createDefaultProfileSettings(): ProfileSettingsState {

@@ -11,6 +11,7 @@ import {
   writeSectionToSettings,
   type SupportCustomApiFormat,
 } from '../../ui-bridge';
+import { buildCustomIncludeHeaderLines } from '../../domain/ai/protocol-adapter';
 import type { AiUsageMetadata } from '../../domain/contracts';
 import {
   createDefaultSupportAssistantSettings,
@@ -85,6 +86,7 @@ interface SupportAssistantState {
 }
 
 const SECTION_KEY = 'supportAssistantSettings';
+const TAVERN_STATUS_URL = '/api/backends/chat-completions/status';
 const VALID_FORMATS: readonly SupportCustomApiFormat[] = [
   'openai_compat',
   'openai_responses',
@@ -92,6 +94,57 @@ const VALID_FORMATS: readonly SupportCustomApiFormat[] = [
   'gemini_interactions',
   'gemini_generate_content',
 ];
+
+function normalizeStatusCustomApiFormat(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  return VALID_FORMATS.includes(raw as SupportCustomApiFormat) ? raw : '';
+}
+
+function buildModelsUrl(rawUrl: string, customApiFormat: SupportCustomApiFormat): string {
+  const base = rawUrl.trim().replace(/\/+$/, '');
+  if (!base) return '';
+  if (customApiFormat === 'gemini_generate_content' || customApiFormat === 'gemini_interactions') {
+    return /\/models$/i.test(base) ? base : `${base}/models`;
+  }
+  if (/\/models$/i.test(base)) return base;
+  if (/\/chat\/completions$/i.test(base)) return `${base.slice(0, -'/chat/completions'.length)}/models`;
+  if (/\/responses$/i.test(base)) return `${base.slice(0, -'/responses'.length)}/models`;
+  if (/\/messages$/i.test(base)) return `${base.slice(0, -'/messages'.length)}/models`;
+  if (/\/v1$/i.test(base)) return `${base}/models`;
+  return `${base}/v1/models`;
+}
+
+function extractModelIdsFromPayload(payload: unknown): string[] {
+  const items = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object'
+      ? Array.isArray((payload as Record<string, unknown>)['data'])
+        ? ((payload as Record<string, unknown>)['data'] as unknown[])
+        : Array.isArray((payload as Record<string, unknown>)['models'])
+          ? ((payload as Record<string, unknown>)['models'] as unknown[])
+          : Array.isArray((payload as Record<string, unknown>)['result'])
+            ? ((payload as Record<string, unknown>)['result'] as unknown[])
+            : []
+      : [];
+
+  const models = items
+    .map((item) => {
+      if (typeof item === 'string') return item.trim();
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const rawId = typeof rec['id'] === 'string'
+          ? rec['id']
+          : typeof rec['name'] === 'string'
+            ? rec['name']
+            : '';
+        return rawId.replace(/^models\//, '').trim();
+      }
+      return '';
+    })
+    .filter(Boolean);
+
+  return Array.from(new Set(models));
+}
 
 let messageSeq = 0;
 
@@ -484,28 +537,67 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
       this.fetchingModels = true;
       const toast = useToastStore();
       try {
-        const base = this.settings.customApiConfig.url.trim().replace(/\/+$/, '');
-        if (!base) throw new Error('请先填写独立 API 地址。');
-        const modelsUrl = /\/models$/i.test(base) ? base : /\/v1$/i.test(base) ? `${base}/models` : `${base}/v1/models`;
-        assertSafeHttpEndpoint(modelsUrl);
-        const headers: Record<string, string> = {};
-        if (this.settings.customApiConfig.apiKey) {
-          if (this.settings.customApiConfig.customApiFormat === 'claude_messages') {
-            headers['x-api-key'] = this.settings.customApiConfig.apiKey;
+        const rawUrl = this.settings.customApiConfig.url.trim();
+        if (!rawUrl) throw new Error('请先填写独立 API 地址。');
+        assertSafeHttpEndpoint(rawUrl);
+
+        const apiKey = this.settings.customApiConfig.apiKey.replace(/[\r\n\0]+/g, '').trim();
+        const format = this.settings.customApiConfig.customApiFormat;
+        const sendChannel = this.settings.customApiConfig.sendChannel === 'direct' ? 'direct' : 'tavern';
+        const bridge = getUiBridge();
+        const useTavernProxy = sendChannel !== 'direct' && bridge !== null;
+
+        let response: Response;
+        if (useTavernProxy) {
+          const includeHeaders = buildCustomIncludeHeaderLines({
+            endpoint: rawUrl,
+            apiKey,
+            includeBearerAuth: true,
+          });
+          const hostHeaders = bridge.runtime.services.host.getRequestHeaders();
+          response = await fetch(TAVERN_STATUS_URL, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+              ...hostHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              reverse_proxy: rawUrl,
+              proxy_password: apiKey,
+              chat_completion_source: 'custom',
+              custom_api_format: normalizeStatusCustomApiFormat(format),
+              custom_url: apiKey ? '' : rawUrl,
+              custom_include_headers: includeHeaders,
+            }),
+          });
+        } else {
+          const modelsUrl = buildModelsUrl(rawUrl, format);
+          if (!modelsUrl) throw new Error('请先填写独立 API 地址。');
+          assertSafeHttpEndpoint(modelsUrl);
+          const headers: Record<string, string> = { Accept: 'application/json' };
+          if (format === 'claude_messages') {
             headers['anthropic-version'] = '2023-06-01';
-          } else {
-            headers['Authorization'] = `Bearer ${this.settings.customApiConfig.apiKey}`;
+            headers['anthropic-dangerous-direct-browser-access'] = 'true';
+            if (apiKey) headers['x-api-key'] = apiKey;
+          } else if (format === 'gemini_generate_content' || format === 'gemini_interactions') {
+            if (apiKey) headers['x-goog-api-key'] = apiKey;
+          } else if (apiKey) {
+            headers['Authorization'] = `Bearer ${apiKey}`;
           }
+          response = await fetch(modelsUrl, {
+            method: 'GET',
+            redirect: 'error',
+            credentials: 'omit',
+            headers,
+          });
         }
-        const response = await fetch(modelsUrl, { method: 'GET', headers });
+
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const json = (await response.json()) as { data?: Array<{ id?: string }>; models?: Array<{ name?: string; id?: string }> };
-        const items = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : [];
-        const models = items
-          .map(item => String(item?.id ?? (item as { name?: string })?.name ?? '').replace(/^models\//, '').trim())
-          .filter(Boolean);
+        const payload: unknown = await response.json();
+        const models = extractModelIdsFromPayload(payload);
         if (models.length > 0) {
-          this.fetchedModels = Array.from(new Set(models));
+          this.fetchedModels = models;
           if (!this.settings.customApiConfig.model) {
             this.updateCustomApiConfig({ model: this.fetchedModels[0] });
           }

@@ -193,6 +193,12 @@ export function createSettingsPresetApi(
       };
     }
     const rawSection = services.settings.getActiveProfile().sections[MANUAL_SELECTION_SECTION];
+    if (Array.isArray(rawSection)) {
+      return {
+        selectedTables: rawSection.filter((item): item is string => typeof item === 'string'),
+        hasManualSelection: rawSection.length > 0,
+      };
+    }
     if (!isPlainRecord(rawSection)) {
       return { selectedTables: [], hasManualSelection: false };
     }

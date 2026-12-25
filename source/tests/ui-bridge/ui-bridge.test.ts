@@ -26,6 +26,7 @@ import {
   classifyErrorOrigin,
   createUiLogger,
   getCurrentChatId,
+  getCurrentDecisionRecallWorldbookConfig,
   getSheetColumnProjection,
   getUiBridge,
   getUiLogBuffer,
@@ -39,12 +40,14 @@ import {
   onTableFillRunEnded,
   opencodeGoUsageUrl,
   parseDDLColumnNames,
+  readFeatureGateSettings,
   readSectionFromSettings,
   readTokenSavingsSettings,
   readVisualizerSourceRevision,
   requireUiBridge,
   resolveDecisionRecallTotalTimeoutMs,
   resolveScopeGuardTarget,
+  saveDecisionRecallWorldbookConfig,
   setGlobalBuildBadgeVisible,
   stopChronicleAutoCompression,
   unbindUiBridge,
@@ -408,5 +411,102 @@ describe('runtime-context & v3-facades', () => {
         hiddenPhysicalColumns: ['name', 'NAME'],
       },
     }))).toThrow();
+  });
+
+  it('merges concurrent writeSectionToSettings subfield updates without lost updates', async () => {
+    const win = createTestHostWindow('concurrent-section-chat');
+    const runtime = createUdbAppRuntime({
+      getWindow: () => win,
+      mountGlobalApi: false,
+      logger: NOOP_LOGGER,
+    });
+    await runtime.start();
+    bindUiBridge(runtime);
+
+    try {
+      await Promise.all([
+        writeSectionToSettings<Record<string, unknown>>('mergedCfg', cur => ({ ...cur, a: 1 }), {}),
+        writeSectionToSettings<Record<string, unknown>>('mergedCfg', cur => ({ ...cur, b: 2 }), {}),
+      ]);
+      expect(readSectionFromSettings<Record<string, unknown>>('mergedCfg', {})).toEqual({
+        a: 1,
+        b: 2,
+      });
+    } finally {
+      unbindUiBridge();
+      await runtime.dispose();
+    }
+  });
+
+  it('aligns readFeatureGateSettings and isolates decisionRecallWorldbookConfig cache per chat without read side-effects', async () => {
+    let activeChatId = 'chat-A';
+    const store: Record<string, unknown> = {};
+    const win: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          chat: [],
+          get chatId() {
+            return activeChatId;
+          },
+          extensionSettings: store,
+          eventSource: { on: () => {}, removeListener: () => {}, emit: () => {} },
+          eventTypes: {
+            CHAT_CHANGED: 'chat_id_changed',
+            MAIN_API_CHANGED: 'apiChanged',
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+            GENERATE_AFTER_DATA: 'gad',
+          },
+          saveSettingsDebounced: () => {},
+          saveChat: async () => {},
+        }),
+      },
+    };
+    const runtime = createUdbAppRuntime({
+      getWindow: () => win,
+      mountGlobalApi: false,
+      logger: NOOP_LOGGER,
+    });
+    await runtime.start();
+    bindUiBridge(runtime);
+
+    try {
+      await runtime.services.settings.withWrite(draft => {
+        draft.globalMeta.summaryVectorIndexModeGlobal = false;
+        draft.profiles['']!.sections['summaryVectorIndexModeDefault'] = true;
+        draft.profiles['']!.sections['continuationPageEnabled'] = true;
+        draft.profiles['']!.sections['continuationSettings'] = { enabled: false };
+      });
+      const gates = readFeatureGateSettings();
+      expect(gates.continuationPageEnabled).toBe(false);
+      expect(gates.summaryVectorIndexModeDefault).toBe(false);
+
+      // Reading must NOT trigger hidden write to characterSettings
+      const cfgA = getCurrentDecisionRecallWorldbookConfig();
+      expect(cfgA).toEqual({ source: 'active', manualSelection: [], enabledEntries: {} });
+      expect(readSectionFromSettings<unknown>('characterSettings', undefined)).toBeUndefined();
+
+      await saveDecisionRecallWorldbookConfig({
+        source: 'manual',
+        manualSelection: ['BookA'],
+        enabledEntries: { BookA: [1, 2] },
+      });
+
+      // Switch chat: must not leak chat-A's cached config
+      activeChatId = 'chat-B';
+      const cfgB = getCurrentDecisionRecallWorldbookConfig();
+      expect(cfgB).toEqual({ source: 'active', manualSelection: [], enabledEntries: {} });
+
+      // Switch back: chat-A's persisted config is preserved
+      activeChatId = 'chat-A';
+      expect(getCurrentDecisionRecallWorldbookConfig()).toEqual({
+        source: 'manual',
+        manualSelection: ['BookA'],
+        enabledEntries: { BookA: [1, 2] },
+      });
+    } finally {
+      unbindUiBridge();
+      await runtime.dispose();
+    }
   });
 });

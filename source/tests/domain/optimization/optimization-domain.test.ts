@@ -230,4 +230,65 @@ describe('OptimizationDomainService', () => {
     const result = await promise;
     expect(result.status).toBe('aborted');
   });
+
+  it('reads UI contentOptimizationSettings aliases and builds decision gate presetOverride', async () => {
+    const aiGateway = createMockAiGateway(async () => ({
+      content: 'YES needs polish',
+      model: 'jev-latest',
+      protocol: 'openai',
+      durationMs: 3,
+      logId: 'g-ui',
+    }));
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: {
+        enabled: true,
+        autoApply: true,
+        apiPreset: 'my-opt-preset',
+        minLength: 15,
+        parallelMode: true,
+        promptGroup: [
+          { role: 'SYSTEM', content: 'Custom system prompt' },
+          { role: 'USER', content: 'Polish:\n$CONTENT' },
+        ],
+        decisionGate: {
+          enabled: true,
+          provider: 'openrouter',
+          openrouterApiKey: 'sk-or-test',
+          openrouterModel: '~typesafe/jev-latest',
+          threshold: 70,
+        },
+      },
+    });
+    const service = new OptimizationDomainService({ aiGateway, settings });
+    const cfg = service.getOptimizationSettings();
+
+    expect(cfg.enabled).toBe(true);
+    expect(cfg.autoApply).toBe(true);
+    expect(cfg.presetId).toBe('my-opt-preset');
+    expect(cfg.minContentLength).toBe(15);
+    expect(cfg.parallelCount).toBe(2);
+    expect(cfg.systemPrompt).toBe('Custom system prompt');
+    expect(cfg.userPromptTemplate).toBe('Polish:\n{{content}}');
+    expect(cfg.decisionGate.endpoint).toBe('https://openrouter.ai/api/alpha/decisions');
+    expect(cfg.decisionGate.apiKey).toBe('sk-or-test');
+    expect(cfg.decisionGate.model).toBe('~typesafe/jev-latest');
+
+    const res = await service.optimizeContent({
+      messageId: 'ui-1',
+      content: 'This content is definitely long enough to optimize.',
+    });
+    expect(res.status).toBe('ok');
+    expect(res.candidates).toHaveLength(2);
+    expect(aiGateway.complete).toHaveBeenCalledWith(
+      expect.objectContaining({
+        presetOverride: expect.objectContaining({
+          endpoint: 'https://openrouter.ai/api/alpha/decisions',
+          apiKey: 'sk-or-test',
+          model: '~typesafe/jev-latest',
+        }),
+      }),
+    );
+
+    service.dispose();
+  });
 });

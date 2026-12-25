@@ -1,8 +1,60 @@
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
-import { getSortedSheets } from '../../core/table-model';
+import { isAiFloor } from '../../core/ai-floor';
+import { getSortedSheets, type TableCatalog } from '../../core/table-model';
+import type { FillGroupPlan } from '../../domain/contracts';
+import type { WorldbookReadConfig } from '../../domain/m4-contracts';
+import { buildFillGroupPlans, buildManualCatchUpWaves } from '../../domain/table/fill-planner';
+import {
+  buildTableFillMessages,
+  parseBoundaryRulePairs,
+  parseCharCardPrompt,
+} from '../../domain/table/fill-prompt-builder';
+import type { RunFillBatchRequest, RunFillBatchResult } from '../../domain/table/table-domain';
 import { getUiBridge, getUiLogger, notifyTableFillRunEnded } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
+
+interface RunnableTableDomain {
+  runFillBatch(request?: RunFillBatchRequest): Promise<RunFillBatchResult>;
+}
+
+function hasRunFillBatch(table: unknown): table is RunnableTableDomain {
+  return (
+    table !== null
+    && typeof table === 'object'
+    && 'runFillBatch' in table
+    && typeof (table as Record<string, unknown>)['runFillBatch'] === 'function'
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildWorldbookReadConfigFromSections(
+  sections: Readonly<Record<string, unknown>>,
+): WorldbookReadConfig {
+  const raw = isPlainRecord(sections['worldbookConfig']) ? sections['worldbookConfig'] : {};
+  const rawSource = raw['source'];
+  const sourceMode: WorldbookReadConfig['sourceMode'] =
+    rawSource === 'manual' ? 'manual' : rawSource === 'active' ? 'chat' : 'character';
+  const manualBookNames = Array.isArray(raw['manualSelection'])
+    ? raw['manualSelection'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  return {
+    sourceMode,
+    manualBookNames,
+    includeConstantEntries: true,
+    includeKeywordEntries: true,
+    excludeDatabaseGenerated: true,
+  };
+}
+
+function readInjectionTargetSetting(sections: Readonly<Record<string, unknown>>): string {
+  const raw = isPlainRecord(sections['worldbookConfig']) ? sections['worldbookConfig'] : {};
+  const target = typeof raw['injectionTarget'] === 'string' ? raw['injectionTarget'].trim() : '';
+  return target || 'character';
+}
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -178,7 +230,7 @@ export function useManualUpdate(): ManualUpdateState {
     if (!bridge) return '暂无可重填的 AI 回复';
     const aiCount = bridge.runtime.services.host
       .getChat()
-      .filter(msg => !msg.is_user && !msg.is_system && msg.role !== 'system').length;
+      .filter(msg => isAiFloor(msg)).length;
     if (aiCount === 0) return '暂无可重填的 AI 回复';
     const depth = manualContextDepth.value;
     const start = depth > 0 ? Math.max(1, aiCount - depth + 1) : 1;
@@ -240,30 +292,92 @@ export function useManualUpdate(): ManualUpdateState {
       finishToast('error', '运行时未绑定，无法执行手动填表。');
       return;
     }
-    const catalog = bridge.runtime.services.table.getCatalog();
+    const tableDomain = bridge.runtime.services.table;
+    const catalog = tableDomain.getCatalog();
     if (!catalog) {
       finishToast('warning', '当前表格运行时未就绪。');
       return;
     }
-    const messages = bridge.runtime.services.host.getChat();
+    const host = bridge.runtime.services.host;
+    const chat = host.getChat();
+    const profile = bridge.runtime.services.settings.getActiveProfile();
+    const sections = profile.sections;
     const depth = manualContextDepth.value;
-    const contextSlice = depth > 0 ? messages.slice(-depth) : messages;
-    const contextText = contextSlice
-      .map(msg => `${msg.is_user ? 'User' : msg.is_system ? 'System' : 'Assistant'}: ${String(msg.mes ?? '')}`)
-      .join('\n\n');
-    const schemaSummary = targetKeys
-      .map(key => {
-        const entry = catalog[key];
-        if (!entry || typeof entry !== 'object' || !('content' in entry)) return '';
-        const headers = (entry.content[0] ?? []).map(cell => (cell === null ? 'row_id' : String(cell)));
-        return `- ${key} (${entry.name}): columns=[${headers.join(', ')}]`;
-      })
-      .filter(Boolean)
+    const extra = manualExtraHint.value.trim();
+
+    const aiMessageIndices: number[] = [];
+    for (let i = 0; i < chat.length; i += 1) {
+      if (isAiFloor(chat[i])) {
+        aiMessageIndices.push(i);
+      }
+    }
+
+    const lastFrameIdx = tableDomain.getSessionState().lastFrameMessageIndex;
+    const catchUpWaves = mode === 'catch_up'
+      ? buildManualCatchUpWaves({
+          startMessageIndex: lastFrameIdx !== null && lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0,
+          endMessageIndex: Math.max(0, chat.length - 1),
+          sheetKeys: targetKeys,
+          batchSize: manualBatchSize.value,
+          aiMessageIndices,
+        })
+      : [];
+
+    if (mode === 'catch_up' && catchUpWaves.length === 0) {
+      finishToast('info', '当前已追平到最新 AI 楼层，无需补填。');
+      return;
+    }
+
+    const recentContextText = chat
+      .slice(depth > 0 ? Math.max(0, chat.length - depth * 2) : 0)
+      .map(msg => (typeof msg.mes === 'string' ? msg.mes : ''))
       .join('\n');
+
+    let worldbookText = '';
+    try {
+      const wbConfig = buildWorldbookReadConfigFromSections(sections);
+      const collected = await bridge.runtime.services.worldbook.collectWorldbookContext(
+        wbConfig,
+        recentContextText,
+      );
+      worldbookText = collected.formattedText;
+    } catch (wbErr) {
+      logger.warn('[UDB-V3] collectWorldbookContext failed during manual fill', wbErr);
+    }
+
+    const charCardPrompt = parseCharCardPrompt(sections['charCardPrompt']);
+    const extractRules = parseBoundaryRulePairs(sections['tableContextExtractRules']);
+    const excludeRules = parseBoundaryRulePairs(sections['tableContextExcludeRules']);
+    const lastPairOnly = sections['tableEditLastPairOnly'] === true;
+    const userName = host.getUserName();
+    const characterDescription = host.getCurrentCharacter()?.description;
+
+    const buildMessagesForFill = (
+      group: FillGroupPlan,
+      activeCatalog: TableCatalog,
+      maxContextMessageIndex?: number,
+    ) =>
+      buildTableFillMessages({
+        group,
+        catalog: activeCatalog,
+        chat,
+        contextDepth: depth,
+        tableEditLastPairOnly: lastPairOnly,
+        tableContextExtractRules: extractRules,
+        tableContextExcludeRules: excludeRules,
+        charCardPrompt,
+        worldbookText,
+        extraHint: extra,
+        userName,
+        characterDescription,
+        maxContextMessageIndex,
+      });
 
     abortController = new AbortController();
     progressToastId = toast.info(
-      mode === 'catch_up' ? '开始补齐还没填的内容…' : '手动填表开始。',
+      mode === 'catch_up'
+        ? `开始追平（共 ${catchUpWaves.length} 波）…`
+        : '手动填表开始。',
       {
         durationMs: 0,
         muteable: false,
@@ -277,45 +391,106 @@ export function useManualUpdate(): ManualUpdateState {
       },
     );
 
-    try {
-      const extra = manualExtraHint.value.trim();
-      const completion = await bridge.runtime.services.ai.complete({
-        namespace: 'table-fill',
-        role: 'table',
-        signal: abortController.signal,
-        messages: [
-          {
-            role: 'system',
-            content: 'You update SQLite tables using valid INSERT/UPDATE/DELETE SQL statements enclosed in ```sql blocks.',
-          },
-          {
-            role: 'user',
-            content: [
-              'Target tables:',
-              schemaSummary,
-              '',
-              'Recent conversation:',
-              contextText,
-              ...(extra ? ['', `Extra user instruction:\n${extra}`] : []),
-            ].join('\n'),
-          },
-        ],
-      });
+    let totalStatements = 0;
+    let totalChanges = 0;
 
-      const applyResult = await bridge.runtime.services.table.applyAiFillResponse(completion.content, {
-        targetSheetKeys: targetKeys,
-        source: mode === 'catch_up' ? 'auto_fill' : 'manual_fill',
-      });
-      if (!applyResult.ok) {
-        finishToast('error', applyResult.error || '手动填表失败。');
-        return;
+    try {
+      if (hasRunFillBatch(tableDomain)) {
+        if (mode === 'catch_up') {
+          for (const wave of catchUpWaves) {
+            if (abortController.signal.aborted) {
+              finishToast('warning', '追平任务已由用户终止。');
+              return;
+            }
+            const waveResult = await tableDomain.runFillBatch({
+              mode: 'catch_up',
+              targetSheetKeys: wave.sheetKeys,
+              messageIndex: wave.endMessageIndex,
+              source: 'auto_fill',
+              signal: abortController.signal,
+              buildMessages: (group, activeCatalog) =>
+                buildMessagesForFill(group, activeCatalog, wave.endMessageIndex),
+            });
+            for (const res of waveResult.results) {
+              totalStatements += res.statementsExecuted;
+              totalChanges += res.totalChanges;
+            }
+            if (!waveResult.ok) {
+              const firstError = waveResult.results.find(r => !r.ok)?.error;
+              finishToast('error', firstError || `追平第 ${wave.waveIndex + 1} 波失败。`);
+              return;
+            }
+          }
+        } else {
+          const fillResult = await tableDomain.runFillBatch({
+            mode: 'manual',
+            targetSheetKeys: targetKeys,
+            source: 'manual_fill',
+            signal: abortController.signal,
+            buildMessages: (group, activeCatalog) => buildMessagesForFill(group, activeCatalog),
+          });
+          for (const res of fillResult.results) {
+            totalStatements += res.statementsExecuted;
+            totalChanges += res.totalChanges;
+          }
+          if (!fillResult.ok) {
+            const firstError = fillResult.results.find(r => !r.ok)?.error;
+            finishToast('error', firstError || '手动填表失败。');
+            return;
+          }
+        }
+      } else {
+        const plans = buildFillGroupPlans(catalog, targetKeys);
+        const plan = plans[0] ?? {
+          groupKey: 'manual:default',
+          sheetKeys: targetKeys,
+          batchSize: manualBatchSize.value,
+          contextDepth: depth,
+        };
+        const completion = await bridge.runtime.services.ai.complete({
+          namespace: 'table-fill',
+          role: 'table',
+          signal: abortController.signal,
+          messages: buildMessagesForFill(plan, catalog),
+        });
+        const applyResult = await tableDomain.applyAiFillResponse(completion.content, {
+          targetSheetKeys: targetKeys,
+          source: mode === 'catch_up' ? 'auto_fill' : 'manual_fill',
+        });
+        if (!applyResult.ok) {
+          finishToast('error', applyResult.error || '手动填表失败。');
+          return;
+        }
+        totalStatements = applyResult.statementsExecuted;
+        totalChanges = applyResult.totalChanges;
       }
-      notifyTableFillRunEnded();
+
+      // Sync updated catalog back to target worldbook (resolving 'character' sentinel).
+      const updatedCatalog = tableDomain.getCatalog();
+      if (updatedCatalog && host.isWorldbookAvailable()) {
+        try {
+          const rawTarget = readInjectionTargetSetting(sections);
+          const resolvedBook = rawTarget === 'character'
+            ? (await host.getCharacterWorldbookBinding()).primary
+            : rawTarget;
+          if (resolvedBook) {
+            const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+            await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+              updatedCatalog,
+              resolvedBook,
+              { isolationKey },
+            );
+          }
+        } catch (syncErr) {
+          logger.warn('[UDB-V3] worldbook sync after manual fill failed', syncErr);
+        }
+      }
+
       finishToast(
         'success',
         mode === 'catch_up'
-          ? `追平完成，共执行 ${applyResult.statementsExecuted} 条 SQL（${applyResult.totalChanges} 行受影响）。`
-          : `手动填表完成，共执行 ${applyResult.statementsExecuted} 条 SQL（${applyResult.totalChanges} 行受影响）。`,
+          ? `追平完成（${catchUpWaves.length} 波），共执行 ${totalStatements} 条 SQL（${totalChanges} 行受影响）。`
+          : `手动填表完成，共执行 ${totalStatements} 条 SQL（${totalChanges} 行受影响）。`,
       );
     } catch (error) {
       if (abortController?.signal.aborted) {
@@ -326,6 +501,7 @@ export function useManualUpdate(): ManualUpdateState {
       }
     } finally {
       abortController = null;
+      notifyTableFillRunEnded();
     }
   }
 

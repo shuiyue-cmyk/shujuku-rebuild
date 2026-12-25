@@ -353,4 +353,34 @@ describe('TemplateAssistantService', () => {
     );
     expect(wrongKind.error).toContain('invalid kind');
   });
+
+  it('forwards optional presetId, promptSegments, and anchorSheetKey in proposeChangesFromAi', async () => {
+    const catalog = createBaseCatalog();
+    const ai = createFakeAiGateway(
+      JSON.stringify([{ kind: 'add_column', sheetKey: 'sheet_characters', columnName: 'Tag' }]),
+    );
+    const service = new TemplateAssistantService({ aiGateway: ai.gateway });
+
+    const compiled = await service.proposeChangesFromAi(
+      catalog,
+      'Add Tag',
+      undefined,
+      {
+        presetId: 'preset_viz',
+        promptSegments: [
+          { role: 'SYSTEM', content: 'Custom visualizer system prompt' },
+          { role: 'assistant', content: 'Ready.' },
+        ],
+        anchorSheetKey: 'sheet_characters',
+      },
+    );
+
+    expect(compiled.valid).toBe(true);
+    expect(ai.capturedRequests).toHaveLength(1);
+    const req = ai.capturedRequests[0]!;
+    expect(req.presetId).toBe('preset_viz');
+    expect(req.messages[0]).toEqual({ role: 'system', content: 'Custom visualizer system prompt' });
+    expect(req.messages[1]).toEqual({ role: 'assistant', content: 'Ready.' });
+    expect(req.messages[2]?.content).toContain('Anchor sheet: sheet_characters');
+  });
 });

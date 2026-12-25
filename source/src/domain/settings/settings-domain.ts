@@ -48,6 +48,7 @@ import {
   isPlainRecord,
   isReservedIsolationCode,
   normalizeIsolationCode,
+  normalizeStoredTableLockBucket,
 } from './defaults';
 import { normalizeTemplatePreset, resolveActiveTemplateJson } from './template-preset-manager';
 
@@ -114,7 +115,10 @@ function normalizeAutoFill(raw: unknown, fallback?: AutoFillSettings): AutoFillS
         : typeof raw['autoUpdateEnabled'] === 'boolean'
           ? raw['autoUpdateEnabled']
           : base.enabled,
-    updateFrequency: toFiniteNonNegativeInt(raw['updateFrequency'], base.updateFrequency),
+    updateFrequency: toFiniteNonNegativeInt(
+      raw['updateFrequency'] ?? raw['autoUpdateFrequency'],
+      base.updateFrequency,
+    ),
     floorThreshold: toFiniteNonNegativeInt(
       raw['floorThreshold'] ?? raw['autoUpdateThreshold'],
       base.floorThreshold,
@@ -123,36 +127,23 @@ function normalizeAutoFill(raw: unknown, fallback?: AutoFillSettings): AutoFillS
       raw['tokenThreshold'] ?? raw['autoUpdateTokenThreshold'],
       base.tokenThreshold,
     ),
-    minResponseLength: toFiniteNonNegativeInt(raw['minResponseLength'], base.minResponseLength),
-    skipFloors: toFiniteNonNegativeInt(raw['skipFloors'], base.skipFloors),
-    batchSize: Math.max(1, toFiniteNonNegativeInt(raw['batchSize'], base.batchSize)),
+    minResponseLength: toFiniteNonNegativeInt(
+      raw['minResponseLength'] ?? raw['tableFillMinResponseLength'],
+      base.minResponseLength,
+    ),
+    skipFloors: toFiniteNonNegativeInt(
+      raw['skipFloors'] ?? raw['skipUpdateFloors'],
+      base.skipFloors,
+    ),
+    batchSize: Math.max(
+      1,
+      toFiniteNonNegativeInt(raw['batchSize'] ?? raw['updateBatchSize'], base.batchSize),
+    ),
   };
 }
 
 function normalizeTableLockBucket(raw: unknown): TableLockBucket | null {
-  if (!isPlainRecord(raw)) {
-    return null;
-  }
-  const rowIds = Array.isArray(raw['rowIds'])
-    ? raw['rowIds'].filter((item): item is string => typeof item === 'string')
-    : [];
-  const colNames = Array.isArray(raw['colNames'])
-    ? raw['colNames'].filter((item): item is string => typeof item === 'string')
-    : [];
-  const cells: [string, string][] = [];
-  if (Array.isArray(raw['cells'])) {
-    for (const pair of raw['cells']) {
-      if (
-        Array.isArray(pair) &&
-        pair.length >= 2 &&
-        typeof pair[0] === 'string' &&
-        typeof pair[1] === 'string'
-      ) {
-        cells.push([pair[0], pair[1]]);
-      }
-    }
-  }
-  return { v: 2, rowIds, colNames, cells };
+  return normalizeStoredTableLockBucket(raw);
 }
 
 function normalizeTableUpdateLocks(
@@ -283,7 +274,10 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
   }
 
   const rawActiveId =
-    raw['activeApiPresetId'] ?? raw['selectedApiPresetId'] ?? raw['currentApiPresetId'];
+    raw['activeApiPresetId'] ??
+    raw['selectedApiPresetId'] ??
+    raw['currentApiPresetId'] ??
+    raw['defaultApiPresetName'];
   let activeApiPresetId = typeof rawActiveId === 'string' ? rawActiveId.trim() : '';
   if (activeApiPresetId && !seenIds.has(activeApiPresetId)) {
     const matchedByName = apiPresets.find(preset => preset.name === activeApiPresetId);
@@ -300,8 +294,12 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
   if (!isPlainRecord(autoFillSource) && preserveUnknownAsSections) {
     const hasLegacyFlatAutoFill =
       'autoUpdateEnabled' in raw ||
+      'autoUpdateFrequency' in raw ||
       'autoUpdateThreshold' in raw ||
       'autoUpdateTokenThreshold' in raw ||
+      'updateBatchSize' in raw ||
+      'skipUpdateFloors' in raw ||
+      'tableFillMinResponseLength' in raw ||
       'updateFrequency' in raw;
     if (hasLegacyFlatAutoFill) {
       autoFillSource = raw;
@@ -328,6 +326,9 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
       if (!KNOWN_LEGACY_PROFILE_KEYS.has(key)) {
         sections[key] = deepCloneValue(value);
       }
+    }
+    if (Array.isArray(rawPresets) && rawPresets.length > 0) {
+      sections['apiPresets'] = deepCloneValue(rawPresets);
     }
   }
 
@@ -443,6 +444,12 @@ function convertLegacyBundleToSnapshot(
   bundle: MigratedSettingsBundle,
   warnings: string[],
 ): SettingsSnapshot {
+  const defaultProfileSettings = bundle.profiles['']?.settings;
+  const fallbackVectorCfg =
+    isPlainRecord(defaultProfileSettings) && isPlainRecord(defaultProfileSettings['vectorMemoryConfig'])
+      ? defaultProfileSettings['vectorMemoryConfig']
+      : null;
+
   const globalMeta = normalizeGlobalMeta(
     {
       version: bundle.globalMeta.version,
@@ -450,7 +457,7 @@ function convertLegacyBundleToSnapshot(
       isolationCodeList: bundle.globalMeta.isolationCodeList,
       summaryVectorIndexModeGlobal: bundle.globalMeta.summaryVectorIndexModeGlobal,
       plotEnabledGlobal: bundle.globalMeta.plotEnabledGlobal,
-      vectorMemoryConfigGlobal: bundle.globalMeta.vectorMemoryConfigGlobal,
+      vectorMemoryConfigGlobal: bundle.globalMeta.vectorMemoryConfigGlobal ?? fallbackVectorCfg,
     },
     warnings,
   );
@@ -473,6 +480,15 @@ function convertLegacyBundleToSnapshot(
 
   if (!profiles['']) {
     profiles[''] = createDefaultProfileSettings();
+  }
+  if (isPlainRecord(bundle.globalMeta.extra) && Object.keys(bundle.globalMeta.extra).length > 0) {
+    profiles[''] = {
+      ...profiles[''],
+      sections: {
+        ...profiles[''].sections,
+        legacyGlobalMetaExtra: deepCloneValue(bundle.globalMeta.extra),
+      },
+    };
   }
   const activeCode = globalMeta.activeIsolationCode;
   if (!profiles[activeCode]) {
@@ -560,6 +576,87 @@ function haveApiPresetsChanged(prev: SettingsSnapshot, next: SettingsSnapshot): 
   return false;
 }
 
+function profileNeedsApiPresetHeal(
+  loadedProfile: ProfileSettingsState,
+  legacyProfile: ProfileSettingsState,
+): boolean {
+  if (legacyProfile.apiPresets.length === 0) return false;
+  if (!legacyProfile.apiPresets.some(preset => preset.endpoint.trim().length > 0)) {
+    return false;
+  }
+  if (loadedProfile.apiPresets.length === 0) {
+    return true;
+  }
+  return loadedProfile.apiPresets.some(preset => preset.endpoint.trim().length === 0);
+}
+
+function healProfileApiPresetsFromLegacy(
+  loadedProfile: ProfileSettingsState,
+  legacyProfile: ProfileSettingsState,
+): ProfileSettingsState {
+  const healedPresets: ApiPresetConfig[] = [];
+  const addedKeys = new Set<string>();
+
+  for (const existing of loadedProfile.apiPresets) {
+    const existingEndpoint = existing.endpoint.trim();
+    const matchedLegacy = legacyProfile.apiPresets.find(
+      lp => lp.id === existing.id || lp.name === existing.name,
+    );
+    if (!existingEndpoint && matchedLegacy && matchedLegacy.endpoint.trim().length > 0) {
+      healedPresets.push(deepCloneValue(matchedLegacy));
+      addedKeys.add(matchedLegacy.id);
+      addedKeys.add(matchedLegacy.name);
+    } else {
+      healedPresets.push(existing);
+      addedKeys.add(existing.id);
+      addedKeys.add(existing.name);
+    }
+  }
+
+  for (const legacyPreset of legacyProfile.apiPresets) {
+    if (addedKeys.has(legacyPreset.id) || addedKeys.has(legacyPreset.name)) continue;
+    if (legacyPreset.endpoint.trim().length > 0) {
+      healedPresets.push(deepCloneValue(legacyPreset));
+      addedKeys.add(legacyPreset.id);
+      addedKeys.add(legacyPreset.name);
+    }
+  }
+
+  const nextActiveId = loadedProfile.activeApiPresetId.trim()
+    ? loadedProfile.activeApiPresetId
+    : legacyProfile.activeApiPresetId;
+
+  const nextSections: Record<string, unknown> = deepCloneValue(loadedProfile.sections);
+  if (Array.isArray(legacyProfile.sections['apiPresets']) && legacyProfile.sections['apiPresets'].length > 0) {
+    nextSections['apiPresets'] = deepCloneValue(legacyProfile.sections['apiPresets']);
+  }
+  if (
+    (typeof nextSections['defaultApiPresetName'] !== 'string' || !nextSections['defaultApiPresetName'].trim()) &&
+    typeof legacyProfile.sections['defaultApiPresetName'] === 'string' &&
+    legacyProfile.sections['defaultApiPresetName'].trim()
+  ) {
+    nextSections['defaultApiPresetName'] = legacyProfile.sections['defaultApiPresetName'];
+  }
+  if (!isPlainRecord(nextSections['apiPresetBindingsByChat']) && isPlainRecord(legacyProfile.sections['apiPresetBindingsByChat'])) {
+    nextSections['apiPresetBindingsByChat'] = deepCloneValue(legacyProfile.sections['apiPresetBindingsByChat']);
+  }
+  if (
+    (!isPlainRecord(nextSections['apiConfig']) ||
+      typeof nextSections['apiConfig']['url'] !== 'string' ||
+      !nextSections['apiConfig']['url'].trim()) &&
+    isPlainRecord(legacyProfile.sections['apiConfig'])
+  ) {
+    nextSections['apiConfig'] = deepCloneValue(legacyProfile.sections['apiConfig']);
+  }
+
+  return {
+    ...loadedProfile,
+    apiPresets: healedPresets,
+    activeApiPresetId: nextActiveId,
+    sections: nextSections,
+  };
+}
+
 /**
  * Dependency-injected Settings & Presets domain service.
  */
@@ -592,7 +689,60 @@ export class SettingsDomainService implements ISettingsDomain {
       // 1. Try existing vnext settings
       const existingRaw = await this.storageBridge.readVnextSettings<unknown>();
       if (isPlainRecord(existingRaw)) {
-        const loaded = normalizeVnextSnapshot(existingRaw, warnings);
+        let loaded = normalizeVnextSnapshot(existingRaw, warnings);
+
+        // Auto-heal legacy-migrated snapshots whose API presets lost nested apiConfig.url on an earlier build.
+        if (loaded.migratedFromLegacy) {
+          const legacyRaw = await this.storageBridge.readLegacySettingsRaw();
+          if (legacyRaw !== null) {
+            const migrated = this.legacyMigrator.migrateFromRawNamespace(legacyRaw);
+            if (migrated.found) {
+              const legacySnapshot = convertLegacyBundleToSnapshot(migrated, warnings);
+              let healedAny = false;
+              const healedProfiles: Record<string, ProfileSettingsState> = { ...loaded.profiles };
+
+              for (const [code, legacyProfile] of Object.entries(legacySnapshot.profiles)) {
+                const currentProfile = healedProfiles[code];
+                if (!currentProfile) {
+                  if (legacyProfile.apiPresets.some(preset => preset.endpoint.trim().length > 0)) {
+                    healedProfiles[code] = deepCloneValue(legacyProfile);
+                    healedAny = true;
+                  }
+                  continue;
+                }
+                if (profileNeedsApiPresetHeal(currentProfile, legacyProfile)) {
+                  healedProfiles[code] = healProfileApiPresetsFromLegacy(currentProfile, legacyProfile);
+                  healedAny = true;
+                }
+              }
+
+              if (healedAny) {
+                const activeProfile =
+                  healedProfiles[loaded.activeIsolationCode] ?? createDefaultProfileSettings();
+                healedProfiles[loaded.activeIsolationCode] = activeProfile;
+                loaded = {
+                  ...loaded,
+                  profile: activeProfile,
+                  profiles: healedProfiles,
+                  apiPresetRevision: loaded.apiPresetRevision + 1,
+                };
+                try {
+                  const persisted = await this.storageBridge.writeVnextSettings(loaded);
+                  if (!persisted) {
+                    this.logger.warn('[SettingsDomain] Failed to persist auto-healed vnext settings.');
+                  }
+                } catch (error: unknown) {
+                  this.logger.warn(
+                    '[SettingsDomain] Error persisting auto-healed vnext settings:',
+                    errorMessage(error),
+                  );
+                }
+                this.logger.warn('[SettingsDomain] Auto-healed API presets from read-only legacy settings.');
+              }
+            }
+          }
+        }
+
         if (warnings.length > 0) {
           this.logger.warn('[SettingsDomain] Normalized vnext settings with warnings:', warnings);
         }

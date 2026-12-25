@@ -118,26 +118,82 @@ function collectScopeGuardTargets(raw: unknown): ScopeGuardTarget[] {
   return SCOPE_GUARD_TARGET_KEYS.filter(key => found.has(key));
 }
 
+function readStringFromSources(
+  primary: Readonly<Record<string, unknown>>,
+  nested: Readonly<Record<string, unknown>> | null,
+  keys: readonly string[],
+): string | undefined {
+  const fromPrimary = readString(primary, keys);
+  if (fromPrimary !== undefined) return fromPrimary;
+  if (nested) return readString(nested, keys);
+  return undefined;
+}
+
+function readFiniteNumberFromSources(
+  primary: Readonly<Record<string, unknown>>,
+  nested: Readonly<Record<string, unknown>> | null,
+  keys: readonly string[],
+): number | undefined {
+  const fromPrimary = readFiniteNumber(primary, keys);
+  if (fromPrimary !== undefined) return fromPrimary;
+  if (nested) return readFiniteNumber(nested, keys);
+  return undefined;
+}
+
+function readBooleanFromSources(
+  primary: Readonly<Record<string, unknown>>,
+  nested: Readonly<Record<string, unknown>> | null,
+  keys: readonly string[],
+): boolean | undefined {
+  const fromPrimary = readBoolean(primary, keys);
+  if (fromPrimary !== undefined) return fromPrimary;
+  if (nested) return readBoolean(nested, keys);
+  return undefined;
+}
+
+function protocolFromCustomApiFormat(format: string | undefined): ApiPresetConfig['protocol'] | undefined {
+  if (!format) return undefined;
+  const lower = format.trim().toLowerCase();
+  if (lower === 'claude_messages') return 'anthropic';
+  if (lower === 'gemini_interactions' || lower === 'gemini_generate_content') return 'gemini';
+  if (lower === 'openai_compat' || lower === 'openai_responses') return 'openai';
+  return undefined;
+}
+
 function normalizeCustomHeaders(raw: unknown): Record<string, string> {
-  let source: unknown = raw;
-  if (typeof source === 'string') {
-    const trimmed = source.trim();
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
     if (!trimmed) {
       return {};
     }
     try {
-      source = JSON.parse(trimmed) as unknown;
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isPlainRecord(parsed)) {
+        return normalizeCustomHeaders(parsed);
+      }
     } catch {
-      return {};
+      // Fall through to newline-separated "Key: Value" header parsing.
     }
+    const headers: Record<string, string> = {};
+    for (const line of trimmed.split(/\r?\n/)) {
+      const cleanLine = line.trim();
+      if (!cleanLine) continue;
+      const colonIdx = cleanLine.indexOf(':');
+      if (colonIdx < 1) continue;
+      const key = cleanLine.slice(0, colonIdx).trim();
+      const value = cleanLine.slice(colonIdx + 1).trim();
+      if (!key) continue;
+      headers[key] = value;
+    }
+    return headers;
   }
 
-  if (!isPlainRecord(source)) {
+  if (!isPlainRecord(raw)) {
     return {};
   }
 
   const headers: Record<string, string> = {};
-  for (const [key, value] of Object.entries(source)) {
+  for (const [key, value] of Object.entries(raw)) {
     const trimmedKey = key.trim();
     if (!trimmedKey || value === null || value === undefined) {
       continue;
@@ -216,6 +272,7 @@ export function normalizeExtraPromptsConfig(
  */
 export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPresetConfig {
   const record = isPlainRecord(raw) ? raw : {};
+  const nested = isPlainRecord(record['apiConfig']) ? record['apiConfig'] : null;
 
   const rawId = readString(record, ['id', 'presetId'])?.trim() ?? '';
   const rawName = readString(record, ['name', 'label', 'title'])?.trim() ?? '';
@@ -224,29 +281,59 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   const id = rawId || trimmedFallbackId || (rawName ? `preset_${sanitizePresetIdSegment(rawName)}` : 'preset_default');
   const name = rawName || id;
 
+  const customApiFormat = readStringFromSources(record, nested, [
+    'customApiFormat',
+    'custom_api_format',
+  ])?.trim();
+
   const protocolRaw =
     record['protocol'] ??
     record['apiProtocol'] ??
     record['apiFormat'] ??
     record['format'] ??
-    record['provider'];
+    record['provider'] ??
+    nested?.['protocol'] ??
+    nested?.['apiProtocol'] ??
+    nested?.['apiFormat'] ??
+    nested?.['format'] ??
+    nested?.['provider'];
 
-  const endpoint = (readString(record, ['endpoint', 'apiUrl', 'api_url', 'url', 'baseUrl', 'base_url']) ?? '').trim();
-  const apiKey = (readString(record, ['apiKey', 'api_key', 'key']) ?? '').trim();
-  const model = (readString(record, ['model', 'modelName', 'model_name']) ?? '').trim();
+  const derivedProtocol =
+    protocolRaw !== undefined && protocolRaw !== null && String(protocolRaw).trim() !== ''
+      ? normalizeApiProtocol(protocolRaw)
+      : (protocolFromCustomApiFormat(customApiFormat) ?? normalizeApiProtocol(protocolRaw));
 
-  const stream = readBoolean(record, ['stream', 'streaming']) ?? true;
+  const endpoint = (
+    readStringFromSources(record, nested, [
+      'endpoint',
+      'apiUrl',
+      'api_url',
+      'url',
+      'baseUrl',
+      'base_url',
+    ]) ?? ''
+  ).trim();
+  const apiKey = (readStringFromSources(record, nested, ['apiKey', 'api_key', 'key']) ?? '').trim();
+  const model = (
+    readStringFromSources(record, nested, ['model', 'modelName', 'model_name']) ?? ''
+  ).trim();
+
+  const stream =
+    readBooleanFromSources(record, nested, ['stream', 'streaming', 'streamingEnabled']) ?? true;
   const reasoningEffort = normalizeReasoningEffort(
-    record['reasoningEffort'] ?? record['reasoning_effort'],
+    record['reasoningEffort'] ??
+      record['reasoning_effort'] ??
+      nested?.['reasoningEffort'] ??
+      nested?.['reasoning_effort'],
   );
 
-  const rawTemp = readFiniteNumber(record, ['temperature']);
+  const rawTemp = readFiniteNumberFromSources(record, nested, ['temperature']);
   const temperature = rawTemp !== undefined ? Math.min(2, Math.max(0, rawTemp)) : 0.7;
 
-  const rawMaxTokens = readFiniteNumber(record, ['maxTokens', 'max_tokens']);
+  const rawMaxTokens = readFiniteNumberFromSources(record, nested, ['maxTokens', 'max_tokens']);
   const maxTokens = rawMaxTokens !== undefined ? Math.max(0, Math.trunc(rawMaxTokens)) : 4096;
 
-  const rawContextLimit = readFiniteNumber(record, [
+  const rawContextLimit = readFiniteNumberFromSources(record, nested, [
     'contextLimitTokens',
     'context_limit_tokens',
     'contextLimit',
@@ -254,30 +341,103 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   ]);
   const contextLimitTokens = rawContextLimit !== undefined ? Math.max(0, Math.trunc(rawContextLimit)) : 0;
 
-  const rawConcurrency = readFiniteNumber(record, ['maxConcurrency', 'max_concurrency', 'concurrency']);
+  const rawConcurrency = readFiniteNumberFromSources(record, nested, [
+    'maxConcurrency',
+    'max_concurrency',
+    'concurrency',
+  ]);
   const maxConcurrency = rawConcurrency !== undefined ? Math.max(1, Math.trunc(rawConcurrency)) : 4;
 
-  const rawRateLimit = readFiniteNumber(record, ['rateLimitRpm', 'rate_limit_rpm', 'rpm']);
+  const rawRateLimit = readFiniteNumberFromSources(record, nested, [
+    'rateLimitRpm',
+    'rate_limit_rpm',
+    'rpm',
+  ]);
   const rateLimitRpm = rawRateLimit !== undefined ? Math.max(0, Math.trunc(rawRateLimit)) : 0;
 
-  const customHeaders = normalizeCustomHeaders(
-    record['customHeaders'] ?? record['custom_headers'] ?? record['headers'],
-  );
+  const headersSource =
+    record['customHeaders'] ??
+    record['custom_headers'] ??
+    record['requestHeaders'] ??
+    record['headers'] ??
+    nested?.['requestHeaders'] ??
+    nested?.['customHeaders'] ??
+    nested?.['custom_headers'] ??
+    nested?.['headers'];
+  const customHeaders = normalizeCustomHeaders(headersSource);
 
-  const extraPrompts = normalizeExtraPromptsConfig(
-    record['extraPrompts'] ?? record['extra_prompts'],
+  const explicitHeadersRaw = readStringFromSources(record, nested, ['requestHeadersRaw']);
+  const requestHeadersRaw =
+    explicitHeadersRaw !== undefined && explicitHeadersRaw.trim().length > 0
+      ? explicitHeadersRaw
+      : typeof headersSource === 'string' && headersSource.trim().length > 0
+        ? headersSource
+        : undefined;
+
+  const primaryExtra = normalizeExtraPromptsConfig(
+    record['extraPrompts'] ??
+      record['extra_prompts'] ??
+      nested?.['extraPrompts'] ??
+      nested?.['extra_prompts'],
     record,
   );
+  const extraPrompts =
+    primaryExtra.scopeGuardTargets.length === 0 &&
+    primaryExtra.safetyReviewTargets.length === 0 &&
+    nested
+      ? normalizeExtraPromptsConfig(nested['extraPrompts'] ?? nested['extra_prompts'], nested)
+      : primaryExtra;
 
-  const promptPostProcessing = readString(record, [
+  const promptPostProcessing = readStringFromSources(record, nested, [
     'promptPostProcessing',
     'prompt_post_processing',
+  ])?.trim();
+
+  const sendChannelRaw = readStringFromSources(record, nested, [
+    'sendChannel',
+    'send_channel',
+  ])?.trim().toLowerCase();
+  const sendChannel: 'tavern' | 'direct' | undefined =
+    sendChannelRaw === 'direct'
+      ? 'direct'
+      : sendChannelRaw === 'tavern'
+        ? 'tavern'
+        : undefined;
+
+  const bodyParams = readStringFromSources(record, nested, ['bodyParams', 'body_params']);
+  const excludeBodyParams = readStringFromSources(record, nested, [
+    'excludeBodyParams',
+    'exclude_body_params',
+  ]);
+  const preserveMultipleSystem = readBooleanFromSources(record, nested, [
+    'preserveMultipleSystem',
+    'preserve_multiple_system',
+  ]);
+  const nonPrefillSupport = readBooleanFromSources(record, nested, [
+    'nonPrefillSupport',
+    'non_prefill_support',
+  ]);
+  const publicServiceMode = readBooleanFromSources(record, nested, [
+    'publicServiceMode',
+    'public_service_mode',
+  ]);
+  const jsonFormatOutput = readBooleanFromSources(record, nested, [
+    'jsonFormatOutput',
+    'json_format_output',
+  ]);
+  const uniqueSessionHeaderEnabled = readBooleanFromSources(record, nested, [
+    'uniqueSessionHeaderEnabled',
+    'unique_session_header_enabled',
+  ]);
+  const uniqueSessionHeaderName = readStringFromSources(record, nested, [
+    'uniqueSessionHeaderName',
+    'unique_session_header_name',
   ])?.trim();
 
   const normalized: ApiPresetConfig = {
     id,
     name,
-    protocol: normalizeApiProtocol(protocolRaw),
+    protocol: derivedProtocol,
     endpoint,
     apiKey,
     model,
@@ -290,14 +450,19 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
     rateLimitRpm,
     customHeaders,
     extraPrompts,
+    ...(promptPostProcessing ? { promptPostProcessing } : {}),
+    ...(sendChannel !== undefined ? { sendChannel } : {}),
+    ...(customApiFormat ? { customApiFormat } : {}),
+    ...(bodyParams !== undefined && bodyParams.length > 0 ? { bodyParams } : {}),
+    ...(excludeBodyParams !== undefined && excludeBodyParams.length > 0 ? { excludeBodyParams } : {}),
+    ...(requestHeadersRaw !== undefined ? { requestHeadersRaw } : {}),
+    ...(preserveMultipleSystem !== undefined ? { preserveMultipleSystem } : {}),
+    ...(nonPrefillSupport !== undefined ? { nonPrefillSupport } : {}),
+    ...(publicServiceMode !== undefined ? { publicServiceMode } : {}),
+    ...(jsonFormatOutput !== undefined ? { jsonFormatOutput } : {}),
+    ...(uniqueSessionHeaderEnabled !== undefined ? { uniqueSessionHeaderEnabled } : {}),
+    ...(uniqueSessionHeaderName ? { uniqueSessionHeaderName } : {}),
   };
-
-  if (promptPostProcessing) {
-    return {
-      ...normalized,
-      promptPostProcessing,
-    };
-  }
 
   return normalized;
 }
@@ -328,13 +493,19 @@ export function resolveEffectiveApiPreset(
     return presets.find(preset => preset.id === trimmed) ?? null;
   };
 
+  const findByIdOrName = (target: string | undefined): ApiPresetConfig | null => {
+    const trimmed = typeof target === 'string' ? target.trim() : '';
+    if (!trimmed) return null;
+    return presets.find(preset => preset.id === trimmed || preset.name === trimmed) ?? null;
+  };
+
   if (explicitPresetId) {
     const explicit = findById(explicitPresetId);
     if (explicit) return explicit;
   }
 
   if (role) {
-    const rolePreset = findById(profile.featurePresetIds[role]);
+    const rolePreset = findByIdOrName(profile.featurePresetIds[role]);
     if (rolePreset) return rolePreset;
   }
 

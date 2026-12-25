@@ -87,4 +87,74 @@ describe('AI 客服 · 高手模式独立入口与基础模式同列入口', () 
     expect(document.body.textContent).toContain('AI 客服');
     expect(ctx.errors).toEqual([]);
   });
+
+  it('fetchCustomModels honors sendChannel tavern via proxy status POST and falls back to direct GET with anthropic header', async () => {
+    const settings = createV3Settings();
+    const ctx = await mountV3({ settings });
+    vi.spyOn(ctx.runtime.services.host, 'getRequestHeaders').mockReturnValue({
+      'X-CSRF-Token': 'csrf-123',
+    });
+
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target === '/api/backends/chat-completions/status') {
+        expect(init?.method).toBe('POST');
+        return new Response(JSON.stringify({ data: [{ id: 'gpt-4o-mini' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-4' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const { useSupportAssistantStore } = await import('../../src/presentation-v2/stores/support-assistant-store');
+      const store = useSupportAssistantStore();
+
+      // Default sendChannel === 'tavern'
+      store.updateCustomApiConfig({
+        url: 'https://api.example.com/v1',
+        apiKey: 'sk-test-key',
+        customApiFormat: 'openai_compat',
+        sendChannel: 'tavern',
+        model: '',
+      });
+      await store.fetchCustomModels();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [tavernUrl, tavernInit] = fetchMock.mock.calls[0]!;
+      expect(String(tavernUrl)).toBe('/api/backends/chat-completions/status');
+      expect((tavernInit?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-123');
+      const body = JSON.parse(String(tavernInit?.body)) as Record<string, unknown>;
+      expect(body.chat_completion_source).toBe('custom');
+      expect(body.custom_api_format).toBe('openai_compat');
+      expect(body.reverse_proxy).toBe('https://api.example.com/v1');
+      expect(store.fetchedModels).toEqual(['gpt-4o-mini']);
+
+      // Direct channel with Claude format sends anthropic-dangerous-direct-browser-access header
+      store.updateCustomApiConfig({
+        url: 'https://api.anthropic.com/v1',
+        apiKey: 'sk-ant-test',
+        customApiFormat: 'claude_messages',
+        sendChannel: 'direct',
+        model: '',
+      });
+      await store.fetchCustomModels();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [directUrl, directInit] = fetchMock.mock.calls[1]!;
+      expect(String(directUrl)).toBe('https://api.anthropic.com/v1/models');
+      expect(directInit?.method).toBe('GET');
+      const directHeaders = directInit?.headers as Record<string, string>;
+      expect(directHeaders['anthropic-dangerous-direct-browser-access']).toBe('true');
+      expect(directHeaders['x-api-key']).toBe('sk-ant-test');
+      expect(store.fetchedModels).toEqual(['claude-sonnet-4']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

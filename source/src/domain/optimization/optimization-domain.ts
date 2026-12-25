@@ -52,7 +52,8 @@ export class OptimizationDomainService implements IOptimizationDomain {
   }
 
   getOptimizationSettings(): ContentOptimizationSettings {
-    const rawSection = this.settings?.getActiveProfile().sections['contentOptimization'];
+    const sections = this.settings?.getActiveProfile().sections;
+    const rawSection = sections?.['contentOptimizationSettings'] ?? sections?.['contentOptimization'];
     return normalizeContentOptimizationSettings(rawSection);
   }
 

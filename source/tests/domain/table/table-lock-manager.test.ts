@@ -201,6 +201,56 @@ describe('table-lock-manager', () => {
     // Special summary index restored, unlocked event update preserved
     expect(summary.content[1]).toEqual([1, 'AM0001', '初入宗门（补充）', '青云山']);
   });
+
+  it('defaults specialIndexLocks to locked when unset and unlocks only when explicitly false', () => {
+    const previous: TableCatalog = {
+      mate: makeMate(),
+      sheet_summary: makeSummarySheet(),
+    };
+    const candidate: TableCatalog = {
+      mate: makeMate(),
+      sheet_summary: {
+        ...makeSummarySheet(),
+        content: [
+          ['row_id', '编码索引', '事件', '地点'],
+          [1, 'AM9999', '初入宗门', '青云山'],
+          [2, 'AM0002', '秘境试炼', '幽影谷'],
+        ],
+      },
+    };
+
+    const lockedByDefault = enforceLocksOnCatalogDiff(previous, candidate, {});
+    expect(lockedByDefault.violationsBlocked).toBe(1);
+    expect((lockedByDefault.catalog.sheet_summary as TableSheet).content[1]?.[1]).toBe('AM0001');
+
+    const explicitlyUnlocked = enforceLocksOnCatalogDiff(previous, candidate, {}, {
+      sheet_summary: false,
+    });
+    expect(explicitlyUnlocked.violationsBlocked).toBe(0);
+    expect((explicitlyUnlocked.catalog.sheet_summary as TableSheet).content[1]?.[1]).toBe('AM9999');
+  });
+
+  it('lazily migrates v2 buckets carrying preserved legacy positional fields', () => {
+    const withLegacy = {
+      v: 2 as const,
+      rowIds: ['3'],
+      colNames: [],
+      cells: [],
+      legacy: { rows: [0], cols: [1], cells: ['1:2'] },
+    };
+
+    // Without sheet: preserves legacy payload
+    expect(normalizeLockBucket(withLegacy)).toEqual(withLegacy);
+
+    // With sheet: merges legacy identities into v2 bucket
+    const sheet = makeCharsSheet();
+    expect(normalizeLockBucket(withLegacy, sheet)).toEqual({
+      v: 2,
+      rowIds: ['3', '1'],
+      colNames: ['境界'],
+      cells: [['2', '门派']],
+    });
+  });
 });
 
 describe('summary-timeline', () => {

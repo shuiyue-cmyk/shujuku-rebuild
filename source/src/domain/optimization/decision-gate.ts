@@ -6,12 +6,30 @@
  */
 
 import { SYSTEM_CLOCK, type Clock } from '../../core/contracts';
-import type { IAiGateway } from '../contracts';
+import type { ApiPresetConfig, IAiGateway } from '../contracts';
 import type {
   DecisionGateOutcome,
   DecisionGateProvider,
   DecisionGateSettings,
 } from '../m5-contracts';
+
+export type ExtendedDecisionGateProvider = DecisionGateProvider | 'openrouter';
+
+export interface ExtendedDecisionGateSettings extends DecisionGateSettings {
+  readonly rawProvider?: ExtendedDecisionGateProvider;
+  readonly threshold?: number;
+  readonly openrouterApiKey?: string;
+  readonly openrouterModel?: string;
+  readonly siliconflowApiKey?: string;
+  readonly siliconflowModel?: string;
+  readonly customUrl?: string;
+  readonly customApiKey?: string;
+  readonly customModel?: string;
+}
+
+const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
+const SILICONFLOW_DECISIONS_URL = 'https://api.siliconflow.cn/v1/systemone';
+const AIHUBMIX_DECISIONS_URL = 'https://aihubmix.com/v1/systemone';
 
 export const DEFAULT_DECISION_GATE_TIMEOUT_MS = 10_000;
 export const MIN_DECISION_GATE_TIMEOUT_MS = 100;
@@ -85,22 +103,71 @@ export function createDefaultDecisionGateSettings(): DecisionGateSettings {
 
 /**
  * Normalizes untrusted input into a valid `DecisionGateSettings` object.
+ * Maps UI fields (`openrouter`, `threshold`, `openrouterApiKey/Model`,
+ * `siliconflowApiKey/Model`, `customUrl/ApiKey/Model`) cleanly.
  */
-export function normalizeDecisionGateSettings(raw: unknown): DecisionGateSettings {
+export function normalizeDecisionGateSettings(raw: unknown): ExtendedDecisionGateSettings {
   const defaults = createDefaultDecisionGateSettings();
   if (!isRecord(raw)) {
     return defaults;
   }
 
+  const rawProviderStr = typeof raw['provider'] === 'string' ? raw['provider'].trim() : '';
+  const isOpenRouter = rawProviderStr === 'openrouter';
+  const provider = normalizeProvider(isOpenRouter ? 'default_preset' : rawProviderStr);
+  const rawProvider: ExtendedDecisionGateProvider | undefined = isOpenRouter ? 'openrouter' : undefined;
+
+  const openrouterApiKey = readString(raw['openrouterApiKey'], '');
+  const openrouterModel = readTrimmedString(raw['openrouterModel'], '');
+  const siliconflowApiKey = readString(raw['siliconflowApiKey'], '');
+  const siliconflowModel = readTrimmedString(raw['siliconflowModel'], '');
+  const customUrl = readTrimmedString(raw['customUrl'], '');
+  const customApiKey = readString(raw['customApiKey'], '');
+  const customModel = readTrimmedString(raw['customModel'], '');
+
+  let endpoint = readTrimmedString(raw['endpoint'], defaults.endpoint);
+  let apiKey = readString(raw['apiKey'], defaults.apiKey);
+  let model = readTrimmedString(raw['model'], defaults.model);
+
+  if (isOpenRouter) {
+    endpoint = endpoint || OPENROUTER_DECISIONS_URL;
+    apiKey = openrouterApiKey || apiKey;
+    model = openrouterModel || model;
+  } else if (provider === 'siliconflow') {
+    endpoint = endpoint || SILICONFLOW_DECISIONS_URL;
+    apiKey = siliconflowApiKey || apiKey;
+    model = siliconflowModel || model;
+  } else if (provider === 'aihubmix') {
+    endpoint = endpoint || AIHUBMIX_DECISIONS_URL;
+  } else if (provider === 'custom') {
+    endpoint = customUrl || endpoint;
+    apiKey = customApiKey || apiKey;
+    model = customModel || model;
+  }
+
+  const thresholdRaw = Number(raw['threshold']);
+  const threshold = Number.isFinite(thresholdRaw)
+    ? Math.min(100, Math.max(0, Math.round(thresholdRaw)))
+    : undefined;
+
   const directiveRaw = readString(raw['directive'], '');
   return {
     enabled: typeof raw['enabled'] === 'boolean' ? raw['enabled'] : defaults.enabled,
-    provider: normalizeProvider(raw['provider']),
-    endpoint: readTrimmedString(raw['endpoint'], defaults.endpoint),
-    apiKey: readString(raw['apiKey'], defaults.apiKey),
-    model: readTrimmedString(raw['model'], defaults.model),
+    provider,
+    endpoint,
+    apiKey,
+    model,
     timeoutMs: normalizeTimeoutMs(raw['timeoutMs']),
     directive: directiveRaw.trim().length > 0 ? directiveRaw : defaults.directive,
+    ...(rawProvider !== undefined ? { rawProvider } : {}),
+    ...(threshold !== undefined ? { threshold } : {}),
+    ...(openrouterApiKey ? { openrouterApiKey } : {}),
+    ...(openrouterModel ? { openrouterModel } : {}),
+    ...(siliconflowApiKey ? { siliconflowApiKey } : {}),
+    ...(siliconflowModel ? { siliconflowModel } : {}),
+    ...(customUrl ? { customUrl } : {}),
+    ...(customApiKey ? { customApiKey } : {}),
+    ...(customModel ? { customModel } : {}),
   };
 }
 
@@ -279,10 +346,39 @@ export function parseDecisionGateResponse(
   return null;
 }
 
+function buildDecisionGatePresetOverride(
+  settings: ExtendedDecisionGateSettings,
+): ApiPresetConfig | undefined {
+  const endpoint = settings.endpoint.trim();
+  const model = settings.model.trim();
+  if (!endpoint || !model) {
+    return undefined;
+  }
+  const providerLabel = settings.rawProvider ?? settings.provider;
+  return {
+    id: `decision-gate:${providerLabel}`,
+    name: `Decision Gate (${providerLabel})`,
+    protocol: 'openai',
+    endpoint,
+    apiKey: settings.apiKey,
+    model,
+    stream: false,
+    reasoningEffort: 'false',
+    temperature: 0,
+    maxTokens: 256,
+    contextLimitTokens: 0,
+    maxConcurrency: 1,
+    rateLimitRpm: 0,
+    customHeaders: {},
+    extraPrompts: { scopeGuardTargets: [], safetyReviewTargets: [] },
+    sendChannel: 'direct',
+  };
+}
+
 export interface EvaluateDecisionGateOptions {
   readonly content: string;
   readonly recentContext?: string;
-  readonly settings: DecisionGateSettings;
+  readonly settings: ExtendedDecisionGateSettings;
   readonly aiGateway: IAiGateway;
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
@@ -318,12 +414,14 @@ export async function evaluateDecisionGate(
   userParts.push(`Message to evaluate:\n${content}`);
 
   const startedAt = clock.now();
+  const presetOverride = buildDecisionGatePresetOverride(settings);
   try {
     const result = await runWithDeadline(
       (gateSignal) =>
         aiGateway.complete({
           namespace: 'content-replace',
           role: 'optimization',
+          ...(presetOverride ? { presetOverride } : {}),
           messages: [
             { role: 'system', content: settings.directive },
             { role: 'user', content: userParts.join('\n\n') },

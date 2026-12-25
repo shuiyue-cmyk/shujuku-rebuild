@@ -6,6 +6,7 @@
  * Pure functions and classes only. Zero global mutable state, zero legacy imports.
  */
 
+import { parse as parseYaml } from 'yaml';
 import type {
   AiChatMessage,
   AiUsageMetadata,
@@ -15,9 +16,18 @@ import type {
 } from '../contracts';
 import { isOpencodeGoEndpoint } from './opencode-go-usage';
 
+const TAVERN_GENERATE_URL = '/api/backends/chat-completions/generate';
 const ANTHROPIC_VERSION = '2023-06-01';
 const GEMINI_API_VERSION = 'v1beta';
 const MAX_ERROR_TEXT_LENGTH = 2048;
+
+const CUSTOM_API_FORMAT_WHITELIST: ReadonlySet<string> = new Set([
+  'openai_compat',
+  'openai_responses',
+  'claude_messages',
+  'gemini_interactions',
+  'gemini_generate_content',
+]);
 
 const GEMINI_SAFETY_CATEGORIES = [
   'HARM_CATEGORY_HARASSMENT',
@@ -346,10 +356,211 @@ export interface ProtocolRequestOptions {
   readonly namespace?: string;
 }
 
+export interface TavernProxyRequestOptions extends ProtocolRequestOptions {
+  readonly hostRequestHeaders?: Readonly<Record<string, string>>;
+}
+
 export interface ProtocolRequest {
   readonly url: string;
   readonly headers: Record<string, string>;
   readonly body: Record<string, unknown>;
+}
+
+/**
+ * Maps canonical `ApiProtocolFormat` to TauriTavern's `custom_api_format` identifier.
+ */
+export function formatFromProtocol(protocol: ApiProtocolFormat): string {
+  if (protocol === 'anthropic') return 'claude_messages';
+  if (protocol === 'gemini') return 'gemini_generate_content';
+  return 'openai_compat';
+}
+
+/**
+ * Resolves the effective TauriTavern `custom_api_format` string for a preset.
+ */
+export function resolveCustomApiFormat(preset: Pick<ApiPresetConfig, 'protocol' | 'customApiFormat'>): string {
+  const candidate = typeof preset.customApiFormat === 'string' ? preset.customApiFormat.trim() : '';
+  if (candidate && CUSTOM_API_FORMAT_WHITELIST.has(candidate)) {
+    return candidate;
+  }
+  return formatFromProtocol(preset.protocol);
+}
+
+/**
+ * Parses newline-separated `Key: Value` header lines safely.
+ */
+export function parseHeaderLines(raw: string | undefined): Array<[string, string]> {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return [];
+  }
+  const headers: Array<[string, string]> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon < 1) continue;
+    const key = trimmed.slice(0, colon).trim();
+    const value = sanitizeHeaderValue(trimmed.slice(colon + 1));
+    if (!key) continue;
+    headers.push([key, value]);
+  }
+  return headers;
+}
+
+/**
+ * Builds deduplicated `Key: Value` lines for TauriTavern `custom_include_headers`.
+ * Preserves user formatting/extra headers while ensuring `Authorization: Bearer`
+ * and OpenCode Go `x-opencode-session` are present when needed.
+ */
+export function buildCustomIncludeHeaderLines(options: {
+  readonly endpoint: string;
+  readonly apiKey: string;
+  readonly model?: string;
+  readonly namespace?: string;
+  readonly requestHeadersRaw?: string;
+  readonly customHeaders?: Readonly<Record<string, string>>;
+  readonly includeBearerAuth?: boolean;
+}): string {
+  const entries = new Map<string, [string, string]>();
+  const sanitizedKey = sanitizeHeaderValue(options.apiKey);
+
+  if (options.includeBearerAuth !== false && sanitizedKey) {
+    entries.set('authorization', ['Authorization', `Bearer ${sanitizedKey}`]);
+  }
+
+  const userLines: Array<[string, string]> = [];
+  if (typeof options.requestHeadersRaw === 'string' && options.requestHeadersRaw.trim().length > 0) {
+    const trimmed = options.requestHeadersRaw.trim();
+    let parsedJson: unknown = null;
+    try {
+      const candidate = JSON.parse(trimmed) as unknown;
+      if (isRecord(candidate)) {
+        parsedJson = candidate;
+      }
+    } catch {
+      parsedJson = null;
+    }
+    if (isRecord(parsedJson)) {
+      for (const [key, value] of Object.entries(parsedJson)) {
+        const cleanKey = key.trim();
+        if (!cleanKey || value === null || value === undefined) continue;
+        userLines.push([cleanKey, sanitizeHeaderValue(String(value))]);
+      }
+    } else {
+      userLines.push(...parseHeaderLines(options.requestHeadersRaw));
+    }
+  } else if (options.customHeaders) {
+    for (const [key, value] of Object.entries(options.customHeaders)) {
+      const cleanKey = key.trim();
+      if (!cleanKey) continue;
+      userLines.push([cleanKey, sanitizeHeaderValue(value)]);
+    }
+  }
+
+  for (const [key, value] of userLines) {
+    const lower = key.toLowerCase();
+    entries.delete(lower);
+    entries.set(lower, [key, value]);
+  }
+
+  const existingRecord: Record<string, string> = {};
+  for (const [key, value] of entries.values()) {
+    existingRecord[key] = value;
+  }
+  const withSession = buildOpencodeSessionHeader(
+    options.endpoint,
+    options.namespace,
+    options.model ?? '',
+    existingRecord,
+  );
+  if (withSession['x-opencode-session'] && !entries.has('x-opencode-session')) {
+    entries.set('x-opencode-session', ['x-opencode-session', withSession['x-opencode-session']]);
+  }
+
+  return Array.from(entries.values(), ([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+function parseIncludeBodyObject(raw: string | undefined): Record<string, unknown> {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsedJson = JSON.parse(trimmed) as unknown;
+      if (isRecord(parsedJson)) return parsedJson;
+    } catch {
+      // Fall through to YAML parser.
+    }
+  }
+  try {
+    const parsed = parseYaml(trimmed) as unknown;
+    if (isRecord(parsed)) return parsed;
+    if (Array.isArray(parsed)) {
+      const merged: Record<string, unknown> = {};
+      for (const item of parsed) {
+        if (isRecord(item)) {
+          Object.assign(merged, item);
+        }
+      }
+      return merged;
+    }
+  } catch {
+    return {};
+  }
+  return {};
+}
+
+function parseExcludeBodyKeys(raw: string | undefined): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const trimmed = raw.trim();
+  try {
+    const parsed = parseYaml(trimmed) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.map(item => String(item).trim()).filter(Boolean);
+    }
+    if (isRecord(parsed)) {
+      return Object.keys(parsed);
+    }
+  } catch {
+    // Fallback to comma/newline splitting.
+  }
+  return trimmed
+    .split(/[,\n]/)
+    .map(key => key.replace(/^-\s*/, '').trim())
+    .filter(Boolean);
+}
+
+function normalizeExcludeBodyForTavern(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('- ') || trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    return trimmed;
+  }
+  const keys = trimmed
+    .split(/[,\n]/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  return keys.map(key => `- ${key}`).join('\n');
+}
+
+function applyDirectBodyOverrides(
+  body: Record<string, unknown>,
+  preset: ApiPresetConfig,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...body };
+  const include = parseIncludeBodyObject(preset.bodyParams);
+  for (const [key, value] of Object.entries(include)) {
+    result[key] = value;
+  }
+  for (const key of parseExcludeBodyKeys(preset.excludeBodyParams)) {
+    delete result[key];
+  }
+  for (const key of Object.keys(result)) {
+    if (result[key] === undefined) {
+      delete result[key];
+    }
+  }
+  return result;
 }
 
 function splitLeadingSystemMessages(messages: readonly AiChatMessage[]): {
@@ -455,6 +666,158 @@ function resolveGeminiThinkingLevel(effort: string, model: string): string {
   return effort;
 }
 
+function resolveOpenAiResponsesUrl(endpoint: string): string {
+  const base = stripTrailingSlashes(endpoint);
+  if (/\/responses$/i.test(base)) {
+    return base;
+  }
+  if (/\/chat\/completions$/i.test(base)) {
+    return `${base.slice(0, -'/chat/completions'.length)}/responses`;
+  }
+  return `${base}/responses`;
+}
+
+function resolveGeminiInteractionsUrl(endpoint: string): string {
+  const base = stripTrailingSlashes(endpoint);
+  if (/\/interactions$/i.test(base)) {
+    return base;
+  }
+  return /\/v1(?:beta)?$/i.test(base)
+    ? `${base}/interactions`
+    : `${base}/${GEMINI_API_VERSION}/interactions`;
+}
+
+function buildOpenAiResponsesRequest(
+  preset: ApiPresetConfig,
+  messages: readonly AiChatMessage[],
+  options: ProtocolRequestOptions,
+): ProtocolRequest {
+  const stream = options.stream ?? preset.stream;
+  const temperature = options.temperature ?? preset.temperature;
+  const maxTokens = options.maxTokens ?? preset.maxTokens;
+  const model = preset.model.replace(/^models\//, '');
+  const apiKey = sanitizeHeaderValue(preset.apiKey);
+
+  const input: Array<Record<string, unknown>> = [];
+  for (const msg of messages) {
+    if (msg.role === 'assistant') {
+      if (msg.content.trim().length > 0) {
+        input.push({
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: msg.content }],
+        });
+      }
+      continue;
+    }
+    input.push({
+      role: msg.role === 'system' ? 'developer' : 'user',
+      content: msg.content,
+    });
+  }
+
+  const body: Record<string, unknown> = {
+    model,
+    input,
+    store: false,
+    stream,
+    temperature,
+    max_output_tokens: maxTokens,
+  };
+  if (options.topP !== undefined) {
+    body.top_p = options.topP;
+  }
+  const effort = resolveReasoningEffort(preset.reasoningEffort);
+  if (effort === 'false') {
+    body.reasoning = { effort: isOpencodeGoEndpoint(preset.endpoint) ? 'none' : 'minimal' };
+  } else if (effort !== 'auto') {
+    body.reasoning = { effort };
+  }
+
+  const defaultHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    defaultHeaders.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
+  const headers = buildOpencodeSessionHeader(
+    preset.endpoint,
+    options.namespace,
+    preset.model,
+    mergedHeaders,
+  );
+
+  return {
+    url: resolveOpenAiResponsesUrl(preset.endpoint),
+    headers,
+    body: applyDirectBodyOverrides(body, preset),
+  };
+}
+
+function buildGeminiInteractionsRequest(
+  preset: ApiPresetConfig,
+  messages: readonly AiChatMessage[],
+  options: ProtocolRequestOptions,
+): ProtocolRequest {
+  const stream = options.stream ?? preset.stream;
+  const maxTokens = options.maxTokens ?? preset.maxTokens;
+  const apiKey = sanitizeHeaderValue(preset.apiKey);
+
+  const systemParts: string[] = [];
+  const input: Array<Record<string, unknown>> = [];
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      if (msg.content.trim().length > 0) systemParts.push(msg.content.trim());
+    } else if (msg.role === 'assistant') {
+      if (msg.content.trim().length > 0) {
+        input.push({ type: 'model_output', content: [{ type: 'text', text: msg.content }] });
+      }
+    } else {
+      input.push({ type: 'user_input', content: [{ type: 'text', text: msg.content }] });
+    }
+  }
+
+  const generationConfig: Record<string, unknown> = {};
+  if (maxTokens > 0) {
+    generationConfig.max_output_tokens = maxTokens;
+  }
+  const effort = resolveReasoningEffort(preset.reasoningEffort);
+  if (effort !== 'auto' && effort !== 'false') {
+    generationConfig.thinking_level = resolveGeminiThinkingLevel(effort, preset.model);
+  }
+
+  const body: Record<string, unknown> = {
+    model: preset.model.replace(/^models\//, ''),
+    input,
+    stream,
+    ...(systemParts.length > 0 ? { system_instruction: systemParts.join('\n\n') } : {}),
+    ...(Object.keys(generationConfig).length > 0 ? { generation_config: generationConfig } : {}),
+  };
+
+  const defaultHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    defaultHeaders['x-goog-api-key'] = apiKey;
+  }
+
+  const mergedHeaders = mergeHeaders(defaultHeaders, preset.customHeaders);
+  const headers = buildOpencodeSessionHeader(
+    preset.endpoint,
+    options.namespace,
+    preset.model,
+    mergedHeaders,
+  );
+
+  return {
+    url: resolveGeminiInteractionsUrl(preset.endpoint),
+    headers,
+    body: applyDirectBodyOverrides(body, preset),
+  };
+}
+
 function buildOpenAiRequest(
   preset: ApiPresetConfig,
   messages: readonly AiChatMessage[],
@@ -505,7 +868,7 @@ function buildOpenAiRequest(
   return {
     url: resolveOpenAiUrl(preset.endpoint),
     headers,
-    body,
+    body: applyDirectBodyOverrides(body, preset),
   };
 }
 
@@ -565,6 +928,7 @@ function buildAnthropicRequest(
   const defaultHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
     'anthropic-version': ANTHROPIC_VERSION,
+    'anthropic-dangerous-direct-browser-access': 'true',
   };
   if (apiKey) {
     defaultHeaders['x-api-key'] = apiKey;
@@ -581,7 +945,7 @@ function buildAnthropicRequest(
   return {
     url: resolveAnthropicUrl(preset.endpoint),
     headers,
-    body,
+    body: applyDirectBodyOverrides(body, preset),
   };
 }
 
@@ -664,19 +1028,100 @@ function buildGeminiRequest(
   return {
     url: resolveGeminiUrl(preset.endpoint, preset.model, stream),
     headers,
+    body: applyDirectBodyOverrides(body, preset),
+  };
+}
+
+/**
+ * Builds a TauriTavern backend proxy request targeting
+ * `/api/backends/chat-completions/generate` using the exact custom-connection contract.
+ */
+export function buildTavernProxyRequest(
+  preset: ApiPresetConfig,
+  messages: readonly AiChatMessage[],
+  options: TavernProxyRequestOptions = {},
+): ProtocolRequest {
+  const stream = options.stream ?? preset.stream;
+  const temperature = options.temperature ?? preset.temperature;
+  const maxTokens = options.maxTokens ?? preset.maxTokens;
+  const customApiFormat = resolveCustomApiFormat(preset);
+  const sanitizedKey = sanitizeHeaderValue(preset.apiKey);
+
+  const includeHeaders = buildCustomIncludeHeaderLines({
+    endpoint: preset.endpoint,
+    apiKey: sanitizedKey,
+    model: preset.model,
+    namespace: options.namespace,
+    requestHeadersRaw: preset.requestHeadersRaw,
+    customHeaders: preset.customHeaders,
+    includeBearerAuth: true,
+  });
+
+  const promptPostProcessing =
+    preset.promptPostProcessing !== undefined
+      ? preset.promptPostProcessing.trim()
+      : 'strict';
+
+  const body: Record<string, unknown> = {
+    messages: messages.map(m => ({ role: m.role, content: m.content })),
+    model: preset.model,
+    max_tokens: maxTokens,
+    temperature,
+    ...(options.topP !== undefined ? { top_p: options.topP } : {}),
+    stream,
+    chat_completion_source: 'custom',
+    type: 'quiet',
+    custom_api_format: customApiFormat,
+    group_names: [],
+    include_reasoning: false,
+    enable_web_search: false,
+    request_images: false,
+    ...(promptPostProcessing ? { custom_prompt_post_processing: promptPostProcessing } : {}),
+    preserve_multiple_system: preset.preserveMultipleSystem !== false,
+    ...(customApiFormat === 'claude_messages' || customApiFormat === 'gemini_generate_content'
+      ? { use_sysprompt: true }
+      : {}),
+    reverse_proxy: preset.endpoint,
+    proxy_password: sanitizedKey,
+    custom_url: sanitizedKey ? '' : preset.endpoint,
+    custom_include_headers: includeHeaders,
+    custom_include_body: preset.bodyParams ?? '',
+    custom_exclude_body: normalizeExcludeBodyForTavern(preset.excludeBodyParams),
+  };
+
+  const effort = resolveReasoningEffort(preset.reasoningEffort);
+  if (effort === 'false') {
+    body.reasoning_effort = isOpencodeGoEndpoint(preset.endpoint) ? 'none' : false;
+  } else if (effort !== 'auto') {
+    body.reasoning_effort = effort;
+  }
+
+  const headers = mergeHeaders(options.hostRequestHeaders ?? {}, {
+    'Content-Type': 'application/json',
+  });
+
+  return {
+    url: TAVERN_GENERATE_URL,
+    headers,
     body,
   };
 }
 
 /**
  * Builds the exact HTTP URL, headers, and JSON body for OpenAI/custom,
- * Anthropic, or Gemini endpoints.
+ * OpenAI Responses, Anthropic, Gemini generateContent, or Gemini Interactions endpoints.
  */
 export function buildProtocolRequest(
   preset: ApiPresetConfig,
   messages: readonly AiChatMessage[],
   options: ProtocolRequestOptions = {},
 ): ProtocolRequest {
+  if (preset.customApiFormat === 'openai_responses') {
+    return buildOpenAiResponsesRequest(preset, messages, options);
+  }
+  if (preset.customApiFormat === 'gemini_interactions') {
+    return buildGeminiInteractionsRequest(preset, messages, options);
+  }
   switch (preset.protocol) {
     case 'anthropic':
       return buildAnthropicRequest(preset, messages, options);
@@ -832,6 +1277,34 @@ export function parseProtocolJsonResponse(
   if (protocol === 'gemini') {
     let content = '';
     let reasoningContent = '';
+    const steps = Array.isArray(json.steps)
+      ? json.steps
+      : Array.isArray(json.outputs)
+        ? json.outputs
+        : null;
+    if (steps && !Array.isArray(json.candidates)) {
+      for (const step of steps) {
+        if (!isRecord(step)) continue;
+        if (step.type === 'model_output') {
+          content += textFromContent(step.content);
+        } else if (step.type === 'text' && typeof step.text === 'string') {
+          content += step.text;
+        }
+      }
+      const usage = extractUsageMetadata(json.usage);
+      const finishReason =
+        json.status === 'incomplete' || json.status === 'requires_continuation'
+          ? 'length'
+          : typeof json.status === 'string'
+            ? json.status
+            : undefined;
+      return {
+        content,
+        ...(usage ? { usage } : {}),
+        ...(finishReason ? { finishReason } : {}),
+      };
+    }
+
     const candidates = Array.isArray(json.candidates) ? json.candidates : [];
     const firstCandidate = isRecord(candidates[0]) ? candidates[0] : undefined;
     const candidateContent = isRecord(firstCandidate?.content) ? firstCandidate.content : undefined;
@@ -855,7 +1328,41 @@ export function parseProtocolJsonResponse(
     };
   }
 
-  // OpenAI / custom
+  // OpenAI / custom (supports both chat completions and Responses API payloads)
+  if (!Array.isArray(json.choices) && (Array.isArray(json.output) || typeof json.output_text === 'string')) {
+    let content = '';
+    let reasoningContent = '';
+    if (Array.isArray(json.output)) {
+      for (const item of json.output) {
+        if (!isRecord(item)) continue;
+        if (item.type === 'reasoning' && Array.isArray(item.summary)) {
+          for (const part of item.summary) {
+            if (isRecord(part) && typeof part.text === 'string') {
+              reasoningContent += part.text;
+            }
+          }
+        } else if (item.type === 'message' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (isRecord(part) && (part.type === 'output_text' || part.type === 'text') && typeof part.text === 'string') {
+              content += part.text;
+            }
+          }
+        }
+      }
+    }
+    if (!content && typeof json.output_text === 'string') {
+      content = json.output_text;
+    }
+    const usage = extractUsageMetadata(json.usage);
+    const finishReason = json.status === 'incomplete' ? 'length' : 'stop';
+    return {
+      content,
+      ...(reasoningContent ? { reasoningContent } : {}),
+      ...(usage ? { usage } : {}),
+      finishReason,
+    };
+  }
+
   const choices = Array.isArray(json.choices) ? json.choices : [];
   const firstChoice = isRecord(choices[0]) ? choices[0] : undefined;
   const message = isRecord(firstChoice?.message) ? firstChoice.message : undefined;

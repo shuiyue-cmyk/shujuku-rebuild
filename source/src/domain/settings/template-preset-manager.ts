@@ -24,6 +24,7 @@ import {
   isPlainRecord,
   isReservedIsolationCode,
   normalizeIsolationCode,
+  normalizeStoredTableLockBucket,
 } from './defaults';
 
 export const COMBINED_SETTINGS_BUNDLE_FORMAT = 'udb_v3_combined_settings';
@@ -55,7 +56,10 @@ function readAutoFillFromRecord(raw: unknown, fallback: AutoFillSettings): AutoF
         : typeof raw['autoUpdateEnabled'] === 'boolean'
           ? raw['autoUpdateEnabled']
           : fallback.enabled,
-    updateFrequency: readFiniteNonNegativeInt(raw['updateFrequency'], fallback.updateFrequency),
+    updateFrequency: readFiniteNonNegativeInt(
+      raw['updateFrequency'] ?? raw['autoUpdateFrequency'],
+      fallback.updateFrequency,
+    ),
     floorThreshold: readFiniteNonNegativeInt(
       raw['floorThreshold'] ?? raw['autoUpdateThreshold'],
       fallback.floorThreshold,
@@ -64,34 +68,23 @@ function readAutoFillFromRecord(raw: unknown, fallback: AutoFillSettings): AutoF
       raw['tokenThreshold'] ?? raw['autoUpdateTokenThreshold'],
       fallback.tokenThreshold,
     ),
-    minResponseLength: readFiniteNonNegativeInt(raw['minResponseLength'], fallback.minResponseLength),
-    skipFloors: readFiniteNonNegativeInt(raw['skipFloors'], fallback.skipFloors),
-    batchSize: Math.max(1, readFiniteNonNegativeInt(raw['batchSize'], fallback.batchSize)),
+    minResponseLength: readFiniteNonNegativeInt(
+      raw['minResponseLength'] ?? raw['tableFillMinResponseLength'],
+      fallback.minResponseLength,
+    ),
+    skipFloors: readFiniteNonNegativeInt(
+      raw['skipFloors'] ?? raw['skipUpdateFloors'],
+      fallback.skipFloors,
+    ),
+    batchSize: Math.max(
+      1,
+      readFiniteNonNegativeInt(raw['batchSize'] ?? raw['updateBatchSize'], fallback.batchSize),
+    ),
   };
 }
 
 function normalizeTableLockBucket(raw: unknown): TableLockBucket | null {
-  if (!isPlainRecord(raw)) return null;
-  const rowIds = Array.isArray(raw['rowIds'])
-    ? raw['rowIds'].filter((item): item is string => typeof item === 'string')
-    : [];
-  const colNames = Array.isArray(raw['colNames'])
-    ? raw['colNames'].filter((item): item is string => typeof item === 'string')
-    : [];
-  const cells: [string, string][] = [];
-  if (Array.isArray(raw['cells'])) {
-    for (const pair of raw['cells']) {
-      if (
-        Array.isArray(pair) &&
-        pair.length >= 2 &&
-        typeof pair[0] === 'string' &&
-        typeof pair[1] === 'string'
-      ) {
-        cells.push([pair[0], pair[1]]);
-      }
-    }
-  }
-  return { v: 2, rowIds, colNames, cells };
+  return normalizeStoredTableLockBucket(raw);
 }
 
 function createMutableProfileDraft(): MutableSettingsDraft['profiles'][string] {

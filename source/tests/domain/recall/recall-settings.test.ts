@@ -221,4 +221,22 @@ describe('recall-settings', () => {
     expect(isRecallReplacingPlotTasks(plotReplaceLocalActive)).toBe(true);
     expect(shouldPauseVectorAutoRecall(plotReplaceLocalActive)).toBe(true);
   });
+
+  it('omits uninterpolated $8 placeholder from DEFAULT_RECALL_DIRECTIVE and preserves provider credentials', () => {
+    expect(DEFAULT_RECALL_DIRECTIVE).not.toContain('$8');
+    expect(DEFAULT_RECALL_DIRECTIVE).toContain('{{recall}}');
+
+    const normalized = normalizeRecallSettings({
+      enabled: true,
+      provider: 'openrouter',
+      openrouterApiKey: 'sk-or-123',
+      openrouterModel: 'jev-test',
+      scoringContent: 'summary',
+    });
+    expect(normalized.provider).toBe('default_preset');
+    expect(normalized.providerRaw).toBe('openrouter');
+    expect(normalized.openrouterApiKey).toBe('sk-or-123');
+    expect(normalized.openrouterModel).toBe('jev-test');
+    expect(normalized.scoringContent).toBe('summary');
+  });
 });

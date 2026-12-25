@@ -208,16 +208,22 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     requestHeaders: preset.apiConfig.requestHeaders || '',
     nonPrefillSupport: preset.nonPrefillSupport === true,
     jsonFormatOutput: preset.jsonFormatOutput === true,
-    streamingEnabled: typeof cfg.streamingEnabled === 'boolean' ? cfg.streamingEnabled : undefined,
+    streamingEnabled: typeof cfg.streamingEnabled === 'boolean'
+      ? cfg.streamingEnabled
+      : typeof preset.streamingEnabled === 'boolean'
+        ? preset.streamingEnabled
+        : undefined,
     reasoningEffort: typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort
       ? cfg.reasoningEffort
-      : undefined,
+      : typeof preset.reasoningEffort === 'string' && preset.reasoningEffort
+        ? preset.reasoningEffort
+        : undefined,
     publicServiceMode: preset.publicServiceMode === true,
     customApiFormat: preset.apiConfig.customApiFormat || 'openai_compat',
     promptPostProcessing: normalizePromptPostProcessing(cfg.promptPostProcessing),
     preserveMultipleSystem: cfg.preserveMultipleSystem !== false,
     sendChannel: normalizeApiSendChannel(cfg.sendChannel),
-    extraPrompts: normalizeUiExtraPromptsConfig(cfg.extraPrompts),
+    extraPrompts: normalizeUiExtraPromptsConfig(cfg.extraPrompts ?? preset.extraPrompts),
     uniqueSessionHeaderEnabled,
     uniqueSessionHeaderName: savedUniqueHeaderName || (uniqueSessionHeaderEnabled ? DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU : ''),
   };

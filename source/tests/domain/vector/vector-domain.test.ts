@@ -3,12 +3,14 @@ import type { ISettingsDomain, SettingsSnapshot } from '@domain/contracts';
 import type { IRecallDomain } from '@domain/m4-contracts';
 import type { IExternalVectorFileStore, VectorMemoryConfig } from '@domain/m5-contracts';
 import {
+  createBrowserVectorFileStore,
   encodeFloat32Base64,
   normalizeVectorMemoryConfig,
   VectorDomainService,
   VectorHttpClient,
   VectorIndexStore,
 } from '@domain/vector';
+import { formatVectorApiErrors } from '../../../src/presentation-v2/composables/useVectorApiConfig';
 import { createEmptySheet, type TableCatalog } from '@core/table-model';
 
 function createChronicleCatalog(rows: readonly (readonly [string, string, string])[]): TableCatalog {
@@ -636,5 +638,83 @@ describe('VectorDomainService', () => {
     const s2 = await service.syncChronicleIndex({ chatId: 'c1', isolationKey: '', catalog });
     expect(s2.indexedRows).toBe(2);
     expect(s2.skippedRows).toBe(0);
+  });
+
+  it('persists and reloads scopes via browser storage fallback and clears persisted keys on clearScopeCache', async () => {
+    const rawStorage = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => rawStorage.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        rawStorage.set(key, value);
+      },
+      removeItem: (key: string) => {
+        rawStorage.delete(key);
+      },
+    };
+    const browserStore = createBrowserVectorFileStore({ storage, prefix: 'test_vec:' })!;
+    expect(browserStore).toBeDefined();
+
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({
+          index,
+          embedding: vectorForText(text),
+        })),
+      });
+    });
+
+    const { settings } = createFakeSettings({
+      enabled: true,
+      autoRetrieve: true,
+      embeddingEndpoint: 'https://api.example.com/v1',
+      embeddingModel: 'embed-v1',
+    });
+
+    const service1 = new VectorDomainService({
+      settings,
+      externalStore: browserStore,
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createChronicleCatalog([
+      ['r1', 'E001', '主角拾起银色怀表'],
+    ]);
+    const syncRes = await service1.syncChronicleIndex({ chatId: 'chat-persist', isolationKey: '', catalog });
+    expect(syncRes.ok).toBe(true);
+    expect(rawStorage.size).toBeGreaterThan(0);
+
+    // Reload into a brand-new VectorDomainService instance sharing the same storage
+    const service2 = new VectorDomainService({
+      settings,
+      externalStore: browserStore,
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const hydrated = await service2.hydrateScope('chat-persist', '');
+    expect(hydrated).toHaveLength(1);
+    expect(service2.getScopeChunks('chat-persist', '')).toHaveLength(1);
+    expect(hydrated[0]?.rowKey).toBe('r1');
+
+    // Clear scope deletes persisted keys too
+    service2.clearScopeCache('chat-persist', '');
+    await Promise.resolve();
+    expect(rawStorage.size).toBe(0);
+    expect(await service2.hydrateScope('chat-persist', '')).toHaveLength(0);
+  });
+});
+
+describe('formatVectorApiErrors', () => {
+  it('checks security errors before missing embeddingEndpoint fallback', () => {
+    const formatted = formatVectorApiErrors([
+      'embeddingEndpoint 不安全：仅允许 https:// 或本地 http://',
+      'embeddingEndpoint unsafe protocol http://evil.example',
+      '缺少 embeddingEndpoint',
+      '缺少 embeddingModel',
+      'rerankEndpoint 和 rerankModel 必须同时填写或同时留空',
+    ]);
+    expect(formatted[0]).toBe('embeddingEndpoint 不安全：仅允许 https:// 或本地 http://');
+    expect(formatted[1]).toBe('embeddingEndpoint unsafe protocol http://evil.example');
+    expect(formatted[2]).toBe('缺少“向量化URL”');
+    expect(formatted[3]).toBe('缺少“向量化模型名”');
+    expect(formatted[4]).toBe('“重排URL”和“重排模型名”需要同时填写，或者同时留空');
   });
 });

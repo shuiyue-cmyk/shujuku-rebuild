@@ -214,6 +214,17 @@ function syncPresetToDomain(raw: Record<string, any>): void {
   void bridge.runtime.services.plot.upsertPreset(normalized);
 }
 
+function syncActivePresetToDomain(nameOrId: string): void {
+  const bridge = getUiBridge();
+  if (!bridge) return;
+  const plotService = bridge.runtime.services.plot as {
+    setActivePreset?: (presetId: string) => Promise<boolean>;
+  };
+  if (typeof plotService.setActivePreset === 'function') {
+    void plotService.setActivePreset(nameOrId);
+  }
+}
+
 export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
   state: (): PlotPresetState => ({
     enabled: false,
@@ -289,6 +300,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         writePlotSettingsObj(plot);
       }
       this.refreshFromSettings();
+      syncActivePresetToDomain(this.activePresetName || this.defaultPresetName || 'builtin_time_recall');
       return true;
     },
 
@@ -298,6 +310,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         plot['lastUsedPresetName'] = '';
         writePlotSettingsObj(plot);
         this.refreshFromSettings();
+        syncActivePresetToDomain('builtin_time_recall');
         return true;
       }
       const idx = findPresetIndex(this.presets, name);
@@ -305,6 +318,7 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
       plot['lastUsedPresetName'] = this.presets[idx]!.name;
       writePlotSettingsObj(plot);
       this.refreshFromSettings();
+      syncActivePresetToDomain(this.presets[idx]!.name);
       return true;
     },
 

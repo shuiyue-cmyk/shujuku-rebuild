@@ -410,4 +410,53 @@ describe('ContinuationDomainService', () => {
     expect(afterDispose.status).toBe('paused');
     expect(afterDispose.stopReason).toBe('manual');
   });
+
+  it('persists outline edits via updateStageOutline and clears sessions + materials via clearAll', async () => {
+    const aiGateway = createMockAiGateway(() => makeCompletion('Directive'));
+    const domain = new ContinuationDomainService({ aiGateway });
+
+    domain.upsertMaterial({
+      id: 'mat-1',
+      moduleKey: 'world',
+      title: 'Lore',
+      content: 'Ancient tower',
+      updatedAt: 100,
+    });
+    const session = domain.createSession({
+      chatId: 'chat-edit',
+      seedOutlines: [makeOutline(0, 'Original Title', 2)],
+    });
+
+    const updated = domain.updateStageOutline(session.sessionId, {
+      stageIndex: 0,
+      title: 'Edited Title',
+      goal: 'Updated goal',
+      beats: ['Beat X', 'Beat Y', 'Beat Z'],
+      targetTurns: 3,
+      status: 'awaiting_review',
+    });
+    expect(updated.outlines[0]?.title).toBe('Edited Title');
+    expect(updated.outlines[0]?.targetTurns).toBe(3);
+    expect(domain.getSession(session.sessionId)?.outlines[0]?.beats).toEqual(['Beat X', 'Beat Y', 'Beat Z']);
+
+    const approved = domain.approveOutline(session.sessionId);
+    expect(approved.outlines[0]?.title).toBe('Edited Title');
+
+    const entered = createDeferred<void>();
+    const runPromise = domain.startOrResume(session.sessionId, async (_inst, signal) => {
+      entered.resolve();
+      await new Promise<void>((_, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cleared')), { once: true });
+      });
+      return { ok: true };
+    });
+    await entered.promise;
+
+    domain.clearAll();
+    await runPromise;
+
+    expect(domain.listSessions()).toHaveLength(0);
+    expect(domain.listMaterials()).toHaveLength(0);
+    expect(domain.getSession(session.sessionId)).toBeNull();
+  });
 });

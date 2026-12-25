@@ -1058,6 +1058,45 @@ export class TauriTavernHostGateway implements IHostGateway {
       }
     }
 
+    const win = this.resolveWindow();
+    const ctxWorldNames = ctx ? ctx['world_names'] : undefined;
+    if (Array.isArray(ctxWorldNames) && ctxWorldNames.length > 0) {
+      return ctxWorldNames.map(extractBookRawName).filter(name => name.trim().length > 0);
+    }
+    const winWorldNames = win ? win['world_names'] : undefined;
+    if (Array.isArray(winWorldNames) && winWorldNames.length > 0) {
+      return winWorldNames.map(extractBookRawName).filter(name => name.trim().length > 0);
+    }
+
+    if (ctx && getFn(ctx, 'getRequestHeaders') && typeof globalThis.fetch === 'function') {
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...this.getRequestHeaders(),
+        };
+        const response = await globalThis.fetch('/api/settings/get', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        });
+        if (response.ok) {
+          const payload: unknown = await response.json();
+          if (isRecord(payload)) {
+            const topNames = payload['world_names'];
+            if (Array.isArray(topNames)) {
+              return topNames.map(extractBookRawName).filter(name => name.trim().length > 0);
+            }
+            const worldInfo = isRecord(payload['worldInfo']) ? payload['worldInfo'] : null;
+            if (worldInfo && Array.isArray(worldInfo['world_names'])) {
+              return worldInfo['world_names'].map(extractBookRawName).filter(name => name.trim().length > 0);
+            }
+          }
+        }
+      } catch (error) {
+        this.logger.warn('[HostGateway] /api/settings/get listWorldbooks fallback failed:', errorMessage(error));
+      }
+    }
+
     return [];
   }
 
@@ -1096,9 +1135,29 @@ export class TauriTavernHostGateway implements IHostGateway {
         : isRecord(character['extensions'])
           ? character['extensions']
           : null;
-      const world = getOwnString(extObj, 'world');
-      if (world && world.trim().length > 0) {
-        return { primary: world.trim(), additional: [] };
+      const worldRaw = getOwnString(extObj, 'world');
+      const primary = worldRaw && worldRaw.trim().length > 0 ? worldRaw.trim() : null;
+      const additionalCandidates: unknown[] = [];
+      for (const source of [extObj, dataObj, character]) {
+        if (!source) continue;
+        for (const key of ['extra_books', 'additional_books', 'worldbook_additional', 'extraBooks']) {
+          const val = source[key];
+          if (Array.isArray(val)) {
+            additionalCandidates.push(...val);
+          }
+        }
+      }
+      const seen = new Set<string>(primary ? [primary] : []);
+      const additional: string[] = [];
+      for (const item of additionalCandidates) {
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        additional.push(trimmed);
+      }
+      if (primary !== null || additional.length > 0) {
+        return { primary, additional };
       }
     }
 
@@ -1340,6 +1399,171 @@ export class TauriTavernHostGateway implements IHostGateway {
     }
 
     this.logger.warn('[HostGateway] deleteWorldbookEntries is unavailable.');
+    return false;
+  }
+
+  setExtensionPrompt(key: string, value: string, position = 1, depth = 4): void {
+    const trimmedKey = key.trim();
+    if (!trimmedKey) return;
+    const ctx = this.resolveContext();
+    const ctxFn = getFn(ctx, 'setExtensionPrompt');
+    if (ctx && ctxFn) {
+      try {
+        ctxFn.call(ctx, trimmedKey, value, position, depth);
+        return;
+      } catch (error) {
+        this.logger.warn(`[HostGateway] setExtensionPrompt("${trimmedKey}") failed:`, errorMessage(error));
+        return;
+      }
+    }
+    const win = this.resolveWindow();
+    const winFn = getFn(win, 'setExtensionPrompt');
+    if (win && winFn) {
+      try {
+        winFn.call(win, trimmedKey, value, position, depth);
+      } catch (error) {
+        this.logger.warn(`[HostGateway] window.setExtensionPrompt("${trimmedKey}") failed:`, errorMessage(error));
+      }
+    }
+  }
+
+  async createWorldbook(
+    bookName: string,
+    entries: readonly Partial<WorldbookEntryRecord>[] = [],
+  ): Promise<boolean> {
+    const trimmedName = bookName.trim();
+    if (!trimmedName) return false;
+
+    const helper = this.resolveTavernHelper();
+    const createLorebookFn = getFn(helper, 'createLorebook');
+    if (helper && createLorebookFn) {
+      try {
+        await createLorebookFn.call(helper, trimmedName);
+        if (entries.length > 0) {
+          return await this.createWorldbookEntries(trimmedName, entries);
+        }
+        return true;
+      } catch (error) {
+        this.logger.warn(`[HostGateway] createLorebook("${trimmedName}") failed:`, errorMessage(error));
+        return false;
+      }
+    }
+
+    const createWorldbookFn = getFn(helper, 'createWorldbook');
+    if (helper && createWorldbookFn) {
+      try {
+        await createWorldbookFn.call(helper, trimmedName, entries.map(toFlatLorebookEntry));
+        return true;
+      } catch (error) {
+        this.logger.warn(`[HostGateway] createWorldbook("${trimmedName}") failed:`, errorMessage(error));
+        return false;
+      }
+    }
+
+    const ctx = this.resolveContext();
+    const saveFn = getFn(ctx, 'saveWorldInfo');
+    if (ctx && saveFn) {
+      const nativeEntries: Record<string, unknown> = {};
+      let nextUid = 0;
+      for (const entry of entries) {
+        const uid = entry.uid !== undefined ? entry.uid : nextUid++;
+        if (typeof uid === 'number' && Number.isInteger(uid) && uid >= nextUid) {
+          nextUid = uid + 1;
+        }
+        nativeEntries[String(uid)] = {
+          ...buildNativeEntryDefaults(),
+          ...toNativeEntryPatch(entry),
+          uid,
+        };
+      }
+      try {
+        await saveFn.call(ctx, trimmedName, { entries: nativeEntries });
+        return true;
+      } catch (error) {
+        this.logger.warn(`[HostGateway] native saveWorldInfo("${trimmedName}") failed (createWorldbook):`, errorMessage(error));
+        return false;
+      }
+    }
+
+    this.logger.warn('[HostGateway] createWorldbook is unavailable.');
+    return false;
+  }
+
+  async bindWorldbookToCharacter(bookName: string): Promise<boolean> {
+    const trimmedName = bookName.trim();
+    if (!trimmedName) return false;
+
+    const current = await this.getCharacterWorldbookBinding();
+    if (current.primary === trimmedName || current.additional.includes(trimmedName)) {
+      return true;
+    }
+    const nextAdditional = [...current.additional, trimmedName];
+
+    const helper = this.resolveTavernHelper();
+    const rebindFn = getFn(helper, 'rebindCharWorldbooks');
+    if (helper && rebindFn) {
+      try {
+        await rebindFn.call(helper, 'current', {
+          primary: current.primary,
+          additional: nextAdditional,
+        });
+        return true;
+      } catch (error) {
+        this.logger.warn(`[HostGateway] rebindCharWorldbooks("${trimmedName}") failed:`, errorMessage(error));
+        return false;
+      }
+    }
+
+    const setCharLorebooksFn = getFn(helper, 'setCharLorebooks');
+    if (helper && setCharLorebooksFn) {
+      try {
+        await setCharLorebooksFn.call(helper, {
+          primary: current.primary,
+          additional: nextAdditional,
+        });
+        return true;
+      } catch (error) {
+        this.logger.warn(`[HostGateway] setCharLorebooks("${trimmedName}") failed:`, errorMessage(error));
+        return false;
+      }
+    }
+
+    const ctx = this.resolveContext();
+    const character = this.resolveRawCharacterObject();
+    if (character) {
+      const dataObj = isRecord(character['data']) ? character['data'] : null;
+      const extObj = dataObj && isRecord(dataObj['extensions'])
+        ? dataObj['extensions']
+        : isRecord(character['extensions'])
+          ? character['extensions']
+          : null;
+      const writeExtFn = getFn(ctx, 'writeExtensionField');
+      if (ctx && writeExtFn) {
+        try {
+          await writeExtFn.call(ctx, this.getCharacterId(), 'extra_books', nextAdditional);
+          if (extObj) {
+            extObj['extra_books'] = nextAdditional;
+          }
+          return true;
+        } catch (error) {
+          this.logger.warn(`[HostGateway] writeExtensionField extra_books failed:`, errorMessage(error));
+          return false;
+        }
+      }
+      const saveCharFn = getFn(ctx, 'saveCharacter');
+      if (ctx && saveCharFn && extObj) {
+        try {
+          extObj['extra_books'] = nextAdditional;
+          await saveCharFn.call(ctx);
+          return true;
+        } catch (error) {
+          this.logger.warn(`[HostGateway] saveCharacter extra_books failed:`, errorMessage(error));
+          return false;
+        }
+      }
+    }
+
+    this.logger.warn('[HostGateway] bindWorldbookToCharacter is unavailable.');
     return false;
   }
 }

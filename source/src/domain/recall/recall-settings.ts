@@ -5,12 +5,43 @@
  * Pure functions and constants only. Zero global mutable state, zero legacy imports.
  */
 
+import type { ApiPresetConfig } from '../contracts';
 import type {
   ChronicleRecallSettings,
   RecallEngineType,
   RecallMode,
   RecallProvider,
 } from '../m4-contracts';
+
+export type ExtendedRecallProvider = RecallProvider | 'openrouter';
+export type RecallScoringContent = 'summary' | 'full';
+
+export interface RecallSettingsExtras {
+  readonly providerRaw?: ExtendedRecallProvider;
+  readonly endpoint?: string;
+  readonly apiKey?: string;
+  readonly model?: string;
+  readonly scoringContent?: RecallScoringContent;
+  readonly customUrl?: string;
+  readonly customApiUrl?: string;
+  readonly customApiKey?: string;
+  readonly customModel?: string;
+  readonly siliconflowApiKey?: string;
+  readonly siliconflowModel?: string;
+  readonly openrouterApiKey?: string;
+  readonly openrouterModel?: string;
+  readonly aihubmixApiKey?: string;
+  readonly aihubmixModel?: string;
+}
+
+export type ExtendedChronicleRecallSettings = ChronicleRecallSettings & RecallSettingsExtras;
+
+const SILICONFLOW_DECISION_URL = 'https://api.siliconflow.cn/v1/systemone';
+const OPENROUTER_DECISION_URL = 'https://openrouter.ai/api/alpha/decisions';
+const AIHUBMIX_DECISION_URL = 'https://aihubmix.com/v1/systemone';
+const DEFAULT_SILICONFLOW_MODEL = 'SemIf';
+const DEFAULT_OPENROUTER_MODEL = '~typesafe/jev-latest';
+const DEFAULT_AIHUBMIX_MODEL = 'jev-latest';
 
 export const DEFAULT_LOCAL_FIXED_COUNT = 5;
 export const DEFAULT_MAX_RECALL_COUNT = 20;
@@ -36,12 +67,8 @@ export const MIN_RECALL_MAX_RETRIES = 0;
 export const MAX_RECALL_MAX_RETRIES = 5;
 
 export const DEFAULT_RECALL_DIRECTIVE = [
-  '以下是用户的本轮输入：',
-  '<本轮用户输入>',
-  '$8',
-  '</本轮用户输入>',
-  '',
-  '以下编码是与本轮剧情相关的既定事实记忆的索引编码，按时间先后排列。请参考这些过去的记忆保持剧情连续性，不要在正文里直接引用编码：',
+  '根据本轮用户输入筛选最相关的既定事实记忆，按时间先后排列其索引编码。',
+  '请参考这些过去的记忆保持剧情连续性，不要在正文里直接引用编码：',
   '{{recall}}',
 ].join('\n');
 
@@ -123,7 +150,7 @@ export function createDefaultRecallSettings(): ChronicleRecallSettings {
  * Normalizes untrusted recall settings from either vnext or legacy
  * `decisionRecallSettings` payloads, clamping all numeric fields safely.
  */
-export function normalizeRecallSettings(raw: unknown): ChronicleRecallSettings {
+export function normalizeRecallSettings(raw: unknown): ExtendedChronicleRecallSettings {
   const source: Record<string, unknown> = isRecord(raw) ? raw : {};
 
   const maxRecallRaw = isProvided(source['maxRecallCount'])
@@ -136,8 +163,28 @@ export function normalizeRecallSettings(raw: unknown): ChronicleRecallSettings {
     ?? DEFAULT_RECALL_DIRECTIVE;
 
   const presetId = readNonEmptyString(source['presetId']);
+  const rawProviderStr = readNonEmptyString(source['provider']);
+  const providerRaw: ExtendedRecallProvider | undefined =
+    rawProviderStr === 'openrouter' ? 'openrouter' : undefined;
 
-  const normalized: ChronicleRecallSettings = {
+  const customUrl = readNonEmptyString(source['customUrl']) ?? readNonEmptyString(source['customApiUrl']);
+  const customApiKey = readNonEmptyString(source['customApiKey']);
+  const customModel = readNonEmptyString(source['customModel']);
+  const siliconflowApiKey = readNonEmptyString(source['siliconflowApiKey']);
+  const siliconflowModel = readNonEmptyString(source['siliconflowModel']);
+  const openrouterApiKey = readNonEmptyString(source['openrouterApiKey']);
+  const openrouterModel = readNonEmptyString(source['openrouterModel']);
+  const aihubmixApiKey = readNonEmptyString(source['aihubmixApiKey']);
+  const aihubmixModel = readNonEmptyString(source['aihubmixModel']);
+  const endpoint = readNonEmptyString(source['endpoint']);
+  const apiKey = readNonEmptyString(source['apiKey']);
+  const model = readNonEmptyString(source['model']);
+  const scoringContent: RecallScoringContent | undefined =
+    source['scoringContent'] === 'summary' || source['scoringContent'] === 'full'
+      ? source['scoringContent']
+      : undefined;
+
+  const normalized: ExtendedChronicleRecallSettings = {
     enabled: source['enabled'] === true,
     engine: normalizeEngine(source['engine']),
     mode: normalizeMode(source['mode']),
@@ -187,9 +234,80 @@ export function normalizeRecallSettings(raw: unknown): ChronicleRecallSettings {
     ),
     customDirective,
     ...(presetId !== undefined ? { presetId } : {}),
+    ...(providerRaw !== undefined ? { providerRaw } : {}),
+    ...(endpoint !== undefined ? { endpoint } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(scoringContent !== undefined ? { scoringContent } : {}),
+    ...(customUrl !== undefined ? { customUrl, customApiUrl: customUrl } : {}),
+    ...(customApiKey !== undefined ? { customApiKey } : {}),
+    ...(customModel !== undefined ? { customModel } : {}),
+    ...(siliconflowApiKey !== undefined ? { siliconflowApiKey } : {}),
+    ...(siliconflowModel !== undefined ? { siliconflowModel } : {}),
+    ...(openrouterApiKey !== undefined ? { openrouterApiKey } : {}),
+    ...(openrouterModel !== undefined ? { openrouterModel } : {}),
+    ...(aihubmixApiKey !== undefined ? { aihubmixApiKey } : {}),
+    ...(aihubmixModel !== undefined ? { aihubmixModel } : {}),
   };
 
   return normalized;
+}
+
+/**
+ * Resolves an explicit `ApiPresetConfig` override for model recall when
+ * custom/provider endpoint credentials are configured. Returns `undefined`
+ * to fall back to the active recall API preset.
+ */
+export function buildRecallPresetOverride(
+  settings: ExtendedChronicleRecallSettings,
+): ApiPresetConfig | undefined {
+  const effectiveProvider = settings.providerRaw ?? settings.provider;
+  let endpoint = settings.endpoint?.trim() ?? '';
+  let apiKey = settings.apiKey?.trim() ?? '';
+  let model = settings.model?.trim() ?? '';
+
+  if (effectiveProvider === 'siliconflow') {
+    endpoint = endpoint || SILICONFLOW_DECISION_URL;
+    apiKey = settings.siliconflowApiKey?.trim() || apiKey;
+    model = settings.siliconflowModel?.trim() || model || DEFAULT_SILICONFLOW_MODEL;
+  } else if (effectiveProvider === 'openrouter') {
+    endpoint = endpoint || OPENROUTER_DECISION_URL;
+    apiKey = settings.openrouterApiKey?.trim() || apiKey;
+    model = settings.openrouterModel?.trim() || model || DEFAULT_OPENROUTER_MODEL;
+  } else if (effectiveProvider === 'aihubmix') {
+    endpoint = endpoint || AIHUBMIX_DECISION_URL;
+    apiKey = settings.aihubmixApiKey?.trim() || apiKey;
+    model = settings.aihubmixModel?.trim() || model || DEFAULT_AIHUBMIX_MODEL;
+  } else if (effectiveProvider === 'custom') {
+    endpoint = settings.customUrl?.trim() || settings.customApiUrl?.trim() || endpoint;
+    apiKey = settings.customApiKey?.trim() || apiKey;
+    model = settings.customModel?.trim() || model;
+  } else {
+    return undefined;
+  }
+
+  if (!endpoint || !model) {
+    return undefined;
+  }
+
+  return {
+    id: `recall:${effectiveProvider}`,
+    name: `Chronicle Recall (${effectiveProvider})`,
+    protocol: 'openai',
+    endpoint,
+    apiKey,
+    model,
+    stream: false,
+    reasoningEffort: 'false',
+    temperature: 0,
+    maxTokens: 512,
+    contextLimitTokens: 0,
+    maxConcurrency: Math.max(1, Math.floor(settings.concurrency || 1)),
+    rateLimitRpm: 0,
+    customHeaders: {},
+    extraPrompts: { scopeGuardTargets: [], safetyReviewTargets: [] },
+    sendChannel: 'direct',
+  };
 }
 
 /** True when the master recall switch is enabled. */

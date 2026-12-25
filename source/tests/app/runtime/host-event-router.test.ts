@@ -752,4 +752,139 @@ describe('HostEventRouter', () => {
     expect(h2.router.getGenerationState().wasStoppedByUser).toBe(false);
     expect(h2.router.getGenerationState().lastGenerationType).toBeNull();
   });
+
+  it('GENERATION_AFTER_COMMANDS ignores dryRun/quiet/impersonate/agentResume, deduplicates pre-gen, injects prompts, and pauses continuations on CHAT_CHANGED', async () => {
+    const completionCompat = {
+      setTurnPromptInjection: vi.fn(),
+      setTurnBlockedWorldbookKeys: vi.fn(),
+      clearTurnInjections: vi.fn(),
+    };
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '回顾一下我们刚才的约定。' }],
+      standaloneRecall: true,
+    });
+    const setExtensionPrompt = vi.fn();
+    h.host.setExtensionPrompt = setExtensionPrompt;
+    vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
+      status: 'ok',
+      engine: 'local',
+      selected: [],
+      codes: ['AM0001'],
+      formattedBlock: '<recall>AM0001</recall>',
+      durationMs: 2,
+    });
+    vi.mocked(h.continuation.listSessions).mockReturnValue([
+      {
+        sessionId: 'sess_1',
+        chatId: 'chat_001',
+        status: 'running',
+        currentStageIndex: 0,
+        currentTurnInStage: 0,
+        totalTurnsCompleted: 0,
+        maxStages: 1,
+        maxDurationMs: 1000,
+        startedAt: 1,
+        outlines: [],
+        turnLogs: [],
+      },
+    ]);
+
+    const router = new HostEventRouter({
+      host: h.host,
+      table: h.table,
+      settings: h.settings,
+      worldbook: h.worldbook,
+      recall: h.recall,
+      plot: h.plot,
+      vector: h.vector,
+      optimization: h.optimization,
+      continuation: h.continuation,
+      epochGuard: h.epochGuard,
+      tracer: h.tracer,
+      completionCompat,
+      timer: h.timer,
+      sleep: async () => {},
+    });
+    router.start();
+
+    // Ignored triggers
+    await router.handleGenerationAfterCommands('normal', {}, true);
+    await router.handleGenerationAfterCommands('quiet');
+    await router.handleGenerationAfterCommands('impersonate');
+    await router.handleGenerationAfterCommands({ agentResume: true });
+    expect(h.recall.runRecall).not.toHaveBeenCalled();
+
+    // Valid pre-gen trigger
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    // Deduped when MESSAGE_SENT also fires in same turn
+    await router.handleMessageSent(0);
+
+    expect(h.recall.runRecall).toHaveBeenCalledTimes(1);
+    expect(setExtensionPrompt).toHaveBeenCalledWith('udb_recall', '<recall>AM0001</recall>', 1, 4);
+    expect(completionCompat.setTurnPromptInjection).toHaveBeenCalledWith('<recall>AM0001</recall>');
+
+    // CHAT_CHANGED pauses running continuation sessions and clears extension prompts
+    await router.handleChatChanged('chat_002');
+    expect(h.continuation.pause).toHaveBeenCalledWith('sess_1');
+    expect(completionCompat.clearTurnInjections).toHaveBeenCalled();
+    expect(setExtensionPrompt).toHaveBeenCalledWith('udb_recall', '');
+    expect(setExtensionPrompt).toHaveBeenCalledWith('udb_plot', '');
+
+    router.dispose();
+  });
+
+  it('GENERATION_ENDED writes back optimized content and resolves worldbookConfig target=character', async () => {
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: 'Hi' },
+        { name: 'AI', is_user: false, mes: '原始回复内容长度足够触发优化。' },
+      ],
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: snap => ({
+        ...snap,
+        profile: {
+          ...snap.profile,
+          autoFill: {
+            enabled: true,
+            updateFrequency: 1,
+            floorThreshold: 0,
+            tokenThreshold: 0,
+            minResponseLength: 5,
+            skipFloors: 0,
+            batchSize: 1,
+          },
+          sections: {
+            ...snap.profile.sections,
+            worldbookConfig: { autoSync: true, targetBook: 'character' },
+          },
+        },
+      }),
+    });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValueOnce({
+      status: 'ok',
+      originalContent: '原始回复内容长度足够触发优化。',
+      candidates: [],
+      selectedContent: '润色后的回复内容。',
+    });
+    h.router.start();
+
+    await h.router.handleGenerationEnded();
+
+    expect(h.worldbook.syncCatalogToWorldbook).toHaveBeenCalledWith(
+      expect.anything(),
+      'main_wb',
+      expect.objectContaining({ isolationKey: h.settings.getActiveIsolationCode() }),
+    );
+    expect(h.host.setChatMessages).toHaveBeenCalledWith(
+      [
+        { name: 'User', is_user: true, mes: 'Hi' },
+        { name: 'AI', is_user: false, mes: '润色后的回复内容。' },
+      ],
+      { refresh: 'affected' },
+    );
+    expect(h.router.getGenerationState().lastAutoFillEchoFingerprint).toBe(
+      `1:${'润色后的回复内容。'.length}:润色后的回复内容。`,
+    );
+  });
 });

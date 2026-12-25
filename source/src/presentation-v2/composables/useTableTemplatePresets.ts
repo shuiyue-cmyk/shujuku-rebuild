@@ -1,4 +1,6 @@
 import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
+import type { TableCatalog } from '../../core/table-model';
+import type { ApplyTemplateCatalogOptions, ApplyTemplateCatalogResult } from '../../domain/table/table-domain';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
@@ -6,6 +8,66 @@ import { ensureTemplateRecoveryReady_ACU } from './useTemplateRecoveryGuard';
 import { promptFollowGlobalAfterSetDefault_ACU, runFollowGlobalTemplateFlow_ACU } from './templateFollowGlobalFlow';
 import { applyTemplateWithDestructiveConfirm_ACU } from './template-destructive-confirm';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
+
+interface TemplateApplicableTableDomain {
+  applyTemplateCatalog(
+    templateCatalog: TableCatalog,
+    options?: ApplyTemplateCatalogOptions,
+  ): Promise<ApplyTemplateCatalogResult>;
+}
+
+function hasApplyTemplateCatalog(table: unknown): table is TemplateApplicableTableDomain {
+  return (
+    table !== null
+    && typeof table === 'object'
+    && 'applyTemplateCatalog' in table
+    && typeof (table as Record<string, unknown>)['applyTemplateCatalog'] === 'function'
+  );
+}
+
+function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
+  if (!rawJson || !rawJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (!Object.keys(record).some(key => key.startsWith('sheet_'))) return null;
+    if (!record['mate'] || typeof record['mate'] !== 'object') {
+      return {
+        mate: {
+          type: 'chatSheets',
+          version: 1,
+          updateConfigUiSentinel: -1,
+          globalInjectionConfig: {
+            readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+            wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          },
+        },
+        ...record,
+      } as TableCatalog;
+    }
+    return record as TableCatalog;
+  } catch {
+    return null;
+  }
+}
+
+async function applyLiveTemplateJson(rawJson: string): Promise<void> {
+  const bridge = getUiBridge();
+  if (!bridge) return;
+  const tableDomain = bridge.runtime.services.table;
+  if (
+    !tableDomain.isSqlReadReady()
+    || bridge.runtime.services.host.getChatLength() === 0
+    || !hasApplyTemplateCatalog(tableDomain)
+  ) {
+    return;
+  }
+  const parsedCatalog = parseTemplateCatalogJson(rawJson);
+  if (parsedCatalog) {
+    await tableDomain.applyTemplateCatalog(parsedCatalog, { preserveExistingRows: true });
+  }
+}
 
 export type TemplateScope = 'global' | 'chat' | 'runtime';
 
@@ -245,6 +307,13 @@ export function useTableTemplatePresets() {
       if (!result || result.saved === false) {
         throw new Error(result?.error || '全局模板预设切换失败。');
       }
+      if (!readChatOverrideForCurrentChat().overridden) {
+        const snapshot = settings.getSnapshot();
+        const rawJson = normalized
+          ? snapshot.templatePresets[normalized]?.templateJson ?? ''
+          : settings.getActiveTemplateJson();
+        await applyLiveTemplateJson(rawJson);
+      }
       message.value = null;
       if (readChatOverrideForCurrentChat().overridden) {
         await promptFollowGlobalAfterSetDefault_ACU({
@@ -299,6 +368,11 @@ export function useTableTemplatePresets() {
       if (!result || result.saved === false) {
         throw new Error(result?.error || '当前聊天模板预设切换失败。');
       }
+      const snapshot = settings.getSnapshot();
+      const rawJson = normalized
+        ? snapshot.templatePresets[normalized]?.templateJson ?? ''
+        : settings.getActiveTemplateJson();
+      await applyLiveTemplateJson(rawJson);
       message.value = null;
     });
   }
@@ -349,6 +423,7 @@ export function useTableTemplatePresets() {
           profile.sections.chatTemplateOverrides = map;
         });
       }
+      await applyLiveTemplateJson(templateJson);
       message.value = null;
       toast.success(`模板已保存并切换为「${finalName}」。`, { muteable: false });
     });

@@ -255,7 +255,9 @@ export class CompletionCompatController implements Disposable {
   private evalContext = new TemplateEvalContext();
   private currentMainApi: string | null = null;
   private turnMainApi: string | null = null;
+  private pendingTurnPromptInjection: string | null = null;
   private pendingBlockedWorldbookKeys: ReadonlySet<string> | null = null;
+  private turnBlockedKeysExplicit = false;
   private running = false;
   private disposed = false;
 
@@ -312,7 +314,38 @@ export class CompletionCompatController implements Disposable {
 
     this.evalContext.clear();
     this.turnMainApi = null;
+    this.pendingTurnPromptInjection = null;
     this.pendingBlockedWorldbookKeys = null;
+    this.turnBlockedKeysExplicit = false;
+  }
+
+  setTurnPromptInjection(text: string | null): void {
+    if (this.disposed) return;
+    if (typeof text === 'string' && text.trim().length > 0) {
+      this.pendingTurnPromptInjection = text.trim();
+    } else {
+      this.pendingTurnPromptInjection = null;
+    }
+  }
+
+  setTurnBlockedWorldbookKeys(keys: ReadonlySet<string>): void {
+    if (this.disposed) return;
+    this.pendingBlockedWorldbookKeys = new Set(keys);
+    this.turnBlockedKeysExplicit = true;
+  }
+
+  clearTurnInjections(): void {
+    this.pendingTurnPromptInjection = null;
+    this.pendingBlockedWorldbookKeys = null;
+    this.turnBlockedKeysExplicit = false;
+  }
+
+  getPendingTurnPromptInjection(): string | null {
+    return this.pendingTurnPromptInjection;
+  }
+
+  getPendingBlockedWorldbookKeys(): ReadonlySet<string> | null {
+    return this.pendingBlockedWorldbookKeys;
   }
 
   isRunning(): boolean {
@@ -342,9 +375,15 @@ export class CompletionCompatController implements Disposable {
       if (this.disposed) return;
       const effectiveMode = this.resolveEffectiveMainApi();
       this.turnMainApi = effectiveMode;
-      this.pendingBlockedWorldbookKeys = null;
+      if (!this.turnBlockedKeysExplicit) {
+        this.pendingBlockedWorldbookKeys = null;
+      }
 
-      if (effectiveMode === 'textgenerationwebui' && this.resolveBlockedWorldbookEntries) {
+      if (
+        effectiveMode === 'textgenerationwebui'
+        && !this.turnBlockedKeysExplicit
+        && this.resolveBlockedWorldbookEntries
+      ) {
         try {
           const blocked = await this.resolveBlockedWorldbookEntries();
           if (this.disposed || this.hasTurnModeChanged()) return;
@@ -438,7 +477,9 @@ export class CompletionCompatController implements Disposable {
     if (!next) return;
     this.currentMainApi = next;
     if (previous !== null && previous !== next) {
-      this.pendingBlockedWorldbookKeys = null;
+      if (!this.turnBlockedKeysExplicit) {
+        this.pendingBlockedWorldbookKeys = null;
+      }
     }
   }
 
@@ -446,7 +487,9 @@ export class CompletionCompatController implements Disposable {
     if (this.disposed) return;
     this.evalContext = new TemplateEvalContext();
     this.turnMainApi = this.resolveEffectiveMainApi();
-    this.pendingBlockedWorldbookKeys = null;
+    if (!this.turnBlockedKeysExplicit) {
+      this.pendingBlockedWorldbookKeys = null;
+    }
   }
 
   private isChatCompletionMode(): boolean {
@@ -460,10 +503,14 @@ export class CompletionCompatController implements Disposable {
   private handleWorldInfoEntriesLoaded(books: unknown): void {
     if (this.disposed || !isRecord(books)) return;
     if (this.hasTurnModeChanged()) return;
-    if (this.resolveEffectiveMainApi() !== 'textgenerationwebui') return;
 
+    const api = this.resolveEffectiveMainApi();
     let blocked = this.pendingBlockedWorldbookKeys;
-    if (!blocked && this.resolveBlockedWorldbookEntries) {
+    if (
+      (!blocked || blocked.size === 0)
+      && api === 'textgenerationwebui'
+      && this.resolveBlockedWorldbookEntries
+    ) {
       try {
         const result = this.resolveBlockedWorldbookEntries();
         if (!isPromiseLike(result)) {
@@ -477,6 +524,7 @@ export class CompletionCompatController implements Disposable {
       }
     }
     if (!blocked || blocked.size === 0) return;
+    if (api !== 'textgenerationwebui' && api !== 'openai' && api !== null) return;
 
     const payload = books as LoadedWorldbooksPayload;
     for (const entries of [
@@ -505,6 +553,25 @@ export class CompletionCompatController implements Disposable {
     const messages = request['messages'];
     if (!Array.isArray(messages)) return;
 
+    if (this.pendingTurnPromptInjection) {
+      const injection = this.pendingTurnPromptInjection;
+      this.pendingTurnPromptInjection = null;
+      const alreadyPresent = messages.some(
+        (m) => isRecord(m) && typeof m['content'] === 'string' && m['content'].includes(injection),
+      );
+      if (!alreadyPresent) {
+        let insertIndex = messages.length;
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const candidate = messages[i];
+          if (isRecord(candidate) && candidate['role'] === 'user') {
+            insertIndex = i;
+            break;
+          }
+        }
+        messages.splice(insertIndex, 0, { role: 'system', content: injection });
+      }
+    }
+
     for (const msg of messages) {
       if (!isRecord(msg)) continue;
       const content = msg['content'];
@@ -519,10 +586,19 @@ export class CompletionCompatController implements Disposable {
 
     const prompt = request['prompt'];
     if (typeof prompt === 'string') {
-      // Non-OpenAI textgen modes (e.g. textgenerationwebui) deliver a single prompt string.
-      if (hasTemplateSyntax(prompt)) {
-        request['prompt'] = this.evaluateText(prompt);
+      let nextPrompt = prompt;
+      if (this.pendingTurnPromptInjection) {
+        const injection = this.pendingTurnPromptInjection;
+        this.pendingTurnPromptInjection = null;
+        if (!nextPrompt.includes(injection)) {
+          nextPrompt = nextPrompt.length > 0 ? `${nextPrompt}\n\n${injection}` : injection;
+        }
       }
+      // Non-OpenAI textgen modes (e.g. textgenerationwebui) deliver a single prompt string.
+      if (hasTemplateSyntax(nextPrompt)) {
+        nextPrompt = this.evaluateText(nextPrompt);
+      }
+      request['prompt'] = nextPrompt;
       return;
     }
 

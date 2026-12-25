@@ -236,20 +236,51 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
             copy = 'kept';
           }
         } else {
-          // Host gateway does not yet expose book-level create+attach directly;
-          // report unavailable binding cleanly so user can attach in host UI.
-          results.push({
-            sourceName,
-            targetName,
-            copy: 'failed',
-            binding: 'unavailable',
-            reason: '当前运行时暂不支持自动复制并挂载世界书',
-          });
-          continue;
+          if (typeof host.createWorldbook !== 'function') {
+            results.push({
+              sourceName,
+              targetName,
+              copy: 'failed',
+              binding: 'unavailable',
+              reason: '当前运行时暂不支持自动复制并挂载世界书',
+            });
+            continue;
+          }
+          const sourceEntries = await host.getWorldbookEntries(sourceName);
+          const created = await host.createWorldbook(targetName, sourceEntries);
+          if (!created) {
+            results.push({
+              sourceName,
+              targetName,
+              copy: 'failed',
+              binding: 'skipped',
+              reason: '创建副本世界书失败',
+            });
+            continue;
+          }
+          copy = 'created';
         }
 
         if (attached.has(targetName)) {
           binding = 'already';
+        } else if (typeof host.bindWorldbookToCharacter === 'function') {
+          try {
+            const ok = await host.bindWorldbookToCharacter(targetName);
+            binding = ok ? 'bound' : 'unavailable';
+            if (ok) {
+              attached.add(targetName);
+            }
+          } catch (bindError: unknown) {
+            binding = 'failed';
+            results.push({
+              sourceName,
+              targetName,
+              copy,
+              binding,
+              reason: bindError instanceof Error ? bindError.message : String(bindError),
+            });
+            continue;
+          }
         }
         results.push({ sourceName, targetName, copy, binding });
       }

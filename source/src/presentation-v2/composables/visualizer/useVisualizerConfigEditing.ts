@@ -14,7 +14,7 @@ import {
   getSummaryIndexColumnIndex,
   isSummaryOrChronicleSheet,
 } from '../../../domain/table/summary-timeline';
-import { getUiBridge } from '../../../ui-bridge/runtime-context';
+import { getUiBridge, readSectionFromSettings } from '../../../ui-bridge/runtime-context';
 import { getSheetColumnProjection } from '../../../ui-bridge/v3-facades';
 import { useToastStore } from '../../stores/toast-store';
 import { useVisualizerStore } from '../../stores/visualizer-store';
@@ -150,9 +150,7 @@ function isImportantPersonsName(name: string): boolean {
 }
 
 function readTableApiOverrides(): Record<string, string> {
-  const bridge = getUiBridge();
-  if (!bridge) return {};
-  const raw = bridge.runtime.services.settings.getActiveProfile().sections.tableApiPresetOverridesByName;
+  const raw = readSectionFromSettings<unknown>('tableApiPresetOverridesByName', undefined);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   return raw as Record<string, string>;
 }

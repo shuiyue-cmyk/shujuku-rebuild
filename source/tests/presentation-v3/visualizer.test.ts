@@ -11,13 +11,13 @@ function tableData() {
       uid: 'sheet_a',
       name: '角色状态',
       orderNo: 0,
-      content: [[null, '姓名', '状态'], [null, 'A', '平静']],
+      content: [['row_id', '姓名', '状态'], ['r1', 'A', '平静']],
     },
     sheet_b: {
       uid: 'sheet_b',
       name: '物品清单',
       orderNo: 1,
-      content: [[null, '物品'], [null, '钥匙'], [null, '地图']],
+      content: [['row_id', '物品'], ['i1', '钥匙'], ['i2', '地图']],
     },
   };
 }
@@ -105,6 +105,30 @@ describe('新版数据库编辑器（v3）', () => {
     byText<HTMLButtonElement>('button', '取消关闭')!.click();
     await flush();
     expect(visualizer.isActive).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  it('保存锁草稿时按 row_id/列名序列化为 v2 TableLockBucket', { timeout: 90_000 }, async () => {
+    const { errors, visualizer, mount, runtime } = await openViz();
+    resetMount = mount.__resetAcuV2MountForTests;
+    runtime.services.table.upsertSheet = async () => undefined as never;
+
+    visualizer.toggleRowLock('sheet_a', 0);
+    visualizer.toggleColumnLock('sheet_a', 1);
+    visualizer.toggleCellLock('sheet_a', 0, 1);
+
+    const { useVisualizerSave } = await import('../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+    const saver = useVisualizerSave();
+    const ok = await saver.saveDataToCurrentMessage();
+    expect(ok).toBe(true);
+
+    const locks = runtime.services.settings.getActiveProfile().tableUpdateLocks['chat-v3::']?.['sheet_a'];
+    expect(locks).toEqual({
+      v: 2,
+      rowIds: ['r1'],
+      colNames: ['状态'],
+      cells: [['r1', '状态']],
+    });
     expect(errors).toEqual([]);
   });
 });

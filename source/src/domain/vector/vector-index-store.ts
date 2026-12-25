@@ -12,12 +12,82 @@ import type {
   VectorChunkRecord,
   VectorEmbeddingIdentity,
 } from '../m5-contracts';
-import { encodeFloat32Base64 } from './embedding-rerank-client';
+import { decodeFloat32Base64, encodeFloat32Base64 } from './embedding-rerank-client';
 import { computeFingerprintHex, computeUtf8ByteLength } from './vector-config';
 
 export const DEFAULT_MAX_CACHED_SCOPES = 16;
 export const DEFAULT_PACK_CHUNK_LIMIT = 256;
 export const DEFAULT_VECTOR_PATH_PREFIX = 'udb_vectors';
+export const DEFAULT_BROWSER_VECTOR_STORAGE_PREFIX = 'udb_vec_fs:';
+
+export interface BrowserStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/**
+ * Lightweight `localStorage`-compatible `IExternalVectorFileStore` fallback
+ * for browser environments when no external SillyTavern file store is supplied.
+ * Returns `undefined` when Web Storage is unavailable.
+ */
+export function createBrowserVectorFileStore(options?: {
+  readonly storage?: BrowserStorageLike;
+  readonly prefix?: string;
+}): IExternalVectorFileStore | undefined {
+  let storage = options?.storage;
+  if (!storage) {
+    try {
+      if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+        const candidate = (globalThis as { localStorage?: BrowserStorageLike }).localStorage;
+        if (
+          candidate
+          && typeof candidate.getItem === 'function'
+          && typeof candidate.setItem === 'function'
+          && typeof candidate.removeItem === 'function'
+        ) {
+          storage = candidate;
+        }
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  if (!storage) return undefined;
+
+  const prefix = options?.prefix ?? DEFAULT_BROWSER_VECTOR_STORAGE_PREFIX;
+  const toKey = (path: string): string => `${prefix}${path}`;
+
+  return {
+    async writeJson(path: string, data: unknown): Promise<{ ok: boolean; byteLength: number; error?: string }> {
+      try {
+        const serialized = JSON.stringify(data);
+        storage.setItem(toKey(path), serialized);
+        return { ok: true, byteLength: computeUtf8ByteLength(serialized) };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { ok: false, byteLength: 0, error: message };
+      }
+    },
+    async readJson<T = unknown>(path: string): Promise<T | null> {
+      try {
+        const raw = storage.getItem(toKey(path));
+        if (raw === null) return null;
+        return JSON.parse(raw) as T;
+      } catch {
+        return null;
+      }
+    },
+    async deleteFile(path: string): Promise<boolean> {
+      try {
+        storage.removeItem(toKey(path));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -103,6 +173,8 @@ export class VectorIndexStore {
 
   private readonly scopes = new Map<string, ScopeCacheEntry>();
   private readonly knownPackPaths = new Map<string, string>();
+  private readonly scopeManifestPaths = new Map<string, string>();
+  private readonly scopePackRefs = new Map<string, readonly UdbV3VectorPackRef[]>();
 
   constructor(options: VectorIndexStoreOptions = {}) {
     this.externalStore = options.externalStore;
@@ -254,6 +326,13 @@ export class VectorIndexStore {
       if (!writeResult.ok) {
         throw new Error(writeResult.error ?? `Failed to write vector manifest: ${manifestPath}`);
       }
+      const scopePointerPath = this.getScopePointerPath(scopeKey);
+      const pointerResult = await this.externalStore.writeJson(scopePointerPath, manifestPayload);
+      if (!pointerResult.ok) {
+        throw new Error(pointerResult.error ?? `Failed to write vector scope pointer: ${scopePointerPath}`);
+      }
+      this.scopeManifestPaths.set(scopeKey, manifestPath);
+      this.scopePackRefs.set(scopeKey, packRefs);
     }
 
     const mirrorRef: UdbV3VectorMirrorRef = {
@@ -300,10 +379,111 @@ export class VectorIndexStore {
   }
 
   /**
-   * Removes cached state for a single scope.
+   * Attempts to hydrate a scope's chunks, pack refs, and embedding identity
+   * from `externalStore` using the persisted scope pointer manifest.
+   */
+  async loadScopeFromExternalStore(scopeKey: string): Promise<readonly VectorChunkRecord[]> {
+    if (!this.externalStore) {
+      return [];
+    }
+
+    const scopePointerPath = this.getScopePointerPath(scopeKey);
+    const manifest = await this.externalStore.readJson<SerializedVectorManifest>(scopePointerPath);
+    if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.packRefs)) {
+      return [];
+    }
+
+    const loadedChunks: VectorChunkRecord[] = [];
+    for (const ref of manifest.packRefs) {
+      const pack = await this.externalStore.readJson<SerializedVectorPack>(ref.path);
+      if (!pack || !Array.isArray(pack.chunks)) {
+        continue;
+      }
+      this.knownPackPaths.set(ref.packHash, ref.path);
+      for (const item of pack.chunks) {
+        loadedChunks.push({
+          chunkId: item.chunkId,
+          rowKey: item.rowKey,
+          rowOrder: item.rowOrder,
+          text: item.text,
+          textHash: item.textHash,
+          vector: decodeFloat32Base64(item.f32b64),
+        });
+      }
+    }
+
+    const orderedChunks = loadedChunks
+      .slice()
+      .sort((a, b) => a.rowOrder - b.rowOrder || a.rowKey.localeCompare(b.rowKey));
+    const manifestHash = computeFingerprintHex(JSON.stringify({
+      sourceTableKey: manifest.sourceTableKey,
+      identity: manifest.identity ?? null,
+      packRefs: manifest.packRefs.map(ref => ({
+        packHash: ref.packHash,
+        chunkCount: ref.chunkCount,
+      })),
+    }));
+    const manifestPath = `${this.pathPrefix}/manifests/${manifestHash}.json`;
+    const mirrorRef: UdbV3VectorMirrorRef = {
+      sourceTableKey: manifest.sourceTableKey,
+      manifestHash,
+      manifestPath,
+      vectorRevision: manifest.vectorRevision,
+      packRefs: manifest.packRefs,
+    };
+
+    this.scopeManifestPaths.set(scopeKey, manifestPath);
+    this.scopePackRefs.set(scopeKey, manifest.packRefs);
+    this.setScopeEntry(scopeKey, {
+      chunks: orderedChunks,
+      packRefs: manifest.packRefs,
+      sourceTableKey: manifest.sourceTableKey,
+      identity: manifest.identity ?? null,
+      mirrorRef,
+    });
+    return orderedChunks;
+  }
+
+  /**
+   * Removes cached state for a single scope and deletes its persisted scope
+   * pointer, manifest, and unreferenced pack files from `externalStore`.
    */
   clearScope(scopeKey: string): void {
+    const cached = this.scopes.get(scopeKey);
+    const trackedPacks = cached?.packRefs ?? this.scopePackRefs.get(scopeKey) ?? [];
+    const trackedManifest = cached?.mirrorRef?.manifestPath ?? this.scopeManifestPaths.get(scopeKey);
+
     this.scopes.delete(scopeKey);
+    this.scopeManifestPaths.delete(scopeKey);
+    this.scopePackRefs.delete(scopeKey);
+
+    if (!this.externalStore) return;
+
+    const activePackHashes = new Set<string>();
+    for (const entry of this.scopes.values()) {
+      for (const ref of entry.packRefs) {
+        activePackHashes.add(ref.packHash);
+      }
+    }
+
+    const store = this.externalStore;
+    const pathsToDelete: string[] = [this.getScopePointerPath(scopeKey)];
+    if (trackedManifest) {
+      pathsToDelete.push(trackedManifest);
+    }
+    for (const ref of trackedPacks) {
+      if (!activePackHashes.has(ref.packHash)) {
+        pathsToDelete.push(ref.path);
+        this.knownPackPaths.delete(ref.packHash);
+      }
+    }
+
+    for (const path of pathsToDelete) {
+      void store.deleteFile(path).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn('[VectorIndexStore] Failed to delete persisted vector key:', path, message);
+      });
+    }
   }
 
   /**
@@ -311,6 +491,8 @@ export class VectorIndexStore {
    */
   clearAll(): void {
     this.scopes.clear();
+    this.scopeManifestPaths.clear();
+    this.scopePackRefs.clear();
   }
 
   /**
@@ -355,6 +537,10 @@ export class VectorIndexStore {
       deletedCount: deletedHashes.length,
       failedHashes,
     };
+  }
+
+  private getScopePointerPath(scopeKey: string): string {
+    return `${this.pathPrefix}/scopes/${computeFingerprintHex(scopeKey)}.json`;
   }
 
   private touchScopeEntry(scopeKey: string): ScopeCacheEntry | undefined {

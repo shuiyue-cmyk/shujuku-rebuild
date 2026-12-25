@@ -14,13 +14,10 @@ import {
   applySavedThemeToHostSurfaces_ACU,
   bootstrapAcuV2,
 } from './presentation-v2/bootstrap';
-import {
-  openAcuV2Shell_ACU,
-  openVisualizerSurface_ACU,
-} from './presentation-v2/surfaces/visualizer/open-visualizer-surface';
 import { createUdbApp } from './app';
 import {
   ACU_INSTANCE_FLAG,
+  UiApiCallLogStore,
   UiLogBuffer,
   UiSurfaceRegistry,
   bindUiBridge,
@@ -28,6 +25,7 @@ import {
   createUiLogger,
   installGlobalBuildBadge,
   normalizeScriptUrl,
+  notifyTableFillRunEnded,
   notifyTauriVersionIfOutdated,
   waitForHostReady,
 } from './ui-bridge';
@@ -137,6 +135,7 @@ async function extensionMain(): Promise<void> {
   const hostWin = resolveHostWindow();
   const hostDoc = (hostWin['document'] as Document | undefined) ?? null;
   const logBuffer = new UiLogBuffer();
+  const apiCallLogStore = new UiApiCallLogStore();
   const surfaceRegistry = new UiSurfaceRegistry();
 
   // 1. Single-instance mutex check (allows re-takeover when old #acu-app-v2 root is gone).
@@ -170,11 +169,47 @@ async function extensionMain(): Promise<void> {
   void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
 
   // 4. Construct vnext application runtime and bind the UI bridge.
+  const uiLogIdMap = new Map<string, number>();
   const runtime = createUdbApp({
     getWindow: () => hostWin,
     logger: uiLogger,
+    onFillRunEnded: () => {
+      notifyTableFillRunEnded();
+    },
+    onAiCallLog: {
+      onStart: event => {
+        const uiId = apiCallLogStore.start({
+          channel: event.channel,
+          kind: event.kind,
+          source: event.source,
+          presetName: event.presetName,
+          format: event.format,
+          stream: event.stream,
+          method: event.method,
+          url: event.url,
+          model: event.model,
+          requestHeaders: Object.entries(event.requestHeaders).map(([name, value]) => ({ name, value })),
+          requestMessages: event.requestMessages.map(m => ({ role: m.role, content: m.content })),
+          requestBody: event.requestBody,
+        });
+        uiLogIdMap.set(event.logId, uiId);
+      },
+      onFinish: event => {
+        const uiId = uiLogIdMap.get(event.logId);
+        if (uiId === undefined) return;
+        uiLogIdMap.delete(event.logId);
+        apiCallLogStore.finish(uiId, {
+          status: event.status,
+          ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
+          ...(event.responseRawText !== undefined ? { responseRawText: event.responseRawText } : {}),
+          ...(event.reasoningText !== undefined ? { reasoningText: event.reasoningText } : {}),
+          ...(event.usage !== undefined ? { usage: event.usage } : {}),
+          ...(event.error !== undefined ? { error: event.error } : {}),
+        });
+      },
+    },
   });
-  bindUiBridge(runtime, { logBuffer, surfaceRegistry });
+  bindUiBridge(runtime, { logBuffer, apiCallLogStore, surfaceRegistry });
 
   // 5. Apply saved theme to host surfaces, install badge, register v2 UI shell & hooks.
   applySavedThemeToHostSurfaces_ACU();
@@ -184,14 +219,6 @@ async function extensionMain(): Promise<void> {
     // Ignore non-fatal badge errors.
   }
   bootstrapAcuV2();
-  runtime.setUiLauncherHooks({
-    openSettings: async () => {
-      await openAcuV2Shell_ACU();
-    },
-    openVisualizer: async () => {
-      await openVisualizerSurface_ACU({ source: 'external-api' });
-    },
-  });
 
   // 6. Start runtime: legacy settings migration → sql.js init → active chat session
   //    (still mounts AutoCardUpdaterAPI even when chat length is 0 and tracks CHAT_CHANGED)

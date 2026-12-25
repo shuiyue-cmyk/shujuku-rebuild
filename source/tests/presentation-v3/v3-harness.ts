@@ -124,8 +124,18 @@ function buildInitialVnextSnapshot(rawSettings: Record<string, unknown>): Settin
         contextLimitTokens: cfg['contextLimitTokens'] ?? item['contextLimitTokens'] ?? 0,
         maxConcurrency: cfg['maxConcurrency'] ?? item['maxConcurrency'] ?? 0,
         customHeaders: cfg['requestHeaders'],
-        extraPrompts: item['extraPrompts'],
+        extraPrompts: item['extraPrompts'] ?? cfg['extraPrompts'],
         promptPostProcessing: cfg['promptPostProcessing'],
+        sendChannel: cfg['sendChannel'],
+        customApiFormat: cfg['customApiFormat'],
+        bodyParams: cfg['bodyParams'],
+        excludeBodyParams: cfg['excludeBodyParams'],
+        preserveMultipleSystem: cfg['preserveMultipleSystem'],
+        nonPrefillSupport: item['nonPrefillSupport'],
+        publicServiceMode: item['publicServiceMode'],
+        jsonFormatOutput: item['jsonFormatOutput'] ?? cfg['jsonFormatOutput'],
+        uniqueSessionHeaderEnabled: cfg['uniqueSessionHeaderEnabled'],
+        uniqueSessionHeaderName: cfg['uniqueSessionHeaderName'],
       });
     });
 

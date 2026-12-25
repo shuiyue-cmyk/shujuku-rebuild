@@ -164,4 +164,30 @@ describe('worldbook/worldbook-domain', () => {
 
     domain.dispose();
   });
+
+  it('preserves passive control mode without coercing to disabled or triggering takeover/restore', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: 'BoundBook', additional: [] },
+      books: {
+        BoundBook: [
+          makeEntry({ uid: 1, comment: 'Entry', content: 'Body', enabled: true, constant: true }),
+        ],
+      },
+    });
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_CONTROL_SECTION_KEY]: { mode: 'passive' },
+    });
+    const domain = new WorldbookDomainService({ host, settings });
+
+    expect(domain.getAgentControlMode()).toBe('passive');
+    expect(domain.getEffectiveAgentControlMode()).toBe('passive');
+
+    const res = await domain.setAgentControlMode('passive');
+    expect(res.ok).toBe(true);
+    expect(res.updated).toBe(0);
+    expect(domain.getEffectiveAgentControlMode()).toBe('passive');
+    expect(state.books.get('BoundBook')![0]!.enabled).toBe(true);
+
+    domain.dispose();
+  });
 });

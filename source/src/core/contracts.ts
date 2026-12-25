@@ -199,4 +199,7 @@ export interface IHostGateway extends Disposable {
   setWorldbookEntries(bookName: string, entries: readonly WorldbookEntryRecord[]): Promise<boolean>;
   createWorldbookEntries(bookName: string, entries: readonly Partial<WorldbookEntryRecord>[]): Promise<boolean>;
   deleteWorldbookEntries(bookName: string, uids: readonly (number | string)[]): Promise<boolean>;
+  setExtensionPrompt?(key: string, value: string, position?: number, depth?: number): void;
+  createWorldbook?(bookName: string, entries?: readonly Partial<WorldbookEntryRecord>[]): Promise<boolean>;
+  bindWorldbookToCharacter?(bookName: string): Promise<boolean>;
 }

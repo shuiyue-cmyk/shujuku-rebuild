@@ -14,9 +14,12 @@ import { mapWithBoundedConcurrency } from '../../core/concurrency';
 import type { AiChatMessage, IAiGateway } from '../contracts';
 import type {
   ChronicleRecallRow,
-  ChronicleRecallSettings,
   RecallHit,
 } from '../m4-contracts';
+import {
+  buildRecallPresetOverride,
+  type ExtendedChronicleRecallSettings,
+} from './recall-settings';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -24,7 +27,7 @@ export interface ModelChronicleRecallOptions {
   readonly userInput: string;
   readonly recentMessages?: readonly string[];
   readonly rows: readonly ChronicleRecallRow[];
-  readonly settings: ChronicleRecallSettings;
+  readonly settings: ExtendedChronicleRecallSettings;
   readonly aiGateway: IAiGateway;
   readonly signal?: AbortSignal;
 }
@@ -86,14 +89,19 @@ function chunkRows(
   return chunks;
 }
 
-function formatRowForPrompt(row: ChronicleRecallRow): string {
+function formatRowForPrompt(
+  row: ChronicleRecallRow,
+  scoringContent: ExtendedChronicleRecallSettings['scoringContent'],
+): string {
   const lines = [`编码：${row.indexCode}`];
   if (row.timeSpan) lines.push(`时间：${row.timeSpan}`);
   if (row.location) lines.push(`地点：${row.location}`);
   if (row.recallTags) lines.push(`召回标签：${row.recallTags}`);
   if (row.summary) lines.push(`概要：${row.summary}`);
-  if (row.chronicle) lines.push(`纪要正文：${row.chronicle}`);
-  if (row.dialogue) lines.push(`关键对话：${row.dialogue}`);
+  if (scoringContent !== 'summary') {
+    if (row.chronicle) lines.push(`纪要正文：${row.chronicle}`);
+    if (row.dialogue) lines.push(`关键对话：${row.dialogue}`);
+  }
   return lines.join('\n');
 }
 
@@ -101,7 +109,7 @@ function buildBatchMessages(
   userInput: string,
   recentMessages: readonly string[],
   batchRows: readonly ChronicleRecallRow[],
-  settings: ChronicleRecallSettings,
+  settings: ExtendedChronicleRecallSettings,
 ): AiChatMessage[] {
   const systemPrompt = [
     '你是一个剧情纪要相关性筛选器。',
@@ -119,7 +127,7 @@ function buildBatchMessages(
     parts.push(`【补充指令】\n${settings.customDirective.trim()}`);
   }
   parts.push(
-    `【候选纪要（共 ${batchRows.length} 条）】\n${batchRows.map(formatRowForPrompt).join('\n---\n')}`,
+    `【候选纪要（共 ${batchRows.length} 条）】\n${batchRows.map(row => formatRowForPrompt(row, settings.scoringContent)).join('\n---\n')}`,
   );
 
   return [
@@ -333,6 +341,7 @@ export async function runModelChronicleRecall(
         options.settings,
       );
 
+      const presetOverride = buildRecallPresetOverride(options.settings);
       let lastErrorMessage = '模型召回请求失败。';
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (taskSignal?.aborted) {
@@ -343,6 +352,7 @@ export async function runModelChronicleRecall(
             namespace: 'decision-recall',
             role: 'recall',
             presetId: options.settings.presetId,
+            ...(presetOverride ? { presetOverride } : {}),
             messages,
             signal: taskSignal,
             maxRetries: 0,

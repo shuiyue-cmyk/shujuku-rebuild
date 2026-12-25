@@ -65,6 +65,17 @@ export interface ApiPresetConfig {
   readonly customHeaders: Readonly<Record<string, string>>;
   readonly extraPrompts: ExtraPromptsConfig;
   readonly promptPostProcessing?: string;
+  readonly sendChannel?: 'tavern' | 'direct';
+  readonly customApiFormat?: string;
+  readonly bodyParams?: string;
+  readonly excludeBodyParams?: string;
+  readonly requestHeadersRaw?: string;
+  readonly preserveMultipleSystem?: boolean;
+  readonly nonPrefillSupport?: boolean;
+  readonly publicServiceMode?: boolean;
+  readonly jsonFormatOutput?: boolean;
+  readonly uniqueSessionHeaderEnabled?: boolean;
+  readonly uniqueSessionHeaderName?: string;
 }
 
 export type FeaturePresetRole =
@@ -269,7 +280,10 @@ export interface OpencodeGoUsage {
 
 export interface IAiGateway extends Disposable {
   complete(request: AiCompletionRequest): Promise<AiCompletionResult>;
-  testConnection(preset: ApiPresetConfig, signal?: AbortSignal): Promise<{ ok: boolean; latencyMs: number; model: string; error?: string }>;
+  testConnection(
+    preset: ApiPresetConfig,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; error?: string }>;
   fetchOpencodeGoUsage(endpointUrl: string, apiKey: string, signal?: AbortSignal): Promise<OpencodeGoUsage | null>;
   getCallLogs(): readonly AiCallLogEntry[];
   clearCallLogs(): void;

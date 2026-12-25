@@ -29,6 +29,11 @@ export const RERANK_BATCH_SIZE_LIMITS = {
 // the just-validated patch immediately while ISettingsDomain.withWrite persists async.
 const pendingVectorConfigByRuntime = new WeakMap<object, Record<string, unknown>>();
 
+export function readPendingVectorConfigOverlay(runtime: object): Record<string, unknown> | null {
+  const pending = pendingVectorConfigByRuntime.get(runtime);
+  return pending ? { ...pending } : null;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -208,8 +213,12 @@ export function useVectorApiConfig() {
   };
 }
 
-function formatVectorApiErrors(rawErrors: string[]): string[] {
+export function formatVectorApiErrors(rawErrors: string[]): string[] {
   return rawErrors.map((error) => {
+    const lower = error.toLowerCase();
+    if (error.includes("不安全") || lower.includes("unsafe") || lower.includes("http")) {
+      return error;
+    }
     if (error.includes("embeddingEndpoint")) {
       return "缺少“向量化URL”";
     }

@@ -26,6 +26,8 @@ import { collectWorldbookEntries, resolveTargetWorldbooks } from './read-scope';
 
 export const AGENT_WORLDBOOK_CONTROL_SECTION_KEY = 'agentWorldbookControl';
 
+export type ExtendedAgentWorldbookControlMode = AgentWorldbookControlMode | 'passive';
+
 export interface WorldbookDomainDeps {
   readonly host: IHostGateway;
   readonly settings?: ISettingsDomain;
@@ -34,15 +36,15 @@ export interface WorldbookDomainDeps {
   readonly logger?: Logger;
 }
 
-function readControlModeFromSettings(settings?: ISettingsDomain): AgentWorldbookControlMode {
+function readControlModeFromSettings(settings?: ISettingsDomain): ExtendedAgentWorldbookControlMode {
   if (!settings) return 'disabled';
   const section = settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SECTION_KEY];
-  if (section === 'agent' || section === 'disabled') {
+  if (section === 'agent' || section === 'passive' || section === 'disabled') {
     return section;
   }
   if (section && typeof section === 'object' && !Array.isArray(section)) {
     const mode = (section as Record<string, unknown>).mode;
-    if (mode === 'agent' || mode === 'disabled') {
+    if (mode === 'agent' || mode === 'passive' || mode === 'disabled') {
       return mode;
     }
   }
@@ -54,7 +56,7 @@ export class WorldbookDomainService implements IWorldbookDomain {
   private readonly settings: ISettingsDomain | undefined;
   readonly injectionEngine: WorldbookInjectionEngine;
   readonly agentEngine: AgentWorldbookEngine;
-  private controlMode: AgentWorldbookControlMode;
+  private controlMode: ExtendedAgentWorldbookControlMode;
   private unsubscribeSettings: (() => void) | null = null;
 
   constructor(deps: WorldbookDomainDeps) {
@@ -103,11 +105,15 @@ export class WorldbookDomainService implements IWorldbookDomain {
   }
 
   getAgentControlMode(): AgentWorldbookControlMode {
+    return this.controlMode as AgentWorldbookControlMode;
+  }
+
+  getEffectiveAgentControlMode(): ExtendedAgentWorldbookControlMode {
     return this.controlMode;
   }
 
   async setAgentControlMode(
-    mode: AgentWorldbookControlMode,
+    mode: ExtendedAgentWorldbookControlMode,
     options?: { bookNames?: readonly string[]; runTakeover?: boolean; restoreOnDisable?: boolean },
   ): Promise<AgentTakeoverResult> {
     this.controlMode = mode;

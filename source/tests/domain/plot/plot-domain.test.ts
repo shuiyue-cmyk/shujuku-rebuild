@@ -342,4 +342,63 @@ describe('PlotDomainService', () => {
       '<plot_progression>\n酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。\n</plot_progression>',
     );
   });
+
+  it('reads plotSettings/plotPresetBindingsByChat and collects worldbook context when omitted', async () => {
+    const settings = createInMemorySettings();
+    await settings.withWrite(draft => {
+      draft.profiles.default!.sections['plotSettings'] = {
+        promptPresets: [
+          {
+            id: 'ui_preset',
+            name: 'UI预设',
+            plotTasks: [
+              {
+                id: 't1',
+                name: 'Task 1',
+                enabled: true,
+                stage: 1,
+                order: 0,
+                prompt: '{{worldbook}}\n{{userInput}}',
+                extractTags: 'plot',
+              },
+            ],
+          },
+        ],
+        lastUsedPresetName: 'UI预设',
+      };
+    });
+    const collectWorldbookContext = vi.fn(async () => ({
+      entries: [],
+      formattedText: 'Collected worldbook lore',
+    }));
+    const worldbookDomain = {
+      resolveTargetBooks: vi.fn(async () => []),
+      collectWorldbookContext,
+      syncCatalogToWorldbook: vi.fn(),
+      deleteAllGeneratedEntries: vi.fn(),
+      getAgentControlMode: vi.fn(() => 'disabled' as const),
+      setAgentControlMode: vi.fn(),
+      saveSkillMeta: vi.fn(),
+      deleteSkillMeta: vi.fn(),
+      skillifyEntries: vi.fn(),
+      evaluateAgentDecision: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const gateway = createMockAiGateway(async (req) => {
+      const userText = req.messages.find(m => m.role === 'user')?.content ?? '';
+      expect(userText).toContain('Collected worldbook lore');
+      return '<plot>Done</plot>';
+    });
+    const service = new PlotDomainService({
+      aiGateway: gateway,
+      settings,
+      worldbookDomain,
+    });
+
+    expect(service.getActivePreset().name).toBe('UI预设');
+    const result = await service.runPlotProgression({ userInput: 'Proceed' });
+    expect(result.status).toBe('ok');
+    expect(collectWorldbookContext).toHaveBeenCalledTimes(1);
+    expect(result.finalInjectionText).toContain('Done');
+  });
 });

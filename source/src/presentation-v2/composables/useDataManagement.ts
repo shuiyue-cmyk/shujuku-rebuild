@@ -3,12 +3,14 @@
  * `ITableDomain`, `ISettingsDomain`, and `UnifiedChatPersistence`.
  */
 import { computed, reactive, ref } from 'vue';
+import { isAiFloor } from '../../core/ai-floor';
 import { getSortedSheets, type TableCatalog } from '../../core/table-model';
 import {
   exportCombinedSettingsBundle,
   importCombinedSettingsBundle,
 } from '../../domain/settings/template-preset-manager';
 import { repairCatalogIntegrity } from '../../domain/table/summary-timeline';
+import type { DeleteFloorRangeResult, PurgeChatDataResult } from '../../domain/table/table-domain';
 import { maskSensitiveLogText } from '../../ui-bridge/log-buffer';
 import { getUiBridge, getUiLogger } from '../../ui-bridge/runtime-context';
 import { useToastStore } from '../stores/toast-store';
@@ -20,6 +22,26 @@ import {
   type ChatActionScope_ACU,
 } from './chat-action-scope';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
+
+interface FloorRangeTableDomain {
+  deleteDataInFloorRange(
+    startFloor: number,
+    endFloor: number,
+    targetSheetKeys?: readonly string[],
+  ): Promise<DeleteFloorRangeResult>;
+  purgeChatData(): Promise<PurgeChatDataResult>;
+}
+
+function hasFloorRangeOperations(table: unknown): table is FloorRangeTableDomain {
+  return (
+    table !== null
+    && typeof table === 'object'
+    && 'deleteDataInFloorRange' in table
+    && typeof (table as Record<string, unknown>)['deleteDataInFloorRange'] === 'function'
+    && 'purgeChatData' in table
+    && typeof (table as Record<string, unknown>)['purgeChatData'] === 'function'
+  );
+}
 
 export type DataMgmtMessageKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -68,6 +90,8 @@ export interface V2IsolationDiagnostic_ACU {
   isolationKey: string;
   status: string;
   summary: string;
+  message: string;
+  isCurrentIsolation: boolean;
   sheetCount: number;
 }
 
@@ -81,6 +105,7 @@ export interface TableCheckpointFileV1_ACU {
 
 export interface TableCheckpointRestoreOptions_ACU {
   replaceLocks?: boolean;
+  restoredUpToAiFloor?: number;
 }
 
 const DEFAULT_RESET_DEFAULTS_OPTIONS: Required<ResetDefaultsCleanupOptions> = {
@@ -139,10 +164,30 @@ function getAiMessageCount(): number {
   try {
     return bridge.runtime.services.host
       .getChat()
-      .filter(msg => !msg.is_user && !msg.is_system && msg.role !== 'system').length;
+      .filter(msg => isAiFloor(msg)).length;
   } catch {
     return 0;
   }
+}
+
+function resolveMessageIndexForAiFloor(aiFloor: number): number | undefined {
+  const bridge = getUiBridge();
+  if (!bridge) return undefined;
+  const chat = bridge.runtime.services.host.getChat();
+  const targetFloor = Math.floor(aiFloor);
+  if (!Number.isFinite(targetFloor) || targetFloor <= 0) return undefined;
+  let seen = 0;
+  let lastAiIdx = -1;
+  for (let i = 0; i < chat.length; i += 1) {
+    if (isAiFloor(chat[i])) {
+      seen += 1;
+      lastAiIdx = i;
+      if (seen === targetFloor) {
+        return i;
+      }
+    }
+  }
+  return lastAiIdx >= 0 ? lastAiIdx : undefined;
 }
 
 export function useDataManagement() {
@@ -204,12 +249,19 @@ export function useDataManagement() {
     if (bridge) {
       const sections = bridge.runtime.services.settings.getActiveProfile().sections;
       const dataCfg = sections.dataManagement;
-      if (dataCfg && typeof dataCfg === 'object' && !Array.isArray(dataCfg)) {
-        const record = dataCfg as Record<string, unknown>;
-        deleteRange.startFloor = normalizeFloorValue(record.deleteStartFloor) ?? 1;
-        deleteRange.endFloor = normalizeFloorValue(record.deleteEndFloor) ?? '';
-        retainRecentLayers.value = normalizeRetainRecentLayers(record.retainRecentLayers ?? 100);
-      }
+      const record =
+        dataCfg && typeof dataCfg === 'object' && !Array.isArray(dataCfg)
+          ? (dataCfg as Record<string, unknown>)
+          : {};
+      const startSource = record.deleteStartFloor !== undefined ? record.deleteStartFloor : sections.deleteStartFloor;
+      const endSource = record.deleteEndFloor !== undefined ? record.deleteEndFloor : sections.deleteEndFloor;
+      const retainSource =
+        record.retainRecentLayers !== undefined
+          ? record.retainRecentLayers
+          : (sections.retainRecentLayers ?? 100);
+      deleteRange.startFloor = normalizeFloorValue(startSource) ?? 1;
+      deleteRange.endFloor = normalizeFloorValue(endSource) ?? '';
+      retainRecentLayers.value = normalizeRetainRecentLayers(retainSource);
     }
     aiMessageCount.value = getAiMessageCount();
     mixedStorageDecision.value = null;
@@ -314,10 +366,13 @@ export function useDataManagement() {
       const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
       const catalog = bridge.runtime.services.table.getCatalog();
       const sheetCount = catalog ? getSortedSheets(catalog).length : 0;
+      const diagMessage = `udb_v3 隔离域正常（${sheetCount} 张表）。`;
       v2IsolationDiagnostics.value = [{
         isolationKey,
         status: 'ok',
-        summary: `udb_v3 隔离域正常（${sheetCount} 张表）。`,
+        summary: diagMessage,
+        message: diagMessage,
+        isCurrentIsolation: true,
         sheetCount,
       }];
       toast.info('已完成 udb_v3 隔离域只读诊断。');
@@ -419,7 +474,7 @@ export function useDataManagement() {
 
   async function restoreTableCheckpoint(
     checkpoint: TableCheckpointFileV1_ACU,
-    _options: TableCheckpointRestoreOptions_ACU = {},
+    options: TableCheckpointRestoreOptions_ACU = {},
     scope?: ChatActionScope_ACU,
   ): Promise<void> {
     if (rejectStaleActionScope(scope)) return;
@@ -430,10 +485,43 @@ export function useDataManagement() {
     }
     busyAction.value = 'restore-checkpoint';
     try {
+      const tableDomain = bridge.runtime.services.table;
       const repaired = repairCatalogIntegrity(checkpoint.catalog);
-      for (const { sheetKey, sheet } of getSortedSheets(repaired.catalog)) {
-        await bridge.runtime.services.table.upsertSheet(sheetKey, sheet);
+      const checkpointSheets = getSortedSheets(repaired.catalog);
+      const checkpointKeys = new Set(checkpointSheets.map(item => item.sheetKey));
+      const targetMessageIndex =
+        options.restoredUpToAiFloor !== undefined
+          ? resolveMessageIndexForAiFloor(options.restoredUpToAiFloor)
+          : undefined;
+
+      const existingCatalog = tableDomain.getCatalog();
+      if (existingCatalog) {
+        for (const { sheetKey } of getSortedSheets(existingCatalog)) {
+          if (!checkpointKeys.has(sheetKey)) {
+            await tableDomain.dropSheet(sheetKey, targetMessageIndex);
+          }
+        }
       }
+
+      for (const { sheetKey, sheet } of checkpointSheets) {
+        await tableDomain.upsertSheet(sheetKey, sheet, targetMessageIndex);
+      }
+
+      if (options.restoredUpToAiFloor !== undefined) {
+        const settings = bridge.runtime.services.settings;
+        const activeCode = settings.getActiveIsolationCode();
+        await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          const current = profile.sections.dataManagement;
+          const obj = current && typeof current === 'object' && !Array.isArray(current)
+            ? { ...(current as Record<string, unknown>) }
+            : {};
+          obj.restoredUpToAiFloor = Math.floor(options.restoredUpToAiFloor!);
+          profile.sections.dataManagement = obj;
+        });
+      }
+
       refresh();
       toast.success('Checkpoint 已恢复到当前聊天。', { muteable: false });
     } catch (e: unknown) {
@@ -480,15 +568,23 @@ export function useDataManagement() {
           }
         }
         if (cleanup.clearPlotSnapshots && chatId) {
-          const raw = profile.sections.chatPlotPresetOverrides;
-          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-            const next = { ...(raw as Record<string, unknown>) };
-            delete next[chatId];
-            profile.sections.chatPlotPresetOverrides = next;
+          for (const key of ['chatPlotPresetOverrides', 'plotPresetBindingsByChat', 'plotPresetBindings'] as const) {
+            const raw = profile.sections[key];
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+              const next = { ...(raw as Record<string, unknown>) };
+              delete next[chatId];
+              profile.sections[key] = next;
+            }
           }
+        }
+        if (cleanup.clearTableOrder) {
+          delete profile.sections.tableOrder;
+          delete profile.sections.sheetOrder;
+          delete profile.sections.tableOrderCache;
         }
         if (cleanup.restoreTemplateAndPrompts) {
           profile.activeTemplatePresetName = '';
+          delete profile.sections.charCardPrompt;
         }
       });
       if (!result.ok) {
@@ -548,30 +644,38 @@ export function useDataManagement() {
         profile.sections.dataManagement = obj;
       });
 
-      const catalog = bridge.runtime.services.table.getCatalog();
-      if (!catalog) {
-        toast.info('当前聊天没有可删除的本地表格数据。', { muteable: false });
-        return;
+      const tableDomain = bridge.runtime.services.table;
+      if (!hasFloorRangeOperations(tableDomain)) {
+        throw new Error('当前表格服务不支持按楼层范围删除或清空操作。');
       }
 
-      const targets = sheetKeys ?? getSortedSheets(catalog).map(item => item.sheetKey);
-      let cleared = 0;
-      for (const sheetKey of targets) {
-        const entry = catalog[sheetKey];
-        if (!entry || typeof entry !== 'object' || !('content' in entry)) continue;
-        if (entry.content.length > 1) {
-          cleared += entry.content.length - 1;
-          await bridge.runtime.services.table.upsertSheet(sheetKey, {
-            ...entry,
-            content: [entry.content[0] ? entry.content[0].slice() : ['row_id']],
-          });
+      if (expectedPath === 'purge') {
+        const purgeRes = await tableDomain.purgeChatData();
+        refresh();
+        if (purgeRes.clearedFrames > 0 || purgeRes.clearedMeta) {
+          toast.success(`已清空当前聊天的本地数据（${purgeRes.clearedFrames} 帧）。`, { muteable: false });
+        } else {
+          toast.info('当前聊天没有需要清空的本地数据。', { muteable: false });
         }
-      }
-      refresh();
-      if (cleared > 0) {
-        toast.success(`已清理 ${targets.length} 张表中的 ${cleared} 条记录。`, { muteable: false });
       } else {
-        toast.info('没有发现符合当前范围的数据。', { muteable: false });
+        const totalFloors = Math.max(1, getAiMessageCount());
+        const effectiveStart = start ?? 1;
+        const effectiveEnd = end ?? totalFloors;
+        const deleteRes = await tableDomain.deleteDataInFloorRange(
+          effectiveStart,
+          effectiveEnd,
+          sheetKeys ?? undefined,
+        );
+        refresh();
+        const affected = deleteRes.removedFrames + deleteRes.modifiedFrames;
+        if (affected > 0) {
+          toast.success(
+            `已按范围删除第 ${effectiveStart}~${effectiveEnd} 楼数据（移除 ${deleteRes.removedFrames} 帧，更新 ${deleteRes.modifiedFrames} 帧）。`,
+            { muteable: false },
+          );
+        } else {
+          toast.info('没有发现符合当前楼层范围的数据。', { muteable: false });
+        }
       }
     } catch (e: unknown) {
       logger.error('[UDB-V3] deleteLocalData failed', e);

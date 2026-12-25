@@ -10,10 +10,10 @@ import {
   getCurrentChatId,
   getUiBridge,
   readSectionFromSettings,
-  writeSectionToSettings,
 } from '../../ui-bridge';
 import type { ApiPresetConfig, ApiProtocolFormat, ExtraPromptsConfig } from '../../domain/contracts';
-import { normalizeApiPreset } from '../../domain/settings/api-preset-manager';
+import { buildCustomIncludeHeaderLines } from '../../domain/ai/protocol-adapter';
+import { FEATURE_PRESET_ROLES, normalizeApiPreset } from '../../domain/settings/api-preset-manager';
 
 export type AcuV2ApiMode = 'custom';
 
@@ -86,6 +86,7 @@ interface ApiPresetState {
   presets: AcuV2ApiPreset[];
   defaultApiPresetName: string;
   activePresetName: string;
+  selectedPresetName: string;
   currentConfigReady: boolean;
   currentConfigLabel: string;
   currentChatKey: string;
@@ -99,6 +100,15 @@ const SECTION_API_PRESETS = 'apiPresets';
 const SECTION_DEFAULT_API_PRESET = 'defaultApiPresetName';
 const SECTION_API_BINDINGS = 'apiPresetBindingsByChat';
 const SECTION_API_CONFIG = 'apiConfig';
+const TAVERN_STATUS_URL = '/api/backends/chat-completions/status';
+const MODEL_PROBE_TIMEOUT_MS = 15_000;
+const CUSTOM_API_FORMAT_WHITELIST: ReadonlySet<string> = new Set([
+  'openai_compat',
+  'openai_responses',
+  'claude_messages',
+  'gemini_interactions',
+  'gemini_generate_content',
+]);
 
 // In-memory fallback state used only when ui-bridge is unbound (e.g. standalone unit tests).
 let fallbackPresets: AcuV2ApiPreset[] = [];
@@ -133,46 +143,123 @@ function normalizeConfig(raw: Partial<AcuV2ApiConfig> | undefined): AcuV2ApiConf
 }
 
 function fromVnextPreset(preset: ApiPresetConfig): AcuV2ApiPreset {
+  const customApiFormat = preset.customApiFormat || formatFromProtocol(preset.protocol);
+  const requestHeaders =
+    preset.requestHeadersRaw !== undefined
+      ? preset.requestHeadersRaw
+      : Object.keys(preset.customHeaders).length
+        ? JSON.stringify(preset.customHeaders)
+        : '';
+
+  const apiConfig: AcuV2ApiConfig = {
+    url: preset.endpoint,
+    apiKey: preset.apiKey,
+    model: preset.model,
+    max_tokens: preset.maxTokens,
+    temperature: preset.temperature,
+    customApiFormat,
+    sendChannel: preset.sendChannel ?? 'tavern',
+    promptPostProcessing: preset.promptPostProcessing,
+    requestHeaders,
+    bodyParams: preset.bodyParams ?? '',
+    excludeBodyParams: preset.excludeBodyParams ?? '',
+    preserveMultipleSystem: preset.preserveMultipleSystem !== false,
+    ...(preset.uniqueSessionHeaderEnabled !== undefined
+      ? { uniqueSessionHeaderEnabled: preset.uniqueSessionHeaderEnabled }
+      : {}),
+    ...(preset.uniqueSessionHeaderName !== undefined
+      ? { uniqueSessionHeaderName: preset.uniqueSessionHeaderName }
+      : {}),
+    ...(preset.jsonFormatOutput !== undefined
+      ? { jsonFormatOutput: preset.jsonFormatOutput }
+      : {}),
+    ...(preset.contextLimitTokens > 0 ? { contextLimitTokens: preset.contextLimitTokens } : {}),
+    ...(preset.maxConcurrency > 0 ? { maxConcurrency: preset.maxConcurrency } : {}),
+  };
+
+  // Mirror streamingEnabled, reasoningEffort, and extraPrompts on apiConfig so draft adapters read them losslessly.
+  const cfgRecord = apiConfig as unknown as Record<string, unknown>;
+  cfgRecord['streamingEnabled'] = preset.stream;
+  cfgRecord['reasoningEffort'] = preset.reasoningEffort;
+  cfgRecord['extraPrompts'] = preset.extraPrompts;
+
   return {
     name: preset.name,
     apiMode: 'custom',
-    apiConfig: {
-      url: preset.endpoint,
-      apiKey: preset.apiKey,
-      model: preset.model,
-      max_tokens: preset.maxTokens,
-      temperature: preset.temperature,
-      customApiFormat: formatFromProtocol(preset.protocol),
-      promptPostProcessing: preset.promptPostProcessing,
-      requestHeaders: Object.keys(preset.customHeaders).length ? JSON.stringify(preset.customHeaders) : '',
-      contextLimitTokens: preset.contextLimitTokens || '',
-      maxConcurrency: preset.maxConcurrency || '',
-    },
+    apiConfig,
     streamingEnabled: preset.stream,
     reasoningEffort: preset.reasoningEffort,
     extraPrompts: preset.extraPrompts,
+    ...(preset.nonPrefillSupport !== undefined ? { nonPrefillSupport: preset.nonPrefillSupport } : {}),
+    ...(preset.publicServiceMode !== undefined ? { publicServiceMode: preset.publicServiceMode } : {}),
+    ...(preset.jsonFormatOutput !== undefined ? { jsonFormatOutput: preset.jsonFormatOutput } : {}),
+    ...(preset.contextLimitTokens > 0 ? { contextLimitTokens: preset.contextLimitTokens } : {}),
+    ...(preset.maxConcurrency > 0 ? { maxConcurrency: preset.maxConcurrency } : {}),
   };
 }
 
 function toVnextPreset(preset: AcuV2ApiPreset): ApiPresetConfig {
   const cfg = normalizeConfig(preset.apiConfig);
   const cfgRecord = preset.apiConfig as unknown as Record<string, unknown>;
+  const customApiFormat =
+    typeof cfg.customApiFormat === 'string' && cfg.customApiFormat.trim()
+      ? cfg.customApiFormat.trim()
+      : 'openai_compat';
+  const sendChannel: ApiSendChannel = cfg.sendChannel === 'direct' ? 'direct' : 'tavern';
+  const streamingVal =
+    typeof cfgRecord['streamingEnabled'] === 'boolean'
+      ? cfgRecord['streamingEnabled']
+      : preset.streamingEnabled !== false;
+  const reasoningVal =
+    typeof cfgRecord['reasoningEffort'] === 'string' && cfgRecord['reasoningEffort']
+      ? cfgRecord['reasoningEffort']
+      : preset.reasoningEffort;
+  const requestHeadersRaw =
+    typeof cfg.requestHeaders === 'string' && cfg.requestHeaders.trim().length > 0
+      ? cfg.requestHeaders
+      : undefined;
+
   return normalizeApiPreset({
     id: preset.name,
     name: preset.name,
-    protocol: protocolFromFormat(cfg.customApiFormat),
+    protocol: protocolFromFormat(customApiFormat),
+    customApiFormat,
+    sendChannel,
     endpoint: cfg.url,
     apiKey: cfg.apiKey,
     model: cfg.model,
-    stream: preset.streamingEnabled !== false,
-    reasoningEffort: preset.reasoningEffort,
+    stream: streamingVal,
+    reasoningEffort: reasoningVal,
     temperature: cfg.temperature,
     maxTokens: cfg.max_tokens,
     contextLimitTokens: cfg.contextLimitTokens || preset.contextLimitTokens || 0,
     maxConcurrency: cfg.maxConcurrency || preset.maxConcurrency || 4,
     customHeaders: cfg.requestHeaders,
+    ...(requestHeadersRaw !== undefined ? { requestHeadersRaw } : {}),
+    ...(cfg.bodyParams ? { bodyParams: cfg.bodyParams } : {}),
+    ...(cfg.excludeBodyParams ? { excludeBodyParams: cfg.excludeBodyParams } : {}),
     extraPrompts: preset.extraPrompts ?? cfgRecord['extraPrompts'],
-    promptPostProcessing: cfg.promptPostProcessing,
+    ...(cfg.promptPostProcessing !== undefined
+      ? { promptPostProcessing: cfg.promptPostProcessing }
+      : {}),
+    ...(cfg.preserveMultipleSystem !== undefined
+      ? { preserveMultipleSystem: cfg.preserveMultipleSystem }
+      : {}),
+    ...(preset.nonPrefillSupport !== undefined
+      ? { nonPrefillSupport: preset.nonPrefillSupport }
+      : {}),
+    ...(preset.publicServiceMode !== undefined
+      ? { publicServiceMode: preset.publicServiceMode }
+      : {}),
+    ...(preset.jsonFormatOutput !== undefined || cfg.jsonFormatOutput !== undefined
+      ? { jsonFormatOutput: preset.jsonFormatOutput ?? cfg.jsonFormatOutput }
+      : {}),
+    ...(cfg.uniqueSessionHeaderEnabled !== undefined
+      ? { uniqueSessionHeaderEnabled: cfg.uniqueSessionHeaderEnabled }
+      : {}),
+    ...(cfg.uniqueSessionHeaderName
+      ? { uniqueSessionHeaderName: cfg.uniqueSessionHeaderName }
+      : {}),
   });
 }
 
@@ -245,10 +332,12 @@ function resolveDisplayedActivePresetName(
   presets: AcuV2ApiPreset[],
   defaultName: string,
   chatKey: string,
+  selectedPresetName: string,
 ): string {
   const bindings = readBindings();
   const bound = chatKey ? bindings[chatKey]?.presetName : '';
   if (bound && findPresetByName(presets, bound)) return bound;
+  if (selectedPresetName && findPresetByName(presets, selectedPresetName)) return selectedPresetName;
   if (defaultName && findPresetByName(presets, defaultName)) return defaultName;
   return '';
 }
@@ -266,6 +355,7 @@ function persistPresetsAndMeta(
   defaultName: string,
   bindings: Record<string, AcuV2ApiPresetBinding>,
   currentConfig?: AcuV2ApiConfig,
+  options?: { activePresetName?: string; deletedPresetName?: string },
 ): void {
   fallbackPresets = clone(presets);
   fallbackDefaultName = defaultName;
@@ -274,15 +364,101 @@ function persistPresetsAndMeta(
 
   const bridge = getUiBridge();
   if (!bridge) return;
-  void writeSectionToSettings(SECTION_API_PRESETS, () => clone(presets), []);
-  void writeSectionToSettings(SECTION_DEFAULT_API_PRESET, () => defaultName, '');
-  void writeSectionToSettings(SECTION_API_BINDINGS, () => clone(bindings), {});
-  if (currentConfig) {
-    void writeSectionToSettings<AcuV2ApiConfig>(SECTION_API_CONFIG, () => clone(currentConfig), { url: '', apiKey: '', model: '' });
+
+  const settings = bridge.runtime.services.settings;
+  const activeCode = settings.getActiveIsolationCode();
+  const nextPresets = clone(presets);
+  const nextBindings = clone(bindings);
+  const nextConfig = currentConfig ? clone(currentConfig) : undefined;
+  const vnextPresets = nextPresets.map(toVnextPreset);
+
+  const desiredActiveName = options?.activePresetName ?? defaultName;
+  const matchedActive = desiredActiveName
+    ? vnextPresets.find(p => p.name === desiredActiveName || p.id === desiredActiveName)
+    : undefined;
+  const resolvedActiveId =
+    matchedActive?.id ??
+    (defaultName ? vnextPresets.find(p => p.name === defaultName || p.id === defaultName)?.id : '') ??
+    '';
+
+  const stagedEntries: Array<{ cacheKey: string; seq: number }> = [];
+  const stagePending = (sectionKey: string, value: unknown): void => {
+    const cacheKey = `${activeCode}::${sectionKey}`;
+    const seq = ++bridge.nextSectionSeq;
+    bridge.pendingSections.set(cacheKey, { seq, value });
+    stagedEntries.push({ cacheKey, seq });
+  };
+
+  stagePending(SECTION_API_PRESETS, nextPresets);
+  stagePending(SECTION_DEFAULT_API_PRESET, defaultName);
+  stagePending(SECTION_API_BINDINGS, nextBindings);
+  if (nextConfig) {
+    stagePending(SECTION_API_CONFIG, nextConfig);
   }
-  for (const preset of presets) {
-    void bridge.runtime.services.settings.upsertApiPreset(toVnextPreset(preset));
-  }
+
+  void settings.withWrite(draft => {
+    const profile = draft.profiles[activeCode];
+    if (!profile) return;
+    profile.apiPresets = vnextPresets;
+    profile.activeApiPresetId = resolvedActiveId;
+    if (options?.deletedPresetName) {
+      for (const role of FEATURE_PRESET_ROLES) {
+        if (profile.featurePresetIds[role] === options.deletedPresetName) {
+          delete profile.featurePresetIds[role];
+        }
+      }
+    }
+    profile.sections[SECTION_API_PRESETS] = nextPresets;
+    profile.sections[SECTION_DEFAULT_API_PRESET] = defaultName;
+    profile.sections[SECTION_API_BINDINGS] = nextBindings;
+    if (nextConfig) {
+      profile.sections[SECTION_API_CONFIG] = nextConfig;
+    }
+  }).finally(() => {
+    for (const entry of stagedEntries) {
+      const latest = bridge.pendingSections.get(entry.cacheKey);
+      if (latest && latest.seq === entry.seq) {
+        bridge.pendingSections.delete(entry.cacheKey);
+      }
+    }
+  });
+}
+
+function normalizeStatusCustomApiFormat(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  return CUSTOM_API_FORMAT_WHITELIST.has(raw) ? raw : '';
+}
+
+function extractModelIdsFromPayload(payload: unknown): string[] {
+  const items = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object'
+      ? Array.isArray((payload as Record<string, unknown>)['data'])
+        ? ((payload as Record<string, unknown>)['data'] as unknown[])
+        : Array.isArray((payload as Record<string, unknown>)['models'])
+          ? ((payload as Record<string, unknown>)['models'] as unknown[])
+          : Array.isArray((payload as Record<string, unknown>)['result'])
+            ? ((payload as Record<string, unknown>)['result'] as unknown[])
+            : []
+      : [];
+
+  const models = items
+    .map(item => {
+      if (typeof item === 'string') return item.trim();
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const rawId = typeof rec['id'] === 'string'
+          ? rec['id']
+          : typeof rec['name'] === 'string'
+            ? rec['name']
+            : '';
+        return rawId.replace(/^models\//, '').trim();
+      }
+      return '';
+    })
+    .filter(Boolean);
+
+  return Array.from(new Set(models));
 }
 
 function buildModelsUrl(rawUrl: string, customApiFormat: string): string {
@@ -304,6 +480,7 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
     presets: [],
     defaultApiPresetName: '',
     activePresetName: '',
+    selectedPresetName: '',
     currentConfigReady: false,
     currentConfigLabel: '当前 API 配置不完整',
     currentChatKey: getCurrentChatId(),
@@ -329,10 +506,14 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       this.presets = readPresetsFromRuntime();
       const rawDefault = readDefaultPresetName();
       this.defaultApiPresetName = findPresetByName(this.presets, rawDefault) ? rawDefault : '';
+      if (this.selectedPresetName && !findPresetByName(this.presets, this.selectedPresetName)) {
+        this.selectedPresetName = '';
+      }
       this.activePresetName = resolveDisplayedActivePresetName(
         this.presets,
         this.defaultApiPresetName,
         this.currentChatKey,
+        this.selectedPresetName,
       );
       const currentConfig = resolveCurrentConfigStatus();
       this.currentConfigReady = currentConfig.ready;
@@ -350,7 +531,9 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       }
       const bindings = readBindings();
       const preset = findPresetByName(presets, target);
-      persistPresetsAndMeta(presets, target, bindings, preset?.apiConfig);
+      persistPresetsAndMeta(presets, target, bindings, preset?.apiConfig, {
+        activePresetName: this.selectedPresetName || target,
+      });
       return this.applyWriteResult({ ok: true });
     },
     setActivePresetForCurrentChat(name: string): boolean {
@@ -365,9 +548,15 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
         if (target) bindings[chatKey] = { presetName: target, updatedAt: Date.now() };
         else delete bindings[chatKey];
       }
-      const defaultName = readDefaultPresetName();
+      let defaultName = readDefaultPresetName();
+      if (!chatKey && target && !defaultName) {
+        defaultName = target;
+      }
+      this.selectedPresetName = target;
       const preset = findPresetByName(presets, target);
-      persistPresetsAndMeta(presets, defaultName, bindings, preset?.apiConfig);
+      persistPresetsAndMeta(presets, defaultName, bindings, preset?.apiConfig, {
+        activePresetName: target || defaultName,
+      });
       return this.applyWriteResult({ ok: true });
     },
     savePreset(presetInput: AcuV2ApiPreset, originalName = ''): boolean {
@@ -399,16 +588,26 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       }
 
       let defaultName = readDefaultPresetName();
+      if (!defaultName) {
+        defaultName = newName;
+      }
       const bindings = readBindings();
       if (oldName && oldName !== newName) {
         if (defaultName === oldName) defaultName = newName;
         for (const [k, v] of Object.entries(bindings)) {
           if (v.presetName === oldName) bindings[k] = { presetName: newName, updatedAt: Date.now() };
         }
-        const bridge = getUiBridge();
-        if (bridge) void bridge.runtime.services.settings.deleteApiPreset(oldName);
+        if (this.selectedPresetName === oldName) {
+          this.selectedPresetName = newName;
+        }
       }
-      persistPresetsAndMeta(presets, defaultName, bindings, normalized.apiConfig);
+      const chatKey = getCurrentChatId();
+      if (!chatKey || !this.selectedPresetName || this.selectedPresetName === oldName) {
+        this.selectedPresetName = newName;
+      }
+      persistPresetsAndMeta(presets, defaultName, bindings, normalized.apiConfig, {
+        activePresetName: newName,
+      });
       return this.applyWriteResult({ ok: true });
     },
     saveCurrentConfigAsPreset(name: string): boolean {
@@ -434,14 +633,23 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       for (const [k, v] of Object.entries(bindings)) {
         if (v.presetName === target) delete bindings[k];
       }
-      const bridge = getUiBridge();
-      if (bridge) void bridge.runtime.services.settings.deleteApiPreset(target);
-      persistPresetsAndMeta(next, defaultName, bindings);
+      if (this.selectedPresetName === target) {
+        this.selectedPresetName = '';
+      }
+      persistPresetsAndMeta(next, defaultName, bindings, undefined, {
+        activePresetName: this.selectedPresetName || defaultName,
+        deletedPresetName: target,
+      });
       return this.applyWriteResult({ ok: true });
     },
     async testConnectionForConfig(
       apiConfig: Partial<AcuV2ApiConfig>,
-      options?: { nonPrefillSupport?: boolean; signal?: AbortSignal },
+      options?: {
+        nonPrefillSupport?: boolean;
+        streamingEnabled?: boolean;
+        reasoningEffort?: string;
+        signal?: AbortSignal;
+      },
     ): Promise<ApiConnectionTestResult> {
       const bridge = getUiBridge();
       const cfg = normalizeConfig(apiConfig);
@@ -451,20 +659,30 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       if (!bridge) {
         return { ok: false, elapsedMs: 0, error: '运行时未绑定（ui-bridge 未初始化）。' };
       }
+      const cfgRecord = apiConfig as unknown as Record<string, unknown>;
       const preset = toVnextPreset({
         name: '__connection_test__',
         apiMode: 'custom',
         apiConfig: cfg,
         nonPrefillSupport: options?.nonPrefillSupport === true,
+        ...(typeof options?.streamingEnabled === 'boolean'
+          ? { streamingEnabled: options.streamingEnabled }
+          : typeof cfgRecord['streamingEnabled'] === 'boolean'
+            ? { streamingEnabled: cfgRecord['streamingEnabled'] }
+            : {}),
+        ...(typeof options?.reasoningEffort === 'string' && options.reasoningEffort
+          ? { reasoningEffort: options.reasoningEffort }
+          : typeof cfgRecord['reasoningEffort'] === 'string' && cfgRecord['reasoningEffort']
+            ? { reasoningEffort: cfgRecord['reasoningEffort'] }
+            : {}),
       });
       const res = await bridge.runtime.services.ai.testConnection(preset, options?.signal);
-      const reply = (res as { reply?: string }).reply;
       return {
         ok: res.ok,
         elapsedMs: res.latencyMs,
         model: res.model,
         ...(res.ok
-          ? { reply: reply || '连接成功', note: `连接成功（${res.latencyMs}ms）` }
+          ? { reply: res.reply || '连接成功', note: `连接成功（${res.latencyMs}ms）` }
           : { error: res.error || '连接测试失败' }),
       };
     },
@@ -482,59 +700,102 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       this.modelLoadError = '';
 
       const rawUrl = String(apiConfig.url ?? '').trim();
-      const apiKey = String(apiConfig.apiKey ?? '').trim();
-      const format = String(apiConfig.customApiFormat ?? 'openai_compat').trim();
+      const apiKey = String(apiConfig.apiKey ?? '').replace(/[\r\n\0]+/g, '').trim();
+      const rawFormat = String(apiConfig.customApiFormat ?? 'openai_compat').trim();
+      const format = rawFormat || 'openai_compat';
+      const sendChannel: ApiSendChannel = apiConfig.sendChannel === 'direct' ? 'direct' : 'tavern';
+      const bridge = getUiBridge();
+      const useTavernProxy = sendChannel !== 'direct' && bridge !== null;
+
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, MODEL_PROBE_TIMEOUT_MS);
 
       try {
-        const modelsUrl = buildModelsUrl(rawUrl, format);
-        if (!modelsUrl) throw new Error('API 地址为空。');
-        assertSafeHttpEndpoint(modelsUrl);
+        if (!rawUrl) throw new Error('API 地址为空。');
+        assertSafeHttpEndpoint(rawUrl);
 
-        const headers: Record<string, string> = {};
-        if (apiKey) {
+        let response: Response;
+        if (useTavernProxy) {
+          const includeHeaders = buildCustomIncludeHeaderLines({
+            endpoint: rawUrl,
+            apiKey,
+            requestHeadersRaw: apiConfig.requestHeaders,
+            includeBearerAuth: true,
+          });
+          const hostHeaders = bridge.runtime.services.host.getRequestHeaders();
+          response = await fetch(TAVERN_STATUS_URL, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+              ...hostHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              reverse_proxy: rawUrl,
+              proxy_password: apiKey,
+              chat_completion_source: 'custom',
+              custom_api_format: normalizeStatusCustomApiFormat(format),
+              custom_url: apiKey ? '' : rawUrl,
+              custom_include_headers: includeHeaders,
+            }),
+            signal: controller.signal,
+          });
+        } else {
+          const modelsUrl = buildModelsUrl(rawUrl, format);
+          if (!modelsUrl) throw new Error('API 地址为空。');
+          assertSafeHttpEndpoint(modelsUrl);
+
+          const headers: Record<string, string> = { Accept: 'application/json' };
           if (format === 'claude_messages') {
-            headers['x-api-key'] = apiKey;
             headers['anthropic-version'] = '2023-06-01';
+            headers['anthropic-dangerous-direct-browser-access'] = 'true';
+            if (apiKey) headers['x-api-key'] = apiKey;
           } else if (format === 'gemini_generate_content' || format === 'gemini_interactions') {
-            headers['x-goog-api-key'] = apiKey;
-          } else {
+            if (apiKey) headers['x-goog-api-key'] = apiKey;
+          } else if (apiKey) {
             headers['Authorization'] = `Bearer ${apiKey}`;
           }
+
+          response = await fetch(modelsUrl, {
+            method: 'GET',
+            redirect: 'error',
+            credentials: 'omit',
+            headers,
+            signal: controller.signal,
+          });
         }
 
-        const response = await fetch(modelsUrl, { method: 'GET', headers });
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+          const errText = await response.text().catch((): string => '');
+          const detail = errText.trim().slice(0, 160);
+          throw new Error(detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`);
         }
-        const payload = (await response.json()) as Record<string, unknown>;
+        const payload: unknown = await response.json();
         if (generation !== this.modelListGeneration) return false;
 
-        const items = Array.isArray(payload['data'])
-          ? payload['data']
-          : Array.isArray(payload['models'])
-            ? payload['models']
-            : [];
-        const models = items
-          .map(item => {
-            if (typeof item === 'string') return item.trim();
-            if (item && typeof item === 'object') {
-              const rec = item as Record<string, unknown>;
-              const rawId = typeof rec['id'] === 'string' ? rec['id'] : typeof rec['name'] === 'string' ? rec['name'] : '';
-              return rawId.replace(/^models\//, '').trim();
-            }
-            return '';
-          })
-          .filter(Boolean);
-
-        this.modelOptions = Array.from(new Set(models));
+        this.modelOptions = extractModelIdsFromPayload(payload);
         this.modelLoadStatus = 'success';
         return true;
       } catch (err) {
         if (generation !== this.modelListGeneration) return false;
         this.modelOptions = [];
         this.modelLoadStatus = 'error';
-        this.modelLoadError = err instanceof Error ? err.message : '模型列表加载失败';
+        if (timedOut) {
+          this.modelLoadError = useTavernProxy
+            ? 'API 端点状态检查超时（15 秒内无响应）。若 TauriTavern 弹出了「允许连接到自定义端点？」授权窗，请先点击「信任并连接」后重试。'
+            : '加载模型列表超时（15 秒内无响应），请检查端点地址与网络后重试。';
+        } else if (!useTavernProxy && err instanceof TypeError) {
+          this.modelLoadError = `无法直接连接该端点（可能是跨域 CORS 被拦截或网络不可达）：${err.message}`;
+        } else {
+          this.modelLoadError = err instanceof Error ? err.message : '模型列表加载失败';
+        }
         return false;
+      } finally {
+        globalThis.clearTimeout(timer);
       }
     },
   },

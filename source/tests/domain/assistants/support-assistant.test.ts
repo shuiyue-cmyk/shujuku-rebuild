@@ -51,7 +51,10 @@ function createSequenceAiGateway(replies: readonly string[]): {
   return { gateway, requests };
 }
 
-function createFakeSettingsDomain(supportSection: Record<string, unknown>): ISettingsDomain {
+function createFakeSettingsDomain(
+  supportSection: Record<string, unknown>,
+  extraSections?: Record<string, unknown>,
+): ISettingsDomain {
   const profile: ProfileSettingsState = {
     version: 1,
     apiPresets: [],
@@ -69,7 +72,7 @@ function createFakeSettingsDomain(supportSection: Record<string, unknown>): ISet
     activeTemplatePresetName: '',
     tableUpdateLocks: {},
     specialIndexLocks: {},
-    sections: { support: supportSection },
+    sections: { support: supportSection, ...extraSections },
   };
   const snapshot: SettingsSnapshot = {
     version: 1,
@@ -289,5 +292,22 @@ describe('SupportAssistantService', () => {
     expect(userMsg).toContain('"activeTables": 3');
     expect(userMsg).not.toContain('sk-live-secret');
     expect(userMsg).not.toContain('live-token');
+  });
+
+  it('prefers supportAssistantSettings over stale supportAssistant and support sections', () => {
+    const ai = createSequenceAiGateway(['ok']);
+    const settings = createFakeSettingsDomain(
+      { includeDiagnostics: false },
+      {
+        supportAssistant: { includeDiagnostics: false, apiPresetName: 'stale-mid' },
+        supportAssistantSettings: { includeDiagnostics: true, apiPresetName: 'ui-primary' },
+      },
+    );
+
+    const service = new SupportAssistantService({ aiGateway: ai.gateway, settings });
+    const resolved = service.getSettings();
+    expect(resolved.includeDiagnostics).toBe(true);
+    expect(resolved.apiPresetName).toBe('ui-primary');
+    service.dispose();
   });
 });

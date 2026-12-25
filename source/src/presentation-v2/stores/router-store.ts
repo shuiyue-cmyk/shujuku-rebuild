@@ -27,6 +27,7 @@ import { readSection, writeSection } from './persistence';
 import { useUiModeStore } from './ui-mode-store';
 import { setContentReplaceEnabledBySettings, syncContentReplaceAvailability } from './content-replace-gate';
 import {
+  getUiBridge,
   isDecisionRecallStandaloneActive,
   normalizeDecisionRecallSettings,
   readSectionFromSettings,
@@ -59,22 +60,42 @@ function isKnownPage(id: unknown): id is string {
   return Boolean(normalized && ACU_V2_PAGE_REGISTRY.some(p => p.id === normalized));
 }
 
+function readContinuationEnabled(): boolean {
+  const settings = readSectionFromSettings<Record<string, unknown> | undefined>('continuationSettings', undefined);
+  if (settings && typeof settings === 'object' && !Array.isArray(settings) && typeof settings['enabled'] === 'boolean') {
+    return settings['enabled'];
+  }
+  return readSectionFromSettings<unknown>('continuationPageEnabled', true) !== false;
+}
+
+function readVectorIndexEnabled(): boolean {
+  const bridge = getUiBridge();
+  const globalFlag = bridge?.runtime.services.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal;
+  if (typeof globalFlag === 'boolean') {
+    return globalFlag;
+  }
+  return readSectionFromSettings<unknown>('summaryVectorIndexModeDefault', false) === true;
+}
+
 function readPlotEnabled(): boolean {
+  const bridge = getUiBridge();
+  const globalFlag = bridge?.runtime.services.settings.getSnapshot().globalMeta.plotEnabledGlobal;
+  if (typeof globalFlag === 'boolean') {
+    return globalFlag;
+  }
   const plot = readSectionFromSettings<Record<string, unknown> | undefined>('plotSettings', undefined);
   return plot?.['enabled'] === true;
 }
 
 function readInitialFeatureGates(): Record<string, boolean> {
   const rawRecall = readSectionFromSettings<unknown>('decisionRecallSettings', undefined);
-  const continuationEnabled = readSectionFromSettings<unknown>('continuationPageEnabled', true);
-  const vectorModeDefault = readSectionFromSettings<unknown>('summaryVectorIndexModeDefault', false);
 
   return {
     [FEATURE_GATE_CONTENT_REPLACE]: syncContentReplaceAvailability(),
     [FEATURE_GATE_TOKEN_SAVINGS]: readTokenSavingsSettings().enabled,
-    [FEATURE_GATE_CONTINUATION]: continuationEnabled !== false,
+    [FEATURE_GATE_CONTINUATION]: readContinuationEnabled(),
     [FEATURE_GATE_PLOT]: readPlotEnabled(),
-    [FEATURE_GATE_VECTOR_INDEX]: vectorModeDefault === true,
+    [FEATURE_GATE_VECTOR_INDEX]: readVectorIndexEnabled(),
     [FEATURE_GATE_DECISION_RECALL]: normalizeDecisionRecallSettings(rawRecall).enabled,
     [FEATURE_FLAG_PLOT_PAUSED]: isDecisionRecallStandaloneActive(rawRecall),
   };

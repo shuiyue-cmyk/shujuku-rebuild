@@ -14,7 +14,10 @@ import {
 import {
   SettingsDomainService,
   createDefaultApiPreset,
+  createDefaultAutoFillSettings,
 } from '../../../src/domain/settings';
+import { normalizeLockBucket } from '../../../src/domain/table';
+import { createEmptySheet } from '../../../src/core/table-model';
 
 function createMockHost(extensionSettings: Record<string, unknown> | null): IHostGateway {
   return {
@@ -334,5 +337,269 @@ describe('SettingsDomainService', () => {
       draft.customTemplates[''] = 'blocked';
     });
     expect(afterDispose.ok).toBe(false);
+  });
+
+  it('migrates nested legacy apiConfig presets and maps defaultApiPresetName to activeApiPresetId', async () => {
+    const legacyNamespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        apiPresets: [
+          {
+            name: 'TT Claude',
+            apiMode: 'custom',
+            apiConfig: {
+              url: 'https://tt-relay.example.com/v1',
+              apiKey: 'sk-tt-123',
+              model: 'claude-sonnet-4-5',
+              customApiFormat: 'claude_messages',
+              sendChannel: 'tavern',
+              bodyParams: 'top_k: 20',
+              requestHeaders: 'X-Relay: yes',
+            },
+          },
+        ],
+        defaultApiPresetName: 'TT Claude',
+        apiPresetBindingsByChat: { 'chat-1': { presetName: 'TT Claude', updatedAt: 42 } },
+        apiConfig: { url: 'https://tt-relay.example.com/v1', apiKey: 'sk-tt-123', model: 'claude-sonnet-4-5' },
+      }),
+    };
+    const extSettings: Record<string, unknown> = {
+      [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace,
+    };
+
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const snapshot = await service.load();
+
+    expect(snapshot.profile.apiPresets).toHaveLength(1);
+    const migrated = snapshot.profile.apiPresets[0]!;
+    expect(migrated.endpoint).toBe('https://tt-relay.example.com/v1');
+    expect(migrated.apiKey).toBe('sk-tt-123');
+    expect(migrated.model).toBe('claude-sonnet-4-5');
+    expect(migrated.protocol).toBe('anthropic');
+    expect(migrated.customApiFormat).toBe('claude_messages');
+    expect(migrated.sendChannel).toBe('tavern');
+    expect(migrated.bodyParams).toBe('top_k: 20');
+    expect(migrated.customHeaders).toEqual({ 'X-Relay': 'yes' });
+    expect(snapshot.profile.activeApiPresetId).toBe(migrated.id);
+    expect(snapshot.profile.sections['defaultApiPresetName']).toBe('TT Claude');
+    expect(snapshot.profile.sections['apiPresetBindingsByChat']).toEqual({
+      'chat-1': { presetName: 'TT Claude', updatedAt: 42 },
+    });
+    expect(Array.isArray(snapshot.profile.sections['apiPresets'])).toBe(true);
+  });
+
+  it('auto-heals already-migrated vnext settings with blank preset endpoints from read-only legacy namespace', async () => {
+    const legacyNamespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        apiPresets: [
+          {
+            name: 'Recovered Preset',
+            apiMode: 'custom',
+            apiConfig: {
+              url: 'https://recovered.example.com/v1',
+              apiKey: 'sk-recovered',
+              model: 'gpt-5',
+              customApiFormat: 'openai_compat',
+              sendChannel: 'tavern',
+            },
+          },
+        ],
+        defaultApiPresetName: 'Recovered Preset',
+        apiPresetBindingsByChat: { 'chat-9': { presetName: 'Recovered Preset', updatedAt: 100 } },
+        apiConfig: { url: 'https://recovered.example.com/v1', apiKey: 'sk-recovered', model: 'gpt-5' },
+      }),
+    };
+    const legacyBefore = JSON.stringify(legacyNamespace);
+
+    // Simulate a broken vnext snapshot migrated by the previous build (blank endpoint & apiKey).
+    const brokenVnextSnapshot = {
+      version: 1,
+      globalMeta: {
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        summaryVectorIndexModeGlobal: false,
+        plotEnabledGlobal: true,
+        vectorMemoryConfigGlobal: null,
+      },
+      activeIsolationCode: '',
+      profiles: {
+        '': {
+          version: 1,
+          apiPresets: [
+            {
+              id: 'preset_recovered_preset',
+              name: 'Recovered Preset',
+              protocol: 'openai',
+              endpoint: '',
+              apiKey: '',
+              model: '',
+              stream: true,
+              reasoningEffort: 'auto',
+              temperature: 0.7,
+              maxTokens: 4096,
+              contextLimitTokens: 0,
+              maxConcurrency: 4,
+              rateLimitRpm: 0,
+              customHeaders: {},
+              extraPrompts: { scopeGuardTargets: [], safetyReviewTargets: [] },
+            },
+          ],
+          activeApiPresetId: '',
+          featurePresetIds: {},
+          autoFill: { enabled: true, updateFrequency: 1, floorThreshold: 0, tokenThreshold: 0, minResponseLength: 0, skipFloors: 0, batchSize: 1 },
+          activeTemplatePresetName: '',
+          tableUpdateLocks: {},
+          specialIndexLocks: {},
+          sections: {},
+        },
+      },
+      customTemplates: {},
+      templatePresets: {},
+      apiPresetRevision: 0,
+      migratedFromLegacy: true,
+    };
+
+    const extSettings: Record<string, unknown> = {
+      [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace,
+      [VNEXT_SETTINGS_NAMESPACE]: brokenVnextSnapshot,
+    };
+
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const healed = await service.load();
+
+    expect(healed.profile.apiPresets).toHaveLength(1);
+    expect(healed.profile.apiPresets[0]?.endpoint).toBe('https://recovered.example.com/v1');
+    expect(healed.profile.apiPresets[0]?.apiKey).toBe('sk-recovered');
+    expect(healed.profile.apiPresets[0]?.model).toBe('gpt-5');
+    expect(healed.profile.apiPresets[0]?.sendChannel).toBe('tavern');
+    expect(healed.profile.activeApiPresetId).toBe(healed.profile.apiPresets[0]?.id);
+    expect(healed.profile.sections['defaultApiPresetName']).toBe('Recovered Preset');
+    expect(healed.apiPresetRevision).toBe(1);
+
+    // Persisted back to vnext namespace
+    const persisted = extSettings[VNEXT_SETTINGS_NAMESPACE] as { profiles: Record<string, { apiPresets: Array<{ endpoint: string }> }> };
+    expect(persisted.profiles['']?.apiPresets[0]?.endpoint).toBe('https://recovered.example.com/v1');
+
+    // Legacy namespace strictly untouched
+    expect(JSON.stringify(extSettings[LEGACY_SETTINGS_NAMESPACE])).toBe(legacyBefore);
+  });
+
+  it('uses legacy production defaults for autoFill and migrates all 7 flat legacy keys', async () => {
+    expect(createDefaultAutoFillSettings()).toEqual({
+      enabled: true,
+      updateFrequency: 1,
+      floorThreshold: 3,
+      tokenThreshold: 500,
+      minResponseLength: 500,
+      skipFloors: 0,
+      batchSize: 3,
+    });
+
+    const legacyNamespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        autoUpdateEnabled: false,
+        autoUpdateFrequency: 2,
+        autoUpdateThreshold: 6,
+        autoUpdateTokenThreshold: 1200,
+        updateBatchSize: 5,
+        skipUpdateFloors: 1,
+        tableFillMinResponseLength: 800,
+      }),
+    };
+    const extSettings: Record<string, unknown> = { [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace };
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const snapshot = await service.load();
+
+    expect(snapshot.profile.autoFill).toEqual({
+      enabled: false,
+      updateFrequency: 2,
+      floorThreshold: 6,
+      tokenThreshold: 1200,
+      batchSize: 5,
+      skipFloors: 1,
+      minResponseLength: 800,
+    });
+  });
+
+  it('preserves legacy positional tableUpdateLocks across migration and writes for lazy sheet migration', async () => {
+    const legacyNamespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        tableUpdateLocks: {
+          'chat-1::': {
+            sheet_chars: { rows: [0, 2], cols: [1], cells: ['1:0', 'bad'] },
+          },
+        },
+      }),
+    };
+    const extSettings: Record<string, unknown> = { [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace };
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const snapshot = await service.load();
+
+    const stored = snapshot.profile.tableUpdateLocks['chat-1::']?.['sheet_chars'];
+    expect(stored).toEqual({
+      v: 2,
+      rowIds: [],
+      colNames: [],
+      cells: [],
+      legacy: { rows: [0, 2], cols: [1], cells: ['1:0'] },
+    });
+
+    // Survives subsequent unrelated write
+    await service.withWrite(draft => {
+      draft.profiles['']!.sections['unrelated'] = true;
+    });
+    const afterWrite = service.getActiveProfile().tableUpdateLocks['chat-1::']?.['sheet_chars'];
+    expect(afterWrite).toEqual(stored);
+
+    // Lazily migrates once TableSheet is loaded
+    const sheet = createEmptySheet({
+      uid: 'sheet_chars',
+      name: '角色表',
+      headers: ['row_id', '姓名', '境界'],
+      orderNo: 0,
+    });
+    sheet.content.push(['r1', '林风', '筑基']);
+    sheet.content.push(['r2', '苏璃', '金丹']);
+    sheet.content.push(['r3', '陈默', '练气']);
+    expect(normalizeLockBucket(afterWrite, sheet)).toEqual({
+      v: 2,
+      rowIds: ['r1', 'r3'],
+      colNames: ['境界'],
+      cells: [['r2', '姓名']],
+    });
+  });
+
+  it('falls back to default profile vectorMemoryConfig and preserves globalMeta.extra during legacy migration', async () => {
+    const legacyNamespace: Record<string, unknown> = {
+      [LEGACY_STORAGE_KEY_GLOBAL_META]: JSON.stringify({
+        version: 1,
+        activeIsolationCode: '',
+        isolationCodeList: [],
+        vectorMemoryConfigGlobal: null,
+        customGlobalFlag: 'kept',
+      }),
+      [getLegacyProfileSettingsKey('')]: JSON.stringify({
+        vectorMemoryConfig: {
+          embeddingEndpoint: 'https://embed.example.com/v1',
+          embeddingModel: 'text-embedding-3-small',
+        },
+      }),
+    };
+    const extSettings: Record<string, unknown> = { [LEGACY_SETTINGS_NAMESPACE]: legacyNamespace };
+    const bridge = new SettingsStorageBridge({ host: createMockHost(extSettings) });
+    const service = new SettingsDomainService({ storageBridge: bridge });
+    const snapshot = await service.load();
+
+    expect(snapshot.globalMeta.vectorMemoryConfigGlobal).toEqual({
+      embeddingEndpoint: 'https://embed.example.com/v1',
+      embeddingModel: 'text-embedding-3-small',
+    });
+    expect(snapshot.profiles['']?.sections['legacyGlobalMetaExtra']).toEqual({
+      customGlobalFlag: 'kept',
+    });
   });
 });

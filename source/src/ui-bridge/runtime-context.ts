@@ -271,7 +271,12 @@ export async function writeSectionToSettings<T>(
     const result = await settings.withWrite(draft => {
       const profile = draft.profiles[activeCode];
       if (!profile) return;
-      profile.sections[sectionKey] = next;
+      const draftCurrent =
+        Object.prototype.hasOwnProperty.call(profile.sections, sectionKey) &&
+        profile.sections[sectionKey] !== undefined
+          ? (profile.sections[sectionKey] as T)
+          : fallback;
+      profile.sections[sectionKey] = updater(draftCurrent);
     });
     return result.ok;
   } finally {

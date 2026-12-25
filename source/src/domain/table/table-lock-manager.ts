@@ -68,10 +68,61 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function mergeLegacyBucket(
+  raw: Record<string, unknown>,
+  content: readonly (readonly TableCellValue[])[],
+  rowIds: string[],
+  rowIdSeen: Set<string>,
+  colNames: string[],
+  colNameSeen: Set<string>,
+  cells: [string, string][],
+  cellSeen: Set<string>,
+): void {
+  if (Array.isArray(raw.rows)) {
+    for (const rawIndex of raw.rows) {
+      const idx = Number(rawIndex);
+      if (!Number.isInteger(idx)) continue;
+      const rowId = rowIdAtDataIndex(content, idx);
+      if (rowId && !rowIdSeen.has(rowId)) {
+        rowIdSeen.add(rowId);
+        rowIds.push(rowId);
+      }
+    }
+  }
+
+  if (Array.isArray(raw.cols)) {
+    for (const rawIndex of raw.cols) {
+      const idx = Number(rawIndex);
+      if (!Number.isInteger(idx)) continue;
+      const colName = colNameAtDataIndex(content, idx);
+      if (colName && !colNameSeen.has(colName)) {
+        colNameSeen.add(colName);
+        colNames.push(colName);
+      }
+    }
+  }
+
+  if (Array.isArray(raw.cells)) {
+    for (const rawKey of raw.cells) {
+      if (typeof rawKey !== 'string') continue;
+      const match = /^(\d+):(\d+)$/.exec(rawKey.trim());
+      if (!match) continue;
+      const rowId = rowIdAtDataIndex(content, Number(match[1]));
+      const colName = colNameAtDataIndex(content, Number(match[2]));
+      if (!rowId || !colName) continue;
+      const key = makeCellLockKey(rowId, colName);
+      if (cellSeen.has(key)) continue;
+      cellSeen.add(key);
+      cells.push([rowId, colName]);
+    }
+  }
+}
+
 /**
  * Normalizes any lock bucket payload into canonical v2 identity format.
  * Automatically migrates legacy index-based `{ rows: number[], cols: number[], cells: 'r:c'[] }`
- * buckets using `sheet.content` when provided.
+ * buckets (including v2 buckets carrying a preserved `legacy` field) using `sheet.content`
+ * when provided.
  */
 export function normalizeLockBucket(raw: unknown, sheet?: TableSheet): TableLockBucket {
   if (!isPlainRecord(raw)) {
@@ -121,6 +172,32 @@ export function normalizeLockBucket(raw: unknown, sheet?: TableSheet): TableLock
       }
     }
 
+    if (isPlainRecord(raw.legacy)) {
+      const content = sheet?.content;
+      if (Array.isArray(content) && Array.isArray(content[0])) {
+        mergeLegacyBucket(raw.legacy, content, rowIds, rowIdSeen, colNames, colNameSeen, cells, cellSeen);
+      } else {
+        const preservedLegacy = {
+          rows: Array.isArray(raw.legacy.rows)
+            ? raw.legacy.rows.filter((x): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0)
+            : [],
+          cols: Array.isArray(raw.legacy.cols)
+            ? raw.legacy.cols.filter((x): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0)
+            : [],
+          cells: Array.isArray(raw.legacy.cells)
+            ? raw.legacy.cells.filter((x): x is string => typeof x === 'string' && /^\d+:\d+$/.test(x.trim()))
+            : [],
+        };
+        if (
+          preservedLegacy.rows.length > 0 ||
+          preservedLegacy.cols.length > 0 ||
+          preservedLegacy.cells.length > 0
+        ) {
+          return { v: 2, rowIds, colNames, cells, legacy: preservedLegacy } as TableLockBucket;
+        }
+      }
+    }
+
     return { v: 2, rowIds, colNames, cells };
   }
 
@@ -132,47 +209,11 @@ export function normalizeLockBucket(raw: unknown, sheet?: TableSheet): TableLock
 
   const rowIdSeen = new Set<string>();
   const rowIds: string[] = [];
-  if (Array.isArray(raw.rows)) {
-    for (const rawIndex of raw.rows) {
-      const idx = Number(rawIndex);
-      if (!Number.isInteger(idx)) continue;
-      const rowId = rowIdAtDataIndex(content, idx);
-      if (rowId && !rowIdSeen.has(rowId)) {
-        rowIdSeen.add(rowId);
-        rowIds.push(rowId);
-      }
-    }
-  }
-
   const colNameSeen = new Set<string>();
   const colNames: string[] = [];
-  if (Array.isArray(raw.cols)) {
-    for (const rawIndex of raw.cols) {
-      const idx = Number(rawIndex);
-      if (!Number.isInteger(idx)) continue;
-      const colName = colNameAtDataIndex(content, idx);
-      if (colName && !colNameSeen.has(colName)) {
-        colNameSeen.add(colName);
-        colNames.push(colName);
-      }
-    }
-  }
-
   const cellSeen = new Set<string>();
   const cells: [string, string][] = [];
-  if (Array.isArray(raw.cells)) {
-    for (const rawKey of raw.cells) {
-      const match = /^(\d+):(\d+)$/.exec(String(rawKey ?? '').trim());
-      if (!match) continue;
-      const rowId = rowIdAtDataIndex(content, Number(match[1]));
-      const colName = colNameAtDataIndex(content, Number(match[2]));
-      if (!rowId || !colName) continue;
-      const key = makeCellLockKey(rowId, colName);
-      if (cellSeen.has(key)) continue;
-      cellSeen.add(key);
-      cells.push([rowId, colName]);
-    }
-  }
+  mergeLegacyBucket(raw, content, rowIds, rowIdSeen, colNames, colNameSeen, cells, cellSeen);
 
   return { v: 2, rowIds, colNames, cells };
 }
@@ -344,7 +385,7 @@ export function enforceLocksOnCatalogDiff(
 
     const bucket = normalizeLockBucket(locksBySheetKey[sheetKey], prevSheet);
     const specialLocked =
-      Boolean(specialIndexLocks?.[sheetKey]) && isSummaryOrChronicleSheet(prevSheet);
+      specialIndexLocks?.[sheetKey] !== false && isSummaryOrChronicleSheet(prevSheet);
     const prevSummaryColIdx = specialLocked ? getSummaryIndexColumnIndex(prevSheet) : -1;
 
     if (isLockBucketEmpty(bucket) && prevSummaryColIdx < 1) {

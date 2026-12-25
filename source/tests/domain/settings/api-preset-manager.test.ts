@@ -228,6 +228,13 @@ describe('api-preset-manager', () => {
       activeApiPresetId: 'gone',
     };
     expect(resolveEffectiveApiPreset(profileWithStaleActive, 'agent')?.id).toBe('p1');
+
+    const profileWithNameRole: ProfileSettingsState = {
+      ...profile,
+      featurePresetIds: { plot: 'Plot Role' },
+    };
+    expect(resolveEffectiveApiPreset(profileWithNameRole, 'plot')?.id).toBe('p3');
+
     expect(resolveEffectiveApiPreset(createDefaultProfileSettings())).toBeNull();
   });
 
@@ -271,6 +278,65 @@ describe('api-preset-manager', () => {
     expect(draft.featurePresetIds.plot).toBeUndefined();
     expect(draft.featurePresetIds.recall).toBe('b');
     expect(draft.apiPresets.map(p => p.id)).toEqual(['b']);
+  });
+
+  it('normalizes nested legacy apiConfig losslessly including headers, format, and channel', () => {
+    const preset = normalizeApiPreset({
+      name: 'Nested Claude',
+      apiMode: 'custom',
+      nonPrefillSupport: true,
+      publicServiceMode: true,
+      jsonFormatOutput: true,
+      apiConfig: {
+        url: 'https://relay.example.com/v1',
+        apiKey: 'sk-relay-key',
+        model: 'claude-sonnet-4-5',
+        customApiFormat: 'claude_messages',
+        sendChannel: 'tavern',
+        max_tokens: 16384,
+        temperature: 0.3,
+        bodyParams: 'top_k: 40',
+        excludeBodyParams: 'top_p, presence_penalty',
+        requestHeaders: 'X-Custom-One: alpha\nX-Custom-Two: beta:gamma',
+        promptPostProcessing: 'strict',
+        preserveMultipleSystem: false,
+        uniqueSessionHeaderEnabled: true,
+        uniqueSessionHeaderName: 'x-my-session',
+        streamingEnabled: false,
+        reasoningEffort: 'high',
+        extraPrompts: {
+          scopeGuard: { fill: true, plot: false },
+          safetyReview: { summary: true },
+        },
+      },
+    });
+
+    expect(preset.protocol).toBe('anthropic');
+    expect(preset.endpoint).toBe('https://relay.example.com/v1');
+    expect(preset.apiKey).toBe('sk-relay-key');
+    expect(preset.model).toBe('claude-sonnet-4-5');
+    expect(preset.customApiFormat).toBe('claude_messages');
+    expect(preset.sendChannel).toBe('tavern');
+    expect(preset.maxTokens).toBe(16384);
+    expect(preset.temperature).toBe(0.3);
+    expect(preset.stream).toBe(false);
+    expect(preset.reasoningEffort).toBe('high');
+    expect(preset.bodyParams).toBe('top_k: 40');
+    expect(preset.excludeBodyParams).toBe('top_p, presence_penalty');
+    expect(preset.requestHeadersRaw).toBe('X-Custom-One: alpha\nX-Custom-Two: beta:gamma');
+    expect(preset.customHeaders).toEqual({
+      'X-Custom-One': 'alpha',
+      'X-Custom-Two': 'beta:gamma',
+    });
+    expect(preset.promptPostProcessing).toBe('strict');
+    expect(preset.preserveMultipleSystem).toBe(false);
+    expect(preset.nonPrefillSupport).toBe(true);
+    expect(preset.publicServiceMode).toBe(true);
+    expect(preset.jsonFormatOutput).toBe(true);
+    expect(preset.uniqueSessionHeaderEnabled).toBe(true);
+    expect(preset.uniqueSessionHeaderName).toBe('x-my-session');
+    expect(preset.extraPrompts.scopeGuardTargets).toEqual(['fill']);
+    expect(preset.extraPrompts.safetyReviewTargets).toEqual(['summary']);
   });
 
   it('validates HTTP/HTTPS endpoints and rejects unsafe schemes', () => {

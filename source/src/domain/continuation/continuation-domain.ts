@@ -87,6 +87,7 @@ export class ContinuationDomainService implements IContinuationDomain {
   private readonly runner: ContinuationRunner;
   private readonly sessions = new Map<string, ContinuationSessionState>();
   private sessionSeq = 0;
+  private clearGeneration = 0;
 
   constructor(options: ContinuationDomainOptions) {
     this.aiGateway = options.aiGateway;
@@ -222,6 +223,42 @@ export class ContinuationDomainService implements IContinuationDomain {
     }
   }
 
+  updateStageOutline(sessionId: string, outline: StageOutline): ContinuationSessionState {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error(`Continuation session "${sessionId}" not found`);
+    }
+
+    const cloned = cloneOutline(outline);
+    const existingIndex = session.outlines.findIndex(item => item.stageIndex === cloned.stageIndex);
+    let nextOutlines: StageOutline[];
+
+    if (existingIndex >= 0) {
+      nextOutlines = session.outlines.map((item, idx) =>
+        idx === existingIndex ? cloned : cloneOutline(item),
+      );
+    } else if (session.currentStageIndex >= 0 && session.currentStageIndex < session.outlines.length) {
+      const targetStageIndex = session.outlines[session.currentStageIndex]!.stageIndex;
+      nextOutlines = session.outlines.map((item, idx) =>
+        idx === session.currentStageIndex
+          ? { ...cloned, stageIndex: targetStageIndex }
+          : cloneOutline(item),
+      );
+    } else {
+      nextOutlines = [
+        ...session.outlines.map(cloneOutline),
+        { ...cloned, stageIndex: session.outlines.length },
+      ];
+    }
+
+    const updated: ContinuationSessionState = {
+      ...session,
+      outlines: nextOutlines,
+    };
+    this.sessions.set(sessionId, updated);
+    return cloneSession(updated);
+  }
+
   approveOutline(sessionId: string): ContinuationSessionState {
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -281,15 +318,22 @@ export class ContinuationDomainService implements IContinuationDomain {
       return cloneSession(invalid);
     }
 
+    const clearGenAtStart = this.clearGeneration;
     const finalState = await this.runner.run({
       session,
       turnExecutor,
       ...(signal !== undefined ? { signal } : {}),
       onStateChange: (next) => {
+        if (this.clearGeneration !== clearGenAtStart || !this.sessions.has(sessionId)) {
+          return;
+        }
         this.sessions.set(sessionId, cloneSession(next));
       },
     });
 
+    if (this.clearGeneration !== clearGenAtStart || !this.sessions.has(sessionId)) {
+      return cloneSession(finalState);
+    }
     this.sessions.set(sessionId, cloneSession(finalState));
     return cloneSession(finalState);
   }
@@ -355,6 +399,13 @@ export class ContinuationDomainService implements IContinuationDomain {
       return false;
     }
     return isResumableSession(session);
+  }
+
+  clearAll(): void {
+    this.clearGeneration += 1;
+    this.runner.abortAll();
+    this.sessions.clear();
+    this.materialStore.clear();
   }
 
   dispose(): void {

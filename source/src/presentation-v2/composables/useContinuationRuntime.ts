@@ -15,9 +15,11 @@ import {
 import {
   getCurrentChatId,
   getUiBridge,
+  notifyContinuationSessionChanged,
   readSectionFromSettings,
   writeSectionToSettings,
 } from '../../ui-bridge/runtime-context';
+import type { ContinuationPromptKind } from '../../ui-bridge/v3-extra-facades';
 import { useToastStore } from '../stores/toast-store';
 
 /** 连续高压轮上限的可配置上界。 */
@@ -80,7 +82,7 @@ export interface ContinuationSettingsView {
   apiPresetMode: 'current' | 'fixed';
   fixedApiPresetName: string;
   promptCacheEnabled: boolean;
-  agentApiPresets: Record<string, string>;
+  agentApiPresets: Record<string, { mode: 'inherit' | 'current' | 'fixed'; presetName: string } | string>;
   outlinePrompt: ContinuationPromptSegmentView[];
   agentPrompts: Record<ContinuationAgentPromptKey_UI, ContinuationPromptSegmentView[]>;
   promptForceDefaultVersion?: string;
@@ -117,6 +119,104 @@ export interface ContinuationTaskView {
 }
 
 const CONTINUATION_SETTINGS_SECTION_KEY = 'continuationSettings';
+const CONTINUATION_SESSION_SECTION_KEY = 'continuationSession';
+
+const PROMPT_KIND_TO_AGENT_KEY: Readonly<Record<string, ContinuationAgentPromptKey_UI>> = {
+  main: 'main',
+  agent_main: 'main',
+  arcArchitect: 'arcArchitect',
+  agent_arc: 'arcArchitect',
+  maintainer: 'maintainer',
+  agent_maintainer: 'maintainer',
+  mainlinePlanner: 'mainlinePlanner',
+  agent_mainline: 'mainlinePlanner',
+  agent_planner: 'mainlinePlanner',
+  beatPlanner: 'beatPlanner',
+  agent_beat: 'beatPlanner',
+  reviewer: 'reviewer',
+  agent_reviewer: 'reviewer',
+  finalReviewer: 'finalReviewer',
+  agent_final_reviewer: 'finalReviewer',
+  webResearcher: 'webResearcher',
+  agent_web_researcher: 'webResearcher',
+  instructionComposer: 'instructionComposer',
+  agent_instruction_composer: 'instructionComposer',
+  agent_writer: 'instructionComposer',
+  requirementsMaintainer: 'requirementsMaintainer',
+  agent_requirements_maintainer: 'requirementsMaintainer',
+};
+
+type ExtendedContinuationService = {
+  updateStageOutline?: (sessionId: string, outline: StageOutline) => ContinuationSessionState;
+  clearAll?: () => void;
+};
+
+function resolvePromptKind(
+  kind: 'outline' | ContinuationAgentPromptKey_UI | ContinuationPromptKind | string,
+): 'outline' | ContinuationAgentPromptKey_UI | null {
+  if (kind === 'outline') return 'outline';
+  return PROMPT_KIND_TO_AGENT_KEY[kind] ?? null;
+}
+
+function normalizeEditedOutline(
+  raw: unknown,
+  fallbackStageIndex: number,
+  fallbackStatus: StageOutline['status'],
+): StageOutline | null {
+  if (!isPlainRecord(raw)) return null;
+  const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : `Stage ${fallbackStageIndex + 1}`;
+  const goal = typeof raw.goal === 'string' ? raw.goal.trim() : '';
+  const stageIndex = typeof raw.stageIndex === 'number' && Number.isInteger(raw.stageIndex) && raw.stageIndex >= 0
+    ? raw.stageIndex
+    : fallbackStageIndex;
+  const status: StageOutline['status'] =
+    raw.status === 'planning'
+    || raw.status === 'awaiting_review'
+    || raw.status === 'running'
+    || raw.status === 'completed'
+    || raw.status === 'abandoned'
+    || raw.status === 'failed'
+      ? raw.status
+      : fallbackStatus;
+
+  let beats: string[] = [];
+  if (Array.isArray(raw.beats)) {
+    beats = raw.beats.map(item => String(item ?? '').trim()).filter(Boolean);
+  } else if (Array.isArray(raw.nodes)) {
+    for (const node of raw.nodes) {
+      if (!isPlainRecord(node)) continue;
+      if (Array.isArray(node.turns) && node.turns.length > 0) {
+        for (const turn of node.turns) {
+          if (!isPlainRecord(turn)) continue;
+          const text = typeof turn.instruction === 'string'
+            ? turn.instruction.trim()
+            : (typeof turn.goal === 'string' ? turn.goal.trim() : '');
+          if (text) beats.push(text);
+        }
+      } else if (typeof node.title === 'string' && node.title.trim()) {
+        beats.push(node.title.trim());
+      }
+    }
+  }
+  if (beats.length === 0) {
+    beats = [goal || title];
+  }
+
+  const rawTargetTurns = raw.targetTurns ?? raw.totalTurns;
+  const parsedTurns = Number(rawTargetTurns);
+  const targetTurns = Number.isFinite(parsedTurns) && parsedTurns >= 1
+    ? Math.trunc(parsedTurns)
+    : Math.max(1, beats.length);
+
+  return {
+    stageIndex,
+    title,
+    goal,
+    beats,
+    targetTurns,
+    status,
+  };
+}
 
 const CONTINUATION_STOP_REASON_LABELS_ACU: Record<string, string> = {
   manual: '用户手动停止',
@@ -155,6 +255,15 @@ function buildDefaultAgentPrompts(): Record<ContinuationAgentPromptKey_UI, Conti
   };
 }
 
+function buildDefaultAgentApiPresets(): Record<string, { mode: 'inherit' | 'current' | 'fixed'; presetName: string }> {
+  const result: Record<string, { mode: 'inherit' | 'current' | 'fixed'; presetName: string }> = {};
+  const roles = ['main', 'outline', ...CONTINUATION_AGENT_PROMPT_KEYS_UI.filter(k => k !== 'main')];
+  for (const role of roles) {
+    result[role] = { mode: 'inherit', presetName: '' };
+  }
+  return result;
+}
+
 function buildDefaultSettings(): ContinuationSettingsView {
   return {
     stageSize: 'standard',
@@ -178,16 +287,46 @@ function buildDefaultSettings(): ContinuationSettingsView {
     storyTailFloors: 2,
     agentReadTokenBudget: 4000,
     agentReadFallbackTokens: 1500,
-    finalReview: { enabled: false },
-    workflow: { autoRepair: true, maxRepairs: 2 },
-    webResearch: { enabled: false },
+    finalReview: {
+      enabled: false,
+      readTokenBudget: '50%',
+      maxExtraReads: 6,
+    },
+    workflow: {
+      autoFixEnabled: true,
+      autoFixMaxAttempts: 2,
+      reviseLimit: 2,
+      repairMaxExtraReads: 3,
+    },
+    webResearch: {
+      enabled: false,
+      sources: {
+        moegirl: true,
+        wikipediaZh: true,
+        wikipediaEn: false,
+        baidu: false,
+      },
+      searchProvider: 'searxng',
+      searxngBaseUrl: '',
+      maxToolRounds: 8,
+      maxPages: 8,
+      pageCharLimit: 4000,
+      blockedDomains: '',
+    },
     contextExtractRules: [],
     contextExcludeRules: [],
-    agentRunBudget: {},
+    agentRunBudget: {
+      maxIterations: 8,
+      maxDelegations: 6,
+      maxSameAgent: 2,
+      maxConcurrent: 3,
+      maxReads: 8,
+      maxExtraReads: 3,
+    },
     apiPresetMode: 'current',
     fixedApiPresetName: '',
     promptCacheEnabled: true,
-    agentApiPresets: {},
+    agentApiPresets: buildDefaultAgentApiPresets(),
     outlinePrompt: buildDefaultPromptSegments('system', '你是续写大纲规划器。'),
     agentPrompts: buildDefaultAgentPrompts(),
   };
@@ -253,12 +392,48 @@ function readStoredSettings(): ContinuationSettingsView {
   const defaults = buildDefaultSettings();
   const stored = readSectionFromSettings<unknown>(CONTINUATION_SETTINGS_SECTION_KEY, null);
   if (!isPlainRecord(stored)) return defaults;
+
+  const storedFinalReview = isPlainRecord(stored.finalReview) ? stored.finalReview : {};
+  const storedWorkflow = isPlainRecord(stored.workflow) ? stored.workflow : {};
+  const storedWebResearch = isPlainRecord(stored.webResearch) ? stored.webResearch : {};
+  const defaultWebSources = isPlainRecord(defaults.webResearch.sources) ? defaults.webResearch.sources : {};
+  const storedWebSources = isPlainRecord(storedWebResearch.sources) ? storedWebResearch.sources : {};
+  const storedBudget = isPlainRecord(stored.agentRunBudget) ? stored.agentRunBudget : {};
+  const storedPresets = isPlainRecord(stored.agentApiPresets) ? stored.agentApiPresets : {};
+  const storedAgentPrompts = isPlainRecord(stored.agentPrompts)
+    ? (stored.agentPrompts as Partial<ContinuationSettingsView['agentPrompts']>)
+    : {};
+
   return {
     ...defaults,
     ...(stored as Partial<ContinuationSettingsView>),
+    finalReview: {
+      ...defaults.finalReview,
+      ...storedFinalReview,
+    },
+    workflow: {
+      ...defaults.workflow,
+      ...storedWorkflow,
+    },
+    webResearch: {
+      ...defaults.webResearch,
+      ...storedWebResearch,
+      sources: {
+        ...defaultWebSources,
+        ...storedWebSources,
+      },
+    },
+    agentRunBudget: {
+      ...defaults.agentRunBudget,
+      ...storedBudget,
+    },
+    agentApiPresets: {
+      ...defaults.agentApiPresets,
+      ...(storedPresets as ContinuationSettingsView['agentApiPresets']),
+    },
     agentPrompts: {
       ...defaults.agentPrompts,
-      ...(isPlainRecord(stored.agentPrompts) ? stored.agentPrompts as Partial<ContinuationSettingsView['agentPrompts']> : {}),
+      ...storedAgentPrompts,
     },
   };
 }
@@ -409,15 +584,60 @@ export function useContinuationRuntime() {
     const bridge = getUiBridge();
     if (!bridge || !currentSession.value || busy.value) return false;
     const epochAtStart = stopEpoch;
+    const sessionId = currentSession.value.sessionId;
     busy.value = true;
     try {
       const updated = await bridge.runtime.services.continuation.startOrResume(
-        currentSession.value.sessionId,
-        async () => ({ ok: false, error: '宿主自动生成通道尚未挂载，请使用手动继续。' }),
+        sessionId,
+        async (instruction: string, signal: AbortSignal) => {
+          try {
+            const completion = await bridge.runtime.services.ai.complete({
+              namespace: `cont-turn-${sessionId}`,
+              role: 'continuation',
+              messages: [
+                {
+                  role: 'system',
+                  content: '请根据续写指令直接创作本轮正文内容，保持叙事连贯与人物语气一致。',
+                },
+                {
+                  role: 'user',
+                  content: instruction,
+                },
+              ],
+              signal,
+            });
+            const text = (completion.content ?? '').trim();
+            if (!text) {
+              return { ok: false, error: 'AI 未返回有效续写正文。' };
+            }
+            const host = bridge.runtime.services.host;
+            if (host.isHostReady()) {
+              try {
+                const existing = host.getChat();
+                await host.setChatMessages([
+                  ...existing,
+                  {
+                    is_user: false,
+                    is_system: false,
+                    mes: text,
+                    send_date: Date.now(),
+                  },
+                ]);
+              } catch {
+                // Host append is best-effort; still keep generated turn output in session logs.
+              }
+            }
+            return { ok: true, output: text };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { ok: false, error: message || '续写正文生成失败。' };
+          }
+        },
       );
       if (epochAtStart === stopEpoch) {
         currentSession.value = updated;
       }
+      notifyContinuationSessionChanged();
       return updated.status !== 'failed';
     } catch (error) {
       const msg = error instanceof Error ? error.message : '继续执行失败';
@@ -463,11 +683,22 @@ export function useContinuationRuntime() {
   async function acceptOutline(outline: unknown): Promise<boolean> {
     const bridge = getUiBridge();
     if (!bridge || !currentSession.value) return false;
-    void outline;
     busy.value = true;
     try {
+      const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
+      const fallbackIdx = currentSession.value.currentStageIndex;
+      const existingOutline = currentSession.value.outlines[fallbackIdx];
+      const normalized = normalizeEditedOutline(
+        outline,
+        existingOutline?.stageIndex ?? fallbackIdx,
+        existingOutline?.status ?? 'awaiting_review',
+      );
+      if (normalized && typeof extCont.updateStageOutline === 'function') {
+        currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+      }
       const approved = bridge.runtime.services.continuation.approveOutline(currentSession.value.sessionId);
       currentSession.value = approved;
+      notifyContinuationSessionChanged();
       return true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : '确认大纲失败';
@@ -513,17 +744,21 @@ export function useContinuationRuntime() {
 
   function restorePromptDefault(
     draft: ContinuationSettingsView,
-    kind: 'outline' | ContinuationAgentPromptKey_UI,
+    kind: 'outline' | ContinuationAgentPromptKey_UI | ContinuationPromptKind,
   ): ContinuationSettingsView {
     const defaults = buildDefaultSettings();
-    if (kind === 'outline') {
+    const resolved = resolvePromptKind(kind);
+    if (!resolved) {
+      return draft;
+    }
+    if (resolved === 'outline') {
       return { ...draft, outlinePrompt: defaults.outlinePrompt };
     }
     return {
       ...draft,
       agentPrompts: {
         ...draft.agentPrompts,
-        [kind]: defaults.agentPrompts[kind],
+        [resolved]: defaults.agentPrompts[resolved],
       },
     };
   }
@@ -556,16 +791,64 @@ export function useContinuationRuntime() {
     outline: unknown,
     base?: { stageId: string; revision: number } | null,
   ): Promise<boolean> {
-    void base;
-    return acceptOutline(outline);
+    const bridge = getUiBridge();
+    if (!bridge || !currentSession.value) return false;
+    busy.value = true;
+    try {
+      const stageMatch = base?.stageId ? /^stage_(\d+)$/.exec(base.stageId) : null;
+      const targetStageIndex = stageMatch
+        ? Number(stageMatch[1])
+        : currentSession.value.currentStageIndex;
+      const existingOutline = currentSession.value.outlines.find(o => o.stageIndex === targetStageIndex)
+        ?? currentSession.value.outlines[currentSession.value.currentStageIndex];
+      const normalized = normalizeEditedOutline(
+        outline,
+        existingOutline?.stageIndex ?? targetStageIndex,
+        existingOutline?.status ?? 'awaiting_review',
+      );
+      if (!normalized) {
+        toast.error('大纲格式无效，无法保存。', { muteable: false });
+        return false;
+      }
+      const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
+      if (typeof extCont.updateStageOutline === 'function') {
+        currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+      }
+      if (
+        currentSession.value.status === 'awaiting_outline_review'
+        || currentSession.value.status === 'drafting'
+      ) {
+        currentSession.value = bridge.runtime.services.continuation.approveOutline(currentSession.value.sessionId);
+      }
+      notifyContinuationSessionChanged();
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '保存大纲失败';
+      toast.error(msg, { muteable: false });
+      return false;
+    } finally {
+      busy.value = false;
+    }
   }
 
   async function clearData(): Promise<boolean> {
+    stopEpoch += 1;
     const bridge = getUiBridge();
-    if (currentSession.value && bridge) {
-      bridge.runtime.services.continuation.pause(currentSession.value.sessionId);
+    if (bridge) {
+      const extCont = bridge.runtime.services.continuation as unknown as ExtendedContinuationService;
+      if (typeof extCont.clearAll === 'function') {
+        extCont.clearAll();
+      } else if (currentSession.value) {
+        bridge.runtime.services.continuation.pause(currentSession.value.sessionId);
+      }
+      const existingPersisted = readSectionFromSettings<unknown>(CONTINUATION_SESSION_SECTION_KEY, undefined);
+      if (existingPersisted !== undefined) {
+        await writeSectionToSettings<null>(CONTINUATION_SESSION_SECTION_KEY, () => null, null);
+      }
     }
     currentSession.value = null;
+    originInstruction.value = '';
+    notifyContinuationSessionChanged();
     toast.success('已清空续写任务、会话记录与本地资料，正文未改动。');
     return true;
   }

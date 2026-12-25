@@ -4,6 +4,7 @@ import {
   ProviderResponseError,
   buildOpencodeSessionHeader,
   buildProtocolRequest,
+  buildTavernProxyRequest,
   parseProtocolJsonResponse,
   parseProtocolSseStream,
   sanitizeProviderErrorText,
@@ -162,6 +163,7 @@ describe('protocol-adapter', () => {
       expect(req.url).toBe('https://api.anthropic.com/v1/messages');
       expect(req.headers['x-api-key']).toBe('sk-test-secret-1234567890abcdef');
       expect(req.headers['anthropic-version']).toBe('2023-06-01');
+      expect(req.headers['anthropic-dangerous-direct-browser-access']).toBe('true');
       expect(req.body.system).toEqual([
         { type: 'text', text: 'lead-1' },
         { type: 'text', text: 'lead-2' },
@@ -255,6 +257,95 @@ describe('protocol-adapter', () => {
       expect(
         (reqDisabled.body.generationConfig as Record<string, unknown>).thinkingConfig,
       ).toEqual({ thinkingBudget: 0 });
+    });
+
+    it('builds TauriTavern proxy request with CSRF headers and exact custom-connection body', () => {
+      const req = buildTavernProxyRequest(
+        makePreset({
+          protocol: 'anthropic',
+          customApiFormat: 'claude_messages',
+          sendChannel: 'tavern',
+          endpoint: 'https://relay.example.com/v1',
+          apiKey: 'sk-relay-abc',
+          model: 'claude-sonnet-4-5',
+          reasoningEffort: 'high',
+          bodyParams: 'top_k: 40',
+          excludeBodyParams: 'top_p, frequency_penalty',
+          requestHeadersRaw: 'X-Custom: hello',
+          promptPostProcessing: 'strict',
+        }),
+        [{ role: 'user', content: 'ping' }],
+        {
+          hostRequestHeaders: { 'X-CSRF-Token': 'csrf-123' },
+          namespace: 'table-fill',
+          maxTokens: 64,
+          stream: false,
+        },
+      );
+
+      expect(req.url).toBe('/api/backends/chat-completions/generate');
+      expect(req.headers).toEqual({
+        'X-CSRF-Token': 'csrf-123',
+        'Content-Type': 'application/json',
+      });
+      expect(req.body).toMatchObject({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 64,
+        stream: false,
+        chat_completion_source: 'custom',
+        type: 'quiet',
+        reverse_proxy: 'https://relay.example.com/v1',
+        proxy_password: 'sk-relay-abc',
+        custom_url: '',
+        custom_api_format: 'claude_messages',
+        custom_include_body: 'top_k: 40',
+        custom_exclude_body: '- top_p\n- frequency_penalty',
+        custom_prompt_post_processing: 'strict',
+        reasoning_effort: 'high',
+        use_sysprompt: true,
+      });
+      expect(String(req.body.custom_include_headers)).toContain('Authorization: Bearer sk-relay-abc');
+      expect(String(req.body.custom_include_headers)).toContain('X-Custom: hello');
+    });
+
+    it('builds openai_responses and gemini_interactions direct requests and applies body overrides', () => {
+      const respReq = buildProtocolRequest(
+        makePreset({
+          customApiFormat: 'openai_responses',
+          endpoint: 'https://api.openai.com/v1',
+          model: 'gpt-5',
+          reasoningEffort: 'medium',
+          bodyParams: 'parallel_tool_calls: false',
+          excludeBodyParams: 'temperature',
+        }),
+        [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'hello' },
+        ],
+      );
+      expect(respReq.url).toBe('https://api.openai.com/v1/responses');
+      expect(respReq.body.max_output_tokens).toBe(1024);
+      expect(respReq.body.reasoning).toEqual({ effort: 'medium' });
+      expect(respReq.body.parallel_tool_calls).toBe(false);
+      expect('temperature' in respReq.body).toBe(false);
+
+      const interReq = buildProtocolRequest(
+        makePreset({
+          protocol: 'gemini',
+          customApiFormat: 'gemini_interactions',
+          endpoint: 'https://generativelanguage.googleapis.com',
+          model: 'gemini-3-pro',
+          reasoningEffort: 'high',
+        }),
+        [
+          { role: 'system', content: 'be concise' },
+          { role: 'user', content: 'hi' },
+        ],
+      );
+      expect(interReq.url).toBe('https://generativelanguage.googleapis.com/v1beta/interactions');
+      expect(interReq.headers['x-goog-api-key']).toBe('sk-test-secret-1234567890abcdef');
+      expect(interReq.body.system_instruction).toBe('be concise');
+      expect(interReq.body.input).toEqual([{ type: 'user_input', content: [{ type: 'text', text: 'hi' }] }]);
     });
   });
 

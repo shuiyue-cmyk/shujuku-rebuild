@@ -22,6 +22,7 @@ import type {
   PlotPresetConfig,
   PlotRunRequest,
   PlotRunResult,
+  WorldbookReadConfig,
 } from '../m4-contracts';
 import {
   BUILTIN_TIME_RECALL_PRESET_ID,
@@ -34,6 +35,7 @@ import { formatMergedPlotInjection } from './plot-tag-utils';
 import { DEFAULT_PLOT_CONCURRENCY, executePlotStages } from './plot-task-scheduler';
 
 export const PLOT_PRESETS_SETTINGS_SECTION = 'plotPresets';
+export const PLOT_SETTINGS_SECTION = 'plotSettings';
 
 interface StoredPlotPresetsSection {
   activePresetId?: string;
@@ -46,6 +48,7 @@ export interface PlotDomainOptions {
   readonly recallDomain?: IRecallDomain;
   readonly worldbookDomain?: IWorldbookDomain;
   readonly tableDomain?: ITableDomain;
+  readonly getChatId?: () => string | null;
   readonly clock?: Clock;
   readonly logger?: Logger;
   readonly epochGuard?: EpochGuard;
@@ -69,6 +72,7 @@ export class PlotDomainService implements IPlotDomain {
   private readonly recallDomain?: IRecallDomain;
   private readonly worldbookDomain?: IWorldbookDomain;
   private readonly tableDomain?: ITableDomain;
+  private readonly getChatId?: () => string | null;
   private readonly clock: Clock;
   private readonly logger: Logger;
   private readonly epochGuard: EpochGuard;
@@ -88,6 +92,7 @@ export class PlotDomainService implements IPlotDomain {
     this.recallDomain = options.recallDomain;
     this.worldbookDomain = options.worldbookDomain;
     this.tableDomain = options.tableDomain;
+    this.getChatId = options.getChatId;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.ownsEpochGuard = !options.epochGuard;
@@ -105,25 +110,74 @@ export class PlotDomainService implements IPlotDomain {
       };
     }
 
-    const rawSection = this.settings.getActiveProfile().sections[PLOT_PRESETS_SETTINGS_SECTION];
-    if (!isPlainObject(rawSection)) {
-      return { activePresetId: BUILTIN_TIME_RECALL_PRESET_ID, presets: [] };
-    }
+    const sections = this.settings.getActiveProfile().sections;
+    const rawPresetsSection = sections[PLOT_PRESETS_SETTINGS_SECTION];
+    const rawPlotSettings = sections[PLOT_SETTINGS_SECTION];
+    const rawBindings = sections['plotPresetBindingsByChat'] ?? sections['plotPresetBindings'];
 
-    const activePresetId = typeof rawSection.activePresetId === 'string' && rawSection.activePresetId.trim()
-      ? rawSection.activePresetId.trim()
-      : BUILTIN_TIME_RECALL_PRESET_ID;
+    const presetsById = new Map<string, PlotPresetConfig>();
+    const addPreset = (item: unknown): void => {
+      const normalized = normalizePlotPreset(item);
+      if (!normalized || this.builtinIds.has(normalized.id)) return;
+      presetsById.set(normalized.id, this.stripBuiltinFlag(normalized));
+    };
 
-    const presets: PlotPresetConfig[] = [];
-    if (Array.isArray(rawSection.presets)) {
-      for (const item of rawSection.presets) {
-        const normalized = normalizePlotPreset(item);
-        if (!normalized || this.builtinIds.has(normalized.id)) continue;
-        presets.push(this.stripBuiltinFlag(normalized));
+    let activePresetId = '';
+
+    if (isPlainObject(rawPresetsSection)) {
+      if (typeof rawPresetsSection.activePresetId === 'string' && rawPresetsSection.activePresetId.trim()) {
+        activePresetId = rawPresetsSection.activePresetId.trim();
+      }
+      if (Array.isArray(rawPresetsSection.presets)) {
+        for (const item of rawPresetsSection.presets) {
+          addPreset(item);
+        }
       }
     }
 
-    return { activePresetId, presets };
+    if (isPlainObject(rawPlotSettings)) {
+      if (Array.isArray(rawPlotSettings.promptPresets)) {
+        for (const item of rawPlotSettings.promptPresets) {
+          addPreset(item);
+        }
+      }
+      if (
+        !activePresetId
+        && typeof rawPlotSettings.lastUsedPresetName === 'string'
+        && rawPlotSettings.lastUsedPresetName.trim()
+      ) {
+        activePresetId = rawPlotSettings.lastUsedPresetName.trim();
+      }
+      if (
+        !activePresetId
+        && Array.isArray(rawPlotSettings.plotTasks)
+        && rawPlotSettings.plotTasks.length > 0
+      ) {
+        const inlinePreset = normalizePlotPreset(
+          { id: 'plot_settings_active', name: '当前剧情配置', plotTasks: rawPlotSettings.plotTasks },
+          'plot_settings_active',
+        );
+        if (inlinePreset) {
+          presetsById.set(inlinePreset.id, this.stripBuiltinFlag(inlinePreset));
+          activePresetId = inlinePreset.id;
+        }
+      }
+    }
+
+    const chatId = this.getChatId?.()?.trim() ?? '';
+    if (chatId && isPlainObject(rawBindings)) {
+      const bound = rawBindings[chatId];
+      if (typeof bound === 'string' && bound.trim()) {
+        activePresetId = bound.trim();
+      } else if (isPlainObject(bound) && typeof bound.presetName === 'string' && bound.presetName.trim()) {
+        activePresetId = bound.presetName.trim();
+      }
+    }
+
+    return {
+      activePresetId: activePresetId || BUILTIN_TIME_RECALL_PRESET_ID,
+      presets: Array.from(presetsById.values()),
+    };
   }
 
   private stripBuiltinFlag(preset: PlotPresetConfig): PlotPresetConfig {
@@ -145,7 +199,7 @@ export class PlotDomainService implements IPlotDomain {
     const stored = this.readStoredSection();
     const targetId = stored.activePresetId ?? BUILTIN_TIME_RECALL_PRESET_ID;
     const all = this.listPresets();
-    const found = all.find(preset => preset.id === targetId);
+    const found = all.find(preset => preset.id === targetId || preset.name === targetId);
     return found ?? createBuiltinTimeRecallPreset();
   }
 
@@ -154,11 +208,11 @@ export class PlotDomainService implements IPlotDomain {
     const trimmed = presetId.trim();
     if (!trimmed) return false;
 
-    const exists = this.listPresets().some(preset => preset.id === trimmed);
-    if (!exists) return false;
+    const matched = this.listPresets().find(preset => preset.id === trimmed || preset.name === trimmed);
+    if (!matched) return false;
 
     if (!this.settings) {
-      this.memoryActivePresetId = trimmed;
+      this.memoryActivePresetId = matched.id;
       return true;
     }
 
@@ -168,7 +222,7 @@ export class PlotDomainService implements IPlotDomain {
       if (!profile) return;
       const current = this.readStoredSection();
       profile.sections[PLOT_PRESETS_SETTINGS_SECTION] = {
-        activePresetId: trimmed,
+        activePresetId: matched.id,
         presets: current.presets ?? [],
       };
     });
@@ -348,8 +402,13 @@ export class PlotDomainService implements IPlotDomain {
     const expectedEpoch = this.epochGuard.current();
 
     try {
-      // Touch optional worldbookDomain reference cleanly without side effects
-      void this.worldbookDomain;
+      let worldbookText = request.worldbookText;
+      if (worldbookText === undefined && this.worldbookDomain) {
+        const readConfig = this.buildWorldbookReadConfig();
+        const matchText = [request.userInput, ...(request.recentMessages ?? [])].join('\n');
+        const collected = await this.worldbookDomain.collectWorldbookContext(readConfig, matchText);
+        worldbookText = collected.formattedText;
+      }
 
       const catalog = request.catalog !== undefined
         ? request.catalog
@@ -361,7 +420,7 @@ export class PlotDomainService implements IPlotDomain {
         ...(this.recallDomain ? { recallDomain: this.recallDomain } : {}),
         userInput: request.userInput,
         ...(request.recentMessages !== undefined ? { recentMessages: request.recentMessages } : {}),
-        ...(request.worldbookText !== undefined ? { worldbookText: request.worldbookText } : {}),
+        ...(worldbookText !== undefined ? { worldbookText } : {}),
         catalog,
         concurrency: this.concurrency,
         signal: runController.signal,
@@ -467,5 +526,27 @@ export class PlotDomainService implements IPlotDomain {
   dispose(): void {
     this.disposed = true;
     this.abortActiveRun();
+  }
+
+  private buildWorldbookReadConfig(): WorldbookReadConfig {
+    const sections = this.settings?.getActiveProfile().sections;
+    const raw = sections?.['plotWorldbookConfig']
+      ?? sections?.['worldbookConfig']
+      ?? sections?.['worldbook']
+      ?? sections?.['worldbookSettings'];
+    const rec = isPlainObject(raw) ? raw : {};
+    const sourceRaw = typeof rec['source'] === 'string' ? rec['source'] : 'character';
+    const sourceMode: WorldbookReadConfig['sourceMode'] =
+      sourceRaw === 'manual' ? 'manual' : (sourceRaw === 'chat' ? 'chat' : 'character');
+    const manualBookNames = Array.isArray(rec['manualSelection'])
+      ? rec['manualSelection'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+    return {
+      sourceMode,
+      manualBookNames,
+      includeConstantEntries: rec['includeConstantEntries'] !== false,
+      includeKeywordEntries: rec['includeKeywordEntries'] !== false,
+      excludeDatabaseGenerated: rec['excludeDatabaseGenerated'] !== false,
+    };
   }
 }

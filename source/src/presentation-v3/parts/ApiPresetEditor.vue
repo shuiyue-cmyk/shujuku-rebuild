@@ -589,12 +589,13 @@ function saveActiveDraft(): void {
 }
 
 function saveValidatedDraft(): void {
+  const wasCreate = formMode.value === 'create';
   const preset = apiPresetFromDraft(draft);
   if (!store.savePreset(preset, draftOriginalName.value)) {
     draftError.value = '预设保存失败。';
     return;
   }
-  if (formMode.value === 'create' && !store.setActivePresetForCurrentChat(preset.name)) {
+  if (wasCreate && !store.setActivePresetForCurrentChat(preset.name)) {
     draftError.value = '预设已保存，但切换为当前聊天预设失败。';
     return;
   }

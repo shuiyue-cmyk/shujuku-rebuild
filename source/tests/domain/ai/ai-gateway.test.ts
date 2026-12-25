@@ -189,8 +189,90 @@ describe('AiGatewayService', () => {
 
     const res = await gateway.testConnection(preset);
     expect(res.ok).toBe(true);
-    expect(capturedMessages).toEqual([{ role: 'user', content: 'Hi' }]);
+    expect(res.reply).toBe('ok');
+    expect(capturedMessages).toEqual([{ role: 'user', content: '这是一条连接测试，请只回复「连接成功」。' }]);
     expect(gateway.getCallLogs()[0]?.namespace).toBe('connection-test');
+  });
+
+  it('routes sendChannel=tavern through /api/backends/chat-completions/generate with host CSRF headers', async () => {
+    let capturedUrl = '';
+    let capturedInit: RequestInit | undefined;
+    const gateway = new AiGatewayService({
+      getHostRequestHeaders: () => ({ 'X-CSRF-Token': 'tt-csrf-token' }),
+      fetchFn: async (url, init) => {
+        capturedUrl = String(url);
+        capturedInit = init;
+        return makeOpenAiOkResponse('连接成功');
+      },
+    });
+
+    const preset = makePreset({
+      protocol: 'anthropic',
+      customApiFormat: 'claude_messages',
+      sendChannel: 'tavern',
+      endpoint: 'https://relay.example.com/v1',
+      apiKey: 'sk-relay',
+      model: 'claude-sonnet-4-5',
+    });
+
+    const res = await gateway.testConnection(preset);
+    expect(res.ok).toBe(true);
+    expect(res.reply).toBe('连接成功');
+    expect(capturedUrl).toBe('/api/backends/chat-completions/generate');
+    expect(capturedInit?.headers).toEqual({
+      'X-CSRF-Token': 'tt-csrf-token',
+      'Content-Type': 'application/json',
+    });
+    expect(capturedInit?.credentials).toBeUndefined();
+    const body = JSON.parse(String(capturedInit?.body)) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      chat_completion_source: 'custom',
+      reverse_proxy: 'https://relay.example.com/v1',
+      proxy_password: 'sk-relay',
+      custom_url: '',
+      custom_api_format: 'claude_messages',
+      model: 'claude-sonnet-4-5',
+      max_tokens: 64,
+    });
+    expect(String(body.custom_include_headers)).toContain('Authorization: Bearer sk-relay');
+  });
+
+  it('routes sendChannel=direct directly to provider URL without host CSRF headers', async () => {
+    let capturedUrl = '';
+    let capturedInit: RequestInit | undefined;
+    const gateway = new AiGatewayService({
+      getHostRequestHeaders: () => ({ 'X-CSRF-Token': 'should-not-leak' }),
+      fetchFn: async (url, init) => {
+        capturedUrl = String(url);
+        capturedInit = init;
+        return new Response(
+          JSON.stringify({
+            content: [{ type: 'text', text: '连接成功' }],
+            stop_reason: 'end_turn',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const preset = makePreset({
+      protocol: 'anthropic',
+      customApiFormat: 'claude_messages',
+      sendChannel: 'direct',
+      endpoint: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-direct',
+      model: 'claude-sonnet-4-5',
+    });
+
+    const res = await gateway.testConnection(preset);
+    expect(res.ok).toBe(true);
+    expect(res.reply).toBe('连接成功');
+    expect(capturedUrl).toBe('https://api.anthropic.com/v1/messages');
+    expect(capturedInit?.credentials).toBe('omit');
+    const headers = capturedInit?.headers as Record<string, string>;
+    expect(headers['X-CSRF-Token']).toBeUndefined();
+    expect(headers['anthropic-dangerous-direct-browser-access']).toBe('true');
+    expect(headers['x-api-key']).toBe('sk-ant-direct');
   });
 
   it('retries transient 429 errors with exponential backoff and succeeds', async () => {
