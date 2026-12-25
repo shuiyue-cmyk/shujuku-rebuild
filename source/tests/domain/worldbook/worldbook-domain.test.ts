@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_WORLDBOOK_CONTROL_SECTION_KEY,
+  AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
+  embedSkillMeta,
   parseTakeoverMeta,
   WorldbookDomainService,
 } from '../../../src/domain/worldbook';
@@ -120,16 +122,37 @@ describe('worldbook/worldbook-domain', () => {
     domain.dispose();
   });
 
-  it('toggles control mode, persists to settings section, and runs takeover/restore', async () => {
+  it('toggles control mode, preserves existing control settings, persists snapshot, and runs takeover/restore', async () => {
+    const skillifiedComment = embedSkillMeta('城市设定', {
+      version: 1,
+      skillName: '城市设定',
+      summary: '王都介绍',
+      triggers: ['王都'],
+      updatedAt: 1000,
+      updatedBy: 'ai',
+    });
     const { host, state } = createMockHost({
       binding: { primary: 'BoundBook', additional: [] },
       books: {
         BoundBook: [
-          makeEntry({ uid: 1, comment: '城市设定', content: '王都介绍', enabled: true, constant: false, keys: ['王都'] }),
+          makeEntry({ uid: 1, comment: skillifiedComment, content: '王都介绍', enabled: true, constant: false, keys: ['王都'] }),
+          makeEntry({ uid: 2, comment: '原生未Skill化条目', content: '保持启用', enabled: true, constant: false, keys: ['原生'] }),
         ],
       },
     });
-    const settings = createMockSettings();
+    const initialControl = {
+      mode: 'disabled',
+      enabled: false,
+      worldbookScope: { source: 'manual', manualSelection: ['BoundBook'] },
+      agentApiPreset: 'PresetA',
+      agentSkillApiPreset: 'PresetB',
+      agentDecisionConcurrency: 3,
+      maxSkillifyConcurrency: 2,
+      contextSettings: { decisionWorldbookCandidateLimit: 50 },
+    };
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_CONTROL_SECTION_KEY]: initialControl,
+    });
     const domain = new WorldbookDomainService({
       host,
       settings,
@@ -143,24 +166,53 @@ describe('worldbook/worldbook-domain', () => {
     expect(enableRes.updated).toBe(1);
     expect(domain.getAgentControlMode()).toBe('agent');
     expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SECTION_KEY]).toEqual({
+      ...initialControl,
       mode: 'agent',
+      enabled: true,
+    });
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: true,
+      selectionSignature: 'BoundBook',
+      updatedAt: 9999,
+      books: {
+        BoundBook: [
+          {
+            uid: 1,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: ['王都'],
+            previousType: 'selective',
+          },
+        ],
+      },
     });
 
-    const taken = state.books.get('BoundBook')![0]!;
+    const taken = state.books.get('BoundBook')!.find(e => e.uid === 1)!;
     expect(taken.enabled).toBe(false);
     expect(parseTakeoverMeta(taken.comment).meta?.originalEnabled).toBe(true);
+    // Unskillified native entry untouched
+    expect(state.books.get('BoundBook')!.find(e => e.uid === 2)!.enabled).toBe(true);
 
     const disableRes = await domain.setAgentControlMode('disabled');
     expect(disableRes.ok).toBe(true);
     expect(disableRes.updated).toBe(1);
+    expect(disableRes.skipped).toBe(1);
     expect(domain.getAgentControlMode()).toBe('disabled');
     expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SECTION_KEY]).toEqual({
+      ...initialControl,
       mode: 'disabled',
+      enabled: false,
+    });
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: false,
+      selectionSignature: '',
+      updatedAt: 9999,
+      books: {},
     });
 
-    const restored = state.books.get('BoundBook')![0]!;
+    const restored = state.books.get('BoundBook')!.find(e => e.uid === 1)!;
     expect(restored.enabled).toBe(true);
-    expect(restored.comment).toBe('城市设定');
+    expect(restored.comment).toBe(skillifiedComment);
 
     domain.dispose();
   });

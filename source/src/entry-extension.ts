@@ -174,6 +174,11 @@ async function extensionMain(): Promise<void> {
       },
       onAiCallLog: {
         onStart: event => {
+          const bodyObj =
+            event.requestBody && typeof event.requestBody === 'object' && !Array.isArray(event.requestBody)
+              ? (event.requestBody as Record<string, unknown>)
+              : null;
+          const reverseProxy = typeof bodyObj?.['reverse_proxy'] === 'string' ? bodyObj['reverse_proxy'] : '';
           const uiId = apiCallLogStore.start({
             channel: event.channel,
             kind: event.kind,
@@ -182,7 +187,8 @@ async function extensionMain(): Promise<void> {
             format: event.format,
             stream: event.stream,
             method: event.method,
-            url: event.url,
+            url: event.channel === 'tavern' && reverseProxy ? reverseProxy : event.url,
+            ...(event.channel === 'tavern' ? { proxyPath: event.url } : {}),
             model: event.model,
             requestHeaders: Object.entries(event.requestHeaders).map(([name, value]) => ({ name, value })),
             requestMessages: event.requestMessages.map(m => ({ role: m.role, content: m.content })),

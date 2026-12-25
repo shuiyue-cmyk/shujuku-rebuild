@@ -11,6 +11,7 @@ import {
   createSkillMetaPattern,
   isDatabaseGeneratedEntry,
   parseSkillMeta,
+  parseTakeoverMeta,
   stripTakeoverMetaLoose,
 } from '../../domain/worldbook/comment-meta';
 import { getUiBridge, readSectionFromSettings } from '../../ui-bridge/runtime-context';
@@ -304,9 +305,17 @@ export function buildWorldbookEntryDisplayView_ACU(
   snapshotEntry?: AgentWorldbookControlSnapshotEntry_ACU,
 ): WorldbookEntryDisplayView_ACU {
   const rec = isPlainRecord(entry) ? entry : {};
-  const enabled = snapshotEntry ? snapshotEntry.previousEnabled : rec.enabled !== false;
-  const type = snapshotEntry?.previousType ?? getEntryTypeString(rec);
-  const keys = snapshotEntry?.previousKeys ?? getEntryKeys(rec);
+  const comment = getEntryCommentText(entry);
+  const takeoverMeta = snapshotEntry ? null : parseTakeoverMeta(comment).meta;
+  const enabled = snapshotEntry
+    ? snapshotEntry.previousEnabled
+    : takeoverMeta
+      ? takeoverMeta.originalEnabled
+      : rec.enabled !== false;
+  const type = snapshotEntry?.previousType
+    ?? (takeoverMeta ? (takeoverMeta.originalConstant ? 'constant' : 'selective') : getEntryTypeString(rec));
+  const keys = snapshotEntry?.previousKeys
+    ?? (takeoverMeta ? takeoverMeta.originalKeys.slice() : getEntryKeys(rec));
   return {
     enabled,
     type,
@@ -323,6 +332,7 @@ export function isWorldbookEntryVisibleForPageUI_ACU(
 ): boolean {
   if (getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry)) return true;
   const comment = getEntryCommentText(entry);
+  if (parseTakeoverMeta(comment).meta !== null) return true;
   const keys = getEntryKeys(entry);
   const raw = isPlainRecord(entry) && isPlainRecord(entry.raw) ? entry.raw : undefined;
   if (isDatabaseGeneratedEntry({ comment, keys, ...(raw ? { raw } : {}) })) {
@@ -362,7 +372,9 @@ export function resolveWorldbookEntryTakeoverState_ACU(
   snapshotEntry?: AgentWorldbookControlSnapshotEntry_ACU,
 ): WorldbookEntryTakeoverState_ACU {
   const rec = isPlainRecord(entry) ? entry : {};
-  if (snapshotEntry) {
+  const comment = getEntryCommentText(entry);
+  const takeoverMeta = parseTakeoverMeta(comment);
+  if (snapshotEntry || takeoverMeta.meta !== null) {
     return rec.enabled !== false && isWorldbookEntryConstant(rec)
       ? 'final_greenlight'
       : 'taken_over';

@@ -7,7 +7,7 @@
 import { ref, shallowRef } from 'vue';
 import type { WorldbookEntryRecord } from '../../core/contracts';
 import type { AgentSkillMeta } from '../../domain/m4-contracts';
-import { isDatabaseGeneratedEntry } from '../../domain/worldbook/comment-meta';
+import { isDatabaseGeneratedEntry, parseTakeoverMeta } from '../../domain/worldbook/comment-meta';
 import {
   getUiBridge,
   getUiLogger,
@@ -61,7 +61,8 @@ function isAgentWorldbookEntryVisible_ACU(
 ): boolean {
   return isSkillifyCandidate(entry)
     || skillMeta !== null
-    || !!snapshotEntry;
+    || !!snapshotEntry
+    || parseTakeoverMeta(entry.comment).meta !== null;
 }
 
 async function resolveAgentScopeBookNames(): Promise<string[]> {

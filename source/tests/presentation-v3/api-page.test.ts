@@ -207,9 +207,10 @@ describe('API 页', () => {
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
     expect(fetchModels).toHaveBeenCalledTimes(1);
-    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('https://beta.test/v1/models');
-    expect((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).toMatchObject({
+    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('https://beta.test/models');
+    expect(Object.fromEntries(new Headers((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).entries())).toMatchObject({
       'x-api-key': 'sk-claude',
+      authorization: 'Bearer sk-claude',
       'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true',
     });
@@ -356,10 +357,62 @@ describe('API 页', () => {
     const { page } = await mountApiPage(settings, { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
-    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('https://beta.test/v1/models');
-    expect((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).toMatchObject({
-      Authorization: 'Bearer sk-oai',
+    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('https://beta.test/models');
+    expect(Object.fromEntries(new Headers((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).entries())).toMatchObject({
+      authorization: 'Bearer sk-oai',
     });
+  });
+
+  it('经酒馆转接 /status 处理 cancelled、空列表、内嵌 error，不带客户端伪装头且写入 apiCallLogStore', async () => {
+    const fetchModels = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ cancelled: true, data: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'bad upstream' } }), { status: 200 }));
+    const settings = createSettings();
+    settings.apiPresets[1].apiConfig.apiKey = 'sk-status-test';
+    settings.apiPresets[1].apiConfig.requestHeaders = 'User-Agent: claude-cli/2.1.0\nX-Spoof: 1';
+    const { page, mount } = await mountApiPage(settings, {
+      fetchImpl: fetchModels,
+      hostContext: { getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-status' }) },
+    });
+    const { getUiBridge } = await import('../../src/ui-bridge');
+    const logStore = getUiBridge()!.apiCallLogStore;
+    logStore.clear();
+
+    // 1. cancelled === true
+    byText<HTMLButtonElement>('button', '加载模型', page())!.click();
+    await flush();
+    expect(page().textContent).toContain('信任并连接');
+    const firstBody = JSON.parse(String((fetchModels.mock.calls[0]?.[1] as RequestInit)?.body)) as Record<string, unknown>;
+    expect(String(firstBody.custom_include_headers)).toBe('Authorization: Bearer sk-status-test');
+    expect(String(firstBody.custom_include_headers)).not.toContain('User-Agent');
+    expect(String(firstBody.custom_include_headers)).not.toContain('X-Spoof');
+
+    // 2. empty model list
+    byText<HTMLButtonElement>('button', '加载模型', page())!.click();
+    await flush();
+    expect(page().textContent).toContain('未能解析模型数据或列表为空。');
+
+    // 3. embedded error in HTTP 200
+    byText<HTMLButtonElement>('button', '加载模型', page())!.click();
+    await flush();
+    expect(page().textContent).toContain('bad upstream');
+
+    const modelLogs = logStore.getEntries().filter(entry => entry.kind === 'models');
+    expect(modelLogs).toHaveLength(3);
+    expect(modelLogs.map(entry => entry.status)).toEqual(['aborted', 'error', 'error']);
+    expect(JSON.stringify(modelLogs)).not.toContain('sk-status-test');
+    expect(JSON.stringify(modelLogs)).not.toContain('csrf-status');
+    void mount;
+  });
+
+  it('testConnectionForConfig 在 HTTP 200 但正文为空时给出思考占满提示并透传 publicServiceMode', async () => {
+    const { page, testConnection } = await mountApiPage();
+    testConnection.mockResolvedValueOnce({ ok: true, latencyMs: 500, model: 'thinking-model', reply: '' });
+    byText<HTMLButtonElement>('button', '测试连接', page())!.click();
+    await flush();
+    expect(page().textContent).toContain('已接通，但模型没有返回正文');
+    expect((testConnection.mock.calls[0] as any[])[0]).toMatchObject({ publicServiceMode: false });
   });
 
   describe('OpenCode Go 用量', () => {

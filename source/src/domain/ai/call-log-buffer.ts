@@ -34,7 +34,7 @@ export function redactEndpointToHost(endpointUrl: string): string {
   }
 
   const withoutQuery = raw.split('?')[0]?.split('#')[0] ?? '';
-  return withoutQuery.replace(/(\/\/)[^/@]+@/g, '$1');
+  return withoutQuery.replace(/(\/\/)[^/]+@/g, '$1');
 }
 
 export interface StartCallLogInput {

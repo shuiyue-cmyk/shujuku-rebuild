@@ -620,7 +620,12 @@ async function testConnectionForActive(): Promise<void> {
   connectionTestController = controller;
   try {
     const preset = apiPresetFromDraft(draft);
-    const result = await store.testConnectionForConfig(preset.apiConfig, { nonPrefillSupport: preset.nonPrefillSupport === true, signal: controller.signal });
+    const result = await store.testConnectionForConfig(preset.apiConfig, {
+      nonPrefillSupport: preset.nonPrefillSupport === true,
+      publicServiceMode: preset.publicServiceMode === true,
+      jsonFormatOutput: preset.jsonFormatOutput === true,
+      signal: controller.signal,
+    });
     if (connectionTestController === controller) connectionResult.value = result;
   } finally {
     if (connectionTestController === controller) {
@@ -637,7 +642,6 @@ async function loadModelsForActive(): Promise<void> {
     apiKey: draft.apiKey,
     customApiFormat: draft.customApiFormat,
     sendChannel: draft.sendChannel,
-    requestHeaders: draft.requestHeaders,
   });
 }
 

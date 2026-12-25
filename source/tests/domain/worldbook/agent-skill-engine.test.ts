@@ -2,21 +2,39 @@ import { describe, expect, it } from 'vitest';
 import {
   AGENT_TAKEOVER_META_END,
   AGENT_TAKEOVER_META_START,
+  AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY,
   AgentWorldbookEngine,
+  embedSkillMeta,
   parseSkillMeta,
   parseTakeoverMeta,
 } from '../../../src/domain/worldbook';
-import { createMockAiGateway, createMockHost, makeEntry } from './test-helpers';
+import { createMockAiGateway, createMockHost, createMockSettings, makeEntry } from './test-helpers';
 
 describe('worldbook/agent-skill-engine', () => {
-  it('performs takeover and exact restore round-trip on green-light keyword entries while skipping blue-light, keywordless, DB, and disabled entries', async () => {
+  it('performs takeover and exact restore round-trip on skillified non-constant entries while skipping unskillified native, blue-light, DB, and disabled entries and syncing snapshot', async () => {
     const fixedNow = 1700001234000;
+    const skillifiedComment = embedSkillMeta('王国历史', {
+      version: 1,
+      skillName: '王国历史',
+      summary: '建国历史设定',
+      triggers: ['王国', '历史'],
+      updatedAt: fixedNow - 1000,
+      updatedBy: 'ai',
+    });
+    const skillifiedKeywordlessComment = embedSkillMeta('无关键词但已Skill化', {
+      version: 1,
+      skillName: '无关键词技能',
+      summary: '没有传统关键词但已Skill化',
+      triggers: ['无关键词'],
+      updatedAt: fixedNow - 1000,
+      updatedBy: 'manual',
+    });
     const { host, state } = createMockHost({
       books: {
         LoreBook: [
           makeEntry({
             uid: 1,
-            comment: '王国历史',
+            comment: skillifiedComment,
             content: '建国三百年',
             enabled: true,
             constant: false,
@@ -38,14 +56,29 @@ describe('worldbook/agent-skill-engine', () => {
           }),
           makeEntry({
             uid: 4,
-            comment: '蓝灯常驻规则',
+            comment: embedSkillMeta('蓝灯常驻规则', {
+              version: 1,
+              skillName: '蓝灯规则',
+              summary: '常驻条目不应被接管',
+              triggers: ['常驻'],
+              updatedAt: fixedNow - 1000,
+              updatedBy: 'manual',
+            }),
             enabled: true,
             constant: true,
             keys: ['常驻'],
           }),
           makeEntry({
             uid: 5,
-            comment: '无关键词绿灯',
+            comment: '未Skill化原生绿灯',
+            enabled: true,
+            constant: false,
+            keys: ['原生'],
+          }),
+          makeEntry({
+            uid: 6,
+            comment: skillifiedKeywordlessComment,
+            content: '无关键词绿灯正文',
             enabled: true,
             constant: false,
             keys: [],
@@ -53,20 +86,24 @@ describe('worldbook/agent-skill-engine', () => {
         ],
       },
     });
+    const settings = createMockSettings();
 
     const engine = new AgentWorldbookEngine({
       host,
+      settings,
       clock: { now: () => fixedNow },
     });
 
     const takeover = await engine.takeoverWorldbooks(['LoreBook']);
     expect(takeover.ok).toBe(true);
-    expect(takeover.updated).toBe(1);
+    expect(takeover.updated).toBe(2);
     expect(takeover.skipped).toBe(4);
 
     const afterTakeover = state.books.get('LoreBook')!;
     const takenEntry = afterTakeover.find(e => e.uid === 1)!;
+    const takenKeywordless = afterTakeover.find(e => e.uid === 6)!;
     expect(takenEntry.enabled).toBe(false);
+    expect(takenKeywordless.enabled).toBe(false);
     expect(parseTakeoverMeta(takenEntry.comment).meta).toEqual({
       version: 1,
       kind: 'agent_worldbook_takeover',
@@ -76,11 +113,51 @@ describe('worldbook/agent-skill-engine', () => {
       takenOverAt: fixedNow,
     });
 
-    // DB, disabled, blue-light constant, and keywordless entries untouched
+    // Snapshot persisted with both newly taken-over entries
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: true,
+      selectionSignature: 'LoreBook',
+      updatedAt: fixedNow,
+      books: {
+        LoreBook: [
+          {
+            uid: 1,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: ['王国', '历史'],
+            previousType: 'selective',
+          },
+          {
+            uid: 6,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: [],
+            previousType: 'selective',
+          },
+        ],
+      },
+    });
+
+    // Disabled, DB, blue-light constant (even if skillified), and unskillified native entries untouched
     expect(afterTakeover.find(e => e.uid === 2)?.enabled).toBe(false);
     expect(afterTakeover.find(e => e.uid === 3)?.enabled).toBe(true);
     expect(afterTakeover.find(e => e.uid === 4)?.enabled).toBe(true);
     expect(afterTakeover.find(e => e.uid === 5)?.enabled).toBe(true);
+
+    // Re-running takeover preserves already-taken-over entries in snapshot
+    const secondTakeover = await engine.takeoverWorldbooks(['LoreBook']);
+    expect(secondTakeover.ok).toBe(true);
+    expect(secondTakeover.updated).toBe(0);
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toMatchObject({
+      active: true,
+      selectionSignature: 'LoreBook',
+      books: {
+        LoreBook: [
+          expect.objectContaining({ uid: 1, takeoverStatus: 'applied' }),
+          expect.objectContaining({ uid: 6, takeoverStatus: 'applied' }),
+        ],
+      },
+    });
 
     // Mutate runtime fields before restoring to ensure original values are faithfully restored
     takenEntry.constant = true;
@@ -89,15 +166,82 @@ describe('worldbook/agent-skill-engine', () => {
 
     const restore = await engine.restoreWorldbooks(['LoreBook']);
     expect(restore.ok).toBe(true);
-    expect(restore.updated).toBe(1);
+    expect(restore.updated).toBe(2);
     expect(restore.skipped).toBe(4);
 
     const afterRestore = state.books.get('LoreBook')!;
     const restored = afterRestore.find(e => e.uid === 1)!;
-    expect(restored.comment).toBe('王国历史');
+    expect(restored.comment).toBe(skillifiedComment);
     expect(restored.enabled).toBe(true);
     expect(restored.constant).toBe(false);
     expect(restored.keys).toEqual(['王国', '历史']);
+
+    const restoredKeywordless = afterRestore.find(e => e.uid === 6)!;
+    expect(restoredKeywordless.comment).toBe(skillifiedKeywordlessComment);
+    expect(restoredKeywordless.enabled).toBe(true);
+    expect(restoredKeywordless.constant).toBe(false);
+    expect(restoredKeywordless.keys).toEqual([]);
+
+    // Snapshot cleared once no entries remain
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: false,
+      selectionSignature: '',
+      updatedAt: fixedNow,
+      books: {},
+    });
+  });
+
+  it('removes only restored book entries from snapshot when other books remain taken over', async () => {
+    const fixedNow = 1700002000000;
+    const makeSkillComment = (name: string) =>
+      embedSkillMeta(name, {
+        version: 1,
+        skillName: name,
+        summary: `${name} summary`,
+        triggers: [name],
+        updatedAt: fixedNow - 10,
+        updatedBy: 'ai',
+      });
+    const { host } = createMockHost({
+      books: {
+        BookA: [makeEntry({ uid: 1, comment: makeSkillComment('A1'), enabled: true, constant: false, keys: ['a'] })],
+        BookB: [makeEntry({ uid: 2, comment: makeSkillComment('B1'), enabled: true, constant: false, keys: ['b'] })],
+      },
+    });
+    const settings = createMockSettings();
+    const engine = new AgentWorldbookEngine({
+      host,
+      settings,
+      clock: { now: () => fixedNow },
+    });
+
+    await engine.takeoverWorldbooks(['BookA', 'BookB']);
+    await engine.restoreWorldbooks(['BookA']);
+
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: true,
+      selectionSignature: 'BookA|BookB',
+      updatedAt: fixedNow,
+      books: {
+        BookB: [
+          {
+            uid: 2,
+            takeoverStatus: 'applied',
+            previousEnabled: true,
+            previousKeys: ['b'],
+            previousType: 'selective',
+          },
+        ],
+      },
+    });
+
+    await engine.restoreWorldbooks(['BookB']);
+    expect(settings.getActiveProfile().sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY]).toEqual({
+      active: false,
+      selectionSignature: '',
+      updatedAt: fixedNow,
+      books: {},
+    });
   });
 
   it('builds selected entry prompt block and supports grant/restore temporary greenlights', async () => {

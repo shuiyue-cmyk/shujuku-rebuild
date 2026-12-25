@@ -28,32 +28,150 @@ export interface UiLogBufferOptions {
   readonly clock?: Clock;
 }
 
-const SENSITIVE_KEY_EXACT = /^(api[_-]?key|apikey|key|token|authorization|auth|password|proxy[_-]?password|secret|bearer|accessToken|access_token|cookie)$/i;
-const SENSITIVE_KEY_SUFFIX = /(api[_-]?key|apikey|token|authorization|password|secret|bearer|cookie)$/i;
+const SENSITIVE_HEADER_NAME_RE =
+  /^(?:(?:proxy-)?authorization|(?:x-(?:goog-)?)?api[-_]?key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie)$|(?:api[-_]?key|apikey|token|authorization|password|passwd|secret|bearer|cookie)/i;
 
-function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY_EXACT.test(key) || SENSITIVE_KEY_SUFFIX.test(key);
+const SENSITIVE_KEY_EXACT =
+  /^(?:api[_-]?key|api-key|apikey|key|token|authorization|auth|password|passwd|proxy[_-]?password|proxyPassword|secret|bearer|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|cookie|set-cookie|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)$/i;
+
+const SENSITIVE_KEY_SUFFIX = /(?:api[_-]?key|apikey|token|authorization|password|passwd|secret|bearer|cookie)$/i;
+
+const SPECIAL_HEADER_TEXT_KEYS = new Set([
+  'custom_include_headers',
+  'requestheaders',
+  'requestheadersraw',
+]);
+
+const SENSITIVE_HEADER_LINE_RE =
+  /^([^\S\r\n]*(?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)(.+)$/gim;
+
+const SENSITIVE_HEADER_INLINE_RE =
+  /(^|[\r\n,;{\s"']|\\[nr])((?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)((?:bearer|basic)[^\S\r\n]+[^\s"',;}\r\n\\]+|[^\s"',;}\r\n\\]+)/gi;
+
+const SENSITIVE_JSON_STRING_KV_RE =
+  /("(?:[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie|set-cookie)|key|auth|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi;
+
+const SENSITIVE_PLAIN_KV_RE =
+  /\b([A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie)|key|auth)\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n\\]+)/gi;
+
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)[^\S\r\n]*=[^\S\r\n]*)([^&#\s"',;}<>\\]+)/gi;
+
+/**
+ * Returns whether an HTTP header name may carry credentials or session secrets.
+ */
+export function isSensitiveHeaderName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return SENSITIVE_HEADER_NAME_RE.test(trimmed);
+}
+
+/**
+ * Returns whether an object/KV/JSON key name may carry credentials or session secrets.
+ */
+export function isSensitiveSecretKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed) return false;
+  return SENSITIVE_KEY_EXACT.test(trimmed) || SENSITIVE_KEY_SUFFIX.test(trimmed);
+}
+
+function maskSchemeOrValue(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const schemeMatch = /^(bearer|basic)[^\S\r\n]+\S/i.exec(trimmed);
+  if (schemeMatch && schemeMatch[1]) {
+    const scheme = schemeMatch[1].toLowerCase() === 'basic' ? 'Basic' : 'Bearer';
+    return `${scheme} ***`;
+  }
+  return '***';
 }
 
 function redactStringSecrets(text: string): string {
   return text
-    .replace(/(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"',}\r\n]+)/gi, '$1***')
-    .replace(/(Bearer\s+)(sk-[A-Za-z0-9-_]+)/g, '$1***')
-    .replace(/\b(bearer|basic)\s+[a-z0-9._~+/=-]{16,}/gi, '$1 ***')
+    // 1. URL embedded credentials (user:pass@host and bare user@host)
     .replace(
-      /("[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi,
-      '$1***$3',
+      /\b([a-z][a-z0-9+.-]*:\/\/)([^:@/\s"'<>\\]+)(:[^@/\s"'<>\\]+)?@/gi,
+      (_match, scheme: string, _user: string, pass?: string) => (pass ? `${scheme}***:***@` : `${scheme}***@`),
     )
+    // 2. Authorization / Proxy-Authorization with Bearer / Basic scheme (any non-empty token length)
     .replace(
-      /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie))\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n]+)/gi,
-      '$1$2***',
+      /(^|[\r\n,;\s"'{])((?:proxy-)?authorization[^\S\r\n]*:[^\S\r\n]*)(bearer|basic)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi,
+      (_match, lead: string, prefix: string, scheme: string) => {
+        const normalized = scheme.toLowerCase() === 'basic' ? 'Basic' : 'Bearer';
+        return `${lead}${prefix}${normalized} ***`;
+      },
     )
-    .replace(
-      /([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)\s*=\s*)([^&#\s"',;}<>\\]+)/gi,
-      '$1***',
-    )
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-***')
-    .replace(/\bAIza[A-Za-z0-9_-]{16,}/g, 'AIza***');
+    // 3. Multi-line HTTP headers (full line value redacted, preserving Bearer/Basic scheme)
+    .replace(SENSITIVE_HEADER_LINE_RE, (_match, prefix: string, val: string) => {
+      return `${prefix}${maskSchemeOrValue(val)}`;
+    })
+    // 4. Inline HTTP header format (including JSON-escaped \n boundaries)
+    .replace(SENSITIVE_HEADER_INLINE_RE, (_match, lead: string, prefix: string, val: string) => {
+      return `${lead}${prefix}${maskSchemeOrValue(val)}`;
+    })
+    // 5. Bare Bearer tokens (any length) and long Basic tokens
+    .replace(/\b(bearer)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
+    .replace(/\b(basic)[^\S\r\n]+[a-z0-9._~+/=-]{12,}/gi, '$1 ***')
+    // 6. JSON quoted key-value pairs
+    .replace(SENSITIVE_JSON_STRING_KV_RE, (_match, prefix: string, val: string, quote: string) => {
+      if (!val.trim()) return `${prefix}${val}${quote}`;
+      return `${prefix}${maskSchemeOrValue(val)}${quote}`;
+    })
+    // 7. Plain KV pairs (key=value / key: value)
+    .replace(SENSITIVE_PLAIN_KV_RE, (match, key: string, sep: string, val: string) => {
+      if (val === '""' || val === "''") return match;
+      return `${key}${sep}***`;
+    })
+    // 8. URL query parameters (?key=..., &api_key=..., &proxy_password=..., etc.)
+    .replace(SENSITIVE_QUERY_PARAM_RE, '$1***')
+    // 9. Common vendor API key bare prefixes (never retain characters past prefix)
+    .replace(/\bsk-ant-[A-Za-z0-9_-]{8,}/g, 'sk-ant-***')
+    .replace(/\bsk-or-[A-Za-z0-9_-]{8,}/g, 'sk-or-***')
+    .replace(/\bsk-proj-[A-Za-z0-9_-]{8,}/g, 'sk-proj-***')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-***')
+    .replace(/\bAIza[A-Za-z0-9_-]{8,}/g, 'AIza***')
+    .replace(/\bgsk_[A-Za-z0-9_-]{8,}/g, 'gsk_***')
+    .replace(/\bnvapi-[A-Za-z0-9_-]{8,}/g, 'nvapi-***')
+    .replace(/\bghp_[A-Za-z0-9_-]{8,}/g, 'ghp_***')
+    .replace(/\bxai-[A-Za-z0-9_-]{8,}/g, 'xai-***')
+    .replace(/\bcsk-[A-Za-z0-9_-]{8,}/g, 'csk-***');
+}
+
+/**
+ * Redacts a single HTTP header value based on its name.
+ * Sensitive headers keep only `Bearer ***` / `Basic ***` / `***` (never any prefix chars).
+ * Non-sensitive header values are still scanned by `redactStringSecrets`.
+ */
+export function sanitizeHeaderValue(name: string, value: string): string {
+  if (isSensitiveHeaderName(name)) {
+    return maskSchemeOrValue(value);
+  }
+  return redactStringSecrets(value);
+}
+
+/**
+ * Redacts newline-separated `Name: Value` header text (such as `custom_include_headers`
+ * or `requestHeadersRaw`), preserving header names and line structure.
+ */
+export function sanitizeHeaderLinesText(raw: string): string {
+  if (!raw) return raw;
+  return raw
+    .split(/\r?\n/)
+    .map(line => {
+      if (!line.trim()) return line;
+      const colon = line.indexOf(':');
+      if (colon > 0) {
+        const leading = line.slice(0, colon);
+        const name = leading.trim();
+        const rest = line.slice(colon + 1);
+        const sepMatch = /^([^\S\r\n]*)/.exec(rest);
+        const sep = sepMatch && sepMatch[1] ? sepMatch[1] : '';
+        const val = rest.slice(sep.length);
+        return `${leading}:${sep}${sanitizeHeaderValue(name, val)}`;
+      }
+      return redactStringSecrets(line);
+    })
+    .join('\n');
 }
 
 function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
@@ -80,7 +198,19 @@ function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unkn
 
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = isSensitiveKey(k) ? '***' : redactValue(v, depth + 1, seen);
+    const lower = k.toLowerCase();
+    if (typeof v === 'string' && SPECIAL_HEADER_TEXT_KEYS.has(lower)) {
+      out[k] = sanitizeHeaderLinesText(v);
+    } else if (typeof v === 'string' && lower === 'custom_include_body') {
+      try {
+        const parsed: unknown = JSON.parse(v);
+        out[k] = JSON.stringify(redactValue(parsed, depth + 1, seen));
+      } catch {
+        out[k] = redactStringSecrets(v);
+      }
+    } else {
+      out[k] = isSensitiveSecretKey(k) ? '***' : redactValue(v, depth + 1, seen);
+    }
   }
   return out;
 }

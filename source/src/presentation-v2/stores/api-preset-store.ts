@@ -12,7 +12,12 @@ import {
   readSectionFromSettings,
 } from '../../ui-bridge';
 import type { ApiPresetConfig, ApiProtocolFormat, ExtraPromptsConfig } from '../../domain/contracts';
-import { buildCustomIncludeHeaderLines } from '../../domain/ai/protocol-adapter';
+import {
+  buildCustomIncludeHeaderLines,
+  buildDirectModelListRequest,
+  detectEmbeddedProviderError,
+  sanitizeProviderErrorText,
+} from '../../domain/ai/protocol-adapter';
 import { FEATURE_PRESET_ROLES, normalizeApiPreset } from '../../domain/settings/api-preset-manager';
 
 export type AcuV2ApiMode = 'custom';
@@ -481,18 +486,24 @@ function extractModelIdsFromPayload(payload: unknown): string[] {
   return Array.from(new Set(models));
 }
 
-function buildModelsUrl(rawUrl: string, customApiFormat: string): string {
-  const base = rawUrl.trim().replace(/\/+$/, '');
-  if (!base) return '';
-  if (customApiFormat === 'gemini_generate_content' || customApiFormat === 'gemini_interactions') {
-    return base.endsWith('/models') ? base : `${base}/models`;
+const EMPTY_REPLY_TEST_NOTE =
+  '已接通，但模型没有返回正文（思考可能占满了回复长度，或模型只返回了思考内容）。';
+const TAVERN_CANCELLED_MODEL_LIST_MSG =
+  '已取消连接自定义端点。请在 TauriTavern 弹出的「允许连接到自定义端点？」授权窗中点击「信任并连接」后重试。';
+const EMPTY_MODEL_LIST_MSG = '未能解析模型数据或列表为空。';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildDirectUnreachableHint(url: string, reason: string): string {
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch {
+    // Keep raw URL when unparseable.
   }
-  if (base.endsWith('/models')) return base;
-  if (base.endsWith('/chat/completions')) return base.slice(0, -'/chat/completions'.length) + '/models';
-  if (base.endsWith('/responses')) return base.slice(0, -'/responses'.length) + '/models';
-  if (base.endsWith('/messages')) return base.slice(0, -'/messages'.length) + '/models';
-  if (/\/v1$/i.test(base)) return `${base}/models`;
-  return `${base}/v1/models`;
+  return `数据库直接发送连不上 ${host}：${reason || '网络错误'}。多半是该服务商不允许网页直接访问（跨域），可在 API 预设里改回「经酒馆转接发送」。`;
 }
 
 export const useApiPresetStore = defineStore('acu-v2-api-presets', {
@@ -666,6 +677,8 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       apiConfig: Partial<AcuV2ApiConfig>,
       options?: {
         nonPrefillSupport?: boolean;
+        publicServiceMode?: boolean;
+        jsonFormatOutput?: boolean;
         streamingEnabled?: boolean;
         reasoningEffort?: string;
         signal?: AbortSignal;
@@ -685,6 +698,16 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
         apiMode: 'custom',
         apiConfig: cfg,
         nonPrefillSupport: options?.nonPrefillSupport === true,
+        ...(typeof options?.publicServiceMode === 'boolean'
+          ? { publicServiceMode: options.publicServiceMode }
+          : typeof cfgRecord['publicServiceMode'] === 'boolean'
+            ? { publicServiceMode: cfgRecord['publicServiceMode'] }
+            : {}),
+        ...(typeof options?.jsonFormatOutput === 'boolean'
+          ? { jsonFormatOutput: options.jsonFormatOutput }
+          : typeof cfgRecord['jsonFormatOutput'] === 'boolean'
+            ? { jsonFormatOutput: cfgRecord['jsonFormatOutput'] }
+            : {}),
         ...(typeof options?.streamingEnabled === 'boolean'
           ? { streamingEnabled: options.streamingEnabled }
           : typeof cfgRecord['streamingEnabled'] === 'boolean'
@@ -697,12 +720,15 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
             : {}),
       });
       const res = await bridge.runtime.services.ai.testConnection(preset, options?.signal);
+      const reply = typeof res.reply === 'string' ? res.reply.trim() : '';
       return {
         ok: res.ok,
         elapsedMs: res.latencyMs,
         model: res.model,
         ...(res.ok
-          ? { reply: res.reply || '连接成功', note: `连接成功（${res.latencyMs}ms）` }
+          ? (reply
+              ? { reply, note: `连接成功（${res.latencyMs}ms）` }
+              : { reply: '', note: EMPTY_REPLY_TEST_NOTE })
           : { error: res.error || '连接测试失败' }),
       };
     },
@@ -726,6 +752,7 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       const sendChannel: ApiSendChannel = apiConfig.sendChannel === 'direct' ? 'direct' : 'tavern';
       const bridge = getUiBridge();
       const useTavernProxy = sendChannel !== 'direct' && bridge !== null;
+      const normalizedFormat = normalizeStatusCustomApiFormat(format);
 
       const controller = new AbortController();
       let timedOut = false;
@@ -734,17 +761,63 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
         controller.abort();
       }, MODEL_PROBE_TIMEOUT_MS);
 
+      let logId: number | undefined;
+      let logFinished = false;
+      let lastHttpStatus: number | undefined;
+      let directUrlForHint = rawUrl;
+
+      const finishLog = (
+        status: 'success' | 'error' | 'aborted',
+        patch: {
+          httpStatus?: number;
+          responseText?: string;
+          responseRawText?: string;
+          error?: string;
+        },
+      ): void => {
+        if (!bridge || logId === undefined || logFinished) return;
+        logFinished = true;
+        bridge.apiCallLogStore.finish(logId, {
+          status,
+          ...(patch.httpStatus !== undefined ? { httpStatus: patch.httpStatus } : {}),
+          ...(patch.responseText !== undefined ? { responseText: patch.responseText } : {}),
+          ...(patch.responseRawText !== undefined ? { responseRawText: patch.responseRawText } : {}),
+          ...(patch.error !== undefined ? { error: patch.error } : {}),
+        });
+      };
+
       try {
         if (!rawUrl) throw new Error('API 地址为空。');
         assertSafeHttpEndpoint(rawUrl);
 
+        // 对齐 d681465c:ai-service.ts:158 — /status 仅带 Bearer + OpenCode Go session 头，绝不携带客户端伪装 requestHeaders。
+        const includeHeaders = buildCustomIncludeHeaderLines({
+          endpoint: rawUrl,
+          apiKey,
+          includeBearerAuth: true,
+        });
+
         let response: Response;
         if (useTavernProxy) {
-          const includeHeaders = buildCustomIncludeHeaderLines({
-            endpoint: rawUrl,
-            apiKey,
-            requestHeadersRaw: apiConfig.requestHeaders,
-            includeBearerAuth: true,
+          const statusBody = {
+            reverse_proxy: rawUrl,
+            proxy_password: apiKey,
+            chat_completion_source: 'custom',
+            custom_api_format: normalizedFormat,
+            custom_url: apiKey ? '' : rawUrl,
+            custom_include_headers: includeHeaders,
+          };
+          logId = bridge.apiCallLogStore.start({
+            channel: 'tavern',
+            kind: 'models',
+            source: '拉取模型',
+            format: normalizedFormat || 'openai_compat',
+            stream: false,
+            method: 'POST',
+            url: rawUrl,
+            proxyPath: TAVERN_STATUS_URL,
+            requestHeaders: includeHeaders,
+            requestBody: statusBody,
           });
           const hostHeaders = bridge.runtime.services.host.getRequestHeaders();
           response = await fetch(TAVERN_STATUS_URL, {
@@ -754,65 +827,124 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
               ...hostHeaders,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({
-              reverse_proxy: rawUrl,
-              proxy_password: apiKey,
-              chat_completion_source: 'custom',
-              custom_api_format: normalizeStatusCustomApiFormat(format),
-              custom_url: apiKey ? '' : rawUrl,
-              custom_include_headers: includeHeaders,
-            }),
+            body: JSON.stringify(statusBody),
             signal: controller.signal,
           });
         } else {
-          const modelsUrl = buildModelsUrl(rawUrl, format);
-          if (!modelsUrl) throw new Error('API 地址为空。');
-          assertSafeHttpEndpoint(modelsUrl);
+          const direct = buildDirectModelListRequest(rawUrl, apiKey, format);
+          directUrlForHint = direct.url;
+          if (!direct.url) throw new Error('API 地址为空。');
+          assertSafeHttpEndpoint(direct.url);
 
-          const headers: Record<string, string> = { Accept: 'application/json' };
-          if (format === 'claude_messages') {
-            headers['anthropic-version'] = '2023-06-01';
-            headers['anthropic-dangerous-direct-browser-access'] = 'true';
-            if (apiKey) headers['x-api-key'] = apiKey;
-          } else if (format === 'gemini_generate_content' || format === 'gemini_interactions') {
-            if (apiKey) headers['x-goog-api-key'] = apiKey;
-          } else if (apiKey) {
-            headers['Authorization'] = `Bearer ${apiKey}`;
+          if (bridge) {
+            logId = bridge.apiCallLogStore.start({
+              channel: 'direct',
+              kind: 'models',
+              source: '拉取模型',
+              format: normalizedFormat || 'openai_compat',
+              stream: false,
+              method: 'GET',
+              url: direct.url,
+              requestHeaders: direct.headers,
+            });
           }
 
-          response = await fetch(modelsUrl, {
+          response = await fetch(direct.url, {
             method: 'GET',
             redirect: 'error',
             credentials: 'omit',
-            headers,
+            headers: new Headers(direct.headers),
             signal: controller.signal,
           });
         }
 
-        if (!response.ok) {
-          const errText = await response.text().catch((): string => '');
-          const detail = errText.trim().slice(0, 160);
-          throw new Error(detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`);
-        }
-        const payload: unknown = await response.json();
-        if (generation !== this.modelListGeneration) return false;
+        lastHttpStatus = response.status;
 
-        this.modelOptions = extractModelIdsFromPayload(payload);
+        if (!response.ok) {
+          const errText = sanitizeProviderErrorText(await response.text().catch((): string => ''));
+          const detail = errText.trim().slice(0, 160);
+          let errMsg = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`;
+          if (response.status === 401) {
+            errMsg += ' 请检查 API Key 是否正确、完整且未过期（401 unauthorized：API Key 无效）。';
+          } else if (response.status === 404) {
+            errMsg += ' 请检查接口地址是否完整、模型名是否存在（404 not found：模型不存在或地址错误）。';
+          }
+          finishLog('error', { httpStatus: response.status, responseRawText: errText, error: errMsg });
+          throw new Error(errMsg);
+        }
+
+        const payload: unknown = await response.json();
+        const providerError = detectEmbeddedProviderError(payload, response.status);
+        if (providerError) {
+          finishLog('error', { httpStatus: response.status, error: providerError.message });
+          if (generation !== this.modelListGeneration) return false;
+          this.modelOptions = [];
+          this.modelLoadStatus = 'error';
+          this.modelLoadError = providerError.message;
+          return false;
+        }
+
+        let rawDataJson: string | undefined;
+        try {
+          rawDataJson = JSON.stringify(payload, null, 2);
+        } catch {
+          rawDataJson = undefined;
+        }
+
+        if (isPlainRecord(payload) && payload['cancelled'] === true) {
+          finishLog('aborted', {
+            httpStatus: response.status,
+            responseRawText: rawDataJson,
+            error: TAVERN_CANCELLED_MODEL_LIST_MSG,
+          });
+          if (generation !== this.modelListGeneration) return false;
+          this.modelOptions = [];
+          this.modelLoadStatus = 'error';
+          this.modelLoadError = TAVERN_CANCELLED_MODEL_LIST_MSG;
+          return false;
+        }
+
+        const models = extractModelIdsFromPayload(payload);
+        if (models.length === 0) {
+          finishLog('error', {
+            httpStatus: response.status,
+            responseRawText: rawDataJson,
+            error: EMPTY_MODEL_LIST_MSG,
+          });
+          if (generation !== this.modelListGeneration) return false;
+          this.modelOptions = [];
+          this.modelLoadStatus = 'error';
+          this.modelLoadError = EMPTY_MODEL_LIST_MSG;
+          return false;
+        }
+
+        const previewList = models.slice(0, 20).join(', ') + (models.length > 20 ? ` …（共 ${models.length} 个）` : '');
+        finishLog('success', {
+          httpStatus: response.status,
+          responseText: `获取到 ${models.length} 个模型：${previewList}`,
+          responseRawText: rawDataJson,
+        });
+
+        if (generation !== this.modelListGeneration) return false;
+        this.modelOptions = models;
         this.modelLoadStatus = 'success';
         return true;
       } catch (err) {
-        if (generation !== this.modelListGeneration) return false;
-        this.modelOptions = [];
-        this.modelLoadStatus = 'error';
+        let errorMsg: string;
         if (timedOut) {
-          this.modelLoadError = useTavernProxy
+          errorMsg = useTavernProxy
             ? 'API 端点状态检查超时（15 秒内无响应）。若 TauriTavern 弹出了「允许连接到自定义端点？」授权窗，请先点击「信任并连接」后重试。'
             : '加载模型列表超时（15 秒内无响应），请检查端点地址与网络后重试。';
         } else if (!useTavernProxy && err instanceof TypeError) {
-          this.modelLoadError = `无法直接连接该端点（可能是跨域 CORS 被拦截或网络不可达）：${err.message}`;
+          errorMsg = buildDirectUnreachableHint(directUrlForHint, err.message);
         } else {
-          this.modelLoadError = err instanceof Error ? err.message : '模型列表加载失败';
+          errorMsg = err instanceof Error ? err.message : '模型列表加载失败';
         }
+        finishLog('error', { httpStatus: lastHttpStatus, error: errorMsg });
+        if (generation !== this.modelListGeneration) return false;
+        this.modelOptions = [];
+        this.modelLoadStatus = 'error';
+        this.modelLoadError = errorMsg;
         return false;
       } finally {
         globalThis.clearTimeout(timer);

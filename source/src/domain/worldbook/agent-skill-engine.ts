@@ -61,6 +61,72 @@ interface ResolvedAgentControlConfig {
   readonly skillifyPromptSegments?: readonly AiChatMessage[];
 }
 
+export const AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY = 'agentWorldbookControlSnapshot';
+
+export interface AgentWorldbookControlSnapshotEntry {
+  readonly uid: number | string;
+  readonly takeoverStatus: 'applied';
+  readonly previousEnabled: boolean;
+  readonly previousKeys: string[];
+  readonly previousType: 'constant' | 'selective';
+}
+
+export interface AgentWorldbookControlSnapshotRecord {
+  readonly active: boolean;
+  readonly selectionSignature: string;
+  readonly updatedAt: number;
+  readonly books: Record<string, AgentWorldbookControlSnapshotEntry[]>;
+}
+
+function toSnapshotEntryRecord(uid: number | string, meta: AgentTakeoverMeta): AgentWorldbookControlSnapshotEntry {
+  return {
+    uid,
+    takeoverStatus: 'applied',
+    previousEnabled: meta.originalEnabled,
+    previousKeys: meta.originalKeys.slice(),
+    previousType: meta.originalConstant ? 'constant' : 'selective',
+  };
+}
+
+function readExistingSnapshotBooks(raw: unknown): {
+  selectionSignature: string;
+  books: Record<string, AgentWorldbookControlSnapshotEntry[]>;
+} {
+  if (!isPlainRecord(raw)) {
+    return { selectionSignature: '', books: {} };
+  }
+  const selectionSignature = typeof raw['selectionSignature'] === 'string' ? raw['selectionSignature'] : '';
+  const books: Record<string, AgentWorldbookControlSnapshotEntry[]> = {};
+  const rawBooks = raw['books'];
+  if (isPlainRecord(rawBooks)) {
+    for (const [bookName, entries] of Object.entries(rawBooks)) {
+      if (!Array.isArray(entries)) continue;
+      const valid: AgentWorldbookControlSnapshotEntry[] = [];
+      for (const item of entries) {
+        if (!isPlainRecord(item)) continue;
+        const uid = item['uid'];
+        if (typeof uid !== 'number' && typeof uid !== 'string') continue;
+        const previousTypeRaw = item['previousType'];
+        const previousType: 'constant' | 'selective' =
+          typeof previousTypeRaw === 'string' && previousTypeRaw.trim().toLowerCase() === 'constant'
+            ? 'constant'
+            : 'selective';
+        valid.push({
+          uid,
+          takeoverStatus: 'applied',
+          previousEnabled: item['previousEnabled'] !== false,
+          previousKeys: toStringArray(item['previousKeys']),
+          previousType,
+        });
+      }
+      if (valid.length > 0) {
+        books[bookName] = valid;
+      }
+    }
+  }
+  return { selectionSignature, books };
+}
+
 function parseCustomPromptMessages(raw: unknown): AiChatMessage[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
   const out: AiChatMessage[] = [];
@@ -307,9 +373,10 @@ export class AgentWorldbookEngine {
   }
 
   /**
-   * Takes over eligible enabled non-DB entries across `bookNames`: embeds
-   * `AgentTakeoverMeta` recording original `enabled`, `constant`, `keys`, and
-   * disables the entries in-place.
+   * Takes over eligible enabled, non-constant, skillified, non-DB entries
+   * across `bookNames`: embeds `AgentTakeoverMeta` recording original `enabled`,
+   * `constant`, `keys`, disables the entries in-place, and persists the active
+   * `agentWorldbookControlSnapshot` into settings.
    */
   async takeoverWorldbooks(bookNames: readonly string[]): Promise<AgentTakeoverResult> {
     const targets = dedupeBookNames(bookNames);
@@ -321,20 +388,41 @@ export class AgentWorldbookEngine {
     let skipped = 0;
     let failed = 0;
     const errors: string[] = [];
+    const snapshotUpdates: Array<{
+      readonly requestedName: string;
+      readonly resolvedName: string;
+      readonly entries: AgentWorldbookControlSnapshotEntry[];
+    }> = [];
 
     for (const bookName of targets) {
       const outcome = await this.queue.enqueue(`book:${bookName}`, async () => {
         if (!this.host.isWorldbookAvailable()) {
-          return { updated: 0, skipped: 0, failed: 1, error: `Worldbook unavailable: ${bookName}` };
+          return {
+            updated: 0,
+            skipped: 0,
+            failed: 1,
+            error: `Worldbook unavailable: ${bookName}`,
+            resolvedName: undefined as string | undefined,
+            snapshotEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+          };
         }
 
         const rawBookName = await this.host.resolveRawWorldbookName(bookName);
         if (!rawBookName) {
-          return { updated: 0, skipped: 0, failed: 1, error: `Worldbook not found: ${bookName}` };
+          return {
+            updated: 0,
+            skipped: 0,
+            failed: 1,
+            error: `Worldbook not found: ${bookName}`,
+            resolvedName: undefined as string | undefined,
+            snapshotEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+          };
         }
 
         const entries = await this.host.getWorldbookEntries(rawBookName);
         const toUpdate: WorldbookEntryRecord[] = [];
+        const existingTakenOver: AgentWorldbookControlSnapshotEntry[] = [];
+        const newlyTakenOver: AgentWorldbookControlSnapshotEntry[] = [];
         let localSkipped = 0;
 
         for (const entry of entries) {
@@ -344,19 +432,28 @@ export class AgentWorldbookEngine {
           }
 
           const parsed = parseTakeoverMeta(entry.comment);
-          if (parsed.unsupportedVersion || parsed.meta !== null) {
+          if (parsed.unsupportedVersion) {
+            localSkipped += 1;
+            continue;
+          }
+          if (parsed.meta !== null) {
+            existingTakenOver.push(toSnapshotEntryRecord(entry.uid, parsed.meta));
             localSkipped += 1;
             continue;
           }
 
-          if (!entry.enabled) {
+          if (entry.enabled === false) {
             localSkipped += 1;
             continue;
           }
 
-          // Never take over blue-light (constant) entries or keywordless entries.
-          const hasKeywords = Array.isArray(entry.keys) && entry.keys.some(k => typeof k === 'string' && k.trim().length > 0);
-          if (entry.constant === true || !hasKeywords) {
+          // Only take over enabled non-constant (non-blue-light) entries that already have valid skill metadata.
+          if (entry.constant === true) {
+            localSkipped += 1;
+            continue;
+          }
+
+          if (parseSkillMeta(entry.comment) === null) {
             localSkipped += 1;
             continue;
           }
@@ -375,10 +472,18 @@ export class AgentWorldbookEngine {
             comment: embedTakeoverMeta(entry.comment, meta),
             enabled: false,
           });
+          newlyTakenOver.push(toSnapshotEntryRecord(entry.uid, meta));
         }
 
         if (toUpdate.length === 0) {
-          return { updated: 0, skipped: localSkipped, failed: 0, error: undefined };
+          return {
+            updated: 0,
+            skipped: localSkipped,
+            failed: 0,
+            error: undefined,
+            resolvedName: rawBookName,
+            snapshotEntries: existingTakenOver,
+          };
         }
 
         const saved = await this.host.setWorldbookEntries(rawBookName, toUpdate);
@@ -388,16 +493,73 @@ export class AgentWorldbookEngine {
             skipped: localSkipped,
             failed: toUpdate.length,
             error: `Failed to save takeover updates for ${rawBookName}`,
+            resolvedName: rawBookName,
+            snapshotEntries: existingTakenOver,
           };
         }
 
-        return { updated: toUpdate.length, skipped: localSkipped, failed: 0, error: undefined };
+        return {
+          updated: toUpdate.length,
+          skipped: localSkipped,
+          failed: 0,
+          error: undefined,
+          resolvedName: rawBookName,
+          snapshotEntries: [...existingTakenOver, ...newlyTakenOver],
+        };
       });
 
       updated += outcome.updated;
       skipped += outcome.skipped;
       failed += outcome.failed;
       if (outcome.error) errors.push(outcome.error);
+      if (outcome.resolvedName !== undefined && outcome.snapshotEntries !== undefined) {
+        snapshotUpdates.push({
+          requestedName: bookName,
+          resolvedName: outcome.resolvedName,
+          entries: outcome.snapshotEntries,
+        });
+      }
+    }
+
+    if (this.settings && snapshotUpdates.length > 0) {
+      const isolationCode = this.settings.getActiveIsolationCode();
+      const signature = [...targets].sort().join('|');
+      const now = this.clock.now();
+      await this.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const existing = readExistingSnapshotBooks(
+          profile.sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY],
+        );
+        const nextBooks: Record<string, AgentWorldbookControlSnapshotEntry[]> = {
+          ...existing.books,
+        };
+        for (const item of snapshotUpdates) {
+          if (item.requestedName !== item.resolvedName) {
+            delete nextBooks[item.requestedName];
+          }
+          if (item.entries.length > 0) {
+            nextBooks[item.resolvedName] = item.entries;
+          } else {
+            delete nextBooks[item.resolvedName];
+          }
+        }
+        const hasAnyEntries = Object.values(nextBooks).some(list => list.length > 0);
+        const snapshotRecord: AgentWorldbookControlSnapshotRecord = hasAnyEntries
+          ? {
+              active: true,
+              selectionSignature: signature,
+              updatedAt: now,
+              books: nextBooks,
+            }
+          : {
+              active: false,
+              selectionSignature: '',
+              updatedAt: now,
+              books: {},
+            };
+        profile.sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] = snapshotRecord;
+      });
     }
 
     return { ok: failed === 0, updated, skipped, failed, errors };
@@ -406,6 +568,7 @@ export class AgentWorldbookEngine {
   /**
    * Restores entries taken over with valid v1 `AgentTakeoverMeta`.
    * Unsupported versions and malformed takeover blocks are skipped untouched.
+   * Removes restored entries from `agentWorldbookControlSnapshot`.
    */
   async restoreWorldbooks(bookNames: readonly string[]): Promise<AgentTakeoverResult> {
     const targets = dedupeBookNames(bookNames);
@@ -417,20 +580,43 @@ export class AgentWorldbookEngine {
     let skipped = 0;
     let failed = 0;
     const errors: string[] = [];
+    const restoredUpdates: Array<{
+      readonly requestedName: string;
+      readonly resolvedName: string;
+      readonly restoredUidSet: ReadonlySet<string>;
+      readonly remainingEntries: AgentWorldbookControlSnapshotEntry[];
+    }> = [];
 
     for (const bookName of targets) {
       const outcome = await this.queue.enqueue(`book:${bookName}`, async () => {
         if (!this.host.isWorldbookAvailable()) {
-          return { updated: 0, skipped: 0, failed: 1, error: `Worldbook unavailable: ${bookName}` };
+          return {
+            updated: 0,
+            skipped: 0,
+            failed: 1,
+            error: `Worldbook unavailable: ${bookName}`,
+            resolvedName: undefined as string | undefined,
+            restoredUidSet: undefined as ReadonlySet<string> | undefined,
+            remainingEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+          };
         }
 
         const rawBookName = await this.host.resolveRawWorldbookName(bookName);
         if (!rawBookName) {
-          return { updated: 0, skipped: 0, failed: 1, error: `Worldbook not found: ${bookName}` };
+          return {
+            updated: 0,
+            skipped: 0,
+            failed: 1,
+            error: `Worldbook not found: ${bookName}`,
+            resolvedName: undefined as string | undefined,
+            restoredUidSet: undefined as ReadonlySet<string> | undefined,
+            remainingEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
+          };
         }
 
         const entries = await this.host.getWorldbookEntries(rawBookName);
         const toUpdate: WorldbookEntryRecord[] = [];
+        const restoredUidSet = new Set<string>();
         let localSkipped = 0;
 
         for (const entry of entries) {
@@ -452,10 +638,19 @@ export class AgentWorldbookEngine {
             constant: parsed.meta.originalConstant,
             keys: parsed.meta.originalKeys.slice(),
           });
+          restoredUidSet.add(String(entry.uid));
         }
 
         if (toUpdate.length === 0) {
-          return { updated: 0, skipped: localSkipped, failed: 0, error: undefined };
+          return {
+            updated: 0,
+            skipped: localSkipped,
+            failed: 0,
+            error: undefined,
+            resolvedName: rawBookName,
+            restoredUidSet: new Set<string>(),
+            remainingEntries: [] as AgentWorldbookControlSnapshotEntry[],
+          };
         }
 
         const saved = await this.host.setWorldbookEntries(rawBookName, toUpdate);
@@ -465,16 +660,80 @@ export class AgentWorldbookEngine {
             skipped: localSkipped,
             failed: toUpdate.length,
             error: `Failed to restore takeover entries for ${rawBookName}`,
+            resolvedName: undefined as string | undefined,
+            restoredUidSet: undefined as ReadonlySet<string> | undefined,
+            remainingEntries: undefined as AgentWorldbookControlSnapshotEntry[] | undefined,
           };
         }
 
-        return { updated: toUpdate.length, skipped: localSkipped, failed: 0, error: undefined };
+        return {
+          updated: toUpdate.length,
+          skipped: localSkipped,
+          failed: 0,
+          error: undefined,
+          resolvedName: rawBookName,
+          restoredUidSet,
+          remainingEntries: [] as AgentWorldbookControlSnapshotEntry[],
+        };
       });
 
       updated += outcome.updated;
       skipped += outcome.skipped;
       failed += outcome.failed;
       if (outcome.error) errors.push(outcome.error);
+      if (outcome.resolvedName !== undefined && outcome.restoredUidSet !== undefined) {
+        restoredUpdates.push({
+          requestedName: bookName,
+          resolvedName: outcome.resolvedName,
+          restoredUidSet: outcome.restoredUidSet,
+          remainingEntries: outcome.remainingEntries ?? [],
+        });
+      }
+    }
+
+    if (this.settings && restoredUpdates.length > 0) {
+      const isolationCode = this.settings.getActiveIsolationCode();
+      const now = this.clock.now();
+      await this.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const existing = readExistingSnapshotBooks(
+          profile.sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY],
+        );
+        const nextBooks: Record<string, AgentWorldbookControlSnapshotEntry[]> = {
+          ...existing.books,
+        };
+        for (const item of restoredUpdates) {
+          for (const key of [item.requestedName, item.resolvedName]) {
+            const currentList = nextBooks[key];
+            if (!currentList) continue;
+            const remaining =
+              item.restoredUidSet.size > 0
+                ? currentList.filter(e => !item.restoredUidSet.has(String(e.uid)))
+                : item.remainingEntries;
+            if (remaining.length > 0) {
+              nextBooks[key] = remaining;
+            } else {
+              delete nextBooks[key];
+            }
+          }
+        }
+        const hasRemaining = Object.values(nextBooks).some(list => list.length > 0);
+        const snapshotRecord: AgentWorldbookControlSnapshotRecord = hasRemaining
+          ? {
+              active: true,
+              selectionSignature: existing.selectionSignature,
+              updatedAt: now,
+              books: nextBooks,
+            }
+          : {
+              active: false,
+              selectionSignature: '',
+              updatedAt: now,
+              books: {},
+            };
+        profile.sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] = snapshotRecord;
+      });
     }
 
     return { ok: failed === 0, updated, skipped, failed, errors };

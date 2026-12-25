@@ -149,9 +149,9 @@ describe('AI 客服 · 高手模式独立入口与基础模式同列入口', () 
       const [directUrl, directInit] = fetchMock.mock.calls[1]!;
       expect(String(directUrl)).toBe('https://api.anthropic.com/v1/models');
       expect(directInit?.method).toBe('GET');
-      const directHeaders = directInit?.headers as Record<string, string>;
-      expect(directHeaders['anthropic-dangerous-direct-browser-access']).toBe('true');
-      expect(directHeaders['x-api-key']).toBe('sk-ant-test');
+      const directHeaders = new Headers(directInit?.headers);
+      expect(directHeaders.get('anthropic-dangerous-direct-browser-access')).toBe('true');
+      expect(directHeaders.get('x-api-key')).toBe('sk-ant-test');
       expect(store.fetchedModels).toEqual(['claude-sonnet-4']);
     } finally {
       vi.unstubAllGlobals();

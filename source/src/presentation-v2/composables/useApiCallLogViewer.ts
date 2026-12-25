@@ -12,6 +12,8 @@ import {
   getApiCallLogs,
   getUiApiCallLogStore,
   getUiBridge,
+  maskSensitiveLogText,
+  sanitizeApiCallLogEntry,
   setApiCallLogPersistLimit,
   type ApiCallChannel,
   type ApiCallHeaderEntry,
@@ -129,7 +131,7 @@ function stableNumericId(rawId: string, fallbackIndex: number): number {
 
 function mapVnextCallLog(entry: AiCallLogEntry, index: number): ApiCallLogEntry_ACU {
   const finishedAt = entry.durationMs !== undefined ? entry.timestamp + entry.durationMs : undefined;
-  return {
+  return sanitizeApiCallLogEntry({
     id: stableNumericId(entry.id, index),
     startedAt: entry.timestamp,
     ...(finishedAt !== undefined ? { finishedAt } : {}),
@@ -143,11 +145,11 @@ function mapVnextCallLog(entry: AiCallLogEntry, index: number): ApiCallLogEntry_
     format: entry.protocol,
     stream: false,
     method: 'POST',
-    url: entry.endpointHost || '',
+    url: maskSensitiveLogText(entry.endpointHost || ''),
     requestHeaders: [],
     requestBodyText: `${entry.requestMessageCount} message(s)`,
     ...(entry.responseChars !== undefined ? { responseText: `[${entry.responseChars} chars]` } : {}),
-    ...(entry.errorMessage ? { error: entry.errorMessage } : {}),
+    ...(entry.errorMessage ? { error: maskSensitiveLogText(entry.errorMessage) } : {}),
     ...(entry.usage
       ? {
           usage: {
@@ -157,7 +159,7 @@ function mapVnextCallLog(entry: AiCallLogEntry, index: number): ApiCallLogEntry_
           },
         }
       : {}),
-  };
+  });
 }
 
 function readAllLogs(): ApiCallLogEntry_ACU[] {
@@ -190,32 +192,33 @@ const persistLimitOptions: Array<{ value: string; label: string }> = API_CALL_LO
 }));
 
 function serializeExportEntry_ACU(entry: ApiCallLogEntry_ACU) {
+  const safe = sanitizeApiCallLogEntry(entry);
   return {
-    id: entry.id,
-    startedAt: new Date(entry.startedAt).toISOString(),
-    ...(entry.finishedAt !== undefined ? { finishedAt: new Date(entry.finishedAt).toISOString() } : {}),
-    ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
-    status: entry.status,
-    channel: entry.channel,
-    kind: entry.kind,
-    source: entry.source,
-    ...(entry.presetName ? { presetName: entry.presetName } : {}),
-    model: entry.model,
-    ...(entry.format ? { format: entry.format } : {}),
-    stream: entry.stream,
-    method: entry.method,
-    url: entry.url,
-    ...(entry.proxyPath ? { proxyPath: entry.proxyPath } : {}),
-    ...(entry.httpStatus !== undefined ? { httpStatus: entry.httpStatus } : {}),
-    requestHeaders: entry.requestHeaders,
-    ...(entry.requestMessages ? { requestMessages: entry.requestMessages } : {}),
-    ...(entry.requestBodyText !== undefined ? { requestBodyText: entry.requestBodyText } : {}),
-    ...(entry.responseText !== undefined ? { responseText: entry.responseText } : {}),
-    ...(entry.reasoningText ? { reasoningText: entry.reasoningText } : {}),
-    ...(entry.responseToolCalls ? { responseToolCalls: entry.responseToolCalls } : {}),
-    ...(entry.responseRawText !== undefined ? { responseRawText: entry.responseRawText } : {}),
-    ...(entry.error ? { error: entry.error } : {}),
-    ...(entry.usage ? { usage: entry.usage } : {}),
+    id: safe.id,
+    startedAt: new Date(safe.startedAt).toISOString(),
+    ...(safe.finishedAt !== undefined ? { finishedAt: new Date(safe.finishedAt).toISOString() } : {}),
+    ...(safe.durationMs !== undefined ? { durationMs: safe.durationMs } : {}),
+    status: safe.status,
+    channel: safe.channel,
+    kind: safe.kind,
+    source: safe.source,
+    ...(safe.presetName ? { presetName: safe.presetName } : {}),
+    model: safe.model,
+    ...(safe.format ? { format: safe.format } : {}),
+    stream: safe.stream,
+    method: safe.method,
+    url: safe.url,
+    ...(safe.proxyPath ? { proxyPath: safe.proxyPath } : {}),
+    ...(safe.httpStatus !== undefined ? { httpStatus: safe.httpStatus } : {}),
+    requestHeaders: safe.requestHeaders,
+    ...(safe.requestMessages ? { requestMessages: safe.requestMessages } : {}),
+    ...(safe.requestBodyText !== undefined ? { requestBodyText: safe.requestBodyText } : {}),
+    ...(safe.responseText !== undefined ? { responseText: safe.responseText } : {}),
+    ...(safe.reasoningText ? { reasoningText: safe.reasoningText } : {}),
+    ...(safe.responseToolCalls ? { responseToolCalls: safe.responseToolCalls } : {}),
+    ...(safe.responseRawText !== undefined ? { responseRawText: safe.responseRawText } : {}),
+    ...(safe.error ? { error: safe.error } : {}),
+    ...(safe.usage ? { usage: safe.usage } : {}),
   };
 }
 

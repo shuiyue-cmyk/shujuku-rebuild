@@ -97,30 +97,61 @@ export function sanitizeProviderErrorText(
   raw: unknown,
   maxLength: number = MAX_ERROR_TEXT_LENGTH,
 ): string {
+  const maskScheme = (val: string): string => {
+    const schemeMatch = /^(bearer|basic)[^\S\r\n]+\S/i.exec(val.trim());
+    if (schemeMatch && schemeMatch[1]) {
+      return `${schemeMatch[1].toLowerCase() === 'basic' ? 'Basic' : 'Bearer'} ***`;
+    }
+    return '***';
+  };
   let text = String(raw ?? '')
-    .replace(/(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"',}\r\n]+)/gi, '$1***')
-    .replace(/((?:proxy-)?authorization\s*:\s*)basic\s+[^\s"',}\r\n]+/gi, '$1***')
-    .replace(/(Bearer\s+)(sk-[A-Za-z0-9-_]+)/g, '$1***')
-    .replace(/\b(bearer|basic)\s+[a-z0-9._~+/=-]+/gi, '$1 ***')
     .replace(
-      /("[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi,
-      '$1***$3',
+      /\b([a-z][a-z0-9+.-]*:\/\/)([^:@/\s"'<>\\]+)(:[^@/\s"'<>\\]+)?@/gi,
+      (_m, scheme: string, _user: string, pass?: string) => (pass ? `${scheme}***:***@` : `${scheme}***@`),
     )
     .replace(
-      /((?:"|')?(?:proxy-authorization|authorization|(?:x[-_])?api[-_]?key|set-cookie|cookie)(?:"|')?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)/gi,
+      /(^|[\r\n,;\s"'{])((?:proxy-)?authorization[^\S\r\n]*:[^\S\r\n]*)(bearer|basic)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi,
+      (_m, lead: string, prefix: string, scheme: string) =>
+        `${lead}${prefix}${scheme.toLowerCase() === 'basic' ? 'Basic' : 'Bearer'} ***`,
+    )
+    .replace(
+      /^([^\S\r\n]*(?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)(.+)$/gim,
+      (_m, prefix: string, val: string) => `${prefix}${maskScheme(val)}`,
+    )
+    .replace(
+      /(^|[\r\n,;{\s"']|\\[nr])((?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)((?:bearer|basic)[^\S\r\n]+[^\s"',;}\r\n\\]+|[^\s"',;}\r\n\\]+)/gi,
+      (_m, lead: string, prefix: string, val: string) => `${lead}${prefix}${maskScheme(val)}`,
+    )
+    .replace(/\b(bearer)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
+    .replace(/\b(basic)[^\S\r\n]+[a-z0-9._~+/=-]{12,}/gi, '$1 ***')
+    .replace(
+      /("(?:[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie|set-cookie)|key|auth|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi,
+      (_m, prefix: string, val: string, quote: string) =>
+        val.trim() ? `${prefix}${maskScheme(val)}${quote}` : `${prefix}${val}${quote}`,
+    )
+    .replace(
+      /((?:"|')?(?:proxy-authorization|authorization|(?:x-(?:goog-)?)?api[-_]?key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|set-cookie|cookie)(?:"|')?[^\S\r\n]*[:=][^\S\r\n]*)(?!bearer\b|basic\b)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\\]+)/gi,
       '$1***',
     )
     .replace(
-      /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|accessToken|access_token|cookie))\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n]+)/gi,
-      '$1$2***',
+      /\b([A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie)|key|auth)\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n\\]+)/gi,
+      (match, key: string, sep: string, val: string) =>
+        val === '""' || val === "''" ? match : `${key}${sep}***`,
     )
     .replace(
-      /([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)\s*=\s*)([^&#\s"',;}<>\\]+)/gi,
+      /([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)[^\S\r\n]*=[^\S\r\n]*)([^&#\s"',;}<>\\]+)/gi,
       '$1***',
     )
-    .replace(/^(\s*(?:set-cookie|cookie)\s*:\s*).+$/gim, '$1***')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-***')
-    .replace(/\bAIza[A-Za-z0-9_-]{16,}/g, 'AIza***');
+    .replace(/\bsk-ant-[A-Za-z0-9_-]{8,}/g, 'sk-ant-***')
+    .replace(/\bsk-or-[A-Za-z0-9_-]{8,}/g, 'sk-or-***')
+    .replace(/\bsk-proj-[A-Za-z0-9_-]{8,}/g, 'sk-proj-***')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-***')
+    .replace(/\bAIza[A-Za-z0-9_-]{8,}/g, 'AIza***')
+    .replace(/\bgsk_[A-Za-z0-9_-]{8,}/g, 'gsk_***')
+    .replace(/\bnvapi-[A-Za-z0-9_-]{8,}/g, 'nvapi-***')
+    .replace(/\bghp_[A-Za-z0-9_-]{8,}/g, 'ghp_***')
+    .replace(/\bxai-[A-Za-z0-9_-]{8,}/g, 'xai-***')
+    .replace(/\bcsk-[A-Za-z0-9_-]{8,}/g, 'csk-***');
 
   if (maxLength > 0 && text.length > maxLength) {
     text = `${text.slice(0, Math.max(0, maxLength - 1))}…`;
@@ -160,7 +191,7 @@ export class ProviderResponseError extends Error {
   }
 }
 
-function detectEmbeddedProviderError(payload: unknown, defaultStatus = 502): ProviderResponseError | null {
+export function detectEmbeddedProviderError(payload: unknown, defaultStatus = 502): ProviderResponseError | null {
   if (!isRecord(payload)) return null;
   const nestedResponse = isRecord(payload.response) ? payload.response : undefined;
   const rawError = payload.error ?? nestedResponse?.error;
@@ -686,19 +717,25 @@ function composeTavernIncludeBody(
   preset: ApiPresetConfig,
   customApiFormat: string,
   expectJson: boolean | undefined,
+  extraPluginFields?: Readonly<Record<string, unknown>>,
 ): string {
   const raw = rawBodyParams ?? '';
+  const pluginFields: Record<string, unknown> = { ...(extraPluginFields ?? {}) };
   if (
-    preset.jsonFormatOutput !== true ||
-    expectJson !== true ||
-    (customApiFormat !== 'openai_compat' && customApiFormat !== 'openai_responses')
+    preset.jsonFormatOutput === true &&
+    expectJson === true &&
+    (customApiFormat === 'openai_compat' || customApiFormat === 'openai_responses')
   ) {
+    pluginFields.response_format = { type: 'json_object' };
+  }
+  const pluginKeys = Object.keys(pluginFields);
+  if (pluginKeys.length === 0) {
     return raw;
   }
 
   const trimmed = raw.trim();
   if (!trimmed) {
-    return JSON.stringify({ response_format: { type: 'json_object' } });
+    return JSON.stringify(pluginFields);
   }
 
   let parsed: unknown;
@@ -723,11 +760,19 @@ function composeTavernIncludeBody(
   if (!isRecord(parsed)) {
     return raw;
   }
-  if (Object.prototype.hasOwnProperty.call(parsed, 'response_format')) {
+  let added = false;
+  const merged: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(pluginFields)) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, key)) {
+      merged[key] = value;
+      added = true;
+    }
+  }
+  if (!added) {
     return raw;
   }
   return JSON.stringify({
-    response_format: { type: 'json_object' },
+    ...merged,
     ...parsed,
   });
 }
@@ -855,6 +900,31 @@ function mergeHeaders(
   return merged;
 }
 
+export function usesGoogleGeminiApiKey(url: string, format?: string): boolean {
+  if (format !== undefined && format !== 'gemini_interactions' && format !== 'gemini_generate_content') {
+    return false;
+  }
+  try {
+    return new URL(url).hostname === 'generativelanguage.googleapis.com';
+  } catch {
+    return false;
+  }
+}
+
+export function usesAnthropicApiKey(url: string): boolean {
+  try {
+    return new URL(url).hostname === 'api.anthropic.com';
+  } catch {
+    return false;
+  }
+}
+
+function appendGoogleApiPath(base: string, suffix: string): string {
+  const root = stripTrailingSlashes(base);
+  const path = suffix.replace(/^\/+/, '');
+  return /\/v1(?:beta)?$/i.test(root) ? `${root}/${path}` : `${root}/${GEMINI_API_VERSION}/${path}`;
+}
+
 function resolveOpenAiUrl(endpoint: string): string {
   const base = stripTrailingSlashes(endpoint);
   if (/\/chat\/completions$/i.test(base)) {
@@ -868,21 +938,23 @@ function resolveAnthropicUrl(endpoint: string): string {
   if (/\/messages$/i.test(base)) {
     return base;
   }
-  if (/\/v1(?:beta)?$/i.test(base)) {
-    return `${base}/messages`;
+  try {
+    const parsed = new URL(base);
+    const path = parsed.pathname.replace(/\/+$/, '');
+    if (parsed.hostname === 'api.anthropic.com' && path === '') {
+      return `${base}/v1/messages`;
+    }
+  } catch {
+    // Fall through to direct append.
   }
-  return `${base}/v1/messages`;
+  return `${base}/messages`;
 }
 
 function resolveGeminiUrl(endpoint: string, model: string, stream: boolean): string {
-  const base = stripTrailingSlashes(endpoint);
   const rawModel = model.trim();
   const modelPath = rawModel.startsWith('models/') ? rawModel : `models/${rawModel}`;
   const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
-  const suffix = `${modelPath}:${action}`;
-  return /\/v1(?:beta)?$/i.test(base)
-    ? `${base}/${suffix}`
-    : `${base}/${GEMINI_API_VERSION}/${suffix}`;
+  return appendGoogleApiPath(endpoint, `${modelPath}:${action}`);
 }
 
 function resolveReasoningEffort(effort: ReasoningEffort): ReasoningEffort {
@@ -918,6 +990,35 @@ function resolveGeminiThinkingLevel(effort: string, model: string): string {
   return effort;
 }
 
+function resolveTavernReasoningControl(
+  raw: string,
+  format: string,
+  model: string,
+  url: string,
+): { effort?: string | false; thinking?: Record<string, string> } {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || normalized === 'auto') return {};
+  if (normalized === 'false') {
+    if (format === 'claude_messages') return { thinking: { type: 'disabled' } };
+    if (format === 'openai_responses' || (format === 'openai_compat' && isOpencodeGoEndpoint(url))) {
+      return { effort: 'none' };
+    }
+    return { effort: false };
+  }
+  const effort = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(normalized)
+    ? normalized
+    : 'medium';
+  if (format === 'gemini_generate_content' || format === 'gemini_interactions') {
+    return { effort: resolveGeminiThinkingLevel(effort, model) };
+  }
+  if (format === 'claude_messages') {
+    const claudeEffort = effort === 'minimal' ? 'low' : effort === 'ultra' ? 'max' : effort;
+    const needsThinking = isOpencodeGoEndpoint(url) && !/claude/i.test(model);
+    return { effort: claudeEffort, ...(needsThinking ? { thinking: { type: 'adaptive' } } : {}) };
+  }
+  return { effort };
+}
+
 function resolveOpenAiResponsesUrl(endpoint: string): string {
   const base = stripTrailingSlashes(endpoint);
   if (/\/responses$/i.test(base)) {
@@ -934,9 +1035,7 @@ function resolveGeminiInteractionsUrl(endpoint: string): string {
   if (/\/interactions$/i.test(base)) {
     return base;
   }
-  return /\/v1(?:beta)?$/i.test(base)
-    ? `${base}/interactions`
-    : `${base}/${GEMINI_API_VERSION}/interactions`;
+  return appendGoogleApiPath(base, 'interactions');
 }
 
 function buildOpenAiResponsesRequest(
@@ -1051,6 +1150,9 @@ function buildGeminiInteractionsRequest(
   };
   if (apiKey) {
     defaultHeaders['x-goog-api-key'] = apiKey;
+    if (!usesGoogleGeminiApiKey(preset.endpoint)) {
+      defaultHeaders.Authorization = `Bearer ${apiKey}`;
+    }
   }
 
   const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
@@ -1155,7 +1257,7 @@ function buildAnthropicRequest(
   let thinkingEnabled = false;
   if (effort === 'false') {
     body.thinking = { type: 'disabled' };
-  } else if (effort !== 'auto') {
+  } else if (effort !== 'auto' && maxTokens > 1024) {
     thinkingEnabled = true;
     body.thinking = {
       type: 'enabled',
@@ -1174,6 +1276,9 @@ function buildAnthropicRequest(
   };
   if (apiKey) {
     defaultHeaders['x-api-key'] = apiKey;
+    if (!usesAnthropicApiKey(preset.endpoint)) {
+      defaultHeaders.Authorization = `Bearer ${apiKey}`;
+    }
   }
 
   const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
@@ -1223,13 +1328,9 @@ function buildGeminiRequest(
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   } else if (effort !== 'auto') {
     const major = parseGeminiMajorVersion(preset.model);
-    if (major !== null && major >= 3) {
+    if (major === null || major >= 3) {
       generationConfig.thinkingConfig = {
         thinkingLevel: resolveGeminiThinkingLevel(effort, preset.model),
-      };
-    } else {
-      generationConfig.thinkingConfig = {
-        thinkingBudget: resolveThinkingBudget(effort, maxTokens),
       };
     }
   }
@@ -1251,6 +1352,9 @@ function buildGeminiRequest(
   };
   if (apiKey) {
     defaultHeaders['x-goog-api-key'] = apiKey;
+    if (!usesGoogleGeminiApiKey(preset.endpoint)) {
+      defaultHeaders.Authorization = `Bearer ${apiKey}`;
+    }
   }
 
   const headers = finalizeDirectHeaders(defaultHeaders, preset, options);
@@ -1298,11 +1402,23 @@ export function buildTavernProxyRequest(
       ? 'strict'
       : preset.promptPostProcessing.trim();
 
+  const reasoningControl = resolveTavernReasoningControl(
+    resolveReasoningEffort(preset.reasoningEffort),
+    customApiFormat,
+    preset.model,
+    preset.endpoint,
+  );
+  const extraPluginFields: Record<string, unknown> = {};
+  if (reasoningControl.thinking) {
+    extraPluginFields.thinking = reasoningControl.thinking;
+  }
+
   const includeBody = composeTavernIncludeBody(
     preset.bodyParams,
     preset,
     customApiFormat,
     options.expectJson,
+    extraPluginFields,
   );
 
   const body: Record<string, unknown> = {
@@ -1317,9 +1433,10 @@ export function buildTavernProxyRequest(
     custom_api_format: customApiFormat,
     group_names: [],
     include_reasoning: false,
+    ...(reasoningControl.effort !== undefined ? { reasoning_effort: reasoningControl.effort } : {}),
     enable_web_search: false,
     request_images: false,
-    custom_prompt_post_processing: promptPostProcessing,
+    ...(promptPostProcessing ? { custom_prompt_post_processing: promptPostProcessing } : {}),
     preserve_multiple_system: preset.preserveMultipleSystem !== false,
     ...(customApiFormat === 'claude_messages' || customApiFormat === 'gemini_generate_content'
       ? { use_sysprompt: true }
@@ -1332,13 +1449,6 @@ export function buildTavernProxyRequest(
     custom_exclude_body: normalizeExcludeBodyForTavern(preset.excludeBodyParams),
   };
 
-  const effort = resolveReasoningEffort(preset.reasoningEffort);
-  if (effort === 'false') {
-    body.reasoning_effort = isOpencodeGoEndpoint(preset.endpoint) ? 'none' : false;
-  } else if (effort !== 'auto') {
-    body.reasoning_effort = effort;
-  }
-
   const headers = mergeHeaders(options.hostRequestHeaders ?? {}, {
     'Content-Type': 'application/json',
   });
@@ -1348,6 +1458,70 @@ export function buildTavernProxyRequest(
     headers,
     body,
   };
+}
+
+/**
+ * Builds the direct GET `/models` request URL and headers aligned with `d681465c:direct-send.ts`.
+ * - Gemini uses `appendGoogleApiPath(apiUrl, 'models')` (appends `/v1beta/models` unless `/v1` or `/v1beta` is present).
+ * - Non-Gemini uses `${stripTrailingSlashes(apiUrl)}/models` (never injects `/v1`).
+ * - Third-party proxies receive `Authorization: Bearer` alongside protocol-specific auth headers.
+ */
+export function buildDirectModelListRequest(
+  apiUrl: string,
+  apiKey: string,
+  format: string,
+  extraHeadersRaw?: string,
+): { url: string; headers: Array<[string, string]> } {
+  const kind = CUSTOM_API_FORMAT_WHITELIST.has(format) ? format : 'openai_compat';
+  const sanitizedKey = sanitizeHeaderValue(apiKey);
+  const isGemini = kind === 'gemini_interactions' || kind === 'gemini_generate_content';
+  const base = stripTrailingSlashes(apiUrl);
+  const url = isGemini
+    ? (/\/models$/i.test(base) ? base : appendGoogleApiPath(base, 'models'))
+    : (/\/models$/i.test(base) ? base : `${base}/models`);
+
+  const entries = new Map<string, [string, string]>();
+  const setHeader = (name: string, value: string): void => {
+    const lower = name.toLowerCase();
+    entries.delete(lower);
+    entries.set(lower, [name, value]);
+  };
+
+  setHeader('Accept', 'application/json');
+  if (kind === 'claude_messages') {
+    setHeader('anthropic-version', ANTHROPIC_VERSION);
+    setHeader('anthropic-dangerous-direct-browser-access', 'true');
+    if (sanitizedKey) {
+      setHeader('x-api-key', sanitizedKey);
+      if (!usesAnthropicApiKey(apiUrl)) {
+        setHeader('Authorization', `Bearer ${sanitizedKey}`);
+      }
+    }
+  } else if (isGemini) {
+    if (sanitizedKey) {
+      setHeader('x-goog-api-key', sanitizedKey);
+      if (!usesGoogleGeminiApiKey(apiUrl)) {
+        setHeader('Authorization', `Bearer ${sanitizedKey}`);
+      }
+    }
+  } else if (sanitizedKey) {
+    setHeader('Authorization', `Bearer ${sanitizedKey}`);
+  }
+
+  for (const [key, value] of parseHeaderLines(extraHeadersRaw)) {
+    setHeader(key, value);
+  }
+
+  const existingRecord: Record<string, string> = {};
+  for (const [key, value] of entries.values()) {
+    existingRecord[key] = value;
+  }
+  const withOpencode = buildOpencodeSessionHeader(apiUrl, undefined, '', existingRecord);
+  if (withOpencode['x-opencode-session'] && !entries.has('x-opencode-session')) {
+    setHeader('x-opencode-session', withOpencode['x-opencode-session']);
+  }
+
+  return { url, headers: Array.from(entries.values()) };
 }
 
 /**

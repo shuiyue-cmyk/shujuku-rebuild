@@ -229,7 +229,16 @@ export class WorldbookDomainService implements IWorldbookDomain {
       await this.settings.withWrite(draft => {
         const profile = draft.profiles[isolationCode];
         if (profile) {
-          profile.sections[AGENT_WORLDBOOK_CONTROL_SECTION_KEY] = { mode };
+          const prev = profile.sections[AGENT_WORLDBOOK_CONTROL_SECTION_KEY];
+          const prevObj =
+            prev && typeof prev === 'object' && !Array.isArray(prev)
+              ? (prev as Record<string, unknown>)
+              : {};
+          profile.sections[AGENT_WORLDBOOK_CONTROL_SECTION_KEY] = {
+            ...prevObj,
+            mode,
+            enabled: mode !== 'disabled',
+          };
         }
       });
     }

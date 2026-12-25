@@ -1,5 +1,10 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { maskSensitiveLogText, type UiLogEntry } from '../../ui-bridge/log-buffer';
+import {
+  isSensitiveSecretKey,
+  maskSensitiveLogText,
+  sanitizeHeaderLinesText,
+  type UiLogEntry,
+} from '../../ui-bridge/log-buffer';
 import { getUiBridge, getUiLogBuffer } from '../../ui-bridge/runtime-context';
 import { useToastStore } from '../stores/toast-store';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
@@ -36,28 +41,22 @@ function detectHostKind(): string {
 
 function maskSecret(value: unknown): string {
   if (typeof value !== 'string' || !value) return typeof value === 'string' ? value : String(value ?? '');
+  const schemeMatch = /^(bearer|basic)[^\S\r\n]+\S/i.exec(value.trim());
+  if (schemeMatch && schemeMatch[1]) {
+    const scheme = schemeMatch[1].toLowerCase() === 'basic' ? 'Basic' : 'Bearer';
+    return `${scheme} ***`;
+  }
   return '***';
 }
 
-const SENSITIVE_KEYS = /^(api[_-]?key|apikey|key|token|authorization|auth|password|proxy[_-]?password|secret|bearer|accessToken|access_token)$/i;
-const SENSITIVE_KEY_SUFFIX = /(api[_-]?key|apikey|token|authorization|password|secret|bearer)$/i;
-
-function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.test(key) || SENSITIVE_KEY_SUFFIX.test(key);
-}
-
-function maskSensitiveString(str: string): string {
-  return str
-    .replace(/(Authorization\s*:\s*Bearer\s+)([^\s"',}\n]+)/gi, '$1***')
-    .replace(/(Bearer\s+)(sk-[A-Za-z0-9-_]+)/g, '$1***')
-    .replace(/([?&](?:api[_-]?key|apikey|key|secret|token|authorization)=)([^&#\s"',}]+)/gi, '$1***')
-    .replace(/("(?:api[_-]?key|apikey|authorization|token|password|secret)"\s*:\s*")([^"]+)(")/gi, '$1***$3')
-    .replace(/(^|[\s"',{;])(x-api-key|x-opencode-session|api[_-]?key|apikey|token|password|secret)(\s*[:=]\s*)(?!["'])([^\s"',;}\n]+)/gi, '$1$2$3***')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-***');
-}
+const DEBUG_HEADER_TEXT_KEYS = new Set([
+  'custom_include_headers',
+  'requestheaders',
+  'requestheadersraw',
+]);
 
 function maskSensitiveFields(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
-  if (typeof value === 'string') return maskSensitiveString(value);
+  if (typeof value === 'string') return maskSensitiveLogText(value);
   if (depth > 6) return '[Truncated]';
   if (Array.isArray(value)) {
     if (value.length > 200) return `[Array(${value.length}) truncated]`;
@@ -68,7 +67,17 @@ function maskSensitiveFields(value: unknown, depth = 0, seen = new WeakSet<objec
     seen.add(value as object);
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (isSensitiveKey(k)) {
+      const lower = k.toLowerCase();
+      if (typeof v === 'string' && DEBUG_HEADER_TEXT_KEYS.has(lower)) {
+        out[k] = sanitizeHeaderLinesText(v);
+      } else if (typeof v === 'string' && lower === 'custom_include_body') {
+        try {
+          const parsed: unknown = JSON.parse(v);
+          out[k] = JSON.stringify(maskSensitiveFields(parsed, depth + 1, seen));
+        } catch {
+          out[k] = maskSensitiveLogText(v);
+        }
+      } else if (isSensitiveSecretKey(k)) {
         out[k] = v && typeof v === 'object' ? maskSensitiveFields(v, depth + 1, seen) : maskSecret(v);
       } else {
         out[k] = maskSensitiveFields(v, depth + 1, seen);
@@ -106,7 +115,7 @@ function buildDebugTables(
     const headers = Array.isArray(content[0]) ? content[0].map(String) : [];
     const sensitiveCols = new Set(
       headers
-        .map((h: string, idx: number) => (isSensitiveKey(h) ? idx : -1))
+        .map((h: string, idx: number) => (isSensitiveSecretKey(h) ? idx : -1))
         .filter((idx: number) => idx !== -1),
     );
     const sampleRows = content.slice(1, 4).map((r: unknown) => (
@@ -114,7 +123,7 @@ function buildDebugTables(
         ? r.slice(0, 8).map((c: unknown, colIdx: number) => {
             if (sensitiveCols.has(colIdx)) return '***';
             if (typeof c === 'string') {
-              const masked = maskSensitiveString(c);
+              const masked = maskSensitiveLogText(c);
               return masked.length > 200 ? `${masked.slice(0, 200)}…` : masked;
             }
             return c;
@@ -241,7 +250,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     nonPrefillSupportPreset: activePreset ? activePreset.nonPrefillSupport === true : undefined,
     apiMode: 'custom',
     apiConfig: {
-      url: activePreset?.endpoint ? maskSensitiveString(activePreset.endpoint) : '',
+      url: activePreset?.endpoint ? maskSensitiveLogText(activePreset.endpoint) : '',
       model: activePreset?.model ?? '',
       apiKey: maskSecret(activePreset?.apiKey ?? ''),
       temperature: activePreset?.temperature,
@@ -264,14 +273,14 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     lastApiBody: lastApiBody ? maskSensitiveFields(lastApiBody) : null,
     lastApiBodyAt,
     apiCallLogs: maskSensitiveFields(apiCallLogs),
-    performanceSpans: perfSpans,
+    performanceSpans: maskSensitiveFields(perfSpans),
     logCount: logs.length,
     clearHistory: [...clearHistoryRecords],
     logs: logs.map(e => ({
       time: new Date(e.timestamp).toISOString(),
       level: e.level,
       tag: e.tag ?? 'UDB-V3',
-      message: maskSensitiveString(e.message),
+      message: maskSensitiveLogText(e.message),
     })),
     tables,
   };

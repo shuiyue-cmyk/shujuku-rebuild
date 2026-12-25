@@ -5,6 +5,12 @@
  * Zero global mutable singletons, zero legacy imports, zero `any`.
  */
 
+import {
+  isSensitiveSecretKey,
+  maskSensitiveLogText,
+  sanitizeHeaderLinesText,
+  sanitizeHeaderValue,
+} from './log-buffer';
 import type {
   ApiCallChannel,
   ApiCallHeaderEntry,
@@ -24,8 +30,11 @@ export const DEFAULT_API_CALL_LOG_CAPACITY = 200;
 const PERSIST_LIMIT_STORAGE_KEY = 'acu_api_call_log_persist_limit';
 const PERSIST_ENTRIES_STORAGE_KEY = 'acu_api_call_log_entries';
 
-const SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|x-api-key|x-goog-api-key|api-key|cookie|set-cookie)$/i;
-const SENSITIVE_KEY_RE = /^(?:api[_-]?key|proxy[_-]?password|password|secret|authorization|access[_-]?token|refresh[_-]?token)$/i;
+const HEADER_TEXT_KEYS = new Set([
+  'custom_include_headers',
+  'requestheaders',
+  'requestheadersraw',
+]);
 
 export interface StartApiCallLogInput {
   readonly channel: ApiCallChannel;
@@ -38,7 +47,11 @@ export interface StartApiCallLogInput {
   readonly method?: string;
   readonly url?: string;
   readonly proxyPath?: string;
-  readonly requestHeaders?: ReadonlyArray<readonly [string, string]> | readonly ApiCallHeaderEntry[] | Readonly<Record<string, string>>;
+  readonly requestHeaders?:
+    | string
+    | ReadonlyArray<readonly [string, string]>
+    | readonly ApiCallHeaderEntry[]
+    | Readonly<Record<string, string>>;
   readonly requestMessages?: readonly ApiCallMessageEntry[];
   readonly requestBody?: unknown;
   readonly requestBodyText?: string;
@@ -58,11 +71,12 @@ export interface FinishApiCallLogPatch {
 function maskSecretValue(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
-  if (/^bearer\s+/i.test(trimmed)) {
-    const token = trimmed.replace(/^bearer\s+/i, '');
-    return `Bearer ${token.length > 8 ? `${token.slice(0, 3)}***` : '***'}`;
+  const schemeMatch = /^(bearer|basic)[^\S\r\n]+\S/i.exec(trimmed);
+  if (schemeMatch && schemeMatch[1]) {
+    const scheme = schemeMatch[1].toLowerCase() === 'basic' ? 'Basic' : 'Bearer';
+    return `${scheme} ***`;
   }
-  return trimmed.length > 8 ? `${trimmed.slice(0, 3)}***` : '***';
+  return '***';
 }
 
 function normalizeAndMaskHeaders(
@@ -70,31 +84,62 @@ function normalizeAndMaskHeaders(
 ): ApiCallHeaderEntry[] {
   if (!input) return [];
   const entries: ApiCallHeaderEntry[] = [];
+  if (typeof input === 'string') {
+    const trimmedInput = input.trim();
+    if (!trimmedInput) return [];
+    if (trimmedInput.startsWith('{')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmedInput);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [name, raw] of Object.entries(parsed as Record<string, unknown>)) {
+            const value = String(raw ?? '');
+            entries.push({ name, value: sanitizeHeaderValue(name, value) });
+          }
+          return entries;
+        }
+      } catch {
+        // Fall through to newline-separated header parsing.
+      }
+    }
+    for (const line of input.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const colon = trimmed.indexOf(':');
+      if (colon > 0) {
+        const name = trimmed.slice(0, colon).trim();
+        const raw = trimmed.slice(colon + 1).trim();
+        entries.push({ name, value: sanitizeHeaderValue(name, raw) });
+      } else {
+        entries.push({ name: 'Header', value: maskSensitiveLogText(trimmed) });
+      }
+    }
+    return entries;
+  }
   if (Array.isArray(input)) {
     for (const item of input) {
       if (Array.isArray(item) && item.length >= 2) {
         const name = String(item[0] ?? '');
         const raw = String(item[1] ?? '');
-        entries.push({ name, value: SENSITIVE_HEADER_RE.test(name) ? maskSecretValue(raw) : raw });
+        entries.push({ name, value: sanitizeHeaderValue(name, raw) });
       } else if (item && typeof item === 'object' && 'name' in item && 'value' in item) {
         const rec = item as ApiCallHeaderEntry;
         const name = String(rec.name ?? '');
         const raw = String(rec.value ?? '');
-        entries.push({ name, value: SENSITIVE_HEADER_RE.test(name) ? maskSecretValue(raw) : raw });
+        entries.push({ name, value: sanitizeHeaderValue(name, raw) });
       }
     }
     return entries;
   }
   for (const [name, raw] of Object.entries(input)) {
     const value = String(raw ?? '');
-    entries.push({ name, value: SENSITIVE_HEADER_RE.test(name) ? maskSecretValue(value) : value });
+    entries.push({ name, value: sanitizeHeaderValue(name, value) });
   }
   return entries;
 }
 
 function redactObject(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (value === null || value === undefined) return value;
-  if (typeof value !== 'object') return value;
+  if (typeof value === 'string') return maskSensitiveLogText(value);
+  if (value === null || value === undefined || typeof value !== 'object') return value;
   const obj = value as object;
   if (seen.has(obj)) return '[Circular]';
   seen.add(obj);
@@ -103,8 +148,28 @@ function redactObject(value: unknown, seen = new WeakSet<object>()): unknown {
   }
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEY_RE.test(key) && typeof val === 'string') {
-      out[key] = maskSecretValue(val);
+    const lowerKey = key.toLowerCase();
+    if (typeof val === 'string') {
+      if (HEADER_TEXT_KEYS.has(lowerKey)) {
+        out[key] = sanitizeHeaderLinesText(val);
+      } else if (lowerKey === 'custom_include_body') {
+        try {
+          const parsed: unknown = JSON.parse(val);
+          out[key] = JSON.stringify(redactObject(parsed, seen));
+        } catch {
+          out[key] = maskSensitiveLogText(val);
+        }
+      } else if (isSensitiveSecretKey(key)) {
+        out[key] = maskSecretValue(val);
+      } else {
+        out[key] = maskSensitiveLogText(val);
+      }
+    } else if (lowerKey === 'requestheaders' && val !== null && typeof val === 'object') {
+      out[key] = normalizeAndMaskHeaders(
+        val as StartApiCallLogInput['requestHeaders'],
+      );
+    } else if (isSensitiveSecretKey(key) && val !== null && val !== undefined) {
+      out[key] = typeof val === 'object' ? redactObject(val, seen) : '***';
     } else {
       out[key] = redactObject(val, seen);
     }
@@ -118,15 +183,142 @@ function serializeRequestBody(body: unknown, bodyText?: string): string | undefi
       const parsed: unknown = JSON.parse(bodyText);
       return JSON.stringify(redactObject(parsed), null, 2);
     } catch {
-      return bodyText;
+      return maskSensitiveLogText(bodyText);
     }
   }
   if (body === undefined) return undefined;
   try {
     return JSON.stringify(redactObject(body), null, 2);
   } catch {
-    return String(body);
+    return maskSensitiveLogText(String(body));
   }
+}
+
+function sanitizeToolCalls(toolCalls: readonly ApiCallToolCall[]): ApiCallToolCall[] {
+  return toolCalls.map(tc => ({
+    ...(tc.id !== undefined ? { id: tc.id } : {}),
+    name: tc.name,
+    arguments: maskSensitiveLogText(tc.arguments),
+  }));
+}
+
+function sanitizeMessages(messages: readonly ApiCallMessageEntry[]): ApiCallMessageEntry[] {
+  return messages.map(m => ({
+    role: m.role,
+    content: maskSensitiveLogText(m.content),
+    ...(m.toolCallId !== undefined ? { toolCallId: m.toolCallId } : {}),
+    ...(m.toolCalls !== undefined ? { toolCalls: sanitizeToolCalls(m.toolCalls) } : {}),
+  }));
+}
+
+function headersEqual(raw: unknown, sanitized: readonly ApiCallHeaderEntry[]): boolean {
+  if (!Array.isArray(raw)) return sanitized.length === 0 && (raw === undefined || raw === null);
+  if (raw.length !== sanitized.length) return false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const a: unknown = raw[i];
+    const b = sanitized[i];
+    if (!a || typeof a !== 'object' || !b) return false;
+    const rec = a as Record<string, unknown>;
+    if (rec.name !== b.name || rec.value !== b.value) return false;
+  }
+  return true;
+}
+
+/**
+ * Re-sanitizes a complete API call log entry across every displayable and exportable field.
+ */
+export function sanitizeApiCallLogEntry(entry: ApiCallLogEntry): ApiCallLogEntry {
+  return sanitizeStoredEntryWithFlag(entry).entry ?? entry;
+}
+
+function sanitizeStoredEntryWithFlag(
+  raw: unknown,
+): { entry: ApiCallLogEntry | null; changed: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { entry: null, changed: true };
+  }
+  const src = raw as Record<string, unknown>;
+  let changed = false;
+
+  const rawUrl = typeof src.url === 'string' ? src.url : '';
+  const url = maskSensitiveLogText(rawUrl);
+  if (url !== src.url) changed = true;
+
+  let proxyPath: string | undefined;
+  if (typeof src.proxyPath === 'string') {
+    proxyPath = maskSensitiveLogText(src.proxyPath);
+    if (proxyPath !== src.proxyPath) changed = true;
+  } else if (src.proxyPath !== undefined) {
+    changed = true;
+  }
+
+  const rawHeaders = src.requestHeaders as StartApiCallLogInput['requestHeaders'];
+  const requestHeaders = normalizeAndMaskHeaders(rawHeaders);
+  if (!headersEqual(src.requestHeaders, requestHeaders)) changed = true;
+
+  let requestMessages: ApiCallMessageEntry[] | undefined;
+  if (Array.isArray(src.requestMessages)) {
+    const safeMessages = sanitizeMessages(src.requestMessages as readonly ApiCallMessageEntry[]);
+    if (JSON.stringify(safeMessages) !== JSON.stringify(src.requestMessages)) {
+      changed = true;
+    }
+    requestMessages = safeMessages;
+  }
+
+  let requestBodyText: string | undefined;
+  if (typeof src.requestBodyText === 'string') {
+    requestBodyText = serializeRequestBody(undefined, src.requestBodyText);
+    if (requestBodyText !== src.requestBodyText) changed = true;
+  }
+
+  let responseText: string | undefined;
+  if (typeof src.responseText === 'string') {
+    responseText = maskSensitiveLogText(src.responseText);
+    if (responseText !== src.responseText) changed = true;
+  }
+
+  let reasoningText: string | undefined;
+  if (typeof src.reasoningText === 'string') {
+    reasoningText = maskSensitiveLogText(src.reasoningText);
+    if (reasoningText !== src.reasoningText) changed = true;
+  }
+
+  let responseToolCalls: ApiCallToolCall[] | undefined;
+  if (Array.isArray(src.responseToolCalls)) {
+    const safeToolCalls = sanitizeToolCalls(src.responseToolCalls as readonly ApiCallToolCall[]);
+    if (JSON.stringify(safeToolCalls) !== JSON.stringify(src.responseToolCalls)) {
+      changed = true;
+    }
+    responseToolCalls = safeToolCalls;
+  }
+
+  let responseRawText: string | undefined;
+  if (typeof src.responseRawText === 'string') {
+    responseRawText = maskSensitiveLogText(src.responseRawText);
+    if (responseRawText !== src.responseRawText) changed = true;
+  }
+
+  let error: string | undefined;
+  if (typeof src.error === 'string') {
+    error = maskSensitiveLogText(src.error);
+    if (error !== src.error) changed = true;
+  }
+
+  const base = raw as ApiCallLogEntry;
+  const sanitized: ApiCallLogEntry = {
+    ...base,
+    url,
+    ...(proxyPath !== undefined ? { proxyPath } : {}),
+    requestHeaders,
+    ...(requestMessages !== undefined ? { requestMessages } : {}),
+    ...(requestBodyText !== undefined ? { requestBodyText } : {}),
+    ...(responseText !== undefined ? { responseText } : {}),
+    ...(reasoningText !== undefined ? { reasoningText } : {}),
+    ...(responseToolCalls !== undefined ? { responseToolCalls } : {}),
+    ...(responseRawText !== undefined ? { responseRawText } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+  return { entry: sanitized, changed };
 }
 
 function normalizePersistLimit(limit: unknown): ApiCallLogPersistLimit {
@@ -160,9 +352,19 @@ export class UiApiCallLogStore {
       if (savedEntries) {
         const parsed: unknown = JSON.parse(savedEntries);
         if (Array.isArray(parsed)) {
-          this.entries = parsed.slice(-this.capacity) as ApiCallLogEntry[];
+          let dirty = false;
+          const sanitizedEntries: ApiCallLogEntry[] = [];
+          for (const rawItem of parsed.slice(-this.capacity)) {
+            const { entry, changed } = sanitizeStoredEntryWithFlag(rawItem);
+            if (changed) dirty = true;
+            if (entry) sanitizedEntries.push(entry);
+          }
+          this.entries = sanitizedEntries;
           const maxId = this.entries.reduce((acc, item) => Math.max(acc, item.id || 0), 0);
           this.nextId = maxId + 1;
+          if (dirty) {
+            this.flushPersistence();
+          }
         }
       }
     } catch {
@@ -189,6 +391,8 @@ export class UiApiCallLogStore {
 
   start(input: StartApiCallLogInput): number {
     const id = this.nextId++;
+    const safeUrl = maskSensitiveLogText(input.url ?? '');
+    const safeProxyPath = input.proxyPath ? maskSensitiveLogText(input.proxyPath) : undefined;
     const entry: ApiCallLogEntry = {
       id,
       startedAt: Date.now(),
@@ -201,10 +405,10 @@ export class UiApiCallLogStore {
       ...(input.format ? { format: input.format } : {}),
       stream: input.stream === true,
       method: input.method ?? 'POST',
-      url: input.url ?? '',
-      ...(input.proxyPath ? { proxyPath: input.proxyPath } : {}),
+      url: safeUrl,
+      ...(safeProxyPath ? { proxyPath: safeProxyPath } : {}),
       requestHeaders: normalizeAndMaskHeaders(input.requestHeaders),
-      ...(input.requestMessages ? { requestMessages: input.requestMessages.map(m => ({ ...m })) } : {}),
+      ...(input.requestMessages ? { requestMessages: sanitizeMessages(input.requestMessages) } : {}),
       ...(input.requestBody !== undefined || input.requestBodyText !== undefined
         ? { requestBodyText: serializeRequestBody(input.requestBody, input.requestBodyText) }
         : {}),
@@ -213,6 +417,7 @@ export class UiApiCallLogStore {
     if (this.entries.length > this.capacity) {
       this.entries.splice(0, this.entries.length - this.capacity);
     }
+    this.flushPersistence();
     this.emit();
     return id;
   }
@@ -225,12 +430,13 @@ export class UiApiCallLogStore {
     target.durationMs = Math.max(0, finishedAt - target.startedAt);
     target.status = patch.status;
     if (patch.httpStatus !== undefined) target.httpStatus = patch.httpStatus;
-    if (patch.responseText !== undefined) target.responseText = patch.responseText;
-    if (patch.reasoningText !== undefined) target.reasoningText = patch.reasoningText;
-    if (patch.responseToolCalls !== undefined) target.responseToolCalls = patch.responseToolCalls.map(tc => ({ ...tc }));
-    if (patch.responseRawText !== undefined) target.responseRawText = patch.responseRawText;
-    if (patch.error !== undefined) target.error = patch.error;
+    if (patch.responseText !== undefined) target.responseText = maskSensitiveLogText(patch.responseText);
+    if (patch.reasoningText !== undefined) target.reasoningText = maskSensitiveLogText(patch.reasoningText);
+    if (patch.responseToolCalls !== undefined) target.responseToolCalls = sanitizeToolCalls(patch.responseToolCalls);
+    if (patch.responseRawText !== undefined) target.responseRawText = maskSensitiveLogText(patch.responseRawText);
+    if (patch.error !== undefined) target.error = maskSensitiveLogText(patch.error);
     if (patch.usage !== undefined) target.usage = { ...patch.usage };
+    this.flushPersistence();
     this.emit();
   }
 

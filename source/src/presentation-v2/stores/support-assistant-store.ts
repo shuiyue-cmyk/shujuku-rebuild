@@ -11,7 +11,12 @@ import {
   writeSectionToSettings,
   type SupportCustomApiFormat,
 } from '../../ui-bridge';
-import { buildCustomIncludeHeaderLines } from '../../domain/ai/protocol-adapter';
+import {
+  buildCustomIncludeHeaderLines,
+  buildDirectModelListRequest,
+  detectEmbeddedProviderError,
+  sanitizeProviderErrorText,
+} from '../../domain/ai/protocol-adapter';
 import type { AiUsageMetadata } from '../../domain/contracts';
 import {
   createDefaultSupportAssistantSettings,
@@ -100,18 +105,14 @@ function normalizeStatusCustomApiFormat(value: unknown): string {
   return VALID_FORMATS.includes(raw as SupportCustomApiFormat) ? raw : '';
 }
 
-function buildModelsUrl(rawUrl: string, customApiFormat: SupportCustomApiFormat): string {
-  const base = rawUrl.trim().replace(/\/+$/, '');
-  if (!base) return '';
-  if (customApiFormat === 'gemini_generate_content' || customApiFormat === 'gemini_interactions') {
-    return /\/models$/i.test(base) ? base : `${base}/models`;
-  }
-  if (/\/models$/i.test(base)) return base;
-  if (/\/chat\/completions$/i.test(base)) return `${base.slice(0, -'/chat/completions'.length)}/models`;
-  if (/\/responses$/i.test(base)) return `${base.slice(0, -'/responses'.length)}/models`;
-  if (/\/messages$/i.test(base)) return `${base.slice(0, -'/messages'.length)}/models`;
-  if (/\/v1$/i.test(base)) return `${base}/models`;
-  return `${base}/v1/models`;
+const EMPTY_REPLY_TEST_NOTE =
+  '已接通，但模型没有返回正文（思考可能占满了回复长度，或模型只返回了思考内容）。';
+const TAVERN_CANCELLED_MODEL_LIST_MSG =
+  '已取消连接自定义端点。请在 TauriTavern 弹出的「允许连接到自定义端点？」授权窗中点击「信任并连接」后重试。';
+const EMPTY_MODEL_LIST_MSG = '未能解析模型数据或列表为空。';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function extractModelIdsFromPayload(payload: unknown): string[] {
@@ -520,11 +521,14 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
           return;
         }
         const res = await bridge.runtime.services.ai.testConnection(preset);
+        const reply = typeof res.reply === 'string' ? res.reply.trim() : '';
         const mapped: SupportConnectionTestResult = {
           ok: res.ok,
           elapsedMs: res.latencyMs,
           model: res.model,
-          ...(res.ok ? { note: `连接成功（${res.latencyMs}ms）` } : { error: res.error || '连接测试失败' }),
+          ...(res.ok
+            ? { note: reply ? `连接成功（${res.latencyMs}ms）` : EMPTY_REPLY_TEST_NOTE }
+            : { error: res.error || '连接测试失败' }),
         };
         this.testResult = mapped;
         if (mapped.ok) toast.success(mapped.note!);
@@ -538,6 +542,30 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
       if (this.fetchingModels) return;
       this.fetchingModels = true;
       const toast = useToastStore();
+      const bridge = getUiBridge();
+      let logId: number | undefined;
+      let logFinished = false;
+      let lastHttpStatus: number | undefined;
+      const finishLog = (
+        status: 'success' | 'error' | 'aborted',
+        patch: {
+          httpStatus?: number;
+          responseText?: string;
+          responseRawText?: string;
+          error?: string;
+        },
+      ): void => {
+        if (!bridge || logId === undefined || logFinished) return;
+        logFinished = true;
+        bridge.apiCallLogStore.finish(logId, {
+          status,
+          ...(patch.httpStatus !== undefined ? { httpStatus: patch.httpStatus } : {}),
+          ...(patch.responseText !== undefined ? { responseText: patch.responseText } : {}),
+          ...(patch.responseRawText !== undefined ? { responseRawText: patch.responseRawText } : {}),
+          ...(patch.error !== undefined ? { error: patch.error } : {}),
+        });
+      };
+
       try {
         const rawUrl = this.settings.customApiConfig.url.trim();
         if (!rawUrl) throw new Error('请先填写独立 API 地址。');
@@ -545,8 +573,8 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
 
         const apiKey = this.settings.customApiConfig.apiKey.replace(/[\r\n\0]+/g, '').trim();
         const format = this.settings.customApiConfig.customApiFormat;
+        const normalizedFormat = normalizeStatusCustomApiFormat(format);
         const sendChannel = this.settings.customApiConfig.sendChannel === 'direct' ? 'direct' : 'tavern';
-        const bridge = getUiBridge();
         const useTavernProxy = sendChannel !== 'direct' && bridge !== null;
 
         let response: Response;
@@ -556,6 +584,26 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
             apiKey,
             includeBearerAuth: true,
           });
+          const statusBody = {
+            reverse_proxy: rawUrl,
+            proxy_password: apiKey,
+            chat_completion_source: 'custom',
+            custom_api_format: normalizedFormat,
+            custom_url: apiKey ? '' : rawUrl,
+            custom_include_headers: includeHeaders,
+          };
+          logId = bridge.apiCallLogStore.start({
+            channel: 'tavern',
+            kind: 'models',
+            source: '拉取模型',
+            format: normalizedFormat || 'openai_compat',
+            stream: false,
+            method: 'POST',
+            url: rawUrl,
+            proxyPath: TAVERN_STATUS_URL,
+            requestHeaders: includeHeaders,
+            requestBody: statusBody,
+          });
           const hostHeaders = bridge.runtime.services.host.getRequestHeaders();
           response = await fetch(TAVERN_STATUS_URL, {
             method: 'POST',
@@ -564,51 +612,92 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
               ...hostHeaders,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({
-              reverse_proxy: rawUrl,
-              proxy_password: apiKey,
-              chat_completion_source: 'custom',
-              custom_api_format: normalizeStatusCustomApiFormat(format),
-              custom_url: apiKey ? '' : rawUrl,
-              custom_include_headers: includeHeaders,
-            }),
+            body: JSON.stringify(statusBody),
           });
         } else {
-          const modelsUrl = buildModelsUrl(rawUrl, format);
-          if (!modelsUrl) throw new Error('请先填写独立 API 地址。');
-          assertSafeHttpEndpoint(modelsUrl);
-          const headers: Record<string, string> = { Accept: 'application/json' };
-          if (format === 'claude_messages') {
-            headers['anthropic-version'] = '2023-06-01';
-            headers['anthropic-dangerous-direct-browser-access'] = 'true';
-            if (apiKey) headers['x-api-key'] = apiKey;
-          } else if (format === 'gemini_generate_content' || format === 'gemini_interactions') {
-            if (apiKey) headers['x-goog-api-key'] = apiKey;
-          } else if (apiKey) {
-            headers['Authorization'] = `Bearer ${apiKey}`;
+          const direct = buildDirectModelListRequest(rawUrl, apiKey, format);
+          if (!direct.url) throw new Error('请先填写独立 API 地址。');
+          assertSafeHttpEndpoint(direct.url);
+          if (bridge) {
+            logId = bridge.apiCallLogStore.start({
+              channel: 'direct',
+              kind: 'models',
+              source: '拉取模型',
+              format: normalizedFormat || 'openai_compat',
+              stream: false,
+              method: 'GET',
+              url: direct.url,
+              requestHeaders: direct.headers,
+            });
           }
-          response = await fetch(modelsUrl, {
+          response = await fetch(direct.url, {
             method: 'GET',
             redirect: 'error',
             credentials: 'omit',
-            headers,
+            headers: new Headers(direct.headers),
           });
         }
 
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        lastHttpStatus = response.status;
+
+        if (!response.ok) {
+          const errText = sanitizeProviderErrorText(await response.text().catch((): string => ''));
+          const detail = errText.trim().slice(0, 160);
+          const errMsg = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`;
+          finishLog('error', { httpStatus: response.status, responseRawText: errText, error: errMsg });
+          throw new Error(errMsg);
+        }
+
         const payload: unknown = await response.json();
+        const providerError = detectEmbeddedProviderError(payload, response.status);
+        if (providerError) {
+          finishLog('error', { httpStatus: response.status, error: providerError.message });
+          toast.error(providerError.message, { muteable: false });
+          return;
+        }
+
+        let rawDataJson: string | undefined;
+        try {
+          rawDataJson = JSON.stringify(payload, null, 2);
+        } catch {
+          rawDataJson = undefined;
+        }
+
+        if (isPlainRecord(payload) && payload['cancelled'] === true) {
+          finishLog('aborted', {
+            httpStatus: response.status,
+            responseRawText: rawDataJson,
+            error: TAVERN_CANCELLED_MODEL_LIST_MSG,
+          });
+          toast.error(TAVERN_CANCELLED_MODEL_LIST_MSG, { muteable: false });
+          return;
+        }
+
         const models = extractModelIdsFromPayload(payload);
         if (models.length > 0) {
+          const previewList = models.slice(0, 20).join(', ') + (models.length > 20 ? ` …（共 ${models.length} 个）` : '');
+          finishLog('success', {
+            httpStatus: response.status,
+            responseText: `获取到 ${models.length} 个模型：${previewList}`,
+            responseRawText: rawDataJson,
+          });
           this.fetchedModels = models;
           if (!this.settings.customApiConfig.model) {
             this.updateCustomApiConfig({ model: this.fetchedModels[0] });
           }
           toast.success(`已加载 ${this.fetchedModels.length} 个可用模型`);
         } else {
-          toast.error('未拉取到可用模型列表，请直接手动填写模型名。', { muteable: false });
+          finishLog('error', {
+            httpStatus: response.status,
+            responseRawText: rawDataJson,
+            error: EMPTY_MODEL_LIST_MSG,
+          });
+          toast.error(EMPTY_MODEL_LIST_MSG, { muteable: false });
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : '未拉取到可用模型列表，请直接手动填写模型名。', { muteable: false });
+        const msg = err instanceof Error ? err.message : '未拉取到可用模型列表，请直接手动填写模型名。';
+        finishLog('error', { httpStatus: lastHttpStatus, error: msg });
+        toast.error(msg, { muteable: false });
       } finally {
         this.fetchingModels = false;
       }

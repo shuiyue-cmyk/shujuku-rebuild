@@ -232,9 +232,71 @@ describe('AiGatewayService', () => {
       custom_url: '',
       custom_api_format: 'claude_messages',
       model: 'claude-sonnet-4-5',
-      max_tokens: 64,
+      max_tokens: 512,
+      stream: false,
     });
     expect(String(body.custom_include_headers)).toContain('Authorization: Bearer sk-relay');
+  });
+
+  it('testConnection caps maxTokens at 1024, honors preset.stream, and enforces 60s timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const encoder = new TextEncoder();
+      let capturedBody: Record<string, unknown> | undefined;
+      const streamGateway = new AiGatewayService({
+        fetchFn: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"连接成功"}}]}\n\n'));
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        },
+      });
+      const streamRes = await streamGateway.testConnection(
+        makePreset({ maxTokens: 8192, stream: true }),
+      );
+      expect(streamRes.ok).toBe(true);
+      expect(streamRes.reply).toBe('连接成功');
+      expect(capturedBody?.max_tokens).toBe(1024);
+      expect(capturedBody?.stream).toBe(true);
+
+      const timeoutGateway = new AiGatewayService({
+        fetchFn: (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      });
+      const pending = timeoutGateway.testConnection(makePreset());
+      await vi.advanceTimersByTimeAsync(60_000);
+      const timeoutRes = await pending;
+      expect(timeoutRes.ok).toBe(false);
+      expect(timeoutRes.error).toContain('60 秒');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('testConnection returns ok with empty reply when thinking model emits no content', async () => {
+    const gateway = new AiGatewayService({
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: '', reasoning_content: 'deep thought' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    const res = await gateway.testConnection(makePreset({ maxTokens: 2048 }));
+    expect(res.ok).toBe(true);
+    expect(res.reply).toBe('');
   });
 
   it('routes sendChannel=direct directly to provider URL without host CSRF headers', async () => {

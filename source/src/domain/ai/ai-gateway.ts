@@ -47,6 +47,8 @@ import { trimMessagesToContextLimit } from './token-trimmer';
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 250;
 const DEFAULT_RETRY_MAX_DELAY_MS = 4_000;
+const CONNECTION_TEST_TIMEOUT_MS = 60_000;
+const CONNECTION_TEST_MAX_TOKENS = 1024;
 
 const RETRYABLE_NETWORK_CODES =
   /^(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN|UND_ERR_[A-Z_]+)$/;
@@ -444,30 +446,70 @@ export class AiGatewayService implements IAiGateway {
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; latencyMs: number; model: string; reply?: string; error?: string }> {
     const startTime = this.clock.now();
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), CONNECTION_TEST_TIMEOUT_MS);
+    const onExternalAbort = (): void => controller.abort();
+    if (signal?.aborted) {
+      controller.abort();
+    } else if (signal) {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     try {
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          latencyMs: Math.max(0, this.clock.now() - startTime),
+          model: preset.model,
+          error: '连接测试已取消。',
+        };
+      }
+      const maxTokens =
+        Number.isFinite(preset.maxTokens) && preset.maxTokens > 0
+          ? Math.min(preset.maxTokens, CONNECTION_TEST_MAX_TOKENS)
+          : CONNECTION_TEST_MAX_TOKENS;
       const result = await this.complete({
         messages: [{ role: 'user', content: '这是一条连接测试，请只回复「连接成功」。' }],
         presetOverride: preset,
-        maxTokens: 64,
-        stream: false,
+        maxTokens,
+        stream: preset.stream,
         maxRetries: 0,
         isConnectionTest: true,
-        signal,
+        signal: controller.signal,
       });
       return {
         ok: true,
         latencyMs: Math.max(0, this.clock.now() - startTime),
         model: result.model,
-        reply: result.content,
+        reply: result.content.trim(),
       };
     } catch (err: unknown) {
+      const latencyMs = Math.max(0, this.clock.now() - startTime);
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          latencyMs,
+          model: preset.model,
+          error: '连接测试已取消。',
+        };
+      }
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          latencyMs,
+          model: preset.model,
+          error: `测试请求超时：${Math.round(CONNECTION_TEST_TIMEOUT_MS / 1000)} 秒内没有完成，请检查端点与网络。`,
+        };
+      }
       const rawMessage = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
-        latencyMs: Math.max(0, this.clock.now() - startTime),
+        latencyMs,
         model: preset.model,
         error: sanitizeProviderErrorText(rawMessage),
       };
+    } finally {
+      globalThis.clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 

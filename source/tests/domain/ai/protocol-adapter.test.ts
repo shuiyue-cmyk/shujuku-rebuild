@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ApiPresetConfig } from '@domain/contracts';
 import {
   ProviderResponseError,
+  buildDirectModelListRequest,
   buildOpencodeSessionHeader,
   buildProtocolRequest,
   buildTavernProxyRequest,
@@ -228,7 +229,7 @@ describe('protocol-adapter', () => {
       ]);
       expect(
         (req25.body.generationConfig as Record<string, unknown>).thinkingConfig,
-      ).toEqual({ thinkingBudget: 2048 });
+      ).toBeUndefined();
 
       const req3Stream = buildProtocolRequest(
         makePreset({
@@ -727,19 +728,173 @@ describe('protocol-adapter', () => {
       expect(String(tavernOverride.body.custom_include_body)).toBe('response_format:\n  type: text');
     });
 
-    it('preserves empty string promptPostProcessing verbatim in tavern proxy request', () => {
+    it('omits custom_prompt_post_processing when promptPostProcessing is empty string in tavern proxy request', () => {
       const emptyReq = buildTavernProxyRequest(
         makePreset({ promptPostProcessing: '' }),
         [{ role: 'user', content: 'hi' }],
       );
-      expect('custom_prompt_post_processing' in emptyReq.body).toBe(true);
-      expect(emptyReq.body.custom_prompt_post_processing).toBe('');
+      expect('custom_prompt_post_processing' in emptyReq.body).toBe(false);
 
       const defaultReq = buildTavernProxyRequest(
         makePreset({ promptPostProcessing: undefined }),
         [{ role: 'user', content: 'hi' }],
       );
       expect(defaultReq.body.custom_prompt_post_processing).toBe('strict');
+    });
+
+    it('aligns tavern reasoning_effort and thinking controls with master resolveReasoningControl_ACU', () => {
+      const claudeOff = buildTavernProxyRequest(
+        makePreset({
+          protocol: 'anthropic',
+          customApiFormat: 'claude_messages',
+          model: 'claude-sonnet-4-5',
+          reasoningEffort: 'false',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect('reasoning_effort' in claudeOff.body).toBe(false);
+      expect(JSON.parse(String(claudeOff.body.custom_include_body))).toEqual({
+        thinking: { type: 'disabled' },
+      });
+
+      const claudeMinimal = buildTavernProxyRequest(
+        makePreset({
+          protocol: 'anthropic',
+          customApiFormat: 'claude_messages',
+          endpoint: 'https://opencode.ai/zen/go/v1',
+          model: 'minimax-m3',
+          reasoningEffort: 'minimal',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(claudeMinimal.body.reasoning_effort).toBe('low');
+      expect(JSON.parse(String(claudeMinimal.body.custom_include_body))).toEqual({
+        thinking: { type: 'adaptive' },
+      });
+
+      const claudeUltra = buildTavernProxyRequest(
+        makePreset({
+          protocol: 'anthropic',
+          customApiFormat: 'claude_messages',
+          model: 'claude-opus-4-5',
+          reasoningEffort: 'ultra',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(claudeUltra.body.reasoning_effort).toBe('max');
+      expect(claudeUltra.body.custom_include_body).toBe('');
+
+      const responsesOff = buildTavernProxyRequest(
+        makePreset({ customApiFormat: 'openai_responses', reasoningEffort: 'false' }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(responsesOff.body.reasoning_effort).toBe('none');
+
+      const goOpenAiOff = buildTavernProxyRequest(
+        makePreset({
+          customApiFormat: 'openai_compat',
+          endpoint: 'https://opencode.ai/zen/go/v1',
+          reasoningEffort: 'false',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(goOpenAiOff.body.reasoning_effort).toBe('none');
+
+      const geminiArgonMax = buildTavernProxyRequest(
+        makePreset({
+          protocol: 'gemini',
+          customApiFormat: 'gemini_generate_content',
+          model: 'gemini-4-argon',
+          reasoningEffort: 'max',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(geminiArgonMax.body.reasoning_effort).toBe('high');
+
+      const geminiNeonUltra = buildTavernProxyRequest(
+        makePreset({
+          protocol: 'gemini',
+          customApiFormat: 'gemini_interactions',
+          model: 'gemini-4-neon',
+          reasoningEffort: 'ultra',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(geminiNeonUltra.body.reasoning_effort).toBe('xhigh');
+    });
+
+    it('omits illegal Claude thinking budget when maxTokens <= 1024 and attaches Bearer for third-party proxies', () => {
+      const lowMax = buildProtocolRequest(
+        makePreset({
+          protocol: 'anthropic',
+          endpoint: 'https://relay.example.com/anthropic',
+          model: 'claude-sonnet-4-5',
+          reasoningEffort: 'medium',
+          maxTokens: 1024,
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(lowMax.url).toBe('https://relay.example.com/anthropic/messages');
+      expect(lowMax.body.thinking).toBeUndefined();
+      expect(lowMax.headers['x-api-key']).toBe('sk-test-secret-1234567890abcdef');
+      expect(lowMax.headers.Authorization).toBe('Bearer sk-test-secret-1234567890abcdef');
+
+      const geminiProxy = buildProtocolRequest(
+        makePreset({
+          protocol: 'gemini',
+          endpoint: 'https://relay.example.com/gemini',
+          model: 'gemini-3-pro',
+          reasoningEffort: 'high',
+        }),
+        [{ role: 'user', content: 'hi' }],
+      );
+      expect(geminiProxy.url).toBe('https://relay.example.com/gemini/v1beta/models/gemini-3-pro:generateContent');
+      expect(geminiProxy.headers['x-goog-api-key']).toBe('sk-test-secret-1234567890abcdef');
+      expect(geminiProxy.headers.Authorization).toBe('Bearer sk-test-secret-1234567890abcdef');
+    });
+
+    it('builds direct model list requests aligned with master without injecting /v1', () => {
+      const zhipu = buildDirectModelListRequest(
+        'https://open.bigmodel.cn/api/paas/v4',
+        'sk-zhipu',
+        'openai_compat',
+      );
+      expect(zhipu.url).toBe('https://open.bigmodel.cn/api/paas/v4/models');
+      expect(Object.fromEntries(zhipu.headers)).toMatchObject({
+        Accept: 'application/json',
+        Authorization: 'Bearer sk-zhipu',
+      });
+
+      const geminiOfficial = buildDirectModelListRequest(
+        'https://generativelanguage.googleapis.com',
+        'AIza-official',
+        'gemini_generate_content',
+      );
+      expect(geminiOfficial.url).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+      const geminiOfficialHeaders = Object.fromEntries(geminiOfficial.headers);
+      expect(geminiOfficialHeaders['x-goog-api-key']).toBe('AIza-official');
+      expect(geminiOfficialHeaders.Authorization).toBeUndefined();
+
+      const claudeProxy = buildDirectModelListRequest(
+        'https://relay.example.com/anthropic',
+        'sk-relay-claude',
+        'claude_messages',
+      );
+      expect(claudeProxy.url).toBe('https://relay.example.com/anthropic/models');
+      expect(Object.fromEntries(claudeProxy.headers)).toMatchObject({
+        'x-api-key': 'sk-relay-claude',
+        Authorization: 'Bearer sk-relay-claude',
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      });
+
+      const goList = buildDirectModelListRequest(
+        'https://opencode.ai/zen/go/v1',
+        'oc_sk_123',
+        'openai_compat',
+      );
+      expect(goList.url).toBe('https://opencode.ai/zen/go/v1/models');
+      expect(Object.fromEntries(goList.headers)['x-opencode-session']).toMatch(/^[0-9a-f-]{36}$/);
     });
   });
 

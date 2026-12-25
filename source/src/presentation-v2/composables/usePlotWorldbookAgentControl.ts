@@ -472,7 +472,7 @@ export function usePlotWorldbookAgentControl() {
           restoreOnDisable: true,
         });
         snapshot.value = readAgentSnapshotFromSettings();
-        if (result.skipped > 0 || result.failed > 0) {
+        if (!result.ok || result.failed > 0) {
           toast.warning(`Agent 世界书已关闭，但恢复受控条目未完全完成：${result.errors.join('；') || 'unknown'}`, { muteable: false });
           return true;
         }
@@ -668,7 +668,8 @@ export function usePlotWorldbookAgentControl() {
         restoreOnDisable: true,
       });
       await refresh();
-      if (result.skipped > 0 || result.failed > 0) {
+      snapshot.value = readAgentSnapshotFromSettings();
+      if (!result.ok || result.failed > 0) {
         toast.warning(`部分世界书条目恢复失败：${result.errors.join('；') || 'unknown'}`, { muteable: false });
         return result.updated > 0 || result.failed > 0;
       }
