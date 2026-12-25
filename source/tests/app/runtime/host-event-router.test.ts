@@ -108,6 +108,7 @@ function createHarness(options?: {
     setTurnPromptInjection: (text: string | null) => void;
     setTurnBlockedWorldbookKeys: (keys: ReadonlySet<string>) => void;
     clearTurnInjections: () => void;
+    invalidateBlockedWorldbookEntryTexts?: () => void;
   };
 }) {
   let chat: ChatMessageRecord[] = options?.chat ? [...options.chat] : [];
@@ -217,8 +218,12 @@ function createHarness(options?: {
     onTableUpdated: () => () => {},
     onFillStart: () => () => {},
     runFillBatch,
+    batchUpdateRows: vi.fn(async () => true),
     dispose: vi.fn(),
-  } as unknown as ITableDomain & { runFillBatch: typeof runFillBatch };
+  } as unknown as ITableDomain & {
+    runFillBatch: typeof runFillBatch;
+    batchUpdateRows: ReturnType<typeof vi.fn>;
+  };
 
   const settings = {
     load: vi.fn(async () => snapshot),
@@ -804,12 +809,15 @@ describe('HostEventRouter', () => {
     });
     const setExtensionPrompt = vi.fn();
     h.host.setExtensionPrompt = setExtensionPrompt;
+    // Real-domain `formattedBlock` already embeds the user input exactly once
+    // (via `buildDecisionRecallFinalMessage`); the router must use it as-is.
+    const embeddedBlock = '以下是用户的本轮输入：\n<本轮用户输入>\n回顾一下我们刚才的约定。\n</本轮用户输入>\n\n以下编码是与本轮剧情相关的既定事实记忆的索引编码，按时间先后排列。请参考这些过去的记忆保持剧情连续性，不要在正文里直接引用编码：\n<recall>AM0001</recall>';
     vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
       status: 'ok',
       engine: 'local',
       selected: [],
       codes: ['AM0001'],
-      formattedBlock: '<recall>AM0001</recall>',
+      formattedBlock: embeddedBlock,
       durationMs: 2,
     });
     vi.mocked(h.continuation.listSessions).mockReturnValue([
@@ -860,8 +868,8 @@ describe('HostEventRouter', () => {
     await router.handleMessageSent(0);
 
     expect(h.recall.runRecall).toHaveBeenCalledTimes(1);
-    expect(params['prompt']).toBe('回顾一下我们刚才的约定。\n\n<recall>AM0001</recall>');
-    expect(h.host.getChat()[0]?.mes).toBe('回顾一下我们刚才的约定。\n\n<recall>AM0001</recall>');
+    expect(params['prompt']).toBe(embeddedBlock);
+    expect(h.host.getChat()[0]?.mes).toBe(embeddedBlock);
     expect(setExtensionPrompt).not.toHaveBeenCalledWith('udb_recall', '<recall>AM0001</recall>', 1, 4);
     expect(completionCompat.setTurnPromptInjection).not.toHaveBeenCalledWith('<recall>AM0001</recall>');
 
@@ -1765,5 +1773,397 @@ describe('HostEventRouter Wave3-A fixes', () => {
 
     expect(handler).toHaveBeenCalledTimes(1);
     expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─── Wave 5-A regression tests (P0-1, P1-3, P1-4, P1-5, P1-6, P2-07) ───────
+
+describe('HostEventRouter W5-A fixes', () => {
+  it('P0-1: standalone recall uses formattedBlock as-is (user input exactly once, no re-prepend)', async () => {
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '打开山门看看' }],
+      standaloneRecall: true,
+      endedDebounceMs: 0,
+    });
+    const embedded = '以下是用户的本轮输入：\n<本轮用户输入>\n打开山门看看\n</本轮用户输入>\n\n以下编码是与本轮剧情相关的既定事实记忆的索引编码，按时间先后排列。\n<recall>AM0001</recall>';
+    vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
+      status: 'ok',
+      engine: 'model',
+      selected: [],
+      codes: ['AM0001'],
+      formattedBlock: embedded,
+      durationMs: 3,
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    const finalMes = String(h.host.getChat()[0]?.mes ?? '');
+    expect(finalMes).toBe(embedded);
+    expect(finalMes.split('打开山门看看').length - 1).toBe(1);
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+  });
+
+  it('P0-1: empty formattedBlock is treated as skipped (message unchanged, no stop)', async () => {
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '保持原样' }],
+      standaloneRecall: true,
+      endedDebounceMs: 0,
+    });
+    vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
+      status: 'ok',
+      engine: 'model',
+      selected: [],
+      codes: [],
+      formattedBlock: '   ',
+      durationMs: 3,
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(h.host.getChat()[0]?.mes).toBe('保持原样');
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+  });
+
+  it('P1-3: user stop during MVU settle (ignoreMvuUpdate) aborts auto-fill and resets the stop flag', async () => {
+    let releaseGate!: () => void;
+    const gatePromise = new Promise<void>(resolve => {
+      releaseGate = resolve;
+    });
+    const fakeGate = {
+      waitForSettle: vi.fn(async () => {
+        await gatePromise;
+        return { reason: 'invalidated', delayed: false, suspended: false, elapsedMs: 1, depth: 0, mergedIntoExisting: false };
+      }),
+      resetChat: vi.fn(),
+      cancelPendingWait: vi.fn(),
+      attach: () => () => undefined,
+      dispose: vi.fn(),
+    };
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: false,
+      settingsMutator: autoFillSettingsMutator,
+      mvuGate: fakeGate,
+    });
+    vi.mocked(h.optimization.getOptimizationSettings).mockReturnValue({
+      enabled: false,
+      autoApply: false,
+      parallelCount: 1,
+      minContentLength: 5,
+      ignoreMvuUpdate: true,
+      systemPrompt: '',
+      userPromptTemplate: '',
+      decisionGate: {
+        enabled: false,
+        provider: 'custom' as const,
+        endpoint: '',
+        apiKey: '',
+        model: '',
+        timeoutMs: 1000,
+        directive: '',
+      },
+    } as never);
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    const endedPromise = h.router.handleGenerationEnded();
+    await flushMicrotasks(20);
+    expect(fakeGate.waitForSettle).toHaveBeenCalledTimes(1);
+
+    // The user stops the generation while the MVU gate is still settling.
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STOPPED);
+    expect(h.router.getGenerationState().wasStoppedByUser).toBe(true);
+
+    releaseGate();
+    await endedPromise;
+
+    expect(h.table.runFillBatch).not.toHaveBeenCalled();
+    expect(h.router.getGenerationState().wasStoppedByUser).toBe(false);
+  });
+
+  it('P1-4: regenerate still runs crossfire vector recall after intent consumed/TTL, with prior user floor as query', async () => {
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: '打开山门' },
+        { name: 'AI', is_user: false, mes: '山门缓缓打开。' },
+      ],
+      endedDebounceMs: 0,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, summaryVectorIndexModeGlobal: true, plotEnabledGlobal: false },
+      }),
+    });
+    vi.mocked(h.vector.search).mockResolvedValue({
+      ok: true,
+      hits: [],
+      pausedByRecall: false,
+    } as never);
+    h.router.start();
+
+    // First normal turn consumes the send intent (planning runs, finds nothing).
+    await h.router.handleMessageSent(0);
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+    expect(vi.mocked(h.vector.search).mock.calls.length).toBeGreaterThanOrEqual(1);
+
+    // TTL expires; a regenerate must NOT be blocked by the stale intent.
+    vi.mocked(h.vector.search).mockClear();
+    h.advanceClock(13_000);
+    await h.router.handleGenerationAfterCommands('regenerate', {}, false);
+
+    expect(h.vector.search).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(h.vector.search).mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ query: '打开山门' }),
+    );
+  });
+
+  it('P1-4: agent approvals are reused on regenerate with an AI tail via the clean prior user floor', async () => {
+    const skillComment = `<!-- ACU_SKILL_META_START\n${JSON.stringify({
+      version: 1,
+      skillName: 'skill-a',
+      summary: 'A',
+      triggers: ['a'],
+      updatedAt: 1,
+      updatedBy: 'manual',
+    })}\nACU_SKILL_META_END -->`;
+    const entry = (uid: number) => ({
+      uid,
+      comment: skillComment,
+      content: `content-${uid}`,
+      keys: [],
+      secondaryKeys: [],
+      constant: false,
+      enabled: true,
+      selective: false,
+      order: 1,
+      position: 0,
+    });
+    const completionCompat = {
+      setTurnPromptInjection: vi.fn(),
+      setTurnBlockedWorldbookKeys: vi.fn(),
+      clearTurnInjections: vi.fn(),
+    };
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '打开山门' }],
+      endedDebounceMs: 0,
+      completionCompat,
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    vi.mocked(h.host.getWorldbookEntries).mockResolvedValue([entry(1), entry(2)] as never);
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockResolvedValue({
+      ok: true,
+      greenlightGranted: true,
+      selectedEntries: [
+        { bookName: 'main_wb', entry: entry(1), displayLabel: 'A', matchedBy: 'agent_skill' },
+      ],
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+    expect(h.worldbook.evaluateAgentDecision).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(h.worldbook.evaluateAgentDecision).mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ userInput: '打开山门' }),
+    );
+
+    // The previous turn's standalone-recall block got embedded into the user
+    // floor, and the AI reply is now the tail. Regenerate with empty composer
+    // must unwrap the clean prior user text and hit the approval reuse path.
+    h.setChat([
+      {
+        name: 'User',
+        is_user: true,
+        mes: '以下是用户的本轮输入：\n<本轮用户输入>\n打开山门\n</本轮用户输入>\n\n以下编码是与本轮剧情相关的既定事实记忆的索引编码，按时间先后排列。\n<recall>AM0001</recall>',
+      },
+      { name: 'AI', is_user: false, mes: '山门缓缓打开，灵气扑面而来。' },
+    ]);
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockClear();
+    await h.router.handleGenerationAfterCommands('regenerate', {}, false);
+
+    expect(h.worldbook.evaluateAgentDecision).not.toHaveBeenCalled();
+    expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenLastCalledWith(
+      new Set(['main_wb\u00002']),
+    );
+  });
+
+  it('P1-4: reuse turns without any prior user floor never run an empty-input agent decision', async () => {
+    const h = createHarness({
+      chat: [{ name: 'AI', is_user: false, mes: '只有 AI 回复。' }],
+      endedDebounceMs: 0,
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('swipe', {}, false);
+
+    expect(h.worldbook.evaluateAgentDecision).not.toHaveBeenCalled();
+  });
+
+  it('P1-5: optimizeContent receives the current chatId; handleChatChanged forwards to optimization + invalidates blocked texts', async () => {
+    const invalidate = vi.fn();
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+      completionCompat: {
+        setTurnPromptInjection: vi.fn(),
+        setTurnBlockedWorldbookKeys: vi.fn(),
+        clearTurnInjections: vi.fn(),
+        invalidateBlockedWorldbookEntryTexts: invalidate,
+      },
+    });
+    const handleChatChanged = vi.fn();
+    (h.optimization as unknown as { handleChatChanged: typeof handleChatChanged }).handleChatChanged = handleChatChanged;
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    expect(h.optimization.optimizeContent).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId: 'chat_001', messageId: '1' }),
+    );
+
+    await h.router.handleChatChanged('chat_999');
+    expect(handleChatChanged).toHaveBeenCalledWith('chat_999');
+    expect(invalidate).toHaveBeenCalled();
+  });
+
+  it('P1-6: background compression diffs against the pre-fill snapshot, touches only the chronicle column, and drops concurrent edits', async () => {
+    const chronicleSheet = createEmptySheet({
+      uid: 'sheet_chronicle',
+      name: '纪要表',
+      headers: [null, '编码索引', '纪要', '概要'],
+      orderNo: 1,
+    });
+    chronicleSheet.updateConfig = {
+      uiSentinel: -1,
+      contextDepth: 5,
+      updateFrequency: 1,
+      batchSize: 1,
+      skipFloors: 0,
+    };
+    chronicleSheet.content.push(
+      ['r1', 'AM0001', '历史纪要一的完整正文内容很长很长', '概要一'],
+      ['r2', 'AM0002', '历史纪要二的完整正文内容很长', '概要二'],
+    );
+    const outlineSheet = createEmptySheet({
+      uid: 'sheet_outline_summary',
+      name: '总体大纲',
+      headers: [null, '编码索引', '纪要'],
+      orderNo: 0,
+    });
+    outlineSheet.updateConfig = {
+      uiSentinel: -1,
+      contextDepth: 5,
+      updateFrequency: 1,
+      batchSize: 1,
+      skipFloors: 0,
+    };
+    outlineSheet.content.push(['o1', 'AM0000', '大纲正文绝不能被压缩处理触碰']);
+    const catalog: TableCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        },
+      },
+      sheet_chronicle: chronicleSheet,
+      sheet_outline_summary: outlineSheet,
+    };
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 0,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    vi.mocked(h.table.getCatalog).mockReturnValue(catalog);
+    vi.mocked(h.optimization.getTokenSavingsSettings).mockReturnValue({
+      enabled: true,
+      autoChronicle: true,
+      concurrency: 1,
+      compressionPreset: '',
+      auditPreset: '',
+    } as never);
+    const compressRequests: Array<Record<string, unknown>> = [];
+    vi.mocked(h.optimization.compressChronicleEntries).mockImplementation(async req => {
+      compressRequests.push(req as unknown as Record<string, unknown>);
+      // Concurrent edit landing while compression is in flight: r3 changes.
+      chronicleSheet.content[3] = ['r3', 'AM0003', '并发编辑后的全新纪要正文', '概要三'];
+      return {
+        status: 'ok' as const,
+        compressedCount: 2,
+        auditedCount: 2,
+        savedChars: 10,
+        outputs: [
+          { rowId: 'r2', compressedText: '纪要二（压缩）', auditPassed: true },
+          { rowId: 'r3', compressedText: '纪要三（压缩）', auditPassed: true },
+        ],
+      };
+    });
+    // The fill mutates only r2 and appends r3 (r1 stays untouched history).
+    vi.mocked(h.table.runFillBatch).mockImplementationOnce(async () => {
+      chronicleSheet.content[2] = ['r2', 'AM0002', '填充后的纪要二完整正文更新', '概要二'];
+      chronicleSheet.content.push(['r3', 'AM0003', '填充新增的纪要三完整正文', '概要三']);
+      return { ok: true, epoch: 1, groupsProcessed: 1, results: [] };
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    await vi.waitFor(() => {
+      expect(h.optimization.compressChronicleEntries).toHaveBeenCalledTimes(1);
+    });
+    await flushMicrotasks(30);
+
+    expect(compressRequests).toHaveLength(1);
+    const req = compressRequests[0] as unknown as {
+      entries: Array<{ rowId: string; text: string }>;
+      changedFrom?: Array<{ rowId: string; text: string }>;
+      currentTextByRowId?: Record<string, string>;
+    };
+    // Only changed/new rows, and only the 纪要 column text (never 概要 cells).
+    expect(req.entries.map(e => e.rowId).sort()).toEqual(['r2', 'r3']);
+    expect(req.entries.find(e => e.rowId === 'r2')?.text).toBe('填充后的纪要二完整正文更新');
+    expect(req.entries.every(e => !e.text.includes('概要'))).toBe(true);
+    // Pre-fill snapshot carried through as changedFrom + write-back guard map.
+    expect(req.changedFrom?.map(e => e.rowId).sort()).toEqual(['r1', 'r2']);
+    expect(req.changedFrom?.find(e => e.rowId === 'r2')?.text).toBe('历史纪要二的完整正文内容很长');
+    expect(req.currentTextByRowId?.['r2']).toBe('填充后的纪要二完整正文更新');
+
+    // Write-back: only r2 (r3 concurrently edited -> dropped), only the 纪要
+    // column replaced, 概要 cell untouched, and the 纪要表 sheet (not 总体大纲).
+    const batchCalls = vi.mocked(h.table.batchUpdateRows).mock.calls as unknown as Array<
+      [string, Array<{ rowId: string; values: unknown[] }>, number?]
+    >;
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]?.[0]).toBe('sheet_chronicle');
+    const updates = batchCalls[0]?.[1] ?? [];
+    expect(updates.map(u => u.rowId)).toEqual(['r2']);
+    expect(updates[0]?.values[2]).toBe('纪要二（压缩）');
+    expect(updates[0]?.values[3]).toBe('概要二');
+  });
+
+  it('P2-07: cancelling the ended debounce clears the injected timer handle', async () => {
+    const h = createHarness({
+      chat: AI_CHAT,
+      endedDebounceMs: 500,
+    });
+    h.router.start();
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    const endedPromise = h.router.handleGenerationEnded();
+    await flushMicrotasks();
+    // The debounce armed the injected (manual) timer.
+    expect(h.timer.pendingCount()).toBe(1);
+
+    // STOPPED cancels the pending ended wait: the timer handle must be cleared.
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STOPPED);
+    expect(h.timer.pendingCount()).toBe(0);
+
+    await endedPromise;
   });
 });

@@ -579,6 +579,20 @@ export class UiApiCallLogStore {
       // clear() ran while loading: never resurrect pre-clear persisted entries.
       return;
     }
+    // Entries already present in IDB make the legacy localStorage copy
+    // redundant: drop the legacy `acu_api_call_log_entries` key immediately
+    // instead of waiting for the next debounced persist (which may never
+    // be scheduled when nothing else changed).
+    if (this.entries.length > 0) {
+      const idbIds = new Set(idbEntries.map(entry => entry.id));
+      if (this.entries.every(entry => idbIds.has(entry.id))) {
+        try {
+          this.storage?.removeItem(FALLBACK_ENTRIES_STORAGE_KEY);
+        } catch {
+          // Ignore storage access errors in restricted hosts.
+        }
+      }
+    }
     const hasLocalOnlyEntries = idbEntries.length === 0 && this.entries.length > 0;
     const byId = new Map<number, ApiCallLogEntry>();
     for (const entry of idbEntries) byId.set(entry.id, entry);

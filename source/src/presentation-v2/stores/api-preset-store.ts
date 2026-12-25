@@ -806,7 +806,10 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       autoProjectionKey = key;
       autoProjectionInFlight = true;
       void this.projectBoundPresetForCurrentChat()
-        .catch((): undefined => undefined)
+        .catch((error: unknown): undefined => {
+          console.warn('[api-preset-store] bound preset auto-projection failed:', error);
+          return undefined;
+        })
         .finally(() => {
           autoProjectionInFlight = false;
         });

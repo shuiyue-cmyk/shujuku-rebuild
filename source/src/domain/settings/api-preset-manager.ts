@@ -713,6 +713,39 @@ function setSectionPathValue(
   return true;
 }
 
+/** Ref fields a chat-binding entry may carry (map entries and the legacy singular binding). */
+function bindingEntryRefs(entry: unknown): unknown[] {
+  return typeof entry === 'string'
+    ? [entry]
+    : isPlainRecord(entry)
+      ? [entry['presetName'], entry['name'], entry['presetId'], entry['id']]
+      : [];
+}
+
+/** Remaps ref fields present on a binding record onto `newTarget` when any of them points at `oldTarget`. */
+function remapBindingRecord(
+  entry: Record<string, unknown>,
+  oldTarget: ApiPresetRefTarget,
+  newTarget: ApiPresetRefTarget,
+  now: number,
+): Record<string, unknown> {
+  const remappedName = remapRefValue(entry['presetName'] ?? entry['name'], oldTarget, newTarget);
+  const remappedId = remapRefValue(entry['presetId'] ?? entry['id'], oldTarget, newTarget);
+  const byName =
+    remappedName !== undefined && (entry['presetName'] !== undefined || entry['name'] !== undefined);
+  const byId =
+    remappedId !== undefined && (entry['presetId'] !== undefined || entry['id'] !== undefined);
+  if (!byName && !byId) return entry;
+  return {
+    ...entry,
+    ...(entry['presetName'] !== undefined ? { presetName: newTarget.name } : {}),
+    ...(entry['name'] !== undefined && entry['presetId'] === undefined ? { name: newTarget.name } : {}),
+    ...(entry['presetId'] !== undefined ? { presetId: newTarget.id } : {}),
+    ...(entry['id'] !== undefined && entry['presetId'] === undefined ? { id: newTarget.id } : {}),
+    updatedAt: now,
+  };
+}
+
 function remapBindings(
   sections: Record<string, unknown>,
   oldTarget: ApiPresetRefTarget,
@@ -720,52 +753,50 @@ function remapBindings(
   now: number,
 ): void {
   const bindings = sections['apiPresetBindingsByChat'];
-  if (!isPlainRecord(bindings)) return;
-  const nextBindings: Record<string, unknown> = {};
-  for (const [chatKey, entry] of Object.entries(bindings)) {
-    if (typeof entry === 'string') {
-      nextBindings[chatKey] = remapRefValue(entry, oldTarget, newTarget) ?? entry;
-    } else if (isPlainRecord(entry)) {
-      const remappedName = remapRefValue(entry['presetName'] ?? entry['name'], oldTarget, newTarget);
-      const remappedId = remapRefValue(entry['presetId'] ?? entry['id'], oldTarget, newTarget);
-      const byName =
-        remappedName !== undefined && (entry['presetName'] !== undefined || entry['name'] !== undefined);
-      const byId =
-        remappedId !== undefined && (entry['presetId'] !== undefined || entry['id'] !== undefined);
-      if (byName || byId) {
-        nextBindings[chatKey] = {
-          ...entry,
-          ...(entry['presetName'] !== undefined ? { presetName: newTarget.name } : {}),
-          ...(entry['name'] !== undefined && entry['presetId'] === undefined ? { name: newTarget.name } : {}),
-          ...(entry['presetId'] !== undefined ? { presetId: newTarget.id } : {}),
-          updatedAt: now,
-        };
+  if (isPlainRecord(bindings)) {
+    const nextBindings: Record<string, unknown> = {};
+    for (const [chatKey, entry] of Object.entries(bindings)) {
+      if (typeof entry === 'string') {
+        nextBindings[chatKey] = remapRefValue(entry, oldTarget, newTarget) ?? entry;
+      } else if (isPlainRecord(entry)) {
+        nextBindings[chatKey] = remapBindingRecord(entry, oldTarget, newTarget, now);
       } else {
         nextBindings[chatKey] = entry;
       }
-    } else {
-      nextBindings[chatKey] = entry;
     }
+    sections['apiPresetBindingsByChat'] = nextBindings;
   }
-  sections['apiPresetBindingsByChat'] = nextBindings;
+
+  // Legacy singular binding (`sections.chatApiPresetBinding`) receives the
+  // same rename cascade as the per-chat map.
+  const singular = sections['chatApiPresetBinding'];
+  if (typeof singular === 'string') {
+    const remapped = remapRefValue(singular, oldTarget, newTarget);
+    if (remapped !== undefined) {
+      sections['chatApiPresetBinding'] = remapped;
+    }
+  } else if (isPlainRecord(singular)) {
+    sections['chatApiPresetBinding'] = remapBindingRecord(singular, oldTarget, newTarget, now);
+  }
 }
 
 function clearBindings(sections: Record<string, unknown>, target: ApiPresetRefTarget): void {
   const bindings = sections['apiPresetBindingsByChat'];
-  if (!isPlainRecord(bindings)) return;
-  const nextBindings: Record<string, unknown> = {};
-  for (const [chatKey, entry] of Object.entries(bindings)) {
-    const refs: unknown[] =
-      typeof entry === 'string'
-        ? [entry]
-        : isPlainRecord(entry)
-          ? [entry['presetName'], entry['name'], entry['presetId'], entry['id']]
-          : [];
-    if (!refs.some(ref => refValueMatches(ref, target))) {
-      nextBindings[chatKey] = entry;
+  if (isPlainRecord(bindings)) {
+    const nextBindings: Record<string, unknown> = {};
+    for (const [chatKey, entry] of Object.entries(bindings)) {
+      if (!bindingEntryRefs(entry).some(ref => refValueMatches(ref, target))) {
+        nextBindings[chatKey] = entry;
+      }
     }
+    sections['apiPresetBindingsByChat'] = nextBindings;
   }
-  sections['apiPresetBindingsByChat'] = nextBindings;
+
+  // Legacy singular binding: drop it entirely when it points at the target.
+  const singular = sections['chatApiPresetBinding'];
+  if (bindingEntryRefs(singular).some(ref => refValueMatches(ref, target))) {
+    delete sections['chatApiPresetBinding'];
+  }
 }
 
 function remapPresetMirrorArray(

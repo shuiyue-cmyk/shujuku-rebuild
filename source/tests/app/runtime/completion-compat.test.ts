@@ -960,4 +960,162 @@ describe('CompletionCompatController', () => {
 
     controller.dispose();
   });
+
+  it('P1-2: awaits an async blocked-entry-text resolver at CCSR before filtering', async () => {
+    const bus = createMockEventBus();
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+          },
+        }),
+      },
+    };
+    const resolver = vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return [{ bookName: 'BookA', uid: 2, content: 'SECRET_ASYNC', comment: 'Skill B' }];
+    });
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+      isAgentControlEnabled: () => true,
+      resolveBlockedWorldbookEntryTexts: resolver,
+    });
+    controller.start();
+    controller.setTurnBlockedWorldbookKeys(new Set(['BookA\u00002']));
+
+    const req = {
+      messages: [
+        { identifier: 'worldInfoBefore', role: 'system', content: 'SECRET_ASYNC' },
+      ],
+    };
+    const listeners = bus.listeners.get('ccsr') ?? new Set();
+    for (const listener of [...listeners]) {
+      await listener(req);
+    }
+    expect(resolver).toHaveBeenCalled();
+    expect(req.messages[0]!.content).toBe('');
+
+    controller.dispose();
+  });
+
+  it('P1-2: GENERATION_AFTER_COMMANDS eagerly warms the resolver so a synchronous CCSR still filters', async () => {
+    const bus = createMockEventBus();
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+          },
+        }),
+      },
+    };
+    // First resolution is slow/async and fills the cache; later calls are
+    // synchronous cache hits (the cold-cache race this guards against).
+    let cache: Array<{ bookName: string; uid: number; content: string; comment: string }> = [];
+    const resolver = vi.fn(() => {
+      if (cache.length > 0) return cache;
+      return (async () => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        cache = [{ bookName: 'BookA', uid: 2, content: 'SECRET_WARM', comment: 'Skill B' }];
+        return cache;
+      })();
+    });
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+      isAgentControlEnabled: () => true,
+      resolveBlockedWorldbookEntryTexts: resolver as never,
+    });
+    controller.start();
+    controller.setTurnBlockedWorldbookKeys(new Set(['BookA\u00002']));
+
+    // GAC hook returns the warm-up promise (host awaits it) BEFORE CCSR.
+    const gacListeners = bus.listeners.get('gac') ?? new Set();
+    for (const listener of [...gacListeners]) {
+      await listener('normal', {}, false);
+    }
+    expect(resolver).toHaveBeenCalledTimes(1);
+
+    // Synchronous CCSR dispatch (listener invoked without awaiting a promise):
+    // the cache is already warm, so filtering happens immediately.
+    const req = {
+      messages: [
+        { identifier: 'worldInfoBefore', role: 'system', content: 'SECRET_WARM' },
+      ],
+    };
+    const ccsrListeners = bus.listeners.get('ccsr') ?? new Set();
+    for (const listener of [...ccsrListeners]) {
+      void listener(req);
+    }
+    expect(req.messages[0]!.content).toBe('');
+
+    controller.dispose();
+  });
+
+  it('P1-2: unbirthDBPrepareCompletion interceptor eagerly warms the resolver in openai mode', async () => {
+    const bus = createMockEventBus();
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+          },
+        }),
+      },
+    };
+    let cache: Array<{ bookName: string; uid: number; content: string; comment: string }> = [];
+    const resolver = vi.fn(() => {
+      if (cache.length > 0) return cache;
+      return (async () => {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        cache = [{ bookName: 'BookA', uid: 2, content: 'SECRET_INTERCEPTOR', comment: 'Skill B' }];
+        return cache;
+      })();
+    });
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+      isAgentControlEnabled: () => true,
+      resolveBlockedWorldbookEntryTexts: resolver as never,
+    });
+    controller.start();
+    controller.setTurnBlockedWorldbookKeys(new Set(['BookA\u00002']));
+
+    const interceptor = fakeWindow[COMPLETION_INTERCEPTOR_NAME] as
+      | ((chat: unknown[], contextSize: number, abort: (immediately: boolean) => void, type?: string) => Promise<void>)
+      | undefined;
+    expect(typeof interceptor).toBe('function');
+    await interceptor!([], 4096, () => undefined, 'normal');
+    expect(resolver).toHaveBeenCalledTimes(1);
+
+    const req = {
+      messages: [
+        { identifier: 'worldInfoBefore', role: 'system', content: 'SECRET_INTERCEPTOR' },
+      ],
+    };
+    const ccsrListeners = bus.listeners.get('ccsr') ?? new Set();
+    for (const listener of [...ccsrListeners]) {
+      void listener(req);
+    }
+    expect(req.messages[0]!.content).toBe('');
+
+    controller.dispose();
+  });
 });

@@ -379,6 +379,25 @@ describe('W4-C plot preset store & task editing', () => {
     expect(bindings['w4c-chat']).toBeUndefined();
   });
 
+  it('P2-18: domain sync failure for a chat binding is reported and resolves false instead of claiming success', async () => {
+    const runtime = await setupRuntime('w4c-chat');
+    await seedPlotSettings(runtime, [richPreset('PresetA'), richPreset('PresetB')]);
+    const store = usePlotPresetStore();
+    store.refreshFromSettings();
+    const toast = useToastStore();
+    const errSpy = vi.spyOn(toast, 'error');
+    // The bindings write succeeds, but the domain chat-binding setter
+    // rejects (returns false): the store must not ignore that result.
+    vi.spyOn(runtime.services.plot, 'setActivePresetForCurrentChat').mockResolvedValue(false);
+
+    await expect(store.setActivePresetForCurrentChat('PresetB')).resolves.toBe(false);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('运行时同步失败'), { muteable: false });
+    // Global default untouched by the failed chat-scoped sync.
+    const plotSettings = readSections(runtime)['plotSettings'] as Record<string, unknown>;
+    expect(plotSettings['lastUsedPresetName']).toBe('PresetA');
+    expect(store.defaultPresetName).toBe('PresetA');
+  });
+
   it('import preserves raw fields, activates the chat preset, and leaves the global default alone', async () => {
     const runtime = await setupRuntime('w4c-chat');
     await seedPlotSettings(runtime, [richPreset('PresetA')]);

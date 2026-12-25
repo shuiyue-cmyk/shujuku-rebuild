@@ -377,6 +377,36 @@ describe('VectorIndexStore temp-cache vs delete separation', () => {
     expect(await deleter.loadScopeFromExternalStore('chat-b::default')).toHaveLength(0);
   });
 
+  it('P2-20: deleteScope preserves a shared content-addressed manifest referenced by another scope', async () => {
+    const { store, files } = createFilesBackedStore();
+    const writer = new VectorIndexStore({ externalStore: store });
+    const mirrorA = await writer.upsertScopeState('chat-a::default', [chunkA], 'sheet');
+    const mirrorB = await writer.upsertScopeState('chat-b::default', [{ ...chunkA }], 'sheet');
+    // Identical content -> identical content-addressed manifest path.
+    expect(mirrorA.manifestPath).toBe(mirrorB.manifestPath);
+    const sharedManifestPath = mirrorA.manifestPath!;
+    expect(files.has(sharedManifestPath)).toBe(true);
+    // A scope with different content owns a different manifest.
+    const mirrorC = await writer.upsertScopeState('chat-c::default', [{ ...chunkA, chunkId: 'sheet:r2', rowKey: 'r2', text: '另一行', textHash: 'h2' }], 'sheet');
+    expect(mirrorC.manifestPath).not.toBe(sharedManifestPath);
+    expect(files.has(mirrorC.manifestPath!)).toBe(true);
+
+    // Fresh instance simulates a restart: only registry + pointer scan can
+    // tell that chat-b still references the shared manifest.
+    const deleter = new VectorIndexStore({ externalStore: store });
+    await deleter.deleteScope('chat-a::default');
+    expect(files.has(sharedManifestPath)).toBe(true);
+
+    // An unshared manifest is still deleted with its scope.
+    await deleter.deleteScope('chat-c::default');
+    expect(files.has(mirrorC.manifestPath!)).toBe(false);
+    expect(files.has(sharedManifestPath)).toBe(true);
+
+    // Once the last referencing scope is gone, the shared manifest goes too.
+    await deleter.deleteScope('chat-b::default');
+    expect(files.has(sharedManifestPath)).toBe(false);
+  });
+
   it('inspectScope reports ready, then missing_pack after an external pack deletion', async () => {
     const { store, files } = createFilesBackedStore();
     const indexStore = new VectorIndexStore({ externalStore: store, clock: { now: () => 4242 } });

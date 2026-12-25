@@ -216,6 +216,88 @@ export function extractCharacterRecallWorldbookConfig(
   return undefined;
 }
 
+/** Minimal host shape needed to resolve the current character's recall-config identity. */
+export interface RecallCharacterHostLike {
+  readonly getCharacterAvatar?: () => string | null;
+  readonly getCharacterId: () => string | null;
+  readonly getCurrentCharacter?: () => { readonly name?: string } | null;
+}
+
+export interface RecallCharacterIdentity {
+  /** Canonical write key (bare avatar when available, matching current UI). */
+  readonly canonicalKey: string;
+  /** Every key under which this character's config may have been stored. */
+  readonly candidateKeys: readonly string[];
+}
+
+/**
+ * Resolves the current character's recall-config identity from host state.
+ * Write key stays the bare avatar (current UI convention); reads additionally
+ * honour the legacy `char:<avatar>`, `charname:<name>`, and bare-id formats
+ * via {@link recallCharacterKeyCandidates}, so pre-rewrite per-character
+ * configs are not orphaned. Mirrors the ui-bridge identity resolution without
+ * importing from `ui-bridge` (app → domain layering stays clean).
+ */
+export function resolveRecallCharacterIdentity(host: RecallCharacterHostLike): RecallCharacterIdentity {
+  const avatar = typeof host.getCharacterAvatar === 'function'
+    ? String(host.getCharacterAvatar() ?? '').trim()
+    : '';
+  const charId = String(host.getCharacterId() ?? '').trim();
+  const characterName = typeof host.getCurrentCharacter === 'function'
+    ? String(host.getCurrentCharacter()?.name ?? '').trim()
+    : '';
+  const bases: string[] = [];
+  if (avatar) bases.push(avatar);
+  if (characterName) bases.push(`charname:${characterName}`);
+  if (charId) bases.push(charId);
+  const candidates: string[] = [];
+  for (const base of bases) {
+    for (const candidate of recallCharacterKeyCandidates(base)) {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+  }
+  if (!candidates.includes('__default__')) candidates.push('__default__');
+  return {
+    canonicalKey: avatar || charId || '__default__',
+    candidateKeys: candidates,
+  };
+}
+
+/**
+ * Canonical character key for the CURRENT host character, suitable for the
+ * recall domain's `resolveCharacterKey` dependency: with this wired, the
+ * domain's profile-section merge reads exactly the config the decision-recall
+ * page saved for this character.
+ */
+export function resolveCurrentRecallCharacterKey(host: RecallCharacterHostLike): string {
+  return resolveRecallCharacterIdentity(host).canonicalKey;
+}
+
+/**
+ * Engine-facing character worldbook config reader, suitable for the recall
+ * domain's `characterWorldbookConfigProvider` dependency: returns the current
+ * character's persisted `decisionRecallWorldbookConfig` (any identity
+ * candidate key, then `__default__`), or `undefined` when none was saved so
+ * the domain falls back to the global recall-settings section.
+ */
+export function readCharacterRecallWorldbookConfig(
+  host: RecallCharacterHostLike,
+  sections: unknown,
+): RecallWorldbookConfigRaw | undefined {
+  if (!isRecord(sections)) return undefined;
+  const charSettings = sections['characterSettings'];
+  if (!isRecord(charSettings)) return undefined;
+  const identity = resolveRecallCharacterIdentity(host);
+  for (const candidate of identity.candidateKeys) {
+    const entry = charSettings[candidate];
+    if (!isRecord(entry)) continue;
+    if (entry['decisionRecallWorldbookConfig'] === undefined) continue;
+    const normalized = normalizeRecallWorldbookConfig(entry['decisionRecallWorldbookConfig']);
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
 function readApiKey(value: unknown): string | undefined {
   const raw = readNonEmptyString(value);
   if (raw === undefined) return undefined;

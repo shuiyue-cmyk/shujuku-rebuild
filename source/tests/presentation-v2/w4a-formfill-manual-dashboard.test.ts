@@ -408,6 +408,91 @@ describe('W4-A formfill/manual/dashboard/dormant', () => {
     expect(runtime.services.settings.getActiveProfile().sections['flightMode']).toBeUndefined();
   });
 
+  it('P2-15: dashboard flight toggle follows per-chat state, never the global flightMode section', async () => {
+    const catalog = makeCatalog({ sheet_alpha: makeSheet('sheet_alpha', 'alpha') });
+    const { runtime } = await setupRuntime({ catalog, chat: aiChat(1) });
+    await runtime.services.settings.withWrite(draft => {
+      draft.profiles['']!.sections['flightMode'] = { enabled: true };
+    });
+    const stateSpy = vi.spyOn(runtime.services.table, 'getFlightModeState');
+    const dashboard = useDashboardPage();
+    const flightToggle = () => dashboard.basicToggles.value.find(t => t.key === 'flightMode');
+
+    // Global section says enabled, per-chat state says disabled: per-chat wins.
+    stateSpy.mockReturnValue({ enabled: false, enabledAt: 0, hiddenRowIds: [], bigSummarySheetKey: '' } as never);
+    await dashboard.refresh();
+    expect(flightToggle()?.value).toBe(false);
+
+    stateSpy.mockReturnValue({ enabled: true, enabledAt: 1, hiddenRowIds: [], bigSummarySheetKey: '' } as never);
+    await dashboard.refresh();
+    expect(flightToggle()?.value).toBe(true);
+
+    // No bridge at all: report disabled directly instead of reading the
+    // global sections.flightMode value.
+    unbindUiBridge();
+    await dashboard.refresh();
+    expect(flightToggle()?.value).toBe(false);
+  });
+
+  it('P2-16: setNativeToolsEnabled reports synchronous persistence failure and applies nothing', async () => {
+    const catalog = makeCatalog({ sheet_alpha: makeSheet('sheet_alpha', 'alpha') });
+    await setupRuntime({ catalog, chat: aiChat(1) });
+    const settings = useFormFillSettings();
+    settings.refresh();
+    expect(settings.nativeToolsEnabled.value).toBe(false);
+    expect(settings.promptTemplateMode.value).toBe('default');
+    const beforeSegments = JSON.parse(JSON.stringify(settings.promptSegments.value)) as unknown;
+
+    // No bridge: writeFormFillPatch fails synchronously ({ok:false}) and
+    // never reaches onFailure, so the setter must check the return value.
+    unbindUiBridge();
+    settings.setNativeToolsEnabled(true);
+
+    expect(settings.nativeToolsEnabled.value).toBe(false);
+    expect(settings.promptSegments.value).toEqual(beforeSegments);
+    expect(settings.message.value?.kind).toBe('error');
+    expect(settings.message.value?.text).toContain('运行时未初始化');
+  });
+
+  it('P2-16: setNativeToolsEnabled persists toggle with the default prompt in one patch and rolls back on async failure', async () => {
+    const catalog = makeCatalog({ sheet_alpha: makeSheet('sheet_alpha', 'alpha') });
+    const { runtime } = await setupRuntime({ catalog, chat: aiChat(1) });
+    const settings = useFormFillSettings();
+    settings.refresh();
+    expect(settings.promptTemplateMode.value).toBe('default');
+
+    settings.setNativeToolsEnabled(true);
+    await flush(40);
+
+    expect(settings.nativeToolsEnabled.value).toBe(true);
+    expect(settings.message.value).toBeNull();
+    const sections = runtime.services.settings.getActiveProfile().sections;
+    expect(sections['tableFillNativeToolsEnabled']).toBe(true);
+    // The default prompt rode along in the same patch, persisted in its
+    // body form (never the tool-form main segment), while the editor shows
+    // the tool-form default.
+    const persisted = sections['charCardPrompt'] as Array<Record<string, unknown>>;
+    expect(Array.isArray(persisted)).toBe(true);
+    const persistedMain = persisted.find(s => s['mainSlot'] === 'A' || s['isMain'] === true);
+    expect(String(persistedMain?.['content'] ?? '')).not.toContain('table_sql 工具提交');
+    const shownMain = settings.promptSegments.value.find(s => s.mainSlot === 'A' || s.isMain);
+    expect(String(shownMain?.content ?? '')).toContain('table_sql 工具提交');
+    expect(settings.promptTemplateMode.value).toBe('default');
+
+    // Async persistence failure rolls the toggle and prompt back.
+    const toast = useToastStore();
+    const errorSpy = vi.spyOn(toast, 'error');
+    vi.spyOn(runtime.services.settings, 'withWrite').mockResolvedValueOnce({
+      ok: false, persisted: false, error: 'disk full',
+    } as never);
+    settings.setNativeToolsEnabled(false);
+    await flush(40);
+    expect(settings.nativeToolsEnabled.value).toBe(true);
+    expect(String(settings.promptSegments.value.find(s => s.mainSlot === 'A' || s.isMain)?.content ?? '')).toContain('table_sql 工具提交');
+    expect(settings.message.value?.kind).toBe('error');
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
   it('dormant tables are derived from frame history and can be woken with their archived rows', async () => {
     const ghost = createEmptySheet({ uid: 'sheet_ghost', name: 'ghost', headers: ['row_id', 'note'], orderNo: 1 });
     ghost.content = [['row_id', 'note'], ['1', '第一条'], ['2', '第二条']];

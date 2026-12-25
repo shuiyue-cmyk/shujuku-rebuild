@@ -31,7 +31,12 @@ import { OptimizationDomainService } from '../../domain/optimization/optimizatio
 import { createDefaultVectorFileStore, type VectorIndexedDbFactoryLike } from '../../domain/vector/vector-index-store';
 import type { IExternalVectorFileStore } from '../../domain/m5-contracts';
 import { PlotDomainService } from '../../domain/plot/plot-domain';
+import { formatSummaryIndexFromCatalog } from '../../domain/plot/plot-task-scheduler';
 import { RecallDomainService } from '../../domain/recall/recall-domain';
+import {
+  readCharacterRecallWorldbookConfig,
+  resolveCurrentRecallCharacterKey,
+} from '../../domain/recall/recall-settings';
 import { SettingsDomainService } from '../../domain/settings/settings-domain';
 import { TableDomainService } from '../../domain/table/table-domain';
 import { createCrossfireCandidatePoolProvider } from '../../domain/recall/crossfire-candidate-pool';
@@ -57,7 +62,7 @@ import {
   type UiLauncherHooks,
 } from '../contracts';
 import { CompletionCompatController, type BlockedWorldbookEntryText } from './completion-compat';
-import { HostEventRouter } from './host-event-router';
+import { buildWorldbookReadConfigFromSections, HostEventRouter } from './host-event-router';
 import { MvuAnalysisGate } from './mvu-analysis-gate';
 import { PerformanceTracer } from './performance-tracer';
 import { settlePlotDraft } from './plot-pending-disguise';
@@ -200,63 +205,121 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   const eventRouterRef: { current: HostEventRouter | null } = { current: null };
   let continuationBridgeRef: ContinuationHostGenerationBridge | null = null;
 
-  const noticeHolder: { current: UdbNoticeHandler } = {
-    current: (level: UdbNoticeLevel, message: string, title: string): void => {
-      if (options.onNotice) {
-        options.onNotice(level, message, title);
-        return;
-      }
-      // Default toast bridge: window.toastr (TT/ST) when present, else logger.
-      try {
-        const win = getWindow();
-        const toastr = win && typeof win === 'object' ? (win as Record<string, unknown>)['toastr'] : undefined;
-        if (toastr !== null && typeof toastr === 'object') {
-          const fn = (toastr as Record<string, unknown>)[level];
-          if (typeof fn === 'function') {
-            (fn as (msg: string, ttl: string) => unknown).call(toastr, message, title);
-            return;
-          }
+  const defaultNoticeHandler: UdbNoticeHandler = (level: UdbNoticeLevel, message: string, title: string): void => {
+    if (options.onNotice) {
+      options.onNotice(level, message, title);
+      return;
+    }
+    // Default toast bridge: window.toastr (TT/ST) when present, else logger.
+    try {
+      const win = getWindow();
+      const toastr = win && typeof win === 'object' ? (win as Record<string, unknown>)['toastr'] : undefined;
+      if (toastr !== null && typeof toastr === 'object') {
+        const fn = (toastr as Record<string, unknown>)[level];
+        if (typeof fn === 'function') {
+          (fn as (msg: string, ttl: string) => unknown).call(toastr, message, title);
+          return;
         }
-      } catch {
-        // Fall through to logger.
       }
-      logger.warn(`[UdbApp] ${title}: ${message}`);
-    },
+    } catch {
+      // Fall through to logger.
+    }
+    logger.warn(`[UdbApp] ${title}: ${message}`);
+  };
+  // `null` means "no custom handler": notices fall back to the default
+  // toastr/logger bridge above (never to a dead `undefined` handler).
+  const noticeHolder: { current: UdbNoticeHandler | null } = { current: null };
+  const emitNotice: UdbNoticeHandler = (level: UdbNoticeLevel, message: string, title: string): void => {
+    if (noticeHolder.current) {
+      noticeHolder.current(level, message, title);
+      return;
+    }
+    defaultNoticeHandler(level, message, title);
+  };
+  const bootstrapNoticeHandler: UdbNoticeHandler = (level, message, title) => {
+    emitNotice(level, message, title);
   };
   const manualReviewHolder: { current: ManualOptimizationReviewHandler | undefined } = {
     current: options.onManualOptimizationReview,
   };
 
-  // Synchronous cache of blocked-entry texts for chat-completion greenlight
-  // filtering, populated whenever the router sets blocked keys.
+  // Cache of blocked-entry texts for chat-completion greenlight filtering,
+  // populated (async) whenever the router sets blocked keys. The resolver
+  // awaits population, and `GENERATION_AFTER_COMMANDS` /
+  // `unbirthDBPrepareCompletion` warm it eagerly before CCSR can fire
+  // synchronously on hosts that do not await listener promises.
   const blockedEntryTextCache = new Map<string, BlockedWorldbookEntryText>();
-  const populateBlockedEntryTexts = (keys: ReadonlySet<string>): void => {
-    const books = new Set<string>();
+  const invalidateBlockedEntryTextCache = (): void => {
+    blockedEntryTextCache.clear();
+  };
+  const populateBlockedEntryTexts = async (keys: ReadonlySet<string>): Promise<void> => {
+    const missingByBook = new Map<string, string[]>();
     for (const key of keys) {
+      if (blockedEntryTextCache.has(key)) continue;
       const sep = key.indexOf('\u0000');
-      if (sep > 0) books.add(key.slice(0, sep));
+      if (sep <= 0) continue;
+      const book = key.slice(0, sep);
+      const list = missingByBook.get(book);
+      if (list) list.push(key);
+      else missingByBook.set(book, [key]);
     }
-    for (const book of books) {
-      void (async (): Promise<void> => {
-        try {
-          const host = container.resolve(APP_TOKENS.HostGateway);
-          const entries = await host.getWorldbookEntries(book);
-          for (const entry of entries) {
-            const cacheKey = `${book}\u0000${String(entry.uid).trim()}`;
-            if (keys.has(cacheKey)) {
-              blockedEntryTextCache.set(cacheKey, {
-                bookName: book,
-                uid: entry.uid,
-                content: entry.content,
-                comment: entry.comment,
-              });
-            }
+    await Promise.all(Array.from(missingByBook.entries()).map(async ([book, missingKeys]) => {
+      try {
+        const host = container.resolve(APP_TOKENS.HostGateway);
+        const entries = await host.getWorldbookEntries(book);
+        const wanted = new Set(missingKeys);
+        for (const entry of entries) {
+          const cacheKey = `${book}\u0000${String(entry.uid).trim()}`;
+          if (wanted.has(cacheKey)) {
+            blockedEntryTextCache.set(cacheKey, {
+              bookName: book,
+              uid: entry.uid,
+              content: entry.content,
+              comment: entry.comment,
+            });
           }
-        } catch {
-          // Entry texts are best-effort; message filtering degrades gracefully.
         }
-      })();
+      } catch {
+        // Entry texts are best-effort; message filtering degrades gracefully.
+      }
+    }));
+  };
+
+  // Cached `$1` worldbook text for optimization placeholders. The provider
+  // is synchronous, so collection happens async (pre-warmed at startup and
+  // refreshed lazily when chat/isolation/character scope changes).
+  let placeholderWorldbookCache: { readonly key: string; readonly text: string } | null = null;
+  let placeholderWorldbookInFlight: Promise<void> | null = null;
+  const placeholderWorldbookKey = (): string => {
+    try {
+      const host = container.resolve(APP_TOKENS.HostGateway);
+      const settings = container.resolve(APP_TOKENS.SettingsDomain);
+      return `${host.getChatId() ?? ''}\u0000${settings.getActiveIsolationCode()}\u0000${host.getCharacterId() ?? ''}`;
+    } catch {
+      return '';
     }
+  };
+  const refreshPlaceholderWorldbookText = (): Promise<void> => {
+    if (placeholderWorldbookInFlight) return placeholderWorldbookInFlight;
+    const key = placeholderWorldbookKey();
+    placeholderWorldbookInFlight = (async (): Promise<void> => {
+      try {
+        const host = container.resolve(APP_TOKENS.HostGateway);
+        const settings = container.resolve(APP_TOKENS.SettingsDomain);
+        const worldbook = container.resolve(APP_TOKENS.WorldbookDomain);
+        if (typeof worldbook.collectWorldbookContext !== 'function') return;
+        const sections = settings.getActiveProfile().sections;
+        const config = buildWorldbookReadConfigFromSections(sections);
+        const matchText = host.getChat().slice(-10).map(msg => (typeof msg.mes === 'string' ? msg.mes : '')).join('\n');
+        const collected = await worldbook.collectWorldbookContext(config, matchText);
+        placeholderWorldbookCache = { key, text: collected.formattedText ?? '' };
+      } catch {
+        // Placeholder worldbook text is best-effort ($1 degrades to empty).
+      } finally {
+        placeholderWorldbookInFlight = null;
+      }
+    })();
+    return placeholderWorldbookInFlight;
   };
 
   container.registerInstance(APP_TOKENS.Clock, clock);
@@ -435,6 +498,16 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           tableDomain: c.resolve(APP_TOKENS.TableDomain),
           worldbookDomain: c.resolve(APP_TOKENS.WorldbookDomain),
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
+          // Character-scoped recall config (pure domain helpers over the
+          // injected host + settings — never imported from ui-bridge here):
+          // `resolveCharacterKey` feeds the domain's profile-section merge,
+          // the provider is the preferred scoring-time source.
+          resolveCharacterKey: () => resolveCurrentRecallCharacterKey(c.resolve(APP_TOKENS.HostGateway)),
+          characterWorldbookConfigProvider: () =>
+            readCharacterRecallWorldbookConfig(
+              c.resolve(APP_TOKENS.HostGateway),
+              c.resolve(APP_TOKENS.SettingsDomain).getActiveProfile().sections,
+            ),
           // Crossfire narrowing: when summary-vector mode is on, decision recall
           // scores only the rows kept in the published crossfire index entry.
           // Any failure degrades to the full pool inside the provider/domain.
@@ -527,9 +600,12 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         new OptimizationDomainService({
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
           settings: c.resolve(APP_TOKENS.SettingsDomain),
-          // Placeholder context for optimization prompts ($6/$7/$8/persona):
-          // synchronous host/plot reads only (worldbook text stays with the
-          // worldbook domain's own collection paths).
+          // Seed the initial chat scope so auto-optimization cache keys
+          // (`chatId::floorIndex`) match from the very first run.
+          chatId: c.resolve(APP_TOKENS.HostGateway).getChatId() ?? undefined,
+          // Placeholder context for optimization prompts ($1/$5/$6/$7/$8/
+          // persona): $5 derives synchronously from the table catalog, $1
+          // from the async-refreshed worldbook cache (pre-warmed at startup).
           placeholderContextProvider: () => {
             try {
               const host = c.resolve(APP_TOKENS.HostGateway);
@@ -554,12 +630,32 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
               } catch {
                 previousPlotHistory = '';
               }
+              // $1: worldbook text from the async cache (kick a refresh when
+              // the scope key moved; never block the synchronous provider).
+              const wbKey = placeholderWorldbookKey();
+              if (!placeholderWorldbookCache || placeholderWorldbookCache.key !== wbKey) {
+                void refreshPlaceholderWorldbookText();
+              }
+              const worldbookText = placeholderWorldbookCache?.key === wbKey
+                ? placeholderWorldbookCache.text
+                : '';
+              // $5: chronicle/summary index text straight from the catalog.
+              let summaryIndexText = '';
+              try {
+                summaryIndexText = formatSummaryIndexFromCatalog(
+                  c.resolve(APP_TOKENS.TableDomain).getCatalog(),
+                );
+              } catch {
+                summaryIndexText = '';
+              }
               return {
                 userMessage,
                 recentAiText,
                 previousPlotHistory,
                 userPersona: host.getPersonaDescription(),
                 characterDescription: host.getCurrentCharacter()?.description ?? '',
+                worldbookText,
+                summaryIndexText,
               };
             } catch {
               return undefined;
@@ -581,15 +677,32 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
                 isolationKey: settings.getActiveIsolationCode(),
                 catalog,
               });
-              const wb = settings.getActiveProfile().sections['worldbookConfig'];
-              const rec = wb !== null && typeof wb === 'object' && !Array.isArray(wb)
-                ? wb as Record<string, unknown>
+              // Resolve the target book exactly like
+              // `HostEventRouter.resolveWorldbookAutoSyncTarget`:
+              // worldbookConfig/worldbook/worldbookSettings fallback chain,
+              // targetBook → injectionTarget → 'character', autoSync opt-out.
+              const sections = settings.getActiveProfile().sections;
+              const wbRaw = sections['worldbookConfig'] ?? sections['worldbook'] ?? sections['worldbookSettings'];
+              const rec = wbRaw !== null && typeof wbRaw === 'object' && !Array.isArray(wbRaw)
+                ? wbRaw as Record<string, unknown>
                 : {};
-              const raw = typeof rec['targetBook'] === 'string' ? rec['targetBook'] : 'character';
-              let targetBook: string | null = raw && raw !== 'character' ? raw : null;
-              if (!targetBook) {
-                const binding = await host.getCharacterWorldbookBinding();
-                targetBook = binding.primary?.trim() ? binding.primary.trim() : null;
+              let targetBook: string | null = null;
+              if (rec['autoSync'] !== false) {
+                const rawTarget = typeof rec['targetBook'] === 'string'
+                  ? rec['targetBook']
+                  : (typeof rec['injectionTarget'] === 'string' ? rec['injectionTarget'] : 'character');
+                const worldbookDomain = c.resolve(APP_TOKENS.WorldbookDomain);
+                if (typeof worldbookDomain.resolveInjectionTarget === 'function') {
+                  targetBook = await worldbookDomain.resolveInjectionTarget(rawTarget);
+                } else {
+                  const explicit = rawTarget.trim();
+                  if (explicit.length > 0 && explicit !== 'character') {
+                    targetBook = explicit;
+                  } else if (host.isWorldbookAvailable()) {
+                    const binding = await host.getCharacterWorldbookBinding();
+                    targetBook = binding.primary?.trim() ? binding.primary.trim() : null;
+                  }
+                }
               }
               if (targetBook) {
                 await c.resolve(APP_TOKENS.WorldbookDomain).syncCatalogToWorldbook(
@@ -728,17 +841,20 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
               completionCompatRef.current?.setTurnPromptInjection(text);
             },
             setTurnBlockedWorldbookKeys: (keys: ReadonlySet<string>) => {
-              populateBlockedEntryTexts(keys);
+              // Eagerly start (async) population now; the completion resolver
+              // awaits the same promise chain before CCSR filtering.
+              void populateBlockedEntryTexts(keys);
               completionCompatRef.current?.setTurnBlockedWorldbookKeys(keys);
+            },
+            invalidateBlockedWorldbookEntryTexts: () => {
+              invalidateBlockedEntryTextCache();
             },
             clearTurnInjections: () => {
               completionCompatRef.current?.clearTurnInjections();
             },
           },
           onFillRunEnded: options.onFillRunEnded,
-          onNotice: (level, message, title) => {
-            noticeHolder.current(level, message, title);
-          },
+          onNotice: bootstrapNoticeHandler,
           onManualOptimizationReview: event => manualReviewHolder.current?.(event),
           onOptimizationApplied: options.onOptimizationApplied,
           onBeforeGenerationInitCheck: options.onBeforeGenerationInitCheck,
@@ -796,9 +912,12 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       const pending = completionCompatRef.current?.getPendingBlockedWorldbookKeys();
       return pending ?? new Set<string>();
     },
-    resolveBlockedWorldbookEntryTexts: () => {
+    resolveBlockedWorldbookEntryTexts: async (): Promise<BlockedWorldbookEntryText[]> => {
       const pending = completionCompatRef.current?.getPendingBlockedWorldbookKeys();
       if (!pending || pending.size === 0) return [];
+      // Await population so a cold cache can never race the CCSR filter;
+      // the controller also warms this eagerly on GAC / interceptor paths.
+      await populateBlockedEntryTexts(pending);
       const out: BlockedWorldbookEntryText[] = [];
       for (const key of pending) {
         const cached = blockedEntryTextCache.get(key);
@@ -814,7 +933,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       }
     },
     onNotify: message => {
-      noticeHolder.current('warning', message, '数据库提示词');
+      emitNotice('warning', message, '数据库提示词');
     },
     onStop: () => {
       eventRouterRef.current?.markStoppedSendForRetry();
@@ -886,6 +1005,10 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         logger.warn(`[UdbApp] Initial chat sync failed: ${error instanceof Error ? error.message : String(error)}`);
       }
 
+      // Pre-warm the `$1` placeholder worldbook text for the initial chat so
+      // the first optimization prompt is fully populated (best-effort).
+      await refreshPlaceholderWorldbookText();
+
       // 5. Optionally mount public API onto host window.
       if (shouldMountGlobal && options.publicApiFactory) {
         const win = getWindow();
@@ -914,10 +1037,15 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   const applyNoticeHandler = (handler: UdbNoticeHandler | null | undefined): void => {
     if (handler) {
       noticeHolder.current = handler;
-    } else if (options.onNotice) {
-      noticeHolder.current = options.onNotice;
+      eventRouterRef.current?.setNoticeHandler?.(handler);
+      return;
     }
-    eventRouterRef.current?.setNoticeHandler?.(handler ?? undefined);
+    // Clearing the handler only resets the holder to `null` (default
+    // toastr/logger fallback via `emitNotice`); the router's notice slot is
+    // restored to the bootstrap bridge — NEVER overwritten with `undefined`,
+    // which would silently kill every router notice.
+    noticeHolder.current = null;
+    eventRouterRef.current?.setNoticeHandler?.(bootstrapNoticeHandler);
   };
   const applyManualOptimizationReviewHandler = (
     handler: ManualOptimizationReviewHandler | null | undefined,
@@ -986,6 +1114,8 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         unsubPostChatSave();
         unsubPostChatSave = null;
       }
+      invalidateBlockedEntryTextCache();
+      placeholderWorldbookCache = null;
       completionCompat.dispose();
       services.eventRouter.stop();
       continuationBridgeRef?.dispose();

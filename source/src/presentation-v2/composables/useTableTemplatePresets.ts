@@ -10,7 +10,9 @@ import {
   applyTemplateWithDestructiveConfirm_ACU,
   computeDestructiveTemplateBlockers_ACU,
 } from './template-destructive-confirm';
+import type { SettingsSnapshot } from '../../domain/contracts';
 import { computeCatalogFingerprint } from '../../domain/assistants/template-assistant';
+import { resolveActiveTemplateJson } from '../../domain/settings/template-preset-manager';
 import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
 
@@ -55,6 +57,29 @@ function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolves the template JSON a preset selection will actually apply.
+ * For the default preset (`''`) this must NOT fall back to
+ * `getActiveTemplateJson()` while the previous preset is still active —
+ * that returns the stale previous preset JSON and would bypass the
+ * destructive confirmation. Instead resolve as if the active preset were
+ * already cleared (custom template for this isolation code, otherwise
+ * the built-in default template).
+ */
+function resolveTargetTemplateJson(
+  settings: { getSnapshot(): SettingsSnapshot },
+  normalizedPresetName: string,
+): string {
+  const snapshot = settings.getSnapshot();
+  if (normalizedPresetName) {
+    return snapshot.templatePresets[normalizedPresetName]?.templateJson ?? '';
+  }
+  return resolveActiveTemplateJson({
+    ...snapshot,
+    profile: { ...snapshot.profile, activeTemplatePresetName: '' },
+  });
 }
 
 async function applyLiveTemplateJson(rawJson: string): Promise<ApplyTemplateCatalogResult | null> {
@@ -405,10 +430,7 @@ export function useTableTemplatePresets() {
 
       const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
         if (!confirmed && !readChatOverrideForCurrentChat().overridden) {
-          const snapshot = settings.getSnapshot();
-          const rawJson = normalized
-            ? snapshot.templatePresets[normalized]?.templateJson ?? ''
-            : settings.getActiveTemplateJson();
+          const rawJson = resolveTargetTemplateJson(settings, normalized);
           const blockers = computeDestructiveTemplateBlockers_ACU(
             bridge.runtime.services.table.getCatalog(),
             parseTemplateCatalogJson(rawJson),
@@ -438,10 +460,7 @@ export function useTableTemplatePresets() {
         throw new Error(result?.error || '全局模板预设切换失败。');
       }
       if (!readChatOverrideForCurrentChat().overridden) {
-        const snapshot = settings.getSnapshot();
-        const rawJson = normalized
-          ? snapshot.templatePresets[normalized]?.templateJson ?? ''
-          : settings.getActiveTemplateJson();
+        const rawJson = resolveTargetTemplateJson(settings, normalized);
         const applied = await applyLiveTemplateJson(rawJson);
         if (applied && !applied.ok) {
           // Settings already point at the new preset but the catalog did
@@ -492,10 +511,7 @@ export function useTableTemplatePresets() {
 
       const result = await applyChatTemplateWithDestructiveConfirmation(async (confirmed) => {
         if (!confirmed) {
-          const snapshot = settings.getSnapshot();
-          const rawJson = normalized
-            ? snapshot.templatePresets[normalized]?.templateJson ?? ''
-            : settings.getActiveTemplateJson();
+          const rawJson = resolveTargetTemplateJson(settings, normalized);
           const blockers = computeDestructiveTemplateBlockers_ACU(
             bridge.runtime.services.table.getCatalog(),
             parseTemplateCatalogJson(rawJson),
@@ -529,10 +545,7 @@ export function useTableTemplatePresets() {
       if (!result || result.saved === false) {
         throw new Error(result?.error || '当前聊天模板预设切换失败。');
       }
-      const snapshot = settings.getSnapshot();
-      const rawJson = normalized
-        ? snapshot.templatePresets[normalized]?.templateJson ?? ''
-        : settings.getActiveTemplateJson();
+      const rawJson = resolveTargetTemplateJson(settings, normalized);
       const applied = await applyLiveTemplateJson(rawJson);
       if (applied && !applied.ok) {
         await settings.withWrite(draft => {

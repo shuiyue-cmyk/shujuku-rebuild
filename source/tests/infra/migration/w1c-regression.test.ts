@@ -146,6 +146,30 @@ describe('W1-C settings migration: Chinese preset ids + Agent state (P0-B1/P0-E5
     expect(mirror[0]!['id']).toBe(presets[0]!['id']);
   });
 
+  it('preserves the shared id for half-migrated apiPresets/sections mirrors (P2-08)', () => {
+    const namespace: Record<string, unknown> = {
+      [getLegacyProfileSettingsKey('')]: {
+        apiPresets: [
+          { id: 'preset_shared_alpha', name: '共享预设', apiConfig: { endpoint: 'https://a.example/v1', model: 'm1' } },
+          { id: 'preset_shared_beta', name: 'BetaPreset', apiConfig: { endpoint: 'https://b.example/v1', model: 'm2' } },
+        ],
+        sections: {
+          apiPresets: [
+            { id: 'preset_shared_alpha', name: '共享预设', apiConfig: { endpoint: 'https://a.example/v1', model: 'm1' } },
+            { id: 'preset_shared_beta', name: 'BetaPreset', apiConfig: { endpoint: 'https://b.example/v1', model: 'm2' } },
+          ],
+        },
+      },
+    };
+    const bundle = new LegacySettingsMigrator().migrateFromRawNamespace(namespace);
+    const migrated = bundle.profiles['']!.settings!;
+    const presets = migrated['apiPresets'] as Array<Record<string, unknown>>;
+    const mirror = (migrated['sections'] as Record<string, unknown>)['apiPresets'] as Array<Record<string, unknown>>;
+    expect(presets.map(p => p['id'])).toEqual(['preset_shared_alpha', 'preset_shared_beta']);
+    expect(mirror.map(p => p['id'])).toEqual(['preset_shared_alpha', 'preset_shared_beta']);
+    expect(mirror.some(p => String(p['id']).endsWith('_2'))).toBe(false);
+  });
+
   it('migrates legacy Agent control/snapshot/prompts/favorites into vnext sections', () => {
     const namespace: Record<string, unknown> = {
       [getLegacyProfileSettingsKey('')]: {

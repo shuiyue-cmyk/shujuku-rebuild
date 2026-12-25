@@ -18,6 +18,9 @@ import {
   parseCrossfireIndexCodes,
   resolveRecallAiFloors,
   resolveRecallDecisionEndpoint,
+  readCharacterRecallWorldbookConfig,
+  resolveCurrentRecallCharacterKey,
+  resolveRecallCharacterIdentity,
   runLocalChronicleRecall,
   runModelChronicleRecall,
   sanitizeDecisionApiKey,
@@ -799,6 +802,70 @@ describe('W2-D recall regressions', () => {
       expect(shouldPauseVectorAutoRecall(active)).toBe(true);
       const standalone = normalizeRecallSettings({ enabled: true, engine: 'local', mode: 'standalone' });
       expect(shouldPauseVectorAutoRecall(standalone)).toBe(true);
+    });
+  });
+
+  describe('W5-A character identity resolvers (P1-1)', () => {
+    const hostLike = {
+      getCharacterAvatar: () => 'hero.png',
+      getCharacterId: () => 'char_42',
+      getCurrentCharacter: () => ({ name: '林风' }),
+    };
+
+    it('canonical key is the bare avatar; candidates bridge legacy formats', () => {
+      expect(resolveCurrentRecallCharacterKey(hostLike)).toBe('hero.png');
+      const identity = resolveRecallCharacterIdentity(hostLike);
+      expect(identity.canonicalKey).toBe('hero.png');
+      expect(identity.candidateKeys).toContain('hero.png');
+      expect(identity.candidateKeys).toContain('char:hero.png');
+      expect(identity.candidateKeys).toContain('charname:林风');
+      expect(identity.candidateKeys).toContain('char_42');
+      expect(identity.candidateKeys).toContain('char:char_42');
+      expect(identity.candidateKeys[identity.candidateKeys.length - 1]).toBe('__default__');
+    });
+
+    it('falls back to char id, then __default__, when avatar/name are absent', () => {
+      expect(resolveCurrentRecallCharacterKey({
+        getCharacterId: () => 'char_42',
+        getCurrentCharacter: () => null,
+      })).toBe('char_42');
+      expect(resolveCurrentRecallCharacterKey({
+        getCharacterId: () => null,
+        getCurrentCharacter: () => null,
+      })).toBe('__default__');
+    });
+
+    it('reads the per-character config via any candidate key (incl. charname:)', () => {
+      const sections = {
+        characterSettings: {
+          'charname:林风': {
+            decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['BookHero'] },
+          },
+        },
+      };
+      expect(readCharacterRecallWorldbookConfig(hostLike, sections)).toEqual({
+        source: 'manual',
+        manualSelection: ['BookHero'],
+      });
+      expect(readCharacterRecallWorldbookConfig(hostLike, { characterSettings: {} })).toBeUndefined();
+      expect(readCharacterRecallWorldbookConfig(hostLike, null)).toBeUndefined();
+    });
+  });
+
+  describe('W5-A local recall tool-role normalization (P2-18)', () => {
+    it('collectRecentAiFloors skips tool floors regardless of role casing/whitespace', () => {
+      const chat = [
+        { is_user: false, is_system: false, role: 'assistant', mes: '第一段 AI 回复内容' },
+        { is_user: false, is_system: false, role: ' TOOL ', mes: '工具结果不应计入' },
+        { is_user: false, is_system: false, role: 'Tool', mes: '另一条工具结果' },
+        { is_user: false, is_system: false, role: 'assistant', mes: '第二段 AI 回复内容' },
+      ];
+      expect(collectRecentAiFloors(chat, 10)).toEqual([
+        '第一段 AI 回复内容',
+        '第二段 AI 回复内容',
+      ]);
+      // AI-floor counting must not let tool floors consume the budget.
+      expect(collectRecentAiFloors(chat, 1)).toEqual(['第二段 AI 回复内容']);
     });
   });
 });

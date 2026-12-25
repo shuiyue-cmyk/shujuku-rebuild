@@ -949,8 +949,8 @@ export class VectorIndexStore {
    *
    * Restart-safe: when nothing was loaded this session, the scope pointer is
    * read back first to recover the manifest path and pack refs, so packs do
-   * not leak. Shared content-addressed packs still referenced by other
-   * persisted scopes (registry + pointer scan) are preserved.
+   * not leak. Shared content-addressed packs and manifests still referenced
+   * by other persisted scopes (memory + registry + pointer scan) are preserved.
    */
   async deleteScope(scopeKey: string): Promise<boolean> {
     const cached = this.scopes.get(scopeKey);
@@ -990,16 +990,28 @@ export class VectorIndexStore {
 
     // Packs still reachable from other scopes must survive.
     const activePackHashes = new Set<string>();
+    // Content-addressed manifests are shared the same way packs are: two
+    // scopes with identical source/identity/packRefs resolve to one
+    // manifestPath, so deleting one scope must not delete a manifest that
+    // another scope still references.
+    const activeManifestPaths = new Set<string>();
     for (const entry of this.scopes.values()) {
       for (const ref of entry.packRefs) {
         activePackHashes.add(ref.packHash);
       }
+      if (entry.mirrorRef?.manifestPath) activeManifestPaths.add(entry.mirrorRef.manifestPath);
+    }
+    for (const [key, manifestPath] of this.scopeManifestPaths.entries()) {
+      if (key !== scopeKey) activeManifestPaths.add(manifestPath);
     }
     const registry = await this.readRegistry();
     const registryKey = computeFingerprintHex(scopeKey);
     for (const [key, entry] of Object.entries(registry.scopes)) {
       if (key === registryKey) continue;
       for (const hash of entry.packHashes) activePackHashes.add(hash);
+      if (typeof entry.manifestPath === 'string' && entry.manifestPath) {
+        activeManifestPaths.add(entry.manifestPath);
+      }
     }
     const listingStore = store as VectorFileStoreWithListing;
     if (typeof listingStore.listPaths === 'function') {
@@ -1012,6 +1024,9 @@ export class VectorIndexStore {
             const other = await store.readJson<SerializedVectorManifest>(pointerPath);
             if (other && Array.isArray(other.packRefs)) {
               for (const ref of other.packRefs) activePackHashes.add(ref.packHash);
+              if (typeof other.sourceTableKey === 'string') {
+                activeManifestPaths.add(this.computeManifestPath(other));
+              }
             }
           } catch {
             // unreadable sibling pointer: registry/memory coverage remains
@@ -1022,7 +1037,10 @@ export class VectorIndexStore {
       }
     }
 
-    const pathsToDelete = new Set<string>([this.getScopePointerPath(scopeKey), ...manifestPaths]);
+    const pathsToDelete = new Set<string>([this.getScopePointerPath(scopeKey)]);
+    for (const manifestPath of manifestPaths) {
+      if (!activeManifestPaths.has(manifestPath)) pathsToDelete.add(manifestPath);
+    }
     for (const [packHash, packPath] of packPathByHash.entries()) {
       if (!activePackHashes.has(packHash)) {
         pathsToDelete.add(packPath);

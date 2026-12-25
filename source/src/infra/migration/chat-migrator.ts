@@ -1346,6 +1346,7 @@ function rebindLegacySqlStatement(
     const rebindColumnAt = (pos: number): void => {
       const token = sigToken(pos);
       if (!token) return;
+      if (token.kind === 'other') return;
       if (token.kind === 'word' && SQL_NON_COLUMN_KEYWORDS.has(token.text.toUpperCase())) return;
       if (sigText(pos + 1) === '(') return;
       if (sigText(pos + 1) === '.') return;

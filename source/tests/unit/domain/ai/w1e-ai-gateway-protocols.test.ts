@@ -389,6 +389,55 @@ describe('native tools request serialization (P0-3)', () => {
       },
     ]);
     expect((inter.body.generation_config as Record<string, unknown>).tool_choice).toBe('any');
+
+    const interNamed = buildProtocolRequest(
+      makePreset({
+        protocol: 'gemini',
+        customApiFormat: 'gemini_interactions',
+        sendChannel: 'direct',
+        endpoint: 'https://generativelanguage.googleapis.com',
+        model: 'gemini-3-pro',
+      }),
+      [{ role: 'user', content: 'hi' }],
+      { tools: [TABLE_SQL_TOOL], toolChoice: { type: 'function', function: { name: 'table_sql' } } },
+    );
+    expect((interNamed.body.generation_config as Record<string, unknown>).tool_choice).toEqual({
+      type: 'function',
+      name: 'table_sql',
+    });
+  });
+
+  it('routes protocol custom presets through resolveCustomApiFormat (P2-12)', () => {
+    const claude = buildProtocolRequest(
+      makePreset({
+        protocol: 'custom',
+        customApiFormat: 'claude_messages',
+        endpoint: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-5',
+      }),
+      [{ role: 'user', content: 'hi' }],
+      { tools: [TABLE_SQL_TOOL], toolChoice: { type: 'function', function: { name: 'table_sql' } } },
+    );
+    expect(claude.headers['x-api-key']).toBe('sk-test-secret');
+    expect(claude.headers['anthropic-version']).toBeDefined();
+    expect(claude.body.tool_choice).toEqual({ type: 'tool', name: 'table_sql' });
+    expect(claude.body.messages).toBeDefined();
+
+    const geminiGc = buildProtocolRequest(
+      makePreset({
+        protocol: 'custom',
+        customApiFormat: 'gemini_generate_content',
+        sendChannel: 'direct',
+        endpoint: 'https://generativelanguage.googleapis.com',
+        model: 'gemini-3-pro',
+      }),
+      [{ role: 'user', content: 'hi' }],
+      { tools: [TABLE_SQL_TOOL], toolChoice: { type: 'function', function: { name: 'table_sql' } } },
+    );
+    expect(geminiGc.body.contents).toBeDefined();
+    expect(geminiGc.body.toolConfig).toEqual({
+      functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['table_sql'] },
+    });
   });
 
   it('passes tools/tool_choice at the top level of the tavern proxy body', () => {
@@ -494,6 +543,46 @@ describe('native tools response extraction (P0-3)', () => {
     expect(responses.toolCalls).toHaveLength(1);
     expect(responses.toolCalls?.[0]?.id).toBe('call_9');
     expect(responses.toolCalls?.[0]?.arguments).toBe('{"sql":"UPDATE t SET a=1;"}');
+  });
+
+  it('harvests function_call items from the terminal Interactions payload when no delta arrived (P1-10)', async () => {
+    const fromOutputs = await parseProtocolSseStream(
+      'gemini',
+      sseResponse([
+        'data: {"type":"interaction.complete","interaction":{"status":"completed","outputs":[{"type":"function_call","id":"call_1","name":"table_sql","arguments":{"sql":"INSERT INTO t VALUES (1);"}}]}}\n\n',
+      ]),
+      undefined,
+      'gemini_interactions',
+    );
+    expect(fromOutputs.toolCalls).toHaveLength(1);
+    expect(fromOutputs.toolCalls?.[0]?.id).toBe('call_1');
+    expect(fromOutputs.toolCalls?.[0]?.function.name).toBe('table_sql');
+    expect(fromOutputs.toolCalls?.[0]?.function.arguments).toBe('{"sql":"INSERT INTO t VALUES (1);"}');
+
+    const fromSteps = await parseProtocolSseStream(
+      'gemini',
+      sseResponse([
+        'data: {"type":"interaction.completed","steps":[{"type":"function_call","call_id":"call_2","name":"table_sql","arguments":"{\\"sql\\":\\"DELETE FROM t;\\"}"}]}\n\n',
+      ]),
+      undefined,
+      'gemini_interactions',
+    );
+    expect(fromSteps.toolCalls).toHaveLength(1);
+    expect(fromSteps.toolCalls?.[0]?.id).toBe('call_2');
+    expect(fromSteps.toolCalls?.[0]?.function.arguments).toContain('DELETE FROM t;');
+
+    // Delta-collected calls win: the terminal harvest must not duplicate them.
+    const fromDelta = await parseProtocolSseStream(
+      'gemini',
+      sseResponse([
+        'data: {"type":"content.delta","delta":{"type":"function_call","id":"call_3","name":"table_sql","arguments":"{\\"sql\\":\\"UPDATE t SET a=1;\\"}"}}\n\n',
+        'data: {"type":"interaction.complete","interaction":{"status":"completed","outputs":[{"type":"function_call","id":"call_3","name":"table_sql","arguments":{"sql":"UPDATE t SET a=1;"}}]}}\n\n',
+      ]),
+      undefined,
+      'gemini_interactions',
+    );
+    expect(fromDelta.toolCalls).toHaveLength(1);
+    expect(fromDelta.toolCalls?.[0]?.id).toBe('call_3');
   });
 
   it('gateway returns toolCalls end-to-end (table_sql round)', async () => {

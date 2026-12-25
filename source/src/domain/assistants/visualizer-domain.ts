@@ -13,7 +13,6 @@ import {
 } from '../../core/sheet-identity';
 import { generateFallbackDDL } from '../../core/sql-ddl';
 import {
-  deepCloneSheet,
   getSortedSheets,
   isSheetKey,
   type TableCatalog,
@@ -21,6 +20,7 @@ import {
   type TableRow,
   type TableSheet,
 } from '../../core/table-model';
+import { cloneSheetPreservingExtras } from '../table/sheet-extras';
 import type { ITableDomain } from '../contracts';
 import type { IVisualizerDomain, VisualizerSheetMutationResult } from '../m5-contracts';
 
@@ -33,7 +33,7 @@ function getSheetClone(catalog: TableCatalog, sheetKey: string): TableSheet | nu
   if (!isSheetKey(sheetKey)) return null;
   const entry = catalog[sheetKey];
   if (entry && typeof entry === 'object' && 'content' in entry) {
-    return deepCloneSheet(entry as TableSheet);
+    return cloneSheetPreservingExtras(entry as TableSheet);
   }
   return null;
 }
@@ -152,7 +152,7 @@ export class VisualizerDomainService implements IVisualizerDomain {
       return {
         ok: true,
         revision: nextRevision,
-        sheet: deepCloneSheet(sheet),
+        sheet: cloneSheetPreservingExtras(sheet),
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -383,7 +383,7 @@ export class VisualizerDomainService implements IVisualizerDomain {
     const existingEntries = getSortedSheets(catalog);
     const existingByKey = new Map<string, TableSheet>();
     for (const entry of existingEntries) {
-      existingByKey.set(entry.sheetKey, deepCloneSheet(entry.sheet));
+      existingByKey.set(entry.sheetKey, cloneSheetPreservingExtras(entry.sheet));
     }
 
     const seen = new Set<string>();
@@ -431,7 +431,7 @@ export class VisualizerDomainService implements IVisualizerDomain {
       return {
         ok: true,
         revision: nextRevision,
-        sheet: firstSheet ? deepCloneSheet(firstSheet) : undefined,
+        sheet: firstSheet ? cloneSheetPreservingExtras(firstSheet) : undefined,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

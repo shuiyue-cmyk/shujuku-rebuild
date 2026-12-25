@@ -552,6 +552,24 @@ export class CompletionCompatController implements Disposable {
     return '';
   }
 
+  /**
+   * Awaits the (possibly async) blocked-entry-text resolver so resume-style
+   * resolvers populate their caches eagerly. The resolved texts themselves
+   * are re-read at `CHAT_COMPLETION_SETTINGS_READY`; failures degrade to the
+   * un-warmed path (CCSR re-resolves and logs) instead of stopping the turn.
+   */
+  private async warmBlockedWorldbookEntryTexts(): Promise<void> {
+    if (!this.resolveBlockedWorldbookEntryTexts) return;
+    if (!this.pendingBlockedWorldbookKeys || this.pendingBlockedWorldbookKeys.size === 0) return;
+    try {
+      await this.resolveBlockedWorldbookEntryTexts();
+    } catch (error: unknown) {
+      this.logger.warn(
+        `[CompletionCompat] Blocked worldbook entry-text warm-up failed: ${errorMessage(error)}`,
+      );
+    }
+  }
+
   private isAgentModeActive(): boolean {
     if (this.isAgentControlEnabled) {
       return this.isAgentControlEnabled();
@@ -611,6 +629,13 @@ export class CompletionCompatController implements Disposable {
       if (!this.turnBlockedKeysExplicit && this.groupBatch?.blockedKeys) {
         this.pendingBlockedWorldbookKeys = this.groupBatch.blockedKeys;
         this.worldbooksFiltered = this.groupBatch.blockedKeys.size === 0;
+        // Eagerly warm blocked-entry texts before CHAT_COMPLETION_SETTINGS_READY
+        // fires (some hosts dispatch listeners synchronously without awaiting
+        // the CCSR promise, which would otherwise cold-miss the entry cache).
+        if (agentActive) {
+          await this.warmBlockedWorldbookEntryTexts();
+          if (this.disposed || this.hasTurnModeChanged()) return;
+        }
         return;
       }
 
@@ -632,7 +657,7 @@ export class CompletionCompatController implements Disposable {
               this.explicitEventTypes?.['WORLDINFO_ENTRIES_LOADED']
               || eventTypes?.['WORLDINFO_ENTRIES_LOADED'],
             );
-            this.worldbooksFiltered = !hasWorldinfoEvent ? false : false;
+            this.worldbooksFiltered = false;
             if (!hasWorldinfoEvent) {
               this.stopGenerationWithNotice(WORLDBOOK_CONFIRMATION_NOTICE, abort);
               return;
@@ -660,6 +685,13 @@ export class CompletionCompatController implements Disposable {
         // (CHAT_COMPLETION_SETTINGS_READY) and via WORLDINFO_ENTRIES_LOADED when
         // the host offers it; it must not fail-closed on hosts without that event.
         this.worldbooksFiltered = true;
+        // `unbirthDBPrepareCompletion` is awaited by the host and runs BEFORE
+        // CCSR: warming here (async resolver awaited) populates the bootstrap
+        // blocked-entry cache in time even when the CCSR hook is synchronous.
+        if (agentActive && this.resolveBlockedWorldbookEntryTexts) {
+          await this.warmBlockedWorldbookEntryTexts();
+          if (this.disposed || this.hasTurnModeChanged()) return;
+        }
       } else if (this.pendingBlockedWorldbookKeys && this.pendingBlockedWorldbookKeys.size > 0) {
         this.worldbooksFiltered = false;
       } else {
@@ -716,7 +748,7 @@ export class CompletionCompatController implements Disposable {
       this.handleGroupWrapperFinished(payload);
     }, { priority: 'last' });
     subscribe('GENERATION_AFTER_COMMANDS', (type, params, dryRun) => {
-      this.handleGenerationAfterCommands(type, params, dryRun);
+      return this.handleGenerationAfterCommands(type, params, dryRun);
     });
     subscribe('GENERATION_ENDED', () => {
       this.handleGenerationLifecycleEnd();
@@ -825,7 +857,7 @@ export class CompletionCompatController implements Disposable {
     }
   }
 
-  private handleGenerationAfterCommands(type?: unknown, params?: unknown, dryRun?: unknown): void {
+  private handleGenerationAfterCommands(type?: unknown, params?: unknown, dryRun?: unknown): void | Promise<void> {
     if (this.disposed) return;
     const paramsRec = isRecord(params) ? params : null;
     const isDryRun = dryRun === true
@@ -860,6 +892,17 @@ export class CompletionCompatController implements Disposable {
     if (this.resolveEffectiveMainApi() === 'openai') {
       this.worldbooksFiltered = true;
     }
+    // Eagerly populate blocked-entry texts NOW (the host awaits this hook's
+    // promise), so a later synchronous CCSR dispatch still hits a warm cache.
+    if (
+      this.isAgentModeActive()
+      && this.resolveBlockedWorldbookEntryTexts
+      && this.pendingBlockedWorldbookKeys
+      && this.pendingBlockedWorldbookKeys.size > 0
+    ) {
+      return this.warmBlockedWorldbookEntryTexts();
+    }
+    return undefined;
   }
 
   private isChatCompletionMode(): boolean {

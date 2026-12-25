@@ -384,16 +384,38 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
                 continue;
               }
             }
-            const saved = await host.setWorldbookEntries(existingName, cleaned);
-            if (!saved) {
-              results.push({
-                sourceName,
-                targetName: existingName,
-                copy: 'failed',
-                binding: 'skipped',
-                reason: '覆盖副本世界书失败',
-              });
-              continue;
+            // TavernHelper's `setLorebookEntries` only updates entries whose
+            // UID already exists in the target book — newly added source
+            // entries would be silently dropped if sent through it. Partition
+            // against the target copy's UIDs: existing -> set, new -> create.
+            const existingUidSet = new Set(existingEntries.map(entry => String(entry.uid)));
+            const toUpdate = cleaned.filter(entry => existingUidSet.has(String(entry.uid)));
+            const toCreate = cleaned.filter(entry => !existingUidSet.has(String(entry.uid)));
+            if (toUpdate.length > 0) {
+              const saved = await host.setWorldbookEntries(existingName, toUpdate);
+              if (!saved) {
+                results.push({
+                  sourceName,
+                  targetName: existingName,
+                  copy: 'failed',
+                  binding: 'skipped',
+                  reason: '覆盖副本世界书失败',
+                });
+                continue;
+              }
+            }
+            if (toCreate.length > 0) {
+              const createdEntries = await host.createWorldbookEntries(existingName, toCreate);
+              if (!createdEntries) {
+                results.push({
+                  sourceName,
+                  targetName: existingName,
+                  copy: 'failed',
+                  binding: 'skipped',
+                  reason: '覆盖副本世界书失败',
+                });
+                continue;
+              }
             }
             copy = 'overwritten';
           } else {

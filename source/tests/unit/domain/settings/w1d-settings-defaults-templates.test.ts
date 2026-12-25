@@ -30,6 +30,11 @@ import {
   type MutableProfileDraft,
 } from '../../../../src/domain/settings';
 import type { MutableSettingsDraft, ProfileSettingsState, SettingsSnapshot } from '../../../../src/domain/contracts';
+import {
+  isBodyFieldKey,
+  redactSecretsDeep,
+  scrubBodyText,
+} from '../../../../src/domain/settings/template-preset-manager';
 
 function createMockHost(extensionSettings: Record<string, unknown> | null): IHostGateway {
   return {
@@ -235,6 +240,77 @@ describe('W1-D P0-B3 deep secret scrub on export', () => {
   });
 });
 
+describe('W5-B P1-8 export body redaction', () => {
+  it('recognizes request-body field keys', () => {
+    for (const key of ['custom_include_body', 'bodyParams', 'extraBody', 'requestBody', 'customBodyParams']) {
+      expect(isBodyFieldKey(key)).toBe(true);
+    }
+    for (const key of ['apiKey', 'model', 'temperature', 'endpoint']) {
+      expect(isBodyFieldKey(key)).toBe(false);
+    }
+  });
+
+  it('scrubs JSON bodies deeply and YAML-ish bodies via the regex fallback', () => {
+    const jsonBody = JSON.stringify({
+      temperature: 0.7,
+      apiKey: 'sk-json-body-secret',
+      nested: { accessToken: 'tok-json-secret', keep: 'yes' },
+      tokenThreshold: 500,
+    });
+    const scrubbedJson = scrubBodyText(jsonBody);
+    expect(scrubbedJson).not.toContain('sk-json-body-secret');
+    expect(scrubbedJson).not.toContain('tok-json-secret');
+    expect(JSON.parse(scrubbedJson)).toMatchObject({ temperature: 0.7, tokenThreshold: 500 });
+    expect(JSON.parse(scrubbedJson).nested).toMatchObject({ keep: 'yes' });
+
+    const yamlBody = 'top_k: 20\napiKey: sk-yaml-secret\nAuthorization: Bearer bearer-secret-123';
+    const scrubbedYaml = scrubBodyText(yamlBody);
+    expect(scrubbedYaml).not.toContain('sk-yaml-secret');
+    expect(scrubbedYaml).not.toContain('bearer-secret-123');
+    expect(scrubbedYaml).toContain('top_k: 20');
+
+    // Malformed JSON still gets the quoted-key fallback.
+    const broken = '{"apiKey": "sk-broken-secret", "temperature": 0.5';
+    expect(scrubBodyText(broken)).not.toContain('sk-broken-secret');
+    expect(scrubBodyText(broken)).toContain('0.5');
+
+    // Deep redaction reaches body strings nested anywhere in sections.
+    const deep = redactSecretsDeep({
+      tavern: { custom_include_body: JSON.stringify({ proxy_password: 'pw-secret', model: 'm' }) },
+    }) as { tavern: { custom_include_body: string } };
+    expect(deep.tavern.custom_include_body).not.toContain('pw-secret');
+    expect(deep.tavern.custom_include_body).toContain('"m"');
+  });
+
+  it('redacts preset bodyParams on export only when api keys are excluded', () => {
+    const preset = {
+      ...createDefaultApiPreset({ id: 'p1', name: 'Main', apiKey: 'sk-preset-secret' }),
+      bodyParams: JSON.stringify({ apiKey: 'sk-body-secret', top_k: 40 }),
+    };
+    const base = createDefaultSettingsSnapshot();
+    const profile: ProfileSettingsState = {
+      ...base.profile,
+      apiPresets: [preset],
+      activeApiPresetId: 'p1',
+      sections: {
+        tavernProxy: { custom_include_body: 'apiKey: sk-section-body-secret' },
+      },
+    };
+    const snapshot: SettingsSnapshot = { ...base, profile, profiles: { '': profile } };
+
+    const redacted = exportCombinedSettingsBundle(snapshot, { includeApiKeys: false });
+    const text = JSON.stringify(redacted);
+    expect(text).not.toContain('sk-body-secret');
+    expect(text).not.toContain('sk-section-body-secret');
+    expect(text).toContain('top_k');
+    const exportedPreset = asRec(asRec(asRec(redacted['profiles'])[''])['apiPresets'] as unknown[])[0] as Record<string, unknown>;
+    expect(JSON.parse(String(exportedPreset['bodyParams']))).toMatchObject({ top_k: 40 });
+
+    const withKeys = exportCombinedSettingsBundle(snapshot, { includeApiKeys: true });
+    expect(JSON.stringify(withKeys)).toContain('sk-body-secret');
+  });
+});
+
 describe('W1-D P0-C1 id+name resolution and chat binding', () => {
   function profileWithBindings(): ProfileSettingsState {
     const p1 = createDefaultApiPreset({ id: 'preset_alpha', name: 'Alpha预设' });
@@ -409,6 +485,36 @@ describe('W1-D rename/delete cascade', () => {
     expect(draft.activeApiPresetId).toBe('preset_keep');
     const sections = draft.sections;
     expect(sections['apiConfig']).toMatchObject({ url: 'https://keep.example.com' });
+  });
+
+  it('rename cascades to the legacy singular chatApiPresetBinding (P2-11)', () => {
+    const draft = draftWithRefs();
+    draft.sections['chatApiPresetBinding'] = { chatKey: 'chat-1', presetName: '旧预设', updatedAt: 1 };
+    const result = renameApiPresetInProfile(draft, 'preset_old', '新预设', { now: 4242 });
+    expect(result.renamed).toBe(true);
+    expect(draft.sections['chatApiPresetBinding']).toEqual({
+      chatKey: 'chat-1',
+      presetName: '新预设',
+      updatedAt: 4242,
+    });
+  });
+
+  it('delete clears the legacy singular chatApiPresetBinding (P2-11)', () => {
+    const draft = draftWithRefs();
+    draft.sections['chatApiPresetBinding'] = { chatKey: 'chat-1', presetId: 'preset_old', updatedAt: 1 };
+    const result = deleteApiPresetInProfile(draft, '旧预设');
+    expect(result.deleted).toBe(true);
+    expect('chatApiPresetBinding' in draft.sections).toBe(false);
+
+    // A singular binding pointing at a surviving preset is left untouched.
+    const draft2 = draftWithRefs();
+    draft2.sections['chatApiPresetBinding'] = { chatKey: 'chat-2', presetName: '保留预设', updatedAt: 7 };
+    deleteApiPresetInProfile(draft2, '旧预设');
+    expect(draft2.sections['chatApiPresetBinding']).toEqual({
+      chatKey: 'chat-2',
+      presetName: '保留预设',
+      updatedAt: 7,
+    });
   });
 });
 

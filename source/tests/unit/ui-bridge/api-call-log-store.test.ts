@@ -156,6 +156,32 @@ describe('UiApiCallLogStore IndexedDB persistence', () => {
     expect(store2.getEntries()[0]?.status).toBe('aborted');
   });
 
+  it('removes the legacy entries key immediately when IDB already holds every entry (P2-14)', async () => {
+    const entry = makeEntry({ id: 11, requestHeaders: [] });
+    localStorage.setItem(ENTRIES_KEY, JSON.stringify([entry]));
+    const factory = new FakeIDBFactory();
+    factory.db.data.set('entries', [structuredClone(entry)]);
+    const store = new UiApiCallLogStore(50, { indexedDB: factory as unknown as IDBFactory });
+
+    // No flushPersistence call: the merge itself must drop the legacy key.
+    await settle();
+    expect(localStorage.getItem(ENTRIES_KEY)).toBeNull();
+    expect(store.getEntries()).toHaveLength(1);
+    expect(store.getEntries()[0]?.id).toBe(11);
+  });
+
+  it('keeps the legacy entries key when IDB lacks a local entry', async () => {
+    const entry = makeEntry({ id: 12, requestHeaders: [] });
+    localStorage.setItem(ENTRIES_KEY, JSON.stringify([entry]));
+    const factory = new FakeIDBFactory();
+    factory.db.data.set('entries', [makeEntry({ id: 99, requestHeaders: [] })]);
+    const store = new UiApiCallLogStore(50, { indexedDB: factory as unknown as IDBFactory });
+
+    await settle();
+    expect(localStorage.getItem(ENTRIES_KEY)).not.toBeNull();
+    expect(store.getEntries().map(e => e.id)).toContain(12);
+  });
+
   it('does not rewrite requestBodyText solely for JSON reformatting (semantic compare)', async () => {
     const compressed = JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }] });
     localStorage.setItem(ENTRIES_KEY, JSON.stringify([makeEntry({ requestBodyText: compressed })]));

@@ -11,6 +11,7 @@ import {
   createSkillMetaPattern,
   isDatabaseGeneratedEntry,
   isProtectedAgentEntry,
+  isWorldbookEntryBlockedByDefault,
   parseSkillMeta,
   parseTakeoverMeta,
   stripTakeoverMetaLoose,
@@ -86,20 +87,6 @@ export interface WorldbookEntryDisplayView_ACU {
   isConstant: boolean;
   disabled: boolean;
 }
-
-const BLOCKED_CHINESE_KEYWORDS = [
-  '规则',
-  '思维链',
-  '变量',
-  '状态',
-  '检定',
-  '判断',
-  '叙事',
-  '文风',
-  '格式',
-] as const;
-
-const BLOCKED_ENGLISH_PATTERN = /(?<![A-Za-z])(?:cot|mvu|status|rules?|initvar)(?![A-Za-z])/i;
 
 export const AGENT_SNAPSHOT_SECTION_KEY = 'agentWorldbookControlSnapshot';
 
@@ -418,9 +405,12 @@ export function isWorldbookEntryVisibleForPageUI_ACU(
 /** 条目名命中屏蔽词：默认不发送，仅在用户显式勾选后参与。 */
 export function isWorldbookEntryBlockedByDefault_ACU(entry: unknown): boolean {
   if (!entry) return false;
-  const name = getEntryCommentText(entry);
-  if (BLOCKED_CHINESE_KEYWORDS.some(keyword => name.includes(keyword))) return true;
-  return BLOCKED_ENGLISH_PATTERN.test(name);
+  // Delegate to the domain matcher so Skill/Takeover metadata blocks
+  // (`<!-- ACU_SKILL_META_START ... -->`, takeover meta) are stripped
+  // before matching — a Skillified entry whose meta merely mentions
+  // e.g. "规则"/"状态" must not be falsely marked blocked.
+  if (typeof entry === 'string') return isWorldbookEntryBlockedByDefault(entry);
+  return isWorldbookEntryBlockedByDefault(getEntryCommentText(entry));
 }
 
 export const WORLDBOOK_BLOCKED_ENTRY_LABEL_SUFFIX_ACU = '（提示词类，默认不发送，勾选后发送）';

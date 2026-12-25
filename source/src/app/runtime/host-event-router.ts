@@ -54,6 +54,13 @@ import {
   type UdbNoticeHandler,
   type UdbNoticeLevel,
 } from '../contracts';
+import {
+  findChronicleCompressionColumnIndex,
+  isChronicleCompressionSheet,
+  selectChangedChronicleEntries,
+  selectVerifiedCompressionOutputs,
+  type ChronicleEntryInput,
+} from '../../domain/optimization/token-savings';
 import { filterRecentMessagesForContext } from '../../domain/plot/plot-task-scheduler';
 import type { MvuAnalysisGate } from './mvu-analysis-gate';
 import {
@@ -95,6 +102,8 @@ export interface TurnPromptInjector {
   setTurnPromptInjection(text: string | null): void;
   setTurnBlockedWorldbookKeys(keys: ReadonlySet<string>): void;
   clearTurnInjections(): void;
+  /** Drops cached blocked-entry texts (chat switch / worldbook mutation). */
+  invalidateBlockedWorldbookEntryTexts?: () => void;
 }
 
 export interface HostEventRouterOptions {
@@ -599,6 +608,80 @@ function extractRecentFixedChronicleRows(
   return rows;
 }
 
+/**
+ * Clean text of a prior user floor for agent/vector reuse on regenerate/swipe:
+ * unwraps the standalone-recall `<本轮用户输入>` wrapper (the previous turn's
+ * embedded `formattedBlock` must not change the approval key), otherwise cuts
+ * the text at the embedded recall directive/recall block when present.
+ */
+function extractCleanUserFloorText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const wrapper = /<本轮用户输入>\s*([\s\S]*?)\s*<\/本轮用户输入>/.exec(raw);
+  if (wrapper && typeof wrapper[1] === 'string' && wrapper[1].trim().length > 0) {
+    return wrapper[1].trim();
+  }
+  let text = raw;
+  const directiveAt = text.indexOf('\n\n以下编码是与本轮剧情相关的既定事实记忆');
+  if (directiveAt > 0) text = text.slice(0, directiveAt);
+  const recallBlockAt = text.search(/\n[\s\S]*?<recall(?:\s[^>]*)?>[\s\S]*?<\/recall\s*>/i);
+  // Only cut a trailing recall block (embedded by a previous turn), never a
+  // user message that merely mentions one mid-text followed by more prose:
+  // the cut is safe either way for an approval-key/query purpose.
+  if (recallBlockAt > 0) text = text.slice(0, recallBlockAt);
+  return text.trim();
+}
+
+/** Most recent user floor's clean text (walking backwards), or '' when none. */
+function findMostRecentUserFloorText(chat: readonly ChatMessageRecord[]): string {
+  for (let i = chat.length - 1; i >= 0; i -= 1) {
+    const msg = chat[i];
+    if (!msg || msg.is_user !== true) continue;
+    const clean = extractCleanUserFloorText(msg.mes);
+    if (clean.length > 0) return clean;
+  }
+  return '';
+}
+
+interface ChronicleCompressionSheetData {
+  readonly sheetKey: string;
+  readonly targetCol: number;
+  readonly entries: ChronicleEntryInput[];
+  readonly rowByRowId: ReadonlyMap<string, TableCellValue[]>;
+}
+
+/**
+ * Extracts chronicle-compression candidates from ONE catalog snapshot: only
+ * the target chronicle body column (per `token-savings` alias rules) of the
+ * compression sheet (`总体大纲` excluded). Returns null when there is no such
+ * sheet/column — callers must skip instead of guessing/concatenating columns.
+ */
+function extractChronicleCompressionData(
+  catalog: TableCatalog | null | undefined,
+): ChronicleCompressionSheetData | null {
+  if (!catalog) return null;
+  const chronicle = getSortedSheets(catalog).find(entry =>
+    isChronicleCompressionSheet(entry.sheet.name, entry.sheetKey));
+  if (!chronicle || !Array.isArray(chronicle.sheet.content) || chronicle.sheet.content.length <= 1) {
+    return null;
+  }
+  const headers = chronicle.sheet.content[0] ?? [];
+  const targetCol = findChronicleCompressionColumnIndex(headers, chronicle.sheet.name);
+  if (targetCol < 1) return null;
+  const entries: ChronicleEntryInput[] = [];
+  const rowByRowId = new Map<string, TableCellValue[]>();
+  for (let r = 1; r < chronicle.sheet.content.length; r += 1) {
+    const row = chronicle.sheet.content[r];
+    if (!Array.isArray(row)) continue;
+    const rowId = String(row[0] ?? '').trim();
+    if (!rowId) continue;
+    const text = String(row[targetCol] ?? '').trim();
+    if (!text) continue;
+    entries.push({ rowId, text });
+    rowByRowId.set(rowId, row.slice());
+  }
+  return { sheetKey: chronicle.sheetKey, targetCol, entries, rowByRowId };
+}
+
 function countChronicleRows(catalog: TableCatalog | null): number | undefined {
   if (!catalog) return undefined;
   const chronicle = getSortedSheets(catalog).find(entry => isSummaryOrChronicleSheet(entry.sheet));
@@ -681,7 +764,6 @@ export class HostEventRouter implements IHostEventRouter {
   private readonly sheetLastTrackedAiFloor = new Map<string, number>();
   private fillInFlight = false;
   private pendingFillRerun = false;
-  private pendingFillContext: { readonly epoch: EpochToken } | null = null;
   private pendingMutationReason: 'deleted' | 'swiped' | 'edited' | null = null;
   private readonly lastCompressedRowHashes = new Map<string, string>();
   private readonly processedFloors = new Map<string, ProcessedFloorRecord>();
@@ -814,6 +896,15 @@ export class HostEventRouter implements IHostEventRouter {
     this.onOptimizationApplied = handler ?? undefined;
   }
 
+  /** Drops the bootstrap blocked-entry-text cache (chat switch / worldbook write). */
+  private invalidateBlockedWorldbookEntryTexts(): void {
+    try {
+      this.completionCompat?.invalidateBlockedWorldbookEntryTexts?.();
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] Blocked entry-text invalidation failed: ${errorMessage(error)}`);
+    }
+  }
+
   private notify(level: RouterNoticeLevel, message: string, title: string): void {
     try {
       this.onNotice?.(level, message, title);
@@ -893,9 +984,34 @@ export class HostEventRouter implements IHostEventRouter {
     const ms = this.endedDebounceMs;
     return new Promise<void>(resolve => {
       let settled = false;
+      let platformHandle: unknown;
+      let hasPlatformHandle = false;
+      let adapterHandle: unknown;
+      let hasAdapterHandle = false;
+      const clearHandles = (): void => {
+        if (hasPlatformHandle) {
+          try {
+            globalThis.clearTimeout(platformHandle as ReturnType<typeof setTimeout>);
+          } catch {
+            // Already-fired handles are harmless to clear again.
+          }
+          hasPlatformHandle = false;
+        }
+        if (hasAdapterHandle && this.timerAdapter) {
+          try {
+            this.timerAdapter.clearTimeout(adapterHandle);
+          } catch {
+            // Adapter clear failures must never block settling the wait.
+          }
+          hasAdapterHandle = false;
+        }
+      };
       const finish = (): void => {
         if (settled) return;
         settled = true;
+        // Cancel the losing timer (early cancel via resolveWait included) so
+        // no stale handles leak into the next generation's debounce window.
+        clearHandles();
         resolve();
       };
       state.resolveWait = finish;
@@ -904,13 +1020,15 @@ export class HostEventRouter implements IHostEventRouter {
       // materialization-retry delay, and conflating the two would corrupt
       // retry budgeting/counting for callers that observe it.
       try {
-        globalThis.setTimeout(finish, ms);
+        platformHandle = globalThis.setTimeout(finish, ms);
+        hasPlatformHandle = true;
       } catch {
         finish();
       }
-      if (this.timerAdapter) {
+      if (this.timerAdapter && !settled) {
         try {
-          this.timerAdapter.setTimeout(finish, ms);
+          adapterHandle = this.timerAdapter.setTimeout(finish, ms);
+          hasAdapterHandle = true;
         } catch {
           // Platform timer path still settles the wait.
         }
@@ -1140,7 +1258,6 @@ export class HostEventRouter implements IHostEventRouter {
       this.sheetLastTrackedAiFloor.clear();
       this.lastCompressedRowHashes.clear();
       this.pendingFillRerun = false;
-      this.pendingFillContext = null;
       this.lastUserSendAt = 0;
       this.lastUserMessageIndex = -1;
       this.userSendIntentConsumed = false;
@@ -1152,6 +1269,13 @@ export class HostEventRouter implements IHostEventRouter {
 
       this.mvuGate?.resetChat(resolvedChatId);
       this.continuationBridge?.invalidateChat(resolvedChatId ?? undefined);
+      // Seed the optimization domain's chat scope so its original-text cache
+      // keys (`chatId::floorIndex`) line up with per-request chatIds.
+      const optimizationWithChat = this.optimization as IOptimizationDomain & {
+        handleChatChanged?: (chatId: string | null | undefined) => void;
+      };
+      optimizationWithChat.handleChatChanged?.(resolvedChatId);
+      this.invalidateBlockedWorldbookEntryTexts();
       this.completionCompat?.clearTurnInjections();
       this.host.setExtensionPrompt?.('udb_recall', '');
       this.host.setExtensionPrompt?.('udb_plot', '');
@@ -1302,7 +1426,11 @@ export class HostEventRouter implements IHostEventRouter {
       // consumed) likewise blocks planning/vector. Hosts that never recorded a
       // send intent keep the legacy direct-call behaviour.
       const freshUserSend = retryOfStoppedSend || this.isRecentUserSendIntent();
+      // Regenerate/swipe never go stale on a consumed/expired send intent:
+      // crossfire vector recall must still run for the prior user floor.
+      const isRegenerateOrSwipe = genType === 'regenerate' || genType === 'swipe';
       const staleRecordedSend = !retryOfStoppedSend
+        && !isRegenerateOrSwipe
         && this.hasUserSendEvidence()
         && !freshUserSend;
       const planningAllowed = !isReuseType || retryOfStoppedSend;
@@ -1370,7 +1498,13 @@ export class HostEventRouter implements IHostEventRouter {
           : '';
         const vectorQuery = lastIsUserFloor
           ? String(lastAtStart?.mes ?? '')
-          : String(pendingTextInBox || promptFallbackText);
+          : String(
+            pendingTextInBox
+            || (isRegenerateOrSwipe && !pendingTextInBox.trim()
+              ? findMostRecentUserFloorText(chatAtStart)
+              : '')
+            || promptFallbackText,
+          );
 
         beginDisguiseIfAllowed(SUMMARY_RECALL_PENDING_NOTICE, pendingTextInBox);
 
@@ -1505,11 +1639,11 @@ export class HostEventRouter implements IHostEventRouter {
               this.notify('warning', recallDetail.warning, '决策召回');
             }
             if (recallResult.formattedBlock.trim().length > 0) {
+              // `formattedBlock` already embeds `userInput` exactly once (see
+              // `buildDecisionRecallFinalMessage`) — never prepend it again.
               return {
                 action: 'planned',
-                finalMessage: userInput
-                  ? `${userInput}\n\n${recallResult.formattedBlock}`
-                  : recallResult.formattedBlock,
+                finalMessage: recallResult.formattedBlock,
               };
             }
             return { action: 'skipped' };
@@ -1691,6 +1825,13 @@ export class HostEventRouter implements IHostEventRouter {
       if (!userInputForAgent && lastIsUserFloor && typeof lastAtStart?.mes === 'string' && lastAtStart.mes.length > 0) {
         userInputForAgent = lastAtStart.mes;
       }
+      // Regenerate/swipe with an AI tail and an empty composer: recover the
+      // clean text of the most recent user floor so the agent approval key
+      // (`userFloorKey`, derived from this input) matches the original turn
+      // and the agent never runs an empty-input decision.
+      if (!userInputForAgent && isRegenerateOrSwipe && !lastIsUserFloor && !pendingTextInBox.trim()) {
+        userInputForAgent = findMostRecentUserFloorText(this.host.getChat());
+      }
 
       // ── Step 3: Agent worldbook control (supports manual worldbookScope) ──
       if (shouldRunAgent && isScopeActive()) {
@@ -1734,6 +1875,13 @@ export class HostEventRouter implements IHostEventRouter {
   }): Promise<void> {
     const capturedChatId = params.capturedChatId !== undefined ? params.capturedChatId : this.host.getChatId();
     const capturedIsolation = params.capturedIsolation ?? this.settings.getActiveIsolationCode();
+
+    // Never run an agent decision on an empty reuse-turn input: with no prior
+    // user floor to recover, the approval key could never match anyway.
+    if (params.reuseType && !params.userInput.trim()) {
+      params.extraMeta['agentSkipped'] = 'empty_user_input';
+      return;
+    }
 
     // Regenerate/swipe/continue: re-apply the previous turn's approvals for the
     // same chat/isolation/user-floor instead of losing every controlled entry.
@@ -2165,11 +2313,22 @@ export class HostEventRouter implements IHostEventRouter {
         }
         const recentContext = collectRecentMessages(chat.slice(0, floorIndex)).join('\n');
         const runOptimizationOnce = async (): Promise<string | null> => {
-          const optResult = await this.optimization.optimizeContent({
+          // Carry the chat scope explicitly so the optimization original-cache
+          // key (`chatId::floorIndex`) matches regardless of seeding order.
+          // (Typed via a widened local request: the shared contract omits
+          // `chatId`, the concrete domain honors it.)
+          const optRequest: {
+            messageId: string;
+            content: string;
+            recentContext: string;
+            chatId?: string;
+          } = {
             messageId: String(floorIndex),
             content: message.mes,
             recentContext,
-          });
+            chatId: this.host.getChatId() ?? undefined,
+          };
+          const optResult = await this.optimization.optimizeContent(optRequest);
           extraMeta['optimizationStatus'] = optResult.status;
           if (optResult.status !== 'ok' || !optResult.selectedContent) return null;
           return optResult.selectedContent;
@@ -2235,7 +2394,19 @@ export class HostEventRouter implements IHostEventRouter {
             extraMeta['fillSkipped'] = 'mvu_merged_duplicate';
             return;
           }
-          if (!isScopeCurrent()) return;
+          // A user stop (or gate invalidation / scope loss) during the MVU
+          // settle must abort the fill — never fill a stopped generation.
+          if (!isScopeCurrent() || this.wasStoppedByUser || gateRes.reason === 'invalidated') {
+            if (this.wasStoppedByUser) {
+              this.wasStoppedByUser = false;
+              extraMeta['fillSkipped'] = 'stopped_by_user';
+            } else if (gateRes.reason === 'invalidated') {
+              extraMeta['fillSkipped'] = 'mvu_gate_invalidated';
+            } else {
+              extraMeta['fillSkipped'] = 'epoch_stale_or_disposed';
+            }
+            return;
+          }
         }
         if (!isScopeCurrent()) return;
         if (!this.table.getSessionState().ready) {
@@ -2253,7 +2424,6 @@ export class HostEventRouter implements IHostEventRouter {
           // NEVER synthesize a full GENERATION_ENDED here: that would consume
           // the pairing queue entry of the next real generation.
           this.pendingFillRerun = true;
-          this.pendingFillContext = { epoch: capturedEpoch };
           extraMeta['fillSkipped'] = 'coalesced_into_inflight';
           return;
         }
@@ -2292,6 +2462,12 @@ export class HostEventRouter implements IHostEventRouter {
           extraMeta['fillSkipped'] = 'run_fill_batch_unavailable';
           return;
         }
+
+        // Snapshot chronicle entries BEFORE the fill mutates the catalog:
+        // background compression later diffs against this so a chat switch
+        // (or first fill) never batch-compresses the whole history.
+        const preFillChronicleEntries: ChronicleEntryInput[] =
+          extractChronicleCompressionData(this.table.getCatalog())?.entries ?? [];
 
         const controller = new AbortController();
         this.activeFillAbort = controller;
@@ -2360,6 +2536,7 @@ export class HostEventRouter implements IHostEventRouter {
                 isolationKey,
               });
               extraMeta['worldbookSynced'] = wbResult.ok;
+              this.invalidateBlockedWorldbookEntryTexts();
             }
 
             if (
@@ -2387,7 +2564,7 @@ export class HostEventRouter implements IHostEventRouter {
               && !this.disposed
               && this.epochGuard.isCurrent(capturedEpoch)
             ) {
-              void this.runBackgroundChronicleCompression(updatedCatalog, floorIndex, capturedEpoch);
+              void this.runBackgroundChronicleCompression(updatedCatalog, floorIndex, capturedEpoch, preFillChronicleEntries);
             }
           }
 
@@ -2411,7 +2588,6 @@ export class HostEventRouter implements IHostEventRouter {
           }
           if (this.pendingFillRerun && !this.disposed && this.epochGuard.isCurrent(capturedEpoch)) {
             this.pendingFillRerun = false;
-            this.pendingFillContext = null;
             // Fill-only rerun: re-materializes the latest floor and re-checks
             // eligibility/dedup, without touching the generation pairing queue.
             void this.executeGenerationEnded({
@@ -2467,25 +2643,27 @@ export class HostEventRouter implements IHostEventRouter {
     catalog: TableCatalog,
     floorIndex: number,
     capturedEpoch: EpochToken,
+    changedFrom?: readonly ChronicleEntryInput[],
   ): Promise<void> {
     if (!hasBatchUpdateRows(this.table)) return;
-    const chronicle = getSortedSheets(catalog).find(entry => isSummaryOrChronicleSheet(entry.sheet));
-    if (!chronicle || !Array.isArray(chronicle.sheet.content) || chronicle.sheet.content.length <= 1) {
-      return;
-    }
+    // ONLY the target chronicle body column of the compression sheet
+    // (`总体大纲` excluded) — never concatenate all columns into one cell.
+    const after = extractChronicleCompressionData(catalog);
+    if (!after) return;
 
-    const headers = chronicle.sheet.content[0] ?? [];
-    const candidates: { rowId: string; text: string; row: TableCellValue[] }[] = [];
-    for (let r = 1; r < chronicle.sheet.content.length; r += 1) {
-      const row = chronicle.sheet.content[r];
-      if (!Array.isArray(row)) continue;
-      const rowId = String(row[0] ?? '').trim();
-      if (!rowId) continue;
-      const text = row.slice(1).map(v => String(v ?? '').trim()).filter(Boolean).join('\n');
-      if (!text) continue;
-      if (this.lastCompressedRowHashes.get(rowId) === text) continue;
-      candidates.push({ rowId, text, row: row.slice() });
-    }
+    const uncompressed = after.entries.filter(entry => this.lastCompressedRowHashes.get(entry.rowId) !== entry.text);
+    // Diff against the pre-fill snapshot: only new/changed rows compress, so
+    // switching chats never batch-compresses the entire historical chronicle.
+    const changed = changedFrom
+      ? selectChangedChronicleEntries(changedFrom, uncompressed)
+      : uncompressed;
+    if (changed.length === 0) return;
+    const candidates = changed
+      .map(entry => {
+        const row = after.rowByRowId.get(entry.rowId);
+        return row ? { rowId: entry.rowId, text: entry.text, row } : null;
+      })
+      .filter((c): c is { rowId: string; text: string; row: TableCellValue[] } => c !== null);
     if (candidates.length === 0) return;
 
     const capturedChatId = this.host.getChatId();
@@ -2501,32 +2679,54 @@ export class HostEventRouter implements IHostEventRouter {
       && this.settings.getActiveIsolationCode() === capturedIsolation;
 
     try {
-      const res = await this.optimization.compressChronicleEntries({
+      const currentTextByRowId: Record<string, string> = {};
+      for (const entry of after.entries) {
+        currentTextByRowId[entry.rowId] = entry.text;
+      }
+      // Widened local request: the shared contract omits `changedFrom` /
+      // `currentTextByRowId`, the concrete domain honors both.
+      const compressRequest: {
+        entries: ChronicleEntryInput[];
+        signal: AbortSignal;
+        changedFrom?: readonly ChronicleEntryInput[];
+        currentTextByRowId?: Readonly<Record<string, string>>;
+      } = {
         entries: candidates.map(c => ({ rowId: c.rowId, text: c.text })),
         signal: controller.signal,
-      });
+        ...(changedFrom ? { changedFrom } : {}),
+        currentTextByRowId,
+      };
+      const res = await this.optimization.compressChronicleEntries(compressRequest);
       if (res.status !== 'ok' || res.outputs.length === 0) return;
       if (!isCurrent()) return;
 
-      const textColIdx = headers.findIndex(h => /纪要|摘要|内容|summary|chronicle/i.test(String(h ?? '')));
-      const targetCol = textColIdx >= 1 ? textColIdx : Math.min(1, Math.max(1, headers.length - 1));
+      // Re-verify against the FRESH catalog right before write-back:
+      // concurrent edits win and stale outputs are dropped. Write back ONLY
+      // to the target chronicle column, preserving every other cell.
+      const fresh = extractChronicleCompressionData(this.table.getCatalog()) ?? after;
+      const freshCurrentTextByRowId: Record<string, string> = {};
+      for (const entry of fresh.entries) {
+        freshCurrentTextByRowId[entry.rowId] = entry.text;
+      }
+      const verified = selectVerifiedCompressionOutputs({
+        entries: candidates.map(c => ({ rowId: c.rowId, text: c.text })),
+        outputs: res.outputs,
+        currentTextByRowId: freshCurrentTextByRowId,
+      });
       const updates: { rowId: string; values: TableCellValue[] }[] = [];
       const appliedHashes: Array<{ rowId: string; hash: string }> = [];
-      for (const out of res.outputs) {
-        if (!out.auditPassed) continue;
+      for (const out of verified) {
         const candidate = candidates.find(c => c.rowId === out.rowId);
         if (!candidate) continue;
-        const nextRow = candidate.row.slice();
-        nextRow[targetCol] = out.compressedText;
+        const baseRow = fresh.rowByRowId.get(out.rowId) ?? candidate.row;
+        const nextRow = baseRow.slice();
+        nextRow[after.targetCol] = out.compressedText;
         updates.push({ rowId: out.rowId, values: nextRow });
-        appliedHashes.push({
-          rowId: out.rowId,
-          hash: nextRow.slice(1).map(v => String(v ?? '').trim()).filter(Boolean).join('\n'),
-        });
+        appliedHashes.push({ rowId: out.rowId, hash: out.compressedText });
       }
       if (updates.length > 0) {
         if (!isCurrent()) return;
-        await this.table.batchUpdateRows(chronicle.sheetKey, updates, floorIndex);
+        await this.table.batchUpdateRows(after.sheetKey, updates, floorIndex);
         // Only record compressed hashes once the batch actually landed.
         for (const applied of appliedHashes) {
           this.lastCompressedRowHashes.set(applied.rowId, applied.hash);
@@ -2581,7 +2781,6 @@ export class HostEventRouter implements IHostEventRouter {
       this.processedFloors.clear();
       this.lastAiFloorSignature = null;
       this.pendingFillRerun = false;
-      this.pendingFillContext = null;
 
       const loadSpan = this.tracer.startSpan(
         'table.load_chat_session',
@@ -2615,6 +2814,7 @@ export class HostEventRouter implements IHostEventRouter {
     const catalog = this.table.getCatalog();
     if (!hasAnySheetRows(catalog)) {
       await this.worldbook.deleteAllGeneratedEntries(targetBook, isolationKey);
+      this.invalidateBlockedWorldbookEntryTexts();
       return;
     }
     if (catalog) {
@@ -2622,6 +2822,7 @@ export class HostEventRouter implements IHostEventRouter {
         isolationKey,
         ...(options?.suppressInGreeting !== undefined ? { suppressInGreeting: options.suppressInGreeting } : {}),
       });
+      this.invalidateBlockedWorldbookEntryTexts();
     }
   }
 

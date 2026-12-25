@@ -320,9 +320,11 @@ function assignLegacyPresetIds(settings: Record<string, unknown>): PresetIdAssig
 
       let assignedId: string;
       const mirroredId = collectionIndex > 0 ? byIdentity.get(identityKey) : undefined;
-      if (mirroredId && !previousId) {
+      if (mirroredId && (!previousId || previousId === mirroredId)) {
         // Sections mirror collections carry copies of the same presets:
         // reuse the id assigned in the primary collection for consistency.
+        // Half-migrated configs already share that id in both collections —
+        // preserve it instead of rewriting the mirror to a suffixed variant.
         assignedId = mirroredId;
       } else if (previousId && !usedIds.has(previousId)) {
         assignedId = previousId;

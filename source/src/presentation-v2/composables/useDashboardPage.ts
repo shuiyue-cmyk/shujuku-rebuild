@@ -668,9 +668,12 @@ export function useDashboardPage(): DashboardPageState {
     const bridge = getUiBridge();
     const profile = bridge?.runtime.services.settings.getActiveProfile();
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
+    // Per-chat isolation: without a bridge there is no chat-scoped flight
+    // state to read, so report disabled instead of falling back to the
+    // global sections.flightMode value.
     const flightEnabled = bridge
       ? bridge.runtime.services.table.getFlightModeState().enabled === true
-      : readSectionBool('flightMode', 'enabled', false);
+      : false;
     const uiPrefsRaw = readSectionFromSettings<unknown>('uiPreferences', undefined);
     const uiPrefsObj = uiPrefsRaw && typeof uiPrefsRaw === 'object' && !Array.isArray(uiPrefsRaw)
       ? (uiPrefsRaw as Record<string, unknown>)

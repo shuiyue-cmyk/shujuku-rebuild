@@ -25,6 +25,7 @@ import {
 import { usePlotWorldbookAgentControl } from '../../src/presentation-v2/composables/usePlotWorldbookAgentControl';
 import {
   buildWorldbookEntryDisplayView_ACU,
+  isWorldbookEntryBlockedByDefault_ACU,
   readAgentSnapshotFromSettings,
   resolveWorldbookEntryTakeoverState_ACU,
   toNumericWorldbookUid,
@@ -658,5 +659,190 @@ describe('w4b worldbook/agent/favorites regressions', () => {
     expect(b).not.toBe(0);
     expect(a).not.toBe(b);
     expect(toNumericWorldbookUid('uid-abc')).toBe(a);
+  });
+
+  it('P1-11: overwrite sends existing UIDs via set and new UIDs via create (TavernHelper drops unknown UIDs in set)', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: '主书', additional: [] },
+      books: {
+        '战斗书': [
+          makeEntry({ uid: 1, comment: '正文', content: '源的新正文' }),
+          makeEntry({ uid: 2, comment: '新增条目', content: '源的新增正文' }),
+        ],
+        '战斗书-艾琳': [
+          makeEntry({ uid: 1, comment: '正文', content: '副本旧正文' }),
+          makeEntry({ uid: 99, comment: '已删条目', content: '源书已不存在' }),
+        ],
+      },
+    });
+    const { bindWorldbookToCharacter } = patchFavoriteHost(host, state);
+    // TavernHelper semantics: setLorebookEntries only updates UIDs that
+    // already exist in the target book; unknown UIDs are silently dropped.
+    const originalCreateWorldbookEntries = host.createWorldbookEntries;
+    const setWorldbookEntries = vi.fn(async (bookName: string, updates: readonly WorldbookEntryRecord[]): Promise<boolean> => {
+      const list = state.books.get(bookName);
+      if (!list) return false;
+      const next = list.slice();
+      for (const upd of updates) {
+        const idx = next.findIndex(e => String(e.uid) === String(upd.uid));
+        if (idx >= 0) {
+          next[idx] = {
+            ...upd,
+            keys: upd.keys.slice(),
+            secondaryKeys: upd.secondaryKeys.slice(),
+            ...(upd.raw ? { raw: { ...upd.raw } } : {}),
+          };
+        }
+      }
+      state.books.set(bookName, next);
+      return true;
+    });
+    const createWorldbookEntries = vi.fn(async (bookName: string, entries: readonly Partial<WorldbookEntryRecord>[]): Promise<boolean> =>
+      originalCreateWorldbookEntries(bookName, entries));
+    Object.assign(host, { setWorldbookEntries, createWorldbookEntries });
+
+    const settings = createMockSettings({ favoriteWorldbooks: ['战斗书'] });
+    const worldbook = new WorldbookDomainService({ host, settings });
+    bindBridge(host, settings, worldbook);
+    dialogHarness.choose.mockResolvedValue('overwrite');
+
+    const favorites = useFavoriteWorldbooks({ skillifyBooks: async () => true });
+    await favorites.refresh();
+    favorites.toggleSelected('战斗书', true);
+    const ok = await favorites.mountSelected();
+
+    expect(ok).toBe(true);
+    expect(setWorldbookEntries).toHaveBeenCalledTimes(1);
+    expect((setWorldbookEntries.mock.calls[0]?.[1] ?? []).map(e => e.uid)).toEqual([1]);
+    expect(createWorldbookEntries).toHaveBeenCalledTimes(1);
+    expect((createWorldbookEntries.mock.calls[0]?.[1] ?? []).map(e => e.uid)).toEqual([2]);
+    const target = state.books.get('战斗书-艾琳') ?? [];
+    expect(target.map(e => e.uid)).toEqual([1, 2]);
+    expect(target.find(e => e.uid === 1)?.content).toBe('源的新正文');
+    expect(target.find(e => e.uid === 2)?.content).toBe('源的新增正文');
+    expect(bindWorldbookToCharacter).toHaveBeenCalledWith('战斗书-艾琳');
+
+    worldbook.dispose();
+  });
+
+  it('P1-11: overwrite fails loudly when creating newly added entries fails', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: '主书', additional: [] },
+      books: {
+        '战斗书': [
+          makeEntry({ uid: 1, comment: '正文', content: '源的新正文' }),
+          makeEntry({ uid: 2, comment: '新增条目', content: '源的新增正文' }),
+        ],
+        '战斗书-艾琳': [makeEntry({ uid: 1, comment: '正文', content: '副本旧正文' })],
+      },
+    });
+    const { bindWorldbookToCharacter } = patchFavoriteHost(host, state);
+    state.failCreateWorldbook = true;
+    const settings = createMockSettings({ favoriteWorldbooks: ['战斗书'] });
+    const worldbook = new WorldbookDomainService({ host, settings });
+    bindBridge(host, settings, worldbook);
+    dialogHarness.choose.mockResolvedValue('overwrite');
+
+    const toast = useToastStore();
+    const warningSpy = vi.spyOn(toast, 'warning');
+
+    const favorites = useFavoriteWorldbooks({ skillifyBooks: async () => true });
+    await favorites.refresh();
+    favorites.toggleSelected('战斗书', true);
+    const ok = await favorites.mountSelected();
+
+    expect(ok).toBe(false);
+    expect(bindWorldbookToCharacter).not.toHaveBeenCalled();
+    expect(warningSpy).toHaveBeenCalledWith(expect.stringContaining('覆盖副本世界书失败'), expect.anything());
+    expect(state.books.get('战斗书-艾琳')?.map(e => e.uid)).toEqual([1]);
+
+    worldbook.dispose();
+  });
+
+  it('P1-12: Skill/Takeover metadata mentioning blocked words does not falsely block a clean entry', () => {
+    const skilled = embedSkillMeta('普通条目', {
+      version: 1,
+      skillName: '普通条目',
+      summary: '规则与状态说明（含 status/ruless 词）',
+      triggers: ['状态', '规则'],
+      updatedAt: 1000,
+      updatedBy: 'ai',
+    });
+    expect(isWorldbookEntryBlockedByDefault_ACU(makeEntry({ uid: 1, comment: skilled }))).toBe(false);
+
+    const takenOver = embedTakeoverMeta('普通条目', {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: false,
+      originalKeys: ['状态', '规则'],
+      takenOverAt: 2000,
+    });
+    expect(isWorldbookEntryBlockedByDefault_ACU(makeEntry({ uid: 2, comment: takenOver }))).toBe(false);
+
+    // Positive controls: blocked words in the visible entry name still block,
+    // even when the entry also carries (clean) Skill metadata.
+    expect(isWorldbookEntryBlockedByDefault_ACU(makeEntry({ uid: 3, comment: '规则条目' }))).toBe(true);
+    const blockedSkilled = embedSkillMeta('状态条目', {
+      version: 1,
+      skillName: '状态条目',
+      summary: '干净摘要',
+      triggers: ['干净'],
+      updatedAt: 1000,
+      updatedBy: 'ai',
+    });
+    expect(isWorldbookEntryBlockedByDefault_ACU(makeEntry({ uid: 4, comment: blockedSkilled }))).toBe(true);
+    expect(isWorldbookEntryBlockedByDefault_ACU(makeEntry({ uid: 5, comment: '普通条目' }))).toBe(false);
+  });
+
+  it('P2-17: multi-book Skillify breaks out of the book loop when a book truncates', async () => {
+    const { host, state } = createMockHost({
+      binding: { primary: 'BookA', additional: [] },
+      books: {
+        BookA: [
+          makeEntry({ uid: 1, comment: 'A一', content: 'A正文一' }),
+          makeEntry({ uid: 2, comment: 'A二', content: 'A正文二' }),
+          makeEntry({ uid: 3, comment: 'A三', content: 'A正文三' }),
+        ],
+        BookB: [
+          makeEntry({ uid: 1, comment: 'B一', content: 'B正文一' }),
+          makeEntry({ uid: 2, comment: 'B二', content: 'B正文二' }),
+        ],
+      },
+    });
+    const settings = createMockSettings({
+      [AGENT_WORLDBOOK_CONTROL_SECTION_KEY]: {
+        mode: 'disabled',
+        enabled: false,
+        worldbookScope: { source: 'manual', manualSelection: ['BookA', 'BookB'] },
+        contextSettings: {
+          skillifyMaxEntries: 2,
+          skillifyContentPreviewLimit: 1200,
+          agentAiMaxRetries: 1,
+        },
+      },
+    });
+    const { aiGateway, requests } = createMockAiGateway(async () =>
+      JSON.stringify({ skillName: '自动技能', summary: '自动摘要', triggers: ['触发词'] }));
+    const worldbook = new WorldbookDomainService({ host, settings, aiGateway, clock: { now: () => 9000 } });
+    bindBridge(host, settings, worldbook);
+    const skillifySpy = vi.spyOn(worldbook, 'skillifyEntries');
+
+    const control = usePlotWorldbookAgentControl();
+    await control.retryInitialization();
+    await control.skillifyAll();
+
+    // BookA hit the batch cap (2 of 3): BookB must not be scanned at all.
+    expect(skillifySpy.mock.calls.map(call => call[0])).toEqual(['BookA']);
+    expect(requests).toHaveLength(2);
+    expect(control.skillifyBatchStats.value).toMatchObject({ remaining: 1, truncated: true });
+    expect(control.skillifyCursor.value).toEqual({ bookName: 'BookA', uid: '2' });
+    expect(state.books.get('BookA')?.find(e => e.uid === 1)?.comment).toContain('自动摘要');
+    expect(state.books.get('BookA')?.find(e => e.uid === 2)?.comment).toContain('自动摘要');
+    expect(state.books.get('BookA')?.find(e => e.uid === 3)?.comment).toBe('A三');
+    expect(state.books.get('BookB')?.find(e => e.uid === 1)?.comment).toBe('B一');
+    expect(state.books.get('BookB')?.find(e => e.uid === 2)?.comment).toBe('B二');
+
+    worldbook.dispose();
   });
 });

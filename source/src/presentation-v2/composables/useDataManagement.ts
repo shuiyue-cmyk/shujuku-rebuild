@@ -927,8 +927,8 @@ export function useDataManagement() {
         // as-is (same-profile roundtrip). A new preset is only minted when
         // the name is unknown here (cross-profile legacy restore) or when
         // the checkpoint template is a custom one with no override name.
-        const overrideUsable = intendedOverride !== null && libraryHas(intendedOverride);
-        if (!overrideUsable || (intendedOverride === null && !sameAsGlobal)) {
+        const needsMintPreset = intendedOverride !== null ? !libraryHas(intendedOverride) : !sameAsGlobal;
+        if (needsMintPreset) {
           const baseName = intendedOverride || checkpoint.templateSnapshot?.presetName?.trim() || '恢复的模板';
           const uniqueName = ensureUniqueCheckpointPresetName(
             baseName,

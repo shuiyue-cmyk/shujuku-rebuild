@@ -1035,24 +1035,66 @@ export function useFormFillSettings(): FormFillSettingsState {
     const wasDefault = promptTemplateMode.value === "default";
     const previous = nativeToolsEnabled.value;
     const previousSegments = promptSegments.value;
+    const previousDirty = promptDirty.value;
     const next = value === true;
-    nativeToolsEnabled.value = next;
-    writeFormFillPatch(
-      { tableFillNativeToolsEnabled: next },
-      {
-        onFailure: (text) => {
-          nativeToolsEnabled.value = previous;
-          if (wasDefault) {
-            promptSegments.value = previousSegments;
-          }
-          message.value = { kind: "error", text, scope: "settings" };
-          toast.error(text, { muteable: false });
-        },
-      },
-    );
-    // 仍用默认提示词时跟随切换到对应默认主段；用户改写过的提示词原样保留。
+    // 仍用默认提示词时，把目标开关对应的默认主段直接算出并随本次 patch 一起
+    // 落盘（按 `next` 取默认，不依赖写入后的 overlay 回读）；用户改写过的
+    // 提示词原样保留。落盘形态与 savePrompt 一致：工具版默认主段不得写进
+    // charCardPrompt，故开启方向持久化为正文版默认主段，编辑器仍展示工具版。
+    const nextSegments = wasDefault
+      ? currentDefaultPromptSegmentsFor(next)
+      : previousSegments;
+    const patch: FormFillPatchInput = { tableFillNativeToolsEnabled: next };
     if (wasDefault) {
-      promptSegments.value = currentDefaultPromptSegments();
+      const prepared = preparePromptForSave(nextSegments);
+      let persistedSegments = prepared;
+      if (next) {
+        const bodyDefaultMain = currentDefaultPromptSegmentsFor(false).find(
+          (segment: FormFillPromptSegment) => segment.mainSlot === "A" || segment.isMain,
+        );
+        const toolDefaultMain = currentDefaultPromptSegmentsFor(true).find(
+          (segment: FormFillPromptSegment) => segment.mainSlot === "A" || segment.isMain,
+        );
+        const mainIndex = prepared.findIndex(
+          (segment: FormFillPromptSegment) => segment.mainSlot === "A" || segment.isMain,
+        );
+        const mainSegment = mainIndex >= 0 ? prepared[mainIndex] : undefined;
+        if (
+          bodyDefaultMain
+          && toolDefaultMain
+          && mainSegment
+          && mainSegment.content === String(toolDefaultMain.content ?? "")
+        ) {
+          persistedSegments = prepared.map((segment, index) =>
+            index === mainIndex ? { ...bodyDefaultMain } : segment,
+          );
+        }
+      }
+      patch.charCardPrompt = clone(persistedSegments);
+    }
+    const result = writeFormFillPatch(patch, {
+      onFailure: (text) => {
+        nativeToolsEnabled.value = previous;
+        if (wasDefault) {
+          promptSegments.value = previousSegments;
+          promptDirty.value = previousDirty;
+        }
+        message.value = { kind: "error", text, scope: "settings" };
+        toast.error(text, { muteable: false });
+      },
+    });
+    // Synchronous failure (e.g. no bridge) never reaches onFailure: roll
+    // back before applying anything and report instead of claiming success.
+    if (!result.ok) {
+      nativeToolsEnabled.value = previous;
+      promptSegments.value = previousSegments;
+      promptDirty.value = previousDirty;
+      message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
+      return;
+    }
+    nativeToolsEnabled.value = next;
+    if (wasDefault) {
+      promptSegments.value = nextSegments;
       promptDirty.value = false;
     }
     message.value = null;

@@ -140,8 +140,21 @@ export function createDataAdminApi(
         });
         if (!res.ok) {
           logPublicApiError('resetAllDefaults', res.error ?? 'settings write failed');
+          return false;
         }
-        return res.ok;
+        // Synchronize the in-memory catalog with the reset settings, exactly
+        // like `resetTemplate`: apply the built-in default template so the
+        // visible tables reset too. API presets/keys above are untouched.
+        try {
+          const parsed: unknown = JSON.parse(DEFAULT_TABLE_TEMPLATE_JSON);
+          if (isPlainRecord(parsed)) {
+            const catalog = createMinimalCatalogFromRaw(parsed);
+            await applyTemplateCatalogToTable(services, catalog, true);
+          }
+        } catch (error) {
+          logPublicApiError('resetAllDefaults.applyDefaultTemplate', error);
+        }
+        return true;
       } catch (error) {
         logPublicApiError('resetAllDefaults', error);
         return false;

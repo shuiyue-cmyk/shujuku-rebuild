@@ -230,22 +230,18 @@ async function extensionMain(): Promise<void> {
           const uiId = uiLogIdMap.get(event.logId);
           if (uiId === undefined) return;
           uiLogIdMap.delete(event.logId);
-          // Cross-wave contract (W1-E domain/ai): the finish event may carry
-          // `responseText` / `responseToolCalls`; forward them when present.
-          // Until the gateway emits them, `responseRawText` holds the parsed
-          // content, so it doubles as the reply-text fallback for previews.
-          const finishRec = event as unknown as Record<string, unknown>;
-          const responseToolCallsRaw = finishRec['responseToolCalls'];
+          // The typed finish event carries `responseText` /
+          // `responseToolCalls`; forward them when present, with
+          // `responseRawText` as the reply-text fallback for previews.
+          const responseToolCallsRaw = event.responseToolCalls;
           const responseText =
-            typeof finishRec['responseText'] === 'string'
-              ? (finishRec['responseText'] as string)
-              : event.responseRawText;
+            typeof event.responseText === 'string' ? event.responseText : event.responseRawText;
           apiCallLogStore.finish(uiId, {
             status: event.status,
             ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
             ...(responseText !== undefined ? { responseText } : {}),
             ...(Array.isArray(responseToolCallsRaw)
-              ? { responseToolCalls: responseToolCallsRaw as unknown as ApiCallToolCall[] }
+              ? { responseToolCalls: responseToolCallsRaw }
               : {}),
             ...(event.responseRawText !== undefined ? { responseRawText: event.responseRawText } : {}),
             ...(event.reasoningText !== undefined ? { reasoningText: event.reasoningText } : {}),

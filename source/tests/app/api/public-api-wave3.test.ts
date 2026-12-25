@@ -511,6 +511,57 @@ describe('W3-B public API fixes', () => {
     expect(settings.getSnapshot().templatePresets['测试模板']).toBeDefined();
   });
 
+  it('P2-21c resetAllDefaults resets the in-memory catalog to the default template while preserving API presets/keys', async () => {
+    const harness = await createTestHarness();
+    disposers.push(harness.cleanup);
+    await harness.seedInitialCatalog();
+    const created = createAutoCardUpdaterApi(harness.services);
+    disposers.push(() => created.dispose());
+    const api = created.api;
+    const settings = harness.services.settings;
+
+    const preset = createDefaultApiPreset({
+      id: 'preset_catalog',
+      name: 'CatalogPreset',
+      endpoint: 'https://example.invalid/v1',
+      apiKey: 'sk-CATALOG-KEY-456',
+      model: 'test-model',
+    });
+    expect((await settings.upsertApiPreset(preset)).ok).toBe(true);
+    await settings.withWrite(draft => {
+      const profile = draft.profiles[''];
+      if (!profile) return;
+      profile.activeApiPresetId = 'preset_catalog';
+      profile.autoFill = { ...profile.autoFill, floorThreshold: 99, batchSize: 9 };
+      profile.activeTemplatePresetName = '自定义模板';
+      draft.customTemplates[''] = '{"sheet_x":{}}';
+    });
+    expect(harness.services.table.getCatalog()?.['sheet_chars']).toBeDefined();
+
+    expect(await api.resetAllDefaults()).toBe(true);
+
+    // In-memory catalog synchronized with the reset (same as resetTemplate):
+    // the seeded custom sheets are gone and the built-in default sheets apply.
+    const catalog = harness.services.table.getCatalog();
+    const keys = Object.keys(catalog ?? {}).filter(k => k.startsWith('sheet_'));
+    expect(keys).not.toContain('sheet_chars');
+    expect(keys).not.toContain('sheet_extra');
+    expect(keys).toContain('sheet_dCudvUnH');
+    expect(keys.length).toBeGreaterThanOrEqual(8);
+    const exported = api.exportTableAsJson() as TableCatalog;
+    expect(Object.keys(exported).filter(k => k.startsWith('sheet_'))).toContain('sheet_dCudvUnH');
+
+    // Credentials and the active preset binding survive untouched.
+    const profile = settings.getActiveProfile();
+    expect(profile.apiPresets).toHaveLength(1);
+    expect(profile.apiPresets[0]?.apiKey).toBe('sk-CATALOG-KEY-456');
+    expect(profile.activeApiPresetId).toBe('preset_catalog');
+    expect(profile.autoFill.floorThreshold).toBe(3);
+    expect(profile.autoFill.batchSize).toBe(3);
+    expect(profile.activeTemplatePresetName).toBe('');
+    expect(settings.getSnapshot().customTemplates['']).toBeUndefined();
+  });
+
   it('Agent APIs round-trip through agentWorldbookControl + agentPromptTemplateDefaults (no dead agentPromptConfig key)', async () => {
     const harness = await createTestHarness();
     disposers.push(harness.cleanup);

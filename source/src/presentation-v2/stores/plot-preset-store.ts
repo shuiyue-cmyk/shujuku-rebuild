@@ -470,7 +470,12 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         // Chat scope only: mirror via the domain chat-binding setter, which
         // never touches the global default. Never call the global
         // setActivePreset here (it would overwrite lastUsedPresetName).
-        await syncChatBindingToDomain(normalized, chatKey);
+        const synced = await syncChatBindingToDomain(normalized, chatKey);
+        if (!synced) {
+          useToastStore().error('剧情推进绑定已保存，但运行时同步失败。', { muteable: false });
+          this.refreshFromSettings();
+          return false;
+        }
         this.refreshFromSettings();
         // refreshFromSettings recomputes from bindings+default; guard the
         // cleared-binding case so the UI deterministically follows global.

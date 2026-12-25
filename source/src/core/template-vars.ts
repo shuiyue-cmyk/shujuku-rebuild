@@ -1611,7 +1611,12 @@ export function evaluateDbSqlVariables(
       const ch = text[i]!;
       if (quote) {
         if (ch === quote && text[i - 1] !== '\\') {
-          quote = null;
+          // SQL doubled-quote escape (`''` / `""`): stay inside the string.
+          if (text[i + 1] === quote) {
+            i += 1;
+          } else {
+            quote = null;
+          }
         }
         continue;
       }
@@ -1833,19 +1838,187 @@ function evaluateDbSubCondition(rest: string, options: IfBlockEvalOptions): bool
   return isTruthyValue(evalRes.value);
 }
 
+interface SqlTopLevelComparison {
+  readonly index: number;
+  readonly opLength: number;
+  readonly operator: string;
+  /** Top-level SQL clause the operator sits in (`SELECT` until `FROM` is seen). */
+  readonly clause: string;
+  /** Earlier top-level comparisons already seen within the same clause. */
+  readonly earlierInClause: number;
+  /** A top-level `AND`/`OR` appeared earlier within the same clause. */
+  readonly connectiveBefore: boolean;
+}
+
+/**
+ * Finds every comparison operator at paren/bracket depth 0 outside SQL
+ * quotes (`''` doubling honored) and comments, tagged with the top-level
+ * clause it sits in. Full-width operators are normalized to their ASCII
+ * forms (`=`/`===` normalize to `==`).
+ */
+function findAllTopLevelSqlComparisons(sql: string): SqlTopLevelComparison[] {
+  const fullWidthOps: ReadonlyArray<readonly [string, string]> = [
+    ['\uFF1E\uFF1D', '>='],
+    ['\u2265', '>='],
+    ['\uFF1C\uFF1D', '<='],
+    ['\u2266', '<='],
+    ['\u2264', '<='],
+    ['\u2260', '!='],
+    ['\uFF1D\uFF1D', '=='],
+    ['\uFF1E', '>'],
+    ['\uFF1C', '<'],
+    ['\uFF1D', '=='],
+  ];
+  const asciiOps = ['>=', '<=', '!=', '===', '==', '<>', '>', '<', '='] as const;
+  const clauseKeywords: ReadonlySet<string> = new Set(['FROM', 'WHERE', 'HAVING', 'GROUP', 'ORDER', 'LIMIT']);
+  const results: SqlTopLevelComparison[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  let clause = 'SELECT';
+  let comparisonsInClause = 0;
+  let connectiveInClause = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (quote) {
+      if (ch === quote && sql[i - 1] !== '\\') {
+        if (sql[i + 1] === quote) i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i + 2);
+      i = nl < 0 ? sql.length : nl;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      i = close < 0 ? sql.length : close + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0) continue;
+    if (/[A-Za-z_]/.test(ch)) {
+      let wordEnd = i + 1;
+      while (wordEnd < sql.length && /[A-Za-z0-9_]/.test(sql[wordEnd]!)) wordEnd += 1;
+      const word = sql.slice(i, wordEnd).toUpperCase();
+      if (clauseKeywords.has(word)) {
+        clause = word;
+        comparisonsInClause = 0;
+        connectiveInClause = false;
+      } else if (word === 'AND' || word === 'OR') {
+        connectiveInClause = true;
+      }
+      i = wordEnd - 1;
+      continue;
+    }
+    let matched: string | null = null;
+    let normalized = '';
+    for (const [fw, fwNorm] of fullWidthOps) {
+      if (sql.startsWith(fw, i)) {
+        matched = fw;
+        normalized = fwNorm;
+        break;
+      }
+    }
+    if (!matched) {
+      for (const op of asciiOps) {
+        if (sql.startsWith(op, i)) {
+          matched = op;
+          normalized = op === '=' || op === '===' ? '==' : op;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      results.push({
+        index: i,
+        opLength: matched.length,
+        operator: normalized,
+        clause,
+        earlierInClause: comparisonsInClause,
+        connectiveBefore: connectiveInClause,
+      });
+      comparisonsInClause += 1;
+      i += matched.length - 1;
+    }
+  }
+  return results;
+}
+
+/** True when `rhs` is a single literal/bare-word token suitable for `compareValues`. */
+function isSimpleSqlComparisonRhs(rhsRaw: string): boolean {
+  const rhs = rhsRaw.trim();
+  if (!rhs) return false;
+  if (/^'(?:[^']|'')*'$/.test(rhs) || /^"(?:[^"]|"")*"$/.test(rhs)) return true;
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(rhs)) return true;
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(rhs);
+}
+
+const SQL_QUERY_START_RE = /^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*\(?\s*(?:SELECT|WITH)\b/i;
+
 function evaluateSqlSubCondition(rest: string, options: IfBlockEvalOptions): boolean {
   const logger = options.logger ?? NOOP_LOGGER;
   if (!options.engine || !options.nameMapper || !options.ctx) {
     logger.warn('[template-vars] sql condition requires engine, nameMapper, and ctx');
     return false;
   }
-  const evalRes = executeRawReadOnlySql(rest.trim(), {
+  const sqlOptions: DbSqlEvalOptions = {
     engine: options.engine,
     nameMapper: options.nameMapper,
     ctx: options.ctx,
     logger,
     rng: options.rng,
-  });
+  };
+  const trimmed = rest.trim();
+
+  // Trailing-comparison form (`sql:SELECT ... > 1`): split the LAST
+  // eligible top-level comparison whose LHS is a complete, executable SQL
+  // query and whose RHS is a single literal token, then compare via
+  // `compareValues`. Eligibility by clause keeps genuine SQL comparisons
+  // intact:
+  // - `FROM`/`LIMIT`: a comparison there can only be the trailing one
+  //   (`FROM t > 1`, `LIMIT 1 > 0`) — always eligible.
+  // - `WHERE`/`HAVING`: only a chained comparison (an earlier comparison in
+  //   the same clause, with no `AND`/`OR` in between) is trailing
+  //   (`WHERE row_id = 1 > 50`, `WHERE hp > 50 == 1`); a lone
+  //   `WHERE hp > 50` belongs to the SQL and keeps whole-SQL truthiness.
+  // - `SELECT`/`GROUP`/`ORDER`: never trailing.
+  const candidates = findAllTopLevelSqlComparisons(trimmed);
+  const isEligibleTrailing = (cand: SqlTopLevelComparison): boolean => {
+    if (cand.clause === 'FROM' || cand.clause === 'LIMIT') return true;
+    if (cand.clause === 'WHERE' || cand.clause === 'HAVING') {
+      return cand.earlierInClause > 0 && !cand.connectiveBefore;
+    }
+    return false;
+  };
+  for (let c = candidates.length - 1; c >= 0; c -= 1) {
+    const cand = candidates[c]!;
+    if (!isEligibleTrailing(cand)) continue;
+    const lhs = trimmed.slice(0, cand.index).trim();
+    const rhs = trimmed
+      .slice(cand.index + cand.opLength)
+      .trim()
+      .replace(/;+\s*$/, '');
+    if (!lhs || !isSimpleSqlComparisonRhs(rhs)) continue;
+    if (!SQL_QUERY_START_RE.test(lhs)) continue;
+    const lhsRes = executeRawReadOnlySql(lhs, sqlOptions);
+    if (!lhsRes.ok) continue;
+    return compareValues(lhsRes.value, cand.operator, rhs);
+  }
+
+  const evalRes = executeRawReadOnlySql(trimmed, sqlOptions);
   if (!evalRes.ok) {
     logger.warn('[template-vars] sql condition failed:', evalRes.error);
     return false;

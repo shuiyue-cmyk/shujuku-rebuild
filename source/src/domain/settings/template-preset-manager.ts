@@ -169,6 +169,44 @@ function isCredentialFieldKey(key: string): boolean {
   return false;
 }
 
+/** True for request-body field keys (`custom_include_body`, `bodyParams`, `extraBody`, `requestBody`, …). */
+export function isBodyFieldKey(key: string): boolean {
+  const normalized = normalizeKeyForMatch(key);
+  return normalized.endsWith('body') || normalized.endsWith('bodyparams');
+}
+
+/**
+ * Scrubs credential-like values embedded in a request-body string: JSON
+ * bodies are deep-redacted and re-serialized; non-JSON bodies (YAML-ish
+ * `key: value` lines, header-like text, truncated JSON) get a regex
+ * fallback that blanks values of credential-like keys while leaving all
+ * other text untouched.
+ */
+export function scrubBodyText(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return JSON.stringify(redactSecretsDeep<unknown>(parsed));
+    } catch {
+      // Fall through to the regex fallback for malformed/partial JSON.
+    }
+  }
+  const isSecretKey = (key: string): boolean =>
+    isCredentialFieldKey(key) || isCredentialHeaderName(key);
+  const valuePattern = String.raw`(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:Bearer|Basic)\s+[^\s,;\]}]+|[^\s,;\]}]+)`;
+  let scrubbed = text.replace(
+    new RegExp(String.raw`(["'])([^"']+)\1(\s*[:=]\s*)(${valuePattern})`, 'gi'),
+    (match, quote: string, key: string, sep: string) =>
+      (isSecretKey(key) ? `${quote}${key}${quote}${sep}""` : match),
+  );
+  scrubbed = scrubbed.replace(
+    new RegExp(String.raw`\b([A-Za-z0-9_-]+)(\s*[:=]\s*)(${valuePattern})`, 'gi'),
+    (match, key: string, sep: string) => (isSecretKey(key) ? `${key}${sep}""` : match),
+  );
+  return scrubbed;
+}
+
 function isHeaderFieldKey(key: string): boolean {
   const normalized = normalizeKeyForMatch(key);
   return (
@@ -256,6 +294,10 @@ export function redactSecretsDeep<T>(value: T): T {
     const out: Record<string, unknown> = {};
     seen.set(obj, out);
     for (const [key, entryValue] of Object.entries(input)) {
+      if (isBodyFieldKey(key) && typeof entryValue === 'string') {
+        out[key] = scrubBodyText(entryValue);
+        continue;
+      }
       if (isHeaderFieldKey(key)) {
         if (typeof entryValue === 'string') {
           out[key] = scrubHeaderText(entryValue);
@@ -302,6 +344,7 @@ function redactApiPreset(preset: ApiPresetConfig, includeApiKeys: boolean): ApiP
     ...(preset.requestHeadersRaw !== undefined
       ? { requestHeadersRaw: scrubHeaderText(preset.requestHeadersRaw) }
       : {}),
+    ...(preset.bodyParams !== undefined ? { bodyParams: scrubBodyText(preset.bodyParams) } : {}),
     extraPrompts: {
       scopeGuardTargets: [...preset.extraPrompts.scopeGuardTargets],
       safetyReviewTargets: [...preset.extraPrompts.safetyReviewTargets],

@@ -1,13 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ChatMessageRecord, HostEventListener } from '@core/contracts';
+import type { ChatMessageRecord, HostEventListener, IHostGateway } from '@core/contracts';
 import { mapSqlColumnIdentifiers, resolvePhysicalTableName } from '@core/sheet-identity';
+import { createEmptySheet, type TableCatalog, type TableRow } from '@core/table-model';
 import { LEGACY_SETTINGS_NAMESPACE, VNEXT_SETTINGS_NAMESPACE } from '@infra/host/storage-bridge';
 import {
   LEGACY_STORAGE_KEY_GLOBAL_META,
   getLegacyProfileSettingsKey,
 } from '@infra/migration/legacy-types';
+import type { AiCompletionRequest, IAiGateway, ISettingsDomain, ITableDomain, SettingsSnapshot } from '@domain/contracts';
+import type { IWorldbookDomain, WorldbookReadConfig } from '@domain/m4-contracts';
+import { createDefaultSettingsSnapshot } from '@domain/settings/defaults';
 import type { AutoCardUpdaterPublicApi, UdbAppRuntime, UdbAppServices, UiLauncherHooks } from '@app/contracts';
 import { createUdbAppRuntime } from '@app/runtime/bootstrap-container';
+import { COMPLETION_INTERCEPTOR_NAME } from '@app/runtime/completion-compat';
+import type { HostEventRouter } from '@app/runtime/host-event-router';
+import { OptimizationDomainService } from '@domain/optimization/optimization-domain';
 import { ContinuationHostGenerationBridge } from '@domain/continuation/host-generation-bridge';
 import { VectorDomainService } from '@domain/vector/vector-domain';
 import { GOLDEN_ERA2_CHAT, GOLDEN_ERA3_CHAT } from '../../infra/migration/fixtures/legacy-golden-fixtures';
@@ -463,5 +470,619 @@ describe('createUdbAppRuntime (bootstrap-container integration)', () => {
     await runtime.dispose();
     expect(runtime.getStatus()).toBe('disposed');
     expect(mock.countListeners()).toBe(0);
+  });
+});
+
+// ─── Wave 5-A bootstrap wiring tests (P1-1, P1-2, P1-5, P2-05, P2-06, P2-19) ───
+
+function createW5FakeHost(options?: {
+  chat?: ChatMessageRecord[];
+  chatId?: string;
+  avatar?: string | null;
+  characterId?: string | null;
+  characterName?: string | null;
+  entriesDelayMs?: number;
+  entriesForBook?: (bookName: string) => unknown[];
+}): {
+  host: IHostGateway;
+  listeners: Map<string, Set<HostEventListener>>;
+  setChat: (chat: ChatMessageRecord[]) => void;
+  setChatId: (chatId: string | null) => void;
+  worldbookEntryCalls: string[];
+} {
+  let chat: ChatMessageRecord[] = options?.chat ? [...options.chat] : [];
+  let chatId: string | null = options?.chatId ?? 'chat-1';
+  const listeners = new Map<string, Set<HostEventListener>>();
+  const worldbookEntryCalls: string[] = [];
+  const host = {
+    isHostReady: () => true,
+    getChat: () => chat,
+    getChatLength: () => chat.length,
+    getChatId: () => chatId,
+    getCharacterId: () => options?.characterId ?? null,
+    getUserName: () => 'User',
+    getPersonaDescription: () => '测试人设',
+    getCurrentCharacter: () => (options?.characterName
+      ? { id: options.characterId ?? 'char_1', name: options.characterName, raw: {} }
+      : null),
+    getCharacterAvatar: () => options?.avatar ?? null,
+    getExtensionSettings: () => null,
+    saveSettingsDebounced: vi.fn(),
+    saveChat: vi.fn(async () => true),
+    beginCoalescedSaveWindow: () => async () => undefined,
+    onPostChatSave: () => () => undefined,
+    setChatMessages: vi.fn(async () => true),
+    deleteLastMessage: vi.fn(async () => true),
+    stopGeneration: vi.fn(),
+    getRequestHeaders: () => ({}),
+    getChatMetadata: () => null,
+    onHostEvent: (eventName: string, listener: HostEventListener) => {
+      let set = listeners.get(eventName);
+      if (!set) {
+        set = new Set();
+        listeners.set(eventName, set);
+      }
+      set.add(listener);
+      return () => {
+        set?.delete(listener);
+      };
+    },
+    emitHostEvent: (eventName: string, ...args: unknown[]) => {
+      const set = listeners.get(eventName);
+      if (!set) return;
+      for (const listener of [...set]) {
+        void listener(...args);
+      }
+    },
+    isWorldbookAvailable: () => true,
+    listWorldbooks: vi.fn(async () => ['BookA']),
+    resolveRawWorldbookName: vi.fn(async (name: string) => name),
+    getCharacterWorldbookBinding: vi.fn(async () => ({ primary: 'BookA', additional: [] })),
+    getWorldbookEntries: vi.fn(async (bookName: string) => {
+      worldbookEntryCalls.push(bookName);
+      if (options?.entriesDelayMs && options.entriesDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, options.entriesDelayMs));
+      }
+      return (options?.entriesForBook?.(bookName) ?? []) as never;
+    }),
+    setWorldbookEntries: vi.fn(async () => true),
+    createWorldbookEntries: vi.fn(async () => true),
+    deleteWorldbookEntries: vi.fn(async () => true),
+    dispose: vi.fn(),
+  } as unknown as IHostGateway;
+  return {
+    host,
+    listeners,
+    setChat: next => {
+      chat = next;
+    },
+    setChatId: next => {
+      chatId = next;
+    },
+    worldbookEntryCalls,
+  };
+}
+
+function createW5FakeSettings(
+  sections: Record<string, unknown>,
+  mutateSnapshot?: (snapshot: SettingsSnapshot) => SettingsSnapshot,
+): ISettingsDomain {
+  const base = createDefaultSettingsSnapshot();
+  let snapshot: SettingsSnapshot = {
+    ...base,
+    profile: {
+      ...base.profile,
+      sections: { ...base.profile.sections, ...sections },
+    },
+  };
+  if (mutateSnapshot) snapshot = mutateSnapshot(snapshot);
+  return {
+    load: vi.fn(async () => snapshot),
+    getSnapshot: () => snapshot,
+    getActiveProfile: () => snapshot.profile,
+    getActiveIsolationCode: () => snapshot.activeIsolationCode,
+    withWrite: vi.fn(async (cb: () => Promise<void> | void) => {
+      await cb();
+    }),
+    resolveApiPreset: () => null,
+    listApiPresets: () => [],
+    upsertApiPreset: vi.fn(),
+    deleteApiPreset: vi.fn(),
+    switchIsolationCode: vi.fn(),
+    listTemplatePresets: () => [],
+    upsertTemplatePreset: vi.fn(),
+    deleteTemplatePreset: vi.fn(),
+    getActiveTemplateJson: () => '{}',
+    subscribe: () => () => undefined,
+    dispose: vi.fn(),
+  } as unknown as ISettingsDomain;
+}
+
+function createW5FakeTable(catalog: TableCatalog | null): ITableDomain {
+  const state = () => ({
+    chatId: 'chat-1',
+    isolationKey: '',
+    epoch: 1,
+    ready: catalog !== null,
+    origin: 'udb_v3',
+    catalog,
+    lastFrameMessageIndex: null,
+    warnings: [],
+  });
+  return {
+    getSessionState: state,
+    loadChatSession: vi.fn(async () => state()),
+    getCatalog: () => catalog,
+    isSqlReadReady: () => false,
+    queryReadOnly: () => ({ columns: [], values: [] }),
+    executeRawSql: vi.fn(async () => ({
+      ok: true,
+      statementsExecuted: 0,
+      totalChanges: 0,
+      changedSheetKeys: [],
+      lockedViolationsBlocked: 0,
+    })),
+    insertRow: vi.fn(),
+    updateRow: vi.fn(),
+    deleteRow: vi.fn(),
+    upsertSheet: vi.fn(),
+    dropSheet: vi.fn(),
+    applyAiFillResponse: vi.fn(),
+    onTableUpdated: () => () => undefined,
+    onFillStart: () => () => undefined,
+    runFillBatch: vi.fn(async () => ({ ok: true, epoch: 1, groupsProcessed: 0, results: [] })),
+    batchUpdateRows: vi.fn(async () => true),
+    dispose: vi.fn(),
+  } as unknown as ITableDomain;
+}
+
+function createW5FakeWorldbook(): {
+  domain: IWorldbookDomain;
+  collectCalls: Array<{ config: WorldbookReadConfig; matchText: string }>;
+  evaluateAgentDecision: ReturnType<typeof vi.fn>;
+  getAgentControlMode: ReturnType<typeof vi.fn>;
+} {
+  const collectCalls: Array<{ config: WorldbookReadConfig; matchText: string }> = [];
+  const evaluateAgentDecision = vi.fn();
+  const getAgentControlMode = vi.fn(() => 'disabled' as const);
+  const domain = {
+    resolveTargetBooks: vi.fn(async () => []),
+    collectWorldbookContext: vi.fn(async (config: WorldbookReadConfig, matchText?: string) => {
+      collectCalls.push({ config, matchText: matchText ?? '' });
+      return { entries: [], formattedText: 'WB-TEXT-1' };
+    }),
+    syncCatalogToWorldbook: vi.fn(async () => ({
+      ok: true,
+      targetBook: 'BookA',
+      created: 0,
+      updated: 0,
+      deleted: 0,
+    })),
+    deleteAllGeneratedEntries: vi.fn(async () => 0),
+    getAgentControlMode,
+    setAgentControlMode: vi.fn(),
+    resolveInjectionTarget: vi.fn(async (rawTarget?: string) =>
+      (rawTarget && rawTarget !== 'character' ? rawTarget : 'BookA')),
+    saveSkillMeta: vi.fn(async () => true),
+    deleteSkillMeta: vi.fn(async () => true),
+    skillifyEntries: vi.fn(async () => ({ updated: 0, failed: 0, errors: [] })),
+    evaluateAgentDecision,
+    dispose: vi.fn(),
+  } as unknown as IWorldbookDomain;
+  return { domain, collectCalls, evaluateAgentDecision, getAgentControlMode };
+}
+
+function createW5FakeAi(): { gateway: IAiGateway; requests: AiCompletionRequest[] } {
+  const requests: AiCompletionRequest[] = [];
+  const gateway = {
+    complete: vi.fn(async (request: AiCompletionRequest) => {
+      requests.push(request);
+      return {
+        content: '{}',
+        model: 'test-model',
+        protocol: 'openai' as const,
+        durationMs: 1,
+        logId: `log-${requests.length}`,
+      };
+    }),
+    testConnection: vi.fn(),
+    fetchOpencodeGoUsage: vi.fn(),
+    getCallLogs: () => [],
+    clearCallLogs: () => undefined,
+    dispose: () => undefined,
+  } as unknown as IAiGateway;
+  return { gateway, requests };
+}
+
+function createW5ChronicleCatalog(rows: TableRow[]): TableCatalog {
+  const sheet = createEmptySheet({ uid: 'sheet_summary', name: '纪要表', orderNo: 0 });
+  sheet.content = rows;
+  return {
+    mate: {
+      type: 'chatSheets',
+      version: 1,
+      updateConfigUiSentinel: -1,
+      globalInjectionConfig: {
+        readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+      },
+    },
+    sheet_summary: sheet,
+  };
+}
+
+describe('createUdbAppRuntime Wave5-A wiring', () => {
+  const runtimes: UdbAppRuntime[] = [];
+
+  afterEach(async () => {
+    while (runtimes.length > 0) {
+      await runtimes.pop()?.dispose();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  function buildRuntime(options: {
+    host: IHostGateway;
+    settings: ISettingsDomain;
+    table?: ITableDomain;
+    worldbook?: IWorldbookDomain;
+    ai?: IAiGateway;
+    vector?: UdbAppServices['vector'];
+    recall?: UdbAppServices['recall'];
+    getWindow?: () => Record<string, unknown> | null;
+    onNotice?: (level: 'info' | 'warning' | 'error', message: string, title: string) => void;
+  }): UdbAppRuntime {
+    const runtime = createUdbAppRuntime({
+      getWindow: options.getWindow ?? (() => ({})),
+      mountGlobalApi: false,
+      onNotice: options.onNotice,
+      overrides: {
+        host: options.host,
+        settings: options.settings,
+        table: options.table ?? createW5FakeTable(null),
+        worldbook: options.worldbook ?? createW5FakeWorldbook().domain,
+        ai: options.ai ?? createW5FakeAi().gateway,
+        ...(options.vector ? { vector: options.vector } : {}),
+        ...(options.recall ? { recall: options.recall } : {}),
+      },
+    });
+    runtimes.push(runtime);
+    return runtime;
+  }
+
+  it('P1-1: resolveCharacterKey wiring merges the per-character recall worldbook config', () => {
+    const fakeHost = createW5FakeHost({
+      avatar: 'hero.png',
+      characterId: 'char_42',
+      characterName: '林风',
+    });
+    const settings = createW5FakeSettings({
+      decisionRecallSettings: { enabled: true, engine: 'local', mode: 'standalone' },
+      characterSettings: {
+        'hero.png': {
+          decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['BookHero'] },
+        },
+      },
+    });
+    const runtime = buildRuntime({ host: fakeHost.host, settings });
+
+    const merged = runtime.services.recall.getSettings() as unknown as {
+      decisionRecallWorldbookConfig?: { source?: string; manualSelection?: string[] };
+    };
+    expect(merged.decisionRecallWorldbookConfig).toEqual(
+      expect.objectContaining({ source: 'manual', manualSelection: ['BookHero'] }),
+    );
+  });
+
+  it('P1-1: characterWorldbookConfigProvider wiring feeds scoring via the charname: legacy key', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const questions = (body['questions'] ?? {}) as Record<string, unknown>;
+      const answers: Record<string, unknown> = {};
+      for (const key of Object.keys(questions)) {
+        answers[key] = { choice: '强相关', probabilities: { '强相关': 1 } };
+      }
+      return new Response(JSON.stringify({ answers }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const fakeHost = createW5FakeHost({
+      avatar: 'hero.png',
+      characterId: 'char_42',
+      characterName: '林风',
+    });
+    const worldbook = createW5FakeWorldbook();
+    const settings = createW5FakeSettings({
+      // NOTE: no per-character config under the canonical avatar key — the
+      // domain's settings merge cannot see this `charname:` entry; only the
+      // provider (walking full identity candidates) can.
+      decisionRecallSettings: {
+        enabled: true,
+        engine: 'model',
+        mode: 'standalone',
+        provider: 'openrouter',
+        openrouterApiKey: 'sk-or-test',
+        maxRecallCount: 2,
+        batchSize: 20,
+        concurrency: 1,
+        judgeRuns: 1,
+        maxRetries: 0,
+        contextAiFloors: 0,
+      },
+      characterSettings: {
+        'charname:林风': {
+          decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['BookHero'] },
+        },
+      },
+    });
+    const rows: TableRow[] = [['row_id', '编码索引', '概要', '纪要', '召回标签']];
+    for (let i = 1; i <= 8; i += 1) {
+      rows.push([`r${i}`, `AM${String(i).padStart(4, '0')}`, `事件概要 ${i}`, `事件正文 ${i}`, `标签${i}`]);
+    }
+    const runtime = buildRuntime({
+      host: fakeHost.host,
+      settings,
+      worldbook: worldbook.domain,
+      table: createW5FakeTable(createW5ChronicleCatalog(rows)),
+    });
+
+    const result = await runtime.services.recall.runRecall({
+      userInput: '去港城找老友',
+      catalog: createW5ChronicleCatalog(rows),
+    });
+
+    expect(result.status).toBe('ok');
+    expect(fetchMock).toHaveBeenCalled();
+    expect(worldbook.collectCalls.length).toBeGreaterThanOrEqual(1);
+    expect(worldbook.collectCalls[0]?.config.manualBookNames).toEqual(['BookHero']);
+  });
+
+  it('P1-5: initial chatId is seeded into the optimization domain and forwarded on chat change', async () => {
+    const fakeHost = createW5FakeHost({ chatId: 'chat-seed-1', chat: [] });
+    const settings = createW5FakeSettings({
+      worldbookConfig: { targetBook: 'main_wb' },
+    });
+    const runtime = buildRuntime({
+      host: fakeHost.host,
+      settings,
+      table: createW5FakeTable(createW5ChronicleCatalog([
+        ['row_id', '编码索引', '纪要'],
+        ['r1', 'AM0001', '纪要正文'],
+      ])),
+    });
+
+    const optimization = runtime.services.optimization as unknown as OptimizationDomainService;
+    expect(optimization).toBeInstanceOf(OptimizationDomainService);
+    expect(optimization.getCurrentChatId()).toBe('chat-seed-1');
+
+    await runtime.services.eventRouter.handleChatChanged('chat-B');
+    expect(optimization.getCurrentChatId()).toBe('chat-B');
+  });
+
+  it('P2-19: optimization placeholder context populates $1 (worldbook) and $5 (chronicle index)', async () => {
+    const fakeHost = createW5FakeHost({
+      chatId: 'chat-1',
+      chat: [
+        { name: 'User', is_user: true, mes: '打开山门' },
+        { name: 'AI', is_user: false, mes: '山门打开了。' },
+      ],
+    });
+    const ai = createW5FakeAi();
+    const settings = createW5FakeSettings({
+      contentOptimizationSettings: {
+        enabled: true,
+        minContentLength: 1,
+        systemPrompt: 'WB=$1 IDX=$5',
+        userPromptTemplate: '$CONTENT',
+        decisionGate: { enabled: false },
+      },
+    });
+    const runtime = buildRuntime({
+      host: fakeHost.host,
+      settings,
+      ai: ai.gateway,
+      table: createW5FakeTable(createW5ChronicleCatalog([
+        ['row_id', '编码索引', '纪要', '概要'],
+        ['r1', 'AM0001', '纪要正文一', '概要一'],
+      ])),
+    });
+
+    await runtime.start();
+
+    const optimization = runtime.services.optimization as unknown as OptimizationDomainService;
+    await optimization.optimizeContent({
+      messageId: '1',
+      content: '这是足够长的正文内容用于优化。',
+      chatId: 'chat-1',
+      bypassGate: true,
+    });
+
+    const allMessageText = ai.requests
+      .flatMap(req => req.messages)
+      .map(msg => msg.content)
+      .join('\n---\n');
+    expect(allMessageText).toContain('WB-TEXT-1');
+    expect(allMessageText).toContain('纪要正文一');
+    expect(allMessageText).not.toContain('$1');
+    expect(allMessageText).not.toContain('$5');
+  });
+
+  it('P1-2: async blocked-entry population wins the CCSR race; chat change invalidates the cache', async () => {
+    const skillComment = `<!-- ACU_SKILL_META_START\n${JSON.stringify({
+      version: 1,
+      skillName: 'skill-b',
+      summary: 'B',
+      triggers: ['b'],
+      updatedAt: 1,
+      updatedBy: 'manual',
+    })}\nACU_SKILL_META_END -->`;
+    const entry = (uid: number, content: string) => ({
+      uid,
+      comment: skillComment,
+      content,
+      keys: [],
+      secondaryKeys: [],
+      constant: false,
+      enabled: true,
+      selective: false,
+      order: 1,
+      position: 0,
+    });
+    const fakeHost = createW5FakeHost({
+      chatId: 'chat-1',
+      chat: [{ name: 'User', is_user: true, mes: '打开山门' }],
+      entriesDelayMs: 15,
+      entriesForBook: bookName => (bookName === 'BookA' ? [entry(1, 'SECRET1'), entry(2, 'SECRET2')] : []),
+    });
+    const worldbook = createW5FakeWorldbook();
+    worldbook.getAgentControlMode.mockReturnValue('agent' as never);
+    worldbook.evaluateAgentDecision.mockResolvedValue({
+      ok: true,
+      greenlightGranted: true,
+      selectedEntries: [
+        { bookName: 'BookA', entry: entry(1, 'SECRET1'), displayLabel: 'B', matchedBy: 'agent_skill' },
+      ],
+    });
+    const settings = createW5FakeSettings(
+      { agentWorldbookControl: { mode: 'agent' } },
+      snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, plotEnabledGlobal: false },
+      }),
+    );
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            MAIN_API_CHANGED: 'main_api_changed',
+            GROUP_WRAPPER_STARTED: 'group_wrapper_started',
+            GROUP_WRAPPER_FINISHED: 'group_wrapper_finished',
+            GENERATION_AFTER_COMMANDS: 'gac',
+            GENERATION_ENDED: 'generation_ended',
+            GENERATION_STOPPED: 'generation_stopped',
+            CHAT_CHANGED: 'chat_id_changed',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+            GENERATE_AFTER_DATA: 'generate_after_data',
+            WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
+          },
+        }),
+      },
+    };
+    const runtime = buildRuntime({
+      host: fakeHost.host,
+      settings,
+      worldbook: worldbook.domain,
+      getWindow: () => fakeWindow,
+    });
+    const router = runtime.services.eventRouter as unknown as HostEventRouter;
+
+    await runtime.start();
+
+    // Agent turn: router sets blocked keys (BookA uid 2) through the bootstrap
+    // bridge, which starts async entry-text population (15ms host delay).
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    expect(worldbook.evaluateAgentDecision).toHaveBeenCalled();
+
+    // The interceptor (awaited by the host, before CCSR) must warm the cache.
+    const interceptor = fakeWindow[COMPLETION_INTERCEPTOR_NAME] as
+      | ((chat: unknown[], contextSize: number, abort: (immediately: boolean) => void, type?: string) => Promise<void>)
+      | undefined;
+    expect(typeof interceptor).toBe('function');
+    await interceptor!([], 4096, () => undefined, 'normal');
+    const callsAfterWarm = fakeHost.worldbookEntryCalls.length;
+    expect(callsAfterWarm).toBeGreaterThanOrEqual(1);
+
+    // CCSR filtering now hits the warm cache: no refetch, secret stripped.
+    const req = {
+      messages: [{ identifier: 'worldInfoBefore', role: 'system', content: 'SECRET2' }],
+    };
+    const ccsrListeners = fakeHost.listeners.get('ccsr') ?? new Set<HostEventListener>();
+    for (const listener of [...ccsrListeners]) {
+      await listener(req);
+    }
+    expect(req.messages[0]?.content).toBe('');
+    expect(fakeHost.worldbookEntryCalls.length).toBe(callsAfterWarm);
+
+    // Chat switch invalidates the cache: the next agent turn refetches.
+    fakeHost.setChatId('chat-2');
+    await router.handleChatChanged('chat-2');
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    await interceptor!([], 4096, () => undefined, 'normal');
+    expect(fakeHost.worldbookEntryCalls.length).toBeGreaterThan(callsAfterWarm);
+  });
+
+  it('P2-05: clearing the notice handler restores the default fallback instead of killing router notices', async () => {
+    const fakeHost = createW5FakeHost({
+      chatId: 'chat-1',
+      chat: [{ name: 'User', is_user: true, mes: '打开山门' }],
+    });
+    const fallbackSpy = vi.fn();
+    const settings = createW5FakeSettings(
+      {},
+      snap => ({
+        ...snap,
+        globalMeta: {
+          ...snap.globalMeta,
+          summaryVectorIndexModeGlobal: true,
+          plotEnabledGlobal: false,
+        },
+      }),
+    );
+    const search = vi.fn(async () => ({ ok: false, hits: [], pausedByRecall: false }));
+    const vector = {
+      getConfig: () => ({ enabled: false }),
+      search,
+      syncChronicleIndex: vi.fn(async () => ({
+        ok: true,
+        pausedByRecall: false,
+        indexedRows: 0,
+        skippedRows: 0,
+        mirrorRef: null,
+      })),
+      clearScopeCache: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as UdbAppServices['vector'];
+    const recall = {
+      getSettings: () => undefined,
+      isStandaloneActive: () => false,
+      isReplacingPlotTasks: () => false,
+      shouldPauseVectorAutoRecall: () => false,
+      canReplacePlotTask: () => false,
+      runRecall: vi.fn(async () => ({
+        status: 'disabled' as const,
+        engine: 'local' as const,
+        selected: [],
+        codes: [],
+        formattedBlock: '',
+        durationMs: 1,
+      })),
+      runForPlotTask: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as UdbAppServices['recall'];
+    const runtime = buildRuntime({
+      host: fakeHost.host,
+      settings,
+      vector,
+      recall,
+      onNotice: fallbackSpy,
+    });
+    const router = runtime.services.eventRouter as unknown as HostEventRouter;
+
+    const customSpy = vi.fn();
+    runtime.setNoticeHandler?.(customSpy);
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    expect(customSpy).toHaveBeenCalledTimes(1);
+    expect(fallbackSpy).not.toHaveBeenCalled();
+
+    // Clearing must NOT overwrite the router's onNotice with undefined: the
+    // bootstrap default bridge (options.onNotice here) takes over again.
+    runtime.setNoticeHandler?.(null);
+    await router.handleGenerationAfterCommands('normal', {}, false);
+    expect(customSpy).toHaveBeenCalledTimes(1);
+    expect(fallbackSpy).toHaveBeenCalledTimes(1);
   });
 });

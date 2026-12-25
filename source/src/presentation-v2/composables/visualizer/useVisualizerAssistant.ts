@@ -1,5 +1,5 @@
 import { computed, ref, watch, type ComputedRef } from 'vue';
-import type { TableCatalog } from '../../../core/table-model';
+import type { TableCatalog, TableSheet } from '../../../core/table-model';
 import { computeCatalogFingerprint } from '../../../domain/assistants/template-assistant';
 import type { ProposeChangesFromAiOptions } from '../../../domain/assistants/template-assistant';
 import type { TemplateProposalCompileResult } from '../../../domain/m5-contracts';
@@ -672,17 +672,40 @@ export function useVisualizerAssistant() {
     visualizer.assistantRiskConfirmations[`${turnId}:${index}`] = value;
   }
 
-  function sheetSchemaChanged(candidateSheet: any, currentSheet: any): boolean {
-    const candidateHeaders = Array.isArray(candidateSheet?.content?.[0]) ? candidateSheet.content[0] : [];
-    const currentHeaders = Array.isArray(currentSheet?.content?.[0]) ? currentSheet.content[0] : [];
-    if (String(candidateSheet?.name ?? '') !== String(currentSheet?.name ?? '')) return true;
-    if (candidateHeaders.length !== currentHeaders.length) return true;
-    return candidateHeaders.some((header: unknown, index: number) => String(header ?? '') !== String(currentHeaders[index] ?? ''));
+  type SheetLikeForDiff = TableSheet | Record<string, unknown> | null | undefined;
+
+  function sheetRecordForDiff(sheet: SheetLikeForDiff): Record<string, unknown> | null {
+    if (!sheet || typeof sheet !== 'object') return null;
+    return sheet as Record<string, unknown>;
   }
 
-  function sheetDataChanged(candidateSheet: any, currentSheet: any): boolean {
-    const candidateRows: unknown[] = Array.isArray(candidateSheet?.content) ? candidateSheet.content.slice(1) : [];
-    const currentRows: unknown[] = Array.isArray(currentSheet?.content) ? currentSheet.content.slice(1) : [];
+  function sheetHeadersForDiff(sheet: SheetLikeForDiff): unknown[] {
+    const record = sheetRecordForDiff(sheet);
+    const content = record?.['content'];
+    if (!Array.isArray(content)) return [];
+    const headerRow: unknown = content[0];
+    return Array.isArray(headerRow) ? headerRow : [];
+  }
+
+  function sheetRowsForDiff(sheet: SheetLikeForDiff): unknown[] {
+    const record = sheetRecordForDiff(sheet);
+    const content = record?.['content'];
+    return Array.isArray(content) ? content.slice(1) : [];
+  }
+
+  function sheetSchemaChanged(candidateSheet: SheetLikeForDiff, currentSheet: SheetLikeForDiff): boolean {
+    const candidateRecord = sheetRecordForDiff(candidateSheet);
+    const currentRecord = sheetRecordForDiff(currentSheet);
+    const candidateHeaders = sheetHeadersForDiff(candidateSheet);
+    const currentHeaders = sheetHeadersForDiff(currentSheet);
+    if (String(candidateRecord?.['name'] ?? '') !== String(currentRecord?.['name'] ?? '')) return true;
+    if (candidateHeaders.length !== currentHeaders.length) return true;
+    return candidateHeaders.some((header: unknown, index: number): boolean => String(header ?? '') !== String(currentHeaders[index] ?? ''));
+  }
+
+  function sheetDataChanged(candidateSheet: SheetLikeForDiff, currentSheet: SheetLikeForDiff): boolean {
+    const candidateRows: unknown[] = sheetRowsForDiff(candidateSheet);
+    const currentRows: unknown[] = sheetRowsForDiff(currentSheet);
     if (candidateRows.length !== currentRows.length) return true;
     const candidateIds = candidateRows.map(row => String(Array.isArray(row) ? (row[0] ?? '') : ''));
     const currentIds = currentRows.map(row => String(Array.isArray(row) ? (row[0] ?? '') : ''));

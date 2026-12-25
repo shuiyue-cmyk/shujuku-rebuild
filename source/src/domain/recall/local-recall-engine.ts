@@ -98,7 +98,7 @@ export function isAiFloorForRecall(message: unknown): boolean {
   const floor = message as RecallChatFloorLike;
   if (floor.is_user === true) return false;
   if (floor.is_system === true) return false;
-  if (floor.role === 'tool') return false;
+  if (typeof floor.role === 'string' && floor.role.trim().toLowerCase() === 'tool') return false;
   return true;
 }
 

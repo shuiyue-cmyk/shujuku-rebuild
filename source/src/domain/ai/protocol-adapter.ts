@@ -1520,7 +1520,10 @@ function buildGeminiInteractionsRequest(
   }
   const tools = canonicalTools(options.tools);
   if (tools.length > 0) {
-    if (options.toolChoice === 'none' || options.toolChoice === 'auto') {
+    const forcedName = toolChoiceName(options.toolChoice);
+    if (forcedName) {
+      generationConfig.tool_choice = { type: 'function', name: forcedName };
+    } else if (options.toolChoice === 'none' || options.toolChoice === 'auto') {
       generationConfig.tool_choice = options.toolChoice;
     } else if (options.toolChoice === 'required') {
       generationConfig.tool_choice = 'any';
@@ -2085,19 +2088,28 @@ export function buildProtocolRequest(
   options: ProtocolRequestOptions = {},
 ): ProtocolRequest {
   assertSafePresetEndpoint(preset);
+  // Single routing source of truth: `protocol: 'custom'` presets carrying an
+  // explicit `customApiFormat` dispatch exactly like native presets.
+  const customFormat = resolveCustomApiFormat(preset);
   let preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
   if (
-    preset.customApiFormat === 'gemini_interactions' ||
-    preset.customApiFormat === 'gemini_generate_content' ||
+    customFormat === 'gemini_interactions' ||
+    customFormat === 'gemini_generate_content' ||
     preset.protocol === 'gemini'
   ) {
     preparedMessages = rewriteTrailingAssistantForGemini(preparedMessages, preset.model);
   }
-  if (preset.customApiFormat === 'openai_responses') {
+  if (customFormat === 'openai_responses') {
     return buildOpenAiResponsesRequest(preset, preparedMessages, options);
   }
-  if (preset.customApiFormat === 'gemini_interactions') {
+  if (customFormat === 'gemini_interactions') {
     return buildGeminiInteractionsRequest(preset, preparedMessages, options);
+  }
+  if (customFormat === 'claude_messages') {
+    return buildAnthropicRequest(preset, preparedMessages, options);
+  }
+  if (customFormat === 'gemini_generate_content') {
+    return buildGeminiRequest(preset, preparedMessages, options);
   }
   switch (preset.protocol) {
     case 'anthropic':
@@ -2879,6 +2891,41 @@ export async function parseProtocolSseStream(
           if (fallbackText.length > 0) {
             content += fallbackText;
             onToken?.(fallbackText);
+          }
+        }
+        // Mirror OpenAI Responses `response.completed`: when no delta ever
+        // assembled a tool call, harvest `function_call` items carried on
+        // the terminal payload (`outputs`/`steps` of the interaction or of
+        // the event itself).
+        if (directToolCalls.length === 0 && responsesToolCallsByKey.size === 0) {
+          const containers: Array<Record<string, unknown>> = [];
+          if (interaction) containers.push(interaction);
+          containers.push(parsed);
+          const seenCalls = new Set<string>();
+          const harvest = (item: unknown): void => {
+            if (!isRecord(item) || item.type !== 'function_call') return;
+            const call = makeToolCall(
+              item.id ?? item.call_id,
+              item.name,
+              item.arguments ?? item.args,
+            );
+            if (!call) return;
+            const dedupeKey = JSON.stringify([call.id ?? '', call.name, call.arguments]);
+            if (seenCalls.has(dedupeKey)) return;
+            seenCalls.add(dedupeKey);
+            directToolCalls.push(call);
+          };
+          for (const container of containers) {
+            for (const field of ['outputs', 'steps'] as const) {
+              const items = container[field];
+              if (!Array.isArray(items)) continue;
+              for (const item of items) {
+                harvest(item);
+                if (isRecord(item) && Array.isArray(item.content)) {
+                  for (const block of item.content) harvest(block);
+                }
+              }
+            }
           }
         }
         sawTerminal = true;

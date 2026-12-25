@@ -4,7 +4,8 @@ import { createPinia, setActivePinia } from 'pinia';
 import { NOOP_LOGGER } from '@core/contracts';
 import type { TableSheet } from '@core/table-model';
 import { createUdbAppRuntime } from '@app/runtime';
-import { computeCatalogFingerprint } from '@domain/assistants/template-assistant';
+import { computeCatalogFingerprint, TemplateAssistantService } from '@domain/assistants/template-assistant';
+import { VisualizerDomainService } from '@domain/assistants/visualizer-domain';
 import { UdbChatMetaStore } from '@infra/persistence/chat-meta-store';
 import { bindUiBridge, getUiBridge, unbindUiBridge } from '@ui-bridge';
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
@@ -794,5 +795,193 @@ describe('W4-G visualizer / datamgmt / templates', () => {
     expect(visualizer.assistantTurns).toHaveLength(turnsBefore + 1);
     expect(visualizer.assistantTurns.some(t => t.type === 'error')).toBe(false);
     expect(visualizer.assistantErrorMessage).toBe('');
+  });
+
+  it('P1-13 follow-global checkpoint restore mints no duplicate preset and writes no chat override', async () => {
+    harness = await setupRuntime();
+    const { runtime } = harness;
+    const sheet = createSheet();
+    await runtime.services.table.upsertSheet('sheet_a', sheet);
+    await runtime.services.settings.upsertTemplatePreset({
+      name: 'GlobalSame',
+      templateJson: JSON.stringify(blankCatalogOf(sheet)),
+      updatedAt: 1,
+    });
+    await runtime.services.settings.withWrite(draft => {
+      draft.profiles['']!.activeTemplatePresetName = 'GlobalSame';
+    });
+    expect(readOverride(runtime)[CHAT_ID]).toBeUndefined();
+
+    const dm = useDataManagement();
+    dm.exportTableCheckpoint();
+    expect(downloads).toHaveLength(1);
+    const exported = downloads[0]?.data as TableCheckpointFileV1_ACU;
+    expect(exported.templateSnapshot?.chatOverridePresetName ?? null).toBeNull();
+    const presetsBefore = runtime.services.settings.listTemplatePresets().map(p => p.name);
+    expect(presetsBefore).toEqual(['GlobalSame']);
+
+    // Mutate the live catalog so the restore is observable.
+    await runtime.services.table.upsertSheet('sheet_a', createSheet({ name: 'Changed' }));
+    const parsed = await dm.parseTableCheckpoint(checkpointFile(exported));
+    expect(parsed).not.toBeNull();
+    await dm.restoreTableCheckpoint(parsed!);
+
+    expect((runtime.services.table.getCatalog()?.['sheet_a'] as TableSheet | undefined)?.name).toBe('SheetA');
+    // Regression: the tautology used to mint "GlobalSame (2)" and point the
+    // chat override at it even though the checkpoint simply followed global.
+    expect(runtime.services.settings.listTemplatePresets().map(p => p.name)).toEqual(presetsBefore);
+    expect(runtime.services.settings.getSnapshot().templatePresets['GlobalSame (2)']).toBeUndefined();
+    expect(readOverride(runtime)[CHAT_ID]).toBeUndefined();
+  });
+
+  it('P2-21a switching the global preset back to default requires destructive confirmation', async () => {
+    harness = await setupRuntime();
+    const { runtime } = harness;
+    const dialog = useDialogStore();
+    const sheet = createSheet();
+    await runtime.services.table.upsertSheet('sheet_a', sheet);
+    await runtime.services.settings.upsertTemplatePreset({
+      name: 'SameSchema',
+      templateJson: JSON.stringify(blankCatalogOf(sheet)),
+      updatedAt: 1,
+    });
+    await runtime.services.settings.withWrite(draft => {
+      draft.profiles['']!.activeTemplatePresetName = 'SameSchema';
+    });
+
+    const presets = useTableTemplatePresets();
+    // Cancel: the default template would drop sheet_a, so confirmation must
+    // be asked (against the actual default, not the stale SameSchema JSON).
+    const confirmSpy = vi.spyOn(dialog, 'confirm').mockResolvedValue(false);
+    await presets.selectGlobalPreset('');
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(runtime.services.settings.getActiveProfile().activeTemplatePresetName).toBe('SameSchema');
+    expect(runtime.services.table.getCatalog()?.['sheet_a']).toBeDefined();
+
+    // Confirm: switch to default and apply the built-in default template.
+    vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
+    await presets.selectGlobalPreset('');
+    expect(runtime.services.settings.getActiveProfile().activeTemplatePresetName).toBe('');
+    const keys = Object.keys(runtime.services.table.getCatalog() ?? {}).filter(k => k.startsWith('sheet_'));
+    expect(keys.length).toBeGreaterThan(1);
+    expect(keys).not.toContain('sheet_a');
+    expect(keys).toContain('sheet_dCudvUnH');
+  });
+
+  it('P2-21a switching the chat preset back to default requires destructive confirmation', async () => {
+    harness = await setupRuntime();
+    const { runtime } = harness;
+    const dialog = useDialogStore();
+    const sheet = createSheet();
+    await runtime.services.table.upsertSheet('sheet_a', sheet);
+    await runtime.services.settings.upsertTemplatePreset({
+      name: 'SameSchema',
+      templateJson: JSON.stringify(blankCatalogOf(sheet)),
+      updatedAt: 1,
+    });
+    await runtime.services.settings.upsertTemplatePreset({
+      name: 'ChatSame',
+      templateJson: JSON.stringify(blankCatalogOf(sheet)),
+      updatedAt: 1,
+    });
+    await runtime.services.settings.withWrite(draft => {
+      const profile = draft.profiles['']!;
+      profile.activeTemplatePresetName = 'SameSchema';
+      profile.sections['chatTemplateOverrides'] = { [CHAT_ID]: 'ChatSame' };
+    });
+
+    const presets = useTableTemplatePresets();
+    const confirmSpy = vi.spyOn(dialog, 'confirm').mockResolvedValue(false);
+    await presets.selectChatPreset('');
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(readOverride(runtime)[CHAT_ID]).toBe('ChatSame');
+    expect(runtime.services.table.getCatalog()?.['sheet_a']).toBeDefined();
+
+    vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
+    await presets.selectChatPreset('');
+    expect(readOverride(runtime)[CHAT_ID]).toBe('');
+    const keys = Object.keys(runtime.services.table.getCatalog() ?? {}).filter(k => k.startsWith('sheet_'));
+    expect(keys.length).toBeGreaterThan(1);
+    expect(keys).not.toContain('sheet_a');
+    expect(keys).toContain('sheet_dCudvUnH');
+  });
+
+  it('P2-21b template assistant compile+apply and visualizer mutations preserve sheet extras', async () => {
+    const extrasSheet = createSheet({
+      updateConfig: {
+        uiSentinel: -1, contextDepth: -1, updateFrequency: -1, batchSize: -1, skipFloors: -1,
+        groupId: 3, sendLatestRows: 2, sendRowsSqlTemplate: 'SELECT row_id FROM sheet_a',
+      },
+    } as never);
+    const mate = {
+      type: 'chatSheets',
+      version: 1,
+      updateConfigUiSentinel: -1,
+      globalInjectionConfig: {
+        readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+      },
+    };
+    const jsonClone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+    const expectExtras = (sheet: TableSheet | undefined): void => {
+      const updateConfig = sheet?.updateConfig as unknown as Record<string, unknown>;
+      expect(updateConfig['groupId']).toBe(3);
+      expect(updateConfig['sendLatestRows']).toBe(2);
+      expect(updateConfig['sendRowsSqlTemplate']).toBe('SELECT row_id FROM sheet_a');
+    };
+
+    // Template assistant: compile preview and applied upserts keep extras.
+    const catalog = { mate, sheet_a: extrasSheet };
+    let stored: Record<string, unknown> = jsonClone(catalog);
+    const templateTableDomain = {
+      getCatalog: (): Record<string, unknown> => jsonClone(stored),
+      upsertSheet: async (sheetKey: string, sheet: unknown): Promise<unknown> => {
+        stored[sheetKey] = jsonClone(sheet);
+        return { written: true };
+      },
+      dropSheet: async (sheetKey: string): Promise<unknown> => {
+        delete stored[sheetKey];
+        return { written: true };
+      },
+      onTableUpdated: (): (() => void) => () => undefined,
+    };
+    const templateService = new TemplateAssistantService({ tableDomain: templateTableDomain as never });
+    const compiled = templateService.compileProposal(catalog as never, [
+      { kind: 'add_column', sheetKey: 'sheet_a', columnName: 'Age' },
+    ]);
+    expect(compiled.valid).toBe(true);
+    const previewSheet = compiled.previewCatalog?.['sheet_a'] as TableSheet | undefined;
+    expect(previewSheet?.content?.[0]).toContain('Age');
+    expectExtras(previewSheet);
+    expect(await templateService.applyCompiledProposal(compiled)).toEqual({ ok: true });
+    const appliedSheet = stored['sheet_a'] as TableSheet;
+    expect(appliedSheet.content?.[0]).toContain('Age');
+    expectExtras(appliedSheet);
+    templateService.dispose();
+
+    // Visualizer domain: cell edit + column add keep extras on the upsert.
+    stored = jsonClone(catalog);
+    const visualizerTableDomain = {
+      getCatalog: (): Record<string, unknown> => jsonClone(stored),
+      upsertSheet: async (sheetKey: string, sheet: unknown): Promise<unknown> => {
+        stored[sheetKey] = jsonClone(sheet);
+        return { written: true };
+      },
+      dropSheet: async (sheetKey: string): Promise<unknown> => {
+        delete stored[sheetKey];
+        return { written: true };
+      },
+      onTableUpdated: (): (() => void) => () => undefined,
+    };
+    const visualizer = new VisualizerDomainService({ tableDomain: visualizerTableDomain as never });
+    const updated = await visualizer.updateCell('sheet_a', '1', 1, 'Bob');
+    expect(updated.ok).toBe(true);
+    expectExtras(updated.sheet);
+    expectExtras(stored['sheet_a'] as TableSheet);
+    const added = await visualizer.addColumn('sheet_a', 'Age');
+    expect(added.ok).toBe(true);
+    expectExtras(stored['sheet_a'] as TableSheet);
+    expect((stored['sheet_a'] as TableSheet).content?.[0]).toContain('Age');
+    visualizer.dispose();
   });
 });

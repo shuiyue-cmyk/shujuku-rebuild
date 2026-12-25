@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ISqliteEngine, QueryResult, SqlCellValue, SqliteQueryOptions } from '../../../src/core/contracts';
+import { SqliteEngine } from '../../../src/infra/sqlite/sqlite-engine';
 import { createEmptySheet, type TableCatalog, type TableSheet } from '../../../src/core/table-model';
 import {
   NameMapper,
@@ -412,5 +413,117 @@ describe('evaluateDbSqlVariables — extended ORM / static db calls', () => {
     expect(calls[0]!.params).toEqual(['x as y']);
     expect(out).toBe('n=3');
     expect(ctx.dbSql.get('n')).toBe(3);
+  });
+
+  it('handles SQL doubled-quote escapes inside the {[sql ...]} tag scan (P2-04)', () => {
+    const mapper = NameMapper.fromCatalog(catalog);
+    const ctx = new TemplateEvalContext();
+    const { engine, calls } = createMockEngine(() => ({ columns: ['v'], values: [[42]] }));
+    const out = evaluateDbSqlVariables("{[sql SELECT 'it''s ]} tricky' FROM juesebiao]}", {
+      engine,
+      nameMapper: mapper,
+      ctx,
+    });
+    expect(out).toBe('42');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.sql).toContain("'it''s ]} tricky'");
+  });
+});
+
+// ─── P1-7 / P2-10: real SqliteEngine (no mock) ──────────────────────────────
+
+describe('evaluateCondExpression sql: trailing comparisons against a real SqliteEngine (P1-7)', () => {
+  const engines: SqliteEngine[] = [];
+
+  afterEach(() => {
+    while (engines.length > 0) {
+      engines.pop()?.dispose();
+    }
+  });
+
+  function buildHpCatalog(): TableCatalog {
+    const sheet = createEmptySheet({
+      uid: 'sheet_hp',
+      name: '角色表',
+      headers: ['row_id', '姓名', '阵营', '生命'],
+      orderNo: 1,
+      ddl: `CREATE TABLE juesebiao ( -- 角色表
+        row_id INTEGER PRIMARY KEY, -- 行号
+        xing_ming TEXT, -- 姓名
+        zhen_ying TEXT, -- 阵营
+        sheng_ming INTEGER -- 生命
+      );`,
+    });
+    sheet.content.push([1, '爱丽丝', '友方', 120]);
+    sheet.content.push([2, '鲍勃', '敌方', 80]);
+    return {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 99 },
+        },
+      },
+      sheet_hp: sheet as TableSheet,
+    };
+  }
+
+  async function createRealEngine(): Promise<{ engine: SqliteEngine; catalog: TableCatalog; mapper: NameMapper }> {
+    const catalog = buildHpCatalog();
+    const engine = new SqliteEngine();
+    engines.push(engine);
+    await engine.init();
+    engine.run('CREATE TABLE juesebiao (row_id INTEGER PRIMARY KEY, xing_ming TEXT, zhen_ying TEXT, sheng_ming INTEGER);');
+    engine.run('INSERT INTO juesebiao (row_id, xing_ming, zhen_ying, sheng_ming) VALUES (?, ?, ?, ?);', [1, '爱丽丝', '友方', 120]);
+    engine.run('INSERT INTO juesebiao (row_id, xing_ming, zhen_ying, sheng_ming) VALUES (?, ?, ?, ?);', [2, '鲍勃', '敌方', 80]);
+    return { engine, catalog, mapper: NameMapper.fromCatalog(catalog) };
+  }
+
+  it('splits a trailing comparison after FROM and compares the scalar result', async () => {
+    const { engine, catalog, mapper } = await createRealEngine();
+    const options = { catalog, ctx: new TemplateEvalContext(), engine, nameMapper: mapper };
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 > 1', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 > 2', options)).toBe(false);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 >= 2', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 == 2', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 != 2', options)).toBe(false);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 < 1', options)).toBe(false);
+  });
+
+  it('splits a trailing comparison after WHERE without splitting the WHERE clause itself', async () => {
+    const { engine, catalog, mapper } = await createRealEngine();
+    const options = { catalog, ctx: new TemplateEvalContext(), engine, nameMapper: mapper };
+    // 爱丽丝生命=120: `WHERE row_id = 1` is the query, `> 50` is the trailing comparison.
+    expect(evaluateCondExpression('sql:SELECT 生命 FROM 角色表 WHERE row_id = 1 > 50', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT 生命 FROM 角色表 WHERE row_id = 1 > 200', options)).toBe(false);
+    // COUNT(生命 > 50) = 2: the trailing `==` compares against the filtered count.
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 WHERE 生命 > 50 == 2', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 WHERE 生命 > 50 == 1', options)).toBe(false);
+  });
+
+  it('keeps bare WHERE comparisons on the whole-SQL truthiness path', async () => {
+    const { engine, catalog, mapper } = await createRealEngine();
+    const options = { catalog, ctx: new TemplateEvalContext(), engine, nameMapper: mapper, seedContent: '战斗' };
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 WHERE 生命 > 50', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 WHERE 生命 > 500', options)).toBe(false);
+    // AND-chained WHERE comparisons stay inside the SQL (truthiness path).
+    expect(evaluateCondExpression("sql:SELECT COUNT(*) FROM 角色表 WHERE 生命 > 50 AND 姓名 = '爱丽丝'", options)).toBe(true);
+    expect(evaluateCondExpression("sql:SELECT COUNT(*) FROM 角色表 WHERE 生命 > 50 AND 姓名 = '不存在'", options)).toBe(false);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 > 5, seed:战斗', options)).toBe(true);
+    expect(evaluateCondExpression('sql:SELECT COUNT(*) FROM 角色表 > 5, seed:逃跑', options)).toBe(false);
+  });
+
+  it('reports lastInsertRowid for comment-prefixed INSERT/REPLACE only (P2-10)', async () => {
+    const { engine } = await createRealEngine();
+    const lineCommented = engine.run('-- leading comment\nINSERT INTO juesebiao (row_id, xing_ming, zhen_ying, sheng_ming) VALUES (?, ?, ?, ?);', [3, '卡罗尔', '友方', 60]);
+    expect(lineCommented.changes).toBe(1);
+    expect(lineCommented.lastInsertRowid).toBe(3);
+    const blockCommented = engine.run('/* block\ncomment */ INSERT INTO juesebiao (row_id, xing_ming, zhen_ying, sheng_ming) VALUES (?, ?, ?, ?);', [4, '丹尼尔', '敌方', 30]);
+    expect(blockCommented.lastInsertRowid).toBe(4);
+    const updated = engine.run('-- bump\nUPDATE juesebiao SET sheng_ming = sheng_ming + 1 WHERE row_id = 1;');
+    expect(updated.changes).toBe(1);
+    expect(updated.lastInsertRowid).toBeUndefined();
   });
 });

@@ -953,8 +953,13 @@ export function usePlotWorldbookAgentControl() {
           totalMatched += res.totalMatched;
           totalSkipped += res.skipped;
           totalRemaining += res.remaining;
-          if (res.truncated && res.nextCursor && !firstTruncatedCursor) {
-            firstTruncatedCursor = { bookName, uid: String(res.nextCursor.uid) };
+          if (res.truncated) {
+            if (res.nextCursor && !firstTruncatedCursor) {
+              firstTruncatedCursor = { bookName, uid: String(res.nextCursor.uid) };
+            }
+            // Batch cap hit: stop scanning remaining books this run — the
+            // cursor resumes on the next run instead of widening the batch.
+            break;
           }
         }
       }

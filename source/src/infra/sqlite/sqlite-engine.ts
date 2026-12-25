@@ -396,8 +396,30 @@ export class SqliteEngine implements ISqliteEngine {
     // `last_insert_rowid()` is only meaningful after INSERT/REPLACE; querying
     // it after every UPDATE/DELETE (stale value) doubles per-row cost in bulk
     // hydration paths for no benefit.
-    const keyword = sql.trim().toUpperCase();
-    if (!keyword.startsWith('INSERT') && !keyword.startsWith('REPLACE')) {
+    let statementStart = sql;
+    for (;;) {
+      statementStart = statementStart.trimStart();
+      if (statementStart.startsWith('--')) {
+        const newline = statementStart.indexOf('\n');
+        if (newline < 0) {
+          statementStart = '';
+          break;
+        }
+        statementStart = statementStart.slice(newline + 1);
+        continue;
+      }
+      if (statementStart.startsWith('/*')) {
+        const close = statementStart.indexOf('*/', 2);
+        if (close < 0) {
+          statementStart = '';
+          break;
+        }
+        statementStart = statementStart.slice(close + 2);
+        continue;
+      }
+      break;
+    }
+    if (!/^(?:INSERT|REPLACE)\b/i.test(statementStart)) {
       return { changes };
     }
     const rowidResult = db.exec('SELECT last_insert_rowid();');

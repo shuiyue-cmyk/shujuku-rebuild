@@ -21,8 +21,6 @@ import {
 } from '../../core/sql-ddl';
 import {
   createEmptySheet,
-  deepCloneSheet,
-  deepCloneTableCatalog,
   getSortedSheets,
   isSheetKey,
   type TableCatalog,
@@ -30,6 +28,7 @@ import {
   type TableRow,
   type TableSheet,
 } from '../../core/table-model';
+import { cloneCatalogPreservingExtras, cloneSheetPreservingExtras } from '../table/sheet-extras';
 import type { IAiGateway, ITableDomain } from '../contracts';
 import type {
   ITemplateAssistantDomain,
@@ -378,7 +377,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
     catalog: TableCatalog,
     operations: readonly TemplateChangeOperation[],
   ): TemplateProposalCompileResultWithFingerprint {
-    const preview = deepCloneTableCatalog(catalog);
+    const preview = cloneCatalogPreservingExtras(catalog);
     const errors: string[] = [];
     const warnings: string[] = [];
     const clonedOps = operations.map(cloneOperation);
@@ -824,7 +823,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
     const previousSheets = new Map<string, TableSheet>();
     if (currentCatalog) {
       for (const { sheetKey, sheet } of getSortedSheets(currentCatalog)) {
-        previousSheets.set(sheetKey, deepCloneSheet(sheet));
+        previousSheets.set(sheetKey, cloneSheetPreservingExtras(sheet));
       }
     }
 
@@ -841,7 +840,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
     for (const { sheetKey, sheet } of previewEntries) {
       const prev = previousSheets.get(sheetKey);
       if (!prev || normalizeSheetSnapshotForDiff(prev) !== normalizeSheetSnapshotForDiff(sheet)) {
-        sheetsToUpsert.push({ sheetKey, sheet: deepCloneSheet(sheet) });
+        sheetsToUpsert.push({ sheetKey, sheet: cloneSheetPreservingExtras(sheet) });
       }
     }
 
@@ -869,7 +868,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
         try {
           if (entry.existedBefore) {
             const orig = previousSheets.get(entry.sheetKey);
-            if (orig) await this.tableDomain.upsertSheet(entry.sheetKey, deepCloneSheet(orig));
+            if (orig) await this.tableDomain.upsertSheet(entry.sheetKey, cloneSheetPreservingExtras(orig));
           } else {
             await this.tableDomain.dropSheet(entry.sheetKey);
           }
@@ -882,7 +881,7 @@ export class TemplateAssistantService implements ITemplateAssistantDomain {
         const orig = previousSheets.get(droppedKey);
         if (orig) {
           try {
-            await this.tableDomain.upsertSheet(droppedKey, deepCloneSheet(orig));
+            await this.tableDomain.upsertSheet(droppedKey, cloneSheetPreservingExtras(orig));
           } catch (rollbackErr) {
             this.logger.warn('[TemplateAssistant] Rollback drop failed:', droppedKey, rollbackErr);
           }
