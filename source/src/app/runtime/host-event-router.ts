@@ -100,7 +100,7 @@ export interface ManualOptimizationReviewEvent extends ManualOptimizationReviewE
 
 export interface TurnPromptInjector {
   setTurnPromptInjection(text: string | null): void;
-  setTurnBlockedWorldbookKeys(keys: ReadonlySet<string>): void;
+  setTurnBlockedWorldbookKeys(keys: ReadonlySet<string>): void | Promise<void>;
   clearTurnInjections(): void;
   /** Drops cached blocked-entry texts (chat switch / worldbook mutation). */
   invalidateBlockedWorldbookEntryTexts?: () => void;
@@ -1086,7 +1086,7 @@ export class HostEventRouter implements IHostEventRouter {
     const doc = this.resolveDocument();
     if (!doc || typeof doc.addEventListener !== 'function') return;
 
-    const onClick = (event: Event): void => {
+    const onSendPointer = (event: Event): void => {
       if (isRecordWithId(event.target, 'send_but')) {
         this.lastUserSendAt = this.clock.now();
         this.userSendIntentConsumed = false;
@@ -1102,10 +1102,15 @@ export class HostEventRouter implements IHostEventRouter {
       }
     };
 
-    doc.addEventListener('click', onClick, true);
+    const pointerEvents = ['click', 'pointerup', 'touchend'] as const;
+    for (const eventType of pointerEvents) {
+      doc.addEventListener(eventType, onSendPointer, true);
+    }
     doc.addEventListener('keydown', onKeydown, true);
     this.unsubscribers.push(() => {
-      doc.removeEventListener('click', onClick, true);
+      for (const eventType of pointerEvents) {
+        doc.removeEventListener(eventType, onSendPointer, true);
+      }
       doc.removeEventListener('keydown', onKeydown, true);
     });
   }
@@ -1589,6 +1594,7 @@ export class HostEventRouter implements IHostEventRouter {
 
       // ── Step 2: Planning slot (standalone recall OR plot progression) ──
       let userInputForAgent = pendingTextInBox;
+      let pendingStrategy2Writeback: string | null = null;
       const chatForContext = this.host.getChat();
       const recentAiMessages = collectRecentAiMessages(chatForContext);
       const recentMessages = collectRecentMessages(chatForContext);
@@ -1786,13 +1792,14 @@ export class HostEventRouter implements IHostEventRouter {
           if (s2.action === 'planned' && s2.finalMessage !== undefined) {
             const hasStrategy2Target = typeof this.host.setSendTextareaValue === 'function' || paramsRec !== null;
             if (hasStrategy2Target) {
-              textForHost = s2.finalMessage;
-              if (!disguise) {
-                this.host.setSendTextareaValue?.(s2.finalMessage);
-              }
-              if (paramsRec) {
-                paramsRec['prompt'] = s2.finalMessage;
-              }
+              // Defer writing to `#send_textarea` until ALL pre-gen awaits
+              // (including Step 3 Agent decision & blocked-entry warming) finish,
+              // so the final writeback runs on the last synchronous tick before
+              // returning to the host (matching d681465c: host immediately reads
+              // & clears `#send_textarea` and sends it out, never sitting visibly
+              // in the input box during Agent waits or leaving injected text
+              // stuck if Step 3 is stopped/aborted).
+              pendingStrategy2Writeback = s2.finalMessage;
             } else {
               // Non-browser fallback with no textarea or params writeback target.
               this.completionCompat?.setTurnPromptInjection(s2.finalMessage);
@@ -1849,6 +1856,24 @@ export class HostEventRouter implements IHostEventRouter {
       } else if (shouldRunAgent && !isScopeActive()) {
         abortSendForLostScope();
       }
+
+      // Final synchronous Strategy 2 writeback right before returning to the
+      // host: zero awaits follow this point, so TauriTavern's Generate()
+      // immediately reads & clears `#send_textarea` and sends the injected
+      // message straight out (never leaving it sitting in the input box).
+      if (pendingStrategy2Writeback !== null) {
+        if (isScopeActive() && !this.wasStoppedByUser) {
+          textForHost = pendingStrategy2Writeback;
+          if (!disguise) {
+            this.host.setSendTextareaValue?.(pendingStrategy2Writeback);
+          }
+          if (paramsRec) {
+            paramsRec['prompt'] = pendingStrategy2Writeback;
+          }
+        } else {
+          textForHost = pendingTextInBox;
+        }
+      }
     } catch (error: unknown) {
       extraMeta['error'] = errorMessage(error);
       this.logger.error(`[HostEventRouter] handleGenerationAfterCommands failed: ${errorMessage(error)}`);
@@ -1891,7 +1916,7 @@ export class HostEventRouter implements IHostEventRouter {
       && this.lastAgentApprovals.isolationKey === capturedIsolation
       && this.lastAgentApprovals.userFloorKey === userFloorKey) {
       const approvals = this.lastAgentApprovals;
-      this.completionCompat?.setTurnBlockedWorldbookKeys(new Set(approvals.blockedKeys));
+      await this.completionCompat?.setTurnBlockedWorldbookKeys(new Set(approvals.blockedKeys));
       params.extraMeta['agentDecisionOk'] = true;
       params.extraMeta['agentReusedApprovals'] = true;
       if (approvals.selectedEntries.length > 0 && hasAgentGreenlightHost(this.worldbook)) {
@@ -1980,7 +2005,7 @@ export class HostEventRouter implements IHostEventRouter {
           if (!params.isScopeActive()) return;
         }
       }
-      this.completionCompat?.setTurnBlockedWorldbookKeys(blockedKeys);
+      await this.completionCompat?.setTurnBlockedWorldbookKeys(blockedKeys);
 
       let promptBlock: string | undefined;
       if (decision.selectedEntries.length > 0 && hasAgentGreenlightHost(this.worldbook)) {

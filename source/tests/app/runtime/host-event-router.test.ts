@@ -2166,4 +2166,155 @@ describe('HostEventRouter W5-A fixes', () => {
 
     await endedPromise;
   });
+
+  it('Strategy 2 (disguise OFF): defers #send_textarea writeback until AFTER Agent decision & warming complete', async () => {
+    let textarea = '我要推门进去';
+    const order: string[] = [];
+    let resolveAgent!: () => void;
+    const agentGate = new Promise<void>(resolve => {
+      resolveAgent = resolve;
+    });
+
+    const completionCompat = {
+      setTurnPromptInjection: vi.fn(),
+      setTurnBlockedWorldbookKeys: vi.fn(async () => {
+        order.push('warm_blocked_start');
+        await Promise.resolve();
+        order.push('warm_blocked_done');
+      }),
+      clearTurnInjections: vi.fn(),
+    };
+
+    const h = createHarness({
+      chat: [{ name: 'AI', is_user: false, mes: '门后传来低语。' }],
+      endedDebounceMs: 0,
+      completionCompat,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: {
+          ...snap.globalMeta,
+          plotEnabledGlobal: true,
+        },
+        profile: {
+          ...snap.profile,
+          sections: {
+            ...snap.profile.sections,
+            plotSettings: { enabled: true, pendingDisguiseEnabled: false },
+          },
+        },
+      }),
+    });
+    h.host.getSendTextareaValue = vi.fn(() => textarea);
+    h.host.setSendTextareaValue = vi.fn((val: string) => {
+      order.push(`set_textarea:${val}`);
+      textarea = val;
+      return true;
+    });
+    vi.mocked(h.plot.runPlotProgression).mockImplementation(async () => {
+      order.push('plot_done');
+      return {
+        status: 'ok',
+        presetName: 'default',
+        taskResults: [],
+        mergedTags: {},
+        finalInjectionText: '<plot>门后隐藏着机关</plot>',
+        durationMs: 10,
+      };
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    vi.mocked(h.host.getWorldbookEntries).mockResolvedValue([] as never);
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockImplementation(async () => {
+      order.push('agent_start');
+      await agentGate;
+      order.push('agent_done');
+      return {
+        ok: true,
+        greenlightGranted: true,
+        selectedEntries: [],
+      } as never;
+    });
+
+    h.router.start();
+    const params: Record<string, unknown> = {};
+    const gacPromise = h.router.handleGenerationAfterCommands('normal', params, false);
+
+    // Wait until plot finished and Agent is awaiting: `#send_textarea` MUST
+    // still contain only the user's original short text (never polluted early!).
+    await flushMicrotasks();
+    expect(order).toEqual(['plot_done', 'agent_start']);
+    expect(textarea).toBe('我要推门进去');
+    expect(h.host.setSendTextareaValue).not.toHaveBeenCalled();
+
+    // Release Agent: warming completes FIRST, and `#send_textarea` writeback is
+    // the VERY LAST synchronous step right before returning to the host.
+    resolveAgent();
+    await gacPromise;
+    expect(order).toEqual([
+      'plot_done',
+      'agent_start',
+      'agent_done',
+      'warm_blocked_start',
+      'warm_blocked_done',
+      'set_textarea:我要推门进去\n\n<plot>门后隐藏着机关</plot>',
+    ]);
+    expect(textarea).toBe('我要推门进去\n\n<plot>门后隐藏着机关</plot>');
+    expect(params['prompt']).toBe('我要推门进去\n\n<plot>门后隐藏着机关</plot>');
+  });
+
+  it('Strategy 2 (disguise OFF): stopping generation during Agent never writes injected plot into #send_textarea', async () => {
+    let textarea = '我要推门进去';
+    let resolveAgent!: () => void;
+    const agentGate = new Promise<void>(resolve => {
+      resolveAgent = resolve;
+    });
+
+    const h = createHarness({
+      chat: [{ name: 'AI', is_user: false, mes: '门后传来低语。' }],
+      endedDebounceMs: 0,
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: {
+          ...snap.globalMeta,
+          plotEnabledGlobal: true,
+        },
+        profile: {
+          ...snap.profile,
+          sections: {
+            ...snap.profile.sections,
+            plotSettings: { enabled: true, pendingDisguiseEnabled: false },
+          },
+        },
+      }),
+    });
+    h.host.getSendTextareaValue = vi.fn(() => textarea);
+    h.host.setSendTextareaValue = vi.fn((val: string) => {
+      textarea = val;
+      return true;
+    });
+    vi.mocked(h.plot.runPlotProgression).mockResolvedValue({
+      status: 'ok',
+      presetName: 'default',
+      taskResults: [],
+      mergedTags: {},
+      finalInjectionText: '<plot>不应残留进输入框</plot>',
+      durationMs: 10,
+    });
+    vi.mocked(h.worldbook.getAgentControlMode).mockReturnValue('agent' as never);
+    vi.mocked(h.worldbook.evaluateAgentDecision).mockImplementation(async () => {
+      await agentGate;
+      return { ok: true, greenlightGranted: true, selectedEntries: [] } as never;
+    });
+
+    h.router.start();
+    const gacPromise = h.router.handleGenerationAfterCommands('normal', {}, false);
+    await flushMicrotasks();
+
+    // User clicks Stop while Agent is still running
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STOPPED);
+    resolveAgent();
+    await gacPromise;
+
+    expect(h.host.setSendTextareaValue).not.toHaveBeenCalled();
+    expect(textarea).toBe('我要推门进去');
+  });
 });

@@ -841,10 +841,8 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
               completionCompatRef.current?.setTurnPromptInjection(text);
             },
             setTurnBlockedWorldbookKeys: (keys: ReadonlySet<string>) => {
-              // Eagerly start (async) population now; the completion resolver
-              // awaits the same promise chain before CCSR filtering.
-              void populateBlockedEntryTexts(keys);
               completionCompatRef.current?.setTurnBlockedWorldbookKeys(keys);
+              return populateBlockedEntryTexts(keys);
             },
             invalidateBlockedWorldbookEntryTexts: () => {
               invalidateBlockedEntryTextCache();
@@ -961,9 +959,14 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
     const bootSpan = services.tracer.startSpan('app.bootstrap');
     try {
       // 0. Subscribe to host events FIRST so a chat switch during the slow
-      // settings/SQLite hydration below is never missed.
-      services.eventRouter.start();
+      // settings/SQLite hydration below is never missed. Start
+      // `completionCompat` BEFORE `eventRouter` so `completionCompat`'s
+      // `GENERATION_AFTER_COMMANDS` listener initializes turn state first
+      // synchronously (matching d681465c `completionCompatibility.begin()`),
+      // and `eventRouter` finishes LAST right after writing `#send_textarea`
+      // with zero trailing async listeners delaying host send.
       completionCompat.start();
+      services.eventRouter.start();
 
       // 1. Settings load (with automatic read-only legacy settings migration).
       const settingsSpan = services.tracer.startSpan('bootstrap.settings_load', undefined, bootSpan.runId);

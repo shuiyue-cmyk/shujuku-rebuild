@@ -474,15 +474,9 @@ export class PlotDomainService implements IPlotDomain {
         }
       }
     }
-    if (targetIndex < 0) {
-      for (let i = chat.length - 1; i >= 0; i -= 1) {
-        const message = chat[i] as Record<string, unknown>;
-        if (message['is_user'] === true) {
-          targetIndex = i;
-          break;
-        }
-      }
-    }
+    // Strategy 2 runs before the new user floor exists in `chat[]`: never
+    // overwrite an earlier turn's unrelated user floor via `setChatMessages`
+    // mid-send. Per-chat settings + memory already persist `$6` across reloads.
     if (targetIndex < 0) return false;
 
     const tasksRecord: Record<string, string> = entry.tasks ? { ...entry.tasks } : {};
