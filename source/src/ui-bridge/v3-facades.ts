@@ -172,18 +172,23 @@ export async function fetchOpencodeGoUsage(
 
 // ─── Safe HTTP Endpoint Validation ──────────────────────────────────────────
 
-function isDisallowedIpv4Address(host: string): boolean {
+/**
+ * True only for IPv4 ranges that must never be endpoints even on a LAN:
+ * cloud metadata link-local `169.254.0.0/16` (AWS/GCP IMDS), `0.0.0.0/8`
+ * ("this network"), and multicast/reserved `224.0.0.0/4`+ (incl. broadcast).
+ * Private LAN ranges (`10/8`, `172.16/12`, `192.168/16`) and loopback stay
+ * ALLOWED — mirrors the Wave-6 `domain/ai/protocol-adapter` policy so
+ * TauriTavern users can self-host relays on their own network
+ * (e.g. `http://192.168.1.10:3000/v1`).
+ */
+function isBlockedIpv4Address(host: string): boolean {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!match) return false;
   const a = Number(match[1]);
   const b = Number(match[2]);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
-  if (a === 10) return true;
-  if (a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
   if (a === 0) return true;
+  if (a === 169 && b === 254) return true;
   if (a >= 224) return true;
   return false;
 }
@@ -216,24 +221,21 @@ function expandIpv6Groups(host: string): number[] | null {
 }
 
 /**
- * True for IPv6 private / link-local / multicast / documentation / unspecified
- * addresses that must never be treated as public API endpoints:
- * `fc00::/7` (unique-local), `fe80::/10` (link-local), `ff00::/8`
- * (multicast), `2001:db8::/32` (documentation), `::/128` (unspecified), and
- * NAT64 `64:ff9b::/96` embeddings of a private IPv4 address. Loopback
- * (`::1`) is handled by the caller.
+ * True for IPv6 addresses that must never be endpoints: unspecified `::`,
+ * multicast `ff00::/8`, documentation `2001:db8::/32`, and NAT64
+ * `64:ff9b::/96` embeddings of a blocked IPv4 host. Unique-local
+ * `fc00::/7`, link-local `fe80::/10`, and loopback `::1` stay ALLOWED for
+ * LAN/self-hosted relays (Wave-6 `protocol-adapter` parity).
  */
-function isDisallowedIpv6Address(host: string): boolean {
+function isBlockedIpv6Address(host: string): boolean {
   const groups = expandIpv6Groups(host);
   if (!groups) return true;
   const [first = 0, second = 0] = groups;
   if (groups.every(group => group === 0)) return true;
-  if ((first & 0xfe00) === 0xfc00) return true;
-  if ((first & 0xffc0) === 0xfe80) return true;
   if ((first & 0xff00) === 0xff00) return true;
   if (first === 0x2001 && second === 0x0db8) return true;
   // NAT64 well-known prefix 64:ff9b::/96 embeds the target IPv4 in the last
-  // 32 bits; apply the same IPv4 private-range guard to the embedded host.
+  // 32 bits; apply the same blocked-IPv4 guard to the embedded host.
   if (
     first === 0x0064 && second === 0xff9b
     && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0
@@ -241,10 +243,12 @@ function isDisallowedIpv6Address(host: string): boolean {
     const hi = groups[6] ?? 0;
     const lo = groups[7] ?? 0;
     const embedded = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return isDisallowedIpv4Address(embedded);
+    return isBlockedIpv4Address(embedded);
   }
   return false;
 }
+
+const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set(['metadata.google.internal']);
 
 function normalizeMappedIpv6Host(host: string): string {
   const lower = host.toLowerCase();
@@ -267,12 +271,23 @@ function normalizeMappedIpv6Host(host: string): string {
 }
 
 /**
- * Throws an `Error` if `endpoint` is empty, uses an unsafe scheme, contains
- * backslashes, uses protocol-relative syntax, embeds URL userinfo
- * credentials, uses non-loopback `http://`, or targets
- * private/link-local/multicast/reserved IP addresses (IPv4, IPv4-mapped
- * IPv6, and native IPv6 unique-local/link-local/multicast/documentation).
- * Same-origin relative paths (`/path`, `./path`) are allowed.
+ * Throws an `Error` if `endpoint` is empty, uses a non-HTTP(S) scheme,
+ * contains backslashes, uses protocol-relative syntax, embeds URL
+ * credentials, or targets a cloud metadata / reserved address.
+ *
+ * TauriTavern relaxation (Wave-6 `domain/ai/protocol-adapter` parity):
+ * `http:` and `https:` are both allowed for every host class the user can
+ * legitimately self-host — loopback (`localhost`, `127.0.0.1`, `::1`), LAN
+ * private IPv4 (`192.168/16`, `10/8`, `172.16/12`), IPv6 unique-local /
+ * link-local (`fc00::/7`, `fe80::/10`), mDNS/LAN names (`.local`, `.lan`),
+ * public hostnames over plain `http://`, and same-origin relative paths
+ * (`/path`, `./path`). Still blocked: dangerous schemes (`javascript:`,
+ * `file:`, `data:`, `vbscript:`, `ftp:` ...), embedded URL credentials
+ * (`user:pass@host` — stricter than the domain layer, kept here), cloud
+ * metadata endpoints (`169.254.169.254`, `metadata.google.internal`), and
+ * reserved ranges (`0.0.0.0/8`, multicast/reserved IPv4,
+ * unspecified/multicast/documentation IPv6) — including IPv4-mapped and
+ * NAT64-embedded spellings of them.
  */
 export function assertSafeHttpEndpoint(endpoint: string): void {
   const raw = String(endpoint ?? '').trim();
@@ -302,21 +317,17 @@ export function assertSafeHttpEndpoint(endpoint: string): void {
   if (url.username || url.password) {
     throw new Error('Endpoint URL must not contain embedded credentials; put the key in the API key field.');
   }
-  const host = url.hostname.replace(/^\[|\]$/g, '');
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-
-  if (url.protocol === 'http:' && !isLoopback) {
-    throw new Error('Plain http:// endpoints are only permitted for localhost.');
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (BLOCKED_METADATA_HOSTS.has(host)) {
+    throw new Error(`Cloud metadata endpoint "${host}" is not permitted.`);
   }
 
-  if (!isLoopback) {
-    const numericHost = normalizeMappedIpv6Host(host);
-    if (isDisallowedIpv4Address(numericHost)) {
-      throw new Error(`Private or reserved IP endpoint "${host}" is not permitted.`);
-    }
-    if (numericHost.includes(':') && isDisallowedIpv6Address(numericHost)) {
-      throw new Error(`Private or reserved IP endpoint "${host}" is not permitted.`);
-    }
+  const numericHost = normalizeMappedIpv6Host(host);
+  if (isBlockedIpv4Address(numericHost)) {
+    throw new Error(`Blocked metadata or reserved IP endpoint "${host}" is not permitted.`);
+  }
+  if (numericHost.includes(':') && isBlockedIpv6Address(numericHost)) {
+    throw new Error(`Blocked metadata or reserved IP endpoint "${host}" is not permitted.`);
   }
 }
 

@@ -132,6 +132,7 @@ import { useChatChangedListener, watchChatChanged_ACU } from '../presentation-v2
 import { useDevOptions } from '../presentation-v2/composables/useDevOptions';
 import { useTemplateRuntimeChangeListener } from '../presentation-v2/composables/useTemplateRuntimeChangeListener';
 import { canCloseUi, canLeaveCurrentPage } from '../presentation-v2/composables/useUiCloseGuard';
+import { useContentReplaceStore } from '../presentation-v2/stores/content-replace-store';
 import { useRootShellStore } from '../presentation-v2/stores/root-shell-store';
 import { useRouterStore } from '../presentation-v2/stores/router-store';
 import { useThemeStore } from '../presentation-v2/stores/theme-store';
@@ -235,6 +236,11 @@ watch(() => rootShell.openRefreshTick, () => router.syncFeatureGatesFromSettings
 useTemplateRuntimeChangeListener();
 
 onMounted(() => {
+  // Global manual Diff-review registration at root mount: active right
+  // after startup without visiting ContentReplacePage first. Idempotent
+  // per bound runtime; intentionally not disposed on unmount (the dialog
+  // host is global and reviews arrive at generation end).
+  useContentReplaceStore().installManualOptimizationReviewHandler();
   router.ensureActiveVisible();
   // 这一提示上线前就在默认风格下选好 Claude 主题的用户：打开面板时同样问一次
   void suggestClaudeStyleOnce_UB(useThemeStore().activeId);

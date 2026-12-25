@@ -4,7 +4,7 @@
  * v2/v3 页面只依赖本 store；底层通过 vnext `services.settings` + `services.optimization`
  * + `services.host` + `services.ai` 协作，未绑定 ui-bridge 时优雅降级为内存态。
  */
-import { defineStore } from 'pinia';
+import { defineStore, type Pinia } from 'pinia';
 import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP, prepareTextForDecisionTest } from '../../domain/optimization';
 import { buildContentQualityDecisionBody } from '../../domain/recall/decision-api-client';
 import {
@@ -1238,3 +1238,21 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     },
   },
 });
+
+/**
+ * Root-boot entry point for the manual Diff-review handler. App bootstrap
+ * (`presentation-v2/bootstrap/mount.ts` + `presentation-v3/App.vue`) calls
+ * this during root app mount so manual confirmation is active immediately
+ * after TT startup — without the user first visiting `ContentReplacePage`.
+ * Registration is idempotent per bound runtime (see
+ * `installManualOptimizationReviewHandler`); an unbound runtime yields a
+ * no-op disposer, and boot must never fail because of this wiring.
+ */
+export function installManualOptimizationReviewHandlerAtBoot_ACU(pinia?: Pinia): () => void {
+  try {
+    return useContentReplaceStore(pinia).installManualOptimizationReviewHandler();
+  } catch (error) {
+    getUiLogger().warn('[ACU-V2] 手动优化复核处理器的启动注册失败:', error);
+    return () => {};
+  }
+}

@@ -11,6 +11,21 @@ import type { SupportKbArticle, SupportKbTopicMeta } from '../m5-contracts';
 export const SUPPORT_KB_ARTICLES: readonly SupportKbArticle[] = [
   // ─── Core ─────────────────────────────────────────────────────────────────
   {
+    id: 'overview',
+    title: '基础总览、界面模式、外观与仪表盘',
+    category: 'core',
+    keywords: ['overview', 'unbirthdb', '数据库', '扩展', '安装', 'tauritavern', 'tt', 'sillytavern', 'st', 'webkitgtk', 'linux', '基础模式', '高手模式', '切换模式', '基础配置', '仪表盘', '运行概览', '健康状态', '常用开关', '功能与进阶', '飞行模式', '自动更新开关', '静默提示框', '外观', '界面风格', '主题', '界面缩放', '颜色模式', '手机端', '全部页面', 'ai 客服', '客服', '怎么用', '新手', '入门', '上手'],
+    summary: '产品定位、TauriTavern 运行边界、基础/高手模式导航、外观主题与高手模式仪表盘概览。',
+    content: [
+      'UnbirthDB is a database extension built for TauriTavern (TT) with a built-in SQLite engine and visual panel; it does not depend on TavernHelper for core table functionality.',
+      '- Support boundary: TauriTavern only — original SillyTavern (ST) is no longer supported and may behave abnormally. On Linux, TauriTavern needs WebKitGTK >= 2.48; an older kernel may prevent the built-in SQLite engine from unpacking, so tables cannot load.',
+      '- Basic mode （基础模式）: the sidebar keeps 基础配置 (API presets, streamlined update settings, table templates, plot progression) and AI 客服. Expert mode （高手模式） expands all pages in groups: 概览 (仪表盘), 配置 (fill workbench / rules, plot, recall, Agent, API), 功能 (智能续写, 交火模式, 正文替换, Token 节省), 工具 (数据管理, 高级工具, AI 客服), and 开发者 (开发者选项) once enabled on the dashboard. Switch at the sidebar bottom, mobile 全部页面 bottom, or 外观与界面 -> 显示 -> 界面模式; unsaved edits prompt before switching away.',
+      '- Appearance (local display only, never business data): 默认 style with the built-in themes plus import/export/delete of custom theme JSON; Claude / Minimax / Astra styles with 颜色模式 (浅色 / 跟随系统 / 深色); Claude can collapse the desktop sidebar to icons; liquid glass adds blur/refraction to chrome; 界面缩放 offers 100% / 110% / 125%.',
+      '- Dashboard (expert-mode home): five status cards for API completeness, table-update readiness/backlog, SQL schema fit, crossfire vector prerequisites, and runtime-log errors — only red/yellow cards need action. Common switches: 飞行模式 (current chat only: suppresses plot progression), 自动更新 (default on: auto-fill after each reply), 静默提示框 (default off). Feature toggles there control plot progression, recall, continuation, 正文替换, crossfire, Token 节省 (turning it off also disables auto chronicle compression), and developer options.',
+      '- Support entry: AI 客服 sits beside 基础配置 in basic mode and under 工具 in expert mode; it reuses an API preset by default or a separate custom API, and diagnostics are attached only when the user explicitly enables 附带脱敏诊断与最近报错 (redacted, never API keys or chat text).',
+    ].join('\n'),
+  },
+  {
     id: 'sql-tables-storage',
     title: 'SQL Tables & udb_v3 Storage / Floor Rollback',
     category: 'core',
@@ -135,6 +150,20 @@ export const SUPPORT_KB_ARTICLES: readonly SupportKbArticle[] = [
     ].join('\n'),
   },
   {
+    id: 'token-savings',
+    title: 'Token 节省（纪要与世界书压缩）',
+    category: 'features',
+    keywords: ['token-savings', 'token 节省', '省 token', '压缩纪要', '压缩世界书', '自动压缩纪要表', '有损压缩', '手动压缩', '压缩预览', '核验预设', '压缩预设', '压缩并发数', 'babeltele', '确认替换压缩', '脚本保护'],
+    summary: '有损压缩与独立核验机制、自动压缩纪要表、手动压缩预览与确认替换、含脚本/变量条目的自动保护。',
+    content: [
+      'Token Savings (expert mode -> 功能与进阶 -> Token 节省, default off; turning the master switch off also disables 自动压缩纪要表 and aborts in-flight work) lossily rewrites chronicle/worldbook text for model-context token savings.',
+      '- 有损压缩声明 (lossy-compression warning): compression is checked by hard programmatic anchors (YAML/tags/numbers/identifiers preserved and token count strictly smaller) plus an independent 核验 API 预设 semantic audit; a failed audit retries once conservatively and otherwise keeps the original. Once replaced or auto-written, this feature cannot undo it — back up important worldbooks first.',
+      '- Settings: choose 压缩 API 预设 and 核验 API 预设 (prefer a rigorous model for audit cross-checking), set 压缩并发数 (default 2), and optionally enable 自动压缩纪要表 (background-compresses rows added/changed by the latest fill; safely aborts on chat switch or new fill instead of overwriting).',
+      '- Manual flow: pick 当前纪要 or a worldbook, select entries, run 压缩并预览 to compare original/compressed/saved percentage, deselect anything you do not want replaced, then confirm with 确认替换压缩.',
+      '- 脚本保护机制 (script protection): entries containing scripts, template variables (EJS / {{...}} / ${...}), code blocks, <script>, MVU tags, automation bindings, database-generated entries, or pure structured JSON are auto-locked and cannot be selected, so functional entries are not broken by compression. Try manual preview before enabling auto compression.',
+    ].join('\n'),
+  },
+  {
     id: 'smart-continuation',
     title: 'Smart Continuation Workflow',
     category: 'features',
@@ -222,6 +251,11 @@ function toTopicMeta(article: SupportKbArticle): SupportKbTopicMeta {
 /** Returns the compact topic index without full article bodies. */
 export function listSupportKbTopics(): readonly SupportKbTopicMeta[] {
   return SUPPORT_KB_ARTICLES.map(toTopicMeta);
+}
+
+/** Returns the always-available product overview article (legacy getSupportOverviewTopic parity). */
+export function getSupportOverviewTopic(): SupportKbArticle | null {
+  return getSupportKbArticle('overview');
 }
 
 /** Returns a single full KB article by ID (case-insensitive), or null if unknown. */

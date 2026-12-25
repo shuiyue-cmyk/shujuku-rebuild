@@ -165,30 +165,66 @@ const nullPresets: TokenSavingsPresets = {
   },
 };
 
-describe('W3-C assertSafeHttpEndpoint IPv6 / userinfo hardening', () => {
-  it('rejects IPv6 private, link-local, multicast, documentation and mapped-private hosts', () => {
+describe('W7-E assertSafeHttpEndpoint LAN relaxation (Wave-6 protocol-adapter parity)', () => {
+  it('rejects dangerous schemes, cloud metadata, reserved ranges, and embedded credentials', () => {
     const rejected = [
-      'https://[fe80::1]/v1',
-      'https://[fd00::1]/v1',
-      'https://[fc00::1234]/v1',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'data:text/plain;base64,SGVsbG8=',
+      'vbscript:msgbox(1)',
+      'ftp://example.com/v1',
+      'http://169.254.169.254/latest/meta-data/',
+      'https://169.254.169.254/v1',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'https://metadata.google.internal./v1',
+      'http://[::ffff:169.254.169.254]/v1',
+      // NAT64 embedding of the metadata address (169.254.169.254 = a9fe:a9fe).
+      'http://[64:ff9b::a9fe:a9fe]/v1',
+      'http://0.0.0.0/v1',
+      'http://224.0.0.1/v1',
       'https://[ff02::1]/v1',
       'https://[2001:db8::1]/v1',
       'https://[::]/v1',
-      'https://[::ffff:192.168.1.5]/v1',
-      'https://[::ffff:c0a8:105]/v1',
+      '//evil.example.com/v1',
+      '',
+      // Embedded credentials stay blocked at the ui-bridge facade even
+      // though the domain layer tolerates them (redacted in call logs).
       'https://user:pass@api.example.com/v1',
       'https://user@api.example.com/v1',
+      'http://user:pass@192.168.1.10:3000/v1',
     ];
     for (const url of rejected) {
       expect(() => assertSafeHttpEndpoint(url), url).toThrow();
     }
   });
 
-  it('allows public IPv6, loopback http, and public https hosts', () => {
-    expect(() => assertSafeHttpEndpoint('https://[2606:4700:4700::1111]/v1')).not.toThrow();
-    expect(() => assertSafeHttpEndpoint('http://[::1]:8080/v1')).not.toThrow();
-    expect(() => assertSafeHttpEndpoint('https://api.example.com/v1')).not.toThrow();
-    expect(() => assertSafeHttpEndpoint('https://8.8.8.8/v1')).not.toThrow();
+  it('allows LAN / loopback / .local / .lan / ULA / link-local http relays and public hosts', () => {
+    const allowed = [
+      'http://192.168.1.10:3000/v1',
+      'http://10.0.0.5:8080/v1',
+      'http://172.16.0.2:11434/v1',
+      'http://172.31.255.254:11434/v1',
+      'https://192.168.1.5/v1',
+      'https://10.0.0.1/v1',
+      'http://my-relay.example.com/v1',
+      'http://localhost:8080/v1',
+      'http://127.0.0.1:11434/v1',
+      'http://printer.local:3000/v1',
+      'http://relay.lan/v1',
+      'http://[::1]:8080/v1',
+      'http://[fd00::1]:8080/v1',
+      'http://[fc00::1234]:8080/v1',
+      'https://[fe80::1]/v1',
+      'http://[::ffff:192.168.1.10]:3000/v1',
+      'https://[2606:4700:4700::1111]/v1',
+      'https://api.example.com/v1',
+      'https://8.8.8.8/v1',
+      '/api/relative',
+      './relative/path',
+    ];
+    for (const url of allowed) {
+      expect(() => assertSafeHttpEndpoint(url), url).not.toThrow();
+    }
   });
 });
 
@@ -589,6 +625,19 @@ describe('W3-C checkpoint facades', () => {
     expect(legacy.format).toBe('udb_v3_checkpoint');
     expect(legacy.templateSnapshot.presetName).toBe('LegacyPreset');
     expect(Object.keys(legacy.catalog)).toContain('sheet_test');
+    // W7-E #10: legacy guideSnapshot.data converts into a v3 meta guide
+    // (blank: headers + config only, data rows are not seed rows).
+    expect(legacy.guideSnapshot.guide).not.toBeNull();
+    expect(legacy.guideSnapshot.guide?.version).toBe(1);
+    expect(legacy.guideSnapshot.guide?.updatedAt).toBe(1700000000000);
+    expect(legacy.guideSnapshot.guide?.sheets).toHaveLength(1);
+    const guideSheet = legacy.guideSnapshot.guide?.sheets[0];
+    expect(guideSheet?.sheetKey).toBe('sheet_test');
+    expect(guideSheet?.uid).toBe('sheet_test');
+    expect(guideSheet?.name).toBe('TestSheet');
+    expect(guideSheet?.headers).toEqual(['row_id', 'Name']);
+    expect(guideSheet?.ddl).toContain('CREATE TABLE test_sheet');
+    expect(guideSheet?.seedRows).toBeUndefined();
 
     const bare = parseTableCheckpointFile({ sheet_test: sheet });
     expect(Object.keys(bare.catalog)).toContain('sheet_test');
@@ -597,6 +646,99 @@ describe('W3-C checkpoint facades', () => {
     expect(() => parseTableCheckpointFile(dangerous)).toThrow(/危险键/);
     expect(() => parseTableCheckpointFile({ hello: 'world' })).toThrow();
     expect(() => parseTableCheckpointFile('not-an-object')).toThrow();
+  });
+
+  it('converts legacy guide variants: explicit _seedRows kept, internalSheetGuide accepted, v3 guide wins', () => {
+    const sheet = createSheet();
+
+    // Explicit legacy _seedRows survive as v3 seedRows; plain data rows do not.
+    const withSeed = parseTableCheckpointFile({
+      format: 'acu-table-checkpoint',
+      version: 1,
+      createdAt: 1700000000000,
+      tableSnapshot: { sheet_test: sheet },
+      templateSnapshot: { data: { sheet_test: sheet }, presetName: 'P' },
+      guideSnapshot: {
+        data: {
+          mate: { type: 'chatSheets', version: 1 },
+          sheet_test: { ...sheet, _seedRows: [['seed-1', 'SeedRow']] },
+        },
+      },
+    });
+    expect(withSeed.guideSnapshot.guide?.sheets[0]?.seedRows).toEqual([['seed-1', 'SeedRow']]);
+    expect(withSeed.guideSnapshot.guide?.mate).toMatchObject({ type: 'chatSheets' });
+
+    // Top-level catalog-shaped internalSheetGuide converts the same way.
+    const internalCatalog = parseTableCheckpointFile({
+      format: 'acu-table-checkpoint',
+      version: 1,
+      createdAt: 1700000000000,
+      tableSnapshot: { sheet_test: sheet },
+      internalSheetGuide: { sheet_test: sheet },
+    });
+    expect(internalCatalog.guideSnapshot.guide?.sheets[0]?.headers).toEqual(['row_id', 'Name']);
+    expect(internalCatalog.guideSnapshot.guide?.sheets[0]?.seedRows).toBeUndefined();
+
+    // Top-level v3-shaped internalSheetGuide is taken as-is.
+    const v3Guide = {
+      version: 2,
+      updatedAt: 999,
+      sheets: [{ sheetKey: 'sheet_test', uid: 'sheet_test', name: 'T', headers: ['row_id'] }],
+    };
+    const internalV3 = parseTableCheckpointFile({
+      catalog: { sheet_test: sheet },
+      internalSheetGuide: v3Guide,
+    });
+    expect(internalV3.guideSnapshot.guide?.version).toBe(2);
+    expect(internalV3.guideSnapshot.guide?.updatedAt).toBe(999);
+
+    // An explicit v3 guideSnapshot.guide wins over legacy guideSnapshot.data.
+    const explicitWins = parseTableCheckpointFile({
+      catalog: { sheet_test: sheet },
+      guideSnapshot: { guide: v3Guide, data: { sheet_test: sheet } },
+    });
+    expect(explicitWins.guideSnapshot.guide?.version).toBe(2);
+
+    // Malformed legacy guide data still fails loudly instead of dropping.
+    expect(() => parseTableCheckpointFile({
+      catalog: { sheet_test: sheet },
+      guideSnapshot: { data: { sheet_test: { name: 'NoContent' } } },
+    })).toThrow();
+    expect(() => parseTableCheckpointFile({
+      catalog: { sheet_test: sheet },
+      guideSnapshot: { data: 'not-a-catalog' },
+    })).toThrow();
+  });
+
+  it('restoring a legacy checkpoint persists the converted blank guide into chat meta', async () => {
+    const harness = await createBoundRuntime('ckpt-legacy-guide', 'char-A.png');
+    try {
+      const sheet = createSheet();
+      const legacy = parseTableCheckpointFile({
+        format: 'acu-table-checkpoint',
+        version: 1,
+        createdAt: 1700000000000,
+        tableSnapshot: { sheet_test: sheet },
+        templateSnapshot: { data: { sheet_test: sheet }, presetName: 'LegacyPreset' },
+        guideSnapshot: { data: { sheet_test: sheet } },
+      });
+      const result = await restoreTableCheckpointFile(legacy);
+      expect(result.guideRestored).toBe(true);
+      expect(result.restoredSheets).toBe(1);
+
+      const metaStore = new UdbChatMetaStore();
+      const guide = metaStore.getSheetGuide(
+        harness.chatMessages as unknown as ChatMessageRecord[],
+        harness.runtime.services.settings.getActiveIsolationCode(),
+      );
+      expect(guide).not.toBeNull();
+      expect(guide?.sheets).toHaveLength(1);
+      expect(guide?.sheets[0]?.sheetKey).toBe('sheet_test');
+      expect(guide?.sheets[0]?.headers).toEqual(['row_id', 'Name']);
+      expect(guide?.sheets[0]?.seedRows).toBeUndefined();
+    } finally {
+      await harness.runtime.dispose();
+    }
   });
 
   it('builds a full checkpoint (catalog + template + guide) and restores it after mutation', async () => {

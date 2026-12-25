@@ -18,6 +18,11 @@ import {
   type TableSheet,
 } from '../../core/table-model';
 import type { ChronicleRecallRow, RecallHit } from '../m4-contracts';
+import {
+  applyExcludeRulesToText,
+  parseContextBoundaryRules,
+  type PlotContextBoundaryRule,
+} from '../plot/plot-tag-utils';
 import { DEFAULT_LOCAL_FIXED_COUNT, DEFAULT_MAX_RECALL_COUNT } from './recall-settings';
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -63,19 +68,93 @@ const NOISE_BLOCK_PATTERNS: readonly RegExp[] = NOISE_TAG_NAMES.map(
   tag => new RegExp(`<${tag}(?:\\s[^>]*)?>[\\s\\S]*?</${tag}\\s*>`, 'gi'),
 );
 
+/**
+ * Built-in recall-floor exclude rules — the legacy time-recall plot preset's
+ * `contextExcludeRules` (`d681465c` `DEFAULT_TIME_RECALL_PLOT_PRESET_ACU`):
+ * literal `<tag` … `</tag>` boundaries for every built-in noise tag.
+ */
+export const DEFAULT_RECALL_CONTEXT_EXCLUDE_RULES: readonly PlotContextBoundaryRule[] =
+  NOISE_TAG_NAMES.map(tag => ({ start: `<${tag}`, end: `</${tag}>` }));
+
+export type RecallContextExcludeRule = PlotContextBoundaryRule;
+
+/**
+ * MVU variable-update blocks (legacy `stripMvuUpdateBlocks_ACU` semantics):
+ * a block ends at its close tag, or — when unclosed — protects everything to
+ * the end of the text so half-written variable updates never leak into recall.
+ */
+const MVU_UPDATE_BLOCK_PATTERN = /<(updatevariable|variableupdate|jsonpatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+
+export interface CleanFloorTextForRecallOptions {
+  /** Raw preset rules (JSON string / array / `{start,end}` objects / `"a|b"` strings). Merged with the built-in rules. */
+  readonly excludeRules?: unknown;
+  /** Legacy comma-separated exclude tags, used only when no explicit rules were produced. */
+  readonly excludeTags?: string;
+}
+
+/**
+ * Merges caller/preset exclude rules with the built-in time-recall rules,
+ * deduplicated by exact `start`/`end` boundary pair (first occurrence wins).
+ */
+export function mergeRecallContextExcludeRules(
+  presetRules?: unknown,
+  legacyExcludeTags?: string,
+): PlotContextBoundaryRule[] {
+  const merged: PlotContextBoundaryRule[] = [];
+  const seen = new Set<string>();
+  const pushAll = (rules: readonly PlotContextBoundaryRule[]): void => {
+    for (const rule of rules) {
+      const key = `${rule.start}\u0000${rule.end}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ start: rule.start, end: rule.end });
+    }
+  };
+  pushAll(DEFAULT_RECALL_CONTEXT_EXCLUDE_RULES);
+  pushAll(parseContextBoundaryRules(presetRules, legacyExcludeTags));
+  return merged;
+}
+
+/** Removes every MVU update block (closed or unclosed-to-end). */
+export function stripMvuUpdateBlocksForRecall(text: string): string {
+  if (!text || typeof text !== 'string') return '';
+  MVU_UPDATE_BLOCK_PATTERN.lastIndex = 0;
+  const result = text.replace(MVU_UPDATE_BLOCK_PATTERN, ' ');
+  MVU_UPDATE_BLOCK_PATTERN.lastIndex = 0;
+  return result.trim();
+}
+
+/** Alias emphasising the unclosed-block-to-end behaviour. */
+export const stripUnclosedMvuBlocksForRecall: typeof stripMvuUpdateBlocksForRecall =
+  stripMvuUpdateBlocksForRecall;
+
 const HTML_TAG_PATTERN = /<\/?[a-zA-Z][\w:.-]*(?:\s[^<>]*|\/)?>/g;
 const LOCAL_RECALL_YIELD_INTERVAL_MS = 10;
 
 /**
  * Strips reasoning/thinking blocks, status bars, MVU update blocks, and residual
  * HTML tags from a recent AI floor before tokenizing for local recall.
+ *
+ * Legacy `cleanDecisionRecallFloorText_ACU` order: preset `contextExcludeRules`
+ * (merged with the built-in time-recall noise rules) first, then MVU blocks
+ * (unclosed ones run to end of text), then any residual tags. Closed noise
+ * blocks with whitespace variants (`</thinking >`, attributes) that literal
+ * boundary matching misses are removed by the tag-pattern pass as before.
  */
-export function cleanFloorTextForRecall(text: string): string {
+export function cleanFloorTextForRecall(
+  text: string,
+  options?: CleanFloorTextForRecallOptions,
+): string {
   if (!text || typeof text !== 'string') return '';
   let cleaned = text;
+  const rules = mergeRecallContextExcludeRules(options?.excludeRules, options?.excludeTags);
+  if (rules.length > 0) {
+    cleaned = applyExcludeRulesToText(cleaned, rules);
+  }
   for (const pattern of NOISE_BLOCK_PATTERNS) {
     cleaned = cleaned.replace(pattern, ' ');
   }
+  cleaned = stripMvuUpdateBlocksForRecall(cleaned);
   cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, ' ');
   cleaned = cleaned.replace(HTML_TAG_PATTERN, ' ');
   return cleaned.replace(/\s+/g, ' ').trim();
@@ -110,6 +189,7 @@ export function isAiFloorForRecall(message: unknown): boolean {
 export function collectRecentAiFloors(
   chat: readonly unknown[] | null | undefined,
   count: number,
+  options?: CleanFloorTextForRecallOptions,
 ): string[] {
   const limit = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
   if (limit === 0 || !Array.isArray(chat)) return [];
@@ -117,7 +197,7 @@ export function collectRecentAiFloors(
   for (let index = chat.length - 1; index >= 0 && floors.length < limit; index -= 1) {
     const message: unknown = chat[index];
     if (!isAiFloorForRecall(message)) continue;
-    const text = cleanFloorTextForRecall(String((message as RecallChatFloorLike).mes ?? ''));
+    const text = cleanFloorTextForRecall(String((message as RecallChatFloorLike).mes ?? ''), options);
     if (text) floors.unshift(text);
   }
   return floors;
@@ -173,6 +253,9 @@ export interface LocalChronicleRecallOptions {
   readonly catalog: TableCatalog | null | undefined;
   readonly fixedCount?: number;
   readonly maxRecallCount?: number;
+  /** Active plot/time-recall preset `contextExcludeRules` (merged with built-in noise rules when cleaning floors). */
+  readonly contextExcludeRules?: unknown;
+  readonly contextExcludeTags?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -426,6 +509,7 @@ function buildQuery(
   userInput: string,
   recentMessages: readonly string[],
   entityGroups: readonly (readonly string[])[],
+  cleanOptions?: CleanFloorTextForRecallOptions,
 ): {
   readonly terms: Map<string, QueryTerm>;
   readonly entities: readonly (readonly [string, QueryTerm])[];
@@ -449,7 +533,7 @@ function buildQuery(
   };
 
   const normalizedQuery = normalizeText(userInput).slice(-4096);
-  const floors = recentMessages.map(msg => normalizeText(cleanFloorTextForRecall(msg)).slice(-1200));
+  const floors = recentMessages.map(msg => normalizeText(cleanFloorTextForRecall(msg, cleanOptions)).slice(-1200));
 
   visitTokens(normalizedQuery, word => {
     addTerm(word, 1.0, word, false, false);
@@ -645,6 +729,7 @@ export function runLocalChronicleRecall(
     options.userInput,
     recentMessages,
     entityGroups,
+    { excludeRules: options.contextExcludeRules, excludeTags: options.contextExcludeTags },
   );
 
   const mentionedCodes = new Set(normalizedQuery.match(CODE_MENTION_PATTERN) ?? []);
@@ -863,6 +948,7 @@ export async function runLocalChronicleRecallAsync(
     options.userInput,
     recentMessages,
     entityGroups,
+    { excludeRules: options.contextExcludeRules, excludeTags: options.contextExcludeTags },
   );
   await maybeYield();
 

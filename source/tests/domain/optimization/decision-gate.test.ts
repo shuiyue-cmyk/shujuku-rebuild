@@ -16,8 +16,10 @@ import {
   isDeadlineTimeoutError,
   normalizeDecisionGateSettings,
   parseDecisionGateResponse,
+  collectMvuBlockRanges,
   resolveDecisionGateApiKey,
   runWithDeadline,
+  stripMvuBlocksForGate,
 } from '@domain/optimization/decision-gate';
 import { DecisionApiClient, OPENROUTER_DECISION_URL } from '@domain/recall/decision-api-client';
 
@@ -460,3 +462,70 @@ describe('decision-gate security & protocol (W2-E)', () => {
     expect(seenAuth).toEqual(['Bearer sk-sf-own-key']);
   });
 });
+
+describe('W7-A #31 complete MVU stripping before scoring', () => {
+  it('strips UpdateVariable/VariableUpdate/JSONPatch incl. unclosed and case variants', () => {
+    expect(stripMvuBlocksForGate('甲<VariableUpdate>v</VariableUpdate>乙<JSONPatch>[]</JSONPatch>丙<updatevariable>尾'))
+      .toBe('甲\n乙\n丙');
+    expect(stripMvuBlocksForGate('甲。<UpdateVariable>x</UpdateVariable>乙。\n\n<JSONPatch>[]</JSONPatch>'))
+      .toBe('甲。\n乙。');
+    expect(stripMvuBlocksForGate('纯正文没有块。')).toBe('纯正文没有块。');
+    expect(collectMvuBlockRanges('正文<JSONPatch>[{"a":1}]')).toEqual([
+      { start: 2, end: '正文<JSONPatch>[{"a":1}]'.length },
+    ]);
+  });
+
+  it('direct Decision path sends only MVU-stripped prose', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(JSON.stringify({
+        model: '~typesafe/jev-latest',
+        answers: { quality: { choice: '好', probabilities: { 好: 0.9, 不好: 0.1 } } },
+      }), { status: 200 });
+    });
+
+    const outcome = await evaluateDecisionGate({
+      content: '正文散文在这里。<VariableUpdate>secretVar=1</VariableUpdate>中段散文。<JSONPatch>[{"op":"set"}]</JSONPatch>继续散文。<UpdateVariable>未闭合尾巴',
+      settings: {
+        ...createDefaultDecisionGateSettings(),
+        enabled: true,
+        apiKey: 'sk-or-test',
+        threshold: 50,
+      },
+      decisionClient: new DecisionApiClient({ fetchFn: fetchMock }),
+    });
+
+    expect(outcome.shouldOptimize).toBe(true);
+    expect(bodies[0]?.['state']).toBe('正文散文在这里。\n中段散文。\n继续散文。');
+    expect(JSON.stringify(bodies)).not.toContain('secretVar');
+    expect(JSON.stringify(bodies)).not.toContain('未闭合尾巴');
+  });
+
+  it('gateway fallback path also strips MVU before scoring', async () => {
+    const seen: string[] = [];
+    const aiGateway = createMockAiGateway(async (request) => {
+      seen.push(request.messages.map(m => m.content).join('\n'));
+      return makeCompletionResult('YES');
+    });
+
+    const outcome = await evaluateDecisionGate({
+      content: '正文散文。<UpdateVariable>gold=999</UpdateVariable><JSONPatch>patchdata</JSONPatch>仍然散文。<VariableUpdate>未闭合',
+      settings: {
+        ...createDefaultDecisionGateSettings(),
+        enabled: true,
+        provider: 'default_preset',
+      },
+      aiGateway,
+    });
+
+    expect(outcome.shouldOptimize).toBe(true);
+    const sent = seen.join('\n');
+    expect(sent).toContain('正文散文。');
+    expect(sent).toContain('仍然散文。');
+    expect(sent).not.toContain('gold=999');
+    expect(sent).not.toContain('patchdata');
+    expect(sent).not.toContain('未闭合');
+  });
+});
+

@@ -8,7 +8,15 @@
  */
 
 import { mapWithBoundedConcurrency } from '../../core/concurrency';
-import { SYSTEM_CLOCK, type Clock } from '../../core/contracts';
+import { SYSTEM_CLOCK, type Clock, type ISqliteEngine, type Logger } from '../../core/contracts';
+import {
+  evaluateDbSqlVariables,
+  evaluateIfBlocks,
+  evaluateNumericTags,
+  NameMapper,
+  TemplateEvalContext,
+} from '../../core/template-vars';
+import type { TableCatalog } from '../../core/table-model';
 import type { AiChatMessage, IAiGateway } from '../contracts';
 import type {
   ContentOptimizationCandidate,
@@ -18,6 +26,7 @@ import type {
 } from '../m5-contracts';
 import type { DecisionApiClient } from '../recall/decision-api-client';
 import {
+  collectMvuBlockRanges,
   createDefaultDecisionGateSettings,
   evaluateDecisionGate,
   isAbortError,
@@ -625,48 +634,139 @@ function splitTagCsv(raw?: string): string[] {
 // `BoundaryRule` / `parseBoundaryRules` are defined above (near settings
 // normalization) so array-shaped persisted rules work everywhere.
 
-function maskProtectedBlocks(
+/**
+ * Strips MVU variable-update blocks (`UpdateVariable` / `VariableUpdate` /
+ * `JSONPatch`, including unclosed blocks) from the text sent to the model
+ * (d681465c `stripMvuUpdateBlocks_ACU`): blocks wedged between prose become a
+ * newline, and the result is trimmed only when a block was actually removed.
+ * The full text (with blocks) is retained for write-back, where the blocks
+ * are protected by interval-overlap checks instead of placeholders.
+ */
+export function stripMvuUpdateBlocks(text: string): string {
+  const source = typeof text === 'string' ? text : '';
+  const ranges = collectMvuBlockRanges(source);
+  if (ranges.length === 0) return source;
+  let result = source;
+  for (let index = ranges.length - 1; index >= 0; index -= 1) {
+    const range = ranges[index]!;
+    result = `${result.slice(0, range.start)}\n${result.slice(range.end)}`;
+  }
+  return result.trim();
+}
+
+export interface OptimizationProtectedRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+function mergeProtectedRanges(
+  ranges: readonly OptimizationProtectedRange[],
+): OptimizationProtectedRange[] {
+  const sorted = ranges.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: OptimizationProtectedRange[] = [];
+  for (const range of sorted) {
+    const previous = merged[merged.length - 1];
+    if (!previous || range.start > previous.end) {
+      merged.push({ start: range.start, end: range.end });
+    } else if (range.end > previous.end) {
+      merged[merged.length - 1] = { start: previous.start, end: range.end };
+    }
+  }
+  return merged;
+}
+
+/** First merged range overlapping `[start, end)` (touching edges do not count). */
+export function findOverlappingProtectedRange(
+  ranges: readonly OptimizationProtectedRange[],
+  start: number,
+  end: number,
+): OptimizationProtectedRange | null {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || end <= start) return null;
+  for (const range of ranges) {
+    if (range.start < end && start < range.end) return range;
+  }
+  return null;
+}
+
+function collectClosedTagRanges(text: string, tag: string): OptimizationProtectedRange[] {
+  const ranges: OptimizationProtectedRange[] = [];
+  const escaped = escapeRegExp(tag);
+  const pattern = new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}\\s*>`, 'gi');
+  for (const match of text.matchAll(pattern)) {
+    ranges.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return ranges;
+}
+
+/**
+ * Stack-paired literal boundary ranges (d681465c `boundary-ranges` semantics):
+ * case-insensitive, nearest-open pairing; orphan starts/ends form no range.
+ */
+function collectBoundaryRuleRanges(text: string, rule: BoundaryRule): OptimizationProtectedRange[] {
+  const lowerSource = text.toLowerCase();
+  const lowerStart = rule.start.toLowerCase();
+  const lowerEnd = rule.end.toLowerCase();
+  if (lowerSource.length !== text.length || !lowerStart || !lowerEnd) return [];
+  const openStarts: number[] = [];
+  const ranges: OptimizationProtectedRange[] = [];
+  let searchIndex = 0;
+  while (searchIndex < lowerSource.length) {
+    const nextStartIdx = lowerSource.indexOf(lowerStart, searchIndex);
+    const nextEndIdx = lowerSource.indexOf(lowerEnd, searchIndex);
+    if (nextStartIdx === -1 && nextEndIdx === -1) break;
+    const isStartBoundary = nextStartIdx !== -1 && (nextEndIdx === -1 || nextStartIdx <= nextEndIdx);
+    if (isStartBoundary) {
+      openStarts.push(nextStartIdx);
+      searchIndex = nextStartIdx + lowerStart.length;
+      continue;
+    }
+    const matchedStartIdx = openStarts.pop();
+    if (matchedStartIdx !== undefined) {
+      const matchedEndIdx = nextEndIdx + lowerEnd.length;
+      if (matchedEndIdx > matchedStartIdx) {
+        ranges.push({ start: matchedStartIdx, end: matchedEndIdx });
+      }
+    }
+    searchIndex = nextEndIdx + lowerEnd.length;
+  }
+  return ranges;
+}
+
+export interface OptimizationExcludeSettingsLike {
+  readonly excludeTags?: string;
+  readonly excludeRules?: unknown;
+}
+
+/**
+ * All write-back protected ranges in `text`: MVU variable-update blocks
+ * (always, including unclosed blocks), the built-in protected tag classes
+ * (`thinking`/`think`/`thought`/`Analysis`/`StatusPlaceHolderImpl`/…), and
+ * the user-configured `excludeTags`/`excludeRules` spans. No placeholders are
+ * ever substituted into the text — patches whose match overlaps a protected
+ * range are dropped at write-back time instead.
+ */
+export function collectOptimizationProtectedRanges(
   text: string,
-  settings: ContentOptimizationSettings,
-): { readonly maskedText: string; readonly tokens: readonly { readonly token: string; readonly raw: string }[] } {
-  const tokens: { token: string; raw: string }[] = [];
-  let seq = 0;
-
-  const maskPattern = (input: string, pattern: RegExp): string => {
-    return input.replace(pattern, (matched) => {
-      const token = `\u0000__UDB_PROT_${seq}__\u0000`;
-      seq += 1;
-      tokens.push({ token, raw: matched });
-      return token;
-    });
-  };
-
-  let working = text;
-  const tagSet = new Set<string>([...PROTECTED_TAG_NAMES, ...splitTagCsv(settings.excludeTags)]);
+  settings?: OptimizationExcludeSettingsLike | null,
+): OptimizationProtectedRange[] {
+  const source = typeof text === 'string' ? text : '';
+  if (!source) return [];
+  const ranges: OptimizationProtectedRange[] = [...collectMvuBlockRanges(source)];
+  const tagSet = new Set<string>([
+    ...PROTECTED_TAG_NAMES,
+    ...splitTagCsv(settings?.excludeTags),
+  ]);
   for (const tag of tagSet) {
-    const escaped = escapeRegExp(tag);
-    working = maskPattern(working, new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}\\s*>`, 'gi'));
+    ranges.push(...collectClosedTagRanges(source, tag));
   }
-
-  for (const rule of parseBoundaryRules(settings.excludeRules)) {
-    const pat = new RegExp(`${escapeRegExp(rule.start)}[\\s\\S]*?${escapeRegExp(rule.end)}`, 'g');
-    working = maskPattern(working, pat);
+  for (const rule of normalizeBoundaryRulesInput(settings?.excludeRules)) {
+    ranges.push(...collectBoundaryRuleRanges(source, rule));
   }
-
-  return { maskedText: working, tokens };
+  return mergeProtectedRanges(ranges);
 }
 
-function restoreProtectedBlocks(
-  text: string,
-  tokens: readonly { readonly token: string; readonly raw: string }[],
-): string {
-  let restored = text;
-  for (let i = tokens.length - 1; i >= 0; i -= 1) {
-    const entry = tokens[i]!;
-    restored = restored.split(entry.token).join(entry.raw);
-  }
-  return restored;
-}
+/** Alias matching the d681465c write-back-protection name (sans `_ACU`). */
+export const collectOptimizationExcludeRanges = collectOptimizationProtectedRanges;
 
 interface ExtractedTarget {
   readonly targetText: string;
@@ -840,51 +940,473 @@ export function prepareTextForDecisionTest(
   return stripMvuBlocksForGate(applyContextTagFilters(text, settings));
 }
 
-// ─── Structured JSON Patch Parsing & Application ────────────────────────────
+// ─── Paragraph Matching (exact → punctuation-stripped fuzzy → keyword) ─────
+
+/** Keeps only CJK ideographs and alphanumerics (d681465c `removePunctuation_ACU`). */
+export function removePunctuation(text: string): string {
+  if (!text) return '';
+  return text.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
+}
+
+export const removePunctuation_ACU = removePunctuation;
+export const removeOptimizationPunctuation = removePunctuation;
+
+/** First `count` distinct 4→2-gram keywords of the punctuation-stripped text. */
+export function extractKeywords(text: string, count: number = 5): string[] {
+  if (!text) return [];
+  const cleanText = removePunctuation(text);
+  const keywords: string[] = [];
+  const limit = Number.isFinite(count) && count > 0 ? Math.floor(count) : 5;
+  for (let len = 4; len >= 2; len -= 1) {
+    for (let i = 0; i <= cleanText.length - len; i += 1) {
+      const word = cleanText.substring(i, i + len);
+      if (!keywords.includes(word)) {
+        keywords.push(word);
+        if (keywords.length >= limit) break;
+      }
+    }
+    if (keywords.length >= limit) break;
+  }
+  return keywords;
+}
+
+export const extractKeywords_ACU = extractKeywords;
+export const extractOptimizationKeywords = extractKeywords;
+
+/** Maps a `[cleanStart, cleanEnd)` span of the stripped text back to original offsets. */
+export function mapCleanPositionToOriginal(
+  originalContent: string,
+  cleanStart: number,
+  cleanEnd: number,
+): { readonly start: number; readonly end: number } {
+  let cleanIndex = 0;
+  let originalStart = -1;
+  let originalEnd = -1;
+  for (let i = 0; i < originalContent.length; i += 1) {
+    const char = originalContent.charAt(i);
+    if (/[\u4e00-\u9fa5a-zA-Z0-9]/.test(char)) {
+      if (cleanIndex === cleanStart) {
+        originalStart = i;
+      }
+      if (cleanIndex === cleanEnd - 1) {
+        originalEnd = i + 1;
+        break;
+      }
+      cleanIndex += 1;
+    }
+  }
+  if (originalEnd === -1 && originalStart !== -1) {
+    originalEnd = originalContent.length;
+  }
+  return { start: originalStart, end: originalEnd };
+}
+
+export const mapCleanPositionToOriginal_ACU = mapCleanPositionToOriginal;
+
+export interface ParagraphMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly method: string | null;
+}
+
+interface FuzzyCandidate {
+  readonly cleanStart: number;
+  readonly cleanEnd: number;
+  readonly score: number;
+}
 
 /**
- * Parses `{ optimizations: [{ original, optimized, type?, plan? }] }` from a model response.
- * Returns `null` when response is not valid structured optimization JSON.
+ * Locates `originalText` inside `fullContent` (d681465c `findParagraphMatch_ACU`):
+ * exact `indexOf` first; then punctuation/whitespace-stripped fuzzy matching
+ * anchored on the cleaned prefix/suffix with a keyword-overlap score ≥ 0.4.
+ * Returns `{ start: -1, end: -1, method: null }` when nothing matches.
  */
-export function parseOptimizationPatches(rawText: string): OptimizationJsonPatchItem[] | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
+export function findParagraphMatch(originalText: string, fullContent: string): ParagraphMatch {
+  const exactIndex = fullContent.indexOf(originalText);
+  if (exactIndex !== -1) {
+    return { start: exactIndex, end: exactIndex + originalText.length, method: '精确匹配' };
+  }
 
-  let candidate = trimmed;
-  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  if (fenceMatch && typeof fenceMatch[1] === 'string') {
-    candidate = fenceMatch[1].trim();
-  } else if (!candidate.startsWith('{')) {
-    const first = candidate.indexOf('{');
-    const last = candidate.lastIndexOf('}');
-    if (first >= 0 && last > first) {
-      candidate = candidate.slice(first, last + 1);
+  const cleanOriginal = removePunctuation(originalText);
+  const cleanContent = removePunctuation(fullContent);
+  if (cleanOriginal.length < 10) {
+    return { start: -1, end: -1, method: null };
+  }
+
+  const prefixLen = Math.max(3, Math.min(10, Math.floor(cleanOriginal.length / 4)));
+  const suffixLen = Math.max(3, Math.min(10, Math.floor(cleanOriginal.length / 4)));
+  const originalPrefix = cleanOriginal.substring(0, prefixLen);
+  const originalSuffix = cleanOriginal.substring(cleanOriginal.length - suffixLen);
+  const keywords = extractKeywords(originalText, 5);
+
+  let searchStart = 0;
+  let bestMatch: FuzzyCandidate | null = null;
+  let bestScore = 0;
+
+  while (searchStart < cleanContent.length) {
+    const prefixIndex = cleanContent.indexOf(originalPrefix, searchStart);
+    if (prefixIndex === -1) break;
+
+    const minLen = Math.floor(cleanOriginal.length * 0.5);
+    const maxLen = Math.floor(cleanOriginal.length * 1.5);
+
+    for (let len = minLen; len <= maxLen && prefixIndex + len + suffixLen <= cleanContent.length; len += 1) {
+      const candidateSuffixPos = prefixIndex + len - suffixLen;
+      const candidateSuffix = cleanContent.substring(candidateSuffixPos, candidateSuffixPos + suffixLen);
+      if (candidateSuffix !== originalSuffix) continue;
+
+      const candidateText = cleanContent.substring(prefixIndex, prefixIndex + len);
+      let matchedKeywords = 0;
+      for (const kw of keywords) {
+        if (candidateText.includes(kw)) matchedKeywords += 1;
+      }
+      const score = keywords.length > 0 ? matchedKeywords / keywords.length : 0;
+      if (score >= 0.4 && score > bestScore) {
+        bestScore = score;
+        bestMatch = { cleanStart: prefixIndex, cleanEnd: prefixIndex + len, score };
+        break;
+      }
+    }
+
+    searchStart = prefixIndex + 1;
+  }
+
+  if (bestMatch) {
+    const mapped = mapCleanPositionToOriginal(fullContent, bestMatch.cleanStart, bestMatch.cleanEnd);
+    return {
+      start: mapped.start,
+      end: mapped.end,
+      method: `关键词匹配 (${(bestMatch.score * 100).toFixed(0)}%关键词匹配)`,
+    };
+  }
+
+  return { start: -1, end: -1, method: null };
+}
+
+export const findParagraphMatch_ACU = findParagraphMatch;
+export const findOptimizationParagraphMatch = findParagraphMatch;
+
+/** Splits leading/trailing non-word punctuation from the trimmed core. */
+export function trimPunctuation(text: string): {
+  readonly trimmed: string;
+  readonly prefix: string;
+  readonly suffix: string;
+} {
+  if (!text) return { trimmed: '', prefix: '', suffix: '' };
+  let prefix = '';
+  let suffix = '';
+  let trimmed = text;
+  const prefixMatch = trimmed.match(/^[^\u4e00-\u9fa5a-zA-Z0-9]+/);
+  if (prefixMatch) {
+    prefix = prefixMatch[0];
+    trimmed = trimmed.substring(prefix.length);
+  }
+  const suffixMatch = trimmed.match(/[^\u4e00-\u9fa5a-zA-Z0-9]+$/);
+  if (suffixMatch) {
+    suffix = suffixMatch[0];
+    trimmed = trimmed.substring(0, trimmed.length - suffix.length);
+  }
+  return { trimmed, prefix, suffix };
+}
+
+export const trimPunctuation_ACU = trimPunctuation;
+export const trimOptimizationPunctuation = trimPunctuation;
+
+// ─── Structured JSON Patch Parsing & Application ────────────────────────────
+
+/** Alias fields accepted for an item's plan (d681465c `normalizeOptimizationItem_ACU`). */
+const OPTIMIZATION_PLAN_ALIASES = ['plan', 'reason', 'strategy', 'description', 'note'] as const;
+
+function resolvePlanAlias(rawItem: Record<string, unknown>): string | undefined {
+  for (const alias of OPTIMIZATION_PLAN_ALIASES) {
+    const value = rawItem[alias];
+    if (typeof value === 'string' && value.trim().length > 0) return value;
+  }
+  return undefined;
+}
+
+/** Balanced-brace `{...}` extraction, string/escape aware (d681465c legacy). */
+function extractBalancedJsonObject(text: string): string {
+  const start = text.indexOf('{');
+  if (start < 0) return '';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') depth += 1;
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return text.slice(start);
+}
+
+/**
+ * Cleans a near-JSON candidate: strips fences/prose prefix, extracts the
+ * balanced object, removes trailing commas, normalizes CR line endings, and
+ * escapes raw newlines/tabs inside string literals so `JSON.parse` can run.
+ */
+function sanitizeOptimizationJson(jsonStr: string): string {
+  if (!jsonStr) return '';
+  let sanitized = String(jsonStr)
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/^[^\{]*?(\{)/s, '$1')
+    .trim();
+  sanitized = extractBalancedJsonObject(sanitized) || sanitized;
+  sanitized = sanitized
+    .replace(/,\s*([}\]])/g, '$1')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  let cleaned = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < sanitized.length; i += 1) {
+    const ch = sanitized.charAt(i);
+    if (escaped) {
+      cleaned += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      cleaned += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      cleaned += ch;
+      continue;
+    }
+    if (inString && ch === '\n') {
+      cleaned += '\\n';
+      continue;
+    }
+    if (inString && ch === '\t') {
+      cleaned += '\\t';
+      continue;
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function extractOptimizationStringField(source: string, fieldName: string): string {
+  if (typeof source !== 'string' || !fieldName) return '';
+  const fieldPattern = new RegExp(`"${escapeRegExp(fieldName)}"\\s*:\\s*"`);
+  const match = fieldPattern.exec(source);
+  if (!match) return '';
+  let i = match.index + match[0].length;
+  let result = '';
+  let escaped = false;
+  while (i < source.length) {
+    const ch = source.charAt(i);
+    if (escaped) {
+      result += ch;
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      result += ch;
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') break;
+    result += ch;
+    i += 1;
+  }
+  return result
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\');
+}
+
+function normalizeSalvagedOptimizationItem(objText: string): OptimizationJsonPatchItem | null {
+  const typeRaw = extractOptimizationStringField(objText, 'type').trim();
+  const type = typeRaw || 'replace';
+  if (type !== 'replace') return null;
+  const original = extractOptimizationStringField(objText, 'original');
+  const optimized = extractOptimizationStringField(objText, 'optimized');
+  if (!original || optimized === original) return null;
+  let plan: string | undefined;
+  for (const alias of OPTIMIZATION_PLAN_ALIASES) {
+    const candidate = extractOptimizationStringField(objText, alias);
+    if (candidate.trim().length > 0) {
+      plan = candidate;
+      break;
+    }
+  }
+  return {
+    type: 'replace',
+    original,
+    ...(plan !== undefined ? { plan } : {}),
+    optimized,
+  };
+}
+
+/**
+ * Item-level salvage for partially malformed JSON: locates the
+ * `"optimizations": [...]` array in the balanced container, splits it into
+ * top-level objects (string aware), and string-extracts each item. Returns
+ * `null` when no usable item survives — totally non-JSON garbage is rejected.
+ */
+function salvageOptimizationPatches(rawText: string, limit: number): OptimizationJsonPatchItem[] | null {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  const containerText = extractBalancedJsonObject(rawText) || rawText;
+  const arrayMatch = /"optimizations"\s*:\s*\[/.exec(containerText);
+  if (!arrayMatch) return null;
+  const arrayStart = containerText.indexOf('[', arrayMatch.index);
+  if (arrayStart < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let arrayEnd = -1;
+  for (let i = arrayStart; i < containerText.length; i += 1) {
+    const ch = containerText.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '[') depth += 1;
+    if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        arrayEnd = i;
+        break;
+      }
+    }
+  }
+  if (arrayEnd < 0) return null;
+
+  const arrayContent = containerText.slice(arrayStart + 1, arrayEnd);
+  const objects: string[] = [];
+  let objStart = -1;
+  depth = 0;
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < arrayContent.length; i += 1) {
+    const ch = arrayContent.charAt(i);
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0 && objStart >= 0) {
+        objects.push(arrayContent.slice(objStart, i + 1));
+        objStart = -1;
+      }
     }
   }
 
+  const items: OptimizationJsonPatchItem[] = [];
+  for (const objText of objects) {
+    if (items.length >= limit) break;
+    const item = normalizeSalvagedOptimizationItem(objText);
+    if (item) items.push(item);
+  }
+  return items.length > 0 ? items : null;
+}
+
+function resolveParseLimit(maxOptimizations?: number): number {
+  if (maxOptimizations === undefined || !Number.isFinite(maxOptimizations)) return 10;
+  return Math.max(0, Math.floor(maxOptimizations));
+}
+
+/**
+ * Parses `{ optimizations: [{ original, optimized, type?, plan? }] }` from a model response.
+ * Pipeline (d681465c parity): balanced-brace extraction → trailing-comma /
+ * raw-newline cleanup → item-level string salvage. Alias plan fields
+ * (`reason`/`strategy`/`description`/`note`) are accepted. Totally non-JSON
+ * garbage returns `null` (never treated as replacement content).
+ */
+export function parseOptimizationPatches(
+  rawText: string,
+  maxOptimizations?: number,
+): OptimizationJsonPatchItem[] | null {
+  const limit = resolveParseLimit(maxOptimizations);
+  const trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+  if (fenceMatch && typeof fenceMatch[1] === 'string') {
+    candidate = fenceMatch[1]!.trim();
+  } else {
+    candidate = extractBalancedJsonObject(trimmed) || trimmed;
+  }
   if (!candidate.startsWith('{')) return null;
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(candidate);
   } catch {
-    return null;
+    try {
+      parsed = JSON.parse(sanitizeOptimizationJson(candidate));
+    } catch {
+      return salvageOptimizationPatches(rawText, limit);
+    }
   }
 
   if (!isRecord(parsed) || !Array.isArray(parsed['optimizations'])) {
-    return null;
+    return salvageOptimizationPatches(rawText, limit);
   }
 
+  const rawItems = (parsed['optimizations'] as unknown[]).slice(0, limit);
   const items: OptimizationJsonPatchItem[] = [];
-  for (const rawItem of parsed['optimizations']) {
+  for (const rawItem of rawItems) {
     if (!isRecord(rawItem)) continue;
     const original = typeof rawItem['original'] === 'string' ? rawItem['original'] : '';
     const optimized = typeof rawItem['optimized'] === 'string' ? rawItem['optimized'] : '';
     if (!original || optimized === original) continue;
+    const plan = resolvePlanAlias(rawItem);
     items.push({
       ...(typeof rawItem['type'] === 'string' ? { type: rawItem['type'] } : {}),
       original,
-      ...(typeof rawItem['plan'] === 'string' ? { plan: rawItem['plan'] } : {}),
+      ...(plan !== undefined ? { plan } : {}),
       optimized,
     });
   }
@@ -892,36 +1414,153 @@ export function parseOptimizationPatches(rawText: string): OptimizationJsonPatch
   return items;
 }
 
+export interface ParseOptimizationResponseResult {
+  readonly success: boolean;
+  readonly optimizations: OptimizationJsonPatchItem[];
+  readonly summary: string;
+  readonly error?: string;
+}
+
+/** Legacy-shaped wrapper (`{ success, optimizations, summary }`) over {@link parseOptimizationPatches}. */
+export function parseOptimizationResponse(
+  rawText: string,
+  maxOptimizations: number = 10,
+): ParseOptimizationResponseResult {
+  const items = parseOptimizationPatches(rawText, maxOptimizations);
+  if (items === null) {
+    return { success: false, optimizations: [], summary: '', error: 'JSON解析失败' };
+  }
+  const summary = extractOptimizationStringField(rawText, 'summary');
+  return { success: true, optimizations: items, summary };
+}
+
+export const parseOptimizationResponse_ACU = parseOptimizationResponse;
+
+export interface ApplyOptimizationPatchesOptions {
+  readonly excludeTags?: string;
+  /** Raw boundary-rule input (array / JSON string / line string), normalized internally. */
+  readonly excludeRules?: unknown;
+  readonly settings?: OptimizationExcludeSettingsLike;
+  /**
+   * When true, the caller already pre-filtered patches against the original
+   * text; the per-patch recheck against the *current* text still runs.
+   */
+  readonly alreadyFiltered?: boolean;
+}
+
 export interface ApplyOptimizationPatchesResult {
   readonly content: string;
   readonly appliedCount: number;
-  /** Patches considered (up to the limit) whose `original` was not found. */
+  /** Patches considered (up to the limit) that were not written back. */
   readonly failedCount: number;
+  /** Patches dropped because their match overlaps a protected range. */
+  readonly droppedCount: number;
+  readonly failedItems: readonly {
+    readonly index: number;
+    readonly original: string;
+    readonly plan: string;
+  }[];
 }
 
-/** Applies structured optimization patches strictly in-place onto `targetText`, with stats. */
+function hasOptimizationExcludeInput(
+  settingsLike: OptimizationExcludeSettingsLike | undefined,
+): boolean {
+  if (!settingsLike) return false;
+  if (typeof settingsLike.excludeTags === 'string' && settingsLike.excludeTags.trim().length > 0) return true;
+  return normalizeBoundaryRulesInput(settingsLike.excludeRules).length > 0;
+}
+
+/**
+ * Applies structured patches in-place onto `targetText` (d681465c
+ * `applyOptimizationsWithStats_ACU` semantics): exact → fuzzy/keyword
+ * paragraph matching, leading/trailing punctuation of the matched span is
+ * preserved around the optimized core, and any patch whose match overlaps a
+ * protected range (MVU blocks, built-in protected tags, configured
+ * exclude tags/rules) is dropped instead of written. Protected ranges are
+ * recomputed after every successful write.
+ */
 export function applyOptimizationPatchesWithStats(
   targetText: string,
   patches: readonly OptimizationJsonPatchItem[],
   maxOptimizations?: number,
+  options?: ApplyOptimizationPatchesOptions,
 ): ApplyOptimizationPatchesResult {
   const limit = maxOptimizations !== undefined && maxOptimizations > 0 ? maxOptimizations : patches.length;
+  const settingsLike: OptimizationExcludeSettingsLike = {
+    ...(options?.settings ?? {}),
+    ...(options?.excludeTags !== undefined ? { excludeTags: options.excludeTags } : {}),
+    ...(options?.excludeRules !== undefined ? { excludeRules: options.excludeRules } : {}),
+  };
+  const hasExcludeInput = hasOptimizationExcludeInput(settingsLike);
+
   let result = targetText;
   let applied = 0;
   let failed = 0;
+  let dropped = 0;
+  const failedItems: { index: number; original: string; plan: string }[] = [];
 
-  for (const patch of patches) {
-    if (applied >= limit) break;
-    const idx = result.indexOf(patch.original);
-    if (idx < 0) {
-      failed += 1;
-      continue;
+  // Pre-filter stage (legacy): drops patches already overlapping a protected
+  // range in the original text, unless the caller pre-filtered.
+  let effective: readonly OptimizationJsonPatchItem[] = patches;
+  if (hasExcludeInput && options?.alreadyFiltered !== true) {
+    const initialRanges = collectOptimizationProtectedRanges(targetText, settingsLike);
+    if (initialRanges.length > 0) {
+      const kept: OptimizationJsonPatchItem[] = [];
+      patches.forEach((patch, index) => {
+        const patchType = typeof patch.type === 'string' ? patch.type.trim() : '';
+        if (patchType && patchType !== 'replace') {
+          kept.push(patch);
+          return;
+        }
+        const match = findParagraphMatch(patch.original, targetText);
+        if (match.start === -1 || !findOverlappingProtectedRange(initialRanges, match.start, match.end)) {
+          kept.push(patch);
+          return;
+        }
+        dropped += 1;
+        failed += 1;
+        failedItems.push({
+          index: index + 1,
+          original: patch.original.substring(0, 100),
+          plan: patch.plan?.trim() ? patch.plan : '未说明',
+        });
+      });
+      effective = kept;
     }
-    result = `${result.slice(0, idx)}${patch.optimized}${result.slice(idx + patch.original.length)}`;
-    applied += 1;
   }
 
-  return { content: result, appliedCount: applied, failedCount: failed };
+  let protectedRanges = collectOptimizationProtectedRanges(result, settingsLike);
+
+  effective.forEach((patch, position) => {
+    if (applied >= limit) return;
+    const patchType = typeof patch.type === 'string' ? patch.type.trim() : '';
+    if (patchType && patchType !== 'replace') return;
+
+    const match = findParagraphMatch(patch.original, result);
+    const hitProtected = match.start !== -1
+      && findOverlappingProtectedRange(protectedRanges, match.start, match.end) !== null;
+
+    if (match.start === -1 || hitProtected) {
+      if (hitProtected) dropped += 1;
+      failed += 1;
+      failedItems.push({
+        index: position + 1,
+        original: patch.original.substring(0, 100),
+        plan: patch.plan?.trim() ? patch.plan : '未说明',
+      });
+      return;
+    }
+
+    const matchedText = result.substring(match.start, match.end);
+    const originalPunct = trimPunctuation(matchedText);
+    const optimizedPunct = trimPunctuation(patch.optimized);
+    const finalContent = `${originalPunct.prefix}${optimizedPunct.trimmed}${originalPunct.suffix}`;
+    result = `${result.substring(0, match.start)}${finalContent}${result.substring(match.end)}`;
+    protectedRanges = collectOptimizationProtectedRanges(result, settingsLike);
+    applied += 1;
+  });
+
+  return { content: result, appliedCount: applied, failedCount: failed, droppedCount: dropped, failedItems };
 }
 
 /** Applies structured optimization patches strictly in-place onto `targetText`. */
@@ -929,9 +1568,13 @@ export function applyOptimizationPatches(
   targetText: string,
   patches: readonly OptimizationJsonPatchItem[],
   maxOptimizations?: number,
+  options?: ApplyOptimizationPatchesOptions,
 ): string {
-  return applyOptimizationPatchesWithStats(targetText, patches, maxOptimizations).content;
+  return applyOptimizationPatchesWithStats(targetText, patches, maxOptimizations, options).content;
 }
+
+export const applyOptimizationsWithStats = applyOptimizationPatchesWithStats;
+export const applyOptimizations = applyOptimizationPatches;
 
 // ─── Prompt Interpolation ───────────────────────────────────────────────────
 
@@ -947,6 +1590,36 @@ export function promptGroupHasContentPlaceholder(
   return (promptGroup ?? []).some(seg => templateHasContentPlaceholder(seg.content));
 }
 
+function resolveOptimizationPlaceholderValue(
+  matched: string,
+  content: string,
+  recentContext: string | undefined,
+  ctx: OptimizationPlaceholderContext | undefined,
+): string {
+  const contextBlock =
+    recentContext && recentContext.trim().length > 0
+      ? `Recent context:\n${recentContext.trim()}\n`
+      : '';
+  if (matched.startsWith('{{')) {
+    return /recentContext/i.test(matched) ? contextBlock : content;
+  }
+  const values: Record<string, string> = {
+    $CONTENT: content,
+    $1: ctx?.worldbookText ?? '',
+    $5: ctx?.summaryIndexText ?? '',
+    $6: ctx?.previousPlotHistory ?? '',
+    $7: ctx?.recentAiText ?? recentContext ?? '',
+    $8: ctx?.userMessage ?? '',
+    $U: ctx?.userPersona ?? '',
+    $C: ctx?.characterDescription ?? '',
+  };
+  const key = matched.toUpperCase();
+  return Object.prototype.hasOwnProperty.call(values, key) ? (values[key] ?? '') : matched;
+}
+
+const OPTIMIZATION_PLACEHOLDER_PATTERN =
+  /\$CONTENT(?![0-9A-Za-z_])|\{\{\s*content\s*\}\}|\{\{\s*recentContext\s*\}\}|\$(?:1|5|6|7|8|U|C)(?![0-9A-Za-z_])/gi;
+
 /**
  * Single-pass placeholder interpolation (`$CONTENT`, `{{content}}`,
  * `{{recentContext}}`, `$1` worldbook, `$5` summary index, `$6` previous
@@ -961,74 +1634,281 @@ export function interpolateOptimizationTemplate(
   recentContext: string | undefined,
   ctx: OptimizationPlaceholderContext | undefined,
 ): string {
-  const contextBlock =
-    recentContext && recentContext.trim().length > 0
-      ? `Recent context:\n${recentContext.trim()}\n`
-      : '';
-  const values: Record<string, string> = {
-    $CONTENT: content,
-    $1: ctx?.worldbookText ?? '',
-    $5: ctx?.summaryIndexText ?? '',
-    $6: ctx?.previousPlotHistory ?? '',
-    $7: ctx?.recentAiText ?? recentContext ?? '',
-    $8: ctx?.userMessage ?? '',
-    $U: ctx?.userPersona ?? '',
-    $C: ctx?.characterDescription ?? '',
-  };
-
   return template.replace(
-    /\$CONTENT(?![0-9A-Za-z_])|\{\{\s*content\s*\}\}|\{\{\s*recentContext\s*\}\}|\$(?:1|5|6|7|8|U|C)(?![0-9A-Za-z_])/gi,
-    (matched: string) => {
-      if (matched.startsWith('{{')) {
-        return /recentContext/i.test(matched) ? contextBlock : content;
-      }
-      const key = matched.toUpperCase();
-      return Object.prototype.hasOwnProperty.call(values, key) ? (values[key] ?? '') : matched;
-    },
+    OPTIMIZATION_PLACEHOLDER_PATTERN,
+    (matched: string) => resolveOptimizationPlaceholderValue(matched, content, recentContext, ctx),
   );
 }
 
-function buildOptimizationMessages(
+/**
+ * Syncs the prompt's configured-count line with `maxOptimizations`
+ * (d681465c: `优化项数量：1-10个` → `优化项数量：1-${max}个`). Any existing
+ * numeric range on that line is rewritten, so stock presets and previously
+ * customized presets both converge on the configured maximum.
+ */
+export function syncOptimizationCountLine(text: string, maxOptimizations: number): string {
+  const max = Math.min(100, Math.max(1, Math.floor(Number.isFinite(maxOptimizations) ? maxOptimizations : 10) || 10));
+  return text.replace(/优化项数量：\s*\d+\s*(?:-|~|～|—)\s*\d+\s*个/g, `优化项数量：1-${max}个`);
+}
+
+export const applyMaxOptimizationsToPromptText = syncOptimizationCountLine;
+
+/** Optional dynamic-template evaluation inputs for optimization prompt assembly. */
+export interface OptimizationTemplateEvalOptions {
+  readonly sqliteEngine?: ISqliteEngine;
+  /** Alias for `sqliteEngine`. */
+  readonly engine?: ISqliteEngine;
+  readonly catalog?: TableCatalog;
+  /** Alias for `catalog`. */
+  readonly tableData?: TableCatalog;
+  readonly evalContext?: TemplateEvalContext;
+  /** Alias for `evalContext`. */
+  readonly ctx?: TemplateEvalContext;
+  readonly nameMapper?: NameMapper;
+  readonly rng?: () => number;
+  readonly seedContent?: string;
+  /** Alias for `seedContent`. */
+  readonly allText?: string;
+  readonly plotContent?: string;
+  readonly logger?: Logger;
+  readonly maxNestingDepth?: number;
+}
+
+interface ResolvedOptimizationTemplateEval {
+  readonly ctx: TemplateEvalContext;
+  readonly catalog: TableCatalog | undefined;
+  readonly engine: ISqliteEngine | undefined;
+  readonly nameMapper: NameMapper | undefined;
+  readonly rng: () => number;
+  readonly seedContent: string;
+  readonly plotContent: string;
+  readonly logger: Logger | undefined;
+  readonly maxNestingDepth: number | undefined;
+}
+
+function resolveOptimizationTemplateEval(
+  options: OptimizationTemplateEvalOptions | undefined,
+  placeholderContext: OptimizationPlaceholderContext | undefined,
+  recentContext: string | undefined,
+): ResolvedOptimizationTemplateEval {
+  const catalog = options?.catalog ?? options?.tableData;
+  const engine = options?.sqliteEngine ?? options?.engine;
+  let nameMapper = options?.nameMapper;
+  if (!nameMapper && engine) {
+    try {
+      nameMapper = catalog ? NameMapper.fromCatalog(catalog) : new NameMapper();
+    } catch {
+      nameMapper = new NameMapper();
+    }
+  }
+  const seedParts = [
+    options?.seedContent ?? options?.allText ?? '',
+    placeholderContext?.userMessage ?? '',
+    recentContext ?? '',
+  ].filter(part => part.trim().length > 0);
+  return {
+    ctx: options?.evalContext ?? options?.ctx ?? new TemplateEvalContext(),
+    catalog,
+    engine,
+    nameMapper,
+    rng: options?.rng ?? Math.random,
+    seedContent: seedParts.join('\n'),
+    plotContent: options?.plotContent ?? placeholderContext?.previousPlotHistory ?? '',
+    logger: options?.logger,
+    maxNestingDepth: options?.maxNestingDepth,
+  };
+}
+
+/**
+ * Evaluates trusted template text through `core/template-vars` in legacy
+ * optimization order: numeric tags (`<random>`/`<calc>`/`<max>`/`<min>`) →
+ * `{[db...]}`/`{[sql ...]}` variables (only with an injected engine) →
+ * `<if>` blocks. Returns the input unchanged on evaluation failure.
+ */
+export function evaluateOptimizationPromptTemplate(
+  text: string,
+  options: OptimizationTemplateEvalOptions | undefined,
+  placeholderContext?: OptimizationPlaceholderContext,
+  recentContext?: string,
+): string {
+  const resolved = resolveOptimizationTemplateEval(options, placeholderContext, recentContext);
+  return evaluateOptimizationTemplateWithResolved(text, resolved);
+}
+
+function evaluateOptimizationTemplateWithResolved(
+  text: string,
+  resolved: ResolvedOptimizationTemplateEval,
+): string {
+  if (!text) return text;
+  try {
+    let output = evaluateNumericTags(text, resolved.ctx, resolved.rng, {
+      catalog: resolved.catalog,
+      logger: resolved.logger,
+    });
+    if (resolved.engine && resolved.nameMapper) {
+      output = evaluateDbSqlVariables(output, {
+        engine: resolved.engine,
+        nameMapper: resolved.nameMapper,
+        ctx: resolved.ctx,
+        logger: resolved.logger,
+        rng: resolved.rng,
+      });
+    }
+    if (output.includes('$v:')) {
+      output = resolved.ctx.replaceVarReferences(output);
+    }
+    output = evaluateIfBlocks(output, {
+      seedContent: resolved.seedContent,
+      plotContent: resolved.plotContent,
+      catalog: resolved.catalog,
+      ctx: resolved.ctx,
+      engine: resolved.engine,
+      nameMapper: resolved.nameMapper,
+      maxNestingDepth: resolved.maxNestingDepth,
+      rng: resolved.rng,
+      logger: resolved.logger,
+    });
+    return output;
+  } catch (error: unknown) {
+    resolved.logger?.warn(
+      `[content-optimizer] Template evaluation failed, keeping un-evaluated template: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return text;
+  }
+}
+
+/** Per-call random nonce (`crypto.randomUUID` when available, entropy fallback otherwise). */
+export function createOptimizationNonce(): string {
+  try {
+    const cryptoObject = (globalThis as unknown as {
+      readonly crypto?: { readonly randomUUID?: () => string };
+    }).crypto;
+    if (cryptoObject && typeof cryptoObject.randomUUID === 'function') {
+      const uuid = String(cryptoObject.randomUUID.call(cryptoObject) ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (uuid) return uuid;
+    }
+  } catch {
+    // Hosts without crypto fall through to the entropy fallback below.
+  }
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
+}
+
+export interface OptimizationTemplateGuard {
+  readonly protect: (value: string) => string;
+  readonly restore: (value: string) => string;
+}
+
+/**
+ * Nonce guard for untrusted values (content, worldbook, …): each distinct
+ * value is replaced by a collision-checked token carrying a fresh per-call
+ * random nonce (never a fixed constant), the trusted template is evaluated,
+ * then tokens are restored exactly once — tokens never reach the model.
+ */
+export function createOptimizationTemplateGuard(
+  reservedValues: readonly string[],
+): OptimizationTemplateGuard {
+  const occupiedTexts: string[] = reservedValues.slice();
+  const tokenValues = new Map<string, string>();
+  const valueTokens = new Map<string, string>();
+  let tokenIndex = 0;
+
+  const protect = (value: string): string => {
+    const text = typeof value === 'string' ? value : '';
+    if (!text) return '';
+    const existing = valueTokens.get(text);
+    if (existing) return existing;
+    for (let attempt = 0; attempt < 1024; attempt += 1) {
+      const nonce = createOptimizationNonce() || 'fallback';
+      const token = `__UDB_GUARD_${nonce}_${tokenIndex}__`;
+      tokenIndex += 1;
+      if (tokenValues.has(token)) continue;
+      if (occupiedTexts.some(occupied => occupied.includes(token))) continue;
+      occupiedTexts.push(token);
+      tokenValues.set(token, text);
+      valueTokens.set(text, token);
+      return token;
+    }
+    throw new Error('optimization_guard_placeholder_nonce_collision');
+  };
+
+  const restore = (value: string): string => {
+    let restored = typeof value === 'string' ? value : '';
+    for (const [token, payload] of tokenValues) {
+      restored = restored.split(token).join(payload);
+    }
+    return restored;
+  };
+
+  return { protect, restore };
+}
+
+export function buildOptimizationMessages(
   settings: ContentOptimizationSettings,
   content: string,
   recentContext: string | undefined,
   placeholderContext: OptimizationPlaceholderContext | undefined,
+  templateEval?: OptimizationTemplateEvalOptions,
 ): AiChatMessage[] {
-  if (settings.promptGroup && settings.promptGroup.length > 0) {
-    const messages: AiChatMessage[] = settings.promptGroup.map(seg => ({
-      role: seg.role,
-      content: interpolateOptimizationTemplate(seg.content, content, recentContext, placeholderContext),
-    }));
-    const hasContentPlaceholder = settings.promptGroup.some(
-      seg => /\$CONTENT\b|\{\{\s*content\s*\}\}/i.test(seg.content),
+  const resolvedEval = resolveOptimizationTemplateEval(templateEval, placeholderContext, recentContext);
+  const effectiveMax = settings.maxOptimizations ?? 10;
+
+  const usePromptGroup = Boolean(settings.promptGroup && settings.promptGroup.length > 0);
+  const rawSegments: readonly OptimizationPromptSegment[] = usePromptGroup
+    ? (settings.promptGroup as readonly OptimizationPromptSegment[])
+    : [
+      { role: 'system', content: settings.systemPrompt },
+      { role: 'user', content: settings.userPromptTemplate },
+    ];
+
+  const syncedSegments = rawSegments.map(seg => ({
+    role: seg.role,
+    content: syncOptimizationCountLine(seg.content, effectiveMax),
+  }));
+
+  const guard = createOptimizationTemplateGuard([
+    ...syncedSegments.map(seg => seg.content),
+    content,
+    recentContext ?? '',
+    placeholderContext?.worldbookText ?? '',
+    placeholderContext?.summaryIndexText ?? '',
+    placeholderContext?.previousPlotHistory ?? '',
+    placeholderContext?.recentAiText ?? '',
+    placeholderContext?.userMessage ?? '',
+    placeholderContext?.userPersona ?? '',
+    placeholderContext?.characterDescription ?? '',
+  ]);
+
+  const renderSegment = (template: string): string => {
+    const guarded = template.replace(
+      OPTIMIZATION_PLACEHOLDER_PATTERN,
+      (matched: string) => guard.protect(resolveOptimizationPlaceholderValue(matched, content, recentContext, placeholderContext)),
     );
-    if (!hasContentPlaceholder) {
+    const evaluated = evaluateOptimizationTemplateWithResolved(guarded, resolvedEval);
+    return guard.restore(evaluated);
+  };
+
+  const messages: AiChatMessage[] = syncedSegments.map(seg => ({
+    role: seg.role,
+    content: renderSegment(seg.content),
+  }));
+
+  const hasContentPlaceholder = rawSegments.some(
+    seg => /\$CONTENT\b|\{\{\s*content\s*\}\}/i.test(seg.content),
+  );
+  if (!hasContentPlaceholder) {
+    if (usePromptGroup) {
       messages.push({ role: 'user', content });
+    } else {
+      const userIndex = messages.length - 1;
+      const userMessage = messages[userIndex]!;
+      messages[userIndex] = {
+        role: userMessage.role,
+        content: `${userMessage.content.trim()}\n\n${content}`,
+      };
     }
-    return messages;
   }
 
-  const hasContentToken = /\$CONTENT\b|\{\{\s*content\s*\}\}/i.test(settings.userPromptTemplate);
-  const userPrompt = interpolateOptimizationTemplate(
-    settings.userPromptTemplate,
-    content,
-    recentContext,
-    placeholderContext,
-  );
-  const finalUserPrompt = hasContentToken ? userPrompt.trim() : `${userPrompt.trim()}\n\n${content}`;
-
-  return [
-    {
-      role: 'system',
-      content: interpolateOptimizationTemplate(
-        settings.systemPrompt,
-        content,
-        recentContext,
-        placeholderContext,
-      ),
-    },
-    { role: 'user', content: finalUserPrompt },
-  ];
+  return messages;
 }
 
 // ─── Runner ─────────────────────────────────────────────────────────────────
@@ -1062,6 +1942,21 @@ export interface RunContentOptimizationOptions {
   readonly retryDelayMs?: number;
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
+  /**
+   * Dynamic template evaluation inputs (`<if>`, `{[db...]}`, `{[sql...]}`,
+   * `<random>`, `<calc>`, `<max>`, `<min>`) wired into prompt assembly.
+   * All fields are optional and backward-compatible: without an engine,
+   * numeric/if evaluation still runs against the supplied catalog/context.
+   */
+  readonly templateEval?: OptimizationTemplateEvalOptions;
+  readonly sqliteEngine?: ISqliteEngine;
+  readonly catalog?: TableCatalog;
+  readonly evalContext?: TemplateEvalContext;
+  readonly nameMapper?: NameMapper;
+  readonly rng?: () => number;
+  readonly seedContent?: string;
+  readonly plotContent?: string;
+  readonly logger?: Logger;
 }
 
 function abortableDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
@@ -1212,6 +2107,24 @@ export async function runContentOptimization(
     }
   }
 
+  // Effective max patches (d681465c: `maxOptimizations || 10`, clamped 1–100).
+  // This also drives the `优化项数量：1-N个` prompt-count sync in message assembly.
+  const effectiveMaxOptimizations = Math.min(
+    100,
+    Math.max(1, Math.floor(settings.maxOptimizations ?? 10) || 10),
+  );
+  const effectiveTemplateEval: OptimizationTemplateEvalOptions = {
+    ...(options.templateEval ?? {}),
+    ...(options.sqliteEngine ? { sqliteEngine: options.sqliteEngine } : {}),
+    ...(options.catalog ? { catalog: options.catalog } : {}),
+    ...(options.evalContext ? { evalContext: options.evalContext } : {}),
+    ...(options.nameMapper ? { nameMapper: options.nameMapper } : {}),
+    ...(options.rng ? { rng: options.rng } : {}),
+    ...(options.seedContent !== undefined ? { seedContent: options.seedContent } : {}),
+    ...(options.plotContent !== undefined ? { plotContent: options.plotContent } : {}),
+    ...(options.logger ? { logger: options.logger } : {}),
+  };
+
   const parallelCount = Math.max(
     1,
     Math.min(MAX_OPTIMIZATION_PARALLEL_COUNT, Math.floor(settings.parallelCount) || 1),
@@ -1244,16 +2157,20 @@ export async function runContentOptimization(
           }
 
           const extracted = extractTargetForOptimization(currentFullText, settings);
-          const { maskedText, tokens } = maskProtectedBlocks(extracted.targetText, settings);
+          // MVU variable blocks are stripped before sending (never replaced by
+          // internal placeholders); the full target text is retained for
+          // write-back, where protected-range overlap checks guard the blocks.
+          const modelText = stripMvuUpdateBlocks(extracted.targetText);
           const messages = buildOptimizationMessages(
             settings,
-            maskedText,
+            modelText,
             recentContext,
             effectivePlaceholderContext,
+            effectiveTemplateEval,
           );
 
           let lastError: unknown;
-          let nextTarget = maskedText;
+          let nextTarget = extracted.targetText;
           let loopApplied = 0;
           let loopFailed = 0;
           let succeeded = false;
@@ -1279,14 +2196,15 @@ export async function runContentOptimization(
               if (!rawReply || !rawReply.trim()) {
                 throw new Error('AI returned an empty response');
               }
-              const patches = parseOptimizationPatches(rawReply);
+              const patches = parseOptimizationPatches(rawReply, effectiveMaxOptimizations);
               if (patches === null) {
                 throw new Error('parse_error: model response is not valid optimization JSON');
               }
               const applied = applyOptimizationPatchesWithStats(
-                maskedText,
+                extracted.targetText,
                 patches,
-                settings.maxOptimizations,
+                effectiveMaxOptimizations,
+                { settings },
               );
               if (patches.length > 0 && applied.appliedCount === 0) {
                 throw new Error('no_match: model optimizations did not match the original text');
@@ -1317,8 +2235,7 @@ export async function runContentOptimization(
 
           totalApplied += loopApplied;
           totalFailed += loopFailed;
-          const unmasked = restoreProtectedBlocks(nextTarget, tokens);
-          currentFullText = extracted.splice(unmasked);
+          currentFullText = extracted.splice(nextTarget);
           if (loopApplied === 0) {
             // Model proposed no changes this pass; further passes would repeat it.
             break;

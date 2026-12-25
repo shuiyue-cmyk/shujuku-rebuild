@@ -21,6 +21,7 @@ import type {
 } from '../m4-contracts';
 import {
   buildDecisionRecallState,
+  DECISION_RECALL_EMPTY_SCORES_ERROR,
   DECISION_RECALL_RATE_LIMITED_RETRY_DELAY_MS,
   DECISION_RECALL_RETRY_DELAY_MS,
   DECISION_RECALL_TIMEOUT_MS,
@@ -28,7 +29,7 @@ import {
   decisionRecallLevelLabel,
   resolveDecisionRecallTotalTimeoutMs,
 } from './decision-api-client';
-import { cleanFloorTextForRecall } from './local-recall-engine';
+import { cleanFloorTextForRecall, type CleanFloorTextForRecallOptions } from './local-recall-engine';
 import {
   DECISION_RECALL_PROVIDER_LABELS,
   DEFAULT_MODEL_FIXED_COUNT,
@@ -70,6 +71,9 @@ export interface ModelChronicleRecallOptions {
   readonly onProgress?: RecallProgressCallback;
   /** Whole-run deadline override (default 90s × judgeRuns). */
   readonly totalTimeoutMs?: number;
+  /** Active plot/time-recall preset `contextExcludeRules`; wins over the settings copy. Merged with built-in noise rules. */
+  readonly contextExcludeRules?: unknown;
+  readonly contextExcludeTags?: string;
   readonly sleep?: RecallSleepFn;
   readonly retryDelayMs?: (attempt: number, rateLimited: boolean) => number;
 }
@@ -91,6 +95,8 @@ export interface ModelChronicleRecallResult {
   readonly providerLabel?: string;
   readonly errors?: readonly string[];
   readonly unscoredCount?: number;
+  /** True when the whole-run deadline stopped unfinished batches. */
+  readonly timedOut?: boolean;
 }
 
 interface RecallResultStats {
@@ -149,6 +155,47 @@ async function sleepBeforeRetry(
 ): Promise<void> {
   const sleep = options.sleep ?? defaultRecallSleep;
   await sleep(resolveRetryDelayMs(options, attempt, rateLimited), signal);
+}
+
+/** Whole-run deadline: explicit override, else 90s × judgeRuns (legacy `d681465c`). */
+function resolveTotalTimeoutMsForRun(options: ModelChronicleRecallOptions, judgeRuns: number): number {
+  return options.totalTimeoutMs !== undefined && Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0
+    ? Math.floor(options.totalTimeoutMs)
+    : resolveDecisionRecallTotalTimeoutMs(judgeRuns);
+}
+
+/**
+ * Races `promise` against `signal` so a worker that ignores its AbortSignal
+ * (a hanging gateway/loader) can never stall the whole run past the deadline.
+ */
+function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value: T) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+/** Per-call preset exclude rules win over the settings copy; both merge with built-ins downstream. */
+function resolveCleanOptions(options: ModelChronicleRecallOptions): CleanFloorTextForRecallOptions | undefined {
+  const excludeRules = options.contextExcludeRules ?? options.settings.contextExcludeRules;
+  const excludeTags = options.contextExcludeTags ?? options.settings.contextExcludeTags;
+  if (excludeRules === undefined && excludeTags === undefined) return undefined;
+  return { excludeRules, excludeTags };
 }
 
 async function loadWorldbookText(
@@ -546,8 +593,9 @@ export async function runModelChronicleRecall(
     };
   }
 
+  const cleanOptions = resolveCleanOptions(options);
   const cleanedFloors = (options.recentMessages ?? [])
-    .map(msg => cleanFloorTextForRecall(msg))
+    .map(msg => cleanFloorTextForRecall(msg, cleanOptions))
     .filter(Boolean);
 
   const resolvedEndpoint = resolveRecallDecisionEndpoint(options.settings);
@@ -681,10 +729,10 @@ async function runDecisionEndpointRecall(
   };
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  const totalTimeoutMs = options.totalTimeoutMs !== undefined && Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0
-    ? Math.floor(options.totalTimeoutMs)
-    : resolveDecisionRecallTotalTimeoutMs(judgeRuns);
+  const totalTimeoutMs = resolveTotalTimeoutMsForRun(options, judgeRuns);
+  let timedOut = false;
   const totalTimer = setTimeout(() => {
+    timedOut = true;
     stopWith(`决策召回总时长超过时限，未打完分的组已跳过（${Math.round(totalTimeoutMs / 1000)} 秒）`);
   }, totalTimeoutMs);
 
@@ -746,6 +794,27 @@ async function runDecisionEndpointRecall(
             return finishFailure(stopError ?? fatalError ?? '决策召回已停止。', true);
           }
 
+          if (res.ok && res.scores.size === 0) {
+            // HTTP 200 with completely empty/missing answers is a retryable
+            // empty response (legacy `scoreGroup` only accepts size > 0) —
+            // defended here too so any DecisionApiClient-shaped result retries.
+            lastErrorMessage = DECISION_RECALL_EMPTY_SCORES_ERROR;
+            if (attempt >= maxRetries) {
+              return finishFailure(lastErrorMessage, false);
+            }
+            try {
+              await sleepBeforeRetry(options, attempt, false, runController.signal);
+            } catch {
+              if (options.signal?.aborted) throw createAbortError(options.signal);
+              return finishFailure(stopError ?? lastErrorMessage, true);
+            }
+            if (options.signal?.aborted) throw createAbortError(options.signal);
+            if (runController.signal.aborted) {
+              return finishFailure(stopError ?? lastErrorMessage, true);
+            }
+            continue;
+          }
+
           if (res.ok) {
             completedTasks += 1;
             emitRecallProgress(options.onProgress, {
@@ -802,6 +871,7 @@ async function runDecisionEndpointRecall(
         failedBatchCount: batches.length,
         failedRunCount: tasks.length,
         unscoredCount: poolRows.length,
+        ...(timedOut ? { timedOut: true } : {}),
       });
     }
     throw error;
@@ -850,6 +920,7 @@ async function runDecisionEndpointRecall(
       failedBatchCount,
       failedRunCount,
       errors,
+      ...(timedOut ? { timedOut: true } : {}),
     });
   }
 
@@ -894,6 +965,7 @@ async function runDecisionEndpointRecall(
     missingKey: false,
     errors,
     unscoredCount,
+    ...(timedOut ? { timedOut: true } : {}),
   };
 }
 
@@ -906,221 +978,308 @@ async function runGatewayPresetRecall(
   maxRecallCount: number,
   baseStats: RecallResultStats,
 ): Promise<ModelChronicleRecallResult> {
-  const worldbookText = await loadWorldbookText(options);
-  const batches = chunkRows(poolRows, options.settings.batchSize);
-  const stats: RecallResultStats = {
-    ...baseStats,
-    batchCount: batches.length,
-    worldbookChars: worldbookText.length,
-  };
   const judgeRuns = Math.max(1, Math.floor(options.settings.judgeRuns));
   const concurrency = Math.max(1, Math.floor(options.settings.concurrency));
   const maxRetries = Math.max(0, Math.floor(options.settings.maxRetries));
 
-  const tasks: BatchTask[] = [];
-  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
-    const batchRows = batches[batchIndex];
-    if (!batchRows || batchRows.length === 0) continue;
-    for (let runIndex = 0; runIndex < judgeRuns; runIndex += 1) {
-      tasks.push({ batchIndex, batchRows, runIndex });
+  // One stop controller for: user abort + the whole-run deadline (default
+  // 90s × judgeRuns, legacy `d681465c`). The concurrency map is deliberately
+  // NOT given this signal — a deadline stop must preserve already-voted
+  // batches instead of discarding them — and each gateway attempt is raced
+  // against it so a gateway that ignores its AbortSignal can never hang the
+  // recall indefinitely.
+  const runController = new AbortController();
+  let stopError: string | undefined;
+  let timedOut = false;
+  const stopWith = (message: string): void => {
+    if (stopError === undefined) stopError = message;
+    if (!runController.signal.aborted) runController.abort(new Error(message));
+  };
+  const onExternalAbort = (): void => {
+    if (!runController.signal.aborted) {
+      runController.abort(options.signal?.reason);
     }
-  }
+  };
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  let completedTasks = 0;
-  const taskResults = await mapWithBoundedConcurrency<BatchTask, GatewayBatchTaskResult>(
-    tasks,
-    concurrency,
-    async (task, _index, taskSignal) => {
-      const messages = buildBatchMessages(
-        options.userInput,
-        cleanedFloors,
-        worldbookText,
-        task.batchRows,
-        options.settings,
-      );
+  const totalTimeoutMs = resolveTotalTimeoutMsForRun(options, judgeRuns);
+  const totalTimer = setTimeout(() => {
+    timedOut = true;
+    stopWith(`决策召回总时长超过时限，未打完分的组已跳过（${Math.round(totalTimeoutMs / 1000)} 秒）`);
+  }, totalTimeoutMs);
 
-      let lastErrorMessage = '模型召回请求失败。';
-      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-        if (taskSignal?.aborted) {
-          throw createAbortError(taskSignal);
-        }
-        try {
-          const response = await aiGateway.complete({
-            namespace: 'decision-recall',
-            role: 'recall',
-            presetId: options.settings.presetId,
-            messages,
-            signal: taskSignal,
-            maxRetries: 0,
-          });
-          if (taskSignal?.aborted) {
-            throw createAbortError(taskSignal);
-          }
-          const selectedCodes = parseRecalledIndexCodes(response.content, task.batchRows);
-          completedTasks += 1;
-          emitRecallProgress(options.onProgress, {
-            phase: 'batch_done',
-            batchIndex: task.batchIndex,
-            runIndex: task.runIndex,
-            totalBatches: batches.length,
-            completedBatches: completedTasks,
-          });
-          return {
-            batchIndex: task.batchIndex,
-            ok: true,
-            selectedCodes,
+  try {
+    let worldbookText = '';
+    try {
+      worldbookText = await raceWithAbortSignal(loadWorldbookText(options), runController.signal);
+    } catch (error) {
+      if (options.signal?.aborted) throw createAbortError(options.signal);
+      // Deadline fired during worldbook load: continue without it — every
+      // task below finishes immediately as a timed-out failure, so the run
+      // still degrades to the fixed rows instead of hanging.
+      worldbookText = '';
+      void error;
+    }
+
+    const batches = chunkRows(poolRows, options.settings.batchSize);
+    const stats: RecallResultStats = {
+      ...baseStats,
+      batchCount: batches.length,
+      worldbookChars: worldbookText.length,
+    };
+
+    const tasks: BatchTask[] = [];
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+      const batchRows = batches[batchIndex];
+      if (!batchRows || batchRows.length === 0) continue;
+      for (let runIndex = 0; runIndex < judgeRuns; runIndex += 1) {
+        tasks.push({ batchIndex, batchRows, runIndex });
+      }
+    }
+
+    let completedTasks = 0;
+    let taskResults: GatewayBatchTaskResult[];
+    try {
+      taskResults = await mapWithBoundedConcurrency<BatchTask, GatewayBatchTaskResult>(
+        tasks,
+        concurrency,
+        async (task) => {
+          const finishFailure = (error: string): GatewayBatchTaskResult => {
+            completedTasks += 1;
+            emitRecallProgress(options.onProgress, {
+              phase: 'batch_failed',
+              batchIndex: task.batchIndex,
+              runIndex: task.runIndex,
+              totalBatches: batches.length,
+              completedBatches: completedTasks,
+              message: error,
+            });
+            return {
+              batchIndex: task.batchIndex,
+              ok: false,
+              selectedCodes: [],
+              error,
+            };
           };
-        } catch (error) {
-          if (isAbortError(error, taskSignal)) {
-            throw error instanceof Error ? error : createAbortError(taskSignal!);
-          }
-          lastErrorMessage = error instanceof Error ? error.message : String(error);
-          if (attempt < maxRetries) {
+
+          const messages = buildBatchMessages(
+            options.userInput,
+            cleanedFloors,
+            worldbookText,
+            task.batchRows,
+            options.settings,
+          );
+
+          let lastErrorMessage = '模型召回请求失败。';
+          for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+            if (options.signal?.aborted) {
+              throw createAbortError(options.signal);
+            }
+            if (runController.signal.aborted) {
+              return finishFailure(stopError ?? '模型召回已停止。');
+            }
             try {
-              await sleepBeforeRetry(options, attempt, false, taskSignal);
-            } catch {
-              if (taskSignal?.aborted) {
-                throw createAbortError(taskSignal);
+              const response = await raceWithAbortSignal(
+                aiGateway.complete({
+                  namespace: 'decision-recall',
+                  role: 'recall',
+                  presetId: options.settings.presetId,
+                  messages,
+                  signal: runController.signal,
+                  maxRetries: 0,
+                }),
+                runController.signal,
+              );
+              if (options.signal?.aborted) {
+                throw createAbortError(options.signal);
               }
-              if (isAbortError(error, taskSignal)) {
-                throw error instanceof Error ? error : new Error('Aborted');
+              if (runController.signal.aborted) {
+                return finishFailure(stopError ?? '模型召回已停止。');
+              }
+              const selectedCodes = parseRecalledIndexCodes(response.content, task.batchRows);
+              completedTasks += 1;
+              emitRecallProgress(options.onProgress, {
+                phase: 'batch_done',
+                batchIndex: task.batchIndex,
+                runIndex: task.runIndex,
+                totalBatches: batches.length,
+                completedBatches: completedTasks,
+              });
+              return {
+                batchIndex: task.batchIndex,
+                ok: true,
+                selectedCodes,
+              };
+            } catch (error) {
+              if (options.signal?.aborted) {
+                throw createAbortError(options.signal);
+              }
+              if (runController.signal.aborted) {
+                return finishFailure(stopError ?? '模型召回已停止。');
+              }
+              lastErrorMessage = error instanceof Error ? error.message : String(error);
+              if (attempt < maxRetries) {
+                try {
+                  await sleepBeforeRetry(options, attempt, false, runController.signal);
+                } catch {
+                  if (options.signal?.aborted) {
+                    throw createAbortError(options.signal);
+                  }
+                  if (runController.signal.aborted) {
+                    return finishFailure(stopError ?? lastErrorMessage);
+                  }
+                  // An injected sleep rejecting for other reasons must not
+                  // lose the retry — fall through to the next attempt.
+                }
+                if (options.signal?.aborted) {
+                  throw createAbortError(options.signal);
+                }
+                if (runController.signal.aborted) {
+                  return finishFailure(stopError ?? lastErrorMessage);
+                }
               }
             }
           }
+
+          return finishFailure(lastErrorMessage);
+        },
+      );
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw createAbortError(options.signal);
+      }
+      throw error;
+    }
+
+    const successfulRunsByBatch = new Map<number, number>();
+    const batchIndexByCode = new Map<string, number>();
+    const rowByCode = new Map<string, ChronicleRecallRow>();
+    for (let b = 0; b < batches.length; b += 1) {
+      const batch = batches[b];
+      if (!batch) continue;
+      for (const row of batch) {
+        batchIndexByCode.set(row.indexCode, b);
+        rowByCode.set(row.indexCode, row);
+      }
+    }
+
+    const votesByCode = new Map<string, number>();
+    let totalSuccess = 0;
+    let failedRunCount = 0;
+    let firstError: string | undefined;
+    const errors: string[] = [];
+    const seenErrors = new Set<string>();
+
+    for (const res of taskResults) {
+      if (!res.ok) {
+        failedRunCount += 1;
+        if (firstError === undefined && res.error) {
+          firstError = res.error;
         }
+        if (res.error && !seenErrors.has(res.error)) {
+          seenErrors.add(res.error);
+          errors.push(res.error);
+        }
+        continue;
       }
+      totalSuccess += 1;
+      successfulRunsByBatch.set(
+        res.batchIndex,
+        (successfulRunsByBatch.get(res.batchIndex) ?? 0) + 1,
+      );
+      for (const code of res.selectedCodes) {
+        votesByCode.set(code, (votesByCode.get(code) ?? 0) + 1);
+      }
+    }
+    if (stopError !== undefined && !seenErrors.has(stopError)) {
+      seenErrors.add(stopError);
+      errors.push(stopError);
+    }
+    if (firstError === undefined && stopError !== undefined) {
+      firstError = stopError;
+    }
+    const failedBatchCount = Math.max(0, batches.length - successfulRunsByBatch.size);
 
-      completedTasks += 1;
-      emitRecallProgress(options.onProgress, {
-        phase: 'batch_failed',
-        batchIndex: task.batchIndex,
-        runIndex: task.runIndex,
-        totalBatches: batches.length,
-        completedBatches: completedTasks,
-        message: lastErrorMessage,
-      });
+    if (totalSuccess === 0) {
       return {
-        batchIndex: task.batchIndex,
-        ok: false,
-        selectedCodes: [],
-        error: lastErrorMessage,
+        hits: [...fixedHits],
+        error: firstError ?? '模型召回全部批次失败。',
+        ...stats,
+        scored: [],
+        unscored: [],
+        fixed: fixedHits,
+        failedBatchCount,
+        failedRunCount,
+        missingKey: false,
+        errors,
+        unscoredCount: poolRows.length,
+        ...(timedOut ? { timedOut: true } : {}),
       };
-    },
-    options.signal,
-  );
-
-  const successfulRunsByBatch = new Map<number, number>();
-  const batchIndexByCode = new Map<string, number>();
-  const rowByCode = new Map<string, ChronicleRecallRow>();
-  for (let b = 0; b < batches.length; b += 1) {
-    const batch = batches[b];
-    if (!batch) continue;
-    for (const row of batch) {
-      batchIndexByCode.set(row.indexCode, b);
-      rowByCode.set(row.indexCode, row);
     }
-  }
 
-  const votesByCode = new Map<string, number>();
-  let totalSuccess = 0;
-  let failedRunCount = 0;
-  let firstError: string | undefined;
-  const errors: string[] = [];
-  const seenErrors = new Set<string>();
+    const votedHits: Array<{ readonly hit: RecallHit; readonly votes: number }> = [];
+    for (const [code, votes] of votesByCode.entries()) {
+      const row = rowByCode.get(code);
+      const batchIdx = batchIndexByCode.get(code);
+      if (!row || batchIdx === undefined) continue;
+      const totalBatchRuns = successfulRunsByBatch.get(batchIdx) ?? 1;
+      const score = votes / totalBatchRuns;
+      const reason = judgeRuns > 1
+        ? `模型投票 ${votes}/${totalBatchRuns}`
+        : '模型召回';
 
-  for (const res of taskResults) {
-    if (!res.ok) {
-      failedRunCount += 1;
-      if (firstError === undefined && res.error) {
-        firstError = res.error;
-      }
-      if (res.error && !seenErrors.has(res.error)) {
-        seenErrors.add(res.error);
-        errors.push(res.error);
-      }
-      continue;
+      votedHits.push({
+        votes,
+        hit: {
+          row,
+          score,
+          pinned: false,
+          reasons: [reason],
+        },
+      });
     }
-    totalSuccess += 1;
-    successfulRunsByBatch.set(
-      res.batchIndex,
-      (successfulRunsByBatch.get(res.batchIndex) ?? 0) + 1,
+
+    votedHits.sort(
+      (a, b) =>
+        b.hit.score - a.hit.score
+        || b.votes - a.votes
+        || b.hit.row.rowIndex - a.hit.row.rowIndex,
     );
-    for (const code of res.selectedCodes) {
-      votesByCode.set(code, (votesByCode.get(code) ?? 0) + 1);
-    }
-  }
-  const failedBatchCount = Math.max(0, batches.length - successfulRunsByBatch.size);
 
-  if (totalSuccess === 0) {
+    const selectedNonPinned = votedHits.slice(0, maxRecallCount).map(entry => entry.hit);
+    const combined = [...fixedHits, ...selectedNonPinned].sort(
+      (a, b) => a.row.rowIndex - b.row.rowIndex,
+    );
+    const scoredHits = votedHits.map(entry => entry.hit);
+    // Gateway voting answers for every row in a successful batch (absence of a
+    // vote means 「无关」, not a missing answer) — only rows in batches with no
+    // successful run at all (failed / timed out) count as unscored.
+    const unscoredCount = poolRows.filter(row => {
+      const batchIdx = batchIndexByCode.get(row.indexCode);
+      return batchIdx === undefined || !successfulRunsByBatch.has(batchIdx);
+    }).length;
+    emitRecallProgress(options.onProgress, {
+      phase: 'done',
+      totalBatches: batches.length,
+      successfulBatches: successfulRunsByBatch.size,
+    });
+
     return {
-      hits: [...fixedHits],
-      error: firstError ?? '模型召回全部批次失败。',
+      hits: combined,
+      ...(firstError !== undefined ? { error: firstError } : {}),
       ...stats,
-      scored: [],
+      scored: scoredHits,
       unscored: [],
       fixed: fixedHits,
       failedBatchCount,
       failedRunCount,
       missingKey: false,
       errors,
-      unscoredCount: poolRows.length,
+      unscoredCount,
+      ...(timedOut ? { timedOut: true } : {}),
     };
+  } finally {
+    clearTimeout(totalTimer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
   }
-
-  const votedHits: Array<{ readonly hit: RecallHit; readonly votes: number }> = [];
-  for (const [code, votes] of votesByCode.entries()) {
-    const row = rowByCode.get(code);
-    const batchIdx = batchIndexByCode.get(code);
-    if (!row || batchIdx === undefined) continue;
-    const totalBatchRuns = successfulRunsByBatch.get(batchIdx) ?? 1;
-    const score = votes / totalBatchRuns;
-    const reason = judgeRuns > 1
-      ? `模型投票 ${votes}/${totalBatchRuns}`
-      : '模型召回';
-
-    votedHits.push({
-      votes,
-      hit: {
-        row,
-        score,
-        pinned: false,
-        reasons: [reason],
-      },
-    });
-  }
-
-  votedHits.sort(
-    (a, b) =>
-      b.hit.score - a.hit.score
-      || b.votes - a.votes
-      || b.hit.row.rowIndex - a.hit.row.rowIndex,
-  );
-
-  const selectedNonPinned = votedHits.slice(0, maxRecallCount).map(entry => entry.hit);
-  const combined = [...fixedHits, ...selectedNonPinned].sort(
-    (a, b) => a.row.rowIndex - b.row.rowIndex,
-  );
-  const scoredHits = votedHits.map(entry => entry.hit);
-  // Gateway voting answers for every row in a successful batch (absence of a
-  // vote means 「无关」, not a missing answer), so nothing is "unscored" here.
-  const unscoredCount = 0;
-  emitRecallProgress(options.onProgress, {
-    phase: 'done',
-    totalBatches: batches.length,
-    successfulBatches: successfulRunsByBatch.size,
-  });
-
-  return {
-    hits: combined,
-    ...(firstError !== undefined ? { error: firstError } : {}),
-    ...stats,
-    scored: scoredHits,
-    unscored: [],
-    fixed: fixedHits,
-    failedBatchCount,
-    failedRunCount,
-    missingKey: false,
-    errors,
-    unscoredCount,
-  };
 }

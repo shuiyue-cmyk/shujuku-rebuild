@@ -16,6 +16,7 @@ import {
 } from '../../src/ui-bridge';
 import {
   buildManualOptimizationDiffMessage_ACU,
+  installManualOptimizationReviewHandlerAtBoot_ACU,
   useContentReplaceStore,
 } from '../../src/presentation-v2/stores/content-replace-store';
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
@@ -233,6 +234,91 @@ describe('W4-D content replace / token savings / decision recall UI', () => {
       expect(spy).toHaveBeenCalledTimes(1);
       dispose();
       expect(spy.mock.calls.at(-1)?.[0]).toBeNull();
+    });
+
+    it('W7-E boot helper registers the handler without visiting ContentReplacePage and routes reviews to the dialog', async () => {
+      const runtime = await setupRuntime();
+      const spy = vi.spyOn(runtime, 'setManualOptimizationReviewHandler');
+      const dialog = useDialogStore();
+      // This is the exact call root mount (mount.ts / App.vue) makes at
+      // startup; ContentReplacePage is never mounted in this test.
+      const dispose = installManualOptimizationReviewHandlerAtBoot_ACU();
+      expect(spy).toHaveBeenCalledTimes(1);
+      const handler = spy.mock.calls[0]?.[0] as
+        | ((event: unknown) => Promise<unknown>)
+        | null
+        | undefined;
+      expect(typeof handler).toBe('function');
+      // Idempotent: a second boot install (App.vue onMounted after
+      // mount.ts) must not register again.
+      installManualOptimizationReviewHandlerAtBoot_ACU();
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      const pending = (handler as (event: unknown) => Promise<unknown>)({
+        floorIndex: 2,
+        message: { mes: '原始正文' },
+        recentContext: '',
+        showDiff: true,
+        originalContent: '原始正文',
+        runOptimization: async () => '优化后正文',
+      });
+      await flush();
+      expect(dialog.active?.kind).toBe('choice');
+      expect(dialog.active?.message).toContain('优化后正文');
+      dialog.submitActive('apply');
+      await expect(pending).resolves.toEqual({ action: 'apply', content: '优化后正文' });
+
+      dispose();
+      expect(spy.mock.calls.at(-1)?.[0]).toBeNull();
+    });
+
+    it('W7-E root sources wire boot registration in mount.ts and App.vue script only', async () => {
+      const { readFileSync } = await import('node:fs');
+      const { resolve } = await import('node:path');
+      const mountSrc = readFileSync(
+        resolve(process.cwd(), 'src/presentation-v2/bootstrap/mount.ts'),
+        'utf8',
+      );
+      const appSrc = readFileSync(
+        resolve(process.cwd(), 'src/presentation-v3/App.vue'),
+        'utf8',
+      );
+      expect(mountSrc).toContain('installManualOptimizationReviewHandlerAtBoot_ACU(pinia)');
+      const scriptStart = appSrc.indexOf('<script setup');
+      const scriptEnd = appSrc.indexOf('</script>');
+      expect(scriptStart).toBeGreaterThanOrEqual(0);
+      expect(scriptEnd).toBeGreaterThan(scriptStart);
+      const script = appSrc.slice(scriptStart, scriptEnd);
+      expect(script).toContain('useContentReplaceStore().installManualOptimizationReviewHandler()');
+      const template = appSrc.slice(0, scriptStart);
+      expect(template).not.toContain('installManualOptimizationReviewHandler');
+    });
+
+    it('W7-E root mount registers the manual review handler without opening ContentReplacePage', { timeout: 60000 }, async () => {
+      const { mountV3, flush: harnessFlush } = await import('../presentation-v3/v3-harness');
+      let registerSpy: ReturnType<typeof vi.spyOn> | null = null;
+      const mounted = await mountV3({
+        onRuntimeReady: runtime => {
+          // The harness `createUdbApp` wrapper omits the runtime-level
+          // setter, so the store registers via the event-router setter.
+          const eventRouter = runtime.services.eventRouter as unknown as {
+            setManualOptimizationReviewHandler: (handler: unknown) => void;
+          };
+          registerSpy = vi.spyOn(eventRouter, 'setManualOptimizationReviewHandler');
+        },
+      });
+      try {
+        await harnessFlush(6);
+        expect(registerSpy).not.toBeNull();
+        expect(registerSpy).toHaveBeenCalled();
+        expect(typeof registerSpy?.mock.calls[0]?.[0]).toBe('function');
+        // Root mount lands on the dashboard — the content-replace page was
+        // never opened, yet the handler is already registered.
+        expect(mounted.router.activePageId).toBe('dashboard');
+      } finally {
+        mounted.mount.__resetAcuV2MountForTests();
+        await mounted.disposeRuntime();
+      }
     });
   });
 

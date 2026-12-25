@@ -2028,7 +2028,11 @@ export interface TableCheckpointTemplateSnapshot {
 }
 
 export interface TableCheckpointGuideSnapshot {
-  /** Per-isolation sheet guide stored in chat meta, when present. */
+  /**
+   * Per-isolation sheet guide stored in chat meta, when present. Legacy
+   * catalog-shaped guides (`guideSnapshot.data` / `internalSheetGuide`) are
+   * converted into this v3 meta guide at parse time.
+   */
   readonly guide: UdbV3ChatSheetGuide | null;
 }
 
@@ -2080,6 +2084,82 @@ function isRecordValue(value: unknown): value is Record<string, unknown> {
 
 function cloneCatalog(catalog: TableCatalog): TableCatalog {
   return JSON.parse(JSON.stringify(catalog)) as TableCatalog;
+}
+
+function cloneCheckpointJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/**
+ * Converts a legacy catalog-shaped sheet guide (`guideSnapshot.data` /
+ * `internalSheetGuide` from pre-rewrite `d681465c` checkpoints) into the v3
+ * chat-meta guide. Mirrors the legacy `normalizeGuideData_ACU` / domain
+ * `buildSheetGuideFromCatalog` semantics: only the header row plus sheet
+ * config/DDL is kept (data rows are NOT promoted to seed rows — the guide
+ * stays a blank table), while an explicit legacy `seedRows` / `_seedRows`
+ * field, when present, is preserved as v3 `seedRows`.
+ */
+function buildMetaGuideFromLegacyGuideCatalog(
+  catalog: TableCatalog,
+  updatedAt: number,
+): UdbV3ChatSheetGuide {
+  const sheets = getSortedSheets(catalog).map(({ sheetKey, sheet }) => {
+    const sheetRecord = sheet as unknown as Record<string, unknown>;
+    const headers = Array.isArray(sheet.content?.[0]) ? [...sheet.content[0]] : ['row_id'];
+    const rawSeedRows = sheetRecord['seedRows'] ?? sheetRecord['_seedRows'];
+    const seedRows = Array.isArray(rawSeedRows)
+      ? rawSeedRows.map(row => (Array.isArray(row) ? [...row] : []))
+      : undefined;
+    return {
+      sheetKey,
+      uid: String(sheet.uid || sheetKey),
+      name: String(sheet.name || sheetKey),
+      orderNo: sheet.orderNo,
+      headers,
+      ...(seedRows && seedRows.length > 0 ? { seedRows } : {}),
+      ddl: sheet.sourceData?.ddl,
+      sourceData: sheet.sourceData ? cloneCheckpointJson(sheet.sourceData) : undefined,
+      updateConfig: sheet.updateConfig ? cloneCheckpointJson(sheet.updateConfig) : undefined,
+      exportConfig: sheet.exportConfig ? cloneCheckpointJson(sheet.exportConfig) : undefined,
+    };
+  });
+  const mate = (catalog as unknown as Record<string, unknown>)['mate'];
+  return {
+    version: 1,
+    updatedAt,
+    ...(mate && typeof mate === 'object' && !Array.isArray(mate)
+      ? { mate: cloneCheckpointJson(mate) as UdbV3ChatSheetGuide['mate'] }
+      : {}),
+    sheets,
+  };
+}
+
+/**
+ * Reads a guide candidate that may be either a v3 meta guide
+ * (`{ version, updatedAt, sheets[] }`) or a legacy catalog-shaped guide
+ * (keyed by `sheet_*`). Returns the v3 guide, or `null` when the candidate
+ * is neither. Throws (via `readSheetEntries`) for malformed catalog-shaped
+ * candidates so a corrupt legacy guide never silently drops.
+ */
+function readMetaGuideCandidate(
+  candidate: unknown,
+  label: string,
+  updatedAt: number,
+): UdbV3ChatSheetGuide | null {
+  if (!isRecordValue(candidate)) return null;
+  if (Array.isArray(candidate['sheets'])) {
+    return candidate as unknown as UdbV3ChatSheetGuide;
+  }
+  if (!Object.keys(candidate).some(key => key.startsWith('sheet_'))) return null;
+  const entries = readSheetEntries(candidate, label);
+  const catalog: Record<string, unknown> = {};
+  for (const [sheetKey, sheet] of entries) {
+    catalog[sheetKey] = sheet;
+  }
+  if (isRecordValue(candidate['mate'])) {
+    catalog['mate'] = candidate['mate'];
+  }
+  return buildMetaGuideFromLegacyGuideCatalog(catalog as TableCatalog, updatedAt);
 }
 
 function readSheetEntries(catalog: unknown, label: string): Array<[string, TableSheet]> {
@@ -2199,29 +2279,48 @@ export function parseTableCheckpointFile(raw: unknown): TableCheckpointFile {
     }
   }
 
+  const sourceRecord = isRecordValue(raw['source']) ? raw['source'] : {};
+  const exportedAtRaw = raw['exportedAt'] ?? raw['createdAt'];
+  const exportedAt = typeof exportedAtRaw === 'string'
+    ? exportedAtRaw
+    : (typeof exportedAtRaw === 'number' && Number.isFinite(exportedAtRaw)
+      ? new Date(exportedAtRaw).toISOString()
+      : new Date().toISOString());
+  const exportedAtMs = Number.isFinite(Date.parse(exportedAt)) ? Date.parse(exportedAt) : Date.now();
+
   const guideSnapshot = raw['guideSnapshot'];
   if (isRecordValue(guideSnapshot)) {
     const rawGuide = guideSnapshot['guide'];
     if (isRecordValue(rawGuide) && Array.isArray(rawGuide['sheets'])) {
       guide = rawGuide as unknown as UdbV3ChatSheetGuide;
     }
-    // Legacy guideSnapshot.data (catalog-shaped guide) is accepted for
-    // validation but not converted into a v3 meta guide.
+    // Legacy guideSnapshot.data (catalog-shaped guide): convert it into
+    // the v3 meta guide so a restored chat keeps its blank guide table.
+    // An explicit v3 guide above still wins; malformed legacy data throws.
     if (guideSnapshot['data'] !== undefined) {
-      readSheetEntries(guideSnapshot['data'], 'guideSnapshot.data');
+      const converted = readMetaGuideCandidate(guideSnapshot['data'], 'guideSnapshot.data', exportedAtMs);
+      if (!converted) {
+        throw new Error('guideSnapshot.data 必须是对象。');
+      }
+      guide ??= converted;
+    }
+    if (!guide && guideSnapshot['internalSheetGuide'] !== undefined) {
+      guide = readMetaGuideCandidate(
+        guideSnapshot['internalSheetGuide'],
+        'guideSnapshot.internalSheetGuide',
+        exportedAtMs,
+      );
     }
   }
+  // Top-level legacy `internalSheetGuide` (v3-shaped or catalog-shaped).
+  if (!guide && raw['internalSheetGuide'] !== undefined) {
+    guide = readMetaGuideCandidate(raw['internalSheetGuide'], 'internalSheetGuide', exportedAtMs);
+  }
 
-  const sourceRecord = isRecordValue(raw['source']) ? raw['source'] : {};
-  const exportedAtRaw = raw['exportedAt'] ?? raw['createdAt'];
   return {
     format: TABLE_CHECKPOINT_FORMAT,
     version: 1,
-    exportedAt: typeof exportedAtRaw === 'string'
-      ? exportedAtRaw
-      : (typeof exportedAtRaw === 'number' && Number.isFinite(exportedAtRaw)
-        ? new Date(exportedAtRaw).toISOString()
-        : new Date().toISOString()),
+    exportedAt,
     isolationKey: typeof raw['isolationKey'] === 'string' ? raw['isolationKey'] : '',
     chatId: typeof raw['chatId'] === 'string' ? raw['chatId'] : '',
     source: { storageMode: sourceRecord['storageMode'] === 'native' ? 'sqlite' : 'sqlite' },

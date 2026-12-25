@@ -492,9 +492,65 @@ function buildDecisionGatePresetOverride(
   };
 }
 
-export function stripMvuBlocksForGate(text: string): string {
-  return text.replace(/<UpdateVariable(?:\s[^>]*)?>[\s\S]*?<\/UpdateVariable\s*>/gi, '').trim();
+/**
+ * MVU variable-update blocks (`UpdateVariable` / `VariableUpdate` / `JSONPatch`,
+ * case-insensitive). An unclosed block extends to the end of the text
+ * (d681465c `MVU_UPDATE_BLOCK_PATTERN_ACU` semantics): MVU may append the
+ * block after the narrative, and an unterminated block is still variable
+ * data, never prose to score.
+ */
+const MVU_BLOCK_PATTERN = /<(updatevariable|variableupdate|jsonpatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+
+export interface MvuBlockRange {
+  readonly start: number;
+  readonly end: number;
 }
+
+function mergeMvuRanges(ranges: readonly MvuBlockRange[]): MvuBlockRange[] {
+  const sorted = ranges.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: MvuBlockRange[] = [];
+  for (const range of sorted) {
+    const previous = merged[merged.length - 1];
+    if (!previous || range.start > previous.end) {
+      merged.push({ start: range.start, end: range.end });
+    } else if (range.end > previous.end) {
+      merged[merged.length - 1] = { start: previous.start, end: range.end };
+    }
+  }
+  return merged;
+}
+
+/** Ranges of MVU variable-update blocks in `text` (merged, document order). */
+export function collectMvuBlockRanges(text: string): MvuBlockRange[] {
+  const source = typeof text === 'string' ? text : '';
+  if (!/<(?:updatevariable|variableupdate|jsonpatch)\b/i.test(source)) return [];
+  const ranges: MvuBlockRange[] = [];
+  for (const match of source.matchAll(MVU_BLOCK_PATTERN)) {
+    ranges.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return mergeMvuRanges(ranges);
+}
+
+/** Alias matching the d681465c name (sans `_ACU` suffix). */
+export const collectMvuUpdateBlockRanges = collectMvuBlockRanges;
+
+/**
+ * Removes MVU variable-update blocks before decision scoring. Blocks wedged
+ * between prose are replaced with a newline so the surrounding sentences do
+ * not glue together; the result is trimmed.
+ */
+export function stripMvuBlocksForGate(text: string): string {
+  const source = typeof text === 'string' ? text : '';
+  const ranges = collectMvuBlockRanges(source);
+  if (ranges.length === 0) return source.trim();
+  let result = source;
+  for (let index = ranges.length - 1; index >= 0; index -= 1) {
+    const range = ranges[index]!;
+    result = `${result.slice(0, range.start)}\n${result.slice(range.end)}`;
+  }
+  return result.trim();
+}
+
 
 /** Alias for Wave 3+ decision-test callers. */
 export const stripMvuBlocksForDecisionGate = stripMvuBlocksForGate;
@@ -622,7 +678,10 @@ export async function evaluateDecisionGate(
   if (recentContext && recentContext.trim().length > 0) {
     userParts.push(`Recent context:\n${recentContext.trim()}`);
   }
-  userParts.push(`Message to evaluate:\n${content}`);
+  // MVU variable blocks (incl. closed VariableUpdate/JSONPatch and unclosed
+  // blocks) are stripped before scoring on the gateway path too, identical
+  // to the direct Decision/SystemOne path above (d681465c parity).
+  userParts.push(`Message to evaluate:\n${stripMvuBlocksForGate(content)}`);
 
   const presetOverride = buildDecisionGatePresetOverride(settings);
   try {

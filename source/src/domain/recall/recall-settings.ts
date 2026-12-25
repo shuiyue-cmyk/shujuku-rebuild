@@ -53,6 +53,9 @@ export interface RecallSettingsExtras {
   readonly aihubmixApiKey?: string;
   readonly aihubmixModel?: string;
   readonly decisionRecallWorldbookConfig?: RecallWorldbookConfigRaw;
+  /** Active plot/time-recall preset `contextExcludeRules` (raw shape preserved; parsed at floor-cleaning time). */
+  readonly contextExcludeRules?: unknown;
+  readonly contextExcludeTags?: string;
 }
 
 export type ExtendedChronicleRecallSettings = ChronicleRecallSettings & RecallSettingsExtras;
@@ -372,6 +375,15 @@ export function normalizeRecallSettings(raw: unknown): ExtendedChronicleRecallSe
   const decisionRecallWorldbookConfig = normalizeRecallWorldbookConfig(
     source['decisionRecallWorldbookConfig'] ?? source['worldbookConfig'],
   );
+  const contextExcludeRulesRaw = source['contextExcludeRules'] ?? source['excludeRules'];
+  const contextExcludeRules =
+    (typeof contextExcludeRulesRaw === 'string' && contextExcludeRulesRaw.trim().length > 0)
+    || Array.isArray(contextExcludeRulesRaw)
+    || isRecord(contextExcludeRulesRaw)
+      ? contextExcludeRulesRaw
+      : undefined;
+  const contextExcludeTags =
+    readNonEmptyString(source['contextExcludeTags']) ?? readNonEmptyString(source['excludeTags']);
 
   const normalized: ExtendedChronicleRecallSettings = {
     enabled: source['enabled'] === true,
@@ -438,6 +450,8 @@ export function normalizeRecallSettings(raw: unknown): ExtendedChronicleRecallSe
     ...(aihubmixApiKey !== undefined ? { aihubmixApiKey } : {}),
     ...(aihubmixModel !== undefined ? { aihubmixModel } : {}),
     ...(decisionRecallWorldbookConfig !== undefined ? { decisionRecallWorldbookConfig } : {}),
+    ...(contextExcludeRules !== undefined ? { contextExcludeRules } : {}),
+    ...(contextExcludeTags !== undefined ? { contextExcludeTags } : {}),
   };
 
   return normalized;

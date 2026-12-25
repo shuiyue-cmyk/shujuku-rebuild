@@ -48,6 +48,18 @@ export interface ChronicleCompressionOutput {
   readonly rowId: string;
   readonly compressedText: string;
   readonly auditPassed: boolean;
+  /** True when this entry's AI request/validation threw and the entry was
+   * skipped (original text kept) without aborting the rest of the batch. */
+  readonly skipped?: boolean;
+  /** Error detail when `skipped` is true. */
+  readonly error?: string;
+  /** Human-readable reason the entry was not compressed (audit/token/etc.). */
+  readonly skipReason?: string;
+  /** Real (host/counter) token counts when a token counter was injected. */
+  readonly beforeTokens?: number;
+  readonly afterTokens?: number;
+  /** True when before/afterTokens came from the length estimator fallback. */
+  readonly estimatedTokens?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -243,25 +255,325 @@ export type CompressionCandidateRejection = 'empty' | 'not_shorter' | 'anchors' 
 export interface CompressionCandidateValidation {
   readonly ok: boolean;
   readonly reason?: CompressionCandidateRejection;
+  /** Token counts actually compared (only set when a counter/precomputed
+   * counts were used; absent on the plain character-length fallback). */
+  readonly beforeTokens?: number;
+  readonly afterTokens?: number;
+  /** True when the compared counts came from the estimator fallback. */
+  readonly estimatedTokens?: boolean;
+}
+
+/** Precomputed token counts for a compression candidate (legacy preview shape). */
+export interface CompressionTokenCounts {
+  readonly beforeTokens?: number;
+  readonly afterTokens?: number;
 }
 
 /**
- * Applies ALL candidate guards before a compressed text may be written back:
- * non-empty, strictly shorter than the original, anchor preservation
- * (tags/numbers/identifiers/YAML), and — for worldbook material — the
- * script/variable/fixed-format protection block.
+ * Injected token counter: a synchronous estimator/test double or the host's
+ * async tokenizer (`host.getTokenCountAsync`, TauriTavern/SillyTavern).
  */
-export function validateCompressedCandidate(
+export type TokenCountFn = (text: string) => number | Promise<number>;
+
+/** Minimal structural host shape (IHostGateway-compatible, receiver-preserving). */
+export interface TokenCounterHostLike {
+  getTokenCountAsync?(text: string): number | Promise<number>;
+}
+
+export interface CompressionCandidateValidationOptions extends CompressionTokenCounts {
+  /** Per-text token counter (sync or async). Takes precedence over `host`. */
+  readonly countTokens?: TokenCountFn;
+  /** Alias matching the host method name, for callers holding the raw fn. */
+  readonly getTokenCountAsync?: TokenCountFn;
+  /** Host providing `getTokenCountAsync` (called as a method, `this`-safe). */
+  readonly host?: TokenCounterHostLike;
+}
+
+type ValidationOptionsInput =
+  | CompressionCandidateValidationOptions
+  | TokenCountFn
+  | TokenCounterHostLike;
+
+interface MeasuredCompressionTokens {
+  readonly count: number;
+  readonly estimated: boolean;
+}
+
+function isValidTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function normalizeTokenCount(value: number): number {
+  return Math.ceil(value);
+}
+
+/**
+ * Legacy estimator (d681465c `token-counter.ts`: 1.5 chars/token) used ONLY
+ * as fallback when no counter is injected or the counter fails/returns an
+ * invalid value — mirroring `measureTextTokens_ACU`'s degrade-to-estimate.
+ */
+export function estimateCompressionTokenCount(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 1.5);
+}
+
+function resolveTokenCounter(
+  options: CompressionCandidateValidationOptions | undefined,
+): TokenCountFn | undefined {
+  if (!options) return undefined;
+  if (typeof options.countTokens === 'function') {
+    const holder: CompressionCandidateValidationOptions = options;
+    return (text: string): number | Promise<number> => holder.countTokens!(text);
+  }
+  if (typeof options.getTokenCountAsync === 'function') {
+    const holder: CompressionCandidateValidationOptions = options;
+    return (text: string): number | Promise<number> => holder.getTokenCountAsync!(text);
+  }
+  const host: TokenCounterHostLike | undefined = options.host;
+  if (host && typeof host.getTokenCountAsync === 'function') {
+    return (text: string): number | Promise<number> => host.getTokenCountAsync!(text);
+  }
+  return undefined;
+}
+
+function resolveTokenCounterFromLayers(
+  layers: readonly (CompressionCandidateValidationOptions | undefined)[],
+): TokenCountFn | undefined {
+  for (const layer of layers) {
+    const counter: TokenCountFn | undefined = resolveTokenCounter(layer);
+    if (counter) return counter;
+  }
+  return undefined;
+}
+
+function pickTokenCounterOptions(source: {
+  readonly countTokens?: TokenCountFn;
+  readonly getTokenCountAsync?: TokenCountFn;
+  readonly host?: TokenCounterHostLike;
+}): CompressionCandidateValidationOptions {
+  return {
+    ...(typeof source.countTokens === 'function' ? { countTokens: source.countTokens } : {}),
+    ...(typeof source.getTokenCountAsync === 'function'
+      ? { getTokenCountAsync: source.getTokenCountAsync }
+      : {}),
+    ...(source.host && typeof source.host.getTokenCountAsync === 'function'
+      ? { host: source.host }
+      : {}),
+  };
+}
+
+function toValidationOptions(
+  input: ValidationOptionsInput | undefined,
+): CompressionCandidateValidationOptions {
+  if (!input) return {};
+  if (typeof input === 'function') return { countTokens: input };
+  return input;
+}
+
+function normalizeValidationArgs(
+  sourceOrOptions: TokenSavingsSource | ValidationOptionsInput,
+  options: ValidationOptionsInput | undefined,
+): { readonly source: TokenSavingsSource; readonly options: CompressionCandidateValidationOptions } {
+  if (typeof sourceOrOptions === 'string') {
+    return { source: sourceOrOptions, options: toValidationOptions(options) };
+  }
+  return {
+    source: 'chronicle',
+    options: { ...toValidationOptions(sourceOrOptions), ...toValidationOptions(options) },
+  };
+}
+
+/**
+ * Measures one text with the injected counter, degrading to the legacy
+ * length estimator on absence/failure/invalid values (never throws).
+ */
+export async function measureCompressionTokens(
+  text: string,
+  counterOrOptions?: ValidationOptionsInput,
+): Promise<MeasuredCompressionTokens> {
+  if (!text) return { count: 0, estimated: false };
+  const counter: TokenCountFn | undefined = resolveTokenCounter(toValidationOptions(counterOrOptions));
+  if (!counter) return { count: estimateCompressionTokenCount(text), estimated: true };
+  try {
+    const counted: number | Promise<number> = await counter(text);
+    if (isValidTokenCount(counted)) {
+      return { count: normalizeTokenCount(counted), estimated: false };
+    }
+  } catch {
+    // Fall through to the estimator, mirroring legacy measureTextTokens_ACU.
+  }
+  return { count: estimateCompressionTokenCount(text), estimated: true };
+}
+
+/** Convenience: token count for one text (host count or legacy estimate). */
+export async function countCompressionTokens(
+  text: string,
+  counterOrOptions?: ValidationOptionsInput,
+): Promise<number> {
+  const measured: MeasuredCompressionTokens = await measureCompressionTokens(text, counterOrOptions);
+  return measured.count;
+}
+
+function measureCompressionTokensSync(
+  text: string,
+  counter: TokenCountFn,
+): MeasuredCompressionTokens | undefined {
+  if (!text) return { count: 0, estimated: false };
+  try {
+    const counted: unknown = counter(text);
+    if (isValidTokenCount(counted)) {
+      return { count: normalizeTokenCount(counted), estimated: false };
+    }
+  } catch {
+    return undefined;
+  }
+  // Promise/thenable or invalid value: sync callers cannot await — undefined
+  // signals "fall back to the character-length check".
+  return undefined;
+}
+
+function checkCompressionCandidateGuards(
   original: string,
   candidate: string,
-  source: TokenSavingsSource = 'chronicle',
-): CompressionCandidateValidation {
+  source: TokenSavingsSource,
+): CompressionCandidateValidation | undefined {
   if (!candidate.trim()) return { ok: false, reason: 'empty' };
-  if (candidate.length >= original.length) return { ok: false, reason: 'not_shorter' };
   if (source === 'worldbook' && getWorldbookCompressionBlock('', candidate) !== undefined) {
     return { ok: false, reason: 'blocked' };
   }
   if (!preservesCompressionAnchors(original, candidate)) return { ok: false, reason: 'anchors' };
+  return undefined;
+}
+
+function tokenComparisonResult(
+  beforeTokens: number,
+  afterTokens: number,
+  estimatedTokens: boolean,
+): CompressionCandidateValidation {
+  if (afterTokens <= 0 || afterTokens >= beforeTokens) {
+    return { ok: false, reason: 'not_shorter', beforeTokens, afterTokens, estimatedTokens };
+  }
+  return { ok: true, beforeTokens, afterTokens, estimatedTokens };
+}
+
+/**
+ * Applies ALL candidate guards before a compressed text may be written back:
+ * non-empty, anchor preservation (tags/numbers/identifiers/YAML), worldbook
+ * script/variable protection, and a STRICT saving check.
+ *
+ * Saving check (d681465c `previewTokenSavingsItem_ACU`): when a token
+ * counter (or precomputed `beforeTokens`/`afterTokens`) is available the
+ * candidate must use FEWER TOKENS (`afterTokens < beforeTokens`) — a
+ * shorter-in-chars but token-heavier candidate is rejected, and a
+ * longer-in-chars but token-lighter candidate is accepted. Without any
+ * counter it conservatively falls back to the character-length check.
+ * A counter returning a Promise cannot be awaited synchronously and also
+ * falls back to length — use {@link validateCompressedCandidateAsync} for
+ * async host counters (`host.getTokenCountAsync`).
+ */
+export function validateCompressedCandidate(
+  original: string,
+  candidate: string,
+  source: TokenSavingsSource | ValidationOptionsInput = 'chronicle',
+  options?: ValidationOptionsInput,
+): CompressionCandidateValidation {
+  const normalized: { readonly source: TokenSavingsSource; readonly options: CompressionCandidateValidationOptions } =
+    normalizeValidationArgs(source, options);
+  const guardFailure: CompressionCandidateValidation | undefined = checkCompressionCandidateGuards(
+    original,
+    candidate,
+    normalized.source,
+  );
+  if (guardFailure) return guardFailure;
+
+  const opts: CompressionCandidateValidationOptions = normalized.options;
+  const preBefore: number | undefined = isValidTokenCount(opts.beforeTokens)
+    ? normalizeTokenCount(opts.beforeTokens)
+    : undefined;
+  const preAfter: number | undefined = isValidTokenCount(opts.afterTokens)
+    ? normalizeTokenCount(opts.afterTokens)
+    : undefined;
+  if (preBefore !== undefined && preAfter !== undefined) {
+    return tokenComparisonResult(preBefore, preAfter, false);
+  }
+
+  const counter: TokenCountFn | undefined = resolveTokenCounter(opts);
+  if (counter) {
+    const beforeMeasured: MeasuredCompressionTokens | undefined = preBefore !== undefined
+      ? { count: preBefore, estimated: false }
+      : measureCompressionTokensSync(original, counter);
+    const afterMeasured: MeasuredCompressionTokens | undefined = preAfter !== undefined
+      ? { count: preAfter, estimated: false }
+      : measureCompressionTokensSync(candidate, counter);
+    if (beforeMeasured && afterMeasured) {
+      return tokenComparisonResult(
+        beforeMeasured.count,
+        afterMeasured.count,
+        beforeMeasured.estimated || afterMeasured.estimated,
+      );
+    }
+    // Async-throwing/invalid counter in sync context: length fallback below.
+  }
+
+  if (candidate.length >= original.length) return { ok: false, reason: 'not_shorter' };
+  return { ok: true };
+}
+
+/**
+ * Async variant of {@link validateCompressedCandidate}: awaits an async
+ * counter (`countTokens`/`getTokenCountAsync`/`host.getTokenCountAsync`).
+ * Counter failure/invalid values degrade both sides to the legacy estimator
+ * (never mixing real+estimated scales, per d681465c), and with no counter
+ * the check falls back to character length.
+ */
+export async function validateCompressedCandidateAsync(
+  original: string,
+  candidate: string,
+  source: TokenSavingsSource | ValidationOptionsInput = 'chronicle',
+  options?: ValidationOptionsInput,
+): Promise<CompressionCandidateValidation> {
+  const normalized: { readonly source: TokenSavingsSource; readonly options: CompressionCandidateValidationOptions } =
+    normalizeValidationArgs(source, options);
+  const guardFailure: CompressionCandidateValidation | undefined = checkCompressionCandidateGuards(
+    original,
+    candidate,
+    normalized.source,
+  );
+  if (guardFailure) return guardFailure;
+
+  const opts: CompressionCandidateValidationOptions = normalized.options;
+  const preBefore: number | undefined = isValidTokenCount(opts.beforeTokens)
+    ? normalizeTokenCount(opts.beforeTokens)
+    : undefined;
+  const preAfter: number | undefined = isValidTokenCount(opts.afterTokens)
+    ? normalizeTokenCount(opts.afterTokens)
+    : undefined;
+  if (preBefore !== undefined && preAfter !== undefined) {
+    return tokenComparisonResult(preBefore, preAfter, false);
+  }
+
+  const counter: TokenCountFn | undefined = resolveTokenCounter(opts);
+  if (counter) {
+    const counterOptions: CompressionCandidateValidationOptions = { countTokens: counter };
+    const beforeMeasured: MeasuredCompressionTokens = preBefore !== undefined
+      ? { count: preBefore, estimated: false }
+      : await measureCompressionTokens(original, counterOptions);
+    const afterMeasured: MeasuredCompressionTokens = preAfter !== undefined
+      ? { count: preAfter, estimated: false }
+      : await measureCompressionTokens(candidate, counterOptions);
+    if (beforeMeasured.estimated || afterMeasured.estimated) {
+      // Legacy mixing rule: if either side was estimated, re-estimate BOTH
+      // sides so real and estimated counts are never compared across scales.
+      return tokenComparisonResult(
+        estimateCompressionTokenCount(original),
+        estimateCompressionTokenCount(candidate),
+        true,
+      );
+    }
+    return tokenComparisonResult(beforeMeasured.count, afterMeasured.count, false);
+  }
+
+  if (candidate.length >= original.length) return { ok: false, reason: 'not_shorter' };
   return { ok: true };
 }
 
@@ -274,6 +586,11 @@ export function isStrictAuditPassed(rawText: string): boolean {
   return parsed !== null && parsed['equivalent'] === true && Object.keys(parsed).length === 1;
 }
 
+export interface ChronicleCompressionFailure {
+  readonly rowId: string;
+  readonly error: string;
+}
+
 export interface ExtendedChronicleCompressionBatchResult extends ChronicleCompressionBatchResult {
   /** Entries considered for compression (outputs.length). */
   readonly processedCount: number;
@@ -281,6 +598,10 @@ export interface ExtendedChronicleCompressionBatchResult extends ChronicleCompre
   readonly compressedChangedCount: number;
   /** Entries that passed the fidelity audit. */
   readonly auditPassedCount: number;
+  /** Entries skipped after a per-entry AI/validation failure (original kept). */
+  readonly skippedCount?: number;
+  /** Per-entry failure details for skipped entries (rowId + error message). */
+  readonly failures?: readonly ChronicleCompressionFailure[];
 }
 
 export interface ChronicleCompressorOptions {
@@ -291,29 +612,46 @@ export interface ChronicleCompressorOptions {
    * the UI) to a preset id via id-or-name lookup before gateway calls.
    */
   readonly resolvePresetId?: (presetRef: string) => string;
+  /** Injected token counter for token-based saving validation (sync or async). */
+  readonly countTokens?: TokenCountFn;
+  /** Alias matching the host method name, for callers holding the raw fn. */
+  readonly getTokenCountAsync?: TokenCountFn;
+  /** Host providing `getTokenCountAsync` for token-based saving validation. */
+  readonly host?: TokenCounterHostLike;
 }
 
 export interface ChronicleCompressEntriesOptions {
   readonly compressionPresetOverride?: ApiPresetConfig;
   readonly auditPresetOverride?: ApiPresetConfig;
   readonly resolvePresetId?: (presetRef: string) => string;
+  /** Per-call token counter override (wins over the instance counter). */
+  readonly countTokens?: TokenCountFn;
+  /** Per-call alias matching the host method name. */
+  readonly getTokenCountAsync?: TokenCountFn;
+  /** Per-call host providing `getTokenCountAsync`. */
+  readonly host?: TokenCounterHostLike;
 }
 
 /**
  * Instance-scoped chronicle compressor with per-run `AbortController` tracking,
- * active-preset audit fallback (`auditPreset === ''` still runs audit!), and
- * 2-round conservative retry when compression fails to shrink or audit fails.
+ * active-preset audit fallback (`auditPreset === ''` still runs audit!),
+ * 2-round conservative retry when compression fails to shrink or audit fails,
+ * token-count saving validation when a counter is injected, and per-entry
+ * failure tolerance (one failed entry is `skipped`, the batch still commits;
+ * batch `error` only when every entry failed, `aborted` on user abort).
  */
 export class ChronicleCompressor {
   private readonly aiGateway: IAiGateway;
   private readonly logger: Logger;
   private readonly resolvePresetId: ChronicleCompressorOptions['resolvePresetId'];
+  private readonly tokenCounterOptions: CompressionCandidateValidationOptions;
   private readonly activeControllers = new Set<AbortController>();
 
   constructor(options: ChronicleCompressorOptions) {
     this.aiGateway = options.aiGateway;
     this.logger = options.logger ?? NOOP_LOGGER;
     this.resolvePresetId = options.resolvePresetId;
+    this.tokenCounterOptions = pickTokenCounterOptions(options);
   }
 
   get isRunning(): boolean {
@@ -348,6 +686,8 @@ export class ChronicleCompressor {
         processedCount: 0,
         compressedChangedCount: 0,
         auditPassedCount: 0,
+        skippedCount: 0,
+        failures: [],
       };
     }
 
@@ -361,6 +701,8 @@ export class ChronicleCompressor {
         processedCount: 0,
         compressedChangedCount: 0,
         auditPassedCount: 0,
+        skippedCount: 0,
+        failures: [],
       };
     }
 
@@ -374,6 +716,8 @@ export class ChronicleCompressor {
         processedCount: 0,
         compressedChangedCount: 0,
         auditPassedCount: 0,
+        skippedCount: 0,
+        failures: [],
       };
     }
 
@@ -393,6 +737,13 @@ export class ChronicleCompressor {
     // Empty auditPreset means "follow current active API", NOT "skip audit"!
     const auditPreset = resolveRef(settings.auditPreset);
     const sourceRule = TOKEN_SAVINGS_SOURCE_RULES[source];
+    // Token-based saving check: per-call counter/host wins over the instance
+    // one; neither present falls back to the character-length check inside
+    // validateCompressedCandidateAsync.
+    const tokenCounter: TokenCountFn | undefined = resolveTokenCounterFromLayers([
+      extraOptions ? pickTokenCounterOptions(extraOptions) : undefined,
+      this.tokenCounterOptions,
+    ]);
 
     try {
       const results = await mapWithBoundedConcurrency(
@@ -400,73 +751,139 @@ export class ChronicleCompressor {
         concurrency,
         async (entry, _index, runSignal) => {
           let bestCandidate = entry.text;
+          let bestTokens: CompressionTokenCounts & { readonly estimatedTokens: boolean } | undefined;
           let auditPassed = false;
           let audited = false;
+          let lastSkipReason: string | undefined;
 
-          for (const conservative of [false, true]) {
-            const guidance = conservative
-              ? '\n上一轮未通过。只压缩语句中可确认的冗余，遇到歧义就保留原措辞。'
-              : '';
+          // Per-entry failure tolerance: one entry's network/429/malformed
+          // failure marks ONLY that entry skipped (original kept) while the
+          // rest of the batch still commits. Abort is the sole exception —
+          // it rethrows so the whole run reports `aborted`.
+          try {
+            for (const conservative of [false, true]) {
+              const guidance = conservative
+                ? '\n上一轮未通过。只压缩语句中可确认的冗余，遇到歧义就保留原措辞。'
+                : '';
 
-            const compressionResult = await this.aiGateway.complete({
-              namespace: 'token-savings',
-              role: 'optimization',
-              ...(extraOptions?.compressionPresetOverride
-                ? { presetOverride: extraOptions.compressionPresetOverride }
-                : compressionPreset.length > 0 ? { presetId: compressionPreset } : {}),
-              expectJson: true,
-              messages: [
-                { role: 'system', content: `${DEFAULT_COMPRESSION_SYSTEM_PROMPT}\n${sourceRule}${guidance}` },
-                { role: 'user', content: JSON.stringify({ original: entry.text }) },
-              ],
-              signal: runSignal,
-            });
+              const compressionResult = await this.aiGateway.complete({
+                namespace: 'token-savings',
+                role: 'optimization',
+                ...(extraOptions?.compressionPresetOverride
+                  ? { presetOverride: extraOptions.compressionPresetOverride }
+                  : compressionPreset.length > 0 ? { presetId: compressionPreset } : {}),
+                expectJson: true,
+                messages: [
+                  { role: 'system', content: `${DEFAULT_COMPRESSION_SYSTEM_PROMPT}\n${sourceRule}${guidance}` },
+                  { role: 'user', content: JSON.stringify({ original: entry.text }) },
+                ],
+                signal: runSignal,
+              });
 
-            // Strict {text} unwrap: missing/malformed JSON or empty text fails
-            // this round (conservative retry), NEVER becomes the candidate.
-            const candidateText = parseCompressionResponseText(compressionResult.content);
-            if (candidateText === null) {
-              continue;
+              // Strict {text} unwrap: missing/malformed JSON or empty text fails
+              // this round (conservative retry), NEVER becomes the candidate.
+              const candidateText = parseCompressionResponseText(compressionResult.content);
+              if (candidateText === null) {
+                lastSkipReason = '没有通过复核的压缩结果';
+                continue;
+              }
+              // Token-count saving check when a counter is injected
+              // (afterTokens < beforeTokens — NOT character length);
+              // otherwise validateCompressedCandidateAsync falls back to
+              // the conservative length check. Anchors / {"text": unwrap /
+              // worldbook protection are enforced inside the validator.
+              const validation: CompressionCandidateValidation = await validateCompressedCandidateAsync(
+                entry.text,
+                candidateText,
+                source,
+                tokenCounter ? { countTokens: tokenCounter } : {},
+              );
+              if (!validation.ok) {
+                lastSkipReason = validation.reason === 'not_shorter'
+                  ? '未节省 Token'
+                  : '没有通过复核的压缩结果';
+                continue;
+              }
+
+              bestCandidate = candidateText;
+              bestTokens = validation.beforeTokens !== undefined && validation.afterTokens !== undefined
+                ? {
+                  beforeTokens: validation.beforeTokens,
+                  afterTokens: validation.afterTokens,
+                  estimatedTokens: validation.estimatedTokens ?? false,
+                }
+                : undefined;
+              const auditResult = await this.aiGateway.complete({
+                namespace: 'token-savings',
+                role: 'optimization',
+                ...(extraOptions?.auditPresetOverride
+                  ? { presetOverride: extraOptions.auditPresetOverride }
+                  : auditPreset.length > 0 ? { presetId: auditPreset } : {}),
+                expectJson: true,
+                messages: [
+                  { role: 'system', content: `${DEFAULT_AUDIT_SYSTEM_PROMPT}\n${sourceRule}` },
+                  {
+                    role: 'user',
+                    content: JSON.stringify({ original: entry.text, candidate: candidateText }),
+                  },
+                ],
+                temperature: 0,
+                signal: runSignal,
+              });
+              audited = true;
+              // Strict {equivalent:true} single-key audit (no loose PASS/YES).
+              auditPassed = isStrictAuditPassed(auditResult.content);
+              if (auditPassed) {
+                break;
+              }
+              lastSkipReason = '语义复核未通过';
             }
-            if (!validateCompressedCandidate(entry.text, candidateText, source).ok) {
-              continue;
+          } catch (error) {
+            if (runSignal?.aborted || linked.controller.signal.aborted || signal?.aborted || isAbortError(error)) {
+              throw error;
             }
-
-            bestCandidate = candidateText;
-            const auditResult = await this.aiGateway.complete({
-              namespace: 'token-savings',
-              role: 'optimization',
-              ...(extraOptions?.auditPresetOverride
-                ? { presetOverride: extraOptions.auditPresetOverride }
-                : auditPreset.length > 0 ? { presetId: auditPreset } : {}),
-              expectJson: true,
-              messages: [
-                { role: 'system', content: `${DEFAULT_AUDIT_SYSTEM_PROMPT}\n${sourceRule}` },
-                {
-                  role: 'user',
-                  content: JSON.stringify({ original: entry.text, candidate: candidateText }),
-                },
-              ],
-              temperature: 0,
-              signal: runSignal,
-            });
-            audited = true;
-            // Strict {equivalent:true} single-key audit (no loose PASS/YES).
-            auditPassed = isStrictAuditPassed(auditResult.content);
-            if (auditPassed) {
-              break;
-            }
+            const message: string = error instanceof Error ? error.message : String(error);
+            this.logger.warn(`[ChronicleCompressor] Entry ${entry.rowId} skipped:`, message);
+            return {
+              output: {
+                rowId: entry.rowId,
+                compressedText: entry.text,
+                auditPassed: false,
+                skipped: true,
+                error: message,
+                skipReason: message,
+              } satisfies ChronicleCompressionOutput,
+              audited,
+              savedChars: 0,
+            };
           }
 
           const finalCompressed = auditPassed ? bestCandidate : entry.text;
-          return {
-            output: {
+          const output: ChronicleCompressionOutput = auditPassed
+            ? {
               rowId: entry.rowId,
               compressedText: finalCompressed,
-              auditPassed,
-            } satisfies ChronicleCompressionOutput,
+              auditPassed: true,
+              ...(bestTokens
+                ? {
+                  beforeTokens: bestTokens.beforeTokens,
+                  afterTokens: bestTokens.afterTokens,
+                  estimatedTokens: bestTokens.estimatedTokens,
+                }
+                : {}),
+            }
+            : {
+              rowId: entry.rowId,
+              compressedText: finalCompressed,
+              auditPassed: false,
+              ...(lastSkipReason ? { skipReason: lastSkipReason } : {}),
+            };
+          return {
+            output,
             audited,
-            savedChars: entry.text.length - finalCompressed.length,
+            // A token-valid candidate may be longer in chars; never report
+            // negative char savings for it.
+            savedChars: Math.max(0, entry.text.length - finalCompressed.length),
           };
         },
         linked.controller.signal,
@@ -477,11 +894,15 @@ export class ChronicleCompressor {
       let compressedChangedCount = 0;
       let auditPassedCount = 0;
       const outputs: ChronicleCompressionOutput[] = [];
+      const failures: ChronicleCompressionFailure[] = [];
       for (let i = 0; i < results.length; i += 1) {
         const item = results[i]!;
         outputs.push(item.output);
         if (item.audited) auditedCount += 1;
         savedChars += item.savedChars;
+        if (item.output.skipped) {
+          failures.push({ rowId: item.output.rowId, error: item.output.error ?? 'Compression failed' });
+        }
         if (item.output.auditPassed) {
           auditPassedCount += 1;
           const originalText = entries[i]?.text ?? '';
@@ -489,6 +910,28 @@ export class ChronicleCompressor {
             compressedChangedCount += 1;
           }
         }
+      }
+
+      const skippedCount: number = failures.length;
+      if (entries.length > 0 && skippedCount === entries.length) {
+        // Zero entries succeeded (fatal config / every entry failed): the
+        // ONLY non-abort path that surfaces a batch-level `error`. Skipped
+        // outputs are still returned so callers can inspect per-entry detail.
+        const message: string = failures[0]?.error ?? 'Compression failed';
+        this.logger.warn('[ChronicleCompressor] Compression batch failed:', message);
+        return {
+          status: 'error',
+          compressedCount: 0,
+          auditedCount,
+          savedChars: 0,
+          outputs,
+          processedCount: outputs.length,
+          compressedChangedCount: 0,
+          auditPassedCount,
+          skippedCount,
+          failures,
+          error: message,
+        };
       }
 
       return {
@@ -501,6 +944,8 @@ export class ChronicleCompressor {
         processedCount: outputs.length,
         compressedChangedCount,
         auditPassedCount,
+        skippedCount,
+        failures,
       };
     } catch (error) {
       if (linked.controller.signal.aborted || signal?.aborted || isAbortError(error)) {
@@ -513,6 +958,8 @@ export class ChronicleCompressor {
           processedCount: 0,
           compressedChangedCount: 0,
           auditPassedCount: 0,
+          skippedCount: 0,
+          failures: [],
         };
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -526,6 +973,8 @@ export class ChronicleCompressor {
         processedCount: 0,
         compressedChangedCount: 0,
         auditPassedCount: 0,
+        skippedCount: 0,
+        failures: [],
         error: message,
       };
     } finally {
@@ -566,28 +1015,109 @@ export function verifyOriginalUnchanged(
   return currentText !== undefined && currentText === expectedOriginal;
 }
 
-/**
- * Filters compression outputs to those that may be written back right now:
- * audit-passed, actually changed, and the CURRENT text still equals the
- * snapshot original (concurrent edits win — the stale output is dropped).
- */
-export function selectVerifiedCompressionOutputs(args: {
+export interface SelectVerifiedCompressionOutputsArgs {
   readonly entries: readonly ChronicleEntryInput[];
   readonly outputs: readonly ChronicleCompressionOutput[];
   readonly currentTextByRowId: Readonly<Record<string, string>>;
-}): ChronicleCompressionOutput[] {
+  /** Explicit token counts per rowId — win over output-carried counts and length. */
+  readonly tokenCountsByRowId?: Readonly<Record<string, CompressionTokenCounts>>;
+  /** Sync/async token counter for the saving check (async needs the Async variant). */
+  readonly countTokens?: TokenCountFn;
+  readonly getTokenCountAsync?: TokenCountFn;
+  readonly host?: TokenCounterHostLike;
+}
+
+function verifiedTokenSaving(
+  output: ChronicleCompressionOutput,
+  original: string,
+  args: SelectVerifiedCompressionOutputsArgs,
+): boolean {
+  const explicit: CompressionTokenCounts | undefined = args.tokenCountsByRowId?.[output.rowId];
+  if (explicit && isValidTokenCount(explicit.beforeTokens) && isValidTokenCount(explicit.afterTokens)) {
+    return explicit.afterTokens > 0 && explicit.afterTokens < explicit.beforeTokens;
+  }
+  if (isValidTokenCount(output.beforeTokens) && isValidTokenCount(output.afterTokens)) {
+    return output.afterTokens > 0 && output.afterTokens < output.beforeTokens;
+  }
+  const counter: TokenCountFn | undefined = resolveTokenCounter(pickTokenCounterOptions(args));
+  if (counter) {
+    const beforeMeasured: MeasuredCompressionTokens | undefined = measureCompressionTokensSync(original, counter);
+    const afterMeasured: MeasuredCompressionTokens | undefined = measureCompressionTokensSync(
+      output.compressedText,
+      counter,
+    );
+    if (beforeMeasured && afterMeasured) {
+      return afterMeasured.count > 0 && afterMeasured.count < beforeMeasured.count;
+    }
+    // Async/invalid sync counter: fall through to the length check.
+  }
+  return output.compressedText.length < original.length;
+}
+
+/**
+ * Filters compression outputs to those that may be written back right now:
+ * audit-passed (never `skipped`), actually changed, still saving tokens
+ * (explicit `tokenCountsByRowId` > output-carried before/afterTokens >
+ * sync counter > character length), and the CURRENT text still equals the
+ * snapshot original (concurrent edits win — the stale output is dropped).
+ * Token-carried outputs keep a longer-in-chars/fewer-in-tokens candidate
+ * that the old pure length guard wrongly dropped.
+ */
+export function selectVerifiedCompressionOutputs(
+  args: SelectVerifiedCompressionOutputsArgs,
+): ChronicleCompressionOutput[] {
   const originalByRowId = new Map<string, string>();
   for (const entry of args.entries) {
     originalByRowId.set(entry.rowId, entry.text);
   }
-  return args.outputs.filter(output => {
-    if (!output.auditPassed) return false;
+  return args.outputs.filter((output: ChronicleCompressionOutput): boolean => {
+    if (!output.auditPassed || output.skipped) return false;
     const original = originalByRowId.get(output.rowId);
     if (original === undefined) return false;
     if (output.compressedText === original) return false;
-    if (output.compressedText.length >= original.length) return false;
+    if (!verifiedTokenSaving(output, original, args)) return false;
     return verifyOriginalUnchanged(args.currentTextByRowId[output.rowId], original);
   });
+}
+
+/**
+ * Async variant of {@link selectVerifiedCompressionOutputs} for async host
+ * counters: measures token counts (with the legacy estimator fallback and
+ * no real/estimated scale mixing) then applies the same sync guard.
+ */
+export async function selectVerifiedCompressionOutputsAsync(
+  args: SelectVerifiedCompressionOutputsArgs,
+): Promise<ChronicleCompressionOutput[]> {
+  const counter: TokenCountFn | undefined = resolveTokenCounter(pickTokenCounterOptions(args));
+  if (!counter) return selectVerifiedCompressionOutputs(args);
+
+  const originalByRowId = new Map<string, string>();
+  for (const entry of args.entries) {
+    originalByRowId.set(entry.rowId, entry.text);
+  }
+  const tokenCountsByRowId: Record<string, CompressionTokenCounts> = { ...(args.tokenCountsByRowId ?? {}) };
+  for (const output of args.outputs) {
+    if (!output.auditPassed || output.skipped) continue;
+    const explicit: CompressionTokenCounts | undefined = tokenCountsByRowId[output.rowId];
+    if (explicit && isValidTokenCount(explicit.beforeTokens) && isValidTokenCount(explicit.afterTokens)) {
+      continue;
+    }
+    if (isValidTokenCount(output.beforeTokens) && isValidTokenCount(output.afterTokens)) {
+      continue;
+    }
+    const original: string | undefined = originalByRowId.get(output.rowId);
+    if (original === undefined) continue;
+    const counterOptions: CompressionCandidateValidationOptions = { countTokens: counter };
+    const beforeMeasured: MeasuredCompressionTokens = await measureCompressionTokens(original, counterOptions);
+    const afterMeasured: MeasuredCompressionTokens = await measureCompressionTokens(output.compressedText, counterOptions);
+    tokenCountsByRowId[output.rowId] = beforeMeasured.estimated || afterMeasured.estimated
+      ? {
+        beforeTokens: estimateCompressionTokenCount(original),
+        afterTokens: estimateCompressionTokenCount(output.compressedText),
+      }
+      : { beforeTokens: beforeMeasured.count, afterTokens: afterMeasured.count };
+  }
+  return selectVerifiedCompressionOutputs({ ...args, tokenCountsByRowId });
 }
 
 /** Fixed chronicle-column aliases (mirrors the manual compression listing). */
@@ -645,9 +1175,14 @@ export interface TokenSavingsPreviewItemInput {
 export interface TokenSavingsPreviewCandidate {
   /** Clean unwrapped candidate text — never a raw JSON shell. */
   readonly text: string;
-  /** Character counts (domain has no tokenizer; facades may recompute tokens for display). */
+  /** Character counts (kept for compatibility; facades may recompute tokens for display). */
   readonly before: number;
   readonly after: number;
+  /** Real token counts when a token counter was injected (legacy preview shape). */
+  readonly beforeTokens?: number;
+  readonly afterTokens?: number;
+  /** True when before/afterTokens came from the estimator fallback. */
+  readonly estimatedTokens?: boolean;
 }
 
 export interface TokenSavingsPreviewResult {
@@ -667,6 +1202,12 @@ export interface PreviewTokenSavingsOptions {
   readonly resolvePresetId?: (presetRef: string) => string;
   readonly logger?: Logger;
   readonly signal?: AbortSignal;
+  /** Injected token counter for token-based saving validation/display. */
+  readonly countTokens?: TokenCountFn;
+  /** Alias matching the host method name, for callers holding the raw fn. */
+  readonly getTokenCountAsync?: TokenCountFn;
+  /** Host providing `getTokenCountAsync` for token-based validation/display. */
+  readonly host?: TokenCounterHostLike;
 }
 
 function emptyPreviewStats(status: string): { readonly skipped: string } {
@@ -698,60 +1239,110 @@ export async function previewTokenSavingsItem(
       return { item, skipped: block };
     }
   }
+  const tokenCounterOptions: CompressionCandidateValidationOptions = pickTokenCounterOptions(options);
   const compressor = options.compressor
     ?? (options.aiGateway
       ? new ChronicleCompressor({
         aiGateway: options.aiGateway,
         ...(options.logger ? { logger: options.logger } : {}),
         ...(options.resolvePresetId ? { resolvePresetId: options.resolvePresetId } : {}),
+        ...tokenCounterOptions,
       })
       : undefined);
   if (!compressor) {
     return { item, skipped: '运行时未初始化' };
   }
 
-  const result = await compressor.compressEntries(
-    [{ rowId: item.id, text: item.original }],
-    {
-      enabled: true,
-      autoChronicle: false,
-      concurrency: 1,
-      compressionPreset: options.compressionPreset ?? '',
-      auditPreset: options.auditPreset ?? '',
-    },
-    options.signal,
-    source,
-    {
-      ...(options.compressionPresetOverride
-        ? { compressionPresetOverride: options.compressionPresetOverride }
-        : {}),
-      ...(options.auditPresetOverride ? { auditPresetOverride: options.auditPresetOverride } : {}),
-      ...(options.resolvePresetId ? { resolvePresetId: options.resolvePresetId } : {}),
-    },
-  );
+  let result: ExtendedChronicleCompressionBatchResult;
+  try {
+    result = await compressor.compressEntries(
+      [{ rowId: item.id, text: item.original }],
+      {
+        enabled: true,
+        autoChronicle: false,
+        concurrency: 1,
+        compressionPreset: options.compressionPreset ?? '',
+        auditPreset: options.auditPreset ?? '',
+      },
+      options.signal,
+      source,
+      {
+        ...(options.compressionPresetOverride
+          ? { compressionPresetOverride: options.compressionPresetOverride }
+          : {}),
+        ...(options.auditPresetOverride ? { auditPresetOverride: options.auditPresetOverride } : {}),
+        ...(options.resolvePresetId ? { resolvePresetId: options.resolvePresetId } : {}),
+        ...tokenCounterOptions,
+      },
+    );
+  } catch (error) {
+    if (options.signal?.aborted || isAbortError(error)) {
+      return { item, skipped: '已停止压缩' };
+    }
+    return { item, skipped: error instanceof Error ? error.message : '模型请求失败' };
+  }
 
-  const output = result.outputs[0];
+  const output: ChronicleCompressionOutput | undefined = result.outputs[0];
+  if (output?.skipped) {
+    return { item, skipped: output.error ?? '模型请求失败' };
+  }
   if (result.status !== 'ok' || !output) {
     return { item, ...emptyPreviewStats(result.status) };
   }
   if (!output.auditPassed) {
-    return { item, skipped: '语义复核未通过' };
+    return { item, skipped: output.skipReason ?? '语义复核未通过' };
   }
   const candidateText = output.compressedText;
-  if (candidateText === item.original || !validateCompressedCandidate(item.original, candidateText, source).ok) {
+  if (candidateText === item.original) {
     return { item, skipped: '没有通过复核的压缩结果' };
+  }
+  // Re-validate with the async token-aware validator (token count when a
+  // counter is available, conservative length otherwise) — a candidate
+  // that is longer in chars but fewer in tokens survives this re-check.
+  const revalidation: CompressionCandidateValidation = await validateCompressedCandidateAsync(
+    item.original,
+    candidateText,
+    source,
+    tokenCounterOptions,
+  );
+  if (!revalidation.ok) {
+    return {
+      item,
+      skipped: revalidation.reason === 'not_shorter' ? '未节省 Token' : '没有通过复核的压缩结果',
+    };
   }
   // Baseline preview also re-checks the worldbook protection block on the
   // candidate regardless of source.
   if (getWorldbookCompressionBlock('', candidateText) !== undefined && source === 'worldbook') {
     return { item, skipped: '没有通过复核的压缩结果' };
   }
+  const tokenCounts: CompressionTokenCounts & { readonly estimatedTokens?: boolean } | undefined =
+    output.beforeTokens !== undefined && output.afterTokens !== undefined
+      ? {
+        beforeTokens: output.beforeTokens,
+        afterTokens: output.afterTokens,
+        estimatedTokens: output.estimatedTokens ?? false,
+      }
+      : revalidation.beforeTokens !== undefined && revalidation.afterTokens !== undefined
+        ? {
+          beforeTokens: revalidation.beforeTokens,
+          afterTokens: revalidation.afterTokens,
+          estimatedTokens: revalidation.estimatedTokens ?? false,
+        }
+        : undefined;
   return {
     item,
     candidate: {
       text: candidateText,
       before: item.original.length,
       after: candidateText.length,
+      ...(tokenCounts
+        ? {
+          beforeTokens: tokenCounts.beforeTokens,
+          afterTokens: tokenCounts.afterTokens,
+          estimatedTokens: tokenCounts.estimatedTokens ?? false,
+        }
+        : {}),
     },
   };
 }
@@ -768,12 +1359,21 @@ export async function previewTokenSavingsBatch(
   options.onProgress?.(0, options.items.length);
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_TOKEN_SAVINGS_CONCURRENCY) || 1);
   return mapWithBoundedConcurrency(options.items, concurrency, async item => {
+    // Per-item tolerance (mirrors the compressor): one item's failure is a
+    // `skipped` result, never a batch rejection — except user abort, which
+    // still reports the stopped reason per pending item.
+    let result: TokenSavingsPreviewResult;
     if (options.signal?.aborted) {
-      completed += 1;
-      options.onProgress?.(completed, options.items.length);
-      return { item, skipped: '已停止压缩' };
+      result = { item, skipped: '已停止压缩' };
+    } else {
+      try {
+        result = await previewTokenSavingsItem({ ...options, item });
+      } catch (error) {
+        result = options.signal?.aborted || isAbortError(error)
+          ? { item, skipped: '已停止压缩' }
+          : { item, skipped: error instanceof Error ? error.message : '模型请求失败' };
+      }
     }
-    const result = await previewTokenSavingsItem({ ...options, item });
     completed += 1;
     options.onProgress?.(completed, options.items.length);
     return result;

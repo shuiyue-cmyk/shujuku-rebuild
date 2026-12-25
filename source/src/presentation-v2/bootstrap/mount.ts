@@ -17,6 +17,7 @@ import {
 } from '../../ui-bridge';
 import App from '../../presentation-v3/App.vue';
 import { useAppearanceStore } from '../stores/appearance-store';
+import { installManualOptimizationReviewHandlerAtBoot_ACU } from '../stores/content-replace-store';
 import { useRootShellStore } from '../stores/root-shell-store';
 import { applyAppearance, __resetAppearanceInjectorForTests } from '../theme/appearance-injector';
 import { applyTheme } from '../theme/theme-injector';
@@ -44,6 +45,12 @@ interface MountedState {
   themeScope: EffectScope;
   /** appearance `$subscribe` 的退订函数，销毁时调用，避免重复 mount 累积订阅。 */
   unsubscribeAppearance: () => void;
+  /**
+   * 手动正文优化 Diff 复核处理器的启动注册退订函数（根挂载时安装）。
+   * 仅测试销毁时调用；关闭面板必须保留注册——复核在生成结束时到达，
+   * 与当前页面是否打开无关。
+   */
+  disposeManualReview: () => void;
 }
 
 let state: MountedState | null = null;
@@ -130,7 +137,12 @@ function ensureMounted(): MountedState {
 
   const vueApp = mountRootApp(root, pinia, doc);
 
-  state = { vueApp, pinia, root, themeScope, unsubscribeAppearance };
+  // 全局注册手动优化 Diff 复核：根挂载即生效，不必先打开「正文替换」页。
+  // Pinia 已就绪、ui-bridge 已在启动时绑定；注册按运行时幂等，
+  // App.vue onMounted 的同名安装命中同一注册直接复用。
+  const disposeManualReview = installManualOptimizationReviewHandlerAtBoot_ACU(pinia);
+
+  state = { vueApp, pinia, root, themeScope, unsubscribeAppearance, disposeManualReview };
   getUiLogger().debug(`[ACU-V2] app mounted into ${source} (id=#${ROOT_ID}, width=${hostWidth}px)`);
   return state;
 }
@@ -187,6 +199,11 @@ export function __resetAcuV2MountForTests(): void {
       /* swallow */
     }
     state.themeScope.stop();
+    try {
+      state.disposeManualReview();
+    } catch {
+      /* swallow */
+    }
     state.root.parentNode?.removeChild(state.root);
     state = null;
   }

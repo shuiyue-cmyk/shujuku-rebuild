@@ -7,7 +7,14 @@ import type {
   ISettingsDomain,
   ProfileSettingsState,
 } from '@domain/contracts';
-import { OptimizationDomainService } from '@domain/optimization';
+import {
+  OptimizationDomainService,
+  computeAutoOptimizationContentHash,
+  type OptimizationIdbDatabaseLike,
+  type OptimizationIdbObjectStoreLike,
+  type OptimizationIdbRequestLike,
+  type OptimizationIndexedDbFactoryLike,
+} from '@domain/optimization';
 import { OPENROUTER_DECISION_URL } from '@domain/recall/decision-api-client';
 
 function createMockAiGateway(
@@ -468,3 +475,326 @@ describe('OptimizationDomainService', () => {
     service.dispose();
   });
 });
+
+// ─── W7-A #30 IndexedDB persistence + SHA-256 dedup ─────────────────────────
+
+function createFakeIdbRequest<T>(result: T, fireUpgrade = false): OptimizationIdbRequestLike<T> {
+  const request: OptimizationIdbRequestLike<T> = {
+    result,
+    error: null,
+    onsuccess: null,
+    onerror: null,
+  };
+  queueMicrotask((): void => {
+    if (fireUpgrade) request.onupgradeneeded?.();
+    request.onsuccess?.();
+  });
+  return request;
+}
+
+function createFakeIndexedDb(): OptimizationIndexedDbFactoryLike {
+  const databases = new Map<string, Map<string, Map<string, unknown>>>();
+
+  const storesFor = (dbName: string): Map<string, Map<string, unknown>> => {
+    let stores = databases.get(dbName);
+    if (!stores) {
+      stores = new Map<string, Map<string, unknown>>();
+      databases.set(dbName, stores);
+    }
+    return stores;
+  };
+  const storeFor = (dbName: string, storeName: string): Map<string, unknown> => {
+    const stores = storesFor(dbName);
+    let store = stores.get(storeName);
+    if (!store) {
+      store = new Map<string, unknown>();
+      stores.set(storeName, store);
+    }
+    return store;
+  };
+
+  return {
+    open: (name: string): OptimizationIdbRequestLike<OptimizationIdbDatabaseLike> => {
+      const dbName = name;
+      storesFor(dbName);
+      const db: OptimizationIdbDatabaseLike = {
+        createObjectStore: (storeName: string): unknown => {
+          storeFor(dbName, storeName);
+          return {};
+        },
+        transaction: (storeName: string): { objectStore: (name: string) => OptimizationIdbObjectStoreLike } => ({
+          objectStore: (): OptimizationIdbObjectStoreLike => {
+            const backing = storeFor(dbName, storeName);
+            return {
+              put: (value: unknown): OptimizationIdbRequestLike<unknown> => {
+                const key = (value as { readonly key: string }).key;
+                backing.set(key, value);
+                return createFakeIdbRequest<unknown>(value);
+              },
+              get: (key: string): OptimizationIdbRequestLike<unknown> =>
+                createFakeIdbRequest<unknown>(backing.get(key) ?? null),
+              delete: (key: string): OptimizationIdbRequestLike<unknown> => {
+                backing.delete(key);
+                return createFakeIdbRequest<unknown>(undefined);
+              },
+              getAllKeys: (): OptimizationIdbRequestLike<readonly string[]> =>
+                createFakeIdbRequest<readonly string[]>(Array.from(backing.keys())),
+            };
+          },
+        }),
+      };
+      return createFakeIdbRequest<OptimizationIdbDatabaseLike>(db, true);
+    },
+  };
+}
+
+describe('W7-A #30 persistent originals (IndexedDB) + post-MVU-strip SHA-256 dedup', () => {
+  it('computeAutoOptimizationContentHash is SHA-256 of MVU-stripped content', () => {
+    expect(computeAutoOptimizationContentHash('abc'))
+      .toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    expect(computeAutoOptimizationContentHash('abc<UpdateVariable>x=1</UpdateVariable>'))
+      .toBe(computeAutoOptimizationContentHash('abc'));
+    expect(computeAutoOptimizationContentHash('abc<JSONPatch>未闭合尾巴'))
+      .toBe(computeAutoOptimizationContentHash('abc'));
+    expect(computeAutoOptimizationContentHash('abd'))
+      .not.toBe(computeAutoOptimizationContentHash('abc'));
+  });
+
+  it('persists originals to IndexedDB so a fresh service (TT refresh) still finds the baseline', async () => {
+    const fakeIdb = createFakeIndexedDb();
+    const aiGateway = createMockAiGateway(async (request) => {
+      const allText = request.messages.map(m => m.content).join('\n');
+      const patch = allText.includes('draft')
+        ? { original: 'draft', optimized: 'polished' }
+        : { original: 'polished', optimized: 'shiny' };
+      return {
+        content: JSON.stringify({ optimizations: [{ type: 'replace', ...patch, plan: 'x' }] }),
+        model: 'opt-m',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: 'persist-1',
+      };
+    });
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: true, minContentLength: 5, retryCount: 1 },
+    });
+
+    const first = new OptimizationDomainService({ aiGateway, settings, indexedDB: fakeIdb });
+    const original = 'Alpha draft text needing polish.';
+    const res = await first.optimizeContent({
+      messageId: '0',
+      chatId: 'chatA',
+      content: original,
+      bypassGate: true,
+    });
+    expect(res.status).toBe('ok');
+    await first.whenPersistenceIdle();
+    first.dispose();
+
+    // Simulated refresh: brand-new service instance, empty memory LRU.
+    const second = new OptimizationDomainService({ aiGateway, settings, indexedDB: fakeIdb });
+    expect(second.getCachedOriginal('0', 'chatA')).toBeNull();
+    expect(await second.getCachedOriginalAsync('0', 'chatA')).toBe(original);
+    expect(second.getCachedOriginal('0', 'chatA')).toBe(original);
+    expect(await second.getCachedOriginalAsync('0', 'chatB')).toBeNull();
+
+    // Re-optimizing the already-optimized text must not overwrite the persisted baseline.
+    const res2 = await second.optimizeContent({
+      messageId: '0',
+      chatId: 'chatA',
+      content: res.selectedContent ?? '',
+      bypassGate: true,
+    });
+    expect(res2.status).toBe('ok');
+    expect(second.getCachedOriginal('0', 'chatA')).toBe(original);
+    second.dispose();
+  });
+
+  it('falls back to the in-memory LRU when IndexedDB is unavailable (indexedDB: null)', async () => {
+    const aiGateway = createMockAiGateway(async () => ({
+      content: JSON.stringify({
+        optimizations: [{ type: 'replace', original: 'draft', plan: 'x', optimized: 'polished' }],
+      }),
+      model: 'opt-m',
+      protocol: 'openai',
+      durationMs: 1,
+      logId: 'persist-2',
+    }));
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: true, minContentLength: 5, retryCount: 1 },
+    });
+    const service = new OptimizationDomainService({ aiGateway, settings, indexedDB: null });
+    const res = await service.optimizeContent({
+      messageId: 'm1',
+      chatId: 'chatA',
+      content: 'A draft needing polish.',
+      bypassGate: true,
+    });
+    expect(res.status).toBe('ok');
+    expect(service.getCachedOriginal('m1', 'chatA')).toBe('A draft needing polish.');
+    expect(await service.getCachedOriginalAsync('m1', 'chatA')).toBe('A draft needing polish.');
+    await service.whenPersistenceIdle();
+    service.dispose();
+  });
+
+  it('auto dedup skips identical post-write content (incl. MVU-appended), manual re-optimize always runs', async () => {
+    const fakeIdb = createFakeIndexedDb();
+    let calls = 0;
+    const aiGateway = createMockAiGateway(async (request) => {
+      calls += 1;
+      const allText = request.messages.map(m => m.content).join('\n');
+      const patch = allText.includes('draft')
+        ? { original: 'draft', optimized: 'polished' }
+        : { original: 'polished', optimized: 'shiny' };
+      return {
+        content: JSON.stringify({ optimizations: [{ type: 'replace', ...patch, plan: 'x' }] }),
+        model: 'opt-m',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: `dedup-${calls}`,
+      };
+    });
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: true, minContentLength: 5, retryCount: 1 },
+    });
+    const service = new OptimizationDomainService({ aiGateway, settings, indexedDB: fakeIdb });
+
+    const first = await service.optimizeContent({
+      messageId: '3',
+      chatId: 'chatA',
+      content: 'A draft needing polish.',
+      automatic: true,
+    });
+    expect(first.status).toBe('ok');
+    expect(first.selectedContent).toBe('A polished needing polish.');
+    expect(calls).toBe(1);
+
+    // Duplicate automatic event with the written-back content: skipped, no model call.
+    const dup = await service.optimizeContent({
+      messageId: '3',
+      chatId: 'chatA',
+      content: first.selectedContent ?? '',
+      automatic: true,
+    });
+    expect(dup.status).toBe('skipped_by_gate');
+    expect(dup.gateOutcome?.reason).toBe('duplicate_auto_optimization');
+    expect(calls).toBe(1);
+
+    // Same prose with an MVU block appended afterwards: fingerprint unchanged, still skipped.
+    const dupMvu = await service.optimizeContent({
+      messageId: '3',
+      chatId: 'chatA',
+      content: `${first.selectedContent ?? ''}\n<UpdateVariable>gold=5</UpdateVariable>`,
+      automatic: true,
+    });
+    expect(dupMvu.status).toBe('skipped_by_gate');
+    expect(calls).toBe(1);
+
+    // Manual re-optimize always runs.
+    const manual = await service.optimizeContent({
+      messageId: '3',
+      chatId: 'chatA',
+      content: first.selectedContent ?? '',
+      bypassGate: true,
+    });
+    expect(manual.status).toBe('ok');
+    expect(manual.selectedContent).toBe('A shiny needing polish.');
+    expect(calls).toBe(2);
+
+    // Changed content runs again even in automatic mode.
+    const changed = await service.optimizeContent({
+      messageId: '3',
+      chatId: 'chatA',
+      content: 'Another draft appeared here.',
+      automatic: true,
+    });
+    expect(changed.status).toBe('ok');
+    expect(calls).toBe(3);
+
+    await service.whenPersistenceIdle();
+    service.dispose();
+
+    // Dedup survives a restart via the persisted processed hash.
+    const second = new OptimizationDomainService({ aiGateway, settings, indexedDB: fakeIdb });
+    const afterRestart = await second.optimizeContent({
+      messageId: '3',
+      chatId: 'chatA',
+      content: changed.selectedContent ?? '',
+      automatic: true,
+    });
+    expect(afterRestart.status).toBe('skipped_by_gate');
+    expect(calls).toBe(3);
+    second.dispose();
+  });
+
+  it('wires constructor templateEval (seed <if>) into optimization prompts', async () => {
+    const seen: string[] = [];
+    const aiGateway = createMockAiGateway(async (request) => {
+      seen.push(request.messages.map(m => m.content).join('\n'));
+      return {
+        content: JSON.stringify({
+          optimizations: [{ type: 'replace', original: 'draft', plan: 'x', optimized: 'polished' }],
+        }),
+        model: 'opt-m',
+        protocol: 'openai',
+        durationMs: 1,
+        logId: 'tpl-1',
+      };
+    });
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: {
+        enabled: true,
+        minContentLength: 5,
+        retryCount: 1,
+        promptGroup: [
+          { role: 'system', content: '助手' },
+          { role: 'user', content: '状态=<if seed="战斗">FIGHT<else>PEACE</if> 正文：$CONTENT' },
+        ],
+      },
+    });
+    const service = new OptimizationDomainService({
+      aiGateway,
+      settings,
+      indexedDB: null,
+      templateEval: { seedContent: '主角进入战斗状态' },
+    });
+    const res = await service.optimizeContent({
+      messageId: 'm1',
+      content: 'A draft needing polish.',
+      bypassGate: true,
+    });
+    expect(res.status).toBe('ok');
+    expect(seen.join('\n')).toContain('状态=FIGHT');
+    expect(seen.join('\n')).not.toContain('PEACE');
+    service.dispose();
+  });
+
+  it('restores persisted originals asynchronously after refresh', async () => {
+    const fakeIdb = createFakeIndexedDb();
+    const gateway = createMockAiGateway(async () => ({
+      content: JSON.stringify({
+        optimizations: [{ type: 'replace', original: 'draft', plan: 'x', optimized: 'polished' }],
+      }),
+      model: 'opt-m',
+      protocol: 'openai',
+      durationMs: 1,
+      logId: 'restore-idb',
+    }));
+    const settings = createMockSettingsDomain({
+      contentOptimizationSettings: { enabled: true, minContentLength: 5, retryCount: 1 },
+    });
+    const original = 'Delta draft text needing polish.';
+
+    const first = new OptimizationDomainService({ aiGateway: gateway, settings, indexedDB: fakeIdb });
+    await first.optimizeContent({ messageId: '1', chatId: 'chatR', content: original, bypassGate: true });
+    await first.whenPersistenceIdle();
+    first.dispose();
+
+    const second = new OptimizationDomainService({ aiGateway: gateway, settings, indexedDB: fakeIdb });
+    expect(await second.restoreCachedOriginalAsync('1', 'chatR')).toBe(original);
+    await second.whenPersistenceIdle();
+    expect(await second.getCachedOriginalAsync('1', 'chatR')).toBeNull();
+    second.dispose();
+  });
+});
+

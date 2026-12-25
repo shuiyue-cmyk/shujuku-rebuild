@@ -25,6 +25,7 @@ import {
   collectRecentAiFloors,
   readChronicleRowsFromCatalog,
   runLocalChronicleRecallAsync,
+  type CleanFloorTextForRecallOptions,
 } from './local-recall-engine';
 import {
   runModelChronicleRecall,
@@ -89,6 +90,13 @@ export interface RecallDomainDeps {
   readonly resolveCharacterKey?: () => string | null | undefined;
   /** Alias for `resolveCharacterKey`. */
   readonly characterKeyProvider?: () => string | null | undefined;
+  /**
+   * Active time-recall / plot preset `contextExcludeRules` (raw shape:
+   * JSON string, rule array, or legacy tags). When provided, its rules are
+   * merged with the built-in noise rules when cleaning recent AI floors.
+   * Per-call options and saved recall settings still win over this provider.
+   */
+  readonly contextExcludeRulesProvider?: () => unknown | Promise<unknown>;
   readonly clock?: Clock;
   readonly logger?: Logger;
 }
@@ -118,6 +126,8 @@ export interface RecallRunDetail {
   readonly providerLabel?: string;
   readonly errors: readonly string[];
   readonly unscoredCount: number;
+  /** True when the whole-run deadline stopped unfinished batches. */
+  readonly timedOut?: boolean;
   readonly warning?: string;
   readonly skipped?: boolean;
   readonly skipReason?: RecallSkipReason;
@@ -170,6 +180,9 @@ export interface RunRecallOptions {
   readonly candidateSource?: 'crossfire_index' | 'all';
   /** Whole-run deadline override for model recall (default 90s × judgeRuns). */
   readonly totalTimeoutMs?: number;
+  /** Active plot/time-recall preset `contextExcludeRules` for this run (merged with built-in noise rules). */
+  readonly contextExcludeRules?: unknown;
+  readonly contextExcludeTags?: string;
 }
 
 export type { RecallProgressCallback, RecallProgressEvent };
@@ -202,10 +215,11 @@ function sliceRecentMessages(
 export function resolveRecallAiFloors(
   options: Pick<RunRecallOptions, 'chat' | 'recentMessageFloors' | 'recentAiMessages' | 'recentMessages'>,
   maxFloors: number,
+  cleanOptions?: CleanFloorTextForRecallOptions,
 ): readonly string[] {
   if (maxFloors <= 0) return [];
   if (options.chat !== undefined) {
-    return collectRecentAiFloors(options.chat, maxFloors);
+    return collectRecentAiFloors(options.chat, maxFloors, cleanOptions);
   }
   if (options.recentMessageFloors !== undefined) {
     const aiTexts = options.recentMessageFloors
@@ -294,6 +308,7 @@ export interface RecallWarningDetail {
   readonly judgeRuns?: number;
   readonly unscoredCount?: number;
   readonly fixedCount?: number;
+  readonly timedOut?: boolean;
 }
 
 /** Legacy warning texts for degraded model recall (missing key / failed batches / missing answers). */
@@ -301,6 +316,9 @@ export function describeDecisionRecallWarning(detail: RecallWarningDetail): stri
   const fixedCount = detail.fixedCount ?? 0;
   if (detail.missingKey) {
     return `决策召回还没填 ${detail.providerLabel ?? '决策接口'} ${detail.missingField || 'Key'}，本次只带上最新 ${fixedCount} 条纪要。`;
+  }
+  if (detail.timedOut) {
+    return `决策召回总时长超过时限，未打完分的组已跳过，本次只带上已打分结果与最新 ${fixedCount} 条纪要。`;
   }
   const batchCount = detail.batchCount ?? 0;
   if (batchCount > 0 && (detail.failedBatchCount ?? 0) >= batchCount) {
@@ -363,6 +381,7 @@ export class RecallDomainService implements IRecallDomain {
   private readonly candidatePoolProvider: RecallDomainDeps['candidatePoolProvider'];
   private readonly characterWorldbookConfigProvider: RecallWorldbookConfigProvider | undefined;
   private readonly resolveCharacterKey: (() => string | null | undefined) | undefined;
+  private readonly contextExcludeRulesProvider: RecallDomainDeps['contextExcludeRulesProvider'];
   private readonly clock: Clock;
   private readonly logger: Logger;
   private disposed = false;
@@ -378,6 +397,7 @@ export class RecallDomainService implements IRecallDomain {
     this.characterWorldbookConfigProvider =
       deps.characterWorldbookConfigProvider ?? deps.decisionRecallWorldbookConfigProvider;
     this.resolveCharacterKey = deps.resolveCharacterKey ?? deps.characterKeyProvider;
+    this.contextExcludeRulesProvider = deps.contextExcludeRulesProvider;
     this.clock = deps.clock ?? SYSTEM_CLOCK;
     this.logger = deps.logger ?? NOOP_LOGGER;
   }
@@ -478,6 +498,10 @@ export class RecallDomainService implements IRecallDomain {
     emitDomainProgress(options.onProgress, { phase: 'start', message: `engine=${engine}` });
 
     try {
+      // Active preset exclude rules (per-call > settings > provider), merged
+      // with built-in noise rules by the floor cleaner in every engine path.
+      const cleanOptions = await this.resolveContextExcludeRules(options, settings);
+
       // Missing / uninitialized / empty chronicle table is a graceful skip,
       // never an error: the host must send the user's message as-is.
       const parsedRows = readChronicleRowsFromCatalog(catalog);
@@ -502,6 +526,8 @@ export class RecallDomainService implements IRecallDomain {
           catalog,
           fixedCount: settings.localFixedCount,
           maxRecallCount: settings.maxRecallCount,
+          ...(cleanOptions?.excludeRules !== undefined ? { contextExcludeRules: cleanOptions.excludeRules } : {}),
+          ...(cleanOptions?.excludeTags !== undefined ? { contextExcludeTags: cleanOptions.excludeTags } : {}),
           signal: options.signal,
         });
 
@@ -537,7 +563,7 @@ export class RecallDomainService implements IRecallDomain {
         recentMessages,
         rows: parsedRows.rows,
         settings,
-        worldbookTextLoader: () => this.loadRecallWorldbookText(options, settings, recentMessages),
+        worldbookTextLoader: () => this.loadRecallWorldbookText(options, settings, recentMessages, cleanOptions),
         ...(candidateRowKeys !== undefined ? { candidateRowKeys } : {}),
         ...(options.candidateSource ? { candidateSource: options.candidateSource } : {}),
         ...(this.aiGateway ? { aiGateway: this.aiGateway } : {}),
@@ -546,6 +572,8 @@ export class RecallDomainService implements IRecallDomain {
         signal: options.signal,
         onProgress: options.onProgress,
         ...(options.totalTimeoutMs !== undefined ? { totalTimeoutMs: options.totalTimeoutMs } : {}),
+        ...(cleanOptions?.excludeRules !== undefined ? { contextExcludeRules: cleanOptions.excludeRules } : {}),
+        ...(cleanOptions?.excludeTags !== undefined ? { contextExcludeTags: cleanOptions.excludeTags } : {}),
       });
 
       const warning = describeDecisionRecallWarning({
@@ -558,6 +586,7 @@ export class RecallDomainService implements IRecallDomain {
         judgeRuns: settings.judgeRuns,
         unscoredCount: modelResult.unscoredCount,
         fixedCount: modelResult.fixed?.length ?? modelResult.hits.filter(hit => hit.pinned).length,
+        timedOut: modelResult.timedOut,
       });
       const detail = emptyRecallDetail({
         candidateSource: modelResult.candidateSource ?? 'all',
@@ -574,6 +603,7 @@ export class RecallDomainService implements IRecallDomain {
         ...(modelResult.providerLabel !== undefined ? { providerLabel: modelResult.providerLabel } : {}),
         errors: modelResult.errors ?? (modelResult.error ? [modelResult.error] : []),
         unscoredCount: modelResult.unscoredCount ?? 0,
+        ...(modelResult.timedOut ? { timedOut: true } : {}),
         ...(warning ? { warning } : {}),
       });
 
@@ -638,6 +668,31 @@ export class RecallDomainService implements IRecallDomain {
     this.disposed = true;
   }
 
+  /**
+   * Effective floor-cleaning exclude rules: per-call options win, then the
+   * saved recall settings copy, then the active-preset provider. The floor
+   * cleaner merges whichever source applies with the built-in noise rules.
+   */
+  private async resolveContextExcludeRules(
+    options: RunRecallOptions,
+    settings: ExtendedChronicleRecallSettings,
+  ): Promise<CleanFloorTextForRecallOptions | undefined> {
+    const excludeRules = options.contextExcludeRules ?? settings.contextExcludeRules;
+    const excludeTags = options.contextExcludeTags ?? settings.contextExcludeTags;
+    if (excludeRules !== undefined || excludeTags !== undefined) {
+      return { excludeRules, excludeTags };
+    }
+    if (!this.contextExcludeRulesProvider) return undefined;
+    try {
+      const provided = await this.contextExcludeRulesProvider();
+      return provided === undefined ? undefined : { excludeRules: provided };
+    } catch (error) {
+      if (isAbortError(error, options.signal)) throw error;
+      this.logger.warn('[RecallDomain] Context exclude rules provider failed, using built-in rules:', String(error));
+      return undefined;
+    }
+  }
+
   private async resolveCandidateRowKeys(
     options: RunRecallOptions,
   ): Promise<ReadonlySet<string> | undefined> {
@@ -686,6 +741,7 @@ export class RecallDomainService implements IRecallDomain {
     options: RunRecallOptions,
     settings: ExtendedChronicleRecallSettings,
     recentMessages: readonly string[],
+    cleanOptions?: CleanFloorTextForRecallOptions,
   ): Promise<string | undefined> {
     if (!this.worldbookDomain) return undefined;
     if (options.signal?.aborted) {
@@ -700,7 +756,7 @@ export class RecallDomainService implements IRecallDomain {
     }
     const readConfig = buildRecallWorldbookReadConfig(wbConfig);
     // Keyword (green-light) matching runs on cleaned AI context + input.
-    const cleanedFloors = recentMessages.map(text => cleanFloorTextForRecall(text)).filter(Boolean);
+    const cleanedFloors = recentMessages.map(text => cleanFloorTextForRecall(text, cleanOptions)).filter(Boolean);
     const matchText = [options.userInput, ...cleanedFloors].join('\n');
     try {
       const collected = await this.worldbookDomain.collectWorldbookContext(readConfig, matchText);

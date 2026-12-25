@@ -23,9 +23,20 @@ export type CrossfireCandidatePoolProvider = (
 ) => Promise<ReadonlySet<string> | undefined>;
 
 /**
+ * Splits one crossfire index table row on unescaped pipes only.
+ * Legacy semantics (`collectIndexedCodes_ACU`): the index writer escapes
+ * literal `|` inside cells as `\|`, so `/(?<!\\)\|/` keeps those inside their
+ * cell instead of inventing extra columns.
+ */
+export function splitEscapeAwarePipeCells(rowContent: string): string[] {
+  return String(rowContent ?? '').split(/(?<!\\)\|/);
+}
+
+/**
  * Extracts index codes from the crossfire index markdown table.
- * Legacy semantics: only `| … |` rows count; the last cell is the code,
- * and for two-cell rows the cell may itself be a comma-separated code list.
+ * Legacy semantics: only `| … |` rows count; the last cell is the code
+ * (with `\|` unescaped back to `|`), and for two-cell rows the cell may
+ * itself be a comma-separated code list.
  */
 export function parseCrossfireIndexCodes(content: string | null | undefined): Set<string> {
   const codes = new Set<string>();
@@ -33,7 +44,8 @@ export function parseCrossfireIndexCodes(content: string | null | undefined): Se
   for (const line of String(content).split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
-    const cells = trimmed.slice(1, -1).split('|').map(cell => cell.trim().replace(/\\\|/g, '|'));
+    const cells = splitEscapeAwarePipeCells(trimmed.slice(1, -1))
+      .map(cell => cell.trim().replace(/\\\|/g, '|'));
     if (cells.length < 2) continue;
     const last = cells[cells.length - 1] ?? '';
     if (!last) continue;

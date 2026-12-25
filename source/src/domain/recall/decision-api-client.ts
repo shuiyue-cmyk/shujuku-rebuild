@@ -31,6 +31,9 @@ export const DECISION_RECALL_TIMEOUT_MS = 60_000;
 export const DECISION_RECALL_TOTAL_TIMEOUT_MS = 90_000;
 export const DECISION_RECALL_RETRY_DELAY_MS = 1_500;
 export const DECISION_RECALL_RATE_LIMITED_RETRY_DELAY_MS = 4_000;
+/** Legacy empty-scores message: HTTP 200 with no usable `answers` at all is a retryable failure. */
+export const DECISION_RECALL_EMPTY_SCORES_ERROR = '决策模型没有给出任何打分';
+
 export const DECISION_GOOD_LABEL = '好';
 export const DECISION_BAD_LABEL = '不好';
 export const DECISION_QUALITY_QUESTION_KEY = 'quality';
@@ -644,6 +647,20 @@ export class DecisionApiClient {
       };
     }
     const scores = interpretDecisionRecallBatchResponse(res.payload, rows);
+    if (scores.size === 0) {
+      // HTTP 200 but completely empty/missing answers: legacy treats this as a
+      // retryable empty response (`scoreGroup` only accepts size > 0), never a
+      // successful batch with zero scores.
+      return {
+        ok: false,
+        fatal: false,
+        aborted: false,
+        scores,
+        error: DECISION_RECALL_EMPTY_SCORES_ERROR,
+        ...(res.status !== undefined ? { status: res.status } : {}),
+        retryable: true,
+      };
+    }
     return {
       ok: true,
       fatal: false,

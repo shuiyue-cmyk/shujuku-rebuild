@@ -375,8 +375,9 @@ describe('runtime-context & v3-facades', () => {
     expect(() => assertSafeHttpEndpoint('https://api.example.com/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('http://localhost:8080/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('/api/relative')).not.toThrow();
-    expect(() => assertSafeHttpEndpoint('http://api.example.com/v1')).toThrow();
-    expect(() => assertSafeHttpEndpoint('https://192.168.1.5/v1')).toThrow();
+    // W7-E LAN relaxation: plain http:// and LAN private hosts are allowed.
+    expect(() => assertSafeHttpEndpoint('http://api.example.com/v1')).not.toThrow();
+    expect(() => assertSafeHttpEndpoint('https://192.168.1.5/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('javascript:alert(1)')).toThrow();
     expect(validateHttpEndpoint('https://api.example.com/v1').valid).toBe(true);
     expect(validateHttpEndpoint('ftp://example.com').valid).toBe(false);

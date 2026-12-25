@@ -231,19 +231,30 @@ describe('api-preset-store (W1-F)', () => {
     expect((profile.sections['apiConfig'] as { model: string }).model).toBe('alpha-model');
   });
 
-  it('testConnectionForConfig rejects unsafe endpoints before calling the gateway', async () => {
+  it('testConnectionForConfig rejects cloud-metadata/non-HTTP endpoints before calling the gateway, while allowing LAN relays', async () => {
     const rt = await setupRuntime();
     await seedPresets();
-    const testSpy = vi.spyOn(rt.services.ai, 'testConnection');
+    const testSpy = vi.spyOn(rt.services.ai, 'testConnection').mockResolvedValue({
+      ok: true,
+      latencyMs: 5,
+    });
     const store = useApiPresetStore();
-    const result = await store.testConnectionForConfig({
+    const metaResult = await store.testConnectionForConfig({
+      url: 'http://169.254.169.254/latest/meta-data',
+      apiKey: 'k',
+      model: 'm',
+    });
+    expect(metaResult.ok).toBe(false);
+    expect(metaResult.error).toBeTruthy();
+    expect(testSpy).not.toHaveBeenCalled();
+
+    const lanResult = await store.testConnectionForConfig({
       url: 'http://192.168.1.5:8080/v1',
       apiKey: 'k',
       model: 'm',
     });
-    expect(result.ok).toBe(false);
-    expect(result.error).toBeTruthy();
-    expect(testSpy).not.toHaveBeenCalled();
+    expect(lanResult.ok).toBe(true);
+    expect(testSpy).toHaveBeenCalledTimes(1);
   });
 
   it('apiPresetFromDraft clamps temperature into 0..2', () => {

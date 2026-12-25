@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createEmptySheet, type TableCatalog, type TableRow } from '@core/table-model';
 import type { AiCompletionRequest, AiCompletionResult, IAiGateway, ISettingsDomain, ProfileSettingsState } from '@domain/contracts';
-import type { CollectedWorldbookEntry, IWorldbookDomain, WorldbookReadConfig } from '@domain/m4-contracts';
+import type { ChronicleRecallRow, CollectedWorldbookEntry, IWorldbookDomain, WorldbookReadConfig } from '@domain/m4-contracts';
 import {
+  DECISION_RECALL_EMPTY_SCORES_ERROR,
   DecisionApiClient,
   OPENROUTER_DECISION_URL,
   RECALL_SETTINGS_SECTION_KEY,
@@ -11,9 +12,13 @@ import {
   buildContentQualityDecisionBody,
   buildDecisionRecallFinalMessage,
   buildRecallWorldbookReadConfig,
+  cleanFloorTextForRecall,
   collectCrossfireCandidateKeys,
   collectRecentAiFloors,
   createCrossfireCandidatePoolProvider,
+  describeDecisionRecallWarning,
+  mergeRecallContextExcludeRules,
+  DEFAULT_RECALL_CONTEXT_EXCLUDE_RULES,
   normalizeRecallSettings,
   parseCrossfireIndexCodes,
   resolveRecallAiFloors,
@@ -25,6 +30,8 @@ import {
   runModelChronicleRecall,
   sanitizeDecisionApiKey,
   shouldPauseVectorAutoRecall,
+  splitEscapeAwarePipeCells,
+  stripMvuUpdateBlocksForRecall,
 } from '@domain/recall';
 
 function makeCatalog(rows: TableRow[]): TableCatalog {
@@ -875,6 +882,384 @@ describe('W2-D recall regressions', () => {
       ]);
       // AI-floor counting must not let tool floors consume the budget.
       expect(collectRecentAiFloors(chat, 1)).toEqual(['第二段 AI 回复内容']);
+    });
+  });
+});
+
+function w7cRows(count: number): ChronicleRecallRow[] {
+  const rows: ChronicleRecallRow[] = [];
+  for (let i = 1; i <= count; i += 1) {
+    rows.push({
+      rowIndex: i - 1,
+      rowId: `r${i}`,
+      indexCode: `AM${String(i).padStart(4, '0')}`,
+      summary: `事件概要 ${i}`,
+      chronicle: `事件正文 ${i}`,
+      dialogue: '',
+      recallTags: `tag${i}`,
+      timeSpan: `Day ${i}`,
+      location: '港城',
+    });
+  }
+  return rows;
+}
+
+describe('W7-C decision recall regressions (#36/#37/#38)', () => {
+  describe('#36 default_preset totalTimeoutMs deadline', () => {
+    it('a gateway that hangs ignoring its signal still resolves at the deadline with fixed rows + warning', async () => {
+      const gateway = makeAiGateway(async () => {
+        // Never settles, never listens to request.signal — the deadline race must save us.
+        await new Promise<string>(() => {});
+        return '<recall></recall>';
+      });
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, provider: 'default_preset', maxRetries: 0 }),
+        aiGateway: gateway,
+      });
+      const startedAt = Date.now();
+      const res = await service.runRecall({
+        userInput: '继续调查',
+        catalog: manyRowsCatalog(10),
+        totalTimeoutMs: 40,
+      });
+      expect(Date.now() - startedAt).toBeLessThan(3000);
+      expect(res.status).toBe('ok');
+      expect(res.timedOut).toBe(true);
+      expect(res.error).toContain('超过时限');
+      expect(res.warning).toContain('超过时限');
+      expect(res.warning).toContain('最新 5 条');
+      // Degraded gracefully to the latest fixed chronicle rows only.
+      expect(res.codes).toEqual(['AM0006', 'AM0007', 'AM0008', 'AM0009', 'AM0010']);
+      expect(res.errors.some(message => message.includes('超过时限'))).toBe(true);
+    });
+
+    it('preserves already-voted batches when the deadline stops later batches', async () => {
+      let calls = 0;
+      const gateway = makeAiGateway(async () => {
+        calls += 1;
+        if (calls === 1) return '<recall>AM0001</recall>';
+        await new Promise<string>(() => {});
+        return '<recall></recall>';
+      });
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({
+          ...MODEL_SECTION,
+          provider: 'default_preset',
+          batchSize: 2,
+          concurrency: 1,
+          maxRetries: 0,
+          maxRecallCount: 2,
+        }),
+        aiGateway: gateway,
+      });
+      const res = await service.runRecall({
+        userInput: '继续调查',
+        catalog: manyRowsCatalog(12),
+        totalTimeoutMs: 60,
+      });
+      expect(res.status).toBe('ok');
+      expect(res.timedOut).toBe(true);
+      expect(res.warning).toContain('超过时限');
+      expect(res.failedBatchCount).toBeGreaterThan(0);
+      // Partial vote kept, plus the latest 5 fixed rows.
+      expect(res.codes).toContain('AM0001');
+      expect(res.codes).toContain('AM0012');
+      expect(res.scored.map(hit => hit.row.indexCode)).toContain('AM0001');
+    });
+
+    it('external abort still aborts (not a timeout degradation)', async () => {
+      const gateway = makeAiGateway(async () => {
+        await new Promise<string>(() => {});
+        return '<recall></recall>';
+      });
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, provider: 'default_preset', maxRetries: 0 }),
+        aiGateway: gateway,
+      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20);
+      try {
+        const res = await service.runRecall({
+          userInput: '继续调查',
+          catalog: manyRowsCatalog(10),
+          totalTimeoutMs: 60_000,
+          signal: controller.signal,
+        });
+        expect(res.status).toBe('aborted');
+        expect(res.timedOut).toBeFalsy();
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+    it('warning helper reports the timeout before generic batch failures', () => {
+      expect(describeDecisionRecallWarning({
+        timedOut: true,
+        batchCount: 3,
+        failedBatchCount: 3,
+        fixedCount: 5,
+      })).toContain('超过时限');
+    });
+  });
+
+  describe('#37 empty-scores retry on HTTP 200', () => {
+    const row = (index: number): ChronicleRecallRow => w7cRows(3)[index]!;
+
+    it('client flags completely empty/missing answers as a retryable failure', async () => {
+      for (const payload of [{ answers: {} }, {}, { answers: null }, { answers: { r1: { choice: '未知标签' } } }]) {
+        const client = new DecisionApiClient({
+          fetchFn: vi.fn<typeof fetch>(async () => new Response(JSON.stringify(payload), { status: 200 })),
+        });
+        const res = await client.scoreRecallBatch(
+          { url: 'http://localhost:9999/decide', apiKey: '', model: 'm', provider: 'custom' },
+          'state',
+          [row(0), row(1)],
+        );
+        expect(res.ok).toBe(false);
+        expect(res.retryable).toBe(true);
+        expect(res.fatal).toBe(false);
+        expect(res.error).toBe(DECISION_RECALL_EMPTY_SCORES_ERROR);
+        expect(res.error).toContain('没有给出任何打分');
+        expect(res.scores.size).toBe(0);
+      }
+    });
+
+    it('engine retries empty HTTP 200 through the fetch client, then scores', async () => {
+      const settings = normalizeRecallSettings({ ...MODEL_SECTION, maxRetries: 2 });
+      let calls = 0;
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ answers: {} }), { status: 200 });
+        }
+        const answers: Record<string, unknown> = {};
+        for (let i = 1; i <= 5; i += 1) {
+          answers[`r${i}`] = { choice: '强相关', probabilities: { '强相关': 1 } };
+        }
+        return new Response(JSON.stringify({ answers }), { status: 200 });
+      });
+      const res = await runModelChronicleRecall({
+        userInput: 'x',
+        rows: w7cRows(10),
+        settings,
+        fetchFn: fetchMock,
+        sleep: vi.fn(async () => {}),
+      });
+      expect(calls).toBe(2);
+      expect(res.error).toBeUndefined();
+      expect(res.scored).toHaveLength(5);
+      expect(res.hits.filter(hit => hit.pinned)).toHaveLength(5);
+    });
+
+    it('engine also retries when a client-shaped result is ok with empty scores', async () => {
+      const settings = normalizeRecallSettings({ ...MODEL_SECTION, maxRetries: 2 });
+      let call = 0;
+      const spy = vi.spyOn(DecisionApiClient.prototype, 'scoreRecallBatch').mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          return { ok: true, fatal: false, aborted: false, scores: new Map<string, number>() };
+        }
+        return {
+          ok: true,
+          fatal: false,
+          aborted: false,
+          scores: new Map([['r1', 5], ['r2', 4]]),
+        };
+      });
+      try {
+        const sleep = vi.fn(async () => {});
+        const res = await runModelChronicleRecall({
+          userInput: 'x',
+          rows: w7cRows(10),
+          settings,
+          sleep,
+        });
+        expect(call).toBe(2);
+        expect(sleep).toHaveBeenCalledTimes(1);
+        expect(res.scored?.map(hit => hit.row.indexCode)).toEqual(['AM0001', 'AM0002']);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('always-empty scores exhaust retries and degrade to fixed rows with the empty-scores error', async () => {
+      const settings = normalizeRecallSettings({ ...MODEL_SECTION, maxRetries: 1 });
+      let call = 0;
+      const spy = vi.spyOn(DecisionApiClient.prototype, 'scoreRecallBatch').mockImplementation(async () => {
+        call += 1;
+        return { ok: true, fatal: false, aborted: false, scores: new Map<string, number>() };
+      });
+      try {
+        const res = await runModelChronicleRecall({
+          userInput: 'x',
+          rows: w7cRows(10),
+          settings,
+          sleep: vi.fn(async () => {}),
+        });
+        expect(call).toBe(2); // first try + 1 retry
+        expect(res.error).toContain('没有给出任何打分');
+        expect(res.hits.every(hit => hit.pinned)).toBe(true);
+        expect(res.failedBatchCount).toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('partial answers are accepted without retry (unscored rows reported)', async () => {
+      const settings = normalizeRecallSettings({ ...MODEL_SECTION, maxRetries: 2 });
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response(
+        JSON.stringify({ answers: { r1: { choice: '强相关', probabilities: { '强相关': 1 } } } }),
+        { status: 200 },
+      ));
+      const res = await runModelChronicleRecall({
+        userInput: 'x',
+        rows: w7cRows(10),
+        settings,
+        fetchFn: fetchMock,
+        sleep: vi.fn(async () => {}),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(res.scored).toHaveLength(1);
+      expect(res.unscoredCount).toBe(4);
+    });
+  });
+
+  describe('#37 preset exclude rules + unclosed MVU strip', () => {
+    it('strips unclosed MVU blocks to end of text (UpdateVariable/VariableUpdate/JSONPatch)', () => {
+      expect(cleanFloorTextForRecall('正文开始<UpdateVariable>secret=1 尾巴不应出现')).toBe('正文开始');
+      expect(cleanFloorTextForRecall('甲<VariableUpdate>{"x":1} 乙')).toBe('甲');
+      expect(cleanFloorTextForRecall('开始<JSONPatch op="replace">秘密尾巴')).toBe('开始');
+      expect(stripMvuUpdateBlocksForRecall('a<UpdateVariable>x=1')).toBe('a');
+      // Closed blocks are stripped without eating following prose.
+      const closed = cleanFloorTextForRecall('甲<VariableUpdate>x</VariableUpdate>乙');
+      expect(closed).toContain('甲');
+      expect(closed).toContain('乙');
+      expect(closed).not.toContain('x');
+      expect(cleanFloorTextForRecall('前文<UpdateVariable>gold=10</UpdateVariable>后文')).not.toContain('gold');
+    });
+
+    it('merges preset contextExcludeRules (array and JSON string) with built-in noise rules', () => {
+      const viaArray = cleanFloorTextForRecall(
+        '正文<secret_block>机密内容</secret_block>继续',
+        { excludeRules: [{ start: '<secret_block', end: '</secret_block>' }] },
+      );
+      expect(viaArray).toContain('正文');
+      expect(viaArray).toContain('继续');
+      expect(viaArray).not.toContain('机密内容');
+
+      const viaJson = cleanFloorTextForRecall(
+        'A<custom>藏起来</custom>B',
+        { excludeRules: JSON.stringify([{ start: '<custom', end: '</custom>' }]) },
+      );
+      expect(viaJson).not.toContain('藏起来');
+      expect(viaJson).toContain('A');
+      expect(viaJson).toContain('B');
+
+      // Legacy tag list form.
+      const viaTags = cleanFloorTextForRecall('A<hidden>藏</hidden>B', { excludeTags: 'hidden' });
+      expect(viaTags).not.toContain('藏');
+
+      // Built-ins still apply alongside caller rules.
+      const merged = cleanFloorTextForRecall(
+        '<thinking>内部思考</thinking><custom>藏</custom>正文',
+        { excludeRules: [{ start: '<custom', end: '</custom>' }] },
+      );
+      expect(merged).toBe('正文');
+
+      // Merge helper deduplicates against the built-in rules.
+      const rules = mergeRecallContextExcludeRules([{ start: '<thinking', end: '</thinking>' }, { start: '<x', end: '</x>' }]);
+      expect(rules).toHaveLength(DEFAULT_RECALL_CONTEXT_EXCLUDE_RULES.length + 1);
+    });
+
+    it('collectRecentAiFloors applies preset rules when cleaning chat floors', () => {
+      const chat = [
+        { is_user: false, mes: '正文<secret_block>CHATSECRET</secret_block>继续' },
+      ];
+      expect(collectRecentAiFloors(chat, 2, { excludeRules: [{ start: '<secret_block', end: '</secret_block>' }] }))
+        .toEqual(['正文继续']);
+      expect(collectRecentAiFloors(chat, 2)[0]).toContain('CHATSECRET');
+    });
+
+    it('normalizeRecallSettings preserves contextExcludeRules for later cleaning', () => {
+      const rules = [{ start: '<secret', end: '</secret>' }];
+      const settings = normalizeRecallSettings({ enabled: true, contextExcludeRules: rules });
+      expect(settings.contextExcludeRules).toEqual(rules);
+      const fromJson = normalizeRecallSettings({ enabled: true, contextExcludeRules: JSON.stringify(rules) });
+      expect(fromJson.contextExcludeRules).toBe(JSON.stringify(rules));
+    });
+
+    it('gateway prompt never contains preset-excluded or unclosed-MVU content (per-call rules)', async () => {
+      const gateway = makeAiGateway(async () => '<recall>AM0001</recall>');
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, provider: 'default_preset' }),
+        aiGateway: gateway,
+      });
+      const res = await service.runRecall({
+        userInput: '继续调查',
+        recentAiMessages: ['正文一<secret_block>PRESETSECRET</secret_block>正文二<UpdateVariable>unclosed-tail-secret'],
+        catalog: manyRowsCatalog(10),
+        contextExcludeRules: [{ start: '<secret_block', end: '</secret_block>' }],
+      });
+      expect(res.status).toBe('ok');
+      const sent = (gateway.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as AiCompletionRequest;
+      const promptText = JSON.stringify(sent.messages);
+      expect(promptText).toContain('正文一');
+      expect(promptText).not.toContain('PRESETSECRET');
+      expect(promptText).not.toContain('unclosed-tail-secret');
+    });
+
+    it('domain deps provider supplies active preset rules when no per-call/setting copy exists', async () => {
+      const gateway = makeAiGateway(async () => '<recall>AM0001</recall>');
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, provider: 'default_preset' }),
+        aiGateway: gateway,
+        contextExcludeRulesProvider: () => [{ start: '<prov', end: '</prov>' }],
+      });
+      const res = await service.runRecall({
+        userInput: '继续调查',
+        recentAiMessages: ['正文<prov>PROVSECRET</prov>继续'],
+        catalog: manyRowsCatalog(10),
+      });
+      expect(res.status).toBe('ok');
+      const sent = (gateway.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as AiCompletionRequest;
+      expect(JSON.stringify(sent.messages)).not.toContain('PROVSECRET');
+    });
+  });
+
+  describe('#38 escaped pipe in crossfire index parsing', () => {
+    it('splits only on unescaped pipes and unescapes \\| inside the code cell', () => {
+      expect(splitEscapeAwarePipeCells('a\\|b|c')).toEqual(['a\\|b', 'c']);
+      expect(splitEscapeAwarePipeCells('a|b|c')).toEqual(['a', 'b', 'c']);
+
+      const codes = parseCrossfireIndexCodes('| Day 1 | AM\\|001 |\n| Day 2 | AM0002 |');
+      expect(codes.has('AM|001')).toBe(true);
+      expect(codes.has('AM0002')).toBe(true);
+      expect(codes.has('001')).toBe(false);
+      expect(codes.has('AM\\')).toBe(false);
+
+      const summaryWithPipe = parseCrossfireIndexCodes('| 事件\\|概要 | AM\\|004 |');
+      expect(summaryWithPipe).toEqual(new Set(['AM|004']));
+
+      // Two-cell comma list whose first code contains an escaped pipe.
+      const listCell = parseCrossfireIndexCodes('| x | AM\\|001, AM0002 |');
+      expect(listCell.has('AM|001')).toBe(true);
+      expect(listCell.has('AM0002')).toBe(true);
+    });
+
+    it('maps escaped-pipe codes back to their chronicle rows', () => {
+      const rows = [
+        { rowId: 'r1', indexCode: 'AM|001' },
+        { rowId: 'r2', indexCode: 'AM0002' },
+      ];
+      const keys = collectCrossfireCandidateKeys('| Day | AM\\|001 |', rows);
+      expect(keys).toEqual(new Set(['AM|001', 'r1']));
+    });
+
+    it('keeps ordinary rows working exactly as before', () => {
+      const codes = parseCrossfireIndexCodes('| Day 1 | AM0001 |\n| Day 2 | AM0003, AM0004 |\nnot a row');
+      expect(codes.has('AM0001')).toBe(true);
+      expect(codes.has('AM0003')).toBe(true);
+      expect(codes.has('AM0004')).toBe(true);
     });
   });
 });

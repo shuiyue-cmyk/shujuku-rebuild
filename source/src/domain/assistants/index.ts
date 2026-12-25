@@ -4,6 +4,8 @@
  */
 
 export * from './template-assistant';
+export * from './template-assistant-compiler';
+export * from './template-assistant-reference-docs';
 export * from './support-knowledge-base';
 export * from './support-assistant';
 export * from './visualizer-domain';
